@@ -378,13 +378,29 @@ impl StoreState {
 
     fn release_ofd(&mut self, ofd_id: u64) {
         let mut closed_pipe_write = None;
+        let mut closed_unlinked_path = None;
         if let Some(ofd) = self.open_files.get_mut(&ofd_id) {
             ofd.ref_count = ofd.ref_count.saturating_sub(1);
             if ofd.ref_count == 0 {
-                if let OpenFileKind::PipeWrite(pipe_id) = ofd.kind {
-                    closed_pipe_write = Some(pipe_id);
+                match &ofd.kind {
+                    OpenFileKind::PipeWrite(pipe_id) => {
+                        closed_pipe_write = Some(*pipe_id);
+                    }
+                    OpenFileKind::VfsFile { path, .. } if path.starts_with("/.unlinked/") => {
+                        closed_unlinked_path = Some(path.clone());
+                    }
+                    _ => {}
                 }
                 self.open_files.remove(&ofd_id);
+            }
+        }
+        if let Some(unlinked_path) = closed_unlinked_path {
+            let still_open = self.open_files.values().any(|o| {
+                o.ref_count > 0
+                    && matches!(&o.kind, OpenFileKind::VfsFile { path, .. } if path == &unlinked_path)
+            });
+            if !still_open {
+                self.vfs.purge_unlinked(&unlinked_path);
             }
         }
         if let Some(pipe_id) = closed_pipe_write {
@@ -1762,6 +1778,7 @@ fn dispatch_by_nr(
             caller,
             arg_i32(args, 0),
             arg_u64(args, 1),
+            arg_i32(args, 2),
             arg_i32(args, 3),
         )),
         // chdir / fchdir
@@ -1877,8 +1894,9 @@ fn dispatch_by_nr(
         96 => Ok(caller.data().active_proc().map(|p| i64::from(p.pid))),
         // set_robust_list
         99 => Ok(Ok(0)),
-        // nanosleep / clock_nanosleep
+        // nanosleep / setitimer / clock_gettime / clock_getres / clock_nanosleep
         101 => sys_nanosleep(caller, arg_u64(args, 0)),
+        103 => Ok(sys_setitimer(caller, arg_u64(args, 2))),
         113 | 114 => Ok(sys_clock_gettime(caller, arg_i32(args, 0), arg_u64(args, 1))),
         115 => sys_nanosleep(caller, arg_u64(args, 2)),
         // sched_yield
@@ -1892,6 +1910,8 @@ fn dispatch_by_nr(
         131 => Ok(sys_kill(caller, arg_i32(args, 1), arg_i32(args, 2))),
         // sigaltstack
         132 => Ok(Ok(0)),
+        // rt_sigsuspend(mask_ptr, sigsetsize)
+        133 => sys_rt_sigsuspend(caller, arg_u64(args, 0), arg_u64(args, 1)),
         // rt_sigaction(sig, act, oact, sigsetsize)
         134 => Ok(sys_rt_sigaction(
             caller,
@@ -1908,8 +1928,18 @@ fn dispatch_by_nr(
             arg_u64(args, 2),
             arg_u64(args, 3),
         )),
-        // setgid / setuid / setresuid / getresuid / setresgid / getresgid / getgroups / setgroups
-        144..=153 | 158 | 159 => Ok(Ok(0)),
+        // rt_sigpending(set_ptr, sigsetsize)
+        136 => Ok(sys_rt_sigpending(caller, arg_u64(args, 0), arg_u64(args, 1))),
+        // setregid..setresgid / getresuid / getresgid / setfsuid / setfsgid / getgroups / setgroups
+        143..=147 | 149 | 151 | 152 | 158 | 159 => Ok(Ok(0)),
+        148 | 150 => Ok(sys_getresugid(
+            caller,
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+        )),
+        // times(tms_ptr)
+        153 => Ok(sys_times(caller, arg_u64(args, 0))),
         // setpgid / getpgid / getsid / setsid
         154 => Ok(sys_setpgid(caller, arg_i32(args, 0), arg_i32(args, 1))),
         155 => Ok(sys_getpgid(caller, arg_i32(args, 0))),
@@ -1918,7 +1948,10 @@ fn dispatch_by_nr(
         // uname
         160 => Ok(sys_uname(caller, arg_u64(args, 0))),
         // getrlimit / setrlimit / getrusage / prctl / prlimit64
-        163..=165 | 167 | 261 => Ok(Ok(0)),
+        163 => Ok(sys_prlimit64(caller, arg_i32(args, 0), arg_u64(args, 1))),
+        164 | 167 => Ok(Ok(0)),
+        165 => Ok(sys_getrusage(caller, arg_u64(args, 1))),
+        261 => Ok(sys_prlimit64(caller, arg_i32(args, 1), arg_u64(args, 3))),
         // umask
         166 => {
             let mask = u32::try_from(arg_i32(args, 0) & 0o777).unwrap_or(0o022);
@@ -1951,6 +1984,7 @@ fn dispatch_by_nr(
             arg_i32(args, 0),
             arg_u64(args, 1),
             arg_i32(args, 2),
+            arg_u64(args, 3),
         ),
         // getrandom
         278 => Ok(sys_getrandom(caller, arg_u64(args, 0), arg_u64(args, 1))),
@@ -2231,10 +2265,20 @@ fn sys_fchdir(caller: &mut Caller<'_, StoreState>, fd: i32) -> Result<i64, Errno
     Ok(0)
 }
 
-fn sys_faccessat(caller: &Caller<'_, StoreState>, dirfd: i32, path_ptr: u64, flags: i32) -> Result<i64, Errno> {
+fn sys_faccessat(
+    caller: &Caller<'_, StoreState>,
+    dirfd: i32,
+    path_ptr: u64,
+    mode: i32,
+    flags: i32,
+) -> Result<i64, Errno> {
     let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
     let (norm, view) = resolve_at(caller, dirfd, path_ptr, follow)?;
-    let _ = caller.data().vfs.stat(&norm, &view)?;
+    let st = caller.data().vfs.stat(&norm, &view)?;
+    // `X_OK` (1): regular files must carry at least one execute bit (`0o111`).
+    if (mode & 1) != 0 && (st.mode & S_IFMT) != S_IFDIR && (st.mode & 0o111) == 0 {
+        return Err(Errno::Eacces);
+    }
     Ok(0)
 }
 
@@ -2249,6 +2293,27 @@ fn sys_mkdirat(caller: &mut Caller<'_, StoreState>, dirfd: i32, path_ptr: u64, m
 fn sys_unlinkat(caller: &mut Caller<'_, StoreState>, dirfd: i32, path_ptr: u64, flags: i32) -> Result<i64, Errno> {
     let (norm, _) = resolve_at(caller, dirfd, path_ptr, false)?;
     let rmdir = (flags & AT_REMOVEDIR) != 0;
+    if !rmdir {
+        let has_open_refs = caller.data().open_files.values().any(|o| {
+            o.ref_count > 0 && matches!(&o.kind, OpenFileKind::VfsFile { path, .. } if path == &norm)
+        });
+        if has_open_refs {
+            match caller.data_mut().vfs.move_to_unlinked(&norm) {
+                Ok(hidden_path) => {
+                    for ofd in caller.data_mut().open_files.values_mut() {
+                        if let OpenFileKind::VfsFile { path, .. } = &mut ofd.kind {
+                            if path == &norm {
+                                *path = hidden_path.clone();
+                            }
+                        }
+                    }
+                    return Ok(0);
+                }
+                Err(Errno::Exdev | Errno::Einval) => return Ok(0),
+                Err(e) => return Err(e),
+            }
+        }
+    }
     caller.data_mut().vfs.unlink(&norm, rmdir)?;
     Ok(0)
 }
@@ -2356,7 +2421,7 @@ fn sys_openat(
         .or_else(|| norm.strip_prefix("/proc/self/fd/"))
     {
         if let Ok(target_fd) = fd_suffix.parse::<i32>() {
-            return sys_dup(caller, target_fd, 3, cloexec);
+            return sys_dup(caller, target_fd, 0, cloexec);
         }
     }
 
@@ -3299,6 +3364,16 @@ fn sys_newfstatat(
     }
     let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
     let (norm, view) = resolve_at(caller, dirfd, path_ptr, follow)?;
+    if follow {
+        if let Some(fd_suffix) = norm
+            .strip_prefix(&format!("/proc/{}/fd/", view.current_pid))
+            .or_else(|| norm.strip_prefix("/proc/self/fd/"))
+        {
+            if let Ok(target_fd) = fd_suffix.parse::<i32>() {
+                return sys_fstat(caller, target_fd, stat_ptr);
+            }
+        }
+    }
     let kstat = caller.data().vfs.stat(&norm, &view)?;
     let mem = caller.data().active_proc()?.memory;
     guest_write(caller, mem, stat_ptr, &kstat.encode())?;
@@ -3314,6 +3389,34 @@ fn sys_statx(
 ) -> Result<i64, Errno> {
     let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
     let (norm, view) = resolve_at(caller, dirfd, path_ptr, follow)?;
+    if follow {
+        if let Some(fd_suffix) = norm
+            .strip_prefix(&format!("/proc/{}/fd/", view.current_pid))
+            .or_else(|| norm.strip_prefix("/proc/self/fd/"))
+        {
+            if let Ok(target_fd) = fd_suffix.parse::<i32>() {
+                let (mem, kind) = {
+                    let s = caller.data();
+                    let p = s.active_proc()?;
+                    let ofd_id = p.fds.get(&target_fd).ok_or(Errno::Ebadf)?.ofd_id;
+                    let ofd = s.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
+                    (p.memory, ofd.kind.clone())
+                };
+                let kstat = match kind {
+                    OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => {
+                        KStat::synthetic(3, S_IFCHR | 0o620, 0, CharDevice::Tty.rdev(), 1_700_000_000)
+                    }
+                    OpenFileKind::CharDev(dev) => {
+                        KStat::synthetic(4, S_IFCHR | 0o666, 0, dev.rdev(), 1_700_000_000)
+                    }
+                    OpenFileKind::VfsFile { path, .. } => caller.data().vfs.stat(&path, &view)?,
+                    _ => KStat::synthetic(5, S_IFIFO | 0o600, 0, 0, 1_700_000_000),
+                };
+                guest_write(caller, mem, statx_ptr, &kstat.encode_statx())?;
+                return Ok(0);
+            }
+        }
+    }
     let kstat = caller.data().vfs.stat(&norm, &view)?;
     let mem = caller.data().active_proc()?.memory;
     guest_write(caller, mem, statx_ptr, &kstat.encode_statx())?;
@@ -3570,6 +3673,150 @@ fn sys_rt_sigprocmask(
     Ok(0)
 }
 
+fn sys_rt_sigpending(caller: &mut Caller<'_, StoreState>, set_ptr: u64, sigsetsize: u64) -> Result<i64, Errno> {
+    if sigsetsize != 8 {
+        return Err(Errno::Einval);
+    }
+    let (mem, pending) = {
+        let p = caller.data().active_proc()?;
+        (p.memory, p.sig_pending & p.sig_blocked)
+    };
+    guest_write(caller, mem, set_ptr, &pending.to_le_bytes())?;
+    Ok(0)
+}
+
+fn sys_rt_sigsuspend(
+    caller: &mut Caller<'_, StoreState>,
+    mask_ptr: u64,
+    sigsetsize: u64,
+) -> wasmtime::Result<Result<i64, Errno>> {
+    if sigsetsize != 8 {
+        return Ok(Err(Errno::Einval));
+    }
+    let mem = match caller.data().active_proc() {
+        Ok(p) => p.memory,
+        Err(e) => return Ok(Err(e)),
+    };
+    let raw = match guest_read(caller, mem, mask_ptr, 8) {
+        Ok(r) => r,
+        Err(e) => return Ok(Err(e)),
+    };
+    let Some(new_mask) = raw
+        .get(..8)
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map(u64::from_le_bytes)
+    else {
+        return Ok(Err(Errno::Efault));
+    };
+    let sanitized = new_mask & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
+    let saved_blocked = match caller.data_mut().active_proc_mut() {
+        Ok(p) => {
+            let old = p.sig_blocked;
+            p.sig_blocked = sanitized;
+            old
+        }
+        Err(e) => return Ok(Err(e)),
+    };
+
+    loop {
+        if check_and_deliver_signals(caller, true)? {
+            if let Ok(p) = caller.data_mut().active_proc_mut() {
+                p.sig_blocked = saved_blocked;
+            }
+            return Ok(Err(Errno::Eintr));
+        }
+        if let Ok(p) = caller.data_mut().active_proc_mut() {
+            p.wait_reason = Some(WaitReason::WaitChild);
+        }
+        if let Err(err) = caller.suspend_fiber() {
+            if let Ok(p) = caller.data_mut().active_proc_mut() {
+                p.sig_blocked = saved_blocked;
+            }
+            return Err(err);
+        }
+    }
+}
+
+fn sys_getresugid(
+    caller: &mut Caller<'_, StoreState>,
+    r_ptr: u64,
+    e_ptr: u64,
+    s_ptr: u64,
+) -> Result<i64, Errno> {
+    let mem = caller.data().active_proc()?.memory;
+    for ptr in [r_ptr, e_ptr, s_ptr] {
+        if ptr != 0 {
+            guest_write(caller, mem, ptr, &0_u32.to_le_bytes())?;
+        }
+    }
+    Ok(0)
+}
+
+fn sys_times(caller: &mut Caller<'_, StoreState>, tms_ptr: u64) -> Result<i64, Errno> {
+    let elapsed_ms = caller.data().boot_instant.elapsed().as_millis();
+    let ticks = i64::try_from(elapsed_ms / 10).unwrap_or(0);
+    if tms_ptr != 0 {
+        let mem = caller.data().active_proc()?.memory;
+        let mut buf = [0_u8; 32];
+        if let Some(s) = buf.get_mut(0..8) {
+            s.copy_from_slice(&ticks.to_le_bytes());
+        }
+        guest_write(caller, mem, tms_ptr, &buf)?;
+    }
+    Ok(ticks.saturating_add(100_000))
+}
+
+fn sys_prlimit64(caller: &mut Caller<'_, StoreState>, resource: i32, old_ptr: u64) -> Result<i64, Errno> {
+    if old_ptr == 0 {
+        return Ok(0);
+    }
+    let mem = caller.data().active_proc()?.memory;
+    let mem_lim = caller.data().budget.limit();
+    // Standard Linux `RLIMIT_*`: 3 = STACK, 7 = NOFILE, others = RLIM_INFINITY (`u64::MAX`).
+    let (cur, max) = match resource {
+        3 => (8 << 20, 16 << 20),
+        7 => (1024_u64, 1024_u64),
+        9 | 5 => (mem_lim, mem_lim),
+        _ => (u64::MAX, u64::MAX),
+    };
+    let mut rlim = [0_u8; 16];
+    if let Some(s) = rlim.get_mut(0..8) {
+        s.copy_from_slice(&cur.to_le_bytes());
+    }
+    if let Some(s) = rlim.get_mut(8..16) {
+        s.copy_from_slice(&max.to_le_bytes());
+    }
+    guest_write(caller, mem, old_ptr, &rlim)?;
+    Ok(0)
+}
+
+fn sys_getrusage(caller: &mut Caller<'_, StoreState>, usage_ptr: u64) -> Result<i64, Errno> {
+    if usage_ptr == 0 {
+        return Ok(0);
+    }
+    let elapsed = caller.data().boot_instant.elapsed();
+    let mem = caller.data().active_proc()?.memory;
+    let mut buf = [0_u8; 144];
+    let secs = i64::try_from(elapsed.as_secs()).unwrap_or(0);
+    let usecs = i64::from(elapsed.subsec_micros());
+    if let Some(s) = buf.get_mut(0..8) {
+        s.copy_from_slice(&secs.to_le_bytes());
+    }
+    if let Some(s) = buf.get_mut(8..16) {
+        s.copy_from_slice(&usecs.to_le_bytes());
+    }
+    guest_write(caller, mem, usage_ptr, &buf)?;
+    Ok(0)
+}
+
+fn sys_setitimer(caller: &mut Caller<'_, StoreState>, ovalue_ptr: u64) -> Result<i64, Errno> {
+    if ovalue_ptr != 0 {
+        let mem = caller.data().active_proc()?.memory;
+        guest_write(caller, mem, ovalue_ptr, &[0_u8; 32])?;
+    }
+    Ok(0)
+}
+
 fn sys_setpgid(caller: &mut Caller<'_, StoreState>, target_pid: i32, pgid: i32) -> Result<i64, Errno> {
     if pgid < 0 {
         return Err(Errno::Einval);
@@ -3724,6 +3971,7 @@ fn sys_wait4(
     pid: i32,
     status_ptr: u64,
     options: i32,
+    rusage_ptr: u64,
 ) -> wasmtime::Result<Result<i64, Errno>> {
     loop {
         if check_and_deliver_signals(caller, true)? {
@@ -3750,6 +3998,11 @@ fn sys_wait4(
             caller.data_mut().zombies.remove(&child_pid);
             if status_ptr != 0 {
                 if let Err(e) = guest_write(caller, mem, status_ptr, &wstatus.to_le_bytes()) {
+                    return Ok(Err(e));
+                }
+            }
+            if rusage_ptr != 0 {
+                if let Err(e) = guest_write(caller, mem, rusage_ptr, &[0_u8; 144]) {
                     return Ok(Err(e));
                 }
             }

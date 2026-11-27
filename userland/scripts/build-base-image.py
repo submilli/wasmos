@@ -14,6 +14,7 @@ import tarfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUSYBOX_WASM = ROOT / "userland/bin/busybox.wasm"
+BASH_WASM = ROOT / "userland/bin/bash.wasm"
 HELLO_WASM = ROOT / "userland/bin/hello.wasm"
 OUT_ROOTFS_TGZ = ROOT / "userland/images/wasmos-base.tar.gz"
 OUT_OCI_ARCHIVE = ROOT / "userland/images/wasmos-base-image.tar"
@@ -25,7 +26,7 @@ REPO_TAGS = [
 ]
 
 BIN_APPLETS = [
-    "ash", "bash", "base64", "cat", "chmod", "chown", "cp", "date", "dd", "df",
+    "ash", "base64", "cat", "chmod", "chown", "cp", "date", "dd", "df",
     "dmesg", "echo", "ed", "egrep", "env", "false", "fgrep", "grep", "gunzip",
     "gzip", "hostname", "kill", "ln", "ls", "mkdir", "mknod", "mktemp", "more",
     "mv", "pidof", "printenv", "ps", "pwd", "rm", "rmdir", "sed", "sh", "sleep",
@@ -84,6 +85,7 @@ def sha256_hex(data: bytes) -> str:
 
 def build_rootfs_tar() -> bytes:
     bb_bytes = BUSYBOX_WASM.read_bytes()
+    bash_bytes = BASH_WASM.read_bytes()
     raw_tar = io.BytesIO()
     with tarfile.open(fileobj=raw_tar, mode="w") as tf:
         for d, m in [
@@ -104,6 +106,8 @@ def build_rootfs_tar() -> bytes:
             add_dir(tf, d, m)
 
         add_file(tf, "bin/busybox", bb_bytes, mode=0o755)
+        add_file(tf, "bin/bash", bash_bytes, mode=0o755)
+        add_symlink(tf, "usr/bin/bash", "/bin/bash")
         if HELLO_WASM.is_file():
             add_file(tf, "usr/local/bin/hello", HELLO_WASM.read_bytes(), mode=0o755)
 
@@ -130,13 +134,48 @@ def build_rootfs_tar() -> bytes:
             b"root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/:/sbin/nologin\n",
         )
         add_file(tf, "etc/group", b"root:x:0:\nnogroup:x:65534:\n")
+        add_file(tf, "etc/shells", b"/bin/bash\n/usr/bin/bash\n/bin/sh\n/bin/ash\n")
+        add_file(
+            tf,
+            "etc/inputrc",
+            (
+                b"set input-meta on\n"
+                b"set output-meta on\n"
+                b"set convert-meta off\n"
+                b"set bell-style none\n"
+                b"set colored-stats on\n"
+                b'"\\e[1~": beginning-of-line\n'
+                b'"\\e[4~": end-of-line\n'
+                b'"\\e[H": beginning-of-line\n'
+                b'"\\e[F": end-of-line\n'
+                b'"\\eOH": beginning-of-line\n'
+                b'"\\eOF": end-of-line\n'
+                b'"\\e[3~": delete-char\n'
+                b'"\\e[1;5C": forward-word\n'
+                b'"\\e[1;5D": backward-word\n'
+            ),
+        )
+        bashrc = (
+            b'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
+            b'export HISTSIZE=2000\n'
+            b'export HISTFILESIZE=4000\n'
+            b'shopt -s checkwinsize histappend 2>/dev/null || true\n'
+            b'PS1="\\[\\e[1;32m\\]\\u@wasmos\\[\\e[0m\\]:\\[\\e[1;34m\\]\\w\\[\\e[0m\\]\\$ "\n'
+            b"alias ll='ls -la --color=auto'\n"
+            b"alias ls='ls --color=auto'\n"
+        )
+        add_file(tf, "etc/bash.bashrc", bashrc)
+        add_file(tf, "root/.bashrc", bashrc)
         add_file(
             tf,
             "etc/profile",
             (
                 b'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
-                b'export PS1="\\u@wasmos:\\w# "\n'
-                b"alias ll='ls -la'\n"
+                b'if [ -n "$BASH_VERSION" ] && [ -f /etc/bash.bashrc ]; then\n'
+                b'    . /etc/bash.bashrc\n'
+                b'else\n'
+                b'    export PS1="\\u@wasmos:\\w# "\n'
+                b'fi\n'
             ),
         )
         add_file(tf, "root/.profile", b"[ -f /etc/profile ] && . /etc/profile\n")
@@ -146,6 +185,8 @@ def build_rootfs_tar() -> bytes:
 def main() -> None:
     if not BUSYBOX_WASM.is_file():
         raise SystemExit(f"Missing {BUSYBOX_WASM}; run build-busybox.py first")
+    if not BASH_WASM.is_file():
+        raise SystemExit(f"Missing {BASH_WASM}; run build-bash.py first")
 
     OUT_ROOTFS_TGZ.parent.mkdir(parents=True, exist_ok=True)
     uncompressed_layer = build_rootfs_tar()
@@ -171,7 +212,7 @@ def main() -> None:
             "WorkingDir": "/root",
             "Labels": {
                 "org.opencontainers.image.source": "https://github.com/submilli/wasm-os",
-                "org.opencontainers.image.description": "WasmOS Linux/wasm64 base image (musl + BusyBox ash/bash)",
+                "org.opencontainers.image.description": "WasmOS Linux/wasm64 base image (musl + GNU Bash 5.3 + BusyBox)",
                 "org.opencontainers.image.licenses": "Apache-2.0",
             },
         },

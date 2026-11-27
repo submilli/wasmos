@@ -1222,6 +1222,39 @@ impl Vfs {
         Ok(())
     }
 
+    /// Moves an open regular VFS file to a hidden orphan path (`/.unlinked/<ino>`) so existing
+    /// open file descriptors continue reading/writing/seeking until the last `fd` closes.
+    pub fn move_to_unlinked(&mut self, norm_path: &str) -> Result<String, Errno> {
+        if norm_path == "/" || norm_path.starts_with("/proc") || norm_path.starts_with("/dev") {
+            return Err(Errno::Eperm);
+        }
+        if self.match_bind(norm_path).is_some() {
+            self.unlink(norm_path, false)?;
+            return Err(Errno::Exdev);
+        }
+        let ino = match self.nodes.get(norm_path).ok_or(Errno::Enoent)? {
+            VfsNode::File { ino, .. } => *ino,
+            VfsNode::Dir { .. } => return Err(Errno::Eisdir),
+            _ => {
+                self.nodes.remove(norm_path);
+                return Err(Errno::Einval);
+            }
+        };
+        let Some(node) = self.nodes.remove(norm_path) else {
+            return Err(Errno::Enoent);
+        };
+        let hidden = format!("/.unlinked/{ino}");
+        self.nodes.insert(hidden.clone(), node);
+        Ok(hidden)
+    }
+
+    /// Deletes a hidden `/.unlinked/<ino>` node once its last open file description closes.
+    pub fn purge_unlinked(&mut self, hidden_path: &str) {
+        if hidden_path.starts_with("/.unlinked/") {
+            self.nodes.remove(hidden_path);
+        }
+    }
+
     pub fn rename(&mut self, old_norm: &str, new_norm: &str) -> Result<(), Errno> {
         if old_norm == "/" || new_norm == "/" || old_norm.starts_with("/proc") || new_norm.starts_with("/proc") {
             return Err(Errno::Eperm);
@@ -1360,7 +1393,7 @@ impl Vfs {
                 };
                 let mut seen = BTreeSet::new();
                 for (k, node) in &self.nodes {
-                    if k == &dir_path {
+                    if k == &dir_path || k == "/.unlinked" || k.starts_with("/.unlinked/") {
                         continue;
                     }
                     if let Some(rest) = k.strip_prefix(&prefix) {
