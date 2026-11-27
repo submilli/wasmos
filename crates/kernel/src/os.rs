@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -20,8 +20,8 @@ use tokio::sync::mpsc;
 use wasmos_abi::syscalls::{WasmScalar, SYSCALL_SPECS, WALI_MODULE};
 use wasmos_abi::{kernel_block, Errno, GuestAddr, TargetHeader, TARGET_SECTION_NAME};
 use wasmtime::{
-    Caller, Config, Engine, Extern, FiberStep, FuncType, Global, Instance, Linker, Memory,
-    MemoryTypeBuilder, Module, ResourceLimiterAsync, Store, Table, Val, ValType,
+    AsContextMut, Caller, Config, Engine, Extern, FiberStep, FuncType, Global, Instance, Linker,
+    Memory, MemoryTypeBuilder, Module, ResourceLimiterAsync, Store, Table, Val, ValType,
 };
 
 use crate::budget::{BudgetedVec, MemoryBudget};
@@ -73,6 +73,45 @@ const AT_EMPTY_PATH: i32 = 0x1000;
 const WNOHANG: i32 = 1;
 const WUNTRACED: i32 = 2;
 const WCONTINUED: i32 = 8;
+
+// Linux clone(2) & futex(2) flags (`asm-generic`)
+const CLONE_VM: u64 = 0x0000_0100;
+const CLONE_FS: u64 = 0x0000_0200;
+const CLONE_FILES: u64 = 0x0000_0400;
+const CLONE_SIGHAND: u64 = 0x0000_0800;
+const CLONE_VFORK: u64 = 0x0000_4000;
+const CLONE_THREAD: u64 = 0x0001_0000;
+const CLONE_SYSVSEM: u64 = 0x0004_0000;
+const CLONE_SETTLS: u64 = 0x0008_0000;
+const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+const CLONE_DETACHED: u64 = 0x0040_0000;
+const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+const CSIGNAL: u64 = 0x0000_00ff;
+const THREAD_CLONE_FLAGS: u64 = CLONE_VM
+    | CLONE_FS
+    | CLONE_FILES
+    | CLONE_SIGHAND
+    | CLONE_THREAD
+    | CLONE_SYSVSEM
+    | CLONE_SETTLS
+    | CLONE_PARENT_SETTID
+    | CLONE_CHILD_CLEARTID
+    | CLONE_DETACHED
+    | CLONE_CHILD_SETTID;
+
+const FUTEX_WAIT: u32 = 0;
+const FUTEX_WAKE: u32 = 1;
+const FUTEX_REQUEUE: u32 = 3;
+const FUTEX_CMP_REQUEUE: u32 = 4;
+const FUTEX_WAKE_OP: u32 = 5;
+const FUTEX_WAIT_BITSET: u32 = 9;
+const FUTEX_WAKE_BITSET: u32 = 10;
+const FUTEX_PRIVATE_FLAG: u32 = 128;
+const FUTEX_CLOCK_REALTIME: u32 = 256;
+const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
+const FUTEX_WAITERS: u32 = 0x8000_0000;
+const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 
 // Linux auxv tags
 const AT_NULL: u64 = 0;
@@ -278,6 +317,15 @@ struct PipeChannel {
     read_wq: WaitQueue,
 }
 
+type FutexKey = (u64, u64);
+
+#[derive(Clone, Copy, Debug)]
+struct FutexWaiter {
+    tid: i32,
+    key: FutexKey,
+    bitset: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaitReason {
     TtyRead,
@@ -286,6 +334,22 @@ enum WaitReason {
     WaitChild,
     Sleep(Instant),
     Poll { deadline: Option<Instant> },
+    Futex { key: FutexKey, deadline: Option<Instant> },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ThreadCloneRequest {
+    child_tid: i32,
+    sp: u64,
+    boot_ptr: i64,
+    clear_child_tid: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ForkRequest {
+    parent_tid_ptr: Option<u64>,
+    child_tid_ptr: Option<u64>,
+    clear_child_tid: u64,
 }
 
 struct ExecRequest {
@@ -301,6 +365,25 @@ struct ZombieChild {
     wait_status: i32,
 }
 
+struct ThreadEntry {
+    tid: i32,
+    pid: i32,
+    entry_boot_ptr: Option<i64>,
+    frame_buf_addr: Option<u64>,
+    tls_base: Global,
+    stack_pointer: Global,
+    indirect_table: Option<Table>,
+    sig_blocked: u64,
+    sig_pending: u64,
+    clear_child_tid: u64,
+    robust_list_head: u64,
+    fiber_id: Option<u64>,
+    wait_reason: Option<WaitReason>,
+    thread_exit_code: Option<i32>,
+    fork_requested: Option<ForkRequest>,
+    clone_thread_requested: Option<ThreadCloneRequest>,
+}
+
 struct ProcessEntry {
     pid: i32,
     ppid: i32,
@@ -310,24 +393,21 @@ struct ProcessEntry {
     argv: Vec<String>,
     module: Module,
     memory: Memory,
-    tls_base: Global,
-    stack_pointer: Global,
-    indirect_table: Option<Table>,
+    mem_id: u64,
     kb_offset: u64,
     brk_pos: u64,
+    free_vmas: BTreeMap<u64, u64>,
+    mmap_tails: BTreeMap<u64, (u64, u64)>,
     fds: BTreeMap<i32, FdEntry>,
     cwd: String,
     umask: u32,
     sig_actions: SignalActions,
-    sig_blocked: u64,
     sig_pending: u64,
     stopped: bool,
     stop_report: Option<u8>,
     continue_report: bool,
-    fiber_id: Option<u64>,
-    wait_reason: Option<WaitReason>,
-    exit_status: Option<i32>,
-    fork_requested: bool,
+    threads: Vec<i32>,
+    group_exit_status: Option<i32>,
     exec_requested: Option<ExecRequest>,
 }
 
@@ -344,11 +424,15 @@ struct StoreState {
     module_cache: BTreeMap<[u8; 32], Module>,
     free_memories: Vec<Memory>,
     current_pid: i32,
+    current_tid: i32,
     next_pid: i32,
+    next_mem_id: u64,
     next_pipe_id: u32,
     next_ofd_id: u64,
     open_files: BTreeMap<u64, OpenFileDesc>,
     processes: BTreeMap<i32, ProcessEntry>,
+    threads: BTreeMap<i32, ThreadEntry>,
+    futex_waiters: VecDeque<FutexWaiter>,
     zombies: BTreeMap<i32, ZombieChild>,
     pipes: BTreeMap<u32, PipeChannel>,
     run_queue: VecDeque<i32>,
@@ -361,6 +445,18 @@ struct StoreState {
 }
 
 impl StoreState {
+    fn alloc_task_id(&mut self) -> i32 {
+        let id = self.next_pid;
+        self.next_pid = self.next_pid.saturating_add(1);
+        id
+    }
+
+    fn alloc_mem_id(&mut self) -> u64 {
+        let id = self.next_mem_id;
+        self.next_mem_id = self.next_mem_id.saturating_add(1);
+        id
+    }
+
     fn active_proc(&self) -> Result<&ProcessEntry, Errno> {
         self.processes.get(&self.current_pid).ok_or(Errno::Esrch)
     }
@@ -369,6 +465,22 @@ impl StoreState {
         self.processes
             .get_mut(&self.current_pid)
             .ok_or(Errno::Esrch)
+    }
+
+    fn active_thread(&self) -> Result<&ThreadEntry, Errno> {
+        self.threads.get(&self.current_tid).ok_or(Errno::Esrch)
+    }
+
+    fn active_thread_mut(&mut self) -> Result<&mut ThreadEntry, Errno> {
+        self.threads
+            .get_mut(&self.current_tid)
+            .ok_or(Errno::Esrch)
+    }
+
+    fn set_active_wait(&mut self, reason: WaitReason) {
+        if let Ok(t) = self.active_thread_mut() {
+            t.wait_reason = Some(reason);
+        }
     }
 
     fn alloc_ofd(&mut self, kind: OpenFileKind, status_flags: i32) -> u64 {
@@ -495,28 +607,83 @@ impl StoreState {
         }
     }
 
-    fn enqueue_runnable(&mut self, pid: i32) {
-        if !self.run_queue.contains(&pid) {
-            self.run_queue.push_back(pid);
+    fn enqueue_runnable(&mut self, tid: i32) {
+        if !self.run_queue.contains(&tid) {
+            self.run_queue.push_back(tid);
         }
     }
 
     fn wake_matching(&mut self, pred: impl Fn(WaitReason) -> bool) {
         let mut to_wake = Vec::new();
-        for (&pid, proc_entry) in &mut self.processes {
-            if proc_entry.stopped {
+        for (&tid, thread_entry) in &mut self.threads {
+            let is_stopped = self
+                .processes
+                .get(&thread_entry.pid)
+                .is_none_or(|p| p.stopped);
+            if is_stopped {
                 continue;
             }
-            if let Some(reason) = proc_entry.wait_reason {
+            if let Some(reason) = thread_entry.wait_reason {
                 if pred(reason) {
-                    proc_entry.wait_reason = None;
-                    to_wake.push(pid);
+                    thread_entry.wait_reason = None;
+                    to_wake.push(tid);
                 }
             }
         }
-        for pid in to_wake {
-            self.enqueue_runnable(pid);
+        for tid in to_wake {
+            self.enqueue_runnable(tid);
         }
+    }
+
+    fn futex_wake(&mut self, key: FutexKey, bitset: u32, max_wake: u32) -> u32 {
+        if max_wake == 0 || bitset == 0 {
+            return 0;
+        }
+        let mut woken = 0_u32;
+        let mut remaining = VecDeque::with_capacity(self.futex_waiters.len());
+        let mut woken_tids = Vec::new();
+        while let Some(w) = self.futex_waiters.pop_front() {
+            if woken < max_wake && w.key == key && (w.bitset & bitset) != 0 {
+                woken = woken.saturating_add(1);
+                woken_tids.push(w.tid);
+            } else {
+                remaining.push_back(w);
+            }
+        }
+        self.futex_waiters = remaining;
+        for tid in woken_tids {
+            let mut can_enqueue = false;
+            if let Some(t) = self.threads.get_mut(&tid) {
+                t.wait_reason = None;
+                can_enqueue = self.processes.get(&t.pid).is_some_and(|p| !p.stopped);
+            }
+            if can_enqueue {
+                self.enqueue_runnable(tid);
+            }
+        }
+        woken
+    }
+
+    fn futex_requeue(&mut self, from: FutexKey, to: FutexKey, max_move: u32) -> u32 {
+        if max_move == 0 || from == to {
+            return 0;
+        }
+        let mut moved = 0_u32;
+        for w in &mut self.futex_waiters {
+            if moved >= max_move {
+                break;
+            }
+            if w.key == from {
+                w.key = to;
+                moved = moved.saturating_add(1);
+                if let Some(t) = self.threads.get_mut(&w.tid) {
+                    if let Some(WaitReason::Futex { deadline, .. }) = t.wait_reason {
+                        t.wait_reason = Some(WaitReason::Futex { key: to, deadline });
+                    }
+                }
+            }
+        }
+        moved
     }
 
     fn send_signal_to_pid(&mut self, pid: i32, sig: u8) {
@@ -524,7 +691,7 @@ impl StoreState {
             return;
         }
         let mut wake_parent = None;
-        let mut should_wake_target = false;
+        let mut tids_to_wake = Vec::new();
         if let Some(p) = self.processes.get_mut(&pid) {
             if sig == SIGCONT {
                 p.stopped = false;
@@ -533,7 +700,11 @@ impl StoreState {
                     | sig_bit(crate::signal::SIGTSTP)
                     | sig_bit(crate::signal::SIGTTIN)
                     | sig_bit(crate::signal::SIGTTOU));
-                should_wake_target = true;
+                for &tid in &p.threads {
+                    if self.threads.get(&tid).is_some_and(|t| t.wait_reason.is_none()) {
+                        tids_to_wake.push(tid);
+                    }
+                }
                 wake_parent = Some(p.ppid);
             }
             let act = p.sig_actions.get(sig).unwrap_or_default();
@@ -541,16 +712,63 @@ impl StoreState {
                 || (act.handler == SIG_DFL && default_action(sig) == DefaultSignalAction::Ignore);
             if !ignored {
                 p.sig_pending |= sig_bit(sig);
-                if (p.sig_blocked & sig_bit(sig)) == 0 || sig == SIGKILL || sig == SIGSTOP {
-                    should_wake_target = true;
+                for &tid in &p.threads {
+                    let unmasked = self.threads.get(&tid).is_some_and(|t| {
+                        (t.sig_blocked & sig_bit(sig)) == 0 || sig == SIGKILL || sig == SIGSTOP
+                    });
+                    if unmasked {
+                        tids_to_wake.push(tid);
+                        break;
+                    }
                 }
             }
         }
-        if should_wake_target {
-            if let Some(p) = self.processes.get_mut(&pid) {
-                p.wait_reason = None;
+        for tid in tids_to_wake {
+            if let Some(t) = self.threads.get_mut(&tid) {
+                t.wait_reason = None;
             }
-            self.enqueue_runnable(pid);
+            self.enqueue_runnable(tid);
+        }
+        if let Some(ppid) = wake_parent {
+            self.wake_wait4_parent(ppid);
+        }
+    }
+
+    fn send_signal_to_tid(&mut self, tid: i32, sig: u8) {
+        if sig == 0 || sig > 64 {
+            return;
+        }
+        let Some(pid) = self.threads.get(&tid).map(|t| t.pid) else {
+            return;
+        };
+        let mut wake_parent = None;
+        let mut ignored = false;
+        if let Some(p) = self.processes.get_mut(&pid) {
+            if sig == SIGCONT {
+                p.stopped = false;
+                p.continue_report = true;
+                p.sig_pending &= !(sig_bit(SIGSTOP)
+                    | sig_bit(crate::signal::SIGTSTP)
+                    | sig_bit(crate::signal::SIGTTIN)
+                    | sig_bit(crate::signal::SIGTTOU));
+                wake_parent = Some(p.ppid);
+            }
+            let act = p.sig_actions.get(sig).unwrap_or_default();
+            ignored = act.handler == SIG_IGN
+                || (act.handler == SIG_DFL && default_action(sig) == DefaultSignalAction::Ignore);
+        }
+        let mut should_wake = sig == SIGCONT;
+        if !ignored {
+            if let Some(t) = self.threads.get_mut(&tid) {
+                t.sig_pending |= sig_bit(sig);
+                if (t.sig_blocked & sig_bit(sig)) == 0 || sig == SIGKILL || sig == SIGSTOP {
+                    t.wait_reason = None;
+                    should_wake = true;
+                }
+            }
+        }
+        if should_wake {
+            self.enqueue_runnable(tid);
         }
         if let Some(ppid) = wake_parent {
             self.wake_wait4_parent(ppid);
@@ -570,27 +788,44 @@ impl StoreState {
     }
 
     fn wake_wait4_parent(&mut self, ppid: i32) {
+        let mut tids_to_wake = Vec::new();
         if let Some(parent) = self.processes.get_mut(&ppid) {
             let chld_act = parent.sig_actions.get(SIGCHLD).unwrap_or_default();
             if chld_act.handler >= 2 {
                 parent.sig_pending |= sig_bit(SIGCHLD);
             }
-            if matches!(parent.wait_reason, Some(WaitReason::WaitChild | WaitReason::Poll { .. })) {
-                parent.wait_reason = None;
-                self.enqueue_runnable(ppid);
+            for &tid in &parent.threads {
+                if self.threads.get(&tid).is_some_and(|t| {
+                    matches!(
+                        t.wait_reason,
+                        Some(WaitReason::WaitChild | WaitReason::Poll { .. })
+                    ) || (chld_act.handler >= 2 && (t.sig_blocked & sig_bit(SIGCHLD)) == 0)
+                }) {
+                    tids_to_wake.push(tid);
+                }
             }
+        }
+        for tid in tids_to_wake {
+            if let Some(t) = self.threads.get_mut(&tid) {
+                t.wait_reason = None;
+            }
+            self.enqueue_runnable(tid);
         }
     }
 
     fn build_proc_view(&self) -> ProcView {
         let mut procs = BTreeMap::new();
         for (&pid, p) in &self.processes {
+            let any_running = p
+                .threads
+                .iter()
+                .any(|tid| self.threads.get(tid).is_some_and(|t| t.wait_reason.is_none()));
             let state = if p.stopped {
                 'T'
-            } else if p.wait_reason.is_some() {
-                'S'
-            } else {
+            } else if any_running {
                 'R'
+            } else {
+                'S'
             };
             let comm = p
                 .argv
@@ -659,12 +894,54 @@ impl StoreState {
     }
 }
 
+struct EpochTickerInner {
+    state: Mutex<EpochTickerState>,
+    cvar: Condvar,
+}
+
+struct EpochTickerState {
+    active_runs: usize,
+    shutdown: bool,
+}
+
+struct EpochRunGuard {
+    ticker: Arc<EpochTickerInner>,
+}
+
+impl EpochRunGuard {
+    fn enter(ticker: Arc<EpochTickerInner>) -> Self {
+        if let Ok(mut st) = ticker.state.lock() {
+            st.active_runs = st.active_runs.saturating_add(1);
+            ticker.cvar.notify_one();
+        }
+        Self { ticker }
+    }
+}
+
+impl Drop for EpochRunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.ticker.state.lock() {
+            st.active_runs = st.active_runs.saturating_sub(1);
+        }
+    }
+}
+
 /// Single OS runtime factory (`1 VM run = 1 vCPU = 1 wasmtime::Store`).
 pub struct WasmOs {
     engine: Engine,
     budget: Arc<MemoryBudget>,
+    ticker: Arc<EpochTickerInner>,
     bins: BTreeMap<String, Module>,
     bin_bytes: BTreeMap<String, Arc<[u8]>>,
+}
+
+impl Drop for WasmOs {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.ticker.state.lock() {
+            st.shutdown = true;
+            self.ticker.cvar.notify_all();
+        }
+    }
 }
 
 impl WasmOs {
@@ -680,6 +957,7 @@ impl WasmOs {
         cfg.wasm_multi_value(true);
         cfg.wasm_reference_types(true);
         cfg.wasm_simd(true);
+        cfg.epoch_interruption(true);
         cfg.max_wasm_stack(8 << 20);
         cfg.async_stack_size(16 << 20);
         cfg.memory_reservation(512 << 20);
@@ -687,9 +965,42 @@ impl WasmOs {
 
         let engine = Engine::new(&cfg)?;
         let budget = MemoryBudget::new(memory_limit_bytes);
+        let ticker = Arc::new(EpochTickerInner {
+            state: Mutex::new(EpochTickerState {
+                active_runs: 0,
+                shutdown: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        let ticker_bg = Arc::clone(&ticker);
+        let engine_bg = engine.clone();
+        let _ = std::thread::Builder::new()
+            .name("wasmos-epoch".into())
+            .spawn(move || loop {
+                let should_tick = {
+                    let Ok(mut guard) = ticker_bg.state.lock() else {
+                        break;
+                    };
+                    while !guard.shutdown && guard.active_runs == 0 {
+                        let Ok(next) = ticker_bg.cvar.wait(guard) else {
+                            return;
+                        };
+                        guard = next;
+                    }
+                    if guard.shutdown {
+                        break;
+                    }
+                    guard.active_runs > 0
+                };
+                if should_tick {
+                    std::thread::sleep(Duration::from_millis(2));
+                    engine_bg.increment_epoch();
+                }
+            });
         Ok(Self {
             engine,
             budget,
+            ticker,
             bins: BTreeMap::new(),
             bin_bytes: BTreeMap::new(),
         })
@@ -908,6 +1219,7 @@ impl WasmOs {
             }
         }
 
+        let _epoch_guard = EpochRunGuard::enter(Arc::clone(&self.ticker));
         let mut linker: Linker<StoreState> = Linker::new(&self.engine);
         register_wali_syscalls(&mut linker)?;
 
@@ -928,11 +1240,15 @@ impl WasmOs {
             module_cache: BTreeMap::new(),
             free_memories: Vec::new(),
             current_pid: 1,
+            current_tid: 1,
             next_pid: 2,
+            next_mem_id: 2,
             next_pipe_id: 1,
             next_ofd_id: 1,
             open_files: BTreeMap::new(),
             processes: BTreeMap::new(),
+            threads: BTreeMap::new(),
+            futex_waiters: VecDeque::new(),
             zombies: BTreeMap::new(),
             pipes: BTreeMap::new(),
             run_queue: VecDeque::new(),
@@ -999,6 +1315,8 @@ impl WasmOs {
 
         let mut store = Store::new(&self.engine, state);
         store.limiter_async(|s| &mut s.limiter);
+        store.set_epoch_deadline(1_000_000);
+        store.epoch_deadline_release_task_fiber(1);
 
         let spawned =
             spawn_fresh_image(&mut linker, &mut store, &module, argv, env).await?;
@@ -1006,8 +1324,29 @@ impl WasmOs {
             .instance
             .get_typed_func::<(), ()>(&mut store, "_start")
             .map_err(|_| KernelError::MissingExport("_start"))?;
-        let root_fiber = store.spawn_task_fiber(start_fn)?;
+        let root_fiber = store.spawn_task_fiber(start_fn, ())?;
 
+        store.data_mut().threads.insert(
+            1,
+            ThreadEntry {
+                tid: 1,
+                pid: 1,
+                entry_boot_ptr: None,
+                frame_buf_addr: None,
+                tls_base: spawned.tls_base,
+                stack_pointer: spawned.stack_pointer,
+                indirect_table: spawned.indirect_table,
+                sig_blocked: 0,
+                sig_pending: 0,
+                clear_child_tid: 0,
+                robust_list_head: 0,
+                fiber_id: Some(root_fiber),
+                wait_reason: None,
+                thread_exit_code: None,
+                fork_requested: None,
+                clone_thread_requested: None,
+            },
+        );
         store.data_mut().processes.insert(
             1,
             ProcessEntry {
@@ -1019,30 +1358,27 @@ impl WasmOs {
                 argv: argv.iter().map(|&s| s.to_string()).collect(),
                 module,
                 memory: spawned.memory,
-                tls_base: spawned.tls_base,
-                stack_pointer: spawned.stack_pointer,
-                indirect_table: spawned.indirect_table,
+                mem_id: 1,
                 kb_offset: spawned.kb_offset,
                 brk_pos: spawned.brk_start,
+                free_vmas: BTreeMap::new(),
+                mmap_tails: BTreeMap::new(),
                 fds: root_fds,
                 cwd: normalize_lexical(workdir),
                 umask: 0o022,
                 sig_actions: SignalActions::default(),
-                sig_blocked: 0,
                 sig_pending: 0,
                 stopped: false,
                 stop_report: None,
                 continue_report: false,
-                fiber_id: Some(root_fiber),
-                wait_reason: None,
-                exit_status: None,
-                fork_requested: false,
+                threads: vec![1],
+                group_exit_status: None,
                 exec_requested: None,
             },
         );
         store.data_mut().enqueue_runnable(1);
 
-        // 1-vCPU cooperative fiber scheduler loop inside our single `wasmtime::Store`!
+        // 1-vCPU cooperative & 2ms-epoch-preemptive fiber scheduler loop inside our single `wasmtime::Store`!
         while !store.data().processes.is_empty() {
             // 1. Drain non-blocking host TTY / resize events.
             if let Some(rx) = &mut input_rx {
@@ -1070,49 +1406,154 @@ impl WasmOs {
                     .wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
             }
 
-            // 2. Wake any expired `nanosleep` / `ppoll` / `pselect6` / `epoll_pwait` timers.
+            // 2. Wake any expired `nanosleep` / `ppoll` / `pselect6` / `epoll_pwait` / `futex` timers.
             let now = Instant::now();
             store.data_mut().wake_matching(|r| match r {
                 WaitReason::Sleep(dl) => now >= dl,
                 WaitReason::Poll {
                     deadline: Some(dl),
+                }
+                | WaitReason::Futex {
+                    deadline: Some(dl),
+                    ..
                 } => now >= dl,
                 _ => false,
             });
 
-            // 3. Step next runnable process fiber on our single vCPU!
-            if let Some(pid) = store.data_mut().run_queue.pop_front() {
-                let fiber_opt = {
+            // 3. Step next runnable thread fiber on our single vCPU!
+            if let Some(tid) = store.data_mut().run_queue.pop_front() {
+                let pre_step = {
                     let s = store.data_mut();
-                    s.current_pid = pid;
-                    match s.processes.get(&pid) {
-                        Some(p) if !p.stopped => p.fiber_id,
-                        _ => None,
+                    if let Some(t) = s.threads.get(&tid) {
+                        let pid = t.pid;
+                        s.current_tid = tid;
+                        s.current_pid = pid;
+                        let sig_blocked = t.sig_blocked;
+                        let fiber_id = t.fiber_id;
+                        if let Some(p) = s.processes.get(&pid) {
+                            if p.stopped {
+                                None
+                            } else {
+                                Some((pid, fiber_id, sig_blocked))
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
                 };
+                let Some((pid, fiber_opt, sig_blocked)) = pre_step else {
+                    continue;
+                };
+
+                // Preemptive fatal/stop signal check (handles `SIGINT` / `SIGKILL` / `SIGSTOP` even in tight `while (1) {}` loops!)
+                let preempt_action = {
+                    let s = store.data_mut();
+                    let combined = s.threads.get(&tid).map_or(0, |t| t.sig_pending)
+                        | s.processes.get(&pid).map_or(0, |p| p.sig_pending);
+                    let deliverable = combined & !sig_blocked;
+                    let mut chosen: Option<(u8, bool)> = None; // (sig, is_fatal_terminate)
+                    if (combined & sig_bit(SIGKILL)) != 0 {
+                        chosen = Some((SIGKILL, true));
+                    } else if (combined & sig_bit(SIGSTOP)) != 0 {
+                        chosen = Some((SIGSTOP, false));
+                    } else if deliverable != 0 {
+                        let mut rem = deliverable;
+                        while rem != 0 {
+                            let bit_idx = rem.trailing_zeros();
+                            let Ok(cand) = u8::try_from(bit_idx.saturating_add(1)) else {
+                                break;
+                            };
+                            rem &= !sig_bit(cand);
+                            let act = s
+                                .processes
+                                .get(&pid)
+                                .and_then(|p| p.sig_actions.get(cand))
+                                .unwrap_or_default();
+                            if act.handler == SIG_DFL {
+                                match default_action(cand) {
+                                    DefaultSignalAction::Terminate => {
+                                        chosen = Some((cand, true));
+                                        break;
+                                    }
+                                    DefaultSignalAction::Stop => {
+                                        chosen = Some((cand, false));
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if let Some((sig, false)) = chosen {
+                        if let Some(t) = s.threads.get_mut(&tid) {
+                            t.sig_pending &= !sig_bit(sig);
+                        }
+                        if let Some(p) = s.processes.get_mut(&pid) {
+                            p.sig_pending &= !sig_bit(sig);
+                            p.stopped = true;
+                            p.stop_report = Some(sig);
+                            let ppid = p.ppid;
+                            s.wake_wait4_parent(ppid);
+                        }
+                    }
+                    chosen
+                };
+                if let Some((sig, is_fatal)) = preempt_action {
+                    if is_fatal {
+                        finish_process(&mut store, pid, i32::from(sig)).await?;
+                        if pid == 1 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
                 let Some(fiber_id) = fiber_opt else {
                     continue;
                 };
 
+                store.set_epoch_deadline(1);
                 let step_res = store.step_task_fiber(fiber_id).await;
+                store.set_epoch_deadline(1_000_000);
 
-                // Inspect post-step transition (`exit`, `execve`, `fork`, `Suspended`, or normal return).
-                let (exit_status, fork_req, exec_req) = {
+                // Inspect post-step transition (`exit_group`, `exit`, `execve`, `thread_clone`, `fork`, `Suspended`, or `Completed`).
+                let (group_exit, thread_exit, exec_req, clone_req, fork_req) = {
                     let s = store.data_mut();
-                    if let Some(p) = s.processes.get_mut(&pid) {
+                    if let Some(t) = s.threads.get_mut(&tid) {
                         if matches!(step_res, Ok(FiberStep::Completed) | Err(_)) {
-                            p.fiber_id = None;
+                            t.fiber_id = None;
                         }
-                        (p.exit_status, p.fork_requested, p.exec_requested.take())
-                    } else {
-                        (None, false, None)
                     }
+                    let (g_exit, e_req) = if let Some(p) = s.processes.get_mut(&pid) {
+                        (p.group_exit_status, p.exec_requested.take())
+                    } else {
+                        (None, None)
+                    };
+                    let (t_exit, c_req, f_req) = if let Some(t) = s.threads.get_mut(&tid) {
+                        (
+                            t.thread_exit_code.take(),
+                            t.clone_thread_requested.take(),
+                            t.fork_requested.take(),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+                    (g_exit, t_exit, e_req, c_req, f_req)
                 };
 
-                if let Some(wstatus) = exit_status {
+                if let Some(wstatus) = group_exit {
                     finish_process(&mut store, pid, wstatus).await?;
-                    // If PID 1 (init / root shell) exited, shut down the VM session cleanly!
                     if pid == 1 {
+                        break;
+                    }
+                    continue;
+                }
+
+                if let Some(code) = thread_exit {
+                    let proc_exited = finish_single_thread(&mut store, tid, code).await?;
+                    if proc_exited && pid == 1 {
                         break;
                     }
                     continue;
@@ -1123,28 +1564,34 @@ impl WasmOs {
                     continue;
                 }
 
-                if fork_req {
+                if let Some(c_req) = clone_req {
                     let _ = step_res?;
-                    clone_forked_process(&mut linker, &mut store, pid).await?;
+                    spawn_cloned_thread(&mut linker, &mut store, pid, tid, c_req).await?;
+                    continue;
+                }
+
+                if let Some(f_req) = fork_req {
+                    let _ = step_res?;
+                    clone_forked_process(&mut linker, &mut store, pid, tid, f_req).await?;
                     continue;
                 }
 
                 match step_res {
                     Ok(FiberStep::Suspended) => {
-                        // Process yielded via `Caller::suspend_fiber`; if not waiting on anything
-                        // (e.g. `sched_yield`), re-queue at tail of `run_queue`.
-                        let still_runnable = store
-                            .data()
-                            .processes
-                            .get(&pid)
-                            .is_some_and(|p| !p.stopped && p.wait_reason.is_none());
+                        let still_runnable = {
+                            let s = store.data();
+                            s.threads.get(&tid).is_some_and(|t| {
+                                t.wait_reason.is_none()
+                                    && s.processes.get(&t.pid).is_some_and(|p| !p.stopped)
+                            })
+                        };
                         if still_runnable {
-                            store.data_mut().enqueue_runnable(pid);
+                            store.data_mut().enqueue_runnable(tid);
                         }
                     }
                     Ok(FiberStep::Completed) => {
-                        finish_process(&mut store, pid, 0).await?;
-                        if pid == 1 {
+                        let proc_exited = finish_single_thread(&mut store, tid, 0).await?;
+                        if proc_exited && pid == 1 {
                             break;
                         }
                     }
@@ -1153,23 +1600,40 @@ impl WasmOs {
                 continue;
             }
 
-            // 4. All live processes are blocked! Determine next wakeup event asynchronously.
+            // 4. All live threads are blocked! Determine next wakeup event asynchronously.
             let earliest_deadline = store
                 .data()
-                .processes
+                .threads
                 .values()
-                .filter(|p| !p.stopped)
-                .filter_map(|p| match p.wait_reason {
+                .filter(|t| {
+                    store
+                        .data()
+                        .processes
+                        .get(&t.pid)
+                        .is_some_and(|p| !p.stopped)
+                })
+                .filter_map(|t| match t.wait_reason {
                     Some(WaitReason::Sleep(dl)) => Some(dl),
-                    Some(WaitReason::Poll {
-                        deadline: Some(dl),
-                    }) => Some(dl),
+                    Some(
+                        WaitReason::Poll {
+                            deadline: Some(dl),
+                        }
+                        | WaitReason::Futex {
+                            deadline: Some(dl),
+                            ..
+                        },
+                    ) => Some(dl),
                     _ => None,
                 })
                 .min();
 
-            let has_net_waiters = store.data().processes.values().any(|p| {
-                !p.stopped && matches!(p.wait_reason, Some(WaitReason::NetIo | WaitReason::Poll { .. }))
+            let has_net_waiters = store.data().threads.values().any(|t| {
+                store
+                    .data()
+                    .processes
+                    .get(&t.pid)
+                    .is_some_and(|p| !p.stopped)
+                    && matches!(t.wait_reason, Some(WaitReason::NetIo | WaitReason::Poll { .. }))
             }) && !store.data().net.sockets.is_empty();
 
             match (&mut input_rx, earliest_deadline) {
@@ -1230,9 +1694,9 @@ impl WasmOs {
         // Abort any remaining background fibers (`sleep 100 &`) cleanly before dropping `Store`.
         let leftover_fibers: Vec<u64> = store
             .data_mut()
-            .processes
+            .threads
             .values_mut()
-            .filter_map(|p| p.fiber_id.take())
+            .filter_map(|t| t.fiber_id.take())
             .collect();
         for fid in leftover_fibers {
             store.abort_task_fiber(fid);
@@ -1375,12 +1839,30 @@ async fn exec_replace_process(
     pid: i32,
     req: ExecRequest,
 ) -> Result<(), KernelError> {
-    let old_mem = store
-        .data()
-        .processes
-        .get(&pid)
-        .map(|p| p.memory)
-        .ok_or_else(|| KernelError::ProcessFault("missing process on execve".into()))?;
+    let (old_mem, old_tids) = {
+        let p = store
+            .data()
+            .processes
+            .get(&pid)
+            .ok_or_else(|| KernelError::ProcessFault("missing process on execve".into()))?;
+        (p.memory, p.threads.clone())
+    };
+    let mut fibers_to_abort = Vec::new();
+    {
+        let s = store.data_mut();
+        s.run_queue.retain(|t| !old_tids.contains(t));
+        s.futex_waiters.retain(|w| !old_tids.contains(&w.tid));
+        for old_tid in old_tids {
+            if let Some(mut t) = s.threads.remove(&old_tid) {
+                if let Some(fid) = t.fiber_id.take() {
+                    fibers_to_abort.push(fid);
+                }
+            }
+        }
+    }
+    for fid in fibers_to_abort {
+        store.abort_task_fiber(fid);
+    }
     recycle_memory_slot(store, old_mem).await?;
 
     let argv_refs: Vec<&str> = req.argv.iter().map(String::as_str).collect();
@@ -1390,9 +1872,10 @@ async fn exec_replace_process(
         .instance
         .get_typed_func::<(), ()>(&mut *store, "_start")
         .map_err(|_| KernelError::MissingExport("_start"))?;
-    let new_fiber = store.spawn_task_fiber(start_fn)?;
+    let new_fiber = store.spawn_task_fiber(start_fn, ())?;
 
     let state = store.data_mut();
+    let new_mem_id = state.alloc_mem_id();
     let cloexec_fds: Vec<(i32, u64)> = {
         let p = state
             .processes
@@ -1407,6 +1890,27 @@ async fn exec_replace_process(
     for (_, ofd_id) in &cloexec_fds {
         state.release_ofd(*ofd_id);
     }
+    state.threads.insert(
+        pid,
+        ThreadEntry {
+            tid: pid,
+            pid,
+            entry_boot_ptr: None,
+            frame_buf_addr: None,
+            tls_base: spawned.tls_base,
+            stack_pointer: spawned.stack_pointer,
+            indirect_table: spawned.indirect_table,
+            sig_blocked: 0,
+            sig_pending: 0,
+            clear_child_tid: 0,
+            robust_list_head: 0,
+            fiber_id: Some(new_fiber),
+            wait_reason: None,
+            thread_exit_code: None,
+            fork_requested: None,
+            clone_thread_requested: None,
+        },
+    );
     let p = state
         .processes
         .get_mut(&pid)
@@ -1418,19 +1922,176 @@ async fn exec_replace_process(
     p.argv = req.argv;
     p.module = req.module;
     p.memory = spawned.memory;
-    p.tls_base = spawned.tls_base;
-    p.stack_pointer = spawned.stack_pointer;
-    p.indirect_table = spawned.indirect_table;
+    p.mem_id = new_mem_id;
     p.kb_offset = spawned.kb_offset;
     p.brk_pos = spawned.brk_start;
+    p.free_vmas.clear();
+    p.mmap_tails.clear();
     p.sig_actions.reset_on_exec();
-    p.fiber_id = Some(new_fiber);
-    p.wait_reason = None;
-    p.exit_status = None;
-    p.fork_requested = false;
+    p.threads = vec![pid];
+    p.group_exit_status = None;
     p.exec_requested = None;
     state.enqueue_runnable(pid);
     Ok(())
+}
+
+fn store_read_u32(store: &Store<StoreState>, mem: Memory, addr: u64) -> Option<u32> {
+    let data = mem.data(store);
+    let limit = u64::try_from(data.len()).ok()?;
+    let end = GuestAddr::new(addr).validate_range(4, limit).ok()?;
+    let s = usize::try_from(addr).ok()?;
+    let e = usize::try_from(end).ok()?;
+    let slice = data.get(s..e)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn store_read_u64(store: &Store<StoreState>, mem: Memory, addr: u64) -> Option<u64> {
+    let data = mem.data(store);
+    let limit = u64::try_from(data.len()).ok()?;
+    let end = GuestAddr::new(addr).validate_range(8, limit).ok()?;
+    let s = usize::try_from(addr).ok()?;
+    let e = usize::try_from(end).ok()?;
+    let slice = data.get(s..e)?;
+    let arr: [u8; 8] = slice.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}
+
+fn store_write_bytes(store: &mut Store<StoreState>, mem: Memory, addr: u64, bytes: &[u8]) -> bool {
+    let Ok(len_u64) = u64::try_from(bytes.len()) else {
+        return false;
+    };
+    let limit = u64::try_from(mem.data(&*store).len()).unwrap_or(0);
+    if GuestAddr::new(addr).validate_range(len_u64, limit).is_err() {
+        return false;
+    }
+    let Ok(off) = usize::try_from(addr) else {
+        return false;
+    };
+    mem.write(store, off, bytes).is_ok()
+}
+
+fn walk_robust_list(
+    store: &mut Store<StoreState>,
+    mem: Memory,
+    mem_id: u64,
+    tid: i32,
+    head: u64,
+) {
+    if head == 0 {
+        return;
+    }
+    let Some(first_entry) = store_read_u64(&*store, mem, head) else {
+        return;
+    };
+    let Some(off_u64) = store_read_u64(&*store, mem, head.saturating_add(8)) else {
+        return;
+    };
+    let Some(pending) = store_read_u64(&*store, mem, head.saturating_add(16)) else {
+        return;
+    };
+    let futex_offset = i64::from_ne_bytes(off_u64.to_ne_bytes());
+    let tid_u32 = u32::from_ne_bytes(tid.to_ne_bytes());
+
+    let mark_dead = |store: &mut Store<StoreState>, entry: u64| {
+        let entry_addr = entry & !1_u64;
+        if entry_addr == 0 {
+            return;
+        }
+        let futex_addr = entry_addr.wrapping_add_signed(futex_offset);
+        if (futex_addr & 3) != 0 {
+            return;
+        }
+        let Some(word) = store_read_u32(&*store, mem, futex_addr) else {
+            return;
+        };
+        if (word & FUTEX_TID_MASK) == tid_u32 {
+            let new_word = (word & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+            if store_write_bytes(store, mem, futex_addr, &new_word.to_le_bytes()) {
+                let _ = store.data_mut().futex_wake((mem_id, futex_addr), u32::MAX, 1);
+            }
+        }
+    };
+
+    if pending != 0 && (pending & !1_u64) != head {
+        mark_dead(store, pending);
+    }
+
+    let mut cur = first_entry;
+    for _ in 0..1024 {
+        let cur_addr = cur & !1_u64;
+        if cur_addr == 0 || cur_addr == head {
+            break;
+        }
+        let next_opt = store_read_u64(&*store, mem, cur_addr);
+        if cur_addr != (pending & !1_u64) {
+            mark_dead(store, cur);
+        }
+        let Some(next) = next_opt else {
+            break;
+        };
+        cur = next;
+    }
+}
+
+/// Terminates a single thread (`SYS_exit` or returning from thread entry).
+/// Returns `Ok(true)` if this was the last thread in the process (triggering `finish_process`).
+async fn finish_single_thread(
+    store: &mut Store<StoreState>,
+    tid: i32,
+    exit_code: i32,
+) -> Result<bool, KernelError> {
+    let removed_thread = {
+        let s = store.data_mut();
+        s.run_queue.retain(|&t| t != tid);
+        s.futex_waiters.retain(|w| w.tid != tid);
+        s.threads.remove(&tid)
+    };
+    let Some(mut thread_entry) = removed_thread else {
+        return Ok(false);
+    };
+    if let Some(fid) = thread_entry.fiber_id.take() {
+        store.abort_task_fiber(fid);
+    }
+
+    let pid = thread_entry.pid;
+    let proc_info = {
+        let s = store.data_mut();
+        if let Some(p) = s.processes.get_mut(&pid) {
+            p.threads.retain(|&t| t != tid);
+            Some((p.memory, p.mem_id, p.threads.is_empty()))
+        } else {
+            None
+        }
+    };
+    let Some((mem, mem_id, is_last_thread)) = proc_info else {
+        return Ok(false);
+    };
+
+    walk_robust_list(store, mem, mem_id, tid, thread_entry.robust_list_head);
+
+    if is_last_thread {
+        let wstatus = (exit_code & 0xff) << 8;
+        finish_process(store, pid, wstatus).await?;
+        return Ok(true);
+    }
+
+    // Recycle this thread's 64 KiB `fork` rewind `frame_buf` page back to `free_vmas`!
+    if let Some(fb_addr) = thread_entry.frame_buf_addr {
+        if let Some(p) = store.data_mut().processes.get_mut(&pid) {
+            insert_free_vma(&mut p.free_vmas, fb_addr, FORK_FRAME_BUF_BYTES);
+        }
+    }
+
+    // Wake `pthread_join` waiter via `CLONE_CHILD_CLEARTID` (`*clear_child_tid = 0` + `futex_wake`)!
+    if thread_entry.clear_child_tid != 0
+        && store_write_bytes(store, mem, thread_entry.clear_child_tid, &0_u32.to_le_bytes())
+    {
+        let _ = store
+            .data_mut()
+            .futex_wake((mem_id, thread_entry.clear_child_tid), u32::MAX, 1);
+    }
+    Ok(false)
 }
 
 async fn finish_process(
@@ -1442,7 +2103,20 @@ async fn finish_process(
     let Some(proc_entry) = removed else {
         return Ok(());
     };
-    if let Some(fid) = proc_entry.fiber_id {
+    let mut fibers_to_abort = Vec::new();
+    {
+        let s = store.data_mut();
+        s.run_queue.retain(|t| !proc_entry.threads.contains(t));
+        s.futex_waiters.retain(|w| !proc_entry.threads.contains(&w.tid));
+        for tid in &proc_entry.threads {
+            if let Some(mut t) = s.threads.remove(tid) {
+                if let Some(fid) = t.fiber_id.take() {
+                    fibers_to_abort.push(fid);
+                }
+            }
+        }
+    }
+    for fid in fibers_to_abort {
         store.abort_task_fiber(fid);
     }
     recycle_memory_slot(store, proc_entry.memory).await?;
@@ -1470,19 +2144,137 @@ async fn finish_process(
     Ok(())
 }
 
+async fn spawn_cloned_thread(
+    linker: &mut Linker<StoreState>,
+    store: &mut Store<StoreState>,
+    pid: i32,
+    parent_tid: i32,
+    req: ThreadCloneRequest,
+) -> Result<(), KernelError> {
+    let (module, mem, kb_offset, parent_blocked) = {
+        let s = store.data();
+        let p = s
+            .processes
+            .get(&pid)
+            .ok_or_else(|| KernelError::ProcessFault("missing process on thread clone".into()))?;
+        let sig_blocked = s.threads.get(&parent_tid).map_or(0, |t| t.sig_blocked);
+        (p.module.clone(), p.memory, p.kb_offset, sig_blocked)
+    };
+
+    let boot_u64 = u64::from_ne_bytes(req.boot_ptr.to_ne_bytes());
+    let wasm_tls = store_read_u64(&*store, mem, boot_u64.saturating_add(16)).unwrap_or(0);
+    if wasm_tls != 0 {
+        let _ = store_write_bytes(store, mem, boot_u64.saturating_add(16), &0_u64.to_le_bytes());
+    }
+
+    let reused_fb = store
+        .data_mut()
+        .processes
+        .get_mut(&pid)
+        .and_then(|p| take_free_vma(&mut p.free_vmas, FORK_FRAME_BUF_BYTES));
+    let frame_buf_start = if let Some(addr) = reused_fb {
+        let _ = zero_dirty_range(&mut *store, mem, addr, FORK_FRAME_BUF_BYTES);
+        addr
+    } else {
+        let old_pages = mem.grow_async(&mut *store, 1).await?;
+        old_pages.saturating_mul(WASM_PAGE_SIZE)
+    };
+    let frame_buf_end = frame_buf_start.saturating_add(FORK_FRAME_BUF_BYTES);
+
+    let instance = instantiate_with_memory(linker, &mut *store, &module, mem).await?;
+    let (tls_base, stack_pointer, indirect_table, _) =
+        extract_process_globals(&mut *store, &instance)?;
+    let sp_i64 = i64::from_ne_bytes(req.sp.to_ne_bytes());
+    stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
+
+    if wasm_tls != 0 {
+        let init_tls_fn = instance
+            .get_typed_func::<i64, ()>(&mut *store, "__wasm_init_tls")
+            .map_err(|_| KernelError::MissingExport("__wasm_init_tls"))?;
+        let wasm_tls_i64 = i64::from_ne_bytes(wasm_tls.to_ne_bytes());
+        init_tls_fn.call_async(&mut *store, wasm_tls_i64).await?;
+        init_kernel_block(
+            &mut *store,
+            mem,
+            &tls_base,
+            kb_offset,
+            frame_buf_start,
+            frame_buf_end,
+        )?;
+    }
+
+    let thread_start_fn = instance
+        .get_typed_func::<i64, ()>(&mut *store, "__submilli_thread_start")
+        .map_err(|_| KernelError::MissingExport("__submilli_thread_start"))?;
+    let child_fiber = store.spawn_task_fiber(thread_start_fn, req.boot_ptr)?;
+
+    let s = store.data_mut();
+    s.threads.insert(
+        req.child_tid,
+        ThreadEntry {
+            tid: req.child_tid,
+            pid,
+            entry_boot_ptr: Some(req.boot_ptr),
+            frame_buf_addr: Some(frame_buf_start),
+            tls_base,
+            stack_pointer,
+            indirect_table,
+            sig_blocked: parent_blocked,
+            sig_pending: 0,
+            clear_child_tid: req.clear_child_tid,
+            robust_list_head: 0,
+            fiber_id: Some(child_fiber),
+            wait_reason: None,
+            thread_exit_code: None,
+            fork_requested: None,
+            clone_thread_requested: None,
+        },
+    );
+    if let Some(p) = s.processes.get_mut(&pid) {
+        p.threads.push(req.child_tid);
+    }
+    s.enqueue_runnable(req.child_tid);
+    s.enqueue_runnable(parent_tid);
+    Ok(())
+}
+
+fn spawn_entry_fiber(
+    store: &mut Store<StoreState>,
+    instance: &Instance,
+    entry_boot_ptr: Option<i64>,
+) -> Result<u64, KernelError> {
+    if let Some(boot_ptr) = entry_boot_ptr {
+        let f = instance
+            .get_typed_func::<i64, ()>(&mut *store, "__submilli_thread_start")
+            .map_err(|_| KernelError::MissingExport("__submilli_thread_start"))?;
+        Ok(store.spawn_task_fiber(f, boot_ptr)?)
+    } else {
+        let f = instance
+            .get_typed_func::<(), ()>(&mut *store, "_start")
+            .map_err(|_| KernelError::MissingExport("_start"))?;
+        Ok(store.spawn_task_fiber(f, ())?)
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn clone_forked_process(
     linker: &mut Linker<StoreState>,
     store: &mut Store<StoreState>,
     parent_pid: i32,
+    calling_tid: i32,
+    fork_req: ForkRequest,
 ) -> Result<(), KernelError> {
     let (
         parent_module,
         parent_mem,
         parent_sp_val,
         parent_tls_val,
+        entry_boot_ptr,
+        calling_fb_addr,
         kb_offset,
         parent_brk,
+        parent_free_vmas,
+        parent_mmap_tails,
         parent_fds,
         parent_pgid,
         parent_sid,
@@ -1493,26 +2285,33 @@ async fn clone_forked_process(
         parent_exe,
         parent_argv,
     ) = {
-        let p = store
-            .data_mut()
+        let s = store.data();
+        let p = s
             .processes
-            .get_mut(&parent_pid)
-            .ok_or_else(|| KernelError::ProcessFault("missing parent on fork".into()))?;
-        p.fork_requested = false;
+            .get(&parent_pid)
+            .ok_or_else(|| KernelError::ProcessFault("missing parent process on fork".into()))?;
+        let t = s
+            .threads
+            .get(&calling_tid)
+            .ok_or_else(|| KernelError::ProcessFault("missing calling thread on fork".into()))?;
         (
             p.module.clone(),
             p.memory,
-            p.stack_pointer,
-            p.tls_base,
+            t.stack_pointer,
+            t.tls_base,
+            t.entry_boot_ptr,
+            t.frame_buf_addr,
             p.kb_offset,
             p.brk_pos,
+            p.free_vmas.clone(),
+            p.mmap_tails.clone(),
             p.fds.clone(),
             p.pgid,
             p.sid,
             p.cwd.clone(),
             p.umask,
             p.sig_actions.clone(),
-            p.sig_blocked,
+            t.sig_blocked,
             p.exe_path.clone(),
             p.argv.clone(),
         )
@@ -1524,45 +2323,83 @@ async fn clone_forked_process(
 
     let child_mem = allocate_or_reuse_memory(store, pages).await?;
 
-    let snapshot = parent_mem.data(&*store).to_vec();
-    child_mem.write(&mut *store, 0, &snapshot)?;
-    drop(snapshot);
+    // Copy page-by-page skipping all-zero 64 KiB pages so untouched thread stacks stay uncommitted!
+    let page_len = usize::try_from(WASM_PAGE_SIZE).unwrap_or(65_536);
+    let mut page_buf = vec![0_u8; page_len];
+    for page_idx in 0..pages {
+        let byte_off_u64 = page_idx.saturating_mul(WASM_PAGE_SIZE);
+        let Ok(byte_off) = usize::try_from(byte_off_u64) else {
+            break;
+        };
+        let has_nonzero = {
+            let data = parent_mem.data(&*store);
+            let Some(src) = data.get(byte_off..byte_off.saturating_add(page_len)) else {
+                break;
+            };
+            if src.iter().any(|&b| b != 0) {
+                page_buf.copy_from_slice(src);
+                true
+            } else {
+                false
+            }
+        };
+        if has_nonzero {
+            child_mem.write(&mut *store, byte_off, &page_buf)?;
+        }
+    }
+    drop(page_buf);
 
-    // Re-instantiate both parent (for clean unwind/rewind re-entry) and child on their respective memories.
+    // Re-instantiate ONLY the calling thread on `parent_mem` (sibling threads stay untouched!),
+    // and instantiate the single cloned thread in the child process on `child_mem`.
     let parent_instance =
         instantiate_with_memory(linker, &mut *store, &parent_module, parent_mem).await?;
     let (p_tls, p_sp, p_tab, _) = extract_process_globals(&mut *store, &parent_instance)?;
     p_sp.set(&mut *store, Val::I64(sp_i64))?;
     p_tls.set(&mut *store, Val::I64(tls_i64))?;
-    let p_start = parent_instance
-        .get_typed_func::<(), ()>(&mut *store, "_start")
-        .map_err(|_| KernelError::MissingExport("_start"))?;
-    let parent_fiber = store.spawn_task_fiber(p_start)?;
+    let parent_fiber = spawn_entry_fiber(store, &parent_instance, entry_boot_ptr)?;
 
     let child_instance =
         instantiate_with_memory(linker, &mut *store, &parent_module, child_mem).await?;
     let (child_tls, child_sp, child_tab, _) = extract_process_globals(&mut *store, &child_instance)?;
     child_sp.set(&mut *store, Val::I64(sp_i64))?;
     child_tls.set(&mut *store, Val::I64(tls_i64))?;
-    let c_start = child_instance
-        .get_typed_func::<(), ()>(&mut *store, "_start")
-        .map_err(|_| KernelError::MissingExport("_start"))?;
-    let child_fiber = store.spawn_task_fiber(c_start)?;
+    let child_fiber = spawn_entry_fiber(store, &child_instance, entry_boot_ptr)?;
 
     let child_pid = {
         let s = store.data_mut();
-        let id = s.next_pid;
-        s.next_pid = s.next_pid.saturating_add(1);
+        let id = s.alloc_task_id();
+        let child_mem_id = s.alloc_mem_id();
         for entry in parent_fds.values() {
             let ofd_id = entry.ofd_id;
             s.retain_ofd(ofd_id);
         }
-        if let Some(parent_proc) = s.processes.get_mut(&parent_pid) {
-            parent_proc.tls_base = p_tls;
-            parent_proc.stack_pointer = p_sp;
-            parent_proc.indirect_table = p_tab;
-            parent_proc.fiber_id = Some(parent_fiber);
+        if let Some(parent_thread) = s.threads.get_mut(&calling_tid) {
+            parent_thread.tls_base = p_tls;
+            parent_thread.stack_pointer = p_sp;
+            parent_thread.indirect_table = p_tab;
+            parent_thread.fiber_id = Some(parent_fiber);
         }
+        s.threads.insert(
+            id,
+            ThreadEntry {
+                tid: id,
+                pid: id,
+                entry_boot_ptr,
+                frame_buf_addr: calling_fb_addr,
+                tls_base: child_tls,
+                stack_pointer: child_sp,
+                indirect_table: child_tab,
+                sig_blocked: parent_blocked,
+                sig_pending: 0,
+                clear_child_tid: fork_req.clear_child_tid,
+                robust_list_head: 0,
+                fiber_id: Some(child_fiber),
+                wait_reason: None,
+                thread_exit_code: None,
+                fork_requested: None,
+                clone_thread_requested: None,
+            },
+        );
         s.processes.insert(
             id,
             ProcessEntry {
@@ -1574,32 +2411,35 @@ async fn clone_forked_process(
                 argv: parent_argv,
                 module: parent_module,
                 memory: child_mem,
-                tls_base: child_tls,
-                stack_pointer: child_sp,
-                indirect_table: child_tab,
+                mem_id: child_mem_id,
                 kb_offset,
                 brk_pos: parent_brk,
+                free_vmas: parent_free_vmas,
+                mmap_tails: parent_mmap_tails,
                 fds: parent_fds,
                 cwd: parent_cwd,
                 umask: parent_umask,
                 sig_actions: parent_sigs,
-                sig_blocked: parent_blocked,
                 sig_pending: 0,
                 stopped: false,
                 stop_report: None,
                 continue_report: false,
-                fiber_id: Some(child_fiber),
-                wait_reason: None,
-                exit_status: None,
-                fork_requested: false,
+                threads: vec![id],
+                group_exit_status: None,
                 exec_requested: None,
             },
         );
-        // Schedule child then parent; with fibers both can block/interleave freely!
         s.enqueue_runnable(id);
-        s.enqueue_runnable(parent_pid);
+        s.enqueue_runnable(calling_tid);
         id
     };
+
+    if let Some(ptid_ptr) = fork_req.parent_tid_ptr {
+        let _ = store_write_bytes(store, parent_mem, ptid_ptr, &child_pid.to_le_bytes());
+    }
+    if let Some(ctid_ptr) = fork_req.child_tid_ptr {
+        let _ = store_write_bytes(store, child_mem, ctid_ptr, &child_pid.to_le_bytes());
+    }
 
     let kb_addr = u64::from_ne_bytes(tls_i64.to_ne_bytes()).saturating_add(kb_offset);
     set_rewind_result(store, parent_mem, kb_addr, i64::from(child_pid))?;
@@ -1640,6 +2480,12 @@ async fn instantiate_with_memory(
 
 fn register_wali_syscalls(linker: &mut Linker<StoreState>) -> Result<(), KernelError> {
     let engine = linker.engine().clone();
+    let yield_ty = FuncType::new(&engine, [], []);
+    linker.func_new("submilli", "yield", yield_ty, |mut caller, _args, _results| {
+        let _ = check_and_deliver_signals(&mut caller, false, false)?;
+        caller.suspend_fiber()?;
+        Ok(())
+    })?;
     for spec in SYSCALL_SPECS {
         let params: Vec<ValType> = spec
             .params
@@ -1692,29 +2538,54 @@ fn arg_u64(args: &[Val], idx: usize) -> u64 {
     }
 }
 
-/// Delivers any pending unmasked signals on the calling process's fiber.
-/// Returns `Ok(true)` if a caught signal without `SA_RESTART` interrupted a blocking wait (`EINTR`).
+/// Delivers any pending unmasked signals on the calling thread's fiber.
+/// Returns `Ok(true)` if a caught signal interrupted a blocking wait (`EINTR`).
 fn check_and_deliver_signals(
     caller: &mut Caller<'_, StoreState>,
     in_blocking_wait: bool,
+    always_interrupt: bool,
 ) -> wasmtime::Result<bool> {
     let mut interrupted = false;
     loop {
         let next_sig = {
-            let Ok(p) = caller.data_mut().active_proc_mut() else {
+            let s = caller.data_mut();
+            let cur_pid = s.current_pid;
+            let cur_tid = s.current_tid;
+            let (Some(sig_blocked), Some(table_opt)) = s
+                .threads
+                .get(&cur_tid)
+                .map(|t| (Some(t.sig_blocked), Some(t.indirect_table)))
+                .unwrap_or((None, None))
+            else {
                 return Ok(false);
             };
-            let Some(sig) = dequeue_unmasked(&mut p.sig_pending, p.sig_blocked) else {
+            let from_thread = s
+                .threads
+                .get_mut(&cur_tid)
+                .and_then(|t| dequeue_unmasked(&mut t.sig_pending, sig_blocked));
+            let sig = if let Some(sig) = from_thread {
+                sig
+            } else if let Some(sig) = s
+                .processes
+                .get_mut(&cur_pid)
+                .and_then(|p| dequeue_unmasked(&mut p.sig_pending, sig_blocked))
+            {
+                sig
+            } else {
                 break;
             };
-            let act = p.sig_actions.get(sig).unwrap_or_default();
-            (sig, act, p.indirect_table)
+            let act = s
+                .processes
+                .get(&cur_pid)
+                .and_then(|p| p.sig_actions.get(sig))
+                .unwrap_or_default();
+            (sig, act, table_opt)
         };
         let (sig, act, table_opt) = next_sig;
 
         if sig == SIGKILL {
             if let Ok(p) = caller.data_mut().active_proc_mut() {
-                p.exit_status = Some(i32::from(SIGKILL));
+                p.group_exit_status = Some(i32::from(SIGKILL));
             }
             return Err(wasmtime::Error::msg("process_killed"));
         }
@@ -1740,7 +2611,7 @@ fn check_and_deliver_signals(
                 DefaultSignalAction::Ignore | DefaultSignalAction::Continue => continue,
                 DefaultSignalAction::Terminate => {
                     if let Ok(p) = caller.data_mut().active_proc_mut() {
-                        p.exit_status = Some(i32::from(sig));
+                        p.group_exit_status = Some(i32::from(sig));
                     }
                     return Err(wasmtime::Error::msg("process_signal_terminated"));
                 }
@@ -1749,18 +2620,25 @@ fn check_and_deliver_signals(
         }
 
         // Invoke user C signal handler (`handler >= 2`) through `__indirect_function_table`!
-        let saved_blocked = if let Ok(p) = caller.data_mut().active_proc_mut() {
-            let old = p.sig_blocked;
-            p.sig_blocked |= act.mask;
-            if (act.flags & SA_NODEFER) == 0 {
-                p.sig_blocked |= sig_bit(sig);
-            }
+        let saved_blocked = {
+            let s = caller.data_mut();
+            let cur_pid = s.current_pid;
+            let cur_tid = s.current_tid;
             if (act.flags & SA_RESETHAND) != 0 {
-                let _ = p.sig_actions.set(sig, KSigAction::default());
+                if let Some(p) = s.processes.get_mut(&cur_pid) {
+                    let _ = p.sig_actions.set(sig, KSigAction::default());
+                }
             }
-            old
-        } else {
-            0
+            if let Some(t) = s.threads.get_mut(&cur_tid) {
+                let old = t.sig_blocked;
+                t.sig_blocked |= act.mask;
+                if (act.flags & SA_NODEFER) == 0 {
+                    t.sig_blocked |= sig_bit(sig);
+                }
+                old
+            } else {
+                0
+            }
         };
 
         if let Some(table) = table_opt {
@@ -1776,18 +2654,18 @@ fn check_and_deliver_signals(
                 };
                 // Propagate `ThrownException` (`siglongjmp` out of signal handler!) directly back to Wasm!
                 if let Err(err) = call_res {
-                    if let Ok(p) = caller.data_mut().active_proc_mut() {
-                        p.sig_blocked = saved_blocked;
+                    if let Ok(t) = caller.data_mut().active_thread_mut() {
+                        t.sig_blocked = saved_blocked;
                     }
                     return Err(err);
                 }
             }
         }
 
-        if let Ok(p) = caller.data_mut().active_proc_mut() {
-            p.sig_blocked = saved_blocked;
+        if let Ok(t) = caller.data_mut().active_thread_mut() {
+            t.sig_blocked = saved_blocked;
         }
-        if in_blocking_wait && (act.flags & SA_RESTART) == 0 {
+        if in_blocking_wait && (always_interrupt || (act.flags & SA_RESTART) == 0) {
             interrupted = true;
         }
     }
@@ -1800,18 +2678,43 @@ fn dispatch_syscall(
     nr_opt: Option<u32>,
     args: &[Val],
 ) -> wasmtime::Result<i64> {
-    let _ = check_and_deliver_signals(caller, false)?;
+    let _ = check_and_deliver_signals(caller, false, false)?;
 
     match import_name {
-        "SYS_fork" | "SYS_vfork" => return sys_fork(caller),
+        "SYS_fork" | "SYS_vfork" => return sys_fork(caller, ForkRequest::default()),
         "SYS_clone" => {
+            let flags = arg_u64(args, 0);
             let child_stack = arg_u64(args, 1);
-            if child_stack == 0 {
-                return sys_fork(caller);
+            let ptid_ptr = arg_u64(args, 2);
+            let ctid_ptr = arg_u64(args, 4);
+            let is_vfork = (flags & (CLONE_VM | CLONE_VFORK)) == (CLONE_VM | CLONE_VFORK);
+            if ((flags & CLONE_VM) == 0 || is_vfork) && child_stack == 0 {
+                let fork_req = ForkRequest {
+                    parent_tid_ptr: ((flags & CLONE_PARENT_SETTID) != 0 && ptid_ptr != 0)
+                        .then_some(ptid_ptr),
+                    child_tid_ptr: ((flags & CLONE_CHILD_SETTID) != 0 && ctid_ptr != 0)
+                        .then_some(ctid_ptr),
+                    clear_child_tid: if (flags & CLONE_CHILD_CLEARTID) != 0 {
+                        ctid_ptr
+                    } else {
+                        0
+                    },
+                };
+                return sys_fork(caller, fork_req);
             }
             return Ok(Errno::Enosys.to_syscall_ret());
         }
-        "SYS_thread_clone" => return Ok(Errno::Enosys.to_syscall_ret()),
+        "SYS_thread_clone" => {
+            let flags = arg_u64(args, 0);
+            let sp = arg_u64(args, 1);
+            let ptid_ptr = arg_u64(args, 2);
+            let boot_u64 = arg_u64(args, 3);
+            let ctid_ptr = arg_u64(args, 4);
+            return match sys_thread_clone(caller, flags, sp, ptid_ptr, boot_u64, ctid_ptr)? {
+                Ok(v) => Ok(v),
+                Err(errno) => Ok(errno.to_syscall_ret()),
+            };
+        }
         "SYS__syscall" => {
             let dyn_nr = u32::try_from(arg_u64(args, 0)).unwrap_or(u32::MAX);
             let sub_args = args.get(1..).unwrap_or(&[]);
@@ -1830,17 +2733,21 @@ fn dispatch_syscall(
         Ok(v) => v,
         Err(errno) => errno.to_syscall_ret(),
     };
-    let _ = check_and_deliver_signals(caller, false)?;
+    let _ = check_and_deliver_signals(caller, false, false)?;
     Ok(out)
 }
 
-fn sys_fork(caller: &mut Caller<'_, StoreState>) -> wasmtime::Result<i64> {
+fn sys_fork(caller: &mut Caller<'_, StoreState>, req: ForkRequest) -> wasmtime::Result<i64> {
     let (mem, tls_global, kb_offset) = {
-        let Ok(proc_entry) = caller.data_mut().active_proc_mut() else {
+        let s = caller.data_mut();
+        let Ok(mem_and_kb) = s.active_proc().map(|p| (p.memory, p.kb_offset)) else {
             return Ok(Errno::Esrch.to_syscall_ret());
         };
-        proc_entry.fork_requested = true;
-        (proc_entry.memory, proc_entry.tls_base, proc_entry.kb_offset)
+        let Ok(t) = s.active_thread_mut() else {
+            return Ok(Errno::Esrch.to_syscall_ret());
+        };
+        t.fork_requested = Some(req);
+        (mem_and_kb.0, t.tls_base, mem_and_kb.1)
     };
     let tls_val = u64::from_ne_bytes(
         tls_global
@@ -1859,6 +2766,54 @@ fn sys_fork(caller: &mut Caller<'_, StoreState>) -> wasmtime::Result<i64> {
         &kernel_block::STATE_UNWINDING.to_le_bytes(),
     )?;
     Ok(0)
+}
+
+fn sys_thread_clone(
+    caller: &mut Caller<'_, StoreState>,
+    flags: u64,
+    sp: u64,
+    ptid_ptr: u64,
+    boot_u64: u64,
+    ctid_ptr: u64,
+) -> wasmtime::Result<Result<i64, Errno>> {
+    let required = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+    if (flags & required) != required || (flags & !(THREAD_CLONE_FLAGS | CSIGNAL)) != 0 {
+        return Ok(Err(Errno::Einval));
+    }
+    if sp == 0 || boot_u64 == 0 {
+        return Ok(Err(Errno::Einval));
+    }
+    let mem = match caller.data().active_proc() {
+        Ok(p) => p.memory,
+        Err(e) => return Ok(Err(e)),
+    };
+    let child_tid = caller.data_mut().alloc_task_id();
+    if (flags & CLONE_PARENT_SETTID) != 0 && ptid_ptr != 0 {
+        if let Err(e) = guest_write(caller, mem, ptid_ptr, &child_tid.to_le_bytes()) {
+            return Ok(Err(e));
+        }
+    }
+    if (flags & CLONE_CHILD_SETTID) != 0 && ctid_ptr != 0 {
+        if let Err(e) = guest_write(caller, mem, ctid_ptr, &child_tid.to_le_bytes()) {
+            return Ok(Err(e));
+        }
+    }
+    let clear_child_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 {
+        ctid_ptr
+    } else {
+        0
+    };
+    let boot_ptr = i64::from_ne_bytes(boot_u64.to_ne_bytes());
+    if let Ok(t) = caller.data_mut().active_thread_mut() {
+        t.clone_thread_requested = Some(ThreadCloneRequest {
+            child_tid,
+            sp,
+            boot_ptr,
+            clear_child_tid,
+        });
+    }
+    caller.suspend_fiber()?;
+    Ok(Ok(i64::from(child_tid)))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2066,32 +3021,85 @@ fn dispatch_by_nr(
         // sync / fsync / fdatasync / utimensat
         81..=83 | 88 => Ok(Ok(0)),
         // exit / exit_group
-        93 | 94 => {
+        93 => {
+            let code = arg_i32(args, 0);
+            if let Ok(t) = caller.data_mut().active_thread_mut() {
+                t.thread_exit_code = Some(code);
+            }
+            Err(wasmtime::Error::msg("thread_exit"))
+        }
+        94 => {
             let code = arg_i32(args, 0);
             if let Ok(p) = caller.data_mut().active_proc_mut() {
-                p.exit_status = Some((code & 0xff) << 8);
+                p.group_exit_status = Some((code & 0xff) << 8);
             }
             Err(wasmtime::Error::msg("process_exit"))
         }
-        // set_tid_address
-        96 => Ok(caller.data().active_proc().map(|p| i64::from(p.pid))),
-        // set_robust_list
-        99 => Ok(Ok(0)),
+        // set_tid_address(tidptr)
+        96 => {
+            let tidptr = arg_u64(args, 0);
+            let res = caller.data_mut().active_thread_mut().map(|t| {
+                t.clear_child_tid = tidptr;
+                i64::from(t.tid)
+            });
+            Ok(res)
+        }
+        // futex(uaddr, op, val, timeout|val2, uaddr2, val3)
+        98 => sys_futex(
+            caller,
+            arg_u64(args, 0),
+            arg_i32(args, 1),
+            arg_i32(args, 2),
+            arg_u64(args, 3),
+            arg_u64(args, 4),
+            arg_i32(args, 5),
+        ),
+        // set_robust_list / get_robust_list
+        99 => Ok(sys_set_robust_list(
+            caller,
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+        )),
+        100 => Ok(sys_get_robust_list(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+        )),
         // nanosleep / setitimer / clock_gettime / clock_getres / clock_nanosleep
         101 => sys_nanosleep(caller, arg_u64(args, 0)),
         103 => Ok(sys_setitimer(caller, arg_u64(args, 2))),
         113 => Ok(sys_clock_gettime(caller, arg_i32(args, 0), arg_u64(args, 1))),
         114 => Ok(sys_clock_getres(caller, arg_u64(args, 1))),
-        115 => sys_nanosleep(caller, arg_u64(args, 2)),
-        // sched_yield
+        115 => sys_clock_nanosleep(
+            caller,
+            arg_i32(args, 0),
+            arg_i32(args, 1),
+            arg_u64(args, 2),
+        ),
+        // sched_setparam..sched_getaffinity / sched_yield / sched_get_priority_max..sched_rr_get_interval
+        118..=120 | 122 | 125 | 126 => Ok(Ok(0)),
+        121 => Ok(sys_sched_getparam(caller, arg_i32(args, 0), arg_u64(args, 1))),
+        123 => Ok(sys_sched_getaffinity(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+        )),
         124 => {
             caller.suspend_fiber()?;
             Ok(Ok(0))
         }
+        127 => Ok(sys_sched_rr_get_interval(caller, arg_u64(args, 1))),
         // kill / tkill / tgkill
         129 => Ok(sys_kill(caller, arg_i32(args, 0), arg_i32(args, 1))),
-        130 => Ok(sys_kill(caller, arg_i32(args, 0), arg_i32(args, 1))),
-        131 => Ok(sys_kill(caller, arg_i32(args, 1), arg_i32(args, 2))),
+        130 => Ok(sys_tkill(caller, None, arg_i32(args, 0), arg_i32(args, 1))),
+        131 => Ok(sys_tkill(
+            caller,
+            Some(arg_i32(args, 0)),
+            arg_i32(args, 1),
+            arg_i32(args, 2),
+        )),
         // sigaltstack
         132 => Ok(Ok(0)),
         // rt_sigsuspend(mask_ptr, sigsetsize)
@@ -2146,10 +3154,13 @@ fn dispatch_by_nr(
             });
             Ok(old)
         }
+        // getcpu(cpu_ptr, node_ptr, tcache)
+        168 => Ok(sys_getcpu(caller, arg_u64(args, 0), arg_u64(args, 1))),
         // gettimeofday
         169 => Ok(sys_gettimeofday(caller, arg_u64(args, 0))),
         // getpid / gettid
-        172 | 178 => Ok(caller.data().active_proc().map(|p| i64::from(p.pid))),
+        172 => Ok(caller.data().active_proc().map(|p| i64::from(p.pid))),
+        178 => Ok(caller.data().active_thread().map(|t| i64::from(t.tid))),
         // getppid
         173 => Ok(caller.data().active_proc().map(|p| i64::from(p.ppid))),
         // getuid / geteuid / getgid / getegid
@@ -2274,9 +3285,16 @@ fn dispatch_by_nr(
         ),
         // brk / munmap / execve / mmap / mprotect / madvise
         214 => Ok(sys_brk(caller, arg_u64(args, 0))),
-        215 => Ok(Ok(0)),
+        215 => Ok(sys_munmap(caller, arg_u64(args, 0), arg_u64(args, 1))),
         221 => sys_execve(caller, arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2)),
-        222 => Ok(sys_mmap(caller, arg_u64(args, 1), arg_i32(args, 3), arg_i32(args, 4), arg_u64(args, 5))),
+        222 => Ok(sys_mmap(
+            caller,
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_i32(args, 3),
+            arg_i32(args, 4),
+            arg_u64(args, 5),
+        )),
         226 | 233 => Ok(Ok(0)),
         // wait4(pid, status_ptr, options, rusage)
         260 => sys_wait4(
@@ -3201,7 +4219,7 @@ fn sys_read(
 ) -> wasmtime::Result<Result<i64, Errno>> {
     let max_len = usize::try_from(count).unwrap_or(usize::MAX).min(1 << 20);
     loop {
-        if check_and_deliver_signals(caller, true)? {
+        if check_and_deliver_signals(caller, true, false)? {
             return Ok(Err(Errno::Eintr));
         }
 
@@ -3330,9 +4348,7 @@ fn sys_read(
             OpenFileKind::EventFd(_) => WaitReason::Poll { deadline: None },
             _ => WaitReason::TtyRead,
         };
-        if let Ok(p) = caller.data_mut().active_proc_mut() {
-            p.wait_reason = Some(wait_reason);
-        }
+        caller.data_mut().set_active_wait(wait_reason);
         caller.suspend_fiber()?;
     }
 }
@@ -3744,7 +4760,7 @@ fn sys_ppoll(
     };
 
     loop {
-        if check_and_deliver_signals(caller, true)? {
+        if check_and_deliver_signals(caller, true, false)? {
             return Ok(Err(Errno::Eintr));
         }
         let mem = match caller.data().active_proc() {
@@ -3791,9 +4807,7 @@ fn sys_ppoll(
             return Ok(Ok(ready_count));
         }
 
-        if let Ok(p) = caller.data_mut().active_proc_mut() {
-            p.wait_reason = Some(WaitReason::Poll { deadline });
-        }
+        caller.data_mut().set_active_wait(WaitReason::Poll { deadline });
         caller.suspend_fiber()?;
     }
 }
@@ -3839,7 +4853,7 @@ fn sys_pselect6(
     };
 
     loop {
-        if check_and_deliver_signals(caller, true)? {
+        if check_and_deliver_signals(caller, true, false)? {
             return Ok(Err(Errno::Eintr));
         }
         let mut out_r = vec![0_u8; set_bytes];
@@ -3892,9 +4906,7 @@ fn sys_pselect6(
             return Ok(Ok(ready));
         }
 
-        if let Ok(p) = caller.data_mut().active_proc_mut() {
-            p.wait_reason = Some(WaitReason::Poll { deadline });
-        }
+        caller.data_mut().set_active_wait(WaitReason::Poll { deadline });
         caller.suspend_fiber()?;
     }
 }
@@ -4158,15 +5170,376 @@ fn sys_nanosleep(caller: &mut Caller<'_, StoreState>, req_ptr: u64) -> wasmtime:
     };
 
     while Instant::now() < deadline {
-        if check_and_deliver_signals(caller, true)? {
+        if check_and_deliver_signals(caller, true, true)? {
             return Ok(Err(Errno::Eintr));
         }
-        if let Ok(p) = caller.data_mut().active_proc_mut() {
-            p.wait_reason = Some(WaitReason::Sleep(deadline));
-        }
+        caller.data_mut().set_active_wait(WaitReason::Sleep(deadline));
         caller.suspend_fiber()?;
     }
     Ok(Ok(0))
+}
+
+fn read_timespec_duration(caller: &Caller<'_, StoreState>, mem: Memory, ts_ptr: u64) -> Result<Duration, Errno> {
+    let raw = guest_read(caller, mem, ts_ptr, 16)?;
+    let secs = i64::from_le_bytes(
+        raw.get(0..8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(Errno::Efault)?,
+    );
+    let nsecs = i64::from_le_bytes(
+        raw.get(8..16)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(Errno::Efault)?,
+    );
+    if secs < 0 || !(0..1_000_000_000).contains(&nsecs) {
+        return Err(Errno::Einval);
+    }
+    Ok(Duration::new(
+        u64::try_from(secs).unwrap_or(0),
+        u32::try_from(nsecs).unwrap_or(0),
+    ))
+}
+
+fn compute_abs_deadline(state: &StoreState, realtime: bool, target: Duration) -> Instant {
+    let cur = if realtime {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::from_secs(1_700_000_000))
+    } else {
+        state.boot_instant.elapsed()
+    };
+    let delta = target.saturating_sub(cur);
+    Instant::now().checked_add(delta).unwrap_or_else(Instant::now)
+}
+
+fn sys_clock_nanosleep(
+    caller: &mut Caller<'_, StoreState>,
+    clk_id: i32,
+    flags: i32,
+    req_ptr: u64,
+) -> wasmtime::Result<Result<i64, Errno>> {
+    const TIMER_ABSTIME: i32 = 1;
+    if (flags & TIMER_ABSTIME) == 0 {
+        return sys_nanosleep(caller, req_ptr);
+    }
+    let mem = match caller.data().active_proc() {
+        Ok(p) => p.memory,
+        Err(e) => return Ok(Err(e)),
+    };
+    let target = match read_timespec_duration(caller, mem, req_ptr) {
+        Ok(d) => d,
+        Err(e) => return Ok(Err(e)),
+    };
+    let deadline = compute_abs_deadline(caller.data(), clk_id == 0, target);
+    while Instant::now() < deadline {
+        if check_and_deliver_signals(caller, true, true)? {
+            return Ok(Err(Errno::Eintr));
+        }
+        caller.data_mut().set_active_wait(WaitReason::Sleep(deadline));
+        caller.suspend_fiber()?;
+    }
+    Ok(Ok(0))
+}
+
+fn guest_read_u32(caller: &Caller<'_, StoreState>, mem: Memory, addr: u64) -> Result<u32, Errno> {
+    let raw = guest_read(caller, mem, addr, 4)?;
+    let arr: [u8; 4] = raw.get(..4).and_then(|s| s.try_into().ok()).ok_or(Errno::Efault)?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+#[allow(clippy::too_many_lines)]
+fn sys_futex(
+    caller: &mut Caller<'_, StoreState>,
+    uaddr: u64,
+    op_i32: i32,
+    val_i32: i32,
+    timeout_or_val2: u64,
+    uaddr2: u64,
+    val3_i32: i32,
+) -> wasmtime::Result<Result<i64, Errno>> {
+    if (uaddr & 3) != 0 {
+        return Ok(Err(Errno::Einval));
+    }
+    let (mem, mem_id) = match caller.data().active_proc() {
+        Ok(p) => (p.memory, p.mem_id),
+        Err(e) => return Ok(Err(e)),
+    };
+    let op = u32::from_ne_bytes(op_i32.to_ne_bytes());
+    let val = u32::from_ne_bytes(val_i32.to_ne_bytes());
+    let val3 = u32::from_ne_bytes(val3_i32.to_ne_bytes());
+    let realtime = (op & FUTEX_CLOCK_REALTIME) != 0;
+    let cmd = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    let key: FutexKey = (mem_id, uaddr);
+
+    match cmd {
+        FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+            let bitset = if cmd == FUTEX_WAIT { u32::MAX } else { val3 };
+            if bitset == 0 || (realtime && cmd == FUTEX_WAIT) {
+                return Ok(Err(Errno::Einval));
+            }
+            let cur = match guest_read_u32(caller, mem, uaddr) {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            };
+            if cur != val {
+                return Ok(Err(Errno::Eagain));
+            }
+            let deadline = if timeout_or_val2 == 0 {
+                None
+            } else {
+                let dur = match read_timespec_duration(caller, mem, timeout_or_val2) {
+                    Ok(d) => d,
+                    Err(e) => return Ok(Err(e)),
+                };
+                if cmd == FUTEX_WAIT {
+                    Some(Instant::now().checked_add(dur).unwrap_or_else(Instant::now))
+                } else {
+                    Some(compute_abs_deadline(caller.data(), realtime, dur))
+                }
+            };
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    return Ok(Err(Errno::Etimedout));
+                }
+            }
+
+            let my_tid = caller.data().current_tid;
+            caller.data_mut().futex_waiters.push_back(FutexWaiter {
+                tid: my_tid,
+                key,
+                bitset,
+            });
+
+            loop {
+                let cur_key = caller
+                    .data()
+                    .futex_waiters
+                    .iter()
+                    .find(|w| w.tid == my_tid)
+                    .map(|w| w.key);
+                let Some(wait_key) = cur_key else {
+                    // Woken explicitly by `FUTEX_WAKE` / `clear_child_tid`!
+                    return Ok(Ok(0));
+                };
+                if check_and_deliver_signals(caller, true, true)? {
+                    caller.data_mut().futex_waiters.retain(|w| w.tid != my_tid);
+                    return Ok(Err(Errno::Eintr));
+                }
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    caller.data_mut().futex_waiters.retain(|w| w.tid != my_tid);
+                    return Ok(Err(Errno::Etimedout));
+                }
+                caller.data_mut().set_active_wait(WaitReason::Futex {
+                    key: wait_key,
+                    deadline,
+                });
+                if let Err(err) = caller.suspend_fiber() {
+                    caller.data_mut().futex_waiters.retain(|w| w.tid != my_tid);
+                    return Err(err);
+                }
+            }
+        }
+        FUTEX_WAKE | FUTEX_WAKE_BITSET => {
+            let bitset = if cmd == FUTEX_WAKE { u32::MAX } else { val3 };
+            if bitset == 0 {
+                return Ok(Err(Errno::Einval));
+            }
+            let woken = caller.data_mut().futex_wake(key, bitset, val);
+            Ok(Ok(i64::from(woken)))
+        }
+        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
+            if (uaddr2 & 3) != 0 {
+                return Ok(Err(Errno::Einval));
+            }
+            if cmd == FUTEX_CMP_REQUEUE {
+                let cur = match guest_read_u32(caller, mem, uaddr) {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Err(e)),
+                };
+                if cur != val3 {
+                    return Ok(Err(Errno::Eagain));
+                }
+            }
+            let max_requeue = u32::try_from(timeout_or_val2 & 0xffff_ffff).unwrap_or(0);
+            let target_key: FutexKey = (mem_id, uaddr2);
+            let woken = caller.data_mut().futex_wake(key, u32::MAX, val);
+            let moved = caller.data_mut().futex_requeue(key, target_key, max_requeue);
+            let ret = if cmd == FUTEX_CMP_REQUEUE {
+                woken.saturating_add(moved)
+            } else {
+                woken
+            };
+            Ok(Ok(i64::from(ret)))
+        }
+        FUTEX_WAKE_OP => {
+            if (uaddr2 & 3) != 0 {
+                return Ok(Err(Errno::Einval));
+            }
+            let old = match guest_read_u32(caller, mem, uaddr2) {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            };
+            let mut oparg = (val3 >> 12) & 0xfff;
+            if ((val3 >> 28) & 8) != 0 {
+                oparg = 1_u32.checked_shl(oparg).unwrap_or(0);
+            }
+            let new_val = match (val3 >> 28) & 7 {
+                0 => oparg,
+                1 => old.wrapping_add(oparg),
+                2 => old | oparg,
+                3 => old & !oparg,
+                4 => old ^ oparg,
+                _ => return Ok(Err(Errno::Enosys)),
+            };
+            if let Err(e) = guest_write(caller, mem, uaddr2, &new_val.to_le_bytes()) {
+                return Ok(Err(e));
+            }
+            let cmparg = val3 & 0xfff;
+            let old_s = i32::from_ne_bytes(old.to_ne_bytes());
+            let cmp_s = i32::from_ne_bytes(cmparg.to_ne_bytes());
+            let hit = match (val3 >> 24) & 0xf {
+                0 => old == cmparg,
+                1 => old != cmparg,
+                2 => old_s < cmp_s,
+                3 => old_s <= cmp_s,
+                4 => old_s > cmp_s,
+                5 => old_s >= cmp_s,
+                _ => return Ok(Err(Errno::Enosys)),
+            };
+            let val2 = u32::try_from(timeout_or_val2 & 0xffff_ffff).unwrap_or(0);
+            let target_key: FutexKey = (mem_id, uaddr2);
+            let mut woken = caller.data_mut().futex_wake(key, u32::MAX, val);
+            if hit {
+                woken = woken.saturating_add(caller.data_mut().futex_wake(target_key, u32::MAX, val2));
+            }
+            Ok(Ok(i64::from(woken)))
+        }
+        _ => Ok(Err(Errno::Enosys)),
+    }
+}
+
+fn sys_set_robust_list(caller: &mut Caller<'_, StoreState>, head: u64, len: u64) -> Result<i64, Errno> {
+    if len != 24 {
+        return Err(Errno::Einval);
+    }
+    caller.data_mut().active_thread_mut()?.robust_list_head = head;
+    Ok(0)
+}
+
+fn sys_get_robust_list(
+    caller: &mut Caller<'_, StoreState>,
+    pid: i32,
+    head_ptr: u64,
+    len_ptr: u64,
+) -> Result<i64, Errno> {
+    if pid < 0 {
+        return Err(Errno::Einval);
+    }
+    let target_tid = if pid == 0 {
+        caller.data().current_tid
+    } else {
+        pid
+    };
+    let head = caller
+        .data()
+        .threads
+        .get(&target_tid)
+        .map(|t| t.robust_list_head)
+        .ok_or(Errno::Esrch)?;
+    let mem = caller.data().active_proc()?.memory;
+    if head_ptr != 0 {
+        guest_write(caller, mem, head_ptr, &head.to_le_bytes())?;
+    }
+    if len_ptr != 0 {
+        guest_write(caller, mem, len_ptr, &24_u64.to_le_bytes())?;
+    }
+    Ok(0)
+}
+
+fn sys_tkill(
+    caller: &mut Caller<'_, StoreState>,
+    tgid_opt: Option<i32>,
+    tid: i32,
+    sig: i32,
+) -> Result<i64, Errno> {
+    if tid <= 0 || !(0..=64).contains(&sig) || tgid_opt.is_some_and(|tg| tg <= 0) {
+        return Err(Errno::Einval);
+    }
+    let thread_pid = caller
+        .data()
+        .threads
+        .get(&tid)
+        .map(|t| t.pid)
+        .ok_or(Errno::Esrch)?;
+    if let Some(tgid) = tgid_opt {
+        if thread_pid != tgid {
+            return Err(Errno::Esrch);
+        }
+    }
+    let sig_u8 = u8::try_from(sig).unwrap_or(0);
+    if sig_u8 != 0 {
+        caller.data_mut().send_signal_to_tid(tid, sig_u8);
+    }
+    Ok(0)
+}
+
+fn sys_sched_getparam(caller: &mut Caller<'_, StoreState>, pid: i32, param_ptr: u64) -> Result<i64, Errno> {
+    if pid < 0 || param_ptr == 0 {
+        return Err(Errno::Einval);
+    }
+    if pid > 0
+        && !caller.data().processes.contains_key(&pid)
+        && !caller.data().threads.contains_key(&pid)
+    {
+        return Err(Errno::Esrch);
+    }
+    let mem = caller.data().active_proc()?.memory;
+    guest_write(caller, mem, param_ptr, &0_i32.to_le_bytes())?;
+    Ok(0)
+}
+
+fn sys_sched_getaffinity(
+    caller: &mut Caller<'_, StoreState>,
+    pid: i32,
+    cpusetsize: u64,
+    mask_ptr: u64,
+) -> Result<i64, Errno> {
+    if pid < 0 || cpusetsize < 8 {
+        return Err(Errno::Einval);
+    }
+    if pid > 0
+        && !caller.data().processes.contains_key(&pid)
+        && !caller.data().threads.contains_key(&pid)
+    {
+        return Err(Errno::Esrch);
+    }
+    let mem = caller.data().active_proc()?.memory;
+    // Report 1 online logical vCPU (bit 0 = 1) matching our `1 OS = 1 vCPU = 1 Store` architecture.
+    guest_write(caller, mem, mask_ptr, &1_u64.to_le_bytes())?;
+    Ok(8)
+}
+
+fn sys_sched_rr_get_interval(caller: &mut Caller<'_, StoreState>, tp_ptr: u64) -> Result<i64, Errno> {
+    if tp_ptr != 0 {
+        let mem = caller.data().active_proc()?.memory;
+        let mut ts = [0_u8; 16];
+        if let Some(s) = ts.get_mut(8..16) {
+            s.copy_from_slice(&2_000_000_i64.to_le_bytes());
+        }
+        guest_write(caller, mem, tp_ptr, &ts)?;
+    }
+    Ok(0)
+}
+
+fn sys_getcpu(caller: &mut Caller<'_, StoreState>, cpu_ptr: u64, node_ptr: u64) -> Result<i64, Errno> {
+    let mem = caller.data().active_proc()?.memory;
+    if cpu_ptr != 0 {
+        guest_write(caller, mem, cpu_ptr, &0_u32.to_le_bytes())?;
+    }
+    if node_ptr != 0 {
+        guest_write(caller, mem, node_ptr, &0_u32.to_le_bytes())?;
+    }
+    Ok(0)
 }
 
 fn sys_kill(caller: &mut Caller<'_, StoreState>, pid: i32, sig: i32) -> Result<i64, Errno> {
@@ -4259,7 +5632,7 @@ fn sys_rt_sigprocmask(
     }
     let mem = caller.data().active_proc()?.memory;
     if oset_ptr != 0 {
-        let cur = caller.data().active_proc()?.sig_blocked;
+        let cur = caller.data().active_thread()?.sig_blocked;
         guest_write(caller, mem, oset_ptr, &cur.to_le_bytes())?;
     }
     if set_ptr != 0 {
@@ -4269,8 +5642,8 @@ fn sys_rt_sigprocmask(
                 .and_then(|s| s.try_into().ok())
                 .ok_or(Errno::Efault)?,
         );
-        let p = caller.data_mut().active_proc_mut()?;
-        apply_sigprocmask(&mut p.sig_blocked, how, set_val)?;
+        let t = caller.data_mut().active_thread_mut()?;
+        apply_sigprocmask(&mut t.sig_blocked, how, set_val)?;
     }
     Ok(0)
 }
@@ -4281,7 +5654,8 @@ fn sys_rt_sigpending(caller: &mut Caller<'_, StoreState>, set_ptr: u64, sigsetsi
     }
     let (mem, pending) = {
         let p = caller.data().active_proc()?;
-        (p.memory, p.sig_pending & p.sig_blocked)
+        let t = caller.data().active_thread()?;
+        (p.memory, (p.sig_pending | t.sig_pending) & t.sig_blocked)
     };
     guest_write(caller, mem, set_ptr, &pending.to_le_bytes())?;
     Ok(0)
@@ -4311,28 +5685,26 @@ fn sys_rt_sigsuspend(
         return Ok(Err(Errno::Efault));
     };
     let sanitized = new_mask & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
-    let saved_blocked = match caller.data_mut().active_proc_mut() {
-        Ok(p) => {
-            let old = p.sig_blocked;
-            p.sig_blocked = sanitized;
+    let saved_blocked = match caller.data_mut().active_thread_mut() {
+        Ok(t) => {
+            let old = t.sig_blocked;
+            t.sig_blocked = sanitized;
             old
         }
         Err(e) => return Ok(Err(e)),
     };
 
     loop {
-        if check_and_deliver_signals(caller, true)? {
-            if let Ok(p) = caller.data_mut().active_proc_mut() {
-                p.sig_blocked = saved_blocked;
+        if check_and_deliver_signals(caller, true, true)? {
+            if let Ok(t) = caller.data_mut().active_thread_mut() {
+                t.sig_blocked = saved_blocked;
             }
             return Ok(Err(Errno::Eintr));
         }
-        if let Ok(p) = caller.data_mut().active_proc_mut() {
-            p.wait_reason = Some(WaitReason::WaitChild);
-        }
+        caller.data_mut().set_active_wait(WaitReason::WaitChild);
         if let Err(err) = caller.suspend_fiber() {
-            if let Ok(p) = caller.data_mut().active_proc_mut() {
-                p.sig_blocked = saved_blocked;
+            if let Ok(t) = caller.data_mut().active_thread_mut() {
+                t.sig_blocked = saved_blocked;
             }
             return Err(err);
         }
@@ -4611,7 +5983,7 @@ fn sys_epoll_pwait(
     };
 
     loop {
-        if check_and_deliver_signals(caller, true)? {
+        if check_and_deliver_signals(caller, true, false)? {
             return Ok(Err(Errno::Eintr));
         }
 
@@ -4693,9 +6065,7 @@ fn sys_epoll_pwait(
             return Ok(Ok(i64::try_from(emitted).unwrap_or(0)));
         }
 
-        if let Ok(p) = caller.data_mut().active_proc_mut() {
-            p.wait_reason = Some(WaitReason::Poll { deadline });
-        }
+        caller.data_mut().set_active_wait(WaitReason::Poll { deadline });
         caller.suspend_fiber()?;
     }
 }
@@ -4781,7 +6151,7 @@ fn sys_accept4(
     flags: i32,
 ) -> wasmtime::Result<Result<i64, Errno>> {
     loop {
-        if check_and_deliver_signals(caller, true)? {
+        if check_and_deliver_signals(caller, true, false)? {
             return Ok(Err(Errno::Eintr));
         }
         let (sock_id, listener_nonblock, sock_family) = {
@@ -4829,9 +6199,7 @@ fn sys_accept4(
                 if listener_nonblock {
                     return Ok(Err(Errno::Eagain));
                 }
-                if let Ok(p) = caller.data_mut().active_proc_mut() {
-                    p.wait_reason = Some(WaitReason::NetIo);
-                }
+                caller.data_mut().set_active_wait(WaitReason::NetIo);
                 caller.suspend_fiber()?;
             }
             Err(e) => return Ok(Err(e)),
@@ -4876,12 +6244,10 @@ fn sys_connect(
                 if nonblock {
                     return Ok(Err(Errno::Einprogress));
                 }
-                if check_and_deliver_signals(caller, true)? {
+                if check_and_deliver_signals(caller, true, false)? {
                     return Ok(Err(Errno::Eintr));
                 }
-                if let Ok(p) = caller.data_mut().active_proc_mut() {
-                    p.wait_reason = Some(WaitReason::NetIo);
-                }
+                caller.data_mut().set_active_wait(WaitReason::NetIo);
                 caller.suspend_fiber()?;
             }
             Err(e) => return Ok(Err(e)),
@@ -4952,7 +6318,7 @@ fn sys_sendto(
     let mut sent_total = 0_usize;
 
     loop {
-        if check_and_deliver_signals(caller, true)? {
+        if check_and_deliver_signals(caller, true, false)? {
             if sent_total > 0 {
                 return Ok(Ok(i64::try_from(sent_total).unwrap_or(0)));
             }
@@ -4977,9 +6343,7 @@ fn sys_sendto(
                 if nonblock {
                     return Ok(Err(Errno::Eagain));
                 }
-                if let Ok(p) = caller.data_mut().active_proc_mut() {
-                    p.wait_reason = Some(WaitReason::NetIo);
-                }
+                caller.data_mut().set_active_wait(WaitReason::NetIo);
                 caller.suspend_fiber()?;
             }
             Err(Errno::Epipe) => {
@@ -5005,7 +6369,7 @@ fn sys_recvfrom(
 ) -> wasmtime::Result<Result<i64, Errno>> {
     let max_len = usize::try_from(len).unwrap_or(usize::MAX).min(1 << 20);
     loop {
-        if check_and_deliver_signals(caller, true)? {
+        if check_and_deliver_signals(caller, true, false)? {
             return Ok(Err(Errno::Eintr));
         }
         let (mem, sock_id, sock_nb, sock_family) = {
@@ -5047,9 +6411,7 @@ fn sys_recvfrom(
                 if nonblock {
                     return Ok(Err(Errno::Eagain));
                 }
-                if let Ok(p) = caller.data_mut().active_proc_mut() {
-                    p.wait_reason = Some(WaitReason::NetIo);
-                }
+                caller.data_mut().set_active_wait(WaitReason::NetIo);
                 caller.suspend_fiber()?;
             }
             Err(e) => return Ok(Err(e)),
@@ -5216,7 +6578,7 @@ fn sys_sendmsg(
     let nonblock = sock_nb || (flags & MSG_DONTWAIT) != 0;
     let nosignal = (flags & MSG_NOSIGNAL) != 0;
     loop {
-        if check_and_deliver_signals(caller, true)? {
+        if check_and_deliver_signals(caller, true, false)? {
             for o in rights_ofds {
                 caller.data_mut().release_ofd(o);
             }
@@ -5235,9 +6597,7 @@ fn sys_sendmsg(
                     }
                     return Ok(Err(Errno::Eagain));
                 }
-                if let Ok(p) = caller.data_mut().active_proc_mut() {
-                    p.wait_reason = Some(WaitReason::NetIo);
-                }
+                caller.data_mut().set_active_wait(WaitReason::NetIo);
                 caller.suspend_fiber()?;
             }
             Err(e) => {
@@ -5298,7 +6658,7 @@ fn sys_recvmsg(
     }
 
     loop {
-        if check_and_deliver_signals(caller, true)? {
+        if check_and_deliver_signals(caller, true, false)? {
             return Ok(Err(Errno::Eintr));
         }
         let (mem, sock_id, sock_nb, sock_family) = {
@@ -5404,9 +6764,7 @@ fn sys_recvmsg(
                 if nonblock {
                     return Ok(Err(Errno::Eagain));
                 }
-                if let Ok(p) = caller.data_mut().active_proc_mut() {
-                    p.wait_reason = Some(WaitReason::NetIo);
-                }
+                caller.data_mut().set_active_wait(WaitReason::NetIo);
                 caller.suspend_fiber()?;
             }
             Err(e) => return Ok(Err(e)),
@@ -5584,14 +6942,190 @@ fn sys_brk(caller: &mut Caller<'_, StoreState>, requested: u64) -> Result<i64, E
     Ok(i64::try_from(requested).unwrap_or(0))
 }
 
+static ZERO_PAGE: [u8; 65_536] = [0_u8; 65_536];
+
+fn insert_free_vma(free_vmas: &mut BTreeMap<u64, u64>, start: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let mut new_start = start;
+    let mut new_end = start.saturating_add(len);
+
+    if let Some((&prev_start, &prev_len)) = free_vmas.range(..=start).next_back() {
+        let prev_end = prev_start.saturating_add(prev_len);
+        if prev_end >= new_start {
+            new_start = prev_start;
+            if prev_end > new_end {
+                new_end = prev_end;
+            }
+            free_vmas.remove(&prev_start);
+        }
+    }
+
+    loop {
+        let next_opt = free_vmas
+            .range(new_start..)
+            .next()
+            .map(|(&s, &l)| (s, l));
+        let Some((next_start, next_len)) = next_opt else {
+            break;
+        };
+        if next_start > new_end {
+            break;
+        }
+        let next_end = next_start.saturating_add(next_len);
+        if next_end > new_end {
+            new_end = next_end;
+        }
+        free_vmas.remove(&next_start);
+    }
+
+    let merged_len = new_end.saturating_sub(new_start);
+    if merged_len > 0 {
+        free_vmas.insert(new_start, merged_len);
+    }
+}
+
+fn take_free_vma(free_vmas: &mut BTreeMap<u64, u64>, needed: u64) -> Option<u64> {
+    if needed == 0 {
+        return None;
+    }
+    let (start, avail) = free_vmas
+        .iter()
+        .find(|(_, &avail)| avail >= needed)
+        .map(|(&s, &l)| (s, l))?;
+    free_vmas.remove(&start);
+    let rem = avail.saturating_sub(needed);
+    if rem > 0 {
+        free_vmas.insert(start.saturating_add(needed), rem);
+    }
+    Some(start)
+}
+
+fn remove_free_vma_range(free_vmas: &mut BTreeMap<u64, u64>, start: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let end = start.saturating_add(len);
+    if let Some((&prev_start, &prev_len)) = free_vmas.range(..start).next_back() {
+        let prev_end = prev_start.saturating_add(prev_len);
+        if prev_end > start {
+            free_vmas.remove(&prev_start);
+            let left_len = start.saturating_sub(prev_start);
+            if left_len > 0 {
+                free_vmas.insert(prev_start, left_len);
+            }
+            if prev_end > end {
+                free_vmas.insert(end, prev_end.saturating_sub(end));
+            }
+        }
+    }
+    loop {
+        let next_opt = free_vmas
+            .range(start..)
+            .next()
+            .map(|(&s, &l)| (s, l));
+        let Some((next_start, next_len)) = next_opt else {
+            break;
+        };
+        if next_start >= end {
+            break;
+        }
+        free_vmas.remove(&next_start);
+        let next_end = next_start.saturating_add(next_len);
+        if next_end > end {
+            free_vmas.insert(end, next_end.saturating_sub(end));
+            break;
+        }
+    }
+}
+
+fn zero_dirty_range<C: AsContextMut>(
+    mut ctx: C,
+    mem: Memory,
+    start: u64,
+    len: u64,
+) -> Result<(), Errno> {
+    if len == 0 {
+        return Ok(());
+    }
+    let total_bytes = u64::try_from(mem.data(&ctx).len()).map_err(|_| Errno::Efault)?;
+    let end = GuestAddr::new(start).validate_range(len, total_bytes)?;
+    let mut pos = start;
+    while pos < end {
+        let page_rem = WASM_PAGE_SIZE.saturating_sub(pos & (WASM_PAGE_SIZE.saturating_sub(1)));
+        let chunk_u64 = (end.saturating_sub(pos)).min(page_rem);
+        let chunk_len = usize::try_from(chunk_u64).map_err(|_| Errno::Efault)?;
+        let off = usize::try_from(pos).map_err(|_| Errno::Efault)?;
+        let is_dirty = mem
+            .data(&ctx)
+            .get(off..off.saturating_add(chunk_len))
+            .is_some_and(|s| s.iter().any(|&b| b != 0));
+        if is_dirty {
+            let zeros = ZERO_PAGE.get(..chunk_len).ok_or(Errno::Efault)?;
+            mem.write(&mut ctx, off, zeros).map_err(|_| Errno::Efault)?;
+        }
+        pos = pos.saturating_add(chunk_u64);
+    }
+    Ok(())
+}
+
+fn sys_munmap(caller: &mut Caller<'_, StoreState>, addr: u64, len: u64) -> Result<i64, Errno> {
+    const SUBPAGE_MASK: u64 = 4095;
+    if len == 0 || (addr & SUBPAGE_MASK) != 0 {
+        return Err(Errno::Einval);
+    }
+    let aligned_4k_len = len.checked_add(SUBPAGE_MASK).ok_or(Errno::Einval)? & !SUBPAGE_MASK;
+    let (mem, brk_pos) = {
+        let p = caller.data().active_proc()?;
+        (p.memory, p.brk_pos)
+    };
+    let aligned_brk = brk_pos
+        .saturating_add(WASM_PAGE_SIZE.saturating_sub(1))
+        & !(WASM_PAGE_SIZE.saturating_sub(1));
+    let mem_bytes = mem.size(&*caller).saturating_mul(WASM_PAGE_SIZE);
+    if addr < aligned_brk || addr >= mem_bytes {
+        return Ok(0);
+    }
+    if let Ok(p) = caller.data_mut().active_proc_mut() {
+        let reclaim_opt = match p.mmap_tails.remove(&addr) {
+            Some((orig_4k_len, alloc_64k_len)) if orig_4k_len == aligned_4k_len => {
+                Some((addr, alloc_64k_len))
+            }
+            _ => {
+                let page_mask = WASM_PAGE_SIZE.saturating_sub(1);
+                let start_64k = addr.saturating_add(page_mask) & !page_mask;
+                let raw_end = addr.saturating_add(aligned_4k_len).min(mem_bytes);
+                let end_64k = raw_end & !page_mask;
+                if end_64k > start_64k {
+                    Some((start_64k, end_64k.saturating_sub(start_64k)))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some((rec_start, rec_len)) = reclaim_opt {
+            let clamped_end = rec_start.saturating_add(rec_len).min(mem_bytes);
+            let clamped_len = clamped_end.saturating_sub(rec_start);
+            if clamped_len > 0 {
+                insert_free_vma(&mut p.free_vmas, rec_start, clamped_len);
+            }
+        }
+    }
+    Ok(0)
+}
+
 fn sys_mmap(
     caller: &mut Caller<'_, StoreState>,
+    addr: u64,
     len: u64,
     flags: i32,
     fd: i32,
     offset: u64,
 ) -> Result<i64, Errno> {
+    const MAP_FIXED: i32 = 0x10;
     const MAP_ANONYMOUS: i32 = 0x20;
+    const SUBPAGE_MASK: u64 = 4095;
     if len == 0 {
         return Err(Errno::Einval);
     }
@@ -5599,10 +7133,54 @@ fn sys_mmap(
     let pages = len
         .saturating_add(WASM_PAGE_SIZE.saturating_sub(1))
         / WASM_PAGE_SIZE;
-    let old_pages = mem
-        .grow_on_fiber(&mut *caller, pages)
-        .map_err(|_| Errno::Enomem)?;
-    let base_addr = old_pages.saturating_mul(WASM_PAGE_SIZE);
+    let alloc_bytes = pages.saturating_mul(WASM_PAGE_SIZE);
+    let aligned_4k_len = len.saturating_add(SUBPAGE_MASK) & !SUBPAGE_MASK;
+
+    let base_addr = if (flags & MAP_FIXED) != 0 {
+        if (addr & SUBPAGE_MASK) != 0 {
+            return Err(Errno::Einval);
+        }
+        let cur_bytes = mem.size(&*caller).saturating_mul(WASM_PAGE_SIZE);
+        let needed_end = addr.checked_add(len).ok_or(Errno::Enomem)?;
+        if needed_end > cur_bytes {
+            let needed_pages = needed_end
+                .saturating_add(WASM_PAGE_SIZE.saturating_sub(1))
+                / WASM_PAGE_SIZE;
+            let cur_pages = mem.size(&*caller);
+            if needed_pages > cur_pages {
+                mem.grow_on_fiber(&mut *caller, needed_pages.saturating_sub(cur_pages))
+                    .map_err(|_| Errno::Enomem)?;
+            }
+        }
+        if let Ok(p) = caller.data_mut().active_proc_mut() {
+            p.mmap_tails.remove(&addr);
+            let page_mask = WASM_PAGE_SIZE.saturating_sub(1);
+            let start_64k = addr & !page_mask;
+            let end_64k = needed_end.saturating_add(page_mask) & !page_mask;
+            remove_free_vma_range(&mut p.free_vmas, start_64k, end_64k.saturating_sub(start_64k));
+        }
+        zero_dirty_range(&mut *caller, mem, addr, len)?;
+        addr
+    } else {
+        let reused = caller
+            .data_mut()
+            .active_proc_mut()
+            .ok()
+            .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes));
+        let base = if let Some(reused_addr) = reused {
+            zero_dirty_range(&mut *caller, mem, reused_addr, alloc_bytes)?;
+            reused_addr
+        } else {
+            let old_pages = mem
+                .grow_on_fiber(&mut *caller, pages)
+                .map_err(|_| Errno::Enomem)?;
+            old_pages.saturating_mul(WASM_PAGE_SIZE)
+        };
+        if let Ok(p) = caller.data_mut().active_proc_mut() {
+            p.mmap_tails.insert(base, (aligned_4k_len, alloc_bytes));
+        }
+        base
+    };
 
     if (flags & MAP_ANONYMOUS) == 0 {
         // File-backed private mapping (`MAP_PRIVATE`): populate mapped pages from VFS!
@@ -5644,7 +7222,7 @@ fn sys_wait4(
     rusage_ptr: u64,
 ) -> wasmtime::Result<Result<i64, Errno>> {
     loop {
-        if check_and_deliver_signals(caller, true)? {
+        if check_and_deliver_signals(caller, true, false)? {
             return Ok(Err(Errno::Eintr));
         }
 
@@ -5742,9 +7320,7 @@ fn sys_wait4(
         }
 
         // Suspend parent fiber until a child exits, stops, or a signal arrives!
-        if let Ok(p) = caller.data_mut().active_proc_mut() {
-            p.wait_reason = Some(WaitReason::WaitChild);
-        }
+        caller.data_mut().set_active_wait(WaitReason::WaitChild);
         caller.suspend_fiber()?;
     }
 }
@@ -6112,5 +7688,300 @@ mod tests {
             "missing VFS file output in:\n{text}"
         );
         assert_eq!(os.budget().used(), 0, "all Store + VFS + slot memory released");
+    }
+
+    fn push_uleb(out: &mut Vec<u8>, mut val: u64) {
+        loop {
+            let mut b = u8::try_from(val & 0x7f).unwrap_or(0);
+            val >>= 7;
+            if val != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_sleb(out: &mut Vec<u8>, mut val: i64) {
+        loop {
+            let mut b = u8::try_from(val & 0x7f).unwrap_or(0);
+            val >>= 7;
+            let done = (val == 0 && (b & 0x40) == 0) || (val == -1 && (b & 0x40) != 0);
+            if !done {
+                b |= 0x80;
+            }
+            out.push(b);
+            if done {
+                break;
+            }
+        }
+    }
+
+    fn push_section(wasm: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        wasm.push(id);
+        push_uleb(wasm, u64::try_from(payload.len()).unwrap_or(0));
+        wasm.extend_from_slice(payload);
+    }
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        push_uleb(buf, u64::try_from(s.len()).unwrap_or(0));
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn build_preemptive_thread_test_wasm() -> Vec<u8> {
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+
+        // Custom section: `submilli.target`
+        let mut custom = Vec::new();
+        push_str(&mut custom, "submilli.target");
+        custom.extend_from_slice(b"smli\x01\0\0\0\0\0\0\0\0\0\0\0");
+        push_section(&mut wasm, 0, &custom);
+
+        // Type section (9 function types: 0..=8)
+        let sigs: &[(&[u8], &[u8])] = &[
+            (&[0x7e, 0x7e, 0x7e, 0x7e, 0x7e], &[0x7e]), // 0: SYS_thread_clone
+            (&[0x7e, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f], &[0x7e]), // 1: SYS_futex
+            (&[0x7e, 0x7e], &[0x7e]),                   // 2: SYS_set_robust_list
+            (&[], &[0x7e]),                             // 3: SYS_gettid
+            (&[0x7f, 0x7e, 0x7e], &[0x7e]),             // 4: SYS_write
+            (&[0x7f], &[0x7e]),                         // 5: SYS_exit / SYS_exit_group
+            (&[], &[]),                                 // 6: _start () -> ()
+            (&[0x7e], &[]),                             // 7: __submilli_thread_start / __wasm_init_tls (i64) -> ()
+        ];
+        let mut types = Vec::new();
+        push_uleb(&mut types, u64::try_from(sigs.len()).unwrap_or(0));
+        for (params, results) in sigs {
+            types.push(0x60);
+            push_uleb(&mut types, u64::try_from(params.len()).unwrap_or(0));
+            types.extend_from_slice(params);
+            push_uleb(&mut types, u64::try_from(results.len()).unwrap_or(0));
+            types.extend_from_slice(results);
+        }
+        push_section(&mut wasm, 1, &types);
+
+        // Import section: submilli.memory (memory64 min=4) + 7 wali imports (funcs 0..=6)
+        let mut imps = Vec::new();
+        push_uleb(&mut imps, 8);
+        push_str(&mut imps, "submilli");
+        push_str(&mut imps, "memory");
+        imps.push(0x02); // memory
+        imps.push(0x04); // memory64 flag (no max)
+        push_uleb(&mut imps, 4);
+
+        let func_imps: &[(&str, u64)] = &[
+            ("SYS_thread_clone", 0),
+            ("SYS_futex", 1),
+            ("SYS_set_robust_list", 2),
+            ("SYS_gettid", 3),
+            ("SYS_write", 4),
+            ("SYS_exit", 5),
+            ("SYS_exit_group", 5),
+        ];
+        for &(name, ty_idx) in func_imps {
+            push_str(&mut imps, "wali");
+            push_str(&mut imps, name);
+            imps.push(0x00);
+            push_uleb(&mut imps, ty_idx);
+        }
+        push_section(&mut wasm, 2, &imps);
+
+        // Function section: 3 defined functions (7 = _start, 8 = __submilli_thread_start, 9 = __wasm_init_tls)
+        let mut funcs = Vec::new();
+        push_uleb(&mut funcs, 3);
+        push_uleb(&mut funcs, 6);
+        push_uleb(&mut funcs, 7);
+        push_uleb(&mut funcs, 7);
+        push_section(&mut wasm, 3, &funcs);
+
+        // Global section: 0=__stack_pointer (0x3_0000), 1=__tls_base (0x1_0000), 2=__submilli_kernel_block (0)
+        let mut globs = Vec::new();
+        push_uleb(&mut globs, 3);
+        for init_val in [0x3_0000_i64, 0x1_0000_i64, 0_i64] {
+            globs.extend_from_slice(&[0x7e, 0x01, 0x42]);
+            push_sleb(&mut globs, init_val);
+            globs.push(0x0b);
+        }
+        push_section(&mut wasm, 6, &globs);
+
+        // Export section
+        let mut exps = Vec::new();
+        push_uleb(&mut exps, 6);
+        for (name, kind, idx) in [
+            ("_start", 0x00_u8, 7_u64),
+            ("__submilli_thread_start", 0x00, 8),
+            ("__wasm_init_tls", 0x00, 9),
+            ("__stack_pointer", 0x03, 0),
+            ("__tls_base", 0x03, 1),
+            ("__submilli_kernel_block", 0x03, 2),
+        ] {
+            push_str(&mut exps, name);
+            exps.push(kind);
+            push_uleb(&mut exps, idx);
+        }
+        push_section(&mut wasm, 7, &exps);
+
+        let emit_i64_const = |b: &mut Vec<u8>, v: i64| {
+            b.push(0x42);
+            push_sleb(b, v);
+        };
+        let emit_i32_const = |b: &mut Vec<u8>, v: i32| {
+            b.push(0x41);
+            push_sleb(b, i64::from(v));
+        };
+        let emit_memarg = |b: &mut Vec<u8>, align: u8, off: u64| {
+            b.push(align);
+            push_uleb(b, off);
+        };
+
+        // Func 7: `_start`
+        let mut f7 = Vec::new();
+        push_uleb(&mut f7, 1); // 1 local decl group: (1 x i32) -> local 0
+        push_uleb(&mut f7, 1);
+        f7.push(0x7f);
+        // boot.wasm_tls (0x1_1010) = 0x1_2000
+        emit_i64_const(&mut f7, 0x1_1010);
+        emit_i64_const(&mut f7, 0x1_2000);
+        f7.push(0x37); // i64.store
+        emit_memarg(&mut f7, 3, 0);
+        // SYS_thread_clone(flags=0x0121_0f00, sp=0x2_0000, ptid=0, boot=0x1_1000, ctid=0x1_1100)
+        emit_i64_const(&mut f7, 0x0121_0f00);
+        emit_i64_const(&mut f7, 0x2_0000);
+        emit_i64_const(&mut f7, 0);
+        emit_i64_const(&mut f7, 0x1_1000);
+        emit_i64_const(&mut f7, 0x1_1100);
+        f7.push(0x10);
+        push_uleb(&mut f7, 0); // call SYS_thread_clone
+        f7.push(0x1a); // drop
+        // Zero-syscall tight spinloop waiting on `spin_flag` (0x1_1104) == 1 via 2ms epoch preemption!
+        f7.extend_from_slice(&[0x03, 0x40]); // loop (void)
+        emit_i64_const(&mut f7, 0x1_1104);
+        f7.push(0x28); // i32.load
+        emit_memarg(&mut f7, 2, 0);
+        f7.push(0x45); // i32.eqz
+        f7.extend_from_slice(&[0x0d, 0x00, 0x0b]); // br_if 0; end
+        // Wait for child thread exit via `futex(&ctid)` (`CLONE_CHILD_CLEARTID`)
+        f7.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]); // block { loop {
+        emit_i64_const(&mut f7, 0x1_1100);
+        f7.push(0x28); // i32.load ctid
+        emit_memarg(&mut f7, 2, 0);
+        f7.extend_from_slice(&[0x22, 0x00]); // local.tee 0
+        f7.push(0x45); // i32.eqz
+        f7.extend_from_slice(&[0x0d, 0x01]); // br_if 1 (break block if ctid == 0)
+        emit_i64_const(&mut f7, 0x1_1100);
+        emit_i32_const(&mut f7, 0); // FUTEX_WAIT
+        f7.extend_from_slice(&[0x20, 0x00]); // local.get 0 (expected val)
+        emit_i64_const(&mut f7, 0);
+        emit_i64_const(&mut f7, 0);
+        emit_i32_const(&mut f7, 0);
+        f7.push(0x10);
+        push_uleb(&mut f7, 1); // call SYS_futex
+        f7.push(0x1a); // drop
+        f7.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b]); // br 0; end loop; end block
+        // Verify `(robust_mutex @ 0x1_1228) & FUTEX_OWNER_DIED (0x4000_0000) != 0`
+        emit_i64_const(&mut f7, 0x1_1228);
+        f7.push(0x28); // i32.load
+        emit_memarg(&mut f7, 2, 0);
+        emit_i32_const(&mut f7, 0x4000_0000);
+        f7.push(0x71); // i32.and
+        f7.push(0x45); // i32.eqz
+        f7.extend_from_slice(&[0x04, 0x40]); // if (missing FUTEX_OWNER_DIED) { SYS_exit_group(1) }
+        emit_i32_const(&mut f7, 1);
+        f7.push(0x10);
+        push_uleb(&mut f7, 6);
+        f7.push(0x1a);
+        f7.push(0x0b); // end if
+        // Write "OK\n" (0x0a4b4f) to 0x1_1300 and call SYS_write(1, 0x1_1300, 3)
+        emit_i64_const(&mut f7, 0x1_1300);
+        emit_i32_const(&mut f7, 0x0a4b4f);
+        f7.push(0x36); // i32.store
+        emit_memarg(&mut f7, 2, 0);
+        emit_i32_const(&mut f7, 1);
+        emit_i64_const(&mut f7, 0x1_1300);
+        emit_i64_const(&mut f7, 3);
+        f7.push(0x10);
+        push_uleb(&mut f7, 4); // call SYS_write
+        f7.push(0x1a);
+        emit_i32_const(&mut f7, 0);
+        f7.push(0x10);
+        push_uleb(&mut f7, 6); // call SYS_exit_group(0)
+        f7.push(0x1a);
+        f7.push(0x0b);
+
+        // Func 8: `__submilli_thread_start(boot_ptr: i64)` (param 0 = i64, local 1 = i32 tid)
+        let mut f8 = Vec::new();
+        push_uleb(&mut f8, 1);
+        push_uleb(&mut f8, 1);
+        f8.push(0x7f);
+        // local 1 = i32.wrap_i64(SYS_gettid())
+        f8.push(0x10);
+        push_uleb(&mut f8, 3); // SYS_gettid
+        f8.push(0xa7); // i32.wrap_i64
+        f8.extend_from_slice(&[0x21, 0x01]); // local.set 1
+        // Set up robust_list_head @ 0x1_1200 -> node @ 0x1_1220, futex_offset = 8
+        emit_i64_const(&mut f8, 0x1_1200);
+        emit_i64_const(&mut f8, 0x1_1220);
+        f8.push(0x37);
+        emit_memarg(&mut f8, 3, 0);
+        emit_i64_const(&mut f8, 0x1_1208);
+        emit_i64_const(&mut f8, 8);
+        f8.push(0x37);
+        emit_memarg(&mut f8, 3, 0);
+        emit_i64_const(&mut f8, 0x1_1220);
+        emit_i64_const(&mut f8, 0x1_1200);
+        f8.push(0x37);
+        emit_memarg(&mut f8, 3, 0);
+        // Lock robust mutex word @ 0x1_1228 = tid | FUTEX_WAITERS (-2147483648i32)
+        emit_i64_const(&mut f8, 0x1_1228);
+        f8.extend_from_slice(&[0x20, 0x01]); // local.get 1
+        emit_i32_const(&mut f8, i32::MIN);
+        f8.push(0x72); // i32.or
+        f8.push(0x36); // i32.store
+        emit_memarg(&mut f8, 2, 0);
+        // SYS_set_robust_list(0x1_1200, 24)
+        emit_i64_const(&mut f8, 0x1_1200);
+        emit_i64_const(&mut f8, 24);
+        f8.push(0x10);
+        push_uleb(&mut f8, 2);
+        f8.push(0x1a);
+        // Release main thread's spinloop: spin_flag (0x1_1104) = 1
+        emit_i64_const(&mut f8, 0x1_1104);
+        emit_i32_const(&mut f8, 1);
+        f8.push(0x36);
+        emit_memarg(&mut f8, 2, 0);
+        // Exit ONLY child thread (`SYS_exit(0)`), triggering robust_list walk + CLONE_CHILD_CLEARTID wake!
+        emit_i32_const(&mut f8, 0);
+        f8.push(0x10);
+        push_uleb(&mut f8, 5);
+        f8.push(0x1a);
+        f8.push(0x0b);
+
+        // Func 9: `__wasm_init_tls(addr: i64)` -> `__tls_base = addr`
+        let f9 = vec![0x00, 0x20, 0x00, 0x24, 0x01, 0x0b];
+
+        let mut code = Vec::new();
+        push_uleb(&mut code, 3);
+        for body in [&f7, &f8, &f9] {
+            push_uleb(&mut code, u64::try_from(body.len()).unwrap_or(0));
+            code.extend_from_slice(body);
+        }
+        push_section(&mut wasm, 10, &code);
+        wasm
+    }
+
+    #[test]
+    fn executes_preemptive_threads_futex_and_robust_list_in_one_store() {
+        let wasm = build_preemptive_thread_test_wasm();
+        let os = WasmOs::new(64 << 20);
+        assert!(os.is_ok());
+        let Ok(os) = os else { return };
+
+        let res = run_async(os.run_command(&wasm, &["/bin/thread_test"], &[], b""));
+        assert!(res.is_ok(), "thread_test failed: {res:?}");
+        let Ok(out) = res else { return };
+        assert_eq!(out.exit_code, 0, "unexpected exit code: {}", out.exit_code);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "OK\n");
+        assert_eq!(os.budget().used(), 0, "all thread + Store memory released");
     }
 }

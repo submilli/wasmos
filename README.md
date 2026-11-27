@@ -9,9 +9,9 @@
 ```text
   Hardened Async OS Kernel & CLI (crates/)
     ├─ abi      — Checked GuestAddr, Linux Errno, submilli.target & canonical wali.SYS_* ABI
-    ├─ kernel   — 1 OS = 1 vCPU = 1 wasmtime::Store cooperative fiber scheduler, recycled Memory
-    │             slot pool, unified MemoryBudget, #![forbid(unsafe_code)], CoW VFS, PTY/TTY,
-    │             WaitQueue + O(1) epoll/eventfd, in-Store AF_UNIX/loopback & readiness-only TCP/UDP
+    ├─ kernel   — 1 OS = 1 vCPU = 1 wasmtime::Store preemptive fiber scheduler, POSIX pthreads +
+    │             futex/robust-lists, recycled Memory slot pool, unified MemoryBudget,
+    │             #![forbid(unsafe_code)], CoW VFS, PTY/TTY, O(1) epoll/eventfd, TCP/UDP/AF_UNIX
     └─ cli      — Docker-style `wasmos` CLI (`pull`, `run -it`, `load`, `tag`, `images`, `inspect`)
 
   Base Rootfs & Host Runtime Patch (userland/, patches/, scripts/)

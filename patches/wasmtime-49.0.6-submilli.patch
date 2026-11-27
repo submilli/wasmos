@@ -255,7 +255,7 @@ index ab41825..79a7602 100644
          &self,
          store: &mut StoreOpaque,
 diff --git a/src/runtime/store.rs b/src/runtime/store.rs
-index 1904167..95e4c8a 100644
+index 1904167..1e6e115 100644
 --- a/src/runtime/store.rs
 +++ b/src/runtime/store.rs
 @@ -510,6 +510,10 @@ pub struct StoreOpaque {
@@ -280,7 +280,7 @@ index 1904167..95e4c8a 100644
              fuel_reserve: 0,
              fuel_yield_interval: None,
              store_data,
-@@ -864,6 +872,75 @@ impl<T> Store<T> {
+@@ -864,6 +872,80 @@ impl<T> Store<T> {
          self.inner.flush_fiber_stack();
      }
  
@@ -293,9 +293,14 @@ index 1904167..95e4c8a 100644
 +    /// fiber stack and release exclusive access to this `Store` so other task
 +    /// fibers in the same `Store` can execute.
 +    #[cfg(feature = "async")]
-+    pub fn spawn_task_fiber(&mut self, func: crate::TypedFunc<(), ()>) -> Result<u64>
++    pub fn spawn_task_fiber<Params>(
++        &mut self,
++        func: crate::TypedFunc<Params, ()>,
++        params: Params,
++    ) -> Result<u64>
 +    where
 +        T: Send + 'static,
++        Params: crate::WasmParams + Send + Sync + 'static,
 +    {
 +        self.inner.inner.set_async_required(Asyncness::Yes);
 +        let id = self.inner.inner.next_core_fiber_id;
@@ -313,7 +318,7 @@ index 1904167..95e4c8a 100644
 +                let mut cx = StoreContextMut(store_inner);
 +                let vm_func = func.func().vm_func_ref(cx.0);
 +                let ty = func.ty().clone();
-+                crate::TypedFunc::<(), ()>::call_raw(&mut cx, &ty, vm_func, ())
++                crate::TypedFunc::<Params, ()>::call_raw(&mut cx, &ty, vm_func, params)
 +            })?
 +        };
 +        self.inner.inner.core_fibers.insert(id, fiber);
@@ -356,7 +361,7 @@ index 1904167..95e4c8a 100644
      /// Consumes this [`Store`], destroying it, and returns the underlying data.
      pub fn into_data(mut self) -> T {
          self.run_manual_drop_routines();
-@@ -2454,6 +2531,17 @@ impl<T> StoreInner<T> {
+@@ -2454,6 +2536,17 @@ impl<T> StoreInner<T> {
      }
  }
  
@@ -374,6 +379,37 @@ index 1904167..95e4c8a 100644
  impl<T: Default> Default for Store<T> {
      fn default() -> Store<T> {
          Store::new(&Engine::default(), T::default())
+diff --git a/src/runtime/store/async_.rs b/src/runtime/store/async_.rs
+index 09a98b2..bdf120f 100644
+--- a/src/runtime/store/async_.rs
++++ b/src/runtime/store/async_.rs
+@@ -131,6 +131,26 @@ impl<T> Store<T> {
+     pub fn epoch_deadline_async_yield_and_update(&mut self, delta: u64) {
+         self.inner.epoch_deadline_async_yield_and_update(delta);
+     }
++
++    /// Configures epoch-deadline expiration on a cooperative task fiber
++    /// (`Store::spawn_task_fiber`) to suspend the fiber with `ReleaseStore`
++    /// (returning `FiberStep::Suspended` from `step_task_fiber`) and advance
++    /// the store's epoch deadline by `delta`.
++    #[cfg(target_has_atomic = "64")]
++    pub fn epoch_deadline_release_task_fiber(&mut self, delta: u64)
++    where
++        T: 'static,
++    {
++        self.inner.set_async_required(crate::store::Asyncness::Yes);
++        self.inner.epoch_deadline_callback(Box::new(move |cx| {
++            if cx.0.can_block() {
++                cx.with_blocking(|_store, fiber_cx| {
++                    fiber_cx.suspend(crate::fiber::StoreFiberYield::ReleaseStore)
++                })?;
++            }
++            Ok(crate::UpdateDeadline::Continue(delta))
++        }));
++    }
+ }
+ 
+ impl<'a, T> StoreContextMut<'a, T> {
 diff --git a/src/runtime/store/data.rs b/src/runtime/store/data.rs
 index 3ed9501..e5a86a7 100644
 --- a/src/runtime/store/data.rs
