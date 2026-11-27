@@ -1,0 +1,24 @@
+[workspace]
+members = ["crates/abi", "crates/cli", "crates/kernel", "crates/postlink"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+
+[patch.crates-io]
+wasmtime = { path = "toolchain/sources/wasmtime-49.0.6" }

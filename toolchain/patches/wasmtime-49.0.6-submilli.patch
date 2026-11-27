@@ -1,0 +1,495 @@
+diff --git a/src/runtime.rs b/src/runtime.rs
+index 883f10a..76c1d86 100644
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -104,6 +104,8 @@ pub use module::{Module, ModuleExport, ModuleFunction};
+ pub use resources::*;
+ #[cfg(all(feature = "async", feature = "call-hook"))]
+ pub use store::CallHookHandler;
++#[cfg(feature = "async")]
++pub use store::FiberStep;
+ pub use store::{
+     AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, UpdateDeadline,
+ };
+diff --git a/src/runtime/fiber.rs b/src/runtime/fiber.rs
+index 89c5d49..f0b1034 100644
+--- a/src/runtime/fiber.rs
++++ b/src/runtime/fiber.rs
+@@ -9,12 +9,12 @@ use core::pin::Pin;
+ use core::ptr::{self, NonNull};
+ use core::task::{Context, Poll};
+ use wasmtime_fiber::{Fiber, FiberStack, Suspend};
+-#[cfg(all(feature = "component-model-async", feature = "gc"))]
++#[cfg(feature = "gc")]
+ use wasmtime_unwinder::Unwind;
+ 
+-#[cfg(all(feature = "component-model-async", feature = "gc"))]
++#[cfg(feature = "gc")]
+ use super::module::ModuleRegistry;
+-#[cfg(all(feature = "component-model-async", feature = "gc"))]
++#[cfg(feature = "gc")]
+ use super::vm::GcRootsList;
+ 
+ type WasmtimeResume = Result<NonNull<Context<'static>>>;
+@@ -408,7 +408,6 @@ pub(crate) enum StoreFiberYield {
+     /// Indicates the fiber does _not_ need exclusive access across the
+     /// suspend/resume interval, meaning the store may be used as needed until
+     /// the fiber is resumed.
+-    #[cfg(feature = "component-model-async")]
+     ReleaseStore,
+ }
+ 
+@@ -461,7 +460,7 @@ impl<'a> StoreFiber<'a> {
+         }
+     }
+ 
+-    #[cfg(all(feature = "component-model-async", feature = "gc"))]
++    #[cfg(feature = "gc")]
+     pub(crate) fn trace_gc_roots(
+         &mut self,
+         modules: &ModuleRegistry,
+@@ -920,7 +919,6 @@ where
+         let fiber = FiberFuture {
+             store: store.as_store_opaque(),
+             fiber: Some(fiber),
+-            #[cfg(feature = "component-model-async")]
+             on_release: OnRelease::ReturnPending,
+         }
+         .await
+@@ -937,7 +935,6 @@ where
+ ///
+ /// This will return `Some` if the fiber suspends with
+ /// `StoreFiberYield::ReleaseStore` or else `None` if it resolves.
+-#[cfg(feature = "component-model-async")]
+ pub(crate) async fn resolve_or_release<'a>(
+     store: &mut StoreOpaque,
+     fiber: StoreFiber<'a>,
+@@ -952,7 +949,6 @@ pub(crate) async fn resolve_or_release<'a>(
+ 
+ /// Tells a `FiberFuture` what to do if `poll_fiber` returns
+ /// `Err(StoreFiberYield::ReleaseStore)`.
+-#[cfg(feature = "component-model-async")]
+ enum OnRelease {
+     /// Return `Poll::Pending` from `FiberFuture::poll`
+     ReturnPending,
+@@ -966,7 +962,6 @@ enum OnRelease {
+ struct FiberFuture<'a, 'b> {
+     store: &'a mut StoreOpaque,
+     fiber: Option<StoreFiber<'b>>,
+-    #[cfg(feature = "component-model-async")]
+     on_release: OnRelease,
+ }
+ 
+@@ -995,7 +990,6 @@ impl<'b> Future for FiberFuture<'_, 'b> {
+             Ok(Ok(())) => Poll::Ready(Ok(None)),
+             Ok(Err(e)) => Poll::Ready(Err(e)),
+             Err(StoreFiberYield::KeepStore) => Poll::Pending,
+-            #[cfg(feature = "component-model-async")]
+             Err(StoreFiberYield::ReleaseStore) => match &me.on_release {
+                 OnRelease::ReturnPending => Poll::Pending,
+                 OnRelease::ReturnReady => Poll::Ready(Ok(me.fiber.take())),
+diff --git a/src/runtime/func.rs b/src/runtime/func.rs
+index 9fe6288..75316f4 100644
+--- a/src/runtime/func.rs
++++ b/src/runtime/func.rs
+@@ -1128,6 +1128,24 @@ impl Func {
+         Ok(result)
+     }
+ 
++    /// Invokes this function synchronously from inside a host callback that is
++    /// already executing on an async fiber (`Store::spawn_task_fiber`).
++    #[cfg(feature = "async")]
++    pub fn call_on_fiber(
++        &self,
++        mut store: impl AsContextMut,
++        params: &[Val],
++        results: &mut [Val],
++    ) -> Result<()> {
++        let mut store = store.as_context_mut();
++        ensure!(
++            store.0.fiber_async_state_mut().can_block(),
++            "`Func::call_on_fiber` must be invoked from within an active async fiber"
++        );
++        self.call_impl_check_args(&mut store, params, results)?;
++        unsafe { self.call_impl_do_call(&mut store, params, results) }
++    }
++
+     /// Perform dynamic checks that the arguments given to us match
+     /// the signature of this function and are appropriate to pass to this
+     /// function.
+@@ -2189,6 +2207,17 @@ impl<T> Caller<'_, T> {
+     pub fn fuel_async_yield_interval(&mut self, interval: Option<u64>) -> Result<()> {
+         self.store.fuel_async_yield_interval(interval)
+     }
++
++    /// Suspends the currently executing task fiber (started via
++    /// [`Store::spawn_task_fiber`](crate::Store::spawn_task_fiber)) and
++    /// releases exclusive access to the `Store` until resumed with
++    /// [`Store::step_task_fiber`](crate::Store::step_task_fiber).
++    #[cfg(feature = "async")]
++    pub fn suspend_fiber(&mut self) -> Result<()> {
++        self.store
++            .as_context_mut()
++            .with_blocking(|_store, cx| cx.suspend(crate::fiber::StoreFiberYield::ReleaseStore))
++    }
+ }
+ 
+ impl<T: 'static> AsContext for Caller<'_, T> {
+diff --git a/src/runtime/func/typed.rs b/src/runtime/func/typed.rs
+index 7aa674c..6cb5f74 100644
+--- a/src/runtime/func/typed.rs
++++ b/src/runtime/func/typed.rs
+@@ -76,6 +76,10 @@ where
+         &self.func
+     }
+ 
++    pub(crate) fn ty(&self) -> &FuncType {
++        &self.ty
++    }
++
+     /// Invokes this WebAssembly function with the specified parameters.
+     ///
+     /// Returns either the results of the call, or a [`Trap`] if one happened.
+diff --git a/src/runtime/memory.rs b/src/runtime/memory.rs
+index ab41825..79a7602 100644
+--- a/src/runtime/memory.rs
++++ b/src/runtime/memory.rs
+@@ -660,6 +660,99 @@ impl Memory {
+         self._grow(store, limiter.as_mut(), delta).await
+     }
+ 
++    /// Grows this WebAssembly memory by `delta` pages from inside a synchronous
++    /// host callback executing on an async fiber (`Store::spawn_task_fiber`).
++    #[cfg(feature = "async")]
++    pub fn grow_on_fiber(&self, mut store: impl AsContextMut, delta: u64) -> Result<u64> {
++        store.as_context_mut().with_blocking(|store, cx| {
++            let (mut limiter, opaque) = store.0.resource_limiter_and_store_opaque();
++            cx.block_on(self._grow(opaque, limiter.as_mut(), delta))?
++        })
++    }
++
++    /// Resets this local memory to `target_pages` zeroed pages and returns
++    /// previously committed physical pages to the host OS so the `Memory` slot
++    /// can be recycled across processes inside a single `Store`.
++    pub async fn reset_and_decommit(
++        &self,
++        mut store: impl AsContextMut,
++        target_pages: u64,
++    ) -> Result<()> {
++        let cur_pages = self.size(&store);
++        if target_pages > cur_pages {
++            #[cfg(feature = "async")]
++            {
++                self.grow_async(&mut store, target_pages - cur_pages).await?;
++            }
++            #[cfg(not(feature = "async"))]
++            {
++                self.grow(&mut store, target_pages - cur_pages)?;
++            }
++        }
++
++        let page_size = self.page_size(&store);
++        let target_bytes = usize::try_from(
++            target_pages
++                .checked_mul(page_size)
++                .ok_or_else(|| format_err!("target_pages byte size overflow"))?,
++        )?;
++        let cur_bytes = self.data_size(&store);
++        let base_ptr = self.data_ptr(&store);
++
++        #[cfg(all(unix, feature = "std"))]
++        {
++            let host_page = crate::runtime::vm::host_page_size();
++            let align_up = |n: usize| -> Result<usize> {
++                let rem = n % host_page;
++                if rem == 0 {
++                    Ok(n)
++                } else {
++                    n.checked_add(host_page - rem)
++                        .ok_or_else(|| format_err!("host page alignment overflow"))
++                }
++            };
++            let aligned_target = align_up(target_bytes)?;
++            let aligned_cur = align_up(cur_bytes)?;
++            // SAFETY: `base_ptr` is page-aligned and exclusively owned while
++            // `&mut store` is held with no guest fiber running on this memory.
++            unsafe {
++                if aligned_target > 0 {
++                    rustix::mm::mmap_anonymous(
++                        base_ptr.cast(),
++                        aligned_target,
++                        rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE,
++                        rustix::mm::MapFlags::PRIVATE | rustix::mm::MapFlags::FIXED,
++                    )
++                    .context("failed to reset accessible memory pages")?;
++                }
++                if aligned_cur > aligned_target {
++                    rustix::mm::mmap_anonymous(
++                        base_ptr.add(aligned_target).cast(),
++                        aligned_cur - aligned_target,
++                        rustix::mm::ProtFlags::empty(),
++                        rustix::mm::MapFlags::PRIVATE | rustix::mm::MapFlags::FIXED,
++                    )
++                    .context("failed to decommit excess memory pages")?;
++                }
++            }
++        }
++
++        #[cfg(not(all(unix, feature = "std")))]
++        {
++            let _ = base_ptr;
++            self.data_mut(&mut store)[..target_bytes].fill(0);
++        }
++
++        if cur_bytes != target_bytes {
++            let cx = store.as_context_mut();
++            self.instance
++                .get_mut(cx.0)
++                .memory_set_byte_size(self.index, target_bytes);
++        }
++
++        Ok(())
++    }
++
+     async fn _grow(
+         &self,
+         store: &mut StoreOpaque,
+diff --git a/src/runtime/store.rs b/src/runtime/store.rs
+index 1904167..95e4c8a 100644
+--- a/src/runtime/store.rs
++++ b/src/runtime/store.rs
+@@ -510,6 +510,10 @@ pub struct StoreOpaque {
+     table_limit: usize,
+     #[cfg(feature = "async")]
+     async_state: fiber::AsyncState,
++    #[cfg(feature = "async")]
++    pub(crate) next_core_fiber_id: u64,
++    #[cfg(feature = "async")]
++    pub(crate) core_fibers: alloc::collections::BTreeMap<u64, fiber::StoreFiber<'static>>,
+ 
+     // If fuel_yield_interval is enabled, then we store the remaining fuel (that isn't in
+     // runtime_limits) here. The total amount of fuel is the runtime limits and reserve added
+@@ -769,6 +773,10 @@ impl<T> Store<T> {
+             table_limit: crate::DEFAULT_TABLE_LIMIT,
+             #[cfg(feature = "async")]
+             async_state: Default::default(),
++            #[cfg(feature = "async")]
++            next_core_fiber_id: 1,
++            #[cfg(feature = "async")]
++            core_fibers: Default::default(),
+             fuel_reserve: 0,
+             fuel_yield_interval: None,
+             store_data,
+@@ -864,6 +872,75 @@ impl<T> Store<T> {
+         self.inner.flush_fiber_stack();
+     }
+ 
++    /// Spawns a cooperative Core-Wasm task fiber inside this `Store`, returning
++    /// its store-local fiber ID.
++    ///
++    /// While executing on this fiber via [`Store::step_task_fiber`], any
++    /// synchronous host import (`Linker::func_new` / `Func::wrap`) may call
++    /// [`Caller::suspend_fiber`](crate::Caller::suspend_fiber) to suspend the
++    /// fiber stack and release exclusive access to this `Store` so other task
++    /// fibers in the same `Store` can execute.
++    #[cfg(feature = "async")]
++    pub fn spawn_task_fiber(&mut self, func: crate::TypedFunc<(), ()>) -> Result<u64>
++    where
++        T: Send + 'static,
++    {
++        self.inner.inner.set_async_required(Asyncness::Yes);
++        let id = self.inner.inner.next_core_fiber_id;
++        self.inner.inner.next_core_fiber_id = id.saturating_add(1);
++
++        // SAFETY: `self.inner` is a `ManuallyDrop<Box<StoreInner<T>>>` whose
++        // pointee is heap-pinned for the lifetime of `self`, and the resulting
++        // `StoreFiber` is stored exclusively inside `self.inner.core_fibers`
++        // (and disposed in `run_manual_drop_routines` before `StoreInner<T>`
++        // drops), matching `ConcurrentState::worker` in `component/concurrent.rs`.
++        let store_ptr: *mut StoreInner<T> = &mut **self.inner;
++        let fiber = unsafe {
++            let store_static: &'static mut StoreInner<T> = &mut *store_ptr;
++            fiber::make_fiber_unchecked(store_static, move |store_inner| {
++                let mut cx = StoreContextMut(store_inner);
++                let vm_func = func.func().vm_func_ref(cx.0);
++                let ty = func.ty().clone();
++                crate::TypedFunc::<(), ()>::call_raw(&mut cx, &ty, vm_func, ())
++            })?
++        };
++        self.inner.inner.core_fibers.insert(id, fiber);
++        Ok(id)
++    }
++
++    /// Resumes `fiber_id` until its entry function returns
++    /// ([`FiberStep::Completed`]) or a host import suspends it via
++    /// [`Caller::suspend_fiber`](crate::Caller::suspend_fiber)
++    /// ([`FiberStep::Suspended`]).
++    #[cfg(feature = "async")]
++    pub async fn step_task_fiber(&mut self, fiber_id: u64) -> Result<FiberStep>
++    where
++        T: Send + 'static,
++    {
++        let fiber = self
++            .inner
++            .inner
++            .core_fibers
++            .remove(&fiber_id)
++            .ok_or_else(|| format_err!("unknown task fiber {fiber_id}"))?;
++        match fiber::resolve_or_release(&mut self.inner.inner, fiber).await? {
++            Some(suspended) => {
++                self.inner.inner.core_fibers.insert(fiber_id, suspended);
++                Ok(FiberStep::Suspended)
++            }
++            None => Ok(FiberStep::Completed),
++        }
++    }
++
++    /// Cancels and disposes an in-progress task fiber, returning its fiber
++    /// stack to the engine allocator.
++    #[cfg(feature = "async")]
++    pub fn abort_task_fiber(&mut self, fiber_id: u64) {
++        if let Some(mut fiber) = self.inner.inner.core_fibers.remove(&fiber_id) {
++            fiber.dispose(&mut self.inner.inner);
++        }
++    }
++
+     /// Consumes this [`Store`], destroying it, and returns the underlying data.
+     pub fn into_data(mut self) -> T {
+         self.run_manual_drop_routines();
+@@ -2454,6 +2531,17 @@ impl<T> StoreInner<T> {
+     }
+ }
+ 
++/// Outcome of stepping a cooperative task fiber via [`Store::step_task_fiber`].
++#[cfg(feature = "async")]
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub enum FiberStep {
++    /// The fiber's root WebAssembly call returned normally.
++    Completed,
++    /// The fiber yielded via [`Caller::suspend_fiber`](crate::Caller::suspend_fiber)
++    /// and released exclusive access to the `Store`.
++    Suspended,
++}
++
+ impl<T: Default> Default for Store<T> {
+     fn default() -> Store<T> {
+         Store::new(&Engine::default(), T::default())
+diff --git a/src/runtime/store/data.rs b/src/runtime/store/data.rs
+index 3ed9501..e5a86a7 100644
+--- a/src/runtime/store/data.rs
++++ b/src/runtime/store/data.rs
+@@ -36,6 +36,13 @@ impl StoreData {
+     }
+ 
+     pub fn run_manual_drop_routines<T>(store: StoreContextMut<T>) {
++        #[cfg(feature = "async")]
++        {
++            let fibers = core::mem::take(&mut store.0.core_fibers);
++            for (_id, mut fiber) in fibers {
++                fiber.dispose(store.0);
++            }
++        }
+         #[cfg(feature = "component-model")]
+         crate::component::ComponentStoreData::run_manual_drop_routines(store);
+         #[cfg(not(feature = "component-model"))]
+diff --git a/src/runtime/store/gc.rs b/src/runtime/store/gc.rs
+index 568825a..8042868 100644
+--- a/src/runtime/store/gc.rs
++++ b/src/runtime/store/gc.rs
+@@ -753,6 +753,19 @@ impl StoreOpaque {
+             core::ops::ControlFlow::Continue(())
+         });
+ 
++        #[cfg(feature = "async")]
++        if !self.core_fibers.is_empty() {
++            let unwind = self.unwinder();
++            let StoreOpaque {
++                modules,
++                core_fibers,
++                ..
++            } = self;
++            for fiber in core_fibers.values_mut() {
++                fiber.trace_gc_roots(modules, unwind, gc_roots_list);
++            }
++        }
++
+         #[cfg(feature = "component-model-async")]
+         if self.concurrency_support() {
+             let unwind = self.unwinder();
+diff --git a/src/runtime/vm/instance.rs b/src/runtime/vm/instance.rs
+index 5be8d45..f595894 100644
+--- a/src/runtime/vm/instance.rs
++++ b/src/runtime/vm/instance.rs
+@@ -794,6 +794,20 @@ impl Instance {
+         result
+     }
+ 
++    /// Shrinks or updates a local defined memory's byte length and refreshes `VMContext`.
++    pub(crate) fn memory_set_byte_size(
++        mut self: Pin<&mut Self>,
++        idx: DefinedMemoryIndex,
++        new_byte_size: usize,
++    ) {
++        let memory = &mut self.as_mut().memories_mut()[idx].1;
++        memory.set_local_byte_size(new_byte_size);
++        if memory.as_shared_memory().is_none() {
++            let vmmemory = memory.vmmemory();
++            self.set_memory(idx, vmmemory);
++        }
++    }
++
+     /// Performs a grow operation on the `table_index` specified using `grow`.
+     ///
+     /// This will handle updating the VMTableDefinition internally as necessary.
+diff --git a/src/runtime/vm/memory.rs b/src/runtime/vm/memory.rs
+index 0419a76..2da481d 100644
+--- a/src/runtime/vm/memory.rs
++++ b/src/runtime/vm/memory.rs
+@@ -439,6 +439,13 @@ impl Memory {
+         }
+     }
+ 
++    /// Reset a local linear memory's logical byte length after decommitting pages.
++    pub fn set_local_byte_size(&mut self, new_byte_size: usize) {
++        if let Memory::Local(mem) = self {
++            mem.alloc.set_byte_size(new_byte_size);
++        }
++    }
++
+     /// Consume the memory, returning its [`MemoryImageSlot`] if any is present.
+     /// The image should only be present for a subset of memories created with
+     /// [`Memory::new_static()`].
+diff --git a/src/runtime/vm/traphandlers.rs b/src/runtime/vm/traphandlers.rs
+index 7ea34b1..fda8819 100644
+--- a/src/runtime/vm/traphandlers.rs
++++ b/src/runtime/vm/traphandlers.rs
+@@ -1119,9 +1119,9 @@ fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
+ /// thread's current list pointed to by TLS is youngest-to-oldest links, while a
+ /// suspended fiber stores oldest-to-youngest links.
+ pub(crate) mod tls {
+-    #[cfg(all(feature = "component-model-async", feature = "gc"))]
++    #[cfg(all(feature = "async", feature = "gc"))]
+     use crate::module::ModuleRegistry;
+-    #[cfg(all(feature = "component-model-async", feature = "gc"))]
++    #[cfg(all(feature = "async", feature = "gc"))]
+     use crate::store::StoreOpaque;
+ 
+     use super::CallThreadState;
+@@ -1200,7 +1200,7 @@ pub(crate) mod tls {
+     }
+ 
+     pub use raw::initialize as tls_eager_initialize;
+-    #[cfg(all(feature = "component-model-async", feature = "gc"))]
++    #[cfg(all(feature = "async", feature = "gc"))]
+     use wasmtime_unwinder::Unwind;
+ 
+     /// Opaque state used to persist the state of the `CallThreadState`
+@@ -1308,7 +1308,7 @@ pub(crate) mod tls {
+             assert!(!range.contains(&p));
+         }
+ 
+-        #[cfg(all(feature = "component-model-async", feature = "gc"))]
++        #[cfg(all(feature = "async", feature = "gc"))]
+         pub(crate) fn trace_gc_roots(
+             &mut self,
+             modules: &ModuleRegistry,

@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Build the `linux/wasm64` base image in both raw rootfs (`.tar.gz`) and
+`docker load` / OCI Image Layout v1.1 archive (`userland/images/wasmos-base-image.tar`) formats.
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import io
+import json
+import pathlib
+import tarfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+BUSYBOX_WASM = ROOT / "userland/bin/busybox.wasm"
+HELLO_WASM = ROOT / "userland/bin/hello.wasm"
+OUT_ROOTFS_TGZ = ROOT / "userland/images/wasmos-base.tar.gz"
+OUT_OCI_ARCHIVE = ROOT / "userland/images/wasmos-base-image.tar"
+
+REPO_TAGS = [
+    "ghcr.io/submilli/wasm-os:latest",
+    "ghcr.io/submilli/wasm-os:base",
+    "wasmos-base:latest",
+]
+
+BIN_APPLETS = [
+    "ash", "bash", "base64", "cat", "chmod", "chown", "cp", "date", "dd", "df",
+    "dmesg", "echo", "ed", "egrep", "env", "false", "fgrep", "grep", "gunzip",
+    "gzip", "hostname", "kill", "ln", "ls", "mkdir", "mknod", "mktemp", "more",
+    "mv", "pidof", "printenv", "ps", "pwd", "rm", "rmdir", "sed", "sh", "sleep",
+    "stat", "stty", "sync", "tar", "touch", "true", "uname", "usleep", "vi",
+    "watch", "zcat",
+]
+
+USR_BIN_APPLETS = [
+    "[", "[[", "awk", "basename", "bunzip2", "bzcat", "bzip2", "cksum", "clear",
+    "cmp", "comm", "cut", "diff", "dirname", "dos2unix", "du", "expand", "expr",
+    "factor", "find", "fold", "free", "head", "hexdump", "id", "install", "join",
+    "killall", "less", "md5sum", "mkfifo", "nl", "nohup", "nproc", "od", "paste",
+    "patch", "pgrep", "pkill", "printf", "pstree", "pwdx", "readlink", "realpath",
+    "reset", "seq", "sha1sum", "sha256sum", "sha512sum", "shred", "shuf", "sort",
+    "split", "strings", "tac", "tail", "tee", "test", "time", "timeout", "tr",
+    "truncate", "tty", "unexpand", "uniq", "unlink", "unxz", "unzip", "uptime",
+    "uudecode", "uuencode", "wc", "which", "whoami", "xargs", "xxd", "xz", "yes",
+]
+
+
+def add_dir(tf: tarfile.TarFile, path: str, mode: int = 0o755) -> None:
+    ti = tarfile.TarInfo(name=path.lstrip("/"))
+    ti.type = tarfile.DIRTYPE
+    ti.mode = mode
+    ti.uid = 0
+    ti.gid = 0
+    ti.mtime = 1_700_000_000
+    tf.addfile(ti)
+
+
+def add_file(tf: tarfile.TarFile, path: str, data: bytes, mode: int = 0o644) -> None:
+    ti = tarfile.TarInfo(name=path.lstrip("/"))
+    ti.type = tarfile.REGTYPE
+    ti.size = len(data)
+    ti.mode = mode
+    ti.uid = 0
+    ti.gid = 0
+    ti.mtime = 1_700_000_000
+    tf.addfile(ti, io.BytesIO(data))
+
+
+def add_symlink(tf: tarfile.TarFile, path: str, target: str) -> None:
+    ti = tarfile.TarInfo(name=path.lstrip("/"))
+    ti.type = tarfile.SYMTYPE
+    ti.linkname = target
+    ti.mode = 0o777
+    ti.uid = 0
+    ti.gid = 0
+    ti.mtime = 1_700_000_000
+    tf.addfile(ti)
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def build_rootfs_tar() -> bytes:
+    bb_bytes = BUSYBOX_WASM.read_bytes()
+    raw_tar = io.BytesIO()
+    with tarfile.open(fileobj=raw_tar, mode="w") as tf:
+        for d, m in [
+            ("bin", 0o755),
+            ("sbin", 0o755),
+            ("etc", 0o755),
+            ("root", 0o700),
+            ("tmp", 0o1777),
+            ("var", 0o755),
+            ("var/tmp", 0o1777),
+            ("usr", 0o755),
+            ("usr/bin", 0o755),
+            ("usr/sbin", 0o755),
+            ("usr/local", 0o755),
+            ("usr/local/bin", 0o755),
+            ("work", 0o755),
+        ]:
+            add_dir(tf, d, m)
+
+        add_file(tf, "bin/busybox", bb_bytes, mode=0o755)
+        if HELLO_WASM.is_file():
+            add_file(tf, "usr/local/bin/hello", HELLO_WASM.read_bytes(), mode=0o755)
+
+        for applet in BIN_APPLETS:
+            add_symlink(tf, f"bin/{applet}", "/bin/busybox")
+        for applet in USR_BIN_APPLETS:
+            add_symlink(tf, f"usr/bin/{applet}", "/bin/busybox")
+
+        add_file(
+            tf,
+            "etc/os-release",
+            (
+                b'NAME="WasmOS Linux"\n'
+                b'ID=wasmos\n'
+                b'VERSION_ID="0.1.0"\n'
+                b'PRETTY_NAME="WasmOS 0.1.0 (wasm64-submilli-linux-musl)"\n'
+            ),
+        )
+        add_file(tf, "etc/hostname", b"wasmos\n")
+        add_file(tf, "etc/hosts", b"127.0.0.1\tlocalhost wasmos\n::1\t\tlocalhost\n")
+        add_file(
+            tf,
+            "etc/passwd",
+            b"root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/:/sbin/nologin\n",
+        )
+        add_file(tf, "etc/group", b"root:x:0:\nnogroup:x:65534:\n")
+        add_file(
+            tf,
+            "etc/profile",
+            (
+                b'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
+                b'export PS1="\\u@wasmos:\\w# "\n'
+                b"alias ll='ls -la'\n"
+            ),
+        )
+        add_file(tf, "root/.profile", b"[ -f /etc/profile ] && . /etc/profile\n")
+    return raw_tar.getvalue()
+
+
+def main() -> None:
+    if not BUSYBOX_WASM.is_file():
+        raise SystemExit(f"Missing {BUSYBOX_WASM}; run build-busybox.py first")
+
+    OUT_ROOTFS_TGZ.parent.mkdir(parents=True, exist_ok=True)
+    uncompressed_layer = build_rootfs_tar()
+    compressed_layer = gzip.compress(uncompressed_layer, compresslevel=6, mtime=1_700_000_000)
+    OUT_ROOTFS_TGZ.write_bytes(compressed_layer)
+
+    diff_id_hex = sha256_hex(uncompressed_layer)
+    gz_layer_hex = sha256_hex(compressed_layer)
+
+    oci_config_obj = {
+        "created": "2026-01-01T00:00:00Z",
+        "architecture": "wasm64",
+        "os": "linux",
+        "config": {
+            "Env": [
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "HOME=/root",
+                "TERM=xterm-256color",
+                "PS1=\\w # ",
+            ],
+            "Entrypoint": [],
+            "Cmd": ["/bin/bash"],
+            "WorkingDir": "/root",
+            "Labels": {
+                "org.opencontainers.image.source": "https://github.com/submilli/wasm-os",
+                "org.opencontainers.image.description": "WasmOS Linux/wasm64 base image (musl + BusyBox ash/bash)",
+                "org.opencontainers.image.licenses": "Apache-2.0",
+            },
+        },
+        "rootfs": {
+            "type": "layers",
+            "diff_ids": [f"sha256:{diff_id_hex}"],
+        },
+        "history": [
+            {
+                "created": "2026-01-01T00:00:00Z",
+                "created_by": "wasmos build-base-image.py (wasm64-submilli-linux-musl)",
+            }
+        ],
+    }
+    config_bytes = json.dumps(oci_config_obj, indent=2).encode("utf-8")
+    config_hex = sha256_hex(config_bytes)
+
+    oci_manifest_obj = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": f"sha256:{config_hex}",
+            "size": len(config_bytes),
+        },
+        "layers": [
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": f"sha256:{gz_layer_hex}",
+                "size": len(compressed_layer),
+            }
+        ],
+    }
+    manifest_bytes = json.dumps(oci_manifest_obj, indent=2).encode("utf-8")
+    manifest_hex = sha256_hex(manifest_bytes)
+
+    oci_index_obj = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            {
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": f"sha256:{manifest_hex}",
+                "size": len(manifest_bytes),
+                "platform": {"os": "linux", "architecture": "wasm64"},
+                "annotations": {
+                    "io.containerd.image.name": REPO_TAGS[0],
+                    "org.opencontainers.image.ref.name": "latest",
+                },
+            }
+        ],
+    }
+    index_bytes = json.dumps(oci_index_obj, indent=2).encode("utf-8")
+
+    # Docker `docker load` manifest.json (uses uncompressed tar layer matching `rootfs.diff_ids`!)
+    docker_manifest_obj = [
+        {
+            "Config": f"blobs/sha256/{config_hex}",
+            "RepoTags": REPO_TAGS,
+            "Layers": [f"blobs/sha256/{diff_id_hex}"],
+        }
+    ]
+    docker_manifest_bytes = json.dumps(docker_manifest_obj, indent=2).encode("utf-8")
+
+    oci_tar = io.BytesIO()
+    with tarfile.open(fileobj=oci_tar, mode="w") as tf:
+        add_file(tf, "oci-layout", b'{"imageLayoutVersion":"1.0.0"}\n')
+        add_file(tf, "index.json", index_bytes)
+        add_file(tf, "manifest.json", docker_manifest_bytes)
+        add_dir(tf, "blobs")
+        add_dir(tf, "blobs/sha256")
+        add_file(tf, f"blobs/sha256/{config_hex}", config_bytes)
+        add_file(tf, f"blobs/sha256/{manifest_hex}", manifest_bytes)
+        add_file(tf, f"blobs/sha256/{gz_layer_hex}", compressed_layer)
+        if diff_id_hex != gz_layer_hex:
+            add_file(tf, f"blobs/sha256/{diff_id_hex}", uncompressed_layer)
+
+    OUT_OCI_ARCHIVE.write_bytes(oci_tar.getvalue())
+    print(f"Built raw rootfs   -> {OUT_ROOTFS_TGZ} ({len(compressed_layer)} bytes)")
+    print(f"Built OCI/Docker   -> {OUT_OCI_ARCHIVE} ({OUT_OCI_ARCHIVE.stat().st_size} bytes)")
+    print(f"Tags baked in      -> {', '.join(REPO_TAGS)}")
+
+
+if __name__ == "__main__":
+    main()

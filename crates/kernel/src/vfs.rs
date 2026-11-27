@@ -1,0 +1,1603 @@
+//! Layered POSIX Virtual Filesystem (`VFS`) with Copy-on-Write (`MemoryBudget`),
+//! `.tar` / `.tar.gz` / OCI whiteout layer loading, sandboxed host bind mounts,
+//! and synthetic `/dev` and `/proc` filesystems.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use flate2::read::GzDecoder;
+use wasmos_abi::Errno;
+
+use crate::budget::{BudgetedVec, MemoryBudget};
+
+const MAX_SYMLINKS: usize = 40;
+
+pub const S_IFMT: u32 = 0o170_000;
+pub const S_IFSOCK: u32 = 0o140_000;
+pub const S_IFLNK: u32 = 0o120_000;
+pub const S_IFREG: u32 = 0o100_000;
+pub const S_IFBLK: u32 = 0o060_000;
+pub const S_IFDIR: u32 = 0o040_000;
+pub const S_IFCHR: u32 = 0o020_000;
+pub const S_IFIFO: u32 = 0o010_000;
+
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_FIFO: u8 = 1;
+pub const DT_CHR: u8 = 2;
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+
+/// Character device kinds exposed under `/dev`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CharDevice {
+    Null,
+    Zero,
+    Urandom,
+    Tty,
+}
+
+impl CharDevice {
+    #[must_use]
+    pub const fn rdev(self) -> u64 {
+        match self {
+            Self::Null => (1 << 8) | 3,
+            Self::Zero => (1 << 8) | 5,
+            Self::Urandom => (1 << 8) | 9,
+            Self::Tty => 5 << 8,
+        }
+    }
+}
+
+/// Linux `struct kstat` (128 bytes on `wasm64` / `aarch64`).
+#[derive(Clone, Copy, Debug)]
+pub struct KStat {
+    pub dev: u64,
+    pub ino: u64,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u64,
+    pub size: i64,
+    pub blksize: i32,
+    pub blocks: i64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+}
+
+impl KStat {
+    #[must_use]
+    pub fn synthetic(ino: u64, mode: u32, size: u64, rdev: u64, mtime_sec: i64) -> Self {
+        let size_i64 = i64::try_from(size).unwrap_or(i64::MAX);
+        let blocks = i64::try_from(size.saturating_add(511) / 512).unwrap_or(0);
+        let nlink = if (mode & S_IFMT) == S_IFDIR { 2 } else { 1 };
+        Self {
+            dev: 1,
+            ino,
+            mode,
+            nlink,
+            uid: 0,
+            gid: 0,
+            rdev,
+            size: size_i64,
+            blksize: 4096,
+            blocks,
+            mtime_sec,
+            mtime_nsec: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> [u8; 128] {
+        let mut buf = [0_u8; 128];
+        let put_u64 = |b: &mut [u8; 128], off: usize, v: u64| {
+            if let Some(s) = b.get_mut(off..off.saturating_add(8)) {
+                s.copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        let put_i64 = |b: &mut [u8; 128], off: usize, v: i64| {
+            if let Some(s) = b.get_mut(off..off.saturating_add(8)) {
+                s.copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        let put_u32 = |b: &mut [u8; 128], off: usize, v: u32| {
+            if let Some(s) = b.get_mut(off..off.saturating_add(4)) {
+                s.copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        let put_i32 = |b: &mut [u8; 128], off: usize, v: i32| {
+            if let Some(s) = b.get_mut(off..off.saturating_add(4)) {
+                s.copy_from_slice(&v.to_le_bytes());
+            }
+        };
+
+        put_u64(&mut buf, 0, self.dev);
+        put_u64(&mut buf, 8, self.ino);
+        put_u32(&mut buf, 16, self.mode);
+        put_u32(&mut buf, 20, self.nlink);
+        put_u32(&mut buf, 24, self.uid);
+        put_u32(&mut buf, 28, self.gid);
+        put_u64(&mut buf, 32, self.rdev);
+        put_i64(&mut buf, 48, self.size);
+        put_i32(&mut buf, 56, self.blksize);
+        put_i64(&mut buf, 64, self.blocks);
+        put_i64(&mut buf, 72, self.mtime_sec);
+        put_i64(&mut buf, 80, self.mtime_nsec);
+        put_i64(&mut buf, 88, self.mtime_sec);
+        put_i64(&mut buf, 96, self.mtime_nsec);
+        put_i64(&mut buf, 104, self.mtime_sec);
+        put_i64(&mut buf, 112, self.mtime_nsec);
+        buf
+    }
+
+    /// Encodes Linux `struct statx` (256 bytes) for `SYS_statx` (291).
+    #[must_use]
+    pub fn encode_statx(&self) -> [u8; 256] {
+        let mut buf = [0_u8; 256];
+        let put_u16 = |b: &mut [u8; 256], off: usize, v: u16| {
+            if let Some(s) = b.get_mut(off..off.saturating_add(2)) {
+                s.copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        let put_u32 = |b: &mut [u8; 256], off: usize, v: u32| {
+            if let Some(s) = b.get_mut(off..off.saturating_add(4)) {
+                s.copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        let put_u64 = |b: &mut [u8; 256], off: usize, v: u64| {
+            if let Some(s) = b.get_mut(off..off.saturating_add(8)) {
+                s.copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        let put_i64 = |b: &mut [u8; 256], off: usize, v: i64| {
+            if let Some(s) = b.get_mut(off..off.saturating_add(8)) {
+                s.copy_from_slice(&v.to_le_bytes());
+            }
+        };
+
+        // stx_mask = STATX_BASIC_STATS (0x7ff)
+        put_u32(&mut buf, 0, 0x07ff);
+        put_u32(&mut buf, 4, u32::try_from(self.blksize).unwrap_or(4096));
+        put_u32(&mut buf, 16, self.nlink);
+        put_u32(&mut buf, 20, self.uid);
+        put_u32(&mut buf, 24, self.gid);
+        put_u16(&mut buf, 28, u16::try_from(self.mode & 0xffff).unwrap_or(0));
+        put_u64(&mut buf, 32, self.ino);
+        put_u64(&mut buf, 40, u64::try_from(self.size.max(0)).unwrap_or(0));
+        put_u64(&mut buf, 48, u64::try_from(self.blocks.max(0)).unwrap_or(0));
+        // atime (64), btime (80), ctime (96), mtime (112)
+        put_i64(&mut buf, 64, self.mtime_sec);
+        put_i64(&mut buf, 80, self.mtime_sec);
+        put_i64(&mut buf, 96, self.mtime_sec);
+        put_i64(&mut buf, 112, self.mtime_sec);
+        let rdev_maj = u32::try_from((self.rdev >> 8) & 0xff).unwrap_or(0);
+        let rdev_min = u32::try_from(self.rdev & 0xff).unwrap_or(0);
+        put_u32(&mut buf, 128, rdev_maj);
+        put_u32(&mut buf, 132, rdev_min);
+        put_u32(&mut buf, 136, 0);
+        put_u32(&mut buf, 140, 1);
+        buf
+    }
+}
+
+/// Directory entry returned by `Vfs::readdir`.
+#[derive(Clone, Debug)]
+pub struct DirEntry {
+    pub ino: u64,
+    pub dtype: u8,
+    pub name: String,
+}
+
+/// Encodes `entries[start_idx..]` into Linux `struct linux_dirent64` records
+/// up to `max_bytes`. Returns `(encoded_bytes, next_entry_index)`.
+#[must_use]
+pub fn encode_dirent64(entries: &[DirEntry], start_idx: usize, max_bytes: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    let mut idx = start_idx;
+    while let Some(ent) = entries.get(idx) {
+        let name_bytes = ent.name.as_bytes();
+        // 19 header bytes + name + NUL, rounded up to 8-byte alignment.
+        let unaligned = 19_usize.saturating_add(name_bytes.len()).saturating_add(1);
+        let reclen = (unaligned.saturating_add(7)) & !7_usize;
+        if out.len().saturating_add(reclen) > max_bytes {
+            break;
+        }
+        let Ok(reclen_u16) = u16::try_from(reclen) else {
+            break;
+        };
+        let next_off = i64::try_from(idx.saturating_add(1)).unwrap_or(i64::MAX);
+        out.extend_from_slice(&ent.ino.to_le_bytes());
+        out.extend_from_slice(&next_off.to_le_bytes());
+        out.extend_from_slice(&reclen_u16.to_le_bytes());
+        out.push(ent.dtype);
+        out.extend_from_slice(name_bytes);
+        let pad = reclen.saturating_sub(19_usize.saturating_add(name_bytes.len()));
+        out.resize(out.len().saturating_add(pad), 0);
+        idx = idx.saturating_add(1);
+    }
+    (out, idx)
+}
+
+/// Snapshot of one process for `/proc` synthesis.
+#[derive(Clone, Debug)]
+pub struct ProcEntrySnapshot {
+    pub pid: i32,
+    pub ppid: i32,
+    pub pgid: i32,
+    pub sid: i32,
+    pub state: char,
+    pub comm: String,
+    pub exe: String,
+    pub cwd: String,
+    pub argv: Vec<String>,
+    pub fds: Vec<i32>,
+}
+
+/// Snapshot of system & process state used when reading `/proc`.
+#[derive(Clone, Debug)]
+pub struct ProcView {
+    pub current_pid: i32,
+    pub mem_total_bytes: u64,
+    pub mem_used_bytes: u64,
+    pub uptime_secs: u64,
+    pub procs: BTreeMap<i32, ProcEntrySnapshot>,
+}
+
+enum FileContent {
+    Shared(Arc<[u8]>),
+    Owned(BudgetedVec),
+}
+
+impl FileContent {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(arc) => arc,
+            Self::Owned(vec) => vec.as_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn make_owned(&mut self, budget: &Arc<MemoryBudget>) -> Result<&mut BudgetedVec, Errno> {
+        if let Self::Shared(arc) = self {
+            let mut bv = BudgetedVec::new(Arc::clone(budget));
+            bv.try_extend_from_slice(arc)
+                .map_err(|_| Errno::Enospc)?;
+            *self = Self::Owned(bv);
+        }
+        match self {
+            Self::Owned(bv) => Ok(bv),
+            Self::Shared(_) => Err(Errno::Eio),
+        }
+    }
+}
+
+enum VfsNode {
+    Dir {
+        ino: u64,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        mtime: i64,
+    },
+    File {
+        ino: u64,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        mtime: i64,
+        content: FileContent,
+    },
+    Symlink {
+        ino: u64,
+        target: String,
+        mtime: i64,
+    },
+    CharDev {
+        ino: u64,
+        mode: u32,
+        dev: CharDevice,
+    },
+}
+
+/// Immutable base rootfs image (`Arc`-sharable across multiple VMs).
+#[derive(Clone, Default)]
+pub struct BaseImage {
+    entries: BTreeMap<String, BaseEntry>,
+    pub env: Vec<String>,
+    pub entrypoint: Vec<String>,
+    pub cmd: Vec<String>,
+    pub workdir: String,
+}
+
+#[derive(Clone)]
+pub enum BaseEntry {
+    Dir { mode: u32, uid: u32, gid: u32, mtime: i64 },
+    File { mode: u32, uid: u32, gid: u32, mtime: i64, data: Arc<[u8]> },
+    Symlink { target: String, mtime: i64 },
+}
+
+impl BaseImage {
+    #[must_use]
+    pub fn new() -> Self {
+        let mut img = Self {
+            entries: BTreeMap::new(),
+            env: vec![
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+                "HOME=/root".to_string(),
+                "TERM=xterm-256color".to_string(),
+            ],
+            entrypoint: Vec::new(),
+            cmd: vec!["/bin/sh".to_string()],
+            workdir: "/".to_string(),
+        };
+        img.ensure_default_skeleton();
+        img
+    }
+
+    pub fn ensure_default_skeleton(&mut self) {
+        for dir in ["/", "/bin", "/sbin", "/usr", "/usr/bin", "/usr/sbin", "/etc", "/root", "/tmp", "/var", "/dev", "/proc"] {
+            self.entries.entry(dir.to_string()).or_insert(BaseEntry::Dir {
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                mtime: 1_700_000_000,
+            });
+        }
+    }
+
+    pub fn insert_dir(&mut self, path: &str, mode: u32) {
+        let norm = normalize_lexical(path);
+        self.ensure_parent_dirs(&norm);
+        self.entries.insert(
+            norm,
+            BaseEntry::Dir {
+                mode: mode & 0o7777,
+                uid: 0,
+                gid: 0,
+                mtime: 1_700_000_000,
+            },
+        );
+    }
+
+    pub fn insert_file(&mut self, path: &str, mode: u32, data: impl Into<Arc<[u8]>>) {
+        let norm = normalize_lexical(path);
+        self.ensure_parent_dirs(&norm);
+        self.entries.insert(
+            norm,
+            BaseEntry::File {
+                mode: mode & 0o7777,
+                uid: 0,
+                gid: 0,
+                mtime: 1_700_000_000,
+                data: data.into(),
+            },
+        );
+    }
+
+    pub fn insert_symlink(&mut self, path: &str, target: &str) {
+        let norm = normalize_lexical(path);
+        self.ensure_parent_dirs(&norm);
+        self.entries.insert(
+            norm,
+            BaseEntry::Symlink {
+                target: target.to_string(),
+                mtime: 1_700_000_000,
+            },
+        );
+    }
+
+    fn ensure_parent_dirs(&mut self, norm_path: &str) {
+        let mut cur = String::new();
+        for seg in norm_path.split('/').filter(|s| !s.is_empty()) {
+            if !cur.is_empty() {
+                self.entries.entry(cur.clone()).or_insert(BaseEntry::Dir {
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 1_700_000_000,
+                });
+            }
+            cur.push('/');
+            cur.push_str(seg);
+        }
+    }
+
+    /// Applies an uncompressed `.tar` layer (supporting OCI `.wh.` whiteouts).
+    pub fn apply_tar_bytes(&mut self, tar_bytes: &[u8]) -> Result<(), String> {
+        self.apply_tar_reader(Cursor::new(tar_bytes))
+    }
+
+    /// Applies a gzip-compressed `.tar.gz` / `.tgz` layer (supporting OCI whiteouts).
+    pub fn apply_targz_bytes(&mut self, gz_bytes: &[u8]) -> Result<(), String> {
+        let decoder = GzDecoder::new(Cursor::new(gz_bytes));
+        self.apply_tar_reader(decoder)
+    }
+
+    /// Applies a zstd-compressed `.tar.zst` layer (supporting OCI whiteouts).
+    pub fn apply_tarzst_bytes(&mut self, zst_bytes: &[u8]) -> Result<(), String> {
+        let decoder = zstd::stream::read::Decoder::new(Cursor::new(zst_bytes))
+            .map_err(|e| e.to_string())?;
+        self.apply_tar_reader(decoder)
+    }
+
+    /// Auto-detects layer compression (zstd, gzip, or plain tar) from magic bytes / mediaType.
+    pub fn apply_layer_auto(&mut self, layer_bytes: &[u8], media_type: &str) -> Result<(), String> {
+        if media_type.ends_with("zstd")
+            || matches!(layer_bytes.get(..4), Some([0x28, 0xb5, 0x2f, 0xfd]))
+        {
+            self.apply_tarzst_bytes(layer_bytes)
+        } else if media_type.ends_with("gzip")
+            || matches!(layer_bytes.get(..2), Some([0x1f, 0x8b]))
+        {
+            self.apply_targz_bytes(layer_bytes)
+        } else {
+            self.apply_tar_bytes(layer_bytes)
+        }
+    }
+
+    pub fn apply_tar_reader<R: Read>(&mut self, reader: R) -> Result<(), String> {
+        let mut archive = tar::Archive::new(reader);
+        let entries = archive.entries().map_err(|e| e.to_string())?;
+        for entry_res in entries {
+            let mut entry = entry_res.map_err(|e| e.to_string())?;
+            let raw_path = entry.path().map_err(|e| e.to_string())?.into_owned();
+            let path_str = raw_path.to_string_lossy();
+            let norm = normalize_lexical(&format!("/{path_str}"));
+
+            // Handle OCI whiteouts (`.wh..wh..opq` and `.wh.<name>`)
+            if let Some((parent, base)) = split_parent(&norm) {
+                if base == ".wh..wh..opq" {
+                    let prefix = if parent == "/" {
+                        "/".to_string()
+                    } else {
+                        format!("{parent}/")
+                    };
+                    let to_remove: Vec<String> = self
+                        .entries
+                        .keys()
+                        .filter(|k| *k != parent && k.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    for k in to_remove {
+                        self.entries.remove(&k);
+                    }
+                    continue;
+                } else if let Some(target_name) = base.strip_prefix(".wh.") {
+                    let victim = join_clean(parent, target_name);
+                    let victim_prefix = format!("{victim}/");
+                    let to_remove: Vec<String> = self
+                        .entries
+                        .keys()
+                        .filter(|k| *k == &victim || k.starts_with(&victim_prefix))
+                        .cloned()
+                        .collect();
+                    for k in to_remove {
+                        self.entries.remove(&k);
+                    }
+                    continue;
+                }
+            }
+
+            let mode = entry.header().mode().unwrap_or(0o644) & 0o7777;
+            let uid = u32::try_from(entry.header().uid().unwrap_or(0)).unwrap_or(0);
+            let gid = u32::try_from(entry.header().gid().unwrap_or(0)).unwrap_or(0);
+            let mtime = i64::try_from(entry.header().mtime().unwrap_or(1_700_000_000)).unwrap_or(1_700_000_000);
+            let entry_type = entry.header().entry_type();
+
+            self.ensure_parent_dirs(&norm);
+
+            if entry_type.is_dir() {
+                self.entries.insert(
+                    norm,
+                    BaseEntry::Dir {
+                        mode: if mode == 0 { 0o755 } else { mode },
+                        uid,
+                        gid,
+                        mtime,
+                    },
+                );
+            } else if entry_type.is_symlink() {
+                if let Ok(Some(link)) = entry.link_name() {
+                    self.entries.insert(
+                        norm,
+                        BaseEntry::Symlink {
+                            target: link.to_string_lossy().into_owned(),
+                            mtime,
+                        },
+                    );
+                }
+            } else if entry_type.is_hard_link() {
+                if let Ok(Some(link)) = entry.link_name() {
+                    let target_norm = normalize_lexical(&format!("/{}", link.to_string_lossy()));
+                    if let Some(existing) = self.entries.get(&target_norm).cloned() {
+                        self.entries.insert(norm, existing);
+                    }
+                }
+            } else if entry_type.is_file() {
+                let mut buf = Vec::new();
+                entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+                self.entries.insert(
+                    norm,
+                    BaseEntry::File {
+                        mode: if mode == 0 { 0o644 } else { mode },
+                        uid,
+                        gid,
+                        mtime,
+                        data: Arc::from(buf),
+                    },
+                );
+            }
+        }
+        self.ensure_default_skeleton();
+        Ok(())
+    }
+}
+
+/// Host bind mount (`-v /host:/guest[:ro]`).
+#[derive(Clone, Debug)]
+pub struct BindMount {
+    pub guest_prefix: String,
+    pub host_root: PathBuf,
+    pub read_only: bool,
+}
+
+/// Resolved target of a VFS lookup.
+#[derive(Clone, Debug)]
+pub enum ResolvedTarget {
+    VfsPath(String),
+    CharDev(CharDevice),
+    ProcFile(Vec<u8>),
+    ProcDir(Vec<DirEntry>),
+    ProcSymlink(String),
+    HostBind {
+        mount_idx: usize,
+        host_path: PathBuf,
+        read_only: bool,
+    },
+}
+
+/// Per-VM Virtual Filesystem instance.
+pub struct Vfs {
+    budget: Arc<MemoryBudget>,
+    nodes: BTreeMap<String, VfsNode>,
+    binds: Vec<BindMount>,
+    next_ino: u64,
+}
+
+impl Vfs {
+    #[must_use]
+    pub fn from_base_image(base: &BaseImage, budget: Arc<MemoryBudget>) -> Self {
+        let mut vfs = Self {
+            budget,
+            nodes: BTreeMap::new(),
+            binds: Vec::new(),
+            next_ino: 100,
+        };
+
+        for (path, entry) in &base.entries {
+            let ino = vfs.alloc_ino();
+            let node = match entry {
+                BaseEntry::Dir { mode, uid, gid, mtime } => VfsNode::Dir {
+                    ino,
+                    mode: *mode,
+                    uid: *uid,
+                    gid: *gid,
+                    mtime: *mtime,
+                },
+                BaseEntry::File { mode, uid, gid, mtime, data } => VfsNode::File {
+                    ino,
+                    mode: *mode,
+                    uid: *uid,
+                    gid: *gid,
+                    mtime: *mtime,
+                    content: FileContent::Shared(Arc::clone(data)),
+                },
+                BaseEntry::Symlink { target, mtime } => VfsNode::Symlink {
+                    ino,
+                    target: target.clone(),
+                    mtime: *mtime,
+                },
+            };
+            vfs.nodes.insert(path.clone(), node);
+        }
+
+        vfs.install_dev_nodes();
+        vfs
+    }
+
+    fn alloc_ino(&mut self) -> u64 {
+        let ino = self.next_ino;
+        self.next_ino = self.next_ino.saturating_add(1);
+        ino
+    }
+
+    fn install_dev_nodes(&mut self) {
+        for dir in ["/", "/dev", "/dev/pts", "/proc", "/tmp"] {
+            if !self.nodes.contains_key(dir) {
+                let ino = self.alloc_ino();
+                let mode = if dir == "/tmp" { 0o1777 } else { 0o755 };
+                self.nodes.insert(
+                    dir.to_string(),
+                    VfsNode::Dir {
+                        ino,
+                        mode,
+                        uid: 0,
+                        gid: 0,
+                        mtime: 1_700_000_000,
+                    },
+                );
+            }
+        }
+        for (path, dev, mode) in [
+            ("/dev/null", CharDevice::Null, 0o666),
+            ("/dev/zero", CharDevice::Zero, 0o666),
+            ("/dev/urandom", CharDevice::Urandom, 0o666),
+            ("/dev/random", CharDevice::Urandom, 0o666),
+            ("/dev/tty", CharDevice::Tty, 0o666),
+            ("/dev/console", CharDevice::Tty, 0o600),
+            ("/dev/pts/0", CharDevice::Tty, 0o620),
+        ] {
+            let ino = self.alloc_ino();
+            self.nodes
+                .insert(path.to_string(), VfsNode::CharDev { ino, mode, dev });
+        }
+        for (link, target) in [
+            ("/dev/fd", "/proc/self/fd"),
+            ("/dev/stdin", "/proc/self/fd/0"),
+            ("/dev/stdout", "/proc/self/fd/1"),
+            ("/dev/stderr", "/proc/self/fd/2"),
+        ] {
+            let ino = self.alloc_ino();
+            self.nodes.insert(
+                link.to_string(),
+                VfsNode::Symlink {
+                    ino,
+                    target: target.to_string(),
+                    mtime: 1_700_000_000,
+                },
+            );
+        }
+    }
+
+    pub fn add_bind_mount(&mut self, guest_path: &str, host_root: PathBuf, read_only: bool) {
+        let norm = normalize_lexical(guest_path);
+        // Ensure mountpoint directory exists in VFS so `/` or parent `readdir` sees it!
+        let mut cur = String::new();
+        for seg in norm.split('/').filter(|s| !s.is_empty()) {
+            cur.push('/');
+            cur.push_str(seg);
+            if !self.nodes.contains_key(&cur) {
+                let ino = self.alloc_ino();
+                self.nodes.insert(
+                    cur.clone(),
+                    VfsNode::Dir {
+                        ino,
+                        mode: 0o755,
+                        uid: 0,
+                        gid: 0,
+                        mtime: 1_700_000_000,
+                    },
+                );
+            }
+        }
+        self.binds.push(BindMount {
+            guest_prefix: norm,
+            host_root,
+            read_only,
+        });
+        // Longest-prefix mount wins first.
+        self.binds
+            .sort_by_key(|a| std::cmp::Reverse(a.guest_prefix.len()));
+    }
+
+    /// Resolves `(base_dir, raw_path)` following symlinks up to `MAX_SYMLINKS`.
+    pub fn resolve_path(
+        &self,
+        base_dir: &str,
+        raw_path: &str,
+        follow_last: bool,
+        proc_view: &ProcView,
+    ) -> Result<String, Errno> {
+        if raw_path.is_empty() {
+            return Err(Errno::Enoent);
+        }
+        let mut symlinks_followed = 0_usize;
+        let initial = if raw_path.starts_with('/') {
+            raw_path.to_string()
+        } else if base_dir == "/" {
+            format!("/{raw_path}")
+        } else {
+            format!("{base_dir}/{raw_path}")
+        };
+
+        self.resolve_loop(&initial, follow_last, proc_view, &mut symlinks_followed)
+    }
+
+    fn resolve_loop(
+        &self,
+        input_path: &str,
+        follow_last: bool,
+        proc_view: &ProcView,
+        symlinks: &mut usize,
+    ) -> Result<String, Errno> {
+        let parts: Vec<&str> = input_path.split('/').filter(|s| !s.is_empty()).collect();
+        let mut cur = String::from("/");
+
+        for (idx, &seg) in parts.iter().enumerate() {
+            let is_last = idx.saturating_add(1) == parts.len();
+            if seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if let Some((parent, _)) = split_parent(&cur) {
+                    cur = parent.to_string();
+                } else {
+                    cur = "/".to_string();
+                }
+                continue;
+            }
+
+            let next = join_clean(&cur, seg);
+            let should_follow = !is_last || follow_last;
+
+            if should_follow {
+                if let Some(link_target) = self.read_symlink_raw(&next, proc_view) {
+                    *symlinks = symlinks.saturating_add(1);
+                    if *symlinks > MAX_SYMLINKS {
+                        return Err(Errno::Eloop);
+                    }
+                    let rest = parts
+                        .get(idx.saturating_add(1)..)
+                        .unwrap_or(&[])
+                        .join("/");
+                    let combined = if link_target.starts_with('/') {
+                        if rest.is_empty() {
+                            link_target
+                        } else {
+                            format!("{link_target}/{rest}")
+                        }
+                    } else if rest.is_empty() {
+                        join_clean(&cur, &link_target)
+                    } else {
+                        format!("{}/{rest}", join_clean(&cur, &link_target))
+                    };
+                    return self.resolve_loop(&combined, follow_last, proc_view, symlinks);
+                }
+            }
+            cur = next;
+        }
+        Ok(cur)
+    }
+
+    fn read_symlink_raw(&self, norm_path: &str, proc_view: &ProcView) -> Option<String> {
+        if norm_path == "/proc/self" {
+            return Some(format!("/proc/{}", proc_view.current_pid));
+        }
+        if let Some(rest) = norm_path.strip_prefix("/proc/") {
+            let mut comps = rest.split('/');
+            if let Some(pid_str) = comps.next() {
+                if let Ok(pid) = pid_str.parse::<i32>() {
+                    if let Some(p) = proc_view.procs.get(&pid) {
+                        match comps.next() {
+                            Some("exe") if comps.next().is_none() => return Some(p.exe.clone()),
+                            Some("cwd") if comps.next().is_none() => return Some(p.cwd.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(VfsNode::Symlink { target, .. }) = self.nodes.get(norm_path) {
+            return Some(target.clone());
+        }
+        None
+    }
+
+    fn match_bind(&self, norm_path: &str) -> Option<(usize, PathBuf, bool)> {
+        for (idx, b) in self.binds.iter().enumerate() {
+            if norm_path == b.guest_prefix {
+                return Some((idx, b.host_root.clone(), b.read_only));
+            }
+            let prefix_slash = if b.guest_prefix == "/" {
+                "/".to_string()
+            } else {
+                format!("{}/", b.guest_prefix)
+            };
+            if let Some(rel) = norm_path.strip_prefix(&prefix_slash) {
+                let mut host = b.host_root.clone();
+                for comp in Path::new(rel).components() {
+                    if let Component::Normal(os) = comp {
+                        host.push(os);
+                    }
+                }
+                return Some((idx, host, b.read_only));
+            }
+        }
+        None
+    }
+
+    pub fn lookup(&self, norm_path: &str, proc_view: &ProcView) -> Result<ResolvedTarget, Errno> {
+        if norm_path == "/proc" || norm_path.starts_with("/proc/") {
+            return lookup_proc(norm_path, proc_view);
+        }
+        if let Some((mount_idx, host_path, read_only)) = self.match_bind(norm_path) {
+            return Ok(ResolvedTarget::HostBind {
+                mount_idx,
+                host_path,
+                read_only,
+            });
+        }
+        match self.nodes.get(norm_path) {
+            Some(VfsNode::CharDev { dev, .. }) => Ok(ResolvedTarget::CharDev(*dev)),
+            Some(_) => Ok(ResolvedTarget::VfsPath(norm_path.to_string())),
+            None => Err(Errno::Enoent),
+        }
+    }
+
+    pub fn stat(&self, norm_path: &str, proc_view: &ProcView) -> Result<KStat, Errno> {
+        match self.lookup(norm_path, proc_view)? {
+            ResolvedTarget::CharDev(dev) => {
+                let (ino, mode) = match self.nodes.get(norm_path) {
+                    Some(VfsNode::CharDev { ino, mode, .. }) => (*ino, *mode),
+                    _ => (2, 0o666),
+                };
+                Ok(KStat::synthetic(
+                    ino,
+                    S_IFCHR | mode,
+                    0,
+                    dev.rdev(),
+                    1_700_000_000,
+                ))
+            }
+            ResolvedTarget::ProcFile(bytes) => Ok(KStat::synthetic(
+                hash_ino(norm_path),
+                S_IFREG | 0o444,
+                u64::try_from(bytes.len()).unwrap_or(0),
+                0,
+                1_700_000_000,
+            )),
+            ResolvedTarget::ProcDir(_) => Ok(KStat::synthetic(
+                hash_ino(norm_path),
+                S_IFDIR | 0o555,
+                0,
+                0,
+                1_700_000_000,
+            )),
+            ResolvedTarget::ProcSymlink(target) => Ok(KStat::synthetic(
+                hash_ino(norm_path),
+                S_IFLNK | 0o777,
+                u64::try_from(target.len()).unwrap_or(0),
+                0,
+                1_700_000_000,
+            )),
+            ResolvedTarget::HostBind { host_path, .. } => {
+                let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
+                let mode = if meta.is_dir() {
+                    S_IFDIR | 0o755
+                } else if meta.file_type().is_symlink() {
+                    S_IFLNK | 0o777
+                } else {
+                    S_IFREG | 0o755
+                };
+                Ok(KStat::synthetic(
+                    hash_ino(norm_path),
+                    mode,
+                    meta.len(),
+                    0,
+                    1_700_000_000,
+                ))
+            }
+            ResolvedTarget::VfsPath(p) => match self.nodes.get(&p).ok_or(Errno::Enoent)? {
+                VfsNode::Dir {
+                    ino,
+                    mode,
+                    uid,
+                    gid,
+                    mtime,
+                } => {
+                    let mut st = KStat::synthetic(*ino, S_IFDIR | *mode, 4096, 0, *mtime);
+                    st.uid = *uid;
+                    st.gid = *gid;
+                    Ok(st)
+                }
+                VfsNode::File {
+                    ino,
+                    mode,
+                    uid,
+                    gid,
+                    mtime,
+                    content,
+                } => {
+                    let sz = u64::try_from(content.len()).unwrap_or(0);
+                    let mut st = KStat::synthetic(*ino, S_IFREG | *mode, sz, 0, *mtime);
+                    st.uid = *uid;
+                    st.gid = *gid;
+                    Ok(st)
+                }
+                VfsNode::Symlink { ino, target, mtime } => {
+                    let sz = u64::try_from(target.len()).unwrap_or(0);
+                    Ok(KStat::synthetic(*ino, S_IFLNK | 0o777, sz, 0, *mtime))
+                }
+                VfsNode::CharDev { ino, mode, dev } => Ok(KStat::synthetic(
+                    *ino,
+                    S_IFCHR | *mode,
+                    0,
+                    dev.rdev(),
+                    1_700_000_000,
+                )),
+            },
+        }
+    }
+
+    pub fn readlink(&self, norm_path: &str, proc_view: &ProcView) -> Result<String, Errno> {
+        if let Some(target) = self.read_symlink_raw(norm_path, proc_view) {
+            return Ok(target);
+        }
+        if let Some((_, host_path, _)) = self.match_bind(norm_path) {
+            let target = fs::read_link(host_path).map_err(io_to_errno)?;
+            return Ok(target.to_string_lossy().into_owned());
+        }
+        if self.nodes.contains_key(norm_path) {
+            return Err(Errno::Einval);
+        }
+        Err(Errno::Enoent)
+    }
+
+    pub fn read_all(&self, norm_path: &str, proc_view: &ProcView) -> Result<Vec<u8>, Errno> {
+        match self.lookup(norm_path, proc_view)? {
+            ResolvedTarget::ProcFile(bytes) => Ok(bytes),
+            ResolvedTarget::ProcDir(_) => Err(Errno::Eisdir),
+            ResolvedTarget::ProcSymlink(_) => Err(Errno::Einval),
+            ResolvedTarget::CharDev(CharDevice::Null | CharDevice::Zero | CharDevice::Urandom | CharDevice::Tty) => {
+                Ok(Vec::new())
+            }
+            ResolvedTarget::HostBind { host_path, .. } => {
+                fs::read(host_path).map_err(io_to_errno)
+            }
+            ResolvedTarget::VfsPath(p) => match self.nodes.get(&p).ok_or(Errno::Enoent)? {
+                VfsNode::File { content, .. } => Ok(content.as_slice().to_vec()),
+                VfsNode::Dir { .. } => Err(Errno::Eisdir),
+                _ => Err(Errno::Einval),
+            },
+        }
+    }
+
+    pub fn read_at(
+        &self,
+        norm_path: &str,
+        offset: u64,
+        max_len: usize,
+        proc_view: &ProcView,
+    ) -> Result<Vec<u8>, Errno> {
+        match self.lookup(norm_path, proc_view)? {
+            ResolvedTarget::ProcFile(bytes) => {
+                let start = usize::try_from(offset).unwrap_or(bytes.len());
+                let avail = bytes.get(start..).unwrap_or(&[]);
+                let take = avail.len().min(max_len);
+                Ok(avail.get(..take).unwrap_or(&[]).to_vec())
+            }
+            ResolvedTarget::HostBind { host_path, .. } => {
+                let bytes = fs::read(host_path).map_err(io_to_errno)?;
+                let start = usize::try_from(offset).unwrap_or(bytes.len());
+                let avail = bytes.get(start..).unwrap_or(&[]);
+                let take = avail.len().min(max_len);
+                Ok(avail.get(..take).unwrap_or(&[]).to_vec())
+            }
+            ResolvedTarget::VfsPath(p) => match self.nodes.get(&p).ok_or(Errno::Enoent)? {
+                VfsNode::File { content, .. } => {
+                    let slice = content.as_slice();
+                    let start = usize::try_from(offset).unwrap_or(slice.len());
+                    let avail = slice.get(start..).unwrap_or(&[]);
+                    let take = avail.len().min(max_len);
+                    Ok(avail.get(..take).unwrap_or(&[]).to_vec())
+                }
+                VfsNode::Dir { .. } => Err(Errno::Eisdir),
+                _ => Err(Errno::Einval),
+            },
+            ResolvedTarget::ProcDir(_) => Err(Errno::Eisdir),
+            _ => Err(Errno::Einval),
+        }
+    }
+
+    pub fn ensure_file(&mut self, norm_path: &str, mode: u32, truncate: bool, exclusive: bool) -> Result<(), Errno> {
+        if norm_path.starts_with("/proc") {
+            return Err(Errno::Eacces);
+        }
+        if let Some((_, host_path, read_only)) = self.match_bind(norm_path) {
+            if read_only {
+                return Err(Errno::Erofs);
+            }
+            if exclusive && host_path.exists() {
+                return Err(Errno::Eexist);
+            }
+            if truncate || !host_path.exists() {
+                fs::write(host_path, b"").map_err(io_to_errno)?;
+            }
+            return Ok(());
+        }
+
+        if let Some(existing) = self.nodes.get_mut(norm_path) {
+            if exclusive {
+                return Err(Errno::Eexist);
+            }
+            return match existing {
+                VfsNode::Dir { .. } => Err(Errno::Eisdir),
+                VfsNode::File { content, .. } => {
+                    if truncate {
+                        *content = FileContent::Owned(BudgetedVec::new(Arc::clone(&self.budget)));
+                    }
+                    Ok(())
+                }
+                VfsNode::CharDev { .. } => Ok(()),
+                VfsNode::Symlink { .. } => Err(Errno::Eloop),
+            };
+        }
+
+        let (parent, _) = split_parent(norm_path).ok_or(Errno::Einval)?;
+        match self.nodes.get(parent) {
+            Some(VfsNode::Dir { .. }) => {}
+            Some(_) => return Err(Errno::Enotdir),
+            None => return Err(Errno::Enoent),
+        }
+
+        let ino = self.alloc_ino();
+        let budget = Arc::clone(&self.budget);
+        self.nodes.insert(
+            norm_path.to_string(),
+            VfsNode::File {
+                ino,
+                mode: mode & 0o7777,
+                uid: 0,
+                gid: 0,
+                mtime: 1_700_000_000,
+                content: FileContent::Owned(BudgetedVec::new(budget)),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn write_at(&mut self, norm_path: &str, offset: u64, data: &[u8], append: bool) -> Result<(usize, u64), Errno> {
+        if norm_path.starts_with("/proc") {
+            return Err(Errno::Eacces);
+        }
+        if let Some((_, host_path, read_only)) = self.match_bind(norm_path) {
+            if read_only {
+                return Err(Errno::Erofs);
+            }
+            let mut cur = if host_path.exists() {
+                fs::read(&host_path).map_err(io_to_errno)?
+            } else {
+                Vec::new()
+            };
+            let pos = if append {
+                cur.len()
+            } else {
+                usize::try_from(offset).map_err(|_| Errno::Efbig)?
+            };
+            let end = pos.checked_add(data.len()).ok_or(Errno::Einval)?;
+            if end > cur.len() {
+                cur.resize(end, 0);
+            }
+            if let Some(dst) = cur.get_mut(pos..end) {
+                dst.copy_from_slice(data);
+            }
+            fs::write(&host_path, &cur).map_err(io_to_errno)?;
+            return Ok((data.len(), u64::try_from(end).unwrap_or(0)));
+        }
+
+        let budget = Arc::clone(&self.budget);
+        let node = self.nodes.get_mut(norm_path).ok_or(Errno::Enoent)?;
+        let VfsNode::File { content, .. } = node else {
+            return Err(Errno::Eisdir);
+        };
+        let bv = content.make_owned(&budget)?;
+        let cur_len = bv.len();
+        let pos = if append {
+            cur_len
+        } else {
+            usize::try_from(offset).map_err(|_| Errno::Einval)?
+        };
+        if pos == cur_len {
+            bv.try_extend_from_slice(data).map_err(|_| Errno::Enospc)?;
+            let new_off = u64::try_from(bv.len()).unwrap_or(0);
+            return Ok((data.len(), new_off));
+        }
+
+        // Random-offset write: rebuild `BudgetedVec` cleanly within budget.
+        let mut merged = bv.as_slice().to_vec();
+        let end = pos.checked_add(data.len()).ok_or(Errno::Einval)?;
+        if end > merged.len() {
+            merged.resize(end, 0);
+        }
+        if let Some(dst) = merged.get_mut(pos..end) {
+            dst.copy_from_slice(data);
+        }
+        let mut replacement = BudgetedVec::new(budget);
+        replacement
+            .try_extend_from_slice(&merged)
+            .map_err(|_| Errno::Enospc)?;
+        *bv = replacement;
+        Ok((data.len(), u64::try_from(end).unwrap_or(0)))
+    }
+
+    pub fn truncate_file(&mut self, norm_path: &str, length: u64) -> Result<(), Errno> {
+        let new_len = usize::try_from(length).map_err(|_| Errno::Einval)?;
+        if let Some((_, host_path, read_only)) = self.match_bind(norm_path) {
+            if read_only {
+                return Err(Errno::Erofs);
+            }
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .open(host_path)
+                .map_err(io_to_errno)?;
+            f.set_len(length).map_err(io_to_errno)?;
+            return Ok(());
+        }
+        let budget = Arc::clone(&self.budget);
+        let node = self.nodes.get_mut(norm_path).ok_or(Errno::Enoent)?;
+        let VfsNode::File { content, .. } = node else {
+            return Err(Errno::Eisdir);
+        };
+        let mut vec = content.as_slice().to_vec();
+        vec.resize(new_len, 0);
+        let mut replacement = BudgetedVec::new(budget);
+        replacement
+            .try_extend_from_slice(&vec)
+            .map_err(|_| Errno::Enospc)?;
+        *content = FileContent::Owned(replacement);
+        Ok(())
+    }
+
+    pub fn mkdir(&mut self, norm_path: &str, mode: u32) -> Result<(), Errno> {
+        if norm_path.starts_with("/proc") {
+            return Err(Errno::Eacces);
+        }
+        if let Some((_, host_path, read_only)) = self.match_bind(norm_path) {
+            if read_only {
+                return Err(Errno::Erofs);
+            }
+            return fs::create_dir(host_path).map_err(io_to_errno);
+        }
+        if self.nodes.contains_key(norm_path) {
+            return Err(Errno::Eexist);
+        }
+        let (parent, _) = split_parent(norm_path).ok_or(Errno::Eexist)?;
+        match self.nodes.get(parent) {
+            Some(VfsNode::Dir { .. }) => {}
+            Some(_) => return Err(Errno::Enotdir),
+            None => return Err(Errno::Enoent),
+        }
+        let ino = self.alloc_ino();
+        self.nodes.insert(
+            norm_path.to_string(),
+            VfsNode::Dir {
+                ino,
+                mode: mode & 0o7777,
+                uid: 0,
+                gid: 0,
+                mtime: 1_700_000_000,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn unlink(&mut self, norm_path: &str, remove_dir: bool) -> Result<(), Errno> {
+        if norm_path == "/" || norm_path.starts_with("/proc") || norm_path.starts_with("/dev") {
+            return Err(Errno::Eperm);
+        }
+        if let Some((_, host_path, read_only)) = self.match_bind(norm_path) {
+            if read_only {
+                return Err(Errno::Erofs);
+            }
+            return if remove_dir {
+                fs::remove_dir(host_path).map_err(io_to_errno)
+            } else {
+                fs::remove_file(host_path).map_err(io_to_errno)
+            };
+        }
+        match self.nodes.get(norm_path).ok_or(Errno::Enoent)? {
+            VfsNode::Dir { .. } => {
+                if !remove_dir {
+                    return Err(Errno::Eisdir);
+                }
+                let prefix = format!("{norm_path}/");
+                if self.nodes.keys().any(|k| k.starts_with(&prefix)) {
+                    return Err(Errno::Enotempty);
+                }
+            }
+            _ => {
+                if remove_dir {
+                    return Err(Errno::Enotdir);
+                }
+            }
+        }
+        self.nodes.remove(norm_path);
+        Ok(())
+    }
+
+    pub fn rename(&mut self, old_norm: &str, new_norm: &str) -> Result<(), Errno> {
+        if old_norm == "/" || new_norm == "/" || old_norm.starts_with("/proc") || new_norm.starts_with("/proc") {
+            return Err(Errno::Eperm);
+        }
+        if old_norm == new_norm {
+            return Ok(());
+        }
+        if let (Some((m1, h1, ro1)), Some((m2, h2, ro2))) =
+            (self.match_bind(old_norm), self.match_bind(new_norm))
+        {
+            if ro1 || ro2 {
+                return Err(Errno::Erofs);
+            }
+            if m1 == m2 {
+                return fs::rename(h1, h2).map_err(io_to_errno);
+            }
+            return Err(Errno::Exdev);
+        }
+        let (new_parent, _) = split_parent(new_norm).ok_or(Errno::Einval)?;
+        if !matches!(self.nodes.get(new_parent), Some(VfsNode::Dir { .. })) {
+            return Err(Errno::Enoent);
+        }
+        let node = self.nodes.remove(old_norm).ok_or(Errno::Enoent)?;
+        let is_dir = matches!(node, VfsNode::Dir { .. });
+        self.nodes.insert(new_norm.to_string(), node);
+        if is_dir {
+            let old_prefix = format!("{old_norm}/");
+            let child_keys: Vec<String> = self
+                .nodes
+                .keys()
+                .filter(|k| k.starts_with(&old_prefix))
+                .cloned()
+                .collect();
+            for k in child_keys {
+                if let Some(child_node) = self.nodes.remove(&k) {
+                    let suffix = k.strip_prefix(&old_prefix).unwrap_or("");
+                    self.nodes
+                        .insert(format!("{new_norm}/{suffix}"), child_node);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn symlink(&mut self, target: &str, link_norm: &str) -> Result<(), Errno> {
+        if link_norm.starts_with("/proc") {
+            return Err(Errno::Eacces);
+        }
+        if self.nodes.contains_key(link_norm) {
+            return Err(Errno::Eexist);
+        }
+        let (parent, _) = split_parent(link_norm).ok_or(Errno::Einval)?;
+        if !matches!(self.nodes.get(parent), Some(VfsNode::Dir { .. })) {
+            return Err(Errno::Enoent);
+        }
+        let ino = self.alloc_ino();
+        self.nodes.insert(
+            link_norm.to_string(),
+            VfsNode::Symlink {
+                ino,
+                target: target.to_string(),
+                mtime: 1_700_000_000,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn chmod(&mut self, norm_path: &str, new_mode: u32) -> Result<(), Errno> {
+        match self.nodes.get_mut(norm_path).ok_or(Errno::Enoent)? {
+            VfsNode::Dir { mode, .. } | VfsNode::File { mode, .. } => {
+                *mode = new_mode & 0o7777;
+                Ok(())
+            }
+            VfsNode::CharDev { .. } | VfsNode::Symlink { .. } => Ok(()),
+        }
+    }
+
+    pub fn readdir(&self, norm_path: &str, proc_view: &ProcView) -> Result<Vec<DirEntry>, Errno> {
+        match self.lookup(norm_path, proc_view)? {
+            ResolvedTarget::ProcDir(entries) => Ok(entries),
+            ResolvedTarget::ProcFile(_) | ResolvedTarget::ProcSymlink(_) | ResolvedTarget::CharDev(_) => {
+                Err(Errno::Enotdir)
+            }
+            ResolvedTarget::HostBind { host_path, .. } => {
+                let rd = fs::read_dir(host_path).map_err(io_to_errno)?;
+                let mut out = vec![
+                    DirEntry {
+                        ino: hash_ino(norm_path),
+                        dtype: DT_DIR,
+                        name: ".".to_string(),
+                    },
+                    DirEntry {
+                        ino: 1,
+                        dtype: DT_DIR,
+                        name: "..".to_string(),
+                    },
+                ];
+                for item in rd.flatten() {
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    let ft = item.file_type().ok();
+                    let dtype = match ft {
+                        Some(t) if t.is_dir() => DT_DIR,
+                        Some(t) if t.is_symlink() => DT_LNK,
+                        Some(t) if t.is_file() => DT_REG,
+                        _ => DT_UNKNOWN,
+                    };
+                    out.push(DirEntry {
+                        ino: hash_ino(&join_clean(norm_path, &name)),
+                        dtype,
+                        name,
+                    });
+                }
+                Ok(out)
+            }
+            ResolvedTarget::VfsPath(dir_path) => {
+                let dir_ino = match self.nodes.get(&dir_path).ok_or(Errno::Enoent)? {
+                    VfsNode::Dir { ino, .. } => *ino,
+                    _ => return Err(Errno::Enotdir),
+                };
+                let mut out = vec![
+                    DirEntry {
+                        ino: dir_ino,
+                        dtype: DT_DIR,
+                        name: ".".to_string(),
+                    },
+                    DirEntry {
+                        ino: 1,
+                        dtype: DT_DIR,
+                        name: "..".to_string(),
+                    },
+                ];
+                let prefix = if dir_path == "/" {
+                    "/".to_string()
+                } else {
+                    format!("{dir_path}/")
+                };
+                let mut seen = BTreeSet::new();
+                for (k, node) in &self.nodes {
+                    if k == &dir_path {
+                        continue;
+                    }
+                    if let Some(rest) = k.strip_prefix(&prefix) {
+                        if !rest.is_empty() && !rest.contains('/') && seen.insert(rest.to_string()) {
+                            let (ino, dtype) = match node {
+                                VfsNode::Dir { ino, .. } => (*ino, DT_DIR),
+                                VfsNode::File { ino, .. } => (*ino, DT_REG),
+                                VfsNode::Symlink { ino, .. } => (*ino, DT_LNK),
+                                VfsNode::CharDev { ino, .. } => (*ino, DT_CHR),
+                            };
+                            out.push(DirEntry {
+                                ino,
+                                dtype,
+                                name: rest.to_string(),
+                            });
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn lookup_proc(norm_path: &str, view: &ProcView) -> Result<ResolvedTarget, Errno> {
+    if norm_path == "/proc" {
+        let mut entries = vec![
+            DirEntry { ino: 1, dtype: DT_DIR, name: ".".to_string() },
+            DirEntry { ino: 1, dtype: DT_DIR, name: "..".to_string() },
+            DirEntry { ino: 2, dtype: DT_LNK, name: "self".to_string() },
+            DirEntry { ino: 3, dtype: DT_REG, name: "mounts".to_string() },
+            DirEntry { ino: 4, dtype: DT_REG, name: "meminfo".to_string() },
+            DirEntry { ino: 5, dtype: DT_REG, name: "cpuinfo".to_string() },
+            DirEntry { ino: 6, dtype: DT_REG, name: "uptime".to_string() },
+            DirEntry { ino: 7, dtype: DT_REG, name: "version".to_string() },
+            DirEntry { ino: 8, dtype: DT_REG, name: "stat".to_string() },
+            DirEntry { ino: 9, dtype: DT_REG, name: "filesystems".to_string() },
+        ];
+        for &pid in view.procs.keys() {
+            entries.push(DirEntry {
+                ino: u64::try_from(pid.max(1)).unwrap_or(100).saturating_add(1000),
+                dtype: DT_DIR,
+                name: pid.to_string(),
+            });
+        }
+        return Ok(ResolvedTarget::ProcDir(entries));
+    }
+
+    match norm_path {
+        "/proc/self" => return Ok(ResolvedTarget::ProcSymlink(format!("/proc/{}", view.current_pid))),
+        "/proc/mounts" => {
+            return Ok(ResolvedTarget::ProcFile(
+                b"rootfs / rootfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n"
+                    .to_vec(),
+            ));
+        }
+        "/proc/filesystems" => {
+            return Ok(ResolvedTarget::ProcFile(
+                b"nodev\trootfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\n".to_vec(),
+            ));
+        }
+        "/proc/version" => {
+            return Ok(ResolvedTarget::ProcFile(
+                b"Linux version 6.12.0-submilli (wasmos@submilli) #1 SMP PREEMPT_DYNAMIC\n".to_vec(),
+            ));
+        }
+        "/proc/uptime" => {
+            return Ok(ResolvedTarget::ProcFile(
+                format!("{}.00 0.00\n", view.uptime_secs).into_bytes(),
+            ));
+        }
+        "/proc/cpuinfo" => {
+            return Ok(ResolvedTarget::ProcFile(
+                b"processor\t: 0\nBogoMIPS\t: 2000.00\nFeatures\t: memory64 bulk-memory exnref simd128 tail-call\nCPU architecture: wasm64\n".to_vec(),
+            ));
+        }
+        "/proc/stat" => {
+            return Ok(ResolvedTarget::ProcFile(
+                b"cpu  100 0 50 10000 0 0 0 0 0 0\ncpu0 100 0 50 10000 0 0 0 0 0 0\nctxt 250\nbtime 1700000000\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n".to_vec(),
+            ));
+        }
+        "/proc/meminfo" => {
+            let total_kb = view.mem_total_bytes / 1024;
+            let used_kb = view.mem_used_bytes / 1024;
+            let free_kb = total_kb.saturating_sub(used_kb);
+            let txt = format!(
+                "MemTotal:       {total_kb:8} kB\nMemFree:        {free_kb:8} kB\nMemAvailable:   {free_kb:8} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"
+            );
+            return Ok(ResolvedTarget::ProcFile(txt.into_bytes()));
+        }
+        _ => {}
+    }
+
+    let rest = norm_path.strip_prefix("/proc/").ok_or(Errno::Enoent)?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    let pid_str = parts.first().copied().ok_or(Errno::Enoent)?;
+    let pid = pid_str.parse::<i32>().map_err(|_| Errno::Enoent)?;
+    let proc_info = view.procs.get(&pid).ok_or(Errno::Enoent)?;
+
+    if parts.len() == 1 {
+        return Ok(ResolvedTarget::ProcDir(vec![
+            DirEntry { ino: 1, dtype: DT_DIR, name: ".".to_string() },
+            DirEntry { ino: 1, dtype: DT_DIR, name: "..".to_string() },
+            DirEntry { ino: 2, dtype: DT_REG, name: "stat".to_string() },
+            DirEntry { ino: 3, dtype: DT_REG, name: "status".to_string() },
+            DirEntry { ino: 4, dtype: DT_REG, name: "cmdline".to_string() },
+            DirEntry { ino: 5, dtype: DT_REG, name: "comm".to_string() },
+            DirEntry { ino: 6, dtype: DT_LNK, name: "exe".to_string() },
+            DirEntry { ino: 7, dtype: DT_LNK, name: "cwd".to_string() },
+            DirEntry { ino: 8, dtype: DT_DIR, name: "fd".to_string() },
+        ]));
+    }
+
+    match parts.get(1).copied() {
+        Some("comm") if parts.len() == 2 => {
+            Ok(ResolvedTarget::ProcFile(format!("{}\n", proc_info.comm).into_bytes()))
+        }
+        Some("cmdline") if parts.len() == 2 => {
+            let mut out = Vec::new();
+            for arg in &proc_info.argv {
+                out.extend_from_slice(arg.as_bytes());
+                out.push(0);
+            }
+            Ok(ResolvedTarget::ProcFile(out))
+        }
+        Some("stat") if parts.len() == 2 => {
+            // Standard 52-field Linux `/proc/<pid>/stat` line parsed by BusyBox `ps` / `top`.
+            let line = format!(
+                "{pid} ({comm}) {st} {ppid} {pgid} {sid} 0 {pgid} 0 0 0 0 0 1 0 0 0 20 0 1 0 1 1048576 256 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+                comm = proc_info.comm,
+                st = proc_info.state,
+                ppid = proc_info.ppid,
+                pgid = proc_info.pgid,
+                sid = proc_info.sid,
+            );
+            Ok(ResolvedTarget::ProcFile(line.into_bytes()))
+        }
+        Some("status") if parts.len() == 2 => {
+            let txt = format!(
+                "Name:\t{comm}\nState:\t{st} (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{ppid}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
+                comm = proc_info.comm,
+                st = proc_info.state,
+                ppid = proc_info.ppid,
+            );
+            Ok(ResolvedTarget::ProcFile(txt.into_bytes()))
+        }
+        Some("exe") if parts.len() == 2 => Ok(ResolvedTarget::ProcSymlink(proc_info.exe.clone())),
+        Some("cwd") if parts.len() == 2 => Ok(ResolvedTarget::ProcSymlink(proc_info.cwd.clone())),
+        Some("fd") if parts.len() == 2 => {
+            let mut entries = vec![
+                DirEntry { ino: 1, dtype: DT_DIR, name: ".".to_string() },
+                DirEntry { ino: 1, dtype: DT_DIR, name: "..".to_string() },
+            ];
+            for &fd in &proc_info.fds {
+                entries.push(DirEntry {
+                    ino: u64::try_from(fd.max(0)).unwrap_or(0).saturating_add(10),
+                    dtype: DT_LNK,
+                    name: fd.to_string(),
+                });
+            }
+            Ok(ResolvedTarget::ProcDir(entries))
+        }
+        Some("fd") if parts.len() == 3 => {
+            let fd_num = parts
+                .get(2)
+                .and_then(|s| s.parse::<i32>().ok())
+                .ok_or(Errno::Enoent)?;
+            if proc_info.fds.contains(&fd_num) {
+                Ok(ResolvedTarget::ProcSymlink(format!("fd:[{fd_num}]")))
+            } else {
+                Err(Errno::Enoent)
+            }
+        }
+        _ => Err(Errno::Enoent),
+    }
+}
+
+#[must_use]
+pub fn normalize_lexical(path: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
+
+fn split_parent(norm_path: &str) -> Option<(&str, &str)> {
+    if norm_path == "/" {
+        return None;
+    }
+    let idx = norm_path.rfind('/')?;
+    let base = norm_path.get(idx.saturating_add(1)..)?;
+    let parent = if idx == 0 {
+        "/"
+    } else {
+        norm_path.get(..idx)?
+    };
+    Some((parent, base))
+}
+
+fn join_clean(dir: &str, seg: &str) -> String {
+    if dir == "/" {
+        format!("/{seg}")
+    } else {
+        format!("{dir}/{seg}")
+    }
+}
+
+fn hash_ino(path: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in path.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+fn io_to_errno(err: std::io::Error) -> Errno {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::NotFound => Errno::Enoent,
+        ErrorKind::PermissionDenied => Errno::Eacces,
+        ErrorKind::AlreadyExists => Errno::Eexist,
+        ErrorKind::InvalidInput => Errno::Einval,
+        ErrorKind::DirectoryNotEmpty => Errno::Enotempty,
+        ErrorKind::IsADirectory => Errno::Eisdir,
+        ErrorKind::NotADirectory => Errno::Enotdir,
+        _ => Errno::Eio,
+    }
+}
