@@ -3,6 +3,7 @@
 
 pub mod budget;
 pub mod image;
+pub mod net;
 pub mod os;
 pub mod signal;
 pub mod tty;

@@ -12,13 +12,14 @@
     └─ Linux arm64/asm-generic UAPI headers + musl (arch/wasm64) + compiler-rt
 
   Userland (userland/)
-    └─ Static Linux rootfs & linux/wasm64 OCI images (BusyBox, Alpine tools, CPython)
+    └─ Static Linux rootfs & linux/wasm64 OCI images (GNU Bash 5.3, curl + OpenSSL 3.4, BusyBox)
 
   Hardened Async OS Kernel & CLI (crates/)
     ├─ abi      — Checked GuestAddr, Linux Errno, submilli.target & canonical wali.SYS_* ABI
     ├─ postlink — Call-graph-scoped fork() unwind/rewind post-linker (Wasm 3.0 + exnref SjLj)
     ├─ kernel   — 1 OS = 1 vCPU = 1 wasmtime::Store cooperative fiber scheduler, recycled Memory
-    │             slot pool, unified MemoryBudget, #![forbid(unsafe_code)], CoW VFS, PTY/TTY, signals
+    │             slot pool, unified MemoryBudget, #![forbid(unsafe_code)], CoW VFS, PTY/TTY,
+    │             WaitQueue + O(1) epoll/eventfd, in-Store AF_UNIX/loopback & readiness-only TCP/UDP
     └─ cli      — Docker-style `wasmos` CLI (`pull`, `run -it`, `load`, `tag`, `images`, `inspect`)
 ```
 
@@ -30,6 +31,11 @@
 
 # Launch an interactive TTY shell inside a 1-Store Linux/wasm64 VM!
 ./target/release/wasmos run -it --rm -v "$PWD:/work" -w /work --memory 512m ghcr.io/submilli/wasm-os:latest /bin/bash
+
+# Outbound HTTPS/DNS, port publishing (-p), and isolated loopback (--network none)
+./target/release/wasmos run --rm ghcr.io/submilli/wasm-os:latest curl -fsSLI https://example.com
+./target/release/wasmos run --rm -p 18080:8000 ghcr.io/submilli/wasm-os:latest /usr/sbin/httpd -f -p 8000 -h /root
+./target/release/wasmos run --rm --network none ghcr.io/submilli/wasm-os:latest /bin/bash -c 'ip addr'
 
 # List local OCI images and inspect image manifests
 ./target/release/wasmos images

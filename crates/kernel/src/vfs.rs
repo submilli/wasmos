@@ -30,6 +30,7 @@ pub const DT_CHR: u8 = 2;
 pub const DT_DIR: u8 = 4;
 pub const DT_REG: u8 = 8;
 pub const DT_LNK: u8 = 10;
+pub const DT_SOCK: u8 = 12;
 
 /// Character device kinds exposed under `/dev`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,6 +304,11 @@ enum VfsNode {
         ino: u64,
         mode: u32,
         dev: CharDevice,
+    },
+    Socket {
+        ino: u64,
+        mode: u32,
+        mtime: i64,
     },
 }
 
@@ -932,6 +938,9 @@ impl Vfs {
                     dev.rdev(),
                     1_700_000_000,
                 )),
+                VfsNode::Socket { ino, mode, mtime } => {
+                    Ok(KStat::synthetic(*ino, S_IFSOCK | *mode, 0, 0, *mtime))
+                }
             },
         }
     }
@@ -1036,6 +1045,7 @@ impl Vfs {
                     Ok(())
                 }
                 VfsNode::CharDev { .. } => Ok(()),
+                VfsNode::Socket { .. } => Err(Errno::Enxio),
                 VfsNode::Symlink { .. } => Err(Errno::Eloop),
             };
         }
@@ -1324,12 +1334,35 @@ impl Vfs {
 
     pub fn chmod(&mut self, norm_path: &str, new_mode: u32) -> Result<(), Errno> {
         match self.nodes.get_mut(norm_path).ok_or(Errno::Enoent)? {
-            VfsNode::Dir { mode, .. } | VfsNode::File { mode, .. } => {
+            VfsNode::Dir { mode, .. } | VfsNode::File { mode, .. } | VfsNode::Socket { mode, .. } => {
                 *mode = new_mode & 0o7777;
                 Ok(())
             }
             VfsNode::CharDev { .. } | VfsNode::Symlink { .. } => Ok(()),
         }
+    }
+
+    pub fn create_unix_socket(&mut self, norm_path: &str, mode: u32) -> Result<(), Errno> {
+        if norm_path.starts_with("/proc") || norm_path.starts_with("/dev") {
+            return Err(Errno::Eacces);
+        }
+        if self.nodes.contains_key(norm_path) {
+            return Err(Errno::Eaddrinuse);
+        }
+        let (parent, _) = split_parent(norm_path).ok_or(Errno::Einval)?;
+        if !matches!(self.nodes.get(parent), Some(VfsNode::Dir { .. })) {
+            return Err(Errno::Enoent);
+        }
+        let ino = self.alloc_ino();
+        self.nodes.insert(
+            norm_path.to_string(),
+            VfsNode::Socket {
+                ino,
+                mode: mode & 0o7777,
+                mtime: 1_700_000_000,
+            },
+        );
+        Ok(())
     }
 
     pub fn readdir(&self, norm_path: &str, proc_view: &ProcView) -> Result<Vec<DirEntry>, Errno> {
@@ -1403,6 +1436,7 @@ impl Vfs {
                                 VfsNode::File { ino, .. } => (*ino, DT_REG),
                                 VfsNode::Symlink { ino, .. } => (*ino, DT_LNK),
                                 VfsNode::CharDev { ino, .. } => (*ino, DT_CHR),
+                                VfsNode::Socket { ino, .. } => (*ino, DT_SOCK),
                             };
                             out.push(DirEntry {
                                 ino,
@@ -1431,6 +1465,7 @@ fn lookup_proc(norm_path: &str, view: &ProcView) -> Result<ResolvedTarget, Errno
             DirEntry { ino: 7, dtype: DT_REG, name: "version".to_string() },
             DirEntry { ino: 8, dtype: DT_REG, name: "stat".to_string() },
             DirEntry { ino: 9, dtype: DT_REG, name: "filesystems".to_string() },
+            DirEntry { ino: 10, dtype: DT_DIR, name: "net".to_string() },
         ];
         for &pid in view.procs.keys() {
             entries.push(DirEntry {
@@ -1444,6 +1479,42 @@ fn lookup_proc(norm_path: &str, view: &ProcView) -> Result<ResolvedTarget, Errno
 
     match norm_path {
         "/proc/self" => return Ok(ResolvedTarget::ProcSymlink(format!("/proc/{}", view.current_pid))),
+        "/proc/net" => {
+            return Ok(ResolvedTarget::ProcDir(vec![
+                DirEntry { ino: 10, dtype: DT_DIR, name: ".".to_string() },
+                DirEntry { ino: 1, dtype: DT_DIR, name: "..".to_string() },
+                DirEntry { ino: 11, dtype: DT_REG, name: "dev".to_string() },
+                DirEntry { ino: 12, dtype: DT_REG, name: "tcp".to_string() },
+                DirEntry { ino: 13, dtype: DT_REG, name: "udp".to_string() },
+                DirEntry { ino: 14, dtype: DT_REG, name: "route".to_string() },
+                DirEntry { ino: 15, dtype: DT_REG, name: "if_inet6".to_string() },
+            ]));
+        }
+        "/proc/net/dev" => {
+            return Ok(ResolvedTarget::ProcFile(
+                b"Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n  eth0:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n".to_vec(),
+            ));
+        }
+        "/proc/net/tcp" => {
+            return Ok(ResolvedTarget::ProcFile(
+                b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n".to_vec(),
+            ));
+        }
+        "/proc/net/udp" => {
+            return Ok(ResolvedTarget::ProcFile(
+                b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n".to_vec(),
+            ));
+        }
+        "/proc/net/route" => {
+            return Ok(ResolvedTarget::ProcFile(
+                b"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\neth0\t00000000\t0202000A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n".to_vec(),
+            ));
+        }
+        "/proc/net/if_inet6" => {
+            return Ok(ResolvedTarget::ProcFile(
+                b"00000000000000000000000000000001 01 80 10 80       lo\n".to_vec(),
+            ));
+        }
         "/proc/mounts" => {
             return Ok(ResolvedTarget::ProcFile(
                 b"rootfs / rootfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n"

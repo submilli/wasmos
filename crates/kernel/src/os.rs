@@ -25,10 +25,16 @@ use wasmtime::{
 };
 
 use crate::budget::{BudgetedVec, MemoryBudget};
+use crate::net::{
+    EpollReg, GuestSockAddr, NetSubsystem, NetworkConfig, WaitQueue, EPOLLONESHOT, EPOLLRDHUP,
+    EPOLLRDNORM, EPOLLWRNORM, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLET,
+    MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_TRUNC, POLLERR, POLLHUP, POLLIN, POLLNVAL,
+    POLLOUT, SOL_SOCKET,
+};
 use crate::signal::{
     apply_sigprocmask, default_action, dequeue_unmasked, sig_bit, DefaultSignalAction, KSigAction,
     SignalActions, SA_NOCLDSTOP, SA_NODEFER, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIGCHLD,
-    SIGCONT, SIGKILL, SIGSTOP, SIGPIPE, SIG_DFL, SIG_IGN,
+    SIGCONT, SIGKILL, SIGPIPE, SIGSTOP, SIG_DFL, SIG_IGN,
 };
 use crate::tty::{
     Tty, WinSize, FIONREAD, TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCGPGRP, TIOCGSID, TIOCGWINSZ,
@@ -36,7 +42,7 @@ use crate::tty::{
 };
 use crate::vfs::{
     encode_dirent64, normalize_lexical, BaseImage, BindMount, CharDevice, KStat, ProcEntrySnapshot,
-    ProcView, ResolvedTarget, Vfs, S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT,
+    ProcView, ResolvedTarget, Vfs, S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG, S_IFSOCK,
 };
 
 const WASM_PAGE_SIZE: u64 = 65_536;
@@ -219,6 +225,7 @@ pub struct VmRunConfig {
     pub raw_host_tty: bool,
     pub initial_winsize: WinSize,
     pub initial_stdin: Vec<u8>,
+    pub network: NetworkConfig,
 }
 
 /// Result of running a command or VM session in [`WasmOs`].
@@ -240,6 +247,9 @@ enum OpenFileKind {
     CharDev(CharDevice),
     PipeRead(u32),
     PipeWrite(u32),
+    Socket(u64),
+    Epoll(u64),
+    EventFd(u64),
     VfsFile {
         path: String,
         offset: u64,
@@ -247,11 +257,12 @@ enum OpenFileKind {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct OpenFileDesc {
     kind: OpenFileKind,
     status_flags: i32,
     ref_count: u32,
+    wq: WaitQueue,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -264,12 +275,14 @@ struct PipeChannel {
     buf: BudgetedVec,
     read_pos: usize,
     writers: u32,
+    read_wq: WaitQueue,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaitReason {
     TtyRead,
     PipeRead(u32),
+    NetIo,
     WaitChild,
     Sleep(Instant),
     Poll { deadline: Option<Instant> },
@@ -325,6 +338,8 @@ struct StoreState {
     boot_instant: Instant,
     vfs: Vfs,
     tty: Tty,
+    tty_wq: WaitQueue,
+    net: NetSubsystem,
     bins: BTreeMap<String, Module>,
     module_cache: BTreeMap<[u8; 32], Module>,
     free_memories: Vec<Memory>,
@@ -357,6 +372,24 @@ impl StoreState {
     }
 
     fn alloc_ofd(&mut self, kind: OpenFileKind, status_flags: i32) -> u64 {
+        let wq = match &kind {
+            OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => self.tty_wq.clone(),
+            OpenFileKind::PipeRead(pid) => self
+                .pipes
+                .get(pid)
+                .map_or_else(WaitQueue::new, |p| p.read_wq.clone()),
+            OpenFileKind::Socket(sid) => self
+                .net
+                .sockets
+                .get(sid)
+                .map_or_else(WaitQueue::new, |s| s.wq.clone()),
+            OpenFileKind::EventFd(eid) => self
+                .net
+                .eventfds
+                .get(eid)
+                .map_or_else(WaitQueue::new, |e| e.wq.clone()),
+            _ => WaitQueue::new(),
+        };
         let id = self.next_ofd_id;
         self.next_ofd_id = self.next_ofd_id.saturating_add(1);
         self.open_files.insert(
@@ -365,6 +398,7 @@ impl StoreState {
                 kind,
                 status_flags,
                 ref_count: 1,
+                wq,
             },
         );
         id
@@ -379,12 +413,24 @@ impl StoreState {
     fn release_ofd(&mut self, ofd_id: u64) {
         let mut closed_pipe_write = None;
         let mut closed_unlinked_path = None;
+        let mut closed_socket = None;
+        let mut closed_epoll = None;
+        let mut closed_eventfd = None;
         if let Some(ofd) = self.open_files.get_mut(&ofd_id) {
             ofd.ref_count = ofd.ref_count.saturating_sub(1);
             if ofd.ref_count == 0 {
                 match &ofd.kind {
                     OpenFileKind::PipeWrite(pipe_id) => {
                         closed_pipe_write = Some(*pipe_id);
+                    }
+                    OpenFileKind::Socket(sock_id) => {
+                        closed_socket = Some(*sock_id);
+                    }
+                    OpenFileKind::Epoll(ep_id) => {
+                        closed_epoll = Some(*ep_id);
+                    }
+                    OpenFileKind::EventFd(efd_id) => {
+                        closed_eventfd = Some(*efd_id);
                     }
                     OpenFileKind::VfsFile { path, .. } if path.starts_with("/.unlinked/") => {
                         closed_unlinked_path = Some(path.clone());
@@ -393,6 +439,37 @@ impl StoreState {
                 }
                 self.open_files.remove(&ofd_id);
             }
+        }
+        // Auto-remove closed open file description from any `epoll` instances!
+        for ep in self.net.epolls.values_mut() {
+            let keys: Vec<(i32, u64)> = ep
+                .regs
+                .keys()
+                .copied()
+                .filter(|&(_, reg_ofd)| reg_ofd == ofd_id)
+                .collect();
+            for k in keys {
+                if let Some(reg) = ep.regs.remove(&k) {
+                    reg.wait_queue.unsubscribe(ep.id, k);
+                }
+            }
+        }
+        if let Some(sock_id) = closed_socket {
+            let orphaned_ofds = self.net.close_socket(sock_id);
+            for orphan in orphaned_ofds {
+                self.release_ofd(orphan);
+            }
+            self.wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
+        }
+        if let Some(ep_id) = closed_epoll {
+            if let Some(ep) = self.net.epolls.remove(&ep_id) {
+                for (&k, reg) in &ep.regs {
+                    reg.wait_queue.unsubscribe(ep_id, k);
+                }
+            }
+        }
+        if let Some(efd_id) = closed_eventfd {
+            self.net.eventfds.remove(&efd_id);
         }
         if let Some(unlinked_path) = closed_unlinked_path {
             let still_open = self.open_files.values().any(|o| {
@@ -404,8 +481,15 @@ impl StoreState {
             }
         }
         if let Some(pipe_id) = closed_pipe_write {
+            let mut r_wq = None;
             if let Some(pipe) = self.pipes.get_mut(&pipe_id) {
                 pipe.writers = pipe.writers.saturating_sub(1);
+                if pipe.writers == 0 {
+                    r_wq = Some(pipe.read_wq.clone());
+                }
+            }
+            if let Some(wq) = r_wq {
+                wq.notify(POLLIN | POLLHUP | EPOLLRDHUP);
             }
             self.wake_matching(|r| matches!(r, WaitReason::PipeRead(id) if id == pipe_id) || matches!(r, WaitReason::Poll { .. }));
         }
@@ -673,6 +757,7 @@ impl WasmOs {
             false,
             WinSize::default(),
             stdin,
+            NetworkConfig::default(),
             None,
             None,
         )
@@ -701,6 +786,7 @@ impl WasmOs {
             false,
             WinSize::default(),
             stdin,
+            NetworkConfig::default(),
             None,
             None,
         )
@@ -762,6 +848,7 @@ impl WasmOs {
             config.raw_host_tty,
             config.initial_winsize,
             &config.initial_stdin,
+            config.network,
             input_rx,
             output_tx,
         )
@@ -782,11 +869,25 @@ impl WasmOs {
         raw_host_tty: bool,
         initial_winsize: WinSize,
         stdin: &[u8],
+        network: NetworkConfig,
         mut input_rx: Option<mpsc::UnboundedReceiver<VmInputEvent>>,
         output_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     ) -> Result<RunOutput, KernelError> {
         for (p, bytes) in &self.bin_bytes {
             base_image.insert_file(p, 0o755, Arc::clone(bytes));
+        }
+
+        // Seed `/etc/resolv.conf` when external networking is enabled if not overridden in VFS!
+        if network.mode.allows_external() {
+            let mut resolv = String::from("# Generated by WasmOS\noptions timeout:2 attempts:2\n");
+            if network.dns_servers.is_empty() {
+                resolv.push_str("nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
+            } else {
+                for ns in &network.dns_servers {
+                    resolv.push_str(&format!("nameserver {ns}\n"));
+                }
+            }
+            base_image.insert_file("/etc/resolv.conf", 0o644, resolv.into_bytes());
         }
 
         let mut vfs = Vfs::from_base_image(&base_image, Arc::clone(&self.budget));
@@ -808,6 +909,10 @@ impl WasmOs {
         let mut linker: Linker<StoreState> = Linker::new(&self.engine);
         register_wali_syscalls(&mut linker)?;
 
+        let (net_wake_tx, mut net_wake_rx) = mpsc::unbounded_channel::<()>();
+        let tty_wq = WaitQueue::new();
+        let net = NetSubsystem::new(network, Arc::clone(&self.budget), net_wake_tx);
+
         let mut state = StoreState {
             engine: self.engine.clone(),
             limiter: StoreBudgetLimiter::new(Arc::clone(&self.budget)),
@@ -815,6 +920,8 @@ impl WasmOs {
             boot_instant: Instant::now(),
             vfs,
             tty,
+            tty_wq,
+            net,
             bins: self.bins.clone(),
             module_cache: BTreeMap::new(),
             free_memories: Vec::new(),
@@ -950,7 +1057,18 @@ impl WasmOs {
                 }
             }
 
-            // 2. Wake any expired `nanosleep` / `ppoll` / `pselect6` timers.
+            // 1b. Drain non-blocking async network readiness wakeups (`fdnotifier`).
+            let mut had_net_wake = false;
+            while net_wake_rx.try_recv().is_ok() {
+                had_net_wake = true;
+            }
+            if had_net_wake {
+                store
+                    .data_mut()
+                    .wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
+            }
+
+            // 2. Wake any expired `nanosleep` / `ppoll` / `pselect6` / `epoll_pwait` timers.
             let now = Instant::now();
             store.data_mut().wake_matching(|r| match r {
                 WaitReason::Sleep(dl) => now >= dl,
@@ -1048,6 +1166,10 @@ impl WasmOs {
                 })
                 .min();
 
+            let has_net_waiters = store.data().processes.values().any(|p| {
+                !p.stopped && matches!(p.wait_reason, Some(WaitReason::NetIo | WaitReason::Poll { .. }))
+            }) && !store.data().net.sockets.is_empty();
+
             match (&mut input_rx, earliest_deadline) {
                 (Some(rx), Some(dl)) => {
                     let sleep_dur = dl.saturating_duration_since(Instant::now());
@@ -1060,23 +1182,44 @@ impl WasmOs {
                                 input_rx = None;
                             }
                         }
+                        _ = net_wake_rx.recv() => {
+                            store.data_mut().wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
+                        }
                         () = tokio::time::sleep(sleep_dur) => {}
                     }
                 }
                 (Some(rx), None) => {
-                    if let Some(ev) = rx.recv().await {
-                        apply_host_event(store.data_mut(), ev)?;
-                    } else {
-                        apply_host_event(store.data_mut(), VmInputEvent::Eof)?;
-                        input_rx = None;
+                    tokio::select! {
+                        ev = rx.recv() => {
+                            if let Some(ev) = ev {
+                                apply_host_event(store.data_mut(), ev)?;
+                            } else {
+                                apply_host_event(store.data_mut(), VmInputEvent::Eof)?;
+                                input_rx = None;
+                            }
+                        }
+                        _ = net_wake_rx.recv() => {
+                            store.data_mut().wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
+                        }
                     }
                 }
                 (None, Some(dl)) => {
                     let sleep_dur = dl.saturating_duration_since(Instant::now());
-                    tokio::time::sleep(sleep_dur).await;
+                    tokio::select! {
+                        _ = net_wake_rx.recv() => {
+                            store.data_mut().wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
+                        }
+                        () = tokio::time::sleep(sleep_dur) => {}
+                    }
                 }
                 (None, None) => {
-                    // Deadlock safeguard: no external input channel and no timer can ever fire.
+                    if has_net_waiters && net_wake_rx.recv().await.is_some() {
+                        store.data_mut().wake_matching(|r| {
+                            matches!(r, WaitReason::NetIo | WaitReason::Poll { .. })
+                        });
+                        continue;
+                    }
+                    // Deadlock safeguard: no external input channel, no active socket waiter, and no timer.
                     break;
                 }
             }
@@ -1128,6 +1271,7 @@ fn apply_host_event(state: &mut StoreState, ev: VmInputEvent) -> Result<(), Kern
                 state.send_signal_to_pgid(pgid, sig);
             }
             if state.tty.can_read_immediately() {
+                state.tty_wq.notify(POLLIN | EPOLLRDNORM);
                 state.wake_matching(|r| matches!(r, WaitReason::TtyRead | WaitReason::Poll { .. }));
             }
         }
@@ -1138,6 +1282,7 @@ fn apply_host_event(state: &mut StoreState, ev: VmInputEvent) -> Result<(), Kern
         }
         VmInputEvent::Eof => {
             state.tty.host_eof = true;
+            state.tty_wq.notify(POLLIN | POLLHUP | EPOLLRDHUP);
             state.wake_matching(|r| matches!(r, WaitReason::TtyRead | WaitReason::Poll { .. }));
         }
     }
@@ -1715,6 +1860,33 @@ fn dispatch_by_nr(
     match nr {
         // getcwd(buf, size)
         17 => Ok(sys_getcwd(caller, arg_u64(args, 0), arg_u64(args, 1))),
+        // eventfd2(initval, flags)
+        19 => Ok(sys_eventfd2(caller, arg_i32(args, 0), arg_i32(args, 1))),
+        // epoll_create1(flags) / epoll_ctl / epoll_pwait / epoll_pwait2
+        20 => Ok(sys_epoll_create1(caller, arg_i32(args, 0))),
+        21 => Ok(sys_epoll_ctl(
+            caller,
+            arg_i32(args, 0),
+            arg_i32(args, 1),
+            arg_i32(args, 2),
+            arg_u64(args, 3),
+        )),
+        22 => sys_epoll_pwait(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_i32(args, 2),
+            Some(arg_i32(args, 3)),
+            None,
+        ),
+        441 => sys_epoll_pwait(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_i32(args, 2),
+            None,
+            Some(arg_u64(args, 3)),
+        ),
         // dup(oldfd)
         23 => Ok(sys_dup(caller, arg_i32(args, 0), 0, false)),
         // dup3(oldfd, newfd, flags)
@@ -1821,19 +1993,19 @@ fn dispatch_by_nr(
         )),
         // read / write / readv / writev / pread64 / pwrite64
         63 => sys_read(caller, arg_i32(args, 0), arg_u64(args, 1), arg_u64(args, 2)),
-        64 => Ok(sys_write(
+        64 => sys_write(
             caller,
             arg_i32(args, 0),
             arg_u64(args, 1),
             arg_u64(args, 2),
-        )),
+        ),
         65 => sys_readv(caller, arg_i32(args, 0), arg_u64(args, 1), arg_i32(args, 2)),
-        66 => Ok(sys_writev(
+        66 => sys_writev(
             caller,
             arg_i32(args, 0),
             arg_u64(args, 1),
             arg_i32(args, 2),
-        )),
+        ),
         67 => Ok(sys_pread64(
             caller,
             arg_i32(args, 0),
@@ -1972,6 +2144,122 @@ fn dispatch_by_nr(
         174..=177 => Ok(Ok(0)),
         // sysinfo
         179 => Ok(sys_sysinfo(caller, arg_u64(args, 0))),
+        // socket..recvmsg / accept4 / recvmmsg / sendmmsg
+        198 => Ok(sys_socket(
+            caller,
+            arg_i32(args, 0),
+            arg_i32(args, 1),
+            arg_i32(args, 2),
+        )),
+        199 => Ok(sys_socketpair(
+            caller,
+            arg_i32(args, 0),
+            arg_i32(args, 1),
+            arg_i32(args, 2),
+            arg_u64(args, 3),
+        )),
+        200 => Ok(sys_bind(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_i32(args, 2),
+        )),
+        201 => Ok(sys_listen(caller, arg_i32(args, 0), arg_i32(args, 1))),
+        202 => sys_accept4(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+            0,
+        ),
+        242 => sys_accept4(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+            arg_i32(args, 3),
+        ),
+        203 => sys_connect(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_i32(args, 2),
+        ),
+        204 => Ok(sys_getsockname(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+            false,
+        )),
+        205 => Ok(sys_getsockname(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+            true,
+        )),
+        206 => sys_sendto(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+            arg_i32(args, 3),
+            arg_u64(args, 4),
+            arg_i32(args, 5),
+        ),
+        207 => sys_recvfrom(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+            arg_i32(args, 3),
+            arg_u64(args, 4),
+            arg_u64(args, 5),
+        ),
+        208 => Ok(sys_setsockopt(
+            caller,
+            arg_i32(args, 0),
+            arg_i32(args, 1),
+            arg_i32(args, 2),
+            arg_u64(args, 3),
+            arg_i32(args, 4),
+        )),
+        209 => Ok(sys_getsockopt(
+            caller,
+            arg_i32(args, 0),
+            arg_i32(args, 1),
+            arg_i32(args, 2),
+            arg_u64(args, 3),
+            arg_u64(args, 4),
+        )),
+        210 => Ok(sys_shutdown(caller, arg_i32(args, 0), arg_i32(args, 1))),
+        211 => sys_sendmsg(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_i32(args, 2),
+        ),
+        212 => sys_recvmsg(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_i32(args, 2),
+        ),
+        243 => sys_recvmmsg(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_i32(args, 2),
+            arg_i32(args, 3),
+        ),
+        269 => sys_sendmmsg(
+            caller,
+            arg_i32(args, 0),
+            arg_u64(args, 1),
+            arg_i32(args, 2),
+            arg_i32(args, 3),
+        ),
         // brk / munmap / execve / mmap / mprotect / madvise
         214 => Ok(sys_brk(caller, arg_u64(args, 0))),
         215 => Ok(Ok(0)),
@@ -2579,13 +2867,37 @@ fn sys_close_range(caller: &mut Caller<'_, StoreState>, first: i32, last: i32, f
 }
 
 fn sys_ioctl(caller: &mut Caller<'_, StoreState>, fd: i32, req: u64, arg_ptr: u64) -> Result<i64, Errno> {
-    let (mem, kind) = {
+    const FIONBIO: u64 = 0x5421;
+    const SIOCGIFCONF: u64 = 0x8912;
+    const SIOCGIFFLAGS: u64 = 0x8913;
+    const SIOCGIFADDR: u64 = 0x8915;
+    const SIOCGIFNETMASK: u64 = 0x891b;
+    const SIOCGIFINDEX: u64 = 0x8933;
+
+    let (mem, ofd_id, kind) = {
         let s = caller.data();
         let p = s.active_proc()?;
         let ofd_id = p.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
         let ofd = s.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
-        (p.memory, ofd.kind.clone())
+        (p.memory, ofd_id, ofd.kind.clone())
     };
+
+    if req == FIONBIO {
+        let raw = guest_read(caller, mem, arg_ptr, 4)?;
+        let nb = raw
+            .get(..4)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map_or(0, i32::from_le_bytes)
+            != 0;
+        if let Some(ofd) = caller.data_mut().open_files.get_mut(&ofd_id) {
+            if nb {
+                ofd.status_flags |= O_NONBLOCK;
+            } else {
+                ofd.status_flags &= !O_NONBLOCK;
+            }
+        }
+        return Ok(0);
+    }
 
     if req == FIONREAD {
         let avail = match kind {
@@ -2595,11 +2907,99 @@ fn sys_ioctl(caller: &mut Caller<'_, StoreState>, fd: i32, req: u64, arg_ptr: u6
                 .pipes
                 .get(&id)
                 .map_or(0, |p| p.buf.len().saturating_sub(p.read_pos)),
+            OpenFileKind::Socket(sid) => caller.data().net.readable_len(sid),
             _ => 0,
         };
         let n = i32::try_from(avail).unwrap_or(i32::MAX);
         guest_write(caller, mem, arg_ptr, &n.to_le_bytes())?;
         return Ok(0);
+    }
+
+    if matches!(kind, OpenFileKind::Socket(_)) {
+        match req {
+            SIOCGIFCONF => {
+                // `struct ifconf { int ifc_len; pad4; char *ifc_buf; }` (16 bytes on LP64)
+                let hdr = guest_read(caller, mem, arg_ptr, 16)?;
+                let max_len = hdr
+                    .get(..4)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map_or(0, i32::from_le_bytes);
+                let buf_ptr = hdr
+                    .get(8..16)
+                    .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                    .map_or(0, u64::from_le_bytes);
+                // Two 40-byte `struct ifreq` records (`lo` = 127.0.0.1, `eth0` = 10.0.2.15)
+                let mut recs = [0_u8; 80];
+                if let Some(s) = recs.get_mut(0..2) {
+                    s.copy_from_slice(b"lo");
+                }
+                if let Some(s) = recs.get_mut(16..18) {
+                    s.copy_from_slice(&2_u16.to_le_bytes());
+                }
+                if let Some(s) = recs.get_mut(20..24) {
+                    s.copy_from_slice(&[127, 0, 0, 1]);
+                }
+                if let Some(s) = recs.get_mut(40..44) {
+                    s.copy_from_slice(b"eth0");
+                }
+                if let Some(s) = recs.get_mut(56..58) {
+                    s.copy_from_slice(&2_u16.to_le_bytes());
+                }
+                if let Some(s) = recs.get_mut(60..64) {
+                    s.copy_from_slice(&[10, 0, 2, 15]);
+                }
+                if buf_ptr == 0 {
+                    guest_write(caller, mem, arg_ptr, &80_i32.to_le_bytes())?;
+                } else {
+                    let take = usize::try_from(max_len.max(0)).unwrap_or(0).min(80) & !39_usize;
+                    if let Some(slice) = recs.get(..take) {
+                        guest_write(caller, mem, buf_ptr, slice)?;
+                    }
+                    let written_i32 = i32::try_from(take).unwrap_or(0);
+                    guest_write(caller, mem, arg_ptr, &written_i32.to_le_bytes())?;
+                }
+                return Ok(0);
+            }
+            SIOCGIFFLAGS => {
+                let mut ifr = guest_read(caller, mem, arg_ptr, 40)?;
+                let is_lo = ifr.starts_with(b"lo\0");
+                // IFF_UP (0x1) | IFF_RUNNING (0x40) | (IFF_LOOPBACK 0x8 for lo)
+                let flags: u16 = if is_lo { 0x49 } else { 0x41 };
+                if let Some(s) = ifr.get_mut(16..18) {
+                    s.copy_from_slice(&flags.to_le_bytes());
+                }
+                guest_write(caller, mem, arg_ptr, &ifr)?;
+                return Ok(0);
+            }
+            SIOCGIFADDR | SIOCGIFNETMASK => {
+                let mut ifr = guest_read(caller, mem, arg_ptr, 40)?;
+                let is_lo = ifr.starts_with(b"lo\0");
+                if let Some(s) = ifr.get_mut(16..18) {
+                    s.copy_from_slice(&2_u16.to_le_bytes());
+                }
+                let ip = match (req == SIOCGIFNETMASK, is_lo) {
+                    (false, true) => [127, 0, 0, 1],
+                    (false, false) => [10, 0, 2, 15],
+                    (true, true) => [255, 0, 0, 0],
+                    (true, false) => [255, 255, 255, 0],
+                };
+                if let Some(s) = ifr.get_mut(20..24) {
+                    s.copy_from_slice(&ip);
+                }
+                guest_write(caller, mem, arg_ptr, &ifr)?;
+                return Ok(0);
+            }
+            SIOCGIFINDEX => {
+                let mut ifr = guest_read(caller, mem, arg_ptr, 40)?;
+                let idx: i32 = if ifr.starts_with(b"lo\0") { 1 } else { 2 };
+                if let Some(s) = ifr.get_mut(16..20) {
+                    s.copy_from_slice(&idx.to_le_bytes());
+                }
+                guest_write(caller, mem, arg_ptr, &ifr)?;
+                return Ok(0);
+            }
+            _ => return Err(Errno::Enotty),
+        }
     }
 
     if !matches!(kind, OpenFileKind::Tty) || !caller.data().tty.enabled {
@@ -2686,6 +3086,7 @@ fn sys_pipe2(caller: &mut Caller<'_, StoreState>, fds_ptr: u64, flags: i32) -> R
                 buf: BudgetedVec::new(budget),
                 read_pos: 0,
                 writers: 1,
+                read_wq: WaitQueue::new(),
             },
         );
         let r_ofd = state.alloc_ofd(OpenFileKind::PipeRead(pipe_id), nonblock);
@@ -2843,6 +3244,41 @@ fn sys_read(
                     None
                 }
             }
+            OpenFileKind::Socket(sock_id) => {
+                match caller.data_mut().net.try_recv_socket(sock_id, max_len, 0) {
+                    Ok(Some((bytes, _, orphaned_ofds, _))) => {
+                        for orphan in orphaned_ofds {
+                            caller.data_mut().release_ofd(orphan);
+                        }
+                        Some(bytes)
+                    }
+                    Ok(None) => None,
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
+            OpenFileKind::EventFd(efd_id) => {
+                if max_len < 8 {
+                    return Ok(Err(Errno::Einval));
+                }
+                let s = caller.data_mut();
+                let Some(efd) = s.net.eventfds.get_mut(&efd_id) else {
+                    return Ok(Err(Errno::Ebadf));
+                };
+                if efd.counter > 0 {
+                    let val = if efd.semaphore {
+                        efd.counter = efd.counter.saturating_sub(1);
+                        1_u64
+                    } else {
+                        let v = efd.counter;
+                        efd.counter = 0;
+                        v
+                    };
+                    efd.wq.notify(POLLOUT | EPOLLWRNORM);
+                    Some(val.to_le_bytes().to_vec())
+                } else {
+                    None
+                }
+            }
             OpenFileKind::VfsFile { ref path, offset, .. } => {
                 let view = caller.data().build_proc_view();
                 let out = match caller.data().vfs.read_at(path, offset, max_len, &view) {
@@ -2857,7 +3293,10 @@ fn sys_read(
                 }
                 Some(out)
             }
-            OpenFileKind::StdoutCapture | OpenFileKind::StderrCapture | OpenFileKind::PipeWrite(_) => {
+            OpenFileKind::StdoutCapture
+            | OpenFileKind::StderrCapture
+            | OpenFileKind::PipeWrite(_)
+            | OpenFileKind::Epoll(_) => {
                 return Ok(Err(Errno::Ebadf));
             }
         };
@@ -2875,6 +3314,8 @@ fn sys_read(
 
         let wait_reason = match kind {
             OpenFileKind::PipeRead(pipe_id) => WaitReason::PipeRead(pipe_id),
+            OpenFileKind::Socket(_) => WaitReason::NetIo,
+            OpenFileKind::EventFd(_) => WaitReason::Poll { deadline: None },
             _ => WaitReason::TtyRead,
         };
         if let Ok(p) = caller.data_mut().active_proc_mut() {
@@ -2884,54 +3325,132 @@ fn sys_read(
     }
 }
 
-fn sys_write(caller: &mut Caller<'_, StoreState>, fd: i32, buf: u64, count: u64) -> Result<i64, Errno> {
+#[allow(clippy::too_many_lines)]
+fn sys_write(
+    caller: &mut Caller<'_, StoreState>,
+    fd: i32,
+    buf: u64,
+    count: u64,
+) -> wasmtime::Result<Result<i64, Errno>> {
     let (mem, ofd_id, kind, status_flags) = {
         let s = caller.data();
-        let p = s.active_proc()?;
-        let entry = p.fds.get(&fd).ok_or(Errno::Ebadf)?;
-        let ofd = s.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
+        let Ok(p) = s.active_proc() else {
+            return Ok(Err(Errno::Esrch));
+        };
+        let Some(entry) = p.fds.get(&fd) else {
+            return Ok(Err(Errno::Ebadf));
+        };
+        let Some(ofd) = s.open_files.get(&entry.ofd_id) else {
+            return Ok(Err(Errno::Ebadf));
+        };
         let acc = ofd.status_flags & O_ACCMODE;
         if acc != O_WRONLY && acc != O_RDWR {
-            return Err(Errno::Ebadf);
+            return Ok(Err(Errno::Ebadf));
         }
         (p.memory, entry.ofd_id, ofd.kind.clone(), ofd.status_flags)
     };
-    let bytes = guest_read(caller, mem, buf, count)?;
+
+    if let OpenFileKind::Socket(sock_id) = kind {
+        let _ = sock_id;
+        return sys_sendto(caller, fd, buf, count, 0, 0, 0);
+    }
+
+    let bytes = match guest_read(caller, mem, buf, count) {
+        Ok(b) => b,
+        Err(e) => return Ok(Err(e)),
+    };
     match kind {
-        OpenFileKind::StdoutCapture => caller.data_mut().emit_live_output(&bytes, false, false)?,
-        OpenFileKind::StderrCapture => caller.data_mut().emit_live_output(&bytes, true, false)?,
+        OpenFileKind::StdoutCapture => {
+            if let Err(e) = caller.data_mut().emit_live_output(&bytes, false, false) {
+                return Ok(Err(e));
+            }
+        }
+        OpenFileKind::StderrCapture => {
+            if let Err(e) = caller.data_mut().emit_live_output(&bytes, true, false) {
+                return Ok(Err(e));
+            }
+        }
         OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => {
-            caller.data_mut().emit_live_output(&bytes, false, true)?;
+            if let Err(e) = caller.data_mut().emit_live_output(&bytes, false, true) {
+                return Ok(Err(e));
+            }
         }
         OpenFileKind::CharDev(CharDevice::Null | CharDevice::Zero | CharDevice::Urandom) => {}
         OpenFileKind::PipeWrite(pipe_id) => {
-            // Check if any PipeRead fd still exists on this pipe!
             let has_readers = caller.data().open_files.values().any(|o| {
                 o.ref_count > 0 && matches!(o.kind, OpenFileKind::PipeRead(id) if id == pipe_id)
             });
             if !has_readers {
                 let cur = caller.data().current_pid;
                 caller.data_mut().send_signal_to_pid(cur, SIGPIPE);
-                return Err(Errno::Epipe);
+                return Ok(Err(Errno::Epipe));
             }
-            let pipe = caller.data_mut().pipes.get_mut(&pipe_id).ok_or(Errno::Epipe)?;
-            pipe.buf.try_extend_from_slice(&bytes).map_err(|_| Errno::Enospc)?;
+            let r_wq = {
+                let Some(pipe) = caller.data_mut().pipes.get_mut(&pipe_id) else {
+                    return Ok(Err(Errno::Epipe));
+                };
+                if pipe.buf.try_extend_from_slice(&bytes).is_err() {
+                    return Ok(Err(Errno::Enospc));
+                }
+                pipe.read_wq.clone()
+            };
+            r_wq.notify(POLLIN | EPOLLRDNORM);
+            caller.data_mut().wake_matching(|r| {
+                matches!(r, WaitReason::PipeRead(id) if id == pipe_id)
+                    || matches!(r, WaitReason::Poll { .. })
+            });
+        }
+        OpenFileKind::EventFd(efd_id) => {
+            if bytes.len() < 8 {
+                return Ok(Err(Errno::Einval));
+            }
+            let Some(add_val) = bytes
+                .get(..8)
+                .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                .map(u64::from_le_bytes)
+            else {
+                return Ok(Err(Errno::Einval));
+            };
+            if add_val == u64::MAX {
+                return Ok(Err(Errno::Einval));
+            }
+            let wq = {
+                let Some(efd) = caller.data_mut().net.eventfds.get_mut(&efd_id) else {
+                    return Ok(Err(Errno::Ebadf));
+                };
+                let Some(next) = efd.counter.checked_add(add_val) else {
+                    return Ok(Err(Errno::Eagain));
+                };
+                if next == u64::MAX {
+                    return Ok(Err(Errno::Eagain));
+                }
+                efd.counter = next;
+                efd.wq.clone()
+            };
+            wq.notify(POLLIN | EPOLLRDNORM);
             caller
                 .data_mut()
-                .wake_matching(|r| matches!(r, WaitReason::PipeRead(id) if id == pipe_id) || matches!(r, WaitReason::Poll { .. }));
+                .wake_matching(|r| matches!(r, WaitReason::Poll { .. }));
+            return Ok(Ok(8));
         }
         OpenFileKind::VfsFile { path, offset, .. } => {
             let append = (status_flags & O_APPEND) != 0;
-            let (_written, new_off) = caller.data_mut().vfs.write_at(&path, offset, &bytes, append)?;
+            let (_written, new_off) = match caller.data_mut().vfs.write_at(&path, offset, &bytes, append) {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            };
             if let Some(ofd) = caller.data_mut().open_files.get_mut(&ofd_id) {
                 if let OpenFileKind::VfsFile { offset: off_ref, .. } = &mut ofd.kind {
                     *off_ref = new_off;
                 }
             }
         }
-        OpenFileKind::StdinPipe | OpenFileKind::PipeRead(_) => return Err(Errno::Ebadf),
+        OpenFileKind::StdinPipe
+        | OpenFileKind::PipeRead(_)
+        | OpenFileKind::Epoll(_)
+        | OpenFileKind::Socket(_) => return Ok(Err(Errno::Ebadf)),
     }
-    Ok(i64::try_from(bytes.len()).unwrap_or(0))
+    Ok(Ok(i64::try_from(bytes.len()).unwrap_or(0)))
 }
 
 fn sys_pread64(
@@ -3030,97 +3549,143 @@ fn sys_readv(
     Ok(Ok(total))
 }
 
-fn sys_writev(caller: &mut Caller<'_, StoreState>, fd: i32, iov_ptr: u64, iovcnt: i32) -> Result<i64, Errno> {
+fn sys_writev(
+    caller: &mut Caller<'_, StoreState>,
+    fd: i32,
+    iov_ptr: u64,
+    iovcnt: i32,
+) -> wasmtime::Result<Result<i64, Errno>> {
     if !(0..=1024).contains(&iovcnt) {
-        return Err(Errno::Einval);
+        return Ok(Err(Errno::Einval));
     }
-    let mem = caller.data().active_proc()?.memory;
     let cnt = u64::try_from(iovcnt).unwrap_or(0);
     let mut total = 0_i64;
     for i in 0..cnt {
-        let entry_addr = iov_ptr
-            .checked_add(i.saturating_mul(16))
-            .ok_or(Errno::Efault)?;
-        let raw = guest_read(caller, mem, entry_addr, 16)?;
-        let base = u64::from_le_bytes(
-            raw.get(..8)
-                .and_then(|s| <[u8; 8]>::try_from(s).ok())
-                .ok_or(Errno::Efault)?,
-        );
-        let len = u64::from_le_bytes(
-            raw.get(8..16)
-                .and_then(|s| <[u8; 8]>::try_from(s).ok())
-                .ok_or(Errno::Efault)?,
-        );
+        let mem = match caller.data().active_proc() {
+            Ok(p) => p.memory,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(entry_addr) = iov_ptr.checked_add(i.saturating_mul(16)) else {
+            return Ok(Err(Errno::Efault));
+        };
+        let raw = match guest_read(caller, mem, entry_addr, 16) {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(base) = raw
+            .get(..8)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+            .map(u64::from_le_bytes)
+        else {
+            return Ok(Err(Errno::Efault));
+        };
+        let Some(len) = raw
+            .get(8..16)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+            .map(u64::from_le_bytes)
+        else {
+            return Ok(Err(Errno::Efault));
+        };
         if len == 0 {
             continue;
         }
-        let n = sys_write(caller, fd, base, len)?;
-        total = total.saturating_add(n);
+        match sys_write(caller, fd, base, len)? {
+            Ok(n) => total = total.saturating_add(n),
+            Err(Errno::Eagain | Errno::Eintr) if total > 0 => break,
+            Err(e) => return Ok(Err(e)),
+        }
     }
-    Ok(total)
+    Ok(Ok(total))
+}
+
+fn poll_ofd_events(state: &StoreState, ofd_id: u64) -> u32 {
+    let Some(ofd) = state.open_files.get(&ofd_id) else {
+        return POLLNVAL;
+    };
+    match &ofd.kind {
+        OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => {
+            let mut ev = POLLOUT | EPOLLWRNORM;
+            if state.tty.can_read_immediately() {
+                ev |= POLLIN | EPOLLRDNORM;
+            }
+            if state.tty.host_eof {
+                ev |= EPOLLRDHUP;
+            }
+            ev
+        }
+        OpenFileKind::PipeRead(id) => {
+            let mut ev = 0_u32;
+            if let Some(pipe) = state.pipes.get(id) {
+                let has_data = pipe.read_pos < pipe.buf.len();
+                if has_data {
+                    ev |= POLLIN | EPOLLRDNORM;
+                }
+                if pipe.writers == 0 {
+                    ev |= POLLIN | EPOLLRDHUP;
+                    if !has_data {
+                        ev |= POLLHUP;
+                    }
+                }
+            }
+            ev
+        }
+        OpenFileKind::PipeWrite(_) | OpenFileKind::StdoutCapture | OpenFileKind::StderrCapture => {
+            POLLOUT | EPOLLWRNORM
+        }
+        OpenFileKind::StdinPipe => POLLIN | EPOLLRDNORM,
+        OpenFileKind::Socket(sock_id) => state.net.poll_socket(*sock_id),
+        OpenFileKind::EventFd(efd_id) => {
+            let mut ev = 0_u32;
+            if let Some(efd) = state.net.eventfds.get(efd_id) {
+                if efd.counter > 0 {
+                    ev |= POLLIN | EPOLLRDNORM;
+                }
+                if efd.counter < u64::MAX - 1 {
+                    ev |= POLLOUT | EPOLLWRNORM;
+                }
+            }
+            ev
+        }
+        OpenFileKind::Epoll(ep_id) => {
+            if state
+                .net
+                .epolls
+                .get(ep_id)
+                .is_some_and(crate::net::EpollInstance::has_potentially_ready)
+            {
+                POLLIN | EPOLLRDNORM
+            } else {
+                0
+            }
+        }
+        OpenFileKind::CharDev(_) | OpenFileKind::VfsFile { .. } => {
+            POLLIN | POLLOUT | EPOLLRDNORM | EPOLLWRNORM
+        }
+    }
 }
 
 fn poll_fd_revents(state: &StoreState, fd: i32, events: i16) -> i16 {
-    const POLLIN: i16 = 0x0001;
-    const POLLOUT: i16 = 0x0004;
-    const POLLHUP: i16 = 0x0010;
-    const POLLNVAL: i16 = 0x0020;
-
     if fd < 0 {
         return 0;
     }
     let Ok(p) = state.active_proc() else {
-        return POLLNVAL;
+        return 0x0020;
     };
     let Some(entry) = p.fds.get(&fd) else {
-        return POLLNVAL;
+        return 0x0020;
     };
-    let Some(ofd) = state.open_files.get(&entry.ofd_id) else {
-        return POLLNVAL;
-    };
-
-    let mut rev: i16 = 0;
-    match &ofd.kind {
-        OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => {
-            if (events & POLLIN) != 0 && state.tty.can_read_immediately() {
-                rev |= POLLIN;
-            }
-            if (events & POLLOUT) != 0 {
-                rev |= POLLOUT;
-            }
-        }
-        OpenFileKind::PipeRead(id) => {
-            if let Some(pipe) = state.pipes.get(id) {
-                let has_data = pipe.read_pos < pipe.buf.len();
-                if (events & POLLIN) != 0 && has_data {
-                    rev |= POLLIN;
-                }
-                if pipe.writers == 0 {
-                    if !has_data {
-                        rev |= POLLHUP;
-                    }
-                    if (events & POLLIN) != 0 {
-                        rev |= POLLIN;
-                    }
-                }
-            }
-        }
-        OpenFileKind::PipeWrite(_) | OpenFileKind::StdoutCapture | OpenFileKind::StderrCapture => {
-            if (events & POLLOUT) != 0 {
-                rev |= POLLOUT;
-            }
-        }
-        OpenFileKind::StdinPipe => {
-            if (events & POLLIN) != 0 {
-                rev |= POLLIN;
-            }
-        }
-        OpenFileKind::CharDev(_) | OpenFileKind::VfsFile { .. } => {
-            rev |= events & (POLLIN | POLLOUT);
+    if let Some(ofd) = state.open_files.get(&entry.ofd_id) {
+        if let OpenFileKind::Socket(sid) = ofd.kind {
+            state.net.arm_socket_notifiers(sid);
         }
     }
-    rev
+    let req_u32 = u32::from(u16::from_ne_bytes(events.to_ne_bytes()));
+    let avail = poll_ofd_events(state, entry.ofd_id);
+    let masked = (avail & (req_u32 | POLLERR | POLLHUP | POLLNVAL)) & 0xffff;
+    let Ok(u16_bits) = u16::try_from(masked) else {
+        return 0;
+    };
+    i16::from_ne_bytes(u16_bits.to_ne_bytes())
 }
 
 fn read_timespec_deadline(caller: &Caller<'_, StoreState>, mem: Memory, ts_ptr: u64) -> Result<Option<Instant>, Errno> {
@@ -3341,6 +3906,12 @@ fn sys_fstat(caller: &mut Caller<'_, StoreState>, fd: i32, stat_ptr: u64) -> Res
             let view = caller.data().build_proc_view();
             caller.data().vfs.stat(&path, &view)?
         }
+        OpenFileKind::Socket(sid) => {
+            KStat::synthetic(sid.saturating_add(10_000), S_IFSOCK | 0o777, 0, 0, 1_700_000_000)
+        }
+        OpenFileKind::Epoll(eid) | OpenFileKind::EventFd(eid) => {
+            KStat::synthetic(eid.saturating_add(20_000), S_IFREG | 0o600, 0, 0, 1_700_000_000)
+        }
         _ => KStat::synthetic(5, S_IFIFO | 0o600, 0, 0, 1_700_000_000),
     };
     guest_write(caller, mem, stat_ptr, &kstat.encode())?;
@@ -3410,6 +3981,12 @@ fn sys_statx(
                         KStat::synthetic(4, S_IFCHR | 0o666, 0, dev.rdev(), 1_700_000_000)
                     }
                     OpenFileKind::VfsFile { path, .. } => caller.data().vfs.stat(&path, &view)?,
+                    OpenFileKind::Socket(sid) => {
+                        KStat::synthetic(sid.saturating_add(10_000), S_IFSOCK | 0o777, 0, 0, 1_700_000_000)
+                    }
+                    OpenFileKind::Epoll(eid) | OpenFileKind::EventFd(eid) => {
+                        KStat::synthetic(eid.saturating_add(20_000), S_IFREG | 0o600, 0, 0, 1_700_000_000)
+                    }
                     _ => KStat::synthetic(5, S_IFIFO | 0o600, 0, 0, 1_700_000_000),
                 };
                 guest_write(caller, mem, statx_ptr, &kstat.encode_statx())?;
@@ -3815,6 +4392,1074 @@ fn sys_setitimer(caller: &mut Caller<'_, StoreState>, ovalue_ptr: u64) -> Result
         guest_write(caller, mem, ovalue_ptr, &[0_u8; 32])?;
     }
     Ok(0)
+}
+
+// ============================================================================
+// Socket, Epoll (`WaitQueue` + `ready_list`), and EventFd Syscall Handlers
+// ============================================================================
+
+fn lookup_socket_fd(state: &StoreState, fd: i32) -> Result<(u64, bool), Errno> {
+    let p = state.active_proc()?;
+    let entry = p.fds.get(&fd).ok_or(Errno::Ebadf)?;
+    let ofd = state.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
+    match ofd.kind {
+        OpenFileKind::Socket(sock_id) => Ok((sock_id, (ofd.status_flags & O_NONBLOCK) != 0)),
+        _ => Err(Errno::Enotsock),
+    }
+}
+
+fn write_sockaddr_out(
+    caller: &mut Caller<'_, StoreState>,
+    mem: Memory,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+    encoded: &[u8],
+) -> Result<(), Errno> {
+    if addrlen_ptr == 0 {
+        return Ok(());
+    }
+    let raw_len = guest_read(caller, mem, addrlen_ptr, 4)?;
+    let max_len = raw_len
+        .get(..4)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map_or(0, u32::from_le_bytes);
+    if addr_ptr != 0 && max_len > 0 {
+        let take = usize::try_from(max_len).unwrap_or(0).min(encoded.len());
+        if let Some(slice) = encoded.get(..take) {
+            guest_write(caller, mem, addr_ptr, slice)?;
+        }
+    }
+    let actual_len = u32::try_from(encoded.len()).unwrap_or(0);
+    guest_write(caller, mem, addrlen_ptr, &actual_len.to_le_bytes())
+}
+
+fn sys_eventfd2(caller: &mut Caller<'_, StoreState>, initval: i32, flags: i32) -> Result<i64, Errno> {
+    const EFD_SEMAPHORE: i32 = 1;
+    let init_u32 = u32::try_from(initval.max(0)).unwrap_or(0);
+    let cloexec = (flags & O_CLOEXEC) != 0;
+    let status = if (flags & O_NONBLOCK) != 0 {
+        O_RDWR | O_NONBLOCK
+    } else {
+        O_RDWR
+    };
+    let state = caller.data_mut();
+    let efd_id = state.net.create_eventfd(init_u32, (flags & EFD_SEMAPHORE) != 0);
+    let ofd_id = state.alloc_ofd(OpenFileKind::EventFd(efd_id), status);
+    let p = state.active_proc_mut()?;
+    let fd = alloc_lowest_fd(&p.fds, 0)?;
+    p.fds.insert(fd, FdEntry { ofd_id, cloexec });
+    Ok(i64::from(fd))
+}
+
+fn sys_epoll_create1(caller: &mut Caller<'_, StoreState>, flags: i32) -> Result<i64, Errno> {
+    if (flags & !O_CLOEXEC) != 0 {
+        return Err(Errno::Einval);
+    }
+    let cloexec = (flags & O_CLOEXEC) != 0;
+    let state = caller.data_mut();
+    let ep_id = state.net.create_epoll();
+    let ofd_id = state.alloc_ofd(OpenFileKind::Epoll(ep_id), O_RDWR);
+    let p = state.active_proc_mut()?;
+    let fd = alloc_lowest_fd(&p.fds, 0)?;
+    p.fds.insert(fd, FdEntry { ofd_id, cloexec });
+    Ok(i64::from(fd))
+}
+
+fn sys_epoll_ctl(
+    caller: &mut Caller<'_, StoreState>,
+    epfd: i32,
+    op: i32,
+    fd: i32,
+    event_ptr: u64,
+) -> Result<i64, Errno> {
+    if epfd == fd {
+        return Err(Errno::Einval);
+    }
+    let (mem, ep_id, target_ofd_id, target_wq, target_kind) = {
+        let s = caller.data();
+        let p = s.active_proc()?;
+        let ep_entry = p.fds.get(&epfd).ok_or(Errno::Ebadf)?;
+        let ep_ofd = s.open_files.get(&ep_entry.ofd_id).ok_or(Errno::Ebadf)?;
+        let OpenFileKind::Epoll(ep_id) = ep_ofd.kind else {
+            return Err(Errno::Einval);
+        };
+        let t_entry = p.fds.get(&fd).ok_or(Errno::Ebadf)?;
+        let t_ofd = s.open_files.get(&t_entry.ofd_id).ok_or(Errno::Ebadf)?;
+        if matches!(t_ofd.kind, OpenFileKind::VfsFile { .. }) {
+            return Err(Errno::Eperm);
+        }
+        (p.memory, ep_id, t_entry.ofd_id, t_ofd.wq.clone(), t_ofd.kind.clone())
+    };
+
+    let key = (fd, target_ofd_id);
+    if op == EPOLL_CTL_DEL {
+        let ep = caller.data_mut().net.epolls.get_mut(&ep_id).ok_or(Errno::Ebadf)?;
+        let removed = ep.regs.remove(&key).ok_or(Errno::Enoent)?;
+        removed.wait_queue.unsubscribe(ep_id, key);
+        return Ok(0);
+    }
+
+    if op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD {
+        return Err(Errno::Einval);
+    }
+    // 16-byte `struct epoll_event { uint32_t events; uint32_t __pad; uint64_t data; }` on `wasm64`!
+    let raw = guest_read(caller, mem, event_ptr, 16)?;
+    let events = raw
+        .get(0..4)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map_or(0, u32::from_le_bytes);
+    let data = raw
+        .get(8..16)
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map_or(0, u64::from_le_bytes);
+
+    if let OpenFileKind::Socket(sid) = target_kind {
+        caller.data().net.arm_socket_notifiers(sid);
+    }
+
+    let ep = caller.data_mut().net.epolls.get_mut(&ep_id).ok_or(Errno::Ebadf)?;
+    if op == EPOLL_CTL_ADD && ep.regs.contains_key(&key) {
+        return Err(Errno::Eexist);
+    }
+    if op == EPOLL_CTL_MOD && !ep.regs.contains_key(&key) {
+        return Err(Errno::Enoent);
+    }
+    let reg = EpollReg {
+        events: events & !(EPOLLET | EPOLLONESHOT),
+        data,
+        edge_triggered: (events & EPOLLET) != 0,
+        oneshot: (events & EPOLLONESHOT) != 0,
+        disabled: false,
+        wait_queue: target_wq.clone(),
+    };
+    target_wq.subscribe(ep_id, key, reg.events, Arc::clone(&ep.ready_state));
+    ep.regs.insert(key, reg);
+    // Immediately queue `key` on `ready_state` so already-ready descriptors fire on `epoll_wait`!
+    ep.enqueue_key(key);
+    Ok(0)
+}
+
+#[allow(clippy::too_many_lines)]
+fn sys_epoll_pwait(
+    caller: &mut Caller<'_, StoreState>,
+    epfd: i32,
+    events_ptr: u64,
+    maxevents: i32,
+    timeout_ms_opt: Option<i32>,
+    timeout_ts_opt: Option<u64>,
+) -> wasmtime::Result<Result<i64, Errno>> {
+    if maxevents <= 0 || maxevents > (1 << 20) {
+        return Ok(Err(Errno::Einval));
+    }
+    let max_usize = usize::try_from(maxevents).unwrap_or(0);
+    let (mem, ep_id) = {
+        let s = caller.data();
+        let Ok(p) = s.active_proc() else {
+            return Ok(Err(Errno::Esrch));
+        };
+        let Some(ep_entry) = p.fds.get(&epfd) else {
+            return Ok(Err(Errno::Ebadf));
+        };
+        let Some(ep_ofd) = s.open_files.get(&ep_entry.ofd_id) else {
+            return Ok(Err(Errno::Ebadf));
+        };
+        let OpenFileKind::Epoll(ep_id) = ep_ofd.kind else {
+            return Ok(Err(Errno::Einval));
+        };
+        (p.memory, ep_id)
+    };
+
+    let deadline = if let Some(ms) = timeout_ms_opt {
+        if ms < 0 {
+            None
+        } else {
+            let dur = Duration::from_millis(u64::try_from(ms).unwrap_or(0));
+            Some(Instant::now().checked_add(dur).unwrap_or_else(Instant::now))
+        }
+    } else if let Some(ts_ptr) = timeout_ts_opt {
+        match read_timespec_deadline(caller, mem, ts_ptr) {
+            Ok(d) => d,
+            Err(e) => return Ok(Err(e)),
+        }
+    } else {
+        None
+    };
+
+    loop {
+        if check_and_deliver_signals(caller, true)? {
+            return Ok(Err(Errno::Eintr));
+        }
+
+        // Drain up to `queue.len()` candidate keys from the O(1) `ready_state` queue!
+        let ready_state_arc = match caller.data().net.epolls.get(&ep_id) {
+            Some(ep) => Arc::clone(&ep.ready_state),
+            None => return Ok(Err(Errno::Ebadf)),
+        };
+        let batch_keys: Vec<(i32, u64)> = {
+            let Ok(mut rs) = ready_state_arc.lock() else {
+                return Ok(Err(Errno::Eio));
+            };
+            let n = rs.queue.len();
+            let mut popped = Vec::with_capacity(n);
+            for _ in 0..n {
+                if let Some(k) = rs.queue.pop_front() {
+                    rs.queued_set.insert(k, false);
+                    popped.push(k);
+                }
+            }
+            popped
+        };
+
+        let mut out_bytes = Vec::new();
+        let mut emitted = 0_usize;
+        let mut requeue_keys = Vec::new();
+
+        for (idx, &key) in batch_keys.iter().enumerate() {
+            if emitted >= max_usize {
+                // Preserve unconsumed ready keys (`EPOLLET` safety when `maxevents` is small!).
+                if let Some(rest) = batch_keys.get(idx..) {
+                    requeue_keys.extend_from_slice(rest);
+                }
+                break;
+            }
+            let live_ev = poll_ofd_events(caller.data(), key.1);
+            if let Some(ep) = caller.data_mut().net.epolls.get_mut(&ep_id) {
+                if let Some(reg) = ep.regs.get_mut(&key) {
+                    if reg.disabled {
+                        continue;
+                    }
+                    let rev = live_ev & (reg.events | POLLERR | POLLHUP);
+                    if rev != 0 {
+                        out_bytes.extend_from_slice(&rev.to_le_bytes());
+                        out_bytes.extend_from_slice(&0_u32.to_le_bytes());
+                        out_bytes.extend_from_slice(&reg.data.to_le_bytes());
+                        emitted = emitted.saturating_add(1);
+                        if reg.oneshot {
+                            reg.disabled = true;
+                        } else if !reg.edge_triggered {
+                            requeue_keys.push(key);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !requeue_keys.is_empty() {
+            if let Ok(mut rs) = ready_state_arc.lock() {
+                for k in requeue_keys {
+                    if !rs.queued_set.get(&k).copied().unwrap_or(false) {
+                        rs.queued_set.insert(k, true);
+                        rs.queue.push_back(k);
+                    }
+                }
+            }
+        }
+
+        if emitted > 0 || deadline.is_some_and(|dl| Instant::now() >= dl) {
+            if !out_bytes.is_empty() {
+                let mem = match caller.data().active_proc() {
+                    Ok(p) => p.memory,
+                    Err(e) => return Ok(Err(e)),
+                };
+                if let Err(e) = guest_write(caller, mem, events_ptr, &out_bytes) {
+                    return Ok(Err(e));
+                }
+            }
+            return Ok(Ok(i64::try_from(emitted).unwrap_or(0)));
+        }
+
+        if let Ok(p) = caller.data_mut().active_proc_mut() {
+            p.wait_reason = Some(WaitReason::Poll { deadline });
+        }
+        caller.suspend_fiber()?;
+    }
+}
+
+fn sys_socket(
+    caller: &mut Caller<'_, StoreState>,
+    domain: i32,
+    sock_type: i32,
+    protocol: i32,
+) -> Result<i64, Errno> {
+    let state = caller.data_mut();
+    let (sock_id, nonblock, cloexec) = state.net.create_socket(domain, sock_type, protocol)?;
+    let status = if nonblock { O_RDWR | O_NONBLOCK } else { O_RDWR };
+    let ofd_id = state.alloc_ofd(OpenFileKind::Socket(sock_id), status);
+    let p = state.active_proc_mut()?;
+    let fd = alloc_lowest_fd(&p.fds, 0)?;
+    p.fds.insert(fd, FdEntry { ofd_id, cloexec });
+    Ok(i64::from(fd))
+}
+
+fn sys_socketpair(
+    caller: &mut Caller<'_, StoreState>,
+    domain: i32,
+    sock_type: i32,
+    protocol: i32,
+    sv_ptr: u64,
+) -> Result<i64, Errno> {
+    let (mem, fd_a, fd_b) = {
+        let state = caller.data_mut();
+        let (id_a, id_b, nonblock, cloexec) =
+            state.net.create_socketpair(domain, sock_type, protocol)?;
+        let status = if nonblock { O_RDWR | O_NONBLOCK } else { O_RDWR };
+        let ofd_a = state.alloc_ofd(OpenFileKind::Socket(id_a), status);
+        let ofd_b = state.alloc_ofd(OpenFileKind::Socket(id_b), status);
+        let p = state.active_proc_mut()?;
+        let fd_a = alloc_lowest_fd(&p.fds, 0)?;
+        p.fds.insert(fd_a, FdEntry { ofd_id: ofd_a, cloexec });
+        let fd_b = alloc_lowest_fd(&p.fds, 0)?;
+        p.fds.insert(fd_b, FdEntry { ofd_id: ofd_b, cloexec });
+        (p.memory, fd_a, fd_b)
+    };
+    let mut pair = [0_u8; 8];
+    if let Some(s) = pair.get_mut(0..4) {
+        s.copy_from_slice(&fd_a.to_le_bytes());
+    }
+    if let Some(s) = pair.get_mut(4..8) {
+        s.copy_from_slice(&fd_b.to_le_bytes());
+    }
+    guest_write(caller, mem, sv_ptr, &pair)?;
+    Ok(0)
+}
+
+fn sys_bind(caller: &mut Caller<'_, StoreState>, fd: i32, addr_ptr: u64, addrlen: i32) -> Result<i64, Errno> {
+    if !(2..=128).contains(&addrlen) {
+        return Err(Errno::Einval);
+    }
+    let (mem, cwd, umask, sock_id) = {
+        let s = caller.data();
+        let (sock_id, _) = lookup_socket_fd(s, fd)?;
+        let p = s.active_proc()?;
+        (p.memory, p.cwd.clone(), p.umask, sock_id)
+    };
+    let raw = guest_read(caller, mem, addr_ptr, u64::try_from(addrlen).unwrap_or(0))?;
+    let parsed = GuestSockAddr::decode(&raw, &cwd)?;
+    if let GuestSockAddr::UnixPath(ref p) = parsed {
+        caller.data_mut().vfs.create_unix_socket(p, 0o777 & !umask)?;
+    }
+    let _ = caller.data_mut().net.bind_socket(sock_id, parsed)?;
+    Ok(0)
+}
+
+fn sys_listen(caller: &mut Caller<'_, StoreState>, fd: i32, _backlog: i32) -> Result<i64, Errno> {
+    let (sock_id, _) = lookup_socket_fd(caller.data(), fd)?;
+    caller.data_mut().net.listen_socket(sock_id)?;
+    Ok(0)
+}
+
+fn sys_accept4(
+    caller: &mut Caller<'_, StoreState>,
+    fd: i32,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+    flags: i32,
+) -> wasmtime::Result<Result<i64, Errno>> {
+    loop {
+        if check_and_deliver_signals(caller, true)? {
+            return Ok(Err(Errno::Eintr));
+        }
+        let (sock_id, listener_nonblock, sock_family) = {
+            let s = caller.data();
+            let (sid, nb) = match lookup_socket_fd(s, fd) {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            };
+            let fam = s.net.sockets.get(&sid).map_or(2, |e| e.domain);
+            (sid, nb, fam)
+        };
+
+        match caller.data_mut().net.try_accept(sock_id, flags) {
+            Ok(Some((new_sock_id, peer_addr, child_nb, child_cloexec))) => {
+                let (mem, new_fd) = {
+                    let state = caller.data_mut();
+                    let status = if child_nb { O_RDWR | O_NONBLOCK } else { O_RDWR };
+                    let ofd_id = state.alloc_ofd(OpenFileKind::Socket(new_sock_id), status);
+                    let p = match state.active_proc_mut() {
+                        Ok(p) => p,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    let new_fd = match alloc_lowest_fd(&p.fds, 0) {
+                        Ok(f) => f,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    p.fds.insert(
+                        new_fd,
+                        FdEntry {
+                            ofd_id,
+                            cloexec: child_cloexec,
+                        },
+                    );
+                    (p.memory, new_fd)
+                };
+                if addr_ptr != 0 && addrlen_ptr != 0 {
+                    let encoded = peer_addr.encode_for_family(sock_family);
+                    if let Err(e) = write_sockaddr_out(caller, mem, addr_ptr, addrlen_ptr, &encoded) {
+                        return Ok(Err(e));
+                    }
+                }
+                return Ok(Ok(i64::from(new_fd)));
+            }
+            Ok(None) => {
+                if listener_nonblock {
+                    return Ok(Err(Errno::Eagain));
+                }
+                if let Ok(p) = caller.data_mut().active_proc_mut() {
+                    p.wait_reason = Some(WaitReason::NetIo);
+                }
+                caller.suspend_fiber()?;
+            }
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+}
+
+fn sys_connect(
+    caller: &mut Caller<'_, StoreState>,
+    fd: i32,
+    addr_ptr: u64,
+    addrlen: i32,
+) -> wasmtime::Result<Result<i64, Errno>> {
+    if !(2..=128).contains(&addrlen) {
+        return Ok(Err(Errno::Einval));
+    }
+    let (mem, cwd, sock_id, nonblock) = {
+        let s = caller.data();
+        let (sid, nb) = match lookup_socket_fd(s, fd) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        let p = match s.active_proc() {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e)),
+        };
+        (p.memory, p.cwd.clone(), sid, nb)
+    };
+    let raw = match guest_read(caller, mem, addr_ptr, u64::try_from(addrlen).unwrap_or(0)) {
+        Ok(r) => r,
+        Err(e) => return Ok(Err(e)),
+    };
+    let target = match GuestSockAddr::decode(&raw, &cwd) {
+        Ok(t) => t,
+        Err(e) => return Ok(Err(e)),
+    };
+
+    loop {
+        match caller.data_mut().net.start_or_poll_connect(sock_id, &target) {
+            Ok(true) => return Ok(Ok(0)),
+            Ok(false) => {
+                if nonblock {
+                    return Ok(Err(Errno::Einprogress));
+                }
+                if check_and_deliver_signals(caller, true)? {
+                    return Ok(Err(Errno::Eintr));
+                }
+                if let Ok(p) = caller.data_mut().active_proc_mut() {
+                    p.wait_reason = Some(WaitReason::NetIo);
+                }
+                caller.suspend_fiber()?;
+            }
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+}
+
+fn sys_getsockname(
+    caller: &mut Caller<'_, StoreState>,
+    fd: i32,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+    peer: bool,
+) -> Result<i64, Errno> {
+    let (sock_id, _) = lookup_socket_fd(caller.data(), fd)?;
+    let (fam, addr) = if peer {
+        caller.data().net.getpeername(sock_id)?
+    } else {
+        caller.data().net.getsockname(sock_id)?
+    };
+    let mem = caller.data().active_proc()?.memory;
+    let encoded = addr.encode_for_family(fam);
+    write_sockaddr_out(caller, mem, addr_ptr, addrlen_ptr, &encoded)?;
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sys_sendto(
+    caller: &mut Caller<'_, StoreState>,
+    fd: i32,
+    buf_ptr: u64,
+    len: u64,
+    flags: i32,
+    dest_ptr: u64,
+    addrlen: i32,
+) -> wasmtime::Result<Result<i64, Errno>> {
+    let (mem, cwd, sock_id, sock_nb) = {
+        let s = caller.data();
+        let (sid, nb) = match lookup_socket_fd(s, fd) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        let p = match s.active_proc() {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e)),
+        };
+        (p.memory, p.cwd.clone(), sid, nb)
+    };
+    let payload = match guest_read(caller, mem, buf_ptr, len) {
+        Ok(b) => b,
+        Err(e) => return Ok(Err(e)),
+    };
+    let dest_opt = if dest_ptr != 0 && addrlen >= 2 {
+        let raw = match guest_read(caller, mem, dest_ptr, u64::try_from(addrlen.min(128)).unwrap_or(0)) {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(e)),
+        };
+        match GuestSockAddr::decode(&raw, &cwd) {
+            Ok(d) => Some(d),
+            Err(e) => return Ok(Err(e)),
+        }
+    } else {
+        None
+    };
+
+    let nonblock = sock_nb || (flags & MSG_DONTWAIT) != 0;
+    let nosignal = (flags & MSG_NOSIGNAL) != 0;
+    let mut sent_total = 0_usize;
+
+    loop {
+        if check_and_deliver_signals(caller, true)? {
+            if sent_total > 0 {
+                return Ok(Ok(i64::try_from(sent_total).unwrap_or(0)));
+            }
+            return Ok(Err(Errno::Eintr));
+        }
+        let rem = payload.get(sent_total..).unwrap_or(&[]);
+        match caller
+            .data_mut()
+            .net
+            .try_send_socket(sock_id, rem, dest_opt.clone(), Vec::new())
+        {
+            Ok(Some(n)) => {
+                sent_total = sent_total.saturating_add(n);
+                if sent_total >= payload.len() || dest_opt.is_some() || nonblock {
+                    return Ok(Ok(i64::try_from(sent_total).unwrap_or(0)));
+                }
+            }
+            Ok(None) => {
+                if sent_total > 0 {
+                    return Ok(Ok(i64::try_from(sent_total).unwrap_or(0)));
+                }
+                if nonblock {
+                    return Ok(Err(Errno::Eagain));
+                }
+                if let Ok(p) = caller.data_mut().active_proc_mut() {
+                    p.wait_reason = Some(WaitReason::NetIo);
+                }
+                caller.suspend_fiber()?;
+            }
+            Err(Errno::Epipe) => {
+                if !nosignal {
+                    let cur = caller.data().current_pid;
+                    caller.data_mut().send_signal_to_pid(cur, SIGPIPE);
+                }
+                return Ok(Err(Errno::Epipe));
+            }
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+}
+
+fn sys_recvfrom(
+    caller: &mut Caller<'_, StoreState>,
+    fd: i32,
+    buf_ptr: u64,
+    len: u64,
+    flags: i32,
+    src_ptr: u64,
+    addrlen_ptr: u64,
+) -> wasmtime::Result<Result<i64, Errno>> {
+    let max_len = usize::try_from(len).unwrap_or(usize::MAX).min(1 << 20);
+    loop {
+        if check_and_deliver_signals(caller, true)? {
+            return Ok(Err(Errno::Eintr));
+        }
+        let (mem, sock_id, sock_nb, sock_family) = {
+            let s = caller.data();
+            let (sid, nb) = match lookup_socket_fd(s, fd) {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            };
+            let fam = s.net.sockets.get(&sid).map_or(2, |e| e.domain);
+            let p = match s.active_proc() {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(e)),
+            };
+            (p.memory, sid, nb, fam)
+        };
+        let nonblock = sock_nb || (flags & MSG_DONTWAIT) != 0;
+
+        match caller.data_mut().net.try_recv_socket(sock_id, max_len, flags) {
+            Ok(Some((bytes, src_opt, orphaned_ofds, _truncated))) => {
+                for orphan in orphaned_ofds {
+                    caller.data_mut().release_ofd(orphan);
+                }
+                if let Err(e) = guest_write(caller, mem, buf_ptr, &bytes) {
+                    return Ok(Err(e));
+                }
+                if src_ptr != 0 && addrlen_ptr != 0 {
+                    if let Some(src) = src_opt {
+                        let enc = src.encode_for_family(sock_family);
+                        if let Err(e) = write_sockaddr_out(caller, mem, src_ptr, addrlen_ptr, &enc) {
+                            return Ok(Err(e));
+                        }
+                    } else if let Err(e) = guest_write(caller, mem, addrlen_ptr, &0_u32.to_le_bytes()) {
+                        return Ok(Err(e));
+                    }
+                }
+                return Ok(Ok(i64::try_from(bytes.len()).unwrap_or(0)));
+            }
+            Ok(None) => {
+                if nonblock {
+                    return Ok(Err(Errno::Eagain));
+                }
+                if let Ok(p) = caller.data_mut().active_proc_mut() {
+                    p.wait_reason = Some(WaitReason::NetIo);
+                }
+                caller.suspend_fiber()?;
+            }
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+}
+
+fn sys_setsockopt(
+    caller: &mut Caller<'_, StoreState>,
+    fd: i32,
+    level: i32,
+    optname: i32,
+    optval_ptr: u64,
+    optlen: i32,
+) -> Result<i64, Errno> {
+    let (sock_id, _) = lookup_socket_fd(caller.data(), fd)?;
+    let mem = caller.data().active_proc()?.memory;
+    let raw = if optval_ptr != 0 && optlen > 0 {
+        guest_read(caller, mem, optval_ptr, u64::try_from(optlen.min(256)).unwrap_or(0))?
+    } else {
+        Vec::new()
+    };
+    caller.data_mut().net.setsockopt(sock_id, level, optname, &raw)?;
+    Ok(0)
+}
+
+fn sys_getsockopt(
+    caller: &mut Caller<'_, StoreState>,
+    fd: i32,
+    level: i32,
+    optname: i32,
+    optval_ptr: u64,
+    optlen_ptr: u64,
+) -> Result<i64, Errno> {
+    let (sock_id, _) = lookup_socket_fd(caller.data(), fd)?;
+    let caller_pid = caller.data().current_pid;
+    let val = caller.data().net.getsockopt(sock_id, level, optname, caller_pid)?;
+    let mem = caller.data().active_proc()?.memory;
+    write_sockaddr_out(caller, mem, optval_ptr, optlen_ptr, &val)?;
+    Ok(0)
+}
+
+fn sys_shutdown(caller: &mut Caller<'_, StoreState>, fd: i32, how: i32) -> Result<i64, Errno> {
+    let (sock_id, _) = lookup_socket_fd(caller.data(), fd)?;
+    caller.data_mut().net.shutdown_socket(sock_id, how)?;
+    Ok(0)
+}
+
+#[allow(clippy::too_many_lines)]
+fn sys_sendmsg(
+    caller: &mut Caller<'_, StoreState>,
+    fd: i32,
+    msg_ptr: u64,
+    flags: i32,
+) -> wasmtime::Result<Result<i64, Errno>> {
+    // 56-byte `struct msghdr` on 64-bit musl
+    let (mem, cwd, sock_id, sock_nb) = {
+        let s = caller.data();
+        let (sid, nb) = match lookup_socket_fd(s, fd) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        let p = match s.active_proc() {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e)),
+        };
+        (p.memory, p.cwd.clone(), sid, nb)
+    };
+    let hdr = match guest_read(caller, mem, msg_ptr, 56) {
+        Ok(h) => h,
+        Err(e) => return Ok(Err(e)),
+    };
+    let name_ptr = hdr.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()).map_or(0, u64::from_le_bytes);
+    let namelen = hdr.get(8..12).and_then(|s| <[u8; 4]>::try_from(s).ok()).map_or(0, i32::from_le_bytes);
+    let iov_ptr = hdr.get(16..24).and_then(|s| <[u8; 8]>::try_from(s).ok()).map_or(0, u64::from_le_bytes);
+    let iovlen = hdr.get(24..28).and_then(|s| <[u8; 4]>::try_from(s).ok()).map_or(0, i32::from_le_bytes);
+    let ctrl_ptr = hdr.get(32..40).and_then(|s| <[u8; 8]>::try_from(s).ok()).map_or(0, u64::from_le_bytes);
+    let ctrllen = hdr.get(40..44).and_then(|s| <[u8; 4]>::try_from(s).ok()).map_or(0, u32::from_le_bytes);
+
+    if !(0..=1024).contains(&iovlen) {
+        return Ok(Err(Errno::Emsgsize));
+    }
+    let dest_opt = if name_ptr != 0 && namelen >= 2 {
+        let raw = match guest_read(caller, mem, name_ptr, u64::try_from(namelen.min(128)).unwrap_or(0)) {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(e)),
+        };
+        match GuestSockAddr::decode(&raw, &cwd) {
+            Ok(d) => Some(d),
+            Err(e) => return Ok(Err(e)),
+        }
+    } else {
+        None
+    };
+
+    // Gather `iovec` payload
+    let mut payload = Vec::new();
+    let cnt = u64::try_from(iovlen).unwrap_or(0);
+    for i in 0..cnt {
+        let Some(ea) = iov_ptr.checked_add(i.saturating_mul(16)) else {
+            return Ok(Err(Errno::Efault));
+        };
+        let raw = match guest_read(caller, mem, ea, 16) {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(e)),
+        };
+        let base = raw.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()).map_or(0, u64::from_le_bytes);
+        let l = raw.get(8..16).and_then(|s| <[u8; 8]>::try_from(s).ok()).map_or(0, u64::from_le_bytes);
+        if l > 0 {
+            let chunk = match guest_read(caller, mem, base, l) {
+                Ok(c) => c,
+                Err(e) => return Ok(Err(e)),
+            };
+            payload.extend_from_slice(&chunk);
+        }
+    }
+
+    // Parse optional `SCM_RIGHTS` (`SOL_SOCKET = 1`, `SCM_RIGHTS = 1`)
+    let mut rights_ofds = Vec::new();
+    if ctrl_ptr != 0 && ctrllen >= 16 {
+        let ctrl = match guest_read(caller, mem, ctrl_ptr, u64::from(ctrllen.min(4096))) {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        };
+        let mut off = 0_usize;
+        while off.saturating_add(16) <= ctrl.len() {
+            let cmsg_len = ctrl
+                .get(off..off.saturating_add(4))
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map_or(0, u32::from_le_bytes) as usize;
+            let level = ctrl
+                .get(off.saturating_add(8)..off.saturating_add(12))
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map_or(0, i32::from_le_bytes);
+            let ctype = ctrl
+                .get(off.saturating_add(12)..off.saturating_add(16))
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map_or(0, i32::from_le_bytes);
+            if cmsg_len < 16 || off.saturating_add(cmsg_len) > ctrl.len() {
+                break;
+            }
+            if level == SOL_SOCKET && ctype == 1 {
+                let data_bytes = ctrl.get(off.saturating_add(16)..off.saturating_add(cmsg_len)).unwrap_or(&[]);
+                for &arr in data_bytes.as_chunks::<4>().0 {
+                    let passed_fd = i32::from_le_bytes(arr);
+                    let ofd_id = match caller.data().active_proc().and_then(|p| p.fds.get(&passed_fd).ok_or(Errno::Ebadf)) {
+                        Ok(e) => e.ofd_id,
+                        Err(e) => {
+                            for o in rights_ofds {
+                                caller.data_mut().release_ofd(o);
+                            }
+                            return Ok(Err(e));
+                        }
+                    };
+                    caller.data_mut().retain_ofd(ofd_id);
+                    rights_ofds.push(ofd_id);
+                }
+            }
+            let aligned = (cmsg_len.saturating_add(7)) & !7_usize;
+            off = off.saturating_add(aligned);
+        }
+    }
+
+    let nonblock = sock_nb || (flags & MSG_DONTWAIT) != 0;
+    let nosignal = (flags & MSG_NOSIGNAL) != 0;
+    loop {
+        if check_and_deliver_signals(caller, true)? {
+            for o in rights_ofds {
+                caller.data_mut().release_ofd(o);
+            }
+            return Ok(Err(Errno::Eintr));
+        }
+        match caller
+            .data_mut()
+            .net
+            .try_send_socket(sock_id, &payload, dest_opt.clone(), rights_ofds.clone())
+        {
+            Ok(Some(n)) => return Ok(Ok(i64::try_from(n).unwrap_or(0))),
+            Ok(None) => {
+                if nonblock {
+                    for o in rights_ofds {
+                        caller.data_mut().release_ofd(o);
+                    }
+                    return Ok(Err(Errno::Eagain));
+                }
+                if let Ok(p) = caller.data_mut().active_proc_mut() {
+                    p.wait_reason = Some(WaitReason::NetIo);
+                }
+                caller.suspend_fiber()?;
+            }
+            Err(e) => {
+                for o in rights_ofds {
+                    caller.data_mut().release_ofd(o);
+                }
+                if e == Errno::Epipe && !nosignal {
+                    let cur = caller.data().current_pid;
+                    caller.data_mut().send_signal_to_pid(cur, SIGPIPE);
+                }
+                return Ok(Err(e));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn sys_recvmsg(
+    caller: &mut Caller<'_, StoreState>,
+    fd: i32,
+    msg_ptr: u64,
+    flags: i32,
+) -> wasmtime::Result<Result<i64, Errno>> {
+    let mem = match caller.data().active_proc() {
+        Ok(p) => p.memory,
+        Err(e) => return Ok(Err(e)),
+    };
+    let hdr = match guest_read(caller, mem, msg_ptr, 56) {
+        Ok(h) => h,
+        Err(e) => return Ok(Err(e)),
+    };
+    let name_ptr = hdr.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()).map_or(0, u64::from_le_bytes);
+    let namelen = hdr.get(8..12).and_then(|s| <[u8; 4]>::try_from(s).ok()).map_or(0, u32::from_le_bytes);
+    let iov_ptr = hdr.get(16..24).and_then(|s| <[u8; 8]>::try_from(s).ok()).map_or(0, u64::from_le_bytes);
+    let iovlen = hdr.get(24..28).and_then(|s| <[u8; 4]>::try_from(s).ok()).map_or(0, i32::from_le_bytes);
+    let ctrl_ptr = hdr.get(32..40).and_then(|s| <[u8; 8]>::try_from(s).ok()).map_or(0, u64::from_le_bytes);
+    let ctrllen = hdr.get(40..44).and_then(|s| <[u8; 4]>::try_from(s).ok()).map_or(0, u32::from_le_bytes);
+
+    if !(0..=1024).contains(&iovlen) {
+        return Ok(Err(Errno::Emsgsize));
+    }
+    let mut iovs = Vec::new();
+    let mut total_cap = 0_usize;
+    let cnt = u64::try_from(iovlen).unwrap_or(0);
+    for i in 0..cnt {
+        let Some(ea) = iov_ptr.checked_add(i.saturating_mul(16)) else {
+            return Ok(Err(Errno::Efault));
+        };
+        let raw = match guest_read(caller, mem, ea, 16) {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(e)),
+        };
+        let base = raw.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()).map_or(0, u64::from_le_bytes);
+        let l = raw.get(8..16).and_then(|s| <[u8; 8]>::try_from(s).ok()).map_or(0, u64::from_le_bytes);
+        let l_usize = usize::try_from(l).unwrap_or(0).min(1 << 20);
+        total_cap = total_cap.saturating_add(l_usize);
+        iovs.push((base, l_usize));
+    }
+
+    loop {
+        if check_and_deliver_signals(caller, true)? {
+            return Ok(Err(Errno::Eintr));
+        }
+        let (mem, sock_id, sock_nb, sock_family) = {
+            let s = caller.data();
+            let (sid, nb) = match lookup_socket_fd(s, fd) {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            };
+            let fam = s.net.sockets.get(&sid).map_or(2, |e| e.domain);
+            let p = match s.active_proc() {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(e)),
+            };
+            (p.memory, sid, nb, fam)
+        };
+        let nonblock = sock_nb || (flags & MSG_DONTWAIT) != 0;
+
+        match caller.data_mut().net.try_recv_socket(sock_id, total_cap, flags) {
+            Ok(Some((bytes, src_opt, rights_ofds, truncated))) => {
+                // Scatter `bytes` into `iovs`!
+                let mut pos = 0_usize;
+                for &(base, l_usize) in &iovs {
+                    if pos >= bytes.len() || l_usize == 0 {
+                        continue;
+                    }
+                    let take = (bytes.len().saturating_sub(pos)).min(l_usize);
+                    if let Some(chunk) = bytes.get(pos..pos.saturating_add(take)) {
+                        if let Err(e) = guest_write(caller, mem, base, chunk) {
+                            return Ok(Err(e));
+                        }
+                    }
+                    pos = pos.saturating_add(take);
+                }
+
+                // Write `msg_name` + `msg_namelen` (offset 8)
+                if name_ptr != 0 && namelen > 0 {
+                    if let Some(src) = src_opt {
+                        let enc = src.encode_for_family(sock_family);
+                        let take = usize::try_from(namelen).unwrap_or(0).min(enc.len());
+                        if let Some(slice) = enc.get(..take) {
+                            let _ = guest_write(caller, mem, name_ptr, slice);
+                        }
+                        let actual_u32 = u32::try_from(enc.len()).unwrap_or(0);
+                        let _ = guest_write(caller, mem, msg_ptr.saturating_add(8), &actual_u32.to_le_bytes());
+                    } else {
+                        let _ = guest_write(caller, mem, msg_ptr.saturating_add(8), &0_u32.to_le_bytes());
+                    }
+                }
+
+                // Write `SCM_RIGHTS` if any `ofd_id`s arrived!
+                let mut msg_flags_out = if truncated { MSG_TRUNC } else { 0 };
+                let cloexec = (flags & MSG_CMSG_CLOEXEC) != 0;
+                if !rights_ofds.is_empty() && ctrl_ptr != 0 && ctrllen >= 20 {
+                    let mut installed_fds = Vec::with_capacity(rights_ofds.len());
+                    for ofd_id in rights_ofds {
+                        if let Ok(p) = caller.data_mut().active_proc_mut() {
+                            if let Ok(new_fd) = alloc_lowest_fd(&p.fds, 0) {
+                                p.fds.insert(new_fd, FdEntry { ofd_id, cloexec });
+                                installed_fds.push(new_fd);
+                                continue;
+                            }
+                        }
+                        caller.data_mut().release_ofd(ofd_id);
+                    }
+                    let data_len = installed_fds.len().saturating_mul(4);
+                    let cmsg_len = 16_usize.saturating_add(data_len);
+                    let aligned_len = (cmsg_len.saturating_add(7)) & !7_usize;
+                    if aligned_len <= usize::try_from(ctrllen).unwrap_or(0) {
+                        let mut cbuf = vec![0_u8; aligned_len];
+                        let len_u32 = u32::try_from(cmsg_len).unwrap_or(0);
+                        if let Some(s) = cbuf.get_mut(0..4) {
+                            s.copy_from_slice(&len_u32.to_le_bytes());
+                        }
+                        if let Some(s) = cbuf.get_mut(8..12) {
+                            s.copy_from_slice(&SOL_SOCKET.to_le_bytes());
+                        }
+                        if let Some(s) = cbuf.get_mut(12..16) {
+                            s.copy_from_slice(&1_i32.to_le_bytes());
+                        }
+                        for (idx, &nfd) in installed_fds.iter().enumerate() {
+                            let off = 16_usize.saturating_add(idx.saturating_mul(4));
+                            if let Some(s) = cbuf.get_mut(off..off.saturating_add(4)) {
+                                s.copy_from_slice(&nfd.to_le_bytes());
+                            }
+                        }
+                        let _ = guest_write(caller, mem, ctrl_ptr, &cbuf);
+                        let written_ctrl = u32::try_from(aligned_len).unwrap_or(0);
+                        let _ = guest_write(caller, mem, msg_ptr.saturating_add(40), &written_ctrl.to_le_bytes());
+                    } else {
+                        msg_flags_out |= 0x0008; // MSG_CTRUNC
+                        let _ = guest_write(caller, mem, msg_ptr.saturating_add(40), &0_u32.to_le_bytes());
+                    }
+                } else {
+                    for o in rights_ofds {
+                        caller.data_mut().release_ofd(o);
+                    }
+                    let _ = guest_write(caller, mem, msg_ptr.saturating_add(40), &0_u32.to_le_bytes());
+                }
+                let _ = guest_write(caller, mem, msg_ptr.saturating_add(48), &msg_flags_out.to_le_bytes());
+                return Ok(Ok(i64::try_from(bytes.len()).unwrap_or(0)));
+            }
+            Ok(None) => {
+                if nonblock {
+                    return Ok(Err(Errno::Eagain));
+                }
+                if let Ok(p) = caller.data_mut().active_proc_mut() {
+                    p.wait_reason = Some(WaitReason::NetIo);
+                }
+                caller.suspend_fiber()?;
+            }
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+}
+
+fn sys_sendmmsg(
+    caller: &mut Caller<'_, StoreState>,
+    fd: i32,
+    msgvec_ptr: u64,
+    vlen: i32,
+    flags: i32,
+) -> wasmtime::Result<Result<i64, Errno>> {
+    if vlen <= 0 {
+        return Ok(Ok(0));
+    }
+    let capped = u64::try_from(vlen.min(1024)).unwrap_or(0);
+    let mut sent = 0_i64;
+    for i in 0..capped {
+        // `struct mmsghdr { struct msghdr msg_hdr (56); unsigned int msg_len (4); pad4; }` = 64 bytes
+        let Some(entry_ptr) = msgvec_ptr.checked_add(i.saturating_mul(64)) else {
+            return Ok(Err(Errno::Efault));
+        };
+        let eff_flags = if i > 0 { flags | MSG_DONTWAIT } else { flags };
+        match sys_sendmsg(caller, fd, entry_ptr, eff_flags)? {
+            Ok(n) => {
+                let n_u32 = u32::try_from(n.max(0)).unwrap_or(0);
+                if let Ok(p) = caller.data().active_proc() {
+                    let _ = guest_write(caller, p.memory, entry_ptr.saturating_add(56), &n_u32.to_le_bytes());
+                }
+                sent = sent.saturating_add(1);
+            }
+            Err(e) => {
+                if sent > 0 {
+                    return Ok(Ok(sent));
+                }
+                return Ok(Err(e));
+            }
+        }
+    }
+    Ok(Ok(sent))
+}
+
+fn sys_recvmmsg(
+    caller: &mut Caller<'_, StoreState>,
+    fd: i32,
+    msgvec_ptr: u64,
+    vlen: i32,
+    flags: i32,
+) -> wasmtime::Result<Result<i64, Errno>> {
+    if vlen <= 0 {
+        return Ok(Ok(0));
+    }
+    let capped = u64::try_from(vlen.min(1024)).unwrap_or(0);
+    let mut recvd = 0_i64;
+    for i in 0..capped {
+        let Some(entry_ptr) = msgvec_ptr.checked_add(i.saturating_mul(64)) else {
+            return Ok(Err(Errno::Efault));
+        };
+        let eff_flags = if i > 0 { flags | MSG_DONTWAIT } else { flags };
+        match sys_recvmsg(caller, fd, entry_ptr, eff_flags)? {
+            Ok(n) => {
+                let n_u32 = u32::try_from(n.max(0)).unwrap_or(0);
+                if let Ok(p) = caller.data().active_proc() {
+                    let _ = guest_write(caller, p.memory, entry_ptr.saturating_add(56), &n_u32.to_le_bytes());
+                }
+                recvd = recvd.saturating_add(1);
+            }
+            Err(e) => {
+                if recvd > 0 {
+                    return Ok(Ok(recvd));
+                }
+                return Ok(Err(e));
+            }
+        }
+    }
+    Ok(Ok(recvd))
 }
 
 fn sys_setpgid(caller: &mut Caller<'_, StoreState>, target_pid: i32, pgid: i32) -> Result<i64, Errno> {
@@ -4415,6 +6060,7 @@ mod tests {
             raw_host_tty: false,
             initial_winsize: WinSize::default(),
             initial_stdin: Vec::new(),
+            network: crate::net::NetworkConfig::default(),
         };
 
         let run_res = rt.block_on(os.run_vm(cfg, Some(in_rx), Some(out_tx)));

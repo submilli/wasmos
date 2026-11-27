@@ -12,6 +12,7 @@ use clap::{Args, Parser, Subcommand};
 use rustix::termios::{isatty, tcgetattr, tcgetwinsize, tcsetattr, OptionalActions, Termios};
 use tokio::sync::mpsc;
 use wasmos_kernel::image::{ImageStore, OciRuntimeConfig};
+use wasmos_kernel::net::{NetworkConfig, NetworkMode, PortMapping};
 use wasmos_kernel::os::{VmInputEvent, VmRunConfig, WasmOs};
 use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::BindMount;
@@ -80,6 +81,18 @@ struct RunArgs {
     /// Pull image policy (`missing`, `always`, `never`).
     #[arg(long = "pull", default_value = "missing")]
     pull_policy: String,
+
+    /// Network mode (`bridge`, `host`, `none`).
+    #[arg(long = "network", alias = "net", default_value = "bridge")]
+    network: String,
+
+    /// Publish a container's port(s) to the host (`-p [host_ip:]host_port:container_port[/tcp|udp]`).
+    #[arg(short = 'p', long = "publish")]
+    publish: Vec<String>,
+
+    /// Set custom DNS servers (`--dns 1.1.1.1`).
+    #[arg(long = "dns")]
+    dns: Vec<String>,
 
     /// Set environment variables (`-e KEY=VAL` or `-e KEY`).
     #[arg(short = 'e', long = "env")]
@@ -332,6 +345,54 @@ async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, String> {
         binds.push(parse_bind_mount(v)?);
     }
 
+    let net_mode = match args.network.as_str() {
+        "bridge" | "default" => NetworkMode::Bridge,
+        "host" => NetworkMode::Host,
+        "none" | "isolated" => NetworkMode::None,
+        other => {
+            return Err(format!(
+                "unsupported --network mode `{other}` (expected `bridge`, `host`, or `none`)"
+            ))
+        }
+    };
+    let mut published_ports = Vec::with_capacity(args.publish.len());
+    for p in &args.publish {
+        published_ports.push(PortMapping::parse(p)?);
+    }
+    let mut dns_servers = Vec::new();
+    for d in &args.dns {
+        let ip = d
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| format!("invalid --dns IP `{d}`"))?;
+        dns_servers.push(ip);
+    }
+    if dns_servers.is_empty() && net_mode.allows_external() {
+        // Discover usable upstream DNS servers from host `/etc/resolv.conf`, plus public fallbacks.
+        if let Ok(text) = fs::read_to_string("/etc/resolv.conf") {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("nameserver") {
+                    if let Some(tok) = rest.split_whitespace().next() {
+                        if let Ok(ip) = tok.parse::<std::net::IpAddr>() {
+                            if !ip.is_loopback() || net_mode == NetworkMode::Host {
+                                dns_servers.push(ip);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if dns_servers.is_empty() {
+            dns_servers.push(std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)));
+            dns_servers.push(std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)));
+        }
+    }
+    let network = NetworkConfig {
+        mode: net_mode,
+        published_ports,
+        dns_servers,
+    };
+
     let (base_image, oci_cfg, _) = store.load(image_ref)?;
 
     let mut argv = Vec::new();
@@ -434,6 +495,7 @@ async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, String> {
         raw_host_tty,
         initial_winsize,
         initial_stdin: Vec::new(),
+        network,
     };
 
     let result = os.run_vm(vm_cfg, Some(in_rx), Some(out_tx)).await;

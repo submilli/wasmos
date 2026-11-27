@@ -15,6 +15,8 @@ import tarfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUSYBOX_WASM = ROOT / "userland/bin/busybox.wasm"
 BASH_WASM = ROOT / "userland/bin/bash.wasm"
+CURL_WASM = ROOT / "userland/bin/curl.wasm"
+CACERT_PEM = ROOT / "userland/sources/cacert.pem"
 HELLO_WASM = ROOT / "userland/bin/hello.wasm"
 OUT_ROOTFS_TGZ = ROOT / "userland/images/wasmos-base.tar.gz"
 OUT_OCI_ARCHIVE = ROOT / "userland/images/wasmos-base-image.tar"
@@ -29,21 +31,31 @@ BIN_APPLETS = [
     "ash", "base64", "cat", "chmod", "chown", "cp", "date", "dd", "df",
     "dmesg", "echo", "ed", "egrep", "env", "false", "fgrep", "grep", "gunzip",
     "gzip", "hostname", "kill", "ln", "ls", "mkdir", "mknod", "mktemp", "more",
-    "mv", "pidof", "printenv", "ps", "pwd", "rm", "rmdir", "sed", "sh", "sleep",
-    "stat", "stty", "sync", "tar", "touch", "true", "uname", "usleep", "vi",
-    "watch", "zcat",
+    "mv", "netstat", "pidof", "printenv", "ps", "pwd", "rm", "rmdir", "sed",
+    "sh", "sleep", "stat", "stty", "sync", "tar", "touch", "true", "uname",
+    "usleep", "vi", "watch", "zcat",
+]
+
+SBIN_APPLETS = [
+    "ifconfig", "ip",
 ]
 
 USR_BIN_APPLETS = [
     "[", "[[", "awk", "basename", "bunzip2", "bzcat", "bzip2", "cksum", "clear",
     "cmp", "comm", "cut", "diff", "dirname", "dos2unix", "du", "expand", "expr",
     "factor", "find", "fold", "free", "head", "hexdump", "id", "install", "join",
-    "killall", "less", "md5sum", "mkfifo", "nl", "nohup", "nproc", "od", "paste",
-    "patch", "pgrep", "pkill", "printf", "pstree", "pwdx", "readlink", "realpath",
-    "reset", "seq", "sha1sum", "sha256sum", "sha512sum", "shred", "shuf", "sort",
-    "split", "strings", "tac", "tail", "tee", "test", "time", "timeout", "tr",
-    "truncate", "tty", "unexpand", "uniq", "unlink", "unxz", "unzip", "uptime",
-    "uudecode", "uuencode", "wc", "which", "whoami", "xargs", "xxd", "xz", "yes",
+    "killall", "less", "md5sum", "mkfifo", "nc", "nl", "nohup", "nproc",
+    "nslookup", "od", "paste", "patch", "pgrep", "pkill", "printf", "pstree",
+    "pwdx", "readlink", "realpath", "reset", "seq", "sha1sum", "sha256sum",
+    "sha512sum", "shred", "shuf", "sort", "split", "strings", "tac", "tail",
+    "tee", "telnet", "test", "time", "timeout", "tr", "truncate", "tty",
+    "unexpand", "uniq", "unlink", "unxz", "unzip", "uptime", "uudecode",
+    "uuencode", "wc", "wget", "which", "whoami", "whois", "xargs", "xxd", "xz",
+    "yes",
+]
+
+USR_SBIN_APPLETS = [
+    "httpd",
 ]
 
 
@@ -86,12 +98,16 @@ def sha256_hex(data: bytes) -> str:
 def build_rootfs_tar() -> bytes:
     bb_bytes = BUSYBOX_WASM.read_bytes()
     bash_bytes = BASH_WASM.read_bytes()
+    curl_bytes = CURL_WASM.read_bytes()
+    cacert_bytes = CACERT_PEM.read_bytes()
     raw_tar = io.BytesIO()
     with tarfile.open(fileobj=raw_tar, mode="w") as tf:
         for d, m in [
             ("bin", 0o755),
             ("sbin", 0o755),
             ("etc", 0o755),
+            ("etc/ssl", 0o755),
+            ("etc/ssl/certs", 0o755),
             ("root", 0o700),
             ("tmp", 0o1777),
             ("var", 0o755),
@@ -108,13 +124,21 @@ def build_rootfs_tar() -> bytes:
         add_file(tf, "bin/busybox", bb_bytes, mode=0o755)
         add_file(tf, "bin/bash", bash_bytes, mode=0o755)
         add_symlink(tf, "usr/bin/bash", "/bin/bash")
+        add_file(tf, "usr/bin/curl", curl_bytes, mode=0o755)
         if HELLO_WASM.is_file():
             add_file(tf, "usr/local/bin/hello", HELLO_WASM.read_bytes(), mode=0o755)
 
         for applet in BIN_APPLETS:
             add_symlink(tf, f"bin/{applet}", "/bin/busybox")
+        for applet in SBIN_APPLETS:
+            add_symlink(tf, f"sbin/{applet}", "/bin/busybox")
         for applet in USR_BIN_APPLETS:
             add_symlink(tf, f"usr/bin/{applet}", "/bin/busybox")
+        for applet in USR_SBIN_APPLETS:
+            add_symlink(tf, f"usr/sbin/{applet}", "/bin/busybox")
+
+        add_file(tf, "etc/ssl/certs/ca-certificates.crt", cacert_bytes, mode=0o644)
+        add_symlink(tf, "etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt")
 
         add_file(
             tf,
@@ -128,6 +152,41 @@ def build_rootfs_tar() -> bytes:
         )
         add_file(tf, "etc/hostname", b"wasmos\n")
         add_file(tf, "etc/hosts", b"127.0.0.1\tlocalhost wasmos\n::1\t\tlocalhost\n")
+        add_file(
+            tf,
+            "etc/nsswitch.conf",
+            b"passwd: files\ngroup: files\nhosts: files dns\nnetworks: files\nservices: files\nprotocols: files\n",
+        )
+        add_file(
+            tf,
+            "etc/protocols",
+            (
+                b"ip\t0\tIP\n"
+                b"icmp\t1\tICMP\n"
+                b"tcp\t6\tTCP\n"
+                b"udp\t17\tUDP\n"
+                b"ipv6\t41\tIPv6\n"
+                b"ipv6-icmp\t58\tIPv6-ICMP\n"
+            ),
+        )
+        add_file(
+            tf,
+            "etc/services",
+            (
+                b"ftp-data\t20/tcp\n"
+                b"ftp\t\t21/tcp\n"
+                b"ssh\t\t22/tcp\n"
+                b"telnet\t\t23/tcp\n"
+                b"smtp\t\t25/tcp\n"
+                b"domain\t\t53/tcp\n"
+                b"domain\t\t53/udp\n"
+                b"http\t\t80/tcp\twww\n"
+                b"http\t\t80/udp\n"
+                b"ntp\t\t123/udp\n"
+                b"https\t\t443/tcp\n"
+                b"https\t\t443/udp\n"
+            ),
+        )
         add_file(
             tf,
             "etc/passwd",
@@ -187,6 +246,10 @@ def main() -> None:
         raise SystemExit(f"Missing {BUSYBOX_WASM}; run build-busybox.py first")
     if not BASH_WASM.is_file():
         raise SystemExit(f"Missing {BASH_WASM}; run build-bash.py first")
+    if not CURL_WASM.is_file():
+        raise SystemExit(f"Missing {CURL_WASM}; run build-net-libs.py first")
+    if not CACERT_PEM.is_file():
+        raise SystemExit(f"Missing {CACERT_PEM}; missing Mozilla CA bundle")
 
     OUT_ROOTFS_TGZ.parent.mkdir(parents=True, exist_ok=True)
     uncompressed_layer = build_rootfs_tar()
@@ -205,6 +268,7 @@ def main() -> None:
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "HOME=/root",
                 "TERM=xterm-256color",
+                "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
                 "PS1=\\w # ",
             ],
             "Entrypoint": [],
@@ -212,7 +276,7 @@ def main() -> None:
             "WorkingDir": "/root",
             "Labels": {
                 "org.opencontainers.image.source": "https://github.com/submilli/wasm-os",
-                "org.opencontainers.image.description": "WasmOS Linux/wasm64 base image (musl + GNU Bash 5.3 + BusyBox)",
+                "org.opencontainers.image.description": "WasmOS Linux/wasm64 base image (musl + GNU Bash 5.3 + curl/OpenSSL + BusyBox)",
                 "org.opencontainers.image.licenses": "Apache-2.0",
             },
         },

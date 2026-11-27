@@ -15,9 +15,9 @@ LINUX_UAPI = ROOT / "toolchain/sources/linux/include/uapi"
 ARM64_ASM = ROOT / "toolchain/sources/linux/arch/arm64/include/uapi/asm"
 DEST_INC = ROOT / "toolchain/sysroot/include"
 
-RE_USER = re.compile(r"([\s(])(?:__user|__force|__iomem)(?=\s)")
+RE_USER = re.compile(r"([\s(*])(?:__user|__force|__iomem)(?=[\s)*,;]|$)")
 RE_ATTR_CONST = re.compile(r"__attribute_const__(?=\s|$)")
-RE_COMPILER_INC = re.compile(r"^#include <linux/compiler(?:|_types)\.h>\s*$", re.MULTILINE)
+RE_COMPILER_INC = re.compile(r"^#include <linux/compiler(?:|_types)\.h>.*$", re.MULTILINE)
 RE_PACKED = re.compile(r"(^|[^a-zA-Z0-9])__packed([^a-zA-Z0-9_]|$)", re.MULTILINE)
 RE_KW = re.compile(r"(^|[\s(])(inline|asm|volatile)(?=[\s(]|$)", re.MULTILINE)
 RE_UAPI_GUARD = re.compile(
@@ -134,6 +134,18 @@ def main() -> None:
         "#define LINUX_VERSION_MAJOR 6\n"
         "#define LINUX_VERSION_PATCHLEVEL 12\n"
         "#define LINUX_VERSION_SUBLEVEL 0\n",
+        encoding="utf-8",
+    )
+    total += 1
+    # Minimal `<linux/compiler.h>` fallback for headers referencing `__user`/`__force` macros.
+    compiler_h = DEST_INC / "linux/compiler.h"
+    compiler_h.write_text(
+        "#ifndef _LINUX_COMPILER_H\n"
+        "#define _LINUX_COMPILER_H\n"
+        "#ifndef __user\n#define __user\n#endif\n"
+        "#ifndef __force\n#define __force\n#endif\n"
+        "#ifndef __iomem\n#define __iomem\n#endif\n"
+        "#endif\n",
         encoding="utf-8",
     )
     total += 1
