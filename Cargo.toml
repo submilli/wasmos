@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/abi", "crates/cli", "crates/kernel", "crates/postlink"]
+members = ["crates/abi", "crates/cli", "crates/kernel"]
 resolver = "2"
 
 [workspace.package]
@@ -21,4 +21,4 @@ indexing_slicing = "deny"
 arithmetic_side_effects = "deny"
 
 [patch.crates-io]
-wasmtime = { path = "toolchain/sources/wasmtime-49.0.6" }
+wasmtime = { path = "vendor/wasmtime-49.0.6" }

@@ -1,25 +1,36 @@
 #!/usr/bin/env python3
-"""Build the `linux/wasm64` base image in both raw rootfs (`.tar.gz`) and
-`docker load` / OCI Image Layout v1.1 archive (`userland/images/wasmos-base-image.tar`) formats.
+"""Assemble the `linux/wasm64` base image from prebuilt `ghcr.io/wasmos-pkgs/*` OCI packages.
+
+Outputs both:
+  - Raw rootfs tarball (`userland/images/wasmos-base.tar.gz`)
+  - OCI Image Layout v1.1 / `docker load` archive (`userland/images/wasmos-base-image.tar`)
 """
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import io
 import json
+import os
 import pathlib
+import shutil
+import subprocess
 import tarfile
+import urllib.parse
+import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-BUSYBOX_WASM = ROOT / "userland/bin/busybox.wasm"
-BASH_WASM = ROOT / "userland/bin/bash.wasm"
-CURL_WASM = ROOT / "userland/bin/curl.wasm"
-CACERT_PEM = ROOT / "userland/sources/cacert.pem"
+CACHE_DIR = ROOT / "userland/build/pkgs-cache"
+CACERT_PEM = ROOT / "userland/build/cacert.pem"
 HELLO_WASM = ROOT / "userland/bin/hello.wasm"
 OUT_ROOTFS_TGZ = ROOT / "userland/images/wasmos-base.tar.gz"
 OUT_OCI_ARCHIVE = ROOT / "userland/images/wasmos-base-image.tar"
+
+REGISTRY = os.environ.get("WASMOS_OCI_REGISTRY", "ghcr.io")
+PKG_ORG = os.environ.get("WASMOS_OCI_ORG", "wasmos-pkgs")
+CACERT_URL = "https://curl.se/ca/cacert.pem"
 
 REPO_TAGS = [
     "ghcr.io/submilli/wasm-os:latest",
@@ -59,6 +70,81 @@ USR_SBIN_APPLETS = [
 ]
 
 
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def ghcr_bearer_token(repo: str) -> str:
+    token_env = os.environ.get("GHCR_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    user_env = os.environ.get("GHCR_USER") or os.environ.get("GITHUB_ACTOR") or PKG_ORG
+    if not token_env and shutil.which("gh"):
+        res = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, check=False)
+        if res.returncode == 0 and res.stdout.strip():
+            token_env = res.stdout.strip()
+            u_res = subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True, check=False)
+            if u_res.returncode == 0 and u_res.stdout.strip():
+                user_env = u_res.stdout.strip()
+    query = urllib.parse.urlencode({"service": REGISTRY, "scope": f"repository:{repo}:pull"})
+    req = urllib.request.Request(f"https://{REGISTRY}/token?{query}")
+    if token_env:
+        basic = base64.b64encode(f"{user_env}:{token_env}".encode("utf-8")).decode("ascii")
+        req.add_header("Authorization", f"Basic {basic}")
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    tok = data.get("token") or data.get("access_token")
+    if not tok:
+        raise RuntimeError(f"Missing token in {REGISTRY} auth response")
+    return str(tok)
+
+
+def fetch_pkg_member(pkg_name: str, tag: str, member_path: str) -> bytes:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    repo = f"{PKG_ORG}/{pkg_name}"
+    token = ghcr_bearer_token(repo)
+    base = f"https://{REGISTRY}"
+
+    manifest_req = urllib.request.Request(
+        f"{base}/v2/{repo}/manifests/{tag}",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+        },
+    )
+    with urllib.request.urlopen(manifest_req, timeout=60) as resp:
+        manifest = json.loads(resp.read().decode("utf-8"))
+
+    layer = manifest["layers"][0]
+    digest = str(layer["digest"])
+    hex_digest = digest.split(":", 1)[1]
+    cached_blob = CACHE_DIR / f"{pkg_name}-{hex_digest[:16]}.tar.gz"
+    if not cached_blob.is_file() or f"sha256:{sha256_hex(cached_blob.read_bytes())}" != digest:
+        print(f"Pulling {REGISTRY}/{repo}:{tag} ({digest[:19]}...)", flush=True)
+        blob_req = urllib.request.Request(
+            f"{base}/v2/{repo}/blobs/{digest}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with urllib.request.urlopen(blob_req, timeout=300) as resp:
+            payload = resp.read()
+        if f"sha256:{sha256_hex(payload)}" != digest:
+            raise RuntimeError(f"Digest mismatch pulling {repo}:{tag}")
+        cached_blob.write_bytes(payload)
+
+    target = member_path.lstrip("/")
+    with tarfile.open(cached_blob, mode="r:gz") as tf:
+        extracted = tf.extractfile(target)
+        if extracted is None:
+            raise RuntimeError(f"Member '{target}' not found in {repo}:{tag}")
+        return extracted.read()
+
+
+def ensure_cacert() -> bytes:
+    if not CACERT_PEM.is_file():
+        CACERT_PEM.parent.mkdir(parents=True, exist_ok=True)
+        print(f"Downloading Mozilla CA bundle -> {CACERT_PEM}", flush=True)
+        urllib.request.urlretrieve(CACERT_URL, CACERT_PEM)
+    return CACERT_PEM.read_bytes()
+
+
 def add_dir(tf: tarfile.TarFile, path: str, mode: int = 0o755) -> None:
     ti = tarfile.TarInfo(name=path.lstrip("/"))
     ti.type = tarfile.DIRTYPE
@@ -91,15 +177,12 @@ def add_symlink(tf: tarfile.TarFile, path: str, target: str) -> None:
     tf.addfile(ti)
 
 
-def sha256_hex(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
 def build_rootfs_tar() -> bytes:
-    bb_bytes = BUSYBOX_WASM.read_bytes()
-    bash_bytes = BASH_WASM.read_bytes()
-    curl_bytes = CURL_WASM.read_bytes()
-    cacert_bytes = CACERT_PEM.read_bytes()
+    bb_bytes = fetch_pkg_member("busybox", "latest", "bin/busybox")
+    bash_bytes = fetch_pkg_member("bash", "latest", "bin/bash")
+    curl_bytes = fetch_pkg_member("curl", "latest", "usr/bin/curl")
+    cacert_bytes = ensure_cacert()
+
     raw_tar = io.BytesIO()
     with tarfile.open(fileobj=raw_tar, mode="w") as tf:
         for d, m in [
@@ -242,15 +325,6 @@ def build_rootfs_tar() -> bytes:
 
 
 def main() -> None:
-    if not BUSYBOX_WASM.is_file():
-        raise SystemExit(f"Missing {BUSYBOX_WASM}; run build-busybox.py first")
-    if not BASH_WASM.is_file():
-        raise SystemExit(f"Missing {BASH_WASM}; run build-bash.py first")
-    if not CURL_WASM.is_file():
-        raise SystemExit(f"Missing {CURL_WASM}; run build-net-libs.py first")
-    if not CACERT_PEM.is_file():
-        raise SystemExit(f"Missing {CACERT_PEM}; missing Mozilla CA bundle")
-
     OUT_ROOTFS_TGZ.parent.mkdir(parents=True, exist_ok=True)
     uncompressed_layer = build_rootfs_tar()
     compressed_layer = gzip.compress(uncompressed_layer, compresslevel=6, mtime=1_700_000_000)
@@ -287,7 +361,7 @@ def main() -> None:
         "history": [
             {
                 "created": "2026-01-01T00:00:00Z",
-                "created_by": "wasmos build-base-image.py (wasm64-submilli-linux-musl)",
+                "created_by": "wasmos build-base-image.py (ghcr.io/wasmos-pkgs/*)",
             }
         ],
     }
@@ -331,7 +405,6 @@ def main() -> None:
     }
     index_bytes = json.dumps(oci_index_obj, indent=2).encode("utf-8")
 
-    # Docker `docker load` manifest.json (uses uncompressed tar layer matching `rootfs.diff_ids`!)
     docker_manifest_obj = [
         {
             "Config": f"blobs/sha256/{config_hex}",

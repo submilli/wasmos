@@ -7,21 +7,20 @@
 ## Architecture
 
 ```text
-  Toolchain (toolchain/)
-    ├─ Forked LLVM / Clang / wasm-ld (native wasm64-submilli-linux-musl triple + fork pass)
-    └─ Linux arm64/asm-generic UAPI headers + musl (arch/wasm64) + compiler-rt
-
-  Userland & Package Registry (userland/ + ghcr.io/wasmos-pkgs/*)
-    ├─ Base OCI rootfs — GNU Bash 5.3, curl 8.12 + OpenSSL 3.4, BusyBox
-    └─ Package registry — https://github.com/wasmos-pkgs/packages (CPython 3.13, SQLite, OpenSSL, zlib, xz, bzip2, ncurses, …)
-
   Hardened Async OS Kernel & CLI (crates/)
     ├─ abi      — Checked GuestAddr, Linux Errno, submilli.target & canonical wali.SYS_* ABI
-    ├─ postlink — Call-graph-scoped fork() unwind/rewind post-linker (Wasm 3.0 + exnref SjLj)
     ├─ kernel   — 1 OS = 1 vCPU = 1 wasmtime::Store cooperative fiber scheduler, recycled Memory
     │             slot pool, unified MemoryBudget, #![forbid(unsafe_code)], CoW VFS, PTY/TTY,
     │             WaitQueue + O(1) epoll/eventfd, in-Store AF_UNIX/loopback & readiness-only TCP/UDP
     └─ cli      — Docker-style `wasmos` CLI (`pull`, `run -it`, `load`, `tag`, `images`, `inspect`)
+
+  Base Rootfs & Host Runtime Patch (userland/, patches/, scripts/)
+    ├─ patches/ — Host Wasmtime 49.0.6 concurrent single-Store fiber & memory pool patch
+    └─ userland — Assembles `ghcr.io/submilli/wasm-os:base` from prebuilt `ghcr.io/wasmos-pkgs/*`
+
+  Toolchain & Package Registry (https://github.com/wasmos-pkgs/packages)
+    ├─ Toolchain — Forked LLVM 21 / Clang / wasm-ld + wasmos-postlink + musl (arch/wasm64)
+    └─ Packages  — Prebuilt `linux/wasm64` OCI packages (`busybox`, `bash`, `curl`, `python`, `sqlite`, `openssl`, …)
 ```
 
 ## Quick Start
@@ -74,8 +73,8 @@ docker push ghcr.io/my-org/my-wasm-app:latest
 |---|---|
 | **`wasm64-submilli-linux-musl` target ABI** | [docs/abi.md](docs/abi.md) |
 | **Kernel architecture, `1 OS = 1 Store`, memory budget & security** | [docs/security-and-kernel.md](docs/security-and-kernel.md) |
-| Toolchain & `musl` sysroot layout | [toolchain/README.md](toolchain/README.md) |
-| Linux userland build layout | [userland/README.md](userland/README.md) |
+| **Toolchain & `linux/wasm64` OCI package registry** | [`wasmos-pkgs/packages`](https://github.com/wasmos-pkgs/packages) |
+| Base image assembly & C conformance tests | [userland/README.md](userland/README.md) |
 
 ## License
 

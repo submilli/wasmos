@@ -3,11 +3,7 @@ __pycache__/
 *.pyc
 /.ruff_cache/
 .DS_Store
-/toolchain/sources/
-/toolchain/build/
-/toolchain/sysroot/
-/toolchain/bin/
-/userland/sources/
+/vendor/
 /userland/build/
 /userland/rootfs/
 /userland/bin/

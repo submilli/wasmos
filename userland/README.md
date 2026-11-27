@@ -1,12 +1,8 @@
-# `wasmos` Linux Userland
+# `wasmos` Base Image & Conformance Fixtures
 
-Build recipes and rootfs assembly for cross-compiling a Linux userland with `wasm64-submilli-linux-musl-clang` into a bootable rootfs and `linux/wasm64` OCI container image.
+The `wasm64-submilli-linux-musl` cross-compilation toolchain and all userland packages (`busybox`, `bash`, `curl`, `python`, `openssl`, `sqlite`, `zlib`, `xz`, `bzip2`, `ncurses`, …) are built and published in [`wasmos-pkgs/packages`](https://github.com/wasmos-pkgs/packages) (`ghcr.io/wasmos-pkgs/*`).
 
-## Built Packages & Package Registry
+This directory contains only:
 
-Base rootfs build scripts live in `userland/scripts/`, and standalone `linux/wasm64` OCI packages are built and published in [`wasmos-pkgs/packages`](https://github.com/wasmos-pkgs/packages) (`ghcr.io/wasmos-pkgs/*`):
-
-1. **Core userland (`busybox`, `bash`):** BusyBox 1.37 (`ash` + 120+ UNIX/networking applets) and GNU Bash 5.3 + Readline 8.3 + `ncursesw` 6.5.
-2. **Networking & TLS (`zlib`, `openssl`, `curl`):** Static `zlib` 1.3.1, `OpenSSL` 3.4.1 (`no-asm`, TLS 1.3), and `curl` 8.12.1 with Mozilla CA bundle.
-3. **Compression & Databases (`bzip2`, `xz`, `sqlite`):** Static `libbz2` 1.0.8, `liblzma` 5.6.4, and `SQLite` 3.49.1 (FTS5, JSON1, RTREE).
-4. **Language runtimes (`python`):** Static **CPython 3.13.2** (`wasm64-submilli-linux-musl`) with `ssl`, `hashlib`, `sqlite3`, `zlib`/`bz2`/`lzma`, `pyexpat`, `_decimal`, `curses`, `os.fork()`, `select.epoll`, and `asyncio`.
+- **`scripts/build-base-image.py`** — Pulls prebuilt `busybox`, `bash`, and `curl` packages directly from `ghcr.io/wasmos-pkgs/*` (plus Mozilla's CA bundle) and assembles the official `ghcr.io/submilli/wasm-os:{latest,base}` OCI image (`userland/images/wasmos-base-image.tar` and `userland/images/wasmos-base.tar.gz`).
+- **`tests/{hello.c,smoke.c}`** — Minimal C conformance fixtures exercising non-forking startup (`hello.c`) and TLS, `.init_array` constructors, `setjmp`/`longjmp`, and single-`Store` `fork()` (`smoke.c`).
