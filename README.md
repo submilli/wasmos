@@ -11,8 +11,9 @@
     ├─ Forked LLVM / Clang / wasm-ld (native wasm64-submilli-linux-musl triple + fork pass)
     └─ Linux arm64/asm-generic UAPI headers + musl (arch/wasm64) + compiler-rt
 
-  Userland (userland/)
-    └─ Static Linux rootfs & linux/wasm64 OCI images (GNU Bash 5.3, curl + OpenSSL 3.4, BusyBox)
+  Userland & Package Registry (userland/ + ghcr.io/wasmos-pkgs/*)
+    ├─ Base OCI rootfs — GNU Bash 5.3, curl 8.12 + OpenSSL 3.4, BusyBox
+    └─ Package registry — https://github.com/wasmos-pkgs/packages (CPython 3.13, SQLite, OpenSSL, zlib, xz, bzip2, ncurses, …)
 
   Hardened Async OS Kernel & CLI (crates/)
     ├─ abi      — Checked GuestAddr, Linux Errno, submilli.target & canonical wali.SYS_* ABI

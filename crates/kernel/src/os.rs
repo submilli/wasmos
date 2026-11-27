@@ -96,7 +96,7 @@ pub enum KernelError {
 impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Wasmtime(e) => write!(f, "wasmtime error: {e}"),
+            Self::Wasmtime(e) => write!(f, "wasmtime error: {e:#}"),
             Self::InvalidBinary(errno) => write!(f, "invalid submilli binary: {errno:?}"),
             Self::MissingExport(name) => write!(f, "missing required guest export `{name}`"),
             Self::OutOfMemory => write!(f, "OS memory budget exhausted"),
@@ -680,6 +680,8 @@ impl WasmOs {
         cfg.wasm_multi_value(true);
         cfg.wasm_reference_types(true);
         cfg.wasm_simd(true);
+        cfg.max_wasm_stack(8 << 20);
+        cfg.async_stack_size(16 << 20);
         cfg.memory_reservation(512 << 20);
         cfg.memory_may_move(false);
 
@@ -1668,7 +1670,15 @@ fn register_wali_syscalls(linker: &mut Linker<StoreState>) -> Result<(), KernelE
 }
 
 fn arg_i32(args: &[Val], idx: usize) -> i32 {
-    args.get(idx).and_then(Val::i32).unwrap_or(0)
+    match args.get(idx) {
+        Some(Val::I32(v)) => *v,
+        Some(Val::I64(v)) => {
+            let low = u64::from_ne_bytes(v.to_ne_bytes()) & 0xffff_ffff;
+            let low_u32 = u32::try_from(low).unwrap_or(0);
+            i32::from_ne_bytes(low_u32.to_ne_bytes())
+        }
+        _ => 0,
+    }
 }
 
 fn arg_u64(args: &[Val], idx: usize) -> u64 {
@@ -1903,13 +1913,14 @@ fn dispatch_by_nr(
             arg_i32(args, 1),
             arg_i32(args, 2),
         )),
-        // ioctl(fd, req, arg)
+        // ioctl(fd, req, arg) / flock(fd, op)
         29 => Ok(sys_ioctl(
             caller,
             arg_i32(args, 0),
             arg_u64(args, 1),
             arg_u64(args, 2),
         )),
+        32 => Ok(Ok(0)),
         // mkdirat(dirfd, path, mode)
         34 => Ok(sys_mkdirat(
             caller,
@@ -2069,7 +2080,8 @@ fn dispatch_by_nr(
         // nanosleep / setitimer / clock_gettime / clock_getres / clock_nanosleep
         101 => sys_nanosleep(caller, arg_u64(args, 0)),
         103 => Ok(sys_setitimer(caller, arg_u64(args, 2))),
-        113 | 114 => Ok(sys_clock_gettime(caller, arg_i32(args, 0), arg_u64(args, 1))),
+        113 => Ok(sys_clock_gettime(caller, arg_i32(args, 0), arg_u64(args, 1))),
+        114 => Ok(sys_clock_getres(caller, arg_u64(args, 1))),
         115 => sys_nanosleep(caller, arg_u64(args, 2)),
         // sched_yield
         124 => {
@@ -4096,6 +4108,19 @@ fn sys_clock_gettime(caller: &mut Caller<'_, StoreState>, clk_id: i32, tp_ptr: u
         s.copy_from_slice(&nsecs.to_le_bytes());
     }
     guest_write(caller, mem, tp_ptr, &ts)?;
+    Ok(0)
+}
+
+fn sys_clock_getres(caller: &mut Caller<'_, StoreState>, res_ptr: u64) -> Result<i64, Errno> {
+    if res_ptr == 0 {
+        return Ok(0);
+    }
+    let mem = caller.data().active_proc()?.memory;
+    let mut ts = [0_u8; 16];
+    if let Some(s) = ts.get_mut(8..16) {
+        s.copy_from_slice(&1_i64.to_le_bytes());
+    }
+    guest_write(caller, mem, res_ptr, &ts)?;
     Ok(0)
 }
 
