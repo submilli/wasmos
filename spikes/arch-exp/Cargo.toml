@@ -1,0 +1,14 @@
+[package]
+name = "arch-exp"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Throwaway experiments backing docs/arch.md (Appendix A). Standalone: not a member of the
+# wasmos workspace, and allowed `unsafe` (it pokes host page protections on purpose).
+[workspace]
+
+[dependencies]
+wasmtime = { path = "../../vendor/wasmtime-49.0.6", default-features = false, features = ["cranelift", "runtime", "std", "async", "gc", "gc-drc", "parallel-compilation", "threads", "wat"] }
+libc = "0.2"
+futures = { version = "0.3", default-features = false, features = ["executor", "std"] }

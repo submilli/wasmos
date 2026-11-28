@@ -1,0 +1,903 @@
+# WasmOS architecture plan
+
+This is the work that takes the code from its current state to [`arch.md`](arch.md). Section references such as "arch §6.2" point there.
+
+## How to read this
+
+- **Milestones** follow the agreed priority: ABI first, then one Store per process, vCPUs, fork, dynamic code, threads, shared memory, the OS, the daemon.
+- **Issues** have stable ids (`M3-04`). Each lists the repository, a size, what it depends on, what to do, and how to tell it is done.
+- **Repositories:** `K` is this repository (kernel), `T` is `wasmos-pkgs/toolchain`, `P` is `wasmos-pkgs/packages`.
+- **Sizes** are relative: `XS` a trivial change; `S` one pull request; `M` a few pull requests; `L` a subsystem; `XL` must be split into the listed parts before starting.
+- **Status** of every issue is in the [status board](#status-board), and nowhere else. To pick the next task, take the first `ready` row there.
+
+## Order of work
+
+| Milestone | Outcome | Depends on |
+|---|---|---|
+| **X** Fix now | Five confirmed defects closed, each with a regression test | nothing |
+| **M0** ABI v2 and the pipeline | Every published binary is ABI v2, built by one pipeline that also runs guest tests under the kernel. The current kernel supports v2 minimally. | nothing |
+| **M1** One Store per process | Process exit and exec return all host memory. A process fault no longer ends the OS. | M0-16, M0-18 |
+| **M2** vCPUs | An OS runs N processes in parallel under one kernel lock. | M1 |
+| **M3** Memory model and fork | Kernel-owned, page-protected address spaces; exact memory accounting and limit policy; fork hardened. | M1 |
+| **M4** Dynamic code | RV64GC code in `PROT_EXEC` memory runs, including under fork. | M3, M0-12 |
+| **M5** Threads and signals | Complete, conformance-tested pthreads, futex, timers and signals. | M2, M0-11 |
+| **M6** Shared memory | `MAP_SHARED`, POSIX shm and process-shared primitives across vCPUs. | M3, M2 |
+| **M7** The OS | A public OS object with capabilities, limits and outcomes. | M2 |
+| **M8** Daemon and multi-OS | Many OSes in one daemon with a control API. | M7 |
+
+M0 is mostly toolchain and pipeline work in `T` and `P`. It can run in parallel with M1, which is kernel refactoring in `K`. M3 and M2 are independent of each other after M1. M4 and M6 both build on M3.
+
+## Status board
+
+Last updated: 2026-11-28. This is the only place status is recorded.
+
+| Status | Meaning |
+|---|---|
+| `ready` | every dependency is done; it can be started |
+| `waiting` | a dependency is not done |
+| `doing` | in progress; add who or which branch |
+| `done` | its "done when" holds in CI |
+| `dropped` | no longer planned; the issue says why |
+
+- **Pick the next task:** take the first `ready` row from the top. The board is in priority order.
+- **When an issue is finished:** set it to `done`, then set to `ready` every `waiting` issue whose dependencies are now all `done`.
+
+**X — Fix now**
+
+| Id | Issue | Size | Depends on | Status |
+|---|---|---|---|---|
+| X-01 | Real entropy | S | none | `ready` |
+| X-02 | Contain host mounts | M | none | `ready` |
+| X-03 | No allocation before the budget check | S | none | `ready` |
+| X-04 | Scope registry credentials | S | none | `ready` |
+| X-05 | Pipes release what is read | S | none | `ready` |
+
+**M0 — ABI v2 and the rebuild pipeline**
+
+| Id | Issue | Size | Depends on | Status |
+|---|---|---|---|---|
+| M0-01 | ABI v2 specification | S | none | `ready` |
+| M0-02 | The `abi` crate is the source of truth | M | M0-01 | `waiting` |
+| M0-03 | Toolchain consumes the ABI from this repository | M | M0-02 | `waiting` |
+| M0-04 | One toolchain | M | none | `ready` |
+| M0-05 | Compiler features and link checks | S | none | `ready` |
+| M0-06 | Real atomics in libc | S | M0-05 | `waiting` |
+| M0-07 | postlink foundations | M | M0-03 | `waiting` |
+| M0-08 | Rust target | S | M0-05 | `waiting` |
+| M0-09 | Signals v2 in libc | M | M0-02 | `waiting` |
+| M0-10 | Signal polls in postlink | M | M0-07, M0-09 | `waiting` |
+| M0-11 | Signals v2 in the kernel | M | M0-02 | `waiting` |
+| M0-12 | Dynamic-call gate in postlink | M | M0-07 | `waiting` |
+| M0-13 | Minimal v2 support in the current kernel | S | M0-02 | `waiting` |
+| M0-14 | `SYS_spawn` | M | M0-02 | `waiting` |
+| M0-15 | Versioned, reproducible package pipeline | M | M0-04 | `waiting` |
+| M0-16 | Kernel CI and the conformance runner | M | none | `ready` |
+| M0-17 | Conformance content, first set | L | M0-16 | `waiting` |
+| M0-18 | Wasmtime as a fork, and the bounded host stack | M | none | `ready` |
+| M0-19 | Switch to v2 | S | M0-03 to M0-15 | `waiting` |
+
+**M1 — One Store per process**
+
+| Id | Issue | Size | Depends on | Status |
+|---|---|---|---|---|
+| M1-01 | Separate kernel state from engine handles | L | M0-16 | `waiting` |
+| M1-02 | The syscall seam | M | M1-01 | `waiting` |
+| M1-03 | Move every handler behind the seam | XL | M1-02 | `waiting` |
+| M1-04 | Split the crates | M | M1-03 | `waiting` |
+| M1-05 | The fault boundary | M | M1-01 | `waiting` |
+| M1-06 | The OS object holds the kernel | M | M1-04 | `waiting` |
+| M1-07 | Shared Linker and explicit imports | S | M1-04 | `waiting` |
+| M1-08 | Process VMs | L | M1-06, M1-07 | `waiting` |
+| M1-09 | Fork into a new Store | M | M1-08 | `waiting` |
+| M1-10 | Exec builds before it destroys | M | M1-08 | `waiting` |
+| M1-11 | Remove what one Store needed | S | M1-08 | `waiting` |
+| M1-12 | Leak gate | S | M1-09, M1-10 | `waiting` |
+
+**M2 — vCPUs**
+
+| Id | Issue | Size | Depends on | Status |
+|---|---|---|---|---|
+| M2-01 | Thread states and wait queues | L | M1-06 | `waiting` |
+| M2-02 | Run queue and VM hand-off | M | M1-08, M2-01 | `waiting` |
+| M2-03 | N vCPU loops | M | M2-02 | `waiting` |
+| M2-04 | Timers and host events | M | M2-01 | `waiting` |
+| M2-05 | Per-socket wakeups | M | M2-01 | `waiting` |
+| M2-06 | Host epoch ticker and slices | S | M2-03 | `waiting` |
+| M2-07 | Blocking host operations off the lock | M | M2-03 | `waiting` |
+| M2-08 | CPU count the guest sees | S | M2-03 | `waiting` |
+| M2-09 | Idle and deadlock | S | M2-04 | `waiting` |
+| M2-10 | Concurrency tests | L | M2-03 | `waiting` |
+| M2-11 | Scheduler metrics | S | M2-03 | `waiting` |
+
+**M3 — Memory model and fork**
+
+| Id | Issue | Size | Depends on | Status |
+|---|---|---|---|---|
+| M3-01 | Address spaces as VMAs | L | M1-03 | `waiting` |
+| M3-02 | `hostmem`: kernel-owned address spaces | L | M1-08 | `waiting` |
+| M3-03 | Fault-safe bulk memory operations | M | M3-02 | `waiting` |
+| M3-04 | Enforced protection | M | M3-01, M3-03 | `waiting` |
+| M3-05 | Commit accounting and the limit policy | M | M3-04 | `waiting` |
+| M3-06 | Fork by VMA | M | M3-01, M1-09 | `waiting` |
+| M3-07 | Lazy fork frame buffer | S | M3-01 | `waiting` |
+| M3-08 | Fork refusal rules | S | M3-06, M0-12 | `waiting` |
+| M3-09 | Fork and exec conformance | M | M3-06 | `waiting` |
+
+**M4 — Dynamic code (RV64)**
+
+| Id | Issue | Size | Depends on | Status |
+|---|---|---|---|---|
+| M4-01 | `rv64`: base interpreter | L | none | `ready` |
+| M4-02 | Atomics extension | S | M4-01 | `waiting` |
+| M4-03 | Floating point | L | M4-01 | `waiting` |
+| M4-04 | Compressed instructions | M | M4-01 | `waiting` |
+| M4-05 | Conformance harness | M | M4-01 | `waiting` |
+| M4-06 | Executable mappings and identification | S | M3-04 | `waiting` |
+| M4-07 | Dynamic-call binding | M | M4-01, M4-06, M0-12 | `waiting` |
+| M4-08 | Calls out and `ecall` | M | M4-07 | `waiting` |
+| M4-09 | Preemption and signals in the interpreter | S | M4-08, M0-11 | `waiting` |
+| M4-10 | Fork under interpreter frames | M | M4-08, M3-06 | `waiting` |
+| M4-11 | Exceptions across interpreter frames | S | M4-08 | `waiting` |
+| M4-12 | Decode cache | M | M4-07 | `waiting` |
+| M4-13 | Differential testing and fuzzing | M | M4-05 | `waiting` |
+| M4-14 | First consumer: libffi | L | M4-10 | `waiting` |
+| M4-15 | Second consumer and benchmarks | M | M4-14 | `waiting` |
+| M4-16 | Translating tier: design note | S | M4-15 | `waiting` |
+| M4-17 | JavaScript runtime strategy | S | M4-08 | `waiting` |
+
+**M5 — Threads and signals**
+
+| Id | Issue | Size | Depends on | Status |
+|---|---|---|---|---|
+| M5-01 | Thread context in the VM | M | M1-08 | `waiting` |
+| M5-02 | Futex table | M | M2-01 | `waiting` |
+| M5-03 | Signals, complete | L | M0-11, M2-01 | `waiting` |
+| M5-04 | Timers | M | M2-04 | `waiting` |
+| M5-05 | Thread exit paths | S | M2-03 | `waiting` |
+| M5-06 | CPU time | S | M2-11 | `waiting` |
+| M5-07 | Thread limits | S | M3-05 | `waiting` |
+| M5-08 | Thread conformance | M | M5-02, M5-03 | `waiting` |
+| M5-09 | Poll overhead | S | M0-10 | `waiting` |
+
+**M6 — Shared memory**
+
+| Id | Issue | Size | Depends on | Status |
+|---|---|---|---|---|
+| M6-01 | `hostmem`: shared objects and aliasing | M | M3-02 | `waiting` |
+| M6-02 | Race-tolerant guest memory access | M | M3-02 | `waiting` |
+| M6-03 | Shared anonymous mappings | M | M6-01, M3-06 | `waiting` |
+| M6-04 | Inodes in the VFS | XL | M1-03 | `waiting` |
+| M6-05 | Mappable file content | M | M6-04, M6-01 | `waiting` |
+| M6-06 | POSIX shm and memfd | M | M6-05 | `waiting` |
+| M6-07 | Shared futex keys | S | M6-03, M5-02 | `waiting` |
+| M6-08 | Shared-memory conformance | M | M6-06, M6-07 | `waiting` |
+| M6-09 | Shared mappings of host files | M | M6-05, M7-04 | `waiting` |
+| M6-10 | System V shared memory | M | M6-03 | `waiting` |
+
+**M7 — The OS**
+
+| Id | Issue | Size | Depends on | Status |
+|---|---|---|---|---|
+| M7-01 | OS API | M | M2-03 | `waiting` |
+| M7-02 | Outcomes | S | M7-01 | `waiting` |
+| M7-03 | Clock and entropy providers | S | M7-01 | `waiting` |
+| M7-04 | `HostFs` on capability handles | L | M6-04 | `waiting` |
+| M7-05 | `HostNet` and policy | L | M2-05 | `waiting` |
+| M7-06 | Console | M | M7-01 | `waiting` |
+| M7-07 | Limits and budget audit | L | M3-05 | `waiting` |
+| M7-08 | Init and shutdown | S | M7-01 | `waiting` |
+| M7-09 | System information | S | M3-05, M2-08 | `waiting` |
+| M7-10 | Authority lint | S | M7-04, M7-05 | `waiting` |
+
+**M8 — Daemon and multi-OS**
+
+| Id | Issue | Size | Depends on | Status |
+|---|---|---|---|---|
+| M8-01 | The Host object | M | M7-01 | `waiting` |
+| M8-02 | Multi-OS tests | M | M8-01 | `waiting` |
+| M8-03 | Failure containment | M | M8-01 | `waiting` |
+| M8-04 | Admission and host limits | M | M8-01 | `waiting` |
+| M8-05 | The `oci` crate | L | M1-04 | `waiting` |
+| M8-06 | `wasmosd` | L | M8-01 | `waiting` |
+| M8-07 | CLI as a client | M | M8-06 | `waiting` |
+| M8-08 | Observability | S | M8-06 | `waiting` |
+| M8-09 | Daemon shutdown | S | M8-06 | `waiting` |
+| M8-10 | Security document | S | M8-03 | `waiting` |
+| M8-11 | Compilation cache in the daemon | S | M8-01 | `waiting` |
+
+## Rules for every change
+
+1. A defect gets a failing test before its fix.
+2. Moving code and changing behaviour never share a pull request.
+3. The conformance suite is green on every merge once M0-16 exists.
+4. A change is checked against the invariants in arch §2. A change that weakens one updates `arch.md` in the same pull request.
+5. An issue is done when its "done when" holds in CI, not on a developer machine.
+
+---
+
+## X — Fix now
+
+Confirmed defects that do not depend on the architecture. Do them first.
+
+### X-01 · Real entropy `S`
+Repo: K
+- **Do:** Replace the fixed-seed xorshift behind `getrandom`, `/dev/urandom`, `/dev/random` and `AT_RANDOM` with the host CSPRNG, behind a small provider type so tests can inject a deterministic source.
+- **Done when:** two boots return different bytes; a test pins the deterministic provider.
+
+### X-02 · Contain host mounts `M`
+Repo: K
+- **Do:** Resolve every path under a bind mount without following host symlinks out of the mount root. Refuse removing the mount root. This is the interim fix; M7-04 replaces the mechanism.
+- **Done when:** a host symlink inside a mount that points outside it cannot be read or written from the guest; test included.
+
+### X-03 · No allocation before the budget check `S`
+Repo: K
+- **Do:** In tmpfs `truncate`, sparse `write`/`pwrite` and the bind-mount write path, reserve budget before allocating, and reject sizes above the limit outright.
+- **Done when:** `truncate -s 3G` in a 256 MiB OS fails with flat host memory; test included.
+
+### X-04 · Scope registry credentials `S`
+Repo: K
+- **Do:** Send stored credentials only to the registry they are stored for. Require HTTPS for token realms. Fix the `127.0.0.1` prefix match.
+- **Done when:** a test registry on another host that answers with a Basic challenge receives no credentials.
+
+### X-05 · Pipes release what is read `S`
+Repo: K
+- **Do:** Replace the append-only pipe buffer with a bounded ring buffer (64 KiB default). Writers block when it is full. Remove pipes when both ends are closed.
+- **Done when:** 300 MB through one pipe in a 128 MiB OS completes; budget use stays bounded.
+
+---
+
+## M0 — ABI v2 and the rebuild pipeline
+
+Goal: design the ABI once, rebuild everything once, and have a pipeline that can do it again on demand. The kernel gets only the minimum support needed to run v2 binaries on the current single-Store code.
+
+### M0-01 · ABI v2 specification `S`
+Repo: K · Depends: none
+- **Do:** Rewrite `docs/abi.md` from arch §14 and from the conventions as implemented: `_start()` reading `__stack_pointer`, the thread boot block, kernel block v2, target header v2 and flags, the signal frame and delivery protocol, the dynamic-call convention and constants, the `SYS_spawn` argument format, and the syscall list.
+- **Done when:** the toolchain issues below can be implemented from it without reading kernel code.
+
+### M0-02 · The `abi` crate is the source of truth `M`
+Repo: K · Depends: M0-01
+- **Do:**
+  - Move the syscall generator into this repository and vendor the syscall number table it reads.
+  - Add the synthetic imports `SYS_sigdeliver` and `SYS_spawn`, and syscalls 258 and 259.
+  - Remove the path that turns a non-constant `syscall(SYS_clone, …)` into `fork`.
+  - Define kernel block v2, header v2 with its four flags, and the missing errno values.
+  - Move the Linux constants that live in `os.rs` and other kernel modules into the crate.
+  - Emit both the Rust table and `bits/wali_syscalls.h`.
+- **Done when:** CI regenerates the outputs and fails on any difference from what is checked in.
+
+### M0-03 · Toolchain consumes the ABI from this repository `M`
+Repo: T, P · Depends: M0-02
+- **Do:** Make `postlink` depend on the `abi` crate by revision. Generate the musl header during the musl build. Delete the vendored `abi` copies and the committed header. Make the linker write header major 2 and the new flags.
+- **Done when:** no ABI definition exists outside this repository.
+
+### M0-04 · One toolchain `M`
+Repo: T, P · Depends: none
+- **Do:** Delete the toolchain copy inside `P`. Make the packages pipeline consume toolchain artifacts from `T` by digest. Keep one Rust target definition.
+- **Done when:** a toolchain change is made in exactly one place.
+
+### M0-05 · Compiler features and link checks `S`
+Repo: T · Depends: none
+- **Do:** Set the target's features explicitly for the generic CPU: atomics, bulk memory, tail calls, SIMD, extended constants, exceptions. Today's feature list is never applied by the driver. Make the linker reject objects whose atomics were stripped.
+- **Done when:** a C file using `_Atomic` and a tail call compiles to the corresponding Wasm instructions; a v1 object fails to link.
+
+### M0-06 · Real atomics in libc `S`
+Repo: T · Depends: M0-05
+- **Do:** Replace the load/compare/store `a_cas` family in `atomic_arch.h` with compiler atomic builtins. Add 16-byte atomic support routines to the runtime library.
+- **Done when:** libc's lock primitives disassemble to Wasm atomic instructions.
+
+### M0-07 · postlink foundations `M`
+Repo: T · Depends: M0-03
+- **Do:**
+  - Type the atomic (`0xFE`-prefixed) instructions, so instrumented functions may contain them.
+  - Reject `memory.grow`, `memory.atomic.wait` and `memory.atomic.notify`.
+  - Preserve the name section and debug information when a module is rewritten.
+  - Add the ability to append imports and types, with function indices remapped everywhere.
+  - Add a test suite: unit tests, round-trip tests, and protocol tests that run fork-instrumented fixtures under the kernel.
+- **Done when:** the tests run in `T`'s CI; a rewritten module keeps its function names.
+
+### M0-08 · Rust target `S`
+Repo: T, P · Depends: M0-05
+- **Do:** Enable atomics and native thread-locals in the Rust target. Update the patched `libc` crate for the new signal structures of M0-09.
+- **Done when:** a Rust program using `std::thread`, `AtomicU64` and `thread_local!` passes under the kernel.
+
+### M0-09 · Signals v2 in libc `M`
+Repo: T · Depends: M0-02
+- **Do:**
+  - Add a wasm64 `bits/signal.h` with a compact machine context and matching stack-size constants.
+  - Implement `__submilli_signal_poll`: the `SYS_sigdeliver` loop, the alternate-stack switch, the one- and three-argument handler calls, and `rt_sigreturn`.
+  - Add the syscall epilogue: check `signal_pending`, deliver, and re-issue the syscall on the restart code.
+  - Save and restore the handler depth in `sigsetjmp`/`siglongjmp`.
+  - Export the entry point in static, PIE and shared-library links.
+- **Done when:** the M0-17 signal tests pass with the kernel from M0-11.
+
+### M0-10 · Signal polls in postlink `M`
+Repo: T · Depends: M0-07, M0-09
+- **Do:** Insert a poll of `signal_pending` at every loop header, in static and position-independent form. Set the `SIGNAL_POLLS` flag. Add an opt-out switch.
+- **Done when:** a handler interrupts `for(;;){}`; an opted-out binary is byte-identical in its loops.
+
+### M0-11 · Signals v2 in the kernel `M`
+Repo: K · Depends: M0-02
+- **Do:**
+  - Publish `signal_pending` in the thread's kernel block at syscall exit and at the end of a slice.
+  - Implement `SYS_sigdeliver` (dequeue, mask and flag handling, `siginfo` and `ucontext` in the guest frame) and `rt_sigreturn`.
+  - Return the restart code for restartable interrupted syscalls.
+  - Implement `sigaltstack`.
+  - Remove every place the kernel calls a guest handler from host code. Keep default actions in the kernel.
+- **Done when:** no host-to-Wasm call exists for signals; the M0-17 signal tests pass.
+
+### M0-12 · Dynamic-call gate in postlink `M`
+Repo: T · Depends: M0-07
+- **Do:**
+  - Rewrite `call_indirect` on table 0 into per-signature gates and `submilli.dyncall_<sig>` imports (arch §8.2). Set `DYNCALL_GATED`.
+  - Add `--dyncall-may-fork`, forwarded by the compiler driver, which treats gates as fork sites and sets `DYNCALL_MAY_FORK`.
+  - Classify every module at link time (arch §8.7): set `FORK_FROM_TABLE` when a fork-reaching function is in the function table, and print the class.
+  - Add a report mode that prints what `--dyncall-may-fork` would cost in instrumented functions and code size, without changing the output.
+- **Done when:** a gated binary runs unchanged; the measured cost per indirect call is recorded; the class and the report are printed for busybox, bash and Python.
+
+### M0-13 · Minimal v2 support in the current kernel `S`
+Repo: K · Depends: M0-02
+- **Do:**
+  - Enable Wasmtime's `threads` feature so atomic instructions validate.
+  - Accept header major 2 and its flags only.
+  - Resolve `submilli.dyncall_*` imports to a stub that terminates the process with `SIGILL`.
+  - Add syscall 259 as a no-op and 258 as `ENOSYS`.
+  - Make guest `memory.grow` fail. Cap the function table below `DYN_BASE`.
+  - Refuse `fork` inside a signal handler.
+- **Done when:** v2 busybox, bash and Python boot on the current kernel.
+
+### M0-14 · `SYS_spawn` `M`
+Repo: K, T · Depends: M0-02
+- **Do:** Implement the syscall in the kernel: resolve the executable, apply file actions and attributes, create the process, and report exec errors synchronously. Implement `posix_spawn` and `posix_spawnp` on it in libc. Remove `system` and `popen` from postlink's fork seed list.
+- **Done when:** `system("true")` creates a process with no unwind; a binary that only spawns has no fork instrumentation.
+
+### M0-15 · Versioned, reproducible package pipeline `M`
+Repo: P · Depends: M0-04
+- **Do:** Put the ABI major version in package tags, the package index and image labels. Make a toolchain or ABI change rebuild every package in dependency order. Consume toolchain and packages by digest; stop consuming `latest`.
+- **Done when:** one dispatch rebuilds the world; a v1 package cannot be installed into a v2 image.
+
+### M0-16 · Kernel CI and the conformance runner `M`
+Repo: K · Depends: none
+- **Do:** Add CI: build, lints, unit tests. Add a runner that boots a pinned test image, runs guest test programs, and compares results with expectations. The test fixtures are binaries committed to this repository; record which toolchain built them and rebuild them through the pipeline, so they follow the ABI. Publish the CLI binary so `T` and `P` can run guest tests.
+- **Done when:** `cargo test` passes on a clean checkout in CI; CI runs at least one guest test under the kernel; every fixture names the toolchain digest that built it.
+
+### M0-17 · Conformance content, first set `L`
+Repo: K, P · Depends: M0-16
+- **Do:** Package and run musl `libc-test` and the busybox test suite, plus focused programs for fork/exec, spawn, signals, atomics and threads. Produce expected results by running the same sources on aarch64 Linux with musl, whose layouts the ABI mirrors.
+- **Done when:** the suite runs in CI with a tracked list of known failures.
+
+### M0-18 · Wasmtime as a fork, and the bounded host stack `M`
+Repo: K · Depends: none
+- **Do:** Replace the patch against one crate's tarball with a branch of the Wasmtime repository. Make nested Wasm entry on a fiber inherit the stack limit, and add a nesting depth cap (arch §3.6). Add the E9 recursion test. Name the on-disk compilation cache after the fork revision, so compiled code never outlives a fork change (arch §15).
+- **Done when:** unbounded Wasm → host → Wasm recursion ends in `SIGSEGV` for the process; CI builds from the fork; changing the fork revision invalidates the cache.
+
+### M0-19 · Switch to v2 `S`
+Repo: K, T, P · Depends: M0-03 to M0-15
+- **Do:** Rebuild every package on v2. Republish base images. Update fixtures. The kernel now rejects v1.
+- **Done when:** no v1 artifact is referenced anywhere.
+
+---
+
+## M1 — One Store per process
+
+Goal: arch §3. The work is mostly separating kernel state from Wasmtime handles; the Store split itself is then small.
+
+### M1-01 · Separate kernel state from engine handles `L`
+Repo: K · Depends: M0-16
+- **Do:** Inside the current single Store, split `StoreState`, `ProcessEntry` and `ThreadEntry` into engine-free kernel structures and VM-side structures that hold the Wasmtime handles. No behaviour change.
+- **Done when:** no kernel structure has a field of a Wasmtime type.
+
+### M1-02 · The syscall seam `M`
+Repo: K · Depends: M1-01
+- **Do:** Introduce `SyscallCtx`, `GuestMem` with typed and bounded accessors, and the `Done` / `Block` / `Control` outcome (arch §5.2, §5.3). Port one syscall area end to end as the pattern, and add the unit-test harness that runs a handler against a byte-vector memory.
+- **Done when:** the ported area has handler-level unit tests with no guest binary.
+
+### M1-03 · Move every handler behind the seam `XL`
+Repo: K · Depends: M1-02
+- **Do:** One pull request per area, each moving code first and porting second: filesystem; descriptors and I/O; poll and epoll; time; futex; signals; process and wait; network; memory; miscellaneous. Replace the numeric dispatch `match` with a table built from the `abi` crate. Replace hand-written struct encoders with the `abi` layouts.
+- **Done when:** no handler takes a Wasmtime type; every area has unit tests.
+
+### M1-04 · Split the crates `M`
+Repo: K · Depends: M1-03
+- **Do:** Create `wasmos-vm`. `wasmos-kernel` drops its Wasmtime dependency. Move image handling toward `oci` (finished in M8-05).
+- **Done when:** `wasmos-kernel` builds without Wasmtime in its dependency tree.
+
+### M1-05 · The fault boundary `M`
+Repo: K · Depends: M1-01
+- **Do:** Split errors into guest faults and kernel bugs. Map traps to signals for the faulting process (arch §3.5). Remove every path where a guest-caused error propagates out of the scheduler.
+- **Done when:** a child that overflows its stack is reported to its parent as killed by `SIGSEGV`, and the OS continues.
+
+### M1-06 · The OS object holds the kernel `M`
+Repo: K · Depends: M1-04
+- **Do:** Move kernel state into an `Os` object behind the kernel lock. Store data shrinks to the OS handle, pid, current tid and limiter. Handlers run under the lock; the lock is released before any suspension.
+- **Done when:** nothing but the VM layer reads Store data.
+
+### M1-07 · Shared Linker and explicit imports `S`
+Repo: K · Depends: M1-04
+- **Do:** Build one immutable Linker per engine. Resolve imports into an explicit list per instantiation. Move the module cache to the Host level with a byte budget.
+- **Done when:** no code mutates a Linker after start-up.
+
+### M1-08 · Process VMs `L`
+Repo: K · Depends: M1-06, M1-07
+- **Do:** Introduce the process VM: one Store per process. Spawn and exec create one; exit drops it. The scheduler loop iterates over process VMs, still on one vCPU.
+- **Done when:** each live process has its own Store; a finished process leaves none behind.
+
+### M1-09 · Fork into a new Store `M`
+Repo: K · Depends: M1-08
+- **Do:** Build the child's VM from the parent's memory. The parent re-enters its existing instance. Port the dynamic-linking fork path.
+- **Done when:** fork creates one new Store and no instance in the parent.
+
+### M1-10 · Exec builds before it destroys `M`
+Repo: K · Depends: M1-08
+- **Do:** Construct the new VM fully, then swap. Return errno on any failure. Preserve the signal mask. Raise `ARG_MAX` to 2 MiB and the per-argument limit to 128 KiB.
+- **Done when:** exec of a bad binary or an oversized argument list returns an error to the caller.
+
+### M1-11 · Remove what one Store needed `S`
+Repo: K · Depends: M1-08
+- **Do:** Delete the memory slot pool and the reset-and-decommit change in the fork. Use a synchronous limiter and delete the grow-on-fiber changes. Set per-Store limits explicitly. Pool thread instances.
+- **Done when:** the Wasmtime fork matches the "kept" rows of arch §15.
+
+### M1-12 · Leak gate `S`
+Repo: K · Depends: M1-09, M1-10
+- **Do:** Add a CI test that runs 100,000 fork-and-exec cycles in one OS and measures host memory.
+- **Done when:** the test passes with host memory flat after warm-up.
+
+---
+
+## M2 — vCPUs
+
+Goal: arch §4.
+
+### M2-01 · Thread states and wait queues `L`
+Repo: K · Depends: M1-06
+- **Do:** Give threads explicit states. Replace the predicate scans over all threads with per-object wait queues. Implement the wake protocol of arch §4.3, including the "woken while running" flag.
+- **Done when:** no wake path iterates over all threads; unit tests cover each ordering of wait and wake.
+
+### M2-02 · Run queue and VM hand-off `M`
+Repo: K · Depends: M1-08, M2-01
+- **Do:** Implement the three VM states (parked, queued, running) and the OS run queue.
+- **Done when:** the single scheduler loop is expressed as one vCPU loop over the run queue.
+
+### M2-03 · N vCPU loops `M`
+Repo: K · Depends: M2-02
+- **Do:** Spawn one loop per vCPU on the worker pool. Audit `Send` for everything a VM carries. Deny holding a lock across an await by lint.
+- **Done when:** two CPU-bound processes in a 2-vCPU OS finish in about the time of one.
+
+### M2-04 · Timers and host events `M`
+Repo: K · Depends: M2-01
+- **Do:** Add the per-OS timer heap and its task. Route console, socket and embedder events through the kernel lock to the wait queues.
+- **Done when:** no sleep or timeout is found by scanning threads.
+
+### M2-05 · Per-socket wakeups `M`
+Repo: K · Depends: M2-01
+- **Do:** Wake only the waiters of the socket that became ready. Fix the busy loop when polling a connected host socket. Own host socket tasks and stop them on close and on OS drop.
+- **Done when:** an idle `poll` on a connected socket uses no CPU; no global network wake remains.
+
+### M2-06 · Host epoch ticker and slices `S`
+Repo: K · Depends: M2-03
+- **Do:** One ticker per Host. Slice length is configurable. Provide the yield hook that long-running host code uses.
+- **Done when:** a tight loop cannot hold a vCPU beyond one slice.
+
+### M2-07 · Blocking host operations off the lock `M`
+Repo: K · Depends: M2-03
+- **Do:** Perform host file I/O outside the kernel lock: resolve under the lock, run on the blocking pool, commit under the lock.
+- **Done when:** a slow host read in one process does not delay syscalls in another.
+
+### M2-08 · CPU count the guest sees `S`
+Repo: K · Depends: M2-03
+- **Do:** Report the vCPU count in affinity, `/proc/cpuinfo`, `/proc/stat` and `cpu.max`. Add `--cpus` to the CLI.
+- **Done when:** `nproc` prints the configured count.
+
+### M2-09 · Idle and deadlock `S`
+Repo: K · Depends: M2-04
+- **Do:** Park idle vCPUs. Detect that no thread can ever run again and end the OS as `Deadlocked`.
+- **Done when:** the stopped-child case from the review ends with a non-zero, distinct outcome.
+
+### M2-10 · Concurrency tests `L`
+Repo: K · Depends: M2-03
+- **Do:** Stress tests under several vCPUs: parallel pipelines, races among kill, exit and wait, many short processes. Model-check the scheduler core. Add a thread-sanitizer CI job.
+- **Done when:** the stress suite runs for a fixed duration in CI with no failure.
+
+### M2-11 · Scheduler metrics `S`
+Repo: K · Depends: M2-03
+- **Do:** Record kernel-lock hold and wait times, run-queue length and context switches per OS.
+- **Done when:** the numbers are available through the OS handle.
+
+---
+
+## M3 — Memory model and fork
+
+Goal: arch §6 and §7.
+
+### M3-01 · Address spaces as VMAs `L`
+Repo: K · Depends: M1-03
+- **Do:** Implement the address-space type in the kernel crate: VMA tree, `brk`, `mmap`, `munmap`, `mprotect`, `mremap`, 64 KiB pages, placement policy with the `mmap` region at or above `DYN_BASE`. Start in flat mode. Property-test it.
+- **Done when:** every memory syscall goes through it; `mprotect` and `madvise` are no longer silent stubs.
+
+### M3-02 · `hostmem`: kernel-owned address spaces `L`
+Repo: K · Depends: M1-08
+- **Do:** Create the crate and its `unsafe` policy. Reserve `TASK_SIZE` per process through Wasmtime's memory-creator hook, with nothing accessible. Provide commit, protect, decommit, and the per-page permission table. Include the fork change that makes host-created memories use the creator.
+- **Done when:** a process memory is a `hostmem` reservation; the crate's tests cover every range check.
+
+### M3-03 · Fault-safe bulk memory operations `M`
+Repo: K · Depends: M3-02
+- **Do:** In the Wasmtime fork, make `memory.copy`, `memory.fill` and `memory.init` consult the memory's permission table and trap, in the host calls and in the inlined small copies. Reject modules with active data segments into an imported memory. Add a test that runs every memory-touching instruction class against protected pages.
+- **Done when:** the test passes on macOS and Linux with traps only, no process death.
+
+### M3-04 · Enforced protection `M`
+Repo: K · Depends: M3-01, M3-03
+- **Do:** Mirror VMAs into host page protection. Unmap the null page. Enforce guard pages and read-only mappings. `GuestMem` checks the permission table before every copy. Protection faults become `SIGSEGV`.
+- **Done when:** a null-pointer write in a guest ends that process with `SIGSEGV`; `munmap` returns host memory.
+
+### M3-05 · Commit accounting and the limit policy `M`
+Repo: K · Depends: M3-04
+- **Do:**
+  - Charge on map and release on unmap (arch §6.3).
+  - Implement `oom_policy`: `KillOs` (the default) and `Fail` (arch §6.4).
+  - Under `KillOs`, a charge over the limit ends the OS with outcome `OomKilled`, recording what crossed the limit and the largest consumers.
+  - Return `ENOMEM` for a request that cannot fit in an empty OS, and `ENOSPC` for stored-data growth, without ending the OS.
+  - Add the `oom` counter. Report the limit in `/proc/meminfo` and the cgroup-style files.
+- **Done when:** tests cover both policies; a memory hog ends the OS as `OomKilled` with the diagnosis attached; a request larger than the limit gets `ENOMEM` and the OS continues; budget use returns to zero after every test.
+
+### M3-06 · Fork by VMA `M`
+Repo: K · Depends: M3-01, M1-09
+- **Do:** Copy private mappings only, after charging the budget. On failure, rewind the parent with the errno.
+- **Done when:** a fork that cannot fit returns `ENOMEM` to the caller and the OS continues.
+
+### M3-07 · Lazy fork frame buffer `S`
+Repo: K · Depends: M3-01
+- **Do:** Allocate a thread's frame buffer at its first fork.
+- **Done when:** creating a thread maps no frame buffer.
+
+### M3-08 · Fork refusal rules `S`
+Repo: K · Depends: M3-06, M0-12
+- **Do:** Refuse fork inside a signal handler and under dynamic-call frames without the flag, and log the module when refusing. At load time, combine the modules' `FORK_FROM_TABLE` flags with the table slots the dynamic linker assigns, so the process's class (arch §8.7) is known before it runs and shown by `inspect`. Test fork from a non-main thread.
+- **Done when:** each case has a test; the class of a loaded process is visible.
+
+### M3-09 · Fork and exec conformance `M`
+Repo: K, T · Depends: M3-06
+- **Do:** Add the relevant `libc-test` cases, a subset of the bash test suite, and tests for `clone` and `vfork` flag combinations and `clone3`.
+- **Done when:** they run in CI.
+
+---
+
+## M4 — Dynamic code (RV64)
+
+Goal: arch §8.
+
+### M4-01 · `rv64`: base interpreter `L`
+Repo: K · Depends: none
+- **Do:** Create the crate: decoder and executor for RV64I and M, the resumable `run` interface, the `Bus` trait, the instruction budget. No `unsafe`.
+- **Done when:** rv64ui and rv64um pass (with M4-05).
+
+### M4-02 · Atomics extension `S`
+Repo: K · Depends: M4-01
+- **Do:** `LR`/`SC` with a reservation and compare-exchange; `AMO*`.
+- **Done when:** rv64ua passes.
+
+### M4-03 · Floating point `L`
+Repo: K · Depends: M4-01
+- **Do:** Audit and vendor the pure-Rust SoftFloat port. Implement F and D with all rounding modes, flags, NaN-boxing and canonical NaNs.
+- **Done when:** rv64uf and rv64ud pass.
+
+### M4-04 · Compressed instructions `M`
+Repo: K · Depends: M4-01
+- **Do:** Decode the C extension, including reserved encodings and hints.
+- **Done when:** rv64uc passes.
+
+### M4-05 · Conformance harness `M`
+Repo: K · Depends: M4-01
+- **Do:** Build `riscv-tests` against a user-mode environment, commit the binaries, and run them in CI through a minimal `Bus`.
+- **Done when:** the gate is required for merges that touch `rv64`.
+
+### M4-06 · Executable mappings and identification `S`
+Repo: K · Depends: M3-04
+- **Do:** Allow `PROT_EXEC` only at or above `DYN_BASE`. Add the execute bit to the permission table. Implement `riscv_flush_icache` and `riscv_hwprobe`, `AT_HWCAP`, and the `isa` line.
+- **Done when:** the values in arch §8.9 are observable from a guest.
+
+### M4-07 · Dynamic-call binding `M`
+Repo: K · Depends: M4-01, M4-06, M0-12
+- **Do:** Bind `submilli.dyncall_<sig>` imports to the interpreter with the bridging convention, the return sentinel, and the nesting cap.
+- **Done when:** a guest test writes RV64 code into an executable mapping and calls it with integer and floating-point arguments.
+
+### M4-08 · Calls out and `ecall` `M`
+Repo: K · Depends: M4-07
+- **Do:** Call Wasm table entries from RV64 code by signature. Route `ecall` through the syscall path.
+- **Done when:** RV64 code calls a libc function and issues a blocking syscall.
+
+### M4-09 · Preemption and signals in the interpreter `S`
+Repo: K · Depends: M4-08, M0-11
+- **Do:** Yield on the instruction budget. Deliver pending signals at yields and after `ecall`.
+- **Done when:** a tight RV64 loop is preempted and interrupted by a signal handler.
+
+### M4-10 · Fork under interpreter frames `M`
+Repo: K · Depends: M4-08, M3-06
+- **Do:** Save and restore the interpreter record in the frame buffer on unwind and rewind. Handle a forking `ecall`. Refuse fork without `DYNCALL_MAY_FORK`.
+- **Done when:** RV64 code that calls a Wasm function that forks returns correctly in parent and child.
+
+### M4-11 · Exceptions across interpreter frames `S`
+Repo: K · Depends: M4-08
+- **Do:** Propagate a Wasm exception through an interpreter frame.
+- **Done when:** `longjmp` from a Wasm callback to a `setjmp` above the RV64 frames works.
+
+### M4-12 · Decode cache `M`
+Repo: K · Depends: M4-07
+- **Do:** Add a self-validating decode cache per executable region, dropped on flush, `mprotect`, `munmap` and `fence.i`.
+- **Done when:** a self-modifying-code test passes; a benchmark records the speed-up.
+
+### M4-13 · Differential testing and fuzzing `M`
+Repo: K · Depends: M4-05
+- **Do:** Compare against the Sail and Spike models on generated programs. Fuzz the decoder and executor.
+- **Done when:** both run in CI.
+
+### M4-14 · First consumer: libffi `L`
+Repo: P · Depends: M4-10
+- **Do:** Port libffi with RV64 closure trampolines and an RV64 `ffi_call`, following the bridge convention. Enable Python `ctypes`.
+- **Done when:** the `ctypes` test subset passes under the kernel.
+
+### M4-15 · Second consumer and benchmarks `M`
+Repo: P · Depends: M4-14
+- **Do:** Port one code generator (`tcc -run` or PCRE2's JIT). Record interpreter throughput and gate overhead.
+- **Done when:** results are published with the port.
+
+### M4-16 · Translating tier: design note `S`
+Repo: K · Depends: M4-15
+- **Do:** Write the design for translating hot blocks to Wasm modules, including Wasmtime compile cost per module. No implementation.
+- **Done when:** the note states whether to build it.
+
+### M4-17 · JavaScript runtime strategy `S`
+Repo: K, P · Depends: M4-08
+- **Do:** Decide how JavaScript runs (arch §8.11). Measure V8's RISC-V simulator build against V8's generated code on the kernel's interpreter, in jitless mode. Compare with an engine that has a portable interpreter. Check whether the packaged libuv can spawn through `posix_spawn`, which would remove `fork` from Node.
+- **Done when:** the choice and the numbers are recorded, and `abi.md` no longer claims jitless V8 runs at native Wasm speed.
+
+---
+
+## M5 — Threads and signals
+
+Goal: arch §9 and §10, complete and tested.
+
+### M5-01 · Thread context in the VM `M`
+Repo: K · Depends: M1-08
+- **Do:** Make the static and dynamic thread context models explicit in the VM layer. Document and test the global swap for dynamic linking.
+- **Done when:** thread switching has unit tests in both link modes.
+
+### M5-02 · Futex table `M`
+Repo: K · Depends: M2-01
+- **Do:** Per-key wait queues; timeouts on the timer heap; requeue; wake-op; robust lists.
+- **Done when:** no futex operation scans all waiters.
+
+### M5-03 · Signals, complete `L`
+Repo: K · Depends: M0-11, M2-01
+- **Do:** Queued `siginfo` and real-time signals; thread-directed signals; `sigtimedwait` and `sigwaitinfo`; the mask-swapping syscalls; the full `SA_*` matrix; `SIGKILL` priority; stop and continue under several vCPUs.
+- **Done when:** the signal sections of `libc-test` pass.
+
+### M5-04 · Timers `M`
+Repo: K · Depends: M2-04
+- **Do:** `setitimer` and `alarm`, POSIX timers, `timerfd`.
+- **Done when:** `alarm(1)` delivers `SIGALRM`.
+
+### M5-05 · Thread exit paths `S`
+Repo: K · Depends: M2-03
+- **Do:** Cancellation, `exit` against `exit_group` races, `set_tid_address`, clear-child-tid wakeups.
+- **Done when:** stress tests of create, join and cancel pass under several vCPUs.
+
+### M5-06 · CPU time `S`
+Repo: K · Depends: M2-11
+- **Do:** Per-thread and per-process CPU clocks, `times`, `getrusage`.
+- **Done when:** the clocks advance only while the thread runs.
+
+### M5-07 · Thread limits `S`
+Repo: K · Depends: M3-05
+- **Do:** Count threads in `pids.max`. Enforce `RLIMIT_NPROC`. Make the fiber stack size a Host setting and charge it.
+- **Done when:** a thread bomb ends in `EAGAIN`.
+
+### M5-08 · Thread conformance `M`
+Repo: K, P · Depends: M5-02, M5-03
+- **Do:** Run the pthread parts of `libc-test`, an atomics stress test, Rust's thread tests and a Python threading subset.
+- **Done when:** they run in CI.
+
+### M5-09 · Poll overhead `S`
+Repo: T · Depends: M0-10
+- **Do:** Benchmark loop polls on real workloads. Decide whether to keep them in postlink or move them into the compiler.
+- **Done when:** the decision and numbers are recorded in `abi.md`.
+
+---
+
+## M6 — Shared memory
+
+Goal: arch §11.
+
+### M6-01 · `hostmem`: shared objects and aliasing `M`
+Repo: K · Depends: M3-02
+- **Do:** Shared objects on Linux and macOS backings. Map and unmap an object inside a reservation. Enforce the never-shrink rule.
+- **Done when:** two process memories alias one object in a crate test.
+
+### M6-02 · Race-tolerant guest memory access `M`
+Repo: K · Depends: M3-02
+- **Do:** Implement `GuestMem` on `hostmem`'s raw copies and atomic word operations. Remove every use of Wasmtime's slice accessors on guest memory.
+- **Done when:** no reference into guest memory is formed anywhere.
+
+### M6-03 · Shared anonymous mappings `M`
+Repo: K · Depends: M6-01, M3-06
+- **Do:** `MAP_SHARED | MAP_ANONYMOUS`, kept shared across fork, charged to the object.
+- **Done when:** parent and child see each other's writes on two vCPUs.
+
+### M6-04 · Inodes in the VFS `XL`
+Repo: K · Depends: M1-03
+- **Do:** In parts: an inode table and directory entries; open files hold inodes; unlink and rename on inodes, removing the hidden unlinked directory; name-based directory cursors; hard links; modification times from the clock.
+- **Done when:** a descriptor survives rename; `rm -r` of a large directory succeeds.
+
+### M6-05 · Mappable file content `M`
+Repo: K · Depends: M6-04, M6-01
+- **Do:** Turn a tmpfs file's content into a shared object on its first shared mapping. `read` and `write` use the same pages.
+- **Done when:** a write through the mapping is visible to `read`, and the reverse.
+
+### M6-06 · POSIX shm and memfd `M`
+Repo: K · Depends: M6-05
+- **Do:** `/dev/shm`, `shm_open` and `shm_unlink`, `memfd_create`, `ftruncate` with logical shrink, `msync`.
+- **Done when:** the POSIX shm tests of `libc-test` pass.
+
+### M6-07 · Shared futex keys `S`
+Repo: K · Depends: M6-03, M5-02
+- **Do:** Key futexes in shared mappings by object and offset.
+- **Done when:** a process-shared mutex works between two processes.
+
+### M6-08 · Shared-memory conformance `M`
+Repo: K, P · Depends: M6-06, M6-07
+- **Do:** Process-shared mutex, condition variable and semaphore tests. Enable `_posixshmem` in the Python package and run `multiprocessing.shared_memory` tests.
+- **Done when:** they run in CI.
+
+### M6-09 · Shared mappings of host files `M`
+Repo: K · Depends: M6-05, M7-04
+- **Do:** Map a host-mounted file directly, with the never-shrink rule applied to the mapping.
+- **Done when:** two processes share a mapping of a host file.
+
+### M6-10 · System V shared memory `M`
+Repo: K · Depends: M6-03
+- **Do:** `shmget`, `shmat`, `shmdt`, `shmctl`. Only if a package needs it.
+- **Done when:** a consumer's tests pass.
+
+---
+
+## M7 — The OS
+
+Goal: arch §12.
+
+### M7-01 · OS API `M`
+Repo: K · Depends: M2-03
+- **Do:** `OsConfig`, `Os`, `OsHandle` and the lifecycle states. Replace the fifteen-argument run function.
+- **Done when:** the CLI and the tests use only this API.
+
+### M7-02 · Outcomes `S`
+Repo: K · Depends: M7-01
+- **Do:** Implement the outcome type and the CLI exit-code mapping.
+- **Done when:** each outcome has a test.
+
+### M7-03 · Clock and entropy providers `S`
+Repo: K · Depends: M7-01
+- **Do:** Make both capabilities of the OS. Remove direct host clock calls from handlers.
+- **Done when:** a test OS runs with a fake clock and fixed entropy.
+
+### M7-04 · `HostFs` on capability handles `L`
+Repo: K · Depends: M6-04
+- **Do:** Implement host mounts on directory capabilities with real file handles, as one filesystem behind the VFS trait.
+- **Done when:** the kernel contains no path-string host access.
+
+### M7-05 · `HostNet` and policy `L`
+Repo: K · Depends: M2-05
+- **Do:** Put host sockets behind a trait with a per-destination policy, default deny. Bound queues and buffers and charge them.
+- **Done when:** a guest cannot reach a destination the policy does not allow, including host-local addresses.
+
+### M7-06 · Console `M`
+Repo: K · Depends: M7-01
+- **Do:** Bounded streams with back-pressure; stdout and stderr separate; window size and host signals as events.
+- **Done when:** a fast writer against a slow reader uses bounded memory.
+
+### M7-07 · Limits and budget audit `L`
+Repo: K · Depends: M3-05
+- **Do:** Enforce pids, descriptors and rlimits. Charge kernel objects. Replace the per-append budget guard with a resizable reservation. Bound every queue a guest or peer can grow.
+- **Done when:** a test per object type shows the charge and its release.
+
+### M7-08 · Init and shutdown `S`
+Repo: K · Depends: M7-01
+- **Do:** Re-parenting and reaping, pid 1 exit ending the OS, the shutdown sequence.
+- **Done when:** shutdown of an OS with a process that ignores `SIGTERM` completes after the grace period.
+
+### M7-09 · System information `S`
+Repo: K · Depends: M3-05, M2-08
+- **Do:** `/proc`, cgroup-style files and `uname` consistent with the configuration.
+- **Done when:** container-aware runtimes read the configured limits.
+
+### M7-10 · Authority lint `S`
+Repo: K · Depends: M7-04, M7-05
+- **Do:** Ban host file, network, process and environment access in the kernel crate by lint.
+- **Done when:** the lint is required in CI.
+
+---
+
+## M8 — Daemon and multi-OS
+
+Goal: arch §13.
+
+### M8-01 · The Host object `M`
+Repo: K · Depends: M7-01
+- **Do:** Engine, epoch ticker, worker pool, module cache with a byte budget, OS registry.
+- **Done when:** two OSes share one compiled copy of busybox.
+
+### M8-02 · Multi-OS tests `M`
+Repo: K · Depends: M8-01
+- **Do:** Many OSes with several vCPUs each in one process: isolation of namespaces and budgets, teardown under load.
+- **Done when:** the tests run in CI.
+
+### M8-03 · Failure containment `M`
+Repo: K · Depends: M8-01
+- **Do:** Catch panics at each OS's task boundary and end that OS as `Faulted`. Audit every path where Wasmtime aborts the process and show it is unreachable or tested.
+- **Done when:** an injected kernel panic in one OS leaves the others running.
+
+### M8-04 · Admission and host limits `M`
+Repo: K · Depends: M8-01
+- **Do:** Refuse OS creation beyond the configured share of host memory. Estimate per-OS overhead. Check host limits at start-up.
+- **Done when:** over-subscription is refused with a clear error.
+
+### M8-05 · The `oci` crate `L`
+Repo: K · Depends: M1-04
+- **Do:** Move image storage and the registry client out of the kernel. Add size caps and streaming unpack, safe concurrent pulls, and timeouts.
+- **Done when:** the kernel has no HTTP, tar or compression dependency.
+
+### M8-06 · `wasmosd` `L`
+Repo: K · Depends: M8-01
+- **Do:** The daemon and its control API (arch §13.5) over a Unix socket.
+- **Done when:** an OS can be created, attached to, signalled and waited on from another process.
+
+### M8-07 · CLI as a client `M`
+Repo: K · Depends: M8-06
+- **Do:** The CLI talks to the daemon and can also run in-process. Remove build-machine paths. Handle host signals and restore the terminal.
+- **Done when:** the installed binary works outside the source tree.
+
+### M8-08 · Observability `S`
+Repo: K · Depends: M8-06
+- **Do:** Per-OS metrics and events: CPU, memory, OOM, scheduler.
+- **Done when:** `stats` and `events` return them.
+
+### M8-09 · Daemon shutdown `S`
+Repo: K · Depends: M8-06
+- **Do:** Stop every OS in order on daemon shutdown.
+- **Done when:** a daemon stop leaves no host resource behind.
+
+### M8-10 · Security document `S`
+Repo: K · Depends: M8-03
+- **Do:** Rewrite `security-and-kernel.md` from arch §2 and §16, including multi-tenant guidance and the `unsafe` policy.
+- **Done when:** it describes the system as built.
+
+### M8-11 · Compilation cache in the daemon `S`
+Repo: K · Depends: M8-01
+- **Do:** The on-disk compilation cache exists today, per CLI store directory. Define it for the daemon: one directory owned by the daemon and writable by nothing else, shared by all OSes, never reachable from a guest mount, with a size limit and eviction.
+- **Done when:** the rules are enforced at daemon start-up and recorded in the security document.
+
+---
+
+## Risks
+
+| # | Risk | Affects | Mitigation |
+|---|---|---|---|
+| 1 | Loop polls cost too much on some workloads | M0-10 | opt-out flag; benchmark in M5-09; fall back to compiler-inserted polls |
+| 2 | The dynamic-call gate slows indirect-call-heavy code | M0-12 | measured in M0-12; gates are small enough to inline later |
+| 3 | Enforced protection behaves differently on Linux | M3-03 | the conformance test in M3-03 runs on both hosts; flat mode remains as a fallback |
+| 4 | The Wasmtime fork makes upgrades slow | all | keep the fork to the table in arch §15; one test per change; upgrade on a schedule |
+| 5 | postlink grows complex with no tests today | M0 | M0-07 adds the test suite before the new passes |
+| 6 | Moving ten thousand lines of handlers regresses behaviour | M1-03 | conformance suite first (M0-17); move and port in separate pull requests |
+| 7 | One kernel lock limits syscall-heavy parallel workloads | M2 | metrics in M2-11 decide where to split the lock |
+| 8 | Many guest mappings exhaust the host mapping limit | M3-04, M8 | start-up check; merge adjacent mappings; document the sysctl |
+| 9 | The SoftFloat port is a single-maintainer dependency | M4-03 | audit and vendor; full `riscv-tests` floating-point coverage |
+| 10 | A world rebuild is slow or flaky | M0-15 | dependency-ordered builds; digests; the rebuild is one dispatch |
+
+## Not planned
+
+| Item | Why |
+|---|---|
+| Parallel threads within a process | arch Appendix B |
+| Copy-on-write fork | possible later because the kernel owns the mappings; not needed for correctness |
+| A translating tier for RV64 | design note only (M4-16) |
+| Memory overcommit | decided by experience after M3 |
+| A process-level OOM killer | the default is to end the whole OS; killing one process only makes sense once an OS runs something that supervises its children |
+| Unloading libraries on `dlclose` | Wasmtime cannot free instances from a live Store |

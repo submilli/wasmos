@@ -1,0 +1,941 @@
+# WasmOS architecture
+
+Status: target architecture, written 2026-11-28. It is not implemented yet; [`arch-plan.md`](arch-plan.md) lists the work that gets there. Where this document disagrees with `abi.md` or `security-and-kernel.md`, this document wins until those are rewritten (plan items M0-01 and M8-10).
+
+Claims marked **[E*n*]** were checked by experiment and are listed in [Appendix A](#appendix-a-evidence). Claims about Wasmtime internals were checked against the vendored 49.0.6 source.
+
+| Topic | Section |
+|---|---|
+| One Store per process | [3](#3-one-store-per-process) |
+| vCPUs and scheduling | [4](#4-vcpus-and-scheduling) |
+| Kernel structure and the syscall path | [5](#5-kernel-structure-and-the-syscall-path) |
+| Memory model and the memory limit | [6](#6-memory) |
+| Fork, exec and spawn | [7](#7-fork-exec-and-spawn) |
+| Dynamic code, RISC-V, fork under JIT frames | [8](#8-dynamic-code-rv64) |
+| Threads, futex, atomics | [9](#9-threads) |
+| Signals | [10](#10-signals) |
+| Shared memory | [11](#11-shared-memory) |
+| The OS | [12](#12-the-os) |
+| Daemon and multiple OSes | [13](#13-the-host-daemon-and-multiple-oses) |
+| ABI v2 | [14](#14-abi-v2) |
+
+---
+
+## 1. The model in one page
+
+```
+Host (one host process, e.g. the daemon)
+├─ Engine            compiled modules, epoch ticker; shared by every OS
+├─ worker pool       host threads; shared by every OS
+├─ OS #1             kernel state behind one lock, memory budget, N vCPUs
+│  ├─ process 1      one Wasmtime Store: linear memory, instances, table
+│  │  ├─ thread 1    a fiber inside that Store
+│  │  └─ thread 7    a fiber inside that Store
+│  └─ process 12     another Store
+└─ OS #2 …
+```
+
+| Term | Meaning |
+|---|---|
+| **Host** | The embedding runtime object. One per host process. Owns the Wasmtime `Engine`, the epoch ticker, the module cache and the worker pool. |
+| **OS** | One guest operating system instance: a kernel state object, a memory budget, a vCPU count, a set of host capabilities, and the Stores of its processes. It is a Rust object, not an engine and not a host process. |
+| **Process** | A guest process. Kernel side: pid, address-space description, file descriptors, signal dispositions. VM side: exactly one Wasmtime `Store` holding its linear memory and instances. |
+| **Thread** | A guest thread. Kernel side: tid, signal mask, wait state. VM side: a fiber inside its process's Store. |
+| **vCPU** | A scheduling slot owned by an OS. An OS with N vCPUs runs at most N of its processes at the same instant. |
+| **Process VM** | The VM-side half of a process: the Store and everything in it. It is the unit the scheduler parks, queues and hands to a vCPU. |
+
+The decisions the rest of the document elaborates:
+
+1. **One Store per process.** A Store is Wasmtime's unit of ownership and reclamation, so it maps to the thing whose death must free memory.
+2. **Kernel state lives outside every Store**, in the OS object, behind one lock per OS.
+3. **A vCPU is the right to execute.** The kernel owns scheduling completely; Wasmtime has no scheduler and no threads of its own.
+4. **Threads of one process do not run in parallel.** They are preemptively scheduled fibers in one Store. Processes run in parallel.
+5. **The kernel owns each process's address space**: sparse, page-protected, charged to the OS budget when mapped.
+6. **An OS that exceeds its memory limit is ended as a whole.** There is no init inside it to supervise a partial kill. The host and other OSes are never affected.
+7. **`fork` is stack unwind/rewind plus a copy into a new Store.** `posix_spawn` is a direct syscall with no unwinding.
+8. **Dynamic code is RV64GC, executed by a memory-safe interpreter**, entered through a gate on indirect calls.
+9. **Signal handlers run purely inside Wasm.** The kernel never calls a guest handler from host code.
+10. **Shared memory is host page aliasing** between process memories, through one small `unsafe` crate.
+11. **ABI v2** carries the guest-visible parts of the above, and has one source of truth in this repository.
+
+## 2. Invariants
+
+Reviewers should be able to check a change against these.
+
+| # | Invariant |
+|---|---|
+| I1 | **No guest action crashes, aborts or hangs the host process.** That includes host stack overflow, host page faults, panics and unbounded host allocation. |
+| I2 | **A failure in one OS does not affect another OS** in the same host process. |
+| I3 | **A fault in one process does not end its OS.** A trap becomes a signal for that process. |
+| I4 | **The kernel crate depends on neither Wasmtime nor host I/O.** Engine access goes through the VM layer; host access goes through capability traits. |
+| I5 | **The kernel lock is never held while guest code runs or across a suspension.** |
+| I6 | **Kernel code never holds a reference into guest memory.** It copies in and copies out through `GuestMem`. |
+| I7 | **Everything a guest can make the host allocate is charged to the OS budget or bounded by a fixed limit.** |
+| I8 | **Host memory does not grow with the number of processes an OS has ever run.** Process exit and exec return everything. |
+| I9 | **`unsafe` exists only in the `hostmem` crate and in the Wasmtime fork.** |
+| I10 | **Host objects that back guest mappings never shrink while mapped.** A host fault in host code is fatal, so it must be unreachable. |
+| I11 | **The ABI has one source of truth**: the `abi` crate in this repository. |
+| I12 | **Time and entropy come from providers** chosen by the embedder, never from ambient host calls in the kernel. |
+
+## 3. One Store per process
+
+### 3.1 Why
+
+A Wasmtime Store never frees an instance until the Store is dropped. Today every process of an OS shares one Store, so each fork and exec leaves instances behind. The OS dies after about 3,300 commands when it reaches Wasmtime's default cap of 10,000 instances, and host memory grows by roughly 100 KB per command outside the budget until then.
+
+With a Store per process, exit and exec drop the Store and everything in it:
+
+- Creating a Store and a memory, instantiating static busybox, and dropping it all costs about 45 µs **[E6]**.
+- Host memory stays flat over 20,000 such cycles **[E6]**.
+- The same work in one Store grows 11–18 KiB per instance and returns nothing until the Store drops **[E6]**.
+
+Alternatives considered and rejected:
+
+| Alternative | Why not |
+|---|---|
+| One Store per OS (today) | No reclamation, no parallelism. |
+| One Store per vCPU | Stores live as long as the OS, so nothing is reclaimed. Instances and suspended stacks cannot move between Stores, so load cannot be rebalanced. |
+| One Store per thread | Needs Wasm `shared` memories for every process. See [Appendix B](#appendix-b-parallel-threads-are-not-part-of-this-architecture). |
+
+### 3.2 What lives where
+
+| Object | Owns | Lives from → to |
+|---|---|---|
+| Host | `Engine`, epoch ticker, module cache, worker pool, OS registry | host process start → exit |
+| OS | kernel state and its lock, memory budget, run queue, vCPU loops, host capabilities | create → shutdown |
+| Process (kernel) | pid, address-space description, fd table, signal dispositions, cwd, thread list | fork or spawn → reaped |
+| Process VM | `Store`, linear memory, module instances, function table, thread fibers, RV64 interpreter state | spawn, fork or exec → exec or exit |
+| Thread (kernel) | tid, signal mask and pending set, wait registration, robust list | clone → exit |
+
+The Store's data is small: a handle to the OS, the pid, the currently running tid, and the Store's resource limiter. No kernel state is stored in a Store.
+
+### 3.3 Process VM lifecycle
+
+- **Spawn and exec** build a new process VM: a new Store, a new linear memory, and the image instantiated into it.
+- **Exec** builds the new VM completely before it tears down the old one. Any failure (bad binary, argument list too long, out of memory) is returned to the caller as an errno and the old image keeps running. After the swap, the old VM is dropped.
+- **Fork** builds the child's VM from the parent's memory ([section 7](#7-fork-exec-and-spawn)).
+- **Exit** of the last thread drops the VM. The kernel-side process stays as a zombie until reaped.
+
+### 3.4 Instantiation
+
+- `Engine`, `Module` and `Linker` are `Send + Sync` **[E7]**. One immutable `Linker` holding the host functions is built per Host and shared by every process of every OS.
+- A process's memory is Store-owned, so it cannot be defined in that shared Linker. Imports are resolved per instantiation into an explicit list: host functions from the Linker, the memory from the process VM **[E6]**.
+- Compiled modules are cached at the Host, keyed by content hash and engine configuration, so a binary compiles once for all OSes. The cache has a byte budget and evicts least recently used entries.
+- Compiled code is also kept on disk through Wasmtime's compilation cache, which the kernel already uses. That directory holds native code the host loads as is, so it is trusted input: only the host may write it, and no guest mount may ever expose it.
+
+### 3.5 The fault boundary
+
+Two kinds of failure must never be confused:
+
+| Kind | Examples | Result |
+|---|---|---|
+| **Guest fault** | a Wasm trap, a bad binary, an oversized argument list, a failed allocation | a signal or an errno for that process |
+| **Kernel bug or host failure** | a broken kernel invariant, Wasmtime returning an internal error | the OS ends with outcome `Faulted`; other OSes continue |
+
+A Wasm trap terminates the faulting process with a signal. The Wasm stack is gone after a trap, so a handler for that signal cannot run; the default action always applies.
+
+| Trap | Signal |
+|---|---|
+| memory out of bounds or protection fault, table out of bounds, null or mistyped indirect call, stack exhausted | `SIGSEGV` |
+| `unreachable` | `SIGILL` |
+| integer divide by zero, integer overflow, invalid float-to-int conversion | `SIGFPE` |
+| misaligned atomic access | `SIGBUS` |
+| `memory.atomic.wait` | `SIGILL` |
+| uncaught Wasm exception | `SIGABRT` |
+
+### 3.6 Bounded host stack
+
+A guest must not be able to overflow the host stack its fiber runs on (I1).
+
+Today each nested entry into Wasm from a host function resets the Wasm stack budget to a fresh 8 MiB, on the same 16 MiB fiber stack. Unbounded Wasm → host → Wasm recursion therefore runs off the end of the fiber stack and Wasmtime aborts the process **[E9]**. The kernel uses this same entry path today for the dynamic linker's host stubs and for signal handlers, so guest code can drive it.
+
+The architecture requires:
+
+- A nested entry into Wasm on a fiber **inherits** the stack limit of the outermost entry.
+- Host-to-Wasm nesting has a fixed depth cap. Exceeding it terminates the process with `SIGSEGV`.
+- Host frames between entries are small and bounded.
+
+Remaining host-to-Wasm entries after this architecture: dynamic-link stubs, and the RV64 interpreter calling out to Wasm. Signal handlers no longer use one ([section 10](#10-signals)).
+
+### 3.7 Per-Store limits
+
+- Instance, table and memory count limits are set explicitly per process VM rather than left at Wasmtime's defaults.
+- Thread instances are pooled and reused within a process, so a long-lived process that creates and destroys threads does not accumulate instances.
+- After fork, the parent re-enters its existing instance. Nothing is re-instantiated in the parent.
+- Libraries loaded with `dlopen` stay until exec or exit. `dlclose` does not unload.
+
+## 4. vCPUs and scheduling
+
+### 4.1 Definition
+
+A vCPU is a loop owned by an OS. An OS with N vCPUs has exactly N such loops, so at most N of its process VMs execute at any instant. Everything else waits in the OS's run queue, using no host thread and no CPU.
+
+Wasmtime does not schedule anything. A Store executes only while kernel code is calling into it, and the epoch tick forces the guest to return control. The kernel therefore decides who runs, where, and for how long.
+
+### 4.2 The loop
+
+```rust
+// One of these per vCPU. An OS with 2 vCPUs spawns exactly two.
+async fn vcpu_loop(os: Arc<Os>) {
+    loop {
+        let mut vm = os.sched.next().await;        // a queued process VM; parks this vCPU if none
+        let tid = vm.pick_thread();                // round robin over the process's runnable threads
+        vm.store.set_epoch_deadline(os.slice_ticks);
+        let step = vm.step(tid).await;             // runs until the thread blocks, exits, or the slice ends
+        os.after_step(vm, tid, step);              // requeue, park, exit, or perform fork/exec/clone
+    }
+}
+```
+
+- The vCPU loops are tasks on the Host's worker pool. A process VM is `Send` and may run its next slice on a different host thread **[E5]**.
+- A process VM is in exactly one of three states: **parked** (no runnable thread), **queued**, or **running** on one vCPU.
+- Because a process VM is held by one vCPU at a time, the threads of one process never run in parallel.
+
+### 4.3 Blocking and waking
+
+A thread is `Running`, `Runnable`, `Blocked` on a wait queue, `Stopped`, or `Dead`.
+
+1. A syscall that must wait registers the thread on a wait queue and marks it `Blocked`, under the kernel lock.
+2. The handler returns, the lock is released, and the fiber suspends. The step returns to the vCPU loop.
+3. A wake (from another vCPU, a timer, or a host event) takes the lock, marks the thread `Runnable`, and queues the process VM if it is parked. If the VM is currently running, it is flagged so the vCPU that holds it requeues it after the step.
+4. When the thread next runs, the handler is called again from the start and re-evaluates. Handlers are restartable by construction.
+
+This ordering leaves no window for a lost wakeup: registration happens under the lock before the thread can be observed as blocked, and a wake that arrives while the VM is still running is recorded, not dropped.
+
+Wait queues are per object (pipe, socket, futex key, child-exit, timer). There is no global scan of all threads.
+
+### 4.4 The kernel lock
+
+Each OS has one lock around its kernel state.
+
+- A syscall handler is a plain synchronous function that receives the locked kernel. It cannot suspend, so it cannot hold the lock across a suspension (I5).
+- Guest code runs outside the lock.
+- Operations that can block the host thread, such as file I/O on a host mount, run outside the lock: the handler resolves a handle under the lock, the I/O happens after release, and the result is committed under the lock.
+- One lock per OS means OSes never contend with each other.
+
+The kernel is therefore exactly as single-threaded as it is today: one syscall section runs at a time per OS, and sections interleave at the same points where fibers suspend today. Finer-grained locking is a later optimisation driven by measurement.
+
+### 4.5 Time slices and preemption
+
+- One ticker thread per Host increments the engine epoch at a fixed tick (1–2 ms).
+- Before each step the vCPU sets the Store's epoch deadline to the slice length. Cranelift-compiled code checks the epoch at function entries and loop headers and releases the Store when the deadline passes.
+- Host code that runs for long on behalf of a guest must cooperate. The RV64 interpreter counts instructions and yields on the same schedule ([section 8.6](#86-preemption-signals-and-blocking)).
+- Epoch-preempted guests resume correctly on other host threads: a compute loop ran as 435 slices on 435 different host threads **[E5]**.
+
+### 4.6 Timers and host events
+
+- Each OS has a timer heap. One task sleeps until the earliest deadline and wakes the affected threads.
+- Host events (console input, window size, socket readiness, signals from the embedder) take the kernel lock briefly, update state and wake waiters.
+
+### 4.7 Fairness
+
+The first policy is round robin over queued processes, and round robin over runnable threads inside a process. A process with many runnable threads gets the same share as a single-threaded one, which is consistent with its threads not running in parallel. Priorities, weights and a CPU quota per OS can be added in the scheduler without touching anything else.
+
+### 4.8 Idle and deadlock
+
+- A vCPU with nothing to run parks until the run queue is notified.
+- If every thread is blocked, no timer is armed, and no host event source is attached, the OS can never make progress. It ends with outcome `Deadlocked`. It does not report success.
+
+### 4.9 What the guest sees
+
+The vCPU count is reported consistently in `sched_getaffinity`, `nproc`, `/proc/cpuinfo`, `/proc/stat` and the cgroup-style `cpu.max` file.
+
+## 5. Kernel structure and the syscall path
+
+### 5.1 Crates
+
+```
+crates/
+  abi/       ABI v2 source of truth: syscall table and its generator, errno, flags,
+             struct layouts, kernel block, target header
+  kernel/    the OS kernel. No Wasmtime dependency, no host I/O.
+             task/ sched/ mm/ fs/ net/ signal/ futex/ tty/ time/ budget/ syscall/
+  vm/        the Wasmtime layer: Host, process VMs, loader, fork/exec, dynamic-link
+             runtime, vCPU loops, the GuestMem implementation, RV64 glue
+  rv64/      RV64GC interpreter. Pure; no Wasmtime, no kernel.
+  hostmem/   the only unsafe crate: address-space reservations, page protection,
+             shared mappings, race-tolerant copies
+  caps/      host capability implementations: files, network, clock, entropy, console
+  oci/       image store and registry client
+  daemon/    wasmosd
+  cli/
+tests/conformance/
+```
+
+`kernel` not depending on Wasmtime is enforced by Cargo. `kernel` not touching the host is enforced by a lint that bans `std::fs`, `std::net`, `std::process` and `std::env` there.
+
+### 5.2 A syscall
+
+```
+guest calls wali.SYS_read
+  → vm: host import on the guest thread's fiber
+      loop {
+        outcome = { lock kernel; handler(&mut kernel, ctx); unlock }
+        Done(v)       → return v to the guest
+        Block         → suspend the fiber; when resumed, loop
+        Control(req)  → suspend; the vCPU loop performs req (fork, exec, clone, exit, dlopen)
+      }
+```
+
+- A handler receives a `SyscallCtx`: the locked kernel, the calling thread's identity, and a `GuestMem` for the caller's address space.
+- A handler returns `Done`, `Block`, or a `Control` request. Operations that need the engine (creating a Store, instantiating, switching images) are `Control` requests carried out by the VM layer.
+- Handlers have no Wasmtime types in their signatures, so they can be called in unit tests with a byte-vector memory.
+
+### 5.3 `GuestMem`
+
+The only way kernel code touches guest memory.
+
+- It offers bounded copy-in and copy-out, typed reads and writes of ABI structs, bounded C-string reads, and atomic 32-bit load and compare-exchange for futex.
+- It never hands out a slice or reference into guest memory (I6).
+- Every access is checked against the address space's page permissions first. An unmapped or protected address yields `EFAULT`, never a host fault.
+- Sizes read from the guest are capped before any allocation.
+
+### 5.4 Host capabilities
+
+The kernel reaches the host only through traits the embedder supplies when it creates an OS:
+
+| Capability | Provides | Default |
+|---|---|---|
+| `HostFs` | directory handles for mounts | none; mounts are explicit, rooted at capability handles |
+| `HostNet` + `NetPolicy` | outbound and inbound sockets, decided per destination | deny all |
+| `Clock` | monotonic and wall time | host clock |
+| `Entropy` | random bytes | host CSPRNG |
+| `Console` | bounded stdin, stdout and stderr streams, window size | none |
+
+## 6. Memory
+
+### 6.1 Address space
+
+- Each process has one linear memory: a `memory64`, unshared.
+- **Guest page size is 64 KiB.** It equals the Wasm page and is a multiple of every host page size in use (4, 16 and 64 KiB), which matters for [shared memory](#11-shared-memory).
+- **Address-space size (`TASK_SIZE`) is a Host constant**, 4 GiB by default. It is reserved as virtual address space only. Today's limit of 512 MiB per process comes from a fixed reservation and goes away.
+- The kernel describes the address space as a tree of **VMAs**: start, length, protection, flags and backing (anonymous, file copy, shared object).
+- Layout:
+
+| Range | Use |
+|---|---|
+| `[0, 64 KiB)` | never mapped; a null-pointer access faults |
+| from 64 KiB | program image, main stack, then `brk` heap growing up |
+| from `DYN_BASE` (16 MiB) or the end of the heap, whichever is higher | `mmap` region |
+
+- Guest `memory.grow` is not part of the ABI and always fails. Only the kernel changes the address space, through `brk`, `mmap`, `munmap`, `mprotect` and `mremap`.
+
+### 6.2 Page protection
+
+The kernel owns the host mapping behind each linear memory, through `hostmem`. The whole `TASK_SIZE` range is reserved; a guest page is accessible on the host only while a VMA maps it with access.
+
+- A plain Wasm load or store on a protected page is a clean trap, and the Store stays usable **[E2]**. Wasmtime already relies on this mechanism for the range between the current size and the reservation.
+- So `PROT_NONE`, read-only mappings, guard pages and the null page are enforced for Wasm code. A stray access becomes `SIGSEGV` for that process.
+- A sparse layout costs nothing, because unmapped ranges cannot be touched.
+
+Two things are needed to make this safe, and both are part of the Wasmtime fork ([section 15](#15-wasmtime-integration)):
+
+1. **Bulk memory instructions must become fault-safe.** `memory.copy`, `memory.fill` and `memory.init` are host calls or unchecked inline copies; over a protected page they kill the host process today **[E2]**. They must consult the memory's permission table and trap.
+2. **No other host code may touch a protected page.** The kernel's `GuestMem` checks permissions before copying. A host read through Wasmtime's own accessors on a protected page also kills the process **[E2]**, so kernel code never uses those accessors directly.
+
+Protection changes are safe from races because only the owning process can change its own address space, and it does so while its VM is held by one vCPU.
+
+Until the fork changes land, the memory runs in **flat mode**: the accessible range is contiguous from zero, protections are recorded but not enforced for Wasm code, `PROT_EXEC` mappings are refused, and accounting is by extent. Flat mode is a bring-up state, not the target.
+
+### 6.3 What is charged
+
+The OS budget is charged for everything a guest can make the host hold (I7):
+
+| Charged | When |
+|---|---|
+| Private mappings with any access (anonymous, file copies, stack, heap, image) | when mapped or made accessible; released on `munmap` or `mprotect(PROT_NONE)`, and the host pages are returned |
+| Shared objects (`shm`, shared anonymous memory, mapped tmpfs files) | once, to the object, at creation or growth |
+| tmpfs file content, pipe and socket buffers | as they grow; buffers are bounded per object |
+| Kernel objects (processes, threads, fds, inodes, VMAs, epoll entries, queued signals) | a fixed estimate per object |
+| Per-thread fiber stack and per-process VM overhead | a fixed estimate per thread and process |
+
+`PROT_NONE` mappings are free. This is commit accounting: memory is charged when the guest gains the ability to use it, not when it first touches it. Touch-time accounting would need the host to report page faults inside a linear memory, which it does not.
+
+### 6.4 The memory limit
+
+Each OS has a hard limit, `memory.max`. What happens at the limit is a policy:
+
+| `oom_policy` | At the limit | Matches |
+|---|---|---|
+| `KillOs` (default) | The whole OS is terminated with outcome `OomKilled`. | Kubernetes' group kill; gVisor |
+| `Fail` | The request fails with `ENOMEM`. Nothing is killed. | Linux strict commit accounting |
+
+Why the whole OS: a WasmOS instance has no init. PID 1 is the workload itself, so nothing inside the OS would supervise or restart a process that was killed for memory. An OS that has lost an arbitrary process is harder to reason about than one that has ended, and the embedder already knows how to start a new one.
+
+How `KillOs` works:
+
+- A charge that would take the OS over its limit ends the OS. Every process is killed, every Store is dropped, and the OS ends with outcome `OomKilled`, which the CLI maps to exit code 137.
+- The outcome records what crossed the limit (the process, the syscall and the size requested) and the largest consumers at that moment. The OS is gone by the time anyone looks, so this is the only diagnosis there is.
+- A single request that could not fit even in an empty OS fails with `ENOMEM` and does not end the OS. Linux refuses obvious overcommit in the same way, and programs probe with such requests.
+- Growth of stored data (tmpfs files, pipe and socket buffers) does not end the OS. It fails with `ENOSPC`, or blocks or returns `EAGAIN` for bounded buffers.
+
+One difference from Linux remains. Linux charges memory at first touch, so it acts when memory is really used. WasmOS charges when memory is mapped ([6.3](#63-what-is-charged)), so it acts when the OS *commits* more than its limit. For software that touches what it maps, the two coincide. Software that reserves large `PROT_NONE` regions and commits later is unaffected, because those reservations are free.
+
+Rules that hold under every policy:
+
+- **The host process is never affected**, and neither is any other OS.
+- A charge that has no error path ends the OS.
+- The `oom` counter (a charge hit the limit) is available to the embedder and visible to the guest.
+
+What comparable systems do:
+
+| System | What the application sees first | Who is killed |
+|---|---|---|
+| Firecracker, Kata | the guest kernel's own OOM killer | a guest process; the whole VM only if the host limit is breached |
+| Linux cgroup v2, Docker | allocations succeed; `SIGKILL` at page-fault time | the highest-badness process in the container; the container ends only if that is PID 1 |
+| Kubernetes ≥ 1.28 on cgroup v2 | the same | the whole container (`memory.oom.group`); one process with `singleProcessOOMKill` |
+| gVisor | nothing; no in-sandbox enforcement | the whole sandbox, by the host cgroup |
+| Linux `vm.overcommit_memory=2` | `ENOMEM` from `mmap`, `brk`, `fork` | nobody |
+
+Two things are left out of the first design. A process-level OOM killer, which would end one process and keep the OS, only makes sense once an OS runs something that supervises its children. A `commit_ratio` above 1 would allow overcommit by sampling resident memory and acting reactively.
+
+### 6.5 Other limits and what the guest sees
+
+- Per process: `RLIMIT_AS`, `RLIMIT_DATA`, `RLIMIT_STACK`, `RLIMIT_NOFILE`. Exceeding them returns the usual errno.
+- Per OS: `pids.max` (threads count), open file descriptions, mounts.
+- `/proc/meminfo` and `sysinfo` report the OS limit as total memory. Cgroup-style files (`memory.max`, `memory.current`, `memory.events`) are provided read-only for runtimes that size themselves from them.
+
+## 7. Fork, exec and spawn
+
+### 7.1 Fork
+
+`fork` cannot copy a Wasm stack, so the toolchain makes the stack reconstructible. The `postlink` tool instruments every function on a call path that can reach `fork`:
+
+1. **Unwind.** `fork` sets the thread's kernel-block state to unwinding and returns. Each instrumented frame saves its locals and its call-site id into the thread's frame buffer in linear memory and returns, until the thread's entry function returns to the kernel.
+2. **Clone.** The vCPU that ran the parent still holds the parent's VM. It creates a new Store and memory for the child, copies every private mapping, re-maps shared objects at the same addresses, and instantiates the image in the child.
+3. **Rewind.** Parent and child both re-enter the entry function in rewinding state. Each instrumented frame restores its locals and re-issues its call with the original arguments, down to `fork`, which returns the child pid in the parent and 0 in the child.
+
+Properties:
+
+- **The snapshot is consistent without stopping anything.** Sibling threads are fibers in the VM the vCPU holds, so nothing in the process runs during the copy.
+- **Only the calling thread exists in the child**, as POSIX requires.
+- **The child is an independent process VM** and can run on another vCPU immediately.
+- **The copy is by VMA**, charged to the budget before it starts. If the charge or the copy fails, the parent is rewound with `fork` returning the errno. Nothing ends the OS.
+- **The frame buffer is allocated at the first fork**, not per thread up front.
+- **The copy is eager.** Copy-on-write is possible later, because the kernel owns the mappings, but it is not part of this design.
+
+### 7.2 When fork is refused
+
+Unwinding only works if every frame on the stack is instrumented. The kernel refuses `fork` with `ENOSYS` when it knows that is not the case:
+
+- inside a signal handler;
+- when RV64 interpreter frames are on the stack and the binary was not linked with `--dyncall-may-fork` ([section 8.7](#87-fork-under-interpreter-frames)).
+
+### 7.3 Exec
+
+Covered in [3.3](#33-process-vm-lifecycle). Additionally:
+
+- The signal mask and pending signals are preserved; caught handlers are reset.
+- Close-on-exec descriptors are closed and the other threads are terminated.
+- `ARG_MAX` is 2 MiB and a single argument may be up to 128 KiB, as on Linux.
+
+### 7.4 Spawn
+
+`posix_spawn` maps to one syscall, `SYS_spawn`, that creates a new process directly from an executable, applying file actions and attributes in the kernel. There is no unwind, no memory copy and no instrumentation involved. `system` and `popen` use it through `posix_spawn`.
+
+This is the common process-creation path for language runtimes, and it works under any stack, including RV64 frames.
+
+`vfork` is defined as `fork`. A borrowed-address-space `vfork` is an open optimisation ([Appendix D](#appendix-d-open-questions)).
+
+## 8. Dynamic code (RV64)
+
+### 8.1 Model
+
+Wasm modules cannot be modified at run time, but Linux programs emit machine code: libffi closures, JIT compilers, PCRE2, `tcc -run`. WasmOS defines one machine-code ISA for memory mapped `PROT_EXEC`: **RV64GC** (riscv64, LP64D, little-endian). A memory-safe interpreter in the host executes it against the process's linear memory.
+
+- No host executable pages are created. The Wasm sandbox boundary is unchanged.
+- riscv64 Linux uses the same generic syscall numbers and struct layouts the kernel already implements, so `ecall` maps straight onto the syscall dispatcher.
+
+### 8.2 Function pointers and the gate
+
+A function pointer is one of two things, distinguished by value:
+
+| Value | Meaning |
+|---|---|
+| `< DYN_BASE` (`0x0100_0000`) | an index into the Wasm function table |
+| `>= DYN_BASE` | the address of RV64 code in linear memory |
+
+- `PROT_EXEC` mappings can only exist at or above `DYN_BASE`. The `mmap` region starts there, and the function table is capped below it.
+- `postlink` rewrites every `call_indirect` into a call to a per-signature **gate**: if the pointer is below `DYN_BASE` it performs the original indirect call, otherwise it tail-calls the host import `submilli.dyncall_<signature>` with the arguments and the target address.
+- The cost is one compare and one extra direct call per indirect call.
+- libc is gated like everything else, so a callback handed to `qsort`, `pthread_create` or `sigaction` may be RV64 code.
+
+### 8.3 Calling convention across the boundary
+
+The bridge is defined on **Wasm signatures**, in both directions:
+
+- Integer and pointer parameters go to `a0`–`a7` in order; 32-bit values are sign-extended.
+- Floating-point parameters go to `fa0`–`fa7` in order; `f32` values are NaN-boxed.
+- Parameters beyond eight of a kind go on the stack in 8-byte slots.
+- The first integer result is `a0`, the first floating-point result `fa0`.
+- `sp` is the thread's `__stack_pointer`; RV64 code and Wasm code share one C stack. It is 16-byte aligned at every boundary.
+- On entry, `ra` holds the **return sentinel**, table slot 1. Returning to it returns to the Wasm caller.
+- A `jalr` to a value below `DYN_BASE` calls that Wasm table entry, marshalled by the entry's signature.
+
+For scalar prototypes this is exactly the RISC-V LP64D calling convention, so standard riscv64 code generators work unchanged. Aggregates passed by value and variadic calls follow the Wasm C ABI instead (by pointer, and through an argument buffer). Ports of code generators must account for that.
+
+### 8.4 The interpreter
+
+A separate crate, `rv64`, with `#![forbid(unsafe_code)]` and no dependency on Wasmtime or the kernel.
+
+- **ISA:** RV64IMAFDC, Zicsr restricted to the floating-point CSRs, Zifencei. Everything else is an illegal instruction (`SIGILL`).
+- **Shape:** a resumable state machine. `run(cpu, bus, budget)` executes until an event and returns it: returned to caller, `ecall`, call out to a Wasm function, budget exhausted, or fault. The VM layer handles the event and calls `run` again. The interpreter never calls back into anything.
+- **Memory:** through a `Bus` trait backed by `GuestMem`, with a small permission cache. Fetch requires execute permission, loads read, stores write. A violation is `SIGSEGV`.
+- **Floating point:** a pure-Rust port of Berkeley SoftFloat is the source of truth for rounding modes, exception flags and NaN rules. A host-float fast path can be added later under the same tests.
+- **Atomics:** `LR`/`SC` as a reservation plus compare-exchange against the loaded value; the reservation is cleared on preemption and on syscalls. `AMO*` are atomic read-modify-write operations on guest memory.
+- **Written for this project.** No existing Rust emulator combines complete RV64GC, exact floating point, no `unsafe`, pluggable memory and user-mode operation.
+
+### 8.5 Calls out and syscalls
+
+- A call out to Wasm sets the thread's `__stack_pointer` from `sp`, enters the Wasm function, and reloads `sp` on return. It counts against the host-to-Wasm nesting cap ([3.6](#36-bounded-host-stack)).
+- `ecall` takes the syscall number from `a7` and arguments from `a0`–`a5`, and goes through the normal syscall path, including blocking.
+- A Wasm exception thrown below an interpreter frame (a `longjmp`) propagates through it; the interpreter frame is discarded.
+
+### 8.6 Preemption, signals and blocking
+
+- The interpreter is given an instruction budget per time slice and returns when it is spent. The VM layer then yields exactly like an epoch preemption.
+- At each such point, and after each `ecall`, pending signals are delivered ([section 10](#10-signals)).
+- A blocking syscall issued by RV64 code suspends the fiber like any other.
+
+### 8.7 Fork under interpreter frames
+
+An interpreter frame is a host frame, and `postlink` cannot instrument it. The interpreter can still take part in unwind and rewind, because all of its state is explicit:
+
+- **Unwind:** when a call out returns with the thread unwinding, the interpreter writes a fixed-size record (program counter, integer and floating-point registers, FP control state, the pending call) to the frame buffer and returns to its Wasm caller.
+- **Rewind:** the instrumented Wasm caller re-issues the gate call with the original arguments. The interpreter sees the rewinding state, restores its record, and re-issues the call it was in.
+- An `ecall` that forks is handled the same way, with the interpreter itself as the fork site.
+
+This requires the Wasm frames above the gate to be instrumented. Treating every gate as fork-reaching would instrument almost all code in every program, so it is opt-in: a binary linked with `--dyncall-may-fork` gets that instrumentation and a header flag. Without the flag, the kernel refuses `fork` while interpreter frames are on the stack. Process creation through `posix_spawn` needs neither.
+
+**Whether a binary needs the flag is known at link time.** Dynamic code can reach Wasm only by calling a function-table entry, so `fork` under interpreter frames is possible only if a function that can reach `fork` is in the table. `postlink` already computes which functions reach `fork`, so it classifies every module:
+
+| Class | Meaning | Action |
+|---|---|---|
+| cannot fork | no call path reaches `fork` at all | none |
+| fork not reachable from dynamic code | no fork-reaching function is in the function table | none |
+| reachable, instrumented | linked with `--dyncall-may-fork` | none; it works |
+| reachable, not instrumented | header flag `FORK_FROM_TABLE` set without `DYNCALL_MAY_FORK` | `fork` under interpreter frames returns `ENOSYS` |
+
+- `postlink` reports the class and, on request, what the flag would cost in instrumented functions and code size, so a package recipe can decide before anything runs.
+- For dynamically linked programs the kernel completes the picture at load time, because it assigns the table slots for symbols resolved across libraries.
+- When the kernel refuses a `fork` for this reason it logs the module, so the fourth class is never silent.
+- A raw forking `ecall` from RV64 code is treated like the fourth class unless the flag is set.
+
+A recipe in the fourth class has two fixes: link with the flag, or stop calling `fork` by spawning through `posix_spawn`.
+
+### 8.8 Code changes
+
+JITs patch code in place and commonly use writable-and-executable mappings.
+
+- The interpreter's decode cache is **self-validating**: a cached block is used only if the instruction bytes still match.
+- Caches are also dropped on `riscv_flush_icache`, on `mprotect` or `munmap` of an executable range, and on `fence.i`.
+- Only the owning process can change its code, and its threads do not run in parallel, so no cross-thread coordination is needed.
+
+### 8.9 What the guest sees
+
+| Interface | Value |
+|---|---|
+| `riscv_flush_icache` (259) | implemented; flags other than 0 and `LOCAL` return `EINVAL` |
+| `riscv_hwprobe` (258) | reports IMA plus F, D and C; nothing optional |
+| `AT_HWCAP` | `0x112D` (IMAFDC) |
+| `/proc/cpuinfo` | an `isa` line starting `rv64imafdc` |
+| `uname -m` | unchanged (`wasm64`) |
+
+### 8.10 Conformance and later work
+
+- `riscv-tests` (rv64ui, um, ua, uf, ud, uc), built against a user-mode environment, run on every change. The built binaries are committed.
+- Differential testing against the Sail and Spike reference models, and fuzzing of the decoder and executor, run in CI.
+- **A translating tier is later work.** Hot blocks would be translated to Wasm modules and installed in the function table, with CPU state explicit at block boundaries so that preemption and fork keep working through the same dispatcher. Nothing in this design depends on it.
+
+Guest libraries that generate code (libffi, JITs) need an "emit RV64" build flavour, because their native riscv64 ports assume the whole program is RISC-V code.
+
+### 8.11 Runtimes whose interpreter is generated code: V8
+
+V8's `--jitless` mode does not remove machine code. It stops allocating executable memory at run time, but the Ignition interpreter's bytecode handlers and the builtins are still architecture-specific machine code, generated when V8 is built and embedded in the binary ([jitless](https://v8.dev/blog/jitless), [handlers](https://v8.dev/blog/csa)). V8 has no portable C++ interpreter, and no Wasm backend to generate that code for. The guidance in the current `abi.md` that a jitless V8 runs at native Wasm speed is therefore wrong.
+
+A wasm64 build of V8 has two possible shapes:
+
+| Shape | How generated code runs | Fork |
+|---|---|---|
+| V8's own RISC-V simulator build | inside Wasm, by V8's C++ simulator; the kernel's interpreter and the gate are not involved | ordinary instrumentation; every frame is a Wasm frame |
+| RV64 code in `PROT_EXEC` memory | by the kernel's interpreter, through the gate | needs `--dyncall-may-fork`, or no `fork` at all |
+
+Either way JavaScript runs on an interpreter that is itself interpreted, in jitless mode and with the JIT. Which shape is faster is a measurement, not a design decision ([Appendix D](#appendix-d-open-questions)). JavaScript engines with a portable interpreter avoid the problem entirely.
+
+Node also creates child processes through libuv, which forks and then execs on Linux. Switching that path to `posix_spawn` removes `fork` from Node, and with it the question of forking under generated code.
+
+## 9. Threads
+
+### 9.1 Model
+
+A guest thread is a fiber inside its process's Store.
+
+- Threads of one process are scheduled preemptively against each other, at the same epoch points as everything else, but never run in parallel.
+- Threads of different processes run in parallel on different vCPUs.
+- Thread creation is `SYS_thread_clone`: the kernel allocates the tid and the VM layer creates the fiber.
+
+### 9.2 Thread context
+
+| Linking | A thread is | Switching threads means |
+|---|---|---|
+| Static | a fresh instance of the module, sharing the process memory, with its own stack-pointer and TLS globals | nothing; each fiber runs its own instance |
+| Dynamic (PIE plus shared libraries) | a fiber over the process's one set of library instances | swapping the stack pointer, kernel-block pointer and per-library TLS globals when the VM switches fibers |
+
+Both work because only one thread of a process runs at a time. Static thread instances are pooled.
+
+### 9.3 Atomics
+
+ABI v2 compiles atomics to real Wasm atomic instructions on the unshared memory **[E1]**.
+
+- This is required as soon as two processes share memory on two vCPUs: a process-shared mutex needs a real compare-exchange.
+- It keeps binaries ready for parallel threads without another ABI break.
+- `memory.atomic.wait` and `notify` are not part of the ABI. Blocking goes through `futex`. On an unshared memory `wait` traps and `notify` returns 0 **[E1]**.
+- A misaligned atomic access traps **[E1]**.
+
+### 9.4 Futex
+
+- The key for a private address is (address space, address). The key for an address inside a shared mapping is (shared object, offset), so processes that map the object at different addresses meet on the same queue.
+- Each key has its own wait queue. Timeouts use the OS timer heap.
+- The value check in `FUTEX_WAIT` is an atomic load performed under the kernel lock, so a waker that changes the word and then calls `FUTEX_WAKE` cannot be missed.
+- Robust lists, `set_tid_address`, and `CLONE_CHILD_CLEARTID` wakeups are supported as today.
+
+### 9.5 Stacks and thread-local storage
+
+- The C stack of a thread is guest memory allocated by libc with `mmap`, with a guard page that is enforced ([6.2](#62-page-protection)).
+- The Wasm value stack of a thread is its fiber stack on the host. Its size is a Host setting and is charged to the budget as a fixed estimate.
+- Thread-local storage uses the linker's TLS model: one TLS block per thread per module, initialised through `__wasm_init_tls`.
+
+### 9.6 Limits
+
+Threads count toward `pids.max`. `RLIMIT_NPROC` is enforced.
+
+## 10. Signals
+
+### 10.1 Delivery runs inside Wasm
+
+The kernel never calls a guest signal handler from host code. It publishes "a signal is pending" and libc runs the handler as ordinary Wasm.
+
+1. When a caught signal becomes deliverable for a thread, the kernel sets `signal_pending` in that thread's kernel block. For a thread that is running on another vCPU, this happens when its slice ends.
+2. Guest code checks the flag in two places: in libc after every syscall returns, and at **loop headers**, where `postlink` inserts a poll.
+3. If it is set, libc calls `SYS_sigdeliver`. The kernel picks the next signal, applies the handler's mask and flags, writes `siginfo_t` and `ucontext_t` into the frame libc passed, and returns the handler.
+4. libc calls the handler with the right signature, on the alternate stack if `SA_ONSTACK` is set, then calls `rt_sigreturn`, which restores the mask. It repeats until nothing is pending.
+
+Why this design:
+
+- **No host frame sits under a handler**, so `siglongjmp` out of a handler is a normal Wasm exception, and handlers do not consume the host-to-Wasm nesting budget.
+- **A handler can interrupt a compute loop.** Without loop polls, Ctrl-C in a busy interpreter loop would never reach its handler.
+- **It does not depend on the engine.** Running handlers from Wasmtime's epoch hook would need a deeper fork, breaks `siglongjmp` into the interrupted function, and upstream has since removed store access from that hook.
+
+The cost is one load and one branch per loop iteration. Published measurements for loop-header polls range from 0.5% to 11% ([Appendix C](#appendix-c-prior-art)). A binary can opt out; it then receives caught signals only at syscalls.
+
+### 10.2 Default actions and faults
+
+- Terminate, stop and continue are carried out by the kernel directly, at syscall boundaries and at preemption, so `SIGKILL`, `SIGSTOP` and an uncaught `SIGINT` take effect in any loop without polls.
+- Synchronous faults (trap-derived `SIGSEGV`, `SIGFPE`, `SIGILL`, `SIGBUS`) always take the default action ([3.5](#35-the-fault-boundary)).
+
+### 10.3 Interrupted syscalls
+
+- A blocked syscall interrupted by a caught signal returns `EINTR`, or an internal restart code when the handler has `SA_RESTART` and the syscall is restartable.
+- libc's syscall epilogue delivers the signal and, on the restart code, re-issues the syscall. The restart code never reaches application code.
+- `sigsuspend`, `sigtimedwait` and `ppoll`-style mask swaps are done in the kernel, and the original mask is the one saved in the signal frame.
+
+### 10.4 Other rules
+
+- Signals carry `siginfo`. Real-time signals queue; the queue is charged to the budget.
+- A process-directed signal is delivered to one thread that does not block it. Thread-directed signals go to that thread.
+- `fork` inside a handler is refused ([7.2](#72-when-fork-is-refused)).
+- A handler registered with the wrong arity for its `SA_SIGINFO` flag traps on the indirect call's type check and ends the process with `SIGSEGV`.
+
+## 11. Shared memory
+
+### 11.1 Objects and mappings
+
+A **shared object** is a kernel object backed by a host memory object. Sources:
+
+- `shm_open` and files in `/dev/shm`;
+- `memfd_create`;
+- `MAP_SHARED | MAP_ANONYMOUS`;
+- `MAP_SHARED` of a tmpfs file;
+- System V segments, if needed.
+
+Mapping an object into a process makes the host map the object's pages over a range of that process's linear memory. A second process mapping the same object gets the same physical pages at its own address. Two processes in two Stores, on two host threads, incrementing one aliased word with atomic instructions lose no updates **[S1]**.
+
+The process memories stay **unshared** Wasm memories. Only the aliased pages are common.
+
+### 11.2 `hostmem`
+
+The one crate allowed `unsafe` (I9). It:
+
+- reserves each process's address space and commits, protects and returns pages;
+- maps and unmaps shared objects inside a reservation, after checking the range against its own registry;
+- provides race-tolerant copies and atomic word operations on guest memory.
+
+Its surface is small, it has no knowledge of kernel policy, and every entry point validates that the range lies inside a live reservation it created.
+
+### 11.3 Kernel access under sharing
+
+Once two processes share pages and run on two vCPUs, guest memory can change during a syscall.
+
+- All kernel access goes through `hostmem`'s race-tolerant copies. No Rust reference to guest memory is ever formed (I6).
+- A value is copied in once and validated on the copy. Nothing is re-read after a check.
+
+### 11.4 Rules
+
+| Rule | Reason |
+|---|---|
+| A host backing object never shrinks while it is mapped (I10). Guest-visible truncation is logical; the truncated tail reads as zeros. | Access beyond the end of a host object raises `SIGBUS`. Linux has no trap path for that, and inside host code it is fatal. |
+| Shared mappings are aligned to the host page size. Kernel-chosen addresses always are. A `MAP_FIXED` request that is not aligned fails. | Aliasing works on host pages; 16 KiB on Apple Silicon. |
+| An object is charged to the budget once, at creation or growth, not per mapping. | It is one set of pages. |
+| A shared mapping stays shared across `fork`. `exec` and exit unmap. | POSIX. |
+| `MAP_PRIVATE` file mappings are eager copies. | Copy-on-write is later work. |
+
+### 11.5 Files
+
+- tmpfs files are inodes. A file's content becomes a shared object the first time it is mapped `MAP_SHARED`; `read` and `write` then operate on the same pages, so the mapping and file I/O stay coherent.
+- This requires the VFS to identify files by inode rather than by path. That change also fixes file descriptors that break on rename.
+- `msync` is a no-op for tmpfs.
+- Shared mappings of host-mounted files map the host file directly. They come after everything else here.
+
+### 11.6 Platforms
+
+| Host | Backing |
+|---|---|
+| Linux | `memfd_create` |
+| macOS | an unlinked file in a private directory, because POSIX shm objects cannot be resized after the first `ftruncate` |
+
+## 12. The OS
+
+### 12.1 What an OS is
+
+An OS is one isolated guest system. It contains:
+
+- its own process tree with pid 1, sessions and process groups;
+- its own filesystem namespace: a root built from an image, tmpfs, `/proc`, `/dev`, and explicit host mounts;
+- its own network namespace: loopback and Unix sockets inside the OS, and host access only as its `NetPolicy` allows;
+- its own memory budget, vCPUs and limits;
+- its own time and entropy sources;
+- one console.
+
+Two OSes in one host process share only the Engine's compiled code and the worker pool.
+
+### 12.2 Configuration and lifecycle
+
+```rust
+let host = Host::new(HostConfig { task_size: 4 << 30, workers, module_cache_bytes, .. })?;
+
+let os = host.create_os(OsConfig {
+    rootfs, mounts, argv, env, cwd,
+    vcpus: 2,
+    memory_max: 512 << 20,
+    oom_policy: OomPolicy::KillOs,
+    pids_max: 4096,
+    net: NetPolicy::deny_all(),
+    clock, entropy, console,
+})?;
+
+let handle = os.start()?;                 // boots pid 1
+handle.signal(Signal::TERM)?;             // also: resize, exec a new process, stats, events
+let outcome = handle.wait().await;
+```
+
+States: created → running → shutting down → ended. Shutdown sends `SIGTERM` to pid 1, waits a grace period, then kills every process. Dropping the OS releases every Store, mapping and budget charge.
+
+### 12.3 Outcomes
+
+An OS ends with exactly one outcome. Nothing is reported as success unless pid 1 exited with status 0.
+
+| Outcome | Meaning | CLI exit code |
+|---|---|---|
+| `Exited(code)` | pid 1 exited | `code` |
+| `Signaled(sig)` | pid 1 was killed by a signal | `128 + sig` |
+| `OomKilled` | the OS exceeded its memory limit; the outcome carries what crossed it and the largest consumers | 137 |
+| `Deadlocked` | no thread can ever run again | 125 |
+| `Faulted(reason)` | kernel bug or host failure inside this OS | 125 |
+| `Shutdown` | the embedder stopped it | 143 |
+
+### 12.4 PID 1
+
+There is no init process. PID 1 is the command the OS was started with.
+
+- Orphaned processes are re-parented to pid 1.
+- When pid 1 exits, every other process is killed and the OS ends.
+- Signals sent by the embedder are delivered to pid 1, or to the foreground process group for terminal signals.
+
+## 13. The host daemon and multiple OSes
+
+### 13.1 Sharing
+
+| Shared by all OSes in a host process | Per OS |
+|---|---|
+| `Engine` and compiled modules | kernel state and lock |
+| epoch ticker | memory budget and limits |
+| worker pool | run queue and vCPU loops |
+| image store | filesystem, network, console |
+
+One host process can run many OSes. Each costs its kernel state plus its process VMs; an idle OS uses no host thread.
+
+If the vCPUs of all OSes outnumber the workers, the worker pool multiplexes the vCPU loops, as a hypervisor overcommits physical CPUs.
+
+### 13.2 Isolation and trust
+
+- OSes in one host process share an address space. What separates them is Wasmtime's sandbox and the kernel's correctness. There is no hardware or process boundary between them, and Wasmtime's Spectre mitigations do not claim to cover mutually hostile tenants.
+- **One host process is one trust domain.** Run OSes for the same tenant together. For mutually untrusting tenants, run a host process per tenant.
+
+### 13.3 Failure containment
+
+- A panic or kernel bug inside one OS is caught at that OS's task boundary. The OS ends as `Faulted`; the others continue (I2).
+- Paths where Wasmtime aborts the process (fiber stack overflow, a fault at a non-Wasm address) are host-fatal. The invariants in sections [3.6](#36-bounded-host-stack) and [6.2](#62-page-protection) exist to make them unreachable.
+
+### 13.4 Admission
+
+The Host refuses to create an OS when the sum of all memory limits, plus a per-OS overhead estimate, exceeds a configured share of host memory. At startup it checks host limits that the design leans on, including the mapping count limit on Linux (`vm.max_map_count`), because every guest mapping is a host mapping.
+
+### 13.5 The daemon
+
+`wasmosd` owns one Host and exposes a control API over a Unix socket:
+
+| Verb | Effect |
+|---|---|
+| create, delete | make or remove an OS from an image and a configuration |
+| start, stop | boot pid 1; shut down |
+| exec | start an additional process inside a running OS |
+| attach | connect console streams |
+| signal, resize | deliver to the OS |
+| wait, stats, events | outcome, resource usage, lifecycle and OOM events |
+
+The CLI is a client of the daemon, and can also embed a Host in-process for one-shot runs.
+
+## 14. ABI v2
+
+The ABI changes are made first, so that the build pipeline is rebuilt once ([`arch-plan.md`](arch-plan.md), milestone M0). The target header's major version becomes 2 and the kernel rejects version 1.
+
+| Area | v1 as implemented | v2 |
+|---|---|---|
+| Atomics | stripped at compile time; libc compare-exchange is a plain load and store | real Wasm atomic instructions on the unshared memory; `wait`/`notify` not allowed |
+| Default features | the patch enables its feature list only when no CPU is named, and the compiler driver always names one | atomics, bulk memory, tail calls, SIMD, extended constants and exceptions set explicitly for the target |
+| Signals | the kernel calls the handler from host code with null `siginfo` | libc delivers inside Wasm: `signal_pending`, `SYS_sigdeliver`, `rt_sigreturn`, loop polls, restart code, real `sigaltstack`, a compact `ucontext` |
+| Indirect calls | plain `call_indirect` | gated; `submilli.dyncall_<sig>` imports; `DYN_BASE`; return sentinel |
+| Dynamic code syscalls | none | `riscv_flush_icache` (259), `riscv_hwprobe` (258) |
+| Process creation | everything is `fork` | `SYS_spawn` behind `posix_spawn`, `system`, `popen`; `vfork` defined as `fork`; raw `syscall(SYS_clone)` no longer reaches `fork` |
+| Kernel reaching into the guest | the kernel indexes the function table | the kernel only calls named exports (`_start`, `__submilli_thread_start`); everything else is libc's job |
+| Fork frame buffer | 512 KiB per thread at creation | allocated by the kernel at the first fork |
+| Memory | guest `memory.grow` possible | not part of the ABI; always fails |
+| Address space | 4 KiB alignment checks on a 64 KiB page size | 64 KiB pages throughout; null page unmapped; `PROT_EXEC` only at or above `DYN_BASE` |
+
+Target header flags:
+
+| Bit | Name | Set by |
+|---|---|---|
+| 0 | `FORK_INSTRUMENTED` | postlink, when any function was instrumented |
+| 1 | `DYNCALL_GATED` | postlink, always in v2 |
+| 2 | `SIGNAL_POLLS` | postlink, unless opted out |
+| 3 | `DYNCALL_MAY_FORK` | postlink, with `--dyncall-may-fork` |
+| 4 | `FORK_FROM_TABLE` | postlink, when a function that can reach `fork` is in the module's function table |
+
+Source of truth (I11):
+
+- The `abi` crate in this repository owns the syscall table and its generator, the kernel-block layout, the header format and every shared constant.
+- The musl header is generated from it. `postlink` depends on the crate by revision. No other copy exists.
+- Packages, the package index and images carry the ABI major version, and are consumed by digest.
+
+## 15. Wasmtime integration
+
+WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not as a patch against one crate's tarball. The codegen change below is outside that crate.
+
+| Change | Status in this architecture |
+|---|---|
+| Several fibers in one Store: spawn, step, abort, suspend, epoch release, GC root tracing | kept; it is how threads work |
+| Calling Wasm from a synchronous host function on a fiber | kept for dynamic-link stubs and the RV64 interpreter; **changed** to inherit the stack limit and enforce a depth cap ([3.6](#36-bounded-host-stack)) |
+| Resetting and decommitting a memory for reuse | removed; a process's memory dies with its Store |
+| Growing memory and tables from a synchronous host function | removed; the address space no longer grows through Wasmtime |
+| Honouring the custom memory creator for host-created memories | added; `hostmem` owns the mappings |
+| Fault-safe `memory.copy`, `memory.fill`, `memory.init`, in host calls and in inlined copies | added; required for enforced page protection ([6.2](#62-page-protection)) |
+
+Rules:
+
+- The fork stays as small as this table. Each change has a test in this repository that fails without it.
+- The on-disk compilation cache must not survive a change to the fork. Wasmtime keys it by its release version, which does not change when our fork does, so the cache location is named after the fork revision. Otherwise code compiled before a codegen change would be loaded after it.
+- Upgrading Wasmtime is a planned activity. Upstream is moving in ways that matter: the embedded threads support (`wasi-threads`) has been removed, shared memories are a second-tier feature that resource limiters do not see, and epoch hooks no longer get store access. All three point away from parallel threads on shared memories and away from host-driven signal delivery, and are consistent with this design.
+- There is no upstream API for several concurrent Wasm stacks in one Store for core Wasm. The fiber changes remain ours for the foreseeable future.
+
+## 16. Security model
+
+**Trust boundaries**
+
+| Boundary | Protected by |
+|---|---|
+| guest code ↔ host | Wasmtime's sandbox; the RV64 interpreter's software checks |
+| guest ↔ host resources (files, network, time, entropy) | capability traits; nothing ambient in the kernel |
+| process ↔ process in one OS | separate Stores and memories; kernel checks |
+| OS ↔ OS in one host process | separate kernel state, budgets and namespaces; the same sandbox |
+| tenant ↔ tenant | a host process each |
+
+**Trusted computing base:** Wasmtime plus our fork changes, `hostmem`, `vm`, `kernel`, `rv64` and `caps`. Of these only the fork and `hostmem` contain `unsafe`. The on-disk compilation cache is part of it too: whoever can write that directory can run native code in the host process.
+
+**What the kernel being host-side means.** A logic error in the kernel cannot corrupt host memory, but it can misuse whatever host authority the kernel holds. The design therefore keeps that authority narrow: the kernel crate holds none, and `caps` is the only code that opens host files or sockets.
+
+---
+
+## Appendix A: Evidence
+
+Experiments E1–E9 are in `spikes/arch-exp` and were run on macOS arm64 (16 KiB host pages) against the vendored Wasmtime 49.0.6 with the kernel's engine configuration. Guest-level results used the release CLI built at commit `f9167e8` and the cached `wasmos-base` image.
+
+| Id | Question | Result |
+|---|---|---|
+| G1 | How long can one OS run commands today? | `/bin/true` in a loop: "instance count too high at 10001" between 3,000 and 3,500 iterations; the OS dies. |
+| G2 | Does host memory grow per command today? | RSS 222 MiB after 200 commands, 523 MiB after 3,000, with a 512 MiB budget. |
+| E1 | Do atomics work on an unshared memory64? | Compare-exchange and add work. A misaligned access traps. `notify` returns 0, `wait32` traps. Requires only the `threads` cargo feature. |
+| E2 | What happens on a host-protected page inside a linear memory? | Load and store: clean `MemoryOutOfBounds` trap; the Store stays usable. `memory.fill`, `memory.copy`, `memory.init`: the host process is killed by a signal. Host-side `Memory::read`: the host process is killed. |
+| E5 | Can a Store with suspended fibers move between host threads? | A fiber suspended in a host import resumed on other threads. A compute loop preempted by epochs ran as 435 slices on 435 different threads and finished correctly. |
+| E6 | What does a Store per process cost, and is it reclaimed? | 39–47 µs to create a Store and memory, instantiate static busybox with 89 imports from a shared Linker, and drop. RSS flat over 20,000 iterations. In one Store: 11–18 KiB retained per instance. |
+| E7 | What is `Send`/`Sync`? | `Store<T: Send>` is `Send`; `Engine`, `Module` and `Linker<T>` are `Send + Sync`. |
+| E9 | Can Wasm → host → Wasm recursion overflow the host stack? | Yes. Wasmtime aborts the process: "execution on async fiber has overflowed its stack". Shown at the API level, not yet from a guest binary. |
+| S1 | Does host page aliasing work across Stores? | `spikes/shm-alias`, test T1: two Stores with private memories and one aliased object; atomic increments from two host threads lose no updates. |
+
+Not yet verified on Linux: E2 and E9 were run on macOS only. The source shows the same trap path for `SIGSEGV` on Linux, and that Linux has no handler for `SIGBUS` at all.
+
+## Appendix B: Parallel threads are not part of this architecture
+
+Running the threads of one process in parallel has exactly one implementation in Wasmtime: a Store per thread, all importing one Wasm `shared` memory. It is deliberately excluded.
+
+| Cost | Detail |
+|---|---|
+| Every process memory becomes `shared` | Resource limiters do not see shared-memory growth; safe accessors are unavailable; shared memories are a second-tier feature upstream. |
+| Dynamic linking | Tables and globals are per Store, so every `dlopen` must be replayed into every thread's Store before any thread can call into the new library. |
+| Fork | Needs every sibling thread stopped at a safe point to get a consistent snapshot. |
+| Kernel | Guest memory changes under every syscall, not only in shared mappings. |
+
+What is kept open:
+
+- ABI v2 binaries use real atomics and thread-safe initialisation, so the toolchain change needed later is small.
+- Kernel code never relies on "no other thread of this process is running". Only the VM layer does.
+
+## Appendix C: Prior art
+
+| System | Relevant choice | Source |
+|---|---|---|
+| lind-wasm | A Store per process on one Engine; `fork` by Asyncify unwind, copy and rewind; signals by checks inserted into the Wasm binary because engine epochs did not fit | [multi-process](https://lind-project.github.io/lind-wasm/internal/multiprocess-support/), [signals](https://lind-project.github.io/lind-wasm/internal/signals/) |
+| WALI | Signal safepoints at loop headers cost 0.5–11.3%; one native process per Wasm process | [paper](https://arxiv.org/html/2312.03858v4) |
+| WASIX | `fork` by Asyncify and store snapshot, not supported for dynamically linked modules; signals only at syscalls | [proc_fork](https://github.com/wasmerio/wasmer/blob/main/lib/wasix/src/syscalls/wasix/proc_fork.rs) |
+| Wasmtime | `wasi-threads` removed in 47; shared-memory creation off by default since 40; limiters not consulted for shared memories; epoch callbacks lose store access in 50 | [release notes](https://github.com/bytecodealliance/wasmtime/blob/main/RELEASES.md), [proposal tiers](https://github.com/bytecodealliance/wasmtime/blob/main/docs/stability-wasm-proposals.md) |
+| Emscripten | `dlopen` with threads must be mirrored on every thread before returning; still experimental | [dynamic linking](https://emscripten.org/docs/compiling/Dynamic-Linking.html) |
+| gVisor | Memory limit enforced only by the host cgroup around the sandbox; reports the limit as total memory; virtual CPU count derived from the quota | [resource model](https://gvisor.dev/docs/architecture_guide/resources/) |
+| Linux cgroup v2 | Charge at fault; OOM-kill inside the cgroup; `memory.oom.group`; `memory.events` | [cgroup-v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) |
+| libriscv | A user-mode RISC-V sandbox that runs JIT-based runtimes; decode cache and block techniques | [repository](https://github.com/libriscv/libriscv) |
+| rv32emu | RISC-V blocks translated to Wasm modules installed in the function table | [design](https://github.com/sysprog21/rv32emu/blob/HEAD/docs/wasm.md) |
+
+## Appendix D: Open questions
+
+| # | Question | Decided by |
+|---|---|---|
+| 1 | Loop-poll overhead on real workloads, and whether polls should move from postlink into the compiler | benchmark in M5 |
+| 2 | Is the SoftFloat port acceptable after an audit, or is a different base needed? | M4 |
+| 3 | Is an overcommit valve (`commit_ratio`) needed in practice? | experience after M3 |
+| 4 | Is a borrowed-address-space `vfork` worth adding for programs that call `fork` then `exec` directly? | measurement after M3 |
+| 5 | Daemon control protocol: our own, or compatible with an existing container-runtime interface? | M8 |
+| 6 | The on-disk compilation cache in a daemon: who owns the directory, whether OSes share it, and how it is evicted | M8-11 |
+| 7 | Enforced protection and stack-overflow behaviour on Linux (x86-64 and arm64) | M3 |
+| 8 | Whether to advertise optional RISC-V extensions (Zba, Zbb) once a consumer benefits | M4 |
+| 9 | How many host mappings a large OS creates, against `vm.max_map_count` | M3 |
+| 10 | Real demand for parallel threads within a process | product |
+| 11 | JavaScript: V8's simulator build, V8 on the kernel's RV64 interpreter, or an engine with a portable interpreter; and whether libuv's spawn path can use `posix_spawn` in the packaged version | M4-17 |
