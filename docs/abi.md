@@ -336,7 +336,7 @@ Rules:
 - **If a frame does not fit** between `frame_buf_top` and `frame_buf_end`, the instrumented code executes `unreachable` and the process ends with `SIGILL`. The buffer is at least 512 KiB.
 - **If the child cannot be created**, the parent is rewound with a negative `fork_result`, and `fork` returns that errno.
 - **No signal handler runs during unwind or rewind.** The kernel sets `signal_pending` only while `state` is *running*.
-- **Arguments are not preserved across a fork.** When a call is repeated during rewind, its arguments are unspecified. Only the target of an indirect call is the original one. An instrumented callee restores its parameters from its own frame; anything else that can be entered during rewind, such as a gate or the RV64 bridge, must not read them.
+- **Arguments are not preserved across a fork.** When a call is repeated during rewind, its arguments are unspecified. Only the target of an indirect call is the original one. An instrumented callee restores its parameters from its own frame; anything else that can be entered during rewind, such as a gate or the RV64 bridge, must not read them. A frame holds numbers and vectors only, so a call that can reach `fork` must not take a reference-typed argument; `postlink` rejects a module that has one.
 
 ### 8.2 What `postlink` instruments
 

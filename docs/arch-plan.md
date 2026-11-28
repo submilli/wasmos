@@ -69,12 +69,12 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-04 | One toolchain | M | Opus 5.5 | none | `ready` |
 | M0-05 | Compiler features and link checks | S | — | none | `done` |
 | M0-06 | Real atomics in libc | S | Opus 5.5 | M0-05, M0-07, M0-13 | `waiting` |
-| M0-07 | postlink foundations | M | Fable 5.2 | M0-03 | `doing` (toolchain branch `m0-07-postlink-foundations`) |
+| M0-07 | postlink foundations | M | — | M0-03 | `done` |
 | M0-08 | Rust target | S | Opus 5.5 | M0-05 | `ready` |
 | M0-09 | Signals v2 in libc | M | Fable 5.2 | M0-02 | `ready` |
 | M0-10 | Signal polls in postlink | M | Opus 5.5 | M0-07, M0-09, M0-20 | `waiting` |
 | M0-11 | Signals v2 in the kernel | M | Fable 5.2 | M0-02 | `ready` |
-| M0-12 | Dynamic-call gate in postlink | M | Fable 5.2 | M0-07 | `waiting` |
+| M0-12 | Dynamic-call gate in postlink | M | Fable 5.2 | M0-07 | `ready` |
 | M0-13 | Minimal v2 support in the current kernel | S | Opus 5.5 | M0-02 | `ready` |
 | M0-14 | `SYS_spawn` | M | Opus 5.5 | M0-02 | `ready` |
 | M0-15 | Versioned, reproducible package pipeline | M | Opus 5.5 | M0-04 | `waiting` |
@@ -83,6 +83,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-18 | Wasmtime as a fork, and the bounded host stack | M | Fable 5.2 | none | `ready` |
 | M0-19 | Switch to v2 | S | Opus 5.5 | M0-03 to M0-15, M0-20 | `waiting` |
 | M0-20 | Loop polls: engine safepoint spike and decision | M | Fable 5.2 | M0-18 | `waiting` |
+| M0-21 | DWARF after rewriting | M | Opus 5.5 | none | `ready` |
 
 **M1 — One Store per process**
 
@@ -325,6 +326,12 @@ Repo: T · Depends: M0-03 · Model: Fable 5.2
   - Read the kernel block through the imported global `submilli.__kernel_block` in every link mode, appending the import when the module lacks it. Drop the path that locates it through the exported `__submilli_kernel_block` offset and `__tls_base` (abi §6).
   - Add a test suite: unit tests, round-trip tests, and protocol tests that run fork-instrumented fixtures under the kernel.
 - **Done when:** the tests run in `T`'s CI; a rewritten module keeps its function names.
+- **Outcome:** done on 2026-11-28, toolchain commit `117fc78`. Two things differ from the text above:
+  - **The protocol tests do not use the kernel.** They run the instrumented fixtures under Wasmtime with a host that plays the kernel's part of the fork sequence, and compare call order and memory with the uninstrumented module for every combination of parent and child results. Running the same fixtures under the real kernel needs the conformance runner and is now part of M0-17.
+  - **Debug information is kept but not updated.** The name section survives a rewrite, with names added for trampolines and appended imports. DWARF sections are copied as they are, so the code offsets in them are stale for a rewritten module. That is M0-21.
+- It also fixed two defects found in review: a reference-typed argument at a call that can fork silently became null (now rejected), and a block, loop or `if` with parameters around a fork site produced an invalid module.
+- A statically linked forking binary built with this postlink imports `submilli.__kernel_block`, so it needs a kernel with M0-13.
+- Publishing it needs `submilli_version` raised in `postlink/0.1.0/tool.toml`: releases are immutable and `0.1` exists.
 
 ### M0-08 · Rust target `S`
 Repo: T, P · Depends: M0-05 · Model: Opus 5.5
@@ -400,6 +407,7 @@ Repo: K · Depends: none · Model: Opus 5.5
 ### M0-17 · Conformance content, first set `L`
 Repo: K, P · Depends: M0-16 · Model: Opus 5.5
 - **Do:** Package and run musl `libc-test` and the busybox test suite, plus focused programs for fork/exec, spawn, signals, atomics and threads. Produce expected results by running the same sources on aarch64 Linux with musl, whose layouts the ABI mirrors.
+- Include postlink's protocol fixtures (`postlink/0.1.0/src/crates/postlink/tests/protocol.rs` in `T`), built as real programs, so that unwind and rewind are exercised under the kernel and not only under the test host.
 - **Done when:** the suite runs in CI with a tracked list of known failures.
 
 ### M0-18 · Wasmtime as a fork, and the bounded host stack `M`
@@ -411,6 +419,13 @@ Repo: K · Depends: none · Model: Fable 5.2
 Repo: K, T, P · Depends: M0-03 to M0-15, M0-20 · Model: Opus 5.5
 - **Do:** Rebuild every package on v2. Republish base images. Update fixtures. The kernel now rejects v1.
 - **Done when:** no v1 artifact is referenced anywhere.
+
+### M0-21 · DWARF after rewriting `M`
+Repo: T · Depends: none · Model: Opus 5.5
+- **Why:** postlink re-encodes the code section, so the code offsets in `.debug_line` and the address ranges in `.debug_info` no longer match. Function names are unaffected; they come from the name section, which M0-07 preserves.
+- **Do:** Either rewrite the DWARF sections with the new offsets, or have postlink run before debug information is finalised. Decide which after checking what the linker can do.
+- **Done when:** `llvm-symbolizer` resolves an address inside an instrumented function and inside an untouched one to the right source line, in a module built with `-g`.
+- Not needed for the switch to v2 (M0-19).
 
 ### M0-20 · Loop polls: engine safepoint spike and decision `M`
 Repo: K · Depends: M0-18 · Model: Fable 5.2
