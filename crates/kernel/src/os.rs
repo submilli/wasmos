@@ -49,7 +49,7 @@ use crate::tty::{
 };
 use crate::vfs::{
     encode_dirent64, normalize_lexical, BaseImage, BindMount, CharDevice, KStat, ProcEntrySnapshot,
-    ProcView, ResolvedTarget, Vfs, S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG, S_IFSOCK,
+    ProcView, ResolvedTarget, Vfs, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
 };
 
 const WASM_PAGE_SIZE: u64 = 65_536;
@@ -6427,13 +6427,14 @@ fn sys_openat(
     flags: i32,
     mode: i32,
 ) -> Result<i64, Errno> {
-    let follow = (flags & O_NOFOLLOW) == 0;
+    let creat = (flags & O_CREAT) != 0;
+    let excl = (flags & O_EXCL) != 0;
+    let nofollow = (flags & O_NOFOLLOW) != 0;
+    let follow = !nofollow && !(creat && excl);
     let (norm, view) = resolve_at(caller, dirfd, path_ptr, follow)?;
     let cloexec = (flags & O_CLOEXEC) != 0;
     let accmode = flags & O_ACCMODE;
     let wants_write = accmode == O_WRONLY || accmode == O_RDWR;
-    let creat = (flags & O_CREAT) != 0;
-    let excl = (flags & O_EXCL) != 0;
     let trunc = (flags & O_TRUNC) != 0;
     let must_dir = (flags & O_DIRECTORY) != 0;
 
@@ -6444,6 +6445,14 @@ fn sys_openat(
     {
         if let Ok(target_fd) = fd_suffix.parse::<i32>() {
             return sys_dup(caller, target_fd, 0, cloexec);
+        }
+    }
+
+    if nofollow && !(creat && excl) {
+        if let Ok(st) = caller.data().vfs.stat(&norm, &view) {
+            if (st.mode & S_IFMT) == S_IFLNK {
+                return Err(Errno::Eloop);
+            }
         }
     }
 
@@ -11202,5 +11211,114 @@ mod tests {
         );
         assert_eq!(os1.budget().used(), 0);
         assert_eq!(os2.budget().used(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_cannot_escape_bind_mount_via_host_symlink_or_remove_mount_root() {
+        use std::os::unix::fs::symlink;
+
+        let bytes = fs::read(fixture_bin("busybox.wasm")).unwrap_or_default();
+        assert!(!bytes.is_empty(), "busybox.wasm must exist");
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "wasmos-mount-escape-{}-{nanos}",
+            std::process::id()
+        ));
+        let outside = root.join("outside");
+        let mount = root.join("mount");
+        let mount_sub = mount.join("sub");
+        assert!(fs::create_dir_all(&outside).is_ok());
+        assert!(fs::create_dir_all(&mount_sub).is_ok());
+
+        let secret = outside.join("secret.txt");
+        let dangling = outside.join("created_outside.txt");
+        assert!(fs::write(&secret, b"HOST_SECRET\n").is_ok());
+        assert!(fs::write(mount.join("inside.txt"), b"INSIDE_DATA\n").is_ok());
+        assert!(symlink("../outside/secret.txt", mount.join("rel_escape")).is_ok());
+        assert!(symlink(&secret, mount.join("abs_escape")).is_ok());
+        assert!(symlink("../outside/created_outside.txt", mount.join("dangling_escape")).is_ok());
+        assert!(symlink("../inside.txt", mount_sub.join("good_link")).is_ok());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        assert!(rt.is_ok());
+        let Ok(rt) = rt else {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        };
+
+        let os_res = WasmOs::new(256 << 20);
+        assert!(os_res.is_ok());
+        let Ok(os) = os_res else {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        };
+
+        let mut base = BaseImage::new();
+        let bb_arc: Arc<[u8]> = Arc::from(bytes);
+        base.insert_file("/bin/busybox", 0o755, Arc::clone(&bb_arc));
+        for applet in ["sh", "cat", "rmdir", "mv"] {
+            base.insert_symlink(&format!("/bin/{applet}"), "/bin/busybox");
+        }
+
+        let script = "\
+            if cat /mnt/rel_escape >/dev/null 2>&1; then echo LEAK_REL; exit 1; fi; \
+            if cat /mnt/abs_escape >/dev/null 2>&1; then echo LEAK_ABS; exit 1; fi; \
+            if (echo PWN > /mnt/rel_escape) 2>/dev/null; then echo WRITE_REL; exit 1; fi; \
+            if (echo PWN > /mnt/abs_escape) 2>/dev/null; then echo WRITE_ABS; exit 1; fi; \
+            if (echo PWN > /mnt/dangling_escape) 2>/dev/null; then echo WRITE_DANGLING; exit 1; fi; \
+            if rmdir /mnt 2>/dev/null; then echo RMDIR_MOUNT; exit 1; fi; \
+            if mv /mnt /mnt2 2>/dev/null; then echo MV_MOUNT; exit 1; fi; \
+            cat /mnt/sub/good_link && echo WRITTEN > /mnt/guest_out.txt && echo CONTAINED_OK\
+        ";
+
+        let cfg = VmRunConfig {
+            base_image: base,
+            binds: vec![crate::vfs::BindMount {
+                guest_prefix: "/mnt".to_string(),
+                host_root: mount.clone(),
+                read_only: false,
+            }],
+            argv: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
+            env: vec!["PATH=/bin".to_string()],
+            workdir: "/".to_string(),
+            interactive_tty: false,
+            raw_host_tty: false,
+            initial_winsize: WinSize::default(),
+            initial_stdin: Vec::new(),
+            network: crate::net::NetworkConfig::default(),
+        };
+
+        let run_res = rt.block_on(os.run_vm(cfg, None, None));
+        assert!(run_res.is_ok(), "mount containment VM failed: {run_res:?}");
+        if let Ok(out) = run_res {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.exit_code, 0,
+                "guest script failed ({}):\nstdout: {stdout}\nstderr: {stderr}",
+                out.exit_code
+            );
+            assert!(stdout.contains("INSIDE_DATA"), "missing internal symlink read: {stdout}");
+            assert!(stdout.contains("CONTAINED_OK"), "missing CONTAINED_OK: {stdout}");
+            assert!(!stdout.contains("HOST_SECRET"), "host secret leaked into stdout!");
+        }
+
+        assert_eq!(fs::read(&secret).ok().as_deref(), Some(b"HOST_SECRET\n".as_slice()));
+        assert!(!dangling.exists(), "dangling symlink must not create outside file");
+        assert!(mount.exists(), "mount root directory must still exist on host");
+        assert_eq!(
+            fs::read(mount.join("guest_out.txt")).ok().as_deref(),
+            Some(b"WRITTEN\n".as_slice())
+        );
+        assert_eq!(os.budget().used(), 0);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

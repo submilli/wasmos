@@ -2,10 +2,11 @@
 //! `.tar` / `.tar.gz` / OCI whiteout layer loading, sandboxed host bind mounts,
 //! and synthetic `/dev` and `/proc` filesystems.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{Cursor, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, PathBuf};
 use std::sync::Arc;
 
 use flate2::read::GzDecoder;
@@ -696,6 +697,7 @@ impl Vfs {
                 );
             }
         }
+        let host_root = fs::canonicalize(&host_root).unwrap_or(host_root);
         self.binds.push(BindMount {
             guest_prefix: norm,
             host_root,
@@ -756,6 +758,11 @@ impl Vfs {
             let next = join_clean(&cur, seg);
             let should_follow = !is_last || follow_last;
 
+            if let Some(resolved) = self.resolve_bind_step(&next, should_follow, symlinks)? {
+                cur = resolved.guest_path;
+                continue;
+            }
+
             if should_follow {
                 if let Some(link_target) = self.read_symlink_raw(&next, proc_view) {
                     *symlinks = symlinks.saturating_add(1);
@@ -809,38 +816,69 @@ impl Vfs {
         None
     }
 
-    fn match_bind(&self, norm_path: &str) -> Option<(usize, PathBuf, bool)> {
+    fn is_mount_root(&self, norm_path: &str) -> bool {
+        self.binds.iter().any(|b| b.guest_prefix == norm_path)
+    }
+
+    fn is_mount_or_ancestor(&self, norm_path: &str) -> bool {
+        self.binds.iter().any(|b| {
+            b.guest_prefix == norm_path
+                || norm_path == "/"
+                || b.guest_prefix
+                    .strip_prefix(norm_path)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    fn match_bind_mount<'a>(&'a self, norm_path: &'a str) -> Option<(usize, &'a BindMount, &'a str)> {
         for (idx, b) in self.binds.iter().enumerate() {
             if norm_path == b.guest_prefix {
-                return Some((idx, b.host_root.clone(), b.read_only));
+                return Some((idx, b, ""));
             }
-            let prefix_slash = if b.guest_prefix == "/" {
-                "/".to_string()
-            } else {
-                format!("{}/", b.guest_prefix)
-            };
-            if let Some(rel) = norm_path.strip_prefix(&prefix_slash) {
-                let mut host = b.host_root.clone();
-                for comp in Path::new(rel).components() {
-                    if let Component::Normal(os) = comp {
-                        host.push(os);
-                    }
+            if b.guest_prefix == "/" {
+                if let Some(rel) = norm_path.strip_prefix('/') {
+                    return Some((idx, b, rel));
                 }
-                return Some((idx, host, b.read_only));
+            } else if let Some(rest) = norm_path.strip_prefix(&b.guest_prefix) {
+                if let Some(rel) = rest.strip_prefix('/') {
+                    return Some((idx, b, rel));
+                }
             }
         }
         None
+    }
+
+    fn resolve_bind_step(
+        &self,
+        norm_path: &str,
+        follow_last: bool,
+        symlinks: &mut usize,
+    ) -> Result<Option<ResolvedBind>, Errno> {
+        let Some((mount_idx, bind, rel_path)) = self.match_bind_mount(norm_path) else {
+            return Ok(None);
+        };
+        resolve_in_bind(mount_idx, bind, rel_path, follow_last, symlinks).map(Some)
+    }
+
+    fn resolve_bind_following(&self, norm_path: &str) -> Result<Option<ResolvedBind>, Errno> {
+        let mut symlinks = 0_usize;
+        self.resolve_bind_step(norm_path, true, &mut symlinks)
+    }
+
+    fn resolve_bind_nofollow(&self, norm_path: &str) -> Result<Option<ResolvedBind>, Errno> {
+        let mut symlinks = 0_usize;
+        self.resolve_bind_step(norm_path, false, &mut symlinks)
     }
 
     pub fn lookup(&self, norm_path: &str, proc_view: &ProcView) -> Result<ResolvedTarget, Errno> {
         if norm_path == "/proc" || norm_path.starts_with("/proc/") {
             return lookup_proc(norm_path, proc_view);
         }
-        if let Some((mount_idx, host_path, read_only)) = self.match_bind(norm_path) {
+        if let Some(b) = self.resolve_bind_following(norm_path)? {
             return Ok(ResolvedTarget::HostBind {
-                mount_idx,
-                host_path,
-                read_only,
+                mount_idx: b.mount_idx,
+                host_path: b.host_path,
+                read_only: b.read_only,
             });
         }
         match self.nodes.get(norm_path) {
@@ -851,6 +889,23 @@ impl Vfs {
     }
 
     pub fn stat(&self, norm_path: &str, proc_view: &ProcView) -> Result<KStat, Errno> {
+        if let Some(b) = self.resolve_bind_nofollow(norm_path)? {
+            let meta = fs::symlink_metadata(&b.host_path).map_err(io_to_errno)?;
+            let mode = if meta.is_dir() {
+                S_IFDIR | 0o755
+            } else if meta.file_type().is_symlink() {
+                S_IFLNK | 0o777
+            } else {
+                S_IFREG | 0o755
+            };
+            return Ok(KStat::synthetic(
+                hash_ino(norm_path),
+                mode,
+                meta.len(),
+                0,
+                1_700_000_000,
+            ));
+        }
         match self.lookup(norm_path, proc_view)? {
             ResolvedTarget::CharDev(dev) => {
                 let (ino, mode) = match self.nodes.get(norm_path) {
@@ -949,12 +1004,15 @@ impl Vfs {
     }
 
     pub fn readlink(&self, norm_path: &str, proc_view: &ProcView) -> Result<String, Errno> {
+        if let Some(b) = self.resolve_bind_nofollow(norm_path)? {
+            if b.is_mount_root {
+                return Err(Errno::Einval);
+            }
+            let target = fs::read_link(b.host_path).map_err(io_to_errno)?;
+            return Ok(target.to_string_lossy().into_owned());
+        }
         if let Some(target) = self.read_symlink_raw(norm_path, proc_view) {
             return Ok(target);
-        }
-        if let Some((_, host_path, _)) = self.match_bind(norm_path) {
-            let target = fs::read_link(host_path).map_err(io_to_errno)?;
-            return Ok(target.to_string_lossy().into_owned());
         }
         if self.nodes.contains_key(norm_path) {
             return Err(Errno::Einval);
@@ -1022,17 +1080,40 @@ impl Vfs {
         if norm_path.starts_with("/proc") {
             return Err(Errno::Eacces);
         }
-        if let Some((_, host_path, read_only)) = self.match_bind(norm_path) {
-            if read_only {
-                return Err(Errno::Erofs);
+        if self.match_bind_mount(norm_path).is_some() {
+            if exclusive {
+                if let Some(nofollow) = self.resolve_bind_nofollow(norm_path)? {
+                    if nofollow.read_only {
+                        return Err(Errno::Erofs);
+                    }
+                    if nofollow.is_mount_root || fs::symlink_metadata(&nofollow.host_path).is_ok() {
+                        return Err(Errno::Eexist);
+                    }
+                }
             }
-            if exclusive && host_path.exists() {
-                return Err(Errno::Eexist);
+            if let Some(b) = self.resolve_bind_following(norm_path)? {
+                if b.read_only {
+                    return Err(Errno::Erofs);
+                }
+                match fs::symlink_metadata(&b.host_path) {
+                    Ok(meta) => {
+                        if meta.is_dir() {
+                            return Err(Errno::Eisdir);
+                        }
+                        if exclusive {
+                            return Err(Errno::Eexist);
+                        }
+                        if truncate {
+                            fs::write(&b.host_path, b"").map_err(io_to_errno)?;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        fs::write(&b.host_path, b"").map_err(io_to_errno)?;
+                    }
+                    Err(err) => return Err(io_to_errno(err)),
+                }
+                return Ok(());
             }
-            if truncate || !host_path.exists() {
-                fs::write(host_path, b"").map_err(io_to_errno)?;
-            }
-            return Ok(());
         }
 
         if let Some(existing) = self.nodes.get_mut(norm_path) {
@@ -1080,14 +1161,19 @@ impl Vfs {
         if norm_path.starts_with("/proc") {
             return Err(Errno::Eacces);
         }
-        if let Some((_, host_path, read_only)) = self.match_bind(norm_path) {
-            if read_only {
+        if let Some(b) = self.resolve_bind_following(norm_path)? {
+            if b.read_only {
                 return Err(Errno::Erofs);
             }
-            let mut cur = if host_path.exists() {
-                fs::read(&host_path).map_err(io_to_errno)?
-            } else {
-                Vec::new()
+            let mut cur = match fs::symlink_metadata(&b.host_path) {
+                Ok(meta) => {
+                    if meta.is_dir() {
+                        return Err(Errno::Eisdir);
+                    }
+                    fs::read(&b.host_path).map_err(io_to_errno)?
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(err) => return Err(io_to_errno(err)),
             };
             let pos = if append {
                 cur.len()
@@ -1101,7 +1187,7 @@ impl Vfs {
             if let Some(dst) = cur.get_mut(pos..end) {
                 dst.copy_from_slice(data);
             }
-            fs::write(&host_path, &cur).map_err(io_to_errno)?;
+            fs::write(&b.host_path, &cur).map_err(io_to_errno)?;
             return Ok((data.len(), u64::try_from(end).unwrap_or(0)));
         }
 
@@ -1142,13 +1228,17 @@ impl Vfs {
 
     pub fn truncate_file(&mut self, norm_path: &str, length: u64) -> Result<(), Errno> {
         let new_len = usize::try_from(length).map_err(|_| Errno::Einval)?;
-        if let Some((_, host_path, read_only)) = self.match_bind(norm_path) {
-            if read_only {
+        if let Some(b) = self.resolve_bind_following(norm_path)? {
+            if b.read_only {
                 return Err(Errno::Erofs);
+            }
+            let meta = fs::symlink_metadata(&b.host_path).map_err(io_to_errno)?;
+            if meta.is_dir() {
+                return Err(Errno::Eisdir);
             }
             let f = fs::OpenOptions::new()
                 .write(true)
-                .open(host_path)
+                .open(&b.host_path)
                 .map_err(io_to_errno)?;
             f.set_len(length).map_err(io_to_errno)?;
             return Ok(());
@@ -1172,11 +1262,14 @@ impl Vfs {
         if norm_path.starts_with("/proc") {
             return Err(Errno::Eacces);
         }
-        if let Some((_, host_path, read_only)) = self.match_bind(norm_path) {
-            if read_only {
+        if let Some(b) = self.resolve_bind_nofollow(norm_path)? {
+            if b.read_only {
                 return Err(Errno::Erofs);
             }
-            return fs::create_dir(host_path).map_err(io_to_errno);
+            if b.is_mount_root {
+                return Err(Errno::Eexist);
+            }
+            return fs::create_dir(b.host_path).map_err(io_to_errno);
         }
         if self.nodes.contains_key(norm_path) {
             return Err(Errno::Eexist);
@@ -1202,17 +1295,27 @@ impl Vfs {
     }
 
     pub fn unlink(&mut self, norm_path: &str, remove_dir: bool) -> Result<(), Errno> {
-        if norm_path == "/" || norm_path.starts_with("/proc") || norm_path.starts_with("/dev") {
+        if norm_path == "/"
+            || norm_path.starts_with("/proc")
+            || norm_path.starts_with("/dev")
+            || self.is_mount_root(norm_path)
+        {
             return Err(Errno::Eperm);
         }
-        if let Some((_, host_path, read_only)) = self.match_bind(norm_path) {
-            if read_only {
+        if let Some(b) = self.resolve_bind_nofollow(norm_path)? {
+            if b.is_mount_root {
+                return Err(Errno::Eperm);
+            }
+            if b.read_only {
                 return Err(Errno::Erofs);
             }
             return if remove_dir {
-                fs::remove_dir(host_path).map_err(io_to_errno)
+                if b.final_is_symlink {
+                    return Err(Errno::Enotdir);
+                }
+                fs::remove_dir(b.host_path).map_err(io_to_errno)
             } else {
-                fs::remove_file(host_path).map_err(io_to_errno)
+                fs::remove_file(b.host_path).map_err(io_to_errno)
             };
         }
         match self.nodes.get(norm_path).ok_or(Errno::Enoent)? {
@@ -1238,10 +1341,14 @@ impl Vfs {
     /// Moves an open regular VFS file to a hidden orphan path (`/.unlinked/<ino>`) so existing
     /// open file descriptors continue reading/writing/seeking until the last `fd` closes.
     pub fn move_to_unlinked(&mut self, norm_path: &str) -> Result<String, Errno> {
-        if norm_path == "/" || norm_path.starts_with("/proc") || norm_path.starts_with("/dev") {
+        if norm_path == "/"
+            || norm_path.starts_with("/proc")
+            || norm_path.starts_with("/dev")
+            || self.is_mount_root(norm_path)
+        {
             return Err(Errno::Eperm);
         }
-        if self.match_bind(norm_path).is_some() {
+        if self.match_bind_mount(norm_path).is_some() {
             self.unlink(norm_path, false)?;
             return Err(Errno::Exdev);
         }
@@ -1269,22 +1376,36 @@ impl Vfs {
     }
 
     pub fn rename(&mut self, old_norm: &str, new_norm: &str) -> Result<(), Errno> {
-        if old_norm == "/" || new_norm == "/" || old_norm.starts_with("/proc") || new_norm.starts_with("/proc") {
+        if old_norm == "/"
+            || new_norm == "/"
+            || old_norm.starts_with("/proc")
+            || new_norm.starts_with("/proc")
+            || self.is_mount_or_ancestor(old_norm)
+            || self.is_mount_or_ancestor(new_norm)
+        {
             return Err(Errno::Eperm);
         }
         if old_norm == new_norm {
             return Ok(());
         }
-        if let (Some((m1, h1, ro1)), Some((m2, h2, ro2))) =
-            (self.match_bind(old_norm), self.match_bind(new_norm))
-        {
-            if ro1 || ro2 {
-                return Err(Errno::Erofs);
+        match (
+            self.resolve_bind_nofollow(old_norm)?,
+            self.resolve_bind_nofollow(new_norm)?,
+        ) {
+            (Some(b1), Some(b2)) => {
+                if b1.is_mount_root || b2.is_mount_root {
+                    return Err(Errno::Eperm);
+                }
+                if b1.read_only || b2.read_only {
+                    return Err(Errno::Erofs);
+                }
+                if b1.mount_idx == b2.mount_idx {
+                    return fs::rename(b1.host_path, b2.host_path).map_err(io_to_errno);
+                }
+                return Err(Errno::Exdev);
             }
-            if m1 == m2 {
-                return fs::rename(h1, h2).map_err(io_to_errno);
-            }
-            return Err(Errno::Exdev);
+            (Some(_), None) | (None, Some(_)) => return Err(Errno::Exdev),
+            (None, None) => {}
         }
         let (new_parent, _) = split_parent(new_norm).ok_or(Errno::Einval)?;
         if !matches!(self.nodes.get(new_parent), Some(VfsNode::Dir { .. })) {
@@ -1316,6 +1437,23 @@ impl Vfs {
         if link_norm.starts_with("/proc") {
             return Err(Errno::Eacces);
         }
+        if let Some(b) = self.resolve_bind_nofollow(link_norm)? {
+            if b.read_only {
+                return Err(Errno::Erofs);
+            }
+            if b.is_mount_root {
+                return Err(Errno::Eexist);
+            }
+            #[cfg(unix)]
+            {
+                return std::os::unix::fs::symlink(target, &b.host_path).map_err(io_to_errno);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = target;
+                return Err(Errno::Eopnotsupp);
+            }
+        }
         if self.nodes.contains_key(link_norm) {
             return Err(Errno::Eexist);
         }
@@ -1336,6 +1474,13 @@ impl Vfs {
     }
 
     pub fn chmod(&mut self, norm_path: &str, new_mode: u32) -> Result<(), Errno> {
+        if let Some(b) = self.resolve_bind_following(norm_path)? {
+            if b.read_only {
+                return Err(Errno::Erofs);
+            }
+            let _ = fs::symlink_metadata(&b.host_path).map_err(io_to_errno)?;
+            return Ok(());
+        }
         match self.nodes.get_mut(norm_path).ok_or(Errno::Enoent)? {
             VfsNode::Dir { mode, .. } | VfsNode::File { mode, .. } | VfsNode::Socket { mode, .. } => {
                 *mode = new_mode & 0o7777;
@@ -1348,6 +1493,9 @@ impl Vfs {
     pub fn create_unix_socket(&mut self, norm_path: &str, mode: u32) -> Result<(), Errno> {
         if norm_path.starts_with("/proc") || norm_path.starts_with("/dev") {
             return Err(Errno::Eacces);
+        }
+        if self.match_bind_mount(norm_path).is_some() {
+            return Err(Errno::Eopnotsupp);
         }
         if self.nodes.contains_key(norm_path) {
             return Err(Errno::Eaddrinuse);
@@ -1453,6 +1601,136 @@ impl Vfs {
             }
         }
     }
+}
+
+struct ResolvedBind {
+    mount_idx: usize,
+    host_path: PathBuf,
+    guest_path: String,
+    read_only: bool,
+    is_mount_root: bool,
+    final_is_symlink: bool,
+}
+
+enum BindPathStep {
+    Cur,
+    Parent,
+    Normal(OsString),
+}
+
+/// Resolves `rel_path` strictly inside `bind.host_root`, walking component by
+/// component without following host symlinks outside the canonical mount root.
+fn resolve_in_bind(
+    mount_idx: usize,
+    bind: &BindMount,
+    rel_path: &str,
+    follow_last: bool,
+    symlinks: &mut usize,
+) -> Result<ResolvedBind, Errno> {
+    let canon_root = fs::canonicalize(&bind.host_root).map_err(io_to_errno)?;
+    let mut queue: VecDeque<BindPathStep> = VecDeque::new();
+    for seg in rel_path.split('/').filter(|s| !s.is_empty()) {
+        match seg {
+            "." => queue.push_back(BindPathStep::Cur),
+            ".." => queue.push_back(BindPathStep::Parent),
+            other => queue.push_back(BindPathStep::Normal(OsString::from(other))),
+        }
+    }
+
+    let mut rel_stack: Vec<OsString> = Vec::new();
+    let mut cur_host = canon_root.clone();
+    let mut final_is_symlink = false;
+
+    while let Some(step) = queue.pop_front() {
+        let is_last = queue.is_empty();
+        match step {
+            BindPathStep::Cur => {}
+            BindPathStep::Parent => {
+                if rel_stack.pop().is_none() {
+                    return Err(Errno::Eacces);
+                }
+                let _ = cur_host.pop();
+            }
+            BindPathStep::Normal(seg) => {
+                if let Some(s) = seg.to_str() {
+                    if s.contains('/') || s.contains('\0') {
+                        return Err(Errno::Einval);
+                    }
+                }
+                let candidate = cur_host.join(&seg);
+                match fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let should_follow = !is_last || follow_last;
+                        if should_follow {
+                            *symlinks = symlinks.saturating_add(1);
+                            if *symlinks > MAX_SYMLINKS {
+                                return Err(Errno::Eloop);
+                            }
+                            let target = fs::read_link(&candidate).map_err(io_to_errno)?;
+                            if target.is_absolute() {
+                                return Err(Errno::Eacces);
+                            }
+                            let mut expanded = Vec::new();
+                            for comp in target.components() {
+                                match comp {
+                                    Component::RootDir | Component::Prefix(_) => {
+                                        return Err(Errno::Eacces);
+                                    }
+                                    Component::CurDir => expanded.push(BindPathStep::Cur),
+                                    Component::ParentDir => expanded.push(BindPathStep::Parent),
+                                    Component::Normal(part) => {
+                                        expanded.push(BindPathStep::Normal(part.to_os_string()));
+                                    }
+                                }
+                            }
+                            for item in expanded.into_iter().rev() {
+                                queue.push_front(item);
+                            }
+                        } else {
+                            rel_stack.push(seg);
+                            cur_host = candidate;
+                            final_is_symlink = true;
+                        }
+                    }
+                    Ok(meta) => {
+                        if !is_last && !meta.is_dir() {
+                            return Err(Errno::Enotdir);
+                        }
+                        rel_stack.push(seg);
+                        cur_host = candidate;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        if is_last {
+                            rel_stack.push(seg);
+                            cur_host = candidate;
+                        } else {
+                            return Err(Errno::Enoent);
+                        }
+                    }
+                    Err(err) => return Err(io_to_errno(err)),
+                }
+            }
+        }
+    }
+
+    if !cur_host.starts_with(&canon_root) {
+        return Err(Errno::Eacces);
+    }
+
+    let mut guest_path = bind.guest_prefix.clone();
+    for seg in &rel_stack {
+        let seg_str = seg.to_str().ok_or(Errno::Eacces)?;
+        guest_path = join_clean(&guest_path, seg_str);
+    }
+
+    Ok(ResolvedBind {
+        mount_idx,
+        host_path: cur_host,
+        guest_path,
+        read_only: bind.read_only,
+        is_mount_root: rel_stack.is_empty(),
+        final_is_symlink,
+    })
 }
 
 fn lookup_proc(norm_path: &str, view: &ProcView) -> Result<ResolvedTarget, Errno> {
@@ -1765,5 +2043,191 @@ fn io_to_errno(err: std::io::Error) -> Errno {
         ErrorKind::IsADirectory => Errno::Eisdir,
         ErrorKind::NotADirectory => Errno::Enotdir,
         _ => Errno::Eio,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use wasmos_abi::Errno;
+
+    use super::{BaseImage, ProcView, Vfs};
+    use crate::budget::MemoryBudget;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Option<Self> {
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "wasmos-vfs-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).ok()?;
+            Some(Self(dir))
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn empty_proc_view() -> ProcView {
+        ProcView {
+            current_pid: 1,
+            mem_total_bytes: 64 << 20,
+            mem_used_bytes: 0,
+            uptime_secs: 0,
+            procs: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_mount_blocks_host_symlink_escapes_and_root_removal() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDirGuard::new("x02");
+        assert!(root.is_some(), "failed to create temp test dir");
+        let Some(root) = root else { return };
+        let outside = root.0.join("outside");
+        let outside_sub = outside.join("subdir");
+        let mount = root.0.join("mount");
+        let mount_sub = mount.join("sub");
+        assert!(fs::create_dir_all(&outside_sub).is_ok());
+        assert!(fs::create_dir_all(&mount_sub).is_ok());
+
+        let secret = outside.join("secret.txt");
+        let nested_secret = outside_sub.join("nested.txt");
+        let dangling_target = outside.join("should_not_exist.txt");
+        let inside = mount.join("inside.txt");
+        let child = mount_sub.join("child.txt");
+        assert!(fs::write(&secret, b"TOP_SECRET").is_ok());
+        assert!(fs::write(&nested_secret, b"NESTED_SECRET").is_ok());
+        assert!(fs::write(&inside, b"INSIDE_OK").is_ok());
+        assert!(fs::write(&child, b"CHILD_OK").is_ok());
+
+        // Escaping symlinks (relative, absolute, directory, dangling, chained)
+        assert!(symlink("../outside/secret.txt", mount.join("rel_escape")).is_ok());
+        assert!(symlink(&secret, mount.join("abs_escape")).is_ok());
+        assert!(symlink("../outside", mount.join("dir_escape")).is_ok());
+        assert!(symlink(&outside, mount.join("abs_dir_escape")).is_ok());
+        assert!(symlink("../outside/should_not_exist.txt", mount.join("dangling_escape")).is_ok());
+        assert!(symlink("chain_hop", mount.join("chain_escape")).is_ok());
+        assert!(symlink("../outside/secret.txt", mount.join("chain_hop")).is_ok());
+        assert!(symlink("loop_b", mount.join("loop_a")).is_ok());
+        assert!(symlink("loop_a", mount.join("loop_b")).is_ok());
+
+        // Valid in-mount relative symlinks
+        assert!(symlink("../inside.txt", mount_sub.join("good_link")).is_ok());
+        assert!(symlink("sub", mount.join("good_dir_link")).is_ok());
+
+        let base = BaseImage::new();
+        let budget = MemoryBudget::new(64 << 20);
+        let mut vfs = Vfs::from_base_image(&base, budget);
+        vfs.add_bind_mount("/mnt", mount.clone(), false);
+        let view = empty_proc_view();
+
+        // 1. Reading through any escaping symlink must fail.
+        for bad in [
+            "/mnt/rel_escape",
+            "/mnt/abs_escape",
+            "/mnt/dir_escape/secret.txt",
+            "/mnt/abs_dir_escape/secret.txt",
+            "/mnt/dir_escape/subdir/nested.txt",
+            "/mnt/chain_escape",
+        ] {
+            let resolved_ok = vfs
+                .resolve_path("/", bad, true, &view)
+                .and_then(|p| vfs.read_all(&p, &view));
+            assert!(resolved_ok.is_err(), "expected escape read of {bad} to fail, got {resolved_ok:?}");
+            assert!(
+                vfs.read_all(bad, &view).is_err(),
+                "expected direct read_all({bad}) to fail"
+            );
+            assert!(
+                vfs.read_at(bad, 0, 64, &view).is_err(),
+                "expected direct read_at({bad}) to fail"
+            );
+        }
+
+        // 2. Writing / creating / truncating through any escaping symlink must fail
+        //    and leave outside files completely untouched.
+        for bad in [
+            "/mnt/rel_escape",
+            "/mnt/abs_escape",
+            "/mnt/dir_escape/secret.txt",
+            "/mnt/dir_escape/new_outside.txt",
+            "/mnt/dangling_escape",
+            "/mnt/chain_escape",
+        ] {
+            assert!(
+                vfs.ensure_file(bad, 0o644, true, false).is_err(),
+                "expected ensure_file({bad}) to fail"
+            );
+            assert!(
+                vfs.write_at(bad, 0, b"PWNED", false).is_err(),
+                "expected write_at({bad}) to fail"
+            );
+            assert!(
+                vfs.truncate_file(bad, 0).is_err(),
+                "expected truncate_file({bad}) to fail"
+            );
+        }
+        assert_eq!(fs::read(&secret).ok().as_deref(), Some(b"TOP_SECRET".as_slice()));
+        assert!(!dangling_target.exists(), "dangling escape created outside file");
+        assert!(!outside.join("new_outside.txt").exists(), "dir escape created outside file");
+
+        // 3. Directory listing, mkdir, unlink, rename, stat, readlink through escaping dir symlinks must fail.
+        assert!(vfs.readdir("/mnt/dir_escape", &view).is_err());
+        assert!(vfs.readdir("/mnt/abs_dir_escape", &view).is_err());
+        assert!(vfs.mkdir("/mnt/dir_escape/newdir", 0o755).is_err());
+        assert!(!outside.join("newdir").exists());
+        assert!(vfs.unlink("/mnt/dir_escape/secret.txt", false).is_err());
+        assert!(secret.exists());
+        assert!(vfs.rename("/mnt/dir_escape/secret.txt", "/mnt/stolen.txt").is_err());
+        assert!(vfs.rename("/mnt/inside.txt", "/mnt/dir_escape/escaped.txt").is_err());
+        assert!(vfs.stat("/mnt/dir_escape/secret.txt", &view).is_err());
+        assert!(vfs.readlink("/mnt/dir_escape/secret.txt", &view).is_err());
+
+        // 4. Symlink loop returns ELOOP.
+        assert_eq!(vfs.resolve_path("/", "/mnt/loop_a", true, &view), Err(Errno::Eloop));
+
+        // 5. Removing or renaming the mount root itself must be refused.
+        assert!(vfs.unlink("/mnt", true).is_err(), "rmdir on mount root must fail");
+        assert!(vfs.unlink("/mnt", false).is_err(), "unlink on mount root must fail");
+        assert!(vfs.move_to_unlinked("/mnt").is_err(), "move_to_unlinked on mount root must fail");
+        assert!(vfs.rename("/mnt", "/mnt_moved").is_err(), "renaming mount root must fail");
+        assert!(vfs.rename("/tmp", "/mnt").is_err(), "renaming onto mount root must fail");
+        assert!(mount.exists(), "host mount root directory must still exist");
+
+        // 6. Valid in-mount reads, writes, internal symlinks, and escaping mount via guest `..` still work.
+        let good_link_path = vfs.resolve_path("/", "/mnt/sub/good_link", true, &view);
+        assert_eq!(good_link_path.as_deref(), Ok("/mnt/inside.txt"));
+        assert_eq!(
+            vfs.read_all("/mnt/sub/good_link", &view).ok().as_deref(),
+            Some(b"INSIDE_OK".as_slice())
+        );
+        assert_eq!(
+            vfs.read_all("/mnt/good_dir_link/child.txt", &view).ok().as_deref(),
+            Some(b"CHILD_OK".as_slice())
+        );
+        assert_eq!(vfs.resolve_path("/mnt", "..", true, &view).as_deref(), Ok("/"));
+        assert!(vfs.ensure_file("/mnt/created.txt", 0o644, false, true).is_ok());
+        assert!(vfs.write_at("/mnt/created.txt", 0, b"HELLO", false).is_ok());
+        assert_eq!(fs::read(mount.join("created.txt")).ok().as_deref(), Some(b"HELLO".as_slice()));
+
+        // 7. Unlinking the escaping symlink itself inside `/mnt` succeeds without touching outside target.
+        assert!(vfs.unlink("/mnt/rel_escape", false).is_ok());
+        assert!(!mount.join("rel_escape").exists());
+        assert_eq!(fs::read(&secret).ok().as_deref(), Some(b"TOP_SECRET".as_slice()));
     }
 }
