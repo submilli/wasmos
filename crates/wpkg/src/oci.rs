@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tar::Archive;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
-use crate::model::{OciManifest, PackageIndex};
+use crate::model::{OciManifest, PackageIndex, ABI_LABEL_KEY, LEGACY_ABI_MAJOR};
 
 const MAX_MANIFEST_BYTES: u64 = 8 << 20;
 const MAX_LAYER_BYTES: u64 = 512 << 20;
@@ -27,11 +27,12 @@ const ACCEPT_MANIFEST: &str = concat!(
     "application/vnd.docker.distribution.manifest.list.v2+json"
 );
 
-/// Pulled OCI package artifact (verified against its manifest layer digest).
+/// Pulled OCI package artifact (verified against its manifest & layer SHA-256 digests).
 pub struct PulledPackage {
     pub image_ref: String,
     pub manifest_digest: String,
     pub layer_digest: String,
+    pub abi_major: Option<u32>,
     pub layer_tar_gz: Vec<u8>,
 }
 
@@ -77,9 +78,10 @@ impl OciClient {
         &self.org
     }
 
-    /// Pulls `<registry>/<org>/index:latest` and extracts `index.json`.
-    pub fn fetch_index(&self) -> Result<PackageIndex, String> {
-        let pulled = self.pull_package("index", "latest")?;
+    /// Pulls `<registry>/<org>/index:v<abi_major>` and extracts & validates `index.json`.
+    pub fn fetch_index(&self, abi_major: u32) -> Result<PackageIndex, String> {
+        let tag = format!("v{abi_major}");
+        let pulled = self.pull_package("index", &tag, Some(abi_major))?;
         let gz = GzDecoder::new(Cursor::new(&pulled.layer_tar_gz));
         let mut archive = Archive::new(gz);
         let entries = archive
@@ -100,19 +102,34 @@ impl OciClient {
                     .map_err(|e| format!("failed reading index.json: {e}"))?;
                 let index: PackageIndex = serde_json::from_slice(&raw)
                     .map_err(|e| format!("failed parsing index.json: {e}"))?;
+                if index.abi != abi_major {
+                    return Err(format!(
+                        "ABI mismatch: package index declares ABI v{}, expected ABI v{abi_major}",
+                        index.abi
+                    ));
+                }
                 return Ok(index);
             }
         }
         Err("index archive did not contain `index.json`".to_string())
     }
 
-    /// Pulls `<registry>/<org>/<name>:<tag>` and verifies the gzip layer SHA-256 digest.
-    pub fn pull_package(&self, name: &str, tag: &str) -> Result<PulledPackage, String> {
+    /// Pulls `<registry>/<org>/<name>:<tag>` (or `@sha256:...` digest), enforces
+    /// `org.wasmos.abi == expected_abi` when provided, and verifies manifest & layer digests.
+    pub fn pull_package(
+        &self,
+        name: &str,
+        tag_or_digest: &str,
+        expected_abi: Option<u32>,
+    ) -> Result<PulledPackage, String> {
         let repo = format!("{}/{}", self.org, name);
         let mut auth_header: Option<String> = None;
 
         let (mut manifest_bytes, mut manifest) =
-            self.fetch_manifest(&repo, tag, &mut auth_header)?;
+            self.fetch_manifest(&repo, tag_or_digest, &mut auth_header)?;
+        if tag_or_digest.starts_with("sha256:") {
+            verify_digest(&manifest_bytes, tag_or_digest)?;
+        }
         let mut manifest_digest = format!("sha256:{}", sha256_hex(&manifest_bytes));
 
         // If the registry returned a multi-arch OCI image index, pick `linux/wasm64`.
@@ -129,7 +146,10 @@ impl OciClient {
                     }
                 })
                 .ok_or_else(|| {
-                    format!("{}/{repo}:{tag} has no `linux/wasm64` manifest", self.registry)
+                    format!(
+                        "{}/{repo} ({tag_or_digest}) has no `linux/wasm64` manifest",
+                        self.registry
+                    )
                 })?;
             let (sub_bytes, sub_manifest) =
                 self.fetch_manifest(&repo, &wasm64_digest, &mut auth_header)?;
@@ -140,21 +160,60 @@ impl OciClient {
         }
         let _ = manifest_bytes;
 
+        let abi_major = match manifest.annotations.get(ABI_LABEL_KEY) {
+            Some(raw) => {
+                let parsed = raw.trim().parse::<u32>().map_err(|_| {
+                    format!(
+                        "invalid `{ABI_LABEL_KEY}` annotation `{raw}` in manifest {repo} ({tag_or_digest})"
+                    )
+                })?;
+                if parsed == 0 {
+                    return Err(format!(
+                        "invalid `{ABI_LABEL_KEY}` annotation `0` in manifest {repo} ({tag_or_digest})"
+                    ));
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+
+        if let Some(want_abi) = expected_abi {
+            match abi_major {
+                Some(got) if got != want_abi => {
+                    return Err(format!(
+                        "ABI mismatch: package `{name}` ({tag_or_digest}) is ABI v{got}, cannot install into ABI v{want_abi} image"
+                    ));
+                }
+                None if want_abi > LEGACY_ABI_MAJOR => {
+                    return Err(format!(
+                        "ABI mismatch: package `{name}` ({tag_or_digest}) has no `{ABI_LABEL_KEY}` annotation (legacy ABI v1), cannot install into ABI v{want_abi} image"
+                    ));
+                }
+                _ => {}
+            }
+        }
+
         let layer = manifest
             .layers
             .first()
-            .ok_or_else(|| format!("manifest {repo}:{tag} contains no layers"))?;
+            .ok_or_else(|| format!("manifest {repo} ({tag_or_digest}) contains no layers"))?;
         if layer.media_type.contains("zstd") {
             return Err(format!(
-                "unsupported zstd layer in package {repo}:{tag} (expected gzip tar)"
+                "unsupported zstd layer in package {repo} ({tag_or_digest}) (expected gzip tar)"
             ));
         }
 
         let blob = self.fetch_blob_verified(&repo, &layer.digest, &mut auth_header)?;
+        let image_ref = if tag_or_digest.starts_with("sha256:") {
+            format!("{}/{repo}@{tag_or_digest}", self.registry)
+        } else {
+            format!("{}/{repo}:{tag_or_digest}", self.registry)
+        };
         Ok(PulledPackage {
-            image_ref: format!("{}/{repo}:{tag}", self.registry),
+            image_ref,
             manifest_digest,
             layer_digest: layer.digest.clone(),
+            abi_major,
             layer_tar_gz: blob,
         })
     }

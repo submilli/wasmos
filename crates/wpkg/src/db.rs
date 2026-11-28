@@ -2,13 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::GzDecoder;
 use tar::{Archive, EntryType};
 
-use crate::model::{EmbeddedPkgMeta, InstalledPackage, PackageIndex};
+use crate::model::{EmbeddedPkgMeta, InstalledPackage, PackageIndex, LEGACY_ABI_MAJOR};
 
 /// Standard system directories that `wpkg remove` must never delete even if empty.
 const PROTECTED_DIRS: &[&str] = &[
@@ -48,6 +48,148 @@ pub struct PkgDb {
 impl PkgDb {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
+    }
+
+    /// Detects the target rootfs ABI major version from:
+    /// 1. `<root>/etc/wasmos-abi`
+    /// 2. `<root>/etc/os-release` (`WASMOS_ABI_MAJOR=<N>`)
+    /// 3. Installed package metadata (`/usr/share/wasmos-pkg/*.json`, `/var/lib/wpkg/installed/*.json`)
+    /// 4. Falls back to `LEGACY_ABI_MAJOR` (1) for unlabelled v1 rootfs images.
+    pub fn detect_abi_major(&self) -> Result<u32, String> {
+        let abi_file = self.root.join("etc/wasmos-abi");
+        if abi_file.is_file() {
+            let text = fs::read_to_string(&abi_file)
+                .map_err(|e| format!("failed reading {}: {e}", abi_file.display()))?;
+            if let Some(v) = parse_abi_file(&text) {
+                return Ok(v);
+            }
+            return Err(format!("invalid ABI version in {}", abi_file.display()));
+        }
+
+        let os_release = self.root.join("etc/os-release");
+        if os_release.is_file() {
+            let text = fs::read_to_string(&os_release)
+                .map_err(|e| format!("failed reading {}: {e}", os_release.display()))?;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed
+                    .strip_prefix("WASMOS_ABI_MAJOR=")
+                    .or_else(|| trimmed.strip_prefix("WASMOS_ABI="))
+                {
+                    let val = rest.trim().trim_matches('"').trim_matches('\'');
+                    let parsed = val.parse::<u32>().map_err(|_| {
+                        format!(
+                            "invalid WASMOS_ABI_MAJOR `{val}` in {}",
+                            os_release.display()
+                        )
+                    })?;
+                    if parsed == 0 {
+                        return Err(format!(
+                            "invalid WASMOS_ABI_MAJOR `0` in {}",
+                            os_release.display()
+                        ));
+                    }
+                    return Ok(parsed);
+                }
+            }
+        }
+
+        let installed = self.load_installed_map()?;
+        if !installed.is_empty() {
+            let mut found: Option<u32> = None;
+            for pkg in installed.values() {
+                match found {
+                    None => found = Some(pkg.abi),
+                    Some(prev) if prev != pkg.abi => {
+                        return Err(format!(
+                            "inconsistent installed package ABIs in {} (found v{prev} and v{})",
+                            self.root.display(),
+                            pkg.abi
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            if let Some(v) = found {
+                return Ok(v);
+            }
+        }
+
+        Ok(LEGACY_ABI_MAJOR)
+    }
+
+    /// Validates a package tarball's ABI compatibility in memory before extracting
+    /// any files into `<root>`:
+    /// - checks embedded `/usr/share/wasmos-pkg/*.json` (`abi` defaults to `1` for legacy v1),
+    /// - checks any Wasm binary's `submilli.target` custom section header major version.
+    pub fn verify_tar_gz_abi(&self, pkg_name: &str, tar_gz: &[u8], expected_abi: u32) -> Result<(), String> {
+        let gz = GzDecoder::new(Cursor::new(tar_gz));
+        let mut archive = Archive::new(gz);
+        let entries = archive
+            .entries()
+            .map_err(|e| format!("failed to open package tarball: {e}"))?;
+
+        let mut saw_meta = false;
+        for entry_res in entries {
+            let mut entry =
+                entry_res.map_err(|e| format!("corrupt tar entry in package: {e}"))?;
+            let raw_path = entry
+                .path()
+                .map_err(|e| format!("invalid path in package tarball: {e}"))?
+                .into_owned();
+            let Some(rel_path) = sanitize_tar_path(&raw_path)? else {
+                continue;
+            };
+            let entry_type = entry.header().entry_type();
+            if !matches!(entry_type, EntryType::Regular | EntryType::Continuous) {
+                continue;
+            }
+            let guest_abs = format!("/{}", rel_path.to_string_lossy().replace('\\', "/"));
+
+            if guest_abs.starts_with("/usr/share/wasmos-pkg/") && guest_abs.ends_with(".json") {
+                let mut raw = Vec::new();
+                entry
+                    .read_to_end(&mut raw)
+                    .map_err(|e| format!("failed reading {guest_abs} in tarball: {e}"))?;
+                let meta: EmbeddedPkgMeta = serde_json::from_slice(&raw)
+                    .map_err(|e| format!("corrupt package metadata {guest_abs}: {e}"))?;
+                saw_meta = true;
+                if meta.abi != expected_abi {
+                    return Err(format!(
+                        "ABI mismatch: package `{pkg_name}` metadata declares ABI v{}, cannot install into ABI v{expected_abi} image",
+                        meta.abi
+                    ));
+                }
+                continue;
+            }
+
+            // Check Wasm binaries for a `submilli.target` custom section header major version.
+            let mut magic = [0_u8; 4];
+            let n = entry
+                .read(&mut magic)
+                .map_err(|e| format!("failed inspecting {guest_abs} in tarball: {e}"))?;
+            if n == 4 && &magic == b"\0asm" {
+                let mut wasm_bytes = Vec::from(magic);
+                entry
+                    .read_to_end(&mut wasm_bytes)
+                    .map_err(|e| format!("failed reading Wasm binary {guest_abs}: {e}"))?;
+                if let Some(bin_major) = parse_wasm_target_abi_major(&wasm_bytes) {
+                    if u32::from(bin_major) != expected_abi {
+                        return Err(format!(
+                            "ABI mismatch: binary `{guest_abs}` in package `{pkg_name}` targets ABI v{bin_major}, cannot install into ABI v{expected_abi} image"
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !saw_meta && expected_abi > LEGACY_ABI_MAJOR {
+            return Err(format!(
+                "ABI mismatch: package `{pkg_name}` has no embedded metadata declaring ABI v{expected_abi}"
+            ));
+        }
+
+        Ok(())
     }
 
     fn state_dir(&self) -> PathBuf {
@@ -398,4 +540,74 @@ fn create_symlink(_target: &Path, link: &Path) -> Result<(), String> {
         "symlinks are not supported on this platform ({})",
         link.display()
     ))
+}
+
+fn parse_abi_file(text: &str) -> Option<u32> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let raw = trimmed
+            .strip_prefix("WASMOS_ABI_MAJOR=")
+            .or_else(|| trimmed.strip_prefix("ABI_MAJOR="))
+            .unwrap_or(trimmed)
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'');
+        let raw = raw.strip_prefix('v').unwrap_or(raw);
+        let v = raw.parse::<u32>().ok()?;
+        return (v > 0).then_some(v);
+    }
+    None
+}
+
+/// Scans a Wasm module's top-level sections for a `submilli.target` custom section
+/// and returns its little-endian `u16` ABI major version if present.
+fn parse_wasm_target_abi_major(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 8 || bytes.get(0..4) != Some(b"\0asm") {
+        return None;
+    }
+    let mut pos: usize = 8;
+    while pos < bytes.len() {
+        let section_id = *bytes.get(pos)?;
+        pos = pos.checked_add(1)?;
+        let (section_len, next_pos) = read_leb128_u32(bytes, pos)?;
+        let sec_start = next_pos;
+        let sec_end = sec_start.checked_add(usize::try_from(section_len).ok()?)?;
+        if sec_end > bytes.len() {
+            return None;
+        }
+        if section_id == 0 {
+            let (name_len, name_start) = read_leb128_u32(bytes, sec_start)?;
+            let name_end = name_start.checked_add(usize::try_from(name_len).ok()?)?;
+            if name_end <= sec_end && bytes.get(name_start..name_end) == Some(b"submilli.target") {
+                let payload = bytes.get(name_end..sec_end)?;
+                if payload.len() >= 6 && payload.get(0..4) == Some(b"smli") {
+                    let b0 = *payload.get(4)?;
+                    let b1 = *payload.get(5)?;
+                    return Some(u16::from_le_bytes([b0, b1]));
+                }
+            }
+        }
+        pos = sec_end;
+    }
+    None
+}
+
+fn read_leb128_u32(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+    let mut result: u32 = 0;
+    let mut shift: u32 = 0;
+    let mut pos = start;
+    while shift < 35 {
+        let byte = *bytes.get(pos)?;
+        pos = pos.checked_add(1)?;
+        let low = u32::from(byte & 0x7f);
+        result |= low.checked_shl(shift)?;
+        if (byte & 0x80) == 0 {
+            return Some((result, pos));
+        }
+        shift = shift.checked_add(7)?;
+    }
+    None
 }

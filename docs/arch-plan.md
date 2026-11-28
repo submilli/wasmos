@@ -66,7 +66,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-01 | ABI v2 specification | M | — | none | `done` |
 | M0-02 | The `abi` crate is the source of truth | M | — | M0-01 | `done` |
 | M0-03 | Toolchain consumes the ABI from this repository | M | — | M0-02 | `done` |
-| M0-04 | One toolchain | M | Opus 5.5 | none | `ready` |
+| M0-04 | One toolchain | M | — | none | `done` |
 | M0-05 | Compiler features and link checks | S | — | none | `done` |
 | M0-06 | Real atomics in libc | S | Opus 5.5 | M0-05, M0-07, M0-13 | `ready` |
 | M0-07 | postlink foundations | M | — | M0-03 | `done` |
@@ -77,7 +77,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-12 | Dynamic-call gate in postlink | M | — | M0-07 | `done` |
 | M0-13 | Minimal v2 support in the current kernel | S | — | M0-02 | `done` |
 | M0-14 | `SYS_spawn` | M | Opus 5.5 | M0-02 | `ready` |
-| M0-15 | Versioned, reproducible package pipeline | M | Opus 5.5 | M0-04 | `waiting` |
+| M0-15 | Versioned, reproducible package pipeline | M | — | M0-04 | `done` |
 | M0-16 | Kernel CI and the conformance runner | M | Opus 5.5 | none | `ready` |
 | M0-17 | Conformance content, first set | L | Opus 5.5 | M0-16 | `waiting` |
 | M0-18 | Wasmtime as a fork, and the bounded host stack | M | Fable 5.2 | none | `ready` |
@@ -301,6 +301,10 @@ Repo: T, P · Depends: M0-02 · Model: Opus 5.5
 Repo: T, P · Depends: none · Model: Opus 5.5
 - **Do:** Delete the toolchain copy inside `P`. Make the packages pipeline consume toolchain artifacts from `T` by digest. Keep one Rust target definition.
 - **Done when:** a toolchain change is made in exactly one place.
+- **Outcome (2026-11-29):** completed across `T` and `P`.
+  - The duplicate toolchain and Rust target definitions in `P` were deleted (`d9d2150`), leaving `wasmos-pkgs/toolchain` as the single source.
+  - `toolchain.toml` in `P` now pins exact `sha256:<hex>` digests for every consumed toolchain release archive under `[toolchain.digests]`. `scripts/fetch-toolchain.py` verifies every download strictly against those pinned digests (never trusting unpinned remote `SHA256SUMS.txt` at build time) and exposes `--update-digests` for intentional toolchain bumps.
+  - `scripts/publish-releases.py` in `T` no longer publishes mutable `latest-<suffix>` OCI tags.
 
 ### M0-05 · Compiler features and link checks `S`
 Repo: T · Depends: none · Model: Opus 5.5
@@ -430,6 +434,10 @@ Repo: K, T · Depends: M0-02 · Model: Opus 5.5
 Repo: P · Depends: M0-04 · Model: Opus 5.5
 - **Do:** Put the ABI major version in package tags, the package index and image labels. Make a toolchain or ABI change rebuild every package in dependency order. Consume toolchain and packages by digest; stop consuming `latest`.
 - **Done when:** one dispatch rebuilds the world; a v1 package cannot be installed into a v2 image.
+- **Outcome (2026-11-29):** completed across `P` (`wasmos-pkgs/packages`), `K` (`crates/wpkg`), and `wasmos-pkgs/images`.
+  - **ABI major version everywhere:** `toolchain.toml` declares `[abi] major = <N>`. Package OCI tags are `v<abi>-<version>-r<rev>` and `v<abi>-<version>` (no `:latest`). Every package carries `org.wasmos.abi` and `org.wasmos.toolchain.digest` in both OCI manifest `annotations` and image config `Labels`, plus `"abi"` in `/usr/share/wasmos-pkg/<name>.json`. The package index is published to `index:v<abi>` (schema 2, carrying top-level `abi`, `toolchain_digest`, and digest-pinned `manifest_digest`/`layer_digest`/`image: ...@sha256:...` entries). Base images write `/etc/wasmos-abi`, `WASMOS_ABI_MAJOR=<abi>` in `/etc/os-release`, and `LABEL org.wasmos.abi="<abi>"`, and consume base packages and parent images by digest instead of `:latest`.
+  - **Dependency-ordered full rebuild:** any change to `toolchain.toml` (ABI major, toolchain tags, or pinned digests) or core scripts — or a single `workflow_dispatch` (`packages=all`) — rebuilds all eligible packages (`min_abi <= abi`) in topological wave order (`wave1..wave4`), passing digest-verified `.tar.gz` + `.artifact.json` between waves and resolving unchanged `build_deps` from `index:v<abi>` by immutable `@sha256:<manifest_digest>`.
+  - **Strict ABI enforcement in `wpkg`:** `wpkg` detects the rootfs ABI from `/etc/wasmos-abi` or `/etc/os-release` (or `--abi`), pulls `index:v<abi>` and packages by `@sha256:<manifest_digest>`, and rejects ABI-mismatched indexes, OCI manifests (including legacy unannotated v1 packages), embedded package metadata, and Wasm `submilli.target` binary headers *before* writing any files to `<root>`. Covered by unit tests in `crates/wpkg` (`rejects_v1_package_in_v2_image_and_v2_package_in_v1_image`) and `tests/test_pipeline.py` in `P`.
 
 ### M0-16 · Kernel CI and the conformance runner `M`
 Repo: K · Depends: none · Model: Opus 5.5

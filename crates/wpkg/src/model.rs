@@ -1,14 +1,26 @@
 //! Data models for the `wpkg` package catalog, OCI manifests, and local installed DB.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-/// Schema for `index.json` inside `ghcr.io/wasmos-pkgs/index:latest`.
+/// Default ABI major version for legacy v1 artifacts that predate `M0-15`.
+pub const LEGACY_ABI_MAJOR: u32 = 1;
+
+/// OCI annotation / image label carrying the WasmOS ABI major version.
+pub const ABI_LABEL_KEY: &str = "org.wasmos.abi";
+
+/// Schema for `index.json` inside `ghcr.io/wasmos-pkgs/index:v<abi>`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PackageIndex {
     pub schema: u32,
+    #[serde(default = "default_abi_major")]
+    pub abi: u32,
     pub arch: String,
     pub os: String,
     pub triple: String,
+    #[serde(default)]
+    pub toolchain_digest: String,
     #[serde(default)]
     pub generated_at: String,
     #[serde(default)]
@@ -19,10 +31,14 @@ pub struct PackageIndex {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexPackage {
     pub name: String,
+    #[serde(default = "default_abi_major")]
+    pub abi: u32,
     pub version: String,
     #[serde(default)]
     pub rev: u32,
     pub full_version: String,
+    #[serde(default)]
+    pub tag: String,
     #[serde(default = "default_kind")]
     pub kind: String,
     #[serde(default)]
@@ -37,16 +53,38 @@ pub struct IndexPackage {
     pub runtime_deps: Vec<String>,
     #[serde(default)]
     pub image: String,
+    #[serde(default)]
+    pub manifest_digest: String,
+    #[serde(default)]
+    pub layer_digest: String,
+}
+
+impl IndexPackage {
+    /// Returns the OCI reference to pull: immutable `@sha256:...` manifest digest when present,
+    /// otherwise the ABI-versioned tag (`tag` or `v<abi>-<full_version>`).
+    pub fn pull_reference(&self) -> String {
+        if !self.manifest_digest.is_empty() {
+            return self.manifest_digest.clone();
+        }
+        if !self.tag.is_empty() {
+            return self.tag.clone();
+        }
+        format!("v{}-{}", self.abi, self.full_version)
+    }
 }
 
 /// Metadata embedded inside each package tarball at `/usr/share/wasmos-pkg/<name>.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EmbeddedPkgMeta {
     pub name: String,
+    #[serde(default = "default_abi_major")]
+    pub abi: u32,
     pub version: String,
     #[serde(default)]
     pub rev: u32,
     pub full_version: String,
+    #[serde(default)]
+    pub tag: String,
     #[serde(default = "default_kind")]
     pub kind: String,
     #[serde(default)]
@@ -60,6 +98,8 @@ pub struct EmbeddedPkgMeta {
     #[serde(default)]
     pub runtime_deps: Vec<String>,
     #[serde(default)]
+    pub toolchain_digest: String,
+    #[serde(default)]
     pub files: Vec<String>,
 }
 
@@ -67,6 +107,8 @@ pub struct EmbeddedPkgMeta {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstalledPackage {
     pub name: String,
+    #[serde(default = "default_abi_major")]
+    pub abi: u32,
     pub version: String,
     #[serde(default)]
     pub rev: u32,
@@ -97,6 +139,7 @@ impl From<EmbeddedPkgMeta> for InstalledPackage {
     fn from(meta: EmbeddedPkgMeta) -> Self {
         Self {
             name: meta.name,
+            abi: meta.abi,
             version: meta.version,
             rev: meta.rev,
             full_version: meta.full_version,
@@ -121,6 +164,8 @@ pub struct OciManifest {
     pub layers: Vec<OciDescriptor>,
     #[serde(default)]
     pub manifests: Vec<OciIndexEntry>,
+    #[serde(default)]
+    pub annotations: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -195,4 +240,8 @@ pub fn is_valid_pkg_name(name: &str) -> bool {
 
 fn default_kind() -> String {
     "runtime".to_string()
+}
+
+const fn default_abi_major() -> u32 {
+    LEGACY_ABI_MAJOR
 }

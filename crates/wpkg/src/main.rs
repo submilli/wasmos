@@ -35,6 +35,10 @@ struct Cli {
     #[arg(long, global = true, env = "WASMOS_OCI_ORG", default_value = "wasmos-pkgs")]
     org: String,
 
+    /// Target ABI major version (auto-detected from `<root>/etc/wasmos-abi` or `/etc/os-release`).
+    #[arg(long, global = true, env = "WPKG_ABI")]
+    abi: Option<u32>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -96,7 +100,11 @@ enum Commands {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    let wpkg = Wpkg::new(PkgDb::new(cli.root), OciClient::new(cli.registry, cli.org));
+    let wpkg = Wpkg::with_abi_override(
+        PkgDb::new(cli.root),
+        OciClient::new(cli.registry, cli.org),
+        cli.abi,
+    );
     let mut stdout = io::stdout();
 
     match cli.command {
@@ -211,11 +219,22 @@ mod tests {
             Ok(Self { addr, routes })
         }
 
-        fn publish_tgz(&self, repo: &str, tag: &str, tgz: Vec<u8>) -> Result<(), String> {
+        fn publish_tgz_with_abi(
+            &self,
+            repo: &str,
+            tag: &str,
+            abi: Option<u32>,
+            tgz: Vec<u8>,
+        ) -> Result<(String, String), String> {
             let layer_digest = format!("sha256:{}", sha256_hex(&tgz));
+            let mut annotations = serde_json::Map::new();
+            if let Some(a) = abi {
+                annotations.insert("org.wasmos.abi".to_string(), json!(a.to_string()));
+            }
             let manifest = json!({
                 "schemaVersion": 2,
                 "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "annotations": annotations,
                 "layers": [{
                     "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
                     "digest": layer_digest,
@@ -223,6 +242,7 @@ mod tests {
                 }]
             });
             let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+            let manifest_digest = format!("sha256:{}", sha256_hex(&manifest_bytes));
             let mut guard = self.routes.lock().map_err(|e| e.to_string())?;
             guard.insert(
                 format!("/v2/{repo}/blobs/{layer_digest}"),
@@ -232,11 +252,52 @@ mod tests {
                 format!("/v2/{repo}/manifests/{tag}"),
                 (
                     "application/vnd.oci.image.manifest.v1+json".to_string(),
+                    manifest_bytes.clone(),
+                ),
+            );
+            guard.insert(
+                format!("/v2/{repo}/manifests/{manifest_digest}"),
+                (
+                    "application/vnd.oci.image.manifest.v1+json".to_string(),
                     manifest_bytes,
                 ),
             );
-            Ok(())
+            Ok((manifest_digest, layer_digest))
         }
+    }
+
+    fn minimal_wasm_with_abi(major: u16) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"smli");
+        payload.extend_from_slice(&major.to_le_bytes());
+        payload.extend_from_slice(&0_u16.to_le_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&[0, 0, 0]);
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+
+        let name = b"submilli.target";
+        let mut sec = Vec::new();
+        sec.push(u8::try_from(name.len()).unwrap_or(0));
+        sec.extend_from_slice(name);
+        sec.extend_from_slice(&payload);
+
+        let mut wasm = vec![0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+        wasm.push(0x00); // custom section
+        wasm.push(u8::try_from(sec.len()).unwrap_or(0));
+        wasm.extend_from_slice(&sec);
+        wasm
+    }
+
+    fn write_rootfs_abi(root: &std::path::Path, abi: u32) -> Result<(), String> {
+        let etc = root.join("etc");
+        fs::create_dir_all(&etc).map_err(|e| e.to_string())?;
+        fs::write(etc.join("wasmos-abi"), format!("{abi}\n")).map_err(|e| e.to_string())?;
+        fs::write(
+            etc.join("os-release"),
+            format!("ID=wasmos\nWASMOS_ABI_MAJOR={abi}\n"),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     fn build_tgz(files: &[(&str, &[u8], u32)], symlinks: &[(&str, &str)]) -> Result<Vec<u8>, String> {
@@ -280,13 +341,18 @@ mod tests {
     fn full_lifecycle_install_deps_upgrade_remove() -> Result<(), String> {
         let reg = MockRegistry::start()?;
         let root = temp_root("lifecycle")?;
+        write_rootfs_abi(&root, 2)?;
 
-        // Publish dependency `libfoo` v1.0.0-r0 and app `hello` v1.0.0-r0 depending on `libfoo`.
+        let hello_v2_wasm = minimal_wasm_with_abi(2);
+
+        // Publish dependency `libfoo` v2-1.0.0-r0 and app `hello` v2-1.0.0-r0 depending on `libfoo`.
         let libfoo_meta = serde_json::to_vec(&json!({
             "name": "libfoo",
+            "abi": 2,
             "version": "1.0.0",
             "rev": 0,
             "full_version": "1.0.0-r0",
+            "tag": "v2-1.0.0-r0",
             "kind": "runtime",
             "description": "Helper library",
             "runtime_deps": [],
@@ -301,13 +367,16 @@ mod tests {
             ],
             &[],
         )?;
-        reg.publish_tgz("wasmos-pkgs/libfoo", "1.0.0-r0", libfoo_tgz)?;
+        let (libfoo_md, libfoo_ld) =
+            reg.publish_tgz_with_abi("wasmos-pkgs/libfoo", "v2-1.0.0-r0", Some(2), libfoo_tgz)?;
 
         let hello_v1_meta = serde_json::to_vec(&json!({
             "name": "hello",
+            "abi": 2,
             "version": "1.0.0",
             "rev": 0,
             "full_version": "1.0.0-r0",
+            "tag": "v2-1.0.0-r0",
             "kind": "runtime",
             "description": "Hello app",
             "runtime_deps": ["libfoo"],
@@ -316,17 +385,19 @@ mod tests {
         .map_err(|e| e.to_string())?;
         let hello_v1_tgz = build_tgz(
             &[
-                ("usr/bin/hello", b"\0asm-v1", 0o755),
+                ("usr/bin/hello", &hello_v2_wasm, 0o755),
                 ("usr/share/hello-old.txt", b"old", 0o644),
                 ("usr/share/shared.txt", b"shared", 0o644),
                 ("usr/share/wasmos-pkg/hello.json", &hello_v1_meta, 0o644),
             ],
             &[("usr/bin/hi", "/usr/bin/hello")],
         )?;
-        reg.publish_tgz("wasmos-pkgs/hello", "1.0.0-r0", hello_v1_tgz)?;
+        let (hello1_md, hello1_ld) =
+            reg.publish_tgz_with_abi("wasmos-pkgs/hello", "v2-1.0.0-r0", Some(2), hello_v1_tgz)?;
 
         let index_v1 = serde_json::to_vec(&json!({
-            "schema": 1,
+            "schema": 2,
+            "abi": 2,
             "arch": "wasm64",
             "os": "linux",
             "triple": "wasm64-submilli-linux-musl",
@@ -334,29 +405,37 @@ mod tests {
             "packages": [
                 {
                     "name": "libfoo",
+                    "abi": 2,
                     "version": "1.0.0",
                     "rev": 0,
                     "full_version": "1.0.0-r0",
+                    "tag": "v2-1.0.0-r0",
                     "kind": "runtime",
                     "description": "Helper library",
                     "runtime_deps": [],
-                    "image": format!("{}/wasmos-pkgs/libfoo:1.0.0-r0", reg.addr)
+                    "image": format!("{}/wasmos-pkgs/libfoo@{libfoo_md}", reg.addr),
+                    "manifest_digest": libfoo_md,
+                    "layer_digest": libfoo_ld
                 },
                 {
                     "name": "hello",
+                    "abi": 2,
                     "version": "1.0.0",
                     "rev": 0,
                     "full_version": "1.0.0-r0",
+                    "tag": "v2-1.0.0-r0",
                     "kind": "runtime",
                     "description": "Hello app",
                     "runtime_deps": ["libfoo"],
-                    "image": format!("{}/wasmos-pkgs/hello:1.0.0-r0", reg.addr)
+                    "image": format!("{}/wasmos-pkgs/hello@{hello1_md}", reg.addr),
+                    "manifest_digest": hello1_md,
+                    "layer_digest": hello1_ld
                 }
             ]
         }))
         .map_err(|e| e.to_string())?;
         let idx_tgz = build_tgz(&[("index.json", &index_v1, 0o644)], &[])?;
-        reg.publish_tgz("wasmos-pkgs/index", "latest", idx_tgz)?;
+        let _ = reg.publish_tgz_with_abi("wasmos-pkgs/index", "v2", Some(2), idx_tgz)?;
 
         let wpkg = Wpkg::new(
             PkgDb::new(root.clone()),
@@ -364,11 +443,11 @@ mod tests {
         );
         let mut buf = Vec::new();
 
-        // Install `hello` -> should auto-update index & pull `libfoo` first.
+        // Install `hello` -> should auto-update `index:v2` & pull `libfoo` by digest first.
         wpkg.install(&[PkgSpec::parse("hello")?], false, &mut buf)?;
         assert_eq!(
             fs::read(root.join("usr/bin/hello")).map_err(|e| e.to_string())?,
-            b"\0asm-v1"
+            hello_v2_wasm
         );
         assert!(root.join("usr/bin/hi").symlink_metadata().is_ok());
         assert!(root.join("usr/share/libfoo/data.txt").is_file());
@@ -377,12 +456,16 @@ mod tests {
         // Removing `libfoo` must fail while `hello` depends on it.
         assert!(wpkg.remove(&["libfoo".to_string()], false, &mut buf).is_err());
 
-        // Publish `hello` v2.0.0-r0 (drops `hello-old.txt`) and upgrade.
+        // Publish `hello` v2-2.0.0-r0 (drops `hello-old.txt`) and upgrade.
+        let mut hello_v2_wasm_new = hello_v2_wasm.clone();
+        hello_v2_wasm_new.extend_from_slice(&[0x00, 0x01, 0x00]);
         let hello_v2_meta = serde_json::to_vec(&json!({
             "name": "hello",
+            "abi": 2,
             "version": "2.0.0",
             "rev": 0,
             "full_version": "2.0.0-r0",
+            "tag": "v2-2.0.0-r0",
             "kind": "runtime",
             "description": "Hello app v2",
             "runtime_deps": ["libfoo"],
@@ -391,15 +474,17 @@ mod tests {
         .map_err(|e| e.to_string())?;
         let hello_v2_tgz = build_tgz(
             &[
-                ("usr/bin/hello", b"\0asm-v2", 0o755),
+                ("usr/bin/hello", &hello_v2_wasm_new, 0o755),
                 ("usr/share/shared.txt", b"shared", 0o644),
                 ("usr/share/wasmos-pkg/hello.json", &hello_v2_meta, 0o644),
             ],
             &[],
         )?;
-        reg.publish_tgz("wasmos-pkgs/hello", "2.0.0-r0", hello_v2_tgz)?;
+        let (hello2_md, hello2_ld) =
+            reg.publish_tgz_with_abi("wasmos-pkgs/hello", "v2-2.0.0-r0", Some(2), hello_v2_tgz)?;
         let index_v2 = serde_json::to_vec(&json!({
-            "schema": 1,
+            "schema": 2,
+            "abi": 2,
             "arch": "wasm64",
             "os": "linux",
             "triple": "wasm64-submilli-linux-musl",
@@ -407,34 +492,42 @@ mod tests {
             "packages": [
                 {
                     "name": "libfoo",
+                    "abi": 2,
                     "version": "1.0.0",
                     "rev": 0,
                     "full_version": "1.0.0-r0",
+                    "tag": "v2-1.0.0-r0",
                     "kind": "runtime",
                     "description": "Helper library",
                     "runtime_deps": [],
-                    "image": format!("{}/wasmos-pkgs/libfoo:1.0.0-r0", reg.addr)
+                    "image": format!("{}/wasmos-pkgs/libfoo@{libfoo_md}", reg.addr),
+                    "manifest_digest": libfoo_md,
+                    "layer_digest": libfoo_ld
                 },
                 {
                     "name": "hello",
+                    "abi": 2,
                     "version": "2.0.0",
                     "rev": 0,
                     "full_version": "2.0.0-r0",
+                    "tag": "v2-2.0.0-r0",
                     "kind": "runtime",
                     "description": "Hello app v2",
                     "runtime_deps": ["libfoo"],
-                    "image": format!("{}/wasmos-pkgs/hello:2.0.0-r0", reg.addr)
+                    "image": format!("{}/wasmos-pkgs/hello@{hello2_md}", reg.addr),
+                    "manifest_digest": hello2_md,
+                    "layer_digest": hello2_ld
                 }
             ]
         }))
         .map_err(|e| e.to_string())?;
         let idx2_tgz = build_tgz(&[("index.json", &index_v2, 0o644)], &[])?;
-        reg.publish_tgz("wasmos-pkgs/index", "latest", idx2_tgz)?;
+        let _ = reg.publish_tgz_with_abi("wasmos-pkgs/index", "v2", Some(2), idx2_tgz)?;
 
         wpkg.upgrade(&[], &mut buf)?;
         assert_eq!(
             fs::read(root.join("usr/bin/hello")).map_err(|e| e.to_string())?,
-            b"\0asm-v2"
+            hello_v2_wasm_new
         );
         assert!(!root.join("usr/share/hello-old.txt").exists());
         assert!(!root.join("usr/bin/hi").exists());
@@ -450,6 +543,187 @@ mod tests {
         assert!(!root.join("usr/share/libfoo/data.txt").exists());
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_v1_package_in_v2_image_and_v2_package_in_v1_image() -> Result<(), String> {
+        let reg = MockRegistry::start()?;
+        let root_v2 = temp_root("abi-v2-reject")?;
+        write_rootfs_abi(&root_v2, 2)?;
+
+        let wasm_v1 = minimal_wasm_with_abi(1);
+        let wasm_v2 = minimal_wasm_with_abi(2);
+
+        // 1. Legacy v1 package (no org.wasmos.abi annotation, no abi field in meta)
+        let legacy_meta = serde_json::to_vec(&json!({
+            "name": "legacy",
+            "version": "1.0.0",
+            "rev": 0,
+            "full_version": "1.0.0-r0",
+            "kind": "runtime",
+            "files": ["/usr/bin/legacy"]
+        }))
+        .map_err(|e| e.to_string())?;
+        let legacy_tgz = build_tgz(
+            &[
+                ("usr/bin/legacy", &wasm_v1, 0o755),
+                ("usr/share/wasmos-pkg/legacy.json", &legacy_meta, 0o644),
+            ],
+            &[],
+        )?;
+        let (legacy_md, _) =
+            reg.publish_tgz_with_abi("wasmos-pkgs/legacy", "1.0.0-r0", None, legacy_tgz)?;
+
+        // 2. Explicit v1-annotated package
+        let v1_meta = serde_json::to_vec(&json!({
+            "name": "toolv1",
+            "abi": 1,
+            "version": "1.0.0",
+            "rev": 0,
+            "full_version": "1.0.0-r0",
+            "kind": "runtime",
+            "files": ["/usr/bin/toolv1"]
+        }))
+        .map_err(|e| e.to_string())?;
+        let v1_tgz = build_tgz(
+            &[
+                ("usr/bin/toolv1", &wasm_v1, 0o755),
+                ("usr/share/wasmos-pkg/toolv1.json", &v1_meta, 0o644),
+            ],
+            &[],
+        )?;
+        let _ = reg.publish_tgz_with_abi("wasmos-pkgs/toolv1", "v1-1.0.0-r0", Some(1), v1_tgz)?;
+
+        // 3. Mislabeled manifest (claims ABI 2) with v1 embedded metadata
+        let spoof_meta_tgz = build_tgz(
+            &[
+                ("usr/bin/spoof1", &wasm_v2, 0o755),
+                ("usr/share/wasmos-pkg/spoof1.json", &v1_meta, 0o644),
+            ],
+            &[],
+        )?;
+        let _ = reg.publish_tgz_with_abi(
+            "wasmos-pkgs/spoof1",
+            "v2-1.0.0-r0",
+            Some(2),
+            spoof_meta_tgz,
+        )?;
+
+        // 4. Mislabeled manifest + metadata (claims ABI 2) containing a v1 Wasm binary
+        let spoof_bin_meta = serde_json::to_vec(&json!({
+            "name": "spoof2",
+            "abi": 2,
+            "version": "1.0.0",
+            "rev": 0,
+            "full_version": "1.0.0-r0",
+            "kind": "runtime",
+            "files": ["/usr/bin/spoof2"]
+        }))
+        .map_err(|e| e.to_string())?;
+        let spoof_bin_tgz = build_tgz(
+            &[
+                ("usr/bin/spoof2", &wasm_v1, 0o755),
+                ("usr/share/wasmos-pkg/spoof2.json", &spoof_bin_meta, 0o644),
+            ],
+            &[],
+        )?;
+        let _ = reg.publish_tgz_with_abi(
+            "wasmos-pkgs/spoof2",
+            "v2-1.0.0-r0",
+            Some(2),
+            spoof_bin_tgz,
+        )?;
+
+        // Empty valid v2 index so `ensure_index` succeeds on v2 image.
+        let empty_v2_idx = serde_json::to_vec(&json!({
+            "schema": 2,
+            "abi": 2,
+            "arch": "wasm64",
+            "os": "linux",
+            "triple": "wasm64-submilli-linux-musl",
+            "packages": []
+        }))
+        .map_err(|e| e.to_string())?;
+        let empty_v2_tgz = build_tgz(&[("index.json", &empty_v2_idx, 0o644)], &[])?;
+        let _ = reg.publish_tgz_with_abi("wasmos-pkgs/index", "v2", Some(2), empty_v2_tgz)?;
+
+        let wpkg_v2 = Wpkg::new(
+            PkgDb::new(root_v2.clone()),
+            OciClient::new(reg.addr.clone(), "wasmos-pkgs".to_string()),
+        );
+        let mut buf = Vec::new();
+
+        fn assert_abi_rejected(res: Result<(), String>, label: &str) -> Result<(), String> {
+            match res {
+                Err(err) if err.contains("ABI mismatch") => Ok(()),
+                Err(err) => Err(format!("{label}: unexpected error: {err}")),
+                Ok(()) => Err(format!("{label}: expected ABI mismatch error, got Ok")),
+            }
+        }
+
+        // All four v1 attack vectors must be rejected in the v2 image, writing zero files!
+        assert_abi_rejected(
+            wpkg_v2.install(&[PkgSpec::parse("legacy@1.0.0-r0")?], false, &mut buf),
+            "legacy v1 tag",
+        )?;
+        assert!(!root_v2.join("usr/bin/legacy").exists());
+
+        assert_abi_rejected(
+            wpkg_v2.install(
+                &[PkgSpec::parse(&format!("legacy@{legacy_md}"))?],
+                false,
+                &mut buf,
+            ),
+            "legacy v1 digest",
+        )?;
+        assert!(!root_v2.join("usr/bin/legacy").exists());
+
+        assert_abi_rejected(
+            wpkg_v2.install(&[PkgSpec::parse("toolv1@v1-1.0.0-r0")?], false, &mut buf),
+            "v1 package",
+        )?;
+        assert!(!root_v2.join("usr/bin/toolv1").exists());
+
+        assert_abi_rejected(
+            wpkg_v2.install(&[PkgSpec::parse("spoof1@v2-1.0.0-r0")?], false, &mut buf),
+            "v1 metadata",
+        )?;
+        assert!(!root_v2.join("usr/bin/spoof1").exists());
+
+        assert_abi_rejected(
+            wpkg_v2.install(&[PkgSpec::parse("spoof2@v2-1.0.0-r0")?], false, &mut buf),
+            "v1 Wasm binary header",
+        )?;
+        assert!(!root_v2.join("usr/bin/spoof2").exists());
+
+        // Reverse direction: a v2 package must also be rejected in a v1 image.
+        let root_v1 = temp_root("abi-v1-reject")?;
+        write_rootfs_abi(&root_v1, 1)?;
+        let empty_v1_idx = serde_json::to_vec(&json!({
+            "schema": 2,
+            "abi": 1,
+            "arch": "wasm64",
+            "os": "linux",
+            "triple": "wasm64-submilli-linux-musl",
+            "packages": []
+        }))
+        .map_err(|e| e.to_string())?;
+        let empty_v1_tgz = build_tgz(&[("index.json", &empty_v1_idx, 0o644)], &[])?;
+        let _ = reg.publish_tgz_with_abi("wasmos-pkgs/index", "v1", Some(1), empty_v1_tgz)?;
+
+        let wpkg_v1 = Wpkg::new(
+            PkgDb::new(root_v1.clone()),
+            OciClient::new(reg.addr.clone(), "wasmos-pkgs".to_string()),
+        );
+        assert_abi_rejected(
+            wpkg_v1.install(&[PkgSpec::parse("spoof2@v2-1.0.0-r0")?], false, &mut buf),
+            "v2 package in v1 image",
+        )?;
+        assert!(!root_v1.join("usr/bin/spoof2").exists());
+
+        let _ = fs::remove_dir_all(&root_v2);
+        let _ = fs::remove_dir_all(&root_v1);
         Ok(())
     }
 }

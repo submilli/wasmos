@@ -12,25 +12,51 @@ use crate::oci::OciClient;
 pub struct Wpkg {
     db: PkgDb,
     oci: OciClient,
+    abi_override: Option<u32>,
 }
 
 impl Wpkg {
+    #[cfg(test)]
     pub fn new(db: PkgDb, oci: OciClient) -> Self {
-        Self { db, oci }
+        Self {
+            db,
+            oci,
+            abi_override: None,
+        }
+    }
+
+    pub fn with_abi_override(db: PkgDb, oci: OciClient, abi_override: Option<u32>) -> Self {
+        Self {
+            db,
+            oci,
+            abi_override,
+        }
+    }
+
+    pub fn target_abi(&self) -> Result<u32, String> {
+        if let Some(abi) = self.abi_override {
+            if abi == 0 {
+                return Err("ABI major version must be >= 1".to_string());
+            }
+            return Ok(abi);
+        }
+        self.db.detect_abi_major()
     }
 
     pub fn update(&self, out: &mut dyn Write) -> Result<PackageIndex, String> {
+        let abi = self.target_abi()?;
         let _ = writeln!(
             out,
-            "Fetching package index from {}/{}/index:latest ...",
+            "Fetching package index from {}/{}/index:v{abi} ...",
             self.oci.registry(),
             self.oci.org()
         );
-        let index = self.oci.fetch_index()?;
+        let index = self.oci.fetch_index(abi)?;
         self.db.save_index(&index)?;
         let _ = writeln!(
             out,
-            "Updated index: {} packages ({}, {})",
+            "Updated index (ABI v{}): {} packages ({}, {})",
+            index.abi,
             index.packages.len(),
             index.triple,
             if index.generated_at.is_empty() {
@@ -43,8 +69,11 @@ impl Wpkg {
     }
 
     fn ensure_index(&self, out: &mut dyn Write) -> Result<PackageIndex, String> {
+        let abi = self.target_abi()?;
         if let Some(idx) = self.db.load_index()? {
-            return Ok(idx);
+            if idx.abi == abi {
+                return Ok(idx);
+            }
         }
         self.update(out)
     }
@@ -174,14 +203,23 @@ impl Wpkg {
             )?;
         }
 
+        let target_abi = self.target_abi()?;
         let mut installed_map = self.db.load_installed_map()?;
         let mut installed_count: usize = 0;
 
         for item in &plan {
             let index_entry = by_name.get(item.name.as_str()).copied();
-            let desired_tag = match (&item.tag, index_entry) {
-                (Some(t), _) => t.clone(),
-                (None, Some(entry)) => entry.full_version.clone(),
+            let (pull_ref, desired_ver) = match (&item.tag, index_entry) {
+                (Some(t), _) => (t.clone(), t.clone()),
+                (None, Some(entry)) => {
+                    if entry.abi != target_abi {
+                        return Err(format!(
+                            "ABI mismatch: index entry `{}` is ABI v{}, cannot install into ABI v{target_abi} image",
+                            entry.name, entry.abi
+                        ));
+                    }
+                    (entry.pull_reference(), entry.full_version.clone())
+                }
                 (None, None) => {
                     return Err(format!(
                         "package `{}` not found in index (run `wpkg update` or specify `{}@<tag>`)",
@@ -192,7 +230,13 @@ impl Wpkg {
 
             if !reinstall {
                 if let Some(existing) = installed_map.get(&item.name) {
-                    if existing.full_version == desired_tag {
+                    let same_digest = index_entry.is_some_and(|e| {
+                        !e.manifest_digest.is_empty()
+                            && existing.manifest_digest == e.manifest_digest
+                    });
+                    let same_ver =
+                        existing.abi == target_abi && existing.full_version == desired_ver;
+                    if same_digest || same_ver {
                         let _ = writeln!(
                             out,
                             "Skipping {} {} (already installed)",
@@ -203,8 +247,23 @@ impl Wpkg {
                 }
             }
 
-            let _ = writeln!(out, "Pulling {}:{} ...", item.name, desired_tag);
-            let pulled = self.oci.pull_package(&item.name, &desired_tag)?;
+            let _ = writeln!(out, "Pulling {} ({}) ...", item.name, pull_ref);
+            let pulled = self.oci.pull_package(&item.name, &pull_ref, Some(target_abi))?;
+            if let Some(entry) = index_entry {
+                if item.tag.is_none()
+                    && !entry.layer_digest.is_empty()
+                    && pulled.layer_digest != entry.layer_digest
+                {
+                    return Err(format!(
+                        "layer digest mismatch for `{}`: index expects {}, got {}",
+                        item.name, entry.layer_digest, pulled.layer_digest
+                    ));
+                }
+            }
+            // Verify embedded metadata and Wasm binary headers BEFORE writing any files to `<root>`.
+            self.db
+                .verify_tar_gz_abi(&item.name, &pulled.layer_tar_gz, target_abi)?;
+
             let old_files = installed_map
                 .get(&item.name)
                 .map(|p| p.files.clone())
@@ -231,7 +290,8 @@ impl Wpkg {
 
             let record = build_installed_record(
                 &item.name,
-                &desired_tag,
+                &desired_ver,
+                pulled.abi_major.unwrap_or(target_abi),
                 index_entry,
                 embedded.as_ref(),
                 pulled.image_ref,
@@ -279,10 +339,13 @@ impl Wpkg {
                 return Err(format!("package `{name}` is not installed"));
             };
             if let Some(latest) = by_name.get(name.as_str()) {
-                if inst.full_version != latest.full_version {
+                let digest_changed = !latest.manifest_digest.is_empty()
+                    && !inst.manifest_digest.is_empty()
+                    && inst.manifest_digest != latest.manifest_digest;
+                if inst.full_version != latest.full_version || digest_changed {
                     to_upgrade.push(PkgSpec {
                         name: name.clone(),
-                        tag: Some(latest.full_version.clone()),
+                        tag: None,
                     });
                 }
             }
@@ -398,6 +461,7 @@ fn collect_other_owned_files(
 fn build_installed_record(
     name: &str,
     tag: &str,
+    abi: u32,
     index_entry: Option<&IndexPackage>,
     embedded: Option<&crate::model::EmbeddedPkgMeta>,
     image_ref: String,
@@ -409,6 +473,7 @@ fn build_installed_record(
     if let Some(meta) = embedded {
         return InstalledPackage {
             name: meta.name.clone(),
+            abi: meta.abi,
             version: meta.version.clone(),
             rev: meta.rev,
             full_version: meta.full_version.clone(),
@@ -427,6 +492,7 @@ fn build_installed_record(
     if let Some(entry) = index_entry {
         return InstalledPackage {
             name: entry.name.clone(),
+            abi: entry.abi,
             version: entry.version.clone(),
             rev: entry.rev,
             full_version: tag.to_string(),
@@ -444,6 +510,7 @@ fn build_installed_record(
     }
     InstalledPackage {
         name: name.to_string(),
+        abi,
         version: tag.to_string(),
         rev: 0,
         full_version: tag.to_string(),
