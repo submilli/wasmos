@@ -60,10 +60,10 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-02 | The `abi` crate is the source of truth | M | M0-01 | `done` |
 | M0-03 | Toolchain consumes the ABI from this repository | M | M0-02 | `ready` |
 | M0-04 | One toolchain | M | none | `ready` |
-| M0-05 | Compiler features and link checks | S | none | `ready` |
-| M0-06 | Real atomics in libc | S | M0-05 | `waiting` |
+| M0-05 | Compiler features and link checks | S | none | `done` |
+| M0-06 | Real atomics in libc | S | M0-05 | `ready` |
 | M0-07 | postlink foundations | M | M0-03 | `waiting` |
-| M0-08 | Rust target | S | M0-05 | `waiting` |
+| M0-08 | Rust target | S | M0-05 | `ready` |
 | M0-09 | Signals v2 in libc | M | M0-02 | `ready` |
 | M0-10 | Signal polls in postlink | M | M0-07, M0-09 | `waiting` |
 | M0-11 | Signals v2 in the kernel | M | M0-02 | `ready` |
