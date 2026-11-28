@@ -31,6 +31,7 @@ use crate::dylink::{
     resolve_shared_library, DlopenRequest, DylinkMetadata, DynamicProcessState, LoadedDso,
     RTLD_DEFAULT_HANDLE, RTLD_GLOBAL, RTLD_NEXT_HANDLE, RTLD_NOLOAD, RTLD_NOW,
 };
+use crate::entropy::{Entropy, HostEntropy};
 use crate::net::{
     EpollReg, GuestSockAddr, NetSubsystem, NetworkConfig, WaitQueue, EPOLLONESHOT, EPOLLRDHUP,
     EPOLLRDNORM, EPOLLWRNORM, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLET,
@@ -128,6 +129,11 @@ const AT_GID: u64 = 13;
 const AT_EGID: u64 = 14;
 const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
+
+// Linux getrandom(2) flags
+const GRND_NONBLOCK: u32 = 0x0001;
+const GRND_RANDOM: u32 = 0x0002;
+const GRND_INSECURE: u32 = 0x0004;
 
 #[derive(Debug)]
 pub enum KernelError {
@@ -458,7 +464,7 @@ struct StoreState {
     stdout_buf: BudgetedVec,
     stderr_buf: BudgetedVec,
     live_out_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
-    rng_seed: u64,
+    entropy: Arc<dyn Entropy>,
 }
 
 impl StoreState {
@@ -954,6 +960,7 @@ pub struct WasmOs {
     ticker: Arc<EpochTickerInner>,
     bins: BTreeMap<String, Module>,
     bin_bytes: BTreeMap<String, Arc<[u8]>>,
+    entropy: Arc<dyn Entropy>,
 }
 
 impl Drop for WasmOs {
@@ -1052,7 +1059,18 @@ impl WasmOs {
             ticker,
             bins: BTreeMap::new(),
             bin_bytes: BTreeMap::new(),
+            entropy: Arc::new(HostEntropy),
         })
+    }
+
+    /// Override the entropy provider used for `getrandom`, `/dev/urandom`,
+    /// `/dev/random`, and `AT_RANDOM`.
+    ///
+    /// Defaults to [`HostEntropy`] (the host CSPRNG).
+    #[must_use]
+    pub fn with_entropy(mut self, entropy: Arc<dyn Entropy>) -> Self {
+        self.entropy = entropy;
+        self
     }
 
     /// Returns `(hits, misses)` for the on-disk compilation cache, if enabled.
@@ -1324,7 +1342,7 @@ impl WasmOs {
             stdout_buf: BudgetedVec::new(Arc::clone(&self.budget)),
             stderr_buf: BudgetedVec::new(Arc::clone(&self.budget)),
             live_out_tx: output_tx,
-            rng_seed: 0x9e37_79b9_7f4a_7c15,
+            entropy: Arc::clone(&self.entropy),
         };
 
         let mut root_fds = BTreeMap::new();
@@ -5974,7 +5992,12 @@ fn dispatch_by_nr(
             arg_u64(args, 3),
         ),
         // getrandom
-        278 => Ok(sys_getrandom(caller, arg_u64(args, 0), arg_u64(args, 1))),
+        278 => Ok(sys_getrandom(
+            caller,
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_i32(args, 2),
+        )),
         // statx(dirfd, path, flags, mask, statxbuf)
         291 => Ok(sys_statx(
             caller,
@@ -6935,7 +6958,10 @@ fn sys_read(
             OpenFileKind::CharDev(CharDevice::Null) => Some(Vec::new()),
             OpenFileKind::CharDev(CharDevice::Zero) => Some(vec![0_u8; max_len.min(65_536)]),
             OpenFileKind::CharDev(CharDevice::Urandom) => {
-                Some(generate_random_bytes(caller.data_mut(), max_len.min(65_536)))
+                match generate_random_bytes(caller.data(), max_len.min(65_536)) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) => return Ok(Err(e)),
+                }
             }
             OpenFileKind::CharDev(CharDevice::Tty) => caller.data_mut().tty.try_read(max_len),
             OpenFileKind::PipeRead(pipe_id) => {
@@ -9571,23 +9597,31 @@ fn sys_setsid(caller: &mut Caller<'_, StoreState>) -> Result<i64, Errno> {
     Ok(i64::from(p.sid))
 }
 
-fn generate_random_bytes(state: &mut StoreState, n: usize) -> Vec<u8> {
+fn generate_random_bytes(state: &StoreState, n: usize) -> Result<Vec<u8>, Errno> {
     let mut out = vec![0_u8; n];
-    let mut s = state.rng_seed;
-    for b in &mut out {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        *b = u8::try_from(s & 0xff).unwrap_or(0);
-    }
-    state.rng_seed = s;
-    out
+    state.entropy.fill_bytes(&mut out)?;
+    Ok(out)
 }
 
-fn sys_getrandom(caller: &mut Caller<'_, StoreState>, buf_ptr: u64, len: u64) -> Result<i64, Errno> {
+fn sys_getrandom(
+    caller: &mut Caller<'_, StoreState>,
+    buf_ptr: u64,
+    len: u64,
+    flags_raw: i32,
+) -> Result<i64, Errno> {
+    let flags = u32::from_ne_bytes(flags_raw.to_ne_bytes());
+    if (flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE)) != 0 {
+        return Err(Errno::Einval);
+    }
+    if (flags & (GRND_RANDOM | GRND_INSECURE)) == (GRND_RANDOM | GRND_INSECURE) {
+        return Err(Errno::Einval);
+    }
     let mem = caller.data().active_proc()?.memory;
     let capped = usize::try_from(len.min(65_536)).map_err(|_| Errno::Efault)?;
-    let out = generate_random_bytes(caller.data_mut(), capped);
+    let limit = u64::try_from(mem.data(&*caller).len()).unwrap_or(0);
+    let capped_u64 = u64::try_from(capped).map_err(|_| Errno::Efault)?;
+    let _ = GuestAddr::new(buf_ptr).validate_range(capped_u64, limit)?;
+    let out = generate_random_bytes(caller.data(), capped)?;
     guest_write(caller, mem, buf_ptr, &out)?;
     Ok(i64::try_from(capped).unwrap_or(0))
 }
@@ -10162,7 +10196,12 @@ fn write_initial_stack(
     }
 
     let random_ptr = (str_cursor.saturating_add(15)) & !15_u64;
-    let rand_seed = [0x42_u8; 16];
+    let mut rand_seed = [0_u8; 16];
+    store
+        .data()
+        .entropy
+        .fill_bytes(&mut rand_seed)
+        .map_err(|e| KernelError::ProcessFault(format!("entropy provider failed: {e:?}")))?;
     let rand_off =
         usize::try_from(random_ptr).map_err(|_| KernelError::InvalidBinary(Errno::Efault))?;
     mem.write(&mut *store, rand_off, &rand_seed)?;
@@ -10775,5 +10814,393 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    fn build_entropy_test_wasm() -> Vec<u8> {
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+
+        // Custom section: `submilli.target`
+        let mut custom = Vec::new();
+        push_str(&mut custom, "submilli.target");
+        custom.extend_from_slice(b"smli\x01\0\0\0\0\0\0\0\0\0\0\0");
+        push_section(&mut wasm, 0, &custom);
+
+        // Type section (6 function types: 0..=5)
+        let sigs: &[(&[u8], &[u8])] = &[
+            (&[0x7f, 0x7e, 0x7f, 0x7f], &[0x7e]), // 0: SYS_openat(i32, i64, i32, i32) -> i64
+            (&[0x7f], &[0x7e]),                   // 1: SYS_close / SYS_exit_group(i32) -> i64
+            (&[0x7f, 0x7e, 0x7e], &[0x7e]),       // 2: SYS_read / SYS_write(i32, i64, i64) -> i64
+            (&[0x7e, 0x7e, 0x7f], &[0x7e]),       // 3: SYS_getrandom(i64, i64, i32) -> i64
+            (&[], &[]),                           // 4: _start () -> ()
+        ];
+        let mut types = Vec::new();
+        push_uleb(&mut types, u64::try_from(sigs.len()).unwrap_or(0));
+        for (params, results) in sigs {
+            types.push(0x60);
+            push_uleb(&mut types, u64::try_from(params.len()).unwrap_or(0));
+            types.extend_from_slice(params);
+            push_uleb(&mut types, u64::try_from(results.len()).unwrap_or(0));
+            types.extend_from_slice(results);
+        }
+        push_section(&mut wasm, 1, &types);
+
+        // Import section: submilli.memory (memory64 min=4) + 6 wali imports (funcs 0..=5)
+        let mut imps = Vec::new();
+        push_uleb(&mut imps, 7);
+        push_str(&mut imps, "submilli");
+        push_str(&mut imps, "memory");
+        imps.push(0x02); // memory
+        imps.push(0x04); // memory64 flag (no max)
+        push_uleb(&mut imps, 4);
+
+        let func_imps: &[(&str, u64)] = &[
+            ("SYS_openat", 0),     // func 0
+            ("SYS_close", 1),      // func 1
+            ("SYS_read", 2),       // func 2
+            ("SYS_write", 2),      // func 3
+            ("SYS_getrandom", 3),  // func 4
+            ("SYS_exit_group", 1), // func 5
+        ];
+        for &(name, ty_idx) in func_imps {
+            push_str(&mut imps, "wali");
+            push_str(&mut imps, name);
+            imps.push(0x00);
+            push_uleb(&mut imps, ty_idx);
+        }
+        push_section(&mut wasm, 2, &imps);
+
+        // Function section: 1 defined function (6 = _start)
+        let mut funcs = Vec::new();
+        push_uleb(&mut funcs, 1);
+        push_uleb(&mut funcs, 4);
+        push_section(&mut wasm, 3, &funcs);
+
+        // Global section: 0=__stack_pointer (0x3_0000), 1=__tls_base (0x1_0000), 2=__submilli_kernel_block (0)
+        let mut globs = Vec::new();
+        push_uleb(&mut globs, 3);
+        for init_val in [0x3_0000_i64, 0x1_0000_i64, 0_i64] {
+            globs.extend_from_slice(&[0x7e, 0x01, 0x42]);
+            push_sleb(&mut globs, init_val);
+            globs.push(0x0b);
+        }
+        push_section(&mut wasm, 6, &globs);
+
+        // Export section
+        let mut exps = Vec::new();
+        push_uleb(&mut exps, 4);
+        for (name, kind, idx) in [
+            ("_start", 0x00_u8, 6_u64),
+            ("__stack_pointer", 0x03, 0),
+            ("__tls_base", 0x03, 1),
+            ("__submilli_kernel_block", 0x03, 2),
+        ] {
+            push_str(&mut exps, name);
+            exps.push(kind);
+            push_uleb(&mut exps, idx);
+        }
+        push_section(&mut wasm, 7, &exps);
+
+        let emit_i64_const = |b: &mut Vec<u8>, v: i64| {
+            b.push(0x42);
+            push_sleb(b, v);
+        };
+        let emit_i32_const = |b: &mut Vec<u8>, v: i32| {
+            b.push(0x41);
+            push_sleb(b, i64::from(v));
+        };
+        let emit_memarg = |b: &mut Vec<u8>, align: u8, off: u64| {
+            b.push(align);
+            push_uleb(b, off);
+        };
+
+        // Func 6: `_start`
+        // Locals: 0=cursor (i64), 1=at_random_ptr (i64), 2=fd (i32)
+        let mut f6 = Vec::new();
+        push_uleb(&mut f6, 2); // 2 local decl groups
+        push_uleb(&mut f6, 2);
+        f6.push(0x7e); // locals 0, 1: i64
+        push_uleb(&mut f6, 1);
+        f6.push(0x7f); // local 2: i32
+
+        // 1. Walk initial stack to find AT_RANDOM (key == 25) and write its 16 bytes to stdout.
+        // cursor = __stack_pointer
+        f6.extend_from_slice(&[0x23, 0x00, 0x22, 0x00]); // global.get 0; local.tee 0
+        // argc = i64.load(cursor); cursor += (argc + 2) * 8
+        f6.push(0x29); // i64.load
+        emit_memarg(&mut f6, 3, 0);
+        emit_i64_const(&mut f6, 2);
+        f6.push(0x7c); // i64.add
+        emit_i64_const(&mut f6, 8);
+        f6.push(0x7e); // i64.mul
+        f6.extend_from_slice(&[0x20, 0x00, 0x7c, 0x21, 0x00]); // local.get 0; i64.add; local.set 0
+
+        // Skip envp until NULL: loop { if i64.load(cursor) == 0 { break }; cursor += 8; br 0 }
+        f6.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]); // block { loop {
+        f6.extend_from_slice(&[0x20, 0x00, 0x29]); // local.get 0; i64.load
+        emit_memarg(&mut f6, 3, 0);
+        f6.push(0x50); // i64.eqz
+        f6.extend_from_slice(&[0x0d, 0x01]); // br_if 1
+        f6.extend_from_slice(&[0x20, 0x00]);
+        emit_i64_const(&mut f6, 8);
+        f6.extend_from_slice(&[0x7c, 0x21, 0x00]); // cursor += 8
+        f6.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b]); // br 0; end loop; end block
+        // Advance past envp NULL terminator: cursor += 8
+        f6.extend_from_slice(&[0x20, 0x00]);
+        emit_i64_const(&mut f6, 8);
+        f6.extend_from_slice(&[0x7c, 0x21, 0x00]);
+
+        // Scan auxv pairs (key, val) until key == 0 or key == 25 (AT_RANDOM)
+        f6.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]); // block { loop {
+        f6.extend_from_slice(&[0x20, 0x00, 0x29]); // key = i64.load(cursor)
+        emit_memarg(&mut f6, 3, 0);
+        f6.push(0x50); // key == 0?
+        f6.extend_from_slice(&[0x04, 0x40]); // if key == 0 { exit_group(2) }
+        emit_i32_const(&mut f6, 2);
+        f6.push(0x10);
+        push_uleb(&mut f6, 5);
+        f6.push(0x1a);
+        f6.push(0x0b); // end if
+
+        f6.extend_from_slice(&[0x20, 0x00, 0x29]); // key = i64.load(cursor)
+        emit_memarg(&mut f6, 3, 0);
+        emit_i64_const(&mut f6, 25); // AT_RANDOM
+        f6.push(0x51); // i64.eq
+        f6.extend_from_slice(&[0x04, 0x40]); // if key == 25
+        f6.extend_from_slice(&[0x20, 0x00, 0x29]); // val = i64.load(cursor + 8)
+        emit_memarg(&mut f6, 3, 8);
+        f6.extend_from_slice(&[0x21, 0x01]); // local.set 1 (at_random_ptr)
+        f6.extend_from_slice(&[0x0c, 0x02]); // br 2 (break block)
+        f6.push(0x0b); // end if
+
+        f6.extend_from_slice(&[0x20, 0x00]);
+        emit_i64_const(&mut f6, 16);
+        f6.extend_from_slice(&[0x7c, 0x21, 0x00]); // cursor += 16
+        f6.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b]); // br 0; end loop; end block
+
+        // SYS_write(1, at_random_ptr, 16)
+        emit_i32_const(&mut f6, 1);
+        f6.extend_from_slice(&[0x20, 0x01]);
+        emit_i64_const(&mut f6, 16);
+        f6.push(0x10);
+        push_uleb(&mut f6, 3);
+        f6.push(0x1a);
+
+        // 2. SYS_getrandom(0x1_0000, 16, 0) -> SYS_write(1, 0x1_0000, 16)
+        emit_i64_const(&mut f6, 0x1_0000);
+        emit_i64_const(&mut f6, 16);
+        emit_i32_const(&mut f6, 0);
+        f6.push(0x10);
+        push_uleb(&mut f6, 4);
+        emit_i64_const(&mut f6, 16);
+        f6.push(0x52); // i64.ne
+        f6.extend_from_slice(&[0x04, 0x40]);
+        emit_i32_const(&mut f6, 3);
+        f6.push(0x10);
+        push_uleb(&mut f6, 5);
+        f6.push(0x1a);
+        f6.push(0x0b);
+
+        emit_i32_const(&mut f6, 1);
+        emit_i64_const(&mut f6, 0x1_0000);
+        emit_i64_const(&mut f6, 16);
+        f6.push(0x10);
+        push_uleb(&mut f6, 3);
+        f6.push(0x1a);
+
+        // 3. Read 16 bytes from `/dev/urandom` (path @ 0x1_0100) and write to stdout
+        // 4. Read 16 bytes from `/dev/random` (path @ 0x1_0110) and write to stdout
+        for (path_addr, buf_addr, err_code) in [
+            (0x1_0100_i64, 0x1_0020_i64, 4_i32),
+            (0x1_0110_i64, 0x1_0040_i64, 6_i32),
+        ] {
+            // fd = SYS_openat(-100, path_addr, 0, 0)
+            emit_i32_const(&mut f6, -100);
+            emit_i64_const(&mut f6, path_addr);
+            emit_i32_const(&mut f6, 0);
+            emit_i32_const(&mut f6, 0);
+            f6.push(0x10);
+            push_uleb(&mut f6, 0);
+            f6.push(0xa7); // i32.wrap_i64
+            f6.extend_from_slice(&[0x22, 0x02]); // local.tee 2 (fd)
+            emit_i32_const(&mut f6, 0);
+            f6.push(0x48); // i32.lt_s
+            f6.extend_from_slice(&[0x04, 0x40]);
+            emit_i32_const(&mut f6, err_code);
+            f6.push(0x10);
+            push_uleb(&mut f6, 5);
+            f6.push(0x1a);
+            f6.push(0x0b);
+
+            // n = SYS_read(fd, buf_addr, 16)
+            f6.extend_from_slice(&[0x20, 0x02]);
+            emit_i64_const(&mut f6, buf_addr);
+            emit_i64_const(&mut f6, 16);
+            f6.push(0x10);
+            push_uleb(&mut f6, 2);
+            emit_i64_const(&mut f6, 16);
+            f6.push(0x52); // i64.ne
+            f6.extend_from_slice(&[0x04, 0x40]);
+            emit_i32_const(&mut f6, err_code.saturating_add(1));
+            f6.push(0x10);
+            push_uleb(&mut f6, 5);
+            f6.push(0x1a);
+            f6.push(0x0b);
+
+            // SYS_close(fd)
+            f6.extend_from_slice(&[0x20, 0x02]);
+            f6.push(0x10);
+            push_uleb(&mut f6, 1);
+            f6.push(0x1a);
+
+            // SYS_write(1, buf_addr, 16)
+            emit_i32_const(&mut f6, 1);
+            emit_i64_const(&mut f6, buf_addr);
+            emit_i64_const(&mut f6, 16);
+            f6.push(0x10);
+            push_uleb(&mut f6, 3);
+            f6.push(0x1a);
+        }
+
+        // SYS_exit_group(0)
+        emit_i32_const(&mut f6, 0);
+        f6.push(0x10);
+        push_uleb(&mut f6, 5);
+        f6.push(0x1a);
+        f6.push(0x0b);
+
+        let mut code = Vec::new();
+        push_uleb(&mut code, 1);
+        push_uleb(&mut code, u64::try_from(f6.len()).unwrap_or(0));
+        code.extend_from_slice(&f6);
+        push_section(&mut wasm, 10, &code);
+
+        // Data section: "/dev/urandom\0" @ 0x1_0100 and "/dev/random\0" @ 0x1_0110
+        let mut data = Vec::new();
+        push_uleb(&mut data, 2);
+        for (addr, bytes) in [
+            (0x1_0100_i64, b"/dev/urandom\0".as_slice()),
+            (0x1_0110_i64, b"/dev/random\0".as_slice()),
+        ] {
+            data.push(0x00); // active segment, memory 0
+            data.push(0x42); // i64.const
+            push_sleb(&mut data, addr);
+            data.push(0x0b); // end
+            push_uleb(&mut data, u64::try_from(bytes.len()).unwrap_or(0));
+            data.extend_from_slice(bytes);
+        }
+        push_section(&mut wasm, 11, &data);
+
+        wasm
+    }
+
+    #[test]
+    fn two_boots_return_different_entropy_bytes() {
+        let wasm = build_entropy_test_wasm();
+
+        let os1 = WasmOs::new(64 << 20);
+        assert!(os1.is_ok());
+        let Ok(os1) = os1 else { return };
+        let res1 = run_async(os1.run_command(&wasm, &["/bin/entropy_test"], &[], b""));
+        assert!(res1.is_ok(), "boot 1 failed: {res1:?}");
+        let Ok(out1) = res1 else { return };
+        assert_eq!(out1.exit_code, 0, "boot 1 exited {}", out1.exit_code);
+        assert_eq!(out1.stdout.len(), 64, "expected 64 bytes of entropy output");
+
+        let os2 = WasmOs::new(64 << 20);
+        assert!(os2.is_ok());
+        let Ok(os2) = os2 else { return };
+        let res2 = run_async(os2.run_command(&wasm, &["/bin/entropy_test"], &[], b""));
+        assert!(res2.is_ok(), "boot 2 failed: {res2:?}");
+        let Ok(out2) = res2 else { return };
+        assert_eq!(out2.exit_code, 0, "boot 2 exited {}", out2.exit_code);
+        assert_eq!(out2.stdout.len(), 64, "expected 64 bytes of entropy output");
+
+        assert_ne!(
+            out1.stdout.get(0..16),
+            out2.stdout.get(0..16),
+            "AT_RANDOM must differ across boots"
+        );
+        assert_ne!(
+            out1.stdout.get(16..32),
+            out2.stdout.get(16..32),
+            "getrandom must differ across boots"
+        );
+        assert_ne!(
+            out1.stdout.get(32..48),
+            out2.stdout.get(32..48),
+            "/dev/urandom must differ across boots"
+        );
+        assert_ne!(
+            out1.stdout.get(48..64),
+            out2.stdout.get(48..64),
+            "/dev/random must differ across boots"
+        );
+
+        // Two consecutive boots on the same WasmOs instance must also differ.
+        let res3 = run_async(os1.run_command(&wasm, &["/bin/entropy_test"], &[], b""));
+        assert!(res3.is_ok(), "second boot on os1 failed: {res3:?}");
+        let Ok(out3) = res3 else { return };
+        assert_eq!(out3.exit_code, 0);
+        assert_eq!(out3.stdout.len(), 64);
+        assert_ne!(out1.stdout.get(0..16), out3.stdout.get(0..16));
+        assert_ne!(out1.stdout.get(16..32), out3.stdout.get(16..32));
+        assert_ne!(out1.stdout.get(32..48), out3.stdout.get(32..48));
+        assert_ne!(out1.stdout.get(48..64), out3.stdout.get(48..64));
+        assert_eq!(os1.budget().used(), 0);
+        assert_eq!(os2.budget().used(), 0);
+    }
+
+    #[test]
+    fn deterministic_entropy_provider_pins_guest_randomness() {
+        use crate::entropy::{DeterministicEntropy, Entropy};
+
+        let wasm = build_entropy_test_wasm();
+        let seed: u64 = 0;
+
+        // Compute the expected 64-byte stream from the deterministic provider.
+        let reference = DeterministicEntropy::new(seed);
+        let mut expected = [0_u8; 64];
+        assert_eq!(reference.fill_bytes(&mut expected), Ok(()));
+
+        // Pin exact SplitMix64(0) bytes for AT_RANDOM (0..16) and getrandom (16..32).
+        assert_eq!(
+            expected.get(0..16),
+            Some(
+                [
+                    0xaf, 0xcd, 0x1d, 0x7b, 0x39, 0xa8, 0x20, 0xe2,
+                    0xf4, 0x65, 0xb9, 0xa1, 0x6a, 0x9e, 0x78, 0x6e,
+                ]
+                .as_slice()
+            )
+        );
+
+        let os1 = WasmOs::new(64 << 20)
+            .map(|o| o.with_entropy(Arc::new(DeterministicEntropy::new(seed))));
+        assert!(os1.is_ok());
+        let Ok(os1) = os1 else { return };
+        let res1 = run_async(os1.run_command(&wasm, &["/bin/entropy_test"], &[], b""));
+        assert!(res1.is_ok(), "deterministic boot 1 failed: {res1:?}");
+        let Ok(out1) = res1 else { return };
+        assert_eq!(out1.exit_code, 0, "boot 1 exited {}", out1.exit_code);
+        assert_eq!(
+            out1.stdout.as_slice(),
+            expected.as_slice(),
+            "AT_RANDOM, getrandom, /dev/urandom, and /dev/random must consume the deterministic stream in order"
+        );
+
+        let os2 = WasmOs::new(64 << 20)
+            .map(|o| o.with_entropy(Arc::new(DeterministicEntropy::new(seed))));
+        assert!(os2.is_ok());
+        let Ok(os2) = os2 else { return };
+        let res2 = run_async(os2.run_command(&wasm, &["/bin/entropy_test"], &[], b""));
+        assert!(res2.is_ok(), "deterministic boot 2 failed: {res2:?}");
+        let Ok(out2) = res2 else { return };
+        assert_eq!(out2.exit_code, 0);
+        assert_eq!(
+            out2.stdout, out1.stdout,
+            "two boots with the same deterministic seed must produce identical bytes"
+        );
+        assert_eq!(os1.budget().used(), 0);
+        assert_eq!(os2.budget().used(), 0);
     }
 }

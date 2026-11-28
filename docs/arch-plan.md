@@ -46,7 +46,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 
 | Id | Issue | Size | Depends on | Status |
 |---|---|---|---|---|
-| X-01 | Real entropy | S | none | `ready` |
+| X-01 | Real entropy | S | none | `done` |
 | X-02 | Contain host mounts | M | none | `ready` |
 | X-03 | No allocation before the budget check | S | none | `ready` |
 | X-04 | Scope registry credentials | S | none | `ready` |

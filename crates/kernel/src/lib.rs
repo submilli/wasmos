@@ -3,6 +3,7 @@
 
 pub mod budget;
 pub mod dylink;
+pub mod entropy;
 pub mod image;
 pub mod net;
 pub mod os;

@@ -1430,6 +1430,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "futures",
+ "getrandom 0.4.3",
  "serde",
  "serde_json",
  "sha2",
