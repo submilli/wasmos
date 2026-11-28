@@ -68,7 +68,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-03 | Toolchain consumes the ABI from this repository | M | — | M0-02 | `done` |
 | M0-04 | One toolchain | M | Opus 5.5 | none | `ready` |
 | M0-05 | Compiler features and link checks | S | — | none | `done` |
-| M0-06 | Real atomics in libc | S | Opus 5.5 | M0-05 | `ready` |
+| M0-06 | Real atomics in libc | S | Opus 5.5 | M0-05, M0-07, M0-13 | `waiting` |
 | M0-07 | postlink foundations | M | Fable 5.2 | M0-03 | `ready` |
 | M0-08 | Rust target | S | Opus 5.5 | M0-05 | `ready` |
 | M0-09 | Signals v2 in libc | M | Fable 5.2 | M0-02 | `ready` |
@@ -310,7 +310,8 @@ Repo: T · Depends: none · Model: Opus 5.5
 - **Done when:** a C file using `_Atomic` and a tail call compiles to the corresponding Wasm instructions; a v1 object fails to link; no function in busybox reads `__stack_pointer` without writing it back; in a static image the initial `__stack_pointer` is 64 KiB plus the stack size and every data segment starts at or above it. These four checks run in the toolchain's CI. (That an overflow then ends with `SIGSEGV` depends on page protection in the kernel, M3-04.)
 
 ### M0-06 · Real atomics in libc `S`
-Repo: T · Depends: M0-05 · Model: Opus 5.5
+Repo: T · Depends: M0-05, M0-07, M0-13 · Model: Opus 5.5
+- **Order:** after M0-07, because postlink must be able to type atomic instructions, and after M0-13, because the kernel must build Wasmtime with its `threads` feature before a binary containing them will load.
 - **Do:** Replace the load/compare/store `a_cas` family in `atomic_arch.h` with compiler atomic builtins. Add 16-byte atomic support routines to the runtime library.
 - **Done when:** libc's lock primitives disassemble to Wasm atomic instructions.
 
