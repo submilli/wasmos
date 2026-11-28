@@ -22,73 +22,16 @@ use wasmos_abi::Errno;
 use crate::budget::{BudgetGuard, BudgetedVec, MemoryBudget};
 use crate::vfs::normalize_lexical;
 
-// Address families
-pub const AF_UNSPEC: u16 = 0;
-pub const AF_UNIX: u16 = 1;
-pub const AF_INET: u16 = 2;
-pub const AF_INET6: u16 = 10;
-
-// Socket types & creation flags
-pub const SOCK_STREAM: i32 = 1;
-pub const SOCK_DGRAM: i32 = 2;
-pub const SOCK_RAW: i32 = 3;
-pub const SOCK_SEQPACKET: i32 = 5;
-pub const SOCK_NONBLOCK: i32 = 0o4000;
-pub const SOCK_CLOEXEC: i32 = 0o2_000_000;
-
-// Shutdown modes
-pub const SHUT_RD: i32 = 0;
-pub const SHUT_WR: i32 = 1;
-pub const SHUT_RDWR: i32 = 2;
-
-// Socket option levels & options
-pub const SOL_SOCKET: i32 = 1;
-pub const IPPROTO_IP: i32 = 0;
-pub const IPPROTO_TCP: i32 = 6;
-pub const IPPROTO_UDP: i32 = 17;
-pub const IPPROTO_IPV6: i32 = 41;
-
-pub const SO_REUSEADDR: i32 = 2;
-pub const SO_TYPE: i32 = 3;
-pub const SO_ERROR: i32 = 4;
-pub const SO_SNDBUF: i32 = 7;
-pub const SO_RCVBUF: i32 = 8;
-pub const SO_KEEPALIVE: i32 = 9;
-pub const SO_REUSEPORT: i32 = 15;
-pub const SO_PEERCRED: i32 = 17;
-pub const SO_ACCEPTCONN: i32 = 30;
-pub const SO_PROTOCOL: i32 = 38;
-pub const SO_DOMAIN: i32 = 39;
-
-pub const TCP_NODELAY: i32 = 1;
-pub const TCP_FASTOPEN: i32 = 23;
-pub const TCP_FASTOPEN_CONNECT: i32 = 30;
-pub const IPV6_V6ONLY: i32 = 26;
-
-// Message flags
-pub const MSG_PEEK: i32 = 0x0002;
-pub const MSG_TRUNC: i32 = 0x0020;
-pub const MSG_DONTWAIT: i32 = 0x0040;
-pub const MSG_WAITALL: i32 = 0x0100;
-pub const MSG_NOSIGNAL: i32 = 0x4000;
-pub const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
-
-// Poll / Epoll event bits
-pub const POLLIN: u32 = 0x0001;
-pub const POLLPRI: u32 = 0x0002;
-pub const POLLOUT: u32 = 0x0004;
-pub const POLLERR: u32 = 0x0008;
-pub const POLLHUP: u32 = 0x0010;
-pub const POLLNVAL: u32 = 0x0020;
-pub const EPOLLRDNORM: u32 = 0x0040;
-pub const EPOLLWRNORM: u32 = 0x0100;
-pub const EPOLLRDHUP: u32 = 0x2000;
-pub const EPOLLONESHOT: u32 = 1 << 30;
-pub const EPOLLET: u32 = 1 << 31;
-
-pub const EPOLL_CTL_ADD: i32 = 1;
-pub const EPOLL_CTL_DEL: i32 = 2;
-pub const EPOLL_CTL_MOD: i32 = 3;
+pub use wasmos_abi::linux::{
+    AF_INET, AF_INET6, AF_UNIX, AF_UNSPEC, EPOLLONESHOT, EPOLLRDHUP, EPOLLRDNORM, EPOLLWRNORM,
+    EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLET, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP,
+    IPPROTO_UDP, IPV6_V6ONLY, MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC,
+    MSG_WAITALL, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLPRI, SHUT_RD, SHUT_RDWR, SHUT_WR,
+    SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET,
+    SO_ACCEPTCONN, SO_DOMAIN, SO_ERROR, SO_KEEPALIVE, SO_PEERCRED, SO_PROTOCOL, SO_RCVBUF,
+    SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE, TCP_FASTOPEN, TCP_FASTOPEN_CONNECT,
+    TCP_NODELAY,
+};
 
 const MAX_IN_STORE_DGRAMS: usize = 256;
 

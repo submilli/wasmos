@@ -17,8 +17,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
-use wasmos_abi::syscalls::{WasmScalar, SYSCALL_SPECS, WALI_MODULE};
-use wasmos_abi::{kernel_block, Errno, GuestAddr, TargetHeader, TARGET_SECTION_NAME};
+use wasmos_abi::linux::{
+    AT_EGID, AT_EMPTY_PATH, AT_EUID, AT_FDCWD, AT_GID, AT_NULL, AT_PAGESZ, AT_RANDOM,
+    AT_REMOVEDIR, AT_SECURE, AT_SYMLINK_NOFOLLOW, AT_UID, CLONE_CHILD_CLEARTID,
+    CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID, CLONE_SIGHAND, CLONE_THREAD,
+    CLONE_VFORK, CLONE_VM, CSIGNAL, EFD_SEMAPHORE,
+    FIONBIO, FUTEX_CLOCK_REALTIME, FUTEX_CMP_REQUEUE, FUTEX_OWNER_DIED, FUTEX_PRIVATE_FLAG,
+    FUTEX_REQUEUE, FUTEX_TID_MASK, FUTEX_WAIT, FUTEX_WAITERS, FUTEX_WAIT_BITSET, FUTEX_WAKE,
+    FUTEX_WAKE_BITSET, FUTEX_WAKE_OP, GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, MAP_ANONYMOUS,
+    MAP_FIXED, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW,
+    O_NONBLOCK, O_RDWR, O_TRUNC, O_WRONLY, SIOCGIFADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFINDEX,
+    SIOCGIFNETMASK, THREAD_CLONE_FLAGS, TIMER_ABSTIME, WCONTINUED, WNOHANG, WUNTRACED,
+};
+use wasmos_abi::syscalls::{WasmScalar, LINUX_MODULE, SYSCALL_SPECS};
+use wasmos_abi::{
+    kernel_block, Errno, GuestAddr, TargetHeader, DEFAULT_FORK_FRAME_BUF_BYTES, PAGE_SIZE,
+    SUBMILLI_MODULE, TARGET_MAGIC, TARGET_SECTION_NAME,
+};
 use wasmtime::{
     AsContextMut, Cache, CacheConfig, Caller, Config, Engine, Extern, ExternType, FiberStep, Func,
     FuncType, Global, GlobalType, Instance, Linker, Memory, MemoryTypeBuilder, Module, Mutability,
@@ -52,88 +67,16 @@ use crate::vfs::{
     ProcView, ResolvedTarget, Vfs, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
 };
 
-const WASM_PAGE_SIZE: u64 = 65_536;
-const FORK_FRAME_BUF_BYTES: u64 = 524_288;
+const WASM_PAGE_SIZE: u64 = PAGE_SIZE;
+const FORK_FRAME_BUF_BYTES: u64 = DEFAULT_FORK_FRAME_BUF_BYTES;
 const INITIAL_STACK_RESERVE: u64 = 16_384;
 const SLOT_IDLE_PAGES: u64 = 1;
 const MAX_EXEC_ARGS: usize = 4_096;
 const MAX_SHEBANG_DEPTH: usize = 4;
 
-// Linux open / fcntl flags (`wasm64` / `asm-generic`)
-const O_ACCMODE: i32 = 0o3;
-const O_WRONLY: i32 = 0o1;
-const O_RDWR: i32 = 0o2;
-const O_CREAT: i32 = 0o100;
-const O_EXCL: i32 = 0o200;
-const O_TRUNC: i32 = 0o1_000;
-const O_APPEND: i32 = 0o2_000;
-const O_NONBLOCK: i32 = 0o4_000;
-const O_DIRECTORY: i32 = 0o40_000;
-const O_NOFOLLOW: i32 = 0o100_000;
-const O_CLOEXEC: i32 = 0o2_000_000;
-
-const AT_FDCWD: i32 = -100;
-const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
-const AT_REMOVEDIR: i32 = 0x200;
-const AT_EMPTY_PATH: i32 = 0x1000;
-
-const WNOHANG: i32 = 1;
-const WUNTRACED: i32 = 2;
-const WCONTINUED: i32 = 8;
-
-// Linux clone(2) & futex(2) flags (`asm-generic`)
-const CLONE_VM: u64 = 0x0000_0100;
-const CLONE_FS: u64 = 0x0000_0200;
-const CLONE_FILES: u64 = 0x0000_0400;
-const CLONE_SIGHAND: u64 = 0x0000_0800;
-const CLONE_VFORK: u64 = 0x0000_4000;
-const CLONE_THREAD: u64 = 0x0001_0000;
-const CLONE_SYSVSEM: u64 = 0x0004_0000;
-const CLONE_SETTLS: u64 = 0x0008_0000;
-const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
-const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
-const CLONE_DETACHED: u64 = 0x0040_0000;
-const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
-const CSIGNAL: u64 = 0x0000_00ff;
-const THREAD_CLONE_FLAGS: u64 = CLONE_VM
-    | CLONE_FS
-    | CLONE_FILES
-    | CLONE_SIGHAND
-    | CLONE_THREAD
-    | CLONE_SYSVSEM
-    | CLONE_SETTLS
-    | CLONE_PARENT_SETTID
-    | CLONE_CHILD_CLEARTID
-    | CLONE_DETACHED
-    | CLONE_CHILD_SETTID;
-
-const FUTEX_WAIT: u32 = 0;
-const FUTEX_WAKE: u32 = 1;
-const FUTEX_REQUEUE: u32 = 3;
-const FUTEX_CMP_REQUEUE: u32 = 4;
-const FUTEX_WAKE_OP: u32 = 5;
-const FUTEX_WAIT_BITSET: u32 = 9;
-const FUTEX_WAKE_BITSET: u32 = 10;
-const FUTEX_PRIVATE_FLAG: u32 = 128;
-const FUTEX_CLOCK_REALTIME: u32 = 256;
-const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
-const FUTEX_WAITERS: u32 = 0x8000_0000;
-const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
-
-// Linux auxv tags
-const AT_NULL: u64 = 0;
-const AT_PAGESZ: u64 = 6;
-const AT_UID: u64 = 11;
-const AT_EUID: u64 = 12;
-const AT_GID: u64 = 13;
-const AT_EGID: u64 = 14;
-const AT_SECURE: u64 = 23;
-const AT_RANDOM: u64 = 25;
-
-// Linux getrandom(2) flags
-const GRND_NONBLOCK: u32 = 0x0001;
-const GRND_RANDOM: u32 = 0x0002;
-const GRND_INSECURE: u32 = 0x0004;
+/// Transitional ABI v1 syscall import module accepted by the single-Store kernel
+/// until M0-13 / M0-19 switch fixtures and the kernel to ABI v2 only.
+const V1_SYSCALL_MODULE: &str = "wali";
 
 #[derive(Debug)]
 pub enum KernelError {
@@ -1442,7 +1385,7 @@ impl WasmOs {
 
         let _epoch_guard = EpochRunGuard::enter(Arc::clone(&self.ticker));
         let mut linker: Linker<StoreState> = Linker::new(&self.engine);
-        register_wali_syscalls(&mut linker)?;
+        register_syscalls(&mut linker)?;
 
         let (net_wake_tx, mut net_wake_rx) = mpsc::unbounded_channel::<()>();
         let tty_wq = WaitQueue::new();
@@ -3638,7 +3581,10 @@ async fn instantiate_and_link_dso_batch(
                     }
                 }
                 ExternType::Func(fty) => {
-                    if mod_name == WALI_MODULE || (mod_name == "submilli" && sym_name == "yield") {
+                    if mod_name == LINUX_MODULE
+                        || mod_name == V1_SYSCALL_MODULE
+                        || (mod_name == SUBMILLI_MODULE && sym_name == "yield")
+                    {
                         if let Ok(host_ext) = linker.get(&mut *store, mod_name, sym_name) {
                             imports.push(host_ext);
                             continue;
@@ -4298,7 +4244,10 @@ async fn clone_dynamic_state_for_fork(
                     }
                 }
                 ExternType::Func(fty) => {
-                    if mod_name == WALI_MODULE || (mod_name == "submilli" && sym_name == "yield") {
+                    if mod_name == LINUX_MODULE
+                        || mod_name == V1_SYSCALL_MODULE
+                        || (mod_name == SUBMILLI_MODULE && sym_name == "yield")
+                    {
                         if let Ok(host_ext) = linker.get(&mut *store, mod_name, sym_name) {
                             imports.push(host_ext);
                             continue;
@@ -5262,14 +5211,28 @@ async fn instantiate_with_memory(
     Ok(instance)
 }
 
-fn register_wali_syscalls(linker: &mut Linker<StoreState>) -> Result<(), KernelError> {
+fn register_syscalls(linker: &mut Linker<StoreState>) -> Result<(), KernelError> {
     let engine = linker.engine().clone();
+    // Transitional ABI v1 `submilli.yield` and `wali.SYS_*` bindings remain until M0-13/M0-19.
     let yield_ty = FuncType::new(&engine, [], []);
-    linker.func_new("submilli", "yield", yield_ty, |mut caller, _args, _results| {
+    linker.func_new(SUBMILLI_MODULE, "yield", yield_ty, |mut caller, _args, _results| {
         let _ = check_and_deliver_signals(&mut caller, false, false)?;
         caller.suspend_fiber()?;
         Ok(())
     })?;
+    let vfork_ty = FuncType::new(&engine, [], [ValType::I64]);
+    linker.func_new(
+        V1_SYSCALL_MODULE,
+        "SYS_vfork",
+        vfork_ty,
+        |mut caller, args, results| {
+            let ret = dispatch_syscall(&mut caller, "SYS_vfork", None, args)?;
+            if let Some(slot) = results.first_mut() {
+                *slot = Val::I64(ret);
+            }
+            Ok(())
+        },
+    )?;
     for spec in SYSCALL_SPECS {
         let params: Vec<ValType> = spec
             .params
@@ -5279,14 +5242,33 @@ fn register_wali_syscalls(linker: &mut Linker<StoreState>) -> Result<(), KernelE
                 WasmScalar::I64 => ValType::I64,
             })
             .collect();
-        let func_ty = FuncType::new(&engine, params, [ValType::I64]);
+        let func_ty = FuncType::new(&engine, params.clone(), [ValType::I64]);
         let nr_opt = spec.nr;
         let import_name = spec.import_name;
 
         linker.func_new(
-            WALI_MODULE,
+            LINUX_MODULE,
             import_name,
             func_ty,
+            move |mut caller, args, results| {
+                let ret = dispatch_syscall(&mut caller, import_name, nr_opt, args)?;
+                if let Some(slot) = results.first_mut() {
+                    *slot = Val::I64(ret);
+                }
+                Ok(())
+            },
+        )?;
+
+        // Transitional v1 alias under `"wali"`: `SYS_rt_sigreturn` took 0 arguments in v1.
+        let v1_ty = if import_name == "SYS_rt_sigreturn" {
+            FuncType::new(&engine, [], [ValType::I64])
+        } else {
+            FuncType::new(&engine, params, [ValType::I64])
+        };
+        linker.func_new(
+            V1_SYSCALL_MODULE,
+            import_name,
+            v1_ty,
             move |mut caller, args, results| {
                 let ret = dispatch_syscall(&mut caller, import_name, nr_opt, args)?;
                 if let Some(slot) = results.first_mut() {
@@ -6747,13 +6729,6 @@ fn sys_close_range(caller: &mut Caller<'_, StoreState>, first: i32, last: i32, f
 }
 
 fn sys_ioctl(caller: &mut Caller<'_, StoreState>, fd: i32, req: u64, arg_ptr: u64) -> Result<i64, Errno> {
-    const FIONBIO: u64 = 0x5421;
-    const SIOCGIFCONF: u64 = 0x8912;
-    const SIOCGIFFLAGS: u64 = 0x8913;
-    const SIOCGIFADDR: u64 = 0x8915;
-    const SIOCGIFNETMASK: u64 = 0x891b;
-    const SIOCGIFINDEX: u64 = 0x8933;
-
     let (mem, ofd_id, kind) = {
         let s = caller.data();
         let p = s.active_proc()?;
@@ -8179,7 +8154,6 @@ fn sys_clock_nanosleep(
     flags: i32,
     req_ptr: u64,
 ) -> wasmtime::Result<Result<i64, Errno>> {
-    const TIMER_ABSTIME: i32 = 1;
     if (flags & TIMER_ABSTIME) == 0 {
         return sys_nanosleep(caller, req_ptr);
     }
@@ -8792,7 +8766,6 @@ fn write_sockaddr_out(
 }
 
 fn sys_eventfd2(caller: &mut Caller<'_, StoreState>, initval: i32, flags: i32) -> Result<i64, Errno> {
-    const EFD_SEMAPHORE: i32 = 1;
     let init_u32 = u32::try_from(initval.max(0)).unwrap_or(0);
     let cloexec = (flags & O_CLOEXEC) != 0;
     let status = if (flags & O_NONBLOCK) != 0 {
@@ -10092,8 +10065,6 @@ fn sys_mmap(
     fd: i32,
     offset: u64,
 ) -> Result<i64, Errno> {
-    const MAP_FIXED: i32 = 0x10;
-    const MAP_ANONYMOUS: i32 = 0x20;
     const SUBPAGE_MASK: u64 = 4095;
     if len == 0 {
         return Err(Errno::Einval);
@@ -10323,13 +10294,40 @@ fn extract_target_header(wasm: &[u8]) -> Result<TargetHeader, KernelError> {
                     let payload = wasm
                         .get(name_end..sec_end)
                         .ok_or(KernelError::InvalidBinary(Errno::Enoexec))?;
-                    return TargetHeader::decode(payload).map_err(KernelError::InvalidBinary);
+                    return decode_target_header_compat(payload).map_err(KernelError::InvalidBinary);
                 }
             }
         }
         pos = sec_end;
     }
     Err(KernelError::InvalidBinary(Errno::Enoexec))
+}
+
+/// Decode ABI v2 target headers via `wasmos_abi::TargetHeader::decode`, falling back
+/// to the legacy ABI v1 16-byte layout for committed v1 fixtures until M0-13/M0-19.
+fn decode_target_header_compat(payload: &[u8]) -> Result<TargetHeader, Errno> {
+    if let Ok(hdr) = TargetHeader::decode(payload) {
+        return Ok(hdr);
+    }
+    let [m0, m1, m2, m3, maj0, maj1, min0, min1, profile, flags_v1, r0, r1, r2, r3, r4, r5] =
+        *payload
+    else {
+        return Err(Errno::Enoexec);
+    };
+    if [m0, m1, m2, m3] != TARGET_MAGIC || [r0, r1, r2, r3, r4, r5] != [0; 6] {
+        return Err(Errno::Enoexec);
+    }
+    let major = u16::from_le_bytes([maj0, maj1]);
+    let minor = u16::from_le_bytes([min0, min1]);
+    if major != 1 || profile != 0 || (flags_v1 & !1) != 0 {
+        return Err(Errno::Enoexec);
+    }
+    Ok(TargetHeader {
+        major,
+        minor,
+        profile,
+        flags: u32::from(flags_v1),
+    })
 }
 
 fn read_uleb128(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), KernelError> {

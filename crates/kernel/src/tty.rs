@@ -7,63 +7,12 @@ use wasmos_abi::Errno;
 
 use crate::signal::{SIGINT, SIGQUIT, SIGTSTP, SIGWINCH};
 
-// c_iflag
-pub const IGNCR: u32 = 0o000_200;
-pub const INLCR: u32 = 0o000_100;
-pub const ICRNL: u32 = 0o000_400;
-pub const IXON: u32 = 0o002_000;
-pub const IUTF8: u32 = 0o040_000;
-
-// c_oflag
-pub const OPOST: u32 = 0o000_001;
-pub const ONLCR: u32 = 0o000_004;
-
-// c_cflag
-pub const B38400: u32 = 0o000_017;
-pub const CS8: u32 = 0o000_060;
-pub const CREAD: u32 = 0o000_200;
-
-// c_lflag
-pub const ISIG: u32 = 0o000_001;
-pub const ICANON: u32 = 0o000_002;
-pub const ECHO: u32 = 0o000_010;
-pub const ECHOE: u32 = 0o000_020;
-pub const ECHOK: u32 = 0o000_040;
-pub const ECHONL: u32 = 0o000_100;
-pub const NOFLSH: u32 = 0o000_200;
-pub const TOSTOP: u32 = 0o000_400;
-pub const ECHOCTL: u32 = 0o001_000;
-pub const ECHOKE: u32 = 0o004_000;
-pub const IEXTEN: u32 = 0o100_000;
-
-// c_cc indices
-pub const VINTR: usize = 0;
-pub const VQUIT: usize = 1;
-pub const VERASE: usize = 2;
-pub const VKILL: usize = 3;
-pub const VEOF: usize = 4;
-pub const VTIME: usize = 5;
-pub const VMIN: usize = 6;
-pub const VSTART: usize = 8;
-pub const VSTOP: usize = 9;
-pub const VSUSP: usize = 10;
-pub const VEOL: usize = 11;
-pub const VWERASE: usize = 14;
-pub const VLNEXT: usize = 15;
-
-// Linux ioctl numbers (from `bits/ioctl.h`)
-pub const TCGETS: u64 = 0x5401;
-pub const TCSETS: u64 = 0x5402;
-pub const TCSETSW: u64 = 0x5403;
-pub const TCSETSF: u64 = 0x5404;
-pub const TIOCSCTTY: u64 = 0x540E;
-pub const TIOCGPGRP: u64 = 0x540F;
-pub const TIOCSPGRP: u64 = 0x5410;
-pub const TIOCOUTQ: u64 = 0x5411;
-pub const TIOCGWINSZ: u64 = 0x5413;
-pub const TIOCSWINSZ: u64 = 0x5414;
-pub const FIONREAD: u64 = 0x541B;
-pub const TIOCGSID: u64 = 0x5429;
+pub use wasmos_abi::linux::{
+    B38400, CREAD, CS8, ECHO, ECHOCTL, ECHOE, ECHOK, ECHOKE, ECHONL, FIONREAD, ICANON, ICRNL,
+    IEXTEN, IGNCR, INLCR, ISIG, IUTF8, IXON, NOFLSH, ONLCR, OPOST, TCGETS, TCSETS, TCSETSF,
+    TCSETSW, TIOCGPGRP, TIOCGSID, TIOCGWINSZ, TIOCOUTQ, TIOCSCTTY, TIOCSPGRP, TIOCSWINSZ, TOSTOP,
+    VEOF, VEOL, VERASE, VINTR, VKILL, VLNEXT, VMIN, VQUIT, VSTART, VSTOP, VSUSP, VTIME, VWERASE,
+};
 
 /// Linux kernel `ktermios` state (`TCGETS` / `TCSETS`, 36 bytes).
 #[derive(Clone, Debug)]

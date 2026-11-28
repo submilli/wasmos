@@ -198,7 +198,7 @@ Each system call is a separate function import in the module `linux`, named `SYS
 (import "linux" "SYS_futex"  (func (param i64 i32 i32 i64 i64 i32) (result i64)))
 ```
 
-The table itself is not repeated here. It lives in the `abi` crate, which generates both the Rust table the kernel links against and the C header `bits/linux_syscalls.h` that libc includes (plan M0-02). Until then it is `musl/1.2.5/syscalls/generate.py` in the toolchain repository.
+The table itself is not repeated here. It lives in the `abi` crate (`crates/abi/syscalls/syscall.h.in` and `crates/abi/syscalls/generate.py`), which generates both the Rust table (`crates/abi/src/syscalls.rs`) the kernel links against and the C header (`crates/abi/include/bits/linux_syscalls.h`) that libc includes.
 
 ### 5.2 How imports resolve
 

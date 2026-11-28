@@ -57,19 +57,19 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | Id | Issue | Size | Depends on | Status |
 |---|---|---|---|---|
 | M0-01 | ABI v2 specification | M | none | `done` |
-| M0-02 | The `abi` crate is the source of truth | M | M0-01 | `ready` |
-| M0-03 | Toolchain consumes the ABI from this repository | M | M0-02 | `waiting` |
+| M0-02 | The `abi` crate is the source of truth | M | M0-01 | `done` |
+| M0-03 | Toolchain consumes the ABI from this repository | M | M0-02 | `ready` |
 | M0-04 | One toolchain | M | none | `ready` |
 | M0-05 | Compiler features and link checks | S | none | `ready` |
 | M0-06 | Real atomics in libc | S | M0-05 | `waiting` |
 | M0-07 | postlink foundations | M | M0-03 | `waiting` |
 | M0-08 | Rust target | S | M0-05 | `waiting` |
-| M0-09 | Signals v2 in libc | M | M0-02 | `waiting` |
+| M0-09 | Signals v2 in libc | M | M0-02 | `ready` |
 | M0-10 | Signal polls in postlink | M | M0-07, M0-09 | `waiting` |
-| M0-11 | Signals v2 in the kernel | M | M0-02 | `waiting` |
+| M0-11 | Signals v2 in the kernel | M | M0-02 | `ready` |
 | M0-12 | Dynamic-call gate in postlink | M | M0-07 | `waiting` |
-| M0-13 | Minimal v2 support in the current kernel | S | M0-02 | `waiting` |
-| M0-14 | `SYS_spawn` | M | M0-02 | `waiting` |
+| M0-13 | Minimal v2 support in the current kernel | S | M0-02 | `ready` |
+| M0-14 | `SYS_spawn` | M | M0-02 | `ready` |
 | M0-15 | Versioned, reproducible package pipeline | M | M0-04 | `waiting` |
 | M0-16 | Kernel CI and the conformance runner | M | none | `ready` |
 | M0-17 | Conformance content, first set | L | M0-16 | `waiting` |

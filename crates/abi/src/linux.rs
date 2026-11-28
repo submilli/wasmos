@@ -1,0 +1,269 @@
+//! Linux `asm-generic` (`aarch64` / `wasm64-submilli-linux-musl`) UAPI constants.
+//!
+//! Single source of truth for constants shared across the kernel and toolchain.
+
+// Open / fcntl flags (`asm-generic/fcntl.h`)
+pub const O_RDONLY: i32 = 0o0;
+pub const O_WRONLY: i32 = 0o1;
+pub const O_RDWR: i32 = 0o2;
+pub const O_ACCMODE: i32 = 0o3;
+pub const O_CREAT: i32 = 0o100;
+pub const O_EXCL: i32 = 0o200;
+pub const O_TRUNC: i32 = 0o1_000;
+pub const O_APPEND: i32 = 0o2_000;
+pub const O_NONBLOCK: i32 = 0o4_000;
+pub const O_DIRECTORY: i32 = 0o40_000;
+pub const O_NOFOLLOW: i32 = 0o100_000;
+pub const O_CLOEXEC: i32 = 0o2_000_000;
+
+pub const FD_CLOEXEC: i32 = 1;
+pub const F_DUPFD: i32 = 0;
+pub const F_GETFD: i32 = 1;
+pub const F_SETFD: i32 = 2;
+pub const F_GETFL: i32 = 3;
+pub const F_SETFL: i32 = 4;
+pub const F_DUPFD_CLOEXEC: i32 = 1030;
+
+pub const CLOSE_RANGE_CLOEXEC: i32 = 4;
+
+// `*at` directory descriptor and flags
+pub const AT_FDCWD: i32 = -100;
+pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+pub const AT_REMOVEDIR: i32 = 0x200;
+pub const AT_SYMLINK_FOLLOW: i32 = 0x400;
+pub const AT_EMPTY_PATH: i32 = 0x1000;
+
+// `wait4` / `waitpid` options
+pub const WNOHANG: i32 = 1;
+pub const WUNTRACED: i32 = 2;
+pub const WCONTINUED: i32 = 8;
+
+// `clone(2)` flags (`linux/sched.h`)
+pub const CLONE_VM: u64 = 0x0000_0100;
+pub const CLONE_FS: u64 = 0x0000_0200;
+pub const CLONE_FILES: u64 = 0x0000_0400;
+pub const CLONE_SIGHAND: u64 = 0x0000_0800;
+pub const CLONE_VFORK: u64 = 0x0000_4000;
+pub const CLONE_THREAD: u64 = 0x0001_0000;
+pub const CLONE_SYSVSEM: u64 = 0x0004_0000;
+pub const CLONE_SETTLS: u64 = 0x0008_0000;
+pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+pub const CLONE_DETACHED: u64 = 0x0040_0000;
+pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+pub const CSIGNAL: u64 = 0x0000_00ff;
+pub const THREAD_CLONE_FLAGS: u64 = CLONE_VM
+    | CLONE_FS
+    | CLONE_FILES
+    | CLONE_SIGHAND
+    | CLONE_THREAD
+    | CLONE_SYSVSEM
+    | CLONE_SETTLS
+    | CLONE_PARENT_SETTID
+    | CLONE_CHILD_CLEARTID
+    | CLONE_DETACHED
+    | CLONE_CHILD_SETTID;
+
+// `futex(2)` operations and masks (`linux/futex.h`)
+pub const FUTEX_WAIT: u32 = 0;
+pub const FUTEX_WAKE: u32 = 1;
+pub const FUTEX_REQUEUE: u32 = 3;
+pub const FUTEX_CMP_REQUEUE: u32 = 4;
+pub const FUTEX_WAKE_OP: u32 = 5;
+pub const FUTEX_WAIT_BITSET: u32 = 9;
+pub const FUTEX_WAKE_BITSET: u32 = 10;
+pub const FUTEX_PRIVATE_FLAG: u32 = 128;
+pub const FUTEX_CLOCK_REALTIME: u32 = 256;
+pub const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
+pub const FUTEX_WAITERS: u32 = 0x8000_0000;
+pub const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
+
+// Auxiliary vector tags (`linux/auxvec.h`)
+pub const AT_NULL: u64 = 0;
+pub const AT_PAGESZ: u64 = 6;
+pub const AT_UID: u64 = 11;
+pub const AT_EUID: u64 = 12;
+pub const AT_GID: u64 = 13;
+pub const AT_EGID: u64 = 14;
+pub const AT_HWCAP: u64 = 16;
+pub const AT_SECURE: u64 = 23;
+pub const AT_RANDOM: u64 = 25;
+
+// `getrandom(2)` flags (`linux/random.h`)
+pub const GRND_NONBLOCK: u32 = 0x0001;
+pub const GRND_RANDOM: u32 = 0x0002;
+pub const GRND_INSECURE: u32 = 0x0004;
+
+// `mmap(2)` / `mprotect(2)` protection and mapping flags (`asm-generic/mman-common.h`)
+pub const PROT_NONE: i32 = 0x0;
+pub const PROT_READ: i32 = 0x1;
+pub const PROT_WRITE: i32 = 0x2;
+pub const PROT_EXEC: i32 = 0x4;
+
+pub const MAP_SHARED: i32 = 0x01;
+pub const MAP_PRIVATE: i32 = 0x02;
+pub const MAP_FIXED: i32 = 0x10;
+pub const MAP_ANONYMOUS: i32 = 0x20;
+
+// Timer and eventfd flags
+pub const TIMER_ABSTIME: i32 = 1;
+pub const EFD_SEMAPHORE: i32 = 1;
+pub const EFD_NONBLOCK: i32 = 0o4_000;
+pub const EFD_CLOEXEC: i32 = 0o2_000_000;
+
+// `stat` file type bits (`st_mode`) and `getdents64` `d_type` values
+pub const S_IFMT: u32 = 0o170_000;
+pub const S_IFSOCK: u32 = 0o140_000;
+pub const S_IFLNK: u32 = 0o120_000;
+pub const S_IFREG: u32 = 0o100_000;
+pub const S_IFBLK: u32 = 0o060_000;
+pub const S_IFDIR: u32 = 0o040_000;
+pub const S_IFCHR: u32 = 0o020_000;
+pub const S_IFIFO: u32 = 0o010_000;
+
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_FIFO: u8 = 1;
+pub const DT_CHR: u8 = 2;
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+pub const DT_SOCK: u8 = 12;
+
+// Socket address families, types, shutdown modes, levels, options, and message flags
+pub const AF_UNSPEC: u16 = 0;
+pub const AF_UNIX: u16 = 1;
+pub const AF_INET: u16 = 2;
+pub const AF_INET6: u16 = 10;
+
+pub const SOCK_STREAM: i32 = 1;
+pub const SOCK_DGRAM: i32 = 2;
+pub const SOCK_RAW: i32 = 3;
+pub const SOCK_SEQPACKET: i32 = 5;
+pub const SOCK_NONBLOCK: i32 = 0o4_000;
+pub const SOCK_CLOEXEC: i32 = 0o2_000_000;
+
+pub const SHUT_RD: i32 = 0;
+pub const SHUT_WR: i32 = 1;
+pub const SHUT_RDWR: i32 = 2;
+
+pub const SOL_SOCKET: i32 = 1;
+pub const IPPROTO_IP: i32 = 0;
+pub const IPPROTO_TCP: i32 = 6;
+pub const IPPROTO_UDP: i32 = 17;
+pub const IPPROTO_IPV6: i32 = 41;
+
+pub const SO_REUSEADDR: i32 = 2;
+pub const SO_TYPE: i32 = 3;
+pub const SO_ERROR: i32 = 4;
+pub const SO_SNDBUF: i32 = 7;
+pub const SO_RCVBUF: i32 = 8;
+pub const SO_KEEPALIVE: i32 = 9;
+pub const SO_REUSEPORT: i32 = 15;
+pub const SO_PEERCRED: i32 = 17;
+pub const SO_ACCEPTCONN: i32 = 30;
+pub const SO_PROTOCOL: i32 = 38;
+pub const SO_DOMAIN: i32 = 39;
+
+pub const TCP_NODELAY: i32 = 1;
+pub const TCP_FASTOPEN: i32 = 23;
+pub const TCP_FASTOPEN_CONNECT: i32 = 30;
+pub const IPV6_V6ONLY: i32 = 26;
+
+pub const MSG_PEEK: i32 = 0x0002;
+pub const MSG_TRUNC: i32 = 0x0020;
+pub const MSG_DONTWAIT: i32 = 0x0040;
+pub const MSG_WAITALL: i32 = 0x0100;
+pub const MSG_NOSIGNAL: i32 = 0x4000;
+pub const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
+
+// Poll and epoll event bits and `epoll_ctl` commands
+pub const POLLIN: u32 = 0x0001;
+pub const POLLPRI: u32 = 0x0002;
+pub const POLLOUT: u32 = 0x0004;
+pub const POLLERR: u32 = 0x0008;
+pub const POLLHUP: u32 = 0x0010;
+pub const POLLNVAL: u32 = 0x0020;
+pub const EPOLLRDNORM: u32 = 0x0040;
+pub const EPOLLWRNORM: u32 = 0x0100;
+pub const EPOLLRDHUP: u32 = 0x2000;
+pub const EPOLLONESHOT: u32 = 1 << 30;
+pub const EPOLLET: u32 = 1 << 31;
+
+pub const EPOLL_CTL_ADD: i32 = 1;
+pub const EPOLL_CTL_DEL: i32 = 2;
+pub const EPOLL_CTL_MOD: i32 = 3;
+
+// Termios flags, `c_cc` indices, and TTY / network ioctl numbers
+pub const IGNCR: u32 = 0o000_200;
+pub const INLCR: u32 = 0o000_100;
+pub const ICRNL: u32 = 0o000_400;
+pub const IXON: u32 = 0o002_000;
+pub const IUTF8: u32 = 0o040_000;
+
+pub const OPOST: u32 = 0o000_001;
+pub const ONLCR: u32 = 0o000_004;
+
+pub const B38400: u32 = 0o000_017;
+pub const CS8: u32 = 0o000_060;
+pub const CREAD: u32 = 0o000_200;
+
+pub const ISIG: u32 = 0o000_001;
+pub const ICANON: u32 = 0o000_002;
+pub const ECHO: u32 = 0o000_010;
+pub const ECHOE: u32 = 0o000_020;
+pub const ECHOK: u32 = 0o000_040;
+pub const ECHONL: u32 = 0o000_100;
+pub const NOFLSH: u32 = 0o000_200;
+pub const TOSTOP: u32 = 0o000_400;
+pub const ECHOCTL: u32 = 0o001_000;
+pub const ECHOKE: u32 = 0o004_000;
+pub const IEXTEN: u32 = 0o100_000;
+
+pub const VINTR: usize = 0;
+pub const VQUIT: usize = 1;
+pub const VERASE: usize = 2;
+pub const VKILL: usize = 3;
+pub const VEOF: usize = 4;
+pub const VTIME: usize = 5;
+pub const VMIN: usize = 6;
+pub const VSTART: usize = 8;
+pub const VSTOP: usize = 9;
+pub const VSUSP: usize = 10;
+pub const VEOL: usize = 11;
+pub const VWERASE: usize = 14;
+pub const VLNEXT: usize = 15;
+
+pub const TCGETS: u64 = 0x5401;
+pub const TCSETS: u64 = 0x5402;
+pub const TCSETSW: u64 = 0x5403;
+pub const TCSETSF: u64 = 0x5404;
+pub const TIOCSCTTY: u64 = 0x540E;
+pub const TIOCGPGRP: u64 = 0x540F;
+pub const TIOCSPGRP: u64 = 0x5410;
+pub const TIOCOUTQ: u64 = 0x5411;
+pub const TIOCGWINSZ: u64 = 0x5413;
+pub const TIOCSWINSZ: u64 = 0x5414;
+pub const FIONREAD: u64 = 0x541B;
+pub const FIONBIO: u64 = 0x5421;
+pub const TIOCGSID: u64 = 0x5429;
+
+pub const SIOCGIFCONF: u64 = 0x8912;
+pub const SIOCGIFFLAGS: u64 = 0x8913;
+pub const SIOCGIFADDR: u64 = 0x8915;
+pub const SIOCGIFNETMASK: u64 = 0x891b;
+pub const SIOCGIFINDEX: u64 = 0x8933;
+
+// Dynamic linking (`dylink.0` & musl `dlfcn.h`, `docs/abi.md` §13)
+pub const DYLINK0_SECTION_NAME: &[u8] = b"dylink.0";
+pub const WASM_SYM_BINDING_WEAK: u32 = 0x01;
+pub const WASM_SYM_UNDEFINED: u32 = 0x10;
+pub const WASM_SYM_TLS: u32 = 0x100;
+
+pub const RTLD_LAZY: i32 = 1;
+pub const RTLD_NOW: i32 = 2;
+pub const RTLD_NOLOAD: i32 = 4;
+pub const RTLD_GLOBAL: i32 = 256;
+pub const RTLD_NODELETE: i32 = 4096;
+
+pub const RTLD_DEFAULT_HANDLE: i64 = 0;
+pub const RTLD_NEXT_HANDLE: i64 = -1;

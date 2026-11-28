@@ -13,7 +13,10 @@ use wasmtime::{Func, Global, Instance, Module, Table, Tag, TypedFunc};
 
 use crate::vfs::{normalize_lexical, ProcView, Vfs};
 
-pub const DYLINK0_SECTION_NAME: &[u8] = b"dylink.0";
+pub use wasmos_abi::linux::{
+    DYLINK0_SECTION_NAME, RTLD_DEFAULT_HANDLE, RTLD_GLOBAL, RTLD_LAZY, RTLD_NEXT_HANDLE,
+    RTLD_NODELETE, RTLD_NOLOAD, RTLD_NOW, WASM_SYM_BINDING_WEAK, WASM_SYM_TLS, WASM_SYM_UNDEFINED,
+};
 const NAME_SECTION_NAME: &[u8] = b"name";
 
 const WASM_DYLINK_MEM_INFO: u8 = 1;
@@ -21,19 +24,6 @@ const WASM_DYLINK_NEEDED: u8 = 2;
 const WASM_DYLINK_EXPORT_INFO: u8 = 3;
 const WASM_DYLINK_IMPORT_INFO: u8 = 4;
 const WASM_DYLINK_RUNTIME_PATH: u8 = 5;
-
-pub const WASM_SYM_BINDING_WEAK: u32 = 0x01;
-pub const WASM_SYM_UNDEFINED: u32 = 0x10;
-pub const WASM_SYM_TLS: u32 = 0x100;
-
-pub const RTLD_LAZY: i32 = 1;
-pub const RTLD_NOW: i32 = 2;
-pub const RTLD_NOLOAD: i32 = 4;
-pub const RTLD_GLOBAL: i32 = 256;
-pub const RTLD_NODELETE: i32 = 4096;
-
-pub const RTLD_DEFAULT_HANDLE: i64 = 0;
-pub const RTLD_NEXT_HANDLE: i64 = -1;
 
 /// Parsed WebAssembly `dylink.0` custom section metadata.
 #[derive(Clone, Debug, Default)]

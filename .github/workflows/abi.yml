@@ -1,0 +1,16 @@
+name: ABI source of truth
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check-abi-generated:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify generated syscall outputs match checked-in files
+        run: |
+          python3 crates/abi/syscalls/generate.py --check
+          python3 crates/abi/syscalls/generate.py
+          git diff --exit-code crates/abi/src/syscalls.rs crates/abi/include/bits/linux_syscalls.h
