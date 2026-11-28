@@ -114,7 +114,7 @@ struct RunArgs {
     #[arg(short = 'm', long = "memory", default_value = "512m")]
     memory: String,
 
-    /// Image reference (`ghcr.io/submilli/wasm-os:latest`, `wasmos-base`, or `.tar`/`.tar.gz`).
+    /// Image reference (`ghcr.io/wasmos-pkgs/wasmos:latest`, `wasmos`, `wasmos-python`, or `.tar`/`.tar.gz`).
     image: String,
 
     /// Command and arguments to execute inside the VM (defaults to image `Cmd`).
@@ -253,34 +253,38 @@ fn resolve_store_dir(explicit: Option<PathBuf>) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.wasmos")
 }
 
-fn default_oci_archive_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../userland/images/wasmos-base-image.tar")
-}
+const DEFAULT_BASE_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos:latest";
+const DEFAULT_PYTHON_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos-python:latest";
 
-fn default_rootfs_archive_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../userland/images/wasmos-base.tar.gz")
-}
-
-fn ensure_builtin_base_image(store: &ImageStore) {
-    if store.has_reference("wasmos-base:latest") {
+fn ensure_env_base_image(store: &ImageStore) {
+    let Ok(raw_path) = env::var("WASMOS_BASE_IMAGE_TAR") else {
+        return;
+    };
+    let path = PathBuf::from(raw_path);
+    if !path.is_file() {
         return;
     }
-    let oci_tar = default_oci_archive_path();
-    if oci_tar.is_file() {
-        if let Ok(bytes) = fs::read(&oci_tar) {
-            let _ = store.load_oci_or_docker_archive(&bytes);
-            return;
-        }
-    }
-    let rootfs_tar = default_rootfs_archive_path();
-    if rootfs_tar.is_file() {
-        if let Ok(bytes) = fs::read(&rootfs_tar) {
+    if let Ok(bytes) = fs::read(&path) {
+        if store.load_oci_or_docker_archive(&bytes).is_err() {
             let _ = store.import_rootfs_archive(
-                "wasmos-base:latest",
+                DEFAULT_BASE_IMAGE,
                 &bytes,
                 OciRuntimeConfig::default(),
             );
         }
+    }
+}
+
+fn resolve_image_ref<'a>(store: &ImageStore, requested: &'a str) -> &'a str {
+    if Path::new(requested).is_file() || store.has_reference(requested) {
+        return requested;
+    }
+    match requested {
+        "wasmos" | "wasmos:latest" | "wasmos-base" | "wasmos-base:latest" | "base" => {
+            DEFAULT_BASE_IMAGE
+        }
+        "wasmos-python" | "wasmos-python:latest" => DEFAULT_PYTHON_IMAGE,
+        other => other,
     }
 }
 
@@ -312,12 +316,8 @@ fn cmd_pull(store: &ImageStore, image: &str) -> Result<u8, String> {
 async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, String> {
     let _ = (args.rm, &args.name);
 
-    let image_ref = if matches!(args.image.as_str(), "wasmos-base" | "wasmos-base:latest" | "base") {
-        ensure_builtin_base_image(store);
-        "wasmos-base:latest"
-    } else {
-        args.image.as_str()
-    };
+    ensure_env_base_image(store);
+    let image_ref = resolve_image_ref(store, args.image.as_str());
 
     let is_direct_file = Path::new(image_ref).is_file();
     if !is_direct_file {
@@ -522,7 +522,7 @@ fn format_size(bytes: u64) -> String {
 }
 
 fn cmd_images(store: &ImageStore) -> Result<u8, String> {
-    ensure_builtin_base_image(store);
+    ensure_env_base_image(store);
     let list = store.list()?;
     println!(
         "{:<34} {:<14} {:<16} {:<8} {:<10}",
@@ -580,7 +580,8 @@ fn cmd_tag(store: &ImageStore, src: &str, dst: &str) -> Result<u8, String> {
 }
 
 fn cmd_inspect(store: &ImageStore, image: &str) -> Result<u8, String> {
-    ensure_builtin_base_image(store);
+    ensure_env_base_image(store);
+    let image = resolve_image_ref(store, image);
     let (_base, _runtime_cfg, raw_oci_doc) = store.load(image)?;
     let json = serde_json::to_string_pretty(&raw_oci_doc).map_err(|e| e.to_string())?;
     println!("{json}");

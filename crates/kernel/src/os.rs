@@ -10188,9 +10188,9 @@ mod tests {
     use crate::tty::WinSize;
     use crate::vfs::BaseImage;
 
-    fn userland_bin(name: &str) -> PathBuf {
+    fn fixture_bin(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../userland/bin")
+            .join("tests/fixtures")
             .join(name)
     }
 
@@ -10200,7 +10200,7 @@ mod tests {
 
     #[test]
     fn executes_non_forking_hello_with_zero_fork_instrumentation() {
-        let bytes = fs::read(userland_bin("hello.wasm")).unwrap_or_default();
+        let bytes = fs::read(fixture_bin("hello.wasm")).unwrap_or_default();
         assert!(!bytes.is_empty(), "hello.wasm must exist");
 
         let os = WasmOs::new(64 << 20);
@@ -10222,7 +10222,7 @@ mod tests {
 
     #[test]
     fn executes_smoke_with_tls_ctors_setjmp_and_fork_in_one_store() {
-        let bytes = fs::read(userland_bin("smoke.wasm")).unwrap_or_default();
+        let bytes = fs::read(fixture_bin("smoke.wasm")).unwrap_or_default();
         assert!(!bytes.is_empty(), "smoke.wasm must exist");
 
         let os = WasmOs::new(128 << 20);
@@ -10252,7 +10252,7 @@ mod tests {
 
     #[test]
     fn executes_busybox_vfs_shebang_and_concurrent_tty_pipeline_in_one_store() {
-        let bytes = fs::read(userland_bin("busybox.wasm")).unwrap_or_default();
+        let bytes = fs::read(fixture_bin("busybox.wasm")).unwrap_or_default();
         assert!(!bytes.is_empty(), "busybox.wasm must exist");
 
         let rt = tokio::runtime::Builder::new_current_thread()

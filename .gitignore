@@ -4,9 +4,5 @@ __pycache__/
 /.ruff_cache/
 .DS_Store
 /vendor/
-/userland/build/
-/userland/rootfs/
-/userland/bin/
-/userland/images/
 /.wasmos/
 /.claude/
