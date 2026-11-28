@@ -65,11 +65,11 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 |---|---|---|---|---|---|
 | M0-01 | ABI v2 specification | M | — | none | `done` |
 | M0-02 | The `abi` crate is the source of truth | M | — | M0-01 | `done` |
-| M0-03 | Toolchain consumes the ABI from this repository | M | Opus 5.5 | M0-02 | `ready` |
+| M0-03 | Toolchain consumes the ABI from this repository | M | — | M0-02 | `done` |
 | M0-04 | One toolchain | M | Opus 5.5 | none | `ready` |
 | M0-05 | Compiler features and link checks | S | — | none | `done` |
 | M0-06 | Real atomics in libc | S | Opus 5.5 | M0-05 | `ready` |
-| M0-07 | postlink foundations | M | Fable 5.2 | M0-03 | `waiting` |
+| M0-07 | postlink foundations | M | Fable 5.2 | M0-03 | `ready` |
 | M0-08 | Rust target | S | Opus 5.5 | M0-05 | `ready` |
 | M0-09 | Signals v2 in libc | M | Fable 5.2 | M0-02 | `ready` |
 | M0-10 | Signal polls in postlink | M | Opus 5.5 | M0-07, M0-09, M0-20 | `waiting` |
