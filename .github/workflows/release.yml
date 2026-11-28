@@ -39,6 +39,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify tag matches workspace version
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          ${{ matrix.py }} - <<'PY'
+          import os, pathlib, re
+
+          tag = os.environ["TAG"]
+          if not tag.startswith("v"):
+              raise SystemExit(f"unexpected tag format: {tag}")
+          tag_base = tag[1:].split("-", 1)[0]
+
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"', cargo_toml, re.MULTILINE)
+          if not m:
+              raise SystemExit("could not find [workspace.package] version in Cargo.toml")
+          ws_ver = m.group(1)
+          if ws_ver != tag_base:
+              raise SystemExit(
+                  f"tag {tag} (base {tag_base}) does not match Cargo.toml [workspace.package] version {ws_ver}"
+              )
+          print(f"Verified tag {tag} matches workspace version {ws_ver}")
+          PY
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
