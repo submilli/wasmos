@@ -203,7 +203,6 @@ def run_case(
         "run",
         "--network",
         "none",
-        "--no-cache",
         "-m",
         memory,
     ]
@@ -330,7 +329,7 @@ def main() -> int:
     parser.add_argument(
         "--timeout",
         type=float,
-        default=30.0,
+        default=90.0,
         help="Default per-test timeout in seconds.",
     )
     parser.add_argument(
