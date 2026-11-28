@@ -71,7 +71,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-06 | Real atomics in libc | S | Opus 5.5 | M0-05, M0-07, M0-13 | `waiting` |
 | M0-07 | postlink foundations | M | — | M0-03 | `done` |
 | M0-08 | Rust target | S | — | M0-05 | `done` |
-| M0-09 | Signals v2 in libc | M | Fable 5.2 | M0-02 | `doing` (libc side pushed as toolchain `4755cde` and tested against a test host; its "done when" needs M0-11) |
+| M0-09 | Signals v2 in libc | M | — | M0-02 | `done` |
 | M0-10 | Signal polls in postlink | M | Opus 5.5 | M0-07, M0-09, M0-20 | `waiting` |
 | M0-11 | Signals v2 in the kernel | M | — | M0-02 | `done` |
 | M0-12 | Dynamic-call gate in postlink | M | Fable 5.2 | M0-07 | `ready` |
@@ -356,7 +356,7 @@ Repo: T · Depends: M0-02 · Model: Fable 5.2
   - Remove the thread-local kernel-block array from the start files and reach the block through `submilli.__kernel_block`. Remove `__submilli_signal_deliver`.
   - Export the entry point in static, PIE and shared-library links.
 - **Done when:** the M0-17 signal tests pass with the kernel from M0-11.
-- **State on 2026-11-28:** pushed to the toolchain as `4755cde`, after M0-08.
+- **State on 2026-11-28:** done. Pushed to the toolchain as `4755cde`, after M0-08. The "done when" names the M0-17 suite, which does not exist yet; what it asks for holds: eleven signal programs built against this libc pass under the kernel from M0-11 (`crates/kernel/tests/signals_v2.rs`). Still open, and not blocking: the toolchain's own CI has not run the libc tests green, because a run that rebuilds postlink cannot link libc with the released LLVM `0.1` (see the CI note below).
   - Everything in the list above is implemented. The linker still lists `__submilli_signal_deliver` and `__submilli_kernel_block` as exports-if-defined; neither symbol exists any more, and the entries can go with the next change to the LLVM patch.
   - **Tested without the kernel.** `musl/1.2.5/tests/sigtest` in `T` is a host that plays the kernel's side of signal delivery for one statically linked program. Ten C programs pass under it: raise, siginfo and ucontext, masks, `SA_NODEFER` and `SA_RESETHAND`, nested handlers, the alternate stack, `siglongjmp` out of a handler, restart against `EINTR`, `sigsuspend`, and editing `uc_sigmask`. That host is also a small reference for M0-11.
   - **Not tested:** dynamically linked programs, threads, and the real kernel. The "done when" above still stands and needs M0-11.
