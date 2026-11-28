@@ -19,7 +19,8 @@
       { "fixture": "signals/restart_thread.wasm", "dest": "/bin/sig_restart_thread", "mode": "755" },
       { "fixture": "signals/siginfo.wasm", "dest": "/bin/sig_siginfo", "mode": "755" },
       { "fixture": "signals/sigsuspend.wasm", "dest": "/bin/sig_sigsuspend", "mode": "755" },
-      { "fixture": "signals/ucmask.wasm", "dest": "/bin/sig_ucmask", "mode": "755" }
+      { "fixture": "signals/ucmask.wasm", "dest": "/bin/sig_ucmask", "mode": "755" },
+      { "fixture": "spawn/spawn.wasm", "dest": "/bin/spawn", "mode": "755" }
     ],
     "text_files": [
       {
@@ -34,7 +35,9 @@
       { "dest": "/bin/echo", "target": "/bin/busybox" },
       { "dest": "/bin/head", "target": "/bin/busybox" },
       { "dest": "/bin/mkdir", "target": "/bin/busybox" },
+      { "dest": "/bin/pwd", "target": "/bin/busybox" },
       { "dest": "/bin/sort", "target": "/bin/busybox" },
+      { "dest": "/bin/true", "target": "/bin/busybox" },
       { "dest": "/bin/uname", "target": "/bin/busybox" },
       { "dest": "/bin/wc", "target": "/bin/busybox" }
     ]
@@ -130,6 +133,11 @@
       "id": "signals/fork_in_handler",
       "argv": ["/bin/sig_fork_in_handler"],
       "expected_file": "crates/kernel/tests/fixtures/signals/fork_in_handler.expected"
+    },
+    {
+      "id": "spawn/posix_spawn_system_popen",
+      "argv": ["/bin/spawn"],
+      "expected_file": "crates/kernel/tests/fixtures/spawn/spawn.expected"
     }
   ]
 }

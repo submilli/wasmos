@@ -29,6 +29,11 @@ use wasmos_abi::linux::{
     O_NONBLOCK, O_RDWR, O_TRUNC, O_WRONLY, SIOCGIFADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFINDEX,
     SIOCGIFNETMASK, THREAD_CLONE_FLAGS, TIMER_ABSTIME, WCONTINUED, WNOHANG, WUNTRACED,
 };
+use wasmos_abi::spawn::{
+    SpawnAction, SpawnArgs, POSIX_SPAWN_SETPGROUP, POSIX_SPAWN_SETSID, POSIX_SPAWN_SETSIGDEF,
+    POSIX_SPAWN_SETSIGMASK, SPAWN_ACTION_CHDIR, SPAWN_ACTION_CLOSE, SPAWN_ACTION_DUP2,
+    SPAWN_ACTION_FCHDIR, SPAWN_ACTION_OPEN,
+};
 use wasmos_abi::syscalls::{lookup_by_import_name, nr, WasmScalar, LINUX_MODULE, SYSCALL_SPECS};
 use wasmos_abi::{
     kernel_block, Errno, GuestAddr, TargetHeader, AT_HWCAP_RV64GC, DEFAULT_FORK_FRAME_BUF_BYTES,
@@ -433,6 +438,35 @@ struct ExecRequest {
     env: Vec<String>,
 }
 
+/// A `SYS_spawn` whose checks have passed (`docs/abi.md` section 9). The file actions have
+/// already run on `fds` and `cwd`; what is left needs the scheduler: loading the image.
+struct SpawnRequest {
+    image: ExecRequest,
+    /// The child's descriptor table. It holds references on its open file descriptions,
+    /// which must be released if the image fails to load.
+    fds: BTreeMap<i32, FdEntry>,
+    cwd: String,
+    umask: u32,
+    sig_actions: SignalActions,
+    sig_blocked: u64,
+    pgid: SpawnPgid,
+    sid: SpawnSid,
+}
+
+/// The child's process group: an existing one, or a new one whose id is the child's pid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpawnPgid {
+    Group(i32),
+    Own,
+}
+
+/// The child's session: the parent's, or a new one led by the child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpawnSid {
+    Session(i32),
+    New,
+}
+
 struct ZombieChild {
     ppid: i32,
     pgid: i32,
@@ -461,6 +495,8 @@ struct ThreadEntry {
     clone_thread_requested: Option<ThreadCloneRequest>,
     dlopen_requested: Option<DlopenRequest>,
     dlopen_result: Option<i64>,
+    spawn_requested: Option<SpawnRequest>,
+    spawn_result: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -1556,6 +1592,8 @@ impl WasmOs {
                 clone_thread_requested: None,
                 dlopen_requested: None,
                 dlopen_result: None,
+                spawn_requested: None,
+                spawn_result: None,
             },
         );
         store.data_mut().processes.insert(
@@ -1736,7 +1774,7 @@ impl WasmOs {
                 save_thread_after_step(&mut store, pid, tid);
 
                 // Inspect post-step transition (`exit_group`, `exit`, `execve`, `dlopen`, `thread_clone`, `fork`, `Suspended`, or `Completed`).
-                let (group_exit, thread_exit, exec_req, dlopen_req, clone_req, fork_req) = {
+                let (group_exit, thread_exit, exec_req, dlopen_req, clone_req, fork_req, spawn_req) = {
                     let s = store.data_mut();
                     if let Some(t) = s.threads.get_mut(&tid) {
                         if matches!(step_res, Ok(FiberStep::Completed) | Err(_)) {
@@ -1748,7 +1786,7 @@ impl WasmOs {
                     } else {
                         (None, None)
                     };
-                    let (t_exit, dl_req, c_req, f_req) = if let Some(t) = s.threads.get_mut(&tid) {
+                    let (t_exit, dl_req, c_req, f_req, s_req) = if let Some(t) = s.threads.get_mut(&tid) {
                         (
                             t.thread_exit_code.take(),
                             t.dlopen_requested.take(),
@@ -1758,12 +1796,23 @@ impl WasmOs {
                             } else {
                                 None
                             },
+                            t.spawn_requested.take(),
                         )
                     } else {
-                        (None, None, None, None)
+                        (None, None, None, None, None)
                     };
-                    (g_exit, t_exit, e_req, dl_req, c_req, f_req)
+                    (g_exit, t_exit, e_req, dl_req, c_req, f_req, s_req)
                 };
+
+                if let Some(req) = spawn_req {
+                    if group_exit.is_none() && thread_exit.is_none() && exec_req.is_none() {
+                        let _ = step_res?;
+                        spawn_new_process(&mut linker, &mut store, pid, tid, req).await?;
+                        continue;
+                    }
+                    // The caller is gone; so is the child it asked for.
+                    release_fd_table(store.data_mut(), req.fds);
+                }
 
                 if let Some(wstatus) = group_exit {
                     finish_process(&mut store, pid, wstatus).await?;
@@ -2126,7 +2175,25 @@ async fn spawn_fresh_image(
     let extra_pages = 1_u64.saturating_add(fb_pages);
     let init_pages = min_pages.saturating_add(extra_pages);
     let mem = allocate_or_reuse_memory(store, init_pages).await?;
+    let loaded = load_static_image(linker, store, module, mem, min_pages, init_pages, argv, env).await;
+    if loaded.is_err() {
+        // A failed `SYS_spawn` reports the error to its caller; it must not keep the slot.
+        recycle_memory_slot(store, mem).await?;
+    }
+    loaded
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn load_static_image(
+    linker: &mut Linker<StoreState>,
+    store: &mut Store<StoreState>,
+    module: &Module,
+    mem: Memory,
+    min_pages: u64,
+    init_pages: u64,
+    argv: &[&str],
+    env: &[&str],
+) -> Result<SpawnedImage, KernelError> {
     let (instance, kb_global) = instantiate_with_memory(linker, &mut *store, module, mem).await?;
     let (tls_base, stack_pointer) = extract_process_globals(&mut *store, &instance)?;
 
@@ -2256,6 +2323,8 @@ async fn exec_replace_process(
             clone_thread_requested: None,
             dlopen_requested: None,
             dlopen_result: None,
+            spawn_requested: None,
+            spawn_result: None,
         },
     );
     let p = state
@@ -2282,6 +2351,154 @@ async fn exec_replace_process(
     p.exec_requested = None;
     p.dyn_state = spawned.dyn_state;
     state.enqueue_runnable(pid);
+    Ok(())
+}
+
+/// The errno a `SYS_spawn` returns when the image cannot be loaded.
+fn spawn_load_errno(err: &KernelError) -> Errno {
+    match err {
+        KernelError::InvalidBinary(errno) => *errno,
+        KernelError::OutOfMemory => Errno::Enomem,
+        // A trap while instantiating (a data segment out of bounds) means a bad binary; any
+        // other engine error comes from allocating memory, tables or globals for it.
+        KernelError::Wasmtime(e) if e.downcast_ref::<wasmtime::Trap>().is_some() => Errno::Enoexec,
+        KernelError::Wasmtime(_) => Errno::Enomem,
+        KernelError::MissingExport(_) | KernelError::ProcessFault(_) => Errno::Enoexec,
+    }
+}
+
+/// Finishes a `SYS_spawn` (`docs/abi.md` section 9): loads the image prepared by `sys_spawn`
+/// into a new process, and resumes the caller with the child's pid, or with an errno and no
+/// process created.
+async fn spawn_new_process(
+    linker: &mut Linker<StoreState>,
+    store: &mut Store<StoreState>,
+    parent_pid: i32,
+    tid: i32,
+    req: SpawnRequest,
+) -> Result<(), KernelError> {
+    let finish = |s: &mut StoreState, ret: i64| {
+        if let Some(t) = s.threads.get_mut(&tid) {
+            t.spawn_result = Some(ret);
+        }
+        s.enqueue_runnable(tid);
+    };
+    let SpawnRequest {
+        image,
+        fds,
+        cwd,
+        umask,
+        sig_actions,
+        sig_blocked,
+        pgid,
+        sid,
+    } = req;
+
+    let argv_refs: Vec<&str> = image.argv.iter().map(String::as_str).collect();
+    let env_refs: Vec<&str> = image.env.iter().map(String::as_str).collect();
+    let loaded = match spawn_fresh_image(
+        linker,
+        store,
+        &image.exe_path,
+        &cwd,
+        Arc::clone(&image.wasm_bytes),
+        &image.module,
+        &argv_refs,
+        &env_refs,
+    )
+    .await
+    {
+        Ok(spawned) => match spawned.instance.get_typed_func::<(), ()>(&mut *store, "_start") {
+            Ok(start_fn) => Ok((spawned, start_fn)),
+            Err(_) => {
+                recycle_memory_slot(store, spawned.memory).await?;
+                Err(Errno::Enoexec)
+            }
+        },
+        Err(e) => Err(spawn_load_errno(&e)),
+    };
+    let (spawned, start_fn) = match loaded {
+        Ok(v) => v,
+        Err(errno) => {
+            let s = store.data_mut();
+            release_fd_table(s, fds);
+            finish(s, errno.to_syscall_ret());
+            return Ok(());
+        }
+    };
+    let fiber = store.spawn_task_fiber(start_fn, ())?;
+
+    let s = store.data_mut();
+    let child = s.alloc_task_id();
+    let mem_id = s.alloc_mem_id();
+    s.threads.insert(
+        child,
+        ThreadEntry {
+            tid: child,
+            pid: child,
+            entry_boot_ptr: None,
+            frame_buf_addr: None,
+            extra_tls_vma: None,
+            tls_base: spawned.tls_base,
+            stack_pointer: spawned.stack_pointer,
+            saved_sp: spawned.saved_sp,
+            kb_addr: spawned.kb_addr,
+            dso_tls_bases: spawned.dso_tls_bases,
+            sig_blocked,
+            sig_pending: 0,
+            clear_child_tid: 0,
+            robust_list_head: 0,
+            fiber_id: Some(fiber),
+            wait_reason: None,
+            thread_exit_code: None,
+            fork_requested: None,
+            clone_thread_requested: None,
+            dlopen_requested: None,
+            dlopen_result: None,
+            spawn_requested: None,
+            spawn_result: None,
+        },
+    );
+    s.processes.insert(
+        child,
+        ProcessEntry {
+            pid: child,
+            ppid: parent_pid,
+            pgid: match pgid {
+                SpawnPgid::Group(g) => g,
+                SpawnPgid::Own => child,
+            },
+            sid: match sid {
+                SpawnSid::Session(id) => id,
+                SpawnSid::New => child,
+            },
+            exe_path: image.exe_path,
+            argv: image.argv,
+            env: image.env,
+            wasm_bytes: image.wasm_bytes,
+            module: image.module,
+            memory: spawned.memory,
+            mem_id,
+            brk_pos: spawned.brk_start,
+            free_vmas: BTreeMap::new(),
+            mmap_tails: BTreeMap::new(),
+            shared_mmaps: BTreeMap::new(),
+            fds,
+            cwd,
+            umask,
+            sig_actions,
+            sig_pending: 0,
+            stopped: false,
+            stop_report: None,
+            continue_report: false,
+            threads: vec![child],
+            group_exit_status: None,
+            exec_requested: None,
+            dyn_state: spawned.dyn_state,
+        },
+    );
+    finish(s, i64::from(child));
+    s.enqueue_runnable(child);
     Ok(())
 }
 
@@ -2672,6 +2889,8 @@ async fn spawn_cloned_thread(
                 clone_thread_requested: None,
                 dlopen_requested: None,
                 dlopen_result: None,
+                spawn_requested: None,
+                spawn_result: None,
             },
         );
         if let Some(p) = s.processes.get_mut(&pid) {
@@ -2735,6 +2954,8 @@ async fn spawn_cloned_thread(
             clone_thread_requested: None,
             dlopen_requested: None,
             dlopen_result: None,
+            spawn_requested: None,
+            spawn_result: None,
         },
     );
     if let Some(p) = s.processes.get_mut(&pid) {
@@ -2985,6 +3206,8 @@ async fn clone_forked_process(
                     clone_thread_requested: None,
                     dlopen_requested: None,
                     dlopen_result: None,
+                    spawn_requested: None,
+                    spawn_result: None,
                 },
             );
             s.processes.insert(
@@ -3102,6 +3325,8 @@ async fn clone_forked_process(
                 clone_thread_requested: None,
                 dlopen_requested: None,
                 dlopen_result: None,
+                spawn_requested: None,
+                spawn_result: None,
             },
         );
         s.processes.insert(
@@ -4050,83 +4275,91 @@ async fn spawn_dynamic_image(
     let init_pages = bytes_to_pages(brk_start);
 
     let mem = allocate_or_reuse_memory(store, init_pages).await?;
-    let kb_addr = frame_buf_page;
-    let kb_buf_start = frame_buf_page.saturating_add(DYNAMIC_KB_BYTES);
-    let kb_buf_end = frame_buf_page.saturating_add(FORK_FRAME_BUF_BYTES);
-    init_kernel_block_at(&mut *store, mem, kb_addr, kb_buf_start, kb_buf_end)?;
+    let loaded: Result<SpawnedImage, KernelError> = async {
+        let kb_addr = frame_buf_page;
+        let kb_buf_start = frame_buf_page.saturating_add(DYNAMIC_KB_BYTES);
+        let kb_buf_end = frame_buf_page.saturating_add(FORK_FRAME_BUF_BYTES);
+        init_kernel_block_at(&mut *store, mem, kb_addr, kb_buf_start, kb_buf_end)?;
 
-    let stack_pointer = Global::new(
-        &mut *store,
-        GlobalType::new(ValType::I64, Mutability::Var),
-        Val::I64(i64::from_ne_bytes(stack_high.to_ne_bytes())),
-    )?;
-    let kernel_block_ptr = Global::new(
-        &mut *store,
-        GlobalType::new(ValType::I64, Mutability::Var),
-        Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())),
-    )?;
-    let indirect_table = Table::new_async(
-        &mut *store,
-        TableType::new64(RefType::FUNCREF, 2, None),
-        Ref::Func(None),
-    )
-    .await?;
+        let stack_pointer = Global::new(
+            &mut *store,
+            GlobalType::new(ValType::I64, Mutability::Var),
+            Val::I64(i64::from_ne_bytes(stack_high.to_ne_bytes())),
+        )?;
+        let kernel_block_ptr = Global::new(
+            &mut *store,
+            GlobalType::new(ValType::I64, Mutability::Var),
+            Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())),
+        )?;
+        let indirect_table = Table::new_async(
+            &mut *store,
+            TableType::new64(RefType::FUNCREF, 2, None),
+            Ref::Func(None),
+        )
+        .await?;
 
-    let mut dyn_state = DynamicProcessState {
-        stack_pointer,
-        kernel_block_ptr,
-        indirect_table,
-        tags: BTreeMap::new(),
-        modules: Vec::new(),
-        global_order: Vec::new(),
-        next_handle: next_dep_handle,
-        ld_library_path,
-        exe_dir,
-        got_mem: BTreeMap::new(),
-        got_func: BTreeMap::new(),
-        tls_got_relocs: Vec::new(),
-        dladdr_strings: BTreeMap::new(),
-        extra_table_slots: Vec::new(),
-    };
+        let mut dyn_state = DynamicProcessState {
+            stack_pointer,
+            kernel_block_ptr,
+            indirect_table,
+            tags: BTreeMap::new(),
+            modules: Vec::new(),
+            global_order: Vec::new(),
+            next_handle: next_dep_handle,
+            ld_library_path,
+            exe_dir,
+            got_mem: BTreeMap::new(),
+            got_func: BTreeMap::new(),
+            tls_got_relocs: Vec::new(),
+            dladdr_strings: BTreeMap::new(),
+            extra_table_slots: Vec::new(),
+        };
 
-    let mut dso_tls_bases = Vec::new();
-    instantiate_and_link_dso_batch(
-        linker,
-        store,
-        mem,
-        &mut dyn_state,
-        batch,
-        true,
-        false,
-        &mut dso_tls_bases,
-    )
-    .await
-    .map_err(KernelError::ProcessFault)?;
+        let mut dso_tls_bases = Vec::new();
+        instantiate_and_link_dso_batch(
+            linker,
+            store,
+            mem,
+            &mut dyn_state,
+            batch,
+            true,
+            false,
+            &mut dso_tls_bases,
+        )
+        .await
+        .map_err(KernelError::ProcessFault)?;
 
-    let sp_val = write_initial_stack(&mut *store, mem, &stack_pointer, argv, env, aux_page_base)?;
-    let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
-    stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
+        let sp_val = write_initial_stack(&mut *store, mem, &stack_pointer, argv, env, aux_page_base)?;
+        let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
+        stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
 
-    let main_idx = dyn_state
-        .find_by_handle(1)
-        .ok_or(KernelError::MissingExport("_start"))?;
-    let main_instance = dyn_state
-        .modules
-        .get(main_idx)
-        .map(|m| m.instance)
-        .ok_or(KernelError::MissingExport("_start"))?;
+        let main_idx = dyn_state
+            .find_by_handle(1)
+            .ok_or(KernelError::MissingExport("_start"))?;
+        let main_instance = dyn_state
+            .modules
+            .get(main_idx)
+            .map(|m| m.instance)
+            .ok_or(KernelError::MissingExport("_start"))?;
 
-    Ok(SpawnedImage {
-        memory: mem,
-        instance: main_instance,
-        tls_base: None,
-        stack_pointer,
-        saved_sp: sp_i64,
-        kb_addr,
-        dso_tls_bases,
-        brk_start,
-        dyn_state: Some(dyn_state),
-    })
+        Ok(SpawnedImage {
+            memory: mem,
+            instance: main_instance,
+            tls_base: None,
+            stack_pointer,
+            saved_sp: sp_i64,
+            kb_addr,
+            dso_tls_bases,
+            brk_start,
+            dyn_state: Some(dyn_state),
+        })
+    }
+    .await;
+    if loaded.is_err() {
+        // A failed `SYS_spawn` reports the error to its caller; it must not keep the slot.
+        recycle_memory_slot(store, mem).await?;
+    }
+    loaded
 }
 
 #[allow(clippy::too_many_lines)]
@@ -5510,6 +5743,15 @@ fn dispatch_syscall_inner(
         "SYS_sigdeliver" => return signals_v2::sys_sigdeliver(caller, arg_u64(args, 0)),
         "SYS_rt_sigreturn" => return signals_v2::sys_rt_sigreturn(caller, arg_u64(args, 0)),
         "SYS_fork" => return sys_fork(caller, ForkRequest::default()),
+        "SYS_spawn" => {
+            return sys_spawn(
+                caller,
+                arg_u64(args, 0),
+                arg_u64(args, 1),
+                arg_u64(args, 2),
+                arg_u64(args, 3),
+            )
+        }
         "SYS_clone" => {
             let flags = arg_u64(args, 0);
             let child_stack = arg_u64(args, 1);
@@ -6346,102 +6588,371 @@ fn resolve_executable_or_shebang(
     Err(Errno::Eloop)
 }
 
+/// Reads the `path`, `argv` and `envp` arguments of `execve` and `SYS_spawn`. A null `argv` or
+/// `envp` is an empty list, as on Linux.
+fn read_exec_args(
+    caller: &Caller<'_, StoreState>,
+    mem: Memory,
+    path_ptr: u64,
+    argv_ptr: u64,
+    envp_ptr: u64,
+) -> Result<(String, Vec<String>, Vec<String>), Errno> {
+    let raw_path = guest_read_cstr(caller, mem, path_ptr)?;
+    let argv = if argv_ptr == 0 {
+        Vec::new()
+    } else {
+        guest_read_str_vec(caller, mem, argv_ptr)?
+    };
+    let env = if envp_ptr == 0 {
+        Vec::new()
+    } else {
+        guest_read_str_vec(caller, mem, envp_ptr)?
+    };
+    Ok((raw_path, argv, env))
+}
+
+/// Finds the image that `execve` or `SYS_spawn` loads for `raw_path`, relative to `cwd`:
+/// `/proc/self/exe`, a registered binary, or a file in the VFS, following `#!` lines.
+fn resolve_exec_image(
+    state: &mut StoreState,
+    cwd: &str,
+    raw_path: &str,
+    argv: Vec<String>,
+    env: Vec<String>,
+) -> Result<ExecRequest, Errno> {
+    if raw_path == "/proc/self/exe" {
+        let p = state.active_proc()?;
+        return Ok(ExecRequest {
+            exe_path: p.exe_path.clone(),
+            wasm_bytes: Arc::clone(&p.wasm_bytes),
+            module: p.module.clone(),
+            argv,
+            env,
+        });
+    }
+
+    // Fast path for pre-registered in-memory binaries (`register_binary` / `register_multicall_binary`).
+    let view = state.build_proc_view();
+    let resolved_norm = state.vfs.resolve_path(cwd, raw_path, true, &view)?;
+    if let (Some(module), Some(wasm_bytes)) = (
+        state.bins.get(&resolved_norm).cloned(),
+        state.bin_bytes.get(&resolved_norm).cloned(),
+    ) {
+        return Ok(ExecRequest {
+            exe_path: resolved_norm,
+            wasm_bytes,
+            module,
+            argv,
+            env,
+        });
+    }
+
+    // VFS lookup (supports `.wasm` binaries + `#!` shebang scripts!). A directory is not
+    // executable: Linux fails with `EACCES`, which `posix_spawnp` and `execvp` step over.
+    let (exe_path, argv, wasm_bytes) =
+        resolve_executable_or_shebang(&state.vfs, cwd, raw_path, &argv, &env, &view).map_err(|e| {
+            if e == Errno::Eisdir {
+                Errno::Eacces
+            } else {
+                e
+            }
+        })?;
+    let module = state.compile_cached(&wasm_bytes)?;
+    Ok(ExecRequest {
+        exe_path,
+        wasm_bytes: Arc::from(wasm_bytes),
+        module,
+        argv,
+        env,
+    })
+}
+
 fn sys_execve(
     caller: &mut Caller<'_, StoreState>,
     path_ptr: u64,
     argv_ptr: u64,
     envp_ptr: u64,
 ) -> wasmtime::Result<Result<i64, Errno>> {
-    let (mem, cwd, cur_module, cur_bytes) = match caller.data().active_proc() {
-        Ok(p) => (
-            p.memory,
-            p.cwd.clone(),
-            p.module.clone(),
-            Arc::clone(&p.wasm_bytes),
-        ),
+    let (mem, cwd) = match caller.data().active_proc() {
+        Ok(p) => (p.memory, p.cwd.clone()),
         Err(e) => return Ok(Err(e)),
     };
-    let raw_path = match guest_read_cstr(caller, mem, path_ptr) {
-        Ok(s) => s,
-        Err(e) => return Ok(Err(e)),
-    };
-    let argv = match guest_read_str_vec(caller, mem, argv_ptr) {
-        Ok(v) => v,
-        Err(e) => return Ok(Err(e)),
-    };
-    let env = if envp_ptr == 0 {
-        Vec::new()
-    } else {
-        match guest_read_str_vec(caller, mem, envp_ptr) {
-            Ok(v) => v,
-            Err(e) => return Ok(Err(e)),
-        }
-    };
-
-    if raw_path == "/proc/self/exe" {
-        if let Ok(p) = caller.data_mut().active_proc_mut() {
-            let exe_path = p.exe_path.clone();
-            p.exec_requested = Some(ExecRequest {
-                exe_path,
-                wasm_bytes: cur_bytes,
-                module: cur_module,
-                argv,
-                env,
-            });
-        }
-        return Err(wasmtime::Error::msg("process_exec"));
-    }
-
-    // Fast path for pre-registered in-memory binaries (`register_binary` / `register_multicall_binary`).
-    let view = caller.data().build_proc_view();
-    let resolved_norm = match caller.data().vfs.resolve_path(&cwd, &raw_path, true, &view) {
-        Ok(n) => n,
-        Err(e) => return Ok(Err(e)),
-    };
-    if let (Some(m), Some(b)) = (
-        caller.data().bins.get(&resolved_norm).cloned(),
-        caller.data().bin_bytes.get(&resolved_norm).cloned(),
-    ) {
-        if let Ok(p) = caller.data_mut().active_proc_mut() {
-            p.exec_requested = Some(ExecRequest {
-                exe_path: resolved_norm,
-                wasm_bytes: b,
-                module: m,
-                argv,
-                env,
-            });
-        }
-        return Err(wasmtime::Error::msg("process_exec"));
-    }
-
-    // VFS lookup (supports `.wasm` binaries + `#!` shebang scripts!).
-    let resolved = resolve_executable_or_shebang(
-        &caller.data().vfs,
-        &cwd,
-        &raw_path,
-        &argv,
-        &env,
-        &view,
-    );
-    let (final_exe, final_argv, wasm_bytes) = match resolved {
+    let (raw_path, argv, env) = match read_exec_args(caller, mem, path_ptr, argv_ptr, envp_ptr) {
         Ok(t) => t,
         Err(e) => return Ok(Err(e)),
     };
-    let compiled = match caller.data_mut().compile_cached(&wasm_bytes) {
-        Ok(m) => m,
+    let req = match resolve_exec_image(caller.data_mut(), &cwd, &raw_path, argv, env) {
+        Ok(r) => r,
         Err(e) => return Ok(Err(e)),
     };
-    let shared_bytes: Arc<[u8]> = Arc::from(wasm_bytes);
     if let Ok(p) = caller.data_mut().active_proc_mut() {
-        p.exec_requested = Some(ExecRequest {
-            exe_path: final_exe,
-            wasm_bytes: shared_bytes,
-            module: compiled,
-            argv: final_argv,
-            env,
-        });
+        p.exec_requested = Some(req);
     }
     Err(wasmtime::Error::msg("process_exec"))
+}
+
+/// `struct submilli_spawn_args` larger than this fails with `E2BIG`, as `clone3` does.
+const MAX_SPAWN_ARGS_BYTES: u64 = 4096;
+/// More file actions than this fail with `E2BIG`.
+const MAX_SPAWN_ACTIONS: u64 = 4096;
+
+/// `SYS_spawn(path, argv, envp, args)` (`docs/abi.md` section 9).
+///
+/// Everything that can fail with an errno happens here, synchronously: reading the arguments,
+/// the attributes, the file actions, and finding and compiling the executable. Loading the
+/// image needs the scheduler, so the calling thread suspends with a [`SpawnRequest`] and
+/// [`spawn_new_process`] resumes it with the child's pid or an errno.
+fn sys_spawn(
+    caller: &mut Caller<'_, StoreState>,
+    path_ptr: u64,
+    argv_ptr: u64,
+    envp_ptr: u64,
+    args_ptr: u64,
+) -> wasmtime::Result<i64> {
+    let req = match prepare_spawn(caller, path_ptr, argv_ptr, envp_ptr, args_ptr) {
+        Ok(r) => r,
+        Err(e) => return Ok(e.to_syscall_ret()),
+    };
+    match caller.data_mut().active_thread_mut() {
+        Ok(t) => t.spawn_requested = Some(req),
+        Err(e) => {
+            release_fd_table(caller.data_mut(), req.fds);
+            return Ok(e.to_syscall_ret());
+        }
+    }
+    caller.suspend_fiber()?;
+    Ok(caller
+        .data_mut()
+        .active_thread_mut()
+        .ok()
+        .and_then(|t| t.spawn_result.take())
+        .unwrap_or_else(|| Errno::Eagain.to_syscall_ret()))
+}
+
+fn release_fd_table(state: &mut StoreState, fds: BTreeMap<i32, FdEntry>) {
+    for entry in fds.into_values() {
+        state.release_ofd(entry.ofd_id);
+    }
+}
+
+fn read_spawn_args(caller: &Caller<'_, StoreState>, mem: Memory, args_ptr: u64) -> Result<SpawnArgs, Errno> {
+    if args_ptr == 0 {
+        return Ok(SpawnArgs::default());
+    }
+    let size_raw = guest_read(caller, mem, args_ptr, 8)?;
+    let size = u64::from_le_bytes(
+        size_raw
+            .get(..8)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+            .ok_or(Errno::Efault)?,
+    );
+    if size < 8 {
+        return Err(Errno::Einval);
+    }
+    if size > MAX_SPAWN_ARGS_BYTES {
+        return Err(Errno::E2big);
+    }
+    SpawnArgs::decode_extensible(&guest_read(caller, mem, args_ptr, size)?)
+}
+
+fn read_spawn_actions(
+    caller: &Caller<'_, StoreState>,
+    mem: Memory,
+    args: &SpawnArgs,
+) -> Result<Vec<SpawnAction>, Errno> {
+    if args.actions_len == 0 {
+        return Ok(Vec::new());
+    }
+    if args.actions_len > MAX_SPAWN_ACTIONS {
+        return Err(Errno::E2big);
+    }
+    let entry = u64::try_from(SpawnAction::BYTES).map_err(|_| Errno::Einval)?;
+    let raw = guest_read(caller, mem, args.actions, args.actions_len.saturating_mul(entry))?;
+    raw.as_chunks::<{ SpawnAction::BYTES }>()
+        .0
+        .iter()
+        .map(|chunk| {
+            let act = SpawnAction::decode(chunk)?;
+            match act.op {
+                SPAWN_ACTION_CLOSE | SPAWN_ACTION_DUP2 | SPAWN_ACTION_OPEN | SPAWN_ACTION_CHDIR
+                | SPAWN_ACTION_FCHDIR => Ok(act),
+                _ => Err(Errno::Einval),
+            }
+        })
+        .collect()
+}
+
+fn prepare_spawn(
+    caller: &mut Caller<'_, StoreState>,
+    path_ptr: u64,
+    argv_ptr: u64,
+    envp_ptr: u64,
+    args_ptr: u64,
+) -> Result<SpawnRequest, Errno> {
+    let mem = caller.data().active_proc()?.memory;
+    let (raw_path, argv, env) = read_exec_args(caller, mem, path_ptr, argv_ptr, envp_ptr)?;
+    let args = read_spawn_args(caller, mem, args_ptr)?;
+    let actions = read_spawn_actions(caller, mem, &args)?;
+
+    // Attributes. They are checked before any action runs, so a bad one has no side effects.
+    let state = caller.data();
+    let parent = state.active_proc()?;
+    let parent_blocked = state.active_thread()?.sig_blocked;
+    let has = |flag: u64| (args.flags & flag) != 0;
+    let sid = if has(POSIX_SPAWN_SETSID) {
+        SpawnSid::New
+    } else {
+        SpawnSid::Session(parent.sid)
+    };
+    let pgid = if has(POSIX_SPAWN_SETPGROUP) {
+        if args.pgroup < 0 {
+            return Err(Errno::Einval);
+        }
+        if has(POSIX_SPAWN_SETSID) {
+            // musl's child calls setsid() and then setpgid(), which a session leader may not.
+            return Err(Errno::Eperm);
+        }
+        if args.pgroup == 0 {
+            SpawnPgid::Own
+        } else if state
+            .processes
+            .values()
+            .any(|p| p.pgid == args.pgroup && p.sid == parent.sid)
+        {
+            SpawnPgid::Group(args.pgroup)
+        } else {
+            return Err(Errno::Eperm);
+        }
+    } else if has(POSIX_SPAWN_SETSID) {
+        SpawnPgid::Own
+    } else {
+        SpawnPgid::Group(parent.pgid)
+    };
+    let mut sig_actions = parent.sig_actions.clone();
+    sig_actions.reset_on_exec();
+    if has(POSIX_SPAWN_SETSIGDEF) {
+        for sig in 1..=64_u8 {
+            if (args.sigdefault & sig_bit(sig)) != 0 {
+                // SIGKILL and SIGSTOP are refused by `set` and are always SIG_DFL anyway.
+                let _ = sig_actions.set(sig, KSigAction::default());
+            }
+        }
+    }
+    let unblockable = sig_bit(SIGKILL) | sig_bit(SIGSTOP);
+    let sig_blocked = if has(POSIX_SPAWN_SETSIGMASK) {
+        args.sigmask & !unblockable
+    } else {
+        parent_blocked
+    };
+    let umask = parent.umask;
+    // POSIX_SPAWN_RESETIDS: every process runs with the same ids, so there is nothing to reset.
+
+    let (mut fds, cwd) = run_spawn_actions(caller, &actions)?;
+    let state = caller.data_mut();
+    let cloexec: Vec<i32> = fds
+        .iter()
+        .filter(|(_, e)| e.cloexec)
+        .map(|(&fd, _)| fd)
+        .collect();
+    for fd in cloexec {
+        if let Some(entry) = fds.remove(&fd) {
+            state.release_ofd(entry.ofd_id);
+        }
+    }
+    let image = match resolve_exec_image(state, &cwd, &raw_path, argv, env) {
+        Ok(image) => image,
+        Err(e) => {
+            release_fd_table(state, fds);
+            return Err(e);
+        }
+    };
+    Ok(SpawnRequest {
+        image,
+        fds,
+        cwd,
+        umask,
+        sig_actions,
+        sig_blocked,
+        pgid,
+        sid,
+    })
+}
+
+/// Runs the file actions of a `SYS_spawn` and returns the child's descriptor table and working
+/// directory.
+///
+/// The actions go through the ordinary syscall handlers, which act on the calling process. For
+/// their duration the caller holds the child's table, a copy of its own with a reference on
+/// every open file description, and gets its own table and directory back afterwards. Nothing
+/// else runs in between: the handlers neither block nor suspend.
+fn run_spawn_actions(
+    caller: &mut Caller<'_, StoreState>,
+    actions: &[SpawnAction],
+) -> Result<(BTreeMap<i32, FdEntry>, String), Errno> {
+    let state = caller.data_mut();
+    let (saved_fds, saved_cwd) = {
+        let p = state.active_proc()?;
+        (p.fds.clone(), p.cwd.clone())
+    };
+    for entry in saved_fds.values() {
+        state.retain_ofd(entry.ofd_id);
+    }
+    let mut result = Ok(());
+    for act in actions {
+        result = run_spawn_action(caller, act);
+        if result.is_err() {
+            break;
+        }
+    }
+    let state = caller.data_mut();
+    let p = state.active_proc_mut()?;
+    let fds = std::mem::replace(&mut p.fds, saved_fds);
+    let cwd = std::mem::replace(&mut p.cwd, saved_cwd);
+    match result {
+        Ok(()) => Ok((fds, cwd)),
+        Err(e) => {
+            release_fd_table(state, fds);
+            Err(e)
+        }
+    }
+}
+
+/// One file action, with musl's semantics: `close` ignores errors, `dup2` onto the same
+/// descriptor clears close-on-exec, and `open` moves its result with `dup2`.
+fn run_spawn_action(caller: &mut Caller<'_, StoreState>, act: &SpawnAction) -> Result<(), Errno> {
+    match act.op {
+        SPAWN_ACTION_CLOSE => {
+            let _ = sys_close(caller, act.fd);
+            Ok(())
+        }
+        SPAWN_ACTION_DUP2 if act.fd == act.newfd => {
+            let entry = caller
+                .data_mut()
+                .active_proc_mut()?
+                .fds
+                .get_mut(&act.fd)
+                .ok_or(Errno::Ebadf)?;
+            entry.cloexec = false;
+            Ok(())
+        }
+        SPAWN_ACTION_DUP2 => sys_dup3(caller, act.fd, act.newfd, 0).map(drop),
+        SPAWN_ACTION_OPEN => {
+            if !(0..1024).contains(&act.fd) {
+                return Err(Errno::Ebadf);
+            }
+            let mode = i32::try_from(act.mode).map_err(|_| Errno::Einval)?;
+            let opened = i32::try_from(sys_openat(caller, AT_FDCWD, act.path, act.oflag, mode)?)
+                .map_err(|_| Errno::Ebadf)?;
+            if opened != act.fd {
+                sys_dup3(caller, opened, act.fd, 0)?;
+                let _ = sys_close(caller, opened);
+            }
+            Ok(())
+        }
+        SPAWN_ACTION_CHDIR => sys_chdir(caller, act.path).map(drop),
+        SPAWN_ACTION_FCHDIR => sys_fchdir(caller, act.fd).map(drop),
+        _ => Err(Errno::Einval),
+    }
 }
 
 fn sys_getcwd(caller: &mut Caller<'_, StoreState>, buf: u64, size: u64) -> Result<i64, Errno> {

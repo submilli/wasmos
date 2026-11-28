@@ -423,12 +423,16 @@ Any other flag fails with `EINVAL`. Signal sets are 64 bits, one bit per signal,
 Behaviour:
 
 - **The child inherits** what `fork` followed by `execve` would give it: the descriptor table, the working directory, umask, credentials, session and process group, the signal mask, and ignored signals. Handled signals return to their default action.
-- **Actions run in order**, in the child's context, before the image is loaded. Close-on-exec descriptors are closed after the actions have run.
+- **Actions run in order**, in the child's context, before the image is loaded. Close-on-exec descriptors are closed after the actions have run. The executable is looked up after the actions, so a relative `path` is relative to a directory that an action set.
+- **Actions behave as in musl's child.** `close` of a descriptor that is not open succeeds. `dup2` with `fd` equal to `newfd` clears close-on-exec on it. `open` opens the file and, if the result is not `fd`, moves it there with `dup2`. An action whose `op` is not in the table, or whose `reserved` is not zero, fails with `EINVAL` before any action runs.
+- **Process group and session.** `POSIX_SPAWN_SETPGROUP` with a non-zero `pgroup` fails with `EPERM` unless that group exists in the caller's session, and with `EPERM` when combined with `POSIX_SPAWN_SETSID`, because a session leader cannot change its group. A negative `pgroup` fails with `EINVAL`. `POSIX_SPAWN_SETSID` alone makes the child the leader of a new session and of a new group.
+- **Limits.** A `size` larger than 4096 bytes fails with `E2BIG`, as in `clone3`, and so does an `actions_len` larger than 4096.
 - **Errors are synchronous.** If the executable cannot be loaded or an action fails, no process is created and `SYS_spawn` returns the errno.
 - **The parent is not suspended.**
 - **`size` makes the structure extensible**, as in `clone3`. A kernel that knows a larger structure treats the missing fields as zero. A kernel that knows a smaller one fails with `E2BIG` unless the extra bytes are zero.
 - **The `PATH` search is libc's.** `posix_spawnp` calls `SYS_spawn` once per candidate and continues on `ENOENT`, `ENOTDIR` and `EACCES`, as `execvp` does.
-- **A null `args`** means no actions and no flags.
+- **A null `args`** means no actions and no flags. A null `argv` or `envp` is an empty list.
+- **A dynamic executable is still fork-instrumented** along its start-up path, because it imports `__libc_start_main`, which `postlink` assumes can reach `fork` ([8.2](#82-what-postlink-instruments)). A static program that only spawns has no instrumentation at all.
 
 ---
 

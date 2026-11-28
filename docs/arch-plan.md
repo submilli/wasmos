@@ -76,12 +76,12 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | M0-11 | Signals v2 in the kernel | M | — | M0-02 | `done` |
 | M0-12 | Dynamic-call gate in postlink | M | — | M0-07 | `done` |
 | M0-13 | Minimal v2 support in the current kernel | S | — | M0-02 | `done` |
-| M0-14 | `SYS_spawn` | M | Opus 5.5 | M0-02 | `ready` |
+| M0-14 | `SYS_spawn` | M | — | M0-02 | `done` |
 | M0-15 | Versioned, reproducible package pipeline | M | — | M0-04 | `done` |
 | M0-16 | Kernel CI and the conformance runner | M | — | none | `done` |
 | M0-17 | Conformance content, first set | L | Opus 5.5 | M0-16 | `ready` |
 | M0-18 | Wasmtime as a fork, and the bounded host stack | M | Fable 5.2 | none | `ready` |
-| M0-19 | Switch to v2 | S | Opus 5.5 | M0-03 to M0-09, M0-11 to M0-15, M0-22 | `waiting` |
+| M0-19 | Switch to v2 | S | Opus 5.5 | M0-03 to M0-09, M0-11 to M0-15, M0-22 | `ready` |
 | M0-20 | Loop polls: engine safepoint spike and decision | M | — | M0-18 | `done` |
 | M0-21 | DWARF after rewriting | M | Opus 5.5 | none | `ready` |
 | M0-22 | Engine-safepoint import in PIC modules | XS | — | M0-07, M0-20 | `done` |
@@ -439,6 +439,12 @@ Repo: K · Depends: M0-02 · Model: Opus 5.5
 Repo: K, T · Depends: M0-02 · Model: Opus 5.5
 - **Do:** Implement the syscall in the kernel with the argument format of abi §9: resolve the executable, apply file actions and attributes, create the process, and report exec errors synchronously. Implement `posix_spawn` and `posix_spawnp` on it in libc. Remove `system` and `popen` from postlink's fork seed list.
 - **Done when:** `system("true")` creates a process with no unwind; a binary that only spawns has no fork instrumentation.
+- **Outcome (2026-11-29):** implemented in `K` and `T`:
+  - **Kernel.** `linux.SYS_spawn` reads `path`, `argv`, `envp` and `submilli_spawn_args` with the existing `wasmos_abi::spawn` types, checks the attributes, runs the file actions on a copy of the caller's descriptor table and directory (through the ordinary `close`/`dup3`/`openat`/`chdir`/`fchdir` handlers), closes close-on-exec descriptors, then finds and compiles the executable relative to the child's directory. Every one of those errors returns before any process exists. Loading the image needs the scheduler, so the caller suspends with a `SpawnRequest` and `spawn_new_process` resumes it with the child's pid, or with `ENOEXEC`/`ENOMEM` if instantiation fails. `execve` and `SYS_spawn` share `resolve_exec_image`; a directory now fails with `EACCES`, as on Linux, so `PATH` searches step over it. A failed image load gives its memory slot back. The `abi` crate is unchanged.
+  - **What §9 left open**, now written there: musl's action semantics (`close` ignores errors, `dup2` onto itself clears close-on-exec, `open` moves its result with `dup2`), `EPERM` for `SETPGROUP` into a group outside the session or together with `SETSID`, and a 4096 limit on `size` and on `actions_len` (`E2BIG`).
+  - **libc and postlink** (toolchain commit `d6d1ed0` on branch `m0-14-sys-spawn`): `posix_spawn` and `posix_spawnp` are overrides in `musl-arch/overrides/src/process/wasm64/`. `posix_spawnp` searches `PATH` with one `SYS_spawn` per candidate. `system` and `popen` are unchanged musl and use `posix_spawn`. `system` and `popen` are off postlink's list of imports assumed to fork.
+  - **Verification:** `crates/kernel/tests/spawn.rs` and the conformance suite run `tests/fixtures/spawn/spawn.c`, built statically with the new libc, under busybox as `/bin/sh`: `system`, `popen` both ways, each file action, close-on-exec, `posix_spawnp`, the signal, group and session attributes, synchronous errors with no child left, and raw-import argument checks. Its module has no `FORK_INSTRUMENTED` flag and no `SYS_fork` import, so no unwind is possible. All workspace tests, clippy and the 17 conformance tests pass.
+  - **Found on the way:** a *dynamic* executable stays fork-instrumented along its start-up path, because it imports `__libc_start_main`, which is on postlink's list. Only static programs that spawn drop instrumentation entirely (noted in abi §9). The fixture is a stand-in built with a local v2-header LLVM; M0-19 rebuilds it (`scripts/rebuild-fixtures.py` passes `-static` for it). `M0-19` is now `ready`; the ABI can be tagged at the commit that lands this.
 
 ### M0-15 · Versioned, reproducible package pipeline `M`
 Repo: P · Depends: M0-04 · Model: Opus 5.5

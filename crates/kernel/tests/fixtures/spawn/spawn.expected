@@ -1,0 +1,44 @@
+system true: exit 0
+system exit 3: exit 3
+dup2: "hello spawn"
+dup2: exit 0
+open: opened
+chdir: "/tmp"
+chdir: exit 0
+parent cwd: unchanged
+cloexec=0: fd 5 open in the child
+cloexec=1: fd 5 closed in the child
+missing: No such file or directory
+not wasm: Exec format error
+bad chdir: No such file or directory
+bad flag: Invalid argument
+children left: none
+spawnp: "found"
+spawnp: exit 0
+spawnp missing: No such file or directory
+ignored: exit 7
+sigdef: signal 15
+sigmask: exit 7
+setpgroup: pgid own, sid ours
+setsid: pgid own, sid own
+popen r: exit 0
+popen r: popen read
+popen w: exit 0
+popen w: got popen write
+raw null args: ok
+raw size 56: ok
+raw size 16: ok
+raw size 4: Invalid argument
+raw size 64, zero tail: ok
+raw size 64, nonzero tail: Argument list too long
+raw size 1M: Argument list too long
+raw reserved: Invalid argument
+raw usevfork: ok
+raw pgroup elsewhere: Operation not permitted
+raw setpgroup with setsid: Operation not permitted
+raw close of a closed fd: ok
+raw unknown action: Invalid argument
+raw dup2 of a closed fd: Bad file descriptor
+raw action reserved: Invalid argument
+raw too many actions: Argument list too long
+status 0
