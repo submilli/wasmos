@@ -35,7 +35,7 @@ M0 is mostly toolchain and pipeline work in `T` and `P`. It can run in parallel 
 
 ## Status board
 
-Last updated: 2026-11-28. This is the only place status is recorded.
+Last updated: 2026-11-29. This is the only place status is recorded.
 
 | Status | Meaning |
 |---|---|
@@ -68,7 +68,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-03 | Toolchain consumes the ABI from this repository | M | — | M0-02 | `done` |
 | M0-04 | One toolchain | M | — | none | `done` |
 | M0-05 | Compiler features and link checks | S | — | none | `done` |
-| M0-06 | Real atomics in libc | S | Opus 5.5 | M0-05, M0-07, M0-13 | `ready` |
+| M0-06 | Real atomics in libc | S | — | M0-05, M0-07, M0-13 | `done` |
 | M0-07 | postlink foundations | M | — | M0-03 | `done` |
 | M0-08 | Rust target | S | — | M0-05 | `done` |
 | M0-09 | Signals v2 in libc | M | — | M0-02 | `done` |
@@ -320,6 +320,16 @@ Repo: T · Depends: M0-05, M0-07, M0-13 · Model: Opus 5.5
 - **Order:** after M0-07, because postlink must be able to type atomic instructions, and after M0-13, because the kernel must build Wasmtime with its `threads` feature before a binary containing them will load.
 - **Do:** Replace the load/compare/store `a_cas` family in `atomic_arch.h` with compiler atomic builtins. Add 16-byte atomic support routines to the runtime library.
 - **Done when:** libc's lock primitives disassemble to Wasm atomic instructions.
+- **Outcome:** done on 2026-11-29, toolchain commit `7a78251` (branch `m0-06-real-atomics`).
+  - **`atomic_arch.h`** defines every musl atomic with a compiler builtin, each one Wasm atomic instruction: `a_cas`/`a_cas_p` → `atomic.rmw.cmpxchg`, `a_swap` → `xchg`, the fetch and in-place operations (including the 64-bit `and`/`or`) → `atomic.rmw.add/sub/and/or`, `a_store` → `atomic.store`, `a_barrier` → `atomic.fence`. The read-modify-write operations are defined directly, so musl does not build them as compare-exchange loops. None of them is `wait` or `notify`.
+  - **16-byte atomics:** compiler-rt's `atomic.c` is now in the compiler runtime, giving `__atomic_*_16` and the generic-size `__atomic_*`, which lock a spinlock table hashed by address. The table is hidden, one per linked module, as in upstream compiler-rt, so a 16-byte atomic is atomic only among callers in the same module. Calls from a program and from a shared library to the same object take different locks. AArch64 has native 16-byte atomics, so this differs from the reference platform. Revisit with M6.
+  - **A defect in compiler-rt for wasm64:** `atomic.c` declares the generic routines' size as `int`, but the compiler passes a `size_t`. `wasm-ld` turned every such call into a trapping `signature_mismatch:` stub, and only warned. `build.py` patches the parameter type.
+  - **Tests** (`musl/1.2.5/tests/sigtest`, run by `run-sigtest.sh` in `T`'s musl CI job):
+    - `atomics` checks what mutexes, spinlocks, semaphores, `pthread_once` and the 16- and 24-byte operations return.
+    - `lock_primitives_are_atomic` requires an atomic instruction in `__lock`, `__unlock`, `__vm_lock`, `__vm_unlock`, the mutex lock/trylock/unlock functions, the spinlock and semaphore functions and `__pthread_once_full`. It fails on the old libc and names all of them.
+  - **Run under the kernel** (by hand, `K` at `c35f62a`): the `atomics` program prints the same. Eight threads updating counters under a mutex, a spinlock, an atomic and a 16-byte atomic lose no update. The old libc passes that test too, because the kernel runs one thread of a Store at a time. The atomics become necessary with M2 and M6. Multi-threaded atomics tests belong to M0-17 and M2-10.
+  - **Found on the way: long double comparisons trapped** (toolchain `66a1f83`). compiler-rt's `__eqtf2`, `__lttf2`, `__unordtf2` and the rest return `long`, but the Wasm backend calls them expecting `i32`. Every long double comparison went through a trapping stub. Under the kernel, `a == b` on two long doubles ended the program. compiler-rt now uses `int` on `__wasm__`, as it does on AArch64. The `longdouble` and `runtime_calls_match_their_definitions` tests fail without the fix. `wasm-ld` emits such stubs with only a warning, so other mismatches may exist in code these tests do not link.
+  - **Not done:** `T`'s CI has not run these changes. A CI run builds musl only after its `submilli_version` is raised or with `[rebuild-all]`, and it needs a v2 LLVM, which the released 0.1 is not. Locally the build used the LLVM built for M0-08 and a `postlink` built from `T`'s `main`.
 
 ### M0-07 · postlink foundations `M`
 Repo: T · Depends: M0-03 · Model: Fable 5.2
