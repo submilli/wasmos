@@ -14,14 +14,14 @@
       }
     },
     "standin-2026-11-29-m0-14": {
-      "digest": "standin:llvm-m0-08-local+musl-d6d1ed0+postlink-d6d1ed0",
+      "digest": "standin:llvm-m0-08-local+musl-e36fee1+postlink-e36fee1",
       "status": "stand-in",
       "built_on": "2026-11-29",
-      "notes": "Stand-in ABI v2 fixture built statically with a locally built LLVM 21.1.8 that writes v2 headers (toolchain M0-05/M0-08 compiler), and musl and postlink from toolchain commit d6d1ed0 (M0-14: posix_spawn on SYS_spawn). Replace via scripts/rebuild-fixtures.py once the published v2 toolchain release exists (M0-19).",
+      "notes": "Stand-in ABI v2 fixture built statically with a locally built LLVM 21.1.8 that writes v2 headers (toolchain M0-05/M0-08 compiler), and musl and postlink from toolchain commit e36fee1 (M0-14: posix_spawn on SYS_spawn). Replace via scripts/rebuild-fixtures.py once the published v2 toolchain release exists (M0-19).",
       "components": {
         "llvm": "llvm-21.1.8_submilli-0.1 (local v2-header build)",
-        "musl": "d6d1ed0",
-        "postlink": "d6d1ed0"
+        "musl": "e36fee1",
+        "postlink": "e36fee1"
       }
     }
   },
@@ -173,7 +173,7 @@
       "source": "spawn/spawn.c",
       "expected": "spawn/spawn.expected",
       "toolchain": "standin-2026-11-29-m0-14",
-      "toolchain_digest": "standin:llvm-m0-08-local+musl-d6d1ed0+postlink-d6d1ed0"
+      "toolchain_digest": "standin:llvm-m0-08-local+musl-e36fee1+postlink-e36fee1"
     }
   ]
 }

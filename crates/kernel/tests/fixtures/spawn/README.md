@@ -16,7 +16,7 @@ fork instrumentation. The conformance suite runs it too (`spawn/posix_spawn_syst
 
 Built on 2026-11-29, **statically** (`-static`), with:
 
-- libc and postlink: toolchain commit `d6d1ed0` (plan issue M0-14: `posix_spawn` and
+- libc and postlink: toolchain commit `e36fee1` (plan issue M0-14: `posix_spawn` and
   `posix_spawnp` on `SYS_spawn`, and `system` and `popen` off postlink's fork list);
 - compiler and linker: a local build of LLVM 21.1.8 with the M0-05 compiler, which writes a
   version 2 target header, because no such toolchain has been released yet.
