@@ -56,8 +56,8 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 
 | Id | Issue | Size | Depends on | Status |
 |---|---|---|---|---|
-| M0-01 | ABI v2 specification | S | none | `ready` |
-| M0-02 | The `abi` crate is the source of truth | M | M0-01 | `waiting` |
+| M0-01 | ABI v2 specification | M | none | `done` |
+| M0-02 | The `abi` crate is the source of truth | M | M0-01 | `ready` |
 | M0-03 | Toolchain consumes the ABI from this repository | M | M0-02 | `waiting` |
 | M0-04 | One toolchain | M | none | `ready` |
 | M0-05 | Compiler features and link checks | S | none | `ready` |
@@ -212,6 +212,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 3. The conformance suite is green on every merge once M0-16 exists.
 4. A change is checked against the invariants in arch §2. A change that weakens one updates `arch.md` in the same pull request.
 5. An issue is done when its "done when" holds in CI, not on a developer machine.
+6. `abi.md` is not a gate. Work starts from it as written, and a change that finds it wrong or incomplete corrects it in the same pull request, together with the `abi` crate.
 
 ---
 
@@ -250,20 +251,29 @@ Repo: K
 
 Goal: design the ABI once, rebuild everything once, and have a pipeline that can do it again on demand. The kernel gets only the minimum support needed to run v2 binaries on the current single-Store code.
 
-### M0-01 · ABI v2 specification `S`
+### M0-01 · ABI v2 specification `M`
 Repo: K · Depends: none
-- **Do:** Rewrite `docs/abi.md` from arch §14 and from the conventions as implemented: `_start()` reading `__stack_pointer`, the thread boot block, kernel block v2, target header v2 and flags, the signal frame and delivery protocol, the dynamic-call convention and constants, the `SYS_spawn` argument format, and the syscall list.
+- **Do:** Rewrite `docs/abi.md` as the v2 specification: module format and code-generation rules, target header v2 and flags, address space, process start, the syscall import rules and the imports that are not Linux syscalls, kernel block v2, threads, the fork protocol, the `SYS_spawn` argument format, the signal frame and delivery protocol, `jmp_buf`, the dynamic-call gate and bridge convention, and the dynamic-linking contract.
 - **Done when:** the toolchain issues below can be implemented from it without reading kernel code.
+- **Outcome:** written on 2026-11-28. Decisions it made beyond arch §14 as first written, now reflected there:
+  - the syscall import module is `linux`, not `wali`;
+  - the target has no red zone, and the main stack is first in the image;
+  - the kernel allocates the kernel block, and every link mode finds it through `submilli.__kernel_block`;
+  - the kernel builds the signal frame; libc keeps a handler-depth counter in the kernel block;
+  - header flags are 32 bits and there is no gating flag;
+  - a `jalr` target below `DYN_BASE` keeps its low bit.
+- It was not put through a separate acceptance review. Rule 6 applies: the issues below correct it as they find problems.
 
 ### M0-02 · The `abi` crate is the source of truth `M`
 Repo: K · Depends: M0-01
 - **Do:**
   - Move the syscall generator into this repository and vendor the syscall number table it reads.
-  - Add the synthetic imports `SYS_sigdeliver` and `SYS_spawn`, and syscalls 258 and 259.
+  - Rename the import module from `wali` to `linux`, and the generated header to `bits/linux_syscalls.h`.
+  - Add the synthetic imports `SYS_sigdeliver` and `SYS_spawn`, and syscalls 258 and 259. Give `rt_sigreturn` its frame parameter. Remove `SYS_vfork` and the `submilli.yield` import.
   - Remove the path that turns a non-constant `syscall(SYS_clone, …)` into `fork`.
-  - Define kernel block v2, header v2 with its four flags, and the missing errno values.
+  - Define kernel block v2 with `sig_depth`, header v2 with a 32-bit flags field and its four flags, the signal frame, the compact `ucontext_t`, the `SYS_spawn` structures, `DYN_BASE`, the restart code, and the missing errno values (abi §2.3, §6, §9, §10.5).
   - Move the Linux constants that live in `os.rs` and other kernel modules into the crate.
-  - Emit both the Rust table and `bits/wali_syscalls.h`.
+  - Emit both the Rust table and `bits/linux_syscalls.h`.
 - **Done when:** CI regenerates the outputs and fails on any difference from what is checked in.
 
 ### M0-03 · Toolchain consumes the ABI from this repository `M`
@@ -278,8 +288,12 @@ Repo: T, P · Depends: none
 
 ### M0-05 · Compiler features and link checks `S`
 Repo: T · Depends: none
-- **Do:** Set the target's features explicitly for the generic CPU: atomics, bulk memory, tail calls, SIMD, extended constants, exceptions. Today's feature list is never applied by the driver. Make the linker reject objects whose atomics were stripped.
-- **Done when:** a C file using `_Atomic` and a tail call compiles to the corresponding Wasm instructions; a v1 object fails to link.
+- **Do:**
+  - Set the target's features explicitly for the generic CPU: atomics, bulk memory, tail calls, SIMD, extended constants, exceptions. Today's feature list is never applied by the driver.
+  - Make the linker reject objects whose atomics were stripped.
+  - Turn the red zone off for the target (abi §2.2). Leaf functions use 128 bytes below the stack pointer today, and a signal poll inserted into one would let a handler overwrite them.
+  - Place the main stack first in a static image, directly above page 0. Stock `wasm-ld --stack-first` starts the stack at address 0, so either the stack size includes the unmapped page or the linker patch starts it at 64 KiB.
+- **Done when:** a C file using `_Atomic` and a tail call compiles to the corresponding Wasm instructions; a v1 object fails to link; no function in busybox reads `__stack_pointer` without writing it back; a deep recursion in a static program ends with `SIGSEGV` instead of corrupting data.
 
 ### M0-06 · Real atomics in libc `S`
 Repo: T · Depends: M0-05
@@ -293,6 +307,7 @@ Repo: T · Depends: M0-03
   - Reject `memory.grow`, `memory.atomic.wait` and `memory.atomic.notify`.
   - Preserve the name section and debug information when a module is rewritten.
   - Add the ability to append imports and types, with function indices remapped everywhere.
+  - Read the kernel block through the imported global `submilli.__kernel_block` in every link mode, appending the import when the module lacks it. Drop the path that locates it through the exported `__submilli_kernel_block` offset and `__tls_base` (abi §6).
   - Add a test suite: unit tests, round-trip tests, and protocol tests that run fork-instrumented fixtures under the kernel.
 - **Done when:** the tests run in `T`'s CI; a rewritten module keeps its function names.
 
@@ -304,23 +319,25 @@ Repo: T, P · Depends: M0-05
 ### M0-09 · Signals v2 in libc `M`
 Repo: T · Depends: M0-02
 - **Do:**
-  - Add a wasm64 `bits/signal.h` with a compact machine context and matching stack-size constants.
-  - Implement `__submilli_signal_poll`: the `SYS_sigdeliver` loop, the alternate-stack switch, the one- and three-argument handler calls, and `rt_sigreturn`.
+  - Add a wasm64 `bits/signal.h` with a compact machine context and matching stack-size constants (abi §10.5).
+  - Implement `__submilli_signal_poll` (abi §10.3): the `SYS_sigdeliver` loop, moving the stack pointer to the frame the kernel built, the one- and three-argument handler calls, and `rt_sigreturn` with the frame.
   - Add the syscall epilogue: check `signal_pending`, deliver, and re-issue the syscall on the restart code.
-  - Save and restore the handler depth in `sigsetjmp`/`siglongjmp`.
+  - Keep the handler depth in the kernel block's `sig_depth`. Save it in word 2 of `jmp_buf` at `setjmp` and write it back at `longjmp`, so every jump out of a handler restores it, not only `siglongjmp`.
+  - Remove the thread-local kernel-block array from the start files and reach the block through `submilli.__kernel_block`. Remove `__submilli_signal_deliver`.
   - Export the entry point in static, PIE and shared-library links.
 - **Done when:** the M0-17 signal tests pass with the kernel from M0-11.
 
 ### M0-10 · Signal polls in postlink `M`
 Repo: T · Depends: M0-07, M0-09
-- **Do:** Insert a poll of `signal_pending` at every loop header, in static and position-independent form. Set the `SIGNAL_POLLS` flag. Add an opt-out switch.
+- **Do:** Insert a poll of `signal_pending` at every loop header, in the form given in abi §10.2, in static and position-independent modules. Set the `SIGNAL_POLLS` flag. Add an opt-out switch. Measure the cost on busybox and Python, including the cost of the imported kernel-block global (abi Appendix B).
 - **Done when:** a handler interrupts `for(;;){}`; an opted-out binary is byte-identical in its loops.
 
 ### M0-11 · Signals v2 in the kernel `M`
 Repo: K · Depends: M0-02
 - **Do:**
   - Publish `signal_pending` in the thread's kernel block at syscall exit and at the end of a slice.
-  - Implement `SYS_sigdeliver` (dequeue, mask and flag handling, `siginfo` and `ucontext` in the guest frame) and `rt_sigreturn`.
+  - Implement `SYS_sigdeliver` (abi §10.3): dequeue, mask and flag handling, the choice between the caller's stack and the alternate stack, and the frame with `siginfo` and `ucontext` written by the kernel. Implement `rt_sigreturn` with its frame parameter.
+  - Set `signal_pending` only while the thread's fork state is running.
   - Return the restart code for restartable interrupted syscalls.
   - Implement `sigaltstack`.
   - Remove every place the kernel calls a guest handler from host code. Keep default actions in the kernel.
@@ -329,7 +346,7 @@ Repo: K · Depends: M0-02
 ### M0-12 · Dynamic-call gate in postlink `M`
 Repo: T · Depends: M0-07
 - **Do:**
-  - Rewrite `call_indirect` on table 0 into per-signature gates and `submilli.dyncall_<sig>` imports (arch §8.2). Set `DYNCALL_GATED`.
+  - Rewrite `call_indirect` and `return_call_indirect` on table 0 into per-signature gates and `submilli.dyncall_<sig>` imports, named as in abi §12.1. A signature with no bridge gets a gate that traps for dynamic targets.
   - Add `--dyncall-may-fork`, forwarded by the compiler driver, which treats gates as fork sites and sets `DYNCALL_MAY_FORK`.
   - Classify every module at link time (arch §8.7): set `FORK_FROM_TABLE` when a fork-reaching function is in the function table, and print the class.
   - Add a report mode that prints what `--dyncall-may-fork` would cost in instrumented functions and code size, without changing the output.
@@ -339,16 +356,17 @@ Repo: T · Depends: M0-07
 Repo: K · Depends: M0-02
 - **Do:**
   - Enable Wasmtime's `threads` feature so atomic instructions validate.
-  - Accept header major 2 and its flags only.
+  - Accept header major 2 and its flags only. Register the syscall imports under `linux`.
+  - Allocate each thread's kernel block in the kernel and provide `submilli.__kernel_block` to statically linked modules too (abi §6).
   - Resolve `submilli.dyncall_*` imports to a stub that terminates the process with `SIGILL`.
   - Add syscall 259 as a no-op and 258 as `ENOSYS`.
   - Make guest `memory.grow` fail. Cap the function table below `DYN_BASE`.
-  - Refuse `fork` inside a signal handler.
+  - Refuse `fork` while the thread's `sig_depth` is not zero.
 - **Done when:** v2 busybox, bash and Python boot on the current kernel.
 
 ### M0-14 · `SYS_spawn` `M`
 Repo: K, T · Depends: M0-02
-- **Do:** Implement the syscall in the kernel: resolve the executable, apply file actions and attributes, create the process, and report exec errors synchronously. Implement `posix_spawn` and `posix_spawnp` on it in libc. Remove `system` and `popen` from postlink's fork seed list.
+- **Do:** Implement the syscall in the kernel with the argument format of abi §9: resolve the executable, apply file actions and attributes, create the process, and report exec errors synchronously. Implement `posix_spawn` and `posix_spawnp` on it in libc. Remove `system` and `popen` from postlink's fork seed list.
 - **Done when:** `system("true")` creates a process with no unwind; a binary that only spawns has no fork instrumentation.
 
 ### M0-15 · Versioned, reproducible package pipeline `M`
@@ -597,7 +615,7 @@ Repo: K · Depends: M3-04
 
 ### M4-07 · Dynamic-call binding `M`
 Repo: K · Depends: M4-01, M4-06, M0-12
-- **Do:** Bind `submilli.dyncall_<sig>` imports to the interpreter with the bridging convention, the return sentinel, and the nesting cap.
+- **Do:** Bind `submilli.dyncall_<sig>` imports to the interpreter with the bridging convention, the return sentinel, and the nesting cap (abi §12.2, §12.3). A `jalr` target below `DYN_BASE` keeps its low bit.
 - **Done when:** a guest test writes RV64 code into an executable mapping and calls it with integer and floating-point arguments.
 
 ### M4-08 · Calls out and `ecall` `M`

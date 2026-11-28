@@ -267,7 +267,7 @@ tests/conformance/
 ### 5.2 A syscall
 
 ```
-guest calls wali.SYS_read
+guest calls linux.SYS_read
   → vm: host import on the guest thread's fiber
       loop {
         outcome = { lock kernel; handler(&mut kernel, ctx); unlock }
@@ -471,6 +471,7 @@ The bridge is defined on **Wasm signatures**, in both directions:
 - `sp` is the thread's `__stack_pointer`; RV64 code and Wasm code share one C stack. It is 16-byte aligned at every boundary.
 - On entry, `ra` holds the **return sentinel**, table slot 1. Returning to it returns to the Wasm caller.
 - A `jalr` to a value below `DYN_BASE` calls that Wasm table entry, marshalled by the entry's signature.
+- RISC-V clears the low bit of every `jalr` target. The interpreter does that only for targets at or above `DYN_BASE`. Below it the value is a table index or the sentinel and is used as computed; otherwise odd indices could not be called and the sentinel would become 0.
 
 For scalar prototypes this is exactly the RISC-V LP64D calling convention, so standard riscv64 code generators work unchanged. Aggregates passed by value and variadic calls follow the Wasm C ABI instead (by pointer, and through an argument buffer). Ports of code generators must account for that.
 
@@ -494,7 +495,7 @@ A separate crate, `rv64`, with `#![forbid(unsafe_code)]` and no dependency on Wa
 ### 8.6 Preemption, signals and blocking
 
 - The interpreter is given an instruction budget per time slice and returns when it is spent. The VM layer then yields exactly like an epoch preemption.
-- At each such point, and after each `ecall`, pending signals are delivered ([section 10](#10-signals)).
+- At each such point, and after each `ecall`, pending signals are delivered ([section 10](#10-signals)). RV64 code has no polls of its own, so the VM layer calls libc's exported `__submilli_signal_poll` on its behalf, as a normal call out to Wasm.
 - A blocking syscall issued by RV64 code suspends the fiber like any other.
 
 ### 8.7 Fork under interpreter frames
@@ -617,14 +618,19 @@ The kernel never calls a guest signal handler from host code. It publishes "a si
 
 1. When a caught signal becomes deliverable for a thread, the kernel sets `signal_pending` in that thread's kernel block. For a thread that is running on another vCPU, this happens when its slice ends.
 2. Guest code checks the flag in two places: in libc after every syscall returns, and at **loop headers**, where `postlink` inserts a poll.
-3. If it is set, libc calls `SYS_sigdeliver`. The kernel picks the next signal, applies the handler's mask and flags, writes `siginfo_t` and `ucontext_t` into the frame libc passed, and returns the handler.
-4. libc calls the handler with the right signature, on the alternate stack if `SA_ONSTACK` is set, then calls `rt_sigreturn`, which restores the mask. It repeats until nothing is pending.
+3. If it is set, libc calls `SYS_sigdeliver` with its stack pointer. The kernel picks the next signal, applies the handler's mask and flags, and builds the signal frame (handler, `siginfo_t`, `ucontext_t`) itself, as Linux does: below the caller's stack pointer, or on the alternate stack if the handler has `SA_ONSTACK`. It returns the frame's address. Only the kernel knows the handler's flags at that point, so only the kernel can choose the stack in one step.
+4. libc moves the stack pointer to the frame, calls the handler with the right signature, then calls `rt_sigreturn` with the frame, which restores the mask. It repeats until nothing is pending.
 
 Why this design:
 
 - **No host frame sits under a handler**, so `siglongjmp` out of a handler is a normal Wasm exception, and handlers do not consume the host-to-Wasm nesting budget.
 - **A handler can interrupt a compute loop.** Without loop polls, Ctrl-C in a busy interpreter loop would never reach its handler.
 - **It does not depend on the engine.** Running handlers from Wasmtime's epoch hook would need a deeper fork, breaks `siglongjmp` into the interrupted function, and upstream has since removed store access from that hook.
+
+Two things follow from polls being inserted at arbitrary loop headers:
+
+- **The target has no red zone.** The compiler normally lets a leaf function use 128 bytes below the stack pointer without moving it. A poll inserted into such a function would let the handler overwrite them, so ABI v2 turns the red zone off.
+- **libc keeps a handler-depth counter in the kernel block**, restored by `longjmp`. The frames under a handler stopped at a poll, not at a `fork` call site, so the kernel uses the counter to refuse `fork` there.
 
 The cost is one load and one branch per loop iteration. Published measurements for loop-header polls range from 0.5% to 11% ([Appendix C](#appendix-c-prior-art)). A binary can opt out; it then receives caught signals only at syscalls.
 
@@ -809,28 +815,34 @@ The CLI is a client of the daemon, and can also embed a Host in-process for one-
 
 The ABI changes are made first, so that the build pipeline is rebuilt once ([`arch-plan.md`](arch-plan.md), milestone M0). The target header's major version becomes 2 and the kernel rejects version 1.
 
+**[`abi.md`](abi.md) is the specification.** This section only summarises what changes and why.
+
 | Area | v1 as implemented | v2 |
 |---|---|---|
+| Syscall imports | module `wali` | module `linux`. The imports were never compatible with the WALI specification, and the name implied they were. |
 | Atomics | stripped at compile time; libc compare-exchange is a plain load and store | real Wasm atomic instructions on the unshared memory; `wait`/`notify` not allowed |
 | Default features | the patch enables its feature list only when no CPU is named, and the compiler driver always names one | atomics, bulk memory, tail calls, SIMD, extended constants and exceptions set explicitly for the target |
-| Signals | the kernel calls the handler from host code with null `siginfo` | libc delivers inside Wasm: `signal_pending`, `SYS_sigdeliver`, `rt_sigreturn`, loop polls, restart code, real `sigaltstack`, a compact `ucontext` |
+| Signals | the kernel calls the handler from host code with null `siginfo` | libc delivers inside Wasm: `signal_pending`, `SYS_sigdeliver`, a kernel-built frame, `rt_sigreturn`, loop polls, restart code, real `sigaltstack`, a compact `ucontext` |
+| Stack | leaf functions use a 128-byte red zone; the main stack sits after the data | no red zone; the main stack is first in the image, so an overflow faults on page 0 |
+| Kernel block | a thread-local array in libc, found through an exported offset; a kernel global only in dynamic links | allocated by the kernel; its address is the imported global `submilli.__kernel_block` in every link mode; gains a handler-depth field |
 | Indirect calls | plain `call_indirect` | gated; `submilli.dyncall_<sig>` imports; `DYN_BASE`; return sentinel |
 | Dynamic code syscalls | none | `riscv_flush_icache` (259), `riscv_hwprobe` (258) |
 | Process creation | everything is `fork` | `SYS_spawn` behind `posix_spawn`, `system`, `popen`; `vfork` defined as `fork`; raw `syscall(SYS_clone)` no longer reaches `fork` |
-| Kernel reaching into the guest | the kernel indexes the function table | the kernel only calls named exports (`_start`, `__submilli_thread_start`); everything else is libc's job |
+| Kernel reaching into the guest | the kernel indexes the function table | the kernel only calls named exports: `_start`, `__submilli_thread_start`, and `__submilli_signal_poll` on behalf of RV64 code. Everything else is libc's job. |
 | Fork frame buffer | 512 KiB per thread at creation | allocated by the kernel at the first fork |
 | Memory | guest `memory.grow` possible | not part of the ABI; always fails |
 | Address space | 4 KiB alignment checks on a 64 KiB page size | 64 KiB pages throughout; null page unmapped; `PROT_EXEC` only at or above `DYN_BASE` |
 
-Target header flags:
+Target header flags, a 32-bit field:
 
 | Bit | Name | Set by |
 |---|---|---|
 | 0 | `FORK_INSTRUMENTED` | postlink, when any function was instrumented |
-| 1 | `DYNCALL_GATED` | postlink, always in v2 |
-| 2 | `SIGNAL_POLLS` | postlink, unless opted out |
-| 3 | `DYNCALL_MAY_FORK` | postlink, with `--dyncall-may-fork` |
-| 4 | `FORK_FROM_TABLE` | postlink, when a function that can reach `fork` is in the module's function table |
+| 1 | `SIGNAL_POLLS` | postlink, unless opted out |
+| 2 | `DYNCALL_MAY_FORK` | postlink, with `--dyncall-may-fork` |
+| 3 | `FORK_FROM_TABLE` | postlink, when a function that can reach `fork` is in the module's function table |
+
+There is no flag for gating. Every v2 module is gated, so a flag would carry no information.
 
 Source of truth (I11):
 

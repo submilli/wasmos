@@ -1,151 +1,759 @@
-# The `wasm64-submilli-linux-musl` Target ABI
+# The `wasm64-submilli-linux-musl` ABI, version 2
 
-Status: v1 specification.
+Status: specification of ABI major version 2. The kernel accepts major 2 only.
 
-`wasm64-submilli-linux-musl` is a native 64-bit WebAssembly target that behaves like **64-bit musl Linux** at both compile time and runtime. C, C++, and Rust programs compile directly to WebAssembly 3.0 (`memory64`) and interact with the `wasmos` kernel exclusively through WALI-style typed Linux system call imports (`wali.SYS_*`).
+This is the contract between a compiled program and the WasmOS kernel. It is written so that the toolchain can be built from it without reading kernel code. The reasons behind it are in [`arch.md`](arch.md); the work that implements it is milestone M0 of [`arch-plan.md`](arch-plan.md).
 
----
+- **Machine-readable copy.** The `abi` crate carries the syscall table, the layouts and every constant in this document. A difference between the two is a bug, and one change fixes both.
+- **This document changes as the work finds problems.** A change that would make an already-built binary misbehave raises the minor or major version ([section 14](#14-versioning)).
+- **Marked "v2"** means the rule is new or different from version 1. [Appendix A](#appendix-a-changes-from-version-1) lists every such rule with the plan issue that implements it.
 
-## 1. Triple, Preprocessor & Data Model
-
-- **Canonical triple:** `wasm64-submilli-linux-musl`
-- **Accepted compiler aliases:** `wasm64-linux-musl`, `wasm64-unknown-linux-musl`
-- **Predefined OS/arch macros:** `__linux__`, `__linux`, `linux`, `__unix__`, `__unix`, `unix`, `_LP64`, `__LP64__`, `__wasm__`, `__wasm64__`. Hardware CPU macros (`__aarch64__`, `__x86_64__`) are never defined, ensuring inline assembly falls back to portable C and compiler intrinsics (`__atomic_*`, `__builtin_*`).
-
-### LP64 Data Model (Little-Endian)
-
-Every scalar size, alignment, syscall number, and UAPI struct layout matches **`aarch64-linux-musl` (`asm-generic`)** byte-for-byte:
-
-| C Type | Size (bytes) | Alignment (bytes) | Notes |
-|---|---:|---:|---|
-| `char` | 1 | 1 | Signed (standard Wasm C ABI) |
-| `short` | 2 | 2 | |
-| `int`, `wchar_t`, `wint_t` | 4 | 4 | |
-| `long`, `int64_t` | 8 | 8 | `Int64Type = SignedLong` (Linux LP64) |
-| `long long` | 8 | 8 | |
-| `void *`, `size_t`, `ssize_t`, `off_t` | 8 | 8 | 64-bit `memory64` address |
-| `__int128` | 16 | 16 | Lowered via `compiler-rt` |
-| `float`, `double` | 4, 8 | 4, 8 | IEEE 754 |
-| `long double` | 16 | 16 | IEEE 754 binary128 |
-| `max_align_t` | 16 | 16 | |
-
-- **Function pointers** are 64-bit values with two non-overlapping ranges:
-  - **Static Wasm functions (`< 0x0100_0000`):** Indices into the process's `__indirect_function_table` (`--table-base=2`). Index `0` is `NULL` (`SIG_DFL`) and index `1` is reserved for `SIG_IGN`.
-  - **Dynamic `PROT_EXEC` code (`>= 0x0100_0000`):** Byte addresses inside `PROT_EXEC` virtual memory areas in `memory64` containing **`RV64GC` (`riscv64` LP64D)** machine code (see [Section 5](#5-dynamic-code--jit-execution-prot_exec--rv64gc)).
+Contents: [1 Data model](#1-target-and-data-model) · [2 Module format](#2-module-format) · [3 Address space](#3-address-space) · [4 Process start](#4-process-start) · [5 System calls](#5-system-calls) · [6 Kernel block](#6-the-kernel-block) · [7 Threads](#7-threads) · [8 Fork](#8-fork) · [9 Spawn](#9-spawn) · [10 Signals](#10-signals) · [11 Non-local jumps](#11-non-local-jumps-and-exceptions) · [12 Dynamic code](#12-dynamic-code) · [13 Dynamic linking](#13-dynamic-linking) · [14 Versioning](#14-versioning)
 
 ---
 
-## 2. Module Format, Imports & Exports
+## 1. Target and data model
 
-### WebAssembly Features
-- **Enabled:** `memory64`, `bulk-memory`, `mutable-globals`, `sign-ext`, `nontrapping-fptoint`, `multivalue`, `reference-types`, `simd128`, `atomics` (on unshared linear memory), `exception-handling` (`exnref`), `tail-call`.
-- **Prohibited:** Wasm `shared` memory, `memory.atomic.wait`/`notify` (threads synchronize via `wali.SYS_futex`), and guest `memory.grow` (memory is owned and grown solely by the kernel).
+- **Triple:** `wasm64-submilli-linux-musl`. The compiler also accepts `wasm64-linux-musl` and `wasm64-unknown-linux-musl`.
+- **Predefined macros:** `__linux__`, `__linux`, `linux`, `__unix__`, `__unix`, `unix`, `_LP64`, `__LP64__`, `__wasm__`, `__wasm64__`. No hardware macro (`__aarch64__`, `__x86_64__`, `__riscv`) is defined, so inline assembly falls back to portable C.
+- **Byte order:** little-endian.
 
-### Custom Section: `submilli.target`
+Scalar sizes and alignments are LP64:
 
-`execve` validates native executables via `\0asm` magic + a 16-byte `submilli.target` custom section:
+| C type | Size | Alignment |
+|---|---:|---:|
+| `char` (signed), `short`, `int` | 1, 2, 4 | 1, 2, 4 |
+| `long`, `long long`, pointers, `size_t`, `off_t` | 8 | 8 |
+| `float`, `double` | 4, 8 | 4, 8 |
+| `long double` (IEEE binary128), `__int128`, `max_align_t` | 16 | 16 |
 
-| Offset | Size | Field |
-|---:|---:|---|
-| 0 | 4 | Magic `"smli"` |
-| 4 | 2 | Major ABI version (`1`) |
-| 6 | 2 | Minor ABI version (`0`) |
-| 8 | 1 | Profile (`0` = `wasm64-submilli-linux-musl`) |
-| 9 | 1 | Flags (bit 0: module carries `SYS_fork` unwind/rewind instrumentation) |
-| 10 | 6 | Reserved (`0`) |
+**Every syscall number and every kernel structure layout is that of `aarch64-linux-musl`** (Linux's generic table and generic layouts), with these exceptions:
 
-### Runtime Imports & Exports
-
-```wat
-(import "submilli" "memory" (memory i64 0))
-(import "submilli" "yield"  (func))
-```
-
-| Export | Kind | Purpose |
+| Item | Value here | Section |
 |---|---|---|
-| `_start` | `(func (param $sp i64))` | Process entry (`argc`, `argv`, `envp`, `auxv` at `$sp`) |
-| `__submilli_thread_start` | `(func (param $sp i64) (param $tls i64))` | Thread entry for `clone(CLONE_VM)` |
-| `__stack_pointer` | `(global (mut i64))` | Thread C shadow-stack pointer |
-| `__tls_base` | `(global (mut i64))` | Thread-local storage base pointer |
-| `__submilli_kernel_block` | `(global (mut i64))` | Per-thread kernel control block address in `memory64` |
+| Page size | 64 KiB | [3](#3-address-space) |
+| `ucontext_t`, `mcontext_t`, `MINSIGSTKSZ`, `SIGSTKSZ` | compact, defined here | [10.5](#105-structures-and-constants) |
+| `jmp_buf` | four 8-byte words | [11](#11-non-local-jumps-and-exceptions) |
 
-All mutable per-thread globals are exported so the kernel can snapshot and clone them on `fork()`.
+A **function pointer** is a 64-bit value with two ranges, told apart by `DYN_BASE` = `0x0100_0000`:
 
----
-
-## 3. Typed System Call Imports (`wali.SYS_*`)
-
-Syscalls follow the Linux `asm-generic` repertoire and struct layouts, imported individually under the `"wali"` namespace:
-
-```wat
-(import "wali" "SYS_read"       (func (param $fd i32) (param $buf i64) (param $count i64) (result i64)))
-(import "wali" "SYS_write"      (func (param $fd i32) (param $buf i64) (param $count i64) (result i64)))
-(import "wali" "SYS_openat"     (func (param $dirfd i32) (param $path i64) (param $flags i32) (param $mode i32) (result i64)))
-(import "wali" "SYS_mmap"       (func (param $addr i64) (param $len i64) (param $prot i32) (param $flags i32) (param $fd i32) (param $off i64) (result i64)))
-(import "wali" "SYS_futex"      (func (param $uaddr i64) (param $op i32) (param $val i32) (param $timeout i64) (param $uaddr2 i64) (param $val3 i32) (result i64)))
-(import "wali" "SYS_fork"       (func (result i64)))
-(import "wali" "SYS_vfork"      (func (result i64)))
-(import "wali" "SYS_clone"      (func (param $flags i64) (param $stack i64) (param $ptid i64) (param $tls i64) (param $ctid i64) (result i64)))
-(import "wali" "SYS_execve"     (func (param $path i64) (param $argv i64) (param $envp i64) (result i64)))
-(import "wali" "SYS_exit_group" (func (param $status i32) (result i64)))
-```
-
-- **Return convention:** Every `wali.SYS_*` returns `i64`: `>= 0` on success, or negative Linux `-errno` (`-4095..=-1`).
-- **Generated bindings:** `<bits/wali_syscalls.h>` (for `musl`) and the Rust kernel linker registration are generated from one canonical syscall definition table.
-- **Dynamic `syscall(long nr, ...)`:** Compile-time constant `SYS_*` calls map directly to `wali.SYS_*`; variable syscall numbers dispatch through `musl`'s `syscall.c` switch or a fallback `wali.SYS__syscall(nr, a0..a5) -> i64`.
+| Value | Meaning |
+|---|---|
+| 0 | null |
+| 1 | reserved. It is `SIG_IGN`, and the return sentinel of [section 12](#12-dynamic-code). It is never a callable function. |
+| 2 to `DYN_BASE` − 1 | an index into the function table |
+| `DYN_BASE` and above | the address of RV64 machine code in linear memory |
 
 ---
 
-## 4. `fork()`, Threads & Signals
+## 2. Module format
 
-### 4.1 Call-Graph-Scoped `fork()` Unwind/Rewind
-- Blocking syscalls (`SYS_read`, `SYS_futex`, `SYS_epoll_pwait`, `SYS_nanosleep`, `SYS_wait4`, `SYS_vfork`) suspend on host async fibers with **zero** guest stack unwinding.
-- Because `SYS_fork` (and non-`CLONE_VM` `SYS_clone` / `SYS_clone3`) is a distinct typed import, LLVM's suspend pass instruments **only** functions on the call graph reaching a process-forking syscall:
-  1. **Unwind:** `SYS_fork` sets `kernel_block.state = UNWINDING` (`1`) and returns. Active frames on the `fork` call path spill their live SSA values and resume index into the per-thread frame buffer in `memory64` until `_start` (or `__submilli_thread_start`) returns to the kernel.
-  2. **Clone:** With the Wasm stack empty, the kernel allocates a new `wasmtime::Memory` (`memory64`) inside the OS `Store`, copies mapped writable VMAs (and shared mappings), instantiates the module, and copies exported mutable globals.
-  3. **Rewind:** Both parent and child enter `_start` with `kernel_block.state = REWINDING` (`2`), restoring frames down to `SYS_fork`, which sets `state = RUNNING` (`0`) and returns `child_pid` in the parent and `0` in the child.
+A program is one WebAssembly module (static linking) or a main module plus libraries ([section 13](#13-dynamic-linking)). Every module, libraries included, obeys this section.
 
-### 4.2 Per-Thread Kernel Block
+### 2.1 WebAssembly features
 
-Pointed to by `__submilli_kernel_block` (128 bytes, 16-byte aligned, located in reserved memory above `TASK_SIZE`):
+A module may use: `memory64`, bulk memory, mutable globals, sign extension, non-trapping float-to-int, multi-value, reference types, overlong `call_indirect` encodings, exception handling in its `exnref` form (`try_table`, `throw`, `throw_ref`), tail calls, 128-bit SIMD, extended constant expressions, and the atomic instructions of the threads proposal applied to the unshared memory. **v2:** atomics, tail calls, SIMD and extended constants are on by default for the target.
+
+A module must not contain:
+
+| Not allowed | What happens if present |
+|---|---|
+| a memory of its own, or a shared memory | exec fails with `ENOEXEC` |
+| `memory.grow` | `postlink` rejects the module. At run time it returns −1. |
+| `memory.atomic.wait32`, `wait64`, `notify` | `postlink` rejects the module. At run time `wait` ends the process with `SIGILL` and `notify` returns 0. Blocking goes through `futex`. |
+| the legacy exception instructions (`try`, `catch`, `rethrow`) | exec fails with `ENOEXEC` |
+
+The value of `memory.size` is unspecified. Programs learn about their address space from the kernel, not from the engine.
+
+### 2.2 Code generation rules
+
+- **The C stack** lives in linear memory and grows down. `__stack_pointer` is 16-byte aligned at every call.
+- **No red zone (v2).** Nothing below `__stack_pointer` is live. A function that uses stack memory lowers `__stack_pointer` first, including leaf functions. Signal delivery and the polls of [section 10](#10-signals) write below the stack pointer at arbitrary loop headers.
+- **One function table**, with 64-bit indices, named `__indirect_function_table`. The linker places functions from index 2. The table never reaches `DYN_BASE` entries.
+- **The image starts at 64 KiB**, so page 0 is never mapped.
+- **The main stack comes first (v2).** In a statically linked program the main thread's stack is the lowest part of the image, directly above page 0, so an overflow faults instead of overwriting data. Its size is set at link time (`-z stack-size`, default 1 MiB). In a dynamically linked program the kernel allocates the main stack (8 MiB) with an unmapped page below it.
+- **Mutable globals.** The only mutable globals a module defines are `__stack_pointer` and `__tls_base`. Both are exported. The kernel saves them per thread and copies them on `fork`.
+- **Indirect calls are gated (v2)**: [section 12.1](#121-the-gate).
+
+### 2.3 Target header
+
+Every module carries a custom section named `submilli.target` with a 16-byte payload. The linker writes it; `postlink` sets the flags.
 
 | Offset | Size | Field |
 |---:|---:|---|
-| 0 | 4 | `state`: `0` = running, `1` = unwinding, `2` = rewinding |
-| 4 | 4 | `signal_pending`: nonzero when unblocked signals await guest delivery |
-| 8 | 8 | `frame_buf_start`: start of thread's unwind frame buffer |
-| 16 | 8 | `frame_buf_end`: end of thread's unwind frame buffer |
-| 24 | 8 | `frame_buf_top`: current frame-buffer cursor |
-| 32 | 8 | `fork_result`: `child_pid` or `0` consumed at end of rewind |
-| 40 | 88 | Reserved (`0`) |
+| 0 | 4 | magic, the bytes `smli` |
+| 4 | 2 | major version: **2** |
+| 6 | 2 | minor version: 0 |
+| 8 | 1 | profile: 0 |
+| 9 | 3 | reserved, zero |
+| 12 | 4 | flags (**v2:** 32 bits, moved from offset 9) |
 
-### 4.3 Threads (`CLONE_VM | CLONE_THREAD`)
-Within the OS's single `wasmtime::Store`, spawning a thread creates a new `Instance` of the process's `Module` importing the **same** `wasmtime::Memory` (`memory64`) and indirect function table, initializes its globals (`__stack_pointer`, `__tls_base`, `__submilli_kernel_block`), and enters `__submilli_thread_start(sp, tls)`.
+All integers are little-endian.
 
-### 4.4 Signals, `setjmp`/`longjmp`, and `siglongjmp`
-- Code compiles with `-fwasm-exceptions -mllvm -wasm-enable-sjlj`, lowering `setjmp`/`longjmp` to standard Wasm `exnref` `try_table` / `throw`.
-- When an unblocked signal interrupts a syscall (`-EINTR`) or triggers at `submilli.yield`, the kernel writes `siginfo_t` and `ucontext_t` to the guest signal stack (honoring `SA_ONSTACK`), updates the signal mask, and sets `kernel_block.signal_pending = 1`.
-- `musl`'s syscall/yield epilogue checks `signal_pending` and calls the handler **purely inside Wasm** (zero host frames on the stack), then invokes `wali.SYS_rt_sigreturn`. Calling `siglongjmp()` inside a handler therefore unwinds cleanly via Wasm EH directly to `sigsetjmp()`.
+| Bit | Flag | Set by `postlink` when | The kernel uses it to |
+|---:|---|---|---|
+| 0 | `FORK_INSTRUMENTED` | it instrumented at least one function for `fork` | refuse `fork` from a process whose modules lack it |
+| 1 | `SIGNAL_POLLS` | it inserted loop polls (the default) | report it; no behaviour depends on it |
+| 2 | `DYNCALL_MAY_FORK` | the module was linked with `--dyncall-may-fork` | allow `fork` under RV64 frames ([8.3](#83-when-fork-is-refused)) |
+| 3 | `FORK_FROM_TABLE` | a function that can reach `fork` is in the function table | name the module when it refuses such a `fork` |
+
+Exec fails with `ENOEXEC` when the section is missing or malformed, the major version is not 2, the minor version is higher than the kernel supports, the profile is not 0, a reserved byte is not zero, or an unknown flag bit is set.
+
+### 2.4 Imports
+
+| Module | Name | Type | Meaning |
+|---|---|---|---|
+| `submilli` | `memory` | `(memory i64 N)` | the process's linear memory. `N` is the image size in 64 KiB pages. |
+| `submilli` | `__kernel_block` | `(global (mut i64))` | address of the calling thread's kernel block ([section 6](#6-the-kernel-block)). **v2:** every module that needs the block imports this global, in every link mode. |
+| `linux` | `SYS_<name>` | function, result `i64` | a system call ([section 5](#5-system-calls)). **v2:** the module was `wali`. |
+| `submilli` | `dyncall_<sig>` | function | a call into RV64 code ([section 12](#12-dynamic-code)). Added by `postlink`. **v2.** |
+| `env`, `GOT.mem`, `GOT.func` | various | various | dynamic linking ([section 13](#13-dynamic-linking)) |
+
+**v2:** the import `submilli.yield` no longer exists. A thread gives up the processor with `sched_yield` and is preempted otherwise.
+
+An import from `submilli` or `linux` that this document does not define makes exec fail with `ENOEXEC`.
+
+### 2.5 Exports
+
+| Name | Type | Who uses it |
+|---|---|---|
+| `_start` | `(func)` | the kernel: process entry and `fork` re-entry ([4](#4-process-start), [8](#8-fork)) |
+| `__submilli_thread_start` | `(func (param i64))` | the kernel: thread entry ([7](#7-threads)) |
+| `__submilli_signal_poll` | `(func)` | `postlink`'s loop polls; the kernel, on behalf of RV64 code ([10](#10-signals)). **v2.** |
+| `__stack_pointer` | `(global (mut i64))` | the kernel |
+| `__tls_base` | `(global (mut i64))` | the kernel |
+| `__wasm_init_tls` | `(func (param i64))` | libc, and the kernel for libraries |
+| `__indirect_function_table` | table | the kernel |
+
+- `_start` comes from the C start file and is exported by the main program. The other two functions are defined by libc and exported by the module that contains it.
+- In a position-independent module `__stack_pointer` and the table are imports, not exports ([13.1](#131-module-requirements)).
+- The kernel calls only these three functions and the linker-generated functions of [section 13](#13-dynamic-linking). It never calls a function through the table. **v2:** the export `__submilli_signal_deliver` no longer exists.
 
 ---
 
-## 5. Dynamic Code & JIT Execution (`PROT_EXEC = RV64GC`)
+## 3. Address space
 
-WebAssembly modules are immutable at runtime, whereas standard Linux applications occasionally emit machine code dynamically into `mmap(..., PROT_EXEC)` / `mprotect(..., PROT_EXEC)` pages (e.g., `libffi` closures such as Python `ctypes`, LLVM ORC JIT, LuaJIT, TCC, or V8 when not running `--jitless`).
+Each process has one address space of `TASK_SIZE` bytes. `TASK_SIZE` is a host setting, 4 GiB by default.
 
-Rather than inventing an ad-hoc Wasm-in-Wasm module compilation ABI, **`RV64GC` (`riscv64` LP64D, little-endian) is the official dynamic machine-code ISA of `wasm64-submilli-linux-musl`**:
+- **The page size is 64 KiB.** `AT_PAGESZ` and `sysconf(_SC_PAGESIZE)` report 65536. `mmap`, `munmap`, `mprotect`, `mremap` and `brk` work in 64 KiB units, and an address or offset that is not a multiple of 64 KiB is rejected where Linux would reject a non-page-aligned one.
+- **Only the kernel changes the address space**, through those calls.
+- **Protection is enforced.** A load or store that the page's protection does not allow ends the process with `SIGSEGV`. This includes page 0, read-only mappings, `PROT_NONE` and guard pages.
 
-1. **Shared LP64 Address Space (`memory64`):**
-   - `wasm64-submilli-linux-musl` and `riscv64-linux-musl` share identical LP64 scalar sizes, pointer widths (`8` bytes), endianness, and struct layouts.
-   - `RV64GC` loads, stores, and atomics operate directly on the process's `memory64` linear memory, subject to the kernel's per-process VMA permission table (`PROT_READ`, `PROT_WRITE`, `PROT_EXEC`) and unified `MemoryBudget`.
-2. **Non-Overlapping Function Pointer Space:**
-   - `< 0x0100_0000`: Static Wasm function indices in `__indirect_function_table`.
-   - `>= 0x0100_0000`: Byte addresses in `memory64` targeting `PROT_EXEC` `RV64GC` code.
-   - Indirect calls from Wasm to addresses `>= 0x0100_0000` (or explicit simulator gates such as V8's `USE_SIMULATOR` with `V8_TARGET_ARCH_RISCV64`) enter the kernel's `RV64GC` engine using Wasm's `__stack_pointer` as `sp` (`x2`).
-   - Conversely, `RV64GC` `jalr` jumps to addresses `< 0x0100_0000` invoke the corresponding Wasm function in `__indirect_function_table`, marshaling `a0..a7` / `fa0..fa7` via runtime `FuncType` inspection.
-3. **Cache Coherency & `W^X` Invalidation:**
-   - Standard Linux `SYS_riscv_flush_icache` (syscall `259`) and `SYS_mprotect` serve as explicit invalidation hooks whenever dynamic code or inline caches are written or patched.
-4. **Execution Model & Security Boundary:**
-   - **Default Execution (`RV64GC` Interpreter):** Executed by a memory-safe `#![forbid(unsafe_code)]` Rust interpreter inside `wasmos-kernel`. No host `PROT_EXEC` pages are allocated, preserving 100% of Wasm's sandbox isolation and eliminating host JIT-spray surfaces.
-   - **Runtime Guidance:** Runtimes with high-speed portable bytecode interpreters (such as V8 / Node.js `--jitless` Ignition + Irregexp) should run in `--jitless` mode by default so the interpreter executes at native Wasmtime speed, using `PROT_EXEC` `RV64GC` for 100% compatibility with dynamic trampolines, closures, and JIT-only workloads.
-   - **Future Acceleration:** Optional host dynamic binary translation (e.g., lifting `PROT_EXEC` `RV64GC` blocks through Cranelift with `memory64` bounds checks) can be layered later behind the exact same ABI without guest changes.
+| Range | Use |
+|---|---|
+| `[0, 64 KiB)` | never mapped |
+| from 64 KiB | the image: main stack, data, then the `brk` heap growing up |
+| from `DYN_BASE` or the end of the image, whichever is higher | mappings placed by the kernel |
+
+- **`PROT_EXEC` is allowed only at or above `DYN_BASE`.** `mmap` or `mprotect` asking for it below `DYN_BASE` fails with `EACCES`. Executable memory holds RV64 code ([section 12](#12-dynamic-code)).
+- `brk` grows until it meets the first mapping, then fails with `ENOMEM`.
+- The kernel also maps kernel blocks and `fork` frame buffers into the address space. A program must not unmap or change those mappings; one that does may be ended with `SIGSEGV`.
+
+---
+
+## 4. Process start
+
+The kernel instantiates the module, sets `__stack_pointer`, and calls `_start()`. `__stack_pointer` then points at the Linux argument block, 16-byte aligned:
+
+```
+sp ->  argc                      8 bytes
+       argv[0] ... argv[argc-1]  8 bytes each
+       0
+       envp[0] ...               8 bytes each
+       0
+       auxv: (type, value) ...   16 bytes each, ending with (AT_NULL, 0)
+```
+
+The auxiliary vector contains at least:
+
+| Entry | Value |
+|---|---|
+| `AT_PAGESZ` (6) | 65536 |
+| `AT_UID` (11), `AT_EUID` (12), `AT_GID` (13), `AT_EGID` (14) | the process credentials |
+| `AT_HWCAP` (16) | `0x112D`, the RV64 extensions IMAFDC. **v2.** |
+| `AT_SECURE` (23) | 0 |
+| `AT_RANDOM` (25) | address of 16 random bytes |
+
+- `_start` takes no parameters and reads `__stack_pointer` itself.
+- `_start` does not return in normal operation. A return while the kernel block's state is *running* ends the thread as `exit(0)` would. A return while it is *unwinding* is part of `fork` ([section 8](#8-fork)).
+- Limits on `execve` arguments are Linux's: 2 MiB in total and 128 KiB for one string. Exceeding them fails with `E2BIG`.
+
+---
+
+## 5. System calls
+
+Each system call is a separate function import in the module `linux`, named `SYS_` followed by the Linux name: `linux.SYS_read`, `linux.SYS_openat`. **v2:** the module name was `wali`. It was renamed because these imports are not compatible with the WALI specification.
+
+### 5.1 Signatures
+
+- The numbers and names are Linux's generic table, the one arm64 and riscv64 use.
+- Every import returns `i64`: zero or positive on success, or a negated Linux `errno` from −4095 to −1.
+- Each parameter is `i32` where the Linux prototype has a 32-bit integer (`int`, `unsigned`, a descriptor, `pid_t`, `uid_t`, `mode_t`) and `i64` otherwise (a pointer, `long`, `size_t`, `off_t`).
+- The syscall table records the parameter list of every syscall that has one. A syscall without an entry takes six `i64`.
+
+```wat
+(import "linux" "SYS_read"   (func (param i32 i64 i64) (result i64)))
+(import "linux" "SYS_openat" (func (param i32 i64 i32 i32) (result i64)))
+(import "linux" "SYS_mmap"   (func (param i64 i64 i32 i32 i32 i64) (result i64)))
+(import "linux" "SYS_futex"  (func (param i64 i32 i32 i64 i64 i32) (result i64)))
+```
+
+The table itself is not repeated here. It lives in the `abi` crate, which generates both the Rust table the kernel links against and the C header `bits/linux_syscalls.h` that libc includes (plan M0-02). Until then it is `musl/1.2.5/syscalls/generate.py` in the toolchain repository.
+
+### 5.2 How imports resolve
+
+| The import is | Result |
+|---|---|
+| in the table, with the table's signature, and implemented | it works |
+| in the table, with the table's signature, not implemented | it returns `-ENOSYS` when called |
+| not in the table, or with a different signature | exec fails with `ENOEXEC` |
+
+### 5.3 Imports that are not Linux syscalls
+
+These have no syscall number and cannot be reached through `syscall(nr, …)` or from RV64 code.
+
+| Import | Parameters | Purpose |
+|---|---|---|
+| `SYS_fork` | none | create a process by copying this one ([8](#8-fork)) |
+| `SYS_spawn` | `i64 i64 i64 i64` | create a process from an executable ([9](#9-spawn)). **v2.** |
+| `SYS_thread_clone` | `i64 i64 i64 i64 i64` | create a thread ([7](#7-threads)) |
+| `SYS_sigdeliver` | `i64` | take the next pending signal ([10](#10-signals)). **v2.** |
+| `SYS_dlopen`, `SYS_dlsym`, `SYS_dlclose`, `SYS_dladdr` | see [13.4](#134-run-time-loading) | run-time loading |
+| `SYS__syscall` | `i64` number, then six `i64` | a syscall whose number is not a compile-time constant |
+
+**v2:** `SYS_vfork` no longer exists. libc implements `vfork` with `SYS_fork`.
+
+### 5.4 Differences from Linux
+
+| Syscall | Difference |
+|---|---|
+| `rt_sigreturn` (139) | takes one `i64`, the signal frame ([10.3](#103-delivery)). **v2.** |
+| `clone` (220), `clone3` (435) | without `CLONE_VM` and with a null stack they create a process, as `SYS_fork` does, and honour the tid flags. Any other use fails with `ENOSYS`; threads are created with `SYS_thread_clone`. |
+| `clone` through `SYS__syscall` | fails with `ENOSYS`. **v2.** A process is created only through an import that `postlink` can see. |
+| `riscv_hwprobe` (258), `riscv_flush_icache` (259) | present, with riscv64's numbers ([12.5](#125-what-rv64-code-sees)). **v2.** |
+
+### 5.5 The restart code
+
+A blocking syscall that a signal interrupts returns one of two values:
+
+- `-EINTR`, or
+- **−512**, the restart code, when the syscall is restartable and the handler that will run has `SA_RESTART`. The kernel decides which at the moment of interruption.
+
+libc wraps every syscall import, `SYS__syscall` included, like this. The restart code never reaches the application.
+
+```c
+again:
+    r = SYS_x(args);
+    if (kernel_block->signal_pending) __submilli_signal_poll();
+    if (r == -512) goto again;
+    return r;
+```
+
+`SYS_exit`, `SYS_exit_group`, `SYS_sigdeliver` and `SYS_rt_sigreturn` are not wrapped.
+
+---
+
+## 6. The kernel block
+
+Each thread has a kernel block: 128 bytes of linear memory, 16-byte aligned, through which the kernel and the thread's code exchange a few words without a call.
+
+- **v2: the kernel allocates it**, before the thread runs its first instruction, and frees it when the thread exits. In version 1 it was a thread-local array in libc.
+- **Its address is the value of the imported global `submilli.__kernel_block`.** Reading that global always yields the block of the thread that is running. A statically linked program has one instance per thread and each instance gets its own global; a dynamically linked program has one global that the kernel updates when it switches threads.
+- `postlink` adds the import to a module that needs it and does not have it.
+
+| Offset | Size | Field | Written by |
+|---:|---:|---|---|
+| 0 | 4 | `state`: 0 running, 1 unwinding, 2 rewinding | the kernel sets 1 and 2; instrumented code sets 0 |
+| 4 | 4 | `signal_pending`: non-zero when a signal is waiting for a handler | the kernel |
+| 8 | 8 | `frame_buf_start` | the kernel |
+| 16 | 8 | `frame_buf_end` | the kernel |
+| 24 | 8 | `frame_buf_top` | instrumented code; the kernel resets it |
+| 32 | 8 | `fork_result` | the kernel |
+| 40 | 4 | `sig_depth`: number of signal handlers running on this thread. **v2.** | libc |
+| 44 | 84 | reserved, zero | |
+
+- The block is ordinary writable memory. The kernel keeps its own copy of everything it relies on and treats what it reads from the block as a hint. A program that corrupts its block can only break itself.
+- The three `frame_buf` fields are zero until the thread's first `fork`.
+
+---
+
+## 7. Threads
+
+Threads of one process never run in parallel. They are preempted against each other at arbitrary points, so every data race a Linux program can have exists here too.
+
+### 7.1 Creating a thread
+
+```
+SYS_thread_clone(flags, sp, ptid, boot, ctid) -> tid, or a negative errno
+```
+
+| Parameter | Meaning |
+|---|---|
+| `flags` | Linux `clone` flags. `CLONE_VM` and `CLONE_THREAD` must be set. The kernel honours `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID`. |
+| `sp` | the new thread's initial `__stack_pointer`, 16-byte aligned, non-zero |
+| `ptid`, `ctid` | as in Linux `clone` |
+| `boot` | a non-zero value passed unchanged to the new thread |
+
+The new thread starts in `__submilli_thread_start(boot)` with `__stack_pointer` equal to `sp`, its own kernel block, and an empty signal-handler depth. The thread's signal mask is inherited.
+
+- `boot` belongs to libc. The kernel does not read what it points to. Today libc places a small structure there holding the start function, its argument, and the thread's TLS block and thread descriptor.
+- `__submilli_thread_start` sets up thread-local storage by calling `__wasm_init_tls` with the block libc allocated, runs the start function, and calls `SYS_exit`. A return from it is treated as `exit(0)`.
+- The thread's C stack is memory that libc obtained with `mmap`, with a guard page below it.
+
+### 7.2 Per-thread state
+
+| State | Static linking | Dynamic linking |
+|---|---|---|
+| `__stack_pointer` | each thread runs its own instance of the module, with its own global | one global, saved and restored by the kernel on every thread switch |
+| `__tls_base` | as above | one global per library, saved and restored the same way |
+| kernel block | each instance imports its own global | one global, updated on every thread switch |
+
+In a dynamically linked process the kernel also allocates and initialises a TLS block for every thread in every loaded library that has thread-local data, including libraries loaded after the thread was created.
+
+### 7.3 Atomics and blocking
+
+- **v2: atomic operations compile to Wasm atomic instructions** on the unshared memory. libc's compare-and-swap primitives use them. They are required as soon as two processes share memory.
+- An atomic access to a misaligned address ends the process with `SIGBUS`.
+- A thread waits and wakes others with `futex`. `memory.atomic.wait` and `notify` are not part of the ABI ([2.1](#21-webassembly-features)).
+
+---
+
+## 8. Fork
+
+A Wasm stack cannot be copied, so `fork` works by making the stack reconstructible. `postlink` instruments every function on a call path that can reach `fork`: the function can save its live values and return (unwind), and can later be re-entered and jump back to where it was (rewind).
+
+### 8.1 The sequence
+
+1. Code calls `SYS_fork`. The kernel allocates the thread's frame buffer if it has none, sets `frame_buf_start`, `frame_buf_end` and `frame_buf_top`, sets `state` to *unwinding*, and returns. The return value is ignored.
+2. Each instrumented function sees *unwinding* after a call returns, pushes a frame holding its locals and its call-site number onto the frame buffer at `frame_buf_top`, and returns to its caller. This continues until the thread's entry function (`_start` or `__submilli_thread_start`) returns to the kernel.
+3. The kernel creates the child: it copies the address space, the function table and the exported mutable globals. Only the calling thread exists in the child.
+4. In both processes the kernel writes `fork_result` (the child's pid in the parent, 0 in the child), sets `state` to *rewinding*, and calls the entry function again with the same arguments.
+5. Each instrumented function sees *rewinding* on entry, pops its frame, restores its locals, and repeats the call it was in. At the call to `SYS_fork` the instrumented code sets `state` to *running* and uses `fork_result` in place of calling the import.
+
+Rules:
+
+- **The frame format is private to `postlink`.** The kernel never reads frames.
+- **If a frame does not fit** between `frame_buf_top` and `frame_buf_end`, the instrumented code executes `unreachable` and the process ends with `SIGILL`. The buffer is at least 512 KiB.
+- **If the child cannot be created**, the parent is rewound with a negative `fork_result`, and `fork` returns that errno.
+- **No signal handler runs during unwind or rewind.** The kernel sets `signal_pending` only while `state` is *running*.
+
+### 8.2 What `postlink` instruments
+
+A function is instrumented when it can reach one of these, directly or through other functions:
+
+- the imports `linux.SYS_fork`, `SYS_clone` and `SYS_clone3`;
+- an imported function that a library exports and that can itself reach `fork`. `postlink` reads the libraries named at link time to find these.
+- an imported function with one of these names: `fork`, `_Fork`, `vfork`, `wordexp`, and the start-up chain `__libc_start_main`, `__main_argc_argv`, `__main_void` and `main`. **v2:** `system` and `popen` are no longer on the list, because they use `SYS_spawn`.
+- an indirect call whose signature matches a function that reaches `fork` and whose address is taken;
+- with `--dyncall-may-fork`, every gate ([12.1](#121-the-gate)).
+
+`postlink` sets `FORK_INSTRUMENTED` when it instrumented anything.
+
+### 8.3 When fork is refused
+
+`SYS_fork` returns `-ENOSYS`, with `state` left *running*, when the stack cannot be unwound:
+
+| Situation | How the kernel knows |
+|---|---|
+| no loaded module has `FORK_INSTRUMENTED` | the target headers |
+| a signal handler is running | `sig_depth` is not zero. The frames below a handler were interrupted at a poll, which is not a `fork` call site. **v2.** |
+| RV64 frames are on the stack and some loaded module lacks `DYNCALL_MAY_FORK` | the kernel tracks RV64 activations. **v2.** |
+
+`vfork` is `fork`. A program that only needs to start another program should use `posix_spawn`, which has none of these limits.
+
+---
+
+## 9. Spawn
+
+**v2.** `SYS_spawn` creates a process directly from an executable, with no unwind and no copy of the parent. `posix_spawn`, `posix_spawnp`, `system` and `popen` use it.
+
+```
+SYS_spawn(path, argv, envp, args) -> pid of the child, or a negative errno
+```
+
+`path`, `argv` and `envp` are as for `execve`. `args` points to:
+
+```c
+struct submilli_spawn_args {        /* 56 bytes */
+    uint64_t size;         /*  0: bytes of this structure the caller filled in */
+    uint64_t flags;        /*  8: POSIX_SPAWN_* bits, with musl's values */
+    uint64_t actions;      /* 16: address of an array of submilli_spawn_action */
+    uint64_t actions_len;  /* 24: number of entries in that array */
+    uint64_t sigmask;      /* 32: used with POSIX_SPAWN_SETSIGMASK */
+    uint64_t sigdefault;   /* 40: used with POSIX_SPAWN_SETSIGDEF */
+    int32_t  pgroup;       /* 48: used with POSIX_SPAWN_SETPGROUP */
+    uint32_t reserved;     /* 52: zero */
+};
+
+struct submilli_spawn_action {      /* 32 bytes */
+    uint32_t op;           /*  0: see below */
+    int32_t  fd;           /*  4 */
+    int32_t  newfd;        /*  8 */
+    int32_t  oflag;        /* 12 */
+    uint32_t mode;         /* 16 */
+    uint32_t reserved;     /* 20: zero */
+    uint64_t path;         /* 24: address of a string, or 0 */
+};
+```
+
+| `op` | Action | Fields used |
+|---:|---|---|
+| 1 | `close(fd)` | `fd` |
+| 2 | `dup2(fd, newfd)` | `fd`, `newfd` |
+| 3 | `open(path, oflag, mode)`, with the result moved to `fd` | `fd`, `path`, `oflag`, `mode` |
+| 4 | `chdir(path)` | `path` |
+| 5 | `fchdir(fd)` | `fd` |
+
+| Flag | Value | Effect |
+|---|---:|---|
+| `POSIX_SPAWN_RESETIDS` | 1 | effective ids are reset to the real ids |
+| `POSIX_SPAWN_SETPGROUP` | 2 | the child joins process group `pgroup`, or its own when 0 |
+| `POSIX_SPAWN_SETSIGDEF` | 4 | the signals in `sigdefault` get their default action |
+| `POSIX_SPAWN_SETSIGMASK` | 8 | the child's signal mask is `sigmask` |
+| `POSIX_SPAWN_USEVFORK` | 64 | accepted and ignored |
+| `POSIX_SPAWN_SETSID` | 128 | the child starts a new session |
+
+Any other flag fails with `EINVAL`. Signal sets are 64 bits, one bit per signal, bit *n* − 1 for signal *n*.
+
+Behaviour:
+
+- **The child inherits** what `fork` followed by `execve` would give it: the descriptor table, the working directory, umask, credentials, session and process group, the signal mask, and ignored signals. Handled signals return to their default action.
+- **Actions run in order**, in the child's context, before the image is loaded. Close-on-exec descriptors are closed after the actions have run.
+- **Errors are synchronous.** If the executable cannot be loaded or an action fails, no process is created and `SYS_spawn` returns the errno.
+- **The parent is not suspended.**
+- **`size` makes the structure extensible**, as in `clone3`. A kernel that knows a larger structure treats the missing fields as zero. A kernel that knows a smaller one fails with `E2BIG` unless the extra bytes are zero.
+- **The `PATH` search is libc's.** `posix_spawnp` calls `SYS_spawn` once per candidate and continues on `ENOENT`, `ENOTDIR` and `EACCES`, as `execvp` does.
+- **A null `args`** means no actions and no flags.
+
+---
+
+## 10. Signals
+
+**v2.** The kernel never calls a signal handler. It tells the thread that a signal is waiting, and libc runs the handler as ordinary code.
+
+### 10.1 What the kernel does itself
+
+- **Default actions**: terminate, stop, continue and ignore are carried out by the kernel, at any syscall and at any preemption. `SIGKILL`, `SIGSTOP` and an unhandled `SIGINT` therefore take effect inside any loop.
+- **Faults**: a signal caused by a trap ([`arch.md` §3.5](arch.md#35-the-fault-boundary)) always takes its default action. The Wasm stack is gone after a trap, so a handler for it cannot run.
+
+### 10.2 The pending flag
+
+`signal_pending` in the kernel block is non-zero when the thread has an unblocked signal whose action is a handler.
+
+- Only the kernel writes it. It does so when a syscall returns and when the thread's time slice ends.
+- It is set only while `state` is *running* ([8.1](#81-the-sequence)).
+
+Code checks the flag in two places and, when it is set, calls `__submilli_signal_poll()`:
+
+| Place | Inserted by | Purpose |
+|---|---|---|
+| after every syscall import returns ([5.5](#55-the-restart-code)) | libc | a signal raised by the syscall itself, or one that interrupted it, is handled before the wrapper returns |
+| at every loop header | `postlink` | a handler can interrupt a loop that makes no syscalls |
+
+The loop poll is these instructions, at the start of each loop body:
+
+```wat
+global.get $__kernel_block     ;; the import submilli.__kernel_block
+i32.load offset=4              ;; signal_pending
+if
+  call $__submilli_signal_poll
+end
+```
+
+- A module linked with polls has the `SIGNAL_POLLS` flag. A module linked without them receives handled signals only at syscalls.
+- In a library, `__submilli_signal_poll` is the import `env.__submilli_signal_poll`.
+- RV64 code has no polls. The kernel calls `__submilli_signal_poll` on its behalf when an `ecall` returns and when a time slice ends, if the flag is set.
+
+### 10.3 Delivery
+
+`__submilli_signal_poll` takes no parameters and returns nothing. It may run handlers, and it may not return at all if a handler leaves through `siglongjmp`. It does this:
+
+```c
+for (;;) {
+    frame = SYS_sigdeliver(current __stack_pointer);
+    if (frame == 0) return;
+    saved = __stack_pointer;
+    __stack_pointer = frame;
+    kernel_block->sig_depth++;
+    if (frame->flags & SA_SIGINFO)
+        ((void (*)(int, siginfo_t *, void *))frame->handler)(frame->signo, &frame->info, &frame->uc);
+    else
+        ((void (*)(int))frame->handler)(frame->signo);
+    kernel_block->sig_depth--;
+    __stack_pointer = saved;
+    SYS_rt_sigreturn(frame);
+}
+```
+
+**`SYS_sigdeliver(sp)`** takes the stack pointer of its caller.
+
+- It returns 0 when no handled signal is deliverable, and clears `signal_pending`.
+- Otherwise the kernel removes one signal from the pending set and builds a **signal frame**, as Linux does:
+  1. It chooses the stack. If the handler has `SA_ONSTACK`, the thread has an alternate stack, and `sp` is not already inside it, the frame goes at the top of the alternate stack. Otherwise it goes directly below `sp`.
+  2. It writes the frame at a 16-byte aligned address and returns that address.
+  3. It adds the handler's `sa_mask` to the thread's signal mask, and the signal itself unless `SA_NODEFER` is set. The mask saved in the frame is the one from before this step.
+  4. It applies `SA_RESETHAND`.
+- If the frame cannot be written because the stack is not mapped or not writable, the process ends with `SIGSEGV`.
+
+**`SYS_rt_sigreturn(frame)`** sets the thread's signal mask from `frame->uc.uc_sigmask` and returns 0. A handler may edit that field to change the mask it returns to. An unreadable frame ends the process with `SIGSEGV`.
+
+Rules:
+
+- **Handlers nest.** A handler's own loops and syscalls poll too.
+- **A handler that leaves through `siglongjmp` or `longjmp`** never reaches `rt_sigreturn`. The jump restores `sig_depth` ([section 11](#11-non-local-jumps-and-exceptions)), and `siglongjmp` restores the signal mask with `rt_sigprocmask`, as on Linux.
+- **The handler type must match `SA_SIGINFO`.** Calling a one-argument function with three arguments is a mistyped indirect call and ends the process with `SIGSEGV`.
+- **A handler may be RV64 code.** The call goes through the gate like any other.
+- **`sigsuspend`, `rt_sigtimedwait`, `ppoll`, `pselect6` and `epoll_pwait`** swap the mask inside the kernel. The mask saved in the frame is the caller's original mask.
+- **`fork` inside a handler** is refused ([8.3](#83-when-fork-is-refused)).
+
+### 10.4 The alternate stack
+
+`sigaltstack` works as on Linux. The kernel decides whether the thread is on its alternate stack by comparing a stack pointer with the registered range: the `sp` passed to `SYS_sigdeliver` during delivery, and the thread's `__stack_pointer` global inside `sigaltstack` itself. No counter is involved, so a `siglongjmp` off the alternate stack leaves nothing stale.
+
+### 10.5 Structures and constants
+
+```c
+struct __submilli_sigframe {        /* 400 bytes, 16-byte aligned */
+    uint64_t   handler;    /*   0: a function pointer */
+    uint32_t   flags;      /*   8: the handler's sa_flags */
+    int32_t    signo;      /*  12 */
+    uint64_t   reserved[2];/*  16: zero */
+    siginfo_t  info;       /*  32: 128 bytes, Linux layout */
+    ucontext_t uc;         /* 160: 232 bytes */
+};                         /* 392, padded to 400 */
+
+typedef struct {                    /* 64 bytes */
+    unsigned long sp;              /*  0: the sp passed to SYS_sigdeliver */
+    unsigned long pc;              /*  8: always 0 */
+    unsigned long fault_address;   /* 16: always 0 */
+    unsigned long __reserved[5];
+} mcontext_t;
+
+typedef struct __ucontext {         /* 232 bytes */
+    unsigned long      uc_flags;    /*   0: 0 */
+    struct __ucontext *uc_link;     /*   8: null */
+    stack_t            uc_stack;    /*  16: the alternate stack, 24 bytes */
+    sigset_t           uc_sigmask;  /*  40: 128 bytes; the kernel uses the first 8 */
+    mcontext_t         uc_mcontext; /* 168 */
+} ucontext_t;
+```
+
+| Constant | Value |
+|---|---:|
+| `MINSIGSTKSZ` | 2048 |
+| `SIGSTKSZ` | 8192 |
+| `SIG_DFL`, `SIG_IGN`, `SIG_ERR` | 0, 1, −1 |
+| restart code | −512 |
+
+`struct sigaction` as passed to `rt_sigaction` is Linux's generic one: handler, flags, restorer, 8-byte mask. The restorer is ignored.
+
+---
+
+## 11. Non-local jumps and exceptions
+
+- `setjmp`, `longjmp` and C++ exceptions compile to Wasm exception handling. Code is built with `-fwasm-exceptions`, `-mllvm -wasm-enable-sjlj` and the `exnref` instruction form.
+- Two exception tags exist, each with one `i64` parameter: `__c_longjmp` and `__cpp_exception`. In a dynamically linked process every module imports them from `env`, and the kernel provides one tag per name per process.
+- An exception that nothing catches ends the process with `SIGABRT`.
+- A `longjmp` across RV64 frames works: the interpreter's frames are discarded as the exception passes.
+
+`jmp_buf` is four 8-byte words:
+
+| Word | Content |
+|---:|---|
+| 0 | identity of the function invocation that called `setjmp` |
+| 1 | the label to resume at |
+| 2 | `sig_depth` at the time of `setjmp`. **v2.** |
+| 3 | reserved |
+
+- `setjmp` stores the current `sig_depth`; `longjmp` writes it back to the kernel block before it throws. This is what keeps `sig_depth` right when a handler is left by a jump.
+- `sigjmp_buf` is musl's: a `jmp_buf`, a flag word, and a 128-byte signal mask.
+
+---
+
+## 12. Dynamic code
+
+**v2.** Memory mapped with `PROT_EXEC` holds **RV64GC** machine code: riscv64, little-endian, the LP64D calling convention. The kernel executes it with an interpreter against the process's linear memory. The supported instruction set is RV64IMAFDC with Zicsr restricted to the floating-point registers, and Zifencei. Any other instruction is `SIGILL`.
+
+### 12.1 The gate
+
+`postlink` replaces every `call_indirect` and `return_call_indirect` on the function table with a call to a **gate**, one gate per distinct signature. The gate has the signature's parameters followed by the `i64` target:
+
+```wat
+(func $gate_i_jji (param i64 i64 i32) (param $target i64) (result i32)
+  local.get $target
+  i64.const 0x1000000            ;; DYN_BASE
+  i64.lt_u
+  if (result i32)
+    local.get 0  local.get 1  local.get 2
+    local.get $target
+    call_indirect (type $i_jji)
+  else
+    local.get 0  local.get 1  local.get 2
+    local.get $target
+    return_call $dyncall_i_jji   ;; the import submilli.dyncall_i_jji
+  end)
+```
+
+- A site that was `return_call_indirect` becomes `return_call $gate`.
+- The import has the gate's own type: the parameters, then the target, then the result.
+- **Import names.** `dyncall_`, the result letter, `_`, then one letter per parameter. The letters are `i` (`i32`), `j` (`i64`), `f` (`f32`), `d` (`f64`), and `v` for no result or no parameters. `void f(void)` is `dyncall_v_v`; `int f(long, long, int)` is `dyncall_i_jji`.
+- **A signature with any other type, or more than one result**, has no bridge. Its gate executes `unreachable` for a target at or above `DYN_BASE`, and the process ends with `SIGILL`.
+- libc and every library are gated like everything else, so a callback passed to `qsort`, `pthread_create` or `sigaction` may be RV64 code.
+
+### 12.2 The bridge convention
+
+The bridge is defined on Wasm signatures, in both directions.
+
+| Item | Rule |
+|---|---|
+| integer and pointer parameters | `a0` to `a7`, in order. A 32-bit value is sign-extended. |
+| floating-point parameters | `fa0` to `fa7`, in order. An `f32` is NaN-boxed. |
+| further parameters of either kind | on the stack, in 8-byte slots, in order, lowest address first |
+| result | `a0` for an integer, `fa0` for a floating-point value |
+| `sp` | the thread's `__stack_pointer`. RV64 code and Wasm code share one C stack, 16-byte aligned at every crossing. |
+| `ra` on entry | 1, the **return sentinel** |
+| other registers on entry | zero. The floating-point control register is zero: round to nearest, no flags. |
+
+For scalar prototypes this is the RISC-V LP64D convention, so an unmodified riscv64 code generator works. Aggregates passed by value and variadic arguments follow the Wasm C ABI instead: by pointer, and through an argument buffer. A code generator ported to this target has to produce that.
+
+### 12.3 Jumps below `DYN_BASE`
+
+RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `jalr`, `c.jr` or `c.jalr`.
+
+- **The low bit of such a target is kept.** RISC-V clears the low bit of every `jalr` target. Here that happens only when the target is at or above `DYN_BASE`. Below it, the value is a function-table index or the sentinel and is used as computed, so odd indices are callable.
+
+| Target | Effect |
+|---|---|
+| 1 | return to the Wasm caller, with the result in `a0` or `fa0` |
+| a table index holding a function | call that function, with arguments taken from the registers according to its signature. Execution then continues at the address in `ra`, with the result in `a0` or `fa0`, exactly as if the callee had executed `ret`. |
+| 0, an empty slot, or beyond the table | `SIGSEGV` |
+| a function whose signature has no bridge | `SIGILL` |
+
+- Across a call out, the callee-saved registers and `sp` are preserved. The other registers are undefined afterwards.
+- Fetching an instruction from memory that is not executable is `SIGSEGV`.
+
+### 12.4 System calls from RV64 code
+
+`ecall` takes the syscall number from `a7` and arguments from `a0` to `a5`, and returns in `a0`. The numbers are the same table as [section 5](#5-system-calls).
+
+- The imports of [5.3](#53-imports-that-are-not-linux-syscalls) have no number and cannot be called.
+- The restart code is handled inside the kernel; RV64 code never sees it.
+- `clone` without `CLONE_VM` forks, subject to [8.3](#83-when-fork-is-refused).
+
+### 12.5 What RV64 code sees
+
+| Interface | Value |
+|---|---|
+| `riscv_flush_icache` (259) | must be called after writing code, as on Linux. Flags other than 0 and `SYS_RISCV_FLUSH_ICACHE_LOCAL` fail with `EINVAL`. |
+| `riscv_hwprobe` (258) | reports IMA, F, D and C, and nothing optional |
+| `AT_HWCAP` | `0x112D` |
+| `uname -m` | `wasm64` |
+
+### 12.6 Fork and dynamic code
+
+A module linked with `--dyncall-may-fork` has every gate treated as a `fork` call site, and the `DYNCALL_MAY_FORK` flag. `postlink` sets `FORK_FROM_TABLE` on any module in which a function that can reach `fork` is in the function table, which is the condition under which RV64 code could reach `fork` at all. The kernel's rule is in [8.3](#83-when-fork-is-refused).
+
+---
+
+## 13. Dynamic linking
+
+A dynamically linked process is a position-independent main program plus shared libraries, each a separate module. All of them share one memory, one function table, one `__stack_pointer`, one kernel-block global and one set of exception tags. **The kernel is the dynamic linker.**
+
+### 13.1 Module requirements
+
+A position-independent module carries the standard `dylink.0` custom section: the size and alignment of its data and of its table segment, the libraries it needs, its run paths, and flags for weak imports and TLS exports. It imports:
+
+| Import | Meaning |
+|---|---|
+| `submilli.memory`, `env.__indirect_function_table` | the shared memory and table |
+| `env.__memory_base`, `env.__table_base` | immutable `i64` globals: where the kernel placed this module's data and its table segment |
+| `env.__stack_pointer`, `submilli.__kernel_block` | the shared mutable globals |
+| `env.<function>` | a function another module defines |
+| `GOT.mem.<symbol>` | a mutable `i64` global holding the address of a data symbol |
+| `GOT.func.<symbol>` | a mutable `i64` global holding the table index of a function |
+| `env.__c_longjmp`, `env.__cpp_exception` | the shared tags |
+
+It may export the linker-generated functions `__wasm_apply_data_relocs`, `__wasm_call_ctors`, `__wasm_init_tls` and `__wasm_apply_global_tls_relocs`, and the globals `__tls_base`, `__tls_size` and `__tls_align`.
+
+### 13.2 Loading
+
+At `execve` the kernel loads the main program and, breadth first, every library it needs.
+
+- **Search order** for a name without a slash: the run paths of the module that needs it (with `$ORIGIN` expanded), then `LD_LIBRARY_PATH`, then `/lib`, `/usr/lib`, `/usr/local/lib`.
+- **Placement.** Each module gets a data range in the address space and a range of table slots. The table never grows to `DYN_BASE` entries; a load that would need more fails.
+- **Symbol resolution.** A symbol resolves to the first definition in this order: the main program, then the libraries in load order. A weak import that nothing defines resolves to 0.
+- **Relocation.** The kernel fills the `GOT` globals and calls each module's `__wasm_apply_data_relocs`.
+- **Thread-local storage.** The kernel allocates a TLS block per thread for each library that has thread-local data and calls that library's `__wasm_init_tls` ([7.2](#72-per-thread-state)).
+- **Constructors are run by libc, not by the kernel.** During start-up libc calls `SYS_dlopen` with a null path. The kernel returns the constructors of every loaded module that have not run yet, dependencies first, and libc calls them.
+
+### 13.3 What version 2 changes for libraries
+
+- Libraries are gated ([12.1](#121-the-gate)) and polled ([10.2](#102-the-pending-flag)) like any module. They import `env.__submilli_signal_poll` from libc.
+- Libraries reach the kernel block through `submilli.__kernel_block`, as before; statically linked programs now do the same.
+- `fork` across libraries follows [8.2](#82-what-postlink-instruments) and [8.3](#83-when-fork-is-refused).
+
+### 13.4 Run-time loading
+
+| Import | Parameters | Result |
+|---|---|---|
+| `SYS_dlopen` | `i64` path, `i32` flags, `i64` constructor buffer, `i64` its capacity in entries, `i64` error buffer, `i64` its size | a handle greater than 0; otherwise 0 or a negative value |
+| `SYS_dlsym` | `i64` handle, `i64` name, `i64` address of the result, `i64` error buffer, `i64` its size | 0, or a negative value |
+| `SYS_dlclose` | `i64` handle | 0, or a negative value for an invalid handle |
+| `SYS_dladdr` | `i64` address, `i64` address of a `Dl_info` | greater than 0 when the address belongs to a loaded module |
+
+- **Flags** are musl's: `RTLD_LAZY` 1, `RTLD_NOW` 2, `RTLD_NOLOAD` 4, `RTLD_GLOBAL` 256, `RTLD_NODELETE` 4096.
+- **Handles.** 1 is the main program. `SYS_dlsym` also accepts `RTLD_DEFAULT` (0) and `RTLD_NEXT` (−1).
+- **`SYS_dlclose` never unloads.** It checks the handle and returns. Constructors run once and destructors run at exit.
+- **The constructor buffer** is an array of 8-byte words. The kernel writes the number of constructors to word 0 and their function pointers to the following words, in the order libc must call them.
+- **The error buffer** receives a NUL-terminated message when the call fails.
+- **`SYS_dlsym`** writes the symbol's value to the result address: a data address, or a function pointer.
+
+---
+
+## 14. Versioning
+
+| Change | What is raised |
+|---|---|
+| a built binary would misbehave on a new kernel, or the reverse | the major version. The kernel supports one major version at a time. |
+| something is added that an older kernel cannot run | the minor version. A kernel rejects a minor version higher than its own. |
+| a new syscall | nothing. Imports resolve by name ([5.2](#52-how-imports-resolve)). |
+| a new field at the end of `submilli_spawn_args` | nothing. The structure carries its size. |
+
+- Packages, the package index and images carry the ABI major version, and a package of one major version cannot be installed into an image of another.
+- Toolchain and packages are consumed by digest.
+
+---
+
+## Appendix A: Changes from version 1
+
+| Area | Version 1 | Version 2 | Plan issue |
+|---|---|---|---|
+| Syscall import module | `wali` | `linux` | M0-02 |
+| Target header | major 1; 8-bit flags at offset 9; one flag | major 2; 32-bit flags at offset 12; four flags | M0-02, M0-03 |
+| Default features | never applied by the compiler driver | atomics, tail calls, SIMD, extended constants, exceptions on by default | M0-05 |
+| Red zone | 128 bytes below the stack pointer used by leaf functions | none | M0-05 |
+| Main stack | after the data | first in the image, above page 0 | M0-05 |
+| Atomics | compiled away; libc compare-and-swap was a load and a store | Wasm atomic instructions | M0-05, M0-06 |
+| Kernel block | a thread-local array in libc; found through an exported offset | allocated by the kernel; found through `submilli.__kernel_block` in every link mode | M0-02, M0-07, M0-13 |
+| Kernel block fields | `sig_depth` absent | `sig_depth` at offset 40 | M0-02, M0-09 |
+| Fork frame buffer | 512 KiB per thread at creation | allocated at the thread's first `fork` | M3-07 |
+| Signals | the kernel called `__submilli_signal_deliver` from host code | `signal_pending`, `SYS_sigdeliver`, a kernel-built frame, `rt_sigreturn(frame)`, loop polls, the restart code | M0-09, M0-10, M0-11 |
+| `ucontext_t`, `mcontext_t` | arm64's | compact ([10.5](#105-structures-and-constants)) | M0-09 |
+| `jmp_buf` | words 2 and 3 unused | word 2 holds `sig_depth` | M0-09 |
+| Indirect calls | plain `call_indirect` | gated; `submilli.dyncall_<sig>` | M0-12 |
+| Process creation | everything is `fork`; `SYS_vfork` existed | `SYS_spawn`; `SYS_vfork` removed; `clone` through `SYS__syscall` fails | M0-02, M0-14 |
+| Dynamic code | not implemented | RV64GC; syscalls 258 and 259; `AT_HWCAP` | M0-13, M4 |
+| `submilli.yield` | imported | removed | M0-02 |
+| Guest `memory.grow` | possible | rejected at link time; fails at run time | M0-07, M0-13 |
+| Page size in checks | 4 KiB alignment on a 64 KiB page | 64 KiB throughout | M3-01 |
+| `PROT_EXEC` | not restricted | only at or above `DYN_BASE` | M4-06 |
+
+## Appendix B: Open points
+
+| # | Point | Decided by |
+|---|---|---|
+| 1 | Cost of the loop poll and of the imported kernel-block global on real programs. If it is too high, the alternatives are a poll emitted by the compiler, or a kernel block at a fixed address, which would rule out parallel threads for good. | measurement in M0-10 |
+| 2 | Cost of the gate per indirect call. | measurement in M0-12 |
+| 3 | The frame buffer is a fixed size, and a `fork` from a very deep stack ends the process. A buffer that grows would need the instrumented code to ask the kernel for more. | experience with real programs |
+| 4 | `POSIX_SPAWN_SETSCHEDPARAM` and `SETSCHEDULER` are rejected. | first program that needs them |
+| 5 | Whether the size of the main stack should follow `RLIMIT_STACK` instead of being fixed at link time. | M3 |
