@@ -446,6 +446,13 @@ struct ThreadEntry {
     dlopen_result: Option<i64>,
 }
 
+#[derive(Clone)]
+struct SharedMmap {
+    len: u64,
+    path: String,
+    offset: u64,
+}
+
 struct ProcessEntry {
     pid: i32,
     ppid: i32,
@@ -462,6 +469,7 @@ struct ProcessEntry {
     brk_pos: u64,
     free_vmas: BTreeMap<u64, u64>,
     mmap_tails: BTreeMap<u64, (u64, u64)>,
+    shared_mmaps: BTreeMap<u64, SharedMmap>,
     fds: BTreeMap<i32, FdEntry>,
     cwd: String,
     umask: u32,
@@ -1547,6 +1555,7 @@ impl WasmOs {
                 brk_pos: spawned.brk_start,
                 free_vmas: BTreeMap::new(),
                 mmap_tails: BTreeMap::new(),
+                shared_mmaps: BTreeMap::new(),
                 fds: root_fds,
                 cwd: norm_cwd,
                 umask: 0o022,
@@ -2194,6 +2203,7 @@ async fn exec_replace_process(
     p.brk_pos = spawned.brk_start;
     p.free_vmas.clear();
     p.mmap_tails.clear();
+    p.shared_mmaps.clear();
     p.sig_actions.reset_on_exec();
     p.threads = vec![pid];
     p.group_exit_status = None;
@@ -2741,6 +2751,7 @@ async fn clone_forked_process(
         parent_brk,
         parent_free_vmas,
         parent_mmap_tails,
+        parent_shared_mmaps,
         parent_fds,
         parent_pgid,
         parent_sid,
@@ -2778,6 +2789,7 @@ async fn clone_forked_process(
             p.brk_pos,
             p.free_vmas.clone(),
             p.mmap_tails.clone(),
+            p.shared_mmaps.clone(),
             p.fds.clone(),
             p.pgid,
             p.sid,
@@ -2927,6 +2939,7 @@ async fn clone_forked_process(
                     brk_pos: parent_brk,
                     free_vmas: parent_free_vmas,
                     mmap_tails: parent_mmap_tails,
+                    shared_mmaps: parent_shared_mmaps,
                     fds: parent_fds,
                     cwd: parent_cwd,
                     umask: parent_umask,
@@ -3037,6 +3050,7 @@ async fn clone_forked_process(
                 brk_pos: parent_brk,
                 free_vmas: parent_free_vmas,
                 mmap_tails: parent_mmap_tails,
+                shared_mmaps: parent_shared_mmaps,
                 fds: parent_fds,
                 cwd: parent_cwd,
                 umask: parent_umask,
@@ -6089,7 +6103,7 @@ fn dispatch_by_nr(
             arg_i32(args, 2),
             arg_i32(args, 3),
         ),
-        // brk / munmap / execve / mmap / mprotect / madvise
+        // brk / munmap / execve / mmap / mprotect / msync / madvise
         214 => Ok(sys_brk(caller, arg_u64(args, 0))),
         215 => Ok(sys_munmap(caller, arg_u64(args, 0), arg_u64(args, 1))),
         221 => sys_execve(caller, arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2)),
@@ -6097,10 +6111,12 @@ fn dispatch_by_nr(
             caller,
             arg_u64(args, 0),
             arg_u64(args, 1),
+            arg_i32(args, 2),
             arg_i32(args, 3),
             arg_i32(args, 4),
             arg_u64(args, 5),
         )),
+        227 => Ok(sys_msync(caller, arg_u64(args, 0), arg_u64(args, 1))),
         226 | 233 => Ok(Ok(0)),
         // wait4(pid, status_ptr, options, rusage)
         260 => sys_wait4(
@@ -10012,6 +10028,59 @@ fn zero_dirty_range<C: AsContextMut>(
     Ok(())
 }
 
+fn flush_shared_mmaps_range(
+    caller: &mut Caller<'_, StoreState>,
+    mem: Memory,
+    range_start: u64,
+    range_len: u64,
+    remove_unmapped: bool,
+) -> Result<(), Errno> {
+    if range_len == 0 {
+        return Ok(());
+    }
+    let range_end = range_start.saturating_add(range_len);
+    let overlapping: Vec<(u64, SharedMmap)> = {
+        let Ok(p) = caller.data().active_proc() else {
+            return Ok(());
+        };
+        p.shared_mmaps
+            .iter()
+            .filter_map(|(&m_start, m)| {
+                let m_end = m_start.saturating_add(m.len);
+                if m_start < range_end && m_end > range_start {
+                    Some((m_start, m.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let mem_bytes = mem.size(&*caller).saturating_mul(WASM_PAGE_SIZE);
+    for (m_start, m) in overlapping {
+        let m_end = m_start.saturating_add(m.len);
+        let ov_start = m_start.max(range_start);
+        let ov_end = m_end.min(range_end).min(mem_bytes);
+        if ov_end > ov_start {
+            let ov_len = ov_end.saturating_sub(ov_start);
+            let bytes = guest_read(caller, mem, ov_start, ov_len)?;
+            let file_off = m.offset.saturating_add(ov_start.saturating_sub(m_start));
+            let _ = caller.data_mut().vfs.write_at(&m.path, file_off, &bytes, false);
+        }
+        if remove_unmapped && range_start <= m_start && range_end >= m_end {
+            if let Ok(p) = caller.data_mut().active_proc_mut() {
+                p.shared_mmaps.remove(&m_start);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sys_msync(caller: &mut Caller<'_, StoreState>, addr: u64, len: u64) -> Result<i64, Errno> {
+    let mem = caller.data().active_proc()?.memory;
+    flush_shared_mmaps_range(caller, mem, addr, len, false)?;
+    Ok(0)
+}
+
 fn sys_munmap(caller: &mut Caller<'_, StoreState>, addr: u64, len: u64) -> Result<i64, Errno> {
     const SUBPAGE_MASK: u64 = 4095;
     if len == 0 || (addr & SUBPAGE_MASK) != 0 {
@@ -10022,6 +10091,7 @@ fn sys_munmap(caller: &mut Caller<'_, StoreState>, addr: u64, len: u64) -> Resul
         let p = caller.data().active_proc()?;
         (p.memory, p.brk_pos)
     };
+    flush_shared_mmaps_range(caller, mem, addr, aligned_4k_len, true)?;
     let aligned_brk = brk_pos
         .saturating_add(WASM_PAGE_SIZE.saturating_sub(1))
         & !(WASM_PAGE_SIZE.saturating_sub(1));
@@ -10061,10 +10131,13 @@ fn sys_mmap(
     caller: &mut Caller<'_, StoreState>,
     addr: u64,
     len: u64,
+    prot: i32,
     flags: i32,
     fd: i32,
     offset: u64,
 ) -> Result<i64, Errno> {
+    const PROT_WRITE: i32 = 0x2;
+    const MAP_SHARED: i32 = 0x01;
     const SUBPAGE_MASK: u64 = 4095;
     if len == 0 {
         return Err(Errno::Einval);
@@ -10123,7 +10196,7 @@ fn sys_mmap(
     };
 
     if (flags & MAP_ANONYMOUS) == 0 {
-        // File-backed private mapping (`MAP_PRIVATE`): populate mapped pages from VFS!
+        // File-backed mapping (`MAP_PRIVATE` or `MAP_SHARED`): populate mapped pages from VFS.
         let path = {
             let s = caller.data();
             let ofd_id = s.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
@@ -10137,6 +10210,18 @@ fn sys_mmap(
         let view = caller.data().build_proc_view();
         let bytes = caller.data().vfs.read_at(&path, offset, max_len, &view)?;
         guest_write(caller, mem, base_addr, &bytes)?;
+        if (flags & MAP_SHARED) != 0 && (prot & PROT_WRITE) != 0 {
+            if let Ok(p) = caller.data_mut().active_proc_mut() {
+                p.shared_mmaps.insert(
+                    base_addr,
+                    SharedMmap {
+                        len,
+                        path,
+                        offset,
+                    },
+                );
+            }
+        }
     }
 
     Ok(i64::try_from(base_addr).unwrap_or(0))
