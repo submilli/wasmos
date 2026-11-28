@@ -457,12 +457,14 @@ Repo: K, P · Depends: M0-16 · Model: Opus 5.5
 ### M0-18 · Wasmtime as a fork, and the bounded host stack `M`
 Repo: K · Depends: none · Model: Fable 5.2
 - **Do:** Replace the patch against one crate's tarball with a branch of the Wasmtime repository. Make nested Wasm entry on a fiber inherit the stack limit, and add a nesting depth cap (arch §3.6). Add the E9 recursion test. Name the on-disk compilation cache after the fork revision, so compiled code never outlives a fork change (arch §15).
-- **Done when:** unbounded Wasm → host → Wasm recursion ends in `SIGSEGV` for the process; CI builds from the fork; changing the fork revision invalidates the cache.
+- **Also:** the toolchain's engine-safepoint test (`postlink/0.1.0/tests/safepoint`, from M0-22) rebuilds the patched engine itself: `tests/run-safepoint.sh` downloads the wasmos patch files at the commit postlink pins for `wasmos-abi` and applies them to Wasmtime from crates.io. Point that test at the fork instead, as a git dependency on a fork tag or commit in its `Cargo.toml`, and delete the script. The engine the toolchain tests on is then named directly, not chosen by the ABI pin.
+- **Done when:** unbounded Wasm → host → Wasm recursion ends in `SIGSEGV` for the process; CI builds from the fork; changing the fork revision invalidates the cache; the toolchain's safepoint test builds from the fork, and `run-safepoint.sh` is gone.
 
 ### M0-19 · Switch to v2 `S`
 Repo: K, T, P · Depends: M0-03 to M0-09, M0-11 to M0-15, M0-22 · Model: Opus 5.5
 - **Do:** Rebuild every package on v2. Republish base images. Update fixtures. The kernel now rejects v1.
-- **Done when:** no v1 artifact is referenced anywhere.
+- **Also: pin the ABI by tag.** The toolchain names `wasmos-abi` by commit hash: `rev` in `postlink/0.1.0/src/crates/postlink/Cargo.toml`, and `abi_rev` in `musl/1.2.5/tool.toml`, which still points at a commit from before v2. A hash says nothing about the ABI version, and a pin written before its commit is pushed breaks when a rebase changes the hash (it happened with M0-22). Once v2 is frozen, tag that wasmos commit `abi-v2.0.0` and pin both with `tag = "abi-v2.0.0"`. From then on an ABI change is a new tag, created after the push, and a deliberate bump in the toolchain.
+- **Done when:** no v1 artifact is referenced anywhere; the toolchain pins `wasmos-abi` by the `abi-v2.0.0` tag in both places.
 
 ### M0-21 · DWARF after rewriting `M`
 Repo: T · Depends: none · Model: Opus 5.5
