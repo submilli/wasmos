@@ -13104,6 +13104,14 @@ mod tests {
             op_i32(&mut f_dofork, 0);
             op_mem(&mut f_dofork, 0x36, 2, kernel_block::STATE_OFFSET);
             f_dofork.extend_from_slice(&[0x20, 0x01, 0x05]);
+            // Send SIGUSR1 right before `SYS_fork` inside `f_dofork` so there is no Wasm
+            // function entry or loop header (and thus no epoch safepoint) between `SYS_kill`
+            // and `SYS_fork` entering `STATE_UNWINDING`.
+            op_call(&mut f_dofork, 1);
+            f_dofork.push(0xa7);
+            op_i32(&mut f_dofork, 10);
+            op_call(&mut f_dofork, 2);
+            f_dofork.push(0x1a);
             op_call(&mut f_dofork, 3);
             f_dofork.extend_from_slice(&[0x21, 0x01]);
             f_dofork.extend_from_slice(&[0x23, 0x00]);
@@ -13129,11 +13137,6 @@ mod tests {
             op_i64(&mut f_start, 0);
             op_i64(&mut f_start, 8);
             op_call(&mut f_start, 0);
-            f_start.push(0x1a);
-            op_call(&mut f_start, 1);
-            f_start.push(0xa7);
-            op_i32(&mut f_start, 10);
-            op_call(&mut f_start, 2);
             f_start.extend_from_slice(&[0x1a, 0x0b]);
 
             op_call(&mut f_start, 9);
