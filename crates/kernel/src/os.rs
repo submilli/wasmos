@@ -32,7 +32,7 @@ use wasmos_abi::linux::{
 use wasmos_abi::syscalls::{WasmScalar, LINUX_MODULE, SYSCALL_SPECS};
 use wasmos_abi::{
     kernel_block, Errno, GuestAddr, TargetHeader, DEFAULT_FORK_FRAME_BUF_BYTES, PAGE_SIZE,
-    SUBMILLI_MODULE, TARGET_MAGIC, TARGET_SECTION_NAME,
+    SUBMILLI_DYNCALL_PREFIX, SUBMILLI_MODULE, TARGET_MAGIC, TARGET_SECTION_NAME,
 };
 use wasmtime::{
     AsContextMut, Cache, CacheConfig, Caller, Config, Engine, Extern, ExternType, FiberStep, Func,
@@ -56,7 +56,7 @@ use crate::net::{
 use crate::signal::{
     apply_sigprocmask, default_action, dequeue_unmasked, sig_bit, DefaultSignalAction, KSigAction,
     SignalActions, SA_NOCLDSTOP, SA_NODEFER, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIGCHLD,
-    SIGCONT, SIGKILL, SIGPIPE, SIGSTOP, SIG_DFL, SIG_IGN,
+    SIGCONT, SIGILL, SIGKILL, SIGPIPE, SIGSTOP, SIG_DFL, SIG_IGN,
 };
 use crate::tty::{
     Tty, WinSize, FIONREAD, TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCGPGRP, TIOCGSID, TIOCGWINSZ,
@@ -3629,6 +3629,10 @@ async fn instantiate_and_link_dso_batch(
                     }
                 }
                 ExternType::Func(fty) => {
+                    if is_dyncall_import(mod_name, sym_name) {
+                        imports.push(Extern::Func(dyncall_stub(&mut *store, fty)));
+                        continue;
+                    }
                     if mod_name == LINUX_MODULE
                         || mod_name == V1_SYSCALL_MODULE
                         || (mod_name == SUBMILLI_MODULE && sym_name == "yield")
@@ -4292,6 +4296,10 @@ async fn clone_dynamic_state_for_fork(
                     }
                 }
                 ExternType::Func(fty) => {
+                    if is_dyncall_import(mod_name, sym_name) {
+                        imports.push(Extern::Func(dyncall_stub(&mut *store, fty)));
+                        continue;
+                    }
                     if mod_name == LINUX_MODULE
                         || mod_name == V1_SYSCALL_MODULE
                         || (mod_name == SUBMILLI_MODULE && sym_name == "yield")
@@ -5247,6 +5255,23 @@ fn set_rewind_result(
     Ok(())
 }
 
+/// A `submilli.dyncall_<sig>` import (`docs/abi.md` section 12.1): where a module's gates
+/// send a call through a function pointer at or above `DYN_BASE`, which is RV64 code. There
+/// is no interpreter yet (milestone M4), so such a call is an illegal instruction and ends
+/// the process with `SIGILL`.
+fn dyncall_stub(store: &mut Store<StoreState>, ty: FuncType) -> Func {
+    Func::new(store, ty, |mut caller, _args, _results| {
+        if let Ok(p) = caller.data_mut().active_proc_mut() {
+            p.group_exit_status = Some(i32::from(SIGILL));
+        }
+        Err(wasmtime::Error::msg("process_signal_terminated"))
+    })
+}
+
+fn is_dyncall_import(module: &str, name: &str) -> bool {
+    module == SUBMILLI_MODULE && name.starts_with(SUBMILLI_DYNCALL_PREFIX)
+}
+
 async fn instantiate_with_memory(
     linker: &mut Linker<StoreState>,
     store: &mut Store<StoreState>,
@@ -5272,6 +5297,14 @@ async fn instantiate_with_memory(
     } else {
         None
     };
+    for imp in module.imports() {
+        if let ExternType::Func(ty) = imp.ty() {
+            if is_dyncall_import(imp.module(), imp.name()) {
+                let stub = dyncall_stub(&mut *store, ty);
+                linker.define(&*store, SUBMILLI_MODULE, imp.name(), stub)?;
+            }
+        }
+    }
     let instance = linker.instantiate_async(store, module).await?;
     Ok((instance, kb_global))
 }

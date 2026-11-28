@@ -74,7 +74,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-09 | Signals v2 in libc | M | — | M0-02 | `done` |
 | M0-10 | Signal polls in postlink | M | Opus 5.5 | M0-07, M0-09, M0-20 | `waiting` |
 | M0-11 | Signals v2 in the kernel | M | — | M0-02 | `done` |
-| M0-12 | Dynamic-call gate in postlink | M | Fable 5.2 | M0-07 | `ready` |
+| M0-12 | Dynamic-call gate in postlink | M | — | M0-07 | `done` |
 | M0-13 | Minimal v2 support in the current kernel | S | Opus 5.5 | M0-02 | `ready` |
 | M0-14 | `SYS_spawn` | M | Opus 5.5 | M0-02 | `ready` |
 | M0-15 | Versioned, reproducible package pipeline | M | Opus 5.5 | M0-04 | `waiting` |
@@ -356,7 +356,7 @@ Repo: T · Depends: M0-02 · Model: Fable 5.2
   - Remove the thread-local kernel-block array from the start files and reach the block through `submilli.__kernel_block`. Remove `__submilli_signal_deliver`.
   - Export the entry point in static, PIE and shared-library links.
 - **Done when:** the M0-17 signal tests pass with the kernel from M0-11.
-- **State on 2026-11-28:** done. Pushed to the toolchain as `4755cde`, after M0-08. The "done when" names the M0-17 suite, which does not exist yet; what it asks for holds: eleven signal programs built against this libc pass under the kernel from M0-11 (`crates/kernel/tests/signals_v2.rs`). Still open, and not blocking: the toolchain's own CI has not run the libc tests green, because a run that rebuilds postlink cannot link libc with the released LLVM `0.1` (see the CI note below).
+- **State on 2026-11-28:** done. Pushed to the toolchain as `4755cde`, after M0-08. The "done when" names the M0-17 suite, which does not exist yet; what it asks for holds: eleven signal programs built against this libc pass under the kernel from M0-11 (`crates/kernel/tests/signals_v2.rs`). Still open, and not blocking: the toolchain's own CI has not run the libc tests green. Its run on `4755cde` failed as expected: a run that rebuilds postlink cannot link libc with the released LLVM `0.1`, whose linker writes a version 1 header. A defect in this libc was found and fixed under M0-12 (the signal poll was inlined into the syscall epilogue).
   - Everything in the list above is implemented. The linker still lists `__submilli_signal_deliver` and `__submilli_kernel_block` as exports-if-defined; neither symbol exists any more, and the entries can go with the next change to the LLVM patch.
   - **Tested without the kernel.** `musl/1.2.5/tests/sigtest` in `T` is a host that plays the kernel's side of signal delivery for one statically linked program. Ten C programs pass under it: raise, siginfo and ucontext, masks, `SA_NODEFER` and `SA_RESETHAND`, nested handlers, the alternate stack, `siglongjmp` out of a handler, restart against `EINTR`, `sigsuspend`, and editing `uc_sigmask`. That host is also a small reference for M0-11.
   - **Not tested:** dynamically linked programs, threads, and the real kernel. The "done when" above still stands and needs M0-11.
@@ -392,6 +392,15 @@ Repo: T · Depends: M0-07 · Model: Fable 5.2
   - Classify every module at link time (arch §8.7): set `FORK_FROM_TABLE` when a fork-reaching function is in the function table, and print the class.
   - Add a report mode that prints what `--dyncall-may-fork` would cost in instrumented functions and code size, without changing the output.
 - **Done when:** a gated binary runs unchanged; the measured cost per indirect call is recorded; the class and the report are printed for busybox, bash and Python.
+- **Outcome:** done on 2026-11-28. In the toolchain worktree as `6068ac2`, on top of a libc fix, `743c26f`.
+  - **Gates.** One per signature, with `submilli.dyncall_<sig>` imports named as abi §12.1 says. Both branches of a gate are tail calls, which the spec did not say and now does: a gate leaves no frame, so a tail call through a pointer still runs in constant stack. `postlink` recognises its own gates, so a second run changes nothing.
+  - **`--dyncall-may-fork` is a linker option**, given as `-Wl,--dyncall-may-fork`. `wasm-ld` sets `DYNCALL_MAY_FORK` in the header it writes and `postlink` acts on the flag, so the compiler driver needed no change. `postlink` takes the option directly too. **The LLVM patch for this has not been compiled**: it was regenerated against the upstream sources and applies, and the toolchain's CI will build it.
+  - **Class and report.** `FORK_FROM_TABLE` is set when a function that can reach `fork` has its address taken. `postlink -v` prints the class; `--dyncall-report`, or `WASMOS_POSTLINK_REPORT=<file>` for a whole build, prints what the flag would cost.
+  - **A gated binary runs unchanged.** The kernel resolves `dyncall_<sig>` imports to a stub that ends the process with `SIGILL` (an item of M0-13, done here). `crates/kernel/tests/dyncall_gate.rs` runs a v2 busybox, gated and fork-instrumented, through a shell script with a pipeline, a command substitution and a subshell. The eleven signal programs were rebuilt gated and still pass.
+  - **Cost per indirect call:** about 25 instructions and 3 cycles, on a call of 28 instructions and 4 cycles (arch evidence P2).
+  - **Class and report for busybox, bash and Python** (arch §8.7, evidence P3). All three are "fork reachable from dynamic code, not instrumented". The flag would take busybox from 335 to 1,075 instrumented functions of 1,867 and its code from 0.70 to 1.13 MB. For bash and Python it changes almost nothing, because 77% and 87% of their functions are instrumented already.
+  - **Found on the way: a defect in the M0-09 libc.** The compiler had inlined the signal poll into the syscall epilogue, which defeated the rule that keeps signal handlers out of fork analysis. A static busybox had 1,392 functions instrumented instead of 335, and twice the code. Fixed in `743c26f`, with a test that fails on the old libc.
+  - **These numbers come from stand-in builds:** the released 0.1 compiler and linker, the v2 libc, the new `postlink`, and the target header's version changed from 1 to 2 in between. They should be taken again when the pipeline builds v2 packages (M0-19).
 
 ### M0-13 · Minimal v2 support in the current kernel `S`
 Repo: K · Depends: M0-02 · Model: Opus 5.5
@@ -405,6 +414,7 @@ Repo: K · Depends: M0-02 · Model: Opus 5.5
   - Refuse `fork` while the thread's `sig_depth` is not zero.
 - **Done when:** v2 busybox, bash and Python boot on the current kernel.
 - Already done under M0-11: the kernel-allocated kernel block with `submilli.__kernel_block` for statically linked modules, and refusing `fork` while `sig_depth` is not zero.
+- Already done under M0-12: `submilli.dyncall_*` imports resolve to a stub that ends the process with `SIGILL`. A v2 busybox built with the released compiler boots and runs a shell script on the current kernel (`crates/kernel/tests/dyncall_gate.rs`); bash and Python have not been tried.
 
 ### M0-14 · `SYS_spawn` `M`
 Repo: K, T · Depends: M0-02 · Model: Opus 5.5

@@ -456,8 +456,8 @@ A function pointer is one of two things, distinguished by value:
 | `>= DYN_BASE` | the address of RV64 code in linear memory |
 
 - `PROT_EXEC` mappings can only exist at or above `DYN_BASE`. The `mmap` region starts there, and the function table is capped below it.
-- `postlink` rewrites every `call_indirect` into a call to a per-signature **gate**: if the pointer is below `DYN_BASE` it performs the original indirect call, otherwise it tail-calls the host import `submilli.dyncall_<signature>` with the arguments and the target address.
-- The cost is one compare and one extra direct call per indirect call.
+- `postlink` rewrites every `call_indirect` into a call to a per-signature **gate**: if the pointer is below `DYN_BASE` it tail-calls through the function table as the original call did, otherwise it tail-calls the host import `submilli.dyncall_<signature>` with the arguments and the target address.
+- The cost is one compare and one extra direct call per indirect call. **Measured: about 25 instructions and 3 CPU cycles per call**, on a call that costs 28 instructions and 4 cycles without the gate **[P2]**. Over whole programs that was 1–2% **[P1]**.
 - libc is gated like everything else, so a callback handed to `qsort`, `pthread_create` or `sigaction` may be RV64 code.
 
 ### 8.3 Calling convention across the boundary
@@ -517,9 +517,20 @@ This requires the Wasm frames above the gate to be instrumented. Treating every 
 | reachable, instrumented | linked with `--dyncall-may-fork` | none; it works |
 | reachable, not instrumented | header flag `FORK_FROM_TABLE` set without `DYNCALL_MAY_FORK` | `fork` under interpreter frames returns `ENOSYS` |
 
-- `postlink` reports the class and, on request, what the flag would cost in instrumented functions and code size, so a package recipe can decide before anything runs.
+- `postlink` reports the class and, on request, what the flag would cost in instrumented functions and code size, so a package recipe can decide before anything runs. `postlink -v` prints the class. `--dyncall-report` prints the comparison; it rewrites the module both ways and measures the results. A build that goes through the compiler driver sets `WASMOS_POSTLINK_REPORT=<file>` in the environment, and every link appends its report to that file.
 - For dynamically linked programs the kernel completes the picture at load time, because it assigns the table slots for symbols resolved across libraries.
 - When the kernel refuses a `fork` for this reason it logs the module, so the fourth class is never silent.
+
+**Measured on three programs [P3].** All three are in the fourth class as built today.
+
+| Program | Functions | Instrumented without the flag | With the flag | Code size without → with |
+|---|---:|---:|---:|---|
+| busybox, statically linked | 1,867 | 335 | 1,075 | 0.70 MB → 1.13 MB |
+| bash | 2,349 | 1,816 | 1,816 | 2.15 MB → 2.15 MB |
+| Python (`libpython3.13.so`) | 6,431 | 5,615 | 5,618 | 6.79 MB → 6.79 MB |
+
+- **For the two interpreters the flag costs almost nothing.** `fork` is reachable from their evaluation loops, so most of their code is instrumented already.
+- **For busybox it triples the instrumented functions** and adds 60% to the code. This is the case the opt-in exists for.
 - A raw forking `ecall` from RV64 code is treated like the fourth class unless the flag is set.
 
 A recipe in the fourth class has two fixes: link with the flag, or stop calling `fork` by spawning through `posix_spawn`.
@@ -905,6 +916,8 @@ Experiments E1–E9 are in `spikes/arch-exp` and were run on macOS arm64 (16 KiB
 | E7 | What is `Send`/`Sync`? | `Store<T: Send>` is `Send`; `Engine`, `Module` and `Linker<T>` are `Send + Sync`. |
 | E9 | Can Wasm → host → Wasm recursion overflow the host stack? | Yes. Wasmtime aborts the process: "execution on async fiber has overflowed its stack". Shown at the API level, not yet from a guest binary. |
 | P1 | What do the v2 loop poll and the indirect-call gate cost? | `spikes/poll-gate-cost`, on existing binaries rewritten to add them; extra instructions executed. Poll with the flag in memory: busybox +15% (worst +25%), Python +1.5%. Flag in an imported Wasm global: +6.0% and +0.6%. Flag in a global the module defines: +3.8% and +0.7%. Gate: +1.2% (worst +9%) and +2.2%. Time overhead was about two thirds of these, measured under load. |
+| P2 | What does a gate cost on one indirect call? | `postlink/0.1.0/tests/gate-cost.sh` in the toolchain repository: a loop of calls through a pointer to a function that adds one, under Wasmtime 49 on Apple silicon, counted per iteration. Without the gate 27.9 instructions and 4.3 cycles; with it 53.0 and 7.4. A gate whose table branch is a plain call and not a tail call costs the same: 54.0 and 7.0. |
+| P3 | What would `--dyncall-may-fork` cost real programs? | `postlink --dyncall-report` on BusyBox 1.37 (static), bash 5.3 and CPython 3.13, built from the packages recipes with the 0.1 compiler, the v2 libc and the M0-12 `postlink`. Instrumented functions without and with the flag: 335 and 1,075 of 1,867; 1,816 and 1,816 of 2,349; 5,615 and 5,618 of 6,431. Code section from the linker, without the flag, with it: 0.64, 0.70, 1.13 MB; 1.19, 2.15, 2.15 MB; 3.27, 6.79, 6.79 MB. |
 | S1 | Does host page aliasing work across Stores? | `spikes/shm-alias`, test T1: two Stores with private memories and one aliased object; atomic increments from two host threads lose no updates. |
 
 Not yet verified on Linux: E2 and E9 were run on macOS only. The source shows the same trap path for `SIGSEGV` on Linux, and that Linux has no handler for `SIGBUS` at all.

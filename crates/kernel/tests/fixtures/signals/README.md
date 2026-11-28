@@ -26,13 +26,16 @@ prints (`[kernel sees sig_depth=N]`) are removed from the expected output here.
 
 The binaries were built on 2026-11-28, statically, with:
 
-- libc: toolchain commit `4755cde` (signals v2 in libc, plan issue M0-09);
-- compiler, linker and postlink: the released `0.1` toolchain, because no toolchain with the
-  M0-05 compiler had been released yet.
+- libc: toolchain commit `743c26f` (signals v2 in libc, plan issue M0-09, with the signal poll
+  kept out of line);
+- postlink: toolchain commit `6068ac2` (plan issue M0-12), so every indirect call in them goes
+  through a dynamic-call gate, the calls libc makes to signal handlers included;
+- compiler and linker: the released `0.1` toolchain, because no toolchain with the M0-05
+  compiler had been released yet.
 
-That linker writes a version 1 target header, so the major version in each binary's
-`submilli.target` section was changed from 1 to 2 by hand. Nothing else in the header differs
-for a module without fork instrumentation.
+That linker writes a version 1 target header, which the current postlink rejects. The major
+version in each module's `submilli.target` section was changed from 1 to 2 between the linker
+and postlink. Nothing else in the header differs.
 
 These are stand-ins. When the pipeline can build fixtures (plan issues M0-16 and M0-19) they
 should be rebuilt there and this note replaced by the toolchain digest.

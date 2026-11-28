@@ -90,12 +90,14 @@ Every module carries a custom section named `submilli.target` with a 16-byte pay
 
 All integers are little-endian.
 
-| Bit | Flag | Set by `postlink` when | The kernel uses it to |
+| Bit | Flag | Set when | The kernel uses it to |
 |---:|---|---|---|
-| 0 | `FORK_INSTRUMENTED` | it instrumented at least one function for `fork` | refuse `fork` from a process whose modules lack it |
-| 1 | `SIGNAL_POLLS` | it inserted loop polls (the default) | report it; no behaviour depends on it |
-| 2 | `DYNCALL_MAY_FORK` | the module was linked with `--dyncall-may-fork` | allow `fork` under RV64 frames ([8.3](#83-when-fork-is-refused)) |
-| 3 | `FORK_FROM_TABLE` | a function that can reach `fork` is in the function table | name the module when it refuses such a `fork` |
+| 0 | `FORK_INSTRUMENTED` | `postlink` instrumented at least one function for `fork` | refuse `fork` from a process whose modules lack it |
+| 1 | `SIGNAL_POLLS` | `postlink` inserted loop polls (the default) | report it; no behaviour depends on it |
+| 2 | `DYNCALL_MAY_FORK` | the module was linked with `--dyncall-may-fork` ([12.6](#126-fork-and-dynamic-code)) | allow `fork` under RV64 frames ([8.3](#83-when-fork-is-refused)) |
+| 3 | `FORK_FROM_TABLE` | `postlink` found a function that can reach `fork` in the function table | name the module when it refuses such a `fork` |
+
+The linker writes the header with every flag clear except `DYNCALL_MAY_FORK`, which it sets when asked. `postlink` sets the others.
 
 Exec fails with `ENOEXEC` when the section is missing or malformed, the major version is not 2, the minor version is higher than the kernel supports, the profile is not 0, a reserved byte is not zero, or an unknown flag bit is set.
 
@@ -587,23 +589,25 @@ typedef struct __ucontext {         /* 232 bytes */
 (func $gate_i_jji (param i64 i64 i32) (param $target i64) (result i32)
   local.get $target
   i64.const 0x1000000            ;; DYN_BASE
-  i64.lt_u
-  if (result i32)
-    local.get 0  local.get 1  local.get 2
-    local.get $target
-    call_indirect (type $i_jji)
-  else
+  i64.ge_u
+  if                             ;; RV64 code
     local.get 0  local.get 1  local.get 2
     local.get $target
     return_call $dyncall_i_jji   ;; the import submilli.dyncall_i_jji
-  end)
+  end
+  local.get 0  local.get 1  local.get 2
+  local.get $target
+  return_call_indirect (type $i_jji))
 ```
 
-- A site that was `return_call_indirect` becomes `return_call $gate`.
+- **Both branches are tail calls**, so a gate leaves no frame. A site that was `return_call_indirect` becomes `return_call $gate` and still runs in constant stack.
+- **A gate reads only its target.** That is the one argument a caller passes again unchanged when it repeats a call during rewind ([8.1](#81-the-sequence)), so a gate needs no fork instrumentation of its own.
 - The import has the gate's own type: the parameters, then the target, then the result.
 - **Import names.** `dyncall_`, the result letter, `_`, then one letter per parameter. The letters are `i` (`i32`), `j` (`i64`), `f` (`f32`), `d` (`f64`), and `v` for no result or no parameters. `void f(void)` is `dyncall_v_v`; `int f(long, long, int)` is `dyncall_i_jji`.
 - **A signature with any other type, or more than one result**, has no bridge. Its gate executes `unreachable` for a target at or above `DYN_BASE`, and the process ends with `SIGILL`.
 - libc and every library are gated like everything else, so a callback passed to `qsort`, `pthread_create` or `sigaction` may be RV64 code.
+- `postlink` recognises the gates it wrote, so running it on its own output changes nothing.
+- **Until the kernel has the interpreter**, it resolves every `dyncall_<sig>` import to a function that ends the process with `SIGILL`.
 
 ### 12.2 The bridge convention
 
@@ -656,7 +660,9 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 
 ### 12.6 Fork and dynamic code
 
-A module linked with `--dyncall-may-fork` has every gate treated as a `fork` call site, and the `DYNCALL_MAY_FORK` flag. `postlink` sets `FORK_FROM_TABLE` on any module in which a function that can reach `fork` is in the function table, which is the condition under which RV64 code could reach `fork` at all. The kernel's rule is in [8.3](#83-when-fork-is-refused).
+A module linked with `--dyncall-may-fork` has every gate treated as a `fork` call site, and the `DYNCALL_MAY_FORK` flag. The option belongs to the linker: `wasm-ld --dyncall-may-fork`, or `-Wl,--dyncall-may-fork` through the compiler driver. The linker sets the flag in the header it writes, and `postlink` instruments any module that arrives with it. `postlink` takes the same option directly, for a module linked without it.
+
+`postlink` sets `FORK_FROM_TABLE` on any module in which a function that can reach `fork` is in the function table, which is the condition under which RV64 code could reach `fork` at all. The kernel's rule is in [8.3](#83-when-fork-is-refused).
 
 ---
 
