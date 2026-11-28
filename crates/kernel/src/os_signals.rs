@@ -5,11 +5,6 @@
 //! one signal at a time through `SYS_sigdeliver`, building the frame the handler runs on.
 //! libc does the rest.
 //!
-//! A process is treated this way when its main module's target header has major version 2.
-//! A version 1 process keeps the old behaviour in `check_and_deliver_signals`, where the
-//! kernel calls the handler from host code; that path goes away with the switch to v2 (plan
-//! issue M0-19).
-//!
 //! State lives in [`SignalsV2`], beside the process and thread tables and not inside them,
 //! because those are restructured in milestone M1.
 
@@ -23,7 +18,7 @@ use wasmos_abi::signal::{
 use wasmos_abi::{Errno, RESTART_SYSCALL};
 use wasmtime::{AsContextMut, Caller};
 
-use super::{extract_target_header, guest_read, guest_write, StoreState};
+use super::{guest_read, guest_write, StoreState};
 use crate::signal::{
     dequeue_unmasked, sig_bit, KSigAction, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIGKILL, SIGSEGV,
     SIGSTOP, SIG_IGN,
@@ -45,8 +40,6 @@ struct Origin {
 
 #[derive(Default)]
 pub(super) struct SignalsV2 {
-    /// Whether a process's main module is ABI v2. Cached; dropped on exec and on exit.
-    abi_v2: BTreeMap<i32, bool>,
     /// `sigaltstack` setting per thread.
     alt_stacks: BTreeMap<i32, StackT>,
     /// Set by `rt_sigsuspend`: the mask to save in the next frame in place of the current one.
@@ -58,7 +51,6 @@ pub(super) struct SignalsV2 {
 
 impl SignalsV2 {
     pub(super) fn forget_process(&mut self, pid: i32) {
-        self.abi_v2.remove(&pid);
         self.origins
             .retain(|(target, _), _| *target != Target::Process(pid));
     }
@@ -81,25 +73,8 @@ impl SignalsV2 {
 
 const UNBLOCKABLE: u64 = sig_bit(SIGKILL) | sig_bit(SIGSTOP);
 
-/// Is `pid` an ABI v2 process, where libc runs the handlers?
-pub(super) fn is_v2(s: &mut StoreState, pid: i32) -> bool {
-    if let Some(&known) = s.sig2.abi_v2.get(&pid) {
-        return known;
-    }
-    let Some(p) = s.processes.get(&pid) else {
-        return false;
-    };
-    let v2 = extract_target_header(&p.wasm_bytes).is_ok_and(|hdr| hdr.major >= 2);
-    s.sig2.abi_v2.insert(pid, v2);
-    v2
-}
-
-/// The signals `pid` has a handler for, as a bit set. Empty for a v1 process, whose handlers
-/// the kernel still calls itself.
-pub(super) fn caught_mask(s: &mut StoreState, pid: i32) -> u64 {
-    if !is_v2(s, pid) {
-        return 0;
-    }
+/// The signals `pid` has a handler for, as a bit set.
+pub(super) fn caught_mask(s: &StoreState, pid: i32) -> u64 {
     let Some(p) = s.processes.get(&pid) else {
         return 0;
     };
@@ -116,7 +91,7 @@ pub(super) fn caught_mask(s: &mut StoreState, pid: i32) -> u64 {
 }
 
 /// Handled signals that could be delivered to `tid` right now.
-fn deliverable(s: &mut StoreState, pid: i32, tid: i32) -> u64 {
+fn deliverable(s: &StoreState, pid: i32, tid: i32) -> u64 {
     let caught = caught_mask(s, pid);
     if caught == 0 {
         return 0;
@@ -163,17 +138,12 @@ pub(super) fn interrupts_wait(
     true
 }
 
-/// `rt_sigsuspend` was interrupted in a v2 process. The handler has not run yet, so the
-/// temporary mask stays in force and the original mask is kept for the frame, to be restored
-/// by `rt_sigreturn`. Returns false for a v1 process, which restores the mask itself.
-pub(super) fn stash_suspend_mask(caller: &mut Caller<'_, StoreState>, original: u64) -> bool {
+/// `rt_sigsuspend` was interrupted. The handler has not run yet, so the temporary mask stays
+/// in force and the original mask is kept for the frame, to be restored by `rt_sigreturn`.
+pub(super) fn stash_suspend_mask(caller: &mut Caller<'_, StoreState>, original: u64) {
     let s = caller.data_mut();
-    let (pid, tid) = (s.current_pid, s.current_tid);
-    if !is_v2(s, pid) {
-        return false;
-    }
+    let tid = s.current_tid;
     s.sig2.suspend_saved.insert(tid, original);
-    true
 }
 
 /// Publish `signal_pending` in `tid`'s kernel block (`docs/abi.md` section 10.2). The flag is
@@ -189,7 +159,7 @@ pub(super) fn publish_pending<C: AsContextMut<Data = StoreState>>(mut ctx: C, ti
     else {
         return false;
     };
-    if kb == 0 || !is_v2(s, pid) {
+    if kb == 0 {
         return false;
     }
     let pending = deliverable(s, pid, tid) != 0;
@@ -235,14 +205,11 @@ pub(super) fn prepare_step(
     }
 }
 
-/// What every syscall does on its way out in a v2 process: turn an interrupted wait into the
-/// restart code where that was decided, and publish `signal_pending`.
+/// What every syscall does on its way out: turn an interrupted wait into the restart code
+/// where that was decided, and publish `signal_pending`.
 pub(super) fn syscall_exit(caller: &mut Caller<'_, StoreState>, ret: i64) -> i64 {
     let s = caller.data_mut();
-    let (pid, tid) = (s.current_pid, s.current_tid);
-    if !is_v2(s, pid) {
-        return ret;
-    }
+    let tid = s.current_tid;
     let restart = s.sig2.restart.remove(&tid);
     publish_pending(&mut *caller, tid);
     if restart && ret == Errno::Eintr.to_syscall_ret() {
@@ -399,6 +366,9 @@ pub(super) fn sys_rt_sigreturn(
     caller: &mut Caller<'_, StoreState>,
     frame: u64,
 ) -> wasmtime::Result<i64> {
+    if frame < wasmos_abi::PAGE_SIZE {
+        return Err(kill_with_sigsegv(caller));
+    }
     let Ok(mem) = caller.data().active_proc().map(|p| p.memory) else {
         return Ok(Errno::Esrch.to_syscall_ret());
     };
@@ -488,11 +458,8 @@ pub(super) fn sys_sigaltstack(
 /// under a handler stopped at a poll, not at a fork call site, so they cannot be unwound
 /// (`docs/abi.md` section 8.3). libc keeps the count in the kernel block.
 pub(super) fn fork_refused_in_handler(caller: &mut Caller<'_, StoreState>) -> bool {
-    let s = caller.data_mut();
+    let s = caller.data();
     let (pid, tid) = (s.current_pid, s.current_tid);
-    if !is_v2(s, pid) {
-        return false;
-    }
     let Some(kb) = s.threads.get(&tid).map(|t| t.kb_addr).filter(|&kb| kb != 0) else {
         return false;
     };

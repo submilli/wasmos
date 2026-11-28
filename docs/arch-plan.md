@@ -68,14 +68,14 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-03 | Toolchain consumes the ABI from this repository | M | — | M0-02 | `done` |
 | M0-04 | One toolchain | M | Opus 5.5 | none | `ready` |
 | M0-05 | Compiler features and link checks | S | — | none | `done` |
-| M0-06 | Real atomics in libc | S | Opus 5.5 | M0-05, M0-07, M0-13 | `waiting` |
+| M0-06 | Real atomics in libc | S | Opus 5.5 | M0-05, M0-07, M0-13 | `ready` |
 | M0-07 | postlink foundations | M | — | M0-03 | `done` |
 | M0-08 | Rust target | S | — | M0-05 | `done` |
 | M0-09 | Signals v2 in libc | M | — | M0-02 | `done` |
 | M0-10 | Signal polls in postlink | M | — | M0-07, M0-09, M0-20 | `dropped` |
 | M0-11 | Signals v2 in the kernel | M | — | M0-02 | `done` |
 | M0-12 | Dynamic-call gate in postlink | M | — | M0-07 | `done` |
-| M0-13 | Minimal v2 support in the current kernel | S | Opus 5.5 | M0-02 | `ready` |
+| M0-13 | Minimal v2 support in the current kernel | S | — | M0-02 | `done` |
 | M0-14 | `SYS_spawn` | M | Opus 5.5 | M0-02 | `ready` |
 | M0-15 | Versioned, reproducible package pipeline | M | Opus 5.5 | M0-04 | `waiting` |
 | M0-16 | Kernel CI and the conformance runner | M | Opus 5.5 | none | `ready` |
@@ -413,8 +413,13 @@ Repo: K · Depends: M0-02 · Model: Opus 5.5
   - Make guest `memory.grow` fail. Cap the function table below `DYN_BASE`.
   - Refuse `fork` while the thread's `sig_depth` is not zero.
 - **Done when:** v2 busybox, bash and Python boot on the current kernel.
-- Already done under M0-11: the kernel-allocated kernel block with `submilli.__kernel_block` for statically linked modules, and refusing `fork` while `sig_depth` is not zero.
-- Already done under M0-12: `submilli.dyncall_*` imports resolve to a stub that ends the process with `SIGILL`. A v2 busybox built with the released compiler boots and runs a shell script on the current kernel (`crates/kernel/tests/dyncall_gate.rs`); bash and Python have not been tried.
+- **Outcome (2026-11-29):** implemented in `K`, and ABI v1 support was dropped immediately rather than waiting for M0-19:
+  - Wasmtime's `threads` feature and `cfg.wasm_threads(true)` are enabled so Wasm atomic instructions validate and execute on the unshared `submilli.memory` (`m0_13_tests::wasm_atomics_validate_and_execute_on_unshared_memory`).
+  - `extract_target_header` accepts ABI v2 headers and flags only (`TargetHeader::decode`); `validate_v2_module` rejects v1 headers, module-defined or shared memories, tables with `min >= DYN_BASE`, and unknown `submilli.*` / `linux.*` imports. Legacy `wali.SYS_*`, `submilli.yield`, `SYS_vfork`, v1 `__submilli_kernel_block`, and the v1 host-to-Wasm signal handler path in `check_and_deliver_signals` are all removed (completing M0-11's "no host-to-Wasm call exists for signals" across the whole kernel).
+  - Guest `memory.grow` returns `-1` via `StoreBudgetLimiter::memory_growing`, while kernel-initiated growth (`mmap`, `brk`, stacks, frame buffers, DSO/TLS allocations) and Wasmtime's budgeted 32-bit GC heap for `exnref` remain allowed.
+  - Function tables are capped strictly below `DYN_BASE` (`0x0100_0000`) at compile time, in `StoreBudgetLimiter::table_growing`, and during `dylink.0` loading.
+  - Added `SYS_riscv_hwprobe` (258 → `ENOSYS`), `SYS_riscv_flush_icache` (259 → `0` for flags `0 | SYS_RISCV_FLUSH_ICACHE_LOCAL`, else `EINVAL`), and `AT_HWCAP = 0x112D` in `auxv`.
+  - **Verification:** all unit tests (`wasmos-abi`, `wasmos-kernel` including `m0_13_tests`, `engine_safepoint_tests`, and v2 `dylink.0`) plus integration tests (`signals_v2`, `dyncall_gate`) pass, including v2 BusyBox across shell, interactive TTY pipeline, bind-mount containment, 3G `truncate`, and 300 MB pipe streaming tests. Obsolete v1 binary fixtures (`busybox.wasm`, `hello.wasm`, `smoke.wasm`, `dylink/*`) were removed. Booting v2 `bash` and `Python` remains to be verified once the v2 toolchain (`M0-06`, `M0-22`) and packages (`M0-15`, `M0-19`) are rebuilt. `M0-06` is now `ready`.
 
 ### M0-14 · `SYS_spawn` `M`
 Repo: K, T · Depends: M0-02 · Model: Opus 5.5

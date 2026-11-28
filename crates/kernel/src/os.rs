@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use wasmos_abi::linux::{
-    AT_EGID, AT_EMPTY_PATH, AT_EUID, AT_FDCWD, AT_GID, AT_NULL, AT_PAGESZ, AT_RANDOM,
+    AT_EGID, AT_EMPTY_PATH, AT_EUID, AT_FDCWD, AT_GID, AT_HWCAP, AT_NULL, AT_PAGESZ, AT_RANDOM,
     AT_REMOVEDIR, AT_SECURE, AT_SYMLINK_NOFOLLOW, AT_UID, CLONE_CHILD_CLEARTID,
     CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID, CLONE_SIGHAND, CLONE_THREAD,
     CLONE_VFORK, CLONE_VM, CSIGNAL, EFD_SEMAPHORE,
@@ -29,16 +29,18 @@ use wasmos_abi::linux::{
     O_NONBLOCK, O_RDWR, O_TRUNC, O_WRONLY, SIOCGIFADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFINDEX,
     SIOCGIFNETMASK, THREAD_CLONE_FLAGS, TIMER_ABSTIME, WCONTINUED, WNOHANG, WUNTRACED,
 };
-use wasmos_abi::syscalls::{WasmScalar, LINUX_MODULE, SYSCALL_SPECS};
+use wasmos_abi::syscalls::{lookup_by_import_name, nr, WasmScalar, LINUX_MODULE, SYSCALL_SPECS};
 use wasmos_abi::{
-    kernel_block, Errno, GuestAddr, TargetHeader, DEFAULT_FORK_FRAME_BUF_BYTES,
-    EXPORT_SIGNAL_POLL, PAGE_SIZE, SUBMILLI_DYNCALL_PREFIX, SUBMILLI_MODULE, TARGET_MAGIC,
-    TARGET_SECTION_NAME,
+    kernel_block, Errno, GuestAddr, TargetHeader, AT_HWCAP_RV64GC, DEFAULT_FORK_FRAME_BUF_BYTES,
+    DYN_BASE, EXPORT_SIGNAL_POLL, PAGE_SIZE, SUBMILLI_DYNCALL_PREFIX,
+    SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE,
+    SYS_RISCV_FLUSH_ICACHE_LOCAL, TARGET_SECTION_NAME,
 };
 use wasmtime::{
     AsContextMut, Cache, CacheConfig, Caller, Config, Engine, Extern, ExternType, FiberStep, Func,
-    FuncType, Global, GlobalType, Instance, Linker, Memory, MemoryTypeBuilder, Module, Mutability,
-    Ref, RefType, ResourceLimiterAsync, Store, Table, TableType, Tag, TypedFunc, Val, ValType,
+    FuncType, Global, GlobalType, Instance, Linker, Memory, MemoryType, MemoryTypeBuilder, Module,
+    Mutability, Ref, RefType, ResourceLimiterAsync, Store, Table, TableType, Tag, TypedFunc, Val,
+    ValType,
 };
 
 use crate::budget::{BudgetedVec, MemoryBudget};
@@ -56,8 +58,8 @@ use crate::net::{
 };
 use crate::signal::{
     apply_sigprocmask, default_action, dequeue_unmasked, sig_bit, DefaultSignalAction, KSigAction,
-    SignalActions, SA_NOCLDSTOP, SA_NODEFER, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIGCHLD,
-    SIGCONT, SIGILL, SIGKILL, SIGPIPE, SIGSTOP, SIG_DFL, SIG_IGN,
+    SignalActions, SA_NOCLDSTOP, SIGCHLD, SIGCONT, SIGILL, SIGKILL, SIGPIPE, SIGSTOP, SIG_DFL,
+    SIG_IGN,
 };
 use crate::tty::{
     Tty, WinSize, FIONREAD, TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCGPGRP, TIOCGSID, TIOCGWINSZ,
@@ -75,12 +77,8 @@ const SLOT_IDLE_PAGES: u64 = 1;
 const MAX_EXEC_ARGS: usize = 4_096;
 const MAX_SHEBANG_DEPTH: usize = 4;
 
-/// Transitional ABI v1 syscall import module accepted by the single-Store kernel
-/// until M0-13 / M0-19 switch fixtures and the kernel to ABI v2 only.
 #[path = "os_signals.rs"]
 mod signals_v2;
-
-const V1_SYSCALL_MODULE: &str = "wali";
 
 #[derive(Debug)]
 pub enum KernelError {
@@ -120,6 +118,9 @@ impl From<wasmtime::MemoryAccessError> for KernelError {
 struct StoreBudgetLimiter {
     budget: Arc<MemoryBudget>,
     held_bytes: u64,
+    /// Only kernel-initiated memory creation and growth may grow linear memory;
+    /// guest `memory.grow` instructions fail and return `-1` (`docs/abi.md` §2.1).
+    allow_memory_grow: bool,
 }
 
 impl StoreBudgetLimiter {
@@ -127,6 +128,7 @@ impl StoreBudgetLimiter {
         Self {
             budget,
             held_bytes: 0,
+            allow_memory_grow: false,
         }
     }
 
@@ -156,6 +158,14 @@ impl ResourceLimiterAsync for StoreBudgetLimiter {
         desired: usize,
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
+        // Guest linear memories (`submilli.memory`) are 64-bit (`maximum` is `None` or > 4 GiB),
+        // whereas Wasmtime's internal GC heap (backing `exnref` for `setjmp`/exceptions) is a
+        // 32-bit memory (`maximum <= 4 GiB`). Reject guest `memory.grow` while still allowing
+        // kernel-initiated growth and Wasmtime's budgeted GC heap (`docs/abi.md` §2.1).
+        let is_guest_linear_memory = maximum.is_none_or(|m| m > (1_usize << 32));
+        if !self.allow_memory_grow && is_guest_linear_memory {
+            return Ok(false);
+        }
         if let Some(max) = maximum {
             if desired > max {
                 return Ok(false);
@@ -189,6 +199,10 @@ impl ResourceLimiterAsync for StoreBudgetLimiter {
         }
         let cur_u64 = u64::try_from(current).unwrap_or(u64::MAX);
         let des_u64 = u64::try_from(desired).unwrap_or(u64::MAX);
+        // Function-table indices must stay strictly below `DYN_BASE` (`docs/abi.md` §1, §2.2, §13.2).
+        if des_u64 >= DYN_BASE {
+            return Ok(false);
+        }
         let delta_elems = des_u64.saturating_sub(cur_u64);
         let Some(delta_bytes) = delta_elems.checked_mul(8) else {
             return Ok(false);
@@ -436,7 +450,6 @@ struct ThreadEntry {
     saved_sp: i64,
     kb_addr: u64,
     dso_tls_bases: Vec<i64>,
-    indirect_table: Option<Table>,
     sig_blocked: u64,
     sig_pending: u64,
     clear_child_tid: u64,
@@ -469,7 +482,6 @@ struct ProcessEntry {
     module: Module,
     memory: Memory,
     mem_id: u64,
-    kb_offset: u64,
     brk_pos: u64,
     free_vmas: BTreeMap<u64, u64>,
     mmap_tails: BTreeMap<u64, (u64, u64)>,
@@ -989,6 +1001,7 @@ impl StoreState {
             return Ok(m.clone());
         }
         let compiled = Module::new(&self.engine, wasm_bytes).map_err(|_| Errno::Enoexec)?;
+        validate_v2_module(wasm_bytes, &compiled).map_err(|_| Errno::Enoexec)?;
         self.module_cache.insert(key, compiled.clone());
         Ok(compiled)
     }
@@ -1088,6 +1101,7 @@ impl WasmOs {
         cfg.wasm_multi_value(true);
         cfg.wasm_reference_types(true);
         cfg.wasm_simd(true);
+        cfg.wasm_threads(true);
         cfg.epoch_interruption(true);
         cfg.max_wasm_stack(8 << 20);
         cfg.async_stack_size(16 << 20);
@@ -1182,6 +1196,7 @@ impl WasmOs {
     pub fn compile(&self, wasm_bytes: &[u8]) -> Result<(Module, TargetHeader), KernelError> {
         let header = extract_target_header(wasm_bytes)?;
         let module = Module::new(&self.engine, wasm_bytes)?;
+        validate_v2_module(wasm_bytes, &module)?;
         Ok((module, header))
     }
 
@@ -1530,7 +1545,6 @@ impl WasmOs {
                 saved_sp: spawned.saved_sp,
                 kb_addr: spawned.kb_addr,
                 dso_tls_bases: spawned.dso_tls_bases,
-                indirect_table: spawned.indirect_table,
                 sig_blocked: 0,
                 sig_pending: 0,
                 clear_child_tid: 0,
@@ -1558,7 +1572,6 @@ impl WasmOs {
                 module,
                 memory: spawned.memory,
                 mem_id: 1,
-                kb_offset: spawned.kb_offset,
                 brk_pos: spawned.brk_start,
                 free_vmas: BTreeMap::new(),
                 mmap_tails: BTreeMap::new(),
@@ -1978,15 +1991,13 @@ struct SpawnedImage {
     saved_sp: i64,
     kb_addr: u64,
     dso_tls_bases: Vec<i64>,
-    indirect_table: Option<Table>,
-    kb_offset: u64,
     brk_start: u64,
     dyn_state: Option<DynamicProcessState>,
 }
 
 const WASM_PAGE_SHIFT: u32 = 16;
 const DYNAMIC_MAIN_STACK_BYTES: u64 = 8 << 20;
-const DYNAMIC_KB_BYTES: u64 = 128;
+const DYNAMIC_KB_BYTES: u64 = kernel_block::BYTES;
 
 fn align_up_pow2(val: u64, align: u64) -> u64 {
     let eff = align.max(1);
@@ -2005,19 +2016,62 @@ fn init_kernel_block_at(
     buf_start: u64,
     buf_end: u64,
 ) -> Result<(), KernelError> {
-    let mut init = [0_u8; 40];
-    init.get_mut(8..16)
-        .ok_or(KernelError::InvalidBinary(Errno::Efault))?
-        .copy_from_slice(&buf_start.to_le_bytes());
-    init.get_mut(16..24)
-        .ok_or(KernelError::InvalidBinary(Errno::Efault))?
-        .copy_from_slice(&buf_end.to_le_bytes());
-    init.get_mut(24..32)
-        .ok_or(KernelError::InvalidBinary(Errno::Efault))?
-        .copy_from_slice(&buf_start.to_le_bytes());
+    let init = kernel_block::KernelBlock {
+        state: kernel_block::STATE_RUNNING,
+        signal_pending: 0,
+        frame_buf_start: buf_start,
+        frame_buf_end: buf_end,
+        frame_buf_top: buf_start,
+        fork_result: 0,
+        sig_depth: 0,
+    }
+    .encode();
     let off = usize::try_from(kb_addr).map_err(|_| KernelError::InvalidBinary(Errno::Efault))?;
     mem.write(&mut *store, off, &init)?;
     Ok(())
+}
+
+async fn kernel_memory_new(
+    store: &mut Store<StoreState>,
+    ty: MemoryType,
+) -> wasmtime::Result<Memory> {
+    store.data_mut().limiter.allow_memory_grow = true;
+    let res = Memory::new_async(&mut *store, ty).await;
+    store.data_mut().limiter.allow_memory_grow = false;
+    res
+}
+
+async fn kernel_memory_grow_async(
+    store: &mut Store<StoreState>,
+    mem: Memory,
+    delta: u64,
+) -> wasmtime::Result<u64> {
+    store.data_mut().limiter.allow_memory_grow = true;
+    let res = mem.grow_async(&mut *store, delta).await;
+    store.data_mut().limiter.allow_memory_grow = false;
+    res
+}
+
+async fn kernel_memory_reset_and_decommit(
+    store: &mut Store<StoreState>,
+    mem: Memory,
+    target_pages: u64,
+) -> wasmtime::Result<()> {
+    store.data_mut().limiter.allow_memory_grow = true;
+    let res = mem.reset_and_decommit(&mut *store, target_pages).await;
+    store.data_mut().limiter.allow_memory_grow = false;
+    res
+}
+
+fn kernel_memory_grow_on_fiber(
+    caller: &mut Caller<'_, StoreState>,
+    mem: Memory,
+    delta: u64,
+) -> wasmtime::Result<u64> {
+    caller.data_mut().limiter.allow_memory_grow = true;
+    let res = mem.grow_on_fiber(&mut *caller, delta);
+    caller.data_mut().limiter.allow_memory_grow = false;
+    res
 }
 
 async fn allocate_or_reuse_memory(
@@ -2025,23 +2079,22 @@ async fn allocate_or_reuse_memory(
     init_pages: u64,
 ) -> Result<Memory, KernelError> {
     if let Some(mem) = store.data_mut().free_memories.pop() {
-        mem.reset_and_decommit(&mut *store, init_pages).await?;
+        kernel_memory_reset_and_decommit(store, mem, init_pages).await?;
         return Ok(mem);
     }
     let mut mem_ty = MemoryTypeBuilder::default();
     mem_ty.memory64(true);
     mem_ty.min(SLOT_IDLE_PAGES);
-    let mem = Memory::new_async(&mut *store, mem_ty.build()?).await?;
+    let mem = kernel_memory_new(store, mem_ty.build()?).await?;
     if init_pages > SLOT_IDLE_PAGES {
-        mem.grow_async(&mut *store, init_pages.saturating_sub(SLOT_IDLE_PAGES))
-            .await?;
+        kernel_memory_grow_async(store, mem, init_pages.saturating_sub(SLOT_IDLE_PAGES)).await?;
     }
     Ok(mem)
 }
 
 async fn recycle_memory_slot(store: &mut Store<StoreState>, mem: Memory) -> Result<(), KernelError> {
     let old_pages = mem.size(&*store);
-    mem.reset_and_decommit(&mut *store, SLOT_IDLE_PAGES).await?;
+    kernel_memory_reset_and_decommit(store, mem, SLOT_IDLE_PAGES).await?;
     if old_pages > SLOT_IDLE_PAGES {
         let shrunk_bytes = old_pages
             .saturating_sub(SLOT_IDLE_PAGES)
@@ -2075,8 +2128,7 @@ async fn spawn_fresh_image(
     let mem = allocate_or_reuse_memory(store, init_pages).await?;
 
     let (instance, kb_global) = instantiate_with_memory(linker, &mut *store, module, mem).await?;
-    let (tls_base, stack_pointer, indirect_table, kb_offset) =
-        extract_process_globals(&mut *store, &instance)?;
+    let (tls_base, stack_pointer) = extract_process_globals(&mut *store, &instance)?;
 
     let aux_page_base = min_pages.saturating_mul(WASM_PAGE_SIZE);
     let frame_buf_start = aux_page_base.saturating_add(WASM_PAGE_SIZE);
@@ -2087,12 +2139,17 @@ async fn spawn_fresh_image(
     let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
     stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
 
-    let kb_addr = if let Some(kb_global) = kb_global {
-        place_static_kernel_block(store, mem, kb_global, frame_buf_start, frame_buf_end)?
-    } else {
-        init_kernel_block(&mut *store, mem, &tls_base, kb_offset, frame_buf_start, frame_buf_end)?;
-        0
-    };
+    let kb_addr = frame_buf_start;
+    init_kernel_block_at(
+        &mut *store,
+        mem,
+        kb_addr,
+        frame_buf_start.saturating_add(DYNAMIC_KB_BYTES),
+        frame_buf_end,
+    )?;
+    if let Some(kb_global) = kb_global {
+        kb_global.set(&mut *store, Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())))?;
+    }
     Ok(SpawnedImage {
         memory: mem,
         instance,
@@ -2101,8 +2158,6 @@ async fn spawn_fresh_image(
         saved_sp: sp_i64,
         kb_addr,
         dso_tls_bases: Vec::new(),
-        indirect_table,
-        kb_offset,
         brk_start,
         dyn_state: None,
     })
@@ -2190,7 +2245,6 @@ async fn exec_replace_process(
             saved_sp: spawned.saved_sp,
             kb_addr: spawned.kb_addr,
             dso_tls_bases: spawned.dso_tls_bases,
-            indirect_table: spawned.indirect_table,
             sig_blocked: 0,
             sig_pending: 0,
             clear_child_tid: 0,
@@ -2218,7 +2272,6 @@ async fn exec_replace_process(
     p.module = req.module;
     p.memory = spawned.memory;
     p.mem_id = new_mem_id;
-    p.kb_offset = spawned.kb_offset;
     p.brk_pos = spawned.brk_start;
     p.free_vmas.clear();
     p.mmap_tails.clear();
@@ -2453,7 +2506,7 @@ async fn spawn_cloned_thread(
     parent_tid: i32,
     req: ThreadCloneRequest,
 ) -> Result<(), KernelError> {
-    let (module, mem, kb_offset, parent_blocked, is_dynamic) = {
+    let (module, mem, parent_blocked, is_dynamic) = {
         let s = store.data();
         let p = s
             .processes
@@ -2463,7 +2516,6 @@ async fn spawn_cloned_thread(
         (
             p.module.clone(),
             p.memory,
-            p.kb_offset,
             sig_blocked,
             p.dyn_state.is_some(),
         )
@@ -2485,7 +2537,7 @@ async fn spawn_cloned_thread(
         addr
     } else {
         let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
-        let old_pages = mem.grow_async(&mut *store, fb_pages).await?;
+        let old_pages = kernel_memory_grow_async(store, mem, fb_pages).await?;
         old_pages.saturating_mul(WASM_PAGE_SIZE)
     };
     let frame_buf_end = frame_buf_start.saturating_add(FORK_FRAME_BUF_BYTES);
@@ -2499,7 +2551,6 @@ async fn spawn_cloned_thread(
         let (
             stack_pointer,
             kernel_block_ptr,
-            indirect_table,
             thread_entry_idx,
             dso_tls_specs,
             libc_instance,
@@ -2529,7 +2580,6 @@ async fn spawn_cloned_thread(
             (
                 ds.stack_pointer,
                 ds.kernel_block_ptr,
-                ds.indirect_table,
                 entry_idx,
                 specs,
                 libc_inst,
@@ -2555,7 +2605,7 @@ async fn spawn_cloned_thread(
                 let _ = zero_dirty_range(&mut *store, mem, addr, alloc_bytes);
                 addr
             } else {
-                let old_pages = mem.grow_async(&mut *store, pages).await?;
+                let old_pages = kernel_memory_grow_async(store, mem, pages).await?;
                 old_pages.saturating_mul(WASM_PAGE_SIZE)
             };
             (base, Some((base, alloc_bytes)))
@@ -2611,7 +2661,6 @@ async fn spawn_cloned_thread(
                 saved_sp: sp_i64,
                 kb_addr,
                 dso_tls_bases,
-                indirect_table: Some(indirect_table),
                 sig_blocked: parent_blocked,
                 sig_pending: 0,
                 clear_child_tid: req.clear_child_tid,
@@ -2634,13 +2683,19 @@ async fn spawn_cloned_thread(
     }
 
     let (instance, kb_global) = instantiate_with_memory(linker, &mut *store, &module, mem).await?;
-    let (tls_base, stack_pointer, indirect_table, _) =
-        extract_process_globals(&mut *store, &instance)?;
+    let (tls_base, stack_pointer) = extract_process_globals(&mut *store, &instance)?;
     stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
-    let static_kb_addr = match kb_global {
-        Some(g) => place_static_kernel_block(store, mem, g, frame_buf_start, frame_buf_end)?,
-        None => 0,
-    };
+    let static_kb_addr = frame_buf_start;
+    init_kernel_block_at(
+        &mut *store,
+        mem,
+        static_kb_addr,
+        frame_buf_start.saturating_add(DYNAMIC_KB_BYTES),
+        frame_buf_end,
+    )?;
+    if let Some(g) = kb_global {
+        g.set(&mut *store, Val::I64(i64::from_ne_bytes(static_kb_addr.to_ne_bytes())))?;
+    }
 
     if wasm_tls != 0 {
         let init_tls_fn = instance
@@ -2648,16 +2703,6 @@ async fn spawn_cloned_thread(
             .map_err(|_| KernelError::MissingExport("__wasm_init_tls"))?;
         let wasm_tls_i64 = i64::from_ne_bytes(wasm_tls.to_ne_bytes());
         init_tls_fn.call_async(&mut *store, wasm_tls_i64).await?;
-        if static_kb_addr == 0 {
-            init_kernel_block(
-                &mut *store,
-                mem,
-                &tls_base,
-                kb_offset,
-                frame_buf_start,
-                frame_buf_end,
-            )?;
-        }
     }
 
     let thread_start_fn = instance
@@ -2679,7 +2724,6 @@ async fn spawn_cloned_thread(
             saved_sp: sp_i64,
             kb_addr: static_kb_addr,
             dso_tls_bases: Vec::new(),
-            indirect_table,
             sig_blocked: parent_blocked,
             sig_pending: 0,
             clear_child_tid: req.clear_child_tid,
@@ -2773,7 +2817,6 @@ async fn clone_forked_process(
         calling_extra_tls_vma,
         entry_boot_ptr,
         calling_fb_addr,
-        kb_offset,
         parent_brk,
         parent_free_vmas,
         parent_mmap_tails,
@@ -2811,7 +2854,6 @@ async fn clone_forked_process(
             t.extra_tls_vma,
             t.entry_boot_ptr,
             t.frame_buf_addr,
-            p.kb_offset,
             p.brk_pos,
             p.free_vmas.clone(),
             p.mmap_tails.clone(),
@@ -2907,7 +2949,6 @@ async fn clone_forked_process(
         )
         .await?;
         let child_sp = child_dyn.stack_pointer;
-        let child_tab = child_dyn.indirect_table;
         let child_fiber = spawn_dynamic_entry_fiber(store, &child_dyn, entry_boot_ptr)?;
 
         let child_pid = {
@@ -2933,7 +2974,6 @@ async fn clone_forked_process(
                     saved_sp: sp_i64,
                     kb_addr: parent_kb_addr,
                     dso_tls_bases: parent_dso_tls_bases,
-                    indirect_table: Some(child_tab),
                     sig_blocked: parent_blocked,
                     sig_pending: 0,
                     clear_child_tid: fork_req.clear_child_tid,
@@ -2961,7 +3001,6 @@ async fn clone_forked_process(
                     module: parent_module,
                     memory: child_mem,
                     mem_id: child_mem_id,
-                    kb_offset,
                     brk_pos: parent_brk,
                     free_vmas: parent_free_vmas,
                     mmap_tails: parent_mmap_tails,
@@ -3002,7 +3041,7 @@ async fn clone_forked_process(
 
     // Re-instantiate ONLY the calling thread on `parent_mem` (sibling threads stay untouched!),
     // and instantiate the single cloned thread in the child process on `child_mem`.
-    // A v2 thread keeps its kernel block where it was: the child's memory is a copy, so the
+    // Each thread keeps its kernel block where it was: the child's memory is a copy, so the
     // same address holds the child's block.
     let kb_value = Val::I64(i64::from_ne_bytes(parent_kb_addr.to_ne_bytes()));
     let (parent_instance, parent_kb_global) =
@@ -3010,7 +3049,7 @@ async fn clone_forked_process(
     if let Some(g) = parent_kb_global {
         g.set(&mut *store, kb_value)?;
     }
-    let (p_tls, p_sp, p_tab, _) = extract_process_globals(&mut *store, &parent_instance)?;
+    let (p_tls, p_sp) = extract_process_globals(&mut *store, &parent_instance)?;
     p_sp.set(&mut *store, Val::I64(sp_i64))?;
     p_tls.set(&mut *store, Val::I64(tls_i64))?;
     let parent_fiber = spawn_entry_fiber(store, &parent_instance, entry_boot_ptr)?;
@@ -3020,7 +3059,7 @@ async fn clone_forked_process(
     if let Some(g) = child_kb_global {
         g.set(&mut *store, kb_value)?;
     }
-    let (child_tls, child_sp, child_tab, _) = extract_process_globals(&mut *store, &child_instance)?;
+    let (child_tls, child_sp) = extract_process_globals(&mut *store, &child_instance)?;
     child_sp.set(&mut *store, Val::I64(sp_i64))?;
     child_tls.set(&mut *store, Val::I64(tls_i64))?;
     let child_fiber = spawn_entry_fiber(store, &child_instance, entry_boot_ptr)?;
@@ -3037,7 +3076,6 @@ async fn clone_forked_process(
             parent_thread.tls_base = Some(p_tls);
             parent_thread.stack_pointer = p_sp;
             parent_thread.saved_sp = sp_i64;
-            parent_thread.indirect_table = p_tab;
             parent_thread.fiber_id = Some(parent_fiber);
         }
         s.threads.insert(
@@ -3053,7 +3091,6 @@ async fn clone_forked_process(
                 saved_sp: sp_i64,
                 kb_addr: parent_kb_addr,
                 dso_tls_bases: Vec::new(),
-                indirect_table: child_tab,
                 sig_blocked: parent_blocked,
                 sig_pending: 0,
                 clear_child_tid: fork_req.clear_child_tid,
@@ -3081,7 +3118,6 @@ async fn clone_forked_process(
                 module: parent_module,
                 memory: child_mem,
                 mem_id: child_mem_id,
-                kb_offset,
                 brk_pos: parent_brk,
                 free_vmas: parent_free_vmas,
                 mmap_tails: parent_mmap_tails,
@@ -3112,13 +3148,8 @@ async fn clone_forked_process(
         let _ = store_write_bytes(store, child_mem, ctid_ptr, &child_pid.to_le_bytes());
     }
 
-    let kb_addr = if parent_kb_addr != 0 {
-        parent_kb_addr
-    } else {
-        u64::from_ne_bytes(tls_i64.to_ne_bytes()).saturating_add(kb_offset)
-    };
-    set_rewind_result(store, parent_mem, kb_addr, i64::from(child_pid))?;
-    set_rewind_result(store, child_mem, kb_addr, 0)?;
+    set_rewind_result(store, parent_mem, parent_kb_addr, i64::from(child_pid))?;
+    set_rewind_result(store, child_mem, parent_kb_addr, 0)?;
     Ok(())
 }
 
@@ -3203,7 +3234,7 @@ async fn activate_thread_before_step(
         }
         let mut cursor = if total_bytes > 0 {
             let pages = bytes_to_pages(total_bytes).max(1);
-            let old_pages = mem.grow_async(&mut *store, pages).await?;
+            let old_pages = kernel_memory_grow_async(store, mem, pages).await?;
             old_pages.saturating_mul(WASM_PAGE_SIZE)
         } else {
             0
@@ -3541,6 +3572,12 @@ async fn instantiate_and_link_dso_batch(
     for (disc, handle, mem_base, mem_size, global_scope) in batch {
         let table_base = dyn_state.indirect_table.size(&*store);
         let table_size = disc.dylink.table_size;
+        if table_base
+            .checked_add(table_size)
+            .is_none_or(|end| end >= DYN_BASE)
+        {
+            return Err("Indirect function table reached DYN_BASE".to_string());
+        }
         if table_size > 0 {
             dyn_state
                 .indirect_table
@@ -3638,10 +3675,7 @@ async fn instantiate_and_link_dso_batch(
                         imports.push(Extern::Func(dyncall_stub(&mut *store, fty)));
                         continue;
                     }
-                    if mod_name == LINUX_MODULE
-                        || mod_name == V1_SYSCALL_MODULE
-                        || (mod_name == SUBMILLI_MODULE && sym_name == "yield")
-                    {
+                    if mod_name == LINUX_MODULE {
                         if let Ok(host_ext) = linker.get(&mut *store, mod_name, sym_name) {
                             imports.push(host_ext);
                             continue;
@@ -4090,8 +4124,6 @@ async fn spawn_dynamic_image(
         saved_sp: sp_i64,
         kb_addr,
         dso_tls_bases,
-        indirect_table: Some(indirect_table),
-        kb_offset: 0,
         brk_start,
         dyn_state: Some(dyn_state),
     })
@@ -4306,10 +4338,7 @@ async fn clone_dynamic_state_for_fork(
                         imports.push(Extern::Func(dyncall_stub(&mut *store, fty)));
                         continue;
                     }
-                    if mod_name == LINUX_MODULE
-                        || mod_name == V1_SYSCALL_MODULE
-                        || (mod_name == SUBMILLI_MODULE && sym_name == "yield")
-                    {
+                    if mod_name == LINUX_MODULE {
                         if let Ok(host_ext) = linker.get(&mut *store, mod_name, sym_name) {
                             imports.push(host_ext);
                             continue;
@@ -4779,7 +4808,7 @@ async fn handle_dlopen_request(
         let _ = zero_dirty_range(&mut *store, mem, addr, alloc_bytes);
         addr
     } else {
-        match mem.grow_async(&mut *store, needed_pages).await {
+        match kernel_memory_grow_async(store, mem, needed_pages).await {
             Ok(old_pages) => old_pages.saturating_mul(WASM_PAGE_SIZE),
             Err(e) => {
                 if let Some(p) = store.data_mut().processes.get_mut(&pid) {
@@ -5139,7 +5168,7 @@ fn intern_dladdr_string(
         zero_dirty_range(&mut *caller, mem, a, alloc_bytes)?;
         a
     } else {
-        let old = mem.grow_on_fiber(&mut *caller, pages).map_err(|_| Errno::Enomem)?;
+        let old = kernel_memory_grow_on_fiber(caller, mem, pages).map_err(|_| Errno::Enomem)?;
         old.saturating_mul(WASM_PAGE_SIZE)
     };
     guest_write(caller, mem, addr, &bytes)?;
@@ -5319,50 +5348,8 @@ async fn instantiate_with_memory(
     Ok((instance, kb_global))
 }
 
-/// Place a v2 thread's kernel block at the start of its frame-buffer region, the layout
-/// dynamically linked threads already use, and publish its address in the instance's global.
-fn place_static_kernel_block(
-    store: &mut Store<StoreState>,
-    mem: Memory,
-    kb_global: Global,
-    frame_buf_start: u64,
-    frame_buf_end: u64,
-) -> Result<u64, KernelError> {
-    let kb_addr = frame_buf_start;
-    let _ = store_write_bytes(store, mem, kb_addr, &[0_u8; 128]);
-    init_kernel_block_at(
-        &mut *store,
-        mem,
-        kb_addr,
-        frame_buf_start.saturating_add(DYNAMIC_KB_BYTES),
-        frame_buf_end,
-    )?;
-    kb_global.set(&mut *store, Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())))?;
-    Ok(kb_addr)
-}
-
 fn register_syscalls(linker: &mut Linker<StoreState>) -> Result<(), KernelError> {
     let engine = linker.engine().clone();
-    // Transitional ABI v1 `submilli.yield` and `wali.SYS_*` bindings remain until M0-13/M0-19.
-    let yield_ty = FuncType::new(&engine, [], []);
-    linker.func_new(SUBMILLI_MODULE, "yield", yield_ty, |mut caller, _args, _results| {
-        let _ = check_and_deliver_signals(&mut caller, false, false)?;
-        caller.suspend_fiber()?;
-        Ok(())
-    })?;
-    let vfork_ty = FuncType::new(&engine, [], [ValType::I64]);
-    linker.func_new(
-        V1_SYSCALL_MODULE,
-        "SYS_vfork",
-        vfork_ty,
-        |mut caller, args, results| {
-            let ret = dispatch_syscall(&mut caller, "SYS_vfork", None, args)?;
-            if let Some(slot) = results.first_mut() {
-                *slot = Val::I64(ret);
-            }
-            Ok(())
-        },
-    )?;
     for spec in SYSCALL_SPECS {
         let params: Vec<ValType> = spec
             .params
@@ -5372,7 +5359,7 @@ fn register_syscalls(linker: &mut Linker<StoreState>) -> Result<(), KernelError>
                 WasmScalar::I64 => ValType::I64,
             })
             .collect();
-        let func_ty = FuncType::new(&engine, params.clone(), [ValType::I64]);
+        let func_ty = FuncType::new(&engine, params, [ValType::I64]);
         let nr_opt = spec.nr;
         let import_name = spec.import_name;
 
@@ -5380,25 +5367,6 @@ fn register_syscalls(linker: &mut Linker<StoreState>) -> Result<(), KernelError>
             LINUX_MODULE,
             import_name,
             func_ty,
-            move |mut caller, args, results| {
-                let ret = dispatch_syscall(&mut caller, import_name, nr_opt, args)?;
-                if let Some(slot) = results.first_mut() {
-                    *slot = Val::I64(ret);
-                }
-                Ok(())
-            },
-        )?;
-
-        // Transitional v1 alias under `"wali"`: `SYS_rt_sigreturn` took 0 arguments in v1.
-        let v1_ty = if import_name == "SYS_rt_sigreturn" {
-            FuncType::new(&engine, [], [ValType::I64])
-        } else {
-            FuncType::new(&engine, params, [ValType::I64])
-        };
-        linker.func_new(
-            V1_SYSCALL_MODULE,
-            import_name,
-            v1_ty,
             move |mut caller, args, results| {
                 let ret = dispatch_syscall(&mut caller, import_name, nr_opt, args)?;
                 if let Some(slot) = results.first_mut() {
@@ -5434,25 +5402,20 @@ fn arg_u64(args: &[Val], idx: usize) -> u64 {
     }
 }
 
-/// Delivers any pending unmasked signals on the calling thread's fiber.
-/// Returns `Ok(true)` if a caught signal interrupted a blocking wait (`EINTR`).
+/// Applies default actions for pending unmasked signals on the calling thread's fiber.
+/// Handled signals remain pending for libc (`SYS_sigdeliver`); returns `Ok(true)` if a caught
+/// signal interrupted a blocking wait.
 fn check_and_deliver_signals(
     caller: &mut Caller<'_, StoreState>,
     in_blocking_wait: bool,
     always_interrupt: bool,
 ) -> wasmtime::Result<bool> {
-    let mut interrupted = false;
     loop {
         let next_sig = {
             let s = caller.data_mut();
             let cur_pid = s.current_pid;
             let cur_tid = s.current_tid;
-            let (Some(sig_blocked), Some(table_opt)) = s
-                .threads
-                .get(&cur_tid)
-                .map(|t| (Some(t.sig_blocked), Some(t.indirect_table)))
-                .unwrap_or((None, None))
-            else {
+            let Some(sig_blocked) = s.threads.get(&cur_tid).map(|t| t.sig_blocked) else {
                 return Ok(false);
             };
             // ABI v2: a signal with a handler is not taken here. It stays pending until libc
@@ -5478,9 +5441,9 @@ fn check_and_deliver_signals(
                 .get(&cur_pid)
                 .and_then(|p| p.sig_actions.get(sig))
                 .unwrap_or_default();
-            (sig, act, table_opt)
+            (sig, act)
         };
-        let (sig, act, table_opt) = next_sig;
+        let (sig, act) = next_sig;
 
         if sig == SIGKILL {
             if let Ok(p) = caller.data_mut().active_proc_mut() {
@@ -5517,61 +5480,12 @@ fn check_and_deliver_signals(
                 DefaultSignalAction::Stop => continue,
             }
         }
-
-        // Invoke user C signal handler (`handler >= 2`) through `__indirect_function_table`!
-        let saved_blocked = {
-            let s = caller.data_mut();
-            let cur_pid = s.current_pid;
-            let cur_tid = s.current_tid;
-            if (act.flags & SA_RESETHAND) != 0 {
-                if let Some(p) = s.processes.get_mut(&cur_pid) {
-                    let _ = p.sig_actions.set(sig, KSigAction::default());
-                }
-            }
-            if let Some(t) = s.threads.get_mut(&cur_tid) {
-                let old = t.sig_blocked;
-                t.sig_blocked |= act.mask;
-                if (act.flags & SA_NODEFER) == 0 {
-                    t.sig_blocked |= sig_bit(sig);
-                }
-                old
-            } else {
-                0
-            }
-        };
-
-        if let Some(table) = table_opt {
-            if let Some(wasmtime::Ref::Func(Some(func))) = table.get(&mut *caller, act.handler) {
-                let call_res = if (act.flags & SA_SIGINFO) != 0 {
-                    func.call_on_fiber(
-                        &mut *caller,
-                        &[Val::I32(i32::from(sig)), Val::I64(0), Val::I64(0)],
-                        &mut [],
-                    )
-                } else {
-                    func.call_on_fiber(&mut *caller, &[Val::I32(i32::from(sig))], &mut [])
-                };
-                // Propagate `ThrownException` (`siglongjmp` out of signal handler!) directly back to Wasm!
-                if let Err(err) = call_res {
-                    if let Ok(t) = caller.data_mut().active_thread_mut() {
-                        t.sig_blocked = saved_blocked;
-                    }
-                    return Err(err);
-                }
-            }
-        }
-
-        if let Ok(t) = caller.data_mut().active_thread_mut() {
-            t.sig_blocked = saved_blocked;
-        }
-        if in_blocking_wait && (always_interrupt || (act.flags & SA_RESTART) == 0) {
-            interrupted = true;
-        }
     }
-    if signals_v2::interrupts_wait(caller, in_blocking_wait, always_interrupt) {
-        interrupted = true;
-    }
-    Ok(interrupted)
+    Ok(signals_v2::interrupts_wait(
+        caller,
+        in_blocking_wait,
+        always_interrupt,
+    ))
 }
 
 fn dispatch_syscall(
@@ -5594,11 +5508,8 @@ fn dispatch_syscall_inner(
 
     match import_name {
         "SYS_sigdeliver" => return signals_v2::sys_sigdeliver(caller, arg_u64(args, 0)),
-        // ABI v2 passes the signal frame; the v1 form takes no argument and falls through.
-        "SYS_rt_sigreturn" if arg_u64(args, 0) != 0 => {
-            return signals_v2::sys_rt_sigreturn(caller, arg_u64(args, 0));
-        }
-        "SYS_fork" | "SYS_vfork" => return sys_fork(caller, ForkRequest::default()),
+        "SYS_rt_sigreturn" => return signals_v2::sys_rt_sigreturn(caller, arg_u64(args, 0)),
+        "SYS_fork" => return sys_fork(caller, ForkRequest::default()),
         "SYS_clone" => {
             let flags = arg_u64(args, 0);
             let child_stack = arg_u64(args, 1);
@@ -5690,31 +5601,20 @@ fn sys_fork(caller: &mut Caller<'_, StoreState>, req: ForkRequest) -> wasmtime::
     if signals_v2::fork_refused_in_handler(caller) {
         return Ok(Errno::Enosys.to_syscall_ret());
     }
-    let (mem, tls_global_opt, explicit_kb_addr, kb_offset) = {
+    let (mem, kb_addr) = {
         let s = caller.data_mut();
-        let Ok(mem_and_kb) = s.active_proc().map(|p| (p.memory, p.kb_offset)) else {
+        let Ok(mem) = s.active_proc().map(|p| p.memory) else {
             return Ok(Errno::Esrch.to_syscall_ret());
         };
         let Ok(t) = s.active_thread_mut() else {
             return Ok(Errno::Esrch.to_syscall_ret());
         };
         t.fork_requested = Some(req);
-        (mem_and_kb.0, t.tls_base, t.kb_addr, mem_and_kb.1)
+        (mem, t.kb_addr)
     };
-    let kb_addr = if explicit_kb_addr != 0 {
-        explicit_kb_addr
-    } else if let Some(tls_global) = tls_global_opt {
-        let tls_val = u64::from_ne_bytes(
-            tls_global
-                .get(&mut *caller)
-                .i64()
-                .unwrap_or(0)
-                .to_ne_bytes(),
-        );
-        tls_val.saturating_add(kb_offset)
-    } else {
+    if kb_addr == 0 {
         return Ok(Errno::Efault.to_syscall_ret());
-    };
+    }
     let Ok(state_off) = usize::try_from(kb_addr.saturating_add(kernel_block::STATE_OFFSET)) else {
         return Ok(Errno::Efault.to_syscall_ret());
     };
@@ -6087,7 +5987,7 @@ fn dispatch_by_nr(
         // rt_sigpending(set_ptr, sigsetsize)
         136 => Ok(sys_rt_sigpending(caller, arg_u64(args, 0), arg_u64(args, 1))),
         // rt_sigreturn(frame)
-        139 => Ok(Ok(0)),
+        139 => signals_v2::sys_rt_sigreturn(caller, arg_u64(args, 0)).map(Ok),
         // setregid..setresgid / getresuid / getresgid / setfsuid / setfsgid / getgroups / setgroups
         143..=147 | 149 | 151 | 152 | 158 | 159 => Ok(Ok(0)),
         148 | 150 => Ok(sys_getresugid(
@@ -6264,6 +6164,17 @@ fn dispatch_by_nr(
         )),
         227 => Ok(sys_msync(caller, arg_u64(args, 0), arg_u64(args, 1))),
         226 | 233 => Ok(Ok(0)),
+        // riscv_hwprobe(pairs, pair_count, cpusetsize, cpus, flags) -> ENOSYS until M4
+        nr::RISCV_HWPROBE => Ok(Err(Errno::Enosys)),
+        // riscv_flush_icache(start, end, flags) -> no-op (`docs/abi.md` §12.5)
+        nr::RISCV_FLUSH_ICACHE => {
+            let flags = arg_u64(args, 2);
+            if flags == 0 || flags == SYS_RISCV_FLUSH_ICACHE_LOCAL {
+                Ok(Ok(0))
+            } else {
+                Ok(Err(Errno::Einval))
+            }
+        }
         // wait4(pid, status_ptr, options, rusage)
         260 => sys_wait4(
             caller,
@@ -8802,11 +8713,7 @@ fn sys_rt_sigsuspend(
         if check_and_deliver_signals(caller, true, true)? {
             // ABI v2: the handler has not run yet. It runs under the temporary mask, and
             // `rt_sigreturn` restores the original one from the frame.
-            if !signals_v2::stash_suspend_mask(caller, saved_blocked) {
-                if let Ok(t) = caller.data_mut().active_thread_mut() {
-                    t.sig_blocked = saved_blocked;
-                }
-            }
+            signals_v2::stash_suspend_mask(caller, saved_blocked);
             return Ok(Err(Errno::Eintr));
         }
         caller.data_mut().set_active_wait(WaitReason::WaitChild);
@@ -10047,7 +9954,7 @@ fn sys_brk(caller: &mut Caller<'_, StoreState>, requested: u64) -> Result<i64, E
     let cur_pages = mem.size(&*caller);
     if needed_pages > cur_pages {
         let delta = needed_pages.saturating_sub(cur_pages);
-        if mem.grow_on_fiber(&mut *caller, delta).is_err() {
+        if kernel_memory_grow_on_fiber(caller, mem, delta).is_err() {
             return Ok(i64::try_from(cur_brk).unwrap_or(0));
         }
     }
@@ -10318,7 +10225,7 @@ fn sys_mmap(
                 / WASM_PAGE_SIZE;
             let cur_pages = mem.size(&*caller);
             if needed_pages > cur_pages {
-                mem.grow_on_fiber(&mut *caller, needed_pages.saturating_sub(cur_pages))
+                kernel_memory_grow_on_fiber(caller, mem, needed_pages.saturating_sub(cur_pages))
                     .map_err(|_| Errno::Enomem)?;
             }
         }
@@ -10341,8 +10248,7 @@ fn sys_mmap(
             zero_dirty_range(&mut *caller, mem, reused_addr, alloc_bytes)?;
             reused_addr
         } else {
-            let old_pages = mem
-                .grow_on_fiber(&mut *caller, pages)
+            let old_pages = kernel_memory_grow_on_fiber(caller, mem, pages)
                 .map_err(|_| Errno::Enomem)?;
             old_pages.saturating_mul(WASM_PAGE_SIZE)
         };
@@ -10513,6 +10419,7 @@ fn extract_target_header(wasm: &[u8]) -> Result<TargetHeader, KernelError> {
         return Err(KernelError::InvalidBinary(Errno::Enoexec));
     }
     let mut pos = 8_usize;
+    let mut header: Option<TargetHeader> = None;
     while let Some(&sec_id) = wasm.get(pos) {
         pos = pos.saturating_add(1);
         let (sec_len_u64, next_pos) = read_uleb128(wasm, pos)?;
@@ -10521,6 +10428,9 @@ fn extract_target_header(wasm: &[u8]) -> Result<TargetHeader, KernelError> {
         let sec_end = next_pos
             .checked_add(sec_len)
             .ok_or(KernelError::InvalidBinary(Errno::Enoexec))?;
+        if sec_end > wasm.len() {
+            return Err(KernelError::InvalidBinary(Errno::Enoexec));
+        }
         if sec_id == 0 {
             let (name_len_u64, name_start) = read_uleb128(wasm, next_pos)?;
             let name_len = usize::try_from(name_len_u64)
@@ -10536,40 +10446,95 @@ fn extract_target_header(wasm: &[u8]) -> Result<TargetHeader, KernelError> {
                     let payload = wasm
                         .get(name_end..sec_end)
                         .ok_or(KernelError::InvalidBinary(Errno::Enoexec))?;
-                    return decode_target_header_compat(payload).map_err(KernelError::InvalidBinary);
+                    header = Some(
+                        TargetHeader::decode(payload).map_err(KernelError::InvalidBinary)?,
+                    );
                 }
+            }
+        } else if sec_id == 5 {
+            // `docs/abi.md` §2.1: a module must not define a memory of its own.
+            let (mem_count, _) = read_uleb128(wasm, next_pos)?;
+            if mem_count > 0 {
+                return Err(KernelError::InvalidBinary(Errno::Enoexec));
             }
         }
         pos = sec_end;
     }
-    Err(KernelError::InvalidBinary(Errno::Enoexec))
+    header.ok_or(KernelError::InvalidBinary(Errno::Enoexec))
 }
 
-/// Decode ABI v2 target headers via `wasmos_abi::TargetHeader::decode`, falling back
-/// to the legacy ABI v1 16-byte layout for committed v1 fixtures until M0-13/M0-19.
-fn decode_target_header_compat(payload: &[u8]) -> Result<TargetHeader, Errno> {
-    if let Ok(hdr) = TargetHeader::decode(payload) {
-        return Ok(hdr);
+fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), KernelError> {
+    let _ = wasm;
+    for imp in module.imports() {
+        let mod_name = imp.module();
+        let sym_name = imp.name();
+        match imp.ty() {
+            ExternType::Memory(mty) => {
+                if !mty.is_64() || mty.is_shared() {
+                    return Err(KernelError::InvalidBinary(Errno::Enoexec));
+                }
+                if mod_name == SUBMILLI_MODULE && sym_name != SUBMILLI_MEMORY_IMPORT {
+                    return Err(KernelError::InvalidBinary(Errno::Enoexec));
+                }
+            }
+            ExternType::Table(tty) => {
+                if tty.minimum() >= DYN_BASE {
+                    return Err(KernelError::InvalidBinary(Errno::Enoexec));
+                }
+                if mod_name == SUBMILLI_MODULE || mod_name == LINUX_MODULE {
+                    return Err(KernelError::InvalidBinary(Errno::Enoexec));
+                }
+            }
+            ExternType::Global(gty) => {
+                if mod_name == SUBMILLI_MODULE {
+                    if sym_name != SUBMILLI_KERNEL_BLOCK_IMPORT
+                        || !matches!(gty.content(), ValType::I64)
+                        || gty.mutability() != Mutability::Var
+                    {
+                        return Err(KernelError::InvalidBinary(Errno::Enoexec));
+                    }
+                } else if mod_name == LINUX_MODULE {
+                    return Err(KernelError::InvalidBinary(Errno::Enoexec));
+                }
+            }
+            ExternType::Func(fty) => {
+                if mod_name == SUBMILLI_MODULE {
+                    if !is_dyncall_import(mod_name, sym_name) {
+                        return Err(KernelError::InvalidBinary(Errno::Enoexec));
+                    }
+                } else if mod_name == LINUX_MODULE {
+                    let Some(spec) = lookup_by_import_name(sym_name) else {
+                        return Err(KernelError::InvalidBinary(Errno::Enoexec));
+                    };
+                    let params_ok = fty.params().len() == spec.params.len()
+                        && fty.params().zip(spec.params.iter()).all(|(actual, expected)| {
+                            matches!(
+                                (actual, expected),
+                                (ValType::I32, WasmScalar::I32) | (ValType::I64, WasmScalar::I64)
+                            )
+                        });
+                    let results_ok = fty.results().len() == 1
+                        && matches!(fty.results().next(), Some(ValType::I64));
+                    if !params_ok || !results_ok {
+                        return Err(KernelError::InvalidBinary(Errno::Enoexec));
+                    }
+                }
+            }
+            ExternType::Tag(_) => {
+                if mod_name == SUBMILLI_MODULE || mod_name == LINUX_MODULE {
+                    return Err(KernelError::InvalidBinary(Errno::Enoexec));
+                }
+            }
+        }
     }
-    let [m0, m1, m2, m3, maj0, maj1, min0, min1, profile, flags_v1, r0, r1, r2, r3, r4, r5] =
-        *payload
-    else {
-        return Err(Errno::Enoexec);
-    };
-    if [m0, m1, m2, m3] != TARGET_MAGIC || [r0, r1, r2, r3, r4, r5] != [0; 6] {
-        return Err(Errno::Enoexec);
+    for exp in module.exports() {
+        if let ExternType::Table(tty) = exp.ty() {
+            if tty.minimum() >= DYN_BASE {
+                return Err(KernelError::InvalidBinary(Errno::Enoexec));
+            }
+        }
     }
-    let major = u16::from_le_bytes([maj0, maj1]);
-    let minor = u16::from_le_bytes([min0, min1]);
-    if major != 1 || profile != 0 || (flags_v1 & !1) != 0 {
-        return Err(Errno::Enoexec);
-    }
-    Ok(TargetHeader {
-        major,
-        minor,
-        profile,
-        flags: u32::from(flags_v1),
-    })
+    Ok(())
 }
 
 fn read_uleb128(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), KernelError> {
@@ -10593,9 +10558,9 @@ fn read_uleb128(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), KernelErro
 
 fn find_imported_memory_min(module: &Module) -> Result<u64, KernelError> {
     for imp in module.imports() {
-        if imp.module() == "submilli" && imp.name() == "memory" {
+        if imp.module() == SUBMILLI_MODULE && imp.name() == SUBMILLI_MEMORY_IMPORT {
             if let wasmtime::ExternType::Memory(mty) = imp.ty() {
-                if !mty.is_64() {
+                if !mty.is_64() || mty.is_shared() {
                     return Err(KernelError::InvalidBinary(Errno::Enoexec));
                 }
                 return Ok(mty.minimum());
@@ -10608,7 +10573,7 @@ fn find_imported_memory_min(module: &Module) -> Result<u64, KernelError> {
 fn extract_process_globals(
     store: &mut Store<StoreState>,
     instance: &Instance,
-) -> Result<(Global, Global, Option<Table>, u64), KernelError> {
+) -> Result<(Global, Global), KernelError> {
     let tls_base = match instance.get_export(&mut *store, "__tls_base") {
         Some(Extern::Global(g)) => g,
         _ => return Err(KernelError::MissingExport("__tls_base")),
@@ -10617,52 +10582,7 @@ fn extract_process_globals(
         Some(Extern::Global(g)) => g,
         _ => return Err(KernelError::MissingExport("__stack_pointer")),
     };
-    // ABI v1 only: the block is a thread-local array and this global holds its offset in
-    // the TLS block. A v2 module has no such export; the kernel allocates its block.
-    let kb_global = match instance.get_export(&mut *store, "__submilli_kernel_block") {
-        Some(Extern::Global(g)) => Some(g),
-        _ => None,
-    };
-    let indirect_table = match instance.get_export(&mut *store, "__indirect_function_table") {
-        Some(Extern::Table(t)) => Some(t),
-        _ => None,
-    };
-    let kb_offset = match kb_global {
-        Some(g) => {
-            let kb_i64 = g
-                .get(&mut *store)
-                .i64()
-                .ok_or(KernelError::MissingExport("__submilli_kernel_block"))?;
-            u64::from_ne_bytes(kb_i64.to_ne_bytes())
-        }
-        None => 0,
-    };
-    Ok((tls_base, stack_pointer, indirect_table, kb_offset))
-}
-
-fn init_kernel_block(
-    store: &mut Store<StoreState>,
-    mem: Memory,
-    tls_base: &Global,
-    kb_offset: u64,
-    buf_start: u64,
-    buf_end: u64,
-) -> Result<(), KernelError> {
-    let tls_i64 = tls_base.get(&mut *store).i64().unwrap_or(0);
-    let kb_addr = u64::from_ne_bytes(tls_i64.to_ne_bytes()).saturating_add(kb_offset);
-    let mut init = [0_u8; 40];
-    init.get_mut(8..16)
-        .ok_or(KernelError::InvalidBinary(Errno::Efault))?
-        .copy_from_slice(&buf_start.to_le_bytes());
-    init.get_mut(16..24)
-        .ok_or(KernelError::InvalidBinary(Errno::Efault))?
-        .copy_from_slice(&buf_end.to_le_bytes());
-    init.get_mut(24..32)
-        .ok_or(KernelError::InvalidBinary(Errno::Efault))?
-        .copy_from_slice(&buf_start.to_le_bytes());
-    let off = usize::try_from(kb_addr).map_err(|_| KernelError::InvalidBinary(Errno::Efault))?;
-    mem.write(&mut *store, off, &init)?;
-    Ok(())
+    Ok((tls_base, stack_pointer))
 }
 
 fn write_initial_stack(
@@ -10722,6 +10642,7 @@ fn write_initial_stack(
         (AT_EUID, 0),
         (AT_GID, 0),
         (AT_EGID, 0),
+        (AT_HWCAP, AT_HWCAP_RV64GC),
         (AT_SECURE, 0),
         (AT_RANDOM, random_ptr),
         (AT_NULL, 0),
@@ -10774,61 +10695,69 @@ mod tests {
     }
 
     #[test]
-    fn executes_non_forking_hello_with_zero_fork_instrumentation() {
-        let bytes = fs::read(fixture_bin("hello.wasm")).unwrap_or_default();
-        assert!(!bytes.is_empty(), "hello.wasm must exist");
+    fn executes_non_forking_v2_program_with_zero_fork_instrumentation() {
+        let bytes = fs::read(fixture_bin("signals/raise.wasm")).unwrap_or_default();
+        assert!(!bytes.is_empty(), "signals/raise.wasm must exist");
 
         let os = WasmOs::new(64 << 20);
         assert!(os.is_ok());
         let Ok(os) = os else { return };
 
         let compiled = os.compile(&bytes);
-        assert!(compiled.is_ok());
+        assert!(compiled.is_ok(), "compile failed: {:?}", compiled.err());
         let Ok((_mod, hdr)) = compiled else { return };
+        assert_eq!(hdr.major, 2);
         assert_eq!(hdr.flags & TargetHeader::FLAG_FORK_INSTRUMENTED, 0);
 
-        let res = run_async(os.run_command(&bytes, &["/bin/hello"], &["PATH=/bin"], b""));
-        assert!(res.is_ok(), "hello failed: {res:?}");
+        let res = run_async(os.run_command(&bytes, &["/bin/raise"], &["PATH=/bin"], b""));
+        assert!(res.is_ok(), "raise failed: {res:?}");
         let Ok(out) = res else { return };
         assert_eq!(out.exit_code, 0);
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello from Linux/wasm64!\n");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "before\nhandler\ngot 10\n"
+        );
         assert_eq!(os.budget().used(), 0, "all OS memory released on Store drop");
     }
 
     #[test]
-    fn executes_smoke_with_tls_ctors_setjmp_and_fork_in_one_store() {
-        let bytes = fs::read(fixture_bin("smoke.wasm")).unwrap_or_default();
-        assert!(!bytes.is_empty(), "smoke.wasm must exist");
+    fn executes_v2_fork_fixture_with_fork_instrumentation_in_one_store() {
+        let bytes = fs::read(fixture_bin("dyncall/fork_through_pointer.wasm")).unwrap_or_default();
+        assert!(
+            !bytes.is_empty(),
+            "dyncall/fork_through_pointer.wasm must exist"
+        );
 
         let os = WasmOs::new(128 << 20);
         assert!(os.is_ok());
         let Ok(os) = os else { return };
 
         let compiled = os.compile(&bytes);
-        assert!(compiled.is_ok());
+        assert!(compiled.is_ok(), "compile failed: {:?}", compiled.err());
         let Ok((_mod, hdr)) = compiled else { return };
+        assert_eq!(hdr.major, 2);
         assert_ne!(hdr.flags & TargetHeader::FLAG_FORK_INSTRUMENTED, 0);
 
-        let res = run_async(os.run_command(&bytes, &["/bin/smoke", "arg1"], &["USER=root"], b""));
-        assert!(res.is_ok(), "smoke failed: {res:?}");
+        let res = run_async(os.run_command(
+            &bytes,
+            &["/bin/fork_through_pointer"],
+            &["USER=root"],
+            b"",
+        ));
+        assert!(res.is_ok(), "fork_through_pointer failed: {res:?}");
         let Ok(out) = res else { return };
         assert_eq!(out.exit_code, 0);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stdout.contains("child: tls=42 jumped=7 linux=396288 sys=Linux\n"),
-            "unexpected stdout: {stdout}"
-        );
-        assert!(
-            stdout.contains("parent: argc=2 argv0=/bin/smoke child=2 tls=42 jumped=7 errno=0\n"),
-            "unexpected stdout: {stdout}"
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "child\nparent: child exited with 7\n"
         );
         assert_eq!(os.budget().used(), 0);
     }
 
     #[test]
     fn executes_busybox_vfs_shebang_and_concurrent_tty_pipeline_in_one_store() {
-        let bytes = fs::read(fixture_bin("busybox.wasm")).unwrap_or_default();
-        assert!(!bytes.is_empty(), "busybox.wasm must exist");
+        let bytes = fs::read(fixture_bin("dyncall/busybox-v2.wasm")).unwrap_or_default();
+        assert!(!bytes.is_empty(), "dyncall/busybox-v2.wasm must exist");
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -10871,7 +10800,7 @@ mod tests {
         let cfg = VmRunConfig {
             base_image: base,
             binds: Vec::new(),
-            argv: vec!["/bin/bash".to_string()],
+            argv: vec!["/bin/sh".to_string()],
             env: vec![
                 "PATH=/usr/bin:/bin".to_string(),
                 "HOME=/root".to_string(),
@@ -10954,13 +10883,21 @@ mod tests {
     fn build_preemptive_thread_test_wasm() -> Vec<u8> {
         let mut wasm = b"\0asm\x01\0\0\0".to_vec();
 
-        // Custom section: `submilli.target`
+        // Custom section: `submilli.target` (ABI v2)
         let mut custom = Vec::new();
         push_str(&mut custom, "submilli.target");
-        custom.extend_from_slice(b"smli\x01\0\0\0\0\0\0\0\0\0\0\0");
+        custom.extend_from_slice(
+            &TargetHeader {
+                major: 2,
+                minor: 0,
+                profile: 0,
+                flags: 0,
+            }
+            .encode(),
+        );
         push_section(&mut wasm, 0, &custom);
 
-        // Type section (9 function types: 0..=8)
+        // Type section (8 function types: 0..=7)
         let sigs: &[(&[u8], &[u8])] = &[
             (&[0x7e, 0x7e, 0x7e, 0x7e, 0x7e], &[0x7e]), // 0: SYS_thread_clone
             (&[0x7e, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f], &[0x7e]), // 1: SYS_futex
@@ -10982,14 +10919,20 @@ mod tests {
         }
         push_section(&mut wasm, 1, &types);
 
-        // Import section: submilli.memory (memory64 min=4) + 7 wali imports (funcs 0..=6)
+        // Import section: submilli.memory (memory64 min=4) + submilli.__kernel_block + 7 linux imports (funcs 0..=6)
         let mut imps = Vec::new();
-        push_uleb(&mut imps, 8);
+        push_uleb(&mut imps, 9);
         push_str(&mut imps, "submilli");
         push_str(&mut imps, "memory");
         imps.push(0x02); // memory
         imps.push(0x04); // memory64 flag (no max)
         push_uleb(&mut imps, 4);
+
+        push_str(&mut imps, "submilli");
+        push_str(&mut imps, "__kernel_block");
+        imps.push(0x03); // global
+        imps.push(0x7e); // i64
+        imps.push(0x01); // mut
 
         let func_imps: &[(&str, u64)] = &[
             ("SYS_thread_clone", 0),
@@ -11001,7 +10944,7 @@ mod tests {
             ("SYS_exit_group", 5),
         ];
         for &(name, ty_idx) in func_imps {
-            push_str(&mut imps, "wali");
+            push_str(&mut imps, "linux");
             push_str(&mut imps, name);
             imps.push(0x00);
             push_uleb(&mut imps, ty_idx);
@@ -11016,10 +10959,10 @@ mod tests {
         push_uleb(&mut funcs, 7);
         push_section(&mut wasm, 3, &funcs);
 
-        // Global section: 0=__stack_pointer (0x3_0000), 1=__tls_base (0x1_0000), 2=__submilli_kernel_block (0)
+        // Global section: 0=imported __kernel_block, 1=__stack_pointer (0x3_0000), 2=__tls_base (0x1_0000)
         let mut globs = Vec::new();
-        push_uleb(&mut globs, 3);
-        for init_val in [0x3_0000_i64, 0x1_0000_i64, 0_i64] {
+        push_uleb(&mut globs, 2);
+        for init_val in [0x3_0000_i64, 0x1_0000_i64] {
             globs.extend_from_slice(&[0x7e, 0x01, 0x42]);
             push_sleb(&mut globs, init_val);
             globs.push(0x0b);
@@ -11028,14 +10971,13 @@ mod tests {
 
         // Export section
         let mut exps = Vec::new();
-        push_uleb(&mut exps, 6);
+        push_uleb(&mut exps, 5);
         for (name, kind, idx) in [
             ("_start", 0x00_u8, 7_u64),
             ("__submilli_thread_start", 0x00, 8),
             ("__wasm_init_tls", 0x00, 9),
-            ("__stack_pointer", 0x03, 0),
-            ("__tls_base", 0x03, 1),
-            ("__submilli_kernel_block", 0x03, 2),
+            ("__stack_pointer", 0x03, 1),
+            ("__tls_base", 0x03, 2),
         ] {
             push_str(&mut exps, name);
             exps.push(kind);
@@ -11178,8 +11120,8 @@ mod tests {
         f8.push(0x1a);
         f8.push(0x0b);
 
-        // Func 9: `__wasm_init_tls(addr: i64)` -> `__tls_base = addr`
-        let f9 = vec![0x00, 0x20, 0x00, 0x24, 0x01, 0x0b];
+        // Func 9: `__wasm_init_tls(addr: i64)` -> `__tls_base` (global 2) = addr
+        let f9 = vec![0x00, 0x20, 0x00, 0x24, 0x02, 0x0b];
 
         let mut code = Vec::new();
         push_uleb(&mut code, 3);
@@ -11206,16 +11148,264 @@ mod tests {
         assert_eq!(os.budget().used(), 0, "all thread + Store memory released");
     }
 
+    fn push_dylink0_section(wasm: &mut Vec<u8>, mem_size: u64, table_size: u64, needed: &[&str]) {
+        let mut payload = Vec::new();
+        let mut mem_sub = Vec::new();
+        push_uleb(&mut mem_sub, mem_size);
+        push_uleb(&mut mem_sub, 4); // align 16
+        push_uleb(&mut mem_sub, table_size);
+        push_uleb(&mut mem_sub, 0);
+        payload.push(1); // WASM_DYLINK_MEM_INFO
+        push_uleb(&mut payload, u64::try_from(mem_sub.len()).unwrap_or(0));
+        payload.extend_from_slice(&mem_sub);
+
+        if !needed.is_empty() {
+            let mut need_sub = Vec::new();
+            push_uleb(&mut need_sub, u64::try_from(needed.len()).unwrap_or(0));
+            for &dep in needed {
+                push_str(&mut need_sub, dep);
+            }
+            payload.push(2); // WASM_DYLINK_NEEDED
+            push_uleb(&mut payload, u64::try_from(need_sub.len()).unwrap_or(0));
+            payload.extend_from_slice(&need_sub);
+        }
+
+        let mut custom = Vec::new();
+        push_str(&mut custom, "dylink.0");
+        custom.extend_from_slice(&payload);
+        push_section(wasm, 0, &custom);
+    }
+
+    fn push_target_v2_section(wasm: &mut Vec<u8>, flags: u32) {
+        let mut custom = Vec::new();
+        push_str(&mut custom, "submilli.target");
+        custom.extend_from_slice(
+            &TargetHeader {
+                major: 2,
+                minor: 0,
+                profile: 0,
+                flags,
+            }
+            .encode(),
+        );
+        push_section(wasm, 0, &custom);
+    }
+
     #[test]
-    fn executes_dynamic_pie_libc_so_dlopen_threads_setjmp_and_fork() {
-        let fix_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dylink");
-        let libc_so = fs::read(fix_dir.join("libc.so")).unwrap_or_default();
-        let mathx_so = fs::read(fix_dir.join("libmathx.so")).unwrap_or_default();
-        let plugin_so = fs::read(fix_dir.join("libplugin.so")).unwrap_or_default();
-        let app_pie = fs::read(fix_dir.join("app_pie.wasm")).unwrap_or_default();
-        assert!(!libc_so.is_empty(), "libc.so fixture must exist");
-        assert!(!app_pie.is_empty(), "app_pie.wasm fixture must exist");
-        assert!(crate::dylink::has_dylink_section(&libc_so));
+    fn executes_v2_dynamic_pie_shared_library_and_dlopen() {
+        // Build two ABI v2 `dylink.0` modules:
+        // 1. `/usr/lib/libmathx.so`: exports `add_ten(i32) -> i32`
+        // 2. `/opt/plugins/libplugin.so`: loaded via `linux.SYS_dlopen` + `linux.SYS_dlsym`, exports `mul_three(i32) -> i32`
+        // 3. `/usr/bin/app_pie`: `-pie` main executable with `DT_NEEDED: libmathx.so`, calls
+        //    `add_ten(4)` (14), `dlopen("libplugin.so")` + `dlsym("mul_three")` -> `call_indirect(14)` = 42,
+        //    verifies `submilli.__kernel_block != 0`, and prints "DYLINK_V2_OK:42\n" (exiting 0).
+        let build_lib = |export_name: &str, body_ops: &[u8]| -> Vec<u8> {
+            let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+            push_dylink0_section(&mut wasm, 64, 0, &[]);
+            push_target_v2_section(&mut wasm, 0);
+
+            // Type 0: (i32) -> (i32)
+            let mut types = Vec::new();
+            push_uleb(&mut types, 1);
+            types.extend_from_slice(&[0x60, 0x01, 0x7f, 0x01, 0x7f]);
+            push_section(&mut wasm, 1, &types);
+
+            // Imports: submilli.memory, env.__indirect_function_table, env.__memory_base, env.__table_base,
+            //          env.__stack_pointer, submilli.__kernel_block
+            let mut imps = Vec::new();
+            push_uleb(&mut imps, 6);
+            push_str(&mut imps, "submilli");
+            push_str(&mut imps, "memory");
+            imps.extend_from_slice(&[0x02, 0x04, 0x00]);
+            push_str(&mut imps, "env");
+            push_str(&mut imps, "__indirect_function_table");
+            imps.extend_from_slice(&[0x01, 0x70, 0x04, 0x00]);
+            for (m, n, mutable) in [
+                ("env", "__memory_base", 0x00_u8),
+                ("env", "__table_base", 0x00),
+                ("env", "__stack_pointer", 0x01),
+                ("submilli", "__kernel_block", 0x01),
+            ] {
+                push_str(&mut imps, m);
+                push_str(&mut imps, n);
+                imps.extend_from_slice(&[0x03, 0x7e, mutable]);
+            }
+            push_section(&mut wasm, 2, &imps);
+
+            // Func 0: export_name
+            push_section(&mut wasm, 3, &[1, 0]);
+            let mut exps = Vec::new();
+            push_uleb(&mut exps, 1);
+            push_str(&mut exps, export_name);
+            exps.extend_from_slice(&[0x00, 0x00]);
+            push_section(&mut wasm, 7, &exps);
+
+            let mut body = vec![0x00];
+            body.extend_from_slice(body_ops);
+            body.push(0x0b);
+            let mut code = Vec::new();
+            push_uleb(&mut code, 1);
+            push_uleb(&mut code, u64::try_from(body.len()).unwrap_or(0));
+            code.extend_from_slice(&body);
+            push_section(&mut wasm, 10, &code);
+            wasm
+        };
+
+        // local.get 0; i32.const 10; i32.add
+        let mathx_so = build_lib("add_ten", &[0x20, 0x00, 0x41, 10, 0x6a]);
+        // local.get 0; i32.const 3; i32.mul
+        let plugin_so = build_lib("mul_three", &[0x20, 0x00, 0x41, 3, 0x6c]);
+
+        // Main PIE executable
+        let mut app_pie = b"\0asm\x01\0\0\0".to_vec();
+        push_dylink0_section(&mut app_pie, 256, 0, &["libmathx.so"]);
+        push_target_v2_section(&mut app_pie, 0);
+
+        let sigs: &[(&[u8], &[u8])] = &[
+            (&[0x7f], &[0x7f]),                               // 0: (i32) -> (i32)
+            (&[0x7e, 0x7f, 0x7e, 0x7e, 0x7e, 0x7e], &[0x7e]), // 1: SYS_dlopen
+            (&[0x7e, 0x7e, 0x7e, 0x7e, 0x7e], &[0x7e]),       // 2: SYS_dlsym
+            (&[0x7f, 0x7e, 0x7e], &[0x7e]),                   // 3: SYS_write
+            (&[0x7f], &[0x7e]),                               // 4: SYS_exit_group
+            (&[], &[]),                                       // 5: _start
+        ];
+        let mut types = Vec::new();
+        push_uleb(&mut types, u64::try_from(sigs.len()).unwrap_or(0));
+        for (params, results) in sigs {
+            types.push(0x60);
+            push_uleb(&mut types, u64::try_from(params.len()).unwrap_or(0));
+            types.extend_from_slice(params);
+            push_uleb(&mut types, u64::try_from(results.len()).unwrap_or(0));
+            types.extend_from_slice(results);
+        }
+        push_section(&mut app_pie, 1, &types);
+
+        let mut imps = Vec::new();
+        push_uleb(&mut imps, 11);
+        push_str(&mut imps, "submilli");
+        push_str(&mut imps, "memory");
+        imps.extend_from_slice(&[0x02, 0x04, 0x00]);
+        push_str(&mut imps, "env");
+        push_str(&mut imps, "__indirect_function_table");
+        imps.extend_from_slice(&[0x01, 0x70, 0x04, 0x00]);
+        // Globals: 0=__memory_base, 1=__table_base, 2=__stack_pointer, 3=submilli.__kernel_block
+        for (m, n, mutable) in [
+            ("env", "__memory_base", 0x00_u8),
+            ("env", "__table_base", 0x00),
+            ("env", "__stack_pointer", 0x01),
+            ("submilli", "__kernel_block", 0x01),
+        ] {
+            push_str(&mut imps, m);
+            push_str(&mut imps, n);
+            imps.extend_from_slice(&[0x03, 0x7e, mutable]);
+        }
+        // Funcs: 0=env.add_ten, 1=linux.SYS_dlopen, 2=linux.SYS_dlsym, 3=linux.SYS_write, 4=linux.SYS_exit_group
+        for (m, n, ty) in [
+            ("env", "add_ten", 0_u64),
+            ("linux", "SYS_dlopen", 1),
+            ("linux", "SYS_dlsym", 2),
+            ("linux", "SYS_write", 3),
+            ("linux", "SYS_exit_group", 4),
+        ] {
+            push_str(&mut imps, m);
+            push_str(&mut imps, n);
+            imps.push(0x00);
+            push_uleb(&mut imps, ty);
+        }
+        push_section(&mut app_pie, 2, &imps);
+
+        // Func 5 = _start
+        push_section(&mut app_pie, 3, &[1, 5]);
+        let mut exps = Vec::new();
+        push_uleb(&mut exps, 1);
+        push_str(&mut exps, "_start");
+        exps.extend_from_slice(&[0x00, 0x05]);
+        push_section(&mut app_pie, 7, &exps);
+
+        // Data layout at `__memory_base`:
+        // +0:   "libplugin.so\0" (13 bytes)
+        // +32:  "mul_three\0" (10 bytes)
+        // +64:  "DYLINK_V2_OK\n" (13 bytes)
+        // +96:  dlsym out slot (8 bytes)
+        // +128: ctors buf (64 bytes)
+        // +192: err buf (64 bytes)
+        let mut body = Vec::new();
+        // Locals: 0=handle(i64), 1=slot(i64), 2=res(i32)
+        push_uleb(&mut body, 2);
+        push_uleb(&mut body, 2);
+        body.push(0x7e);
+        push_uleb(&mut body, 1);
+        body.push(0x7f);
+        // Check `submilli.__kernel_block` (global 3) != 0
+        body.extend_from_slice(&[0x23, 0x03, 0x50, 0x04, 0x40, 0x41, 10, 0x10, 4, 0x1a, 0x0b]);
+        // handle = SYS_dlopen(mem_base + 0, RTLD_NOW=2, mem_base + 128, 8, mem_base + 192, 64)
+        body.extend_from_slice(&[0x23, 0x00]); // mem_base
+        body.extend_from_slice(&[0x41, 2]); // RTLD_NOW
+        body.extend_from_slice(&[0x23, 0x00, 0x42]);
+        push_sleb(&mut body, 128);
+        body.push(0x7c);
+        body.extend_from_slice(&[0x42, 8]);
+        body.extend_from_slice(&[0x23, 0x00, 0x42]);
+        push_sleb(&mut body, 192);
+        body.push(0x7c);
+        body.extend_from_slice(&[0x42]);
+        push_sleb(&mut body, 64);
+        body.extend_from_slice(&[0x10, 1, 0x22, 0x00]); // call SYS_dlopen; local.tee 0
+        body.extend_from_slice(&[0x42, 0, 0x57, 0x04, 0x40, 0x41, 11, 0x10, 4, 0x1a, 0x0b]); // if handle <= 0 exit(11)
+        // SYS_dlsym(handle, mem_base + 32, mem_base + 96, mem_base + 192, 64)
+        body.extend_from_slice(&[0x20, 0x00]);
+        body.extend_from_slice(&[0x23, 0x00, 0x42, 32, 0x7c]);
+        body.extend_from_slice(&[0x23, 0x00, 0x42]);
+        push_sleb(&mut body, 96);
+        body.push(0x7c);
+        body.extend_from_slice(&[0x23, 0x00, 0x42]);
+        push_sleb(&mut body, 192);
+        body.push(0x7c);
+        body.extend_from_slice(&[0x42]);
+        push_sleb(&mut body, 64);
+        body.extend_from_slice(&[0x10, 2, 0x42, 0, 0x52, 0x04, 0x40, 0x41, 12, 0x10, 4, 0x1a, 0x0b]);
+        // slot = i64.load(mem_base + 96)
+        body.extend_from_slice(&[0x23, 0x00, 0x29, 3]);
+        push_uleb(&mut body, 96);
+        body.extend_from_slice(&[0x21, 0x01]);
+        // res = call_indirect[type 0](add_ten(4), slot) -> (4 + 10) * 3 = 42
+        body.extend_from_slice(&[0x41, 4, 0x10, 0, 0x20, 0x01, 0x11, 0x00, 0x00, 0x22, 0x02]);
+        body.extend_from_slice(&[0x41, 42, 0x47, 0x04, 0x40, 0x41, 13, 0x10, 4, 0x1a, 0x0b]);
+        // SYS_write(1, mem_base + 64, 13)
+        body.extend_from_slice(&[0x41, 1, 0x23, 0x00, 0x42]);
+        push_sleb(&mut body, 64);
+        body.push(0x7c);
+        body.extend_from_slice(&[0x42, 13, 0x10, 3, 0x1a]);
+        // SYS_exit_group(0)
+        body.extend_from_slice(&[0x41, 0, 0x10, 4, 0x1a, 0x0b]);
+
+        let mut code = Vec::new();
+        push_uleb(&mut code, 1);
+        push_uleb(&mut code, u64::try_from(body.len()).unwrap_or(0));
+        code.extend_from_slice(&body);
+        push_section(&mut app_pie, 10, &code);
+
+        // Active data segments relative to `__memory_base` (global 0)
+        let mut data = Vec::new();
+        push_uleb(&mut data, 3);
+        for (off, bytes) in [
+            (0_i64, b"libplugin.so\0".as_slice()),
+            (32, b"mul_three\0".as_slice()),
+            (64, b"DYLINK_V2_OK\n".as_slice()),
+        ] {
+            data.push(0x00); // active memory 0
+            data.extend_from_slice(&[0x23, 0x00]); // global.get __memory_base
+            if off != 0 {
+                data.push(0x42);
+                push_sleb(&mut data, off);
+                data.push(0x7c); // i64.add (extended-const)
+            }
+            data.push(0x0b);
+            push_uleb(&mut data, u64::try_from(bytes.len()).unwrap_or(0));
+            data.extend_from_slice(bytes);
+        }
+        push_section(&mut app_pie, 11, &data);
+
         assert!(crate::dylink::has_dylink_section(&mathx_so));
         assert!(crate::dylink::has_dylink_section(&plugin_so));
         assert!(crate::dylink::has_dylink_section(&app_pie));
@@ -11231,7 +11421,6 @@ mod tests {
         let Ok(os) = os_res else { return };
 
         let mut base = BaseImage::new();
-        base.insert_file("/lib/libc.so", 0o755, libc_so);
         base.insert_file("/usr/lib/libmathx.so", 0o755, mathx_so);
         base.insert_file("/opt/plugins/libplugin.so", 0o755, plugin_so);
         base.insert_file("/usr/bin/app_pie", 0o755, app_pie);
@@ -11262,15 +11451,11 @@ mod tests {
             "app_pie exited {}!\nstdout: {stdout}\nstderr: {stderr}",
             out.exit_code
         );
-        // sum across id=1..4 of ((500+5*id) + (77+10*id) + (1000+3*id)) = 4*1577 + 18*10 = 6488
-        assert!(
-            stdout.contains("DYLINK_ALL_OK sum=6488 child=child:110:1033"),
-            "unexpected stdout: {stdout}\nstderr: {stderr}"
-        );
+        assert_eq!(stdout, "DYLINK_V2_OK\n");
         assert_eq!(
             os.budget().used(),
             0,
-            "all dynamic DSO + table + thread + forked child memory released"
+            "all dynamic DSO + table + Store memory released"
         );
     }
 
@@ -11320,13 +11505,10 @@ mod tests {
     fn build_entropy_test_wasm() -> Vec<u8> {
         let mut wasm = b"\0asm\x01\0\0\0".to_vec();
 
-        // Custom section: `submilli.target`
-        let mut custom = Vec::new();
-        push_str(&mut custom, "submilli.target");
-        custom.extend_from_slice(b"smli\x01\0\0\0\0\0\0\0\0\0\0\0");
-        push_section(&mut wasm, 0, &custom);
+        // Custom section: `submilli.target` (ABI v2)
+        push_target_v2_section(&mut wasm, 0);
 
-        // Type section (6 function types: 0..=5)
+        // Type section (5 function types: 0..=4)
         let sigs: &[(&[u8], &[u8])] = &[
             (&[0x7f, 0x7e, 0x7f, 0x7f], &[0x7e]), // 0: SYS_openat(i32, i64, i32, i32) -> i64
             (&[0x7f], &[0x7e]),                   // 1: SYS_close / SYS_exit_group(i32) -> i64
@@ -11345,7 +11527,7 @@ mod tests {
         }
         push_section(&mut wasm, 1, &types);
 
-        // Import section: submilli.memory (memory64 min=4) + 6 wali imports (funcs 0..=5)
+        // Import section: submilli.memory (memory64 min=4) + 6 linux imports (funcs 0..=5)
         let mut imps = Vec::new();
         push_uleb(&mut imps, 7);
         push_str(&mut imps, "submilli");
@@ -11363,7 +11545,7 @@ mod tests {
             ("SYS_exit_group", 1), // func 5
         ];
         for &(name, ty_idx) in func_imps {
-            push_str(&mut imps, "wali");
+            push_str(&mut imps, "linux");
             push_str(&mut imps, name);
             imps.push(0x00);
             push_uleb(&mut imps, ty_idx);
@@ -11376,10 +11558,10 @@ mod tests {
         push_uleb(&mut funcs, 4);
         push_section(&mut wasm, 3, &funcs);
 
-        // Global section: 0=__stack_pointer (0x3_0000), 1=__tls_base (0x1_0000), 2=__submilli_kernel_block (0)
+        // Global section: 0=__stack_pointer (0x3_0000), 1=__tls_base (0x1_0000)
         let mut globs = Vec::new();
-        push_uleb(&mut globs, 3);
-        for init_val in [0x3_0000_i64, 0x1_0000_i64, 0_i64] {
+        push_uleb(&mut globs, 2);
+        for init_val in [0x3_0000_i64, 0x1_0000_i64] {
             globs.extend_from_slice(&[0x7e, 0x01, 0x42]);
             push_sleb(&mut globs, init_val);
             globs.push(0x0b);
@@ -11388,12 +11570,11 @@ mod tests {
 
         // Export section
         let mut exps = Vec::new();
-        push_uleb(&mut exps, 4);
+        push_uleb(&mut exps, 3);
         for (name, kind, idx) in [
             ("_start", 0x00_u8, 6_u64),
             ("__stack_pointer", 0x03, 0),
             ("__tls_base", 0x03, 1),
-            ("__submilli_kernel_block", 0x03, 2),
         ] {
             push_str(&mut exps, name);
             exps.push(kind);
@@ -11710,8 +11891,8 @@ mod tests {
     fn guest_cannot_escape_bind_mount_via_host_symlink_or_remove_mount_root() {
         use std::os::unix::fs::symlink;
 
-        let bytes = fs::read(fixture_bin("busybox.wasm")).unwrap_or_default();
-        assert!(!bytes.is_empty(), "busybox.wasm must exist");
+        let bytes = fs::read(fixture_bin("dyncall/busybox-v2.wasm")).unwrap_or_default();
+        assert!(!bytes.is_empty(), "dyncall/busybox-v2.wasm must exist");
 
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -11816,8 +11997,8 @@ mod tests {
 
     #[test]
     fn guest_truncate_3g_in_256m_os_fails_without_allocating() {
-        let bytes = fs::read(fixture_bin("busybox.wasm")).unwrap_or_default();
-        assert!(!bytes.is_empty(), "busybox.wasm must exist");
+        let bytes = fs::read(fixture_bin("dyncall/busybox-v2.wasm")).unwrap_or_default();
+        assert!(!bytes.is_empty(), "dyncall/busybox-v2.wasm must exist");
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -11866,8 +12047,8 @@ mod tests {
 
     #[test]
     fn pipe_streams_300mb_in_128mb_os_with_bounded_budget() {
-        let bytes = fs::read(fixture_bin("busybox.wasm")).unwrap_or_default();
-        assert!(!bytes.is_empty(), "busybox.wasm must exist");
+        let bytes = fs::read(fixture_bin("dyncall/busybox-v2.wasm")).unwrap_or_default();
+        assert!(!bytes.is_empty(), "dyncall/busybox-v2.wasm must exist");
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -13158,6 +13339,578 @@ mod tests {
                 "outer, nested, and cross-module imported safepoint handlers must all run at host entry depth 1"
             );
             Ok(())
+        }
+    }
+
+    mod m0_13_tests {
+        use super::{
+            push_dylink0_section, push_section, push_sleb, push_str, push_target_v2_section,
+            push_uleb, run_async, WasmOs,
+        };
+        use crate::os::{KernelError, VmRunConfig};
+        use crate::tty::WinSize;
+        use crate::vfs::BaseImage;
+        use wasmos_abi::{Errno, TargetHeader, AT_HWCAP_RV64GC, DYN_BASE};
+
+        #[allow(clippy::too_many_arguments)]
+        fn build_minimal_v2_module(
+            header_payload: &[u8],
+            extra_imports: &[(&str, &str, &[u8])],
+            define_own_memory: bool,
+            table_min: Option<u64>,
+            start_locals: &[(u32, u8)],
+            start_body: &[u8],
+            data_segs: &[(i64, &[u8])],
+            types_extra: &[(&[u8], &[u8])],
+        ) -> Vec<u8> {
+            let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+            let mut custom = Vec::new();
+            push_str(&mut custom, "submilli.target");
+            custom.extend_from_slice(header_payload);
+            push_section(&mut wasm, 0, &custom);
+
+            // Base types: 0 = () -> (), 1 = (i32, i64, i64) -> i64 (SYS_write), 2 = (i32) -> i64 (SYS_exit_group)
+            let mut sigs: Vec<(&[u8], &[u8])> = vec![
+                (&[], &[]),
+                (&[0x7f, 0x7e, 0x7e], &[0x7e]),
+                (&[0x7f], &[0x7e]),
+            ];
+            sigs.extend_from_slice(types_extra);
+            let mut types = Vec::new();
+            push_uleb(&mut types, u64::try_from(sigs.len()).unwrap_or(0));
+            for (params, results) in &sigs {
+                types.push(0x60);
+                push_uleb(&mut types, u64::try_from(params.len()).unwrap_or(0));
+                types.extend_from_slice(params);
+                push_uleb(&mut types, u64::try_from(results.len()).unwrap_or(0));
+                types.extend_from_slice(results);
+            }
+            push_section(&mut wasm, 1, &types);
+
+            // Imports: submilli.memory (unless define_own_memory), linux.SYS_write (func 0), linux.SYS_exit_group (func 1), plus extra_imports
+            let imp_count = usize::from(!define_own_memory)
+                .saturating_add(2)
+                .saturating_add(extra_imports.len());
+            let mut imps = Vec::new();
+            push_uleb(&mut imps, u64::try_from(imp_count).unwrap_or(0));
+            if !define_own_memory {
+                push_str(&mut imps, "submilli");
+                push_str(&mut imps, "memory");
+                imps.extend_from_slice(&[0x02, 0x04, 4]);
+            }
+            for (name, ty_idx) in [("SYS_write", 1_u64), ("SYS_exit_group", 2)] {
+                push_str(&mut imps, "linux");
+                push_str(&mut imps, name);
+                imps.push(0x00);
+                push_uleb(&mut imps, ty_idx);
+            }
+            let mut extra_func_count = 0_u64;
+            for &(m, n, desc) in extra_imports {
+                push_str(&mut imps, m);
+                push_str(&mut imps, n);
+                imps.extend_from_slice(desc);
+                if desc.first() == Some(&0x00) {
+                    extra_func_count = extra_func_count.saturating_add(1);
+                }
+            }
+            push_section(&mut wasm, 2, &imps);
+
+            let start_func_idx = 2_u64.saturating_add(extra_func_count);
+            push_section(&mut wasm, 3, &[1, 0]);
+
+            if let Some(min_elems) = table_min {
+                let mut tab = Vec::new();
+                push_uleb(&mut tab, 1);
+                tab.push(0x70); // funcref
+                tab.push(0x04); // table64, no max
+                push_uleb(&mut tab, min_elems);
+                push_section(&mut wasm, 4, &tab);
+            }
+
+            if define_own_memory {
+                let mut mem = Vec::new();
+                push_uleb(&mut mem, 1);
+                mem.push(0x04); // memory64
+                push_uleb(&mut mem, 4);
+                push_section(&mut wasm, 5, &mem);
+            }
+
+            // Globals: 0=__stack_pointer (0x3_0000), 1=__tls_base (0x1_0000)
+            let mut globs = Vec::new();
+            push_uleb(&mut globs, 2);
+            for init_val in [0x3_0000_i64, 0x1_0000_i64] {
+                globs.extend_from_slice(&[0x7e, 0x01, 0x42]);
+                push_sleb(&mut globs, init_val);
+                globs.push(0x0b);
+            }
+            push_section(&mut wasm, 6, &globs);
+
+            let mut exps = Vec::new();
+            let exp_count = 3_u64.saturating_add(u64::from(table_min.is_some()));
+            push_uleb(&mut exps, exp_count);
+            for (name, kind, idx) in [
+                ("_start", 0x00_u8, start_func_idx),
+                ("__stack_pointer", 0x03, 0),
+                ("__tls_base", 0x03, 1),
+            ] {
+                push_str(&mut exps, name);
+                exps.push(kind);
+                push_uleb(&mut exps, idx);
+            }
+            if table_min.is_some() {
+                push_str(&mut exps, "__indirect_function_table");
+                exps.extend_from_slice(&[0x01, 0x00]);
+            }
+            push_section(&mut wasm, 7, &exps);
+
+            let mut body = Vec::new();
+            push_uleb(&mut body, u64::try_from(start_locals.len()).unwrap_or(0));
+            for &(cnt, vty) in start_locals {
+                push_uleb(&mut body, u64::from(cnt));
+                body.push(vty);
+            }
+            body.extend_from_slice(start_body);
+            body.push(0x0b);
+            let mut code = Vec::new();
+            push_uleb(&mut code, 1);
+            push_uleb(&mut code, u64::try_from(body.len()).unwrap_or(0));
+            code.extend_from_slice(&body);
+            push_section(&mut wasm, 10, &code);
+
+            if !data_segs.is_empty() {
+                let mut data = Vec::new();
+                push_uleb(&mut data, u64::try_from(data_segs.len()).unwrap_or(0));
+                for &(addr, bytes) in data_segs {
+                    data.push(0x00);
+                    data.push(0x42);
+                    push_sleb(&mut data, addr);
+                    data.push(0x0b);
+                    push_uleb(&mut data, u64::try_from(bytes.len()).unwrap_or(0));
+                    data.extend_from_slice(bytes);
+                }
+                push_section(&mut wasm, 11, &data);
+            }
+            wasm
+        }
+
+        fn v2_hdr(flags: u32) -> [u8; 16] {
+            TargetHeader {
+                major: 2,
+                minor: 0,
+                profile: 0,
+                flags,
+            }
+            .encode()
+        }
+
+        #[test]
+        fn rejects_v1_header_legacy_imports_and_invalid_v2_modules() {
+            let os = WasmOs::new(64 << 20);
+            assert!(os.is_ok());
+            let Ok(os) = os else { return };
+
+            // 1. ABI v1 target header is rejected with ENOEXEC.
+            let v1_mod = build_minimal_v2_module(
+                b"smli\x01\0\0\0\0\0\0\0\0\0\0\0",
+                &[],
+                false,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+            );
+            assert!(matches!(
+                os.compile(&v1_mod),
+                Err(KernelError::InvalidBinary(Errno::Enoexec))
+            ));
+
+            // 2. Retired flag bit 1 (SIGNAL_POLLS) and unknown flag bit 4 are rejected.
+            for bad_flag in [1_u32 << 1, 1_u32 << 4] {
+                let bad = build_minimal_v2_module(
+                    &v2_hdr(bad_flag),
+                    &[],
+                    false,
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                );
+                assert!(matches!(
+                    os.compile(&bad),
+                    Err(KernelError::InvalidBinary(Errno::Enoexec))
+                ));
+            }
+
+            // 3. Removed `submilli.yield` import is rejected.
+            let yield_mod = build_minimal_v2_module(
+                &v2_hdr(0),
+                &[("submilli", "yield", &[0x00, 0x00])],
+                false,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+            );
+            assert!(matches!(
+                os.compile(&yield_mod),
+                Err(KernelError::InvalidBinary(Errno::Enoexec))
+            ));
+
+            // 4. Unknown `linux.SYS_vfork` import is rejected.
+            let vfork_mod = build_minimal_v2_module(
+                &v2_hdr(0),
+                &[("linux", "SYS_vfork", &[0x00, 0x03])],
+                false,
+                None,
+                &[],
+                &[],
+                &[],
+                &[(&[], &[0x7e])],
+            );
+            assert!(matches!(
+                os.compile(&vfork_mod),
+                Err(KernelError::InvalidBinary(Errno::Enoexec))
+            ));
+
+            // 5. Module defining its own memory is rejected.
+            let own_mem_mod = build_minimal_v2_module(
+                &v2_hdr(0),
+                &[],
+                true,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+            );
+            assert!(matches!(
+                os.compile(&own_mem_mod),
+                Err(KernelError::InvalidBinary(Errno::Enoexec))
+            ));
+
+            // 6. Module importing a shared memory is rejected (`0x07` = memory64 + max + shared).
+            let mut shared_wasm = b"\0asm\x01\0\0\0".to_vec();
+            push_target_v2_section(&mut shared_wasm, 0);
+            push_section(&mut shared_wasm, 1, &[1, 0x60, 0, 0]);
+            let mut imps = Vec::new();
+            push_uleb(&mut imps, 1);
+            push_str(&mut imps, "submilli");
+            push_str(&mut imps, "memory");
+            imps.extend_from_slice(&[0x02, 0x07, 4, 8]); // memory64, shared, min=4, max=8
+            push_section(&mut shared_wasm, 2, &imps);
+            push_section(&mut shared_wasm, 3, &[1, 0]);
+            push_section(&mut shared_wasm, 10, &[1, 2, 0, 0x0b]);
+            assert!(matches!(
+                os.compile(&shared_wasm),
+                Err(KernelError::InvalidBinary(Errno::Enoexec))
+            ));
+
+            // 7. Legacy `wali.SYS_getpid` cannot link.
+            let wali_mod = build_minimal_v2_module(
+                &v2_hdr(0),
+                &[("wali", "SYS_getpid", &[0x00, 0x03])],
+                false,
+                None,
+                &[],
+                &[],
+                &[],
+                &[(&[], &[0x7e])],
+            );
+            assert!(run_async(os.run_command(&wali_mod, &["/bin/wali"], &[], b"")).is_err());
+        }
+
+        #[test]
+        fn wasm_atomics_validate_and_execute_on_unshared_memory() {
+            // Exercise `i32.atomic.store`, `i32.atomic.rmw.add`, `i32.atomic.load`,
+            // `i64.atomic.rmw.cmpxchg`, and `atomic.fence` on unshared `submilli.memory`.
+            let mut body = Vec::new();
+            // i32.atomic.store(0x1_1000, 40) -> 0xFE 0x17 align=2 off=0
+            body.push(0x42);
+            push_sleb(&mut body, 0x1_1000);
+            body.extend_from_slice(&[0x41, 40, 0xfe, 0x17, 2, 0]);
+            // old = i32.atomic.rmw.add(0x1_1000, 2) -> 0xFE 0x1E align=2 off=0
+            body.push(0x42);
+            push_sleb(&mut body, 0x1_1000);
+            body.extend_from_slice(&[0x41, 2, 0xfe, 0x1e, 2, 0]);
+            // check old == 40
+            body.extend_from_slice(&[0x41, 40, 0x47, 0x04, 0x40, 0x41, 1, 0x10, 1, 0x1a, 0x0b]);
+            // atomic.fence (0xFE 0x03 0x00)
+            body.extend_from_slice(&[0xfe, 0x03, 0x00]);
+            // val = i32.atomic.load(0x1_1000) -> 0xFE 0x10 align=2 off=0; check val == 42
+            body.push(0x42);
+            push_sleb(&mut body, 0x1_1000);
+            body.extend_from_slice(&[0xfe, 0x10, 2, 0, 0x41, 42, 0x47, 0x04, 0x40, 0x41, 2, 0x10, 1, 0x1a, 0x0b]);
+            // i64.atomic.rmw.cmpxchg(0x1_1008, 0, 99) -> 0xFE 0x49 align=3 off=0; returns 0
+            body.push(0x42);
+            push_sleb(&mut body, 0x1_1008);
+            body.extend_from_slice(&[0x42, 0, 0x42]);
+            push_sleb(&mut body, 99);
+            body.extend_from_slice(&[0xfe, 0x49, 3, 0, 0x42, 0, 0x52, 0x04, 0x40, 0x41, 3, 0x10, 1, 0x1a, 0x0b]);
+            // i64.atomic.load(0x1_1008) -> 0xFE 0x11 align=3 off=0; check == 99
+            body.push(0x42);
+            push_sleb(&mut body, 0x1_1008);
+            body.extend_from_slice(&[0xfe, 0x11, 3, 0, 0x42]);
+            push_sleb(&mut body, 99);
+            body.extend_from_slice(&[0x52, 0x04, 0x40, 0x41, 4, 0x10, 1, 0x1a, 0x0b]);
+            // SYS_write(1, 0x1_2000, 11) + SYS_exit_group(0)
+            body.push(0x41);
+            push_sleb(&mut body, 1);
+            body.push(0x42);
+            push_sleb(&mut body, 0x1_2000);
+            body.extend_from_slice(&[0x42, 11, 0x10, 0, 0x1a, 0x41, 0, 0x10, 1, 0x1a]);
+
+            let wasm = build_minimal_v2_module(
+                &v2_hdr(0),
+                &[],
+                false,
+                None,
+                &[],
+                &body,
+                &[(0x1_2000, b"ATOMICS_OK\n")],
+                &[],
+            );
+            let os = WasmOs::new(64 << 20);
+            assert!(os.is_ok());
+            let Ok(os) = os else { return };
+            let out = run_async(os.run_command(&wasm, &["/bin/atomics"], &[], b""));
+            assert!(out.is_ok(), "atomics module failed: {out:?}");
+            let Ok(out) = out else { return };
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(out.stdout, b"ATOMICS_OK\n");
+            assert_eq!(os.budget().used(), 0);
+        }
+
+        #[test]
+        fn guest_memory_grow_fails_while_kernel_mmap_succeeds() {
+            // Func 2 = linux.SYS_mmap(i64, i64, i32, i32, i32, i64) -> i64
+            let mut body = Vec::new();
+            // Local 0 = initial memory.size (i64), Local 1 = mmap_ptr (i64)
+            body.extend_from_slice(&[0x3f, 0x00, 0x21, 0x00]); // memory.size 0; local.set 0
+            // Guest `memory.grow(1)` MUST return -1 (`i64.const -1`)
+            body.extend_from_slice(&[0x42, 1, 0x40, 0x00, 0x42, 0x7f, 0x52]); // != -1
+            body.extend_from_slice(&[0x04, 0x40, 0x41, 1, 0x10, 1, 0x1a, 0x0b]);
+            // Verify `memory.size` did not change
+            body.extend_from_slice(&[0x3f, 0x00, 0x20, 0x00, 0x52]);
+            body.extend_from_slice(&[0x04, 0x40, 0x41, 2, 0x10, 1, 0x1a, 0x0b]);
+            // Kernel `SYS_mmap(0, 65536, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS=0x22, -1, 0)` MUST succeed
+            body.extend_from_slice(&[0x42, 0, 0x42]);
+            push_sleb(&mut body, 65_536);
+            body.extend_from_slice(&[0x41, 3, 0x41, 0x22, 0x41, 0x7f, 0x42, 0, 0x10, 2, 0x22, 0x01]);
+            // Check mmap_ptr > 0
+            body.extend_from_slice(&[0x42, 0, 0x57, 0x04, 0x40, 0x41, 3, 0x10, 1, 0x1a, 0x0b]);
+            // Store and read back 0x1234_5678 at mmap_ptr
+            body.extend_from_slice(&[0x20, 0x01, 0x41]);
+            push_sleb(&mut body, 0x1234_5678);
+            body.extend_from_slice(&[0x36, 2, 0, 0x20, 0x01, 0x28, 2, 0, 0x41]);
+            push_sleb(&mut body, 0x1234_5678);
+            body.extend_from_slice(&[0x47, 0x04, 0x40, 0x41, 4, 0x10, 1, 0x1a, 0x0b]);
+            // Guest `memory.grow(1)` STILL returns -1 after kernel mmap
+            body.extend_from_slice(&[0x42, 1, 0x40, 0x00, 0x42, 0x7f, 0x52]);
+            body.extend_from_slice(&[0x04, 0x40, 0x41, 5, 0x10, 1, 0x1a, 0x0b]);
+            // Write "GROW_DENIED_OK\n"
+            body.push(0x41);
+            push_sleb(&mut body, 1);
+            body.push(0x42);
+            push_sleb(&mut body, 0x1_2000);
+            body.extend_from_slice(&[0x42, 15, 0x10, 0, 0x1a, 0x41, 0, 0x10, 1, 0x1a]);
+
+            let wasm = build_minimal_v2_module(
+                &v2_hdr(0),
+                &[("linux", "SYS_mmap", &[0x00, 0x03])],
+                false,
+                None,
+                &[(2, 0x7e)],
+                &body,
+                &[(0x1_2000, b"GROW_DENIED_OK\n")],
+                &[(&[0x7e, 0x7e, 0x7f, 0x7f, 0x7f, 0x7e], &[0x7e])],
+            );
+            let os = WasmOs::new(64 << 20);
+            assert!(os.is_ok());
+            let Ok(os) = os else { return };
+            let out = run_async(os.run_command(&wasm, &["/bin/memgrow"], &[], b""));
+            assert!(out.is_ok(), "memgrow module failed: {out:?}");
+            let Ok(out) = out else { return };
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(out.stdout, b"GROW_DENIED_OK\n");
+            assert_eq!(os.budget().used(), 0);
+        }
+
+        #[test]
+        fn function_table_is_capped_below_dyn_base() {
+            let os = WasmOs::new(256 << 20);
+            assert!(os.is_ok());
+            let Ok(os) = os else { return };
+
+            // 1. Static module declaring table min == DYN_BASE is rejected at compile time.
+            let oversized = build_minimal_v2_module(
+                &v2_hdr(0),
+                &[],
+                false,
+                Some(DYN_BASE),
+                &[],
+                &[],
+                &[],
+                &[],
+            );
+            assert!(matches!(
+                os.compile(&oversized),
+                Err(KernelError::InvalidBinary(Errno::Enoexec))
+            ));
+
+            // 2. Runtime `table.grow` past `DYN_BASE` returns -1, while growing within bounds succeeds.
+            let mut body = Vec::new();
+            // `table.grow(ref.null func, 1)` -> old size 4 (succeeds, new size 5)
+            body.extend_from_slice(&[0xd0, 0x70, 0x42, 1, 0xfc, 0x0f, 0x00]);
+            body.extend_from_slice(&[0x42, 4, 0x52, 0x04, 0x40, 0x41, 1, 0x10, 1, 0x1a, 0x0b]);
+            // `table.grow(ref.null func, DYN_BASE - 5)` -> would reach DYN_BASE, MUST return -1!
+            body.extend_from_slice(&[0xd0, 0x70, 0x42]);
+            push_sleb(&mut body, i64::try_from(DYN_BASE.saturating_sub(5)).unwrap_or(0));
+            body.extend_from_slice(&[0xfc, 0x0f, 0x00, 0x42, 0x7f, 0x52]);
+            body.extend_from_slice(&[0x04, 0x40, 0x41, 2, 0x10, 1, 0x1a, 0x0b]);
+            // `table.size` must still be 5.
+            body.extend_from_slice(&[0xfc, 0x10, 0x00, 0x42, 5, 0x52]);
+            body.extend_from_slice(&[0x04, 0x40, 0x41, 3, 0x10, 1, 0x1a, 0x0b]);
+            // Write "TABLE_CAP_OK\n"
+            body.extend_from_slice(&[0x41, 1, 0x42]);
+            push_sleb(&mut body, 0x1_2000);
+            body.extend_from_slice(&[0x42, 13, 0x10, 0, 0x1a, 0x41, 0, 0x10, 1, 0x1a]);
+
+            let wasm = build_minimal_v2_module(
+                &v2_hdr(0),
+                &[],
+                false,
+                Some(4),
+                &[],
+                &body,
+                &[(0x1_2000, b"TABLE_CAP_OK\n")],
+                &[],
+            );
+            let out = run_async(os.run_command(&wasm, &["/bin/tablecap"], &[], b""));
+            assert!(out.is_ok(), "tablecap module failed: {out:?}");
+            let Ok(out) = out else { return };
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(out.stdout, b"TABLE_CAP_OK\n");
+
+            // 3. Dynamic `dylink.0` module asking for `table_size >= DYN_BASE` fails to load.
+            let mut dyn_big = b"\0asm\x01\0\0\0".to_vec();
+            push_dylink0_section(&mut dyn_big, 64, DYN_BASE, &[]);
+            push_target_v2_section(&mut dyn_big, 0);
+            push_section(&mut dyn_big, 1, &[1, 0x60, 0, 0]);
+            let mut imps = Vec::new();
+            push_uleb(&mut imps, 2);
+            push_str(&mut imps, "submilli");
+            push_str(&mut imps, "memory");
+            imps.extend_from_slice(&[0x02, 0x04, 0]);
+            push_str(&mut imps, "env");
+            push_str(&mut imps, "__indirect_function_table");
+            imps.extend_from_slice(&[0x01, 0x70, 0x04, 0]);
+            push_section(&mut dyn_big, 2, &imps);
+            push_section(&mut dyn_big, 3, &[1, 0]);
+            let mut exps = Vec::new();
+            push_uleb(&mut exps, 1);
+            push_str(&mut exps, "_start");
+            exps.extend_from_slice(&[0x00, 0x00]);
+            push_section(&mut dyn_big, 7, &exps);
+            push_section(&mut dyn_big, 10, &[1, 2, 0, 0x0b]);
+
+            let mut base = BaseImage::new();
+            base.insert_file("/usr/bin/bigtab", 0o755, dyn_big);
+            let cfg = VmRunConfig {
+                base_image: base,
+                binds: Vec::new(),
+                argv: vec!["/usr/bin/bigtab".to_string()],
+                env: Vec::new(),
+                workdir: "/".to_string(),
+                interactive_tty: false,
+                raw_host_tty: false,
+                initial_winsize: WinSize::default(),
+                initial_stdin: Vec::new(),
+                network: crate::net::NetworkConfig::default(),
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            assert!(rt.is_ok());
+            let Ok(rt) = rt else { return };
+            assert!(rt.block_on(os.run_vm(cfg, None, None)).is_err());
+            assert_eq!(os.budget().used(), 0);
+        }
+
+        #[test]
+        fn riscv_syscalls_and_at_hwcap_follow_abi_v2() {
+            // Func 2 = linux.SYS_riscv_hwprobe(i64, i64, i64, i64, i32) -> i64
+            // Func 3 = linux.SYS_riscv_flush_icache(i64, i64, i64) -> i64
+            let mut body = Vec::new();
+            // Local 0 = cursor (i64), Local 1 = hwcap (i64)
+            // 1. Walk initial stack (`__stack_pointer` = global 0) to find AT_HWCAP (16) == AT_HWCAP_RV64GC (0x112D).
+            body.extend_from_slice(&[0x23, 0x00, 0x22, 0x00]); // cursor = sp
+            body.extend_from_slice(&[0x29, 3, 0, 0x42, 2, 0x7c, 0x42, 8, 0x7e, 0x20, 0x00, 0x7c, 0x21, 0x00]);
+            // skip envp
+            body.extend_from_slice(&[0x02, 0x40, 0x03, 0x40, 0x20, 0x00, 0x29, 3, 0, 0x50, 0x0d, 0x01]);
+            body.extend_from_slice(&[0x20, 0x00, 0x42, 8, 0x7c, 0x21, 0x00, 0x0c, 0x00, 0x0b, 0x0b]);
+            body.extend_from_slice(&[0x20, 0x00, 0x42, 8, 0x7c, 0x21, 0x00]);
+            // scan auxv for AT_HWCAP (16)
+            body.extend_from_slice(&[0x02, 0x40, 0x03, 0x40, 0x20, 0x00, 0x29, 3, 0, 0x50]);
+            body.extend_from_slice(&[0x04, 0x40, 0x41, 10, 0x10, 1, 0x1a, 0x0b]);
+            body.extend_from_slice(&[0x20, 0x00, 0x29, 3, 0, 0x42, 16, 0x51, 0x04, 0x40]);
+            body.extend_from_slice(&[0x20, 0x00, 0x29, 3, 8, 0x21, 0x01, 0x0c, 0x02, 0x0b]);
+            body.extend_from_slice(&[0x20, 0x00, 0x42, 16, 0x7c, 0x21, 0x00, 0x0c, 0x00, 0x0b, 0x0b]);
+            // check hwcap == 0x112D
+            body.extend_from_slice(&[0x20, 0x01, 0x42]);
+            push_sleb(&mut body, i64::try_from(AT_HWCAP_RV64GC).unwrap_or(0));
+            body.extend_from_slice(&[0x52, 0x04, 0x40, 0x41, 11, 0x10, 1, 0x1a, 0x0b]);
+
+            // 2. SYS_riscv_hwprobe(0, 0, 0, 0, 0) == -ENOSYS (-38)
+            body.extend_from_slice(&[0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x41, 0, 0x10, 2, 0x42]);
+            push_sleb(&mut body, Errno::Enosys.to_syscall_ret());
+            body.extend_from_slice(&[0x52, 0x04, 0x40, 0x41, 12, 0x10, 1, 0x1a, 0x0b]);
+
+            // 3. SYS_riscv_flush_icache(0, 0, 0) == 0
+            body.extend_from_slice(&[0x42, 0, 0x42, 0, 0x42, 0, 0x10, 3, 0x42, 0, 0x52]);
+            body.extend_from_slice(&[0x04, 0x40, 0x41, 13, 0x10, 1, 0x1a, 0x0b]);
+
+            // 4. SYS_riscv_flush_icache(0, 0, 1) == 0
+            body.extend_from_slice(&[0x42, 0, 0x42, 0, 0x42, 1, 0x10, 3, 0x42, 0, 0x52]);
+            body.extend_from_slice(&[0x04, 0x40, 0x41, 14, 0x10, 1, 0x1a, 0x0b]);
+
+            // 5. SYS_riscv_flush_icache(0, 0, 2) == -EINVAL (-22)
+            body.extend_from_slice(&[0x42, 0, 0x42, 0, 0x42, 2, 0x10, 3, 0x42]);
+            push_sleb(&mut body, Errno::Einval.to_syscall_ret());
+            body.extend_from_slice(&[0x52, 0x04, 0x40, 0x41, 15, 0x10, 1, 0x1a, 0x0b]);
+
+            // Write "RISCV_OK\n"
+            body.extend_from_slice(&[0x41, 1, 0x42]);
+            push_sleb(&mut body, 0x1_2000);
+            body.extend_from_slice(&[0x42, 9, 0x10, 0, 0x1a, 0x41, 0, 0x10, 1, 0x1a]);
+
+            let wasm = build_minimal_v2_module(
+                &v2_hdr(0),
+                &[
+                    ("linux", "SYS_riscv_hwprobe", &[0x00, 0x03]),
+                    ("linux", "SYS_riscv_flush_icache", &[0x00, 0x04]),
+                ],
+                false,
+                None,
+                &[(2, 0x7e)],
+                &body,
+                &[(0x1_2000, b"RISCV_OK\n")],
+                &[
+                    (&[0x7e, 0x7e, 0x7e, 0x7e, 0x7f], &[0x7e]),
+                    (&[0x7e, 0x7e, 0x7e], &[0x7e]),
+                ],
+            );
+            let os = WasmOs::new(64 << 20);
+            assert!(os.is_ok());
+            let Ok(os) = os else { return };
+            let out = run_async(os.run_command(&wasm, &["/bin/riscv"], &[], b""));
+            assert!(out.is_ok(), "riscv module failed: {out:?}");
+            let Ok(out) = out else { return };
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(out.stdout, b"RISCV_OK\n");
+            assert_eq!(os.budget().used(), 0);
         }
     }
 }
