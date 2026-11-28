@@ -348,6 +348,8 @@ A function is instrumented when it can reach one of these, directly or through o
 - an indirect call whose signature matches a function that reaches `fork` and whose address is taken;
 - with `--dyncall-may-fork`, every gate ([12.1](#121-the-gate)).
 
+**`__submilli_signal_poll` is never treated as reaching `fork`**, whatever it calls. It calls handlers through function pointers, and libc calls it at the end of every syscall wrapper, so by signature alone one handler-shaped function that forks would make the poll, every syscall wrapper and all their callers instrumented. The kernel refuses `fork` while a handler is running ([8.3](#83-when-fork-is-refused)), so no unwind ever passes through the poll.
+
 `postlink` sets `FORK_INSTRUMENTED` when it instrumented anything.
 
 ### 8.3 When fork is refused
