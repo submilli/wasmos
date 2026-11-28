@@ -114,6 +114,10 @@ struct RunArgs {
     #[arg(short = 'm', long = "memory", default_value = "512m")]
     memory: String,
 
+    /// Disable on-disk Wasmtime compiled-module cache (defaults to `<store-dir>/cache`).
+    #[arg(long = "no-cache")]
+    no_cache: bool,
+
     /// Image reference (`ghcr.io/wasmos-pkgs/wasmos:latest`, `wasmos`, `wasmos-python`, or `.tar`/`.tar.gz`).
     image: String,
 
@@ -253,6 +257,24 @@ fn resolve_store_dir(explicit: Option<PathBuf>) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.wasmos")
 }
 
+fn resolve_cache_dir(store_dir: &Path, no_cache: bool) -> Option<PathBuf> {
+    if no_cache {
+        return None;
+    }
+    if let Ok(disabled) = env::var("WASMOS_NO_CACHE") {
+        let norm = disabled.trim().to_ascii_lowercase();
+        if norm == "1" || norm == "true" || norm == "yes" {
+            return None;
+        }
+    }
+    if let Ok(explicit) = env::var("WASMOS_CACHE_DIR") {
+        if !explicit.trim().is_empty() {
+            return Some(PathBuf::from(explicit));
+        }
+    }
+    Some(store_dir.join("cache"))
+}
+
 const DEFAULT_BASE_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos:latest";
 const DEFAULT_PYTHON_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos-python:latest";
 
@@ -275,16 +297,20 @@ fn ensure_env_base_image(store: &ImageStore) {
     }
 }
 
-fn resolve_image_ref<'a>(store: &ImageStore, requested: &'a str) -> &'a str {
+fn resolve_image_ref(store: &ImageStore, requested: &str) -> String {
     if Path::new(requested).is_file() || store.has_reference(requested) {
-        return requested;
+        return requested.to_string();
+    }
+    if let Some(tag) = requested.strip_prefix("wasmos-python:") {
+        return format!("ghcr.io/wasmos-pkgs/wasmos-python:{tag}");
+    }
+    if let Some(tag) = requested.strip_prefix("wasmos:") {
+        return format!("ghcr.io/wasmos-pkgs/wasmos:{tag}");
     }
     match requested {
-        "wasmos" | "wasmos:latest" | "wasmos-base" | "wasmos-base:latest" | "base" => {
-            DEFAULT_BASE_IMAGE
-        }
-        "wasmos-python" | "wasmos-python:latest" => DEFAULT_PYTHON_IMAGE,
-        other => other,
+        "wasmos" | "wasmos-base" | "wasmos-base:latest" | "base" => DEFAULT_BASE_IMAGE.to_string(),
+        "wasmos-python" => DEFAULT_PYTHON_IMAGE.to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -306,18 +332,20 @@ fn merge_env(base_env: &[String], overrides: &[String]) -> Vec<String> {
 }
 
 fn cmd_pull(store: &ImageStore, image: &str) -> Result<u8, String> {
-    let info = store.pull(image, &mut |line| {
+    let resolved = resolve_image_ref(store, image);
+    let info = store.pull(&resolved, &mut |line| {
         let _ = writeln!(io::stderr(), "{line}");
     })?;
     println!("Status: Downloaded image for {}", info.reference.display());
     Ok(0)
 }
 
-async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, String> {
+async fn cmd_run(store: &ImageStore, store_dir: &Path, args: RunArgs) -> Result<u8, String> {
     let _ = (args.rm, &args.name);
 
     ensure_env_base_image(store);
     let image_ref = resolve_image_ref(store, args.image.as_str());
+    let image_ref = image_ref.as_str();
 
     let is_direct_file = Path::new(image_ref).is_file();
     if !is_direct_file {
@@ -415,7 +443,8 @@ async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, String> {
     let env = merge_env(&oci_cfg.env, &args.env);
     let workdir = args.workdir.unwrap_or_else(|| oci_cfg.working_dir.clone());
 
-    let os = WasmOs::new(mem_limit).map_err(|e| e.to_string())?;
+    let cache_dir = resolve_cache_dir(store_dir, args.no_cache);
+    let os = WasmOs::with_cache_dir(mem_limit, cache_dir.as_deref()).map_err(|e| e.to_string())?;
 
     let raw_guard = RawTerminalGuard::enter_if_tty(args.tty);
     let raw_host_tty = raw_guard.is_raw();
@@ -582,7 +611,7 @@ fn cmd_tag(store: &ImageStore, src: &str, dst: &str) -> Result<u8, String> {
 fn cmd_inspect(store: &ImageStore, image: &str) -> Result<u8, String> {
     ensure_env_base_image(store);
     let image = resolve_image_ref(store, image);
-    let (_base, _runtime_cfg, raw_oci_doc) = store.load(image)?;
+    let (_base, _runtime_cfg, raw_oci_doc) = store.load(&image)?;
     let json = serde_json::to_string_pretty(&raw_oci_doc).map_err(|e| e.to_string())?;
     println!("{json}");
     Ok(0)
@@ -591,11 +620,12 @@ fn cmd_inspect(store: &ImageStore, image: &str) -> Result<u8, String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let store = ImageStore::new(resolve_store_dir(cli.store_dir));
+    let store_dir = resolve_store_dir(cli.store_dir);
+    let store = ImageStore::new(store_dir.clone());
 
     let res = match cli.command {
         Commands::Pull { image } => cmd_pull(&store, &image),
-        Commands::Run(args) => cmd_run(&store, args).await,
+        Commands::Run(args) => cmd_run(&store, &store_dir, args).await,
         Commands::Images => cmd_images(&store),
         Commands::Load(args) => cmd_load(&store, &args.input),
         Commands::Import(args) => {

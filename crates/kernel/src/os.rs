@@ -20,9 +20,9 @@ use tokio::sync::mpsc;
 use wasmos_abi::syscalls::{WasmScalar, SYSCALL_SPECS, WALI_MODULE};
 use wasmos_abi::{kernel_block, Errno, GuestAddr, TargetHeader, TARGET_SECTION_NAME};
 use wasmtime::{
-    AsContextMut, Caller, Config, Engine, Extern, ExternType, FiberStep, Func, FuncType, Global,
-    GlobalType, Instance, Linker, Memory, MemoryTypeBuilder, Module, Mutability, Ref, RefType,
-    ResourceLimiterAsync, Store, Table, TableType, Tag, TypedFunc, Val, ValType,
+    AsContextMut, Cache, CacheConfig, Caller, Config, Engine, Extern, ExternType, FiberStep, Func,
+    FuncType, Global, GlobalType, Instance, Linker, Memory, MemoryTypeBuilder, Module, Mutability,
+    Ref, RefType, ResourceLimiterAsync, Store, Table, TableType, Tag, TypedFunc, Val, ValType,
 };
 
 use crate::budget::{BudgetedVec, MemoryBudget};
@@ -949,6 +949,7 @@ impl Drop for EpochRunGuard {
 /// Single OS runtime factory (`1 VM run = 1 vCPU = 1 wasmtime::Store`).
 pub struct WasmOs {
     engine: Engine,
+    cache: Option<Cache>,
     budget: Arc<MemoryBudget>,
     ticker: Arc<EpochTickerInner>,
     bins: BTreeMap<String, Module>,
@@ -966,6 +967,15 @@ impl Drop for WasmOs {
 
 impl WasmOs {
     pub fn new(memory_limit_bytes: u64) -> Result<Self, KernelError> {
+        Self::with_cache_dir(memory_limit_bytes, None)
+    }
+
+    /// Create a [`WasmOs`] instance optionally backed by an on-disk Wasmtime
+    /// compilation cache at `cache_dir` (speeds up cold starts across runs).
+    pub fn with_cache_dir(
+        memory_limit_bytes: u64,
+        cache_dir: Option<&std::path::Path>,
+    ) -> Result<Self, KernelError> {
         let mut cfg = Config::new();
         cfg.wasm_memory64(true);
         cfg.wasm_exceptions(true);
@@ -982,6 +992,24 @@ impl WasmOs {
         cfg.async_stack_size(16 << 20);
         cfg.memory_reservation(512 << 20);
         cfg.memory_may_move(false);
+
+        let cache = if let Some(dir) = cache_dir {
+            let abs_dir = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(dir))
+                    .unwrap_or_else(|_| dir.to_path_buf())
+            };
+            let mut cache_cfg = CacheConfig::new();
+            cache_cfg.with_directory(abs_dir);
+            cache_cfg.with_baseline_compression_level(1);
+            let c = Cache::new(cache_cfg)?;
+            cfg.cache(Some(c.clone()));
+            Some(c)
+        } else {
+            None
+        };
 
         let engine = Engine::new(&cfg)?;
         let budget = MemoryBudget::new(memory_limit_bytes);
@@ -1019,11 +1047,18 @@ impl WasmOs {
             });
         Ok(Self {
             engine,
+            cache,
             budget,
             ticker,
             bins: BTreeMap::new(),
             bin_bytes: BTreeMap::new(),
         })
+    }
+
+    /// Returns `(hits, misses)` for the on-disk compilation cache, if enabled.
+    #[must_use]
+    pub fn cache_stats(&self) -> Option<(usize, usize)> {
+        self.cache.as_ref().map(|c| (c.cache_hits(), c.cache_misses()))
     }
 
     #[must_use]
@@ -10697,5 +10732,48 @@ mod tests {
             0,
             "all dynamic DSO + table + thread + forked child memory released"
         );
+    }
+
+    #[test]
+    fn persists_compiled_modules_in_on_disk_cache_across_instances() {
+        let wasm = build_preemptive_thread_test_wasm();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "wasmos-cache-test-{}-{nanos}",
+            std::process::id()
+        ));
+
+        // 1. Cold engine: compiles module and populates on-disk cache.
+        {
+            let os = WasmOs::with_cache_dir(64 << 20, Some(&cache_dir));
+            assert!(os.is_ok(), "cold WasmOs::with_cache_dir failed: {:?}", os.err());
+            let Ok(os) = os else { return };
+            let res = run_async(os.run_command(&wasm, &["/bin/thread_test"], &[], b""));
+            assert!(res.is_ok(), "cold run failed: {res:?}");
+            let Ok(out) = res else { return };
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "OK\n");
+            let stats = os.cache_stats();
+            assert_eq!(stats, Some((0, 1)), "expected 0 hits and 1 miss on cold run");
+        }
+
+        // 2. Warm engine in a brand-new `WasmOs` instance: hits on-disk cache.
+        {
+            let os = WasmOs::with_cache_dir(64 << 20, Some(&cache_dir));
+            assert!(os.is_ok(), "warm WasmOs::with_cache_dir failed: {:?}", os.err());
+            let Ok(os) = os else { return };
+            let res = run_async(os.run_command(&wasm, &["/bin/thread_test"], &[], b""));
+            assert!(res.is_ok(), "warm run failed: {res:?}");
+            let Ok(out) = res else { return };
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "OK\n");
+            let stats = os.cache_stats();
+            assert_eq!(stats, Some((1, 0)), "expected 1 hit and 0 misses on warm run");
+        }
+
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }
