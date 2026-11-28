@@ -1,0 +1,7 @@
+handler
+read 1
+got x 1
+handler
+read -1
+errno is EINTR 1
+status 0

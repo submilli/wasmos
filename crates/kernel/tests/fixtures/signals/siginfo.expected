@@ -1,0 +1,8 @@
+sig 10
+si_signo 10
+si_code is SI_TKILL 1
+handler below interrupted sp 1
+info inside frame below sp 1
+uc_link 0
+done
+status 0

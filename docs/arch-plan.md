@@ -73,7 +73,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-08 | Rust target | S | — | M0-05 | `done` |
 | M0-09 | Signals v2 in libc | M | Fable 5.2 | M0-02 | `doing` (libc side pushed as toolchain `4755cde` and tested against a test host; its "done when" needs M0-11) |
 | M0-10 | Signal polls in postlink | M | Opus 5.5 | M0-07, M0-09, M0-20 | `waiting` |
-| M0-11 | Signals v2 in the kernel | M | Fable 5.2 | M0-02 | `ready` |
+| M0-11 | Signals v2 in the kernel | M | — | M0-02 | `done` |
 | M0-12 | Dynamic-call gate in postlink | M | Fable 5.2 | M0-07 | `ready` |
 | M0-13 | Minimal v2 support in the current kernel | S | Opus 5.5 | M0-02 | `ready` |
 | M0-14 | `SYS_spawn` | M | Opus 5.5 | M0-02 | `ready` |
@@ -378,6 +378,11 @@ Repo: K · Depends: M0-02 · Model: Fable 5.2
   - Implement `sigaltstack`.
   - Remove every place the kernel calls a guest handler from host code. Keep default actions in the kernel.
 - **Done when:** no host-to-Wasm call exists for signals; the M0-17 signal tests pass.
+- **Outcome:** done on 2026-11-28 for ABI v2 processes. `crates/kernel/src/os_signals.rs` holds the kernel's side: `SYS_sigdeliver` with the kernel-built frame, `rt_sigreturn(frame)`, `sigaltstack`, the pending flag published at syscall exit and before a thread is stepped, and the restart code decided at the moment of interruption.
+  - **Version 1 processes keep the old path**, where the kernel calls the handler from host code. Removing it now would take handlers away from every existing image, since none has been rebuilt for v2 yet. It goes with M0-19. So "no host-to-Wasm call exists for signals" holds for v2 processes only.
+  - **Two items of M0-13 were done here**, because signals could not be tested without them: the kernel allocates each thread's kernel block and provides `submilli.__kernel_block` to statically linked modules, and `fork` is refused while `sig_depth` is not zero.
+  - **Tests:** `crates/kernel/tests/signals_v2.rs` runs eleven C programs built against the M0-09 libc under the kernel. Nine of them also pass against the toolchain's test host, so the two sides agree on the protocol. The binaries are stand-ins built by hand; `tests/fixtures/signals/README.md` says how.
+  - **Left out:** `siginfo` carries the sender only for `kill` and `tkill`; `setitimer` and `alarm` still deliver nothing; `ppoll`, `pselect6` and `epoll_pwait` still ignore their signal mask. None of these is new.
 
 ### M0-12 · Dynamic-call gate in postlink `M`
 Repo: T · Depends: M0-07 · Model: Fable 5.2
@@ -399,6 +404,7 @@ Repo: K · Depends: M0-02 · Model: Opus 5.5
   - Make guest `memory.grow` fail. Cap the function table below `DYN_BASE`.
   - Refuse `fork` while the thread's `sig_depth` is not zero.
 - **Done when:** v2 busybox, bash and Python boot on the current kernel.
+- Already done under M0-11: the kernel-allocated kernel block with `submilli.__kernel_block` for statically linked modules, and refusing `fork` while `sig_depth` is not zero.
 
 ### M0-14 · `SYS_spawn` `M`
 Repo: K, T · Depends: M0-02 · Model: Opus 5.5

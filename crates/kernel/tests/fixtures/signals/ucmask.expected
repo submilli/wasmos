@@ -1,0 +1,5 @@
+before: USR2 blocked 0
+handler
+after: USR2 blocked 1
+after: USR1 blocked 0
+status 0

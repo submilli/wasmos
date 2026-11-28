@@ -1,0 +1,8 @@
+suspending
+in handler: USR1 blocked 1
+in handler: USR2 blocked 1
+sigsuspend -1
+errno is EINTR 1
+after: USR1 blocked 1
+after: USR2 blocked 0
+status 0

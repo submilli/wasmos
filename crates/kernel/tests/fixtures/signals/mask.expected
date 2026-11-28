@@ -1,0 +1,9 @@
+pending 1
+unblocking
+in handler: USR1 blocked 1
+in handler: USR2 blocked 1
+in handler: TERM blocked 0
+unblocked
+after: USR1 blocked 0
+after: USR2 blocked 0
+status 0

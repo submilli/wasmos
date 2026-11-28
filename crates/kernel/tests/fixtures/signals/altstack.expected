@@ -1,0 +1,8 @@
+sigaltstack 0
+plain handler on alt 0
+onstack handler on alt 1
+kernel says on stack 1
+changing it fails 1
+plain handler on alt 1
+after: on stack 0
+status 0

@@ -76,6 +76,9 @@ const MAX_SHEBANG_DEPTH: usize = 4;
 
 /// Transitional ABI v1 syscall import module accepted by the single-Store kernel
 /// until M0-13 / M0-19 switch fixtures and the kernel to ABI v2 only.
+#[path = "os_signals.rs"]
+mod signals_v2;
+
 const V1_SYSCALL_MODULE: &str = "wali";
 
 #[derive(Debug)]
@@ -516,6 +519,8 @@ struct StoreState {
     stderr_buf: BudgetedVec,
     live_out_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     entropy: Arc<dyn Entropy>,
+    /// ABI v2 signal delivery state (`os_signals.rs`).
+    sig2: signals_v2::SignalsV2,
 }
 
 impl StoreState {
@@ -1431,6 +1436,7 @@ impl WasmOs {
             stderr_buf: BudgetedVec::new(Arc::clone(&self.budget)),
             live_out_tx: output_tx,
             entropy: Arc::clone(&self.entropy),
+            sig2: signals_v2::SignalsV2::default(),
         };
 
         let mut root_fds = BTreeMap::new();
@@ -2062,7 +2068,7 @@ async fn spawn_fresh_image(
     let init_pages = min_pages.saturating_add(extra_pages);
     let mem = allocate_or_reuse_memory(store, init_pages).await?;
 
-    let instance = instantiate_with_memory(linker, &mut *store, module, mem).await?;
+    let (instance, kb_global) = instantiate_with_memory(linker, &mut *store, module, mem).await?;
     let (tls_base, stack_pointer, indirect_table, kb_offset) =
         extract_process_globals(&mut *store, &instance)?;
 
@@ -2075,14 +2081,19 @@ async fn spawn_fresh_image(
     let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
     stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
 
-    init_kernel_block(&mut *store, mem, &tls_base, kb_offset, frame_buf_start, frame_buf_end)?;
+    let kb_addr = if let Some(kb_global) = kb_global {
+        place_static_kernel_block(store, mem, kb_global, frame_buf_start, frame_buf_end)?
+    } else {
+        init_kernel_block(&mut *store, mem, &tls_base, kb_offset, frame_buf_start, frame_buf_end)?;
+        0
+    };
     Ok(SpawnedImage {
         memory: mem,
         instance,
         tls_base: Some(tls_base),
         stack_pointer,
         saved_sp: sp_i64,
-        kb_addr: 0,
+        kb_addr,
         dso_tls_bases: Vec::new(),
         indirect_table,
         kb_offset,
@@ -2110,7 +2121,9 @@ async fn exec_replace_process(
         let s = store.data_mut();
         s.run_queue.retain(|t| !old_tids.contains(t));
         s.futex_waiters.retain(|w| !old_tids.contains(&w.tid));
+        s.sig2.forget_process(pid);
         for old_tid in old_tids {
+            s.sig2.forget_thread(old_tid);
             if let Some(mut t) = s.threads.remove(&old_tid) {
                 if let Some(fid) = t.fiber_id.take() {
                     fibers_to_abort.push(fid);
@@ -2323,6 +2336,7 @@ async fn finish_single_thread(
         let s = store.data_mut();
         s.run_queue.retain(|&t| t != tid);
         s.futex_waiters.retain(|w| w.tid != tid);
+        s.sig2.forget_thread(tid);
         s.threads.remove(&tid)
     };
     let Some(mut thread_entry) = removed_thread else {
@@ -2613,10 +2627,14 @@ async fn spawn_cloned_thread(
         return Ok(());
     }
 
-    let instance = instantiate_with_memory(linker, &mut *store, &module, mem).await?;
+    let (instance, kb_global) = instantiate_with_memory(linker, &mut *store, &module, mem).await?;
     let (tls_base, stack_pointer, indirect_table, _) =
         extract_process_globals(&mut *store, &instance)?;
     stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
+    let static_kb_addr = match kb_global {
+        Some(g) => place_static_kernel_block(store, mem, g, frame_buf_start, frame_buf_end)?,
+        None => 0,
+    };
 
     if wasm_tls != 0 {
         let init_tls_fn = instance
@@ -2624,14 +2642,16 @@ async fn spawn_cloned_thread(
             .map_err(|_| KernelError::MissingExport("__wasm_init_tls"))?;
         let wasm_tls_i64 = i64::from_ne_bytes(wasm_tls.to_ne_bytes());
         init_tls_fn.call_async(&mut *store, wasm_tls_i64).await?;
-        init_kernel_block(
-            &mut *store,
-            mem,
-            &tls_base,
-            kb_offset,
-            frame_buf_start,
-            frame_buf_end,
-        )?;
+        if static_kb_addr == 0 {
+            init_kernel_block(
+                &mut *store,
+                mem,
+                &tls_base,
+                kb_offset,
+                frame_buf_start,
+                frame_buf_end,
+            )?;
+        }
     }
 
     let thread_start_fn = instance
@@ -2651,7 +2671,7 @@ async fn spawn_cloned_thread(
             tls_base: Some(tls_base),
             stack_pointer,
             saved_sp: sp_i64,
-            kb_addr: 0,
+            kb_addr: static_kb_addr,
             dso_tls_bases: Vec::new(),
             indirect_table,
             sig_blocked: parent_blocked,
@@ -2976,15 +2996,24 @@ async fn clone_forked_process(
 
     // Re-instantiate ONLY the calling thread on `parent_mem` (sibling threads stay untouched!),
     // and instantiate the single cloned thread in the child process on `child_mem`.
-    let parent_instance =
+    // A v2 thread keeps its kernel block where it was: the child's memory is a copy, so the
+    // same address holds the child's block.
+    let kb_value = Val::I64(i64::from_ne_bytes(parent_kb_addr.to_ne_bytes()));
+    let (parent_instance, parent_kb_global) =
         instantiate_with_memory(linker, &mut *store, &parent_module, parent_mem).await?;
+    if let Some(g) = parent_kb_global {
+        g.set(&mut *store, kb_value)?;
+    }
     let (p_tls, p_sp, p_tab, _) = extract_process_globals(&mut *store, &parent_instance)?;
     p_sp.set(&mut *store, Val::I64(sp_i64))?;
     p_tls.set(&mut *store, Val::I64(tls_i64))?;
     let parent_fiber = spawn_entry_fiber(store, &parent_instance, entry_boot_ptr)?;
 
-    let child_instance =
+    let (child_instance, child_kb_global) =
         instantiate_with_memory(linker, &mut *store, &parent_module, child_mem).await?;
+    if let Some(g) = child_kb_global {
+        g.set(&mut *store, kb_value)?;
+    }
     let (child_tls, child_sp, child_tab, _) = extract_process_globals(&mut *store, &child_instance)?;
     child_sp.set(&mut *store, Val::I64(sp_i64))?;
     child_tls.set(&mut *store, Val::I64(tls_i64))?;
@@ -3016,7 +3045,7 @@ async fn clone_forked_process(
                 tls_base: Some(child_tls),
                 stack_pointer: child_sp,
                 saved_sp: sp_i64,
-                kb_addr: 0,
+                kb_addr: parent_kb_addr,
                 dso_tls_bases: Vec::new(),
                 indirect_table: child_tab,
                 sig_blocked: parent_blocked,
@@ -3077,7 +3106,11 @@ async fn clone_forked_process(
         let _ = store_write_bytes(store, child_mem, ctid_ptr, &child_pid.to_le_bytes());
     }
 
-    let kb_addr = u64::from_ne_bytes(tls_i64.to_ne_bytes()).saturating_add(kb_offset);
+    let kb_addr = if parent_kb_addr != 0 {
+        parent_kb_addr
+    } else {
+        u64::from_ne_bytes(tls_i64.to_ne_bytes()).saturating_add(kb_offset)
+    };
     set_rewind_result(store, parent_mem, kb_addr, i64::from(child_pid))?;
     set_rewind_result(store, child_mem, kb_addr, 0)?;
     Ok(())
@@ -3129,6 +3162,7 @@ async fn activate_thread_before_step(
     pid: i32,
     tid: i32,
 ) -> Result<(), KernelError> {
+    signals_v2::publish_pending(&mut *store, tid);
     let missing_tls = {
         let s = store.data();
         let Some(p) = s.processes.get(&pid) else {
@@ -5218,11 +5252,50 @@ async fn instantiate_with_memory(
     store: &mut Store<StoreState>,
     module: &Module,
     memory: Memory,
-) -> Result<Instance, KernelError> {
+) -> Result<(Instance, Option<Global>), KernelError> {
     linker.allow_shadowing(true);
     linker.define(&*store, "submilli", "memory", memory)?;
+    // ABI v2 (`docs/abi.md` section 6): a statically linked module reaches its kernel block
+    // through the imported global `submilli.__kernel_block`. Each instance is one thread, so
+    // each gets a global of its own; the caller allocates the block and sets the address.
+    let wants_kernel_block = module
+        .imports()
+        .any(|imp| imp.module() == "submilli" && imp.name() == "__kernel_block");
+    let kb_global = if wants_kernel_block {
+        let global = Global::new(
+            &mut *store,
+            GlobalType::new(ValType::I64, Mutability::Var),
+            Val::I64(0),
+        )?;
+        linker.define(&*store, "submilli", "__kernel_block", global)?;
+        Some(global)
+    } else {
+        None
+    };
     let instance = linker.instantiate_async(store, module).await?;
-    Ok(instance)
+    Ok((instance, kb_global))
+}
+
+/// Place a v2 thread's kernel block at the start of its frame-buffer region, the layout
+/// dynamically linked threads already use, and publish its address in the instance's global.
+fn place_static_kernel_block(
+    store: &mut Store<StoreState>,
+    mem: Memory,
+    kb_global: Global,
+    frame_buf_start: u64,
+    frame_buf_end: u64,
+) -> Result<u64, KernelError> {
+    let kb_addr = frame_buf_start;
+    let _ = store_write_bytes(store, mem, kb_addr, &[0_u8; 128]);
+    init_kernel_block_at(
+        &mut *store,
+        mem,
+        kb_addr,
+        frame_buf_start.saturating_add(DYNAMIC_KB_BYTES),
+        frame_buf_end,
+    )?;
+    kb_global.set(&mut *store, Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())))?;
+    Ok(kb_addr)
 }
 
 fn register_syscalls(linker: &mut Linker<StoreState>) -> Result<(), KernelError> {
@@ -5339,16 +5412,19 @@ fn check_and_deliver_signals(
             else {
                 return Ok(false);
             };
+            // ABI v2: a signal with a handler is not taken here. It stays pending until libc
+            // asks for it with `SYS_sigdeliver`; only default actions are the kernel's.
+            let held = sig_blocked | signals_v2::caught_mask(s, cur_pid);
             let from_thread = s
                 .threads
                 .get_mut(&cur_tid)
-                .and_then(|t| dequeue_unmasked(&mut t.sig_pending, sig_blocked));
+                .and_then(|t| dequeue_unmasked(&mut t.sig_pending, held));
             let sig = if let Some(sig) = from_thread {
                 sig
             } else if let Some(sig) = s
                 .processes
                 .get_mut(&cur_pid)
-                .and_then(|p| dequeue_unmasked(&mut p.sig_pending, sig_blocked))
+                .and_then(|p| dequeue_unmasked(&mut p.sig_pending, held))
             {
                 sig
             } else {
@@ -5449,6 +5525,9 @@ fn check_and_deliver_signals(
             interrupted = true;
         }
     }
+    if signals_v2::interrupts_wait(caller, in_blocking_wait, always_interrupt) {
+        interrupted = true;
+    }
     Ok(interrupted)
 }
 
@@ -5458,9 +5537,24 @@ fn dispatch_syscall(
     nr_opt: Option<u32>,
     args: &[Val],
 ) -> wasmtime::Result<i64> {
+    let ret = dispatch_syscall_inner(caller, import_name, nr_opt, args)?;
+    Ok(signals_v2::syscall_exit(caller, ret))
+}
+
+fn dispatch_syscall_inner(
+    caller: &mut Caller<'_, StoreState>,
+    import_name: &'static str,
+    nr_opt: Option<u32>,
+    args: &[Val],
+) -> wasmtime::Result<i64> {
     let _ = check_and_deliver_signals(caller, false, false)?;
 
     match import_name {
+        "SYS_sigdeliver" => return signals_v2::sys_sigdeliver(caller, arg_u64(args, 0)),
+        // ABI v2 passes the signal frame; the v1 form takes no argument and falls through.
+        "SYS_rt_sigreturn" if arg_u64(args, 0) != 0 => {
+            return signals_v2::sys_rt_sigreturn(caller, arg_u64(args, 0));
+        }
         "SYS_fork" | "SYS_vfork" => return sys_fork(caller, ForkRequest::default()),
         "SYS_clone" => {
             let flags = arg_u64(args, 0);
@@ -5550,6 +5644,9 @@ fn dispatch_syscall(
 }
 
 fn sys_fork(caller: &mut Caller<'_, StoreState>, req: ForkRequest) -> wasmtime::Result<i64> {
+    if signals_v2::fork_refused_in_handler(caller) {
+        return Ok(Errno::Enosys.to_syscall_ret());
+    }
     let (mem, tls_global_opt, explicit_kb_addr, kb_offset) = {
         let s = caller.data_mut();
         let Ok(mem_and_kb) = s.active_proc().map(|p| (p.memory, p.kb_offset)) else {
@@ -5920,8 +6017,12 @@ fn dispatch_by_nr(
             arg_i32(args, 1),
             arg_i32(args, 2),
         )),
-        // sigaltstack
-        132 => Ok(Ok(0)),
+        // sigaltstack(ss, old_ss)
+        132 => Ok(signals_v2::sys_sigaltstack(
+            caller,
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+        )),
         // rt_sigsuspend(mask_ptr, sigsetsize)
         133 => sys_rt_sigsuspend(caller, arg_u64(args, 0), arg_u64(args, 1)),
         // rt_sigaction(sig, act, oact, sigsetsize)
@@ -8429,7 +8530,11 @@ fn sys_tkill(
     }
     let sig_u8 = u8::try_from(sig).unwrap_or(0);
     if sig_u8 != 0 {
-        caller.data_mut().send_signal_to_tid(tid, sig_u8);
+        let s = caller.data_mut();
+        let sender = s.current_pid;
+        s.send_signal_to_tid(tid, sig_u8);
+        s.sig2
+            .note_sent(signals_v2::Target::Thread(tid), sig_u8, true, sender);
     }
     Ok(0)
 }
@@ -8506,7 +8611,10 @@ fn sys_kill(caller: &mut Caller<'_, StoreState>, pid: i32, sig: i32) -> Result<i
             return Err(Errno::Esrch);
         }
         if sig_u8 != 0 {
-            caller.data_mut().send_signal_to_pid(pid, sig_u8);
+            let s = caller.data_mut();
+            s.send_signal_to_pid(pid, sig_u8);
+            s.sig2
+                .note_sent(signals_v2::Target::Process(pid), sig_u8, false, cur_pid);
         }
     } else if pid == 0 {
         if sig_u8 != 0 {
@@ -8647,8 +8755,12 @@ fn sys_rt_sigsuspend(
 
     loop {
         if check_and_deliver_signals(caller, true, true)? {
-            if let Ok(t) = caller.data_mut().active_thread_mut() {
-                t.sig_blocked = saved_blocked;
+            // ABI v2: the handler has not run yet. It runs under the temporary mask, and
+            // `rt_sigreturn` restores the original one from the frame.
+            if !signals_v2::stash_suspend_mask(caller, saved_blocked) {
+                if let Ok(t) = caller.data_mut().active_thread_mut() {
+                    t.sig_blocked = saved_blocked;
+                }
             }
             return Ok(Err(Errno::Eintr));
         }
@@ -10460,19 +10572,26 @@ fn extract_process_globals(
         Some(Extern::Global(g)) => g,
         _ => return Err(KernelError::MissingExport("__stack_pointer")),
     };
+    // ABI v1 only: the block is a thread-local array and this global holds its offset in
+    // the TLS block. A v2 module has no such export; the kernel allocates its block.
     let kb_global = match instance.get_export(&mut *store, "__submilli_kernel_block") {
-        Some(Extern::Global(g)) => g,
-        _ => return Err(KernelError::MissingExport("__submilli_kernel_block")),
+        Some(Extern::Global(g)) => Some(g),
+        _ => None,
     };
     let indirect_table = match instance.get_export(&mut *store, "__indirect_function_table") {
         Some(Extern::Table(t)) => Some(t),
         _ => None,
     };
-    let kb_i64 = kb_global
-        .get(&mut *store)
-        .i64()
-        .ok_or(KernelError::MissingExport("__submilli_kernel_block"))?;
-    let kb_offset = u64::from_ne_bytes(kb_i64.to_ne_bytes());
+    let kb_offset = match kb_global {
+        Some(g) => {
+            let kb_i64 = g
+                .get(&mut *store)
+                .i64()
+                .ok_or(KernelError::MissingExport("__submilli_kernel_block"))?;
+            u64::from_ne_bytes(kb_i64.to_ne_bytes())
+        }
+        None => 0,
+    };
     Ok((tls_base, stack_pointer, indirect_table, kb_offset))
 }
 

@@ -1,0 +1,4 @@
+fork in handler -1
+errno is ENOSYS 1
+done
+status 0
