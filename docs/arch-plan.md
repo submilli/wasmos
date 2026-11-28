@@ -70,7 +70,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-05 | Compiler features and link checks | S | — | none | `done` |
 | M0-06 | Real atomics in libc | S | Opus 5.5 | M0-05, M0-07, M0-13 | `waiting` |
 | M0-07 | postlink foundations | M | — | M0-03 | `done` |
-| M0-08 | Rust target | S | Opus 5.5 | M0-05 | `ready` |
+| M0-08 | Rust target | S | — | M0-05 | `done` |
 | M0-09 | Signals v2 in libc | M | Fable 5.2 | M0-02 | `ready` |
 | M0-10 | Signal polls in postlink | M | Opus 5.5 | M0-07, M0-09, M0-20 | `waiting` |
 | M0-11 | Signals v2 in the kernel | M | Fable 5.2 | M0-02 | `ready` |
@@ -340,6 +340,11 @@ Repo: T, P · Depends: M0-05 · Model: Opus 5.5
   - Turn the red zone off in the Rust target (`disable_redzone`). The backend default from M0-05 keys on a Linux triple, which Rust objects do not carry, so Rust leaf functions still use it.
   - Update the patched `libc` crate for the new signal structures of M0-09.
 - **Done when:** a Rust program using `std::thread`, `AtomicU64` and `thread_local!` passes under the kernel; no function in a Rust binary reads `__stack_pointer` without writing it back.
+- **Outcome:** implemented on 2026-11-28, toolchain commit `8ccc942`.
+  - `P` needed no change: its duplicate Rust target copy was already deleted in `wasmos-pkgs/packages` commit `d9d2150`, leaving `rustc/1.94.1/` in `T` as the single definition.
+  - `rustc/1.94.1/build.py` builds a test binary using `std::thread`, `AtomicU64`, `thread_local!` (including `Drop` destructors), leaf stack frames, and compile-time assertions on `libc`'s v2 `mcontext_t`, `ucontext_t`, `MINSIGSTKSZ` and `SIGSTKSZ`, and checks both the standalone Rust object and the linked binary for Wasm atomic instructions, `__tls_base` reads, and no red-zone `__stack_pointer` reads (allowing only `_start`, which reads the initial stack pointer passed by the kernel without allocating a frame).
+  - Running the ABI v2 binary under the kernel was verified locally with Wasmtime `threads` enabled and `submilli.__kernel_block` provided; both land in the kernel in M0-13, and running Rust thread/atomic/TLS tests under the kernel in CI belongs to M0-16/M0-17.
+  - As with M0-05, M0-03 and M0-07, an incremental `rustc`-only CI job in `T` pulls the published `0.1` releases unless run with `[rebuild-all]` / `--tools all` or after `submilli_version` is raised for `postlink`, `llvm`, `musl` and `rustc`.
 
 ### M0-09 · Signals v2 in libc `M`
 Repo: T · Depends: M0-02 · Model: Fable 5.2
