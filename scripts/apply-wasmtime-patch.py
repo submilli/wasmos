@@ -136,7 +136,14 @@ def main() -> None:
             else:
                 archive_bytes = download_and_verify_crate(name, version)
             safe_extract_crate(archive_bytes, crate_dir, dst)
-        subprocess.run(["git", "apply", str(patch)], cwd=dst, check=True)
+        # `dst` is inside this repository. There `git apply` reads the patch's paths relative
+        # to the repository's top and skips them all without an error, so stop it from
+        # finding the repository, then check that the patch is really in.
+        env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(dst.parent))
+        subprocess.run(["git", "apply", str(patch)], cwd=dst, env=env, check=True)
+        subprocess.run(
+            ["git", "apply", "--reverse", "--check", str(patch)], cwd=dst, env=env, check=True
+        )
         print(f"Applied {patch.name} to {dst}")
 
 

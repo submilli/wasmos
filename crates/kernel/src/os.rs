@@ -12560,6 +12560,75 @@ mod tests {
             Ok(())
         }
 
+        // A poll requested while a module that has no `__submilli_signal_poll` is running cannot
+        // be made, and must not stop that module from being preempted. The epoch slow path once
+        // kept the request bit (bit 63) in the deadline it caches in such a module, and a loop
+        // with no calls never reached a deadline again.
+        #[test]
+        fn requested_poll_in_a_module_without_one_keeps_it_preemptible() -> TestResult {
+            let engine = safepoint_engine()?;
+            let mut m = WasmMod::default();
+            let ty_sum = m.add_type(&[0x7e], &[]); // (i64) -> ()
+            m.globals.push((0x7e, true, 0)); // global 0: result
+            // param 0 = n, local 1 = i, local 2 = acc; no call inside the loop
+            let mut ops = Vec::new();
+            ops.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]); // block { loop {
+            ops.extend_from_slice(&[0x20, 0x01, 0x20, 0x00, 0x51, 0x0d, 0x01]); // br_if i == n
+            ops.extend_from_slice(&[0x20, 0x01]);
+            op_i64(&mut ops, 1);
+            ops.extend_from_slice(&[0x7c, 0x22, 0x01]); // i = i + 1
+            ops.extend_from_slice(&[0x20, 0x02, 0x7c, 0x21, 0x02]); // acc += i
+            ops.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b]); // br 0 } }
+            ops.extend_from_slice(&[0x20, 0x02, 0x24, 0x00]); // result = acc
+            m.defined_funcs.push((ty_sum, vec![(2, 0x7e)], ops));
+            m.exports.push(("sum", 0x00, 0));
+            m.exports.push(("result", 0x03, 0));
+            let module = Module::new(&engine, m.encode())?;
+
+            let mut store = Store::new(&engine, ());
+            store.epoch_deadline_release_task_fiber(1);
+            store.set_epoch_deadline(1);
+            let inst = run_async(Linker::new(&engine).instantiate_async(&mut store, &module))?;
+            let sum = inst.get_typed_func::<i64, ()>(&mut store, "sum")?;
+            let result = inst
+                .get_global(&mut store, "result")
+                .ok_or_else(|| wasmtime::Error::msg("missing result"))?;
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let ticker = {
+                let (engine, stop) = (engine.clone(), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(1));
+                        engine.increment_epoch();
+                    }
+                })
+            };
+            // Long enough to span many ticks.
+            let n: i64 = 400_000_000;
+            store.request_signal_poll();
+            let fid = store.spawn_task_fiber(sum, n)?;
+            let mut suspensions = 0_u32;
+            let outcome = loop {
+                match run_async(store.step_task_fiber(fid)) {
+                    Ok(FiberStep::Completed) => break Ok(()),
+                    Ok(FiberStep::Suspended) => suspensions = suspensions.saturating_add(1),
+                    Err(e) => break Err(e),
+                }
+            };
+            stop.store(true, Ordering::Relaxed);
+            let _ = ticker.join();
+            outcome?;
+
+            let expected = n.checked_mul(n.saturating_add(1)).map(|x| x / 2);
+            assert_eq!(result.get(&mut store).i64(), expected);
+            assert!(
+                suspensions >= 2,
+                "the loop was preempted {suspensions} times after the poll request"
+            );
+            Ok(())
+        }
+
         // M0-20 Test 2: A handler interrupts literal `for(;;){}` (`(loop (br 0))`) both when
         // `__submilli_signal_poll` is defined/exported (end-to-end under WasmOs) and when it is
         // imported (`env.__submilli_signal_poll` across linked modules).

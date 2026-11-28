@@ -1,5 +1,5 @@
 diff --git a/src/func_environ.rs b/src/func_environ.rs
-index 96a17cc..817185c 100644
+index 96a17cc..2213323 100644
 --- a/src/func_environ.rs
 +++ b/src/func_environ.rs
 @@ -35,14 +35,14 @@ use wasmparser::{
@@ -176,11 +176,11 @@ index 96a17cc..817185c 100644
 +            }
 +        }
 +
-+        let new_deadline = if self.signal_poll_func.is_some() {
-+            builder.ins().band_imm_u(raw_deadline, i64::MAX)
-+        } else {
-+            raw_deadline
-+        };
++        // Bit 63 is a request to call the poll, never part of a deadline. Clear it whether
++        // or not this module has a poll: a module without one would otherwise cache a
++        // deadline the epoch never reaches, and a loop with no calls in it could no longer be
++        // preempted.
++        let new_deadline = builder.ins().band_imm_u(raw_deadline, i64::MAX);
          builder.def_var(self.epoch_deadline_var, new_deadline);
          builder.ins().jump(continuation_block, &[]);
          builder.seal_block(continuation_block);

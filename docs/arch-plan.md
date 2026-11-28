@@ -84,7 +84,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-19 | Switch to v2 | S | Opus 5.5 | M0-03 to M0-09, M0-11 to M0-15, M0-22 | `waiting` |
 | M0-20 | Loop polls: engine safepoint spike and decision | M | — | M0-18 | `done` |
 | M0-21 | DWARF after rewriting | M | Opus 5.5 | none | `ready` |
-| M0-22 | Engine-safepoint import in PIC modules | XS | Opus 5.5 | M0-07, M0-20 | `ready` |
+| M0-22 | Engine-safepoint import in PIC modules | XS | — | M0-07, M0-20 | `done` |
 
 **M1 — One Store per process**
 
@@ -510,6 +510,11 @@ Repo: T · Depends: M0-07, M0-20 · Model: Opus 5.5
 - **Why:** M0-07 landed before M0-20 chose engine safepoints and dropped M0-10. Shared libraries (`dylink.0` modules other than `libc.so`) that make no direct calls to `__submilli_signal_poll` have no import entry for it unless `postlink` adds one, and `postlink`'s `wasmos-abi` pin still predates removing `FLAG_SIGNAL_POLLS`.
 - **Do:** Bump `postlink`'s `wasmos-abi` revision in `T`, and make `postlink` append `(import "env" "__submilli_signal_poll" (func))` to position-independent modules (`dylink.0`) that neither define nor import `__submilli_signal_poll` (abi §10.2, §13.3).
 - **Done when:** a shared library with a call-free loop and no reference to `__submilli_signal_poll` gains the import after `postlink` and can be interrupted at an engine safepoint; test in `T`'s CI.
+- **Outcome:** done on 2026-11-29.
+  - **Toolchain:** `postlink` appends `env.__submilli_signal_poll` (`() -> ()`) to a `dylink.0` module that neither exports nor imports a function of that name, and its `wasmos-abi` pin moves to the M0-22 wasmos commit. `postlink -v` says when it added the import. Three protocol tests cover it, including a forking library whose gates and trampolines move up by one index.
+  - **Interrupted at a safepoint, in the toolchain's CI:** `postlink/0.1.0/tests/safepoint` runs a shared library with `for (;;) {}` on the kernel's patched Wasmtime, which `tests/run-safepoint.sh` builds from crates.io and the wasmos patches at the pinned revision. After `postlink` the engine calls the poll and the loop ends. The control, the library as linked, is never polled and stays preemptible.
+  - **Found on the way, fixed in the engine patch:** a poll requested while a module without `__submilli_signal_poll` was running left bit 63 in the deadline that function caches, so a loop with no calls in that function was never preempted again. The slow path now clears the bit in every module. Test: `requested_poll_in_a_module_without_one_keeps_it_preemptible` in `engine_safepoint_tests`; it fails on the old code.
+  - **Also fixed: `scripts/apply-wasmtime-patch.py` applied nothing.** Run inside the repository, `git apply` skipped every path of the patch without an error, and the script printed "Applied". It now hides the repository from `git apply` and checks that each patch is in.
 
 ---
 
