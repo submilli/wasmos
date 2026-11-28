@@ -9,3 +9,4 @@ __pycache__/
 /userland/bin/
 /userland/images/
 /.wasmos/
+/.claude/
