@@ -72,13 +72,10 @@ impl MemoryBudget {
         let mut buf = Vec::new();
         buf.try_reserve_exact(len).map_err(|_| Errno::Enomem)?;
         buf.resize(len, 0);
-        let mut guards = Vec::new();
-        guards.try_reserve_exact(1).map_err(|_| Errno::Enomem)?;
-        guards.push(guard);
         Ok(BudgetedVec {
             budget: Arc::clone(self),
             buf,
-            guards,
+            guard,
         })
     }
 }
@@ -95,11 +92,26 @@ impl BudgetGuard {
     pub const fn bytes(&self) -> u64 {
         self.bytes
     }
+
+    pub(crate) fn absorb(&mut self, mut other: Self) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        other.bytes = 0;
+    }
+
+    pub(crate) fn release_partial(&mut self, bytes: u64) {
+        let actual = bytes.min(self.bytes);
+        if actual > 0 {
+            self.bytes = self.bytes.saturating_sub(actual);
+            self.budget.release_raw(actual);
+        }
+    }
 }
 
 impl Drop for BudgetGuard {
     fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.bytes, Ordering::Release);
+        if self.bytes > 0 {
+            self.budget.used.fetch_sub(self.bytes, Ordering::Release);
+        }
     }
 }
 
@@ -108,16 +120,20 @@ impl Drop for BudgetGuard {
 pub struct BudgetedVec {
     budget: Arc<MemoryBudget>,
     buf: Vec<u8>,
-    guards: Vec<BudgetGuard>,
+    guard: BudgetGuard,
 }
 
 impl BudgetedVec {
     #[must_use]
     pub fn new(budget: Arc<MemoryBudget>) -> Self {
+        let guard = BudgetGuard {
+            budget: Arc::clone(&budget),
+            bytes: 0,
+        };
         Self {
             budget,
             buf: Vec::new(),
-            guards: Vec::new(),
+            guard,
         }
     }
 
@@ -126,11 +142,38 @@ impl BudgetedVec {
             return Ok(());
         }
         let add_bytes = u64::try_from(data.len()).map_err(|_| Errno::Enomem)?;
-        let guard = self.budget.try_reserve(add_bytes)?;
+        let add_guard = self.budget.try_reserve(add_bytes)?;
         self.buf.try_reserve(data.len()).map_err(|_| Errno::Enomem)?;
-        self.guards.try_reserve(1).map_err(|_| Errno::Enomem)?;
         self.buf.extend_from_slice(data);
-        self.guards.push(guard);
+        self.guard.absorb(add_guard);
+        Ok(())
+    }
+
+    /// Resize the buffer to `new_len`, reserving budget before growing and
+    /// releasing budget immediately when shrinking.
+    pub fn try_resize_zeroed(&mut self, new_len: usize) -> Result<(), Errno> {
+        let cur_len = self.buf.len();
+        if new_len == cur_len {
+            return Ok(());
+        }
+        if new_len > cur_len {
+            let new_u64 = u64::try_from(new_len).map_err(|_| Errno::Enomem)?;
+            if new_u64 > self.budget.limit() {
+                return Err(Errno::Enomem);
+            }
+            let delta = new_len.saturating_sub(cur_len);
+            let delta_u64 = u64::try_from(delta).map_err(|_| Errno::Enomem)?;
+            let add_guard = self.budget.try_reserve(delta_u64)?;
+            self.buf.try_reserve_exact(delta).map_err(|_| Errno::Enomem)?;
+            self.buf.resize(new_len, 0);
+            self.guard.absorb(add_guard);
+        } else {
+            let shrink = cur_len.saturating_sub(new_len);
+            self.buf.truncate(new_len);
+            self.buf.shrink_to_fit();
+            let shrink_u64 = u64::try_from(shrink).unwrap_or(0);
+            self.guard.release_partial(shrink_u64);
+        }
         Ok(())
     }
 

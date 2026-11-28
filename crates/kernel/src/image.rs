@@ -103,11 +103,7 @@ impl ImageReference {
 
     #[must_use]
     pub fn is_plain_http(&self) -> bool {
-        let host = self.registry_host();
-        host == "localhost"
-            || host.starts_with("localhost:")
-            || host.starts_with("127.0.0.1")
-            || host.starts_with("[::1]")
+        is_loopback_host(self.registry_host())
     }
 
     #[must_use]
@@ -825,6 +821,7 @@ struct RegistryClient {
     registry_key: String,
     repository: String,
     auth_header: Option<String>,
+    docker_config_override: Option<Value>,
 }
 
 impl RegistryClient {
@@ -845,7 +842,26 @@ impl RegistryClient {
             registry_key: reference.registry.clone(),
             repository: reference.repository.clone(),
             auth_header: None,
+            docker_config_override: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_docker_config(mut self, config: Value) -> Self {
+        self.docker_config_override = Some(config);
+        self
+    }
+
+    fn lookup_basic_auth(&self) -> Option<String> {
+        if let Some(doc) = &self.docker_config_override {
+            return lookup_docker_basic_auth_from_doc(
+                doc,
+                &self.registry_key,
+                &self.host,
+                |_, _| None,
+            );
+        }
+        lookup_docker_basic_auth(&self.registry_key, &self.host)
     }
 
     fn fetch_manifest(&mut self, tag_or_digest: &str) -> Result<(String, Vec<u8>), String> {
@@ -943,7 +959,7 @@ impl RegistryClient {
     }
 
     fn solve_auth_challenge(&self, challenge: &str) -> Result<String, String> {
-        let basic_creds = lookup_docker_basic_auth(&self.registry_key, &self.host);
+        let basic_creds = self.lookup_basic_auth();
         if challenge.starts_with("Basic ") {
             if let Some(b64) = basic_creds {
                 return Ok(format!("Basic {b64}"));
@@ -968,6 +984,7 @@ impl RegistryClient {
             }
         }
         let realm_url = realm.ok_or_else(|| "Bearer challenge missing `realm`".to_string())?;
+        validate_token_realm_url(&realm_url)?;
 
         // Try authenticated token exchange first if Docker credentials exist; fall back to anonymous.
         for use_creds in [true, false] {
@@ -1009,32 +1026,141 @@ impl RegistryClient {
     }
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let (hostname, port_opt) = if let Some(rest) = host.strip_prefix('[') {
+        let Some((inner, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if tail.is_empty() {
+            (inner, None)
+        } else if let Some(port) = tail.strip_prefix(':') {
+            (inner, Some(port))
+        } else {
+            return false;
+        }
+    } else if let Some((h, port)) = host.split_once(':') {
+        (h, Some(port))
+    } else {
+        (host, None)
+    };
+    if let Some(port) = port_opt {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    matches!(hostname, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn validate_token_realm_url(realm_url: &str) -> Result<(), String> {
+    let Some(rest) = realm_url
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .and_then(|_| realm_url.get(8..))
+    else {
+        return Err(format!("refusing non-HTTPS token realm `{realm_url}`"));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("invalid token realm URL `{realm_url}`"));
+    }
+    Ok(())
+}
+
+fn is_docker_hub_registry(registry_key: &str, host: &str) -> bool {
+    registry_key.eq_ignore_ascii_case(DOCKER_HUB)
+        || host.eq_ignore_ascii_case(DOCKER_HUB_REGISTRY)
+        || registry_key.eq_ignore_ascii_case("index.docker.io")
+}
+
+fn normalize_registry_key(raw: &str) -> &str {
+    let without_scheme = if raw
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        raw.get(8..).unwrap_or("")
+    } else if raw
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        raw.get(7..).unwrap_or("")
+    } else {
+        raw
+    };
+    without_scheme.split('/').next().unwrap_or("")
+}
+
+fn registry_key_matches(stored_key: &str, registry_key: &str, host: &str) -> bool {
+    let norm = normalize_registry_key(stored_key);
+    if norm.is_empty() {
+        return false;
+    }
+    if is_docker_hub_registry(registry_key, host) {
+        norm.eq_ignore_ascii_case(DOCKER_HUB)
+            || norm.eq_ignore_ascii_case(DOCKER_HUB_REGISTRY)
+            || norm.eq_ignore_ascii_case("index.docker.io")
+    } else {
+        norm.eq_ignore_ascii_case(registry_key) || norm.eq_ignore_ascii_case(host)
+    }
+}
+
 /// Reads optional Base64 `username:secret` credentials from env or `~/.docker/config.json`
-/// (including `credsStore` / `credHelpers` such as `osxkeychain` or `desktop`).
+/// (including `credsStore` / `credHelpers` such as `osxkeychain` or `desktop`), strictly
+/// scoped to `registry_key` / `host`.
 fn lookup_docker_basic_auth(registry_key: &str, host: &str) -> Option<String> {
     if let Ok(tok) = env::var("WASMOS_REGISTRY_TOKEN") {
-        let user = env::var("WASMOS_REGISTRY_USER").unwrap_or_else(|_| "token".to_string());
-        return Some(BASE64_STD.encode(format!("{user}:{tok}")));
+        let host_allowed = match env::var("WASMOS_REGISTRY_HOST") {
+            Ok(scoped) if !scoped.is_empty() => registry_key_matches(&scoped, registry_key, host),
+            _ => true,
+        };
+        if host_allowed {
+            let user = env::var("WASMOS_REGISTRY_USER").unwrap_or_else(|_| "token".to_string());
+            return Some(BASE64_STD.encode(format!("{user}:{tok}")));
+        }
     }
     let home = env::var("HOME").ok()?;
     let cfg_path = PathBuf::from(home).join(".docker/config.json");
     let bytes = fs::read(cfg_path).ok()?;
     let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    lookup_docker_basic_auth_from_doc(&doc, registry_key, host, invoke_docker_cred_helper)
+}
 
-    let candidates = [
-        registry_key,
-        host,
-        &format!("https://{registry_key}"),
-        &format!("https://{host}"),
-        "https://index.docker.io/v1/",
-    ];
+fn lookup_docker_basic_auth_from_doc(
+    doc: &Value,
+    registry_key: &str,
+    host: &str,
+    mut run_helper: impl FnMut(&str, &str) -> Option<String>,
+) -> Option<String> {
+    let is_hub = is_docker_hub_registry(registry_key, host);
+    let mut exact_candidates: Vec<String> = Vec::new();
+    let mut push_unique = |cand: String| {
+        if !exact_candidates.iter().any(|existing| existing == &cand) {
+            exact_candidates.push(cand);
+        }
+    };
+    push_unique(registry_key.to_string());
+    push_unique(host.to_string());
+    push_unique(format!("https://{registry_key}"));
+    push_unique(format!("https://{host}"));
+    if is_hub {
+        push_unique("https://index.docker.io/v1/".to_string());
+        push_unique("index.docker.io".to_string());
+    }
 
     // 1. Per-registry `credHelpers`
     if let Some(helpers) = doc.get("credHelpers").and_then(Value::as_object) {
-        for &cand in &candidates {
+        for cand in &exact_candidates {
             if let Some(helper) = helpers.get(cand).and_then(Value::as_str) {
-                if let Some(b64) = invoke_docker_cred_helper(helper, cand) {
+                if let Some(b64) = run_helper(helper, cand) {
                     return Some(b64);
+                }
+            }
+        }
+        for (key, val) in helpers {
+            if registry_key_matches(key, registry_key, host) {
+                if let Some(helper) = val.as_str() {
+                    if let Some(b64) = run_helper(helper, key) {
+                        return Some(b64);
+                    }
                 }
             }
         }
@@ -1042,8 +1168,19 @@ fn lookup_docker_basic_auth(registry_key: &str, host: &str) -> Option<String> {
 
     // 2. Inline `auths.<server>.auth`
     if let Some(auths) = doc.get("auths").and_then(Value::as_object) {
-        for &cand in &candidates {
+        for cand in &exact_candidates {
             if let Some(entry) = auths.get(cand) {
+                if let Some(b64) = entry
+                    .get("auth")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(b64.to_string());
+                }
+            }
+        }
+        for (key, entry) in auths {
+            if registry_key_matches(key, registry_key, host) {
                 if let Some(b64) = entry
                     .get("auth")
                     .and_then(Value::as_str)
@@ -1061,8 +1198,15 @@ fn lookup_docker_basic_auth(registry_key: &str, host: &str) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        for &cand in &[registry_key, host] {
-            if let Some(b64) = invoke_docker_cred_helper(store_helper, cand) {
+        let mut store_targets: Vec<&str> = vec![registry_key];
+        if host != registry_key {
+            store_targets.push(host);
+        }
+        if is_hub {
+            store_targets.push("https://index.docker.io/v1/");
+        }
+        for cand in store_targets {
+            if let Some(b64) = run_helper(store_helper, cand) {
                 return Some(b64);
             }
         }
@@ -1165,7 +1309,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        sha256_hex, ImageReference, ImageStore, OciRuntimeConfig, OCI_CONFIG_MEDIA_TYPE,
+        is_loopback_host, lookup_docker_basic_auth_from_doc, sha256_hex, validate_token_realm_url,
+        ImageReference, ImageStore, OciRuntimeConfig, RegistryClient, OCI_CONFIG_MEDIA_TYPE,
         OCI_LAYER_TAR_MEDIA_TYPE, OCI_MANIFEST_MEDIA_TYPE,
     };
 
@@ -1188,6 +1333,201 @@ mod tests {
             assert_eq!(r.tag, "base");
             assert_eq!(r.display(), "ghcr.io/submilli/wasm-os:base");
         }
+    }
+
+    #[test]
+    fn plain_http_only_matches_exact_loopback_hosts() {
+        for (raw, expected) in [
+            ("localhost/repo:v1", true),
+            ("localhost:5000/repo:v1", true),
+            ("127.0.0.1/repo:v1", true),
+            ("127.0.0.1:5000/repo:v1", true),
+            ("127.0.0.1.evil.com/repo:v1", false),
+            ("127.0.0.10/repo:v1", false),
+            ("localhost.evil.com/repo:v1", false),
+            ("ghcr.io/submilli/test:v1", false),
+            ("alpine:latest", false),
+        ] {
+            let parsed = ImageReference::parse(raw);
+            assert!(parsed.is_ok(), "failed to parse {raw}: {parsed:?}");
+            if let Ok(r) = parsed {
+                assert_eq!(
+                    r.is_plain_http(),
+                    expected,
+                    "is_plain_http mismatch for `{raw}` (host={})",
+                    r.registry_host()
+                );
+            }
+        }
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("[::1]:5000"));
+        assert!(!is_loopback_host("[::1].evil.com"));
+        assert!(!is_loopback_host("127.0.0.1:notaport"));
+    }
+
+    #[test]
+    fn credentials_are_scoped_to_matching_registry_and_realms_require_https() {
+        let docker_cfg = json!({
+            "auths": {
+                "https://index.docker.io/v1/": { "auth": "ZG9ja2VyOmh1Yg==" },
+                "ghcr.io": { "auth": "Z2hjcjp0b2tlbg==" }
+            },
+            "credHelpers": {
+                "private.registry.internal": "myhelper"
+            }
+        });
+
+        assert_eq!(
+            lookup_docker_basic_auth_from_doc(
+                &docker_cfg,
+                "docker.io",
+                "registry-1.docker.io",
+                |_, _| None
+            ),
+            Some("ZG9ja2VyOmh1Yg==".to_string())
+        );
+        assert_eq!(
+            lookup_docker_basic_auth_from_doc(&docker_cfg, "ghcr.io", "ghcr.io", |_, _| None),
+            Some("Z2hjcjp0b2tlbg==".to_string())
+        );
+        assert_eq!(
+            lookup_docker_basic_auth_from_doc(
+                &docker_cfg,
+                "private.registry.internal",
+                "private.registry.internal",
+                |helper, server| {
+                    assert_eq!(helper, "myhelper");
+                    assert_eq!(server, "private.registry.internal");
+                    Some("cHJpdjpzZWNyZXQ=".to_string())
+                }
+            ),
+            Some("cHJpdjpzZWNyZXQ=".to_string())
+        );
+
+        // An unrelated registry MUST receive no credentials (never Docker Hub's).
+        assert_eq!(
+            lookup_docker_basic_auth_from_doc(
+                &docker_cfg,
+                "other.example.com",
+                "other.example.com",
+                |_, _| Some("SHOULD_NOT_BE_CALLED".to_string())
+            ),
+            None
+        );
+        assert_eq!(
+            lookup_docker_basic_auth_from_doc(
+                &docker_cfg,
+                "127.0.0.1:5000",
+                "127.0.0.1:5000",
+                |_, _| Some("SHOULD_NOT_BE_CALLED".to_string())
+            ),
+            None
+        );
+
+        // A Basic challenge from another host must fail without sending stored creds.
+        let other_ref = ImageReference::parse("other.example.com/team/app:v1");
+        assert!(other_ref.is_ok());
+        if let Ok(r) = other_ref {
+            let client = RegistryClient::new(&r).with_docker_config(docker_cfg.clone());
+            let res = client.solve_auth_challenge(r#"Basic realm="other""#);
+            assert!(
+                res.is_err(),
+                "Basic challenge on other host must not use stored creds: {res:?}"
+            );
+        }
+
+        // Token realms MUST use HTTPS.
+        assert!(validate_token_realm_url("https://auth.docker.io/token").is_ok());
+        assert!(validate_token_realm_url("http://auth.docker.io/token").is_err());
+        assert!(validate_token_realm_url("http://127.0.0.1:5000/token").is_err());
+        assert!(validate_token_realm_url("file:///etc/passwd").is_err());
+        assert!(validate_token_realm_url("https://").is_err());
+        assert!(validate_token_realm_url("https://user:pass@evil.example/token").is_err());
+
+        let ghcr_ref = ImageReference::parse("ghcr.io/submilli/app:v1");
+        assert!(ghcr_ref.is_ok());
+        if let Ok(r) = ghcr_ref {
+            let client = RegistryClient::new(&r).with_docker_config(docker_cfg);
+            let res = client.solve_auth_challenge(
+                r#"Bearer realm="http://evil.example.com/token",service="ghcr.io""#,
+            );
+            assert!(
+                res.is_err(),
+                "non-HTTPS Bearer token realm must be rejected: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn basic_challenge_on_other_host_receives_no_credentials() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        // Skip cleanly if outbound loopback connections are blocked by a sandbox.
+        if std::net::TcpStream::connect(addr).is_err() {
+            return;
+        }
+        let _ = listener.accept();
+
+        let saw_authorization = Arc::new(AtomicBool::new(false));
+        let saw_auth_bg = Arc::clone(&saw_authorization);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !done_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut req_buf = [0_u8; 2048];
+                        let n = stream.read(&mut req_buf).unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(req_buf.get(..n).unwrap_or(&[]));
+                        if req_str
+                            .lines()
+                            .any(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                        {
+                            saw_auth_bg.store(true, Ordering::SeqCst);
+                        }
+                        let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"other\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let docker_cfg = json!({
+            "auths": {
+                "https://index.docker.io/v1/": { "auth": "ZG9ja2VyOmh1Yg==" },
+                "ghcr.io": { "auth": "Z2hjcjp0b2tlbg==" }
+            }
+        });
+        let ref_str = format!("127.0.0.1:{}/submilli/test:v1", addr.port());
+        let parsed = ImageReference::parse(&ref_str);
+        assert!(parsed.is_ok());
+        if let Ok(r) = parsed {
+            let mut client = RegistryClient::new(&r).with_docker_config(docker_cfg);
+            let res = client.fetch_manifest("v1");
+            assert!(res.is_err(), "expected Basic challenge to fail without matching creds");
+        }
+        done.store(true, Ordering::Release);
+        let _ = server.join();
+        assert!(
+            !saw_authorization.load(Ordering::SeqCst),
+            "registry on another host must never receive stored credentials"
+        );
     }
 
     #[test]

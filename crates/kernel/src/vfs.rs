@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, PathBuf};
 use std::sync::Arc;
 
@@ -1161,34 +1161,43 @@ impl Vfs {
         if norm_path.starts_with("/proc") {
             return Err(Errno::Eacces);
         }
+        let data_len_u64 = u64::try_from(data.len()).map_err(|_| Errno::Efbig)?;
         if let Some(b) = self.resolve_bind_following(norm_path)? {
             if b.read_only {
                 return Err(Errno::Erofs);
             }
-            let mut cur = match fs::symlink_metadata(&b.host_path) {
+            let cur_len = match fs::symlink_metadata(&b.host_path) {
                 Ok(meta) => {
                     if meta.is_dir() {
                         return Err(Errno::Eisdir);
                     }
-                    fs::read(&b.host_path).map_err(io_to_errno)?
+                    meta.len()
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
                 Err(err) => return Err(io_to_errno(err)),
             };
-            let pos = if append {
-                cur.len()
+            let pos = if append { cur_len } else { offset };
+            let end = pos.checked_add(data_len_u64).ok_or(Errno::Efbig)?;
+            if end > self.budget.limit() {
+                return Err(Errno::Enospc);
+            }
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&b.host_path)
+                .map_err(io_to_errno)?;
+            let actual_pos = if append {
+                f.seek(SeekFrom::End(0)).map_err(io_to_errno)?
             } else {
-                usize::try_from(offset).map_err(|_| Errno::Efbig)?
+                f.seek(SeekFrom::Start(offset)).map_err(io_to_errno)?
             };
-            let end = pos.checked_add(data.len()).ok_or(Errno::Einval)?;
-            if end > cur.len() {
-                cur.resize(end, 0);
+            let actual_end = actual_pos.checked_add(data_len_u64).ok_or(Errno::Efbig)?;
+            if actual_end > self.budget.limit() {
+                return Err(Errno::Enospc);
             }
-            if let Some(dst) = cur.get_mut(pos..end) {
-                dst.copy_from_slice(data);
-            }
-            fs::write(&b.host_path, &cur).map_err(io_to_errno)?;
-            return Ok((data.len(), u64::try_from(end).unwrap_or(0)));
+            f.write_all(data).map_err(io_to_errno)?;
+            return Ok((data.len(), actual_end));
         }
 
         let budget = Arc::clone(&self.budget);
@@ -1196,38 +1205,35 @@ impl Vfs {
         let VfsNode::File { content, .. } = node else {
             return Err(Errno::Eisdir);
         };
+        let cur_len_u64 = u64::try_from(content.len()).map_err(|_| Errno::Efbig)?;
+        let pos_u64 = if append { cur_len_u64 } else { offset };
+        let end_u64 = pos_u64.checked_add(data_len_u64).ok_or(Errno::Efbig)?;
+        if end_u64 > budget.limit() {
+            return Err(Errno::Enospc);
+        }
+        let pos = usize::try_from(pos_u64).map_err(|_| Errno::Enospc)?;
+        let end = usize::try_from(end_u64).map_err(|_| Errno::Enospc)?;
+
         let bv = content.make_owned(&budget)?;
-        let cur_len = bv.len();
-        let pos = if append {
-            cur_len
-        } else {
-            usize::try_from(offset).map_err(|_| Errno::Einval)?
-        };
-        if pos == cur_len {
+        if pos == bv.len() {
             bv.try_extend_from_slice(data).map_err(|_| Errno::Enospc)?;
             let new_off = u64::try_from(bv.len()).unwrap_or(0);
             return Ok((data.len(), new_off));
         }
 
-        // Random-offset write: rebuild `BudgetedVec` cleanly within budget.
-        let mut merged = bv.as_slice().to_vec();
-        let end = pos.checked_add(data.len()).ok_or(Errno::Einval)?;
-        if end > merged.len() {
-            merged.resize(end, 0);
+        if end > bv.len() {
+            bv.try_resize_zeroed(end).map_err(|_| Errno::Enospc)?;
         }
-        if let Some(dst) = merged.get_mut(pos..end) {
+        if let Some(dst) = bv.as_mut_slice().get_mut(pos..end) {
             dst.copy_from_slice(data);
         }
-        let mut replacement = BudgetedVec::new(budget);
-        replacement
-            .try_extend_from_slice(&merged)
-            .map_err(|_| Errno::Enospc)?;
-        *bv = replacement;
-        Ok((data.len(), u64::try_from(end).unwrap_or(0)))
+        Ok((data.len(), end_u64))
     }
 
     pub fn truncate_file(&mut self, norm_path: &str, length: u64) -> Result<(), Errno> {
-        let new_len = usize::try_from(length).map_err(|_| Errno::Einval)?;
+        if length > self.budget.limit() {
+            return Err(Errno::Enospc);
+        }
         if let Some(b) = self.resolve_bind_following(norm_path)? {
             if b.read_only {
                 return Err(Errno::Erofs);
@@ -1243,18 +1249,25 @@ impl Vfs {
             f.set_len(length).map_err(io_to_errno)?;
             return Ok(());
         }
+        let new_len = usize::try_from(length).map_err(|_| Errno::Enospc)?;
         let budget = Arc::clone(&self.budget);
         let node = self.nodes.get_mut(norm_path).ok_or(Errno::Enoent)?;
         let VfsNode::File { content, .. } = node else {
             return Err(Errno::Eisdir);
         };
-        let mut vec = content.as_slice().to_vec();
-        vec.resize(new_len, 0);
-        let mut replacement = BudgetedVec::new(budget);
-        replacement
-            .try_extend_from_slice(&vec)
-            .map_err(|_| Errno::Enospc)?;
-        *content = FileContent::Owned(replacement);
+        match content {
+            FileContent::Owned(bv) => {
+                bv.try_resize_zeroed(new_len).map_err(|_| Errno::Enospc)?;
+            }
+            FileContent::Shared(arc) => {
+                let mut bv = budget.alloc_zeroed_vec(new_len).map_err(|_| Errno::Enospc)?;
+                let copy_len = arc.len().min(new_len);
+                if let (Some(src), Some(dst)) = (arc.get(..copy_len), bv.as_mut_slice().get_mut(..copy_len)) {
+                    dst.copy_from_slice(src);
+                }
+                *content = FileContent::Owned(bv);
+            }
+        }
         Ok(())
     }
 
@@ -2229,5 +2242,73 @@ mod tests {
         assert!(vfs.unlink("/mnt/rel_escape", false).is_ok());
         assert!(!mount.join("rel_escape").exists());
         assert_eq!(fs::read(&secret).ok().as_deref(), Some(b"TOP_SECRET".as_slice()));
+    }
+
+    #[test]
+    fn truncate_and_sparse_write_enforce_budget_before_allocating() {
+        let root = TempDirGuard::new("x03");
+        assert!(root.is_some(), "failed to create temp test dir");
+        let Some(root) = root else { return };
+        let mount = root.0.join("mount");
+        assert!(fs::create_dir_all(&mount).is_ok());
+
+        let limit: u64 = 1 << 20; // 1 MiB budget
+        let base = BaseImage::new();
+        let budget = MemoryBudget::new(limit);
+        let mut vfs = Vfs::from_base_image(&base, std::sync::Arc::clone(&budget));
+        vfs.add_bind_mount("/mnt", mount.clone(), false);
+
+        // 1. Bind-mount truncate and sparse write above the OS budget must be rejected outright.
+        assert!(vfs.ensure_file("/mnt/bind.bin", 0o644, false, false).is_ok());
+        assert_eq!(
+            vfs.truncate_file("/mnt/bind.bin", 3_u64 << 30),
+            Err(Errno::Enospc),
+            "3 GiB bind-mount truncate must be rejected outright"
+        );
+        assert_eq!(
+            vfs.write_at("/mnt/bind.bin", 2_u64 << 20, b"x", false),
+            Err(Errno::Enospc),
+            "sparse bind-mount write beyond limit must be rejected outright"
+        );
+        assert_eq!(
+            fs::metadata(mount.join("bind.bin")).map(|m| m.len()).ok(),
+            Some(0),
+            "rejected bind-mount operations must leave host file untouched"
+        );
+        assert_eq!(budget.used(), 0);
+
+        // 2. Tmpfs truncate and sparse write above limit (including 3 GiB) must fail without allocating.
+        assert!(vfs.ensure_file("/tmp/sparse.bin", 0o644, false, false).is_ok());
+        assert_eq!(
+            vfs.truncate_file("/tmp/sparse.bin", 3_u64 << 30),
+            Err(Errno::Enospc),
+            "3 GiB tmpfs truncate must fail immediately before allocating"
+        );
+        assert_eq!(budget.used(), 0);
+        assert_eq!(
+            vfs.write_at("/tmp/sparse.bin", 3_u64 << 30, b"x", false),
+            Err(Errno::Enospc),
+            "3 GiB sparse tmpfs write must fail immediately before allocating"
+        );
+        assert_eq!(budget.used(), 0);
+
+        // 3. In-place tmpfs growth and shrink must charge only the delta and release on shrink.
+        assert!(vfs.truncate_file("/tmp/sparse.bin", 600_000).is_ok());
+        assert_eq!(budget.used(), 600_000);
+        assert!(
+            vfs.truncate_file("/tmp/sparse.bin", 800_000).is_ok(),
+            "growing 600 KB -> 800 KB inside 1 MiB budget must not double-charge"
+        );
+        assert_eq!(budget.used(), 800_000);
+        assert!(
+            vfs.write_at("/tmp/sparse.bin", 900_000, b"tail", false).is_ok(),
+            "sparse write within 1 MiB budget must succeed"
+        );
+        assert_eq!(budget.used(), 900_004);
+        assert!(
+            vfs.truncate_file("/tmp/sparse.bin", 100_000).is_ok(),
+            "shrinking tmpfs file must succeed and release budget"
+        );
+        assert_eq!(budget.used(), 100_000);
     }
 }

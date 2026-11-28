@@ -48,9 +48,9 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 |---|---|---|---|---|
 | X-01 | Real entropy | S | none | `done` |
 | X-02 | Contain host mounts | M | none | `done` |
-| X-03 | No allocation before the budget check | S | none | `ready` |
-| X-04 | Scope registry credentials | S | none | `ready` |
-| X-05 | Pipes release what is read | S | none | `ready` |
+| X-03 | No allocation before the budget check | S | none | `done` |
+| X-04 | Scope registry credentials | S | none | `done` |
+| X-05 | Pipes release what is read | S | none | `done` |
 
 **M0 — ABI v2 and the rebuild pipeline**
 

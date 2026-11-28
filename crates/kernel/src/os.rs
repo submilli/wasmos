@@ -322,11 +322,110 @@ struct FdEntry {
     cloexec: bool,
 }
 
-struct PipeChannel {
+const PIPE_CAPACITY_BYTES: usize = 65_536;
+
+/// Bounded ring buffer backed by a fixed [`BudgetedVec`] allocation.
+struct PipeRingBuf {
     buf: BudgetedVec,
-    read_pos: usize,
+    head: usize,
+    len: usize,
+}
+
+impl PipeRingBuf {
+    fn new(budget: &Arc<MemoryBudget>, cap: usize) -> Result<Self, Errno> {
+        Ok(Self {
+            buf: budget.alloc_zeroed_vec(cap)?,
+            head: 0,
+            len: 0,
+        })
+    }
+
+    fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn free_space(&self) -> usize {
+        self.capacity().saturating_sub(self.len)
+    }
+
+    fn write(&mut self, src: &[u8]) -> usize {
+        let cap = self.capacity();
+        let to_write = src.len().min(self.free_space());
+        if to_write == 0 || cap == 0 {
+            return 0;
+        }
+        let tail = self
+            .head
+            .saturating_add(self.len)
+            .checked_rem(cap)
+            .unwrap_or(0);
+        let first = to_write.min(cap.saturating_sub(tail));
+        let second = to_write.saturating_sub(first);
+        if let (Some(s), Some(d)) = (
+            src.get(..first),
+            self.buf
+                .as_mut_slice()
+                .get_mut(tail..tail.saturating_add(first)),
+        ) {
+            d.copy_from_slice(s);
+        }
+        if second > 0 {
+            if let (Some(s), Some(d)) = (
+                src.get(first..to_write),
+                self.buf.as_mut_slice().get_mut(..second),
+            ) {
+                d.copy_from_slice(s);
+            }
+        }
+        self.len = self.len.saturating_add(to_write);
+        to_write
+    }
+
+    fn read(&mut self, max_len: usize) -> Vec<u8> {
+        let cap = self.capacity();
+        let to_read = self.len.min(max_len);
+        let mut out = Vec::with_capacity(to_read);
+        if to_read == 0 || cap == 0 {
+            return out;
+        }
+        let first = to_read.min(cap.saturating_sub(self.head));
+        let second = to_read.saturating_sub(first);
+        if let Some(s) = self
+            .buf
+            .as_slice()
+            .get(self.head..self.head.saturating_add(first))
+        {
+            out.extend_from_slice(s);
+        }
+        if second > 0 {
+            if let Some(s) = self.buf.as_slice().get(..second) {
+                out.extend_from_slice(s);
+            }
+        }
+        self.head = self
+            .head
+            .saturating_add(to_read)
+            .checked_rem(cap)
+            .unwrap_or(0);
+        self.len = self.len.saturating_sub(to_read);
+        out
+    }
+}
+
+struct PipeChannel {
+    buf: PipeRingBuf,
+    readers: u32,
     writers: u32,
     read_wq: WaitQueue,
+    write_wq: WaitQueue,
 }
 
 type FutexKey = (u64, u64);
@@ -342,6 +441,7 @@ struct FutexWaiter {
 enum WaitReason {
     TtyRead,
     PipeRead(u32),
+    PipeWrite(u32),
     NetIo,
     WaitChild,
     Sleep(Instant),
@@ -513,6 +613,10 @@ impl StoreState {
                 .pipes
                 .get(pid)
                 .map_or_else(WaitQueue::new, |p| p.read_wq.clone()),
+            OpenFileKind::PipeWrite(pid) => self
+                .pipes
+                .get(pid)
+                .map_or_else(WaitQueue::new, |p| p.write_wq.clone()),
             OpenFileKind::Socket(sid) => self
                 .net
                 .sockets
@@ -546,6 +650,7 @@ impl StoreState {
     }
 
     fn release_ofd(&mut self, ofd_id: u64) {
+        let mut closed_pipe_read = None;
         let mut closed_pipe_write = None;
         let mut closed_unlinked_path = None;
         let mut closed_socket = None;
@@ -555,6 +660,9 @@ impl StoreState {
             ofd.ref_count = ofd.ref_count.saturating_sub(1);
             if ofd.ref_count == 0 {
                 match &ofd.kind {
+                    OpenFileKind::PipeRead(pipe_id) => {
+                        closed_pipe_read = Some(*pipe_id);
+                    }
                     OpenFileKind::PipeWrite(pipe_id) => {
                         closed_pipe_write = Some(*pipe_id);
                     }
@@ -615,18 +723,47 @@ impl StoreState {
                 self.vfs.purge_unlinked(&unlinked_path);
             }
         }
+        if let Some(pipe_id) = closed_pipe_read {
+            let mut w_wq = None;
+            let mut remove_pipe = false;
+            if let Some(pipe) = self.pipes.get_mut(&pipe_id) {
+                pipe.readers = pipe.readers.saturating_sub(1);
+                if pipe.readers == 0 {
+                    w_wq = Some(pipe.write_wq.clone());
+                }
+                remove_pipe = pipe.readers == 0 && pipe.writers == 0;
+            }
+            if remove_pipe {
+                self.pipes.remove(&pipe_id);
+            }
+            if let Some(wq) = w_wq {
+                wq.notify(POLLERR | POLLHUP | POLLOUT);
+            }
+            self.wake_matching(|r| {
+                matches!(r, WaitReason::PipeWrite(id) if id == pipe_id)
+                    || matches!(r, WaitReason::Poll { .. })
+            });
+        }
         if let Some(pipe_id) = closed_pipe_write {
             let mut r_wq = None;
+            let mut remove_pipe = false;
             if let Some(pipe) = self.pipes.get_mut(&pipe_id) {
                 pipe.writers = pipe.writers.saturating_sub(1);
                 if pipe.writers == 0 {
                     r_wq = Some(pipe.read_wq.clone());
                 }
+                remove_pipe = pipe.readers == 0 && pipe.writers == 0;
+            }
+            if remove_pipe {
+                self.pipes.remove(&pipe_id);
             }
             if let Some(wq) = r_wq {
                 wq.notify(POLLIN | POLLHUP | EPOLLRDHUP);
             }
-            self.wake_matching(|r| matches!(r, WaitReason::PipeRead(id) if id == pipe_id) || matches!(r, WaitReason::Poll { .. }));
+            self.wake_matching(|r| {
+                matches!(r, WaitReason::PipeRead(id) if id == pipe_id)
+                    || matches!(r, WaitReason::Poll { .. })
+            });
         }
     }
 
@@ -6649,7 +6786,7 @@ fn sys_ioctl(caller: &mut Caller<'_, StoreState>, fd: i32, req: u64, arg_ptr: u6
                 .data()
                 .pipes
                 .get(&id)
-                .map_or(0, |p| p.buf.len().saturating_sub(p.read_pos)),
+                .map_or(0, |p| p.buf.len()),
             OpenFileKind::Socket(sid) => caller.data().net.readable_len(sid),
             _ => 0,
         };
@@ -6818,28 +6955,38 @@ fn sys_ioctl(caller: &mut Caller<'_, StoreState>, fd: i32, req: u64, arg_ptr: u6
 fn sys_pipe2(caller: &mut Caller<'_, StoreState>, fds_ptr: u64, flags: i32) -> Result<i64, Errno> {
     let cloexec = (flags & O_CLOEXEC) != 0;
     let nonblock = flags & O_NONBLOCK;
-    let (mem, rfd, wfd) = {
+    let mem = caller.data().active_proc()?.memory;
+    let limit = u64::try_from(mem.data(&*caller).len()).unwrap_or(0);
+    let _ = GuestAddr::new(fds_ptr).validate_range(8, limit)?;
+
+    let (rfd, wfd) = {
         let state = caller.data_mut();
+        let (rfd, wfd) = {
+            let p = state.active_proc()?;
+            let rfd = alloc_lowest_fd(&p.fds, 3)?;
+            let wfd = alloc_lowest_fd(&p.fds, rfd.saturating_add(1))?;
+            (rfd, wfd)
+        };
         let budget = Arc::clone(&state.budget);
+        let ring = PipeRingBuf::new(&budget, PIPE_CAPACITY_BYTES)?;
         let pipe_id = state.next_pipe_id;
         state.next_pipe_id = state.next_pipe_id.saturating_add(1);
         state.pipes.insert(
             pipe_id,
             PipeChannel {
-                buf: BudgetedVec::new(budget),
-                read_pos: 0,
+                buf: ring,
+                readers: 1,
                 writers: 1,
                 read_wq: WaitQueue::new(),
+                write_wq: WaitQueue::new(),
             },
         );
         let r_ofd = state.alloc_ofd(OpenFileKind::PipeRead(pipe_id), nonblock);
         let w_ofd = state.alloc_ofd(OpenFileKind::PipeWrite(pipe_id), O_WRONLY | nonblock);
         let p = state.active_proc_mut()?;
-        let rfd = alloc_lowest_fd(&p.fds, 3)?;
         p.fds.insert(rfd, FdEntry { ofd_id: r_ofd, cloexec });
-        let wfd = alloc_lowest_fd(&p.fds, 3)?;
         p.fds.insert(wfd, FdEntry { ofd_id: w_ofd, cloexec });
-        (p.memory, rfd, wfd)
+        (rfd, wfd)
     };
     let mut pair = [0_u8; 8];
     if let Some(s) = pair.get_mut(..4) {
@@ -6974,21 +7121,30 @@ fn sys_read(
             }
             OpenFileKind::CharDev(CharDevice::Tty) => caller.data_mut().tty.try_read(max_len),
             OpenFileKind::PipeRead(pipe_id) => {
-                let s = caller.data_mut();
-                let Some(pipe) = s.pipes.get_mut(&pipe_id) else {
-                    return Ok(Err(Errno::Ebadf));
+                let (result, w_wq) = {
+                    let s = caller.data_mut();
+                    let Some(pipe) = s.pipes.get_mut(&pipe_id) else {
+                        return Ok(Err(Errno::Ebadf));
+                    };
+                    if max_len == 0 {
+                        (Some(Vec::new()), None)
+                    } else if !pipe.buf.is_empty() {
+                        let out = pipe.buf.read(max_len);
+                        (Some(out), Some(pipe.write_wq.clone()))
+                    } else if pipe.writers == 0 {
+                        (Some(Vec::new()), None)
+                    } else {
+                        (None, None)
+                    }
                 };
-                let avail = pipe.buf.as_slice().get(pipe.read_pos..).unwrap_or(&[]);
-                if !avail.is_empty() || max_len == 0 {
-                    let take = avail.len().min(max_len);
-                    let out = avail.get(..take).unwrap_or(&[]).to_vec();
-                    pipe.read_pos = pipe.read_pos.saturating_add(take);
-                    Some(out)
-                } else if pipe.writers == 0 {
-                    Some(Vec::new())
-                } else {
-                    None
+                if let Some(wq) = w_wq {
+                    wq.notify(POLLOUT | EPOLLWRNORM);
+                    caller.data_mut().wake_matching(|r| {
+                        matches!(r, WaitReason::PipeWrite(id) if id == pipe_id)
+                            || matches!(r, WaitReason::Poll { .. })
+                    });
                 }
+                result
             }
             OpenFileKind::Socket(sock_id) => {
                 match caller.data_mut().net.try_recv_socket(sock_id, max_len, 0) {
@@ -7099,6 +7255,11 @@ fn sys_write(
         return sys_sendto(caller, fd, buf, count, 0, 0, 0);
     }
 
+    if let OpenFileKind::PipeWrite(pipe_id) = kind {
+        let nonblock = (status_flags & O_NONBLOCK) != 0;
+        return sys_write_pipe(caller, mem, pipe_id, buf, count, nonblock);
+    }
+
     let bytes = match guest_read(caller, mem, buf, count) {
         Ok(b) => b,
         Err(e) => return Ok(Err(e)),
@@ -7120,30 +7281,7 @@ fn sys_write(
             }
         }
         OpenFileKind::CharDev(CharDevice::Null | CharDevice::Zero | CharDevice::Urandom) => {}
-        OpenFileKind::PipeWrite(pipe_id) => {
-            let has_readers = caller.data().open_files.values().any(|o| {
-                o.ref_count > 0 && matches!(o.kind, OpenFileKind::PipeRead(id) if id == pipe_id)
-            });
-            if !has_readers {
-                let cur = caller.data().current_pid;
-                caller.data_mut().send_signal_to_pid(cur, SIGPIPE);
-                return Ok(Err(Errno::Epipe));
-            }
-            let r_wq = {
-                let Some(pipe) = caller.data_mut().pipes.get_mut(&pipe_id) else {
-                    return Ok(Err(Errno::Epipe));
-                };
-                if pipe.buf.try_extend_from_slice(&bytes).is_err() {
-                    return Ok(Err(Errno::Enospc));
-                }
-                pipe.read_wq.clone()
-            };
-            r_wq.notify(POLLIN | EPOLLRDNORM);
-            caller.data_mut().wake_matching(|r| {
-                matches!(r, WaitReason::PipeRead(id) if id == pipe_id)
-                    || matches!(r, WaitReason::Poll { .. })
-            });
-        }
+        OpenFileKind::PipeWrite(_) => return Ok(Err(Errno::Ebadf)),
         OpenFileKind::EventFd(efd_id) => {
             if bytes.len() < 8 {
                 return Ok(Err(Errno::Einval));
@@ -7195,6 +7333,102 @@ fn sys_write(
         | OpenFileKind::Socket(_) => return Ok(Err(Errno::Ebadf)),
     }
     Ok(Ok(i64::try_from(bytes.len()).unwrap_or(0)))
+}
+
+fn sys_write_pipe(
+    caller: &mut Caller<'_, StoreState>,
+    mem: Memory,
+    pipe_id: u32,
+    buf: u64,
+    count: u64,
+    nonblock: bool,
+) -> wasmtime::Result<Result<i64, Errno>> {
+    let limit = u64::try_from(mem.data(&*caller).len()).unwrap_or(0);
+    if let Err(e) = GuestAddr::new(buf).validate_range(count, limit) {
+        return Ok(Err(e));
+    }
+    let Ok(total) = usize::try_from(count) else {
+        return Ok(Err(Errno::Efbig));
+    };
+    if total == 0 {
+        let has_readers = caller
+            .data()
+            .pipes
+            .get(&pipe_id)
+            .is_some_and(|p| p.readers > 0);
+        if !has_readers {
+            let cur = caller.data().current_pid;
+            caller.data_mut().send_signal_to_pid(cur, SIGPIPE);
+            return Ok(Err(Errno::Epipe));
+        }
+        return Ok(Ok(0));
+    }
+
+    let mut written = 0_usize;
+    loop {
+        if check_and_deliver_signals(caller, true, false)? {
+            if written > 0 {
+                return Ok(Ok(i64::try_from(written).unwrap_or(0)));
+            }
+            return Ok(Err(Errno::Eintr));
+        }
+
+        let space_opt = caller
+            .data()
+            .pipes
+            .get(&pipe_id)
+            .and_then(|p| (p.readers > 0).then(|| p.buf.free_space()));
+        let Some(space) = space_opt else {
+            if written > 0 {
+                return Ok(Ok(i64::try_from(written).unwrap_or(0)));
+            }
+            let cur = caller.data().current_pid;
+            caller.data_mut().send_signal_to_pid(cur, SIGPIPE);
+            return Ok(Err(Errno::Epipe));
+        };
+
+        if space > 0 {
+            let chunk_len = space.min(total.saturating_sub(written));
+            let Some(src_addr) = buf.checked_add(u64::try_from(written).unwrap_or(0)) else {
+                return Ok(Err(Errno::Efault));
+            };
+            let chunk = match guest_read(caller, mem, src_addr, u64::try_from(chunk_len).unwrap_or(0)) {
+                Ok(c) => c,
+                Err(e) => return Ok(Err(e)),
+            };
+            let (n, r_wq) = {
+                let Some(pipe) = caller.data_mut().pipes.get_mut(&pipe_id) else {
+                    if written > 0 {
+                        return Ok(Ok(i64::try_from(written).unwrap_or(0)));
+                    }
+                    return Ok(Err(Errno::Epipe));
+                };
+                let n = pipe.buf.write(&chunk);
+                (n, pipe.read_wq.clone())
+            };
+            written = written.saturating_add(n);
+            if n > 0 {
+                r_wq.notify(POLLIN | EPOLLRDNORM);
+                caller.data_mut().wake_matching(|r| {
+                    matches!(r, WaitReason::PipeRead(id) if id == pipe_id)
+                        || matches!(r, WaitReason::Poll { .. })
+                });
+            }
+            if written >= total || nonblock {
+                return Ok(Ok(i64::try_from(written).unwrap_or(0)));
+            }
+        } else if nonblock {
+            if written > 0 {
+                return Ok(Ok(i64::try_from(written).unwrap_or(0)));
+            }
+            return Ok(Err(Errno::Eagain));
+        }
+
+        caller
+            .data_mut()
+            .set_active_wait(WaitReason::PipeWrite(pipe_id));
+        caller.suspend_fiber()?;
+    }
 }
 
 fn sys_pread64(
@@ -7360,7 +7594,7 @@ fn poll_ofd_events(state: &StoreState, ofd_id: u64) -> u32 {
         OpenFileKind::PipeRead(id) => {
             let mut ev = 0_u32;
             if let Some(pipe) = state.pipes.get(id) {
-                let has_data = pipe.read_pos < pipe.buf.len();
+                let has_data = !pipe.buf.is_empty();
                 if has_data {
                     ev |= POLLIN | EPOLLRDNORM;
                 }
@@ -7373,9 +7607,20 @@ fn poll_ofd_events(state: &StoreState, ofd_id: u64) -> u32 {
             }
             ev
         }
-        OpenFileKind::PipeWrite(_) | OpenFileKind::StdoutCapture | OpenFileKind::StderrCapture => {
-            POLLOUT | EPOLLWRNORM
+        OpenFileKind::PipeWrite(id) => {
+            let mut ev = 0_u32;
+            if let Some(pipe) = state.pipes.get(id) {
+                if pipe.readers == 0 {
+                    ev |= POLLERR;
+                } else if pipe.buf.free_space() > 0 {
+                    ev |= POLLOUT | EPOLLWRNORM;
+                }
+            } else {
+                ev |= POLLERR;
+            }
+            ev
         }
+        OpenFileKind::StdoutCapture | OpenFileKind::StderrCapture => POLLOUT | EPOLLWRNORM,
         OpenFileKind::StdinPipe => POLLIN | EPOLLRDNORM,
         OpenFileKind::Socket(sock_id) => state.net.poll_socket(*sock_id),
         OpenFileKind::EventFd(efd_id) => {
@@ -11320,5 +11565,142 @@ mod tests {
         assert_eq!(os.budget().used(), 0);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guest_truncate_3g_in_256m_os_fails_without_allocating() {
+        let bytes = fs::read(fixture_bin("busybox.wasm")).unwrap_or_default();
+        assert!(!bytes.is_empty(), "busybox.wasm must exist");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        assert!(rt.is_ok());
+        let Ok(rt) = rt else { return };
+
+        let os_res = WasmOs::new(256 << 20);
+        assert!(os_res.is_ok());
+        let Ok(os) = os_res else { return };
+
+        let mut base = BaseImage::new();
+        let bb_arc: Arc<[u8]> = Arc::from(bytes);
+        base.insert_file("/bin/busybox", 0o755, Arc::clone(&bb_arc));
+        for applet in ["sh", "truncate"] {
+            base.insert_symlink(&format!("/bin/{applet}"), "/bin/busybox");
+        }
+
+        let cfg = VmRunConfig {
+            base_image: base,
+            binds: Vec::new(),
+            argv: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "if truncate -s 3G /tmp/huge.bin 2>/dev/null; then exit 1; fi; echo TRUNCATE_REJECTED".to_string(),
+            ],
+            env: vec!["PATH=/bin".to_string()],
+            workdir: "/".to_string(),
+            interactive_tty: false,
+            raw_host_tty: false,
+            initial_winsize: WinSize::default(),
+            initial_stdin: Vec::new(),
+            network: crate::net::NetworkConfig::default(),
+        };
+
+        let run_res = rt.block_on(os.run_vm(cfg, None, None));
+        assert!(run_res.is_ok(), "truncate test VM failed: {run_res:?}");
+        if let Ok(out) = run_res {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.exit_code, 0, "stdout={stdout}\nstderr={stderr}");
+            assert!(stdout.contains("TRUNCATE_REJECTED"), "stdout={stdout}");
+        }
+        assert_eq!(os.budget().used(), 0);
+    }
+
+    #[test]
+    fn pipe_streams_300mb_in_128mb_os_with_bounded_budget() {
+        let bytes = fs::read(fixture_bin("busybox.wasm")).unwrap_or_default();
+        assert!(!bytes.is_empty(), "busybox.wasm must exist");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        assert!(rt.is_ok());
+        let Ok(rt) = rt else { return };
+
+        let os_res = WasmOs::new(128 << 20);
+        assert!(os_res.is_ok());
+        let Ok(os) = os_res else { return };
+
+        let mut base = BaseImage::new();
+        let bb_arc: Arc<[u8]> = Arc::from(bytes);
+        base.insert_file("/bin/busybox", 0o755, Arc::clone(&bb_arc));
+        for applet in ["sh", "dd", "wc"] {
+            base.insert_symlink(&format!("/bin/{applet}"), "/bin/busybox");
+        }
+
+        // Stream 300 MiB (4800 * 64 KiB = 314,572,800 bytes) through one pipe in a 128 MiB OS.
+        let cfg = VmRunConfig {
+            base_image: base,
+            binds: Vec::new(),
+            argv: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "dd if=/dev/zero bs=65536 count=4800 2>/dev/null | wc -c".to_string(),
+            ],
+            env: vec!["PATH=/bin".to_string()],
+            workdir: "/".to_string(),
+            interactive_tty: false,
+            raw_host_tty: false,
+            initial_winsize: WinSize::default(),
+            initial_stdin: Vec::new(),
+            network: crate::net::NetworkConfig::default(),
+        };
+
+        let run_res = rt.block_on(os.run_vm(cfg, None, None));
+        assert!(run_res.is_ok(), "300 MB pipe test failed: {run_res:?}");
+        if let Ok(out) = run_res {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.exit_code, 0, "stdout={stdout}\nstderr={stderr}");
+            assert_eq!(
+                stdout.trim(),
+                "314572800",
+                "expected 300 MiB (314572800 bytes) through pipe; stdout={stdout}\nstderr={stderr}"
+            );
+        }
+        assert_eq!(os.budget().used(), 0, "all pipe and process memory must be released");
+    }
+
+    #[test]
+    fn pipe_ring_buffer_wraps_cleanly_and_releases_budget_on_drop() {
+        use super::PipeRingBuf;
+        use crate::budget::MemoryBudget;
+
+        let budget = MemoryBudget::new(16);
+        {
+            let ring = PipeRingBuf::new(&budget, 16);
+            assert!(ring.is_ok());
+            let Ok(mut ring) = ring else { return };
+            assert_eq!(budget.used(), 16);
+            assert_eq!(ring.free_space(), 16);
+
+            assert_eq!(ring.write(b"0123456789"), 10);
+            assert_eq!(ring.len(), 10);
+            assert_eq!(ring.free_space(), 6);
+            assert_eq!(ring.read(6), b"012345");
+            assert_eq!(ring.len(), 4);
+            assert_eq!(ring.free_space(), 12);
+
+            // Wrap around the end of the 16-byte backing slice.
+            assert_eq!(ring.write(b"ABCDEFGHIJKLMNOP"), 12);
+            assert_eq!(ring.len(), 16);
+            assert_eq!(ring.free_space(), 0);
+            assert_eq!(ring.write(b"ignored"), 0);
+            assert_eq!(ring.read(16), b"6789ABCDEFGHIJKL");
+            assert!(ring.is_empty());
+            assert_eq!(ring.free_space(), 16);
+        }
+        assert_eq!(budget.used(), 0);
     }
 }
