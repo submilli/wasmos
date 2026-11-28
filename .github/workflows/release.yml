@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build wasmos (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            bin: wasmos
+            ext: tar.gz
+            py: python3
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            bin: wasmos
+            ext: tar.gz
+            py: python3
+          - os: macos-latest
+            target: darwin-arm64
+            bin: wasmos
+            ext: tar.gz
+            py: python3
+          - os: windows-latest
+            target: windows-x86_64
+            bin: wasmos.exe
+            ext: zip
+            py: python
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Vendor and patch Wasmtime
+        shell: bash
+        run: ${{ matrix.py }} scripts/apply-wasmtime-patch.py
+
+      - name: Build release CLI binary
+        run: cargo build --release -p wasmos-cli --bin wasmos
+
+      - name: Smoke-test release binary with conformance runner
+        shell: bash
+        run: |
+          ${{ matrix.py }} tests/conformance/runner.py \
+            --wasmos "target/release/${{ matrix.bin }}" \
+            --filter 'busybox/*'
+
+      - name: Package release archive and SHA-256
+        shell: bash
+        run: |
+          mkdir -p dist
+          ARCHIVE="wasmos-${{ matrix.target }}.${{ matrix.ext }}"
+          if [ "${{ matrix.ext }}" = "zip" ]; then
+            powershell -NoProfile -Command "Compress-Archive -Path 'target/release/${{ matrix.bin }}' -DestinationPath 'dist/${ARCHIVE}' -Force"
+          else
+            tar -C target/release -czf "dist/${ARCHIVE}" "${{ matrix.bin }}"
+          fi
+          ${{ matrix.py }} -c "import hashlib, pathlib; p = pathlib.Path('dist/${ARCHIVE}'); h = hashlib.sha256(p.read_bytes()).hexdigest(); pathlib.Path('dist/${ARCHIVE}.sha256').write_text(f'{h}  ${ARCHIVE}\n')"
+          cat "dist/${ARCHIVE}.sha256"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasmos-${{ matrix.target }}
+          path: dist/
+
+  release:
+    name: Create release and upload artifacts
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wasmos-*
+          path: dist
+          merge-multiple: true
+
+      - name: Assemble SHA256SUMS
+        run: |
+          cd dist
+          cat wasmos-*.sha256 | sort > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release (if not exists) and upload artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "${TAG}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" \
+              --title "wasmos ${TAG}" \
+              --generate-notes \
+              ${PRERELEASE_FLAG}
+          fi
+          gh release upload "${TAG}" \
+            dist/wasmos-*.tar.gz \
+            dist/wasmos-*.zip \
+            dist/wasmos-*.sha256 \
+            dist/SHA256SUMS \
+            --clobber

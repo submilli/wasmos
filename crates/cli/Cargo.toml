@@ -10,10 +10,12 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
-rustix = { version = "1.1", features = ["termios", "stdio", "fs"] }
 serde_json = "1.0"
 tokio = { version = "1.52", features = ["rt-multi-thread", "sync", "time", "macros", "io-util", "io-std"] }
 wasmos-kernel = { path = "../kernel" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["termios", "stdio", "fs"] }
 
 [lints]
 workspace = true

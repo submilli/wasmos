@@ -46,7 +46,9 @@ def resolve_wasmos_binary(explicit: pathlib.Path | None) -> pathlib.Path:
         return explicit.resolve()
     for candidate in [
         ROOT / "target/release/wasmos",
+        ROOT / "target/release/wasmos.exe",
         ROOT / "target/debug/wasmos",
+        ROOT / "target/debug/wasmos.exe",
     ]:
         if candidate.is_file():
             return candidate.resolve()

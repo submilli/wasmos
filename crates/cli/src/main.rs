@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+#[cfg(unix)]
 use rustix::termios::{isatty, tcgetattr, tcgetwinsize, tcsetattr, OptionalActions, Termios};
 use tokio::sync::mpsc;
 use wasmos_kernel::image::{ImageStore, OciRuntimeConfig};
@@ -151,10 +152,12 @@ struct ImportArgs {
 }
 
 /// RAII guard restoring host terminal `Termios` on drop.
+#[cfg(unix)]
 struct RawTerminalGuard {
     orig: Option<Termios>,
 }
 
+#[cfg(unix)]
 impl RawTerminalGuard {
     fn enter_if_tty(enable: bool) -> Self {
         if !enable || !isatty(io::stdin()) {
@@ -176,6 +179,7 @@ impl RawTerminalGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RawTerminalGuard {
     fn drop(&mut self) {
         if let Some(orig) = &self.orig {
@@ -184,6 +188,21 @@ impl Drop for RawTerminalGuard {
     }
 }
 
+#[cfg(not(unix))]
+struct RawTerminalGuard;
+
+#[cfg(not(unix))]
+impl RawTerminalGuard {
+    const fn enter_if_tty(_enable: bool) -> Self {
+        Self
+    }
+
+    const fn is_raw(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(unix)]
 fn query_host_winsize() -> WinSize {
     if let Ok(ws) = tcgetwinsize(io::stdout()) {
         if ws.ws_row > 0 && ws.ws_col > 0 {
@@ -195,6 +214,11 @@ fn query_host_winsize() -> WinSize {
             };
         }
     }
+    WinSize::default()
+}
+
+#[cfg(not(unix))]
+fn query_host_winsize() -> WinSize {
     WinSize::default()
 }
 
