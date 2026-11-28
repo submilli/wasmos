@@ -235,6 +235,9 @@ pub struct ProcEntrySnapshot {
     pub exe: String,
     pub cwd: String,
     pub argv: Vec<String>,
+    pub env: Vec<String>,
+    pub vm_size_bytes: u64,
+    pub num_threads: usize,
     pub fds: Vec<i32>,
 }
 
@@ -1466,6 +1469,8 @@ fn lookup_proc(norm_path: &str, view: &ProcView) -> Result<ResolvedTarget, Errno
             DirEntry { ino: 8, dtype: DT_REG, name: "stat".to_string() },
             DirEntry { ino: 9, dtype: DT_REG, name: "filesystems".to_string() },
             DirEntry { ino: 10, dtype: DT_DIR, name: "net".to_string() },
+            DirEntry { ino: 16, dtype: DT_REG, name: "loadavg".to_string() },
+            DirEntry { ino: 17, dtype: DT_DIR, name: "sys".to_string() },
         ];
         for &pid in view.procs.keys() {
             entries.push(DirEntry {
@@ -1536,6 +1541,42 @@ fn lookup_proc(norm_path: &str, view: &ProcView) -> Result<ResolvedTarget, Errno
                 format!("{}.00 0.00\n", view.uptime_secs).into_bytes(),
             ));
         }
+        "/proc/loadavg" => {
+            return Ok(ResolvedTarget::ProcFile(b"0.10 0.10 0.05 1/1 1\n".to_vec()));
+        }
+        "/proc/sys" => {
+            return Ok(ResolvedTarget::ProcDir(vec![
+                DirEntry { ino: 17, dtype: DT_DIR, name: ".".to_string() },
+                DirEntry { ino: 1, dtype: DT_DIR, name: "..".to_string() },
+                DirEntry { ino: 18, dtype: DT_DIR, name: "kernel".to_string() },
+            ]));
+        }
+        "/proc/sys/kernel" => {
+            return Ok(ResolvedTarget::ProcDir(vec![
+                DirEntry { ino: 18, dtype: DT_DIR, name: ".".to_string() },
+                DirEntry { ino: 17, dtype: DT_DIR, name: "..".to_string() },
+                DirEntry { ino: 19, dtype: DT_REG, name: "osrelease".to_string() },
+                DirEntry { ino: 20, dtype: DT_REG, name: "ostype".to_string() },
+                DirEntry { ino: 21, dtype: DT_REG, name: "hostname".to_string() },
+                DirEntry { ino: 22, dtype: DT_REG, name: "pid_max".to_string() },
+                DirEntry { ino: 23, dtype: DT_REG, name: "ngroups_max".to_string() },
+            ]));
+        }
+        "/proc/sys/kernel/osrelease" => {
+            return Ok(ResolvedTarget::ProcFile(b"6.12.0-submilli\n".to_vec()));
+        }
+        "/proc/sys/kernel/ostype" => {
+            return Ok(ResolvedTarget::ProcFile(b"Linux\n".to_vec()));
+        }
+        "/proc/sys/kernel/hostname" => {
+            return Ok(ResolvedTarget::ProcFile(b"wasmos\n".to_vec()));
+        }
+        "/proc/sys/kernel/pid_max" => {
+            return Ok(ResolvedTarget::ProcFile(b"32768\n".to_vec()));
+        }
+        "/proc/sys/kernel/ngroups_max" => {
+            return Ok(ResolvedTarget::ProcFile(b"65536\n".to_vec()));
+        }
         "/proc/cpuinfo" => {
             return Ok(ResolvedTarget::ProcFile(
                 b"processor\t: 0\nBogoMIPS\t: 2000.00\nFeatures\t: memory64 bulk-memory exnref simd128 tail-call\nCPU architecture: wasm64\n".to_vec(),
@@ -1575,6 +1616,8 @@ fn lookup_proc(norm_path: &str, view: &ProcView) -> Result<ResolvedTarget, Errno
             DirEntry { ino: 6, dtype: DT_LNK, name: "exe".to_string() },
             DirEntry { ino: 7, dtype: DT_LNK, name: "cwd".to_string() },
             DirEntry { ino: 8, dtype: DT_DIR, name: "fd".to_string() },
+            DirEntry { ino: 9, dtype: DT_REG, name: "environ".to_string() },
+            DirEntry { ino: 10, dtype: DT_REG, name: "statm".to_string() },
         ]));
     }
 
@@ -1590,10 +1633,27 @@ fn lookup_proc(norm_path: &str, view: &ProcView) -> Result<ResolvedTarget, Errno
             }
             Ok(ResolvedTarget::ProcFile(out))
         }
+        Some("environ") if parts.len() == 2 => {
+            let mut out = Vec::new();
+            for kv in &proc_info.env {
+                out.extend_from_slice(kv.as_bytes());
+                out.push(0);
+            }
+            Ok(ResolvedTarget::ProcFile(out))
+        }
+        Some("statm") if parts.len() == 2 => {
+            let pages_4k = (proc_info.vm_size_bytes / 4096).max(1);
+            Ok(ResolvedTarget::ProcFile(
+                format!("{pages_4k} {pages_4k} 0 1 0 {pages_4k} 0\n").into_bytes(),
+            ))
+        }
         Some("stat") if parts.len() == 2 => {
-            // Standard 52-field Linux `/proc/<pid>/stat` line parsed by BusyBox `ps` / `top`.
+            // Standard 52-field Linux `/proc/<pid>/stat` line parsed by BusyBox `ps` / `top` and `psutil`.
+            let vsize = proc_info.vm_size_bytes.max(65_536);
+            let rss = (vsize / 4096).max(1);
+            let threads = proc_info.num_threads.max(1);
             let line = format!(
-                "{pid} ({comm}) {st} {ppid} {pgid} {sid} 0 {pgid} 0 0 0 0 0 1 0 0 0 20 0 1 0 1 1048576 256 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+                "{pid} ({comm}) {st} {ppid} {pgid} {sid} 0 {pgid} 0 0 0 0 0 1 0 0 0 20 0 {threads} 0 1 {vsize} {rss} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
                 comm = proc_info.comm,
                 st = proc_info.state,
                 ppid = proc_info.ppid,
@@ -1603,8 +1663,10 @@ fn lookup_proc(norm_path: &str, view: &ProcView) -> Result<ResolvedTarget, Errno
             Ok(ResolvedTarget::ProcFile(line.into_bytes()))
         }
         Some("status") if parts.len() == 2 => {
+            let vm_kb = (proc_info.vm_size_bytes / 1024).max(64);
+            let threads = proc_info.num_threads.max(1);
             let txt = format!(
-                "Name:\t{comm}\nState:\t{st} (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{ppid}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
+                "Name:\t{comm}\nState:\t{st} (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{ppid}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmPeak:\t{vm_kb:8} kB\nVmSize:\t{vm_kb:8} kB\nVmRSS:\t{vm_kb:8} kB\nRssAnon:\t{vm_kb:8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nThreads:\t{threads}\n",
                 comm = proc_info.comm,
                 st = proc_info.state,
                 ppid = proc_info.ppid,

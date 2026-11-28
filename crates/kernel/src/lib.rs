@@ -2,6 +2,7 @@
 //! WebAssembly OS kernel (`1 OS = 1 vCPU = 1 wasmtime::Store`).
 
 pub mod budget;
+pub mod dylink;
 pub mod image;
 pub mod net;
 pub mod os;

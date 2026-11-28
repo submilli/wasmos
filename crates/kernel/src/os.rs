@@ -20,11 +20,17 @@ use tokio::sync::mpsc;
 use wasmos_abi::syscalls::{WasmScalar, SYSCALL_SPECS, WALI_MODULE};
 use wasmos_abi::{kernel_block, Errno, GuestAddr, TargetHeader, TARGET_SECTION_NAME};
 use wasmtime::{
-    AsContextMut, Caller, Config, Engine, Extern, FiberStep, FuncType, Global, Instance, Linker,
-    Memory, MemoryTypeBuilder, Module, ResourceLimiterAsync, Store, Table, Val, ValType,
+    AsContextMut, Caller, Config, Engine, Extern, ExternType, FiberStep, Func, FuncType, Global,
+    GlobalType, Instance, Linker, Memory, MemoryTypeBuilder, Module, Mutability, Ref, RefType,
+    ResourceLimiterAsync, Store, Table, TableType, Tag, TypedFunc, Val, ValType,
 };
 
 use crate::budget::{BudgetedVec, MemoryBudget};
+use crate::dylink::{
+    basename_of, has_dylink_section, parent_dir_of, parse_dylink0, parse_module_soname,
+    resolve_shared_library, DlopenRequest, DylinkMetadata, DynamicProcessState, LoadedDso,
+    RTLD_DEFAULT_HANDLE, RTLD_GLOBAL, RTLD_NEXT_HANDLE, RTLD_NOLOAD, RTLD_NOW,
+};
 use crate::net::{
     EpollReg, GuestSockAddr, NetSubsystem, NetworkConfig, WaitQueue, EPOLLONESHOT, EPOLLRDHUP,
     EPOLLRDNORM, EPOLLWRNORM, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLET,
@@ -46,7 +52,7 @@ use crate::vfs::{
 };
 
 const WASM_PAGE_SIZE: u64 = 65_536;
-const FORK_FRAME_BUF_BYTES: u64 = 65_536;
+const FORK_FRAME_BUF_BYTES: u64 = 524_288;
 const INITIAL_STACK_RESERVE: u64 = 16_384;
 const SLOT_IDLE_PAGES: u64 = 1;
 const MAX_EXEC_ARGS: usize = 4_096;
@@ -354,6 +360,7 @@ struct ForkRequest {
 
 struct ExecRequest {
     exe_path: String,
+    wasm_bytes: Arc<[u8]>,
     module: Module,
     argv: Vec<String>,
     env: Vec<String>,
@@ -370,8 +377,12 @@ struct ThreadEntry {
     pid: i32,
     entry_boot_ptr: Option<i64>,
     frame_buf_addr: Option<u64>,
-    tls_base: Global,
+    extra_tls_vma: Option<(u64, u64)>,
+    tls_base: Option<Global>,
     stack_pointer: Global,
+    saved_sp: i64,
+    kb_addr: u64,
+    dso_tls_bases: Vec<i64>,
     indirect_table: Option<Table>,
     sig_blocked: u64,
     sig_pending: u64,
@@ -382,6 +393,8 @@ struct ThreadEntry {
     thread_exit_code: Option<i32>,
     fork_requested: Option<ForkRequest>,
     clone_thread_requested: Option<ThreadCloneRequest>,
+    dlopen_requested: Option<DlopenRequest>,
+    dlopen_result: Option<i64>,
 }
 
 struct ProcessEntry {
@@ -391,6 +404,8 @@ struct ProcessEntry {
     sid: i32,
     exe_path: String,
     argv: Vec<String>,
+    env: Vec<String>,
+    wasm_bytes: Arc<[u8]>,
     module: Module,
     memory: Memory,
     mem_id: u64,
@@ -409,6 +424,7 @@ struct ProcessEntry {
     threads: Vec<i32>,
     group_exit_status: Option<i32>,
     exec_requested: Option<ExecRequest>,
+    dyn_state: Option<DynamicProcessState>,
 }
 
 struct StoreState {
@@ -421,6 +437,7 @@ struct StoreState {
     tty_wq: WaitQueue,
     net: NetSubsystem,
     bins: BTreeMap<String, Module>,
+    bin_bytes: BTreeMap<String, Arc<[u8]>>,
     module_cache: BTreeMap<[u8; 32], Module>,
     free_memories: Vec<Memory>,
     current_pid: i32,
@@ -846,6 +863,9 @@ impl StoreState {
                     exe: p.exe_path.clone(),
                     cwd: p.cwd.clone(),
                     argv: p.argv.clone(),
+                    env: p.env.clone(),
+                    vm_size_bytes: p.brk_pos.max(65_536),
+                    num_threads: p.threads.len().max(1),
                     fds: p.fds.keys().copied().collect(),
                 },
             );
@@ -1058,8 +1078,14 @@ impl WasmOs {
             .get(path)
             .cloned()
             .ok_or(KernelError::InvalidBinary(Errno::Enoent))?;
+        let wasm_bytes = self
+            .bin_bytes
+            .get(path)
+            .cloned()
+            .ok_or(KernelError::InvalidBinary(Errno::Enoent))?;
         self.run_module_with_vfs(
             path,
+            wasm_bytes,
             module,
             BaseImage::new(),
             Vec::new(),
@@ -1087,8 +1113,10 @@ impl WasmOs {
     ) -> Result<RunOutput, KernelError> {
         let (module, _target_hdr) = self.compile(wasm_bytes)?;
         let exe_path = argv.first().copied().unwrap_or("/bin/app");
+        let shared: Arc<[u8]> = Arc::from(wasm_bytes.to_vec());
         self.run_module_with_vfs(
             exe_path,
+            shared,
             module,
             BaseImage::new(),
             Vec::new(),
@@ -1146,11 +1174,13 @@ impl WasmOs {
         .map_err(KernelError::InvalidBinary)?;
 
         let (root_module, _) = self.compile(&wasm_bytes)?;
+        let shared_root: Arc<[u8]> = Arc::from(wasm_bytes);
         let argv_refs: Vec<&str> = final_argv.iter().map(String::as_str).collect();
         let env_refs: Vec<&str> = config.env.iter().map(String::as_str).collect();
 
         self.run_module_with_vfs(
             &resolved_exe,
+            shared_root,
             root_module,
             config.base_image,
             config.binds,
@@ -1172,6 +1202,7 @@ impl WasmOs {
     async fn run_module_with_vfs(
         &self,
         exe_path: &str,
+        wasm_bytes: Arc<[u8]>,
         module: Module,
         mut base_image: BaseImage,
         binds: Vec<BindMount>,
@@ -1237,6 +1268,7 @@ impl WasmOs {
             tty_wq,
             net,
             bins: self.bins.clone(),
+            bin_bytes: self.bin_bytes.clone(),
             module_cache: BTreeMap::new(),
             free_memories: Vec::new(),
             current_pid: 1,
@@ -1318,8 +1350,19 @@ impl WasmOs {
         store.set_epoch_deadline(1_000_000);
         store.epoch_deadline_release_task_fiber(1);
 
-        let spawned =
-            spawn_fresh_image(&mut linker, &mut store, &module, argv, env).await?;
+        let norm_exe = normalize_lexical(exe_path);
+        let norm_cwd = normalize_lexical(workdir);
+        let spawned = spawn_fresh_image(
+            &mut linker,
+            &mut store,
+            &norm_exe,
+            &norm_cwd,
+            Arc::clone(&wasm_bytes),
+            &module,
+            argv,
+            env,
+        )
+        .await?;
         let start_fn = spawned
             .instance
             .get_typed_func::<(), ()>(&mut store, "_start")
@@ -1333,8 +1376,12 @@ impl WasmOs {
                 pid: 1,
                 entry_boot_ptr: None,
                 frame_buf_addr: None,
+                extra_tls_vma: None,
                 tls_base: spawned.tls_base,
                 stack_pointer: spawned.stack_pointer,
+                saved_sp: spawned.saved_sp,
+                kb_addr: spawned.kb_addr,
+                dso_tls_bases: spawned.dso_tls_bases,
                 indirect_table: spawned.indirect_table,
                 sig_blocked: 0,
                 sig_pending: 0,
@@ -1345,6 +1392,8 @@ impl WasmOs {
                 thread_exit_code: None,
                 fork_requested: None,
                 clone_thread_requested: None,
+                dlopen_requested: None,
+                dlopen_result: None,
             },
         );
         store.data_mut().processes.insert(
@@ -1354,8 +1403,10 @@ impl WasmOs {
                 ppid: 0,
                 pgid: 1,
                 sid: 1,
-                exe_path: normalize_lexical(exe_path),
+                exe_path: norm_exe,
                 argv: argv.iter().map(|&s| s.to_string()).collect(),
+                env: env.iter().map(|&s| s.to_string()).collect(),
+                wasm_bytes,
                 module,
                 memory: spawned.memory,
                 mem_id: 1,
@@ -1364,7 +1415,7 @@ impl WasmOs {
                 free_vmas: BTreeMap::new(),
                 mmap_tails: BTreeMap::new(),
                 fds: root_fds,
-                cwd: normalize_lexical(workdir),
+                cwd: norm_cwd,
                 umask: 0o022,
                 sig_actions: SignalActions::default(),
                 sig_pending: 0,
@@ -1374,6 +1425,7 @@ impl WasmOs {
                 threads: vec![1],
                 group_exit_status: None,
                 exec_requested: None,
+                dyn_state: spawned.dyn_state,
             },
         );
         store.data_mut().enqueue_runnable(1);
@@ -1514,12 +1566,14 @@ impl WasmOs {
                     continue;
                 };
 
+                activate_thread_before_step(&mut store, pid, tid).await?;
                 store.set_epoch_deadline(1);
                 let step_res = store.step_task_fiber(fiber_id).await;
                 store.set_epoch_deadline(1_000_000);
+                save_thread_after_step(&mut store, pid, tid);
 
-                // Inspect post-step transition (`exit_group`, `exit`, `execve`, `thread_clone`, `fork`, `Suspended`, or `Completed`).
-                let (group_exit, thread_exit, exec_req, clone_req, fork_req) = {
+                // Inspect post-step transition (`exit_group`, `exit`, `execve`, `dlopen`, `thread_clone`, `fork`, `Suspended`, or `Completed`).
+                let (group_exit, thread_exit, exec_req, dlopen_req, clone_req, fork_req) = {
                     let s = store.data_mut();
                     if let Some(t) = s.threads.get_mut(&tid) {
                         if matches!(step_res, Ok(FiberStep::Completed) | Err(_)) {
@@ -1531,16 +1585,17 @@ impl WasmOs {
                     } else {
                         (None, None)
                     };
-                    let (t_exit, c_req, f_req) = if let Some(t) = s.threads.get_mut(&tid) {
+                    let (t_exit, dl_req, c_req, f_req) = if let Some(t) = s.threads.get_mut(&tid) {
                         (
                             t.thread_exit_code.take(),
+                            t.dlopen_requested.take(),
                             t.clone_thread_requested.take(),
                             t.fork_requested.take(),
                         )
                     } else {
-                        (None, None, None)
+                        (None, None, None, None)
                     };
-                    (g_exit, t_exit, e_req, c_req, f_req)
+                    (g_exit, t_exit, e_req, dl_req, c_req, f_req)
                 };
 
                 if let Some(wstatus) = group_exit {
@@ -1561,6 +1616,12 @@ impl WasmOs {
 
                 if let Some(req) = exec_req {
                     exec_replace_process(&mut linker, &mut store, pid, req).await?;
+                    continue;
+                }
+
+                if let Some(dl_req) = dlopen_req {
+                    let _ = step_res?;
+                    handle_dlopen_request(&mut linker, &mut store, pid, tid, dl_req).await?;
                     continue;
                 }
 
@@ -1758,11 +1819,51 @@ fn apply_host_event(state: &mut StoreState, ev: VmInputEvent) -> Result<(), Kern
 struct SpawnedImage {
     memory: Memory,
     instance: Instance,
-    tls_base: Global,
+    tls_base: Option<Global>,
     stack_pointer: Global,
+    saved_sp: i64,
+    kb_addr: u64,
+    dso_tls_bases: Vec<i64>,
     indirect_table: Option<Table>,
     kb_offset: u64,
     brk_start: u64,
+    dyn_state: Option<DynamicProcessState>,
+}
+
+const WASM_PAGE_SHIFT: u32 = 16;
+const DYNAMIC_MAIN_STACK_BYTES: u64 = 8 << 20;
+const DYNAMIC_KB_BYTES: u64 = 128;
+
+fn align_up_pow2(val: u64, align: u64) -> u64 {
+    let eff = align.max(1);
+    let mask = eff.saturating_sub(1);
+    val.saturating_add(mask) & !mask
+}
+
+fn bytes_to_pages(bytes: u64) -> u64 {
+    align_up_pow2(bytes, WASM_PAGE_SIZE) >> WASM_PAGE_SHIFT
+}
+
+fn init_kernel_block_at(
+    store: &mut Store<StoreState>,
+    mem: Memory,
+    kb_addr: u64,
+    buf_start: u64,
+    buf_end: u64,
+) -> Result<(), KernelError> {
+    let mut init = [0_u8; 40];
+    init.get_mut(8..16)
+        .ok_or(KernelError::InvalidBinary(Errno::Efault))?
+        .copy_from_slice(&buf_start.to_le_bytes());
+    init.get_mut(16..24)
+        .ok_or(KernelError::InvalidBinary(Errno::Efault))?
+        .copy_from_slice(&buf_end.to_le_bytes());
+    init.get_mut(24..32)
+        .ok_or(KernelError::InvalidBinary(Errno::Efault))?
+        .copy_from_slice(&buf_start.to_le_bytes());
+    let off = usize::try_from(kb_addr).map_err(|_| KernelError::InvalidBinary(Errno::Efault))?;
+    mem.write(&mut *store, off, &init)?;
+    Ok(())
 }
 
 async fn allocate_or_reuse_memory(
@@ -1797,15 +1898,25 @@ async fn recycle_memory_slot(store: &mut Store<StoreState>, mem: Memory) -> Resu
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_fresh_image(
     linker: &mut Linker<StoreState>,
     store: &mut Store<StoreState>,
+    exe_path: &str,
+    cwd: &str,
+    wasm_bytes: Arc<[u8]>,
     module: &Module,
     argv: &[&str],
     env: &[&str],
 ) -> Result<SpawnedImage, KernelError> {
+    if has_dylink_section(&wasm_bytes) {
+        return spawn_dynamic_image(linker, store, exe_path, cwd, wasm_bytes, module, argv, env)
+            .await;
+    }
+
     let min_pages = find_imported_memory_min(module)?;
-    let extra_pages = 2_u64;
+    let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
+    let extra_pages = 1_u64.saturating_add(fb_pages);
     let init_pages = min_pages.saturating_add(extra_pages);
     let mem = allocate_or_reuse_memory(store, init_pages).await?;
 
@@ -1819,17 +1930,22 @@ async fn spawn_fresh_image(
     let brk_start = init_pages.saturating_mul(WASM_PAGE_SIZE);
 
     let sp_val = write_initial_stack(&mut *store, mem, &stack_pointer, argv, env, aux_page_base)?;
-    stack_pointer.set(&mut *store, Val::I64(i64::try_from(sp_val).unwrap_or(0)))?;
+    let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
+    stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
 
     init_kernel_block(&mut *store, mem, &tls_base, kb_offset, frame_buf_start, frame_buf_end)?;
     Ok(SpawnedImage {
         memory: mem,
         instance,
-        tls_base,
+        tls_base: Some(tls_base),
         stack_pointer,
+        saved_sp: sp_i64,
+        kb_addr: 0,
+        dso_tls_bases: Vec::new(),
         indirect_table,
         kb_offset,
         brk_start,
+        dyn_state: None,
     })
 }
 
@@ -1839,13 +1955,13 @@ async fn exec_replace_process(
     pid: i32,
     req: ExecRequest,
 ) -> Result<(), KernelError> {
-    let (old_mem, old_tids) = {
+    let (old_mem, old_tids, cur_cwd) = {
         let p = store
             .data()
             .processes
             .get(&pid)
             .ok_or_else(|| KernelError::ProcessFault("missing process on execve".into()))?;
-        (p.memory, p.threads.clone())
+        (p.memory, p.threads.clone(), p.cwd.clone())
     };
     let mut fibers_to_abort = Vec::new();
     {
@@ -1867,7 +1983,17 @@ async fn exec_replace_process(
 
     let argv_refs: Vec<&str> = req.argv.iter().map(String::as_str).collect();
     let env_refs: Vec<&str> = req.env.iter().map(String::as_str).collect();
-    let spawned = spawn_fresh_image(linker, store, &req.module, &argv_refs, &env_refs).await?;
+    let spawned = spawn_fresh_image(
+        linker,
+        store,
+        &req.exe_path,
+        &cur_cwd,
+        Arc::clone(&req.wasm_bytes),
+        &req.module,
+        &argv_refs,
+        &env_refs,
+    )
+    .await?;
     let start_fn = spawned
         .instance
         .get_typed_func::<(), ()>(&mut *store, "_start")
@@ -1897,8 +2023,12 @@ async fn exec_replace_process(
             pid,
             entry_boot_ptr: None,
             frame_buf_addr: None,
+            extra_tls_vma: None,
             tls_base: spawned.tls_base,
             stack_pointer: spawned.stack_pointer,
+            saved_sp: spawned.saved_sp,
+            kb_addr: spawned.kb_addr,
+            dso_tls_bases: spawned.dso_tls_bases,
             indirect_table: spawned.indirect_table,
             sig_blocked: 0,
             sig_pending: 0,
@@ -1909,6 +2039,8 @@ async fn exec_replace_process(
             thread_exit_code: None,
             fork_requested: None,
             clone_thread_requested: None,
+            dlopen_requested: None,
+            dlopen_result: None,
         },
     );
     let p = state
@@ -1920,6 +2052,8 @@ async fn exec_replace_process(
     }
     p.exe_path = req.exe_path;
     p.argv = req.argv;
+    p.env = req.env;
+    p.wasm_bytes = req.wasm_bytes;
     p.module = req.module;
     p.memory = spawned.memory;
     p.mem_id = new_mem_id;
@@ -1931,6 +2065,7 @@ async fn exec_replace_process(
     p.threads = vec![pid];
     p.group_exit_status = None;
     p.exec_requested = None;
+    p.dyn_state = spawned.dyn_state;
     state.enqueue_runnable(pid);
     Ok(())
 }
@@ -2076,10 +2211,13 @@ async fn finish_single_thread(
         return Ok(true);
     }
 
-    // Recycle this thread's 64 KiB `fork` rewind `frame_buf` page back to `free_vmas`!
-    if let Some(fb_addr) = thread_entry.frame_buf_addr {
-        if let Some(p) = store.data_mut().processes.get_mut(&pid) {
+    // Recycle this thread's 64 KiB `fork` rewind `frame_buf` page and any extra DSO TLS VMA!
+    if let Some(p) = store.data_mut().processes.get_mut(&pid) {
+        if let Some(fb_addr) = thread_entry.frame_buf_addr {
             insert_free_vma(&mut p.free_vmas, fb_addr, FORK_FRAME_BUF_BYTES);
+        }
+        if let Some((vma_addr, vma_len)) = thread_entry.extra_tls_vma {
+            insert_free_vma(&mut p.free_vmas, vma_addr, vma_len);
         }
     }
 
@@ -2144,6 +2282,7 @@ async fn finish_process(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn spawn_cloned_thread(
     linker: &mut Linker<StoreState>,
     store: &mut Store<StoreState>,
@@ -2151,14 +2290,20 @@ async fn spawn_cloned_thread(
     parent_tid: i32,
     req: ThreadCloneRequest,
 ) -> Result<(), KernelError> {
-    let (module, mem, kb_offset, parent_blocked) = {
+    let (module, mem, kb_offset, parent_blocked, is_dynamic) = {
         let s = store.data();
         let p = s
             .processes
             .get(&pid)
             .ok_or_else(|| KernelError::ProcessFault("missing process on thread clone".into()))?;
         let sig_blocked = s.threads.get(&parent_tid).map_or(0, |t| t.sig_blocked);
-        (p.module.clone(), p.memory, p.kb_offset, sig_blocked)
+        (
+            p.module.clone(),
+            p.memory,
+            p.kb_offset,
+            sig_blocked,
+            p.dyn_state.is_some(),
+        )
     };
 
     let boot_u64 = u64::from_ne_bytes(req.boot_ptr.to_ne_bytes());
@@ -2176,15 +2321,158 @@ async fn spawn_cloned_thread(
         let _ = zero_dirty_range(&mut *store, mem, addr, FORK_FRAME_BUF_BYTES);
         addr
     } else {
-        let old_pages = mem.grow_async(&mut *store, 1).await?;
+        let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
+        let old_pages = mem.grow_async(&mut *store, fb_pages).await?;
         old_pages.saturating_mul(WASM_PAGE_SIZE)
     };
     let frame_buf_end = frame_buf_start.saturating_add(FORK_FRAME_BUF_BYTES);
+    let sp_i64 = i64::from_ne_bytes(req.sp.to_ne_bytes());
+
+    if is_dynamic {
+        let kb_addr = frame_buf_start;
+        let kb_buf_start = frame_buf_start.saturating_add(DYNAMIC_KB_BYTES);
+        init_kernel_block_at(&mut *store, mem, kb_addr, kb_buf_start, frame_buf_end)?;
+
+        let (
+            stack_pointer,
+            kernel_block_ptr,
+            indirect_table,
+            thread_entry_idx,
+            dso_tls_specs,
+            libc_instance,
+        ) = {
+            let p = store
+                .data()
+                .processes
+                .get(&pid)
+                .ok_or_else(|| KernelError::ProcessFault("missing process on thread clone".into()))?;
+            let ds = p
+                .dyn_state
+                .as_ref()
+                .ok_or_else(|| KernelError::ProcessFault("missing dynamic state".into()))?;
+            let entry_idx = ds
+                .find_thread_entry_dso()
+                .ok_or(KernelError::MissingExport("__submilli_thread_start"))?;
+            let libc_inst = ds
+                .modules
+                .get(entry_idx)
+                .map(|m| m.instance)
+                .ok_or(KernelError::MissingExport("__submilli_thread_start"))?;
+            let specs: Vec<DsoTlsInitSpec> = ds
+                .modules
+                .iter()
+                .map(|m| (m.tls_base, m.tls_size, m.tls_align, m.init_tls_fn.clone()))
+                .collect();
+            (
+                ds.stack_pointer,
+                ds.kernel_block_ptr,
+                ds.indirect_table,
+                entry_idx,
+                specs,
+                libc_inst,
+            )
+        };
+
+        let mut total_extra_tls = 0_u64;
+        for (idx, &(_, tls_sz, tls_al, _)) in dso_tls_specs.iter().enumerate() {
+            if tls_sz > 0 && (idx != thread_entry_idx || wasm_tls == 0) {
+                total_extra_tls = align_up_pow2(total_extra_tls, tls_al.max(16)).saturating_add(tls_sz);
+            }
+        }
+
+        let (mut extra_cursor, extra_tls_vma) = if total_extra_tls > 0 {
+            let pages = bytes_to_pages(total_extra_tls).max(1);
+            let alloc_bytes = pages.saturating_mul(WASM_PAGE_SIZE);
+            let reused = store
+                .data_mut()
+                .processes
+                .get_mut(&pid)
+                .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes));
+            let base = if let Some(addr) = reused {
+                let _ = zero_dirty_range(&mut *store, mem, addr, alloc_bytes);
+                addr
+            } else {
+                let old_pages = mem.grow_async(&mut *store, pages).await?;
+                old_pages.saturating_mul(WASM_PAGE_SIZE)
+            };
+            (base, Some((base, alloc_bytes)))
+        } else {
+            (0, None)
+        };
+
+        let mut dso_tls_bases = Vec::with_capacity(dso_tls_specs.len());
+        for (idx, (tls_global_opt, tls_sz, tls_al, init_fn_opt)) in
+            dso_tls_specs.into_iter().enumerate()
+        {
+            if tls_sz == 0 {
+                dso_tls_bases.push(0);
+                continue;
+            }
+            let target_u64 = if idx == thread_entry_idx && wasm_tls != 0 {
+                wasm_tls
+            } else {
+                extra_cursor = align_up_pow2(extra_cursor, tls_al.max(16));
+                let cur = extra_cursor;
+                extra_cursor = extra_cursor.saturating_add(tls_sz);
+                cur
+            };
+            let target_i64 = i64::from_ne_bytes(target_u64.to_ne_bytes());
+            if let Some(g) = tls_global_opt {
+                g.set(&mut *store, Val::I64(target_i64))?;
+            }
+            if let Some(init_fn) = init_fn_opt {
+                init_fn.call_async(&mut *store, target_i64).await?;
+            }
+            dso_tls_bases.push(target_i64);
+        }
+
+        stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
+        kernel_block_ptr.set(&mut *store, Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())))?;
+
+        let thread_start_fn = libc_instance
+            .get_typed_func::<i64, ()>(&mut *store, "__submilli_thread_start")
+            .map_err(|_| KernelError::MissingExport("__submilli_thread_start"))?;
+        let child_fiber = store.spawn_task_fiber(thread_start_fn, req.boot_ptr)?;
+
+        let s = store.data_mut();
+        s.threads.insert(
+            req.child_tid,
+            ThreadEntry {
+                tid: req.child_tid,
+                pid,
+                entry_boot_ptr: Some(req.boot_ptr),
+                frame_buf_addr: Some(frame_buf_start),
+                extra_tls_vma,
+                tls_base: None,
+                stack_pointer,
+                saved_sp: sp_i64,
+                kb_addr,
+                dso_tls_bases,
+                indirect_table: Some(indirect_table),
+                sig_blocked: parent_blocked,
+                sig_pending: 0,
+                clear_child_tid: req.clear_child_tid,
+                robust_list_head: 0,
+                fiber_id: Some(child_fiber),
+                wait_reason: None,
+                thread_exit_code: None,
+                fork_requested: None,
+                clone_thread_requested: None,
+                dlopen_requested: None,
+                dlopen_result: None,
+            },
+        );
+        if let Some(p) = s.processes.get_mut(&pid) {
+            p.threads.push(req.child_tid);
+        }
+        s.enqueue_runnable(req.child_tid);
+        s.enqueue_runnable(parent_tid);
+        return Ok(());
+    }
 
     let instance = instantiate_with_memory(linker, &mut *store, &module, mem).await?;
     let (tls_base, stack_pointer, indirect_table, _) =
         extract_process_globals(&mut *store, &instance)?;
-    let sp_i64 = i64::from_ne_bytes(req.sp.to_ne_bytes());
     stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
 
     if wasm_tls != 0 {
@@ -2216,8 +2504,12 @@ async fn spawn_cloned_thread(
             pid,
             entry_boot_ptr: Some(req.boot_ptr),
             frame_buf_addr: Some(frame_buf_start),
-            tls_base,
+            extra_tls_vma: None,
+            tls_base: Some(tls_base),
             stack_pointer,
+            saved_sp: sp_i64,
+            kb_addr: 0,
+            dso_tls_bases: Vec::new(),
             indirect_table,
             sig_blocked: parent_blocked,
             sig_pending: 0,
@@ -2228,6 +2520,8 @@ async fn spawn_cloned_thread(
             thread_exit_code: None,
             fork_requested: None,
             clone_thread_requested: None,
+            dlopen_requested: None,
+            dlopen_result: None,
         },
     );
     if let Some(p) = s.processes.get_mut(&pid) {
@@ -2256,6 +2550,40 @@ fn spawn_entry_fiber(
     }
 }
 
+fn spawn_dynamic_entry_fiber(
+    store: &mut Store<StoreState>,
+    dyn_state: &DynamicProcessState,
+    entry_boot_ptr: Option<i64>,
+) -> Result<u64, KernelError> {
+    if let Some(boot_ptr) = entry_boot_ptr {
+        let idx = dyn_state
+            .find_thread_entry_dso()
+            .ok_or(KernelError::MissingExport("__submilli_thread_start"))?;
+        let inst = dyn_state
+            .modules
+            .get(idx)
+            .map(|m| m.instance)
+            .ok_or(KernelError::MissingExport("__submilli_thread_start"))?;
+        let f = inst
+            .get_typed_func::<i64, ()>(&mut *store, "__submilli_thread_start")
+            .map_err(|_| KernelError::MissingExport("__submilli_thread_start"))?;
+        Ok(store.spawn_task_fiber(f, boot_ptr)?)
+    } else {
+        let main_idx = dyn_state
+            .find_by_handle(1)
+            .ok_or(KernelError::MissingExport("_start"))?;
+        let inst = dyn_state
+            .modules
+            .get(main_idx)
+            .map(|m| m.instance)
+            .ok_or(KernelError::MissingExport("_start"))?;
+        let f = inst
+            .get_typed_func::<(), ()>(&mut *store, "_start")
+            .map_err(|_| KernelError::MissingExport("_start"))?;
+        Ok(store.spawn_task_fiber(f, ())?)
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn clone_forked_process(
     linker: &mut Linker<StoreState>,
@@ -2265,10 +2593,15 @@ async fn clone_forked_process(
     fork_req: ForkRequest,
 ) -> Result<(), KernelError> {
     let (
+        parent_wasm_bytes,
         parent_module,
         parent_mem,
-        parent_sp_val,
-        parent_tls_val,
+        parent_sp_global,
+        parent_saved_sp,
+        parent_tls_opt,
+        parent_kb_addr,
+        parent_dso_tls_bases,
+        calling_extra_tls_vma,
         entry_boot_ptr,
         calling_fb_addr,
         kb_offset,
@@ -2284,6 +2617,8 @@ async fn clone_forked_process(
         parent_blocked,
         parent_exe,
         parent_argv,
+        parent_env,
+        is_dynamic,
     ) = {
         let s = store.data();
         let p = s
@@ -2295,10 +2630,15 @@ async fn clone_forked_process(
             .get(&calling_tid)
             .ok_or_else(|| KernelError::ProcessFault("missing calling thread on fork".into()))?;
         (
+            Arc::clone(&p.wasm_bytes),
             p.module.clone(),
             p.memory,
             t.stack_pointer,
+            t.saved_sp,
             t.tls_base,
+            t.kb_addr,
+            t.dso_tls_bases.clone(),
+            t.extra_tls_vma,
             t.entry_boot_ptr,
             t.frame_buf_addr,
             p.kb_offset,
@@ -2314,13 +2654,17 @@ async fn clone_forked_process(
             t.sig_blocked,
             p.exe_path.clone(),
             p.argv.clone(),
+            p.env.clone(),
+            p.dyn_state.is_some(),
         )
     };
 
-    let sp_i64 = parent_sp_val.get(&mut *store).i64().unwrap_or(0);
-    let tls_i64 = parent_tls_val.get(&mut *store).i64().unwrap_or(0);
+    let sp_i64 = if is_dynamic {
+        parent_saved_sp
+    } else {
+        parent_sp_global.get(&mut *store).i64().unwrap_or(0)
+    };
     let pages = parent_mem.size(&*store);
-
     let child_mem = allocate_or_reuse_memory(store, pages).await?;
 
     // Copy page-by-page skipping all-zero 64 KiB pages so untouched thread stacks stay uncommitted!
@@ -2349,6 +2693,141 @@ async fn clone_forked_process(
     }
     drop(page_buf);
 
+    if is_dynamic {
+        let parent_fiber = {
+            let p_dyn = store
+                .data()
+                .processes
+                .get(&parent_pid)
+                .and_then(|p| p.dyn_state.as_ref())
+                .ok_or_else(|| KernelError::ProcessFault("missing parent dyn_state".into()))?;
+            let inst_and_boot = if let Some(boot_ptr) = entry_boot_ptr {
+                let idx = p_dyn
+                    .find_thread_entry_dso()
+                    .ok_or(KernelError::MissingExport("__submilli_thread_start"))?;
+                let inst = p_dyn
+                    .modules
+                    .get(idx)
+                    .map(|m| m.instance)
+                    .ok_or(KernelError::MissingExport("__submilli_thread_start"))?;
+                (inst, Some(boot_ptr))
+            } else {
+                let idx = p_dyn
+                    .find_by_handle(1)
+                    .ok_or(KernelError::MissingExport("_start"))?;
+                let inst = p_dyn
+                    .modules
+                    .get(idx)
+                    .map(|m| m.instance)
+                    .ok_or(KernelError::MissingExport("_start"))?;
+                (inst, None)
+            };
+            spawn_entry_fiber(store, &inst_and_boot.0, inst_and_boot.1)?
+        };
+
+        let child_dyn = clone_dynamic_state_for_fork(
+            linker,
+            store,
+            parent_pid,
+            child_mem,
+            sp_i64,
+            parent_kb_addr,
+            &parent_dso_tls_bases,
+        )
+        .await?;
+        let child_sp = child_dyn.stack_pointer;
+        let child_tab = child_dyn.indirect_table;
+        let child_fiber = spawn_dynamic_entry_fiber(store, &child_dyn, entry_boot_ptr)?;
+
+        let child_pid = {
+            let s = store.data_mut();
+            let id = s.alloc_task_id();
+            let child_mem_id = s.alloc_mem_id();
+            for entry in parent_fds.values() {
+                s.retain_ofd(entry.ofd_id);
+            }
+            if let Some(parent_thread) = s.threads.get_mut(&calling_tid) {
+                parent_thread.fiber_id = Some(parent_fiber);
+            }
+            s.threads.insert(
+                id,
+                ThreadEntry {
+                    tid: id,
+                    pid: id,
+                    entry_boot_ptr,
+                    frame_buf_addr: calling_fb_addr,
+                    extra_tls_vma: calling_extra_tls_vma,
+                    tls_base: None,
+                    stack_pointer: child_sp,
+                    saved_sp: sp_i64,
+                    kb_addr: parent_kb_addr,
+                    dso_tls_bases: parent_dso_tls_bases,
+                    indirect_table: Some(child_tab),
+                    sig_blocked: parent_blocked,
+                    sig_pending: 0,
+                    clear_child_tid: fork_req.clear_child_tid,
+                    robust_list_head: 0,
+                    fiber_id: Some(child_fiber),
+                    wait_reason: None,
+                    thread_exit_code: None,
+                    fork_requested: None,
+                    clone_thread_requested: None,
+                    dlopen_requested: None,
+                    dlopen_result: None,
+                },
+            );
+            s.processes.insert(
+                id,
+                ProcessEntry {
+                    pid: id,
+                    ppid: parent_pid,
+                    pgid: parent_pgid,
+                    sid: parent_sid,
+                    exe_path: parent_exe,
+                    argv: parent_argv,
+                    env: parent_env,
+                    wasm_bytes: parent_wasm_bytes,
+                    module: parent_module,
+                    memory: child_mem,
+                    mem_id: child_mem_id,
+                    kb_offset,
+                    brk_pos: parent_brk,
+                    free_vmas: parent_free_vmas,
+                    mmap_tails: parent_mmap_tails,
+                    fds: parent_fds,
+                    cwd: parent_cwd,
+                    umask: parent_umask,
+                    sig_actions: parent_sigs,
+                    sig_pending: 0,
+                    stopped: false,
+                    stop_report: None,
+                    continue_report: false,
+                    threads: vec![id],
+                    group_exit_status: None,
+                    exec_requested: None,
+                    dyn_state: Some(child_dyn),
+                },
+            );
+            s.enqueue_runnable(id);
+            s.enqueue_runnable(calling_tid);
+            id
+        };
+
+        if let Some(ptid_ptr) = fork_req.parent_tid_ptr {
+            let _ = store_write_bytes(store, parent_mem, ptid_ptr, &child_pid.to_le_bytes());
+        }
+        if let Some(ctid_ptr) = fork_req.child_tid_ptr {
+            let _ = store_write_bytes(store, child_mem, ctid_ptr, &child_pid.to_le_bytes());
+        }
+
+        set_rewind_result(store, parent_mem, parent_kb_addr, i64::from(child_pid))?;
+        set_rewind_result(store, child_mem, parent_kb_addr, 0)?;
+        return Ok(());
+    }
+
+    let parent_tls_val = parent_tls_opt.ok_or(KernelError::MissingExport("__tls_base"))?;
+    let tls_i64 = parent_tls_val.get(&mut *store).i64().unwrap_or(0);
+
     // Re-instantiate ONLY the calling thread on `parent_mem` (sibling threads stay untouched!),
     // and instantiate the single cloned thread in the child process on `child_mem`.
     let parent_instance =
@@ -2374,8 +2853,9 @@ async fn clone_forked_process(
             s.retain_ofd(ofd_id);
         }
         if let Some(parent_thread) = s.threads.get_mut(&calling_tid) {
-            parent_thread.tls_base = p_tls;
+            parent_thread.tls_base = Some(p_tls);
             parent_thread.stack_pointer = p_sp;
+            parent_thread.saved_sp = sp_i64;
             parent_thread.indirect_table = p_tab;
             parent_thread.fiber_id = Some(parent_fiber);
         }
@@ -2386,8 +2866,12 @@ async fn clone_forked_process(
                 pid: id,
                 entry_boot_ptr,
                 frame_buf_addr: calling_fb_addr,
-                tls_base: child_tls,
+                extra_tls_vma: None,
+                tls_base: Some(child_tls),
                 stack_pointer: child_sp,
+                saved_sp: sp_i64,
+                kb_addr: 0,
+                dso_tls_bases: Vec::new(),
                 indirect_table: child_tab,
                 sig_blocked: parent_blocked,
                 sig_pending: 0,
@@ -2398,6 +2882,8 @@ async fn clone_forked_process(
                 thread_exit_code: None,
                 fork_requested: None,
                 clone_thread_requested: None,
+                dlopen_requested: None,
+                dlopen_result: None,
             },
         );
         s.processes.insert(
@@ -2409,6 +2895,8 @@ async fn clone_forked_process(
                 sid: parent_sid,
                 exe_path: parent_exe,
                 argv: parent_argv,
+                env: parent_env,
+                wasm_bytes: parent_wasm_bytes,
                 module: parent_module,
                 memory: child_mem,
                 mem_id: child_mem_id,
@@ -2427,6 +2915,7 @@ async fn clone_forked_process(
                 threads: vec![id],
                 group_exit_status: None,
                 exec_requested: None,
+                dyn_state: None,
             },
         );
         s.enqueue_runnable(id);
@@ -2445,6 +2934,2111 @@ async fn clone_forked_process(
     set_rewind_result(store, parent_mem, kb_addr, i64::from(child_pid))?;
     set_rewind_result(store, child_mem, kb_addr, 0)?;
     Ok(())
+}
+
+// ============================================================================
+// WebAssembly Dynamic Linker (`dylink.0`) Runtime Engine
+// ============================================================================
+
+type DsoTlsInitSpec = (Option<Global>, u64, u64, Option<TypedFunc<i64, ()>>);
+type DsoTlsStepSpec = (Option<Global>, Option<TypedFunc<(), ()>>, i64);
+type DladdrMatch = (Memory, String, u64, Option<(String, u64)>);
+
+struct DiscoveredDso {
+    path: String,
+    soname: String,
+    wasm_bytes: Arc<[u8]>,
+    module: Module,
+    dylink: DylinkMetadata,
+    resolved_deps: Vec<(String, String)>,
+}
+
+fn is_synthetic_linker_export(name: &str) -> bool {
+    matches!(
+        name,
+        "__wasm_apply_data_relocs"
+            | "__wasm_call_ctors"
+            | "__wasm_init_tls"
+            | "__wasm_apply_global_tls_relocs"
+            | "__tls_base"
+            | "__tls_size"
+            | "__tls_align"
+            | "__stack_pointer"
+            | "__heap_base"
+            | "__heap_end"
+            | "__data_end"
+            | "__dso_handle"
+            | "__global_base"
+            | "__table_base"
+            | "__memory_base"
+            | "memory"
+            | "__indirect_function_table"
+    ) || name.starts_with("__start_")
+        || name.starts_with("__stop_")
+}
+
+async fn activate_thread_before_step(
+    store: &mut Store<StoreState>,
+    pid: i32,
+    tid: i32,
+) -> Result<(), KernelError> {
+    let missing_tls = {
+        let s = store.data();
+        let Some(p) = s.processes.get(&pid) else {
+            return Ok(());
+        };
+        let Some(ds) = &p.dyn_state else {
+            return Ok(());
+        };
+        let Some(t) = s.threads.get(&tid) else {
+            return Ok(());
+        };
+        if t.dso_tls_bases.len() < ds.modules.len() {
+            let old_len = t.dso_tls_bases.len();
+            let tail: Vec<DsoTlsInitSpec> = ds
+                .modules
+                .get(old_len..)
+                .unwrap_or(&[])
+                .iter()
+                .map(|m| (m.tls_base, m.tls_size, m.tls_align, m.init_tls_fn.clone()))
+                .collect();
+            Some((p.memory, tail))
+        } else {
+            None
+        }
+    };
+
+    if let Some((mem, tail_specs)) = missing_tls {
+        let mut total_bytes = 0_u64;
+        for &(_, sz, al, _) in &tail_specs {
+            if sz > 0 {
+                total_bytes = align_up_pow2(total_bytes, al.max(16)).saturating_add(sz);
+            }
+        }
+        let mut cursor = if total_bytes > 0 {
+            let pages = bytes_to_pages(total_bytes).max(1);
+            let old_pages = mem.grow_async(&mut *store, pages).await?;
+            old_pages.saturating_mul(WASM_PAGE_SIZE)
+        } else {
+            0
+        };
+        let mut new_bases = Vec::with_capacity(tail_specs.len());
+        for (g_opt, sz, al, init_opt) in tail_specs {
+            if sz == 0 {
+                new_bases.push(0);
+                continue;
+            }
+            cursor = align_up_pow2(cursor, al.max(16));
+            let ptr = cursor;
+            cursor = cursor.saturating_add(sz);
+            let ptr_i64 = i64::from_ne_bytes(ptr.to_ne_bytes());
+            if let Some(g) = g_opt {
+                g.set(&mut *store, Val::I64(ptr_i64))?;
+            }
+            if let Some(init_fn) = init_opt {
+                init_fn.call_async(&mut *store, ptr_i64).await?;
+            }
+            new_bases.push(ptr_i64);
+        }
+        if let Some(t) = store.data_mut().threads.get_mut(&tid) {
+            t.dso_tls_bases.extend_from_slice(&new_bases);
+        }
+    }
+
+    let snapshot = {
+        let s = store.data();
+        let Some(p) = s.processes.get(&pid) else {
+            return Ok(());
+        };
+        let Some(ds) = &p.dyn_state else {
+            return Ok(());
+        };
+        let Some(t) = s.threads.get(&tid) else {
+            return Ok(());
+        };
+        let dso_globals: Vec<DsoTlsStepSpec> = ds
+            .modules
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                (
+                    m.tls_base,
+                    m.apply_global_tls_relocs_fn.clone(),
+                    t.dso_tls_bases.get(i).copied().unwrap_or(0),
+                )
+            })
+            .collect();
+        let tls_relocs: Vec<(Global, i64)> = ds
+            .tls_got_relocs
+            .iter()
+            .map(|&(_, g, idx, off)| {
+                let base_i64 = t.dso_tls_bases.get(idx).copied().unwrap_or(0);
+                let base_u64 = u64::from_ne_bytes(base_i64.to_ne_bytes());
+                let val_u64 = base_u64.wrapping_add(off);
+                (g, i64::from_ne_bytes(val_u64.to_ne_bytes()))
+            })
+            .collect();
+        Some((
+            ds.stack_pointer,
+            t.saved_sp,
+            ds.kernel_block_ptr,
+            i64::from_ne_bytes(t.kb_addr.to_ne_bytes()),
+            dso_globals,
+            tls_relocs,
+        ))
+    };
+
+    if let Some((sp_g, saved_sp, kb_g, kb_i64, dso_globals, tls_relocs)) = snapshot {
+        sp_g.set(&mut *store, Val::I64(saved_sp))?;
+        kb_g.set(&mut *store, Val::I64(kb_i64))?;
+        for (g_opt, reloc_fn_opt, tbase) in dso_globals {
+            if let Some(g) = g_opt {
+                if g.get(&mut *store).i64() != Some(tbase) {
+                    g.set(&mut *store, Val::I64(tbase))?;
+                    if let Some(reloc_fn) = reloc_fn_opt {
+                        reloc_fn.call_async(&mut *store, ()).await?;
+                    }
+                }
+            }
+        }
+        for (got_g, val) in tls_relocs {
+            got_g.set(&mut *store, Val::I64(val))?;
+        }
+    }
+    Ok(())
+}
+
+fn save_thread_after_step(store: &mut Store<StoreState>, pid: i32, tid: i32) {
+    let sp_global_opt = store
+        .data()
+        .processes
+        .get(&pid)
+        .and_then(|p| p.dyn_state.as_ref())
+        .map(|ds| ds.stack_pointer);
+    let Some(sp_global) = sp_global_opt else {
+        return;
+    };
+    let cur_sp = sp_global.get(&mut *store).i64().unwrap_or(0);
+    if let Some(t) = store.data_mut().threads.get_mut(&tid) {
+        t.saved_sp = cur_sp;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_needed_topological(
+    state: &mut StoreState,
+    cwd: &str,
+    exe_dir: &str,
+    ld_library_path: &str,
+    root_path: &str,
+    root_bytes: Arc<[u8]>,
+    root_module: Module,
+    root_dylink: DylinkMetadata,
+    already_loaded_check: impl Fn(&str, &str) -> bool,
+) -> Result<Vec<DiscoveredDso>, String> {
+    let view = state.build_proc_view();
+    let mut visited_paths = std::collections::BTreeSet::new();
+    let mut visited_sonames = std::collections::BTreeSet::new();
+    let mut postorder: Vec<DiscoveredDso> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        state: &mut StoreState,
+        view: &ProcView,
+        cwd: &str,
+        origin_dir: &str,
+        inherited_rpaths: &[String],
+        ld_library_path: &str,
+        cur_path: String,
+        cur_soname: String,
+        cur_bytes: Arc<[u8]>,
+        cur_module: Module,
+        cur_dylink: DylinkMetadata,
+        already_loaded_check: &impl Fn(&str, &str) -> bool,
+        visited_paths: &mut std::collections::BTreeSet<String>,
+        visited_sonames: &mut std::collections::BTreeSet<String>,
+        out: &mut Vec<DiscoveredDso>,
+    ) -> Result<(), String> {
+        visited_paths.insert(cur_path.clone());
+        if !cur_soname.is_empty() {
+            visited_sonames.insert(cur_soname.clone());
+        }
+        let mut combined_rpaths = cur_dylink.rpaths.clone();
+        for rp in inherited_rpaths {
+            if !combined_rpaths.contains(rp) {
+                combined_rpaths.push(rp.clone());
+            }
+        }
+        let my_dir = parent_dir_of(&cur_path);
+        let eff_origin = if origin_dir.is_empty() {
+            my_dir.as_str()
+        } else {
+            origin_dir
+        };
+        let needed_list = cur_dylink.needed.clone();
+        let mut resolved_deps = Vec::with_capacity(needed_list.len());
+        for dep_name in &needed_list {
+            let base = basename_of(dep_name);
+            if already_loaded_check(dep_name, base) {
+                resolved_deps.push((dep_name.clone(), base.to_string()));
+                continue;
+            }
+            let (dep_norm, dep_vec) = resolve_shared_library(
+                &state.vfs,
+                cwd,
+                eff_origin,
+                &combined_rpaths,
+                ld_library_path,
+                dep_name,
+                view,
+            )?;
+            let dep_soname =
+                parse_module_soname(&dep_vec).unwrap_or_else(|| basename_of(&dep_norm).to_string());
+            resolved_deps.push((dep_norm.clone(), dep_soname.clone()));
+            if already_loaded_check(&dep_norm, &dep_soname)
+                || visited_paths.contains(&dep_norm)
+                || visited_sonames.contains(&dep_soname)
+            {
+                continue;
+            }
+            let dep_dylink = parse_dylink0(&dep_vec)
+                .map_err(|_| format!("Invalid dylink.0 section in {dep_norm}"))?;
+            let dep_mod = state
+                .compile_cached(&dep_vec)
+                .map_err(|_| format!("Failed to compile shared library {dep_norm}"))?;
+            let dep_arc: Arc<[u8]> = Arc::from(dep_vec);
+            let dep_dir = parent_dir_of(&dep_norm);
+            dfs(
+                state,
+                view,
+                cwd,
+                &dep_dir,
+                &combined_rpaths,
+                ld_library_path,
+                dep_norm,
+                dep_soname,
+                dep_arc,
+                dep_mod,
+                dep_dylink,
+                already_loaded_check,
+                visited_paths,
+                visited_sonames,
+                out,
+            )?;
+        }
+        out.push(DiscoveredDso {
+            path: cur_path,
+            soname: cur_soname,
+            wasm_bytes: cur_bytes,
+            module: cur_module,
+            resolved_deps,
+            dylink: cur_dylink,
+        });
+        Ok(())
+    }
+
+    let root_soname =
+        parse_module_soname(&root_bytes).unwrap_or_else(|| basename_of(root_path).to_string());
+    let root_rpaths = root_dylink.rpaths.clone();
+    dfs(
+        state,
+        &view,
+        cwd,
+        exe_dir,
+        &root_rpaths,
+        ld_library_path,
+        root_path.to_string(),
+        root_soname,
+        root_bytes,
+        root_module,
+        root_dylink,
+        &already_loaded_check,
+        &mut visited_paths,
+        &mut visited_sonames,
+        &mut postorder,
+    )?;
+    Ok(postorder)
+}
+
+fn func_types_equal(a: &FuncType, b: &FuncType) -> bool {
+    a.params().len() == b.params().len()
+        && a.results().len() == b.results().len()
+        && a.params().zip(b.params()).all(|(x, y)| ValType::eq(&x, &y))
+        && a.results()
+            .zip(b.results())
+            .all(|(x, y)| ValType::eq(&x, &y))
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn instantiate_and_link_dso_batch(
+    linker: &Linker<StoreState>,
+    store: &mut Store<StoreState>,
+    mem: Memory,
+    dyn_state: &mut DynamicProcessState,
+    batch: Vec<(DiscoveredDso, u64, u64, u64, bool)>, // (dso, handle, mem_base, mem_size, global_scope)
+    main_is_in_batch: bool,
+    strict_now: bool,
+    cur_thread_tls_bases: &mut Vec<i64>,
+) -> Result<Vec<usize>, String> {
+    // Collect names exported by any module in this batch so earlier modules in the batch
+    // use `GOT.func` trampolines for interposable / forward symbols.
+    let mut batch_exported_names = std::collections::BTreeSet::new();
+    for (disc, _, _, _, _) in &batch {
+        for exp in disc.module.exports() {
+            if !is_synthetic_linker_export(exp.name()) {
+                batch_exported_names.insert(exp.name().to_string());
+            }
+        }
+    }
+
+    // If `RTLD_NOW` was requested, pre-validate every strong undefined import across
+    // `global_order`, transitive already-loaded `DT_NEEDED` deps, and `batch_exported_names`
+    // BEFORE mutating `dyn_state` or growing `indirect_table`!
+    if strict_now {
+        let mut reachable_existing: std::collections::BTreeSet<usize> =
+            dyn_state.global_order.iter().copied().collect();
+        for (disc, _, _, _, _) in &batch {
+            for (dep_path, dep_so) in &disc.resolved_deps {
+                if let Some(found) = dyn_state.find_loaded(dep_path, dep_so) {
+                    for trans_idx in dyn_state.build_local_search_order(found) {
+                        reachable_existing.insert(trans_idx);
+                    }
+                }
+            }
+        }
+        for (disc, _, _, _, _) in &batch {
+            for imp in disc.module.imports() {
+                let m = imp.module();
+                let s = imp.name();
+                if disc.dylink.is_weak_import(m, s) {
+                    continue;
+                }
+                if m == "GOT.mem" {
+                    let in_batch = batch_exported_names.contains(s);
+                    let in_existing = reachable_existing.iter().any(|&i| {
+                        dyn_state.modules.get(i).is_some_and(|d| {
+                            d.exported_data.contains_key(s) || d.exported_funcs.contains_key(s)
+                        })
+                    });
+                    if !in_batch && !in_existing {
+                        return Err(format!(
+                            "Error relocating {}: {}: symbol not found",
+                            disc.path, s
+                        ));
+                    }
+                } else if (m == "GOT.func"
+                    || (m == "env" && matches!(imp.ty(), ExternType::Func(_))))
+                    && linker.get(&mut *store, m, s).is_err()
+                {
+                    let in_batch = batch_exported_names.contains(s);
+                    let in_existing = reachable_existing.iter().any(|&i| {
+                        dyn_state
+                            .modules
+                            .get(i)
+                            .is_some_and(|d| d.exported_funcs.contains_key(s))
+                    });
+                    if !in_batch && !in_existing {
+                        return Err(format!(
+                            "Error relocating {}: {}: symbol not found",
+                            disc.path, s
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let start_idx = dyn_state.modules.len();
+    let mut pending_needed: Vec<(usize, Vec<(String, String)>)> = Vec::with_capacity(batch.len());
+    let mut batch_indices = Vec::with_capacity(batch.len());
+
+    for (disc, handle, mem_base, mem_size, global_scope) in batch {
+        let table_base = dyn_state.indirect_table.size(&*store);
+        let table_size = disc.dylink.table_size;
+        if table_size > 0 {
+            dyn_state
+                .indirect_table
+                .grow_async(&mut *store, table_size, Ref::Func(None))
+                .await
+                .map_err(|e| format!("Failed to grow indirect function table: {e}"))?;
+        }
+
+        let mem_base_g = Global::new(
+            &mut *store,
+            GlobalType::new(ValType::I64, Mutability::Const),
+            Val::I64(i64::from_ne_bytes(mem_base.to_ne_bytes())),
+        )
+        .map_err(|e| format!("Failed to allocate __memory_base: {e}"))?;
+        let table_base_g = Global::new(
+            &mut *store,
+            GlobalType::new(ValType::I64, Mutability::Const),
+            Val::I64(i64::from_ne_bytes(table_base.to_ne_bytes())),
+        )
+        .map_err(|e| format!("Failed to allocate __table_base: {e}"))?;
+
+        let mut imports: Vec<Extern> = Vec::with_capacity(disc.module.imports().len());
+        let is_main_module = handle == 1;
+
+        for imp in disc.module.imports() {
+            let mod_name = imp.module();
+            let sym_name = imp.name();
+            match imp.ty() {
+                ExternType::Memory(_) => {
+                    imports.push(Extern::Memory(mem));
+                }
+                ExternType::Table(_) => {
+                    imports.push(Extern::Table(dyn_state.indirect_table));
+                }
+                ExternType::Tag(tag_ty) => {
+                    let tag = if let Some(&existing) = dyn_state.tags.get(sym_name) {
+                        existing
+                    } else {
+                        let created = Tag::new(&mut *store, &tag_ty)
+                            .map_err(|e| format!("Failed to create Wasm tag {sym_name}: {e}"))?;
+                        dyn_state.tags.insert(sym_name.to_string(), created);
+                        created
+                    };
+                    imports.push(Extern::Tag(tag));
+                }
+                ExternType::Global(gty) => {
+                    if mod_name == "env" && sym_name == "__stack_pointer" {
+                        imports.push(Extern::Global(dyn_state.stack_pointer));
+                    } else if mod_name == "submilli" && sym_name == "__kernel_block" {
+                        imports.push(Extern::Global(dyn_state.kernel_block_ptr));
+                    } else if mod_name == "env" && sym_name == "__memory_base" {
+                        imports.push(Extern::Global(mem_base_g));
+                    } else if mod_name == "env" && sym_name == "__table_base" {
+                        imports.push(Extern::Global(table_base_g));
+                    } else if mod_name == "GOT.mem" {
+                        let got_g = if let Some(&existing) = dyn_state.got_mem.get(sym_name) {
+                            existing
+                        } else {
+                            let created = Global::new(
+                                &mut *store,
+                                GlobalType::new(ValType::I64, Mutability::Var),
+                                Val::I64(0),
+                            )
+                            .map_err(|e| format!("Failed to create GOT.mem.{sym_name}: {e}"))?;
+                            dyn_state.got_mem.insert(sym_name.to_string(), created);
+                            created
+                        };
+                        imports.push(Extern::Global(got_g));
+                    } else if mod_name == "GOT.func" {
+                        let got_g = if let Some(&existing) = dyn_state.got_func.get(sym_name) {
+                            existing
+                        } else {
+                            let created = Global::new(
+                                &mut *store,
+                                GlobalType::new(ValType::I64, Mutability::Var),
+                                Val::I64(0),
+                            )
+                            .map_err(|e| format!("Failed to create GOT.func.{sym_name}: {e}"))?;
+                            dyn_state.got_func.insert(sym_name.to_string(), created);
+                            created
+                        };
+                        imports.push(Extern::Global(got_g));
+                    } else {
+                        let zero_val = match gty.content() {
+                            ValType::I32 => Val::I32(0),
+                            _ => Val::I64(0),
+                        };
+                        let fallback = Global::new(&mut *store, gty, zero_val)
+                            .map_err(|e| format!("Unsupported global import {mod_name}.{sym_name}: {e}"))?;
+                        imports.push(Extern::Global(fallback));
+                    }
+                }
+                ExternType::Func(fty) => {
+                    if mod_name == WALI_MODULE || (mod_name == "submilli" && sym_name == "yield") {
+                        if let Ok(host_ext) = linker.get(&mut *store, mod_name, sym_name) {
+                            imports.push(host_ext);
+                            continue;
+                        }
+                    }
+                    // Bind directly when non-interposable target is already instantiated!
+                    let can_bind_direct = (!main_is_in_batch || is_main_module)
+                        && (!batch_exported_names.contains(sym_name) || is_main_module);
+                    if can_bind_direct {
+                        let search = if is_main_module {
+                            let all_prev: Vec<usize> = (0..dyn_state.modules.len()).collect();
+                            dyn_state.resolve_func_in_order(sym_name, &all_prev)
+                        } else {
+                            dyn_state.resolve_func_in_order(sym_name, &dyn_state.global_order)
+                        };
+                        if let Some((_, existing_func)) = search {
+                            if func_types_equal(&existing_func.ty(&*store), &fty) {
+                                imports.push(Extern::Func(existing_func));
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Otherwise bind a `GOT.func` indirect trampoline supporting interposition,
+                    // circular shared-library dependencies, and weak undefined calls!
+                    let got_g = if let Some(&existing) = dyn_state.got_func.get(sym_name) {
+                        existing
+                    } else {
+                        let created = Global::new(
+                            &mut *store,
+                            GlobalType::new(ValType::I64, Mutability::Var),
+                            Val::I64(0),
+                        )
+                        .map_err(|e| format!("Failed to create GOT.func.{sym_name}: {e}"))?;
+                        dyn_state.got_func.insert(sym_name.to_string(), created);
+                        created
+                    };
+                    let tab = dyn_state.indirect_table;
+                    let sym_owned = sym_name.to_string();
+                    let stub = Func::new(&mut *store, fty, move |mut caller, args, results| {
+                        let slot_i64 = got_g.get(&mut caller).i64().unwrap_or(0);
+                        let slot = u64::from_ne_bytes(slot_i64.to_ne_bytes());
+                        if slot == 0 {
+                            return Err(wasmtime::Error::msg(format!(
+                                "undefined symbol called: {sym_owned}"
+                            )));
+                        }
+                        let Some(Ref::Func(Some(target))) = tab.get(&mut caller, slot) else {
+                            return Err(wasmtime::Error::msg(format!(
+                                "invalid GOT.func slot {slot} for {sym_owned}"
+                            )));
+                        };
+                        target.call_on_fiber(&mut caller, args, results)
+                    });
+                    imports.push(Extern::Func(stub));
+                }
+            }
+        }
+
+        let instance = Instance::new_async(&mut *store, &disc.module, &imports)
+            .await
+            .map_err(|e| format!("Error instantiating {}: {e:#}", disc.path))?;
+
+        let tls_base = match instance.get_export(&mut *store, "__tls_base") {
+            Some(Extern::Global(g)) if g.ty(&*store).mutability() == Mutability::Var => Some(g),
+            _ => None,
+        };
+        let tls_size = match instance.get_export(&mut *store, "__tls_size") {
+            Some(Extern::Global(g)) => {
+                u64::from_ne_bytes(g.get(&mut *store).i64().unwrap_or(0).to_ne_bytes())
+            }
+            _ => 0,
+        };
+        let tls_align = match instance.get_export(&mut *store, "__tls_align") {
+            Some(Extern::Global(g)) => {
+                u64::from_ne_bytes(g.get(&mut *store).i64().unwrap_or(16).to_ne_bytes()).max(16)
+            }
+            _ => 16,
+        };
+        let init_tls_fn = instance
+            .get_typed_func::<i64, ()>(&mut *store, "__wasm_init_tls")
+            .ok();
+        let apply_global_tls_relocs_fn = instance
+            .get_typed_func::<(), ()>(&mut *store, "__wasm_apply_global_tls_relocs")
+            .ok();
+
+        let initial_tbase = tls_base
+            .and_then(|g| g.get(&mut *store).i64())
+            .unwrap_or(0);
+        cur_thread_tls_bases.push(initial_tbase);
+
+        let dso_idx = dyn_state.modules.len();
+        let ctor_slot = if let Some(Extern::Func(ctor_f)) =
+            instance.get_export(&mut *store, "__wasm_call_ctors")
+        {
+            let slot = dyn_state
+                .indirect_table
+                .grow_async(&mut *store, 1, Ref::Func(Some(ctor_f)))
+                .await
+                .map_err(|e| format!("Failed to grow indirect table for ctor: {e}"))?;
+            dyn_state
+                .extra_table_slots
+                .push((slot, dso_idx, "__wasm_call_ctors".to_string()));
+            Some(slot)
+        } else {
+            None
+        };
+
+        let mut exported_funcs = BTreeMap::new();
+        let mut exported_data = BTreeMap::new();
+        let export_names: Vec<String> = disc
+            .module
+            .exports()
+            .map(|e| e.name().to_string())
+            .collect();
+        for name in export_names {
+            if is_synthetic_linker_export(&name) {
+                continue;
+            }
+            let is_weak = disc.dylink.is_weak_export(&name);
+            let is_tls = disc.dylink.is_tls_export(&name);
+            match instance.get_export(&mut *store, &name) {
+                Some(Extern::Func(f)) => {
+                    exported_funcs.insert(name, (f, is_weak));
+                }
+                Some(Extern::Global(g)) if g.ty(&*store).mutability() == Mutability::Const => {
+                    if let Some(off_i64) = g.get(&mut *store).i64() {
+                        let off_u64 = u64::from_ne_bytes(off_i64.to_ne_bytes());
+                        exported_data.insert(name, (off_u64, is_weak, is_tls));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        pending_needed.push((dso_idx, disc.resolved_deps));
+        batch_indices.push(dso_idx);
+        dyn_state.modules.push(LoadedDso {
+            handle,
+            path: disc.path,
+            soname: disc.soname,
+            wasm_bytes: disc.wasm_bytes,
+            module: disc.module,
+            dylink: disc.dylink,
+            instance,
+            mem_base,
+            mem_size,
+            table_base,
+            table_size,
+            global_scope,
+            ctors_ran: false,
+            ctor_slot,
+            deps: Vec::new(),
+            tls_base,
+            tls_size,
+            tls_align,
+            init_tls_fn,
+            apply_global_tls_relocs_fn,
+            exported_funcs,
+            exported_data,
+            func_slots: BTreeMap::new(),
+        });
+    }
+
+    // Populate direct `deps` indices on each newly loaded DSO and update `global_order`.
+    for (dso_idx, resolved_deps) in pending_needed {
+        let mut dep_indices = Vec::new();
+        for (dep_path, dep_so) in &resolved_deps {
+            if let Some(found) = dyn_state.find_loaded(dep_path, dep_so) {
+                if !dep_indices.contains(&found) {
+                    dep_indices.push(found);
+                }
+            }
+        }
+        if let Some(dso) = dyn_state.modules.get_mut(dso_idx) {
+            dso.deps = dep_indices;
+        }
+    }
+
+    if main_is_in_batch {
+        if let Some(main_idx) = dyn_state.find_by_handle(1) {
+            let bfs = dyn_state.build_local_search_order(main_idx);
+            for idx in bfs {
+                if !dyn_state.global_order.contains(&idx) {
+                    dyn_state.global_order.push(idx);
+                }
+            }
+        }
+    }
+    for &idx in &batch_indices {
+        let is_global = dyn_state.modules.get(idx).is_some_and(|m| m.global_scope);
+        if is_global && !dyn_state.global_order.contains(&idx) {
+            dyn_state.global_order.push(idx);
+        }
+    }
+
+    // Build combined symbol search order (`global_order` + full local `DT_NEEDED` BFS subtree,
+    // including already-loaded `RTLD_LOCAL` dependencies resolved across symlinks!).
+    let mut combined_order = dyn_state.global_order.clone();
+    for &idx in batch_indices.iter().rev() {
+        for dep_i in dyn_state.build_local_search_order(idx) {
+            if !combined_order.contains(&dep_i) {
+                combined_order.push(dep_i);
+            }
+        }
+    }
+
+    // Patch all `GOT.mem` and `GOT.func` globals!
+    let got_mem_keys: Vec<(String, Global)> = dyn_state
+        .got_mem
+        .iter()
+        .map(|(k, &g)| (k.clone(), g))
+        .collect();
+    for (sym_name, got_g) in got_mem_keys {
+        if let Some((def_idx, offset, is_tls)) =
+            dyn_state.resolve_data_in_order(&sym_name, &combined_order)
+        {
+            if is_tls {
+                let tbase_i64 = cur_thread_tls_bases.get(def_idx).copied().unwrap_or(0);
+                let tbase_u64 = u64::from_ne_bytes(tbase_i64.to_ne_bytes());
+                let addr = tbase_u64.wrapping_add(offset);
+                got_g
+                    .set(&mut *store, Val::I64(i64::from_ne_bytes(addr.to_ne_bytes())))
+                    .map_err(|e| format!("Failed setting TLS GOT.mem.{sym_name}: {e}"))?;
+                let already_tracked = dyn_state
+                    .tls_got_relocs
+                    .iter()
+                    .any(|(_, _, i, o)| *i == def_idx && *o == offset);
+                if !already_tracked {
+                    dyn_state
+                        .tls_got_relocs
+                        .push((sym_name, got_g, def_idx, offset));
+                }
+            } else if let Some(def_dso) = dyn_state.modules.get(def_idx) {
+                let addr = def_dso.mem_base.wrapping_add(offset);
+                got_g
+                    .set(&mut *store, Val::I64(i64::from_ne_bytes(addr.to_ne_bytes())))
+                    .map_err(|e| format!("Failed setting GOT.mem.{sym_name}: {e}"))?;
+            }
+        } else if let Some((def_idx, func)) =
+            dyn_state.resolve_func_in_order(&sym_name, &combined_order)
+        {
+            // Rarely, a C symbol imported as data (`GOT.mem`) is actually a function pointer!
+            let slot = ensure_func_table_slot(store, dyn_state, def_idx, &sym_name, func).await?;
+            got_g
+                .set(&mut *store, Val::I64(i64::from_ne_bytes(slot.to_ne_bytes())))
+                .map_err(|e| format!("Failed setting GOT.mem.{sym_name}: {e}"))?;
+        }
+    }
+
+    let got_func_keys: Vec<(String, Global)> = dyn_state
+        .got_func
+        .iter()
+        .map(|(k, &g)| (k.clone(), g))
+        .collect();
+    for (sym_name, got_g) in got_func_keys {
+        if let Some((def_idx, func)) = dyn_state.resolve_func_in_order(&sym_name, &combined_order) {
+            let slot = ensure_func_table_slot(store, dyn_state, def_idx, &sym_name, func).await?;
+            got_g
+                .set(&mut *store, Val::I64(i64::from_ne_bytes(slot.to_ne_bytes())))
+                .map_err(|e| format!("Failed setting GOT.func.{sym_name}: {e}"))?;
+        }
+    }
+
+    // Run `__wasm_apply_data_relocs` in dependency-first order across newly instantiated modules!
+    for idx in start_idx..dyn_state.modules.len() {
+        let inst_opt = dyn_state.modules.get(idx).map(|m| (m.instance, m.path.clone()));
+        if let Some((inst, path)) = inst_opt {
+            if let Ok(reloc_fn) = inst.get_typed_func::<(), ()>(&mut *store, "__wasm_apply_data_relocs")
+            {
+                reloc_fn
+                    .call_async(&mut *store, ())
+                    .await
+                    .map_err(|e| format!("Error applying data relocations in {path}: {e:#}"))?;
+            }
+        }
+    }
+
+    Ok(batch_indices)
+}
+
+async fn ensure_func_table_slot(
+    store: &mut Store<StoreState>,
+    dyn_state: &mut DynamicProcessState,
+    def_idx: usize,
+    sym_name: &str,
+    func: Func,
+) -> Result<u64, String> {
+    if let Some(&existing_slot) = dyn_state
+        .modules
+        .get(def_idx)
+        .and_then(|m| m.func_slots.get(sym_name))
+    {
+        return Ok(existing_slot);
+    }
+    let slot = dyn_state
+        .indirect_table
+        .grow_async(&mut *store, 1, Ref::Func(Some(func)))
+        .await
+        .map_err(|e| format!("Failed to grow indirect function table for {sym_name}: {e}"))?;
+    if let Some(dso) = dyn_state.modules.get_mut(def_idx) {
+        dso.func_slots.insert(sym_name.to_string(), slot);
+    }
+    dyn_state
+        .extra_table_slots
+        .push((slot, def_idx, sym_name.to_string()));
+    Ok(slot)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn spawn_dynamic_image(
+    linker: &mut Linker<StoreState>,
+    store: &mut Store<StoreState>,
+    exe_path: &str,
+    cwd: &str,
+    main_bytes: Arc<[u8]>,
+    main_module: &Module,
+    argv: &[&str],
+    env: &[&str],
+) -> Result<SpawnedImage, KernelError> {
+    let main_dylink = parse_dylink0(&main_bytes).map_err(KernelError::InvalidBinary)?;
+    let ld_library_path = env
+        .iter()
+        .find_map(|s| s.strip_prefix("LD_LIBRARY_PATH="))
+        .unwrap_or("")
+        .to_string();
+    let exe_dir = parent_dir_of(exe_path);
+
+    let discovered = collect_needed_topological(
+        store.data_mut(),
+        cwd,
+        &exe_dir,
+        &ld_library_path,
+        exe_path,
+        Arc::clone(&main_bytes),
+        main_module.clone(),
+        main_dylink,
+        |_, _| false,
+    )
+    .map_err(KernelError::ProcessFault)?;
+
+    // Reserve page 0 (`65_536`) as a null-guard page, then place each DSO's static data/TLS region!
+    let mut cursor = WASM_PAGE_SIZE;
+    let total_dsos = discovered.len();
+    let mut next_dep_handle = 2_u64;
+    let mut batch = Vec::with_capacity(total_dsos);
+    for (i, disc) in discovered.into_iter().enumerate() {
+        let is_main = i.saturating_add(1) == total_dsos;
+        let handle = if is_main {
+            1
+        } else {
+            let h = next_dep_handle;
+            next_dep_handle = next_dep_handle.saturating_add(1);
+            h
+        };
+        let align = disc.dylink.mem_align_bytes().max(4096);
+        cursor = align_up_pow2(cursor, align);
+        let mem_base = cursor;
+        let mem_size = disc.dylink.mem_size.max(16);
+        cursor = cursor.saturating_add(mem_size);
+        batch.push((disc, handle, mem_base, mem_size, true));
+    }
+
+    cursor = align_up_pow2(cursor, WASM_PAGE_SIZE);
+    let stack_low = cursor;
+    let stack_high = stack_low.saturating_add(DYNAMIC_MAIN_STACK_BYTES);
+    let aux_page_base = stack_high;
+    let frame_buf_page = aux_page_base.saturating_add(WASM_PAGE_SIZE);
+    let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
+    let brk_start = frame_buf_page.saturating_add(fb_pages.saturating_mul(WASM_PAGE_SIZE));
+    let init_pages = bytes_to_pages(brk_start);
+
+    let mem = allocate_or_reuse_memory(store, init_pages).await?;
+    let kb_addr = frame_buf_page;
+    let kb_buf_start = frame_buf_page.saturating_add(DYNAMIC_KB_BYTES);
+    let kb_buf_end = frame_buf_page.saturating_add(FORK_FRAME_BUF_BYTES);
+    init_kernel_block_at(&mut *store, mem, kb_addr, kb_buf_start, kb_buf_end)?;
+
+    let stack_pointer = Global::new(
+        &mut *store,
+        GlobalType::new(ValType::I64, Mutability::Var),
+        Val::I64(i64::from_ne_bytes(stack_high.to_ne_bytes())),
+    )?;
+    let kernel_block_ptr = Global::new(
+        &mut *store,
+        GlobalType::new(ValType::I64, Mutability::Var),
+        Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())),
+    )?;
+    let indirect_table = Table::new_async(
+        &mut *store,
+        TableType::new64(RefType::FUNCREF, 2, None),
+        Ref::Func(None),
+    )
+    .await?;
+
+    let mut dyn_state = DynamicProcessState {
+        stack_pointer,
+        kernel_block_ptr,
+        indirect_table,
+        tags: BTreeMap::new(),
+        modules: Vec::new(),
+        global_order: Vec::new(),
+        next_handle: next_dep_handle,
+        ld_library_path,
+        exe_dir,
+        got_mem: BTreeMap::new(),
+        got_func: BTreeMap::new(),
+        tls_got_relocs: Vec::new(),
+        dladdr_strings: BTreeMap::new(),
+        extra_table_slots: Vec::new(),
+    };
+
+    let mut dso_tls_bases = Vec::new();
+    instantiate_and_link_dso_batch(
+        linker,
+        store,
+        mem,
+        &mut dyn_state,
+        batch,
+        true,
+        false,
+        &mut dso_tls_bases,
+    )
+    .await
+    .map_err(KernelError::ProcessFault)?;
+
+    let sp_val = write_initial_stack(&mut *store, mem, &stack_pointer, argv, env, aux_page_base)?;
+    let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
+    stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
+
+    let main_idx = dyn_state
+        .find_by_handle(1)
+        .ok_or(KernelError::MissingExport("_start"))?;
+    let main_instance = dyn_state
+        .modules
+        .get(main_idx)
+        .map(|m| m.instance)
+        .ok_or(KernelError::MissingExport("_start"))?;
+
+    Ok(SpawnedImage {
+        memory: mem,
+        instance: main_instance,
+        tls_base: None,
+        stack_pointer,
+        saved_sp: sp_i64,
+        kb_addr,
+        dso_tls_bases,
+        indirect_table: Some(indirect_table),
+        kb_offset: 0,
+        brk_start,
+        dyn_state: Some(dyn_state),
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+async fn clone_dynamic_state_for_fork(
+    linker: &Linker<StoreState>,
+    store: &mut Store<StoreState>,
+    parent_pid: i32,
+    child_mem: Memory,
+    sp_i64: i64,
+    kb_addr: u64,
+    calling_dso_tls_bases: &[i64],
+) -> Result<DynamicProcessState, KernelError> {
+    struct DsoCloneSpec {
+        handle: u64,
+        path: String,
+        soname: String,
+        wasm_bytes: Arc<[u8]>,
+        module: Module,
+        dylink: DylinkMetadata,
+        mem_base: u64,
+        mem_size: u64,
+        table_base: u64,
+        table_size: u64,
+        global_scope: bool,
+        ctors_ran: bool,
+        ctor_slot: Option<u64>,
+        deps: Vec<usize>,
+        tls_size: u64,
+        tls_align: u64,
+        func_slots: BTreeMap<String, u64>,
+    }
+
+    let (
+        parent_table_size,
+        global_order,
+        next_handle,
+        ld_library_path,
+        exe_dir,
+        dladdr_strings,
+        extra_table_slots,
+        parent_got_mem_pairs,
+        parent_got_func_pairs,
+        parent_tls_reloc_specs,
+        dso_specs,
+    ) = {
+        let p = store
+            .data()
+            .processes
+            .get(&parent_pid)
+            .ok_or_else(|| KernelError::ProcessFault("missing parent process on fork".into()))?;
+        let ds = p
+            .dyn_state
+            .as_ref()
+            .ok_or_else(|| KernelError::ProcessFault("missing parent dyn_state".into()))?;
+        let tsize = ds.indirect_table.size(&*store);
+        let gmem: Vec<(String, Global)> = ds.got_mem.iter().map(|(k, &g)| (k.clone(), g)).collect();
+        let gfunc: Vec<(String, Global)> =
+            ds.got_func.iter().map(|(k, &g)| (k.clone(), g)).collect();
+        let tls_rel: Vec<(String, usize, u64)> = ds
+            .tls_got_relocs
+            .iter()
+            .map(|(k, _, idx, off)| (k.clone(), *idx, *off))
+            .collect();
+        let specs: Vec<DsoCloneSpec> = ds
+            .modules
+            .iter()
+            .map(|m| DsoCloneSpec {
+                handle: m.handle,
+                path: m.path.clone(),
+                soname: m.soname.clone(),
+                wasm_bytes: Arc::clone(&m.wasm_bytes),
+                module: m.module.clone(),
+                dylink: m.dylink.clone(),
+                mem_base: m.mem_base,
+                mem_size: m.mem_size,
+                table_base: m.table_base,
+                table_size: m.table_size,
+                global_scope: m.global_scope,
+                ctors_ran: m.ctors_ran,
+                ctor_slot: m.ctor_slot,
+                deps: m.deps.clone(),
+                tls_size: m.tls_size,
+                tls_align: m.tls_align,
+                func_slots: m.func_slots.clone(),
+            })
+            .collect();
+        (
+            tsize,
+            ds.global_order.clone(),
+            ds.next_handle,
+            ds.ld_library_path.clone(),
+            ds.exe_dir.clone(),
+            ds.dladdr_strings.clone(),
+            ds.extra_table_slots.clone(),
+            gmem,
+            gfunc,
+            tls_rel,
+            specs,
+        )
+    };
+
+    let child_sp = Global::new(
+        &mut *store,
+        GlobalType::new(ValType::I64, Mutability::Var),
+        Val::I64(sp_i64),
+    )?;
+    let child_kb = Global::new(
+        &mut *store,
+        GlobalType::new(ValType::I64, Mutability::Var),
+        Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())),
+    )?;
+    let child_table = Table::new_async(
+        &mut *store,
+        TableType::new64(RefType::FUNCREF, parent_table_size, None),
+        Ref::Func(None),
+    )
+    .await?;
+
+    let mut child_got_mem = BTreeMap::new();
+    for (k, parent_g) in parent_got_mem_pairs {
+        let val = parent_g.get(&mut *store);
+        let cg = Global::new(&mut *store, GlobalType::new(ValType::I64, Mutability::Var), val)?;
+        child_got_mem.insert(k, cg);
+    }
+    let mut child_got_func = BTreeMap::new();
+    for (k, parent_g) in parent_got_func_pairs {
+        let val = parent_g.get(&mut *store);
+        let cg = Global::new(&mut *store, GlobalType::new(ValType::I64, Mutability::Var), val)?;
+        child_got_func.insert(k, cg);
+    }
+
+    let mut child_tags: BTreeMap<String, Tag> = BTreeMap::new();
+    let mut child_modules: Vec<LoadedDso> = Vec::with_capacity(dso_specs.len());
+
+    for (idx, spec) in dso_specs.into_iter().enumerate() {
+        let mem_base_g = Global::new(
+            &mut *store,
+            GlobalType::new(ValType::I64, Mutability::Const),
+            Val::I64(i64::from_ne_bytes(spec.mem_base.to_ne_bytes())),
+        )?;
+        let table_base_g = Global::new(
+            &mut *store,
+            GlobalType::new(ValType::I64, Mutability::Const),
+            Val::I64(i64::from_ne_bytes(spec.table_base.to_ne_bytes())),
+        )?;
+
+        let mut imports: Vec<Extern> = Vec::with_capacity(spec.module.imports().len());
+        for imp in spec.module.imports() {
+            let mod_name = imp.module();
+            let sym_name = imp.name();
+            match imp.ty() {
+                ExternType::Memory(_) => imports.push(Extern::Memory(child_mem)),
+                ExternType::Table(_) => imports.push(Extern::Table(child_table)),
+                ExternType::Tag(tag_ty) => {
+                    let tag = if let Some(&existing) = child_tags.get(sym_name) {
+                        existing
+                    } else {
+                        let created = Tag::new(&mut *store, &tag_ty)?;
+                        child_tags.insert(sym_name.to_string(), created);
+                        created
+                    };
+                    imports.push(Extern::Tag(tag));
+                }
+                ExternType::Global(gty) => {
+                    if mod_name == "env" && sym_name == "__stack_pointer" {
+                        imports.push(Extern::Global(child_sp));
+                    } else if mod_name == "submilli" && sym_name == "__kernel_block" {
+                        imports.push(Extern::Global(child_kb));
+                    } else if mod_name == "env" && sym_name == "__memory_base" {
+                        imports.push(Extern::Global(mem_base_g));
+                    } else if mod_name == "env" && sym_name == "__table_base" {
+                        imports.push(Extern::Global(table_base_g));
+                    } else if mod_name == "GOT.mem" {
+                        let cg = if let Some(&g) = child_got_mem.get(sym_name) {
+                            g
+                        } else {
+                            let g = Global::new(
+                                &mut *store,
+                                GlobalType::new(ValType::I64, Mutability::Var),
+                                Val::I64(0),
+                            )?;
+                            child_got_mem.insert(sym_name.to_string(), g);
+                            g
+                        };
+                        imports.push(Extern::Global(cg));
+                    } else if mod_name == "GOT.func" {
+                        let cg = if let Some(&g) = child_got_func.get(sym_name) {
+                            g
+                        } else {
+                            let g = Global::new(
+                                &mut *store,
+                                GlobalType::new(ValType::I64, Mutability::Var),
+                                Val::I64(0),
+                            )?;
+                            child_got_func.insert(sym_name.to_string(), g);
+                            g
+                        };
+                        imports.push(Extern::Global(cg));
+                    } else {
+                        let zv = match gty.content() {
+                            ValType::I32 => Val::I32(0),
+                            _ => Val::I64(0),
+                        };
+                        imports.push(Extern::Global(Global::new(&mut *store, gty, zv)?));
+                    }
+                }
+                ExternType::Func(fty) => {
+                    if mod_name == WALI_MODULE || (mod_name == "submilli" && sym_name == "yield") {
+                        if let Ok(host_ext) = linker.get(&mut *store, mod_name, sym_name) {
+                            imports.push(host_ext);
+                            continue;
+                        }
+                    }
+                    // Bind directly if already instantiated in `child_modules` and `main` is instantiated!
+                    let mut direct_hit: Option<Func> = None;
+                    let main_ready = spec.handle == 1 || child_modules.iter().any(|m| m.handle == 1);
+                    if main_ready {
+                        for &g_idx in &global_order {
+                            if let Some(cm) = child_modules.get(g_idx) {
+                                if let Some((f, is_weak)) = cm.exported_funcs.get(sym_name) {
+                                    if !*is_weak && func_types_equal(&f.ty(&*store), &fty) {
+                                        direct_hit = Some(*f);
+                                        break;
+                                    }
+                                    if direct_hit.is_none() && func_types_equal(&f.ty(&*store), &fty) {
+                                        direct_hit = Some(*f);
+                                    }
+                                }
+                            }
+                        }
+                        if direct_hit.is_none() && spec.handle == 1 {
+                            for cm in &child_modules {
+                                if let Some((f, is_weak)) = cm.exported_funcs.get(sym_name) {
+                                    if !*is_weak && func_types_equal(&f.ty(&*store), &fty) {
+                                        direct_hit = Some(*f);
+                                        break;
+                                    }
+                                    if direct_hit.is_none() && func_types_equal(&f.ty(&*store), &fty) {
+                                        direct_hit = Some(*f);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(f) = direct_hit {
+                        imports.push(Extern::Func(f));
+                        continue;
+                    }
+                    let got_g = if let Some(&g) = child_got_func.get(sym_name) {
+                        g
+                    } else {
+                        let g = Global::new(
+                            &mut *store,
+                            GlobalType::new(ValType::I64, Mutability::Var),
+                            Val::I64(0),
+                        )?;
+                        child_got_func.insert(sym_name.to_string(), g);
+                        g
+                    };
+                    let tab = child_table;
+                    let sym_owned = sym_name.to_string();
+                    let stub = Func::new(&mut *store, fty, move |mut caller, args, results| {
+                        let slot_i64 = got_g.get(&mut caller).i64().unwrap_or(0);
+                        let slot = u64::from_ne_bytes(slot_i64.to_ne_bytes());
+                        if slot == 0 {
+                            return Err(wasmtime::Error::msg(format!(
+                                "undefined symbol called: {sym_owned}"
+                            )));
+                        }
+                        let Some(Ref::Func(Some(target))) = tab.get(&mut caller, slot) else {
+                            return Err(wasmtime::Error::msg(format!(
+                                "invalid GOT.func slot {slot} for {sym_owned}"
+                            )));
+                        };
+                        target.call_on_fiber(&mut caller, args, results)
+                    });
+                    imports.push(Extern::Func(stub));
+                }
+            }
+        }
+
+        let instance = Instance::new_async(&mut *store, &spec.module, &imports).await?;
+        let tls_base = match instance.get_export(&mut *store, "__tls_base") {
+            Some(Extern::Global(g)) if g.ty(&*store).mutability() == Mutability::Var => Some(g),
+            _ => None,
+        };
+        let init_tls_fn = instance
+            .get_typed_func::<i64, ()>(&mut *store, "__wasm_init_tls")
+            .ok();
+        let apply_global_tls_relocs_fn = instance
+            .get_typed_func::<(), ()>(&mut *store, "__wasm_apply_global_tls_relocs")
+            .ok();
+
+        let saved_tbase = calling_dso_tls_bases.get(idx).copied().unwrap_or(0);
+        if let Some(g) = tls_base {
+            g.set(&mut *store, Val::I64(saved_tbase))?;
+            if let Some(reloc_fn) = &apply_global_tls_relocs_fn {
+                reloc_fn.call_async(&mut *store, ()).await?;
+            }
+        }
+
+        let mut exported_funcs = BTreeMap::new();
+        let mut exported_data = BTreeMap::new();
+        let export_names: Vec<String> = spec
+            .module
+            .exports()
+            .map(|e| e.name().to_string())
+            .collect();
+        for name in export_names {
+            if is_synthetic_linker_export(&name) {
+                continue;
+            }
+            let is_weak = spec.dylink.is_weak_export(&name);
+            let is_tls = spec.dylink.is_tls_export(&name);
+            match instance.get_export(&mut *store, &name) {
+                Some(Extern::Func(f)) => {
+                    exported_funcs.insert(name, (f, is_weak));
+                }
+                Some(Extern::Global(g)) if g.ty(&*store).mutability() == Mutability::Const => {
+                    if let Some(off_i64) = g.get(&mut *store).i64() {
+                        let off_u64 = u64::from_ne_bytes(off_i64.to_ne_bytes());
+                        exported_data.insert(name, (off_u64, is_weak, is_tls));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        child_modules.push(LoadedDso {
+            handle: spec.handle,
+            path: spec.path,
+            soname: spec.soname,
+            wasm_bytes: spec.wasm_bytes,
+            module: spec.module,
+            dylink: spec.dylink,
+            instance,
+            mem_base: spec.mem_base,
+            mem_size: spec.mem_size,
+            table_base: spec.table_base,
+            table_size: spec.table_size,
+            global_scope: spec.global_scope,
+            ctors_ran: spec.ctors_ran,
+            ctor_slot: spec.ctor_slot,
+            deps: spec.deps,
+            tls_base,
+            tls_size: spec.tls_size,
+            tls_align: spec.tls_align,
+            init_tls_fn,
+            apply_global_tls_relocs_fn,
+            exported_funcs,
+            exported_data,
+            func_slots: spec.func_slots,
+        });
+    }
+
+    // Replay every dynamic `ctor` / `GOT.func` / `dlsym` table slot into `child_table`!
+    for &(slot, dso_idx, ref exp_name) in &extra_table_slots {
+        if let Some(cm) = child_modules.get(dso_idx) {
+            if let Some(Extern::Func(f)) = cm.instance.get_export(&mut *store, exp_name) {
+                child_table.set(&mut *store, slot, Ref::Func(Some(f)))?;
+            }
+        }
+    }
+
+    let mut child_tls_relocs = Vec::new();
+    for (k, dso_idx, off) in parent_tls_reloc_specs {
+        if let Some(&cg) = child_got_mem.get(&k) {
+            child_tls_relocs.push((k, cg, dso_idx, off));
+        }
+    }
+
+    let mut child_dyn = DynamicProcessState {
+        stack_pointer: child_sp,
+        kernel_block_ptr: child_kb,
+        indirect_table: child_table,
+        tags: child_tags,
+        modules: child_modules,
+        global_order,
+        next_handle,
+        ld_library_path,
+        exe_dir,
+        got_mem: child_got_mem,
+        got_func: child_got_func,
+        tls_got_relocs: child_tls_relocs,
+        dladdr_strings,
+        extra_table_slots,
+    };
+
+    // Resolve any newly synthesized `child_got_func` entries (e.g. `RTLD_LOCAL` cross-plugin calls)!
+    let mut full_order = child_dyn.global_order.clone();
+    for i in (0..child_dyn.modules.len()).rev() {
+        if !full_order.contains(&i) {
+            full_order.push(i);
+        }
+    }
+    let unresolved_funcs: Vec<(String, Global)> = child_dyn
+        .got_func
+        .iter()
+        .filter_map(|(k, &g)| (g.get(&mut *store).i64() == Some(0)).then_some((k.clone(), g)))
+        .collect();
+    for (sym_name, got_g) in unresolved_funcs {
+        if let Some((def_idx, func)) = child_dyn.resolve_func_in_order(&sym_name, &full_order) {
+            if let Ok(slot) = ensure_func_table_slot(store, &mut child_dyn, def_idx, &sym_name, func).await {
+                let _ = got_g.set(&mut *store, Val::I64(i64::from_ne_bytes(slot.to_ne_bytes())));
+            }
+        }
+    }
+
+    Ok(child_dyn)
+}
+
+fn write_dl_err(store: &mut Store<StoreState>, mem: Memory, err_buf: u64, err_cap: u64, msg: &str) {
+    if err_buf == 0 || err_cap == 0 {
+        return;
+    }
+    let max_bytes = usize::try_from(err_cap.saturating_sub(1)).unwrap_or(0).min(512);
+    let raw = msg.as_bytes();
+    let take = raw.len().min(max_bytes);
+    let mut buf = Vec::with_capacity(take.saturating_add(1));
+    if let Some(slice) = raw.get(..take) {
+        buf.extend_from_slice(slice);
+    }
+    buf.push(0);
+    let _ = store_write_bytes(store, mem, err_buf, &buf);
+}
+
+fn write_ctors_out(
+    store: &mut Store<StoreState>,
+    mem: Memory,
+    ctors_buf: u64,
+    ctors_cap: u64,
+    slots: &[u64],
+) {
+    if ctors_buf == 0 || ctors_cap == 0 {
+        return;
+    }
+    let max_slots = usize::try_from(ctors_cap.saturating_sub(1)).unwrap_or(0);
+    let take = slots.len().min(max_slots);
+    let mut raw = Vec::with_capacity(take.saturating_add(1).saturating_mul(8));
+    raw.extend_from_slice(&(u64::try_from(take).unwrap_or(0)).to_le_bytes());
+    for &slot in slots.iter().take(take) {
+        raw.extend_from_slice(&slot.to_le_bytes());
+    }
+    let _ = store_write_bytes(store, mem, ctors_buf, &raw);
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_dlopen_request(
+    linker: &mut Linker<StoreState>,
+    store: &mut Store<StoreState>,
+    pid: i32,
+    tid: i32,
+    req: DlopenRequest,
+) -> Result<(), KernelError> {
+    let finish_with = |store: &mut Store<StoreState>, res: i64| {
+        if let Some(t) = store.data_mut().threads.get_mut(&tid) {
+            t.dlopen_result = Some(res);
+        }
+        store.data_mut().enqueue_runnable(tid);
+    };
+
+    let Some(mem) = store.data().processes.get(&pid).map(|p| p.memory) else {
+        finish_with(store, -1);
+        return Ok(());
+    };
+
+    // Case 1: `dlopen(NULL, flags)` -> return handle `1` (main program) and any un-run initial ctors!
+    let Some(raw_path) = req.path else {
+        let mut pending_ctors = Vec::new();
+        if let Some(p) = store.data_mut().processes.get_mut(&pid) {
+            if let Some(ds) = &mut p.dyn_state {
+                for m in &mut ds.modules {
+                    if !m.ctors_ran {
+                        m.ctors_ran = true;
+                        if let Some(slot) = m.ctor_slot {
+                            pending_ctors.push(slot);
+                        }
+                    }
+                }
+            } else {
+                write_dl_err(
+                    store,
+                    mem,
+                    req.err_buf,
+                    req.err_cap,
+                    "Dynamic loading not supported in static binary",
+                );
+                finish_with(store, -1);
+                return Ok(());
+            }
+        }
+        write_ctors_out(store, mem, req.ctors_buf, req.ctors_cap, &pending_ctors);
+        finish_with(store, 1);
+        return Ok(());
+    };
+
+    let is_global = (req.flags & RTLD_GLOBAL) != 0;
+    let is_noload = (req.flags & RTLD_NOLOAD) != 0;
+    let strict_now = (req.flags & RTLD_NOW) != 0;
+
+    // Check if already loaded by path or soname!
+    let existing_hit = {
+        let s = store.data();
+        let view = s.build_proc_view();
+        if let Some(p) = s.processes.get(&pid) {
+            if let Some(ds) = &p.dyn_state {
+                let resolved_opt = resolve_shared_library(
+                    &s.vfs,
+                    &p.cwd,
+                    &ds.exe_dir,
+                    &[],
+                    &ds.ld_library_path,
+                    &raw_path,
+                    &view,
+                )
+                .ok()
+                .map(|(norm, _)| norm);
+                let probe_path = resolved_opt.as_deref().unwrap_or(&raw_path);
+                let base = basename_of(&raw_path);
+                ds.find_loaded(probe_path, base)
+                    .and_then(|idx| ds.modules.get(idx).map(|m| (idx, m.handle)))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some((idx, handle)) = existing_hit {
+        if is_global {
+            if let Some(p) = store.data_mut().processes.get_mut(&pid) {
+                if let Some(ds) = &mut p.dyn_state {
+                    let bfs = ds.build_local_search_order(idx);
+                    for dep_i in bfs {
+                        if let Some(m) = ds.modules.get_mut(dep_i) {
+                            m.global_scope = true;
+                        }
+                        if !ds.global_order.contains(&dep_i) {
+                            ds.global_order.push(dep_i);
+                        }
+                    }
+                }
+            }
+        }
+        write_ctors_out(store, mem, req.ctors_buf, req.ctors_cap, &[]);
+        finish_with(store, i64::try_from(handle).unwrap_or(1));
+        return Ok(());
+    }
+
+    if is_noload {
+        write_ctors_out(store, mem, req.ctors_buf, req.ctors_cap, &[]);
+        finish_with(store, 0);
+        return Ok(());
+    }
+
+    // Resolve and compile root `.so` and any newly needed transitive `.so`s!
+    let discovered_res: Result<(Vec<DiscoveredDso>, DynamicProcessState, Vec<i64>), String> = {
+        let s = store.data_mut();
+        let view = s.build_proc_view();
+        let (cwd, exe_dir, ld_lib, main_rpaths, loaded_paths_and_sonames) = {
+            let Some(p) = s.processes.get(&pid) else {
+                return Ok(());
+            };
+            let Some(ds) = &p.dyn_state else {
+                return Ok(());
+            };
+            let main_rp = ds
+                .find_by_handle(1)
+                .and_then(|i| ds.modules.get(i))
+                .map_or_else(Vec::new, |m| m.dylink.rpaths.clone());
+            let pairs: Vec<(String, String)> = ds
+                .modules
+                .iter()
+                .map(|m| (m.path.clone(), m.soname.clone()))
+                .collect();
+            (
+                p.cwd.clone(),
+                ds.exe_dir.clone(),
+                ds.ld_library_path.clone(),
+                main_rp,
+                pairs,
+            )
+        };
+
+        let resolved_root = resolve_shared_library(
+            &s.vfs,
+            &cwd,
+            &exe_dir,
+            &main_rpaths,
+            &ld_lib,
+            &raw_path,
+            &view,
+        );
+        match resolved_root {
+            Err(err_msg) => Err(err_msg),
+            Ok((norm_path, root_vec)) => {
+                let dylink_res = parse_dylink0(&root_vec)
+                    .map_err(|_| format!("Invalid dylink.0 section in {norm_path}"));
+                let mod_res = s
+                    .compile_cached(&root_vec)
+                    .map_err(|_| format!("Failed to compile shared object {norm_path}"));
+                match (dylink_res, mod_res) {
+                    (Ok(root_dylink), Ok(root_mod)) => {
+                        let root_arc: Arc<[u8]> = Arc::from(root_vec);
+                        let root_dir = parent_dir_of(&norm_path);
+                        let topo = collect_needed_topological(
+                            s,
+                            &cwd,
+                            &root_dir,
+                            &ld_lib,
+                            &norm_path,
+                            root_arc,
+                            root_mod,
+                            root_dylink,
+                            |cand_path, cand_so| {
+                                loaded_paths_and_sonames.iter().any(|(lp, ls)| {
+                                    lp == cand_path || (!cand_so.is_empty() && ls == cand_so)
+                                })
+                            },
+                        );
+                        match topo {
+                            Err(e) => Err(e),
+                            Ok(list) => {
+                                let ds_taken = s
+                                    .processes
+                                    .get_mut(&pid)
+                                    .and_then(|p| p.dyn_state.take())
+                                    .ok_or_else(|| "Missing dynamic state".to_string());
+                                let t_bases = s
+                                    .threads
+                                    .get(&tid)
+                                    .map_or_else(Vec::new, |t| t.dso_tls_bases.clone());
+                                ds_taken.map(|ds| (list, ds, t_bases))
+                            }
+                        }
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            }
+        }
+    };
+
+    let (discovered, mut dyn_state, mut cur_tls_bases) = match discovered_res {
+        Ok(v) => v,
+        Err(err_msg) => {
+            write_dl_err(store, mem, req.err_buf, req.err_cap, &err_msg);
+            finish_with(store, 0);
+            return Ok(());
+        }
+    };
+
+    // Allocate contiguous memory pages for all newly discovered DSOs!
+    let mut rel_cursor = 0_u64;
+    let mut rel_offsets = Vec::with_capacity(discovered.len());
+    for disc in &discovered {
+        let align = disc.dylink.mem_align_bytes().max(4096);
+        rel_cursor = align_up_pow2(rel_cursor, align);
+        let sz = disc.dylink.mem_size.max(16);
+        rel_offsets.push((rel_cursor, sz));
+        rel_cursor = rel_cursor.saturating_add(sz);
+    }
+    let needed_pages = bytes_to_pages(rel_cursor).max(1);
+    let alloc_bytes = needed_pages.saturating_mul(WASM_PAGE_SIZE);
+    let reused_vma = store
+        .data_mut()
+        .processes
+        .get_mut(&pid)
+        .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes));
+    let region_base = if let Some(addr) = reused_vma {
+        let _ = zero_dirty_range(&mut *store, mem, addr, alloc_bytes);
+        addr
+    } else {
+        match mem.grow_async(&mut *store, needed_pages).await {
+            Ok(old_pages) => old_pages.saturating_mul(WASM_PAGE_SIZE),
+            Err(e) => {
+                if let Some(p) = store.data_mut().processes.get_mut(&pid) {
+                    p.dyn_state = Some(dyn_state);
+                }
+                write_dl_err(
+                    store,
+                    mem,
+                    req.err_buf,
+                    req.err_cap,
+                    &format!("Out of memory loading {raw_path}: {e}"),
+                );
+                finish_with(store, 0);
+                return Ok(());
+            }
+        }
+    };
+
+    let prev_mod_len = dyn_state.modules.len();
+    let prev_tls_len = cur_tls_bases.len();
+    let prev_extra_len = dyn_state.extra_table_slots.len();
+    let prev_next_handle = dyn_state.next_handle;
+
+    let mut batch = Vec::with_capacity(discovered.len());
+    let mut root_handle = 0_u64;
+    for (disc, (rel_off, sz)) in discovered.into_iter().zip(rel_offsets) {
+        let h = dyn_state.next_handle;
+        dyn_state.next_handle = dyn_state.next_handle.saturating_add(1);
+        root_handle = h;
+        batch.push((disc, h, region_base.saturating_add(rel_off), sz, is_global));
+    }
+
+    let link_res = instantiate_and_link_dso_batch(
+        linker,
+        store,
+        mem,
+        &mut dyn_state,
+        batch,
+        false,
+        strict_now,
+        &mut cur_tls_bases,
+    )
+    .await;
+
+    match link_res {
+        Err(err_msg) => {
+            dyn_state.modules.truncate(prev_mod_len);
+            dyn_state.global_order.retain(|&idx| idx < prev_mod_len);
+            cur_tls_bases.truncate(prev_tls_len);
+            dyn_state.extra_table_slots.truncate(prev_extra_len);
+            dyn_state.next_handle = prev_next_handle;
+            if let Some(p) = store.data_mut().processes.get_mut(&pid) {
+                insert_free_vma(&mut p.free_vmas, region_base, alloc_bytes);
+                p.dyn_state = Some(dyn_state);
+            }
+            write_dl_err(store, mem, req.err_buf, req.err_cap, &err_msg);
+            finish_with(store, 0);
+        }
+        Ok(new_indices) => {
+            let mut ctor_slots = Vec::new();
+            for idx in new_indices {
+                if let Some(m) = dyn_state.modules.get_mut(idx) {
+                    if !m.ctors_ran {
+                        m.ctors_ran = true;
+                        if let Some(slot) = m.ctor_slot {
+                            ctor_slots.push(slot);
+                        }
+                    }
+                }
+            }
+            {
+                let s = store.data_mut();
+                if let Some(t) = s.threads.get_mut(&tid) {
+                    t.dso_tls_bases = cur_tls_bases;
+                }
+                if let Some(p) = s.processes.get_mut(&pid) {
+                    p.dyn_state = Some(dyn_state);
+                }
+            }
+            write_ctors_out(store, mem, req.ctors_buf, req.ctors_cap, &ctor_slots);
+            finish_with(store, i64::try_from(root_handle).unwrap_or(1));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sys_dlopen(
+    caller: &mut Caller<'_, StoreState>,
+    path_ptr: u64,
+    flags: i32,
+    ctors_buf: u64,
+    ctors_cap: u64,
+    err_buf: u64,
+    err_cap: u64,
+) -> wasmtime::Result<i64> {
+    let (mem, has_dyn) = match caller.data().active_proc() {
+        Ok(p) => (p.memory, p.dyn_state.is_some()),
+        Err(e) => return Ok(e.to_syscall_ret()),
+    };
+    if !has_dyn {
+        if err_buf != 0 && err_cap > 0 {
+            let msg = b"Dynamic loading not supported in static binary\0";
+            let take = msg.len().min(usize::try_from(err_cap).unwrap_or(0));
+            if let Some(slice) = msg.get(..take) {
+                let _ = guest_write(caller, mem, err_buf, slice);
+            }
+        }
+        return Ok(Errno::Enosys.to_syscall_ret());
+    }
+
+    let path = if path_ptr == 0 {
+        None
+    } else {
+        match guest_read_cstr(caller, mem, path_ptr) {
+            Ok(s) => Some(s),
+            Err(e) => return Ok(e.to_syscall_ret()),
+        }
+    };
+
+    if let Ok(t) = caller.data_mut().active_thread_mut() {
+        t.dlopen_requested = Some(DlopenRequest {
+            path,
+            flags,
+            ctors_buf,
+            ctors_cap,
+            err_buf,
+            err_cap,
+        });
+    }
+    caller.suspend_fiber()?;
+    let ret = caller
+        .data_mut()
+        .active_thread_mut()
+        .ok()
+        .and_then(|t| t.dlopen_result.take())
+        .unwrap_or(-1);
+    Ok(ret)
+}
+
+fn write_caller_dl_err(
+    caller: &mut Caller<'_, StoreState>,
+    mem: Memory,
+    err_buf: u64,
+    err_cap: u64,
+    msg: &str,
+) {
+    if err_buf == 0 || err_cap == 0 {
+        return;
+    }
+    let max_bytes = usize::try_from(err_cap.saturating_sub(1)).unwrap_or(0).min(512);
+    let raw = msg.as_bytes();
+    let take = raw.len().min(max_bytes);
+    let mut out = Vec::with_capacity(take.saturating_add(1));
+    if let Some(s) = raw.get(..take) {
+        out.extend_from_slice(s);
+    }
+    out.push(0);
+    let _ = guest_write(caller, mem, err_buf, &out);
+}
+
+#[allow(clippy::too_many_lines)]
+fn sys_dlsym(
+    caller: &mut Caller<'_, StoreState>,
+    handle: i64,
+    name_ptr: u64,
+    out_addr: u64,
+    err_buf: u64,
+    err_cap: u64,
+) -> i64 {
+    let Ok(mem) = caller.data().active_proc().map(|p| p.memory) else {
+        return Errno::Esrch.to_syscall_ret();
+    };
+    let Ok(sym_name) = guest_read_cstr(caller, mem, name_ptr) else {
+        return Errno::Efault.to_syscall_ret();
+    };
+
+    enum SymMatch {
+        Func {
+            dso_idx: usize,
+            func: Func,
+            existing_slot: Option<u64>,
+            table: Table,
+        },
+        Addr(u64),
+    }
+
+    let lookup_res: Result<SymMatch, String> = {
+        let s = caller.data();
+        let Ok(p) = s.active_proc() else {
+            return Errno::Esrch.to_syscall_ret();
+        };
+        let Some(ds) = &p.dyn_state else {
+            write_caller_dl_err(
+                caller,
+                mem,
+                err_buf,
+                err_cap,
+                "Dynamic loading not supported in static binary",
+            );
+            return -1;
+        };
+        let t_bases = s
+            .active_thread()
+            .map_or(&[][..], |t| t.dso_tls_bases.as_slice());
+
+        let search_order: Vec<usize> = if handle == RTLD_DEFAULT_HANDLE {
+            ds.global_order.clone()
+        } else if handle == RTLD_NEXT_HANDLE {
+            ds.global_order.get(1..).unwrap_or(&[]).to_vec()
+        } else if handle > 0 {
+            let h_u64 = u64::try_from(handle).unwrap_or(0);
+            let Some(root_idx) = ds.find_by_handle(h_u64) else {
+                write_caller_dl_err(caller, mem, err_buf, err_cap, "Invalid dlsym library handle");
+                return -1;
+            };
+            ds.build_local_search_order(root_idx)
+        } else {
+            write_caller_dl_err(caller, mem, err_buf, err_cap, "Invalid dlsym library handle");
+            return -1;
+        };
+
+        let mut weak_hit: Option<SymMatch> = None;
+        let mut strong_hit: Option<SymMatch> = None;
+        for &idx in &search_order {
+            let Some(dso) = ds.modules.get(idx) else {
+                continue;
+            };
+            if let Some(&(func, is_weak)) = dso.exported_funcs.get(&sym_name) {
+                let m = SymMatch::Func {
+                    dso_idx: idx,
+                    func,
+                    existing_slot: dso.func_slots.get(&sym_name).copied(),
+                    table: ds.indirect_table,
+                };
+                if !is_weak {
+                    strong_hit = Some(m);
+                    break;
+                }
+                if weak_hit.is_none() {
+                    weak_hit = Some(m);
+                }
+            } else if let Some(&(offset, is_weak, is_tls)) = dso.exported_data.get(&sym_name) {
+                let addr = if is_tls {
+                    let tb_i64 = t_bases.get(idx).copied().unwrap_or(0);
+                    u64::from_ne_bytes(tb_i64.to_ne_bytes()).wrapping_add(offset)
+                } else {
+                    dso.mem_base.wrapping_add(offset)
+                };
+                let m = SymMatch::Addr(addr);
+                if !is_weak {
+                    strong_hit = Some(m);
+                    break;
+                }
+                if weak_hit.is_none() {
+                    weak_hit = Some(m);
+                }
+            }
+        }
+
+        strong_hit
+            .or(weak_hit)
+            .ok_or_else(|| format!("Symbol not found: {sym_name}"))
+    };
+
+    let sym_match = match lookup_res {
+        Ok(m) => m,
+        Err(msg) => {
+            write_caller_dl_err(caller, mem, err_buf, err_cap, &msg);
+            return -1;
+        }
+    };
+
+    let resolved_addr = match sym_match {
+        SymMatch::Addr(a) => a,
+        SymMatch::Func {
+            dso_idx,
+            func,
+            existing_slot: Some(slot),
+            ..
+        } => {
+            let _ = (dso_idx, func);
+            slot
+        }
+        SymMatch::Func {
+            dso_idx,
+            func,
+            existing_slot: None,
+            table,
+        } => {
+            let Ok(slot) = table.grow_on_fiber(&mut *caller, 1, Ref::Func(Some(func))) else {
+                write_caller_dl_err(caller, mem, err_buf, err_cap, "Out of table space in dlsym");
+                return -1;
+            };
+            if let Ok(p) = caller.data_mut().active_proc_mut() {
+                if let Some(ds) = &mut p.dyn_state {
+                    if let Some(dso) = ds.modules.get_mut(dso_idx) {
+                        dso.func_slots.insert(sym_name.clone(), slot);
+                    }
+                    ds.extra_table_slots.push((slot, dso_idx, sym_name));
+                }
+            }
+            slot
+        }
+    };
+
+    if guest_write(caller, mem, out_addr, &resolved_addr.to_le_bytes()).is_err() {
+        return Errno::Efault.to_syscall_ret();
+    }
+    0
+}
+
+fn sys_dlclose(caller: &Caller<'_, StoreState>, handle: i64) -> i64 {
+    if handle <= 0 {
+        return -1;
+    }
+    let h_u64 = u64::try_from(handle).unwrap_or(0);
+    let exists = caller
+        .data()
+        .active_proc()
+        .ok()
+        .and_then(|p| p.dyn_state.as_ref())
+        .and_then(|ds| ds.find_by_handle(h_u64))
+        .is_some();
+    if exists {
+        0
+    } else {
+        -1
+    }
+}
+
+fn intern_dladdr_string(
+    caller: &mut Caller<'_, StoreState>,
+    mem: Memory,
+    s: &str,
+) -> Result<u64, Errno> {
+    if let Some(existing) = caller
+        .data()
+        .active_proc()
+        .ok()
+        .and_then(|p| p.dyn_state.as_ref())
+        .and_then(|ds| ds.dladdr_strings.get(s).copied())
+    {
+        return Ok(existing);
+    }
+    let mut bytes = s.as_bytes().to_vec();
+    bytes.push(0);
+    let len_u64 = u64::try_from(bytes.len()).map_err(|_| Errno::Enomem)?;
+    let pages = bytes_to_pages(len_u64).max(1);
+    let alloc_bytes = pages.saturating_mul(WASM_PAGE_SIZE);
+    let reused = caller
+        .data_mut()
+        .active_proc_mut()
+        .ok()
+        .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes));
+    let addr = if let Some(a) = reused {
+        zero_dirty_range(&mut *caller, mem, a, alloc_bytes)?;
+        a
+    } else {
+        let old = mem.grow_on_fiber(&mut *caller, pages).map_err(|_| Errno::Enomem)?;
+        old.saturating_mul(WASM_PAGE_SIZE)
+    };
+    guest_write(caller, mem, addr, &bytes)?;
+    let rem = alloc_bytes.saturating_sub(align_up_pow2(len_u64, 64));
+    if let Ok(p) = caller.data_mut().active_proc_mut() {
+        if rem >= 4096 {
+            insert_free_vma(
+                &mut p.free_vmas,
+                addr.saturating_add(align_up_pow2(len_u64, 64)),
+                rem,
+            );
+        }
+        if let Some(ds) = &mut p.dyn_state {
+            ds.dladdr_strings.insert(s.to_string(), addr);
+        }
+    }
+    Ok(addr)
+}
+
+fn sys_dladdr(caller: &mut Caller<'_, StoreState>, addr: u64, info_ptr: u64) -> i64 {
+    if addr == 0 || info_ptr == 0 {
+        return 0;
+    }
+    let hit = {
+        let Ok(p) = caller.data().active_proc() else {
+            return 0;
+        };
+        let Some(ds) = &p.dyn_state else {
+            return 0;
+        };
+        let mem = p.memory;
+        let mut matched: Option<DladdrMatch> = None;
+
+        // 1. Check function pointer table slots (`func_slots` and `[table_base .. table_base + table_size)`).
+        for dso in &ds.modules {
+            if let Some((sname, &slot)) = dso.func_slots.iter().find(|(_, &s)| s == addr) {
+                matched = Some((
+                    mem,
+                    dso.path.clone(),
+                    dso.mem_base,
+                    Some((sname.clone(), slot)),
+                ));
+                break;
+            }
+            if dso.table_size > 0
+                && addr >= dso.table_base
+                && addr < dso.table_base.saturating_add(dso.table_size)
+            {
+                matched = Some((mem, dso.path.clone(), dso.mem_base, None));
+                break;
+            }
+        }
+
+        // 2. Check data segment linear memory ranges `[mem_base .. mem_base + mem_size)`.
+        if matched.is_none() {
+            for dso in &ds.modules {
+                if addr >= dso.mem_base && addr < dso.mem_base.saturating_add(dso.mem_size) {
+                    let rel = addr.saturating_sub(dso.mem_base);
+                    let mut best: Option<(String, u64)> = None;
+                    for (sname, &(off, _, is_tls)) in &dso.exported_data {
+                        if !is_tls && off <= rel && best.as_ref().is_none_or(|(_, bo)| off >= *bo) {
+                            best = Some((sname.clone(), dso.mem_base.wrapping_add(off)));
+                        }
+                    }
+                    matched = Some((mem, dso.path.clone(), dso.mem_base, best));
+                    break;
+                }
+            }
+        }
+        matched
+    };
+
+    let Some((mem, fname, fbase, sym_opt)) = hit else {
+        return 0;
+    };
+    let Ok(fname_ptr) = intern_dladdr_string(caller, mem, &fname) else {
+        return 0;
+    };
+    let (sname_ptr, saddr) = if let Some((sname, sa)) = sym_opt {
+        match intern_dladdr_string(caller, mem, &sname) {
+            Ok(sp) => (sp, sa),
+            Err(_) => (0, 0),
+        }
+    } else {
+        (0, 0)
+    };
+
+    let mut info = [0_u8; 32];
+    if let Some(s) = info.get_mut(0..8) {
+        s.copy_from_slice(&fname_ptr.to_le_bytes());
+    }
+    if let Some(s) = info.get_mut(8..16) {
+        s.copy_from_slice(&fbase.to_le_bytes());
+    }
+    if let Some(s) = info.get_mut(16..24) {
+        s.copy_from_slice(&sname_ptr.to_le_bytes());
+    }
+    if let Some(s) = info.get_mut(24..32) {
+        s.copy_from_slice(&saddr.to_le_bytes());
+    }
+    if guest_write(caller, mem, info_ptr, &info).is_err() {
+        return 0;
+    }
+    1
 }
 
 fn set_rewind_result(
@@ -2715,6 +5309,38 @@ fn dispatch_syscall(
                 Err(errno) => Ok(errno.to_syscall_ret()),
             };
         }
+        "SYS_dlopen" => {
+            let path_ptr = arg_u64(args, 0);
+            let flags = arg_i32(args, 1);
+            let ctors_buf = arg_u64(args, 2);
+            let ctors_cap = arg_u64(args, 3);
+            let err_buf = arg_u64(args, 4);
+            let err_cap = arg_u64(args, 5);
+            return sys_dlopen(caller, path_ptr, flags, ctors_buf, ctors_cap, err_buf, err_cap);
+        }
+        "SYS_dlsym" => {
+            let handle = match args.first() {
+                Some(Val::I64(v)) => *v,
+                _ => 0,
+            };
+            let name_ptr = arg_u64(args, 1);
+            let out_addr = arg_u64(args, 2);
+            let err_buf = arg_u64(args, 3);
+            let err_cap = arg_u64(args, 4);
+            return Ok(sys_dlsym(caller, handle, name_ptr, out_addr, err_buf, err_cap));
+        }
+        "SYS_dlclose" => {
+            let handle = match args.first() {
+                Some(Val::I64(v)) => *v,
+                _ => 0,
+            };
+            return Ok(sys_dlclose(caller, handle));
+        }
+        "SYS_dladdr" => {
+            let addr = arg_u64(args, 0);
+            let info_ptr = arg_u64(args, 1);
+            return Ok(sys_dladdr(caller, addr, info_ptr));
+        }
         "SYS__syscall" => {
             let dyn_nr = u32::try_from(arg_u64(args, 0)).unwrap_or(u32::MAX);
             let sub_args = args.get(1..).unwrap_or(&[]);
@@ -2738,7 +5364,7 @@ fn dispatch_syscall(
 }
 
 fn sys_fork(caller: &mut Caller<'_, StoreState>, req: ForkRequest) -> wasmtime::Result<i64> {
-    let (mem, tls_global, kb_offset) = {
+    let (mem, tls_global_opt, explicit_kb_addr, kb_offset) = {
         let s = caller.data_mut();
         let Ok(mem_and_kb) = s.active_proc().map(|p| (p.memory, p.kb_offset)) else {
             return Ok(Errno::Esrch.to_syscall_ret());
@@ -2747,16 +5373,22 @@ fn sys_fork(caller: &mut Caller<'_, StoreState>, req: ForkRequest) -> wasmtime::
             return Ok(Errno::Esrch.to_syscall_ret());
         };
         t.fork_requested = Some(req);
-        (mem_and_kb.0, t.tls_base, mem_and_kb.1)
+        (mem_and_kb.0, t.tls_base, t.kb_addr, mem_and_kb.1)
     };
-    let tls_val = u64::from_ne_bytes(
-        tls_global
-            .get(&mut *caller)
-            .i64()
-            .unwrap_or(0)
-            .to_ne_bytes(),
-    );
-    let kb_addr = tls_val.saturating_add(kb_offset);
+    let kb_addr = if explicit_kb_addr != 0 {
+        explicit_kb_addr
+    } else if let Some(tls_global) = tls_global_opt {
+        let tls_val = u64::from_ne_bytes(
+            tls_global
+                .get(&mut *caller)
+                .i64()
+                .unwrap_or(0)
+                .to_ne_bytes(),
+        );
+        tls_val.saturating_add(kb_offset)
+    } else {
+        return Ok(Errno::Efault.to_syscall_ret());
+    };
     let Ok(state_off) = usize::try_from(kb_addr.saturating_add(kernel_block::STATE_OFFSET)) else {
         return Ok(Errno::Efault.to_syscall_ret());
     };
@@ -2823,6 +5455,8 @@ fn dispatch_by_nr(
     args: &[Val],
 ) -> wasmtime::Result<Result<i64, Errno>> {
     match nr {
+        // *xattr(5..=16): extended attributes are not supported on VFS
+        5..=16 => Ok(Err(Errno::Eopnotsupp)),
         // getcwd(buf, size)
         17 => Ok(sys_getcwd(caller, arg_u64(args, 0), arg_u64(args, 1))),
         // eventfd2(initval, flags)
@@ -2922,9 +5556,9 @@ fn dispatch_by_nr(
         // chdir / fchdir
         49 => Ok(sys_chdir(caller, arg_u64(args, 0))),
         50 => Ok(sys_fchdir(caller, arg_i32(args, 0))),
-        // fchmod / fchmodat / fchownat / fchown
+        // fchmod / fchmodat / fchmodat2 / fchownat / fchown
         52 => Ok(sys_fchmod(caller, arg_i32(args, 0), arg_i32(args, 1))),
-        53 => Ok(sys_fchmodat(
+        53 | 452 => Ok(sys_fchmodat(
             caller,
             arg_i32(args, 0),
             arg_u64(args, 1),
@@ -3468,8 +6102,13 @@ fn sys_execve(
     argv_ptr: u64,
     envp_ptr: u64,
 ) -> wasmtime::Result<Result<i64, Errno>> {
-    let (mem, cwd, cur_module) = match caller.data().active_proc() {
-        Ok(p) => (p.memory, p.cwd.clone(), p.module.clone()),
+    let (mem, cwd, cur_module, cur_bytes) = match caller.data().active_proc() {
+        Ok(p) => (
+            p.memory,
+            p.cwd.clone(),
+            p.module.clone(),
+            Arc::clone(&p.wasm_bytes),
+        ),
         Err(e) => return Ok(Err(e)),
     };
     let raw_path = match guest_read_cstr(caller, mem, path_ptr) {
@@ -3494,6 +6133,7 @@ fn sys_execve(
             let exe_path = p.exe_path.clone();
             p.exec_requested = Some(ExecRequest {
                 exe_path,
+                wasm_bytes: cur_bytes,
                 module: cur_module,
                 argv,
                 env,
@@ -3508,10 +6148,14 @@ fn sys_execve(
         Ok(n) => n,
         Err(e) => return Ok(Err(e)),
     };
-    if let Some(m) = caller.data().bins.get(&resolved_norm).cloned() {
+    if let (Some(m), Some(b)) = (
+        caller.data().bins.get(&resolved_norm).cloned(),
+        caller.data().bin_bytes.get(&resolved_norm).cloned(),
+    ) {
         if let Ok(p) = caller.data_mut().active_proc_mut() {
             p.exec_requested = Some(ExecRequest {
                 exe_path: resolved_norm,
+                wasm_bytes: b,
                 module: m,
                 argv,
                 env,
@@ -3537,9 +6181,11 @@ fn sys_execve(
         Ok(m) => m,
         Err(e) => return Ok(Err(e)),
     };
+    let shared_bytes: Arc<[u8]> = Arc::from(wasm_bytes);
     if let Ok(p) = caller.data_mut().active_proc_mut() {
         p.exec_requested = Some(ExecRequest {
             exe_path: final_exe,
+            wasm_bytes: shared_bytes,
             module: compiled,
             argv: final_argv,
             env,
@@ -7983,5 +10629,73 @@ mod tests {
         assert_eq!(out.exit_code, 0, "unexpected exit code: {}", out.exit_code);
         assert_eq!(String::from_utf8_lossy(&out.stdout), "OK\n");
         assert_eq!(os.budget().used(), 0, "all thread + Store memory released");
+    }
+
+    #[test]
+    fn executes_dynamic_pie_libc_so_dlopen_threads_setjmp_and_fork() {
+        let fix_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dylink");
+        let libc_so = fs::read(fix_dir.join("libc.so")).unwrap_or_default();
+        let mathx_so = fs::read(fix_dir.join("libmathx.so")).unwrap_or_default();
+        let plugin_so = fs::read(fix_dir.join("libplugin.so")).unwrap_or_default();
+        let app_pie = fs::read(fix_dir.join("app_pie.wasm")).unwrap_or_default();
+        assert!(!libc_so.is_empty(), "libc.so fixture must exist");
+        assert!(!app_pie.is_empty(), "app_pie.wasm fixture must exist");
+        assert!(crate::dylink::has_dylink_section(&libc_so));
+        assert!(crate::dylink::has_dylink_section(&mathx_so));
+        assert!(crate::dylink::has_dylink_section(&plugin_so));
+        assert!(crate::dylink::has_dylink_section(&app_pie));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        assert!(rt.is_ok());
+        let Ok(rt) = rt else { return };
+
+        let os_res = WasmOs::new(256 << 20);
+        assert!(os_res.is_ok());
+        let Ok(os) = os_res else { return };
+
+        let mut base = BaseImage::new();
+        base.insert_file("/lib/libc.so", 0o755, libc_so);
+        base.insert_file("/usr/lib/libmathx.so", 0o755, mathx_so);
+        base.insert_file("/opt/plugins/libplugin.so", 0o755, plugin_so);
+        base.insert_file("/usr/bin/app_pie", 0o755, app_pie);
+
+        let cfg = VmRunConfig {
+            base_image: base,
+            binds: Vec::new(),
+            argv: vec!["/usr/bin/app_pie".to_string()],
+            env: vec![
+                "PATH=/usr/bin:/bin".to_string(),
+                "LD_LIBRARY_PATH=/opt/plugins".to_string(),
+            ],
+            workdir: "/".to_string(),
+            interactive_tty: false,
+            raw_host_tty: false,
+            initial_winsize: WinSize::default(),
+            initial_stdin: Vec::new(),
+            network: crate::net::NetworkConfig::default(),
+        };
+
+        let res = rt.block_on(os.run_vm(cfg, None, None));
+        assert!(res.is_ok(), "dynamic app_pie failed: {res:?}");
+        let Ok(out) = res else { return };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.exit_code, 0,
+            "app_pie exited {}!\nstdout: {stdout}\nstderr: {stderr}",
+            out.exit_code
+        );
+        // sum across id=1..4 of ((500+5*id) + (77+10*id) + (1000+3*id)) = 4*1577 + 18*10 = 6488
+        assert!(
+            stdout.contains("DYLINK_ALL_OK sum=6488 child=child:110:1033"),
+            "unexpected stdout: {stdout}\nstderr: {stderr}"
+        );
+        assert_eq!(
+            os.budget().used(),
+            0,
+            "all dynamic DSO + table + thread + forked child memory released"
+        );
     }
 }

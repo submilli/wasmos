@@ -11,6 +11,53 @@ index 883f10a..76c1d86 100644
  pub use store::{
      AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, UpdateDeadline,
  };
+diff --git a/src/runtime/externals/table.rs b/src/runtime/externals/table.rs
+index b1c994d..da334e3 100644
+--- a/src/runtime/externals/table.rs
++++ b/src/runtime/externals/table.rs
+@@ -328,10 +328,17 @@ impl Table {
+     }
+ 
+     async fn _grow<T>(&self, store: StoreContextMut<'_, T>, delta: u64, init: Ref) -> Result<u64> {
+-        let store = store.0;
+-        let (mut limiter, store) = store.resource_limiter_and_store_opaque();
+-        let limiter = limiter.as_mut();
++        let (mut limiter, opaque) = store.0.resource_limiter_and_store_opaque();
++        self._grow_opaque(opaque, limiter.as_mut(), delta, init).await
++    }
+ 
++    async fn _grow_opaque(
++        &self,
++        store: &mut StoreOpaque,
++        limiter: Option<&mut StoreResourceLimiter<'_>>,
++        delta: u64,
++        init: Ref,
++    ) -> Result<u64> {
+         // First, type-check to make sure that `init` does indeed match this
+         // table's element type.
+         let ty = self.ty_(store);
+@@ -385,6 +392,21 @@ impl Table {
+         self._grow(store.as_context_mut(), delta, init).await
+     }
+ 
++    /// Grows this table by `delta` elements from inside a synchronous host
++    /// callback executing on an async fiber (`Store::spawn_task_fiber`).
++    #[cfg(feature = "async")]
++    pub fn grow_on_fiber(
++        &self,
++        mut store: impl AsContextMut,
++        delta: u64,
++        init: Ref,
++    ) -> Result<u64> {
++        store.as_context_mut().with_blocking(|store, cx| {
++            let (mut limiter, opaque) = store.0.resource_limiter_and_store_opaque();
++            cx.block_on(self._grow_opaque(opaque, limiter.as_mut(), delta, init))?
++        })
++    }
++
+     /// Copy `len` elements from `src_table[src_index..]` into
+     /// `dst_table[dst_index..]`.
+     ///
 diff --git a/src/runtime/fiber.rs b/src/runtime/fiber.rs
 index 89c5d49..f0b1034 100644
 --- a/src/runtime/fiber.rs
@@ -255,10 +302,19 @@ index ab41825..79a7602 100644
          &self,
          store: &mut StoreOpaque,
 diff --git a/src/runtime/store.rs b/src/runtime/store.rs
-index 1904167..1e6e115 100644
+index 1904167..c2d4e05 100644
 --- a/src/runtime/store.rs
 +++ b/src/runtime/store.rs
-@@ -510,6 +510,10 @@ pub struct StoreOpaque {
+@@ -244,6 +244,8 @@ pub struct StoreInner<T: 'static> {
+     #[cfg(target_has_atomic = "64")]
+     epoch_deadline_behavior:
+         Option<Box<dyn FnMut(StoreContextMut<T>) -> Result<UpdateDeadline> + Send + Sync>>,
++    #[cfg(all(feature = "async", target_has_atomic = "64"))]
++    epoch_release_fiber_delta: Option<u64>,
+ 
+     /// The user's `T` data.
+     ///
+@@ -510,6 +512,10 @@ pub struct StoreOpaque {
      table_limit: usize,
      #[cfg(feature = "async")]
      async_state: fiber::AsyncState,
@@ -269,7 +325,7 @@ index 1904167..1e6e115 100644
  
      // If fuel_yield_interval is enabled, then we store the remaining fuel (that isn't in
      // runtime_limits) here. The total amount of fuel is the runtime limits and reserve added
-@@ -769,6 +773,10 @@ impl<T> Store<T> {
+@@ -769,6 +775,10 @@ impl<T> Store<T> {
              table_limit: crate::DEFAULT_TABLE_LIMIT,
              #[cfg(feature = "async")]
              async_state: Default::default(),
@@ -280,7 +336,16 @@ index 1904167..1e6e115 100644
              fuel_reserve: 0,
              fuel_yield_interval: None,
              store_data,
-@@ -864,6 +872,80 @@ impl<T> Store<T> {
+@@ -789,6 +799,8 @@ impl<T> Store<T> {
+             call_hook: None,
+             #[cfg(target_has_atomic = "64")]
+             epoch_deadline_behavior: None,
++            #[cfg(all(feature = "async", target_has_atomic = "64"))]
++            epoch_release_fiber_delta: None,
+             data_no_provenance: ManuallyDrop::new(data),
+             #[cfg(feature = "debug")]
+             debug_handler: None,
+@@ -864,6 +876,80 @@ impl<T> Store<T> {
          self.inner.flush_fiber_stack();
      }
  
@@ -361,7 +426,48 @@ index 1904167..1e6e115 100644
      /// Consumes this [`Store`], destroying it, and returns the underlying data.
      pub fn into_data(mut self) -> T {
          self.run_manual_drop_routines();
-@@ -2454,6 +2536,17 @@ impl<T> StoreInner<T> {
+@@ -2410,6 +2496,16 @@ unsafe impl<T> VMStore for StoreInner<T> {
+ 
+     #[cfg(target_has_atomic = "64")]
+     fn new_epoch_updated_deadline(&mut self) -> Result<UpdateDeadline> {
++        #[cfg(feature = "async")]
++        if let Some(delta) = self.epoch_release_fiber_delta {
++            if self.can_block() {
++                (&mut *self).as_context_mut().with_blocking(|_store, fiber_cx| {
++                    fiber_cx.suspend(crate::fiber::StoreFiberYield::ReleaseStore)
++                })?;
++            }
++            return Ok(UpdateDeadline::Continue(delta));
++        }
++
+         // Temporarily take the configured behavior to avoid mutably borrowing
+         // multiple times.
+         let mut behavior = self.epoch_deadline_behavior.take();
+@@ -2443,6 +2539,10 @@ impl<T> StoreInner<T> {
+     #[cfg(target_has_atomic = "64")]
+     fn epoch_deadline_trap(&mut self) {
+         self.epoch_deadline_behavior = None;
++        #[cfg(feature = "async")]
++        {
++            self.epoch_release_fiber_delta = None;
++        }
+     }
+ 
+     #[cfg(target_has_atomic = "64")]
+@@ -2451,9 +2551,30 @@ impl<T> StoreInner<T> {
+         callback: Box<dyn FnMut(StoreContextMut<T>) -> Result<UpdateDeadline> + Send + Sync>,
+     ) {
+         self.epoch_deadline_behavior = Some(callback);
++        #[cfg(feature = "async")]
++        {
++            self.epoch_release_fiber_delta = None;
++        }
++    }
++
++    #[cfg(all(feature = "async", target_has_atomic = "64"))]
++    pub(crate) fn set_epoch_release_fiber_delta(&mut self, delta: u64) {
++        self.epoch_deadline_behavior = None;
++        self.epoch_release_fiber_delta = Some(delta);
      }
  }
  
@@ -380,10 +486,10 @@ index 1904167..1e6e115 100644
      fn default() -> Store<T> {
          Store::new(&Engine::default(), T::default())
 diff --git a/src/runtime/store/async_.rs b/src/runtime/store/async_.rs
-index 09a98b2..bdf120f 100644
+index 09a98b2..650ecf4 100644
 --- a/src/runtime/store/async_.rs
 +++ b/src/runtime/store/async_.rs
-@@ -131,6 +131,26 @@ impl<T> Store<T> {
+@@ -131,6 +131,19 @@ impl<T> Store<T> {
      pub fn epoch_deadline_async_yield_and_update(&mut self, delta: u64) {
          self.inner.epoch_deadline_async_yield_and_update(delta);
      }
@@ -398,14 +504,7 @@ index 09a98b2..bdf120f 100644
 +        T: 'static,
 +    {
 +        self.inner.set_async_required(crate::store::Asyncness::Yes);
-+        self.inner.epoch_deadline_callback(Box::new(move |cx| {
-+            if cx.0.can_block() {
-+                cx.with_blocking(|_store, fiber_cx| {
-+                    fiber_cx.suspend(crate::fiber::StoreFiberYield::ReleaseStore)
-+                })?;
-+            }
-+            Ok(crate::UpdateDeadline::Continue(delta))
-+        }));
++        self.inner.set_epoch_release_fiber_delta(delta);
 +    }
  }
  

@@ -179,8 +179,14 @@ def add_symlink(tf: tarfile.TarFile, path: str, target: str) -> None:
 
 def build_rootfs_tar() -> bytes:
     bb_bytes = fetch_pkg_member("busybox", "latest", "bin/busybox")
+    musl_libc_bytes = fetch_pkg_member("musl", "latest", "lib/libc.so")
+    ncurses_so_bytes = fetch_pkg_member("ncurses", "latest", "usr/lib/libncursesw.so.6.5")
+    zlib_so_bytes = fetch_pkg_member("zlib", "latest", "usr/lib/libz.so.1.3.1")
+    libcrypto_so_bytes = fetch_pkg_member("openssl", "latest", "usr/lib/libcrypto.so.3")
+    libssl_so_bytes = fetch_pkg_member("openssl", "latest", "usr/lib/libssl.so.3")
     bash_bytes = fetch_pkg_member("bash", "latest", "bin/bash")
     curl_bytes = fetch_pkg_member("curl", "latest", "usr/bin/curl")
+    libcurl_so_bytes = fetch_pkg_member("curl", "latest", "usr/lib/libcurl.so.4.8.0")
     cacert_bytes = ensure_cacert()
 
     raw_tar = io.BytesIO()
@@ -188,6 +194,7 @@ def build_rootfs_tar() -> bytes:
         for d, m in [
             ("bin", 0o755),
             ("sbin", 0o755),
+            ("lib", 0o755),
             ("etc", 0o755),
             ("etc/ssl", 0o755),
             ("etc/ssl/certs", 0o755),
@@ -198,11 +205,38 @@ def build_rootfs_tar() -> bytes:
             ("usr", 0o755),
             ("usr/bin", 0o755),
             ("usr/sbin", 0o755),
+            ("usr/lib", 0o755),
             ("usr/local", 0o755),
             ("usr/local/bin", 0o755),
             ("work", 0o755),
         ]:
             add_dir(tf, d, m)
+
+        add_file(tf, "lib/libc.so", musl_libc_bytes, mode=0o755)
+        add_symlink(tf, "lib/ld-musl-wasm64.so.1", "libc.so")
+        add_symlink(tf, "usr/lib/libc.so", "/lib/libc.so")
+
+        add_file(tf, "usr/lib/libncursesw.so.6.5", ncurses_so_bytes, mode=0o755)
+        add_symlink(tf, "usr/lib/libncursesw.so.6", "libncursesw.so.6.5")
+        add_symlink(tf, "usr/lib/libncursesw.so", "libncursesw.so.6")
+        add_symlink(tf, "usr/lib/libncurses.so.6", "libncursesw.so.6")
+        add_symlink(tf, "usr/lib/libncurses.so", "libncursesw.so.6")
+        add_symlink(tf, "usr/lib/libcurses.so", "libncursesw.so.6")
+        add_symlink(tf, "usr/lib/libtinfo.so.6", "libncursesw.so.6")
+        add_symlink(tf, "usr/lib/libtinfo.so", "libncursesw.so.6")
+        add_symlink(tf, "usr/lib/libtinfow.so.6", "libncursesw.so.6")
+        add_symlink(tf, "usr/lib/libtinfow.so", "libncursesw.so.6")
+        add_symlink(tf, "usr/lib/libtermcap.so", "libncursesw.so.6")
+        add_file(tf, "usr/lib/libz.so.1.3.1", zlib_so_bytes, mode=0o755)
+        add_symlink(tf, "usr/lib/libz.so.1", "libz.so.1.3.1")
+        add_symlink(tf, "usr/lib/libz.so", "libz.so.1.3.1")
+        add_file(tf, "usr/lib/libcrypto.so.3", libcrypto_so_bytes, mode=0o755)
+        add_symlink(tf, "usr/lib/libcrypto.so", "libcrypto.so.3")
+        add_file(tf, "usr/lib/libssl.so.3", libssl_so_bytes, mode=0o755)
+        add_symlink(tf, "usr/lib/libssl.so", "libssl.so.3")
+        add_file(tf, "usr/lib/libcurl.so.4.8.0", libcurl_so_bytes, mode=0o755)
+        add_symlink(tf, "usr/lib/libcurl.so.4", "libcurl.so.4.8.0")
+        add_symlink(tf, "usr/lib/libcurl.so", "libcurl.so.4.8.0")
 
         add_file(tf, "bin/busybox", bb_bytes, mode=0o755)
         add_file(tf, "bin/bash", bash_bytes, mode=0o755)
