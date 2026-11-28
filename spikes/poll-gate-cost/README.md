@@ -15,6 +15,7 @@ workloads and six Python workloads; "worst" is the worst single workload.
 | Poll, flag at a fixed address | +6.6% | +12.2% | not run |
 | Poll, flag in an imported Wasm global | +6.0% | +11.7% | +0.6% |
 | Poll, flag in a global the module defines | +3.8% | +8.0% | +0.7% |
+| **Engine safepoint (M0-20, chosen)** | **−4.5%** | **+0.4%** (`awk`) | **+0.6%** |
 | Gate | +1.2% | +9.4% (`sort`) | +2.2% |
 
 - Instruction counts varied by less than 0.5% between runs.
@@ -28,7 +29,10 @@ workloads and six Python workloads; "worst" is the worst single workload.
 ## How it works
 
 - `rewrite.py` edits the text form of a module (`wasm-tools print`): it inserts a poll after every
-  `loop`, and replaces every `call_indirect` with a call to a per-signature gate.
+  `loop`, replaces every `call_indirect` with a call to a per-signature gate, or adds an exported /
+  imported `__submilli_signal_poll` stub (`--safepoint export|import`) with zero loop instructions for
+  the engine-safepoint variant (`results/safepoint.txt`, `results/bb-safepoint.json`,
+  `results/py-safepoint.json`).
 - `build.sh` builds all variants of busybox and of the Python launcher, `libpython` and `libc.so`.
 - `hostbench.py` runs each (variant, workload) as its own `wasmos run` under `/usr/bin/time -l` and
   reports retired instructions, cycles and wall time, with a start-up baseline subtracted.

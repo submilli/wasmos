@@ -1,3 +1,14 @@
+diff --git a/src/compile/code_builder.rs b/src/compile/code_builder.rs
+index 6915e9f..8d8324c 100644
+--- a/src/compile/code_builder.rs
++++ b/src/compile/code_builder.rs
+@@ -862,5 +862,6 @@ impl std::hash::Hash for HashedEngineCompileEnv<'_> {
+ 
+         // Catch accidental bugs of reusing across crate versions.
+         config.module_version.hash(hasher);
++        "submilli-engine-safepoint-v3".hash(hasher);
+     }
+ }
 diff --git a/src/runtime.rs b/src/runtime.rs
 index 883f10a..76c1d86 100644
 --- a/src/runtime.rs
@@ -136,10 +147,10 @@ index 89c5d49..f0b1034 100644
                  OnRelease::ReturnPending => Poll::Pending,
                  OnRelease::ReturnReady => Poll::Ready(Ok(me.fiber.take())),
 diff --git a/src/runtime/func.rs b/src/runtime/func.rs
-index 9fe6288..75316f4 100644
+index 9fe6288..f1c636b 100644
 --- a/src/runtime/func.rs
 +++ b/src/runtime/func.rs
-@@ -1128,6 +1128,24 @@ impl Func {
+@@ -1128,6 +1128,29 @@ impl Func {
          Ok(result)
      }
  
@@ -157,6 +168,11 @@ index 9fe6288..75316f4 100644
 +            store.0.fiber_async_state_mut().can_block(),
 +            "`Func::call_on_fiber` must be invoked from within an active async fiber"
 +        );
++        if let Some(max_depth) = store.0.max_wasm_entry_depth {
++            if store.0.wasm_entry_depth() >= max_depth {
++                return Err(crate::Trap::StackOverflow.into());
++            }
++        }
 +        self.call_impl_check_args(&mut store, params, results)?;
 +        unsafe { self.call_impl_do_call(&mut store, params, results) }
 +    }
@@ -164,7 +180,7 @@ index 9fe6288..75316f4 100644
      /// Perform dynamic checks that the arguments given to us match
      /// the signature of this function and are appropriate to pass to this
      /// function.
-@@ -2189,6 +2207,17 @@ impl<T> Caller<'_, T> {
+@@ -2189,6 +2212,30 @@ impl<T> Caller<'_, T> {
      pub fn fuel_async_yield_interval(&mut self, interval: Option<u64>) -> Result<()> {
          self.store.fuel_async_yield_interval(interval)
      }
@@ -178,6 +194,19 @@ index 9fe6288..75316f4 100644
 +        self.store
 +            .as_context_mut()
 +            .with_blocking(|_store, cx| cx.suspend(crate::fiber::StoreFiberYield::ReleaseStore))
++    }
++
++    /// Requests that the Cranelift epoch-check slow path invoke
++    /// `__submilli_signal_poll` after the next epoch yield returns to Wasm.
++    #[cfg(target_has_atomic = "64")]
++    pub fn request_signal_poll(&mut self) {
++        self.store.request_signal_poll();
++    }
++
++    /// Returns the number of active host-to-WebAssembly entry frames on the
++    /// current thread or fiber for this `Store`.
++    pub fn wasm_entry_depth(&self) -> usize {
++        self.store.0.wasm_entry_depth()
 +    }
  }
  
@@ -302,7 +331,7 @@ index ab41825..79a7602 100644
          &self,
          store: &mut StoreOpaque,
 diff --git a/src/runtime/store.rs b/src/runtime/store.rs
-index 1904167..c2d4e05 100644
+index 1904167..b0a2144 100644
 --- a/src/runtime/store.rs
 +++ b/src/runtime/store.rs
 @@ -244,6 +244,8 @@ pub struct StoreInner<T: 'static> {
@@ -314,7 +343,7 @@ index 1904167..c2d4e05 100644
  
      /// The user's `T` data.
      ///
-@@ -510,6 +512,10 @@ pub struct StoreOpaque {
+@@ -510,6 +512,12 @@ pub struct StoreOpaque {
      table_limit: usize,
      #[cfg(feature = "async")]
      async_state: fiber::AsyncState,
@@ -322,10 +351,12 @@ index 1904167..c2d4e05 100644
 +    pub(crate) next_core_fiber_id: u64,
 +    #[cfg(feature = "async")]
 +    pub(crate) core_fibers: alloc::collections::BTreeMap<u64, fiber::StoreFiber<'static>>,
++    pub(crate) signal_poll_requested: bool,
++    pub(crate) max_wasm_entry_depth: Option<usize>,
  
      // If fuel_yield_interval is enabled, then we store the remaining fuel (that isn't in
      // runtime_limits) here. The total amount of fuel is the runtime limits and reserve added
-@@ -769,6 +775,10 @@ impl<T> Store<T> {
+@@ -769,6 +777,12 @@ impl<T> Store<T> {
              table_limit: crate::DEFAULT_TABLE_LIMIT,
              #[cfg(feature = "async")]
              async_state: Default::default(),
@@ -333,10 +364,12 @@ index 1904167..c2d4e05 100644
 +            next_core_fiber_id: 1,
 +            #[cfg(feature = "async")]
 +            core_fibers: Default::default(),
++            signal_poll_requested: false,
++            max_wasm_entry_depth: None,
              fuel_reserve: 0,
              fuel_yield_interval: None,
              store_data,
-@@ -789,6 +799,8 @@ impl<T> Store<T> {
+@@ -789,6 +803,8 @@ impl<T> Store<T> {
              call_hook: None,
              #[cfg(target_has_atomic = "64")]
              epoch_deadline_behavior: None,
@@ -345,7 +378,7 @@ index 1904167..c2d4e05 100644
              data_no_provenance: ManuallyDrop::new(data),
              #[cfg(feature = "debug")]
              debug_handler: None,
-@@ -864,6 +876,80 @@ impl<T> Store<T> {
+@@ -864,6 +880,100 @@ impl<T> Store<T> {
          self.inner.flush_fiber_stack();
      }
  
@@ -423,16 +456,71 @@ index 1904167..c2d4e05 100644
 +        }
 +    }
 +
++    /// Requests that the Cranelift epoch-check slow path invoke the active
++    /// module's `__submilli_signal_poll` (or the store-registered fallback
++    /// poll function) after the epoch yield returns to WebAssembly.
++    #[cfg(target_has_atomic = "64")]
++    pub fn request_signal_poll(&mut self) {
++        self.inner.request_signal_poll();
++    }
++
++    /// Clears any pending signal-poll request on this `Store`.
++    #[cfg(target_has_atomic = "64")]
++    pub fn clear_signal_poll(&mut self) {
++        self.inner.clear_signal_poll();
++    }
++
++    /// Sets an optional cap on host-to-WebAssembly entry nesting depth on
++    /// async task fibers (`Func::call_on_fiber`).
++    pub fn set_max_wasm_entry_depth(&mut self, max_depth: Option<usize>) {
++        self.inner.inner.max_wasm_entry_depth = max_depth;
++    }
++
      /// Consumes this [`Store`], destroying it, and returns the underlying data.
      pub fn into_data(mut self) -> T {
          self.run_manual_drop_routines();
-@@ -2410,6 +2496,16 @@ unsafe impl<T> VMStore for StoreInner<T> {
+@@ -1365,6 +1475,19 @@ impl<'a, T> StoreContextMut<'a, T> {
+         self.0.epoch_deadline_trap();
+     }
+ 
++    /// Requests that the Cranelift epoch-check slow path invoke
++    /// `__submilli_signal_poll` after the epoch yield returns to WebAssembly.
++    #[cfg(target_has_atomic = "64")]
++    pub fn request_signal_poll(&mut self) {
++        self.0.request_signal_poll();
++    }
++
++    /// Clears any pending signal-poll request on this store context.
++    #[cfg(target_has_atomic = "64")]
++    pub fn clear_signal_poll(&mut self) {
++        self.0.clear_signal_poll();
++    }
++
+     /// Tests whether there is a pending exception.
+     ///
+     /// See [`Store::has_pending_exception`] for more details.
+@@ -2294,6 +2417,14 @@ at https://bytecodealliance.org/security.
+         *self.vm_store_context.epoch_deadline.get_mut()
+     }
+ 
++    pub(crate) fn take_signal_poll_requested(&mut self) -> bool {
++        mem::replace(&mut self.signal_poll_requested, false)
++    }
++
++    pub(crate) fn wasm_entry_depth(&self) -> usize {
++        crate::runtime::vm::tls::count_activations(self.vm_store_context_ptr())
++    }
++
+     #[inline]
+     pub(crate) fn validate_sync_call(&mut self) -> Result<()> {
+         #[cfg(feature = "async")]
+@@ -2410,6 +2541,16 @@ unsafe impl<T> VMStore for StoreInner<T> {
  
      #[cfg(target_has_atomic = "64")]
      fn new_epoch_updated_deadline(&mut self) -> Result<UpdateDeadline> {
 +        #[cfg(feature = "async")]
 +        if let Some(delta) = self.epoch_release_fiber_delta {
-+            if self.can_block() {
++            if !self.inner.signal_poll_requested && self.can_block() {
 +                (&mut *self).as_context_mut().with_blocking(|_store, fiber_cx| {
 +                    fiber_cx.suspend(crate::fiber::StoreFiberYield::ReleaseStore)
 +                })?;
@@ -443,7 +531,7 @@ index 1904167..c2d4e05 100644
          // Temporarily take the configured behavior to avoid mutably borrowing
          // multiple times.
          let mut behavior = self.epoch_deadline_behavior.take();
-@@ -2443,6 +2539,10 @@ impl<T> StoreInner<T> {
+@@ -2443,6 +2584,10 @@ impl<T> StoreInner<T> {
      #[cfg(target_has_atomic = "64")]
      fn epoch_deadline_trap(&mut self) {
          self.epoch_deadline_behavior = None;
@@ -454,7 +542,7 @@ index 1904167..c2d4e05 100644
      }
  
      #[cfg(target_has_atomic = "64")]
-@@ -2451,9 +2551,30 @@ impl<T> StoreInner<T> {
+@@ -2451,9 +2596,41 @@ impl<T> StoreInner<T> {
          callback: Box<dyn FnMut(StoreContextMut<T>) -> Result<UpdateDeadline> + Send + Sync>,
      ) {
          self.epoch_deadline_behavior = Some(callback);
@@ -468,6 +556,17 @@ index 1904167..c2d4e05 100644
 +    pub(crate) fn set_epoch_release_fiber_delta(&mut self, delta: u64) {
 +        self.epoch_deadline_behavior = None;
 +        self.epoch_release_fiber_delta = Some(delta);
++    }
++
++    #[cfg(target_has_atomic = "64")]
++    pub(crate) fn request_signal_poll(&mut self) {
++        self.inner.signal_poll_requested = true;
++        *self.inner.vm_store_context.epoch_deadline.get_mut() = 0;
++    }
++
++    #[cfg(target_has_atomic = "64")]
++    pub(crate) fn clear_signal_poll(&mut self) {
++        self.inner.signal_poll_requested = false;
      }
  }
  
@@ -576,6 +675,30 @@ index 5be8d45..f595894 100644
      /// Performs a grow operation on the `table_index` specified using `grow`.
      ///
      /// This will handle updating the VMTableDefinition internally as necessary.
+diff --git a/src/runtime/vm/libcalls.rs b/src/runtime/vm/libcalls.rs
+index b8d9f63..e6f65c8 100644
+--- a/src/runtime/vm/libcalls.rs
++++ b/src/runtime/vm/libcalls.rs
+@@ -734,8 +734,18 @@ fn new_epoch(store: &mut dyn VMStore, _instance: InstanceId) -> Result<NextEpoch
+ 
+         // Set a new deadline and return the new epoch deadline so
+         // the Wasm code doesn't have to reload it.
++        //
++        // Bit 63 of the returned deadline tells the Cranelift slow path to
++        // invoke `__submilli_signal_poll` once `new_epoch` returns to Wasm.
+         store.set_epoch_deadline(delta);
+-        Ok(NextEpoch(store.get_epoch_deadline()))
++        let mut deadline = store.get_epoch_deadline() & !(1_u64 << 63);
++        if store.take_signal_poll_requested() {
++            deadline |= 1_u64 << 63;
++            if deadline == NextEpoch::SENTINEL {
++                deadline -= 1;
++            }
++        }
++        Ok(NextEpoch(deadline))
+     })?
+ }
+ 
 diff --git a/src/runtime/vm/memory.rs b/src/runtime/vm/memory.rs
 index 0419a76..2da481d 100644
 --- a/src/runtime/vm/memory.rs
@@ -595,7 +718,7 @@ index 0419a76..2da481d 100644
      /// The image should only be present for a subset of memories created with
      /// [`Memory::new_static()`].
 diff --git a/src/runtime/vm/traphandlers.rs b/src/runtime/vm/traphandlers.rs
-index 7ea34b1..fda8819 100644
+index 7ea34b1..91a293a 100644
 --- a/src/runtime/vm/traphandlers.rs
 +++ b/src/runtime/vm/traphandlers.rs
 @@ -1119,9 +1119,9 @@ fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
@@ -610,16 +733,35 @@ index 7ea34b1..fda8819 100644
      use crate::store::StoreOpaque;
  
      use super::CallThreadState;
-@@ -1200,7 +1200,7 @@ pub(crate) mod tls {
+@@ -1200,7 +1200,26 @@ pub(crate) mod tls {
      }
  
      pub use raw::initialize as tls_eager_initialize;
 -    #[cfg(all(feature = "component-model-async", feature = "gc"))]
++
++    /// Counts active host-to-Wasm `CallThreadState` frames on the current
++    /// thread/fiber belonging to `vm_store_context`.
++    pub fn count_activations(
++        vm_store_context: core::ptr::NonNull<crate::vm::VMStoreContext>,
++    ) -> usize {
++        let mut count = 0;
++        let mut cur = raw::get();
++        while !cur.is_null() {
++            // SAFETY: `cur` points to a live stack-allocated `CallThreadState`
++            // on the active thread/fiber linked list.
++            let state = unsafe { &*cur };
++            if state.vm_store_context.get() == vm_store_context {
++                count += 1;
++            }
++            cur = state.prev();
++        }
++        count
++    }
 +    #[cfg(all(feature = "async", feature = "gc"))]
      use wasmtime_unwinder::Unwind;
  
      /// Opaque state used to persist the state of the `CallThreadState`
-@@ -1308,7 +1308,7 @@ pub(crate) mod tls {
+@@ -1308,7 +1327,7 @@ pub(crate) mod tls {
              assert!(!range.contains(&p));
          }
  

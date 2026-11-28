@@ -177,39 +177,62 @@ pub(super) fn stash_suspend_mask(caller: &mut Caller<'_, StoreState>, original: 
 }
 
 /// Publish `signal_pending` in `tid`'s kernel block (`docs/abi.md` section 10.2). The flag is
-/// set only while the thread's fork state is running, so no handler runs during an unwind or
-/// a rewind.
-pub(super) fn publish_pending<C: AsContextMut<Data = StoreState>>(mut ctx: C, tid: i32) {
+/// set only while the thread's fork state is running (and no fork unwind is pending), so no
+/// handler runs during an unwind or a rewind. Returns whether a poll should be requested.
+pub(super) fn publish_pending<C: AsContextMut<Data = StoreState>>(mut ctx: C, tid: i32) -> bool {
     let mut ctx = ctx.as_context_mut();
     let s = ctx.data_mut();
-    let Some((pid, kb)) = s.threads.get(&tid).map(|t| (t.pid, t.kb_addr)) else {
-        return;
+    let Some((pid, kb, fork_pending)) = s
+        .threads
+        .get(&tid)
+        .map(|t| (t.pid, t.kb_addr, t.fork_requested.is_some()))
+    else {
+        return false;
     };
     if kb == 0 || !is_v2(s, pid) {
-        return;
+        return false;
     }
     let pending = deliverable(s, pid, tid) != 0;
     let Some(mem) = s.processes.get(&pid).map(|p| p.memory) else {
-        return;
+        return false;
     };
     let Ok(kb) = usize::try_from(kb) else {
-        return;
+        return false;
     };
     let field = |off: u64| usize::try_from(off).ok().and_then(|o| kb.checked_add(o));
     let (Some(state_at), Some(flag_at)) = (
         field(kernel_block::STATE_OFFSET),
         field(kernel_block::SIGNAL_PENDING_OFFSET),
     ) else {
-        return;
+        return false;
     };
     let mut state = [0_u8; 4];
     if mem.read(&ctx, state_at, &mut state).is_err() {
-        return;
+        return false;
     }
-    let running = u32::from_le_bytes(state) == kernel_block::STATE_RUNNING;
-    let flag = u32::from(pending && running);
+    let running = !fork_pending && u32::from_le_bytes(state) == kernel_block::STATE_RUNNING;
+    let want_poll = pending && running;
+    let flag = u32::from(want_poll);
     // The block is guest memory and only a hint; a failed write is the guest's problem.
     let _ = mem.write(&mut ctx, flag_at, &flag.to_le_bytes());
+    want_poll
+}
+
+/// Publish `signal_pending` before stepping `tid`'s fiber and arm an engine-safepoint poll on
+/// `store` when a handled signal is deliverable while `state == STATE_RUNNING` (`M0-20`).
+pub(super) fn prepare_step(
+    engine: &wasmtime::Engine,
+    store: &mut wasmtime::Store<StoreState>,
+    tid: i32,
+) {
+    if publish_pending(&mut *store, tid) {
+        store.set_epoch_deadline(1);
+        engine.increment_epoch();
+        store.request_signal_poll();
+    } else {
+        store.clear_signal_poll();
+        store.set_epoch_deadline(1);
+    }
 }
 
 /// What every syscall does on its way out in a v2 process: turn an interrupted wait into the

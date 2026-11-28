@@ -12,3 +12,6 @@ publish = false
 wasmtime = { path = "../../vendor/wasmtime-49.0.6", default-features = false, features = ["cranelift", "runtime", "std", "async", "gc", "gc-drc", "parallel-compilation", "threads", "wat"] }
 libc = "0.2"
 futures = { version = "0.3", default-features = false, features = ["executor", "std"] }
+
+[patch.crates-io]
+wasmtime-internal-cranelift = { path = "../../vendor/wasmtime-internal-cranelift-49.0.6" }

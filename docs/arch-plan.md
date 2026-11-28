@@ -72,7 +72,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-07 | postlink foundations | M | — | M0-03 | `done` |
 | M0-08 | Rust target | S | — | M0-05 | `done` |
 | M0-09 | Signals v2 in libc | M | — | M0-02 | `done` |
-| M0-10 | Signal polls in postlink | M | Opus 5.5 | M0-07, M0-09, M0-20 | `waiting` |
+| M0-10 | Signal polls in postlink | M | — | M0-07, M0-09, M0-20 | `dropped` |
 | M0-11 | Signals v2 in the kernel | M | — | M0-02 | `done` |
 | M0-12 | Dynamic-call gate in postlink | M | — | M0-07 | `done` |
 | M0-13 | Minimal v2 support in the current kernel | S | Opus 5.5 | M0-02 | `ready` |
@@ -81,9 +81,10 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-16 | Kernel CI and the conformance runner | M | Opus 5.5 | none | `ready` |
 | M0-17 | Conformance content, first set | L | Opus 5.5 | M0-16 | `waiting` |
 | M0-18 | Wasmtime as a fork, and the bounded host stack | M | Fable 5.2 | none | `ready` |
-| M0-19 | Switch to v2 | S | Opus 5.5 | M0-03 to M0-15, M0-20 | `waiting` |
-| M0-20 | Loop polls: engine safepoint spike and decision | M | Fable 5.2 | M0-18 | `waiting` |
+| M0-19 | Switch to v2 | S | Opus 5.5 | M0-03 to M0-09, M0-11 to M0-15, M0-22 | `waiting` |
+| M0-20 | Loop polls: engine safepoint spike and decision | M | — | M0-18 | `done` |
 | M0-21 | DWARF after rewriting | M | Opus 5.5 | none | `ready` |
+| M0-22 | Engine-safepoint import in PIC modules | XS | Opus 5.5 | M0-07, M0-20 | `ready` |
 
 **M1 — One Store per process**
 
@@ -166,7 +167,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M5-06 | CPU time | S | Opus 5.5 | M2-11 | `waiting` |
 | M5-07 | Thread limits | S | Opus 5.5 | M3-05 | `waiting` |
 | M5-08 | Thread conformance | M | Opus 5.5 | M5-02, M5-03 | `waiting` |
-| M5-09 | Poll overhead | S | Opus 5.5 | M0-20 | `waiting` |
+| M5-09 | Poll overhead | S | Opus 5.5 | M0-20 | `ready` |
 
 **M6 — Shared memory**
 
@@ -364,9 +365,8 @@ Repo: T · Depends: M0-02 · Model: Fable 5.2
   - **CI:** a run that rebuilds postlink but takes the released LLVM `0.1` cannot link libc, because that linker writes a v1 target header and postlink now rejects it. The first green run needs the M0-05 LLVM built in the same run or released.
 
 ### M0-10 · Signal polls in postlink `M`
-Repo: T · Depends: M0-07, M0-09, M0-20 · Model: Opus 5.5
-- **Do:** Only if M0-20 chooses compiled-in polls; otherwise this issue is dropped. Insert a poll at every loop header, in the form M0-20 records in abi §10.2 (the flag in a Wasm global, not in memory), in static and position-independent modules. Set the `SIGNAL_POLLS` flag. Add an opt-out switch.
-- **Done when:** a handler interrupts `for(;;){}`; an opted-out binary is byte-identical in its loops.
+Repo: T · Depends: M0-07, M0-09, M0-20
+- **Dropped on 2026-11-28:** M0-20 chose engine safepoints over compiled-in loop polls. Binaries carry no loop-poll instructions, and `SIGNAL_POLLS` was removed from `abi.md` and `crates/abi`.
 
 ### M0-11 · Signals v2 in the kernel `M`
 Repo: K · Depends: M0-02 · Model: Fable 5.2
@@ -443,7 +443,7 @@ Repo: K · Depends: none · Model: Fable 5.2
 - **Done when:** unbounded Wasm → host → Wasm recursion ends in `SIGSEGV` for the process; CI builds from the fork; changing the fork revision invalidates the cache.
 
 ### M0-19 · Switch to v2 `S`
-Repo: K, T, P · Depends: M0-03 to M0-15, M0-20 · Model: Opus 5.5
+Repo: K, T, P · Depends: M0-03 to M0-09, M0-11 to M0-15, M0-22 · Model: Opus 5.5
 - **Do:** Rebuild every package on v2. Republish base images. Update fixtures. The kernel now rejects v1.
 - **Done when:** no v1 artifact is referenced anywhere.
 
@@ -455,15 +455,16 @@ Repo: T · Depends: none · Model: Opus 5.5
 - Not needed for the switch to v2 (M0-19).
 
 ### M0-20 · Loop polls: engine safepoint spike and decision `M`
-Repo: K · Depends: M0-18 · Model: Fable 5.2
+Repo: K · Depends: M0-18
 - **Why:** the loop poll in abi §10.2 was measured on 2026-11-28 by rewriting existing binaries (`spikes/poll-gate-cost`). Figures are extra instructions executed; time overhead was about two thirds of each.
 
   | Form of the poll | busybox, average | busybox, worst | Python, average |
   |---|---|---|---|
-  | as specified: flag in the kernel block, reached through the imported global | +15% | +25% | +1.5% |
-  | flag at a fixed address | +6.6% | +12% | not run |
-  | flag in an imported Wasm global | +6.0% | +12% | +0.6% |
-  | flag in a global the module defines | +3.8% | +8% | +0.7% |
+  | as specified: flag in the kernel block, reached through the imported global | +15.1% | +24.7% | +1.5% |
+  | flag at a fixed address | +6.6% | +12.2% | not run |
+  | flag in an imported Wasm global | +6.0% | +11.7% | +0.6% |
+  | flag in a global the module defines | +3.8% | +8.0% | +0.7% |
+  | **engine safepoint (chosen)** | **−4.5%** | **+0.4%** | **+0.6%** |
 
   The specified form pays for a bounds-checked load on a 64-bit memory. Wasmtime already checks an epoch counter at every loop header and function entry, which is how threads are preempted, and the fork already hooks the slow path of that check.
 - **Do:**
@@ -480,7 +481,18 @@ Repo: K · Depends: M0-18 · Model: Fable 5.2
     - **engine safepoints:** M0-10 is dropped, the `SIGNAL_POLLS` flag and the loop-poll instructions leave `abi.md`, and binaries carry no polls; or
     - **compiled-in polls:** M0-10 proceeds with the flag in a Wasm global, and abi §6 and §10.2 change to that form.
 - **Done when:** the decision is written down; M0-10 is updated or set to `dropped`; if the engine approach is chosen, its tests run in CI.
-- Known limit of both approaches, to be stated in `abi.md` whichever is chosen: a handler that jumps back into the very function it interrupted is caught only where the compiler already expected a jump, because a loop with no calls is not inside any `try_table`.
+- **Outcome (2026-11-28):** **engine safepoints** chosen.
+  - `wasmtime-internal-cranelift` (`epoch_check_full`) emits a cold `poll_block` calling the module's defined or imported `__submilli_signal_poll` via `translate_call` when `libcalls::new_epoch` sets bit 63 on its returned deadline; `epoch_check_cached` is untouched.
+  - The kernel requests a poll before stepping a fiber only when an unmasked handled signal (`handler >= 2`) is deliverable and the thread's fork state is `STATE_RUNNING` with no pending fork, and binds `env.__submilli_signal_poll` directly to `libc.so`'s Wasm `Func` in dynamic links so zero host frames sit under handlers.
+  - Benchmarked in `spikes/poll-gate-cost/results/safepoint.txt` (−4.5% avg / +0.4% worst on busybox, +0.6% avg on Python). All six correctness and nesting-cap properties run as unit tests in `crates/kernel/src/os.rs` (`engine_safepoint_tests`).
+  - `M0-10` dropped; `SIGNAL_POLLS` removed from `docs/abi.md`, `docs/arch.md` and `crates/abi` (leaving bit 1 reserved/zero so existing v2 flags stay at their bit positions); `M0-22` added so `postlink` appends `env.__submilli_signal_poll` to PIC modules that lack it and bumps its `wasmos-abi` pin; `M5-09` moved to `ready`.
+- Known limit stated in `abi.md` §10.2: a handler that jumps back into the very function it interrupted is caught only where the compiler already expected a jump, because a loop with no calls is not inside any `try_table`.
+
+### M0-22 · Engine-safepoint import in PIC modules `XS`
+Repo: T · Depends: M0-07, M0-20 · Model: Opus 5.5
+- **Why:** M0-07 landed before M0-20 chose engine safepoints and dropped M0-10. Shared libraries (`dylink.0` modules other than `libc.so`) that make no direct calls to `__submilli_signal_poll` have no import entry for it unless `postlink` adds one, and `postlink`'s `wasmos-abi` pin still predates removing `FLAG_SIGNAL_POLLS`.
+- **Do:** Bump `postlink`'s `wasmos-abi` revision in `T`, and make `postlink` append `(import "env" "__submilli_signal_poll" (func))` to position-independent modules (`dylink.0`) that neither define nor import `__submilli_signal_poll` (abi §10.2, §13.3).
+- **Done when:** a shared library with a call-free loop and no reference to `__submilli_signal_poll` gains the import after `postlink` and can be interrupted at an engine safepoint; test in `T`'s CI.
 
 ---
 
@@ -803,8 +815,8 @@ Repo: K, P · Depends: M5-02, M5-03 · Model: Opus 5.5
 - **Done when:** they run in CI.
 
 ### M5-09 · Poll overhead `S`
-Repo: K, T · Depends: M0-20 · Model: Opus 5.5
-- **Do:** Re-measure the form M0-20 chose on Linux x86-64 and arm64, on real workloads, once packages are built with it. The first measurement was on macOS arm64 only, on rewritten binaries.
+Repo: K, P · Depends: M0-20 · Model: Opus 5.5
+- **Do:** Re-measure engine-safepoint signal polls (chosen in M0-20) on Linux x86-64 and arm64, on real workloads, once v2 packages are built. The first measurement was on macOS arm64 only, on rewritten binaries.
 - **Done when:** the numbers are recorded in `abi.md`.
 
 ---
@@ -986,7 +998,7 @@ Repo: K · Depends: M8-01 · Model: Opus 5.5
 
 | # | Risk | Affects | Mitigation |
 |---|---|---|---|
-| 1 | Loop polls cost too much on some workloads | M0-10 | opt-out flag; benchmark in M5-09; fall back to compiler-inserted polls |
+| 1 | Engine-safepoint cold blocks regress Cranelift register allocation on Linux x86-64 or arm64 | M5-09 | benchmarked on macOS arm64 in M0-20 (−4.5% / +0.6%); re-verify on Linux in M5-09 |
 | 2 | The dynamic-call gate slows indirect-call-heavy code | M0-12 | measured in M0-12; gates are small enough to inline later |
 | 3 | Enforced protection behaves differently on Linux | M3-03 | the conformance test in M3-03 runs on both hosts; flat mode remains as a fallback |
 | 4 | The Wasmtime fork makes upgrades slow | all | keep the fork to the table in arch §15; one test per change; upgrade on a schedule |

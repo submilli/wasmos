@@ -152,6 +152,16 @@ impl DynamicProcessState {
             .position(|m| m.exported_funcs.contains_key("__submilli_thread_start"))
     }
 
+    /// Returns `__submilli_signal_poll` from `libc.so` (or whichever loaded DSO exports it).
+    #[must_use]
+    pub fn find_signal_poll_func(&self) -> Option<Func> {
+        self.modules.iter().find_map(|m| {
+            m.exported_funcs
+                .get(wasmos_abi::EXPORT_SIGNAL_POLL)
+                .map(|&(f, _)| f)
+        })
+    }
+
     /// Resolves an exported function across `search_order` respecting ELF strong-over-weak rules.
     #[must_use]
     pub fn resolve_func_in_order(

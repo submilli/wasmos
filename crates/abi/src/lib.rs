@@ -415,14 +415,12 @@ pub struct TargetHeader {
 
 impl TargetHeader {
     pub const FLAG_FORK_INSTRUMENTED: u32 = 1 << 0;
-    pub const FLAG_SIGNAL_POLLS: u32 = 1 << 1;
+    // Bit 1 is reserved (zero); `SIGNAL_POLLS` was removed in M0-20.
     pub const FLAG_DYNCALL_MAY_FORK: u32 = 1 << 2;
     pub const FLAG_FORK_FROM_TABLE: u32 = 1 << 3;
 
-    pub const KNOWN_FLAGS: u32 = Self::FLAG_FORK_INSTRUMENTED
-        | Self::FLAG_SIGNAL_POLLS
-        | Self::FLAG_DYNCALL_MAY_FORK
-        | Self::FLAG_FORK_FROM_TABLE;
+    pub const KNOWN_FLAGS: u32 =
+        Self::FLAG_FORK_INSTRUMENTED | Self::FLAG_DYNCALL_MAY_FORK | Self::FLAG_FORK_FROM_TABLE;
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Errno> {
         let [m0, m1, m2, m3, maj0, maj1, min0, min1, profile, r0, r1, r2, f0, f1, f2, f3] = *bytes
@@ -599,7 +597,6 @@ mod tests {
             minor: TARGET_ABI_MINOR,
             profile: 0,
             flags: TargetHeader::FLAG_FORK_INSTRUMENTED
-                | TargetHeader::FLAG_SIGNAL_POLLS
                 | TargetHeader::FLAG_DYNCALL_MAY_FORK
                 | TargetHeader::FLAG_FORK_FROM_TABLE,
         };
@@ -613,15 +610,17 @@ mod tests {
         }
         assert_eq!(TargetHeader::decode(&bad_reserved), Err(Errno::Enoexec));
 
-        // Unknown flag bit rejected.
-        let bad_flag_hdr = TargetHeader {
-            flags: 1 << 4,
-            ..header
-        };
-        assert_eq!(
-            TargetHeader::decode(&bad_flag_hdr.encode()),
-            Err(Errno::Enoexec)
-        );
+        // Unknown or retired flag bits (including retired bit 1) rejected.
+        for bad_bit in [1_u32 << 1, 1_u32 << 4] {
+            let bad_flag_hdr = TargetHeader {
+                flags: bad_bit,
+                ..header
+            };
+            assert_eq!(
+                TargetHeader::decode(&bad_flag_hdr.encode()),
+                Err(Errno::Enoexec)
+            );
+        }
 
         // Major version 1 rejected by v2 decoder.
         let v1_hdr = TargetHeader {

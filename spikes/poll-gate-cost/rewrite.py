@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Experiment only: add ABI-v2-style loop polls and indirect-call gates to a module's text form.
 
-usage: rewrite.py IN.wat OUT.wat [--poll import|tls|const:ADDR|addimport] [--gate]
+usage: rewrite.py IN.wat OUT.wat [--poll import|tls|const:ADDR|addimport|gimp|gdef] [--safepoint export|import] [--gate]
 
   --poll import     read the kernel block through the module's existing submilli.__kernel_block import
   --poll addimport  add that import (the module must have no imported globals) and use it
@@ -16,6 +16,7 @@ DYN_BASE = 0x0100_0000
 
 src, dst = sys.argv[1], sys.argv[2]
 poll = None
+safepoint = None
 gate = False
 rpath = None
 args = sys.argv[3:]
@@ -23,6 +24,8 @@ while args:
     a = args.pop(0)
     if a == "--poll":
         poll = args.pop(0)
+    elif a == "--safepoint":
+        safepoint = args.pop(0)
     elif a == "--gate":
         gate = True
     elif a == "--rpath":
@@ -201,6 +204,45 @@ if gate:
 
 # ---- emit new functions and types
 empty_t = type_index([], [])
+new_exports = []
+if safepoint == "export":
+    sp_stub = add_func(["(type {T})", "nop"])
+    new_exports.append(f'  (export "__submilli_signal_poll" (func {sp_stub}))')
+elif safepoint == "import":
+    imp_lines = [i for i, l in enumerate(lines) if l.startswith("  (import ")]
+    k = sum(1 for i in imp_lines if "(func (;" in lines[i])
+    bump_fn = lambda n: n + 1 if n >= k else n
+    call_re = re.compile(r"\b(return_call|call|ref\.func) (\d+)\b")
+    exp_fn_re = re.compile(r"\(func (\d+)\)")
+    start_re = re.compile(r"^(\s*\(start )(\d+)(\)\s*)$")
+    func_def_re = re.compile(r"^(\s*\(func \(;)(\d+)(;\))")
+    elem_re = re.compile(r"^(\s*\(elem .*?\bfunc)((?: \d+)+)(\).*)$")
+    for i, l in enumerate(lines):
+        if l.startswith("  (data "):
+            continue
+        m_st = start_re.match(l)
+        if m_st:
+            lines[i] = f"{m_st.group(1)}{bump_fn(int(m_st.group(2)))}{m_st.group(3)}"
+            continue
+        m_el = elem_re.match(l)
+        if m_el:
+            nums = " ".join(str(bump_fn(int(x))) for x in m_el.group(2).split())
+            lines[i] = f"{m_el.group(1)} {nums}{m_el.group(3)}"
+            continue
+        l2 = func_def_re.sub(lambda m: f"{m.group(1)}{bump_fn(int(m.group(2)))}{m.group(3)}", l)
+        l2 = call_re.sub(lambda m: f"{m.group(1)} {bump_fn(int(m.group(2)))}", l2)
+        if l2.startswith("  (export "):
+            l2 = exp_fn_re.sub(lambda m: f"(func {bump_fn(int(m.group(1)))})", l2)
+        lines[i] = l2
+    new_funcs = [(bump_fn(idx), body) for idx, body in new_funcs]
+    new_imp_at = max((i for i in imp_lines if "(func (;" in lines[i]), default=imp_lines[0] - 1) + 1
+    lines.insert(new_imp_at, f'  (import "env" "__submilli_signal_poll" (func (;{k};) (type {empty_t})))')
+    insert_funcs_at += 1
+    if last_type_line >= new_imp_at:
+        last_type_line += 1
+elif safepoint is not None:
+    sys.exit(f"unknown safepoint mode {safepoint}")
+
 func_text = []
 for idx, body in new_funcs:
     head = body[0].replace("{T}", str(empty_t))
@@ -208,6 +250,9 @@ for idx, body in new_funcs:
     func_text.extend("    " + b for b in body[1:])
     func_text[-1] += ")"
 lines[insert_funcs_at:insert_funcs_at] = func_text
+if new_exports:
+    last_exp = max(i for i, l in enumerate(lines) if l.startswith("  (export "))
+    lines[last_exp + 1 : last_exp + 1] = new_exports
 if new_types:
     lines[last_type_line + 1 : last_type_line + 1] = new_types
 

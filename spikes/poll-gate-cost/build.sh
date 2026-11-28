@@ -26,8 +26,9 @@ variant() {
   rm "$W/out/$name/$m.wat"
 }
 
-# busybox (static): round trip, polls in five addressing forms, gates, both
+# busybox (static): round trip, engine safepoint export, polls in five addressing forms, gates, both
 variant busybox base
+variant busybox safepoint  --safepoint export
 variant busybox poll-tls   --poll tls
 variant busybox poll-const --poll const:160000
 variant busybox poll-imp   --poll addimport
@@ -44,6 +45,9 @@ pyvariant() {
   variant libc $name "$@"
 }
 pyvariant py-base
+variant python py-safepoint --rpath /x/py-safepoint --safepoint import
+variant libpython py-safepoint --rpath /x/py-safepoint --safepoint import
+variant libc py-safepoint --safepoint export
 pyvariant py-poll --poll import
 pyvariant py-gimp --poll gimp
 pyvariant py-gdef --poll gdef

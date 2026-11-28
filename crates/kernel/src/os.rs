@@ -31,8 +31,9 @@ use wasmos_abi::linux::{
 };
 use wasmos_abi::syscalls::{WasmScalar, LINUX_MODULE, SYSCALL_SPECS};
 use wasmos_abi::{
-    kernel_block, Errno, GuestAddr, TargetHeader, DEFAULT_FORK_FRAME_BUF_BYTES, PAGE_SIZE,
-    SUBMILLI_DYNCALL_PREFIX, SUBMILLI_MODULE, TARGET_MAGIC, TARGET_SECTION_NAME,
+    kernel_block, Errno, GuestAddr, TargetHeader, DEFAULT_FORK_FRAME_BUF_BYTES,
+    EXPORT_SIGNAL_POLL, PAGE_SIZE, SUBMILLI_DYNCALL_PREFIX, SUBMILLI_MODULE, TARGET_MAGIC,
+    TARGET_SECTION_NAME,
 };
 use wasmtime::{
     AsContextMut, Cache, CacheConfig, Caller, Config, Engine, Extern, ExternType, FiberStep, Func,
@@ -1715,8 +1716,9 @@ impl WasmOs {
                 };
 
                 activate_thread_before_step(&mut store, pid, tid).await?;
-                store.set_epoch_deadline(1);
+                signals_v2::prepare_step(&self.engine, &mut store, tid);
                 let step_res = store.step_task_fiber(fiber_id).await;
+                store.clear_signal_poll();
                 store.set_epoch_deadline(1_000_000);
                 save_thread_after_step(&mut store, pid, tid);
 
@@ -1738,7 +1740,11 @@ impl WasmOs {
                             t.thread_exit_code.take(),
                             t.dlopen_requested.take(),
                             t.clone_thread_requested.take(),
-                            t.fork_requested.take(),
+                            if matches!(step_res, Ok(FiberStep::Completed)) {
+                                t.fork_requested.take()
+                            } else {
+                                None
+                            },
                         )
                     } else {
                         (None, None, None, None)
@@ -3162,7 +3168,6 @@ async fn activate_thread_before_step(
     pid: i32,
     tid: i32,
 ) -> Result<(), KernelError> {
-    signals_v2::publish_pending(&mut *store, tid);
     let missing_tls = {
         let s = store.data();
         let Some(p) = s.processes.get(&pid) else {
@@ -3643,10 +3648,11 @@ async fn instantiate_and_link_dso_batch(
                         }
                     }
                     // Bind directly when non-interposable target is already instantiated!
-                    let can_bind_direct = (!main_is_in_batch || is_main_module)
-                        && (!batch_exported_names.contains(sym_name) || is_main_module);
+                    let can_bind_direct = sym_name == EXPORT_SIGNAL_POLL
+                        || ((!main_is_in_batch || is_main_module)
+                            && (!batch_exported_names.contains(sym_name) || is_main_module));
                     if can_bind_direct {
-                        let search = if is_main_module {
+                        let search = if is_main_module || sym_name == EXPORT_SIGNAL_POLL {
                             let all_prev: Vec<usize> = (0..dyn_state.modules.len()).collect();
                             dyn_state.resolve_func_in_order(sym_name, &all_prev)
                         } else {
@@ -4311,7 +4317,9 @@ async fn clone_dynamic_state_for_fork(
                     }
                     // Bind directly if already instantiated in `child_modules` and `main` is instantiated!
                     let mut direct_hit: Option<Func> = None;
-                    let main_ready = spec.handle == 1 || child_modules.iter().any(|m| m.handle == 1);
+                    let main_ready = sym_name == EXPORT_SIGNAL_POLL
+                        || spec.handle == 1
+                        || child_modules.iter().any(|m| m.handle == 1);
                     if main_ready {
                         for &g_idx in &global_order {
                             if let Some(cm) = child_modules.get(g_idx) {
@@ -4326,7 +4334,9 @@ async fn clone_dynamic_state_for_fork(
                                 }
                             }
                         }
-                        if direct_hit.is_none() && spec.handle == 1 {
+                        if direct_hit.is_none()
+                            && (spec.handle == 1 || sym_name == EXPORT_SIGNAL_POLL)
+                        {
                             for cm in &child_modules {
                                 if let Some((f, is_weak)) = cm.exported_funcs.get(sym_name) {
                                     if !*is_weak && func_types_equal(&f.ty(&*store), &fty) {
@@ -6076,6 +6086,8 @@ fn dispatch_by_nr(
         )),
         // rt_sigpending(set_ptr, sigsetsize)
         136 => Ok(sys_rt_sigpending(caller, arg_u64(args, 0), arg_u64(args, 1))),
+        // rt_sigreturn(frame)
+        139 => Ok(Ok(0)),
         // setregid..setresgid / getresuid / getresgid / setfsuid / setfsgid / getgroups / setgroups
         143..=147 | 149 | 151 | 152 | 158 | 159 => Ok(Ok(0)),
         148 | 150 => Ok(sys_getresugid(
@@ -11937,5 +11949,1215 @@ mod tests {
             assert_eq!(ring.free_space(), 16);
         }
         assert_eq!(budget.used(), 0);
+    }
+
+    mod engine_safepoint_tests {
+        use super::*;
+        use super::super::{kernel_block, EXPORT_SIGNAL_POLL};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use wasmtime::{
+            Caller, Config, Engine, FiberStep, Func, FuncType, Global, Linker, Memory,
+            MemoryTypeBuilder, Module, Store, Tag, TagType, ValType,
+        };
+
+        type TestResult = wasmtime::Result<()>;
+        type DefinedFunc = (u32, Vec<(u32, u8)>, Vec<u8>);
+
+        #[derive(Default)]
+        struct WasmMod {
+            target_flags: Option<u32>,
+            types: Vec<(Vec<u8>, Vec<u8>)>,
+            import_mem64_min: Option<u64>,
+            import_kb_global: bool,
+            import_funcs: Vec<(&'static str, &'static str, u32)>,
+            import_tags: Vec<(&'static str, &'static str, u32)>,
+            defined_funcs: Vec<DefinedFunc>,
+            table64_min: Option<u64>,
+            tags: Vec<u32>,
+            globals: Vec<(u8, bool, i64)>,
+            exports: Vec<(&'static str, u8, u32)>,
+            elem_at_2: Vec<u32>,
+            data_segs: Vec<(i64, Vec<u8>)>,
+        }
+
+        impl WasmMod {
+            fn add_type(&mut self, params: &[u8], results: &[u8]) -> u32 {
+                let idx = u32::try_from(self.types.len()).unwrap_or(0);
+                self.types.push((params.to_vec(), results.to_vec()));
+                idx
+            }
+
+            fn encode(&self) -> Vec<u8> {
+                let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+
+                if let Some(flags) = self.target_flags {
+                    let hdr = TargetHeader {
+                        major: wasmos_abi::TARGET_ABI_MAJOR,
+                        minor: wasmos_abi::TARGET_ABI_MINOR,
+                        profile: wasmos_abi::TARGET_PROFILE_WASM64_MUSL,
+                        flags,
+                    };
+                    let mut custom = Vec::new();
+                    push_str(&mut custom, wasmos_abi::TARGET_SECTION_NAME);
+                    custom.extend_from_slice(&hdr.encode());
+                    push_section(&mut wasm, 0, &custom);
+                }
+
+                if !self.types.is_empty() {
+                    let mut sec = Vec::new();
+                    push_uleb(&mut sec, u64::try_from(self.types.len()).unwrap_or(0));
+                    for (params, results) in &self.types {
+                        sec.push(0x60);
+                        push_uleb(&mut sec, u64::try_from(params.len()).unwrap_or(0));
+                        sec.extend_from_slice(params);
+                        push_uleb(&mut sec, u64::try_from(results.len()).unwrap_or(0));
+                        sec.extend_from_slice(results);
+                    }
+                    push_section(&mut wasm, 1, &sec);
+                }
+
+                let imp_count = usize::from(self.import_mem64_min.is_some())
+                    .saturating_add(usize::from(self.import_kb_global))
+                    .saturating_add(self.import_funcs.len())
+                    .saturating_add(self.import_tags.len());
+                if imp_count > 0 {
+                    let mut sec = Vec::new();
+                    push_uleb(&mut sec, u64::try_from(imp_count).unwrap_or(0));
+                    if let Some(min_pages) = self.import_mem64_min {
+                        push_str(&mut sec, "submilli");
+                        push_str(&mut sec, "memory");
+                        sec.push(0x02);
+                        sec.push(0x04);
+                        push_uleb(&mut sec, min_pages);
+                    }
+                    if self.import_kb_global {
+                        push_str(&mut sec, "submilli");
+                        push_str(&mut sec, "__kernel_block");
+                        sec.push(0x03);
+                        sec.push(0x7e);
+                        sec.push(0x01);
+                    }
+                    for &(m, name, ty_idx) in &self.import_funcs {
+                        push_str(&mut sec, m);
+                        push_str(&mut sec, name);
+                        sec.push(0x00);
+                        push_uleb(&mut sec, u64::from(ty_idx));
+                    }
+                    for &(m, name, ty_idx) in &self.import_tags {
+                        push_str(&mut sec, m);
+                        push_str(&mut sec, name);
+                        sec.push(0x04);
+                        sec.push(0x00);
+                        push_uleb(&mut sec, u64::from(ty_idx));
+                    }
+                    push_section(&mut wasm, 2, &sec);
+                }
+
+                if !self.defined_funcs.is_empty() {
+                    let mut sec = Vec::new();
+                    push_uleb(&mut sec, u64::try_from(self.defined_funcs.len()).unwrap_or(0));
+                    for (ty_idx, _, _) in &self.defined_funcs {
+                        push_uleb(&mut sec, u64::from(*ty_idx));
+                    }
+                    push_section(&mut wasm, 3, &sec);
+                }
+
+                if let Some(min_elems) = self.table64_min {
+                    let mut sec = Vec::new();
+                    push_uleb(&mut sec, 1);
+                    sec.push(0x70);
+                    sec.push(0x04);
+                    push_uleb(&mut sec, min_elems);
+                    push_section(&mut wasm, 4, &sec);
+                }
+
+                if !self.tags.is_empty() {
+                    let mut sec = Vec::new();
+                    push_uleb(&mut sec, u64::try_from(self.tags.len()).unwrap_or(0));
+                    for &ty_idx in &self.tags {
+                        sec.push(0x00);
+                        push_uleb(&mut sec, u64::from(ty_idx));
+                    }
+                    push_section(&mut wasm, 13, &sec);
+                }
+
+                if !self.globals.is_empty() {
+                    let mut sec = Vec::new();
+                    push_uleb(&mut sec, u64::try_from(self.globals.len()).unwrap_or(0));
+                    for &(vty, mutable, init) in &self.globals {
+                        sec.push(vty);
+                        sec.push(u8::from(mutable));
+                        sec.push(if vty == 0x7e { 0x42 } else { 0x41 });
+                        push_sleb(&mut sec, init);
+                        sec.push(0x0b);
+                    }
+                    push_section(&mut wasm, 6, &sec);
+                }
+
+                if !self.exports.is_empty() {
+                    let mut sec = Vec::new();
+                    push_uleb(&mut sec, u64::try_from(self.exports.len()).unwrap_or(0));
+                    for &(name, kind, idx) in &self.exports {
+                        push_str(&mut sec, name);
+                        sec.push(kind);
+                        push_uleb(&mut sec, u64::from(idx));
+                    }
+                    push_section(&mut wasm, 7, &sec);
+                }
+
+                if !self.elem_at_2.is_empty() {
+                    let mut sec = Vec::new();
+                    push_uleb(&mut sec, 1);
+                    sec.push(0x02); // active segment with explicit table index
+                    push_uleb(&mut sec, 0); // table 0
+                    sec.push(0x42); // i64.const 2
+                    push_sleb(&mut sec, 2);
+                    sec.push(0x0b);
+                    sec.push(0x00); // func indices
+                    push_uleb(&mut sec, u64::try_from(self.elem_at_2.len()).unwrap_or(0));
+                    for &fidx in &self.elem_at_2 {
+                        push_uleb(&mut sec, u64::from(fidx));
+                    }
+                    push_section(&mut wasm, 9, &sec);
+                }
+
+                if !self.defined_funcs.is_empty() {
+                    let mut sec = Vec::new();
+                    push_uleb(&mut sec, u64::try_from(self.defined_funcs.len()).unwrap_or(0));
+                    for (_, locals, ops) in &self.defined_funcs {
+                        let mut body = Vec::new();
+                        push_uleb(&mut body, u64::try_from(locals.len()).unwrap_or(0));
+                        for &(count, vty) in locals {
+                            push_uleb(&mut body, u64::from(count));
+                            body.push(vty);
+                        }
+                        body.extend_from_slice(ops);
+                        body.push(0x0b);
+                        push_uleb(&mut sec, u64::try_from(body.len()).unwrap_or(0));
+                        sec.extend_from_slice(&body);
+                    }
+                    push_section(&mut wasm, 10, &sec);
+                }
+
+                if !self.data_segs.is_empty() {
+                    let mut sec = Vec::new();
+                    push_uleb(&mut sec, u64::try_from(self.data_segs.len()).unwrap_or(0));
+                    for (addr, payload) in &self.data_segs {
+                        sec.push(0x00);
+                        sec.push(0x42);
+                        push_sleb(&mut sec, *addr);
+                        sec.push(0x0b);
+                        push_uleb(&mut sec, u64::try_from(payload.len()).unwrap_or(0));
+                        sec.extend_from_slice(payload);
+                    }
+                    push_section(&mut wasm, 11, &sec);
+                }
+
+                wasm
+            }
+        }
+
+        fn op_i32(b: &mut Vec<u8>, v: i32) {
+            b.push(0x41);
+            push_sleb(b, i64::from(v));
+        }
+
+        fn op_i64(b: &mut Vec<u8>, v: i64) {
+            b.push(0x42);
+            push_sleb(b, v);
+        }
+
+        fn op_mem(b: &mut Vec<u8>, opcode: u8, align: u8, off: u64) {
+            b.push(opcode);
+            b.push(align);
+            push_uleb(b, off);
+        }
+
+        fn op_call(b: &mut Vec<u8>, func_idx: u32) {
+            b.push(0x10);
+            push_uleb(b, u64::from(func_idx));
+        }
+
+        fn safepoint_engine() -> wasmtime::Result<Engine> {
+            let mut cfg = Config::new();
+            cfg.epoch_interruption(true);
+            cfg.wasm_memory64(true);
+            cfg.wasm_exceptions(true);
+            cfg.wasm_tail_call(true);
+            Engine::new(&cfg)
+        }
+
+        fn step_fiber_until_global_eq(
+            engine: &Engine,
+            store: &mut Store<()>,
+            fid: u64,
+            flag_global: &Global,
+            expected: i32,
+        ) -> TestResult {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let eng_bg = engine.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                    eng_bg.increment_epoch();
+                }
+            });
+            let res = (|| -> TestResult {
+                loop {
+                    let step = run_async(store.step_task_fiber(fid))?;
+                    assert_eq!(step, FiberStep::Suspended);
+                    if flag_global.get(&mut *store).i32() == Some(expected) {
+                        return Ok(());
+                    }
+                }
+            })();
+            stop.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+            res
+        }
+
+        /// Emit standard ABI v2 `__submilli_signal_poll` loop calling `SYS_sigdeliver` (`deliver_idx`),
+        /// dispatching `(param i32)` handler (`handler_ty`) on table 0, and calling `SYS_rt_sigreturn`
+        /// (`sigreturn_idx`), updating `sig_depth` via `submilli.__kernel_block` (`kb_global`) and
+        /// `__stack_pointer` (`sp_global`).
+        fn build_v2_signal_poll_ops(
+            deliver_idx: u32,
+            sigreturn_idx: u32,
+            handler_ty: u32,
+            sp_global: u32,
+            kb_global: u32,
+        ) -> (Vec<(u32, u8)>, Vec<u8>) {
+            let mut b = Vec::new();
+            b.extend_from_slice(&[0x03, 0x40]); // loop
+            b.push(0x23);
+            push_uleb(&mut b, u64::from(sp_global));
+            op_call(&mut b, deliver_idx);
+            b.extend_from_slice(&[0x22, 0x00]); // local.tee 0 (frame)
+            b.push(0x50); // i64.eqz
+            b.extend_from_slice(&[0x04, 0x40, 0x0f, 0x0b]); // if { return }
+            // saved_sp = sp; sp = frame
+            b.push(0x23);
+            push_uleb(&mut b, u64::from(sp_global));
+            b.extend_from_slice(&[0x21, 0x01, 0x20, 0x00, 0x24]);
+            push_uleb(&mut b, u64::from(sp_global));
+            // kb.sig_depth += 1
+            b.push(0x23);
+            push_uleb(&mut b, u64::from(kb_global));
+            b.push(0x23);
+            push_uleb(&mut b, u64::from(kb_global));
+            op_mem(&mut b, 0x28, 2, kernel_block::SIG_DEPTH_OFFSET);
+            op_i32(&mut b, 1);
+            b.push(0x6a);
+            op_mem(&mut b, 0x36, 2, kernel_block::SIG_DEPTH_OFFSET);
+            // call_indirect(i32.load(frame + 12), i64.load(frame + 0))
+            b.extend_from_slice(&[0x20, 0x00]);
+            op_mem(&mut b, 0x28, 2, 12);
+            b.extend_from_slice(&[0x20, 0x00]);
+            op_mem(&mut b, 0x29, 3, 0);
+            b.push(0x11);
+            push_uleb(&mut b, u64::from(handler_ty));
+            push_uleb(&mut b, 0);
+            // kb.sig_depth -= 1
+            b.push(0x23);
+            push_uleb(&mut b, u64::from(kb_global));
+            b.push(0x23);
+            push_uleb(&mut b, u64::from(kb_global));
+            op_mem(&mut b, 0x28, 2, kernel_block::SIG_DEPTH_OFFSET);
+            op_i32(&mut b, 1);
+            b.push(0x6b);
+            op_mem(&mut b, 0x36, 2, kernel_block::SIG_DEPTH_OFFSET);
+            // sp = saved_sp
+            b.extend_from_slice(&[0x20, 0x01, 0x24]);
+            push_uleb(&mut b, u64::from(sp_global));
+            // SYS_rt_sigreturn(frame); drop; br 0; end loop
+            b.extend_from_slice(&[0x20, 0x00]);
+            op_call(&mut b, sigreturn_idx);
+            b.extend_from_slice(&[0x1a, 0x0c, 0x00, 0x0b]);
+            (vec![(2, 0x7e)], b)
+        }
+
+        // M0-20 Test 1: Fast-path loop execution has no spurious polls across normal epoch ticks,
+        // and runs the poll only when requested on the Store.
+        #[test]
+        fn safepoint_fast_path_loop_matches_unpolled_module_without_spurious_polls() -> TestResult {
+            let engine = safepoint_engine()?;
+
+            let build_sum_mod = |with_poll: bool| -> Vec<u8> {
+                let mut m = WasmMod::default();
+                let ty_sum = m.add_type(&[0x7e], &[]); // (i64) -> () (writes result to global 0)
+                let ty_poll = m.add_type(&[], &[]); // () -> ()
+                m.globals.push((0x7e, true, 0)); // global 0: result_sum
+
+                // locals: param 0 = n (i64), local 1 = i (i64), local 2 = acc (i64)
+                let mut sum_ops = Vec::new();
+                sum_ops.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]); // block { loop {
+                sum_ops.extend_from_slice(&[0x20, 0x01, 0x20, 0x00, 0x51]); // i == n
+                sum_ops.extend_from_slice(&[0x0d, 0x01]); // br_if 1
+                sum_ops.extend_from_slice(&[0x20, 0x01]);
+                op_i64(&mut sum_ops, 1);
+                sum_ops.extend_from_slice(&[0x7c, 0x22, 0x01]); // i = i + 1
+                sum_ops.extend_from_slice(&[0x20, 0x02, 0x7c, 0x21, 0x02]); // acc += i
+                sum_ops.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b]); // br 0; end; end
+                sum_ops.extend_from_slice(&[0x20, 0x02, 0x24, 0x00]); // global 0 = acc
+                m.defined_funcs.push((ty_sum, vec![(2, 0x7e)], sum_ops));
+                m.exports.push(("sum", 0x00, 0));
+                m.exports.push(("result_sum", 0x03, 0));
+
+                if with_poll {
+                    m.globals.push((0x7f, true, 0)); // global 1: poll_calls
+                    let mut poll_ops = Vec::new();
+                    poll_ops.extend_from_slice(&[0x23, 0x01]);
+                    op_i32(&mut poll_ops, 1);
+                    poll_ops.extend_from_slice(&[0x6a, 0x24, 0x01]); // poll_calls += 1
+                    m.defined_funcs.push((ty_poll, Vec::new(), poll_ops));
+                    m.exports.push((EXPORT_SIGNAL_POLL, 0x00, 1));
+                    m.exports.push(("poll_calls", 0x03, 1));
+                }
+                m.encode()
+            };
+
+            let mod_unpolled = Module::new(&engine, build_sum_mod(false))?;
+            let mod_polled = Module::new(&engine, build_sum_mod(true))?;
+            assert!(!mod_unpolled.serialize()?.is_empty());
+            assert!(!mod_polled.serialize()?.is_empty());
+
+            let mut store_u = Store::new(&engine, ());
+            store_u.epoch_deadline_release_task_fiber(1);
+            store_u.set_epoch_deadline(1);
+            let inst_u = run_async(Linker::new(&engine).instantiate_async(&mut store_u, &mod_unpolled))?;
+            let sum_u = inst_u.get_typed_func::<i64, ()>(&mut store_u, "sum")?;
+            let res_u_g = inst_u
+                .get_global(&mut store_u, "result_sum")
+                .ok_or_else(|| wasmtime::Error::msg("missing result_sum"))?;
+            let fid_u = store_u.spawn_task_fiber(sum_u, 5_000_000_i64)?;
+            loop {
+                match run_async(store_u.step_task_fiber(fid_u))? {
+                    FiberStep::Completed => break,
+                    FiberStep::Suspended => {}
+                }
+            }
+
+            let mut store_p = Store::new(&engine, ());
+            store_p.epoch_deadline_release_task_fiber(1);
+            store_p.set_epoch_deadline(1);
+            let inst_p = run_async(Linker::new(&engine).instantiate_async(&mut store_p, &mod_polled))?;
+            let sum_p = inst_p.get_typed_func::<i64, ()>(&mut store_p, "sum")?;
+            let res_p_g = inst_p
+                .get_global(&mut store_p, "result_sum")
+                .ok_or_else(|| wasmtime::Error::msg("missing result_sum"))?;
+            let poll_calls_g = inst_p
+                .get_global(&mut store_p, "poll_calls")
+                .ok_or_else(|| wasmtime::Error::msg("missing poll_calls"))?;
+
+            // Run across forced epoch ticks WITHOUT requesting a signal poll: zero polls may fire.
+            engine.increment_epoch();
+            let fid_p = store_p.spawn_task_fiber(sum_p.clone(), 5_000_000_i64)?;
+            let mut ticks = 0_u32;
+            loop {
+                match run_async(store_p.step_task_fiber(fid_p))? {
+                    FiberStep::Completed => break,
+                    FiberStep::Suspended => {
+                        ticks = ticks.saturating_add(1);
+                    }
+                }
+            }
+            assert!(ticks >= 1, "expected at least one epoch yield");
+            assert_eq!(res_u_g.get(&mut store_u).i64(), Some(12_500_002_500_000));
+            assert_eq!(res_p_g.get(&mut store_p).i64(), Some(12_500_002_500_000));
+            assert_eq!(poll_calls_g.get(&mut store_p).i32(), Some(0));
+
+            // Now request a signal poll and step across one epoch tick: exactly 1 poll fires.
+            store_p.set_epoch_deadline(1);
+            engine.increment_epoch();
+            store_p.request_signal_poll();
+            let fid_p2 = store_p.spawn_task_fiber(sum_p, 1000_i64)?;
+            assert_eq!(run_async(store_p.step_task_fiber(fid_p2))?, FiberStep::Completed);
+            assert_eq!(res_p_g.get(&mut store_p).i64(), Some(500_500));
+            assert_eq!(poll_calls_g.get(&mut store_p).i32(), Some(1));
+            Ok(())
+        }
+
+        // M0-20 Test 2: A handler interrupts literal `for(;;){}` (`(loop (br 0))`) both when
+        // `__submilli_signal_poll` is defined/exported (end-to-end under WasmOs) and when it is
+        // imported (`env.__submilli_signal_poll` across linked modules).
+        #[test]
+        fn engine_safepoint_interrupts_call_free_infinite_loop_static_and_imported() -> TestResult {
+            let mut m = WasmMod {
+                target_flags: Some(0),
+                import_mem64_min: Some(4),
+                import_kb_global: true,
+                table64_min: Some(4),
+                ..WasmMod::default()
+            };
+            let ty_sigact = m.add_type(&[0x7f, 0x7e, 0x7e, 0x7e], &[0x7e]);
+            let ty_tclone = m.add_type(&[0x7e, 0x7e, 0x7e, 0x7e, 0x7e], &[0x7e]);
+            let ty_getpid = m.add_type(&[], &[0x7e]);
+            let ty_kill = m.add_type(&[0x7f, 0x7f], &[0x7e]);
+            let ty_sleep = m.add_type(&[0x7e, 0x7e], &[0x7e]);
+            let ty_i64_i64 = m.add_type(&[0x7e], &[0x7e]);
+            let ty_write = m.add_type(&[0x7f, 0x7e, 0x7e], &[0x7e]);
+            let ty_exit = m.add_type(&[0x7f], &[0x7e]);
+            let ty_void = m.add_type(&[], &[]);
+            let ty_i64_void = m.add_type(&[0x7e], &[]);
+            let ty_handler = m.add_type(&[0x7f], &[]);
+
+            m.import_funcs = vec![
+                ("linux", "SYS_rt_sigaction", ty_sigact), // 0
+                ("linux", "SYS_thread_clone", ty_tclone), // 1
+                ("linux", "SYS_getpid", ty_getpid),       // 2
+                ("linux", "SYS_kill", ty_kill),           // 3
+                ("linux", "SYS_nanosleep", ty_sleep),     // 4
+                ("linux", "SYS_sigdeliver", ty_i64_i64),  // 5
+                ("linux", "SYS_rt_sigreturn", ty_i64_i64),// 6
+                ("linux", "SYS_write", ty_write),         // 7
+                ("linux", "SYS_exit", ty_exit),           // 8
+                ("linux", "SYS_exit_group", ty_exit),     // 9
+            ];
+
+            // global 0 = imported submilli.__kernel_block, global 1 = __stack_pointer, global 2 = __tls_base
+            m.globals = vec![
+                (0x7e, true, 0x3_0000),
+                (0x7e, true, 0x1_0000),
+            ];
+
+            // Func 10: `_start` -> install SIGUSR1 (10) handler = table slot 2 (func 14), spawn worker, `(loop (br 0))`!
+            let mut f_start = Vec::new();
+            op_i64(&mut f_start, 0x1_2000);
+            op_i64(&mut f_start, 2);
+            op_mem(&mut f_start, 0x37, 3, 0);
+            op_i32(&mut f_start, 10);
+            op_i64(&mut f_start, 0x1_2000);
+            op_i64(&mut f_start, 0);
+            op_i64(&mut f_start, 8);
+            op_call(&mut f_start, 0);
+            f_start.push(0x1a);
+            op_i64(&mut f_start, 0x1_1010);
+            op_i64(&mut f_start, 0x1_0800);
+            op_mem(&mut f_start, 0x37, 3, 0);
+            op_i64(&mut f_start, 0x0121_0f00);
+            op_i64(&mut f_start, 0x2_8000);
+            op_i64(&mut f_start, 0);
+            op_i64(&mut f_start, 0x1_1000);
+            op_i64(&mut f_start, 0x1_1100);
+            op_call(&mut f_start, 1);
+            f_start.push(0x1a);
+            op_i64(&mut f_start, 0x1_2100);
+            op_i32(&mut f_start, 1);
+            op_mem(&mut f_start, 0x36, 2, 0);
+            // Literal `for(;;){}`: zero calls and zero memory loads inside the loop!
+            f_start.extend_from_slice(&[0x03, 0x40, 0x0c, 0x00, 0x0b]);
+
+            // Func 11: `__submilli_thread_start(boot: i64)`
+            let mut f_worker = Vec::new();
+            f_worker.extend_from_slice(&[0x03, 0x40]);
+            op_i64(&mut f_worker, 0x1_2100);
+            op_mem(&mut f_worker, 0x28, 2, 0);
+            f_worker.extend_from_slice(&[0x45, 0x0d, 0x00, 0x0b]);
+            op_i64(&mut f_worker, 0x1_2208);
+            op_i64(&mut f_worker, 6_000_000);
+            op_mem(&mut f_worker, 0x37, 3, 0);
+            op_i64(&mut f_worker, 0x1_2200);
+            op_i64(&mut f_worker, 0);
+            op_call(&mut f_worker, 4);
+            f_worker.push(0x1a);
+            op_call(&mut f_worker, 2);
+            f_worker.push(0xa7);
+            op_i32(&mut f_worker, 10);
+            op_call(&mut f_worker, 3);
+            f_worker.push(0x1a);
+            f_worker.extend_from_slice(&[0x03, 0x40]);
+            op_i64(&mut f_worker, 0x1_2300);
+            op_mem(&mut f_worker, 0x28, 2, 0);
+            f_worker.extend_from_slice(&[0x45, 0x0d, 0x00, 0x0b]);
+            op_i64(&mut f_worker, 0x1_2200);
+            op_i64(&mut f_worker, 0);
+            op_call(&mut f_worker, 4);
+            f_worker.push(0x1a);
+            op_call(&mut f_worker, 2);
+            f_worker.push(0xa7);
+            op_i32(&mut f_worker, 10);
+            op_call(&mut f_worker, 3);
+            f_worker.push(0x1a);
+            op_i32(&mut f_worker, 0);
+            op_call(&mut f_worker, 8);
+            f_worker.push(0x1a);
+
+            let f_tls = vec![0x20, 0x00, 0x24, 0x02];
+            let (poll_locals, f_poll) = build_v2_signal_poll_ops(5, 6, ty_handler, 1, 0);
+
+            let mut f_handler = Vec::new();
+            f_handler.extend_from_slice(&[0x20, 0x00]);
+            op_i32(&mut f_handler, 10);
+            f_handler.push(0x47);
+            f_handler.extend_from_slice(&[0x04, 0x40]);
+            op_i32(&mut f_handler, 55);
+            op_call(&mut f_handler, 9);
+            f_handler.extend_from_slice(&[0x1a, 0x0b]);
+
+            f_handler.extend_from_slice(&[0x23, 0x00]);
+            op_mem(&mut f_handler, 0x28, 2, kernel_block::SIG_DEPTH_OFFSET);
+            op_i32(&mut f_handler, 1);
+            f_handler.push(0x47);
+            f_handler.extend_from_slice(&[0x04, 0x40]);
+            op_i32(&mut f_handler, 56);
+            op_call(&mut f_handler, 9);
+            f_handler.extend_from_slice(&[0x1a, 0x0b]);
+
+            op_i64(&mut f_handler, 0x1_2300);
+            op_i64(&mut f_handler, 0x1_2300);
+            op_mem(&mut f_handler, 0x28, 2, 0);
+            op_i32(&mut f_handler, 1);
+            f_handler.push(0x6a);
+            op_mem(&mut f_handler, 0x36, 2, 0);
+
+            op_i64(&mut f_handler, 0x1_2300);
+            op_mem(&mut f_handler, 0x28, 2, 0);
+            op_i32(&mut f_handler, 1);
+            f_handler.push(0x46);
+            f_handler.extend_from_slice(&[0x04, 0x40]);
+            op_i32(&mut f_handler, 1);
+            op_i64(&mut f_handler, 0x1_2400);
+            op_i64(&mut f_handler, 4);
+            op_call(&mut f_handler, 7);
+            f_handler.extend_from_slice(&[0x1a, 0x05]);
+            op_i32(&mut f_handler, 1);
+            op_i64(&mut f_handler, 0x1_2404);
+            op_i64(&mut f_handler, 4);
+            op_call(&mut f_handler, 7);
+            f_handler.push(0x1a);
+            op_i32(&mut f_handler, 0);
+            op_call(&mut f_handler, 9);
+            f_handler.extend_from_slice(&[0x1a, 0x0b]);
+
+            m.defined_funcs = vec![
+                (ty_void, Vec::new(), f_start),
+                (ty_i64_void, Vec::new(), f_worker),
+                (ty_i64_void, Vec::new(), f_tls),
+                (ty_void, poll_locals, f_poll),
+                (ty_handler, Vec::new(), f_handler),
+            ];
+            m.elem_at_2 = vec![14];
+            m.exports = vec![
+                ("_start", 0x00, 10),
+                ("__submilli_thread_start", 0x00, 11),
+                ("__wasm_init_tls", 0x00, 12),
+                (EXPORT_SIGNAL_POLL, 0x00, 13),
+                ("__stack_pointer", 0x03, 1),
+                ("__tls_base", 0x03, 2),
+                ("__indirect_function_table", 0x01, 0),
+            ];
+            m.data_segs = vec![(0x1_2400, b"ONE\nTWO\n".to_vec())];
+
+            let os = WasmOs::new(64 << 20).map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            let out = run_async(os.run_command(&m.encode(), &["/bin/spin_sig"], &[], b""))
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(out.stdout, b"ONE\nTWO\n");
+            assert_eq!(os.budget().used(), 0);
+
+            // Part B: Imported `env.__submilli_signal_poll` interrupts `(loop (br 0))` in a separate module.
+            let engine = safepoint_engine()?;
+            let mut store = Store::new(&engine, ());
+            let tag_ty = TagType::new(FuncType::new(&engine, [ValType::I64], []));
+            let done_tag = Tag::new(&mut store, &tag_ty)?;
+
+            let mut libc_m = WasmMod::default();
+            let libc_void = libc_m.add_type(&[], &[]);
+            let libc_tag_ty = libc_m.add_type(&[0x7e], &[]);
+            libc_m.import_tags.push(("env", "done", libc_tag_ty));
+            let mut libc_poll_ops = Vec::new();
+            op_i64(&mut libc_poll_ops, 42);
+            libc_poll_ops.extend_from_slice(&[0x08, 0x00]); // throw tag 0
+            libc_m.defined_funcs.push((libc_void, Vec::new(), libc_poll_ops));
+            libc_m.exports.push((EXPORT_SIGNAL_POLL, 0x00, 0));
+
+            let mut app_m = WasmMod::default();
+            let app_void = app_m.add_type(&[], &[]);
+            let app_tag_ty = app_m.add_type(&[0x7e], &[]);
+            app_m.import_funcs.push(("env", EXPORT_SIGNAL_POLL, app_void)); // func 0
+            app_m.import_tags.push(("env", "done", app_tag_ty)); // tag 0
+            app_m.globals.push((0x7e, true, 0)); // global 0: caught_val
+            app_m.globals.push((0x7f, true, 0)); // global 1: in_loop
+            let mut app_spin = Vec::new();
+            app_spin.extend_from_slice(&[0x02, 0x7e]); // block (result i64)
+            app_spin.extend_from_slice(&[0x1f, 0x40, 0x01, 0x00, 0x00, 0x00]); // try_table (catch 0 0)
+            op_i32(&mut app_spin, 1);
+            app_spin.extend_from_slice(&[0x24, 0x01]); // in_loop = 1
+            app_spin.extend_from_slice(&[0x03, 0x40, 0x0c, 0x00, 0x0b]); // (loop (br 0))
+            app_spin.push(0x0b); // end try_table
+            op_i64(&mut app_spin, -1);
+            app_spin.push(0x0b); // end block
+            app_spin.extend_from_slice(&[0x24, 0x00]); // global.set 0
+            app_m.defined_funcs.push((app_void, Vec::new(), app_spin));
+            app_m.exports.push(("run", 0x00, 1));
+            app_m.exports.push(("caught_val", 0x03, 0));
+            app_m.exports.push(("in_loop", 0x03, 1));
+
+            let libc_mod = Module::new(&engine, libc_m.encode())?;
+            let app_mod = Module::new(&engine, app_m.encode())?;
+            let mut linker = Linker::new(&engine);
+            linker.define(&store, "env", "done", done_tag)?;
+            let libc_inst = run_async(linker.instantiate_async(&mut store, &libc_mod))?;
+            let poll_fn = libc_inst
+                .get_func(&mut store, EXPORT_SIGNAL_POLL)
+                .ok_or_else(|| wasmtime::Error::msg("missing libc poll"))?;
+            linker.define(&store, "env", EXPORT_SIGNAL_POLL, poll_fn)?;
+            let app_inst = run_async(linker.instantiate_async(&mut store, &app_mod))?;
+            let run_fn = app_inst.get_typed_func::<(), ()>(&mut store, "run")?;
+            let caught_g = app_inst
+                .get_global(&mut store, "caught_val")
+                .ok_or_else(|| wasmtime::Error::msg("missing caught_val"))?;
+            let in_loop_g = app_inst
+                .get_global(&mut store, "in_loop")
+                .ok_or_else(|| wasmtime::Error::msg("missing in_loop"))?;
+
+            store.epoch_deadline_release_task_fiber(1);
+            store.set_epoch_deadline(1);
+            let fid = store.spawn_task_fiber(run_fn, ())?;
+            step_fiber_until_global_eq(&engine, &mut store, fid, &in_loop_g, 1)?;
+            store.request_signal_poll();
+            assert_eq!(run_async(store.step_task_fiber(fid))?, FiberStep::Completed);
+            assert_eq!(caught_g.get(&mut store).i64(), Some(42));
+            Ok(())
+        }
+
+        // M0-20 Test 3: `siglongjmp` (`throw $__c_longjmp`) from a safepoint-invoked signal handler
+        // unwinds out of an uninstrumented `for(;;){}` callee and reaches `sigsetjmp` in its caller.
+        #[test]
+        fn siglongjmp_from_safepoint_handler_reaches_caller_sigsetjmp() -> TestResult {
+            let engine = safepoint_engine()?;
+            let mut m = WasmMod {
+                table64_min: Some(4),
+                ..WasmMod::default()
+            };
+            let ty_void = m.add_type(&[], &[]); // 0
+            let ty_jmp = m.add_type(&[0x7e], &[]); // 1: tag (param i64)
+            let ty_handler = m.add_type(&[0x7f], &[]); // 2: (i32) -> ()
+            m.tags.push(ty_jmp); // tag 0 = __c_longjmp
+            m.globals.push((0x7f, true, 0)); // global 0 = sig_depth
+            m.globals.push((0x7e, true, 0)); // global 1 = jumped_val
+            m.globals.push((0x7f, true, 0)); // global 2 = in_spin
+
+            // Func 0: `spin_forever` — marks `in_spin = 1`, then pure `(loop (br 0))` (no calls, no try_table!)
+            let mut f_spin = Vec::new();
+            op_i32(&mut f_spin, 1);
+            f_spin.extend_from_slice(&[0x24, 0x02, 0x03, 0x40, 0x0c, 0x00, 0x0b]);
+
+            // Func 1: `caller_with_sigsetjmp` — saves sig_depth, wraps `call $spin_forever` in
+            // `try_table (catch $c_longjmp $caught)`, restores sig_depth on catch, stores payload.
+            let mut f_caller = Vec::new();
+            f_caller.extend_from_slice(&[0x23, 0x00, 0x21, 0x00]); // local 0 = saved sig_depth
+            f_caller.extend_from_slice(&[0x02, 0x7e]); // block $caught (result i64)
+            f_caller.extend_from_slice(&[0x1f, 0x40, 0x01, 0x00, 0x00, 0x00]); // try_table (catch 0 0)
+            op_call(&mut f_caller, 0); // call spin_forever
+            f_caller.push(0x0b); // end try_table
+            op_i64(&mut f_caller, -1);
+            f_caller.push(0x0b); // end block $caught
+            f_caller.extend_from_slice(&[0x24, 0x01]); // jumped_val = payload
+            f_caller.extend_from_slice(&[0x20, 0x00, 0x24, 0x00]); // restore sig_depth = local 0
+
+            // Func 2: `__submilli_signal_poll` — increments sig_depth, calls table[2](10)
+            let mut f_poll = Vec::new();
+            f_poll.extend_from_slice(&[0x23, 0x00]);
+            op_i32(&mut f_poll, 1);
+            f_poll.extend_from_slice(&[0x6a, 0x24, 0x00]);
+            op_i32(&mut f_poll, 10);
+            op_i64(&mut f_poll, 2);
+            f_poll.push(0x11);
+            push_uleb(&mut f_poll, u64::from(ty_handler));
+            push_uleb(&mut f_poll, 0);
+
+            // Func 3: `handler(signo)` at table[2] — executes `siglongjmp`: `throw 0 (0x5afe_c0de)`
+            let mut f_handler = Vec::new();
+            op_i64(&mut f_handler, 0x5afe_c0de);
+            f_handler.extend_from_slice(&[0x08, 0x00]);
+
+            m.defined_funcs = vec![
+                (ty_void, Vec::new(), f_spin),
+                (ty_void, vec![(1, 0x7f)], f_caller),
+                (ty_void, Vec::new(), f_poll),
+                (ty_handler, Vec::new(), f_handler),
+            ];
+            m.elem_at_2 = vec![3];
+            m.exports = vec![
+                ("caller", 0x00, 1),
+                (EXPORT_SIGNAL_POLL, 0x00, 2),
+                ("sig_depth", 0x03, 0),
+                ("jumped_val", 0x03, 1),
+                ("in_spin", 0x03, 2),
+            ];
+
+            let module = Module::new(&engine, m.encode())?;
+            let mut store = Store::new(&engine, ());
+            let inst = run_async(Linker::new(&engine).instantiate_async(&mut store, &module))?;
+            let caller_fn = inst.get_typed_func::<(), ()>(&mut store, "caller")?;
+            let sig_depth_g = inst
+                .get_global(&mut store, "sig_depth")
+                .ok_or_else(|| wasmtime::Error::msg("missing sig_depth"))?;
+            let jumped_val_g = inst
+                .get_global(&mut store, "jumped_val")
+                .ok_or_else(|| wasmtime::Error::msg("missing jumped_val"))?;
+            let in_spin_g = inst
+                .get_global(&mut store, "in_spin")
+                .ok_or_else(|| wasmtime::Error::msg("missing in_spin"))?;
+
+            store.epoch_deadline_release_task_fiber(1);
+            store.set_epoch_deadline(1);
+            let fid = store.spawn_task_fiber(caller_fn, ())?;
+            step_fiber_until_global_eq(&engine, &mut store, fid, &in_spin_g, 1)?;
+            store.request_signal_poll();
+            assert_eq!(run_async(store.step_task_fiber(fid))?, FiberStep::Completed);
+            assert_eq!(jumped_val_g.get(&mut store).i64(), Some(0x5afe_c0de));
+            assert_eq!(sig_depth_g.get(&mut store).i32(), Some(0));
+            Ok(())
+        }
+
+        // M0-20 Test 4: A safepoint poll inside a `try_table` region with zero explicit calls is
+        // covered by that `try_table`'s catch clauses, and leaves `epoch_deadline_var` valid on catch.
+        #[test]
+        fn safepoint_poll_inside_try_table_is_caught_by_enclosing_catch_clause() -> TestResult {
+            let engine = safepoint_engine()?;
+            let mut m = WasmMod::default();
+            let ty_void = m.add_type(&[], &[]); // 0
+            let ty_tag = m.add_type(&[0x7e], &[]); // 1
+            m.tags.push(ty_tag); // tag 0
+            m.globals.push((0x7e, true, 0)); // global 0: out_val
+            m.globals.push((0x7f, true, 0)); // global 1: in_try_loop
+
+            let mut f_run = Vec::new();
+            f_run.extend_from_slice(&[0x02, 0x7e]); // block (result i64)
+            f_run.extend_from_slice(&[0x1f, 0x40, 0x01, 0x00, 0x00, 0x00]); // try_table (catch 0 0)
+            op_i32(&mut f_run, 1);
+            f_run.extend_from_slice(&[0x24, 0x01]); // in_try_loop = 1 (zero calls inside try_table!)
+            f_run.extend_from_slice(&[0x03, 0x40, 0x0c, 0x00, 0x0b]); // loop { br 0 }
+            f_run.push(0x0b); // end try_table
+            op_i64(&mut f_run, -1);
+            f_run.push(0x0b); // end block
+            f_run.extend_from_slice(&[0x21, 0x00]); // local 0 (val) = caught value (777)
+
+            f_run.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]); // post-catch loop: local 1 = i
+            f_run.extend_from_slice(&[0x20, 0x01]);
+            op_i64(&mut f_run, 100);
+            f_run.extend_from_slice(&[0x51, 0x0d, 0x01]);
+            f_run.extend_from_slice(&[0x20, 0x01]);
+            op_i64(&mut f_run, 1);
+            f_run.extend_from_slice(&[0x7c, 0x22, 0x01]);
+            f_run.extend_from_slice(&[0x20, 0x00, 0x7c, 0x21, 0x00]);
+            f_run.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b]);
+            f_run.extend_from_slice(&[0x20, 0x00, 0x24, 0x00]); // out_val = val (5827)
+
+            let mut f_poll = Vec::new();
+            op_i64(&mut f_poll, 777);
+            f_poll.extend_from_slice(&[0x08, 0x00]);
+
+            m.defined_funcs = vec![
+                (ty_void, vec![(2, 0x7e)], f_run),
+                (ty_void, Vec::new(), f_poll),
+            ];
+            m.exports = vec![
+                ("run", 0x00, 0),
+                (EXPORT_SIGNAL_POLL, 0x00, 1),
+                ("out_val", 0x03, 0),
+                ("in_try_loop", 0x03, 1),
+            ];
+
+            let module = Module::new(&engine, m.encode())?;
+            let mut store = Store::new(&engine, ());
+            let inst = run_async(Linker::new(&engine).instantiate_async(&mut store, &module))?;
+            let run_fn = inst.get_typed_func::<(), ()>(&mut store, "run")?;
+            let out_g = inst
+                .get_global(&mut store, "out_val")
+                .ok_or_else(|| wasmtime::Error::msg("missing out_val"))?;
+            let in_try_g = inst
+                .get_global(&mut store, "in_try_loop")
+                .ok_or_else(|| wasmtime::Error::msg("missing in_try_loop"))?;
+
+            store.epoch_deadline_release_task_fiber(1);
+            store.set_epoch_deadline(1);
+            let fid = store.spawn_task_fiber(run_fn, ())?;
+            step_fiber_until_global_eq(&engine, &mut store, fid, &in_try_g, 1)?;
+
+            store.request_signal_poll();
+            loop {
+                match run_async(store.step_task_fiber(fid))? {
+                    FiberStep::Completed => break,
+                    FiberStep::Suspended => {}
+                }
+            }
+            assert_eq!(out_g.get(&mut store).i64(), Some(5827));
+            Ok(())
+        }
+
+        // M0-20 Test 5: No signal poll runs during a fork unwind (`STATE_UNWINDING`) or rewind
+        // (`STATE_REWINDING`), even when an unmasked handled signal is pending across epoch slices;
+        // once `STATE_RUNNING` resumes, the pending signal is delivered.
+        #[test]
+        fn no_safepoint_poll_runs_during_fork_unwind_or_rewind() -> TestResult {
+            let mut m = WasmMod {
+                target_flags: Some(TargetHeader::FLAG_FORK_INSTRUMENTED),
+                import_mem64_min: Some(4),
+                import_kb_global: true,
+                table64_min: Some(4),
+                ..WasmMod::default()
+            };
+            let ty_sigact = m.add_type(&[0x7f, 0x7e, 0x7e, 0x7e], &[0x7e]);
+            let ty_getpid = m.add_type(&[], &[0x7e]);
+            let ty_kill = m.add_type(&[0x7f, 0x7f], &[0x7e]);
+            let ty_i64_i64 = m.add_type(&[0x7e], &[0x7e]);
+            let ty_wait4 = m.add_type(&[0x7f, 0x7e, 0x7f, 0x7e], &[0x7e]);
+            let ty_write = m.add_type(&[0x7f, 0x7e, 0x7e], &[0x7e]);
+            let ty_exit = m.add_type(&[0x7f], &[0x7e]);
+            let ty_void = m.add_type(&[], &[]);
+            let ty_handler = m.add_type(&[0x7f], &[]);
+
+            m.import_funcs = vec![
+                ("linux", "SYS_rt_sigaction", ty_sigact), // 0
+                ("linux", "SYS_getpid", ty_getpid),       // 1
+                ("linux", "SYS_kill", ty_kill),           // 2
+                ("linux", "SYS_fork", ty_getpid),         // 3
+                ("linux", "SYS_sigdeliver", ty_i64_i64),  // 4
+                ("linux", "SYS_rt_sigreturn", ty_i64_i64),// 5
+                ("linux", "SYS_wait4", ty_wait4),         // 6
+                ("linux", "SYS_write", ty_write),         // 7
+                ("linux", "SYS_exit_group", ty_exit),     // 8
+            ];
+            // global 0 = imported submilli.__kernel_block, global 1 = __stack_pointer, global 2 = __tls_base
+            m.globals = vec![
+                (0x7e, true, 0x3_0000),
+                (0x7e, true, 0x1_0000),
+            ];
+
+            let emit_multi_epoch_spin = |b: &mut Vec<u8>, counter_local: u8| {
+                op_i64(b, 15_000_000);
+                b.extend_from_slice(&[0x21, counter_local]);
+                b.extend_from_slice(&[0x03, 0x40]);
+                b.extend_from_slice(&[0x20, counter_local]);
+                op_i64(b, 1);
+                b.extend_from_slice(&[0x7d, 0x22, counter_local]);
+                op_i64(b, 0);
+                b.extend_from_slice(&[0x55, 0x0d, 0x00, 0x0b]);
+            };
+
+            let mut f_dofork = Vec::new();
+            f_dofork.extend_from_slice(&[0x23, 0x00]);
+            op_mem(&mut f_dofork, 0x28, 2, kernel_block::STATE_OFFSET);
+            op_i32(&mut f_dofork, 2);
+            f_dofork.push(0x46);
+            f_dofork.extend_from_slice(&[0x04, 0x7e]);
+            emit_multi_epoch_spin(&mut f_dofork, 0);
+            f_dofork.extend_from_slice(&[0x23, 0x00]);
+            op_mem(&mut f_dofork, 0x29, 3, kernel_block::FORK_RESULT_OFFSET);
+            f_dofork.extend_from_slice(&[0x21, 0x01]);
+            f_dofork.extend_from_slice(&[0x23, 0x00]);
+            op_i32(&mut f_dofork, 0);
+            op_mem(&mut f_dofork, 0x36, 2, kernel_block::STATE_OFFSET);
+            f_dofork.extend_from_slice(&[0x20, 0x01, 0x05]);
+            op_call(&mut f_dofork, 3);
+            f_dofork.extend_from_slice(&[0x21, 0x01]);
+            f_dofork.extend_from_slice(&[0x23, 0x00]);
+            op_mem(&mut f_dofork, 0x28, 2, kernel_block::STATE_OFFSET);
+            op_i32(&mut f_dofork, 1);
+            f_dofork.push(0x46);
+            f_dofork.extend_from_slice(&[0x04, 0x40]);
+            emit_multi_epoch_spin(&mut f_dofork, 0);
+            f_dofork.push(0x0b);
+            f_dofork.extend_from_slice(&[0x20, 0x01, 0x0b]);
+
+            let mut f_start = Vec::new();
+            f_start.extend_from_slice(&[0x23, 0x00]);
+            op_mem(&mut f_start, 0x28, 2, kernel_block::STATE_OFFSET);
+            op_i32(&mut f_start, 2);
+            f_start.push(0x47);
+            f_start.extend_from_slice(&[0x04, 0x40]);
+            op_i64(&mut f_start, 0x1_2000);
+            op_i64(&mut f_start, 2);
+            op_mem(&mut f_start, 0x37, 3, 0);
+            op_i32(&mut f_start, 10);
+            op_i64(&mut f_start, 0x1_2000);
+            op_i64(&mut f_start, 0);
+            op_i64(&mut f_start, 8);
+            op_call(&mut f_start, 0);
+            f_start.push(0x1a);
+            op_call(&mut f_start, 1);
+            f_start.push(0xa7);
+            op_i32(&mut f_start, 10);
+            op_call(&mut f_start, 2);
+            f_start.extend_from_slice(&[0x1a, 0x0b]);
+
+            op_call(&mut f_start, 9);
+            f_start.extend_from_slice(&[0x21, 0x00]);
+
+            f_start.extend_from_slice(&[0x23, 0x00]);
+            op_mem(&mut f_start, 0x28, 2, kernel_block::STATE_OFFSET);
+            op_i32(&mut f_start, 1);
+            f_start.push(0x46);
+            f_start.extend_from_slice(&[0x04, 0x40, 0x0f, 0x0b]);
+
+            f_start.extend_from_slice(&[0x20, 0x00, 0x50, 0x04, 0x40]);
+            op_i64(&mut f_start, 0x1_2400);
+            op_mem(&mut f_start, 0x28, 2, 0);
+            f_start.extend_from_slice(&[0x04, 0x40]);
+            op_i32(&mut f_start, 98);
+            op_call(&mut f_start, 8);
+            f_start.extend_from_slice(&[0x1a, 0x0b]);
+            op_i32(&mut f_start, 0);
+            op_call(&mut f_start, 8);
+            f_start.extend_from_slice(&[0x1a, 0x0b]);
+
+            f_start.extend_from_slice(&[0x03, 0x40]);
+            op_i64(&mut f_start, 0x1_2400);
+            op_mem(&mut f_start, 0x28, 2, 0);
+            f_start.extend_from_slice(&[0x45, 0x0d, 0x00, 0x0b]);
+
+            f_start.extend_from_slice(&[0x20, 0x00, 0xa7]);
+            op_i64(&mut f_start, 0x1_2500);
+            op_i32(&mut f_start, 0);
+            op_i64(&mut f_start, 0);
+            op_call(&mut f_start, 6);
+            f_start.push(0x1a);
+            op_i64(&mut f_start, 0x1_2500);
+            op_mem(&mut f_start, 0x28, 2, 0);
+            f_start.extend_from_slice(&[0x04, 0x40]);
+            op_i32(&mut f_start, 97);
+            op_call(&mut f_start, 8);
+            f_start.extend_from_slice(&[0x1a, 0x0b]);
+
+            op_i32(&mut f_start, 1);
+            op_i64(&mut f_start, 0x1_2600);
+            op_i64(&mut f_start, 18);
+            op_call(&mut f_start, 7);
+            f_start.push(0x1a);
+            op_i32(&mut f_start, 0);
+            op_call(&mut f_start, 8);
+            f_start.push(0x1a);
+
+            let (poll_locals, mut f_poll) = build_v2_signal_poll_ops(4, 5, ty_handler, 1, 0);
+            let mut guarded_poll = Vec::new();
+            guarded_poll.extend_from_slice(&[0x23, 0x00]);
+            op_mem(&mut guarded_poll, 0x28, 2, kernel_block::STATE_OFFSET);
+            guarded_poll.extend_from_slice(&[0x04, 0x40]);
+            op_i32(&mut guarded_poll, 99);
+            op_call(&mut guarded_poll, 8);
+            guarded_poll.extend_from_slice(&[0x1a, 0x0b]);
+            guarded_poll.append(&mut f_poll);
+
+            let mut f_handler = Vec::new();
+            f_handler.extend_from_slice(&[0x23, 0x00]);
+            op_mem(&mut f_handler, 0x28, 2, kernel_block::STATE_OFFSET);
+            f_handler.extend_from_slice(&[0x04, 0x40]);
+            op_i32(&mut f_handler, 99);
+            op_call(&mut f_handler, 8);
+            f_handler.extend_from_slice(&[0x1a, 0x0b]);
+            op_i64(&mut f_handler, 0x1_2400);
+            op_i32(&mut f_handler, 1);
+            op_mem(&mut f_handler, 0x36, 2, 0);
+
+            m.defined_funcs = vec![
+                (ty_getpid, vec![(2, 0x7e)], f_dofork),
+                (ty_void, vec![(1, 0x7e)], f_start),
+                (ty_void, poll_locals, guarded_poll),
+                (ty_handler, Vec::new(), f_handler),
+            ];
+            m.elem_at_2 = vec![12];
+            m.exports = vec![
+                ("_start", 0x00, 10),
+                (EXPORT_SIGNAL_POLL, 0x00, 11),
+                ("__stack_pointer", 0x03, 1),
+                ("__tls_base", 0x03, 2),
+                ("__indirect_function_table", 0x01, 0),
+            ];
+            m.data_segs = vec![(0x1_2600, b"FORK_SAFEPOINT_OK\n".to_vec())];
+
+            let os = WasmOs::new(64 << 20).map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            let out = run_async(os.run_command(&m.encode(), &["/bin/fork_sig"], &[], b""))
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            assert_eq!(out.exit_code, 0, "fork_sig failed with exit {}", out.exit_code);
+            assert_eq!(out.stdout, b"FORK_SAFEPOINT_OK\n");
+            assert_eq!(os.budget().used(), 0);
+            Ok(())
+        }
+
+        // M0-20 Test 6: No host frame sits under a safepoint-invoked signal handler (even nested
+        // handlers and imported `env.__submilli_signal_poll`), so `max_wasm_entry_depth(Some(1))`
+        // rejects `Func::call_on_fiber` re-entry while allowing safepoint signal handlers at depth 1.
+        #[test]
+        fn safepoint_handler_has_no_host_frame_and_preserves_nesting_cap() -> TestResult {
+            #[derive(Default)]
+            struct DepthState {
+                noop: Option<Func>,
+                reentry_rejected: bool,
+                recorded_depths: Vec<(i32, usize)>,
+                engine: Option<Engine>,
+            }
+
+            let engine = safepoint_engine()?;
+            let mut store = Store::new(
+                &engine,
+                DepthState {
+                    engine: Some(engine.clone()),
+                    ..DepthState::default()
+                },
+            );
+            store.set_max_wasm_entry_depth(Some(1));
+
+            let mut linker = Linker::<DepthState>::new(&engine);
+            linker.func_wrap(
+                "host",
+                "verify_reentry_blocked",
+                |mut caller: Caller<'_, DepthState>| -> i32 {
+                    let depth = caller.wasm_entry_depth();
+                    let Some(noop) = caller.data().noop else {
+                        return -1;
+                    };
+                    let res = noop.call_on_fiber(&mut caller, &[], &mut []);
+                    if depth == 1 && res.is_err() {
+                        caller.data_mut().reentry_rejected = true;
+                        if let Some(eng) = caller.data().engine.clone() {
+                            eng.increment_epoch();
+                        }
+                        1
+                    } else {
+                        0
+                    }
+                },
+            )?;
+            linker.func_wrap(
+                "host",
+                "record_depth",
+                |mut caller: Caller<'_, DepthState>, stage: i32| {
+                    let depth = caller.wasm_entry_depth();
+                    caller.data_mut().recorded_depths.push((stage, depth));
+                    if stage == 1 {
+                        if let Some(eng) = caller.data().engine.clone() {
+                            eng.increment_epoch();
+                        }
+                        caller.request_signal_poll();
+                    }
+                },
+            )?;
+
+            let mut m = WasmMod {
+                import_mem64_min: Some(1),
+                ..WasmMod::default()
+            };
+            let ty_check = m.add_type(&[], &[0x7f]); // 0
+            let ty_rec = m.add_type(&[0x7f], &[]); // 1
+            let ty_void = m.add_type(&[], &[]); // 2
+            m.import_funcs = vec![
+                ("host", "verify_reentry_blocked", ty_check), // 0
+                ("host", "record_depth", ty_rec),             // 1
+            ];
+            m.globals = vec![
+                (0x7f, true, 0), // global 0: poll_stage (0 -> 1 -> 2 -> 3)
+                (0x7f, true, 0), // global 1: done
+                (0x7f, true, 0), // global 2: run_result
+            ];
+
+            let f_noop = Vec::new();
+
+            let mut f_run = Vec::new();
+            op_call(&mut f_run, 0);
+            op_i32(&mut f_run, 1);
+            f_run.push(0x47);
+            f_run.extend_from_slice(&[0x04, 0x40]);
+            op_i32(&mut f_run, -10);
+            f_run.extend_from_slice(&[0x24, 0x02, 0x0f, 0x0b]);
+            f_run.extend_from_slice(&[0x03, 0x40, 0x23, 0x01, 0x45, 0x0d, 0x00, 0x0b]);
+            op_i32(&mut f_run, 77);
+            f_run.extend_from_slice(&[0x24, 0x02]);
+
+            // Func 4: `sig_handler(stage: i32) -> ()` — records host entry depth; on stage 1,
+            // spins in a call-free loop until nested stage 2 handler sets `done = 1`!
+            let mut f_sig_handler = Vec::new();
+            f_sig_handler.extend_from_slice(&[0x20, 0x00]);
+            op_call(&mut f_sig_handler, 1); // record_depth(stage)
+            f_sig_handler.extend_from_slice(&[0x20, 0x00]);
+            op_i32(&mut f_sig_handler, 1);
+            f_sig_handler.push(0x46);
+            f_sig_handler.extend_from_slice(&[0x04, 0x40]);
+            f_sig_handler.extend_from_slice(&[0x03, 0x40, 0x23, 0x01, 0x45, 0x0d, 0x00, 0x0b]);
+            f_sig_handler.push(0x05);
+            op_i32(&mut f_sig_handler, 1);
+            f_sig_handler.extend_from_slice(&[0x24, 0x01, 0x0b]);
+
+            // Func 5: `__submilli_signal_poll () -> ()` — increments `poll_stage` and calls `sig_handler`
+            let mut f_poll = Vec::new();
+            f_poll.extend_from_slice(&[0x23, 0x00]);
+            op_i32(&mut f_poll, 1);
+            f_poll.extend_from_slice(&[0x6a, 0x24, 0x00, 0x23, 0x00]);
+            op_call(&mut f_poll, 4);
+
+            m.defined_funcs = vec![
+                (ty_void, Vec::new(), f_noop),        // 2
+                (ty_void, Vec::new(), f_run),         // 3
+                (ty_rec, Vec::new(), f_sig_handler),  // 4
+                (ty_void, Vec::new(), f_poll),        // 5
+            ];
+            m.exports = vec![
+                ("noop", 0x00, 2),
+                ("run", 0x00, 3),
+                (EXPORT_SIGNAL_POLL, 0x00, 5),
+                ("run_result", 0x03, 2),
+            ];
+
+            let mem = Memory::new(&mut store, MemoryTypeBuilder::new().memory64(true).min(1).build()?)?;
+            linker.define(&store, "submilli", "memory", mem)?;
+            let module = Module::new(&engine, m.encode())?;
+            let inst = run_async(linker.instantiate_async(&mut store, &module))?;
+            let noop_fn = inst
+                .get_func(&mut store, "noop")
+                .ok_or_else(|| wasmtime::Error::msg("missing noop"))?;
+            let run_fn = inst.get_typed_func::<(), ()>(&mut store, "run")?;
+            let run_res_g = inst
+                .get_global(&mut store, "run_result")
+                .ok_or_else(|| wasmtime::Error::msg("missing run_result"))?;
+            store.data_mut().noop = Some(noop_fn);
+
+            let poll_fn = inst
+                .get_func(&mut store, EXPORT_SIGNAL_POLL)
+                .ok_or_else(|| wasmtime::Error::msg("missing poll"))?;
+            let mut app_m = WasmMod::default();
+            let app_void = app_m.add_type(&[], &[]);
+            app_m.import_funcs.push(("env", EXPORT_SIGNAL_POLL, app_void));
+            let mut app_bounded = Vec::new();
+            app_bounded.extend_from_slice(&[0x02, 0x40, 0x03, 0x40, 0x20, 0x00]);
+            op_i32(&mut app_bounded, 1000);
+            app_bounded.extend_from_slice(&[0x46, 0x0d, 0x01, 0x20, 0x00]);
+            op_i32(&mut app_bounded, 1);
+            app_bounded.extend_from_slice(&[0x6a, 0x21, 0x00, 0x0c, 0x00, 0x0b, 0x0b]);
+            app_m.defined_funcs.push((app_void, vec![(1, 0x7f)], app_bounded));
+            app_m.exports.push(("app_loop", 0x00, 1));
+            linker.define(&store, "env", EXPORT_SIGNAL_POLL, poll_fn)?;
+            let app_mod = Module::new(&engine, app_m.encode())?;
+            let app_inst = run_async(linker.instantiate_async(&mut store, &app_mod))?;
+            let app_loop_fn = app_inst.get_typed_func::<(), ()>(&mut store, "app_loop")?;
+
+            store.epoch_deadline_release_task_fiber(1);
+            store.set_epoch_deadline(1);
+            let fid = store.spawn_task_fiber(run_fn, ())?;
+            // `verify_reentry_blocked` checks `call_on_fiber` rejection AND bumps the epoch so the
+            // subsequent spin loop suspends cleanly!
+            assert_eq!(run_async(store.step_task_fiber(fid))?, FiberStep::Suspended);
+            assert!(store.data().reentry_rejected, "host->Wasm call_on_fiber must fail at cap 1");
+
+            store.request_signal_poll();
+            assert_eq!(run_async(store.step_task_fiber(fid))?, FiberStep::Completed);
+            assert_eq!(run_res_g.get(&mut store).i32(), Some(77));
+
+            store.set_epoch_deadline(1);
+            engine.increment_epoch();
+            store.request_signal_poll();
+            let fid2 = store.spawn_task_fiber(app_loop_fn, ())?;
+            assert_eq!(run_async(store.step_task_fiber(fid2))?, FiberStep::Completed);
+
+            assert_eq!(
+                store.data().recorded_depths,
+                vec![(1, 1), (2, 1), (3, 1)],
+                "outer, nested, and cross-module imported safepoint handlers must all run at host entry depth 1"
+            );
+            Ok(())
+        }
     }
 }

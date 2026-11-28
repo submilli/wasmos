@@ -628,24 +628,22 @@ Threads count toward `pids.max`. `RLIMIT_NPROC` is enforced.
 The kernel never calls a guest signal handler from host code. It publishes "a signal is pending" and libc runs the handler as ordinary Wasm.
 
 1. When a caught signal becomes deliverable for a thread, the kernel sets `signal_pending` in that thread's kernel block. For a thread that is running on another vCPU, this happens when its slice ends.
-2. Guest code checks the flag in two places: in libc after every syscall returns, and at **loop headers**, where `postlink` inserts a poll.
-3. If it is set, libc calls `SYS_sigdeliver` with its stack pointer. The kernel picks the next signal, applies the handler's mask and flags, and builds the signal frame (handler, `siginfo_t`, `ucontext_t`) itself, as Linux does: below the caller's stack pointer, or on the alternate stack if the handler has `SA_ONSTACK`. It returns the frame's address. Only the kernel knows the handler's flags at that point, so only the kernel can choose the stack in one step.
+2. Guest code reaches `__submilli_signal_poll` in two places: in libc after every syscall returns, and at **engine preemption safepoints** (loop headers and function entries), where the cold slow path of Wasmtime's epoch check calls the module's `__submilli_signal_poll` when the kernel has requested a poll on the Store.
+3. If a signal is pending, libc calls `SYS_sigdeliver` with its stack pointer. The kernel picks the next signal, applies the handler's mask and flags, and builds the signal frame (handler, `siginfo_t`, `ucontext_t`) itself, as Linux does: below the caller's stack pointer, or on the alternate stack if the handler has `SA_ONSTACK`. It returns the frame's address. Only the kernel knows the handler's flags at that point, so only the kernel can choose the stack in one step.
 4. libc moves the stack pointer to the frame, calls the handler with the right signature, then calls `rt_sigreturn` with the frame, which restores the mask. It repeats until nothing is pending.
 
 Why this design:
 
 - **No host frame sits under a handler**, so `siglongjmp` out of a handler is a normal Wasm exception, and handlers do not consume the host-to-Wasm nesting budget.
-- **A handler can interrupt a compute loop.** Without loop polls, Ctrl-C in a busy interpreter loop would never reach its handler.
-- **It does not depend on the engine.** Running handlers from Wasmtime's epoch hook would need a deeper fork, breaks `siglongjmp` into the interrupted function, and upstream has since removed store access from that hook.
+- **A handler can interrupt a compute loop** with zero compiled-in poll instructions on the fast path.
+- **The epoch hook itself only yields.** Running handlers *inside* Wasmtime's host epoch callback was rejected because it puts a host frame under the handler, breaks `siglongjmp`, and upstream has removed store access from that hook. Here the hook only yields or reports that a poll was requested; Cranelift emits a normal Wasm call (`translate_call`, wired to enclosing `try_table` handlers) in the cold slow path *after* `new_epoch` returns.
 
-Two things follow from polls being inserted at arbitrary loop headers:
+Two things follow from polls occurring at arbitrary preemption safepoints:
 
-- **The target has no red zone.** The compiler normally lets a leaf function use 128 bytes below the stack pointer without moving it. A poll inserted into such a function would let the handler overwrite them, so ABI v2 turns the red zone off.
-- **libc keeps a handler-depth counter in the kernel block**, restored by `longjmp`. The frames under a handler stopped at a poll, not at a `fork` call site, so the kernel uses the counter to refuse `fork` there.
+- **The target has no red zone.** The compiler normally lets a leaf function use 128 bytes below the stack pointer without moving it. A safepoint poll in a leaf loop or at function entry would let the handler overwrite them, so ABI v2 turns the red zone off.
+- **libc keeps a handler-depth counter in the kernel block**, restored by `longjmp`. The frames under a handler stopped at a safepoint, not at a `fork` call site, so the kernel uses the counter to refuse `fork` there.
 
-The intended cost was one load and one branch per loop iteration; published measurements for loop-header polls range from 0.5% to 11% ([Appendix C](#appendix-c-prior-art)). **Measured here, the first form cost more**: 15% on busybox on average and 1.5% on Python, because a load through a global address on a 64-bit memory is bounds-checked **[P1]**. Reading the flag from a Wasm global brings that to 4–6% and under 1%.
-
-The form of the poll is therefore open ([`arch-plan.md`](arch-plan.md), issue M0-20). The leading candidate removes the compiled-in poll altogether: Wasmtime already checks an epoch counter at every loop header and function entry, and the code it generates for the slow path of that check can call libc's `__submilli_signal_poll` when a signal is pending. The handler still runs as Wasm called from Wasm, so there is still no host frame under it and it can still interrupt a compute loop. What is given up is independence from the engine: the mechanism lives in the Wasmtime fork. It differs from running the handler inside the epoch hook, which the third point rejects, because the hook itself only yields; the call to the handler is made by generated code after the hook returns.
+Compiled-in loop-header polls were measured first and rejected ([`arch-plan.md`](arch-plan.md) issue M0-20, **[P1]**): reading `signal_pending` from memory through `submilli.__kernel_block` added +15.1% retired instructions on busybox (+24.7% worst) and +1.5% on Python because 64-bit loads are bounds-checked; a fixed memory address cost +6.6%; an imported Wasm global cost +6.0% and +0.6%; a module-defined global cost +3.8% and +0.7%. Moving the poll to the cold slow path of Wasmtime's existing epoch check leaves the fast path untouched (−4.5% average / +0.4% worst on busybox, +0.6% on Python) while keeping binaries free of poll instructions. A handler that jumps back into the very function it interrupted is caught only where the compiler already emitted a `try_table`, because a call-free loop has none.
 
 ### 10.2 Default actions and faults
 
@@ -835,7 +833,7 @@ The ABI changes are made first, so that the build pipeline is rebuilt once ([`ar
 | Syscall imports | module `wali` | module `linux`. The imports were never compatible with the WALI specification, and the name implied they were. |
 | Atomics | stripped at compile time; libc compare-exchange is a plain load and store | real Wasm atomic instructions on the unshared memory; `wait`/`notify` not allowed |
 | Default features | the patch enables its feature list only when no CPU is named, and the compiler driver always names one | atomics, bulk memory, tail calls, SIMD, extended constants and exceptions set explicitly for the target |
-| Signals | the kernel calls the handler from host code with null `siginfo` | libc delivers inside Wasm: `signal_pending`, `SYS_sigdeliver`, a kernel-built frame, `rt_sigreturn`, loop polls, restart code, real `sigaltstack`, a compact `ucontext` |
+| Signals | the kernel calls the handler from host code with null `siginfo` | libc delivers inside Wasm: `signal_pending`, `SYS_sigdeliver`, a kernel-built frame, `rt_sigreturn`, engine-safepoint polls, restart code, real `sigaltstack`, a compact `ucontext` |
 | Stack | leaf functions use a 128-byte red zone; the main stack sits after the data | no red zone; the main stack is first in the image, so an overflow faults on page 0 |
 | Kernel block | a thread-local array in libc, found through an exported offset; a kernel global only in dynamic links | allocated by the kernel; its address is the imported global `submilli.__kernel_block` in every link mode; gains a handler-depth field |
 | Indirect calls | plain `call_indirect` | gated; `submilli.dyncall_<sig>` imports; `DYN_BASE`; return sentinel |
@@ -851,8 +849,8 @@ Target header flags, a 32-bit field:
 | Bit | Name | Set by |
 |---|---|---|
 | 0 | `FORK_INSTRUMENTED` | postlink, when any function was instrumented |
-| 1 | `SIGNAL_POLLS` | postlink, unless opted out |
-| 2 | `DYNCALL_MAY_FORK` | postlink, with `--dyncall-may-fork` |
+| 1 | *(reserved, zero)* | — (`SIGNAL_POLLS` removed in M0-20) |
+| 2 | `DYNCALL_MAY_FORK` | `wasm-ld` / postlink, with `--dyncall-may-fork` |
 | 3 | `FORK_FROM_TABLE` | postlink, when a function that can reach `fork` is in the module's function table |
 
 There is no flag for gating. Every v2 module is gated, so a flag would carry no information.
@@ -865,7 +863,7 @@ Source of truth (I11):
 
 ## 15. Wasmtime integration
 
-WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not as a patch against one crate's tarball. The codegen change below is outside that crate.
+WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not as a patch against one crate's tarball. The codegen changes below live in `wasmtime-internal-cranelift`.
 
 | Change | Status in this architecture |
 |---|---|
@@ -875,6 +873,7 @@ WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not
 | Growing memory and tables from a synchronous host function | removed; the address space no longer grows through Wasmtime |
 | Honouring the custom memory creator for host-created memories | added; `hostmem` owns the mappings |
 | Fault-safe `memory.copy`, `memory.fill`, `memory.init`, in host calls and in inlined copies | added; required for enforced page protection ([6.2](#62-page-protection)) |
+| Calling `__submilli_signal_poll` from the cold slow path of the epoch check when requested on the Store | added; delivers handled signals into compute loops with zero fast-path overhead ([10.1](#101-delivery-runs-inside-wasm)) |
 
 Rules:
 
@@ -915,7 +914,7 @@ Experiments E1–E9 are in `spikes/arch-exp` and were run on macOS arm64 (16 KiB
 | E6 | What does a Store per process cost, and is it reclaimed? | 39–47 µs to create a Store and memory, instantiate static busybox with 89 imports from a shared Linker, and drop. RSS flat over 20,000 iterations. In one Store: 11–18 KiB retained per instance. |
 | E7 | What is `Send`/`Sync`? | `Store<T: Send>` is `Send`; `Engine`, `Module` and `Linker<T>` are `Send + Sync`. |
 | E9 | Can Wasm → host → Wasm recursion overflow the host stack? | Yes. Wasmtime aborts the process: "execution on async fiber has overflowed its stack". Shown at the API level, not yet from a guest binary. |
-| P1 | What do the v2 loop poll and the indirect-call gate cost? | `spikes/poll-gate-cost`, on existing binaries rewritten to add them; extra instructions executed. Poll with the flag in memory: busybox +15% (worst +25%), Python +1.5%. Flag in an imported Wasm global: +6.0% and +0.6%. Flag in a global the module defines: +3.8% and +0.7%. Gate: +1.2% (worst +9%) and +2.2%. Time overhead was about two thirds of these, measured under load. |
+| P1 | What do the v2 loop poll and the indirect-call gate cost? | `spikes/poll-gate-cost`, on existing binaries rewritten to add them; extra instructions executed. Poll with the flag in memory: busybox +15.1% (worst +24.7%), Python +1.5%. Flag at a fixed address: +6.6% (worst +12.2%). Flag in an imported Wasm global: +6.0% and +0.6%. Flag in a global the module defines: +3.8% and +0.7%. Engine safepoint (chosen in M0-20): busybox −4.5% (worst +0.4%), Python +0.6%. Gate: +1.2% (worst +9.4%) and +2.2%. Time overhead was about two thirds of these, measured under load. |
 | P2 | What does a gate cost on one indirect call? | `postlink/0.1.0/tests/gate-cost.sh` in the toolchain repository: a loop of calls through a pointer to a function that adds one, under Wasmtime 49 on Apple silicon, counted per iteration. Without the gate 27.9 instructions and 4.3 cycles; with it 53.0 and 7.4. A gate whose table branch is a plain call and not a tail call costs the same: 54.0 and 7.0. |
 | P3 | What would `--dyncall-may-fork` cost real programs? | `postlink --dyncall-report` on BusyBox 1.37 (static), bash 5.3 and CPython 3.13, built from the packages recipes with the 0.1 compiler, the v2 libc and the M0-12 `postlink`. Instrumented functions without and with the flag: 335 and 1,075 of 1,867; 1,816 and 1,816 of 2,349; 5,615 and 5,618 of 6,431. Code section from the linker, without the flag, with it: 0.64, 0.70, 1.13 MB; 1.19, 2.15, 2.15 MB; 3.27, 6.79, 6.79 MB. |
 | S1 | Does host page aliasing work across Stores? | `spikes/shm-alias`, test T1: two Stores with private memories and one aliased object; atomic increments from two host threads lose no updates. |
@@ -956,14 +955,15 @@ What is kept open:
 
 | # | Question | Decided by |
 |---|---|---|
-| 1 | The form of the loop poll. The form first specified costs 15% on busybox **[P1]**. The candidates are a poll made by the engine at its own preemption check, and a compiled-in poll that reads a Wasm global. | plan issue M0-20 |
-| 2 | Is the SoftFloat port acceptable after an audit, or is a different base needed? | M4 |
-| 3 | Is an overcommit valve (`commit_ratio`) needed in practice? | experience after M3 |
-| 4 | Is a borrowed-address-space `vfork` worth adding for programs that call `fork` then `exec` directly? | measurement after M3 |
-| 5 | Daemon control protocol: our own, or compatible with an existing container-runtime interface? | M8 |
-| 6 | The on-disk compilation cache in a daemon: who owns the directory, whether OSes share it, and how it is evicted | M8-11 |
-| 7 | Enforced protection and stack-overflow behaviour on Linux (x86-64 and arm64) | M3 |
-| 8 | Whether to advertise optional RISC-V extensions (Zba, Zbb) once a consumer benefits | M4 |
-| 9 | How many host mappings a large OS creates, against `vm.max_map_count` | M3 |
-| 10 | Real demand for parallel threads within a process | product |
-| 11 | JavaScript: V8's simulator build, V8 on the kernel's RV64 interpreter, or an engine with a portable interpreter; and whether libuv's spawn path can use `posix_spawn` in the packaged version | M4-17 |
+| 1 | Is the SoftFloat port acceptable after an audit, or is a different base needed? | M4 |
+| 2 | Is an overcommit valve (`commit_ratio`) needed in practice? | experience after M3 |
+| 3 | Is a borrowed-address-space `vfork` worth adding for programs that call `fork` then `exec` directly? | measurement after M3 |
+| 4 | Daemon control protocol: our own, or compatible with an existing container-runtime interface? | M8 |
+| 5 | The on-disk compilation cache in a daemon: who owns the directory, whether OSes share it, and how it is evicted | M8-11 |
+| 6 | Enforced protection and stack-overflow behaviour on Linux (x86-64 and arm64) | M3 |
+| 7 | Whether to advertise optional RISC-V extensions (Zba, Zbb) once a consumer benefits | M4 |
+| 8 | How many host mappings a large OS creates, against `vm.max_map_count` | M3 |
+| 9 | Real demand for parallel threads within a process | product |
+| 10 | JavaScript: V8's simulator build, V8 on the kernel's RV64 interpreter, or an engine with a portable interpreter; and whether libuv's spawn path can use `posix_spawn` in the packaged version | M4-17 |
+
+Settled: loop-header signal polls use engine safepoints on the cold slow path of Wasmtime's epoch check (`arch-plan.md` issue M0-20; see [10.1](#101-delivery-runs-inside-wasm) and **[P1]**).

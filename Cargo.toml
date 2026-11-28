@@ -23,3 +23,4 @@ arithmetic_side_effects = "deny"
 
 [patch.crates-io]
 wasmtime = { path = "vendor/wasmtime-49.0.6" }
+wasmtime-internal-cranelift = { path = "vendor/wasmtime-internal-cranelift-49.0.6" }

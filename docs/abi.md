@@ -68,7 +68,7 @@ The value of `memory.size` is unspecified. Programs learn about their address sp
 ### 2.2 Code generation rules
 
 - **The C stack** lives in linear memory and grows down. `__stack_pointer` is 16-byte aligned at every call.
-- **No red zone (v2).** Nothing below `__stack_pointer` is live. A function that uses stack memory lowers `__stack_pointer` first, including leaf functions. Signal delivery and the polls of [section 10](#10-signals) write below the stack pointer at arbitrary loop headers.
+- **No red zone (v2).** Nothing below `__stack_pointer` is live. A function that uses stack memory lowers `__stack_pointer` first, including leaf functions. Signal delivery ([section 10](#10-signals)) writes below the stack pointer at arbitrary preemption safepoints (loop headers and function entries).
 - **One function table**, with 64-bit indices, named `__indirect_function_table`. The linker places functions from index 2. The table never reaches `DYN_BASE` entries.
 - **The image starts at 64 KiB**, so page 0 is never mapped.
 - **The main stack comes first (v2).** In a statically linked program the main thread's stack is the lowest part of the image, directly above page 0, so an overflow faults instead of overwriting data. Its size is set at link time (`-z stack-size`, default 1 MiB). In a dynamically linked program the kernel allocates the main stack (8 MiB) with an unmapped page below it.
@@ -93,7 +93,7 @@ All integers are little-endian.
 | Bit | Flag | Set when | The kernel uses it to |
 |---:|---|---|---|
 | 0 | `FORK_INSTRUMENTED` | `postlink` instrumented at least one function for `fork` | refuse `fork` from a process whose modules lack it |
-| 1 | `SIGNAL_POLLS` | `postlink` inserted loop polls (the default) | report it; no behaviour depends on it |
+| 1 | *(reserved, zero)* | — | rejected if set (`SIGNAL_POLLS` removed in M0-20) |
 | 2 | `DYNCALL_MAY_FORK` | the module was linked with `--dyncall-may-fork` ([12.6](#126-fork-and-dynamic-code)) | allow `fork` under RV64 frames ([8.3](#83-when-fork-is-refused)) |
 | 3 | `FORK_FROM_TABLE` | `postlink` found a function that can reach `fork` in the function table | name the module when it refuses such a `fork` |
 
@@ -121,7 +121,7 @@ An import from `submilli` or `linux` that this document does not define makes ex
 |---|---|---|
 | `_start` | `(func)` | the kernel: process entry and `fork` re-entry ([4](#4-process-start), [8](#8-fork)) |
 | `__submilli_thread_start` | `(func (param i64))` | the kernel: thread entry ([7](#7-threads)) |
-| `__submilli_signal_poll` | `(func)` | `postlink`'s loop polls; the kernel, on behalf of RV64 code ([10](#10-signals)). **v2.** |
+| `__submilli_signal_poll` | `(func)` | libc's syscall epilogue; the engine's preemption check; the kernel, on behalf of RV64 code ([10](#10-signals)). **v2.** |
 | `__stack_pointer` | `(global (mut i64))` | the kernel |
 | `__tls_base` | `(global (mut i64))` | the kernel |
 | `__wasm_init_tls` | `(func (param i64))` | libc, and the kernel for libraries |
@@ -441,35 +441,36 @@ Behaviour:
 - **Default actions**: terminate, stop, continue and ignore are carried out by the kernel, at any syscall and at any preemption. `SIGKILL`, `SIGSTOP` and an unhandled `SIGINT` therefore take effect inside any loop.
 - **Faults**: a signal caused by a trap ([`arch.md` §3.5](arch.md#35-the-fault-boundary)) always takes its default action. The Wasm stack is gone after a trap, so a handler for it cannot run.
 
-### 10.2 The pending flag
+### 10.2 Polling and engine safepoints
 
 `signal_pending` in the kernel block is non-zero when the thread has an unblocked signal whose action is a handler.
 
-- Only the kernel writes it. It does so when a syscall returns and when the thread's time slice ends.
-- It is set only while `state` is *running* ([8.1](#81-the-sequence)).
+- Only the kernel writes it. It does so when a syscall returns and when a preempted thread is resumed.
+- It is set, and engine polls are requested, only while `state` is *running* ([8.1](#81-the-sequence)). No poll runs during a `fork` unwind or rewind.
 
-Code checks the flag in two places and, when it is set, calls `__submilli_signal_poll()`:
+`__submilli_signal_poll()` is reached in two ways:
 
-| Place | Inserted by | Purpose |
+| Place | Mechanism | Purpose |
 |---|---|---|
-| after every syscall import returns ([5.5](#55-the-restart-code)) | libc | a signal raised by the syscall itself, or one that interrupted it, is handled before the wrapper returns |
-| at every loop header | `postlink` | a handler can interrupt a loop that makes no syscalls |
+| after every syscall import returns ([5.5](#55-the-restart-code)) | libc checks `kernel_block->signal_pending` | a signal raised by the syscall itself, or one that interrupted it, is handled before the wrapper returns |
+| at loop headers and function entries | the engine's epoch preemption check | a handler can interrupt a compute loop that makes no syscalls, with zero instructions added to guest binaries |
 
-**The loop poll is under review; do not implement it yet.** Measured on busybox, the form below executes 15% more instructions on average and 25% at worst, because a load through a global address on a 64-bit memory is bounds-checked. Plan issue M0-20 decides between two replacements: the engine calling `__submilli_signal_poll` at its own preemption check, so that binaries carry no poll at all, or a poll that reads the flag from a Wasm global. The check after syscalls is not affected.
+When the kernel resumes a thread whose `state` is *running* and that has an unblocked handled signal pending, it requests a signal poll on the Store. Wasmtime already checks the epoch counter at every function entry and loop header; its fast path is unchanged. On the cold slow path, after `new_epoch` returns, Cranelift-generated code checks whether a poll was requested and calls the module's `__submilli_signal_poll` as an ordinary Wasm call (emitting `try_call` when inside a `try_table` region).
 
-The loop poll as first specified is these instructions, at the start of each loop body:
+- Binaries carry no compiled-in loop-poll instructions.
+- In a position-independent module other than libc, `__submilli_signal_poll` is the import `env.__submilli_signal_poll` (`() -> ()`). `postlink` appends that import when the module lacks it, and the kernel's dynamic linker binds it directly to libc's exported Wasm function so no host frame sits under a handler.
+- RV64 code has no Wasm safepoints. The kernel calls `__submilli_signal_poll` on its behalf when an `ecall` returns and when a time slice ends, if `signal_pending` is set.
+- **Known limit:** a handler that jumps back into the very function it interrupted is caught only where the compiler already expected a jump, because a loop with no calls is not inside any `try_table`.
 
-```wat
-global.get $__kernel_block     ;; the import submilli.__kernel_block
-i32.load offset=4              ;; signal_pending
-if
-  call $__submilli_signal_poll
-end
-```
+Measured on 2026-11-28 (`spikes/poll-gate-cost`, macOS arm64, extra retired instructions relative to an unpolled binary across nine busybox and six Python workloads):
 
-- A module linked with polls has the `SIGNAL_POLLS` flag. A module linked without them receives handled signals only at syscalls.
-- In a library, `__submilli_signal_poll` is the import `env.__submilli_signal_poll`.
-- RV64 code has no polls. The kernel calls `__submilli_signal_poll` on its behalf when an `ecall` returns and when a time slice ends, if the flag is set.
+| Form of the poll | busybox, average | busybox, worst | Python, average |
+|---|---|---|---|
+| compiled-in: flag in the kernel block, reached through `submilli.__kernel_block` | +15.1% | +24.7% | +1.5% |
+| compiled-in: flag at a fixed memory address | +6.6% | +12.2% | not run |
+| compiled-in: flag in an imported Wasm global | +6.0% | +11.7% | +0.6% |
+| compiled-in: flag in a global the module defines | +3.8% | +8.0% | +0.7% |
+| **engine safepoint (chosen)** | **−4.5%** | **+0.4%** | **+0.6%** |
 
 ### 10.3 Delivery
 
@@ -699,7 +700,7 @@ At `execve` the kernel loads the main program and, breadth first, every library 
 
 ### 13.3 What version 2 changes for libraries
 
-- Libraries are gated ([12.1](#121-the-gate)) and polled ([10.2](#102-the-pending-flag)) like any module. They import `env.__submilli_signal_poll` from libc.
+- Libraries are gated ([12.1](#121-the-gate)) like any module, and polled at engine safepoints ([10.2](#102-polling-and-engine-safepoints)). Every position-independent module other than libc imports `env.__submilli_signal_poll` (`postlink` appends the import when absent), which the kernel binds directly to libc's definition.
 - Libraries reach the kernel block through `submilli.__kernel_block`, as before; statically linked programs now do the same.
 - `fork` across libraries follows [8.2](#82-what-postlink-instruments) and [8.3](#83-when-fork-is-refused).
 
@@ -740,7 +741,7 @@ At `execve` the kernel loads the main program and, breadth first, every library 
 | Area | Version 1 | Version 2 | Plan issue |
 |---|---|---|---|
 | Syscall import module | `wali` | `linux` | M0-02 |
-| Target header | major 1; 8-bit flags at offset 9; one flag | major 2; 32-bit flags at offset 12; four flags | M0-02, M0-03 |
+| Target header | major 1; 8-bit flags at offset 9; one flag | major 2; 32-bit flags at offset 12; three flags | M0-02, M0-03, M0-20 |
 | Default features | never applied by the compiler driver | atomics, tail calls, SIMD, extended constants, exceptions on by default | M0-05 |
 | Red zone | 128 bytes below the stack pointer used by leaf functions | none | M0-05 |
 | Main stack | after the data | first in the image, above page 0 | M0-05 |
@@ -748,7 +749,7 @@ At `execve` the kernel loads the main program and, breadth first, every library 
 | Kernel block | a thread-local array in libc; found through an exported offset | allocated by the kernel; found through `submilli.__kernel_block` in every link mode | M0-02, M0-07, M0-13 |
 | Kernel block fields | `sig_depth` absent | `sig_depth` at offset 40 | M0-02, M0-09 |
 | Fork frame buffer | 512 KiB per thread at creation | allocated at the thread's first `fork` | M3-07 |
-| Signals | the kernel called `__submilli_signal_deliver` from host code | `signal_pending`, `SYS_sigdeliver`, a kernel-built frame, `rt_sigreturn(frame)`, loop polls, the restart code | M0-09, M0-10, M0-11 |
+| Signals | the kernel called `__submilli_signal_deliver` from host code | `signal_pending`, `SYS_sigdeliver`, a kernel-built frame, `rt_sigreturn(frame)`, engine-safepoint polls, the restart code | M0-09, M0-11, M0-20 |
 | `ucontext_t`, `mcontext_t` | arm64's | compact ([10.5](#105-structures-and-constants)) | M0-09 |
 | `jmp_buf` | words 2 and 3 unused | word 2 holds `sig_depth` | M0-09 |
 | Indirect calls | plain `call_indirect` | gated; `submilli.dyncall_<sig>` | M0-12 |
@@ -763,12 +764,11 @@ At `execve` the kernel loads the main program and, breadth first, every library 
 
 | # | Point | Decided by |
 |---|---|---|
-| 1 | The form of the loop poll. The specified form is too expensive ([10.2](#102-the-pending-flag)). A kernel block at a fixed address was also measured and is not the answer: it costs as much as a flag in a Wasm global and would rule out parallel threads. | plan issue M0-20, before M0-19 |
-| 2 | Whether a handler must be able to jump back into the very function it interrupted. Today that works only where the compiler already expected a jump, because a loop with no calls is not inside any `try_table`. | M0-20 states the limit; a fix would need polls emitted by the compiler |
-| 3 | The frame buffer is a fixed size, and a `fork` from a very deep stack ends the process. A buffer that grows would need the instrumented code to ask the kernel for more. | experience with real programs |
-| 4 | `POSIX_SPAWN_SETSCHEDPARAM` and `SETSCHEDULER` are rejected. | first program that needs them |
-| 5 | Whether the size of the main stack should follow `RLIMIT_STACK` instead of being fixed at link time. The kernel sets `__stack_pointer` before `_start`, so this can change without rebuilding binaries. | M3 |
+| 1 | The frame buffer is a fixed size, and a `fork` from a very deep stack ends the process. A buffer that grows would need the instrumented code to ask the kernel for more. | experience with real programs |
+| 2 | `POSIX_SPAWN_SETSCHEDPARAM` and `SETSCHEDULER` are rejected. | first program that needs them |
+| 3 | Whether the size of the main stack should follow `RLIMIT_STACK` instead of being fixed at link time. The kernel sets `__stack_pointer` before `_start`, so this can change without rebuilding binaries. | M3 |
 
 Settled by measurement on 2026-11-28 (`spikes/poll-gate-cost`; extra instructions executed, on rewritten v1 binaries, macOS arm64):
 
+- **Loop polls use engine safepoints (M0-20); compiled-in polls (M0-10) and `SIGNAL_POLLS` are dropped.** Compiled-in polls cost +15.1% on busybox (+24.7% worst) and +1.5% on Python with the flag in memory, +6.6% at a fixed address, +6.0% in an imported global, and +3.8% in a defined global. Calling `__submilli_signal_poll` from the cold slow path of Wasmtime's epoch check leaves the fast path untouched (−4.5% average / +0.4% worst on busybox, +0.6% on Python) with no host frame under the handler. Jumping out of a handler back into the very function it interrupted remains limited to sites already covered by a `try_table` ([10.2](#102-polling-and-engine-safepoints)); lifting that limit would need compiler-emitted polls.
 - **The gate is accepted as specified.** It costs 1.2% on busybox on average, 9% on `sort`, where nearly all the work is comparison callbacks, and 2.2% on Python. If that ever matters, Wasmtime can inline the gates.
