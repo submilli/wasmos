@@ -1,0 +1,104 @@
+name: Release ABI
+
+on:
+  push:
+    tags:
+      - "abi-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-abi:
+    name: Verify and publish wasmos-abi release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify generated syscall outputs match checked-in files
+        run: |
+          python3 crates/abi/syscalls/generate.py --check
+          python3 crates/abi/syscalls/generate.py
+          git diff --exit-code crates/abi/src/syscalls.rs crates/abi/include/bits/linux_syscalls.h
+
+      - name: Verify tag matches crates/abi/Cargo.toml version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          tag = os.environ["TAG"]
+          if not tag.startswith("abi-v"):
+              raise SystemExit(f"unexpected tag format: {tag}")
+          tag_ver = tag[len("abi-v"):]
+          tag_base = tag_ver.split("-", 1)[0]
+
+          cargo_toml = pathlib.Path("crates/abi/Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_toml, re.MULTILINE)
+          if not m:
+              raise SystemExit("could not find explicit version in crates/abi/Cargo.toml")
+          crate_ver = m.group(1)
+          if crate_ver != tag_base:
+              raise SystemExit(
+                  f"tag {tag} (base {tag_base}) does not match crates/abi/Cargo.toml version {crate_ver}"
+              )
+          print(f"Verified tag {tag} matches crates/abi version {crate_ver}")
+          PY
+
+      - name: Vendor and patch Wasmtime (for workspace resolution)
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Test wasmos-abi crate
+        run: cargo test -p wasmos-abi
+
+      - name: Package ABI release artifacts and checksums
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#abi-v}"
+          STAGE="dist/stage/wasmos-abi-${VERSION}"
+          mkdir -p "${STAGE}/include/bits" "${STAGE}/syscalls" "${STAGE}/docs"
+          cp crates/abi/include/bits/linux_syscalls.h "${STAGE}/include/bits/"
+          cp crates/abi/syscalls/syscall.h.in "${STAGE}/syscalls/"
+          cp crates/abi/syscalls/generate.py "${STAGE}/syscalls/"
+          cp docs/abi.md "${STAGE}/docs/"
+
+          ARCHIVE="wasmos-abi-${VERSION}.tar.gz"
+          tar -C dist/stage --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
+            -czf "dist/${ARCHIVE}" "wasmos-abi-${VERSION}"
+          cp crates/abi/include/bits/linux_syscalls.h dist/linux_syscalls.h
+
+          (
+            cd dist
+            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+            sha256sum linux_syscalls.h > linux_syscalls.h.sha256
+            cat "${ARCHIVE}.sha256" linux_syscalls.h.sha256 | sort > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Create GitHub Release (if not exists) and upload ABI artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#abi-v}"
+          PRERELEASE_FLAG=""
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" \
+              --title "wasmos-abi ${TAG}" \
+              --generate-notes \
+              ${PRERELEASE_FLAG}
+          fi
+          gh release upload "${TAG}" \
+            "dist/wasmos-abi-${VERSION}.tar.gz" \
+            "dist/wasmos-abi-${VERSION}.tar.gz.sha256" \
+            dist/linux_syscalls.h \
+            dist/linux_syscalls.h.sha256 \
+            dist/SHA256SUMS \
+            --clobber

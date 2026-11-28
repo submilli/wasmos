@@ -669,4 +669,16 @@ mod tests {
         assert_eq!(Errno::from_raw(133), Some(Errno::Ehwpoison));
         assert_eq!(Errno::from_raw(41), None);
     }
+
+    #[test]
+    fn crate_version_matches_target_abi_major_and_minor() {
+        assert_eq!(
+            env!("CARGO_PKG_VERSION_MAJOR").parse::<u16>(),
+            Ok(TARGET_ABI_MAJOR)
+        );
+        assert_eq!(
+            env!("CARGO_PKG_VERSION_MINOR").parse::<u16>(),
+            Ok(TARGET_ABI_MINOR)
+        );
+    }
 }
