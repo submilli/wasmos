@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 wasmos-abi = { path = "../abi" }
-wasmtime = { version = "49.0", default-features = false, features = ["cranelift", "runtime", "std", "async", "gc", "gc-drc"] }
+wasmtime = { version = "49.0", default-features = false, features = ["cranelift", "runtime", "std", "async", "gc", "gc-drc", "parallel-compilation"] }
 async-trait = "0.1"
 base64 = "0.22"
 futures = { version = "0.3", default-features = false, features = ["executor", "std"] }
