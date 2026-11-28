@@ -1,0 +1,79 @@
+rep 1/2 done
+rep 2/2 done
+
+ins (billions of instructions), baseline subtracted, best of 2; overhead relative to base
+workload                   base            poll-imp           poll-gimp           poll-gdef
+sha256          49.94    +0.0%     62.25   +24.6%     55.78   +11.7%     53.40    +6.9%
+gzip            32.56    +0.0%     37.84   +16.2%     33.84    +3.9%     33.32    +2.3%
+sort            28.55    +0.0%     33.08   +15.8%     30.93    +8.3%     30.22    +5.8%
+sortn           38.53    +0.0%     47.71   +23.8%     42.46   +10.2%     41.61    +8.0%
+awk             68.05    +0.0%     70.52    +3.6%     68.83    +1.2%     68.62    +0.8%
+sh              70.67    +0.0%     83.29   +17.9%     75.30    +6.5%     74.02    +4.7%
+grep            67.48    +0.0%     73.17    +8.4%     69.42    +2.9%     68.73    +1.8%
+sed             55.77    +0.0%     61.36   +10.0%     57.68    +3.4%     56.84    +1.9%
+wc              60.27    +0.0%     74.06   +22.9%     65.68    +9.0%     62.79    +4.2%
+total          471.83    +0.0%    543.29   +15.1%    499.92    +6.0%    489.54    +3.8%
+
+cyc (billions of cycles), baseline subtracted, best of 2; overhead relative to base
+workload                   base            poll-imp           poll-gimp           poll-gdef
+sha256           6.77    +0.0%      7.06    +4.3%      6.92    +2.1%      6.92    +2.2%
+gzip             6.87    +0.0%      6.80    -1.1%      6.83    -0.6%      6.89    +0.2%
+sort             6.22    +0.0%      8.11   +30.5%      8.59   +38.2%      7.54   +21.3%
+sortn            8.51    +0.0%     10.11   +18.8%      7.58   -10.9%      8.25    -3.0%
+awk             11.09    +0.0%     11.58    +4.3%     11.20    +0.9%     11.18    +0.7%
+sh               9.56    +0.0%     11.74   +22.8%     10.44    +9.2%     10.34    +8.2%
+grep            10.57    +0.0%     10.18    -3.7%      9.75    -7.8%      9.81    -7.2%
+sed              8.59    +0.0%      9.12    +6.2%      8.82    +2.7%      9.00    +4.7%
+wc               7.27    +0.0%      9.62   +32.3%      8.14   +11.9%      7.69    +5.7%
+total           75.47    +0.0%     84.33   +11.7%     78.28    +3.7%     77.61    +2.8%
+
+real (seconds), baseline subtracted, best of 2; overhead relative to base
+workload                   base            poll-imp           poll-gimp           poll-gdef
+sha256           1.72    +0.0%      1.72    +0.0%      1.71    -0.6%      1.70    -1.2%
+gzip             1.67    +0.0%      1.65    -1.2%      1.68    +0.6%      1.77    +6.0%
+sort             2.39    +0.0%      3.69   +54.4%      5.48  +129.3%      4.27   +78.7%
+sortn            4.22    +0.0%      8.70  +106.2%      1.93   -54.3%      3.52   -16.6%
+awk              2.87    +0.0%      3.24   +12.9%      2.92    +1.7%      2.90    +1.0%
+sh               2.47    +0.0%      3.77   +52.6%      2.72   +10.1%      2.65    +7.3%
+grep             3.76    +0.0%      2.58   -31.4%      2.48   -34.0%      2.60   -30.9%
+sed              2.08    +0.0%      2.12    +1.9%      2.16    +3.8%      2.10    +1.0%
+wc               1.86    +0.0%      2.43   +30.6%      2.08   +11.8%      1.96    +5.4%
+total           23.04    +0.0%     29.90   +29.8%     23.16    +0.5%     23.47    +1.9%
+
+largest run-to-run variation in instructions for base: 0.13%
+rep 1/2 done
+rep 2/2 done
+
+ins (billions of instructions), baseline subtracted, best of 2; overhead relative to py-base
+workload                py-base             py-poll             py-gimp             py-gdef
+loops           56.44    +0.0%     56.92    +0.8%     56.66    +0.4%     56.64    +0.4%
+objects         46.34    +0.0%     46.82    +1.0%     46.56    +0.5%     46.54    +0.4%
+containers       9.92    +0.0%     10.01    +0.9%      9.98    +0.7%     10.01    +1.0%
+strings         14.02    +0.0%     14.31    +2.1%     14.10    +0.6%     14.19    +1.2%
+json            18.68    +0.0%     19.40    +3.8%     18.93    +1.4%     18.93    +1.3%
+regex           13.33    +0.0%     13.71    +2.9%     13.48    +1.1%     13.45    +0.9%
+total          158.72    +0.0%    161.17    +1.5%    159.71    +0.6%    159.78    +0.7%
+
+cyc (billions of cycles), baseline subtracted, best of 2; overhead relative to py-base
+workload                py-base             py-poll             py-gimp             py-gdef
+loops            8.44    +0.0%      8.63    +2.2%      8.55    +1.2%      8.45    +0.1%
+objects          7.34    +0.0%      7.43    +1.2%      7.26    -1.1%      7.26    -1.1%
+containers       1.59    +0.0%      1.63    +2.8%      1.70    +7.1%      1.74    +9.4%
+strings          2.17    +0.0%      2.05    -5.5%      2.04    -5.9%      2.30    +6.2%
+json             3.27    +0.0%      3.27    -0.0%      3.19    -2.3%      3.18    -2.8%
+regex            2.16    +0.0%      2.17    +0.4%      2.12    -1.9%      2.09    -3.0%
+total           24.97    +0.0%     25.17    +0.8%     24.86    -0.4%     25.02    +0.2%
+
+real (seconds), baseline subtracted, best of 2; overhead relative to py-base
+workload                py-base             py-poll             py-gimp             py-gdef
+loops            2.17    +0.0%      2.55   +17.5%      2.21    +1.8%      2.17    -0.0%
+objects          2.01    +0.0%      1.93    -4.0%      1.88    -6.5%      1.89    -6.0%
+containers       0.42    +0.0%      0.45    +7.1%      0.48   +14.3%      0.50   +19.0%
+strings          0.55    +0.0%      0.52    -5.5%      0.51    -7.3%      0.66   +20.0%
+json             0.85    +0.0%      0.85    +0.0%      0.81    -4.7%      0.82    -3.5%
+regex            0.56    +0.0%      0.57    +1.8%      0.54    -3.6%      0.54    -3.6%
+total            6.56    +0.0%      6.87    +4.7%      6.43    -2.0%      6.58    +0.3%
+
+largest run-to-run variation in instructions for py-base: 0.46%
+
+[exited with code 0]

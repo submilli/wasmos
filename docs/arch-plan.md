@@ -9,12 +9,18 @@ This is the work that takes the code from its current state to [`arch.md`](arch.
 - **Repositories:** `K` is this repository (kernel), `T` is `wasmos-pkgs/toolchain`, `P` is `wasmos-pkgs/packages`.
 - **Sizes** are relative: `XS` a trivial change; `S` one pull request; `M` a few pull requests; `L` a subsystem; `XL` must be split into the listed parts before starting.
 - **Status** of every issue is in the [status board](#status-board), and nowhere else. To pick the next task, take the first `ready` row there.
+- **Model** is the model recommended for the agent that does the issue, shown on the board and on each issue. Claude Fable 5.2 costs twice what Claude Opus 5.5 does per token (as of November 2026), so it is recommended only where the extra capability pays for itself:
+  - the issue still contains a design decision;
+  - a plausible but wrong implementation would pass the tests: concurrency, `unsafe` code, the sandbox boundary, rewriting binaries, changes inside Wasmtime;
+  - one change has to stay consistent across a large part of the kernel.
+
+  Everything else, where the issue is specified and tests decide whether it is right, is recommended for Opus 5.5. The recommendation is a default, not a rule: move an issue up when it turns out harder than it looked.
 
 ## Order of work
 
 | Milestone | Outcome | Depends on |
 |---|---|---|
-| **X** Fix now | Five confirmed defects closed, each with a regression test | nothing |
+| **X** Fix now | Confirmed defects closed, each with a regression test | nothing |
 | **M0** ABI v2 and the pipeline | Every published binary is ABI v2, built by one pipeline that also runs guest tests under the kernel. The current kernel supports v2 minimally. | nothing |
 | **M1** One Store per process | Process exit and exec return all host memory. A process fault no longer ends the OS. | M0-16, M0-18 |
 | **M2** vCPUs | An OS runs N processes in parallel under one kernel lock. | M1 |
@@ -44,166 +50,168 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 
 **X — Fix now**
 
-| Id | Issue | Size | Depends on | Status |
-|---|---|---|---|---|
-| X-01 | Real entropy | S | none | `done` |
-| X-02 | Contain host mounts | M | none | `done` |
-| X-03 | No allocation before the budget check | S | none | `done` |
-| X-04 | Scope registry credentials | S | none | `done` |
-| X-05 | Pipes release what is read | S | none | `done` |
+| Id | Issue | Size | Model | Depends on | Status |
+|---|---|---|---|---|---|
+| X-01 | Real entropy | S | — | none | `done` |
+| X-02 | Contain host mounts | M | — | none | `done` |
+| X-03 | No allocation before the budget check | S | — | none | `done` |
+| X-04 | Scope registry credentials | S | — | none | `done` |
+| X-05 | Pipes release what is read | S | — | none | `done` |
+| X-06 | Bind-mount reads by offset | S | Opus 5.5 | none | `ready` |
 
 **M0 — ABI v2 and the rebuild pipeline**
 
-| Id | Issue | Size | Depends on | Status |
-|---|---|---|---|---|
-| M0-01 | ABI v2 specification | M | none | `done` |
-| M0-02 | The `abi` crate is the source of truth | M | M0-01 | `done` |
-| M0-03 | Toolchain consumes the ABI from this repository | M | M0-02 | `ready` |
-| M0-04 | One toolchain | M | none | `ready` |
-| M0-05 | Compiler features and link checks | S | none | `done` |
-| M0-06 | Real atomics in libc | S | M0-05 | `ready` |
-| M0-07 | postlink foundations | M | M0-03 | `waiting` |
-| M0-08 | Rust target | S | M0-05 | `ready` |
-| M0-09 | Signals v2 in libc | M | M0-02 | `ready` |
-| M0-10 | Signal polls in postlink | M | M0-07, M0-09 | `waiting` |
-| M0-11 | Signals v2 in the kernel | M | M0-02 | `ready` |
-| M0-12 | Dynamic-call gate in postlink | M | M0-07 | `waiting` |
-| M0-13 | Minimal v2 support in the current kernel | S | M0-02 | `ready` |
-| M0-14 | `SYS_spawn` | M | M0-02 | `ready` |
-| M0-15 | Versioned, reproducible package pipeline | M | M0-04 | `waiting` |
-| M0-16 | Kernel CI and the conformance runner | M | none | `ready` |
-| M0-17 | Conformance content, first set | L | M0-16 | `waiting` |
-| M0-18 | Wasmtime as a fork, and the bounded host stack | M | none | `ready` |
-| M0-19 | Switch to v2 | S | M0-03 to M0-15 | `waiting` |
+| Id | Issue | Size | Model | Depends on | Status |
+|---|---|---|---|---|---|
+| M0-01 | ABI v2 specification | M | — | none | `done` |
+| M0-02 | The `abi` crate is the source of truth | M | — | M0-01 | `done` |
+| M0-03 | Toolchain consumes the ABI from this repository | M | Opus 5.5 | M0-02 | `ready` |
+| M0-04 | One toolchain | M | Opus 5.5 | none | `ready` |
+| M0-05 | Compiler features and link checks | S | — | none | `done` |
+| M0-06 | Real atomics in libc | S | Opus 5.5 | M0-05 | `ready` |
+| M0-07 | postlink foundations | M | Fable 5.2 | M0-03 | `waiting` |
+| M0-08 | Rust target | S | Opus 5.5 | M0-05 | `ready` |
+| M0-09 | Signals v2 in libc | M | Fable 5.2 | M0-02 | `ready` |
+| M0-10 | Signal polls in postlink | M | Opus 5.5 | M0-07, M0-09, M0-20 | `waiting` |
+| M0-11 | Signals v2 in the kernel | M | Fable 5.2 | M0-02 | `ready` |
+| M0-12 | Dynamic-call gate in postlink | M | Fable 5.2 | M0-07 | `waiting` |
+| M0-13 | Minimal v2 support in the current kernel | S | Opus 5.5 | M0-02 | `ready` |
+| M0-14 | `SYS_spawn` | M | Opus 5.5 | M0-02 | `ready` |
+| M0-15 | Versioned, reproducible package pipeline | M | Opus 5.5 | M0-04 | `waiting` |
+| M0-16 | Kernel CI and the conformance runner | M | Opus 5.5 | none | `ready` |
+| M0-17 | Conformance content, first set | L | Opus 5.5 | M0-16 | `waiting` |
+| M0-18 | Wasmtime as a fork, and the bounded host stack | M | Fable 5.2 | none | `ready` |
+| M0-19 | Switch to v2 | S | Opus 5.5 | M0-03 to M0-15, M0-20 | `waiting` |
+| M0-20 | Loop polls: engine safepoint spike and decision | M | Fable 5.2 | M0-18 | `waiting` |
 
 **M1 — One Store per process**
 
-| Id | Issue | Size | Depends on | Status |
-|---|---|---|---|---|
-| M1-01 | Separate kernel state from engine handles | L | M0-16 | `waiting` |
-| M1-02 | The syscall seam | M | M1-01 | `waiting` |
-| M1-03 | Move every handler behind the seam | XL | M1-02 | `waiting` |
-| M1-04 | Split the crates | M | M1-03 | `waiting` |
-| M1-05 | The fault boundary | M | M1-01 | `waiting` |
-| M1-06 | The OS object holds the kernel | M | M1-04 | `waiting` |
-| M1-07 | Shared Linker and explicit imports | S | M1-04 | `waiting` |
-| M1-08 | Process VMs | L | M1-06, M1-07 | `waiting` |
-| M1-09 | Fork into a new Store | M | M1-08 | `waiting` |
-| M1-10 | Exec builds before it destroys | M | M1-08 | `waiting` |
-| M1-11 | Remove what one Store needed | S | M1-08 | `waiting` |
-| M1-12 | Leak gate | S | M1-09, M1-10 | `waiting` |
+| Id | Issue | Size | Model | Depends on | Status |
+|---|---|---|---|---|---|
+| M1-01 | Separate kernel state from engine handles | L | Fable 5.2 | M0-16 | `waiting` |
+| M1-02 | The syscall seam | M | Fable 5.2 | M1-01 | `waiting` |
+| M1-03 | Move every handler behind the seam | XL | Opus 5.5 | M1-02 | `waiting` |
+| M1-04 | Split the crates | M | Opus 5.5 | M1-03 | `waiting` |
+| M1-05 | The fault boundary | M | Fable 5.2 | M1-01 | `waiting` |
+| M1-06 | The OS object holds the kernel | M | Fable 5.2 | M1-04 | `waiting` |
+| M1-07 | Shared Linker and explicit imports | S | Opus 5.5 | M1-04 | `waiting` |
+| M1-08 | Process VMs | L | Fable 5.2 | M1-06, M1-07 | `waiting` |
+| M1-09 | Fork into a new Store | M | Fable 5.2 | M1-08 | `waiting` |
+| M1-10 | Exec builds before it destroys | M | Opus 5.5 | M1-08 | `waiting` |
+| M1-11 | Remove what one Store needed | S | Opus 5.5 | M1-08 | `waiting` |
+| M1-12 | Leak gate | S | Opus 5.5 | M1-09, M1-10 | `waiting` |
 
 **M2 — vCPUs**
 
-| Id | Issue | Size | Depends on | Status |
-|---|---|---|---|---|
-| M2-01 | Thread states and wait queues | L | M1-06 | `waiting` |
-| M2-02 | Run queue and VM hand-off | M | M1-08, M2-01 | `waiting` |
-| M2-03 | N vCPU loops | M | M2-02 | `waiting` |
-| M2-04 | Timers and host events | M | M2-01 | `waiting` |
-| M2-05 | Per-socket wakeups | M | M2-01 | `waiting` |
-| M2-06 | Host epoch ticker and slices | S | M2-03 | `waiting` |
-| M2-07 | Blocking host operations off the lock | M | M2-03 | `waiting` |
-| M2-08 | CPU count the guest sees | S | M2-03 | `waiting` |
-| M2-09 | Idle and deadlock | S | M2-04 | `waiting` |
-| M2-10 | Concurrency tests | L | M2-03 | `waiting` |
-| M2-11 | Scheduler metrics | S | M2-03 | `waiting` |
+| Id | Issue | Size | Model | Depends on | Status |
+|---|---|---|---|---|---|
+| M2-01 | Thread states and wait queues | L | Fable 5.2 | M1-06 | `waiting` |
+| M2-02 | Run queue and VM hand-off | M | Fable 5.2 | M1-08, M2-01 | `waiting` |
+| M2-03 | N vCPU loops | M | Fable 5.2 | M2-02 | `waiting` |
+| M2-04 | Timers and host events | M | Opus 5.5 | M2-01 | `waiting` |
+| M2-05 | Per-socket wakeups | M | Opus 5.5 | M2-01 | `waiting` |
+| M2-06 | Host epoch ticker and slices | S | Opus 5.5 | M2-03 | `waiting` |
+| M2-07 | Blocking host operations off the lock | M | Fable 5.2 | M2-03 | `waiting` |
+| M2-08 | CPU count the guest sees | S | Opus 5.5 | M2-03 | `waiting` |
+| M2-09 | Idle and deadlock | S | Opus 5.5 | M2-04 | `waiting` |
+| M2-10 | Concurrency tests | L | Fable 5.2 | M2-03 | `waiting` |
+| M2-11 | Scheduler metrics | S | Opus 5.5 | M2-03 | `waiting` |
 
 **M3 — Memory model and fork**
 
-| Id | Issue | Size | Depends on | Status |
-|---|---|---|---|---|
-| M3-01 | Address spaces as VMAs | L | M1-03 | `waiting` |
-| M3-02 | `hostmem`: kernel-owned address spaces | L | M1-08 | `waiting` |
-| M3-03 | Fault-safe bulk memory operations | M | M3-02 | `waiting` |
-| M3-04 | Enforced protection | M | M3-01, M3-03 | `waiting` |
-| M3-05 | Commit accounting and the limit policy | M | M3-04 | `waiting` |
-| M3-06 | Fork by VMA | M | M3-01, M1-09 | `waiting` |
-| M3-07 | Lazy fork frame buffer | S | M3-01 | `waiting` |
-| M3-08 | Fork refusal rules | S | M3-06, M0-12 | `waiting` |
-| M3-09 | Fork and exec conformance | M | M3-06 | `waiting` |
+| Id | Issue | Size | Model | Depends on | Status |
+|---|---|---|---|---|---|
+| M3-01 | Address spaces as VMAs | L | Opus 5.5 | M1-03 | `waiting` |
+| M3-02 | `hostmem`: kernel-owned address spaces | L | Fable 5.2 | M1-08 | `waiting` |
+| M3-03 | Fault-safe bulk memory operations | M | Fable 5.2 | M3-02 | `waiting` |
+| M3-04 | Enforced protection | M | Fable 5.2 | M3-01, M3-03 | `waiting` |
+| M3-05 | Commit accounting and the limit policy | M | Opus 5.5 | M3-04 | `waiting` |
+| M3-06 | Fork by VMA | M | Opus 5.5 | M3-01, M1-09 | `waiting` |
+| M3-07 | Lazy fork frame buffer | S | Opus 5.5 | M3-01 | `waiting` |
+| M3-08 | Fork refusal rules | S | Opus 5.5 | M3-06, M0-12 | `waiting` |
+| M3-09 | Fork and exec conformance | M | Opus 5.5 | M3-06 | `waiting` |
 
 **M4 — Dynamic code (RV64)**
 
-| Id | Issue | Size | Depends on | Status |
-|---|---|---|---|---|
-| M4-01 | `rv64`: base interpreter | L | none | `ready` |
-| M4-02 | Atomics extension | S | M4-01 | `waiting` |
-| M4-03 | Floating point | L | M4-01 | `waiting` |
-| M4-04 | Compressed instructions | M | M4-01 | `waiting` |
-| M4-05 | Conformance harness | M | M4-01 | `waiting` |
-| M4-06 | Executable mappings and identification | S | M3-04 | `waiting` |
-| M4-07 | Dynamic-call binding | M | M4-01, M4-06, M0-12 | `waiting` |
-| M4-08 | Calls out and `ecall` | M | M4-07 | `waiting` |
-| M4-09 | Preemption and signals in the interpreter | S | M4-08, M0-11 | `waiting` |
-| M4-10 | Fork under interpreter frames | M | M4-08, M3-06 | `waiting` |
-| M4-11 | Exceptions across interpreter frames | S | M4-08 | `waiting` |
-| M4-12 | Decode cache | M | M4-07 | `waiting` |
-| M4-13 | Differential testing and fuzzing | M | M4-05 | `waiting` |
-| M4-14 | First consumer: libffi | L | M4-10 | `waiting` |
-| M4-15 | Second consumer and benchmarks | M | M4-14 | `waiting` |
-| M4-16 | Translating tier: design note | S | M4-15 | `waiting` |
-| M4-17 | JavaScript runtime strategy | S | M4-08 | `waiting` |
+| Id | Issue | Size | Model | Depends on | Status |
+|---|---|---|---|---|---|
+| M4-01 | `rv64`: base interpreter | L | Fable 5.2 | none | `ready` |
+| M4-02 | Atomics extension | S | Opus 5.5 | M4-01 | `waiting` |
+| M4-03 | Floating point | L | Opus 5.5 | M4-01 | `waiting` |
+| M4-04 | Compressed instructions | M | Opus 5.5 | M4-01 | `waiting` |
+| M4-05 | Conformance harness | M | Opus 5.5 | M4-01 | `waiting` |
+| M4-06 | Executable mappings and identification | S | Opus 5.5 | M3-04 | `waiting` |
+| M4-07 | Dynamic-call binding | M | Fable 5.2 | M4-01, M4-06, M0-12 | `waiting` |
+| M4-08 | Calls out and `ecall` | M | Fable 5.2 | M4-07 | `waiting` |
+| M4-09 | Preemption and signals in the interpreter | S | Opus 5.5 | M4-08, M0-11 | `waiting` |
+| M4-10 | Fork under interpreter frames | M | Fable 5.2 | M4-08, M3-06 | `waiting` |
+| M4-11 | Exceptions across interpreter frames | S | Fable 5.2 | M4-08 | `waiting` |
+| M4-12 | Decode cache | M | Opus 5.5 | M4-07 | `waiting` |
+| M4-13 | Differential testing and fuzzing | M | Opus 5.5 | M4-05 | `waiting` |
+| M4-14 | First consumer: libffi | L | Fable 5.2 | M4-10 | `waiting` |
+| M4-15 | Second consumer and benchmarks | M | Opus 5.5 | M4-14 | `waiting` |
+| M4-16 | Translating tier: design note | S | Fable 5.2 | M4-15 | `waiting` |
+| M4-17 | JavaScript runtime strategy | S | Fable 5.2 | M4-08 | `waiting` |
 
 **M5 — Threads and signals**
 
-| Id | Issue | Size | Depends on | Status |
-|---|---|---|---|---|
-| M5-01 | Thread context in the VM | M | M1-08 | `waiting` |
-| M5-02 | Futex table | M | M2-01 | `waiting` |
-| M5-03 | Signals, complete | L | M0-11, M2-01 | `waiting` |
-| M5-04 | Timers | M | M2-04 | `waiting` |
-| M5-05 | Thread exit paths | S | M2-03 | `waiting` |
-| M5-06 | CPU time | S | M2-11 | `waiting` |
-| M5-07 | Thread limits | S | M3-05 | `waiting` |
-| M5-08 | Thread conformance | M | M5-02, M5-03 | `waiting` |
-| M5-09 | Poll overhead | S | M0-10 | `waiting` |
+| Id | Issue | Size | Model | Depends on | Status |
+|---|---|---|---|---|---|
+| M5-01 | Thread context in the VM | M | Fable 5.2 | M1-08 | `waiting` |
+| M5-02 | Futex table | M | Fable 5.2 | M2-01 | `waiting` |
+| M5-03 | Signals, complete | L | Fable 5.2 | M0-11, M2-01 | `waiting` |
+| M5-04 | Timers | M | Opus 5.5 | M2-04 | `waiting` |
+| M5-05 | Thread exit paths | S | Opus 5.5 | M2-03 | `waiting` |
+| M5-06 | CPU time | S | Opus 5.5 | M2-11 | `waiting` |
+| M5-07 | Thread limits | S | Opus 5.5 | M3-05 | `waiting` |
+| M5-08 | Thread conformance | M | Opus 5.5 | M5-02, M5-03 | `waiting` |
+| M5-09 | Poll overhead | S | Opus 5.5 | M0-20 | `waiting` |
 
 **M6 — Shared memory**
 
-| Id | Issue | Size | Depends on | Status |
-|---|---|---|---|---|
-| M6-01 | `hostmem`: shared objects and aliasing | M | M3-02 | `waiting` |
-| M6-02 | Race-tolerant guest memory access | M | M3-02 | `waiting` |
-| M6-03 | Shared anonymous mappings | M | M6-01, M3-06 | `waiting` |
-| M6-04 | Inodes in the VFS | XL | M1-03 | `waiting` |
-| M6-05 | Mappable file content | M | M6-04, M6-01 | `waiting` |
-| M6-06 | POSIX shm and memfd | M | M6-05 | `waiting` |
-| M6-07 | Shared futex keys | S | M6-03, M5-02 | `waiting` |
-| M6-08 | Shared-memory conformance | M | M6-06, M6-07 | `waiting` |
-| M6-09 | Shared mappings of host files | M | M6-05, M7-04 | `waiting` |
-| M6-10 | System V shared memory | M | M6-03 | `waiting` |
+| Id | Issue | Size | Model | Depends on | Status |
+|---|---|---|---|---|---|
+| M6-01 | `hostmem`: shared objects and aliasing | M | Fable 5.2 | M3-02 | `waiting` |
+| M6-02 | Race-tolerant guest memory access | M | Fable 5.2 | M3-02 | `waiting` |
+| M6-03 | Shared anonymous mappings | M | Opus 5.5 | M6-01, M3-06 | `waiting` |
+| M6-04 | Inodes in the VFS | XL | Fable 5.2 | M1-03 | `waiting` |
+| M6-05 | Mappable file content | M | Opus 5.5 | M6-04, M6-01 | `waiting` |
+| M6-06 | POSIX shm and memfd | M | Opus 5.5 | M6-05 | `waiting` |
+| M6-07 | Shared futex keys | S | Opus 5.5 | M6-03, M5-02 | `waiting` |
+| M6-08 | Shared-memory conformance | M | Opus 5.5 | M6-06, M6-07 | `waiting` |
+| M6-09 | Shared mappings of host files | M | Fable 5.2 | M6-05, M7-04 | `waiting` |
+| M6-10 | System V shared memory | M | Opus 5.5 | M6-03 | `waiting` |
 
 **M7 — The OS**
 
-| Id | Issue | Size | Depends on | Status |
-|---|---|---|---|---|
-| M7-01 | OS API | M | M2-03 | `waiting` |
-| M7-02 | Outcomes | S | M7-01 | `waiting` |
-| M7-03 | Clock and entropy providers | S | M7-01 | `waiting` |
-| M7-04 | `HostFs` on capability handles | L | M6-04 | `waiting` |
-| M7-05 | `HostNet` and policy | L | M2-05 | `waiting` |
-| M7-06 | Console | M | M7-01 | `waiting` |
-| M7-07 | Limits and budget audit | L | M3-05 | `waiting` |
-| M7-08 | Init and shutdown | S | M7-01 | `waiting` |
-| M7-09 | System information | S | M3-05, M2-08 | `waiting` |
-| M7-10 | Authority lint | S | M7-04, M7-05 | `waiting` |
+| Id | Issue | Size | Model | Depends on | Status |
+|---|---|---|---|---|---|
+| M7-01 | OS API | M | Fable 5.2 | M2-03 | `waiting` |
+| M7-02 | Outcomes | S | Opus 5.5 | M7-01 | `waiting` |
+| M7-03 | Clock and entropy providers | S | Opus 5.5 | M7-01 | `waiting` |
+| M7-04 | `HostFs` on capability handles | L | Fable 5.2 | M6-04 | `waiting` |
+| M7-05 | `HostNet` and policy | L | Fable 5.2 | M2-05 | `waiting` |
+| M7-06 | Console | M | Opus 5.5 | M7-01 | `waiting` |
+| M7-07 | Limits and budget audit | L | Fable 5.2 | M3-05 | `waiting` |
+| M7-08 | Init and shutdown | S | Opus 5.5 | M7-01 | `waiting` |
+| M7-09 | System information | S | Opus 5.5 | M3-05, M2-08 | `waiting` |
+| M7-10 | Authority lint | S | Opus 5.5 | M7-04, M7-05 | `waiting` |
 
 **M8 — Daemon and multi-OS**
 
-| Id | Issue | Size | Depends on | Status |
-|---|---|---|---|---|
-| M8-01 | The Host object | M | M7-01 | `waiting` |
-| M8-02 | Multi-OS tests | M | M8-01 | `waiting` |
-| M8-03 | Failure containment | M | M8-01 | `waiting` |
-| M8-04 | Admission and host limits | M | M8-01 | `waiting` |
-| M8-05 | The `oci` crate | L | M1-04 | `waiting` |
-| M8-06 | `wasmosd` | L | M8-01 | `waiting` |
-| M8-07 | CLI as a client | M | M8-06 | `waiting` |
-| M8-08 | Observability | S | M8-06 | `waiting` |
-| M8-09 | Daemon shutdown | S | M8-06 | `waiting` |
-| M8-10 | Security document | S | M8-03 | `waiting` |
-| M8-11 | Compilation cache in the daemon | S | M8-01 | `waiting` |
+| Id | Issue | Size | Model | Depends on | Status |
+|---|---|---|---|---|---|
+| M8-01 | The Host object | M | Opus 5.5 | M7-01 | `waiting` |
+| M8-02 | Multi-OS tests | M | Opus 5.5 | M8-01 | `waiting` |
+| M8-03 | Failure containment | M | Fable 5.2 | M8-01 | `waiting` |
+| M8-04 | Admission and host limits | M | Opus 5.5 | M8-01 | `waiting` |
+| M8-05 | The `oci` crate | L | Opus 5.5 | M1-04 | `waiting` |
+| M8-06 | `wasmosd` | L | Fable 5.2 | M8-01 | `waiting` |
+| M8-07 | CLI as a client | M | Opus 5.5 | M8-06 | `waiting` |
+| M8-08 | Observability | S | Opus 5.5 | M8-06 | `waiting` |
+| M8-09 | Daemon shutdown | S | Opus 5.5 | M8-06 | `waiting` |
+| M8-10 | Security document | S | Fable 5.2 | M8-03 | `waiting` |
+| M8-11 | Compilation cache in the daemon | S | Opus 5.5 | M8-01 | `waiting` |
 
 ## Rules for every change
 
@@ -245,6 +253,12 @@ Repo: K
 - **Do:** Replace the append-only pipe buffer with a bounded ring buffer (64 KiB default). Writers block when it is full. Remove pipes when both ends are closed.
 - **Done when:** 300 MB through one pipe in a 128 MiB OS completes; budget use stays bounded.
 
+### X-06 · Bind-mount reads by offset `S`
+Repo: K · Model: Opus 5.5
+- **Do:** Make `read()` on a bind-mounted file read only the requested range, with a positioned read on the host file. Today `Vfs::read_at` loads the whole host file on every call and returns a slice of it, so reading a file in chunks copies the file once per chunk, and each call allocates a file-sized host buffer with no budget check. Check the budget before `read_all` loads a whole host file for `execve`.
+- **Done when:** `sha256sum` of a 92 MB bind-mounted file takes seconds (it takes about 20 minutes today); reading a bind-mounted file larger than the OS memory limit leaves host memory flat; test included.
+- Found on 2026-11-28 while measuring poll and gate costs.
+
 ---
 
 ## M0 — ABI v2 and the rebuild pipeline
@@ -277,33 +291,33 @@ Repo: K · Depends: M0-01
 - **Done when:** CI regenerates the outputs and fails on any difference from what is checked in.
 
 ### M0-03 · Toolchain consumes the ABI from this repository `M`
-Repo: T, P · Depends: M0-02
+Repo: T, P · Depends: M0-02 · Model: Opus 5.5
 - **Do:** Make `postlink` depend on the `abi` crate by revision. Generate the musl header during the musl build. Delete the vendored `abi` copies and the committed header. Make the linker write header major 2 and the new flags.
 - **Done when:** no ABI definition exists outside this repository.
 
 ### M0-04 · One toolchain `M`
-Repo: T, P · Depends: none
+Repo: T, P · Depends: none · Model: Opus 5.5
 - **Do:** Delete the toolchain copy inside `P`. Make the packages pipeline consume toolchain artifacts from `T` by digest. Keep one Rust target definition.
 - **Done when:** a toolchain change is made in exactly one place.
 
 ### M0-05 · Compiler features and link checks `S`
-Repo: T · Depends: none
+Repo: T · Depends: none · Model: Opus 5.5
 - **Do:**
   - Set the target's features explicitly for the generic CPU: atomics, bulk memory, tail calls, SIMD, extended constants, exceptions. Today's feature list is never applied by the driver.
   - Make the linker reject objects whose atomics were stripped.
   - Turn the red zone off for the target (abi §2.2). Leaf functions use 128 bytes below the stack pointer today, and a signal poll inserted into one would let a handler overwrite them.
   - Place the main stack first in a static image, directly above page 0. Stock `wasm-ld --stack-first` starts the stack at address 0, so either the stack size includes the unmapped page or the linker patch starts it at 64 KiB.
-- **Done when:** a C file using `_Atomic` and a tail call compiles to the corresponding Wasm instructions; a v1 object fails to link; no function in busybox reads `__stack_pointer` without writing it back; a deep recursion in a static program ends with `SIGSEGV` instead of corrupting data.
+- **Done when:** a C file using `_Atomic` and a tail call compiles to the corresponding Wasm instructions; a v1 object fails to link; no function in busybox reads `__stack_pointer` without writing it back; in a static image the initial `__stack_pointer` is 64 KiB plus the stack size and every data segment starts at or above it. These four checks run in the toolchain's CI. (That an overflow then ends with `SIGSEGV` depends on page protection in the kernel, M3-04.)
 
 ### M0-06 · Real atomics in libc `S`
-Repo: T · Depends: M0-05
+Repo: T · Depends: M0-05 · Model: Opus 5.5
 - **Do:** Replace the load/compare/store `a_cas` family in `atomic_arch.h` with compiler atomic builtins. Add 16-byte atomic support routines to the runtime library.
 - **Done when:** libc's lock primitives disassemble to Wasm atomic instructions.
 
 ### M0-07 · postlink foundations `M`
-Repo: T · Depends: M0-03
+Repo: T · Depends: M0-03 · Model: Fable 5.2
 - **Do:**
-  - Type the atomic (`0xFE`-prefixed) instructions, so instrumented functions may contain them.
+  - Type the atomic (`0xFE`-prefixed) instructions, so instrumented functions may contain them. This part is urgent: M0-05 turned atomics on by default, and until postlink types them, any program with an atomic instruction in a function that can reach `fork` fails to link.
   - Reject `memory.grow`, `memory.atomic.wait` and `memory.atomic.notify`.
   - Preserve the name section and debug information when a module is rewritten.
   - Add the ability to append imports and types, with function indices remapped everywhere.
@@ -312,12 +326,15 @@ Repo: T · Depends: M0-03
 - **Done when:** the tests run in `T`'s CI; a rewritten module keeps its function names.
 
 ### M0-08 · Rust target `S`
-Repo: T, P · Depends: M0-05
-- **Do:** Enable atomics and native thread-locals in the Rust target. Update the patched `libc` crate for the new signal structures of M0-09.
-- **Done when:** a Rust program using `std::thread`, `AtomicU64` and `thread_local!` passes under the kernel.
+Repo: T, P · Depends: M0-05 · Model: Opus 5.5
+- **Do:**
+  - Enable atomics and native thread-locals in the Rust target. Until this lands, every Rust program fails to link: the linker check from M0-05 rejects objects built without atomics, and the Rust target compiles as `wasm64-unknown-unknown`, so it gets none of the Linux defaults.
+  - Turn the red zone off in the Rust target (`disable_redzone`). The backend default from M0-05 keys on a Linux triple, which Rust objects do not carry, so Rust leaf functions still use it.
+  - Update the patched `libc` crate for the new signal structures of M0-09.
+- **Done when:** a Rust program using `std::thread`, `AtomicU64` and `thread_local!` passes under the kernel; no function in a Rust binary reads `__stack_pointer` without writing it back.
 
 ### M0-09 · Signals v2 in libc `M`
-Repo: T · Depends: M0-02
+Repo: T · Depends: M0-02 · Model: Fable 5.2
 - **Do:**
   - Add a wasm64 `bits/signal.h` with a compact machine context and matching stack-size constants (abi §10.5).
   - Implement `__submilli_signal_poll` (abi §10.3): the `SYS_sigdeliver` loop, moving the stack pointer to the frame the kernel built, the one- and three-argument handler calls, and `rt_sigreturn` with the frame.
@@ -328,12 +345,12 @@ Repo: T · Depends: M0-02
 - **Done when:** the M0-17 signal tests pass with the kernel from M0-11.
 
 ### M0-10 · Signal polls in postlink `M`
-Repo: T · Depends: M0-07, M0-09
-- **Do:** Insert a poll of `signal_pending` at every loop header, in the form given in abi §10.2, in static and position-independent modules. Set the `SIGNAL_POLLS` flag. Add an opt-out switch. Measure the cost on busybox and Python, including the cost of the imported kernel-block global (abi Appendix B).
+Repo: T · Depends: M0-07, M0-09, M0-20 · Model: Opus 5.5
+- **Do:** Only if M0-20 chooses compiled-in polls; otherwise this issue is dropped. Insert a poll at every loop header, in the form M0-20 records in abi §10.2 (the flag in a Wasm global, not in memory), in static and position-independent modules. Set the `SIGNAL_POLLS` flag. Add an opt-out switch.
 - **Done when:** a handler interrupts `for(;;){}`; an opted-out binary is byte-identical in its loops.
 
 ### M0-11 · Signals v2 in the kernel `M`
-Repo: K · Depends: M0-02
+Repo: K · Depends: M0-02 · Model: Fable 5.2
 - **Do:**
   - Publish `signal_pending` in the thread's kernel block at syscall exit and at the end of a slice.
   - Implement `SYS_sigdeliver` (abi §10.3): dequeue, mask and flag handling, the choice between the caller's stack and the alternate stack, and the frame with `siginfo` and `ucontext` written by the kernel. Implement `rt_sigreturn` with its frame parameter.
@@ -344,7 +361,7 @@ Repo: K · Depends: M0-02
 - **Done when:** no host-to-Wasm call exists for signals; the M0-17 signal tests pass.
 
 ### M0-12 · Dynamic-call gate in postlink `M`
-Repo: T · Depends: M0-07
+Repo: T · Depends: M0-07 · Model: Fable 5.2
 - **Do:**
   - Rewrite `call_indirect` and `return_call_indirect` on table 0 into per-signature gates and `submilli.dyncall_<sig>` imports, named as in abi §12.1. A signature with no bridge gets a gate that traps for dynamic targets.
   - Add `--dyncall-may-fork`, forwarded by the compiler driver, which treats gates as fork sites and sets `DYNCALL_MAY_FORK`.
@@ -353,7 +370,7 @@ Repo: T · Depends: M0-07
 - **Done when:** a gated binary runs unchanged; the measured cost per indirect call is recorded; the class and the report are printed for busybox, bash and Python.
 
 ### M0-13 · Minimal v2 support in the current kernel `S`
-Repo: K · Depends: M0-02
+Repo: K · Depends: M0-02 · Model: Opus 5.5
 - **Do:**
   - Enable Wasmtime's `threads` feature so atomic instructions validate.
   - Accept header major 2 and its flags only. Register the syscall imports under `linux`.
@@ -365,34 +382,62 @@ Repo: K · Depends: M0-02
 - **Done when:** v2 busybox, bash and Python boot on the current kernel.
 
 ### M0-14 · `SYS_spawn` `M`
-Repo: K, T · Depends: M0-02
+Repo: K, T · Depends: M0-02 · Model: Opus 5.5
 - **Do:** Implement the syscall in the kernel with the argument format of abi §9: resolve the executable, apply file actions and attributes, create the process, and report exec errors synchronously. Implement `posix_spawn` and `posix_spawnp` on it in libc. Remove `system` and `popen` from postlink's fork seed list.
 - **Done when:** `system("true")` creates a process with no unwind; a binary that only spawns has no fork instrumentation.
 
 ### M0-15 · Versioned, reproducible package pipeline `M`
-Repo: P · Depends: M0-04
+Repo: P · Depends: M0-04 · Model: Opus 5.5
 - **Do:** Put the ABI major version in package tags, the package index and image labels. Make a toolchain or ABI change rebuild every package in dependency order. Consume toolchain and packages by digest; stop consuming `latest`.
 - **Done when:** one dispatch rebuilds the world; a v1 package cannot be installed into a v2 image.
 
 ### M0-16 · Kernel CI and the conformance runner `M`
-Repo: K · Depends: none
+Repo: K · Depends: none · Model: Opus 5.5
 - **Do:** Add CI: build, lints, unit tests. Add a runner that boots a pinned test image, runs guest test programs, and compares results with expectations. The test fixtures are binaries committed to this repository; record which toolchain built them and rebuild them through the pipeline, so they follow the ABI. Publish the CLI binary so `T` and `P` can run guest tests.
 - **Done when:** `cargo test` passes on a clean checkout in CI; CI runs at least one guest test under the kernel; every fixture names the toolchain digest that built it.
 
 ### M0-17 · Conformance content, first set `L`
-Repo: K, P · Depends: M0-16
+Repo: K, P · Depends: M0-16 · Model: Opus 5.5
 - **Do:** Package and run musl `libc-test` and the busybox test suite, plus focused programs for fork/exec, spawn, signals, atomics and threads. Produce expected results by running the same sources on aarch64 Linux with musl, whose layouts the ABI mirrors.
 - **Done when:** the suite runs in CI with a tracked list of known failures.
 
 ### M0-18 · Wasmtime as a fork, and the bounded host stack `M`
-Repo: K · Depends: none
+Repo: K · Depends: none · Model: Fable 5.2
 - **Do:** Replace the patch against one crate's tarball with a branch of the Wasmtime repository. Make nested Wasm entry on a fiber inherit the stack limit, and add a nesting depth cap (arch §3.6). Add the E9 recursion test. Name the on-disk compilation cache after the fork revision, so compiled code never outlives a fork change (arch §15).
 - **Done when:** unbounded Wasm → host → Wasm recursion ends in `SIGSEGV` for the process; CI builds from the fork; changing the fork revision invalidates the cache.
 
 ### M0-19 · Switch to v2 `S`
-Repo: K, T, P · Depends: M0-03 to M0-15
+Repo: K, T, P · Depends: M0-03 to M0-15, M0-20 · Model: Opus 5.5
 - **Do:** Rebuild every package on v2. Republish base images. Update fixtures. The kernel now rejects v1.
 - **Done when:** no v1 artifact is referenced anywhere.
+
+### M0-20 · Loop polls: engine safepoint spike and decision `M`
+Repo: K · Depends: M0-18 · Model: Fable 5.2
+- **Why:** the loop poll in abi §10.2 was measured on 2026-11-28 by rewriting existing binaries (`spikes/poll-gate-cost`). Figures are extra instructions executed; time overhead was about two thirds of each.
+
+  | Form of the poll | busybox, average | busybox, worst | Python, average |
+  |---|---|---|---|
+  | as specified: flag in the kernel block, reached through the imported global | +15% | +25% | +1.5% |
+  | flag at a fixed address | +6.6% | +12% | not run |
+  | flag in an imported Wasm global | +6.0% | +12% | +0.6% |
+  | flag in a global the module defines | +3.8% | +8% | +0.7% |
+
+  The specified form pays for a bounds-checked load on a 64-bit memory. Wasmtime already checks an epoch counter at every loop header and function entry, which is how threads are preempted, and the fork already hooks the slow path of that check.
+- **Do:**
+  - In the Wasmtime fork, make the code generated for the slow path of the epoch check call the module's `__submilli_signal_poll` (defined or imported) after the yield returns, when the Store has a poll requested. The fast path does not change.
+  - In the kernel, request the poll when it resumes a thread that has a handled signal deliverable and whose fork state is running.
+  - Show, with tests:
+    1. the benchmark executes the same number of instructions as the unpolled binary, within noise;
+    2. a handler interrupts `for(;;){}`;
+    3. `siglongjmp` from that handler reaches a `sigsetjmp` in a calling function;
+    4. a poll that happens inside a `try_table` region is covered by that region's catch clauses;
+    5. no poll runs during a fork unwind or rewind;
+    6. no host frame sits under the handler, so the host-to-Wasm nesting cap is not consumed.
+  - Decide, and record the decision with the measurements in abi §10.2 and arch §10.1:
+    - **engine safepoints:** M0-10 is dropped, the `SIGNAL_POLLS` flag and the loop-poll instructions leave `abi.md`, and binaries carry no polls; or
+    - **compiled-in polls:** M0-10 proceeds with the flag in a Wasm global, and abi §6 and §10.2 change to that form.
+- **Done when:** the decision is written down; M0-10 is updated or set to `dropped`; if the engine approach is chosen, its tests run in CI.
+- Known limit of both approaches, to be stated in `abi.md` whichever is chosen: a handler that jumps back into the very function it interrupted is caught only where the compiler already expected a jump, because a loop with no calls is not inside any `try_table`.
 
 ---
 
@@ -401,62 +446,62 @@ Repo: K, T, P · Depends: M0-03 to M0-15
 Goal: arch §3. The work is mostly separating kernel state from Wasmtime handles; the Store split itself is then small.
 
 ### M1-01 · Separate kernel state from engine handles `L`
-Repo: K · Depends: M0-16
+Repo: K · Depends: M0-16 · Model: Fable 5.2
 - **Do:** Inside the current single Store, split `StoreState`, `ProcessEntry` and `ThreadEntry` into engine-free kernel structures and VM-side structures that hold the Wasmtime handles. No behaviour change.
 - **Done when:** no kernel structure has a field of a Wasmtime type.
 
 ### M1-02 · The syscall seam `M`
-Repo: K · Depends: M1-01
+Repo: K · Depends: M1-01 · Model: Fable 5.2
 - **Do:** Introduce `SyscallCtx`, `GuestMem` with typed and bounded accessors, and the `Done` / `Block` / `Control` outcome (arch §5.2, §5.3). Port one syscall area end to end as the pattern, and add the unit-test harness that runs a handler against a byte-vector memory.
 - **Done when:** the ported area has handler-level unit tests with no guest binary.
 
 ### M1-03 · Move every handler behind the seam `XL`
-Repo: K · Depends: M1-02
+Repo: K · Depends: M1-02 · Model: Opus 5.5
 - **Do:** One pull request per area, each moving code first and porting second: filesystem; descriptors and I/O; poll and epoll; time; futex; signals; process and wait; network; memory; miscellaneous. Replace the numeric dispatch `match` with a table built from the `abi` crate. Replace hand-written struct encoders with the `abi` layouts.
 - **Done when:** no handler takes a Wasmtime type; every area has unit tests.
 
 ### M1-04 · Split the crates `M`
-Repo: K · Depends: M1-03
+Repo: K · Depends: M1-03 · Model: Opus 5.5
 - **Do:** Create `wasmos-vm`. `wasmos-kernel` drops its Wasmtime dependency. Move image handling toward `oci` (finished in M8-05).
 - **Done when:** `wasmos-kernel` builds without Wasmtime in its dependency tree.
 
 ### M1-05 · The fault boundary `M`
-Repo: K · Depends: M1-01
+Repo: K · Depends: M1-01 · Model: Fable 5.2
 - **Do:** Split errors into guest faults and kernel bugs. Map traps to signals for the faulting process (arch §3.5). Remove every path where a guest-caused error propagates out of the scheduler.
 - **Done when:** a child that overflows its stack is reported to its parent as killed by `SIGSEGV`, and the OS continues.
 
 ### M1-06 · The OS object holds the kernel `M`
-Repo: K · Depends: M1-04
+Repo: K · Depends: M1-04 · Model: Fable 5.2
 - **Do:** Move kernel state into an `Os` object behind the kernel lock. Store data shrinks to the OS handle, pid, current tid and limiter. Handlers run under the lock; the lock is released before any suspension.
 - **Done when:** nothing but the VM layer reads Store data.
 
 ### M1-07 · Shared Linker and explicit imports `S`
-Repo: K · Depends: M1-04
+Repo: K · Depends: M1-04 · Model: Opus 5.5
 - **Do:** Build one immutable Linker per engine. Resolve imports into an explicit list per instantiation. Move the module cache to the Host level with a byte budget.
 - **Done when:** no code mutates a Linker after start-up.
 
 ### M1-08 · Process VMs `L`
-Repo: K · Depends: M1-06, M1-07
+Repo: K · Depends: M1-06, M1-07 · Model: Fable 5.2
 - **Do:** Introduce the process VM: one Store per process. Spawn and exec create one; exit drops it. The scheduler loop iterates over process VMs, still on one vCPU.
 - **Done when:** each live process has its own Store; a finished process leaves none behind.
 
 ### M1-09 · Fork into a new Store `M`
-Repo: K · Depends: M1-08
+Repo: K · Depends: M1-08 · Model: Fable 5.2
 - **Do:** Build the child's VM from the parent's memory. The parent re-enters its existing instance. Port the dynamic-linking fork path.
 - **Done when:** fork creates one new Store and no instance in the parent.
 
 ### M1-10 · Exec builds before it destroys `M`
-Repo: K · Depends: M1-08
+Repo: K · Depends: M1-08 · Model: Opus 5.5
 - **Do:** Construct the new VM fully, then swap. Return errno on any failure. Preserve the signal mask. Raise `ARG_MAX` to 2 MiB and the per-argument limit to 128 KiB.
 - **Done when:** exec of a bad binary or an oversized argument list returns an error to the caller.
 
 ### M1-11 · Remove what one Store needed `S`
-Repo: K · Depends: M1-08
+Repo: K · Depends: M1-08 · Model: Opus 5.5
 - **Do:** Delete the memory slot pool and the reset-and-decommit change in the fork. Use a synchronous limiter and delete the grow-on-fiber changes. Set per-Store limits explicitly. Pool thread instances.
 - **Done when:** the Wasmtime fork matches the "kept" rows of arch §15.
 
 ### M1-12 · Leak gate `S`
-Repo: K · Depends: M1-09, M1-10
+Repo: K · Depends: M1-09, M1-10 · Model: Opus 5.5
 - **Do:** Add a CI test that runs 100,000 fork-and-exec cycles in one OS and measures host memory.
 - **Done when:** the test passes with host memory flat after warm-up.
 
@@ -467,57 +512,57 @@ Repo: K · Depends: M1-09, M1-10
 Goal: arch §4.
 
 ### M2-01 · Thread states and wait queues `L`
-Repo: K · Depends: M1-06
+Repo: K · Depends: M1-06 · Model: Fable 5.2
 - **Do:** Give threads explicit states. Replace the predicate scans over all threads with per-object wait queues. Implement the wake protocol of arch §4.3, including the "woken while running" flag.
 - **Done when:** no wake path iterates over all threads; unit tests cover each ordering of wait and wake.
 
 ### M2-02 · Run queue and VM hand-off `M`
-Repo: K · Depends: M1-08, M2-01
+Repo: K · Depends: M1-08, M2-01 · Model: Fable 5.2
 - **Do:** Implement the three VM states (parked, queued, running) and the OS run queue.
 - **Done when:** the single scheduler loop is expressed as one vCPU loop over the run queue.
 
 ### M2-03 · N vCPU loops `M`
-Repo: K · Depends: M2-02
+Repo: K · Depends: M2-02 · Model: Fable 5.2
 - **Do:** Spawn one loop per vCPU on the worker pool. Audit `Send` for everything a VM carries. Deny holding a lock across an await by lint.
 - **Done when:** two CPU-bound processes in a 2-vCPU OS finish in about the time of one.
 
 ### M2-04 · Timers and host events `M`
-Repo: K · Depends: M2-01
+Repo: K · Depends: M2-01 · Model: Opus 5.5
 - **Do:** Add the per-OS timer heap and its task. Route console, socket and embedder events through the kernel lock to the wait queues.
 - **Done when:** no sleep or timeout is found by scanning threads.
 
 ### M2-05 · Per-socket wakeups `M`
-Repo: K · Depends: M2-01
+Repo: K · Depends: M2-01 · Model: Opus 5.5
 - **Do:** Wake only the waiters of the socket that became ready. Fix the busy loop when polling a connected host socket. Own host socket tasks and stop them on close and on OS drop.
 - **Done when:** an idle `poll` on a connected socket uses no CPU; no global network wake remains.
 
 ### M2-06 · Host epoch ticker and slices `S`
-Repo: K · Depends: M2-03
+Repo: K · Depends: M2-03 · Model: Opus 5.5
 - **Do:** One ticker per Host. Slice length is configurable. Provide the yield hook that long-running host code uses.
 - **Done when:** a tight loop cannot hold a vCPU beyond one slice.
 
 ### M2-07 · Blocking host operations off the lock `M`
-Repo: K · Depends: M2-03
+Repo: K · Depends: M2-03 · Model: Fable 5.2
 - **Do:** Perform host file I/O outside the kernel lock: resolve under the lock, run on the blocking pool, commit under the lock.
 - **Done when:** a slow host read in one process does not delay syscalls in another.
 
 ### M2-08 · CPU count the guest sees `S`
-Repo: K · Depends: M2-03
+Repo: K · Depends: M2-03 · Model: Opus 5.5
 - **Do:** Report the vCPU count in affinity, `/proc/cpuinfo`, `/proc/stat` and `cpu.max`. Add `--cpus` to the CLI.
 - **Done when:** `nproc` prints the configured count.
 
 ### M2-09 · Idle and deadlock `S`
-Repo: K · Depends: M2-04
+Repo: K · Depends: M2-04 · Model: Opus 5.5
 - **Do:** Park idle vCPUs. Detect that no thread can ever run again and end the OS as `Deadlocked`.
 - **Done when:** the stopped-child case from the review ends with a non-zero, distinct outcome.
 
 ### M2-10 · Concurrency tests `L`
-Repo: K · Depends: M2-03
+Repo: K · Depends: M2-03 · Model: Fable 5.2
 - **Do:** Stress tests under several vCPUs: parallel pipelines, races among kill, exit and wait, many short processes. Model-check the scheduler core. Add a thread-sanitizer CI job.
 - **Done when:** the stress suite runs for a fixed duration in CI with no failure.
 
 ### M2-11 · Scheduler metrics `S`
-Repo: K · Depends: M2-03
+Repo: K · Depends: M2-03 · Model: Opus 5.5
 - **Do:** Record kernel-lock hold and wait times, run-queue length and context switches per OS.
 - **Done when:** the numbers are available through the OS handle.
 
@@ -528,27 +573,27 @@ Repo: K · Depends: M2-03
 Goal: arch §6 and §7.
 
 ### M3-01 · Address spaces as VMAs `L`
-Repo: K · Depends: M1-03
+Repo: K · Depends: M1-03 · Model: Opus 5.5
 - **Do:** Implement the address-space type in the kernel crate: VMA tree, `brk`, `mmap`, `munmap`, `mprotect`, `mremap`, 64 KiB pages, placement policy with the `mmap` region at or above `DYN_BASE`. Start in flat mode. Property-test it.
 - **Done when:** every memory syscall goes through it; `mprotect` and `madvise` are no longer silent stubs.
 
 ### M3-02 · `hostmem`: kernel-owned address spaces `L`
-Repo: K · Depends: M1-08
+Repo: K · Depends: M1-08 · Model: Fable 5.2
 - **Do:** Create the crate and its `unsafe` policy. Reserve `TASK_SIZE` per process through Wasmtime's memory-creator hook, with nothing accessible. Provide commit, protect, decommit, and the per-page permission table. Include the fork change that makes host-created memories use the creator.
 - **Done when:** a process memory is a `hostmem` reservation; the crate's tests cover every range check.
 
 ### M3-03 · Fault-safe bulk memory operations `M`
-Repo: K · Depends: M3-02
+Repo: K · Depends: M3-02 · Model: Fable 5.2
 - **Do:** In the Wasmtime fork, make `memory.copy`, `memory.fill` and `memory.init` consult the memory's permission table and trap, in the host calls and in the inlined small copies. Reject modules with active data segments into an imported memory. Add a test that runs every memory-touching instruction class against protected pages.
 - **Done when:** the test passes on macOS and Linux with traps only, no process death.
 
 ### M3-04 · Enforced protection `M`
-Repo: K · Depends: M3-01, M3-03
+Repo: K · Depends: M3-01, M3-03 · Model: Fable 5.2
 - **Do:** Mirror VMAs into host page protection. Unmap the null page. Enforce guard pages and read-only mappings. `GuestMem` checks the permission table before every copy. Protection faults become `SIGSEGV`.
 - **Done when:** a null-pointer write in a guest ends that process with `SIGSEGV`; `munmap` returns host memory.
 
 ### M3-05 · Commit accounting and the limit policy `M`
-Repo: K · Depends: M3-04
+Repo: K · Depends: M3-04 · Model: Opus 5.5
 - **Do:**
   - Charge on map and release on unmap (arch §6.3).
   - Implement `oom_policy`: `KillOs` (the default) and `Fail` (arch §6.4).
@@ -558,22 +603,22 @@ Repo: K · Depends: M3-04
 - **Done when:** tests cover both policies; a memory hog ends the OS as `OomKilled` with the diagnosis attached; a request larger than the limit gets `ENOMEM` and the OS continues; budget use returns to zero after every test.
 
 ### M3-06 · Fork by VMA `M`
-Repo: K · Depends: M3-01, M1-09
+Repo: K · Depends: M3-01, M1-09 · Model: Opus 5.5
 - **Do:** Copy private mappings only, after charging the budget. On failure, rewind the parent with the errno.
 - **Done when:** a fork that cannot fit returns `ENOMEM` to the caller and the OS continues.
 
 ### M3-07 · Lazy fork frame buffer `S`
-Repo: K · Depends: M3-01
+Repo: K · Depends: M3-01 · Model: Opus 5.5
 - **Do:** Allocate a thread's frame buffer at its first fork.
 - **Done when:** creating a thread maps no frame buffer.
 
 ### M3-08 · Fork refusal rules `S`
-Repo: K · Depends: M3-06, M0-12
+Repo: K · Depends: M3-06, M0-12 · Model: Opus 5.5
 - **Do:** Refuse fork inside a signal handler and under dynamic-call frames without the flag, and log the module when refusing. At load time, combine the modules' `FORK_FROM_TABLE` flags with the table slots the dynamic linker assigns, so the process's class (arch §8.7) is known before it runs and shown by `inspect`. Test fork from a non-main thread.
 - **Done when:** each case has a test; the class of a loaded process is visible.
 
 ### M3-09 · Fork and exec conformance `M`
-Repo: K, T · Depends: M3-06
+Repo: K, T · Depends: M3-06 · Model: Opus 5.5
 - **Do:** Add the relevant `libc-test` cases, a subset of the bash test suite, and tests for `clone` and `vfork` flag combinations and `clone3`.
 - **Done when:** they run in CI.
 
@@ -584,87 +629,87 @@ Repo: K, T · Depends: M3-06
 Goal: arch §8.
 
 ### M4-01 · `rv64`: base interpreter `L`
-Repo: K · Depends: none
+Repo: K · Depends: none · Model: Fable 5.2
 - **Do:** Create the crate: decoder and executor for RV64I and M, the resumable `run` interface, the `Bus` trait, the instruction budget. No `unsafe`.
 - **Done when:** rv64ui and rv64um pass (with M4-05).
 
 ### M4-02 · Atomics extension `S`
-Repo: K · Depends: M4-01
+Repo: K · Depends: M4-01 · Model: Opus 5.5
 - **Do:** `LR`/`SC` with a reservation and compare-exchange; `AMO*`.
 - **Done when:** rv64ua passes.
 
 ### M4-03 · Floating point `L`
-Repo: K · Depends: M4-01
+Repo: K · Depends: M4-01 · Model: Opus 5.5
 - **Do:** Audit and vendor the pure-Rust SoftFloat port. Implement F and D with all rounding modes, flags, NaN-boxing and canonical NaNs.
 - **Done when:** rv64uf and rv64ud pass.
 
 ### M4-04 · Compressed instructions `M`
-Repo: K · Depends: M4-01
+Repo: K · Depends: M4-01 · Model: Opus 5.5
 - **Do:** Decode the C extension, including reserved encodings and hints.
 - **Done when:** rv64uc passes.
 
 ### M4-05 · Conformance harness `M`
-Repo: K · Depends: M4-01
+Repo: K · Depends: M4-01 · Model: Opus 5.5
 - **Do:** Build `riscv-tests` against a user-mode environment, commit the binaries, and run them in CI through a minimal `Bus`.
 - **Done when:** the gate is required for merges that touch `rv64`.
 
 ### M4-06 · Executable mappings and identification `S`
-Repo: K · Depends: M3-04
+Repo: K · Depends: M3-04 · Model: Opus 5.5
 - **Do:** Allow `PROT_EXEC` only at or above `DYN_BASE`. Add the execute bit to the permission table. Implement `riscv_flush_icache` and `riscv_hwprobe`, `AT_HWCAP`, and the `isa` line.
 - **Done when:** the values in arch §8.9 are observable from a guest.
 
 ### M4-07 · Dynamic-call binding `M`
-Repo: K · Depends: M4-01, M4-06, M0-12
+Repo: K · Depends: M4-01, M4-06, M0-12 · Model: Fable 5.2
 - **Do:** Bind `submilli.dyncall_<sig>` imports to the interpreter with the bridging convention, the return sentinel, and the nesting cap (abi §12.2, §12.3). A `jalr` target below `DYN_BASE` keeps its low bit.
 - **Done when:** a guest test writes RV64 code into an executable mapping and calls it with integer and floating-point arguments.
 
 ### M4-08 · Calls out and `ecall` `M`
-Repo: K · Depends: M4-07
+Repo: K · Depends: M4-07 · Model: Fable 5.2
 - **Do:** Call Wasm table entries from RV64 code by signature. Route `ecall` through the syscall path.
 - **Done when:** RV64 code calls a libc function and issues a blocking syscall.
 
 ### M4-09 · Preemption and signals in the interpreter `S`
-Repo: K · Depends: M4-08, M0-11
+Repo: K · Depends: M4-08, M0-11 · Model: Opus 5.5
 - **Do:** Yield on the instruction budget. Deliver pending signals at yields and after `ecall`.
 - **Done when:** a tight RV64 loop is preempted and interrupted by a signal handler.
 
 ### M4-10 · Fork under interpreter frames `M`
-Repo: K · Depends: M4-08, M3-06
+Repo: K · Depends: M4-08, M3-06 · Model: Fable 5.2
 - **Do:** Save and restore the interpreter record in the frame buffer on unwind and rewind. Handle a forking `ecall`. Refuse fork without `DYNCALL_MAY_FORK`.
 - **Done when:** RV64 code that calls a Wasm function that forks returns correctly in parent and child.
 
 ### M4-11 · Exceptions across interpreter frames `S`
-Repo: K · Depends: M4-08
+Repo: K · Depends: M4-08 · Model: Fable 5.2
 - **Do:** Propagate a Wasm exception through an interpreter frame.
 - **Done when:** `longjmp` from a Wasm callback to a `setjmp` above the RV64 frames works.
 
 ### M4-12 · Decode cache `M`
-Repo: K · Depends: M4-07
+Repo: K · Depends: M4-07 · Model: Opus 5.5
 - **Do:** Add a self-validating decode cache per executable region, dropped on flush, `mprotect`, `munmap` and `fence.i`.
 - **Done when:** a self-modifying-code test passes; a benchmark records the speed-up.
 
 ### M4-13 · Differential testing and fuzzing `M`
-Repo: K · Depends: M4-05
+Repo: K · Depends: M4-05 · Model: Opus 5.5
 - **Do:** Compare against the Sail and Spike models on generated programs. Fuzz the decoder and executor.
 - **Done when:** both run in CI.
 
 ### M4-14 · First consumer: libffi `L`
-Repo: P · Depends: M4-10
+Repo: P · Depends: M4-10 · Model: Fable 5.2
 - **Do:** Port libffi with RV64 closure trampolines and an RV64 `ffi_call`, following the bridge convention. Enable Python `ctypes`.
 - **Done when:** the `ctypes` test subset passes under the kernel.
 
 ### M4-15 · Second consumer and benchmarks `M`
-Repo: P · Depends: M4-14
+Repo: P · Depends: M4-14 · Model: Opus 5.5
 - **Do:** Port one code generator (`tcc -run` or PCRE2's JIT). Record interpreter throughput and gate overhead.
 - **Done when:** results are published with the port.
 
 ### M4-16 · Translating tier: design note `S`
-Repo: K · Depends: M4-15
+Repo: K · Depends: M4-15 · Model: Fable 5.2
 - **Do:** Write the design for translating hot blocks to Wasm modules, including Wasmtime compile cost per module. No implementation.
 - **Done when:** the note states whether to build it.
 
 ### M4-17 · JavaScript runtime strategy `S`
-Repo: K, P · Depends: M4-08
+Repo: K, P · Depends: M4-08 · Model: Fable 5.2
 - **Do:** Decide how JavaScript runs (arch §8.11). Measure V8's RISC-V simulator build against V8's generated code on the kernel's interpreter, in jitless mode. Compare with an engine that has a portable interpreter. Check whether the packaged libuv can spawn through `posix_spawn`, which would remove `fork` from Node.
 - **Done when:** the choice and the numbers are recorded, and `abi.md` no longer claims jitless V8 runs at native Wasm speed.
 
@@ -675,49 +720,49 @@ Repo: K, P · Depends: M4-08
 Goal: arch §9 and §10, complete and tested.
 
 ### M5-01 · Thread context in the VM `M`
-Repo: K · Depends: M1-08
+Repo: K · Depends: M1-08 · Model: Fable 5.2
 - **Do:** Make the static and dynamic thread context models explicit in the VM layer. Document and test the global swap for dynamic linking.
 - **Done when:** thread switching has unit tests in both link modes.
 
 ### M5-02 · Futex table `M`
-Repo: K · Depends: M2-01
+Repo: K · Depends: M2-01 · Model: Fable 5.2
 - **Do:** Per-key wait queues; timeouts on the timer heap; requeue; wake-op; robust lists.
 - **Done when:** no futex operation scans all waiters.
 
 ### M5-03 · Signals, complete `L`
-Repo: K · Depends: M0-11, M2-01
+Repo: K · Depends: M0-11, M2-01 · Model: Fable 5.2
 - **Do:** Queued `siginfo` and real-time signals; thread-directed signals; `sigtimedwait` and `sigwaitinfo`; the mask-swapping syscalls; the full `SA_*` matrix; `SIGKILL` priority; stop and continue under several vCPUs.
 - **Done when:** the signal sections of `libc-test` pass.
 
 ### M5-04 · Timers `M`
-Repo: K · Depends: M2-04
+Repo: K · Depends: M2-04 · Model: Opus 5.5
 - **Do:** `setitimer` and `alarm`, POSIX timers, `timerfd`.
 - **Done when:** `alarm(1)` delivers `SIGALRM`.
 
 ### M5-05 · Thread exit paths `S`
-Repo: K · Depends: M2-03
+Repo: K · Depends: M2-03 · Model: Opus 5.5
 - **Do:** Cancellation, `exit` against `exit_group` races, `set_tid_address`, clear-child-tid wakeups.
 - **Done when:** stress tests of create, join and cancel pass under several vCPUs.
 
 ### M5-06 · CPU time `S`
-Repo: K · Depends: M2-11
+Repo: K · Depends: M2-11 · Model: Opus 5.5
 - **Do:** Per-thread and per-process CPU clocks, `times`, `getrusage`.
 - **Done when:** the clocks advance only while the thread runs.
 
 ### M5-07 · Thread limits `S`
-Repo: K · Depends: M3-05
+Repo: K · Depends: M3-05 · Model: Opus 5.5
 - **Do:** Count threads in `pids.max`. Enforce `RLIMIT_NPROC`. Make the fiber stack size a Host setting and charge it.
 - **Done when:** a thread bomb ends in `EAGAIN`.
 
 ### M5-08 · Thread conformance `M`
-Repo: K, P · Depends: M5-02, M5-03
+Repo: K, P · Depends: M5-02, M5-03 · Model: Opus 5.5
 - **Do:** Run the pthread parts of `libc-test`, an atomics stress test, Rust's thread tests and a Python threading subset.
 - **Done when:** they run in CI.
 
 ### M5-09 · Poll overhead `S`
-Repo: T · Depends: M0-10
-- **Do:** Benchmark loop polls on real workloads. Decide whether to keep them in postlink or move them into the compiler.
-- **Done when:** the decision and numbers are recorded in `abi.md`.
+Repo: K, T · Depends: M0-20 · Model: Opus 5.5
+- **Do:** Re-measure the form M0-20 chose on Linux x86-64 and arm64, on real workloads, once packages are built with it. The first measurement was on macOS arm64 only, on rewritten binaries.
+- **Done when:** the numbers are recorded in `abi.md`.
 
 ---
 
@@ -726,52 +771,52 @@ Repo: T · Depends: M0-10
 Goal: arch §11.
 
 ### M6-01 · `hostmem`: shared objects and aliasing `M`
-Repo: K · Depends: M3-02
+Repo: K · Depends: M3-02 · Model: Fable 5.2
 - **Do:** Shared objects on Linux and macOS backings. Map and unmap an object inside a reservation. Enforce the never-shrink rule.
 - **Done when:** two process memories alias one object in a crate test.
 
 ### M6-02 · Race-tolerant guest memory access `M`
-Repo: K · Depends: M3-02
+Repo: K · Depends: M3-02 · Model: Fable 5.2
 - **Do:** Implement `GuestMem` on `hostmem`'s raw copies and atomic word operations. Remove every use of Wasmtime's slice accessors on guest memory.
 - **Done when:** no reference into guest memory is formed anywhere.
 
 ### M6-03 · Shared anonymous mappings `M`
-Repo: K · Depends: M6-01, M3-06
+Repo: K · Depends: M6-01, M3-06 · Model: Opus 5.5
 - **Do:** `MAP_SHARED | MAP_ANONYMOUS`, kept shared across fork, charged to the object.
 - **Done when:** parent and child see each other's writes on two vCPUs.
 
 ### M6-04 · Inodes in the VFS `XL`
-Repo: K · Depends: M1-03
+Repo: K · Depends: M1-03 · Model: Fable 5.2
 - **Do:** In parts: an inode table and directory entries; open files hold inodes; unlink and rename on inodes, removing the hidden unlinked directory; name-based directory cursors; hard links; modification times from the clock.
 - **Done when:** a descriptor survives rename; `rm -r` of a large directory succeeds.
 
 ### M6-05 · Mappable file content `M`
-Repo: K · Depends: M6-04, M6-01
+Repo: K · Depends: M6-04, M6-01 · Model: Opus 5.5
 - **Do:** Turn a tmpfs file's content into a shared object on its first shared mapping. `read` and `write` use the same pages.
 - **Done when:** a write through the mapping is visible to `read`, and the reverse.
 
 ### M6-06 · POSIX shm and memfd `M`
-Repo: K · Depends: M6-05
+Repo: K · Depends: M6-05 · Model: Opus 5.5
 - **Do:** `/dev/shm`, `shm_open` and `shm_unlink`, `memfd_create`, `ftruncate` with logical shrink, `msync`.
 - **Done when:** the POSIX shm tests of `libc-test` pass.
 
 ### M6-07 · Shared futex keys `S`
-Repo: K · Depends: M6-03, M5-02
+Repo: K · Depends: M6-03, M5-02 · Model: Opus 5.5
 - **Do:** Key futexes in shared mappings by object and offset.
 - **Done when:** a process-shared mutex works between two processes.
 
 ### M6-08 · Shared-memory conformance `M`
-Repo: K, P · Depends: M6-06, M6-07
+Repo: K, P · Depends: M6-06, M6-07 · Model: Opus 5.5
 - **Do:** Process-shared mutex, condition variable and semaphore tests. Enable `_posixshmem` in the Python package and run `multiprocessing.shared_memory` tests.
 - **Done when:** they run in CI.
 
 ### M6-09 · Shared mappings of host files `M`
-Repo: K · Depends: M6-05, M7-04
+Repo: K · Depends: M6-05, M7-04 · Model: Fable 5.2
 - **Do:** Map a host-mounted file directly, with the never-shrink rule applied to the mapping.
 - **Done when:** two processes share a mapping of a host file.
 
 ### M6-10 · System V shared memory `M`
-Repo: K · Depends: M6-03
+Repo: K · Depends: M6-03 · Model: Opus 5.5
 - **Do:** `shmget`, `shmat`, `shmdt`, `shmctl`. Only if a package needs it.
 - **Done when:** a consumer's tests pass.
 
@@ -782,52 +827,52 @@ Repo: K · Depends: M6-03
 Goal: arch §12.
 
 ### M7-01 · OS API `M`
-Repo: K · Depends: M2-03
+Repo: K · Depends: M2-03 · Model: Fable 5.2
 - **Do:** `OsConfig`, `Os`, `OsHandle` and the lifecycle states. Replace the fifteen-argument run function.
 - **Done when:** the CLI and the tests use only this API.
 
 ### M7-02 · Outcomes `S`
-Repo: K · Depends: M7-01
+Repo: K · Depends: M7-01 · Model: Opus 5.5
 - **Do:** Implement the outcome type and the CLI exit-code mapping.
 - **Done when:** each outcome has a test.
 
 ### M7-03 · Clock and entropy providers `S`
-Repo: K · Depends: M7-01
+Repo: K · Depends: M7-01 · Model: Opus 5.5
 - **Do:** Make both capabilities of the OS. Remove direct host clock calls from handlers.
 - **Done when:** a test OS runs with a fake clock and fixed entropy.
 
 ### M7-04 · `HostFs` on capability handles `L`
-Repo: K · Depends: M6-04
+Repo: K · Depends: M6-04 · Model: Fable 5.2
 - **Do:** Implement host mounts on directory capabilities with real file handles, as one filesystem behind the VFS trait.
 - **Done when:** the kernel contains no path-string host access.
 
 ### M7-05 · `HostNet` and policy `L`
-Repo: K · Depends: M2-05
+Repo: K · Depends: M2-05 · Model: Fable 5.2
 - **Do:** Put host sockets behind a trait with a per-destination policy, default deny. Bound queues and buffers and charge them.
 - **Done when:** a guest cannot reach a destination the policy does not allow, including host-local addresses.
 
 ### M7-06 · Console `M`
-Repo: K · Depends: M7-01
+Repo: K · Depends: M7-01 · Model: Opus 5.5
 - **Do:** Bounded streams with back-pressure; stdout and stderr separate; window size and host signals as events.
 - **Done when:** a fast writer against a slow reader uses bounded memory.
 
 ### M7-07 · Limits and budget audit `L`
-Repo: K · Depends: M3-05
+Repo: K · Depends: M3-05 · Model: Fable 5.2
 - **Do:** Enforce pids, descriptors and rlimits. Charge kernel objects. Replace the per-append budget guard with a resizable reservation. Bound every queue a guest or peer can grow.
 - **Done when:** a test per object type shows the charge and its release.
 
 ### M7-08 · Init and shutdown `S`
-Repo: K · Depends: M7-01
+Repo: K · Depends: M7-01 · Model: Opus 5.5
 - **Do:** Re-parenting and reaping, pid 1 exit ending the OS, the shutdown sequence.
 - **Done when:** shutdown of an OS with a process that ignores `SIGTERM` completes after the grace period.
 
 ### M7-09 · System information `S`
-Repo: K · Depends: M3-05, M2-08
+Repo: K · Depends: M3-05, M2-08 · Model: Opus 5.5
 - **Do:** `/proc`, cgroup-style files and `uname` consistent with the configuration.
 - **Done when:** container-aware runtimes read the configured limits.
 
 ### M7-10 · Authority lint `S`
-Repo: K · Depends: M7-04, M7-05
+Repo: K · Depends: M7-04, M7-05 · Model: Opus 5.5
 - **Do:** Ban host file, network, process and environment access in the kernel crate by lint.
 - **Done when:** the lint is required in CI.
 
@@ -838,57 +883,57 @@ Repo: K · Depends: M7-04, M7-05
 Goal: arch §13.
 
 ### M8-01 · The Host object `M`
-Repo: K · Depends: M7-01
+Repo: K · Depends: M7-01 · Model: Opus 5.5
 - **Do:** Engine, epoch ticker, worker pool, module cache with a byte budget, OS registry.
 - **Done when:** two OSes share one compiled copy of busybox.
 
 ### M8-02 · Multi-OS tests `M`
-Repo: K · Depends: M8-01
+Repo: K · Depends: M8-01 · Model: Opus 5.5
 - **Do:** Many OSes with several vCPUs each in one process: isolation of namespaces and budgets, teardown under load.
 - **Done when:** the tests run in CI.
 
 ### M8-03 · Failure containment `M`
-Repo: K · Depends: M8-01
+Repo: K · Depends: M8-01 · Model: Fable 5.2
 - **Do:** Catch panics at each OS's task boundary and end that OS as `Faulted`. Audit every path where Wasmtime aborts the process and show it is unreachable or tested.
 - **Done when:** an injected kernel panic in one OS leaves the others running.
 
 ### M8-04 · Admission and host limits `M`
-Repo: K · Depends: M8-01
+Repo: K · Depends: M8-01 · Model: Opus 5.5
 - **Do:** Refuse OS creation beyond the configured share of host memory. Estimate per-OS overhead. Check host limits at start-up.
 - **Done when:** over-subscription is refused with a clear error.
 
 ### M8-05 · The `oci` crate `L`
-Repo: K · Depends: M1-04
+Repo: K · Depends: M1-04 · Model: Opus 5.5
 - **Do:** Move image storage and the registry client out of the kernel. Add size caps and streaming unpack, safe concurrent pulls, and timeouts.
 - **Done when:** the kernel has no HTTP, tar or compression dependency.
 
 ### M8-06 · `wasmosd` `L`
-Repo: K · Depends: M8-01
+Repo: K · Depends: M8-01 · Model: Fable 5.2
 - **Do:** The daemon and its control API (arch §13.5) over a Unix socket.
 - **Done when:** an OS can be created, attached to, signalled and waited on from another process.
 
 ### M8-07 · CLI as a client `M`
-Repo: K · Depends: M8-06
+Repo: K · Depends: M8-06 · Model: Opus 5.5
 - **Do:** The CLI talks to the daemon and can also run in-process. Remove build-machine paths. Handle host signals and restore the terminal.
 - **Done when:** the installed binary works outside the source tree.
 
 ### M8-08 · Observability `S`
-Repo: K · Depends: M8-06
+Repo: K · Depends: M8-06 · Model: Opus 5.5
 - **Do:** Per-OS metrics and events: CPU, memory, OOM, scheduler.
 - **Done when:** `stats` and `events` return them.
 
 ### M8-09 · Daemon shutdown `S`
-Repo: K · Depends: M8-06
+Repo: K · Depends: M8-06 · Model: Opus 5.5
 - **Do:** Stop every OS in order on daemon shutdown.
 - **Done when:** a daemon stop leaves no host resource behind.
 
 ### M8-10 · Security document `S`
-Repo: K · Depends: M8-03
+Repo: K · Depends: M8-03 · Model: Fable 5.2
 - **Do:** Rewrite `security-and-kernel.md` from arch §2 and §16, including multi-tenant guidance and the `unsafe` policy.
 - **Done when:** it describes the system as built.
 
 ### M8-11 · Compilation cache in the daemon `S`
-Repo: K · Depends: M8-01
+Repo: K · Depends: M8-01 · Model: Opus 5.5
 - **Do:** The on-disk compilation cache exists today, per CLI store directory. Define it for the daemon: one directory owned by the daemon and writable by nothing else, shared by all OSes, never reachable from a guest mount, with a size limit and eviction.
 - **Done when:** the rules are enforced at daemon start-up and recorded in the security document.
 

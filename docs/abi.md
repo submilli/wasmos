@@ -336,6 +336,7 @@ Rules:
 - **If a frame does not fit** between `frame_buf_top` and `frame_buf_end`, the instrumented code executes `unreachable` and the process ends with `SIGILL`. The buffer is at least 512 KiB.
 - **If the child cannot be created**, the parent is rewound with a negative `fork_result`, and `fork` returns that errno.
 - **No signal handler runs during unwind or rewind.** The kernel sets `signal_pending` only while `state` is *running*.
+- **Arguments are not preserved across a fork.** When a call is repeated during rewind, its arguments are unspecified. Only the target of an indirect call is the original one. An instrumented callee restores its parameters from its own frame; anything else that can be entered during rewind, such as a gate or the RV64 bridge, must not read them.
 
 ### 8.2 What `postlink` instruments
 
@@ -450,7 +451,9 @@ Code checks the flag in two places and, when it is set, calls `__submilli_signal
 | after every syscall import returns ([5.5](#55-the-restart-code)) | libc | a signal raised by the syscall itself, or one that interrupted it, is handled before the wrapper returns |
 | at every loop header | `postlink` | a handler can interrupt a loop that makes no syscalls |
 
-The loop poll is these instructions, at the start of each loop body:
+**The loop poll is under review; do not implement it yet.** Measured on busybox, the form below executes 15% more instructions on average and 25% at worst, because a load through a global address on a 64-bit memory is bounds-checked. Plan issue M0-20 decides between two replacements: the engine calling `__submilli_signal_poll` at its own preemption check, so that binaries carry no poll at all, or a poll that reads the flag from a Wasm global. The check after syscalls is not affected.
+
+The loop poll as first specified is these instructions, at the start of each loop body:
 
 ```wat
 global.get $__kernel_block     ;; the import submilli.__kernel_block
@@ -752,8 +755,12 @@ At `execve` the kernel loads the main program and, breadth first, every library 
 
 | # | Point | Decided by |
 |---|---|---|
-| 1 | Cost of the loop poll and of the imported kernel-block global on real programs. If it is too high, the alternatives are a poll emitted by the compiler, or a kernel block at a fixed address, which would rule out parallel threads for good. | measurement in M0-10 |
-| 2 | Cost of the gate per indirect call. | measurement in M0-12 |
+| 1 | The form of the loop poll. The specified form is too expensive ([10.2](#102-the-pending-flag)). A kernel block at a fixed address was also measured and is not the answer: it costs as much as a flag in a Wasm global and would rule out parallel threads. | plan issue M0-20, before M0-19 |
+| 2 | Whether a handler must be able to jump back into the very function it interrupted. Today that works only where the compiler already expected a jump, because a loop with no calls is not inside any `try_table`. | M0-20 states the limit; a fix would need polls emitted by the compiler |
 | 3 | The frame buffer is a fixed size, and a `fork` from a very deep stack ends the process. A buffer that grows would need the instrumented code to ask the kernel for more. | experience with real programs |
 | 4 | `POSIX_SPAWN_SETSCHEDPARAM` and `SETSCHEDULER` are rejected. | first program that needs them |
-| 5 | Whether the size of the main stack should follow `RLIMIT_STACK` instead of being fixed at link time. | M3 |
+| 5 | Whether the size of the main stack should follow `RLIMIT_STACK` instead of being fixed at link time. The kernel sets `__stack_pointer` before `_start`, so this can change without rebuilding binaries. | M3 |
+
+Settled by measurement on 2026-11-28 (`spikes/poll-gate-cost`; extra instructions executed, on rewritten v1 binaries, macOS arm64):
+
+- **The gate is accepted as specified.** It costs 1.2% on busybox on average, 9% on `sort`, where nearly all the work is comparison callbacks, and 2.2% on Python. If that ever matters, Wasmtime can inline the gates.

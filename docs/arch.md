@@ -403,7 +403,7 @@ Two things are left out of the first design. A process-level OOM killer, which w
 
 1. **Unwind.** `fork` sets the thread's kernel-block state to unwinding and returns. Each instrumented frame saves its locals and its call-site id into the thread's frame buffer in linear memory and returns, until the thread's entry function returns to the kernel.
 2. **Clone.** The vCPU that ran the parent still holds the parent's VM. It creates a new Store and memory for the child, copies every private mapping, re-maps shared objects at the same addresses, and instantiates the image in the child.
-3. **Rewind.** Parent and child both re-enter the entry function in rewinding state. Each instrumented frame restores its locals and re-issues its call with the original arguments, down to `fork`, which returns the child pid in the parent and 0 in the child.
+3. **Rewind.** Parent and child both re-enter the entry function in rewinding state. Each instrumented frame restores its locals and re-issues its call, down to `fork`, which returns the child pid in the parent and 0 in the child. The arguments of a re-issued call are not preserved: a callee restores its own parameters from its frame.
 
 Properties:
 
@@ -503,7 +503,7 @@ A separate crate, `rv64`, with `#![forbid(unsafe_code)]` and no dependency on Wa
 An interpreter frame is a host frame, and `postlink` cannot instrument it. The interpreter can still take part in unwind and rewind, because all of its state is explicit:
 
 - **Unwind:** when a call out returns with the thread unwinding, the interpreter writes a fixed-size record (program counter, integer and floating-point registers, FP control state, the pending call) to the frame buffer and returns to its Wasm caller.
-- **Rewind:** the instrumented Wasm caller re-issues the gate call with the original arguments. The interpreter sees the rewinding state, restores its record, and re-issues the call it was in.
+- **Rewind:** the instrumented Wasm caller re-issues the gate call with the original target. Its other arguments are not preserved across a fork, so the interpreter sees the rewinding state, restores everything from its record, and re-issues the call it was in.
 - An `ecall` that forks is handled the same way, with the interpreter itself as the fork site.
 
 This requires the Wasm frames above the gate to be instrumented. Treating every gate as fork-reaching would instrument almost all code in every program, so it is opt-in: a binary linked with `--dyncall-may-fork` gets that instrumentation and a header flag. Without the flag, the kernel refuses `fork` while interpreter frames are on the stack. Process creation through `posix_spawn` needs neither.
@@ -632,7 +632,9 @@ Two things follow from polls being inserted at arbitrary loop headers:
 - **The target has no red zone.** The compiler normally lets a leaf function use 128 bytes below the stack pointer without moving it. A poll inserted into such a function would let the handler overwrite them, so ABI v2 turns the red zone off.
 - **libc keeps a handler-depth counter in the kernel block**, restored by `longjmp`. The frames under a handler stopped at a poll, not at a `fork` call site, so the kernel uses the counter to refuse `fork` there.
 
-The cost is one load and one branch per loop iteration. Published measurements for loop-header polls range from 0.5% to 11% ([Appendix C](#appendix-c-prior-art)). A binary can opt out; it then receives caught signals only at syscalls.
+The intended cost was one load and one branch per loop iteration; published measurements for loop-header polls range from 0.5% to 11% ([Appendix C](#appendix-c-prior-art)). **Measured here, the first form cost more**: 15% on busybox on average and 1.5% on Python, because a load through a global address on a 64-bit memory is bounds-checked **[P1]**. Reading the flag from a Wasm global brings that to 4–6% and under 1%.
+
+The form of the poll is therefore open ([`arch-plan.md`](arch-plan.md), issue M0-20). The leading candidate removes the compiled-in poll altogether: Wasmtime already checks an epoch counter at every loop header and function entry, and the code it generates for the slow path of that check can call libc's `__submilli_signal_poll` when a signal is pending. The handler still runs as Wasm called from Wasm, so there is still no host frame under it and it can still interrupt a compute loop. What is given up is independence from the engine: the mechanism lives in the Wasmtime fork. It differs from running the handler inside the epoch hook, which the third point rejects, because the hook itself only yields; the call to the handler is made by generated code after the hook returns.
 
 ### 10.2 Default actions and faults
 
@@ -902,6 +904,7 @@ Experiments E1–E9 are in `spikes/arch-exp` and were run on macOS arm64 (16 KiB
 | E6 | What does a Store per process cost, and is it reclaimed? | 39–47 µs to create a Store and memory, instantiate static busybox with 89 imports from a shared Linker, and drop. RSS flat over 20,000 iterations. In one Store: 11–18 KiB retained per instance. |
 | E7 | What is `Send`/`Sync`? | `Store<T: Send>` is `Send`; `Engine`, `Module` and `Linker<T>` are `Send + Sync`. |
 | E9 | Can Wasm → host → Wasm recursion overflow the host stack? | Yes. Wasmtime aborts the process: "execution on async fiber has overflowed its stack". Shown at the API level, not yet from a guest binary. |
+| P1 | What do the v2 loop poll and the indirect-call gate cost? | `spikes/poll-gate-cost`, on existing binaries rewritten to add them; extra instructions executed. Poll with the flag in memory: busybox +15% (worst +25%), Python +1.5%. Flag in an imported Wasm global: +6.0% and +0.6%. Flag in a global the module defines: +3.8% and +0.7%. Gate: +1.2% (worst +9%) and +2.2%. Time overhead was about two thirds of these, measured under load. |
 | S1 | Does host page aliasing work across Stores? | `spikes/shm-alias`, test T1: two Stores with private memories and one aliased object; atomic increments from two host threads lose no updates. |
 
 Not yet verified on Linux: E2 and E9 were run on macOS only. The source shows the same trap path for `SIGSEGV` on Linux, and that Linux has no handler for `SIGBUS` at all.
@@ -940,7 +943,7 @@ What is kept open:
 
 | # | Question | Decided by |
 |---|---|---|
-| 1 | Loop-poll overhead on real workloads, and whether polls should move from postlink into the compiler | benchmark in M5 |
+| 1 | The form of the loop poll. The form first specified costs 15% on busybox **[P1]**. The candidates are a poll made by the engine at its own preemption check, and a compiled-in poll that reads a Wasm global. | plan issue M0-20 |
 | 2 | Is the SoftFloat port acceptable after an audit, or is a different base needed? | M4 |
 | 3 | Is an overcommit valve (`commit_ratio`) needed in practice? | experience after M3 |
 | 4 | Is a borrowed-address-space `vfork` worth adding for programs that call `fork` then `exec` directly? | measurement after M3 |
