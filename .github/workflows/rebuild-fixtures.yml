@@ -1,0 +1,72 @@
+name: Rebuild Fixtures
+
+on:
+  workflow_dispatch:
+    inputs:
+      toolchain_url:
+        description: "URL of the ABI v2 toolchain tarball (.tar.gz or .tar.zst)"
+        required: true
+        type: string
+      toolchain_digest:
+        description: "Expected SHA-256 digest (`sha256:<hex>`)"
+        required: true
+        type: string
+      toolchain_label:
+        description: "Manifest toolchain key (e.g. v2-0.2.0)"
+        required: true
+        type: string
+
+jobs:
+  rebuild-fixtures:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Download and verify ABI v2 toolchain
+        env:
+          TOOLCHAIN_URL: ${{ inputs.toolchain_url }}
+          TOOLCHAIN_DIGEST: ${{ inputs.toolchain_digest }}
+        run: |
+          mkdir -p /tmp/tc-extract
+          curl -fsSL "$TOOLCHAIN_URL" -o /tmp/toolchain.archive
+          EXPECTED="${TOOLCHAIN_DIGEST#sha256:}"
+          ACTUAL="$(sha256sum /tmp/toolchain.archive | awk '{print $1}')"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "Toolchain SHA-256 mismatch: expected $EXPECTED, got $ACTUAL" >&2
+            exit 1
+          fi
+          case "$TOOLCHAIN_URL" in
+            *.tar.zst|*.tzst) tar --zstd -xf /tmp/toolchain.archive -C /tmp/tc-extract ;;
+            *) tar -xf /tmp/toolchain.archive -C /tmp/tc-extract ;;
+          esac
+
+      - name: Rebuild C fixtures and update manifest.json
+        env:
+          TOOLCHAIN_DIGEST: ${{ inputs.toolchain_digest }}
+          TOOLCHAIN_LABEL: ${{ inputs.toolchain_label }}
+        run: |
+          TC_DIR="$(find /tmp/tc-extract -maxdepth 2 -type d -name bin | head -n 1 | xargs dirname)"
+          python3 scripts/rebuild-fixtures.py \
+            --toolchain-dir "$TC_DIR" \
+            --toolchain-digest "$TOOLCHAIN_DIGEST" \
+            --toolchain-label "$TOOLCHAIN_LABEL"
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Verify rebuilt fixtures under kernel and conformance runner
+        run: |
+          python3 scripts/check-fixtures.py
+          cargo build -p wasmos-cli --bin wasmos
+          cargo test --workspace
+          python3 tests/conformance/runner.py --wasmos target/debug/wasmos
+
+      - name: Upload rebuilt fixtures and manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: rebuilt-fixtures-${{ inputs.toolchain_label }}
+          path: |
+            crates/kernel/tests/fixtures/manifest.json
+            crates/kernel/tests/fixtures/**/*.wasm

@@ -78,8 +78,8 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 | M0-13 | Minimal v2 support in the current kernel | S | — | M0-02 | `done` |
 | M0-14 | `SYS_spawn` | M | Opus 5.5 | M0-02 | `ready` |
 | M0-15 | Versioned, reproducible package pipeline | M | — | M0-04 | `done` |
-| M0-16 | Kernel CI and the conformance runner | M | Opus 5.5 | none | `ready` |
-| M0-17 | Conformance content, first set | L | Opus 5.5 | M0-16 | `waiting` |
+| M0-16 | Kernel CI and the conformance runner | M | — | none | `done` |
+| M0-17 | Conformance content, first set | L | Opus 5.5 | M0-16 | `ready` |
 | M0-18 | Wasmtime as a fork, and the bounded host stack | M | Fable 5.2 | none | `ready` |
 | M0-19 | Switch to v2 | S | Opus 5.5 | M0-03 to M0-09, M0-11 to M0-15, M0-22 | `waiting` |
 | M0-20 | Loop polls: engine safepoint spike and decision | M | — | M0-18 | `done` |
@@ -90,7 +90,7 @@ Last updated: 2026-11-28. This is the only place status is recorded.
 
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
-| M1-01 | Separate kernel state from engine handles | L | Fable 5.2 | M0-16 | `waiting` |
+| M1-01 | Separate kernel state from engine handles | L | Fable 5.2 | M0-16 | `ready` |
 | M1-02 | The syscall seam | M | Fable 5.2 | M1-01 | `waiting` |
 | M1-03 | Move every handler behind the seam | XL | Opus 5.5 | M1-02 | `waiting` |
 | M1-04 | Split the crates | M | Opus 5.5 | M1-03 | `waiting` |
@@ -443,6 +443,10 @@ Repo: P · Depends: M0-04 · Model: Opus 5.5
 Repo: K · Depends: none · Model: Opus 5.5
 - **Do:** Add CI: build, lints, unit tests. Add a runner that boots a pinned test image, runs guest test programs, and compares results with expectations. The test fixtures are binaries committed to this repository; record which toolchain built them and rebuild them through the pipeline, so they follow the ABI. Publish the CLI binary so `T` and `P` can run guest tests.
 - **Done when:** `cargo test` passes on a clean checkout in CI; CI runs at least one guest test under the kernel; every fixture names the toolchain digest that built it.
+- **Outcome (2026-11-29):** implemented in `K`:
+  - **Clean-checkout CI & CLI publishing (`.github/workflows/ci.yml`):** updated `scripts/apply-wasmtime-patch.py` to download and SHA-256-verify `wasmtime-49.0.6` and `wasmtime-internal-cranelift-49.0.6` against the crates.io sparse index when absent from `$CARGO_HOME`, so `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace --bins`, `cargo test --workspace`, and the conformance runner run on clean checkouts on `ubuntu-latest` (`linux-x86_64`) and `macos-latest` (`darwin-arm64`). On `main` pushes / tags / `workflow_dispatch`, builds and publishes release `wasmos` CLI archives + `SHA256SUMS` to immutable `cli-<short-sha>` and rolling `cli-latest` GitHub Releases for `T` and `P`.
+  - **Fixture provenance & rebuild pipeline:** added `crates/kernel/tests/fixtures/manifest.json` recording all 14 committed ABI v2 binaries with their SHA-256, size, ABI major version, and toolchain digest (currently stand-in provenance until M0-19 replaces it with the published v2 toolchain digest), enforced by `scripts/check-fixtures.py` and `crates/kernel/tests/fixtures_manifest.rs`. Added `scripts/rebuild-fixtures.py` and `.github/workflows/rebuild-fixtures.yml` to rebuild fixtures from a digest-verified v2 toolchain artifact.
+  - **Conformance runner (`tests/conformance/`):** added `tests/conformance/runner.py`, `suite.json`, `known-failures.json`, and `README.md`. Boots a deterministic pinned test image (`fixture-rootfs` built from SHA-256-verified fixtures, or a `@sha256:`-pinned OCI image for M0-17+) under the compiled `wasmos` CLI binary, compares stdout and exit code against expectations, tracks `XFAIL`/`XPASS`, and emits JSON reports. Runs 16 guest tests (3 BusyBox shell/VFS/shebang/`uname` tests, 2 dynamic-call gate tests, and 11 signals v2 tests) — all 16 pass locally. `M0-17` and `M1-01` are now `ready`.
 
 ### M0-17 · Conformance content, first set `L`
 Repo: K, P · Depends: M0-16 · Model: Opus 5.5

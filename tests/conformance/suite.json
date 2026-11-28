@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "name": "wasmos-abi-v2-core",
+  "image_source": {
+    "kind": "fixture-rootfs",
+    "manifest": "crates/kernel/tests/fixtures/manifest.json",
+    "dirs": ["bin", "etc", "tmp", "usr", "usr/bin"],
+    "files": [
+      { "fixture": "dyncall/busybox-v2.wasm", "dest": "/bin/busybox", "mode": "755" },
+      { "fixture": "dyncall/dyncall.wasm", "dest": "/bin/dyncall", "mode": "755" },
+      { "fixture": "dyncall/fork_through_pointer.wasm", "dest": "/bin/fork_through_pointer", "mode": "755" },
+      { "fixture": "signals/altstack.wasm", "dest": "/bin/sig_altstack", "mode": "755" },
+      { "fixture": "signals/fork_in_handler.wasm", "dest": "/bin/sig_fork_in_handler", "mode": "755" },
+      { "fixture": "signals/longjmp.wasm", "dest": "/bin/sig_longjmp", "mode": "755" },
+      { "fixture": "signals/mask.wasm", "dest": "/bin/sig_mask", "mode": "755" },
+      { "fixture": "signals/nested.wasm", "dest": "/bin/sig_nested", "mode": "755" },
+      { "fixture": "signals/raise.wasm", "dest": "/bin/sig_raise", "mode": "755" },
+      { "fixture": "signals/resethand.wasm", "dest": "/bin/sig_resethand", "mode": "755" },
+      { "fixture": "signals/restart_thread.wasm", "dest": "/bin/sig_restart_thread", "mode": "755" },
+      { "fixture": "signals/siginfo.wasm", "dest": "/bin/sig_siginfo", "mode": "755" },
+      { "fixture": "signals/sigsuspend.wasm", "dest": "/bin/sig_sigsuspend", "mode": "755" },
+      { "fixture": "signals/ucmask.wasm", "dest": "/bin/sig_ucmask", "mode": "755" }
+    ],
+    "text_files": [
+      {
+        "dest": "/usr/bin/greet",
+        "mode": "755",
+        "content": "#!/bin/sh\necho greet:$1\n"
+      }
+    ],
+    "symlinks": [
+      { "dest": "/bin/sh", "target": "/bin/busybox" },
+      { "dest": "/bin/cat", "target": "/bin/busybox" },
+      { "dest": "/bin/echo", "target": "/bin/busybox" },
+      { "dest": "/bin/head", "target": "/bin/busybox" },
+      { "dest": "/bin/mkdir", "target": "/bin/busybox" },
+      { "dest": "/bin/sort", "target": "/bin/busybox" },
+      { "dest": "/bin/uname", "target": "/bin/busybox" },
+      { "dest": "/bin/wc", "target": "/bin/busybox" }
+    ]
+  },
+  "tests": [
+    {
+      "id": "busybox/shell_pipeline",
+      "argv": [
+        "/bin/sh",
+        "-c",
+        "echo hello; echo a b c | wc -w; x=$(echo sub); echo \"got $x\"; (exit 3); echo \"status $?\"; for i in 1 2 3; do echo $i; done | sort -r | head -2"
+      ],
+      "expected_stdout": "hello\n3\ngot sub\nstatus 3\n3\n2\n",
+      "expected_status": 0
+    },
+    {
+      "id": "busybox/vfs_and_shebang",
+      "argv": [
+        "/bin/sh",
+        "-c",
+        "mkdir -p /tmp/work && echo vfs_ok > /tmp/work/f.txt && cat /tmp/work/f.txt && /usr/bin/greet wasm64"
+      ],
+      "expected_stdout": "vfs_ok\ngreet:wasm64\n",
+      "expected_status": 0
+    },
+    {
+      "id": "busybox/uname_machine",
+      "argv": ["/bin/uname", "-sm"],
+      "expected_stdout": "Linux wasm64\n",
+      "expected_status": 0
+    },
+    {
+      "id": "dyncall/table_and_sigill",
+      "argv": ["/bin/dyncall"],
+      "expected_file": "crates/kernel/tests/fixtures/dyncall/dyncall.expected"
+    },
+    {
+      "id": "dyncall/fork_through_pointer",
+      "argv": ["/bin/fork_through_pointer"],
+      "expected_file": "crates/kernel/tests/fixtures/dyncall/fork_through_pointer.expected"
+    },
+    {
+      "id": "signals/raise",
+      "argv": ["/bin/sig_raise"],
+      "expected_file": "crates/kernel/tests/fixtures/signals/raise.expected"
+    },
+    {
+      "id": "signals/siginfo",
+      "argv": ["/bin/sig_siginfo"],
+      "expected_file": "crates/kernel/tests/fixtures/signals/siginfo.expected"
+    },
+    {
+      "id": "signals/mask",
+      "argv": ["/bin/sig_mask"],
+      "expected_file": "crates/kernel/tests/fixtures/signals/mask.expected"
+    },
+    {
+      "id": "signals/resethand",
+      "argv": ["/bin/sig_resethand"],
+      "expected_file": "crates/kernel/tests/fixtures/signals/resethand.expected"
+    },
+    {
+      "id": "signals/nested",
+      "argv": ["/bin/sig_nested"],
+      "expected_file": "crates/kernel/tests/fixtures/signals/nested.expected"
+    },
+    {
+      "id": "signals/altstack",
+      "argv": ["/bin/sig_altstack"],
+      "expected_file": "crates/kernel/tests/fixtures/signals/altstack.expected"
+    },
+    {
+      "id": "signals/longjmp",
+      "argv": ["/bin/sig_longjmp"],
+      "expected_file": "crates/kernel/tests/fixtures/signals/longjmp.expected"
+    },
+    {
+      "id": "signals/sigsuspend",
+      "argv": ["/bin/sig_sigsuspend"],
+      "expected_file": "crates/kernel/tests/fixtures/signals/sigsuspend.expected"
+    },
+    {
+      "id": "signals/ucmask",
+      "argv": ["/bin/sig_ucmask"],
+      "expected_file": "crates/kernel/tests/fixtures/signals/ucmask.expected"
+    },
+    {
+      "id": "signals/restart_thread",
+      "argv": ["/bin/sig_restart_thread"],
+      "expected_file": "crates/kernel/tests/fixtures/signals/restart_thread.expected"
+    },
+    {
+      "id": "signals/fork_in_handler",
+      "argv": ["/bin/sig_fork_in_handler"],
+      "expected_file": "crates/kernel/tests/fixtures/signals/fork_in_handler.expected"
+    }
+  ]
+}

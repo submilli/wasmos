@@ -1,0 +1,165 @@
+name: Kernel CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-fixtures:
+    name: Verify fixture manifest & ABI headers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify committed binary fixtures
+        run: python3 scripts/check-fixtures.py
+
+  kernel:
+    name: Build, lint, test & conformance (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-latest
+            target: darwin-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kernel-${{ matrix.target }}
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Lint with clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build workspace binaries
+        run: cargo build --workspace --bins
+
+      - name: Run unit and integration tests
+        run: cargo test --workspace
+
+      - name: Run guest conformance suite under kernel
+        run: |
+          python3 tests/conformance/runner.py \
+            --wasmos target/debug/wasmos \
+            --json-report target/conformance-report.json
+
+      - name: Upload conformance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-report-${{ matrix.target }}
+          path: target/conformance-report.json
+          if-no-files-found: ignore
+
+  build-cli:
+    name: Build release CLI (${{ matrix.target }})
+    needs: [check-fixtures, kernel]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-latest
+            target: darwin-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-release-${{ matrix.target }}
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Build release CLI binary
+        run: cargo build --release -p wasmos-cli --bin wasmos
+
+      - name: Smoke-test release CLI with conformance runner
+        run: |
+          python3 tests/conformance/runner.py \
+            --wasmos target/release/wasmos \
+            --filter 'busybox/*'
+
+      - name: Package CLI archive and SHA-256
+        shell: bash
+        run: |
+          mkdir -p dist
+          ARCHIVE="wasmos-${{ matrix.target }}.tar.gz"
+          tar -C target/release -czf "dist/${ARCHIVE}" wasmos
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256" 2>/dev/null || shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          cat "dist/${ARCHIVE}.sha256"
+
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasmos-cli-${{ matrix.target }}
+          path: dist/
+
+  publish-cli:
+    name: Publish CLI binaries for toolchain & packages CI
+    needs: [build-cli]
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wasmos-cli-*
+          path: dist
+          merge-multiple: true
+
+      - name: Assemble SHA256SUMS
+        run: |
+          cd dist
+          cat wasmos-*.tar.gz.sha256 | sort > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish immutable commit release and update cli-latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA::12}"
+          TAG="cli-${SHORT_SHA}"
+          NOTES="WasmOS CLI binaries built from commit ${GITHUB_SHA} for toolchain (T) and packages (P) guest testing."
+
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" dist/wasmos-*.tar.gz dist/wasmos-*.tar.gz.sha256 dist/SHA256SUMS \
+              --title "wasmos CLI (${SHORT_SHA})" \
+              --notes "${NOTES}" \
+              --prerelease
+          fi
+
+          if gh release view cli-latest >/dev/null 2>&1; then
+            gh release upload cli-latest dist/wasmos-*.tar.gz dist/wasmos-*.tar.gz.sha256 dist/SHA256SUMS --clobber
+            gh release edit cli-latest --target "${GITHUB_SHA}" --notes "${NOTES}"
+          else
+            gh release create cli-latest dist/wasmos-*.tar.gz dist/wasmos-*.tar.gz.sha256 dist/SHA256SUMS \
+              --title "wasmos CLI (latest main)" \
+              --notes "${NOTES}" \
+              --prerelease
+          fi

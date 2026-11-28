@@ -1,0 +1,158 @@
+{
+  "schema_version": 1,
+  "abi_major": 2,
+  "toolchains": {
+    "standin-2026-11-28": {
+      "digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2",
+      "status": "stand-in",
+      "built_on": "2026-11-28",
+      "notes": "Stand-in ABI v2 fixtures built with released LLVM 0.1 (header major bumped 1->2 before postlink), musl toolchain commit 743c26f (M0-09 + M0-12 poll fix), and postlink commit 6068ac2 (M0-12). Replace via scripts/rebuild-fixtures.py once the published v2 toolchain release exists (M0-19).",
+      "components": {
+        "llvm": "llvm-21.1.8_submilli-0.1",
+        "musl": "743c26f",
+        "postlink": "6068ac2"
+      }
+    }
+  },
+  "fixtures": [
+    {
+      "path": "dyncall/busybox-v2.wasm",
+      "sha256": "9c1fb61da24c54aa237531e4b094216f38d054c7221fad16d2f3f8bcb0d1cb6c",
+      "size": 840124,
+      "abi_major": 2,
+      "source": "busybox-1.37.0 (wasmos-pkgs/packages busybox recipe)",
+      "toolchain": "standin-2026-11-28",
+      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+    },
+    {
+      "path": "dyncall/dyncall.wasm",
+      "sha256": "381f324b5c4d830cce04f0d22c423574e4acf6cafcc77defd879b3a185f03eb3",
+      "size": 4829,
+      "abi_major": 2,
+      "source": "dyncall/dyncall.c",
+      "expected": "dyncall/dyncall.expected",
+      "toolchain": "standin-2026-11-28",
+      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+    },
+    {
+      "path": "dyncall/fork_through_pointer.wasm",
+      "sha256": "74a0b849bb88714ac10e74794afc496b6012d9ca954d50d0933f1ee1340f5972",
+      "size": 11205,
+      "abi_major": 2,
+      "source": "dyncall/fork_through_pointer.c",
+      "expected": "dyncall/fork_through_pointer.expected",
+      "toolchain": "standin-2026-11-28",
+      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+    },
+    {
+      "path": "signals/altstack.wasm",
+      "sha256": "89fc2bc2fcea317f821b3f83b0e3bd5509c8358730521131f3b640fd8033afd2",
+      "size": 8857,
+      "abi_major": 2,
+      "source": "signals/altstack.c",
+      "expected": "signals/altstack.expected",
+      "toolchain": "standin-2026-11-28",
+      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+    },
+    {
+      "path": "signals/fork_in_handler.wasm",
+      "sha256": "43cc3db4a604782b0aec8d1a1cde82328e557ba3f1e8d7c46c444a272d669a7c",
+      "size": 11838,
+      "abi_major": 2,
+      "source": "signals/fork_in_handler.c",
+      "expected": "signals/fork_in_handler.expected",
+      "toolchain": "standin-2026-11-28",
+      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+    },
+    {
+      "path": "signals/longjmp.wasm",
+      "sha256": "cb086d6ea10036ea73baa65d32242fd526f8a391c6aedb057648e89746a21405",
+      "size": 9352,
+      "abi_major": 2,
+      "source": "signals/longjmp.c",
+      "expected": "signals/longjmp.expected",
+      "toolchain": "standin-2026-11-28",
+      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+    },
+    {
+      "path": "signals/mask.wasm",
+      "sha256": "70608616f3704a62cc2dde555327b0e936cd0f6429f64c9357c471daf97e1b25",
+      "size": 9091,
+      "abi_major": 2,
+      "source": "signals/mask.c",
+      "expected": "signals/mask.expected",
+      "toolchain": "standin-2026-11-28",
+      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+    },
+    {
+      "path": "signals/nested.wasm",
+      "sha256": "3e60c8882931f406a95b3f1293cd007934bf096f6910741c39b785305c4aa755",
+      "size": 7965,
+      "abi_major": 2,
+      "source": "signals/nested.c",
+      "expected": "signals/nested.expected",
+      "toolchain": "standin-2026-11-28",
+      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+    },
+    {
+      "path": "signals/raise.wasm",
+      "sha256": "e8c6b5efec11d110715215a9b6370763a36702e7818a865328e5083440b86965",
+      "size": 8073,
+      "abi_major": 2,
+      "source": "signals/raise.c",
+      "expected": "signals/raise.expected",
+      "toolchain": "standin-2026-11-28",
+      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+    },
+    {
+      "path": "signals/resethand.wasm",
+      "sha256": "b62d270f895638a06da91a1626090f61a961c89602ed868957ecf5dfa2499375",
+      "size": 8655,
+      "abi_major": 2,
+      "source": "signals/resethand.c",
+      "expected": "signals/resethand.expected",
+      "toolchain": "standin-2026-11-28",
+      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+    },
+    {
+      "path": "signals/restart_thread.wasm",
+      "sha256": "6ca64c8ba08348327871e642f397ac112060bf710da51960dabff3831356d596",
+      "size": 17747,
+      "abi_major": 2,
+      "source": "signals/restart_thread.c",
+      "expected": "signals/restart_thread.expected",
+      "toolchain": "standin-2026-11-28",
+      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+    },
+    {
+      "path": "signals/siginfo.wasm",
+      "sha256": "92607231c7e0695bd074b0cf42434c70236c8bc357f900a154e1aaba81b2a961",
+      "size": 8510,
+      "abi_major": 2,
+      "source": "signals/siginfo.c",
+      "expected": "signals/siginfo.expected",
+      "toolchain": "standin-2026-11-28",
+      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+    },
+    {
+      "path": "signals/sigsuspend.wasm",
+      "sha256": "b8e817fe05ec216f7f5a7b6407b229a4187d3d3afa5fe3ffc5e647b9e0e83331",
+      "size": 9120,
+      "abi_major": 2,
+      "source": "signals/sigsuspend.c",
+      "expected": "signals/sigsuspend.expected",
+      "toolchain": "standin-2026-11-28",
+      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+    },
+    {
+      "path": "signals/ucmask.wasm",
+      "sha256": "a125265e0bb6f6f3fde2d88d0cfd2e22ab5dcfb3a1eccb93dd3dacfd03cef6d2",
+      "size": 8768,
+      "abi_major": 2,
+      "source": "signals/ucmask.c",
+      "expected": "signals/ucmask.expected",
+      "toolchain": "standin-2026-11-28",
+      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+    }
+  ]
+}
