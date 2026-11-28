@@ -187,6 +187,11 @@ def build_rootfs_tar() -> bytes:
     bash_bytes = fetch_pkg_member("bash", "latest", "bin/bash")
     curl_bytes = fetch_pkg_member("curl", "latest", "usr/bin/curl")
     libcurl_so_bytes = fetch_pkg_member("curl", "latest", "usr/lib/libcurl.so.4.8.0")
+    wpkg_bytes = fetch_pkg_member("wpkg", "latest", "usr/bin/wpkg")
+    pkg_metas = {
+        pkg: fetch_pkg_member(pkg, "latest", f"usr/share/wasmos-pkg/{pkg}.json")
+        for pkg in ("busybox", "musl", "ncurses", "zlib", "openssl", "bash", "curl", "wpkg")
+    }
     cacert_bytes = ensure_cacert()
 
     raw_tar = io.BytesIO()
@@ -201,11 +206,15 @@ def build_rootfs_tar() -> bytes:
             ("root", 0o700),
             ("tmp", 0o1777),
             ("var", 0o755),
+            ("var/lib", 0o755),
+            ("var/lib/wpkg", 0o755),
             ("var/tmp", 0o1777),
             ("usr", 0o755),
             ("usr/bin", 0o755),
             ("usr/sbin", 0o755),
             ("usr/lib", 0o755),
+            ("usr/share", 0o755),
+            ("usr/share/wasmos-pkg", 0o755),
             ("usr/local", 0o755),
             ("usr/local/bin", 0o755),
             ("work", 0o755),
@@ -242,6 +251,9 @@ def build_rootfs_tar() -> bytes:
         add_file(tf, "bin/bash", bash_bytes, mode=0o755)
         add_symlink(tf, "usr/bin/bash", "/bin/bash")
         add_file(tf, "usr/bin/curl", curl_bytes, mode=0o755)
+        add_file(tf, "usr/bin/wpkg", wpkg_bytes, mode=0o755)
+        for pkg_name, meta_bytes in pkg_metas.items():
+            add_file(tf, f"usr/share/wasmos-pkg/{pkg_name}.json", meta_bytes, mode=0o644)
         if HELLO_WASM.is_file():
             add_file(tf, "usr/local/bin/hello", HELLO_WASM.read_bytes(), mode=0o755)
 

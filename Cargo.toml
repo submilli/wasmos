@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/abi", "crates/cli", "crates/kernel"]
+exclude = ["userland/wpkg"]
 resolver = "2"
 
 [workspace.package]
