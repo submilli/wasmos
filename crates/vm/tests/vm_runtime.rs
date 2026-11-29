@@ -439,3 +439,68 @@ fn pipe_ring_buffer_wraps_cleanly_and_releases_budget_on_drop() {
     }
     assert_eq!(budget.used(), 0);
 }
+
+#[test]
+fn interactive_tty_waits_for_live_input_channel_before_eof() {
+    let bytes = fs::read(fixture_bin("dyncall/busybox-v2.wasm")).unwrap_or_default();
+    assert!(!bytes.is_empty(), "dyncall/busybox-v2.wasm must exist");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    assert!(rt.is_ok());
+    let Ok(rt) = rt else { return };
+
+    let os_res = WasmOs::new(128 << 20);
+    assert!(os_res.is_ok());
+    let Ok(os) = os_res else { return };
+
+    let mut base = BaseImage::new();
+    base.insert_file("/bin/busybox", 0o755, bytes);
+    base.insert_symlink("/bin/sh", "/bin/busybox");
+
+    let cfg = VmRunConfig {
+        base_image: base,
+        binds: Vec::new(),
+        argv: vec!["/bin/sh".to_string()],
+        env: vec!["PATH=/bin".to_string()],
+        workdir: "/".to_string(),
+        interactive_tty: true,
+        raw_host_tty: true,
+        initial_winsize: WinSize::default(),
+        initial_stdin: Vec::new(),
+        network: NetworkConfig::default(),
+    };
+
+    let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+    let run_res = rt.block_on(async move {
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let _ = in_tx.send(wasmos_vm::VmInputEvent::Input(
+                b"echo LIVE_TTY_OK\r".to_vec(),
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let _ = in_tx.send(wasmos_vm::VmInputEvent::Input(b"exit\r".to_vec()));
+        });
+        let res = os.run_vm(cfg, Some(in_rx), Some(out_tx)).await;
+        let _ = sender.await;
+        let mut live = Vec::new();
+        while let Ok(chunk) = out_rx.try_recv() {
+            live.extend_from_slice(&chunk);
+        }
+        (res, live)
+    });
+
+    let (res, live) = run_res;
+    assert!(res.is_ok(), "interactive TTY VM failed: {res:?}");
+    if let Ok(out) = res {
+        let text = String::from_utf8_lossy(&live);
+        assert_eq!(out.exit_code, 0, "live={text}");
+        assert!(
+            text.contains("LIVE_TTY_OK"),
+            "interactive shell exited before receiving live input; live={text}"
+        );
+    }
+}

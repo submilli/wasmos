@@ -101,7 +101,7 @@ fn init_root_fds(kernel: &mut KernelState, interactive_tty: bool) -> BTreeMap<i3
 }
 
 fn build_store(
-    os: &WasmOs, init: &mut SessionInit<'_>,
+    os: &WasmOs, init: &mut SessionInit<'_>, has_live_input: bool,
 ) -> (Store<StoreState>, mpsc::UnboundedReceiver<()>, BTreeMap<i32, FdEntry>) {
     let network = std::mem::take(&mut init.network);
     let vfs = build_vfs(os, std::mem::take(&mut init.base_image), std::mem::take(&mut init.binds), &network);
@@ -109,7 +109,7 @@ fn build_store(
     tty.winsize = init.initial_winsize;
     if init.interactive_tty {
         if !init.stdin.is_empty() { let _ = tty.feed_input(init.stdin); }
-        if init.input_rx.is_none() { tty.host_eof = true; }
+        if !has_live_input { tty.host_eof = true; }
     }
 
     let (net_wake_tx, net_wake_rx) = mpsc::unbounded_channel::<()>();
@@ -438,7 +438,7 @@ impl WasmOs {
         register_syscalls(&mut linker)?;
 
         let mut input_rx = init.input_rx.take();
-        let (mut store, mut net_wake_rx, root_fds) = build_store(self, &mut init);
+        let (mut store, mut net_wake_rx, root_fds) = build_store(self, &mut init, input_rx.is_some());
         let (norm_exe, norm_cwd) = (normalize_lexical(init.exe_path), normalize_lexical(init.workdir));
         let spawned = spawn_fresh_image(
             &mut linker, &mut store, &norm_exe, &norm_cwd,
