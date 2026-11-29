@@ -24,18 +24,4 @@ All but the last two are the programs of `musl/1.2.5/tests/sigtest` in the toolc
 where they also pass against a test host that plays the kernel's part. The lines that host
 prints (`[kernel sees sig_depth=N]`) are removed from the expected output here.
 
-The binaries were built on 2026-11-28, statically, with:
-
-- libc: toolchain commit `743c26f` (signals v2 in libc, plan issue M0-09, with the signal poll
-  kept out of line);
-- postlink: toolchain commit `6068ac2` (plan issue M0-12), so every indirect call in them goes
-  through a dynamic-call gate, the calls libc makes to signal handlers included;
-- compiler and linker: the released `0.1` toolchain, because no toolchain with the M0-05
-  compiler had been released yet.
-
-That linker writes a version 1 target header, which the current postlink rejects. The major
-version in each module's `submilli.target` section was changed from 1 to 2 between the linker
-and postlink. Nothing else in the header differs.
-
-These are stand-ins. When the pipeline can build fixtures (plan issues M0-16 and M0-19) they
-should be rebuilt there and this note replaced by the toolchain digest.
+The binaries are built statically via `scripts/rebuild-fixtures.py` against the published `wasmos-pkgs/toolchain` ABI v2 release (`0.2.0`, pinned to `abi-v2.0.0`). Provenance (toolchain release digest and per-fixture SHA-256) is recorded in `../manifest.json` and enforced by `scripts/check-fixtures.py --require-sha256-digest`.

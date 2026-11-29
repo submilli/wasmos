@@ -2,178 +2,162 @@
   "schema_version": 1,
   "abi_major": 2,
   "toolchains": {
-    "standin-2026-11-28": {
-      "digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2",
-      "status": "stand-in",
-      "built_on": "2026-11-28",
-      "notes": "Stand-in ABI v2 fixtures built with released LLVM 0.1 (header major bumped 1->2 before postlink), musl toolchain commit 743c26f (M0-09 + M0-12 poll fix), and postlink commit 6068ac2 (M0-12). Replace via scripts/rebuild-fixtures.py once the published v2 toolchain release exists (M0-19).",
-      "components": {
-        "llvm": "llvm-21.1.8_submilli-0.1",
-        "musl": "743c26f",
-        "postlink": "6068ac2"
-      }
-    },
-    "standin-2026-11-29-m0-14": {
-      "digest": "standin:llvm-m0-08-local+musl-e36fee1+postlink-e36fee1",
-      "status": "stand-in",
+    "release-0.2.0": {
+      "digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807",
+      "status": "pipeline",
       "built_on": "2026-11-29",
-      "notes": "Stand-in ABI v2 fixture built statically with a locally built LLVM 21.1.8 that writes v2 headers (toolchain M0-05/M0-08 compiler), and musl and postlink from toolchain commit e36fee1 (M0-14: posix_spawn on SYS_spawn). Replace via scripts/rebuild-fixtures.py once the published v2 toolchain release exists (M0-19).",
-      "components": {
-        "llvm": "llvm-21.1.8_submilli-0.1 (local v2-header build)",
-        "musl": "e36fee1",
-        "postlink": "e36fee1"
-      }
+      "notes": "Built via scripts/rebuild-fixtures.py."
     }
   },
   "fixtures": [
     {
       "path": "dyncall/busybox-v2.wasm",
-      "sha256": "9c1fb61da24c54aa237531e4b094216f38d054c7221fad16d2f3f8bcb0d1cb6c",
-      "size": 840124,
+      "sha256": "b7bbe3d89f0ae2abbba1b18bb609a0cdcae08f096ce1aa92e13951d82e201020",
+      "size": 841873,
       "abi_major": 2,
       "source": "busybox-1.37.0 (wasmos-pkgs/packages busybox recipe)",
-      "toolchain": "standin-2026-11-28",
-      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     },
     {
       "path": "dyncall/dyncall.wasm",
-      "sha256": "381f324b5c4d830cce04f0d22c423574e4acf6cafcc77defd879b3a185f03eb3",
-      "size": 4829,
+      "sha256": "64935163b04565494a096f51eeebc63501479ab81e7a5ab9d479f6ed5647827b",
+      "size": 4908,
       "abi_major": 2,
       "source": "dyncall/dyncall.c",
       "expected": "dyncall/dyncall.expected",
-      "toolchain": "standin-2026-11-28",
-      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     },
     {
       "path": "dyncall/fork_through_pointer.wasm",
-      "sha256": "74a0b849bb88714ac10e74794afc496b6012d9ca954d50d0933f1ee1340f5972",
-      "size": 11205,
+      "sha256": "d4cf0e35acfd3ee17e443bde39fd52e4e302044d20a34b9618a4646d5acee9bf",
+      "size": 11323,
       "abi_major": 2,
       "source": "dyncall/fork_through_pointer.c",
       "expected": "dyncall/fork_through_pointer.expected",
-      "toolchain": "standin-2026-11-28",
-      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     },
     {
       "path": "signals/altstack.wasm",
-      "sha256": "89fc2bc2fcea317f821b3f83b0e3bd5509c8358730521131f3b640fd8033afd2",
-      "size": 8857,
+      "sha256": "42c5885fbd3bfe1295071422220270485bb269bffeef4e1eec89f3876c537a51",
+      "size": 8895,
       "abi_major": 2,
       "source": "signals/altstack.c",
       "expected": "signals/altstack.expected",
-      "toolchain": "standin-2026-11-28",
-      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     },
     {
       "path": "signals/fork_in_handler.wasm",
-      "sha256": "43cc3db4a604782b0aec8d1a1cde82328e557ba3f1e8d7c46c444a272d669a7c",
-      "size": 11838,
+      "sha256": "733af6a3b162cdbaba1dfe9a362a81dc17cde437e4f9bec1e92dc0ff1ab65200",
+      "size": 11851,
       "abi_major": 2,
       "source": "signals/fork_in_handler.c",
       "expected": "signals/fork_in_handler.expected",
-      "toolchain": "standin-2026-11-28",
-      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     },
     {
       "path": "signals/longjmp.wasm",
-      "sha256": "cb086d6ea10036ea73baa65d32242fd526f8a391c6aedb057648e89746a21405",
-      "size": 9352,
+      "sha256": "296c4caeee7b17c945382bb5c3a9676c57747f3f145d2cc9c78efa33fd049ccb",
+      "size": 9385,
       "abi_major": 2,
       "source": "signals/longjmp.c",
       "expected": "signals/longjmp.expected",
-      "toolchain": "standin-2026-11-28",
-      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     },
     {
       "path": "signals/mask.wasm",
-      "sha256": "70608616f3704a62cc2dde555327b0e936cd0f6429f64c9357c471daf97e1b25",
-      "size": 9091,
+      "sha256": "a8fee0c2eb7e071f589cbc31daf9a2bd110dd64a44c2b8632164335bed55cade",
+      "size": 9125,
       "abi_major": 2,
       "source": "signals/mask.c",
       "expected": "signals/mask.expected",
-      "toolchain": "standin-2026-11-28",
-      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     },
     {
       "path": "signals/nested.wasm",
-      "sha256": "3e60c8882931f406a95b3f1293cd007934bf096f6910741c39b785305c4aa755",
-      "size": 7965,
+      "sha256": "e8988f361113a41951a155439409a113a3904d40271d8c18c24332f748c63135",
+      "size": 7993,
       "abi_major": 2,
       "source": "signals/nested.c",
       "expected": "signals/nested.expected",
-      "toolchain": "standin-2026-11-28",
-      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     },
     {
       "path": "signals/raise.wasm",
-      "sha256": "e8c6b5efec11d110715215a9b6370763a36702e7818a865328e5083440b86965",
-      "size": 8073,
+      "sha256": "d15b469c98175d0194853b18240de97ac4898bea357a24e1a870e44c027b4d07",
+      "size": 8102,
       "abi_major": 2,
       "source": "signals/raise.c",
       "expected": "signals/raise.expected",
-      "toolchain": "standin-2026-11-28",
-      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     },
     {
       "path": "signals/resethand.wasm",
-      "sha256": "b62d270f895638a06da91a1626090f61a961c89602ed868957ecf5dfa2499375",
-      "size": 8655,
+      "sha256": "cdb0936384f5d35bbd4068fb1fcf5f8d3a27603ca44c04b4047ed9ec4fbac813",
+      "size": 8684,
       "abi_major": 2,
       "source": "signals/resethand.c",
       "expected": "signals/resethand.expected",
-      "toolchain": "standin-2026-11-28",
-      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     },
     {
       "path": "signals/restart_thread.wasm",
-      "sha256": "6ca64c8ba08348327871e642f397ac112060bf710da51960dabff3831356d596",
-      "size": 17747,
+      "sha256": "0ed534d67c3fa2ecfdb18afdaf4ff7491692ab5747349b8cb87326384860f0b4",
+      "size": 17664,
       "abi_major": 2,
       "source": "signals/restart_thread.c",
       "expected": "signals/restart_thread.expected",
-      "toolchain": "standin-2026-11-28",
-      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     },
     {
       "path": "signals/siginfo.wasm",
-      "sha256": "92607231c7e0695bd074b0cf42434c70236c8bc357f900a154e1aaba81b2a961",
-      "size": 8510,
+      "sha256": "2ead2a55153c616db6d1c4d565e652cd0af891d17579904118eb2693cf7e1dc4",
+      "size": 8543,
       "abi_major": 2,
       "source": "signals/siginfo.c",
       "expected": "signals/siginfo.expected",
-      "toolchain": "standin-2026-11-28",
-      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     },
     {
       "path": "signals/sigsuspend.wasm",
-      "sha256": "b8e817fe05ec216f7f5a7b6407b229a4187d3d3afa5fe3ffc5e647b9e0e83331",
-      "size": 9120,
+      "sha256": "aba674e556fa7f78fca591c840534320d3eb2eb4854193e61f4a3c2bd0b446dd",
+      "size": 9153,
       "abi_major": 2,
       "source": "signals/sigsuspend.c",
       "expected": "signals/sigsuspend.expected",
-      "toolchain": "standin-2026-11-28",
-      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     },
     {
       "path": "signals/ucmask.wasm",
-      "sha256": "a125265e0bb6f6f3fde2d88d0cfd2e22ab5dcfb3a1eccb93dd3dacfd03cef6d2",
-      "size": 8768,
+      "sha256": "a9ccdfc6782fe9b919e79aef50357ea94da330947e274ac7c943a3e85c6c3dc7",
+      "size": 8798,
       "abi_major": 2,
       "source": "signals/ucmask.c",
       "expected": "signals/ucmask.expected",
-      "toolchain": "standin-2026-11-28",
-      "toolchain_digest": "standin:llvm-0.1+musl-743c26f+postlink-6068ac2"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     },
     {
       "path": "spawn/spawn.wasm",
-      "sha256": "c12604ac2bd6ae4420b4a794c9bab7b50c2316b9c0cde7d405777e302de7746e",
-      "size": 59377,
+      "sha256": "543211c76e462559c6d6c492f548d58e6808a65f2426fd831175aa2a7da2d331",
+      "size": 59363,
       "abi_major": 2,
       "source": "spawn/spawn.c",
       "expected": "spawn/spawn.expected",
-      "toolchain": "standin-2026-11-29-m0-14",
-      "toolchain_digest": "standin:llvm-m0-08-local+musl-e36fee1+postlink-e36fee1"
+      "toolchain": "release-0.2.0",
+      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
     }
   ]
 }

@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Verify committed binary fixtures
-        run: python3 scripts/check-fixtures.py
+        run: python3 scripts/check-fixtures.py --require-sha256-digest
 
   kernel:
     name: Build, lint, test & conformance (${{ matrix.target }})

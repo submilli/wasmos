@@ -81,7 +81,7 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | M0-16 | Kernel CI and the conformance runner | M | — | none | `done` |
 | M0-17 | Conformance content, first set | L | Opus 5.5 | M0-16 | `ready` |
 | M0-18 | Wasmtime as a fork, and the bounded host stack | M | Fable 5.2 | none | `ready` |
-| M0-19 | Switch to v2 | S | Opus 5.5 | M0-03 to M0-09, M0-11 to M0-15, M0-22 | `ready` |
+| M0-19 | Switch to v2 | S | — | M0-03 to M0-09, M0-11 to M0-15, M0-22 | `done` |
 | M0-20 | Loop polls: engine safepoint spike and decision | M | — | M0-18 | `done` |
 | M0-21 | DWARF after rewriting | M | Opus 5.5 | none | `ready` |
 | M0-22 | Engine-safepoint import in PIC modules | XS | — | M0-07, M0-20 | `done` |
@@ -481,6 +481,12 @@ Repo: K, T, P · Depends: M0-03 to M0-09, M0-11 to M0-15, M0-22 · Model: Opus 5
 - **Do:** Rebuild every package on v2. Republish base images. Update fixtures. The kernel now rejects v1.
 - **Also: pin the ABI by tag.** The toolchain names `wasmos-abi` by commit hash: `rev` in `postlink/0.1.0/src/crates/postlink/Cargo.toml`, and `abi_rev` in `musl/1.2.5/tool.toml`, which still points at a commit from before v2. A hash says nothing about the ABI version, and a pin written before its commit is pushed breaks when a rebase changes the hash (it happened with M0-22). Once v2 is frozen, tag that wasmos commit `abi-v2.0.0` and pin both with `tag = "abi-v2.0.0"`. From then on an ABI change is a new tag, created after the push, and a deliberate bump in the toolchain.
 - **Done when:** no v1 artifact is referenced anywhere; the toolchain pins `wasmos-abi` by the `abi-v2.0.0` tag in both places.
+- **Outcome (2026-11-29):** completed across `K`, `T`, `P`, `wasmos-pkgs/images`, and `wasmos-pkgs/wheels`:
+  - **ABI pinned by tag:** tagged `abi-v2.0.0` (`bdd425b`) and pinned `wasmos-abi` by `tag = "abi-v2.0.0"` in `postlink/0.1.0/src/crates/postlink/Cargo.toml` and `abi_tag = "abi-v2.0.0"` in `musl/1.2.5/tool.toml`.
+  - **Unified toolchain release:** published all 5 tools across all 5 hosts (including `linux-wasm64`) into the single `wasmos-pkgs/toolchain` release `0.2.0` (`SHA256SUMS.txt` digest `sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807`), with stamped `install.sh` / `install.ps1`.
+  - **Packages, images, and wheels rebuilt on v2:** rebuilt all 27 ABI v2 packages (including `clang`, `rustc`, `cargo`, `wpkg 0.2.1`) and published `ghcr.io/wasmos-pkgs/index:v2`; published `ghcr.io/wasmos-pkgs/wasmos:v2` and `wasmos-python:v2-{3.12,3.13,3.14}`; rebuilt all 50/50 Python wheels (154 `.whl` files across 3.12/3.13/3.14, every `.so` verified for `submilli.target` ABI major 2) to `wheels-v2` and `https://wasmos-pkgs.github.io/wheels/v2/simple/`.
+  - **Fixtures & CI updated:** rebuilt all 15 committed fixtures in `crates/kernel/tests/fixtures/` statically from official toolchain `0.2.0` (and published `busybox` from `index:v2`), removed all stand-in/v1 entries from `manifest.json`, updated `.github/workflows/rebuild-fixtures.yml` to install from unified releases, and enabled `scripts/check-fixtures.py --require-sha256-digest` in Kernel CI.
+  - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings`, all 64 workspace unit/integration tests, all 17 conformance tests, and live boots of `ghcr.io/wasmos-pkgs/wasmos:v2` (`bash`, `wpkg 0.2.1`) and `ghcr.io/wasmos-pkgs/wasmos-python:v2-3.13` (`Python 3.13.2`, `OpenSSL 3.4.1`) all pass.
 
 ### M0-21 · DWARF after rewriting `M`
 Repo: T · Depends: none · Model: Opus 5.5

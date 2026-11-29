@@ -37,6 +37,7 @@ def build_c_fixture(
     cmd_cc = [
         str(cc),
         "--target=wasm64-submilli-linux-musl",
+        "-static",
         "-O2",
         *extra_cflags,
         str(src),
@@ -110,10 +111,6 @@ def main() -> int:
         extra_cflags: list[str] = []
         if src_rel.startswith("signals/"):
             extra_cflags.append(f"-I{FIXTURES_DIR / 'signals'}")
-        if src_rel.startswith("spawn/"):
-            # Static: a dynamic executable imports `__libc_start_main`, which postlink assumes
-            # can fork, and the test checks that a program that only spawns is not instrumented.
-            extra_cflags.append("-static")
         print(f"Building {rel} from {src_rel} ...")
         build_c_fixture(cc, postlink, src_path, out_path, extra_cflags)
         rebuilt_paths.add(rel)

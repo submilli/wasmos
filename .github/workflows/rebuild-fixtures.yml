@@ -3,17 +3,19 @@ name: Rebuild Fixtures
 on:
   workflow_dispatch:
     inputs:
-      toolchain_url:
-        description: "URL of the ABI v2 toolchain tarball (.tar.gz or .tar.zst)"
+      toolchain_release:
+        description: "wasmos-pkgs/toolchain GitHub Release tag (e.g. 0.2.0)"
         required: true
+        default: "0.2.0"
         type: string
       toolchain_digest:
-        description: "Expected SHA-256 digest (`sha256:<hex>`)"
+        description: "Expected SHA-256 digest of the release SHA256SUMS.txt (`sha256:<hex>`)"
         required: true
         type: string
       toolchain_label:
-        description: "Manifest toolchain key (e.g. v2-0.2.0)"
+        description: "Manifest toolchain key (e.g. release-0.2.0)"
         required: true
+        default: "release-0.2.0"
         type: string
 
 jobs:
@@ -24,32 +26,31 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Download and verify ABI v2 toolchain
+      - name: Install zstd
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd
+
+      - name: Install and verify ABI v2 toolchain release
         env:
-          TOOLCHAIN_URL: ${{ inputs.toolchain_url }}
+          TOOLCHAIN_RELEASE: ${{ inputs.toolchain_release }}
           TOOLCHAIN_DIGEST: ${{ inputs.toolchain_digest }}
         run: |
-          mkdir -p /tmp/tc-extract
-          curl -fsSL "$TOOLCHAIN_URL" -o /tmp/toolchain.archive
+          BASE="https://github.com/wasmos-pkgs/toolchain/releases/download/${TOOLCHAIN_RELEASE}"
+          curl -fsSL "${BASE}/SHA256SUMS.txt" -o /tmp/SHA256SUMS.txt
           EXPECTED="${TOOLCHAIN_DIGEST#sha256:}"
-          ACTUAL="$(sha256sum /tmp/toolchain.archive | awk '{print $1}')"
+          ACTUAL="$(sha256sum /tmp/SHA256SUMS.txt | awk '{print $1}')"
           if [ "$ACTUAL" != "$EXPECTED" ]; then
-            echo "Toolchain SHA-256 mismatch: expected $EXPECTED, got $ACTUAL" >&2
+            echo "Toolchain SHA256SUMS.txt mismatch: expected $EXPECTED, got $ACTUAL" >&2
             exit 1
           fi
-          case "$TOOLCHAIN_URL" in
-            *.tar.zst|*.tzst) tar --zstd -xf /tmp/toolchain.archive -C /tmp/tc-extract ;;
-            *) tar -xf /tmp/toolchain.archive -C /tmp/tc-extract ;;
-          esac
+          curl -fsSL "${BASE}/install.sh" | sh -s -- --prefix /tmp/tc-extract --no-rustup
 
       - name: Rebuild C fixtures and update manifest.json
         env:
           TOOLCHAIN_DIGEST: ${{ inputs.toolchain_digest }}
           TOOLCHAIN_LABEL: ${{ inputs.toolchain_label }}
         run: |
-          TC_DIR="$(find /tmp/tc-extract -maxdepth 2 -type d -name bin | head -n 1 | xargs dirname)"
           python3 scripts/rebuild-fixtures.py \
-            --toolchain-dir "$TC_DIR" \
+            --toolchain-dir /tmp/tc-extract \
             --toolchain-digest "$TOOLCHAIN_DIGEST" \
             --toolchain-label "$TOOLCHAIN_LABEL"
 
