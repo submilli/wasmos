@@ -57,7 +57,7 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | X-03 | No allocation before the budget check | S | — | none | `done` |
 | X-04 | Scope registry credentials | S | — | none | `done` |
 | X-05 | Pipes release what is read | S | — | none | `done` |
-| X-06 | Bind-mount reads by offset | S | Opus 5.5 | none | `ready` |
+| X-06 | Bind-mount reads by offset | S | — | none | `done` |
 
 **M0 — ABI v2 and the rebuild pipeline**
 

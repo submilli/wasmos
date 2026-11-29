@@ -4,11 +4,14 @@
 #![forbid(unsafe_code)]
 
 pub mod base;
+pub mod bind;
 pub mod dev_proc;
 pub mod host_fs;
 pub mod overlay;
 pub mod path;
 
+#[cfg(test)]
+mod read_tests;
 #[cfg(test)]
 mod tests;
 
@@ -25,7 +28,7 @@ use wasmos_abi::Errno;
 pub use self::base::{BaseEntry, BaseImage};
 pub use self::dev_proc::{CharDevice, DevFs, ProcEntrySnapshot, ProcFs, ProcNode, ProcView};
 pub use self::host_fs::{BindMount, HostEntryKind, HostFs, HostMetadata, ResolvedBind, StdHostFs};
-use self::host_fs::BindTable;
+use self::bind::BindTable;
 pub use self::overlay::OverlayTmpFs;
 pub use self::path::{MAX_SYMLINKS, join_clean, normalize_lexical, split_parent};
 use crate::budget::MemoryBudget;
@@ -64,8 +67,8 @@ impl Vfs {
         host_fs: Arc<dyn HostFs>,
     ) -> Self {
         Self {
-            overlay: OverlayTmpFs::from_base_image(base, budget),
-            binds: BindTable::new(host_fs),
+            overlay: OverlayTmpFs::from_base_image(base, Arc::clone(&budget)),
+            binds: BindTable::new(host_fs, budget),
         }
     }
 

@@ -119,8 +119,12 @@ pub fn sys_read(env: &mut dyn SyscallEnv, fd: i32, buf: u64, count: u64) -> Bloc
                 }
             }
             OpenFileKind::VfsFile { ref path, offset, .. } => {
-                let view = env.kernel().build_proc_view();
-                let out = tri!(env.kernel().vfs.read_at(path, offset, max_len, &view));
+                let k = env.kernel();
+                let view = k.build_proc_view();
+                let avail = usize::try_from(k.budget.limit().saturating_sub(k.budget.used()))
+                    .unwrap_or(usize::MAX)
+                    .max(1);
+                let out = tri!(k.vfs.read_at(path, offset, max_len.min(avail), &view));
                 let n_u64 = u64::try_from(out.len()).unwrap_or(0);
                 if let Some(ofd) = env.kernel_mut().open_files.get_mut(&ofd_id) {
                     if let OpenFileKind::VfsFile { offset: off_ref, .. } = &mut ofd.kind {
@@ -317,8 +321,12 @@ pub fn sys_pread64(env: &mut dyn SyscallEnv, fd: i32, buf: u64, count: u64, offs
     let (_, kind, _) = lookup_ofd(env.kernel(), fd)?;
     let OpenFileKind::VfsFile { path, .. } = kind else { return Err(Errno::Espipe) };
     let max_len = usize::try_from(count).unwrap_or(usize::MAX).min(1 << 20);
-    let view = env.kernel().build_proc_view();
-    let chunk = env.kernel().vfs.read_at(&path, offset, max_len, &view)?;
+    let k = env.kernel();
+    let view = k.build_proc_view();
+    let avail = usize::try_from(k.budget.limit().saturating_sub(k.budget.used()))
+        .unwrap_or(usize::MAX)
+        .max(1);
+    let chunk = k.vfs.read_at(&path, offset, max_len.min(avail), &view)?;
     env.write_bytes(buf, &chunk)?;
     Ok(i64::try_from(chunk.len()).unwrap_or(0))
 }

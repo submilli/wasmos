@@ -418,11 +418,11 @@ fn with_host_fs_supports_custom_host_backend() {
                 _ => Err(Errno::Enoent),
             }
         }
-        fn read_all(&self, path: &Path) -> Result<Vec<u8>, Errno> {
+        fn read_all(&self, path: &Path, _max_bytes: u64) -> Result<Vec<u8>, Errno> {
             (path == Path::new("/mock/hello.txt")).then(|| b"world".to_vec()).ok_or(Errno::Enoent)
         }
         fn read_at(&self, path: &Path, off: u64, max: usize) -> Result<Vec<u8>, Errno> {
-            let b = self.read_all(path)?;
+            let b = self.read_all(path, u64::MAX)?;
             let s = usize::try_from(off).unwrap_or(b.len());
             let a = b.get(s..).unwrap_or(&[]);
             Ok(a.get(..a.len().min(max)).unwrap_or(&[]).to_vec())
