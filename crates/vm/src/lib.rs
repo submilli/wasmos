@@ -14,10 +14,12 @@
 pub(crate) mod dylink;
 pub mod error;
 pub mod fault;
+pub mod host;
 pub(crate) mod lifecycle;
 pub(crate) mod linker;
 pub mod loader;
 pub(crate) mod memory;
+pub mod module_cache;
 pub mod os;
 pub(crate) mod os_instance;
 pub(crate) mod scheduler;
@@ -26,5 +28,7 @@ pub(crate) mod state;
 
 pub use error::{GuestFault, KernelBug, KernelError, RunOutput, VmInputEvent, VmRunConfig};
 pub use fault::trap_to_signal;
+pub use host::Host;
 pub use loader::{extract_target_header, validate_v2_module};
+pub use module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCacheStats};
 pub use os::{Os, WasmOs};

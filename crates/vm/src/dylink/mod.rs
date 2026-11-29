@@ -283,7 +283,6 @@ fn plan_dynamic_image_layout(discovered: Vec<DiscoveredDso>) -> DynamicImageLayo
 pub(crate) async fn spawn_dynamic_image(
     os: &Os,
     vm: &mut VmState,
-    linker: &mut Linker<StoreData>,
     store: &mut Store<StoreData>,
     pid: i32,
     exe_path: &str,
@@ -321,7 +320,7 @@ pub(crate) async fn spawn_dynamic_image(
     let mem = allocate_or_reuse_memory(vm, store, layout.init_pages).await?;
     let loaded = instantiate_dynamic_image(
         &*os.entropy,
-        linker,
+        os.linker(),
         store,
         mem,
         layout,

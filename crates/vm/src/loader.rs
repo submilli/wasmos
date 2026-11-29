@@ -325,45 +325,70 @@ pub(crate) fn is_dyncall_import(module: &str, name: &str) -> bool {
     module == SUBMILLI_MODULE && name.starts_with(SUBMILLI_DYNCALL_PREFIX)
 }
 
+/// Resolves a single static-module import against the shared immutable `linker` and per-process
+/// handles (`docs/arch.md` §3.4; `docs/arch-plan.md` M1-07).
+fn resolve_static_import(
+    linker: &Linker<StoreData>,
+    store: &mut Store<StoreData>,
+    imp: &wasmtime::ImportType<'_>,
+    memory: Memory,
+    kb_global: &mut Option<Global>,
+) -> VmResult<Extern> {
+    let mod_name = imp.module();
+    let sym_name = imp.name();
+    match imp.ty() {
+        ExternType::Memory(_)
+            if mod_name == SUBMILLI_MODULE && sym_name == SUBMILLI_MEMORY_IMPORT =>
+        {
+            Ok(Extern::Memory(memory))
+        }
+        ExternType::Global(_)
+            if mod_name == SUBMILLI_MODULE && sym_name == SUBMILLI_KERNEL_BLOCK_IMPORT =>
+        {
+            let g = match *kb_global {
+                Some(existing) => existing,
+                None => {
+                    let created = Global::new(
+                        &mut *store,
+                        GlobalType::new(ValType::I64, Mutability::Var),
+                        Val::I64(0),
+                    )
+                    .map_err(classify_resource_error)?;
+                    *kb_global = Some(created);
+                    created
+                }
+            };
+            Ok(Extern::Global(g))
+        }
+        ExternType::Func(ty) if is_dyncall_import(mod_name, sym_name) => {
+            Ok(Extern::Func(dyncall_stub(&mut *store, ty)))
+        }
+        _ => match linker
+            .try_get_by_import(&mut *store, imp)
+            .map_err(classify_resource_error)?
+        {
+            Some(host_ext) => Ok(host_ext),
+            None => Err(GuestFault::enoexec(format!(
+                "unknown import `{mod_name}.{sym_name}`"
+            ))
+            .into()),
+        },
+    }
+}
+
 pub(crate) async fn instantiate_with_memory(
-    linker: &mut Linker<StoreData>,
+    linker: &Linker<StoreData>,
     store: &mut Store<StoreData>,
     module: &Module,
     memory: Memory,
 ) -> VmResult<(Instance, Option<Global>)> {
-    linker.allow_shadowing(true);
-    linker
-        .define(&*store, SUBMILLI_MODULE, SUBMILLI_MEMORY_IMPORT, memory)
-        .map_err(KernelBug::Engine)?;
-    let wants_kb = module
-        .imports()
-        .any(|imp| imp.module() == SUBMILLI_MODULE && imp.name() == SUBMILLI_KERNEL_BLOCK_IMPORT);
-    let kb_global = if wants_kb {
-        let g = Global::new(
-            &mut *store,
-            GlobalType::new(ValType::I64, Mutability::Var),
-            Val::I64(0),
-        )
-        .map_err(classify_resource_error)?;
-        linker
-            .define(&*store, SUBMILLI_MODULE, SUBMILLI_KERNEL_BLOCK_IMPORT, g)
-            .map_err(KernelBug::Engine)?;
-        Some(g)
-    } else {
-        None
-    };
+    let mut kb_global: Option<Global> = None;
+    let mut imports = Vec::with_capacity(module.imports().len());
     for imp in module.imports() {
-        if let ExternType::Func(ty) = imp.ty() {
-            if is_dyncall_import(imp.module(), imp.name()) {
-                let stub = dyncall_stub(&mut *store, ty);
-                linker
-                    .define(&*store, SUBMILLI_MODULE, imp.name(), stub)
-                    .map_err(KernelBug::Engine)?;
-            }
-        }
+        let ext = resolve_static_import(linker, store, &imp, memory, &mut kb_global)?;
+        imports.push(ext);
     }
-    let instance = linker
-        .instantiate_async(&mut *store, module)
+    let instance = Instance::new_async(&mut *store, module, &imports)
         .await
         .map_err(|e| classify_instantiation_error(store, e))?;
     Ok((instance, kb_global))
@@ -373,7 +398,6 @@ pub(crate) async fn instantiate_with_memory(
 pub(crate) async fn spawn_fresh_image(
     os: &Os,
     vm: &mut VmState,
-    linker: &mut Linker<StoreData>,
     store: &mut Store<StoreData>,
     pid: i32,
     exe_path: &str,
@@ -385,7 +409,7 @@ pub(crate) async fn spawn_fresh_image(
 ) -> VmResult<SpawnedImage> {
     if has_dylink_section(&wasm_bytes) {
         return crate::dylink::spawn_dynamic_image(
-            os, vm, linker, store, pid, exe_path, cwd, wasm_bytes, module, argv, env,
+            os, vm, store, pid, exe_path, cwd, wasm_bytes, module, argv, env,
         )
         .await;
     }
@@ -396,7 +420,7 @@ pub(crate) async fn spawn_fresh_image(
     let mem = allocate_or_reuse_memory(vm, store, init_pages).await?;
     let loaded = load_static_image(
         &*os.entropy,
-        linker,
+        os.linker(),
         store,
         module,
         mem,
@@ -415,7 +439,7 @@ pub(crate) async fn spawn_fresh_image(
 #[allow(clippy::too_many_arguments)]
 async fn load_static_image(
     entropy: &dyn Entropy,
-    linker: &mut Linker<StoreData>,
+    linker: &Linker<StoreData>,
     store: &mut Store<StoreData>,
     module: &Module,
     mem: Memory,

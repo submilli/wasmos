@@ -157,7 +157,7 @@ struct ChildForkHandles {
 
 async fn prepare_parent_rewind(
     vm: &VmState,
-    linker: &mut Linker<StoreData>,
+    linker: &Linker<StoreData>,
     store: &mut Store<StoreData>,
     parent_pid: i32,
     sp_i64: i64,
@@ -219,7 +219,7 @@ async fn prepare_parent_rewind(
 
 async fn instantiate_fork_child(
     vm: &VmState,
-    linker: &mut Linker<StoreData>,
+    linker: &Linker<StoreData>,
     store: &mut Store<StoreData>,
     parent_pid: i32,
     child_mem: Memory,
@@ -280,7 +280,7 @@ async fn instantiate_fork_child(
 
 async fn build_fork_child(
     vm: &mut VmState,
-    linker: &mut Linker<StoreData>,
+    linker: &Linker<StoreData>,
     store: &mut Store<StoreData>,
     parent_pid: i32,
     sp_i64: i64,
@@ -307,12 +307,12 @@ async fn build_fork_child(
 pub(crate) async fn clone_forked_process(
     os: &Os,
     vm: &mut VmState,
-    linker: &mut Linker<StoreData>,
     store: &mut Store<StoreData>,
     parent_pid: i32,
     parent_tid: i32,
     req: ForkRequest,
 ) -> Result<StepControl, KernelBug> {
+    let linker = os.linker();
     let snap = snapshot_parent_for_fork(os, vm, parent_pid, parent_tid)?;
     let sp_i64 = if snap.is_dynamic {
         snap.saved_sp

@@ -19,6 +19,10 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn read_text(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
     for entry in entries {
@@ -440,4 +444,57 @@ fn os_object_owns_kernel_lock_and_store_data_is_minimal_and_vm_private() {
             }
         }
     }
+}
+
+#[test]
+fn shared_linker_is_immutable_after_startup_and_module_cache_lives_on_host() {
+    let root = workspace_root();
+    let mut vm_files = Vec::new();
+    collect_rs_files(&root.join("crates/vm/src"), &mut vm_files);
+    vm_files.sort();
+
+    let forbidden_linker_mutations = [
+        "Linker::new(", "&mut Linker", ".allow_shadowing(", ".define(", ".func_new(",
+        ".func_new_async(", ".func_wrap(", ".func_wrap_async(", ".alias(", ".alias_module(",
+        ".instantiate(", ".instantiate_async(",
+    ];
+    for file in vm_files {
+        let rel = file.strip_prefix(&root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+        let raw = read_text(&file);
+        let is_linker_rs = rel == "crates/vm/src/linker.rs";
+        for (idx, line) in raw.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for pat in forbidden_linker_mutations {
+                if is_linker_rs && matches!(pat, "Linker::new(" | "&mut Linker" | ".func_new(") {
+                    continue;
+                }
+                assert!(
+                    !code.contains(pat),
+                    "{rel}:{} mutates or instantiates via Linker (`{pat}`); Linker must be immutable after start-up (M1-07)",
+                    idx.saturating_add(1)
+                );
+            }
+        }
+    }
+
+    let linker_rs = read_text(&root.join("crates/vm/src/linker.rs"));
+    assert!(
+        linker_rs.contains("pub(crate) fn build_shared_linker(")
+            && !linker_rs.contains("pub(crate) fn register_syscalls(")
+            && !linker_rs.contains("pub fn register_syscalls("),
+        "only startup-only `build_shared_linker` may populate a Linker"
+    );
+
+    let host_rs = read_text(&root.join("crates/vm/src/host.rs"));
+    assert!(
+        host_rs.contains("linker: Linker<StoreData>,")
+            && host_rs.contains("module_cache: ModuleCache,"),
+        "Host must own the immutable shared Linker and budgeted ModuleCache"
+    );
+
+    let os_inst = read_text(&root.join("crates/vm/src/os_instance.rs"));
+    assert!(
+        !os_inst.contains("module_cache:"),
+        "Os must not own a per-OS module_cache; caching belongs at the Host level (M1-07)"
+    );
 }

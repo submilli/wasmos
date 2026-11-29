@@ -37,7 +37,6 @@ fn finish_dlopen(os: &Os, tid: i32, res: i64) -> Result<(), KernelBug> {
 pub(crate) async fn handle_dlopen_request(
     os: &Os,
     vm: &mut VmState,
-    linker: &mut Linker<StoreData>,
     store: &mut Store<StoreData>,
     pid: i32,
     tid: i32,
@@ -88,7 +87,7 @@ pub(crate) async fn handle_dlopen_request(
     load_discovered_dlopen(
         os,
         vm,
-        linker,
+        os.linker(),
         store,
         (pid, tid, mem),
         &raw_path,

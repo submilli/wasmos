@@ -1,5 +1,5 @@
 //! Guest operating-system object (`Os`) owning [`KernelState`] behind the kernel lock
-//! (`docs/arch.md` §3.2, §4.4, §12.1; `docs/arch-plan.md` M1-06).
+//! (`docs/arch.md` §3.2, §3.4, §4.4, §12.1; `docs/arch-plan.md` M1-06, M1-07).
 //!
 //! Upholds Invariant I5: [`KernelState`] is private to [`Os`] and reachable only through
 //! [`Os::lock_kernel`], ensuring handlers run under the single per-OS lock and release it
@@ -10,16 +10,16 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use sha2::{Digest, Sha256};
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::clock::Clock;
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::state::KernelState;
-use wasmtime::{Engine, Global, Memory, Module};
+use wasmtime::{Engine, Global, Linker, Memory, Module};
 
 use crate::error::KernelBug;
-use crate::fault::{VmResult, classify_compile_error};
-use crate::loader::{extract_target_header, validate_v2_module};
+use crate::fault::VmResult;
+use crate::host::Host;
+use crate::state::StoreData;
 
 /// Pending `dlsym` / `dlclose` / `dladdr` control operation queued from a guest fiber for the
 /// scheduler's post-step handler (`docs/arch.md` §5.2).
@@ -55,26 +55,25 @@ struct OsVmHandles {
     dlfcn_results: BTreeMap<i32, i64>,
 }
 
-/// One isolated guest operating-system instance (`docs/arch.md` §1, §3.2, §4.4, §12.1).
+/// One isolated guest operating-system instance (`docs/arch.md` §1, §3.2, §3.4, §4.4, §12.1).
 ///
 /// Holds [`KernelState`] behind the single per-OS kernel lock (`Mutex<KernelState>`), the
-/// per-OS [`MemoryBudget`], capability providers, and compiled-module cache.
+/// per-OS [`MemoryBudget`], capability providers, and a handle to the shared [`Host`].
 pub struct Os {
     kernel: Mutex<KernelState>,
     pub(crate) budget: Arc<MemoryBudget>,
-    pub(crate) engine: Engine,
+    pub(crate) host: Arc<Host>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) entropy: Arc<dyn Entropy>,
     bins: BTreeMap<String, Module>,
     bin_bytes: BTreeMap<String, Arc<[u8]>>,
-    module_cache: Mutex<BTreeMap<[u8; 32], Module>>,
     vm_handles: Mutex<OsVmHandles>,
 }
 
 impl Os {
     pub(crate) fn new(
         kernel: KernelState,
-        engine: Engine,
+        host: Arc<Host>,
         bins: BTreeMap<String, Module>,
         bin_bytes: BTreeMap<String, Arc<[u8]>>,
     ) -> Self {
@@ -84,12 +83,11 @@ impl Os {
         Self {
             kernel: Mutex::new(kernel),
             budget,
-            engine,
+            host,
             clock,
             entropy,
             bins,
             bin_bytes,
-            module_cache: Mutex::new(BTreeMap::new()),
             vm_handles: Mutex::new(OsVmHandles::default()),
         }
     }
@@ -117,45 +115,22 @@ impl Os {
     }
 
     #[must_use]
+    pub(crate) fn engine(&self) -> &Engine {
+        self.host.engine()
+    }
+
+    #[must_use]
+    pub(crate) fn linker(&self) -> &Linker<StoreData> {
+        self.host.linker()
+    }
+
+    #[must_use]
     pub(crate) fn is_registered_bin(&self, exe_path: &str) -> bool {
         self.bin_bytes.contains_key(exe_path)
     }
 
-    pub(crate) fn cache_module(&self, wasm_bytes: &[u8], module: Module) {
-        let mut hasher = Sha256::new();
-        hasher.update(wasm_bytes);
-        let mut key = [0_u8; 32];
-        key.copy_from_slice(&hasher.finalize());
-        let mut cache = self
-            .module_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        cache.insert(key, module);
-    }
-
     pub(crate) fn compile_cached(&self, wasm_bytes: &[u8]) -> VmResult<Module> {
-        let _hdr = extract_target_header(wasm_bytes)?;
-        let mut hasher = Sha256::new();
-        hasher.update(wasm_bytes);
-        let mut key = [0_u8; 32];
-        key.copy_from_slice(&hasher.finalize());
-        {
-            let cache = self
-                .module_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(m) = cache.get(&key) {
-                return Ok(m.clone());
-            }
-        }
-        let compiled = Module::new(&self.engine, wasm_bytes).map_err(classify_compile_error)?;
-        validate_v2_module(wasm_bytes, &compiled)?;
-        let mut cache = self
-            .module_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        cache.insert(key, compiled.clone());
-        Ok(compiled)
+        self.host.compile_cached(wasm_bytes).map(|(m, _)| m)
     }
 
     pub(crate) fn resolve_compiled_module(

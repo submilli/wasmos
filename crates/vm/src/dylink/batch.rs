@@ -138,7 +138,11 @@ fn validate_strict_now(
                     )));
                 }
             } else if (m == "GOT.func" || (m == "env" && matches!(imp.ty(), ExternType::Func(_))))
-                && linker.get(&mut *store, m, s).is_err()
+                && linker
+                    .try_get_by_import(&mut *store, &imp)
+                    .ok()
+                    .flatten()
+                    .is_none()
             {
                 let in_batch = batch_exported_names.contains(s);
                 let in_existing = reachable_existing.iter().any(|&i| {
@@ -333,7 +337,7 @@ fn resolve_dso_import(
             linker,
             store,
             dyn_state,
-            (mod_name, sym_name),
+            imp,
             fty,
             bases,
             batch_exported_names,
@@ -389,16 +393,20 @@ fn resolve_dso_func_import(
     linker: &Linker<StoreData>,
     store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
-    (mod_name, sym_name): (&str, &str),
+    imp: &ImportType<'_>,
     fty: FuncType,
     bases: &DsoBaseGlobals,
     batch_exported_names: &BTreeSet<String>,
 ) -> VmResult<Extern> {
+    let (mod_name, sym_name) = (imp.module(), imp.name());
     if is_dyncall_import(mod_name, sym_name) {
         return Ok(Extern::Func(dyncall_stub(&mut *store, fty)));
     }
     if mod_name == LINUX_MODULE {
-        if let Ok(host_ext) = linker.get(&mut *store, mod_name, sym_name) {
+        if let Some(host_ext) = linker
+            .try_get_by_import(&mut *store, imp)
+            .map_err(classify_resource_error)?
+        {
             return Ok(host_ext);
         }
     }

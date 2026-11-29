@@ -1,9 +1,8 @@
-//! `WasmOs` runtime factory and [`Os`] re-export (`docs/arch.md` §3.2, §4.4, §12.1).
+//! `WasmOs` runtime factory and [`Os`] re-export (`docs/arch.md` §3.2, §3.4, §4.4, §12.1).
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use tokio::sync::mpsc;
 use wasmos_abi::{Errno, TargetHeader};
@@ -12,21 +11,18 @@ use wasmos_kernel::clock::{Clock, HostClock};
 use wasmos_kernel::entropy::{Entropy, HostEntropy};
 use wasmos_kernel::syscall::process::resolve_executable_or_shebang;
 use wasmos_kernel::vfs::{ProcView, Vfs};
-use wasmtime::{Cache, CacheConfig, Config, Engine, Module};
+use wasmtime::Module;
 
+use crate::error::{GuestFault, KernelError, RunOutput, VmInputEvent, VmRunConfig};
+use crate::host::Host;
+use crate::module_cache::ModuleCacheStats;
 pub use crate::os_instance::Os;
-use crate::error::{GuestFault, KernelBug, KernelError, RunOutput, VmInputEvent, VmRunConfig};
-use crate::fault::classify_compile_error;
-use crate::loader::{extract_target_header, validate_v2_module};
 use crate::session::SessionInit;
-use crate::state::{EpochTickerInner, EpochTickerState};
 
-/// Single OS runtime factory (`1 VM run = 1 Os + 1 vCPU`).
+/// Single OS runtime factory (`1 VM run = 1 Os + 1 vCPU`), backed by a shared [`Host`].
 pub struct WasmOs {
-    pub(crate) engine: Engine,
-    cache: Option<Cache>,
+    pub(crate) host: Arc<Host>,
     pub(crate) budget: Arc<MemoryBudget>,
-    pub(crate) ticker: Arc<EpochTickerInner>,
     pub(crate) bins: BTreeMap<String, Module>,
     pub(crate) bin_bytes: BTreeMap<String, Arc<[u8]>>,
     pub(crate) entropy: Arc<dyn Entropy>,
@@ -34,102 +30,39 @@ pub struct WasmOs {
     active_os: Mutex<Option<Weak<Os>>>,
 }
 
-impl Drop for WasmOs {
-    fn drop(&mut self) {
-        if let Ok(mut st) = self.ticker.state.lock() {
-            st.shutdown = true;
-            self.ticker.cvar.notify_all();
-        }
-    }
-}
-
-fn spawn_epoch_ticker(engine: Engine, ticker: Arc<EpochTickerInner>) {
-    let _ = std::thread::Builder::new()
-        .name("wasmos-epoch".into())
-        .spawn(move || loop {
-            let should_tick = {
-                let Ok(mut guard) = ticker.state.lock() else { break };
-                while !guard.shutdown && guard.active_runs == 0 {
-                    let Ok(next) = ticker.cvar.wait(guard) else { return };
-                    guard = next;
-                }
-                if guard.shutdown {
-                    break;
-                }
-                guard.active_runs > 0
-            };
-            if should_tick {
-                std::thread::sleep(Duration::from_millis(2));
-                engine.increment_epoch();
-            }
-        });
-}
-
 impl WasmOs {
     pub fn new(memory_limit_bytes: u64) -> Result<Self, KernelError> {
         Self::with_cache_dir(memory_limit_bytes, None)
     }
 
-    /// Create a [`WasmOs`] instance optionally backed by an on-disk Wasmtime compilation cache.
+    /// Create a [`WasmOs`] instance backed by a fresh [`Host`] with an optional on-disk cache.
     pub fn with_cache_dir(
         memory_limit_bytes: u64,
         cache_dir: Option<&Path>,
     ) -> Result<Self, KernelError> {
-        let mut cfg = Config::new();
-        cfg.wasm_memory64(true);
-        cfg.wasm_exceptions(true);
-        cfg.wasm_function_references(true);
-        cfg.wasm_gc(true);
-        cfg.wasm_tail_call(true);
-        cfg.wasm_extended_const(true);
-        cfg.wasm_bulk_memory(true);
-        cfg.wasm_multi_value(true);
-        cfg.wasm_reference_types(true);
-        cfg.wasm_simd(true);
-        cfg.wasm_threads(true);
-        cfg.epoch_interruption(true);
-        cfg.max_wasm_stack(8 << 20);
-        cfg.async_stack_size(16 << 20);
-        cfg.memory_reservation(512 << 20);
-        cfg.memory_may_move(false);
+        let host = Arc::new(Host::with_cache_dir(cache_dir)?);
+        Ok(Self::with_host(host, memory_limit_bytes))
+    }
 
-        let cache = if let Some(dir) = cache_dir {
-            let abs_dir = if dir.is_absolute() {
-                dir.to_path_buf()
-            } else {
-                std::env::current_dir()
-                    .map(|cwd| cwd.join(dir))
-                    .unwrap_or_else(|_| dir.to_path_buf())
-            };
-            let mut cache_cfg = CacheConfig::new();
-            cache_cfg.with_directory(abs_dir);
-            cache_cfg.with_baseline_compression_level(1);
-            let c = Cache::new(cache_cfg).map_err(KernelBug::Engine)?;
-            cfg.cache(Some(c.clone()));
-            Some(c)
-        } else {
-            None
-        };
-
-        let engine = Engine::new(&cfg).map_err(KernelBug::Engine)?;
-        let budget = MemoryBudget::new(memory_limit_bytes);
-        let ticker = Arc::new(EpochTickerInner {
-            state: Mutex::new(EpochTickerState { active_runs: 0, shutdown: false }),
-            cvar: Condvar::new(),
-        });
-        spawn_epoch_ticker(engine.clone(), Arc::clone(&ticker));
-
-        Ok(Self {
-            engine,
-            cache,
-            budget,
-            ticker,
+    /// Create a [`WasmOs`] instance sharing an existing [`Host`] (`Engine`, immutable `Linker`,
+    /// LRU `ModuleCache`, and epoch ticker).
+    #[must_use]
+    pub fn with_host(host: Arc<Host>, memory_limit_bytes: u64) -> Self {
+        Self {
+            host,
+            budget: MemoryBudget::new(memory_limit_bytes),
             bins: BTreeMap::new(),
             bin_bytes: BTreeMap::new(),
             entropy: Arc::new(HostEntropy),
             clock: Arc::new(HostClock::new()),
             active_os: Mutex::new(None),
-        })
+        }
+    }
+
+    /// Returns the shared [`Host`] backing this [`WasmOs`].
+    #[must_use]
+    pub fn host(&self) -> &Arc<Host> {
+        &self.host
     }
 
     pub(crate) fn record_active_os(&self, os: &Arc<Os>) {
@@ -161,7 +94,13 @@ impl WasmOs {
     /// Returns `(hits, misses)` for the on-disk compilation cache, if enabled.
     #[must_use]
     pub fn cache_stats(&self) -> Option<(usize, usize)> {
-        self.cache.as_ref().map(|c| (c.cache_hits(), c.cache_misses()))
+        self.host.cache_stats()
+    }
+
+    /// Returns stats for the Host-level in-memory compiled-module LRU cache.
+    #[must_use]
+    pub fn module_cache_stats(&self) -> ModuleCacheStats {
+        self.host.module_cache_stats()
     }
 
     #[must_use]
@@ -169,12 +108,10 @@ impl WasmOs {
         &self.budget
     }
 
-    /// Parse and validate the `submilli.target` section and compile the Wasm module.
+    /// Parse and validate the `submilli.target` section and compile (or hit the Host cache for)
+    /// the Wasm module.
     pub fn compile(&self, wasm_bytes: &[u8]) -> Result<(Module, TargetHeader), KernelError> {
-        let header = extract_target_header(wasm_bytes)?;
-        let module = Module::new(&self.engine, wasm_bytes).map_err(classify_compile_error)?;
-        validate_v2_module(wasm_bytes, &module)?;
-        Ok((module, header))
+        self.host.compile(wasm_bytes)
     }
 
     /// Register an executable at `path` for `execve` and `run_registered`.
@@ -224,7 +161,8 @@ impl WasmOs {
         };
         let module = self.bins.get(path).cloned().ok_or_else(enoent)?;
         let wasm_bytes = self.bin_bytes.get(path).cloned().ok_or_else(enoent)?;
-        self.run_module_with_vfs(SessionInit::batch(path, wasm_bytes, module, argv, env, stdin)).await
+        self.run_module_with_vfs(SessionInit::batch(path, wasm_bytes, module, argv, env, stdin))
+            .await
     }
 
     /// Execute `wasm_bytes` with `argv`, `env`, and `stdin` inside one `wasmtime::Store`.
@@ -238,7 +176,8 @@ impl WasmOs {
         let (module, _) = self.compile(wasm_bytes)?;
         let exe_path = argv.first().copied().unwrap_or("/bin/app");
         let shared: Arc<[u8]> = Arc::from(wasm_bytes.to_vec());
-        self.run_module_with_vfs(SessionInit::batch(exe_path, shared, module, argv, env, stdin)).await
+        self.run_module_with_vfs(SessionInit::batch(exe_path, shared, module, argv, env, stdin))
+            .await
     }
 
     /// Boots a full interactive or batch VM from [`VmRunConfig`] inside a single `wasmtime::Store`.
@@ -256,7 +195,11 @@ impl WasmOs {
             vfs_probe.add_bind_mount(&b.guest_prefix, b.host_root.clone(), b.read_only);
         }
 
-        let raw_prog = config.argv.first().cloned().unwrap_or_else(|| "/bin/sh".to_string());
+        let raw_prog = config
+            .argv
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "/bin/sh".to_string());
         let empty_view = ProcView {
             current_pid: 1,
             mem_total_bytes: self.budget.limit(),
@@ -265,7 +208,12 @@ impl WasmOs {
             procs: BTreeMap::new(),
         };
         let (resolved_exe, final_argv, wasm_bytes) = resolve_executable_or_shebang(
-            &vfs_probe, &config.workdir, &raw_prog, &config.argv, &config.env, &empty_view,
+            &vfs_probe,
+            &config.workdir,
+            &raw_prog,
+            &config.argv,
+            &config.env,
+            &empty_view,
         )
         .map_err(|errno| {
             KernelError::Guest(GuestFault::invalid_binary(

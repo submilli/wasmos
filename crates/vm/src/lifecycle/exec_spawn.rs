@@ -9,7 +9,7 @@ use wasmos_kernel::state::{
     ExecRequest, KernelState, ProcessEntry, SpawnPgid, SpawnRequest, SpawnSid,
 };
 use wasmos_kernel::syscall::mm::flush_shared_mmaps_range_mem;
-use wasmtime::{Linker, Module, Store, TypedFunc};
+use wasmtime::{Module, Store, TypedFunc};
 
 use super::{abort_and_remove_threads, build_thread_entry, finish_process};
 use crate::error::{GuestFault, KernelBug};
@@ -23,7 +23,6 @@ use crate::state::{ProcessVm, StoreData, ThreadVm, VmState};
 async fn load_and_lookup_start(
     os: &Os,
     vm: &mut VmState,
-    linker: &mut Linker<StoreData>,
     store: &mut Store<StoreData>,
     pid: i32,
     image: &ExecRequest,
@@ -35,7 +34,6 @@ async fn load_and_lookup_start(
     let spawned = spawn_fresh_image(
         os,
         vm,
-        linker,
         store,
         pid,
         &image.exe_path,
@@ -75,7 +73,6 @@ async fn kill_faulted_exec(
 pub(crate) async fn exec_replace_process(
     os: &Os,
     vm: &mut VmState,
-    linker: &mut Linker<StoreData>,
     store: &mut Store<StoreData>,
     pid: i32,
     req: ExecRequest,
@@ -107,7 +104,7 @@ pub(crate) async fn exec_replace_process(
     };
 
     let (spawned, start_fn) =
-        match load_and_lookup_start(os, vm, linker, store, pid, &req, &cur_cwd, &new_module).await {
+        match load_and_lookup_start(os, vm, store, pid, &req, &cur_cwd, &new_module).await {
             Ok(v) => v,
             Err(VmError::Bug(bug)) => return Err(bug),
             Err(VmError::Guest(fault)) => {
@@ -202,7 +199,6 @@ fn finish_spawn_caller(k: &mut KernelState, parent_tid: i32, ret: i64) {
 pub(crate) async fn spawn_new_process(
     os: &Os,
     vm: &mut VmState,
-    linker: &mut Linker<StoreData>,
     store: &mut Store<StoreData>,
     parent_pid: i32,
     parent_tid: i32,
@@ -234,8 +230,7 @@ pub(crate) async fn spawn_new_process(
     };
 
     let (spawned, start_fn) =
-        match load_and_lookup_start(os, vm, linker, store, parent_pid, &image, &cwd, &module).await
-        {
+        match load_and_lookup_start(os, vm, store, parent_pid, &image, &cwd, &module).await {
             Ok(v) => v,
             Err(VmError::Bug(bug)) => {
                 os.lock_kernel()?.release_fd_table(fds);

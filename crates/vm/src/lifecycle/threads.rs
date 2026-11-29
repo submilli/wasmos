@@ -205,7 +205,7 @@ async fn init_dynamic_cloned_thread(
 
 #[allow(clippy::too_many_arguments)]
 async fn init_static_cloned_thread(
-    linker: &mut Linker<StoreData>,
+    linker: &Linker<StoreData>,
     store: &mut Store<StoreData>,
     module: Module,
     mem: Memory,
@@ -281,7 +281,6 @@ fn fail_thread_clone(
 pub(crate) async fn spawn_cloned_thread(
     os: &Os,
     vm: &mut VmState,
-    linker: &mut Linker<StoreData>,
     store: &mut Store<StoreData>,
     pid: i32,
     parent_tid: i32,
@@ -350,7 +349,7 @@ pub(crate) async fn spawn_cloned_thread(
         .await
     } else {
         init_static_cloned_thread(
-            linker,
+            os.linker(),
             store,
             module,
             mem,

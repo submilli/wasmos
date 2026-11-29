@@ -16,7 +16,7 @@ use wasmos_kernel::signal::{
 };
 use wasmos_kernel::state::KernelState;
 use wasmos_kernel::vfs::normalize_lexical;
-use wasmtime::{FiberStep, Linker, Store};
+use wasmtime::{FiberStep, Store};
 
 use crate::dylink::dlfcn::{handle_dlfcn_request, handle_dlopen_request};
 use crate::dylink::{activate_thread_before_step, save_thread_after_step};
@@ -30,7 +30,7 @@ use crate::lifecycle::threads::spawn_cloned_thread;
 use crate::lifecycle::{
     exec_replace_process, finish_process, finish_single_thread, spawn_new_process,
 };
-use crate::linker::{prepare_step, register_syscalls};
+use crate::linker::prepare_step;
 use crate::loader::spawn_fresh_image;
 use crate::memory::recycle_memory_slot;
 use crate::os::{Os, WasmOs};
@@ -99,7 +99,6 @@ fn check_preemptive_signal(
 async fn step_runnable_thread(
     os: &Os,
     vm: &mut VmState,
-    linker: &mut Linker<StoreData>,
     store: &mut Store<StoreData>,
     tid: i32,
 ) -> Result<StepControl, KernelBug> {
@@ -146,13 +145,12 @@ async fn step_runnable_thread(
     store.clear_signal_poll();
     store.set_epoch_deadline(1_000_000);
     save_thread_after_step(vm, store, pid, tid);
-    handle_post_step(os, vm, linker, store, pid, tid, step_res).await
+    handle_post_step(os, vm, store, pid, tid, step_res).await
 }
 
 async fn handle_post_step(
     os: &Os,
     vm: &mut VmState,
-    linker: &mut Linker<StoreData>,
     store: &mut Store<StoreData>,
     pid: i32,
     tid: i32,
@@ -203,7 +201,7 @@ async fn handle_post_step(
 
     if let Some(req) = spawn_req {
         if step_res.is_ok() && group_exit.is_none() && thread_exit.is_none() && exec_req.is_none() {
-            spawn_new_process(os, vm, linker, store, pid, tid, req).await?;
+            spawn_new_process(os, vm, store, pid, tid, req).await?;
             return Ok(StepControl::Continue);
         }
         os.lock_kernel()?.release_fd_table(req.fds);
@@ -217,11 +215,11 @@ async fn handle_post_step(
         return Ok(if exited && pid == 1 { StepControl::ExitPid1 } else { StepControl::Continue });
     }
     if let Some(req) = exec_req {
-        return exec_replace_process(os, vm, linker, store, pid, req).await;
+        return exec_replace_process(os, vm, store, pid, req).await;
     }
     if let Some(dl_req) = dlopen_req {
         if step_res.is_ok() {
-            return handle_dlopen_request(os, vm, linker, store, pid, tid, dl_req).await;
+            return handle_dlopen_request(os, vm, store, pid, tid, dl_req).await;
         }
     }
     if let Some(df_req) = dlfcn_req {
@@ -231,11 +229,11 @@ async fn handle_post_step(
     }
     if let Some(c_req) = clone_req {
         if step_res.is_ok() {
-            return spawn_cloned_thread(os, vm, linker, store, pid, tid, c_req).await;
+            return spawn_cloned_thread(os, vm, store, pid, tid, c_req).await;
         }
     }
     if let Some(f_req) = fork_req {
-        return clone_forked_process(os, vm, linker, store, pid, tid, f_req).await;
+        return clone_forked_process(os, vm, store, pid, tid, f_req).await;
     }
 
     match step_res {
@@ -266,9 +264,7 @@ impl WasmOs {
         &self,
         mut init: SessionInit<'_>,
     ) -> Result<RunOutput, KernelError> {
-        let _epoch_guard = EpochRunGuard::enter(Arc::clone(&self.ticker));
-        let mut linker: Linker<StoreData> = Linker::new(&self.engine);
-        register_syscalls(&mut linker)?;
+        let _epoch_guard = EpochRunGuard::enter(Arc::clone(self.host.ticker()));
 
         let mut input_rx = init.input_rx.take();
         let SessionBootstrap {
@@ -285,7 +281,6 @@ impl WasmOs {
         let spawned = spawn_fresh_image(
             &os,
             &mut vm,
-            &mut linker,
             &mut store,
             1,
             &norm_exe,
@@ -323,7 +318,7 @@ impl WasmOs {
             };
             if let Some(tid) = next_tid {
                 if matches!(
-                    step_runnable_thread(&os, &mut vm, &mut linker, &mut store, tid).await?,
+                    step_runnable_thread(&os, &mut vm, &mut store, tid).await?,
                     StepControl::ExitPid1
                 ) {
                     break;

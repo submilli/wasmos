@@ -96,8 +96,8 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | M1-04 | Split the crates | M | — | M1-03 | `done` |
 | M1-05 | The fault boundary | M | — | M1-01 | `done` |
 | M1-06 | The OS object holds the kernel | M | — | M1-04 | `done` |
-| M1-07 | Shared Linker and explicit imports | S | Opus 5.5 | M1-04 | `ready` |
-| M1-08 | Process VMs | L | Fable 5.2 | M1-06, M1-07 | `waiting` |
+| M1-07 | Shared Linker and explicit imports | S | — | M1-04 | `done` |
+| M1-08 | Process VMs | L | Fable 5.2 | M1-06, M1-07 | `ready` |
 | M1-09 | Fork into a new Store | M | Fable 5.2 | M1-08 | `waiting` |
 | M1-10 | Exec builds before it destroys | M | Opus 5.5 | M1-08 | `waiting` |
 | M1-11 | Remove what one Store needed | S | Opus 5.5 | M1-08 | `waiting` |
@@ -610,6 +610,11 @@ Repo: K · Depends: M1-04 · Model: Fable 5.2
 Repo: K · Depends: M1-04 · Model: Opus 5.5
 - **Do:** Build one immutable Linker per engine. Resolve imports into an explicit list per instantiation. Move the module cache to the Host level with a byte budget.
 - **Done when:** no code mutates a Linker after start-up.
+- **Outcome:** done on 2026-11-29.
+  - **Host-level runtime & immutable `Linker` (`crates/vm/src/host.rs`, `linker.rs`):** introduced `Host` owning the shared Wasmtime `Engine`, single immutable `Linker<StoreData>` (constructed once at start-up by `build_shared_linker` with private `register_syscalls`), optional on-disk compilation cache, epoch ticker (shut down on `Host::drop`), and Host-level `ModuleCache`. Added `WasmOs::with_host(Arc<Host>, ...)` and `WasmOs::host()` so multiple OSes share one compiled-module cache and `Linker`; removed the per-OS `module_cache` from `Os` (`os_instance.rs`) and all `&mut Linker<StoreData>` plumbing across `scheduler.rs`, `loader.rs`, `lifecycle/`, and `dylink/`.
+  - **Explicit import resolution (`crates/vm/src/loader.rs`, `dylink/batch.rs`, `dylink/fork.rs`):** replaced static `Linker::allow_shadowing` / `Linker::define` / `Linker::instantiate_async` with `resolve_static_import` + `Instance::new_async(&mut store, module, &imports)`, binding `submilli.memory`, `submilli.__kernel_block`, `submilli.dyncall_*` stubs, and host `linux.SYS_*` externs from the shared immutable `&Linker<StoreData>` via `try_get_by_import`.
+  - **Byte-budgeted Host LRU `ModuleCache` (`crates/vm/src/module_cache.rs`):** keyed by `(content_sha256, engine_config_hash)`, sized from `Module::image_range()` / `.text` / input bytes with a configurable byte budget (`DEFAULT_MODULE_CACHE_BYTES = 256 MiB`), O(log N) LRU eviction, concurrent compilation outside the cache lock, and `ModuleCacheStats`.
+  - **Verification (`crates/vm/tests/shared_linker_host_cache.rs`, `architecture_guards.rs`):** verified `Host` / `Os` / `WasmOs` are `Send + Sync`, two OSes on one `Host` share the exact compiled `Module` (`Module::same`) and immutable `Linker` across threads, tight byte budgets evict LRU entries cleanly, static explicit imports resolve `dyncall_*` stubs (`SIGILL`) and reject unknown imports (`ENOEXEC`), and `architecture_guards.rs` bans any `Linker` mutation or `Linker::instantiate*` call after start-up across `crates/vm/src/`. `M1-08` is now `ready`.
 
 ### M1-08 · Process VMs `L`
 Repo: K · Depends: M1-06, M1-07 · Model: Fable 5.2

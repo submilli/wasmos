@@ -1,0 +1,211 @@
+//! Host-level shared runtime (`Engine`, immutable `Linker`, LRU `ModuleCache`, epoch ticker)
+//! (`docs/arch.md` §3.2, §3.4, §13.1; `docs/arch-plan.md` M1-07).
+//!
+//! Upholds `docs/arch.md` §3.4:
+//! - One immutable [`Linker`] holding host syscall functions is constructed once at [`Host`]
+//!   start-up and shared across every process of every [`crate::Os`].
+//! - Compiled modules are cached at the [`Host`] level, keyed by `(content_sha256,
+//!   engine_config_hash)`, with a byte budget and LRU eviction.
+
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use wasmos_abi::TargetHeader;
+use wasmtime::{Cache, CacheConfig, Config, Engine, Linker, Module};
+
+use crate::error::{KernelBug, KernelError};
+use crate::fault::VmResult;
+use crate::linker::build_shared_linker;
+use crate::module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCache, ModuleCacheStats};
+use crate::state::{EpochTickerInner, EpochTickerState, StoreData};
+
+const ENGINE_MAX_WASM_STACK: usize = 8 << 20;
+const ENGINE_ASYNC_STACK_SIZE: usize = 16 << 20;
+const ENGINE_MEMORY_RESERVATION: u64 = 512 << 20;
+
+/// Process-wide host runtime shared across every [`crate::Os`] (`docs/arch.md` §3.2, §3.4).
+///
+/// Owns the Wasmtime [`Engine`], the single immutable host-function [`Linker`], the
+/// byte-budgeted LRU [`ModuleCache`], the optional on-disk compilation cache, and the epoch
+/// ticker thread.
+pub struct Host {
+    engine: Engine,
+    engine_config_hash: [u8; 32],
+    linker: Linker<StoreData>,
+    module_cache: ModuleCache,
+    disk_cache: Option<Cache>,
+    ticker: Arc<EpochTickerInner>,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.ticker.state.lock() {
+            st.shutdown = true;
+            self.ticker.cvar.notify_all();
+        }
+    }
+}
+
+fn spawn_epoch_ticker(engine: Engine, ticker: Arc<EpochTickerInner>) {
+    let _ = std::thread::Builder::new()
+        .name("wasmos-epoch".into())
+        .spawn(move || loop {
+            let should_tick = {
+                let Ok(mut guard) = ticker.state.lock() else {
+                    break;
+                };
+                while !guard.shutdown && guard.active_runs == 0 {
+                    let Ok(next) = ticker.cvar.wait(guard) else {
+                        return;
+                    };
+                    guard = next;
+                }
+                if guard.shutdown {
+                    break;
+                }
+                guard.active_runs > 0
+            };
+            if should_tick {
+                std::thread::sleep(Duration::from_millis(2));
+                engine.increment_epoch();
+            }
+        });
+}
+
+fn compute_engine_config_hash(has_disk_cache: bool) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"wasmos-engine-v2");
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(std::env::consts::ARCH.as_bytes());
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update((ENGINE_MAX_WASM_STACK as u64).to_le_bytes());
+    hasher.update((ENGINE_ASYNC_STACK_SIZE as u64).to_le_bytes());
+    hasher.update(ENGINE_MEMORY_RESERVATION.to_le_bytes());
+    hasher.update([u8::from(has_disk_cache)]);
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(&hasher.finalize());
+    out
+}
+
+impl Host {
+    /// Creates a [`Host`] with the default in-memory module cache budget and no on-disk cache.
+    pub fn new() -> Result<Self, KernelError> {
+        Self::with_options(None, DEFAULT_MODULE_CACHE_BYTES)
+    }
+
+    /// Creates a [`Host`] optionally backed by an on-disk Wasmtime compilation cache.
+    pub fn with_cache_dir(cache_dir: Option<&Path>) -> Result<Self, KernelError> {
+        Self::with_options(cache_dir, DEFAULT_MODULE_CACHE_BYTES)
+    }
+
+    /// Creates a [`Host`] with an optional on-disk cache directory and explicit in-memory
+    /// compiled-module cache byte budget.
+    pub fn with_options(
+        cache_dir: Option<&Path>,
+        module_cache_bytes: usize,
+    ) -> Result<Self, KernelError> {
+        let mut cfg = Config::new();
+        cfg.wasm_memory64(true);
+        cfg.wasm_exceptions(true);
+        cfg.wasm_function_references(true);
+        cfg.wasm_gc(true);
+        cfg.wasm_tail_call(true);
+        cfg.wasm_extended_const(true);
+        cfg.wasm_bulk_memory(true);
+        cfg.wasm_multi_value(true);
+        cfg.wasm_reference_types(true);
+        cfg.wasm_simd(true);
+        cfg.wasm_threads(true);
+        cfg.epoch_interruption(true);
+        cfg.max_wasm_stack(ENGINE_MAX_WASM_STACK);
+        cfg.async_stack_size(ENGINE_ASYNC_STACK_SIZE);
+        cfg.memory_reservation(ENGINE_MEMORY_RESERVATION);
+        cfg.memory_may_move(false);
+
+        let disk_cache = if let Some(dir) = cache_dir {
+            let abs_dir = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(dir))
+                    .unwrap_or_else(|_| dir.to_path_buf())
+            };
+            let mut cache_cfg = CacheConfig::new();
+            cache_cfg.with_directory(abs_dir);
+            cache_cfg.with_baseline_compression_level(1);
+            let c = Cache::new(cache_cfg).map_err(KernelBug::Engine)?;
+            cfg.cache(Some(c.clone()));
+            Some(c)
+        } else {
+            None
+        };
+
+        let engine = Engine::new(&cfg).map_err(KernelBug::Engine)?;
+        let engine_config_hash = compute_engine_config_hash(disk_cache.is_some());
+        let linker = build_shared_linker(&engine)?;
+        let module_cache = ModuleCache::new(module_cache_bytes);
+        let ticker = Arc::new(EpochTickerInner {
+            state: Mutex::new(EpochTickerState {
+                active_runs: 0,
+                shutdown: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        spawn_epoch_ticker(engine.clone(), Arc::clone(&ticker));
+
+        Ok(Self {
+            engine,
+            engine_config_hash,
+            linker,
+            module_cache,
+            disk_cache,
+            ticker,
+        })
+    }
+
+    /// Parses `submilli.target`, validates ABI v2 imports, and compiles (or retrieves from the
+    /// Host-level LRU cache) `wasm_bytes`.
+    pub fn compile(&self, wasm_bytes: &[u8]) -> Result<(Module, TargetHeader), KernelError> {
+        self.compile_cached(wasm_bytes).map_err(KernelError::from)
+    }
+
+    pub(crate) fn compile_cached(&self, wasm_bytes: &[u8]) -> VmResult<(Module, TargetHeader)> {
+        self.module_cache
+            .compile_or_get(&self.engine, self.engine_config_hash, wasm_bytes)
+    }
+
+    /// Returns `(hits, misses)` for the on-disk compilation cache, if enabled.
+    #[must_use]
+    pub fn cache_stats(&self) -> Option<(usize, usize)> {
+        self.disk_cache
+            .as_ref()
+            .map(|c| (c.cache_hits(), c.cache_misses()))
+    }
+
+    /// Returns occupancy and hit/miss/eviction statistics for the Host-level in-memory
+    /// compiled-module cache.
+    #[must_use]
+    pub fn module_cache_stats(&self) -> ModuleCacheStats {
+        self.module_cache.stats()
+    }
+
+    #[must_use]
+    pub(crate) fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    /// Returns the single immutable host-function [`Linker`] built at [`Host`] start-up.
+    #[must_use]
+    pub(crate) fn linker(&self) -> &Linker<StoreData> {
+        &self.linker
+    }
+
+    #[must_use]
+    pub(crate) fn ticker(&self) -> &Arc<EpochTickerInner> {
+        &self.ticker
+    }
+}

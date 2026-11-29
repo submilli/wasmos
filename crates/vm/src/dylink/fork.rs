@@ -379,7 +379,10 @@ fn resolve_fork_import(
                 return Ok(Extern::Func(dyncall_stub(&mut *store, fty)));
             }
             if mod_name == LINUX_MODULE {
-                if let Ok(host_ext) = linker.get(&mut *store, mod_name, sym_name) {
+                if let Some(host_ext) = linker
+                    .try_get_by_import(&mut *store, imp)
+                    .map_err(classify_resource_error)?
+                {
                     return Ok(host_ext);
                 }
             }

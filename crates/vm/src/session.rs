@@ -186,15 +186,14 @@ pub(crate) fn build_os_and_store(
     let root_fds = init_root_fds(&mut kernel, init.interactive_tty);
     let os = Arc::new(Os::new(
         kernel,
-        wasm_os.engine.clone(),
+        Arc::clone(&wasm_os.host),
         wasm_os.bins.clone(),
         wasm_os.bin_bytes.clone(),
     ));
-    os.cache_module(&init.wasm_bytes, init.module.clone());
     wasm_os.record_active_os(&os);
 
     let limiter = StoreBudgetLimiter::new(Arc::clone(&os.budget));
-    let mut store = Store::new(&os.engine, StoreData::new(Arc::clone(&os), 1, 1, limiter));
+    let mut store = Store::new(os.engine(), StoreData::new(Arc::clone(&os), 1, 1, limiter));
     store.limiter_async(|s| s.limiter_mut());
     store.set_max_wasm_entry_depth(Some(MAX_HOST_TO_WASM_ENTRY_DEPTH));
     store.set_epoch_deadline(1_000_000);

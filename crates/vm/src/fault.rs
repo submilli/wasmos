@@ -184,7 +184,7 @@ pub(crate) fn classify_resource_error(err: wasmtime::Error) -> VmError {
     }
 }
 
-/// Classifies an error from `Linker::instantiate_async`, `Instance::new_async`, or DSO data
+/// Classifies an error from `Instance::new_async` or DSO data relocations (`docs/arch.md` §3.4, §3.5).
 /// relocation into [`GuestFault`] (`TrapSignal`, `OutOfMemory`, `InvalidBinary`) vs [`KernelBug`].
 pub(crate) fn classify_instantiation_error(
     store: &mut Store<StoreData>,

@@ -21,7 +21,7 @@ use wasmos_kernel::syscall::seam::{
     SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome, begin_syscall,
     finish_control_return, run_handler_step,
 };
-use wasmtime::{Caller, FuncType, Linker, Memory, Store, Val, ValType};
+use wasmtime::{Caller, Engine, FuncType, Linker, Memory, Store, Val, ValType};
 
 use crate::error::KernelBug;
 use crate::fault::{HostTrap, VmError};
@@ -324,8 +324,18 @@ fn run_syscall(
     }
 }
 
+/// Builds the single immutable host-function [`Linker`] shared across every process of every OS
+/// on an [`Engine`] (`docs/arch.md` §3.4; `docs/arch-plan.md` M1-07).
+///
+/// No code may mutate a [`Linker`] after this function returns.
+pub(crate) fn build_shared_linker(engine: &Engine) -> Result<Linker<StoreData>, KernelBug> {
+    let mut linker = Linker::new(engine);
+    register_syscalls(&mut linker)?;
+    Ok(linker)
+}
+
 /// Registers every `linux.SYS_*` import from `SYSCALL_SPECS` onto `linker`.
-pub(crate) fn register_syscalls(linker: &mut Linker<StoreData>) -> Result<(), KernelBug> {
+fn register_syscalls(linker: &mut Linker<StoreData>) -> Result<(), KernelBug> {
     let engine = linker.engine().clone();
     for spec in SYSCALL_SPECS {
         let params: Vec<ValType> = spec
@@ -393,7 +403,7 @@ pub(crate) fn prepare_step(
 
     if want_poll {
         store.set_epoch_deadline(1);
-        os.engine.increment_epoch();
+        os.engine().increment_epoch();
         store.request_signal_poll();
     } else {
         store.clear_signal_poll();
