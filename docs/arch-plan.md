@@ -83,7 +83,7 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | M0-18 | Wasmtime as a fork, and the bounded host stack | M | Fable 5.2 | none | `ready` |
 | M0-19 | Switch to v2 | S | — | M0-03 to M0-09, M0-11 to M0-15, M0-22 | `done` |
 | M0-20 | Loop polls: engine safepoint spike and decision | M | — | M0-18 | `done` |
-| M0-21 | DWARF after rewriting | M | Opus 5.5 | none | `ready` |
+| M0-21 | DWARF after rewriting | M | — | none | `done` |
 | M0-22 | Engine-safepoint import in PIC modules | XS | — | M0-07, M0-20 | `done` |
 
 **M1 — One Store per process**
@@ -494,6 +494,10 @@ Repo: T · Depends: none · Model: Opus 5.5
 - **Do:** Either rewrite the DWARF sections with the new offsets, or have postlink run before debug information is finalised. Decide which after checking what the linker can do.
 - **Done when:** `llvm-symbolizer` resolves an address inside an instrumented function and inside an untouched one to the right source line, in a module built with `-g`.
 - Not needed for the switch to v2 (M0-19).
+- **Outcome (2026-11-29):** **rewrite DWARF sections inside `postlink`** chosen and implemented in `wasmos-pkgs/toolchain` commits `4a18a31` and `4473319`.
+  - **Decision:** `postlink` requires the linked call graph and function table and cannot run on `.o` files before `wasm-ld`; even inside `wasm-ld`, `R_WASM_FUNCTION_OFFSET_I32` only tracks function starts and cannot account for intra-function instruction shifts caused by fork unwind/rewind instrumentation or by compact LEB128 re-encoding (which shrinks `wasm-ld`'s 5-byte padded relocated immediates even in untouched functions).
+  - **Implementation (`postlink/0.1.0/src/crates/postlink/src/dwarf.rs`, `lib.rs`):** during `Code` section emission, `postlink` records a `CodeOffsetMap` mapping every original defined function's `[orig_start, orig_end)` and every original operator's code-section offset to its rewritten offset (for both untouched and fork-instrumented functions). Buffered `.debug_*` custom sections are rewritten with `gimli::read`/`gimli::write` across DWARF v2–v5 (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_line_str`, `.debug_str`, `.debug_str_offsets`, `.debug_addr`, `.debug_ranges`, `.debug_rnglists`, `.debug_loc`, `.debug_loclists`), preserving linear-memory `DW_OP_addr` expressions and dead-code tombstones (`0`, `u64::MAX`).
+  - **Verification:** `llvm-dwarfdump --verify` reports zero errors and `llvm-symbolizer` / `llvm-dwarfdump --lookup` resolve exact source file, line, and column inside both untouched functions and fork-instrumented functions (before and after `fork()`) across DWARF v4 (`-g`), DWARF v5 (`-gdwarf-5`), `-O2 -g`, `-O2 -gdwarf-5`, and multi-CU `--gc-sections` binaries. Automated unit tests (`dwarf::tests`) and DWARF v4/v5 integration tests (`crates/postlink/tests/dwarf.rs`, including `llvm-symbolizer` verification when available) pass in `wasmos-pkgs/toolchain` CI run `46257099074` across all 4 hosts (`linux-amd64`, `linux-arm64`, `darwin-arm64`, `windows-amd64`).
 
 ### M0-20 · Loop polls: engine safepoint spike and decision `M`
 Repo: K · Depends: M0-18
