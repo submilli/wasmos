@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 /// Default ABI major version for legacy v1 artifacts that predate `M0-15`.
 pub const LEGACY_ABI_MAJOR: u32 = 1;
 
+/// Default ABI major version for fresh / empty rootfs directories without ABI markers.
+pub const DEFAULT_ABI_MAJOR: u32 = 2;
+
 /// OCI annotation / image label carrying the WasmOS ABI major version.
 pub const ABI_LABEL_KEY: &str = "org.wasmos.abi";
 

@@ -8,7 +8,9 @@ use std::path::{Component, Path, PathBuf};
 use flate2::read::GzDecoder;
 use tar::{Archive, EntryType};
 
-use crate::model::{EmbeddedPkgMeta, InstalledPackage, PackageIndex, LEGACY_ABI_MAJOR};
+use crate::model::{
+    EmbeddedPkgMeta, InstalledPackage, PackageIndex, DEFAULT_ABI_MAJOR, LEGACY_ABI_MAJOR,
+};
 
 /// Standard system directories that `wpkg remove` must never delete even if empty.
 const PROTECTED_DIRS: &[&str] = &[
@@ -54,7 +56,7 @@ impl PkgDb {
     /// 1. `<root>/etc/wasmos-abi`
     /// 2. `<root>/etc/os-release` (`WASMOS_ABI_MAJOR=<N>`)
     /// 3. Installed package metadata (`/usr/share/wasmos-pkg/*.json`, `/var/lib/wpkg/installed/*.json`)
-    /// 4. Falls back to `LEGACY_ABI_MAJOR` (1) for unlabelled v1 rootfs images.
+    /// 4. Falls back to `DEFAULT_ABI_MAJOR` (2) for fresh/empty rootfs directories.
     pub fn detect_abi_major(&self) -> Result<u32, String> {
         let abi_file = self.root.join("etc/wasmos-abi");
         if abi_file.is_file() {
@@ -115,7 +117,7 @@ impl PkgDb {
             }
         }
 
-        Ok(LEGACY_ABI_MAJOR)
+        Ok(DEFAULT_ABI_MAJOR)
     }
 
     /// Validates a package tarball's ABI compatibility in memory before extracting
