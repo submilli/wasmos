@@ -80,7 +80,7 @@ impl SocketEntry {
 /// Return payload from [`NetSubsystem::try_recv_socket`]: `(bytes, peer_addr, rights_ofds, msg_trunc)`.
 pub type SocketRecvOutcome = Option<(Vec<u8>, Option<GuestSockAddr>, Vec<u64>, bool)>;
 
-/// Per-VM networking, `epoll`, and `eventfd` manager inside `StoreState`.
+/// Per-OS networking, `epoll`, and `eventfd` manager inside `KernelState`.
 pub struct NetSubsystem {
     pub config: NetworkConfig,
     budget: Arc<MemoryBudget>,

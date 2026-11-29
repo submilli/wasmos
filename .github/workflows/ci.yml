@@ -44,6 +44,9 @@ jobs:
       - name: Vendor and patch Wasmtime
         run: python3 scripts/apply-wasmtime-patch.py
 
+      - name: Verify wasmos-kernel builds and tests without Wasmtime
+        run: cargo test -p wasmos-kernel --all-targets
+
       - name: Lint with clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 

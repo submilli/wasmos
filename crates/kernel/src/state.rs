@@ -466,10 +466,9 @@ pub(crate) mod tests {
     fn kernel_modules_contain_no_engine_crate_references() {
         let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
         let forbidden = concat!("wasm", "time");
-        let vm_boundary = ["lib.rs", "os.rs", "os_signals.rs", "vm.rs"];
         let required_roots = [
-            "budget.rs", "clock.rs", "dylink.rs", "entropy.rs", "event.rs", "fd", "mem.rs",
-            "mm.rs", "net", "signal", "state.rs", "sync.rs", "tty", "vfs",
+            "budget.rs", "clock.rs", "dylink.rs", "entropy.rs", "event.rs", "fd", "lib.rs",
+            "mem.rs", "mm.rs", "net", "signal", "state.rs", "sync.rs", "syscall", "tty", "vfs",
         ];
         for req in required_roots {
             assert!(src_dir.join(req).exists(), "expected `{req}` in src/");
@@ -481,9 +480,6 @@ pub(crate) mod tests {
 
         for path in rs_files {
             let rel = path.strip_prefix(&src_dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-            if vm_boundary.contains(&rel.as_str()) {
-                continue;
-            }
             let content = std::fs::read_to_string(&path).unwrap_or_default();
             assert!(!content.is_empty(), "{rel} must exist and be non-empty");
             for (line_no, line) in content.lines().enumerate() {

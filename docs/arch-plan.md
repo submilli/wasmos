@@ -93,10 +93,10 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | M1-01 | Separate kernel state from engine handles | L | — | M0-16 | `done` |
 | M1-02 | The syscall seam | M | — | M1-01 | `done` |
 | M1-03 | Move every handler behind the seam | XL | — | M1-02 | `done` |
-| M1-04 | Split the crates | M | Opus 5.5 | M1-03 | `ready` |
+| M1-04 | Split the crates | M | — | M1-03 | `done` |
 | M1-05 | The fault boundary | M | Fable 5.2 | M1-01 | `ready` |
-| M1-06 | The OS object holds the kernel | M | Fable 5.2 | M1-04 | `waiting` |
-| M1-07 | Shared Linker and explicit imports | S | Opus 5.5 | M1-04 | `waiting` |
+| M1-06 | The OS object holds the kernel | M | Fable 5.2 | M1-04 | `ready` |
+| M1-07 | Shared Linker and explicit imports | S | Opus 5.5 | M1-04 | `ready` |
 | M1-08 | Process VMs | L | Fable 5.2 | M1-06, M1-07 | `waiting` |
 | M1-09 | Fork into a new Store | M | Fable 5.2 | M1-08 | `waiting` |
 | M1-10 | Exec builds before it destroys | M | Opus 5.5 | M1-08 | `waiting` |
@@ -207,7 +207,7 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | M8-02 | Multi-OS tests | M | Opus 5.5 | M8-01 | `waiting` |
 | M8-03 | Failure containment | M | Fable 5.2 | M8-01 | `waiting` |
 | M8-04 | Admission and host limits | M | Opus 5.5 | M8-01 | `waiting` |
-| M8-05 | The `oci` crate | L | Opus 5.5 | M1-04 | `waiting` |
+| M8-05 | The `oci` crate | L | Opus 5.5 | M1-04 | `ready` |
 | M8-06 | `wasmosd` | L | Fable 5.2 | M8-01 | `waiting` |
 | M8-07 | CLI as a client | M | Opus 5.5 | M8-06 | `waiting` |
 | M8-08 | Observability | S | Opus 5.5 | M8-06 | `waiting` |
@@ -582,6 +582,9 @@ Repo: K · Depends: M1-02 · Model: Opus 5.5
 Repo: K · Depends: M1-03 · Model: Opus 5.5
 - **Do:** Create `wasmos-vm`. `wasmos-kernel` drops its Wasmtime dependency. Move image handling toward `oci` (finished in M8-05).
 - **Done when:** `wasmos-kernel` builds without Wasmtime in its dependency tree.
+- **Outcome:** done on 2026-11-29 (crate split landed in `12464f9`; closed and enforced in CI after M1-03).
+  - **Crate layout (`Cargo.toml`):** `wasmos-abi` (zero dependencies) → `wasmos-kernel` (engine-, HTTP-, and archive-free: `wasmos-abi`, `getrandom`, `tokio`) → `{wasmos-vm, wasmos-oci}` → `wasmos-cli`. `wasmos-vm` is the sole workspace crate depending on `wasmtime`, and `wasmos-oci` owns the OCI image store, layer/whiteout unpacking, and `RegistryTransport` client (size caps, streaming unpack, concurrent pulls, and timeouts remain in `M8-05`).
+  - **Guards & CI:** `crates/vm/tests/architecture_guards.rs` enforces the resolved `cargo metadata --format-version 1 --locked` transitive dependency tree (`wasmos-abi` has 0 dependencies; `wasmos-kernel` has no `wasmtime*`, `ureq`, `flate2`, `zstd`, `tar`, `wasmos-vm`, or `wasmos-oci` transitively; `wasmos-oci` has no `wasmtime*` or `wasmos-vm`; only `wasmos-vm` directly depends on `wasmtime`), `crates/kernel/src/state.rs` checks every kernel source file without pre-split exemptions, and `.github/workflows/ci.yml` runs `cargo test -p wasmos-kernel --all-targets` standalone before workspace checks. `M1-06`, `M1-07`, and `M8-05` are now `ready`.
 
 ### M1-05 · The fault boundary `M`
 Repo: K · Depends: M1-01 · Model: Fable 5.2

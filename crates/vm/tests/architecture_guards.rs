@@ -2,8 +2,12 @@
 
 #![allow(clippy::panic)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
 
 const MAX_RUST_FILE_LINES: usize = 550;
 
@@ -76,6 +80,10 @@ fn kernel_crate_remains_strictly_engine_http_and_archive_free() {
 
     let mut kernel_files = Vec::new();
     collect_rs_files(&root.join("crates/kernel/src"), &mut kernel_files);
+    let kernel_tests = root.join("crates/kernel/tests");
+    if kernel_tests.is_dir() {
+        collect_rs_files(&kernel_tests, &mut kernel_files);
+    }
     for file in kernel_files {
         let raw = fs::read_to_string(&file)
             .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
@@ -96,11 +104,161 @@ fn kernel_crate_remains_strictly_engine_http_and_archive_free() {
     }
 }
 
+fn transitive_deps(
+    root_id: &str,
+    deps_by_id: &BTreeMap<String, Vec<String>>,
+    name_by_id: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root_id.to_string()];
+    let mut names = BTreeSet::new();
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        if cur != root_id {
+            if let Some(name) = name_by_id.get(&cur) {
+                names.insert(name.clone());
+            }
+        }
+        if let Some(children) = deps_by_id.get(&cur) {
+            for child in children {
+                stack.push(child.clone());
+            }
+        }
+    }
+    names
+}
+
+#[test]
+fn resolved_dependency_graph_enforces_crate_boundaries() {
+    let root = workspace_root();
+    let cargo = option_env!("CARGO").unwrap_or("cargo");
+    let output = Command::new(cargo)
+        .args(["metadata", "--format-version", "1", "--locked"])
+        .current_dir(&root)
+        .output()
+        .unwrap_or_else(|e| panic!("run cargo metadata: {e}"));
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let meta: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("parse cargo metadata JSON: {e}"));
+
+    let mut name_by_id = BTreeMap::new();
+    let mut id_by_workspace_name = BTreeMap::new();
+    let workspace_members: BTreeSet<String> = meta
+        .get("workspace_members")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("missing workspace_members"))
+        .iter()
+        .filter_map(Value::as_str)
+        .map(String::from)
+        .collect();
+
+    let packages = meta
+        .get("packages")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("missing packages"));
+    for pkg in packages {
+        let id = pkg
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("package missing id"));
+        let name = pkg
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("package missing name"));
+        name_by_id.insert(id.to_string(), name.to_string());
+        if workspace_members.contains(id) {
+            id_by_workspace_name.insert(name.to_string(), id.to_string());
+            let direct_wasmtime = pkg
+                .get("dependencies")
+                .and_then(Value::as_array)
+                .is_some_and(|deps| {
+                    deps.iter().any(|d| {
+                        d.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| n.starts_with("wasmtime"))
+                    })
+                });
+            assert_eq!(
+                direct_wasmtime,
+                name == "wasmos-vm",
+                "only `wasmos-vm` may directly depend on `wasmtime*` (found on `{name}`)"
+            );
+        }
+    }
+
+    let mut deps_by_id = BTreeMap::new();
+    let nodes = meta
+        .get("resolve")
+        .and_then(|r| r.get("nodes"))
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("missing resolve.nodes"));
+    for node in nodes {
+        let id = node
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("resolve node missing id"));
+        let deps: Vec<String> = node
+            .get("dependencies")
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("resolve node missing dependencies"))
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        deps_by_id.insert(id.to_string(), deps);
+    }
+
+    let abi_id = id_by_workspace_name
+        .get("wasmos-abi")
+        .unwrap_or_else(|| panic!("missing workspace member wasmos-abi"));
+    let abi_deps = transitive_deps(abi_id, &deps_by_id, &name_by_id);
+    assert!(
+        abi_deps.is_empty(),
+        "wasmos-abi must have zero dependencies, found: {abi_deps:?}"
+    );
+
+    let kernel_id = id_by_workspace_name
+        .get("wasmos-kernel")
+        .unwrap_or_else(|| panic!("missing workspace member wasmos-kernel"));
+    let kernel_deps = transitive_deps(kernel_id, &deps_by_id, &name_by_id);
+    for dep in &kernel_deps {
+        assert!(
+            !dep.starts_with("wasmtime")
+                && !matches!(
+                    dep.as_str(),
+                    "ureq" | "flate2" | "zstd" | "tar" | "wasmos-vm" | "wasmos-oci"
+                ),
+            "wasmos-kernel must not transitively depend on `{dep}` (tree: {kernel_deps:?})"
+        );
+    }
+
+    let oci_id = id_by_workspace_name
+        .get("wasmos-oci")
+        .unwrap_or_else(|| panic!("missing workspace member wasmos-oci"));
+    let oci_deps = transitive_deps(oci_id, &deps_by_id, &name_by_id);
+    for dep in &oci_deps {
+        assert!(
+            !dep.starts_with("wasmtime") && dep != "wasmos-vm",
+            "wasmos-oci must not transitively depend on `{dep}`"
+        );
+    }
+}
+
 #[test]
 fn ci_workflow_runs_workspace_and_wpkg_all_targets_tests() {
     let root = workspace_root();
     let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml"))
         .unwrap_or_else(|e| panic!("read .github/workflows/ci.yml: {e}"));
+    assert!(
+        ci_yml.contains("cargo test -p wasmos-kernel --all-targets"),
+        "CI must verify standalone `wasmos-kernel` build & tests (`cargo test -p wasmos-kernel --all-targets`)"
+    );
     assert!(
         ci_yml.contains("cargo test --workspace --all-targets"),
         "CI must run `cargo test --workspace --all-targets`"
