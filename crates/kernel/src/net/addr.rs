@@ -11,6 +11,7 @@ use wasmos_abi::linux::{
     TCP_FASTOPEN_CONNECT, TCP_NODELAY,
 };
 use wasmos_abi::Errno;
+use wasmos_abi::wire::{SockAddrIn, SockAddrIn6, UCred};
 
 use crate::vfs::normalize_lexical;
 
@@ -172,51 +173,19 @@ impl GuestSockAddr {
                 Ok(Self::UnixPath(full))
             }
             AF_INET => {
-                if raw.len() < 16 {
-                    return Err(Errno::Einval);
-                }
-                let port = u16::from_be_bytes(
-                    raw.get(2..4)
-                        .and_then(|s| s.try_into().ok())
-                        .ok_or(Errno::Einval)?,
-                );
-                let ip_octets: [u8; 4] = raw
-                    .get(4..8)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or(Errno::Einval)?;
+                let sin = SockAddrIn::decode(raw).map_err(|_| Errno::Einval)?;
                 Ok(Self::Inet(SocketAddr::V4(SocketAddrV4::new(
-                    Ipv4Addr::from(ip_octets),
-                    port,
+                    Ipv4Addr::from(sin.addr),
+                    sin.port(),
                 ))))
             }
             AF_INET6 => {
-                if raw.len() < 28 {
-                    return Err(Errno::Einval);
-                }
-                let port = u16::from_be_bytes(
-                    raw.get(2..4)
-                        .and_then(|s| s.try_into().ok())
-                        .ok_or(Errno::Einval)?,
-                );
-                let flowinfo = u32::from_le_bytes(
-                    raw.get(4..8)
-                        .and_then(|s| s.try_into().ok())
-                        .ok_or(Errno::Einval)?,
-                );
-                let ip_octets: [u8; 16] = raw
-                    .get(8..24)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or(Errno::Einval)?;
-                let scope_id = u32::from_le_bytes(
-                    raw.get(24..28)
-                        .and_then(|s| s.try_into().ok())
-                        .ok_or(Errno::Einval)?,
-                );
+                let sin6 = SockAddrIn6::decode(raw).map_err(|_| Errno::Einval)?;
                 Ok(Self::Inet(SocketAddr::V6(SocketAddrV6::new(
-                    Ipv6Addr::from(ip_octets),
-                    port,
-                    flowinfo,
-                    scope_id,
+                    Ipv6Addr::from(sin6.addr),
+                    sin6.port(),
+                    sin6.flowinfo,
+                    sin6.scope_id,
                 ))))
             }
             _ => Err(Errno::Eafnosupport),
@@ -242,51 +211,28 @@ impl GuestSockAddr {
                 out
             }
             Self::Inet(SocketAddr::V4(v4)) if sock_family == AF_INET6 => {
-                let mapped = v4.ip().to_ipv6_mapped();
-                let mut out = vec![0_u8; 28];
-                if let Some(s) = out.get_mut(0..2) {
-                    s.copy_from_slice(&AF_INET6.to_le_bytes());
+                SockAddrIn6 {
+                    family: AF_INET6,
+                    port_be: v4.port().to_be(),
+                    flowinfo: 0,
+                    addr: v4.ip().to_ipv6_mapped().octets(),
+                    scope_id: 0,
                 }
-                if let Some(s) = out.get_mut(2..4) {
-                    s.copy_from_slice(&v4.port().to_be_bytes());
-                }
-                if let Some(s) = out.get_mut(8..24) {
-                    s.copy_from_slice(&mapped.octets());
-                }
-                out
+                .encode()
+                .to_vec()
             }
             Self::Inet(SocketAddr::V4(v4)) => {
-                let mut out = vec![0_u8; 16];
-                if let Some(s) = out.get_mut(0..2) {
-                    s.copy_from_slice(&AF_INET.to_le_bytes());
-                }
-                if let Some(s) = out.get_mut(2..4) {
-                    s.copy_from_slice(&v4.port().to_be_bytes());
-                }
-                if let Some(s) = out.get_mut(4..8) {
-                    s.copy_from_slice(&v4.ip().octets());
-                }
-                out
+                SockAddrIn::new(v4.port(), v4.ip().octets()).encode().to_vec()
             }
-            Self::Inet(SocketAddr::V6(v6)) => {
-                let mut out = vec![0_u8; 28];
-                if let Some(s) = out.get_mut(0..2) {
-                    s.copy_from_slice(&AF_INET6.to_le_bytes());
-                }
-                if let Some(s) = out.get_mut(2..4) {
-                    s.copy_from_slice(&v6.port().to_be_bytes());
-                }
-                if let Some(s) = out.get_mut(4..8) {
-                    s.copy_from_slice(&v6.flowinfo().to_le_bytes());
-                }
-                if let Some(s) = out.get_mut(8..24) {
-                    s.copy_from_slice(&v6.ip().octets());
-                }
-                if let Some(s) = out.get_mut(24..28) {
-                    s.copy_from_slice(&v6.scope_id().to_le_bytes());
-                }
-                out
+            Self::Inet(SocketAddr::V6(v6)) => SockAddrIn6 {
+                family: AF_INET6,
+                port_be: v6.port().to_be(),
+                flowinfo: v6.flowinfo(),
+                addr: v6.ip().octets(),
+                scope_id: v6.scope_id(),
             }
+            .encode()
+            .to_vec(),
         }
     }
 
@@ -374,13 +320,13 @@ pub(super) fn encode_getsockopt_val(
         (SOL_SOCKET, SO_ACCEPTCONN) => val_i32(i32::from(is_listening)),
         (SOL_SOCKET, SO_REUSEADDR) => val_i32(i32::from(reuse_addr)),
         (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => val_i32(262_144),
-        (SOL_SOCKET, SO_PEERCRED) => {
-            let mut ucred = Vec::with_capacity(12);
-            ucred.extend_from_slice(&caller_pid.to_le_bytes());
-            ucred.extend_from_slice(&0_u32.to_le_bytes());
-            ucred.extend_from_slice(&0_u32.to_le_bytes());
-            ucred
+        (SOL_SOCKET, SO_PEERCRED) => UCred {
+            pid: caller_pid,
+            uid: 0,
+            gid: 0,
         }
+        .encode()
+        .to_vec(),
         (IPPROTO_IPV6, IPV6_V6ONLY) => val_i32(i32::from(ipv6_v6only)),
         (IPPROTO_TCP, TCP_NODELAY) => val_i32(i32::from(tcp_nodelay)),
         _ => val_i32(0),

@@ -134,6 +134,10 @@ impl GuestMem for SliceGuestMem<'_> {
     fn grow_pages(&mut self, _delta_pages: u64) -> Result<(), Errno> {
         Err(Errno::Enomem)
     }
+
+    fn can_grow_inline(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

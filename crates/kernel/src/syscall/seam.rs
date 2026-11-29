@@ -1,17 +1,18 @@
 //! Engine-free synchronous syscall seam (`SyscallCtx`, `SyscallOutcome`, `SyscallControl`).
 //!
 //! Implements `docs/arch.md` §4.3, §4.4, and §5.2:
-//! - Every ported handler is a plain synchronous function over [`SyscallCtx`] returning
+//! - Every syscall handler is a plain synchronous function over [`SyscallCtx`] returning
 //!   [`SyscallOutcome::Done`], [`SyscallOutcome::Block`], or [`SyscallOutcome::Control`].
 //! - Handlers hold zero Wasmtime types and cannot suspend across a borrow of [`KernelState`]
 //!   (Invariants I4, I5, I6).
 
+#![forbid(unsafe_code)]
+
 use std::time::Instant;
 
 use wasmos_abi::Errno;
-use wasmos_abi::syscalls::nr;
 
-use super::{arg_i32, arg_u64, time_sys};
+use super::dispatch::{lookup_nr_handler, resolve_syscall};
 use crate::dylink::DlopenRequest;
 use crate::mem::{AbiStruct, GuestMem, GuestMemExt};
 use crate::signal::delivery::syscall_exit_mem;
@@ -22,18 +23,31 @@ use crate::state::{
     ExecRequest, ForkRequest, KernelState, SpawnRequest, ThreadCloneRequest, WaitReason,
 };
 
-/// Per-thread state preserved across [`SyscallOutcome::Block`] re-evaluations of one syscall,
-/// and cleared automatically when a syscall starts or finishes (`docs/arch.md` §4.3, §5.2).
+/// Per-thread state preserved across [`SyscallOutcome::Block`] and [`SyscallControl::GrowMemory`]
+/// re-evaluations of one syscall, and cleared automatically when a syscall starts or finishes
+/// (`docs/arch.md` §4.3, §5.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SyscallBlockState {
     #[default]
     Fresh,
     /// Cached absolute `Instant` deadline computed on first entry of a relative-timeout syscall.
     Deadline(Option<Instant>),
+    /// Active `FUTEX_WAIT` / `FUTEX_WAIT_BITSET` waiter with its cached optional deadline.
+    FutexWaiting { deadline: Option<Instant> },
     /// `rt_sigsuspend` original signal mask saved on first entry.
     SigSuspend { saved_mask: u64 },
     /// Bytes already transferred in a multi-chunk blocking `write` / `sendto`.
     PartialTransfer { transferred: usize },
+    /// Progress across a scatter-gather blocking `readv` / `writev`.
+    IovTransfer {
+        iov_idx: usize,
+        cur_off: usize,
+        total: usize,
+    },
+    /// Linear memory grown by the VM in response to [`SyscallControl::GrowMemory`].
+    MemoryGrown { base_addr: u64, pages: u64 },
+    /// VM memory growth failed (`ENOMEM`) in response to [`SyscallControl::GrowMemory`].
+    MemoryGrowFailed,
     /// Completed return value stashed when a post-handler `SIGSTOP` pauses before guest return.
     Completed(i64),
 }
@@ -46,14 +60,28 @@ pub enum SyscallControl {
     /// `SYS_fork` / `SYS_clone` (fork mode): guest kernel block is `STATE_UNWINDING`;
     /// return `0` to Wasm so instrumented frames unwind to entry before cloning.
     Fork(ForkRequest),
-    /// `SYS_spawn`: suspend caller, instantiate child process, resume with pid or `-errno`.
+    /// `SYS_spawn`: validate & instantiate child process, resume caller with pid or `-errno`.
     Spawn(Box<SpawnRequest>),
-    /// `SYS_execve`: replace the calling process image.
+    /// `SYS_execve`: validate & replace the calling process image (or return `-ENOEXEC`).
     Exec(ExecRequest),
     /// `SYS_thread_clone`: suspend caller, spawn sibling fiber, resume caller with `child_tid`.
     CloneThread(ThreadCloneRequest),
     /// `SYS_dlopen`: suspend caller, load/link shared object(s), resume caller with handle or `-1`.
     Dlopen(DlopenRequest),
+    /// `SYS_dlsym`: resolve symbol in the active process's VM dynamic-link table.
+    DlSym {
+        handle: i64,
+        name: String,
+        out_addr: u64,
+        err_buf: u64,
+        err_cap: u64,
+    },
+    /// `SYS_dlclose`: validate/close a dynamic-library handle in the VM.
+    DlClose { handle: i64 },
+    /// `SYS_dladdr`: resolve an address to its DSO/symbol info in the VM.
+    DlAddr { addr: u64, info_ptr: u64 },
+    /// Grow the active process's linear memory by `delta_pages` 64 KiB Wasm pages and re-enter.
+    GrowMemory { delta_pages: u64 },
     /// `SYS_exit`: terminate only the calling thread with `code`.
     ExitThread { code: i32 },
     /// `SYS_exit_group`: terminate all threads in the calling process with exit `code`.
@@ -159,9 +187,17 @@ impl<'a> SyscallCtx<'a> {
     }
 
     pub fn clear_block_state(&mut self) {
-        if let Some(t) = self.kernel.threads.get_mut(&self.tid) {
-            t.block_state = SyscallBlockState::Fresh;
-            t.wait_reason = None;
+        let prev = self
+            .kernel
+            .threads
+            .get_mut(&self.tid)
+            .map(|t| {
+                t.wait_reason = None;
+                std::mem::replace(&mut t.block_state, SyscallBlockState::Fresh)
+            });
+        if matches!(prev, Some(SyscallBlockState::FutexWaiting { .. })) {
+            let tid = self.tid;
+            self.kernel.futex_waiters.retain(|w| w.tid != tid);
         }
     }
 
@@ -263,94 +299,6 @@ pub fn begin_syscall(kernel: &mut KernelState, tid: i32) {
     }
 }
 
-/// Returns `true` when `sys_nr` is dispatched through the [`SyscallCtx`] seam (`M1-02`+).
-#[must_use]
-pub const fn is_ported_nr(sys_nr: u32) -> bool {
-    matches!(
-        sys_nr,
-        nr::NANOSLEEP
-            | nr::SETITIMER
-            | nr::CLOCK_GETTIME
-            | nr::CLOCK_GETRES
-            | nr::CLOCK_NANOSLEEP
-            | nr::TIMES
-            | nr::UNAME
-            | nr::GETRLIMIT
-            | nr::GETRUSAGE
-            | nr::PRLIMIT64
-            | nr::GETCPU
-            | nr::GETTIMEOFDAY
-            | nr::SYSINFO
-            | nr::RISCV_HWPROBE
-            | nr::RISCV_FLUSH_ICACHE
-            | nr::GETRANDOM
-    )
-}
-
-/// Resolves `(import_name, nr_opt, args)` to `(sys_nr, call_args)` if handled by [`dispatch_ctx_by_nr`].
-#[must_use]
-pub fn resolve_ported_call<'a>(
-    import_name: &str,
-    nr_opt: Option<u32>,
-    args: &'a [u64],
-) -> Option<(u32, &'a [u64])> {
-    if let Some(sys_nr) = nr_opt {
-        return is_ported_nr(sys_nr).then_some((sys_nr, args));
-    }
-    if import_name == "SYS__syscall" {
-        let dyn_nr = u32::try_from(arg_u64(args, 0)).unwrap_or(u32::MAX);
-        return is_ported_nr(dyn_nr).then(|| (dyn_nr, args.get(1..).unwrap_or(&[])));
-    }
-    None
-}
-
-/// Dispatches a ported `asm-generic` syscall number onto its [`SyscallCtx`] handler.
-pub fn dispatch_ctx_by_nr(
-    ctx: &mut SyscallCtx<'_>,
-    sys_nr: u32,
-    args: &[u64],
-) -> Option<SyscallOutcome> {
-    let out = match sys_nr {
-        nr::NANOSLEEP => time_sys::sys_nanosleep(ctx, arg_u64(args, 0)),
-        nr::SETITIMER => time_sys::sys_setitimer(ctx, arg_u64(args, 2)),
-        nr::CLOCK_GETTIME => time_sys::sys_clock_gettime(ctx, arg_i32(args, 0), arg_u64(args, 1)),
-        nr::CLOCK_GETRES => time_sys::sys_clock_getres(ctx, arg_u64(args, 1)),
-        nr::CLOCK_NANOSLEEP => time_sys::sys_clock_nanosleep(
-            ctx,
-            arg_i32(args, 0),
-            arg_i32(args, 1),
-            arg_u64(args, 2),
-        ),
-        nr::TIMES => time_sys::sys_times(ctx, arg_u64(args, 0)),
-        nr::UNAME => time_sys::sys_uname(ctx, arg_u64(args, 0)),
-        nr::GETRLIMIT => time_sys::sys_prlimit64(ctx, arg_i32(args, 0), arg_u64(args, 1)),
-        nr::GETRUSAGE => time_sys::sys_getrusage(ctx, arg_u64(args, 1)),
-        nr::PRLIMIT64 => time_sys::sys_prlimit64(ctx, arg_i32(args, 1), arg_u64(args, 3)),
-        nr::GETCPU => time_sys::sys_getcpu(ctx, arg_u64(args, 0), arg_u64(args, 1)),
-        nr::GETTIMEOFDAY => time_sys::sys_gettimeofday(ctx, arg_u64(args, 0)),
-        nr::SYSINFO => time_sys::sys_sysinfo(ctx, arg_u64(args, 0)),
-        nr::RISCV_HWPROBE => time_sys::sys_riscv_hwprobe(
-            ctx,
-            arg_u64(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-            arg_u64(args, 3),
-            arg_i32(args, 4),
-        ),
-        nr::RISCV_FLUSH_ICACHE => time_sys::sys_riscv_flush_icache(
-            ctx,
-            arg_u64(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-        ),
-        nr::GETRANDOM => {
-            time_sys::sys_getrandom(ctx, arg_u64(args, 0), arg_u64(args, 1), arg_i32(args, 2))
-        }
-        _ => return None,
-    };
-    Some(out)
-}
-
 /// Runs a single locked step of `handler` with pre/post signal handling and `syscall_exit` epilogue.
 pub fn run_handler_step(
     ctx: &mut SyscallCtx<'_>,
@@ -361,6 +309,11 @@ pub fn run_handler_step(
 
     if let Some(pre_sig) = ctx.check_default_signals() {
         if matches!(pre_sig, SyscallOutcome::Control(_)) {
+            if let SyscallBlockState::SigSuspend { saved_mask } = ctx.block_state() {
+                if let Some(t) = ctx.kernel.threads.get_mut(&ctx.tid) {
+                    t.sig_blocked = saved_mask;
+                }
+            }
             ctx.clear_block_state();
         }
         return pre_sig;
@@ -386,17 +339,29 @@ pub fn run_handler_step(
         }
         SyscallOutcome::Block => SyscallOutcome::Block,
         SyscallOutcome::Control(ctrl) => {
-            ctx.clear_block_state();
+            if !matches!(ctrl, SyscallControl::GrowMemory { .. }) {
+                ctx.clear_block_state();
+            }
             SyscallOutcome::Control(ctrl)
         }
     }
 }
 
-/// Runs one locked step of `sys_nr` on `ctx` (`docs/arch.md` §5.2).
+/// Runs one locked step of numbered syscall `sys_nr` on `ctx` via the ABI dispatch table.
 pub fn run_syscall_step(ctx: &mut SyscallCtx<'_>, sys_nr: u32, args: &[u64]) -> SyscallOutcome {
-    run_handler_step(ctx, |c| {
-        dispatch_ctx_by_nr(c, sys_nr, args).unwrap_or_else(|| SyscallOutcome::err(Errno::Enosys))
-    })
+    let handler = lookup_nr_handler(sys_nr);
+    run_handler_step(ctx, |c| handler(c, args))
+}
+
+/// Runs one locked step of any `linux.SYS_*` import (numbered, synthetic, or `SYS__syscall`).
+pub fn run_import_step(
+    ctx: &mut SyscallCtx<'_>,
+    import_name: &str,
+    nr_opt: Option<u32>,
+    args: &[u64],
+) -> SyscallOutcome {
+    let (_, handler, call_args) = resolve_syscall(import_name, nr_opt, args);
+    run_handler_step(ctx, |c| handler(c, call_args))
 }
 
 /// Applies the `syscall_exit` epilogue after a resuming [`SyscallControl`] completes in the VM.

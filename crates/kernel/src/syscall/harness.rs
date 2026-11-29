@@ -14,7 +14,7 @@ use wasmos_abi::linux::O_WRONLY;
 
 use super::seam::{
     SyscallBlockState, SyscallCtx, SyscallOutcome, begin_syscall, run_handler_step,
-    run_syscall_step,
+    run_import_step, run_syscall_step,
 };
 use crate::budget::{BudgetedVec, MemoryBudget};
 use crate::clock::FakeClock;
@@ -176,6 +176,14 @@ impl SyscallHarness {
         aligned
     }
 
+    /// Allocates and writes a NUL-terminated C string into `VecGuestMem`, returning its address.
+    pub fn alloc_cstr(&mut self, s: &str) -> u64 {
+        let len = u64::try_from(s.len().saturating_add(1)).unwrap_or(16);
+        let addr = self.alloc(len);
+        let _ = self.mem.put_cstr(addr, s);
+        addr
+    }
+
     /// Invokes a closure directly with a constructed [`SyscallCtx`].
     pub fn call<R>(&mut self, f: impl FnOnce(&mut SyscallCtx<'_>) -> R) -> R {
         let mut ctx = SyscallCtx::new(
@@ -206,6 +214,16 @@ impl SyscallHarness {
         self.call(|ctx| run_syscall_step(ctx, sys_nr, args))
     }
 
+    /// Runs one full seam step for any `linux.SYS_*` import (numbered, synthetic, or `SYS__syscall`).
+    pub fn step_import(
+        &mut self,
+        import_name: &str,
+        nr_opt: Option<u32>,
+        args: &[u64],
+    ) -> SyscallOutcome {
+        self.call(|ctx| run_import_step(ctx, import_name, nr_opt, args))
+    }
+
     /// Drives the `docs/arch.md` §5.2 seam loop (`Block` -> `on_block` -> retry) until `Done` or `Control`.
     pub fn run_nr_with_wakeup(
         &mut self,
@@ -216,6 +234,26 @@ impl SyscallHarness {
         self.begin();
         for _ in 0..MAX_HARNESS_BLOCK_ITERS {
             let out = self.step_nr(sys_nr, args);
+            if out != SyscallOutcome::Block {
+                return out;
+            }
+            if let Some(t) = self.kernel.threads.get_mut(&self.tid) {
+                t.wait_reason = None;
+            }
+            on_block(&mut self.kernel, &mut self.mem);
+        }
+        SyscallOutcome::Block
+    }
+
+    /// Drives the seam loop for an arbitrary handler closure (`Block` -> `on_block` -> retry).
+    pub fn run_fn_with_wakeup(
+        &mut self,
+        mut handler: impl FnMut(&mut SyscallCtx<'_>) -> SyscallOutcome,
+        mut on_block: impl FnMut(&mut KernelState, &mut VecGuestMem),
+    ) -> SyscallOutcome {
+        self.begin();
+        for _ in 0..MAX_HARNESS_BLOCK_ITERS {
+            let out = self.call(|ctx| run_handler_step(ctx, &mut handler));
             if out != SyscallOutcome::Block {
                 return out;
             }

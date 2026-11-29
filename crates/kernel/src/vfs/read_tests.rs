@@ -12,7 +12,7 @@ use super::{BaseImage, HostEntryKind, HostFs, HostMetadata, ProcView, StdHostFs,
 use crate::budget::MemoryBudget;
 use crate::fd::{FdEntry, OpenFileKind, alloc_lowest_fd};
 use crate::mem::GuestMemory;
-use crate::syscall::TestSyscallEnv;
+use crate::syscall::{SyscallHarness, SyscallOutcome};
 use crate::syscall::io::{sys_pread64, sys_read};
 use crate::syscall::mm::sys_mmap;
 use crate::syscall::process::resolve_executable_or_shebang;
@@ -269,18 +269,18 @@ fn std_host_fs_positioned_reads_stream_file_larger_than_budget_and_reject_oversi
 #[test]
 fn sys_mmap_rejects_and_sys_read_caps_under_tight_budget() {
     let host = Arc::new(CountingHostFs::new(2_u64 << 30));
-    let mut env = TestSyscallEnv::new();
-    let budget = Arc::clone(&env.kernel.budget);
-    env.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), Arc::clone(&budget), host.clone());
-    env.kernel.vfs.add_bind_mount("/mnt", PathBuf::from("/mock"), true);
+    let mut h = SyscallHarness::new();
+    let budget = Arc::clone(&h.kernel.budget);
+    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), Arc::clone(&budget), host.clone());
+    h.kernel.vfs.add_bind_mount("/mnt", PathBuf::from("/mock"), true);
 
     let kind = OpenFileKind::VfsFile {
         path: "/mnt/huge.bin".to_string(),
         offset: 0,
         dir_index: 0,
     };
-    let ofd_id = env.kernel.alloc_ofd(kind, O_RDONLY);
-    let fd = if let Ok(p) = env.kernel.active_proc_mut() {
+    let ofd_id = h.kernel.alloc_ofd(kind, O_RDONLY);
+    let fd = if let Ok(p) = h.kernel.active_proc_mut() {
         let fd = alloc_lowest_fd(&p.fds, 3).unwrap_or(3);
         p.fds.insert(fd, FdEntry { ofd_id, cloexec: false });
         fd
@@ -291,8 +291,8 @@ fn sys_mmap_rejects_and_sys_read_caps_under_tight_budget() {
     // Requesting an mmap larger than the OS memory budget must fail before reading from host.
     let huge_len = budget.limit().saturating_add(65_536);
     assert_eq!(
-        sys_mmap(&mut env, 0, huge_len, PROT_READ, MAP_PRIVATE, fd, 0).err(),
-        Some(Errno::Enomem)
+        h.call(|c| sys_mmap(c, 0, huge_len, PROT_READ, MAP_PRIVATE, fd, 0)),
+        SyscallOutcome::err(Errno::Enomem)
     );
     assert_eq!(host.read_at_calls.load(Ordering::SeqCst), 0);
     assert_eq!(host.read_all_calls.load(Ordering::SeqCst), 0);
@@ -302,9 +302,11 @@ fn sys_mmap_rejects_and_sys_read_caps_under_tight_budget() {
     let reserve_len = budget.limit().saturating_sub(128);
     let held = budget.try_reserve(reserve_len);
     assert!(held.is_ok());
-    assert_eq!(sys_read(&mut env, fd, 0x2000, 4096), Ok(Ok(128)));
-    assert_eq!(env.read_bytes(0x2000, 128), Ok(vec![0xAB; 128]));
-    assert_eq!(sys_pread64(&mut env, fd, 0x2100, 4096, 1_u64 << 30), Ok(128));
-    assert_eq!(env.read_bytes(0x2100, 128), Ok(vec![0xAB; 128]));
+    let b1 = h.alloc(256);
+    let b2 = h.alloc(256);
+    assert_eq!(h.call(|c| sys_read(c, fd, b1, 4096)), SyscallOutcome::ok(128));
+    assert_eq!(h.mem.read_bytes(b1, 128), Ok(vec![0xAB; 128]));
+    assert_eq!(h.call(|c| sys_pread64(c, fd, b2, 4096, 1_u64 << 30)), SyscallOutcome::ok(128));
+    assert_eq!(h.mem.read_bytes(b2, 128), Ok(vec![0xAB; 128]));
     drop(held);
 }

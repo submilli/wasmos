@@ -2,6 +2,8 @@
 //! `accept`, `accept4`, `connect`, `getsockname`, `getpeername`, `setsockopt`, `getsockopt`,
 //! `shutdown`, plus re-exported `sendto`/`recvfrom`/`sendmsg`/`recvmsg`/`sendmmsg`/`recvmmsg`).
 
+#![forbid(unsafe_code)]
+
 #[path = "net_msg.rs"]
 mod msg;
 pub use msg::*;
@@ -9,12 +11,11 @@ pub use msg::*;
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{AF_INET, O_NONBLOCK, O_RDWR, SOCK_CLOEXEC, SOCK_NONBLOCK};
 
+use super::seam::{SyscallCtx, SyscallOutcome};
 use crate::fd::{FdEntry, OpenFileKind, alloc_lowest_fd};
-use crate::mem::GuestMemory;
+use crate::mem::GuestMem;
 use crate::net::GuestSockAddr;
 use crate::state::{KernelState, WaitReason};
-
-use super::{SuspendError, SyscallEnv, check_and_deliver_signals};
 
 /// Resolves `fd` in the active process to `(sock_id, is_nonblocking)`.
 pub fn lookup_socket_fd(kernel: &KernelState, fd: i32) -> Result<(u64, bool), Errno> {
@@ -29,7 +30,7 @@ pub fn lookup_socket_fd(kernel: &KernelState, fd: i32) -> Result<(u64, bool), Er
 
 /// Writes a truncated-to-fit `sockaddr` (or `getsockopt` value) and updates `*addrlen_ptr`.
 pub fn write_sockaddr_out(
-    mem: &mut dyn GuestMemory,
+    mem: &mut dyn GuestMem,
     addr_ptr: u64,
     addrlen_ptr: u64,
     encoded: &[u8],
@@ -41,7 +42,7 @@ pub fn write_sockaddr_out(
     if addr_ptr != 0 && max_len > 0 {
         let take = usize::try_from(max_len).unwrap_or(0).min(encoded.len());
         if let Some(slice) = encoded.get(..take) {
-            mem.write_bytes(addr_ptr, slice)?;
+            mem.copy_out(addr_ptr, slice)?;
         }
     }
     let actual_len = u32::try_from(encoded.len()).unwrap_or(0);
@@ -72,264 +73,270 @@ fn install_socket_fd(
 
 /// `SYS_socket` (`nr = 198`).
 pub fn sys_socket(
-    env: &mut dyn SyscallEnv,
+    ctx: &mut SyscallCtx<'_>,
     domain: i32,
     sock_type: i32,
     protocol: i32,
-) -> Result<i64, Errno> {
-    let kernel = env.kernel_mut();
-    let _ = kernel.active_proc()?;
-    let (sock_id, nonblock, cloexec) = kernel.net.create_socket(domain, sock_type, protocol)?;
-    let (fd, _) = install_socket_fd(kernel, sock_id, nonblock, cloexec)?;
-    Ok(i64::from(fd))
+) -> SyscallOutcome {
+    let res = (|| -> Result<i64, Errno> {
+        let _ = ctx.kernel.active_proc()?;
+        let (sock_id, nonblock, cloexec) = ctx.kernel.net.create_socket(domain, sock_type, protocol)?;
+        let (fd, _) = install_socket_fd(ctx.kernel, sock_id, nonblock, cloexec)?;
+        Ok(i64::from(fd))
+    })();
+    res.into()
 }
 
 /// `SYS_socketpair` (`nr = 199`).
 pub fn sys_socketpair(
-    env: &mut dyn SyscallEnv,
+    ctx: &mut SyscallCtx<'_>,
     domain: i32,
     sock_type: i32,
     protocol: i32,
     sv_ptr: u64,
-) -> Result<i64, Errno> {
-    let (fd_a, fd_b, ofd_a, ofd_b) = {
-        let kernel = env.kernel_mut();
-        let _ = kernel.active_proc()?;
+) -> SyscallOutcome {
+    let res = (|| -> Result<i64, Errno> {
+        let _ = ctx.kernel.active_proc()?;
         let (id_a, id_b, nonblock, cloexec) =
-            kernel.net.create_socketpair(domain, sock_type, protocol)?;
-        let (fd_a, ofd_a) = match install_socket_fd(kernel, id_a, nonblock, cloexec) {
+            ctx.kernel.net.create_socketpair(domain, sock_type, protocol)?;
+        let (fd_a, ofd_a) = match install_socket_fd(ctx.kernel, id_a, nonblock, cloexec) {
             Ok(v) => v,
             Err(e) => {
-                let _ = kernel.net.close_socket(id_b);
+                let _ = ctx.kernel.net.close_socket(id_b);
                 return Err(e);
             }
         };
-        let (fd_b, ofd_b) = match install_socket_fd(kernel, id_b, nonblock, cloexec) {
+        let (fd_b, ofd_b) = match install_socket_fd(ctx.kernel, id_b, nonblock, cloexec) {
             Ok(v) => v,
             Err(e) => {
-                if let Ok(p) = kernel.active_proc_mut() {
+                if let Ok(p) = ctx.kernel.active_proc_mut() {
                     p.fds.remove(&fd_a);
                 }
-                kernel.release_ofd(ofd_a);
+                ctx.kernel.release_ofd(ofd_a);
                 return Err(e);
             }
         };
-        (fd_a, fd_b, ofd_a, ofd_b)
-    };
-    let mut pair = [0_u8; 8];
-    if let Some(s) = pair.get_mut(0..4) { s.copy_from_slice(&fd_a.to_le_bytes()); }
-    if let Some(s) = pair.get_mut(4..8) { s.copy_from_slice(&fd_b.to_le_bytes()); }
-    if let Err(e) = env.write_bytes(sv_ptr, &pair) {
-        let kernel = env.kernel_mut();
-        if let Ok(p) = kernel.active_proc_mut() {
-            p.fds.remove(&fd_a);
-            p.fds.remove(&fd_b);
+        let mut pair = [0_u8; 8];
+        if let Some(s) = pair.get_mut(0..4) { s.copy_from_slice(&fd_a.to_le_bytes()); }
+        if let Some(s) = pair.get_mut(4..8) { s.copy_from_slice(&fd_b.to_le_bytes()); }
+        if let Err(e) = ctx.mem.copy_out(sv_ptr, &pair) {
+            if let Ok(p) = ctx.kernel.active_proc_mut() {
+                p.fds.remove(&fd_a);
+                p.fds.remove(&fd_b);
+            }
+            ctx.kernel.release_ofd(ofd_a);
+            ctx.kernel.release_ofd(ofd_b);
+            return Err(e);
         }
-        kernel.release_ofd(ofd_a);
-        kernel.release_ofd(ofd_b);
-        return Err(e);
-    }
-    Ok(0)
+        Ok(0)
+    })();
+    res.into()
 }
 
 /// `SYS_bind` (`nr = 200`).
-pub fn sys_bind(env: &mut dyn SyscallEnv, fd: i32, addr_ptr: u64, addrlen: i32) -> Result<i64, Errno> {
-    if !(2..=128).contains(&addrlen) {
-        return Err(Errno::Einval);
-    }
-    let (sock_id, cwd, umask) = {
-        let k = env.kernel();
-        let (sock_id, _) = lookup_socket_fd(k, fd)?;
-        let p = k.active_proc()?;
-        (sock_id, p.cwd.clone(), p.umask)
-    };
-    let raw = env.read_bytes(addr_ptr, u64::try_from(addrlen).unwrap_or(0))?;
-    let parsed = GuestSockAddr::decode(&raw, &cwd)?;
-    let k = env.kernel_mut();
-    if let GuestSockAddr::UnixPath(ref path) = parsed {
-        k.vfs.create_unix_socket(path, 0o777 & !umask)?;
-    }
-    let _ = k.net.bind_socket(sock_id, parsed)?;
-    Ok(0)
+pub fn sys_bind(ctx: &mut SyscallCtx<'_>, fd: i32, addr_ptr: u64, addrlen: i32) -> SyscallOutcome {
+    let res = (|| -> Result<i64, Errno> {
+        if !(2..=128).contains(&addrlen) {
+            return Err(Errno::Einval);
+        }
+        let (sock_id, cwd, umask) = {
+            let (sock_id, _) = lookup_socket_fd(ctx.kernel, fd)?;
+            let p = ctx.kernel.active_proc()?;
+            (sock_id, p.cwd.clone(), p.umask)
+        };
+        let raw = ctx.mem.read_bytes(addr_ptr, u64::try_from(addrlen).unwrap_or(0))?;
+        let parsed = GuestSockAddr::decode(&raw, &cwd)?;
+        if let GuestSockAddr::UnixPath(ref path) = parsed {
+            ctx.kernel.vfs.create_unix_socket(path, 0o777 & !umask)?;
+        }
+        let _ = ctx.kernel.net.bind_socket(sock_id, parsed)?;
+        Ok(0)
+    })();
+    res.into()
 }
 
 /// `SYS_listen` (`nr = 201`).
-pub fn sys_listen(env: &mut dyn SyscallEnv, fd: i32, _backlog: i32) -> Result<i64, Errno> {
-    let (sock_id, _) = lookup_socket_fd(env.kernel(), fd)?;
-    env.kernel_mut().net.listen_socket(sock_id)?;
-    Ok(0)
+pub fn sys_listen(ctx: &mut SyscallCtx<'_>, fd: i32, _backlog: i32) -> SyscallOutcome {
+    lookup_socket_fd(ctx.kernel, fd)
+        .and_then(|(sock_id, _)| ctx.kernel.net.listen_socket(sock_id))
+        .map(|()| 0)
+        .into()
 }
 
 /// `SYS_accept` (`nr = 202`).
 pub fn sys_accept(
-    env: &mut dyn SyscallEnv,
+    ctx: &mut SyscallCtx<'_>,
     fd: i32,
     addr_ptr: u64,
     addrlen_ptr: u64,
-) -> Result<Result<i64, Errno>, SuspendError> {
-    sys_accept4(env, fd, addr_ptr, addrlen_ptr, 0)
+) -> SyscallOutcome {
+    sys_accept4(ctx, fd, addr_ptr, addrlen_ptr, 0)
 }
 
 /// `SYS_accept4` (`nr = 242`).
 pub fn sys_accept4(
-    env: &mut dyn SyscallEnv,
+    ctx: &mut SyscallCtx<'_>,
     fd: i32,
     addr_ptr: u64,
     addrlen_ptr: u64,
     flags: i32,
-) -> Result<Result<i64, Errno>, SuspendError> {
+) -> SyscallOutcome {
     if (flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC)) != 0 {
-        return Ok(Err(Errno::Einval));
+        return SyscallOutcome::err(Errno::Einval);
     }
-    loop {
-        if check_and_deliver_signals(env, true, false)? {
-            return Ok(Err(Errno::Eintr));
-        }
-        let (sock_id, listener_nonblock, sock_family) = {
-            let k = env.kernel();
-            let (sid, nb) = match lookup_socket_fd(k, fd) {
-                Ok(v) => v,
-                Err(e) => return Ok(Err(e)),
-            };
-            (sid, nb, k.net.sockets.get(&sid).map_or(AF_INET, |e| e.domain))
+    if let Some(sig_out) = ctx.check_signals_for_wait(true) {
+        return sig_out;
+    }
+    let (sock_id, listener_nonblock, sock_family) = {
+        let (sid, nb) = match lookup_socket_fd(ctx.kernel, fd) {
+            Ok(v) => v,
+            Err(e) => return SyscallOutcome::err(e),
         };
+        (sid, nb, ctx.kernel.net.sockets.get(&sid).map_or(AF_INET, |e| e.domain))
+    };
 
-        match env.kernel_mut().net.try_accept(sock_id, flags) {
-            Ok(Some((new_sock_id, peer_addr, child_nb, child_cloexec))) => {
-                let (new_fd, _) =
-                    match install_socket_fd(env.kernel_mut(), new_sock_id, child_nb, child_cloexec)
-                    {
-                        Ok(v) => v,
-                        Err(e) => return Ok(Err(e)),
-                    };
-                if addr_ptr != 0 && addrlen_ptr != 0 {
-                    let encoded = peer_addr.encode_for_family(sock_family);
-                    if let Err(e) = write_sockaddr_out(env, addr_ptr, addrlen_ptr, &encoded) {
-                        return Ok(Err(e));
-                    }
+    match ctx.kernel.net.try_accept(sock_id, flags) {
+        Ok(Some((new_sock_id, peer_addr, child_nb, child_cloexec))) => {
+            let (new_fd, _) = match install_socket_fd(ctx.kernel, new_sock_id, child_nb, child_cloexec) {
+                Ok(v) => v,
+                Err(e) => return SyscallOutcome::err(e),
+            };
+            if addr_ptr != 0 && addrlen_ptr != 0 {
+                let encoded = peer_addr.encode_for_family(sock_family);
+                if let Err(e) = write_sockaddr_out(ctx.mem, addr_ptr, addrlen_ptr, &encoded) {
+                    return SyscallOutcome::err(e);
                 }
-                return Ok(Ok(i64::from(new_fd)));
             }
-            Ok(None) => {
-                if listener_nonblock {
-                    return Ok(Err(Errno::Eagain));
-                }
-                env.kernel_mut().set_active_wait(WaitReason::NetIo);
-                env.suspend()?;
-            }
-            Err(e) => return Ok(Err(e)),
+            SyscallOutcome::ok(i64::from(new_fd))
         }
+        Ok(None) => {
+            if listener_nonblock {
+                return SyscallOutcome::err(Errno::Eagain);
+            }
+            ctx.block_on(WaitReason::NetIo)
+        }
+        Err(e) => SyscallOutcome::err(e),
     }
 }
 
 /// `SYS_connect` (`nr = 203`).
-pub fn sys_connect(
-    env: &mut dyn SyscallEnv,
-    fd: i32,
-    addr_ptr: u64,
-    addrlen: i32,
-) -> Result<Result<i64, Errno>, SuspendError> {
+pub fn sys_connect(ctx: &mut SyscallCtx<'_>, fd: i32, addr_ptr: u64, addrlen: i32) -> SyscallOutcome {
     if !(2..=128).contains(&addrlen) {
-        return Ok(Err(Errno::Einval));
+        return SyscallOutcome::err(Errno::Einval);
     }
     let setup = (|| -> Result<_, Errno> {
-        let k = env.kernel();
-        let (sid, nb) = lookup_socket_fd(k, fd)?;
-        let cwd = k.active_proc()?.cwd.clone();
-        let raw = env.read_bytes(addr_ptr, u64::try_from(addrlen).unwrap_or(0))?;
+        let (sid, nb) = lookup_socket_fd(ctx.kernel, fd)?;
+        let cwd = ctx.kernel.active_proc()?.cwd.clone();
+        let raw = ctx.mem.read_bytes(addr_ptr, u64::try_from(addrlen).unwrap_or(0))?;
         Ok((sid, nb, GuestSockAddr::decode(&raw, &cwd)?))
     })();
     let (sock_id, nonblock, target) = match setup {
         Ok(v) => v,
-        Err(e) => return Ok(Err(e)),
+        Err(e) => return SyscallOutcome::err(e),
     };
 
-    loop {
-        match env.kernel_mut().net.start_or_poll_connect(sock_id, &target) {
-            Ok(true) => return Ok(Ok(0)),
-            Ok(false) => {
-                if nonblock {
-                    return Ok(Err(Errno::Einprogress));
-                }
-                if check_and_deliver_signals(env, true, false)? {
-                    return Ok(Err(Errno::Eintr));
-                }
-                env.kernel_mut().set_active_wait(WaitReason::NetIo);
-                env.suspend()?;
+    match ctx.kernel.net.start_or_poll_connect(sock_id, &target) {
+        Ok(true) => SyscallOutcome::ok(0),
+        Ok(false) => {
+            if nonblock {
+                return SyscallOutcome::err(Errno::Einprogress);
             }
-            Err(e) => return Ok(Err(e)),
+            if let Some(sig_out) = ctx.check_signals_for_wait(true) {
+                return sig_out;
+            }
+            ctx.block_on(WaitReason::NetIo)
         }
+        Err(e) => SyscallOutcome::err(e),
     }
 }
 
 fn getsockname_inner(
-    env: &mut dyn SyscallEnv,
+    ctx: &mut SyscallCtx<'_>,
     fd: i32,
     addr_ptr: u64,
     addrlen_ptr: u64,
     peer: bool,
-) -> Result<i64, Errno> {
-    let (sock_id, _) = lookup_socket_fd(env.kernel(), fd)?;
-    let (fam, addr) = if peer {
-        env.kernel().net.getpeername(sock_id)?
-    } else {
-        env.kernel().net.getsockname(sock_id)?
-    };
-    let encoded = addr.encode_for_family(fam);
-    write_sockaddr_out(env, addr_ptr, addrlen_ptr, &encoded)?;
-    Ok(0)
+) -> SyscallOutcome {
+    let res = (|| -> Result<i64, Errno> {
+        let (sock_id, _) = lookup_socket_fd(ctx.kernel, fd)?;
+        let (fam, addr) = if peer {
+            ctx.kernel.net.getpeername(sock_id)?
+        } else {
+            ctx.kernel.net.getsockname(sock_id)?
+        };
+        let encoded = addr.encode_for_family(fam);
+        write_sockaddr_out(ctx.mem, addr_ptr, addrlen_ptr, &encoded)?;
+        Ok(0)
+    })();
+    res.into()
 }
 
 /// `SYS_getsockname` (`nr = 204`).
-pub fn sys_getsockname(env: &mut dyn SyscallEnv, fd: i32, addr_ptr: u64, addrlen_ptr: u64) -> Result<i64, Errno> {
-    getsockname_inner(env, fd, addr_ptr, addrlen_ptr, false)
+pub fn sys_getsockname(
+    ctx: &mut SyscallCtx<'_>,
+    fd: i32,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+) -> SyscallOutcome {
+    getsockname_inner(ctx, fd, addr_ptr, addrlen_ptr, false)
 }
 
 /// `SYS_getpeername` (`nr = 205`).
-pub fn sys_getpeername(env: &mut dyn SyscallEnv, fd: i32, addr_ptr: u64, addrlen_ptr: u64) -> Result<i64, Errno> {
-    getsockname_inner(env, fd, addr_ptr, addrlen_ptr, true)
+pub fn sys_getpeername(
+    ctx: &mut SyscallCtx<'_>,
+    fd: i32,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+) -> SyscallOutcome {
+    getsockname_inner(ctx, fd, addr_ptr, addrlen_ptr, true)
 }
 
 /// `SYS_setsockopt` (`nr = 208`).
 pub fn sys_setsockopt(
-    env: &mut dyn SyscallEnv,
+    ctx: &mut SyscallCtx<'_>,
     fd: i32,
     level: i32,
     optname: i32,
     optval_ptr: u64,
     optlen: i32,
-) -> Result<i64, Errno> {
-    let (sock_id, _) = lookup_socket_fd(env.kernel(), fd)?;
-    let raw = if optval_ptr != 0 && optlen > 0 {
-        env.read_bytes(optval_ptr, u64::try_from(optlen.min(256)).unwrap_or(0))?
-    } else {
-        Vec::new()
-    };
-    env.kernel_mut().net.setsockopt(sock_id, level, optname, &raw)?;
-    Ok(0)
+) -> SyscallOutcome {
+    let res = (|| -> Result<i64, Errno> {
+        let (sock_id, _) = lookup_socket_fd(ctx.kernel, fd)?;
+        let raw = if optval_ptr != 0 && optlen > 0 {
+            ctx.mem.read_bytes(optval_ptr, u64::try_from(optlen.min(256)).unwrap_or(0))?
+        } else {
+            Vec::new()
+        };
+        ctx.kernel.net.setsockopt(sock_id, level, optname, &raw)?;
+        Ok(0)
+    })();
+    res.into()
 }
 
 /// `SYS_getsockopt` (`nr = 209`).
 pub fn sys_getsockopt(
-    env: &mut dyn SyscallEnv,
+    ctx: &mut SyscallCtx<'_>,
     fd: i32,
     level: i32,
     optname: i32,
     optval_ptr: u64,
     optlen_ptr: u64,
-) -> Result<i64, Errno> {
-    let (sock_id, _) = lookup_socket_fd(env.kernel(), fd)?;
-    let caller_pid = env.kernel().current_pid;
-    let val = env.kernel().net.getsockopt(sock_id, level, optname, caller_pid)?;
-    write_sockaddr_out(env, optval_ptr, optlen_ptr, &val)?;
-    Ok(0)
+) -> SyscallOutcome {
+    let res = (|| -> Result<i64, Errno> {
+        let (sock_id, _) = lookup_socket_fd(ctx.kernel, fd)?;
+        let val = ctx.kernel.net.getsockopt(sock_id, level, optname, ctx.pid)?;
+        write_sockaddr_out(ctx.mem, optval_ptr, optlen_ptr, &val)?;
+        Ok(0)
+    })();
+    res.into()
 }
 
 /// `SYS_shutdown` (`nr = 210`).
-pub fn sys_shutdown(env: &mut dyn SyscallEnv, fd: i32, how: i32) -> Result<i64, Errno> {
-    let (sock_id, _) = lookup_socket_fd(env.kernel(), fd)?;
-    env.kernel_mut().net.shutdown_socket(sock_id, how)?;
-    Ok(0)
+pub fn sys_shutdown(ctx: &mut SyscallCtx<'_>, fd: i32, how: i32) -> SyscallOutcome {
+    lookup_socket_fd(ctx.kernel, fd)
+        .and_then(|(sock_id, _)| ctx.kernel.net.shutdown_socket(sock_id, how))
+        .map(|()| 0)
+        .into()
 }
 
 #[cfg(test)]
@@ -338,112 +345,150 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
     use wasmos_abi::linux::{
-        AF_UNIX, IPPROTO_TCP, MSG_CMSG_CLOEXEC, MSG_NOSIGNAL, SHUT_WR, SO_REUSEADDR, SOCK_STREAM,
-        SOL_SOCKET, TCP_NODELAY,
+        AF_UNIX, IPPROTO_TCP, MSG_CMSG_CLOEXEC, MSG_NOSIGNAL, SCM_RIGHTS, SHUT_WR, SO_REUSEADDR,
+        SOCK_STREAM, SOL_SOCKET, TCP_NODELAY,
     };
-    use wasmos_abi::wire::IoVec;
+    use wasmos_abi::wire::{CMsgHdr, IoVec, MMsgHdr, MsgHdr};
 
     use super::*;
-    use crate::syscall::TestSyscallEnv;
-
-    fn write_msghdr(env: &mut TestSyscallEnv, addr: u64, iov: u64, iovlen: i32, ctrl: u64, clen: u32) {
-        let mut h = [0_u8; 56];
-        if let Some(s) = h.get_mut(16..24) { s.copy_from_slice(&iov.to_le_bytes()); }
-        if let Some(s) = h.get_mut(24..28) { s.copy_from_slice(&iovlen.to_le_bytes()); }
-        if let Some(s) = h.get_mut(32..40) { s.copy_from_slice(&ctrl.to_le_bytes()); }
-        if let Some(s) = h.get_mut(40..44) { s.copy_from_slice(&clen.to_le_bytes()); }
-        assert_eq!(env.write_bytes(addr, &h), Ok(()));
-    }
+    use crate::mem::GuestMemExt;
+    use crate::syscall::SyscallHarness;
 
     #[test]
     fn unix_socketpair_passes_scm_rights_and_mmsg_batches() {
-        let mut env = TestSyscallEnv::new();
-        assert_eq!(sys_socketpair(&mut env, i32::from(AF_UNIX), SOCK_STREAM, 0, 0x2000), Ok(0));
-        let (Ok(fd_a), Ok(fd_b)) = (env.read_i32(0x2000), env.read_i32(0x2004)) else {
+        let mut h = SyscallHarness::new();
+        let sv_ptr = h.alloc(16);
+        assert_eq!(h.call(|c| sys_socketpair(c, i32::from(AF_UNIX), SOCK_STREAM, 0, sv_ptr)), SyscallOutcome::ok(0));
+        let (Ok(fd_a), Ok(fd_b)) = (h.mem.read_i32(sv_ptr), h.mem.read_i32(sv_ptr.saturating_add(4))) else {
             panic!("failed reading socketpair fds");
         };
 
-        // Pass stdout (fd 1) across `fd_a -> fd_b` via `SCM_RIGHTS` in `sendmsg` / `recvmsg`.
-        assert_eq!(env.write_bytes(0x2100, b"hi!"), Ok(()));
-        assert_eq!(env.write_bytes(0x2120, &IoVec { iov_base: 0x2100, iov_len: 3 }.encode()), Ok(()));
-        let mut cmsg = [0_u8; 24];
-        if let Some(s) = cmsg.get_mut(0..4) { s.copy_from_slice(&20_u32.to_le_bytes()); }
-        if let Some(s) = cmsg.get_mut(8..12) { s.copy_from_slice(&SOL_SOCKET.to_le_bytes()); }
-        if let Some(s) = cmsg.get_mut(12..16) { s.copy_from_slice(&1_i32.to_le_bytes()); }
-        if let Some(s) = cmsg.get_mut(16..20) { s.copy_from_slice(&1_i32.to_le_bytes()); }
-        assert_eq!(env.write_bytes(0x2200, &cmsg), Ok(()));
-        write_msghdr(&mut env, 0x2300, 0x2120, 1, 0x2200, 24);
-        assert_eq!(sys_sendmsg(&mut env, fd_a, 0x2300, 0), Ok(Ok(3)));
+        let tx_data = h.alloc(16);
+        let tx_iov = h.alloc(16);
+        let tx_cmsg = h.alloc(32);
+        let tx_msg = h.alloc(64);
+        assert_eq!(h.mem.write_bytes(tx_data, b"hi!"), Ok(()));
+        assert_eq!(h.mem.write_struct(tx_iov, &IoVec { iov_base: tx_data, iov_len: 3 }), Ok(()));
+        assert_eq!(
+            h.mem.write_struct(tx_cmsg, &CMsgHdr { cmsg_len: 20, cmsg_level: SOL_SOCKET, cmsg_type: SCM_RIGHTS }),
+            Ok(())
+        );
+        assert_eq!(h.mem.write_i32(tx_cmsg.saturating_add(16), 1), Ok(()));
+        assert_eq!(
+            h.mem.write_struct(
+                tx_msg,
+                &MsgHdr { msg_iov: tx_iov, msg_iovlen: 1, msg_control: tx_cmsg, msg_controllen: 24, ..MsgHdr::default() }
+            ),
+            Ok(())
+        );
+        assert_eq!(h.call(|c| sys_sendmsg(c, fd_a, tx_msg, 0)), SyscallOutcome::ok(3));
 
-        assert_eq!(env.write_bytes(0x2420, &IoVec { iov_base: 0x2400, iov_len: 8 }.encode()), Ok(()));
-        write_msghdr(&mut env, 0x2500, 0x2420, 1, 0x2600, 24);
-        assert_eq!(sys_recvmsg(&mut env, fd_b, 0x2500, MSG_CMSG_CLOEXEC), Ok(Ok(3)));
-        assert_eq!(env.read_bytes(0x2400, 3), Ok(b"hi!".to_vec()));
-        let Ok(received_fd) = env.read_i32(0x2610) else { panic!("missing cmsg fd") };
+        let rx_data = h.alloc(16);
+        let rx_iov = h.alloc(16);
+        let rx_cmsg = h.alloc(32);
+        let rx_msg = h.alloc(64);
+        assert_eq!(h.mem.write_struct(rx_iov, &IoVec { iov_base: rx_data, iov_len: 8 }), Ok(()));
+        assert_eq!(
+            h.mem.write_struct(
+                rx_msg,
+                &MsgHdr { msg_iov: rx_iov, msg_iovlen: 1, msg_control: rx_cmsg, msg_controllen: 24, ..MsgHdr::default() }
+            ),
+            Ok(())
+        );
+        assert_eq!(h.call(|c| sys_recvmsg(c, fd_b, rx_msg, MSG_CMSG_CLOEXEC)), SyscallOutcome::ok(3));
+        assert_eq!(h.mem.read_bytes(rx_data, 3), Ok(b"hi!".to_vec()));
+        let Ok(received_fd) = h.mem.read_i32(rx_cmsg.saturating_add(16)) else { panic!("missing cmsg fd") };
         assert!(received_fd >= 5);
-        assert!(env.kernel.active_proc().is_ok_and(|p| p.fds.get(&received_fd).is_some_and(|e| e.cloexec)));
+        assert!(h.kernel.active_proc().is_ok_and(|p| p.fds.get(&received_fd).is_some_and(|e| e.cloexec)));
 
-        // Exercise `sendmmsg` / `recvmmsg` (2-message `mmsghdr` vector).
-        assert_eq!(env.write_bytes(0x2700, b"one!two!"), Ok(()));
-        assert_eq!(env.write_bytes(0x2720, &IoVec { iov_base: 0x2700, iov_len: 4 }.encode()), Ok(()));
-        assert_eq!(env.write_bytes(0x2730, &IoVec { iov_base: 0x2704, iov_len: 4 }.encode()), Ok(()));
-        write_msghdr(&mut env, 0x2800, 0x2720, 1, 0, 0);
-        write_msghdr(&mut env, 0x2840, 0x2730, 1, 0, 0);
-        assert_eq!(sys_sendmmsg(&mut env, fd_a, 0x2800, 2, 0), Ok(Ok(2)));
+        let batch_data = h.alloc(16);
+        let batch_iov1 = h.alloc(16);
+        let batch_iov2 = h.alloc(16);
+        let batch_mmsg = h.alloc(128);
+        assert_eq!(h.mem.write_bytes(batch_data, b"one!two!"), Ok(()));
+        assert_eq!(h.mem.write_struct(batch_iov1, &IoVec { iov_base: batch_data, iov_len: 4 }), Ok(()));
+        assert_eq!(h.mem.write_struct(batch_iov2, &IoVec { iov_base: batch_data.saturating_add(4), iov_len: 4 }), Ok(()));
+        assert_eq!(
+            h.mem.write_struct(batch_mmsg, &MMsgHdr { msg_hdr: MsgHdr { msg_iov: batch_iov1, msg_iovlen: 1, ..MsgHdr::default() }, msg_len: 0 }),
+            Ok(())
+        );
+        assert_eq!(
+            h.mem.write_struct(batch_mmsg.saturating_add(64), &MMsgHdr { msg_hdr: MsgHdr { msg_iov: batch_iov2, msg_iovlen: 1, ..MsgHdr::default() }, msg_len: 0 }),
+            Ok(())
+        );
+        assert_eq!(h.call(|c| sys_sendmmsg(c, fd_a, batch_mmsg, 2, 0)), SyscallOutcome::ok(2));
 
-        assert_eq!(env.write_bytes(0x2920, &IoVec { iov_base: 0x2900, iov_len: 8 }.encode()), Ok(()));
-        write_msghdr(&mut env, 0x2a00, 0x2920, 1, 0, 0);
-        assert_eq!(sys_recvmmsg(&mut env, fd_b, 0x2a00, 1, 0), Ok(Ok(1)));
-        assert_eq!(env.read_bytes(0x2900, 8), Ok(b"one!two!".to_vec()));
-        assert_eq!(env.read_u32(0x2a38), Ok(8));
+        let rbatch_data = h.alloc(16);
+        let rbatch_iov = h.alloc(16);
+        let rbatch_mmsg = h.alloc(64);
+        assert_eq!(h.mem.write_struct(rbatch_iov, &IoVec { iov_base: rbatch_data, iov_len: 8 }), Ok(()));
+        assert_eq!(
+            h.mem.write_struct(rbatch_mmsg, &MMsgHdr { msg_hdr: MsgHdr { msg_iov: rbatch_iov, msg_iovlen: 1, ..MsgHdr::default() }, msg_len: 0 }),
+            Ok(())
+        );
+        assert_eq!(h.call(|c| sys_recvmmsg(c, fd_b, rbatch_mmsg, 1, 0)), SyscallOutcome::ok(1));
+        assert_eq!(h.mem.read_bytes(rbatch_data, 8), Ok(b"one!two!".to_vec()));
+        assert_eq!(h.mem.read_struct::<MMsgHdr>(rbatch_mmsg).map(|m| m.msg_len), Ok(8));
     }
 
     #[test]
     fn in_store_loopback_tcp_lifecycle_operates_without_host_sockets() {
-        let mut env = TestSyscallEnv::new();
-        let Ok(srv_i64) = sys_socket(&mut env, i32::from(AF_INET), SOCK_STREAM | SOCK_NONBLOCK, 0) else {
+        let mut h = SyscallHarness::new();
+        let SyscallOutcome::Done(srv_i64) = h.call(|c| sys_socket(c, i32::from(AF_INET), SOCK_STREAM | SOCK_NONBLOCK, 0)) else {
             panic!("server socket failed");
         };
         let srv_fd = i32::try_from(srv_i64).unwrap_or(-1);
-        assert_eq!(env.write_i32(0x3000, 1), Ok(()));
-        assert_eq!(sys_setsockopt(&mut env, srv_fd, SOL_SOCKET, SO_REUSEADDR, 0x3000, 4), Ok(0));
-        assert_eq!(sys_setsockopt(&mut env, srv_fd, IPPROTO_TCP, TCP_NODELAY, 0x3000, 4), Ok(0));
-        assert_eq!(env.write_u32(0x3010, 4), Ok(()));
-        assert_eq!(sys_getsockopt(&mut env, srv_fd, SOL_SOCKET, SO_REUSEADDR, 0x3020, 0x3010), Ok(0));
-        assert_eq!(env.read_i32(0x3020), Ok(1));
+        let opt_in = h.alloc(16);
+        let opt_len = h.alloc(16);
+        let opt_out = h.alloc(16);
+        assert_eq!(h.mem.write_i32(opt_in, 1), Ok(()));
+        assert_eq!(h.call(|c| sys_setsockopt(c, srv_fd, SOL_SOCKET, SO_REUSEADDR, opt_in, 4)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_setsockopt(c, srv_fd, IPPROTO_TCP, TCP_NODELAY, opt_in, 4)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.write_u32(opt_len, 4), Ok(()));
+        assert_eq!(h.call(|c| sys_getsockopt(c, srv_fd, SOL_SOCKET, SO_REUSEADDR, opt_out, opt_len)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_i32(opt_out), Ok(1));
 
         let bind_sa = GuestSockAddr::Inet(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18_080)));
         let raw_sa = bind_sa.encode_for_family(AF_INET);
-        assert_eq!(env.write_bytes(0x3100, &raw_sa), Ok(()));
-        assert_eq!(sys_bind(&mut env, srv_fd, 0x3100, 16), Ok(0));
-        assert_eq!(sys_listen(&mut env, srv_fd, 16), Ok(0));
-        assert_eq!(sys_accept(&mut env, srv_fd, 0, 0), Ok(Err(Errno::Eagain)));
+        let sa_ptr = h.alloc(32);
+        assert_eq!(h.mem.write_bytes(sa_ptr, &raw_sa), Ok(()));
+        assert_eq!(h.call(|c| sys_bind(c, srv_fd, sa_ptr, 16)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_listen(c, srv_fd, 16)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_accept(c, srv_fd, 0, 0)), SyscallOutcome::err(Errno::Eagain));
 
-        let Ok(cli_i64) = sys_socket(&mut env, i32::from(AF_INET), SOCK_STREAM, 0) else {
+        let SyscallOutcome::Done(cli_i64) = h.call(|c| sys_socket(c, i32::from(AF_INET), SOCK_STREAM, 0)) else {
             panic!("client socket failed");
         };
         let cli_fd = i32::try_from(cli_i64).unwrap_or(-1);
-        assert_eq!(sys_connect(&mut env, cli_fd, 0x3100, 16), Ok(Ok(0)));
+        assert_eq!(h.call(|c| sys_connect(c, cli_fd, sa_ptr, 16)), SyscallOutcome::ok(0));
 
-        assert_eq!(env.write_u32(0x3200, 16), Ok(()));
-        let Ok(Ok(acc_i64)) = sys_accept4(&mut env, srv_fd, 0x3210, 0x3200, SOCK_CLOEXEC) else {
+        let acc_len = h.alloc(16);
+        let acc_sa = h.alloc(32);
+        assert_eq!(h.mem.write_u32(acc_len, 16), Ok(()));
+        let SyscallOutcome::Done(acc_i64) = h.call(|c| sys_accept4(c, srv_fd, acc_sa, acc_len, SOCK_CLOEXEC)) else {
             panic!("accept4 failed");
         };
         let acc_fd = i32::try_from(acc_i64).unwrap_or(-1);
 
-        assert_eq!(env.write_u32(0x3300, 16), Ok(()));
-        assert_eq!(sys_getsockname(&mut env, acc_fd, 0x3310, 0x3300), Ok(0));
-        assert_eq!(env.write_u32(0x3340, 16), Ok(()));
-        assert_eq!(sys_getpeername(&mut env, cli_fd, 0x3350, 0x3340), Ok(0));
-        assert_eq!(env.read_bytes(0x3350, 16), Ok(raw_sa));
+        let sn_len = h.alloc(16);
+        let sn_sa = h.alloc(32);
+        let pn_len = h.alloc(16);
+        let pn_sa = h.alloc(32);
+        assert_eq!(h.mem.write_u32(sn_len, 16), Ok(()));
+        assert_eq!(h.call(|c| sys_getsockname(c, acc_fd, sn_sa, sn_len)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.write_u32(pn_len, 16), Ok(()));
+        assert_eq!(h.call(|c| sys_getpeername(c, cli_fd, pn_sa, pn_len)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_bytes(pn_sa, 16), Ok(raw_sa));
 
-        assert_eq!(env.write_bytes(0x3400, b"ping-loopback"), Ok(()));
-        assert_eq!(sys_sendto(&mut env, cli_fd, 0x3400, 13, 0, 0, 0), Ok(Ok(13)));
-        assert_eq!(sys_recvfrom(&mut env, acc_fd, 0x3500, 64, 0, 0, 0), Ok(Ok(13)));
-        assert_eq!(env.read_bytes(0x3500, 13), Ok(b"ping-loopback".to_vec()));
+        let tx_ptr = h.alloc(32);
+        let rx_ptr = h.alloc(64);
+        assert_eq!(h.mem.write_bytes(tx_ptr, b"ping-loopback"), Ok(()));
+        assert_eq!(h.call(|c| sys_sendto(c, cli_fd, tx_ptr, 13, 0, 0, 0)), SyscallOutcome::ok(13));
+        assert_eq!(h.call(|c| sys_recvfrom(c, acc_fd, rx_ptr, 64, 0, 0, 0)), SyscallOutcome::ok(13));
+        assert_eq!(h.mem.read_bytes(rx_ptr, 13), Ok(b"ping-loopback".to_vec()));
 
-        assert_eq!(sys_shutdown(&mut env, cli_fd, SHUT_WR), Ok(0));
-        assert_eq!(sys_recvfrom(&mut env, acc_fd, 0x3500, 64, 0, 0, 0), Ok(Ok(0)));
-        assert_eq!(sys_sendto(&mut env, cli_fd, 0x3400, 4, MSG_NOSIGNAL, 0, 0), Ok(Err(Errno::Epipe)));
+        assert_eq!(h.call(|c| sys_shutdown(c, cli_fd, SHUT_WR)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_recvfrom(c, acc_fd, rx_ptr, 64, 0, 0, 0)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_sendto(c, cli_fd, tx_ptr, 4, MSG_NOSIGNAL, 0, 0)), SyscallOutcome::err(Errno::Epipe));
     }
 }

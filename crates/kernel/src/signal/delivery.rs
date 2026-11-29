@@ -12,7 +12,7 @@ use super::{
     KSigAction, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIG_IGN, SIGKILL, SIGSEGV, SIGSTOP,
     SignalTarget, dequeue_unmasked, disabled_alt_stack, sig_bit,
 };
-use crate::mem::GuestMemory;
+use crate::mem::{GuestMem, GuestMemExt};
 use crate::state::KernelState;
 
 const UNBLOCKABLE: u64 = sig_bit(SIGKILL) | sig_bit(SIGSTOP);
@@ -50,7 +50,7 @@ fn report_alt_stack(alt: StackT, on_stack: bool) -> StackT {
 #[allow(dead_code)]
 pub fn publish_pending_mem(
     kernel: &KernelState,
-    mem: &mut dyn GuestMemory,
+    mem: &mut dyn GuestMem,
     tid: i32,
 ) -> bool {
     let Some((pid, kb, fork_pending)) = kernel
@@ -83,7 +83,7 @@ pub fn publish_pending_mem(
 #[allow(dead_code)]
 pub fn syscall_exit_mem(
     kernel: &mut KernelState,
-    mem: &mut dyn GuestMemory,
+    mem: &mut dyn GuestMem,
     ret: i64,
 ) -> i64 {
     let tid = kernel.current_tid;
@@ -94,7 +94,7 @@ pub fn syscall_exit_mem(
 
 /// Returns `true` when `fork` must fail with `ENOSYS` because `sig_depth != 0` (`docs/abi.md` §8.3).
 #[allow(dead_code)]
-pub fn fork_refused_in_handler_mem(kernel: &KernelState, mem: &dyn GuestMemory) -> bool {
+pub fn fork_refused_in_handler_mem(kernel: &KernelState, mem: &dyn GuestMem) -> bool {
     let Some(kb) = kernel
         .threads
         .get(&kernel.current_tid)
@@ -111,7 +111,7 @@ pub fn fork_refused_in_handler_mem(kernel: &KernelState, mem: &dyn GuestMemory) 
 #[allow(dead_code)]
 pub fn sys_sigdeliver_mem(
     kernel: &mut KernelState,
-    mem: &mut dyn GuestMemory,
+    mem: &mut dyn GuestMem,
     sp: u64,
 ) -> Result<i64, SignalFault> {
     let (pid, tid) = (kernel.current_pid, kernel.current_tid);
@@ -168,7 +168,7 @@ pub fn sys_sigdeliver_mem(
             uc_mcontext: MContext { sp, pc: 0, fault_address: 0 },
         },
     };
-    if mem.write_bytes(frame_addr, &frame.encode()).is_err() {
+    if mem.write_struct(frame_addr, &frame).is_err() {
         return Err(kill_with_sigsegv_mem(kernel));
     }
 
@@ -191,7 +191,7 @@ pub fn sys_sigdeliver_mem(
 #[allow(dead_code)]
 pub fn sys_rt_sigreturn_mem(
     kernel: &mut KernelState,
-    mem: &mut dyn GuestMemory,
+    mem: &mut dyn GuestMem,
     frame: u64,
 ) -> Result<i64, SignalFault> {
     if frame < PAGE_SIZE {
@@ -211,7 +211,7 @@ pub fn sys_rt_sigreturn_mem(
 #[allow(dead_code)]
 pub fn sys_sigaltstack_mem(
     kernel: &mut KernelState,
-    mem: &mut dyn GuestMemory,
+    mem: &mut dyn GuestMem,
     sp: u64,
     new_ptr: u64,
     old_ptr: u64,
@@ -221,15 +221,13 @@ pub fn sys_sigaltstack_mem(
     let on_stack = on_alt_stack(&current, sp);
 
     if old_ptr != 0 {
-        mem.write_bytes(old_ptr, &report_alt_stack(current, on_stack).encode())?;
+        mem.write_struct(old_ptr, &report_alt_stack(current, on_stack))?;
     }
     if new_ptr != 0 {
         if on_stack {
             return Err(Errno::Eperm);
         }
-        let mut raw = [0_u8; StackT::BYTES];
-        mem.read_into(new_ptr, &mut raw)?;
-        let new = StackT::decode(&raw)?;
+        let new = mem.read_struct::<StackT>(new_ptr)?;
         if (new.ss_flags & !(SS_DISABLE | SS_ONSTACK)) != 0 {
             return Err(Errno::Einval);
         }

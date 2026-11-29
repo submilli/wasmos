@@ -1,5 +1,5 @@
 //! `wasmos-vm`: `#![forbid(unsafe_code)]` Wasmtime execution layer (`WasmOs`, static & `dylink.0`
-//! loaders, cooperative fiber scheduler, and `CallerSyscallEnv` adapter onto `wasmos-kernel`).
+//! loaders, cooperative fiber scheduler, and `SyscallCtx` seam adapter onto `wasmos-kernel`).
 //!
 //! Upholds `docs/arch.md` §5.1: `wasmos-vm` is the *only* crate in the workspace that depends on
 //! `wasmtime`, keeping `wasmos-kernel` 100% engine-free.

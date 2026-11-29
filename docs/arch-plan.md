@@ -92,8 +92,8 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 |---|---|---|---|---|---|
 | M1-01 | Separate kernel state from engine handles | L | — | M0-16 | `done` |
 | M1-02 | The syscall seam | M | — | M1-01 | `done` |
-| M1-03 | Move every handler behind the seam | XL | Opus 5.5 | M1-02 | `ready` |
-| M1-04 | Split the crates | M | Opus 5.5 | M1-03 | `waiting` |
+| M1-03 | Move every handler behind the seam | XL | — | M1-02 | `done` |
+| M1-04 | Split the crates | M | Opus 5.5 | M1-03 | `ready` |
 | M1-05 | The fault boundary | M | Fable 5.2 | M1-01 | `ready` |
 | M1-06 | The OS object holds the kernel | M | Fable 5.2 | M1-04 | `waiting` |
 | M1-07 | Shared Linker and explicit imports | S | Opus 5.5 | M1-04 | `waiting` |
@@ -123,7 +123,7 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
-| M3-01 | Address spaces as VMAs | L | Opus 5.5 | M1-03 | `waiting` |
+| M3-01 | Address spaces as VMAs | L | Opus 5.5 | M1-03 | `ready` |
 | M3-02 | `hostmem`: kernel-owned address spaces | L | Fable 5.2 | M1-08 | `waiting` |
 | M3-03 | Fault-safe bulk memory operations | M | Fable 5.2 | M3-02 | `waiting` |
 | M3-04 | Enforced protection | M | Fable 5.2 | M3-01, M3-03 | `waiting` |
@@ -176,7 +176,7 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | M6-01 | `hostmem`: shared objects and aliasing | M | Fable 5.2 | M3-02 | `waiting` |
 | M6-02 | Race-tolerant guest memory access | M | Fable 5.2 | M3-02 | `waiting` |
 | M6-03 | Shared anonymous mappings | M | Opus 5.5 | M6-01, M3-06 | `waiting` |
-| M6-04 | Inodes in the VFS | XL | Fable 5.2 | M1-03 | `waiting` |
+| M6-04 | Inodes in the VFS | XL | Fable 5.2 | M1-03 | `ready` |
 | M6-05 | Mappable file content | M | Opus 5.5 | M6-04, M6-01 | `waiting` |
 | M6-06 | POSIX shm and memfd | M | Opus 5.5 | M6-05 | `waiting` |
 | M6-07 | Shared futex keys | S | Opus 5.5 | M6-03, M5-02 | `waiting` |
@@ -572,6 +572,11 @@ Repo: K · Depends: M1-01 · Model: Fable 5.2
 Repo: K · Depends: M1-02 · Model: Opus 5.5
 - **Do:** One pull request per area, each moving code first and porting second: filesystem; descriptors and I/O; poll and epoll; time; futex; signals; process and wait; network; memory; miscellaneous. Replace the numeric dispatch `match` with a table built from the `abi` crate. Replace hand-written struct encoders with the `abi` layouts.
 - **Done when:** no handler takes a Wasmtime type; every area has unit tests.
+- **Outcome:** done on 2026-11-29 (landed in one commit per request).
+  - **Every syscall area ported onto `SyscallCtx` -> `SyscallOutcome` (`Done` / `Block` / `Control`):** ported filesystem (`fs.rs`, `fs_stat.rs`), descriptors/I/O/ioctl (`io.rs`, `io_vec.rs`, `ioctl.rs`), poll/epoll (`poll.rs`), futex/scheduler (`sync.rs` using `GuestMem::atomic_load_u32`/`atomic_cmpxchg_u32` and `FutexWaiting`), signals (`signal.rs`, `signal/delivery.rs`), process/wait/spawn/exec/dlfcn (`process.rs`, `spawn_exec.rs`), networking (`net.rs`, `net_msg.rs`), memory (`mm.rs` with `SyscallControl::GrowMemory` retry on non-inline-growable `SliceGuestMem`), and miscellaneous syscalls. Removed legacy `SyscallEnv`, `TestSyscallEnv`, `SuspendError`, and `CallerSyscallEnv` completely.
+  - **ABI-driven dispatch table (`crates/kernel/src/syscall/dispatch.rs`, `crates/vm/src/linker.rs`):** replaced the numeric `match` dispatch with an O(1) `Box<[SyscallHandler]>` table sized directly from `wasmos_abi::syscalls::SYSCALL_SPECS` plus a synthetic-import table, bound directly per import in `register_syscalls`.
+  - **ABI wire layouts (`crates/abi/src/wire_net.rs`, `linux.rs`, `crates/kernel/src/mem_abi.rs`):** added typed `ITimerVal`, `MsgHdr`, `CMsgHdr`, `MMsgHdr`, `IfConf`, `IfReq`, `UCred`, `SockAddrIn`, and `SockAddrIn6` codecs plus `SCM_RIGHTS` / `MSG_CTRUNC`, replacing all hand-written struct encoders across `ioctl`, `net_msg`, `net/addr`, `sync`, `process`, `signal`, and `time_sys`.
+  - **Tests & guards:** every syscall area has Wasmtime-free unit tests against `SyscallHarness` (`VecGuestMem` + `FakeClock` + `DeterministicEntropy`); `architecture_guards.rs` enforces that every file under `crates/kernel/src/syscall/` is free of `SyscallEnv`, `TestSyscallEnv`, `SuspendError`, `.suspend(`, and `wasmtime`, and stays within the 550 LOC cap. `M1-04`, `M3-01`, and `M6-04` are now `ready`.
 
 ### M1-04 · Split the crates `M`
 Repo: K · Depends: M1-03 · Model: Opus 5.5

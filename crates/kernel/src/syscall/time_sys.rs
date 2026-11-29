@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use wasmos_abi::linux::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, TIMER_ABSTIME};
-use wasmos_abi::wire::{RUsage, Rlimit64, SysInfo, Timespec, Timeval, Tms, UtsName};
+use wasmos_abi::wire::{ITimerVal, RUsage, Rlimit64, SysInfo, Timespec, Timeval, Tms, UtsName};
 use wasmos_abi::{Errno, SYS_RISCV_FLUSH_ICACHE_LOCAL};
 
 use super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
@@ -143,10 +143,7 @@ pub fn sys_getrusage(ctx: &mut SyscallCtx<'_>, usage_ptr: u64) -> SyscallOutcome
 }
 
 pub fn sys_setitimer(ctx: &mut SyscallCtx<'_>, ovalue_ptr: u64) -> SyscallOutcome {
-    if ovalue_ptr == 0 {
-        return SyscallOutcome::ok(0);
-    }
-    ctx.mem.copy_out(ovalue_ptr, &[0_u8; 32]).map(|()| 0).into()
+    ctx.write_opt_struct(ovalue_ptr, &ITimerVal::default()).map(|()| 0).into()
 }
 
 pub fn sys_getcpu(ctx: &mut SyscallCtx<'_>, cpu_ptr: u64, node_ptr: u64) -> SyscallOutcome {

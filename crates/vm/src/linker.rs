@@ -1,24 +1,29 @@
 //! Wasmtime `Linker` registration for `linux.SYS_*` imports and safepoint signal-poll arming.
 //!
-//! Executes ported syscalls directly through the `docs/arch.md` §5.2 [`SyscallCtx`] seam
-//! (`Done` / `Block` / `Control`), dropping all borrows of [`KernelState`] and [`SliceGuestMem`]
-//! before any fiber suspension (Invariant I5).
+//! Executes every syscall exclusively through the `docs/arch.md` §5.2 [`SyscallCtx`] seam
+//! (`Done` / `Block` / `Control`), resolving handlers from the ABI-driven dispatch table and
+//! dropping all borrows of [`KernelState`] and [`SliceGuestMem`] before any fiber suspension
+//! or linear-memory growth (Invariants I4–I6).
 
-use wasmos_abi::Errno;
+#![forbid(unsafe_code)]
+
 use wasmos_abi::syscalls::{LINUX_MODULE, SYSCALL_SPECS, WasmScalar, nr};
+use wasmos_abi::{Errno, PAGE_SIZE};
 use wasmos_kernel::mem::SliceGuestMem;
 use wasmos_kernel::signal::SIGKILL;
 use wasmos_kernel::signal::delivery::publish_pending_mem;
-use wasmos_kernel::syscall::SuspendError;
-use wasmos_kernel::syscall::dispatch::dispatch_syscall;
+use wasmos_kernel::syscall::dispatch::{
+    SyscallHandler, lookup_import_handler, lookup_nr_handler,
+};
 use wasmos_kernel::syscall::seam::{
-    SyscallControl, SyscallCtx, SyscallOutcome, begin_syscall, finish_control_return,
-    resolve_ported_call, run_syscall_step,
+    SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome, begin_syscall,
+    finish_control_return, run_handler_step,
 };
 use wasmtime::{Caller, Engine, FuncType, Linker, Memory, Store, Val, ValType};
 
+use crate::dylink::dlfcn::{vm_dladdr, vm_dlclose, vm_dlsym};
 use crate::error::KernelError;
-use crate::memory::{CallerSyscallEnv, with_store_kernel_and_mem};
+use crate::memory::{kernel_memory_grow_on_fiber, with_store_kernel_and_mem};
 use crate::state::StoreState;
 
 fn val_to_raw_u64(v: &Val) -> u64 {
@@ -38,6 +43,21 @@ fn finish_caller_return(caller: &mut Caller<'_, StoreState>, mem: Memory, ret: i
     finish_control_return(&mut state.kernel, &mut guest_mem, ret)
 }
 
+fn validate_exec_bytes(
+    caller: &mut Caller<'_, StoreState>,
+    exe_path: &str,
+    wasm_bytes: &[u8],
+) -> Result<(), Errno> {
+    if caller.data().kernel.bin_bytes.contains_key(exe_path) {
+        return Ok(());
+    }
+    caller
+        .data_mut()
+        .vm
+        .compile_cached(wasm_bytes)
+        .map(|_| ())
+}
+
 fn apply_syscall_control(
     caller: &mut Caller<'_, StoreState>,
     mem: Memory,
@@ -51,6 +71,10 @@ fn apply_syscall_control(
             Ok(finish_caller_return(caller, mem, 0))
         }
         SyscallControl::Spawn(req) => {
+            if let Err(e) = validate_exec_bytes(caller, &req.image.exe_path, &req.image.wasm_bytes) {
+                caller.data_mut().kernel.release_fd_table(req.fds);
+                return Ok(finish_caller_return(caller, mem, e.to_syscall_ret()));
+            }
             match caller.data_mut().kernel.active_thread_mut() {
                 Ok(t) => t.spawn_requested = Some(*req),
                 Err(e) => {
@@ -99,6 +123,27 @@ fn apply_syscall_control(
             let cur_mem = caller.data().active_memory().unwrap_or(mem);
             Ok(finish_caller_return(caller, cur_mem, res))
         }
+        SyscallControl::DlSym {
+            handle,
+            name,
+            out_addr,
+            err_buf,
+            err_cap,
+        } => {
+            let res = vm_dlsym(caller, handle, &name, out_addr, err_buf, err_cap);
+            let cur_mem = caller.data().active_memory().unwrap_or(mem);
+            Ok(finish_caller_return(caller, cur_mem, res))
+        }
+        SyscallControl::DlClose { handle } => {
+            let res = vm_dlclose(caller, handle);
+            Ok(finish_caller_return(caller, mem, res))
+        }
+        SyscallControl::DlAddr { addr, info_ptr } => {
+            let res = vm_dladdr(caller, addr, info_ptr);
+            let cur_mem = caller.data().active_memory().unwrap_or(mem);
+            Ok(finish_caller_return(caller, cur_mem, res))
+        }
+        SyscallControl::GrowMemory { .. } => Ok(Errno::Enomem.to_syscall_ret()),
         SyscallControl::Yield => {
             caller
                 .suspend_fiber()
@@ -107,6 +152,9 @@ fn apply_syscall_control(
             Ok(finish_caller_return(caller, cur_mem, 0))
         }
         SyscallControl::Exec(req) => {
+            if let Err(e) = validate_exec_bytes(caller, &req.exe_path, &req.wasm_bytes) {
+                return Ok(finish_caller_return(caller, mem, e.to_syscall_ret()));
+            }
             if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
                 p.exec_requested = Some(req);
             }
@@ -138,13 +186,14 @@ fn apply_syscall_control(
     }
 }
 
-/// Executes a ported syscall via `docs/arch.md` §5.2 (`Done` / `Block` / `Control`).
-fn run_ported_syscall(
+/// Executes any syscall via `docs/arch.md` §5.2 (`Done` / `Block` / `Control`).
+fn run_syscall(
     caller: &mut Caller<'_, StoreState>,
-    sys_nr: u32,
+    needs_sp: bool,
+    handler: SyscallHandler,
     call_args: &[u64],
 ) -> wasmtime::Result<i64> {
-    let sp = if sys_nr == nr::SIGALTSTACK {
+    let sp = if needs_sp {
         let tid = caller.data().kernel.current_tid;
         let sp_opt = caller.data().vm.thread(tid).ok().map(|tv| tv.stack_pointer);
         sp_opt
@@ -167,7 +216,7 @@ fn run_ported_syscall(
             let (slice, state) = mem.data_and_store_mut(&mut *caller);
             let mut guest_mem = SliceGuestMem(slice);
             let mut ctx = SyscallCtx::from_active(&mut state.kernel, sp, &mut guest_mem);
-            run_syscall_step(&mut ctx, sys_nr, call_args)
+            run_handler_step(&mut ctx, |c| handler(c, call_args))
         };
 
         match outcome {
@@ -176,6 +225,20 @@ fn run_ported_syscall(
                 caller
                     .suspend_fiber()
                     .map_err(|_| wasmtime::Error::msg("fiber_suspended_err"))?;
+            }
+            SyscallOutcome::Control(SyscallControl::GrowMemory { delta_pages }) => {
+                let old_pages = mem.size(&*caller);
+                let next_state = match kernel_memory_grow_on_fiber(caller, mem, delta_pages) {
+                    Ok(_) => SyscallBlockState::MemoryGrown {
+                        base_addr: old_pages.saturating_mul(PAGE_SIZE),
+                        pages: delta_pages,
+                    },
+                    Err(_) => SyscallBlockState::MemoryGrowFailed,
+                };
+                let tid = caller.data().kernel.current_tid;
+                if let Some(t) = caller.data_mut().kernel.threads.get_mut(&tid) {
+                    t.block_state = next_state;
+                }
             }
             SyscallOutcome::Control(ctrl) => {
                 return apply_syscall_control(caller, mem, ctrl);
@@ -197,27 +260,30 @@ pub(crate) fn register_syscalls(linker: &mut Linker<StoreState>) -> Result<(), K
             })
             .collect();
         let func_ty = FuncType::new(&engine, params, [ValType::I64]);
-        let nr_opt = spec.nr;
-        let import_name = spec.import_name;
+        let is_fallback = spec.import_name == "SYS__syscall";
+        let bound_handler = if is_fallback {
+            None
+        } else {
+            Some(lookup_import_handler(spec.import_name, spec.nr))
+        };
+        let static_needs_sp = spec.nr == Some(nr::SIGALTSTACK);
 
         linker.func_new(
             LINUX_MODULE,
-            import_name,
+            spec.import_name,
             func_ty,
             move |mut caller, args, results| {
                 let mut raw = [0_u64; 8];
                 for (slot, val) in raw.iter_mut().zip(args.iter()) {
                     *slot = val_to_raw_u64(val);
                 }
-                let ret = if let Some((sys_nr, call_args)) =
-                    resolve_ported_call(import_name, nr_opt, &raw)
-                {
-                    run_ported_syscall(&mut caller, sys_nr, call_args)?
+                let ret = if let Some(handler) = bound_handler {
+                    run_syscall(&mut caller, static_needs_sp, handler, &raw)?
                 } else {
-                    let mut env = CallerSyscallEnv::new(&mut caller);
-                    dispatch_syscall(&mut env, import_name, nr_opt, &raw).map_err(
-                        |SuspendError::Terminated(reason)| wasmtime::Error::msg(reason),
-                    )?
+                    let dyn_nr = u32::try_from(raw[0]).unwrap_or(u32::MAX);
+                    let sub_args = raw.get(1..).unwrap_or(&[]);
+                    let handler = lookup_nr_handler(dyn_nr);
+                    run_syscall(&mut caller, dyn_nr == nr::SIGALTSTACK, handler, sub_args)?
                 };
                 if let Some(slot) = results.first_mut() {
                     *slot = Val::I64(ret);

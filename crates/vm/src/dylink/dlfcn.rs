@@ -3,14 +3,13 @@
 use wasmos_abi::wire::DlInfo;
 use wasmos_abi::Errno;
 use wasmos_kernel::dylink::{RTLD_DEFAULT_HANDLE, RTLD_NEXT_HANDLE};
-use wasmos_kernel::mem::GuestMemory;
 use wasmos_kernel::mm::{insert_free_vma, take_free_vma};
 use wasmtime::{Caller, Func, Memory, Ref, Store, Table};
 
 pub(crate) use super::dlopen::handle_dlopen_request;
 use super::reloc::{store_write_bytes, zero_dirty_range};
 use crate::memory::{
-    align_up_pow2, bytes_to_pages, kernel_memory_grow_on_fiber, CallerSyscallEnv, WASM_PAGE_SIZE,
+    WASM_PAGE_SIZE, align_up_pow2, bytes_to_pages, kernel_memory_grow_on_fiber, write_caller_bytes,
 };
 use crate::state::StoreState;
 
@@ -47,7 +46,7 @@ pub(super) fn write_dl_err(
 
 fn write_caller_dl_err(caller: &mut Caller<'_, StoreState>, err_buf: u64, err_cap: u64, msg: &str) {
     if let Some(buf) = format_dl_err_bytes(err_buf, err_cap, msg) {
-        let _ = CallerSyscallEnv::new(caller).write_bytes(err_buf, &buf);
+        let _ = write_caller_bytes(caller, err_buf, &buf);
     }
 }
 
@@ -158,7 +157,7 @@ fn lookup_dlsym_symbol(s: &StoreState, handle: i64, sym_name: &str) -> Result<Sy
 pub(crate) fn vm_dlsym(
     caller: &mut Caller<'_, StoreState>,
     handle: i64,
-    name_ptr: u64,
+    sym_name: &str,
     out_addr: u64,
     err_buf: u64,
     err_cap: u64,
@@ -166,11 +165,8 @@ pub(crate) fn vm_dlsym(
     if caller.data().active_memory().is_err() {
         return Errno::Esrch.to_syscall_ret();
     }
-    let Ok(sym_name) = CallerSyscallEnv::new(caller).read_cstr(name_ptr) else {
-        return Errno::Efault.to_syscall_ret();
-    };
 
-    let sym_match = match lookup_dlsym_symbol(caller.data(), handle, &sym_name) {
+    let sym_match = match lookup_dlsym_symbol(caller.data(), handle, sym_name) {
         Ok(m) => m,
         Err(DlsymErr::Esrch) => return Errno::Esrch.to_syscall_ret(),
         Err(DlsymErr::Msg(msg)) => {
@@ -204,18 +200,15 @@ pub(crate) fn vm_dlsym(
                 .and_then(|vp| vp.dyn_state.as_mut())
             {
                 if let Some(dso) = ds.modules.get_mut(dso_idx) {
-                    dso.func_slots.insert(sym_name.clone(), slot);
+                    dso.func_slots.insert(sym_name.to_string(), slot);
                 }
-                ds.extra_table_slots.push((slot, dso_idx, sym_name));
+                ds.extra_table_slots.push((slot, dso_idx, sym_name.to_string()));
             }
             slot
         }
     };
 
-    if CallerSyscallEnv::new(caller)
-        .write_u64(out_addr, resolved_addr)
-        .is_err()
-    {
+    if write_caller_bytes(caller, out_addr, &resolved_addr.to_le_bytes()).is_err() {
         return Errno::Efault.to_syscall_ret();
     }
     0
@@ -276,7 +269,7 @@ fn intern_dladdr_string(
         let old = kernel_memory_grow_on_fiber(caller, mem, pages).map_err(|_| Errno::Enomem)?;
         old.saturating_mul(WASM_PAGE_SIZE)
     };
-    CallerSyscallEnv::new(caller).write_bytes(addr, &bytes)?;
+    write_caller_bytes(caller, addr, &bytes)?;
     let rem = alloc_bytes.saturating_sub(align_up_pow2(len_u64, 64));
     if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
         if rem >= 4096 {
@@ -361,10 +354,7 @@ pub(crate) fn vm_dladdr(caller: &mut Caller<'_, StoreState>, addr: u64, info_ptr
         dli_sname: sname_ptr,
         dli_saddr: saddr,
     };
-    if CallerSyscallEnv::new(caller)
-        .write_bytes(info_ptr, &info.encode())
-        .is_err()
-    {
+    if write_caller_bytes(caller, info_ptr, &info.encode()).is_err() {
         return 0;
     }
     1

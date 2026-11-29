@@ -112,24 +112,26 @@ fn ci_workflow_runs_workspace_and_wpkg_all_targets_tests() {
 }
 
 #[test]
-fn ported_syscall_modules_use_syscall_ctx_without_suspending() {
+fn every_syscall_module_uses_syscall_ctx_without_suspending_or_engine_types() {
     let root = workspace_root();
-    for rel in [
-        "crates/kernel/src/syscall/seam.rs",
-        "crates/kernel/src/syscall/harness.rs",
-        "crates/kernel/src/syscall/time_sys.rs",
-    ] {
-        let raw = fs::read_to_string(root.join(rel))
+    let mut syscall_files = Vec::new();
+    collect_rs_files(&root.join("crates/kernel/src/syscall"), &mut syscall_files);
+    syscall_files.sort();
+    assert!(!syscall_files.is_empty(), "expected syscall modules under crates/kernel/src/syscall");
+
+    for file in syscall_files {
+        let rel = file.strip_prefix(&root).unwrap_or(&file).display().to_string();
+        let raw = fs::read_to_string(&file)
             .unwrap_or_else(|e| panic!("read {rel}: {e}"));
         for (idx, line) in raw.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with("//") {
                 continue;
             }
-            for forbidden in ["SyscallEnv", "SuspendError", ".suspend("] {
+            for forbidden in ["SyscallEnv", "TestSyscallEnv", "SuspendError", ".suspend(", "wasmtime"] {
                 assert!(
                     !trimmed.contains(forbidden),
-                    "{rel}:{} uses legacy `{forbidden}` instead of `SyscallCtx` / `SyscallOutcome`",
+                    "{rel}:{} uses forbidden `{forbidden}` instead of `SyscallCtx` / `SyscallOutcome`",
                     idx.saturating_add(1)
                 );
             }

@@ -2,6 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "wire_net.rs"]
+mod net;
+pub use self::net::{CMsgHdr, ITimerVal, IfConf, IfReq, MMsgHdr, MsgHdr, SockAddrIn, SockAddrIn6, UCred};
+
 use std::time::Duration;
 
 use crate::linux::{

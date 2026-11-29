@@ -1,464 +1,354 @@
-//! Canonical `wasmos_abi::syscalls::nr`-keyed syscall dispatcher (`dispatch_syscall`).
+//! ABI-driven syscall dispatch table built from `wasmos_abi::syscalls::SYSCALL_SPECS`.
 //!
-//! Routes both synthetic ABI v2 named imports (`SYS_fork`, `SYS_spawn`, `SYS_sigdeliver`,
-//! `SYS_dl*`, `SYS__syscall`) and `asm-generic` syscall numbers (`nr::*`) to domain handlers
-//! with zero engine dependencies and zero raw magic syscall numbers.
+//! Replaces numeric `match` dispatch with an O(1) handler table indexed by `asm-generic`
+//! syscall number (`nr::*`) plus a synthetic-import table for ABI v2 named imports
+//! (`SYS_fork`, `SYS_spawn`, `SYS_thread_clone`, `SYS_sigdeliver`, `SYS_dl*`, `SYS__syscall`).
 
-#[path = "dispatch_ext.rs"]
-mod ext;
+#![forbid(unsafe_code)]
+
+use std::sync::LazyLock;
 
 use wasmos_abi::Errno;
-use wasmos_abi::syscalls::nr;
+use wasmos_abi::syscalls::{SYSCALL_SPECS, nr};
 
+use super::seam::{SyscallCtx, SyscallOutcome};
 use super::{
-    SuspendError, SyscallEnv, arg_i32, arg_i64, arg_u64, check_and_deliver_signals, fs, io, poll,
-    process, seam, signal,
+    arg_i32, arg_i64, arg_u64, fs, io, mm, net, poll, process, signal, sync, time_sys,
 };
-use crate::signal::SIGKILL;
 use crate::state::ForkRequest;
 
-fn apply_env_control(
-    env: &mut dyn SyscallEnv,
-    ctrl: seam::SyscallControl,
-) -> Result<i64, SuspendError> {
-    use seam::SyscallControl;
-    match ctrl {
-        SyscallControl::Fork(req) => {
-            if let Ok(t) = env.kernel_mut().active_thread_mut() {
-                t.fork_requested = Some(req);
-            }
-            Ok(signal::syscall_exit(env, 0))
-        }
-        SyscallControl::Spawn(req) => {
-            match env.kernel_mut().active_thread_mut() {
-                Ok(t) => t.spawn_requested = Some(*req),
-                Err(e) => {
-                    env.kernel_mut().release_fd_table(req.fds);
-                    return Ok(signal::syscall_exit(env, e.to_syscall_ret()));
-                }
-            }
-            env.suspend()?;
-            let res = env
-                .kernel_mut()
-                .active_thread_mut()
-                .ok()
-                .and_then(|t| t.spawn_result.take())
-                .unwrap_or_else(|| Errno::Eagain.to_syscall_ret());
-            Ok(signal::syscall_exit(env, res))
-        }
-        SyscallControl::CloneThread(req) => {
-            let child_tid = i64::from(req.child_tid);
-            if let Ok(t) = env.kernel_mut().active_thread_mut() {
-                t.clone_thread_requested = Some(req);
-            }
-            env.suspend()?;
-            Ok(signal::syscall_exit(env, child_tid))
-        }
-        SyscallControl::Dlopen(req) => {
-            if let Ok(t) = env.kernel_mut().active_thread_mut() {
-                t.dlopen_requested = Some(req);
-            }
-            env.suspend()?;
-            let res = env
-                .kernel_mut()
-                .active_thread_mut()
-                .ok()
-                .and_then(|t| t.dlopen_result.take())
-                .unwrap_or(-1);
-            Ok(signal::syscall_exit(env, res))
-        }
-        SyscallControl::Yield => {
-            env.suspend()?;
-            Ok(signal::syscall_exit(env, 0))
-        }
-        SyscallControl::Exec(req) => {
-            if let Ok(p) = env.kernel_mut().active_proc_mut() {
-                p.exec_requested = Some(req);
-            }
-            Err(SuspendError::Terminated("process_exec"))
-        }
-        SyscallControl::ExitThread { code } => {
-            if let Ok(t) = env.kernel_mut().active_thread_mut() {
-                t.thread_exit_code = Some(code);
-            }
-            Err(SuspendError::Terminated("thread_exit"))
-        }
-        SyscallControl::ExitGroup { code } => {
-            if let Ok(p) = env.kernel_mut().active_proc_mut() {
-                p.group_exit_status = Some((code & 0xff) << 8);
-            }
-            Err(SuspendError::Terminated("process_exit_group"))
-        }
-        SyscallControl::TerminateSignal { sig } => {
-            if let Ok(p) = env.kernel_mut().active_proc_mut() {
-                p.group_exit_status = Some(i32::from(sig));
-            }
-            let reason = if sig == SIGKILL { "process_killed" } else { "process_signal_terminated" };
-            Err(SuspendError::Terminated(reason))
-        }
-    }
+/// Uniform synchronous syscall handler signature behind the `docs/arch.md` §5.2 seam.
+pub type SyscallHandler = fn(&mut SyscallCtx<'_>, &[u64]) -> SyscallOutcome;
+
+fn sys_enosys(_ctx: &mut SyscallCtx<'_>, _args: &[u64]) -> SyscallOutcome {
+    SyscallOutcome::err(Errno::Enosys)
 }
 
-fn run_ported_on_env(
-    env: &mut dyn SyscallEnv,
-    sys_nr: u32,
-    args: &[u64],
-) -> Result<i64, SuspendError> {
-    let sp = if sys_nr == nr::SIGALTSTACK { env.current_stack_pointer().unwrap_or(0) } else { 0 };
-    let tid = env.kernel().current_tid;
-    seam::begin_syscall(env.kernel_mut(), tid);
-    loop {
-        let mut out = seam::SyscallOutcome::err(Errno::Enosys);
-        env.with_kernel_and_mem(&mut |kernel, mem| {
-            let mut ctx = seam::SyscallCtx::from_active(kernel, sp, mem);
-            out = seam::run_syscall_step(&mut ctx, sys_nr, args);
-        });
-        match out {
-            seam::SyscallOutcome::Done(v) => return Ok(v),
-            seam::SyscallOutcome::Block => env.suspend()?,
-            seam::SyscallOutcome::Control(ctrl) => return apply_env_control(env, ctrl),
-        }
-    }
+fn sys_ok_zero(_ctx: &mut SyscallCtx<'_>, _args: &[u64]) -> SyscallOutcome {
+    SyscallOutcome::ok(0)
 }
 
-/// Top-level entry point invoked by `wasmos-vm` (for legacy handlers) and `TestSyscallEnv`.
-pub fn dispatch_syscall(
-    env: &mut dyn SyscallEnv,
+const SYNTHETIC_HANDLERS: &[(&str, SyscallHandler)] = &[
+    ("SYS_fork", |c, _| process::sys_fork(c, ForkRequest::default())),
+    ("SYS_spawn", |c, a| process::sys_spawn(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
+    ("SYS_thread_clone", |c, a| process::sys_thread_clone(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3), arg_u64(a, 4))),
+    ("SYS_sigdeliver", |c, a| signal::sys_sigdeliver(c, arg_u64(a, 0))),
+    ("SYS_dlopen", |c, a| process::sys_dlopen(c, arg_u64(a, 0), arg_i32(a, 1), arg_u64(a, 2), arg_u64(a, 3), arg_u64(a, 4), arg_u64(a, 5))),
+    ("SYS_dlsym", |c, a| process::sys_dlsym(c, arg_i64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3), arg_u64(a, 4))),
+    ("SYS_dlclose", |c, a| process::sys_dlclose(c, arg_i64(a, 0))),
+    ("SYS_dladdr", |c, a| process::sys_dladdr(c, arg_u64(a, 0), arg_u64(a, 1))),
+];
+
+const FS_IO_POLL_ENTRIES: &[(u32, SyscallHandler)] = &[
+    (nr::SETXATTR, |c, _| fs::sys_xattr(c)),
+    (nr::LSETXATTR, |c, _| fs::sys_xattr(c)),
+    (nr::FSETXATTR, |c, _| fs::sys_xattr(c)),
+    (nr::GETXATTR, |c, _| fs::sys_xattr(c)),
+    (nr::LGETXATTR, |c, _| fs::sys_xattr(c)),
+    (nr::FGETXATTR, |c, _| fs::sys_xattr(c)),
+    (nr::LISTXATTR, |c, _| fs::sys_xattr(c)),
+    (nr::LLISTXATTR, |c, _| fs::sys_xattr(c)),
+    (nr::FLISTXATTR, |c, _| fs::sys_xattr(c)),
+    (nr::REMOVEXATTR, |c, _| fs::sys_xattr(c)),
+    (nr::LREMOVEXATTR, |c, _| fs::sys_xattr(c)),
+    (nr::FREMOVEXATTR, |c, _| fs::sys_xattr(c)),
+    (nr::GETCWD, |c, a| fs::sys_getcwd(c, arg_u64(a, 0), arg_u64(a, 1))),
+    (nr::EVENTFD2, |c, a| poll::sys_eventfd2(c, arg_i32(a, 0), arg_i32(a, 1))),
+    (nr::EPOLL_CREATE1, |c, a| poll::sys_epoll_create1(c, arg_i32(a, 0))),
+    (nr::EPOLL_CTL, |c, a| poll::sys_epoll_ctl(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2), arg_u64(a, 3))),
+    (nr::EPOLL_PWAIT, |c, a| poll::sys_epoll_pwait(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), Some(arg_i32(a, 3)), None)),
+    (nr::EPOLL_PWAIT2, |c, a| poll::sys_epoll_pwait(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), None, Some(arg_u64(a, 3)))),
+    (nr::DUP, |c, a| io::sys_dup(c, arg_i32(a, 0), 0, false)),
+    (nr::DUP3, |c, a| io::sys_dup3(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2))),
+    (nr::FCNTL, |c, a| io::sys_fcntl(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2))),
+    (nr::IOCTL, |c, a| io::sys_ioctl(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::FLOCK, |c, a| fs::sys_flock(c, arg_i32(a, 0), arg_i32(a, 1))),
+    (nr::MKDIRAT, |c, a| fs::sys_mkdirat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::UNLINKAT, |c, a| fs::sys_unlinkat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::SYMLINKAT, |c, a| fs::sys_symlinkat(c, arg_u64(a, 0), arg_i32(a, 1), arg_u64(a, 2))),
+    (nr::RENAMEAT, |c, a| fs::sys_renameat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 3))),
+    (nr::RENAMEAT2, |c, a| fs::sys_renameat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 3))),
+    (nr::STATFS, |c, a| fs::sys_statfs(c, arg_u64(a, 1))),
+    (nr::FSTATFS, |c, a| fs::sys_statfs(c, arg_u64(a, 1))),
+    (nr::TRUNCATE, |c, a| fs::sys_truncate(c, arg_u64(a, 0), arg_u64(a, 1))),
+    (nr::FTRUNCATE, |c, a| fs::sys_ftruncate(c, arg_i32(a, 0), arg_u64(a, 1))),
+    (nr::FACCESSAT, |c, a| fs::sys_faccessat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i32(a, 3))),
+    (nr::FACCESSAT2, |c, a| fs::sys_faccessat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i32(a, 3))),
+    (nr::CHDIR, |c, a| fs::sys_chdir(c, arg_u64(a, 0))),
+    (nr::FCHDIR, |c, a| fs::sys_fchdir(c, arg_i32(a, 0))),
+    (nr::FCHMOD, |c, a| fs::sys_fchmod(c, arg_i32(a, 0), arg_i32(a, 1))),
+    (nr::FCHMODAT, |c, a| fs::sys_fchmodat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::FCHMODAT2, |c, a| fs::sys_fchmodat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::FCHOWNAT, |c, a| fs::sys_fchownat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i32(a, 3), arg_i32(a, 4))),
+    (nr::FCHOWN, |c, a| fs::sys_fchown(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2))),
+    (nr::OPENAT, |c, a| fs::sys_openat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i32(a, 3))),
+    (nr::CLOSE, |c, a| io::sys_close(c, arg_i32(a, 0))),
+    (nr::PIPE2, |c, a| io::sys_pipe2(c, arg_u64(a, 0), arg_i32(a, 1))),
+    (nr::GETDENTS64, |c, a| fs::sys_getdents64(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::LSEEK, |c, a| io::sys_lseek(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::READ, |c, a| io::sys_read(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::WRITE, |c, a| io::sys_write(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::READV, |c, a| io::sys_readv(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::WRITEV, |c, a| io::sys_writev(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::PREAD64, |c, a| io::sys_pread64(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
+    (nr::PWRITE64, |c, a| io::sys_pwrite64(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
+    (nr::PSELECT6, |c, a| poll::sys_pselect6(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3), arg_u64(a, 4))),
+    (nr::PPOLL, |c, a| poll::sys_ppoll(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::READLINKAT, |c, a| fs::sys_readlinkat(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
+    (nr::NEWFSTATAT, |c, a| fs::sys_newfstatat(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_i32(a, 3))),
+    (nr::FSTAT, |c, a| fs::sys_fstat(c, arg_i32(a, 0), arg_u64(a, 1))),
+    (nr::SYNC, |c, _| fs::sys_sync(c)),
+    (nr::FSYNC, |c, a| fs::sys_fsync(c, arg_i32(a, 0))),
+    (nr::FDATASYNC, |c, a| fs::sys_fsync(c, arg_i32(a, 0))),
+    (nr::UTIMENSAT, |c, a| fs::sys_utimensat(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_i32(a, 3))),
+    (nr::STATX, |c, a| fs::sys_statx(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 4))),
+    (nr::CLOSE_RANGE, |c, a| io::sys_close_range(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2))),
+];
+
+const TASK_SYNC_SIG_TIME_ENTRIES: &[(u32, SyscallHandler)] = &[
+    (nr::EXIT, |c, a| process::sys_exit(c, arg_i32(a, 0))),
+    (nr::EXIT_GROUP, |c, a| process::sys_exit_group(c, arg_i32(a, 0))),
+    (nr::SET_TID_ADDRESS, |c, a| process::sys_set_tid_address(c, arg_u64(a, 0))),
+    (nr::FUTEX, |c, a| sync::sys_futex(c, arg_u64(a, 0), arg_i32(a, 1), arg_i32(a, 2), arg_u64(a, 3), arg_u64(a, 4), arg_i32(a, 5))),
+    (nr::SET_ROBUST_LIST, |c, a| sync::sys_set_robust_list(c, arg_u64(a, 0), arg_u64(a, 1))),
+    (nr::GET_ROBUST_LIST, |c, a| sync::sys_get_robust_list(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::NANOSLEEP, |c, a| time_sys::sys_nanosleep(c, arg_u64(a, 0))),
+    (nr::SETITIMER, |c, a| time_sys::sys_setitimer(c, arg_u64(a, 2))),
+    (nr::CLOCK_GETTIME, |c, a| time_sys::sys_clock_gettime(c, arg_i32(a, 0), arg_u64(a, 1))),
+    (nr::CLOCK_GETRES, |c, a| time_sys::sys_clock_getres(c, arg_u64(a, 1))),
+    (nr::CLOCK_NANOSLEEP, |c, a| time_sys::sys_clock_nanosleep(c, arg_i32(a, 0), arg_i32(a, 1), arg_u64(a, 2))),
+    (nr::SCHED_SETPARAM, |c, _| sync::sys_sched_noop(c)),
+    (nr::SCHED_SETSCHEDULER, |c, _| sync::sys_sched_noop(c)),
+    (nr::SCHED_GETSCHEDULER, |c, _| sync::sys_sched_noop(c)),
+    (nr::SCHED_GETPARAM, |c, a| sync::sys_sched_getparam(c, arg_i32(a, 0), arg_u64(a, 1))),
+    (nr::SCHED_SETAFFINITY, |c, _| sync::sys_sched_noop(c)),
+    (nr::SCHED_GETAFFINITY, |c, a| sync::sys_sched_getaffinity(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::SCHED_YIELD, |c, _| sync::sys_sched_yield(c)),
+    (nr::SCHED_GET_PRIORITY_MAX, |c, _| sync::sys_sched_noop(c)),
+    (nr::SCHED_GET_PRIORITY_MIN, |c, _| sync::sys_sched_noop(c)),
+    (nr::SCHED_RR_GET_INTERVAL, |c, a| sync::sys_sched_rr_get_interval(c, arg_u64(a, 1))),
+    (nr::KILL, |c, a| signal::sys_kill(c, arg_i32(a, 0), arg_i32(a, 1))),
+    (nr::TKILL, |c, a| signal::sys_tkill(c, arg_i32(a, 0), arg_i32(a, 1))),
+    (nr::TGKILL, |c, a| signal::sys_tgkill(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2))),
+    (nr::SIGALTSTACK, |c, a| signal::sys_sigaltstack(c, arg_u64(a, 0), arg_u64(a, 1))),
+    (nr::RT_SIGSUSPEND, |c, a| signal::sys_rt_sigsuspend(c, arg_u64(a, 0), arg_u64(a, 1))),
+    (nr::RT_SIGACTION, |c, a| signal::sys_rt_sigaction(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
+    (nr::RT_SIGPROCMASK, |c, a| signal::sys_rt_sigprocmask(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
+    (nr::RT_SIGPENDING, |c, a| signal::sys_rt_sigpending(c, arg_u64(a, 0), arg_u64(a, 1))),
+    (nr::RT_SIGRETURN, |c, a| signal::sys_rt_sigreturn(c, arg_u64(a, 0))),
+    (nr::SETREGID, sys_ok_zero),
+    (nr::SETGID, sys_ok_zero),
+    (nr::SETREUID, sys_ok_zero),
+    (nr::SETUID, sys_ok_zero),
+    (nr::SETRESUID, sys_ok_zero),
+    (nr::GETRESUID, |c, a| process::sys_getresugid(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::SETRESGID, sys_ok_zero),
+    (nr::GETRESGID, |c, a| process::sys_getresugid(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::SETFSUID, sys_ok_zero),
+    (nr::SETFSGID, sys_ok_zero),
+    (nr::TIMES, |c, a| time_sys::sys_times(c, arg_u64(a, 0))),
+    (nr::SETPGID, |c, a| process::sys_setpgid(c, arg_i32(a, 0), arg_i32(a, 1))),
+    (nr::GETPGID, |c, a| process::sys_getpgid(c, arg_i32(a, 0))),
+    (nr::GETSID, |c, a| process::sys_getsid(c, arg_i32(a, 0))),
+    (nr::SETSID, |c, _| process::sys_setsid(c)),
+    (nr::GETGROUPS, sys_ok_zero),
+    (nr::SETGROUPS, sys_ok_zero),
+    (nr::UNAME, |c, a| time_sys::sys_uname(c, arg_u64(a, 0))),
+    (nr::GETRLIMIT, |c, a| time_sys::sys_prlimit64(c, arg_i32(a, 0), arg_u64(a, 1))),
+    (nr::SETRLIMIT, sys_ok_zero),
+    (nr::GETRUSAGE, |c, a| time_sys::sys_getrusage(c, arg_u64(a, 1))),
+    (nr::UMASK, |c, a| process::sys_umask(c, arg_i32(a, 0))),
+    (nr::PRCTL, sys_ok_zero),
+    (nr::GETCPU, |c, a| time_sys::sys_getcpu(c, arg_u64(a, 0), arg_u64(a, 1))),
+    (nr::GETTIMEOFDAY, |c, a| time_sys::sys_gettimeofday(c, arg_u64(a, 0))),
+    (nr::GETPID, |c, _| process::sys_getpid(c)),
+    (nr::GETPPID, |c, _| process::sys_getppid(c)),
+    (nr::GETUID, |c, _| process::sys_getugid(c)),
+    (nr::GETEUID, |c, _| process::sys_getugid(c)),
+    (nr::GETGID, |c, _| process::sys_getugid(c)),
+    (nr::GETEGID, |c, _| process::sys_getugid(c)),
+    (nr::GETTID, |c, _| process::sys_gettid(c)),
+    (nr::SYSINFO, |c, a| time_sys::sys_sysinfo(c, arg_u64(a, 0))),
+    (nr::CLONE, |c, a| process::sys_clone(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3), arg_u64(a, 4))),
+    (nr::EXECVE, |c, a| process::sys_execve(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::RISCV_HWPROBE, |c, a| time_sys::sys_riscv_hwprobe(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3), arg_i32(a, 4))),
+    (nr::RISCV_FLUSH_ICACHE, |c, a| time_sys::sys_riscv_flush_icache(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::WAIT4, |c, a| process::sys_wait4(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 3))),
+    (nr::PRLIMIT64, |c, a| time_sys::sys_prlimit64(c, arg_i32(a, 1), arg_u64(a, 3))),
+    (nr::GETRANDOM, |c, a| time_sys::sys_getrandom(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+];
+
+const NET_MM_ENTRIES: &[(u32, SyscallHandler)] = &[
+    (nr::SOCKET, |c, a| net::sys_socket(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2))),
+    (nr::SOCKETPAIR, |c, a| net::sys_socketpair(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2), arg_u64(a, 3))),
+    (nr::BIND, |c, a| net::sys_bind(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::LISTEN, |c, a| net::sys_listen(c, arg_i32(a, 0), arg_i32(a, 1))),
+    (nr::ACCEPT, |c, a| net::sys_accept(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::ACCEPT4, |c, a| net::sys_accept4(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_i32(a, 3))),
+    (nr::CONNECT, |c, a| net::sys_connect(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::GETSOCKNAME, |c, a| net::sys_getsockname(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::GETPEERNAME, |c, a| net::sys_getpeername(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::SENDTO, |c, a| net::sys_sendto(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_i32(a, 3), arg_u64(a, 4), arg_i32(a, 5))),
+    (nr::RECVFROM, |c, a| net::sys_recvfrom(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_i32(a, 3), arg_u64(a, 4), arg_u64(a, 5))),
+    (nr::SETSOCKOPT, |c, a| net::sys_setsockopt(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2), arg_u64(a, 3), arg_i32(a, 4))),
+    (nr::GETSOCKOPT, |c, a| net::sys_getsockopt(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2), arg_u64(a, 3), arg_u64(a, 4))),
+    (nr::SHUTDOWN, |c, a| net::sys_shutdown(c, arg_i32(a, 0), arg_i32(a, 1))),
+    (nr::SENDMSG, |c, a| net::sys_sendmsg(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::RECVMSG, |c, a| net::sys_recvmsg(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::RECVMMSG, |c, a| net::sys_recvmmsg(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i32(a, 3))),
+    (nr::SENDMMSG, |c, a| net::sys_sendmmsg(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i32(a, 3))),
+    (nr::BRK, |c, a| mm::sys_brk(c, arg_u64(a, 0))),
+    (nr::MUNMAP, |c, a| mm::sys_munmap(c, arg_u64(a, 0), arg_u64(a, 1))),
+    (nr::MREMAP, |c, a| mm::sys_mremap(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_i32(a, 3), arg_u64(a, 4))),
+    (nr::MMAP, |c, a| mm::sys_mmap(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i32(a, 3), arg_i32(a, 4), arg_u64(a, 5))),
+    (nr::MPROTECT, |c, a| mm::sys_mprotect(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::MSYNC, |c, a| mm::sys_msync(c, arg_u64(a, 0), arg_u64(a, 1))),
+    (nr::MADVISE, |c, a| mm::sys_madvise(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+];
+
+const ALL_NR_TABLES: &[&[(u32, SyscallHandler)]] = &[
+    FS_IO_POLL_ENTRIES,
+    TASK_SYNC_SIG_TIME_ENTRIES,
+    NET_MM_ENTRIES,
+];
+
+fn build_nr_table() -> Box<[SyscallHandler]> {
+    let max_nr = SYSCALL_SPECS
+        .iter()
+        .filter_map(|spec| spec.nr)
+        .max()
+        .unwrap_or(0);
+    let len = usize::try_from(max_nr).unwrap_or(0).saturating_add(1);
+    let mut table = vec![sys_enosys as SyscallHandler; len];
+    for group in ALL_NR_TABLES {
+        for &(num, handler) in *group {
+            if let Some(slot) = usize::try_from(num).ok().and_then(|idx| table.get_mut(idx)) {
+                *slot = handler;
+            }
+        }
+    }
+    table.into_boxed_slice()
+}
+
+static NR_TABLE: LazyLock<Box<[SyscallHandler]>> = LazyLock::new(build_nr_table);
+
+/// O(1) lookup of a numbered Linux `asm-generic` syscall handler in the ABI-driven table.
+#[must_use]
+pub fn lookup_nr_handler(sys_nr: u32) -> SyscallHandler {
+    usize::try_from(sys_nr)
+        .ok()
+        .and_then(|idx| NR_TABLE.get(idx).copied())
+        .unwrap_or(sys_enosys)
+}
+
+/// Resolves any `linux.SYS_*` import (other than `SYS__syscall`) to its [`SyscallHandler`].
+#[must_use]
+pub fn lookup_import_handler(import_name: &str, nr_opt: Option<u32>) -> SyscallHandler {
+    if let Some(&(_, handler)) = SYNTHETIC_HANDLERS
+        .iter()
+        .find(|&&(name, _)| name == import_name)
+    {
+        return handler;
+    }
+    nr_opt.map_or(sys_enosys, lookup_nr_handler)
+}
+
+/// Resolves `(import_name, nr_opt, args)` — including `SYS__syscall` — to `(effective_nr, handler, call_args)`.
+#[must_use]
+pub fn resolve_syscall<'a>(
     import_name: &str,
     nr_opt: Option<u32>,
-    args: &[u64],
-) -> Result<i64, SuspendError> {
-    if let Some((sys_nr, call_args)) = seam::resolve_ported_call(import_name, nr_opt, args) {
-        return run_ported_on_env(env, sys_nr, call_args);
+    args: &'a [u64],
+) -> (Option<u32>, SyscallHandler, &'a [u64]) {
+    if import_name == "SYS__syscall" {
+        let dyn_nr = u32::try_from(arg_u64(args, 0)).unwrap_or(u32::MAX);
+        let sub_args = args.get(1..).unwrap_or(&[]);
+        return (Some(dyn_nr), lookup_nr_handler(dyn_nr), sub_args);
     }
-    let ret = dispatch_syscall_inner(env, import_name, nr_opt, args)?;
-    Ok(signal::syscall_exit(env, ret))
+    (nr_opt, lookup_import_handler(import_name, nr_opt), args)
 }
 
-fn finish_errno(res: Result<i64, Errno>) -> i64 {
-    match res {
-        Ok(v) => v,
-        Err(errno) => errno.to_syscall_ret(),
-    }
-}
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use std::collections::BTreeSet;
 
-fn dispatch_syscall_inner(
-    env: &mut dyn SyscallEnv,
-    import_name: &str,
-    nr_opt: Option<u32>,
-    args: &[u64],
-) -> Result<i64, SuspendError> {
-    let _ = check_and_deliver_signals(env, false, false)?;
+    use wasmos_abi::Errno;
+    use wasmos_abi::syscalls::{SYSCALL_SPECS, lookup_by_nr, nr};
 
-    if let Some(handled) = dispatch_named_import(env, import_name, args)? {
-        return Ok(handled);
-    }
+    use super::*;
+    use crate::mem::GuestMem;
+    use crate::syscall::{SyscallControl, SyscallHarness, SyscallOutcome};
 
-    let Some(sys_nr) = nr_opt else {
-        return Ok(Errno::Enosys.to_syscall_ret());
-    };
-    let out = finish_errno(dispatch_by_nr(env, sys_nr, args)?);
-    let _ = check_and_deliver_signals(env, false, false)?;
-    Ok(out)
-}
-
-fn dispatch_named_import(
-    env: &mut dyn SyscallEnv,
-    import_name: &str,
-    args: &[u64],
-) -> Result<Option<i64>, SuspendError> {
-    match import_name {
-        "SYS_sigdeliver" => signal::sys_sigdeliver(env, arg_u64(args, 0)).map(Some),
-        "SYS_rt_sigreturn" => signal::sys_rt_sigreturn(env, arg_u64(args, 0)).map(Some),
-        "SYS_fork" => Ok(Some(finish_errno(process::sys_fork(
-            env,
-            ForkRequest::default(),
-        )))),
-        "SYS_spawn" => process::sys_spawn(
-            env,
-            arg_u64(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-            arg_u64(args, 3),
-        )
-        .map(Some),
-        "SYS_clone" => Ok(Some(finish_errno(process::sys_clone(
-            env,
-            arg_u64(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-            arg_u64(args, 3),
-            arg_u64(args, 4),
-        )))),
-        "SYS_thread_clone" => process::sys_thread_clone(
-            env,
-            arg_u64(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-            arg_u64(args, 3),
-            arg_u64(args, 4),
-        )
-        .map(|r| Some(finish_errno(r))),
-        "SYS_dlopen" => process::sys_dlopen(
-            env,
-            arg_u64(args, 0),
-            arg_i32(args, 1),
-            arg_u64(args, 2),
-            arg_u64(args, 3),
-            arg_u64(args, 4),
-            arg_u64(args, 5),
-        )
-        .map(Some),
-        "SYS_dlsym" => Ok(Some(process::sys_dlsym(
-            env,
-            arg_i64(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-            arg_u64(args, 3),
-            arg_u64(args, 4),
-        ))),
-        "SYS_dlclose" => Ok(Some(process::sys_dlclose(env, arg_i64(args, 0)))),
-        "SYS_dladdr" => Ok(Some(process::sys_dladdr(
-            env,
-            arg_u64(args, 0),
-            arg_u64(args, 1),
-        ))),
-        "SYS__syscall" => {
-            let dyn_nr = u32::try_from(arg_u64(args, 0)).unwrap_or(u32::MAX);
-            let sub_args = args.get(1..).unwrap_or(&[]);
-            dispatch_by_nr(env, dyn_nr, sub_args).map(|r| Some(finish_errno(r)))
+    #[test]
+    fn table_registrations_match_abi_specs_with_no_duplicates() {
+        let mut seen = BTreeSet::new();
+        for group in ALL_NR_TABLES {
+            for &(num, _) in *group {
+                assert!(
+                    lookup_by_nr(num).is_some(),
+                    "registered syscall nr {num} missing from wasmos_abi::syscalls::SYSCALL_SPECS"
+                );
+                assert!(seen.insert(num), "duplicate syscall registration for nr {num}");
+            }
         }
-        _ => Ok(None),
+        // Every synthetic ABI v2 import except dynamic fallback `SYS__syscall` must be registered.
+        for spec in SYSCALL_SPECS.iter().filter(|s| s.nr.is_none() && s.import_name != "SYS__syscall") {
+            assert!(
+                SYNTHETIC_HANDLERS.iter().any(|&(name, _)| name == spec.import_name),
+                "missing synthetic handler for {}",
+                spec.import_name
+            );
+        }
     }
-}
 
-/// Dispatches a Linux `asm-generic` syscall number (`wasmos_abi::syscalls::nr::*`).
-pub fn dispatch_by_nr(
-    env: &mut dyn SyscallEnv,
-    sys_nr: u32,
-    args: &[u64],
-) -> Result<Result<i64, Errno>, SuspendError> {
-    if seam::is_ported_nr(sys_nr) {
-        let v = run_ported_on_env(env, sys_nr, args)?;
-        let res = if v < 0 {
-            i32::try_from(v.saturating_neg())
-                .ok()
-                .and_then(Errno::from_raw)
-                .map_or(Ok(v), Err)
-        } else {
-            Ok(v)
-        };
-        return Ok(res);
-    }
-    if let Some(res) = dispatch_fs_io_poll(env, sys_nr, args)? {
-        return Ok(res);
-    }
-    if let Some(res) = ext::dispatch_task_sync_sig(env, sys_nr, args)? {
-        return Ok(res);
-    }
-    if let Some(res) = ext::dispatch_net_mm_misc(env, sys_nr, args)? {
-        return Ok(res);
-    }
-    Ok(Err(Errno::Enosys))
-}
+    #[test]
+    fn table_dispatches_numbered_synthetic_fallback_and_misc_syscalls() {
+        let mut h = SyscallHarness::new();
+        assert_eq!(h.step_import("SYS_getpid", Some(nr::GETPID), &[]), SyscallOutcome::ok(1));
+        assert_eq!(
+            h.step_import("SYS__syscall", None, &[u64::from(nr::GETTID), 0, 0, 0, 0, 0]),
+            SyscallOutcome::ok(1)
+        );
+        assert_eq!(
+            h.step_import("SYS_fork", None, &[]),
+            SyscallOutcome::Control(SyscallControl::Fork(ForkRequest::default()))
+        );
+        assert_eq!(
+            h.step_import("SYS_unknown", None, &[]),
+            SyscallOutcome::err(Errno::Enosys)
+        );
+        assert_eq!(h.step_nr(999_999, &[]), SyscallOutcome::err(Errno::Enosys));
 
-fn dispatch_fs_io_poll(
-    env: &mut dyn SyscallEnv,
-    sys_nr: u32,
-    args: &[u64],
-) -> Result<Option<Result<i64, Errno>>, SuspendError> {
-    let out = match sys_nr {
-        nr::SETXATTR..=nr::FREMOVEXATTR => Ok(fs::sys_xattr(env)),
-        nr::GETCWD => Ok(fs::sys_getcwd(env, arg_u64(args, 0), arg_u64(args, 1))),
-        nr::EVENTFD2 => Ok(poll::sys_eventfd2(env, arg_i32(args, 0), arg_i32(args, 1))),
-        nr::EPOLL_CREATE1 => Ok(poll::sys_epoll_create1(env, arg_i32(args, 0))),
-        nr::EPOLL_CTL => Ok(poll::sys_epoll_ctl(
-            env,
-            arg_i32(args, 0),
-            arg_i32(args, 1),
-            arg_i32(args, 2),
-            arg_u64(args, 3),
-        )),
-        nr::EPOLL_PWAIT => poll::sys_epoll_pwait(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_i32(args, 2),
-            Some(arg_i32(args, 3)),
-            None,
-        ),
-        nr::EPOLL_PWAIT2 => poll::sys_epoll_pwait(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_i32(args, 2),
-            None,
-            Some(arg_u64(args, 3)),
-        ),
-        nr::DUP => Ok(io::sys_dup(env, arg_i32(args, 0), 0, false)),
-        nr::DUP3 => Ok(io::sys_dup3(
-            env,
-            arg_i32(args, 0),
-            arg_i32(args, 1),
-            arg_i32(args, 2),
-        )),
-        nr::FCNTL => Ok(io::sys_fcntl(
-            env,
-            arg_i32(args, 0),
-            arg_i32(args, 1),
-            arg_i32(args, 2),
-        )),
-        nr::IOCTL => Ok(io::sys_ioctl(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-        )),
-        nr::FLOCK => Ok(fs::sys_flock(env, arg_i32(args, 0), arg_i32(args, 1))),
-        nr::MKDIRAT => Ok(fs::sys_mkdirat(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_i32(args, 2),
-        )),
-        nr::UNLINKAT => Ok(fs::sys_unlinkat(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_i32(args, 2),
-        )),
-        nr::SYMLINKAT => Ok(fs::sys_symlinkat(
-            env,
-            arg_u64(args, 0),
-            arg_i32(args, 1),
-            arg_u64(args, 2),
-        )),
-        nr::RENAMEAT | nr::RENAMEAT2 => Ok(fs::sys_renameat(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_i32(args, 2),
-            arg_u64(args, 3),
-        )),
-        nr::STATFS | nr::FSTATFS => Ok(fs::sys_statfs(env, arg_u64(args, 1))),
-        nr::TRUNCATE => Ok(fs::sys_truncate(env, arg_u64(args, 0), arg_u64(args, 1))),
-        nr::FTRUNCATE => Ok(fs::sys_ftruncate(env, arg_i32(args, 0), arg_u64(args, 1))),
-        nr::FACCESSAT | nr::FACCESSAT2 => Ok(fs::sys_faccessat(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_i32(args, 2),
-            arg_i32(args, 3),
-        )),
-        nr::CHDIR => Ok(fs::sys_chdir(env, arg_u64(args, 0))),
-        nr::FCHDIR => Ok(fs::sys_fchdir(env, arg_i32(args, 0))),
-        nr::FCHMOD => Ok(fs::sys_fchmod(env, arg_i32(args, 0), arg_i32(args, 1))),
-        nr::FCHMODAT | nr::FCHMODAT2 => Ok(fs::sys_fchmodat(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_i32(args, 2),
-        )),
-        nr::FCHOWNAT => Ok(fs::sys_fchownat(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_i32(args, 2),
-            arg_i32(args, 3),
-            arg_i32(args, 4),
-        )),
-        nr::FCHOWN => Ok(fs::sys_fchown(
-            env,
-            arg_i32(args, 0),
-            arg_i32(args, 1),
-            arg_i32(args, 2),
-        )),
-        nr::OPENAT => Ok(fs::sys_openat(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_i32(args, 2),
-            arg_i32(args, 3),
-        )),
-        nr::CLOSE => Ok(io::sys_close(env, arg_i32(args, 0))),
-        nr::PIPE2 => Ok(io::sys_pipe2(env, arg_u64(args, 0), arg_i32(args, 1))),
-        nr::GETDENTS64 => Ok(fs::sys_getdents64(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-        )),
-        nr::LSEEK => Ok(io::sys_lseek(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_i32(args, 2),
-        )),
-        nr::READ => io::sys_read(env, arg_i32(args, 0), arg_u64(args, 1), arg_u64(args, 2)),
-        nr::WRITE => io::sys_write(env, arg_i32(args, 0), arg_u64(args, 1), arg_u64(args, 2)),
-        nr::READV => io::sys_readv(env, arg_i32(args, 0), arg_u64(args, 1), arg_i32(args, 2)),
-        nr::WRITEV => io::sys_writev(env, arg_i32(args, 0), arg_u64(args, 1), arg_i32(args, 2)),
-        nr::PREAD64 => Ok(io::sys_pread64(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-            arg_u64(args, 3),
-        )),
-        nr::PWRITE64 => Ok(io::sys_pwrite64(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-            arg_u64(args, 3),
-        )),
-        nr::PSELECT6 => poll::sys_pselect6(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-            arg_u64(args, 3),
-            arg_u64(args, 4),
-        ),
-        nr::PPOLL => poll::sys_ppoll(env, arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2)),
-        nr::READLINKAT => Ok(fs::sys_readlinkat(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-            arg_u64(args, 3),
-        )),
-        nr::NEWFSTATAT => Ok(fs::sys_newfstatat(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-            arg_i32(args, 3),
-        )),
-        nr::FSTAT => Ok(fs::sys_fstat(env, arg_i32(args, 0), arg_u64(args, 1))),
-        nr::SYNC => Ok(fs::sys_sync(env)),
-        nr::FSYNC | nr::FDATASYNC => Ok(fs::sys_fsync(env, arg_i32(args, 0))),
-        nr::UTIMENSAT => Ok(fs::sys_utimensat(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-            arg_i32(args, 3),
-        )),
-        nr::STATX => Ok(fs::sys_statx(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-            arg_i32(args, 2),
-            arg_u64(args, 4),
-        )),
-        nr::CLOSE_RANGE => Ok(io::sys_close_range(
-            env,
-            arg_i32(args, 0),
-            arg_i32(args, 1),
-            arg_i32(args, 2),
-        )),
-        _ => return Ok(None),
-    };
-    out.map(Some)
+        // Miscellaneous identity, capability, and resource no-op syscalls through the table.
+        for num in [
+            nr::GETUID,
+            nr::GETEUID,
+            nr::GETGID,
+            nr::GETEGID,
+            nr::SETREGID,
+            nr::SETGID,
+            nr::SETREUID,
+            nr::SETUID,
+            nr::SETRESUID,
+            nr::SETRESGID,
+            nr::SETFSUID,
+            nr::SETFSGID,
+            nr::GETGROUPS,
+            nr::SETGROUPS,
+            nr::SETRLIMIT,
+            nr::PRCTL,
+        ] {
+            assert_eq!(h.step_nr(num, &[0, 0, 0, 0, 0]), SyscallOutcome::ok(0));
+        }
+
+        let r_ptr = h.alloc(16);
+        let e_ptr = h.alloc(16);
+        let s_ptr = h.alloc(16);
+        assert_eq!(h.mem.write_u32(r_ptr, 99), Ok(()));
+        assert_eq!(h.step_nr(nr::GETRESUID, &[r_ptr, e_ptr, s_ptr]), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_u32(r_ptr), Ok(0));
+        assert_eq!(h.step_nr(nr::GETRESGID, &[r_ptr, e_ptr, s_ptr]), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_u32(s_ptr), Ok(0));
+    }
 }

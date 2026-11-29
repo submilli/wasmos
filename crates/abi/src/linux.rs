@@ -170,11 +170,14 @@ pub const TCP_FASTOPEN_CONNECT: i32 = 30;
 pub const IPV6_V6ONLY: i32 = 26;
 
 pub const MSG_PEEK: i32 = 0x0002;
+pub const MSG_CTRUNC: i32 = 0x0008;
 pub const MSG_TRUNC: i32 = 0x0020;
 pub const MSG_DONTWAIT: i32 = 0x0040;
 pub const MSG_WAITALL: i32 = 0x0100;
 pub const MSG_NOSIGNAL: i32 = 0x4000;
 pub const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
+
+pub const SCM_RIGHTS: i32 = 1;
 
 // Poll and epoll event bits and `epoll_ctl` commands
 pub const POLLIN: u32 = 0x0001;

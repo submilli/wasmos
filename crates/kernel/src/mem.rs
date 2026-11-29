@@ -77,6 +77,14 @@ pub trait GuestMem {
     /// Grows linear memory by `delta_pages` 64 KiB Wasm pages (`Errno::Enomem` on budget/cap failure).
     fn grow_pages(&mut self, delta_pages: u64) -> Result<(), Errno>;
 
+    /// Returns `true` when `grow_pages` can grow memory directly while borrowed (e.g. `VecGuestMem`).
+    ///
+    /// Slice-backed VM views (`SliceGuestMem`) return `false` so memory syscalls yield
+    /// `SyscallControl::GrowMemory` to the VM layer before re-entering.
+    fn can_grow_inline(&self) -> bool {
+        true
+    }
+
     /// Bounded copy-in alias matching `docs/arch.md` §5.3 terminology.
     fn copy_in(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
         self.read_into(addr, dst)
