@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
@@ -111,15 +111,12 @@ impl PkgDb {
             }
 
             let mut magic = [0_u8; 4];
-            let n = entry
-                .read(&mut magic)
+            let n = read_up_to(&mut entry, &mut magic)
                 .map_err(|e| format!("failed inspecting {guest_abs} in tarball: {e}"))?;
             if n == 4 && &magic == b"\0asm" {
-                let mut wasm_bytes = Vec::from(magic);
-                entry
-                    .read_to_end(&mut wasm_bytes)
+                let bin_major = parse_wasm_target_abi_major_after_magic(&mut entry)
                     .map_err(|e| format!("failed reading Wasm binary {guest_abs}: {e}"))?;
-                if let Some(bin_major) = parse_wasm_target_abi_major(&wasm_bytes) {
+                if let Some(bin_major) = bin_major {
                     if u32::from(bin_major) != expected_abi {
                         return Err(format!(
                             "ABI mismatch: binary `{guest_abs}` in package `{pkg_name}` targets ABI v{bin_major}, cannot install into ABI v{expected_abi} image"
@@ -317,50 +314,128 @@ fn parse_abi_file(text: &str) -> Option<u32> {
     None
 }
 
-/// Scans a Wasm module's top-level sections for a `submilli.target` custom section
-/// and returns its little-endian `u16` ABI major version if present.
-fn parse_wasm_target_abi_major(bytes: &[u8]) -> Option<u16> {
-    if bytes.len() < 8 || bytes.get(0..4) != Some(b"\0asm") {
-        return None;
-    }
-    let mut pos: usize = 8;
-    while pos < bytes.len() {
-        let section_id = *bytes.get(pos)?;
-        pos = pos.checked_add(1)?;
-        let (section_len, sec_start) = read_leb128_u32(bytes, pos)?;
-        let sec_end = sec_start.checked_add(usize::try_from(section_len).ok()?)?;
-        if sec_end > bytes.len() {
-            return None;
+/// Reads up to `buf.len()` bytes unless EOF is reached earlier.
+fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total: usize = 0;
+    while total < buf.len() {
+        let Some(dst) = buf.get_mut(total..) else {
+            break;
+        };
+        match reader.read(dst) {
+            Ok(0) => break,
+            Ok(n) => total = total.saturating_add(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
-        if section_id == 0 {
-            let (name_len, name_start) = read_leb128_u32(bytes, sec_start)?;
-            let name_end = name_start.checked_add(usize::try_from(name_len).ok()?)?;
-            if name_end <= sec_end && bytes.get(name_start..name_end) == Some(b"submilli.target") {
-                let payload = bytes.get(name_end..sec_end)?;
-                if payload.len() >= 6 && payload.get(0..4) == Some(b"smli") {
-                    return Some(u16::from_le_bytes([*payload.get(4)?, *payload.get(5)?]));
-                }
-            }
-        }
-        pos = sec_end;
     }
-    None
+    Ok(total)
 }
 
-fn read_leb128_u32(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+/// Streams a Wasm module's top-level sections after the 4-byte `\0asm` magic in O(1)
+/// memory, skipping non-custom sections so large binaries (e.g. `clang`) never buffer
+/// hundreds of megabytes in RAM.
+fn parse_wasm_target_abi_major_after_magic<R: Read>(reader: &mut R) -> io::Result<Option<u16>> {
+    const TARGET_SECTION_NAME: &[u8] = b"submilli.target";
+
+    let mut version = [0_u8; 4];
+    if read_up_to(reader, &mut version)? < 4 {
+        return Ok(None);
+    }
+
+    loop {
+        let mut id_buf = [0_u8; 1];
+        if read_up_to(reader, &mut id_buf)? == 0 {
+            return Ok(None);
+        }
+        let Some(&section_id) = id_buf.first() else {
+            return Ok(None);
+        };
+        let Some((section_len, _)) = read_leb128_u32_reader(reader)? else {
+            return Ok(None);
+        };
+        if section_id == 0 {
+            let Some((name_len, name_leb_len)) = read_leb128_u32_reader(reader)? else {
+                return Ok(None);
+            };
+            let Some(rem) = section_len.checked_sub(name_leb_len) else {
+                return Ok(None);
+            };
+            if usize::try_from(name_len).ok() == Some(TARGET_SECTION_NAME.len()) && rem >= 15 {
+                let mut name_buf = [0_u8; 15];
+                if read_up_to(reader, &mut name_buf)? < name_buf.len() {
+                    return Ok(None);
+                }
+                let payload_len = rem.saturating_sub(15);
+                if name_buf == TARGET_SECTION_NAME && payload_len >= 6 {
+                    let mut hdr = [0_u8; 6];
+                    if read_up_to(reader, &mut hdr)? < hdr.len() {
+                        return Ok(None);
+                    }
+                    if let (Some(b"smli"), Some(&lo), Some(&hi)) =
+                        (hdr.get(0..4), hdr.get(4), hdr.get(5))
+                    {
+                        return Ok(Some(u16::from_le_bytes([lo, hi])));
+                    }
+                    skip_exact(reader, u64::from(payload_len.saturating_sub(6)))?;
+                } else {
+                    skip_exact(reader, u64::from(payload_len))?;
+                }
+            } else {
+                skip_exact(reader, u64::from(rem))?;
+            }
+        } else {
+            skip_exact(reader, u64::from(section_len))?;
+        }
+    }
+}
+
+fn skip_exact<R: Read>(reader: &mut R, len: u64) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let copied = io::copy(&mut reader.take(len), &mut io::sink())?;
+    if copied < len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated Wasm section",
+        ));
+    }
+    Ok(())
+}
+
+fn read_leb128_u32_reader<R: Read>(reader: &mut R) -> io::Result<Option<(u32, u32)>> {
     let mut result: u32 = 0;
     let mut shift: u32 = 0;
-    let mut pos = start;
+    let mut count: u32 = 0;
     while shift < 35 {
-        let byte = *bytes.get(pos)?;
-        pos = pos.checked_add(1)?;
-        result |= u32::from(byte & 0x7f).checked_shl(shift)?;
-        if (byte & 0x80) == 0 {
-            return Some((result, pos));
+        let mut b = [0_u8; 1];
+        if read_up_to(reader, &mut b)? == 0 {
+            return Ok(None);
         }
-        shift = shift.checked_add(7)?;
+        let Some(&byte) = b.first() else {
+            return Ok(None);
+        };
+        count = count.saturating_add(1);
+        let Some(part) = u32::from(byte & 0x7f).checked_shl(shift) else {
+            return Ok(None);
+        };
+        result |= part;
+        if (byte & 0x80) == 0 {
+            return Ok(Some((result, count)));
+        }
+        shift = shift.saturating_add(7);
     }
-    None
+    Ok(None)
+}
+
+#[cfg(test)]
+fn parse_wasm_target_abi_major(bytes: &[u8]) -> Option<u16> {
+    if bytes.get(0..4) != Some(b"\0asm") {
+        return None;
+    }
+    let rest = bytes.get(4..)?;
+    let mut cur = Cursor::new(rest);
+    parse_wasm_target_abi_major_after_magic(&mut cur).ok().flatten()
 }
 
 #[cfg(test)]
@@ -396,6 +471,10 @@ mod tests {
     #[test]
     fn parses_wasm_submilli_target_header_major_version() {
         let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        // Non-custom section (id=10 code, len=64) skipped before custom section.
+        wasm.push(10);
+        wasm.push(64);
+        wasm.extend(std::iter::repeat_n(0_u8, 64));
         // Custom section 0: len=32 (1 + 15 + 16), name="submilli.target", payload="smli" + major=2
         wasm.push(0);
         wasm.push(32);
