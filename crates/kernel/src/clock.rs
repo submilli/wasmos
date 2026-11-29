@@ -92,11 +92,19 @@ impl FakeClock {
 
     pub fn advance(&self, delta: Duration) {
         let add_ns = u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX);
-        let _ = self
-            .mono_nanos
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                Some(cur.saturating_add(add_ns))
-            });
+        let mut cur = self.mono_nanos.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(add_ns);
+            match self.mono_nanos.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
 
