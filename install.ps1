@@ -5,82 +5,113 @@
 .EXAMPLE
   irm https://github.com/submilli/wasmos/releases/latest/download/install.ps1 | iex
 #>
+[CmdletBinding()]
 param(
-    [string]$BinDir = $(if ($env:WASMOS_INSTALL_DIR) { $env:WASMOS_INSTALL_DIR } else { Join-Path $env:USERPROFILE ".wasmos\bin" }),
+    [string]$InstallDir = $(if ($env:WASMOS_INSTALL_DIR) { $env:WASMOS_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'wasmos\bin' }),
     [string]$Version = $(if ($env:WASMOS_VERSION) { $env:WASMOS_VERSION } else { "latest" }),
     [string]$Repo = $(if ($env:WASMOS_REPO) { $env:WASMOS_REPO } else { "submilli/wasmos" }),
     [switch]$NoModifyPath
 )
 
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = 'Stop'
 
-$Target = "windows-x86_64"
-$Asset = "wasmos-$Target.zip"
-
-if ($Version -eq "latest") {
-    $BaseUrl = "https://github.com/$Repo/releases/latest/download"
-} else {
-    $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+    throw 'Use install.sh on macOS or Linux.'
 }
 
-$TmpWork = Join-Path ([System.IO.Path]::GetTempPath()) ("wasmos-install-" + [System.Guid]::NewGuid().ToString("N"))
-$Stage = Join-Path $TmpWork "stage"
-New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+$arch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
+if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+if ($arch -ne 'AMD64') {
+    throw 'The Windows release supports x86_64 only.'
+}
+if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    throw 'Install directory must not be empty.'
+}
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+
+# Windows PowerShell 5.1 may otherwise negotiate an obsolete TLS version.
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$headers = @{ 'User-Agent' = 'wasmos-installer' }
+
+if ($Version -eq 'latest') {
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
+    $Version = $release.tag_name
+}
+if ($Version -notmatch '^[a-zA-Z0-9_][a-zA-Z0-9._-]*$') {
+    throw "Invalid release tag: $Version"
+}
+
+$target = 'windows-x86_64'
+$asset = "wasmos-$target.zip"
+$baseUrl = "https://github.com/$Repo/releases/download/$Version"
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ('wasmos-install-' + [Guid]::NewGuid().ToString('N'))
+$stage = Join-Path $scratch 'stage'
+$stagedFile = $null
+New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 try {
-    Write-Host "Installing wasmos ($Version) for $Target into $BinDir"
+    Write-Host "Installing wasmos $Version ($target) into $InstallDir"
 
-    $SumsPath = Join-Path $TmpWork "SHA256SUMS"
-    $ArchivePath = Join-Path $TmpWork $Asset
+    $sumsPath = Join-Path $scratch 'SHA256SUMS'
+    $archivePath = Join-Path $scratch $asset
 
-    Write-Host "==> Downloading SHA256SUMS"
-    Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS" -OutFile $SumsPath -UseBasicParsing
+    Write-Host '==> Downloading SHA256SUMS'
+    Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/SHA256SUMS" -Headers $headers -OutFile $sumsPath
 
-    Write-Host "==> Downloading $Asset"
-    Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile $ArchivePath -UseBasicParsing
+    Write-Host "==> Downloading $asset"
+    Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$asset" -Headers $headers -OutFile $archivePath
 
-    $Expected = $null
-    foreach ($Line in Get-Content $SumsPath) {
-        $Parts = $Line.Trim() -split "\s+"
-        if ($Parts.Count -ge 2 -and $Parts[1] -eq $Asset) {
-            $Expected = $Parts[0].ToLowerInvariant()
-            break
-        }
+    $matchesForAsset = @(Get-Content -LiteralPath $sumsPath | Where-Object { $_ -match ('^[0-9a-fA-F]{64}\s+' + [regex]::Escape($asset) + '$') })
+    if ($matchesForAsset.Count -ne 1) {
+        throw "Missing or ambiguous checksum for $asset"
     }
-    if (-not $Expected) {
-        throw "$Asset not listed in SHA256SUMS"
-    }
-    $Actual = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($Actual -ne $Expected) {
-        throw "SHA-256 mismatch for $Asset (expected $Expected, got $Actual)"
+    $expected = ($matchesForAsset[0] -split '\s+')[0]
+    if ((Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash -ne $expected) {
+        throw 'Checksum mismatch; existing installation was not changed.'
     }
 
-    Expand-Archive -Path $ArchivePath -DestinationPath $Stage -Force
-    $ExtractedBin = Join-Path $Stage "wasmos.exe"
-    if (-not (Test-Path $ExtractedBin)) {
-        throw "Archive $Asset did not contain expected 'wasmos.exe' binary"
+    Expand-Archive -LiteralPath $archivePath -DestinationPath $stage -Force
+    $extractedBin = Join-Path $stage 'wasmos.exe'
+    if (-not (Test-Path -LiteralPath $extractedBin -PathType Leaf)) {
+        throw "Archive $asset did not contain expected 'wasmos.exe' binary"
     }
 
-    New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-    $DestBin = Join-Path $BinDir "wasmos.exe"
-    Move-Item -Path $ExtractedBin -Destination $DestBin -Force
+    $installedVer = (& $extractedBin --version).Trim()
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Downloaded wasmos.exe failed its version check.'
+    }
+
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    $destBin = Join-Path $InstallDir 'wasmos.exe'
+    if (Test-Path -LiteralPath $destBin -PathType Container) {
+        throw "Installation target $destBin is a directory."
+    }
+
+    $stagedFile = Join-Path $InstallDir ('.wasmos-' + [Guid]::NewGuid().ToString('N') + '.exe')
+    Copy-Item -LiteralPath $extractedBin -Destination $stagedFile
+    if (Test-Path -LiteralPath $destBin) {
+        [IO.File]::Replace($stagedFile, $destBin, [NullString]::Value)
+    } else {
+        [IO.File]::Move($stagedFile, $destBin)
+    }
+    $stagedFile = $null
 
     if (-not $NoModifyPath) {
-        $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        $Entries = if ($UserPath) { $UserPath -split ";" | Where-Object { $_ -ne "" } } else { @() }
-        if ($Entries -notcontains $BinDir) {
-            $NewUserPath = ($Entries + $BinDir) -join ";"
-            [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
-            Write-Host "==> Added $BinDir to your user PATH (restart your shell to pick it up)"
+        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        $entries = if ($userPath) { $userPath -split ';' | Where-Object { $_ -ne '' } } else { @() }
+        if ($entries -notcontains $InstallDir) {
+            $newUserPath = ($entries + $InstallDir) -join ';'
+            [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
+            Write-Host "==> Added $InstallDir to your user PATH (restart your shell to pick it up)"
         }
-        if (($env:PATH -split ";") -notcontains $BinDir) {
-            $env:PATH = "$BinDir;$env:PATH"
+        if (($env:PATH -split ';') -notcontains $InstallDir) {
+            $env:PATH = "$InstallDir;$env:PATH"
         }
     }
 
-    $InstalledVer = (& $DestBin --version).Trim()
-    Write-Host ""
-    Write-Host "Installed $InstalledVer to $DestBin"
+    Write-Host ''
+    Write-Host "Installed $installedVer to $destBin"
 } finally {
-    if (Test-Path $TmpWork) { Remove-Item -Recurse -Force $TmpWork }
+    if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
+    if ($stagedFile -and (Test-Path -LiteralPath $stagedFile)) { Remove-Item -LiteralPath $stagedFile -Force }
 }

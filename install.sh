@@ -2,152 +2,227 @@
 # Install the wasmos CLI from submilli/wasmos GitHub Releases.
 # Usage:
 #   curl -fsSL https://github.com/submilli/wasmos/releases/latest/download/install.sh | sh
-#   curl -fsSL https://github.com/submilli/wasmos/releases/latest/download/install.sh | sh -s -- --bin-dir "$HOME/.local/bin"
+#   curl -fsSL https://github.com/submilli/wasmos/releases/latest/download/install.sh | sh -s -- --version v0.2.1 --install-dir "$HOME/.local/bin"
 
 set -eu
 
 REPO="${WASMOS_REPO:-submilli/wasmos}"
 VERSION="${WASMOS_VERSION:-latest}"
-BIN_DIR="${WASMOS_INSTALL_DIR:-$HOME/.wasmos/bin}"
+INSTALL_DIR="${WASMOS_INSTALL_DIR:-${HOME:?HOME must be set}/.local/bin}"
+MODIFY_PATH=1
+if [ "${WASMOS_NO_MODIFY_PATH:-0}" = "1" ]; then
+    MODIFY_PATH=0
+fi
+
+fail() {
+    printf 'Error: %s\n' "$*" >&2
+    exit 1
+}
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --bin-dir|--prefix)
-            BIN_DIR="$2"
+        --install-dir|--bin-dir|--prefix)
+            [ "$#" -ge 2 ] || fail "$1 requires a value"
+            INSTALL_DIR="$2"
             shift 2
             ;;
         --version|--release)
+            [ "$#" -ge 2 ] || fail "$1 requires a value"
             VERSION="$2"
             shift 2
             ;;
         --repo)
+            [ "$#" -ge 2 ] || fail "$1 requires a value"
             REPO="$2"
             shift 2
+            ;;
+        --no-modify-path)
+            MODIFY_PATH=0
+            shift
             ;;
         -h|--help)
             cat <<EOF
 Usage: install.sh [OPTIONS]
 
 Options:
-  --bin-dir DIR   Install directory (default: \$HOME/.wasmos/bin)
-  --version TAG   Release tag to install, e.g. v0.2.1 (default: ${VERSION})
-  --repo OWNER/R  GitHub repository (default: submilli/wasmos)
+  --install-dir DIR  Install directory (default: \$HOME/.local/bin)
+  --version TAG      Release tag to install, e.g. v0.2.1 (default: ${VERSION})
+  --repo OWNER/R     GitHub repository (default: submilli/wasmos)
+  --no-modify-path   Do not edit shell profile to add install directory to PATH
 EOF
             exit 0
             ;;
         *)
-            echo "Unknown option: $1" >&2
-            exit 1
+            fail "Unknown option: $1"
             ;;
     esac
 done
 
+[ -n "$INSTALL_DIR" ] || fail "Install directory must not be empty"
+
 detect_target() {
-    os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-    arch="$(uname -m)"
-    case "$os" in
-        linux) os="linux" ;;
-        darwin) os="darwin" ;;
-        *)
-            echo "Unsupported OS: $os (use install.ps1 on Windows)" >&2
-            exit 1
-            ;;
-    esac
-    case "$arch" in
-        x86_64|amd64) arch="x86_64" ;;
-        aarch64|arm64) arch="arm64" ;;
-        *)
-            echo "Unsupported architecture: $arch" >&2
-            exit 1
-            ;;
-    esac
-    target="${os}-${arch}"
-    case "$target" in
-        linux-x86_64|linux-arm64|darwin-arm64) echo "$target" ;;
-        *)
-            echo "No prebuilt wasmos binary available for target: $target" >&2
-            exit 1
-            ;;
+    case "$(uname -s):$(uname -m)" in
+        Linux:x86_64|Linux:amd64) echo "linux-x86_64" ;;
+        Linux:aarch64|Linux:arm64) echo "linux-arm64" ;;
+        Darwin:arm64|Darwin:aarch64) echo "darwin-arm64" ;;
+        *) fail "Supported platforms: Linux (x86_64, arm64) and macOS (Apple Silicon). Use install.ps1 on Windows." ;;
     esac
 }
 
-require_cmd() {
-    if ! command -v "$1" >/dev/null 2>&1; then
-        echo "Error: required tool '$1' not found on PATH." >&2
-        exit 1
-    fi
-}
-
-sha256_file() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | awk '{print $1}'
-    else
-        echo "Error: neither sha256sum nor shasum found on PATH." >&2
-        exit 1
-    fi
-}
-
-require_cmd curl
-require_cmd tar
+command -v curl >/dev/null 2>&1 || fail "curl is required"
+command -v tar >/dev/null 2>&1 || fail "tar is required"
+if command -v sha256sum >/dev/null 2>&1; then
+    HASH_TOOL=sha256sum
+elif command -v shasum >/dev/null 2>&1; then
+    HASH_TOOL=shasum
+else
+    fail "sha256sum or shasum is required"
+fi
 
 TARGET="$(detect_target)"
-ASSET="wasmos-${TARGET}.tar.gz"
+RELEASE_URL="https://github.com/${REPO}/releases"
 
+# Resolve `latest` once so SHA256SUMS and the archive always come from the same release.
 if [ "$VERSION" = "latest" ]; then
-    BASE_URL="https://github.com/${REPO}/releases/latest/download"
-else
-    BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+    resolved="$(curl -fsSL --proto '=https' --proto-redir '=https' -o /dev/null -w '%{url_effective}' "${RELEASE_URL}/latest")"
+    case "$resolved" in
+        "${RELEASE_URL}/tag/"*) VERSION="${resolved##*/}" ;;
+        *) fail "Could not resolve the latest release tag" ;;
+    esac
 fi
 
-TMPDIR_WORK="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR_WORK"' EXIT INT TERM
+case "$VERSION" in
+    ''|*[!a-zA-Z0-9._-]*|-*) fail "Invalid release tag: ${VERSION}" ;;
+esac
 
-SUMS="${TMPDIR_WORK}/SHA256SUMS"
-ARCHIVE="${TMPDIR_WORK}/${ASSET}"
+ASSET="wasmos-${TARGET}.tar.gz"
+BASE_URL="${RELEASE_URL}/download/${VERSION}"
 
-echo "Installing wasmos (${VERSION}) for ${TARGET} into ${BIN_DIR}"
+SCRATCH="$(mktemp -d)"
+STAGED=""
+cleanup() {
+    rm -rf "$SCRATCH"
+    if [ -n "$STAGED" ]; then
+        rm -f "$STAGED"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+SUMS="${SCRATCH}/SHA256SUMS"
+ARCHIVE="${SCRATCH}/${ASSET}"
+
+echo "Installing wasmos ${VERSION} (${TARGET}) into ${INSTALL_DIR}"
 echo "==> Downloading SHA256SUMS"
-curl -fsSL "${BASE_URL}/SHA256SUMS" -o "$SUMS"
+curl -fsSL --proto '=https' --proto-redir '=https' "${BASE_URL}/SHA256SUMS" -o "$SUMS"
 
 echo "==> Downloading ${ASSET}"
-curl -fSL --progress-bar "${BASE_URL}/${ASSET}" -o "$ARCHIVE"
+curl -fSL --proto '=https' --proto-redir '=https' --progress-bar "${BASE_URL}/${ASSET}" -o "$ARCHIVE"
 
 expected="$(awk -v name="$ASSET" '$2 == name { print $1 }' "$SUMS")"
-if [ -z "$expected" ]; then
-    echo "Error: ${ASSET} not listed in SHA256SUMS" >&2
-    exit 1
-fi
-actual="$(sha256_file "$ARCHIVE")"
-if [ "$actual" != "$expected" ]; then
-    echo "Error: SHA-256 mismatch for ${ASSET} (expected ${expected}, got ${actual})" >&2
-    exit 1
-fi
+[ "${#expected}" -eq 64 ] || fail "Missing or ambiguous checksum for ${ASSET}"
+case "$expected" in
+    *[!0-9a-fA-F]*) fail "Invalid checksum for ${ASSET}" ;;
+esac
 
-STAGE="${TMPDIR_WORK}/stage"
+if [ "$HASH_TOOL" = "sha256sum" ]; then
+    actual="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+else
+    actual="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
+fi
+[ "$actual" = "$(printf '%s' "$expected" | tr A-F a-f)" ] || fail "Checksum mismatch; existing installation was not changed"
+
+STAGE="${SCRATCH}/stage"
 mkdir -p "$STAGE"
 tar -xzf "$ARCHIVE" -C "$STAGE"
+[ -f "$STAGE/wasmos" ] || fail "Archive ${ASSET} did not contain expected 'wasmos' binary"
 
-if [ ! -f "$STAGE/wasmos" ]; then
-    echo "Error: archive ${ASSET} did not contain expected 'wasmos' binary" >&2
-    exit 1
-fi
-
-mkdir -p "$BIN_DIR"
 chmod 755 "$STAGE/wasmos"
-mv -f "$STAGE/wasmos" "${BIN_DIR}/wasmos"
+INSTALLED_VER="$("$STAGE/wasmos" --version)"
+
+mkdir -p "$INSTALL_DIR"
+[ ! -d "${INSTALL_DIR}/wasmos" ] || fail "Installation target ${INSTALL_DIR}/wasmos is a directory"
+
+# Stage on the destination filesystem so replacement is an atomic rename.
+STAGED="${INSTALL_DIR}/.wasmos.$$"
+cp "$STAGE/wasmos" "$STAGED"
+chmod 755 "$STAGED"
+mv -f "$STAGED" "${INSTALL_DIR}/wasmos"
+STAGED=""
+
+append_path_line() {
+    rc_file="$1"
+    line="$2"
+    mkdir -p "$(dirname "$rc_file")"
+    if [ -f "$rc_file" ] && grep -Fq "$INSTALL_DIR" "$rc_file"; then
+        return 1
+    fi
+    {
+        printf '\n# wasmos\n'
+        printf '%s\n' "$line"
+    } >> "$rc_file"
+    return 0
+}
+
+configure_shell_path() {
+    shell_name="$(basename "${SHELL:-}")"
+    updated=""
+    case "$shell_name" in
+        zsh)
+            rc="${ZDOTDIR:-$HOME}/.zshrc"
+            if append_path_line "$rc" "export PATH=\"${INSTALL_DIR}:\$PATH\""; then
+                updated="$rc"
+            fi
+            ;;
+        bash)
+            rc="$HOME/.bashrc"
+            if append_path_line "$rc" "export PATH=\"${INSTALL_DIR}:\$PATH\""; then
+                updated="$rc"
+            fi
+            if [ "$(uname -s)" = "Darwin" ] || [ -f "$HOME/.bash_profile" ]; then
+                if append_path_line "$HOME/.bash_profile" "export PATH=\"${INSTALL_DIR}:\$PATH\""; then
+                    updated="${updated:+${updated}, }$HOME/.bash_profile"
+                fi
+            fi
+            ;;
+        fish)
+            rc="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+            if append_path_line "$rc" "fish_add_path \"${INSTALL_DIR}\""; then
+                updated="$rc"
+            fi
+            ;;
+        *)
+            rc="$HOME/.profile"
+            if append_path_line "$rc" "export PATH=\"${INSTALL_DIR}:\$PATH\""; then
+                updated="$rc"
+            fi
+            ;;
+    esac
+
+    if [ -n "$updated" ]; then
+        echo ""
+        echo "==> Added ${INSTALL_DIR} to PATH in ${updated}"
+        if [ "$shell_name" = "fish" ]; then
+            echo "Restart your shell or run: source ${rc}"
+        else
+            echo "Restart your shell or run: export PATH=\"${INSTALL_DIR}:\$PATH\""
+        fi
+    else
+        echo ""
+        echo "To use wasmos in this shell now, run: export PATH=\"${INSTALL_DIR}:\$PATH\""
+    fi
+}
 
 echo ""
-echo "Installed $("${BIN_DIR}/wasmos" --version) to ${BIN_DIR}/wasmos"
+echo "Installed ${INSTALLED_VER} to ${INSTALL_DIR}/wasmos"
 
-case ":${PATH}:" in
-    *":${BIN_DIR}:"*) ;;
+case ":${PATH:-}:" in
+    *":${INSTALL_DIR}:"*) ;;
     *)
-        cat <<EOF
-
-Add ${BIN_DIR} to your PATH:
-  export PATH="${BIN_DIR}:\$PATH"
-EOF
+        if [ "$MODIFY_PATH" -eq 1 ]; then
+            configure_shell_path
+        else
+            echo "Add this directory to your PATH: ${INSTALL_DIR}"
+        fi
         ;;
 esac
