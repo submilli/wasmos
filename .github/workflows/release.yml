@@ -116,8 +116,26 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Assemble SHA256SUMS
+      - name: Assemble SHA256SUMS and stamp install scripts
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
+          python3 - <<'PY'
+          import os, pathlib
+
+          tag = os.environ["TAG"]
+          dist = pathlib.Path("dist")
+
+          sh = pathlib.Path("install.sh").read_text(encoding="utf-8")
+          sh = sh.replace('VERSION="${WASMOS_VERSION:-latest}"', f'VERSION="${{WASMOS_VERSION:-{tag}}}"')
+          out_sh = dist / "install.sh"
+          out_sh.write_text(sh, encoding="utf-8")
+          out_sh.chmod(0o755)
+
+          ps1 = pathlib.Path("install.ps1").read_text(encoding="utf-8")
+          ps1 = ps1.replace('{ "latest" }', f'{{ "{tag}" }}')
+          (dist / "install.ps1").write_text(ps1, encoding="utf-8")
+          PY
           cd dist
           cat wasmos-*.sha256 | sort > SHA256SUMS
           cat SHA256SUMS
@@ -142,4 +160,6 @@ jobs:
             dist/wasmos-*.zip \
             dist/wasmos-*.sha256 \
             dist/SHA256SUMS \
+            dist/install.sh \
+            dist/install.ps1 \
             --clobber
