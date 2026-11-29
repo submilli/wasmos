@@ -1,15 +1,22 @@
 //! `GOT.mem` / `GOT.func` / TLS relocation helpers, indirect-table slot allocation,
 //! DSO export extraction, and demand-page-preserving guest memory zeroing.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
-use wasmos_abi::{Errno, GuestAddr};
+use wasmos_abi::{DYN_BASE, Errno, GuestAddr};
 use wasmos_kernel::dylink::DylinkMetadata;
+use wasmos_kernel::signal::SIGSEGV;
 use wasmtime::{
     AsContextMut, Extern, Func, FuncType, Global, GlobalType, Instance, Memory, Module, Mutability,
     Ref, Store, Table, TypedFunc, Val, ValType,
 };
 
+use crate::error::{GuestFault, KernelBug};
+use crate::fault::{
+    HostTrap, VmResult, classify_instantiation_error, classify_resource_error,
+};
 use crate::memory::WASM_PAGE_SIZE;
 use crate::state::{DynamicProcessVm, StoreState};
 
@@ -60,7 +67,7 @@ pub(super) fn get_or_insert_got_global(
     store: &mut Store<StoreState>,
     map: &mut BTreeMap<String, Global>,
     sym_name: &str,
-) -> wasmtime::Result<Global> {
+) -> VmResult<Global> {
     if let Some(&existing) = map.get(sym_name) {
         return Ok(existing);
     }
@@ -68,7 +75,8 @@ pub(super) fn get_or_insert_got_global(
         &mut *store,
         GlobalType::new(ValType::I64, Mutability::Var),
         Val::I64(0),
-    )?;
+    )
+    .map_err(classify_resource_error)?;
     map.insert(sym_name.to_string(), created);
     Ok(created)
 }
@@ -78,22 +86,21 @@ pub(super) fn make_got_func_trampoline(
     fty: FuncType,
     got_g: Global,
     tab: Table,
-    sym_name: &str,
+    _sym_name: &str,
 ) -> Func {
-    let sym_owned = sym_name.to_string();
+    let expected_ty = fty.clone();
     Func::new(&mut *store, fty, move |mut caller, args, results| {
         let slot_i64 = got_g.get(&mut caller).i64().unwrap_or(0);
         let slot = u64::from_ne_bytes(slot_i64.to_ne_bytes());
         if slot == 0 {
-            return Err(wasmtime::Error::msg(format!(
-                "undefined symbol called: {sym_owned}"
-            )));
+            return Err(HostTrap::FaultSignal(SIGSEGV).into());
         }
         let Some(Ref::Func(Some(target))) = tab.get(&mut caller, slot) else {
-            return Err(wasmtime::Error::msg(format!(
-                "invalid GOT.func slot {slot} for {sym_owned}"
-            )));
+            return Err(HostTrap::FaultSignal(SIGSEGV).into());
         };
+        if !func_types_equal(&target.ty(&caller), &expected_ty) {
+            return Err(HostTrap::FaultSignal(SIGSEGV).into());
+        }
         target.call_on_fiber(&mut caller, args, results)
     })
 }
@@ -103,7 +110,11 @@ pub(super) fn extract_dso_tls_exports(
     instance: &Instance,
 ) -> DsoTlsExports {
     let tls_base = match instance.get_export(&mut *store, "__tls_base") {
-        Some(Extern::Global(g)) if g.ty(&*store).mutability() == Mutability::Var => Some(g),
+        Some(Extern::Global(g)) => {
+            let ty = g.ty(&*store);
+            (ty.mutability() == Mutability::Var && matches!(ty.content(), ValType::I64))
+                .then_some(g)
+        }
         _ => None,
     };
     let tls_size = match instance.get_export(&mut *store, "__tls_size") {
@@ -175,7 +186,7 @@ pub(super) async fn ensure_func_table_slot(
     def_idx: usize,
     sym_name: &str,
     func: Func,
-) -> Result<u64, String> {
+) -> VmResult<u64> {
     if let Some(&existing_slot) = dyn_state
         .modules
         .get(def_idx)
@@ -183,11 +194,14 @@ pub(super) async fn ensure_func_table_slot(
     {
         return Ok(existing_slot);
     }
+    if dyn_state.indirect_table.size(&*store) >= DYN_BASE {
+        return Err(GuestFault::enoexec("Indirect function table reached DYN_BASE").into());
+    }
     let slot = dyn_state
         .indirect_table
         .grow_async(&mut *store, 1, Ref::Func(Some(func)))
         .await
-        .map_err(|e| format!("Failed to grow indirect function table for {sym_name}: {e}"))?;
+        .map_err(classify_resource_error)?;
     if let Some(dso) = dyn_state.modules.get_mut(def_idx) {
         dso.func_slots.insert(sym_name.to_string(), slot);
     }
@@ -252,7 +266,7 @@ pub(super) async fn patch_got_globals_and_apply_relocs(
     combined_order: &[usize],
     cur_thread_tls_bases: &[i64],
     start_idx: usize,
-) -> Result<(), String> {
+) -> VmResult<()> {
     let got_mem_keys: Vec<(String, Global)> = dyn_state
         .got_mem
         .iter()
@@ -283,23 +297,20 @@ pub(super) async fn patch_got_globals_and_apply_relocs(
                     &mut *store,
                     Val::I64(i64::from_ne_bytes(slot.to_ne_bytes())),
                 )
-                .map_err(|e| format!("Failed setting GOT.func.{sym_name}: {e}"))?;
+                .map_err(KernelBug::Engine)?;
         }
     }
 
     for idx in start_idx..dyn_state.modules.len() {
-        let inst_opt = dyn_state
-            .modules
-            .get(idx)
-            .map(|m| (m.instance, m.path.clone()));
-        if let Some((inst, path)) = inst_opt {
+        let inst_opt = dyn_state.modules.get(idx).map(|m| m.instance);
+        if let Some(inst) = inst_opt {
             if let Ok(reloc_fn) =
                 inst.get_typed_func::<(), ()>(&mut *store, "__wasm_apply_data_relocs")
             {
                 reloc_fn
                     .call_async(&mut *store, ())
                     .await
-                    .map_err(|e| format!("Error applying data relocations in {path}: {e:#}"))?;
+                    .map_err(|e| classify_instantiation_error(store, e))?;
             }
         }
     }
@@ -313,7 +324,7 @@ async fn patch_single_got_mem(
     cur_thread_tls_bases: &[i64],
     sym_name: String,
     got_g: Global,
-) -> Result<(), String> {
+) -> VmResult<()> {
     if let Some((def_idx, offset, is_tls)) =
         dyn_state.resolve_data_in_order(&sym_name, combined_order)
     {
@@ -326,7 +337,7 @@ async fn patch_single_got_mem(
                     &mut *store,
                     Val::I64(i64::from_ne_bytes(addr.to_ne_bytes())),
                 )
-                .map_err(|e| format!("Failed setting TLS GOT.mem.{sym_name}: {e}"))?;
+                .map_err(KernelBug::Engine)?;
             let already_tracked = dyn_state
                 .tls_got_relocs
                 .iter()
@@ -343,7 +354,7 @@ async fn patch_single_got_mem(
                     &mut *store,
                     Val::I64(i64::from_ne_bytes(addr.to_ne_bytes())),
                 )
-                .map_err(|e| format!("Failed setting GOT.mem.{sym_name}: {e}"))?;
+                .map_err(KernelBug::Engine)?;
         }
     } else if let Some((def_idx, func)) = dyn_state.resolve_func_in_order(&sym_name, combined_order)
     {
@@ -354,7 +365,7 @@ async fn patch_single_got_mem(
                 &mut *store,
                 Val::I64(i64::from_ne_bytes(slot.to_ne_bytes())),
             )
-            .map_err(|e| format!("Failed setting GOT.mem.{sym_name}: {e}"))?;
+            .map_err(KernelBug::Engine)?;
     }
     Ok(())
 }

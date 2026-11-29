@@ -115,6 +115,7 @@ impl SyscallHarness {
                 thread_exit_code: None,
                 fork_requested: None,
                 clone_thread_requested: None,
+                clone_result: None,
                 dlopen_requested: None,
                 dlopen_result: None,
                 spawn_requested: None,

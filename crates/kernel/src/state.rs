@@ -112,6 +112,7 @@ pub struct ThreadEntry {
     pub thread_exit_code: Option<i32>,
     pub fork_requested: Option<ForkRequest>,
     pub clone_thread_requested: Option<ThreadCloneRequest>,
+    pub clone_result: Option<i64>,
     pub dlopen_requested: Option<DlopenRequest>,
     pub dlopen_result: Option<i64>,
     pub spawn_requested: Option<SpawnRequest>,
@@ -402,7 +403,8 @@ pub(crate) mod tests {
                 sig_blocked: 0, sig_pending: 0, clear_child_tid: 0, robust_list_head: 0,
                 wait_reason: None, block_state: SyscallBlockState::Fresh,
                 thread_exit_code: None, fork_requested: None,
-                clone_thread_requested: None, dlopen_requested: None, dlopen_result: None,
+                clone_thread_requested: None, clone_result: None,
+                dlopen_requested: None, dlopen_result: None,
                 spawn_requested: None, spawn_result: None,
             },
         );

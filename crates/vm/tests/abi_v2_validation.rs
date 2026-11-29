@@ -6,7 +6,7 @@ use wasmos_abi::{Errno, AT_HWCAP_RV64GC, DYN_BASE};
 use wasmos_kernel::net::NetworkConfig;
 use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{KernelError, VmRunConfig, WasmOs};
+use wasmos_vm::{GuestFault, KernelError, VmRunConfig, WasmOs};
 
 use wasm_builders::{
     push_dylink0_section, push_section, push_sleb, push_str, push_target_v2_section, push_uleb,
@@ -16,7 +16,10 @@ use wasm_builders::{
 fn assert_enoexec(os: &WasmOs, wasm: &[u8]) {
     assert!(matches!(
         os.compile(wasm),
-        Err(KernelError::InvalidBinary(Errno::Enoexec))
+        Err(KernelError::Guest(GuestFault::InvalidBinary {
+            errno: Errno::Enoexec,
+            ..
+        }))
     ));
 }
 

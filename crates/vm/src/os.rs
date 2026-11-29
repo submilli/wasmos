@@ -14,9 +14,10 @@ use wasmos_kernel::syscall::process::resolve_executable_or_shebang;
 use wasmos_kernel::vfs::{ProcView, Vfs};
 use wasmtime::{Cache, CacheConfig, Config, Engine, Module};
 
-use crate::error::{KernelError, RunOutput, VmInputEvent, VmRunConfig};
+use crate::error::{GuestFault, KernelBug, KernelError, RunOutput, VmInputEvent, VmRunConfig};
+use crate::fault::classify_compile_error;
 use crate::loader::{extract_target_header, validate_v2_module};
-use crate::scheduler::SessionInit;
+use crate::session::SessionInit;
 use crate::state::{EpochTickerInner, EpochTickerState};
 
 /// Single OS runtime factory (`1 VM run = 1 vCPU = 1 wasmtime::Store`).
@@ -101,14 +102,14 @@ impl WasmOs {
             let mut cache_cfg = CacheConfig::new();
             cache_cfg.with_directory(abs_dir);
             cache_cfg.with_baseline_compression_level(1);
-            let c = Cache::new(cache_cfg)?;
+            let c = Cache::new(cache_cfg).map_err(KernelBug::Engine)?;
             cfg.cache(Some(c.clone()));
             Some(c)
         } else {
             None
         };
 
-        let engine = Engine::new(&cfg)?;
+        let engine = Engine::new(&cfg).map_err(KernelBug::Engine)?;
         let budget = MemoryBudget::new(memory_limit_bytes);
         let ticker = Arc::new(EpochTickerInner {
             state: Mutex::new(EpochTickerState { active_runs: 0, shutdown: false }),
@@ -156,7 +157,7 @@ impl WasmOs {
     /// Parse and validate the `submilli.target` section and compile the Wasm module.
     pub fn compile(&self, wasm_bytes: &[u8]) -> Result<(Module, TargetHeader), KernelError> {
         let header = extract_target_header(wasm_bytes)?;
-        let module = Module::new(&self.engine, wasm_bytes)?;
+        let module = Module::new(&self.engine, wasm_bytes).map_err(classify_compile_error)?;
         validate_v2_module(wasm_bytes, &module)?;
         Ok((module, header))
     }
@@ -200,7 +201,12 @@ impl WasmOs {
         env: &[&str],
         stdin: &[u8],
     ) -> Result<RunOutput, KernelError> {
-        let enoent = || KernelError::InvalidBinary(Errno::Enoent);
+        let enoent = || {
+            KernelError::Guest(GuestFault::invalid_binary(
+                Errno::Enoent,
+                format!("unregistered executable `{path}`"),
+            ))
+        };
         let module = self.bins.get(path).cloned().ok_or_else(enoent)?;
         let wasm_bytes = self.bin_bytes.get(path).cloned().ok_or_else(enoent)?;
         self.run_module_with_vfs(SessionInit::batch(path, wasm_bytes, module, argv, env, stdin)).await
@@ -246,7 +252,12 @@ impl WasmOs {
         let (resolved_exe, final_argv, wasm_bytes) = resolve_executable_or_shebang(
             &vfs_probe, &config.workdir, &raw_prog, &config.argv, &config.env, &empty_view,
         )
-        .map_err(KernelError::InvalidBinary)?;
+        .map_err(|errno| {
+            KernelError::Guest(GuestFault::invalid_binary(
+                errno,
+                format!("failed to resolve `{raw_prog}`"),
+            ))
+        })?;
 
         let (root_module, _) = self.compile(&wasm_bytes)?;
         let argv_refs: Vec<&str> = final_argv.iter().map(String::as_str).collect();

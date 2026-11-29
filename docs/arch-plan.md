@@ -94,7 +94,7 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | M1-02 | The syscall seam | M | — | M1-01 | `done` |
 | M1-03 | Move every handler behind the seam | XL | — | M1-02 | `done` |
 | M1-04 | Split the crates | M | — | M1-03 | `done` |
-| M1-05 | The fault boundary | M | Fable 5.2 | M1-01 | `ready` |
+| M1-05 | The fault boundary | M | — | M1-01 | `done` |
 | M1-06 | The OS object holds the kernel | M | Fable 5.2 | M1-04 | `ready` |
 | M1-07 | Shared Linker and explicit imports | S | Opus 5.5 | M1-04 | `ready` |
 | M1-08 | Process VMs | L | Fable 5.2 | M1-06, M1-07 | `waiting` |
@@ -590,6 +590,11 @@ Repo: K · Depends: M1-03 · Model: Opus 5.5
 Repo: K · Depends: M1-01 · Model: Fable 5.2
 - **Do:** Split errors into guest faults and kernel bugs. Map traps to signals for the faulting process (arch §3.5). Remove every path where a guest-caused error propagates out of the scheduler.
 - **Done when:** a child that overflows its stack is reported to its parent as killed by `SIGSEGV`, and the OS continues.
+- **Outcome:** done on 2026-11-29.
+  - **Explicit `GuestFault` vs `KernelBug` split (`crates/vm/src/error.rs`, `fault.rs`):** replaced catch-all `KernelError::Wasmtime` / `ProcessFault` and removed blanket `From<wasmtime::Error>` / `From<wasmtime::MemoryAccessError>` conversions so every Wasmtime error is explicitly classified into `GuestFault` (`TrapSignal`, `InvalidBinary`, `OutOfMemory`) or `KernelBug` (`Invariant`, `Host`, `Engine`).
+  - **Trap-to-signal mapping (`crates/vm/src/fault.rs`):** implemented `trap_to_signal` and `classify_wasm_exec_error` per arch §3.5 (`MemoryOutOfBounds` / `TableOutOfBounds` / `IndirectCallToNull` / `BadSignature` / `StackOverflow` → `SIGSEGV`, `UnreachableCodeReached` / `AtomicWaitNonSharedMemory` → `SIGILL`, `IntegerDivisionByZero` / `IntegerOverflow` / `BadConversionToInteger` → `SIGFPE`, `HeapMisaligned` → `SIGBUS`, uncaught `ThrownException` / `UncaughtException` → `SIGABRT` with `RootScope` pending-exception cleanup), plus `HostTrap` sentinels for unresolved/mistyped `GOT.func` calls (`SIGSEGV`), `dyncall_*` stubs (`SIGILL`), and a 128-frame `max_wasm_entry_depth` cap on nested `call_on_fiber` entries (`SIGSEGV`).
+  - **Zero guest-fault escapes from the scheduler (`crates/vm/src/scheduler.rs`, `session.rs`, `lifecycle/`, `dylink/`):** `step_runnable_thread`, `handle_post_step`, and all post-boot lifecycle/dylink transitions return `Result<StepControl, KernelBug>` (enforced at compile time and in `architecture_guards.rs`). Post-unwind `execve` faults and trapping DSO relocations/TLS initializers terminate only the faulting process without double-recycling memory slots; `fork` OOM rewinds the parent with `-ENOMEM`; `SYS_thread_clone` setup failures reclaim VMAs and return negative errnos.
+  - **Verification (`crates/vm/tests/fault_boundary.rs`, `fault_boundary_lifecycle.rs`):** verified child Wasm call-stack and linear-stack overflows (including with `SIGSEGV` caught and masked, and under BusyBox `/bin/sh`), all 12 arch §3.5 trap classes plus post-exception `Store` reuse, PID 1 and multi-threaded child traps, post-unwind `execve` / `GOT.func` / `fork`-OOM faults, and `KernelBug::Host` propagation on broken entropy providers.
 
 ### M1-06 · The OS object holds the kernel `M`
 Repo: K · Depends: M1-04 · Model: Fable 5.2

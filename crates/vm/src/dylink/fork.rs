@@ -1,10 +1,12 @@
 //! `fork()` cloning of a `DynamicProcessVm` across a fresh `Memory` and `Table`.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use wasmos_abi::syscalls::LINUX_MODULE;
 use wasmos_abi::EXPORT_SIGNAL_POLL;
+use wasmos_abi::syscalls::LINUX_MODULE;
 use wasmos_kernel::dylink::DylinkMetadata;
 use wasmtime::{
     Extern, ExternType, Func, FuncType, Global, GlobalType, ImportType, Instance, Linker, Memory,
@@ -15,7 +17,10 @@ use super::reloc::{
     collect_dso_exports, ensure_func_table_slot, extract_dso_tls_exports, func_types_equal,
     get_or_insert_got_global, make_got_func_trampoline,
 };
-use crate::error::KernelError;
+use crate::error::{GuestFault, KernelBug};
+use crate::fault::{
+    VmError, VmResult, classify_instantiation_error, classify_resource_error,
+};
 use crate::loader::{dyncall_stub, is_dyncall_import};
 use crate::state::{DynamicProcessVm, LoadedDso, StoreState};
 
@@ -73,25 +78,28 @@ pub(crate) async fn clone_dynamic_state_for_fork(
     sp_i64: i64,
     kb_addr: u64,
     calling_dso_tls_bases: &[i64],
-) -> Result<DynamicProcessVm, KernelError> {
+) -> VmResult<DynamicProcessVm> {
     let snap = snapshot_parent_dyn_state(store, parent_pid)?;
 
     let child_sp = Global::new(
         &mut *store,
         GlobalType::new(ValType::I64, Mutability::Var),
         Val::I64(sp_i64),
-    )?;
+    )
+    .map_err(classify_resource_error)?;
     let child_kb = Global::new(
         &mut *store,
         GlobalType::new(ValType::I64, Mutability::Var),
         Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())),
-    )?;
+    )
+    .map_err(classify_resource_error)?;
     let child_table = Table::new_async(
         &mut *store,
         TableType::new64(RefType::FUNCREF, snap.table_size, None),
         Ref::Func(None),
     )
-    .await?;
+    .await
+    .map_err(classify_resource_error)?;
 
     let child_got_mem = clone_got_map(store, snap.got_mem_pairs)?;
     let child_got_func = clone_got_map(store, snap.got_func_pairs)?;
@@ -117,7 +125,9 @@ pub(crate) async fn clone_dynamic_state_for_fork(
     for &(slot, dso_idx, ref exp_name) in &snap.extra_table_slots {
         if let Some(cm) = ctx.child_modules.get(dso_idx) {
             if let Some(Extern::Func(f)) = cm.instance.get_export(&mut *store, exp_name) {
-                ctx.child_table.set(&mut *store, slot, Ref::Func(Some(f)))?;
+                ctx.child_table
+                    .set(&mut *store, slot, Ref::Func(Some(f)))
+                    .map_err(KernelBug::Engine)?;
             }
         }
     }
@@ -146,24 +156,24 @@ pub(crate) async fn clone_dynamic_state_for_fork(
         extra_table_slots: snap.extra_table_slots,
     };
 
-    resolve_unresolved_got_funcs(store, &mut child_dyn).await;
+    resolve_unresolved_got_funcs(store, &mut child_dyn).await?;
     Ok(child_dyn)
 }
 
 fn snapshot_parent_dyn_state(
     store: &Store<StoreState>,
     parent_pid: i32,
-) -> Result<ParentDynSnapshot, KernelError> {
+) -> Result<ParentDynSnapshot, KernelBug> {
     let vp = store
         .data()
         .vm
         .processes
         .get(&parent_pid)
-        .ok_or_else(|| KernelError::ProcessFault("missing parent process on fork".into()))?;
+        .ok_or(KernelBug::Invariant("missing parent process on fork"))?;
     let ds = vp
         .dyn_state
         .as_ref()
-        .ok_or_else(|| KernelError::ProcessFault("missing parent dyn_state".into()))?;
+        .ok_or(KernelBug::Invariant("missing parent dyn_state on fork"))?;
     let table_size = ds.indirect_table.size(store);
     let got_mem_pairs = ds.got_mem.iter().map(|(k, &g)| (k.clone(), g)).collect();
     let got_func_pairs = ds.got_func.iter().map(|(k, &g)| (k.clone(), g)).collect();
@@ -214,7 +224,7 @@ fn snapshot_parent_dyn_state(
 fn clone_got_map(
     store: &mut Store<StoreState>,
     pairs: Vec<(String, Global)>,
-) -> Result<BTreeMap<String, Global>, KernelError> {
+) -> VmResult<BTreeMap<String, Global>> {
     let mut out = BTreeMap::new();
     for (k, parent_g) in pairs {
         let val = parent_g.get(&mut *store);
@@ -222,7 +232,8 @@ fn clone_got_map(
             &mut *store,
             GlobalType::new(ValType::I64, Mutability::Var),
             val,
-        )?;
+        )
+        .map_err(classify_resource_error)?;
         out.insert(k, cg);
     }
     Ok(out)
@@ -234,17 +245,19 @@ async fn instantiate_forked_dso(
     ctx: &mut ChildForkCtx,
     spec: DsoCloneSpec,
     saved_tbase: i64,
-) -> Result<(), KernelError> {
+) -> VmResult<()> {
     let mem_base_g = Global::new(
         &mut *store,
         GlobalType::new(ValType::I64, Mutability::Const),
         Val::I64(i64::from_ne_bytes(spec.mem_base.to_ne_bytes())),
-    )?;
+    )
+    .map_err(classify_resource_error)?;
     let table_base_g = Global::new(
         &mut *store,
         GlobalType::new(ValType::I64, Mutability::Const),
         Val::I64(i64::from_ne_bytes(spec.table_base.to_ne_bytes())),
-    )?;
+    )
+    .map_err(classify_resource_error)?;
 
     let mut imports = Vec::with_capacity(spec.module.imports().len());
     for imp in spec.module.imports() {
@@ -258,12 +271,18 @@ async fn instantiate_forked_dso(
         imports.push(ext);
     }
 
-    let instance = Instance::new_async(&mut *store, &spec.module, &imports).await?;
+    let instance = Instance::new_async(&mut *store, &spec.module, &imports)
+        .await
+        .map_err(|e| classify_instantiation_error(store, e))?;
     let tls = extract_dso_tls_exports(store, &instance);
     if let Some(g) = tls.tls_base {
-        g.set(&mut *store, Val::I64(saved_tbase))?;
+        g.set(&mut *store, Val::I64(saved_tbase))
+            .map_err(KernelBug::Engine)?;
         if let Some(reloc_fn) = &tls.apply_global_tls_relocs_fn {
-            reloc_fn.call_async(&mut *store, ()).await?;
+            reloc_fn
+                .call_async(&mut *store, ())
+                .await
+                .map_err(|e| classify_instantiation_error(store, e))?;
         }
     }
 
@@ -303,7 +322,7 @@ fn resolve_fork_import(
     ctx: &mut ChildForkCtx,
     imp: &ImportType<'_>,
     (mem_base_g, table_base_g, handle): (Global, Global, u64),
-) -> Result<Extern, KernelError> {
+) -> VmResult<Extern> {
     let mod_name = imp.module();
     let sym_name = imp.name();
     match imp.ty() {
@@ -313,7 +332,7 @@ fn resolve_fork_import(
             let tag = if let Some(&existing) = ctx.child_tags.get(sym_name) {
                 existing
             } else {
-                let created = Tag::new(&mut *store, &tag_ty)?;
+                let created = Tag::new(&mut *store, &tag_ty).map_err(classify_resource_error)?;
                 ctx.child_tags.insert(sym_name.to_string(), created);
                 created
             };
@@ -343,9 +362,16 @@ fn resolve_fork_import(
             } else {
                 let zv = match gty.content() {
                     ValType::I32 => Val::I32(0),
-                    _ => Val::I64(0),
+                    ValType::I64 => Val::I64(0),
+                    _ => {
+                        return Err(GuestFault::enoexec(format!(
+                            "Unsupported global import {mod_name}.{sym_name}"
+                        ))
+                        .into());
+                    }
                 };
-                Ok(Extern::Global(Global::new(&mut *store, gty, zv)?))
+                let g = Global::new(&mut *store, gty, zv).map_err(classify_resource_error)?;
+                Ok(Extern::Global(g))
             }
         }
         ExternType::Func(fty) => {
@@ -412,7 +438,7 @@ fn find_direct_child_func(
 async fn resolve_unresolved_got_funcs(
     store: &mut Store<StoreState>,
     child_dyn: &mut DynamicProcessVm,
-) {
+) -> VmResult<()> {
     let mut full_order = child_dyn.global_order.clone();
     for i in (0..child_dyn.modules.len()).rev() {
         if !full_order.contains(&i) {
@@ -426,14 +452,19 @@ async fn resolve_unresolved_got_funcs(
         .collect();
     for (sym_name, got_g) in unresolved_funcs {
         if let Some((def_idx, func)) = child_dyn.resolve_func_in_order(&sym_name, &full_order) {
-            if let Ok(slot) =
-                ensure_func_table_slot(store, child_dyn, def_idx, &sym_name, func).await
-            {
-                let _ = got_g.set(
-                    &mut *store,
-                    Val::I64(i64::from_ne_bytes(slot.to_ne_bytes())),
-                );
+            match ensure_func_table_slot(store, child_dyn, def_idx, &sym_name, func).await {
+                Ok(slot) => {
+                    got_g
+                        .set(
+                            &mut *store,
+                            Val::I64(i64::from_ne_bytes(slot.to_ne_bytes())),
+                        )
+                        .map_err(KernelBug::Engine)?;
+                }
+                Err(VmError::Bug(bug)) => return Err(VmError::Bug(bug)),
+                Err(VmError::Guest(_)) => {}
             }
         }
     }
+    Ok(())
 }

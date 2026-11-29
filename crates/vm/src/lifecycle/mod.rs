@@ -1,24 +1,26 @@
 //! Process and thread lifecycle transitions (`execve`, `SYS_spawn`, thread exit, process exit).
 
+#![forbid(unsafe_code)]
+
 pub(crate) mod fork;
 pub(crate) mod threads;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use wasmos_abi::Errno;
 use wasmos_kernel::mem::GuestMemory;
 use wasmos_kernel::mm::insert_free_vma;
 use wasmos_kernel::state::{
     ExecRequest, KernelState, ProcessEntry, SpawnPgid, SpawnRequest, SpawnSid, ThreadEntry,
     ZombieChild,
 };
-use wasmos_kernel::syscall::seam::SyscallBlockState;
 use wasmos_kernel::sync::walk_robust_list;
 use wasmos_kernel::syscall::mm::flush_shared_mmaps_range_mem;
+use wasmos_kernel::syscall::seam::SyscallBlockState;
 use wasmtime::{Linker, Module, Store, TypedFunc};
 
-use crate::error::KernelError;
+use crate::error::{GuestFault, KernelBug};
+use crate::fault::{StepControl, VmError, VmResult, classify_resource_error};
 use crate::loader::{SpawnedImage, spawn_fresh_image};
 use crate::memory::{FORK_FRAME_BUF_BYTES, recycle_memory_slot, with_store_kernel_and_mem};
 use crate::state::{ProcessVm, StoreState, ThreadVm};
@@ -47,6 +49,7 @@ pub(super) fn build_thread_entry(
         thread_exit_code: None,
         fork_requested: None,
         clone_thread_requested: None,
+        clone_result: None,
         dlopen_requested: None,
         dlopen_result: None,
         spawn_requested: None,
@@ -80,7 +83,7 @@ async fn load_and_lookup_start(
     image: &ExecRequest,
     cwd: &str,
     module: &Module,
-) -> Result<(SpawnedImage, TypedFunc<(), ()>), KernelError> {
+) -> VmResult<(SpawnedImage, TypedFunc<(), ()>)> {
     let argv_refs: Vec<&str> = image.argv.iter().map(String::as_str).collect();
     let env_refs: Vec<&str> = image.env.iter().map(String::as_str).collect();
     let spawned = spawn_fresh_image(
@@ -98,9 +101,23 @@ async fn load_and_lookup_start(
         Ok(start_fn) => Ok((spawned, start_fn)),
         Err(_) => {
             recycle_memory_slot(store, spawned.memory).await?;
-            Err(KernelError::MissingExport("_start"))
+            Err(GuestFault::missing_export("_start").into())
         }
     }
+}
+
+async fn kill_faulted_exec(
+    store: &mut Store<StoreState>,
+    pid: i32,
+    fault: &GuestFault,
+) -> Result<StepControl, KernelBug> {
+    let sig = fault.termination_signal();
+    finish_process(store, pid, i32::from(sig)).await?;
+    Ok(if pid == 1 {
+        StepControl::ExitPid1
+    } else {
+        StepControl::Continue
+    })
 }
 
 /// Replaces `pid`'s address space, threads, and Wasm instance(s) with `req` (`SYS_execve`).
@@ -109,26 +126,24 @@ pub(crate) async fn exec_replace_process(
     store: &mut Store<StoreState>,
     pid: i32,
     req: ExecRequest,
-) -> Result<(), KernelError> {
-    let (old_mem, old_tids, cur_cwd, new_module) = {
+) -> Result<StepControl, KernelBug> {
+    let (old_mem, old_tids, cur_cwd, mod_res) = {
         let s = store.data_mut();
         let old_mem = s
             .vm
             .processes
-            .get(&pid)
+            .remove(&pid)
             .map(|vp| vp.memory)
-            .ok_or_else(|| KernelError::ProcessFault("missing process VM on execve".into()))?;
+            .ok_or(KernelBug::Invariant("missing process VM on execve"))?;
         let p = s
             .kernel
             .processes
             .get(&pid)
-            .ok_or_else(|| KernelError::ProcessFault("missing process on execve".into()))?;
+            .ok_or(KernelBug::Invariant("missing process on execve"))?;
         let (old_tids, cur_cwd) = (p.threads.clone(), p.cwd.clone());
-        let new_module = s
-            .vm
-            .resolve_compiled_module(&s.kernel.bin_bytes, &req.exe_path, &req.wasm_bytes)
-            .map_err(KernelError::InvalidBinary)?;
-        (old_mem, old_tids, cur_cwd, new_module)
+        let mod_res =
+            s.vm.resolve_compiled_module(&s.kernel.bin_bytes, &req.exe_path, &req.wasm_bytes);
+        (old_mem, old_tids, cur_cwd, mod_res)
     };
 
     with_store_kernel_and_mem(store, old_mem, |kernel, slice_mem| {
@@ -137,9 +152,28 @@ pub(crate) async fn exec_replace_process(
     abort_and_remove_threads(store, pid, &old_tids);
     recycle_memory_slot(store, old_mem).await?;
 
+    let new_module = match mod_res {
+        Ok(m) => m,
+        Err(VmError::Bug(bug)) => return Err(bug),
+        Err(VmError::Guest(fault)) => return kill_faulted_exec(store, pid, &fault).await,
+    };
+
     let (spawned, start_fn) =
-        load_and_lookup_start(linker, store, &req, &cur_cwd, &new_module).await?;
-    let new_fiber = store.spawn_task_fiber(start_fn, ())?;
+        match load_and_lookup_start(linker, store, &req, &cur_cwd, &new_module).await {
+            Ok(v) => v,
+            Err(VmError::Bug(bug)) => return Err(bug),
+            Err(VmError::Guest(fault)) => return kill_faulted_exec(store, pid, &fault).await,
+        };
+    let new_fiber = match store.spawn_task_fiber(start_fn, ()) {
+        Ok(fid) => fid,
+        Err(e) => {
+            recycle_memory_slot(store, spawned.memory).await?;
+            return match classify_resource_error(e) {
+                VmError::Bug(bug) => Err(bug),
+                VmError::Guest(fault) => kill_faulted_exec(store, pid, &fault).await,
+            };
+        }
+    };
 
     let is_dynamic = spawned.dyn_state.is_some();
     let state = store.data_mut();
@@ -148,7 +182,7 @@ pub(crate) async fn exec_replace_process(
         .kernel
         .processes
         .get(&pid)
-        .ok_or_else(|| KernelError::ProcessFault("missing process on execve".into()))?
+        .ok_or(KernelBug::Invariant("missing process on execve commit"))?
         .fds
         .iter()
         .filter(|(_, e)| e.cloexec)
@@ -176,7 +210,7 @@ pub(crate) async fn exec_replace_process(
         .kernel
         .processes
         .get_mut(&pid)
-        .ok_or_else(|| KernelError::ProcessFault("missing process on execve".into()))?;
+        .ok_or(KernelBug::Invariant("missing process on execve commit"))?;
     for (fd, _) in cloexec_fds {
         p.fds.remove(&fd);
     }
@@ -196,21 +230,14 @@ pub(crate) async fn exec_replace_process(
     p.exec_requested = None;
     state.vm.processes.insert(
         pid,
-        ProcessVm { module: new_module, memory: spawned.memory, dyn_state: spawned.dyn_state },
+        ProcessVm {
+            module: new_module,
+            memory: spawned.memory,
+            dyn_state: spawned.dyn_state,
+        },
     );
     state.kernel.enqueue_runnable(pid);
-    Ok(())
-}
-
-/// Maps image instantiation failures during `SYS_spawn` to the errno returned to userland.
-fn spawn_load_errno(err: &KernelError) -> Errno {
-    match err {
-        KernelError::InvalidBinary(errno) => *errno,
-        KernelError::OutOfMemory => Errno::Enomem,
-        KernelError::Wasmtime(e) if e.downcast_ref::<wasmtime::Trap>().is_some() => Errno::Enoexec,
-        KernelError::Wasmtime(_) => Errno::Enomem,
-        KernelError::MissingExport(_) | KernelError::ProcessFault(_) => Errno::Enoexec,
-    }
+    Ok(StepControl::Continue)
 }
 
 /// Finishes a `SYS_spawn` (`docs/abi.md` §9): loads the image prepared by `sys_spawn` into a
@@ -221,14 +248,23 @@ pub(crate) async fn spawn_new_process(
     parent_pid: i32,
     parent_tid: i32,
     req: SpawnRequest,
-) -> Result<(), KernelError> {
+) -> Result<(), KernelBug> {
     let finish = |k: &mut KernelState, ret: i64| {
         if let Some(t) = k.threads.get_mut(&parent_tid) {
             t.spawn_result = Some(ret);
         }
         k.enqueue_runnable(parent_tid);
     };
-    let SpawnRequest { image, fds, cwd, umask, sig_actions, sig_blocked, pgid, sid } = req;
+    let SpawnRequest {
+        image,
+        fds,
+        cwd,
+        umask,
+        sig_actions,
+        sig_blocked,
+        pgid,
+        sid,
+    } = req;
 
     let module_res = {
         let s = store.data_mut();
@@ -236,10 +272,14 @@ pub(crate) async fn spawn_new_process(
     };
     let module = match module_res {
         Ok(m) => m,
-        Err(errno) => {
+        Err(VmError::Bug(bug)) => {
+            store.data_mut().kernel.release_fd_table(fds);
+            return Err(bug);
+        }
+        Err(VmError::Guest(fault)) => {
             let k = &mut store.data_mut().kernel;
             k.release_fd_table(fds);
-            finish(k, errno.to_syscall_ret());
+            finish(k, fault.errno().to_syscall_ret());
             return Ok(());
         }
     };
@@ -247,15 +287,35 @@ pub(crate) async fn spawn_new_process(
     let (spawned, start_fn) = match load_and_lookup_start(linker, store, &image, &cwd, &module).await
     {
         Ok(v) => v,
-        Err(e) => {
-            let errno = spawn_load_errno(&e);
+        Err(VmError::Bug(bug)) => {
+            store.data_mut().kernel.release_fd_table(fds);
+            return Err(bug);
+        }
+        Err(VmError::Guest(fault)) => {
             let k = &mut store.data_mut().kernel;
             k.release_fd_table(fds);
-            finish(k, errno.to_syscall_ret());
+            finish(k, fault.errno().to_syscall_ret());
             return Ok(());
         }
     };
-    let fiber = store.spawn_task_fiber(start_fn, ())?;
+    let fiber = match store.spawn_task_fiber(start_fn, ()) {
+        Ok(fid) => fid,
+        Err(e) => {
+            recycle_memory_slot(store, spawned.memory).await?;
+            return match classify_resource_error(e) {
+                VmError::Bug(bug) => {
+                    store.data_mut().kernel.release_fd_table(fds);
+                    Err(bug)
+                }
+                VmError::Guest(fault) => {
+                    let k = &mut store.data_mut().kernel;
+                    k.release_fd_table(fds);
+                    finish(k, fault.errno().to_syscall_ret());
+                    Ok(())
+                }
+            };
+        }
+    };
 
     let is_dynamic = spawned.dyn_state.is_some();
     let s = store.data_mut();
@@ -314,7 +374,11 @@ pub(crate) async fn spawn_new_process(
     );
     s.vm.processes.insert(
         child,
-        ProcessVm { module, memory: spawned.memory, dyn_state: spawned.dyn_state },
+        ProcessVm {
+            module,
+            memory: spawned.memory,
+            dyn_state: spawned.dyn_state,
+        },
     );
     finish(&mut s.kernel, i64::from(child));
     s.kernel.enqueue_runnable(child);
@@ -327,7 +391,7 @@ pub(crate) async fn finish_single_thread(
     store: &mut Store<StoreState>,
     tid: i32,
     exit_code: i32,
-) -> Result<bool, KernelError> {
+) -> Result<bool, KernelBug> {
     let (removed_thread, removed_fiber) = {
         let s = store.data_mut();
         s.kernel.run_queue.retain(|&t| t != tid);
@@ -351,7 +415,9 @@ pub(crate) async fn finish_single_thread(
             p.threads.retain(|&t| t != tid);
             (p.mem_id, p.threads.is_empty())
         });
-        mem_opt.zip(k_opt).map(|(mem, (mem_id, is_last))| (mem, mem_id, is_last))
+        mem_opt
+            .zip(k_opt)
+            .map(|(mem, (mem_id, is_last))| (mem, mem_id, is_last))
     };
     let Some((mem, mem_id, is_last_thread)) = proc_info else {
         return Ok(false);
@@ -391,7 +457,7 @@ pub(crate) async fn finish_process(
     store: &mut Store<StoreState>,
     pid: i32,
     wait_status: i32,
-) -> Result<(), KernelError> {
+) -> Result<(), KernelBug> {
     if let Some(mem) = store.data().vm.processes.get(&pid).map(|vp| vp.memory) {
         with_store_kernel_and_mem(store, mem, |kernel, slice_mem| {
             let _ = flush_shared_mmaps_range_mem(kernel, slice_mem, pid, None);
@@ -417,7 +483,14 @@ pub(crate) async fn finish_process(
             child.ppid = 1;
         }
     }
-    k.zombies.insert(pid, ZombieChild { ppid: proc_entry.ppid, pgid: proc_entry.pgid, wait_status });
+    k.zombies.insert(
+        pid,
+        ZombieChild {
+            ppid: proc_entry.ppid,
+            pgid: proc_entry.pgid,
+            wait_status,
+        },
+    );
     k.wake_wait4_parent(proc_entry.ppid);
     Ok(())
 }

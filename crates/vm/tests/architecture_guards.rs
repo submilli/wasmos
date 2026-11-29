@@ -296,3 +296,35 @@ fn every_syscall_module_uses_syscall_ctx_without_suspending_or_engine_types() {
         }
     }
 }
+
+#[test]
+fn fault_boundary_prevents_guest_faults_and_raw_wasmtime_errors_from_escaping_scheduler() {
+    let root = workspace_root();
+    let error_rs = fs::read_to_string(root.join("crates/vm/src/error.rs"))
+        .unwrap_or_else(|e| panic!("read crates/vm/src/error.rs: {e}"));
+    for (idx, line) in error_rs.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        for forbidden in [
+            "From<wasmtime::Error>",
+            "From<wasmtime::MemoryAccessError>",
+            "From<GuestFault> for KernelBug",
+        ] {
+            assert!(
+                !trimmed.contains(forbidden),
+                "crates/vm/src/error.rs:{} must not define blanket `{forbidden}`",
+                idx.saturating_add(1)
+            );
+        }
+    }
+
+    let scheduler_rs = fs::read_to_string(root.join("crates/vm/src/scheduler.rs"))
+        .unwrap_or_else(|e| panic!("read crates/vm/src/scheduler.rs: {e}"));
+    assert!(
+        scheduler_rs.contains("async fn step_runnable_thread(")
+            && scheduler_rs.contains("-> Result<StepControl, KernelBug>"),
+        "scheduler step functions must return `Result<StepControl, KernelBug>` so guest faults cannot escape"
+    );
+}

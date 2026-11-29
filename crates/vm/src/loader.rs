@@ -1,5 +1,7 @@
 //! Static & `dylink.0` binary header validation, Wasm instantiation, and initial stack layout.
 
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 
 use wasmos_abi::linux::{
@@ -17,7 +19,10 @@ use wasmtime::{
     Mutability, Store, Val, ValType,
 };
 
-use crate::error::KernelError;
+use crate::error::{GuestFault, KernelBug};
+use crate::fault::{
+    HostTrap, VmResult, classify_instantiation_error, classify_resource_error,
+};
 use crate::memory::{
     FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, allocate_or_reuse_memory, bytes_to_pages,
     init_kernel_block_at, recycle_memory_slot,
@@ -39,47 +44,57 @@ pub(crate) struct SpawnedImage {
 }
 
 /// Parses and validates the `submilli.target` v2 custom section and rejects modules defining memory.
-pub fn extract_target_header(wasm: &[u8]) -> Result<TargetHeader, KernelError> {
-    let enoexec = || KernelError::InvalidBinary(Errno::Enoexec);
-    if wasm.get(..8).ok_or_else(enoexec)? != b"\0asm\x01\0\0\0" {
-        return Err(enoexec());
+pub fn extract_target_header(wasm: &[u8]) -> Result<TargetHeader, GuestFault> {
+    let enoexec = |msg: &'static str| GuestFault::invalid_binary(Errno::Enoexec, msg);
+    if wasm.get(..8).ok_or_else(|| enoexec("truncated Wasm header"))? != b"\0asm\x01\0\0\0" {
+        return Err(enoexec("invalid Wasm magic or version"));
     }
     let mut pos = 8_usize;
     let mut header: Option<TargetHeader> = None;
     while let Some(&sec_id) = wasm.get(pos) {
         pos = pos.saturating_add(1);
         let (sec_len_u64, next_pos) = read_uleb128(wasm, pos)?;
-        let sec_len = usize::try_from(sec_len_u64).map_err(|_| enoexec())?;
-        let sec_end = next_pos.checked_add(sec_len).ok_or_else(enoexec)?;
+        let sec_len = usize::try_from(sec_len_u64).map_err(|_| enoexec("section length overflow"))?;
+        let sec_end = next_pos
+            .checked_add(sec_len)
+            .ok_or_else(|| enoexec("section end overflow"))?;
         if sec_end > wasm.len() {
-            return Err(enoexec());
+            return Err(enoexec("truncated Wasm section"));
         }
         if sec_id == 0 {
             let (name_len_u64, name_start) = read_uleb128(wasm, next_pos)?;
-            let name_len = usize::try_from(name_len_u64).map_err(|_| enoexec())?;
-            let name_end = name_start.checked_add(name_len).ok_or_else(enoexec)?;
+            let name_len = usize::try_from(name_len_u64).map_err(|_| enoexec("custom name overflow"))?;
+            let name_end = name_start
+                .checked_add(name_len)
+                .ok_or_else(|| enoexec("custom name end overflow"))?;
             if name_end <= sec_end {
-                let name_bytes = wasm.get(name_start..name_end).ok_or_else(enoexec)?;
+                let name_bytes = wasm
+                    .get(name_start..name_end)
+                    .ok_or_else(|| enoexec("custom name out of bounds"))?;
                 if name_bytes == TARGET_SECTION_NAME.as_bytes() {
-                    let payload = wasm.get(name_end..sec_end).ok_or_else(enoexec)?;
-                    header = Some(TargetHeader::decode(payload).map_err(KernelError::InvalidBinary)?);
+                    let payload = wasm
+                        .get(name_end..sec_end)
+                        .ok_or_else(|| enoexec("target payload out of bounds"))?;
+                    let decoded = TargetHeader::decode(payload)
+                        .map_err(|e| GuestFault::invalid_binary(e, "invalid submilli.target header"))?;
+                    header = Some(decoded);
                 }
             }
         } else if sec_id == 5 {
             let (mem_count, _) = read_uleb128(wasm, next_pos)?;
             if mem_count > 0 {
-                return Err(enoexec());
+                return Err(enoexec("module defines its own memory instead of importing submilli.memory"));
             }
         }
         pos = sec_end;
     }
-    header.ok_or_else(enoexec)
+    header.ok_or_else(|| enoexec("missing submilli.target custom section"))
 }
 
 /// Validates ABI v2 module imports (`submilli.*`, `linux.SYS_*`) and function-table bounds.
-pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), KernelError> {
+pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), GuestFault> {
     let _ = wasm;
-    let enoexec = || KernelError::InvalidBinary(Errno::Enoexec);
+    let enoexec = |msg: &'static str| GuestFault::invalid_binary(Errno::Enoexec, msg);
     for imp in module.imports() {
         let (mod_name, sym_name) = (imp.module(), imp.name());
         match imp.ty() {
@@ -88,7 +103,7 @@ pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), KernelErro
                     || mty.is_shared()
                     || (mod_name == SUBMILLI_MODULE && sym_name != SUBMILLI_MEMORY_IMPORT)
                 {
-                    return Err(enoexec());
+                    return Err(enoexec("invalid imported memory type or name"));
                 }
             }
             ExternType::Table(tty) => {
@@ -96,7 +111,7 @@ pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), KernelErro
                     || mod_name == SUBMILLI_MODULE
                     || mod_name == LINUX_MODULE
                 {
-                    return Err(enoexec());
+                    return Err(enoexec("invalid imported table bounds or namespace"));
                 }
             }
             ExternType::Global(gty) => {
@@ -105,19 +120,20 @@ pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), KernelErro
                         || !matches!(gty.content(), ValType::I64)
                         || gty.mutability() != Mutability::Var
                     {
-                        return Err(enoexec());
+                        return Err(enoexec("invalid submilli.__kernel_block global import"));
                     }
                 } else if mod_name == LINUX_MODULE {
-                    return Err(enoexec());
+                    return Err(enoexec("unexpected global import from linux module"));
                 }
             }
             ExternType::Func(fty) => {
                 if mod_name == SUBMILLI_MODULE {
                     if !is_dyncall_import(mod_name, sym_name) {
-                        return Err(enoexec());
+                        return Err(enoexec("unknown submilli.* function import"));
                     }
                 } else if mod_name == LINUX_MODULE {
-                    let spec = lookup_by_import_name(sym_name).ok_or_else(enoexec)?;
+                    let spec = lookup_by_import_name(sym_name)
+                        .ok_or_else(|| enoexec("unknown linux.SYS_* import"))?;
                     let params_ok = fty.params().len() == spec.params.len()
                         && fty.params().zip(spec.params.iter()).all(|(actual, expected)| {
                             matches!(
@@ -128,13 +144,13 @@ pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), KernelErro
                     let results_ok =
                         fty.results().len() == 1 && matches!(fty.results().next(), Some(ValType::I64));
                     if !params_ok || !results_ok {
-                        return Err(enoexec());
+                        return Err(enoexec("mismatched linux.SYS_* signature"));
                     }
                 }
             }
             ExternType::Tag(_) => {
                 if mod_name == SUBMILLI_MODULE || mod_name == LINUX_MODULE {
-                    return Err(enoexec());
+                    return Err(enoexec("unexpected tag import from reserved namespace"));
                 }
             }
         }
@@ -142,23 +158,23 @@ pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), KernelErro
     for exp in module.exports() {
         if let ExternType::Table(tty) = exp.ty() {
             if tty.minimum() >= DYN_BASE {
-                return Err(enoexec());
+                return Err(enoexec("exported function table minimum >= DYN_BASE"));
             }
         }
     }
     Ok(())
 }
 
-fn read_uleb128(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), KernelError> {
+fn read_uleb128(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), GuestFault> {
     let mut val = 0_u64;
     let mut shift = 0_u32;
     loop {
         if shift >= 64 {
-            return Err(KernelError::InvalidBinary(Errno::Enoexec));
+            return Err(GuestFault::enoexec("ULEB128 overflow"));
         }
         let &byte = bytes
             .get(pos)
-            .ok_or(KernelError::InvalidBinary(Errno::Enoexec))?;
+            .ok_or_else(|| GuestFault::enoexec("truncated ULEB128"))?;
         pos = pos.saturating_add(1);
         val |= u64::from(byte & 0x7f) << shift;
         if (byte & 0x80) == 0 {
@@ -168,32 +184,46 @@ fn read_uleb128(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), KernelErro
     }
 }
 
-pub(crate) fn find_imported_memory_min(module: &Module) -> Result<u64, KernelError> {
+pub(crate) fn find_imported_memory_min(module: &Module) -> Result<u64, GuestFault> {
     for imp in module.imports() {
         if imp.module() == SUBMILLI_MODULE && imp.name() == SUBMILLI_MEMORY_IMPORT {
             if let ExternType::Memory(mty) = imp.ty() {
                 if !mty.is_64() || mty.is_shared() {
-                    return Err(KernelError::InvalidBinary(Errno::Enoexec));
+                    return Err(GuestFault::enoexec("submilli.memory must be unshared memory64"));
                 }
                 return Ok(mty.minimum());
             }
         }
     }
-    Err(KernelError::MissingExport("submilli.memory"))
+    Err(GuestFault::missing_export("submilli.memory"))
+}
+
+fn extract_mut_i64_export(
+    store: &mut Store<StoreState>,
+    instance: &Instance,
+    name: &'static str,
+) -> Result<Global, GuestFault> {
+    match instance.get_export(&mut *store, name) {
+        Some(Extern::Global(g)) => {
+            let ty = g.ty(&*store);
+            if ty.mutability() == Mutability::Var && matches!(ty.content(), ValType::I64) {
+                Ok(g)
+            } else {
+                Err(GuestFault::enoexec(format!(
+                    "exported global `{name}` must be mutable i64"
+                )))
+            }
+        }
+        _ => Err(GuestFault::missing_export(name)),
+    }
 }
 
 pub(crate) fn extract_process_globals(
     store: &mut Store<StoreState>,
     instance: &Instance,
-) -> Result<(Global, Global), KernelError> {
-    let tls_base = match instance.get_export(&mut *store, "__tls_base") {
-        Some(Extern::Global(g)) => g,
-        _ => return Err(KernelError::MissingExport("__tls_base")),
-    };
-    let stack_pointer = match instance.get_export(&mut *store, "__stack_pointer") {
-        Some(Extern::Global(g)) => g,
-        _ => return Err(KernelError::MissingExport("__stack_pointer")),
-    };
+) -> Result<(Global, Global), GuestFault> {
+    let tls_base = extract_mut_i64_export(store, instance, "__tls_base")?;
+    let stack_pointer = extract_mut_i64_export(store, instance, "__stack_pointer")?;
     Ok((tls_base, stack_pointer))
 }
 
@@ -204,14 +234,15 @@ pub(crate) fn write_initial_stack(
     argv: &[&str],
     env: &[&str],
     str_area_base: u64,
-) -> Result<u64, KernelError> {
-    let efault = |_| KernelError::InvalidBinary(Errno::Efault);
+) -> VmResult<u64> {
+    let efault = || GuestFault::invalid_binary(Errno::Efault, "initial stack write out of bounds");
     let mut str_cursor = str_area_base;
-    let mut push_cstr = |s: &str, store: &mut Store<StoreState>| -> Result<u64, KernelError> {
+    let mut push_cstr = |s: &str, store: &mut Store<StoreState>| -> Result<u64, GuestFault> {
         let ptr = str_cursor;
         let mut bytes = s.as_bytes().to_vec();
         bytes.push(0);
-        mem.write(&mut *store, usize::try_from(ptr).map_err(efault)?, &bytes)?;
+        let off = usize::try_from(ptr).map_err(|_| efault())?;
+        mem.write(&mut *store, off, &bytes).map_err(|_| efault())?;
         str_cursor = str_cursor.saturating_add(u64::try_from(bytes.len()).unwrap_or(0));
         Ok(ptr)
     };
@@ -232,10 +263,16 @@ pub(crate) fn write_initial_stack(
         .kernel
         .entropy
         .fill_bytes(&mut rand_seed)
-        .map_err(|e| KernelError::ProcessFault(format!("entropy provider failed: {e:?}")))?;
-    mem.write(&mut *store, usize::try_from(random_ptr).map_err(efault)?, &rand_seed)?;
+        .map_err(|e| KernelBug::Host(format!("entropy provider failed: {e:?}")))?;
+    let rand_off = usize::try_from(random_ptr).map_err(|_| efault())?;
+    mem.write(&mut *store, rand_off, &rand_seed)
+        .map_err(|_| efault())?;
     if str_cursor.saturating_sub(str_area_base) > INITIAL_STACK_RESERVE {
-        return Err(KernelError::InvalidBinary(Errno::E2big));
+        return Err(GuestFault::invalid_binary(
+            Errno::E2big,
+            "argv/env strings exceed initial stack reserve",
+        )
+        .into());
     }
 
     let mut words: Vec<u64> = Vec::new();
@@ -259,7 +296,8 @@ pub(crate) fn write_initial_stack(
         words.push(v);
     }
 
-    let sp_high = u64::from_ne_bytes(stack_pointer.get(&mut *store).i64().unwrap_or(0).to_ne_bytes());
+    let sp_high =
+        u64::from_ne_bytes(stack_pointer.get(&mut *store).i64().unwrap_or(0).to_ne_bytes());
     let vec_bytes_len = u64::try_from(words.len()).unwrap_or(0).saturating_mul(8);
     let sp_aligned = sp_high.saturating_sub(vec_bytes_len) & !15_u64;
 
@@ -267,18 +305,17 @@ pub(crate) fn write_initial_stack(
     for w in words {
         raw_vec.extend_from_slice(&w.to_le_bytes());
     }
-    mem.write(&mut *store, usize::try_from(sp_aligned).map_err(efault)?, &raw_vec)?;
+    let sp_off = usize::try_from(sp_aligned).map_err(|_| efault())?;
+    mem.write(&mut *store, sp_off, &raw_vec)
+        .map_err(|_| efault())?;
     Ok(sp_aligned)
 }
 
-/// Stub for `submilli.dyncall_<sig>` (`docs/abi.md` §12.1): terminates the process with `SIGILL`
-/// until the M4 RV64 interpreter is attached.
+/// Stub for `submilli.dyncall_<sig>` (`docs/abi.md` §12.1): terminates the faulting process
+/// with `SIGILL` until the M4 RV64 interpreter is attached.
 pub(crate) fn dyncall_stub(store: &mut Store<StoreState>, ty: FuncType) -> Func {
-    Func::new(store, ty, |mut caller, _args, _results| {
-        if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
-            p.group_exit_status = Some(i32::from(SIGILL));
-        }
-        Err(wasmtime::Error::msg("process_signal_terminated"))
+    Func::new(store, ty, |_caller, _args, _results| {
+        Err(HostTrap::FaultSignal(SIGILL).into())
     })
 }
 
@@ -292,15 +329,24 @@ pub(crate) async fn instantiate_with_memory(
     store: &mut Store<StoreState>,
     module: &Module,
     memory: Memory,
-) -> Result<(Instance, Option<Global>), KernelError> {
+) -> VmResult<(Instance, Option<Global>)> {
     linker.allow_shadowing(true);
-    linker.define(&*store, SUBMILLI_MODULE, SUBMILLI_MEMORY_IMPORT, memory)?;
+    linker
+        .define(&*store, SUBMILLI_MODULE, SUBMILLI_MEMORY_IMPORT, memory)
+        .map_err(KernelBug::Engine)?;
     let wants_kb = module
         .imports()
         .any(|imp| imp.module() == SUBMILLI_MODULE && imp.name() == SUBMILLI_KERNEL_BLOCK_IMPORT);
     let kb_global = if wants_kb {
-        let g = Global::new(&mut *store, GlobalType::new(ValType::I64, Mutability::Var), Val::I64(0))?;
-        linker.define(&*store, SUBMILLI_MODULE, SUBMILLI_KERNEL_BLOCK_IMPORT, g)?;
+        let g = Global::new(
+            &mut *store,
+            GlobalType::new(ValType::I64, Mutability::Var),
+            Val::I64(0),
+        )
+        .map_err(classify_resource_error)?;
+        linker
+            .define(&*store, SUBMILLI_MODULE, SUBMILLI_KERNEL_BLOCK_IMPORT, g)
+            .map_err(KernelBug::Engine)?;
         Some(g)
     } else {
         None
@@ -309,11 +355,16 @@ pub(crate) async fn instantiate_with_memory(
         if let ExternType::Func(ty) = imp.ty() {
             if is_dyncall_import(imp.module(), imp.name()) {
                 let stub = dyncall_stub(&mut *store, ty);
-                linker.define(&*store, SUBMILLI_MODULE, imp.name(), stub)?;
+                linker
+                    .define(&*store, SUBMILLI_MODULE, imp.name(), stub)
+                    .map_err(KernelBug::Engine)?;
             }
         }
     }
-    let instance = linker.instantiate_async(store, module).await?;
+    let instance = linker
+        .instantiate_async(&mut *store, module)
+        .await
+        .map_err(|e| classify_instantiation_error(store, e))?;
     Ok((instance, kb_global))
 }
 
@@ -327,7 +378,7 @@ pub(crate) async fn spawn_fresh_image(
     module: &Module,
     argv: &[&str],
     env: &[&str],
-) -> Result<SpawnedImage, KernelError> {
+) -> VmResult<SpawnedImage> {
     if has_dylink_section(&wasm_bytes) {
         return crate::dylink::spawn_dynamic_image(
             linker, store, exe_path, cwd, wasm_bytes, module, argv, env,
@@ -356,7 +407,7 @@ async fn load_static_image(
     init_pages: u64,
     argv: &[&str],
     env: &[&str],
-) -> Result<SpawnedImage, KernelError> {
+) -> VmResult<SpawnedImage> {
     let (instance, kb_global) = instantiate_with_memory(linker, &mut *store, module, mem).await?;
     let (tls_base, stack_pointer) = extract_process_globals(&mut *store, &instance)?;
 
@@ -367,7 +418,9 @@ async fn load_static_image(
 
     let sp_val = write_initial_stack(&mut *store, mem, &stack_pointer, argv, env, aux_page_base)?;
     let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
-    stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
+    stack_pointer
+        .set(&mut *store, Val::I64(sp_i64))
+        .map_err(KernelBug::Engine)?;
 
     let kb_addr = frame_buf_start;
     init_kernel_block_at(
@@ -378,7 +431,9 @@ async fn load_static_image(
         frame_buf_end,
     )?;
     if let Some(kb_global) = kb_global {
-        kb_global.set(&mut *store, Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())))?;
+        kb_global
+            .set(&mut *store, Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())))
+            .map_err(KernelBug::Engine)?;
     }
     Ok(SpawnedImage {
         memory: mem,

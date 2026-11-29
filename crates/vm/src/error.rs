@@ -1,44 +1,189 @@
-//! Public VM configuration, interactive host events, run outcomes, and error types.
+//! Public VM configuration, interactive host events, run outcomes, and fault/bug error split
+//! (`docs/arch.md` §3.5).
+//!
+//! Errors are partitioned strictly into:
+//! - [`GuestFault`]: caused by guest code, an invalid guest binary, or guest resource exhaustion.
+//!   Inside a running OS, guest faults never escape the scheduler — they become a fatal signal or
+//!   an `Errno` for that process. They surface in [`KernelError::Guest`] only when compiling or
+//!   booting PID 1's initial image before the scheduler loop starts.
+//! - [`KernelBug`]: broken kernel/VM invariant, host provider failure, or internal Wasmtime bug.
+//!   Ends the current OS run (`Faulted` in M7-02) without affecting other OSes.
+//!
+//! Blanket `From<wasmtime::Error>` conversions are intentionally absent so every Wasmtime error
+//! must be explicitly classified at its call site.
+
+#![forbid(unsafe_code)]
 
 use std::fmt;
 
 use wasmos_abi::Errno;
 use wasmos_kernel::net::NetworkConfig;
+use wasmos_kernel::signal::SIGSEGV;
 use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::{BaseImage, BindMount};
 
+/// A failure caused by guest actions, an untrusted guest binary, or per-OS resource limits
+/// (`docs/arch.md` §3.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuestFault {
+    /// Guest Wasm trapped or triggered a synchronous fault mapped to a fatal signal
+    /// (`SIGSEGV`, `SIGILL`, `SIGFPE`, `SIGBUS`, `SIGABRT`).
+    TrapSignal {
+        signal: u8,
+        detail: String,
+    },
+    /// Malformed binary, missing/mistyped export, missing shared library, or oversized `argv`
+    /// (`ENOEXEC`, `ENOENT`, `E2BIG`, `EFAULT`).
+    InvalidBinary {
+        errno: Errno,
+        detail: String,
+    },
+    /// Guest or per-OS resource/memory limit exceeded (`ENOMEM`).
+    OutOfMemory {
+        detail: String,
+    },
+}
+
+impl GuestFault {
+    #[must_use]
+    pub fn trap(signal: u8, detail: impl Into<String>) -> Self {
+        Self::TrapSignal {
+            signal,
+            detail: detail.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn invalid_binary(errno: Errno, detail: impl Into<String>) -> Self {
+        Self::InvalidBinary {
+            errno,
+            detail: detail.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn enoexec(detail: impl Into<String>) -> Self {
+        Self::invalid_binary(Errno::Enoexec, detail)
+    }
+
+    #[must_use]
+    pub fn missing_export(name: &'static str) -> Self {
+        Self::invalid_binary(
+            Errno::Enoexec,
+            format!("missing required guest export `{name}`"),
+        )
+    }
+
+    #[must_use]
+    pub fn oom(detail: impl Into<String>) -> Self {
+        Self::OutOfMemory {
+            detail: detail.into(),
+        }
+    }
+
+    /// Human-readable diagnostic message (also used for `dlerror()` buffers).
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::TrapSignal { detail, .. }
+            | Self::InvalidBinary { detail, .. }
+            | Self::OutOfMemory { detail } => detail,
+        }
+    }
+
+    /// Maps this guest fault to the `Errno` returned when the calling process can still receive
+    /// a synchronous error (`SYS_spawn`, `fork` child creation, `SYS_thread_clone` setup).
+    #[must_use]
+    pub const fn errno(&self) -> Errno {
+        match self {
+            Self::InvalidBinary { errno, .. } => *errno,
+            Self::OutOfMemory { .. } => Errno::Enomem,
+            Self::TrapSignal { .. } => Errno::Enoexec,
+        }
+    }
+
+    /// Maps this guest fault to the fatal termination signal used when a process is already past
+    /// its point of no return (Wasm trap, post-unwind `execve` failure, or late TLS setup).
+    #[must_use]
+    pub const fn termination_signal(&self) -> u8 {
+        match self {
+            Self::TrapSignal { signal, .. } => *signal,
+            Self::InvalidBinary { .. } | Self::OutOfMemory { .. } => SIGSEGV,
+        }
+    }
+}
+
+impl fmt::Display for GuestFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TrapSignal { signal, detail } => {
+                write!(f, "guest trap signal {signal}: {detail}")
+            }
+            Self::InvalidBinary { errno, detail } => {
+                write!(f, "invalid guest binary ({errno:?}): {detail}")
+            }
+            Self::OutOfMemory { detail } => write!(f, "OS memory budget exhausted: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for GuestFault {}
+
+/// Internal kernel/VM invariant violation, host provider error, or internal Wasmtime bug
+/// (`docs/arch.md` §3.5).
+#[derive(Debug)]
+pub enum KernelBug {
+    /// Broken invariant between `KernelState` and `VmState`.
+    Invariant(&'static str),
+    /// Host capability/provider failure (e.g. host CSPRNG failure, engine/cache creation error).
+    Host(String),
+    /// Unexpected internal error or `WasmtimeBug` reported by Wasmtime.
+    Engine(wasmtime::Error),
+}
+
+impl fmt::Display for KernelBug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invariant(msg) => write!(f, "kernel invariant violated: {msg}"),
+            Self::Host(msg) => write!(f, "host failure: {msg}"),
+            Self::Engine(e) => write!(f, "internal engine error: {e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for KernelBug {}
+
+/// Top-level error returned by [`crate::WasmOs`] construction, compilation, or pre-boot validation.
 #[derive(Debug)]
 pub enum KernelError {
-    Wasmtime(wasmtime::Error),
-    InvalidBinary(Errno),
-    MissingExport(&'static str),
-    OutOfMemory,
-    ProcessFault(String),
+    /// Guest-caused failure while validating, compiling, or booting PID 1's initial image.
+    Guest(GuestFault),
+    /// Kernel bug or host/engine failure (`Faulted`).
+    Bug(KernelBug),
 }
 
 impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Wasmtime(e) => write!(f, "wasmtime error: {e:#}"),
-            Self::InvalidBinary(errno) => write!(f, "invalid submilli binary: {errno:?}"),
-            Self::MissingExport(name) => write!(f, "missing required guest export `{name}`"),
-            Self::OutOfMemory => write!(f, "OS memory budget exhausted"),
-            Self::ProcessFault(msg) => write!(f, "guest process fault: {msg}"),
+            Self::Guest(g) => Display::fmt(g, f),
+            Self::Bug(b) => Display::fmt(b, f),
         }
     }
 }
 
+use fmt::Display;
+
 impl std::error::Error for KernelError {}
 
-impl From<wasmtime::Error> for KernelError {
-    fn from(value: wasmtime::Error) -> Self {
-        Self::Wasmtime(value)
+impl From<GuestFault> for KernelError {
+    fn from(value: GuestFault) -> Self {
+        Self::Guest(value)
     }
 }
 
-impl From<wasmtime::MemoryAccessError> for KernelError {
-    fn from(_value: wasmtime::MemoryAccessError) -> Self {
-        Self::InvalidBinary(Errno::Efault)
+impl From<KernelBug> for KernelError {
+    fn from(value: KernelBug) -> Self {
+        Self::Bug(value)
     }
 }
 

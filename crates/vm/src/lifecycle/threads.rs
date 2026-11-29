@@ -1,13 +1,18 @@
 //! Thread creation (`SYS_thread_clone`) and entry-fiber spawning for static and dynamic processes.
 
+#![forbid(unsafe_code)]
+
 use wasmos_abi::{GuestAddr, kernel_block};
 use wasmos_kernel::mem::GuestMemory;
-use wasmos_kernel::mm::take_free_vma;
+use wasmos_kernel::mm::{insert_free_vma, take_free_vma};
 use wasmos_kernel::state::ThreadCloneRequest;
 use wasmtime::{Global, Instance, Linker, Memory, Module, Store, TypedFunc, Val};
 
-use super::build_thread_entry;
-use crate::error::KernelError;
+use super::{build_thread_entry, finish_process};
+use crate::error::{GuestFault, KernelBug};
+use crate::fault::{
+    StepControl, VmError, VmResult, classify_resource_error, classify_wasm_exec_error,
+};
 use crate::loader::{extract_process_globals, instantiate_with_memory};
 use crate::memory::{
     FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, bytes_to_pages, init_kernel_block_at,
@@ -64,7 +69,7 @@ async fn init_dynamic_cloned_thread(
     frame_buf_start: u64,
     sp_i64: i64,
     boot_ptr: i64,
-) -> Result<ClonedThreadVmInit, KernelError> {
+) -> VmResult<ClonedThreadVmInit> {
     let kb_addr = frame_buf_start;
     init_kernel_block_at(
         &mut *store,
@@ -80,19 +85,19 @@ async fn init_dynamic_cloned_thread(
             .vm
             .processes
             .get(&pid)
-            .ok_or_else(|| KernelError::ProcessFault("missing process VM on thread clone".into()))?;
+            .ok_or(KernelBug::Invariant("missing process VM on thread clone"))?;
         let ds = vp
             .dyn_state
             .as_ref()
-            .ok_or_else(|| KernelError::ProcessFault("missing dynamic state".into()))?;
+            .ok_or(KernelBug::Invariant("missing dynamic state on thread clone"))?;
         let entry_idx = ds
             .find_thread_entry_dso()
-            .ok_or(KernelError::MissingExport("__submilli_thread_start"))?;
+            .ok_or_else(|| GuestFault::missing_export("__submilli_thread_start"))?;
         let libc_inst = ds
             .modules
             .get(entry_idx)
             .map(|m| m.instance)
-            .ok_or(KernelError::MissingExport("__submilli_thread_start"))?;
+            .ok_or_else(|| GuestFault::missing_export("__submilli_thread_start"))?;
         let specs: Vec<DsoTlsInitSpec> = ds
             .modules
             .iter()
@@ -121,7 +126,9 @@ async fn init_dynamic_cloned_thread(
             zero_dirty_range(&mut *store, mem, addr, alloc_bytes);
             addr
         } else {
-            let old_pages = kernel_memory_grow_async(store, mem, pages).await?;
+            let old_pages = kernel_memory_grow_async(store, mem, pages)
+                .await
+                .map_err(classify_resource_error)?;
             old_pages.saturating_mul(WASM_PAGE_SIZE)
         };
         (base, Some((base, alloc_bytes)))
@@ -129,35 +136,61 @@ async fn init_dynamic_cloned_thread(
         (0, None)
     };
 
-    let mut dso_tls_bases = Vec::with_capacity(dso_tls_specs.len());
-    for (idx, (tls_global_opt, tls_sz, tls_al, init_fn_opt)) in dso_tls_specs.into_iter().enumerate()
-    {
-        if tls_sz == 0 {
-            dso_tls_bases.push(0);
-            continue;
+    let init_res: VmResult<(Vec<i64>, u64)> = async {
+        let mut dso_tls_bases = Vec::with_capacity(dso_tls_specs.len());
+        for (idx, (tls_global_opt, tls_sz, tls_al, init_fn_opt)) in
+            dso_tls_specs.into_iter().enumerate()
+        {
+            if tls_sz == 0 {
+                dso_tls_bases.push(0);
+                continue;
+            }
+            let target_u64 = if idx == thread_entry_idx && wasm_tls != 0 {
+                wasm_tls
+            } else {
+                extra_cursor = align_up_pow2(extra_cursor, tls_al.max(16));
+                let cur = extra_cursor;
+                extra_cursor = extra_cursor.saturating_add(tls_sz);
+                cur
+            };
+            let target_i64 = i64::from_ne_bytes(target_u64.to_ne_bytes());
+            if let Some(g) = tls_global_opt {
+                g.set(&mut *store, Val::I64(target_i64))
+                    .map_err(KernelBug::Engine)?;
+            }
+            if let Some(init_fn) = init_fn_opt {
+                if let Err(e) = init_fn.call_async(&mut *store, target_i64).await {
+                    let sig = classify_wasm_exec_error(store, e)?;
+                    return Err(GuestFault::trap(sig, "__wasm_init_tls trapped").into());
+                }
+            }
+            dso_tls_bases.push(target_i64);
         }
-        let target_u64 = if idx == thread_entry_idx && wasm_tls != 0 {
-            wasm_tls
-        } else {
-            extra_cursor = align_up_pow2(extra_cursor, tls_al.max(16));
-            let cur = extra_cursor;
-            extra_cursor = extra_cursor.saturating_add(tls_sz);
-            cur
-        };
-        let target_i64 = i64::from_ne_bytes(target_u64.to_ne_bytes());
-        if let Some(g) = tls_global_opt {
-            g.set(&mut *store, Val::I64(target_i64))?;
-        }
-        if let Some(init_fn) = init_fn_opt {
-            init_fn.call_async(&mut *store, target_i64).await?;
-        }
-        dso_tls_bases.push(target_i64);
+
+        stack_pointer
+            .set(&mut *store, Val::I64(sp_i64))
+            .map_err(KernelBug::Engine)?;
+        kernel_block_ptr
+            .set(&mut *store, Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())))
+            .map_err(KernelBug::Engine)?;
+
+        let child_fiber = spawn_entry_fiber(store, &libc_instance, Some(boot_ptr))?;
+        Ok((dso_tls_bases, child_fiber))
     }
+    .await;
 
-    stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
-    kernel_block_ptr.set(&mut *store, Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())))?;
+    let (dso_tls_bases, child_fiber) = match init_res {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some((vma_addr, vma_len)) = extra_tls_vma {
+                if let Some(p) = store.data_mut().kernel.processes.get_mut(&pid) {
+                    insert_free_vma(&mut p.free_vmas, vma_addr, vma_len);
+                }
+            }
+            return Err(e);
+        }
+    };
 
-    let child_fiber = spawn_entry_fiber(store, &libc_instance, Some(boot_ptr))?;
     Ok(ClonedThreadVmInit {
         kb_addr,
         extra_tls_vma,
@@ -178,10 +211,12 @@ async fn init_static_cloned_thread(
     frame_buf_start: u64,
     sp_i64: i64,
     boot_ptr: i64,
-) -> Result<ClonedThreadVmInit, KernelError> {
+) -> VmResult<ClonedThreadVmInit> {
     let (instance, kb_global) = instantiate_with_memory(linker, &mut *store, &module, mem).await?;
     let (tls_base, stack_pointer) = extract_process_globals(&mut *store, &instance)?;
-    stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
+    stack_pointer
+        .set(&mut *store, Val::I64(sp_i64))
+        .map_err(KernelBug::Engine)?;
     let static_kb_addr = frame_buf_start;
     init_kernel_block_at(
         &mut *store,
@@ -191,15 +226,22 @@ async fn init_static_cloned_thread(
         frame_buf_start.saturating_add(FORK_FRAME_BUF_BYTES),
     )?;
     if let Some(g) = kb_global {
-        g.set(&mut *store, Val::I64(i64::from_ne_bytes(static_kb_addr.to_ne_bytes())))?;
+        g.set(
+            &mut *store,
+            Val::I64(i64::from_ne_bytes(static_kb_addr.to_ne_bytes())),
+        )
+        .map_err(KernelBug::Engine)?;
     }
 
     if wasm_tls != 0 {
         let init_tls_fn = instance
             .get_typed_func::<i64, ()>(&mut *store, "__wasm_init_tls")
-            .map_err(|_| KernelError::MissingExport("__wasm_init_tls"))?;
+            .map_err(|_| GuestFault::missing_export("__wasm_init_tls"))?;
         let wasm_tls_i64 = i64::from_ne_bytes(wasm_tls.to_ne_bytes());
-        init_tls_fn.call_async(&mut *store, wasm_tls_i64).await?;
+        if let Err(e) = init_tls_fn.call_async(&mut *store, wasm_tls_i64).await {
+            let sig = classify_wasm_exec_error(store, e)?;
+            return Err(GuestFault::trap(sig, "__wasm_init_tls trapped").into());
+        }
     }
 
     let child_fiber = spawn_entry_fiber(store, &instance, Some(boot_ptr))?;
@@ -213,6 +255,25 @@ async fn init_static_cloned_thread(
     })
 }
 
+fn fail_thread_clone(
+    store: &mut Store<StoreState>,
+    pid: i32,
+    parent_tid: i32,
+    reclaim_fb: Option<u64>,
+    fault: &GuestFault,
+) {
+    let s = store.data_mut();
+    if let Some(fb_addr) = reclaim_fb {
+        if let Some(p) = s.kernel.processes.get_mut(&pid) {
+            insert_free_vma(&mut p.free_vmas, fb_addr, FORK_FRAME_BUF_BYTES);
+        }
+    }
+    if let Some(t) = s.kernel.threads.get_mut(&parent_tid) {
+        t.clone_result = Some(fault.errno().to_syscall_ret());
+    }
+    s.kernel.enqueue_runnable(parent_tid);
+}
+
 /// Spawns a new OS thread inside `pid`'s shared linear memory (`SYS_thread_clone`).
 pub(crate) async fn spawn_cloned_thread(
     linker: &mut Linker<StoreState>,
@@ -220,14 +281,14 @@ pub(crate) async fn spawn_cloned_thread(
     pid: i32,
     parent_tid: i32,
     req: ThreadCloneRequest,
-) -> Result<(), KernelError> {
+) -> Result<StepControl, KernelBug> {
     let (module, mem, parent_blocked, is_dynamic) = {
         let s = store.data();
         let vp = s
             .vm
             .processes
             .get(&pid)
-            .ok_or_else(|| KernelError::ProcessFault("missing process VM on thread clone".into()))?;
+            .ok_or(KernelBug::Invariant("missing process VM on thread clone"))?;
         let sig_blocked = s.kernel.threads.get(&parent_tid).map_or(0, |t| t.sig_blocked);
         (vp.module.clone(), vp.memory, sig_blocked, vp.dyn_state.is_some())
     };
@@ -252,12 +313,22 @@ pub(crate) async fn spawn_cloned_thread(
         addr
     } else {
         let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
-        let old_pages = kernel_memory_grow_async(store, mem, fb_pages).await?;
-        old_pages.saturating_mul(WASM_PAGE_SIZE)
+        match kernel_memory_grow_async(store, mem, fb_pages).await {
+            Ok(old_pages) => old_pages.saturating_mul(WASM_PAGE_SIZE),
+            Err(e) => {
+                return match classify_resource_error(e) {
+                    VmError::Bug(bug) => Err(bug),
+                    VmError::Guest(fault) => {
+                        fail_thread_clone(store, pid, parent_tid, None, &fault);
+                        Ok(StepControl::Continue)
+                    }
+                };
+            }
+        }
     };
     let sp_i64 = i64::from_ne_bytes(req.sp.to_ne_bytes());
 
-    let init = if is_dynamic {
+    let init_res = if is_dynamic {
         init_dynamic_cloned_thread(
             store,
             pid,
@@ -267,7 +338,7 @@ pub(crate) async fn spawn_cloned_thread(
             sp_i64,
             req.boot_ptr,
         )
-        .await?
+        .await
     } else {
         init_static_cloned_thread(
             linker,
@@ -279,7 +350,24 @@ pub(crate) async fn spawn_cloned_thread(
             sp_i64,
             req.boot_ptr,
         )
-        .await?
+        .await
+    };
+
+    let init = match init_res {
+        Ok(v) => v,
+        Err(VmError::Bug(bug)) => return Err(bug),
+        Err(VmError::Guest(GuestFault::TrapSignal { signal, .. })) => {
+            finish_process(store, pid, i32::from(signal)).await?;
+            return Ok(if pid == 1 {
+                StepControl::ExitPid1
+            } else {
+                StepControl::Continue
+            });
+        }
+        Err(VmError::Guest(fault)) => {
+            fail_thread_clone(store, pid, parent_tid, Some(frame_buf_start), &fault);
+            return Ok(StepControl::Continue);
+        }
     };
 
     let s = store.data_mut();
@@ -309,9 +397,12 @@ pub(crate) async fn spawn_cloned_thread(
     if let Some(p) = s.kernel.processes.get_mut(&pid) {
         p.threads.push(req.child_tid);
     }
+    if let Some(pt) = s.kernel.threads.get_mut(&parent_tid) {
+        pt.clone_result = Some(i64::from(req.child_tid));
+    }
     s.kernel.enqueue_runnable(req.child_tid);
     s.kernel.enqueue_runnable(parent_tid);
-    Ok(())
+    Ok(StepControl::Continue)
 }
 
 /// Spawns a task fiber invoking `_start()` or `__submilli_thread_start(boot_ptr)` on `instance`.
@@ -319,17 +410,21 @@ pub(crate) fn spawn_entry_fiber(
     store: &mut Store<StoreState>,
     instance: &Instance,
     entry_boot_ptr: Option<i64>,
-) -> Result<u64, KernelError> {
+) -> VmResult<u64> {
     if let Some(boot_ptr) = entry_boot_ptr {
         let f = instance
             .get_typed_func::<i64, ()>(&mut *store, "__submilli_thread_start")
-            .map_err(|_| KernelError::MissingExport("__submilli_thread_start"))?;
-        Ok(store.spawn_task_fiber(f, boot_ptr)?)
+            .map_err(|_| GuestFault::missing_export("__submilli_thread_start"))?;
+        store
+            .spawn_task_fiber(f, boot_ptr)
+            .map_err(classify_resource_error)
     } else {
         let f = instance
             .get_typed_func::<(), ()>(&mut *store, "_start")
-            .map_err(|_| KernelError::MissingExport("_start"))?;
-        Ok(store.spawn_task_fiber(f, ())?)
+            .map_err(|_| GuestFault::missing_export("_start"))?;
+        store
+            .spawn_task_fiber(f, ())
+            .map_err(classify_resource_error)
     }
 }
 
@@ -338,25 +433,25 @@ pub(crate) fn spawn_dynamic_entry_fiber(
     store: &mut Store<StoreState>,
     dyn_state: &DynamicProcessVm,
     entry_boot_ptr: Option<i64>,
-) -> Result<u64, KernelError> {
+) -> VmResult<u64> {
     let inst = if entry_boot_ptr.is_some() {
         let idx = dyn_state
             .find_thread_entry_dso()
-            .ok_or(KernelError::MissingExport("__submilli_thread_start"))?;
+            .ok_or_else(|| GuestFault::missing_export("__submilli_thread_start"))?;
         dyn_state
             .modules
             .get(idx)
             .map(|m| m.instance)
-            .ok_or(KernelError::MissingExport("__submilli_thread_start"))?
+            .ok_or_else(|| GuestFault::missing_export("__submilli_thread_start"))?
     } else {
         let main_idx = dyn_state
             .find_by_handle(1)
-            .ok_or(KernelError::MissingExport("_start"))?;
+            .ok_or_else(|| GuestFault::missing_export("_start"))?;
         dyn_state
             .modules
             .get(main_idx)
             .map(|m| m.instance)
-            .ok_or(KernelError::MissingExport("_start"))?
+            .ok_or_else(|| GuestFault::missing_export("_start"))?
     };
     spawn_entry_fiber(store, &inst, entry_boot_ptr)
 }

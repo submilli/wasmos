@@ -1,6 +1,8 @@
 //! WebAssembly `dylink.0` dynamic linker runtime: initial PIE/dynamic image boot
 //! and per-thread TLS / `__stack_pointer` context switching.
 
+#![forbid(unsafe_code)]
+
 mod batch;
 pub(crate) mod dlfcn;
 mod dlopen;
@@ -18,13 +20,14 @@ use wasmtime::{
     TypedFunc, Val, ValType,
 };
 
-use self::batch::{instantiate_and_link_dso_batch, BatchLinkConfig, DsoBatchItem};
-use self::topo::{collect_needed_topological, DiscoveredDso, TopoRoot};
-use crate::error::KernelError;
-use crate::loader::{write_initial_stack, SpawnedImage};
+use self::batch::{BatchLinkConfig, DsoBatchItem, instantiate_and_link_dso_batch};
+use self::topo::{DiscoveredDso, TopoRoot, collect_needed_topological};
+use crate::error::{GuestFault, KernelBug};
+use crate::fault::{VmResult, classify_resource_error, classify_wasm_exec_error};
+use crate::loader::{SpawnedImage, write_initial_stack};
 use crate::memory::{
-    align_up_pow2, allocate_or_reuse_memory, bytes_to_pages, init_kernel_block_at,
-    kernel_memory_grow_async, recycle_memory_slot, FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE,
+    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, allocate_or_reuse_memory, bytes_to_pages,
+    init_kernel_block_at, kernel_memory_grow_async, recycle_memory_slot,
 };
 use crate::state::{DynamicProcessVm, StoreState};
 
@@ -38,7 +41,7 @@ pub(crate) async fn activate_thread_before_step(
     store: &mut Store<StoreState>,
     pid: i32,
     tid: i32,
-) -> Result<(), KernelError> {
+) -> VmResult<()> {
     allocate_missing_thread_tls(store, pid, tid).await?;
     restore_thread_globals_and_tls(store, pid, tid).await
 }
@@ -47,7 +50,7 @@ async fn allocate_missing_thread_tls(
     store: &mut Store<StoreState>,
     pid: i32,
     tid: i32,
-) -> Result<(), KernelError> {
+) -> VmResult<()> {
     let missing_tls = {
         let s = store.data();
         let Some(vp) = s.vm.processes.get(&pid) else {
@@ -85,7 +88,9 @@ async fn allocate_missing_thread_tls(
     }
     let mut cursor = if total_bytes > 0 {
         let pages = bytes_to_pages(total_bytes).max(1);
-        let old_pages = kernel_memory_grow_async(store, mem, pages).await?;
+        let old_pages = kernel_memory_grow_async(store, mem, pages)
+            .await
+            .map_err(classify_resource_error)?;
         old_pages.saturating_mul(WASM_PAGE_SIZE)
     } else {
         0
@@ -101,10 +106,14 @@ async fn allocate_missing_thread_tls(
         cursor = cursor.saturating_add(sz);
         let ptr_i64 = i64::from_ne_bytes(ptr.to_ne_bytes());
         if let Some(g) = g_opt {
-            g.set(&mut *store, Val::I64(ptr_i64))?;
+            g.set(&mut *store, Val::I64(ptr_i64))
+                .map_err(KernelBug::Engine)?;
         }
         if let Some(init_fn) = init_opt {
-            init_fn.call_async(&mut *store, ptr_i64).await?;
+            if let Err(e) = init_fn.call_async(&mut *store, ptr_i64).await {
+                let sig = classify_wasm_exec_error(store, e)?;
+                return Err(GuestFault::trap(sig, "__wasm_init_tls trapped").into());
+            }
         }
         new_bases.push(ptr_i64);
     }
@@ -118,7 +127,7 @@ async fn restore_thread_globals_and_tls(
     store: &mut Store<StoreState>,
     pid: i32,
     tid: i32,
-) -> Result<(), KernelError> {
+) -> VmResult<()> {
     let snapshot = {
         let s = store.data();
         let Some(vp) = s.vm.processes.get(&pid) else {
@@ -166,20 +175,30 @@ async fn restore_thread_globals_and_tls(
     };
 
     let (sp_g, saved_sp, kb_g, kb_i64, dso_globals, tls_relocs) = snapshot;
-    sp_g.set(&mut *store, Val::I64(saved_sp))?;
-    kb_g.set(&mut *store, Val::I64(kb_i64))?;
+    sp_g.set(&mut *store, Val::I64(saved_sp))
+        .map_err(KernelBug::Engine)?;
+    kb_g.set(&mut *store, Val::I64(kb_i64))
+        .map_err(KernelBug::Engine)?;
     for (g_opt, reloc_fn_opt, tbase) in dso_globals {
         if let Some(g) = g_opt {
             if g.get(&mut *store).i64() != Some(tbase) {
-                g.set(&mut *store, Val::I64(tbase))?;
+                g.set(&mut *store, Val::I64(tbase))
+                    .map_err(KernelBug::Engine)?;
                 if let Some(reloc_fn) = reloc_fn_opt {
-                    reloc_fn.call_async(&mut *store, ()).await?;
+                    if let Err(e) = reloc_fn.call_async(&mut *store, ()).await {
+                        let sig = classify_wasm_exec_error(store, e)?;
+                        return Err(
+                            GuestFault::trap(sig, "__wasm_apply_global_tls_relocs trapped").into(),
+                        );
+                    }
                 }
             }
         }
     }
     for (got_g, val) in tls_relocs {
-        got_g.set(&mut *store, Val::I64(val))?;
+        got_g
+            .set(&mut *store, Val::I64(val))
+            .map_err(KernelBug::Engine)?;
     }
     Ok(())
 }
@@ -268,8 +287,9 @@ pub(crate) async fn spawn_dynamic_image(
     main_module: &Module,
     argv: &[&str],
     env: &[&str],
-) -> Result<SpawnedImage, KernelError> {
-    let main_dylink = parse_dylink0(&main_bytes).map_err(KernelError::InvalidBinary)?;
+) -> VmResult<SpawnedImage> {
+    let main_dylink = parse_dylink0(&main_bytes)
+        .map_err(|e| GuestFault::invalid_binary(e, "invalid dylink.0 custom section"))?;
     let ld_library_path = env
         .iter()
         .find_map(|s| s.strip_prefix("LD_LIBRARY_PATH="))
@@ -289,8 +309,7 @@ pub(crate) async fn spawn_dynamic_image(
             dylink: main_dylink,
         },
         |_, _| false,
-    )
-    .map_err(KernelError::ProcessFault)?;
+    )?;
 
     let layout = plan_dynamic_image_layout(discovered);
     let mem = allocate_or_reuse_memory(store, layout.init_pages).await?;
@@ -318,7 +337,7 @@ async fn instantiate_dynamic_image(
     (ld_library_path, exe_dir): (String, String),
     argv: &[&str],
     env: &[&str],
-) -> Result<SpawnedImage, KernelError> {
+) -> VmResult<SpawnedImage> {
     let kb_addr = layout.frame_buf_page;
     let kb_buf_start = layout.frame_buf_page.saturating_add(DYNAMIC_KB_BYTES);
     let kb_buf_end = layout.frame_buf_page.saturating_add(FORK_FRAME_BUF_BYTES);
@@ -328,18 +347,21 @@ async fn instantiate_dynamic_image(
         &mut *store,
         GlobalType::new(ValType::I64, Mutability::Var),
         Val::I64(i64::from_ne_bytes(layout.stack_high.to_ne_bytes())),
-    )?;
+    )
+    .map_err(classify_resource_error)?;
     let kernel_block_ptr = Global::new(
         &mut *store,
         GlobalType::new(ValType::I64, Mutability::Var),
         Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())),
-    )?;
+    )
+    .map_err(classify_resource_error)?;
     let indirect_table = Table::new_async(
         &mut *store,
         TableType::new64(RefType::FUNCREF, 2, None),
         Ref::Func(None),
     )
-    .await?;
+    .await
+    .map_err(classify_resource_error)?;
 
     let mut dyn_state = DynamicProcessVm {
         stack_pointer,
@@ -359,7 +381,7 @@ async fn instantiate_dynamic_image(
     };
 
     let mut dso_tls_bases = Vec::new();
-    instantiate_and_link_dso_batch(
+    let _ = instantiate_and_link_dso_batch(
         linker,
         store,
         &mut dyn_state,
@@ -371,8 +393,7 @@ async fn instantiate_dynamic_image(
         },
         &mut dso_tls_bases,
     )
-    .await
-    .map_err(KernelError::ProcessFault)?;
+    .await?;
 
     let sp_val = write_initial_stack(
         &mut *store,
@@ -383,16 +404,18 @@ async fn instantiate_dynamic_image(
         layout.aux_page_base,
     )?;
     let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
-    stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
+    stack_pointer
+        .set(&mut *store, Val::I64(sp_i64))
+        .map_err(KernelBug::Engine)?;
 
     let main_idx = dyn_state
         .find_by_handle(1)
-        .ok_or(KernelError::MissingExport("_start"))?;
+        .ok_or_else(|| GuestFault::missing_export("_start"))?;
     let main_instance = dyn_state
         .modules
         .get(main_idx)
         .map(|m| m.instance)
-        .ok_or(KernelError::MissingExport("_start"))?;
+        .ok_or_else(|| GuestFault::missing_export("_start"))?;
 
     Ok(SpawnedImage {
         memory: mem,

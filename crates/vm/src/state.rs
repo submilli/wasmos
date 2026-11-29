@@ -12,6 +12,7 @@ use wasmtime::{
     Engine, Func, Global, Instance, Memory, Module, ResourceLimiterAsync, Table, Tag, TypedFunc,
 };
 
+use crate::fault::{VmResult, classify_compile_error};
 use crate::loader::{extract_target_header, validate_v2_module};
 
 /// Bridges Wasmtime's `ResourceLimiterAsync` into the per-OS [`MemoryBudget`].
@@ -281,8 +282,8 @@ impl VmState {
         self.module_cache.insert(key, module);
     }
 
-    pub(crate) fn compile_cached(&mut self, wasm_bytes: &[u8]) -> Result<Module, Errno> {
-        let _hdr = extract_target_header(wasm_bytes).map_err(|_| Errno::Enoexec)?;
+    pub(crate) fn compile_cached(&mut self, wasm_bytes: &[u8]) -> VmResult<Module> {
+        let _hdr = extract_target_header(wasm_bytes)?;
         let mut hasher = Sha256::new();
         hasher.update(wasm_bytes);
         let mut key = [0_u8; 32];
@@ -290,8 +291,8 @@ impl VmState {
         if let Some(m) = self.module_cache.get(&key) {
             return Ok(m.clone());
         }
-        let compiled = Module::new(&self.engine, wasm_bytes).map_err(|_| Errno::Enoexec)?;
-        validate_v2_module(wasm_bytes, &compiled).map_err(|_| Errno::Enoexec)?;
+        let compiled = Module::new(&self.engine, wasm_bytes).map_err(classify_compile_error)?;
+        validate_v2_module(wasm_bytes, &compiled)?;
         self.module_cache.insert(key, compiled.clone());
         Ok(compiled)
     }
@@ -301,7 +302,7 @@ impl VmState {
         bin_bytes: &BTreeMap<String, Arc<[u8]>>,
         exe_path: &str,
         wasm_bytes: &Arc<[u8]>,
-    ) -> Result<Module, Errno> {
+    ) -> VmResult<Module> {
         if bin_bytes
             .get(exe_path)
             .is_some_and(|registered| Arc::ptr_eq(registered, wasm_bytes))

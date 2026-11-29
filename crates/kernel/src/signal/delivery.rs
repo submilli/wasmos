@@ -146,6 +146,7 @@ pub fn sys_sigdeliver_mem(
     let Some(frame_addr) = top
         .checked_sub(frame_bytes)
         .map(|a| a & !(SigFrame::ALIGN.saturating_sub(1)))
+        .filter(|&a| a >= PAGE_SIZE)
     else {
         return Err(kill_with_sigsegv_mem(kernel));
     };

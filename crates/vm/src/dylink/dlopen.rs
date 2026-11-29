@@ -1,21 +1,25 @@
 //! Async `dlopen` handler: existing-DSO lookup, `RTLD_GLOBAL` promotion, VMA allocation,
 //! transactional batch instantiation, and rollback on link failure.
 
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 
 use wasmos_kernel::dylink::{
-    basename_of, parent_dir_of, parse_dylink0, resolve_shared_library, DlopenRequest, RTLD_GLOBAL,
-    RTLD_NOLOAD, RTLD_NOW,
+    DlopenRequest, RTLD_GLOBAL, RTLD_NOLOAD, RTLD_NOW, basename_of, parent_dir_of, parse_dylink0,
+    resolve_shared_library,
 };
 use wasmos_kernel::mm::{insert_free_vma, take_free_vma};
 use wasmtime::{Linker, Memory, Store};
 
-use super::batch::{instantiate_and_link_dso_batch, BatchLinkConfig, DsoBatchItem};
+use super::batch::{BatchLinkConfig, DsoBatchItem, instantiate_and_link_dso_batch};
 use super::dlfcn::{write_ctors_out, write_dl_err};
 use super::reloc::zero_dirty_range;
-use super::topo::{collect_needed_topological, DiscoveredDso, TopoRoot};
-use crate::error::KernelError;
-use crate::memory::{align_up_pow2, bytes_to_pages, kernel_memory_grow_async, WASM_PAGE_SIZE};
+use super::topo::{DiscoveredDso, TopoRoot, collect_needed_topological};
+use crate::error::{GuestFault, KernelBug};
+use crate::fault::{StepControl, VmError, VmResult, classify_resource_error};
+use crate::lifecycle::finish_process;
+use crate::memory::{WASM_PAGE_SIZE, align_up_pow2, bytes_to_pages, kernel_memory_grow_async};
 use crate::state::{DynamicProcessVm, StoreState};
 
 type DiscoveredDlopen = (Vec<DiscoveredDso>, DynamicProcessVm, Vec<i64>);
@@ -33,16 +37,16 @@ pub(crate) async fn handle_dlopen_request(
     pid: i32,
     tid: i32,
     req: DlopenRequest,
-) -> Result<(), KernelError> {
+) -> Result<StepControl, KernelBug> {
     let Some(mem) = store.data().vm.processes.get(&pid).map(|vp| vp.memory) else {
         finish_dlopen(store, tid, -1);
-        return Ok(());
+        return Ok(StepControl::Continue);
     };
 
     // Case 1: `dlopen(NULL, flags)` -> return handle `1` (main program) and any un-run initial ctors.
     let Some(raw_path) = req.path.clone() else {
         handle_dlopen_null(store, pid, tid, mem, &req);
-        return Ok(());
+        return Ok(StepControl::Continue);
     };
 
     let is_global = (req.flags & RTLD_GLOBAL) != 0;
@@ -54,24 +58,25 @@ pub(crate) async fn handle_dlopen_request(
         }
         write_ctors_out(store, mem, req.ctors_buf, req.ctors_cap, &[]);
         finish_dlopen(store, tid, i64::try_from(handle).unwrap_or(1));
-        return Ok(());
+        return Ok(StepControl::Continue);
     }
 
     if is_noload {
         write_ctors_out(store, mem, req.ctors_buf, req.ctors_cap, &[]);
         finish_dlopen(store, tid, 0);
-        return Ok(());
+        return Ok(StepControl::Continue);
     }
 
     let Some(discovered_res) = discover_dlopen_batch(store.data_mut(), pid, tid, &raw_path) else {
-        return Ok(());
+        return Ok(StepControl::Continue);
     };
     let (discovered, dyn_state, cur_tls_bases) = match discovered_res {
         Ok(v) => v,
-        Err(err_msg) => {
-            write_dl_err(store, mem, req.err_buf, req.err_cap, &err_msg);
+        Err(VmError::Bug(bug)) => return Err(bug),
+        Err(VmError::Guest(fault)) => {
+            write_dl_err(store, mem, req.err_buf, req.err_cap, fault.message());
             finish_dlopen(store, tid, 0);
-            return Ok(());
+            return Ok(StepControl::Continue);
         }
     };
 
@@ -83,8 +88,7 @@ pub(crate) async fn handle_dlopen_request(
         &req,
         (discovered, dyn_state, cur_tls_bases),
     )
-    .await;
-    Ok(())
+    .await
 }
 
 async fn load_discovered_dlopen(
@@ -94,20 +98,26 @@ async fn load_discovered_dlopen(
     raw_path: &str,
     req: &DlopenRequest,
     (discovered, mut dyn_state, mut cur_tls_bases): DiscoveredDlopen,
-) {
+) -> Result<StepControl, KernelBug> {
     let is_global = (req.flags & RTLD_GLOBAL) != 0;
     let strict_now = (req.flags & RTLD_NOW) != 0;
     let (rel_offsets, needed_pages, alloc_bytes) = compute_dlopen_vma_layout(&discovered);
     let region_base = match alloc_dlopen_region(store, pid, mem, needed_pages, alloc_bytes).await {
         Ok(base) => base,
-        Err(e) => {
+        Err(VmError::Bug(bug)) => {
             if let Some(vp) = store.data_mut().vm.processes.get_mut(&pid) {
                 vp.dyn_state = Some(dyn_state);
             }
-            let msg = format!("Out of memory loading {raw_path}: {e}");
+            return Err(bug);
+        }
+        Err(VmError::Guest(fault)) => {
+            if let Some(vp) = store.data_mut().vm.processes.get_mut(&pid) {
+                vp.dyn_state = Some(dyn_state);
+            }
+            let msg = format!("Out of memory loading {raw_path}: {}", fault.message());
             write_dl_err(store, mem, req.err_buf, req.err_cap, &msg);
             finish_dlopen(store, tid, 0);
-            return;
+            return Ok(StepControl::Continue);
         }
     };
 
@@ -146,16 +156,31 @@ async fn load_discovered_dlopen(
     )
     .await
     {
-        Err(err_msg) => {
+        Err(VmError::Bug(bug)) => {
             rollback_dlopen_batch(store, pid, dyn_state, prev, (region_base, alloc_bytes));
-            write_dl_err(store, mem, req.err_buf, req.err_cap, &err_msg);
+            Err(bug)
+        }
+        Err(VmError::Guest(GuestFault::TrapSignal { signal, .. })) => {
+            rollback_dlopen_batch(store, pid, dyn_state, prev, (region_base, alloc_bytes));
+            finish_process(store, pid, i32::from(signal)).await?;
+            Ok(if pid == 1 {
+                StepControl::ExitPid1
+            } else {
+                StepControl::Continue
+            })
+        }
+        Err(VmError::Guest(fault)) => {
+            rollback_dlopen_batch(store, pid, dyn_state, prev, (region_base, alloc_bytes));
+            write_dl_err(store, mem, req.err_buf, req.err_cap, fault.message());
             finish_dlopen(store, tid, 0);
+            Ok(StepControl::Continue)
         }
         Ok(new_indices) => {
             let ctor_slots =
                 commit_dlopen_batch(store, pid, tid, dyn_state, cur_tls_bases, &new_indices);
             write_ctors_out(store, mem, req.ctors_buf, req.ctors_cap, &ctor_slots);
             finish_dlopen(store, tid, i64::try_from(root_handle).unwrap_or(1));
+            Ok(StepControl::Continue)
         }
     }
 }
@@ -246,7 +271,7 @@ fn discover_dlopen_batch(
     pid: i32,
     tid: i32,
     raw_path: &str,
-) -> Option<Result<DiscoveredDlopen, String>> {
+) -> Option<VmResult<DiscoveredDlopen>> {
     let env = {
         let p = s.kernel.processes.get(&pid)?;
         let ds = s.vm.processes.get(&pid)?.dyn_state.as_ref()?;
@@ -276,7 +301,7 @@ fn discover_dlopen_inner(
     tid: i32,
     raw_path: &str,
     env: &DlopenSearchEnv,
-) -> Result<DiscoveredDlopen, String> {
+) -> VmResult<DiscoveredDlopen> {
     let view = s.kernel.build_proc_view();
     let (norm_path, root_vec) = resolve_shared_library(
         &s.kernel.vfs,
@@ -286,12 +311,19 @@ fn discover_dlopen_inner(
         &env.ld_lib,
         raw_path,
         &view,
-    )?;
-    let root_dylink =
-        parse_dylink0(&root_vec).map_err(|_| format!("Invalid dylink.0 section in {norm_path}"))?;
-    let root_mod =
-        s.vm.compile_cached(&root_vec)
-            .map_err(|_| format!("Failed to compile shared object {norm_path}"))?;
+    )
+    .map_err(GuestFault::enoexec)?;
+    let root_dylink = parse_dylink0(&root_vec)
+        .map_err(|_| GuestFault::enoexec(format!("Invalid dylink.0 section in {norm_path}")))?;
+    let root_mod = match s.vm.compile_cached(&root_vec) {
+        Ok(m) => m,
+        Err(VmError::Bug(bug)) => return Err(VmError::Bug(bug)),
+        Err(VmError::Guest(_)) => {
+            return Err(
+                GuestFault::enoexec(format!("Failed to compile shared object {norm_path}")).into(),
+            );
+        }
+    };
     let root_dir = parent_dir_of(&norm_path);
     let list = collect_needed_topological(
         s,
@@ -310,11 +342,12 @@ fn discover_dlopen_inner(
                 .any(|(lp, ls)| lp == cand_path || (!cand_so.is_empty() && ls == cand_so))
         },
     )?;
-    let ds =
-        s.vm.processes
-            .get_mut(&pid)
-            .and_then(|vp| vp.dyn_state.take())
-            .ok_or_else(|| "Missing dynamic state".to_string())?;
+    let ds = s
+        .vm
+        .processes
+        .get_mut(&pid)
+        .and_then(|vp| vp.dyn_state.take())
+        .ok_or(KernelBug::Invariant("missing dynamic state on dlopen"))?;
     let t_bases =
         s.vm.threads
             .get(&tid)
@@ -343,7 +376,7 @@ async fn alloc_dlopen_region(
     mem: Memory,
     needed_pages: u64,
     alloc_bytes: u64,
-) -> wasmtime::Result<u64> {
+) -> VmResult<u64> {
     let reused_vma = store
         .data_mut()
         .kernel
@@ -354,7 +387,9 @@ async fn alloc_dlopen_region(
         let _ = zero_dirty_range(&mut *store, mem, addr, alloc_bytes);
         Ok(addr)
     } else {
-        let old_pages = kernel_memory_grow_async(store, mem, needed_pages).await?;
+        let old_pages = kernel_memory_grow_async(store, mem, needed_pages)
+            .await
+            .map_err(classify_resource_error)?;
         Ok(old_pages.saturating_mul(WASM_PAGE_SIZE))
     }
 }

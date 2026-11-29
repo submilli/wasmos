@@ -7,7 +7,8 @@ use wasmos_kernel::mem::{GuestMem, SliceGuestMem};
 use wasmos_kernel::state::KernelState;
 use wasmtime::{Caller, Memory, MemoryType, MemoryTypeBuilder, Store};
 
-use crate::error::KernelError;
+use crate::error::{GuestFault, KernelBug};
+use crate::fault::{VmResult, classify_resource_error};
 use crate::state::StoreState;
 
 pub(crate) const WASM_PAGE_SIZE: u64 = PAGE_SIZE;
@@ -33,7 +34,7 @@ pub(crate) fn init_kernel_block_at(
     kb_addr: u64,
     buf_start: u64,
     buf_end: u64,
-) -> Result<(), KernelError> {
+) -> Result<(), GuestFault> {
     let init = kernel_block::KernelBlock {
         state: kernel_block::STATE_RUNNING,
         signal_pending: 0,
@@ -44,8 +45,9 @@ pub(crate) fn init_kernel_block_at(
         sig_depth: 0,
     }
     .encode();
-    let off = usize::try_from(kb_addr).map_err(|_| KernelError::InvalidBinary(Errno::Efault))?;
-    mem.write(&mut *store, off, &init)?;
+    let efault = || GuestFault::invalid_binary(Errno::Efault, "kernel block address out of bounds");
+    let off = usize::try_from(kb_addr).map_err(|_| efault())?;
+    mem.write(&mut *store, off, &init).map_err(|_| efault())?;
     Ok(())
 }
 
@@ -54,17 +56,20 @@ pub(crate) fn set_rewind_result(
     mem: Memory,
     kb_addr: u64,
     res: i64,
-) -> Result<(), KernelError> {
+) -> Result<(), GuestFault> {
+    let efault = || GuestFault::invalid_binary(Errno::Efault, "fork rewind kernel block out of bounds");
     let state_off = usize::try_from(kb_addr.saturating_add(kernel_block::STATE_OFFSET))
-        .map_err(|_| KernelError::InvalidBinary(Errno::Efault))?;
+        .map_err(|_| efault())?;
     let res_off = usize::try_from(kb_addr.saturating_add(kernel_block::FORK_RESULT_OFFSET))
-        .map_err(|_| KernelError::InvalidBinary(Errno::Efault))?;
+        .map_err(|_| efault())?;
     mem.write(
         &mut *store,
         state_off,
         &kernel_block::STATE_REWINDING.to_le_bytes(),
-    )?;
-    mem.write(&mut *store, res_off, &res.to_le_bytes())?;
+    )
+    .map_err(|_| efault())?;
+    mem.write(&mut *store, res_off, &res.to_le_bytes())
+        .map_err(|_| efault())?;
     Ok(())
 }
 
@@ -114,17 +119,28 @@ pub(crate) fn kernel_memory_grow_on_fiber(
 pub(crate) async fn allocate_or_reuse_memory(
     store: &mut Store<StoreState>,
     init_pages: u64,
-) -> Result<Memory, KernelError> {
+) -> VmResult<Memory> {
     if let Some(mem) = store.data_mut().vm.free_memories.pop() {
-        kernel_memory_reset_and_decommit(store, mem, init_pages).await?;
+        if let Err(e) = kernel_memory_reset_and_decommit(store, mem, init_pages).await {
+            store.data_mut().vm.free_memories.push(mem);
+            return Err(classify_resource_error(e));
+        }
         return Ok(mem);
     }
     let mut mem_ty = MemoryTypeBuilder::default();
     mem_ty.memory64(true);
     mem_ty.min(SLOT_IDLE_PAGES);
-    let mem = kernel_memory_new(store, mem_ty.build()?).await?;
+    let built_ty = mem_ty.build().map_err(classify_resource_error)?;
+    let mem = kernel_memory_new(store, built_ty)
+        .await
+        .map_err(classify_resource_error)?;
     if init_pages > SLOT_IDLE_PAGES {
-        kernel_memory_grow_async(store, mem, init_pages.saturating_sub(SLOT_IDLE_PAGES)).await?;
+        if let Err(e) =
+            kernel_memory_grow_async(store, mem, init_pages.saturating_sub(SLOT_IDLE_PAGES)).await
+        {
+            store.data_mut().vm.free_memories.push(mem);
+            return Err(classify_resource_error(e));
+        }
     }
     Ok(mem)
 }
@@ -132,9 +148,11 @@ pub(crate) async fn allocate_or_reuse_memory(
 pub(crate) async fn recycle_memory_slot(
     store: &mut Store<StoreState>,
     mem: Memory,
-) -> Result<(), KernelError> {
+) -> Result<(), KernelBug> {
     let old_pages = mem.size(&*store);
-    kernel_memory_reset_and_decommit(store, mem, SLOT_IDLE_PAGES).await?;
+    kernel_memory_reset_and_decommit(store, mem, SLOT_IDLE_PAGES)
+        .await
+        .map_err(KernelBug::Engine)?;
     if old_pages > SLOT_IDLE_PAGES {
         let shrunk_bytes = old_pages
             .saturating_sub(SLOT_IDLE_PAGES)

@@ -1,15 +1,19 @@
 //! Topological `DT_NEEDED` shared-library discovery (`RPATH`/`RUNPATH`, `LD_LIBRARY_PATH`, `SONAME`).
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use wasmos_kernel::dylink::{
-    basename_of, parent_dir_of, parse_dylink0, parse_module_soname, resolve_shared_library,
-    DylinkMetadata,
+    DylinkMetadata, basename_of, parent_dir_of, parse_dylink0, parse_module_soname,
+    resolve_shared_library,
 };
 use wasmos_kernel::vfs::ProcView;
 use wasmtime::Module;
 
+use crate::error::GuestFault;
+use crate::fault::{VmError, VmResult};
 use crate::state::StoreState;
 
 pub(super) struct DiscoveredDso {
@@ -56,7 +60,7 @@ impl<F: Fn(&str, &str) -> bool> TopoCollector<'_, F> {
         origin_dir: &str,
         inherited_rpaths: &[String],
         node: DfsNode,
-    ) -> Result<(), String> {
+    ) -> VmResult<()> {
         self.visited_paths.insert(node.path.clone());
         if !node.soname.is_empty() {
             self.visited_sonames.insert(node.soname.clone());
@@ -88,7 +92,8 @@ impl<F: Fn(&str, &str) -> bool> TopoCollector<'_, F> {
                 self.ld_library_path,
                 dep_name,
                 &self.view,
-            )?;
+            )
+            .map_err(GuestFault::enoexec)?;
             let dep_soname =
                 parse_module_soname(&dep_vec).unwrap_or_else(|| basename_of(&dep_norm).to_string());
             resolved_deps.push((dep_norm.clone(), dep_soname.clone()));
@@ -99,12 +104,17 @@ impl<F: Fn(&str, &str) -> bool> TopoCollector<'_, F> {
                 continue;
             }
             let dep_dylink = parse_dylink0(&dep_vec)
-                .map_err(|_| format!("Invalid dylink.0 section in {dep_norm}"))?;
-            let dep_mod = self
-                .state
-                .vm
-                .compile_cached(&dep_vec)
-                .map_err(|_| format!("Failed to compile shared library {dep_norm}"))?;
+                .map_err(|_| GuestFault::enoexec(format!("Invalid dylink.0 section in {dep_norm}")))?;
+            let dep_mod = match self.state.vm.compile_cached(&dep_vec) {
+                Ok(m) => m,
+                Err(VmError::Bug(bug)) => return Err(VmError::Bug(bug)),
+                Err(VmError::Guest(_)) => {
+                    return Err(GuestFault::enoexec(format!(
+                        "Failed to compile shared library {dep_norm}"
+                    ))
+                    .into());
+                }
+            };
             let dep_dir = parent_dir_of(&dep_norm);
             self.visit(
                 &dep_dir,
@@ -134,7 +144,7 @@ pub(super) fn collect_needed_topological(
     state: &mut StoreState,
     root: TopoRoot<'_>,
     already_loaded: impl Fn(&str, &str) -> bool,
-) -> Result<Vec<DiscoveredDso>, String> {
+) -> VmResult<Vec<DiscoveredDso>> {
     let view = state.kernel.build_proc_view();
     let root_soname =
         parse_module_soname(&root.bytes).unwrap_or_else(|| basename_of(root.path).to_string());
