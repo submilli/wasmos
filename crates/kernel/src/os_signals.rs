@@ -1,150 +1,26 @@
-//! ABI v2 signal delivery, the kernel's side (`docs/abi.md` section 10).
+//! ABI v2 signal delivery, the kernel/VM boundary (`docs/abi.md` section 10).
 //!
 //! The kernel does not call signal handlers. It keeps default actions, tells the thread that a
 //! handled signal is waiting by setting `signal_pending` in its kernel block, and hands out
 //! one signal at a time through `SYS_sigdeliver`, building the frame the handler runs on.
 //! libc does the rest.
-//!
-//! State lives in [`SignalsV2`], beside the process and thread tables and not inside them,
-//! because those are restructured in milestone M1.
-
-use std::collections::{BTreeMap, BTreeSet};
 
 use wasmos_abi::kernel_block;
 use wasmos_abi::signal::{
-    MContext, SigFrame, SigInfo, StackT, UContext, MINSIGSTKSZ, SA_ONSTACK, SI_TKILL, SI_USER,
-    SS_DISABLE, SS_ONSTACK,
+    MContext, MINSIGSTKSZ, SA_ONSTACK, SI_USER, SS_DISABLE, SS_ONSTACK, SigFrame, SigInfo, StackT,
+    UContext,
 };
 use wasmos_abi::{Errno, RESTART_SYSCALL};
 use wasmtime::{AsContextMut, Caller};
 
-use super::{guest_read, guest_write, StoreState};
+use super::{guest_read, guest_write};
 use crate::signal::{
-    dequeue_unmasked, sig_bit, KSigAction, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIGKILL, SIGSEGV,
-    SIGSTOP, SIG_IGN,
+    KSigAction, SA_NODEFER, SA_RESETHAND, SIGKILL, SIGSEGV, SIGSTOP, SignalTarget,
+    dequeue_unmasked, disabled_alt_stack, sig_bit,
 };
-
-/// Whether a signal was sent to one thread or to the whole process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Target {
-    Thread(i32),
-    Process(i32),
-}
-
-/// What `siginfo_t` says about a pending signal.
-#[derive(Clone, Copy, Debug)]
-struct Origin {
-    code: i32,
-    sender_pid: i32,
-}
-
-#[derive(Default)]
-pub(super) struct SignalsV2 {
-    /// `sigaltstack` setting per thread.
-    alt_stacks: BTreeMap<i32, StackT>,
-    /// Set by `rt_sigsuspend`: the mask to save in the next frame in place of the current one.
-    suspend_saved: BTreeMap<i32, u64>,
-    /// Threads whose interrupted syscall is to return the restart code and not `EINTR`.
-    restart: BTreeSet<i32>,
-    origins: BTreeMap<(Target, u8), Origin>,
-}
-
-impl SignalsV2 {
-    pub(super) fn forget_process(&mut self, pid: i32) {
-        self.origins
-            .retain(|(target, _), _| *target != Target::Process(pid));
-    }
-
-    pub(super) fn forget_thread(&mut self, tid: i32) {
-        self.alt_stacks.remove(&tid);
-        self.suspend_saved.remove(&tid);
-        self.restart.remove(&tid);
-        self.origins
-            .retain(|(target, _), _| *target != Target::Thread(tid));
-    }
-
-    /// Remember who sent a signal, for `siginfo_t`.
-    pub(super) fn note_sent(&mut self, target: Target, sig: u8, by_tkill: bool, sender_pid: i32) {
-        let code = if by_tkill { SI_TKILL } else { SI_USER };
-        self.origins
-            .insert((target, sig), Origin { code, sender_pid });
-    }
-}
+use crate::vm::StoreState;
 
 const UNBLOCKABLE: u64 = sig_bit(SIGKILL) | sig_bit(SIGSTOP);
-
-/// The signals `pid` has a handler for, as a bit set.
-pub(super) fn caught_mask(s: &StoreState, pid: i32) -> u64 {
-    let Some(p) = s.processes.get(&pid) else {
-        return 0;
-    };
-    let mut mask = 0_u64;
-    for sig in 1..=64_u8 {
-        if p.sig_actions
-            .get(sig)
-            .is_some_and(|act| act.handler > SIG_IGN)
-        {
-            mask |= sig_bit(sig);
-        }
-    }
-    mask
-}
-
-/// Handled signals that could be delivered to `tid` right now.
-fn deliverable(s: &StoreState, pid: i32, tid: i32) -> u64 {
-    let caught = caught_mask(s, pid);
-    if caught == 0 {
-        return 0;
-    }
-    let (thread_pending, blocked) = s
-        .threads
-        .get(&tid)
-        .map_or((0, 0), |t| (t.sig_pending, t.sig_blocked));
-    let process_pending = s.processes.get(&pid).map_or(0, |p| p.sig_pending);
-    (thread_pending | process_pending) & !blocked & caught
-}
-
-fn action(s: &StoreState, pid: i32, sig: u8) -> KSigAction {
-    s.processes
-        .get(&pid)
-        .and_then(|p| p.sig_actions.get(sig))
-        .unwrap_or_default()
-}
-
-/// The v2 end of `check_and_deliver_signals`, after default actions have been carried out.
-///
-/// Handled signals stay pending. If one is deliverable and the thread is in a blocking wait,
-/// the wait ends: with `EINTR`, or with the restart code when the syscall is restartable and
-/// the handler that will run has `SA_RESTART`. The kernel decides that here, at the moment of
-/// interruption (`docs/abi.md` section 5.5). Returns whether the wait is interrupted.
-pub(super) fn interrupts_wait(
-    caller: &mut Caller<'_, StoreState>,
-    in_blocking_wait: bool,
-    always_interrupt: bool,
-) -> bool {
-    let s = caller.data_mut();
-    let (pid, tid) = (s.current_pid, s.current_tid);
-    let set = deliverable(s, pid, tid);
-    if set == 0 || !in_blocking_wait {
-        return false;
-    }
-    let first = u8::try_from(set.trailing_zeros().saturating_add(1)).unwrap_or(0);
-    let restartable = !always_interrupt && (action(s, pid, first).flags & SA_RESTART) != 0;
-    if restartable {
-        s.sig2.restart.insert(tid);
-    } else {
-        s.sig2.restart.remove(&tid);
-    }
-    true
-}
-
-/// `rt_sigsuspend` was interrupted. The handler has not run yet, so the temporary mask stays
-/// in force and the original mask is kept for the frame, to be restored by `rt_sigreturn`.
-pub(super) fn stash_suspend_mask(caller: &mut Caller<'_, StoreState>, original: u64) {
-    let s = caller.data_mut();
-    let tid = s.current_tid;
-    s.sig2.suspend_saved.insert(tid, original);
-}
 
 /// Publish `signal_pending` in `tid`'s kernel block (`docs/abi.md` section 10.2). The flag is
 /// set only while the thread's fork state is running (and no fork unwind is pending), so no
@@ -153,6 +29,7 @@ pub(super) fn publish_pending<C: AsContextMut<Data = StoreState>>(mut ctx: C, ti
     let mut ctx = ctx.as_context_mut();
     let s = ctx.data_mut();
     let Some((pid, kb, fork_pending)) = s
+        .kernel
         .threads
         .get(&tid)
         .map(|t| (t.pid, t.kb_addr, t.fork_requested.is_some()))
@@ -162,8 +39,8 @@ pub(super) fn publish_pending<C: AsContextMut<Data = StoreState>>(mut ctx: C, ti
     if kb == 0 {
         return false;
     }
-    let pending = deliverable(s, pid, tid) != 0;
-    let Some(mem) = s.processes.get(&pid).map(|p| p.memory) else {
+    let pending = s.kernel.deliverable_signals(pid, tid) != 0;
+    let Some(mem) = s.vm.processes.get(&pid).map(|p| p.memory) else {
         return false;
     };
     let Ok(kb) = usize::try_from(kb) else {
@@ -208,9 +85,8 @@ pub(super) fn prepare_step(
 /// What every syscall does on its way out: turn an interrupted wait into the restart code
 /// where that was decided, and publish `signal_pending`.
 pub(super) fn syscall_exit(caller: &mut Caller<'_, StoreState>, ret: i64) -> i64 {
-    let s = caller.data_mut();
-    let tid = s.current_tid;
-    let restart = s.sig2.restart.remove(&tid);
+    let tid = caller.data().kernel.current_tid;
+    let restart = caller.data_mut().kernel.sig2.restart.remove(&tid);
     publish_pending(&mut *caller, tid);
     if restart && ret == Errno::Eintr.to_syscall_ret() {
         RESTART_SYSCALL
@@ -220,7 +96,7 @@ pub(super) fn syscall_exit(caller: &mut Caller<'_, StoreState>, ret: i64) -> i64
 }
 
 fn kill_with_sigsegv(caller: &mut Caller<'_, StoreState>) -> wasmtime::Error {
-    if let Ok(p) = caller.data_mut().active_proc_mut() {
+    if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
         p.group_exit_status = Some(i32::from(SIGSEGV));
     }
     wasmtime::Error::msg("process_signal_terminated")
@@ -232,49 +108,44 @@ fn on_alt_stack(alt: &StackT, sp: u64) -> bool {
         && sp <= alt.ss_sp.saturating_add(alt.ss_size)
 }
 
-fn disabled_alt_stack() -> StackT {
-    StackT {
-        ss_sp: 0,
-        ss_flags: SS_DISABLE,
-        ss_size: 0,
-    }
-}
-
 /// `SYS_sigdeliver(sp)`: take the next handled signal that is deliverable and build its frame
 /// (`docs/abi.md` section 10.3). Returns the frame's address, or 0 when there is none.
 pub(super) fn sys_sigdeliver(
     caller: &mut Caller<'_, StoreState>,
     sp: u64,
 ) -> wasmtime::Result<i64> {
-    let (pid, tid) = (caller.data().current_pid, caller.data().current_tid);
+    let (pid, tid) = (
+        caller.data().kernel.current_pid,
+        caller.data().kernel.current_tid,
+    );
 
     // Thread-directed signals first, then process-directed ones: the order default actions use.
     let picked = {
-        let s = caller.data_mut();
-        let caught = caught_mask(s, pid);
-        let blocked = s.threads.get(&tid).map_or(0, |t| t.sig_blocked);
+        let k = &mut caller.data_mut().kernel;
+        let caught = k.caught_mask(pid);
+        let blocked = k.threads.get(&tid).map_or(0, |t| t.sig_blocked);
         let not_ours = blocked | !caught;
-        let from_thread = s
+        let from_thread = k
             .threads
             .get_mut(&tid)
             .and_then(|t| dequeue_unmasked(&mut t.sig_pending, not_ours))
-            .map(|sig| (sig, Target::Thread(tid)));
+            .map(|sig| (sig, SignalTarget::Thread(tid)));
         let found = from_thread.or_else(|| {
-            s.processes
+            k.processes
                 .get_mut(&pid)
                 .and_then(|p| dequeue_unmasked(&mut p.sig_pending, not_ours))
-                .map(|sig| (sig, Target::Process(pid)))
+                .map(|sig| (sig, SignalTarget::Process(pid)))
         });
         found.map(|(sig, target)| {
-            let origin = s.sig2.origins.remove(&(target, sig));
-            let saved_mask = s.sig2.suspend_saved.remove(&tid).unwrap_or(blocked);
-            let alt = s
+            let origin = k.sig2.origins.remove(&(target, sig));
+            let saved_mask = k.sig2.suspend_saved.remove(&tid).unwrap_or(blocked);
+            let alt = k
                 .sig2
                 .alt_stacks
                 .get(&tid)
                 .copied()
                 .unwrap_or_else(disabled_alt_stack);
-            (sig, action(s, pid, sig), origin, saved_mask, alt)
+            (sig, k.signal_action(pid, sig), origin, saved_mask, alt)
         })
     };
     let Some((sig, act, origin, saved_mask, alt)) = picked else {
@@ -335,7 +206,7 @@ pub(super) fn sys_sigdeliver(
             },
         },
     };
-    let Ok(mem) = caller.data().active_proc().map(|p| p.memory) else {
+    let Ok(mem) = caller.data().active_memory() else {
         return Ok(Errno::Esrch.to_syscall_ret());
     };
     if guest_write(caller, mem, frame_addr, &frame.encode()).is_err() {
@@ -344,8 +215,8 @@ pub(super) fn sys_sigdeliver(
     }
 
     // 3. The handler's mask. 4. One-shot handlers.
-    let s = caller.data_mut();
-    if let Some(t) = s.threads.get_mut(&tid) {
+    let k = &mut caller.data_mut().kernel;
+    if let Some(t) = k.threads.get_mut(&tid) {
         t.sig_blocked |= act.mask;
         if (act.flags & SA_NODEFER) == 0 {
             t.sig_blocked |= sig_bit(sig);
@@ -353,7 +224,7 @@ pub(super) fn sys_sigdeliver(
         t.sig_blocked &= !UNBLOCKABLE;
     }
     if (act.flags & SA_RESETHAND) != 0 {
-        if let Some(p) = s.processes.get_mut(&pid) {
+        if let Some(p) = k.processes.get_mut(&pid) {
             let _ = p.sig_actions.set(sig, KSigAction::default());
         }
     }
@@ -369,7 +240,7 @@ pub(super) fn sys_rt_sigreturn(
     if frame < wasmos_abi::PAGE_SIZE {
         return Err(kill_with_sigsegv(caller));
     }
-    let Ok(mem) = caller.data().active_proc().map(|p| p.memory) else {
+    let Ok(mem) = caller.data().active_memory() else {
         return Ok(Errno::Esrch.to_syscall_ret());
     };
     let mask_at = frame.saturating_add(u64::try_from(SigFrame::UC_SIGMASK_OFFSET).unwrap_or(0));
@@ -380,7 +251,7 @@ pub(super) fn sys_rt_sigreturn(
     let Some(mask) = mask else {
         return Err(kill_with_sigsegv(caller));
     };
-    if let Ok(t) = caller.data_mut().active_thread_mut() {
+    if let Ok(t) = caller.data_mut().kernel.active_thread_mut() {
         t.sig_blocked = mask & !UNBLOCKABLE;
     }
     Ok(0)
@@ -393,13 +264,14 @@ pub(super) fn sys_sigaltstack(
     new_ptr: u64,
     old_ptr: u64,
 ) -> Result<i64, Errno> {
-    let tid = caller.data().current_tid;
-    let mem = caller.data().active_proc()?.memory;
-    let sp_global = caller.data().active_thread()?.stack_pointer;
+    let tid = caller.data().kernel.current_tid;
+    let mem = caller.data().active_memory()?;
+    let sp_global = caller.data().vm.thread(tid)?.stack_pointer;
     let sp_i64 = sp_global.get(&mut *caller).i64().unwrap_or(0);
     let sp = u64::from_ne_bytes(sp_i64.to_ne_bytes());
     let current = caller
         .data()
+        .kernel
         .sig2
         .alt_stacks
         .get(&tid)
@@ -436,12 +308,12 @@ pub(super) fn sys_sigaltstack(
             return Err(Errno::Einval);
         }
         if (new.ss_flags & SS_DISABLE) != 0 {
-            caller.data_mut().sig2.alt_stacks.remove(&tid);
+            caller.data_mut().kernel.sig2.alt_stacks.remove(&tid);
         } else {
             if new.ss_size < MINSIGSTKSZ {
                 return Err(Errno::Enomem);
             }
-            caller.data_mut().sig2.alt_stacks.insert(
+            caller.data_mut().kernel.sig2.alt_stacks.insert(
                 tid,
                 StackT {
                     ss_sp: new.ss_sp,
@@ -459,11 +331,17 @@ pub(super) fn sys_sigaltstack(
 /// (`docs/abi.md` section 8.3). libc keeps the count in the kernel block.
 pub(super) fn fork_refused_in_handler(caller: &mut Caller<'_, StoreState>) -> bool {
     let s = caller.data();
-    let (pid, tid) = (s.current_pid, s.current_tid);
-    let Some(kb) = s.threads.get(&tid).map(|t| t.kb_addr).filter(|&kb| kb != 0) else {
+    let (pid, tid) = (s.kernel.current_pid, s.kernel.current_tid);
+    let Some(kb) = s
+        .kernel
+        .threads
+        .get(&tid)
+        .map(|t| t.kb_addr)
+        .filter(|&kb| kb != 0)
+    else {
         return false;
     };
-    let Some(mem) = s.processes.get(&pid).map(|p| p.memory) else {
+    let Some(mem) = s.vm.processes.get(&pid).map(|p| p.memory) else {
         return false;
     };
     let depth_at = kb.saturating_add(kernel_block::SIG_DEPTH_OFFSET);

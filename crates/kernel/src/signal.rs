@@ -1,7 +1,10 @@
 //! Linux `wasm64` / `asm-generic` signal table, masks, `struct k_sigaction` ABI,
-//! and default dispositions.
+//! default dispositions, and ABI v2 kernel signal delivery state.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use wasmos_abi::Errno;
+use wasmos_abi::signal::{SI_TKILL, SI_USER, SS_DISABLE, StackT};
 
 pub use wasmos_abi::signal::{
     NSIG, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIGABRT,
@@ -159,4 +162,74 @@ pub fn dequeue_unmasked(pending_mask: &mut u64, blocked_mask: u64) -> Option<u8>
     let sig = u8::try_from(bit_idx.saturating_add(1)).ok()?;
     *pending_mask &= !sig_bit(sig);
     Some(sig)
+}
+
+/// Whether an ABI v2 signal was sent to one thread or to the whole process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SignalTarget {
+    Thread(i32),
+    Process(i32),
+}
+
+/// What `siginfo_t` says about a pending signal.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SignalOrigin {
+    pub(crate) code: i32,
+    pub(crate) sender_pid: i32,
+}
+
+/// Returns a disabled `stack_t` (`SS_DISABLE`).
+#[must_use]
+pub(crate) const fn disabled_alt_stack() -> StackT {
+    StackT {
+        ss_sp: 0,
+        ss_flags: SS_DISABLE,
+        ss_size: 0,
+    }
+}
+
+/// Per-OS ABI v2 signal delivery state (`docs/abi.md` section 10).
+#[derive(Default)]
+pub(crate) struct SignalsV2 {
+    /// `sigaltstack` setting per thread.
+    pub(crate) alt_stacks: BTreeMap<i32, StackT>,
+    /// Set by `rt_sigsuspend`: the mask to save in the next frame in place of the current one.
+    pub(crate) suspend_saved: BTreeMap<i32, u64>,
+    /// Threads whose interrupted syscall is to return the restart code and not `EINTR`.
+    pub(crate) restart: BTreeSet<i32>,
+    /// Sender metadata keyed by `(target, signo)`.
+    pub(crate) origins: BTreeMap<(SignalTarget, u8), SignalOrigin>,
+}
+
+impl SignalsV2 {
+    pub(crate) fn forget_process(&mut self, pid: i32) {
+        self.origins
+            .retain(|(target, _), _| *target != SignalTarget::Process(pid));
+    }
+
+    pub(crate) fn forget_thread(&mut self, tid: i32) {
+        self.alt_stacks.remove(&tid);
+        self.suspend_saved.remove(&tid);
+        self.restart.remove(&tid);
+        self.origins
+            .retain(|(target, _), _| *target != SignalTarget::Thread(tid));
+    }
+
+    /// Remember who sent a signal, for `siginfo_t`.
+    pub(crate) fn note_sent(
+        &mut self,
+        target: SignalTarget,
+        sig: u8,
+        by_tkill: bool,
+        sender_pid: i32,
+    ) {
+        let code = if by_tkill { SI_TKILL } else { SI_USER };
+        self.origins.insert(
+            (target, sig),
+            SignalOrigin {
+                code,
+                sender_pid,
+            },
+        );
+    }
 }

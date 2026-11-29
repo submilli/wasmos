@@ -90,11 +90,11 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
-| M1-01 | Separate kernel state from engine handles | L | Fable 5.2 | M0-16 | `ready` |
-| M1-02 | The syscall seam | M | Fable 5.2 | M1-01 | `waiting` |
+| M1-01 | Separate kernel state from engine handles | L | — | M0-16 | `done` |
+| M1-02 | The syscall seam | M | Fable 5.2 | M1-01 | `ready` |
 | M1-03 | Move every handler behind the seam | XL | Opus 5.5 | M1-02 | `waiting` |
 | M1-04 | Split the crates | M | Opus 5.5 | M1-03 | `waiting` |
-| M1-05 | The fault boundary | M | Fable 5.2 | M1-01 | `waiting` |
+| M1-05 | The fault boundary | M | Fable 5.2 | M1-01 | `ready` |
 | M1-06 | The OS object holds the kernel | M | Fable 5.2 | M1-04 | `waiting` |
 | M1-07 | Shared Linker and explicit imports | S | Opus 5.5 | M1-04 | `waiting` |
 | M1-08 | Process VMs | L | Fable 5.2 | M1-06, M1-07 | `waiting` |
@@ -544,6 +544,10 @@ Goal: arch §3. The work is mostly separating kernel state from Wasmtime handles
 Repo: K · Depends: M0-16 · Model: Fable 5.2
 - **Do:** Inside the current single Store, split `StoreState`, `ProcessEntry` and `ThreadEntry` into engine-free kernel structures and VM-side structures that hold the Wasmtime handles. No behaviour change.
 - **Done when:** no kernel structure has a field of a Wasmtime type.
+- **Outcome:** done on 2026-11-29.
+  - **Engine-free kernel structures (`crates/kernel/src/state.rs`, `signal.rs`, `dylink.rs`):** `KernelState`, `ProcessEntry`, `ThreadEntry`, `ExecRequest`, `SpawnRequest`, `OpenFileDesc`, `PipeChannel`, `FutexWaiter`, `SignalsV2`, `DylinkMetadata`, and `DlopenRequest` hold zero Wasmtime types or imports. `ExecRequest` carries `(exe_path, wasm_bytes, argv, env)` while preserving synchronous `ENOEXEC` validation and module caching on `execve` / `SYS_spawn`.
+  - **VM-side handle structures (`crates/kernel/src/vm.rs`):** `VmState`, `ProcessVm`, `ThreadVm`, `DynamicProcessVm`, `LoadedDso`, `StoreBudgetLimiter`, and `EpochTickerState` own all Wasmtime handles (`Engine`, `Module`, `Memory`, `Instance`, `Global`, `Table`, `Tag`, `Func`, `TypedFunc`), paired with `KernelState` in `StoreState { kernel, vm }`.
+  - **Tests:** unit tests in `state.rs` exercise `KernelState` (task/FD/pipe/futex/signal/procfs operations) without instantiating Wasmtime and guard all kernel modules (`budget.rs`, `dylink.rs`, `entropy.rs`, `image.rs`, `net.rs`, `signal.rs`, `state.rs`, `tty.rs`, `vfs.rs`) against Wasmtime references; clippy (`-D warnings`), workspace unit/integration tests, and all 17 ABI v2 conformance tests pass. `M1-02` and `M1-05` are now `ready`.
 
 ### M1-02 · The syscall seam `M`
 Repo: K · Depends: M1-01 · Model: Fable 5.2

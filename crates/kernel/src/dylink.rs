@@ -1,15 +1,12 @@
-//! WebAssembly dynamic linker (`dylink.0`) metadata parser and runtime loader helpers.
+//! WebAssembly dynamic linker (`dylink.0`) metadata parser and VFS library resolver.
 //!
-//! Supports `-pie` position-independent executables, `libc.so`, `DT_NEEDED` shared
-//! libraries, runtime `dlopen`/`dlsym`/`dlclose`/`dladdr`, per-thread DSO TLS blocks,
-//! shared Wasm exception tags (`__c_longjmp`), and deterministic `fork()` cloning
-//! inside our `1 OS = 1 vCPU = 1 wasmtime::Store` architecture.
+//! Parses `dylink.0` and `"name"` custom sections and resolves shared-library paths
+//! (`DT_NEEDED`, `RPATH`/`RUNPATH` `$ORIGIN`, `LD_LIBRARY_PATH`, system lib dirs)
+//! without depending on Wasmtime.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
 use wasmos_abi::Errno;
-use wasmtime::{Func, Global, Instance, Module, Table, Tag, TypedFunc};
 
 use crate::vfs::{normalize_lexical, ProcView, Vfs};
 
@@ -81,156 +78,6 @@ pub struct DlopenRequest {
     pub ctors_cap: u64,
     pub err_buf: u64,
     pub err_cap: u64,
-}
-
-/// A single instantiated PIC module (`-pie` main executable or `-shared` `.so` library)
-/// inside a dynamic process's shared address space.
-pub struct LoadedDso {
-    pub handle: u64,
-    pub path: String,
-    pub soname: String,
-    pub wasm_bytes: Arc<[u8]>,
-    pub module: Module,
-    pub dylink: DylinkMetadata,
-    pub instance: Instance,
-    pub mem_base: u64,
-    pub mem_size: u64,
-    pub table_base: u64,
-    pub table_size: u64,
-    pub global_scope: bool,
-    pub ctors_ran: bool,
-    pub ctor_slot: Option<u64>,
-    pub deps: Vec<usize>,
-    pub tls_base: Option<Global>,
-    pub tls_size: u64,
-    pub tls_align: u64,
-    pub init_tls_fn: Option<TypedFunc<i64, ()>>,
-    pub apply_global_tls_relocs_fn: Option<TypedFunc<(), ()>>,
-    pub exported_funcs: BTreeMap<String, (Func, bool)>,
-    pub exported_data: BTreeMap<String, (u64, bool, bool)>,
-    pub func_slots: BTreeMap<String, u64>,
-}
-
-/// Per-process dynamic linker state for `dylink.0` (`-pie` + `.so`) processes.
-pub struct DynamicProcessState {
-    pub stack_pointer: Global,
-    pub kernel_block_ptr: Global,
-    pub indirect_table: Table,
-    pub tags: BTreeMap<String, Tag>,
-    pub modules: Vec<LoadedDso>,
-    pub global_order: Vec<usize>,
-    pub next_handle: u64,
-    pub ld_library_path: String,
-    pub exe_dir: String,
-    pub got_mem: BTreeMap<String, Global>,
-    pub got_func: BTreeMap<String, Global>,
-    pub tls_got_relocs: Vec<(String, Global, usize, u64)>,
-    pub dladdr_strings: BTreeMap<String, u64>,
-    pub extra_table_slots: Vec<(u64, usize, String)>,
-}
-
-impl DynamicProcessState {
-    /// Finds an already-loaded DSO matching either canonical `path` or `soname`.
-    #[must_use]
-    pub fn find_loaded(&self, path: &str, soname: &str) -> Option<usize> {
-        self.modules
-            .iter()
-            .position(|m| m.path == path || (!soname.is_empty() && m.soname == soname))
-    }
-
-    /// Finds the loaded DSO index for a `dlopen` handle (`1..`).
-    #[must_use]
-    pub fn find_by_handle(&self, handle: u64) -> Option<usize> {
-        self.modules.iter().position(|m| m.handle == handle)
-    }
-
-    /// Returns the index of `libc.so` (or whichever loaded DSO exports `__submilli_thread_start`).
-    #[must_use]
-    pub fn find_thread_entry_dso(&self) -> Option<usize> {
-        self.modules
-            .iter()
-            .position(|m| m.exported_funcs.contains_key("__submilli_thread_start"))
-    }
-
-    /// Returns `__submilli_signal_poll` from `libc.so` (or whichever loaded DSO exports it).
-    #[must_use]
-    pub fn find_signal_poll_func(&self) -> Option<Func> {
-        self.modules.iter().find_map(|m| {
-            m.exported_funcs
-                .get(wasmos_abi::EXPORT_SIGNAL_POLL)
-                .map(|&(f, _)| f)
-        })
-    }
-
-    /// Resolves an exported function across `search_order` respecting ELF strong-over-weak rules.
-    #[must_use]
-    pub fn resolve_func_in_order(
-        &self,
-        name: &str,
-        search_order: &[usize],
-    ) -> Option<(usize, Func)> {
-        let mut weak_fallback: Option<(usize, Func)> = None;
-        for &idx in search_order {
-            let Some(dso) = self.modules.get(idx) else {
-                continue;
-            };
-            if let Some((func, is_weak)) = dso.exported_funcs.get(name) {
-                if !*is_weak {
-                    return Some((idx, *func));
-                }
-                if weak_fallback.is_none() {
-                    weak_fallback = Some((idx, *func));
-                }
-            }
-        }
-        weak_fallback
-    }
-
-    /// Resolves an exported data/TLS symbol across `search_order` respecting ELF strong-over-weak rules.
-    /// Returns `(dso_idx, offset, is_tls)`.
-    #[must_use]
-    pub fn resolve_data_in_order(
-        &self,
-        name: &str,
-        search_order: &[usize],
-    ) -> Option<(usize, u64, bool)> {
-        let mut weak_fallback: Option<(usize, u64, bool)> = None;
-        for &idx in search_order {
-            let Some(dso) = self.modules.get(idx) else {
-                continue;
-            };
-            if let Some(&(offset, is_weak, is_tls)) = dso.exported_data.get(name) {
-                if !is_weak {
-                    return Some((idx, offset, is_tls));
-                }
-                if weak_fallback.is_none() {
-                    weak_fallback = Some((idx, offset, is_tls));
-                }
-            }
-        }
-        weak_fallback
-    }
-
-    /// Builds the local BFS dependency search order starting at `root_idx`.
-    #[must_use]
-    pub fn build_local_search_order(&self, root_idx: usize) -> Vec<usize> {
-        let mut order = Vec::new();
-        let mut visited = BTreeSet::new();
-        let mut queue = std::collections::VecDeque::new();
-        queue.push_back(root_idx);
-        visited.insert(root_idx);
-        while let Some(cur) = queue.pop_front() {
-            order.push(cur);
-            if let Some(dso) = self.modules.get(cur) {
-                for &dep in &dso.deps {
-                    if visited.insert(dep) {
-                        queue.push_back(dep);
-                    }
-                }
-            }
-        }
-        order
-    }
 }
 
 /// Returns `true` if `wasm` begins with `\0asm\x01\0\0\0` and contains a `dylink.0` custom section.

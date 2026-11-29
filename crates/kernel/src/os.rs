@@ -1,4 +1,4 @@
-//! Clean-slate `1 OS = 1 vCPU = 1 wasmtime::Store` cooperative fiber kernel.
+//! Single-Store cooperative fiber runtime pairing [`KernelState`] with [`VmState`].
 //!
 //! Hosts `wasm64-submilli-linux-musl` userland binaries and OCI/tar rootfs images with:
 //! - Cooperative per-process `Store` task fibers (`Store::spawn_task_fiber` /
@@ -7,72 +7,80 @@
 //!   and `nanosleep` inside **one `wasmtime::Store`**.
 //! - Recycled `Memory` slot pool (`Memory::reset_and_decommit`) returning physical
 //!   pages to the host OS on `exit` / `execve` while keeping `MemoryBudget` exact.
-//! - Layered CoW [`Vfs`], `/dev`, `/proc`, interactive [`Tty`] line discipline,
-//!   POSIX process groups / sessions, and C signal handlers via `__indirect_function_table`.
+//! - Engine-free kernel structures ([`crate::state`]) separated from Wasmtime handles
+//!   ([`crate::vm`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use wasmos_abi::linux::{
     AT_EGID, AT_EMPTY_PATH, AT_EUID, AT_FDCWD, AT_GID, AT_HWCAP, AT_NULL, AT_PAGESZ, AT_RANDOM,
     AT_REMOVEDIR, AT_SECURE, AT_SYMLINK_NOFOLLOW, AT_UID, CLONE_CHILD_CLEARTID,
     CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID, CLONE_SIGHAND, CLONE_THREAD,
-    CLONE_VFORK, CLONE_VM, CSIGNAL, EFD_SEMAPHORE,
-    FIONBIO, FUTEX_CLOCK_REALTIME, FUTEX_CMP_REQUEUE, FUTEX_OWNER_DIED, FUTEX_PRIVATE_FLAG,
-    FUTEX_REQUEUE, FUTEX_TID_MASK, FUTEX_WAIT, FUTEX_WAITERS, FUTEX_WAIT_BITSET, FUTEX_WAKE,
-    FUTEX_WAKE_BITSET, FUTEX_WAKE_OP, GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, MAP_ANONYMOUS,
-    MAP_FIXED, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW,
-    O_NONBLOCK, O_RDWR, O_TRUNC, O_WRONLY, SIOCGIFADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFINDEX,
-    SIOCGIFNETMASK, THREAD_CLONE_FLAGS, TIMER_ABSTIME, WCONTINUED, WNOHANG, WUNTRACED,
+    CLONE_VFORK, CLONE_VM, CSIGNAL, EFD_SEMAPHORE, FIONBIO, FUTEX_CLOCK_REALTIME,
+    FUTEX_CMP_REQUEUE, FUTEX_OWNER_DIED, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE, FUTEX_TID_MASK,
+    FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAITERS, FUTEX_WAKE, FUTEX_WAKE_BITSET, FUTEX_WAKE_OP,
+    GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, MAP_ANONYMOUS, MAP_FIXED, O_ACCMODE, O_APPEND,
+    O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDWR, O_TRUNC, O_WRONLY,
+    SIOCGIFADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFINDEX, SIOCGIFNETMASK, THREAD_CLONE_FLAGS,
+    TIMER_ABSTIME, WCONTINUED, WNOHANG, WUNTRACED,
 };
 use wasmos_abi::spawn::{
-    SpawnAction, SpawnArgs, POSIX_SPAWN_SETPGROUP, POSIX_SPAWN_SETSID, POSIX_SPAWN_SETSIGDEF,
-    POSIX_SPAWN_SETSIGMASK, SPAWN_ACTION_CHDIR, SPAWN_ACTION_CLOSE, SPAWN_ACTION_DUP2,
-    SPAWN_ACTION_FCHDIR, SPAWN_ACTION_OPEN,
+    POSIX_SPAWN_SETPGROUP, POSIX_SPAWN_SETSID, POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK,
+    SPAWN_ACTION_CHDIR, SPAWN_ACTION_CLOSE, SPAWN_ACTION_DUP2, SPAWN_ACTION_FCHDIR,
+    SPAWN_ACTION_OPEN, SpawnAction, SpawnArgs,
 };
-use wasmos_abi::syscalls::{lookup_by_import_name, nr, WasmScalar, LINUX_MODULE, SYSCALL_SPECS};
+use wasmos_abi::syscalls::{LINUX_MODULE, SYSCALL_SPECS, WasmScalar, lookup_by_import_name, nr};
 use wasmos_abi::{
-    kernel_block, Errno, GuestAddr, TargetHeader, AT_HWCAP_RV64GC, DEFAULT_FORK_FRAME_BUF_BYTES,
-    DYN_BASE, EXPORT_SIGNAL_POLL, PAGE_SIZE, SUBMILLI_DYNCALL_PREFIX,
-    SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE,
-    SYS_RISCV_FLUSH_ICACHE_LOCAL, TARGET_SECTION_NAME,
+    AT_HWCAP_RV64GC, DEFAULT_FORK_FRAME_BUF_BYTES, DYN_BASE, EXPORT_SIGNAL_POLL, Errno, GuestAddr,
+    PAGE_SIZE, SUBMILLI_DYNCALL_PREFIX, SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MEMORY_IMPORT,
+    SUBMILLI_MODULE, SYS_RISCV_FLUSH_ICACHE_LOCAL, TARGET_SECTION_NAME, TargetHeader,
+    kernel_block,
 };
 use wasmtime::{
     AsContextMut, Cache, CacheConfig, Caller, Config, Engine, Extern, ExternType, FiberStep, Func,
     FuncType, Global, GlobalType, Instance, Linker, Memory, MemoryType, MemoryTypeBuilder, Module,
-    Mutability, Ref, RefType, ResourceLimiterAsync, Store, Table, TableType, Tag, TypedFunc, Val,
-    ValType,
+    Mutability, Ref, RefType, Store, Table, TableType, Tag, TypedFunc, Val, ValType,
 };
 
 use crate::budget::{BudgetedVec, MemoryBudget};
 use crate::dylink::{
-    basename_of, has_dylink_section, parent_dir_of, parse_dylink0, parse_module_soname,
-    resolve_shared_library, DlopenRequest, DylinkMetadata, DynamicProcessState, LoadedDso,
-    RTLD_DEFAULT_HANDLE, RTLD_GLOBAL, RTLD_NEXT_HANDLE, RTLD_NOLOAD, RTLD_NOW,
+    DlopenRequest, DylinkMetadata, RTLD_DEFAULT_HANDLE, RTLD_GLOBAL, RTLD_NEXT_HANDLE,
+    RTLD_NOLOAD, RTLD_NOW, basename_of, has_dylink_section, parent_dir_of, parse_dylink0,
+    parse_module_soname, resolve_shared_library,
 };
 use crate::entropy::{Entropy, HostEntropy};
 use crate::net::{
-    EpollReg, GuestSockAddr, NetSubsystem, NetworkConfig, WaitQueue, EPOLLONESHOT, EPOLLRDHUP,
-    EPOLLRDNORM, EPOLLWRNORM, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLET,
-    MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_TRUNC, POLLERR, POLLHUP, POLLIN, POLLNVAL,
-    POLLOUT, SOL_SOCKET,
+    EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLET, EPOLLONESHOT, EPOLLRDHUP, EPOLLRDNORM,
+    EPOLLWRNORM, EpollReg, GuestSockAddr, MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_TRUNC,
+    NetSubsystem, NetworkConfig, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, SOL_SOCKET,
+    WaitQueue,
 };
 use crate::signal::{
-    apply_sigprocmask, default_action, dequeue_unmasked, sig_bit, DefaultSignalAction, KSigAction,
-    SignalActions, SA_NOCLDSTOP, SIGCHLD, SIGCONT, SIGILL, SIGKILL, SIGPIPE, SIGSTOP, SIG_DFL,
-    SIG_IGN,
+    DefaultSignalAction, KSigAction, SA_NOCLDSTOP, SIG_DFL, SIG_IGN, SIGCHLD, SIGILL, SIGKILL,
+    SIGPIPE, SIGSTOP, SignalActions, SignalTarget, SignalsV2, apply_sigprocmask, default_action,
+    dequeue_unmasked, sig_bit,
+};
+use crate::state::{
+    ExecRequest, FdEntry, ForkRequest, FutexKey, FutexWaiter, KernelState, OpenFileKind,
+    PIPE_CAPACITY_BYTES, PipeChannel, PipeRingBuf, ProcessEntry, SharedMmap, SpawnPgid,
+    SpawnRequest, SpawnSid, ThreadCloneRequest, ThreadEntry, WaitReason, ZombieChild,
+    insert_free_vma, remove_free_vma_range, take_free_vma,
 };
 use crate::tty::{
-    Tty, WinSize, FIONREAD, TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCGPGRP, TIOCGSID, TIOCGWINSZ,
-    TIOCOUTQ, TIOCSCTTY, TIOCSPGRP, TIOCSWINSZ,
+    FIONREAD, TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCGPGRP, TIOCGSID, TIOCGWINSZ, TIOCOUTQ,
+    TIOCSCTTY, TIOCSPGRP, TIOCSWINSZ, Tty, WinSize,
 };
 use crate::vfs::{
-    encode_dirent64, normalize_lexical, BaseImage, BindMount, CharDevice, KStat, ProcEntrySnapshot,
-    ProcView, ResolvedTarget, Vfs, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
+    BaseImage, BindMount, CharDevice, KStat, ProcView, ResolvedTarget, S_IFCHR, S_IFDIR, S_IFIFO,
+    S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, Vfs, encode_dirent64, normalize_lexical,
+};
+use crate::vm::{
+    DynamicProcessVm, EpochRunGuard, EpochTickerInner, EpochTickerState, LoadedDso, ProcessVm,
+    StoreBudgetLimiter, StoreState, ThreadVm, VmState,
 };
 
 const WASM_PAGE_SIZE: u64 = PAGE_SIZE;
@@ -118,110 +126,6 @@ impl From<wasmtime::MemoryAccessError> for KernelError {
     }
 }
 
-/// Bridges Wasmtime's `ResourceLimiterAsync` into our unified per-OS [`MemoryBudget`],
-/// supporting exact reclamation when recycled `Memory` slots shrink via `reset_and_decommit`.
-struct StoreBudgetLimiter {
-    budget: Arc<MemoryBudget>,
-    held_bytes: u64,
-    /// Only kernel-initiated memory creation and growth may grow linear memory;
-    /// guest `memory.grow` instructions fail and return `-1` (`docs/abi.md` §2.1).
-    allow_memory_grow: bool,
-}
-
-impl StoreBudgetLimiter {
-    fn new(budget: Arc<MemoryBudget>) -> Self {
-        Self {
-            budget,
-            held_bytes: 0,
-            allow_memory_grow: false,
-        }
-    }
-
-    fn release_shrunk_bytes(&mut self, bytes: u64) {
-        let actual = bytes.min(self.held_bytes);
-        if actual > 0 {
-            self.held_bytes = self.held_bytes.saturating_sub(actual);
-            self.budget.release_raw(actual);
-        }
-    }
-}
-
-impl Drop for StoreBudgetLimiter {
-    fn drop(&mut self) {
-        if self.held_bytes > 0 {
-            self.budget.release_raw(self.held_bytes);
-            self.held_bytes = 0;
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl ResourceLimiterAsync for StoreBudgetLimiter {
-    async fn memory_growing(
-        &mut self,
-        current: usize,
-        desired: usize,
-        maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        // Guest linear memories (`submilli.memory`) are 64-bit (`maximum` is `None` or > 4 GiB),
-        // whereas Wasmtime's internal GC heap (backing `exnref` for `setjmp`/exceptions) is a
-        // 32-bit memory (`maximum <= 4 GiB`). Reject guest `memory.grow` while still allowing
-        // kernel-initiated growth and Wasmtime's budgeted GC heap (`docs/abi.md` §2.1).
-        let is_guest_linear_memory = maximum.is_none_or(|m| m > (1_usize << 32));
-        if !self.allow_memory_grow && is_guest_linear_memory {
-            return Ok(false);
-        }
-        if let Some(max) = maximum {
-            if desired > max {
-                return Ok(false);
-            }
-        }
-        let cur_u64 = u64::try_from(current).unwrap_or(u64::MAX);
-        let des_u64 = u64::try_from(desired).unwrap_or(u64::MAX);
-        let Some(delta) = des_u64.checked_sub(cur_u64) else {
-            return Ok(true);
-        };
-        if let Ok(guard) = self.budget.try_reserve(delta) {
-            // Transfer ownership into `self.held_bytes` so shrinking recycled slots can release slices.
-            std::mem::forget(guard);
-            self.held_bytes = self.held_bytes.saturating_add(delta);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    async fn table_growing(
-        &mut self,
-        current: usize,
-        desired: usize,
-        maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        if let Some(max) = maximum {
-            if desired > max {
-                return Ok(false);
-            }
-        }
-        let cur_u64 = u64::try_from(current).unwrap_or(u64::MAX);
-        let des_u64 = u64::try_from(desired).unwrap_or(u64::MAX);
-        // Function-table indices must stay strictly below `DYN_BASE` (`docs/abi.md` §1, §2.2, §13.2).
-        if des_u64 >= DYN_BASE {
-            return Ok(false);
-        }
-        let delta_elems = des_u64.saturating_sub(cur_u64);
-        let Some(delta_bytes) = delta_elems.checked_mul(8) else {
-            return Ok(false);
-        };
-        if let Ok(guard) = self.budget.try_reserve(delta_bytes) {
-            std::mem::forget(guard);
-            self.held_bytes = self.held_bytes.saturating_add(delta_bytes);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-}
-
 /// Interactive input event sent from the host CLI into a running VM.
 #[derive(Clone, Debug)]
 pub enum VmInputEvent {
@@ -251,848 +155,6 @@ pub struct RunOutput {
     pub exit_code: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-}
-
-/// Open file description stored in the kernel-wide open-file table (so `dup` and
-/// `fork` share file offsets and `O_APPEND` / `O_NONBLOCK` status flags!).
-#[derive(Clone, Debug)]
-enum OpenFileKind {
-    StdinPipe,
-    StdoutCapture,
-    StderrCapture,
-    Tty,
-    CharDev(CharDevice),
-    PipeRead(u32),
-    PipeWrite(u32),
-    Socket(u64),
-    Epoll(u64),
-    EventFd(u64),
-    VfsFile {
-        path: String,
-        offset: u64,
-        dir_index: usize,
-    },
-}
-
-#[derive(Clone)]
-struct OpenFileDesc {
-    kind: OpenFileKind,
-    status_flags: i32,
-    ref_count: u32,
-    wq: WaitQueue,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct FdEntry {
-    ofd_id: u64,
-    cloexec: bool,
-}
-
-const PIPE_CAPACITY_BYTES: usize = 65_536;
-
-/// Bounded ring buffer backed by a fixed [`BudgetedVec`] allocation.
-struct PipeRingBuf {
-    buf: BudgetedVec,
-    head: usize,
-    len: usize,
-}
-
-impl PipeRingBuf {
-    fn new(budget: &Arc<MemoryBudget>, cap: usize) -> Result<Self, Errno> {
-        Ok(Self {
-            buf: budget.alloc_zeroed_vec(cap)?,
-            head: 0,
-            len: 0,
-        })
-    }
-
-    fn capacity(&self) -> usize {
-        self.buf.len()
-    }
-
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    fn free_space(&self) -> usize {
-        self.capacity().saturating_sub(self.len)
-    }
-
-    fn write(&mut self, src: &[u8]) -> usize {
-        let cap = self.capacity();
-        let to_write = src.len().min(self.free_space());
-        if to_write == 0 || cap == 0 {
-            return 0;
-        }
-        let tail = self
-            .head
-            .saturating_add(self.len)
-            .checked_rem(cap)
-            .unwrap_or(0);
-        let first = to_write.min(cap.saturating_sub(tail));
-        let second = to_write.saturating_sub(first);
-        if let (Some(s), Some(d)) = (
-            src.get(..first),
-            self.buf
-                .as_mut_slice()
-                .get_mut(tail..tail.saturating_add(first)),
-        ) {
-            d.copy_from_slice(s);
-        }
-        if second > 0 {
-            if let (Some(s), Some(d)) = (
-                src.get(first..to_write),
-                self.buf.as_mut_slice().get_mut(..second),
-            ) {
-                d.copy_from_slice(s);
-            }
-        }
-        self.len = self.len.saturating_add(to_write);
-        to_write
-    }
-
-    fn read(&mut self, max_len: usize) -> Vec<u8> {
-        let cap = self.capacity();
-        let to_read = self.len.min(max_len);
-        let mut out = Vec::with_capacity(to_read);
-        if to_read == 0 || cap == 0 {
-            return out;
-        }
-        let first = to_read.min(cap.saturating_sub(self.head));
-        let second = to_read.saturating_sub(first);
-        if let Some(s) = self
-            .buf
-            .as_slice()
-            .get(self.head..self.head.saturating_add(first))
-        {
-            out.extend_from_slice(s);
-        }
-        if second > 0 {
-            if let Some(s) = self.buf.as_slice().get(..second) {
-                out.extend_from_slice(s);
-            }
-        }
-        self.head = self
-            .head
-            .saturating_add(to_read)
-            .checked_rem(cap)
-            .unwrap_or(0);
-        self.len = self.len.saturating_sub(to_read);
-        out
-    }
-}
-
-struct PipeChannel {
-    buf: PipeRingBuf,
-    readers: u32,
-    writers: u32,
-    read_wq: WaitQueue,
-    write_wq: WaitQueue,
-}
-
-type FutexKey = (u64, u64);
-
-#[derive(Clone, Copy, Debug)]
-struct FutexWaiter {
-    tid: i32,
-    key: FutexKey,
-    bitset: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WaitReason {
-    TtyRead,
-    PipeRead(u32),
-    PipeWrite(u32),
-    NetIo,
-    WaitChild,
-    Sleep(Instant),
-    Poll { deadline: Option<Instant> },
-    Futex { key: FutexKey, deadline: Option<Instant> },
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ThreadCloneRequest {
-    child_tid: i32,
-    sp: u64,
-    boot_ptr: i64,
-    clear_child_tid: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct ForkRequest {
-    parent_tid_ptr: Option<u64>,
-    child_tid_ptr: Option<u64>,
-    clear_child_tid: u64,
-}
-
-struct ExecRequest {
-    exe_path: String,
-    wasm_bytes: Arc<[u8]>,
-    module: Module,
-    argv: Vec<String>,
-    env: Vec<String>,
-}
-
-/// A `SYS_spawn` whose checks have passed (`docs/abi.md` section 9). The file actions have
-/// already run on `fds` and `cwd`; what is left needs the scheduler: loading the image.
-struct SpawnRequest {
-    image: ExecRequest,
-    /// The child's descriptor table. It holds references on its open file descriptions,
-    /// which must be released if the image fails to load.
-    fds: BTreeMap<i32, FdEntry>,
-    cwd: String,
-    umask: u32,
-    sig_actions: SignalActions,
-    sig_blocked: u64,
-    pgid: SpawnPgid,
-    sid: SpawnSid,
-}
-
-/// The child's process group: an existing one, or a new one whose id is the child's pid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpawnPgid {
-    Group(i32),
-    Own,
-}
-
-/// The child's session: the parent's, or a new one led by the child.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpawnSid {
-    Session(i32),
-    New,
-}
-
-struct ZombieChild {
-    ppid: i32,
-    pgid: i32,
-    wait_status: i32,
-}
-
-struct ThreadEntry {
-    tid: i32,
-    pid: i32,
-    entry_boot_ptr: Option<i64>,
-    frame_buf_addr: Option<u64>,
-    extra_tls_vma: Option<(u64, u64)>,
-    tls_base: Option<Global>,
-    stack_pointer: Global,
-    saved_sp: i64,
-    kb_addr: u64,
-    dso_tls_bases: Vec<i64>,
-    sig_blocked: u64,
-    sig_pending: u64,
-    clear_child_tid: u64,
-    robust_list_head: u64,
-    fiber_id: Option<u64>,
-    wait_reason: Option<WaitReason>,
-    thread_exit_code: Option<i32>,
-    fork_requested: Option<ForkRequest>,
-    clone_thread_requested: Option<ThreadCloneRequest>,
-    dlopen_requested: Option<DlopenRequest>,
-    dlopen_result: Option<i64>,
-    spawn_requested: Option<SpawnRequest>,
-    spawn_result: Option<i64>,
-}
-
-#[derive(Clone)]
-struct SharedMmap {
-    len: u64,
-    path: String,
-    offset: u64,
-}
-
-struct ProcessEntry {
-    pid: i32,
-    ppid: i32,
-    pgid: i32,
-    sid: i32,
-    exe_path: String,
-    argv: Vec<String>,
-    env: Vec<String>,
-    wasm_bytes: Arc<[u8]>,
-    module: Module,
-    memory: Memory,
-    mem_id: u64,
-    brk_pos: u64,
-    free_vmas: BTreeMap<u64, u64>,
-    mmap_tails: BTreeMap<u64, (u64, u64)>,
-    shared_mmaps: BTreeMap<u64, SharedMmap>,
-    fds: BTreeMap<i32, FdEntry>,
-    cwd: String,
-    umask: u32,
-    sig_actions: SignalActions,
-    sig_pending: u64,
-    stopped: bool,
-    stop_report: Option<u8>,
-    continue_report: bool,
-    threads: Vec<i32>,
-    group_exit_status: Option<i32>,
-    exec_requested: Option<ExecRequest>,
-    dyn_state: Option<DynamicProcessState>,
-}
-
-struct StoreState {
-    engine: Engine,
-    limiter: StoreBudgetLimiter,
-    budget: Arc<MemoryBudget>,
-    boot_instant: Instant,
-    vfs: Vfs,
-    tty: Tty,
-    tty_wq: WaitQueue,
-    net: NetSubsystem,
-    bins: BTreeMap<String, Module>,
-    bin_bytes: BTreeMap<String, Arc<[u8]>>,
-    module_cache: BTreeMap<[u8; 32], Module>,
-    free_memories: Vec<Memory>,
-    current_pid: i32,
-    current_tid: i32,
-    next_pid: i32,
-    next_mem_id: u64,
-    next_pipe_id: u32,
-    next_ofd_id: u64,
-    open_files: BTreeMap<u64, OpenFileDesc>,
-    processes: BTreeMap<i32, ProcessEntry>,
-    threads: BTreeMap<i32, ThreadEntry>,
-    futex_waiters: VecDeque<FutexWaiter>,
-    zombies: BTreeMap<i32, ZombieChild>,
-    pipes: BTreeMap<u32, PipeChannel>,
-    run_queue: VecDeque<i32>,
-    stdin_data: Vec<u8>,
-    stdin_pos: usize,
-    stdout_buf: BudgetedVec,
-    stderr_buf: BudgetedVec,
-    live_out_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
-    entropy: Arc<dyn Entropy>,
-    /// ABI v2 signal delivery state (`os_signals.rs`).
-    sig2: signals_v2::SignalsV2,
-}
-
-impl StoreState {
-    fn alloc_task_id(&mut self) -> i32 {
-        let id = self.next_pid;
-        self.next_pid = self.next_pid.saturating_add(1);
-        id
-    }
-
-    fn alloc_mem_id(&mut self) -> u64 {
-        let id = self.next_mem_id;
-        self.next_mem_id = self.next_mem_id.saturating_add(1);
-        id
-    }
-
-    fn active_proc(&self) -> Result<&ProcessEntry, Errno> {
-        self.processes.get(&self.current_pid).ok_or(Errno::Esrch)
-    }
-
-    fn active_proc_mut(&mut self) -> Result<&mut ProcessEntry, Errno> {
-        self.processes
-            .get_mut(&self.current_pid)
-            .ok_or(Errno::Esrch)
-    }
-
-    fn active_thread(&self) -> Result<&ThreadEntry, Errno> {
-        self.threads.get(&self.current_tid).ok_or(Errno::Esrch)
-    }
-
-    fn active_thread_mut(&mut self) -> Result<&mut ThreadEntry, Errno> {
-        self.threads
-            .get_mut(&self.current_tid)
-            .ok_or(Errno::Esrch)
-    }
-
-    fn set_active_wait(&mut self, reason: WaitReason) {
-        if let Ok(t) = self.active_thread_mut() {
-            t.wait_reason = Some(reason);
-        }
-    }
-
-    fn alloc_ofd(&mut self, kind: OpenFileKind, status_flags: i32) -> u64 {
-        let wq = match &kind {
-            OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => self.tty_wq.clone(),
-            OpenFileKind::PipeRead(pid) => self
-                .pipes
-                .get(pid)
-                .map_or_else(WaitQueue::new, |p| p.read_wq.clone()),
-            OpenFileKind::PipeWrite(pid) => self
-                .pipes
-                .get(pid)
-                .map_or_else(WaitQueue::new, |p| p.write_wq.clone()),
-            OpenFileKind::Socket(sid) => self
-                .net
-                .sockets
-                .get(sid)
-                .map_or_else(WaitQueue::new, |s| s.wq.clone()),
-            OpenFileKind::EventFd(eid) => self
-                .net
-                .eventfds
-                .get(eid)
-                .map_or_else(WaitQueue::new, |e| e.wq.clone()),
-            _ => WaitQueue::new(),
-        };
-        let id = self.next_ofd_id;
-        self.next_ofd_id = self.next_ofd_id.saturating_add(1);
-        self.open_files.insert(
-            id,
-            OpenFileDesc {
-                kind,
-                status_flags,
-                ref_count: 1,
-                wq,
-            },
-        );
-        id
-    }
-
-    fn retain_ofd(&mut self, ofd_id: u64) {
-        if let Some(ofd) = self.open_files.get_mut(&ofd_id) {
-            ofd.ref_count = ofd.ref_count.saturating_add(1);
-        }
-    }
-
-    fn release_ofd(&mut self, ofd_id: u64) {
-        let mut closed_pipe_read = None;
-        let mut closed_pipe_write = None;
-        let mut closed_unlinked_path = None;
-        let mut closed_socket = None;
-        let mut closed_epoll = None;
-        let mut closed_eventfd = None;
-        if let Some(ofd) = self.open_files.get_mut(&ofd_id) {
-            ofd.ref_count = ofd.ref_count.saturating_sub(1);
-            if ofd.ref_count == 0 {
-                match &ofd.kind {
-                    OpenFileKind::PipeRead(pipe_id) => {
-                        closed_pipe_read = Some(*pipe_id);
-                    }
-                    OpenFileKind::PipeWrite(pipe_id) => {
-                        closed_pipe_write = Some(*pipe_id);
-                    }
-                    OpenFileKind::Socket(sock_id) => {
-                        closed_socket = Some(*sock_id);
-                    }
-                    OpenFileKind::Epoll(ep_id) => {
-                        closed_epoll = Some(*ep_id);
-                    }
-                    OpenFileKind::EventFd(efd_id) => {
-                        closed_eventfd = Some(*efd_id);
-                    }
-                    OpenFileKind::VfsFile { path, .. } if path.starts_with("/.unlinked/") => {
-                        closed_unlinked_path = Some(path.clone());
-                    }
-                    _ => {}
-                }
-                self.open_files.remove(&ofd_id);
-            }
-        }
-        // Auto-remove closed open file description from any `epoll` instances!
-        for ep in self.net.epolls.values_mut() {
-            let keys: Vec<(i32, u64)> = ep
-                .regs
-                .keys()
-                .copied()
-                .filter(|&(_, reg_ofd)| reg_ofd == ofd_id)
-                .collect();
-            for k in keys {
-                if let Some(reg) = ep.regs.remove(&k) {
-                    reg.wait_queue.unsubscribe(ep.id, k);
-                }
-            }
-        }
-        if let Some(sock_id) = closed_socket {
-            let orphaned_ofds = self.net.close_socket(sock_id);
-            for orphan in orphaned_ofds {
-                self.release_ofd(orphan);
-            }
-            self.wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
-        }
-        if let Some(ep_id) = closed_epoll {
-            if let Some(ep) = self.net.epolls.remove(&ep_id) {
-                for (&k, reg) in &ep.regs {
-                    reg.wait_queue.unsubscribe(ep_id, k);
-                }
-            }
-        }
-        if let Some(efd_id) = closed_eventfd {
-            self.net.eventfds.remove(&efd_id);
-        }
-        if let Some(unlinked_path) = closed_unlinked_path {
-            let still_open = self.open_files.values().any(|o| {
-                o.ref_count > 0
-                    && matches!(&o.kind, OpenFileKind::VfsFile { path, .. } if path == &unlinked_path)
-            });
-            if !still_open {
-                self.vfs.purge_unlinked(&unlinked_path);
-            }
-        }
-        if let Some(pipe_id) = closed_pipe_read {
-            let mut w_wq = None;
-            let mut remove_pipe = false;
-            if let Some(pipe) = self.pipes.get_mut(&pipe_id) {
-                pipe.readers = pipe.readers.saturating_sub(1);
-                if pipe.readers == 0 {
-                    w_wq = Some(pipe.write_wq.clone());
-                }
-                remove_pipe = pipe.readers == 0 && pipe.writers == 0;
-            }
-            if remove_pipe {
-                self.pipes.remove(&pipe_id);
-            }
-            if let Some(wq) = w_wq {
-                wq.notify(POLLERR | POLLHUP | POLLOUT);
-            }
-            self.wake_matching(|r| {
-                matches!(r, WaitReason::PipeWrite(id) if id == pipe_id)
-                    || matches!(r, WaitReason::Poll { .. })
-            });
-        }
-        if let Some(pipe_id) = closed_pipe_write {
-            let mut r_wq = None;
-            let mut remove_pipe = false;
-            if let Some(pipe) = self.pipes.get_mut(&pipe_id) {
-                pipe.writers = pipe.writers.saturating_sub(1);
-                if pipe.writers == 0 {
-                    r_wq = Some(pipe.read_wq.clone());
-                }
-                remove_pipe = pipe.readers == 0 && pipe.writers == 0;
-            }
-            if remove_pipe {
-                self.pipes.remove(&pipe_id);
-            }
-            if let Some(wq) = r_wq {
-                wq.notify(POLLIN | POLLHUP | EPOLLRDHUP);
-            }
-            self.wake_matching(|r| {
-                matches!(r, WaitReason::PipeRead(id) if id == pipe_id)
-                    || matches!(r, WaitReason::Poll { .. })
-            });
-        }
-    }
-
-    fn enqueue_runnable(&mut self, tid: i32) {
-        if !self.run_queue.contains(&tid) {
-            self.run_queue.push_back(tid);
-        }
-    }
-
-    fn wake_matching(&mut self, pred: impl Fn(WaitReason) -> bool) {
-        let mut to_wake = Vec::new();
-        for (&tid, thread_entry) in &mut self.threads {
-            let is_stopped = self
-                .processes
-                .get(&thread_entry.pid)
-                .is_none_or(|p| p.stopped);
-            if is_stopped {
-                continue;
-            }
-            if let Some(reason) = thread_entry.wait_reason {
-                if pred(reason) {
-                    thread_entry.wait_reason = None;
-                    to_wake.push(tid);
-                }
-            }
-        }
-        for tid in to_wake {
-            self.enqueue_runnable(tid);
-        }
-    }
-
-    fn futex_wake(&mut self, key: FutexKey, bitset: u32, max_wake: u32) -> u32 {
-        if max_wake == 0 || bitset == 0 {
-            return 0;
-        }
-        let mut woken = 0_u32;
-        let mut remaining = VecDeque::with_capacity(self.futex_waiters.len());
-        let mut woken_tids = Vec::new();
-        while let Some(w) = self.futex_waiters.pop_front() {
-            if woken < max_wake && w.key == key && (w.bitset & bitset) != 0 {
-                woken = woken.saturating_add(1);
-                woken_tids.push(w.tid);
-            } else {
-                remaining.push_back(w);
-            }
-        }
-        self.futex_waiters = remaining;
-        for tid in woken_tids {
-            let mut can_enqueue = false;
-            if let Some(t) = self.threads.get_mut(&tid) {
-                t.wait_reason = None;
-                can_enqueue = self.processes.get(&t.pid).is_some_and(|p| !p.stopped);
-            }
-            if can_enqueue {
-                self.enqueue_runnable(tid);
-            }
-        }
-        woken
-    }
-
-    fn futex_requeue(&mut self, from: FutexKey, to: FutexKey, max_move: u32) -> u32 {
-        if max_move == 0 || from == to {
-            return 0;
-        }
-        let mut moved = 0_u32;
-        for w in &mut self.futex_waiters {
-            if moved >= max_move {
-                break;
-            }
-            if w.key == from {
-                w.key = to;
-                moved = moved.saturating_add(1);
-                if let Some(t) = self.threads.get_mut(&w.tid) {
-                    if let Some(WaitReason::Futex { deadline, .. }) = t.wait_reason {
-                        t.wait_reason = Some(WaitReason::Futex { key: to, deadline });
-                    }
-                }
-            }
-        }
-        moved
-    }
-
-    fn send_signal_to_pid(&mut self, pid: i32, sig: u8) {
-        if sig == 0 || sig > 64 {
-            return;
-        }
-        let mut wake_parent = None;
-        let mut tids_to_wake = Vec::new();
-        if let Some(p) = self.processes.get_mut(&pid) {
-            if sig == SIGCONT {
-                p.stopped = false;
-                p.continue_report = true;
-                p.sig_pending &= !(sig_bit(SIGSTOP)
-                    | sig_bit(crate::signal::SIGTSTP)
-                    | sig_bit(crate::signal::SIGTTIN)
-                    | sig_bit(crate::signal::SIGTTOU));
-                for &tid in &p.threads {
-                    if self.threads.get(&tid).is_some_and(|t| t.wait_reason.is_none()) {
-                        tids_to_wake.push(tid);
-                    }
-                }
-                wake_parent = Some(p.ppid);
-            }
-            let act = p.sig_actions.get(sig).unwrap_or_default();
-            let ignored = act.handler == SIG_IGN
-                || (act.handler == SIG_DFL && default_action(sig) == DefaultSignalAction::Ignore);
-            if !ignored {
-                p.sig_pending |= sig_bit(sig);
-                for &tid in &p.threads {
-                    let unmasked = self.threads.get(&tid).is_some_and(|t| {
-                        (t.sig_blocked & sig_bit(sig)) == 0 || sig == SIGKILL || sig == SIGSTOP
-                    });
-                    if unmasked {
-                        tids_to_wake.push(tid);
-                        break;
-                    }
-                }
-            }
-        }
-        for tid in tids_to_wake {
-            if let Some(t) = self.threads.get_mut(&tid) {
-                t.wait_reason = None;
-            }
-            self.enqueue_runnable(tid);
-        }
-        if let Some(ppid) = wake_parent {
-            self.wake_wait4_parent(ppid);
-        }
-    }
-
-    fn send_signal_to_tid(&mut self, tid: i32, sig: u8) {
-        if sig == 0 || sig > 64 {
-            return;
-        }
-        let Some(pid) = self.threads.get(&tid).map(|t| t.pid) else {
-            return;
-        };
-        let mut wake_parent = None;
-        let mut ignored = false;
-        if let Some(p) = self.processes.get_mut(&pid) {
-            if sig == SIGCONT {
-                p.stopped = false;
-                p.continue_report = true;
-                p.sig_pending &= !(sig_bit(SIGSTOP)
-                    | sig_bit(crate::signal::SIGTSTP)
-                    | sig_bit(crate::signal::SIGTTIN)
-                    | sig_bit(crate::signal::SIGTTOU));
-                wake_parent = Some(p.ppid);
-            }
-            let act = p.sig_actions.get(sig).unwrap_or_default();
-            ignored = act.handler == SIG_IGN
-                || (act.handler == SIG_DFL && default_action(sig) == DefaultSignalAction::Ignore);
-        }
-        let mut should_wake = sig == SIGCONT;
-        if !ignored {
-            if let Some(t) = self.threads.get_mut(&tid) {
-                t.sig_pending |= sig_bit(sig);
-                if (t.sig_blocked & sig_bit(sig)) == 0 || sig == SIGKILL || sig == SIGSTOP {
-                    t.wait_reason = None;
-                    should_wake = true;
-                }
-            }
-        }
-        if should_wake {
-            self.enqueue_runnable(tid);
-        }
-        if let Some(ppid) = wake_parent {
-            self.wake_wait4_parent(ppid);
-        }
-    }
-
-    fn send_signal_to_pgid(&mut self, pgid: i32, sig: u8) {
-        let pids: Vec<i32> = self
-            .processes
-            .values()
-            .filter(|p| p.pgid == pgid)
-            .map(|p| p.pid)
-            .collect();
-        for pid in pids {
-            self.send_signal_to_pid(pid, sig);
-        }
-    }
-
-    fn wake_wait4_parent(&mut self, ppid: i32) {
-        let mut tids_to_wake = Vec::new();
-        if let Some(parent) = self.processes.get_mut(&ppid) {
-            let chld_act = parent.sig_actions.get(SIGCHLD).unwrap_or_default();
-            if chld_act.handler >= 2 {
-                parent.sig_pending |= sig_bit(SIGCHLD);
-            }
-            for &tid in &parent.threads {
-                if self.threads.get(&tid).is_some_and(|t| {
-                    matches!(
-                        t.wait_reason,
-                        Some(WaitReason::WaitChild | WaitReason::Poll { .. })
-                    ) || (chld_act.handler >= 2 && (t.sig_blocked & sig_bit(SIGCHLD)) == 0)
-                }) {
-                    tids_to_wake.push(tid);
-                }
-            }
-        }
-        for tid in tids_to_wake {
-            if let Some(t) = self.threads.get_mut(&tid) {
-                t.wait_reason = None;
-            }
-            self.enqueue_runnable(tid);
-        }
-    }
-
-    fn build_proc_view(&self) -> ProcView {
-        let mut procs = BTreeMap::new();
-        for (&pid, p) in &self.processes {
-            let any_running = p
-                .threads
-                .iter()
-                .any(|tid| self.threads.get(tid).is_some_and(|t| t.wait_reason.is_none()));
-            let state = if p.stopped {
-                'T'
-            } else if any_running {
-                'R'
-            } else {
-                'S'
-            };
-            let comm = p
-                .argv
-                .first()
-                .and_then(|s| s.rsplit('/').next())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("wasm")
-                .to_string();
-            procs.insert(
-                pid,
-                ProcEntrySnapshot {
-                    pid,
-                    ppid: p.ppid,
-                    pgid: p.pgid,
-                    sid: p.sid,
-                    state,
-                    comm,
-                    exe: p.exe_path.clone(),
-                    cwd: p.cwd.clone(),
-                    argv: p.argv.clone(),
-                    env: p.env.clone(),
-                    vm_size_bytes: p.brk_pos.max(65_536),
-                    num_threads: p.threads.len().max(1),
-                    fds: p.fds.keys().copied().collect(),
-                },
-            );
-        }
-        ProcView {
-            current_pid: self.current_pid,
-            mem_total_bytes: self.budget.limit(),
-            mem_used_bytes: self.budget.used(),
-            uptime_secs: self.boot_instant.elapsed().as_secs(),
-            procs,
-        }
-    }
-
-    fn compile_cached(&mut self, wasm_bytes: &[u8]) -> Result<Module, Errno> {
-        let _hdr = extract_target_header(wasm_bytes).map_err(|_| Errno::Enoexec)?;
-        let mut hasher = Sha256::new();
-        hasher.update(wasm_bytes);
-        let mut key = [0_u8; 32];
-        key.copy_from_slice(&hasher.finalize());
-        if let Some(m) = self.module_cache.get(&key) {
-            return Ok(m.clone());
-        }
-        let compiled = Module::new(&self.engine, wasm_bytes).map_err(|_| Errno::Enoexec)?;
-        validate_v2_module(wasm_bytes, &compiled).map_err(|_| Errno::Enoexec)?;
-        self.module_cache.insert(key, compiled.clone());
-        Ok(compiled)
-    }
-
-    fn emit_live_output(&mut self, bytes: &[u8], is_stderr: bool, through_tty: bool) -> Result<(), Errno> {
-        let formatted = if through_tty {
-            self.tty.format_output(bytes)
-        } else {
-            bytes.to_vec()
-        };
-        if let Some(tx) = &self.live_out_tx {
-            let _ = tx.send(formatted);
-        } else if is_stderr {
-            self.stderr_buf
-                .try_extend_from_slice(&formatted)
-                .map_err(|_| Errno::Enospc)?;
-        } else {
-            self.stdout_buf
-                .try_extend_from_slice(&formatted)
-                .map_err(|_| Errno::Enospc)?;
-        }
-        Ok(())
-    }
-}
-
-struct EpochTickerInner {
-    state: Mutex<EpochTickerState>,
-    cvar: Condvar,
-}
-
-struct EpochTickerState {
-    active_runs: usize,
-    shutdown: bool,
-}
-
-struct EpochRunGuard {
-    ticker: Arc<EpochTickerInner>,
-}
-
-impl EpochRunGuard {
-    fn enter(ticker: Arc<EpochTickerInner>) -> Self {
-        if let Ok(mut st) = ticker.state.lock() {
-            st.active_runs = st.active_runs.saturating_add(1);
-            ticker.cvar.notify_one();
-        }
-        Self { ticker }
-    }
-}
-
-impl Drop for EpochRunGuard {
-    fn drop(&mut self) {
-        if let Ok(mut st) = self.ticker.state.lock() {
-            st.active_runs = st.active_runs.saturating_sub(1);
-        }
-    }
 }
 
 /// Single OS runtime factory (`1 VM run = 1 vCPU = 1 wasmtime::Store`).
@@ -1456,19 +518,14 @@ impl WasmOs {
         let tty_wq = WaitQueue::new();
         let net = NetSubsystem::new(network, Arc::clone(&self.budget), net_wake_tx);
 
-        let mut state = StoreState {
-            engine: self.engine.clone(),
-            limiter: StoreBudgetLimiter::new(Arc::clone(&self.budget)),
+        let mut kernel = KernelState {
             budget: Arc::clone(&self.budget),
             boot_instant: Instant::now(),
             vfs,
             tty,
             tty_wq,
             net,
-            bins: self.bins.clone(),
             bin_bytes: self.bin_bytes.clone(),
-            module_cache: BTreeMap::new(),
-            free_memories: Vec::new(),
             current_pid: 1,
             current_tid: 1,
             next_pid: 2,
@@ -1488,14 +545,25 @@ impl WasmOs {
             stderr_buf: BudgetedVec::new(Arc::clone(&self.budget)),
             live_out_tx: output_tx,
             entropy: Arc::clone(&self.entropy),
-            sig2: signals_v2::SignalsV2::default(),
+            sig2: SignalsV2::default(),
         };
+
+        let mut vm = VmState {
+            engine: self.engine.clone(),
+            limiter: StoreBudgetLimiter::new(Arc::clone(&self.budget)),
+            bins: self.bins.clone(),
+            module_cache: BTreeMap::new(),
+            free_memories: Vec::new(),
+            processes: BTreeMap::new(),
+            threads: BTreeMap::new(),
+        };
+        vm.cache_module(&wasm_bytes, module.clone());
 
         let mut root_fds = BTreeMap::new();
         if interactive_tty {
-            let tty_ofd = state.alloc_ofd(OpenFileKind::Tty, O_RDWR);
-            state.retain_ofd(tty_ofd);
-            state.retain_ofd(tty_ofd);
+            let tty_ofd = kernel.alloc_ofd(OpenFileKind::Tty, O_RDWR);
+            kernel.retain_ofd(tty_ofd);
+            kernel.retain_ofd(tty_ofd);
             root_fds.insert(
                 0,
                 FdEntry {
@@ -1518,9 +586,9 @@ impl WasmOs {
                 },
             );
         } else {
-            let in_ofd = state.alloc_ofd(OpenFileKind::StdinPipe, 0);
-            let out_ofd = state.alloc_ofd(OpenFileKind::StdoutCapture, O_WRONLY);
-            let err_ofd = state.alloc_ofd(OpenFileKind::StderrCapture, O_WRONLY);
+            let in_ofd = kernel.alloc_ofd(OpenFileKind::StdinPipe, 0);
+            let out_ofd = kernel.alloc_ofd(OpenFileKind::StdoutCapture, O_WRONLY);
+            let err_ofd = kernel.alloc_ofd(OpenFileKind::StderrCapture, O_WRONLY);
             root_fds.insert(
                 0,
                 FdEntry {
@@ -1544,8 +612,8 @@ impl WasmOs {
             );
         }
 
-        let mut store = Store::new(&self.engine, state);
-        store.limiter_async(|s| &mut s.limiter);
+        let mut store = Store::new(&self.engine, StoreState { kernel, vm });
+        store.limiter_async(|s| &mut s.vm.limiter);
         store.set_epoch_deadline(1_000_000);
         store.epoch_deadline_release_task_fiber(1);
 
@@ -1568,78 +636,93 @@ impl WasmOs {
             .map_err(|_| KernelError::MissingExport("_start"))?;
         let root_fiber = store.spawn_task_fiber(start_fn, ())?;
 
-        store.data_mut().threads.insert(
-            1,
-            ThreadEntry {
-                tid: 1,
-                pid: 1,
-                entry_boot_ptr: None,
-                frame_buf_addr: None,
-                extra_tls_vma: None,
-                tls_base: spawned.tls_base,
-                stack_pointer: spawned.stack_pointer,
-                saved_sp: spawned.saved_sp,
-                kb_addr: spawned.kb_addr,
-                dso_tls_bases: spawned.dso_tls_bases,
-                sig_blocked: 0,
-                sig_pending: 0,
-                clear_child_tid: 0,
-                robust_list_head: 0,
-                fiber_id: Some(root_fiber),
-                wait_reason: None,
-                thread_exit_code: None,
-                fork_requested: None,
-                clone_thread_requested: None,
-                dlopen_requested: None,
-                dlopen_result: None,
-                spawn_requested: None,
-                spawn_result: None,
-            },
-        );
-        store.data_mut().processes.insert(
-            1,
-            ProcessEntry {
-                pid: 1,
-                ppid: 0,
-                pgid: 1,
-                sid: 1,
-                exe_path: norm_exe,
-                argv: argv.iter().map(|&s| s.to_string()).collect(),
-                env: env.iter().map(|&s| s.to_string()).collect(),
-                wasm_bytes,
-                module,
-                memory: spawned.memory,
-                mem_id: 1,
-                brk_pos: spawned.brk_start,
-                free_vmas: BTreeMap::new(),
-                mmap_tails: BTreeMap::new(),
-                shared_mmaps: BTreeMap::new(),
-                fds: root_fds,
-                cwd: norm_cwd,
-                umask: 0o022,
-                sig_actions: SignalActions::default(),
-                sig_pending: 0,
-                stopped: false,
-                stop_report: None,
-                continue_report: false,
-                threads: vec![1],
-                group_exit_status: None,
-                exec_requested: None,
-                dyn_state: spawned.dyn_state,
-            },
-        );
-        store.data_mut().enqueue_runnable(1);
+        let is_dynamic = spawned.dyn_state.is_some();
+        {
+            let s = store.data_mut();
+            s.kernel.threads.insert(
+                1,
+                ThreadEntry {
+                    tid: 1,
+                    pid: 1,
+                    kb_addr: spawned.kb_addr,
+                    frame_buf_addr: None,
+                    extra_tls_vma: None,
+                    sig_blocked: 0,
+                    sig_pending: 0,
+                    clear_child_tid: 0,
+                    robust_list_head: 0,
+                    wait_reason: None,
+                    thread_exit_code: None,
+                    fork_requested: None,
+                    clone_thread_requested: None,
+                    dlopen_requested: None,
+                    dlopen_result: None,
+                    spawn_requested: None,
+                    spawn_result: None,
+                },
+            );
+            s.vm.threads.insert(
+                1,
+                ThreadVm {
+                    fiber_id: Some(root_fiber),
+                    entry_boot_ptr: None,
+                    tls_base: spawned.tls_base,
+                    stack_pointer: spawned.stack_pointer,
+                    saved_sp: spawned.saved_sp,
+                    dso_tls_bases: spawned.dso_tls_bases,
+                },
+            );
+            s.kernel.processes.insert(
+                1,
+                ProcessEntry {
+                    pid: 1,
+                    ppid: 0,
+                    pgid: 1,
+                    sid: 1,
+                    exe_path: norm_exe,
+                    argv: argv.iter().map(|&s| s.to_string()).collect(),
+                    env: env.iter().map(|&s| s.to_string()).collect(),
+                    wasm_bytes,
+                    is_dynamic,
+                    mem_id: 1,
+                    brk_pos: spawned.brk_start,
+                    free_vmas: BTreeMap::new(),
+                    mmap_tails: BTreeMap::new(),
+                    shared_mmaps: BTreeMap::new(),
+                    fds: root_fds,
+                    cwd: norm_cwd,
+                    umask: 0o022,
+                    sig_actions: SignalActions::default(),
+                    sig_pending: 0,
+                    stopped: false,
+                    stop_report: None,
+                    continue_report: false,
+                    threads: vec![1],
+                    group_exit_status: None,
+                    exec_requested: None,
+                },
+            );
+            s.vm.processes.insert(
+                1,
+                ProcessVm {
+                    module,
+                    memory: spawned.memory,
+                    dyn_state: spawned.dyn_state,
+                },
+            );
+            s.kernel.enqueue_runnable(1);
+        }
 
         // 1-vCPU cooperative & 2ms-epoch-preemptive fiber scheduler loop inside our single `wasmtime::Store`!
-        while !store.data().processes.is_empty() {
+        while !store.data().kernel.processes.is_empty() {
             // 1. Drain non-blocking host TTY / resize events.
             if let Some(rx) = &mut input_rx {
                 loop {
                     match rx.try_recv() {
-                        Ok(ev) => apply_host_event(store.data_mut(), ev)?,
+                        Ok(ev) => apply_host_event(&mut store.data_mut().kernel, ev),
                         Err(mpsc::error::TryRecvError::Empty) => break,
                         Err(mpsc::error::TryRecvError::Disconnected) => {
-                            apply_host_event(store.data_mut(), VmInputEvent::Eof)?;
+                            apply_host_event(&mut store.data_mut().kernel, VmInputEvent::Eof);
                             input_rx = None;
                             break;
                         }
@@ -1655,12 +738,13 @@ impl WasmOs {
             if had_net_wake {
                 store
                     .data_mut()
+                    .kernel
                     .wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
             }
 
             // 2. Wake any expired `nanosleep` / `ppoll` / `pselect6` / `epoll_pwait` / `futex` timers.
             let now = Instant::now();
-            store.data_mut().wake_matching(|r| match r {
+            store.data_mut().kernel.wake_matching(|r| match r {
                 WaitReason::Sleep(dl) => now >= dl,
                 WaitReason::Poll {
                     deadline: Some(dl),
@@ -1673,16 +757,16 @@ impl WasmOs {
             });
 
             // 3. Step next runnable thread fiber on our single vCPU!
-            if let Some(tid) = store.data_mut().run_queue.pop_front() {
+            if let Some(tid) = store.data_mut().kernel.run_queue.pop_front() {
                 let pre_step = {
                     let s = store.data_mut();
-                    if let Some(t) = s.threads.get(&tid) {
+                    if let Some(t) = s.kernel.threads.get(&tid) {
                         let pid = t.pid;
-                        s.current_tid = tid;
-                        s.current_pid = pid;
+                        s.kernel.current_tid = tid;
+                        s.kernel.current_pid = pid;
                         let sig_blocked = t.sig_blocked;
-                        let fiber_id = t.fiber_id;
-                        if let Some(p) = s.processes.get(&pid) {
+                        let fiber_id = s.vm.threads.get(&tid).and_then(|tv| tv.fiber_id);
+                        if let Some(p) = s.kernel.processes.get(&pid) {
                             if p.stopped {
                                 None
                             } else {
@@ -1701,9 +785,9 @@ impl WasmOs {
 
                 // Preemptive fatal/stop signal check (handles `SIGINT` / `SIGKILL` / `SIGSTOP` even in tight `while (1) {}` loops!)
                 let preempt_action = {
-                    let s = store.data_mut();
-                    let combined = s.threads.get(&tid).map_or(0, |t| t.sig_pending)
-                        | s.processes.get(&pid).map_or(0, |p| p.sig_pending);
+                    let k = &mut store.data_mut().kernel;
+                    let combined = k.threads.get(&tid).map_or(0, |t| t.sig_pending)
+                        | k.processes.get(&pid).map_or(0, |p| p.sig_pending);
                     let deliverable = combined & !sig_blocked;
                     let mut chosen: Option<(u8, bool)> = None; // (sig, is_fatal_terminate)
                     if (combined & sig_bit(SIGKILL)) != 0 {
@@ -1718,7 +802,7 @@ impl WasmOs {
                                 break;
                             };
                             rem &= !sig_bit(cand);
-                            let act = s
+                            let act = k
                                 .processes
                                 .get(&pid)
                                 .and_then(|p| p.sig_actions.get(cand))
@@ -1739,15 +823,15 @@ impl WasmOs {
                         }
                     }
                     if let Some((sig, false)) = chosen {
-                        if let Some(t) = s.threads.get_mut(&tid) {
+                        if let Some(t) = k.threads.get_mut(&tid) {
                             t.sig_pending &= !sig_bit(sig);
                         }
-                        if let Some(p) = s.processes.get_mut(&pid) {
+                        if let Some(p) = k.processes.get_mut(&pid) {
                             p.sig_pending &= !sig_bit(sig);
                             p.stopped = true;
                             p.stop_report = Some(sig);
                             let ppid = p.ppid;
-                            s.wake_wait4_parent(ppid);
+                            k.wake_wait4_parent(ppid);
                         }
                     }
                     chosen
@@ -1776,31 +860,32 @@ impl WasmOs {
                 // Inspect post-step transition (`exit_group`, `exit`, `execve`, `dlopen`, `thread_clone`, `fork`, `Suspended`, or `Completed`).
                 let (group_exit, thread_exit, exec_req, dlopen_req, clone_req, fork_req, spawn_req) = {
                     let s = store.data_mut();
-                    if let Some(t) = s.threads.get_mut(&tid) {
-                        if matches!(step_res, Ok(FiberStep::Completed) | Err(_)) {
-                            t.fiber_id = None;
+                    if matches!(step_res, Ok(FiberStep::Completed) | Err(_)) {
+                        if let Some(tv) = s.vm.threads.get_mut(&tid) {
+                            tv.fiber_id = None;
                         }
                     }
-                    let (g_exit, e_req) = if let Some(p) = s.processes.get_mut(&pid) {
+                    let (g_exit, e_req) = if let Some(p) = s.kernel.processes.get_mut(&pid) {
                         (p.group_exit_status, p.exec_requested.take())
                     } else {
                         (None, None)
                     };
-                    let (t_exit, dl_req, c_req, f_req, s_req) = if let Some(t) = s.threads.get_mut(&tid) {
-                        (
-                            t.thread_exit_code.take(),
-                            t.dlopen_requested.take(),
-                            t.clone_thread_requested.take(),
-                            if matches!(step_res, Ok(FiberStep::Completed)) {
-                                t.fork_requested.take()
-                            } else {
-                                None
-                            },
-                            t.spawn_requested.take(),
-                        )
-                    } else {
-                        (None, None, None, None, None)
-                    };
+                    let (t_exit, dl_req, c_req, f_req, s_req) =
+                        if let Some(t) = s.kernel.threads.get_mut(&tid) {
+                            (
+                                t.thread_exit_code.take(),
+                                t.dlopen_requested.take(),
+                                t.clone_thread_requested.take(),
+                                if matches!(step_res, Ok(FiberStep::Completed)) {
+                                    t.fork_requested.take()
+                                } else {
+                                    None
+                                },
+                                t.spawn_requested.take(),
+                            )
+                        } else {
+                            (None, None, None, None, None)
+                        };
                     (g_exit, t_exit, e_req, dl_req, c_req, f_req, s_req)
                 };
 
@@ -1811,7 +896,7 @@ impl WasmOs {
                         continue;
                     }
                     // The caller is gone; so is the child it asked for.
-                    release_fd_table(store.data_mut(), req.fds);
+                    store.data_mut().kernel.release_fd_table(req.fds);
                 }
 
                 if let Some(wstatus) = group_exit {
@@ -1856,14 +941,14 @@ impl WasmOs {
                 match step_res {
                     Ok(FiberStep::Suspended) => {
                         let still_runnable = {
-                            let s = store.data();
-                            s.threads.get(&tid).is_some_and(|t| {
+                            let k = &store.data().kernel;
+                            k.threads.get(&tid).is_some_and(|t| {
                                 t.wait_reason.is_none()
-                                    && s.processes.get(&t.pid).is_some_and(|p| !p.stopped)
+                                    && k.processes.get(&t.pid).is_some_and(|p| !p.stopped)
                             })
                         };
                         if still_runnable {
-                            store.data_mut().enqueue_runnable(tid);
+                            store.data_mut().kernel.enqueue_runnable(tid);
                         }
                     }
                     Ok(FiberStep::Completed) => {
@@ -1878,40 +963,34 @@ impl WasmOs {
             }
 
             // 4. All live threads are blocked! Determine next wakeup event asynchronously.
-            let earliest_deadline = store
-                .data()
-                .threads
-                .values()
-                .filter(|t| {
-                    store
-                        .data()
-                        .processes
-                        .get(&t.pid)
-                        .is_some_and(|p| !p.stopped)
-                })
-                .filter_map(|t| match t.wait_reason {
-                    Some(WaitReason::Sleep(dl)) => Some(dl),
-                    Some(
-                        WaitReason::Poll {
-                            deadline: Some(dl),
-                        }
-                        | WaitReason::Futex {
-                            deadline: Some(dl),
-                            ..
-                        },
-                    ) => Some(dl),
-                    _ => None,
-                })
-                .min();
+            let earliest_deadline = {
+                let k = &store.data().kernel;
+                k.threads
+                    .values()
+                    .filter(|t| k.processes.get(&t.pid).is_some_and(|p| !p.stopped))
+                    .filter_map(|t| match t.wait_reason {
+                        Some(WaitReason::Sleep(dl)) => Some(dl),
+                        Some(
+                            WaitReason::Poll {
+                                deadline: Some(dl),
+                            }
+                            | WaitReason::Futex {
+                                deadline: Some(dl),
+                                ..
+                            },
+                        ) => Some(dl),
+                        _ => None,
+                    })
+                    .min()
+            };
 
-            let has_net_waiters = store.data().threads.values().any(|t| {
-                store
-                    .data()
-                    .processes
-                    .get(&t.pid)
-                    .is_some_and(|p| !p.stopped)
-                    && matches!(t.wait_reason, Some(WaitReason::NetIo | WaitReason::Poll { .. }))
-            }) && !store.data().net.sockets.is_empty();
+            let has_net_waiters = {
+                let k = &store.data().kernel;
+                k.threads.values().any(|t| {
+                    k.processes.get(&t.pid).is_some_and(|p| !p.stopped)
+                        && matches!(t.wait_reason, Some(WaitReason::NetIo | WaitReason::Poll { .. }))
+                }) && !k.net.sockets.is_empty()
+            };
 
             match (&mut input_rx, earliest_deadline) {
                 (Some(rx), Some(dl)) => {
@@ -1919,14 +998,14 @@ impl WasmOs {
                     tokio::select! {
                         ev = rx.recv() => {
                             if let Some(ev) = ev {
-                                apply_host_event(store.data_mut(), ev)?;
+                                apply_host_event(&mut store.data_mut().kernel, ev);
                             } else {
-                                apply_host_event(store.data_mut(), VmInputEvent::Eof)?;
+                                apply_host_event(&mut store.data_mut().kernel, VmInputEvent::Eof);
                                 input_rx = None;
                             }
                         }
                         _ = net_wake_rx.recv() => {
-                            store.data_mut().wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
+                            store.data_mut().kernel.wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
                         }
                         () = tokio::time::sleep(sleep_dur) => {}
                     }
@@ -1935,14 +1014,14 @@ impl WasmOs {
                     tokio::select! {
                         ev = rx.recv() => {
                             if let Some(ev) = ev {
-                                apply_host_event(store.data_mut(), ev)?;
+                                apply_host_event(&mut store.data_mut().kernel, ev);
                             } else {
-                                apply_host_event(store.data_mut(), VmInputEvent::Eof)?;
+                                apply_host_event(&mut store.data_mut().kernel, VmInputEvent::Eof);
                                 input_rx = None;
                             }
                         }
                         _ = net_wake_rx.recv() => {
-                            store.data_mut().wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
+                            store.data_mut().kernel.wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
                         }
                     }
                 }
@@ -1950,14 +1029,14 @@ impl WasmOs {
                     let sleep_dur = dl.saturating_duration_since(Instant::now());
                     tokio::select! {
                         _ = net_wake_rx.recv() => {
-                            store.data_mut().wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
+                            store.data_mut().kernel.wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
                         }
                         () = tokio::time::sleep(sleep_dur) => {}
                     }
                 }
                 (None, None) => {
                     if has_net_waiters && net_wake_rx.recv().await.is_some() {
-                        store.data_mut().wake_matching(|r| {
+                        store.data_mut().kernel.wake_matching(|r| {
                             matches!(r, WaitReason::NetIo | WaitReason::Poll { .. })
                         });
                         continue;
@@ -1971,6 +1050,7 @@ impl WasmOs {
         // Abort any remaining background fibers (`sleep 100 &`) cleanly before dropping `Store`.
         let leftover_fibers: Vec<u64> = store
             .data_mut()
+            .vm
             .threads
             .values_mut()
             .filter_map(|t| t.fiber_id.take())
@@ -1979,18 +1059,15 @@ impl WasmOs {
             store.abort_task_fiber(fid);
         }
 
-        let root_wstatus = store
-            .data()
-            .zombies
-            .get(&1)
-            .map_or(0, |z| z.wait_status);
+        let k = &store.data().kernel;
+        let root_wstatus = k.zombies.get(&1).map_or(0, |z| z.wait_status);
         let exit_code = if (root_wstatus & 0x7f) != 0 {
             128_i32.saturating_add(root_wstatus & 0x7f)
         } else {
             (root_wstatus >> 8) & 0xff
         };
-        let stdout = store.data().stdout_buf.as_slice().to_vec();
-        let stderr = store.data().stderr_buf.as_slice().to_vec();
+        let stdout = k.stdout_buf.as_slice().to_vec();
+        let stderr = k.stderr_buf.as_slice().to_vec();
         Ok(RunOutput {
             exit_code,
             stdout,
@@ -1999,37 +1076,12 @@ impl WasmOs {
     }
 }
 
-fn apply_host_event(state: &mut StoreState, ev: VmInputEvent) -> Result<(), KernelError> {
+fn apply_host_event(kernel: &mut KernelState, ev: VmInputEvent) {
     match ev {
-        VmInputEvent::Input(bytes) => {
-            let feed = state.tty.feed_input(&bytes);
-            if !feed.echo_bytes.is_empty() {
-                if let Some(tx) = &state.live_out_tx {
-                    let _ = tx.send(feed.echo_bytes);
-                } else {
-                    let _ = state.stdout_buf.try_extend_from_slice(&feed.echo_bytes);
-                }
-            }
-            for (pgid, sig) in feed.pgid_signals {
-                state.send_signal_to_pgid(pgid, sig);
-            }
-            if state.tty.can_read_immediately() {
-                state.tty_wq.notify(POLLIN | EPOLLRDNORM);
-                state.wake_matching(|r| matches!(r, WaitReason::TtyRead | WaitReason::Poll { .. }));
-            }
-        }
-        VmInputEvent::Resize(ws) => {
-            if let Some((pgid, sig)) = state.tty.set_winsize(ws) {
-                state.send_signal_to_pgid(pgid, sig);
-            }
-        }
-        VmInputEvent::Eof => {
-            state.tty.host_eof = true;
-            state.tty_wq.notify(POLLIN | POLLHUP | EPOLLRDHUP);
-            state.wake_matching(|r| matches!(r, WaitReason::TtyRead | WaitReason::Poll { .. }));
-        }
+        VmInputEvent::Input(bytes) => kernel.apply_tty_input(&bytes),
+        VmInputEvent::Resize(ws) => kernel.apply_tty_resize(ws),
+        VmInputEvent::Eof => kernel.apply_tty_eof(),
     }
-    Ok(())
 }
 
 struct SpawnedImage {
@@ -2041,7 +1093,7 @@ struct SpawnedImage {
     kb_addr: u64,
     dso_tls_bases: Vec<i64>,
     brk_start: u64,
-    dyn_state: Option<DynamicProcessState>,
+    dyn_state: Option<DynamicProcessVm>,
 }
 
 const WASM_PAGE_SHIFT: u32 = 16;
@@ -2084,9 +1136,9 @@ async fn kernel_memory_new(
     store: &mut Store<StoreState>,
     ty: MemoryType,
 ) -> wasmtime::Result<Memory> {
-    store.data_mut().limiter.allow_memory_grow = true;
+    store.data_mut().vm.limiter.allow_memory_grow = true;
     let res = Memory::new_async(&mut *store, ty).await;
-    store.data_mut().limiter.allow_memory_grow = false;
+    store.data_mut().vm.limiter.allow_memory_grow = false;
     res
 }
 
@@ -2095,9 +1147,9 @@ async fn kernel_memory_grow_async(
     mem: Memory,
     delta: u64,
 ) -> wasmtime::Result<u64> {
-    store.data_mut().limiter.allow_memory_grow = true;
+    store.data_mut().vm.limiter.allow_memory_grow = true;
     let res = mem.grow_async(&mut *store, delta).await;
-    store.data_mut().limiter.allow_memory_grow = false;
+    store.data_mut().vm.limiter.allow_memory_grow = false;
     res
 }
 
@@ -2106,9 +1158,9 @@ async fn kernel_memory_reset_and_decommit(
     mem: Memory,
     target_pages: u64,
 ) -> wasmtime::Result<()> {
-    store.data_mut().limiter.allow_memory_grow = true;
+    store.data_mut().vm.limiter.allow_memory_grow = true;
     let res = mem.reset_and_decommit(&mut *store, target_pages).await;
-    store.data_mut().limiter.allow_memory_grow = false;
+    store.data_mut().vm.limiter.allow_memory_grow = false;
     res
 }
 
@@ -2117,9 +1169,9 @@ fn kernel_memory_grow_on_fiber(
     mem: Memory,
     delta: u64,
 ) -> wasmtime::Result<u64> {
-    caller.data_mut().limiter.allow_memory_grow = true;
+    caller.data_mut().vm.limiter.allow_memory_grow = true;
     let res = mem.grow_on_fiber(&mut *caller, delta);
-    caller.data_mut().limiter.allow_memory_grow = false;
+    caller.data_mut().vm.limiter.allow_memory_grow = false;
     res
 }
 
@@ -2127,7 +1179,7 @@ async fn allocate_or_reuse_memory(
     store: &mut Store<StoreState>,
     init_pages: u64,
 ) -> Result<Memory, KernelError> {
-    if let Some(mem) = store.data_mut().free_memories.pop() {
+    if let Some(mem) = store.data_mut().vm.free_memories.pop() {
         kernel_memory_reset_and_decommit(store, mem, init_pages).await?;
         return Ok(mem);
     }
@@ -2148,9 +1200,9 @@ async fn recycle_memory_slot(store: &mut Store<StoreState>, mem: Memory) -> Resu
         let shrunk_bytes = old_pages
             .saturating_sub(SLOT_IDLE_PAGES)
             .saturating_mul(WASM_PAGE_SIZE);
-        store.data_mut().limiter.release_shrunk_bytes(shrunk_bytes);
+        store.data_mut().vm.limiter.release_shrunk_bytes(shrunk_bytes);
     }
-    store.data_mut().free_memories.push(mem);
+    store.data_mut().vm.free_memories.push(mem);
     Ok(())
 }
 
@@ -2236,24 +1288,39 @@ async fn exec_replace_process(
     pid: i32,
     req: ExecRequest,
 ) -> Result<(), KernelError> {
-    let (old_mem, old_tids, cur_cwd) = {
-        let p = store
-            .data()
+    let (old_mem, old_tids, cur_cwd, new_module) = {
+        let s = store.data_mut();
+        let old_mem = s
+            .vm
             .processes
             .get(&pid)
-            .ok_or_else(|| KernelError::ProcessFault("missing process on execve".into()))?;
-        (p.memory, p.threads.clone(), p.cwd.clone())
+            .map(|vp| vp.memory)
+            .ok_or_else(|| KernelError::ProcessFault("missing process VM on execve".into()))?;
+        let (old_tids, cur_cwd) = {
+            let p = s
+                .kernel
+                .processes
+                .get(&pid)
+                .ok_or_else(|| KernelError::ProcessFault("missing process on execve".into()))?;
+            (p.threads.clone(), p.cwd.clone())
+        };
+        let new_module = s
+            .vm
+            .resolve_compiled_module(&s.kernel.bin_bytes, &req.exe_path, &req.wasm_bytes)
+            .map_err(KernelError::InvalidBinary)?;
+        (old_mem, old_tids, cur_cwd, new_module)
     };
     let mut fibers_to_abort = Vec::new();
     {
         let s = store.data_mut();
-        s.run_queue.retain(|t| !old_tids.contains(t));
-        s.futex_waiters.retain(|w| !old_tids.contains(&w.tid));
-        s.sig2.forget_process(pid);
+        s.kernel.run_queue.retain(|t| !old_tids.contains(t));
+        s.kernel.futex_waiters.retain(|w| !old_tids.contains(&w.tid));
+        s.kernel.sig2.forget_process(pid);
         for old_tid in old_tids {
-            s.sig2.forget_thread(old_tid);
-            if let Some(mut t) = s.threads.remove(&old_tid) {
-                if let Some(fid) = t.fiber_id.take() {
+            s.kernel.sig2.forget_thread(old_tid);
+            s.kernel.threads.remove(&old_tid);
+            if let Some(mut tv) = s.vm.threads.remove(&old_tid) {
+                if let Some(fid) = tv.fiber_id.take() {
                     fibers_to_abort.push(fid);
                 }
             }
@@ -2272,7 +1339,7 @@ async fn exec_replace_process(
         &req.exe_path,
         &cur_cwd,
         Arc::clone(&req.wasm_bytes),
-        &req.module,
+        &new_module,
         &argv_refs,
         &env_refs,
     )
@@ -2283,10 +1350,12 @@ async fn exec_replace_process(
         .map_err(|_| KernelError::MissingExport("_start"))?;
     let new_fiber = store.spawn_task_fiber(start_fn, ())?;
 
+    let is_dynamic = spawned.dyn_state.is_some();
     let state = store.data_mut();
-    let new_mem_id = state.alloc_mem_id();
+    let new_mem_id = state.kernel.alloc_mem_id();
     let cloexec_fds: Vec<(i32, u64)> = {
         let p = state
+            .kernel
             .processes
             .get(&pid)
             .ok_or_else(|| KernelError::ProcessFault("missing process on execve".into()))?;
@@ -2297,26 +1366,20 @@ async fn exec_replace_process(
             .collect()
     };
     for (_, ofd_id) in &cloexec_fds {
-        state.release_ofd(*ofd_id);
+        state.kernel.release_ofd(*ofd_id);
     }
-    state.threads.insert(
+    state.kernel.threads.insert(
         pid,
         ThreadEntry {
             tid: pid,
             pid,
-            entry_boot_ptr: None,
+            kb_addr: spawned.kb_addr,
             frame_buf_addr: None,
             extra_tls_vma: None,
-            tls_base: spawned.tls_base,
-            stack_pointer: spawned.stack_pointer,
-            saved_sp: spawned.saved_sp,
-            kb_addr: spawned.kb_addr,
-            dso_tls_bases: spawned.dso_tls_bases,
             sig_blocked: 0,
             sig_pending: 0,
             clear_child_tid: 0,
             robust_list_head: 0,
-            fiber_id: Some(new_fiber),
             wait_reason: None,
             thread_exit_code: None,
             fork_requested: None,
@@ -2327,7 +1390,19 @@ async fn exec_replace_process(
             spawn_result: None,
         },
     );
+    state.vm.threads.insert(
+        pid,
+        ThreadVm {
+            fiber_id: Some(new_fiber),
+            entry_boot_ptr: None,
+            tls_base: spawned.tls_base,
+            stack_pointer: spawned.stack_pointer,
+            saved_sp: spawned.saved_sp,
+            dso_tls_bases: spawned.dso_tls_bases,
+        },
+    );
     let p = state
+        .kernel
         .processes
         .get_mut(&pid)
         .ok_or_else(|| KernelError::ProcessFault("missing process on execve".into()))?;
@@ -2338,8 +1413,7 @@ async fn exec_replace_process(
     p.argv = req.argv;
     p.env = req.env;
     p.wasm_bytes = req.wasm_bytes;
-    p.module = req.module;
-    p.memory = spawned.memory;
+    p.is_dynamic = is_dynamic;
     p.mem_id = new_mem_id;
     p.brk_pos = spawned.brk_start;
     p.free_vmas.clear();
@@ -2349,8 +1423,15 @@ async fn exec_replace_process(
     p.threads = vec![pid];
     p.group_exit_status = None;
     p.exec_requested = None;
-    p.dyn_state = spawned.dyn_state;
-    state.enqueue_runnable(pid);
+    state.vm.processes.insert(
+        pid,
+        ProcessVm {
+            module: new_module,
+            memory: spawned.memory,
+            dyn_state: spawned.dyn_state,
+        },
+    );
+    state.kernel.enqueue_runnable(pid);
     Ok(())
 }
 
@@ -2377,11 +1458,11 @@ async fn spawn_new_process(
     tid: i32,
     req: SpawnRequest,
 ) -> Result<(), KernelError> {
-    let finish = |s: &mut StoreState, ret: i64| {
-        if let Some(t) = s.threads.get_mut(&tid) {
+    let finish = |k: &mut KernelState, ret: i64| {
+        if let Some(t) = k.threads.get_mut(&tid) {
             t.spawn_result = Some(ret);
         }
-        s.enqueue_runnable(tid);
+        k.enqueue_runnable(tid);
     };
     let SpawnRequest {
         image,
@@ -2394,6 +1475,20 @@ async fn spawn_new_process(
         sid,
     } = req;
 
+    let module_res = {
+        let s = store.data_mut();
+        s.vm.resolve_compiled_module(&s.kernel.bin_bytes, &image.exe_path, &image.wasm_bytes)
+    };
+    let module = match module_res {
+        Ok(m) => m,
+        Err(errno) => {
+            let k = &mut store.data_mut().kernel;
+            k.release_fd_table(fds);
+            finish(k, errno.to_syscall_ret());
+            return Ok(());
+        }
+    };
+
     let argv_refs: Vec<&str> = image.argv.iter().map(String::as_str).collect();
     let env_refs: Vec<&str> = image.env.iter().map(String::as_str).collect();
     let loaded = match spawn_fresh_image(
@@ -2402,7 +1497,7 @@ async fn spawn_new_process(
         &image.exe_path,
         &cwd,
         Arc::clone(&image.wasm_bytes),
-        &image.module,
+        &module,
         &argv_refs,
         &env_refs,
     )
@@ -2420,35 +1515,30 @@ async fn spawn_new_process(
     let (spawned, start_fn) = match loaded {
         Ok(v) => v,
         Err(errno) => {
-            let s = store.data_mut();
-            release_fd_table(s, fds);
-            finish(s, errno.to_syscall_ret());
+            let k = &mut store.data_mut().kernel;
+            k.release_fd_table(fds);
+            finish(k, errno.to_syscall_ret());
             return Ok(());
         }
     };
     let fiber = store.spawn_task_fiber(start_fn, ())?;
 
+    let is_dynamic = spawned.dyn_state.is_some();
     let s = store.data_mut();
-    let child = s.alloc_task_id();
-    let mem_id = s.alloc_mem_id();
-    s.threads.insert(
+    let child = s.kernel.alloc_task_id();
+    let mem_id = s.kernel.alloc_mem_id();
+    s.kernel.threads.insert(
         child,
         ThreadEntry {
             tid: child,
             pid: child,
-            entry_boot_ptr: None,
+            kb_addr: spawned.kb_addr,
             frame_buf_addr: None,
             extra_tls_vma: None,
-            tls_base: spawned.tls_base,
-            stack_pointer: spawned.stack_pointer,
-            saved_sp: spawned.saved_sp,
-            kb_addr: spawned.kb_addr,
-            dso_tls_bases: spawned.dso_tls_bases,
             sig_blocked,
             sig_pending: 0,
             clear_child_tid: 0,
             robust_list_head: 0,
-            fiber_id: Some(fiber),
             wait_reason: None,
             thread_exit_code: None,
             fork_requested: None,
@@ -2459,7 +1549,18 @@ async fn spawn_new_process(
             spawn_result: None,
         },
     );
-    s.processes.insert(
+    s.vm.threads.insert(
+        child,
+        ThreadVm {
+            fiber_id: Some(fiber),
+            entry_boot_ptr: None,
+            tls_base: spawned.tls_base,
+            stack_pointer: spawned.stack_pointer,
+            saved_sp: spawned.saved_sp,
+            dso_tls_bases: spawned.dso_tls_bases,
+        },
+    );
+    s.kernel.processes.insert(
         child,
         ProcessEntry {
             pid: child,
@@ -2476,8 +1577,7 @@ async fn spawn_new_process(
             argv: image.argv,
             env: image.env,
             wasm_bytes: image.wasm_bytes,
-            module: image.module,
-            memory: spawned.memory,
+            is_dynamic,
             mem_id,
             brk_pos: spawned.brk_start,
             free_vmas: BTreeMap::new(),
@@ -2494,11 +1594,18 @@ async fn spawn_new_process(
             threads: vec![child],
             group_exit_status: None,
             exec_requested: None,
+        },
+    );
+    s.vm.processes.insert(
+        child,
+        ProcessVm {
+            module,
+            memory: spawned.memory,
             dyn_state: spawned.dyn_state,
         },
     );
-    finish(s, i64::from(child));
-    s.enqueue_runnable(child);
+    finish(&mut s.kernel, i64::from(child));
+    s.kernel.enqueue_runnable(child);
     Ok(())
 }
 
@@ -2575,7 +1682,10 @@ fn walk_robust_list(
         if (word & FUTEX_TID_MASK) == tid_u32 {
             let new_word = (word & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
             if store_write_bytes(store, mem, futex_addr, &new_word.to_le_bytes()) {
-                let _ = store.data_mut().futex_wake((mem_id, futex_addr), u32::MAX, 1);
+                let _ = store
+                    .data_mut()
+                    .kernel
+                    .futex_wake((mem_id, futex_addr), u32::MAX, 1);
             }
         }
     };
@@ -2608,28 +1718,32 @@ async fn finish_single_thread(
     tid: i32,
     exit_code: i32,
 ) -> Result<bool, KernelError> {
-    let removed_thread = {
+    let (removed_thread, removed_fiber) = {
         let s = store.data_mut();
-        s.run_queue.retain(|&t| t != tid);
-        s.futex_waiters.retain(|w| w.tid != tid);
-        s.sig2.forget_thread(tid);
-        s.threads.remove(&tid)
+        s.kernel.run_queue.retain(|&t| t != tid);
+        s.kernel.futex_waiters.retain(|w| w.tid != tid);
+        s.kernel.sig2.forget_thread(tid);
+        let fid = s.vm.threads.remove(&tid).and_then(|mut tv| tv.fiber_id.take());
+        (s.kernel.threads.remove(&tid), fid)
     };
-    let Some(mut thread_entry) = removed_thread else {
+    let Some(thread_entry) = removed_thread else {
         return Ok(false);
     };
-    if let Some(fid) = thread_entry.fiber_id.take() {
+    if let Some(fid) = removed_fiber {
         store.abort_task_fiber(fid);
     }
 
     let pid = thread_entry.pid;
     let proc_info = {
         let s = store.data_mut();
-        if let Some(p) = s.processes.get_mut(&pid) {
+        let mem_opt = s.vm.processes.get(&pid).map(|vp| vp.memory);
+        let k_opt = s.kernel.processes.get_mut(&pid).map(|p| {
             p.threads.retain(|&t| t != tid);
-            Some((p.memory, p.mem_id, p.threads.is_empty()))
-        } else {
-            None
+            (p.mem_id, p.threads.is_empty())
+        });
+        match (mem_opt, k_opt) {
+            (Some(mem), Some((mem_id, is_last))) => Some((mem, mem_id, is_last)),
+            _ => None,
         }
     };
     let Some((mem, mem_id, is_last_thread)) = proc_info else {
@@ -2645,7 +1759,7 @@ async fn finish_single_thread(
     }
 
     // Recycle this thread's 64 KiB `fork` rewind `frame_buf` page and any extra DSO TLS VMA!
-    if let Some(p) = store.data_mut().processes.get_mut(&pid) {
+    if let Some(p) = store.data_mut().kernel.processes.get_mut(&pid) {
         if let Some(fb_addr) = thread_entry.frame_buf_addr {
             insert_free_vma(&mut p.free_vmas, fb_addr, FORK_FRAME_BUF_BYTES);
         }
@@ -2660,6 +1774,7 @@ async fn finish_single_thread(
     {
         let _ = store
             .data_mut()
+            .kernel
             .futex_wake((mem_id, thread_entry.clear_child_tid), u32::MAX, 1);
     }
     Ok(false)
@@ -2670,18 +1785,24 @@ async fn finish_process(
     pid: i32,
     wait_status: i32,
 ) -> Result<(), KernelError> {
-    let removed = store.data_mut().processes.remove(&pid);
-    let Some(proc_entry) = removed else {
+    let (removed_proc, removed_vm) = {
+        let s = store.data_mut();
+        (s.kernel.processes.remove(&pid), s.vm.processes.remove(&pid))
+    };
+    let Some(proc_entry) = removed_proc else {
         return Ok(());
     };
     let mut fibers_to_abort = Vec::new();
     {
         let s = store.data_mut();
-        s.run_queue.retain(|t| !proc_entry.threads.contains(t));
-        s.futex_waiters.retain(|w| !proc_entry.threads.contains(&w.tid));
+        s.kernel.run_queue.retain(|t| !proc_entry.threads.contains(t));
+        s.kernel
+            .futex_waiters
+            .retain(|w| !proc_entry.threads.contains(&w.tid));
         for tid in &proc_entry.threads {
-            if let Some(mut t) = s.threads.remove(tid) {
-                if let Some(fid) = t.fiber_id.take() {
+            s.kernel.threads.remove(tid);
+            if let Some(mut tv) = s.vm.threads.remove(tid) {
+                if let Some(fid) = tv.fiber_id.take() {
                     fibers_to_abort.push(fid);
                 }
             }
@@ -2690,20 +1811,22 @@ async fn finish_process(
     for fid in fibers_to_abort {
         store.abort_task_fiber(fid);
     }
-    recycle_memory_slot(store, proc_entry.memory).await?;
+    if let Some(proc_vm) = removed_vm {
+        recycle_memory_slot(store, proc_vm.memory).await?;
+    }
 
-    let state = store.data_mut();
+    let k = &mut store.data_mut().kernel;
     let ofds: Vec<u64> = proc_entry.fds.values().map(|e| e.ofd_id).collect();
     for ofd_id in ofds {
-        state.release_ofd(ofd_id);
+        k.release_ofd(ofd_id);
     }
     // Reparent any orphaned children to PID 1.
-    for child in state.processes.values_mut() {
+    for child in k.processes.values_mut() {
         if child.ppid == pid {
             child.ppid = 1;
         }
     }
-    state.zombies.insert(
+    k.zombies.insert(
         pid,
         ZombieChild {
             ppid: proc_entry.ppid,
@@ -2711,7 +1834,7 @@ async fn finish_process(
             wait_status,
         },
     );
-    state.wake_wait4_parent(proc_entry.ppid);
+    k.wake_wait4_parent(proc_entry.ppid);
     Ok(())
 }
 
@@ -2725,16 +1848,21 @@ async fn spawn_cloned_thread(
 ) -> Result<(), KernelError> {
     let (module, mem, parent_blocked, is_dynamic) = {
         let s = store.data();
-        let p = s
+        let vp = s
+            .vm
             .processes
             .get(&pid)
-            .ok_or_else(|| KernelError::ProcessFault("missing process on thread clone".into()))?;
-        let sig_blocked = s.threads.get(&parent_tid).map_or(0, |t| t.sig_blocked);
+            .ok_or_else(|| KernelError::ProcessFault("missing process VM on thread clone".into()))?;
+        let sig_blocked = s
+            .kernel
+            .threads
+            .get(&parent_tid)
+            .map_or(0, |t| t.sig_blocked);
         (
-            p.module.clone(),
-            p.memory,
+            vp.module.clone(),
+            vp.memory,
             sig_blocked,
-            p.dyn_state.is_some(),
+            vp.dyn_state.is_some(),
         )
     };
 
@@ -2746,6 +1874,7 @@ async fn spawn_cloned_thread(
 
     let reused_fb = store
         .data_mut()
+        .kernel
         .processes
         .get_mut(&pid)
         .and_then(|p| take_free_vma(&mut p.free_vmas, FORK_FRAME_BUF_BYTES));
@@ -2772,12 +1901,13 @@ async fn spawn_cloned_thread(
             dso_tls_specs,
             libc_instance,
         ) = {
-            let p = store
+            let vp = store
                 .data()
+                .vm
                 .processes
                 .get(&pid)
-                .ok_or_else(|| KernelError::ProcessFault("missing process on thread clone".into()))?;
-            let ds = p
+                .ok_or_else(|| KernelError::ProcessFault("missing process VM on thread clone".into()))?;
+            let ds = vp
                 .dyn_state
                 .as_ref()
                 .ok_or_else(|| KernelError::ProcessFault("missing dynamic state".into()))?;
@@ -2815,6 +1945,7 @@ async fn spawn_cloned_thread(
             let alloc_bytes = pages.saturating_mul(WASM_PAGE_SIZE);
             let reused = store
                 .data_mut()
+                .kernel
                 .processes
                 .get_mut(&pid)
                 .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes));
@@ -2865,24 +1996,18 @@ async fn spawn_cloned_thread(
         let child_fiber = store.spawn_task_fiber(thread_start_fn, req.boot_ptr)?;
 
         let s = store.data_mut();
-        s.threads.insert(
+        s.kernel.threads.insert(
             req.child_tid,
             ThreadEntry {
                 tid: req.child_tid,
                 pid,
-                entry_boot_ptr: Some(req.boot_ptr),
+                kb_addr,
                 frame_buf_addr: Some(frame_buf_start),
                 extra_tls_vma,
-                tls_base: None,
-                stack_pointer,
-                saved_sp: sp_i64,
-                kb_addr,
-                dso_tls_bases,
                 sig_blocked: parent_blocked,
                 sig_pending: 0,
                 clear_child_tid: req.clear_child_tid,
                 robust_list_head: 0,
-                fiber_id: Some(child_fiber),
                 wait_reason: None,
                 thread_exit_code: None,
                 fork_requested: None,
@@ -2893,11 +2018,22 @@ async fn spawn_cloned_thread(
                 spawn_result: None,
             },
         );
-        if let Some(p) = s.processes.get_mut(&pid) {
+        s.vm.threads.insert(
+            req.child_tid,
+            ThreadVm {
+                fiber_id: Some(child_fiber),
+                entry_boot_ptr: Some(req.boot_ptr),
+                tls_base: None,
+                stack_pointer,
+                saved_sp: sp_i64,
+                dso_tls_bases,
+            },
+        );
+        if let Some(p) = s.kernel.processes.get_mut(&pid) {
             p.threads.push(req.child_tid);
         }
-        s.enqueue_runnable(req.child_tid);
-        s.enqueue_runnable(parent_tid);
+        s.kernel.enqueue_runnable(req.child_tid);
+        s.kernel.enqueue_runnable(parent_tid);
         return Ok(());
     }
 
@@ -2930,24 +2066,18 @@ async fn spawn_cloned_thread(
     let child_fiber = store.spawn_task_fiber(thread_start_fn, req.boot_ptr)?;
 
     let s = store.data_mut();
-    s.threads.insert(
+    s.kernel.threads.insert(
         req.child_tid,
         ThreadEntry {
             tid: req.child_tid,
             pid,
-            entry_boot_ptr: Some(req.boot_ptr),
+            kb_addr: static_kb_addr,
             frame_buf_addr: Some(frame_buf_start),
             extra_tls_vma: None,
-            tls_base: Some(tls_base),
-            stack_pointer,
-            saved_sp: sp_i64,
-            kb_addr: static_kb_addr,
-            dso_tls_bases: Vec::new(),
             sig_blocked: parent_blocked,
             sig_pending: 0,
             clear_child_tid: req.clear_child_tid,
             robust_list_head: 0,
-            fiber_id: Some(child_fiber),
             wait_reason: None,
             thread_exit_code: None,
             fork_requested: None,
@@ -2958,11 +2088,22 @@ async fn spawn_cloned_thread(
             spawn_result: None,
         },
     );
-    if let Some(p) = s.processes.get_mut(&pid) {
+    s.vm.threads.insert(
+        req.child_tid,
+        ThreadVm {
+            fiber_id: Some(child_fiber),
+            entry_boot_ptr: Some(req.boot_ptr),
+            tls_base: Some(tls_base),
+            stack_pointer,
+            saved_sp: sp_i64,
+            dso_tls_bases: Vec::new(),
+        },
+    );
+    if let Some(p) = s.kernel.processes.get_mut(&pid) {
         p.threads.push(req.child_tid);
     }
-    s.enqueue_runnable(req.child_tid);
-    s.enqueue_runnable(parent_tid);
+    s.kernel.enqueue_runnable(req.child_tid);
+    s.kernel.enqueue_runnable(parent_tid);
     Ok(())
 }
 
@@ -2986,7 +2127,7 @@ fn spawn_entry_fiber(
 
 fn spawn_dynamic_entry_fiber(
     store: &mut Store<StoreState>,
-    dyn_state: &DynamicProcessState,
+    dyn_state: &DynamicProcessVm,
     entry_boot_ptr: Option<i64>,
 ) -> Result<u64, KernelError> {
     if let Some(boot_ptr) = entry_boot_ptr {
@@ -3056,24 +2197,36 @@ async fn clone_forked_process(
     ) = {
         let s = store.data();
         let p = s
+            .kernel
             .processes
             .get(&parent_pid)
             .ok_or_else(|| KernelError::ProcessFault("missing parent process on fork".into()))?;
+        let vp = s
+            .vm
+            .processes
+            .get(&parent_pid)
+            .ok_or_else(|| KernelError::ProcessFault("missing parent process VM on fork".into()))?;
         let t = s
+            .kernel
             .threads
             .get(&calling_tid)
             .ok_or_else(|| KernelError::ProcessFault("missing calling thread on fork".into()))?;
+        let tv = s
+            .vm
+            .threads
+            .get(&calling_tid)
+            .ok_or_else(|| KernelError::ProcessFault("missing calling thread VM on fork".into()))?;
         (
             Arc::clone(&p.wasm_bytes),
-            p.module.clone(),
-            p.memory,
-            t.stack_pointer,
-            t.saved_sp,
-            t.tls_base,
+            vp.module.clone(),
+            vp.memory,
+            tv.stack_pointer,
+            tv.saved_sp,
+            tv.tls_base,
             t.kb_addr,
-            t.dso_tls_bases.clone(),
+            tv.dso_tls_bases.clone(),
             t.extra_tls_vma,
-            t.entry_boot_ptr,
+            tv.entry_boot_ptr,
             t.frame_buf_addr,
             p.brk_pos,
             p.free_vmas.clone(),
@@ -3089,7 +2242,7 @@ async fn clone_forked_process(
             p.exe_path.clone(),
             p.argv.clone(),
             p.env.clone(),
-            p.dyn_state.is_some(),
+            vp.dyn_state.is_some(),
         )
     };
 
@@ -3131,9 +2284,10 @@ async fn clone_forked_process(
         let parent_fiber = {
             let p_dyn = store
                 .data()
+                .vm
                 .processes
                 .get(&parent_pid)
-                .and_then(|p| p.dyn_state.as_ref())
+                .and_then(|vp| vp.dyn_state.as_ref())
                 .ok_or_else(|| KernelError::ProcessFault("missing parent dyn_state".into()))?;
             let inst_and_boot = if let Some(boot_ptr) = entry_boot_ptr {
                 let idx = p_dyn
@@ -3174,32 +2328,26 @@ async fn clone_forked_process(
 
         let child_pid = {
             let s = store.data_mut();
-            let id = s.alloc_task_id();
-            let child_mem_id = s.alloc_mem_id();
+            let id = s.kernel.alloc_task_id();
+            let child_mem_id = s.kernel.alloc_mem_id();
             for entry in parent_fds.values() {
-                s.retain_ofd(entry.ofd_id);
+                s.kernel.retain_ofd(entry.ofd_id);
             }
-            if let Some(parent_thread) = s.threads.get_mut(&calling_tid) {
-                parent_thread.fiber_id = Some(parent_fiber);
+            if let Some(parent_thread_vm) = s.vm.threads.get_mut(&calling_tid) {
+                parent_thread_vm.fiber_id = Some(parent_fiber);
             }
-            s.threads.insert(
+            s.kernel.threads.insert(
                 id,
                 ThreadEntry {
                     tid: id,
                     pid: id,
-                    entry_boot_ptr,
+                    kb_addr: parent_kb_addr,
                     frame_buf_addr: calling_fb_addr,
                     extra_tls_vma: calling_extra_tls_vma,
-                    tls_base: None,
-                    stack_pointer: child_sp,
-                    saved_sp: sp_i64,
-                    kb_addr: parent_kb_addr,
-                    dso_tls_bases: parent_dso_tls_bases,
                     sig_blocked: parent_blocked,
                     sig_pending: 0,
                     clear_child_tid: fork_req.clear_child_tid,
                     robust_list_head: 0,
-                    fiber_id: Some(child_fiber),
                     wait_reason: None,
                     thread_exit_code: None,
                     fork_requested: None,
@@ -3210,7 +2358,18 @@ async fn clone_forked_process(
                     spawn_result: None,
                 },
             );
-            s.processes.insert(
+            s.vm.threads.insert(
+                id,
+                ThreadVm {
+                    fiber_id: Some(child_fiber),
+                    entry_boot_ptr,
+                    tls_base: None,
+                    stack_pointer: child_sp,
+                    saved_sp: sp_i64,
+                    dso_tls_bases: parent_dso_tls_bases,
+                },
+            );
+            s.kernel.processes.insert(
                 id,
                 ProcessEntry {
                     pid: id,
@@ -3221,8 +2380,7 @@ async fn clone_forked_process(
                     argv: parent_argv,
                     env: parent_env,
                     wasm_bytes: parent_wasm_bytes,
-                    module: parent_module,
-                    memory: child_mem,
+                    is_dynamic: true,
                     mem_id: child_mem_id,
                     brk_pos: parent_brk,
                     free_vmas: parent_free_vmas,
@@ -3239,11 +2397,18 @@ async fn clone_forked_process(
                     threads: vec![id],
                     group_exit_status: None,
                     exec_requested: None,
+                },
+            );
+            s.vm.processes.insert(
+                id,
+                ProcessVm {
+                    module: parent_module,
+                    memory: child_mem,
                     dyn_state: Some(child_dyn),
                 },
             );
-            s.enqueue_runnable(id);
-            s.enqueue_runnable(calling_tid);
+            s.kernel.enqueue_runnable(id);
+            s.kernel.enqueue_runnable(calling_tid);
             id
         };
 
@@ -3289,36 +2454,30 @@ async fn clone_forked_process(
 
     let child_pid = {
         let s = store.data_mut();
-        let id = s.alloc_task_id();
-        let child_mem_id = s.alloc_mem_id();
+        let id = s.kernel.alloc_task_id();
+        let child_mem_id = s.kernel.alloc_mem_id();
         for entry in parent_fds.values() {
             let ofd_id = entry.ofd_id;
-            s.retain_ofd(ofd_id);
+            s.kernel.retain_ofd(ofd_id);
         }
-        if let Some(parent_thread) = s.threads.get_mut(&calling_tid) {
-            parent_thread.tls_base = Some(p_tls);
-            parent_thread.stack_pointer = p_sp;
-            parent_thread.saved_sp = sp_i64;
-            parent_thread.fiber_id = Some(parent_fiber);
+        if let Some(parent_thread_vm) = s.vm.threads.get_mut(&calling_tid) {
+            parent_thread_vm.tls_base = Some(p_tls);
+            parent_thread_vm.stack_pointer = p_sp;
+            parent_thread_vm.saved_sp = sp_i64;
+            parent_thread_vm.fiber_id = Some(parent_fiber);
         }
-        s.threads.insert(
+        s.kernel.threads.insert(
             id,
             ThreadEntry {
                 tid: id,
                 pid: id,
-                entry_boot_ptr,
+                kb_addr: parent_kb_addr,
                 frame_buf_addr: calling_fb_addr,
                 extra_tls_vma: None,
-                tls_base: Some(child_tls),
-                stack_pointer: child_sp,
-                saved_sp: sp_i64,
-                kb_addr: parent_kb_addr,
-                dso_tls_bases: Vec::new(),
                 sig_blocked: parent_blocked,
                 sig_pending: 0,
                 clear_child_tid: fork_req.clear_child_tid,
                 robust_list_head: 0,
-                fiber_id: Some(child_fiber),
                 wait_reason: None,
                 thread_exit_code: None,
                 fork_requested: None,
@@ -3329,7 +2488,18 @@ async fn clone_forked_process(
                 spawn_result: None,
             },
         );
-        s.processes.insert(
+        s.vm.threads.insert(
+            id,
+            ThreadVm {
+                fiber_id: Some(child_fiber),
+                entry_boot_ptr,
+                tls_base: Some(child_tls),
+                stack_pointer: child_sp,
+                saved_sp: sp_i64,
+                dso_tls_bases: Vec::new(),
+            },
+        );
+        s.kernel.processes.insert(
             id,
             ProcessEntry {
                 pid: id,
@@ -3340,8 +2510,7 @@ async fn clone_forked_process(
                 argv: parent_argv,
                 env: parent_env,
                 wasm_bytes: parent_wasm_bytes,
-                module: parent_module,
-                memory: child_mem,
+                is_dynamic: false,
                 mem_id: child_mem_id,
                 brk_pos: parent_brk,
                 free_vmas: parent_free_vmas,
@@ -3358,11 +2527,18 @@ async fn clone_forked_process(
                 threads: vec![id],
                 group_exit_status: None,
                 exec_requested: None,
+            },
+        );
+        s.vm.processes.insert(
+            id,
+            ProcessVm {
+                module: parent_module,
+                memory: child_mem,
                 dyn_state: None,
             },
         );
-        s.enqueue_runnable(id);
-        s.enqueue_runnable(calling_tid);
+        s.kernel.enqueue_runnable(id);
+        s.kernel.enqueue_runnable(calling_tid);
         id
     };
 
@@ -3426,17 +2602,17 @@ async fn activate_thread_before_step(
 ) -> Result<(), KernelError> {
     let missing_tls = {
         let s = store.data();
-        let Some(p) = s.processes.get(&pid) else {
+        let Some(vp) = s.vm.processes.get(&pid) else {
             return Ok(());
         };
-        let Some(ds) = &p.dyn_state else {
+        let Some(ds) = &vp.dyn_state else {
             return Ok(());
         };
-        let Some(t) = s.threads.get(&tid) else {
+        let Some(tv) = s.vm.threads.get(&tid) else {
             return Ok(());
         };
-        if t.dso_tls_bases.len() < ds.modules.len() {
-            let old_len = t.dso_tls_bases.len();
+        if tv.dso_tls_bases.len() < ds.modules.len() {
+            let old_len = tv.dso_tls_bases.len();
             let tail: Vec<DsoTlsInitSpec> = ds
                 .modules
                 .get(old_len..)
@@ -3444,7 +2620,7 @@ async fn activate_thread_before_step(
                 .iter()
                 .map(|m| (m.tls_base, m.tls_size, m.tls_align, m.init_tls_fn.clone()))
                 .collect();
-            Some((p.memory, tail))
+            Some((vp.memory, tail))
         } else {
             None
         }
@@ -3482,20 +2658,23 @@ async fn activate_thread_before_step(
             }
             new_bases.push(ptr_i64);
         }
-        if let Some(t) = store.data_mut().threads.get_mut(&tid) {
-            t.dso_tls_bases.extend_from_slice(&new_bases);
+        if let Some(tv) = store.data_mut().vm.threads.get_mut(&tid) {
+            tv.dso_tls_bases.extend_from_slice(&new_bases);
         }
     }
 
     let snapshot = {
         let s = store.data();
-        let Some(p) = s.processes.get(&pid) else {
+        let Some(vp) = s.vm.processes.get(&pid) else {
             return Ok(());
         };
-        let Some(ds) = &p.dyn_state else {
+        let Some(ds) = &vp.dyn_state else {
             return Ok(());
         };
-        let Some(t) = s.threads.get(&tid) else {
+        let Some(tv) = s.vm.threads.get(&tid) else {
+            return Ok(());
+        };
+        let Some(t) = s.kernel.threads.get(&tid) else {
             return Ok(());
         };
         let dso_globals: Vec<DsoTlsStepSpec> = ds
@@ -3506,7 +2685,7 @@ async fn activate_thread_before_step(
                 (
                     m.tls_base,
                     m.apply_global_tls_relocs_fn.clone(),
-                    t.dso_tls_bases.get(i).copied().unwrap_or(0),
+                    tv.dso_tls_bases.get(i).copied().unwrap_or(0),
                 )
             })
             .collect();
@@ -3514,7 +2693,7 @@ async fn activate_thread_before_step(
             .tls_got_relocs
             .iter()
             .map(|&(_, g, idx, off)| {
-                let base_i64 = t.dso_tls_bases.get(idx).copied().unwrap_or(0);
+                let base_i64 = tv.dso_tls_bases.get(idx).copied().unwrap_or(0);
                 let base_u64 = u64::from_ne_bytes(base_i64.to_ne_bytes());
                 let val_u64 = base_u64.wrapping_add(off);
                 (g, i64::from_ne_bytes(val_u64.to_ne_bytes()))
@@ -3522,7 +2701,7 @@ async fn activate_thread_before_step(
             .collect();
         Some((
             ds.stack_pointer,
-            t.saved_sp,
+            tv.saved_sp,
             ds.kernel_block_ptr,
             i64::from_ne_bytes(t.kb_addr.to_ne_bytes()),
             dso_globals,
@@ -3553,16 +2732,17 @@ async fn activate_thread_before_step(
 fn save_thread_after_step(store: &mut Store<StoreState>, pid: i32, tid: i32) {
     let sp_global_opt = store
         .data()
+        .vm
         .processes
         .get(&pid)
-        .and_then(|p| p.dyn_state.as_ref())
+        .and_then(|vp| vp.dyn_state.as_ref())
         .map(|ds| ds.stack_pointer);
     let Some(sp_global) = sp_global_opt else {
         return;
     };
     let cur_sp = sp_global.get(&mut *store).i64().unwrap_or(0);
-    if let Some(t) = store.data_mut().threads.get_mut(&tid) {
-        t.saved_sp = cur_sp;
+    if let Some(tv) = store.data_mut().vm.threads.get_mut(&tid) {
+        tv.saved_sp = cur_sp;
     }
 }
 
@@ -3578,7 +2758,7 @@ fn collect_needed_topological(
     root_dylink: DylinkMetadata,
     already_loaded_check: impl Fn(&str, &str) -> bool,
 ) -> Result<Vec<DiscoveredDso>, String> {
-    let view = state.build_proc_view();
+    let view = state.kernel.build_proc_view();
     let mut visited_paths = std::collections::BTreeSet::new();
     let mut visited_sonames = std::collections::BTreeSet::new();
     let mut postorder: Vec<DiscoveredDso> = Vec::new();
@@ -3626,7 +2806,7 @@ fn collect_needed_topological(
                 continue;
             }
             let (dep_norm, dep_vec) = resolve_shared_library(
-                &state.vfs,
+                &state.kernel.vfs,
                 cwd,
                 eff_origin,
                 &combined_rpaths,
@@ -3646,6 +2826,7 @@ fn collect_needed_topological(
             let dep_dylink = parse_dylink0(&dep_vec)
                 .map_err(|_| format!("Invalid dylink.0 section in {dep_norm}"))?;
             let dep_mod = state
+                .vm
                 .compile_cached(&dep_vec)
                 .map_err(|_| format!("Failed to compile shared library {dep_norm}"))?;
             let dep_arc: Arc<[u8]> = Arc::from(dep_vec);
@@ -3716,7 +2897,7 @@ async fn instantiate_and_link_dso_batch(
     linker: &Linker<StoreState>,
     store: &mut Store<StoreState>,
     mem: Memory,
-    dyn_state: &mut DynamicProcessState,
+    dyn_state: &mut DynamicProcessVm,
     batch: Vec<(DiscoveredDso, u64, u64, u64, bool)>, // (dso, handle, mem_base, mem_size, global_scope)
     main_is_in_batch: bool,
     strict_now: bool,
@@ -4185,7 +3366,7 @@ async fn instantiate_and_link_dso_batch(
 
 async fn ensure_func_table_slot(
     store: &mut Store<StoreState>,
-    dyn_state: &mut DynamicProcessState,
+    dyn_state: &mut DynamicProcessVm,
     def_idx: usize,
     sym_name: &str,
     func: Func,
@@ -4298,7 +3479,7 @@ async fn spawn_dynamic_image(
         )
         .await?;
 
-        let mut dyn_state = DynamicProcessState {
+        let mut dyn_state = DynamicProcessVm {
             stack_pointer,
             kernel_block_ptr,
             indirect_table,
@@ -4371,7 +3552,7 @@ async fn clone_dynamic_state_for_fork(
     sp_i64: i64,
     kb_addr: u64,
     calling_dso_tls_bases: &[i64],
-) -> Result<DynamicProcessState, KernelError> {
+) -> Result<DynamicProcessVm, KernelError> {
     struct DsoCloneSpec {
         handle: u64,
         path: String,
@@ -4405,12 +3586,13 @@ async fn clone_dynamic_state_for_fork(
         parent_tls_reloc_specs,
         dso_specs,
     ) = {
-        let p = store
+        let vp = store
             .data()
+            .vm
             .processes
             .get(&parent_pid)
             .ok_or_else(|| KernelError::ProcessFault("missing parent process on fork".into()))?;
-        let ds = p
+        let ds = vp
             .dyn_state
             .as_ref()
             .ok_or_else(|| KernelError::ProcessFault("missing parent dyn_state".into()))?;
@@ -4739,7 +3921,7 @@ async fn clone_dynamic_state_for_fork(
         }
     }
 
-    let mut child_dyn = DynamicProcessState {
+    let mut child_dyn = DynamicProcessVm {
         stack_pointer: child_sp,
         kernel_block_ptr: child_kb,
         indirect_table: child_table,
@@ -4823,13 +4005,13 @@ async fn handle_dlopen_request(
     req: DlopenRequest,
 ) -> Result<(), KernelError> {
     let finish_with = |store: &mut Store<StoreState>, res: i64| {
-        if let Some(t) = store.data_mut().threads.get_mut(&tid) {
+        if let Some(t) = store.data_mut().kernel.threads.get_mut(&tid) {
             t.dlopen_result = Some(res);
         }
-        store.data_mut().enqueue_runnable(tid);
+        store.data_mut().kernel.enqueue_runnable(tid);
     };
 
-    let Some(mem) = store.data().processes.get(&pid).map(|p| p.memory) else {
+    let Some(mem) = store.data().vm.processes.get(&pid).map(|vp| vp.memory) else {
         finish_with(store, -1);
         return Ok(());
     };
@@ -4837,8 +4019,8 @@ async fn handle_dlopen_request(
     // Case 1: `dlopen(NULL, flags)` -> return handle `1` (main program) and any un-run initial ctors!
     let Some(raw_path) = req.path else {
         let mut pending_ctors = Vec::new();
-        if let Some(p) = store.data_mut().processes.get_mut(&pid) {
-            if let Some(ds) = &mut p.dyn_state {
+        if let Some(vp) = store.data_mut().vm.processes.get_mut(&pid) {
+            if let Some(ds) = &mut vp.dyn_state {
                 for m in &mut ds.modules {
                     if !m.ctors_ran {
                         m.ctors_ran = true;
@@ -4871,11 +4053,11 @@ async fn handle_dlopen_request(
     // Check if already loaded by path or soname!
     let existing_hit = {
         let s = store.data();
-        let view = s.build_proc_view();
-        if let Some(p) = s.processes.get(&pid) {
-            if let Some(ds) = &p.dyn_state {
+        let view = s.kernel.build_proc_view();
+        if let (Some(p), Some(vp)) = (s.kernel.processes.get(&pid), s.vm.processes.get(&pid)) {
+            if let Some(ds) = &vp.dyn_state {
                 let resolved_opt = resolve_shared_library(
-                    &s.vfs,
+                    &s.kernel.vfs,
                     &p.cwd,
                     &ds.exe_dir,
                     &[],
@@ -4899,8 +4081,8 @@ async fn handle_dlopen_request(
 
     if let Some((idx, handle)) = existing_hit {
         if is_global {
-            if let Some(p) = store.data_mut().processes.get_mut(&pid) {
-                if let Some(ds) = &mut p.dyn_state {
+            if let Some(vp) = store.data_mut().vm.processes.get_mut(&pid) {
+                if let Some(ds) = &mut vp.dyn_state {
                     let bfs = ds.build_local_search_order(idx);
                     for dep_i in bfs {
                         if let Some(m) = ds.modules.get_mut(dep_i) {
@@ -4925,14 +4107,15 @@ async fn handle_dlopen_request(
     }
 
     // Resolve and compile root `.so` and any newly needed transitive `.so`s!
-    let discovered_res: Result<(Vec<DiscoveredDso>, DynamicProcessState, Vec<i64>), String> = {
+    let discovered_res: Result<(Vec<DiscoveredDso>, DynamicProcessVm, Vec<i64>), String> = {
         let s = store.data_mut();
-        let view = s.build_proc_view();
+        let view = s.kernel.build_proc_view();
         let (cwd, exe_dir, ld_lib, main_rpaths, loaded_paths_and_sonames) = {
-            let Some(p) = s.processes.get(&pid) else {
+            let (Some(p), Some(vp)) = (s.kernel.processes.get(&pid), s.vm.processes.get(&pid))
+            else {
                 return Ok(());
             };
-            let Some(ds) = &p.dyn_state else {
+            let Some(ds) = &vp.dyn_state else {
                 return Ok(());
             };
             let main_rp = ds
@@ -4954,7 +4137,7 @@ async fn handle_dlopen_request(
         };
 
         let resolved_root = resolve_shared_library(
-            &s.vfs,
+            &s.kernel.vfs,
             &cwd,
             &exe_dir,
             &main_rpaths,
@@ -4968,6 +4151,7 @@ async fn handle_dlopen_request(
                 let dylink_res = parse_dylink0(&root_vec)
                     .map_err(|_| format!("Invalid dylink.0 section in {norm_path}"));
                 let mod_res = s
+                    .vm
                     .compile_cached(&root_vec)
                     .map_err(|_| format!("Failed to compile shared object {norm_path}"));
                 match (dylink_res, mod_res) {
@@ -4993,14 +4177,16 @@ async fn handle_dlopen_request(
                             Err(e) => Err(e),
                             Ok(list) => {
                                 let ds_taken = s
+                                    .vm
                                     .processes
                                     .get_mut(&pid)
-                                    .and_then(|p| p.dyn_state.take())
+                                    .and_then(|vp| vp.dyn_state.take())
                                     .ok_or_else(|| "Missing dynamic state".to_string());
                                 let t_bases = s
+                                    .vm
                                     .threads
                                     .get(&tid)
-                                    .map_or_else(Vec::new, |t| t.dso_tls_bases.clone());
+                                    .map_or_else(Vec::new, |tv| tv.dso_tls_bases.clone());
                                 ds_taken.map(|ds| (list, ds, t_bases))
                             }
                         }
@@ -5034,6 +4220,7 @@ async fn handle_dlopen_request(
     let alloc_bytes = needed_pages.saturating_mul(WASM_PAGE_SIZE);
     let reused_vma = store
         .data_mut()
+        .kernel
         .processes
         .get_mut(&pid)
         .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes));
@@ -5044,8 +4231,8 @@ async fn handle_dlopen_request(
         match kernel_memory_grow_async(store, mem, needed_pages).await {
             Ok(old_pages) => old_pages.saturating_mul(WASM_PAGE_SIZE),
             Err(e) => {
-                if let Some(p) = store.data_mut().processes.get_mut(&pid) {
-                    p.dyn_state = Some(dyn_state);
+                if let Some(vp) = store.data_mut().vm.processes.get_mut(&pid) {
+                    vp.dyn_state = Some(dyn_state);
                 }
                 write_dl_err(
                     store,
@@ -5093,9 +4280,14 @@ async fn handle_dlopen_request(
             cur_tls_bases.truncate(prev_tls_len);
             dyn_state.extra_table_slots.truncate(prev_extra_len);
             dyn_state.next_handle = prev_next_handle;
-            if let Some(p) = store.data_mut().processes.get_mut(&pid) {
-                insert_free_vma(&mut p.free_vmas, region_base, alloc_bytes);
-                p.dyn_state = Some(dyn_state);
+            {
+                let s = store.data_mut();
+                if let Some(p) = s.kernel.processes.get_mut(&pid) {
+                    insert_free_vma(&mut p.free_vmas, region_base, alloc_bytes);
+                }
+                if let Some(vp) = s.vm.processes.get_mut(&pid) {
+                    vp.dyn_state = Some(dyn_state);
+                }
             }
             write_dl_err(store, mem, req.err_buf, req.err_cap, &err_msg);
             finish_with(store, 0);
@@ -5114,11 +4306,11 @@ async fn handle_dlopen_request(
             }
             {
                 let s = store.data_mut();
-                if let Some(t) = s.threads.get_mut(&tid) {
-                    t.dso_tls_bases = cur_tls_bases;
+                if let Some(tv) = s.vm.threads.get_mut(&tid) {
+                    tv.dso_tls_bases = cur_tls_bases;
                 }
-                if let Some(p) = s.processes.get_mut(&pid) {
-                    p.dyn_state = Some(dyn_state);
+                if let Some(vp) = s.vm.processes.get_mut(&pid) {
+                    vp.dyn_state = Some(dyn_state);
                 }
             }
             write_ctors_out(store, mem, req.ctors_buf, req.ctors_cap, &ctor_slots);
@@ -5138,9 +4330,12 @@ fn sys_dlopen(
     err_buf: u64,
     err_cap: u64,
 ) -> wasmtime::Result<i64> {
-    let (mem, has_dyn) = match caller.data().active_proc() {
-        Ok(p) => (p.memory, p.dyn_state.is_some()),
-        Err(e) => return Ok(e.to_syscall_ret()),
+    let (mem, has_dyn) = match (
+        caller.data().active_memory(),
+        caller.data().kernel.active_proc(),
+    ) {
+        (Ok(mem), Ok(p)) => (mem, p.is_dynamic),
+        (Err(e), _) | (_, Err(e)) => return Ok(e.to_syscall_ret()),
     };
     if !has_dyn {
         if err_buf != 0 && err_cap > 0 {
@@ -5162,7 +4357,7 @@ fn sys_dlopen(
         }
     };
 
-    if let Ok(t) = caller.data_mut().active_thread_mut() {
+    if let Ok(t) = caller.data_mut().kernel.active_thread_mut() {
         t.dlopen_requested = Some(DlopenRequest {
             path,
             flags,
@@ -5175,6 +4370,7 @@ fn sys_dlopen(
     caller.suspend_fiber()?;
     let ret = caller
         .data_mut()
+        .kernel
         .active_thread_mut()
         .ok()
         .and_then(|t| t.dlopen_result.take())
@@ -5212,7 +4408,7 @@ fn sys_dlsym(
     err_buf: u64,
     err_cap: u64,
 ) -> i64 {
-    let Ok(mem) = caller.data().active_proc().map(|p| p.memory) else {
+    let Ok(mem) = caller.data().active_memory() else {
         return Errno::Esrch.to_syscall_ret();
     };
     let Ok(sym_name) = guest_read_cstr(caller, mem, name_ptr) else {
@@ -5231,10 +4427,17 @@ fn sys_dlsym(
 
     let lookup_res: Result<SymMatch, String> = {
         let s = caller.data();
-        let Ok(p) = s.active_proc() else {
+        let cur_pid = s.kernel.current_pid;
+        let cur_tid = s.kernel.current_tid;
+        if !s.kernel.processes.contains_key(&cur_pid) {
             return Errno::Esrch.to_syscall_ret();
-        };
-        let Some(ds) = &p.dyn_state else {
+        }
+        let Some(ds) = s
+            .vm
+            .processes
+            .get(&cur_pid)
+            .and_then(|vp| vp.dyn_state.as_ref())
+        else {
             write_caller_dl_err(
                 caller,
                 mem,
@@ -5245,8 +4448,10 @@ fn sys_dlsym(
             return -1;
         };
         let t_bases = s
-            .active_thread()
-            .map_or(&[][..], |t| t.dso_tls_bases.as_slice());
+            .vm
+            .threads
+            .get(&cur_tid)
+            .map_or(&[][..], |tv| tv.dso_tls_bases.as_slice());
 
         let search_order: Vec<usize> = if handle == RTLD_DEFAULT_HANDLE {
             ds.global_order.clone()
@@ -5262,7 +4467,8 @@ fn sys_dlsym(
         } else {
             write_caller_dl_err(caller, mem, err_buf, err_cap, "Invalid dlsym library handle");
             return -1;
-        };
+        }
+        ;
 
         let mut weak_hit: Option<SymMatch> = None;
         let mut strong_hit: Option<SymMatch> = None;
@@ -5336,8 +4542,9 @@ fn sys_dlsym(
                 write_caller_dl_err(caller, mem, err_buf, err_cap, "Out of table space in dlsym");
                 return -1;
             };
-            if let Ok(p) = caller.data_mut().active_proc_mut() {
-                if let Some(ds) = &mut p.dyn_state {
+            let cur_pid = caller.data().kernel.current_pid;
+            if let Some(vp) = caller.data_mut().vm.processes.get_mut(&cur_pid) {
+                if let Some(ds) = &mut vp.dyn_state {
                     if let Some(dso) = ds.modules.get_mut(dso_idx) {
                         dso.func_slots.insert(sym_name.clone(), slot);
                     }
@@ -5359,11 +4566,13 @@ fn sys_dlclose(caller: &Caller<'_, StoreState>, handle: i64) -> i64 {
         return -1;
     }
     let h_u64 = u64::try_from(handle).unwrap_or(0);
+    let cur_pid = caller.data().kernel.current_pid;
     let exists = caller
         .data()
-        .active_proc()
-        .ok()
-        .and_then(|p| p.dyn_state.as_ref())
+        .vm
+        .processes
+        .get(&cur_pid)
+        .and_then(|vp| vp.dyn_state.as_ref())
         .and_then(|ds| ds.find_by_handle(h_u64))
         .is_some();
     if exists {
@@ -5378,11 +4587,13 @@ fn intern_dladdr_string(
     mem: Memory,
     s: &str,
 ) -> Result<u64, Errno> {
+    let cur_pid = caller.data().kernel.current_pid;
     if let Some(existing) = caller
         .data()
-        .active_proc()
-        .ok()
-        .and_then(|p| p.dyn_state.as_ref())
+        .vm
+        .processes
+        .get(&cur_pid)
+        .and_then(|vp| vp.dyn_state.as_ref())
         .and_then(|ds| ds.dladdr_strings.get(s).copied())
     {
         return Ok(existing);
@@ -5394,6 +4605,7 @@ fn intern_dladdr_string(
     let alloc_bytes = pages.saturating_mul(WASM_PAGE_SIZE);
     let reused = caller
         .data_mut()
+        .kernel
         .active_proc_mut()
         .ok()
         .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes));
@@ -5406,7 +4618,7 @@ fn intern_dladdr_string(
     };
     guest_write(caller, mem, addr, &bytes)?;
     let rem = alloc_bytes.saturating_sub(align_up_pow2(len_u64, 64));
-    if let Ok(p) = caller.data_mut().active_proc_mut() {
+    if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
         if rem >= 4096 {
             insert_free_vma(
                 &mut p.free_vmas,
@@ -5414,9 +4626,15 @@ fn intern_dladdr_string(
                 rem,
             );
         }
-        if let Some(ds) = &mut p.dyn_state {
-            ds.dladdr_strings.insert(s.to_string(), addr);
-        }
+    }
+    if let Some(ds) = caller
+        .data_mut()
+        .vm
+        .processes
+        .get_mut(&cur_pid)
+        .and_then(|vp| vp.dyn_state.as_mut())
+    {
+        ds.dladdr_strings.insert(s.to_string(), addr);
     }
     Ok(addr)
 }
@@ -5426,13 +4644,15 @@ fn sys_dladdr(caller: &mut Caller<'_, StoreState>, addr: u64, info_ptr: u64) -> 
         return 0;
     }
     let hit = {
-        let Ok(p) = caller.data().active_proc() else {
+        let s = caller.data();
+        let cur_pid = s.kernel.current_pid;
+        let Some(vp) = s.vm.processes.get(&cur_pid) else {
             return 0;
         };
-        let Some(ds) = &p.dyn_state else {
+        let Some(ds) = &vp.dyn_state else {
             return 0;
         };
-        let mem = p.memory;
+        let mem = vp.memory;
         let mut matched: Option<DladdrMatch> = None;
 
         // 1. Check function pointer table slots (`func_slots` and `[table_base .. table_base + table_size)`).
@@ -5533,7 +4753,7 @@ fn set_rewind_result(
 /// the process with `SIGILL`.
 fn dyncall_stub(store: &mut Store<StoreState>, ty: FuncType) -> Func {
     Func::new(store, ty, |mut caller, _args, _results| {
-        if let Ok(p) = caller.data_mut().active_proc_mut() {
+        if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
             p.group_exit_status = Some(i32::from(SIGILL));
         }
         Err(wasmtime::Error::msg("process_signal_terminated"))
@@ -5645,22 +4865,22 @@ fn check_and_deliver_signals(
 ) -> wasmtime::Result<bool> {
     loop {
         let next_sig = {
-            let s = caller.data_mut();
-            let cur_pid = s.current_pid;
-            let cur_tid = s.current_tid;
-            let Some(sig_blocked) = s.threads.get(&cur_tid).map(|t| t.sig_blocked) else {
+            let k = &mut caller.data_mut().kernel;
+            let cur_pid = k.current_pid;
+            let cur_tid = k.current_tid;
+            let Some(sig_blocked) = k.threads.get(&cur_tid).map(|t| t.sig_blocked) else {
                 return Ok(false);
             };
             // ABI v2: a signal with a handler is not taken here. It stays pending until libc
             // asks for it with `SYS_sigdeliver`; only default actions are the kernel's.
-            let held = sig_blocked | signals_v2::caught_mask(s, cur_pid);
-            let from_thread = s
+            let held = sig_blocked | k.caught_mask(cur_pid);
+            let from_thread = k
                 .threads
                 .get_mut(&cur_tid)
                 .and_then(|t| dequeue_unmasked(&mut t.sig_pending, held));
             let sig = if let Some(sig) = from_thread {
                 sig
-            } else if let Some(sig) = s
+            } else if let Some(sig) = k
                 .processes
                 .get_mut(&cur_pid)
                 .and_then(|p| dequeue_unmasked(&mut p.sig_pending, held))
@@ -5669,7 +4889,7 @@ fn check_and_deliver_signals(
             } else {
                 break;
             };
-            let act = s
+            let act = k
                 .processes
                 .get(&cur_pid)
                 .and_then(|p| p.sig_actions.get(sig))
@@ -5679,21 +4899,21 @@ fn check_and_deliver_signals(
         let (sig, act) = next_sig;
 
         if sig == SIGKILL {
-            if let Ok(p) = caller.data_mut().active_proc_mut() {
+            if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
                 p.group_exit_status = Some(i32::from(SIGKILL));
             }
             return Err(wasmtime::Error::msg("process_killed"));
         }
 
         if sig == SIGSTOP || (act.handler == SIG_DFL && default_action(sig) == DefaultSignalAction::Stop) {
-            let ppid = if let Ok(p) = caller.data_mut().active_proc_mut() {
+            let ppid = if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
                 p.stopped = true;
                 p.stop_report = Some(sig);
                 p.ppid
             } else {
                 0
             };
-            caller.data_mut().wake_wait4_parent(ppid);
+            caller.data_mut().kernel.wake_wait4_parent(ppid);
             caller.suspend_fiber()?;
             continue;
         }
@@ -5705,7 +4925,7 @@ fn check_and_deliver_signals(
             match default_action(sig) {
                 DefaultSignalAction::Ignore | DefaultSignalAction::Continue => continue,
                 DefaultSignalAction::Terminate => {
-                    if let Ok(p) = caller.data_mut().active_proc_mut() {
+                    if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
                         p.group_exit_status = Some(i32::from(sig));
                     }
                     return Err(wasmtime::Error::msg("process_signal_terminated"));
@@ -5714,11 +4934,10 @@ fn check_and_deliver_signals(
             }
         }
     }
-    Ok(signals_v2::interrupts_wait(
-        caller,
-        in_blocking_wait,
-        always_interrupt,
-    ))
+    Ok(caller
+        .data_mut()
+        .kernel
+        .interrupts_wait(in_blocking_wait, always_interrupt))
 }
 
 fn dispatch_syscall(
@@ -5844,11 +5063,10 @@ fn sys_fork(caller: &mut Caller<'_, StoreState>, req: ForkRequest) -> wasmtime::
         return Ok(Errno::Enosys.to_syscall_ret());
     }
     let (mem, kb_addr) = {
-        let s = caller.data_mut();
-        let Ok(mem) = s.active_proc().map(|p| p.memory) else {
+        let Ok(mem) = caller.data().active_memory() else {
             return Ok(Errno::Esrch.to_syscall_ret());
         };
-        let Ok(t) = s.active_thread_mut() else {
+        let Ok(t) = caller.data_mut().kernel.active_thread_mut() else {
             return Ok(Errno::Esrch.to_syscall_ret());
         };
         t.fork_requested = Some(req);
@@ -5883,11 +5101,11 @@ fn sys_thread_clone(
     if sp == 0 || boot_u64 == 0 {
         return Ok(Err(Errno::Einval));
     }
-    let mem = match caller.data().active_proc() {
-        Ok(p) => p.memory,
+    let mem = match caller.data().active_memory() {
+        Ok(m) => m,
         Err(e) => return Ok(Err(e)),
     };
-    let child_tid = caller.data_mut().alloc_task_id();
+    let child_tid = caller.data_mut().kernel.alloc_task_id();
     if (flags & CLONE_PARENT_SETTID) != 0 && ptid_ptr != 0 {
         if let Err(e) = guest_write(caller, mem, ptid_ptr, &child_tid.to_le_bytes()) {
             return Ok(Err(e));
@@ -5904,7 +5122,7 @@ fn sys_thread_clone(
         0
     };
     let boot_ptr = i64::from_ne_bytes(boot_u64.to_ne_bytes());
-    if let Ok(t) = caller.data_mut().active_thread_mut() {
+    if let Ok(t) = caller.data_mut().kernel.active_thread_mut() {
         t.clone_thread_requested = Some(ThreadCloneRequest {
             child_tid,
             sp,
@@ -6125,14 +5343,14 @@ fn dispatch_by_nr(
         // exit / exit_group
         93 => {
             let code = arg_i32(args, 0);
-            if let Ok(t) = caller.data_mut().active_thread_mut() {
+            if let Ok(t) = caller.data_mut().kernel.active_thread_mut() {
                 t.thread_exit_code = Some(code);
             }
             Err(wasmtime::Error::msg("thread_exit"))
         }
         94 => {
             let code = arg_i32(args, 0);
-            if let Ok(p) = caller.data_mut().active_proc_mut() {
+            if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
                 p.group_exit_status = Some((code & 0xff) << 8);
             }
             Err(wasmtime::Error::msg("process_exit"))
@@ -6140,7 +5358,7 @@ fn dispatch_by_nr(
         // set_tid_address(tidptr)
         96 => {
             let tidptr = arg_u64(args, 0);
-            let res = caller.data_mut().active_thread_mut().map(|t| {
+            let res = caller.data_mut().kernel.active_thread_mut().map(|t| {
                 t.clear_child_tid = tidptr;
                 i64::from(t.tid)
             });
@@ -6255,7 +5473,7 @@ fn dispatch_by_nr(
         // umask
         166 => {
             let mask = u32::try_from(arg_i32(args, 0) & 0o777).unwrap_or(0o022);
-            let old = caller.data_mut().active_proc_mut().map(|p| {
+            let old = caller.data_mut().kernel.active_proc_mut().map(|p| {
                 let prev = p.umask;
                 p.umask = mask;
                 i64::from(prev)
@@ -6267,10 +5485,10 @@ fn dispatch_by_nr(
         // gettimeofday
         169 => Ok(sys_gettimeofday(caller, arg_u64(args, 0))),
         // getpid / gettid
-        172 => Ok(caller.data().active_proc().map(|p| i64::from(p.pid))),
-        178 => Ok(caller.data().active_thread().map(|t| i64::from(t.tid))),
+        172 => Ok(caller.data().kernel.active_proc().map(|p| i64::from(p.pid))),
+        178 => Ok(caller.data().kernel.active_thread().map(|t| i64::from(t.tid))),
         // getppid
-        173 => Ok(caller.data().active_proc().map(|p| i64::from(p.ppid))),
+        173 => Ok(caller.data().kernel.active_proc().map(|p| i64::from(p.ppid))),
         // getuid / geteuid / getgid / getegid
         174..=177 => Ok(Ok(0)),
         // sysinfo
@@ -6507,12 +5725,12 @@ fn guest_read_str_vec(caller: &Caller<'_, StoreState>, mem: Memory, vec_ptr: u64
     Err(Errno::E2big)
 }
 
-fn resolve_dirfd_base(state: &StoreState, dirfd: i32) -> Result<String, Errno> {
+fn resolve_dirfd_base(kernel: &KernelState, dirfd: i32) -> Result<String, Errno> {
     if dirfd == AT_FDCWD {
-        return Ok(state.active_proc()?.cwd.clone());
+        return Ok(kernel.active_proc()?.cwd.clone());
     }
-    let entry = *state.active_proc()?.fds.get(&dirfd).ok_or(Errno::Ebadf)?;
-    let ofd = state.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
+    let entry = *kernel.active_proc()?.fds.get(&dirfd).ok_or(Errno::Ebadf)?;
+    let ofd = kernel.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
     match &ofd.kind {
         OpenFileKind::VfsFile { path, .. } => Ok(path.clone()),
         _ => Err(Errno::Enotdir),
@@ -6526,11 +5744,11 @@ fn resolve_at(
     follow_last: bool,
 ) -> Result<(String, ProcView), Errno> {
     let state = caller.data();
-    let mem = state.active_proc()?.memory;
+    let mem = state.active_memory()?;
     let raw = guest_read_cstr(caller, mem, path_ptr)?;
-    let base = resolve_dirfd_base(state, dirfd)?;
-    let view = state.build_proc_view();
-    let norm = state.vfs.resolve_path(&base, &raw, follow_last, &view)?;
+    let base = resolve_dirfd_base(&state.kernel, dirfd)?;
+    let view = state.kernel.build_proc_view();
+    let norm = state.kernel.vfs.resolve_path(&base, &raw, follow_last, &view)?;
     Ok((norm, view))
 }
 
@@ -6621,27 +5839,22 @@ fn resolve_exec_image(
     env: Vec<String>,
 ) -> Result<ExecRequest, Errno> {
     if raw_path == "/proc/self/exe" {
-        let p = state.active_proc()?;
+        let p = state.kernel.active_proc()?;
         return Ok(ExecRequest {
             exe_path: p.exe_path.clone(),
             wasm_bytes: Arc::clone(&p.wasm_bytes),
-            module: p.module.clone(),
             argv,
             env,
         });
     }
 
     // Fast path for pre-registered in-memory binaries (`register_binary` / `register_multicall_binary`).
-    let view = state.build_proc_view();
-    let resolved_norm = state.vfs.resolve_path(cwd, raw_path, true, &view)?;
-    if let (Some(module), Some(wasm_bytes)) = (
-        state.bins.get(&resolved_norm).cloned(),
-        state.bin_bytes.get(&resolved_norm).cloned(),
-    ) {
+    let view = state.kernel.build_proc_view();
+    let resolved_norm = state.kernel.vfs.resolve_path(cwd, raw_path, true, &view)?;
+    if let Some(wasm_bytes) = state.kernel.bin_bytes.get(&resolved_norm).cloned() {
         return Ok(ExecRequest {
             exe_path: resolved_norm,
             wasm_bytes,
-            module,
             argv,
             env,
         });
@@ -6649,19 +5862,25 @@ fn resolve_exec_image(
 
     // VFS lookup (supports `.wasm` binaries + `#!` shebang scripts!). A directory is not
     // executable: Linux fails with `EACCES`, which `posix_spawnp` and `execvp` step over.
-    let (exe_path, argv, wasm_bytes) =
-        resolve_executable_or_shebang(&state.vfs, cwd, raw_path, &argv, &env, &view).map_err(|e| {
-            if e == Errno::Eisdir {
-                Errno::Eacces
-            } else {
-                e
-            }
-        })?;
-    let module = state.compile_cached(&wasm_bytes)?;
+    let (exe_path, argv, wasm_bytes) = resolve_executable_or_shebang(
+        &state.kernel.vfs,
+        cwd,
+        raw_path,
+        &argv,
+        &env,
+        &view,
+    )
+    .map_err(|e| {
+        if e == Errno::Eisdir {
+            Errno::Eacces
+        } else {
+            e
+        }
+    })?;
+    let _ = state.vm.compile_cached(&wasm_bytes)?;
     Ok(ExecRequest {
         exe_path,
         wasm_bytes: Arc::from(wasm_bytes),
-        module,
         argv,
         env,
     })
@@ -6673,9 +5892,12 @@ fn sys_execve(
     argv_ptr: u64,
     envp_ptr: u64,
 ) -> wasmtime::Result<Result<i64, Errno>> {
-    let (mem, cwd) = match caller.data().active_proc() {
-        Ok(p) => (p.memory, p.cwd.clone()),
-        Err(e) => return Ok(Err(e)),
+    let (mem, cwd) = match (
+        caller.data().active_memory(),
+        caller.data().kernel.active_proc(),
+    ) {
+        (Ok(m), Ok(p)) => (m, p.cwd.clone()),
+        (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
     };
     let (raw_path, argv, env) = match read_exec_args(caller, mem, path_ptr, argv_ptr, envp_ptr) {
         Ok(t) => t,
@@ -6685,7 +5907,7 @@ fn sys_execve(
         Ok(r) => r,
         Err(e) => return Ok(Err(e)),
     };
-    if let Ok(p) = caller.data_mut().active_proc_mut() {
+    if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
         p.exec_requested = Some(req);
     }
     Err(wasmtime::Error::msg("process_exec"))
@@ -6713,26 +5935,21 @@ fn sys_spawn(
         Ok(r) => r,
         Err(e) => return Ok(e.to_syscall_ret()),
     };
-    match caller.data_mut().active_thread_mut() {
+    match caller.data_mut().kernel.active_thread_mut() {
         Ok(t) => t.spawn_requested = Some(req),
         Err(e) => {
-            release_fd_table(caller.data_mut(), req.fds);
+            caller.data_mut().kernel.release_fd_table(req.fds);
             return Ok(e.to_syscall_ret());
         }
     }
     caller.suspend_fiber()?;
     Ok(caller
         .data_mut()
+        .kernel
         .active_thread_mut()
         .ok()
         .and_then(|t| t.spawn_result.take())
         .unwrap_or_else(|| Errno::Eagain.to_syscall_ret()))
-}
-
-fn release_fd_table(state: &mut StoreState, fds: BTreeMap<i32, FdEntry>) {
-    for entry in fds.into_values() {
-        state.release_ofd(entry.ofd_id);
-    }
 }
 
 fn read_spawn_args(caller: &Caller<'_, StoreState>, mem: Memory, args_ptr: u64) -> Result<SpawnArgs, Errno> {
@@ -6789,15 +6006,15 @@ fn prepare_spawn(
     envp_ptr: u64,
     args_ptr: u64,
 ) -> Result<SpawnRequest, Errno> {
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     let (raw_path, argv, env) = read_exec_args(caller, mem, path_ptr, argv_ptr, envp_ptr)?;
     let args = read_spawn_args(caller, mem, args_ptr)?;
     let actions = read_spawn_actions(caller, mem, &args)?;
 
     // Attributes. They are checked before any action runs, so a bad one has no side effects.
-    let state = caller.data();
-    let parent = state.active_proc()?;
-    let parent_blocked = state.active_thread()?.sig_blocked;
+    let kernel = &caller.data().kernel;
+    let parent = kernel.active_proc()?;
+    let parent_blocked = kernel.active_thread()?.sig_blocked;
     let has = |flag: u64| (args.flags & flag) != 0;
     let sid = if has(POSIX_SPAWN_SETSID) {
         SpawnSid::New
@@ -6814,7 +6031,7 @@ fn prepare_spawn(
         }
         if args.pgroup == 0 {
             SpawnPgid::Own
-        } else if state
+        } else if kernel
             .processes
             .values()
             .any(|p| p.pgid == args.pgroup && p.sid == parent.sid)
@@ -6856,13 +6073,13 @@ fn prepare_spawn(
         .collect();
     for fd in cloexec {
         if let Some(entry) = fds.remove(&fd) {
-            state.release_ofd(entry.ofd_id);
+            state.kernel.release_ofd(entry.ofd_id);
         }
     }
     let image = match resolve_exec_image(state, &cwd, &raw_path, argv, env) {
         Ok(image) => image,
         Err(e) => {
-            release_fd_table(state, fds);
+            state.kernel.release_fd_table(fds);
             return Err(e);
         }
     };
@@ -6889,13 +6106,13 @@ fn run_spawn_actions(
     caller: &mut Caller<'_, StoreState>,
     actions: &[SpawnAction],
 ) -> Result<(BTreeMap<i32, FdEntry>, String), Errno> {
-    let state = caller.data_mut();
+    let kernel = &mut caller.data_mut().kernel;
     let (saved_fds, saved_cwd) = {
-        let p = state.active_proc()?;
+        let p = kernel.active_proc()?;
         (p.fds.clone(), p.cwd.clone())
     };
     for entry in saved_fds.values() {
-        state.retain_ofd(entry.ofd_id);
+        kernel.retain_ofd(entry.ofd_id);
     }
     let mut result = Ok(());
     for act in actions {
@@ -6904,14 +6121,14 @@ fn run_spawn_actions(
             break;
         }
     }
-    let state = caller.data_mut();
-    let p = state.active_proc_mut()?;
+    let kernel = &mut caller.data_mut().kernel;
+    let p = kernel.active_proc_mut()?;
     let fds = std::mem::replace(&mut p.fds, saved_fds);
     let cwd = std::mem::replace(&mut p.cwd, saved_cwd);
     match result {
         Ok(()) => Ok((fds, cwd)),
         Err(e) => {
-            release_fd_table(state, fds);
+            kernel.release_fd_table(fds);
             Err(e)
         }
     }
@@ -6928,6 +6145,7 @@ fn run_spawn_action(caller: &mut Caller<'_, StoreState>, act: &SpawnAction) -> R
         SPAWN_ACTION_DUP2 if act.fd == act.newfd => {
             let entry = caller
                 .data_mut()
+                .kernel
                 .active_proc_mut()?
                 .fds
                 .get_mut(&act.fd)
@@ -6957,8 +6175,10 @@ fn run_spawn_action(caller: &mut Caller<'_, StoreState>, act: &SpawnAction) -> R
 
 fn sys_getcwd(caller: &mut Caller<'_, StoreState>, buf: u64, size: u64) -> Result<i64, Errno> {
     let (mem, mut cwd_bytes) = {
-        let p = caller.data().active_proc()?;
-        (p.memory, p.cwd.as_bytes().to_vec())
+        let s = caller.data();
+        let mem = s.active_memory()?;
+        let p = s.kernel.active_proc()?;
+        (mem, p.cwd.as_bytes().to_vec())
     };
     cwd_bytes.push(0);
     let needed = u64::try_from(cwd_bytes.len()).map_err(|_| Errno::Erange)?;
@@ -6971,22 +6191,22 @@ fn sys_getcwd(caller: &mut Caller<'_, StoreState>, buf: u64, size: u64) -> Resul
 
 fn sys_chdir(caller: &mut Caller<'_, StoreState>, path_ptr: u64) -> Result<i64, Errno> {
     let (norm, view) = resolve_at(caller, AT_FDCWD, path_ptr, true)?;
-    let st = caller.data().vfs.stat(&norm, &view)?;
+    let st = caller.data().kernel.vfs.stat(&norm, &view)?;
     if (st.mode & S_IFMT) != S_IFDIR {
         return Err(Errno::Enotdir);
     }
-    caller.data_mut().active_proc_mut()?.cwd = norm;
+    caller.data_mut().kernel.active_proc_mut()?.cwd = norm;
     Ok(0)
 }
 
 fn sys_fchdir(caller: &mut Caller<'_, StoreState>, fd: i32) -> Result<i64, Errno> {
-    let path = resolve_dirfd_base(caller.data(), fd)?;
-    let view = caller.data().build_proc_view();
-    let st = caller.data().vfs.stat(&path, &view)?;
+    let path = resolve_dirfd_base(&caller.data().kernel, fd)?;
+    let view = caller.data().kernel.build_proc_view();
+    let st = caller.data().kernel.vfs.stat(&path, &view)?;
     if (st.mode & S_IFMT) != S_IFDIR {
         return Err(Errno::Enotdir);
     }
-    caller.data_mut().active_proc_mut()?.cwd = path;
+    caller.data_mut().kernel.active_proc_mut()?.cwd = path;
     Ok(0)
 }
 
@@ -6999,7 +6219,7 @@ fn sys_faccessat(
 ) -> Result<i64, Errno> {
     let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
     let (norm, view) = resolve_at(caller, dirfd, path_ptr, follow)?;
-    let st = caller.data().vfs.stat(&norm, &view)?;
+    let st = caller.data().kernel.vfs.stat(&norm, &view)?;
     // `X_OK` (1): regular files must carry at least one execute bit (`0o111`).
     if (mode & 1) != 0 && (st.mode & S_IFMT) != S_IFDIR && (st.mode & 0o111) == 0 {
         return Err(Errno::Eacces);
@@ -7009,9 +6229,9 @@ fn sys_faccessat(
 
 fn sys_mkdirat(caller: &mut Caller<'_, StoreState>, dirfd: i32, path_ptr: u64, mode: i32) -> Result<i64, Errno> {
     let (norm, _) = resolve_at(caller, dirfd, path_ptr, false)?;
-    let umask = caller.data().active_proc()?.umask;
+    let umask = caller.data().kernel.active_proc()?.umask;
     let mode_u32 = u32::try_from(mode & 0o7777).unwrap_or(0o755) & !umask;
-    caller.data_mut().vfs.mkdir(&norm, mode_u32)?;
+    caller.data_mut().kernel.vfs.mkdir(&norm, mode_u32)?;
     Ok(0)
 }
 
@@ -7019,13 +6239,13 @@ fn sys_unlinkat(caller: &mut Caller<'_, StoreState>, dirfd: i32, path_ptr: u64, 
     let (norm, _) = resolve_at(caller, dirfd, path_ptr, false)?;
     let rmdir = (flags & AT_REMOVEDIR) != 0;
     if !rmdir {
-        let has_open_refs = caller.data().open_files.values().any(|o| {
+        let has_open_refs = caller.data().kernel.open_files.values().any(|o| {
             o.ref_count > 0 && matches!(&o.kind, OpenFileKind::VfsFile { path, .. } if path == &norm)
         });
         if has_open_refs {
-            match caller.data_mut().vfs.move_to_unlinked(&norm) {
+            match caller.data_mut().kernel.vfs.move_to_unlinked(&norm) {
                 Ok(hidden_path) => {
-                    for ofd in caller.data_mut().open_files.values_mut() {
+                    for ofd in caller.data_mut().kernel.open_files.values_mut() {
                         if let OpenFileKind::VfsFile { path, .. } = &mut ofd.kind {
                             if path == &norm {
                                 *path = hidden_path.clone();
@@ -7039,15 +6259,15 @@ fn sys_unlinkat(caller: &mut Caller<'_, StoreState>, dirfd: i32, path_ptr: u64, 
             }
         }
     }
-    caller.data_mut().vfs.unlink(&norm, rmdir)?;
+    caller.data_mut().kernel.vfs.unlink(&norm, rmdir)?;
     Ok(0)
 }
 
 fn sys_symlinkat(caller: &mut Caller<'_, StoreState>, target_ptr: u64, newdirfd: i32, link_ptr: u64) -> Result<i64, Errno> {
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     let target = guest_read_cstr(caller, mem, target_ptr)?;
     let (link_norm, _) = resolve_at(caller, newdirfd, link_ptr, false)?;
-    caller.data_mut().vfs.symlink(&target, &link_norm)?;
+    caller.data_mut().kernel.vfs.symlink(&target, &link_norm)?;
     Ok(0)
 }
 
@@ -7060,49 +6280,49 @@ fn sys_renameat(
 ) -> Result<i64, Errno> {
     let (old_norm, _) = resolve_at(caller, olddirfd, old_ptr, false)?;
     let (new_norm, _) = resolve_at(caller, newdirfd, new_ptr, false)?;
-    caller.data_mut().vfs.rename(&old_norm, &new_norm)?;
+    caller.data_mut().kernel.vfs.rename(&old_norm, &new_norm)?;
     Ok(0)
 }
 
 fn sys_truncate(caller: &mut Caller<'_, StoreState>, path_ptr: u64, len: u64) -> Result<i64, Errno> {
     let (norm, _) = resolve_at(caller, AT_FDCWD, path_ptr, true)?;
-    caller.data_mut().vfs.truncate_file(&norm, len)?;
+    caller.data_mut().kernel.vfs.truncate_file(&norm, len)?;
     Ok(0)
 }
 
 fn sys_ftruncate(caller: &mut Caller<'_, StoreState>, fd: i32, len: u64) -> Result<i64, Errno> {
     let path = {
-        let s = caller.data();
-        let e = *s.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?;
-        let ofd = s.open_files.get(&e.ofd_id).ok_or(Errno::Ebadf)?;
+        let k = &caller.data().kernel;
+        let e = *k.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?;
+        let ofd = k.open_files.get(&e.ofd_id).ok_or(Errno::Ebadf)?;
         match &ofd.kind {
             OpenFileKind::VfsFile { path, .. } => path.clone(),
             _ => return Err(Errno::Einval),
         }
     };
-    caller.data_mut().vfs.truncate_file(&path, len)?;
+    caller.data_mut().kernel.vfs.truncate_file(&path, len)?;
     Ok(0)
 }
 
 fn sys_fchmod(caller: &mut Caller<'_, StoreState>, fd: i32, mode: i32) -> Result<i64, Errno> {
     let path = {
-        let s = caller.data();
-        let e = *s.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?;
-        let ofd = s.open_files.get(&e.ofd_id).ok_or(Errno::Ebadf)?;
+        let k = &caller.data().kernel;
+        let e = *k.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?;
+        let ofd = k.open_files.get(&e.ofd_id).ok_or(Errno::Ebadf)?;
         match &ofd.kind {
             OpenFileKind::VfsFile { path, .. } => path.clone(),
             _ => return Ok(0),
         }
     };
     let mode_u32 = u32::try_from(mode & 0o7777).unwrap_or(0o644);
-    caller.data_mut().vfs.chmod(&path, mode_u32)?;
+    caller.data_mut().kernel.vfs.chmod(&path, mode_u32)?;
     Ok(0)
 }
 
 fn sys_fchmodat(caller: &mut Caller<'_, StoreState>, dirfd: i32, path_ptr: u64, mode: i32) -> Result<i64, Errno> {
     let (norm, _) = resolve_at(caller, dirfd, path_ptr, true)?;
     let mode_u32 = u32::try_from(mode & 0o7777).unwrap_or(0o644);
-    caller.data_mut().vfs.chmod(&norm, mode_u32)?;
+    caller.data_mut().kernel.vfs.chmod(&norm, mode_u32)?;
     Ok(0)
 }
 
@@ -7114,8 +6334,8 @@ fn sys_readlinkat(
     bufsiz: u64,
 ) -> Result<i64, Errno> {
     let (norm, view) = resolve_at(caller, dirfd, path_ptr, false)?;
-    let target = caller.data().vfs.readlink(&norm, &view)?;
-    let mem = caller.data().active_proc()?.memory;
+    let target = caller.data().kernel.vfs.readlink(&norm, &view)?;
+    let mem = caller.data().active_memory()?;
     let max = usize::try_from(bufsiz).unwrap_or(usize::MAX);
     let bytes = target.as_bytes();
     let take = bytes.len().min(max);
@@ -7152,7 +6372,7 @@ fn sys_openat(
     }
 
     if nofollow && !(creat && excl) {
-        if let Ok(st) = caller.data().vfs.stat(&norm, &view) {
+        if let Ok(st) = caller.data().kernel.vfs.stat(&norm, &view) {
             if (st.mode & S_IFMT) == S_IFLNK {
                 return Err(Errno::Eloop);
             }
@@ -7160,22 +6380,22 @@ fn sys_openat(
     }
 
     if creat {
-        let umask = caller.data().active_proc()?.umask;
+        let umask = caller.data().kernel.active_proc()?.umask;
         let eff_mode = u32::try_from(mode & 0o7777).unwrap_or(0o666) & !umask;
-        caller.data_mut().vfs.ensure_file(&norm, eff_mode, trunc && wants_write, excl)?;
+        caller.data_mut().kernel.vfs.ensure_file(&norm, eff_mode, trunc && wants_write, excl)?;
     } else if trunc && wants_write {
-        let lookup = caller.data().vfs.lookup(&norm, &view)?;
+        let lookup = caller.data().kernel.vfs.lookup(&norm, &view)?;
         if matches!(lookup, ResolvedTarget::VfsPath(_) | ResolvedTarget::HostBind { .. }) {
-            caller.data_mut().vfs.truncate_file(&norm, 0)?;
+            caller.data_mut().kernel.vfs.truncate_file(&norm, 0)?;
         }
     }
 
-    let lookup = caller.data().vfs.lookup(&norm, &view)?;
+    let lookup = caller.data().kernel.vfs.lookup(&norm, &view)?;
     let kind = match lookup {
         ResolvedTarget::CharDev(CharDevice::Tty) => OpenFileKind::Tty,
         ResolvedTarget::CharDev(dev) => OpenFileKind::CharDev(dev),
         _ => {
-            let st = caller.data().vfs.stat(&norm, &view)?;
+            let st = caller.data().kernel.vfs.stat(&norm, &view)?;
             let is_dir = (st.mode & S_IFMT) == S_IFDIR;
             if must_dir && !is_dir {
                 return Err(Errno::Enotdir);
@@ -7191,9 +6411,9 @@ fn sys_openat(
         }
     };
 
-    let state = caller.data_mut();
-    let ofd_id = state.alloc_ofd(kind, flags);
-    let p = state.active_proc_mut()?;
+    let kernel = &mut caller.data_mut().kernel;
+    let ofd_id = kernel.alloc_ofd(kind, flags);
+    let p = kernel.active_proc_mut()?;
     let fd = alloc_lowest_fd(&p.fds, 0)?;
     p.fds.insert(fd, FdEntry { ofd_id, cloexec });
     Ok(i64::from(fd))
@@ -7214,10 +6434,10 @@ fn sys_dup(caller: &mut Caller<'_, StoreState>, oldfd: i32, min_fd: i32, cloexec
     if !(0..1024).contains(&min_fd) {
         return Err(Errno::Einval);
     }
-    let state = caller.data_mut();
-    let ofd_id = state.active_proc()?.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
-    state.retain_ofd(ofd_id);
-    let p = state.active_proc_mut()?;
+    let kernel = &mut caller.data_mut().kernel;
+    let ofd_id = kernel.active_proc()?.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
+    kernel.retain_ofd(ofd_id);
+    let p = kernel.active_proc_mut()?;
     let newfd = alloc_lowest_fd(&p.fds, min_fd)?;
     p.fds.insert(newfd, FdEntry { ofd_id, cloexec });
     Ok(i64::from(newfd))
@@ -7230,14 +6450,14 @@ fn sys_dup3(caller: &mut Caller<'_, StoreState>, oldfd: i32, newfd: i32, flags: 
     if oldfd == newfd {
         return Err(Errno::Einval);
     }
-    let state = caller.data_mut();
-    let ofd_id = state.active_proc()?.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
-    state.retain_ofd(ofd_id);
-    if let Some(prev) = state.active_proc_mut()?.fds.remove(&newfd) {
-        state.release_ofd(prev.ofd_id);
+    let kernel = &mut caller.data_mut().kernel;
+    let ofd_id = kernel.active_proc()?.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
+    kernel.retain_ofd(ofd_id);
+    if let Some(prev) = kernel.active_proc_mut()?.fds.remove(&newfd) {
+        kernel.release_ofd(prev.ofd_id);
     }
     let cloexec = (flags & O_CLOEXEC) != 0;
-    state.active_proc_mut()?.fds.insert(newfd, FdEntry { ofd_id, cloexec });
+    kernel.active_proc_mut()?.fds.insert(newfd, FdEntry { ofd_id, cloexec });
     Ok(i64::from(newfd))
 }
 
@@ -7246,24 +6466,24 @@ fn sys_fcntl(caller: &mut Caller<'_, StoreState>, fd: i32, cmd: i32, arg: i32) -
         0 => sys_dup(caller, fd, arg, false),
         1030 => sys_dup(caller, fd, arg, true),
         1 => {
-            let entry = caller.data().active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?;
+            let entry = caller.data().kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?;
             Ok(i64::from(entry.cloexec))
         }
         2 => {
-            let entry = caller.data_mut().active_proc_mut()?.fds.get_mut(&fd).ok_or(Errno::Ebadf)?;
+            let entry = caller.data_mut().kernel.active_proc_mut()?.fds.get_mut(&fd).ok_or(Errno::Ebadf)?;
             entry.cloexec = (arg & 1) != 0;
             Ok(0)
         }
         3 => {
-            let s = caller.data();
-            let ofd_id = s.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
-            let ofd = s.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
+            let k = &caller.data().kernel;
+            let ofd_id = k.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
+            let ofd = k.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
             Ok(i64::from(ofd.status_flags))
         }
         4 => {
-            let s = caller.data_mut();
-            let ofd_id = s.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
-            let ofd = s.open_files.get_mut(&ofd_id).ok_or(Errno::Ebadf)?;
+            let k = &mut caller.data_mut().kernel;
+            let ofd_id = k.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
+            let ofd = k.open_files.get_mut(&ofd_id).ok_or(Errno::Ebadf)?;
             let keep = ofd.status_flags & O_ACCMODE;
             ofd.status_flags = keep | (arg & (O_APPEND | O_NONBLOCK));
             Ok(0)
@@ -7273,9 +6493,9 @@ fn sys_fcntl(caller: &mut Caller<'_, StoreState>, fd: i32, cmd: i32, arg: i32) -
 }
 
 fn sys_close(caller: &mut Caller<'_, StoreState>, fd: i32) -> Result<i64, Errno> {
-    let state = caller.data_mut();
-    let entry = state.active_proc_mut()?.fds.remove(&fd).ok_or(Errno::Ebadf)?;
-    state.release_ofd(entry.ofd_id);
+    let kernel = &mut caller.data_mut().kernel;
+    let entry = kernel.active_proc_mut()?.fds.remove(&fd).ok_or(Errno::Ebadf)?;
+    kernel.release_ofd(entry.ofd_id);
     Ok(0)
 }
 
@@ -7285,9 +6505,9 @@ fn sys_close_range(caller: &mut Caller<'_, StoreState>, first: i32, last: i32, f
     }
     let upper = if last < 0 { i32::MAX } else { last };
     let cloexec_only = (flags & 4) != 0; // CLOSE_RANGE_CLOEXEC
-    let state = caller.data_mut();
+    let kernel = &mut caller.data_mut().kernel;
     if cloexec_only {
-        let p = state.active_proc_mut()?;
+        let p = kernel.active_proc_mut()?;
         for (&fd, entry) in &mut p.fds {
             if fd >= first && fd <= upper {
                 entry.cloexec = true;
@@ -7296,7 +6516,7 @@ fn sys_close_range(caller: &mut Caller<'_, StoreState>, first: i32, last: i32, f
         return Ok(0);
     }
     let to_close: Vec<(i32, u64)> = {
-        let p = state.active_proc()?;
+        let p = kernel.active_proc()?;
         p.fds
             .iter()
             .filter(|(&fd, _)| fd >= first && fd <= upper)
@@ -7304,10 +6524,10 @@ fn sys_close_range(caller: &mut Caller<'_, StoreState>, first: i32, last: i32, f
             .collect()
     };
     for (fd, ofd_id) in to_close {
-        if let Ok(p) = state.active_proc_mut() {
+        if let Ok(p) = kernel.active_proc_mut() {
             p.fds.remove(&fd);
         }
-        state.release_ofd(ofd_id);
+        kernel.release_ofd(ofd_id);
     }
     Ok(0)
 }
@@ -7315,10 +6535,11 @@ fn sys_close_range(caller: &mut Caller<'_, StoreState>, first: i32, last: i32, f
 fn sys_ioctl(caller: &mut Caller<'_, StoreState>, fd: i32, req: u64, arg_ptr: u64) -> Result<i64, Errno> {
     let (mem, ofd_id, kind) = {
         let s = caller.data();
-        let p = s.active_proc()?;
+        let mem = s.active_memory()?;
+        let p = s.kernel.active_proc()?;
         let ofd_id = p.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
-        let ofd = s.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
-        (p.memory, ofd_id, ofd.kind.clone())
+        let ofd = s.kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
+        (mem, ofd_id, ofd.kind.clone())
     };
 
     if req == FIONBIO {
@@ -7328,7 +6549,7 @@ fn sys_ioctl(caller: &mut Caller<'_, StoreState>, fd: i32, req: u64, arg_ptr: u6
             .and_then(|s| <[u8; 4]>::try_from(s).ok())
             .map_or(0, i32::from_le_bytes)
             != 0;
-        if let Some(ofd) = caller.data_mut().open_files.get_mut(&ofd_id) {
+        if let Some(ofd) = caller.data_mut().kernel.open_files.get_mut(&ofd_id) {
             if nb {
                 ofd.status_flags |= O_NONBLOCK;
             } else {
@@ -7340,13 +6561,14 @@ fn sys_ioctl(caller: &mut Caller<'_, StoreState>, fd: i32, req: u64, arg_ptr: u6
 
     if req == FIONREAD {
         let avail = match kind {
-            OpenFileKind::Tty => caller.data().tty.readable_len(),
+            OpenFileKind::Tty => caller.data().kernel.tty.readable_len(),
             OpenFileKind::PipeRead(id) => caller
                 .data()
+                .kernel
                 .pipes
                 .get(&id)
                 .map_or(0, |p| p.buf.len()),
-            OpenFileKind::Socket(sid) => caller.data().net.readable_len(sid),
+            OpenFileKind::Socket(sid) => caller.data().kernel.net.readable_len(sid),
             _ => 0,
         };
         let n = i32::try_from(avail).unwrap_or(i32::MAX);
@@ -7441,37 +6663,37 @@ fn sys_ioctl(caller: &mut Caller<'_, StoreState>, fd: i32, req: u64, arg_ptr: u6
         }
     }
 
-    if !matches!(kind, OpenFileKind::Tty) || !caller.data().tty.enabled {
+    if !matches!(kind, OpenFileKind::Tty) || !caller.data().kernel.tty.enabled {
         return Err(Errno::Enotty);
     }
 
     match req {
         TCGETS => {
-            let encoded = caller.data().tty.termios.encode_ktermios();
+            let encoded = caller.data().kernel.tty.termios.encode_ktermios();
             guest_write(caller, mem, arg_ptr, &encoded)?;
             Ok(0)
         }
         TCSETS | TCSETSW | TCSETSF => {
             let raw = guest_read(caller, mem, arg_ptr, 36)?;
             let next = crate::tty::Termios::decode_ktermios(&raw)?;
-            caller.data_mut().tty.apply_termios(next, req == TCSETSF);
+            caller.data_mut().kernel.tty.apply_termios(next, req == TCSETSF);
             Ok(0)
         }
         TIOCGWINSZ => {
-            let encoded = caller.data().tty.winsize.encode();
+            let encoded = caller.data().kernel.tty.winsize.encode();
             guest_write(caller, mem, arg_ptr, &encoded)?;
             Ok(0)
         }
         TIOCSWINSZ => {
             let raw = guest_read(caller, mem, arg_ptr, 8)?;
             let ws = WinSize::decode(&raw)?;
-            if let Some((pgid, sig)) = caller.data_mut().tty.set_winsize(ws) {
-                caller.data_mut().send_signal_to_pgid(pgid, sig);
+            if let Some((pgid, sig)) = caller.data_mut().kernel.tty.set_winsize(ws) {
+                caller.data_mut().kernel.send_signal_to_pgid(pgid, sig);
             }
             Ok(0)
         }
         TIOCGPGRP => {
-            let pgid = caller.data().tty.fg_pgid;
+            let pgid = caller.data().kernel.tty.fg_pgid;
             guest_write(caller, mem, arg_ptr, &pgid.to_le_bytes())?;
             Ok(0)
         }
@@ -7485,20 +6707,20 @@ fn sys_ioctl(caller: &mut Caller<'_, StoreState>, fd: i32, req: u64, arg_ptr: u6
             if pgid <= 0 {
                 return Err(Errno::Einval);
             }
-            caller.data_mut().tty.fg_pgid = pgid;
+            caller.data_mut().kernel.tty.fg_pgid = pgid;
             Ok(0)
         }
         TIOCGSID => {
-            let sid = caller.data().tty.session_sid;
+            let sid = caller.data().kernel.tty.session_sid;
             guest_write(caller, mem, arg_ptr, &sid.to_le_bytes())?;
             Ok(0)
         }
         TIOCSCTTY => {
             let (sid, pgid) = {
-                let p = caller.data().active_proc()?;
+                let p = caller.data().kernel.active_proc()?;
                 (p.sid, p.pgid)
             };
-            let tty = &mut caller.data_mut().tty;
+            let tty = &mut caller.data_mut().kernel.tty;
             tty.session_sid = sid;
             tty.fg_pgid = pgid;
             Ok(0)
@@ -7514,23 +6736,23 @@ fn sys_ioctl(caller: &mut Caller<'_, StoreState>, fd: i32, req: u64, arg_ptr: u6
 fn sys_pipe2(caller: &mut Caller<'_, StoreState>, fds_ptr: u64, flags: i32) -> Result<i64, Errno> {
     let cloexec = (flags & O_CLOEXEC) != 0;
     let nonblock = flags & O_NONBLOCK;
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     let limit = u64::try_from(mem.data(&*caller).len()).unwrap_or(0);
     let _ = GuestAddr::new(fds_ptr).validate_range(8, limit)?;
 
     let (rfd, wfd) = {
-        let state = caller.data_mut();
+        let kernel = &mut caller.data_mut().kernel;
         let (rfd, wfd) = {
-            let p = state.active_proc()?;
+            let p = kernel.active_proc()?;
             let rfd = alloc_lowest_fd(&p.fds, 3)?;
             let wfd = alloc_lowest_fd(&p.fds, rfd.saturating_add(1))?;
             (rfd, wfd)
         };
-        let budget = Arc::clone(&state.budget);
+        let budget = Arc::clone(&kernel.budget);
         let ring = PipeRingBuf::new(&budget, PIPE_CAPACITY_BYTES)?;
-        let pipe_id = state.next_pipe_id;
-        state.next_pipe_id = state.next_pipe_id.saturating_add(1);
-        state.pipes.insert(
+        let pipe_id = kernel.next_pipe_id;
+        kernel.next_pipe_id = kernel.next_pipe_id.saturating_add(1);
+        kernel.pipes.insert(
             pipe_id,
             PipeChannel {
                 buf: ring,
@@ -7540,9 +6762,9 @@ fn sys_pipe2(caller: &mut Caller<'_, StoreState>, fds_ptr: u64, flags: i32) -> R
                 write_wq: WaitQueue::new(),
             },
         );
-        let r_ofd = state.alloc_ofd(OpenFileKind::PipeRead(pipe_id), nonblock);
-        let w_ofd = state.alloc_ofd(OpenFileKind::PipeWrite(pipe_id), O_WRONLY | nonblock);
-        let p = state.active_proc_mut()?;
+        let r_ofd = kernel.alloc_ofd(OpenFileKind::PipeRead(pipe_id), nonblock);
+        let w_ofd = kernel.alloc_ofd(OpenFileKind::PipeWrite(pipe_id), O_WRONLY | nonblock);
+        let p = kernel.active_proc_mut()?;
         p.fds.insert(rfd, FdEntry { ofd_id: r_ofd, cloexec });
         p.fds.insert(wfd, FdEntry { ofd_id: w_ofd, cloexec });
         (rfd, wfd)
@@ -7561,18 +6783,19 @@ fn sys_pipe2(caller: &mut Caller<'_, StoreState>, fds_ptr: u64, flags: i32) -> R
 fn sys_getdents64(caller: &mut Caller<'_, StoreState>, fd: i32, dirp: u64, count: u64) -> Result<i64, Errno> {
     let (mem, ofd_id, path, start_idx) = {
         let s = caller.data();
-        let p = s.active_proc()?;
+        let mem = s.active_memory()?;
+        let p = s.kernel.active_proc()?;
         let ofd_id = p.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
-        let ofd = s.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
+        let ofd = s.kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
         match &ofd.kind {
             OpenFileKind::VfsFile {
                 path, dir_index, ..
-            } => (p.memory, ofd_id, path.clone(), *dir_index),
+            } => (mem, ofd_id, path.clone(), *dir_index),
             _ => return Err(Errno::Enotdir),
         }
     };
-    let view = caller.data().build_proc_view();
-    let entries = caller.data().vfs.readdir(&path, &view)?;
+    let view = caller.data().kernel.build_proc_view();
+    let entries = caller.data().kernel.vfs.readdir(&path, &view)?;
     if start_idx >= entries.len() {
         return Ok(0);
     }
@@ -7582,7 +6805,7 @@ fn sys_getdents64(caller: &mut Caller<'_, StoreState>, fd: i32, dirp: u64, count
         return Err(Errno::Einval);
     }
     guest_write(caller, mem, dirp, &encoded)?;
-    if let Some(ofd) = caller.data_mut().open_files.get_mut(&ofd_id) {
+    if let Some(ofd) = caller.data_mut().kernel.open_files.get_mut(&ofd_id) {
         if let OpenFileKind::VfsFile { dir_index, .. } = &mut ofd.kind {
             *dir_index = next_idx;
         }
@@ -7593,17 +6816,17 @@ fn sys_getdents64(caller: &mut Caller<'_, StoreState>, fd: i32, dirp: u64, count
 fn sys_lseek(caller: &mut Caller<'_, StoreState>, fd: i32, off_u64: u64, whence: i32) -> Result<i64, Errno> {
     let off = i64::from_ne_bytes(off_u64.to_ne_bytes());
     let (ofd_id, path, cur_off) = {
-        let s = caller.data();
-        let ofd_id = s.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
-        let ofd = s.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
+        let k = &caller.data().kernel;
+        let ofd_id = k.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
+        let ofd = k.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
         match &ofd.kind {
             OpenFileKind::VfsFile { path, offset, .. } => (ofd_id, path.clone(), *offset),
             OpenFileKind::CharDev(_) => return Ok(0),
             _ => return Err(Errno::Espipe),
         }
     };
-    let view = caller.data().build_proc_view();
-    let st = caller.data().vfs.stat(&path, &view)?;
+    let view = caller.data().kernel.build_proc_view();
+    let st = caller.data().kernel.vfs.stat(&path, &view)?;
     let base_i64 = match whence {
         0 => 0_i64,
         1 => i64::try_from(cur_off).unwrap_or(0),
@@ -7615,7 +6838,7 @@ fn sys_lseek(caller: &mut Caller<'_, StoreState>, fd: i32, off_u64: u64, whence:
         return Err(Errno::Einval);
     }
     let next_u64 = u64::try_from(next_i64).unwrap_or(0);
-    if let Some(ofd) = caller.data_mut().open_files.get_mut(&ofd_id) {
+    if let Some(ofd) = caller.data_mut().kernel.open_files.get_mut(&ofd_id) {
         if let OpenFileKind::VfsFile {
             offset, dir_index, ..
         } = &mut ofd.kind
@@ -7644,45 +6867,48 @@ fn sys_read(
 
         let (mem, ofd_id, kind, status_flags) = {
             let s = caller.data();
-            let Ok(p) = s.active_proc() else {
+            let Ok(mem) = s.active_memory() else {
+                return Ok(Err(Errno::Esrch));
+            };
+            let Ok(p) = s.kernel.active_proc() else {
                 return Ok(Err(Errno::Esrch));
             };
             let Some(entry) = p.fds.get(&fd) else {
                 return Ok(Err(Errno::Ebadf));
             };
-            let Some(ofd) = s.open_files.get(&entry.ofd_id) else {
+            let Some(ofd) = s.kernel.open_files.get(&entry.ofd_id) else {
                 return Ok(Err(Errno::Ebadf));
             };
             if (ofd.status_flags & O_ACCMODE) == O_WRONLY {
                 return Ok(Err(Errno::Ebadf));
             }
-            (p.memory, entry.ofd_id, ofd.kind.clone(), ofd.status_flags)
+            (mem, entry.ofd_id, ofd.kind.clone(), ofd.status_flags)
         };
         let nonblock = (status_flags & O_NONBLOCK) != 0;
 
         let chunk_opt: Option<Vec<u8>> = match kind {
             OpenFileKind::StdinPipe => {
-                let s = caller.data_mut();
-                let avail = s.stdin_data.get(s.stdin_pos..).unwrap_or(&[]);
+                let k = &mut caller.data_mut().kernel;
+                let avail = k.stdin_data.get(k.stdin_pos..).unwrap_or(&[]);
                 let take = avail.len().min(max_len);
                 let out = avail.get(..take).unwrap_or(&[]).to_vec();
-                s.stdin_pos = s.stdin_pos.saturating_add(take);
+                k.stdin_pos = k.stdin_pos.saturating_add(take);
                 Some(out)
             }
-            OpenFileKind::Tty => caller.data_mut().tty.try_read(max_len),
+            OpenFileKind::Tty => caller.data_mut().kernel.tty.try_read(max_len),
             OpenFileKind::CharDev(CharDevice::Null) => Some(Vec::new()),
             OpenFileKind::CharDev(CharDevice::Zero) => Some(vec![0_u8; max_len.min(65_536)]),
             OpenFileKind::CharDev(CharDevice::Urandom) => {
-                match generate_random_bytes(caller.data(), max_len.min(65_536)) {
+                match caller.data().kernel.generate_random_bytes(max_len.min(65_536)) {
                     Ok(bytes) => Some(bytes),
                     Err(e) => return Ok(Err(e)),
                 }
             }
-            OpenFileKind::CharDev(CharDevice::Tty) => caller.data_mut().tty.try_read(max_len),
+            OpenFileKind::CharDev(CharDevice::Tty) => caller.data_mut().kernel.tty.try_read(max_len),
             OpenFileKind::PipeRead(pipe_id) => {
                 let (result, w_wq) = {
-                    let s = caller.data_mut();
-                    let Some(pipe) = s.pipes.get_mut(&pipe_id) else {
+                    let k = &mut caller.data_mut().kernel;
+                    let Some(pipe) = k.pipes.get_mut(&pipe_id) else {
                         return Ok(Err(Errno::Ebadf));
                     };
                     if max_len == 0 {
@@ -7698,7 +6924,7 @@ fn sys_read(
                 };
                 if let Some(wq) = w_wq {
                     wq.notify(POLLOUT | EPOLLWRNORM);
-                    caller.data_mut().wake_matching(|r| {
+                    caller.data_mut().kernel.wake_matching(|r| {
                         matches!(r, WaitReason::PipeWrite(id) if id == pipe_id)
                             || matches!(r, WaitReason::Poll { .. })
                     });
@@ -7706,10 +6932,10 @@ fn sys_read(
                 result
             }
             OpenFileKind::Socket(sock_id) => {
-                match caller.data_mut().net.try_recv_socket(sock_id, max_len, 0) {
+                match caller.data_mut().kernel.net.try_recv_socket(sock_id, max_len, 0) {
                     Ok(Some((bytes, _, orphaned_ofds, _))) => {
                         for orphan in orphaned_ofds {
-                            caller.data_mut().release_ofd(orphan);
+                            caller.data_mut().kernel.release_ofd(orphan);
                         }
                         Some(bytes)
                     }
@@ -7721,8 +6947,8 @@ fn sys_read(
                 if max_len < 8 {
                     return Ok(Err(Errno::Einval));
                 }
-                let s = caller.data_mut();
-                let Some(efd) = s.net.eventfds.get_mut(&efd_id) else {
+                let k = &mut caller.data_mut().kernel;
+                let Some(efd) = k.net.eventfds.get_mut(&efd_id) else {
                     return Ok(Err(Errno::Ebadf));
                 };
                 if efd.counter > 0 {
@@ -7741,13 +6967,13 @@ fn sys_read(
                 }
             }
             OpenFileKind::VfsFile { ref path, offset, .. } => {
-                let view = caller.data().build_proc_view();
-                let out = match caller.data().vfs.read_at(path, offset, max_len, &view) {
+                let view = caller.data().kernel.build_proc_view();
+                let out = match caller.data().kernel.vfs.read_at(path, offset, max_len, &view) {
                     Ok(v) => v,
                     Err(e) => return Ok(Err(e)),
                 };
                 let n_u64 = u64::try_from(out.len()).unwrap_or(0);
-                if let Some(ofd) = caller.data_mut().open_files.get_mut(&ofd_id) {
+                if let Some(ofd) = caller.data_mut().kernel.open_files.get_mut(&ofd_id) {
                     if let OpenFileKind::VfsFile { offset: off_ref, .. } = &mut ofd.kind {
                         *off_ref = off_ref.saturating_add(n_u64);
                     }
@@ -7779,7 +7005,7 @@ fn sys_read(
             OpenFileKind::EventFd(_) => WaitReason::Poll { deadline: None },
             _ => WaitReason::TtyRead,
         };
-        caller.data_mut().set_active_wait(wait_reason);
+        caller.data_mut().kernel.set_active_wait(wait_reason);
         caller.suspend_fiber()?;
     }
 }
@@ -7793,20 +7019,23 @@ fn sys_write(
 ) -> wasmtime::Result<Result<i64, Errno>> {
     let (mem, ofd_id, kind, status_flags) = {
         let s = caller.data();
-        let Ok(p) = s.active_proc() else {
+        let Ok(mem) = s.active_memory() else {
+            return Ok(Err(Errno::Esrch));
+        };
+        let Ok(p) = s.kernel.active_proc() else {
             return Ok(Err(Errno::Esrch));
         };
         let Some(entry) = p.fds.get(&fd) else {
             return Ok(Err(Errno::Ebadf));
         };
-        let Some(ofd) = s.open_files.get(&entry.ofd_id) else {
+        let Some(ofd) = s.kernel.open_files.get(&entry.ofd_id) else {
             return Ok(Err(Errno::Ebadf));
         };
         let acc = ofd.status_flags & O_ACCMODE;
         if acc != O_WRONLY && acc != O_RDWR {
             return Ok(Err(Errno::Ebadf));
         }
-        (p.memory, entry.ofd_id, ofd.kind.clone(), ofd.status_flags)
+        (mem, entry.ofd_id, ofd.kind.clone(), ofd.status_flags)
     };
 
     if let OpenFileKind::Socket(sock_id) = kind {
@@ -7825,17 +7054,17 @@ fn sys_write(
     };
     match kind {
         OpenFileKind::StdoutCapture => {
-            if let Err(e) = caller.data_mut().emit_live_output(&bytes, false, false) {
+            if let Err(e) = caller.data_mut().kernel.emit_live_output(&bytes, false, false) {
                 return Ok(Err(e));
             }
         }
         OpenFileKind::StderrCapture => {
-            if let Err(e) = caller.data_mut().emit_live_output(&bytes, true, false) {
+            if let Err(e) = caller.data_mut().kernel.emit_live_output(&bytes, true, false) {
                 return Ok(Err(e));
             }
         }
         OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => {
-            if let Err(e) = caller.data_mut().emit_live_output(&bytes, false, true) {
+            if let Err(e) = caller.data_mut().kernel.emit_live_output(&bytes, false, true) {
                 return Ok(Err(e));
             }
         }
@@ -7856,7 +7085,7 @@ fn sys_write(
                 return Ok(Err(Errno::Einval));
             }
             let wq = {
-                let Some(efd) = caller.data_mut().net.eventfds.get_mut(&efd_id) else {
+                let Some(efd) = caller.data_mut().kernel.net.eventfds.get_mut(&efd_id) else {
                     return Ok(Err(Errno::Ebadf));
                 };
                 let Some(next) = efd.counter.checked_add(add_val) else {
@@ -7871,16 +7100,17 @@ fn sys_write(
             wq.notify(POLLIN | EPOLLRDNORM);
             caller
                 .data_mut()
+                .kernel
                 .wake_matching(|r| matches!(r, WaitReason::Poll { .. }));
             return Ok(Ok(8));
         }
         OpenFileKind::VfsFile { path, offset, .. } => {
             let append = (status_flags & O_APPEND) != 0;
-            let (_written, new_off) = match caller.data_mut().vfs.write_at(&path, offset, &bytes, append) {
+            let (_written, new_off) = match caller.data_mut().kernel.vfs.write_at(&path, offset, &bytes, append) {
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
-            if let Some(ofd) = caller.data_mut().open_files.get_mut(&ofd_id) {
+            if let Some(ofd) = caller.data_mut().kernel.open_files.get_mut(&ofd_id) {
                 if let OpenFileKind::VfsFile { offset: off_ref, .. } = &mut ofd.kind {
                     *off_ref = new_off;
                 }
@@ -7912,12 +7142,13 @@ fn sys_write_pipe(
     if total == 0 {
         let has_readers = caller
             .data()
+            .kernel
             .pipes
             .get(&pipe_id)
             .is_some_and(|p| p.readers > 0);
         if !has_readers {
-            let cur = caller.data().current_pid;
-            caller.data_mut().send_signal_to_pid(cur, SIGPIPE);
+            let cur = caller.data().kernel.current_pid;
+            caller.data_mut().kernel.send_signal_to_pid(cur, SIGPIPE);
             return Ok(Err(Errno::Epipe));
         }
         return Ok(Ok(0));
@@ -7934,6 +7165,7 @@ fn sys_write_pipe(
 
         let space_opt = caller
             .data()
+            .kernel
             .pipes
             .get(&pipe_id)
             .and_then(|p| (p.readers > 0).then(|| p.buf.free_space()));
@@ -7941,8 +7173,8 @@ fn sys_write_pipe(
             if written > 0 {
                 return Ok(Ok(i64::try_from(written).unwrap_or(0)));
             }
-            let cur = caller.data().current_pid;
-            caller.data_mut().send_signal_to_pid(cur, SIGPIPE);
+            let cur = caller.data().kernel.current_pid;
+            caller.data_mut().kernel.send_signal_to_pid(cur, SIGPIPE);
             return Ok(Err(Errno::Epipe));
         };
 
@@ -7956,7 +7188,7 @@ fn sys_write_pipe(
                 Err(e) => return Ok(Err(e)),
             };
             let (n, r_wq) = {
-                let Some(pipe) = caller.data_mut().pipes.get_mut(&pipe_id) else {
+                let Some(pipe) = caller.data_mut().kernel.pipes.get_mut(&pipe_id) else {
                     if written > 0 {
                         return Ok(Ok(i64::try_from(written).unwrap_or(0)));
                     }
@@ -7968,7 +7200,7 @@ fn sys_write_pipe(
             written = written.saturating_add(n);
             if n > 0 {
                 r_wq.notify(POLLIN | EPOLLRDNORM);
-                caller.data_mut().wake_matching(|r| {
+                caller.data_mut().kernel.wake_matching(|r| {
                     matches!(r, WaitReason::PipeRead(id) if id == pipe_id)
                         || matches!(r, WaitReason::Poll { .. })
                 });
@@ -7985,6 +7217,7 @@ fn sys_write_pipe(
 
         caller
             .data_mut()
+            .kernel
             .set_active_wait(WaitReason::PipeWrite(pipe_id));
         caller.suspend_fiber()?;
     }
@@ -7999,17 +7232,18 @@ fn sys_pread64(
 ) -> Result<i64, Errno> {
     let (mem, path) = {
         let s = caller.data();
-        let p = s.active_proc()?;
+        let mem = s.active_memory()?;
+        let p = s.kernel.active_proc()?;
         let ofd_id = p.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
-        let ofd = s.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
+        let ofd = s.kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
         match &ofd.kind {
-            OpenFileKind::VfsFile { path, .. } => (p.memory, path.clone()),
+            OpenFileKind::VfsFile { path, .. } => (mem, path.clone()),
             _ => return Err(Errno::Espipe),
         }
     };
     let max_len = usize::try_from(count).unwrap_or(usize::MAX).min(1 << 20);
-    let view = caller.data().build_proc_view();
-    let chunk = caller.data().vfs.read_at(&path, offset, max_len, &view)?;
+    let view = caller.data().kernel.build_proc_view();
+    let chunk = caller.data().kernel.vfs.read_at(&path, offset, max_len, &view)?;
     guest_write(caller, mem, buf, &chunk)?;
     Ok(i64::try_from(chunk.len()).unwrap_or(0))
 }
@@ -8023,20 +7257,21 @@ fn sys_pwrite64(
 ) -> Result<i64, Errno> {
     let (mem, path) = {
         let s = caller.data();
-        let p = s.active_proc()?;
+        let mem = s.active_memory()?;
+        let p = s.kernel.active_proc()?;
         let ofd_id = p.fds.get(&fd).ok_or(Errno::Ebadf)?;
-        let ofd = s.open_files.get(&ofd_id.ofd_id).ok_or(Errno::Ebadf)?;
+        let ofd = s.kernel.open_files.get(&ofd_id.ofd_id).ok_or(Errno::Ebadf)?;
         let acc = ofd.status_flags & O_ACCMODE;
         if acc != O_WRONLY && acc != O_RDWR {
             return Err(Errno::Ebadf);
         }
         match &ofd.kind {
-            OpenFileKind::VfsFile { path, .. } => (p.memory, path.clone()),
+            OpenFileKind::VfsFile { path, .. } => (mem, path.clone()),
             _ => return Err(Errno::Espipe),
         }
     };
     let bytes = guest_read(caller, mem, buf, count)?;
-    let (written, _) = caller.data_mut().vfs.write_at(&path, offset, &bytes, false)?;
+    let (written, _) = caller.data_mut().kernel.vfs.write_at(&path, offset, &bytes, false)?;
     Ok(i64::try_from(written).unwrap_or(0))
 }
 
@@ -8052,8 +7287,8 @@ fn sys_readv(
     let cnt = u64::try_from(iovcnt).unwrap_or(0);
     let mut total = 0_i64;
     for i in 0..cnt {
-        let mem = match caller.data().active_proc() {
-            Ok(p) => p.memory,
+        let mem = match caller.data().active_memory() {
+            Ok(m) => m,
             Err(e) => return Ok(Err(e)),
         };
         let Some(entry_addr) = iov_ptr.checked_add(i.saturating_mul(16)) else {
@@ -8098,8 +7333,8 @@ fn sys_writev(
     let cnt = u64::try_from(iovcnt).unwrap_or(0);
     let mut total = 0_i64;
     for i in 0..cnt {
-        let mem = match caller.data().active_proc() {
-            Ok(p) => p.memory,
+        let mem = match caller.data().active_memory() {
+            Ok(m) => m,
             Err(e) => return Ok(Err(e)),
         };
         let Some(entry_addr) = iov_ptr.checked_add(i.saturating_mul(16)) else {
@@ -8135,24 +7370,24 @@ fn sys_writev(
     Ok(Ok(total))
 }
 
-fn poll_ofd_events(state: &StoreState, ofd_id: u64) -> u32 {
-    let Some(ofd) = state.open_files.get(&ofd_id) else {
+fn poll_ofd_events(kernel: &KernelState, ofd_id: u64) -> u32 {
+    let Some(ofd) = kernel.open_files.get(&ofd_id) else {
         return POLLNVAL;
     };
     match &ofd.kind {
         OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => {
             let mut ev = POLLOUT | EPOLLWRNORM;
-            if state.tty.can_read_immediately() {
+            if kernel.tty.can_read_immediately() {
                 ev |= POLLIN | EPOLLRDNORM;
             }
-            if state.tty.host_eof {
+            if kernel.tty.host_eof {
                 ev |= EPOLLRDHUP;
             }
             ev
         }
         OpenFileKind::PipeRead(id) => {
             let mut ev = 0_u32;
-            if let Some(pipe) = state.pipes.get(id) {
+            if let Some(pipe) = kernel.pipes.get(id) {
                 let has_data = !pipe.buf.is_empty();
                 if has_data {
                     ev |= POLLIN | EPOLLRDNORM;
@@ -8168,7 +7403,7 @@ fn poll_ofd_events(state: &StoreState, ofd_id: u64) -> u32 {
         }
         OpenFileKind::PipeWrite(id) => {
             let mut ev = 0_u32;
-            if let Some(pipe) = state.pipes.get(id) {
+            if let Some(pipe) = kernel.pipes.get(id) {
                 if pipe.readers == 0 {
                     ev |= POLLERR;
                 } else if pipe.buf.free_space() > 0 {
@@ -8181,10 +7416,10 @@ fn poll_ofd_events(state: &StoreState, ofd_id: u64) -> u32 {
         }
         OpenFileKind::StdoutCapture | OpenFileKind::StderrCapture => POLLOUT | EPOLLWRNORM,
         OpenFileKind::StdinPipe => POLLIN | EPOLLRDNORM,
-        OpenFileKind::Socket(sock_id) => state.net.poll_socket(*sock_id),
+        OpenFileKind::Socket(sock_id) => kernel.net.poll_socket(*sock_id),
         OpenFileKind::EventFd(efd_id) => {
             let mut ev = 0_u32;
-            if let Some(efd) = state.net.eventfds.get(efd_id) {
+            if let Some(efd) = kernel.net.eventfds.get(efd_id) {
                 if efd.counter > 0 {
                     ev |= POLLIN | EPOLLRDNORM;
                 }
@@ -8195,7 +7430,7 @@ fn poll_ofd_events(state: &StoreState, ofd_id: u64) -> u32 {
             ev
         }
         OpenFileKind::Epoll(ep_id) => {
-            if state
+            if kernel
                 .net
                 .epolls
                 .get(ep_id)
@@ -8212,23 +7447,23 @@ fn poll_ofd_events(state: &StoreState, ofd_id: u64) -> u32 {
     }
 }
 
-fn poll_fd_revents(state: &StoreState, fd: i32, events: i16) -> i16 {
+fn poll_fd_revents(kernel: &KernelState, fd: i32, events: i16) -> i16 {
     if fd < 0 {
         return 0;
     }
-    let Ok(p) = state.active_proc() else {
+    let Ok(p) = kernel.active_proc() else {
         return 0x0020;
     };
     let Some(entry) = p.fds.get(&fd) else {
         return 0x0020;
     };
-    if let Some(ofd) = state.open_files.get(&entry.ofd_id) {
+    if let Some(ofd) = kernel.open_files.get(&entry.ofd_id) {
         if let OpenFileKind::Socket(sid) = ofd.kind {
-            state.net.arm_socket_notifiers(sid);
+            kernel.net.arm_socket_notifiers(sid);
         }
     }
     let req_u32 = u32::from(u16::from_ne_bytes(events.to_ne_bytes()));
-    let avail = poll_ofd_events(state, entry.ofd_id);
+    let avail = poll_ofd_events(kernel, entry.ofd_id);
     let masked = (avail & (req_u32 | POLLERR | POLLHUP | POLLNVAL)) & 0xffff;
     let Ok(u16_bits) = u16::try_from(masked) else {
         return 0;
@@ -8270,8 +7505,8 @@ fn sys_ppoll(
     if nfds > 1024 {
         return Ok(Err(Errno::Einval));
     }
-    let mem = match caller.data().active_proc() {
-        Ok(p) => p.memory,
+    let mem = match caller.data().active_memory() {
+        Ok(m) => m,
         Err(e) => return Ok(Err(e)),
     };
     let deadline = match read_timespec_deadline(caller, mem, tmo_ptr) {
@@ -8283,8 +7518,8 @@ fn sys_ppoll(
         if check_and_deliver_signals(caller, true, false)? {
             return Ok(Err(Errno::Eintr));
         }
-        let mem = match caller.data().active_proc() {
-            Ok(p) => p.memory,
+        let mem = match caller.data().active_memory() {
+            Ok(m) => m,
             Err(e) => return Ok(Err(e)),
         };
         let byte_len = nfds.saturating_mul(8);
@@ -8309,7 +7544,7 @@ fn sys_ppoll(
             };
             let fd = i32::from_le_bytes(fd_bytes);
             let events = i16::from_le_bytes(ev_bytes);
-            let rev = poll_fd_revents(caller.data(), fd, events);
+            let rev = poll_fd_revents(&caller.data().kernel, fd, events);
             if let Some(dst) = raw.get_mut(base.saturating_add(6)..base.saturating_add(8)) {
                 dst.copy_from_slice(&rev.to_le_bytes());
             }
@@ -8327,7 +7562,7 @@ fn sys_ppoll(
             return Ok(Ok(ready_count));
         }
 
-        caller.data_mut().set_active_wait(WaitReason::Poll { deadline });
+        caller.data_mut().kernel.set_active_wait(WaitReason::Poll { deadline });
         caller.suspend_fiber()?;
     }
 }
@@ -8343,8 +7578,8 @@ fn sys_pselect6(
     if !(0..=1024).contains(&nfds) {
         return Ok(Err(Errno::Einval));
     }
-    let mem = match caller.data().active_proc() {
-        Ok(p) => p.memory,
+    let mem = match caller.data().active_memory() {
+        Ok(m) => m,
         Err(e) => return Ok(Err(e)),
     };
     let deadline = match read_timespec_deadline(caller, mem, tmo_ptr) {
@@ -8386,7 +7621,7 @@ fn sys_pselect6(
             let byte_idx = fd_u / 8;
             let bit_mask = 1_u8 << (fd_u % 8);
             if let Some(&b) = orig_r.get(byte_idx) {
-                if (b & bit_mask) != 0 && poll_fd_revents(caller.data(), fd, 0x0001) != 0 {
+                if (b & bit_mask) != 0 && poll_fd_revents(&caller.data().kernel, fd, 0x0001) != 0 {
                     if let Some(dst) = out_r.get_mut(byte_idx) {
                         *dst |= bit_mask;
                     }
@@ -8394,7 +7629,7 @@ fn sys_pselect6(
                 }
             }
             if let Some(&b) = orig_w.get(byte_idx) {
-                if (b & bit_mask) != 0 && poll_fd_revents(caller.data(), fd, 0x0004) != 0 {
+                if (b & bit_mask) != 0 && poll_fd_revents(&caller.data().kernel, fd, 0x0004) != 0 {
                     if let Some(dst) = out_w.get_mut(byte_idx) {
                         *dst |= bit_mask;
                     }
@@ -8404,8 +7639,8 @@ fn sys_pselect6(
         }
 
         if ready > 0 || deadline.is_some_and(|dl| Instant::now() >= dl) {
-            let mem = match caller.data().active_proc() {
-                Ok(p) => p.memory,
+            let mem = match caller.data().active_memory() {
+                Ok(m) => m,
                 Err(e) => return Ok(Err(e)),
             };
             if readfds_ptr != 0 && !out_r.is_empty() {
@@ -8426,7 +7661,7 @@ fn sys_pselect6(
             return Ok(Ok(ready));
         }
 
-        caller.data_mut().set_active_wait(WaitReason::Poll { deadline });
+        caller.data_mut().kernel.set_active_wait(WaitReason::Poll { deadline });
         caller.suspend_fiber()?;
     }
 }
@@ -8434,10 +7669,11 @@ fn sys_pselect6(
 fn sys_fstat(caller: &mut Caller<'_, StoreState>, fd: i32, stat_ptr: u64) -> Result<i64, Errno> {
     let (mem, kind) = {
         let s = caller.data();
-        let p = s.active_proc()?;
+        let mem = s.active_memory()?;
+        let p = s.kernel.active_proc()?;
         let ofd_id = p.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
-        let ofd = s.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
-        (p.memory, ofd.kind.clone())
+        let ofd = s.kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
+        (mem, ofd.kind.clone())
     };
     let kstat = match kind {
         OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => {
@@ -8447,8 +7683,8 @@ fn sys_fstat(caller: &mut Caller<'_, StoreState>, fd: i32, stat_ptr: u64) -> Res
             KStat::synthetic(4, S_IFCHR | 0o666, 0, dev.rdev(), 1_700_000_000)
         }
         OpenFileKind::VfsFile { path, .. } => {
-            let view = caller.data().build_proc_view();
-            caller.data().vfs.stat(&path, &view)?
+            let view = caller.data().kernel.build_proc_view();
+            caller.data().kernel.vfs.stat(&path, &view)?
         }
         OpenFileKind::Socket(sid) => {
             KStat::synthetic(sid.saturating_add(10_000), S_IFSOCK | 0o777, 0, 0, 1_700_000_000)
@@ -8470,7 +7706,7 @@ fn sys_newfstatat(
     flags: i32,
 ) -> Result<i64, Errno> {
     if (flags & AT_EMPTY_PATH) != 0 {
-        let mem = caller.data().active_proc()?.memory;
+        let mem = caller.data().active_memory()?;
         if let Ok(s) = guest_read_cstr(caller, mem, path_ptr) {
             if s.is_empty() {
                 return sys_fstat(caller, dirfd, stat_ptr);
@@ -8489,8 +7725,8 @@ fn sys_newfstatat(
             }
         }
     }
-    let kstat = caller.data().vfs.stat(&norm, &view)?;
-    let mem = caller.data().active_proc()?.memory;
+    let kstat = caller.data().kernel.vfs.stat(&norm, &view)?;
+    let mem = caller.data().active_memory()?;
     guest_write(caller, mem, stat_ptr, &kstat.encode())?;
     Ok(0)
 }
@@ -8512,10 +7748,11 @@ fn sys_statx(
             if let Ok(target_fd) = fd_suffix.parse::<i32>() {
                 let (mem, kind) = {
                     let s = caller.data();
-                    let p = s.active_proc()?;
+                    let mem = s.active_memory()?;
+                    let p = s.kernel.active_proc()?;
                     let ofd_id = p.fds.get(&target_fd).ok_or(Errno::Ebadf)?.ofd_id;
-                    let ofd = s.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
-                    (p.memory, ofd.kind.clone())
+                    let ofd = s.kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
+                    (mem, ofd.kind.clone())
                 };
                 let kstat = match kind {
                     OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => {
@@ -8524,7 +7761,7 @@ fn sys_statx(
                     OpenFileKind::CharDev(dev) => {
                         KStat::synthetic(4, S_IFCHR | 0o666, 0, dev.rdev(), 1_700_000_000)
                     }
-                    OpenFileKind::VfsFile { path, .. } => caller.data().vfs.stat(&path, &view)?,
+                    OpenFileKind::VfsFile { path, .. } => caller.data().kernel.vfs.stat(&path, &view)?,
                     OpenFileKind::Socket(sid) => {
                         KStat::synthetic(sid.saturating_add(10_000), S_IFSOCK | 0o777, 0, 0, 1_700_000_000)
                     }
@@ -8538,16 +7775,16 @@ fn sys_statx(
             }
         }
     }
-    let kstat = caller.data().vfs.stat(&norm, &view)?;
-    let mem = caller.data().active_proc()?.memory;
+    let kstat = caller.data().kernel.vfs.stat(&norm, &view)?;
+    let mem = caller.data().active_memory()?;
     guest_write(caller, mem, statx_ptr, &kstat.encode_statx())?;
     Ok(0)
 }
 
 fn sys_statfs(caller: &mut Caller<'_, StoreState>, buf_ptr: u64) -> Result<i64, Errno> {
-    let mem = caller.data().active_proc()?.memory;
-    let total_blocks = caller.data().budget.limit() / 4096;
-    let used_blocks = caller.data().budget.used() / 4096;
+    let mem = caller.data().active_memory()?;
+    let total_blocks = caller.data().kernel.budget.limit() / 4096;
+    let used_blocks = caller.data().kernel.budget.used() / 4096;
     let free_blocks = total_blocks.saturating_sub(used_blocks);
     // 64-bit Linux `struct statfs` = 120 bytes.
     let mut buf = [0_u8; 120];
@@ -8570,11 +7807,11 @@ fn sys_statfs(caller: &mut Caller<'_, StoreState>, buf_ptr: u64) -> Result<i64, 
 }
 
 fn sys_sysinfo(caller: &mut Caller<'_, StoreState>, info_ptr: u64) -> Result<i64, Errno> {
-    let mem = caller.data().active_proc()?.memory;
-    let uptime = i64::try_from(caller.data().boot_instant.elapsed().as_secs()).unwrap_or(0);
-    let total = caller.data().budget.limit();
-    let free = total.saturating_sub(caller.data().budget.used());
-    let procs = u16::try_from(caller.data().processes.len()).unwrap_or(1);
+    let mem = caller.data().active_memory()?;
+    let uptime = i64::try_from(caller.data().kernel.boot_instant.elapsed().as_secs()).unwrap_or(0);
+    let total = caller.data().kernel.budget.limit();
+    let free = total.saturating_sub(caller.data().kernel.budget.used());
+    let procs = u16::try_from(caller.data().kernel.processes.len()).unwrap_or(1);
     // 64-bit `struct sysinfo` = 112 bytes.
     let mut buf = [0_u8; 112];
     if let Some(s) = buf.get_mut(0..8) {
@@ -8597,7 +7834,7 @@ fn sys_sysinfo(caller: &mut Caller<'_, StoreState>, info_ptr: u64) -> Result<i64
 }
 
 fn sys_uname(caller: &mut Caller<'_, StoreState>, buf_ptr: u64) -> Result<i64, Errno> {
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     let mut uts = [0_u8; 390];
     let fields: [&[u8]; 6] = [
         b"Linux",
@@ -8627,9 +7864,9 @@ fn sys_clock_gettime(caller: &mut Caller<'_, StoreState>, clk_id: i32, tp_ptr: u
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::from_secs(1_700_000_000))
     } else {
-        caller.data().boot_instant.elapsed()
+        caller.data().kernel.boot_instant.elapsed()
     };
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     let secs = i64::try_from(dur.as_secs()).unwrap_or(0);
     let nsecs = i64::from(dur.subsec_nanos());
     let mut ts = [0_u8; 16];
@@ -8647,7 +7884,7 @@ fn sys_clock_getres(caller: &mut Caller<'_, StoreState>, res_ptr: u64) -> Result
     if res_ptr == 0 {
         return Ok(0);
     }
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     let mut ts = [0_u8; 16];
     if let Some(s) = ts.get_mut(8..16) {
         s.copy_from_slice(&1_i64.to_le_bytes());
@@ -8663,7 +7900,7 @@ fn sys_gettimeofday(caller: &mut Caller<'_, StoreState>, tv_ptr: u64) -> Result<
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::from_secs(1_700_000_000));
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     let secs = i64::try_from(dur.as_secs()).unwrap_or(0);
     let usecs = i64::from(dur.subsec_micros());
     let mut tv = [0_u8; 16];
@@ -8678,8 +7915,8 @@ fn sys_gettimeofday(caller: &mut Caller<'_, StoreState>, tv_ptr: u64) -> Result<
 }
 
 fn sys_nanosleep(caller: &mut Caller<'_, StoreState>, req_ptr: u64) -> wasmtime::Result<Result<i64, Errno>> {
-    let mem = match caller.data().active_proc() {
-        Ok(p) => p.memory,
+    let mem = match caller.data().active_memory() {
+        Ok(m) => m,
         Err(e) => return Ok(Err(e)),
     };
     let Some(deadline) = (match read_timespec_deadline(caller, mem, req_ptr) {
@@ -8693,7 +7930,7 @@ fn sys_nanosleep(caller: &mut Caller<'_, StoreState>, req_ptr: u64) -> wasmtime:
         if check_and_deliver_signals(caller, true, true)? {
             return Ok(Err(Errno::Eintr));
         }
-        caller.data_mut().set_active_wait(WaitReason::Sleep(deadline));
+        caller.data_mut().kernel.set_active_wait(WaitReason::Sleep(deadline));
         caller.suspend_fiber()?;
     }
     Ok(Ok(0))
@@ -8720,13 +7957,13 @@ fn read_timespec_duration(caller: &Caller<'_, StoreState>, mem: Memory, ts_ptr: 
     ))
 }
 
-fn compute_abs_deadline(state: &StoreState, realtime: bool, target: Duration) -> Instant {
+fn compute_abs_deadline(kernel: &KernelState, realtime: bool, target: Duration) -> Instant {
     let cur = if realtime {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::from_secs(1_700_000_000))
     } else {
-        state.boot_instant.elapsed()
+        kernel.boot_instant.elapsed()
     };
     let delta = target.saturating_sub(cur);
     Instant::now().checked_add(delta).unwrap_or_else(Instant::now)
@@ -8741,20 +7978,20 @@ fn sys_clock_nanosleep(
     if (flags & TIMER_ABSTIME) == 0 {
         return sys_nanosleep(caller, req_ptr);
     }
-    let mem = match caller.data().active_proc() {
-        Ok(p) => p.memory,
+    let mem = match caller.data().active_memory() {
+        Ok(m) => m,
         Err(e) => return Ok(Err(e)),
     };
     let target = match read_timespec_duration(caller, mem, req_ptr) {
         Ok(d) => d,
         Err(e) => return Ok(Err(e)),
     };
-    let deadline = compute_abs_deadline(caller.data(), clk_id == 0, target);
+    let deadline = compute_abs_deadline(&caller.data().kernel, clk_id == 0, target);
     while Instant::now() < deadline {
         if check_and_deliver_signals(caller, true, true)? {
             return Ok(Err(Errno::Eintr));
         }
-        caller.data_mut().set_active_wait(WaitReason::Sleep(deadline));
+        caller.data_mut().kernel.set_active_wait(WaitReason::Sleep(deadline));
         caller.suspend_fiber()?;
     }
     Ok(Ok(0))
@@ -8779,9 +8016,12 @@ fn sys_futex(
     if (uaddr & 3) != 0 {
         return Ok(Err(Errno::Einval));
     }
-    let (mem, mem_id) = match caller.data().active_proc() {
-        Ok(p) => (p.memory, p.mem_id),
-        Err(e) => return Ok(Err(e)),
+    let (mem, mem_id) = match (
+        caller.data().active_memory(),
+        caller.data().kernel.active_proc(),
+    ) {
+        (Ok(m), Ok(p)) => (m, p.mem_id),
+        (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
     };
     let op = u32::from_ne_bytes(op_i32.to_ne_bytes());
     let val = u32::from_ne_bytes(val_i32.to_ne_bytes());
@@ -8813,7 +8053,7 @@ fn sys_futex(
                 if cmd == FUTEX_WAIT {
                     Some(Instant::now().checked_add(dur).unwrap_or_else(Instant::now))
                 } else {
-                    Some(compute_abs_deadline(caller.data(), realtime, dur))
+                    Some(compute_abs_deadline(&caller.data().kernel, realtime, dur))
                 }
             };
             if let Some(dl) = deadline {
@@ -8822,8 +8062,8 @@ fn sys_futex(
                 }
             }
 
-            let my_tid = caller.data().current_tid;
-            caller.data_mut().futex_waiters.push_back(FutexWaiter {
+            let my_tid = caller.data().kernel.current_tid;
+            caller.data_mut().kernel.futex_waiters.push_back(FutexWaiter {
                 tid: my_tid,
                 key,
                 bitset,
@@ -8832,6 +8072,7 @@ fn sys_futex(
             loop {
                 let cur_key = caller
                     .data()
+                    .kernel
                     .futex_waiters
                     .iter()
                     .find(|w| w.tid == my_tid)
@@ -8841,19 +8082,19 @@ fn sys_futex(
                     return Ok(Ok(0));
                 };
                 if check_and_deliver_signals(caller, true, true)? {
-                    caller.data_mut().futex_waiters.retain(|w| w.tid != my_tid);
+                    caller.data_mut().kernel.futex_waiters.retain(|w| w.tid != my_tid);
                     return Ok(Err(Errno::Eintr));
                 }
                 if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                    caller.data_mut().futex_waiters.retain(|w| w.tid != my_tid);
+                    caller.data_mut().kernel.futex_waiters.retain(|w| w.tid != my_tid);
                     return Ok(Err(Errno::Etimedout));
                 }
-                caller.data_mut().set_active_wait(WaitReason::Futex {
+                caller.data_mut().kernel.set_active_wait(WaitReason::Futex {
                     key: wait_key,
                     deadline,
                 });
                 if let Err(err) = caller.suspend_fiber() {
-                    caller.data_mut().futex_waiters.retain(|w| w.tid != my_tid);
+                    caller.data_mut().kernel.futex_waiters.retain(|w| w.tid != my_tid);
                     return Err(err);
                 }
             }
@@ -8863,7 +8104,7 @@ fn sys_futex(
             if bitset == 0 {
                 return Ok(Err(Errno::Einval));
             }
-            let woken = caller.data_mut().futex_wake(key, bitset, val);
+            let woken = caller.data_mut().kernel.futex_wake(key, bitset, val);
             Ok(Ok(i64::from(woken)))
         }
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
@@ -8881,8 +8122,8 @@ fn sys_futex(
             }
             let max_requeue = u32::try_from(timeout_or_val2 & 0xffff_ffff).unwrap_or(0);
             let target_key: FutexKey = (mem_id, uaddr2);
-            let woken = caller.data_mut().futex_wake(key, u32::MAX, val);
-            let moved = caller.data_mut().futex_requeue(key, target_key, max_requeue);
+            let woken = caller.data_mut().kernel.futex_wake(key, u32::MAX, val);
+            let moved = caller.data_mut().kernel.futex_requeue(key, target_key, max_requeue);
             let ret = if cmd == FUTEX_CMP_REQUEUE {
                 woken.saturating_add(moved)
             } else {
@@ -8927,9 +8168,9 @@ fn sys_futex(
             };
             let val2 = u32::try_from(timeout_or_val2 & 0xffff_ffff).unwrap_or(0);
             let target_key: FutexKey = (mem_id, uaddr2);
-            let mut woken = caller.data_mut().futex_wake(key, u32::MAX, val);
+            let mut woken = caller.data_mut().kernel.futex_wake(key, u32::MAX, val);
             if hit {
-                woken = woken.saturating_add(caller.data_mut().futex_wake(target_key, u32::MAX, val2));
+                woken = woken.saturating_add(caller.data_mut().kernel.futex_wake(target_key, u32::MAX, val2));
             }
             Ok(Ok(i64::from(woken)))
         }
@@ -8941,7 +8182,7 @@ fn sys_set_robust_list(caller: &mut Caller<'_, StoreState>, head: u64, len: u64)
     if len != 24 {
         return Err(Errno::Einval);
     }
-    caller.data_mut().active_thread_mut()?.robust_list_head = head;
+    caller.data_mut().kernel.active_thread_mut()?.robust_list_head = head;
     Ok(0)
 }
 
@@ -8955,17 +8196,18 @@ fn sys_get_robust_list(
         return Err(Errno::Einval);
     }
     let target_tid = if pid == 0 {
-        caller.data().current_tid
+        caller.data().kernel.current_tid
     } else {
         pid
     };
     let head = caller
         .data()
+        .kernel
         .threads
         .get(&target_tid)
         .map(|t| t.robust_list_head)
         .ok_or(Errno::Esrch)?;
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     if head_ptr != 0 {
         guest_write(caller, mem, head_ptr, &head.to_le_bytes())?;
     }
@@ -8986,6 +8228,7 @@ fn sys_tkill(
     }
     let thread_pid = caller
         .data()
+        .kernel
         .threads
         .get(&tid)
         .map(|t| t.pid)
@@ -8997,11 +8240,11 @@ fn sys_tkill(
     }
     let sig_u8 = u8::try_from(sig).unwrap_or(0);
     if sig_u8 != 0 {
-        let s = caller.data_mut();
-        let sender = s.current_pid;
-        s.send_signal_to_tid(tid, sig_u8);
-        s.sig2
-            .note_sent(signals_v2::Target::Thread(tid), sig_u8, true, sender);
+        let k = &mut caller.data_mut().kernel;
+        let sender = k.current_pid;
+        k.send_signal_to_tid(tid, sig_u8);
+        k.sig2
+            .note_sent(SignalTarget::Thread(tid), sig_u8, true, sender);
     }
     Ok(0)
 }
@@ -9011,12 +8254,12 @@ fn sys_sched_getparam(caller: &mut Caller<'_, StoreState>, pid: i32, param_ptr: 
         return Err(Errno::Einval);
     }
     if pid > 0
-        && !caller.data().processes.contains_key(&pid)
-        && !caller.data().threads.contains_key(&pid)
+        && !caller.data().kernel.processes.contains_key(&pid)
+        && !caller.data().kernel.threads.contains_key(&pid)
     {
         return Err(Errno::Esrch);
     }
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     guest_write(caller, mem, param_ptr, &0_i32.to_le_bytes())?;
     Ok(0)
 }
@@ -9031,12 +8274,12 @@ fn sys_sched_getaffinity(
         return Err(Errno::Einval);
     }
     if pid > 0
-        && !caller.data().processes.contains_key(&pid)
-        && !caller.data().threads.contains_key(&pid)
+        && !caller.data().kernel.processes.contains_key(&pid)
+        && !caller.data().kernel.threads.contains_key(&pid)
     {
         return Err(Errno::Esrch);
     }
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     // Report 1 online logical vCPU (bit 0 = 1) matching our `1 OS = 1 vCPU = 1 Store` architecture.
     guest_write(caller, mem, mask_ptr, &1_u64.to_le_bytes())?;
     Ok(8)
@@ -9044,7 +8287,7 @@ fn sys_sched_getaffinity(
 
 fn sys_sched_rr_get_interval(caller: &mut Caller<'_, StoreState>, tp_ptr: u64) -> Result<i64, Errno> {
     if tp_ptr != 0 {
-        let mem = caller.data().active_proc()?.memory;
+        let mem = caller.data().active_memory()?;
         let mut ts = [0_u8; 16];
         if let Some(s) = ts.get_mut(8..16) {
             s.copy_from_slice(&2_000_000_i64.to_le_bytes());
@@ -9055,7 +8298,7 @@ fn sys_sched_rr_get_interval(caller: &mut Caller<'_, StoreState>, tp_ptr: u64) -
 }
 
 fn sys_getcpu(caller: &mut Caller<'_, StoreState>, cpu_ptr: u64, node_ptr: u64) -> Result<i64, Errno> {
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     if cpu_ptr != 0 {
         guest_write(caller, mem, cpu_ptr, &0_u32.to_le_bytes())?;
     }
@@ -9070,26 +8313,29 @@ fn sys_kill(caller: &mut Caller<'_, StoreState>, pid: i32, sig: i32) -> Result<i
         return Err(Errno::Einval);
     }
     let sig_u8 = u8::try_from(sig).unwrap_or(0);
-    let cur_pid = caller.data().current_pid;
-    let cur_pgid = caller.data().active_proc()?.pgid;
+    let cur_pid = caller.data().kernel.current_pid;
+    let cur_pgid = caller.data().kernel.active_proc()?.pgid;
 
     if pid > 0 {
-        if !caller.data().processes.contains_key(&pid) && !caller.data().zombies.contains_key(&pid) {
+        if !caller.data().kernel.processes.contains_key(&pid)
+            && !caller.data().kernel.zombies.contains_key(&pid)
+        {
             return Err(Errno::Esrch);
         }
         if sig_u8 != 0 {
-            let s = caller.data_mut();
-            s.send_signal_to_pid(pid, sig_u8);
-            s.sig2
-                .note_sent(signals_v2::Target::Process(pid), sig_u8, false, cur_pid);
+            let k = &mut caller.data_mut().kernel;
+            k.send_signal_to_pid(pid, sig_u8);
+            k.sig2
+                .note_sent(SignalTarget::Process(pid), sig_u8, false, cur_pid);
         }
     } else if pid == 0 {
         if sig_u8 != 0 {
-            caller.data_mut().send_signal_to_pgid(cur_pgid, sig_u8);
+            caller.data_mut().kernel.send_signal_to_pgid(cur_pgid, sig_u8);
         }
     } else if pid == -1 {
         let targets: Vec<i32> = caller
             .data()
+            .kernel
             .processes
             .keys()
             .copied()
@@ -9097,17 +8343,17 @@ fn sys_kill(caller: &mut Caller<'_, StoreState>, pid: i32, sig: i32) -> Result<i
             .collect();
         for t in targets {
             if sig_u8 != 0 {
-                caller.data_mut().send_signal_to_pid(t, sig_u8);
+                caller.data_mut().kernel.send_signal_to_pid(t, sig_u8);
             }
         }
     } else {
         let pgid = pid.saturating_neg();
-        let any = caller.data().processes.values().any(|p| p.pgid == pgid);
+        let any = caller.data().kernel.processes.values().any(|p| p.pgid == pgid);
         if !any {
             return Err(Errno::Esrch);
         }
         if sig_u8 != 0 {
-            caller.data_mut().send_signal_to_pgid(pgid, sig_u8);
+            caller.data_mut().kernel.send_signal_to_pgid(pgid, sig_u8);
         }
     }
     Ok(0)
@@ -9124,10 +8370,11 @@ fn sys_rt_sigaction(
         return Err(Errno::Einval);
     }
     let sig_u8 = u8::try_from(sig).map_err(|_| Errno::Einval)?;
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     if oact_ptr != 0 {
         let old = caller
             .data()
+            .kernel
             .active_proc()?
             .sig_actions
             .get(sig_u8)
@@ -9139,6 +8386,7 @@ fn sys_rt_sigaction(
         let decoded = KSigAction::decode(&raw)?;
         caller
             .data_mut()
+            .kernel
             .active_proc_mut()?
             .sig_actions
             .set(sig_u8, decoded)?;
@@ -9156,9 +8404,9 @@ fn sys_rt_sigprocmask(
     if sigsetsize != 8 {
         return Err(Errno::Einval);
     }
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     if oset_ptr != 0 {
-        let cur = caller.data().active_thread()?.sig_blocked;
+        let cur = caller.data().kernel.active_thread()?.sig_blocked;
         guest_write(caller, mem, oset_ptr, &cur.to_le_bytes())?;
     }
     if set_ptr != 0 {
@@ -9168,7 +8416,7 @@ fn sys_rt_sigprocmask(
                 .and_then(|s| s.try_into().ok())
                 .ok_or(Errno::Efault)?,
         );
-        let t = caller.data_mut().active_thread_mut()?;
+        let t = caller.data_mut().kernel.active_thread_mut()?;
         apply_sigprocmask(&mut t.sig_blocked, how, set_val)?;
     }
     Ok(0)
@@ -9179,9 +8427,11 @@ fn sys_rt_sigpending(caller: &mut Caller<'_, StoreState>, set_ptr: u64, sigsetsi
         return Err(Errno::Einval);
     }
     let (mem, pending) = {
-        let p = caller.data().active_proc()?;
-        let t = caller.data().active_thread()?;
-        (p.memory, (p.sig_pending | t.sig_pending) & t.sig_blocked)
+        let s = caller.data();
+        let mem = s.active_memory()?;
+        let p = s.kernel.active_proc()?;
+        let t = s.kernel.active_thread()?;
+        (mem, (p.sig_pending | t.sig_pending) & t.sig_blocked)
     };
     guest_write(caller, mem, set_ptr, &pending.to_le_bytes())?;
     Ok(0)
@@ -9195,8 +8445,8 @@ fn sys_rt_sigsuspend(
     if sigsetsize != 8 {
         return Ok(Err(Errno::Einval));
     }
-    let mem = match caller.data().active_proc() {
-        Ok(p) => p.memory,
+    let mem = match caller.data().active_memory() {
+        Ok(m) => m,
         Err(e) => return Ok(Err(e)),
     };
     let raw = match guest_read(caller, mem, mask_ptr, 8) {
@@ -9211,7 +8461,7 @@ fn sys_rt_sigsuspend(
         return Ok(Err(Errno::Efault));
     };
     let sanitized = new_mask & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
-    let saved_blocked = match caller.data_mut().active_thread_mut() {
+    let saved_blocked = match caller.data_mut().kernel.active_thread_mut() {
         Ok(t) => {
             let old = t.sig_blocked;
             t.sig_blocked = sanitized;
@@ -9224,12 +8474,12 @@ fn sys_rt_sigsuspend(
         if check_and_deliver_signals(caller, true, true)? {
             // ABI v2: the handler has not run yet. It runs under the temporary mask, and
             // `rt_sigreturn` restores the original one from the frame.
-            signals_v2::stash_suspend_mask(caller, saved_blocked);
+            caller.data_mut().kernel.stash_suspend_mask(saved_blocked);
             return Ok(Err(Errno::Eintr));
         }
-        caller.data_mut().set_active_wait(WaitReason::WaitChild);
+        caller.data_mut().kernel.set_active_wait(WaitReason::WaitChild);
         if let Err(err) = caller.suspend_fiber() {
-            if let Ok(t) = caller.data_mut().active_thread_mut() {
+            if let Ok(t) = caller.data_mut().kernel.active_thread_mut() {
                 t.sig_blocked = saved_blocked;
             }
             return Err(err);
@@ -9243,7 +8493,7 @@ fn sys_getresugid(
     e_ptr: u64,
     s_ptr: u64,
 ) -> Result<i64, Errno> {
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     for ptr in [r_ptr, e_ptr, s_ptr] {
         if ptr != 0 {
             guest_write(caller, mem, ptr, &0_u32.to_le_bytes())?;
@@ -9253,10 +8503,10 @@ fn sys_getresugid(
 }
 
 fn sys_times(caller: &mut Caller<'_, StoreState>, tms_ptr: u64) -> Result<i64, Errno> {
-    let elapsed_ms = caller.data().boot_instant.elapsed().as_millis();
+    let elapsed_ms = caller.data().kernel.boot_instant.elapsed().as_millis();
     let ticks = i64::try_from(elapsed_ms / 10).unwrap_or(0);
     if tms_ptr != 0 {
-        let mem = caller.data().active_proc()?.memory;
+        let mem = caller.data().active_memory()?;
         let mut buf = [0_u8; 32];
         if let Some(s) = buf.get_mut(0..8) {
             s.copy_from_slice(&ticks.to_le_bytes());
@@ -9270,8 +8520,8 @@ fn sys_prlimit64(caller: &mut Caller<'_, StoreState>, resource: i32, old_ptr: u6
     if old_ptr == 0 {
         return Ok(0);
     }
-    let mem = caller.data().active_proc()?.memory;
-    let mem_lim = caller.data().budget.limit();
+    let mem = caller.data().active_memory()?;
+    let mem_lim = caller.data().kernel.budget.limit();
     // Standard Linux `RLIMIT_*`: 3 = STACK, 7 = NOFILE, others = RLIM_INFINITY (`u64::MAX`).
     let (cur, max) = match resource {
         3 => (8 << 20, 16 << 20),
@@ -9294,8 +8544,8 @@ fn sys_getrusage(caller: &mut Caller<'_, StoreState>, usage_ptr: u64) -> Result<
     if usage_ptr == 0 {
         return Ok(0);
     }
-    let elapsed = caller.data().boot_instant.elapsed();
-    let mem = caller.data().active_proc()?.memory;
+    let elapsed = caller.data().kernel.boot_instant.elapsed();
+    let mem = caller.data().active_memory()?;
     let mut buf = [0_u8; 144];
     let secs = i64::try_from(elapsed.as_secs()).unwrap_or(0);
     let usecs = i64::from(elapsed.subsec_micros());
@@ -9311,7 +8561,7 @@ fn sys_getrusage(caller: &mut Caller<'_, StoreState>, usage_ptr: u64) -> Result<
 
 fn sys_setitimer(caller: &mut Caller<'_, StoreState>, ovalue_ptr: u64) -> Result<i64, Errno> {
     if ovalue_ptr != 0 {
-        let mem = caller.data().active_proc()?.memory;
+        let mem = caller.data().active_memory()?;
         guest_write(caller, mem, ovalue_ptr, &[0_u8; 32])?;
     }
     Ok(0)
@@ -9321,10 +8571,10 @@ fn sys_setitimer(caller: &mut Caller<'_, StoreState>, ovalue_ptr: u64) -> Result
 // Socket, Epoll (`WaitQueue` + `ready_list`), and EventFd Syscall Handlers
 // ============================================================================
 
-fn lookup_socket_fd(state: &StoreState, fd: i32) -> Result<(u64, bool), Errno> {
-    let p = state.active_proc()?;
+fn lookup_socket_fd(kernel: &KernelState, fd: i32) -> Result<(u64, bool), Errno> {
+    let p = kernel.active_proc()?;
     let entry = p.fds.get(&fd).ok_or(Errno::Ebadf)?;
-    let ofd = state.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
+    let ofd = kernel.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
     match ofd.kind {
         OpenFileKind::Socket(sock_id) => Ok((sock_id, (ofd.status_flags & O_NONBLOCK) != 0)),
         _ => Err(Errno::Enotsock),
@@ -9364,10 +8614,10 @@ fn sys_eventfd2(caller: &mut Caller<'_, StoreState>, initval: i32, flags: i32) -
     } else {
         O_RDWR
     };
-    let state = caller.data_mut();
-    let efd_id = state.net.create_eventfd(init_u32, (flags & EFD_SEMAPHORE) != 0);
-    let ofd_id = state.alloc_ofd(OpenFileKind::EventFd(efd_id), status);
-    let p = state.active_proc_mut()?;
+    let kernel = &mut caller.data_mut().kernel;
+    let efd_id = kernel.net.create_eventfd(init_u32, (flags & EFD_SEMAPHORE) != 0);
+    let ofd_id = kernel.alloc_ofd(OpenFileKind::EventFd(efd_id), status);
+    let p = kernel.active_proc_mut()?;
     let fd = alloc_lowest_fd(&p.fds, 0)?;
     p.fds.insert(fd, FdEntry { ofd_id, cloexec });
     Ok(i64::from(fd))
@@ -9378,10 +8628,10 @@ fn sys_epoll_create1(caller: &mut Caller<'_, StoreState>, flags: i32) -> Result<
         return Err(Errno::Einval);
     }
     let cloexec = (flags & O_CLOEXEC) != 0;
-    let state = caller.data_mut();
-    let ep_id = state.net.create_epoll();
-    let ofd_id = state.alloc_ofd(OpenFileKind::Epoll(ep_id), O_RDWR);
-    let p = state.active_proc_mut()?;
+    let kernel = &mut caller.data_mut().kernel;
+    let ep_id = kernel.net.create_epoll();
+    let ofd_id = kernel.alloc_ofd(OpenFileKind::Epoll(ep_id), O_RDWR);
+    let p = kernel.active_proc_mut()?;
     let fd = alloc_lowest_fd(&p.fds, 0)?;
     p.fds.insert(fd, FdEntry { ofd_id, cloexec });
     Ok(i64::from(fd))
@@ -9399,23 +8649,24 @@ fn sys_epoll_ctl(
     }
     let (mem, ep_id, target_ofd_id, target_wq, target_kind) = {
         let s = caller.data();
-        let p = s.active_proc()?;
+        let mem = s.active_memory()?;
+        let p = s.kernel.active_proc()?;
         let ep_entry = p.fds.get(&epfd).ok_or(Errno::Ebadf)?;
-        let ep_ofd = s.open_files.get(&ep_entry.ofd_id).ok_or(Errno::Ebadf)?;
+        let ep_ofd = s.kernel.open_files.get(&ep_entry.ofd_id).ok_or(Errno::Ebadf)?;
         let OpenFileKind::Epoll(ep_id) = ep_ofd.kind else {
             return Err(Errno::Einval);
         };
         let t_entry = p.fds.get(&fd).ok_or(Errno::Ebadf)?;
-        let t_ofd = s.open_files.get(&t_entry.ofd_id).ok_or(Errno::Ebadf)?;
+        let t_ofd = s.kernel.open_files.get(&t_entry.ofd_id).ok_or(Errno::Ebadf)?;
         if matches!(t_ofd.kind, OpenFileKind::VfsFile { .. }) {
             return Err(Errno::Eperm);
         }
-        (p.memory, ep_id, t_entry.ofd_id, t_ofd.wq.clone(), t_ofd.kind.clone())
+        (mem, ep_id, t_entry.ofd_id, t_ofd.wq.clone(), t_ofd.kind.clone())
     };
 
     let key = (fd, target_ofd_id);
     if op == EPOLL_CTL_DEL {
-        let ep = caller.data_mut().net.epolls.get_mut(&ep_id).ok_or(Errno::Ebadf)?;
+        let ep = caller.data_mut().kernel.net.epolls.get_mut(&ep_id).ok_or(Errno::Ebadf)?;
         let removed = ep.regs.remove(&key).ok_or(Errno::Enoent)?;
         removed.wait_queue.unsubscribe(ep_id, key);
         return Ok(0);
@@ -9436,10 +8687,10 @@ fn sys_epoll_ctl(
         .map_or(0, u64::from_le_bytes);
 
     if let OpenFileKind::Socket(sid) = target_kind {
-        caller.data().net.arm_socket_notifiers(sid);
+        caller.data().kernel.net.arm_socket_notifiers(sid);
     }
 
-    let ep = caller.data_mut().net.epolls.get_mut(&ep_id).ok_or(Errno::Ebadf)?;
+    let ep = caller.data_mut().kernel.net.epolls.get_mut(&ep_id).ok_or(Errno::Ebadf)?;
     if op == EPOLL_CTL_ADD && ep.regs.contains_key(&key) {
         return Err(Errno::Eexist);
     }
@@ -9476,19 +8727,22 @@ fn sys_epoll_pwait(
     let max_usize = usize::try_from(maxevents).unwrap_or(0);
     let (mem, ep_id) = {
         let s = caller.data();
-        let Ok(p) = s.active_proc() else {
+        let Ok(mem) = s.active_memory() else {
+            return Ok(Err(Errno::Esrch));
+        };
+        let Ok(p) = s.kernel.active_proc() else {
             return Ok(Err(Errno::Esrch));
         };
         let Some(ep_entry) = p.fds.get(&epfd) else {
             return Ok(Err(Errno::Ebadf));
         };
-        let Some(ep_ofd) = s.open_files.get(&ep_entry.ofd_id) else {
+        let Some(ep_ofd) = s.kernel.open_files.get(&ep_entry.ofd_id) else {
             return Ok(Err(Errno::Ebadf));
         };
         let OpenFileKind::Epoll(ep_id) = ep_ofd.kind else {
             return Ok(Err(Errno::Einval));
         };
-        (p.memory, ep_id)
+        (mem, ep_id)
     };
 
     let deadline = if let Some(ms) = timeout_ms_opt {
@@ -9513,7 +8767,7 @@ fn sys_epoll_pwait(
         }
 
         // Drain up to `queue.len()` candidate keys from the O(1) `ready_state` queue!
-        let ready_state_arc = match caller.data().net.epolls.get(&ep_id) {
+        let ready_state_arc = match caller.data().kernel.net.epolls.get(&ep_id) {
             Some(ep) => Arc::clone(&ep.ready_state),
             None => return Ok(Err(Errno::Ebadf)),
         };
@@ -9544,8 +8798,8 @@ fn sys_epoll_pwait(
                 }
                 break;
             }
-            let live_ev = poll_ofd_events(caller.data(), key.1);
-            if let Some(ep) = caller.data_mut().net.epolls.get_mut(&ep_id) {
+            let live_ev = poll_ofd_events(&caller.data().kernel, key.1);
+            if let Some(ep) = caller.data_mut().kernel.net.epolls.get_mut(&ep_id) {
                 if let Some(reg) = ep.regs.get_mut(&key) {
                     if reg.disabled {
                         continue;
@@ -9579,8 +8833,8 @@ fn sys_epoll_pwait(
 
         if emitted > 0 || deadline.is_some_and(|dl| Instant::now() >= dl) {
             if !out_bytes.is_empty() {
-                let mem = match caller.data().active_proc() {
-                    Ok(p) => p.memory,
+                let mem = match caller.data().active_memory() {
+                    Ok(m) => m,
                     Err(e) => return Ok(Err(e)),
                 };
                 if let Err(e) = guest_write(caller, mem, events_ptr, &out_bytes) {
@@ -9590,7 +8844,7 @@ fn sys_epoll_pwait(
             return Ok(Ok(i64::try_from(emitted).unwrap_or(0)));
         }
 
-        caller.data_mut().set_active_wait(WaitReason::Poll { deadline });
+        caller.data_mut().kernel.set_active_wait(WaitReason::Poll { deadline });
         caller.suspend_fiber()?;
     }
 }
@@ -9601,11 +8855,11 @@ fn sys_socket(
     sock_type: i32,
     protocol: i32,
 ) -> Result<i64, Errno> {
-    let state = caller.data_mut();
-    let (sock_id, nonblock, cloexec) = state.net.create_socket(domain, sock_type, protocol)?;
+    let kernel = &mut caller.data_mut().kernel;
+    let (sock_id, nonblock, cloexec) = kernel.net.create_socket(domain, sock_type, protocol)?;
     let status = if nonblock { O_RDWR | O_NONBLOCK } else { O_RDWR };
-    let ofd_id = state.alloc_ofd(OpenFileKind::Socket(sock_id), status);
-    let p = state.active_proc_mut()?;
+    let ofd_id = kernel.alloc_ofd(OpenFileKind::Socket(sock_id), status);
+    let p = kernel.active_proc_mut()?;
     let fd = alloc_lowest_fd(&p.fds, 0)?;
     p.fds.insert(fd, FdEntry { ofd_id, cloexec });
     Ok(i64::from(fd))
@@ -9618,19 +8872,20 @@ fn sys_socketpair(
     protocol: i32,
     sv_ptr: u64,
 ) -> Result<i64, Errno> {
-    let (mem, fd_a, fd_b) = {
-        let state = caller.data_mut();
+    let mem = caller.data().active_memory()?;
+    let (fd_a, fd_b) = {
+        let kernel = &mut caller.data_mut().kernel;
         let (id_a, id_b, nonblock, cloexec) =
-            state.net.create_socketpair(domain, sock_type, protocol)?;
+            kernel.net.create_socketpair(domain, sock_type, protocol)?;
         let status = if nonblock { O_RDWR | O_NONBLOCK } else { O_RDWR };
-        let ofd_a = state.alloc_ofd(OpenFileKind::Socket(id_a), status);
-        let ofd_b = state.alloc_ofd(OpenFileKind::Socket(id_b), status);
-        let p = state.active_proc_mut()?;
+        let ofd_a = kernel.alloc_ofd(OpenFileKind::Socket(id_a), status);
+        let ofd_b = kernel.alloc_ofd(OpenFileKind::Socket(id_b), status);
+        let p = kernel.active_proc_mut()?;
         let fd_a = alloc_lowest_fd(&p.fds, 0)?;
         p.fds.insert(fd_a, FdEntry { ofd_id: ofd_a, cloexec });
         let fd_b = alloc_lowest_fd(&p.fds, 0)?;
         p.fds.insert(fd_b, FdEntry { ofd_id: ofd_b, cloexec });
-        (p.memory, fd_a, fd_b)
+        (fd_a, fd_b)
     };
     let mut pair = [0_u8; 8];
     if let Some(s) = pair.get_mut(0..4) {
@@ -9649,22 +8904,23 @@ fn sys_bind(caller: &mut Caller<'_, StoreState>, fd: i32, addr_ptr: u64, addrlen
     }
     let (mem, cwd, umask, sock_id) = {
         let s = caller.data();
-        let (sock_id, _) = lookup_socket_fd(s, fd)?;
-        let p = s.active_proc()?;
-        (p.memory, p.cwd.clone(), p.umask, sock_id)
+        let mem = s.active_memory()?;
+        let (sock_id, _) = lookup_socket_fd(&s.kernel, fd)?;
+        let p = s.kernel.active_proc()?;
+        (mem, p.cwd.clone(), p.umask, sock_id)
     };
     let raw = guest_read(caller, mem, addr_ptr, u64::try_from(addrlen).unwrap_or(0))?;
     let parsed = GuestSockAddr::decode(&raw, &cwd)?;
     if let GuestSockAddr::UnixPath(ref p) = parsed {
-        caller.data_mut().vfs.create_unix_socket(p, 0o777 & !umask)?;
+        caller.data_mut().kernel.vfs.create_unix_socket(p, 0o777 & !umask)?;
     }
-    let _ = caller.data_mut().net.bind_socket(sock_id, parsed)?;
+    let _ = caller.data_mut().kernel.net.bind_socket(sock_id, parsed)?;
     Ok(0)
 }
 
 fn sys_listen(caller: &mut Caller<'_, StoreState>, fd: i32, _backlog: i32) -> Result<i64, Errno> {
-    let (sock_id, _) = lookup_socket_fd(caller.data(), fd)?;
-    caller.data_mut().net.listen_socket(sock_id)?;
+    let (sock_id, _) = lookup_socket_fd(&caller.data().kernel, fd)?;
+    caller.data_mut().kernel.net.listen_socket(sock_id)?;
     Ok(0)
 }
 
@@ -9680,22 +8936,26 @@ fn sys_accept4(
             return Ok(Err(Errno::Eintr));
         }
         let (sock_id, listener_nonblock, sock_family) = {
-            let s = caller.data();
-            let (sid, nb) = match lookup_socket_fd(s, fd) {
+            let k = &caller.data().kernel;
+            let (sid, nb) = match lookup_socket_fd(k, fd) {
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
-            let fam = s.net.sockets.get(&sid).map_or(2, |e| e.domain);
+            let fam = k.net.sockets.get(&sid).map_or(2, |e| e.domain);
             (sid, nb, fam)
         };
 
-        match caller.data_mut().net.try_accept(sock_id, flags) {
+        match caller.data_mut().kernel.net.try_accept(sock_id, flags) {
             Ok(Some((new_sock_id, peer_addr, child_nb, child_cloexec))) => {
-                let (mem, new_fd) = {
-                    let state = caller.data_mut();
+                let mem = match caller.data().active_memory() {
+                    Ok(m) => m,
+                    Err(e) => return Ok(Err(e)),
+                };
+                let new_fd = {
+                    let kernel = &mut caller.data_mut().kernel;
                     let status = if child_nb { O_RDWR | O_NONBLOCK } else { O_RDWR };
-                    let ofd_id = state.alloc_ofd(OpenFileKind::Socket(new_sock_id), status);
-                    let p = match state.active_proc_mut() {
+                    let ofd_id = kernel.alloc_ofd(OpenFileKind::Socket(new_sock_id), status);
+                    let p = match kernel.active_proc_mut() {
                         Ok(p) => p,
                         Err(e) => return Ok(Err(e)),
                     };
@@ -9710,7 +8970,7 @@ fn sys_accept4(
                             cloexec: child_cloexec,
                         },
                     );
-                    (p.memory, new_fd)
+                    new_fd
                 };
                 if addr_ptr != 0 && addrlen_ptr != 0 {
                     let encoded = peer_addr.encode_for_family(sock_family);
@@ -9724,7 +8984,7 @@ fn sys_accept4(
                 if listener_nonblock {
                     return Ok(Err(Errno::Eagain));
                 }
-                caller.data_mut().set_active_wait(WaitReason::NetIo);
+                caller.data_mut().kernel.set_active_wait(WaitReason::NetIo);
                 caller.suspend_fiber()?;
             }
             Err(e) => return Ok(Err(e)),
@@ -9743,15 +9003,19 @@ fn sys_connect(
     }
     let (mem, cwd, sock_id, nonblock) = {
         let s = caller.data();
-        let (sid, nb) = match lookup_socket_fd(s, fd) {
+        let mem = match s.active_memory() {
+            Ok(m) => m,
+            Err(e) => return Ok(Err(e)),
+        };
+        let (sid, nb) = match lookup_socket_fd(&s.kernel, fd) {
             Ok(v) => v,
             Err(e) => return Ok(Err(e)),
         };
-        let p = match s.active_proc() {
+        let p = match s.kernel.active_proc() {
             Ok(p) => p,
             Err(e) => return Ok(Err(e)),
         };
-        (p.memory, p.cwd.clone(), sid, nb)
+        (mem, p.cwd.clone(), sid, nb)
     };
     let raw = match guest_read(caller, mem, addr_ptr, u64::try_from(addrlen).unwrap_or(0)) {
         Ok(r) => r,
@@ -9763,7 +9027,7 @@ fn sys_connect(
     };
 
     loop {
-        match caller.data_mut().net.start_or_poll_connect(sock_id, &target) {
+        match caller.data_mut().kernel.net.start_or_poll_connect(sock_id, &target) {
             Ok(true) => return Ok(Ok(0)),
             Ok(false) => {
                 if nonblock {
@@ -9772,7 +9036,7 @@ fn sys_connect(
                 if check_and_deliver_signals(caller, true, false)? {
                     return Ok(Err(Errno::Eintr));
                 }
-                caller.data_mut().set_active_wait(WaitReason::NetIo);
+                caller.data_mut().kernel.set_active_wait(WaitReason::NetIo);
                 caller.suspend_fiber()?;
             }
             Err(e) => return Ok(Err(e)),
@@ -9787,13 +9051,13 @@ fn sys_getsockname(
     addrlen_ptr: u64,
     peer: bool,
 ) -> Result<i64, Errno> {
-    let (sock_id, _) = lookup_socket_fd(caller.data(), fd)?;
+    let (sock_id, _) = lookup_socket_fd(&caller.data().kernel, fd)?;
     let (fam, addr) = if peer {
-        caller.data().net.getpeername(sock_id)?
+        caller.data().kernel.net.getpeername(sock_id)?
     } else {
-        caller.data().net.getsockname(sock_id)?
+        caller.data().kernel.net.getsockname(sock_id)?
     };
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     let encoded = addr.encode_for_family(fam);
     write_sockaddr_out(caller, mem, addr_ptr, addrlen_ptr, &encoded)?;
     Ok(0)
@@ -9811,15 +9075,19 @@ fn sys_sendto(
 ) -> wasmtime::Result<Result<i64, Errno>> {
     let (mem, cwd, sock_id, sock_nb) = {
         let s = caller.data();
-        let (sid, nb) = match lookup_socket_fd(s, fd) {
+        let mem = match s.active_memory() {
+            Ok(m) => m,
+            Err(e) => return Ok(Err(e)),
+        };
+        let (sid, nb) = match lookup_socket_fd(&s.kernel, fd) {
             Ok(v) => v,
             Err(e) => return Ok(Err(e)),
         };
-        let p = match s.active_proc() {
+        let p = match s.kernel.active_proc() {
             Ok(p) => p,
             Err(e) => return Ok(Err(e)),
         };
-        (p.memory, p.cwd.clone(), sid, nb)
+        (mem, p.cwd.clone(), sid, nb)
     };
     let payload = match guest_read(caller, mem, buf_ptr, len) {
         Ok(b) => b,
@@ -9852,6 +9120,7 @@ fn sys_sendto(
         let rem = payload.get(sent_total..).unwrap_or(&[]);
         match caller
             .data_mut()
+            .kernel
             .net
             .try_send_socket(sock_id, rem, dest_opt.clone(), Vec::new())
         {
@@ -9868,13 +9137,13 @@ fn sys_sendto(
                 if nonblock {
                     return Ok(Err(Errno::Eagain));
                 }
-                caller.data_mut().set_active_wait(WaitReason::NetIo);
+                caller.data_mut().kernel.set_active_wait(WaitReason::NetIo);
                 caller.suspend_fiber()?;
             }
             Err(Errno::Epipe) => {
                 if !nosignal {
-                    let cur = caller.data().current_pid;
-                    caller.data_mut().send_signal_to_pid(cur, SIGPIPE);
+                    let cur = caller.data().kernel.current_pid;
+                    caller.data_mut().kernel.send_signal_to_pid(cur, SIGPIPE);
                 }
                 return Ok(Err(Errno::Epipe));
             }
@@ -9899,23 +9168,23 @@ fn sys_recvfrom(
         }
         let (mem, sock_id, sock_nb, sock_family) = {
             let s = caller.data();
-            let (sid, nb) = match lookup_socket_fd(s, fd) {
+            let mem = match s.active_memory() {
+                Ok(m) => m,
+                Err(e) => return Ok(Err(e)),
+            };
+            let (sid, nb) = match lookup_socket_fd(&s.kernel, fd) {
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
-            let fam = s.net.sockets.get(&sid).map_or(2, |e| e.domain);
-            let p = match s.active_proc() {
-                Ok(p) => p,
-                Err(e) => return Ok(Err(e)),
-            };
-            (p.memory, sid, nb, fam)
+            let fam = s.kernel.net.sockets.get(&sid).map_or(2, |e| e.domain);
+            (mem, sid, nb, fam)
         };
         let nonblock = sock_nb || (flags & MSG_DONTWAIT) != 0;
 
-        match caller.data_mut().net.try_recv_socket(sock_id, max_len, flags) {
+        match caller.data_mut().kernel.net.try_recv_socket(sock_id, max_len, flags) {
             Ok(Some((bytes, src_opt, orphaned_ofds, _truncated))) => {
                 for orphan in orphaned_ofds {
-                    caller.data_mut().release_ofd(orphan);
+                    caller.data_mut().kernel.release_ofd(orphan);
                 }
                 if let Err(e) = guest_write(caller, mem, buf_ptr, &bytes) {
                     return Ok(Err(e));
@@ -9936,7 +9205,7 @@ fn sys_recvfrom(
                 if nonblock {
                     return Ok(Err(Errno::Eagain));
                 }
-                caller.data_mut().set_active_wait(WaitReason::NetIo);
+                caller.data_mut().kernel.set_active_wait(WaitReason::NetIo);
                 caller.suspend_fiber()?;
             }
             Err(e) => return Ok(Err(e)),
@@ -9952,14 +9221,14 @@ fn sys_setsockopt(
     optval_ptr: u64,
     optlen: i32,
 ) -> Result<i64, Errno> {
-    let (sock_id, _) = lookup_socket_fd(caller.data(), fd)?;
-    let mem = caller.data().active_proc()?.memory;
+    let (sock_id, _) = lookup_socket_fd(&caller.data().kernel, fd)?;
+    let mem = caller.data().active_memory()?;
     let raw = if optval_ptr != 0 && optlen > 0 {
         guest_read(caller, mem, optval_ptr, u64::try_from(optlen.min(256)).unwrap_or(0))?
     } else {
         Vec::new()
     };
-    caller.data_mut().net.setsockopt(sock_id, level, optname, &raw)?;
+    caller.data_mut().kernel.net.setsockopt(sock_id, level, optname, &raw)?;
     Ok(0)
 }
 
@@ -9971,17 +9240,17 @@ fn sys_getsockopt(
     optval_ptr: u64,
     optlen_ptr: u64,
 ) -> Result<i64, Errno> {
-    let (sock_id, _) = lookup_socket_fd(caller.data(), fd)?;
-    let caller_pid = caller.data().current_pid;
-    let val = caller.data().net.getsockopt(sock_id, level, optname, caller_pid)?;
-    let mem = caller.data().active_proc()?.memory;
+    let (sock_id, _) = lookup_socket_fd(&caller.data().kernel, fd)?;
+    let caller_pid = caller.data().kernel.current_pid;
+    let val = caller.data().kernel.net.getsockopt(sock_id, level, optname, caller_pid)?;
+    let mem = caller.data().active_memory()?;
     write_sockaddr_out(caller, mem, optval_ptr, optlen_ptr, &val)?;
     Ok(0)
 }
 
 fn sys_shutdown(caller: &mut Caller<'_, StoreState>, fd: i32, how: i32) -> Result<i64, Errno> {
-    let (sock_id, _) = lookup_socket_fd(caller.data(), fd)?;
-    caller.data_mut().net.shutdown_socket(sock_id, how)?;
+    let (sock_id, _) = lookup_socket_fd(&caller.data().kernel, fd)?;
+    caller.data_mut().kernel.net.shutdown_socket(sock_id, how)?;
     Ok(0)
 }
 
@@ -9995,15 +9264,19 @@ fn sys_sendmsg(
     // 56-byte `struct msghdr` on 64-bit musl
     let (mem, cwd, sock_id, sock_nb) = {
         let s = caller.data();
-        let (sid, nb) = match lookup_socket_fd(s, fd) {
+        let mem = match s.active_memory() {
+            Ok(m) => m,
+            Err(e) => return Ok(Err(e)),
+        };
+        let (sid, nb) = match lookup_socket_fd(&s.kernel, fd) {
             Ok(v) => v,
             Err(e) => return Ok(Err(e)),
         };
-        let p = match s.active_proc() {
+        let p = match s.kernel.active_proc() {
             Ok(p) => p,
             Err(e) => return Ok(Err(e)),
         };
-        (p.memory, p.cwd.clone(), sid, nb)
+        (mem, p.cwd.clone(), sid, nb)
     };
     let hdr = match guest_read(caller, mem, msg_ptr, 56) {
         Ok(h) => h,
@@ -10082,16 +9355,16 @@ fn sys_sendmsg(
                 let data_bytes = ctrl.get(off.saturating_add(16)..off.saturating_add(cmsg_len)).unwrap_or(&[]);
                 for &arr in data_bytes.as_chunks::<4>().0 {
                     let passed_fd = i32::from_le_bytes(arr);
-                    let ofd_id = match caller.data().active_proc().and_then(|p| p.fds.get(&passed_fd).ok_or(Errno::Ebadf)) {
+                    let ofd_id = match caller.data().kernel.active_proc().and_then(|p| p.fds.get(&passed_fd).ok_or(Errno::Ebadf)) {
                         Ok(e) => e.ofd_id,
                         Err(e) => {
                             for o in rights_ofds {
-                                caller.data_mut().release_ofd(o);
+                                caller.data_mut().kernel.release_ofd(o);
                             }
                             return Ok(Err(e));
                         }
                     };
-                    caller.data_mut().retain_ofd(ofd_id);
+                    caller.data_mut().kernel.retain_ofd(ofd_id);
                     rights_ofds.push(ofd_id);
                 }
             }
@@ -10105,12 +9378,13 @@ fn sys_sendmsg(
     loop {
         if check_and_deliver_signals(caller, true, false)? {
             for o in rights_ofds {
-                caller.data_mut().release_ofd(o);
+                caller.data_mut().kernel.release_ofd(o);
             }
             return Ok(Err(Errno::Eintr));
         }
         match caller
             .data_mut()
+            .kernel
             .net
             .try_send_socket(sock_id, &payload, dest_opt.clone(), rights_ofds.clone())
         {
@@ -10118,20 +9392,20 @@ fn sys_sendmsg(
             Ok(None) => {
                 if nonblock {
                     for o in rights_ofds {
-                        caller.data_mut().release_ofd(o);
+                        caller.data_mut().kernel.release_ofd(o);
                     }
                     return Ok(Err(Errno::Eagain));
                 }
-                caller.data_mut().set_active_wait(WaitReason::NetIo);
+                caller.data_mut().kernel.set_active_wait(WaitReason::NetIo);
                 caller.suspend_fiber()?;
             }
             Err(e) => {
                 for o in rights_ofds {
-                    caller.data_mut().release_ofd(o);
+                    caller.data_mut().kernel.release_ofd(o);
                 }
                 if e == Errno::Epipe && !nosignal {
-                    let cur = caller.data().current_pid;
-                    caller.data_mut().send_signal_to_pid(cur, SIGPIPE);
+                    let cur = caller.data().kernel.current_pid;
+                    caller.data_mut().kernel.send_signal_to_pid(cur, SIGPIPE);
                 }
                 return Ok(Err(e));
             }
@@ -10146,8 +9420,8 @@ fn sys_recvmsg(
     msg_ptr: u64,
     flags: i32,
 ) -> wasmtime::Result<Result<i64, Errno>> {
-    let mem = match caller.data().active_proc() {
-        Ok(p) => p.memory,
+    let mem = match caller.data().active_memory() {
+        Ok(m) => m,
         Err(e) => return Ok(Err(e)),
     };
     let hdr = match guest_read(caller, mem, msg_ptr, 56) {
@@ -10188,20 +9462,20 @@ fn sys_recvmsg(
         }
         let (mem, sock_id, sock_nb, sock_family) = {
             let s = caller.data();
-            let (sid, nb) = match lookup_socket_fd(s, fd) {
+            let mem = match s.active_memory() {
+                Ok(m) => m,
+                Err(e) => return Ok(Err(e)),
+            };
+            let (sid, nb) = match lookup_socket_fd(&s.kernel, fd) {
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
-            let fam = s.net.sockets.get(&sid).map_or(2, |e| e.domain);
-            let p = match s.active_proc() {
-                Ok(p) => p,
-                Err(e) => return Ok(Err(e)),
-            };
-            (p.memory, sid, nb, fam)
+            let fam = s.kernel.net.sockets.get(&sid).map_or(2, |e| e.domain);
+            (mem, sid, nb, fam)
         };
         let nonblock = sock_nb || (flags & MSG_DONTWAIT) != 0;
 
-        match caller.data_mut().net.try_recv_socket(sock_id, total_cap, flags) {
+        match caller.data_mut().kernel.net.try_recv_socket(sock_id, total_cap, flags) {
             Ok(Some((bytes, src_opt, rights_ofds, truncated))) => {
                 // Scatter `bytes` into `iovs`!
                 let mut pos = 0_usize;
@@ -10239,14 +9513,14 @@ fn sys_recvmsg(
                 if !rights_ofds.is_empty() && ctrl_ptr != 0 && ctrllen >= 20 {
                     let mut installed_fds = Vec::with_capacity(rights_ofds.len());
                     for ofd_id in rights_ofds {
-                        if let Ok(p) = caller.data_mut().active_proc_mut() {
+                        if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
                             if let Ok(new_fd) = alloc_lowest_fd(&p.fds, 0) {
                                 p.fds.insert(new_fd, FdEntry { ofd_id, cloexec });
                                 installed_fds.push(new_fd);
                                 continue;
                             }
                         }
-                        caller.data_mut().release_ofd(ofd_id);
+                        caller.data_mut().kernel.release_ofd(ofd_id);
                     }
                     let data_len = installed_fds.len().saturating_mul(4);
                     let cmsg_len = 16_usize.saturating_add(data_len);
@@ -10278,7 +9552,7 @@ fn sys_recvmsg(
                     }
                 } else {
                     for o in rights_ofds {
-                        caller.data_mut().release_ofd(o);
+                        caller.data_mut().kernel.release_ofd(o);
                     }
                     let _ = guest_write(caller, mem, msg_ptr.saturating_add(40), &0_u32.to_le_bytes());
                 }
@@ -10289,7 +9563,7 @@ fn sys_recvmsg(
                 if nonblock {
                     return Ok(Err(Errno::Eagain));
                 }
-                caller.data_mut().set_active_wait(WaitReason::NetIo);
+                caller.data_mut().kernel.set_active_wait(WaitReason::NetIo);
                 caller.suspend_fiber()?;
             }
             Err(e) => return Ok(Err(e)),
@@ -10318,8 +9592,8 @@ fn sys_sendmmsg(
         match sys_sendmsg(caller, fd, entry_ptr, eff_flags)? {
             Ok(n) => {
                 let n_u32 = u32::try_from(n.max(0)).unwrap_or(0);
-                if let Ok(p) = caller.data().active_proc() {
-                    let _ = guest_write(caller, p.memory, entry_ptr.saturating_add(56), &n_u32.to_le_bytes());
+                if let Ok(mem) = caller.data().active_memory() {
+                    let _ = guest_write(caller, mem, entry_ptr.saturating_add(56), &n_u32.to_le_bytes());
                 }
                 sent = sent.saturating_add(1);
             }
@@ -10354,8 +9628,8 @@ fn sys_recvmmsg(
         match sys_recvmsg(caller, fd, entry_ptr, eff_flags)? {
             Ok(n) => {
                 let n_u32 = u32::try_from(n.max(0)).unwrap_or(0);
-                if let Ok(p) = caller.data().active_proc() {
-                    let _ = guest_write(caller, p.memory, entry_ptr.saturating_add(56), &n_u32.to_le_bytes());
+                if let Ok(mem) = caller.data().active_memory() {
+                    let _ = guest_write(caller, mem, entry_ptr.saturating_add(56), &n_u32.to_le_bytes());
                 }
                 recvd = recvd.saturating_add(1);
             }
@@ -10374,11 +9648,12 @@ fn sys_setpgid(caller: &mut Caller<'_, StoreState>, target_pid: i32, pgid: i32) 
     if pgid < 0 {
         return Err(Errno::Einval);
     }
-    let cur_pid = caller.data().current_pid;
+    let cur_pid = caller.data().kernel.current_pid;
     let pid_key = if target_pid == 0 { cur_pid } else { target_pid };
     let new_pg = if pgid == 0 { pid_key } else { pgid };
     let p = caller
         .data_mut()
+        .kernel
         .processes
         .get_mut(&pid_key)
         .ok_or(Errno::Esrch)?;
@@ -10387,10 +9662,11 @@ fn sys_setpgid(caller: &mut Caller<'_, StoreState>, target_pid: i32, pgid: i32) 
 }
 
 fn sys_getpgid(caller: &Caller<'_, StoreState>, target_pid: i32) -> Result<i64, Errno> {
-    let cur_pid = caller.data().current_pid;
+    let cur_pid = caller.data().kernel.current_pid;
     let pid_key = if target_pid == 0 { cur_pid } else { target_pid };
     caller
         .data()
+        .kernel
         .processes
         .get(&pid_key)
         .map(|p| i64::from(p.pgid))
@@ -10398,10 +9674,11 @@ fn sys_getpgid(caller: &Caller<'_, StoreState>, target_pid: i32) -> Result<i64, 
 }
 
 fn sys_getsid(caller: &Caller<'_, StoreState>, target_pid: i32) -> Result<i64, Errno> {
-    let cur_pid = caller.data().current_pid;
+    let cur_pid = caller.data().kernel.current_pid;
     let pid_key = if target_pid == 0 { cur_pid } else { target_pid };
     caller
         .data()
+        .kernel
         .processes
         .get(&pid_key)
         .map(|p| i64::from(p.sid))
@@ -10409,16 +9686,10 @@ fn sys_getsid(caller: &Caller<'_, StoreState>, target_pid: i32) -> Result<i64, E
 }
 
 fn sys_setsid(caller: &mut Caller<'_, StoreState>) -> Result<i64, Errno> {
-    let p = caller.data_mut().active_proc_mut()?;
+    let p = caller.data_mut().kernel.active_proc_mut()?;
     p.sid = p.pid;
     p.pgid = p.pid;
     Ok(i64::from(p.sid))
-}
-
-fn generate_random_bytes(state: &StoreState, n: usize) -> Result<Vec<u8>, Errno> {
-    let mut out = vec![0_u8; n];
-    state.entropy.fill_bytes(&mut out)?;
-    Ok(out)
 }
 
 fn sys_getrandom(
@@ -10434,20 +9705,22 @@ fn sys_getrandom(
     if (flags & (GRND_RANDOM | GRND_INSECURE)) == (GRND_RANDOM | GRND_INSECURE) {
         return Err(Errno::Einval);
     }
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     let capped = usize::try_from(len.min(65_536)).map_err(|_| Errno::Efault)?;
     let limit = u64::try_from(mem.data(&*caller).len()).unwrap_or(0);
     let capped_u64 = u64::try_from(capped).map_err(|_| Errno::Efault)?;
     let _ = GuestAddr::new(buf_ptr).validate_range(capped_u64, limit)?;
-    let out = generate_random_bytes(caller.data(), capped)?;
+    let out = caller.data().kernel.generate_random_bytes(capped)?;
     guest_write(caller, mem, buf_ptr, &out)?;
     Ok(i64::try_from(capped).unwrap_or(0))
 }
 
 fn sys_brk(caller: &mut Caller<'_, StoreState>, requested: u64) -> Result<i64, Errno> {
     let (mem, cur_brk) = {
-        let p = caller.data().active_proc()?;
-        (p.memory, p.brk_pos)
+        let s = caller.data();
+        let mem = s.active_memory()?;
+        let p = s.kernel.active_proc()?;
+        (mem, p.brk_pos)
     };
     if requested <= cur_brk {
         return Ok(i64::try_from(cur_brk).unwrap_or(0));
@@ -10469,109 +9742,13 @@ fn sys_brk(caller: &mut Caller<'_, StoreState>, requested: u64) -> Result<i64, E
             return Ok(i64::try_from(cur_brk).unwrap_or(0));
         }
     }
-    if let Ok(p) = caller.data_mut().active_proc_mut() {
+    if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
         p.brk_pos = requested;
     }
     Ok(i64::try_from(requested).unwrap_or(0))
 }
 
 static ZERO_PAGE: [u8; 65_536] = [0_u8; 65_536];
-
-fn insert_free_vma(free_vmas: &mut BTreeMap<u64, u64>, start: u64, len: u64) {
-    if len == 0 {
-        return;
-    }
-    let mut new_start = start;
-    let mut new_end = start.saturating_add(len);
-
-    if let Some((&prev_start, &prev_len)) = free_vmas.range(..=start).next_back() {
-        let prev_end = prev_start.saturating_add(prev_len);
-        if prev_end >= new_start {
-            new_start = prev_start;
-            if prev_end > new_end {
-                new_end = prev_end;
-            }
-            free_vmas.remove(&prev_start);
-        }
-    }
-
-    loop {
-        let next_opt = free_vmas
-            .range(new_start..)
-            .next()
-            .map(|(&s, &l)| (s, l));
-        let Some((next_start, next_len)) = next_opt else {
-            break;
-        };
-        if next_start > new_end {
-            break;
-        }
-        let next_end = next_start.saturating_add(next_len);
-        if next_end > new_end {
-            new_end = next_end;
-        }
-        free_vmas.remove(&next_start);
-    }
-
-    let merged_len = new_end.saturating_sub(new_start);
-    if merged_len > 0 {
-        free_vmas.insert(new_start, merged_len);
-    }
-}
-
-fn take_free_vma(free_vmas: &mut BTreeMap<u64, u64>, needed: u64) -> Option<u64> {
-    if needed == 0 {
-        return None;
-    }
-    let (start, avail) = free_vmas
-        .iter()
-        .find(|(_, &avail)| avail >= needed)
-        .map(|(&s, &l)| (s, l))?;
-    free_vmas.remove(&start);
-    let rem = avail.saturating_sub(needed);
-    if rem > 0 {
-        free_vmas.insert(start.saturating_add(needed), rem);
-    }
-    Some(start)
-}
-
-fn remove_free_vma_range(free_vmas: &mut BTreeMap<u64, u64>, start: u64, len: u64) {
-    if len == 0 {
-        return;
-    }
-    let end = start.saturating_add(len);
-    if let Some((&prev_start, &prev_len)) = free_vmas.range(..start).next_back() {
-        let prev_end = prev_start.saturating_add(prev_len);
-        if prev_end > start {
-            free_vmas.remove(&prev_start);
-            let left_len = start.saturating_sub(prev_start);
-            if left_len > 0 {
-                free_vmas.insert(prev_start, left_len);
-            }
-            if prev_end > end {
-                free_vmas.insert(end, prev_end.saturating_sub(end));
-            }
-        }
-    }
-    loop {
-        let next_opt = free_vmas
-            .range(start..)
-            .next()
-            .map(|(&s, &l)| (s, l));
-        let Some((next_start, next_len)) = next_opt else {
-            break;
-        };
-        if next_start >= end {
-            break;
-        }
-        free_vmas.remove(&next_start);
-        let next_end = next_start.saturating_add(next_len);
-        if next_end > end {
-            free_vmas.insert(end, next_end.saturating_sub(end));
-            break;
-        }
-    }
-}
 
 fn zero_dirty_range<C: AsContextMut>(
     mut ctx: C,
@@ -10615,7 +9792,7 @@ fn flush_shared_mmaps_range(
     }
     let range_end = range_start.saturating_add(range_len);
     let overlapping: Vec<(u64, SharedMmap)> = {
-        let Ok(p) = caller.data().active_proc() else {
+        let Ok(p) = caller.data().kernel.active_proc() else {
             return Ok(());
         };
         p.shared_mmaps
@@ -10639,10 +9816,10 @@ fn flush_shared_mmaps_range(
             let ov_len = ov_end.saturating_sub(ov_start);
             let bytes = guest_read(caller, mem, ov_start, ov_len)?;
             let file_off = m.offset.saturating_add(ov_start.saturating_sub(m_start));
-            let _ = caller.data_mut().vfs.write_at(&m.path, file_off, &bytes, false);
+            let _ = caller.data_mut().kernel.vfs.write_at(&m.path, file_off, &bytes, false);
         }
         if remove_unmapped && range_start <= m_start && range_end >= m_end {
-            if let Ok(p) = caller.data_mut().active_proc_mut() {
+            if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
                 p.shared_mmaps.remove(&m_start);
             }
         }
@@ -10651,7 +9828,7 @@ fn flush_shared_mmaps_range(
 }
 
 fn sys_msync(caller: &mut Caller<'_, StoreState>, addr: u64, len: u64) -> Result<i64, Errno> {
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     flush_shared_mmaps_range(caller, mem, addr, len, false)?;
     Ok(0)
 }
@@ -10663,8 +9840,10 @@ fn sys_munmap(caller: &mut Caller<'_, StoreState>, addr: u64, len: u64) -> Resul
     }
     let aligned_4k_len = len.checked_add(SUBPAGE_MASK).ok_or(Errno::Einval)? & !SUBPAGE_MASK;
     let (mem, brk_pos) = {
-        let p = caller.data().active_proc()?;
-        (p.memory, p.brk_pos)
+        let s = caller.data();
+        let mem = s.active_memory()?;
+        let p = s.kernel.active_proc()?;
+        (mem, p.brk_pos)
     };
     flush_shared_mmaps_range(caller, mem, addr, aligned_4k_len, true)?;
     let aligned_brk = brk_pos
@@ -10674,7 +9853,7 @@ fn sys_munmap(caller: &mut Caller<'_, StoreState>, addr: u64, len: u64) -> Resul
     if addr < aligned_brk || addr >= mem_bytes {
         return Ok(0);
     }
-    if let Ok(p) = caller.data_mut().active_proc_mut() {
+    if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
         let reclaim_opt = match p.mmap_tails.remove(&addr) {
             Some((orig_4k_len, alloc_64k_len)) if orig_4k_len == aligned_4k_len => {
                 Some((addr, alloc_64k_len))
@@ -10717,7 +9896,7 @@ fn sys_mmap(
     if len == 0 {
         return Err(Errno::Einval);
     }
-    let mem = caller.data().active_proc()?.memory;
+    let mem = caller.data().active_memory()?;
     let pages = len
         .saturating_add(WASM_PAGE_SIZE.saturating_sub(1))
         / WASM_PAGE_SIZE;
@@ -10740,7 +9919,7 @@ fn sys_mmap(
                     .map_err(|_| Errno::Enomem)?;
             }
         }
-        if let Ok(p) = caller.data_mut().active_proc_mut() {
+        if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
             p.mmap_tails.remove(&addr);
             let page_mask = WASM_PAGE_SIZE.saturating_sub(1);
             let start_64k = addr & !page_mask;
@@ -10752,6 +9931,7 @@ fn sys_mmap(
     } else {
         let reused = caller
             .data_mut()
+            .kernel
             .active_proc_mut()
             .ok()
             .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes));
@@ -10763,7 +9943,7 @@ fn sys_mmap(
                 .map_err(|_| Errno::Enomem)?;
             old_pages.saturating_mul(WASM_PAGE_SIZE)
         };
-        if let Ok(p) = caller.data_mut().active_proc_mut() {
+        if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
             p.mmap_tails.insert(base, (aligned_4k_len, alloc_bytes));
         }
         base
@@ -10772,20 +9952,20 @@ fn sys_mmap(
     if (flags & MAP_ANONYMOUS) == 0 {
         // File-backed mapping (`MAP_PRIVATE` or `MAP_SHARED`): populate mapped pages from VFS.
         let path = {
-            let s = caller.data();
-            let ofd_id = s.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
-            let ofd = s.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
+            let k = &caller.data().kernel;
+            let ofd_id = k.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
+            let ofd = k.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
             match &ofd.kind {
                 OpenFileKind::VfsFile { path, .. } => path.clone(),
                 _ => return Err(Errno::Enodev),
             }
         };
         let max_len = usize::try_from(len).map_err(|_| Errno::Enomem)?;
-        let view = caller.data().build_proc_view();
-        let bytes = caller.data().vfs.read_at(&path, offset, max_len, &view)?;
+        let view = caller.data().kernel.build_proc_view();
+        let bytes = caller.data().kernel.vfs.read_at(&path, offset, max_len, &view)?;
         guest_write(caller, mem, base_addr, &bytes)?;
         if (flags & MAP_SHARED) != 0 && (prot & PROT_WRITE) != 0 {
-            if let Ok(p) = caller.data_mut().active_proc_mut() {
+            if let Ok(p) = caller.data_mut().kernel.active_proc_mut() {
                 p.shared_mmaps.insert(
                     base_addr,
                     SharedMmap {
@@ -10826,23 +10006,28 @@ fn sys_wait4(
         }
 
         let (cur_pid, cur_pgid, mem, nocldstop) = {
-            let Ok(p) = caller.data().active_proc() else {
+            let s = caller.data();
+            let Ok(mem) = s.active_memory() else {
+                return Ok(Err(Errno::Esrch));
+            };
+            let Ok(p) = s.kernel.active_proc() else {
                 return Ok(Err(Errno::Esrch));
             };
             let chld_flags = p.sig_actions.get(SIGCHLD).map_or(0, |a| a.flags);
-            (p.pid, p.pgid, p.memory, (chld_flags & SA_NOCLDSTOP) != 0)
+            (p.pid, p.pgid, mem, (chld_flags & SA_NOCLDSTOP) != 0)
         };
 
         // 1. Check exited zombie children first.
         let found_zombie = caller
             .data()
+            .kernel
             .zombies
             .iter()
             .find(|(&cpid, z)| z.ppid == cur_pid && child_matches_wait(pid, cur_pgid, cpid, z.pgid))
             .map(|(&cpid, z)| (cpid, z.wait_status));
 
         if let Some((child_pid, wstatus)) = found_zombie {
-            caller.data_mut().zombies.remove(&child_pid);
+            caller.data_mut().kernel.zombies.remove(&child_pid);
             if status_ptr != 0 {
                 if let Err(e) = guest_write(caller, mem, status_ptr, &wstatus.to_le_bytes()) {
                     return Ok(Err(e));
@@ -10860,6 +10045,7 @@ fn sys_wait4(
         if (options & WUNTRACED) != 0 && !nocldstop {
             let stopped_child = caller
                 .data_mut()
+                .kernel
                 .processes
                 .values_mut()
                 .find(|c| {
@@ -10882,6 +10068,7 @@ fn sys_wait4(
         if (options & WCONTINUED) != 0 {
             let cont_child = caller
                 .data_mut()
+                .kernel
                 .processes
                 .values_mut()
                 .find(|c| {
@@ -10906,6 +10093,7 @@ fn sys_wait4(
         // 3. Do any matching live children exist at all?
         let has_live_matching = caller
             .data()
+            .kernel
             .processes
             .values()
             .any(|c| c.ppid == cur_pid && child_matches_wait(pid, cur_pgid, c.pid, c.pgid));
@@ -10919,12 +10107,12 @@ fn sys_wait4(
         }
 
         // Suspend parent fiber until a child exits, stops, or a signal arrives!
-        caller.data_mut().set_active_wait(WaitReason::WaitChild);
+        caller.data_mut().kernel.set_active_wait(WaitReason::WaitChild);
         caller.suspend_fiber()?;
     }
 }
 
-fn extract_target_header(wasm: &[u8]) -> Result<TargetHeader, KernelError> {
+pub(crate) fn extract_target_header(wasm: &[u8]) -> Result<TargetHeader, KernelError> {
     let magic = wasm.get(..8).ok_or(KernelError::InvalidBinary(Errno::Enoexec))?;
     if magic != b"\0asm\x01\0\0\0" {
         return Err(KernelError::InvalidBinary(Errno::Enoexec));
@@ -10974,7 +10162,7 @@ fn extract_target_header(wasm: &[u8]) -> Result<TargetHeader, KernelError> {
     header.ok_or(KernelError::InvalidBinary(Errno::Enoexec))
 }
 
-fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), KernelError> {
+pub(crate) fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), KernelError> {
     let _ = wasm;
     for imp in module.imports() {
         let mod_name = imp.module();
@@ -11131,6 +10319,7 @@ fn write_initial_stack(
     let mut rand_seed = [0_u8; 16];
     store
         .data()
+        .kernel
         .entropy
         .fill_bytes(&mut rand_seed)
         .map_err(|e| KernelError::ProcessFault(format!("entropy provider failed: {e:?}")))?;
