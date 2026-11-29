@@ -1,18 +1,72 @@
-//! Safe, copy-in / copy-out guest linear memory abstraction (`GuestMemory` & `VecGuestMem`).
+//! Safe, copy-in / copy-out guest linear memory abstraction (`GuestMem` & `VecGuestMem`).
 //!
 //! Upholds `docs/arch.md` §5.3 and Invariant I6 ("Kernel code never holds a reference into
-//! guest memory. It copies in and copies out through `GuestMem`.") while inverting the dependency
-//! between kernel syscall handlers and Wasmtime's `Memory` / `Caller`.
+//! guest memory. It copies in and copies out through `GuestMem`."):
+//! - bounded copy-in and copy-out (sizes capped before any host allocation),
+//! - typed reads and writes of ABI structs (`AbiStruct`),
+//! - bounded NUL-terminated C-string and string-vector reads,
+//! - atomic 32-bit load and compare-exchange for `futex`,
+//! - page-permission checks yielding `Errno::Efault` on unmapped or protected pages.
 
-use wasmos_abi::{Errno, GuestAddr, PAGE_SIZE};
+#[path = "mem_abi.rs"]
+pub mod abi_struct;
+#[path = "mem_vec.rs"]
+mod vec_mem;
+
+use wasmos_abi::{Errno, GuestAddr};
+
+pub use self::abi_struct::{AbiStruct, ByteArray};
+pub use self::vec_mem::{SliceGuestMem, VecGuestMem};
+pub use self::GuestMem as GuestMemory;
 
 pub const MAX_CSTR_SCAN_BYTES: usize = 4_096;
 pub const MAX_STR_VEC_LEN: usize = 4_096;
+pub const MAX_COPY_BYTES: usize = 64 << 20;
 
-/// Abstract guest address-space accessor used by all kernel syscall and signal handlers.
-pub trait GuestMemory {
-    /// Current accessible byte length of the guest linear memory.
+/// Per-page read/write access permissions consulted by [`GuestMem::check_access`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagePerm {
+    pub read: bool,
+    pub write: bool,
+}
+
+impl PagePerm {
+    pub const NONE: Self = Self { read: false, write: false };
+    pub const RO: Self = Self { read: true, write: false };
+    pub const RW: Self = Self { read: true, write: true };
+}
+
+fn read_struct_impl<M: GuestMem + ?Sized, T: AbiStruct>(mem: &M, addr: u64) -> Result<T, Errno> {
+    if addr == 0 {
+        return Err(Errno::Efault);
+    }
+    let mut raw = T::Bytes::zeroed();
+    mem.read_into(addr, raw.as_mut_slice())?;
+    T::from_wire_bytes(&raw)
+}
+
+fn write_struct_impl<M: GuestMem + ?Sized, T: AbiStruct>(
+    mem: &mut M,
+    addr: u64,
+    val: &T,
+) -> Result<(), Errno> {
+    if addr == 0 {
+        return Err(Errno::Efault);
+    }
+    let raw = val.to_wire_bytes();
+    mem.write_bytes(addr, raw.as_slice())
+}
+
+/// Abstract guest address-space accessor (`docs/arch.md` §5.3). Never returns a slice into guest memory.
+pub trait GuestMem {
+    /// Current accessible byte extent of the guest linear memory.
     fn mem_len(&self) -> u64;
+
+    /// Checks that `[addr, addr + len)` lies in bounds and satisfies read (`!write`) or write (`write`)
+    /// page permissions, returning `addr + len` or `Errno::Efault`.
+    fn check_access(&self, addr: u64, len: u64, _write: bool) -> Result<u64, Errno> {
+        GuestAddr::new(addr).validate_range(len, self.mem_len())
+    }
 
     /// Copies `dst.len()` bytes starting at guest `addr` into `dst`, or returns `Errno::Efault`.
     fn read_into(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno>;
@@ -23,28 +77,67 @@ pub trait GuestMemory {
     /// Grows linear memory by `delta_pages` 64 KiB Wasm pages (`Errno::Enomem` on budget/cap failure).
     fn grow_pages(&mut self, delta_pages: u64) -> Result<(), Errno>;
 
-    /// Validates `[addr, addr + len)` against `mem_len()` without allocating.
-    fn validate_range(&self, addr: u64, len: u64) -> Result<u64, Errno> {
-        GuestAddr::new(addr).validate_range(len, self.mem_len())
+    /// Bounded copy-in alias matching `docs/arch.md` §5.3 terminology.
+    fn copy_in(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
+        self.read_into(addr, dst)
     }
 
-    /// Allocates and reads `len` bytes from guest `addr` after bounds checking.
-    fn read_bytes(&self, addr: u64, len: u64) -> Result<Vec<u8>, Errno> {
-        let _ = self.validate_range(addr, len)?;
-        let len_usize = usize::try_from(len).map_err(|_| Errno::Efault)?;
-        let mut buf = vec![0_u8; len_usize];
+    /// Bounded copy-out alias matching `docs/arch.md` §5.3 terminology.
+    fn copy_out(&mut self, addr: u64, src: &[u8]) -> Result<(), Errno> {
+        self.write_bytes(addr, src)
+    }
+
+    /// Validates `[addr, addr + len)` for read access without allocating.
+    fn validate_range(&self, addr: u64, len: u64) -> Result<u64, Errno> {
+        self.check_access(addr, len, false)
+    }
+
+    /// Caps `len` against `max_bytes` *before* allocating, returning `over_err` when `len > max_bytes`.
+    fn read_bytes_capped(
+        &self,
+        addr: u64,
+        len: u64,
+        max_bytes: usize,
+        over_err: Errno,
+    ) -> Result<Vec<u8>, Errno> {
+        let n = usize::try_from(len).ok().filter(|&n| n <= max_bytes).ok_or(over_err)?;
+        let _ = self.check_access(addr, len, false)?;
+        let mut buf = vec![0_u8; n];
         self.read_into(addr, &mut buf)?;
         Ok(buf)
     }
 
-    /// Reads a fixed-size byte array `[u8; N]` from guest `addr`.
-    fn read_array<const N: usize>(&self, addr: u64) -> Result<[u8; N], Errno>
-    where
-        Self: Sized,
-    {
-        let mut out = [0_u8; N];
+    /// Clamps `len` to `max_chunk` *before* bounds-checking and allocating (for chunked stream I/O).
+    fn read_bytes_clamped(&self, addr: u64, len: u64, max_chunk: usize) -> Result<Vec<u8>, Errno> {
+        let cap_u64 = u64::try_from(max_chunk).unwrap_or(u64::MAX);
+        let clamped = len.min(cap_u64);
+        self.read_bytes_capped(addr, clamped, max_chunk, Errno::Efault)
+    }
+
+    /// Allocates and reads `len` bytes (capped at [`MAX_COPY_BYTES`]) after bounds/permission checking.
+    fn read_bytes(&self, addr: u64, len: u64) -> Result<Vec<u8>, Errno> {
+        self.read_bytes_capped(addr, len, MAX_COPY_BYTES, Errno::Efault)
+    }
+
+    fn read_u8(&self, addr: u64) -> Result<u8, Errno> {
+        let mut out = [0_u8; 1];
         self.read_into(addr, &mut out)?;
-        Ok(out)
+        let [b] = out;
+        Ok(b)
+    }
+
+    fn write_u8(&mut self, addr: u64, val: u8) -> Result<(), Errno> {
+        self.write_bytes(addr, &[val])
+    }
+
+    fn read_u16(&self, addr: u64) -> Result<u16, Errno> {
+        let mut out = [0_u8; 2];
+        self.read_into(addr, &mut out)?;
+        Ok(u16::from_le_bytes(out))
+    }
+
+    fn write_u16(&mut self, addr: u64, val: u16) -> Result<(), Errno> {
+        self.write_bytes(addr, &val.to_le_bytes())
     }
 
     fn read_u32(&self, addr: u64) -> Result<u32, Errno> {
@@ -87,6 +180,38 @@ pub trait GuestMemory {
         self.write_bytes(addr, &val.to_le_bytes())
     }
 
+    /// Atomic 4-byte-aligned 32-bit load for `futex` (`docs/arch.md` §5.3, §9.4).
+    fn atomic_load_u32(&self, addr: u64) -> Result<u32, Errno> {
+        if (addr & 3) != 0 {
+            return Err(Errno::Einval);
+        }
+        let _ = self.check_access(addr, 4, false)?;
+        self.read_u32(addr)
+    }
+
+    /// Atomic 4-byte-aligned 32-bit compare-exchange for `futex` (`docs/arch.md` §5.3, §9.4).
+    ///
+    /// Returns `Ok(Ok(expected))` when the swap succeeds or `Ok(Err(actual))` when the current
+    /// word differs from `expected`.
+    fn atomic_cmpxchg_u32(
+        &mut self,
+        addr: u64,
+        expected: u32,
+        desired: u32,
+    ) -> Result<Result<u32, u32>, Errno> {
+        if (addr & 3) != 0 {
+            return Err(Errno::Einval);
+        }
+        let _ = self.check_access(addr, 4, true)?;
+        let actual = self.read_u32(addr)?;
+        if actual == expected {
+            self.write_u32(addr, desired)?;
+            Ok(Ok(actual))
+        } else {
+            Ok(Err(actual))
+        }
+    }
+
     /// Zeroes `[addr, addr + len)` in bounded chunks inside the current memory bounds.
     fn zero_range(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
         if len == 0 {
@@ -96,8 +221,7 @@ pub trait GuestMemory {
         if addr >= limit {
             return Ok(());
         }
-        let avail = limit.saturating_sub(addr);
-        let to_zero = len.min(avail);
+        let to_zero = len.min(limit.saturating_sub(addr));
         let zeros = [0_u8; 4096];
         let mut cur = addr;
         let mut rem = to_zero;
@@ -113,17 +237,17 @@ pub trait GuestMemory {
         Ok(())
     }
 
-    /// Reads a NUL-terminated UTF-8 string (up to 4096 bytes) without holding a guest slice.
-    fn read_cstr(&self, addr: u64) -> Result<String, Errno> {
-        if addr == 0 {
+    /// Reads a NUL-terminated UTF-8 string up to `max_bytes` (including NUL) without holding a slice.
+    fn read_cstr_bounded(&self, addr: u64, max_bytes: usize) -> Result<String, Errno> {
+        if addr == 0 || max_bytes == 0 {
             return Err(Errno::Efault);
         }
         let limit = self.mem_len();
         if addr >= limit {
             return Err(Errno::Efault);
         }
-        let avail = usize::try_from(limit.saturating_sub(addr)).unwrap_or(MAX_CSTR_SCAN_BYTES);
-        let scan_len = avail.min(MAX_CSTR_SCAN_BYTES);
+        let avail = usize::try_from(limit.saturating_sub(addr)).unwrap_or(max_bytes);
+        let scan_len = avail.min(max_bytes);
         if scan_len == 0 {
             return Err(Errno::Efault);
         }
@@ -132,6 +256,11 @@ pub trait GuestMemory {
         let nul_pos = buf.iter().position(|&b| b == 0).ok_or(Errno::Efault)?;
         let slice = buf.get(..nul_pos).ok_or(Errno::Efault)?;
         String::from_utf8(slice.to_vec()).map_err(|_| Errno::Einval)
+    }
+
+    /// Reads a NUL-terminated UTF-8 string (up to 4096 bytes) without holding a guest slice.
+    fn read_cstr(&self, addr: u64) -> Result<String, Errno> {
+        self.read_cstr_bounded(addr, MAX_CSTR_SCAN_BYTES)
     }
 
     /// Reads a NULL-terminated array of `u64` C-string pointers (`argv` / `envp`).
@@ -151,142 +280,34 @@ pub trait GuestMemory {
         }
         Err(Errno::E2big)
     }
-}
 
-/// Pure-Rust byte-vector guest memory for fast, Wasmtime-free kernel handler unit tests.
-pub struct VecGuestMem {
-    data: Vec<u8>,
-    max_bytes: u64,
-}
-
-impl VecGuestMem {
-    #[must_use]
-    pub fn new(initial_bytes: usize) -> Self {
-        Self {
-            data: vec![0_u8; initial_bytes],
-            max_bytes: 64 << 20,
-        }
-    }
-
-    #[must_use]
-    pub fn with_max_bytes(initial_bytes: usize, max_bytes: u64) -> Self {
-        Self {
-            data: vec![0_u8; initial_bytes],
-            max_bytes,
-        }
-    }
-
-    #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.data
-    }
-
-    /// Convenience helper for tests: writes a NUL-terminated string at `addr`.
-    pub fn put_cstr(&mut self, addr: u64, s: &str) -> Result<(), Errno> {
-        let mut raw = Vec::with_capacity(s.len().saturating_add(1));
-        raw.extend_from_slice(s.as_bytes());
-        raw.push(0);
-        self.write_bytes(addr, &raw)
+    /// Reads a fixed-size byte array `[u8; N]` from guest `addr`.
+    fn read_array<const N: usize>(&self, addr: u64) -> Result<[u8; N], Errno>
+    where
+        Self: Sized,
+    {
+        let mut out = [0_u8; N];
+        self.read_into(addr, &mut out)?;
+        Ok(out)
     }
 }
 
-impl GuestMemory for VecGuestMem {
-    fn mem_len(&self) -> u64 {
-        u64::try_from(self.data.len()).unwrap_or(0)
+/// Typed generic ABI struct accessors over any [`GuestMem`] (concrete or `dyn GuestMem`).
+pub trait GuestMemExt: GuestMem {
+    /// Reads and decodes a fixed-size ABI structure from non-null `addr`.
+    fn read_struct<T: AbiStruct>(&self, addr: u64) -> Result<T, Errno> {
+        read_struct_impl(self, addr)
     }
 
-    fn read_into(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
-        let len_u64 = u64::try_from(dst.len()).map_err(|_| Errno::Efault)?;
-        let end = self.validate_range(addr, len_u64)?;
-        let s = usize::try_from(addr).map_err(|_| Errno::Efault)?;
-        let e = usize::try_from(end).map_err(|_| Errno::Efault)?;
-        let src = self.data.get(s..e).ok_or(Errno::Efault)?;
-        dst.copy_from_slice(src);
-        Ok(())
+    /// Encodes and writes a fixed-size ABI structure to non-null `addr`.
+    fn write_struct<T: AbiStruct>(&mut self, addr: u64, val: &T) -> Result<(), Errno> {
+        write_struct_impl(self, addr, val)
     }
 
-    fn write_bytes(&mut self, addr: u64, src: &[u8]) -> Result<(), Errno> {
-        let len_u64 = u64::try_from(src.len()).map_err(|_| Errno::Efault)?;
-        let end = self.validate_range(addr, len_u64)?;
-        let s = usize::try_from(addr).map_err(|_| Errno::Efault)?;
-        let e = usize::try_from(end).map_err(|_| Errno::Efault)?;
-        let dst = self.data.get_mut(s..e).ok_or(Errno::Efault)?;
-        dst.copy_from_slice(src);
-        Ok(())
-    }
-
-    fn grow_pages(&mut self, delta_pages: u64) -> Result<(), Errno> {
-        let add_bytes = delta_pages.checked_mul(PAGE_SIZE).ok_or(Errno::Enomem)?;
-        let new_len_u64 = self
-            .mem_len()
-            .checked_add(add_bytes)
-            .ok_or(Errno::Enomem)?;
-        if new_len_u64 > self.max_bytes {
-            return Err(Errno::Enomem);
-        }
-        let new_len = usize::try_from(new_len_u64).map_err(|_| Errno::Enomem)?;
-        self.data.resize(new_len, 0);
-        Ok(())
+    /// Writes `val` to `addr` when `addr != 0`; no-op when `addr == 0`.
+    fn write_opt_struct<T: AbiStruct>(&mut self, addr: u64, val: &T) -> Result<(), Errno> {
+        if addr == 0 { Ok(()) } else { write_struct_impl(self, addr, val) }
     }
 }
 
-/// Non-growable slice-backed [`GuestMemory`] view (e.g. from `Memory::data_and_store_mut`).
-pub struct SliceGuestMem<'a>(pub &'a mut [u8]);
-
-impl GuestMemory for SliceGuestMem<'_> {
-    fn mem_len(&self) -> u64 {
-        u64::try_from(self.0.len()).unwrap_or(0)
-    }
-
-    fn read_into(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
-        let len_u64 = u64::try_from(dst.len()).map_err(|_| Errno::Efault)?;
-        let end = self.validate_range(addr, len_u64)?;
-        let s = usize::try_from(addr).map_err(|_| Errno::Efault)?;
-        let e = usize::try_from(end).map_err(|_| Errno::Efault)?;
-        let src = self.0.get(s..e).ok_or(Errno::Efault)?;
-        dst.copy_from_slice(src);
-        Ok(())
-    }
-
-    fn write_bytes(&mut self, addr: u64, src: &[u8]) -> Result<(), Errno> {
-        let len_u64 = u64::try_from(src.len()).map_err(|_| Errno::Efault)?;
-        let end = self.validate_range(addr, len_u64)?;
-        let s = usize::try_from(addr).map_err(|_| Errno::Efault)?;
-        let e = usize::try_from(end).map_err(|_| Errno::Efault)?;
-        let dst = self.0.get_mut(s..e).ok_or(Errno::Efault)?;
-        dst.copy_from_slice(src);
-        Ok(())
-    }
-
-    fn grow_pages(&mut self, _delta_pages: u64) -> Result<(), Errno> {
-        Err(Errno::Enomem)
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::panic)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vec_guest_mem_enforces_bounds_cstr_strvec_and_page_growth() {
-        let mut m = VecGuestMem::with_max_bytes(65_536, 131_072);
-        assert_eq!(m.read_cstr(0), Err(Errno::Efault));
-        assert_eq!(m.read_u64(65_532), Err(Errno::Efault));
-
-        assert_eq!(m.put_cstr(0x100, "/bin/echo"), Ok(()));
-        assert_eq!(m.put_cstr(0x120, "hello"), Ok(()));
-        assert_eq!(m.write_u64(0x200, 0x100), Ok(()));
-        assert_eq!(m.write_u64(0x208, 0x120), Ok(()));
-        assert_eq!(m.write_u64(0x210, 0), Ok(()));
-
-        assert_eq!(
-            m.read_str_vec(0x200),
-            Ok(vec!["/bin/echo".to_string(), "hello".to_string()])
-        );
-
-        assert_eq!(m.grow_pages(1), Ok(()));
-        assert_eq!(m.mem_len(), 131_072);
-        assert_eq!(m.grow_pages(1), Err(Errno::Enomem));
-    }
-}
+impl<M: GuestMem + ?Sized> GuestMemExt for M {}

@@ -1,0 +1,313 @@
+//! Wasmtime-free unit-test harness (`SyscallHarness`) for [`SyscallCtx`] handlers (`M1-02`).
+//!
+//! Runs syscall handlers directly against [`VecGuestMem`], [`FakeClock`], and
+//! [`DeterministicEntropy`] with page 0 (`[0, 64 KiB)`) marked `PROT_NONE`, requiring zero
+//! guest binaries and zero engine handles (`docs/arch.md` §5.2, §5.3).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::time::Instant;
+
+use tokio::sync::mpsc;
+use wasmos_abi::kernel_block;
+use wasmos_abi::linux::O_WRONLY;
+
+use super::seam::{
+    SyscallBlockState, SyscallCtx, SyscallOutcome, begin_syscall, run_handler_step,
+    run_syscall_step,
+};
+use crate::budget::{BudgetedVec, MemoryBudget};
+use crate::clock::FakeClock;
+use crate::entropy::DeterministicEntropy;
+use crate::event::WaitQueue;
+use crate::fd::{FdEntry, OpenFileKind};
+use crate::mem::{GuestMemExt, PagePerm, VecGuestMem};
+use crate::net::{NetSubsystem, NetworkConfig};
+use crate::signal::{SignalActions, SignalsV2};
+use crate::state::{KernelState, ProcessEntry, ThreadEntry};
+use crate::tty::Tty;
+use crate::vfs::{BaseImage, Vfs};
+
+const MAX_HARNESS_BLOCK_ITERS: usize = 1_024;
+
+/// Pure-Rust unit-test harness pairing [`KernelState`] with byte-vector [`VecGuestMem`].
+pub struct SyscallHarness {
+    pub kernel: KernelState,
+    pub mem: VecGuestMem,
+    pub fake_clock: Arc<FakeClock>,
+    pub pid: i32,
+    pub tid: i32,
+    pub sp: u64,
+    scratch_cursor: u64,
+}
+
+impl Default for SyscallHarness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SyscallHarness {
+    pub const KB_ADDR: u64 = 0x1_0000;
+    pub const DEFAULT_SP: u64 = 0x1_f000;
+    pub const SCRATCH_BASE: u64 = 0x2_0000;
+    pub const INITIAL_BRK: u64 = 0x4_0000;
+
+    #[must_use]
+    pub fn new() -> Self {
+        let budget = MemoryBudget::new(32 << 20);
+        let fake_clock = Arc::new(FakeClock::new(1_700_000_000));
+        let (net_tx, _net_rx) = mpsc::unbounded_channel();
+        let mut kernel = KernelState {
+            budget: Arc::clone(&budget),
+            boot_instant: Instant::now(),
+            clock: Arc::clone(&fake_clock) as Arc<dyn crate::clock::Clock>,
+            vfs: Vfs::from_base_image(&BaseImage::new(), Arc::clone(&budget)),
+            tty: Tty::new(false, false),
+            tty_wq: WaitQueue::new(),
+            net: NetSubsystem::new(NetworkConfig::default(), Arc::clone(&budget), net_tx),
+            bin_bytes: BTreeMap::new(),
+            current_pid: 1,
+            current_tid: 1,
+            next_pid: 2,
+            next_mem_id: 2,
+            next_pipe_id: 1,
+            next_ofd_id: 1,
+            open_files: BTreeMap::new(),
+            processes: BTreeMap::new(),
+            threads: BTreeMap::new(),
+            futex_waiters: VecDeque::new(),
+            zombies: BTreeMap::new(),
+            pipes: BTreeMap::new(),
+            run_queue: VecDeque::new(),
+            stdin_data: Vec::new(),
+            stdin_pos: 0,
+            stdout_buf: BudgetedVec::new(Arc::clone(&budget)),
+            stderr_buf: BudgetedVec::new(budget),
+            live_out_tx: None,
+            entropy: Arc::new(DeterministicEntropy::new(7)),
+            sig2: SignalsV2::default(),
+        };
+
+        let in_ofd = kernel.alloc_ofd(OpenFileKind::StdinPipe, 0);
+        let out_ofd = kernel.alloc_ofd(OpenFileKind::StdoutCapture, O_WRONLY);
+        let err_ofd = kernel.alloc_ofd(OpenFileKind::StderrCapture, O_WRONLY);
+        let fds = BTreeMap::from([
+            (0, FdEntry { ofd_id: in_ofd, cloexec: false }),
+            (1, FdEntry { ofd_id: out_ofd, cloexec: false }),
+            (2, FdEntry { ofd_id: err_ofd, cloexec: false }),
+        ]);
+
+        kernel.threads.insert(
+            1,
+            ThreadEntry {
+                tid: 1,
+                pid: 1,
+                kb_addr: Self::KB_ADDR,
+                frame_buf_addr: None,
+                extra_tls_vma: None,
+                sig_blocked: 0,
+                sig_pending: 0,
+                clear_child_tid: 0,
+                robust_list_head: 0,
+                wait_reason: None,
+                block_state: SyscallBlockState::Fresh,
+                thread_exit_code: None,
+                fork_requested: None,
+                clone_thread_requested: None,
+                dlopen_requested: None,
+                dlopen_result: None,
+                spawn_requested: None,
+                spawn_result: None,
+            },
+        );
+        kernel.processes.insert(
+            1,
+            ProcessEntry {
+                pid: 1,
+                ppid: 0,
+                pgid: 1,
+                sid: 1,
+                exe_path: "/bin/test".to_string(),
+                argv: vec!["/bin/test".to_string()],
+                env: vec!["PATH=/bin".to_string()],
+                wasm_bytes: Arc::from(&b"\0asm\x01\0\0\0"[..]),
+                is_dynamic: false,
+                mem_id: 1,
+                brk_pos: Self::INITIAL_BRK,
+                free_vmas: BTreeMap::new(),
+                mmap_tails: BTreeMap::new(),
+                shared_mmaps: BTreeMap::new(),
+                fds,
+                cwd: "/".to_string(),
+                umask: 0o022,
+                sig_actions: SignalActions::default(),
+                sig_pending: 0,
+                stopped: false,
+                stop_report: None,
+                continue_report: false,
+                threads: vec![1],
+                group_exit_status: None,
+                exec_requested: None,
+            },
+        );
+
+        let mut mem = VecGuestMem::new(524_288);
+        // Protect page 0 (`[0, 64 KiB)`) as unmapped `PROT_NONE` (`docs/arch.md` §6.1).
+        mem.set_page_perm(0, PagePerm::NONE);
+        let kb = kernel_block::KernelBlock::default();
+        let _ = mem.write_struct(Self::KB_ADDR, &kb);
+
+        Self {
+            kernel,
+            mem,
+            fake_clock,
+            pid: 1,
+            tid: 1,
+            sp: Self::DEFAULT_SP,
+            scratch_cursor: Self::SCRATCH_BASE,
+        }
+    }
+
+    /// Bump-allocates a 16-byte-aligned zeroed buffer in `VecGuestMem` above page 1.
+    pub fn alloc(&mut self, bytes: u64) -> u64 {
+        let aligned = self.scratch_cursor.saturating_add(15) & !15;
+        self.scratch_cursor = aligned.saturating_add(bytes.max(16));
+        aligned
+    }
+
+    /// Invokes a closure directly with a constructed [`SyscallCtx`].
+    pub fn call<R>(&mut self, f: impl FnOnce(&mut SyscallCtx<'_>) -> R) -> R {
+        let mut ctx = SyscallCtx::new(
+            &mut self.kernel,
+            self.pid,
+            self.tid,
+            self.sp,
+            &mut self.mem,
+        );
+        f(&mut ctx)
+    }
+
+    /// Resets `self.tid`'s [`SyscallBlockState`] to `Fresh` before stepping a new syscall.
+    pub fn begin(&mut self) {
+        begin_syscall(&mut self.kernel, self.tid);
+    }
+
+    /// Runs one full seam step (pre/post signals + `syscall_exit` epilogue) for `handler`.
+    pub fn step_fn(
+        &mut self,
+        handler: impl FnOnce(&mut SyscallCtx<'_>) -> SyscallOutcome,
+    ) -> SyscallOutcome {
+        self.call(|ctx| run_handler_step(ctx, handler))
+    }
+
+    /// Runs one full seam step for `sys_nr` (`wasmos_abi::syscalls::nr::*`).
+    pub fn step_nr(&mut self, sys_nr: u32, args: &[u64]) -> SyscallOutcome {
+        self.call(|ctx| run_syscall_step(ctx, sys_nr, args))
+    }
+
+    /// Drives the `docs/arch.md` §5.2 seam loop (`Block` -> `on_block` -> retry) until `Done` or `Control`.
+    pub fn run_nr_with_wakeup(
+        &mut self,
+        sys_nr: u32,
+        args: &[u64],
+        mut on_block: impl FnMut(&mut KernelState, &mut VecGuestMem),
+    ) -> SyscallOutcome {
+        self.begin();
+        for _ in 0..MAX_HARNESS_BLOCK_ITERS {
+            let out = self.step_nr(sys_nr, args);
+            if out != SyscallOutcome::Block {
+                return out;
+            }
+            if let Some(t) = self.kernel.threads.get_mut(&self.tid) {
+                t.wait_reason = None;
+            }
+            on_block(&mut self.kernel, &mut self.mem);
+        }
+        SyscallOutcome::Block
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use wasmos_abi::RESTART_SYSCALL;
+
+    use super::*;
+    use crate::mem::GuestMem;
+    use crate::syscall::seam::SyscallControl;
+    use crate::signal::{KSigAction, SA_RESTART, SIGCONT, SIGKILL, SIGSTOP, SIGUSR1};
+    use crate::state::WaitReason;
+
+    #[test]
+    fn seam_handles_restartable_block_sa_restart_control_and_post_sigstop_idempotence() {
+        let mut h = SyscallHarness::new();
+        if let Some(p) = h.kernel.processes.get_mut(&1) {
+            let _ = p.sig_actions.set(
+                SIGUSR1,
+                KSigAction { handler: 8, flags: SA_RESTART, restorer: 0, mask: 0 },
+            );
+        }
+
+        // 1. Restartable wait (`restartable = true`) interrupted by `SA_RESTART` handler -> `RESTART_SYSCALL`
+        //    and `signal_pending = 1` published in `VecGuestMem` kernel block.
+        h.begin();
+        let step1 = h.step_fn(|ctx| {
+            if let Some(sig_out) = ctx.check_signals_for_wait(true) {
+                return sig_out;
+            }
+            ctx.block_on(WaitReason::WaitChild)
+        });
+        assert_eq!(step1, SyscallOutcome::Block);
+        assert_eq!(
+            h.kernel.threads.get(&1).and_then(|t| t.wait_reason),
+            Some(WaitReason::WaitChild)
+        );
+
+        h.kernel.send_signal_to_pid(1, SIGUSR1);
+        let step2 = h.step_fn(|ctx| {
+            if let Some(sig_out) = ctx.check_signals_for_wait(true) {
+                return sig_out;
+            }
+            SyscallOutcome::ok(0)
+        });
+        assert_eq!(step2, SyscallOutcome::Done(RESTART_SYSCALL));
+        assert_eq!(
+            h.mem.read_u32(SyscallHarness::KB_ADDR.saturating_add(kernel_block::SIGNAL_PENDING_OFFSET)),
+            Ok(1)
+        );
+        // Clear pending `SIGUSR1` before next scenario.
+        if let Some(p) = h.kernel.processes.get_mut(&1) {
+            p.sig_pending = 0;
+        }
+
+        // 2. Post-handler `SIGSTOP` stashes `Completed(ret)` so `SIGCONT` finishes without re-running handler!
+        let runs = AtomicUsize::new(0);
+        h.begin();
+        let stop_step = h.step_fn(|ctx| {
+            let _ = runs.fetch_add(1, Ordering::SeqCst);
+            ctx.kernel.send_signal_to_pid(1, SIGSTOP);
+            SyscallOutcome::ok(77)
+        });
+        assert_eq!(stop_step, SyscallOutcome::Block);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(h.kernel.processes.get(&1).map(|p| p.stopped), Some(true));
+
+        h.kernel.send_signal_to_pid(1, SIGCONT);
+        let resume_step = h.step_fn(|_ctx| {
+            let _ = runs.fetch_add(1, Ordering::SeqCst);
+            SyscallOutcome::ok(999)
+        });
+        assert_eq!(resume_step, SyscallOutcome::Done(77));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // 3. Pre-entry `SIGKILL` returns `Control(TerminateSignal { sig: SIGKILL })`.
+        h.kernel.send_signal_to_pid(1, SIGKILL);
+        assert_eq!(
+            h.step_fn(|_ctx| SyscallOutcome::ok(0)),
+            SyscallOutcome::Control(SyscallControl::TerminateSignal { sig: SIGKILL })
+        );
+    }
+}

@@ -6,14 +6,19 @@
 
 pub mod dispatch;
 pub mod fs;
+pub mod harness;
 pub mod io;
 pub mod mm;
 pub mod net;
 pub mod poll;
 pub mod process;
+pub mod seam;
 pub mod signal;
 pub mod sync;
 pub mod time_sys;
+
+pub use self::harness::SyscallHarness;
+pub use self::seam::{SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -313,6 +318,7 @@ impl TestSyscallEnv {
                 clear_child_tid: 0,
                 robust_list_head: 0,
                 wait_reason: None,
+                block_state: SyscallBlockState::Fresh,
                 thread_exit_code: None,
                 fork_requested: None,
                 clone_thread_requested: None,

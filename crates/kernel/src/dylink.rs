@@ -70,7 +70,7 @@ impl DylinkMetadata {
 }
 
 /// Request queued by `SYS_dlopen` when loading a new shared object requires async instantiation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DlopenRequest {
     pub path: Option<String>,
     pub flags: i32,

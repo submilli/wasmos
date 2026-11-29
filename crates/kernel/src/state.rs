@@ -19,6 +19,7 @@ use crate::signal::{
     DefaultSignalAction, SIG_DFL, SIG_IGN, SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN,
     SIGTTOU, SignalActions, SignalsV2, default_action, sig_bit,
 };
+use crate::syscall::seam::SyscallBlockState;
 use crate::tty::Tty;
 use crate::vfs::Vfs;
 
@@ -46,7 +47,7 @@ pub enum WaitReason {
     Futex { key: FutexKey, deadline: Option<Instant> },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadCloneRequest {
     pub child_tid: i32,
     pub sp: u64,
@@ -54,7 +55,7 @@ pub struct ThreadCloneRequest {
     pub clear_child_tid: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ForkRequest {
     pub parent_tid_ptr: Option<u64>,
     pub child_tid_ptr: Option<u64>,
@@ -62,6 +63,7 @@ pub struct ForkRequest {
 }
 
 /// Engine-free image specification prepared by `execve` or `SYS_spawn`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecRequest {
     pub exe_path: String,
     pub wasm_bytes: Arc<[u8]>,
@@ -70,6 +72,7 @@ pub struct ExecRequest {
 }
 
 /// A `SYS_spawn` whose checks have passed (`docs/abi.md` section 9).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpawnRequest {
     pub image: ExecRequest,
     pub fds: BTreeMap<i32, FdEntry>,
@@ -105,6 +108,7 @@ pub struct ThreadEntry {
     pub clear_child_tid: u64,
     pub robust_list_head: u64,
     pub wait_reason: Option<WaitReason>,
+    pub block_state: SyscallBlockState,
     pub thread_exit_code: Option<i32>,
     pub fork_requested: Option<ForkRequest>,
     pub clone_thread_requested: Option<ThreadCloneRequest>,
@@ -396,7 +400,8 @@ pub(crate) mod tests {
             ThreadEntry {
                 tid, pid, kb_addr, frame_buf_addr: None, extra_tls_vma: None,
                 sig_blocked: 0, sig_pending: 0, clear_child_tid: 0, robust_list_head: 0,
-                wait_reason: None, thread_exit_code: None, fork_requested: None,
+                wait_reason: None, block_state: SyscallBlockState::Fresh,
+                thread_exit_code: None, fork_requested: None,
                 clone_thread_requested: None, dlopen_requested: None, dlopen_result: None,
                 spawn_requested: None, spawn_result: None,
             },

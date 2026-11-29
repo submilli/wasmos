@@ -110,3 +110,29 @@ fn ci_workflow_runs_workspace_and_wpkg_all_targets_tests() {
         "CI must run `cargo test --manifest-path crates/wpkg/Cargo.toml --all-targets`"
     );
 }
+
+#[test]
+fn ported_syscall_modules_use_syscall_ctx_without_suspending() {
+    let root = workspace_root();
+    for rel in [
+        "crates/kernel/src/syscall/seam.rs",
+        "crates/kernel/src/syscall/harness.rs",
+        "crates/kernel/src/syscall/time_sys.rs",
+    ] {
+        let raw = fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        for (idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            for forbidden in ["SyscallEnv", "SuspendError", ".suspend("] {
+                assert!(
+                    !trimmed.contains(forbidden),
+                    "{rel}:{} uses legacy `{forbidden}` instead of `SyscallCtx` / `SyscallOutcome`",
+                    idx.saturating_add(1)
+                );
+            }
+        }
+    }
+}

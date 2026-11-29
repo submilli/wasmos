@@ -1,0 +1,405 @@
+//! Engine-free synchronous syscall seam (`SyscallCtx`, `SyscallOutcome`, `SyscallControl`).
+//!
+//! Implements `docs/arch.md` §4.3, §4.4, and §5.2:
+//! - Every ported handler is a plain synchronous function over [`SyscallCtx`] returning
+//!   [`SyscallOutcome::Done`], [`SyscallOutcome::Block`], or [`SyscallOutcome::Control`].
+//! - Handlers hold zero Wasmtime types and cannot suspend across a borrow of [`KernelState`]
+//!   (Invariants I4, I5, I6).
+
+use std::time::Instant;
+
+use wasmos_abi::Errno;
+use wasmos_abi::syscalls::nr;
+
+use super::{arg_i32, arg_u64, time_sys};
+use crate::dylink::DlopenRequest;
+use crate::mem::{AbiStruct, GuestMem, GuestMemExt};
+use crate::signal::delivery::syscall_exit_mem;
+use crate::signal::{
+    DefaultSignalAction, SIG_DFL, SIG_IGN, SIGKILL, SIGSTOP, default_action, dequeue_unmasked,
+};
+use crate::state::{
+    ExecRequest, ForkRequest, KernelState, SpawnRequest, ThreadCloneRequest, WaitReason,
+};
+
+/// Per-thread state preserved across [`SyscallOutcome::Block`] re-evaluations of one syscall,
+/// and cleared automatically when a syscall starts or finishes (`docs/arch.md` §4.3, §5.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SyscallBlockState {
+    #[default]
+    Fresh,
+    /// Cached absolute `Instant` deadline computed on first entry of a relative-timeout syscall.
+    Deadline(Option<Instant>),
+    /// `rt_sigsuspend` original signal mask saved on first entry.
+    SigSuspend { saved_mask: u64 },
+    /// Bytes already transferred in a multi-chunk blocking `write` / `sendto`.
+    PartialTransfer { transferred: usize },
+    /// Completed return value stashed when a post-handler `SIGSTOP` pauses before guest return.
+    Completed(i64),
+}
+
+/// Engine-level control operations requested by a syscall handler (`docs/arch.md` §5.2).
+///
+/// Carried out by the VM / vCPU loop outside the kernel lock after [`SyscallCtx`] is dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyscallControl {
+    /// `SYS_fork` / `SYS_clone` (fork mode): guest kernel block is `STATE_UNWINDING`;
+    /// return `0` to Wasm so instrumented frames unwind to entry before cloning.
+    Fork(ForkRequest),
+    /// `SYS_spawn`: suspend caller, instantiate child process, resume with pid or `-errno`.
+    Spawn(Box<SpawnRequest>),
+    /// `SYS_execve`: replace the calling process image.
+    Exec(ExecRequest),
+    /// `SYS_thread_clone`: suspend caller, spawn sibling fiber, resume caller with `child_tid`.
+    CloneThread(ThreadCloneRequest),
+    /// `SYS_dlopen`: suspend caller, load/link shared object(s), resume caller with handle or `-1`.
+    Dlopen(DlopenRequest),
+    /// `SYS_exit`: terminate only the calling thread with `code`.
+    ExitThread { code: i32 },
+    /// `SYS_exit_group`: terminate all threads in the calling process with exit `code`.
+    ExitGroup { code: i32 },
+    /// Terminate all threads in the calling process due to uncaught/fatal signal `sig`.
+    TerminateSignal { sig: u8 },
+    /// `SYS_sched_yield`: yield the current time slice once and return `0` when resumed.
+    Yield,
+}
+
+/// Outcome of one synchronous kernel syscall handler invocation (`docs/arch.md` §5.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyscallOutcome {
+    /// Return `v` directly to the guest (`>= 0` on success, `-errno` on error, or `RESTART_SYSCALL`).
+    Done(i64),
+    /// Calling thread registered on a wait queue; unlock kernel, suspend fiber, and re-invoke on wakeup.
+    Block,
+    /// Unlock kernel, suspend/unwind fiber, and let the VM / vCPU loop perform `req`.
+    Control(SyscallControl),
+}
+
+impl SyscallOutcome {
+    #[must_use]
+    pub const fn ok(val: i64) -> Self {
+        Self::Done(val)
+    }
+
+    #[must_use]
+    pub const fn err(errno: Errno) -> Self {
+        Self::Done(errno.to_syscall_ret())
+    }
+
+    #[must_use]
+    pub fn from_result(res: Result<i64, Errno>) -> Self {
+        match res {
+            Ok(v) => Self::Done(v),
+            Err(e) => Self::Done(e.to_syscall_ret()),
+        }
+    }
+}
+
+impl From<Result<i64, Errno>> for SyscallOutcome {
+    fn from(res: Result<i64, Errno>) -> Self {
+        Self::from_result(res)
+    }
+}
+
+/// Execution context passed to every kernel syscall handler (`docs/arch.md` §5.2).
+///
+/// Bundles the locked [`KernelState`], the calling thread's `(pid, tid)` identity and stack
+/// pointer, and a [`GuestMem`] accessor for the caller's address space.
+pub struct SyscallCtx<'a> {
+    pub kernel: &'a mut KernelState,
+    pub pid: i32,
+    pub tid: i32,
+    pub sp: u64,
+    pub mem: &'a mut dyn GuestMem,
+}
+
+impl<'a> SyscallCtx<'a> {
+    pub fn new(
+        kernel: &'a mut KernelState,
+        pid: i32,
+        tid: i32,
+        sp: u64,
+        mem: &'a mut dyn GuestMem,
+    ) -> Self {
+        kernel.current_pid = pid;
+        kernel.current_tid = tid;
+        Self { kernel, pid, tid, sp, mem }
+    }
+
+    pub fn from_active(kernel: &'a mut KernelState, sp: u64, mem: &'a mut dyn GuestMem) -> Self {
+        let pid = kernel.current_pid;
+        let tid = kernel.current_tid;
+        Self { kernel, pid, tid, sp, mem }
+    }
+
+    pub fn read_struct<T: AbiStruct>(&self, addr: u64) -> Result<T, Errno> {
+        self.mem.read_struct(addr)
+    }
+
+    pub fn write_struct<T: AbiStruct>(&mut self, addr: u64, val: &T) -> Result<(), Errno> {
+        self.mem.write_struct(addr, val)
+    }
+
+    pub fn write_opt_struct<T: AbiStruct>(&mut self, addr: u64, val: &T) -> Result<(), Errno> {
+        self.mem.write_opt_struct(addr, val)
+    }
+
+    #[must_use]
+    pub fn block_state(&self) -> SyscallBlockState {
+        self.kernel
+            .threads
+            .get(&self.tid)
+            .map_or(SyscallBlockState::Fresh, |t| t.block_state)
+    }
+
+    pub fn set_block_state(&mut self, state: SyscallBlockState) {
+        if let Some(t) = self.kernel.threads.get_mut(&self.tid) {
+            t.block_state = state;
+        }
+    }
+
+    pub fn clear_block_state(&mut self) {
+        if let Some(t) = self.kernel.threads.get_mut(&self.tid) {
+            t.block_state = SyscallBlockState::Fresh;
+            t.wait_reason = None;
+        }
+    }
+
+    /// Marks the calling thread blocked on `reason` and returns [`SyscallOutcome::Block`].
+    pub fn block_on(&mut self, reason: WaitReason) -> SyscallOutcome {
+        if let Some(t) = self.kernel.threads.get_mut(&self.tid) {
+            t.wait_reason = Some(reason);
+        }
+        SyscallOutcome::Block
+    }
+
+    /// Processes pending unmasked default-action signals (`SIGKILL`, `SIGSTOP`, default `Terminate`).
+    pub fn check_default_signals(&mut self) -> Option<SyscallOutcome> {
+        loop {
+            let sig_blocked = self.kernel.threads.get(&self.tid).map(|t| t.sig_blocked)?;
+            let held = sig_blocked | self.kernel.caught_mask(self.pid);
+            let from_thread = self
+                .kernel
+                .threads
+                .get_mut(&self.tid)
+                .and_then(|t| dequeue_unmasked(&mut t.sig_pending, held));
+            let sig = if let Some(s) = from_thread {
+                s
+            } else {
+                self.kernel
+                    .processes
+                    .get_mut(&self.pid)
+                    .and_then(|p| dequeue_unmasked(&mut p.sig_pending, held))?
+            };
+            let act = self
+                .kernel
+                .processes
+                .get(&self.pid)
+                .and_then(|p| p.sig_actions.get(sig))
+                .unwrap_or_default();
+
+            if sig == SIGKILL {
+                if let Some(p) = self.kernel.processes.get_mut(&self.pid) {
+                    p.group_exit_status = Some(i32::from(SIGKILL));
+                }
+                return Some(SyscallOutcome::Control(SyscallControl::TerminateSignal {
+                    sig: SIGKILL,
+                }));
+            }
+
+            if sig == SIGSTOP
+                || (act.handler == SIG_DFL && default_action(sig) == DefaultSignalAction::Stop)
+            {
+                let ppid = if let Some(p) = self.kernel.processes.get_mut(&self.pid) {
+                    p.stopped = true;
+                    p.stop_report = Some(sig);
+                    p.ppid
+                } else {
+                    0
+                };
+                self.kernel.wake_wait4_parent(ppid);
+                return Some(SyscallOutcome::Block);
+            }
+
+            if act.handler == SIG_IGN {
+                continue;
+            }
+            if act.handler == SIG_DFL {
+                match default_action(sig) {
+                    DefaultSignalAction::Ignore | DefaultSignalAction::Continue => continue,
+                    DefaultSignalAction::Terminate => {
+                        if let Some(p) = self.kernel.processes.get_mut(&self.pid) {
+                            p.group_exit_status = Some(i32::from(sig));
+                        }
+                        return Some(SyscallOutcome::Control(SyscallControl::TerminateSignal {
+                            sig,
+                        }));
+                    }
+                    DefaultSignalAction::Stop => continue,
+                }
+            }
+        }
+    }
+
+    /// Checks for default-action signals and caught unmasked signals before blocking on a wait.
+    ///
+    /// Pass `restartable = true` when `SA_RESTART` should convert `EINTR` to `RESTART_SYSCALL`
+    /// at syscall exit, or `restartable = false` for syscalls like `nanosleep` that never auto-restart.
+    pub fn check_signals_for_wait(&mut self, restartable: bool) -> Option<SyscallOutcome> {
+        if let Some(out) = self.check_default_signals() {
+            return Some(out);
+        }
+        if self.kernel.interrupts_wait(true, !restartable) {
+            return Some(SyscallOutcome::err(Errno::Eintr));
+        }
+        None
+    }
+}
+
+/// Resets `tid`'s [`SyscallBlockState`] to [`SyscallBlockState::Fresh`] before a new syscall begins.
+pub fn begin_syscall(kernel: &mut KernelState, tid: i32) {
+    if let Some(t) = kernel.threads.get_mut(&tid) {
+        t.block_state = SyscallBlockState::Fresh;
+    }
+}
+
+/// Returns `true` when `sys_nr` is dispatched through the [`SyscallCtx`] seam (`M1-02`+).
+#[must_use]
+pub const fn is_ported_nr(sys_nr: u32) -> bool {
+    matches!(
+        sys_nr,
+        nr::NANOSLEEP
+            | nr::SETITIMER
+            | nr::CLOCK_GETTIME
+            | nr::CLOCK_GETRES
+            | nr::CLOCK_NANOSLEEP
+            | nr::TIMES
+            | nr::UNAME
+            | nr::GETRLIMIT
+            | nr::GETRUSAGE
+            | nr::PRLIMIT64
+            | nr::GETCPU
+            | nr::GETTIMEOFDAY
+            | nr::SYSINFO
+            | nr::RISCV_HWPROBE
+            | nr::RISCV_FLUSH_ICACHE
+            | nr::GETRANDOM
+    )
+}
+
+/// Resolves `(import_name, nr_opt, args)` to `(sys_nr, call_args)` if handled by [`dispatch_ctx_by_nr`].
+#[must_use]
+pub fn resolve_ported_call<'a>(
+    import_name: &str,
+    nr_opt: Option<u32>,
+    args: &'a [u64],
+) -> Option<(u32, &'a [u64])> {
+    if let Some(sys_nr) = nr_opt {
+        return is_ported_nr(sys_nr).then_some((sys_nr, args));
+    }
+    if import_name == "SYS__syscall" {
+        let dyn_nr = u32::try_from(arg_u64(args, 0)).unwrap_or(u32::MAX);
+        return is_ported_nr(dyn_nr).then(|| (dyn_nr, args.get(1..).unwrap_or(&[])));
+    }
+    None
+}
+
+/// Dispatches a ported `asm-generic` syscall number onto its [`SyscallCtx`] handler.
+pub fn dispatch_ctx_by_nr(
+    ctx: &mut SyscallCtx<'_>,
+    sys_nr: u32,
+    args: &[u64],
+) -> Option<SyscallOutcome> {
+    let out = match sys_nr {
+        nr::NANOSLEEP => time_sys::sys_nanosleep(ctx, arg_u64(args, 0)),
+        nr::SETITIMER => time_sys::sys_setitimer(ctx, arg_u64(args, 2)),
+        nr::CLOCK_GETTIME => time_sys::sys_clock_gettime(ctx, arg_i32(args, 0), arg_u64(args, 1)),
+        nr::CLOCK_GETRES => time_sys::sys_clock_getres(ctx, arg_u64(args, 1)),
+        nr::CLOCK_NANOSLEEP => time_sys::sys_clock_nanosleep(
+            ctx,
+            arg_i32(args, 0),
+            arg_i32(args, 1),
+            arg_u64(args, 2),
+        ),
+        nr::TIMES => time_sys::sys_times(ctx, arg_u64(args, 0)),
+        nr::UNAME => time_sys::sys_uname(ctx, arg_u64(args, 0)),
+        nr::GETRLIMIT => time_sys::sys_prlimit64(ctx, arg_i32(args, 0), arg_u64(args, 1)),
+        nr::GETRUSAGE => time_sys::sys_getrusage(ctx, arg_u64(args, 1)),
+        nr::PRLIMIT64 => time_sys::sys_prlimit64(ctx, arg_i32(args, 1), arg_u64(args, 3)),
+        nr::GETCPU => time_sys::sys_getcpu(ctx, arg_u64(args, 0), arg_u64(args, 1)),
+        nr::GETTIMEOFDAY => time_sys::sys_gettimeofday(ctx, arg_u64(args, 0)),
+        nr::SYSINFO => time_sys::sys_sysinfo(ctx, arg_u64(args, 0)),
+        nr::RISCV_HWPROBE => time_sys::sys_riscv_hwprobe(
+            ctx,
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+            arg_u64(args, 3),
+            arg_i32(args, 4),
+        ),
+        nr::RISCV_FLUSH_ICACHE => time_sys::sys_riscv_flush_icache(
+            ctx,
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+        ),
+        nr::GETRANDOM => {
+            time_sys::sys_getrandom(ctx, arg_u64(args, 0), arg_u64(args, 1), arg_i32(args, 2))
+        }
+        _ => return None,
+    };
+    Some(out)
+}
+
+/// Runs a single locked step of `handler` with pre/post signal handling and `syscall_exit` epilogue.
+pub fn run_handler_step(
+    ctx: &mut SyscallCtx<'_>,
+    handler: impl FnOnce(&mut SyscallCtx<'_>) -> SyscallOutcome,
+) -> SyscallOutcome {
+    ctx.kernel.current_pid = ctx.pid;
+    ctx.kernel.current_tid = ctx.tid;
+
+    if let Some(pre_sig) = ctx.check_default_signals() {
+        if matches!(pre_sig, SyscallOutcome::Control(_)) {
+            ctx.clear_block_state();
+        }
+        return pre_sig;
+    }
+
+    if let SyscallBlockState::Completed(stashed_ret) = ctx.block_state() {
+        ctx.clear_block_state();
+        let final_ret = syscall_exit_mem(ctx.kernel, ctx.mem, stashed_ret);
+        return SyscallOutcome::Done(final_ret);
+    }
+
+    match handler(ctx) {
+        SyscallOutcome::Done(raw_ret) => {
+            ctx.clear_block_state();
+            if let Some(post_sig) = ctx.check_default_signals() {
+                if post_sig == SyscallOutcome::Block {
+                    ctx.set_block_state(SyscallBlockState::Completed(raw_ret));
+                }
+                return post_sig;
+            }
+            let final_ret = syscall_exit_mem(ctx.kernel, ctx.mem, raw_ret);
+            SyscallOutcome::Done(final_ret)
+        }
+        SyscallOutcome::Block => SyscallOutcome::Block,
+        SyscallOutcome::Control(ctrl) => {
+            ctx.clear_block_state();
+            SyscallOutcome::Control(ctrl)
+        }
+    }
+}
+
+/// Runs one locked step of `sys_nr` on `ctx` (`docs/arch.md` §5.2).
+pub fn run_syscall_step(ctx: &mut SyscallCtx<'_>, sys_nr: u32, args: &[u64]) -> SyscallOutcome {
+    run_handler_step(ctx, |c| {
+        dispatch_ctx_by_nr(c, sys_nr, args).unwrap_or_else(|| SyscallOutcome::err(Errno::Enosys))
+    })
+}
+
+/// Applies the `syscall_exit` epilogue after a resuming [`SyscallControl`] completes in the VM.
+pub fn finish_control_return(kernel: &mut KernelState, mem: &mut dyn GuestMem, ret: i64) -> i64 {
+    syscall_exit_mem(kernel, mem, ret)
+}

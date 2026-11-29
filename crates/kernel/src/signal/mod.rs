@@ -55,7 +55,7 @@ pub const fn sig_bit(sig: u8) -> u64 {
 
 /// Per-process signal disposition table (`1..=64`, shared across threads unless unshared;
 /// cloned on `fork()`, reset to `SIG_DFL` for caught signals on `execve()`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignalActions {
     actions: [KSigAction; 64],
 }

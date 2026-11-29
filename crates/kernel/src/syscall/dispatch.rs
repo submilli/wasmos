@@ -12,17 +12,125 @@ use wasmos_abi::syscalls::nr;
 
 use super::{
     SuspendError, SyscallEnv, arg_i32, arg_i64, arg_u64, check_and_deliver_signals, fs, io, poll,
-    process, signal,
+    process, seam, signal,
 };
+use crate::signal::SIGKILL;
 use crate::state::ForkRequest;
 
-/// Top-level entry point invoked by `wasmos-vm` for every `linux.SYS_*` import call.
+fn apply_env_control(
+    env: &mut dyn SyscallEnv,
+    ctrl: seam::SyscallControl,
+) -> Result<i64, SuspendError> {
+    use seam::SyscallControl;
+    match ctrl {
+        SyscallControl::Fork(req) => {
+            if let Ok(t) = env.kernel_mut().active_thread_mut() {
+                t.fork_requested = Some(req);
+            }
+            Ok(signal::syscall_exit(env, 0))
+        }
+        SyscallControl::Spawn(req) => {
+            match env.kernel_mut().active_thread_mut() {
+                Ok(t) => t.spawn_requested = Some(*req),
+                Err(e) => {
+                    env.kernel_mut().release_fd_table(req.fds);
+                    return Ok(signal::syscall_exit(env, e.to_syscall_ret()));
+                }
+            }
+            env.suspend()?;
+            let res = env
+                .kernel_mut()
+                .active_thread_mut()
+                .ok()
+                .and_then(|t| t.spawn_result.take())
+                .unwrap_or_else(|| Errno::Eagain.to_syscall_ret());
+            Ok(signal::syscall_exit(env, res))
+        }
+        SyscallControl::CloneThread(req) => {
+            let child_tid = i64::from(req.child_tid);
+            if let Ok(t) = env.kernel_mut().active_thread_mut() {
+                t.clone_thread_requested = Some(req);
+            }
+            env.suspend()?;
+            Ok(signal::syscall_exit(env, child_tid))
+        }
+        SyscallControl::Dlopen(req) => {
+            if let Ok(t) = env.kernel_mut().active_thread_mut() {
+                t.dlopen_requested = Some(req);
+            }
+            env.suspend()?;
+            let res = env
+                .kernel_mut()
+                .active_thread_mut()
+                .ok()
+                .and_then(|t| t.dlopen_result.take())
+                .unwrap_or(-1);
+            Ok(signal::syscall_exit(env, res))
+        }
+        SyscallControl::Yield => {
+            env.suspend()?;
+            Ok(signal::syscall_exit(env, 0))
+        }
+        SyscallControl::Exec(req) => {
+            if let Ok(p) = env.kernel_mut().active_proc_mut() {
+                p.exec_requested = Some(req);
+            }
+            Err(SuspendError::Terminated("process_exec"))
+        }
+        SyscallControl::ExitThread { code } => {
+            if let Ok(t) = env.kernel_mut().active_thread_mut() {
+                t.thread_exit_code = Some(code);
+            }
+            Err(SuspendError::Terminated("thread_exit"))
+        }
+        SyscallControl::ExitGroup { code } => {
+            if let Ok(p) = env.kernel_mut().active_proc_mut() {
+                p.group_exit_status = Some((code & 0xff) << 8);
+            }
+            Err(SuspendError::Terminated("process_exit_group"))
+        }
+        SyscallControl::TerminateSignal { sig } => {
+            if let Ok(p) = env.kernel_mut().active_proc_mut() {
+                p.group_exit_status = Some(i32::from(sig));
+            }
+            let reason = if sig == SIGKILL { "process_killed" } else { "process_signal_terminated" };
+            Err(SuspendError::Terminated(reason))
+        }
+    }
+}
+
+fn run_ported_on_env(
+    env: &mut dyn SyscallEnv,
+    sys_nr: u32,
+    args: &[u64],
+) -> Result<i64, SuspendError> {
+    let sp = if sys_nr == nr::SIGALTSTACK { env.current_stack_pointer().unwrap_or(0) } else { 0 };
+    let tid = env.kernel().current_tid;
+    seam::begin_syscall(env.kernel_mut(), tid);
+    loop {
+        let mut out = seam::SyscallOutcome::err(Errno::Enosys);
+        env.with_kernel_and_mem(&mut |kernel, mem| {
+            let mut ctx = seam::SyscallCtx::from_active(kernel, sp, mem);
+            out = seam::run_syscall_step(&mut ctx, sys_nr, args);
+        });
+        match out {
+            seam::SyscallOutcome::Done(v) => return Ok(v),
+            seam::SyscallOutcome::Block => env.suspend()?,
+            seam::SyscallOutcome::Control(ctrl) => return apply_env_control(env, ctrl),
+        }
+    }
+}
+
+/// Top-level entry point invoked by `wasmos-vm` (for legacy handlers) and `TestSyscallEnv`.
 pub fn dispatch_syscall(
     env: &mut dyn SyscallEnv,
     import_name: &str,
     nr_opt: Option<u32>,
     args: &[u64],
 ) -> Result<i64, SuspendError> {
+    if let Some((sys_nr, call_args)) = seam::resolve_ported_call(import_name, nr_opt, args) {
+        return run_ported_on_env(env, sys_nr, call_args);
+    }
     let ret = dispatch_syscall_inner(env, import_name, nr_opt, args)?;
     Ok(signal::syscall_exit(env, ret))
 }
@@ -130,6 +238,18 @@ pub fn dispatch_by_nr(
     sys_nr: u32,
     args: &[u64],
 ) -> Result<Result<i64, Errno>, SuspendError> {
+    if seam::is_ported_nr(sys_nr) {
+        let v = run_ported_on_env(env, sys_nr, args)?;
+        let res = if v < 0 {
+            i32::try_from(v.saturating_neg())
+                .ok()
+                .and_then(Errno::from_raw)
+                .map_or(Ok(v), Err)
+        } else {
+            Ok(v)
+        };
+        return Ok(res);
+    }
     if let Some(res) = dispatch_fs_io_poll(env, sys_nr, args)? {
         return Ok(res);
     }

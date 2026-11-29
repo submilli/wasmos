@@ -4,7 +4,7 @@ use wasmos_abi::Errno;
 use wasmos_abi::syscalls::nr;
 
 use crate::syscall::{
-    SuspendError, SyscallEnv, arg_i32, arg_u64, mm, net, process, signal, sync, time_sys,
+    SuspendError, SyscallEnv, arg_i32, arg_u64, mm, net, process, signal, sync,
 };
 
 pub(super) fn dispatch_task_sync_sig(
@@ -36,20 +36,6 @@ pub(super) fn dispatch_task_sync_sig(
             arg_u64(args, 1),
             arg_u64(args, 2),
         )),
-        nr::NANOSLEEP => time_sys::sys_nanosleep(env, arg_u64(args, 0)),
-        nr::SETITIMER => Ok(time_sys::sys_setitimer(env, arg_u64(args, 2))),
-        nr::CLOCK_GETTIME => Ok(time_sys::sys_clock_gettime(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-        )),
-        nr::CLOCK_GETRES => Ok(time_sys::sys_clock_getres(env, arg_u64(args, 1))),
-        nr::CLOCK_NANOSLEEP => time_sys::sys_clock_nanosleep(
-            env,
-            arg_i32(args, 0),
-            arg_i32(args, 1),
-            arg_u64(args, 2),
-        ),
         nr::SCHED_SETPARAM..=nr::SCHED_GETSCHEDULER
         | nr::SCHED_SETAFFINITY
         | nr::SCHED_GET_PRIORITY_MAX
@@ -113,7 +99,6 @@ pub(super) fn dispatch_task_sync_sig(
             arg_u64(args, 1),
             arg_u64(args, 2),
         )),
-        nr::TIMES => Ok(time_sys::sys_times(env, arg_u64(args, 0))),
         nr::SETPGID => Ok(process::sys_setpgid(
             env,
             arg_i32(args, 0),
@@ -122,31 +107,12 @@ pub(super) fn dispatch_task_sync_sig(
         nr::GETPGID => Ok(process::sys_getpgid(env, arg_i32(args, 0))),
         nr::GETSID => Ok(process::sys_getsid(env, arg_i32(args, 0))),
         nr::SETSID => Ok(process::sys_setsid(env)),
-        nr::UNAME => Ok(time_sys::sys_uname(env, arg_u64(args, 0))),
-        nr::GETRLIMIT => Ok(time_sys::sys_prlimit64(
-            env,
-            arg_i32(args, 0),
-            arg_u64(args, 1),
-        )),
         nr::SETRLIMIT | nr::PRCTL => Ok(Ok(0)),
-        nr::GETRUSAGE => Ok(time_sys::sys_getrusage(env, arg_u64(args, 1))),
-        nr::PRLIMIT64 => Ok(time_sys::sys_prlimit64(
-            env,
-            arg_i32(args, 1),
-            arg_u64(args, 3),
-        )),
         nr::UMASK => Ok(process::sys_umask(env, arg_i32(args, 0))),
-        nr::GETCPU => Ok(time_sys::sys_getcpu(
-            env,
-            arg_u64(args, 0),
-            arg_u64(args, 1),
-        )),
-        nr::GETTIMEOFDAY => Ok(time_sys::sys_gettimeofday(env, arg_u64(args, 0))),
         nr::GETPID => Ok(process::sys_getpid(env)),
         nr::GETPPID => Ok(process::sys_getppid(env)),
         nr::GETUID..=nr::GETEGID => Ok(process::sys_getugid(env)),
         nr::GETTID => Ok(process::sys_gettid(env)),
-        nr::SYSINFO => Ok(time_sys::sys_sysinfo(env, arg_u64(args, 0))),
         nr::WAIT4 => process::sys_wait4(
             env,
             arg_i32(args, 0),
@@ -295,26 +261,6 @@ pub(super) fn dispatch_net_mm_misc(
         )),
         nr::MSYNC => Ok(mm::sys_msync(env, arg_u64(args, 0), arg_u64(args, 1))),
         nr::MADVISE => Ok(mm::sys_madvise(
-            env,
-            arg_u64(args, 0),
-            arg_u64(args, 1),
-            arg_i32(args, 2),
-        )),
-        nr::RISCV_HWPROBE => Ok(time_sys::sys_riscv_hwprobe(
-            env,
-            arg_u64(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-            arg_u64(args, 3),
-            arg_i32(args, 4),
-        )),
-        nr::RISCV_FLUSH_ICACHE => Ok(time_sys::sys_riscv_flush_icache(
-            env,
-            arg_u64(args, 0),
-            arg_u64(args, 1),
-            arg_u64(args, 2),
-        )),
-        nr::GETRANDOM => Ok(time_sys::sys_getrandom(
             env,
             arg_u64(args, 0),
             arg_u64(args, 1),

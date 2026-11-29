@@ -13,6 +13,7 @@ use wasmos_kernel::state::{
     ExecRequest, KernelState, ProcessEntry, SpawnPgid, SpawnRequest, SpawnSid, ThreadEntry,
     ZombieChild,
 };
+use wasmos_kernel::syscall::seam::SyscallBlockState;
 use wasmos_kernel::sync::walk_robust_list;
 use wasmos_kernel::syscall::mm::flush_shared_mmaps_range_mem;
 use wasmtime::{Linker, Module, Store, TypedFunc};
@@ -42,6 +43,7 @@ pub(super) fn build_thread_entry(
         clear_child_tid,
         robust_list_head: 0,
         wait_reason: None,
+        block_state: SyscallBlockState::Fresh,
         thread_exit_code: None,
         fork_requested: None,
         clone_thread_requested: None,

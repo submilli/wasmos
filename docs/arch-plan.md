@@ -91,8 +91,8 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
 | M1-01 | Separate kernel state from engine handles | L | — | M0-16 | `done` |
-| M1-02 | The syscall seam | M | Fable 5.2 | M1-01 | `ready` |
-| M1-03 | Move every handler behind the seam | XL | Opus 5.5 | M1-02 | `waiting` |
+| M1-02 | The syscall seam | M | — | M1-01 | `done` |
+| M1-03 | Move every handler behind the seam | XL | Opus 5.5 | M1-02 | `ready` |
 | M1-04 | Split the crates | M | Opus 5.5 | M1-03 | `waiting` |
 | M1-05 | The fault boundary | M | Fable 5.2 | M1-01 | `ready` |
 | M1-06 | The OS object holds the kernel | M | Fable 5.2 | M1-04 | `waiting` |
@@ -563,6 +563,10 @@ Repo: K · Depends: M0-16 · Model: Fable 5.2
 Repo: K · Depends: M1-01 · Model: Fable 5.2
 - **Do:** Introduce `SyscallCtx`, `GuestMem` with typed and bounded accessors, and the `Done` / `Block` / `Control` outcome (arch §5.2, §5.3). Port one syscall area end to end as the pattern, and add the unit-test harness that runs a handler against a byte-vector memory.
 - **Done when:** the ported area has handler-level unit tests with no guest binary.
+- **Outcome:** done on 2026-11-29.
+  - **`GuestMem` (`crates/kernel/src/mem.rs`, `mem_abi.rs`, `mem_vec.rs`):** introduced `GuestMem` (`copy_in`/`copy_out`, pre-allocation bounded `read_bytes_capped`/`read_bytes_clamped`, bounded C-string reads, page-permission checks via `check_access`, typed `AbiStruct` reads/writes across all `wasmos-abi` UAPI/signal/spawn/kernel-block structs via `GuestMemExt`, and 4-byte-aligned `atomic_load_u32` / `atomic_cmpxchg_u32` for `futex`), plus simulated per-page `PagePerm` enforcement on `VecGuestMem`.
+  - **Synchronous seam & outcomes (`crates/kernel/src/syscall/seam.rs`, `crates/vm/src/linker.rs`):** introduced `SyscallCtx<'a>` (`kernel`, `pid`, `tid`, `sp`, `mem`), `SyscallOutcome` (`Done(i64)` / `Block` / `Control(SyscallControl)`), and per-thread `SyscallBlockState` so restartable `Block` handlers preserve relative deadlines and post-handler `SIGSTOP` completions across wakeups while dropping all borrows of `KernelState` and `SliceGuestMem` before `suspend_fiber()` (Invariant I5).
+  - **Ported area & byte-vector harness (`crates/kernel/src/syscall/time_sys.rs`, `harness.rs`):** ported all 16 `nr::*` syscalls in `time_sys.rs` (`clock_gettime`, `clock_getres`, `gettimeofday`, `nanosleep`, `clock_nanosleep`, `times`, `setitimer`, `sysinfo`, `uname`, `getrlimit`/`prlimit64`, `getrusage`, `getcpu`, `getrandom`, `riscv_hwprobe`, `riscv_flush_icache`) onto `SyscallCtx` -> `SyscallOutcome`, tested directly against `SyscallHarness` (`VecGuestMem` with unmapped page 0, `FakeClock`, `DeterministicEntropy`, and zero guest binaries) and guarded in `architecture_guards.rs`. `M1-03` is now `ready`.
 
 ### M1-03 · Move every handler behind the seam `XL`
 Repo: K · Depends: M1-02 · Model: Opus 5.5

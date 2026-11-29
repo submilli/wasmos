@@ -1,7 +1,9 @@
-//! Engine-free time, sleep, resource-limit, entropy, and system-info syscall handlers.
+//! Engine-free time, sleep, resource-limit, entropy, and system-info syscall handlers (`M1-02`).
 //!
-//! Upholds `docs/arch.md` §5.2, Invariant I4 (zero engine types), and Invariant I12
-//! (all time & entropy flow exclusively through `KernelState::clock` and `KernelState::entropy`).
+//! Reference area ported end-to-end onto [`SyscallCtx`], [`GuestMem`] typed/bounded accessors,
+//! and [`SyscallOutcome`] (`Done` / `Block` / `Control`) per `docs/arch.md` §5.2 & §5.3,
+//! upholding Invariants I4 (no engine types), I5 (no suspension while holding kernel state),
+//! I6 (copy-in/copy-out only), and I12 (time and entropy via providers).
 
 #![forbid(unsafe_code)]
 
@@ -11,156 +13,116 @@ use wasmos_abi::linux::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, TIMER_ABSTIME
 use wasmos_abi::wire::{RUsage, Rlimit64, SysInfo, Timespec, Timeval, Tms, UtsName};
 use wasmos_abi::{Errno, SYS_RISCV_FLUSH_ICACHE_LOCAL};
 
-use super::{SuspendError, SyscallEnv, check_and_deliver_signals};
+use super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
 use crate::state::WaitReason;
 
-/// Reads and validates a 16-byte Linux `struct timespec` from non-null `ts_ptr`.
-pub fn read_timespec_duration(env: &dyn SyscallEnv, ts_ptr: u64) -> Result<Duration, Errno> {
-    if ts_ptr == 0 {
-        return Err(Errno::Efault);
-    }
-    let raw = env.read_bytes(ts_ptr, Timespec::BYTES as u64)?;
-    Timespec::decode(&raw)?.to_duration()
+/// Reads and validates a 16-byte Linux `struct timespec` from non-null `ts_ptr` via [`GuestMem`].
+pub fn read_timespec_duration(ctx: &SyscallCtx<'_>, ts_ptr: u64) -> Result<Duration, Errno> {
+    ctx.read_struct::<Timespec>(ts_ptr)?.to_duration()
 }
 
 fn sleep_until(
-    env: &mut dyn SyscallEnv,
-    deadline: Instant,
-) -> Result<Result<i64, Errno>, SuspendError> {
-    while env.kernel().clock.now_instant() < deadline {
-        if check_and_deliver_signals(env, true, true)? {
-            return Ok(Err(Errno::Eintr));
-        }
-        env.kernel_mut().set_active_wait(WaitReason::Sleep(deadline));
-        env.suspend()?;
+    ctx: &mut SyscallCtx<'_>,
+    compute_deadline: impl FnOnce(&SyscallCtx<'_>) -> Result<Instant, Errno>,
+) -> SyscallOutcome {
+    let deadline = match ctx.block_state() {
+        SyscallBlockState::Deadline(Some(dl)) => dl,
+        _ => match compute_deadline(ctx) {
+            Ok(dl) => {
+                ctx.set_block_state(SyscallBlockState::Deadline(Some(dl)));
+                dl
+            }
+            Err(e) => return SyscallOutcome::err(e),
+        },
+    };
+    if ctx.kernel.clock.now_instant() >= deadline {
+        return SyscallOutcome::ok(0);
     }
-    Ok(Ok(0))
+    if let Some(sig_out) = ctx.check_signals_for_wait(false) {
+        return sig_out;
+    }
+    ctx.block_on(WaitReason::Sleep(deadline))
 }
 
-pub fn sys_sysinfo(env: &mut dyn SyscallEnv, info_ptr: u64) -> Result<i64, Errno> {
+pub fn sys_sysinfo(ctx: &mut SyscallCtx<'_>, info_ptr: u64) -> SyscallOutcome {
     let info = {
-        let k = env.kernel();
+        let k = &*ctx.kernel;
         let uptime = i64::try_from(k.clock.monotonic_elapsed().as_secs()).unwrap_or(0);
         let total = k.budget.limit();
         let free = total.saturating_sub(k.budget.used());
         let procs = u16::try_from(k.processes.len()).unwrap_or(1);
         SysInfo::new(uptime, total, free, procs)
     };
-    env.write_bytes(info_ptr, &info.encode())?;
-    Ok(0)
+    ctx.write_struct(info_ptr, &info).map(|()| 0).into()
 }
 
-pub fn sys_uname(env: &mut dyn SyscallEnv, buf_ptr: u64) -> Result<i64, Errno> {
+pub fn sys_uname(ctx: &mut SyscallCtx<'_>, buf_ptr: u64) -> SyscallOutcome {
     let uts = UtsName::wasmos_default();
-    env.write_bytes(buf_ptr, &uts.encode())?;
-    Ok(0)
+    ctx.write_struct(buf_ptr, &uts).map(|()| 0).into()
 }
 
-pub fn sys_clock_gettime(
-    env: &mut dyn SyscallEnv,
-    clk_id: i32,
-    tp_ptr: u64,
-) -> Result<i64, Errno> {
+pub fn sys_clock_gettime(ctx: &mut SyscallCtx<'_>, clk_id: i32, tp_ptr: u64) -> SyscallOutcome {
     if tp_ptr == 0 {
-        return Ok(0);
+        return SyscallOutcome::ok(0);
     }
-    let dur = {
-        let clk = &env.kernel().clock;
-        if clk_id == 0 {
-            clk.realtime()
-        } else {
-            clk.monotonic_elapsed()
-        }
+    let dur = if clk_id == 0 {
+        ctx.kernel.clock.realtime()
+    } else {
+        ctx.kernel.clock.monotonic_elapsed()
     };
     let ts = Timespec::from_duration(dur);
-    env.write_bytes(tp_ptr, &ts.encode())?;
-    Ok(0)
+    ctx.write_struct(tp_ptr, &ts).map(|()| 0).into()
 }
 
-pub fn sys_clock_getres(env: &mut dyn SyscallEnv, res_ptr: u64) -> Result<i64, Errno> {
-    if res_ptr == 0 {
-        return Ok(0);
-    }
+pub fn sys_clock_getres(ctx: &mut SyscallCtx<'_>, res_ptr: u64) -> SyscallOutcome {
     let ts = Timespec { secs: 0, nsecs: 1 };
-    env.write_bytes(res_ptr, &ts.encode())?;
-    Ok(0)
+    ctx.write_opt_struct(res_ptr, &ts).map(|()| 0).into()
 }
 
-pub fn sys_gettimeofday(env: &mut dyn SyscallEnv, tv_ptr: u64) -> Result<i64, Errno> {
+pub fn sys_gettimeofday(ctx: &mut SyscallCtx<'_>, tv_ptr: u64) -> SyscallOutcome {
     if tv_ptr == 0 {
-        return Ok(0);
+        return SyscallOutcome::ok(0);
     }
-    let dur = env.kernel().clock.realtime();
-    let tv = Timeval::from_duration(dur);
-    env.write_bytes(tv_ptr, &tv.encode())?;
-    Ok(0)
+    let tv = Timeval::from_duration(ctx.kernel.clock.realtime());
+    ctx.write_struct(tv_ptr, &tv).map(|()| 0).into()
 }
 
-pub fn sys_nanosleep(
-    env: &mut dyn SyscallEnv,
-    req_ptr: u64,
-) -> Result<Result<i64, Errno>, SuspendError> {
-    let dur = match read_timespec_duration(env, req_ptr) {
-        Ok(d) => d,
-        Err(e) => return Ok(Err(e)),
-    };
-    let deadline = env.kernel().clock.deadline_after(dur);
-    sleep_until(env, deadline)
+pub fn sys_nanosleep(ctx: &mut SyscallCtx<'_>, req_ptr: u64) -> SyscallOutcome {
+    sleep_until(ctx, |c| {
+        let dur = read_timespec_duration(c, req_ptr)?;
+        Ok(c.kernel.clock.deadline_after(dur))
+    })
 }
 
 pub fn sys_clock_nanosleep(
-    env: &mut dyn SyscallEnv,
+    ctx: &mut SyscallCtx<'_>,
     clk_id: i32,
     flags: i32,
     req_ptr: u64,
-) -> Result<Result<i64, Errno>, SuspendError> {
+) -> SyscallOutcome {
     if (flags & TIMER_ABSTIME) == 0 {
-        return sys_nanosleep(env, req_ptr);
+        return sys_nanosleep(ctx, req_ptr);
     }
-    let target = match read_timespec_duration(env, req_ptr) {
-        Ok(d) => d,
-        Err(e) => return Ok(Err(e)),
-    };
-    let deadline = env.kernel().clock.abs_deadline(clk_id == 0, target);
-    sleep_until(env, deadline)
+    sleep_until(ctx, |c| {
+        let target = read_timespec_duration(c, req_ptr)?;
+        Ok(c.kernel.clock.abs_deadline(clk_id == 0, target))
+    })
 }
 
-pub fn sys_getresugid(
-    env: &mut dyn SyscallEnv,
-    r_ptr: u64,
-    e_ptr: u64,
-    s_ptr: u64,
-) -> Result<i64, Errno> {
-    for ptr in [r_ptr, e_ptr, s_ptr] {
-        if ptr != 0 {
-            env.write_u32(ptr, 0)?;
-        }
-    }
-    Ok(0)
-}
-
-pub fn sys_times(env: &mut dyn SyscallEnv, tms_ptr: u64) -> Result<i64, Errno> {
-    let elapsed_ms = env.kernel().clock.monotonic_elapsed().as_millis();
+pub fn sys_times(ctx: &mut SyscallCtx<'_>, tms_ptr: u64) -> SyscallOutcome {
+    let elapsed_ms = ctx.kernel.clock.monotonic_elapsed().as_millis();
     let ticks = i64::try_from(elapsed_ms.checked_div(10).unwrap_or(0)).unwrap_or(0);
-    if tms_ptr != 0 {
-        let tms = Tms {
-            utime: ticks,
-            ..Tms::default()
-        };
-        env.write_bytes(tms_ptr, &tms.encode())?;
-    }
-    Ok(ticks.saturating_add(100_000))
+    let tms = Tms { utime: ticks, ..Tms::default() };
+    ctx.write_opt_struct(tms_ptr, &tms)
+        .map(|()| ticks.saturating_add(100_000))
+        .into()
 }
 
-pub fn sys_prlimit64(
-    env: &mut dyn SyscallEnv,
-    resource: i32,
-    old_ptr: u64,
-) -> Result<i64, Errno> {
+pub fn sys_prlimit64(ctx: &mut SyscallCtx<'_>, resource: i32, old_ptr: u64) -> SyscallOutcome {
     if old_ptr == 0 {
-        return Ok(0);
+        return SyscallOutcome::ok(0);
     }
-    let mem_lim = env.kernel().budget.limit();
+    let mem_lim = ctx.kernel.budget.limit();
     // Standard Linux `RLIMIT_*`: 3 = STACK, 5 = DATA, 7 = NOFILE, 9 = AS; others = RLIM_INFINITY.
     let (cur, max) = match resource {
         3 => (8 << 20, 16 << 20),
@@ -169,83 +131,82 @@ pub fn sys_prlimit64(
         _ => (u64::MAX, u64::MAX),
     };
     let rlim = Rlimit64 { cur, max };
-    env.write_bytes(old_ptr, &rlim.encode())?;
-    Ok(0)
+    ctx.write_struct(old_ptr, &rlim).map(|()| 0).into()
 }
 
-pub fn sys_getrusage(env: &mut dyn SyscallEnv, usage_ptr: u64) -> Result<i64, Errno> {
+pub fn sys_getrusage(ctx: &mut SyscallCtx<'_>, usage_ptr: u64) -> SyscallOutcome {
     if usage_ptr == 0 {
-        return Ok(0);
+        return SyscallOutcome::ok(0);
     }
-    let elapsed = env.kernel().clock.monotonic_elapsed();
-    let rusage = RUsage::from_elapsed(elapsed);
-    env.write_bytes(usage_ptr, &rusage.encode())?;
-    Ok(0)
+    let rusage = RUsage::from_elapsed(ctx.kernel.clock.monotonic_elapsed());
+    ctx.write_struct(usage_ptr, &rusage).map(|()| 0).into()
 }
 
-pub fn sys_setitimer(env: &mut dyn SyscallEnv, ovalue_ptr: u64) -> Result<i64, Errno> {
-    if ovalue_ptr != 0 {
-        env.write_bytes(ovalue_ptr, &[0_u8; 32])?;
+pub fn sys_setitimer(ctx: &mut SyscallCtx<'_>, ovalue_ptr: u64) -> SyscallOutcome {
+    if ovalue_ptr == 0 {
+        return SyscallOutcome::ok(0);
     }
-    Ok(0)
+    ctx.mem.copy_out(ovalue_ptr, &[0_u8; 32]).map(|()| 0).into()
 }
 
-pub fn sys_getcpu(
-    env: &mut dyn SyscallEnv,
-    cpu_ptr: u64,
-    node_ptr: u64,
-) -> Result<i64, Errno> {
-    if cpu_ptr != 0 {
-        env.write_u32(cpu_ptr, 0)?;
-    }
-    if node_ptr != 0 {
-        env.write_u32(node_ptr, 0)?;
-    }
-    Ok(0)
+pub fn sys_getcpu(ctx: &mut SyscallCtx<'_>, cpu_ptr: u64, node_ptr: u64) -> SyscallOutcome {
+    let res = (|| -> Result<i64, Errno> {
+        if cpu_ptr != 0 {
+            ctx.mem.write_u32(cpu_ptr, 0)?;
+        }
+        if node_ptr != 0 {
+            ctx.mem.write_u32(node_ptr, 0)?;
+        }
+        Ok(0)
+    })();
+    res.into()
 }
 
 pub fn sys_getrandom(
-    env: &mut dyn SyscallEnv,
+    ctx: &mut SyscallCtx<'_>,
     buf_ptr: u64,
     len: u64,
     flags_raw: i32,
-) -> Result<i64, Errno> {
-    let flags = u32::from_ne_bytes(flags_raw.to_ne_bytes());
-    if (flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE)) != 0 {
-        return Err(Errno::Einval);
-    }
-    if (flags & (GRND_RANDOM | GRND_INSECURE)) == (GRND_RANDOM | GRND_INSECURE) {
-        return Err(Errno::Einval);
-    }
-    let capped = usize::try_from(len.min(65_536)).map_err(|_| Errno::Efault)?;
-    let capped_u64 = u64::try_from(capped).map_err(|_| Errno::Efault)?;
-    let _ = env.validate_range(buf_ptr, capped_u64)?;
-    let out = env.kernel().generate_random_bytes(capped)?;
-    env.write_bytes(buf_ptr, &out)?;
-    Ok(i64::try_from(capped).unwrap_or(0))
+) -> SyscallOutcome {
+    let res = (|| -> Result<i64, Errno> {
+        let flags = u32::from_ne_bytes(flags_raw.to_ne_bytes());
+        if (flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE)) != 0 {
+            return Err(Errno::Einval);
+        }
+        if (flags & (GRND_RANDOM | GRND_INSECURE)) == (GRND_RANDOM | GRND_INSECURE) {
+            return Err(Errno::Einval);
+        }
+        let capped = usize::try_from(len.min(65_536)).map_err(|_| Errno::Efault)?;
+        let capped_u64 = u64::try_from(capped).map_err(|_| Errno::Efault)?;
+        let _ = ctx.mem.check_access(buf_ptr, capped_u64, true)?;
+        let out = ctx.kernel.generate_random_bytes(capped)?;
+        ctx.mem.copy_out(buf_ptr, &out)?;
+        Ok(i64::try_from(capped).unwrap_or(0))
+    })();
+    res.into()
 }
 
 pub fn sys_riscv_hwprobe(
-    _env: &dyn SyscallEnv,
+    _ctx: &SyscallCtx<'_>,
     _pairs_ptr: u64,
     _pair_count: u64,
     _cpusetsize: u64,
     _cpus_ptr: u64,
     _flags: i32,
-) -> Result<i64, Errno> {
-    Err(Errno::Enosys)
+) -> SyscallOutcome {
+    SyscallOutcome::err(Errno::Enosys)
 }
 
 pub fn sys_riscv_flush_icache(
-    _env: &dyn SyscallEnv,
+    _ctx: &SyscallCtx<'_>,
     _start: u64,
     _end: u64,
     flags: u64,
-) -> Result<i64, Errno> {
+) -> SyscallOutcome {
     if flags == 0 || flags == SYS_RISCV_FLUSH_ICACHE_LOCAL {
-        Ok(0)
+        SyscallOutcome::ok(0)
     } else {
-        Err(Errno::Einval)
+        SyscallOutcome::err(Errno::Einval)
     }
 }
 
@@ -255,144 +216,186 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use wasmos_abi::kernel_block;
+    use wasmos_abi::syscalls::nr;
+
     use super::*;
     use crate::clock::Clock;
-    use crate::mem::GuestMemory;
-    use crate::signal::{KSigAction, SIGUSR1};
-    use crate::syscall::TestSyscallEnv;
+    use crate::mem::{GuestMem, GuestMemExt, PagePerm};
+    use crate::signal::{KSigAction, SA_RESTART, SIGCONT, SIGSTOP, SIGTERM, SIGUSR1};
+    use crate::syscall::SyscallHarness;
+    use crate::syscall::seam::SyscallControl;
 
     #[test]
-    fn clocks_sysinfo_uname_times_rusage_and_rlimit_use_fake_clock_and_wire_codecs() {
-        let mut env = TestSyscallEnv::new();
-        env.fake_clock
-            .advance(Duration::new(42, 250_000_000));
+    fn clocks_sysinfo_uname_times_rusage_and_rlimit_run_against_vec_guest_mem() {
+        let mut h = SyscallHarness::new();
+        h.fake_clock.advance(Duration::new(42, 250_000_000));
 
-        assert_eq!(sys_clock_gettime(&mut env, 0, 0), Ok(0));
-        assert_eq!(sys_clock_gettime(&mut env, 0, 0x2000), Ok(0));
-        let rt = Timespec::decode(&env.read_bytes(0x2000, 16).unwrap_or_default());
-        assert_eq!(rt, Ok(Timespec { secs: 1_700_000_042, nsecs: 250_000_000 }));
+        let tp_rt = h.alloc(16);
+        let tp_mono = h.alloc(16);
+        let res_buf = h.alloc(16);
+        let tv_buf = h.alloc(16);
+        let info_buf = h.alloc(112);
+        let uts_buf = h.alloc(390);
+        let tms_buf = h.alloc(32);
+        let ru_buf = h.alloc(144);
+        let rlim_buf = h.alloc(16);
 
-        assert_eq!(sys_clock_gettime(&mut env, 1, 0x2020), Ok(0));
-        let mono = Timespec::decode(&env.read_bytes(0x2020, 16).unwrap_or_default());
-        assert_eq!(mono, Ok(Timespec { secs: 42, nsecs: 250_000_000 }));
-
-        assert_eq!(sys_clock_getres(&mut env, 0x2040), Ok(0));
+        assert_eq!(h.call(|c| sys_clock_gettime(c, 0, 0)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_clock_gettime(c, 0, tp_rt)), SyscallOutcome::ok(0));
         assert_eq!(
-            Timespec::decode(&env.read_bytes(0x2040, 16).unwrap_or_default()),
-            Ok(Timespec { secs: 0, nsecs: 1 })
+            h.mem.read_struct::<Timespec>(tp_rt),
+            Ok(Timespec { secs: 1_700_000_042, nsecs: 250_000_000 })
         );
 
-        assert_eq!(sys_gettimeofday(&mut env, 0x2060), Ok(0));
+        assert_eq!(h.call(|c| sys_clock_gettime(c, 1, tp_mono)), SyscallOutcome::ok(0));
         assert_eq!(
-            Timeval::decode(&env.read_bytes(0x2060, 16).unwrap_or_default()),
+            h.mem.read_struct::<Timespec>(tp_mono),
+            Ok(Timespec { secs: 42, nsecs: 250_000_000 })
+        );
+
+        assert_eq!(h.call(|c| sys_clock_getres(c, res_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<Timespec>(res_buf), Ok(Timespec { secs: 0, nsecs: 1 }));
+
+        assert_eq!(h.call(|c| sys_gettimeofday(c, tv_buf)), SyscallOutcome::ok(0));
+        assert_eq!(
+            h.mem.read_struct::<Timeval>(tv_buf),
             Ok(Timeval { secs: 1_700_000_042, usecs: 250_000 })
         );
 
-        assert_eq!(sys_sysinfo(&mut env, 0x2100), Ok(0));
-        let info = SysInfo::decode(&env.read_bytes(0x2100, SysInfo::BYTES as u64).unwrap_or_default());
-        assert_eq!(info.map(|i| (i.uptime, i.procs, i.totalram)), Ok((42, 1, 32 << 20)));
+        // Null-page / `PROT_NONE` pointers fail cleanly with `EFAULT`.
+        assert_eq!(h.call(|c| sys_uname(c, 0)), SyscallOutcome::err(Errno::Efault));
+        assert_eq!(h.call(|c| sys_sysinfo(c, 0x100)), SyscallOutcome::err(Errno::Efault));
 
-        assert_eq!(sys_uname(&mut env, 0x2200), Ok(0));
-        let uts_raw = env.read_bytes(0x2200, UtsName::BYTES as u64).unwrap_or_default();
-        assert_eq!(UtsName::decode(&uts_raw), Ok(UtsName::wasmos_default()));
-
-        assert_eq!(sys_times(&mut env, 0x2400), Ok(104_225));
-        let tms = Tms::decode(&env.read_bytes(0x2400, Tms::BYTES as u64).unwrap_or_default());
-        assert_eq!(tms.map(|t| t.utime), Ok(4_225));
-
-        assert_eq!(sys_getrusage(&mut env, 0x2500), Ok(0));
-        let ru = RUsage::decode(&env.read_bytes(0x2500, RUsage::BYTES as u64).unwrap_or_default());
-        assert_eq!(ru.map(|r| r.utime), Ok(Timeval { secs: 42, usecs: 250_000 }));
-
-        assert_eq!(sys_prlimit64(&mut env, 7, 0x2600), Ok(0));
+        assert_eq!(h.call(|c| sys_sysinfo(c, info_buf)), SyscallOutcome::ok(0));
         assert_eq!(
-            Rlimit64::decode(&env.read_bytes(0x2600, 16).unwrap_or_default()),
-            Ok(Rlimit64 { cur: 1024, max: 1024 })
+            h.mem.read_struct::<SysInfo>(info_buf).map(|i| (i.uptime, i.procs, i.totalram)),
+            Ok((42, 1, 32 << 20))
         );
-        assert_eq!(sys_prlimit64(&mut env, 9, 0x2600), Ok(0));
+
+        assert_eq!(h.call(|c| sys_uname(c, uts_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<UtsName>(uts_buf), Ok(UtsName::wasmos_default()));
+
+        assert_eq!(h.call(|c| sys_times(c, tms_buf)), SyscallOutcome::ok(104_225));
+        assert_eq!(h.mem.read_struct::<Tms>(tms_buf).map(|t| t.utime), Ok(4_225));
+
+        assert_eq!(h.call(|c| sys_getrusage(c, ru_buf)), SyscallOutcome::ok(0));
         assert_eq!(
-            Rlimit64::decode(&env.read_bytes(0x2600, 16).unwrap_or_default()),
+            h.mem.read_struct::<RUsage>(ru_buf).map(|r| r.utime),
+            Ok(Timeval { secs: 42, usecs: 250_000 })
+        );
+
+        assert_eq!(h.call(|c| sys_prlimit64(c, 7, rlim_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<Rlimit64>(rlim_buf), Ok(Rlimit64 { cur: 1024, max: 1024 }));
+        assert_eq!(h.call(|c| sys_prlimit64(c, 9, rlim_buf)), SyscallOutcome::ok(0));
+        assert_eq!(
+            h.mem.read_struct::<Rlimit64>(rlim_buf),
             Ok(Rlimit64 { cur: 32 << 20, max: 32 << 20 })
         );
     }
 
     #[test]
-    fn nanosleep_and_clock_nanosleep_advance_fake_clock_on_suspend_and_interrupt_on_signal() {
-        let mut env = TestSyscallEnv::new();
-        assert_eq!(sys_nanosleep(&mut env, 0), Ok(Err(Errno::Efault)));
+    fn nanosleep_and_clock_nanosleep_exercise_block_eintr_sigstop_and_control() {
+        let mut h = SyscallHarness::new();
+        let req_ptr = h.alloc(16);
+        let abs_ptr = h.alloc(16);
 
-        let bad_ts = Timespec { secs: -1, nsecs: 0 };
-        assert_eq!(env.write_bytes(0x3000, &bad_ts.encode()), Ok(()));
-        assert_eq!(sys_nanosleep(&mut env, 0x3000), Ok(Err(Errno::Einval)));
-
-        let req = Timespec { secs: 0, nsecs: 60_000_000 };
-        assert_eq!(env.write_bytes(0x3000, &req.encode()), Ok(()));
-        let suspends = Arc::new(AtomicUsize::new(0));
-        let suspends_hook = Arc::clone(&suspends);
-        let clk = Arc::clone(&env.fake_clock);
-        env.set_on_suspend(move |kernel, _mem| {
-            let _ = suspends_hook.fetch_add(1, Ordering::SeqCst);
-            assert!(matches!(
-                kernel.active_thread().ok().and_then(|t| t.wait_reason),
-                Some(WaitReason::Sleep(_))
-            ));
-            if let Ok(t) = kernel.active_thread_mut() {
-                t.wait_reason = None;
-            }
-            clk.advance(Duration::from_millis(25));
-            Ok(())
-        });
-
-        assert_eq!(sys_nanosleep(&mut env, 0x3000), Ok(Ok(0)));
-        assert_eq!(suspends.load(Ordering::SeqCst), 3);
-        assert_eq!(env.fake_clock.monotonic_elapsed(), Duration::from_millis(75));
-
-        // `TIMER_ABSTIME` monotonic target at 120ms requires two more 25ms steps (`75 -> 125ms`).
-        let abs_req = Timespec { secs: 0, nsecs: 120_000_000 };
-        assert_eq!(env.write_bytes(0x3020, &abs_req.encode()), Ok(()));
+        assert_eq!(h.step_nr(nr::NANOSLEEP, &[0, 0]), SyscallOutcome::err(Errno::Efault));
         assert_eq!(
-            sys_clock_nanosleep(&mut env, 1, TIMER_ABSTIME, 0x3020),
-            Ok(Ok(0))
+            h.mem.write_struct(req_ptr, &Timespec { secs: -1, nsecs: 0 }),
+            Ok(())
         );
-        assert_eq!(suspends.load(Ordering::SeqCst), 5);
+        assert_eq!(h.step_nr(nr::NANOSLEEP, &[req_ptr, 0]), SyscallOutcome::err(Errno::Einval));
 
-        // Caught unmasked signal delivered during sleep returns `EINTR`.
-        if let Ok(p) = env.kernel.active_proc_mut() {
+        // 60ms relative `nanosleep` stepped across 3 x 25ms wakeups: deadline must NOT drift!
+        assert_eq!(
+            h.mem.write_struct(req_ptr, &Timespec { secs: 0, nsecs: 60_000_000 }),
+            Ok(())
+        );
+        let blocks = Arc::new(AtomicUsize::new(0));
+        let blocks_hook = Arc::clone(&blocks);
+        let clk = Arc::clone(&h.fake_clock);
+        let out = h.run_nr_with_wakeup(nr::NANOSLEEP, &[req_ptr, 0], move |_k, _m| {
+            let _ = blocks_hook.fetch_add(1, Ordering::SeqCst);
+            clk.advance(Duration::from_millis(25));
+        });
+        assert_eq!(out, SyscallOutcome::ok(0));
+        assert_eq!(blocks.load(Ordering::SeqCst), 3);
+        assert_eq!(h.fake_clock.monotonic_elapsed(), Duration::from_millis(75));
+
+        // `TIMER_ABSTIME` monotonic target at 120ms (`75ms -> 125ms` in two 25ms steps), with `SIGSTOP`/`SIGCONT`.
+        assert_eq!(
+            h.mem.write_struct(abs_ptr, &Timespec { secs: 0, nsecs: 120_000_000 }),
+            Ok(())
+        );
+        h.begin();
+        let args_abs = [1_u64, u64::try_from(TIMER_ABSTIME).unwrap_or(1), abs_ptr, 0];
+        assert_eq!(h.step_nr(nr::CLOCK_NANOSLEEP, &args_abs), SyscallOutcome::Block);
+        h.kernel.send_signal_to_pid(1, SIGSTOP);
+        assert_eq!(h.step_nr(nr::CLOCK_NANOSLEEP, &args_abs), SyscallOutcome::Block);
+        assert_eq!(h.kernel.processes.get(&1).map(|p| p.stopped), Some(true));
+        h.kernel.send_signal_to_pid(1, SIGCONT);
+        h.fake_clock.advance(Duration::from_millis(50));
+        assert_eq!(h.step_nr(nr::CLOCK_NANOSLEEP, &args_abs), SyscallOutcome::ok(0));
+
+        // Caught `SIGUSR1` (even with `SA_RESTART`) returns `-EINTR` (never `RESTART_SYSCALL`) and sets `signal_pending`.
+        if let Some(p) = h.kernel.processes.get_mut(&1) {
             let _ = p.sig_actions.set(
                 SIGUSR1,
-                KSigAction { handler: 4, flags: 0, restorer: 0, mask: 0 },
+                KSigAction { handler: 4, flags: SA_RESTART, restorer: 0, mask: 0 },
             );
         }
-        let long_req = Timespec { secs: 5, nsecs: 0 };
-        assert_eq!(env.write_bytes(0x3040, &long_req.encode()), Ok(()));
-        env.set_on_suspend(|kernel, _mem| {
-            kernel.send_signal_to_pid(1, SIGUSR1);
-            Ok(())
-        });
-        assert_eq!(sys_nanosleep(&mut env, 0x3040), Ok(Err(Errno::Eintr)));
+        assert_eq!(h.mem.write_struct(req_ptr, &Timespec { secs: 5, nsecs: 0 }), Ok(()));
+        h.begin();
+        assert_eq!(h.step_nr(nr::NANOSLEEP, &[req_ptr, 0]), SyscallOutcome::Block);
+        h.kernel.send_signal_to_pid(1, SIGUSR1);
+        assert_eq!(h.step_nr(nr::NANOSLEEP, &[req_ptr, 0]), SyscallOutcome::err(Errno::Eintr));
+        assert_eq!(
+            h.mem.read_u32(SyscallHarness::KB_ADDR.saturating_add(kernel_block::SIGNAL_PENDING_OFFSET)),
+            Ok(1)
+        );
+        if let Some(p) = h.kernel.processes.get_mut(&1) {
+            p.sig_pending = 0;
+        }
+
+        // Uncaught `SIGTERM` during `nanosleep` yields `Control(TerminateSignal { sig: SIGTERM })`.
+        h.begin();
+        assert_eq!(h.step_nr(nr::NANOSLEEP, &[req_ptr, 0]), SyscallOutcome::Block);
+        h.kernel.send_signal_to_pid(1, SIGTERM);
+        assert_eq!(
+            h.step_nr(nr::NANOSLEEP, &[req_ptr, 0]),
+            SyscallOutcome::Control(SyscallControl::TerminateSignal { sig: SIGTERM })
+        );
     }
 
     #[test]
-    fn getrandom_ids_itimer_and_riscv_icache_validate_inputs() {
-        let mut env = TestSyscallEnv::new();
-        assert_eq!(sys_getrandom(&mut env, 0x4000, 32, 0), Ok(32));
-        let rnd = env.read_bytes(0x4000, 32).unwrap_or_default();
-        assert_eq!(rnd.len(), 32);
+    fn getrandom_setitimer_getcpu_and_riscv_icache_validate_inputs_and_permissions() {
+        let mut h = SyscallHarness::new();
+        let rnd_buf = h.alloc(64);
+        let cpu_buf = h.alloc(16);
+        let itimer_buf = h.alloc(32);
+
+        assert_eq!(h.call(|c| sys_getrandom(c, rnd_buf, 32, 0)), SyscallOutcome::ok(32));
+        let rnd = h.mem.read_bytes(rnd_buf, 32).unwrap_or_default();
         assert!(rnd.iter().any(|&b| b != 0));
 
-        let both = i32::try_from(GRND_RANDOM | GRND_INSECURE).unwrap_or(0);
-        assert_eq!(sys_getrandom(&mut env, 0x4000, 16, both), Err(Errno::Einval));
-        assert_eq!(sys_getrandom(&mut env, 0x4000, 16, 0x100), Err(Errno::Einval));
-        assert_eq!(sys_getrandom(&mut env, u64::MAX, 16, 0), Err(Errno::Efault));
+        // Read-only page rejects `getrandom` write with `EFAULT` before overwriting.
+        h.mem.set_page_perm(3, PagePerm::RO);
+        assert_eq!(h.call(|c| sys_getrandom(c, 0x3_0000, 16, 0)), SyscallOutcome::err(Errno::Efault));
 
-        assert_eq!(env.write_u32(0x4100, 99), Ok(()));
-        assert_eq!(sys_getresugid(&mut env, 0x4100, 0x4104, 0), Ok(0));
-        assert_eq!(env.read_u32(0x4100), Ok(0));
-        assert_eq!(sys_setitimer(&mut env, 0x4120), Ok(0));
-        assert_eq!(sys_getcpu(&mut env, 0x4140, 0x4144), Ok(0));
-        assert_eq!(sys_riscv_hwprobe(&env, 0, 0, 0, 0, 0), Err(Errno::Enosys));
-        assert_eq!(sys_riscv_flush_icache(&env, 0, 0, 0), Ok(0));
-        assert_eq!(sys_riscv_flush_icache(&env, 0, 0, SYS_RISCV_FLUSH_ICACHE_LOCAL), Ok(0));
-        assert_eq!(sys_riscv_flush_icache(&env, 0, 0, 2), Err(Errno::Einval));
+        let both = i32::try_from(GRND_RANDOM | GRND_INSECURE).unwrap_or(0);
+        assert_eq!(h.call(|c| sys_getrandom(c, rnd_buf, 16, both)), SyscallOutcome::err(Errno::Einval));
+        assert_eq!(h.call(|c| sys_getrandom(c, rnd_buf, 16, 0x100)), SyscallOutcome::err(Errno::Einval));
+        assert_eq!(h.call(|c| sys_getrandom(c, u64::MAX, 16, 0)), SyscallOutcome::err(Errno::Efault));
+
+        assert_eq!(h.call(|c| sys_setitimer(c, itimer_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_getcpu(c, cpu_buf, cpu_buf.saturating_add(4))), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_riscv_hwprobe(c, 0, 0, 0, 0, 0)), SyscallOutcome::err(Errno::Enosys));
+        assert_eq!(h.call(|c| sys_riscv_flush_icache(c, 0, 0, 0)), SyscallOutcome::ok(0));
+        assert_eq!(
+            h.call(|c| sys_riscv_flush_icache(c, 0, 0, SYS_RISCV_FLUSH_ICACHE_LOCAL)),
+            SyscallOutcome::ok(0)
+        );
+        assert_eq!(h.call(|c| sys_riscv_flush_icache(c, 0, 0, 2)), SyscallOutcome::err(Errno::Einval));
     }
 }

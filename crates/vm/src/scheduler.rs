@@ -14,6 +14,7 @@ use wasmos_kernel::signal::{
 use wasmos_kernel::state::{
     FdEntry, KernelState, OpenFileKind, ProcessEntry, ThreadEntry, WaitReason,
 };
+use wasmos_kernel::syscall::seam::SyscallBlockState;
 use wasmos_kernel::tty::{Tty, WinSize};
 use wasmos_kernel::vfs::{BaseImage, BindMount, Vfs, normalize_lexical};
 use wasmtime::{Engine, FiberStep, Linker, Module, Store};
@@ -149,7 +150,8 @@ fn register_pid1(
     s.kernel.threads.insert(1, ThreadEntry {
         tid: 1, pid: 1, kb_addr: spawned.kb_addr, frame_buf_addr: None, extra_tls_vma: None,
         sig_blocked: 0, sig_pending: 0, clear_child_tid: 0, robust_list_head: 0,
-        wait_reason: None, thread_exit_code: None, fork_requested: None,
+        wait_reason: None, block_state: SyscallBlockState::Fresh,
+        thread_exit_code: None, fork_requested: None,
         clone_thread_requested: None, dlopen_requested: None, dlopen_result: None,
         spawn_requested: None, spawn_result: None,
     });
