@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use wasmos_abi::kernel_block;
 use wasmos_kernel::dylink::{parent_dir_of, parse_dylink0};
+use wasmos_kernel::entropy::Entropy;
 use wasmtime::{
     Global, GlobalType, Linker, Memory, Module, Mutability, Ref, RefType, Store, Table, TableType,
     TypedFunc, Val, ValType,
@@ -29,7 +30,8 @@ use crate::memory::{
     FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, allocate_or_reuse_memory, bytes_to_pages,
     init_kernel_block_at, kernel_memory_grow_async, recycle_memory_slot,
 };
-use crate::state::{DynamicProcessVm, StoreState};
+use crate::os::Os;
+use crate::state::{DynamicProcessVm, StoreData, VmState};
 
 const DYNAMIC_MAIN_STACK_BYTES: u64 = 8 << 20;
 const DYNAMIC_KB_BYTES: u64 = kernel_block::BYTES;
@@ -38,28 +40,30 @@ type DsoTlsInitSpec = (Option<Global>, u64, u64, Option<TypedFunc<i64, ()>>);
 type DsoTlsStepSpec = (Option<Global>, Option<TypedFunc<(), ()>>, i64);
 
 pub(crate) async fn activate_thread_before_step(
-    store: &mut Store<StoreState>,
+    os: &Os,
+    vm: &mut VmState,
+    store: &mut Store<StoreData>,
     pid: i32,
     tid: i32,
 ) -> VmResult<()> {
-    allocate_missing_thread_tls(store, pid, tid).await?;
-    restore_thread_globals_and_tls(store, pid, tid).await
+    allocate_missing_thread_tls(vm, store, pid, tid).await?;
+    restore_thread_globals_and_tls(os, vm, store, pid, tid).await
 }
 
 async fn allocate_missing_thread_tls(
-    store: &mut Store<StoreState>,
+    vm: &mut VmState,
+    store: &mut Store<StoreData>,
     pid: i32,
     tid: i32,
 ) -> VmResult<()> {
     let missing_tls = {
-        let s = store.data();
-        let Some(vp) = s.vm.processes.get(&pid) else {
+        let Some(vp) = vm.get_proc(pid) else {
             return Ok(());
         };
         let Some(ds) = &vp.dyn_state else {
             return Ok(());
         };
-        let Some(tv) = s.vm.threads.get(&tid) else {
+        let Some(tv) = vm.get_thread(tid) else {
             return Ok(());
         };
         if tv.dso_tls_bases.len() < ds.modules.len() {
@@ -117,64 +121,60 @@ async fn allocate_missing_thread_tls(
         }
         new_bases.push(ptr_i64);
     }
-    if let Some(tv) = store.data_mut().vm.threads.get_mut(&tid) {
+    if let Some(tv) = vm.get_thread_mut(tid) {
         tv.dso_tls_bases.extend_from_slice(&new_bases);
     }
     Ok(())
 }
 
 async fn restore_thread_globals_and_tls(
-    store: &mut Store<StoreState>,
+    os: &Os,
+    vm: &VmState,
+    store: &mut Store<StoreData>,
     pid: i32,
     tid: i32,
 ) -> VmResult<()> {
-    let snapshot = {
-        let s = store.data();
-        let Some(vp) = s.vm.processes.get(&pid) else {
-            return Ok(());
-        };
-        let Some(ds) = &vp.dyn_state else {
-            return Ok(());
-        };
-        let Some(tv) = s.vm.threads.get(&tid) else {
-            return Ok(());
-        };
-        let Some(t) = s.kernel.threads.get(&tid) else {
-            return Ok(());
-        };
-        let dso_globals: Vec<DsoTlsStepSpec> = ds
-            .modules
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                (
-                    m.tls_base,
-                    m.apply_global_tls_relocs_fn.clone(),
-                    tv.dso_tls_bases.get(i).copied().unwrap_or(0),
-                )
-            })
-            .collect();
-        let tls_relocs: Vec<(Global, i64)> = ds
-            .tls_got_relocs
-            .iter()
-            .map(|&(_, g, idx, off)| {
-                let base_i64 = tv.dso_tls_bases.get(idx).copied().unwrap_or(0);
-                let base_u64 = u64::from_ne_bytes(base_i64.to_ne_bytes());
-                let val_u64 = base_u64.wrapping_add(off);
-                (g, i64::from_ne_bytes(val_u64.to_ne_bytes()))
-            })
-            .collect();
-        (
-            ds.stack_pointer,
-            tv.saved_sp,
-            ds.kernel_block_ptr,
-            i64::from_ne_bytes(t.kb_addr.to_ne_bytes()),
-            dso_globals,
-            tls_relocs,
-        )
+    let Some(vp) = vm.get_proc(pid) else {
+        return Ok(());
     };
+    let Some(ds) = &vp.dyn_state else {
+        return Ok(());
+    };
+    let Some(tv) = vm.get_thread(tid) else {
+        return Ok(());
+    };
+    let kb_addr = {
+        let kernel = os.lock_kernel()?;
+        let Some(t) = kernel.threads.get(&tid) else {
+            return Ok(());
+        };
+        t.kb_addr
+    };
+    let dso_globals: Vec<DsoTlsStepSpec> = ds
+        .modules
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            (
+                m.tls_base,
+                m.apply_global_tls_relocs_fn.clone(),
+                tv.dso_tls_bases.get(i).copied().unwrap_or(0),
+            )
+        })
+        .collect();
+    let tls_relocs: Vec<(Global, i64)> = ds
+        .tls_got_relocs
+        .iter()
+        .map(|&(_, g, idx, off)| {
+            let base_i64 = tv.dso_tls_bases.get(idx).copied().unwrap_or(0);
+            let base_u64 = u64::from_ne_bytes(base_i64.to_ne_bytes());
+            let val_u64 = base_u64.wrapping_add(off);
+            (g, i64::from_ne_bytes(val_u64.to_ne_bytes()))
+        })
+        .collect();
+    let (sp_g, saved_sp, kb_g) = (ds.stack_pointer, tv.saved_sp, ds.kernel_block_ptr);
+    let kb_i64 = i64::from_ne_bytes(kb_addr.to_ne_bytes());
 
-    let (sp_g, saved_sp, kb_g, kb_i64, dso_globals, tls_relocs) = snapshot;
     sp_g.set(&mut *store, Val::I64(saved_sp))
         .map_err(KernelBug::Engine)?;
     kb_g.set(&mut *store, Val::I64(kb_i64))
@@ -203,19 +203,21 @@ async fn restore_thread_globals_and_tls(
     Ok(())
 }
 
-pub(crate) fn save_thread_after_step(store: &mut Store<StoreState>, pid: i32, tid: i32) {
-    let sp_global_opt = store
-        .data()
-        .vm
-        .processes
-        .get(&pid)
+pub(crate) fn save_thread_after_step(
+    vm: &mut VmState,
+    store: &mut Store<StoreData>,
+    pid: i32,
+    tid: i32,
+) {
+    let sp_global_opt = vm
+        .get_proc(pid)
         .and_then(|vp| vp.dyn_state.as_ref())
         .map(|ds| ds.stack_pointer);
     let Some(sp_global) = sp_global_opt else {
         return;
     };
     let cur_sp = sp_global.get(&mut *store).i64().unwrap_or(0);
-    if let Some(tv) = store.data_mut().vm.threads.get_mut(&tid) {
+    if let Some(tv) = vm.get_thread_mut(tid) {
         tv.saved_sp = cur_sp;
     }
 }
@@ -279,8 +281,11 @@ fn plan_dynamic_image_layout(discovered: Vec<DiscoveredDso>) -> DynamicImageLayo
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_dynamic_image(
-    linker: &mut Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    os: &Os,
+    vm: &mut VmState,
+    linker: &mut Linker<StoreData>,
+    store: &mut Store<StoreData>,
+    pid: i32,
     exe_path: &str,
     cwd: &str,
     main_bytes: Arc<[u8]>,
@@ -298,7 +303,8 @@ pub(crate) async fn spawn_dynamic_image(
     let exe_dir = parent_dir_of(exe_path);
 
     let discovered = collect_needed_topological(
-        store.data_mut(),
+        os,
+        pid,
         TopoRoot {
             cwd,
             exe_dir: &exe_dir,
@@ -312,8 +318,9 @@ pub(crate) async fn spawn_dynamic_image(
     )?;
 
     let layout = plan_dynamic_image_layout(discovered);
-    let mem = allocate_or_reuse_memory(store, layout.init_pages).await?;
+    let mem = allocate_or_reuse_memory(vm, store, layout.init_pages).await?;
     let loaded = instantiate_dynamic_image(
+        &*os.entropy,
         linker,
         store,
         mem,
@@ -324,14 +331,16 @@ pub(crate) async fn spawn_dynamic_image(
     )
     .await;
     if loaded.is_err() {
-        recycle_memory_slot(store, mem).await?;
+        recycle_memory_slot(vm, store, mem).await?;
     }
     loaded
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn instantiate_dynamic_image(
-    linker: &Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    entropy: &dyn Entropy,
+    linker: &Linker<StoreData>,
+    store: &mut Store<StoreData>,
     mem: Memory,
     layout: DynamicImageLayout,
     (ld_library_path, exe_dir): (String, String),
@@ -396,6 +405,7 @@ async fn instantiate_dynamic_image(
     .await?;
 
     let sp_val = write_initial_stack(
+        entropy,
         &mut *store,
         mem,
         &stack_pointer,

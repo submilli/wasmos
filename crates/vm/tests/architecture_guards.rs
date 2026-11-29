@@ -328,3 +328,116 @@ fn fault_boundary_prevents_guest_faults_and_raw_wasmtime_errors_from_escaping_sc
         "scheduler step functions must return `Result<StepControl, KernelBug>` so guest faults cannot escape"
     );
 }
+
+fn contains_ident(haystack: &str, ident: &str) -> bool {
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack.get(start..).and_then(|s| s.find(ident)) {
+        let pos = start.saturating_add(rel);
+        let end = pos.saturating_add(ident.len());
+        let before_ok = pos == 0 || !bytes.get(pos.saturating_sub(1)).copied().is_some_and(is_id);
+        let after_ok = !bytes.get(end).copied().is_some_and(is_id);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos.saturating_add(1);
+    }
+    false
+}
+
+#[test]
+fn os_object_owns_kernel_lock_and_store_data_is_minimal_and_vm_private() {
+    let root = workspace_root();
+
+    // 1. `crates/vm/src/lib.rs` must deny holding `MutexGuard` across `.await` (Invariant I5).
+    let vm_lib = fs::read_to_string(root.join("crates/vm/src/lib.rs"))
+        .unwrap_or_else(|e| panic!("read crates/vm/src/lib.rs: {e}"));
+    assert!(
+        vm_lib.contains("#![deny(clippy::await_holding_lock)]"),
+        "crates/vm/src/lib.rs must enforce `#![deny(clippy::await_holding_lock)]`"
+    );
+
+    // 2. `Os` must hold `KernelState` behind a private `Mutex<KernelState>`.
+    let os_inst = fs::read_to_string(root.join("crates/vm/src/os_instance.rs"))
+        .unwrap_or_else(|e| panic!("read crates/vm/src/os_instance.rs: {e}"));
+    assert!(
+        os_inst.contains("pub struct Os {") && os_inst.contains("\n    kernel: Mutex<KernelState>,"),
+        "Os must hold `KernelState` behind a private `kernel: Mutex<KernelState>` lock"
+    );
+
+    // 3. `StoreData` must contain ONLY `(os, pid, current_tid, limiter)` (`docs/arch.md` §3.2).
+    let state_rs = fs::read_to_string(root.join("crates/vm/src/state.rs"))
+        .unwrap_or_else(|e| panic!("read crates/vm/src/state.rs: {e}"));
+    let (_, after_hdr) = state_rs
+        .split_once("pub(crate) struct StoreData {")
+        .unwrap_or_else(|| panic!("missing `pub(crate) struct StoreData` in crates/vm/src/state.rs"));
+    let (body, _) = after_hdr
+        .split_once('}')
+        .unwrap_or_else(|| panic!("unterminated `struct StoreData`"));
+    let field_names: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("//"))
+        .map(|l| {
+            let before_colon = l.split(':').next().unwrap_or("").trim();
+            before_colon.rsplit_once(' ').map_or(before_colon, |(_, n)| n)
+        })
+        .collect();
+    assert_eq!(
+        field_names,
+        vec!["os", "pid", "current_tid", "limiter"],
+        "StoreData must shrink strictly to `(os, pid, current_tid, limiter)`"
+    );
+
+    // 4. Legacy `StoreState` and `data_and_store_mut` must not exist anywhere, and nothing
+    //    outside `wasmos-vm`'s store/caller glue may read `Store::data` or `Caller::data`.
+    let allowed_store_data_readers: BTreeSet<&str> = BTreeSet::from([
+        "crates/vm/src/linker.rs",
+        "crates/vm/src/memory.rs",
+        "crates/vm/src/scheduler.rs",
+        "crates/vm/src/session.rs",
+        "crates/vm/src/state.rs",
+    ]);
+    let mut all_src_files = Vec::new();
+    for crate_name in ["abi", "kernel", "vm", "oci", "cli", "wpkg"] {
+        let src_dir = root.join("crates").join(crate_name).join("src");
+        if src_dir.is_dir() {
+            collect_rs_files(&src_dir, &mut all_src_files);
+        }
+    }
+    all_src_files.sort();
+
+    for file in all_src_files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let raw = fs::read_to_string(&file).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        for (idx, line) in raw.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            assert!(
+                !contains_ident(code, "StoreState") && !code.contains("data_and_store_mut"),
+                "{rel}:{} references removed `StoreState` or `data_and_store_mut`",
+                idx.saturating_add(1)
+            );
+            if !rel.starts_with("crates/vm/") {
+                assert!(
+                    !contains_ident(code, "StoreData"),
+                    "{rel}:{} outside `wasmos-vm` must not reference `StoreData`",
+                    idx.saturating_add(1)
+                );
+            }
+            if !allowed_store_data_readers.contains(rel.as_str()) {
+                for pat in ["store.data(", "store.data_mut(", "caller.data(", "caller.data_mut("] {
+                    assert!(
+                        !code.contains(pat),
+                        "{rel}:{} reads Store/Caller data (`{pat}`); only VM store/caller glue may read StoreData",
+                        idx.saturating_add(1)
+                    );
+                }
+            }
+        }
+    }
+}

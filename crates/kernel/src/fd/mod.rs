@@ -158,6 +158,10 @@ impl KernelState {
     }
 
     pub fn build_proc_view(&self) -> ProcView {
+        self.build_proc_view_for(self.current_pid)
+    }
+
+    pub fn build_proc_view_for(&self, current_pid: i32) -> ProcView {
         let mut procs = BTreeMap::new();
         for (&pid, p) in &self.processes {
             let any_running = p
@@ -198,7 +202,7 @@ impl KernelState {
             );
         }
         ProcView {
-            current_pid: self.current_pid,
+            current_pid,
             mem_total_bytes: self.budget.limit(),
             mem_used_bytes: self.budget.used(),
             uptime_secs: self.clock.monotonic_elapsed().as_secs(),

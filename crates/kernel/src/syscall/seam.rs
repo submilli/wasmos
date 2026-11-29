@@ -154,12 +154,6 @@ impl<'a> SyscallCtx<'a> {
         Self { kernel, pid, tid, sp, mem }
     }
 
-    pub fn from_active(kernel: &'a mut KernelState, sp: u64, mem: &'a mut dyn GuestMem) -> Self {
-        let pid = kernel.current_pid;
-        let tid = kernel.current_tid;
-        Self { kernel, pid, tid, sp, mem }
-    }
-
     pub fn read_struct<T: AbiStruct>(&self, addr: u64) -> Result<T, Errno> {
         self.mem.read_struct(addr)
     }
@@ -364,7 +358,16 @@ pub fn run_import_step(
     run_handler_step(ctx, |c| handler(c, call_args))
 }
 
-/// Applies the `syscall_exit` epilogue after a resuming [`SyscallControl`] completes in the VM.
-pub fn finish_control_return(kernel: &mut KernelState, mem: &mut dyn GuestMem, ret: i64) -> i64 {
+/// Applies the `syscall_exit` epilogue for `(pid, tid)` after a resuming [`SyscallControl`]
+/// completes in the VM.
+pub fn finish_control_return(
+    kernel: &mut KernelState,
+    pid: i32,
+    tid: i32,
+    mem: &mut dyn GuestMem,
+    ret: i64,
+) -> i64 {
+    kernel.current_pid = pid;
+    kernel.current_tid = tid;
     syscall_exit_mem(kernel, mem, ret)
 }

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use wasmos_abi::{GuestAddr, kernel_block};
-use wasmos_kernel::mem::GuestMemory;
+use wasmos_kernel::mem::{GuestMemory, SliceGuestMem};
 use wasmos_kernel::mm::{insert_free_vma, take_free_vma};
 use wasmos_kernel::state::ThreadCloneRequest;
 use wasmtime::{Global, Instance, Linker, Memory, Module, Store, TypedFunc, Val};
@@ -16,15 +16,16 @@ use crate::fault::{
 use crate::loader::{extract_process_globals, instantiate_with_memory};
 use crate::memory::{
     FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, bytes_to_pages, init_kernel_block_at,
-    kernel_memory_grow_async, with_store_kernel_and_mem,
+    kernel_memory_grow_async,
 };
-use crate::state::{DynamicProcessVm, StoreState, ThreadVm};
+use crate::os::Os;
+use crate::state::{DynamicProcessVm, StoreData, ThreadVm, VmState};
 
 type DsoTlsInitSpec = (Option<Global>, u64, u64, Option<TypedFunc<i64, ()>>);
 
 static ZERO_PAGE: [u8; 65_536] = [0_u8; 65_536];
 
-fn zero_dirty_range(store: &mut Store<StoreState>, mem: Memory, start: u64, len: u64) {
+fn zero_dirty_range(store: &mut Store<StoreData>, mem: Memory, start: u64, len: u64) {
     if len == 0 {
         return;
     }
@@ -61,8 +62,11 @@ struct ClonedThreadVmInit {
     dso_tls_bases: Vec<i64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn init_dynamic_cloned_thread(
-    store: &mut Store<StoreState>,
+    os: &Os,
+    vm: &VmState,
+    store: &mut Store<StoreData>,
     pid: i32,
     mem: Memory,
     wasm_tls: u64,
@@ -80,11 +84,8 @@ async fn init_dynamic_cloned_thread(
     )?;
 
     let (stack_pointer, kernel_block_ptr, thread_entry_idx, dso_tls_specs, libc_instance) = {
-        let vp = store
-            .data()
-            .vm
-            .processes
-            .get(&pid)
+        let vp = vm
+            .get_proc(pid)
             .ok_or(KernelBug::Invariant("missing process VM on thread clone"))?;
         let ds = vp
             .dyn_state
@@ -116,12 +117,12 @@ async fn init_dynamic_cloned_thread(
     let (mut extra_cursor, extra_tls_vma) = if total_extra_tls > 0 {
         let pages = bytes_to_pages(total_extra_tls).max(1);
         let alloc_bytes = pages.saturating_mul(WASM_PAGE_SIZE);
-        let reused = store
-            .data_mut()
-            .kernel
-            .processes
-            .get_mut(&pid)
-            .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes));
+        let reused = {
+            let mut k = os.lock_kernel()?;
+            k.processes
+                .get_mut(&pid)
+                .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes))
+        };
         let base = if let Some(addr) = reused {
             zero_dirty_range(&mut *store, mem, addr, alloc_bytes);
             addr
@@ -183,7 +184,8 @@ async fn init_dynamic_cloned_thread(
         Ok(v) => v,
         Err(e) => {
             if let Some((vma_addr, vma_len)) = extra_tls_vma {
-                if let Some(p) = store.data_mut().kernel.processes.get_mut(&pid) {
+                let mut k = os.lock_kernel()?;
+                if let Some(p) = k.processes.get_mut(&pid) {
                     insert_free_vma(&mut p.free_vmas, vma_addr, vma_len);
                 }
             }
@@ -203,8 +205,8 @@ async fn init_dynamic_cloned_thread(
 
 #[allow(clippy::too_many_arguments)]
 async fn init_static_cloned_thread(
-    linker: &mut Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    linker: &mut Linker<StoreData>,
+    store: &mut Store<StoreData>,
     module: Module,
     mem: Memory,
     wasm_tls: u64,
@@ -256,58 +258,63 @@ async fn init_static_cloned_thread(
 }
 
 fn fail_thread_clone(
-    store: &mut Store<StoreState>,
+    os: &Os,
     pid: i32,
     parent_tid: i32,
     reclaim_fb: Option<u64>,
     fault: &GuestFault,
-) {
-    let s = store.data_mut();
+) -> Result<(), KernelBug> {
+    let mut k = os.lock_kernel()?;
     if let Some(fb_addr) = reclaim_fb {
-        if let Some(p) = s.kernel.processes.get_mut(&pid) {
+        if let Some(p) = k.processes.get_mut(&pid) {
             insert_free_vma(&mut p.free_vmas, fb_addr, FORK_FRAME_BUF_BYTES);
         }
     }
-    if let Some(t) = s.kernel.threads.get_mut(&parent_tid) {
+    if let Some(t) = k.threads.get_mut(&parent_tid) {
         t.clone_result = Some(fault.errno().to_syscall_ret());
     }
-    s.kernel.enqueue_runnable(parent_tid);
+    k.enqueue_runnable(parent_tid);
+    Ok(())
 }
 
 /// Spawns a new OS thread inside `pid`'s shared linear memory (`SYS_thread_clone`).
 pub(crate) async fn spawn_cloned_thread(
-    linker: &mut Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    os: &Os,
+    vm: &mut VmState,
+    linker: &mut Linker<StoreData>,
+    store: &mut Store<StoreData>,
     pid: i32,
     parent_tid: i32,
     req: ThreadCloneRequest,
 ) -> Result<StepControl, KernelBug> {
-    let (module, mem, parent_blocked, is_dynamic) = {
-        let s = store.data();
-        let vp = s
-            .vm
-            .processes
-            .get(&pid)
+    let (module, mem, is_dynamic) = {
+        let vp = vm
+            .get_proc(pid)
             .ok_or(KernelBug::Invariant("missing process VM on thread clone"))?;
-        let sig_blocked = s.kernel.threads.get(&parent_tid).map_or(0, |t| t.sig_blocked);
-        (vp.module.clone(), vp.memory, sig_blocked, vp.dyn_state.is_some())
+        (vp.module.clone(), vp.memory, vp.dyn_state.is_some())
     };
+    let parent_blocked = os
+        .lock_kernel()?
+        .threads
+        .get(&parent_tid)
+        .map_or(0, |t| t.sig_blocked);
 
     let boot_u64 = u64::from_ne_bytes(req.boot_ptr.to_ne_bytes());
-    let wasm_tls = with_store_kernel_and_mem(store, mem, |_kernel, slice_mem| {
+    let wasm_tls = {
+        let mut slice_mem = SliceGuestMem(mem.data_mut(&mut *store));
         let tls = slice_mem.read_u64(boot_u64.saturating_add(16)).unwrap_or(0);
         if tls != 0 {
             let _ = slice_mem.write_u64(boot_u64.saturating_add(16), 0);
         }
         tls
-    });
+    };
 
-    let reused_fb = store
-        .data_mut()
-        .kernel
-        .processes
-        .get_mut(&pid)
-        .and_then(|p| take_free_vma(&mut p.free_vmas, FORK_FRAME_BUF_BYTES));
+    let reused_fb = {
+        let mut k = os.lock_kernel()?;
+        k.processes
+            .get_mut(&pid)
+            .and_then(|p| take_free_vma(&mut p.free_vmas, FORK_FRAME_BUF_BYTES))
+    };
     let frame_buf_start = if let Some(addr) = reused_fb {
         zero_dirty_range(&mut *store, mem, addr, FORK_FRAME_BUF_BYTES);
         addr
@@ -319,7 +326,7 @@ pub(crate) async fn spawn_cloned_thread(
                 return match classify_resource_error(e) {
                     VmError::Bug(bug) => Err(bug),
                     VmError::Guest(fault) => {
-                        fail_thread_clone(store, pid, parent_tid, None, &fault);
+                        fail_thread_clone(os, pid, parent_tid, None, &fault)?;
                         Ok(StepControl::Continue)
                     }
                 };
@@ -330,6 +337,8 @@ pub(crate) async fn spawn_cloned_thread(
 
     let init_res = if is_dynamic {
         init_dynamic_cloned_thread(
+            os,
+            vm,
             store,
             pid,
             mem,
@@ -357,7 +366,7 @@ pub(crate) async fn spawn_cloned_thread(
         Ok(v) => v,
         Err(VmError::Bug(bug)) => return Err(bug),
         Err(VmError::Guest(GuestFault::TrapSignal { signal, .. })) => {
-            finish_process(store, pid, i32::from(signal)).await?;
+            finish_process(os, vm, store, pid, i32::from(signal)).await?;
             return Ok(if pid == 1 {
                 StepControl::ExitPid1
             } else {
@@ -365,13 +374,25 @@ pub(crate) async fn spawn_cloned_thread(
             });
         }
         Err(VmError::Guest(fault)) => {
-            fail_thread_clone(store, pid, parent_tid, Some(frame_buf_start), &fault);
+            fail_thread_clone(os, pid, parent_tid, Some(frame_buf_start), &fault)?;
             return Ok(StepControl::Continue);
         }
     };
 
-    let s = store.data_mut();
-    s.kernel.threads.insert(
+    vm.insert_thread(
+        os,
+        req.child_tid,
+        ThreadVm {
+            fiber_id: Some(init.child_fiber),
+            entry_boot_ptr: Some(req.boot_ptr),
+            tls_base: init.tls_base,
+            stack_pointer: init.stack_pointer,
+            saved_sp: sp_i64,
+            dso_tls_bases: init.dso_tls_bases,
+        },
+    );
+    let mut k = os.lock_kernel()?;
+    k.threads.insert(
         req.child_tid,
         build_thread_entry(
             req.child_tid,
@@ -383,31 +404,20 @@ pub(crate) async fn spawn_cloned_thread(
             req.clear_child_tid,
         ),
     );
-    s.vm.threads.insert(
-        req.child_tid,
-        ThreadVm {
-            fiber_id: Some(init.child_fiber),
-            entry_boot_ptr: Some(req.boot_ptr),
-            tls_base: init.tls_base,
-            stack_pointer: init.stack_pointer,
-            saved_sp: sp_i64,
-            dso_tls_bases: init.dso_tls_bases,
-        },
-    );
-    if let Some(p) = s.kernel.processes.get_mut(&pid) {
+    if let Some(p) = k.processes.get_mut(&pid) {
         p.threads.push(req.child_tid);
     }
-    if let Some(pt) = s.kernel.threads.get_mut(&parent_tid) {
+    if let Some(pt) = k.threads.get_mut(&parent_tid) {
         pt.clone_result = Some(i64::from(req.child_tid));
     }
-    s.kernel.enqueue_runnable(req.child_tid);
-    s.kernel.enqueue_runnable(parent_tid);
+    k.enqueue_runnable(req.child_tid);
+    k.enqueue_runnable(parent_tid);
     Ok(StepControl::Continue)
 }
 
 /// Spawns a task fiber invoking `_start()` or `__submilli_thread_start(boot_ptr)` on `instance`.
 pub(crate) fn spawn_entry_fiber(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     instance: &Instance,
     entry_boot_ptr: Option<i64>,
 ) -> VmResult<u64> {
@@ -430,7 +440,7 @@ pub(crate) fn spawn_entry_fiber(
 
 /// Spawns a task fiber on the main executable or libc thread-entry DSO in `dyn_state`.
 pub(crate) fn spawn_dynamic_entry_fiber(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     dyn_state: &DynamicProcessVm,
     entry_boot_ptr: Option<i64>,
 ) -> VmResult<u64> {

@@ -1,4 +1,4 @@
-//! Per-session `Store` bootstrap, PID 1 registration, host event draining, and output collection.
+//! Per-session [`Os`] + `Store` bootstrap, PID 1 registration, host event draining, and output collection.
 
 #![forbid(unsafe_code)]
 
@@ -19,10 +19,10 @@ use wasmos_kernel::tty::{Tty, WinSize};
 use wasmos_kernel::vfs::{BaseImage, BindMount, Vfs, normalize_lexical};
 use wasmtime::{Module, Store};
 
-use crate::error::{RunOutput, VmInputEvent};
+use crate::error::{KernelBug, RunOutput, VmInputEvent};
 use crate::loader::SpawnedImage;
-use crate::os::WasmOs;
-use crate::state::{ProcessVm, StoreBudgetLimiter, StoreState, ThreadVm, VmState};
+use crate::os::{Os, WasmOs};
+use crate::state::{ProcessVm, StoreBudgetLimiter, StoreData, ThreadVm, VmState};
 
 const MAX_HOST_TO_WASM_ENTRY_DEPTH: usize = 128;
 
@@ -73,8 +73,21 @@ impl<'a> SessionInit<'a> {
     }
 }
 
-fn build_vfs(os: &WasmOs, mut base: BaseImage, binds: Vec<BindMount>, net: &NetworkConfig) -> Vfs {
-    for (p, bytes) in &os.bin_bytes {
+pub(crate) struct SessionBootstrap {
+    pub(crate) os: Arc<Os>,
+    pub(crate) vm: VmState,
+    pub(crate) store: Store<StoreData>,
+    pub(crate) net_wake_rx: mpsc::UnboundedReceiver<()>,
+    pub(crate) root_fds: BTreeMap<i32, FdEntry>,
+}
+
+fn build_vfs(
+    wasm_os: &WasmOs,
+    mut base: BaseImage,
+    binds: Vec<BindMount>,
+    net: &NetworkConfig,
+) -> Vfs {
+    for (p, bytes) in &wasm_os.bin_bytes {
         base.insert_file(p, 0o755, Arc::clone(bytes));
     }
     if net.mode.allows_external() {
@@ -88,7 +101,7 @@ fn build_vfs(os: &WasmOs, mut base: BaseImage, binds: Vec<BindMount>, net: &Netw
         }
         base.insert_file("/etc/resolv.conf", 0o644, resolv.into_bytes());
     }
-    let mut vfs = Vfs::from_base_image(&base, Arc::clone(&os.budget));
+    let mut vfs = Vfs::from_base_image(&base, Arc::clone(&wasm_os.budget));
     for b in binds {
         vfs.add_bind_mount(&b.guest_prefix, b.host_root, b.read_only);
     }
@@ -115,18 +128,14 @@ fn init_root_fds(kernel: &mut KernelState, interactive_tty: bool) -> BTreeMap<i3
     ])
 }
 
-pub(crate) fn build_store(
-    os: &WasmOs,
+pub(crate) fn build_os_and_store(
+    wasm_os: &WasmOs,
     init: &mut SessionInit<'_>,
     has_live_input: bool,
-) -> (
-    Store<StoreState>,
-    mpsc::UnboundedReceiver<()>,
-    BTreeMap<i32, FdEntry>,
-) {
+) -> SessionBootstrap {
     let network = std::mem::take(&mut init.network);
     let vfs = build_vfs(
-        os,
+        wasm_os,
         std::mem::take(&mut init.base_image),
         std::mem::take(&mut init.binds),
         &network,
@@ -143,16 +152,16 @@ pub(crate) fn build_store(
     }
 
     let (net_wake_tx, net_wake_rx) = mpsc::unbounded_channel::<()>();
-    let net = NetSubsystem::new(network, Arc::clone(&os.budget), net_wake_tx);
+    let net = NetSubsystem::new(network, Arc::clone(&wasm_os.budget), net_wake_tx);
     let mut kernel = KernelState {
-        budget: Arc::clone(&os.budget),
-        boot_instant: os.clock.now_instant(),
-        clock: Arc::clone(&os.clock),
+        budget: Arc::clone(&wasm_os.budget),
+        boot_instant: wasm_os.clock.now_instant(),
+        clock: Arc::clone(&wasm_os.clock),
         vfs,
         tty,
         tty_wq: WaitQueue::new(),
         net,
-        bin_bytes: os.bin_bytes.clone(),
+        bin_bytes: wasm_os.bin_bytes.clone(),
         current_pid: 1,
         current_tid: 1,
         next_pid: 2,
@@ -168,42 +177,71 @@ pub(crate) fn build_store(
         run_queue: VecDeque::new(),
         stdin_data: init.stdin.to_vec(),
         stdin_pos: 0,
-        stdout_buf: BudgetedVec::new(Arc::clone(&os.budget)),
-        stderr_buf: BudgetedVec::new(Arc::clone(&os.budget)),
+        stdout_buf: BudgetedVec::new(Arc::clone(&wasm_os.budget)),
+        stderr_buf: BudgetedVec::new(Arc::clone(&wasm_os.budget)),
         live_out_tx: init.output_tx.take(),
-        entropy: Arc::clone(&os.entropy),
+        entropy: Arc::clone(&wasm_os.entropy),
         sig2: SignalsV2::default(),
     };
     let root_fds = init_root_fds(&mut kernel, init.interactive_tty);
-    let mut vm = VmState {
-        engine: os.engine.clone(),
-        limiter: StoreBudgetLimiter::new(Arc::clone(&os.budget)),
-        bins: os.bins.clone(),
-        module_cache: BTreeMap::new(),
-        free_memories: Vec::new(),
-        processes: BTreeMap::new(),
-        threads: BTreeMap::new(),
-    };
-    vm.cache_module(&init.wasm_bytes, init.module.clone());
+    let os = Arc::new(Os::new(
+        kernel,
+        wasm_os.engine.clone(),
+        wasm_os.bins.clone(),
+        wasm_os.bin_bytes.clone(),
+    ));
+    os.cache_module(&init.wasm_bytes, init.module.clone());
+    wasm_os.record_active_os(&os);
 
-    let mut store = Store::new(&os.engine, StoreState { kernel, vm });
-    store.limiter_async(|s| &mut s.vm.limiter);
+    let limiter = StoreBudgetLimiter::new(Arc::clone(&os.budget));
+    let mut store = Store::new(&os.engine, StoreData::new(Arc::clone(&os), 1, 1, limiter));
+    store.limiter_async(|s| s.limiter_mut());
     store.set_max_wasm_entry_depth(Some(MAX_HOST_TO_WASM_ENTRY_DEPTH));
     store.set_epoch_deadline(1_000_000);
     store.epoch_deadline_release_task_fiber(1);
-    (store, net_wake_rx, root_fds)
+
+    SessionBootstrap {
+        os,
+        vm: VmState::new(),
+        store,
+        net_wake_rx,
+        root_fds,
+    }
 }
 
 pub(crate) fn register_pid1(
-    store: &mut Store<StoreState>,
+    os: &Os,
+    vm: &mut VmState,
     init: &SessionInit<'_>,
     root_fds: BTreeMap<i32, FdEntry>,
     spawned: SpawnedImage,
     root_fiber: u64,
-) {
+) -> Result<(), KernelBug> {
     let is_dynamic = spawned.dyn_state.is_some();
-    let s = store.data_mut();
-    s.kernel.threads.insert(
+    vm.insert_thread(
+        os,
+        1,
+        ThreadVm {
+            fiber_id: Some(root_fiber),
+            entry_boot_ptr: None,
+            tls_base: spawned.tls_base,
+            stack_pointer: spawned.stack_pointer,
+            saved_sp: spawned.saved_sp,
+            dso_tls_bases: spawned.dso_tls_bases,
+        },
+    );
+    vm.insert_process(
+        os,
+        1,
+        ProcessVm {
+            module: init.module.clone(),
+            memory: spawned.memory,
+            dyn_state: spawned.dyn_state,
+        },
+    );
+
+    let mut kernel = os.lock_kernel()?;
+    kernel.threads.insert(
         1,
         ThreadEntry {
             tid: 1,
@@ -227,18 +265,7 @@ pub(crate) fn register_pid1(
             spawn_result: None,
         },
     );
-    s.vm.threads.insert(
-        1,
-        ThreadVm {
-            fiber_id: Some(root_fiber),
-            entry_boot_ptr: None,
-            tls_base: spawned.tls_base,
-            stack_pointer: spawned.stack_pointer,
-            saved_sp: spawned.saved_sp,
-            dso_tls_bases: spawned.dso_tls_bases,
-        },
-    );
-    s.kernel.processes.insert(
+    kernel.processes.insert(
         1,
         ProcessEntry {
             pid: 1,
@@ -268,15 +295,8 @@ pub(crate) fn register_pid1(
             exec_requested: None,
         },
     );
-    s.vm.processes.insert(
-        1,
-        ProcessVm {
-            module: init.module.clone(),
-            memory: spawned.memory,
-            dyn_state: spawned.dyn_state,
-        },
-    );
-    s.kernel.enqueue_runnable(1);
+    kernel.enqueue_runnable(1);
+    Ok(())
 }
 
 fn apply_host_event(kernel: &mut KernelState, ev: VmInputEvent) {
@@ -287,66 +307,80 @@ fn apply_host_event(kernel: &mut KernelState, ev: VmInputEvent) {
     }
 }
 
-fn wake_net_waiters(store: &mut Store<StoreState>) {
-    store
-        .data_mut()
-        .kernel
-        .wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
+fn wake_net_waiters(os: &Os) -> Result<(), KernelBug> {
+    let mut kernel = os.lock_kernel()?;
+    kernel.wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
+    Ok(())
 }
 
-fn apply_recv_event(store: &mut Store<StoreState>, ev: Option<VmInputEvent>) -> bool {
+fn apply_recv_event(os: &Os, ev: Option<VmInputEvent>) -> Result<bool, KernelBug> {
+    let mut kernel = os.lock_kernel()?;
     if let Some(ev) = ev {
-        apply_host_event(&mut store.data_mut().kernel, ev);
-        false
+        apply_host_event(&mut kernel, ev);
+        Ok(false)
     } else {
-        apply_host_event(&mut store.data_mut().kernel, VmInputEvent::Eof);
-        true
+        apply_host_event(&mut kernel, VmInputEvent::Eof);
+        Ok(true)
     }
 }
 
 pub(crate) fn drain_nonblocking_events(
-    store: &mut Store<StoreState>,
+    os: &Os,
     input_rx: &mut Option<mpsc::UnboundedReceiver<VmInputEvent>>,
     net_wake_rx: &mut mpsc::UnboundedReceiver<()>,
-) {
+) -> Result<(), KernelBug> {
+    let mut pending_events = Vec::new();
+    let mut disconnected = false;
     if let Some(rx) = input_rx {
         loop {
             match rx.try_recv() {
-                Ok(ev) => apply_host_event(&mut store.data_mut().kernel, ev),
+                Ok(ev) => pending_events.push(ev),
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
-                    apply_host_event(&mut store.data_mut().kernel, VmInputEvent::Eof);
-                    *input_rx = None;
+                    disconnected = true;
                     break;
                 }
             }
         }
     }
+    if disconnected {
+        *input_rx = None;
+    }
+
     let mut had_net_wake = false;
     while net_wake_rx.try_recv().is_ok() {
         had_net_wake = true;
     }
-    if had_net_wake {
-        wake_net_waiters(store);
-    }
 
-    let now = store.data().kernel.clock.now_instant();
-    store.data_mut().kernel.wake_matching(|r| match r {
+    let now = os.clock.now_instant();
+    let mut kernel = os.lock_kernel()?;
+    for ev in pending_events {
+        apply_host_event(&mut kernel, ev);
+    }
+    if disconnected {
+        apply_host_event(&mut kernel, VmInputEvent::Eof);
+    }
+    if had_net_wake {
+        kernel.wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
+    }
+    kernel.wake_matching(|r| match r {
         WaitReason::Sleep(dl) => now >= dl,
         WaitReason::Poll { deadline: Some(dl) } | WaitReason::Futex { deadline: Some(dl), .. } => {
             now >= dl
         }
         _ => false,
     });
+    Ok(())
 }
 
 pub(crate) async fn wait_for_wakeup(
-    store: &mut Store<StoreState>,
+    os: &Os,
     input_rx: &mut Option<mpsc::UnboundedReceiver<VmInputEvent>>,
     net_wake_rx: &mut mpsc::UnboundedReceiver<()>,
-) -> bool {
-    let (earliest_deadline, has_net_waiters, now) = {
-        let k = &store.data().kernel;
+) -> Result<bool, KernelBug> {
+    let now = os.clock.now_instant();
+    let (earliest_deadline, has_net_waiters) = {
+        let k = os.lock_kernel()?;
         let earliest = k
             .threads
             .values()
@@ -364,58 +398,55 @@ pub(crate) async fn wait_for_wakeup(
             k.processes.get(&t.pid).is_some_and(|p| !p.stopped)
                 && matches!(t.wait_reason, Some(WaitReason::NetIo | WaitReason::Poll { .. }))
         }) && !k.net.sockets.is_empty();
-        (earliest, net_waiters, k.clock.now_instant())
+        (earliest, net_waiters)
     };
 
     let input_closed = match (input_rx.as_mut(), earliest_deadline) {
         (Some(rx), Some(dl)) => tokio::select! {
-            ev = rx.recv() => apply_recv_event(store, ev),
-            _ = net_wake_rx.recv() => { wake_net_waiters(store); false }
+            ev = rx.recv() => apply_recv_event(os, ev)?,
+            _ = net_wake_rx.recv() => { wake_net_waiters(os)?; false }
             () = tokio::time::sleep(dl.saturating_duration_since(now)) => false,
         },
         (Some(rx), None) => tokio::select! {
-            ev = rx.recv() => apply_recv_event(store, ev),
-            _ = net_wake_rx.recv() => { wake_net_waiters(store); false }
+            ev = rx.recv() => apply_recv_event(os, ev)?,
+            _ = net_wake_rx.recv() => { wake_net_waiters(os)?; false }
         },
         (None, Some(dl)) => tokio::select! {
-            _ = net_wake_rx.recv() => { wake_net_waiters(store); false }
+            _ = net_wake_rx.recv() => { wake_net_waiters(os)?; false }
             () = tokio::time::sleep(dl.saturating_duration_since(now)) => false,
         },
         (None, None) => {
             if has_net_waiters && net_wake_rx.recv().await.is_some() {
-                wake_net_waiters(store);
-                return true;
+                wake_net_waiters(os)?;
+                return Ok(true);
             }
-            return false;
+            return Ok(false);
         }
     };
     if input_closed {
         *input_rx = None;
     }
-    true
+    Ok(true)
 }
 
-pub(crate) fn collect_run_output(store: &mut Store<StoreState>) -> RunOutput {
-    let leftover: Vec<u64> = store
-        .data_mut()
-        .vm
-        .threads
-        .values_mut()
-        .filter_map(|t| t.fiber_id.take())
-        .collect();
-    for fid in leftover {
+pub(crate) fn collect_run_output(
+    os: &Os,
+    vm: &mut VmState,
+    store: &mut Store<StoreData>,
+) -> Result<RunOutput, KernelBug> {
+    for fid in vm.take_all_fibers(os) {
         store.abort_task_fiber(fid);
     }
-    let k = &store.data().kernel;
+    let k = os.lock_kernel()?;
     let w = k.zombies.get(&1).map_or(0, |z| z.wait_status);
     let exit_code = if (w & 0x7f) != 0 {
         128_i32.saturating_add(w & 0x7f)
     } else {
         (w >> 8) & 0xff
     };
-    RunOutput {
+    Ok(RunOutput {
         exit_code,
         stdout: k.stdout_buf.as_slice().to_vec(),
         stderr: k.stderr_buf.as_slice().to_vec(),
-    }
+    })
 }

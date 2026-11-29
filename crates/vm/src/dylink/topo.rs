@@ -14,7 +14,7 @@ use wasmtime::Module;
 
 use crate::error::GuestFault;
 use crate::fault::{VmError, VmResult};
-use crate::state::StoreState;
+use crate::os::Os;
 
 pub(super) struct DiscoveredDso {
     pub(super) path: String,
@@ -44,7 +44,7 @@ struct DfsNode {
 }
 
 struct TopoCollector<'a, F> {
-    state: &'a mut StoreState,
+    os: &'a Os,
     view: ProcView,
     cwd: &'a str,
     ld_library_path: &'a str,
@@ -84,16 +84,19 @@ impl<F: Fn(&str, &str) -> bool> TopoCollector<'_, F> {
                 resolved_deps.push((dep_name.clone(), base.to_string()));
                 continue;
             }
-            let (dep_norm, dep_vec) = resolve_shared_library(
-                &self.state.kernel.vfs,
-                self.cwd,
-                eff_origin,
-                &combined_rpaths,
-                self.ld_library_path,
-                dep_name,
-                &self.view,
-            )
-            .map_err(GuestFault::enoexec)?;
+            let (dep_norm, dep_vec) = {
+                let kernel = self.os.lock_kernel()?;
+                resolve_shared_library(
+                    &kernel.vfs,
+                    self.cwd,
+                    eff_origin,
+                    &combined_rpaths,
+                    self.ld_library_path,
+                    dep_name,
+                    &self.view,
+                )
+                .map_err(GuestFault::enoexec)?
+            };
             let dep_soname =
                 parse_module_soname(&dep_vec).unwrap_or_else(|| basename_of(&dep_norm).to_string());
             resolved_deps.push((dep_norm.clone(), dep_soname.clone()));
@@ -105,7 +108,7 @@ impl<F: Fn(&str, &str) -> bool> TopoCollector<'_, F> {
             }
             let dep_dylink = parse_dylink0(&dep_vec)
                 .map_err(|_| GuestFault::enoexec(format!("Invalid dylink.0 section in {dep_norm}")))?;
-            let dep_mod = match self.state.vm.compile_cached(&dep_vec) {
+            let dep_mod = match self.os.compile_cached(&dep_vec) {
                 Ok(m) => m,
                 Err(VmError::Bug(bug)) => return Err(VmError::Bug(bug)),
                 Err(VmError::Guest(_)) => {
@@ -141,16 +144,20 @@ impl<F: Fn(&str, &str) -> bool> TopoCollector<'_, F> {
 }
 
 pub(super) fn collect_needed_topological(
-    state: &mut StoreState,
+    os: &Os,
+    pid: i32,
     root: TopoRoot<'_>,
     already_loaded: impl Fn(&str, &str) -> bool,
 ) -> VmResult<Vec<DiscoveredDso>> {
-    let view = state.kernel.build_proc_view();
+    let view = {
+        let kernel = os.lock_kernel()?;
+        kernel.build_proc_view_for(pid)
+    };
     let root_soname =
         parse_module_soname(&root.bytes).unwrap_or_else(|| basename_of(root.path).to_string());
     let root_rpaths = root.dylink.rpaths.clone();
     let mut collector = TopoCollector {
-        state,
+        os,
         view,
         cwd: root.cwd,
         ld_library_path: root.ld_library_path,

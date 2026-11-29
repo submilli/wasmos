@@ -1,8 +1,8 @@
-//! `WasmOs` runtime factory (`1 VM run = 1 vCPU = 1 wasmtime::Store`).
+//! `WasmOs` runtime factory and [`Os`] re-export (`docs/arch.md` §3.2, §4.4, §12.1).
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -14,13 +14,14 @@ use wasmos_kernel::syscall::process::resolve_executable_or_shebang;
 use wasmos_kernel::vfs::{ProcView, Vfs};
 use wasmtime::{Cache, CacheConfig, Config, Engine, Module};
 
+pub use crate::os_instance::Os;
 use crate::error::{GuestFault, KernelBug, KernelError, RunOutput, VmInputEvent, VmRunConfig};
 use crate::fault::classify_compile_error;
 use crate::loader::{extract_target_header, validate_v2_module};
 use crate::session::SessionInit;
 use crate::state::{EpochTickerInner, EpochTickerState};
 
-/// Single OS runtime factory (`1 VM run = 1 vCPU = 1 wasmtime::Store`).
+/// Single OS runtime factory (`1 VM run = 1 Os + 1 vCPU`).
 pub struct WasmOs {
     pub(crate) engine: Engine,
     cache: Option<Cache>,
@@ -30,6 +31,7 @@ pub struct WasmOs {
     pub(crate) bin_bytes: BTreeMap<String, Arc<[u8]>>,
     pub(crate) entropy: Arc<dyn Entropy>,
     pub(crate) clock: Arc<dyn Clock>,
+    active_os: Mutex<Option<Weak<Os>>>,
 }
 
 impl Drop for WasmOs {
@@ -126,7 +128,20 @@ impl WasmOs {
             bin_bytes: BTreeMap::new(),
             entropy: Arc::new(HostEntropy),
             clock: Arc::new(HostClock::new()),
+            active_os: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn record_active_os(&self, os: &Arc<Os>) {
+        let mut slot = self.active_os.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(Arc::downgrade(os));
+    }
+
+    /// Returns a handle to the currently running [`Os`] instance, if a run is in flight.
+    #[must_use]
+    pub fn active_os(&self) -> Option<Arc<Os>> {
+        let slot = self.active_os.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.as_ref().and_then(Weak::upgrade)
     }
 
     /// Override the entropy provider (`getrandom`, `/dev/urandom`, `/dev/random`, `AT_RANDOM`).

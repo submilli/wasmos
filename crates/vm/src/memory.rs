@@ -1,15 +1,16 @@
-//! Wasmtime linear memory pool, kernel-block helpers, and `SliceGuestMem` adapters.
+//! Wasmtime linear memory pool, kernel-block helpers, and locked [`Os`] + [`SliceGuestMem`] adapter.
 
 #![forbid(unsafe_code)]
 
 use wasmos_abi::{DEFAULT_FORK_FRAME_BUF_BYTES, Errno, PAGE_SHIFT, PAGE_SIZE, kernel_block};
-use wasmos_kernel::mem::{GuestMem, SliceGuestMem};
+use wasmos_kernel::mem::SliceGuestMem;
 use wasmos_kernel::state::KernelState;
 use wasmtime::{Caller, Memory, MemoryType, MemoryTypeBuilder, Store};
 
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmResult, classify_resource_error};
-use crate::state::StoreState;
+use crate::os::Os;
+use crate::state::{StoreData, VmState};
 
 pub(crate) const WASM_PAGE_SIZE: u64 = PAGE_SIZE;
 pub(crate) const WASM_PAGE_SHIFT: u32 = PAGE_SHIFT;
@@ -29,7 +30,7 @@ pub(crate) const fn bytes_to_pages(bytes: u64) -> u64 {
 }
 
 pub(crate) fn init_kernel_block_at(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     mem: Memory,
     kb_addr: u64,
     buf_start: u64,
@@ -52,7 +53,7 @@ pub(crate) fn init_kernel_block_at(
 }
 
 pub(crate) fn set_rewind_result(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     mem: Memory,
     kb_addr: u64,
     res: i64,
@@ -74,55 +75,56 @@ pub(crate) fn set_rewind_result(
 }
 
 pub(crate) async fn kernel_memory_new(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     ty: MemoryType,
 ) -> wasmtime::Result<Memory> {
-    store.data_mut().vm.limiter.allow_memory_grow = true;
+    store.data_mut().limiter_mut().allow_memory_grow = true;
     let res = Memory::new_async(&mut *store, ty).await;
-    store.data_mut().vm.limiter.allow_memory_grow = false;
+    store.data_mut().limiter_mut().allow_memory_grow = false;
     res
 }
 
 pub(crate) async fn kernel_memory_grow_async(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     mem: Memory,
     delta: u64,
 ) -> wasmtime::Result<u64> {
-    store.data_mut().vm.limiter.allow_memory_grow = true;
+    store.data_mut().limiter_mut().allow_memory_grow = true;
     let res = mem.grow_async(&mut *store, delta).await;
-    store.data_mut().vm.limiter.allow_memory_grow = false;
+    store.data_mut().limiter_mut().allow_memory_grow = false;
     res
 }
 
 pub(crate) async fn kernel_memory_reset_and_decommit(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     mem: Memory,
     target_pages: u64,
 ) -> wasmtime::Result<()> {
-    store.data_mut().vm.limiter.allow_memory_grow = true;
+    store.data_mut().limiter_mut().allow_memory_grow = true;
     let res = mem.reset_and_decommit(&mut *store, target_pages).await;
-    store.data_mut().vm.limiter.allow_memory_grow = false;
+    store.data_mut().limiter_mut().allow_memory_grow = false;
     res
 }
 
 pub(crate) fn kernel_memory_grow_on_fiber(
-    caller: &mut Caller<'_, StoreState>,
+    caller: &mut Caller<'_, StoreData>,
     mem: Memory,
     delta: u64,
 ) -> wasmtime::Result<u64> {
-    caller.data_mut().vm.limiter.allow_memory_grow = true;
+    caller.data_mut().limiter_mut().allow_memory_grow = true;
     let res = mem.grow_on_fiber(&mut *caller, delta);
-    caller.data_mut().vm.limiter.allow_memory_grow = false;
+    caller.data_mut().limiter_mut().allow_memory_grow = false;
     res
 }
 
 pub(crate) async fn allocate_or_reuse_memory(
-    store: &mut Store<StoreState>,
+    vm: &mut VmState,
+    store: &mut Store<StoreData>,
     init_pages: u64,
 ) -> VmResult<Memory> {
-    if let Some(mem) = store.data_mut().vm.free_memories.pop() {
+    if let Some(mem) = vm.free_memories.pop() {
         if let Err(e) = kernel_memory_reset_and_decommit(store, mem, init_pages).await {
-            store.data_mut().vm.free_memories.push(mem);
+            vm.free_memories.push(mem);
             return Err(classify_resource_error(e));
         }
         return Ok(mem);
@@ -138,7 +140,7 @@ pub(crate) async fn allocate_or_reuse_memory(
         if let Err(e) =
             kernel_memory_grow_async(store, mem, init_pages.saturating_sub(SLOT_IDLE_PAGES)).await
         {
-            store.data_mut().vm.free_memories.push(mem);
+            vm.free_memories.push(mem);
             return Err(classify_resource_error(e));
         }
     }
@@ -146,7 +148,8 @@ pub(crate) async fn allocate_or_reuse_memory(
 }
 
 pub(crate) async fn recycle_memory_slot(
-    store: &mut Store<StoreState>,
+    vm: &mut VmState,
+    store: &mut Store<StoreData>,
     mem: Memory,
 ) -> Result<(), KernelBug> {
     let old_pages = mem.size(&*store);
@@ -157,30 +160,20 @@ pub(crate) async fn recycle_memory_slot(
         let shrunk_bytes = old_pages
             .saturating_sub(SLOT_IDLE_PAGES)
             .saturating_mul(WASM_PAGE_SIZE);
-        store.data_mut().vm.limiter.release_shrunk_bytes(shrunk_bytes);
+        store.data_mut().limiter_mut().release_shrunk_bytes(shrunk_bytes);
     }
-    store.data_mut().vm.free_memories.push(mem);
+    vm.free_memories.push(mem);
     Ok(())
 }
 
-/// Runs a closure with simultaneous access to `KernelState` and `SliceGuestMem` on a `Store`.
-pub(crate) fn with_store_kernel_and_mem<R>(
-    store: &mut Store<StoreState>,
+/// Runs a synchronous closure under `os`'s kernel lock with [`SliceGuestMem`] over `mem`.
+pub(crate) fn with_os_kernel_and_mem<R>(
+    os: &Os,
+    store: &mut Store<StoreData>,
     mem: Memory,
     f: impl FnOnce(&mut KernelState, &mut SliceGuestMem<'_>) -> R,
-) -> R {
-    let (slice, state) = mem.data_and_store_mut(store);
-    let mut guest_mem = SliceGuestMem(slice);
-    f(&mut state.kernel, &mut guest_mem)
-}
-
-/// Writes `src` into the active process's linear memory on `caller` via [`SliceGuestMem`].
-pub(crate) fn write_caller_bytes(
-    caller: &mut Caller<'_, StoreState>,
-    addr: u64,
-    src: &[u8],
-) -> Result<(), Errno> {
-    let mem = caller.data().active_memory()?;
-    let (slice, _) = mem.data_and_store_mut(caller);
-    SliceGuestMem(slice).copy_out(addr, src)
+) -> Result<R, KernelBug> {
+    let mut guest_mem = SliceGuestMem(mem.data_mut(store));
+    let mut kernel = os.lock_kernel()?;
+    Ok(f(&mut kernel, &mut guest_mem))
 }

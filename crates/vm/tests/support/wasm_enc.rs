@@ -115,7 +115,7 @@ pub(crate) fn encode_wasm_module(
     if import_kernel_block {
         push_str(&mut imps, "submilli");
         push_str(&mut imps, "__kernel_block");
-        imps.extend_from_slice(&[0x03, 0x7e, 0x00]);
+        imps.extend_from_slice(&[0x03, 0x7e, 0x01]);
     }
 
     for (i, (name, _)) in syscalls.iter().enumerate() {

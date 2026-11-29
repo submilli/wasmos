@@ -1,19 +1,22 @@
-//! VM-side structures holding Wasmtime handles (`VmState`, `ProcessVm`, `ThreadVm`, `StoreState`).
+//! VM-side structures (`StoreData`, `StoreBudgetLimiter`, `VmState`, `ProcessVm`, `ThreadVm`).
+//!
+//! Upholds `docs/arch.md` §3.2 and `docs/arch-plan.md` M1-06:
+//! - [`StoreData`] holds **only** the [`Os`] handle, active `pid`, `current_tid`, and
+//!   [`StoreBudgetLimiter`] — zero kernel state or process/thread tables live inside a `Store`.
+//! - [`VmState`] owns the VM-side process/thread handle tables outside the `Store` and keeps
+//!   [`Os`]'s leaf step-handle map synchronized on every insertion, rewind, and removal.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
-use sha2::{Digest, Sha256};
-use wasmos_abi::{DYN_BASE, Errno};
+use wasmos_abi::DYN_BASE;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::dylink::DylinkMetadata;
-use wasmos_kernel::state::KernelState;
 use wasmtime::{
-    Engine, Func, Global, Instance, Memory, Module, ResourceLimiterAsync, Table, Tag, TypedFunc,
+    Func, Global, Instance, Memory, Module, ResourceLimiterAsync, Table, Tag, TypedFunc,
 };
 
-use crate::fault::{VmResult, classify_compile_error};
-use crate::loader::{extract_target_header, validate_v2_module};
+use crate::os::Os;
 
 /// Bridges Wasmtime's `ResourceLimiterAsync` into the per-OS [`MemoryBudget`].
 pub(crate) struct StoreBudgetLimiter {
@@ -107,6 +110,53 @@ impl ResourceLimiterAsync for StoreBudgetLimiter {
         } else {
             Ok(false)
         }
+    }
+}
+
+/// Per-`Store` data (`docs/arch.md` §3.2, `docs/arch-plan.md` M1-06).
+///
+/// Contains only the [`Os`] handle, the active process `pid`, the currently running `tid`,
+/// and the Store's resource limiter. No kernel state is stored in a `Store`.
+pub(crate) struct StoreData {
+    os: Arc<Os>,
+    pid: i32,
+    current_tid: i32,
+    limiter: StoreBudgetLimiter,
+}
+
+impl StoreData {
+    #[must_use]
+    pub(crate) fn new(os: Arc<Os>, pid: i32, current_tid: i32, limiter: StoreBudgetLimiter) -> Self {
+        Self {
+            os,
+            pid,
+            current_tid,
+            limiter,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn os(&self) -> &Arc<Os> {
+        &self.os
+    }
+
+    #[must_use]
+    pub(crate) const fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    #[must_use]
+    pub(crate) const fn current_tid(&self) -> i32 {
+        self.current_tid
+    }
+
+    pub(crate) fn set_active_task(&mut self, pid: i32, current_tid: i32) {
+        self.pid = pid;
+        self.current_tid = current_tid;
+    }
+
+    pub(crate) fn limiter_mut(&mut self) -> &mut StoreBudgetLimiter {
+        &mut self.limiter
     }
 }
 
@@ -255,74 +305,89 @@ pub(crate) struct ProcessVm {
     pub(crate) dyn_state: Option<DynamicProcessVm>,
 }
 
+#[derive(Default)]
 pub(crate) struct VmState {
-    pub(crate) engine: Engine,
-    pub(crate) limiter: StoreBudgetLimiter,
-    pub(crate) bins: BTreeMap<String, Module>,
-    pub(crate) module_cache: BTreeMap<[u8; 32], Module>,
     pub(crate) free_memories: Vec<Memory>,
-    pub(crate) processes: BTreeMap<i32, ProcessVm>,
-    pub(crate) threads: BTreeMap<i32, ThreadVm>,
+    processes: BTreeMap<i32, ProcessVm>,
+    threads: BTreeMap<i32, ThreadVm>,
 }
 
 impl VmState {
-    pub(crate) fn proc(&self, pid: i32) -> Result<&ProcessVm, Errno> {
-        self.processes.get(&pid).ok_or(Errno::Esrch)
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
-    pub(crate) fn thread(&self, tid: i32) -> Result<&ThreadVm, Errno> {
-        self.threads.get(&tid).ok_or(Errno::Esrch)
+    #[must_use]
+    pub(crate) fn get_proc(&self, pid: i32) -> Option<&ProcessVm> {
+        self.processes.get(&pid)
     }
 
-    pub(crate) fn cache_module(&mut self, wasm_bytes: &[u8], module: Module) {
-        let mut hasher = Sha256::new();
-        hasher.update(wasm_bytes);
-        let mut key = [0_u8; 32];
-        key.copy_from_slice(&hasher.finalize());
-        self.module_cache.insert(key, module);
+    pub(crate) fn get_proc_mut(&mut self, pid: i32) -> Option<&mut ProcessVm> {
+        self.processes.get_mut(&pid)
     }
 
-    pub(crate) fn compile_cached(&mut self, wasm_bytes: &[u8]) -> VmResult<Module> {
-        let _hdr = extract_target_header(wasm_bytes)?;
-        let mut hasher = Sha256::new();
-        hasher.update(wasm_bytes);
-        let mut key = [0_u8; 32];
-        key.copy_from_slice(&hasher.finalize());
-        if let Some(m) = self.module_cache.get(&key) {
-            return Ok(m.clone());
-        }
-        let compiled = Module::new(&self.engine, wasm_bytes).map_err(classify_compile_error)?;
-        validate_v2_module(wasm_bytes, &compiled)?;
-        self.module_cache.insert(key, compiled.clone());
-        Ok(compiled)
+    pub(crate) fn insert_process(&mut self, os: &Os, pid: i32, proc_vm: ProcessVm) {
+        os.set_process_memory(pid, proc_vm.memory);
+        self.processes.insert(pid, proc_vm);
     }
 
-    pub(crate) fn resolve_compiled_module(
+    pub(crate) fn remove_process(&mut self, os: &Os, pid: i32) -> Option<ProcessVm> {
+        os.remove_process_memory(pid);
+        self.processes.remove(&pid)
+    }
+
+    #[must_use]
+    pub(crate) fn get_thread(&self, tid: i32) -> Option<&ThreadVm> {
+        self.threads.get(&tid)
+    }
+
+    pub(crate) fn get_thread_mut(&mut self, tid: i32) -> Option<&mut ThreadVm> {
+        self.threads.get_mut(&tid)
+    }
+
+    pub(crate) fn insert_thread(&mut self, os: &Os, tid: i32, thread_vm: ThreadVm) {
+        os.set_thread_stack_pointer(tid, thread_vm.stack_pointer);
+        self.threads.insert(tid, thread_vm);
+    }
+
+    pub(crate) fn update_thread_rewind(
         &mut self,
-        bin_bytes: &BTreeMap<String, Arc<[u8]>>,
-        exe_path: &str,
-        wasm_bytes: &Arc<[u8]>,
-    ) -> VmResult<Module> {
-        if bin_bytes
-            .get(exe_path)
-            .is_some_and(|registered| Arc::ptr_eq(registered, wasm_bytes))
-        {
-            if let Some(m) = self.bins.get(exe_path) {
-                return Ok(m.clone());
+        os: &Os,
+        tid: i32,
+        fiber_id: u64,
+        static_globals: Option<(Global, Global)>,
+        saved_sp: i64,
+    ) {
+        if let Some(tv) = self.threads.get_mut(&tid) {
+            if let Some((p_tls, p_sp)) = static_globals {
+                tv.tls_base = Some(p_tls);
+                tv.stack_pointer = p_sp;
+                tv.saved_sp = saved_sp;
+                os.set_thread_stack_pointer(tid, p_sp);
             }
+            tv.fiber_id = Some(fiber_id);
         }
-        self.compile_cached(wasm_bytes)
     }
-}
 
-pub(crate) struct StoreState {
-    pub(crate) kernel: KernelState,
-    pub(crate) vm: VmState,
-}
+    pub(crate) fn remove_thread(&mut self, os: &Os, tid: i32) -> Option<ThreadVm> {
+        os.forget_thread(tid);
+        self.threads.remove(&tid)
+    }
 
-impl StoreState {
-    pub(crate) fn active_memory(&self) -> Result<Memory, Errno> {
-        self.vm.proc(self.kernel.current_pid).map(|p| p.memory)
+    pub(crate) fn take_all_fibers(&mut self, os: &Os) -> Vec<u64> {
+        let tids: Vec<i32> = self.threads.keys().copied().collect();
+        for tid in tids {
+            os.forget_thread(tid);
+        }
+        let pids: Vec<i32> = self.processes.keys().copied().collect();
+        for pid in pids {
+            os.remove_process_memory(pid);
+        }
+        self.threads
+            .values_mut()
+            .filter_map(|tv| tv.fiber_id.take())
+            .collect()
     }
 }
 

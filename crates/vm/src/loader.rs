@@ -13,6 +13,7 @@ use wasmos_abi::{
     SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE, TARGET_SECTION_NAME, TargetHeader, kernel_block,
 };
 use wasmos_kernel::dylink::has_dylink_section;
+use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::signal::SIGILL;
 use wasmtime::{
     Extern, ExternType, Func, FuncType, Global, GlobalType, Instance, Linker, Memory, Module,
@@ -27,7 +28,8 @@ use crate::memory::{
     FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, allocate_or_reuse_memory, bytes_to_pages,
     init_kernel_block_at, recycle_memory_slot,
 };
-use crate::state::{DynamicProcessVm, StoreState};
+use crate::os::Os;
+use crate::state::{DynamicProcessVm, StoreData, VmState};
 
 pub(crate) const INITIAL_STACK_RESERVE: u64 = 16_384;
 
@@ -199,7 +201,7 @@ pub(crate) fn find_imported_memory_min(module: &Module) -> Result<u64, GuestFaul
 }
 
 fn extract_mut_i64_export(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     instance: &Instance,
     name: &'static str,
 ) -> Result<Global, GuestFault> {
@@ -219,7 +221,7 @@ fn extract_mut_i64_export(
 }
 
 pub(crate) fn extract_process_globals(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     instance: &Instance,
 ) -> Result<(Global, Global), GuestFault> {
     let tls_base = extract_mut_i64_export(store, instance, "__tls_base")?;
@@ -227,8 +229,10 @@ pub(crate) fn extract_process_globals(
     Ok((tls_base, stack_pointer))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_initial_stack(
-    store: &mut Store<StoreState>,
+    entropy: &dyn Entropy,
+    store: &mut Store<StoreData>,
     mem: Memory,
     stack_pointer: &Global,
     argv: &[&str],
@@ -237,7 +241,7 @@ pub(crate) fn write_initial_stack(
 ) -> VmResult<u64> {
     let efault = || GuestFault::invalid_binary(Errno::Efault, "initial stack write out of bounds");
     let mut str_cursor = str_area_base;
-    let mut push_cstr = |s: &str, store: &mut Store<StoreState>| -> Result<u64, GuestFault> {
+    let mut push_cstr = |s: &str, store: &mut Store<StoreData>| -> Result<u64, GuestFault> {
         let ptr = str_cursor;
         let mut bytes = s.as_bytes().to_vec();
         bytes.push(0);
@@ -258,10 +262,7 @@ pub(crate) fn write_initial_stack(
 
     let random_ptr = str_cursor.saturating_add(15) & !15_u64;
     let mut rand_seed = [0_u8; 16];
-    store
-        .data()
-        .kernel
-        .entropy
+    entropy
         .fill_bytes(&mut rand_seed)
         .map_err(|e| KernelBug::Host(format!("entropy provider failed: {e:?}")))?;
     let rand_off = usize::try_from(random_ptr).map_err(|_| efault())?;
@@ -313,7 +314,7 @@ pub(crate) fn write_initial_stack(
 
 /// Stub for `submilli.dyncall_<sig>` (`docs/abi.md` §12.1): terminates the faulting process
 /// with `SIGILL` until the M4 RV64 interpreter is attached.
-pub(crate) fn dyncall_stub(store: &mut Store<StoreState>, ty: FuncType) -> Func {
+pub(crate) fn dyncall_stub(store: &mut Store<StoreData>, ty: FuncType) -> Func {
     Func::new(store, ty, |_caller, _args, _results| {
         Err(HostTrap::FaultSignal(SIGILL).into())
     })
@@ -325,8 +326,8 @@ pub(crate) fn is_dyncall_import(module: &str, name: &str) -> bool {
 }
 
 pub(crate) async fn instantiate_with_memory(
-    linker: &mut Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    linker: &mut Linker<StoreData>,
+    store: &mut Store<StoreData>,
     module: &Module,
     memory: Memory,
 ) -> VmResult<(Instance, Option<Global>)> {
@@ -370,8 +371,11 @@ pub(crate) async fn instantiate_with_memory(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_fresh_image(
-    linker: &mut Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    os: &Os,
+    vm: &mut VmState,
+    linker: &mut Linker<StoreData>,
+    store: &mut Store<StoreData>,
+    pid: i32,
     exe_path: &str,
     cwd: &str,
     wasm_bytes: Arc<[u8]>,
@@ -381,7 +385,7 @@ pub(crate) async fn spawn_fresh_image(
 ) -> VmResult<SpawnedImage> {
     if has_dylink_section(&wasm_bytes) {
         return crate::dylink::spawn_dynamic_image(
-            linker, store, exe_path, cwd, wasm_bytes, module, argv, env,
+            os, vm, linker, store, pid, exe_path, cwd, wasm_bytes, module, argv, env,
         )
         .await;
     }
@@ -389,18 +393,30 @@ pub(crate) async fn spawn_fresh_image(
     let min_pages = find_imported_memory_min(module)?;
     let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
     let init_pages = min_pages.saturating_add(1_u64.saturating_add(fb_pages));
-    let mem = allocate_or_reuse_memory(store, init_pages).await?;
-    let loaded = load_static_image(linker, store, module, mem, min_pages, init_pages, argv, env).await;
+    let mem = allocate_or_reuse_memory(vm, store, init_pages).await?;
+    let loaded = load_static_image(
+        &*os.entropy,
+        linker,
+        store,
+        module,
+        mem,
+        min_pages,
+        init_pages,
+        argv,
+        env,
+    )
+    .await;
     if loaded.is_err() {
-        recycle_memory_slot(store, mem).await?;
+        recycle_memory_slot(vm, store, mem).await?;
     }
     loaded
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn load_static_image(
-    linker: &mut Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    entropy: &dyn Entropy,
+    linker: &mut Linker<StoreData>,
+    store: &mut Store<StoreData>,
     module: &Module,
     mem: Memory,
     min_pages: u64,
@@ -416,7 +432,15 @@ async fn load_static_image(
     let frame_buf_end = frame_buf_start.saturating_add(FORK_FRAME_BUF_BYTES);
     let brk_start = init_pages.saturating_mul(WASM_PAGE_SIZE);
 
-    let sp_val = write_initial_stack(&mut *store, mem, &stack_pointer, argv, env, aux_page_base)?;
+    let sp_val = write_initial_stack(
+        entropy,
+        &mut *store,
+        mem,
+        &stack_pointer,
+        argv,
+        env,
+        aux_page_base,
+    )?;
     let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
     stack_pointer
         .set(&mut *store, Val::I64(sp_i64))

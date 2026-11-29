@@ -15,7 +15,7 @@ use wasmtime::{
 };
 
 use crate::error::{GuestFault, KernelBug, KernelError};
-use crate::state::StoreState;
+use crate::state::StoreData;
 
 /// Scheduler control action after stepping or servicing a thread lifecycle transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +116,7 @@ pub fn trap_to_signal(trap: Trap) -> Option<u8> {
 
 /// Clears and unroots any pending Wasm `exnref` left on `store` after an uncaught `throw` so
 /// subsequent fibers/processes in the same `Store` observe a clean exception state.
-pub(crate) fn clear_pending_wasm_exception(store: &mut Store<StoreState>) {
+pub(crate) fn clear_pending_wasm_exception(store: &mut Store<StoreData>) {
     if store.has_pending_exception() {
         let mut scope = RootScope::new(&mut *store);
         let _ = scope.as_context_mut().take_pending_exception();
@@ -139,7 +139,7 @@ pub(crate) fn take_if_kernel_bug(err: wasmtime::Error) -> Result<wasmtime::Error
 /// `__wasm_apply_global_tls_relocs`) into either the faulting process's fatal signal or a
 /// [`KernelBug`].
 pub(crate) fn classify_wasm_exec_error(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     err: wasmtime::Error,
 ) -> Result<u8, KernelBug> {
     clear_pending_wasm_exception(store);
@@ -187,7 +187,7 @@ pub(crate) fn classify_resource_error(err: wasmtime::Error) -> VmError {
 /// Classifies an error from `Linker::instantiate_async`, `Instance::new_async`, or DSO data
 /// relocation into [`GuestFault`] (`TrapSignal`, `OutOfMemory`, `InvalidBinary`) vs [`KernelBug`].
 pub(crate) fn classify_instantiation_error(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     err: wasmtime::Error,
 ) -> VmError {
     clear_pending_wasm_exception(store);

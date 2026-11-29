@@ -95,7 +95,7 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | M1-03 | Move every handler behind the seam | XL | — | M1-02 | `done` |
 | M1-04 | Split the crates | M | — | M1-03 | `done` |
 | M1-05 | The fault boundary | M | — | M1-01 | `done` |
-| M1-06 | The OS object holds the kernel | M | Fable 5.2 | M1-04 | `ready` |
+| M1-06 | The OS object holds the kernel | M | — | M1-04 | `done` |
 | M1-07 | Shared Linker and explicit imports | S | Opus 5.5 | M1-04 | `ready` |
 | M1-08 | Process VMs | L | Fable 5.2 | M1-06, M1-07 | `waiting` |
 | M1-09 | Fork into a new Store | M | Fable 5.2 | M1-08 | `waiting` |
@@ -107,7 +107,7 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
-| M2-01 | Thread states and wait queues | L | Fable 5.2 | M1-06 | `waiting` |
+| M2-01 | Thread states and wait queues | L | Fable 5.2 | M1-06 | `ready` |
 | M2-02 | Run queue and VM hand-off | M | Fable 5.2 | M1-08, M2-01 | `waiting` |
 | M2-03 | N vCPU loops | M | Fable 5.2 | M2-02 | `waiting` |
 | M2-04 | Timers and host events | M | Opus 5.5 | M2-01 | `waiting` |
@@ -600,6 +600,11 @@ Repo: K · Depends: M1-01 · Model: Fable 5.2
 Repo: K · Depends: M1-04 · Model: Fable 5.2
 - **Do:** Move kernel state into an `Os` object behind the kernel lock. Store data shrinks to the OS handle, pid, current tid and limiter. Handlers run under the lock; the lock is released before any suspension.
 - **Done when:** nothing but the VM layer reads Store data.
+- **Outcome:** done on 2026-11-29.
+  - **`Os` and the kernel lock (`crates/vm/src/os_instance.rs`, `os.rs`, `lib.rs`):** introduced `Os` owning `KernelState` behind a private `Mutex<KernelState>` (`Os::lock_kernel`), per-OS `MemoryBudget`, capability providers, compiled-module cache, and a leaf step-handle index (`Memory` per `pid`, `stack_pointer` per `tid`). Enabled `#![deny(clippy::await_holding_lock)]` across `wasmos-vm`.
+  - **Shrunk `StoreData` & external `VmState` (`crates/vm/src/state.rs`, `session.rs`, `scheduler.rs`):** replaced `StoreState { kernel, vm }` with four-field `StoreData { os, pid, current_tid, limiter }` per arch §3.2 and moved `VmState` outside `Store`. Removed `SyscallCtx::from_active` and parameterized `finish_control_return` / `build_proc_view_for` on explicit `(pid, tid)` so resuming fibers never read stale task identity across critical sections.
+  - **Lock-release before suspension (`crates/vm/src/linker.rs`, `dylink/`, `lifecycle/`):** every syscall handler step acquires `Os::lock_kernel` synchronously and drops both `MutexGuard<KernelState>` and `SliceGuestMem` before `suspend_fiber()`, `grow_on_fiber()`, module compilation, guest Wasm execution, or `tokio::select!` waits (Invariant I5). Routed `SyscallControl::{DlSym, DlClose, DlAddr}` through fiber suspension into post-step `handle_dlfcn_request` alongside `dlopen`.
+  - **Verification (`crates/vm/tests/os_kernel_lock.rs`, `architecture_guards.rs`):** verified handlers run with `Os::is_kernel_locked() == true`, blocking suspensions and compute loops run with the kernel lock released, external threads can lock `Os` and signal spinning guests across epoch slices, `(pid, tid, stack_pointer)` remain isolated across `fork` and `sched_yield`, and `StoreData` has only `(os, pid, current_tid, limiter)` read exclusively by VM store/caller glue. `M2-01` is now `ready`.
 
 ### M1-07 · Shared Linker and explicit imports `S`
 Repo: K · Depends: M1-04 · Model: Opus 5.5

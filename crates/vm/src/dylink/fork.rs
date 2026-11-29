@@ -22,7 +22,7 @@ use crate::fault::{
     VmError, VmResult, classify_instantiation_error, classify_resource_error,
 };
 use crate::loader::{dyncall_stub, is_dyncall_import};
-use crate::state::{DynamicProcessVm, LoadedDso, StoreState};
+use crate::state::{DynamicProcessVm, LoadedDso, StoreData, VmState};
 
 struct DsoCloneSpec {
     handle: u64,
@@ -70,16 +70,18 @@ struct ChildForkCtx {
     global_order: Vec<usize>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn clone_dynamic_state_for_fork(
-    linker: &Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    vm: &VmState,
+    linker: &Linker<StoreData>,
+    store: &mut Store<StoreData>,
     parent_pid: i32,
     child_mem: Memory,
     sp_i64: i64,
     kb_addr: u64,
     calling_dso_tls_bases: &[i64],
 ) -> VmResult<DynamicProcessVm> {
-    let snap = snapshot_parent_dyn_state(store, parent_pid)?;
+    let snap = snapshot_parent_dyn_state(vm, store, parent_pid)?;
 
     let child_sp = Global::new(
         &mut *store,
@@ -161,14 +163,12 @@ pub(crate) async fn clone_dynamic_state_for_fork(
 }
 
 fn snapshot_parent_dyn_state(
-    store: &Store<StoreState>,
+    vm: &VmState,
+    store: &Store<StoreData>,
     parent_pid: i32,
 ) -> Result<ParentDynSnapshot, KernelBug> {
-    let vp = store
-        .data()
-        .vm
-        .processes
-        .get(&parent_pid)
+    let vp = vm
+        .get_proc(parent_pid)
         .ok_or(KernelBug::Invariant("missing parent process on fork"))?;
     let ds = vp
         .dyn_state
@@ -222,7 +222,7 @@ fn snapshot_parent_dyn_state(
 }
 
 fn clone_got_map(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     pairs: Vec<(String, Global)>,
 ) -> VmResult<BTreeMap<String, Global>> {
     let mut out = BTreeMap::new();
@@ -240,8 +240,8 @@ fn clone_got_map(
 }
 
 async fn instantiate_forked_dso(
-    linker: &Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    linker: &Linker<StoreData>,
+    store: &mut Store<StoreData>,
     ctx: &mut ChildForkCtx,
     spec: DsoCloneSpec,
     saved_tbase: i64,
@@ -317,8 +317,8 @@ async fn instantiate_forked_dso(
 }
 
 fn resolve_fork_import(
-    linker: &Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    linker: &Linker<StoreData>,
+    store: &mut Store<StoreData>,
     ctx: &mut ChildForkCtx,
     imp: &ImportType<'_>,
     (mem_base_g, table_base_g, handle): (Global, Global, u64),
@@ -394,7 +394,7 @@ fn resolve_fork_import(
 }
 
 fn find_direct_child_func(
-    store: &Store<StoreState>,
+    store: &Store<StoreData>,
     ctx: &ChildForkCtx,
     sym_name: &str,
     fty: &FuncType,
@@ -436,7 +436,7 @@ fn find_direct_child_func(
 }
 
 async fn resolve_unresolved_got_funcs(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     child_dyn: &mut DynamicProcessVm,
 ) -> VmResult<()> {
     let mut full_order = child_dyn.global_order.clone();

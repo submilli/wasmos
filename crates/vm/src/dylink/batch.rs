@@ -20,7 +20,7 @@ use super::topo::DiscoveredDso;
 use crate::error::GuestFault;
 use crate::fault::{VmResult, classify_instantiation_error, classify_resource_error};
 use crate::loader::{dyncall_stub, is_dyncall_import};
-use crate::state::{DynamicProcessVm, LoadedDso, StoreState};
+use crate::state::{DynamicProcessVm, LoadedDso, StoreData};
 
 pub(super) struct DsoBatchItem {
     pub(super) disc: DiscoveredDso,
@@ -37,8 +37,8 @@ pub(super) struct BatchLinkConfig {
 }
 
 pub(super) async fn instantiate_and_link_dso_batch(
-    linker: &Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    linker: &Linker<StoreData>,
+    store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
     batch: Vec<DsoBatchItem>,
     cfg: BatchLinkConfig,
@@ -100,8 +100,8 @@ fn collect_batch_export_names(batch: &[DsoBatchItem]) -> BTreeSet<String> {
 }
 
 fn validate_strict_now(
-    linker: &Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    linker: &Linker<StoreData>,
+    store: &mut Store<StoreData>,
     dyn_state: &DynamicProcessVm,
     batch: &[DsoBatchItem],
     batch_exported_names: &BTreeSet<String>,
@@ -160,7 +160,7 @@ fn validate_strict_now(
 }
 
 async fn reserve_dso_table_and_bases(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
     mem_base: u64,
     table_size: u64,
@@ -195,8 +195,8 @@ async fn reserve_dso_table_and_bases(
 }
 
 async fn instantiate_batch_item(
-    linker: &Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    linker: &Linker<StoreData>,
+    store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
     item: DsoBatchItem,
     cfg: &BatchLinkConfig,
@@ -304,8 +304,8 @@ struct DsoBaseGlobals {
 }
 
 fn resolve_dso_import(
-    linker: &Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    linker: &Linker<StoreData>,
+    store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
     imp: &ImportType<'_>,
     bases: &DsoBaseGlobals,
@@ -342,7 +342,7 @@ fn resolve_dso_import(
 }
 
 fn resolve_dso_global_import(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
     mod_name: &str,
     sym_name: &str,
@@ -386,8 +386,8 @@ fn resolve_dso_global_import(
 }
 
 fn resolve_dso_func_import(
-    linker: &Linker<StoreState>,
-    store: &mut Store<StoreState>,
+    linker: &Linker<StoreData>,
+    store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
     (mod_name, sym_name): (&str, &str),
     fty: FuncType,

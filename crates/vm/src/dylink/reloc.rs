@@ -18,7 +18,7 @@ use crate::fault::{
     HostTrap, VmResult, classify_instantiation_error, classify_resource_error,
 };
 use crate::memory::WASM_PAGE_SIZE;
-use crate::state::{DynamicProcessVm, StoreState};
+use crate::state::{DynamicProcessVm, StoreData};
 
 static ZERO_PAGE: [u8; 65_536] = [0_u8; 65_536];
 
@@ -64,7 +64,7 @@ pub(super) fn func_types_equal(a: &FuncType, b: &FuncType) -> bool {
 }
 
 pub(super) fn get_or_insert_got_global(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     map: &mut BTreeMap<String, Global>,
     sym_name: &str,
 ) -> VmResult<Global> {
@@ -82,7 +82,7 @@ pub(super) fn get_or_insert_got_global(
 }
 
 pub(super) fn make_got_func_trampoline(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     fty: FuncType,
     got_g: Global,
     tab: Table,
@@ -106,7 +106,7 @@ pub(super) fn make_got_func_trampoline(
 }
 
 pub(super) fn extract_dso_tls_exports(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     instance: &Instance,
 ) -> DsoTlsExports {
     let tls_base = match instance.get_export(&mut *store, "__tls_base") {
@@ -150,7 +150,7 @@ pub(super) type ExportMaps = (
 );
 
 pub(super) fn collect_dso_exports(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     module: &Module,
     dylink: &DylinkMetadata,
     instance: &Instance,
@@ -181,7 +181,7 @@ pub(super) fn collect_dso_exports(
 }
 
 pub(super) async fn ensure_func_table_slot(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
     def_idx: usize,
     sym_name: &str,
@@ -261,7 +261,7 @@ pub(super) fn wire_deps_and_build_search_order(
 }
 
 pub(super) async fn patch_got_globals_and_apply_relocs(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
     combined_order: &[usize],
     cur_thread_tls_bases: &[i64],
@@ -318,7 +318,7 @@ pub(super) async fn patch_got_globals_and_apply_relocs(
 }
 
 async fn patch_single_got_mem(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
     combined_order: &[usize],
     cur_thread_tls_bases: &[i64],
@@ -401,7 +401,7 @@ pub(super) fn zero_dirty_range<C: AsContextMut>(
 }
 
 pub(super) fn store_write_bytes(
-    store: &mut Store<StoreState>,
+    store: &mut Store<StoreData>,
     mem: Memory,
     addr: u64,
     bytes: &[u8],
