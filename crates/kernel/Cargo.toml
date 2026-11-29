@@ -6,19 +6,8 @@ license.workspace = true
 
 [dependencies]
 wasmos-abi = { path = "../abi" }
-wasmtime = { version = "49.0", default-features = false, features = ["cranelift", "runtime", "std", "async", "gc", "gc-drc", "parallel-compilation", "cache", "threads"] }
-async-trait = "0.1"
-base64 = "0.22"
-futures = { version = "0.3", default-features = false, features = ["executor", "std"] }
-flate2 = "1.1"
 getrandom = "0.4"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = "0.10"
-tar = "0.4"
 tokio = { version = "1.52", features = ["rt", "sync", "time", "macros", "io-util", "net"] }
-ureq = "3"
-zstd = "0.13"
 
 [lints]
 workspace = true

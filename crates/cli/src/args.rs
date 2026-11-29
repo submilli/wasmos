@@ -1,0 +1,318 @@
+//! Clap CLI argument definitions and pure configuration helpers for `wasmos`.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::path::{Path, PathBuf};
+
+use clap::{Args, Parser, Subcommand};
+use wasmos_kernel::vfs::BindMount;
+use wasmos_oci::ImageStore;
+
+pub(crate) const DEFAULT_BASE_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos:latest";
+pub(crate) const DEFAULT_PYTHON_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos-python:latest";
+
+#[derive(Parser)]
+#[command(
+    name = "wasmos",
+    version,
+    about = "Run Linux/wasm64 OCI containers with Docker-style ergonomics on a 1-Store async kernel"
+)]
+pub(crate) struct Cli {
+    /// Override OCI image store directory (defaults to `$WASMOS_HOME` or `.wasmos`).
+    #[arg(long, global = true)]
+    pub(crate) store_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    pub(crate) command: Commands,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Commands {
+    /// Pull a `linux/wasm64` OCI image from a registry (`ghcr.io`, Docker Hub, etc.).
+    Pull {
+        /// Image reference (`ghcr.io/submilli/wasm-os:latest`, `repo:tag`, `repo@sha256:...`).
+        image: String,
+    },
+    /// Run a command in a new WasmOS container (`wasmos run -it ghcr.io/submilli/wasm-os:latest`).
+    Run(RunArgs),
+    /// List locally cached WasmOS OCI images.
+    Images,
+    /// Load an OCI or `docker save` image archive (`wasmos load -i image.tar`).
+    Load(LoadArgs),
+    /// Import a raw rootfs `.tar` or `.tar.gz` archive into a local 1-layer OCI image.
+    Import(ImportArgs),
+    /// Create a tag TARGET_IMAGE that refers to SOURCE_IMAGE.
+    Tag {
+        source_image: String,
+        target_image: String,
+    },
+    /// Display low-level OCI Image Config JSON for an image.
+    Inspect {
+        /// Image reference (`repo[:tag]`).
+        image: String,
+    },
+}
+
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct RunArgs {
+    /// Keep STDIN open even if not attached.
+    #[arg(short = 'i', long = "interactive")]
+    pub(crate) interactive: bool,
+    /// Allocate a pseudo-TTY.
+    #[arg(short = 't', long = "tty")]
+    pub(crate) tty: bool,
+    /// Automatically remove container CoW state when it exits (accepted for Docker CLI parity).
+    #[arg(long = "rm")]
+    pub(crate) rm: bool,
+    /// Assign a name to the container (accepted for Docker CLI parity).
+    #[arg(long = "name")]
+    pub(crate) name: Option<String>,
+    /// Pull image policy (`missing`, `always`, `never`).
+    #[arg(long = "pull", default_value = "missing")]
+    pub(crate) pull_policy: String,
+    /// Network mode (`bridge`, `host`, `none`).
+    #[arg(long = "network", alias = "net", default_value = "bridge")]
+    pub(crate) network: String,
+    /// Publish a container's port(s) to the host (`-p [host_ip:]host_port:container_port[/tcp|udp]`).
+    #[arg(short = 'p', long = "publish")]
+    pub(crate) publish: Vec<String>,
+    /// Set custom DNS servers (`--dns 1.1.1.1`).
+    #[arg(long = "dns")]
+    pub(crate) dns: Vec<String>,
+    /// Set environment variables (`-e KEY=VAL` or `-e KEY`).
+    #[arg(short = 'e', long = "env")]
+    pub(crate) env: Vec<String>,
+    /// Bind mount a volume (`-v /host/dir:/guest/dir[:ro]`).
+    #[arg(short = 'v', long = "volume")]
+    pub(crate) volumes: Vec<String>,
+    /// Working directory inside the container (`-w /work`).
+    #[arg(short = 'w', long = "workdir")]
+    pub(crate) workdir: Option<String>,
+    /// Override the default ENTRYPOINT of the image.
+    #[arg(long = "entrypoint")]
+    pub(crate) entrypoint: Option<String>,
+    /// Memory limit for the entire OS instance (e.g. `256m`, `512m`, `1g`).
+    #[arg(short = 'm', long = "memory", default_value = "512m")]
+    pub(crate) memory: String,
+    /// Disable on-disk Wasmtime compiled-module cache (defaults to `<store-dir>/cache`).
+    #[arg(long = "no-cache")]
+    pub(crate) no_cache: bool,
+    /// Image reference (`ghcr.io/wasmos-pkgs/wasmos:latest`, `wasmos`, `wasmos-python`, or `.tar`/`.tar.gz`).
+    pub(crate) image: String,
+    /// Command and arguments to execute inside the VM (defaults to image `Cmd`).
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub(crate) command: Vec<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct LoadArgs {
+    /// Read from tar archive file instead of STDIN (`docker save` or OCI layout archive).
+    #[arg(short = 'i', long = "input")]
+    pub(crate) input: PathBuf,
+}
+
+#[derive(Args)]
+pub(crate) struct ImportArgs {
+    /// Path to raw rootfs `.tar` or `.tar.gz` archive.
+    pub(crate) file: PathBuf,
+    /// Target image reference (`repo[:tag]`).
+    pub(crate) reference: String,
+    /// Default working directory in OCI config.
+    #[arg(long, default_value = "/root")]
+    pub(crate) workdir: String,
+    /// Default command (e.g. `/bin/bash`).
+    #[arg(long, default_value = "/bin/bash")]
+    pub(crate) cmd: String,
+}
+
+pub(crate) fn parse_memory_bytes(spec: &str) -> Result<u64, String> {
+    let s = spec.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err("empty memory limit".to_string());
+    }
+    const UNITS: [(&str, u32); 6] = [
+        ("gb", 30),
+        ("g", 30),
+        ("mb", 20),
+        ("m", 20),
+        ("kb", 10),
+        ("k", 10),
+    ];
+    let (num, mult) = UNITS
+        .into_iter()
+        .find_map(|(u, sh)| s.strip_suffix(u).map(|n| (n, 1_u64.wrapping_shl(sh))))
+        .unwrap_or_else(|| (s.strip_suffix('b').unwrap_or(&s), 1));
+    let n: u64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid memory limit `{spec}`"))?;
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("memory limit `{spec}` overflows u64"))
+}
+
+pub(crate) fn parse_bind_mount(spec: &str) -> Result<BindMount, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    let (host_str, guest_str, read_only) = match parts.as_slice() {
+        [h, g] => (*h, *g, false),
+        [h, g, mode] => (*h, *g, *mode == "ro"),
+        _ => {
+            return Err(format!(
+                "invalid volume specification `{spec}` (expected `/host:/guest[:ro]`)"
+            ))
+        }
+    };
+    let host_root = PathBuf::from(host_str);
+    if !host_root.exists() {
+        return Err(format!(
+            "bind mount host path `{}` does not exist",
+            host_root.display()
+        ));
+    }
+    Ok(BindMount {
+        guest_prefix: guest_str.to_string(),
+        host_root,
+        read_only,
+    })
+}
+
+pub(crate) fn resolve_store_dir(explicit: Option<PathBuf>) -> PathBuf {
+    explicit
+        .or_else(|| env::var("WASMOS_HOME").ok().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.wasmos"))
+}
+
+pub(crate) fn resolve_cache_dir(store_dir: &Path, no_cache: bool) -> Option<PathBuf> {
+    if no_cache {
+        return None;
+    }
+    if env::var("WASMOS_NO_CACHE")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return None;
+    }
+    env::var("WASMOS_CACHE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(store_dir.join("cache")))
+}
+
+pub(crate) fn resolve_image_ref(store: &ImageStore, requested: &str) -> String {
+    if Path::new(requested).is_file() || store.has_reference(requested) {
+        return requested.to_string();
+    }
+    if let Some(tag) = requested.strip_prefix("wasmos-python:") {
+        return format!("ghcr.io/wasmos-pkgs/wasmos-python:{tag}");
+    }
+    if let Some(tag) = requested.strip_prefix("wasmos:") {
+        return format!("ghcr.io/wasmos-pkgs/wasmos:{tag}");
+    }
+    match requested {
+        "wasmos" | "wasmos-base" | "wasmos-base:latest" | "base" => DEFAULT_BASE_IMAGE.to_string(),
+        "wasmos-python" => DEFAULT_PYTHON_IMAGE.to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub(crate) fn merge_env(base_env: &[String], overrides: &[String]) -> Vec<String> {
+    let mut map = BTreeMap::new();
+    for (k, v) in base_env.iter().filter_map(|s| s.split_once('=')) {
+        map.insert(k.to_string(), v.to_string());
+    }
+    for item in overrides {
+        if let Some((k, v)) = item.split_once('=') {
+            map.insert(k.to_string(), v.to_string());
+        } else if let Ok(val) = env::var(item) {
+            map.insert(item.clone(), val);
+        }
+    }
+    map.into_iter().map(|(k, v)| format!("{k}={v}")).collect()
+}
+
+pub(crate) fn format_size(bytes: u64) -> String {
+    if bytes >= (1 << 20) {
+        let tenths = (bytes % (1 << 20)).saturating_mul(10) / (1 << 20);
+        format!("{}.{tenths}MB", bytes / (1 << 20))
+    } else if bytes >= (1 << 10) {
+        format!("{}KB", bytes / (1 << 10))
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn parses_memory_limits_and_rejects_invalid_specs() {
+        assert_eq!(parse_memory_bytes("512"), Ok(512));
+        assert_eq!(parse_memory_bytes("128b"), Ok(128));
+        assert_eq!(parse_memory_bytes("64k"), Ok(64 << 10));
+        assert_eq!(parse_memory_bytes("64kb"), Ok(64 << 10));
+        assert_eq!(parse_memory_bytes("256m"), Ok(256 << 20));
+        assert_eq!(parse_memory_bytes("256MB"), Ok(256 << 20));
+        assert_eq!(parse_memory_bytes("2g"), Ok(2 << 30));
+        assert_eq!(parse_memory_bytes("2GB"), Ok(2 << 30));
+        for bad in ["", "abc", "-10m"] {
+            assert!(parse_memory_bytes(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_bind_mounts_and_formats_sizes() {
+        let dir = env::temp_dir().join(format!("wasmos-cli-test-{}", std::process::id()));
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let host_s = dir.to_string_lossy().into_owned();
+
+        let rw = parse_bind_mount(&format!("{host_s}:/work"));
+        assert!(matches!(rw, Ok(bm) if bm.guest_prefix == "/work" && !bm.read_only));
+        let ro = parse_bind_mount(&format!("{host_s}:/mnt/ro:ro"));
+        assert!(matches!(ro, Ok(bm) if bm.guest_prefix == "/mnt/ro" && bm.read_only));
+
+        assert!(parse_bind_mount("/definitely_nonexistent_wasmos_dir_xyz:/work").is_err());
+        assert!(parse_bind_mount("only_one_part").is_err());
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(format_size(512), "512B");
+        assert_eq!(format_size(2048), "2KB");
+        assert_eq!(format_size(5 << 20), "5.0MB");
+    }
+
+    #[test]
+    fn merges_env_and_resolves_image_aliases_and_cli_args() {
+        let base = ["A=1".to_string(), "B=2".to_string()];
+        let over = ["B=override".to_string(), "C=3".to_string()];
+        assert_eq!(merge_env(&base, &over), ["A=1", "B=override", "C=3"]);
+        let dir = env::temp_dir().join(format!("wasmos-s-{}", std::process::id()));
+        let store = ImageStore::new(dir);
+        let res = |r| resolve_image_ref(&store, r);
+        assert_eq!(res("wasmos"), DEFAULT_BASE_IMAGE);
+        assert_eq!(res("wasmos:v2"), "ghcr.io/wasmos-pkgs/wasmos:v2");
+        assert_eq!(
+            res("wasmos-python:3.13"),
+            "ghcr.io/wasmos-pkgs/wasmos-python:3.13"
+        );
+        assert_eq!(res("custom.io/org/img:tag"), "custom.io/org/img:tag");
+
+        let args = "wasmos --store-dir /tmp/s run -it --rm -m 256m --network none -e FOO=BAR -w /app wasmos /bin/sh -c"
+            .split_whitespace()
+            .chain(std::iter::once("echo hi"));
+        let parsed = Cli::try_parse_from(args);
+        assert!(parsed.is_ok());
+        if let Ok(cli) = parsed {
+            assert_eq!(cli.store_dir, Some(PathBuf::from("/tmp/s")));
+            if let Commands::Run(r) = cli.command {
+                assert!(r.interactive && r.tty && r.rm);
+                assert_eq!(r.memory, "256m");
+                assert_eq!(r.network, "none");
+                assert_eq!(r.command, vec!["/bin/sh", "-c", "echo hi"]);
+            } else {
+                panic!("expected Run subcommand");
+            }
+        }
+    }
+}

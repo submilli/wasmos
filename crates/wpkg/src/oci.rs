@@ -1,11 +1,10 @@
-//! Pure-Rust OCI Distribution v2 client (`ureq` + `rustls` + `rustls-rustcrypto`).
+//! Pure-Rust OCI Distribution v2 client backed by [`RegistryTransport`].
 //!
-//! Works identically on host Linux/macOS and inside `wasm64-submilli-linux-musl`
-//! with zero C/assembly crypto dependencies.
+//! Handles Bearer/Basic authentication, multi-arch `linux/wasm64` manifest
+//! selection, `org.wasmos.abi` enforcement, and SHA-256 digest verification.
 
 use std::env;
 use std::io::{Cursor, Read};
-use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
@@ -13,9 +12,9 @@ use flate2::read::GzDecoder;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tar::Archive;
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::model::{OciManifest, PackageIndex, ABI_LABEL_KEY, LEGACY_ABI_MAJOR};
+use crate::transport::{RegistryTransport, TransportResponse, UreqTransport};
 
 const MAX_MANIFEST_BYTES: u64 = 8 << 20;
 const MAX_LAYER_BYTES: u64 = 512 << 20;
@@ -38,32 +37,31 @@ pub struct PulledPackage {
 
 /// Client for pulling packages and the package index from an OCI registry.
 pub struct OciClient {
-    agent: ureq::Agent,
+    transport: Box<dyn RegistryTransport>,
     registry: String,
     org: String,
     scheme: &'static str,
 }
 
 impl OciClient {
+    /// Creates an OCI client using the default pure-Rust [`UreqTransport`].
     pub fn new(registry: String, org: String) -> Self {
-        let provider = Arc::new(rustls_rustcrypto::provider());
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::WebPki)
-            .unversioned_rustls_crypto_provider(provider)
-            .build();
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .tls_config(tls)
-            .build()
-            .into();
+        Self::with_transport(registry, org, Box::new(UreqTransport::new()))
+    }
+
+    /// Creates an OCI client backed by a custom [`RegistryTransport`].
+    pub fn with_transport(
+        registry: String,
+        org: String,
+        transport: Box<dyn RegistryTransport>,
+    ) -> Self {
         let scheme = if is_plain_http(&registry) {
             "http"
         } else {
             "https"
         };
         Self {
-            agent,
+            transport,
             registry,
             org,
             scheme,
@@ -125,7 +123,7 @@ impl OciClient {
         let repo = format!("{}/{}", self.org, name);
         let mut auth_header: Option<String> = None;
 
-        let (mut manifest_bytes, mut manifest) =
+        let (manifest_bytes, mut manifest) =
             self.fetch_manifest(&repo, tag_or_digest, &mut auth_header)?;
         if tag_or_digest.starts_with("sha256:") {
             verify_digest(&manifest_bytes, tag_or_digest)?;
@@ -154,11 +152,9 @@ impl OciClient {
             let (sub_bytes, sub_manifest) =
                 self.fetch_manifest(&repo, &wasm64_digest, &mut auth_header)?;
             verify_digest(&sub_bytes, &wasm64_digest)?;
-            manifest_bytes = sub_bytes;
             manifest = sub_manifest;
             manifest_digest = wasm64_digest;
         }
-        let _ = manifest_bytes;
 
         let abi_major = match manifest.annotations.get(ABI_LABEL_KEY) {
             Some(raw) => {
@@ -231,10 +227,7 @@ impl OciClient {
             auth_header,
         )?;
         let body = resp
-            .into_body()
-            .with_config()
-            .limit(MAX_MANIFEST_BYTES)
-            .read_to_vec()
+            .read_to_vec(MAX_MANIFEST_BYTES)
             .map_err(|e| format!("failed reading manifest for {repo}:{tag_or_digest}: {e}"))?;
         let parsed: OciManifest = serde_json::from_slice(&body)
             .map_err(|e| format!("invalid OCI manifest for {repo}:{tag_or_digest}: {e}"))?;
@@ -248,7 +241,7 @@ impl OciClient {
         auth_header: &mut Option<String>,
     ) -> Result<Vec<u8>, String> {
         let resp = self.get_with_auth(repo, &format!("blobs/{digest}"), "*/*", auth_header)?;
-        let mut reader = resp.into_body().into_reader();
+        let mut reader = resp.body;
         let mut out = Vec::new();
         let mut hasher = Sha256::new();
         let mut buf = [0_u8; 32_768];
@@ -286,20 +279,22 @@ impl OciClient {
         path: &str,
         accept: &str,
         auth_header: &mut Option<String>,
-    ) -> Result<ureq::http::Response<ureq::Body>, String> {
+    ) -> Result<TransportResponse, String> {
         let url = format!("{}://{}/v2/{repo}/{path}", self.scheme, self.registry);
         for attempt in 0_u8..2_u8 {
-            let mut req = self.agent.get(&url).header("Accept", accept);
+            let mut headers = Vec::with_capacity(2);
+            headers.push(("Accept", accept));
             if let Some(auth) = auth_header.as_deref() {
-                req = req.header("Authorization", auth);
+                headers.push(("Authorization", auth));
             }
-            let resp = req.call().map_err(|e| format!("HTTP GET {url}: {e}"))?;
-            let status = resp.status().as_u16();
+            let resp = self
+                .transport
+                .get(&url, &[], &headers)
+                .map_err(|e| format!("HTTP GET {url}: {e}"))?;
+            let status = resp.status;
             if status == 401 && attempt == 0 {
                 let challenge = resp
-                    .headers()
-                    .get("www-authenticate")
-                    .and_then(|v| v.to_str().ok())
+                    .header("www-authenticate")
                     .ok_or_else(|| {
                         format!(
                             "registry {} returned 401 without WWW-Authenticate header",
@@ -318,18 +313,23 @@ impl OciClient {
             }
             return Ok(resp);
         }
-        Err(format!("registry {} denied access to {repo}", self.registry))
+        Err(format!(
+            "registry {} denied access to {repo}",
+            self.registry
+        ))
     }
 
     fn solve_auth_challenge(&self, challenge: &str) -> Result<String, String> {
         let basic_creds = lookup_env_basic_auth();
         if challenge.starts_with("Basic ") {
-            return basic_creds.map(|b64| format!("Basic {b64}")).ok_or_else(|| {
-                format!(
-                    "registry {} requires Basic auth (set GHCR_TOKEN / WASMOS_REGISTRY_TOKEN)",
-                    self.registry
-                )
-            });
+            return basic_creds
+                .map(|b64| format!("Basic {b64}"))
+                .ok_or_else(|| {
+                    format!(
+                        "registry {} requires Basic auth (set GHCR_TOKEN / WASMOS_REGISTRY_TOKEN)",
+                        self.registry
+                    )
+                });
         }
         let params = challenge
             .strip_prefix("Bearer ")
@@ -349,34 +349,30 @@ impl OciClient {
             }
         }
         let realm_url = realm.ok_or_else(|| "Bearer challenge missing `realm`".to_string())?;
+        let basic_hdr = basic_creds.as_ref().map(|b64| format!("Basic {b64}"));
 
         for use_creds in [true, false] {
-            if use_creds && basic_creds.is_none() {
+            if use_creds && basic_hdr.is_none() {
                 continue;
             }
-            let mut req = self.agent.get(&realm_url);
-            for (k, v) in &query {
-                req = req.query(k, v);
-            }
+            let mut headers = Vec::new();
             if use_creds {
-                if let Some(b64) = &basic_creds {
-                    req = req.header("Authorization", &format!("Basic {b64}"));
+                if let Some(auth) = basic_hdr.as_deref() {
+                    headers.push(("Authorization", auth));
                 }
             }
-            let resp = req
-                .call()
+            let resp = self
+                .transport
+                .get(&realm_url, &query, &headers)
                 .map_err(|e| format!("token request {realm_url}: {e}"))?;
-            if resp.status().as_u16() != 200 {
+            if resp.status != 200 {
                 if use_creds {
                     continue;
                 }
-                return Err(format!("token endpoint returned HTTP {}", resp.status()));
+                return Err(format!("token endpoint returned HTTP {}", resp.status));
             }
             let raw = resp
-                .into_body()
-                .with_config()
-                .limit(MAX_MANIFEST_BYTES)
-                .read_to_vec()
+                .read_to_vec(MAX_MANIFEST_BYTES)
                 .map_err(|e| format!("failed reading token response: {e}"))?;
             let doc: Value = serde_json::from_slice(&raw)
                 .map_err(|e| format!("invalid token JSON response: {e}"))?;
@@ -447,7 +443,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
 fn verify_digest(data: &[u8], expected: &str) -> Result<(), String> {
     let actual = format!("sha256:{}", sha256_hex(data));
     if actual != expected {
-        return Err(format!("digest mismatch: expected {expected}, got {actual}"));
+        return Err(format!(
+            "digest mismatch: expected {expected}, got {actual}"
+        ));
     }
     Ok(())
 }

@@ -33,7 +33,7 @@ impl MemoryBudget {
         self.used.load(Ordering::Acquire)
     }
 
-    pub(crate) fn release_raw(&self, bytes: u64) {
+    pub fn release_raw(&self, bytes: u64) {
         self.used.fetch_sub(bytes, Ordering::Release);
     }
 

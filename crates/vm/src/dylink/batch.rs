@@ -1,0 +1,411 @@
+//! Batch instantiation, `RTLD_NOW` strong-import validation, and linking of `dylink.0` DSOs.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use wasmos_abi::syscalls::LINUX_MODULE;
+use wasmos_abi::{DYN_BASE, EXPORT_SIGNAL_POLL};
+use wasmtime::{
+    Extern, ExternType, FuncType, Global, GlobalType, ImportType, Instance, Linker, Memory,
+    Mutability, Ref, Store, Tag, Val, ValType,
+};
+
+use super::reloc::{
+    collect_dso_exports, extract_dso_tls_exports, func_types_equal, get_or_insert_got_global,
+    is_synthetic_linker_export, make_got_func_trampoline, patch_got_globals_and_apply_relocs,
+    wire_deps_and_build_search_order,
+};
+use super::topo::DiscoveredDso;
+use crate::loader::{dyncall_stub, is_dyncall_import};
+use crate::state::{DynamicProcessVm, LoadedDso, StoreState};
+
+pub(super) struct DsoBatchItem {
+    pub(super) disc: DiscoveredDso,
+    pub(super) handle: u64,
+    pub(super) mem_base: u64,
+    pub(super) mem_size: u64,
+    pub(super) global_scope: bool,
+}
+
+pub(super) struct BatchLinkConfig {
+    pub(super) mem: Memory,
+    pub(super) main_is_in_batch: bool,
+    pub(super) strict_now: bool,
+}
+
+pub(super) async fn instantiate_and_link_dso_batch(
+    linker: &Linker<StoreState>,
+    store: &mut Store<StoreState>,
+    dyn_state: &mut DynamicProcessVm,
+    batch: Vec<DsoBatchItem>,
+    cfg: BatchLinkConfig,
+    cur_thread_tls_bases: &mut Vec<i64>,
+) -> Result<Vec<usize>, String> {
+    let batch_exported_names = collect_batch_export_names(&batch);
+
+    if cfg.strict_now {
+        validate_strict_now(linker, store, dyn_state, &batch, &batch_exported_names)?;
+    }
+
+    let start_idx = dyn_state.modules.len();
+    let mut pending_needed: Vec<(usize, Vec<(String, String)>)> = Vec::with_capacity(batch.len());
+    let mut batch_indices = Vec::with_capacity(batch.len());
+
+    for item in batch {
+        let (dso_idx, resolved_deps) = instantiate_batch_item(
+            linker,
+            store,
+            dyn_state,
+            item,
+            &cfg,
+            &batch_exported_names,
+            cur_thread_tls_bases,
+        )
+        .await?;
+        pending_needed.push((dso_idx, resolved_deps));
+        batch_indices.push(dso_idx);
+    }
+
+    let combined_order = wire_deps_and_build_search_order(
+        dyn_state,
+        pending_needed,
+        &batch_indices,
+        cfg.main_is_in_batch,
+    );
+    patch_got_globals_and_apply_relocs(
+        store,
+        dyn_state,
+        &combined_order,
+        cur_thread_tls_bases,
+        start_idx,
+    )
+    .await?;
+
+    Ok(batch_indices)
+}
+
+fn collect_batch_export_names(batch: &[DsoBatchItem]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for item in batch {
+        for exp in item.disc.module.exports() {
+            if !is_synthetic_linker_export(exp.name()) {
+                names.insert(exp.name().to_string());
+            }
+        }
+    }
+    names
+}
+
+fn validate_strict_now(
+    linker: &Linker<StoreState>,
+    store: &mut Store<StoreState>,
+    dyn_state: &DynamicProcessVm,
+    batch: &[DsoBatchItem],
+    batch_exported_names: &BTreeSet<String>,
+) -> Result<(), String> {
+    let mut reachable_existing: BTreeSet<usize> = dyn_state.global_order.iter().copied().collect();
+    for item in batch {
+        for (dep_path, dep_so) in &item.disc.resolved_deps {
+            if let Some(found) = dyn_state.find_loaded(dep_path, dep_so) {
+                for trans_idx in dyn_state.build_local_search_order(found) {
+                    reachable_existing.insert(trans_idx);
+                }
+            }
+        }
+    }
+
+    for item in batch {
+        for imp in item.disc.module.imports() {
+            let m = imp.module();
+            let s = imp.name();
+            if item.disc.dylink.is_weak_import(m, s) {
+                continue;
+            }
+            if m == "GOT.mem" {
+                let in_batch = batch_exported_names.contains(s);
+                let in_existing = reachable_existing.iter().any(|&i| {
+                    dyn_state.modules.get(i).is_some_and(|d| {
+                        d.exported_data.contains_key(s) || d.exported_funcs.contains_key(s)
+                    })
+                });
+                if !in_batch && !in_existing {
+                    return Err(format!(
+                        "Error relocating {}: {}: symbol not found",
+                        item.disc.path, s
+                    ));
+                }
+            } else if (m == "GOT.func" || (m == "env" && matches!(imp.ty(), ExternType::Func(_))))
+                && linker.get(&mut *store, m, s).is_err()
+            {
+                let in_batch = batch_exported_names.contains(s);
+                let in_existing = reachable_existing.iter().any(|&i| {
+                    dyn_state
+                        .modules
+                        .get(i)
+                        .is_some_and(|d| d.exported_funcs.contains_key(s))
+                });
+                if !in_batch && !in_existing {
+                    return Err(format!(
+                        "Error relocating {}: {}: symbol not found",
+                        item.disc.path, s
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn reserve_dso_table_and_bases(
+    store: &mut Store<StoreState>,
+    dyn_state: &mut DynamicProcessVm,
+    mem_base: u64,
+    table_size: u64,
+) -> Result<(u64, Global, Global), String> {
+    let table_base = dyn_state.indirect_table.size(&*store);
+    if table_base
+        .checked_add(table_size)
+        .is_none_or(|end| end >= DYN_BASE)
+    {
+        return Err("Indirect function table reached DYN_BASE".to_string());
+    }
+    if table_size > 0 {
+        dyn_state
+            .indirect_table
+            .grow_async(&mut *store, table_size, Ref::Func(None))
+            .await
+            .map_err(|e| format!("Failed to grow indirect function table: {e}"))?;
+    }
+    let mem_base_g = Global::new(
+        &mut *store,
+        GlobalType::new(ValType::I64, Mutability::Const),
+        Val::I64(i64::from_ne_bytes(mem_base.to_ne_bytes())),
+    )
+    .map_err(|e| format!("Failed to allocate __memory_base: {e}"))?;
+    let table_base_g = Global::new(
+        &mut *store,
+        GlobalType::new(ValType::I64, Mutability::Const),
+        Val::I64(i64::from_ne_bytes(table_base.to_ne_bytes())),
+    )
+    .map_err(|e| format!("Failed to allocate __table_base: {e}"))?;
+    Ok((table_base, mem_base_g, table_base_g))
+}
+
+async fn instantiate_batch_item(
+    linker: &Linker<StoreState>,
+    store: &mut Store<StoreState>,
+    dyn_state: &mut DynamicProcessVm,
+    item: DsoBatchItem,
+    cfg: &BatchLinkConfig,
+    batch_exported_names: &BTreeSet<String>,
+    cur_thread_tls_bases: &mut Vec<i64>,
+) -> Result<(usize, Vec<(String, String)>), String> {
+    let DsoBatchItem {
+        disc,
+        handle,
+        mem_base,
+        mem_size,
+        global_scope,
+    } = item;
+    let table_size = disc.dylink.table_size;
+    let (table_base, mem_base_g, table_base_g) =
+        reserve_dso_table_and_bases(store, dyn_state, mem_base, table_size).await?;
+
+    let is_main_module = handle == 1;
+    let mut imports = Vec::with_capacity(disc.module.imports().len());
+    for imp in disc.module.imports() {
+        let ext = resolve_dso_import(
+            linker,
+            store,
+            dyn_state,
+            &imp,
+            &DsoBaseGlobals {
+                mem: cfg.mem,
+                mem_base_g,
+                table_base_g,
+                is_main_module,
+                main_is_in_batch: cfg.main_is_in_batch,
+            },
+            batch_exported_names,
+        )?;
+        imports.push(ext);
+    }
+
+    let instance = Instance::new_async(&mut *store, &disc.module, &imports)
+        .await
+        .map_err(|e| format!("Error instantiating {}: {e:#}", disc.path))?;
+
+    let tls = extract_dso_tls_exports(store, &instance);
+    let initial_tbase = tls
+        .tls_base
+        .and_then(|g| g.get(&mut *store).i64())
+        .unwrap_or(0);
+    cur_thread_tls_bases.push(initial_tbase);
+
+    let dso_idx = dyn_state.modules.len();
+    let ctor_slot =
+        if let Some(Extern::Func(ctor_f)) = instance.get_export(&mut *store, "__wasm_call_ctors") {
+            let slot = dyn_state
+                .indirect_table
+                .grow_async(&mut *store, 1, Ref::Func(Some(ctor_f)))
+                .await
+                .map_err(|e| format!("Failed to grow indirect table for ctor: {e}"))?;
+            dyn_state
+                .extra_table_slots
+                .push((slot, dso_idx, "__wasm_call_ctors".to_string()));
+            Some(slot)
+        } else {
+            None
+        };
+
+    let (exported_funcs, exported_data) =
+        collect_dso_exports(store, &disc.module, &disc.dylink, &instance);
+    let resolved_deps = disc.resolved_deps;
+    dyn_state.modules.push(LoadedDso {
+        handle,
+        path: disc.path,
+        soname: disc.soname,
+        wasm_bytes: disc.wasm_bytes,
+        module: disc.module,
+        dylink: disc.dylink,
+        instance,
+        mem_base,
+        mem_size,
+        table_base,
+        table_size,
+        global_scope,
+        ctors_ran: false,
+        ctor_slot,
+        deps: Vec::new(),
+        tls_base: tls.tls_base,
+        tls_size: tls.tls_size,
+        tls_align: tls.tls_align,
+        init_tls_fn: tls.init_tls_fn,
+        apply_global_tls_relocs_fn: tls.apply_global_tls_relocs_fn,
+        exported_funcs,
+        exported_data,
+        func_slots: BTreeMap::new(),
+    });
+    Ok((dso_idx, resolved_deps))
+}
+
+struct DsoBaseGlobals {
+    mem: Memory,
+    mem_base_g: Global,
+    table_base_g: Global,
+    is_main_module: bool,
+    main_is_in_batch: bool,
+}
+
+fn resolve_dso_import(
+    linker: &Linker<StoreState>,
+    store: &mut Store<StoreState>,
+    dyn_state: &mut DynamicProcessVm,
+    imp: &ImportType<'_>,
+    bases: &DsoBaseGlobals,
+    batch_exported_names: &BTreeSet<String>,
+) -> Result<Extern, String> {
+    let mod_name = imp.module();
+    let sym_name = imp.name();
+    match imp.ty() {
+        ExternType::Memory(_) => Ok(Extern::Memory(bases.mem)),
+        ExternType::Table(_) => Ok(Extern::Table(dyn_state.indirect_table)),
+        ExternType::Tag(tag_ty) => {
+            let tag = if let Some(&existing) = dyn_state.tags.get(sym_name) {
+                existing
+            } else {
+                let created = Tag::new(&mut *store, &tag_ty)
+                    .map_err(|e| format!("Failed to create Wasm tag {sym_name}: {e}"))?;
+                dyn_state.tags.insert(sym_name.to_string(), created);
+                created
+            };
+            Ok(Extern::Tag(tag))
+        }
+        ExternType::Global(gty) => {
+            resolve_dso_global_import(store, dyn_state, mod_name, sym_name, gty, bases)
+        }
+        ExternType::Func(fty) => resolve_dso_func_import(
+            linker,
+            store,
+            dyn_state,
+            (mod_name, sym_name),
+            fty,
+            bases,
+            batch_exported_names,
+        ),
+    }
+}
+
+fn resolve_dso_global_import(
+    store: &mut Store<StoreState>,
+    dyn_state: &mut DynamicProcessVm,
+    mod_name: &str,
+    sym_name: &str,
+    gty: GlobalType,
+    bases: &DsoBaseGlobals,
+) -> Result<Extern, String> {
+    if mod_name == "env" && sym_name == "__stack_pointer" {
+        Ok(Extern::Global(dyn_state.stack_pointer))
+    } else if mod_name == "submilli" && sym_name == "__kernel_block" {
+        Ok(Extern::Global(dyn_state.kernel_block_ptr))
+    } else if mod_name == "env" && sym_name == "__memory_base" {
+        Ok(Extern::Global(bases.mem_base_g))
+    } else if mod_name == "env" && sym_name == "__table_base" {
+        Ok(Extern::Global(bases.table_base_g))
+    } else if mod_name == "GOT.mem" {
+        let got_g = get_or_insert_got_global(store, &mut dyn_state.got_mem, sym_name)
+            .map_err(|e| format!("Failed to create GOT.mem.{sym_name}: {e}"))?;
+        Ok(Extern::Global(got_g))
+    } else if mod_name == "GOT.func" {
+        let got_g = get_or_insert_got_global(store, &mut dyn_state.got_func, sym_name)
+            .map_err(|e| format!("Failed to create GOT.func.{sym_name}: {e}"))?;
+        Ok(Extern::Global(got_g))
+    } else {
+        let zero_val = match gty.content() {
+            ValType::I32 => Val::I32(0),
+            _ => Val::I64(0),
+        };
+        let fallback = Global::new(&mut *store, gty, zero_val)
+            .map_err(|e| format!("Unsupported global import {mod_name}.{sym_name}: {e}"))?;
+        Ok(Extern::Global(fallback))
+    }
+}
+
+fn resolve_dso_func_import(
+    linker: &Linker<StoreState>,
+    store: &mut Store<StoreState>,
+    dyn_state: &mut DynamicProcessVm,
+    (mod_name, sym_name): (&str, &str),
+    fty: FuncType,
+    bases: &DsoBaseGlobals,
+    batch_exported_names: &BTreeSet<String>,
+) -> Result<Extern, String> {
+    if is_dyncall_import(mod_name, sym_name) {
+        return Ok(Extern::Func(dyncall_stub(&mut *store, fty)));
+    }
+    if mod_name == LINUX_MODULE {
+        if let Ok(host_ext) = linker.get(&mut *store, mod_name, sym_name) {
+            return Ok(host_ext);
+        }
+    }
+    let can_bind_direct = sym_name == EXPORT_SIGNAL_POLL
+        || ((!bases.main_is_in_batch || bases.is_main_module)
+            && (!batch_exported_names.contains(sym_name) || bases.is_main_module));
+    if can_bind_direct {
+        let search = if bases.is_main_module || sym_name == EXPORT_SIGNAL_POLL {
+            let all_prev: Vec<usize> = (0..dyn_state.modules.len()).collect();
+            dyn_state.resolve_func_in_order(sym_name, &all_prev)
+        } else {
+            dyn_state.resolve_func_in_order(sym_name, &dyn_state.global_order)
+        };
+        if let Some((_, existing_func)) = search {
+            if func_types_equal(&existing_func.ty(&*store), &fty) {
+                return Ok(Extern::Func(existing_func));
+            }
+        }
+    }
+
+    let got_g = get_or_insert_got_global(store, &mut dyn_state.got_func, sym_name)
+        .map_err(|e| format!("Failed to create GOT.func.{sym_name}: {e}"))?;
+    let stub = make_got_func_trampoline(store, fty, got_g, dyn_state.indirect_table, sym_name);
+    Ok(Extern::Func(stub))
+}

@@ -1,0 +1,20 @@
+[package]
+name = "wasmos-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wasmos-abi = { path = "../abi" }
+wasmos-kernel = { path = "../kernel" }
+wasmtime = { version = "49.0", default-features = false, features = ["cranelift", "runtime", "std", "async", "gc", "gc-drc", "parallel-compilation", "cache", "threads"] }
+async-trait = "0.1"
+futures = { version = "0.3", default-features = false, features = ["executor", "std"] }
+sha2 = "0.10"
+tokio = { version = "1.52", features = ["rt", "sync", "time", "macros", "io-util", "net"] }
+
+[dev-dependencies]
+serde_json = "1.0"
+
+[lints]
+workspace = true

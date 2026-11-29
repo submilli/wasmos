@@ -106,6 +106,15 @@ pub struct EmbeddedPkgMeta {
     pub files: Vec<String>,
 }
 
+/// Provenance and extracted file list attached when recording an installed package.
+pub struct InstallProvenance {
+    pub image: String,
+    pub manifest_digest: String,
+    pub layer_digest: String,
+    pub installed_at_unix: u64,
+    pub files: Vec<String>,
+}
+
 /// Persisted record for an installed package in `<root>/var/lib/wpkg/installed/<name>.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstalledPackage {
@@ -157,6 +166,65 @@ impl From<EmbeddedPkgMeta> for InstalledPackage {
             installed_at_unix: 0,
             files: meta.files,
         }
+    }
+}
+
+impl InstalledPackage {
+    /// Constructs an installed package record prioritizing embedded tarball metadata,
+    /// then the catalog index entry, and finally the requested package specifier.
+    pub fn from_sources(
+        name: &str,
+        desired_ver: &str,
+        abi: u32,
+        index_entry: Option<&IndexPackage>,
+        embedded: Option<&EmbeddedPkgMeta>,
+        prov: InstallProvenance,
+    ) -> Self {
+        let mut pkg = if let Some(meta) = embedded {
+            Self::from(meta.clone())
+        } else if let Some(entry) = index_entry {
+            Self {
+                name: entry.name.clone(),
+                abi: entry.abi,
+                version: entry.version.clone(),
+                rev: entry.rev,
+                full_version: desired_ver.to_string(),
+                kind: entry.kind.clone(),
+                description: entry.description.clone(),
+                license: entry.license.clone(),
+                homepage: entry.homepage.clone(),
+                runtime_deps: entry.runtime_deps.clone(),
+                image: String::new(),
+                manifest_digest: String::new(),
+                layer_digest: String::new(),
+                installed_at_unix: 0,
+                files: Vec::new(),
+            }
+        } else {
+            Self {
+                name: name.to_string(),
+                abi,
+                version: desired_ver.to_string(),
+                rev: 0,
+                full_version: desired_ver.to_string(),
+                kind: default_kind(),
+                description: String::new(),
+                license: String::new(),
+                homepage: String::new(),
+                runtime_deps: Vec::new(),
+                image: String::new(),
+                manifest_digest: String::new(),
+                layer_digest: String::new(),
+                installed_at_unix: 0,
+                files: Vec::new(),
+            }
+        };
+        pkg.image = prov.image;
+        pkg.manifest_digest = prov.manifest_digest;
+        pkg.layer_digest = prov.layer_digest;
+        pkg.installed_at_unix = prov.installed_at_unix;
+        pkg.files = prov.files;
+        pkg
     }
 }
 
@@ -247,4 +315,59 @@ fn default_kind() -> String {
 
 const fn default_abi_major() -> u32 {
     LEGACY_ABI_MAJOR
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pkg_spec_and_rejects_invalid_names_and_tags() {
+        assert_eq!(
+            PkgSpec::parse("busybox"),
+            Ok(PkgSpec {
+                name: "busybox".to_string(),
+                tag: None
+            })
+        );
+        assert_eq!(
+            PkgSpec::parse("python3@v2-3.13.0-r1"),
+            Ok(PkgSpec {
+                name: "python3".to_string(),
+                tag: Some("v2-3.13.0-r1".to_string())
+            })
+        );
+        assert!(PkgSpec::parse("").is_err());
+        assert!(PkgSpec::parse(".hidden").is_err());
+        assert!(PkgSpec::parse("bad/name").is_err());
+        assert!(PkgSpec::parse("pkg@").is_err());
+        assert!(PkgSpec::parse("pkg@bad/tag").is_err());
+    }
+
+    #[test]
+    fn pull_reference_prefers_manifest_digest_over_mutable_tag() {
+        let mut pkg = IndexPackage {
+            name: "bash".to_string(),
+            abi: 2,
+            version: "5.2".to_string(),
+            rev: 1,
+            full_version: "5.2-r1".to_string(),
+            tag: "v2-5.2-r1".to_string(),
+            kind: "runtime".to_string(),
+            description: String::new(),
+            license: String::new(),
+            homepage: String::new(),
+            build_deps: Vec::new(),
+            runtime_deps: Vec::new(),
+            image: String::new(),
+            manifest_digest: "sha256:1234".to_string(),
+            layer_digest: String::new(),
+        };
+        assert_eq!(pkg.pull_reference(), "sha256:1234");
+        pkg.manifest_digest.clear();
+        assert_eq!(pkg.pull_reference(), "v2-5.2-r1");
+        pkg.tag.clear();
+        assert_eq!(pkg.pull_reference(), "v2-5.2-r1");
+    }
 }

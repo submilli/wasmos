@@ -1,13 +1,17 @@
 //! `wasmos-kernel`: `#![forbid(unsafe_code)]`, zero-panic Linux-compatible WebAssembly OS kernel.
 
 pub mod budget;
+pub mod clock;
 pub mod dylink;
 pub mod entropy;
-pub mod image;
+pub mod event;
+pub mod fd;
+pub mod mem;
+pub mod mm;
 pub mod net;
-pub mod os;
 pub mod signal;
-pub(crate) mod state;
+pub mod state;
+pub mod sync;
+pub mod syscall;
 pub mod tty;
 pub mod vfs;
-pub(crate) mod vm;

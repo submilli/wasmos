@@ -1,0 +1,259 @@
+//! Open file descriptions, per-process FD table helpers, and Open/Closed `FdOps` dispatch.
+
+use std::collections::BTreeMap;
+
+use wasmos_abi::Errno;
+use wasmos_abi::linux::{
+    EPOLLRDHUP, EPOLLRDNORM, EPOLLWRNORM, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, S_IFCHR,
+    S_IFIFO, S_IFREG, S_IFSOCK,
+};
+use wasmos_abi::wire::KStat;
+
+use crate::event::{EpollInstance, WaitQueue};
+use crate::state::KernelState;
+use crate::vfs::CharDevice;
+
+const SYNTHETIC_MTIME_SEC: i64 = 1_700_000_000;
+
+/// Maximum per-process file descriptor table slot (`0..1024`).
+pub const MAX_FD_TABLE_SIZE: i32 = 1024;
+
+/// Open file description stored in the kernel-wide open-file table (so `dup` and
+/// `fork` share file offsets and `O_APPEND` / `O_NONBLOCK` status flags).
+#[derive(Clone, Debug)]
+pub enum OpenFileKind {
+    StdinPipe,
+    StdoutCapture,
+    StderrCapture,
+    Tty,
+    CharDev(CharDevice),
+    PipeRead(u32),
+    PipeWrite(u32),
+    Socket(u64),
+    Epoll(u64),
+    EventFd(u64),
+    VfsFile {
+        path: String,
+        offset: u64,
+        dir_index: usize,
+    },
+}
+
+/// Kernel open file description entry.
+#[derive(Clone)]
+pub struct OpenFileDesc {
+    pub kind: OpenFileKind,
+    pub status_flags: i32,
+    pub ref_count: u32,
+    pub wq: WaitQueue,
+}
+
+/// Per-process file descriptor table slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FdEntry {
+    pub ofd_id: u64,
+    pub cloexec: bool,
+}
+
+/// Allocates the lowest unused descriptor number `>= min_fd.max(0)` below [`MAX_FD_TABLE_SIZE`].
+pub fn alloc_lowest_fd(fds: &BTreeMap<i32, FdEntry>, min_fd: i32) -> Result<i32, Errno> {
+    let mut cand = min_fd.max(0);
+    while cand < MAX_FD_TABLE_SIZE {
+        if !fds.contains_key(&cand) {
+            return Ok(cand);
+        }
+        cand = cand.saturating_add(1);
+    }
+    Err(Errno::Emfile)
+}
+
+/// Open/Closed capability dispatch over [`OpenFileKind`] for readiness polling and `fstat`.
+#[allow(dead_code)]
+pub trait FdOps {
+    fn poll_events(&self, kernel: &KernelState) -> u32;
+    fn fstat(&self, kernel: &KernelState) -> Result<KStat, Errno>;
+    fn readable_bytes(&self, kernel: &KernelState) -> Option<usize>;
+}
+
+impl FdOps for OpenFileKind {
+    fn poll_events(&self, kernel: &KernelState) -> u32 {
+        match self {
+            Self::Tty | Self::CharDev(CharDevice::Tty) => {
+                let mut ev = POLLOUT | EPOLLWRNORM;
+                if kernel.tty.can_read_immediately() {
+                    ev |= POLLIN | EPOLLRDNORM;
+                }
+                if kernel.tty.host_eof {
+                    ev |= EPOLLRDHUP;
+                }
+                ev
+            }
+            Self::PipeRead(id) => {
+                let mut ev = 0_u32;
+                if let Some(pipe) = kernel.pipes.get(id) {
+                    let has_data = !pipe.buf.is_empty();
+                    if has_data {
+                        ev |= POLLIN | EPOLLRDNORM;
+                    }
+                    if pipe.writers == 0 {
+                        ev |= POLLIN | EPOLLRDHUP;
+                        if !has_data {
+                            ev |= POLLHUP;
+                        }
+                    }
+                }
+                ev
+            }
+            Self::PipeWrite(id) => match kernel.pipes.get(id) {
+                Some(pipe) if pipe.readers == 0 => POLLERR,
+                Some(pipe) if pipe.buf.free_space() > 0 => POLLOUT | EPOLLWRNORM,
+                Some(_) => 0,
+                None => POLLERR,
+            },
+            Self::StdoutCapture | Self::StderrCapture => POLLOUT | EPOLLWRNORM,
+            Self::StdinPipe => POLLIN | EPOLLRDNORM,
+            Self::Socket(sock_id) => kernel.net.poll_socket(*sock_id),
+            Self::EventFd(efd_id) => {
+                let mut ev = 0_u32;
+                if let Some(efd) = kernel.net.eventfds.get(efd_id) {
+                    if efd.counter > 0 {
+                        ev |= POLLIN | EPOLLRDNORM;
+                    }
+                    if efd.counter < u64::MAX.saturating_sub(1) {
+                        ev |= POLLOUT | EPOLLWRNORM;
+                    }
+                }
+                ev
+            }
+            Self::Epoll(ep_id) => {
+                if kernel
+                    .net
+                    .epolls
+                    .get(ep_id)
+                    .is_some_and(EpollInstance::has_potentially_ready)
+                {
+                    POLLIN | EPOLLRDNORM
+                } else {
+                    0
+                }
+            }
+            Self::CharDev(_) | Self::VfsFile { .. } => {
+                POLLIN | POLLOUT | EPOLLRDNORM | EPOLLWRNORM
+            }
+        }
+    }
+
+    fn fstat(&self, kernel: &KernelState) -> Result<KStat, Errno> {
+        match self {
+            Self::Tty | Self::CharDev(CharDevice::Tty) => Ok(KStat::synthetic(
+                3,
+                S_IFCHR | 0o620,
+                0,
+                CharDevice::Tty.rdev(),
+                SYNTHETIC_MTIME_SEC,
+            )),
+            Self::CharDev(dev) => Ok(KStat::synthetic(
+                4,
+                S_IFCHR | 0o666,
+                0,
+                dev.rdev(),
+                SYNTHETIC_MTIME_SEC,
+            )),
+            Self::VfsFile { path, .. } => {
+                let view = kernel.build_proc_view();
+                kernel.vfs.stat(path, &view)
+            }
+            Self::Socket(sid) => Ok(KStat::synthetic(
+                sid.saturating_add(10_000),
+                S_IFSOCK | 0o777,
+                0,
+                0,
+                SYNTHETIC_MTIME_SEC,
+            )),
+            Self::Epoll(eid) | Self::EventFd(eid) => Ok(KStat::synthetic(
+                eid.saturating_add(20_000),
+                S_IFREG | 0o600,
+                0,
+                0,
+                SYNTHETIC_MTIME_SEC,
+            )),
+            Self::StdinPipe
+            | Self::StdoutCapture
+            | Self::StderrCapture
+            | Self::PipeRead(_)
+            | Self::PipeWrite(_) => Ok(KStat::synthetic(
+                5,
+                S_IFIFO | 0o600,
+                0,
+                0,
+                SYNTHETIC_MTIME_SEC,
+            )),
+        }
+    }
+
+    fn readable_bytes(&self, kernel: &KernelState) -> Option<usize> {
+        match self {
+            Self::Tty | Self::CharDev(CharDevice::Tty) => Some(kernel.tty.readable_len()),
+            Self::PipeRead(id) => Some(kernel.pipes.get(id).map_or(0, |p| p.buf.len())),
+            Self::Socket(sid) => Some(kernel.net.readable_len(*sid)),
+            Self::StdinPipe => Some(kernel.stdin_data.len().saturating_sub(kernel.stdin_pos)),
+            _ => None,
+        }
+    }
+}
+
+/// Computes current readiness mask (`POLL*` / `EPOLL*`) for `ofd_id`.
+#[allow(dead_code)]
+pub fn poll_ofd_events(kernel: &KernelState, ofd_id: u64) -> u32 {
+    kernel
+        .open_files
+        .get(&ofd_id)
+        .map_or(POLLNVAL, |ofd| ofd.kind.poll_events(kernel))
+}
+
+/// Computes `pollfd.revents` for `fd` on the active process, arming socket notifiers when needed.
+#[allow(dead_code)]
+pub fn poll_fd_revents(kernel: &KernelState, fd: i32, events: i16) -> i16 {
+    if fd < 0 {
+        return 0;
+    }
+    let Ok(p) = kernel.active_proc() else {
+        return i16::try_from(POLLNVAL).unwrap_or(0);
+    };
+    let Some(entry) = p.fds.get(&fd) else {
+        return i16::try_from(POLLNVAL).unwrap_or(0);
+    };
+    if let Some(ofd) = kernel.open_files.get(&entry.ofd_id) {
+        if let OpenFileKind::Socket(sid) = ofd.kind {
+            kernel.net.arm_socket_notifiers(sid);
+        }
+    }
+    let req_u32 = u32::from(u16::from_ne_bytes(events.to_ne_bytes()));
+    let avail = poll_ofd_events(kernel, entry.ofd_id);
+    let masked = (avail & (req_u32 | POLLERR | POLLHUP | POLLNVAL)) & 0xffff;
+    u16::try_from(masked).map_or(0, |bits| i16::from_ne_bytes(bits.to_ne_bytes()))
+}
+
+/// Synthesizes or queries [`KStat`] metadata for open file description `ofd_id`.
+#[allow(dead_code)]
+pub fn fstat_ofd(kernel: &KernelState, ofd_id: u64) -> Result<KStat, Errno> {
+    let kind = kernel
+        .open_files
+        .get(&ofd_id)
+        .ok_or(Errno::Ebadf)?
+        .kind
+        .clone();
+    kind.fstat(kernel)
+}
+
+/// Synthesizes or queries [`KStat`] metadata for descriptor `fd` of the active process.
+#[allow(dead_code)]
+pub fn fstat_fd(kernel: &KernelState, fd: i32) -> Result<KStat, Errno> {
+    let ofd_id = kernel
+        .active_proc()?
+        .fds
+        .get(&fd)
+        .ok_or(Errno::Ebadf)?
+        .ofd_id;
+    fstat_ofd(kernel, ofd_id)
+}

@@ -1,0 +1,312 @@
+//! Subcommand handlers (`pull`, `run`, `images`, `load`, `import`, `tag`, `inspect`).
+
+use std::env;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use wasmos_kernel::net::{NetworkConfig, NetworkMode, PortMapping};
+use wasmos_kernel::tty::WinSize;
+use wasmos_oci::{ImageStore, OciRuntimeConfig};
+use wasmos_vm::{VmInputEvent, VmRunConfig, WasmOs};
+
+use crate::args::{
+    format_size, merge_env, parse_bind_mount, parse_memory_bytes, resolve_cache_dir,
+    resolve_image_ref, RunArgs, DEFAULT_BASE_IMAGE,
+};
+use crate::terminal::{query_host_winsize, RawTerminalGuard};
+
+pub(crate) fn ensure_env_base_image(store: &ImageStore) {
+    let Ok(raw_path) = env::var("WASMOS_BASE_IMAGE_TAR") else {
+        return;
+    };
+    let path = PathBuf::from(raw_path);
+    if !path.is_file() {
+        return;
+    }
+    if let Ok(bytes) = fs::read(&path) {
+        if store.load_oci_or_docker_archive(&bytes).is_err() {
+            let _ = store.import_rootfs_archive(
+                DEFAULT_BASE_IMAGE,
+                &bytes,
+                OciRuntimeConfig::default(),
+            );
+        }
+    }
+}
+
+pub(crate) fn cmd_pull(store: &ImageStore, image: &str) -> Result<u8, String> {
+    let resolved = resolve_image_ref(store, image);
+    let info = store.pull(&resolved, &mut |line| {
+        let _ = writeln!(io::stderr(), "{line}");
+    })?;
+    println!("Status: Downloaded image for {}", info.reference.display());
+    Ok(0)
+}
+
+pub(crate) async fn cmd_run(
+    store: &ImageStore,
+    store_dir: &Path,
+    args: RunArgs,
+) -> Result<u8, String> {
+    let _ = (args.rm, &args.name);
+
+    ensure_env_base_image(store);
+    let image_ref = resolve_image_ref(store, args.image.as_str());
+    let image_ref = image_ref.as_str();
+
+    if !Path::new(image_ref).is_file() {
+        let should_pull = match args.pull_policy.as_str() {
+            "always" => true,
+            "never" => false,
+            _ => !store.has_reference(image_ref),
+        };
+        if should_pull {
+            if args.pull_policy != "always" {
+                let _ = writeln!(io::stderr(), "Unable to find image '{image_ref}' locally");
+            }
+            store.pull(image_ref, &mut |line| {
+                let _ = writeln!(io::stderr(), "{line}");
+            })?;
+        }
+    }
+
+    let mem_limit = parse_memory_bytes(&args.memory)?;
+    let mut binds = Vec::with_capacity(args.volumes.len());
+    for v in &args.volumes {
+        binds.push(parse_bind_mount(v)?);
+    }
+
+    let net_mode = match args.network.as_str() {
+        "bridge" | "default" => NetworkMode::Bridge,
+        "host" => NetworkMode::Host,
+        "none" | "isolated" => NetworkMode::None,
+        other => {
+            return Err(format!(
+                "unsupported --network mode `{other}` (expected `bridge`, `host`, or `none`)"
+            ))
+        }
+    };
+    let mut published_ports = Vec::with_capacity(args.publish.len());
+    for p in &args.publish {
+        published_ports.push(PortMapping::parse(p)?);
+    }
+    let mut dns_servers = Vec::new();
+    for d in &args.dns {
+        let ip = d
+            .parse::<IpAddr>()
+            .map_err(|_| format!("invalid --dns IP `{d}`"))?;
+        dns_servers.push(ip);
+    }
+    if dns_servers.is_empty() && net_mode.allows_external() {
+        // Discover usable upstream DNS servers from host `/etc/resolv.conf`, plus public fallbacks.
+        if let Ok(text) = fs::read_to_string("/etc/resolv.conf") {
+            for line in text.lines() {
+                if let Some(rest) = line.trim().strip_prefix("nameserver") {
+                    if let Some(tok) = rest.split_whitespace().next() {
+                        if let Ok(ip) = tok.parse::<IpAddr>() {
+                            if !ip.is_loopback() || net_mode == NetworkMode::Host {
+                                dns_servers.push(ip);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if dns_servers.is_empty() {
+            dns_servers.push(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+            dns_servers.push(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
+        }
+    }
+    let network = NetworkConfig {
+        mode: net_mode,
+        published_ports,
+        dns_servers,
+    };
+
+    let (base_image, oci_cfg, _) = store.load(image_ref)?;
+
+    let mut argv = Vec::new();
+    if let Some(ep) = &args.entrypoint {
+        if !ep.is_empty() {
+            argv.push(ep.clone());
+        }
+    } else {
+        argv.extend_from_slice(&oci_cfg.entrypoint);
+    }
+    if !args.command.is_empty() {
+        argv.extend_from_slice(&args.command);
+    } else if argv.is_empty() {
+        argv.extend_from_slice(&oci_cfg.cmd);
+    }
+    if argv.is_empty() {
+        argv.push("/bin/bash".to_string());
+    }
+
+    let env = merge_env(&oci_cfg.env, &args.env);
+    let workdir = args.workdir.unwrap_or_else(|| oci_cfg.working_dir.clone());
+
+    let cache_dir = resolve_cache_dir(store_dir, args.no_cache);
+    let os = WasmOs::with_cache_dir(mem_limit, cache_dir.as_deref()).map_err(|e| e.to_string())?;
+
+    let raw_guard = RawTerminalGuard::enter_if_tty(args.tty);
+    let raw_host_tty = raw_guard.is_raw();
+    let initial_winsize = if args.tty {
+        query_host_winsize()
+    } else {
+        WinSize::default()
+    };
+
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+    if args.interactive {
+        let tx_stdin = in_tx.clone();
+        std::thread::spawn(move || {
+            let mut stdin = io::stdin();
+            let mut buf = [0_u8; 1024];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx_stdin.send(VmInputEvent::Eof);
+                        break;
+                    }
+                    Ok(n) => {
+                        let chunk = buf.get(..n).unwrap_or(&[]).to_vec();
+                        if tx_stdin.send(VmInputEvent::Input(chunk)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        let _ = tx_stdin.send(VmInputEvent::Eof);
+                        break;
+                    }
+                }
+            }
+        });
+    } else {
+        let _ = in_tx.send(VmInputEvent::Eof);
+    }
+
+    let resize_handle = if raw_host_tty {
+        let tx_resize = in_tx.clone();
+        Some(tokio::spawn(async move {
+            let mut prev = initial_winsize;
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let cur = query_host_winsize();
+                if cur != prev {
+                    prev = cur;
+                    if tx_resize.send(VmInputEvent::Resize(cur)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+    drop(in_tx);
+
+    let out_writer = tokio::spawn(async move {
+        let mut stdout = io::stdout();
+        while let Some(chunk) = out_rx.recv().await {
+            let _ = stdout.write_all(&chunk);
+            let _ = stdout.flush();
+        }
+    });
+
+    let vm_cfg = VmRunConfig {
+        base_image,
+        binds,
+        argv,
+        env,
+        workdir,
+        interactive_tty: args.tty,
+        raw_host_tty,
+        initial_winsize,
+        initial_stdin: Vec::new(),
+        network,
+    };
+
+    let result = os.run_vm(vm_cfg, Some(in_rx), Some(out_tx)).await;
+    if let Some(h) = resize_handle {
+        h.abort();
+    }
+    let _ = out_writer.await;
+    drop(raw_guard);
+
+    let out = result.map_err(|e| e.to_string())?;
+    Ok(u8::try_from(out.exit_code.clamp(0, 255)).unwrap_or(1))
+}
+
+pub(crate) fn cmd_images(store: &ImageStore) -> Result<u8, String> {
+    ensure_env_base_image(store);
+    let list = store.list()?;
+    println!(
+        "{:<34} {:<14} {:<16} {:<8} {:<10}",
+        "REPOSITORY", "TAG", "IMAGE ID", "LAYERS", "SIZE"
+    );
+    for item in list {
+        let (repo, tag) = item.reference.display_short();
+        let short_id = item
+            .manifest_digest
+            .strip_prefix("sha256:")
+            .unwrap_or(&item.manifest_digest);
+        let id12 = short_id.get(..12).unwrap_or(short_id);
+        println!(
+            "{:<34} {:<14} {:<16} {:<8} {:<10}",
+            repo,
+            tag,
+            id12,
+            item.layer_count,
+            format_size(item.total_layer_bytes)
+        );
+    }
+    Ok(0)
+}
+
+pub(crate) fn cmd_load(store: &ImageStore, input: &Path) -> Result<u8, String> {
+    let bytes = fs::read(input).map_err(|e| format!("read {}: {e}", input.display()))?;
+    let loaded = store.load_oci_or_docker_archive(&bytes)?;
+    for item in loaded {
+        println!("Loaded image: {item}");
+    }
+    Ok(0)
+}
+
+pub(crate) fn cmd_import(
+    store: &ImageStore,
+    file: &Path,
+    reference: &str,
+    workdir: String,
+    cmd: String,
+) -> Result<u8, String> {
+    let bytes = fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    let cfg = OciRuntimeConfig {
+        working_dir: workdir,
+        cmd: vec![cmd],
+        ..OciRuntimeConfig::default()
+    };
+    let info = store.import_rootfs_archive(reference, &bytes, cfg)?;
+    println!("{}", info.manifest_digest);
+    Ok(0)
+}
+
+pub(crate) fn cmd_tag(store: &ImageStore, src: &str, dst: &str) -> Result<u8, String> {
+    store.tag(src, dst)?;
+    Ok(0)
+}
+
+pub(crate) fn cmd_inspect(store: &ImageStore, image: &str) -> Result<u8, String> {
+    ensure_env_base_image(store);
+    let image = resolve_image_ref(store, image);
+    let (_base, _runtime_cfg, raw_oci_doc) = store.load(&image)?;
+    let json = serde_json::to_string_pretty(&raw_oci_doc).map_err(|e| e.to_string())?;
+    println!("{json}");
+    Ok(0)
+}

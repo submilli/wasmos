@@ -6,7 +6,7 @@ use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db::PkgDb;
-use crate::model::{IndexPackage, InstalledPackage, PackageIndex, PkgSpec};
+use crate::model::{IndexPackage, InstallProvenance, InstalledPackage, PackageIndex, PkgSpec};
 use crate::oci::OciClient;
 
 pub struct Wpkg {
@@ -16,13 +16,8 @@ pub struct Wpkg {
 }
 
 impl Wpkg {
-    #[cfg(test)]
     pub fn new(db: PkgDb, oci: OciClient) -> Self {
-        Self {
-            db,
-            oci,
-            abi_override: None,
-        }
+        Self::with_abi_override(db, oci, None)
     }
 
     pub fn with_abi_override(db: PkgDb, oci: OciClient, abi_override: Option<u32>) -> Self {
@@ -143,7 +138,6 @@ impl Wpkg {
             .and_then(|idx| idx.packages.into_iter().find(|p| p.name == name));
 
         if installed.is_none() && index_pkg.is_none() {
-            // Try refreshing index once if it wasn't loaded yet.
             let refreshed = self.ensure_index(out)?;
             if let Some(pkg) = refreshed.packages.into_iter().find(|p| p.name == name) {
                 print_pkg_info(out, Some(&pkg), None, show_files);
@@ -183,7 +177,6 @@ impl Wpkg {
             .map(|p| (p.name.as_str(), p))
             .collect();
 
-        // Build topologically ordered install plan (deps before dependents).
         let mut plan: Vec<PkgSpec> = Vec::new();
         let mut visiting: BTreeSet<String> = BTreeSet::new();
         let mut visited: BTreeSet<String> = BTreeSet::new();
@@ -248,7 +241,9 @@ impl Wpkg {
             }
 
             let _ = writeln!(out, "Pulling {} ({}) ...", item.name, pull_ref);
-            let pulled = self.oci.pull_package(&item.name, &pull_ref, Some(target_abi))?;
+            let pulled = self
+                .oci
+                .pull_package(&item.name, &pull_ref, Some(target_abi))?;
             if let Some(entry) = index_entry {
                 if item.tag.is_none()
                     && !entry.layer_digest.is_empty()
@@ -260,7 +255,6 @@ impl Wpkg {
                     ));
                 }
             }
-            // Verify embedded metadata and Wasm binary headers BEFORE writing any files to `<root>`.
             self.db
                 .verify_tar_gz_abi(&item.name, &pulled.layer_tar_gz, target_abi)?;
 
@@ -271,7 +265,6 @@ impl Wpkg {
 
             let (files, embedded) = self.db.extract_tar_gz(&pulled.layer_tar_gz)?;
 
-            // Clean up any stale files that belonged to the previous version of this package.
             if !old_files.is_empty() {
                 let new_set: BTreeSet<&str> = files.iter().map(String::as_str).collect();
                 let stale: Vec<String> = old_files
@@ -288,17 +281,19 @@ impl Wpkg {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
 
-            let record = build_installed_record(
+            let record = InstalledPackage::from_sources(
                 &item.name,
                 &desired_ver,
                 pulled.abi_major.unwrap_or(target_abi),
                 index_entry,
                 embedded.as_ref(),
-                pulled.image_ref,
-                pulled.manifest_digest,
-                pulled.layer_digest,
-                now_unix,
-                files,
+                InstallProvenance {
+                    image: pulled.image_ref,
+                    manifest_digest: pulled.manifest_digest,
+                    layer_digest: pulled.layer_digest,
+                    installed_at_unix: now_unix,
+                    files,
+                },
             );
             self.db.save_installed(&record)?;
             let _ = writeln!(
@@ -422,10 +417,7 @@ fn resolve_install_order(
         for dep in &entry.runtime_deps {
             resolve_install_order(dep, by_name, explicit_tags, visiting, visited, plan)?;
         }
-    } else if !explicit_tags
-        .get(name)
-        .is_some_and(Option::is_some)
-    {
+    } else if !explicit_tags.get(name).is_some_and(Option::is_some) {
         return Err(format!(
             "package `{name}` not found in index (run `wpkg update` or specify `{name}@<tag>`)"
         ));
@@ -457,82 +449,19 @@ fn collect_other_owned_files(
     set
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_installed_record(
-    name: &str,
-    tag: &str,
-    abi: u32,
-    index_entry: Option<&IndexPackage>,
-    embedded: Option<&crate::model::EmbeddedPkgMeta>,
-    image_ref: String,
-    manifest_digest: String,
-    layer_digest: String,
-    installed_at_unix: u64,
-    files: Vec<String>,
-) -> InstalledPackage {
-    if let Some(meta) = embedded {
-        return InstalledPackage {
-            name: meta.name.clone(),
-            abi: meta.abi,
-            version: meta.version.clone(),
-            rev: meta.rev,
-            full_version: meta.full_version.clone(),
-            kind: meta.kind.clone(),
-            description: meta.description.clone(),
-            license: meta.license.clone(),
-            homepage: meta.homepage.clone(),
-            runtime_deps: meta.runtime_deps.clone(),
-            image: image_ref,
-            manifest_digest,
-            layer_digest,
-            installed_at_unix,
-            files,
-        };
-    }
-    if let Some(entry) = index_entry {
-        return InstalledPackage {
-            name: entry.name.clone(),
-            abi: entry.abi,
-            version: entry.version.clone(),
-            rev: entry.rev,
-            full_version: tag.to_string(),
-            kind: entry.kind.clone(),
-            description: entry.description.clone(),
-            license: entry.license.clone(),
-            homepage: entry.homepage.clone(),
-            runtime_deps: entry.runtime_deps.clone(),
-            image: image_ref,
-            manifest_digest,
-            layer_digest,
-            installed_at_unix,
-            files,
-        };
-    }
-    InstalledPackage {
-        name: name.to_string(),
-        abi,
-        version: tag.to_string(),
-        rev: 0,
-        full_version: tag.to_string(),
-        kind: "runtime".to_string(),
-        description: String::new(),
-        license: String::new(),
-        homepage: String::new(),
-        runtime_deps: Vec::new(),
-        image: image_ref,
-        manifest_digest,
-        layer_digest,
-        installed_at_unix,
-        files,
-    }
-}
-
 fn print_pkg_info(
     out: &mut dyn Write,
     index: Option<&IndexPackage>,
     installed: Option<&InstalledPackage>,
     show_files: bool,
 ) {
+    let pick_field = |f_inst: fn(&InstalledPackage) -> &str, f_idx: fn(&IndexPackage) -> &str| {
+        installed
+            .map(f_inst)
+            .filter(|s| !s.is_empty())
+            .or_else(|| index.map(f_idx))
+            .unwrap_or("")
+    };
     let name = installed
         .map(|p| p.name.as_str())
         .or_else(|| index.map(|p| p.name.as_str()))
@@ -545,26 +474,6 @@ fn print_pkg_info(
         .map(|p| p.kind.as_str())
         .or_else(|| index.map(|p| p.kind.as_str()))
         .unwrap_or("runtime");
-    let description = installed
-        .map(|p| p.description.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| index.map(|p| p.description.as_str()))
-        .unwrap_or("");
-    let license = installed
-        .map(|p| p.license.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| index.map(|p| p.license.as_str()))
-        .unwrap_or("");
-    let homepage = installed
-        .map(|p| p.homepage.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| index.map(|p| p.homepage.as_str()))
-        .unwrap_or("");
-    let image = installed
-        .map(|p| p.image.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| index.map(|p| p.image.as_str()))
-        .unwrap_or("");
 
     let _ = writeln!(out, "Name:         {name}");
     let _ = writeln!(out, "Version:      {version}");
@@ -583,17 +492,21 @@ fn print_pkg_info(
         }
     );
     let _ = writeln!(out, "Kind:         {kind}");
-    if !description.is_empty() {
-        let _ = writeln!(out, "Description:  {description}");
-    }
-    if !license.is_empty() {
-        let _ = writeln!(out, "License:      {license}");
-    }
-    if !homepage.is_empty() {
-        let _ = writeln!(out, "Homepage:     {homepage}");
-    }
-    if !image.is_empty() {
-        let _ = writeln!(out, "Image:        {image}");
+    for (label, val) in [
+        (
+            "Description:  ",
+            pick_field(|p| &p.description, |p| &p.description),
+        ),
+        ("License:      ", pick_field(|p| &p.license, |p| &p.license)),
+        (
+            "Homepage:     ",
+            pick_field(|p| &p.homepage, |p| &p.homepage),
+        ),
+        ("Image:        ", pick_field(|p| &p.image, |p| &p.image)),
+    ] {
+        if !val.is_empty() {
+            let _ = writeln!(out, "{label}{val}");
+        }
     }
     let deps: &[String] = installed
         .map(|p| p.runtime_deps.as_slice())

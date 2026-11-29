@@ -7,6 +7,10 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Package manager for WasmOS (linux/wasm64 OCI packages)"
 
+[lib]
+name = "wpkg"
+path = "src/lib.rs"
+
 [[bin]]
 name = "wpkg"
 path = "src/main.rs"

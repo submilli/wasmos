@@ -1,0 +1,408 @@
+//! WebAssembly `dylink.0` dynamic linker runtime: initial PIE/dynamic image boot
+//! and per-thread TLS / `__stack_pointer` context switching.
+
+mod batch;
+pub(crate) mod dlfcn;
+mod dlopen;
+pub(crate) mod fork;
+mod reloc;
+mod topo;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use wasmos_abi::kernel_block;
+use wasmos_kernel::dylink::{parent_dir_of, parse_dylink0};
+use wasmtime::{
+    Global, GlobalType, Linker, Memory, Module, Mutability, Ref, RefType, Store, Table, TableType,
+    TypedFunc, Val, ValType,
+};
+
+use self::batch::{instantiate_and_link_dso_batch, BatchLinkConfig, DsoBatchItem};
+use self::topo::{collect_needed_topological, DiscoveredDso, TopoRoot};
+use crate::error::KernelError;
+use crate::loader::{write_initial_stack, SpawnedImage};
+use crate::memory::{
+    align_up_pow2, allocate_or_reuse_memory, bytes_to_pages, init_kernel_block_at,
+    kernel_memory_grow_async, recycle_memory_slot, FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE,
+};
+use crate::state::{DynamicProcessVm, StoreState};
+
+const DYNAMIC_MAIN_STACK_BYTES: u64 = 8 << 20;
+const DYNAMIC_KB_BYTES: u64 = kernel_block::BYTES;
+
+type DsoTlsInitSpec = (Option<Global>, u64, u64, Option<TypedFunc<i64, ()>>);
+type DsoTlsStepSpec = (Option<Global>, Option<TypedFunc<(), ()>>, i64);
+
+pub(crate) async fn activate_thread_before_step(
+    store: &mut Store<StoreState>,
+    pid: i32,
+    tid: i32,
+) -> Result<(), KernelError> {
+    allocate_missing_thread_tls(store, pid, tid).await?;
+    restore_thread_globals_and_tls(store, pid, tid).await
+}
+
+async fn allocate_missing_thread_tls(
+    store: &mut Store<StoreState>,
+    pid: i32,
+    tid: i32,
+) -> Result<(), KernelError> {
+    let missing_tls = {
+        let s = store.data();
+        let Some(vp) = s.vm.processes.get(&pid) else {
+            return Ok(());
+        };
+        let Some(ds) = &vp.dyn_state else {
+            return Ok(());
+        };
+        let Some(tv) = s.vm.threads.get(&tid) else {
+            return Ok(());
+        };
+        if tv.dso_tls_bases.len() < ds.modules.len() {
+            let old_len = tv.dso_tls_bases.len();
+            let tail: Vec<DsoTlsInitSpec> = ds
+                .modules
+                .get(old_len..)
+                .unwrap_or(&[])
+                .iter()
+                .map(|m| (m.tls_base, m.tls_size, m.tls_align, m.init_tls_fn.clone()))
+                .collect();
+            Some((vp.memory, tail))
+        } else {
+            None
+        }
+    };
+
+    let Some((mem, tail_specs)) = missing_tls else {
+        return Ok(());
+    };
+    let mut total_bytes = 0_u64;
+    for &(_, sz, al, _) in &tail_specs {
+        if sz > 0 {
+            total_bytes = align_up_pow2(total_bytes, al.max(16)).saturating_add(sz);
+        }
+    }
+    let mut cursor = if total_bytes > 0 {
+        let pages = bytes_to_pages(total_bytes).max(1);
+        let old_pages = kernel_memory_grow_async(store, mem, pages).await?;
+        old_pages.saturating_mul(WASM_PAGE_SIZE)
+    } else {
+        0
+    };
+    let mut new_bases = Vec::with_capacity(tail_specs.len());
+    for (g_opt, sz, al, init_opt) in tail_specs {
+        if sz == 0 {
+            new_bases.push(0);
+            continue;
+        }
+        cursor = align_up_pow2(cursor, al.max(16));
+        let ptr = cursor;
+        cursor = cursor.saturating_add(sz);
+        let ptr_i64 = i64::from_ne_bytes(ptr.to_ne_bytes());
+        if let Some(g) = g_opt {
+            g.set(&mut *store, Val::I64(ptr_i64))?;
+        }
+        if let Some(init_fn) = init_opt {
+            init_fn.call_async(&mut *store, ptr_i64).await?;
+        }
+        new_bases.push(ptr_i64);
+    }
+    if let Some(tv) = store.data_mut().vm.threads.get_mut(&tid) {
+        tv.dso_tls_bases.extend_from_slice(&new_bases);
+    }
+    Ok(())
+}
+
+async fn restore_thread_globals_and_tls(
+    store: &mut Store<StoreState>,
+    pid: i32,
+    tid: i32,
+) -> Result<(), KernelError> {
+    let snapshot = {
+        let s = store.data();
+        let Some(vp) = s.vm.processes.get(&pid) else {
+            return Ok(());
+        };
+        let Some(ds) = &vp.dyn_state else {
+            return Ok(());
+        };
+        let Some(tv) = s.vm.threads.get(&tid) else {
+            return Ok(());
+        };
+        let Some(t) = s.kernel.threads.get(&tid) else {
+            return Ok(());
+        };
+        let dso_globals: Vec<DsoTlsStepSpec> = ds
+            .modules
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                (
+                    m.tls_base,
+                    m.apply_global_tls_relocs_fn.clone(),
+                    tv.dso_tls_bases.get(i).copied().unwrap_or(0),
+                )
+            })
+            .collect();
+        let tls_relocs: Vec<(Global, i64)> = ds
+            .tls_got_relocs
+            .iter()
+            .map(|&(_, g, idx, off)| {
+                let base_i64 = tv.dso_tls_bases.get(idx).copied().unwrap_or(0);
+                let base_u64 = u64::from_ne_bytes(base_i64.to_ne_bytes());
+                let val_u64 = base_u64.wrapping_add(off);
+                (g, i64::from_ne_bytes(val_u64.to_ne_bytes()))
+            })
+            .collect();
+        (
+            ds.stack_pointer,
+            tv.saved_sp,
+            ds.kernel_block_ptr,
+            i64::from_ne_bytes(t.kb_addr.to_ne_bytes()),
+            dso_globals,
+            tls_relocs,
+        )
+    };
+
+    let (sp_g, saved_sp, kb_g, kb_i64, dso_globals, tls_relocs) = snapshot;
+    sp_g.set(&mut *store, Val::I64(saved_sp))?;
+    kb_g.set(&mut *store, Val::I64(kb_i64))?;
+    for (g_opt, reloc_fn_opt, tbase) in dso_globals {
+        if let Some(g) = g_opt {
+            if g.get(&mut *store).i64() != Some(tbase) {
+                g.set(&mut *store, Val::I64(tbase))?;
+                if let Some(reloc_fn) = reloc_fn_opt {
+                    reloc_fn.call_async(&mut *store, ()).await?;
+                }
+            }
+        }
+    }
+    for (got_g, val) in tls_relocs {
+        got_g.set(&mut *store, Val::I64(val))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn save_thread_after_step(store: &mut Store<StoreState>, pid: i32, tid: i32) {
+    let sp_global_opt = store
+        .data()
+        .vm
+        .processes
+        .get(&pid)
+        .and_then(|vp| vp.dyn_state.as_ref())
+        .map(|ds| ds.stack_pointer);
+    let Some(sp_global) = sp_global_opt else {
+        return;
+    };
+    let cur_sp = sp_global.get(&mut *store).i64().unwrap_or(0);
+    if let Some(tv) = store.data_mut().vm.threads.get_mut(&tid) {
+        tv.saved_sp = cur_sp;
+    }
+}
+
+struct DynamicImageLayout {
+    batch: Vec<DsoBatchItem>,
+    next_dep_handle: u64,
+    stack_high: u64,
+    aux_page_base: u64,
+    frame_buf_page: u64,
+    brk_start: u64,
+    init_pages: u64,
+}
+
+fn plan_dynamic_image_layout(discovered: Vec<DiscoveredDso>) -> DynamicImageLayout {
+    // Reserve page 0 (`65_536`) as a null-guard page, then place each DSO's static data/TLS region.
+    let mut cursor = WASM_PAGE_SIZE;
+    let total_dsos = discovered.len();
+    let mut next_dep_handle = 2_u64;
+    let mut batch = Vec::with_capacity(total_dsos);
+    for (i, disc) in discovered.into_iter().enumerate() {
+        let is_main = i.saturating_add(1) == total_dsos;
+        let handle = if is_main {
+            1
+        } else {
+            let h = next_dep_handle;
+            next_dep_handle = next_dep_handle.saturating_add(1);
+            h
+        };
+        let align = disc.dylink.mem_align_bytes().max(4096);
+        cursor = align_up_pow2(cursor, align);
+        let mem_base = cursor;
+        let mem_size = disc.dylink.mem_size.max(16);
+        cursor = cursor.saturating_add(mem_size);
+        batch.push(DsoBatchItem {
+            disc,
+            handle,
+            mem_base,
+            mem_size,
+            global_scope: true,
+        });
+    }
+
+    cursor = align_up_pow2(cursor, WASM_PAGE_SIZE);
+    let stack_high = cursor.saturating_add(DYNAMIC_MAIN_STACK_BYTES);
+    let aux_page_base = stack_high;
+    let frame_buf_page = aux_page_base.saturating_add(WASM_PAGE_SIZE);
+    let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
+    let brk_start = frame_buf_page.saturating_add(fb_pages.saturating_mul(WASM_PAGE_SIZE));
+    let init_pages = bytes_to_pages(brk_start);
+    DynamicImageLayout {
+        batch,
+        next_dep_handle,
+        stack_high,
+        aux_page_base,
+        frame_buf_page,
+        brk_start,
+        init_pages,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn spawn_dynamic_image(
+    linker: &mut Linker<StoreState>,
+    store: &mut Store<StoreState>,
+    exe_path: &str,
+    cwd: &str,
+    main_bytes: Arc<[u8]>,
+    main_module: &Module,
+    argv: &[&str],
+    env: &[&str],
+) -> Result<SpawnedImage, KernelError> {
+    let main_dylink = parse_dylink0(&main_bytes).map_err(KernelError::InvalidBinary)?;
+    let ld_library_path = env
+        .iter()
+        .find_map(|s| s.strip_prefix("LD_LIBRARY_PATH="))
+        .unwrap_or("")
+        .to_string();
+    let exe_dir = parent_dir_of(exe_path);
+
+    let discovered = collect_needed_topological(
+        store.data_mut(),
+        TopoRoot {
+            cwd,
+            exe_dir: &exe_dir,
+            ld_library_path: &ld_library_path,
+            path: exe_path,
+            bytes: main_bytes,
+            module: main_module.clone(),
+            dylink: main_dylink,
+        },
+        |_, _| false,
+    )
+    .map_err(KernelError::ProcessFault)?;
+
+    let layout = plan_dynamic_image_layout(discovered);
+    let mem = allocate_or_reuse_memory(store, layout.init_pages).await?;
+    let loaded = instantiate_dynamic_image(
+        linker,
+        store,
+        mem,
+        layout,
+        (ld_library_path, exe_dir),
+        argv,
+        env,
+    )
+    .await;
+    if loaded.is_err() {
+        recycle_memory_slot(store, mem).await?;
+    }
+    loaded
+}
+
+async fn instantiate_dynamic_image(
+    linker: &Linker<StoreState>,
+    store: &mut Store<StoreState>,
+    mem: Memory,
+    layout: DynamicImageLayout,
+    (ld_library_path, exe_dir): (String, String),
+    argv: &[&str],
+    env: &[&str],
+) -> Result<SpawnedImage, KernelError> {
+    let kb_addr = layout.frame_buf_page;
+    let kb_buf_start = layout.frame_buf_page.saturating_add(DYNAMIC_KB_BYTES);
+    let kb_buf_end = layout.frame_buf_page.saturating_add(FORK_FRAME_BUF_BYTES);
+    init_kernel_block_at(&mut *store, mem, kb_addr, kb_buf_start, kb_buf_end)?;
+
+    let stack_pointer = Global::new(
+        &mut *store,
+        GlobalType::new(ValType::I64, Mutability::Var),
+        Val::I64(i64::from_ne_bytes(layout.stack_high.to_ne_bytes())),
+    )?;
+    let kernel_block_ptr = Global::new(
+        &mut *store,
+        GlobalType::new(ValType::I64, Mutability::Var),
+        Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())),
+    )?;
+    let indirect_table = Table::new_async(
+        &mut *store,
+        TableType::new64(RefType::FUNCREF, 2, None),
+        Ref::Func(None),
+    )
+    .await?;
+
+    let mut dyn_state = DynamicProcessVm {
+        stack_pointer,
+        kernel_block_ptr,
+        indirect_table,
+        tags: BTreeMap::new(),
+        modules: Vec::new(),
+        global_order: Vec::new(),
+        next_handle: layout.next_dep_handle,
+        ld_library_path,
+        exe_dir,
+        got_mem: BTreeMap::new(),
+        got_func: BTreeMap::new(),
+        tls_got_relocs: Vec::new(),
+        dladdr_strings: BTreeMap::new(),
+        extra_table_slots: Vec::new(),
+    };
+
+    let mut dso_tls_bases = Vec::new();
+    instantiate_and_link_dso_batch(
+        linker,
+        store,
+        &mut dyn_state,
+        layout.batch,
+        BatchLinkConfig {
+            mem,
+            main_is_in_batch: true,
+            strict_now: false,
+        },
+        &mut dso_tls_bases,
+    )
+    .await
+    .map_err(KernelError::ProcessFault)?;
+
+    let sp_val = write_initial_stack(
+        &mut *store,
+        mem,
+        &stack_pointer,
+        argv,
+        env,
+        layout.aux_page_base,
+    )?;
+    let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
+    stack_pointer.set(&mut *store, Val::I64(sp_i64))?;
+
+    let main_idx = dyn_state
+        .find_by_handle(1)
+        .ok_or(KernelError::MissingExport("_start"))?;
+    let main_instance = dyn_state
+        .modules
+        .get(main_idx)
+        .map(|m| m.instance)
+        .ok_or(KernelError::MissingExport("_start"))?;
+
+    Ok(SpawnedImage {
+        memory: mem,
+        instance: main_instance,
+        tls_base: None,
+        stack_pointer,
+        saved_sp: sp_i64,
+        kb_addr,
+        dso_tls_bases,
+        brk_start: layout.brk_start,
+        dyn_state: Some(dyn_state),
+    })
+}

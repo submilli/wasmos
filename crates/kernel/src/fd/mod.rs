@@ -1,0 +1,339 @@
+//! File descriptor table, open file descriptions, and budgeted pipes.
+
+pub mod ops;
+pub mod pipe;
+
+use std::collections::BTreeMap;
+
+use wasmos_abi::Errno;
+use wasmos_abi::linux::{EPOLLRDHUP, EPOLLRDNORM, POLLERR, POLLHUP, POLLIN, POLLOUT};
+
+use crate::event::WaitQueue;
+use crate::state::{KernelState, WaitReason};
+use crate::tty::WinSize;
+use crate::vfs::{CharDevice, ProcEntrySnapshot, ProcView};
+
+pub use ops::{FdEntry, MAX_FD_TABLE_SIZE, OpenFileDesc, OpenFileKind, alloc_lowest_fd};
+pub use pipe::{PIPE_CAPACITY_BYTES, PipeChannel, PipeRingBuf};
+
+#[allow(unused_imports)]
+pub use ops::{FdOps, fstat_fd, fstat_ofd, poll_fd_revents, poll_ofd_events};
+
+impl KernelState {
+    pub fn alloc_ofd(&mut self, kind: OpenFileKind, status_flags: i32) -> u64 {
+        let wq = match &kind {
+            OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => self.tty_wq.clone(),
+            OpenFileKind::PipeRead(pid) => self
+                .pipes
+                .get(pid)
+                .map_or_else(WaitQueue::new, |p| p.read_wq.clone()),
+            OpenFileKind::PipeWrite(pid) => self
+                .pipes
+                .get(pid)
+                .map_or_else(WaitQueue::new, |p| p.write_wq.clone()),
+            OpenFileKind::Socket(sid) => self
+                .net
+                .sockets
+                .get(sid)
+                .map_or_else(WaitQueue::new, |s| s.wq.clone()),
+            OpenFileKind::EventFd(eid) => self
+                .net
+                .eventfds
+                .get(eid)
+                .map_or_else(WaitQueue::new, |e| e.wq.clone()),
+            _ => WaitQueue::new(),
+        };
+        let id = self.next_ofd_id;
+        self.next_ofd_id = self.next_ofd_id.saturating_add(1);
+        self.open_files.insert(
+            id,
+            OpenFileDesc {
+                kind,
+                status_flags,
+                ref_count: 1,
+                wq,
+            },
+        );
+        id
+    }
+
+    pub fn retain_ofd(&mut self, ofd_id: u64) {
+        if let Some(ofd) = self.open_files.get_mut(&ofd_id) {
+            ofd.ref_count = ofd.ref_count.saturating_add(1);
+        }
+    }
+
+    pub fn release_fd_table(&mut self, fds: BTreeMap<i32, FdEntry>) {
+        for entry in fds.into_values() {
+            self.release_ofd(entry.ofd_id);
+        }
+    }
+
+    pub fn release_ofd(&mut self, ofd_id: u64) {
+        let mut closed_kind = None;
+        if let Some(ofd) = self.open_files.get_mut(&ofd_id) {
+            ofd.ref_count = ofd.ref_count.saturating_sub(1);
+            if ofd.ref_count == 0 {
+                closed_kind = Some(ofd.kind.clone());
+                self.open_files.remove(&ofd_id);
+            }
+        }
+        for ep in self.net.epolls.values_mut() {
+            let keys: Vec<(i32, u64)> = ep
+                .regs
+                .keys()
+                .copied()
+                .filter(|&(_, reg_ofd)| reg_ofd == ofd_id)
+                .collect();
+            for k in keys {
+                if let Some(reg) = ep.regs.remove(&k) {
+                    reg.wait_queue.unsubscribe(ep.id, k);
+                }
+            }
+        }
+        let Some(kind) = closed_kind else {
+            return;
+        };
+        match kind {
+            OpenFileKind::Socket(sock_id) => {
+                for orphan in self.net.close_socket(sock_id) {
+                    self.release_ofd(orphan);
+                }
+                self.wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
+            }
+            OpenFileKind::Epoll(ep_id) => {
+                if let Some(ep) = self.net.epolls.remove(&ep_id) {
+                    for (&k, reg) in &ep.regs {
+                        reg.wait_queue.unsubscribe(ep_id, k);
+                    }
+                }
+            }
+            OpenFileKind::EventFd(efd_id) => {
+                self.net.eventfds.remove(&efd_id);
+            }
+            OpenFileKind::VfsFile { path, .. } if path.starts_with("/.unlinked/") => {
+                let still_open = self.open_files.values().any(|o| {
+                    o.ref_count > 0
+                        && matches!(&o.kind, OpenFileKind::VfsFile { path: p, .. } if p == &path)
+                });
+                if !still_open {
+                    self.vfs.purge_unlinked(&path);
+                }
+            }
+            OpenFileKind::PipeRead(pipe_id) => self.close_pipe_endpoint(pipe_id, true),
+            OpenFileKind::PipeWrite(pipe_id) => self.close_pipe_endpoint(pipe_id, false),
+            _ => {}
+        }
+    }
+
+    fn close_pipe_endpoint(&mut self, pipe_id: u32, is_reader: bool) {
+        let mut notify_wq = None;
+        let mut remove_pipe = false;
+        if let Some(pipe) = self.pipes.get_mut(&pipe_id) {
+            if is_reader {
+                pipe.readers = pipe.readers.saturating_sub(1);
+                if pipe.readers == 0 {
+                    notify_wq = Some((pipe.write_wq.clone(), POLLERR | POLLHUP | POLLOUT));
+                }
+            } else {
+                pipe.writers = pipe.writers.saturating_sub(1);
+                if pipe.writers == 0 {
+                    notify_wq = Some((pipe.read_wq.clone(), POLLIN | POLLHUP | EPOLLRDHUP));
+                }
+            }
+            remove_pipe = pipe.readers == 0 && pipe.writers == 0;
+        }
+        if remove_pipe {
+            self.pipes.remove(&pipe_id);
+        }
+        if let Some((wq, mask)) = notify_wq {
+            wq.notify(mask);
+        }
+        self.wake_matching(|r| match r {
+            WaitReason::PipeWrite(id) if is_reader && id == pipe_id => true,
+            WaitReason::PipeRead(id) if !is_reader && id == pipe_id => true,
+            WaitReason::Poll { .. } => true,
+            _ => false,
+        });
+    }
+
+    pub fn build_proc_view(&self) -> ProcView {
+        let mut procs = BTreeMap::new();
+        for (&pid, p) in &self.processes {
+            let any_running = p
+                .threads
+                .iter()
+                .any(|tid| self.threads.get(tid).is_some_and(|t| t.wait_reason.is_none()));
+            let state = if p.stopped {
+                'T'
+            } else if any_running {
+                'R'
+            } else {
+                'S'
+            };
+            let comm = p
+                .argv
+                .first()
+                .and_then(|s| s.rsplit('/').next())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("wasm")
+                .to_string();
+            procs.insert(
+                pid,
+                ProcEntrySnapshot {
+                    pid,
+                    ppid: p.ppid,
+                    pgid: p.pgid,
+                    sid: p.sid,
+                    state,
+                    comm,
+                    exe: p.exe_path.clone(),
+                    cwd: p.cwd.clone(),
+                    argv: p.argv.clone(),
+                    env: p.env.clone(),
+                    vm_size_bytes: p.brk_pos.max(65_536),
+                    num_threads: p.threads.len().max(1),
+                    fds: p.fds.keys().copied().collect(),
+                },
+            );
+        }
+        ProcView {
+            current_pid: self.current_pid,
+            mem_total_bytes: self.budget.limit(),
+            mem_used_bytes: self.budget.used(),
+            uptime_secs: self.clock.monotonic_elapsed().as_secs(),
+            procs,
+        }
+    }
+
+    pub fn emit_live_output(
+        &mut self,
+        bytes: &[u8],
+        is_stderr: bool,
+        through_tty: bool,
+    ) -> Result<(), Errno> {
+        let formatted = if through_tty {
+            self.tty.format_output(bytes)
+        } else {
+            bytes.to_vec()
+        };
+        if let Some(tx) = &self.live_out_tx {
+            let _ = tx.send(formatted);
+        } else if is_stderr {
+            self.stderr_buf
+                .try_extend_from_slice(&formatted)
+                .map_err(|_| Errno::Enospc)?;
+        } else {
+            self.stdout_buf
+                .try_extend_from_slice(&formatted)
+                .map_err(|_| Errno::Enospc)?;
+        }
+        Ok(())
+    }
+
+    pub fn apply_tty_input(&mut self, bytes: &[u8]) {
+        let feed = self.tty.feed_input(bytes);
+        if !feed.echo_bytes.is_empty() {
+            if let Some(tx) = &self.live_out_tx {
+                let _ = tx.send(feed.echo_bytes);
+            } else {
+                let _ = self.stdout_buf.try_extend_from_slice(&feed.echo_bytes);
+            }
+        }
+        for (pgid, sig) in feed.pgid_signals {
+            self.send_signal_to_pgid(pgid, sig);
+        }
+        if self.tty.can_read_immediately() {
+            self.tty_wq.notify(POLLIN | EPOLLRDNORM);
+            self.wake_matching(|r| matches!(r, WaitReason::TtyRead | WaitReason::Poll { .. }));
+        }
+    }
+
+    pub fn apply_tty_resize(&mut self, ws: WinSize) {
+        if let Some((pgid, sig)) = self.tty.set_winsize(ws) {
+            self.send_signal_to_pgid(pgid, sig);
+        }
+    }
+
+    pub fn apply_tty_eof(&mut self) {
+        self.tty.host_eof = true;
+        self.tty_wq.notify(POLLIN | POLLHUP | EPOLLRDHUP);
+        self.wake_matching(|r| matches!(r, WaitReason::TtyRead | WaitReason::Poll { .. }));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use wasmos_abi::Errno;
+    use wasmos_abi::linux::{
+        EPOLLRDHUP, EPOLLWRNORM, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, S_IFCHR, S_IFIFO,
+        S_IFMT, S_IFSOCK,
+    };
+
+    use super::*;
+    use crate::state::tests::{insert_test_proc_and_thread, test_kernel_state};
+
+    #[test]
+    fn alloc_lowest_fd_picks_first_gap_and_enforces_table_limit() {
+        let fds = BTreeMap::from([
+            (0, FdEntry { ofd_id: 1, cloexec: false }),
+            (1, FdEntry { ofd_id: 1, cloexec: false }),
+            (2, FdEntry { ofd_id: 1, cloexec: false }),
+            (4, FdEntry { ofd_id: 1, cloexec: false }),
+        ]);
+        assert_eq!(alloc_lowest_fd(&fds, 0), Ok(3));
+        assert_eq!(alloc_lowest_fd(&fds, 4), Ok(5));
+        assert_eq!(alloc_lowest_fd(&fds, -5), Ok(3));
+        assert_eq!(alloc_lowest_fd(&fds, MAX_FD_TABLE_SIZE), Err(Errno::Emfile));
+    }
+
+    #[test]
+    fn fd_ops_poll_and_fstat_dispatch_across_descriptor_kinds() {
+        let mut k = test_kernel_state();
+        insert_test_proc_and_thread(&mut k, 1, 1, 0x1_0000);
+        assert_eq!(poll_ofd_events(&k, 999), POLLNVAL);
+
+        let tty_ofd = k.alloc_ofd(OpenFileKind::Tty, 0);
+        assert_eq!(poll_ofd_events(&k, tty_ofd), POLLOUT | EPOLLWRNORM);
+        assert_eq!(fstat_ofd(&k, tty_ofd).map(|s| s.mode & S_IFMT), Ok(S_IFCHR));
+
+        if let Ok((sock_id, _, _)) = k.net.create_socket(1, 1, 0) {
+            let sock_ofd = k.alloc_ofd(OpenFileKind::Socket(sock_id), 0);
+            assert_eq!(fstat_ofd(&k, sock_ofd).map(|s| s.mode & S_IFMT), Ok(S_IFSOCK));
+        }
+
+        if let Ok(chan) = PipeChannel::new(&k.budget, 16) {
+            k.pipes.insert(7, chan);
+            let r_ofd = k.alloc_ofd(OpenFileKind::PipeRead(7), 0);
+            let w_ofd = k.alloc_ofd(OpenFileKind::PipeWrite(7), 1);
+            if let Some(p) = k.processes.get_mut(&1) {
+                p.fds.insert(3, FdEntry { ofd_id: r_ofd, cloexec: false });
+            }
+            assert_eq!(fstat_fd(&k, 3).map(|s| s.mode & S_IFMT), Ok(S_IFIFO));
+            assert_eq!(poll_ofd_events(&k, r_ofd), 0);
+            assert_eq!(poll_ofd_events(&k, w_ofd), POLLOUT | EPOLLWRNORM);
+
+            k.release_ofd(w_ofd);
+            assert_eq!(poll_ofd_events(&k, r_ofd), POLLIN | POLLHUP | EPOLLRDHUP);
+            assert_eq!(
+                poll_fd_revents(&k, 3, i16::try_from(POLLIN).unwrap_or(0)),
+                i16::try_from(POLLIN | POLLHUP).unwrap_or(0)
+            );
+
+            let w2 = k.alloc_ofd(OpenFileKind::PipeWrite(7), 1);
+            if let Some(pipe) = k.pipes.get_mut(&7) {
+                pipe.writers = 1;
+            }
+            if let Some(p) = k.processes.get_mut(&1) {
+                p.fds.remove(&3);
+            }
+            k.release_ofd(r_ofd);
+            assert_eq!(poll_ofd_events(&k, w2), POLLERR);
+            k.release_ofd(w2);
+            assert!(k.pipes.is_empty());
+        }
+    }
+}

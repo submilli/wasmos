@@ -1,0 +1,297 @@
+//! Engine-free ABI v2 signal frame delivery, `sigaltstack`, and `rt_sigreturn`
+//! (`docs/abi.md` §10), parameterized over [`GuestMemory`].
+
+use wasmos_abi::kernel_block;
+use wasmos_abi::signal::{
+    MContext, MINSIGSTKSZ, SA_ONSTACK, SI_USER, SS_DISABLE, SS_ONSTACK, SigFrame, SigInfo, StackT,
+    UContext,
+};
+use wasmos_abi::{Errno, PAGE_SIZE, RESTART_SYSCALL};
+
+use super::{
+    KSigAction, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIG_IGN, SIGKILL, SIGSEGV, SIGSTOP,
+    SignalTarget, dequeue_unmasked, disabled_alt_stack, sig_bit,
+};
+use crate::mem::GuestMemory;
+use crate::state::KernelState;
+
+const UNBLOCKABLE: u64 = sig_bit(SIGKILL) | sig_bit(SIGSTOP);
+
+/// Fatal signal-frame fault killing the active process with `SIGSEGV`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct SignalFault;
+
+fn kill_with_sigsegv_mem(kernel: &mut KernelState) -> SignalFault {
+    if let Ok(p) = kernel.active_proc_mut() {
+        p.group_exit_status = Some(i32::from(SIGSEGV));
+    }
+    SignalFault
+}
+
+fn on_alt_stack(alt: &StackT, sp: u64) -> bool {
+    (alt.ss_flags & SS_DISABLE) == 0
+        && sp > alt.ss_sp
+        && sp <= alt.ss_sp.saturating_add(alt.ss_size)
+}
+
+fn report_alt_stack(alt: StackT, on_stack: bool) -> StackT {
+    let ss_flags = if (alt.ss_flags & SS_DISABLE) != 0 {
+        SS_DISABLE
+    } else if on_stack {
+        SS_ONSTACK
+    } else {
+        0
+    };
+    StackT { ss_sp: alt.ss_sp, ss_flags, ss_size: alt.ss_size }
+}
+
+/// Publishes `signal_pending` in `tid`'s kernel block (`docs/abi.md` §10.2).
+#[allow(dead_code)]
+pub fn publish_pending_mem(
+    kernel: &KernelState,
+    mem: &mut dyn GuestMemory,
+    tid: i32,
+) -> bool {
+    let Some((pid, kb, fork_pending)) = kernel
+        .threads
+        .get(&tid)
+        .map(|t| (t.pid, t.kb_addr, t.fork_requested.is_some()))
+    else {
+        return false;
+    };
+    if kb == 0 {
+        return false;
+    }
+    let pending = kernel.deliverable_signals(pid, tid) != 0;
+    let (Some(state_at), Some(flag_at)) = (
+        kb.checked_add(kernel_block::STATE_OFFSET),
+        kb.checked_add(kernel_block::SIGNAL_PENDING_OFFSET),
+    ) else {
+        return false;
+    };
+    let Ok(state) = mem.read_u32(state_at) else {
+        return false;
+    };
+    let want_poll = pending && !fork_pending && state == kernel_block::STATE_RUNNING;
+    let _ = mem.write_u32(flag_at, u32::from(want_poll));
+    want_poll
+}
+
+/// Syscall epilogue: converts an interrupted `SA_RESTART` wait into `RESTART_SYSCALL`
+/// and refreshes `signal_pending` in the active thread's kernel block.
+#[allow(dead_code)]
+pub fn syscall_exit_mem(
+    kernel: &mut KernelState,
+    mem: &mut dyn GuestMemory,
+    ret: i64,
+) -> i64 {
+    let tid = kernel.current_tid;
+    let restart = kernel.sig2.restart.remove(&tid);
+    publish_pending_mem(kernel, mem, tid);
+    if restart && ret == Errno::Eintr.to_syscall_ret() { RESTART_SYSCALL } else { ret }
+}
+
+/// Returns `true` when `fork` must fail with `ENOSYS` because `sig_depth != 0` (`docs/abi.md` §8.3).
+#[allow(dead_code)]
+pub fn fork_refused_in_handler_mem(kernel: &KernelState, mem: &dyn GuestMemory) -> bool {
+    let Some(kb) = kernel
+        .threads
+        .get(&kernel.current_tid)
+        .map(|t| t.kb_addr)
+        .filter(|&kb| kb != 0)
+    else {
+        return false;
+    };
+    mem.read_u32(kb.saturating_add(kernel_block::SIG_DEPTH_OFFSET))
+        .is_ok_and(|depth| depth != 0)
+}
+
+/// `SYS_sigdeliver(sp)`: dequeues the lowest deliverable caught signal and writes its [`SigFrame`].
+#[allow(dead_code)]
+pub fn sys_sigdeliver_mem(
+    kernel: &mut KernelState,
+    mem: &mut dyn GuestMemory,
+    sp: u64,
+) -> Result<i64, SignalFault> {
+    let (pid, tid) = (kernel.current_pid, kernel.current_tid);
+    let caught = kernel.caught_mask(pid);
+    let blocked = kernel.threads.get(&tid).map_or(0, |t| t.sig_blocked);
+    let not_ours = blocked | !caught;
+    let found = kernel
+        .threads
+        .get_mut(&tid)
+        .and_then(|t| dequeue_unmasked(&mut t.sig_pending, not_ours))
+        .map(|sig| (sig, SignalTarget::Thread(tid)))
+        .or_else(|| {
+            kernel
+                .processes
+                .get_mut(&pid)
+                .and_then(|p| dequeue_unmasked(&mut p.sig_pending, not_ours))
+                .map(|sig| (sig, SignalTarget::Process(pid)))
+        });
+    let Some((sig, target)) = found else {
+        publish_pending_mem(kernel, mem, tid);
+        return Ok(0);
+    };
+    let origin = kernel.sig2.origins.remove(&(target, sig));
+    let saved_mask = kernel.sig2.suspend_saved.remove(&tid).unwrap_or(blocked);
+    let alt = kernel.sig2.alt_stacks.get(&tid).copied().unwrap_or_else(disabled_alt_stack);
+    let act = kernel.signal_action(pid, sig);
+
+    let was_on_alt = on_alt_stack(&alt, sp);
+    let use_alt = (act.flags & SA_ONSTACK) != 0 && (alt.ss_flags & SS_DISABLE) == 0 && !was_on_alt;
+    let top = if use_alt { alt.ss_sp.saturating_add(alt.ss_size) } else { sp };
+    let frame_bytes = u64::try_from(SigFrame::BYTES).unwrap_or(u64::MAX);
+    let Some(frame_addr) = top
+        .checked_sub(frame_bytes)
+        .map(|a| a & !(SigFrame::ALIGN.saturating_sub(1)))
+    else {
+        return Err(kill_with_sigsegv_mem(kernel));
+    };
+
+    let frame = SigFrame {
+        handler: act.handler,
+        flags: u32::try_from(act.flags & 0xffff_ffff).unwrap_or(0),
+        signo: i32::from(sig),
+        info: SigInfo {
+            si_signo: i32::from(sig),
+            si_errno: 0,
+            si_code: origin.map_or(SI_USER, |o| o.code),
+            si_pid: origin.map_or(0, |o| o.sender_pid),
+            si_uid: 0, si_status: 0, si_value: 0, si_addr: 0,
+        },
+        uc: UContext {
+            uc_flags: 0, uc_link: 0,
+            uc_stack: report_alt_stack(alt, was_on_alt),
+            uc_sigmask: saved_mask,
+            uc_mcontext: MContext { sp, pc: 0, fault_address: 0 },
+        },
+    };
+    if mem.write_bytes(frame_addr, &frame.encode()).is_err() {
+        return Err(kill_with_sigsegv_mem(kernel));
+    }
+
+    if let Some(t) = kernel.threads.get_mut(&tid) {
+        t.sig_blocked |= act.mask;
+        if (act.flags & SA_NODEFER) == 0 {
+            t.sig_blocked |= sig_bit(sig);
+        }
+        t.sig_blocked &= !UNBLOCKABLE;
+    }
+    if (act.flags & SA_RESETHAND) != 0 {
+        if let Some(p) = kernel.processes.get_mut(&pid) {
+            let _ = p.sig_actions.set(sig, KSigAction::default());
+        }
+    }
+    Ok(i64::from_ne_bytes(frame_addr.to_ne_bytes()))
+}
+
+/// `SYS_rt_sigreturn(frame)`: restores `uc_sigmask` from `frame`.
+#[allow(dead_code)]
+pub fn sys_rt_sigreturn_mem(
+    kernel: &mut KernelState,
+    mem: &mut dyn GuestMemory,
+    frame: u64,
+) -> Result<i64, SignalFault> {
+    if frame < PAGE_SIZE {
+        return Err(kill_with_sigsegv_mem(kernel));
+    }
+    let mask_at = frame.saturating_add(u64::try_from(SigFrame::UC_SIGMASK_OFFSET).unwrap_or(0));
+    let Ok(mask) = mem.read_u64(mask_at) else {
+        return Err(kill_with_sigsegv_mem(kernel));
+    };
+    if let Ok(t) = kernel.active_thread_mut() {
+        t.sig_blocked = mask & !UNBLOCKABLE;
+    }
+    Ok(0)
+}
+
+/// `SYS_sigaltstack(ss, old_ss)` given the thread's current `sp`.
+#[allow(dead_code)]
+pub fn sys_sigaltstack_mem(
+    kernel: &mut KernelState,
+    mem: &mut dyn GuestMemory,
+    sp: u64,
+    new_ptr: u64,
+    old_ptr: u64,
+) -> Result<i64, Errno> {
+    let tid = kernel.current_tid;
+    let current = kernel.sig2.alt_stacks.get(&tid).copied().unwrap_or_else(disabled_alt_stack);
+    let on_stack = on_alt_stack(&current, sp);
+
+    if old_ptr != 0 {
+        mem.write_bytes(old_ptr, &report_alt_stack(current, on_stack).encode())?;
+    }
+    if new_ptr != 0 {
+        if on_stack {
+            return Err(Errno::Eperm);
+        }
+        let mut raw = [0_u8; StackT::BYTES];
+        mem.read_into(new_ptr, &mut raw)?;
+        let new = StackT::decode(&raw)?;
+        if (new.ss_flags & !(SS_DISABLE | SS_ONSTACK)) != 0 {
+            return Err(Errno::Einval);
+        }
+        if (new.ss_flags & SS_DISABLE) != 0 {
+            kernel.sig2.alt_stacks.remove(&tid);
+        } else {
+            if new.ss_size < MINSIGSTKSZ {
+                return Err(Errno::Enomem);
+            }
+            kernel.sig2.alt_stacks.insert(
+                tid,
+                StackT { ss_sp: new.ss_sp, ss_flags: 0, ss_size: new.ss_size },
+            );
+        }
+    }
+    Ok(0)
+}
+
+impl KernelState {
+    pub fn caught_mask(&self, pid: i32) -> u64 {
+        let Some(p) = self.processes.get(&pid) else {
+            return 0;
+        };
+        (1..=64_u8).fold(0_u64, |acc, sig| {
+            if p.sig_actions.get(sig).is_some_and(|act| act.handler > SIG_IGN) {
+                acc | sig_bit(sig)
+            } else {
+                acc
+            }
+        })
+    }
+
+    pub fn deliverable_signals(&self, pid: i32, tid: i32) -> u64 {
+        let caught = self.caught_mask(pid);
+        if caught == 0 {
+            return 0;
+        }
+        let (tp, blk) = self.threads.get(&tid).map_or((0, 0), |t| (t.sig_pending, t.sig_blocked));
+        let pp = self.processes.get(&pid).map_or(0, |p| p.sig_pending);
+        (tp | pp) & !blk & caught
+    }
+
+    pub fn signal_action(&self, pid: i32, sig: u8) -> KSigAction {
+        self.processes.get(&pid).and_then(|p| p.sig_actions.get(sig)).unwrap_or_default()
+    }
+
+    pub fn interrupts_wait(&mut self, in_blocking_wait: bool, always_interrupt: bool) -> bool {
+        let (pid, tid) = (self.current_pid, self.current_tid);
+        let set = self.deliverable_signals(pid, tid);
+        if set == 0 || !in_blocking_wait {
+            return false;
+        }
+        let first = u8::try_from(set.trailing_zeros().saturating_add(1)).unwrap_or(0);
+        if !always_interrupt && (self.signal_action(pid, first).flags & SA_RESTART) != 0 {
+            self.sig2.restart.insert(tid);
+        } else {
+            self.sig2.restart.remove(&tid);
+        }
+        true
+    }
+
+    pub fn stash_suspend_mask(&mut self, original: u64) {
+        self.sig2.suspend_saved.insert(self.current_tid, original);
+    }
+}
