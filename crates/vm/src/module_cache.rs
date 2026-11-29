@@ -16,8 +16,11 @@ use wasmtime::{Engine, Module};
 use crate::fault::{VmResult, classify_compile_error};
 use crate::loader::{extract_target_header, validate_v2_module};
 
-/// Default in-memory compiled-module cache budget per [`crate::Host`] (256 MiB).
-pub const DEFAULT_MODULE_CACHE_BYTES: usize = 256 << 20;
+/// Default in-memory compiled-module cache budget per [`crate::Host`] (1 GiB).
+///
+/// Sized so self-hosted build toolchains (`clang-21` ~160 MiB + `lld` ~86 MiB +
+/// `cmake` ~42 MiB + `rustc`) stay resident without thrashing on every spawn.
+pub const DEFAULT_MODULE_CACHE_BYTES: usize = 1 << 30;
 
 /// Snapshot of in-memory [`ModuleCache`] occupancy and hit/miss/eviction counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
