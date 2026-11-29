@@ -1,9 +1,11 @@
-//! 1-vCPU cooperative & 2ms-epoch-preemptive `wasmtime::Store` task-fiber scheduler.
+//! 1-vCPU cooperative & 2ms-epoch-preemptive scheduler iterating over per-process [`ProcessVm`]s
+//! (`docs/arch.md` §3.3, §3.5, §4.2, §4.4, §4.7; `docs/arch-plan.md` M1-08).
 //!
 //! Upholds `docs/arch.md` §3.5 & §4.4:
 //! - Every scheduler and lifecycle function inside the run loop returns
-//!   `Result<StepControl, KernelBug>` — guest traps, uncaught exceptions, bad `execve`s, and budget
-//!   refusals are resolved to signals or errnos per process and can never escape the scheduler.
+//!   `Result<StepControl, KernelBug>` (via [`PostStep`]) — guest traps, uncaught exceptions, bad
+//!   `execve`s, and budget refusals are resolved per process and can never escape the scheduler.
+//! - Each live process executes inside its own `wasmtime::Store<StoreData>` owned by [`ProcessVm`].
 //! - [`Os::lock_kernel`] is acquired only in bounded synchronous blocks and never held while guest
 //!   Wasm runs or across any `.await` point (Invariant I5).
 
@@ -16,14 +18,14 @@ use wasmos_kernel::signal::{
 };
 use wasmos_kernel::state::KernelState;
 use wasmos_kernel::vfs::normalize_lexical;
-use wasmtime::{FiberStep, Store};
+use wasmtime::FiberStep;
 
 use crate::dylink::dlfcn::{handle_dlfcn_request, handle_dlopen_request};
 use crate::dylink::{activate_thread_before_step, save_thread_after_step};
-use crate::error::{GuestFault, KernelBug, KernelError, RunOutput};
+use crate::error::{KernelBug, KernelError, RunOutput};
 use crate::fault::{
-    StepControl, VmError, classify_resource_error, classify_wasm_exec_error,
-    clear_pending_wasm_exception, take_if_kernel_bug,
+    StepControl, VmError, classify_wasm_exec_error, clear_pending_wasm_exception,
+    take_if_kernel_bug,
 };
 use crate::lifecycle::fork::clone_forked_process;
 use crate::lifecycle::threads::spawn_cloned_thread;
@@ -31,14 +33,14 @@ use crate::lifecycle::{
     exec_replace_process, finish_process, finish_single_thread, spawn_new_process,
 };
 use crate::linker::prepare_step;
-use crate::loader::spawn_fresh_image;
-use crate::memory::recycle_memory_slot;
+use crate::loader::spawn_image_into_new_store;
 use crate::os::{Os, WasmOs};
+use crate::process_vm::{PostStep, ProcessVm, VmState};
 use crate::session::{
-    SessionBootstrap, SessionInit, build_os_and_store, collect_run_output,
-    drain_nonblocking_events, register_pid1, wait_for_wakeup,
+    SessionBootstrap, SessionInit, build_os, collect_run_output, drain_nonblocking_events,
+    register_pid1, wait_for_wakeup,
 };
-use crate::state::{EpochRunGuard, StoreData, VmState};
+use crate::state::EpochRunGuard;
 
 fn check_preemptive_signal(
     k: &mut KernelState,
@@ -96,68 +98,122 @@ fn check_preemptive_signal(
     chosen
 }
 
-async fn step_runnable_thread(
+/// Selects the next queued [`ProcessVm`] and its next runnable `tid` in round-robin order
+/// (`docs/arch.md` §4.2, §4.7; `docs/arch-plan.md` M1-08).
+fn next_runnable_process_vm(
     os: &Os,
     vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    tid: i32,
-) -> Result<StepControl, KernelBug> {
-    let pre_step = {
-        let mut k = os.lock_kernel()?;
-        let Some((pid, sig_blocked)) = k.threads.get(&tid).map(|t| (t.pid, t.sig_blocked)) else {
-            return Ok(StepControl::Continue);
-        };
-        if !k.processes.get(&pid).is_some_and(|p| !p.stopped) {
-            return Ok(StepControl::Continue);
+) -> Result<Option<(Box<ProcessVm>, i32)>, KernelBug> {
+    let mut k = os.lock_kernel()?;
+    vm.sync_from_kernel(&mut k);
+    while let Some(pid) = vm.pop_next_pid() {
+        let is_running_proc = k.processes.get(&pid).is_some_and(|p| !p.stopped);
+        if !is_running_proc {
+            if let Some(pvm) = vm.get_proc_mut(pid) {
+                pvm.clear_runnable_threads();
+            }
+            continue;
         }
-        let sig_choice = check_preemptive_signal(&mut k, pid, tid, sig_blocked);
-        (pid, sig_choice)
-    };
-    let (pid, sig_choice) = pre_step;
-    if let Some((sig, is_fatal)) = sig_choice {
-        if is_fatal {
-            finish_process(os, vm, store, pid, i32::from(sig)).await?;
-            if pid == 1 {
-                return Ok(StepControl::ExitPid1);
+        let picked = vm.get_proc_mut(pid).and_then(|pvm| {
+            while let Some(tid) = pvm.pick_thread() {
+                let runnable = k
+                    .threads
+                    .get(&tid)
+                    .is_some_and(|t| t.pid == pid && t.wait_reason.is_none());
+                if runnable {
+                    return Some(tid);
+                }
+            }
+            None
+        });
+        if let Some(tid) = picked {
+            if let Some(proc_vm) = vm.checkout_process(pid) {
+                return Ok(Some((proc_vm, tid)));
             }
         }
-        return Ok(StepControl::Continue);
+    }
+    Ok(None)
+}
+
+async fn step_process_vm(
+    os: &Arc<Os>,
+    vm: &mut VmState,
+    proc_vm: Box<ProcessVm>,
+    tid: i32,
+) -> Result<StepControl, KernelBug> {
+    match run_process_vm_step(os, vm, proc_vm, tid).await? {
+        PostStep::Keep(proc_vm) => {
+            vm.checkin_process(proc_vm);
+            Ok(StepControl::Continue)
+        }
+        PostStep::ProcessExited { pid1_exited } => Ok(if pid1_exited {
+            StepControl::ExitPid1
+        } else {
+            StepControl::Continue
+        }),
+    }
+}
+
+async fn run_process_vm_step(
+    os: &Arc<Os>,
+    vm: &mut VmState,
+    mut proc_vm: Box<ProcessVm>,
+    tid: i32,
+) -> Result<PostStep, KernelBug> {
+    let pid = proc_vm.pid;
+    let sig_choice = {
+        let mut k = os.lock_kernel()?;
+        let Some(sig_blocked) = k
+            .threads
+            .get(&tid)
+            .filter(|t| t.pid == pid)
+            .map(|t| t.sig_blocked)
+        else {
+            return Ok(PostStep::Keep(proc_vm));
+        };
+        if !k.processes.get(&pid).is_some_and(|p| !p.stopped) {
+            proc_vm.clear_runnable_threads();
+            return Ok(PostStep::Keep(proc_vm));
+        }
+        check_preemptive_signal(&mut k, pid, tid, sig_blocked)
+    };
+    if let Some((sig, is_fatal)) = sig_choice {
+        if is_fatal {
+            return finish_process(os, proc_vm, i32::from(sig));
+        }
+        proc_vm.clear_runnable_threads();
+        return Ok(PostStep::Keep(proc_vm));
     }
 
-    let Some(fiber_id) = vm.get_thread(tid).and_then(|tv| tv.fiber_id) else {
-        return Ok(StepControl::Continue);
+    let Some(fiber_id) = proc_vm.get_thread(tid).and_then(|tv| tv.fiber_id) else {
+        return Ok(PostStep::Keep(proc_vm));
     };
-    match activate_thread_before_step(os, vm, store, pid, tid).await {
+    match activate_thread_before_step(os, &mut proc_vm, tid).await {
         Ok(()) => {}
         Err(VmError::Bug(bug)) => return Err(bug),
         Err(VmError::Guest(fault)) => {
-            finish_process(os, vm, store, pid, i32::from(fault.termination_signal())).await?;
-            return Ok(if pid == 1 {
-                StepControl::ExitPid1
-            } else {
-                StepControl::Continue
-            });
+            return finish_process(os, proc_vm, i32::from(fault.termination_signal()));
         }
     }
-    store.data_mut().set_active_task(pid, tid);
-    prepare_step(os, vm, store, pid, tid)?;
-    let step_res = store.step_task_fiber(fiber_id).await;
-    store.clear_signal_poll();
-    store.set_epoch_deadline(1_000_000);
-    save_thread_after_step(vm, store, pid, tid);
-    handle_post_step(os, vm, store, pid, tid, step_res).await
+    proc_vm.store.data_mut().set_active_task(pid, tid);
+    prepare_step(os, &mut proc_vm, tid)?;
+    let step_res = proc_vm.store.step_task_fiber(fiber_id).await;
+    proc_vm.store.clear_signal_poll();
+    proc_vm.store.set_epoch_deadline(1_000_000);
+    save_thread_after_step(&mut proc_vm, tid);
+    handle_post_step(os, vm, proc_vm, tid, step_res).await
 }
 
 async fn handle_post_step(
-    os: &Os,
+    os: &Arc<Os>,
     vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
+    mut proc_vm: Box<ProcessVm>,
     tid: i32,
     step_res: wasmtime::Result<FiberStep>,
-) -> Result<StepControl, KernelBug> {
+) -> Result<PostStep, KernelBug> {
+    let pid = proc_vm.pid;
     if step_res.is_err() {
-        clear_pending_wasm_exception(store);
+        clear_pending_wasm_exception(&mut proc_vm.store);
     }
     let step_res = match step_res {
         Ok(step) => Ok(step),
@@ -165,7 +221,7 @@ async fn handle_post_step(
     };
 
     if matches!(step_res, Ok(FiberStep::Completed) | Err(_)) {
-        if let Some(tv) = vm.get_thread_mut(tid) {
+        if let Some(tv) = proc_vm.get_thread_mut(tid) {
             tv.fiber_id = None;
         }
     }
@@ -201,39 +257,38 @@ async fn handle_post_step(
 
     if let Some(req) = spawn_req {
         if step_res.is_ok() && group_exit.is_none() && thread_exit.is_none() && exec_req.is_none() {
-            spawn_new_process(os, vm, store, pid, tid, req).await?;
-            return Ok(StepControl::Continue);
+            spawn_new_process(os, vm, pid, tid, req).await?;
+            return Ok(PostStep::Keep(proc_vm));
         }
         os.lock_kernel()?.release_fd_table(req.fds);
     }
     if let Some(wstatus) = group_exit {
-        finish_process(os, vm, store, pid, wstatus).await?;
-        return Ok(if pid == 1 { StepControl::ExitPid1 } else { StepControl::Continue });
+        return finish_process(os, proc_vm, wstatus);
     }
     if let Some(code) = thread_exit {
-        let exited = finish_single_thread(os, vm, store, tid, code).await?;
-        return Ok(if exited && pid == 1 { StepControl::ExitPid1 } else { StepControl::Continue });
+        return finish_single_thread(os, proc_vm, tid, code);
     }
     if let Some(req) = exec_req {
-        return exec_replace_process(os, vm, store, pid, req).await;
+        return exec_replace_process(os, proc_vm, req).await;
     }
     if let Some(dl_req) = dlopen_req {
         if step_res.is_ok() {
-            return handle_dlopen_request(os, vm, store, pid, tid, dl_req).await;
+            return handle_dlopen_request(os, proc_vm, tid, dl_req).await;
         }
     }
     if let Some(df_req) = dlfcn_req {
         if step_res.is_ok() {
-            return handle_dlfcn_request(os, vm, store, pid, tid, df_req).await;
+            handle_dlfcn_request(os, &mut proc_vm, tid, df_req).await?;
+            return Ok(PostStep::Keep(proc_vm));
         }
     }
     if let Some(c_req) = clone_req {
         if step_res.is_ok() {
-            return spawn_cloned_thread(os, vm, store, pid, tid, c_req).await;
+            return spawn_cloned_thread(os, proc_vm, tid, c_req).await;
         }
     }
     if let Some(f_req) = fork_req {
-        return clone_forked_process(os, vm, store, pid, tid, f_req).await;
+        return clone_forked_process(os, vm, proc_vm, tid, f_req).await;
     }
 
     match step_res {
@@ -245,16 +300,12 @@ async fn handle_post_step(
             if ok {
                 k.enqueue_runnable(tid);
             }
-            Ok(StepControl::Continue)
+            Ok(PostStep::Keep(proc_vm))
         }
-        Ok(FiberStep::Completed) => {
-            let exited = finish_single_thread(os, vm, store, tid, 0).await?;
-            Ok(if exited && pid == 1 { StepControl::ExitPid1 } else { StepControl::Continue })
-        }
+        Ok(FiberStep::Completed) => finish_single_thread(os, proc_vm, tid, 0),
         Err(err) => {
-            let sig = classify_wasm_exec_error(store, err)?;
-            finish_process(os, vm, store, pid, i32::from(sig)).await?;
-            Ok(if pid == 1 { StepControl::ExitPid1 } else { StepControl::Continue })
+            let sig = classify_wasm_exec_error(&mut proc_vm.store, err)?;
+            finish_process(os, proc_vm, i32::from(sig))
         }
     }
 }
@@ -270,18 +321,15 @@ impl WasmOs {
         let SessionBootstrap {
             os,
             mut vm,
-            mut store,
             mut net_wake_rx,
             root_fds,
-        } = build_os_and_store(self, &mut init, input_rx.is_some());
+        } = build_os(self, &mut init, input_rx.is_some());
         let (norm_exe, norm_cwd) = (
             normalize_lexical(init.exe_path),
             normalize_lexical(init.workdir),
         );
-        let spawned = spawn_fresh_image(
+        let prepared_pid1 = spawn_image_into_new_store(
             &os,
-            &mut vm,
-            &mut store,
             1,
             &norm_exe,
             &norm_cwd,
@@ -291,44 +339,26 @@ impl WasmOs {
             init.env,
         )
         .await?;
-        let start_fn = match spawned.instance.get_typed_func::<(), ()>(&mut store, "_start") {
-            Ok(f) => f,
-            Err(_) => {
-                recycle_memory_slot(&mut vm, &mut store, spawned.memory).await?;
-                return Err(GuestFault::missing_export("_start").into());
-            }
-        };
-        let root_fiber = match store.spawn_task_fiber(start_fn, ()) {
-            Ok(fid) => fid,
-            Err(e) => {
-                recycle_memory_slot(&mut vm, &mut store, spawned.memory).await?;
-                return Err(classify_resource_error(e).into());
-            }
-        };
-        register_pid1(&os, &mut vm, &init, root_fds, spawned, root_fiber)?;
+        register_pid1(&os, &mut vm, &init, root_fds, prepared_pid1)?;
 
         loop {
             drain_nonblocking_events(&os, &mut input_rx, &mut net_wake_rx)?;
-            let next_tid = {
-                let mut k = os.lock_kernel()?;
-                if k.processes.is_empty() {
-                    break;
-                }
-                k.run_queue.pop_front()
-            };
-            if let Some(tid) = next_tid {
+            if let Some((proc_vm, tid)) = next_runnable_process_vm(&os, &mut vm)? {
                 if matches!(
-                    step_runnable_thread(&os, &mut vm, &mut store, tid).await?,
+                    step_process_vm(&os, &mut vm, proc_vm, tid).await?,
                     StepControl::ExitPid1
                 ) {
                     break;
                 }
                 continue;
             }
+            if os.lock_kernel()?.processes.is_empty() {
+                break;
+            }
             if !wait_for_wakeup(&os, &mut input_rx, &mut net_wake_rx).await? {
                 break;
             }
         }
-        Ok(collect_run_output(&os, &mut vm, &mut store)?)
+        Ok(collect_run_output(&os, &mut vm)?)
     }
 }

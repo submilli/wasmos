@@ -22,9 +22,11 @@ pub(crate) mod memory;
 pub mod module_cache;
 pub mod os;
 pub(crate) mod os_instance;
+pub(crate) mod process_vm;
 pub(crate) mod scheduler;
 pub(crate) mod session;
 pub(crate) mod state;
+pub(crate) mod validate;
 
 pub use error::{GuestFault, KernelBug, KernelError, RunOutput, VmInputEvent, VmRunConfig};
 pub use fault::trap_to_signal;

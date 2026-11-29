@@ -167,6 +167,7 @@ impl WasmProg {
     ) -> u32 {
         let def_offset = u32::try_from(self.extra_funcs.len().saturating_add(1)).unwrap_or(1);
         self.extra_funcs.push(HelperFunc {
+            export_name: None,
             params: params.to_vec(),
             results: results.to_vec(),
             locals: locals.to_vec(),
@@ -175,6 +176,25 @@ impl WasmProg {
         if put_in_table {
             self.table_funcs.push(def_offset);
         }
+        def_offset
+    }
+
+    pub fn add_exported_func(
+        &mut self,
+        export_name: &'static str,
+        params: &[u8],
+        results: &[u8],
+        locals: &[(u32, u8)],
+        body: Vec<u8>,
+    ) -> u32 {
+        let def_offset = u32::try_from(self.extra_funcs.len().saturating_add(1)).unwrap_or(1);
+        self.extra_funcs.push(HelperFunc {
+            export_name: Some(export_name),
+            params: params.to_vec(),
+            results: results.to_vec(),
+            locals: locals.to_vec(),
+            body,
+        });
         def_offset
     }
 

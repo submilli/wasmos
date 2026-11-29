@@ -1,4 +1,4 @@
-//! `fork()` cloning of a `DynamicProcessVm` across a fresh `Memory` and `Table`.
+//! `fork()` cloning of a `DynamicProcessVm` from `parent_vm.store` into a fresh `child_store`.
 
 #![forbid(unsafe_code)]
 
@@ -22,7 +22,8 @@ use crate::fault::{
     VmError, VmResult, classify_instantiation_error, classify_resource_error,
 };
 use crate::loader::{dyncall_stub, is_dyncall_import};
-use crate::state::{DynamicProcessVm, LoadedDso, StoreData, VmState};
+use crate::process_vm::ProcessVm;
+use crate::state::{DynamicProcessVm, LoadedDso, StoreData};
 
 struct DsoCloneSpec {
     handle: u64,
@@ -52,8 +53,8 @@ struct ParentDynSnapshot {
     exe_dir: String,
     dladdr_strings: BTreeMap<String, u64>,
     extra_table_slots: Vec<(u64, usize, String)>,
-    got_mem_pairs: Vec<(String, Global)>,
-    got_func_pairs: Vec<(String, Global)>,
+    got_mem_vals: Vec<(String, i64)>,
+    got_func_vals: Vec<(String, i64)>,
     tls_reloc_specs: Vec<(String, usize, u64)>,
     dso_specs: Vec<DsoCloneSpec>,
 }
@@ -70,41 +71,39 @@ struct ChildForkCtx {
     global_order: Vec<usize>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn clone_dynamic_state_for_fork(
-    vm: &VmState,
+    parent_vm: &mut ProcessVm,
     linker: &Linker<StoreData>,
-    store: &mut Store<StoreData>,
-    parent_pid: i32,
+    child_store: &mut Store<StoreData>,
     child_mem: Memory,
     sp_i64: i64,
     kb_addr: u64,
     calling_dso_tls_bases: &[i64],
 ) -> VmResult<DynamicProcessVm> {
-    let snap = snapshot_parent_dyn_state(vm, store, parent_pid)?;
+    let snap = snapshot_parent_dyn_state(parent_vm)?;
 
     let child_sp = Global::new(
-        &mut *store,
+        &mut *child_store,
         GlobalType::new(ValType::I64, Mutability::Var),
         Val::I64(sp_i64),
     )
     .map_err(classify_resource_error)?;
     let child_kb = Global::new(
-        &mut *store,
+        &mut *child_store,
         GlobalType::new(ValType::I64, Mutability::Var),
         Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())),
     )
     .map_err(classify_resource_error)?;
     let child_table = Table::new_async(
-        &mut *store,
+        &mut *child_store,
         TableType::new64(RefType::FUNCREF, snap.table_size, None),
         Ref::Func(None),
     )
     .await
     .map_err(classify_resource_error)?;
 
-    let child_got_mem = clone_got_map(store, snap.got_mem_pairs)?;
-    let child_got_func = clone_got_map(store, snap.got_func_pairs)?;
+    let child_got_mem = clone_got_map(child_store, snap.got_mem_vals)?;
+    let child_got_func = clone_got_map(child_store, snap.got_func_vals)?;
 
     let mut ctx = ChildForkCtx {
         child_mem,
@@ -120,15 +119,15 @@ pub(crate) async fn clone_dynamic_state_for_fork(
 
     for (idx, spec) in snap.dso_specs.into_iter().enumerate() {
         let saved_tbase = calling_dso_tls_bases.get(idx).copied().unwrap_or(0);
-        instantiate_forked_dso(linker, store, &mut ctx, spec, saved_tbase).await?;
+        instantiate_forked_dso(linker, child_store, &mut ctx, spec, saved_tbase).await?;
     }
 
     // Replay every dynamic `ctor` / `GOT.func` / `dlsym` table slot into `child_table`.
     for &(slot, dso_idx, ref exp_name) in &snap.extra_table_slots {
         if let Some(cm) = ctx.child_modules.get(dso_idx) {
-            if let Some(Extern::Func(f)) = cm.instance.get_export(&mut *store, exp_name) {
+            if let Some(Extern::Func(f)) = cm.instance.get_export(&mut *child_store, exp_name) {
                 ctx.child_table
-                    .set(&mut *store, slot, Ref::Func(Some(f)))
+                    .set(&mut *child_store, slot, Ref::Func(Some(f)))
                     .map_err(KernelBug::Engine)?;
             }
         }
@@ -158,25 +157,30 @@ pub(crate) async fn clone_dynamic_state_for_fork(
         extra_table_slots: snap.extra_table_slots,
     };
 
-    resolve_unresolved_got_funcs(store, &mut child_dyn).await?;
+    resolve_unresolved_got_funcs(child_store, &mut child_dyn).await?;
     Ok(child_dyn)
 }
 
-fn snapshot_parent_dyn_state(
-    vm: &VmState,
-    store: &Store<StoreData>,
-    parent_pid: i32,
-) -> Result<ParentDynSnapshot, KernelBug> {
-    let vp = vm
-        .get_proc(parent_pid)
-        .ok_or(KernelBug::Invariant("missing parent process on fork"))?;
-    let ds = vp
-        .dyn_state
+fn snapshot_parent_dyn_state(parent_vm: &mut ProcessVm) -> Result<ParentDynSnapshot, KernelBug> {
+    let ProcessVm {
+        store: parent_store,
+        dyn_state,
+        ..
+    } = parent_vm;
+    let ds = dyn_state
         .as_ref()
         .ok_or(KernelBug::Invariant("missing parent dyn_state on fork"))?;
-    let table_size = ds.indirect_table.size(store);
-    let got_mem_pairs = ds.got_mem.iter().map(|(k, &g)| (k.clone(), g)).collect();
-    let got_func_pairs = ds.got_func.iter().map(|(k, &g)| (k.clone(), g)).collect();
+    let table_size = ds.indirect_table.size(&*parent_store);
+    let got_mem_vals = ds
+        .got_mem
+        .iter()
+        .map(|(k, &g)| (k.clone(), g.get(&mut *parent_store).i64().unwrap_or(0)))
+        .collect();
+    let got_func_vals = ds
+        .got_func
+        .iter()
+        .map(|(k, &g)| (k.clone(), g.get(&mut *parent_store).i64().unwrap_or(0)))
+        .collect();
     let tls_reloc_specs = ds
         .tls_got_relocs
         .iter()
@@ -214,24 +218,23 @@ fn snapshot_parent_dyn_state(
         exe_dir: ds.exe_dir.clone(),
         dladdr_strings: ds.dladdr_strings.clone(),
         extra_table_slots: ds.extra_table_slots.clone(),
-        got_mem_pairs,
-        got_func_pairs,
+        got_mem_vals,
+        got_func_vals,
         tls_reloc_specs,
         dso_specs,
     })
 }
 
 fn clone_got_map(
-    store: &mut Store<StoreData>,
-    pairs: Vec<(String, Global)>,
+    child_store: &mut Store<StoreData>,
+    vals: Vec<(String, i64)>,
 ) -> VmResult<BTreeMap<String, Global>> {
     let mut out = BTreeMap::new();
-    for (k, parent_g) in pairs {
-        let val = parent_g.get(&mut *store);
+    for (k, val) in vals {
         let cg = Global::new(
-            &mut *store,
+            &mut *child_store,
             GlobalType::new(ValType::I64, Mutability::Var),
-            val,
+            Val::I64(val),
         )
         .map_err(classify_resource_error)?;
         out.insert(k, cg);

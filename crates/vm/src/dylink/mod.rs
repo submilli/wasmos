@@ -1,5 +1,5 @@
 //! WebAssembly `dylink.0` dynamic linker runtime: initial PIE/dynamic image boot
-//! and per-thread TLS / `__stack_pointer` context switching.
+//! and per-thread TLS / `__stack_pointer` context switching on a [`ProcessVm`].
 
 #![forbid(unsafe_code)]
 
@@ -27,11 +27,12 @@ use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmResult, classify_resource_error, classify_wasm_exec_error};
 use crate::loader::{SpawnedImage, write_initial_stack};
 use crate::memory::{
-    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, allocate_or_reuse_memory, bytes_to_pages,
-    init_kernel_block_at, kernel_memory_grow_async, recycle_memory_slot,
+    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, allocate_process_memory, bytes_to_pages,
+    init_kernel_block_at, kernel_memory_grow_async,
 };
 use crate::os::Os;
-use crate::state::{DynamicProcessVm, StoreData, VmState};
+use crate::process_vm::ProcessVm;
+use crate::state::{DynamicProcessVm, StoreData};
 
 const DYNAMIC_MAIN_STACK_BYTES: u64 = 8 << 20;
 const DYNAMIC_KB_BYTES: u64 = kernel_block::BYTES;
@@ -41,29 +42,19 @@ type DsoTlsStepSpec = (Option<Global>, Option<TypedFunc<(), ()>>, i64);
 
 pub(crate) async fn activate_thread_before_step(
     os: &Os,
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
+    proc_vm: &mut ProcessVm,
     tid: i32,
 ) -> VmResult<()> {
-    allocate_missing_thread_tls(vm, store, pid, tid).await?;
-    restore_thread_globals_and_tls(os, vm, store, pid, tid).await
+    allocate_missing_thread_tls(proc_vm, tid).await?;
+    restore_thread_globals_and_tls(os, proc_vm, tid).await
 }
 
-async fn allocate_missing_thread_tls(
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
-    tid: i32,
-) -> VmResult<()> {
+async fn allocate_missing_thread_tls(proc_vm: &mut ProcessVm, tid: i32) -> VmResult<()> {
     let missing_tls = {
-        let Some(vp) = vm.get_proc(pid) else {
+        let Some(ds) = &proc_vm.dyn_state else {
             return Ok(());
         };
-        let Some(ds) = &vp.dyn_state else {
-            return Ok(());
-        };
-        let Some(tv) = vm.get_thread(tid) else {
+        let Some(tv) = proc_vm.get_thread(tid) else {
             return Ok(());
         };
         if tv.dso_tls_bases.len() < ds.modules.len() {
@@ -75,7 +66,7 @@ async fn allocate_missing_thread_tls(
                 .iter()
                 .map(|m| (m.tls_base, m.tls_size, m.tls_align, m.init_tls_fn.clone()))
                 .collect();
-            Some((vp.memory, tail))
+            Some((proc_vm.memory, tail))
         } else {
             None
         }
@@ -92,7 +83,7 @@ async fn allocate_missing_thread_tls(
     }
     let mut cursor = if total_bytes > 0 {
         let pages = bytes_to_pages(total_bytes).max(1);
-        let old_pages = kernel_memory_grow_async(store, mem, pages)
+        let old_pages = kernel_memory_grow_async(&mut proc_vm.store, mem, pages)
             .await
             .map_err(classify_resource_error)?;
         old_pages.saturating_mul(WASM_PAGE_SIZE)
@@ -110,18 +101,18 @@ async fn allocate_missing_thread_tls(
         cursor = cursor.saturating_add(sz);
         let ptr_i64 = i64::from_ne_bytes(ptr.to_ne_bytes());
         if let Some(g) = g_opt {
-            g.set(&mut *store, Val::I64(ptr_i64))
+            g.set(&mut proc_vm.store, Val::I64(ptr_i64))
                 .map_err(KernelBug::Engine)?;
         }
         if let Some(init_fn) = init_opt {
-            if let Err(e) = init_fn.call_async(&mut *store, ptr_i64).await {
-                let sig = classify_wasm_exec_error(store, e)?;
+            if let Err(e) = init_fn.call_async(&mut proc_vm.store, ptr_i64).await {
+                let sig = classify_wasm_exec_error(&mut proc_vm.store, e)?;
                 return Err(GuestFault::trap(sig, "__wasm_init_tls trapped").into());
             }
         }
         new_bases.push(ptr_i64);
     }
-    if let Some(tv) = vm.get_thread_mut(tid) {
+    if let Some(tv) = proc_vm.get_thread_mut(tid) {
         tv.dso_tls_bases.extend_from_slice(&new_bases);
     }
     Ok(())
@@ -129,18 +120,13 @@ async fn allocate_missing_thread_tls(
 
 async fn restore_thread_globals_and_tls(
     os: &Os,
-    vm: &VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
+    proc_vm: &mut ProcessVm,
     tid: i32,
 ) -> VmResult<()> {
-    let Some(vp) = vm.get_proc(pid) else {
+    let Some(ds) = &proc_vm.dyn_state else {
         return Ok(());
     };
-    let Some(ds) = &vp.dyn_state else {
-        return Ok(());
-    };
-    let Some(tv) = vm.get_thread(tid) else {
+    let Some(tv) = proc_vm.get_thread(tid) else {
         return Ok(());
     };
     let kb_addr = {
@@ -175,6 +161,7 @@ async fn restore_thread_globals_and_tls(
     let (sp_g, saved_sp, kb_g) = (ds.stack_pointer, tv.saved_sp, ds.kernel_block_ptr);
     let kb_i64 = i64::from_ne_bytes(kb_addr.to_ne_bytes());
 
+    let store = &mut proc_vm.store;
     sp_g.set(&mut *store, Val::I64(saved_sp))
         .map_err(KernelBug::Engine)?;
     kb_g.set(&mut *store, Val::I64(kb_i64))
@@ -203,21 +190,12 @@ async fn restore_thread_globals_and_tls(
     Ok(())
 }
 
-pub(crate) fn save_thread_after_step(
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
-    tid: i32,
-) {
-    let sp_global_opt = vm
-        .get_proc(pid)
-        .and_then(|vp| vp.dyn_state.as_ref())
-        .map(|ds| ds.stack_pointer);
-    let Some(sp_global) = sp_global_opt else {
+pub(crate) fn save_thread_after_step(proc_vm: &mut ProcessVm, tid: i32) {
+    let Some(sp_global) = proc_vm.dyn_state.as_ref().map(|ds| ds.stack_pointer) else {
         return;
     };
-    let cur_sp = sp_global.get(&mut *store).i64().unwrap_or(0);
-    if let Some(tv) = vm.get_thread_mut(tid) {
+    let cur_sp = sp_global.get(&mut proc_vm.store).i64().unwrap_or(0);
+    if let Some(tv) = proc_vm.get_thread_mut(tid) {
         tv.saved_sp = cur_sp;
     }
 }
@@ -282,9 +260,8 @@ fn plan_dynamic_image_layout(discovered: Vec<DiscoveredDso>) -> DynamicImageLayo
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_dynamic_image(
     os: &Os,
-    vm: &mut VmState,
     store: &mut Store<StoreData>,
-    pid: i32,
+    lookup_pid: i32,
     exe_path: &str,
     cwd: &str,
     main_bytes: Arc<[u8]>,
@@ -303,7 +280,7 @@ pub(crate) async fn spawn_dynamic_image(
 
     let discovered = collect_needed_topological(
         os,
-        pid,
+        lookup_pid,
         TopoRoot {
             cwd,
             exe_dir: &exe_dir,
@@ -317,8 +294,8 @@ pub(crate) async fn spawn_dynamic_image(
     )?;
 
     let layout = plan_dynamic_image_layout(discovered);
-    let mem = allocate_or_reuse_memory(vm, store, layout.init_pages).await?;
-    let loaded = instantiate_dynamic_image(
+    let mem = allocate_process_memory(store, layout.init_pages).await?;
+    instantiate_dynamic_image(
         &*os.entropy,
         os.linker(),
         store,
@@ -328,11 +305,7 @@ pub(crate) async fn spawn_dynamic_image(
         argv,
         env,
     )
-    .await;
-    if loaded.is_err() {
-        recycle_memory_slot(vm, store, mem).await?;
-    }
-    loaded
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]

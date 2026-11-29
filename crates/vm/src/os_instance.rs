@@ -1,5 +1,5 @@
 //! Guest operating-system object (`Os`) owning [`KernelState`] behind the kernel lock
-//! (`docs/arch.md` §3.2, §3.4, §4.4, §12.1; `docs/arch-plan.md` M1-06, M1-07).
+//! (`docs/arch.md` §3.2, §3.4, §4.4, §12.1; `docs/arch-plan.md` M1-06, M1-07, M1-08).
 //!
 //! Upholds Invariant I5: [`KernelState`] is private to [`Os`] and reachable only through
 //! [`Os::lock_kernel`], ensuring handlers run under the single per-OS lock and release it
@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use wasmos_kernel::budget::MemoryBudget;
@@ -41,14 +42,15 @@ pub(crate) enum PendingDlfcn {
     },
 }
 
-/// Leaf VM step-handle index synchronized with `VmState` so synchronous host callbacks
-/// (`Caller<'_, StoreData>`) can resolve a process's `Memory` or thread's `__stack_pointer`
-/// without storing VM tables inside `StoreData` or acquiring the kernel lock.
+/// Leaf VM step-handle index synchronized with `ProcessVm` lifecycles so synchronous host
+/// callbacks (`Caller<'_, StoreData>`) can resolve a process's `Memory` or thread's
+/// `__stack_pointer` without storing VM tables inside `StoreData` or acquiring the kernel lock.
 ///
 /// Lock-ordering rule: `vm_handles` is strictly a leaf lock — never acquire `kernel` (or any
 /// other lock) while holding `vm_handles`.
 #[derive(Default)]
 struct OsVmHandles {
+    process_stores: BTreeMap<i32, u64>,
     memories: BTreeMap<i32, Memory>,
     stack_pointers: BTreeMap<i32, Global>,
     pending_dlfcn: BTreeMap<i32, PendingDlfcn>,
@@ -58,7 +60,8 @@ struct OsVmHandles {
 /// One isolated guest operating-system instance (`docs/arch.md` §1, §3.2, §3.4, §4.4, §12.1).
 ///
 /// Holds [`KernelState`] behind the single per-OS kernel lock (`Mutex<KernelState>`), the
-/// per-OS [`MemoryBudget`], capability providers, and a handle to the shared [`Host`].
+/// per-OS [`MemoryBudget`], capability providers, live-`Store` accounting, and a handle to the
+/// shared [`Host`].
 pub struct Os {
     kernel: Mutex<KernelState>,
     pub(crate) budget: Arc<MemoryBudget>,
@@ -68,6 +71,8 @@ pub struct Os {
     bins: BTreeMap<String, Module>,
     bin_bytes: BTreeMap<String, Arc<[u8]>>,
     vm_handles: Mutex<OsVmHandles>,
+    live_stores: AtomicUsize,
+    next_store_id: AtomicU64,
 }
 
 impl Os {
@@ -89,6 +94,8 @@ impl Os {
             bins,
             bin_bytes,
             vm_handles: Mutex::new(OsVmHandles::default()),
+            live_stores: AtomicUsize::new(0),
+            next_store_id: AtomicU64::new(1),
         }
     }
 
@@ -112,6 +119,46 @@ impl Os {
     #[must_use]
     pub fn budget(&self) -> &Arc<MemoryBudget> {
         &self.budget
+    }
+
+    /// Returns the exact number of undropped `wasmtime::Store` instances owned by this [`Os`]
+    /// (`docs/arch.md` §3.1, §3.3; `docs/arch-plan.md` M1-08).
+    #[must_use]
+    pub fn live_store_count(&self) -> usize {
+        self.live_stores.load(Ordering::Acquire)
+    }
+
+    /// Returns the unique monotonic `Store` identifier currently backing `pid`'s `ProcessVm`,
+    /// or `None` if `pid` has no live `ProcessVm` (including un-reaped zombies).
+    #[must_use]
+    pub fn process_store_id(&self, pid: i32) -> Option<u64> {
+        let h = self
+            .vm_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        h.process_stores.get(&pid).copied()
+    }
+
+    /// Returns the sorted list of PIDs that currently own a live `ProcessVm` `Store`.
+    #[must_use]
+    pub fn process_vm_pids(&self) -> Vec<i32> {
+        let h = self
+            .vm_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        h.process_stores.keys().copied().collect()
+    }
+
+    pub(crate) fn note_store_created(&self) {
+        self.live_stores.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn note_store_dropped(&self) {
+        self.live_stores.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn alloc_store_id(&self) -> u64 {
+        self.next_store_id.fetch_add(1, Ordering::Relaxed)
     }
 
     #[must_use]
@@ -150,20 +197,24 @@ impl Os {
         self.compile_cached(wasm_bytes)
     }
 
-    pub(crate) fn set_process_memory(&self, pid: i32, mem: Memory) {
+    pub(crate) fn set_process_vm(&self, pid: i32, store_id: u64, mem: Memory) {
         let mut h = self
             .vm_handles
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        h.process_stores.insert(pid, store_id);
         h.memories.insert(pid, mem);
     }
 
-    pub(crate) fn remove_process_memory(&self, pid: i32) {
+    pub(crate) fn remove_process_vm(&self, pid: i32, store_id: u64) {
         let mut h = self
             .vm_handles
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        h.memories.remove(&pid);
+        if h.process_stores.get(&pid) == Some(&store_id) {
+            h.process_stores.remove(&pid);
+            h.memories.remove(&pid);
+        }
     }
 
     #[must_use]

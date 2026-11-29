@@ -1,4 +1,6 @@
-//! Process image replacement (`SYS_execve`) and direct process creation (`SYS_spawn`).
+//! Process image replacement (`SYS_execve`) and direct process creation (`SYS_spawn`),
+//! constructing a dedicated `wasmtime::Store` inside a new [`ProcessVm`] (`docs/arch.md` §3.3,
+//! `docs/arch-plan.md` M1-08).
 
 #![forbid(unsafe_code)]
 
@@ -9,78 +11,28 @@ use wasmos_kernel::state::{
     ExecRequest, KernelState, ProcessEntry, SpawnPgid, SpawnRequest, SpawnSid,
 };
 use wasmos_kernel::syscall::mm::flush_shared_mmaps_range_mem;
-use wasmtime::{Module, Store, TypedFunc};
 
-use super::{abort_and_remove_threads, build_thread_entry, finish_process};
+use super::{build_thread_entry, finish_kernel_process, remove_kernel_threads};
 use crate::error::{GuestFault, KernelBug};
-use crate::fault::{StepControl, VmError, VmResult, classify_resource_error};
-use crate::loader::{SpawnedImage, spawn_fresh_image};
-use crate::memory::{recycle_memory_slot, with_os_kernel_and_mem};
+use crate::fault::VmError;
+use crate::loader::spawn_image_into_new_store;
+use crate::memory::with_os_kernel_and_mem;
 use crate::os::Os;
-use crate::state::{ProcessVm, StoreData, ThreadVm, VmState};
+use crate::process_vm::{PostStep, ProcessVm, VmState};
 
-#[allow(clippy::too_many_arguments)]
-async fn load_and_lookup_start(
-    os: &Os,
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
-    image: &ExecRequest,
-    cwd: &str,
-    module: &Module,
-) -> VmResult<(SpawnedImage, TypedFunc<(), ()>)> {
-    let argv_refs: Vec<&str> = image.argv.iter().map(String::as_str).collect();
-    let env_refs: Vec<&str> = image.env.iter().map(String::as_str).collect();
-    let spawned = spawn_fresh_image(
-        os,
-        vm,
-        store,
-        pid,
-        &image.exe_path,
-        cwd,
-        Arc::clone(&image.wasm_bytes),
-        module,
-        &argv_refs,
-        &env_refs,
-    )
-    .await?;
-    match spawned.instance.get_typed_func::<(), ()>(&mut *store, "_start") {
-        Ok(start_fn) => Ok((spawned, start_fn)),
-        Err(_) => {
-            recycle_memory_slot(vm, store, spawned.memory).await?;
-            Err(GuestFault::missing_export("_start").into())
-        }
-    }
-}
-
-async fn kill_faulted_exec(
-    os: &Os,
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
-    fault: &GuestFault,
-) -> Result<StepControl, KernelBug> {
+fn kill_faulted_exec(os: &Os, pid: i32, fault: &GuestFault) -> Result<PostStep, KernelBug> {
     let sig = fault.termination_signal();
-    finish_process(os, vm, store, pid, i32::from(sig)).await?;
-    Ok(if pid == 1 {
-        StepControl::ExitPid1
-    } else {
-        StepControl::Continue
-    })
+    finish_kernel_process(os, pid, i32::from(sig))
 }
 
-/// Replaces `pid`'s address space, threads, and Wasm instance(s) with `req` (`SYS_execve`).
+/// Replaces `old_proc_vm` with a brand-new [`ProcessVm`] owning a fresh `Store` (`SYS_execve`),
+/// dropping the old [`ProcessVm`] and its `Store` so zero old instances or pages remain.
 pub(crate) async fn exec_replace_process(
-    os: &Os,
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
+    os: &Arc<Os>,
+    mut old_proc_vm: Box<ProcessVm>,
     req: ExecRequest,
-) -> Result<StepControl, KernelBug> {
-    let old_mem = vm
-        .remove_process(os, pid)
-        .map(|vp| vp.memory)
-        .ok_or(KernelBug::Invariant("missing process VM on execve"))?;
+) -> Result<PostStep, KernelBug> {
+    let pid = old_proc_vm.pid;
     let (old_tids, cur_cwd) = {
         let k = os.lock_kernel()?;
         let p = k
@@ -91,60 +43,41 @@ pub(crate) async fn exec_replace_process(
     };
     let mod_res = os.resolve_compiled_module(&req.exe_path, &req.wasm_bytes);
 
-    with_os_kernel_and_mem(os, store, old_mem, |kernel, slice_mem| {
+    let old_mem = old_proc_vm.memory;
+    with_os_kernel_and_mem(os, &mut old_proc_vm.store, old_mem, |kernel, slice_mem| {
         let _ = flush_shared_mmaps_range_mem(kernel, slice_mem, pid, None);
     })?;
-    abort_and_remove_threads(os, vm, store, pid, &old_tids)?;
-    recycle_memory_slot(vm, store, old_mem).await?;
+    remove_kernel_threads(os, pid, &old_tids)?;
+    drop(old_proc_vm);
 
     let new_module = match mod_res {
         Ok(m) => m,
         Err(VmError::Bug(bug)) => return Err(bug),
-        Err(VmError::Guest(fault)) => return kill_faulted_exec(os, vm, store, pid, &fault).await,
+        Err(VmError::Guest(fault)) => return kill_faulted_exec(os, pid, &fault),
     };
 
-    let (spawned, start_fn) =
-        match load_and_lookup_start(os, vm, store, pid, &req, &cur_cwd, &new_module).await {
-            Ok(v) => v,
-            Err(VmError::Bug(bug)) => return Err(bug),
-            Err(VmError::Guest(fault)) => {
-                return kill_faulted_exec(os, vm, store, pid, &fault).await;
-            }
-        };
-    let new_fiber = match store.spawn_task_fiber(start_fn, ()) {
-        Ok(fid) => fid,
-        Err(e) => {
-            recycle_memory_slot(vm, store, spawned.memory).await?;
-            return match classify_resource_error(e) {
-                VmError::Bug(bug) => Err(bug),
-                VmError::Guest(fault) => kill_faulted_exec(os, vm, store, pid, &fault).await,
-            };
-        }
+    let argv_refs: Vec<&str> = req.argv.iter().map(String::as_str).collect();
+    let env_refs: Vec<&str> = req.env.iter().map(String::as_str).collect();
+    let prepared = match spawn_image_into_new_store(
+        os,
+        pid,
+        &req.exe_path,
+        &cur_cwd,
+        Arc::clone(&req.wasm_bytes),
+        &new_module,
+        &argv_refs,
+        &env_refs,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(VmError::Bug(bug)) => return Err(bug),
+        Err(VmError::Guest(fault)) => return kill_faulted_exec(os, pid, &fault),
     };
 
-    let is_dynamic = spawned.dyn_state.is_some();
-    let (kb_addr, brk_start) = (spawned.kb_addr, spawned.brk_start);
-    vm.insert_thread(
-        os,
-        pid,
-        ThreadVm {
-            fiber_id: Some(new_fiber),
-            entry_boot_ptr: None,
-            tls_base: spawned.tls_base,
-            stack_pointer: spawned.stack_pointer,
-            saved_sp: spawned.saved_sp,
-            dso_tls_bases: spawned.dso_tls_bases,
-        },
-    );
-    vm.insert_process(
-        os,
-        pid,
-        ProcessVm {
-            module: new_module,
-            memory: spawned.memory,
-            dyn_state: spawned.dyn_state,
-        },
-    );
+    let is_dynamic = prepared.spawned.dyn_state.is_some();
+    let (kb_addr, brk_start) = (prepared.spawned.kb_addr, prepared.spawned.brk_start);
+    let new_proc_vm = prepared.into_process_vm(os, pid, new_module);
 
     let mut k = os.lock_kernel()?;
     let new_mem_id = k.alloc_mem_id();
@@ -184,7 +117,7 @@ pub(crate) async fn exec_replace_process(
     p.group_exit_status = None;
     p.exec_requested = None;
     k.enqueue_runnable(pid);
-    Ok(StepControl::Continue)
+    Ok(PostStep::Keep(new_proc_vm))
 }
 
 fn finish_spawn_caller(k: &mut KernelState, parent_tid: i32, ret: i64) {
@@ -194,12 +127,11 @@ fn finish_spawn_caller(k: &mut KernelState, parent_tid: i32, ret: i64) {
     k.enqueue_runnable(parent_tid);
 }
 
-/// Finishes a `SYS_spawn` (`docs/abi.md` §9): loads the image prepared by `sys_spawn` into a
-/// new process, and resumes `parent_tid` with the child's PID or a negative errno.
+/// Finishes a `SYS_spawn` (`docs/abi.md` §9): builds a fresh [`ProcessVm`] with its own
+/// `wasmtime::Store` and resumes `parent_tid` with the child's PID or a negative errno.
 pub(crate) async fn spawn_new_process(
-    os: &Os,
+    os: &Arc<Os>,
     vm: &mut VmState,
-    store: &mut Store<StoreData>,
     parent_pid: i32,
     parent_tid: i32,
     req: SpawnRequest,
@@ -229,41 +161,35 @@ pub(crate) async fn spawn_new_process(
         }
     };
 
-    let (spawned, start_fn) =
-        match load_and_lookup_start(os, vm, store, parent_pid, &image, &cwd, &module).await {
-            Ok(v) => v,
-            Err(VmError::Bug(bug)) => {
-                os.lock_kernel()?.release_fd_table(fds);
-                return Err(bug);
-            }
-            Err(VmError::Guest(fault)) => {
-                let mut k = os.lock_kernel()?;
-                k.release_fd_table(fds);
-                finish_spawn_caller(&mut k, parent_tid, fault.errno().to_syscall_ret());
-                return Ok(());
-            }
-        };
-    let fiber = match store.spawn_task_fiber(start_fn, ()) {
-        Ok(fid) => fid,
-        Err(e) => {
-            recycle_memory_slot(vm, store, spawned.memory).await?;
-            return match classify_resource_error(e) {
-                VmError::Bug(bug) => {
-                    os.lock_kernel()?.release_fd_table(fds);
-                    Err(bug)
-                }
-                VmError::Guest(fault) => {
-                    let mut k = os.lock_kernel()?;
-                    k.release_fd_table(fds);
-                    finish_spawn_caller(&mut k, parent_tid, fault.errno().to_syscall_ret());
-                    Ok(())
-                }
-            };
+    let argv_refs: Vec<&str> = image.argv.iter().map(String::as_str).collect();
+    let env_refs: Vec<&str> = image.env.iter().map(String::as_str).collect();
+    let prepared = match spawn_image_into_new_store(
+        os,
+        parent_pid,
+        &image.exe_path,
+        &cwd,
+        Arc::clone(&image.wasm_bytes),
+        &module,
+        &argv_refs,
+        &env_refs,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(VmError::Bug(bug)) => {
+            os.lock_kernel()?.release_fd_table(fds);
+            return Err(bug);
+        }
+        Err(VmError::Guest(fault)) => {
+            let mut k = os.lock_kernel()?;
+            k.release_fd_table(fds);
+            finish_spawn_caller(&mut k, parent_tid, fault.errno().to_syscall_ret());
+            return Ok(());
         }
     };
 
-    let is_dynamic = spawned.dyn_state.is_some();
-    let (kb_addr, brk_start) = (spawned.kb_addr, spawned.brk_start);
+    let is_dynamic = prepared.spawned.dyn_state.is_some();
+    let (kb_addr, brk_start) = (prepared.spawned.kb_addr, prepared.spawned.brk_start);
     let child = {
         let mut k = os.lock_kernel()?;
         let child = k.alloc_task_id();
@@ -312,26 +238,8 @@ pub(crate) async fn spawn_new_process(
         k.enqueue_runnable(child);
         child
     };
-    vm.insert_thread(
-        os,
-        child,
-        ThreadVm {
-            fiber_id: Some(fiber),
-            entry_boot_ptr: None,
-            tls_base: spawned.tls_base,
-            stack_pointer: spawned.stack_pointer,
-            saved_sp: spawned.saved_sp,
-            dso_tls_bases: spawned.dso_tls_bases,
-        },
-    );
-    vm.insert_process(
-        os,
-        child,
-        ProcessVm {
-            module,
-            memory: spawned.memory,
-            dyn_state: spawned.dyn_state,
-        },
-    );
+
+    let child_vm = prepared.into_process_vm(os, child, module);
+    vm.insert_process(child_vm);
     Ok(())
 }

@@ -12,13 +12,13 @@ use wasmtime::{Func, Memory, Ref, Store, Table};
 pub(crate) use super::dlopen::handle_dlopen_request;
 use super::reloc::{store_write_bytes, zero_dirty_range};
 use crate::error::KernelBug;
-use crate::fault::StepControl;
 use crate::memory::{WASM_PAGE_SIZE, align_up_pow2, bytes_to_pages, kernel_memory_grow_async};
 use crate::os::Os;
 use crate::os_instance::PendingDlfcn;
-use crate::state::{StoreData, VmState};
+use crate::process_vm::ProcessVm;
+use crate::state::StoreData;
 
-type DladdrMatch = (Memory, String, u64, Option<(String, u64)>);
+type DladdrMatch = (String, u64, Option<(String, u64)>);
 
 fn format_dl_err_bytes(err_buf: u64, err_cap: u64, msg: &str) -> Option<Vec<u8>> {
     if err_buf == 0 || err_cap == 0 {
@@ -86,12 +86,12 @@ enum DlsymErr {
 
 fn lookup_dlsym_symbol(
     os: &Os,
-    vm: &VmState,
-    pid: i32,
+    proc_vm: &ProcessVm,
     tid: i32,
     handle: i64,
     sym_name: &str,
 ) -> Result<Result<SymMatch, DlsymErr>, KernelBug> {
+    let pid = proc_vm.pid;
     let proc_exists = {
         let kernel = os.lock_kernel()?;
         kernel.processes.contains_key(&pid)
@@ -99,12 +99,12 @@ fn lookup_dlsym_symbol(
     if !proc_exists {
         return Ok(Err(DlsymErr::Esrch));
     }
-    let Some(ds) = vm.get_proc(pid).and_then(|vp| vp.dyn_state.as_ref()) else {
+    let Some(ds) = proc_vm.dyn_state.as_ref() else {
         return Ok(Err(DlsymErr::Msg(
             "Dynamic loading not supported in static binary".to_string(),
         )));
     };
-    let t_bases: &[i64] = vm
+    let t_bases: &[i64] = proc_vm
         .get_thread(tid)
         .map_or(&[], |tv| tv.dso_tls_bases.as_slice());
 
@@ -162,9 +162,7 @@ fn lookup_dlsym_symbol(
 #[allow(clippy::too_many_arguments)]
 async fn exec_dlsym(
     os: &Os,
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
+    proc_vm: &mut ProcessVm,
     tid: i32,
     handle: i64,
     sym_name: &str,
@@ -172,15 +170,12 @@ async fn exec_dlsym(
     err_buf: u64,
     err_cap: u64,
 ) -> Result<i64, KernelBug> {
-    let Some(mem) = vm.get_proc(pid).map(|vp| vp.memory) else {
-        return Ok(Errno::Esrch.to_syscall_ret());
-    };
-
-    let sym_match = match lookup_dlsym_symbol(os, vm, pid, tid, handle, sym_name)? {
+    let mem = proc_vm.memory;
+    let sym_match = match lookup_dlsym_symbol(os, proc_vm, tid, handle, sym_name)? {
         Ok(m) => m,
         Err(DlsymErr::Esrch) => return Ok(Errno::Esrch.to_syscall_ret()),
         Err(DlsymErr::Msg(msg)) => {
-            write_dl_err(store, mem, err_buf, err_cap, &msg);
+            write_dl_err(&mut proc_vm.store, mem, err_buf, err_cap, &msg);
             return Ok(-1);
         }
     };
@@ -197,18 +192,30 @@ async fn exec_dlsym(
             existing_slot: None,
             table,
         } => {
-            if table.size(&*store) >= DYN_BASE {
-                write_dl_err(store, mem, err_buf, err_cap, "Out of table space in dlsym");
+            if table.size(&proc_vm.store) >= DYN_BASE {
+                write_dl_err(
+                    &mut proc_vm.store,
+                    mem,
+                    err_buf,
+                    err_cap,
+                    "Out of table space in dlsym",
+                );
                 return Ok(-1);
             }
             let Ok(slot) = table
-                .grow_async(&mut *store, 1, Ref::Func(Some(func)))
+                .grow_async(&mut proc_vm.store, 1, Ref::Func(Some(func)))
                 .await
             else {
-                write_dl_err(store, mem, err_buf, err_cap, "Out of table space in dlsym");
+                write_dl_err(
+                    &mut proc_vm.store,
+                    mem,
+                    err_buf,
+                    err_cap,
+                    "Out of table space in dlsym",
+                );
                 return Ok(-1);
             };
-            if let Some(ds) = vm.get_proc_mut(pid).and_then(|vp| vp.dyn_state.as_mut()) {
+            if let Some(ds) = proc_vm.dyn_state.as_mut() {
                 if let Some(dso) = ds.modules.get_mut(dso_idx) {
                     dso.func_slots.insert(sym_name.to_string(), slot);
                 }
@@ -218,7 +225,7 @@ async fn exec_dlsym(
         }
     };
 
-    if SliceGuestMem(mem.data_mut(&mut *store))
+    if SliceGuestMem(mem.data_mut(&mut proc_vm.store))
         .copy_out(out_addr, &resolved_addr.to_le_bytes())
         .is_err()
     {
@@ -227,14 +234,14 @@ async fn exec_dlsym(
     Ok(0)
 }
 
-fn exec_dlclose(vm: &VmState, pid: i32, handle: i64) -> i64 {
+fn exec_dlclose(proc_vm: &ProcessVm, handle: i64) -> i64 {
     if handle <= 0 {
         return -1;
     }
     let h_u64 = u64::try_from(handle).unwrap_or(0);
-    let exists = vm
-        .get_proc(pid)
-        .and_then(|vp| vp.dyn_state.as_ref())
+    let exists = proc_vm
+        .dyn_state
+        .as_ref()
         .and_then(|ds| ds.find_by_handle(h_u64))
         .is_some();
     if exists { 0 } else { -1 }
@@ -242,19 +249,18 @@ fn exec_dlclose(vm: &VmState, pid: i32, handle: i64) -> i64 {
 
 async fn intern_dladdr_string(
     os: &Os,
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
-    mem: Memory,
+    proc_vm: &mut ProcessVm,
     s: &str,
 ) -> Result<Result<u64, Errno>, KernelBug> {
-    if let Some(existing) = vm
-        .get_proc(pid)
-        .and_then(|vp| vp.dyn_state.as_ref())
+    if let Some(existing) = proc_vm
+        .dyn_state
+        .as_ref()
         .and_then(|ds| ds.dladdr_strings.get(s).copied())
     {
         return Ok(Ok(existing));
     }
+    let pid = proc_vm.pid;
+    let mem = proc_vm.memory;
     let mut bytes = s.as_bytes().to_vec();
     bytes.push(0);
     let Ok(len_u64) = u64::try_from(bytes.len()) else {
@@ -270,17 +276,17 @@ async fn intern_dladdr_string(
             .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes))
     };
     let addr = if let Some(a) = reused {
-        if let Err(e) = zero_dirty_range(&mut *store, mem, a, alloc_bytes) {
+        if let Err(e) = zero_dirty_range(&mut proc_vm.store, mem, a, alloc_bytes) {
             return Ok(Err(e));
         }
         a
     } else {
-        let Ok(old) = kernel_memory_grow_async(store, mem, pages).await else {
+        let Ok(old) = kernel_memory_grow_async(&mut proc_vm.store, mem, pages).await else {
             return Ok(Err(Errno::Enomem));
         };
         old.saturating_mul(WASM_PAGE_SIZE)
     };
-    if let Err(e) = SliceGuestMem(mem.data_mut(&mut *store)).copy_out(addr, &bytes) {
+    if let Err(e) = SliceGuestMem(mem.data_mut(&mut proc_vm.store)).copy_out(addr, &bytes) {
         return Ok(Err(e));
     }
     let rem = alloc_bytes.saturating_sub(align_up_pow2(len_u64, 64));
@@ -294,31 +300,24 @@ async fn intern_dladdr_string(
             );
         }
     }
-    if let Some(ds) = vm.get_proc_mut(pid).and_then(|vp| vp.dyn_state.as_mut()) {
+    if let Some(ds) = proc_vm.dyn_state.as_mut() {
         ds.dladdr_strings.insert(s.to_string(), addr);
     }
     Ok(Ok(addr))
 }
 
-fn find_dladdr_match(vm: &VmState, pid: i32, addr: u64) -> Option<DladdrMatch> {
-    let vp = vm.get_proc(pid)?;
-    let ds = vp.dyn_state.as_ref()?;
-    let mem = vp.memory;
+fn find_dladdr_match(proc_vm: &ProcessVm, addr: u64) -> Option<DladdrMatch> {
+    let ds = proc_vm.dyn_state.as_ref()?;
 
     for dso in &ds.modules {
         if let Some((sname, &slot)) = dso.func_slots.iter().find(|(_, &sl)| sl == addr) {
-            return Some((
-                mem,
-                dso.path.clone(),
-                dso.mem_base,
-                Some((sname.clone(), slot)),
-            ));
+            return Some((dso.path.clone(), dso.mem_base, Some((sname.clone(), slot))));
         }
         if dso.table_size > 0
             && addr >= dso.table_base
             && addr < dso.table_base.saturating_add(dso.table_size)
         {
-            return Some((mem, dso.path.clone(), dso.mem_base, None));
+            return Some((dso.path.clone(), dso.mem_base, None));
         }
     }
 
@@ -331,7 +330,7 @@ fn find_dladdr_match(vm: &VmState, pid: i32, addr: u64) -> Option<DladdrMatch> {
                     best = Some((sname.clone(), dso.mem_base.wrapping_add(off)));
                 }
             }
-            return Some((mem, dso.path.clone(), dso.mem_base, best));
+            return Some((dso.path.clone(), dso.mem_base, best));
         }
     }
     None
@@ -339,23 +338,21 @@ fn find_dladdr_match(vm: &VmState, pid: i32, addr: u64) -> Option<DladdrMatch> {
 
 async fn exec_dladdr(
     os: &Os,
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
+    proc_vm: &mut ProcessVm,
     addr: u64,
     info_ptr: u64,
 ) -> Result<i64, KernelBug> {
     if addr == 0 || info_ptr == 0 {
         return Ok(0);
     }
-    let Some((mem, fname, fbase, sym_opt)) = find_dladdr_match(vm, pid, addr) else {
+    let Some((fname, fbase, sym_opt)) = find_dladdr_match(proc_vm, addr) else {
         return Ok(0);
     };
-    let Ok(fname_ptr) = intern_dladdr_string(os, vm, store, pid, mem, &fname).await? else {
+    let Ok(fname_ptr) = intern_dladdr_string(os, proc_vm, &fname).await? else {
         return Ok(0);
     };
     let (sname_ptr, saddr) = if let Some((sname, sa)) = sym_opt {
-        match intern_dladdr_string(os, vm, store, pid, mem, &sname).await? {
+        match intern_dladdr_string(os, proc_vm, &sname).await? {
             Ok(sp) => (sp, sa),
             Err(_) => (0, 0),
         }
@@ -369,7 +366,8 @@ async fn exec_dladdr(
         dli_sname: sname_ptr,
         dli_saddr: saddr,
     };
-    if SliceGuestMem(mem.data_mut(&mut *store))
+    let mem = proc_vm.memory;
+    if SliceGuestMem(mem.data_mut(&mut proc_vm.store))
         .copy_out(info_ptr, &info.encode())
         .is_err()
     {
@@ -380,12 +378,10 @@ async fn exec_dladdr(
 
 pub(crate) async fn handle_dlfcn_request(
     os: &Os,
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
+    proc_vm: &mut ProcessVm,
     tid: i32,
     req: PendingDlfcn,
-) -> Result<StepControl, KernelBug> {
+) -> Result<(), KernelBug> {
     let res = match req {
         PendingDlfcn::Sym {
             handle,
@@ -393,19 +389,12 @@ pub(crate) async fn handle_dlfcn_request(
             out_addr,
             err_buf,
             err_cap,
-        } => {
-            exec_dlsym(
-                os, vm, store, pid, tid, handle, &name, out_addr, err_buf, err_cap,
-            )
-            .await?
-        }
-        PendingDlfcn::Close { handle } => exec_dlclose(vm, pid, handle),
-        PendingDlfcn::Addr { addr, info_ptr } => {
-            exec_dladdr(os, vm, store, pid, addr, info_ptr).await?
-        }
+        } => exec_dlsym(os, proc_vm, tid, handle, &name, out_addr, err_buf, err_cap).await?,
+        PendingDlfcn::Close { handle } => exec_dlclose(proc_vm, handle),
+        PendingDlfcn::Addr { addr, info_ptr } => exec_dladdr(os, proc_vm, addr, info_ptr).await?,
     };
     os.set_dlfcn_result(tid, res);
     let mut kernel = os.lock_kernel()?;
     kernel.enqueue_runnable(tid);
-    Ok(StepControl::Continue)
+    Ok(())
 }

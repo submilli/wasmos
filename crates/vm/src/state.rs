@@ -1,10 +1,10 @@
-//! VM-side structures (`StoreData`, `StoreBudgetLimiter`, `VmState`, `ProcessVm`, `ThreadVm`).
+//! Per-`Store` data, budget limiter, dynamic-linker process state, and epoch ticker structures
+//! (`docs/arch.md` §3.2; `docs/arch-plan.md` M1-06, M1-08).
 //!
-//! Upholds `docs/arch.md` §3.2 and `docs/arch-plan.md` M1-06:
-//! - [`StoreData`] holds **only** the [`Os`] handle, active `pid`, `current_tid`, and
-//!   [`StoreBudgetLimiter`] — zero kernel state or process/thread tables live inside a `Store`.
-//! - [`VmState`] owns the VM-side process/thread handle tables outside the `Store` and keeps
-//!   [`Os`]'s leaf step-handle map synchronized on every insertion, rewind, and removal.
+//! [`StoreData`] holds **only** the [`Os`] handle, active `pid`, `current_tid`, and
+//! [`StoreBudgetLimiter`] — zero kernel state or process/thread tables live inside a `Store`.
+
+#![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -13,12 +13,16 @@ use wasmos_abi::DYN_BASE;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::dylink::DylinkMetadata;
 use wasmtime::{
-    Func, Global, Instance, Memory, Module, ResourceLimiterAsync, Table, Tag, TypedFunc,
+    Func, Global, Instance, Module, ResourceLimiterAsync, Table, Tag, TypedFunc,
 };
 
 use crate::os::Os;
 
 /// Bridges Wasmtime's `ResourceLimiterAsync` into the per-OS [`MemoryBudget`].
+///
+/// Each [`crate::process_vm::ProcessVm`] owns its own `Store<StoreData>`, so dropping a
+/// `ProcessVm` drops its `StoreBudgetLimiter` and immediately releases all linear-memory and
+/// table bytes held by that process back to [`MemoryBudget`] (Invariant I8).
 pub(crate) struct StoreBudgetLimiter {
     budget: Arc<MemoryBudget>,
     held_bytes: u64,
@@ -31,14 +35,6 @@ impl StoreBudgetLimiter {
             budget,
             held_bytes: 0,
             allow_memory_grow: false,
-        }
-    }
-
-    pub(crate) fn release_shrunk_bytes(&mut self, bytes: u64) {
-        let actual = bytes.min(self.held_bytes);
-        if actual > 0 {
-            self.held_bytes = self.held_bytes.saturating_sub(actual);
-            self.budget.release_raw(actual);
         }
     }
 }
@@ -113,9 +109,9 @@ impl ResourceLimiterAsync for StoreBudgetLimiter {
     }
 }
 
-/// Per-`Store` data (`docs/arch.md` §3.2, `docs/arch-plan.md` M1-06).
+/// Per-`Store` data (`docs/arch.md` §3.2, `docs/arch-plan.md` M1-06, M1-08).
 ///
-/// Contains only the [`Os`] handle, the active process `pid`, the currently running `tid`,
+/// Contains only the [`Os`] handle, the owning process `pid`, the currently running `tid`,
 /// and the Store's resource limiter. No kernel state is stored in a `Store`.
 pub(crate) struct StoreData {
     os: Arc<Os>,
@@ -127,6 +123,7 @@ pub(crate) struct StoreData {
 impl StoreData {
     #[must_use]
     pub(crate) fn new(os: Arc<Os>, pid: i32, current_tid: i32, limiter: StoreBudgetLimiter) -> Self {
+        os.note_store_created();
         Self {
             os,
             pid,
@@ -157,6 +154,12 @@ impl StoreData {
 
     pub(crate) fn limiter_mut(&mut self) -> &mut StoreBudgetLimiter {
         &mut self.limiter
+    }
+}
+
+impl Drop for StoreData {
+    fn drop(&mut self) {
+        self.os.note_store_dropped();
     }
 }
 
@@ -287,107 +290,6 @@ impl DynamicProcessVm {
             }
         }
         order
-    }
-}
-
-pub(crate) struct ThreadVm {
-    pub(crate) fiber_id: Option<u64>,
-    pub(crate) entry_boot_ptr: Option<i64>,
-    pub(crate) tls_base: Option<Global>,
-    pub(crate) stack_pointer: Global,
-    pub(crate) saved_sp: i64,
-    pub(crate) dso_tls_bases: Vec<i64>,
-}
-
-pub(crate) struct ProcessVm {
-    pub(crate) module: Module,
-    pub(crate) memory: Memory,
-    pub(crate) dyn_state: Option<DynamicProcessVm>,
-}
-
-#[derive(Default)]
-pub(crate) struct VmState {
-    pub(crate) free_memories: Vec<Memory>,
-    processes: BTreeMap<i32, ProcessVm>,
-    threads: BTreeMap<i32, ThreadVm>,
-}
-
-impl VmState {
-    #[must_use]
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    #[must_use]
-    pub(crate) fn get_proc(&self, pid: i32) -> Option<&ProcessVm> {
-        self.processes.get(&pid)
-    }
-
-    pub(crate) fn get_proc_mut(&mut self, pid: i32) -> Option<&mut ProcessVm> {
-        self.processes.get_mut(&pid)
-    }
-
-    pub(crate) fn insert_process(&mut self, os: &Os, pid: i32, proc_vm: ProcessVm) {
-        os.set_process_memory(pid, proc_vm.memory);
-        self.processes.insert(pid, proc_vm);
-    }
-
-    pub(crate) fn remove_process(&mut self, os: &Os, pid: i32) -> Option<ProcessVm> {
-        os.remove_process_memory(pid);
-        self.processes.remove(&pid)
-    }
-
-    #[must_use]
-    pub(crate) fn get_thread(&self, tid: i32) -> Option<&ThreadVm> {
-        self.threads.get(&tid)
-    }
-
-    pub(crate) fn get_thread_mut(&mut self, tid: i32) -> Option<&mut ThreadVm> {
-        self.threads.get_mut(&tid)
-    }
-
-    pub(crate) fn insert_thread(&mut self, os: &Os, tid: i32, thread_vm: ThreadVm) {
-        os.set_thread_stack_pointer(tid, thread_vm.stack_pointer);
-        self.threads.insert(tid, thread_vm);
-    }
-
-    pub(crate) fn update_thread_rewind(
-        &mut self,
-        os: &Os,
-        tid: i32,
-        fiber_id: u64,
-        static_globals: Option<(Global, Global)>,
-        saved_sp: i64,
-    ) {
-        if let Some(tv) = self.threads.get_mut(&tid) {
-            if let Some((p_tls, p_sp)) = static_globals {
-                tv.tls_base = Some(p_tls);
-                tv.stack_pointer = p_sp;
-                tv.saved_sp = saved_sp;
-                os.set_thread_stack_pointer(tid, p_sp);
-            }
-            tv.fiber_id = Some(fiber_id);
-        }
-    }
-
-    pub(crate) fn remove_thread(&mut self, os: &Os, tid: i32) -> Option<ThreadVm> {
-        os.forget_thread(tid);
-        self.threads.remove(&tid)
-    }
-
-    pub(crate) fn take_all_fibers(&mut self, os: &Os) -> Vec<u64> {
-        let tids: Vec<i32> = self.threads.keys().copied().collect();
-        for tid in tids {
-            os.forget_thread(tid);
-        }
-        let pids: Vec<i32> = self.processes.keys().copied().collect();
-        for pid in pids {
-            os.remove_process_memory(pid);
-        }
-        self.threads
-            .values_mut()
-            .filter_map(|tv| tv.fiber_id.take())
-            .collect()
     }
 }
 

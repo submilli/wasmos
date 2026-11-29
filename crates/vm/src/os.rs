@@ -145,7 +145,7 @@ impl WasmOs {
         Ok(hdr)
     }
 
-    /// Execute a previously registered VFS binary inside one `wasmtime::Store`.
+    /// Execute a previously registered VFS binary in an isolated [`Os`] (`1 Store per process`).
     pub async fn run_registered(
         &self,
         path: &str,
@@ -165,7 +165,7 @@ impl WasmOs {
             .await
     }
 
-    /// Execute `wasm_bytes` with `argv`, `env`, and `stdin` inside one `wasmtime::Store`.
+    /// Execute `wasm_bytes` with `argv`, `env`, and `stdin` in an isolated [`Os`].
     pub async fn run_command(
         &self,
         wasm_bytes: &[u8],
@@ -180,7 +180,7 @@ impl WasmOs {
             .await
     }
 
-    /// Boots a full interactive or batch VM from [`VmRunConfig`] inside a single `wasmtime::Store`.
+    /// Boots a full interactive or batch [`Os`] from [`VmRunConfig`] (`1 Store per process`).
     pub async fn run_vm(
         &self,
         mut config: VmRunConfig,

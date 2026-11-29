@@ -1,4 +1,5 @@
-//! Per-session [`Os`] + `Store` bootstrap, PID 1 registration, host event draining, and output collection.
+//! Per-session [`Os`] bootstrap, PID 1 [`ProcessVm`] registration, host event draining, and
+//! output collection (`docs/arch.md` §3.2, §3.3; `docs/arch-plan.md` M1-08).
 
 #![forbid(unsafe_code)]
 
@@ -17,14 +18,12 @@ use wasmos_kernel::state::{
 use wasmos_kernel::syscall::seam::SyscallBlockState;
 use wasmos_kernel::tty::{Tty, WinSize};
 use wasmos_kernel::vfs::{BaseImage, BindMount, Vfs, normalize_lexical};
-use wasmtime::{Module, Store};
+use wasmtime::Module;
 
 use crate::error::{KernelBug, RunOutput, VmInputEvent};
-use crate::loader::SpawnedImage;
+use crate::loader::PreparedProcessVm;
 use crate::os::{Os, WasmOs};
-use crate::state::{ProcessVm, StoreBudgetLimiter, StoreData, ThreadVm, VmState};
-
-const MAX_HOST_TO_WASM_ENTRY_DEPTH: usize = 128;
+use crate::process_vm::VmState;
 
 pub(crate) struct SessionInit<'a> {
     pub(crate) exe_path: &'a str,
@@ -76,7 +75,6 @@ impl<'a> SessionInit<'a> {
 pub(crate) struct SessionBootstrap {
     pub(crate) os: Arc<Os>,
     pub(crate) vm: VmState,
-    pub(crate) store: Store<StoreData>,
     pub(crate) net_wake_rx: mpsc::UnboundedReceiver<()>,
     pub(crate) root_fds: BTreeMap<i32, FdEntry>,
 }
@@ -128,7 +126,7 @@ fn init_root_fds(kernel: &mut KernelState, interactive_tty: bool) -> BTreeMap<i3
     ])
 }
 
-pub(crate) fn build_os_and_store(
+pub(crate) fn build_os(
     wasm_os: &WasmOs,
     init: &mut SessionInit<'_>,
     has_live_input: bool,
@@ -192,52 +190,25 @@ pub(crate) fn build_os_and_store(
     ));
     wasm_os.record_active_os(&os);
 
-    let limiter = StoreBudgetLimiter::new(Arc::clone(&os.budget));
-    let mut store = Store::new(os.engine(), StoreData::new(Arc::clone(&os), 1, 1, limiter));
-    store.limiter_async(|s| s.limiter_mut());
-    store.set_max_wasm_entry_depth(Some(MAX_HOST_TO_WASM_ENTRY_DEPTH));
-    store.set_epoch_deadline(1_000_000);
-    store.epoch_deadline_release_task_fiber(1);
-
     SessionBootstrap {
         os,
         vm: VmState::new(),
-        store,
         net_wake_rx,
         root_fds,
     }
 }
 
 pub(crate) fn register_pid1(
-    os: &Os,
+    os: &Arc<Os>,
     vm: &mut VmState,
     init: &SessionInit<'_>,
     root_fds: BTreeMap<i32, FdEntry>,
-    spawned: SpawnedImage,
-    root_fiber: u64,
+    prepared: PreparedProcessVm,
 ) -> Result<(), KernelBug> {
-    let is_dynamic = spawned.dyn_state.is_some();
-    vm.insert_thread(
-        os,
-        1,
-        ThreadVm {
-            fiber_id: Some(root_fiber),
-            entry_boot_ptr: None,
-            tls_base: spawned.tls_base,
-            stack_pointer: spawned.stack_pointer,
-            saved_sp: spawned.saved_sp,
-            dso_tls_bases: spawned.dso_tls_bases,
-        },
-    );
-    vm.insert_process(
-        os,
-        1,
-        ProcessVm {
-            module: init.module.clone(),
-            memory: spawned.memory,
-            dyn_state: spawned.dyn_state,
-        },
-    );
+    let is_dynamic = prepared.spawned.dyn_state.is_some();
+    let (kb_addr, brk_start) = (prepared.spawned.kb_addr, prepared.spawned.brk_start);
+    let pid1_vm = prepared.into_process_vm(os, 1, init.module.clone());
+    vm.insert_process(pid1_vm);
 
     let mut kernel = os.lock_kernel()?;
     kernel.threads.insert(
@@ -245,7 +216,7 @@ pub(crate) fn register_pid1(
         ThreadEntry {
             tid: 1,
             pid: 1,
-            kb_addr: spawned.kb_addr,
+            kb_addr,
             frame_buf_addr: None,
             extra_tls_vma: None,
             sig_blocked: 0,
@@ -277,7 +248,7 @@ pub(crate) fn register_pid1(
             wasm_bytes: Arc::clone(&init.wasm_bytes),
             is_dynamic,
             mem_id: 1,
-            brk_pos: spawned.brk_start,
+            brk_pos: brk_start,
             free_vmas: BTreeMap::new(),
             mmap_tails: BTreeMap::new(),
             shared_mmaps: BTreeMap::new(),
@@ -428,14 +399,8 @@ pub(crate) async fn wait_for_wakeup(
     Ok(true)
 }
 
-pub(crate) fn collect_run_output(
-    os: &Os,
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-) -> Result<RunOutput, KernelBug> {
-    for fid in vm.take_all_fibers(os) {
-        store.abort_task_fiber(fid);
-    }
+pub(crate) fn collect_run_output(os: &Os, vm: &mut VmState) -> Result<RunOutput, KernelBug> {
+    vm.shutdown_all();
     let k = os.lock_kernel()?;
     let w = k.zombies.get(&1).map_or(0, |z| z.wait_status);
     let exit_code = if (w & 0x7f) != 0 {

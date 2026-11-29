@@ -327,7 +327,7 @@ fn fault_boundary_prevents_guest_faults_and_raw_wasmtime_errors_from_escaping_sc
     let scheduler_rs = fs::read_to_string(root.join("crates/vm/src/scheduler.rs"))
         .unwrap_or_else(|e| panic!("read crates/vm/src/scheduler.rs: {e}"));
     assert!(
-        scheduler_rs.contains("async fn step_runnable_thread(")
+        scheduler_rs.contains("async fn step_process_vm(")
             && scheduler_rs.contains("-> Result<StepControl, KernelBug>"),
         "scheduler step functions must return `Result<StepControl, KernelBug>` so guest faults cannot escape"
     );
@@ -399,8 +399,8 @@ fn os_object_owns_kernel_lock_and_store_data_is_minimal_and_vm_private() {
     let allowed_store_data_readers: BTreeSet<&str> = BTreeSet::from([
         "crates/vm/src/linker.rs",
         "crates/vm/src/memory.rs",
+        "crates/vm/src/process_vm.rs",
         "crates/vm/src/scheduler.rs",
-        "crates/vm/src/session.rs",
         "crates/vm/src/state.rs",
     ]);
     let mut all_src_files = Vec::new();

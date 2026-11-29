@@ -1,5 +1,5 @@
-//! Async `dlopen` handler: existing-DSO lookup, `RTLD_GLOBAL` promotion, VMA allocation,
-//! transactional batch instantiation, and rollback on link failure.
+//! Async `dlopen` handler on a [`ProcessVm`]: existing-DSO lookup, `RTLD_GLOBAL` promotion,
+//! VMA allocation, transactional batch instantiation, and rollback on link failure.
 
 #![forbid(unsafe_code)]
 
@@ -10,18 +10,19 @@ use wasmos_kernel::dylink::{
     resolve_shared_library,
 };
 use wasmos_kernel::mm::{insert_free_vma, take_free_vma};
-use wasmtime::{Linker, Memory, Store};
+use wasmtime::{Memory, Store};
 
 use super::batch::{BatchLinkConfig, DsoBatchItem, instantiate_and_link_dso_batch};
 use super::dlfcn::{write_ctors_out, write_dl_err};
 use super::reloc::zero_dirty_range;
 use super::topo::{DiscoveredDso, TopoRoot, collect_needed_topological};
 use crate::error::{GuestFault, KernelBug};
-use crate::fault::{StepControl, VmError, VmResult, classify_resource_error};
+use crate::fault::{VmError, VmResult, classify_resource_error};
 use crate::lifecycle::finish_process;
 use crate::memory::{WASM_PAGE_SIZE, align_up_pow2, bytes_to_pages, kernel_memory_grow_async};
 use crate::os::Os;
-use crate::state::{DynamicProcessVm, StoreData, VmState};
+use crate::process_vm::{PostStep, ProcessVm};
+use crate::state::{DynamicProcessVm, StoreData};
 
 type DiscoveredDlopen = (Vec<DiscoveredDso>, DynamicProcessVm, Vec<i64>);
 
@@ -36,60 +37,61 @@ fn finish_dlopen(os: &Os, tid: i32, res: i64) -> Result<(), KernelBug> {
 
 pub(crate) async fn handle_dlopen_request(
     os: &Os,
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
+    mut proc_vm: Box<ProcessVm>,
     tid: i32,
     req: DlopenRequest,
-) -> Result<StepControl, KernelBug> {
-    let Some(mem) = vm.get_proc(pid).map(|vp| vp.memory) else {
-        finish_dlopen(os, tid, -1)?;
-        return Ok(StepControl::Continue);
-    };
+) -> Result<PostStep, KernelBug> {
+    let mem = proc_vm.memory;
 
     // Case 1: `dlopen(NULL, flags)` -> return handle `1` (main program) and any un-run initial ctors.
     let Some(raw_path) = req.path.clone() else {
-        handle_dlopen_null(os, vm, store, pid, tid, mem, &req)?;
-        return Ok(StepControl::Continue);
+        handle_dlopen_null(os, &mut proc_vm, tid, mem, &req)?;
+        return Ok(PostStep::Keep(proc_vm));
     };
 
     let is_global = (req.flags & RTLD_GLOBAL) != 0;
     let is_noload = (req.flags & RTLD_NOLOAD) != 0;
 
-    if let Some((idx, handle)) = find_already_loaded(os, vm, pid, &raw_path)? {
+    if let Some((idx, handle)) = find_already_loaded(os, &proc_vm, &raw_path)? {
         if is_global {
-            promote_dso_global_scope(vm, pid, idx);
+            promote_dso_global_scope(&mut proc_vm, idx);
         }
-        write_ctors_out(store, mem, req.ctors_buf, req.ctors_cap, &[]);
+        write_ctors_out(&mut proc_vm.store, mem, req.ctors_buf, req.ctors_cap, &[]);
         finish_dlopen(os, tid, i64::try_from(handle).unwrap_or(1))?;
-        return Ok(StepControl::Continue);
+        return Ok(PostStep::Keep(proc_vm));
     }
 
     if is_noload {
-        write_ctors_out(store, mem, req.ctors_buf, req.ctors_cap, &[]);
+        write_ctors_out(&mut proc_vm.store, mem, req.ctors_buf, req.ctors_cap, &[]);
         finish_dlopen(os, tid, 0)?;
-        return Ok(StepControl::Continue);
+        return Ok(PostStep::Keep(proc_vm));
     }
 
-    let Some(discovered_res) = discover_dlopen_batch(os, vm, pid, tid, &raw_path)? else {
-        return Ok(StepControl::Continue);
+    let Some(discovered_res) = discover_dlopen_batch(os, &mut proc_vm, tid, &raw_path)? else {
+        write_dl_err(
+            &mut proc_vm.store,
+            mem,
+            req.err_buf,
+            req.err_cap,
+            "Dynamic loading not supported in static binary",
+        );
+        finish_dlopen(os, tid, -1)?;
+        return Ok(PostStep::Keep(proc_vm));
     };
     let (discovered, dyn_state, cur_tls_bases) = match discovered_res {
         Ok(v) => v,
         Err(VmError::Bug(bug)) => return Err(bug),
         Err(VmError::Guest(fault)) => {
-            write_dl_err(store, mem, req.err_buf, req.err_cap, fault.message());
+            write_dl_err(&mut proc_vm.store, mem, req.err_buf, req.err_cap, fault.message());
             finish_dlopen(os, tid, 0)?;
-            return Ok(StepControl::Continue);
+            return Ok(PostStep::Keep(proc_vm));
         }
     };
 
     load_discovered_dlopen(
         os,
-        vm,
-        os.linker(),
-        store,
-        (pid, tid, mem),
+        proc_vm,
+        tid,
         &raw_path,
         &req,
         (discovered, dyn_state, cur_tls_bases),
@@ -97,37 +99,33 @@ pub(crate) async fn handle_dlopen_request(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn load_discovered_dlopen(
     os: &Os,
-    vm: &mut VmState,
-    linker: &Linker<StoreData>,
-    store: &mut Store<StoreData>,
-    (pid, tid, mem): (i32, i32, Memory),
+    mut proc_vm: Box<ProcessVm>,
+    tid: i32,
     raw_path: &str,
     req: &DlopenRequest,
     (discovered, mut dyn_state, mut cur_tls_bases): DiscoveredDlopen,
-) -> Result<StepControl, KernelBug> {
+) -> Result<PostStep, KernelBug> {
+    let pid = proc_vm.pid;
+    let mem = proc_vm.memory;
     let is_global = (req.flags & RTLD_GLOBAL) != 0;
     let strict_now = (req.flags & RTLD_NOW) != 0;
     let (rel_offsets, needed_pages, alloc_bytes) = compute_dlopen_vma_layout(&discovered);
     let region_base =
-        match alloc_dlopen_region(os, store, pid, mem, needed_pages, alloc_bytes).await {
+        match alloc_dlopen_region(os, &mut proc_vm.store, pid, mem, needed_pages, alloc_bytes).await
+        {
             Ok(base) => base,
             Err(VmError::Bug(bug)) => {
-                if let Some(vp) = vm.get_proc_mut(pid) {
-                    vp.dyn_state = Some(dyn_state);
-                }
+                proc_vm.dyn_state = Some(dyn_state);
                 return Err(bug);
             }
             Err(VmError::Guest(fault)) => {
-                if let Some(vp) = vm.get_proc_mut(pid) {
-                    vp.dyn_state = Some(dyn_state);
-                }
+                proc_vm.dyn_state = Some(dyn_state);
                 let msg = format!("Out of memory loading {raw_path}: {}", fault.message());
-                write_dl_err(store, mem, req.err_buf, req.err_cap, &msg);
+                write_dl_err(&mut proc_vm.store, mem, req.err_buf, req.err_cap, &msg);
                 finish_dlopen(os, tid, 0)?;
-                return Ok(StepControl::Continue);
+                return Ok(PostStep::Keep(proc_vm));
             }
         };
 
@@ -157,8 +155,8 @@ async fn load_discovered_dlopen(
         strict_now,
     };
     match instantiate_and_link_dso_batch(
-        linker,
-        store,
+        os.linker(),
+        &mut proc_vm.store,
         &mut dyn_state,
         batch,
         cfg,
@@ -167,76 +165,68 @@ async fn load_discovered_dlopen(
     .await
     {
         Err(VmError::Bug(bug)) => {
-            rollback_dlopen_batch(os, vm, pid, dyn_state, prev, (region_base, alloc_bytes))?;
+            rollback_dlopen_batch(os, &mut proc_vm, dyn_state, prev, (region_base, alloc_bytes))?;
             Err(bug)
         }
         Err(VmError::Guest(GuestFault::TrapSignal { signal, .. })) => {
-            rollback_dlopen_batch(os, vm, pid, dyn_state, prev, (region_base, alloc_bytes))?;
-            finish_process(os, vm, store, pid, i32::from(signal)).await?;
-            Ok(if pid == 1 {
-                StepControl::ExitPid1
-            } else {
-                StepControl::Continue
-            })
+            rollback_dlopen_batch(os, &mut proc_vm, dyn_state, prev, (region_base, alloc_bytes))?;
+            finish_process(os, proc_vm, i32::from(signal))
         }
         Err(VmError::Guest(fault)) => {
-            rollback_dlopen_batch(os, vm, pid, dyn_state, prev, (region_base, alloc_bytes))?;
-            write_dl_err(store, mem, req.err_buf, req.err_cap, fault.message());
+            rollback_dlopen_batch(os, &mut proc_vm, dyn_state, prev, (region_base, alloc_bytes))?;
+            write_dl_err(&mut proc_vm.store, mem, req.err_buf, req.err_cap, fault.message());
             finish_dlopen(os, tid, 0)?;
-            Ok(StepControl::Continue)
+            Ok(PostStep::Keep(proc_vm))
         }
         Ok(new_indices) => {
-            let ctor_slots = commit_dlopen_batch(vm, pid, tid, dyn_state, cur_tls_bases, &new_indices);
-            write_ctors_out(store, mem, req.ctors_buf, req.ctors_cap, &ctor_slots);
+            let ctor_slots =
+                commit_dlopen_batch(&mut proc_vm, tid, dyn_state, cur_tls_bases, &new_indices);
+            write_ctors_out(&mut proc_vm.store, mem, req.ctors_buf, req.ctors_cap, &ctor_slots);
             finish_dlopen(os, tid, i64::try_from(root_handle).unwrap_or(1))?;
-            Ok(StepControl::Continue)
+            Ok(PostStep::Keep(proc_vm))
         }
     }
 }
 
 fn handle_dlopen_null(
     os: &Os,
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
+    proc_vm: &mut ProcessVm,
     tid: i32,
     mem: Memory,
     req: &DlopenRequest,
 ) -> Result<(), KernelBug> {
+    let Some(ds) = &mut proc_vm.dyn_state else {
+        write_dl_err(
+            &mut proc_vm.store,
+            mem,
+            req.err_buf,
+            req.err_cap,
+            "Dynamic loading not supported in static binary",
+        );
+        return finish_dlopen(os, tid, -1);
+    };
     let mut pending_ctors = Vec::new();
-    if let Some(vp) = vm.get_proc_mut(pid) {
-        let Some(ds) = &mut vp.dyn_state else {
-            write_dl_err(
-                store,
-                mem,
-                req.err_buf,
-                req.err_cap,
-                "Dynamic loading not supported in static binary",
-            );
-            return finish_dlopen(os, tid, -1);
-        };
-        for m in &mut ds.modules {
-            if !m.ctors_ran {
-                m.ctors_ran = true;
-                if let Some(slot) = m.ctor_slot {
-                    pending_ctors.push(slot);
-                }
+    for m in &mut ds.modules {
+        if !m.ctors_ran {
+            m.ctors_ran = true;
+            if let Some(slot) = m.ctor_slot {
+                pending_ctors.push(slot);
             }
         }
     }
-    write_ctors_out(store, mem, req.ctors_buf, req.ctors_cap, &pending_ctors);
+    write_ctors_out(&mut proc_vm.store, mem, req.ctors_buf, req.ctors_cap, &pending_ctors);
     finish_dlopen(os, tid, 1)
 }
 
 fn find_already_loaded(
     os: &Os,
-    vm: &VmState,
-    pid: i32,
+    proc_vm: &ProcessVm,
     raw_path: &str,
 ) -> Result<Option<(usize, u64)>, KernelBug> {
-    let Some(ds) = vm.get_proc(pid).and_then(|vp| vp.dyn_state.as_ref()) else {
+    let Some(ds) = proc_vm.dyn_state.as_ref() else {
         return Ok(None);
     };
+    let pid = proc_vm.pid;
     let resolved_opt = {
         let kernel = os.lock_kernel()?;
         let Some(p) = kernel.processes.get(&pid) else {
@@ -263,8 +253,8 @@ fn find_already_loaded(
     Ok(ds.modules.get(idx).map(|m| (idx, m.handle)))
 }
 
-fn promote_dso_global_scope(vm: &mut VmState, pid: i32, idx: usize) {
-    if let Some(ds) = vm.get_proc_mut(pid).and_then(|vp| vp.dyn_state.as_mut()) {
+fn promote_dso_global_scope(proc_vm: &mut ProcessVm, idx: usize) {
+    if let Some(ds) = proc_vm.dyn_state.as_mut() {
         for dep_i in ds.build_local_search_order(idx) {
             if let Some(m) = ds.modules.get_mut(dep_i) {
                 m.global_scope = true;
@@ -286,14 +276,14 @@ struct DlopenSearchEnv {
 
 fn discover_dlopen_batch(
     os: &Os,
-    vm: &mut VmState,
-    pid: i32,
+    proc_vm: &mut ProcessVm,
     tid: i32,
     raw_path: &str,
 ) -> Result<Option<VmResult<DiscoveredDlopen>>, KernelBug> {
-    let Some(ds) = vm.get_proc(pid).and_then(|vp| vp.dyn_state.as_ref()) else {
+    let Some(ds) = proc_vm.dyn_state.as_ref() else {
         return Ok(None);
     };
+    let pid = proc_vm.pid;
     let cwd_opt = {
         let kernel = os.lock_kernel()?;
         kernel.processes.get(&pid).map(|p| p.cwd.clone())
@@ -317,17 +307,17 @@ fn discover_dlopen_batch(
         main_rpaths,
         loaded_pairs,
     };
-    Ok(Some(discover_dlopen_inner(os, vm, pid, tid, raw_path, &env)))
+    Ok(Some(discover_dlopen_inner(os, proc_vm, tid, raw_path, &env)))
 }
 
 fn discover_dlopen_inner(
     os: &Os,
-    vm: &mut VmState,
-    pid: i32,
+    proc_vm: &mut ProcessVm,
     tid: i32,
     raw_path: &str,
     env: &DlopenSearchEnv,
 ) -> VmResult<DiscoveredDlopen> {
+    let pid = proc_vm.pid;
     let (norm_path, root_vec) = {
         let kernel = os.lock_kernel()?;
         let view = kernel.build_proc_view_for(pid);
@@ -372,11 +362,11 @@ fn discover_dlopen_inner(
                 .any(|(lp, ls)| lp == cand_path || (!cand_so.is_empty() && ls == cand_so))
         },
     )?;
-    let ds = vm
-        .get_proc_mut(pid)
-        .and_then(|vp| vp.dyn_state.take())
+    let ds = proc_vm
+        .dyn_state
+        .take()
         .ok_or(KernelBug::Invariant("missing dynamic state on dlopen"))?;
-    let t_bases = vm
+    let t_bases = proc_vm
         .get_thread(tid)
         .map_or_else(Vec::new, |tv| tv.dso_tls_bases.clone());
     Ok((list, ds, t_bases))
@@ -425,19 +415,17 @@ async fn alloc_dlopen_region(
 
 fn rollback_dlopen_batch(
     os: &Os,
-    vm: &mut VmState,
-    pid: i32,
+    proc_vm: &mut ProcessVm,
     mut dyn_state: DynamicProcessVm,
     (prev_mod_len, prev_extra_len, prev_next_handle): (usize, usize, u64),
     (region_base, alloc_bytes): (u64, u64),
 ) -> Result<(), KernelBug> {
+    let pid = proc_vm.pid;
     dyn_state.modules.truncate(prev_mod_len);
     dyn_state.global_order.retain(|&idx| idx < prev_mod_len);
     dyn_state.extra_table_slots.truncate(prev_extra_len);
     dyn_state.next_handle = prev_next_handle;
-    if let Some(vp) = vm.get_proc_mut(pid) {
-        vp.dyn_state = Some(dyn_state);
-    }
+    proc_vm.dyn_state = Some(dyn_state);
     let mut kernel = os.lock_kernel()?;
     if let Some(p) = kernel.processes.get_mut(&pid) {
         insert_free_vma(&mut p.free_vmas, region_base, alloc_bytes);
@@ -446,8 +434,7 @@ fn rollback_dlopen_batch(
 }
 
 fn commit_dlopen_batch(
-    vm: &mut VmState,
-    pid: i32,
+    proc_vm: &mut ProcessVm,
     tid: i32,
     mut dyn_state: DynamicProcessVm,
     cur_tls_bases: Vec<i64>,
@@ -464,11 +451,9 @@ fn commit_dlopen_batch(
             }
         }
     }
-    if let Some(tv) = vm.get_thread_mut(tid) {
+    if let Some(tv) = proc_vm.get_thread_mut(tid) {
         tv.dso_tls_bases = cur_tls_bases;
     }
-    if let Some(vp) = vm.get_proc_mut(pid) {
-        vp.dyn_state = Some(dyn_state);
-    }
+    proc_vm.dyn_state = Some(dyn_state);
     ctor_slots
 }

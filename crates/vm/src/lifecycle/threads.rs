@@ -1,4 +1,4 @@
-//! Thread creation (`SYS_thread_clone`) and entry-fiber spawning for static and dynamic processes.
+//! Thread creation (`SYS_thread_clone`) and entry-fiber spawning inside a [`ProcessVm`]'s `Store`.
 
 #![forbid(unsafe_code)]
 
@@ -11,7 +11,7 @@ use wasmtime::{Global, Instance, Linker, Memory, Module, Store, TypedFunc, Val};
 use super::{build_thread_entry, finish_process};
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{
-    StepControl, VmError, VmResult, classify_resource_error, classify_wasm_exec_error,
+    VmError, VmResult, classify_resource_error, classify_wasm_exec_error,
 };
 use crate::loader::{extract_process_globals, instantiate_with_memory};
 use crate::memory::{
@@ -19,7 +19,8 @@ use crate::memory::{
     kernel_memory_grow_async,
 };
 use crate::os::Os;
-use crate::state::{DynamicProcessVm, StoreData, ThreadVm, VmState};
+use crate::process_vm::{PostStep, ProcessVm, ThreadVm};
+use crate::state::{DynamicProcessVm, StoreData};
 
 type DsoTlsInitSpec = (Option<Global>, u64, u64, Option<TypedFunc<i64, ()>>);
 
@@ -62,21 +63,19 @@ struct ClonedThreadVmInit {
     dso_tls_bases: Vec<i64>,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn init_dynamic_cloned_thread(
     os: &Os,
-    vm: &VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
-    mem: Memory,
+    proc_vm: &mut ProcessVm,
     wasm_tls: u64,
     frame_buf_start: u64,
     sp_i64: i64,
     boot_ptr: i64,
 ) -> VmResult<ClonedThreadVmInit> {
+    let pid = proc_vm.pid;
+    let mem = proc_vm.memory;
     let kb_addr = frame_buf_start;
     init_kernel_block_at(
-        &mut *store,
+        &mut proc_vm.store,
         mem,
         kb_addr,
         frame_buf_start.saturating_add(kernel_block::BYTES),
@@ -84,10 +83,7 @@ async fn init_dynamic_cloned_thread(
     )?;
 
     let (stack_pointer, kernel_block_ptr, thread_entry_idx, dso_tls_specs, libc_instance) = {
-        let vp = vm
-            .get_proc(pid)
-            .ok_or(KernelBug::Invariant("missing process VM on thread clone"))?;
-        let ds = vp
+        let ds = proc_vm
             .dyn_state
             .as_ref()
             .ok_or(KernelBug::Invariant("missing dynamic state on thread clone"))?;
@@ -124,10 +120,10 @@ async fn init_dynamic_cloned_thread(
                 .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes))
         };
         let base = if let Some(addr) = reused {
-            zero_dirty_range(&mut *store, mem, addr, alloc_bytes);
+            zero_dirty_range(&mut proc_vm.store, mem, addr, alloc_bytes);
             addr
         } else {
-            let old_pages = kernel_memory_grow_async(store, mem, pages)
+            let old_pages = kernel_memory_grow_async(&mut proc_vm.store, mem, pages)
                 .await
                 .map_err(classify_resource_error)?;
             old_pages.saturating_mul(WASM_PAGE_SIZE)
@@ -137,6 +133,7 @@ async fn init_dynamic_cloned_thread(
         (0, None)
     };
 
+    let store = &mut proc_vm.store;
     let init_res: VmResult<(Vec<i64>, u64)> = async {
         let mut dso_tls_bases = Vec::with_capacity(dso_tls_specs.len());
         for (idx, (tls_global_opt, tls_sz, tls_al, init_fn_opt)) in
@@ -277,21 +274,17 @@ fn fail_thread_clone(
     Ok(())
 }
 
-/// Spawns a new OS thread inside `pid`'s shared linear memory (`SYS_thread_clone`).
+/// Spawns a new OS thread inside `proc_vm`'s linear memory and `Store` (`SYS_thread_clone`).
 pub(crate) async fn spawn_cloned_thread(
     os: &Os,
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
+    mut proc_vm: Box<ProcessVm>,
     parent_tid: i32,
     req: ThreadCloneRequest,
-) -> Result<StepControl, KernelBug> {
-    let (module, mem, is_dynamic) = {
-        let vp = vm
-            .get_proc(pid)
-            .ok_or(KernelBug::Invariant("missing process VM on thread clone"))?;
-        (vp.module.clone(), vp.memory, vp.dyn_state.is_some())
-    };
+) -> Result<PostStep, KernelBug> {
+    let pid = proc_vm.pid;
+    let mem = proc_vm.memory;
+    let module = proc_vm.module.clone();
+    let is_dynamic = proc_vm.dyn_state.is_some();
     let parent_blocked = os
         .lock_kernel()?
         .threads
@@ -300,7 +293,7 @@ pub(crate) async fn spawn_cloned_thread(
 
     let boot_u64 = u64::from_ne_bytes(req.boot_ptr.to_ne_bytes());
     let wasm_tls = {
-        let mut slice_mem = SliceGuestMem(mem.data_mut(&mut *store));
+        let mut slice_mem = SliceGuestMem(mem.data_mut(&mut proc_vm.store));
         let tls = slice_mem.read_u64(boot_u64.saturating_add(16)).unwrap_or(0);
         if tls != 0 {
             let _ = slice_mem.write_u64(boot_u64.saturating_add(16), 0);
@@ -315,18 +308,18 @@ pub(crate) async fn spawn_cloned_thread(
             .and_then(|p| take_free_vma(&mut p.free_vmas, FORK_FRAME_BUF_BYTES))
     };
     let frame_buf_start = if let Some(addr) = reused_fb {
-        zero_dirty_range(&mut *store, mem, addr, FORK_FRAME_BUF_BYTES);
+        zero_dirty_range(&mut proc_vm.store, mem, addr, FORK_FRAME_BUF_BYTES);
         addr
     } else {
         let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
-        match kernel_memory_grow_async(store, mem, fb_pages).await {
+        match kernel_memory_grow_async(&mut proc_vm.store, mem, fb_pages).await {
             Ok(old_pages) => old_pages.saturating_mul(WASM_PAGE_SIZE),
             Err(e) => {
                 return match classify_resource_error(e) {
                     VmError::Bug(bug) => Err(bug),
                     VmError::Guest(fault) => {
                         fail_thread_clone(os, pid, parent_tid, None, &fault)?;
-                        Ok(StepControl::Continue)
+                        Ok(PostStep::Keep(proc_vm))
                     }
                 };
             }
@@ -337,10 +330,7 @@ pub(crate) async fn spawn_cloned_thread(
     let init_res = if is_dynamic {
         init_dynamic_cloned_thread(
             os,
-            vm,
-            store,
-            pid,
-            mem,
+            &mut proc_vm,
             wasm_tls,
             frame_buf_start,
             sp_i64,
@@ -350,7 +340,7 @@ pub(crate) async fn spawn_cloned_thread(
     } else {
         init_static_cloned_thread(
             os.linker(),
-            store,
+            &mut proc_vm.store,
             module,
             mem,
             wasm_tls,
@@ -365,21 +355,15 @@ pub(crate) async fn spawn_cloned_thread(
         Ok(v) => v,
         Err(VmError::Bug(bug)) => return Err(bug),
         Err(VmError::Guest(GuestFault::TrapSignal { signal, .. })) => {
-            finish_process(os, vm, store, pid, i32::from(signal)).await?;
-            return Ok(if pid == 1 {
-                StepControl::ExitPid1
-            } else {
-                StepControl::Continue
-            });
+            return finish_process(os, proc_vm, i32::from(signal));
         }
         Err(VmError::Guest(fault)) => {
             fail_thread_clone(os, pid, parent_tid, Some(frame_buf_start), &fault)?;
-            return Ok(StepControl::Continue);
+            return Ok(PostStep::Keep(proc_vm));
         }
     };
 
-    vm.insert_thread(
-        os,
+    proc_vm.insert_thread(
         req.child_tid,
         ThreadVm {
             fiber_id: Some(init.child_fiber),
@@ -411,7 +395,7 @@ pub(crate) async fn spawn_cloned_thread(
     }
     k.enqueue_runnable(req.child_tid);
     k.enqueue_runnable(parent_tid);
-    Ok(StepControl::Continue)
+    Ok(PostStep::Keep(proc_vm))
 }
 
 /// Spawns a task fiber invoking `_start()` or `__submilli_thread_start(boot_ptr)` on `instance`.

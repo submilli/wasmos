@@ -97,10 +97,10 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | M1-05 | The fault boundary | M | — | M1-01 | `done` |
 | M1-06 | The OS object holds the kernel | M | — | M1-04 | `done` |
 | M1-07 | Shared Linker and explicit imports | S | — | M1-04 | `done` |
-| M1-08 | Process VMs | L | Fable 5.2 | M1-06, M1-07 | `ready` |
-| M1-09 | Fork into a new Store | M | Fable 5.2 | M1-08 | `waiting` |
-| M1-10 | Exec builds before it destroys | M | Opus 5.5 | M1-08 | `waiting` |
-| M1-11 | Remove what one Store needed | S | Opus 5.5 | M1-08 | `waiting` |
+| M1-08 | Process VMs | L | — | M1-06, M1-07 | `done` |
+| M1-09 | Fork into a new Store | M | Fable 5.2 | M1-08 | `ready` |
+| M1-10 | Exec builds before it destroys | M | Opus 5.5 | M1-08 | `ready` |
+| M1-11 | Remove what one Store needed | S | Opus 5.5 | M1-08 | `ready` |
 | M1-12 | Leak gate | S | Opus 5.5 | M1-09, M1-10 | `waiting` |
 
 **M2 — vCPUs**
@@ -124,7 +124,7 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
 | M3-01 | Address spaces as VMAs | L | Opus 5.5 | M1-03 | `ready` |
-| M3-02 | `hostmem`: kernel-owned address spaces | L | Fable 5.2 | M1-08 | `waiting` |
+| M3-02 | `hostmem`: kernel-owned address spaces | L | Fable 5.2 | M1-08 | `ready` |
 | M3-03 | Fault-safe bulk memory operations | M | Fable 5.2 | M3-02 | `waiting` |
 | M3-04 | Enforced protection | M | Fable 5.2 | M3-01, M3-03 | `waiting` |
 | M3-05 | Commit accounting and the limit policy | M | Opus 5.5 | M3-04 | `waiting` |
@@ -159,7 +159,7 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
-| M5-01 | Thread context in the VM | M | Fable 5.2 | M1-08 | `waiting` |
+| M5-01 | Thread context in the VM | M | Fable 5.2 | M1-08 | `ready` |
 | M5-02 | Futex table | M | Fable 5.2 | M2-01 | `waiting` |
 | M5-03 | Signals, complete | L | Fable 5.2 | M0-11, M2-01 | `waiting` |
 | M5-04 | Timers | M | Opus 5.5 | M2-04 | `waiting` |
@@ -620,6 +620,11 @@ Repo: K · Depends: M1-04 · Model: Opus 5.5
 Repo: K · Depends: M1-06, M1-07 · Model: Fable 5.2
 - **Do:** Introduce the process VM: one Store per process. Spawn and exec create one; exit drops it. The scheduler loop iterates over process VMs, still on one vCPU.
 - **Done when:** each live process has its own Store; a finished process leaves none behind.
+- **Outcome:** done on 2026-11-29.
+  - **One `Store` per `ProcessVm` (`crates/vm/src/process_vm.rs`, `os_instance.rs`, `state.rs`, `memory.rs`):** introduced `ProcessVm` owning its dedicated `wasmtime::Store<StoreData>`, `Memory`, `Module`, `DynamicProcessVm`, and per-process `ThreadVm` table + runnable-thread deque, removing the OS-wide `Store` from `SessionBootstrap` and eliminating cross-process `free_memories` / `recycle_memory_slot` pooling. `StoreData` construction/drop tracks exact live `Store` counts (`Os::live_store_count`, `Os::process_store_id`, `Os::process_vm_pids`), and `ProcessVm::drop` aborts remaining fibers, unregisters step handles, and drops `Store<StoreData>` + `StoreBudgetLimiter` so all linear-memory, table, instance, and GC reservations return immediately on exit or `execve`.
+  - **Spawn, exec, fork, and teardown (`crates/vm/src/loader.rs`, `validate.rs`, `lifecycle/`, `dylink/`):** unified initial PID 1 boot, `SYS_spawn`, and `SYS_execve` onto `spawn_image_into_new_store` (`PreparedProcessVm`), building child `fork` `ProcessVm`s (static and `dylink.0`) into their own fresh `Store`s, and dropping `ProcessVm` synchronously in `finish_process` before recording `ZombieChild` so un-reaped zombies hold zero `Store`s.
+  - **1-vCPU `ProcessVm` scheduler (`crates/vm/src/scheduler.rs`, `session.rs`):** refactored the scheduler loop onto `next_runnable_process_vm` + `step_process_vm` (`PostStep::Keep` / `PostStep::ProcessExited`), scheduling queued `ProcessVm`s round-robin and runnable threads round-robin within each `ProcessVm` (arch §4.2, §4.7).
+  - **Verification (`crates/vm/tests/process_vms.rs`, `process_vms_sched_churn.rs`, `architecture_guards.rs`):** verified pairwise-distinct `Store`s across spawned and forked live processes, immediate `Store` and budget reclamation when processes become un-reaped zombies or `execve` after growing memory, round-robin fairness between multi-threaded and single-threaded processes, and 2,600 sequential 4-module `dylink.0` spawns (10,400 Wasm instances, exceeding Wasmtime's 10,000 single-`Store` cap) inside a 32 MiB OS budget with zero leaked `Store`s or budget bytes. `M1-09`, `M1-10`, `M1-11`, `M3-02`, and `M5-01` are now `ready`.
 
 ### M1-09 · Fork into a new Store `M`
 Repo: K · Depends: M1-08 · Model: Fable 5.2

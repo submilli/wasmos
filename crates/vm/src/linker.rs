@@ -12,6 +12,7 @@ use std::sync::{Arc, MutexGuard};
 use wasmos_abi::syscalls::{LINUX_MODULE, SYSCALL_SPECS, WasmScalar, nr};
 use wasmos_abi::{Errno, PAGE_SIZE};
 use wasmos_kernel::mem::SliceGuestMem;
+use wasmos_kernel::signal::SIGILL;
 use wasmos_kernel::signal::delivery::publish_pending_mem;
 use wasmos_kernel::state::KernelState;
 use wasmos_kernel::syscall::dispatch::{
@@ -21,14 +22,15 @@ use wasmos_kernel::syscall::seam::{
     SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome, begin_syscall,
     finish_control_return, run_handler_step,
 };
-use wasmtime::{Caller, Engine, FuncType, Linker, Memory, Store, Val, ValType};
+use wasmtime::{Caller, Engine, FuncType, Linker, Memory, Val, ValType};
 
 use crate::error::KernelBug;
 use crate::fault::{HostTrap, VmError};
 use crate::memory::{kernel_memory_grow_on_fiber, with_os_kernel_and_mem};
 use crate::os::Os;
 use crate::os_instance::PendingDlfcn;
-use crate::state::{StoreData, VmState};
+use crate::process_vm::ProcessVm;
+use crate::state::StoreData;
 
 fn val_to_raw_u64(v: &Val) -> u64 {
     match v {
@@ -275,6 +277,9 @@ fn run_syscall(
         let d = caller.data();
         (Arc::clone(d.os()), d.pid(), d.current_tid())
     };
+    if pid <= 0 {
+        return Err(HostTrap::FaultSignal(SIGILL).into());
+    }
     let sp = if needs_sp {
         os.thread_stack_pointer(tid)
             .and_then(|g| g.get(&mut *caller).i64())
@@ -385,29 +390,25 @@ fn register_syscalls(linker: &mut Linker<StoreData>) -> Result<(), KernelBug> {
 }
 
 /// Publishes `signal_pending` before stepping `tid`'s fiber and arms an engine-safepoint poll
-/// on `store` when an unmasked handled signal is deliverable while `STATE_RUNNING` (`M0-20`).
+/// on `proc_vm.store` when an unmasked handled signal is deliverable while `STATE_RUNNING`
+/// (`M0-20`, `M1-08`).
 pub(crate) fn prepare_step(
     os: &Os,
-    vm: &VmState,
-    store: &mut Store<StoreData>,
-    pid: i32,
+    proc_vm: &mut ProcessVm,
     tid: i32,
 ) -> Result<(), KernelBug> {
-    let want_poll = if let Some(mem) = vm.get_proc(pid).map(|p| p.memory) {
-        with_os_kernel_and_mem(os, store, mem, |kernel, slice_mem| {
-            publish_pending_mem(kernel, slice_mem, tid)
-        })?
-    } else {
-        false
-    };
+    let mem = proc_vm.memory;
+    let want_poll = with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
+        publish_pending_mem(kernel, slice_mem, tid)
+    })?;
 
     if want_poll {
-        store.set_epoch_deadline(1);
+        proc_vm.store.set_epoch_deadline(1);
         os.engine().increment_epoch();
-        store.request_signal_poll();
+        proc_vm.store.request_signal_poll();
     } else {
-        store.clear_signal_poll();
-        store.set_epoch_deadline(1);
+        proc_vm.store.clear_signal_poll();
+        proc_vm.store.set_epoch_deadline(1);
     }
     Ok(())
 }

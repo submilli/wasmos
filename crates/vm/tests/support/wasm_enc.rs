@@ -5,6 +5,7 @@
 use wasmos_abi::TargetHeader;
 
 pub(crate) struct HelperFunc {
+    pub(crate) export_name: Option<&'static str>,
     pub(crate) params: Vec<u8>,
     pub(crate) results: Vec<u8>,
     pub(crate) locals: Vec<(u32, u8)>,
@@ -160,8 +161,18 @@ pub(crate) fn encode_wasm_module(
 
     // Section 7: Exports
     let start_fn_idx = u64::try_from(syscalls.len()).unwrap_or(0);
+    let named_helpers: Vec<(u64, &'static str)> = extra_funcs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, hf)| {
+            hf.export_name
+                .map(|n| (start_fn_idx.saturating_add(u64::try_from(i).unwrap_or(0)).saturating_add(1), n))
+        })
+        .collect();
     let mut exps = Vec::new();
-    let exp_count = 3_u64.saturating_add(u64::from(!table_funcs.is_empty()));
+    let exp_count = 3_u64
+        .saturating_add(u64::from(!table_funcs.is_empty()))
+        .saturating_add(u64::try_from(named_helpers.len()).unwrap_or(0));
     push_uleb(&mut exps, exp_count);
     for (name, kind, idx) in [
         ("_start", 0x00_u8, start_fn_idx),
@@ -171,6 +182,11 @@ pub(crate) fn encode_wasm_module(
         push_str(&mut exps, name);
         exps.push(kind);
         push_uleb(&mut exps, idx);
+    }
+    for (fn_idx, name) in named_helpers {
+        push_str(&mut exps, name);
+        exps.push(0x00);
+        push_uleb(&mut exps, fn_idx);
     }
     if !table_funcs.is_empty() {
         push_str(&mut exps, "__indirect_function_table");

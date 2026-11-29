@@ -1,4 +1,5 @@
-//! Wasmtime linear memory pool, kernel-block helpers, and locked [`Os`] + [`SliceGuestMem`] adapter.
+//! Per-process Wasmtime linear memory allocation, kernel-block helpers, and locked
+//! [`Os`] + [`SliceGuestMem`] adapter.
 
 #![forbid(unsafe_code)]
 
@@ -10,12 +11,11 @@ use wasmtime::{Caller, Memory, MemoryType, MemoryTypeBuilder, Store};
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmResult, classify_resource_error};
 use crate::os::Os;
-use crate::state::{StoreData, VmState};
+use crate::state::StoreData;
 
 pub(crate) const WASM_PAGE_SIZE: u64 = PAGE_SIZE;
 pub(crate) const WASM_PAGE_SHIFT: u32 = PAGE_SHIFT;
 pub(crate) const FORK_FRAME_BUF_BYTES: u64 = DEFAULT_FORK_FRAME_BUF_BYTES;
-pub(crate) const SLOT_IDLE_PAGES: u64 = 1;
 
 #[must_use]
 pub(crate) const fn align_up_pow2(val: u64, align: u64) -> u64 {
@@ -95,17 +95,6 @@ pub(crate) async fn kernel_memory_grow_async(
     res
 }
 
-pub(crate) async fn kernel_memory_reset_and_decommit(
-    store: &mut Store<StoreData>,
-    mem: Memory,
-    target_pages: u64,
-) -> wasmtime::Result<()> {
-    store.data_mut().limiter_mut().allow_memory_grow = true;
-    let res = mem.reset_and_decommit(&mut *store, target_pages).await;
-    store.data_mut().limiter_mut().allow_memory_grow = false;
-    res
-}
-
 pub(crate) fn kernel_memory_grow_on_fiber(
     caller: &mut Caller<'_, StoreData>,
     mem: Memory,
@@ -117,53 +106,20 @@ pub(crate) fn kernel_memory_grow_on_fiber(
     res
 }
 
-pub(crate) async fn allocate_or_reuse_memory(
-    vm: &mut VmState,
+/// Allocates the process's `memory64` inside its dedicated `Store` (`docs/arch.md` §3.3, §6.1).
+///
+/// Reclaimed automatically when the owning `Store` drops on process exit or `execve`.
+pub(crate) async fn allocate_process_memory(
     store: &mut Store<StoreData>,
     init_pages: u64,
 ) -> VmResult<Memory> {
-    if let Some(mem) = vm.free_memories.pop() {
-        if let Err(e) = kernel_memory_reset_and_decommit(store, mem, init_pages).await {
-            vm.free_memories.push(mem);
-            return Err(classify_resource_error(e));
-        }
-        return Ok(mem);
-    }
     let mut mem_ty = MemoryTypeBuilder::default();
     mem_ty.memory64(true);
-    mem_ty.min(SLOT_IDLE_PAGES);
+    mem_ty.min(init_pages.max(1));
     let built_ty = mem_ty.build().map_err(classify_resource_error)?;
-    let mem = kernel_memory_new(store, built_ty)
+    kernel_memory_new(store, built_ty)
         .await
-        .map_err(classify_resource_error)?;
-    if init_pages > SLOT_IDLE_PAGES {
-        if let Err(e) =
-            kernel_memory_grow_async(store, mem, init_pages.saturating_sub(SLOT_IDLE_PAGES)).await
-        {
-            vm.free_memories.push(mem);
-            return Err(classify_resource_error(e));
-        }
-    }
-    Ok(mem)
-}
-
-pub(crate) async fn recycle_memory_slot(
-    vm: &mut VmState,
-    store: &mut Store<StoreData>,
-    mem: Memory,
-) -> Result<(), KernelBug> {
-    let old_pages = mem.size(&*store);
-    kernel_memory_reset_and_decommit(store, mem, SLOT_IDLE_PAGES)
-        .await
-        .map_err(KernelBug::Engine)?;
-    if old_pages > SLOT_IDLE_PAGES {
-        let shrunk_bytes = old_pages
-            .saturating_sub(SLOT_IDLE_PAGES)
-            .saturating_mul(WASM_PAGE_SIZE);
-        store.data_mut().limiter_mut().release_shrunk_bytes(shrunk_bytes);
-    }
-    vm.free_memories.push(mem);
-    Ok(())
+        .map_err(classify_resource_error)
 }
 
 /// Runs a synchronous closure under `os`'s kernel lock with [`SliceGuestMem`] over `mem`.
