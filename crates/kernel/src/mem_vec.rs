@@ -172,6 +172,24 @@ mod tests {
     }
 
     #[test]
+    fn read_str_vec_allows_long_shell_command_arguments_up_to_arg_single_max() {
+        let mut m = VecGuestMem::new(262_144);
+        let long_cmd = "a".repeat(12_000);
+        assert_eq!(m.put_cstr(0x1000, "/bin/sh"), Ok(()));
+        assert_eq!(m.put_cstr(0x1020, "-c"), Ok(()));
+        assert_eq!(m.put_cstr(0x2000, &long_cmd), Ok(()));
+        assert_eq!(m.write_u64(0x500, 0x1000), Ok(()));
+        assert_eq!(m.write_u64(0x508, 0x1020), Ok(()));
+        assert_eq!(m.write_u64(0x510, 0x2000), Ok(()));
+        assert_eq!(m.write_u64(0x518, 0), Ok(()));
+
+        assert_eq!(
+            m.read_str_vec(0x500),
+            Ok(vec!["/bin/sh".to_string(), "-c".to_string(), long_cmd])
+        );
+    }
+
+    #[test]
     fn typed_structs_page_permissions_bounded_caps_and_atomics_work() {
         let mut m = VecGuestMem::new(196_608);
         m.set_page_perm(0, PagePerm::NONE);

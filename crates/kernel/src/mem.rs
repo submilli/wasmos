@@ -13,7 +13,7 @@ pub mod abi_struct;
 #[path = "mem_vec.rs"]
 mod vec_mem;
 
-use wasmos_abi::{Errno, GuestAddr};
+use wasmos_abi::{ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, Errno, GuestAddr};
 
 pub use self::abi_struct::{AbiStruct, ByteArray};
 pub use self::vec_mem::{SliceGuestMem, VecGuestMem};
@@ -55,6 +55,49 @@ fn write_struct_impl<M: GuestMem + ?Sized, T: AbiStruct>(
     }
     let raw = val.to_wire_bytes();
     mem.write_bytes(addr, raw.as_slice())
+}
+
+fn read_cstr_chunked<M: GuestMem + ?Sized>(
+    mem: &M,
+    addr: u64,
+    max_bytes: usize,
+    over_err: Errno,
+) -> Result<String, Errno> {
+    if addr == 0 || max_bytes == 0 {
+        return Err(Errno::Efault);
+    }
+    let limit = mem.mem_len();
+    if addr >= limit {
+        return Err(Errno::Efault);
+    }
+    let avail = usize::try_from(limit.saturating_sub(addr)).unwrap_or(max_bytes);
+    let hit_cap = avail >= max_bytes;
+    let scan_limit = avail.min(max_bytes);
+    if scan_limit == 0 {
+        return Err(Errno::Efault);
+    }
+    let mut out = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let mut scanned: usize = 0;
+    while scanned < scan_limit {
+        let step = (scan_limit.saturating_sub(scanned)).min(chunk.len());
+        let cur_addr = addr
+            .checked_add(u64::try_from(scanned).unwrap_or(u64::MAX))
+            .ok_or(Errno::Efault)?;
+        let Some(dst) = chunk.get_mut(..step) else {
+            return Err(Errno::Efault);
+        };
+        mem.read_into(cur_addr, dst)?;
+        if let Some(nul_pos) = dst.iter().position(|&b| b == 0) {
+            if let Some(prefix) = dst.get(..nul_pos) {
+                out.extend_from_slice(prefix);
+            }
+            return String::from_utf8(out).map_err(|_| Errno::Einval);
+        }
+        out.extend_from_slice(dst);
+        scanned = scanned.saturating_add(step);
+    }
+    Err(if hit_cap { over_err } else { Errno::Efault })
 }
 
 /// Abstract guest address-space accessor (`docs/arch.md` §5.3). Never returns a slice into guest memory.
@@ -247,23 +290,7 @@ pub trait GuestMem {
 
     /// Reads a NUL-terminated UTF-8 string up to `max_bytes` (including NUL) without holding a slice.
     fn read_cstr_bounded(&self, addr: u64, max_bytes: usize) -> Result<String, Errno> {
-        if addr == 0 || max_bytes == 0 {
-            return Err(Errno::Efault);
-        }
-        let limit = self.mem_len();
-        if addr >= limit {
-            return Err(Errno::Efault);
-        }
-        let avail = usize::try_from(limit.saturating_sub(addr)).unwrap_or(max_bytes);
-        let scan_len = avail.min(max_bytes);
-        if scan_len == 0 {
-            return Err(Errno::Efault);
-        }
-        let mut buf = vec![0_u8; scan_len];
-        self.read_into(addr, &mut buf)?;
-        let nul_pos = buf.iter().position(|&b| b == 0).ok_or(Errno::Efault)?;
-        let slice = buf.get(..nul_pos).ok_or(Errno::Efault)?;
-        String::from_utf8(slice.to_vec()).map_err(|_| Errno::Einval)
+        read_cstr_chunked(self, addr, max_bytes, Errno::Efault)
     }
 
     /// Reads a NUL-terminated UTF-8 string (up to 4096 bytes) without holding a guest slice.
@@ -271,9 +298,12 @@ pub trait GuestMem {
         self.read_cstr_bounded(addr, MAX_CSTR_SCAN_BYTES)
     }
 
-    /// Reads a NULL-terminated array of `u64` C-string pointers (`argv` / `envp`).
+    /// Reads a NULL-terminated array of `u64` C-string pointers (`argv` / `envp`),
+    /// enforcing Linux-compatible per-argument (`ARG_SINGLE_MAX_BYTES`, 128 KiB)
+    /// and total (`ARG_MAX_BYTES`, 2 MiB) caps.
     fn read_str_vec(&self, vec_ptr: u64) -> Result<Vec<String>, Errno> {
         let mut out = Vec::new();
+        let mut total_bytes: usize = 0;
         for idx in 0..MAX_STR_VEC_LEN {
             let off = u64::try_from(idx)
                 .unwrap_or(0)
@@ -284,7 +314,15 @@ pub trait GuestMem {
             if elem_ptr == 0 {
                 return Ok(out);
             }
-            out.push(self.read_cstr(elem_ptr)?);
+            let s = read_cstr_chunked(self, elem_ptr, ARG_SINGLE_MAX_BYTES, Errno::E2big)?;
+            total_bytes = total_bytes
+                .checked_add(s.len())
+                .and_then(|n| n.checked_add(1))
+                .ok_or(Errno::E2big)?;
+            if total_bytes > ARG_MAX_BYTES {
+                return Err(Errno::E2big);
+            }
+            out.push(s);
         }
         Err(Errno::E2big)
     }
