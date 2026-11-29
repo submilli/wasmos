@@ -1413,7 +1413,7 @@ version = "2.0.0"
 
 [[package]]
 name = "wasmos-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "clap",
  "rustix",
@@ -1426,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "wasmos-kernel"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "getrandom 0.4.3",
  "tokio",
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "wasmos-oci"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1450,7 +1450,7 @@ dependencies = [
 
 [[package]]
 name = "wasmos-vm"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "futures",
