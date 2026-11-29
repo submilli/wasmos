@@ -16,5 +16,5 @@ irm https://github.com/submilli/wasmos/releases/latest/download/install.ps1 | ie
 
 ```sh
 wasmos pull wasmos
-wasmos run -it --rm wasmos
+wasmos run -it --rm wasmos /bin/bash
 ```
