@@ -8,8 +8,8 @@ use clap::{Args, Parser, Subcommand};
 use wasmos_kernel::vfs::BindMount;
 use wasmos_oci::ImageStore;
 
-pub(crate) const DEFAULT_BASE_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos:latest";
-pub(crate) const DEFAULT_PYTHON_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos-python:latest";
+pub(crate) const DEFAULT_BASE_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos:v2";
+pub(crate) const DEFAULT_PYTHON_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos-python:v2-3.13";
 
 #[derive(Parser)]
 #[command(
@@ -18,7 +18,7 @@ pub(crate) const DEFAULT_PYTHON_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos-python
     about = "Run Linux/wasm64 OCI containers with Docker-style ergonomics on a 1-Store async kernel"
 )]
 pub(crate) struct Cli {
-    /// Override OCI image store directory (defaults to `$WASMOS_HOME` or `.wasmos`).
+    /// Override OCI image store directory (defaults to `$WASMOS_HOME` or `~/.wasmos`).
     #[arg(long, global = true)]
     pub(crate) store_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -97,7 +97,7 @@ pub(crate) struct RunArgs {
     /// Disable on-disk Wasmtime compiled-module cache (defaults to `<store-dir>/cache`).
     #[arg(long = "no-cache")]
     pub(crate) no_cache: bool,
-    /// Image reference (`ghcr.io/wasmos-pkgs/wasmos:latest`, `wasmos`, `wasmos-python`, or `.tar`/`.tar.gz`).
+    /// Image reference (`ghcr.io/wasmos-pkgs/wasmos:v2`, `wasmos`, `wasmos-python`, or `.tar`/`.tar.gz`).
     pub(crate) image: String,
     /// Command and arguments to execute inside the VM (defaults to image `Cmd`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -176,9 +176,23 @@ pub(crate) fn parse_bind_mount(spec: &str) -> Result<BindMount, String> {
 }
 
 pub(crate) fn resolve_store_dir(explicit: Option<PathBuf>) -> PathBuf {
-    explicit
-        .or_else(|| env::var("WASMOS_HOME").ok().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.wasmos"))
+    if let Some(dir) = explicit {
+        return dir;
+    }
+    if let Some(dir) = env::var_os("WASMOS_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    #[cfg(windows)]
+    if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return PathBuf::from(local).join("wasmos");
+    }
+    if let Some(home) = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(home).join(".wasmos");
+    }
+    PathBuf::from(".wasmos")
 }
 
 pub(crate) fn resolve_cache_dir(store_dir: &Path, no_cache: bool) -> Option<PathBuf> {
@@ -208,7 +222,9 @@ pub(crate) fn resolve_image_ref(store: &ImageStore, requested: &str) -> String {
         return format!("ghcr.io/wasmos-pkgs/wasmos:{tag}");
     }
     match requested {
-        "wasmos" | "wasmos-base" | "wasmos-base:latest" | "base" => DEFAULT_BASE_IMAGE.to_string(),
+        "wasmos" | "wasmos-base" | "wasmos-base:latest" | "wasmos/base" | "base" => {
+            DEFAULT_BASE_IMAGE.to_string()
+        }
         "wasmos-python" => DEFAULT_PYTHON_IMAGE.to_string(),
         other => other.to_string(),
     }
@@ -291,12 +307,25 @@ mod tests {
         let store = ImageStore::new(dir);
         let res = |r| resolve_image_ref(&store, r);
         assert_eq!(res("wasmos"), DEFAULT_BASE_IMAGE);
+        assert_eq!(res("wasmos/base"), DEFAULT_BASE_IMAGE);
+        assert_eq!(res("wasmos-python"), DEFAULT_PYTHON_IMAGE);
         assert_eq!(res("wasmos:v2"), "ghcr.io/wasmos-pkgs/wasmos:v2");
         assert_eq!(
             res("wasmos-python:3.13"),
             "ghcr.io/wasmos-pkgs/wasmos-python:3.13"
         );
         assert_eq!(res("custom.io/org/img:tag"), "custom.io/org/img:tag");
+
+        let explicit = resolve_store_dir(Some(PathBuf::from("/tmp/explicit-store")));
+        assert_eq!(explicit, PathBuf::from("/tmp/explicit-store"));
+        if env::var_os("WASMOS_HOME").is_none() {
+            let default_dir = resolve_store_dir(None);
+            assert!(
+                !default_dir.starts_with(env!("CARGO_MANIFEST_DIR")),
+                "default store dir must not bake CARGO_MANIFEST_DIR: {}",
+                default_dir.display()
+            );
+        }
 
         let args = "wasmos --store-dir /tmp/s run -it --rm -m 256m --network none -e FOO=BAR -w /app wasmos /bin/sh -c"
             .split_whitespace()

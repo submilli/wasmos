@@ -11,3 +11,10 @@ curl -fsSL https://github.com/submilli/wasmos/releases/latest/download/install.s
 ```powershell
 irm https://github.com/submilli/wasmos/releases/latest/download/install.ps1 | iex
 ```
+
+## Run
+
+```sh
+wasmos pull wasmos
+wasmos run -it --rm wasmos
+```
