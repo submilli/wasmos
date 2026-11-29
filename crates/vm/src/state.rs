@@ -24,18 +24,25 @@ use crate::os::Os;
 /// `ProcessVm` drops its `StoreBudgetLimiter` and immediately releases all linear-memory and
 /// table bytes held by that process back to [`MemoryBudget`] (Invariant I8).
 pub(crate) struct StoreBudgetLimiter {
+    store_id: u64,
     budget: Arc<MemoryBudget>,
     held_bytes: u64,
     pub(crate) allow_memory_grow: bool,
 }
 
 impl StoreBudgetLimiter {
-    pub(crate) fn new(budget: Arc<MemoryBudget>) -> Self {
+    pub(crate) fn new(store_id: u64, budget: Arc<MemoryBudget>) -> Self {
         Self {
+            store_id,
             budget,
             held_bytes: 0,
             allow_memory_grow: false,
         }
+    }
+
+    #[must_use]
+    pub(crate) const fn store_id(&self) -> u64 {
+        self.store_id
     }
 }
 
@@ -123,7 +130,7 @@ pub(crate) struct StoreData {
 impl StoreData {
     #[must_use]
     pub(crate) fn new(os: Arc<Os>, pid: i32, current_tid: i32, limiter: StoreBudgetLimiter) -> Self {
-        os.note_store_created();
+        os.note_store_created(limiter.store_id());
         Self {
             os,
             pid,
@@ -152,6 +159,11 @@ impl StoreData {
         self.current_tid = current_tid;
     }
 
+    #[must_use]
+    pub(crate) const fn limiter(&self) -> &StoreBudgetLimiter {
+        &self.limiter
+    }
+
     pub(crate) fn limiter_mut(&mut self) -> &mut StoreBudgetLimiter {
         &mut self.limiter
     }
@@ -159,7 +171,7 @@ impl StoreData {
 
 impl Drop for StoreData {
     fn drop(&mut self) {
-        self.os.note_store_dropped();
+        self.os.note_store_dropped(self.limiter.store_id());
     }
 }
 

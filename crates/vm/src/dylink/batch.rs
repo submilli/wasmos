@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use wasmos_abi::syscalls::LINUX_MODULE;
 use wasmos_abi::{DYN_BASE, EXPORT_SIGNAL_POLL};
 use wasmtime::{
-    Extern, ExternType, FuncType, Global, GlobalType, ImportType, Instance, Linker, Memory,
-    Mutability, Ref, Store, Tag, Val, ValType,
+    Extern, ExternType, FuncType, Global, GlobalType, ImportType, Linker, Memory, Mutability, Ref,
+    Store, Tag, Val, ValType,
 };
 
 use super::reloc::{
@@ -18,8 +18,9 @@ use super::reloc::{
 };
 use super::topo::DiscoveredDso;
 use crate::error::GuestFault;
-use crate::fault::{VmResult, classify_instantiation_error, classify_resource_error};
+use crate::fault::{VmResult, classify_resource_error};
 use crate::loader::{dyncall_stub, is_dyncall_import};
+use crate::process_vm::instantiate_in_store;
 use crate::state::{DynamicProcessVm, LoadedDso, StoreData};
 
 pub(super) struct DsoBatchItem {
@@ -238,9 +239,7 @@ async fn instantiate_batch_item(
         imports.push(ext);
     }
 
-    let instance = Instance::new_async(&mut *store, &disc.module, &imports)
-        .await
-        .map_err(|e| classify_instantiation_error(store, e))?;
+    let instance = instantiate_in_store(store, &disc.module, &imports).await?;
 
     let tls = extract_dso_tls_exports(store, &instance);
     let initial_tbase = tls
@@ -403,12 +402,12 @@ fn resolve_dso_func_import(
         return Ok(Extern::Func(dyncall_stub(&mut *store, fty)));
     }
     if mod_name == LINUX_MODULE {
-        if let Some(host_ext) = linker
+        return linker
             .try_get_by_import(&mut *store, imp)
             .map_err(classify_resource_error)?
-        {
-            return Ok(host_ext);
-        }
+            .ok_or_else(|| {
+                GuestFault::enoexec(format!("unknown linux import `{mod_name}.{sym_name}`")).into()
+            });
     }
     let can_bind_direct = sym_name == EXPORT_SIGNAL_POLL
         || ((!bases.main_is_in_batch || bases.is_main_module)

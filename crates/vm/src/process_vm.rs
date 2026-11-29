@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use wasmos_kernel::state::KernelState;
-use wasmtime::{Global, Memory, Module, Store};
+use wasmtime::{Extern, Global, Instance, Memory, Module, Store};
 
+use crate::fault::{VmResult, classify_instantiation_error};
 use crate::os::Os;
 use crate::state::{DynamicProcessVm, StoreBudgetLimiter, StoreData};
 
@@ -25,7 +26,7 @@ pub(crate) fn new_process_store(
     initial_tid: i32,
 ) -> (Store<StoreData>, u64) {
     let store_id = os.alloc_store_id();
-    let limiter = StoreBudgetLimiter::new(Arc::clone(&os.budget));
+    let limiter = StoreBudgetLimiter::new(store_id, Arc::clone(&os.budget));
     let mut store = Store::new(
         os.engine(),
         StoreData::new(Arc::clone(os), pid, initial_tid, limiter),
@@ -37,9 +38,25 @@ pub(crate) fn new_process_store(
     (store, store_id)
 }
 
+/// Sole Wasm module instantiation entry point into a `Store<StoreData>`, recording per-`Store`
+/// `Instance` accounting on [`Os`] (`docs/arch.md` §3.4, §3.7; `docs/arch-plan.md` M1-09).
+pub(crate) async fn instantiate_in_store(
+    store: &mut Store<StoreData>,
+    module: &Module,
+    imports: &[Extern],
+) -> VmResult<Instance> {
+    let instance = Instance::new_async(&mut *store, module, imports)
+        .await
+        .map_err(|e| classify_instantiation_error(store, e))?;
+    let store_id = store.data().limiter().store_id();
+    store.data().os().note_instance_created(store_id);
+    Ok(instance)
+}
+
 /// VM-side per-thread handle state owned inside its process's [`ProcessVm`].
 pub(crate) struct ThreadVm {
     pub(crate) fiber_id: Option<u64>,
+    pub(crate) entry_instance: Instance,
     pub(crate) entry_boot_ptr: Option<i64>,
     pub(crate) tls_base: Option<Global>,
     pub(crate) stack_pointer: Global,
@@ -113,20 +130,9 @@ impl ProcessVm {
         self.threads.insert(tid, thread_vm);
     }
 
-    pub(crate) fn update_thread_rewind(
-        &mut self,
-        tid: i32,
-        fiber_id: u64,
-        static_globals: Option<(Global, Global)>,
-        saved_sp: i64,
-    ) {
+    pub(crate) fn update_thread_rewind(&mut self, tid: i32, fiber_id: u64, saved_sp: i64) {
         if let Some(tv) = self.threads.get_mut(&tid) {
-            if let Some((p_tls, p_sp)) = static_globals {
-                tv.tls_base = Some(p_tls);
-                tv.stack_pointer = p_sp;
-                tv.saved_sp = saved_sp;
-                self.os.set_thread_stack_pointer(tid, p_sp);
-            }
+            tv.saved_sp = saved_sp;
             tv.fiber_id = Some(fiber_id);
         }
     }

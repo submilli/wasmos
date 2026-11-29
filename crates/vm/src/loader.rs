@@ -20,15 +20,15 @@ use wasmtime::{
 };
 
 use crate::error::{GuestFault, KernelBug};
-use crate::fault::{
-    HostTrap, VmResult, classify_instantiation_error, classify_resource_error,
-};
+use crate::fault::{HostTrap, VmResult, classify_resource_error};
 use crate::memory::{
     FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, allocate_process_memory, bytes_to_pages,
     init_kernel_block_at,
 };
 use crate::os::Os;
-use crate::process_vm::{ProcessVm, ProcessVmParts, ThreadVm, new_process_store};
+use crate::process_vm::{
+    ProcessVm, ProcessVmParts, ThreadVm, instantiate_in_store, new_process_store,
+};
 use crate::state::{DynamicProcessVm, StoreData};
 pub use crate::validate::{extract_target_header, validate_v2_module};
 pub(crate) use crate::validate::is_dyncall_import;
@@ -74,6 +74,7 @@ impl PreparedProcessVm {
             pid,
             ThreadVm {
                 fiber_id: Some(self.entry_fiber),
+                entry_instance: self.spawned.instance,
                 entry_boot_ptr: None,
                 tls_base: self.spawned.tls_base,
                 stack_pointer: self.spawned.stack_pointer,
@@ -282,9 +283,7 @@ pub(crate) async fn instantiate_with_memory(
         let ext = resolve_static_import(linker, store, &imp, memory, &mut kb_global)?;
         imports.push(ext);
     }
-    let instance = Instance::new_async(&mut *store, module, &imports)
-        .await
-        .map_err(|e| classify_instantiation_error(store, e))?;
+    let instance = instantiate_in_store(store, module, &imports).await?;
     Ok((instance, kb_global))
 }
 

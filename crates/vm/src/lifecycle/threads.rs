@@ -58,6 +58,7 @@ struct ClonedThreadVmInit {
     kb_addr: u64,
     extra_tls_vma: Option<(u64, u64)>,
     child_fiber: u64,
+    entry_instance: Instance,
     tls_base: Option<Global>,
     stack_pointer: Global,
     dso_tls_bases: Vec<i64>,
@@ -194,6 +195,7 @@ async fn init_dynamic_cloned_thread(
         kb_addr,
         extra_tls_vma,
         child_fiber,
+        entry_instance: libc_instance,
         tls_base: None,
         stack_pointer,
         dso_tls_bases,
@@ -248,6 +250,7 @@ async fn init_static_cloned_thread(
         kb_addr: static_kb_addr,
         extra_tls_vma: None,
         child_fiber,
+        entry_instance: instance,
         tls_base: Some(tls_base),
         stack_pointer,
         dso_tls_bases: Vec::new(),
@@ -367,6 +370,7 @@ pub(crate) async fn spawn_cloned_thread(
         req.child_tid,
         ThreadVm {
             fiber_id: Some(init.child_fiber),
+            entry_instance: init.entry_instance,
             entry_boot_ptr: Some(req.boot_ptr),
             tls_base: init.tls_base,
             stack_pointer: init.stack_pointer,
@@ -421,12 +425,12 @@ pub(crate) fn spawn_entry_fiber(
     }
 }
 
-/// Spawns a task fiber on the main executable or libc thread-entry DSO in `dyn_state`.
+/// Resolves and spawns a task fiber on the main executable or libc thread-entry DSO in `dyn_state`.
 pub(crate) fn spawn_dynamic_entry_fiber(
     store: &mut Store<StoreData>,
     dyn_state: &DynamicProcessVm,
     entry_boot_ptr: Option<i64>,
-) -> VmResult<u64> {
+) -> VmResult<(Instance, u64)> {
     let inst = if entry_boot_ptr.is_some() {
         let idx = dyn_state
             .find_thread_entry_dso()
@@ -446,5 +450,6 @@ pub(crate) fn spawn_dynamic_entry_fiber(
             .map(|m| m.instance)
             .ok_or_else(|| GuestFault::missing_export("_start"))?
     };
-    spawn_entry_fiber(store, &inst, entry_boot_ptr)
+    let fiber_id = spawn_entry_fiber(store, &inst, entry_boot_ptr)?;
+    Ok((inst, fiber_id))
 }

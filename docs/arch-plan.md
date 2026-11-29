@@ -98,7 +98,7 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | M1-06 | The OS object holds the kernel | M | — | M1-04 | `done` |
 | M1-07 | Shared Linker and explicit imports | S | — | M1-04 | `done` |
 | M1-08 | Process VMs | L | — | M1-06, M1-07 | `done` |
-| M1-09 | Fork into a new Store | M | Fable 5.2 | M1-08 | `ready` |
+| M1-09 | Fork into a new Store | M | — | M1-08 | `done` |
 | M1-10 | Exec builds before it destroys | M | Opus 5.5 | M1-08 | `ready` |
 | M1-11 | Remove what one Store needed | S | Opus 5.5 | M1-08 | `ready` |
 | M1-12 | Leak gate | S | Opus 5.5 | M1-09, M1-10 | `waiting` |
@@ -630,6 +630,10 @@ Repo: K · Depends: M1-06, M1-07 · Model: Fable 5.2
 Repo: K · Depends: M1-08 · Model: Fable 5.2
 - **Do:** Build the child's VM from the parent's memory. The parent re-enters its existing instance. Port the dynamic-linking fork path.
 - **Done when:** fork creates one new Store and no instance in the parent.
+- **Outcome:** done on 2026-11-29.
+  - **Parent in-place re-entry & per-`Store` `Instance` accounting (`crates/vm/src/process_vm.rs`, `os_instance.rs`, `lifecycle/fork.rs`):** retained each thread's `entry_instance` on `ThreadVm` so `spawn_parent_rewind_fiber` re-enters the parent's existing `_start` or `__submilli_thread_start` `Instance` directly in both static and `dylink.0` modes, creating zero `Instance`s, `Global`s, or `Func`s in `parent_vm.store`. Routed all module instantiations through `process_vm::instantiate_in_store` (`Os::process_instance_count`, `Os::total_live_instances`), and typed `build_fork_child` over an immutable `&Store<StoreData>` reference to the parent.
+  - **Child `Store` memory-copy ordering & `dylink.0` fork reconstruction (`crates/vm/src/lifecycle/fork.rs`, `dylink/fork_snap.rs`, `dylink/fork.rs`):** split parent dynamic-linker state extraction into a Store-handle-free `ParentDynSnapshot`, instantiated child modules in the new `Store` *before* copying `parent_vm.memory` over `child_mem` (zeroing candidate image/DSO pages dirtied by instantiation when the parent zeroed them at runtime while leaving untouched stack/mmap pages uncommitted), and applied per-DSO `__tls_base` + `__wasm_apply_global_tls_relocs` *after* the memory copy so active data segments never clobber runtime `.data` mutations or `__wasm_apply_data_relocs` pointer relocations. Preserved `sigaltstack` inheritance, `RTLD_LOCAL` symbol scope, and undefined weak `0` `GOT.func` entries, and reclaimed dead sibling thread VMAs in multi-threaded forks.
+  - **Verification (`crates/vm/tests/fork_new_store.rs`, `fork_dylink_store.rs`, `fork_threads_and_oom.rs`, `architecture_guards_vm.rs`):** verified `fork` creates exactly 1 new `Store` and 0 `Instance`s in the parent across static, `dylink.0` (including post-fork `dlopen` in the child), and worker-thread forks; verified 10,050 sequential `fork`+`wait4` cycles in one static parent `Store` succeed with `process_instance_count(1) == Some(1)`; and verified mutated/zeroed active `.data`, relocated pointers, `sigaltstack` inheritance, and `-ENOMEM` OOM rewinds.
 
 ### M1-10 · Exec builds before it destroys `M`
 Repo: K · Depends: M1-08 · Model: Opus 5.5

@@ -51,6 +51,7 @@ pub(crate) enum PendingDlfcn {
 #[derive(Default)]
 struct OsVmHandles {
     process_stores: BTreeMap<i32, u64>,
+    store_instances: BTreeMap<u64, usize>,
     memories: BTreeMap<i32, Memory>,
     stack_pointers: BTreeMap<i32, Global>,
     pending_dlfcn: BTreeMap<i32, PendingDlfcn>,
@@ -149,12 +150,57 @@ impl Os {
         h.process_stores.keys().copied().collect()
     }
 
-    pub(crate) fn note_store_created(&self) {
-        self.live_stores.fetch_add(1, Ordering::AcqRel);
+    /// Returns the exact number of Wasm `Instance`s instantiated inside `pid`'s current `Store`,
+    /// or `None` if `pid` has no live `ProcessVm` (`docs/arch.md` §3.7; `docs/arch-plan.md` M1-09).
+    #[must_use]
+    pub fn process_instance_count(&self, pid: i32) -> Option<usize> {
+        let h = self
+            .vm_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let store_id = h.process_stores.get(&pid).copied()?;
+        h.store_instances.get(&store_id).copied()
     }
 
-    pub(crate) fn note_store_dropped(&self) {
+    /// Returns the total number of Wasm `Instance`s across all live `Store`s in this [`Os`].
+    #[must_use]
+    pub fn total_live_instances(&self) -> usize {
+        let h = self
+            .vm_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        h.store_instances
+            .values()
+            .fold(0_usize, |acc, &n| acc.saturating_add(n))
+    }
+
+    pub(crate) fn note_store_created(&self, store_id: u64) {
+        self.live_stores.fetch_add(1, Ordering::AcqRel);
+        let mut h = self
+            .vm_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        h.store_instances.insert(store_id, 0);
+    }
+
+    pub(crate) fn note_store_dropped(&self, store_id: u64) {
+        let mut h = self
+            .vm_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        h.store_instances.remove(&store_id);
+        drop(h);
         self.live_stores.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn note_instance_created(&self, store_id: u64) {
+        let mut h = self
+            .vm_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cnt) = h.store_instances.get_mut(&store_id) {
+            *cnt = cnt.saturating_add(1);
+        }
     }
 
     pub(crate) fn alloc_store_id(&self) -> u64 {

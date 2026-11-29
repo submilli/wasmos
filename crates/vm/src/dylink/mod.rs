@@ -7,6 +7,7 @@ mod batch;
 pub(crate) mod dlfcn;
 mod dlopen;
 pub(crate) mod fork;
+mod fork_snap;
 mod reloc;
 mod topo;
 
