@@ -79,7 +79,7 @@ Last updated: 2026-11-30. This is the only place status is recorded.
 | M0-14 | `SYS_spawn` | M | — | M0-02 | `done` |
 | M0-15 | Versioned, reproducible package pipeline | M | — | M0-04 | `done` |
 | M0-16 | Kernel CI and the conformance runner | M | — | none | `done` |
-| M0-17 | Conformance content, first set | L | Opus 5.5 | M0-16 | `ready` |
+| M0-17 | Conformance content, first set | L | — | M0-16 | `done` |
 | M0-18 | Wasmtime as a fork, and the bounded host stack | M | Fable 5.2 | none | `ready` |
 | M0-19 | Switch to v2 | S | — | M0-03 to M0-09, M0-11 to M0-15, M0-22 | `done` |
 | M0-20 | Loop polls: engine safepoint spike and decision | M | — | M0-18 | `done` |
@@ -469,6 +469,11 @@ Repo: K, P · Depends: M0-16 · Model: Opus 5.5
 - **Do:** Package and run musl `libc-test` and the busybox test suite, plus focused programs for fork/exec, spawn, signals, atomics and threads. Produce expected results by running the same sources on aarch64 Linux with musl, whose layouts the ABI mirrors.
 - Include postlink's protocol fixtures (`postlink/0.1.0/src/crates/postlink/tests/protocol.rs` in `T`), built as real programs, so that unwind and rewind are exercised under the kernel and not only under the test host.
 - **Done when:** the suite runs in CI with a tracked list of known failures.
+- **Outcome (2026-11-30):** completed across `P` (`wasmos-pkgs/packages` commit `160ac7a`, CI run `46388312963`) and `K`:
+  - **Packaged upstream suites in `P`:** added `packages/libc-test` (upstream `repo.or.cz/libc-test.git` rev `63e36e934e8f`, compiling 343 test binaries + 4 DSOs across `functional`, `regression`, and `math`, plus 79/80 `api` header checks; published to `ghcr.io/wasmos-pkgs/libc-test@sha256:c26612b20de3a1245f189776f752f203f04a1f5a9f2425901004ec62bb737b2a`) and `packages/busybox-tests` (BusyBox 1.37.0 `testsuite/` + exact matching `.config` across 71 enabled applets; published to `ghcr.io/wasmos-pkgs/busybox-tests@sha256:506c9fa6d255250554af595b1dbaf845d6a56bba5f4a87c0846d7482e5c6d620`).
+  - **Focused C programs & postlink protocol fixtures in `K`:** added 8 portable focused ABI v2 C fixtures (`fork_exec/{fork_basic,exec_basic}`, `atomics/{atomics_basic,atomics_mt}`, `threads/{threads_lifecycle,threads_sync}`, `signals/process_signals`, `spawn/spawn_posix`) and all 14 `postlink` unwind/rewind protocol fixtures (`crates/kernel/tests/fixtures/protocol/`, mirroring `protocol.rs` verbatim with real `SYS_fork`/`SYS_wait4`/`SYS_write`/`SYS_exit_group` syscalls), all built against official toolchain `0.2.3`, recorded in `manifest.json` (37 total verified ABI v2 fixtures), and rebuildable via `scripts/rebuild-fixtures.py`.
+  - **Native `aarch64-linux-musl` reference verification:** added `tests/conformance/gen-aarch64-reference.py` and `.github/workflows/aarch64-reference.yml` (native `ubuntu-24.04-arm` + `alpine:3.21`). All 18 portable focused C fixtures match native `aarch64-linux-musl` output and exit status byte-for-byte; captured the native `aarch64-linux-musl` `libc-test` baseline (`137 passed, 7 failed`) in `tests/conformance/aarch64-reference/libc-test.json`.
+  - **Conformance runner & CI (`tests/conformance/`):** extended `runner.py` + `oci_overlay.py` with digest-pinned OCI package overlays, compiled-module warmup, `"extends"` suite inheritance (`suite.json` offline 39-test core suite; `suite-full.json` 254-test full suite), and dynamic discovery for `libc-test` and `busybox-tests`. Wired `suite-full.json --strict-xpass` into `.github/workflows/ci.yml` with tracked `tests/conformance/known-failures.json`: **228 passed, 26 tracked xfail (7 of which also fail identically on native `aarch64-linux-musl`), 0 failed, 0 xpass** across both `linux-x86_64` and `darwin-arm64` (Kernel CI run `46392121146`). Running the postlink protocol fixtures under the real kernel immediately surfaced a real single-Store-per-process `fork` gap (`protocol/shifted_globals`, tracked for M3-06).
 
 ### M0-18 · Wasmtime as a fork, and the bounded host stack `M`
 Repo: K · Depends: none · Model: Fable 5.2

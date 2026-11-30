@@ -34,7 +34,8 @@
     "libc-test/functional/mntent": {
       "area": "musl",
       "issue": "M0-17",
-      "reason": "musl 1.2.5 getmntent_r opts parsing (upstream libc-test failure on musl 1.2.5)"
+      "aarch64_musl_fails": true,
+      "reason": "musl 1.2.5 getmntent_r opts parsing (also fails identically on native aarch64-linux-musl Alpine 3.21)"
     },
     "libc-test/functional/pthread_cancel-points": {
       "area": "threads",
@@ -54,12 +55,14 @@
     "libc-test/functional/strptime": {
       "area": "musl",
       "issue": "M0-17",
-      "reason": "musl 1.2.5 strptime %F handling (upstream libc-test failure on musl 1.2.5)"
+      "aarch64_musl_fails": true,
+      "reason": "musl 1.2.5 strptime %F handling (also fails identically on native aarch64-linux-musl Alpine 3.21)"
     },
     "libc-test/functional/strtold": {
       "area": "musl",
       "issue": "M0-17",
-      "reason": "musl 1.2.5 strtold hex-float rounding edge case (upstream libc-test failure on aarch64 musl 1.2.5)"
+      "aarch64_musl_fails": true,
+      "reason": "musl 1.2.5 strtold hex-float rounding edge case (also fails identically on native aarch64-linux-musl Alpine 3.21)"
     },
     "libc-test/functional/tls_align_dlopen": {
       "area": "dylink",
@@ -79,7 +82,8 @@
     "libc-test/functional/wordexp": {
       "area": "shell",
       "issue": "M0-17",
-      "reason": "musl wordexp delegates to /bin/sh (BusyBox ash) which differs on positional parameter expansion"
+      "aarch64_musl_fails": true,
+      "reason": "musl wordexp delegates to /bin/sh (BusyBox ash); fails identically on native aarch64-linux-musl Alpine 3.21"
     },
     "libc-test/regression/daemon-failure": {
       "area": "rlimit",
@@ -89,7 +93,8 @@
     "libc-test/regression/pthread_atfork-errno-clobber": {
       "area": "rlimit",
       "issue": "M7-07",
-      "reason": "RLIMIT_NPROC is not enforced on fork(), so the expected EAGAIN failure path is not triggered"
+      "aarch64_musl_fails": true,
+      "reason": "RLIMIT_NPROC is not enforced on fork() (also fails as root on native aarch64-linux-musl Alpine 3.21)"
     },
     "libc-test/regression/pthread_cond_wait-cancel_ignored": {
       "area": "threads",
@@ -99,12 +104,14 @@
     "libc-test/regression/regex-backref-oob": {
       "area": "musl",
       "issue": "M0-17",
-      "reason": "musl 1.2.5 TRE regex multibyte backref regression (post-1.2.5 upstream test)"
+      "aarch64_musl_fails": true,
+      "reason": "musl 1.2.5 TRE regex multibyte backref regression (also fails identically on native aarch64-linux-musl Alpine 3.21)"
     },
     "libc-test/regression/regexec-backref": {
       "area": "musl",
       "issue": "M0-17",
-      "reason": "musl 1.2.5 TRE regex backref submatch offset regression (post-1.2.5 upstream test)"
+      "aarch64_musl_fails": true,
+      "reason": "musl 1.2.5 TRE regex backref submatch offset regression (also fails identically on native aarch64-linux-musl Alpine 3.21)"
     },
     "libc-test/regression/rlimit-open-files": {
       "area": "rlimit",

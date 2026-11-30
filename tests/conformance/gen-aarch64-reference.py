@@ -88,7 +88,8 @@ def run_focused_native(check_only: bool) -> int:
                     cflags.append(f"-I{FIXTURES / 'signals'}")
                 subprocess.run([cc, *cflags, str(src), "-o", str(out_bin), "-latomic"], check=True)
                 proc = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30, check=False)
-                actual = f"{proc.stdout}status {proc.returncode}\n"
+                rc = (128 - proc.returncode) if proc.returncode < 0 else proc.returncode
+                actual = f"{proc.stdout}status {rc}\n"
                 if check_only:
                     expected = exp_path.read_text(encoding="utf-8")
                     if actual != expected:
