@@ -14,8 +14,8 @@ use wasmos_oci::{ImageStore, OciRuntimeConfig};
 use wasmos_vm::{VmInputEvent, VmRunConfig, WasmOs};
 
 use crate::args::{
-    format_size, merge_env, parse_bind_mount, parse_memory_bytes, resolve_cache_dir,
-    resolve_image_ref, RunArgs, DEFAULT_BASE_IMAGE,
+    format_size, merge_env, parse_bind_mount, parse_memory_bytes, parse_task_size_bytes,
+    resolve_cache_dir, resolve_image_ref, RunArgs, DEFAULT_BASE_IMAGE,
 };
 use crate::terminal::{query_host_winsize, RawTerminalGuard};
 
@@ -75,6 +75,7 @@ pub(crate) async fn cmd_run(
     }
 
     let mem_limit = parse_memory_bytes(&args.memory)?;
+    let task_size = parse_task_size_bytes(&args.task_size)?;
     let mut binds = Vec::with_capacity(args.volumes.len());
     for v in &args.volumes {
         binds.push(parse_bind_mount(v)?);
@@ -150,7 +151,8 @@ pub(crate) async fn cmd_run(
     let workdir = args.workdir.unwrap_or_else(|| oci_cfg.working_dir.clone());
 
     let cache_dir = resolve_cache_dir(store_dir, args.no_cache);
-    let os = WasmOs::with_cache_dir(mem_limit, cache_dir.as_deref()).map_err(|e| e.to_string())?;
+    let os = WasmOs::with_cache_and_task_size(mem_limit, task_size, cache_dir.as_deref())
+        .map_err(|e| e.to_string())?;
 
     let raw_guard = RawTerminalGuard::enter_if_tty(args.tty);
     let raw_host_tty = raw_guard.is_raw();

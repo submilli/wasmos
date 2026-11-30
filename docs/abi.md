@@ -135,7 +135,7 @@ An import from `submilli` or `linux` that this document does not define makes ex
 
 ## 3. Address space
 
-Each process has one address space of `TASK_SIZE` bytes. `TASK_SIZE` is a host setting, 4 GiB by default.
+Each process has one address space of `TASK_SIZE` bytes. `TASK_SIZE` is a host setting, 16 GiB by default.
 
 - **The page size is 64 KiB.** `AT_PAGESZ` and `sysconf(_SC_PAGESIZE)` report 65536. `mmap`, `munmap`, `mprotect`, `mremap` and `brk` work in 64 KiB units, and an address or offset that is not a multiple of 64 KiB is rejected where Linux would reject a non-page-aligned one.
 - **Only the kernel changes the address space**, through those calls.

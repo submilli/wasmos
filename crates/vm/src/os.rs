@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use tokio::sync::mpsc;
-use wasmos_abi::{Errno, TargetHeader};
+use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, TargetHeader};
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::clock::{Clock, HostClock};
 use wasmos_kernel::entropy::{Entropy, HostEntropy};
@@ -15,7 +15,7 @@ use wasmtime::Module;
 
 use crate::error::{GuestFault, KernelError, RunOutput, VmInputEvent, VmRunConfig};
 use crate::host::Host;
-use crate::module_cache::ModuleCacheStats;
+use crate::module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCacheStats};
 pub use crate::os_instance::Os;
 use crate::session::SessionInit;
 use crate::state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
@@ -42,7 +42,21 @@ impl WasmOs {
         memory_limit_bytes: u64,
         cache_dir: Option<&Path>,
     ) -> Result<Self, KernelError> {
-        let host = Arc::new(Host::with_cache_dir(cache_dir)?);
+        Self::with_cache_and_task_size(memory_limit_bytes, DEFAULT_TASK_SIZE, cache_dir)
+    }
+
+    /// Create a [`WasmOs`] instance backed by a fresh [`Host`] with explicit `task_size_bytes`
+    /// (`TASK_SIZE`) and an optional on-disk cache.
+    pub fn with_cache_and_task_size(
+        memory_limit_bytes: u64,
+        task_size_bytes: u64,
+        cache_dir: Option<&Path>,
+    ) -> Result<Self, KernelError> {
+        let host = Arc::new(Host::with_task_size(
+            cache_dir,
+            DEFAULT_MODULE_CACHE_BYTES,
+            task_size_bytes,
+        )?);
         Ok(Self::with_host(host, memory_limit_bytes))
     }
 
@@ -66,6 +80,12 @@ impl WasmOs {
     #[must_use]
     pub fn host(&self) -> &Arc<Host> {
         &self.host
+    }
+
+    /// Returns the configured per-process virtual address-space reservation (`TASK_SIZE`) in bytes.
+    #[must_use]
+    pub fn task_size(&self) -> u64 {
+        self.host.task_size()
     }
 
     pub(crate) fn record_active_os(&self, os: &Arc<Os>) {

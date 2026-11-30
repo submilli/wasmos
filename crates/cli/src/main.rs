@@ -22,7 +22,7 @@ async fn main() -> ExitCode {
 
     let res = match cli.command {
         Commands::Pull { image } => cmd_pull(&store, &image),
-        Commands::Run(args) => cmd_run(&store, &store_dir, args).await,
+        Commands::Run(args) => cmd_run(&store, &store_dir, *args).await,
         Commands::Images => cmd_images(&store),
         Commands::Load(args) => cmd_load(&store, &args.input),
         Commands::Import(args) => {

@@ -308,7 +308,7 @@ The kernel reaches the host only through traits the embedder supplies when it cr
 
 - Each process has one linear memory: a `memory64`, unshared.
 - **Guest page size is 64 KiB.** It equals the Wasm page and is a multiple of every host page size in use (4, 16 and 64 KiB), which matters for [shared memory](#11-shared-memory).
-- **Address-space size (`TASK_SIZE`) is a Host constant**, 4 GiB by default. It is reserved as virtual address space only. Today's limit of 512 MiB per process comes from a fixed reservation and goes away.
+- **Address-space size (`TASK_SIZE`) is a Host setting**, 16 GiB by default (`--task-size`). It is reserved as virtual address space only. Today's limit of 512 MiB per process comes from a fixed reservation and goes away.
 - The kernel describes the address space as a tree of **VMAs**: start, length, protection, flags and backing (anonymous, file copy, shared object).
 - Layout:
 
@@ -874,6 +874,7 @@ WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not
 | Honouring the custom memory creator for host-created memories | added; `hostmem` owns the mappings |
 | Fault-safe `memory.copy`, `memory.fill`, `memory.init`, in host calls and in inlined copies | added; required for enforced page protection ([6.2](#62-page-protection)) |
 | Calling `__submilli_signal_poll` from the cold slow path of the epoch check when requested on the Store | added; delivers handled signals into compute loops with zero fast-path overhead ([10.1](#101-delivery-runs-inside-wasm)) |
+| Guard-zone index clamping (`index > memory_reservation` → `memory_reservation`) before `+ offset` on immovable `memory64` heaps, paired with `minimum <= memory_reservation` enforcement | added; deduplicates `memory64` bounds/Spectre checks across struct fields via GVN and folds `+ offset` into `[reg + #imm]` while keeping OOB accesses inside the `PROT_NONE` guard region |
 
 Rules:
 

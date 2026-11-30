@@ -14,10 +14,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use wasmos_abi::TargetHeader;
+use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, PAGE_SIZE, TargetHeader};
 use wasmtime::{Cache, CacheConfig, Config, Engine, Linker, Module};
 
-use crate::error::{KernelBug, KernelError};
+use crate::error::{GuestFault, KernelBug, KernelError};
 use crate::fault::VmResult;
 use crate::linker::build_shared_linker;
 use crate::module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCache, ModuleCacheStats};
@@ -25,7 +25,7 @@ use crate::state::{EpochTickerInner, EpochTickerState, StoreData};
 
 const ENGINE_MAX_WASM_STACK: usize = 8 << 20;
 const ENGINE_ASYNC_STACK_SIZE: usize = 16 << 20;
-const ENGINE_MEMORY_RESERVATION: u64 = 512 << 20;
+const ENGINE_GC_HEAP_RESERVATION: u64 = 512 << 20;
 
 /// Process-wide host runtime shared across every [`crate::Os`] (`docs/arch.md` §3.2, §3.4).
 ///
@@ -34,6 +34,7 @@ const ENGINE_MEMORY_RESERVATION: u64 = 512 << 20;
 /// ticker thread.
 pub struct Host {
     engine: Engine,
+    task_size: u64,
     engine_config_hash: [u8; 32],
     linker: Linker<StoreData>,
     module_cache: ModuleCache,
@@ -76,15 +77,16 @@ fn spawn_epoch_ticker(engine: Engine, ticker: Arc<EpochTickerInner>) {
         });
 }
 
-fn compute_engine_config_hash(has_disk_cache: bool) -> [u8; 32] {
+fn compute_engine_config_hash(task_size: u64, has_disk_cache: bool) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"wasmos-engine-v2");
+    hasher.update(b"wasmos-engine-v3");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(std::env::consts::ARCH.as_bytes());
     hasher.update(std::env::consts::OS.as_bytes());
     hasher.update((ENGINE_MAX_WASM_STACK as u64).to_le_bytes());
     hasher.update((ENGINE_ASYNC_STACK_SIZE as u64).to_le_bytes());
-    hasher.update(ENGINE_MEMORY_RESERVATION.to_le_bytes());
+    hasher.update(task_size.to_le_bytes());
+    hasher.update(ENGINE_GC_HEAP_RESERVATION.to_le_bytes());
     hasher.update([u8::from(has_disk_cache)]);
     let mut out = [0_u8; 32];
     out.copy_from_slice(&hasher.finalize());
@@ -92,7 +94,8 @@ fn compute_engine_config_hash(has_disk_cache: bool) -> [u8; 32] {
 }
 
 impl Host {
-    /// Creates a [`Host`] with the default in-memory module cache budget and no on-disk cache.
+    /// Creates a [`Host`] with the default in-memory module cache budget, default `TASK_SIZE`
+    /// (`16 GiB`), and no on-disk cache.
     pub fn new() -> Result<Self, KernelError> {
         Self::with_options(None, DEFAULT_MODULE_CACHE_BYTES)
     }
@@ -103,11 +106,28 @@ impl Host {
     }
 
     /// Creates a [`Host`] with an optional on-disk cache directory and explicit in-memory
-    /// compiled-module cache byte budget.
+    /// compiled-module cache byte budget, using [`DEFAULT_TASK_SIZE`].
     pub fn with_options(
         cache_dir: Option<&Path>,
         module_cache_bytes: usize,
     ) -> Result<Self, KernelError> {
+        Self::with_task_size(cache_dir, module_cache_bytes, DEFAULT_TASK_SIZE)
+    }
+
+    /// Creates a [`Host`] with an optional on-disk cache directory, in-memory compiled-module
+    /// cache byte budget, and per-process virtual address-space reservation (`task_size_bytes`).
+    pub fn with_task_size(
+        cache_dir: Option<&Path>,
+        module_cache_bytes: usize,
+        task_size_bytes: u64,
+    ) -> Result<Self, KernelError> {
+        if task_size_bytes < PAGE_SIZE || (task_size_bytes & PAGE_SIZE.saturating_sub(1)) != 0 {
+            return Err(KernelError::Guest(GuestFault::invalid_binary(
+                Errno::Einval,
+                format!("task_size ({task_size_bytes} bytes) must be a non-zero multiple of {PAGE_SIZE}"),
+            )));
+        }
+
         let mut cfg = Config::new();
         cfg.wasm_memory64(true);
         cfg.wasm_exceptions(true);
@@ -123,8 +143,10 @@ impl Host {
         cfg.epoch_interruption(true);
         cfg.max_wasm_stack(ENGINE_MAX_WASM_STACK);
         cfg.async_stack_size(ENGINE_ASYNC_STACK_SIZE);
-        cfg.memory_reservation(ENGINE_MEMORY_RESERVATION);
+        cfg.memory_reservation(task_size_bytes);
         cfg.memory_may_move(false);
+        cfg.gc_heap_reservation(ENGINE_GC_HEAP_RESERVATION);
+        cfg.gc_heap_may_move(false);
 
         let disk_cache = if let Some(dir) = cache_dir {
             let abs_dir = if dir.is_absolute() {
@@ -145,7 +167,7 @@ impl Host {
         };
 
         let engine = Engine::new(&cfg).map_err(KernelBug::Engine)?;
-        let engine_config_hash = compute_engine_config_hash(disk_cache.is_some());
+        let engine_config_hash = compute_engine_config_hash(task_size_bytes, disk_cache.is_some());
         let linker = build_shared_linker(&engine)?;
         let module_cache = ModuleCache::new(module_cache_bytes);
         let ticker = Arc::new(EpochTickerInner {
@@ -159,12 +181,19 @@ impl Host {
 
         Ok(Self {
             engine,
+            task_size: task_size_bytes,
             engine_config_hash,
             linker,
             module_cache,
             disk_cache,
             ticker,
         })
+    }
+
+    /// Returns the configured per-process virtual address-space reservation (`TASK_SIZE`) in bytes.
+    #[must_use]
+    pub const fn task_size(&self) -> u64 {
+        self.task_size
     }
 
     /// Parses `submilli.target`, validates ABI v2 imports, and compiles (or retrieves from the

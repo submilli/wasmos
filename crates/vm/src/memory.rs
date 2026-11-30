@@ -104,9 +104,20 @@ pub(crate) fn allocate_process_memory(
     store: &mut Store<StoreData>,
     init_pages: u64,
 ) -> VmResult<Memory> {
+    let min_pages = init_pages.max(1);
+    let task_size = store.data().os().task_size();
+    let Some(init_bytes) = min_pages.checked_mul(WASM_PAGE_SIZE) else {
+        return Err(GuestFault::oom("process initial memory size overflows u64").into());
+    };
+    if init_bytes > task_size {
+        return Err(GuestFault::oom(format!(
+            "process initial memory ({init_bytes} bytes) exceeds task_size ({task_size} bytes)"
+        ))
+        .into());
+    }
     let mut mem_ty = MemoryTypeBuilder::default();
     mem_ty.memory64(true);
-    mem_ty.min(init_pages.max(1));
+    mem_ty.min(min_pages);
     let built_ty = mem_ty.build().map_err(classify_resource_error)?;
     kernel_memory_new(store, built_ty).map_err(classify_resource_error)
 }

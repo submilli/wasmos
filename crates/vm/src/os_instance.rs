@@ -109,6 +109,12 @@ impl Os {
         self.store_limits
     }
 
+    /// Returns the configured per-process virtual address-space reservation (`TASK_SIZE`) in bytes.
+    #[must_use]
+    pub fn task_size(&self) -> u64 {
+        self.host.task_size()
+    }
+
     /// Acquires the single per-OS kernel lock (`docs/arch.md` §4.4).
     ///
     /// Callers must drop the returned [`MutexGuard`] before suspending a fiber, entering guest

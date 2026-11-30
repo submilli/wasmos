@@ -35,3 +35,4 @@ pub use loader::{extract_target_header, validate_v2_module};
 pub use module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCacheStats};
 pub use os::{Os, WasmOs};
 pub use state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
+pub use wasmos_abi::{DEFAULT_TASK_SIZE, PAGE_SIZE};

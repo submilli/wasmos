@@ -1,3 +1,78 @@
+diff --git a/src/bounds_checks.rs b/src/bounds_checks.rs
+index 3abf843..037442e 100644
+--- a/src/bounds_checks.rs
++++ b/src/bounds_checks.rs
+@@ -22,7 +22,7 @@
+ use crate::{
+     Reachability,
+     func_environ::FuncEnvironment,
+-    translate::{HeapData, TargetEnvironment},
++    translate::{HeapData, MemoryKind, TargetEnvironment},
+     trap::TranslateTrap,
+ };
+ use Reachability::*;
+@@ -342,6 +342,61 @@ fn bounds_check_field_access(
+     // Since we have to emit explicit bounds checks, we might as well be
+     // precise, not rely on the virtual memory subsystem at all, and not
+     // factor in the guard pages here.
++    // Fast path for immovable virtual-memory linear heaps (including memory64)
++    // whose offset + access_size fits within the `PROT_NONE` guard region:
++    //
++    //   1. `Memory::new_dynamic` and `LocalMemory::grow` guarantee
++    //      `current_len <= memory_reservation`, and `can_use_virtual_memory`
++    //      guarantees `wasm_page_size >= host_page_size`. When
++    //      `memory_reservation` is also host-page-aligned, every byte in
++    //      `[current_len, memory_reservation + memory_guard_size)` is mapped
++    //      `PROT_NONE` inside `wasm_accessible()`.
++    //   2. Checking `index > memory_reservation` and clamping out-of-bounds
++    //      indices to `memory_reservation` (instead of subtracting
++    //      `offset + access_size` per access and clamping `addr` to `NULL`
++    //      after adding `offset`) keeps out-of-bounds accesses strictly inside
++    //      `[memory_reservation, memory_reservation + memory_guard_size)` both
++    //      architecturally and speculatively, while making `oob` and
++    //      `safe_index` depend solely on `index` so GVN deduplicates struct
++    //      field checks and ISLE folds `+ offset` into `[reg + #imm]`.
++    let host_page_mask = (1_u64 << host_page_size_log2) - 1;
++    if pointer_bit_width == 64
++        && heap.kind == MemoryKind::LinearMemory
++        && can_use_virtual_memory
++        && (memory_reservation & host_page_mask) == 0
++        && heap.memory.minimum_byte_size().unwrap_or(u64::MAX) <= memory_reservation
++        && !heap.memory.memory_may_move(&memory_tunables)
++        && backwards_offset.is_none()
++        && access_size > 0
++        && offset_and_size <= memory_guard_size
++        && memory_reservation.checked_add(memory_guard_size).is_some()
++    {
++        let bound_val = builder
++            .ins()
++            .iconst(env.pointer_type(), memory_reservation as i64);
++        let oob = make_compare(builder, IntCC::UnsignedGreaterThan, index, bound_val);
++        let safe_index = match oob_behavior {
++            OobBehavior::ExplicitTrap => {
++                env.trapnz(builder, oob, trap);
++                index
++            }
++            OobBehavior::ConditionallyLoadFromZero {
++                select_spectre_guard: true,
++            } => builder.ins().select_spectre_guard(oob, bound_val, index),
++            OobBehavior::ConditionallyLoadFromZero {
++                select_spectre_guard: false,
++            } => builder.ins().select(oob, bound_val, index),
++        };
++        return Reachable(compute_addr(
++            &mut builder.cursor(),
++            heap,
++            env.pointer_type(),
++            safe_index,
++            offset,
++            None,
++        ));
++    }
++
+     if can_use_virtual_memory
+         && heap.memory.minimum_byte_size().unwrap_or(u64::MAX) <= memory_reservation
+         && !heap.memory.memory_may_move(&memory_tunables)
 diff --git a/src/func_environ.rs b/src/func_environ.rs
 index 96a17cc..2213323 100644
 --- a/src/func_environ.rs

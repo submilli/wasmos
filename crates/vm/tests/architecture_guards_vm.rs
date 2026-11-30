@@ -180,6 +180,7 @@ fn wasmtime_patch_matches_arch_15_and_vm_uses_sync_limiter_and_thread_pool() {
         "src/runtime/store/data.rs",
         "src/runtime/store/gc.rs",
         "src/runtime/vm/libcalls.rs",
+        "src/runtime/vm/memory.rs",
         "src/runtime/vm/traphandlers.rs",
     ];
     assert_eq!(
@@ -191,13 +192,14 @@ fn wasmtime_patch_matches_arch_15_and_vm_uses_sync_limiter_and_thread_pool() {
         root.join("patches/wasmtime-internal-cranelift-49.0.6-submilli.patch"),
     )
     .unwrap_or_else(|e| panic!("read cranelift patch: {e}"));
-    let cl_files: Vec<String> = cl_patch
+    let mut cl_files: Vec<String> = cl_patch
         .lines()
         .filter_map(|l| l.strip_prefix("diff --git a/"))
         .filter_map(|rest| rest.split_whitespace().next())
         .map(String::from)
         .collect();
-    assert_eq!(cl_files, vec!["src/func_environ.rs"]);
+    cl_files.sort();
+    assert_eq!(cl_files, vec!["src/bounds_checks.rs", "src/func_environ.rs"]);
 
     // 2. `wasmos-vm` uses synchronous `ResourceLimiter` (no `ResourceLimiterAsync`, no
     //    `async-trait`, no `grow_on_fiber`, no `reset_and_decommit`, no memory slot pool).

@@ -1,12 +1,12 @@
 diff --git a/src/compile/code_builder.rs b/src/compile/code_builder.rs
-index 6915e9f..8d8324c 100644
+index 6915e9f..e70b694 100644
 --- a/src/compile/code_builder.rs
 +++ b/src/compile/code_builder.rs
 @@ -862,5 +862,6 @@ impl std::hash::Hash for HashedEngineCompileEnv<'_> {
  
          // Catch accidental bugs of reusing across crate versions.
          config.module_version.hash(hasher);
-+        "submilli-engine-safepoint-v3".hash(hasher);
++        "submilli-engine-safepoint-v4".hash(hasher);
      }
  }
 diff --git a/src/runtime.rs b/src/runtime.rs
@@ -523,6 +523,24 @@ index b8d9f63..e6f65c8 100644
      })?
  }
  
+diff --git a/src/runtime/vm/memory.rs b/src/runtime/vm/memory.rs
+index 0419a76..4f656f5 100644
+--- a/src/runtime/vm/memory.rs
++++ b/src/runtime/vm/memory.rs
+@@ -249,6 +249,13 @@ impl Memory {
+         let (minimum, maximum) = Self::limit_new(ty, limiter).await?;
+         let tunables = engine.tunables();
+         let memory_tunables = MemoryTunables::new(tunables, kind);
++        if !ty.memory_may_move(&memory_tunables) {
++            let reservation = usize::try_from(memory_tunables.reservation()).unwrap_or(usize::MAX);
++            ensure!(
++                minimum <= reservation,
++                "memory minimum size of {minimum} bytes exceeds immovable memory reservation of {reservation} bytes",
++            );
++        }
+         let allocation = creator.new_memory(ty, &memory_tunables, minimum, maximum)?;
+ 
+         let memory = LocalMemory::new(ty, &memory_tunables, allocation, memory_image)?;
 diff --git a/src/runtime/vm/traphandlers.rs b/src/runtime/vm/traphandlers.rs
 index 7ea34b1..91a293a 100644
 --- a/src/runtime/vm/traphandlers.rs

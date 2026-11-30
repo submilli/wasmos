@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Parser, Subcommand};
 use wasmos_kernel::vfs::BindMount;
 use wasmos_oci::ImageStore;
+use wasmos_vm::PAGE_SIZE;
 
 pub(crate) const DEFAULT_BASE_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos:v2";
 pub(crate) const DEFAULT_PYTHON_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos-python:v2-3.13";
@@ -33,7 +34,7 @@ pub(crate) enum Commands {
         image: String,
     },
     /// Run a command in a new WasmOS container (`wasmos run -it ghcr.io/submilli/wasm-os:latest`).
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// List locally cached WasmOS OCI images.
     Images,
     /// Load an OCI or `docker save` image archive (`wasmos load -i image.tar`).
@@ -94,6 +95,9 @@ pub(crate) struct RunArgs {
     /// Memory limit for the entire OS instance (e.g. `256m`, `512m`, `1g`).
     #[arg(short = 'm', long = "memory", default_value = "512m")]
     pub(crate) memory: String,
+    /// Per-process virtual address-space reservation (`TASK_SIZE`, e.g. `4g`, `16g`, `64g`).
+    #[arg(long = "task-size", default_value = "16g")]
+    pub(crate) task_size: String,
     /// Disable on-disk Wasmtime compiled-module cache (defaults to `<store-dir>/cache`).
     #[arg(long = "no-cache")]
     pub(crate) no_cache: bool,
@@ -130,7 +134,9 @@ pub(crate) fn parse_memory_bytes(spec: &str) -> Result<u64, String> {
     if s.is_empty() {
         return Err("empty memory limit".to_string());
     }
-    const UNITS: [(&str, u32); 6] = [
+    const UNITS: [(&str, u32); 8] = [
+        ("tb", 40),
+        ("t", 40),
         ("gb", 30),
         ("g", 30),
         ("mb", 20),
@@ -148,6 +154,17 @@ pub(crate) fn parse_memory_bytes(spec: &str) -> Result<u64, String> {
         .map_err(|_| format!("invalid memory limit `{spec}`"))?;
     n.checked_mul(mult)
         .ok_or_else(|| format!("memory limit `{spec}` overflows u64"))
+}
+
+pub(crate) fn parse_task_size_bytes(spec: &str) -> Result<u64, String> {
+    let bytes =
+        parse_memory_bytes(spec).map_err(|_| format!("invalid --task-size `{spec}`"))?;
+    if bytes < PAGE_SIZE || (bytes & PAGE_SIZE.saturating_sub(1)) != 0 {
+        return Err(format!(
+            "invalid --task-size `{spec}`: must be a non-zero multiple of 64 KiB (e.g. `4g`, `16g`, `64g`)"
+        ));
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn parse_bind_mount(spec: &str) -> Result<BindMount, String> {
@@ -273,8 +290,14 @@ mod tests {
         assert_eq!(parse_memory_bytes("256MB"), Ok(256 << 20));
         assert_eq!(parse_memory_bytes("2g"), Ok(2 << 30));
         assert_eq!(parse_memory_bytes("2GB"), Ok(2 << 30));
+        assert_eq!(parse_memory_bytes("1t"), Ok(1 << 40));
         for bad in ["", "abc", "-10m"] {
             assert!(parse_memory_bytes(bad).is_err());
+        }
+        assert_eq!(parse_task_size_bytes("16g"), Ok(16 << 30));
+        assert_eq!(parse_task_size_bytes("64GB"), Ok(64 << 30));
+        for bad_ts in ["0", "4k", "100000", "abc"] {
+            assert!(parse_task_size_bytes(bad_ts).is_err());
         }
     }
 
@@ -337,11 +360,25 @@ mod tests {
             if let Commands::Run(r) = cli.command {
                 assert!(r.interactive && r.tty && r.rm);
                 assert_eq!(r.memory, "256m");
+                assert_eq!(r.task_size, "16g");
                 assert_eq!(r.network, "none");
                 assert_eq!(r.command, vec!["/bin/sh", "-c", "echo hi"]);
             } else {
                 panic!("expected Run subcommand");
             }
         }
+
+        let custom_ts = Cli::try_parse_from([
+            "wasmos",
+            "run",
+            "--task-size",
+            "64g",
+            "wasmos",
+            "/bin/true",
+        ]);
+        assert!(matches!(
+            custom_ts,
+            Ok(Cli { command: Commands::Run(r), .. }) if r.task_size == "64g"
+        ));
     }
 }
