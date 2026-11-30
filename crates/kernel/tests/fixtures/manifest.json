@@ -377,7 +377,7 @@
     },
     {
       "path": "threads/threads_sync.wasm",
-      "sha256": "ba13716efa6b717aabc1bb6e7fb5f9598768dec104023b7e85da00cdb4a3126c",
+      "sha256": "6613c1be5a589f71f2e56fa136555b8c2ea8bf32bcf6e450af50c6e32377a9e9",
       "size": 48081,
       "abi_major": 2,
       "source": "threads/threads_sync.c",

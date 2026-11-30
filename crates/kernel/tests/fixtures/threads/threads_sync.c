@@ -40,7 +40,8 @@ static void check_mutex_types(void)
 }
 
 static pthread_mutex_t cv_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t cv_ready = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t cv_start = PTHREAD_COND_INITIALIZER;
 static int cv_waiters_ready;
 static int cv_go;
 static int cv_woken;
@@ -50,9 +51,9 @@ static void *cv_waiter(void *arg)
 	(void)arg;
 	pthread_mutex_lock(&cv_mu);
 	cv_waiters_ready++;
-	pthread_cond_signal(&cv);
+	pthread_cond_signal(&cv_ready);
 	while (!cv_go)
-		pthread_cond_wait(&cv, &cv_mu);
+		pthread_cond_wait(&cv_start, &cv_mu);
 	cv_woken++;
 	pthread_mutex_unlock(&cv_mu);
 	return NULL;
@@ -66,9 +67,9 @@ static void check_condvar(void)
 
 	pthread_mutex_lock(&cv_mu);
 	while (cv_waiters_ready < 3)
-		pthread_cond_wait(&cv, &cv_mu);
+		pthread_cond_wait(&cv_ready, &cv_mu);
 	cv_go = 1;
-	pthread_cond_broadcast(&cv);
+	pthread_cond_broadcast(&cv_start);
 	pthread_mutex_unlock(&cv_mu);
 
 	for (int i = 0; i < 3; i++)
@@ -83,7 +84,7 @@ static void check_condvar(void)
 		ts.tv_nsec -= 1000000000L;
 	}
 	pthread_mutex_lock(&cv_mu);
-	int tr = pthread_cond_timedwait(&cv, &cv_mu, &ts);
+	int tr = pthread_cond_timedwait(&cv_ready, &cv_mu, &ts);
 	pthread_mutex_unlock(&cv_mu);
 	printf("condvar: woken=%d timedout=%d\n", cv_woken, tr == ETIMEDOUT);
 }
