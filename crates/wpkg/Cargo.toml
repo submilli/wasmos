@@ -2,7 +2,7 @@
 
 [package]
 name = "wpkg"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 license = "Apache-2.0"
 description = "Package manager for WasmOS (linux/wasm64 OCI packages)"
