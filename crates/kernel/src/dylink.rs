@@ -342,7 +342,7 @@ pub fn resolve_shared_library(
     ld_library_path: &str,
     requested: &str,
     view: &ProcView,
-) -> Result<(String, Vec<u8>), String> {
+) -> Result<(String, std::sync::Arc<[u8]>), String> {
     if requested.is_empty() {
         return Err("Error loading shared library: empty path".to_string());
     }
@@ -351,7 +351,7 @@ pub fn resolve_shared_library(
             .resolve_path(cwd, requested, true, view)
             .map_err(|e| format!("Error loading shared library {requested}: {e:?}"))?;
         let bytes = vfs
-            .read_all(&norm, view)
+            .read_shared(&norm, view)
             .map_err(|e| format!("Error loading shared library {requested}: {e:?}"))?;
         if !bytes.starts_with(b"\0asm") {
             return Err(format!(
@@ -385,7 +385,7 @@ pub fn resolve_shared_library(
             format!("{dir}/{requested}")
         };
         if let Ok(norm) = vfs.resolve_path("/", &candidate, true, view) {
-            if let Ok(bytes) = vfs.read_all(&norm, view) {
+            if let Ok(bytes) = vfs.read_shared(&norm, view) {
                 if bytes.starts_with(b"\0asm") {
                     return Ok((norm, bytes));
                 }

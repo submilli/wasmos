@@ -267,14 +267,13 @@ impl WasmOs {
             ))
         })?;
 
-        let (root_module, _) = self.compile(&wasm_bytes)?;
+        let (root_module, _) = self.host.compile_cached_arc(&wasm_bytes)?;
         let argv_refs: Vec<&str> = final_argv.iter().map(String::as_str).collect();
         let env_refs: Vec<&str> = config.env.iter().map(String::as_str).collect();
 
-        let shared_root: Arc<[u8]> = Arc::from(wasm_bytes);
         self.run_module_with_vfs(SessionInit {
             exe_path: &resolved_exe,
-            wasm_bytes: shared_root,
+            wasm_bytes,
             module: root_module,
             base_image: config.base_image,
             binds: config.binds,

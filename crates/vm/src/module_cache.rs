@@ -7,12 +7,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use sha2::{Digest, Sha256};
 use wasmos_abi::TargetHeader;
 use wasmtime::{Engine, Module};
 
+use crate::disk_store::DiskModuleCache;
 use crate::fault::{VmResult, classify_compile_error};
 use crate::loader::{extract_target_header, validate_v2_module};
 
@@ -60,9 +61,20 @@ struct CacheEntry {
     last_used_seq: u64,
 }
 
+type ArcCacheId = (usize, usize, [u8; 32]);
+
+fn arc_cache_id(wasm_bytes: &Arc<[u8]>, engine_config_hash: [u8; 32]) -> ArcCacheId {
+    (
+        Arc::as_ptr(wasm_bytes).cast::<u8>().addr(),
+        wasm_bytes.len(),
+        engine_config_hash,
+    )
+}
+
 struct ModuleCacheInner {
     entries: BTreeMap<ModuleCacheKey, CacheEntry>,
     lru: BTreeMap<u64, ModuleCacheKey>,
+    arc_index: BTreeMap<ArcCacheId, (Weak<[u8]>, ModuleCacheKey)>,
     next_seq: u64,
     used_bytes: usize,
     max_bytes: usize,
@@ -76,6 +88,7 @@ impl ModuleCacheInner {
         Self {
             entries: BTreeMap::new(),
             lru: BTreeMap::new(),
+            arc_index: BTreeMap::new(),
             next_seq: 0,
             used_bytes: 0,
             max_bytes,
@@ -83,6 +96,42 @@ impl ModuleCacheInner {
             misses: 0,
             evictions: 0,
         }
+    }
+
+    fn record_arc(&mut self, arc_id: ArcCacheId, wasm_bytes: &Arc<[u8]>, key: ModuleCacheKey) {
+        let prune_limit = self.entries.len().saturating_mul(4).saturating_add(64);
+        if self.arc_index.len() > prune_limit {
+            self.arc_index
+                .retain(|_, (weak, k)| weak.strong_count() > 0 && self.entries.contains_key(k));
+        }
+        self.arc_index
+            .insert(arc_id, (Arc::downgrade(wasm_bytes), key));
+    }
+
+    fn lookup_arc(
+        &mut self,
+        arc_id: ArcCacheId,
+        wasm_bytes: &Arc<[u8]>,
+    ) -> Option<(Module, TargetHeader)> {
+        let key = match self.arc_index.get(&arc_id) {
+            Some((weak, key))
+                if weak
+                    .upgrade()
+                    .is_some_and(|live| Arc::ptr_eq(&live, wasm_bytes)) =>
+            {
+                *key
+            }
+            Some(_) => {
+                self.arc_index.remove(&arc_id);
+                return None;
+            }
+            None => return None,
+        };
+        let hit = self.touch_and_get(key);
+        if hit.is_none() {
+            self.arc_index.remove(&arc_id);
+        }
+        hit
     }
 
     fn alloc_seq(&mut self) -> u64 {
@@ -183,35 +232,97 @@ impl ModuleCache {
             .stats()
     }
 
-    /// Returns a cached `(Module, TargetHeader)` or compiles, validates, and caches `wasm_bytes`.
+    /// Returns a cached `(Module, TargetHeader)` or loads from `disk_cache` / compiles, validates,
+    /// and caches `wasm_bytes`.
     ///
-    /// Compilation runs outside the cache lock so concurrent OSes do not block cache lookups.
+    /// Disk load and compilation run outside the cache lock so concurrent OSes do not block hits.
     pub(crate) fn compile_or_get(
         &self,
         engine: &Engine,
         engine_config_hash: [u8; 32],
+        disk_cache: Option<&DiskModuleCache>,
         wasm_bytes: &[u8],
     ) -> VmResult<(Module, TargetHeader)> {
-        let key = ModuleCacheKey::new(wasm_bytes, engine_config_hash);
-        {
+        self.compile_or_get_inner(engine, engine_config_hash, disk_cache, wasm_bytes, None)
+    }
+
+    /// Zero-hash fast-path variant of [`Self::compile_or_get`] for shared `Arc<[u8]>` binaries.
+    ///
+    /// Warm hits resolve directly by live `Arc` identity without re-hashing `wasm_bytes`.
+    pub(crate) fn compile_or_get_arc(
+        &self,
+        engine: &Engine,
+        engine_config_hash: [u8; 32],
+        disk_cache: Option<&DiskModuleCache>,
+        wasm_bytes: &Arc<[u8]>,
+    ) -> VmResult<(Module, TargetHeader)> {
+        self.compile_or_get_inner(
+            engine,
+            engine_config_hash,
+            disk_cache,
+            wasm_bytes.as_ref(),
+            Some(wasm_bytes),
+        )
+    }
+
+    fn compile_or_get_inner(
+        &self,
+        engine: &Engine,
+        engine_config_hash: [u8; 32],
+        disk_cache: Option<&DiskModuleCache>,
+        wasm_bytes: &[u8],
+        wasm_arc: Option<&Arc<[u8]>>,
+    ) -> VmResult<(Module, TargetHeader)> {
+        let arc_id = wasm_arc.map(|arc| arc_cache_id(arc, engine_config_hash));
+        if let (Some(id), Some(arc)) = (arc_id, wasm_arc) {
             let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(hit) = cache.touch_and_get(key) {
+            if let Some(hit) = cache.lookup_arc(id, arc) {
                 cache.hits = cache.hits.saturating_add(1);
                 return Ok(hit);
             }
         }
 
+        let key = ModuleCacheKey::new(wasm_bytes, engine_config_hash);
+        {
+            let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(hit) = cache.touch_and_get(key) {
+                cache.hits = cache.hits.saturating_add(1);
+                if let (Some(id), Some(arc)) = (arc_id, wasm_arc) {
+                    cache.record_arc(id, arc, key);
+                }
+                return Ok(hit);
+            }
+        }
+
         let header = extract_target_header(wasm_bytes)?;
-        let compiled = Module::new(engine, wasm_bytes).map_err(classify_compile_error)?;
-        validate_v2_module(wasm_bytes, &compiled)?;
+        let compiled = if let Some(loaded) =
+            disk_cache.and_then(|dc| dc.load(engine, key.content_sha256))
+        {
+            validate_v2_module(wasm_bytes, &loaded)?;
+            loaded
+        } else {
+            let fresh = Module::new(engine, wasm_bytes).map_err(classify_compile_error)?;
+            validate_v2_module(wasm_bytes, &fresh)?;
+            if let Some(dc) = disk_cache {
+                dc.record_miss();
+                dc.store(key.content_sha256, &fresh);
+            }
+            fresh
+        };
         let est_bytes = estimate_module_bytes(&compiled, wasm_bytes.len());
 
         let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         cache.misses = cache.misses.saturating_add(1);
         if let Some(existing) = cache.touch_and_get(key) {
+            if let (Some(id), Some(arc)) = (arc_id, wasm_arc) {
+                cache.record_arc(id, arc, key);
+            }
             return Ok(existing);
         }
         cache.insert(key, compiled.clone(), header, est_bytes);
+        if let (Some(id), Some(arc)) = (arc_id, wasm_arc) {
+            cache.record_arc(id, arc, key);
+        }
         Ok((compiled, header))
     }
 
@@ -324,5 +435,38 @@ mod tests {
             cache.lookup_for_test(k2).is_none(),
             "different engine_config_hash must not hit cached entry"
         );
+    }
+
+    #[test]
+    fn arc_fast_path_hits_without_rehashing_and_prunes_dropped_arcs() {
+        let (_engine, module) = test_engine_and_module();
+        let cfg_hash = [0x33_u8; 32];
+        let shared: Arc<[u8]> = Arc::from(b"arc-wasm-image".as_slice());
+        let key = ModuleCacheKey::new(&shared, cfg_hash);
+        let arc_id = arc_cache_id(&shared, cfg_hash);
+
+        let cache = ModuleCache::new(1024);
+        {
+            let mut inner = cache.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.insert(key, module, TEST_HDR, 64);
+            inner.record_arc(arc_id, &shared, key);
+            assert!(inner.lookup_arc(arc_id, &shared).is_some());
+        }
+
+        // Different Arc with same bytes does not match `shared`'s pointer slot, and dropping
+        // `shared` invalidates its weak reference so stale pointers can never alias.
+        let other: Arc<[u8]> = Arc::from(b"arc-wasm-image".as_slice());
+        drop(shared);
+        {
+            let mut inner = cache.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(
+                inner.lookup_arc(arc_id, &other).is_none(),
+                "dropped Arc weak entry must not match a distinct Arc"
+            );
+            assert!(
+                !inner.arc_index.contains_key(&arc_id),
+                "stale weak entry must be pruned on mismatch"
+            );
+        }
     }
 }

@@ -237,8 +237,8 @@ impl Os {
         self.bin_bytes.contains_key(exe_path)
     }
 
-    pub(crate) fn compile_cached(&self, wasm_bytes: &[u8]) -> VmResult<Module> {
-        self.host.compile_cached(wasm_bytes).map(|(m, _)| m)
+    pub(crate) fn compile_cached_arc(&self, wasm_bytes: &Arc<[u8]>) -> VmResult<Module> {
+        self.host.compile_cached_arc(wasm_bytes).map(|(m, _)| m)
     }
 
     pub(crate) fn resolve_compiled_module(
@@ -255,7 +255,7 @@ impl Os {
                 return Ok(m.clone());
             }
         }
-        self.compile_cached(wasm_bytes)
+        self.compile_cached_arc(wasm_bytes)
     }
 
     pub(crate) fn set_process_vm(&self, pid: i32, store_id: u64, mem: Memory) {

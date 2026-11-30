@@ -1,0 +1,22 @@
+[package]
+name = "wasmos-cwasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal audited unsafe boundary for mmap-deserializing host-trusted Wasmtime .cwasm cache files"
+
+[dependencies]
+wasmtime = { version = "49.0", default-features = false, features = ["runtime", "std"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"

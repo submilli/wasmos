@@ -241,6 +241,20 @@ impl Vfs {
         self.overlay.read_all(norm_path)
     }
 
+    /// Reads a file as a shared `Arc<[u8]>`, avoiding a full copy for unmodified base-image files.
+    pub fn read_shared(&self, norm_path: &str, proc_view: &ProcView) -> Result<Arc<[u8]>, Errno> {
+        if ProcFs::is_proc_path(norm_path) {
+            return ProcFs::read_all(norm_path, proc_view).map(Arc::from);
+        }
+        if let Some(b) = self.binds.resolve_following(norm_path)? {
+            return self.binds.read_all(&b).map(Arc::from);
+        }
+        if DevFs::is_builtin(norm_path) {
+            return DevFs::read_all(norm_path).map(Arc::from);
+        }
+        self.overlay.read_shared(norm_path)
+    }
+
     pub fn read_at(
         &self,
         norm_path: &str,

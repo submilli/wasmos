@@ -190,11 +190,22 @@ fn resolved_dependency_graph_enforces_crate_boundaries() {
                 });
             assert_eq!(
                 direct_wasmtime,
-                name == "wasmos-vm",
-                "only `wasmos-vm` may directly depend on `wasmtime*` (found on `{name}`)"
+                matches!(name, "wasmos-vm" | "wasmos-cwasm"),
+                "only `wasmos-vm` and `wasmos-cwasm` may directly depend on `wasmtime*` (found on `{name}`)"
             );
         }
     }
+
+    let cwasm_src = read_text(&root.join("crates/cwasm/src/lib.rs"));
+    let unsafe_count = cwasm_src.matches("unsafe {").count();
+    assert_eq!(
+        unsafe_count, 1,
+        "wasmos-cwasm must contain exactly one audited `unsafe` block (`Module::deserialize_file`), found {unsafe_count}"
+    );
+    assert!(
+        cwasm_src.contains("Module::deserialize_file(") && cwasm_src.contains("#![deny(unsafe_code)]"),
+        "wasmos-cwasm must deny unsafe_code crate-wide and wrap only Module::deserialize_file"
+    );
 
     let mut deps_by_id = BTreeMap::new();
     let nodes = meta

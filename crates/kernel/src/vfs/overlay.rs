@@ -216,6 +216,16 @@ impl OverlayTmpFs {
         }
     }
 
+    /// Zero-copy read for immutable base-image files; clones into an `Arc<[u8]>` for CoW files.
+    pub fn read_shared(&self, norm_path: &str) -> Result<Arc<[u8]>, Errno> {
+        match self.node(norm_path).ok_or(Errno::Enoent)? {
+            VfsNode::File { content: FileContent::Shared(arc), .. } => Ok(Arc::clone(arc)),
+            VfsNode::File { content, .. } => Ok(Arc::from(content.as_slice())),
+            VfsNode::Dir { .. } => Err(Errno::Eisdir),
+            _ => Err(Errno::Einval),
+        }
+    }
+
     pub fn read_at(&self, norm_path: &str, offset: u64, max_len: usize) -> Result<Vec<u8>, Errno> {
         match self.node(norm_path).ok_or(Errno::Enoent)? {
             VfsNode::File { content, .. } => Ok(read_slice_at(content.as_slice(), offset, max_len)),

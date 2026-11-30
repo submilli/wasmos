@@ -313,3 +313,30 @@ fn sys_mmap_rejects_and_sys_read_caps_under_tight_budget() {
     assert_eq!(h.mem.read_bytes(b2, 128), Ok(vec![0xAB; 128]));
     drop(held);
 }
+
+#[test]
+fn read_shared_and_exec_resolve_return_zero_copy_arc_for_base_image_files() {
+    let mut base = BaseImage::new();
+    let payload: Arc<[u8]> = Arc::from(b"\0asm\x01\0\0\0zero-copy-binary".as_slice());
+    base.insert_file("/bin/app", 0o755, Arc::clone(&payload));
+    let vfs = Vfs::from_base_image(&base, MemoryBudget::new(4 << 20));
+    let view = empty_view();
+
+    let read = vfs.read_shared("/bin/app", &view);
+    assert!(read.as_ref().is_ok_and(|a| Arc::ptr_eq(a, &payload)));
+
+    let resolved = resolve_executable_or_shebang(
+        &vfs,
+        "/",
+        "/bin/app",
+        &["/bin/app".to_string()],
+        &[],
+        &view,
+    );
+    assert!(
+        resolved
+            .as_ref()
+            .is_ok_and(|(_, _, bytes)| Arc::ptr_eq(bytes, &payload)),
+        "resolve_executable_or_shebang must preserve zero-copy BaseImage Arc"
+    );
+}

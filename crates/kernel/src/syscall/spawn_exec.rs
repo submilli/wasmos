@@ -30,6 +30,9 @@ const MAX_SPAWN_ARGS_BYTES: u64 = 4096;
 const MAX_SPAWN_ACTIONS: u64 = 4096;
 const WASM_V1_HEADER: &[u8; 8] = b"\0asm\x01\0\0\0";
 
+/// Resolved executable image: `(normalized_path, final_argv, shared_wasm_bytes)`.
+pub type ResolvedExecutable = (String, Vec<String>, Arc<[u8]>);
+
 /// Resolves an executable or `#!` interpreter script in `Vfs` up to `MAX_SHEBANG_DEPTH`.
 pub fn resolve_executable_or_shebang(
     vfs: &Vfs,
@@ -38,7 +41,7 @@ pub fn resolve_executable_or_shebang(
     orig_argv: &[String],
     _env: &[String],
     view: &ProcView,
-) -> Result<(String, Vec<String>, Vec<u8>), Errno> {
+) -> Result<ResolvedExecutable, Errno> {
     let mut cur_path = raw_path.to_string();
     let mut cur_argv: Vec<String> = if orig_argv.is_empty() {
         vec![raw_path.to_string()]
@@ -48,7 +51,7 @@ pub fn resolve_executable_or_shebang(
 
     for _ in 0..MAX_SHEBANG_DEPTH {
         let norm = vfs.resolve_path(cwd, &cur_path, true, view)?;
-        let bytes = vfs.read_all(&norm, view)?;
+        let bytes = vfs.read_shared(&norm, view)?;
         if bytes.starts_with(b"\0asm") {
             return Ok((norm, cur_argv, bytes));
         }
@@ -129,7 +132,7 @@ pub fn resolve_exec_image(
     if !wasm_bytes.starts_with(WASM_V1_HEADER) {
         return Err(Errno::Enoexec);
     }
-    Ok(ExecRequest { exe_path, wasm_bytes: Arc::from(wasm_bytes), argv, env: env_vars })
+    Ok(ExecRequest { exe_path, wasm_bytes, argv, env: env_vars })
 }
 
 /// `SYS_execve(path, argv, envp)`.

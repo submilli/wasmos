@@ -3,8 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
-
 use wasmos_kernel::dylink::{
     DlopenRequest, RTLD_GLOBAL, RTLD_NOLOAD, RTLD_NOW, basename_of, parent_dir_of, parse_dylink0,
     resolve_shared_library,
@@ -334,7 +332,7 @@ fn discover_dlopen_inner(
     };
     let root_dylink = parse_dylink0(&root_vec)
         .map_err(|_| GuestFault::enoexec(format!("Invalid dylink.0 section in {norm_path}")))?;
-    let root_mod = match os.compile_cached(&root_vec) {
+    let root_mod = match os.compile_cached_arc(&root_vec) {
         Ok(m) => m,
         Err(VmError::Bug(bug)) => return Err(VmError::Bug(bug)),
         Err(VmError::Guest(_)) => {
@@ -352,7 +350,7 @@ fn discover_dlopen_inner(
             exe_dir: &root_dir,
             ld_library_path: &env.ld_lib,
             path: &norm_path,
-            bytes: Arc::from(root_vec),
+            bytes: root_vec,
             module: root_mod,
             dylink: root_dylink,
         },

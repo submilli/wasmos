@@ -108,7 +108,7 @@ impl<F: Fn(&str, &str) -> bool> TopoCollector<'_, F> {
             }
             let dep_dylink = parse_dylink0(&dep_vec)
                 .map_err(|_| GuestFault::enoexec(format!("Invalid dylink.0 section in {dep_norm}")))?;
-            let dep_mod = match self.os.compile_cached(&dep_vec) {
+            let dep_mod = match self.os.compile_cached_arc(&dep_vec) {
                 Ok(m) => m,
                 Err(VmError::Bug(bug)) => return Err(VmError::Bug(bug)),
                 Err(VmError::Guest(_)) => {
@@ -125,7 +125,7 @@ impl<F: Fn(&str, &str) -> bool> TopoCollector<'_, F> {
                 DfsNode {
                     path: dep_norm,
                     soname: dep_soname,
-                    bytes: Arc::from(dep_vec),
+                    bytes: dep_vec,
                     module: dep_mod,
                     dylink: dep_dylink,
                 },

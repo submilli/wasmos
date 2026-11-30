@@ -12,6 +12,7 @@
 #![deny(clippy::await_holding_lock)]
 
 pub mod disk_cache;
+pub(crate) mod disk_store;
 pub(crate) mod dylink;
 pub mod error;
 pub mod fault;

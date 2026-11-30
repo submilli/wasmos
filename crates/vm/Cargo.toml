@@ -6,8 +6,9 @@ license.workspace = true
 
 [dependencies]
 wasmos-abi = { path = "../abi" }
+wasmos-cwasm = { path = "../cwasm" }
 wasmos-kernel = { path = "../kernel" }
-wasmtime = { version = "49.0", default-features = false, features = ["cranelift", "runtime", "std", "async", "gc", "gc-drc", "parallel-compilation", "cache", "threads"] }
+wasmtime = { version = "49.0", default-features = false, features = ["cranelift", "runtime", "std", "async", "gc", "gc-drc", "parallel-compilation", "threads"] }
 futures = { version = "0.3", default-features = false, features = ["executor", "std"] }
 sha2 = "0.10"
 tokio = { version = "1.52", features = ["rt", "sync", "time", "macros", "io-util", "net"] }

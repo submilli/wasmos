@@ -64,12 +64,12 @@ fn finish_caller_return(
 fn validate_exec_bytes(
     os: &Os,
     exe_path: &str,
-    wasm_bytes: &[u8],
+    wasm_bytes: &Arc<[u8]>,
 ) -> Result<Result<(), Errno>, HostTrap> {
     if os.is_registered_bin(exe_path) {
         return Ok(Ok(()));
     }
-    match os.compile_cached(wasm_bytes) {
+    match os.compile_cached_arc(wasm_bytes) {
         Ok(_) => Ok(Ok(())),
         Err(VmError::Guest(fault)) => Ok(Err(fault.errno())),
         Err(VmError::Bug(bug)) => Err(HostTrap::KernelBug(bug.to_string())),
