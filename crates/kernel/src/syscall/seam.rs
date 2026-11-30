@@ -44,6 +44,12 @@ pub enum SyscallBlockState {
         cur_off: usize,
         total: usize,
     },
+    /// Blocking `openat` waiting for a peer reader or writer on a named pipe (FIFO).
+    FifoOpen {
+        pipe_id: u32,
+        is_reader: bool,
+        peer_counter: u64,
+    },
     /// Linear memory grown by the VM in response to [`SyscallControl::GrowMemory`].
     MemoryGrown { base_addr: u64, pages: u64 },
     /// VM memory growth failed (`ENOMEM`) in response to [`SyscallControl::GrowMemory`].

@@ -91,7 +91,7 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
                 Err(e) => return SyscallOutcome::err(e),
             }
         }
-        OpenFileKind::PipeRead(pipe_id) => {
+        OpenFileKind::PipeRead(pipe_id) | OpenFileKind::PipeRdWr(pipe_id) => {
             let (result, w_wq) = {
                 let Some(pipe) = ctx.kernel.pipes.get_mut(&pipe_id) else {
                     return SyscallOutcome::err(Errno::Ebadf);
@@ -176,7 +176,9 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
         return SyscallOutcome::err(Errno::Eagain);
     }
     let wait_reason = match kind {
-        OpenFileKind::PipeRead(pipe_id) => WaitReason::PipeRead(pipe_id),
+        OpenFileKind::PipeRead(pipe_id) | OpenFileKind::PipeRdWr(pipe_id) => {
+            WaitReason::PipeRead(pipe_id)
+        }
         OpenFileKind::Socket(_) => WaitReason::NetIo,
         OpenFileKind::EventFd(_) => WaitReason::Poll { deadline: None },
         _ => WaitReason::TtyRead,
@@ -322,7 +324,7 @@ pub(super) fn write_single_step(
     if let OpenFileKind::Socket(sock_id) = kind {
         return write_socket(ctx, sock_id, buf, count, nonblock, already_sent);
     }
-    if let OpenFileKind::PipeWrite(pipe_id) = kind {
+    if let OpenFileKind::PipeWrite(pipe_id) | OpenFileKind::PipeRdWr(pipe_id) = kind {
         return write_pipe_step(ctx, pipe_id, buf, count, nonblock, already_sent);
     }
 
@@ -383,6 +385,7 @@ pub(super) fn write_single_step(
         OpenFileKind::StdinPipe
         | OpenFileKind::PipeRead(_)
         | OpenFileKind::PipeWrite(_)
+        | OpenFileKind::PipeRdWr(_)
         | OpenFileKind::Epoll(_)
         | OpenFileKind::Socket(_) => Err(Errno::Ebadf),
     };

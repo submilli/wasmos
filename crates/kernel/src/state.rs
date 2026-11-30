@@ -40,6 +40,8 @@ pub enum WaitReason {
     TtyRead,
     PipeRead(u32),
     PipeWrite(u32),
+    FifoOpenRead(u32),
+    FifoOpenWrite(u32),
     NetIo,
     WaitChild,
     Sleep(Instant),

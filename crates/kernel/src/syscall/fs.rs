@@ -4,8 +4,11 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "fs_fifo.rs"]
+mod fifo;
 #[path = "fs_stat.rs"]
 mod stat;
+pub use self::fifo::sys_mknodat;
 pub use self::stat::{
     sys_fstat, sys_fsync, sys_getdents64, sys_newfstatat, sys_readlinkat, sys_statfs, sys_statx,
     sys_sync, sys_utimensat,
@@ -155,6 +158,7 @@ pub fn sys_unlinkat(ctx: &mut SyscallCtx<'_>, dirfd: i32, path_ptr: u64, flags: 
             }
         }
         ctx.kernel.vfs.unlink(&norm, rmdir)?;
+        ctx.kernel.gc_dropped_fifos();
         Ok(0)
     })();
     res.into()
@@ -214,6 +218,7 @@ pub fn sys_renameat(
         let (old_norm, _) = resolve_at(ctx, olddirfd, old_ptr, false)?;
         let (new_norm, _) = resolve_at(ctx, newdirfd, new_ptr, false)?;
         ctx.kernel.vfs.rename(&old_norm, &new_norm)?;
+        ctx.kernel.gc_dropped_fifos();
         Ok(0)
     })();
     res.into()
@@ -290,7 +295,10 @@ pub fn sys_openat(
     flags: i32,
     mode: i32,
 ) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
+    if let Some(out) = fifo::resume_fifo_open(ctx, flags) {
+        return out;
+    }
+    let res = (|| -> Result<SyscallOutcome, Errno> {
         let (creat, excl, nofollow) = (
             (flags & O_CREAT) != 0,
             (flags & O_EXCL) != 0,
@@ -303,7 +311,7 @@ pub fn sys_openat(
         let (trunc, must_dir) = ((flags & O_TRUNC) != 0, (flags & O_DIRECTORY) != 0);
 
         if let Some(target_fd) = parse_proc_self_fd(&norm, view.current_pid) {
-            return dup_fd_into_proc(ctx.kernel, target_fd, 0, cloexec);
+            return dup_fd_into_proc(ctx.kernel, target_fd, 0, cloexec).map(SyscallOutcome::ok);
         }
         if nofollow
             && !(creat && excl)
@@ -324,6 +332,12 @@ pub fn sys_openat(
         }
 
         let kind = match ctx.kernel.vfs.lookup(&norm, &view)? {
+            ResolvedTarget::Fifo(pipe_id) => {
+                if must_dir {
+                    return Err(Errno::Enotdir);
+                }
+                return Ok(fifo::open_fifo(ctx, pipe_id, flags, cloexec));
+            }
             ResolvedTarget::CharDev(CharDevice::Tty) => OpenFileKind::Tty,
             ResolvedTarget::CharDev(dev) => OpenFileKind::CharDev(dev),
             _ => {
@@ -341,7 +355,10 @@ pub fn sys_openat(
         let fd = ctx.kernel.active_proc()?.alloc_fd(0)?;
         let ofd_id = ctx.kernel.alloc_ofd(kind, flags);
         ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
-        Ok(i64::from(fd))
+        Ok(SyscallOutcome::ok(i64::from(fd)))
     })();
-    res.into()
+    match res {
+        Ok(out) => out,
+        Err(e) => SyscallOutcome::err(e),
+    }
 }

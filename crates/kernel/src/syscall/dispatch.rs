@@ -64,6 +64,7 @@ const FS_IO_POLL_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::IOCTL, |c, a| io::sys_ioctl(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
     (nr::FLOCK, |c, a| fs::sys_flock(c, arg_i32(a, 0), arg_i32(a, 1))),
     (nr::MKDIRAT, |c, a| fs::sys_mkdirat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::MKNODAT, |c, a| fs::sys_mknodat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 3))),
     (nr::UNLINKAT, |c, a| fs::sys_unlinkat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
     (nr::SYMLINKAT, |c, a| fs::sys_symlinkat(c, arg_u64(a, 0), arg_i32(a, 1), arg_u64(a, 2))),
     (nr::LINKAT, |c, a| fs::sys_linkat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 3), arg_i32(a, 4))),

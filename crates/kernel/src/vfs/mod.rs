@@ -40,6 +40,7 @@ use crate::clock::Clock;
 #[derive(Clone, Debug)]
 pub enum ResolvedTarget {
     VfsPath(String),
+    Fifo(u32),
     CharDev(CharDevice),
     ProcFile(Vec<u8>),
     ProcDir(Vec<DirEntry>),
@@ -195,6 +196,9 @@ impl Vfs {
         }
         if let Some(dev) = DevFs::char_device(norm_path) {
             return Ok(ResolvedTarget::CharDev(dev));
+        }
+        if let Some(pipe_id) = self.overlay.fifo_pipe_id(norm_path) {
+            return Ok(ResolvedTarget::Fifo(pipe_id));
         }
         if DevFs::is_builtin(norm_path) || self.overlay.contains(norm_path) {
             return Ok(ResolvedTarget::VfsPath(norm_path.to_string()));
@@ -484,6 +488,14 @@ impl Vfs {
         }
         self.overlay.create_unix_socket(norm_path, mode)
     }
+
+    pub fn create_fifo(&mut self, norm_path: &str, mode: u32, pipe_id: u32) -> Result<(), Errno> {
+        if norm_path.starts_with("/proc") || norm_path.starts_with("/dev") { return Err(Errno::Eacces); }
+        if self.binds.matches(norm_path) { return Err(Errno::Eopnotsupp); }
+        self.overlay.create_fifo(norm_path, mode, pipe_id)
+    }
+
+    pub fn drain_dropped_fifos(&mut self) -> Vec<u32> { self.overlay.drain_dropped_fifos() }
 
     pub fn readdir(&self, norm_path: &str, proc_view: &ProcView) -> Result<Vec<DirEntry>, Errno> {
         if ProcFs::is_proc_path(norm_path) {

@@ -29,6 +29,7 @@ pub enum OpenFileKind {
     CharDev(CharDevice),
     PipeRead(u32),
     PipeWrite(u32),
+    PipeRdWr(u32),
     Socket(u64),
     Epoll(u64),
     EventFd(u64),
@@ -120,6 +121,18 @@ impl FdOps for OpenFileKind {
                 Some(_) => 0,
                 None => POLLERR,
             },
+            Self::PipeRdWr(id) => {
+                let mut ev = 0_u32;
+                if let Some(pipe) = kernel.pipes.get(id) {
+                    if !pipe.buf.is_empty() {
+                        ev |= POLLIN | EPOLLRDNORM;
+                    }
+                    if pipe.buf.free_space() > 0 {
+                        ev |= POLLOUT | EPOLLWRNORM;
+                    }
+                }
+                ev
+            }
             Self::StdoutCapture | Self::StderrCapture => POLLOUT | EPOLLWRNORM,
             Self::StdinPipe => POLLIN | EPOLLRDNORM,
             Self::Socket(sock_id) => kernel.net.poll_socket(*sock_id),
@@ -191,7 +204,8 @@ impl FdOps for OpenFileKind {
             | Self::StdoutCapture
             | Self::StderrCapture
             | Self::PipeRead(_)
-            | Self::PipeWrite(_) => Ok(KStat::synthetic(
+            | Self::PipeWrite(_)
+            | Self::PipeRdWr(_) => Ok(KStat::synthetic(
                 5,
                 S_IFIFO | 0o600,
                 0,
@@ -204,7 +218,9 @@ impl FdOps for OpenFileKind {
     fn readable_bytes(&self, kernel: &KernelState) -> Option<usize> {
         match self {
             Self::Tty | Self::CharDev(CharDevice::Tty) => Some(kernel.tty.readable_len()),
-            Self::PipeRead(id) => Some(kernel.pipes.get(id).map_or(0, |p| p.buf.len())),
+            Self::PipeRead(id) | Self::PipeRdWr(id) => {
+                Some(kernel.pipes.get(id).map_or(0, |p| p.buf.len()))
+            }
             Self::Socket(sid) => Some(kernel.net.readable_len(*sid)),
             Self::StdinPipe => Some(kernel.stdin_data.len().saturating_sub(kernel.stdin_pos)),
             _ => None,

@@ -27,7 +27,7 @@ impl KernelState {
     pub fn alloc_ofd(&mut self, kind: OpenFileKind, status_flags: i32) -> u64 {
         let wq = match &kind {
             OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => self.tty_wq.clone(),
-            OpenFileKind::PipeRead(pid) => self
+            OpenFileKind::PipeRead(pid) | OpenFileKind::PipeRdWr(pid) => self
                 .pipes
                 .get(pid)
                 .map_or_else(WaitQueue::new, |p| p.read_wq.clone()),
@@ -126,6 +126,10 @@ impl KernelState {
             }
             OpenFileKind::PipeRead(pipe_id) => self.close_pipe_endpoint(pipe_id, true),
             OpenFileKind::PipeWrite(pipe_id) => self.close_pipe_endpoint(pipe_id, false),
+            OpenFileKind::PipeRdWr(pipe_id) => {
+                self.close_pipe_endpoint(pipe_id, true);
+                self.close_pipe_endpoint(pipe_id, false);
+            }
             _ => {}
         }
     }
@@ -145,7 +149,7 @@ impl KernelState {
                     notify_wq = Some((pipe.read_wq.clone(), POLLIN | POLLHUP | EPOLLRDHUP));
                 }
             }
-            remove_pipe = pipe.readers == 0 && pipe.writers == 0;
+            remove_pipe = !pipe.is_fifo && pipe.readers == 0 && pipe.writers == 0;
         }
         if remove_pipe {
             self.pipes.remove(&pipe_id);
@@ -159,6 +163,21 @@ impl KernelState {
             WaitReason::Poll { .. } => true,
             _ => false,
         });
+    }
+
+    /// Releases pipe channels owned by unlinked FIFO inodes once no open descriptors remain.
+    pub fn gc_dropped_fifos(&mut self) {
+        for pipe_id in self.vfs.drain_dropped_fifos() {
+            let remove = if let Some(pipe) = self.pipes.get_mut(&pipe_id) {
+                pipe.is_fifo = false;
+                pipe.readers == 0 && pipe.writers == 0
+            } else {
+                false
+            };
+            if remove {
+                self.pipes.remove(&pipe_id);
+            }
+        }
     }
 
     pub fn build_proc_view(&self) -> ProcView {

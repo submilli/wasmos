@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{DT_DIR, DT_LNK, DT_REG, DT_SOCK, S_IFDIR, S_IFLNK, S_IFREG, S_IFSOCK};
+use wasmos_abi::linux::{
+    DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK, S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG, S_IFSOCK,
+};
 use wasmos_abi::wire::{DirEntry, KStat};
 
 use super::base::{BaseEntry, BaseImage};
@@ -51,6 +53,7 @@ pub(crate) enum VfsNode {
     File { ino: u64, mode: u32, uid: u32, gid: u32, content: FileContent },
     Symlink { ino: u64, target: String },
     Socket { ino: u64, mode: u32 },
+    Fifo { ino: u64, mode: u32, pipe_id: u32 },
 }
 
 struct InodeEntry {
@@ -68,6 +71,7 @@ pub struct OverlayTmpFs {
     clock: Arc<dyn Clock>,
     paths: BTreeMap<String, u64>,
     inodes: BTreeMap<u64, InodeEntry>,
+    dropped_fifos: Vec<u32>,
     next_ino: u64,
 }
 
@@ -76,7 +80,7 @@ impl OverlayTmpFs {
     pub fn from_base_image(base: &BaseImage, budget: Arc<MemoryBudget>) -> Self {
         let mut fs = Self {
             budget, clock: Arc::new(HostClock::new()),
-            paths: BTreeMap::new(), inodes: BTreeMap::new(), next_ino: 100,
+            paths: BTreeMap::new(), inodes: BTreeMap::new(), dropped_fifos: Vec::new(), next_ino: 100,
         };
         for (path, entry) in base.iter() {
             let ino = fs.alloc_ino();
@@ -122,7 +126,16 @@ impl OverlayTmpFs {
             e.nlink = e.nlink.saturating_sub(1);
             e.nlink == 0
         });
-        if dead && !self.paths.contains_key(&format!("/.unlinked/{ino}")) { self.inodes.remove(&ino); }
+        if dead && !self.paths.contains_key(&format!("/.unlinked/{ino}")) {
+            if let Some(InodeEntry { node: VfsNode::Fifo { pipe_id, .. }, .. }) = self.inodes.remove(&ino) {
+                self.dropped_fifos.push(pipe_id);
+            }
+        }
+    }
+
+    pub fn drain_dropped_fifos(&mut self) -> Vec<u32> { std::mem::take(&mut self.dropped_fifos) }
+    #[must_use] pub fn fifo_pipe_id(&self, norm_path: &str) -> Option<u32> {
+        match self.node(norm_path)? { VfsNode::Fifo { pipe_id, .. } => Some(*pipe_id), _ => None }
     }
 
     fn entry(&self, norm_path: &str) -> Option<&InodeEntry> { self.inodes.get(self.paths.get(norm_path)?) }
@@ -184,6 +197,11 @@ impl OverlayTmpFs {
             }
             VfsNode::Socket { ino, mode } => {
                 let mut s = KStat::synthetic(*ino, S_IFSOCK | *mode, 0, 0, entry.mtime_sec);
+                s.nlink = entry.nlink;
+                s
+            }
+            VfsNode::Fifo { ino, mode, .. } => {
+                let mut s = KStat::synthetic(*ino, S_IFIFO | *mode, 0, 0, entry.mtime_sec);
                 s.nlink = entry.nlink;
                 s
             }
@@ -251,6 +269,7 @@ impl OverlayTmpFs {
                     Ok(())
                 }
                 VfsNode::Socket { .. } => Err(Errno::Enxio),
+                VfsNode::Fifo { .. } => Ok(()),
                 VfsNode::Symlink { .. } => Err(Errno::Eloop),
             };
         }
@@ -450,12 +469,23 @@ impl OverlayTmpFs {
     pub fn chmod(&mut self, norm_path: &str, new_mode: u32) -> Result<(), Errno> {
         let entry = self.entry_mut(norm_path).ok_or(Errno::Enoent)?;
         match &mut entry.node {
-            VfsNode::Dir { mode, .. } | VfsNode::File { mode, .. } | VfsNode::Socket { mode, .. } => {
+            VfsNode::Dir { mode, .. }
+            | VfsNode::File { mode, .. }
+            | VfsNode::Socket { mode, .. }
+            | VfsNode::Fifo { mode, .. } => {
                 *mode = new_mode & 0o7777;
                 Ok(())
             }
             VfsNode::Symlink { .. } => Ok(()),
         }
+    }
+
+    pub fn create_fifo(&mut self, norm_path: &str, mode: u32, pipe_id: u32) -> Result<(), Errno> {
+        if self.paths.contains_key(norm_path) { return Err(Errno::Eexist); }
+        self.require_parent_dir(norm_path, Errno::Einval, Errno::Enoent)?;
+        let (ino, now) = (self.alloc_ino(), self.now());
+        self.insert_fresh(norm_path.to_string(), ino, now, VfsNode::Fifo { ino, mode: mode & 0o7777, pipe_id });
+        Ok(())
     }
 
     pub fn create_unix_socket(&mut self, norm_path: &str, mode: u32) -> Result<(), Errno> {
@@ -498,6 +528,7 @@ impl OverlayTmpFs {
                         VfsNode::File { ino, .. } => (*ino, DT_REG),
                         VfsNode::Symlink { ino, .. } => (*ino, DT_LNK),
                         VfsNode::Socket { ino, .. } => (*ino, DT_SOCK),
+                        VfsNode::Fifo { ino, .. } => (*ino, DT_FIFO),
                     };
                     out.push(DirEntry { ino: id, dtype, name: rest.to_string() });
                 }
