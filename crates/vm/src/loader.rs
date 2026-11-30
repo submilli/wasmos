@@ -74,6 +74,7 @@ pub(crate) fn compute_arg_area_bytes(argv: &[&str], env: &[&str]) -> Result<u64,
 pub(crate) struct SpawnedImage {
     pub(crate) memory: Memory,
     pub(crate) instance: Instance,
+    pub(crate) kb_global: Option<Global>,
     pub(crate) tls_base: Option<Global>,
     pub(crate) stack_pointer: Global,
     pub(crate) saved_sp: i64,
@@ -111,6 +112,7 @@ impl PreparedProcessVm {
             ThreadVm {
                 fiber_id: Some(self.entry_fiber),
                 entry_instance: self.spawned.instance,
+                kb_global: self.spawned.kb_global,
                 entry_boot_ptr: None,
                 tls_base: self.spawned.tls_base,
                 stack_pointer: self.spawned.stack_pointer,
@@ -380,7 +382,7 @@ pub(crate) async fn spawn_image_into_new_store(
         let init_pages = min_pages
             .saturating_add(aux_pages)
             .saturating_add(fb_pages);
-        let mem = allocate_process_memory(&mut store, init_pages).await?;
+        let mem = allocate_process_memory(&mut store, init_pages)?;
         load_static_image(
             &*os.entropy,
             os.linker(),
@@ -463,6 +465,7 @@ async fn load_static_image(
     Ok(SpawnedImage {
         memory: mem,
         instance,
+        kb_global,
         tls_base: Some(tls_base),
         stack_pointer,
         saved_sp: sp_i64,

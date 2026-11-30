@@ -18,11 +18,13 @@ use crate::host::Host;
 use crate::module_cache::ModuleCacheStats;
 pub use crate::os_instance::Os;
 use crate::session::SessionInit;
+use crate::state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 
 /// Single OS runtime factory (`1 VM run = 1 Os + 1 vCPU`), backed by a shared [`Host`].
 pub struct WasmOs {
     pub(crate) host: Arc<Host>,
     pub(crate) budget: Arc<MemoryBudget>,
+    pub(crate) store_limits: StoreResourceLimits,
     pub(crate) bins: BTreeMap<String, Module>,
     pub(crate) bin_bytes: BTreeMap<String, Arc<[u8]>>,
     pub(crate) entropy: Arc<dyn Entropy>,
@@ -51,6 +53,7 @@ impl WasmOs {
         Self {
             host,
             budget: MemoryBudget::new(memory_limit_bytes),
+            store_limits: DEFAULT_PROCESS_STORE_LIMITS,
             bins: BTreeMap::new(),
             bin_bytes: BTreeMap::new(),
             entropy: Arc::new(HostEntropy),
@@ -89,6 +92,20 @@ impl WasmOs {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Override explicit per-process `wasmtime::Store` instance/table/memory caps
+    /// (`docs/arch.md` §3.7; `docs/arch-plan.md` M1-11).
+    #[must_use]
+    pub const fn with_store_limits(mut self, limits: StoreResourceLimits) -> Self {
+        self.store_limits = limits;
+        self
+    }
+
+    /// Returns the configured per-process `Store` resource count limits.
+    #[must_use]
+    pub const fn store_limits(&self) -> StoreResourceLimits {
+        self.store_limits
     }
 
     /// Returns `(hits, misses)` for the on-disk compilation cache, if enabled.

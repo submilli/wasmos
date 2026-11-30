@@ -199,8 +199,7 @@ pub(super) async fn ensure_func_table_slot(
     }
     let slot = dyn_state
         .indirect_table
-        .grow_async(&mut *store, 1, Ref::Func(Some(func)))
-        .await
+        .grow(&mut *store, 1, Ref::Func(Some(func)))
         .map_err(classify_resource_error)?;
     if let Some(dso) = dyn_state.modules.get_mut(def_idx) {
         dso.func_slots.insert(sym_name.to_string(), slot);

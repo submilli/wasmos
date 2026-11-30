@@ -22,53 +22,6 @@ index 883f10a..76c1d86 100644
  pub use store::{
      AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, UpdateDeadline,
  };
-diff --git a/src/runtime/externals/table.rs b/src/runtime/externals/table.rs
-index b1c994d..da334e3 100644
---- a/src/runtime/externals/table.rs
-+++ b/src/runtime/externals/table.rs
-@@ -328,10 +328,17 @@ impl Table {
-     }
- 
-     async fn _grow<T>(&self, store: StoreContextMut<'_, T>, delta: u64, init: Ref) -> Result<u64> {
--        let store = store.0;
--        let (mut limiter, store) = store.resource_limiter_and_store_opaque();
--        let limiter = limiter.as_mut();
-+        let (mut limiter, opaque) = store.0.resource_limiter_and_store_opaque();
-+        self._grow_opaque(opaque, limiter.as_mut(), delta, init).await
-+    }
- 
-+    async fn _grow_opaque(
-+        &self,
-+        store: &mut StoreOpaque,
-+        limiter: Option<&mut StoreResourceLimiter<'_>>,
-+        delta: u64,
-+        init: Ref,
-+    ) -> Result<u64> {
-         // First, type-check to make sure that `init` does indeed match this
-         // table's element type.
-         let ty = self.ty_(store);
-@@ -385,6 +392,21 @@ impl Table {
-         self._grow(store.as_context_mut(), delta, init).await
-     }
- 
-+    /// Grows this table by `delta` elements from inside a synchronous host
-+    /// callback executing on an async fiber (`Store::spawn_task_fiber`).
-+    #[cfg(feature = "async")]
-+    pub fn grow_on_fiber(
-+        &self,
-+        mut store: impl AsContextMut,
-+        delta: u64,
-+        init: Ref,
-+    ) -> Result<u64> {
-+        store.as_context_mut().with_blocking(|store, cx| {
-+            let (mut limiter, opaque) = store.0.resource_limiter_and_store_opaque();
-+            cx.block_on(self._grow_opaque(opaque, limiter.as_mut(), delta, init))?
-+        })
-+    }
-+
-     /// Copy `len` elements from `src_table[src_index..]` into
-     /// `dst_table[dst_index..]`.
-     ///
 diff --git a/src/runtime/fiber.rs b/src/runtime/fiber.rs
 index 89c5d49..f0b1034 100644
 --- a/src/runtime/fiber.rs
@@ -226,110 +179,6 @@ index 7aa674c..6cb5f74 100644
      /// Invokes this WebAssembly function with the specified parameters.
      ///
      /// Returns either the results of the call, or a [`Trap`] if one happened.
-diff --git a/src/runtime/memory.rs b/src/runtime/memory.rs
-index ab41825..79a7602 100644
---- a/src/runtime/memory.rs
-+++ b/src/runtime/memory.rs
-@@ -660,6 +660,99 @@ impl Memory {
-         self._grow(store, limiter.as_mut(), delta).await
-     }
- 
-+    /// Grows this WebAssembly memory by `delta` pages from inside a synchronous
-+    /// host callback executing on an async fiber (`Store::spawn_task_fiber`).
-+    #[cfg(feature = "async")]
-+    pub fn grow_on_fiber(&self, mut store: impl AsContextMut, delta: u64) -> Result<u64> {
-+        store.as_context_mut().with_blocking(|store, cx| {
-+            let (mut limiter, opaque) = store.0.resource_limiter_and_store_opaque();
-+            cx.block_on(self._grow(opaque, limiter.as_mut(), delta))?
-+        })
-+    }
-+
-+    /// Resets this local memory to `target_pages` zeroed pages and returns
-+    /// previously committed physical pages to the host OS so the `Memory` slot
-+    /// can be recycled across processes inside a single `Store`.
-+    pub async fn reset_and_decommit(
-+        &self,
-+        mut store: impl AsContextMut,
-+        target_pages: u64,
-+    ) -> Result<()> {
-+        let cur_pages = self.size(&store);
-+        if target_pages > cur_pages {
-+            #[cfg(feature = "async")]
-+            {
-+                self.grow_async(&mut store, target_pages - cur_pages).await?;
-+            }
-+            #[cfg(not(feature = "async"))]
-+            {
-+                self.grow(&mut store, target_pages - cur_pages)?;
-+            }
-+        }
-+
-+        let page_size = self.page_size(&store);
-+        let target_bytes = usize::try_from(
-+            target_pages
-+                .checked_mul(page_size)
-+                .ok_or_else(|| format_err!("target_pages byte size overflow"))?,
-+        )?;
-+        let cur_bytes = self.data_size(&store);
-+        let base_ptr = self.data_ptr(&store);
-+
-+        #[cfg(all(unix, feature = "std"))]
-+        {
-+            let host_page = crate::runtime::vm::host_page_size();
-+            let align_up = |n: usize| -> Result<usize> {
-+                let rem = n % host_page;
-+                if rem == 0 {
-+                    Ok(n)
-+                } else {
-+                    n.checked_add(host_page - rem)
-+                        .ok_or_else(|| format_err!("host page alignment overflow"))
-+                }
-+            };
-+            let aligned_target = align_up(target_bytes)?;
-+            let aligned_cur = align_up(cur_bytes)?;
-+            // SAFETY: `base_ptr` is page-aligned and exclusively owned while
-+            // `&mut store` is held with no guest fiber running on this memory.
-+            unsafe {
-+                if aligned_target > 0 {
-+                    rustix::mm::mmap_anonymous(
-+                        base_ptr.cast(),
-+                        aligned_target,
-+                        rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE,
-+                        rustix::mm::MapFlags::PRIVATE | rustix::mm::MapFlags::FIXED,
-+                    )
-+                    .context("failed to reset accessible memory pages")?;
-+                }
-+                if aligned_cur > aligned_target {
-+                    rustix::mm::mmap_anonymous(
-+                        base_ptr.add(aligned_target).cast(),
-+                        aligned_cur - aligned_target,
-+                        rustix::mm::ProtFlags::empty(),
-+                        rustix::mm::MapFlags::PRIVATE | rustix::mm::MapFlags::FIXED,
-+                    )
-+                    .context("failed to decommit excess memory pages")?;
-+                }
-+            }
-+        }
-+
-+        #[cfg(not(all(unix, feature = "std")))]
-+        {
-+            let _ = base_ptr;
-+            self.data_mut(&mut store)[..target_bytes].fill(0);
-+        }
-+
-+        if cur_bytes != target_bytes {
-+            let cx = store.as_context_mut();
-+            self.instance
-+                .get_mut(cx.0)
-+                .memory_set_byte_size(self.index, target_bytes);
-+        }
-+
-+        Ok(())
-+    }
-+
-     async fn _grow(
-         &self,
-         store: &mut StoreOpaque,
 diff --git a/src/runtime/store.rs b/src/runtime/store.rs
 index 1904167..b0a2144 100644
 --- a/src/runtime/store.rs
@@ -650,31 +499,6 @@ index 568825a..8042868 100644
          #[cfg(feature = "component-model-async")]
          if self.concurrency_support() {
              let unwind = self.unwinder();
-diff --git a/src/runtime/vm/instance.rs b/src/runtime/vm/instance.rs
-index 5be8d45..f595894 100644
---- a/src/runtime/vm/instance.rs
-+++ b/src/runtime/vm/instance.rs
-@@ -794,6 +794,20 @@ impl Instance {
-         result
-     }
- 
-+    /// Shrinks or updates a local defined memory's byte length and refreshes `VMContext`.
-+    pub(crate) fn memory_set_byte_size(
-+        mut self: Pin<&mut Self>,
-+        idx: DefinedMemoryIndex,
-+        new_byte_size: usize,
-+    ) {
-+        let memory = &mut self.as_mut().memories_mut()[idx].1;
-+        memory.set_local_byte_size(new_byte_size);
-+        if memory.as_shared_memory().is_none() {
-+            let vmmemory = memory.vmmemory();
-+            self.set_memory(idx, vmmemory);
-+        }
-+    }
-+
-     /// Performs a grow operation on the `table_index` specified using `grow`.
-     ///
-     /// This will handle updating the VMTableDefinition internally as necessary.
 diff --git a/src/runtime/vm/libcalls.rs b/src/runtime/vm/libcalls.rs
 index b8d9f63..e6f65c8 100644
 --- a/src/runtime/vm/libcalls.rs
@@ -699,24 +523,6 @@ index b8d9f63..e6f65c8 100644
      })?
  }
  
-diff --git a/src/runtime/vm/memory.rs b/src/runtime/vm/memory.rs
-index 0419a76..2da481d 100644
---- a/src/runtime/vm/memory.rs
-+++ b/src/runtime/vm/memory.rs
-@@ -439,6 +439,13 @@ impl Memory {
-         }
-     }
- 
-+    /// Reset a local linear memory's logical byte length after decommitting pages.
-+    pub fn set_local_byte_size(&mut self, new_byte_size: usize) {
-+        if let Memory::Local(mem) = self {
-+            mem.alloc.set_byte_size(new_byte_size);
-+        }
-+    }
-+
-     /// Consume the memory, returning its [`MemoryImageSlot`] if any is present.
-     /// The image should only be present for a subset of memories created with
-     /// [`Memory::new_static()`].
 diff --git a/src/runtime/vm/traphandlers.rs b/src/runtime/vm/traphandlers.rs
 index 7ea34b1..91a293a 100644
 --- a/src/runtime/vm/traphandlers.rs

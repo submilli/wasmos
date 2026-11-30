@@ -68,12 +68,11 @@ pub(crate) async fn instantiate_dynamic_child_for_fork(
         Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())),
     )
     .map_err(classify_resource_error)?;
-    let child_table = Table::new_async(
+    let child_table = Table::new(
         &mut *child_store,
         TableType::new64(RefType::FUNCREF, snap.table_size, None),
         Ref::Func(None),
     )
-    .await
     .map_err(classify_resource_error)?;
 
     let parent_got_func_keys: BTreeSet<String> =

@@ -219,6 +219,7 @@ struct ChildForkHandles {
     child_mem: Memory,
     child_fiber: u64,
     child_entry_instance: Instance,
+    child_kb_global: Option<Global>,
     child_tls_base: Option<Global>,
     child_sp: Global,
     child_dso_tls_bases: Vec<i64>,
@@ -235,7 +236,7 @@ async fn build_fork_child(
     let linker = os.linker();
     let (mut child_store, store_id) = new_process_store(os, 0, 0);
     let pages = parent_mem.size(parent_store);
-    let child_mem = allocate_process_memory(&mut child_store, pages).await?;
+    let child_mem = allocate_process_memory(&mut child_store, pages)?;
 
     if let Some(dyn_snap) = snap.dyn_snap.take() {
         let mut touched_pages = Vec::new();
@@ -271,6 +272,7 @@ async fn build_fork_child(
             child_mem,
             child_fiber,
             child_entry_instance,
+            child_kb_global: None,
             child_tls_base: None,
             child_sp,
             child_dso_tls_bases: snap.dso_tls_bases.clone(),
@@ -313,6 +315,7 @@ async fn build_fork_child(
             child_mem,
             child_fiber,
             child_entry_instance: child_instance,
+            child_kb_global,
             child_tls_base: Some(child_tls),
             child_sp,
             child_dso_tls_bases: Vec::new(),
@@ -445,6 +448,7 @@ pub(crate) async fn clone_forked_process(
         ThreadVm {
             fiber_id: Some(child.child_fiber),
             entry_instance: child.child_entry_instance,
+            kb_global: child.child_kb_global,
             entry_boot_ptr,
             tls_base: child.child_tls_base,
             stack_pointer: child.child_sp,

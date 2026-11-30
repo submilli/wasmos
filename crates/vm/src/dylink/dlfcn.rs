@@ -12,7 +12,7 @@ use wasmtime::{Func, Memory, Ref, Store, Table};
 pub(crate) use super::dlopen::handle_dlopen_request;
 use super::reloc::{store_write_bytes, zero_dirty_range};
 use crate::error::KernelBug;
-use crate::memory::{WASM_PAGE_SIZE, align_up_pow2, bytes_to_pages, kernel_memory_grow_async};
+use crate::memory::{WASM_PAGE_SIZE, align_up_pow2, bytes_to_pages, kernel_memory_grow};
 use crate::os::Os;
 use crate::os_instance::PendingDlfcn;
 use crate::process_vm::ProcessVm;
@@ -202,10 +202,7 @@ async fn exec_dlsym(
                 );
                 return Ok(-1);
             }
-            let Ok(slot) = table
-                .grow_async(&mut proc_vm.store, 1, Ref::Func(Some(func)))
-                .await
-            else {
+            let Ok(slot) = table.grow(&mut proc_vm.store, 1, Ref::Func(Some(func))) else {
                 write_dl_err(
                     &mut proc_vm.store,
                     mem,
@@ -281,7 +278,7 @@ async fn intern_dladdr_string(
         }
         a
     } else {
-        let Ok(old) = kernel_memory_grow_async(&mut proc_vm.store, mem, pages).await else {
+        let Ok(old) = kernel_memory_grow(&mut proc_vm.store, mem, pages) else {
             return Ok(Err(Errno::Enomem));
         };
         old.saturating_mul(WASM_PAGE_SIZE)

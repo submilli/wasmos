@@ -185,6 +185,7 @@ pub(crate) fn build_os(
     let os = Arc::new(Os::new(
         kernel,
         Arc::clone(&wasm_os.host),
+        wasm_os.store_limits,
         wasm_os.bins.clone(),
         wasm_os.bin_bytes.clone(),
     ));

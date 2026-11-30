@@ -1452,7 +1452,6 @@ dependencies = [
 name = "wasmos-vm"
 version = "0.2.3"
 dependencies = [
- "async-trait",
  "futures",
  "serde_json",
  "sha2",

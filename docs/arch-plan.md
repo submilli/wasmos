@@ -35,7 +35,7 @@ M0 is mostly toolchain and pipeline work in `T` and `P`. It can run in parallel 
 
 ## Status board
 
-Last updated: 2026-11-29. This is the only place status is recorded.
+Last updated: 2026-11-30. This is the only place status is recorded.
 
 | Status | Meaning |
 |---|---|
@@ -99,8 +99,8 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | M1-07 | Shared Linker and explicit imports | S | — | M1-04 | `done` |
 | M1-08 | Process VMs | L | — | M1-06, M1-07 | `done` |
 | M1-09 | Fork into a new Store | M | — | M1-08 | `done` |
-| M1-10 | Exec builds before it destroys | M | Opus 5.5 | M1-08 | `done` |
-| M1-11 | Remove what one Store needed | S | Opus 5.5 | M1-08 | `ready` |
+| M1-10 | Exec builds before it destroys | M | — | M1-08 | `done` |
+| M1-11 | Remove what one Store needed | S | — | M1-08 | `done` |
 | M1-12 | Leak gate | S | Opus 5.5 | M1-09, M1-10 | `ready` |
 
 **M2 — vCPUs**
@@ -649,6 +649,11 @@ Repo: K · Depends: M1-08 · Model: Opus 5.5
 Repo: K · Depends: M1-08 · Model: Opus 5.5
 - **Do:** Delete the memory slot pool and the reset-and-decommit change in the fork. Use a synchronous limiter and delete the grow-on-fiber changes. Set per-Store limits explicitly. Pool thread instances.
 - **Done when:** the Wasmtime fork matches the "kept" rows of arch §15.
+- **Outcome:** done on 2026-11-30.
+  - **Trimmed Wasmtime patch (`patches/wasmtime-49.0.6-submilli.patch`):** removed `Memory::reset_and_decommit`, `Instance::memory_set_byte_size`, `Memory::set_local_byte_size`, `Memory::grow_on_fiber`, `Table::grow_on_fiber`, and `Table::_grow_opaque` (reverting `src/runtime/memory.rs`, `src/runtime/externals/table.rs`, `src/runtime/vm/instance.rs`, and `src/runtime/vm/memory.rs` completely to upstream 49.0.6). The remaining Wasmtime and Cranelift patches match only the kept/added rows of arch §15 (multi-fiber `Store`, `call_on_fiber` + `max_wasm_entry_depth`, and engine-safepoint signal poll).
+  - **Synchronous `ResourceLimiter` & explicit per-`Store` limits (`crates/vm/src/state.rs`, `process_vm.rs`, `memory.rs`, `linker.rs`, `dylink/`, `os.rs`, `os_instance.rs`, `Cargo.toml`):** switched `StoreBudgetLimiter` from `ResourceLimiterAsync` to synchronous `ResourceLimiter` (`store.limiter(|s| s.limiter_mut())`), removed `async-trait` from `wasmos-vm`, replaced `kernel_memory_grow_on_fiber`, `kernel_memory_grow_async`, `Memory::new_async`, `Table::new_async`, and `Table::grow_async` with synchronous `Memory::new`, `Memory::grow`, `Table::new`, and `Table::grow`, and added explicit `StoreResourceLimits` (`DEFAULT_PROCESS_STORE_LIMITS`: `instances: 1_024`, `tables: 1_024`, `memories: 1`, configurable via `WasmOs::with_store_limits`).
+  - **Static thread instance pooling (`crates/vm/src/process_vm.rs`, `lifecycle/threads.rs`, `loader.rs`, `lifecycle/fork.rs`):** retained per-thread `kb_global` on `ThreadVm`, recycled exited static thread `(instance, kb_global, tls_base, stack_pointer)` entries into `ProcessVm::free_thread_instances` on `abort_and_remove_thread`, and reused pooled instances in `init_static_cloned_thread` (resetting `__tls_base` when `wasm_tls == 0` and returning the entry on non-trap setup errors).
+  - **Verification (`crates/vm/tests/thread_instance_pool.rs`, `store_limits_and_sync_limiter.rs`, `architecture_guards_vm.rs`):** verified 1,200 sequential static threads (>1,024 instance cap) complete with `process_instance_count(1) == Some(2)`, two 4-thread concurrent waves stabilize at `Some(5)`, exited main-thread instances recycle for later workers, explicit `StoreResourceLimits` cap concurrent static threads (`-ENOMEM` with recovery after exit) and `dylink.0` `dlopen` (`NULL` without crashing), synchronous on-fiber `mmap` growth succeeds while guest `memory.grow` returns `-1`, and `architecture_guards_vm.rs` pins the exact arch §15 patch file set.
 
 ### M1-12 · Leak gate `S`
 Repo: K · Depends: M1-09, M1-10 · Model: Opus 5.5

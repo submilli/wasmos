@@ -19,19 +19,20 @@ use crate::state::{DynamicProcessVm, StoreBudgetLimiter, StoreData};
 
 pub(crate) const MAX_HOST_TO_WASM_ENTRY_DEPTH: usize = 128;
 
-/// Creates and configures a fresh per-process `wasmtime::Store<StoreData>` (`docs/arch.md` §3.2).
+/// Creates and configures a fresh per-process `wasmtime::Store<StoreData>` (`docs/arch.md` §3.2,
+/// §3.7; `docs/arch-plan.md` M1-11).
 pub(crate) fn new_process_store(
     os: &Arc<Os>,
     pid: i32,
     initial_tid: i32,
 ) -> (Store<StoreData>, u64) {
     let store_id = os.alloc_store_id();
-    let limiter = StoreBudgetLimiter::new(store_id, Arc::clone(&os.budget));
+    let limiter = StoreBudgetLimiter::new(store_id, Arc::clone(&os.budget), os.store_limits());
     let mut store = Store::new(
         os.engine(),
         StoreData::new(Arc::clone(os), pid, initial_tid, limiter),
     );
-    store.limiter_async(|s| s.limiter_mut());
+    store.limiter(|s| s.limiter_mut());
     store.set_max_wasm_entry_depth(Some(MAX_HOST_TO_WASM_ENTRY_DEPTH));
     store.set_epoch_deadline(1_000_000);
     store.epoch_deadline_release_task_fiber(1);
@@ -53,10 +54,20 @@ pub(crate) async fn instantiate_in_store(
     Ok(instance)
 }
 
+/// Reusable static thread `Instance` and its per-thread mutable globals (`docs/arch.md` §3.7,
+/// §9.2; `docs/arch-plan.md` M1-11).
+pub(crate) struct PooledThreadInstance {
+    pub(crate) instance: Instance,
+    pub(crate) kb_global: Option<Global>,
+    pub(crate) tls_base: Global,
+    pub(crate) stack_pointer: Global,
+}
+
 /// VM-side per-thread handle state owned inside its process's [`ProcessVm`].
 pub(crate) struct ThreadVm {
     pub(crate) fiber_id: Option<u64>,
     pub(crate) entry_instance: Instance,
+    pub(crate) kb_global: Option<Global>,
     pub(crate) entry_boot_ptr: Option<i64>,
     pub(crate) tls_base: Option<Global>,
     pub(crate) stack_pointer: Global,
@@ -95,6 +106,7 @@ pub(crate) struct ProcessVm {
     pub(crate) dyn_state: Option<DynamicProcessVm>,
     threads: BTreeMap<i32, ThreadVm>,
     runnable_threads: VecDeque<i32>,
+    free_thread_instances: Vec<PooledThreadInstance>,
 }
 
 impl ProcessVm {
@@ -112,7 +124,16 @@ impl ProcessVm {
             dyn_state: parts.dyn_state,
             threads: BTreeMap::new(),
             runnable_threads: VecDeque::new(),
+            free_thread_instances: Vec::new(),
         }
+    }
+
+    pub(crate) fn pop_pooled_thread_instance(&mut self) -> Option<PooledThreadInstance> {
+        self.free_thread_instances.pop()
+    }
+
+    pub(crate) fn push_pooled_thread_instance(&mut self, pooled: PooledThreadInstance) {
+        self.free_thread_instances.push(pooled);
     }
 
     #[must_use]
@@ -143,6 +164,16 @@ impl ProcessVm {
         if let Some(mut tv) = self.threads.remove(&tid) {
             if let Some(fid) = tv.fiber_id.take() {
                 self.store.abort_task_fiber(fid);
+            }
+            if self.dyn_state.is_none() {
+                if let Some(tls_base) = tv.tls_base {
+                    self.free_thread_instances.push(PooledThreadInstance {
+                        instance: tv.entry_instance,
+                        kb_global: tv.kb_global,
+                        tls_base,
+                        stack_pointer: tv.stack_pointer,
+                    });
+                }
             }
         }
     }

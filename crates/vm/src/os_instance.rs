@@ -20,7 +20,7 @@ use wasmtime::{Engine, Global, Linker, Memory, Module};
 use crate::error::KernelBug;
 use crate::fault::VmResult;
 use crate::host::Host;
-use crate::state::StoreData;
+use crate::state::{StoreData, StoreResourceLimits};
 
 /// Pending `dlsym` / `dlclose` / `dladdr` control operation queued from a guest fiber for the
 /// scheduler's post-step handler (`docs/arch.md` §5.2).
@@ -66,6 +66,7 @@ struct OsVmHandles {
 pub struct Os {
     kernel: Mutex<KernelState>,
     pub(crate) budget: Arc<MemoryBudget>,
+    pub(crate) store_limits: StoreResourceLimits,
     pub(crate) host: Arc<Host>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) entropy: Arc<dyn Entropy>,
@@ -80,6 +81,7 @@ impl Os {
     pub(crate) fn new(
         kernel: KernelState,
         host: Arc<Host>,
+        store_limits: StoreResourceLimits,
         bins: BTreeMap<String, Module>,
         bin_bytes: BTreeMap<String, Arc<[u8]>>,
     ) -> Self {
@@ -89,6 +91,7 @@ impl Os {
         Self {
             kernel: Mutex::new(kernel),
             budget,
+            store_limits,
             host,
             clock,
             entropy,
@@ -98,6 +101,12 @@ impl Os {
             live_stores: AtomicUsize::new(0),
             next_store_id: AtomicU64::new(1),
         }
+    }
+
+    /// Returns this OS instance's explicit per-process `Store` resource count limits.
+    #[must_use]
+    pub const fn store_limits(&self) -> StoreResourceLimits {
+        self.store_limits
     }
 
     /// Acquires the single per-OS kernel lock (`docs/arch.md` §4.4).

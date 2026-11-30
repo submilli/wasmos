@@ -6,7 +6,7 @@
 use wasmos_abi::{DEFAULT_FORK_FRAME_BUF_BYTES, Errno, PAGE_SHIFT, PAGE_SIZE, kernel_block};
 use wasmos_kernel::mem::SliceGuestMem;
 use wasmos_kernel::state::KernelState;
-use wasmtime::{Caller, Memory, MemoryType, MemoryTypeBuilder, Store};
+use wasmtime::{AsContextMut, Memory, MemoryType, MemoryTypeBuilder, Store};
 
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmResult, classify_resource_error};
@@ -74,42 +74,33 @@ pub(crate) fn set_rewind_result(
     Ok(())
 }
 
-pub(crate) async fn kernel_memory_new(
+pub(crate) fn kernel_memory_new(
     store: &mut Store<StoreData>,
     ty: MemoryType,
 ) -> wasmtime::Result<Memory> {
     store.data_mut().limiter_mut().allow_memory_grow = true;
-    let res = Memory::new_async(&mut *store, ty).await;
+    let res = Memory::new(&mut *store, ty);
     store.data_mut().limiter_mut().allow_memory_grow = false;
     res
 }
 
-pub(crate) async fn kernel_memory_grow_async(
-    store: &mut Store<StoreData>,
+/// Synchronously grows `mem` by `delta` Wasm pages under the Store's synchronous `ResourceLimiter`.
+pub(crate) fn kernel_memory_grow(
+    mut store: impl AsContextMut<Data = StoreData>,
     mem: Memory,
     delta: u64,
 ) -> wasmtime::Result<u64> {
-    store.data_mut().limiter_mut().allow_memory_grow = true;
-    let res = mem.grow_async(&mut *store, delta).await;
-    store.data_mut().limiter_mut().allow_memory_grow = false;
-    res
-}
-
-pub(crate) fn kernel_memory_grow_on_fiber(
-    caller: &mut Caller<'_, StoreData>,
-    mem: Memory,
-    delta: u64,
-) -> wasmtime::Result<u64> {
-    caller.data_mut().limiter_mut().allow_memory_grow = true;
-    let res = mem.grow_on_fiber(&mut *caller, delta);
-    caller.data_mut().limiter_mut().allow_memory_grow = false;
+    let mut cx = store.as_context_mut();
+    cx.data_mut().limiter_mut().allow_memory_grow = true;
+    let res = mem.grow(&mut cx, delta);
+    cx.data_mut().limiter_mut().allow_memory_grow = false;
     res
 }
 
 /// Allocates the process's `memory64` inside its dedicated `Store` (`docs/arch.md` §3.3, §6.1).
 ///
 /// Reclaimed automatically when the owning `Store` drops on process exit or `execve`.
-pub(crate) async fn allocate_process_memory(
+pub(crate) fn allocate_process_memory(
     store: &mut Store<StoreData>,
     init_pages: u64,
 ) -> VmResult<Memory> {
@@ -117,9 +108,7 @@ pub(crate) async fn allocate_process_memory(
     mem_ty.memory64(true);
     mem_ty.min(init_pages.max(1));
     let built_ty = mem_ty.build().map_err(classify_resource_error)?;
-    kernel_memory_new(store, built_ty)
-        .await
-        .map_err(classify_resource_error)
+    kernel_memory_new(store, built_ty).map_err(classify_resource_error)
 }
 
 /// Runs a synchronous closure under `os`'s kernel lock with [`SliceGuestMem`] over `mem`.

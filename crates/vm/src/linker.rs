@@ -26,7 +26,7 @@ use wasmtime::{Caller, Engine, FuncType, Linker, Memory, Val, ValType};
 
 use crate::error::KernelBug;
 use crate::fault::{HostTrap, VmError};
-use crate::memory::{kernel_memory_grow_on_fiber, with_os_kernel_and_mem};
+use crate::memory::{kernel_memory_grow, with_os_kernel_and_mem};
 use crate::os::Os;
 use crate::os_instance::PendingDlfcn;
 use crate::process_vm::ProcessVm;
@@ -323,7 +323,7 @@ fn run_syscall(
             SyscallOutcome::Block => suspend_caller_fiber(caller)?,
             SyscallOutcome::Control(SyscallControl::GrowMemory { delta_pages }) => {
                 let old_pages = mem.size(&*caller);
-                let next_state = match kernel_memory_grow_on_fiber(caller, mem, delta_pages) {
+                let next_state = match kernel_memory_grow(&mut *caller, mem, delta_pages) {
                     Ok(_) => SyscallBlockState::MemoryGrown {
                         base_addr: old_pages.saturating_mul(PAGE_SIZE),
                         pages: delta_pages,

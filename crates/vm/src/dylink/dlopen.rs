@@ -19,7 +19,7 @@ use super::topo::{DiscoveredDso, TopoRoot, collect_needed_topological};
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmError, VmResult, classify_resource_error};
 use crate::lifecycle::finish_process;
-use crate::memory::{WASM_PAGE_SIZE, align_up_pow2, bytes_to_pages, kernel_memory_grow_async};
+use crate::memory::{WASM_PAGE_SIZE, align_up_pow2, bytes_to_pages, kernel_memory_grow};
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm};
 use crate::state::{DynamicProcessVm, StoreData};
@@ -406,8 +406,7 @@ async fn alloc_dlopen_region(
         let _ = zero_dirty_range(&mut *store, mem, addr, alloc_bytes);
         Ok(addr)
     } else {
-        let old_pages = kernel_memory_grow_async(store, mem, needed_pages)
-            .await
+        let old_pages = kernel_memory_grow(store, mem, needed_pages)
             .map_err(classify_resource_error)?;
         Ok(old_pages.saturating_mul(WASM_PAGE_SIZE))
     }

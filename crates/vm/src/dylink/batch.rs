@@ -180,8 +180,7 @@ async fn reserve_dso_table_and_bases(
     if table_size > 0 {
         dyn_state
             .indirect_table
-            .grow_async(&mut *store, table_size, Ref::Func(None))
-            .await
+            .grow(&mut *store, table_size, Ref::Func(None))
             .map_err(classify_resource_error)?;
     }
     let mem_base_g = Global::new(
@@ -256,8 +255,7 @@ async fn instantiate_batch_item(
             }
             let slot = dyn_state
                 .indirect_table
-                .grow_async(&mut *store, 1, Ref::Func(Some(ctor_f)))
-                .await
+                .grow(&mut *store, 1, Ref::Func(Some(ctor_f)))
                 .map_err(classify_resource_error)?;
             dyn_state
                 .extra_table_slots

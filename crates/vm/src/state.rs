@@ -12,13 +12,38 @@ use std::sync::{Arc, Condvar, Mutex};
 use wasmos_abi::DYN_BASE;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::dylink::DylinkMetadata;
-use wasmtime::{
-    Func, Global, Instance, Module, ResourceLimiterAsync, Table, Tag, TypedFunc,
-};
+use wasmtime::{Func, Global, Instance, Module, ResourceLimiter, Table, Tag, TypedFunc};
 
 use crate::os::Os;
 
-/// Bridges Wasmtime's `ResourceLimiterAsync` into the per-OS [`MemoryBudget`].
+/// Explicit per-process `wasmtime::Store` count caps (`docs/arch.md` §3.7; `docs/arch-plan.md`
+/// M1-11), replacing Wasmtime's default 10,000 caps.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StoreResourceLimits {
+    /// Maximum Wasm module instances allowed inside one process `Store` (concurrent static thread
+    /// instances or loaded `dylink.0` shared libraries).
+    pub instances: usize,
+    /// Maximum defined Wasm tables allowed inside one process `Store`.
+    pub tables: usize,
+    /// Maximum defined Wasm linear memories allowed inside one process `Store`.
+    pub memories: usize,
+}
+
+/// Default per-process `Store` limits (`docs/arch.md` §3.7).
+pub const DEFAULT_PROCESS_STORE_LIMITS: StoreResourceLimits = StoreResourceLimits {
+    instances: 1_024,
+    tables: 1_024,
+    memories: 1,
+};
+
+impl Default for StoreResourceLimits {
+    fn default() -> Self {
+        DEFAULT_PROCESS_STORE_LIMITS
+    }
+}
+
+/// Bridges Wasmtime's synchronous [`ResourceLimiter`] into the per-OS [`MemoryBudget`] and
+/// enforces explicit per-process `Store` limits (`docs/arch.md` §3.7; `docs/arch-plan.md` M1-11).
 ///
 /// Each [`crate::process_vm::ProcessVm`] owns its own `Store<StoreData>`, so dropping a
 /// `ProcessVm` drops its `StoreBudgetLimiter` and immediately releases all linear-memory and
@@ -26,15 +51,21 @@ use crate::os::Os;
 pub(crate) struct StoreBudgetLimiter {
     store_id: u64,
     budget: Arc<MemoryBudget>,
+    limits: StoreResourceLimits,
     held_bytes: u64,
     pub(crate) allow_memory_grow: bool,
 }
 
 impl StoreBudgetLimiter {
-    pub(crate) fn new(store_id: u64, budget: Arc<MemoryBudget>) -> Self {
+    pub(crate) fn new(
+        store_id: u64,
+        budget: Arc<MemoryBudget>,
+        limits: StoreResourceLimits,
+    ) -> Self {
         Self {
             store_id,
             budget,
+            limits,
             held_bytes: 0,
             allow_memory_grow: false,
         }
@@ -55,9 +86,8 @@ impl Drop for StoreBudgetLimiter {
     }
 }
 
-#[async_trait::async_trait]
-impl ResourceLimiterAsync for StoreBudgetLimiter {
-    async fn memory_growing(
+impl ResourceLimiter for StoreBudgetLimiter {
+    fn memory_growing(
         &mut self,
         current: usize,
         desired: usize,
@@ -86,7 +116,7 @@ impl ResourceLimiterAsync for StoreBudgetLimiter {
         }
     }
 
-    async fn table_growing(
+    fn table_growing(
         &mut self,
         current: usize,
         desired: usize,
@@ -113,6 +143,18 @@ impl ResourceLimiterAsync for StoreBudgetLimiter {
         } else {
             Ok(false)
         }
+    }
+
+    fn instances(&self) -> usize {
+        self.limits.instances
+    }
+
+    fn tables(&self) -> usize {
+        self.limits.tables
+    }
+
+    fn memories(&self) -> usize {
+        self.limits.memories
     }
 }
 

@@ -29,7 +29,7 @@ use crate::fault::{VmResult, classify_resource_error, classify_wasm_exec_error};
 use crate::loader::{SpawnedImage, write_initial_stack};
 use crate::memory::{
     FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, allocate_process_memory, bytes_to_pages,
-    init_kernel_block_at, kernel_memory_grow_async,
+    init_kernel_block_at, kernel_memory_grow,
 };
 use crate::os::Os;
 use crate::process_vm::ProcessVm;
@@ -84,8 +84,7 @@ async fn allocate_missing_thread_tls(proc_vm: &mut ProcessVm, tid: i32) -> VmRes
     }
     let mut cursor = if total_bytes > 0 {
         let pages = bytes_to_pages(total_bytes).max(1);
-        let old_pages = kernel_memory_grow_async(&mut proc_vm.store, mem, pages)
-            .await
+        let old_pages = kernel_memory_grow(&mut proc_vm.store, mem, pages)
             .map_err(classify_resource_error)?;
         old_pages.saturating_mul(WASM_PAGE_SIZE)
     } else {
@@ -299,7 +298,7 @@ pub(crate) async fn spawn_dynamic_image(
     )?;
 
     let layout = plan_dynamic_image_layout(discovered, aux_pages);
-    let mem = allocate_process_memory(store, layout.init_pages).await?;
+    let mem = allocate_process_memory(store, layout.init_pages)?;
     instantiate_dynamic_image(
         &*os.entropy,
         os.linker(),
@@ -341,12 +340,11 @@ async fn instantiate_dynamic_image(
         Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())),
     )
     .map_err(classify_resource_error)?;
-    let indirect_table = Table::new_async(
+    let indirect_table = Table::new(
         &mut *store,
         TableType::new64(RefType::FUNCREF, 2, None),
         Ref::Func(None),
     )
-    .await
     .map_err(classify_resource_error)?;
 
     let mut dyn_state = DynamicProcessVm {
@@ -408,6 +406,7 @@ async fn instantiate_dynamic_image(
     Ok(SpawnedImage {
         memory: mem,
         instance: main_instance,
+        kb_global: None,
         tls_base: None,
         stack_pointer,
         saved_sp: sp_i64,

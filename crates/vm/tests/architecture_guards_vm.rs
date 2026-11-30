@@ -141,3 +141,118 @@ fn execve_builds_new_vm_before_destroying_old_vm_and_never_unwinds_caller_fiber(
         "SyscallControl::Exec must suspend the caller fiber instead of unwinding so failures return errno (M1-10)"
     );
 }
+
+#[test]
+fn wasmtime_patch_matches_arch_15_and_vm_uses_sync_limiter_and_thread_pool() {
+    let root = workspace_root();
+
+    // 1. `patches/wasmtime-49.0.6-submilli.patch` touches ONLY the arch §15 kept/added files
+    //    and contains zero reset-and-decommit or grow-on-fiber code.
+    let wt_patch = fs::read_to_string(root.join("patches/wasmtime-49.0.6-submilli.patch"))
+        .unwrap_or_else(|e| panic!("read patches/wasmtime-49.0.6-submilli.patch: {e}"));
+    for forbidden in [
+        "reset_and_decommit",
+        "memory_set_byte_size",
+        "set_local_byte_size",
+        "grow_on_fiber",
+        "_grow_opaque",
+    ] {
+        assert!(
+            !wt_patch.contains(forbidden),
+            "patches/wasmtime-49.0.6-submilli.patch must not contain removed single-Store change `{forbidden}` (M1-11)"
+        );
+    }
+    let mut patched_files: Vec<String> = wt_patch
+        .lines()
+        .filter_map(|l| l.strip_prefix("diff --git a/"))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .map(String::from)
+        .collect();
+    patched_files.sort();
+    let expected_wt_files = vec![
+        "src/compile/code_builder.rs",
+        "src/runtime.rs",
+        "src/runtime/fiber.rs",
+        "src/runtime/func.rs",
+        "src/runtime/func/typed.rs",
+        "src/runtime/store.rs",
+        "src/runtime/store/async_.rs",
+        "src/runtime/store/data.rs",
+        "src/runtime/store/gc.rs",
+        "src/runtime/vm/libcalls.rs",
+        "src/runtime/vm/traphandlers.rs",
+    ];
+    assert_eq!(
+        patched_files, expected_wt_files,
+        "Wasmtime patch file set must match the kept/added rows of arch §15 (M1-11)"
+    );
+
+    let cl_patch = fs::read_to_string(
+        root.join("patches/wasmtime-internal-cranelift-49.0.6-submilli.patch"),
+    )
+    .unwrap_or_else(|e| panic!("read cranelift patch: {e}"));
+    let cl_files: Vec<String> = cl_patch
+        .lines()
+        .filter_map(|l| l.strip_prefix("diff --git a/"))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .map(String::from)
+        .collect();
+    assert_eq!(cl_files, vec!["src/func_environ.rs"]);
+
+    // 2. `wasmos-vm` uses synchronous `ResourceLimiter` (no `ResourceLimiterAsync`, no
+    //    `async-trait`, no `grow_on_fiber`, no `reset_and_decommit`, no memory slot pool).
+    let vm_cargo = fs::read_to_string(root.join("crates/vm/Cargo.toml"))
+        .unwrap_or_else(|e| panic!("read crates/vm/Cargo.toml: {e}"));
+    assert!(
+        !vm_cargo.contains("async-trait"),
+        "crates/vm/Cargo.toml must not depend on `async-trait` once ResourceLimiter is sync (M1-11)"
+    );
+
+    let mut vm_files = Vec::new();
+    collect_rs_files(&root.join("crates/vm/src"), &mut vm_files);
+    vm_files.sort();
+    for file in vm_files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let raw = fs::read_to_string(&file).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        for (idx, line) in raw.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for forbidden in [
+                "ResourceLimiterAsync",
+                "limiter_async",
+                "grow_on_fiber",
+                "reset_and_decommit",
+                "async_trait",
+                "free_memories",
+                "recycle_memory_slot",
+            ] {
+                assert!(
+                    !code.contains(forbidden),
+                    "{rel}:{} references removed single-Store/async-limiter API `{forbidden}` (M1-11)",
+                    idx.saturating_add(1)
+                );
+            }
+        }
+    }
+
+    // 3. Explicit per-Store limits and static thread instance pooling are wired up.
+    let state_rs = fs::read_to_string(root.join("crates/vm/src/state.rs"))
+        .unwrap_or_else(|e| panic!("read crates/vm/src/state.rs: {e}"));
+    assert!(
+        state_rs.contains("impl ResourceLimiter for StoreBudgetLimiter")
+            && state_rs.contains("fn instances(&self) -> usize")
+            && state_rs.contains("fn tables(&self) -> usize")
+            && state_rs.contains("fn memories(&self) -> usize"),
+        "StoreBudgetLimiter must implement synchronous ResourceLimiter with explicit instance/table/memory caps (M1-11)"
+    );
+    let pvm_rs = fs::read_to_string(root.join("crates/vm/src/process_vm.rs"))
+        .unwrap_or_else(|e| panic!("read crates/vm/src/process_vm.rs: {e}"));
+    assert!(
+        pvm_rs.contains("store.limiter(|s| s.limiter_mut())")
+            && pvm_rs.contains("free_thread_instances: Vec<PooledThreadInstance>"),
+        "ProcessVm must install synchronous Store::limiter and pool static thread instances (M1-11)"
+    );
+}
