@@ -1,45 +1,183 @@
 {
   "schema_version": 1,
   "name": "wasmos-abi-v2-core",
+  "warmup_argv": ["/bin/true"],
   "image_source": {
     "kind": "fixture-rootfs",
     "manifest": "crates/kernel/tests/fixtures/manifest.json",
-    "dirs": ["bin", "etc", "tmp", "usr", "usr/bin"],
+    "dirs": ["bin", "etc", "lib", "root", "tmp", "usr", "usr/bin", "var", "var/tmp"],
     "files": [
       { "fixture": "dyncall/busybox-v2.wasm", "dest": "/bin/busybox", "mode": "755" },
       { "fixture": "dyncall/dyncall.wasm", "dest": "/bin/dyncall", "mode": "755" },
       { "fixture": "dyncall/fork_through_pointer.wasm", "dest": "/bin/fork_through_pointer", "mode": "755" },
+      { "fixture": "fork_exec/fork_basic.wasm", "dest": "/bin/fork_basic", "mode": "755" },
+      { "fixture": "fork_exec/exec_basic.wasm", "dest": "/bin/exec_basic", "mode": "755" },
+      { "fixture": "atomics/atomics_basic.wasm", "dest": "/bin/atomics_basic", "mode": "755" },
+      { "fixture": "atomics/atomics_mt.wasm", "dest": "/bin/atomics_mt", "mode": "755" },
+      { "fixture": "threads/threads_lifecycle.wasm", "dest": "/bin/threads_lifecycle", "mode": "755" },
+      { "fixture": "threads/threads_sync.wasm", "dest": "/bin/threads_sync", "mode": "755" },
       { "fixture": "signals/altstack.wasm", "dest": "/bin/sig_altstack", "mode": "755" },
       { "fixture": "signals/fork_in_handler.wasm", "dest": "/bin/sig_fork_in_handler", "mode": "755" },
       { "fixture": "signals/longjmp.wasm", "dest": "/bin/sig_longjmp", "mode": "755" },
       { "fixture": "signals/mask.wasm", "dest": "/bin/sig_mask", "mode": "755" },
       { "fixture": "signals/nested.wasm", "dest": "/bin/sig_nested", "mode": "755" },
+      { "fixture": "signals/process_signals.wasm", "dest": "/bin/sig_process_signals", "mode": "755" },
       { "fixture": "signals/raise.wasm", "dest": "/bin/sig_raise", "mode": "755" },
       { "fixture": "signals/resethand.wasm", "dest": "/bin/sig_resethand", "mode": "755" },
       { "fixture": "signals/restart_thread.wasm", "dest": "/bin/sig_restart_thread", "mode": "755" },
       { "fixture": "signals/siginfo.wasm", "dest": "/bin/sig_siginfo", "mode": "755" },
       { "fixture": "signals/sigsuspend.wasm", "dest": "/bin/sig_sigsuspend", "mode": "755" },
       { "fixture": "signals/ucmask.wasm", "dest": "/bin/sig_ucmask", "mode": "755" },
-      { "fixture": "spawn/spawn.wasm", "dest": "/bin/spawn", "mode": "755" }
+      { "fixture": "spawn/spawn.wasm", "dest": "/bin/spawn", "mode": "755" },
+      { "fixture": "spawn/spawn_posix.wasm", "dest": "/bin/spawn_posix", "mode": "755" },
+      { "fixture": "protocol/atomics_in_fork.wasm", "dest": "/bin/proto_atomics_in_fork", "mode": "755" },
+      { "fixture": "protocol/block_if_params.wasm", "dest": "/bin/proto_block_if_params", "mode": "755" },
+      { "fixture": "protocol/fork_br_table.wasm", "dest": "/bin/proto_fork_br_table", "mode": "755" },
+      { "fixture": "protocol/fork_in_if.wasm", "dest": "/bin/proto_fork_in_if", "mode": "755" },
+      { "fixture": "protocol/fork_in_loop.wasm", "dest": "/bin/proto_fork_in_loop", "mode": "755" },
+      { "fixture": "protocol/fork_indirect_call.wasm", "dest": "/bin/proto_fork_indirect_call", "mode": "755" },
+      { "fixture": "protocol/fork_try_table.wasm", "dest": "/bin/proto_fork_try_table", "mode": "755" },
+      { "fixture": "protocol/nested_scalar_locals.wasm", "dest": "/bin/proto_nested_scalar_locals", "mode": "755" },
+      { "fixture": "protocol/operand_stack.wasm", "dest": "/bin/proto_operand_stack", "mode": "755" },
+      { "fixture": "protocol/recursive_fork.wasm", "dest": "/bin/proto_recursive_fork", "mode": "755" },
+      { "fixture": "protocol/shifted_globals.wasm", "dest": "/bin/proto_shifted_globals", "mode": "755" },
+      { "fixture": "protocol/straight_line.wasm", "dest": "/bin/proto_straight_line", "mode": "755" },
+      { "fixture": "protocol/tail_call_fork.wasm", "dest": "/bin/proto_tail_call_fork", "mode": "755" },
+      { "fixture": "protocol/vector_across_fork.wasm", "dest": "/bin/proto_vector_across_fork", "mode": "755" }
     ],
     "text_files": [
       {
         "dest": "/usr/bin/greet",
         "mode": "755",
         "content": "#!/bin/sh\necho greet:$1\n"
+      },
+      {
+        "dest": "/etc/passwd",
+        "mode": "644",
+        "content": "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"
+      },
+      {
+        "dest": "/etc/group",
+        "mode": "644",
+        "content": "root:x:0:\nnogroup:x:65534:\n"
+      },
+      {
+        "dest": "/etc/hosts",
+        "mode": "644",
+        "content": "127.0.0.1 localhost wasmos.localdomain wasmos\n::1 localhost\n"
       }
     ],
     "symlinks": [
-      { "dest": "/bin/sh", "target": "/bin/busybox" },
+      { "dest": "/bin/ash", "target": "/bin/busybox" },
+      { "dest": "/bin/base64", "target": "/bin/busybox" },
       { "dest": "/bin/cat", "target": "/bin/busybox" },
+      { "dest": "/bin/chmod", "target": "/bin/busybox" },
+      { "dest": "/bin/chown", "target": "/bin/busybox" },
+      { "dest": "/bin/cp", "target": "/bin/busybox" },
+      { "dest": "/bin/date", "target": "/bin/busybox" },
+      { "dest": "/bin/dd", "target": "/bin/busybox" },
+      { "dest": "/bin/df", "target": "/bin/busybox" },
       { "dest": "/bin/echo", "target": "/bin/busybox" },
-      { "dest": "/bin/head", "target": "/bin/busybox" },
+      { "dest": "/bin/ed", "target": "/bin/busybox" },
+      { "dest": "/bin/egrep", "target": "/bin/busybox" },
+      { "dest": "/bin/env", "target": "/bin/busybox" },
+      { "dest": "/bin/false", "target": "/bin/busybox" },
+      { "dest": "/bin/fgrep", "target": "/bin/busybox" },
+      { "dest": "/bin/grep", "target": "/bin/busybox" },
+      { "dest": "/bin/gunzip", "target": "/bin/busybox" },
+      { "dest": "/bin/gzip", "target": "/bin/busybox" },
+      { "dest": "/bin/hostname", "target": "/bin/busybox" },
+      { "dest": "/bin/kill", "target": "/bin/busybox" },
+      { "dest": "/bin/ln", "target": "/bin/busybox" },
+      { "dest": "/bin/ls", "target": "/bin/busybox" },
       { "dest": "/bin/mkdir", "target": "/bin/busybox" },
+      { "dest": "/bin/mknod", "target": "/bin/busybox" },
+      { "dest": "/bin/mktemp", "target": "/bin/busybox" },
+      { "dest": "/bin/mv", "target": "/bin/busybox" },
+      { "dest": "/bin/pidof", "target": "/bin/busybox" },
+      { "dest": "/bin/printenv", "target": "/bin/busybox" },
+      { "dest": "/bin/ps", "target": "/bin/busybox" },
       { "dest": "/bin/pwd", "target": "/bin/busybox" },
-      { "dest": "/bin/sort", "target": "/bin/busybox" },
+      { "dest": "/bin/rm", "target": "/bin/busybox" },
+      { "dest": "/bin/rmdir", "target": "/bin/busybox" },
+      { "dest": "/bin/sed", "target": "/bin/busybox" },
+      { "dest": "/bin/sh", "target": "/bin/busybox" },
+      { "dest": "/bin/sleep", "target": "/bin/busybox" },
+      { "dest": "/bin/stat", "target": "/bin/busybox" },
+      { "dest": "/bin/sync", "target": "/bin/busybox" },
+      { "dest": "/bin/tar", "target": "/bin/busybox" },
+      { "dest": "/bin/touch", "target": "/bin/busybox" },
       { "dest": "/bin/true", "target": "/bin/busybox" },
       { "dest": "/bin/uname", "target": "/bin/busybox" },
-      { "dest": "/bin/wc", "target": "/bin/busybox" }
+      { "dest": "/bin/usleep", "target": "/bin/busybox" },
+      { "dest": "/bin/zcat", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/[", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/[[", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/awk", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/basename", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/bunzip2", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/bzcat", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/bzip2", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/cksum", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/cmp", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/comm", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/cpio", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/cut", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/diff", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/dirname", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/dos2unix", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/du", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/expand", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/expr", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/factor", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/find", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/flock", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/fold", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/head", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/hexdump", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/id", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/install", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/join", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/md5sum", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/mkfifo", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/nl", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/od", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/paste", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/patch", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/printf", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/readlink", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/realpath", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/seq", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/sha1sum", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/sha256sum", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/sha512sum", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/shuf", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/sort", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/split", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/strings", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/tac", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/tail", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/tee", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/test", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/time", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/timeout", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/tr", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/truncate", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/unexpand", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/uniq", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/unlink", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/unxz", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/unzip", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/uptime", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/uudecode", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/uuencode", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/wc", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/which", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/whoami", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/xargs", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/xxd", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/xz", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/yes", "target": "/bin/busybox" }
     ]
   },
   "tests": [
@@ -78,6 +216,36 @@
       "id": "dyncall/fork_through_pointer",
       "argv": ["/bin/fork_through_pointer"],
       "expected_file": "crates/kernel/tests/fixtures/dyncall/fork_through_pointer.expected"
+    },
+    {
+      "id": "fork_exec/fork_basic",
+      "argv": ["/bin/fork_basic"],
+      "expected_file": "crates/kernel/tests/fixtures/fork_exec/fork_basic.expected"
+    },
+    {
+      "id": "fork_exec/exec_basic",
+      "argv": ["/bin/exec_basic"],
+      "expected_file": "crates/kernel/tests/fixtures/fork_exec/exec_basic.expected"
+    },
+    {
+      "id": "atomics/atomics_basic",
+      "argv": ["/bin/atomics_basic"],
+      "expected_file": "crates/kernel/tests/fixtures/atomics/atomics_basic.expected"
+    },
+    {
+      "id": "atomics/atomics_mt",
+      "argv": ["/bin/atomics_mt"],
+      "expected_file": "crates/kernel/tests/fixtures/atomics/atomics_mt.expected"
+    },
+    {
+      "id": "threads/threads_lifecycle",
+      "argv": ["/bin/threads_lifecycle"],
+      "expected_file": "crates/kernel/tests/fixtures/threads/threads_lifecycle.expected"
+    },
+    {
+      "id": "threads/threads_sync",
+      "argv": ["/bin/threads_sync"],
+      "expected_file": "crates/kernel/tests/fixtures/threads/threads_sync.expected"
     },
     {
       "id": "signals/raise",
@@ -135,9 +303,89 @@
       "expected_file": "crates/kernel/tests/fixtures/signals/fork_in_handler.expected"
     },
     {
+      "id": "signals/process_signals",
+      "argv": ["/bin/sig_process_signals"],
+      "expected_file": "crates/kernel/tests/fixtures/signals/process_signals.expected"
+    },
+    {
       "id": "spawn/posix_spawn_system_popen",
       "argv": ["/bin/spawn"],
       "expected_file": "crates/kernel/tests/fixtures/spawn/spawn.expected"
+    },
+    {
+      "id": "spawn/spawn_posix",
+      "argv": ["/bin/spawn_posix"],
+      "expected_file": "crates/kernel/tests/fixtures/spawn/spawn_posix.expected"
+    },
+    {
+      "id": "protocol/straight_line",
+      "argv": ["/bin/proto_straight_line"],
+      "expected_file": "crates/kernel/tests/fixtures/protocol/straight_line.expected"
+    },
+    {
+      "id": "protocol/operand_stack",
+      "argv": ["/bin/proto_operand_stack"],
+      "expected_file": "crates/kernel/tests/fixtures/protocol/operand_stack.expected"
+    },
+    {
+      "id": "protocol/nested_scalar_locals",
+      "argv": ["/bin/proto_nested_scalar_locals"],
+      "expected_file": "crates/kernel/tests/fixtures/protocol/nested_scalar_locals.expected"
+    },
+    {
+      "id": "protocol/fork_in_loop",
+      "argv": ["/bin/proto_fork_in_loop"],
+      "expected_file": "crates/kernel/tests/fixtures/protocol/fork_in_loop.expected"
+    },
+    {
+      "id": "protocol/fork_in_if",
+      "argv": ["/bin/proto_fork_in_if"],
+      "expected_file": "crates/kernel/tests/fixtures/protocol/fork_in_if.expected"
+    },
+    {
+      "id": "protocol/fork_br_table",
+      "argv": ["/bin/proto_fork_br_table"],
+      "expected_file": "crates/kernel/tests/fixtures/protocol/fork_br_table.expected"
+    },
+    {
+      "id": "protocol/fork_indirect_call",
+      "argv": ["/bin/proto_fork_indirect_call"],
+      "expected_file": "crates/kernel/tests/fixtures/protocol/fork_indirect_call.expected"
+    },
+    {
+      "id": "protocol/fork_try_table",
+      "argv": ["/bin/proto_fork_try_table"],
+      "expected_file": "crates/kernel/tests/fixtures/protocol/fork_try_table.expected"
+    },
+    {
+      "id": "protocol/tail_call_fork",
+      "argv": ["/bin/proto_tail_call_fork"],
+      "expected_file": "crates/kernel/tests/fixtures/protocol/tail_call_fork.expected"
+    },
+    {
+      "id": "protocol/recursive_fork",
+      "argv": ["/bin/proto_recursive_fork"],
+      "expected_file": "crates/kernel/tests/fixtures/protocol/recursive_fork.expected"
+    },
+    {
+      "id": "protocol/atomics_in_fork",
+      "argv": ["/bin/proto_atomics_in_fork"],
+      "expected_file": "crates/kernel/tests/fixtures/protocol/atomics_in_fork.expected"
+    },
+    {
+      "id": "protocol/vector_across_fork",
+      "argv": ["/bin/proto_vector_across_fork"],
+      "expected_file": "crates/kernel/tests/fixtures/protocol/vector_across_fork.expected"
+    },
+    {
+      "id": "protocol/block_if_params",
+      "argv": ["/bin/proto_block_if_params"],
+      "expected_file": "crates/kernel/tests/fixtures/protocol/block_if_params.expected"
+    },
+    {
+      "id": "protocol/shifted_globals",
+      "argv": ["/bin/proto_shifted_globals"],
+      "expected_file": "crates/kernel/tests/fixtures/protocol/shifted_globals.expected"
     }
   ]
 }

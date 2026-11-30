@@ -1,0 +1,11 @@
+exit 0: waited=1 exited=1 code=0
+exit 1: waited=1 exited=1 code=1
+exit 7: waited=1 exited=1 code=7
+exit 42: waited=1 exited=1 code=42
+exit 255: waited=1 exited=1 code=255
+mem_isolation: child=1 parent_ok=1
+sigkill: signaled=1 sig=9
+pipe_fork: reply=pong eof=0 exit=0
+shared_offset: pos=11 data=hello-world len=11
+fork_tree: code=33 echild=1
+status 0

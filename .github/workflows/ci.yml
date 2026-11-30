@@ -62,10 +62,21 @@ jobs:
       - name: Run wpkg unit and integration tests
         run: cargo test --manifest-path crates/wpkg/Cargo.toml --all-targets
 
+      - name: Cache conformance OCI overlays
+        uses: actions/cache@v4
+        with:
+          path: target/conformance-cache
+          key: conformance-overlays-${{ hashFiles('tests/conformance/suite-full.json') }}
+
       - name: Run guest conformance suite under kernel
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 tests/conformance/runner.py \
             --wasmos target/debug/wasmos \
+            --suite tests/conformance/suite-full.json \
+            --strict-xpass \
+            --quiet-pass \
             --json-report target/conformance-report.json
 
       - name: Upload conformance report

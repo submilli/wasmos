@@ -1,0 +1,12 @@
+a8: prev=10 cas=1 xchg=42 cur=7
+a16: cur=0x10f
+a32: prev=100 cas_fail=0 saw=63
+a64: cur=0x1234567809abcdef lockfree8=1
+a128: cas_ok=1 cas_fail=0 saw_hi=1 saw_lo=7 add_hi=68719476737 add_lo=7 old_lo=7 new=3
+ald: x100=375
+a24: cas=1 val=456
+mutex: 0 1 0 0 0
+spin: 0 1 0
+sem: 0 1 val=1
+once: 1
+status 0

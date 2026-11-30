@@ -1,0 +1,23 @@
+system true: exit 0
+system exit 3: exit 3
+dup2: "hello spawn"
+dup2: exit 0
+open: opened
+chdir: "/tmp"
+chdir: exit 0
+parent cwd: unchanged
+cloexec=0: fd 5 open in the child
+cloexec=1: fd 5 closed in the child
+missing: No such file or directory
+children left: none
+spawnp: "found"
+spawnp: exit 0
+spawnp missing: No such file or directory
+ignored: exit 7
+sigdef: signal 15
+sigmask: exit 7
+popen r: exit 0
+popen r: popen read
+popen w: exit 0
+popen w: got popen write
+status 0

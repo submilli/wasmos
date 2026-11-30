@@ -1,0 +1,6 @@
+fetch_add=20000
+cas=20000
+u128_hi=20000 u128_lo=20000
+mutex=20000
+spin=20000
+status 0

@@ -1,0 +1,12 @@
+execve_argv_env: exit=0 out="alpha:beta:arg1:arg2"
+execve_shebang: exit=0 out="greet:world"
+execvp_path: exit=0 out="found_in_path"
+execve_cloexec: exit=0 out="keep=open
+cloexec=closed"
+execve_sig_ign: exit=0 out="survived"
+execve_sig_dfl: sig=15 out=""
+execve_sigmask: exit=0 out="masked_ok"
+err_enoent: r=-1 err=No such file or directory
+err_dir: r=-1 err=Permission denied
+err_enoexec: r=-1 err=Exec format error
+status 0

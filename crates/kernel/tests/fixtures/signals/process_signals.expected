@@ -1,0 +1,6 @@
+sigchld: caught=1 exit=5
+fork_sigmask: inherited=1
+sigpipe_ign: r=-1 epipe=1
+sigpipe_caught: r=-1 epipe=1 handler=1
+kill_siginfo: ok=1
+status 0

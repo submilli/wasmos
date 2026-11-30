@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rebuild committed C test fixtures with a pinned ABI v2 toolchain and update manifest.json."""
+"""Rebuild committed C and WAT test fixtures with a pinned ABI v2 toolchain and update manifest.json."""
 
 from __future__ import annotations
 
@@ -33,12 +33,28 @@ def build_c_fixture(
     out_wasm: pathlib.Path,
     extra_cflags: list[str],
 ) -> None:
+    if cc.name.startswith("wasm64-submilli-linux-musl-"):
+        # The ABI v2 compiler wrapper invokes `wasmos-postlink` automatically.
+        cmd_cc = [
+            str(cc),
+            "-static",
+            "-O2",
+            "-pthread",
+            *extra_cflags,
+            str(src),
+            "-o",
+            str(out_wasm),
+        ]
+        subprocess.run(cmd_cc, check=True)
+        return
+
     raw_wasm = out_wasm.with_suffix(".raw.wasm")
     cmd_cc = [
         str(cc),
         "--target=wasm64-submilli-linux-musl",
         "-static",
         "-O2",
+        "-pthread",
         *extra_cflags,
         str(src),
         "-o",
@@ -73,6 +89,11 @@ def main() -> int:
         default=None,
         help="Optional rebuilt ABI v2 busybox binary to install as dyncall/busybox-v2.wasm.",
     )
+    parser.add_argument(
+        "--skip-protocol",
+        action="store_true",
+        help="Skip rebuilding WAT protocol fixtures (requires `wasm-tools`).",
+    )
     args = parser.parse_args()
 
     tc_dir = args.toolchain_dir.resolve()
@@ -83,7 +104,7 @@ def main() -> int:
             "bin/clang",
         ],
     )
-    postlink = find_tool(tc_dir, ["bin/postlink", "bin/wasmos-postlink"])
+    postlink = find_tool(tc_dir, ["bin/wasmos-postlink", "bin/postlink"])
 
     label = args.toolchain_label or f"release-{dt.date.today().isoformat()}"
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -95,6 +116,7 @@ def main() -> int:
     }
 
     rebuilt_paths: set[str] = set()
+    has_protocol = False
     for entry in manifest["fixtures"]:
         rel = entry["path"]
         out_path = FIXTURES_DIR / rel
@@ -105,7 +127,12 @@ def main() -> int:
             continue
 
         src_rel = entry.get("source")
-        if not isinstance(src_rel, str) or not src_rel.endswith(".c"):
+        if not isinstance(src_rel, str):
+            continue
+        if src_rel.startswith("protocol/") and src_rel.endswith(".wat"):
+            has_protocol = True
+            continue
+        if not src_rel.endswith(".c"):
             continue
         src_path = FIXTURES_DIR / src_rel
         extra_cflags: list[str] = []
@@ -114,6 +141,22 @@ def main() -> int:
         print(f"Building {rel} from {src_rel} ...")
         build_c_fixture(cc, postlink, src_path, out_path, extra_cflags)
         rebuilt_paths.add(rel)
+
+    if has_protocol and not args.skip_protocol:
+        print("Rebuilding postlink protocol WAT fixtures ...")
+        subprocess.run(
+            [
+                sys.executable,
+                str(FIXTURES_DIR / "protocol/build_protocol_fixtures.py"),
+                "--postlink",
+                str(postlink),
+            ],
+            check=True,
+        )
+        for entry in manifest["fixtures"]:
+            rel = entry["path"]
+            if rel.startswith("protocol/") and rel.endswith(".wasm"):
+                rebuilt_paths.add(rel)
 
     for entry in manifest["fixtures"]:
         rel = entry["path"]
@@ -133,7 +176,7 @@ def main() -> int:
 
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     subprocess.run(
-        [sys.executable, str(ROOT / "scripts/check-fixtures.py")],
+        [sys.executable, str(ROOT / "scripts/check-fixtures.py"), "--require-sha256-digest"],
         check=True,
     )
     print(f"Rebuilt {len(rebuilt_paths)} fixtures under toolchain {label} ({args.toolchain_digest})")

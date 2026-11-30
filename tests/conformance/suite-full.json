@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "name": "wasmos-abi-v2-full",
+  "extends": "tests/conformance/suite.json",
+  "image_source": {
+    "overlays": [
+      {
+        "name": "musl",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/musl@sha256:e02ab2d9fb117a7e7f005e04cf7c04912464ef2b4bc0617e03b9457db8a3457b"
+      },
+      {
+        "name": "busybox",
+        "abi": 2,
+        "after_files": true,
+        "reference": "ghcr.io/wasmos-pkgs/busybox@sha256:4d70790b10a93608446dd839c581cfabe897d1b6113121406f6f73f3c7d28482"
+      },
+      {
+        "name": "libc-test",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/libc-test@sha256:c26612b20de3a1245f189776f752f203f04a1f5a9f2425901004ec62bb737b2a"
+      },
+      {
+        "name": "busybox-tests",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/busybox-tests@sha256:506c9fa6d255250554af595b1dbaf845d6a56bba5f4a87c0846d7482e5c6d620"
+      }
+    ]
+  },
+  "discover": [
+    {
+      "kind": "libc-test",
+      "categories": ["functional", "regression"],
+      "timeout": 30,
+      "memory": "256m"
+    },
+    {
+      "kind": "busybox-tests",
+      "timeout": 60,
+      "memory": "256m"
+    }
+  ]
+}

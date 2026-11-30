@@ -1,0 +1,5 @@
+log=1,2 slots=1000,2000
+log=1,2 slots=1000,-2242
+log=1,2 slots=5242,2000
+log=1,2 slots=5242,-2242
+status 0

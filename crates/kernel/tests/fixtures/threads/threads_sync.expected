@@ -1,0 +1,7 @@
+mutex_recursive: 0 0 0 0
+mutex_errorcheck: 0 1 0 1
+condvar: woken=3 timedout=1
+rwlock: rd=0,0 wr_busy=1 wr=0 rd_busy=1 wr_busy2=1
+barrier: serial=3 total=12
+sem_ring: sum=7550
+status 0

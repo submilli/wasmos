@@ -1,0 +1,36 @@
+name: Verify aarch64-linux-musl Reference
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/kernel/tests/fixtures/**"
+      - "tests/conformance/gen-aarch64-reference.py"
+  pull_request:
+    paths:
+      - "crates/kernel/tests/fixtures/**"
+      - "tests/conformance/gen-aarch64-reference.py"
+
+jobs:
+  aarch64-musl:
+    name: Verify expectations on native aarch64-linux-musl (Alpine 3.21)
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: alpine:3.21
+    steps:
+      - name: Install build tools
+        run: apk add --no-cache build-base clang git python3 linux-headers
+
+      - uses: actions/checkout@v4
+
+      - name: Verify focused C fixtures and run libc-test baseline on aarch64-linux-musl
+        run: python3 tests/conformance/gen-aarch64-reference.py --native --check
+
+      - name: Upload aarch64-linux-musl reference results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aarch64-linux-musl-reference
+          path: tests/conformance/aarch64-reference/
+          if-no-files-found: ignore

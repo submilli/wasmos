@@ -2,8 +2,9 @@
 """WasmOS conformance test runner (plan issues M0-16 and M0-17).
 
 Boots a pinned test image under the `wasmos` CLI binary, executes each guest
-test program defined in a conformance suite manifest, compares stdout and exit
-status against expectations, and tracks known failures (`known-failures.json`).
+test program defined in a conformance suite manifest (plus optional discovered
+`libc-test` and BusyBox test suites from pinned OCI package overlays), compares
+results against expectations, and tracks known failures (`known-failures.json`).
 """
 
 from __future__ import annotations
@@ -24,9 +25,14 @@ import tempfile
 import time
 from dataclasses import dataclass
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-DEFAULT_SUITE = ROOT / "tests/conformance/suite.json"
-DEFAULT_KNOWN_FAILURES = ROOT / "tests/conformance/known-failures.json"
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+DEFAULT_SUITE = HERE / "suite.json"
+DEFAULT_KNOWN_FAILURES = HERE / "known-failures.json"
+DEFAULT_CACHE_DIR = ROOT / "target/conformance-cache"
+
+sys.path.insert(0, str(HERE))
+import oci_overlay  # noqa: E402
 
 
 @dataclass
@@ -58,72 +64,166 @@ def resolve_wasmos_binary(explicit: pathlib.Path | None) -> pathlib.Path:
     )
 
 
-def build_pinned_fixture_rootfs(image_cfg: dict, out_tar_gz: pathlib.Path) -> tuple[pathlib.Path, str]:
+def _norm_tar_path(name: str) -> str:
+    clean = name.lstrip("./").lstrip("/")
+    return clean.rstrip("/")
+
+
+def _merge_overlay_tar(
+    overlay_tgz: pathlib.Path,
+    entries: dict[str, tuple[tarfile.TarInfo, bytes | None]],
+    extracted_json: dict[str, dict],
+) -> None:
+    """Merge entries from an OCI package `.tar.gz` into `entries` and capture suite manifests."""
+    wanted_manifests = {
+        "usr/share/libc-test/manifest.json",
+        "usr/share/busybox-tests/manifest.json",
+    }
+    with tarfile.open(overlay_tgz, mode="r:gz") as tf:
+        for member in tf.getmembers():
+            norm = _norm_tar_path(member.name)
+            if not norm:
+                continue
+            info = tarfile.TarInfo(norm)
+            info.type = member.type
+            info.mode = member.mode
+            info.mtime = 0
+            info.uid = 0
+            info.gid = 0
+            if member.issym() or member.islnk():
+                info.linkname = member.linkname
+                entries[norm] = (info, None)
+            elif member.isdir():
+                entries.setdefault(norm, (info, None))
+            elif member.isfile():
+                f = tf.extractfile(member)
+                payload = f.read() if f is not None else b""
+                info.size = len(payload)
+                entries[norm] = (info, payload)
+                if norm in wanted_manifests:
+                    extracted_json[norm] = json.loads(payload.decode("utf-8"))
+
+
+def build_pinned_fixture_rootfs(
+    image_cfg: dict,
+    out_tar_gz: pathlib.Path,
+    local_overrides: dict[str, pathlib.Path],
+    cache_dir: pathlib.Path,
+    *,
+    skip_overlays: bool = False,
+) -> tuple[pathlib.Path, str, dict[str, dict], list[str]]:
     manifest_path = (ROOT / image_cfg["manifest"]).resolve()
     fixtures_dir = manifest_path.parent
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     by_path = {entry["path"]: entry for entry in manifest.get("fixtures", [])}
 
+    entries: dict[str, tuple[tarfile.TarInfo, bytes | None]] = {}
+    extracted_json: dict[str, dict] = {}
+    overlay_digests: list[str] = []
+
+    def add_dir(guest_dir: str) -> None:
+        norm = _norm_tar_path(guest_dir)
+        if not norm:
+            return
+        info = tarfile.TarInfo(norm)
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o755
+        info.mtime = 0
+        info.uid = 0
+        info.gid = 0
+        entries[norm] = (info, None)
+
+    def add_bytes(guest_path: str, payload: bytes, mode: int) -> None:
+        norm = _norm_tar_path(guest_path)
+        info = tarfile.TarInfo(norm)
+        info.size = len(payload)
+        info.mode = mode
+        info.mtime = 0
+        info.uid = 0
+        info.gid = 0
+        entries[norm] = (info, payload)
+
+    def add_symlink(guest_path: str, target: str) -> None:
+        norm = _norm_tar_path(guest_path)
+        info = tarfile.TarInfo(norm)
+        info.type = tarfile.SYMTYPE
+        info.linkname = target
+        info.mode = 0o777
+        info.mtime = 0
+        info.uid = 0
+        info.gid = 0
+        entries[norm] = (info, None)
+
+    for d in sorted(set(image_cfg.get("dirs", ["bin", "etc", "root", "tmp", "usr", "usr/bin"]))):
+        add_dir(d)
+
+    abi_major = manifest.get("abi_major", 2)
+    add_bytes("etc/wasmos-abi", f"{abi_major}\n".encode("ascii"), 0o644)
+
+    # Merge OCI package overlays (split into pre-files and post-files).
+    post_overlays: list[dict] = []
+    if not skip_overlays:
+        for ov_spec in image_cfg.get("overlays", []):
+            if ov_spec.get("after_files"):
+                post_overlays.append(ov_spec)
+                continue
+            ov_path, ov_digest = oci_overlay.resolve_overlay(ov_spec, local_overrides, cache_dir)
+            overlay_digests.append(f"{ov_spec['name']}={ov_digest}")
+            _merge_overlay_tar(ov_path, entries, extracted_json)
+
+    for item in sorted(image_cfg.get("files", []), key=lambda x: x["dest"]):
+        fixture_rel = item["fixture"]
+        entry = by_path.get(fixture_rel)
+        if entry is None:
+            raise SystemExit(
+                f"Conformance image references fixture `{fixture_rel}` not in {manifest_path}"
+            )
+        src = fixtures_dir / fixture_rel
+        data = src.read_bytes()
+        actual_sha = hashlib.sha256(data).hexdigest()
+        if actual_sha != entry["sha256"]:
+            raise SystemExit(
+                f"Fixture `{fixture_rel}` SHA-256 mismatch "
+                f"(manifest={entry['sha256']}, disk={actual_sha})"
+            )
+        mode = int(str(item.get("mode", "755")), 8)
+        add_bytes(item["dest"], data, mode)
+
+    for text_item in sorted(image_cfg.get("text_files", []), key=lambda x: x["dest"]):
+        mode = int(str(text_item.get("mode", "644")), 8)
+        add_bytes(text_item["dest"], text_item["content"].encode("utf-8"), mode)
+
+    for link in sorted(image_cfg.get("symlinks", []), key=lambda x: x["dest"]):
+        add_symlink(link["dest"], link["target"])
+
+    for ov_spec in post_overlays:
+        ov_path, ov_digest = oci_overlay.resolve_overlay(ov_spec, local_overrides, cache_dir)
+        overlay_digests.append(f"{ov_spec['name']}={ov_digest}")
+        _merge_overlay_tar(ov_path, entries, extracted_json)
+
+    # If busybox-tests overlay is present, ensure /usr/share/busybox-tests/busybox points to /bin/busybox.
+    if "usr/share/busybox-tests/manifest.json" in extracted_json and "bin/busybox" in entries:
+        add_symlink("usr/share/busybox-tests/busybox", "/bin/busybox")
+
+    # Emit parent directories deterministically before children.
+    all_parents: set[str] = set()
+    for norm in list(entries.keys()):
+        parts = norm.split("/")
+        for idx in range(1, len(parts)):
+            parent = "/".join(parts[:idx])
+            if parent not in entries:
+                all_parents.add(parent)
+    for parent in sorted(all_parents):
+        add_dir(parent)
+
     tar_buf = io.BytesIO()
-    with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
-        def add_dir(guest_dir: str) -> None:
-            info = tarfile.TarInfo(guest_dir.lstrip("/"))
-            info.type = tarfile.DIRTYPE
-            info.mode = 0o755
-            info.mtime = 0
-            info.uid = 0
-            info.gid = 0
-            tf.addfile(info)
-
-        def add_bytes(guest_path: str, payload: bytes, mode: int) -> None:
-            info = tarfile.TarInfo(guest_path.lstrip("/"))
-            info.size = len(payload)
-            info.mode = mode
-            info.mtime = 0
-            info.uid = 0
-            info.gid = 0
-            tf.addfile(info, io.BytesIO(payload))
-
-        def add_symlink(guest_path: str, target: str) -> None:
-            info = tarfile.TarInfo(guest_path.lstrip("/"))
-            info.type = tarfile.SYMTYPE
-            info.linkname = target
-            info.mode = 0o777
-            info.mtime = 0
-            info.uid = 0
-            info.gid = 0
-            tf.addfile(info)
-
-        for d in sorted(set(image_cfg.get("dirs", ["bin", "etc", "tmp", "usr", "usr/bin"]))):
-            add_dir(d)
-
-        abi_major = manifest.get("abi_major", 2)
-        add_bytes("etc/wasmos-abi", f"{abi_major}\n".encode("ascii"), 0o644)
-
-        for item in sorted(image_cfg.get("files", []), key=lambda x: x["dest"]):
-            fixture_rel = item["fixture"]
-            entry = by_path.get(fixture_rel)
-            if entry is None:
-                raise SystemExit(
-                    f"Conformance image references fixture `{fixture_rel}` not in {manifest_path}"
-                )
-            src = fixtures_dir / fixture_rel
-            data = src.read_bytes()
-            actual_sha = hashlib.sha256(data).hexdigest()
-            if actual_sha != entry["sha256"]:
-                raise SystemExit(
-                    f"Fixture `{fixture_rel}` SHA-256 mismatch "
-                    f"(manifest={entry['sha256']}, disk={actual_sha})"
-                )
-            mode = int(str(item.get("mode", "755")), 8)
-            add_bytes(item["dest"], data, mode)
-
-        for text_item in sorted(image_cfg.get("text_files", []), key=lambda x: x["dest"]):
-            mode = int(str(text_item.get("mode", "644")), 8)
-            add_bytes(text_item["dest"], text_item["content"].encode("utf-8"), mode)
-
-        for link in sorted(image_cfg.get("symlinks", []), key=lambda x: x["dest"]):
-            add_symlink(link["dest"], link["target"])
+    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+        for norm in sorted(entries.keys()):
+            info, payload = entries[norm]
+            if payload is not None:
+                tf.addfile(info, io.BytesIO(payload))
+            else:
+                tf.addfile(info)
 
     gz_buf = io.BytesIO()
     with gzip.GzipFile(filename="", mode="wb", fileobj=gz_buf, mtime=0) as gz:
@@ -131,7 +231,7 @@ def build_pinned_fixture_rootfs(image_cfg: dict, out_tar_gz: pathlib.Path) -> tu
     gz_bytes = gz_buf.getvalue()
     out_tar_gz.write_bytes(gz_bytes)
     digest = f"sha256:{hashlib.sha256(gz_bytes).hexdigest()}"
-    return out_tar_gz, digest
+    return out_tar_gz, digest, extracted_json, overlay_digests
 
 
 def prepare_image(
@@ -139,32 +239,117 @@ def prepare_image(
     image_override: str | None,
     allow_unpinned: bool,
     tmp_dir: pathlib.Path,
-) -> tuple[str, str]:
+    local_overrides: dict[str, pathlib.Path],
+    cache_dir: pathlib.Path,
+    *,
+    skip_overlays: bool = False,
+) -> tuple[str, str, dict[str, dict], list[str]]:
     if image_override is not None:
         p = pathlib.Path(image_override)
         if p.is_file():
             digest = f"sha256:{hashlib.sha256(p.read_bytes()).hexdigest()}"
-            return str(p.resolve()), digest
+            return str(p.resolve()), digest, {}, []
         if "@sha256:" not in image_override and not allow_unpinned:
             raise SystemExit(
                 f"OCI image `{image_override}` is not pinned by digest (@sha256:...); "
                 "pass --allow-unpinned to override."
             )
-        return image_override, image_override
+        return image_override, image_override, {}, []
 
     img_src = suite["image_source"]
     kind = img_src.get("kind")
     if kind == "fixture-rootfs":
-        tar_path, digest = build_pinned_fixture_rootfs(img_src, tmp_dir / "conformance-rootfs.tar.gz")
-        return str(tar_path), digest
+        tar_path, digest, manifests, ov_digests = build_pinned_fixture_rootfs(
+            img_src,
+            tmp_dir / "conformance-rootfs.tar.gz",
+            local_overrides,
+            cache_dir,
+            skip_overlays=skip_overlays,
+        )
+        return str(tar_path), digest, manifests, ov_digests
     if kind == "oci":
         ref = img_src["reference"]
         if "@sha256:" not in ref and not allow_unpinned:
             raise SystemExit(
                 f"Suite OCI image `{ref}` must be pinned with `@sha256:...`"
             )
-        return ref, ref
+        return ref, ref, {}, []
     raise SystemExit(f"Unsupported image_source.kind: {kind!r}")
+
+
+def expand_discovered_cases(
+    suite: dict,
+    extracted_manifests: dict[str, dict],
+) -> list[dict]:
+    discovered: list[dict] = []
+    for spec in suite.get("discover", []):
+        kind = spec["kind"]
+        if kind == "libc-test":
+            manifest = extracted_manifests.get("usr/share/libc-test/manifest.json")
+            if manifest is None:
+                continue
+            allowed_cats = set(spec.get("categories", ["functional", "regression", "api"]))
+            exclude_ids = set(spec.get("exclude", []))
+            ref_expected_fail: set[str] = set()
+            if "reference_file" in spec:
+                ref_path = (ROOT / spec["reference_file"]).resolve()
+                if ref_path.is_file():
+                    ref_doc = json.loads(ref_path.read_text(encoding="utf-8"))
+                    ref_expected_fail = set(ref_doc.get("aarch64_failures", []))
+            timeout = float(spec.get("timeout", 20.0))
+            memory = str(spec.get("memory", "256m"))
+            for item in manifest.get("tests", []):
+                cat = str(item["category"])
+                raw_id = str(item["id"])
+                if cat not in allowed_cats or raw_id in exclude_ids:
+                    continue
+                if raw_id in ref_expected_fail:
+                    continue
+                discovered.append(
+                    {
+                        "id": f"libc-test/{raw_id}",
+                        "argv": [str(item["binary"])],
+                        "workdir": "/usr/libexec/libc-test",
+                        "env": [
+                            "PATH=/usr/bin:/bin",
+                            "HOME=/tmp",
+                            "LD_LIBRARY_PATH=/usr/libexec/libc-test/functional:/usr/libexec/libc-test/regression:/lib:/usr/lib",
+                        ],
+                        "memory": memory,
+                        "timeout": timeout,
+                        "check_mode": "exit_only",
+                        "expected_status": 0,
+                    }
+                )
+        elif kind == "busybox-tests":
+            manifest = extracted_manifests.get("usr/share/busybox-tests/manifest.json")
+            if manifest is None:
+                continue
+            exclude_applets = set(spec.get("exclude", []))
+            timeout = float(spec.get("timeout", 30.0))
+            memory = str(spec.get("memory", "256m"))
+            for item in manifest.get("applets", []):
+                applet = str(item["applet"])
+                if applet in exclude_applets:
+                    continue
+                discovered.append(
+                    {
+                        "id": f"busybox-suite/{applet}",
+                        "argv": [
+                            "/bin/sh",
+                            "-c",
+                            f"cd /usr/share/busybox-tests/testsuite && bindir=/usr/share/busybox-tests tsdir=/usr/share/busybox-tests/testsuite ./runtest {applet}",
+                        ],
+                        "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "ECHO=/bin/echo", "SKIP_INTERNET_TESTS=1"],
+                        "memory": memory,
+                        "timeout": timeout,
+                        "check_mode": "busybox_applet",
+                        "expected_status": 0,
+                    }
+                )
+        else:
+            raise SystemExit(f"Unsupported discover.kind: {kind!r}")
+    return discovered
 
 
 def parse_expected_file(path: pathlib.Path) -> tuple[str, int]:
@@ -175,6 +360,24 @@ def parse_expected_file(path: pathlib.Path) -> tuple[str, int]:
     status = int(lines[-1][len("status ") :].strip())
     stdout = "".join(lines[:-1])
     return stdout, status
+
+
+def _summarize_busybox_output(stdout: str) -> str:
+    passed = 0
+    failed_names: list[str] = []
+    skipped = 0
+    for line in stdout.splitlines():
+        if line.startswith("PASS: "):
+            passed += 1
+        elif line.startswith("FAIL: "):
+            failed_names.append(line[len("FAIL: ") :].strip())
+        elif line.startswith(("SKIPPED: ", "UNTESTED: ")):
+            skipped += 1
+    if failed_names:
+        sample = ", ".join(failed_names[:4])
+        more = f" (+{len(failed_names) - 4} more)" if len(failed_names) > 4 else ""
+        return f"pass={passed} fail={len(failed_names)} skip={skipped} failed=[{sample}{more}]"
+    return f"pass={passed} fail=0 skip={skipped}"
 
 
 def run_case(
@@ -191,6 +394,8 @@ def run_case(
     timeout = float(case.get("timeout", default_timeout))
     env_vars = case.get("env", ["PATH=/usr/bin:/bin", "HOME=/tmp"])
     stdin_data = case.get("stdin", "").encode("utf-8")
+    workdir = case.get("workdir")
+    check_mode = case.get("check_mode", "exact")
 
     if "expected_file" in case:
         exp_stdout, exp_status = parse_expected_file((ROOT / case["expected_file"]).resolve())
@@ -208,6 +413,8 @@ def run_case(
         "-m",
         memory,
     ]
+    if workdir:
+        cmd.extend(["-w", str(workdir)])
     for e in env_vars:
         cmd.extend(["-e", e])
     if stdin_data:
@@ -239,7 +446,13 @@ def run_case(
 
     actual_stdout = proc.stdout.decode("utf-8", errors="replace")
     actual_stderr = proc.stderr.decode("utf-8", errors="replace")
-    passed = proc.returncode == exp_status and actual_stdout == exp_stdout
+
+    if check_mode == "exit_only":
+        passed = proc.returncode == exp_status
+    elif check_mode == "busybox_applet":
+        passed = proc.returncode == exp_status and "FAIL: " not in actual_stdout
+    else:
+        passed = proc.returncode == exp_status and actual_stdout == exp_stdout
 
     if passed:
         if test_id in known_failures:
@@ -262,10 +475,17 @@ def run_case(
     diff_parts: list[str] = []
     if proc.returncode != exp_status:
         diff_parts.append(f"exit_code={proc.returncode} (expected {exp_status})")
-    if actual_stdout != exp_stdout:
+    if check_mode == "busybox_applet":
+        diff_parts.append(_summarize_busybox_output(actual_stdout))
+    elif check_mode == "exit_only":
+        snippet = actual_stdout.strip().splitlines()[:3]
+        if snippet:
+            diff_parts.append(f"stdout={' | '.join(snippet)!r}")
+    elif actual_stdout != exp_stdout:
         diff_parts.append(f"stdout={actual_stdout!r} (expected {exp_stdout!r})")
     if actual_stderr.strip():
-        diff_parts.append(f"stderr={actual_stderr.strip()!r}")
+        err_line = actual_stderr.strip().splitlines()[0]
+        diff_parts.append(f"stderr={err_line!r}")
     detail = "; ".join(diff_parts)
 
     if test_id in known_failures:
@@ -285,6 +505,42 @@ def run_case(
         expected_status=exp_status,
         detail=detail,
     )
+
+
+def load_suite(suite_path: pathlib.Path) -> dict:
+    raw = json.loads(suite_path.read_text(encoding="utf-8"))
+    if "extends" not in raw:
+        return raw
+    base = load_suite((ROOT / raw["extends"]).resolve())
+    merged = dict(base)
+    for k, v in raw.items():
+        if k in ("extends", "image_source", "tests", "discover"):
+            continue
+        merged[k] = v
+    if "image_source" in raw:
+        base_img = dict(base.get("image_source", {}))
+        ov_img = raw["image_source"]
+        for k, v in ov_img.items():
+            if k in ("dirs", "files", "text_files", "symlinks", "overlays") and isinstance(v, list):
+                base_img[k] = list(base_img.get(k, [])) + v
+            else:
+                base_img[k] = v
+        merged["image_source"] = base_img
+    if "tests" in raw:
+        merged["tests"] = list(base.get("tests", [])) + list(raw["tests"])
+    if "discover" in raw:
+        merged["discover"] = list(base.get("discover", [])) + list(raw["discover"])
+    return merged
+
+
+def parse_overlay_overrides(raw_items: list[str]) -> dict[str, pathlib.Path]:
+    overrides: dict[str, pathlib.Path] = {}
+    for item in raw_items:
+        if "=" not in item:
+            raise SystemExit(f"Invalid --overlay `{item}` (expected `name=/path/to/pkg.tar.gz`)")
+        name, path_str = item.split("=", 1)
+        overrides[name.strip()] = pathlib.Path(path_str.strip())
+    return overrides
 
 
 def main() -> int:
@@ -318,9 +574,26 @@ def main() -> int:
         help="Allow an unpinned OCI tag when using --image.",
     )
     parser.add_argument(
+        "--overlay",
+        action="append",
+        default=[],
+        help="Override a named OCI overlay with a local `.tar.gz` archive (`name=path`).",
+    )
+    parser.add_argument(
+        "--skip-overlays",
+        action="store_true",
+        help="Skip fetching OCI package overlays (runs only static fixture tests).",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=pathlib.Path,
+        default=pathlib.Path(os.environ.get("WASMOS_CONFORMANCE_CACHE", str(DEFAULT_CACHE_DIR))),
+        help="Local cache directory for pulled OCI package overlays.",
+    )
+    parser.add_argument(
         "--filter",
         default="*",
-        help="Glob filter on test ids (e.g. `signals/*` or `busybox/*`).",
+        help="Glob filter on test ids (e.g. `signals/*`, `protocol/*`, `libc-test/*`).",
     )
     parser.add_argument(
         "--jobs",
@@ -345,33 +618,72 @@ def main() -> int:
         default=None,
         help="Write a structured JSON report to this path.",
     )
+    parser.add_argument(
+        "--quiet-pass",
+        action="store_true",
+        help="Only print FAIL/XFAIL/XPASS lines (suppress individual PASS lines).",
+    )
     args = parser.parse_args()
 
     wasmos_bin = resolve_wasmos_binary(args.wasmos)
     suite_path = args.suite.resolve()
-    suite = json.loads(suite_path.read_text(encoding="utf-8"))
+    suite = load_suite(suite_path)
+    local_overrides = parse_overlay_overrides(args.overlay)
 
     known_failures: dict[str, dict] = {}
     if args.known_failures.is_file():
         kf_doc = json.loads(args.known_failures.read_text(encoding="utf-8"))
         known_failures = kf_doc.get("known_failures", {})
 
-    cases = [c for c in suite.get("tests", []) if fnmatch.fnmatch(c["id"], args.filter)]
-    if not cases:
-        print(f"ERROR: no conformance tests matched filter `{args.filter}`", file=sys.stderr)
-        return 1
-
     with tempfile.TemporaryDirectory(prefix="wasmos-conformance-") as tmp:
         tmp_dir = pathlib.Path(tmp)
         store_dir = tmp_dir / "store"
         store_dir.mkdir(parents=True, exist_ok=True)
 
-        image_arg, image_digest = prepare_image(
-            suite, args.image, args.allow_unpinned, tmp_dir
+        image_arg, image_digest, extracted_manifests, overlay_digests = prepare_image(
+            suite,
+            args.image,
+            args.allow_unpinned,
+            tmp_dir,
+            local_overrides,
+            args.cache_dir.resolve(),
+            skip_overlays=args.skip_overlays,
         )
+
+        all_cases = list(suite.get("tests", [])) + expand_discovered_cases(
+            suite, extracted_manifests
+        )
+        cases = [c for c in all_cases if fnmatch.fnmatch(c["id"], args.filter)]
+        if not cases:
+            print(f"ERROR: no conformance tests matched filter `{args.filter}`", file=sys.stderr)
+            return 1
+
+        # Warm up compiled-module cache for /bin/busybox once so parallel workers hit disk cache.
+        warmup_argv = suite.get("warmup_argv")
+        if warmup_argv and args.jobs > 1:
+            subprocess.run(
+                [
+                    str(wasmos_bin),
+                    "--store-dir",
+                    str(store_dir),
+                    "run",
+                    "--network",
+                    "none",
+                    "-m",
+                    "256m",
+                    image_arg,
+                    *warmup_argv,
+                ],
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+
         print(f"Conformance suite: {suite.get('name', suite_path.name)}")
         print(f"CLI binary:        {wasmos_bin}")
         print(f"Pinned test image: {image_digest}")
+        for ov in overlay_digests:
+            print(f"Overlay package:   {ov}")
         print(f"Running {len(cases)} tests (jobs={max(1, args.jobs)}) ...\n")
 
         results: list[CaseResult] = []
@@ -406,10 +718,24 @@ def main() -> int:
                     results.append(fut.result())
 
     counts = {"PASS": 0, "FAIL": 0, "XFAIL": 0, "XPASS": 0}
+    by_group: dict[str, dict[str, int]] = {}
     for r in results:
         counts[r.outcome] = counts.get(r.outcome, 0) + 1
+        grp = r.test_id.split("/", 1)[0]
+        g_counts = by_group.setdefault(grp, {"PASS": 0, "FAIL": 0, "XFAIL": 0, "XPASS": 0})
+        g_counts[r.outcome] += 1
+        if args.quiet_pass and r.outcome == "PASS":
+            continue
         suffix = f"  ({r.detail})" if r.detail else ""
-        print(f"[{r.outcome:5s}] {r.test_id:36s} {r.duration_s:5.2f}s{suffix}")
+        print(f"[{r.outcome:5s}] {r.test_id:44s} {r.duration_s:5.2f}s{suffix}")
+
+    print("\nBreakdown by area:")
+    for grp in sorted(by_group):
+        gc = by_group[grp]
+        print(
+            f"  {grp:16s}  pass={gc['PASS']:3d}  fail={gc['FAIL']:3d}  "
+            f"xfail={gc['XFAIL']:3d}  xpass={gc['XPASS']:3d}"
+        )
 
     print(
         f"\nSummary: {counts['PASS']} passed, {counts['FAIL']} failed, "
@@ -421,8 +747,10 @@ def main() -> int:
         report = {
             "suite": suite.get("name", suite_path.name),
             "image_digest": image_digest,
+            "overlays": overlay_digests,
             "wasmos_binary": str(wasmos_bin),
             "counts": counts,
+            "by_area": by_group,
             "results": [
                 {
                     "id": r.test_id,

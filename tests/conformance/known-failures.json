@@ -1,4 +1,165 @@
 {
   "schema_version": 1,
-  "known_failures": {}
+  "known_failures": {
+    "protocol/shifted_globals": {
+      "area": "fork",
+      "issue": "M3-06",
+      "reason": "fork() into a new Store copies __stack_pointer and __tls_base, not arbitrary module-defined mutable Wasm globals"
+    },
+    "libc-test/functional/dlopen": {
+      "area": "dylink",
+      "issue": "M0-17",
+      "reason": "dlsym(RTLD_DEFAULT, \"main\") and re-open symbol resolution fail in dylink.0 loader"
+    },
+    "libc-test/functional/fcntl": {
+      "area": "vfs",
+      "issue": "M6-04",
+      "reason": "POSIX record locking (F_SETLK / F_GETLK) across fork is not yet enforced across processes"
+    },
+    "libc-test/functional/ipc_msg": {
+      "area": "ipc",
+      "issue": "M6-10",
+      "reason": "System V message queues (msgget/msgctl) return ENOSYS"
+    },
+    "libc-test/functional/ipc_sem": {
+      "area": "ipc",
+      "issue": "M6-10",
+      "reason": "System V semaphores (semget/semctl) return ENOSYS"
+    },
+    "libc-test/functional/ipc_shm": {
+      "area": "ipc",
+      "issue": "M6-10",
+      "reason": "System V shared memory (shmget/shmctl/shmat) returns ENOSYS until M6-10"
+    },
+    "libc-test/functional/mntent": {
+      "area": "musl",
+      "issue": "M0-17",
+      "reason": "musl 1.2.5 getmntent_r opts parsing (upstream libc-test failure on musl 1.2.5)"
+    },
+    "libc-test/functional/pthread_cancel-points": {
+      "area": "threads",
+      "issue": "M5-03",
+      "reason": "pthread cancellation during shm_open/blocking syscalls not yet delivered"
+    },
+    "libc-test/functional/pthread_mutex_pi": {
+      "area": "threads",
+      "issue": "M5-02",
+      "reason": "PTHREAD_PRIO_INHERIT mutex protocol returns ENOSYS"
+    },
+    "libc-test/functional/pthread_robust": {
+      "area": "threads",
+      "issue": "M5-02",
+      "reason": "Robust / PI mutexes (set_robust_list / PTHREAD_PRIO_INHERIT) not yet implemented"
+    },
+    "libc-test/functional/strptime": {
+      "area": "musl",
+      "issue": "M0-17",
+      "reason": "musl 1.2.5 strptime %F handling (upstream libc-test failure on musl 1.2.5)"
+    },
+    "libc-test/functional/strtold": {
+      "area": "musl",
+      "issue": "M0-17",
+      "reason": "musl 1.2.5 strtold hex-float rounding edge case (upstream libc-test failure on aarch64 musl 1.2.5)"
+    },
+    "libc-test/functional/tls_align_dlopen": {
+      "area": "dylink",
+      "issue": "M5-01",
+      "reason": "Dynamic TLS allocation for dlopen'd DSO faults (SIGSEGV)"
+    },
+    "libc-test/functional/tls_init_dlopen": {
+      "area": "dylink",
+      "issue": "M5-01",
+      "reason": "Dynamic TLS initializer for dlopen'd DSO faults (SIGSEGV)"
+    },
+    "libc-test/functional/utime": {
+      "area": "vfs",
+      "issue": "M6-04",
+      "reason": "utimensat does not persist explicit atime/mtime timestamps on VFS entries"
+    },
+    "libc-test/functional/wordexp": {
+      "area": "shell",
+      "issue": "M0-17",
+      "reason": "musl wordexp delegates to /bin/sh (BusyBox ash) which differs on positional parameter expansion"
+    },
+    "libc-test/regression/daemon-failure": {
+      "area": "rlimit",
+      "issue": "M7-07",
+      "reason": "RLIMIT_NPROC is not enforced on fork(), so daemon() succeeds instead of failing"
+    },
+    "libc-test/regression/pthread_atfork-errno-clobber": {
+      "area": "rlimit",
+      "issue": "M7-07",
+      "reason": "RLIMIT_NPROC is not enforced on fork(), so the expected EAGAIN failure path is not triggered"
+    },
+    "libc-test/regression/pthread_cond_wait-cancel_ignored": {
+      "area": "threads",
+      "issue": "M5-03",
+      "reason": "pthread_cond_wait cancellation delivery not yet implemented"
+    },
+    "libc-test/regression/regex-backref-oob": {
+      "area": "musl",
+      "issue": "M0-17",
+      "reason": "musl 1.2.5 TRE regex multibyte backref regression (post-1.2.5 upstream test)"
+    },
+    "libc-test/regression/regexec-backref": {
+      "area": "musl",
+      "issue": "M0-17",
+      "reason": "musl 1.2.5 TRE regex backref submatch offset regression (post-1.2.5 upstream test)"
+    },
+    "libc-test/regression/rlimit-open-files": {
+      "area": "rlimit",
+      "issue": "M7-07",
+      "reason": "setrlimit(RLIMIT_NOFILE) is not yet persisted and enforced on open/dup"
+    },
+    "libc-test/regression/tls_get_new-dtv": {
+      "area": "dylink",
+      "issue": "M5-01",
+      "reason": "Dynamic TLS DTV growth after dlopen faults (SIGSEGV)"
+    },
+    "busybox-suite/cp": {
+      "area": "vfs",
+      "issue": "M6-04",
+      "reason": "Depends on touch creating nonexistent files (utimensat returns 0 instead of ENOENT) and hard links"
+    },
+    "busybox-suite/dd": {
+      "area": "vfs",
+      "issue": "M6-04",
+      "reason": "/dev/full device is not implemented (dd-reports-write-errors expects ENOSPC)"
+    },
+    "busybox-suite/du": {
+      "area": "vfs",
+      "issue": "M6-04",
+      "reason": "VFS st_blocks reporting and linkat hard links (ENOSYS)"
+    },
+    "busybox-suite/gzip": {
+      "area": "vfs",
+      "issue": "M6-04",
+      "reason": "Depends on touch creating nonexistent files (utimensat returns 0 instead of ENOENT)"
+    },
+    "busybox-suite/ln": {
+      "area": "vfs",
+      "issue": "M6-04",
+      "reason": "Hard links (linkat) return ENOSYS until M6-04 inodes in the VFS"
+    },
+    "busybox-suite/mv": {
+      "area": "vfs",
+      "issue": "M6-04",
+      "reason": "Depends on touch creating nonexistent files (utimensat returns 0 instead of ENOENT)"
+    },
+    "busybox-suite/rm": {
+      "area": "vfs",
+      "issue": "M6-04",
+      "reason": "rm-removes-file creates test file with touch, which fails because utimensat returns 0 on ENOENT"
+    },
+    "busybox-suite/tar": {
+      "area": "vfs",
+      "issue": "M6-04",
+      "reason": "Depends on touch creating files, utimensat mtime persistence, and hard links"
+    },
+    "busybox-suite/touch": {
+      "area": "vfs",
+      "issue": "M6-04",
+      "reason": "utimensat returns 0 on nonexistent paths instead of ENOENT, preventing touch from creating files"
+    }
+  }
 }

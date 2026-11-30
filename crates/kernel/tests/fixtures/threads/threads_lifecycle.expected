@@ -1,0 +1,4 @@
+join_workers: ok=1 once=1 main_tls=1 main_errno=1
+join_dtors: calls=6 sum=21
+detach: rc=0 sem_done=1
+status 0
