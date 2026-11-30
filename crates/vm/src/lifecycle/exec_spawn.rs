@@ -19,7 +19,7 @@ use crate::fault::VmError;
 use crate::loader::spawn_image_into_new_store;
 use crate::memory::with_os_kernel_and_mem;
 use crate::os::Os;
-use crate::process_vm::{PostStep, ProcessVm, VmState};
+use crate::process_vm::{PostStep, ProcessVm};
 
 fn finish_exec_error(
     os: &Os,
@@ -167,10 +167,10 @@ fn finish_spawn_caller(k: &mut KernelState, parent_tid: i32, ret: i64) {
 }
 
 /// Finishes a `SYS_spawn` (`docs/abi.md` §9): builds a fresh [`ProcessVm`] with its own
-/// `wasmtime::Store` and resumes `parent_tid` with the child's PID or a negative errno.
+/// `wasmtime::Store`, registers it in [`crate::run_queue::OsRunQueue`] before queueing it under
+/// the kernel lock, and resumes `parent_tid` with the child's PID or a negative errno.
 pub(crate) async fn spawn_new_process(
     os: &Arc<Os>,
-    vm: &mut VmState,
     parent_pid: i32,
     parent_tid: i32,
     req: SpawnRequest,
@@ -230,10 +230,15 @@ pub(crate) async fn spawn_new_process(
 
     let is_dynamic = prepared.spawned.dyn_state.is_some();
     let (kb_addr, brk_start) = (prepared.spawned.kb_addr, prepared.spawned.brk_start);
-    let child = {
+    let (child, mem_id) = {
         let mut k = os.lock_kernel()?;
-        let child = k.alloc_task_id();
-        let mem_id = k.alloc_mem_id();
+        (k.alloc_task_id(), k.alloc_mem_id())
+    };
+    let child_vm = prepared.into_process_vm(os, child, module);
+
+    let displaced = {
+        let mut k = os.lock_kernel()?;
+        let displaced = os.sched.insert_parked(child_vm);
         k.threads.insert(
             child,
             build_thread_entry(child, child, kb_addr, None, None, sig_blocked, 0),
@@ -279,10 +284,8 @@ pub(crate) async fn spawn_new_process(
         );
         finish_spawn_caller(&mut k, parent_tid, i64::from(child));
         k.enqueue_runnable(child);
-        child
+        displaced
     };
-
-    let child_vm = prepared.into_process_vm(os, child, module);
-    vm.insert_process(child_vm);
+    drop(displaced);
     Ok(())
 }

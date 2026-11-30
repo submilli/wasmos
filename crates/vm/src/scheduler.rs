@@ -1,5 +1,6 @@
-//! 1-vCPU cooperative & 2ms-epoch-preemptive scheduler iterating over per-process [`ProcessVm`]s
-//! (`docs/arch.md` §3.3, §3.5, §4.2, §4.3, §4.4, §4.7; `docs/arch-plan.md` M1-08, M2-01).
+//! vCPU loop iterating over [`Os`]'s [`crate::run_queue::OsRunQueue`] of per-process
+//! [`ProcessVm`]s (`docs/arch.md` §3.3, §3.5, §4.2, §4.3, §4.4, §4.7; `docs/arch-plan.md`
+//! M1-08, M2-01, M2-02).
 //!
 //! Upholds `docs/arch.md` §3.5, §4.3 & §4.4:
 //! - Every scheduler and lifecycle function inside the run loop returns
@@ -35,11 +36,9 @@ use crate::lifecycle::{
 use crate::linker::prepare_step;
 use crate::loader::spawn_image_into_new_store;
 use crate::os::{Os, WasmOs};
-use crate::process_vm::{PostStep, ProcessVm, VmState};
-use crate::session::{
-    SessionBootstrap, SessionInit, build_os, collect_run_output, drain_nonblocking_events,
-    register_pid1, wait_for_wakeup,
-};
+use crate::process_vm::{PostStep, ProcessVm};
+use crate::run_queue::OsShutdownGuard;
+use crate::session::{SessionBootstrap, SessionInit, build_os, collect_run_output, register_pid1};
 use crate::state::EpochRunGuard;
 
 fn check_preemptive_signal(
@@ -95,46 +94,29 @@ fn check_preemptive_signal(
     chosen
 }
 
-/// Selects the next queued [`ProcessVm`] and its next runnable `tid` in round-robin order
-/// (`docs/arch.md` §4.2, §4.3, §4.7; `docs/arch-plan.md` M1-08, M2-01).
-fn next_runnable_process_vm(
-    os: &Os,
-    vm: &mut VmState,
-) -> Result<Option<(Box<ProcessVm>, i32)>, KernelBug> {
-    let mut k = os.lock_kernel()?;
-    while let Some((pid, tid)) = k.pop_next_runnable_step() {
-        if let Some(proc_vm) = vm.checkout_process(pid) {
-            return Ok(Some((proc_vm, tid)));
-        }
-        k.finish_process_step(pid, tid);
-    }
-    Ok(None)
-}
-
 async fn step_process_vm(
     os: &Arc<Os>,
-    vm: &mut VmState,
     proc_vm: Box<ProcessVm>,
     tid: i32,
 ) -> Result<StepControl, KernelBug> {
-    match run_process_vm_step(os, vm, proc_vm, tid).await? {
+    match run_process_vm_step(os, proc_vm, tid).await? {
         PostStep::Keep(proc_vm) => {
-            let pid = proc_vm.pid;
-            vm.checkin_process(proc_vm);
-            os.lock_kernel()?.finish_process_step(pid, tid);
+            os.after_step(proc_vm, tid)?;
             Ok(StepControl::Continue)
         }
-        PostStep::ProcessExited { pid1_exited } => Ok(if pid1_exited {
-            StepControl::ExitPid1
-        } else {
-            StepControl::Continue
-        }),
+        PostStep::ProcessExited { pid1_exited } => {
+            if pid1_exited {
+                os.sched.shutdown();
+                Ok(StepControl::ExitPid1)
+            } else {
+                Ok(StepControl::Continue)
+            }
+        }
     }
 }
 
 async fn run_process_vm_step(
     os: &Arc<Os>,
-    vm: &mut VmState,
     mut proc_vm: Box<ProcessVm>,
     tid: i32,
 ) -> Result<PostStep, KernelBug> {
@@ -177,12 +159,11 @@ async fn run_process_vm_step(
     proc_vm.store.clear_signal_poll();
     proc_vm.store.set_epoch_deadline(1_000_000);
     save_thread_after_step(&mut proc_vm, tid);
-    handle_post_step(os, vm, proc_vm, tid, step_res).await
+    handle_post_step(os, proc_vm, tid, step_res).await
 }
 
 async fn handle_post_step(
     os: &Arc<Os>,
-    vm: &mut VmState,
     mut proc_vm: Box<ProcessVm>,
     tid: i32,
     step_res: wasmtime::Result<FiberStep>,
@@ -231,7 +212,7 @@ async fn handle_post_step(
 
     if let Some(req) = spawn_req {
         if step_res.is_ok() && group_exit.is_none() && thread_exit.is_none() && exec_req.is_none() {
-            spawn_new_process(os, vm, pid, tid, req).await?;
+            spawn_new_process(os, pid, tid, req).await?;
             return Ok(PostStep::Keep(proc_vm));
         }
         os.lock_kernel()?.release_fd_table(req.fds);
@@ -264,7 +245,7 @@ async fn handle_post_step(
         }
     }
     if let Some(f_req) = fork_req {
-        return clone_forked_process(os, vm, proc_vm, tid, f_req).await;
+        return clone_forked_process(os, proc_vm, tid, f_req).await;
     }
 
     match step_res {
@@ -277,6 +258,22 @@ async fn handle_post_step(
     }
 }
 
+/// Single vCPU scheduling loop over [`Os`]'s [`crate::run_queue::OsRunQueue`]
+/// (`docs/arch.md` §4.2; `docs/arch-plan.md` M2-02).
+pub(crate) async fn vcpu_loop(os: Arc<Os>) -> Result<(), KernelBug> {
+    loop {
+        let Some((proc_vm, tid)) = os.sched.next(&os).await? else {
+            return Ok(());
+        };
+        if matches!(
+            step_process_vm(&os, proc_vm, tid).await?,
+            StepControl::ExitPid1
+        ) {
+            return Ok(());
+        }
+    }
+}
+
 impl WasmOs {
     pub(crate) async fn run_module_with_vfs(
         &self,
@@ -284,13 +281,8 @@ impl WasmOs {
     ) -> Result<RunOutput, KernelError> {
         let _epoch_guard = EpochRunGuard::enter(Arc::clone(self.host.ticker()));
 
-        let mut input_rx = init.input_rx.take();
-        let SessionBootstrap {
-            os,
-            mut vm,
-            net_wakes,
-            root_fds,
-        } = build_os(self, &mut init, input_rx.is_some());
+        let SessionBootstrap { os, root_fds } = build_os(self, &mut init);
+        let _shutdown_guard = OsShutdownGuard::new(&os);
         let (norm_exe, norm_cwd) = (
             normalize_lexical(init.exe_path),
             normalize_lexical(init.workdir),
@@ -306,26 +298,10 @@ impl WasmOs {
             init.env,
         )
         .await?;
-        register_pid1(&os, &mut vm, &init, root_fds, prepared_pid1)?;
+        register_pid1(&os, &init, root_fds, prepared_pid1)?;
 
-        loop {
-            drain_nonblocking_events(&os, &mut input_rx)?;
-            if let Some((proc_vm, tid)) = next_runnable_process_vm(&os, &mut vm)? {
-                if matches!(
-                    step_process_vm(&os, &mut vm, proc_vm, tid).await?,
-                    StepControl::ExitPid1
-                ) {
-                    break;
-                }
-                continue;
-            }
-            if os.lock_kernel()?.processes.is_empty() {
-                break;
-            }
-            if !wait_for_wakeup(&os, &mut input_rx, &net_wakes).await? {
-                break;
-            }
-        }
-        Ok(collect_run_output(&os, &mut vm)?)
+        vcpu_loop(Arc::clone(&os)).await?;
+
+        Ok(collect_run_output(&os)?)
     }
 }

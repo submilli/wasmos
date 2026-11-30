@@ -108,8 +108,8 @@ Last updated: 2026-11-30. This is the only place status is recorded.
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
 | M2-01 | Thread states and wait queues | L | Fable 5.2 | M1-06 | `done` |
-| M2-02 | Run queue and VM hand-off | M | Fable 5.2 | M1-08, M2-01 | `ready` |
-| M2-03 | N vCPU loops | M | Fable 5.2 | M2-02 | `waiting` |
+| M2-02 | Run queue and VM hand-off | M | Fable 5.2 | M1-08, M2-01 | `done` |
+| M2-03 | N vCPU loops | M | Fable 5.2 | M2-02 | `ready` |
 | M2-04 | Timers and host events | M | Opus 5.5 | M2-01 | `ready` |
 | M2-05 | Per-socket wakeups | M | Opus 5.5 | M2-01 | `ready` |
 | M2-06 | Host epoch ticker and slices | S | Opus 5.5 | M2-03 | `waiting` |
@@ -684,6 +684,10 @@ Repo: K · Depends: M1-06 · Model: Fable 5.2
 Repo: K · Depends: M1-08, M2-01 · Model: Fable 5.2
 - **Do:** Implement the three VM states (parked, queued, running) and the OS run queue.
 - **Done when:** the single scheduler loop is expressed as one vCPU loop over the run queue.
+- **Outcome:** done on 2026-11-30.
+  - **Explicit `VmRunState` and OS-owned `OsRunQueue` (`crates/vm/src/run_queue.rs`, `os_instance.rs`, `process_vm.rs`, `crates/kernel/src/sched/mod.rs`):** removed the stack-local `VmState` table and moved `ProcessVm` ownership into `Os::sched` (`Arc<OsRunQueue>`), partitioning live `ProcessVm`s into disjoint `VmRunState::Parked`, FIFO `VmRunState::Queued`, and `VmRunState::Running` (checked out by value to at most one vCPU) states kept in lockstep with `KernelState` via engine-free `VmSchedHook` (`on_queued` / `on_unqueued_to_parked`) and `tokio::sync::Notify`, plus cancellation-safe `OsShutdownGuard` teardown.
+  - **Race-free VM publication & `vcpu_loop` (`crates/vm/src/scheduler.rs`, `session.rs`, `lifecycle/`):** updated PID 1 boot, `SYS_spawn`, and `fork` to construct and initialize each child `ProcessVm` completely before registering it as `Parked` and calling `enqueue_runnable` inside one atomic `Os::lock_kernel` critical section, consolidated `finish_kernel_process` under a single lock acquisition, and expressed `run_module_with_vfs` as a single `vcpu_loop(Arc::clone(&os))` over `os.sched.next(&os)` and `os.after_step(proc_vm, tid)` (arch §4.2).
+  - **Verification (`crates/kernel/src/sched/hook_tests.rs`, `crates/vm/tests/run_queue_handoff.rs`, `architecture_guards_vm.rs`):** verified `VmSchedHook` transitions across wait/wake/stop/continue/dead-thread cases, live `Parked`/`Queued`/`Running` FIFO snapshots and `SIGSTOP`/`SIGCONT` unqueue/requeue on `Os`, external thread wakeups resuming an idle `vcpu_loop` purely through `OsRunQueue`'s `Notify`, `Store`/`Os` reclamation on mid-flight task abort, and CI guards forbidding `VmState` and inline loops in `run_module_with_vfs`. `M2-03` is now `ready`.
 
 ### M2-03 · N vCPU loops `M`
 Repo: K · Depends: M2-02 · Model: Fable 5.2

@@ -86,6 +86,7 @@ impl SyscallHarness {
             zombies: BTreeMap::new(),
             pipes: BTreeMap::new(),
             proc_run_queue: VecDeque::new(),
+            sched_hook: None,
             stdin_data: Vec::new(),
             stdin_pos: 0,
             stdout_buf: BudgetedVec::new(Arc::clone(&budget)),

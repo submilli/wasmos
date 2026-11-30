@@ -345,3 +345,67 @@ fn no_wake_path_iterates_over_all_threads_and_wait_reason_is_gone() {
         }
     }
 }
+
+#[test]
+fn os_owns_run_queue_vm_state_is_removed_and_scheduler_is_vcpu_loop() {
+    let root = workspace_root();
+
+    // 1. Legacy stack-local `VmState` must not exist anywhere under `crates/`.
+    let mut all_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut all_files);
+    all_files.sort();
+    for file in &all_files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "crates/vm/tests/architecture_guards_vm.rs" {
+            continue;
+        }
+        let raw = fs::read_to_string(file).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        for (idx, line) in raw.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            assert!(
+                !contains_ident(code, "VmState"),
+                "{rel}:{} still references stack-local `VmState` instead of `OsRunQueue` (M2-02)",
+                idx.saturating_add(1)
+            );
+        }
+    }
+
+    // 2. `Os` owns `sched: Arc<OsRunQueue>`, and `run_queue.rs` defines the three `VmRunState`
+    //    variants (`Parked`, `Queued`, `Running`).
+    let os_inst = fs::read_to_string(root.join("crates/vm/src/os_instance.rs"))
+        .unwrap_or_else(|e| panic!("read os_instance.rs: {e}"));
+    assert!(
+        os_inst.contains("pub(crate) sched: Arc<OsRunQueue>,")
+            && os_inst.contains("pub fn vm_run_state(&self, pid: i32) -> Option<VmRunState>"),
+        "Os must own `sched: Arc<OsRunQueue>` and expose `VmRunState` inspection (M2-02)"
+    );
+    let rq_rs = fs::read_to_string(root.join("crates/vm/src/run_queue.rs"))
+        .unwrap_or_else(|e| panic!("read run_queue.rs: {e}"));
+    for required in ["pub enum VmRunState {", "Parked,", "Queued,", "Running,", "struct OsRunQueue {"] {
+        assert!(
+            rq_rs.contains(required),
+            "crates/vm/src/run_queue.rs must define `{required}` (M2-02)"
+        );
+    }
+
+    // 3. `scheduler.rs` expresses execution as `vcpu_loop(os: Arc<Os>)` over `os.sched.next`,
+    //    and `run_module_with_vfs` delegates directly to `vcpu_loop` without an inline loop.
+    let sched_rs = fs::read_to_string(root.join("crates/vm/src/scheduler.rs"))
+        .unwrap_or_else(|e| panic!("read scheduler.rs: {e}"));
+    assert!(
+        sched_rs.contains("pub(crate) async fn vcpu_loop(os: Arc<Os>) -> Result<(), KernelBug>")
+            && sched_rs.contains("os.sched.next(&os).await?"),
+        "scheduler.rs must define `vcpu_loop(os: Arc<Os>)` over `os.sched.next(&os)` (M2-02)"
+    );
+    let (_, run_body) = sched_rs
+        .split_once("pub(crate) async fn run_module_with_vfs(")
+        .unwrap_or_else(|| panic!("missing run_module_with_vfs in scheduler.rs"));
+    assert!(
+        run_body.contains("vcpu_loop(Arc::clone(&os)).await?;") && !run_body.contains("loop {"),
+        "run_module_with_vfs must delegate scheduling to `vcpu_loop` with no inline loop (M2-02)"
+    );
+}

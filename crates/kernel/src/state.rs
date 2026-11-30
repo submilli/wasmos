@@ -28,7 +28,7 @@ pub use crate::fd::{
 };
 #[allow(unused_imports)]
 pub use crate::mm::{SharedMmap, insert_free_vma, remove_free_vma_range, take_free_vma};
-pub use crate::sched::{ProcRunState, ThreadState};
+pub use crate::sched::{ProcRunState, ThreadState, VmSchedHook};
 #[allow(unused_imports)]
 pub use crate::sync::{FutexKey, FutexTable, FutexWaiter};
 
@@ -237,6 +237,7 @@ pub struct KernelState {
     pub zombies: BTreeMap<i32, ZombieChild>,
     pub pipes: BTreeMap<u32, PipeChannel>,
     pub proc_run_queue: VecDeque<i32>,
+    pub sched_hook: Option<Arc<dyn VmSchedHook>>,
     pub stdin_data: Vec<u8>,
     pub stdin_pos: usize,
     pub stdout_buf: BudgetedVec,
@@ -328,6 +329,7 @@ pub(crate) mod tests {
             zombies: BTreeMap::new(),
             pipes: BTreeMap::new(),
             proc_run_queue: VecDeque::new(),
+            sched_hook: None,
             stdin_data: Vec::new(),
             stdin_pos: 0,
             stdout_buf: BudgetedVec::new(Arc::clone(&budget)),

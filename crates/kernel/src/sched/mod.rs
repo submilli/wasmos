@@ -14,6 +14,9 @@
 mod signal;
 #[cfg(test)]
 #[allow(clippy::panic)]
+mod hook_tests;
+#[cfg(test)]
+#[allow(clippy::panic)]
 mod tests;
 
 use std::time::Instant;
@@ -47,6 +50,17 @@ pub enum ProcRunState {
     /// Checked out and executing on a vCPU; `woken_while_running` records wakeups arriving
     /// before the vCPU finishes its step (`docs/arch.md` §4.3 step 3).
     Running { woken_while_running: bool },
+}
+
+/// Engine-free observer notified under the per-OS kernel lock whenever a process transitions
+/// between [`ProcRunState::Parked`] and [`ProcRunState::Queued`] (`docs/arch.md` §4.2, §4.3;
+/// `docs/arch-plan.md` M2-02).
+pub trait VmSchedHook: Send + Sync {
+    /// Invoked under the kernel lock when `pid` transitions `Parked -> Queued`.
+    fn on_queued(&self, pid: i32);
+
+    /// Invoked under the kernel lock when `pid` transitions `Queued -> Parked` without running.
+    fn on_unqueued_to_parked(&self, pid: i32);
 }
 
 impl KernelState {
@@ -160,24 +174,33 @@ impl KernelState {
     }
 
     pub(super) fn enqueue_proc_thread(&mut self, pid: i32, tid: i32) {
-        let Some(p) = self.processes.get_mut(&pid) else {
-            return;
-        };
-        if !p.runnable_threads.contains(&tid) {
-            p.runnable_threads.push_back(tid);
-        }
-        match p.run_state {
-            ProcRunState::Parked => {
-                p.run_state = ProcRunState::Queued;
-                if !self.proc_run_queue.contains(&pid) {
-                    self.proc_run_queue.push_back(pid);
+        let mut became_queued = false;
+        {
+            let Some(p) = self.processes.get_mut(&pid) else {
+                return;
+            };
+            if !p.runnable_threads.contains(&tid) {
+                p.runnable_threads.push_back(tid);
+            }
+            match p.run_state {
+                ProcRunState::Parked => {
+                    p.run_state = ProcRunState::Queued;
+                    if !self.proc_run_queue.contains(&pid) {
+                        self.proc_run_queue.push_back(pid);
+                    }
+                    became_queued = true;
+                }
+                ProcRunState::Queued => {}
+                ProcRunState::Running { .. } => {
+                    p.run_state = ProcRunState::Running {
+                        woken_while_running: true,
+                    };
                 }
             }
-            ProcRunState::Queued => {}
-            ProcRunState::Running { .. } => {
-                p.run_state = ProcRunState::Running {
-                    woken_while_running: true,
-                };
+        }
+        if became_queued {
+            if let Some(hook) = &self.sched_hook {
+                hook.on_queued(pid);
             }
         }
     }
@@ -270,6 +293,7 @@ impl KernelState {
                 continue;
             }
             let mut picked = None;
+            let mut unqueued_to_parked = false;
             if let Some(p) = self.processes.get_mut(&pid) {
                 while let Some(cand_tid) = p.runnable_threads.pop_front() {
                     if self
@@ -283,6 +307,12 @@ impl KernelState {
                 }
                 if picked.is_none() {
                     p.run_state = ProcRunState::Parked;
+                    unqueued_to_parked = true;
+                }
+            }
+            if unqueued_to_parked {
+                if let Some(hook) = &self.sched_hook {
+                    hook.on_unqueued_to_parked(pid);
                 }
             }
             if let Some(tid) = picked {
@@ -352,11 +382,13 @@ impl KernelState {
     }
 
     pub(super) fn park_stopped_process(&mut self, pid: i32) {
+        let mut unqueued_to_parked = false;
         let tids = match self.processes.get_mut(&pid) {
             Some(p) => {
                 p.runnable_threads.clear();
                 if p.run_state == ProcRunState::Queued {
                     self.proc_run_queue.retain(|&q| q != pid);
+                    unqueued_to_parked = true;
                 }
                 if !matches!(p.run_state, ProcRunState::Running { .. }) {
                     p.run_state = ProcRunState::Parked;
@@ -365,6 +397,11 @@ impl KernelState {
             }
             None => return,
         };
+        if unqueued_to_parked {
+            if let Some(hook) = &self.sched_hook {
+                hook.on_unqueued_to_parked(pid);
+            }
+        }
         for tid in tids {
             if let Some(t) = self.threads.get_mut(&tid) {
                 if matches!(t.state, ThreadState::Running | ThreadState::Runnable) {

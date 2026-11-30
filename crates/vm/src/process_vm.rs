@@ -1,5 +1,5 @@
-//! Per-process VM (`ProcessVm`), thread fiber handles (`ThreadVm`), and `ProcessVm` checkout
-//! table (`VmState`) (`docs/arch.md` §3.1–§3.3, §4.2, §4.7; `docs/arch-plan.md` M1-08, M2-01).
+//! Per-process VM (`ProcessVm`) and thread fiber handles (`ThreadVm`)
+//! (`docs/arch.md` §3.1–§3.3, §4.2, §4.7; `docs/arch-plan.md` M1-08, M2-01, M2-02).
 //!
 //! Every live guest process owns exactly one `wasmtime::Store<StoreData>` inside its [`ProcessVm`].
 //! Exiting a process or replacing its image via `execve` drops its [`ProcessVm`] and `Store`,
@@ -86,7 +86,7 @@ pub(crate) struct ProcessVmParts {
 
 /// Outcome of stepping a checked-out [`ProcessVm`] on a vCPU (`docs/arch.md` §4.2).
 pub(crate) enum PostStep {
-    /// The process remains alive; return its [`ProcessVm`] to [`VmState`].
+    /// The process remains alive; return its [`ProcessVm`] to [`crate::run_queue::OsRunQueue`].
     Keep(Box<ProcessVm>),
     /// The process terminated and its [`ProcessVm`] (and `Store`) has been dropped.
     ProcessExited { pid1_exited: bool },
@@ -185,39 +185,5 @@ impl Drop for ProcessVm {
             }
         }
         self.os.remove_process_vm(self.pid, self.store_id);
-    }
-}
-
-/// Per-OS checkout table of live [`ProcessVm`]s (`M1-08`, `M2-01`).
-///
-/// Round-robin process and thread scheduling state (`ProcRunState`, `proc_run_queue`, and
-/// `runnable_threads`) lives inside `KernelState` under the kernel lock (`docs/arch.md` §4.2, §4.3).
-#[derive(Default)]
-pub(crate) struct VmState {
-    processes: BTreeMap<i32, Box<ProcessVm>>,
-}
-
-impl VmState {
-    #[must_use]
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn insert_process(&mut self, proc_vm: Box<ProcessVm>) {
-        let pid = proc_vm.pid;
-        self.processes.insert(pid, proc_vm);
-    }
-
-    pub(crate) fn checkin_process(&mut self, proc_vm: Box<ProcessVm>) {
-        self.insert_process(proc_vm);
-    }
-
-    pub(crate) fn checkout_process(&mut self, pid: i32) -> Option<Box<ProcessVm>> {
-        self.processes.remove(&pid)
-    }
-
-    /// Drops every remaining [`ProcessVm`] and its `Store` on OS shutdown.
-    pub(crate) fn shutdown_all(&mut self) {
-        self.processes.clear();
     }
 }

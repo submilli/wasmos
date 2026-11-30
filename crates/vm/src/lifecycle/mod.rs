@@ -110,63 +110,64 @@ pub(super) fn build_thread_entry(
     entry
 }
 
-pub(super) fn remove_kernel_threads(os: &Os, pid: i32, tids: &[i32]) -> Result<(), KernelBug> {
-    let mut k = os.lock_kernel()?;
-    k.proc_run_queue.retain(|&p| p != pid);
-    for &tid in tids {
-        let _ = k.mark_thread_dead(tid);
-        k.sig2.forget_thread(tid);
-    }
-    k.sig2.forget_process(pid);
-    Ok(())
-}
-
-/// Removes `pid` from [`wasmos_kernel::state::KernelState`], closes descriptors, reparents
-/// children to PID 1, records [`ZombieChild`], and wakes `wait4` after its [`ProcessVm`] has
-/// already been dropped.
+/// Removes `pid` from [`wasmos_kernel::state::KernelState`] and [`crate::run_queue::OsRunQueue`],
+/// closes descriptors, reparents children to PID 1, records [`ZombieChild`], and wakes `wait4`
+/// after its [`ProcessVm`] has already been dropped.
 pub(super) fn finish_kernel_process(
     os: &Os,
     pid: i32,
     wait_status: i32,
 ) -> Result<PostStep, KernelBug> {
-    let removed_proc = os.lock_kernel()?.processes.remove(&pid);
-    let Some(proc_entry) = removed_proc else {
-        return Ok(PostStep::ProcessExited {
-            pid1_exited: pid == 1,
-        });
-    };
-    remove_kernel_threads(os, pid, &proc_entry.threads)?;
+    let is_pid1 = pid == 1;
+    let stray_vm = {
+        let mut k = os.lock_kernel()?;
+        let Some(proc_entry) = k.processes.remove(&pid) else {
+            let stray = os.sched.finish_exited_process(pid, is_pid1);
+            drop(k);
+            drop(stray);
+            return Ok(PostStep::ProcessExited {
+                pid1_exited: is_pid1,
+            });
+        };
+        k.proc_run_queue.retain(|&p| p != pid);
+        for &tid in &proc_entry.threads {
+            let _ = k.mark_thread_dead(tid);
+            k.sig2.forget_thread(tid);
+        }
+        k.sig2.forget_process(pid);
+        k.release_all_locks_for_pid(pid);
+        k.release_fd_table(proc_entry.fds);
 
-    let mut k = os.lock_kernel()?;
-    k.release_all_locks_for_pid(pid);
-    k.release_fd_table(proc_entry.fds);
-    let mut reparented_to_init = false;
-    for child in k.processes.values_mut() {
-        if child.ppid == pid {
-            child.ppid = 1;
-            reparented_to_init = true;
+        let mut reparented_to_init = false;
+        for child in k.processes.values_mut() {
+            if child.ppid == pid {
+                child.ppid = 1;
+                reparented_to_init = true;
+            }
         }
-    }
-    for z in k.zombies.values_mut() {
-        if z.ppid == pid {
-            z.ppid = 1;
-            reparented_to_init = true;
+        for z in k.zombies.values_mut() {
+            if z.ppid == pid {
+                z.ppid = 1;
+                reparented_to_init = true;
+            }
         }
-    }
-    k.zombies.insert(
-        pid,
-        ZombieChild {
-            ppid: proc_entry.ppid,
-            pgid: proc_entry.pgid,
-            wait_status,
-        },
-    );
-    k.wake_wait4_parent(proc_entry.ppid);
-    if reparented_to_init && proc_entry.ppid != 1 {
-        k.wake_wait4_parent(1);
-    }
+        k.zombies.insert(
+            pid,
+            ZombieChild {
+                ppid: proc_entry.ppid,
+                pgid: proc_entry.pgid,
+                wait_status,
+            },
+        );
+        k.wake_wait4_parent(proc_entry.ppid);
+        if reparented_to_init && proc_entry.ppid != 1 {
+            k.wake_wait4_parent(1);
+        }
+        os.sched.finish_exited_process(pid, is_pid1)
+    };
+    drop(stray_vm);
     Ok(PostStep::ProcessExited {
-        pid1_exited: pid == 1,
+        pid1_exited: is_pid1,
     })
 }
 

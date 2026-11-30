@@ -21,7 +21,7 @@ use wasmos_kernel::fd::FdEntry;
 use wasmos_kernel::mem::{GuestMemory, SliceGuestMem};
 use wasmos_kernel::mm::{SharedMmap, insert_free_vma};
 use wasmos_kernel::signal::{SIGSEGV, SignalActions};
-use wasmos_kernel::state::{ForkRequest, ProcRunState, ProcessEntry};
+use wasmos_kernel::state::{ForkRequest, ProcRunState, ProcessEntry, ZombieChild};
 use wasmtime::{Global, Instance, Memory, Module, Store, Val};
 
 use super::{
@@ -41,9 +41,7 @@ use crate::memory::{
     set_rewind_result,
 };
 use crate::os::Os;
-use crate::process_vm::{
-    PostStep, ProcessVm, ProcessVmParts, ThreadVm, VmState, new_process_store,
-};
+use crate::process_vm::{PostStep, ProcessVm, ProcessVmParts, ThreadVm, new_process_store};
 use crate::state::{DynamicProcessVm, StoreData};
 
 static ZERO_PAGE: [u8; 65_536] = [0_u8; 65_536];
@@ -341,11 +339,11 @@ async fn build_fork_child(
 }
 
 /// Clones `parent_vm`'s memory, descriptors, and calling thread into a brand-new child
-/// [`ProcessVm`] owning its own `wasmtime::Store`, while the parent re-enters its existing
-/// `Instance` with zero instantiations in `parent_vm.store`.
+/// [`ProcessVm`] owning its own `wasmtime::Store`, registering the initialized child in
+/// [`crate::run_queue::OsRunQueue`] before queueing it under the kernel lock, while the parent
+/// re-enters its existing `Instance` with zero instantiations in `parent_vm.store`.
 pub(crate) async fn clone_forked_process(
     os: &Arc<Os>,
-    vm: &mut VmState,
     mut parent_vm: Box<ProcessVm>,
     parent_tid: i32,
     req: ForkRequest,
@@ -386,62 +384,11 @@ pub(crate) async fn clone_forked_process(
     };
 
     parent_vm.update_thread_rewind(parent_tid, parent_fiber_id, snap.sp_i64);
-    let kb_addr = snap.kb_addr;
-    let sp_i64 = snap.sp_i64;
-    let entry_boot_ptr = snap.entry_boot_ptr;
+    let (kb_addr, sp_i64, entry_boot_ptr) = (snap.kb_addr, snap.sp_i64, snap.entry_boot_ptr);
     let child_module = snap.module.clone();
-
-    let child_pid = {
+    let (child_pid, child_mem_id) = {
         let mut k = os.lock_kernel()?;
-        let id = k.alloc_task_id();
-        let child_mem_id = k.alloc_mem_id();
-        for entry in snap.fds.values() {
-            k.retain_ofd(entry.ofd_id);
-        }
-        if let Some(alt_stack) = snap.alt_stack {
-            k.sig2.alt_stacks.insert(id, alt_stack);
-        }
-        let c_entry = build_thread_entry(
-            id, id, kb_addr, snap.frame_buf_addr, child.child_extra_tls_vma,
-            snap.sig_blocked, req.clear_child_tid,
-        );
-        k.threads.insert(id, c_entry);
-        k.processes.insert(
-            id,
-            ProcessEntry {
-                pid: id,
-                ppid: parent_pid,
-                pgid: snap.pgid,
-                sid: snap.sid,
-                exe_path: snap.exe_path,
-                argv: snap.argv,
-                env: snap.env,
-                wasm_bytes: snap.wasm_bytes,
-                is_dynamic: snap.is_dynamic,
-                mem_id: child_mem_id,
-                brk_pos: snap.brk_pos,
-                free_vmas: snap.free_vmas,
-                mmap_tails: snap.mmap_tails,
-                shared_mmaps: snap.shared_mmaps,
-                fds: snap.fds,
-                rlim_nofile: snap.rlim_nofile,
-                cwd: snap.cwd,
-                umask: snap.umask,
-                sig_actions: snap.sig_actions,
-                sig_pending: 0,
-                stopped: false,
-                stop_report: None,
-                continue_report: false,
-                threads: vec![id],
-                run_state: ProcRunState::Parked,
-                runnable_threads: VecDeque::new(),
-                child_wq: WaitQueue::new(),
-                group_exit_status: None,
-            },
-        );
-        k.enqueue_runnable(id);
-        k.enqueue_runnable(parent_tid);
-        id
+        (k.alloc_task_id(), k.alloc_mem_id())
     };
 
     let mut child_vm = Box::new(ProcessVm::new(
@@ -480,9 +427,66 @@ pub(crate) async fn clone_forked_process(
     }
 
     if set_rewind_result(&mut child_vm.store, child_mem, kb_addr, 0).is_err() {
-        let _ = finish_process(os, child_vm, i32::from(SIGSEGV))?;
+        drop(child_vm);
+        let mut k = os.lock_kernel()?;
+        let wait_status = i32::from(SIGSEGV);
+        let z = ZombieChild { ppid: parent_pid, pgid: snap.pgid, wait_status };
+        k.zombies.insert(child_pid, z);
+        k.wake_wait4_parent(parent_pid);
+        k.enqueue_runnable(parent_tid);
     } else {
-        vm.insert_process(child_vm);
+        let displaced = {
+            let mut k = os.lock_kernel()?;
+            let displaced = os.sched.insert_parked(child_vm);
+            for entry in snap.fds.values() {
+                k.retain_ofd(entry.ofd_id);
+            }
+            if let Some(alt_stack) = snap.alt_stack {
+                k.sig2.alt_stacks.insert(child_pid, alt_stack);
+            }
+            let c_entry = build_thread_entry(
+                child_pid, child_pid, kb_addr, snap.frame_buf_addr,
+                child.child_extra_tls_vma, snap.sig_blocked, req.clear_child_tid,
+            );
+            k.threads.insert(child_pid, c_entry);
+            k.processes.insert(
+                child_pid,
+                ProcessEntry {
+                    pid: child_pid,
+                    ppid: parent_pid,
+                    pgid: snap.pgid,
+                    sid: snap.sid,
+                    exe_path: snap.exe_path,
+                    argv: snap.argv,
+                    env: snap.env,
+                    wasm_bytes: snap.wasm_bytes,
+                    is_dynamic: snap.is_dynamic,
+                    mem_id: child_mem_id,
+                    brk_pos: snap.brk_pos,
+                    free_vmas: snap.free_vmas,
+                    mmap_tails: snap.mmap_tails,
+                    shared_mmaps: snap.shared_mmaps,
+                    fds: snap.fds,
+                    rlim_nofile: snap.rlim_nofile,
+                    cwd: snap.cwd,
+                    umask: snap.umask,
+                    sig_actions: snap.sig_actions,
+                    sig_pending: 0,
+                    stopped: false,
+                    stop_report: None,
+                    continue_report: false,
+                    threads: vec![child_pid],
+                    run_state: ProcRunState::Parked,
+                    runnable_threads: VecDeque::new(),
+                    child_wq: WaitQueue::new(),
+                    group_exit_status: None,
+                },
+            );
+            k.enqueue_runnable(child_pid);
+            k.enqueue_runnable(parent_tid);
+            displaced
+        };
+        drop(displaced);
     }
 
     if set_rewind_result(&mut parent_vm.store, parent_mem, kb_addr, i64::from(child_pid)).is_err()
