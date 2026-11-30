@@ -173,6 +173,36 @@ impl SignalsV2 {
             .retain(|(target, _), _| *target != SignalTarget::Thread(tid));
     }
 
+    /// Cleans up per-thread ABI v2 signal state across `execve` while preserving process-directed
+    /// signal origins and migrating any pending thread-directed origins from `caller_tid` to `pid`
+    /// (`docs/arch.md` §7.3).
+    pub fn prepare_exec(&mut self, pid: i32, old_tids: &[i32], caller_tid: i32) {
+        let mut migrated = Vec::new();
+        for &old_tid in old_tids {
+            self.alt_stacks.remove(&old_tid);
+            self.suspend_saved.remove(&old_tid);
+            self.restart.remove(&old_tid);
+        }
+        self.alt_stacks.remove(&pid);
+        self.suspend_saved.remove(&pid);
+        self.restart.remove(&pid);
+        self.origins.retain(|&(target, sig), origin| match target {
+            SignalTarget::Process(_) => true,
+            SignalTarget::Thread(t) if t == caller_tid => {
+                if caller_tid != pid {
+                    migrated.push((sig, *origin));
+                    false
+                } else {
+                    true
+                }
+            }
+            SignalTarget::Thread(t) => !old_tids.contains(&t),
+        });
+        for (sig, origin) in migrated {
+            self.origins.insert((SignalTarget::Thread(pid), sig), origin);
+        }
+    }
+
     /// Remember who sent a signal, for `siginfo_t`.
     pub fn note_sent(
         &mut self,

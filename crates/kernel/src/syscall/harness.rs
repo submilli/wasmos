@@ -120,6 +120,8 @@ impl SyscallHarness {
                 dlopen_result: None,
                 spawn_requested: None,
                 spawn_result: None,
+                exec_requested: None,
+                exec_result: None,
             },
         );
         kernel.processes.insert(
@@ -149,7 +151,6 @@ impl SyscallHarness {
                 continue_report: false,
                 threads: vec![1],
                 group_exit_status: None,
-                exec_requested: None,
             },
         );
 

@@ -8,8 +8,8 @@ use wasmos_abi::linux::{
     AT_EGID, AT_EUID, AT_GID, AT_HWCAP, AT_NULL, AT_PAGESZ, AT_RANDOM, AT_SECURE, AT_UID,
 };
 use wasmos_abi::{
-    AT_HWCAP_RV64GC, Errno, SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE,
-    kernel_block,
+    ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, AT_HWCAP_RV64GC, Errno, SUBMILLI_KERNEL_BLOCK_IMPORT,
+    SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE, kernel_block,
 };
 use wasmos_kernel::dylink::has_dylink_section;
 use wasmos_kernel::entropy::Entropy;
@@ -22,7 +22,7 @@ use wasmtime::{
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{HostTrap, VmResult, classify_resource_error};
 use crate::memory::{
-    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, allocate_process_memory, bytes_to_pages,
+    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, allocate_process_memory, bytes_to_pages,
     init_kernel_block_at,
 };
 use crate::os::Os;
@@ -33,7 +33,43 @@ use crate::state::{DynamicProcessVm, StoreData};
 pub use crate::validate::{extract_target_header, validate_v2_module};
 pub(crate) use crate::validate::is_dyncall_import;
 
-pub(crate) const INITIAL_STACK_RESERVE: u64 = 16_384;
+/// Validates `argv` and `env` against Linux's 128 KiB per-argument and 2 MiB combined `ARG_MAX`
+/// limits (`docs/abi.md` §4, `docs/arch.md` §7.3), returning the byte size needed in linear memory
+/// for the string table plus 16-byte-aligned `AT_RANDOM`.
+pub(crate) fn compute_arg_area_bytes(argv: &[&str], env: &[&str]) -> Result<u64, GuestFault> {
+    let mut str_bytes = 0_usize;
+    let mut total_budget = 0_usize;
+    for &s in argv.iter().chain(env.iter()) {
+        let cstr_len = s
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| GuestFault::invalid_binary(Errno::E2big, "argument length overflow"))?;
+        if cstr_len > ARG_SINGLE_MAX_BYTES {
+            return Err(GuestFault::invalid_binary(
+                Errno::E2big,
+                "single argument exceeds 128 KiB limit",
+            ));
+        }
+        let entry_bytes = cstr_len
+            .checked_add(8)
+            .ok_or_else(|| GuestFault::invalid_binary(Errno::E2big, "argument list overflow"))?;
+        total_budget = total_budget
+            .checked_add(entry_bytes)
+            .ok_or_else(|| GuestFault::invalid_binary(Errno::E2big, "argument list overflow"))?;
+        if total_budget > ARG_MAX_BYTES {
+            return Err(GuestFault::invalid_binary(
+                Errno::E2big,
+                "argv/env exceeds 2 MiB ARG_MAX limit",
+            ));
+        }
+        str_bytes = str_bytes
+            .checked_add(cstr_len)
+            .ok_or_else(|| GuestFault::invalid_binary(Errno::E2big, "argument list overflow"))?;
+    }
+    let str_u64 = u64::try_from(str_bytes)
+        .map_err(|_| GuestFault::invalid_binary(Errno::E2big, "argument list overflow"))?;
+    Ok(align_up_pow2(str_u64, 16).saturating_add(16))
+}
 
 pub(crate) struct SpawnedImage {
     pub(crate) memory: Memory,
@@ -138,16 +174,32 @@ pub(crate) fn write_initial_stack(
     argv: &[&str],
     env: &[&str],
     str_area_base: u64,
+    str_area_cap: u64,
 ) -> VmResult<u64> {
     let efault = || GuestFault::invalid_binary(Errno::Efault, "initial stack write out of bounds");
     let mut str_cursor = str_area_base;
+    let str_area_end = str_area_base.saturating_add(str_area_cap);
     let mut push_cstr = |s: &str, store: &mut Store<StoreData>| -> Result<u64, GuestFault> {
         let ptr = str_cursor;
-        let mut bytes = s.as_bytes().to_vec();
+        let len_u64 = u64::try_from(s.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| GuestFault::invalid_binary(Errno::E2big, "argument length overflow"))?;
+        let next = ptr.checked_add(len_u64).ok_or_else(|| {
+            GuestFault::invalid_binary(Errno::E2big, "argv/env strings exceed initial stack reserve")
+        })?;
+        if next > str_area_end {
+            return Err(GuestFault::invalid_binary(
+                Errno::E2big,
+                "argv/env strings exceed initial stack reserve",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(s.len().saturating_add(1));
+        bytes.extend_from_slice(s.as_bytes());
         bytes.push(0);
         let off = usize::try_from(ptr).map_err(|_| efault())?;
         mem.write(&mut *store, off, &bytes).map_err(|_| efault())?;
-        str_cursor = str_cursor.saturating_add(u64::try_from(bytes.len()).unwrap_or(0));
+        str_cursor = next;
         Ok(ptr)
     };
 
@@ -160,7 +212,14 @@ pub(crate) fn write_initial_stack(
         env_ptrs.push(push_cstr(var, store)?);
     }
 
-    let random_ptr = str_cursor.saturating_add(15) & !15_u64;
+    let random_ptr = align_up_pow2(str_cursor, 16);
+    if random_ptr.saturating_add(16) > str_area_end {
+        return Err(GuestFault::invalid_binary(
+            Errno::E2big,
+            "argv/env strings exceed initial stack reserve",
+        )
+        .into());
+    }
     let mut rand_seed = [0_u8; 16];
     entropy
         .fill_bytes(&mut rand_seed)
@@ -168,13 +227,6 @@ pub(crate) fn write_initial_stack(
     let rand_off = usize::try_from(random_ptr).map_err(|_| efault())?;
     mem.write(&mut *store, rand_off, &rand_seed)
         .map_err(|_| efault())?;
-    if str_cursor.saturating_sub(str_area_base) > INITIAL_STACK_RESERVE {
-        return Err(GuestFault::invalid_binary(
-            Errno::E2big,
-            "argv/env strings exceed initial stack reserve",
-        )
-        .into());
-    }
 
     let mut words: Vec<u64> = Vec::new();
     words.push(u64::try_from(argv_ptrs.len()).unwrap_or(0));
@@ -200,7 +252,19 @@ pub(crate) fn write_initial_stack(
     let sp_high =
         u64::from_ne_bytes(stack_pointer.get(&mut *store).i64().unwrap_or(0).to_ne_bytes());
     let vec_bytes_len = u64::try_from(words.len()).unwrap_or(0).saturating_mul(8);
-    let sp_aligned = sp_high.saturating_sub(vec_bytes_len) & !15_u64;
+    let sp_aligned = sp_high
+        .checked_sub(vec_bytes_len)
+        .map(|v| v & !15_u64)
+        .ok_or_else(|| {
+            GuestFault::invalid_binary(Errno::E2big, "argv/env pointer vector exceeds initial stack")
+        })?;
+    if sp_high >= WASM_PAGE_SIZE && sp_aligned < WASM_PAGE_SIZE {
+        return Err(GuestFault::invalid_binary(
+            Errno::E2big,
+            "argv/env pointer vector overflows initial stack",
+        )
+        .into());
+    }
 
     let mut raw_vec = Vec::with_capacity(words.len().saturating_mul(8));
     for w in words {
@@ -302,16 +366,20 @@ pub(crate) async fn spawn_image_into_new_store(
     argv: &[&str],
     env: &[&str],
 ) -> VmResult<PreparedProcessVm> {
+    let arg_area_bytes = compute_arg_area_bytes(argv, env)?;
+    let aux_pages = bytes_to_pages(arg_area_bytes).max(1);
     let (mut store, store_id) = new_process_store(os, 0, 0);
     let spawned = if has_dylink_section(&wasm_bytes) {
         crate::dylink::spawn_dynamic_image(
-            os, &mut store, lookup_pid, exe_path, cwd, wasm_bytes, module, argv, env,
+            os, &mut store, lookup_pid, exe_path, cwd, wasm_bytes, module, aux_pages, argv, env,
         )
         .await?
     } else {
         let min_pages = find_imported_memory_min(module)?;
         let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
-        let init_pages = min_pages.saturating_add(1_u64.saturating_add(fb_pages));
+        let init_pages = min_pages
+            .saturating_add(aux_pages)
+            .saturating_add(fb_pages);
         let mem = allocate_process_memory(&mut store, init_pages).await?;
         load_static_image(
             &*os.entropy,
@@ -320,6 +388,7 @@ pub(crate) async fn spawn_image_into_new_store(
             module,
             mem,
             min_pages,
+            aux_pages,
             init_pages,
             argv,
             env,
@@ -349,6 +418,7 @@ async fn load_static_image(
     module: &Module,
     mem: Memory,
     min_pages: u64,
+    aux_pages: u64,
     init_pages: u64,
     argv: &[&str],
     env: &[&str],
@@ -357,7 +427,8 @@ async fn load_static_image(
     let (tls_base, stack_pointer) = extract_process_globals(&mut *store, &instance)?;
 
     let aux_page_base = min_pages.saturating_mul(WASM_PAGE_SIZE);
-    let frame_buf_start = aux_page_base.saturating_add(WASM_PAGE_SIZE);
+    let aux_bytes = aux_pages.saturating_mul(WASM_PAGE_SIZE);
+    let frame_buf_start = aux_page_base.saturating_add(aux_bytes);
     let frame_buf_end = frame_buf_start.saturating_add(FORK_FRAME_BUF_BYTES);
     let brk_start = init_pages.saturating_mul(WASM_PAGE_SIZE);
 
@@ -369,6 +440,7 @@ async fn load_static_image(
         argv,
         env,
         aux_page_base,
+        aux_bytes,
     )?;
     let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
     stack_pointer

@@ -1,7 +1,8 @@
-//! Lifecycle, dynamic-linking, OOM, and kernel-bug fault boundary tests (`docs/arch.md` §3.5,
-//! `docs/arch-plan.md` M1-05):
-//! - Post-unwind `execve` failures (missing `_start`, missing `DT_NEEDED` `.so`, trapping
-//!   `__wasm_apply_data_relocs`) terminate only the child process without double-recycling memory.
+//! Lifecycle, dynamic-linking, OOM, and kernel-bug fault boundary tests (`docs/arch.md` §3.3,
+//! §3.5; `docs/arch-plan.md` M1-05, M1-10):
+//! - Failed `execve` (missing `_start`, missing `DT_NEEDED` `.so`, trapping
+//!   `__wasm_apply_data_relocs`) builds before destroying, returns `-ENOEXEC` to the caller, and
+//!   never kills the caller or crashes the OS.
 //! - `fork` under a tight OS memory budget rewinds the parent with `-ENOMEM` and keeps running.
 //! - Dynamic `GOT.func` unresolved calls, mistyped cross-DSO calls, and unbounded `GOT.func`
 //!   host-reentry recursion terminate the faulting process with `SIGSEGV`.
@@ -13,7 +14,7 @@ mod wasm_builders;
 
 use std::sync::Arc;
 
-use wasmos_abi::signal::{SIGILL, SIGSEGV};
+use wasmos_abi::signal::SIGSEGV;
 use wasmos_abi::{Errno, TargetHeader, kernel_block};
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::net::NetworkConfig;
@@ -133,8 +134,8 @@ fn encode_minimal_dylink(
 }
 
 #[test]
-fn bad_execve_and_dylink_runtime_faults_terminate_child_without_crashing_os() {
-    // 1. Valid v2 static binary missing `_start` -> post-unwind `execve` kills child with `SIGSEGV`.
+fn bad_execve_returns_errno_and_dylink_runtime_faults_terminate_child_without_crashing_os() {
+    // 1. Valid v2 static binary missing `_start` -> `execve` builds before destroying, returns `ENOEXEC`.
     let mut no_start = WasmMod {
         target_flags: Some(0),
         import_mem64_min: Some(2),
@@ -145,10 +146,10 @@ fn bad_execve_and_dylink_runtime_faults_terminate_child_without_crashing_os() {
     no_start.defined_funcs.push((ty0, Vec::new(), Vec::new()));
     no_start.exports = vec![("__stack_pointer", 0x03, 0), ("__tls_base", 0x03, 1)];
 
-    // 2. Dynamic PIE missing `DT_NEEDED` `libnope.so` -> post-unwind `execve` kills child with `SIGSEGV`.
+    // 2. Dynamic PIE missing `DT_NEEDED` `libnope.so` -> `execve` returns `ENOEXEC` to caller.
     let missing_dep_pie = encode_minimal_dylink(&["libnope.so"], &[(&[], &[])], &[], &[(0, &[], "_start")]);
 
-    // 3. Dynamic PIE whose `.so` `__wasm_apply_data_relocs` executes `unreachable` -> `SIGILL` (`132`).
+    // 3. Dynamic PIE whose `.so` `__wasm_apply_data_relocs` traps (`unreachable`) -> `execve` returns `ENOEXEC`.
     let trap_reloc_so = encode_minimal_dylink(&[], &[(&[], &[])], &[], &[(0, &[0x00], "__wasm_apply_data_relocs")]);
     let trap_reloc_pie = encode_minimal_dylink(&["libtrapreloc.so"], &[(&[], &[])], &[], &[(0, &[], "_start")]);
 
@@ -201,8 +202,9 @@ fn bad_execve_and_dylink_runtime_faults_terminate_child_without_crashing_os() {
     base.insert_file("/lib/libping.so", 0o755, ping_so);
     base.insert_file("/bin/pong_pie", 0o755, pong_pie);
 
-    // Subshells `(exec /bin/...)` exercise post-unwind `SYS_execve` directly, while direct
-    // invocations exercise `SYS_spawn` + runtime `GOT.func` faults!
+    // Subshells `(exec /bin/...)` exercise `SYS_execve` directly: with M1-10 build-before-destroy,
+    // `execve` returns `-ENOEXEC` to BusyBox `sh` (which stays alive and does not die by signal,
+    // exiting 2 on shell fallback), while direct invocations exercise runtime `GOT.func` faults (`SIGSEGV`).
     let script = concat!(
         "(exec /bin/no_start); echo a=$?; ",
         "(exec /bin/bad_pie); echo b=$?; ",
@@ -215,9 +217,8 @@ fn bad_execve_and_dylink_runtime_faults_terminate_child_without_crashing_os() {
     let out = run_busybox_sh(base, script);
     assert_eq!(out.exit_code, 0);
     let expected = format!(
-        "a={segv}\nb={segv}\nc={ill}\nd={segv}\ne={segv}\nf={segv}\nok\n",
+        "a=2\nb=2\nc=2\nd={segv}\ne={segv}\nf={segv}\nok\n",
         segv = 128 + i32::from(SIGSEGV),
-        ill = 128 + i32::from(SIGILL),
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
 }
@@ -274,8 +275,8 @@ fn fork_under_tight_budget_rewinds_parent_with_enomem_and_host_bug_surfaces_clea
     fork_oom.defined_funcs.push((t_s, vec![(1, 0x7e)], fbody));
     fork_oom.exports = vec![
         ("_start", 0x00, 3),
-        ("__stack_pointer", 0x03, 0),
-        ("__tls_base", 0x03, 1),
+        ("__stack_pointer", 0x03, 1),
+        ("__tls_base", 0x03, 2),
     ];
 
     let tight_os = WasmOs::new(2_500_000).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));

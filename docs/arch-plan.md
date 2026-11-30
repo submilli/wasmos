@@ -99,9 +99,9 @@ Last updated: 2026-11-29. This is the only place status is recorded.
 | M1-07 | Shared Linker and explicit imports | S | — | M1-04 | `done` |
 | M1-08 | Process VMs | L | — | M1-06, M1-07 | `done` |
 | M1-09 | Fork into a new Store | M | — | M1-08 | `done` |
-| M1-10 | Exec builds before it destroys | M | Opus 5.5 | M1-08 | `ready` |
+| M1-10 | Exec builds before it destroys | M | Opus 5.5 | M1-08 | `done` |
 | M1-11 | Remove what one Store needed | S | Opus 5.5 | M1-08 | `ready` |
-| M1-12 | Leak gate | S | Opus 5.5 | M1-09, M1-10 | `waiting` |
+| M1-12 | Leak gate | S | Opus 5.5 | M1-09, M1-10 | `ready` |
 
 **M2 — vCPUs**
 
@@ -639,6 +639,11 @@ Repo: K · Depends: M1-08 · Model: Fable 5.2
 Repo: K · Depends: M1-08 · Model: Opus 5.5
 - **Do:** Construct the new VM fully, then swap. Return errno on any failure. Preserve the signal mask. Raise `ARG_MAX` to 2 MiB and the per-argument limit to 128 KiB.
 - **Done when:** exec of a bad binary or an oversized argument list returns an error to the caller.
+- **Outcome:** done on 2026-11-30.
+  - **Build-before-destroy `execve` (`crates/vm/src/linker.rs`, `scheduler.rs`, `lifecycle/exec_spawn.rs`, `crates/kernel/src/state.rs`):** switched `SyscallControl::Exec` from `HostTrap::ControlUnwind` to suspending the caller's fiber (`ThreadEntry::{exec_requested, exec_result}`), removing `kill_faulted_exec`. `exec_replace_process` resolves/compiles the target module and constructs the complete `PreparedProcessVm` (`Store`, linear memory, static or `dylink.0` instances/relocations, initial stack, `_start` fiber) before touching `old_proc_vm` or `KernelState`. Any guest-caused failure (missing/corrupt binary, missing `_start` or `DT_NEEDED`, unknown import, trapping relocations, `E2BIG`, or `ENOMEM`) drops the temporary `Store` and resumes the calling thread with `-errno` while keeping the old `Store`, memory, FDs, signal handlers, and sibling threads intact. On success, `old_proc_vm` is flushed and dropped before registering the new VM's step handles.
+  - **Preserved signal mask & pending signals (`crates/vm/src/lifecycle/exec_spawn.rs`, `crates/kernel/src/signal/mod.rs`):** `exec_replace_process` captures the calling thread's `sig_blocked` and `sig_pending` onto the new main thread `pid`, keeps process-directed pending signals and `SignalTarget::Process(pid)` origins intact via `SignalsV2::prepare_exec` (migrating calling-thread origins to `pid` on multi-threaded worker `execve`), resets caught handlers to `SIG_DFL` while keeping `SIG_IGN`, and clears `sigaltstack`.
+  - **2 MiB `ARG_MAX` and 128 KiB per-argument limit (`crates/kernel/src/mem.rs`, `syscall/spawn_exec.rs`, `crates/vm/src/loader.rs`, `dylink/mod.rs`):** enforced combined `argv` + `envp` `ARG_MAX_BYTES` (2 MiB, including string + NUL + 8-byte pointer slot) and `ARG_SINGLE_MAX_BYTES` (128 KiB) across `read_str_vec_budgeted` and `compute_arg_area_bytes`, raised `MAX_STR_VEC_LEN` to `ARG_MAX_BYTES / 8`, and replaced the fixed 16 KiB `INITIAL_STACK_RESERVE` / 1-page aux area with dynamic `aux_pages` sizing in both static and `dylink.0` loaders.
+  - **Verification (`crates/vm/tests/exec_build_before_destroy.rs`, `exec_signals_and_args.rs`, `fault_boundary_lifecycle.rs`, `architecture_guards_vm.rs`, `crates/kernel/src/mem_vec.rs`):** verified all 11 failure paths (`ENOENT`, `EACCES`, `ENOEXEC`, `ENOMEM`, `E2BIG`) return `-errno` without leaking `Store`s or mutating caller state, verified signal mask/pending preservation and handler/altstack reset, verified multi-threaded worker `execve` recovery and mask preservation, and verified 128 KiB single args + ~1.33 MiB combined `argv+env` in both static and `dylink.0` targets. `M1-12` is now `ready`.
 
 ### M1-11 · Remove what one Store needed `S`
 Repo: K · Depends: M1-08 · Model: Opus 5.5

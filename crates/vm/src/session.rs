@@ -233,6 +233,8 @@ pub(crate) fn register_pid1(
             dlopen_result: None,
             spawn_requested: None,
             spawn_result: None,
+            exec_requested: None,
+            exec_result: None,
         },
     );
     kernel.processes.insert(
@@ -262,7 +264,6 @@ pub(crate) fn register_pid1(
             continue_report: false,
             threads: vec![1],
             group_exit_status: None,
-            exec_requested: None,
         },
     );
     kernel.enqueue_runnable(1);

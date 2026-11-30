@@ -206,12 +206,13 @@ struct DynamicImageLayout {
     next_dep_handle: u64,
     stack_high: u64,
     aux_page_base: u64,
+    aux_bytes: u64,
     frame_buf_page: u64,
     brk_start: u64,
     init_pages: u64,
 }
 
-fn plan_dynamic_image_layout(discovered: Vec<DiscoveredDso>) -> DynamicImageLayout {
+fn plan_dynamic_image_layout(discovered: Vec<DiscoveredDso>, aux_pages: u64) -> DynamicImageLayout {
     // Reserve page 0 (`65_536`) as a null-guard page, then place each DSO's static data/TLS region.
     let mut cursor = WASM_PAGE_SIZE;
     let total_dsos = discovered.len();
@@ -243,7 +244,8 @@ fn plan_dynamic_image_layout(discovered: Vec<DiscoveredDso>) -> DynamicImageLayo
     cursor = align_up_pow2(cursor, WASM_PAGE_SIZE);
     let stack_high = cursor.saturating_add(DYNAMIC_MAIN_STACK_BYTES);
     let aux_page_base = stack_high;
-    let frame_buf_page = aux_page_base.saturating_add(WASM_PAGE_SIZE);
+    let aux_bytes = aux_pages.max(1).saturating_mul(WASM_PAGE_SIZE);
+    let frame_buf_page = aux_page_base.saturating_add(aux_bytes);
     let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
     let brk_start = frame_buf_page.saturating_add(fb_pages.saturating_mul(WASM_PAGE_SIZE));
     let init_pages = bytes_to_pages(brk_start);
@@ -252,6 +254,7 @@ fn plan_dynamic_image_layout(discovered: Vec<DiscoveredDso>) -> DynamicImageLayo
         next_dep_handle,
         stack_high,
         aux_page_base,
+        aux_bytes,
         frame_buf_page,
         brk_start,
         init_pages,
@@ -267,6 +270,7 @@ pub(crate) async fn spawn_dynamic_image(
     cwd: &str,
     main_bytes: Arc<[u8]>,
     main_module: &Module,
+    aux_pages: u64,
     argv: &[&str],
     env: &[&str],
 ) -> VmResult<SpawnedImage> {
@@ -294,7 +298,7 @@ pub(crate) async fn spawn_dynamic_image(
         |_, _| false,
     )?;
 
-    let layout = plan_dynamic_image_layout(discovered);
+    let layout = plan_dynamic_image_layout(discovered, aux_pages);
     let mem = allocate_process_memory(store, layout.init_pages).await?;
     instantiate_dynamic_image(
         &*os.entropy,
@@ -385,6 +389,7 @@ async fn instantiate_dynamic_image(
         argv,
         env,
         layout.aux_page_base,
+        layout.aux_bytes,
     )?;
     let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
     stack_pointer

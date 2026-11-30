@@ -172,21 +172,41 @@ mod tests {
     }
 
     #[test]
-    fn read_str_vec_allows_long_shell_command_arguments_up_to_arg_single_max() {
-        let mut m = VecGuestMem::new(262_144);
-        let long_cmd = "a".repeat(12_000);
-        assert_eq!(m.put_cstr(0x1000, "/bin/sh"), Ok(()));
-        assert_eq!(m.put_cstr(0x1020, "-c"), Ok(()));
-        assert_eq!(m.put_cstr(0x2000, &long_cmd), Ok(()));
-        assert_eq!(m.write_u64(0x500, 0x1000), Ok(()));
-        assert_eq!(m.write_u64(0x508, 0x1020), Ok(()));
-        assert_eq!(m.write_u64(0x510, 0x2000), Ok(()));
-        assert_eq!(m.write_u64(0x518, 0), Ok(()));
+    fn read_str_vec_enforces_128k_single_arg_and_2m_combined_arg_max() {
+        let mut m = VecGuestMem::new(3 << 20);
+        // 1. Exact per-argument boundary: 128 KiB - 1 bytes + NUL fits; 128 KiB + NUL -> E2BIG.
+        let max_ok = "a".repeat(wasmos_abi::ARG_SINGLE_MAX_BYTES.saturating_sub(1));
+        assert_eq!(m.put_cstr(0x1_0000, &max_ok), Ok(()));
+        assert_eq!(m.write_u64(0x1000, 0x1_0000), Ok(()));
+        assert_eq!(m.write_u64(0x1008, 0), Ok(()));
+        assert_eq!(m.read_str_vec(0x1000), Ok(vec![max_ok]));
 
-        assert_eq!(
-            m.read_str_vec(0x500),
-            Ok(vec!["/bin/sh".to_string(), "-c".to_string(), long_cmd])
-        );
+        let too_long = "b".repeat(wasmos_abi::ARG_SINGLE_MAX_BYTES);
+        assert_eq!(m.put_cstr(0x4_0000, &too_long), Ok(()));
+        assert_eq!(m.write_u64(0x1020, 0x4_0000), Ok(()));
+        assert_eq!(m.write_u64(0x1028, 0), Ok(()));
+        assert_eq!(m.read_str_vec(0x1020), Err(Errno::E2big));
+
+        // 2. Combined `argv` + `envp` across a shared budget: 12 * 100 KiB + 12 * 100 KiB > 2 MiB.
+        let chunk = "c".repeat(100 << 10);
+        assert_eq!(m.put_cstr(0x8_0000, &chunk), Ok(()));
+        let argv_ptr = 0x2000_u64;
+        for i in 0_u64..12 {
+            assert_eq!(m.write_u64(argv_ptr.saturating_add(i.saturating_mul(8)), 0x8_0000), Ok(()));
+        }
+        assert_eq!(m.write_u64(argv_ptr.saturating_add(12 * 8), 0), Ok(()));
+        let mut total = 0_usize;
+        assert_eq!(m.read_str_vec_budgeted(argv_ptr, &mut total).map(|v| v.len()), Ok(12));
+        assert_eq!(m.read_str_vec_budgeted(argv_ptr, &mut total), Err(Errno::E2big));
+
+        // 3. More than 4,096 short arguments succeed when total size fits within 2 MiB.
+        assert_eq!(m.put_cstr(0x1_0000, "x"), Ok(()));
+        let many_ptr = 0x10_0000_u64;
+        for i in 0_u64..5_000 {
+            assert_eq!(m.write_u64(many_ptr.saturating_add(i.saturating_mul(8)), 0x1_0000), Ok(()));
+        }
+        assert_eq!(m.write_u64(many_ptr.saturating_add(5_000 * 8), 0), Ok(()));
+        assert_eq!(m.read_str_vec(many_ptr).map(|v| v.len()), Ok(5_000));
     }
 
     #[test]

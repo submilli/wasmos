@@ -225,16 +225,29 @@ fn apply_syscall_control(
             finish_caller_return(caller, os, pid, tid, cur_mem, 0)
         }
         SyscallControl::Exec(req) => {
-            if let Err(e) = validate_exec_bytes(os, &req.exe_path, &req.wasm_bytes)? {
+            let queued = {
+                let mut kernel = lock_caller_kernel(os)?;
+                if let Some(t) = kernel.threads.get_mut(&tid) {
+                    t.exec_requested = Some(req);
+                    Ok(())
+                } else {
+                    Err(Errno::Esrch)
+                }
+            };
+            if let Err(e) = queued {
                 return finish_caller_return(caller, os, pid, tid, mem, e.to_syscall_ret());
             }
-            {
+            suspend_caller_fiber(caller)?;
+            let res = {
                 let mut kernel = lock_caller_kernel(os)?;
-                if let Some(p) = kernel.processes.get_mut(&pid) {
-                    p.exec_requested = Some(req);
-                }
-            }
-            Err(HostTrap::ControlUnwind.into())
+                kernel
+                    .threads
+                    .get_mut(&tid)
+                    .and_then(|t| t.exec_result.take())
+                    .unwrap_or_else(|| Errno::Enoexec.to_syscall_ret())
+            };
+            let cur_mem = os.process_memory(pid).unwrap_or(mem);
+            finish_caller_return(caller, os, pid, tid, cur_mem, res)
         }
         SyscallControl::ExitThread { code } => {
             {

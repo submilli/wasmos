@@ -77,7 +77,8 @@ pub fn resolve_executable_or_shebang(
     Err(Errno::Eloop)
 }
 
-/// Reads the `path`, `argv`, and `envp` arguments of `execve` and `SYS_spawn`.
+/// Reads the `path`, `argv`, and `envp` arguments of `execve` and `SYS_spawn`,
+/// enforcing the combined 2 MiB `ARG_MAX` and 128 KiB per-argument limits (`docs/abi.md` §4).
 pub fn read_exec_args(
     ctx: &SyscallCtx<'_>,
     path_ptr: u64,
@@ -85,8 +86,17 @@ pub fn read_exec_args(
     envp_ptr: u64,
 ) -> Result<(String, Vec<String>, Vec<String>), Errno> {
     let raw_path = ctx.mem.read_cstr(path_ptr)?;
-    let argv = if argv_ptr == 0 { Vec::new() } else { ctx.mem.read_str_vec(argv_ptr)? };
-    let env_vars = if envp_ptr == 0 { Vec::new() } else { ctx.mem.read_str_vec(envp_ptr)? };
+    let mut total_bytes = 0_usize;
+    let argv = if argv_ptr == 0 {
+        Vec::new()
+    } else {
+        ctx.mem.read_str_vec_budgeted(argv_ptr, &mut total_bytes)?
+    };
+    let env_vars = if envp_ptr == 0 {
+        Vec::new()
+    } else {
+        ctx.mem.read_str_vec_budgeted(envp_ptr, &mut total_bytes)?
+    };
     Ok((raw_path, argv, env_vars))
 }
 

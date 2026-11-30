@@ -20,7 +20,7 @@ pub use self::vec_mem::{SliceGuestMem, VecGuestMem};
 pub use self::GuestMem as GuestMemory;
 
 pub const MAX_CSTR_SCAN_BYTES: usize = 4_096;
-pub const MAX_STR_VEC_LEN: usize = 4_096;
+pub const MAX_STR_VEC_LEN: usize = ARG_MAX_BYTES / 8;
 pub const MAX_COPY_BYTES: usize = 64 << 20;
 
 /// Per-page read/write access permissions consulted by [`GuestMem::check_access`].
@@ -298,12 +298,15 @@ pub trait GuestMem {
         self.read_cstr_bounded(addr, MAX_CSTR_SCAN_BYTES)
     }
 
-    /// Reads a NULL-terminated array of `u64` C-string pointers (`argv` / `envp`),
-    /// enforcing Linux-compatible per-argument (`ARG_SINGLE_MAX_BYTES`, 128 KiB)
-    /// and total (`ARG_MAX_BYTES`, 2 MiB) caps.
-    fn read_str_vec(&self, vec_ptr: u64) -> Result<Vec<String>, Errno> {
+    /// Reads a NULL-terminated array of `u64` C-string pointers (`argv` / `envp`) into a shared
+    /// `total_bytes` accumulator, enforcing Linux-compatible per-argument
+    /// (`ARG_SINGLE_MAX_BYTES`, 128 KiB including NUL) and combined (`ARG_MAX_BYTES`, 2 MiB) caps.
+    fn read_str_vec_budgeted(
+        &self,
+        vec_ptr: u64,
+        total_bytes: &mut usize,
+    ) -> Result<Vec<String>, Errno> {
         let mut out = Vec::new();
-        let mut total_bytes: usize = 0;
         for idx in 0..MAX_STR_VEC_LEN {
             let off = u64::try_from(idx)
                 .unwrap_or(0)
@@ -315,16 +318,27 @@ pub trait GuestMem {
                 return Ok(out);
             }
             let s = read_cstr_chunked(self, elem_ptr, ARG_SINGLE_MAX_BYTES, Errno::E2big)?;
-            total_bytes = total_bytes
-                .checked_add(s.len())
-                .and_then(|n| n.checked_add(1))
+            // Account for string bytes + NUL terminator + 8-byte pointer slot (matching Linux ARG_MAX).
+            let entry_bytes = s
+                .len()
+                .checked_add(1)
+                .and_then(|n| n.checked_add(8))
                 .ok_or(Errno::E2big)?;
-            if total_bytes > ARG_MAX_BYTES {
+            *total_bytes = total_bytes.checked_add(entry_bytes).ok_or(Errno::E2big)?;
+            if *total_bytes > ARG_MAX_BYTES {
                 return Err(Errno::E2big);
             }
             out.push(s);
         }
         Err(Errno::E2big)
+    }
+
+    /// Reads a NULL-terminated array of `u64` C-string pointers (`argv` / `envp`),
+    /// enforcing Linux-compatible per-argument (`ARG_SINGLE_MAX_BYTES`, 128 KiB)
+    /// and total (`ARG_MAX_BYTES`, 2 MiB) caps.
+    fn read_str_vec(&self, vec_ptr: u64) -> Result<Vec<String>, Errno> {
+        let mut total_bytes = 0_usize;
+        self.read_str_vec_budgeted(vec_ptr, &mut total_bytes)
     }
 
     /// Reads a fixed-size byte array `[u8; N]` from guest `addr`.

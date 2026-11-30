@@ -52,6 +52,8 @@ pub(super) fn build_thread_entry(
         dlopen_result: None,
         spawn_requested: None,
         spawn_result: None,
+        exec_requested: None,
+        exec_result: None,
     }
 }
 

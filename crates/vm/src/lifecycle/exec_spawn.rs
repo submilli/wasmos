@@ -1,6 +1,6 @@
 //! Process image replacement (`SYS_execve`) and direct process creation (`SYS_spawn`),
 //! constructing a dedicated `wasmtime::Store` inside a new [`ProcessVm`] (`docs/arch.md` §3.3,
-//! `docs/arch-plan.md` M1-08).
+//! §7.3; `docs/arch-plan.md` M1-08, M1-10).
 
 #![forbid(unsafe_code)]
 
@@ -12,7 +12,7 @@ use wasmos_kernel::state::{
 };
 use wasmos_kernel::syscall::mm::flush_shared_mmaps_range_mem;
 
-use super::{build_thread_entry, finish_kernel_process, remove_kernel_threads};
+use super::build_thread_entry;
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::VmError;
 use crate::loader::spawn_image_into_new_store;
@@ -20,40 +20,52 @@ use crate::memory::with_os_kernel_and_mem;
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm, VmState};
 
-fn kill_faulted_exec(os: &Os, pid: i32, fault: &GuestFault) -> Result<PostStep, KernelBug> {
-    let sig = fault.termination_signal();
-    finish_kernel_process(os, pid, i32::from(sig))
+fn finish_exec_error(
+    os: &Os,
+    caller_tid: i32,
+    fault: &GuestFault,
+    old_proc_vm: Box<ProcessVm>,
+) -> Result<PostStep, KernelBug> {
+    let mut k = os.lock_kernel()?;
+    if let Some(t) = k.threads.get_mut(&caller_tid) {
+        t.exec_result = Some(fault.errno().to_syscall_ret());
+    }
+    k.enqueue_runnable(caller_tid);
+    Ok(PostStep::Keep(old_proc_vm))
 }
 
 /// Replaces `old_proc_vm` with a brand-new [`ProcessVm`] owning a fresh `Store` (`SYS_execve`),
-/// dropping the old [`ProcessVm`] and its `Store` so zero old instances or pages remain.
+/// building the entire replacement VM *before* tearing down the old one (`docs/arch.md` §3.3, §7.3;
+/// `docs/arch-plan.md` M1-10).
+///
+/// Any guest-caused failure (bad binary, missing exports/DSOs, trapping relocations, oversized
+/// argument list, or memory budget exhaustion) drops the partially constructed `Store`, leaves
+/// `old_proc_vm` and all kernel process/thread state untouched, and resumes `caller_tid` with
+/// `-errno`. On success, `old_proc_vm` is flushed and dropped, the new VM is swapped in, and the
+/// calling thread's signal mask and pending signals are preserved.
 pub(crate) async fn exec_replace_process(
     os: &Arc<Os>,
     mut old_proc_vm: Box<ProcessVm>,
+    caller_tid: i32,
     req: ExecRequest,
 ) -> Result<PostStep, KernelBug> {
     let pid = old_proc_vm.pid;
-    let (old_tids, cur_cwd) = {
+    let cur_cwd = {
         let k = os.lock_kernel()?;
-        let p = k
-            .processes
+        k.processes
             .get(&pid)
-            .ok_or(KernelBug::Invariant("missing process on execve"))?;
-        (p.threads.clone(), p.cwd.clone())
+            .ok_or(KernelBug::Invariant("missing process on execve"))?
+            .cwd
+            .clone()
     };
-    let mod_res = os.resolve_compiled_module(&req.exe_path, &req.wasm_bytes);
 
-    let old_mem = old_proc_vm.memory;
-    with_os_kernel_and_mem(os, &mut old_proc_vm.store, old_mem, |kernel, slice_mem| {
-        let _ = flush_shared_mmaps_range_mem(kernel, slice_mem, pid, None);
-    })?;
-    remove_kernel_threads(os, pid, &old_tids)?;
-    drop(old_proc_vm);
-
-    let new_module = match mod_res {
+    // 1. Construct the new VM completely while `old_proc_vm` remains intact.
+    let new_module = match os.resolve_compiled_module(&req.exe_path, &req.wasm_bytes) {
         Ok(m) => m,
         Err(VmError::Bug(bug)) => return Err(bug),
-        Err(VmError::Guest(fault)) => return kill_faulted_exec(os, pid, &fault),
+        Err(VmError::Guest(fault)) => {
+            return finish_exec_error(os, caller_tid, &fault, old_proc_vm);
+        }
     };
 
     let argv_refs: Vec<&str> = req.argv.iter().map(String::as_str).collect();
@@ -72,29 +84,57 @@ pub(crate) async fn exec_replace_process(
     {
         Ok(v) => v,
         Err(VmError::Bug(bug)) => return Err(bug),
-        Err(VmError::Guest(fault)) => return kill_faulted_exec(os, pid, &fault),
+        Err(VmError::Guest(fault)) => {
+            return finish_exec_error(os, caller_tid, &fault, old_proc_vm);
+        }
     };
 
+    // 2. Point of no return: flush and drop the old VM before registering the new VM's handles so
+    //    `ProcessVm::drop` never clears `pid`'s newly registered `stack_pointer` or `memory`.
     let is_dynamic = prepared.spawned.dyn_state.is_some();
     let (kb_addr, brk_start) = (prepared.spawned.kb_addr, prepared.spawned.brk_start);
+    let old_mem = old_proc_vm.memory;
+    with_os_kernel_and_mem(os, &mut old_proc_vm.store, old_mem, |kernel, slice_mem| {
+        let _ = flush_shared_mmaps_range_mem(kernel, slice_mem, pid, None);
+    })?;
+    drop(old_proc_vm);
     let new_proc_vm = prepared.into_process_vm(os, pid, new_module);
 
+    // 3. Commit kernel state atomically, preserving signal mask & pending signals (`arch.md` §7.3).
     let mut k = os.lock_kernel()?;
-    let new_mem_id = k.alloc_mem_id();
-    let cloexec_fds: Vec<(i32, u64)> = k
-        .processes
-        .get(&pid)
-        .ok_or(KernelBug::Invariant("missing process on execve commit"))?
-        .fds
-        .iter()
-        .filter(|(_, e)| e.cloexec)
-        .map(|(&fd, e)| (fd, e.ofd_id))
-        .collect();
+    let (old_tids, cloexec_fds) = {
+        let p = k
+            .processes
+            .get(&pid)
+            .ok_or(KernelBug::Invariant("missing process on execve commit"))?;
+        let cloexec: Vec<(i32, u64)> = p
+            .fds
+            .iter()
+            .filter(|(_, e)| e.cloexec)
+            .map(|(&fd, e)| (fd, e.ofd_id))
+            .collect();
+        (p.threads.clone(), cloexec)
+    };
+    let (caller_sig_blocked, caller_sig_pending) = k
+        .threads
+        .get(&caller_tid)
+        .map_or((0, 0), |t| (t.sig_blocked, t.sig_pending));
+
+    k.run_queue.retain(|t| !old_tids.contains(t));
+    k.futex_waiters.retain(|w| !old_tids.contains(&w.tid));
+    k.sig2.prepare_exec(pid, &old_tids, caller_tid);
+    for &old_tid in &old_tids {
+        k.threads.remove(&old_tid);
+    }
     for &(_, ofd_id) in &cloexec_fds {
         k.release_ofd(ofd_id);
     }
-    k.threads
-        .insert(pid, build_thread_entry(pid, pid, kb_addr, None, None, 0, 0));
+
+    let new_mem_id = k.alloc_mem_id();
+    let mut main_thread = build_thread_entry(pid, pid, kb_addr, None, None, caller_sig_blocked, 0);
+    main_thread.sig_pending = caller_sig_pending;
+    k.threads.insert(pid, main_thread);
+
     let p = k
         .processes
         .get_mut(&pid)
@@ -115,7 +155,6 @@ pub(crate) async fn exec_replace_process(
     p.sig_actions.reset_on_exec();
     p.threads = vec![pid];
     p.group_exit_status = None;
-    p.exec_requested = None;
     k.enqueue_runnable(pid);
     Ok(PostStep::Keep(new_proc_vm))
 }
@@ -231,7 +270,6 @@ pub(crate) async fn spawn_new_process(
                 continue_report: false,
                 threads: vec![child],
                 group_exit_status: None,
-                exec_requested: None,
             },
         );
         finish_spawn_caller(&mut k, parent_tid, i64::from(child));

@@ -117,6 +117,8 @@ pub struct ThreadEntry {
     pub dlopen_result: Option<i64>,
     pub spawn_requested: Option<SpawnRequest>,
     pub spawn_result: Option<i64>,
+    pub exec_requested: Option<ExecRequest>,
+    pub exec_result: Option<i64>,
 }
 
 /// Kernel-side process descriptor (`docs/arch.md` §3.2). Contains zero Wasmtime handles.
@@ -145,7 +147,6 @@ pub struct ProcessEntry {
     pub continue_report: bool,
     pub threads: Vec<i32>,
     pub group_exit_status: Option<i32>,
-    pub exec_requested: Option<ExecRequest>,
 }
 
 /// Engine-free OS kernel state (`docs/arch.md` §3.2, §5.1).
@@ -406,6 +407,7 @@ pub(crate) mod tests {
                 clone_thread_requested: None, clone_result: None,
                 dlopen_requested: None, dlopen_result: None,
                 spawn_requested: None, spawn_result: None,
+                exec_requested: None, exec_result: None,
             },
         );
         k.processes.entry(pid).and_modify(|p| p.threads.push(tid)).or_insert_with(|| ProcessEntry {
@@ -417,7 +419,7 @@ pub(crate) mod tests {
             fds: BTreeMap::new(), cwd: "/".to_string(), umask: 0o022,
             sig_actions: SignalActions::default(), sig_pending: 0, stopped: false,
             stop_report: None, continue_report: false, threads: vec![tid],
-            group_exit_status: None, exec_requested: None,
+            group_exit_status: None,
         });
     }
 

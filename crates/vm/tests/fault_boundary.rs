@@ -220,8 +220,8 @@ fn child_stack_overflow_reports_sigsegv_to_parent_and_os_continues() {
     m.elem_at_2 = vec![8];
     m.exports = vec![
         ("_start", 0x00, 6),
-        ("__stack_pointer", 0x03, 0),
-        ("__tls_base", 0x03, 1),
+        ("__stack_pointer", 0x03, 1),
+        ("__tls_base", 0x03, 2),
         ("__indirect_function_table", 0x01, 0),
     ];
 

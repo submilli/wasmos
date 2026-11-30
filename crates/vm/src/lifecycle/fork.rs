@@ -422,7 +422,6 @@ pub(crate) async fn clone_forked_process(
                 continue_report: false,
                 threads: vec![id],
                 group_exit_status: None,
-                exec_requested: None,
             },
         );
         k.enqueue_runnable(id);

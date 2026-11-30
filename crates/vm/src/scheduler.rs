@@ -228,12 +228,9 @@ async fn handle_post_step(
     let dlfcn_req = os.take_pending_dlfcn(tid);
     let (group_exit, thread_exit, exec_req, dlopen_req, clone_req, fork_req, spawn_req) = {
         let mut k = os.lock_kernel()?;
-        let (g_exit, e_req) = k
-            .processes
-            .get_mut(&pid)
-            .map_or((None, None), |p| (p.group_exit_status, p.exec_requested.take()));
-        let (t_exit, dl_req, c_req, f_req, s_req) = k.threads.get_mut(&tid).map_or(
-            (None, None, None, None, None),
+        let g_exit = k.processes.get(&pid).and_then(|p| p.group_exit_status);
+        let (t_exit, e_req, dl_req, c_req, f_req, s_req) = k.threads.get_mut(&tid).map_or(
+            (None, None, None, None, None, None),
             |t| {
                 let f = match &step_res {
                     Ok(FiberStep::Completed) => t.fork_requested.take(),
@@ -245,6 +242,7 @@ async fn handle_post_step(
                 };
                 (
                     t.thread_exit_code.take(),
+                    t.exec_requested.take(),
                     t.dlopen_requested.take(),
                     t.clone_thread_requested.take(),
                     f,
@@ -269,7 +267,9 @@ async fn handle_post_step(
         return finish_single_thread(os, proc_vm, tid, code);
     }
     if let Some(req) = exec_req {
-        return exec_replace_process(os, proc_vm, req).await;
+        if step_res.is_ok() {
+            return exec_replace_process(os, proc_vm, tid, req).await;
+        }
     }
     if let Some(dl_req) = dlopen_req {
         if step_res.is_ok() {

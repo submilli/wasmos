@@ -101,3 +101,43 @@ fn instantiate_in_store_is_sole_wasm_instantiation_site_and_fork_never_instantia
         }
     }
 }
+
+#[test]
+fn execve_builds_new_vm_before_destroying_old_vm_and_never_unwinds_caller_fiber() {
+    let root = workspace_root();
+    let exec_rs = fs::read_to_string(root.join("crates/vm/src/lifecycle/exec_spawn.rs"))
+        .unwrap_or_else(|e| panic!("read crates/vm/src/lifecycle/exec_spawn.rs: {e}"));
+    assert!(
+        !exec_rs.contains("kill_faulted_exec"),
+        "exec_spawn.rs must return errno to the caller on guest fault instead of killing it (M1-10)"
+    );
+    let (_, exec_fn) = exec_rs
+        .split_once("pub(crate) async fn exec_replace_process(")
+        .unwrap_or_else(|| panic!("missing exec_replace_process"));
+    let spawn_pos = exec_fn
+        .find("spawn_image_into_new_store(")
+        .unwrap_or_else(|| panic!("missing spawn_image_into_new_store in exec_replace_process"));
+    let drop_pos = exec_fn
+        .find("drop(old_proc_vm);")
+        .unwrap_or_else(|| panic!("missing drop(old_proc_vm) in exec_replace_process"));
+    let into_pos = exec_fn
+        .find("prepared.into_process_vm(")
+        .unwrap_or_else(|| panic!("missing prepared.into_process_vm in exec_replace_process"));
+    assert!(
+        spawn_pos < drop_pos && drop_pos < into_pos,
+        "exec_replace_process must construct the new VM before dropping old_proc_vm, and drop old_proc_vm before registering the new VM's handles (M1-10)"
+    );
+
+    let linker_rs = fs::read_to_string(root.join("crates/vm/src/linker.rs"))
+        .unwrap_or_else(|e| panic!("read crates/vm/src/linker.rs: {e}"));
+    let (_, exec_arm) = linker_rs
+        .split_once("SyscallControl::Exec(req) =>")
+        .unwrap_or_else(|| panic!("missing SyscallControl::Exec arm in linker.rs"));
+    let (exec_body, _) = exec_arm
+        .split_once("SyscallControl::ExitThread")
+        .unwrap_or_else(|| panic!("missing SyscallControl::ExitThread arm in linker.rs"));
+    assert!(
+        exec_body.contains("suspend_caller_fiber(") && !exec_body.contains("ControlUnwind"),
+        "SyscallControl::Exec must suspend the caller fiber instead of unwinding so failures return errno (M1-10)"
+    );
+}
