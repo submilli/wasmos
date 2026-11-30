@@ -873,8 +873,8 @@ Repo: P · Depends: M4-14 · Model: Opus 5.5
 
 ### M4-16 · Translating tier: design note `S`
 Repo: K · Depends: M4-15 · Model: Fable 5.2
-- **Do:** Write the design for translating hot blocks to Wasm modules, including Wasmtime compile cost per module. No implementation.
-- **Done when:** the note states whether to build it.
+- **Do:** Write the design for interpreter-guided hot-trace / superblock translation (low hotness threshold to skip cold Sparkplug/Ignition/deopt paths, multi-block loop trace recording to avoid per-block register spills, `pc -> CompiledTrace` cache and `riscv_flush_icache`/`fence.i`/`mprotect` invalidation). Compare compiling hot traces to Wasm modules vs. emitting Cranelift IR directly via `cranelift-codegen` into a `hostmem` code slab (compile latency, Store module bloat, TCB/bounds-check cost). No implementation.
+- **Done when:** the note picks the target architecture and states whether to build it.
 
 ### M4-17 · JavaScript runtime strategy `S`
 Repo: K, P · Depends: M4-08 · Model: Fable 5.2
