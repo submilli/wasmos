@@ -41,6 +41,5 @@ python3 tests/conformance/runner.py --wasmos target/debug/wasmos
 ## Reference Docs
 
 - `docs/abi.md` — `wasm64-submilli-linux-musl` ABI v2 specification
-- `docs/arch.md` — Kernel, VM, VFS, memory, and networking architecture
+- `docs/arch.md` — Kernel, VM, VFS, memory, networking, and security architecture
 - `docs/arch-plan.md` — Milestone roadmap and engineering rules
-- `docs/security-and-kernel.md` — Sandbox, memory budget, and threat model

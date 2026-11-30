@@ -1,6 +1,6 @@
 # WasmOS architecture
 
-Status: target architecture, written 2026-11-28. It is not implemented yet; [`arch-plan.md`](arch-plan.md) lists the work that gets there. Where this document disagrees with `abi.md` or `security-and-kernel.md`, this document wins until those are rewritten (plan items M0-01 and M8-10).
+Status: target architecture, written 2026-11-28. It is not implemented yet; [`arch-plan.md`](arch-plan.md) lists the work that gets there. Where this document disagrees with `abi.md`, this document wins until it is rewritten (plan item M0-01).
 
 Claims marked **[E*n*]** were checked by experiment and are listed in [Appendix A](#appendix-a-evidence). Claims about Wasmtime internals were checked against the vendored 49.0.6 source.
 

@@ -1095,15 +1095,15 @@ Repo: K · Depends: M8-06 · Model: Opus 5.5
 - **Do:** Stop every OS in order on daemon shutdown.
 - **Done when:** a daemon stop leaves no host resource behind.
 
-### M8-10 · Security document `S`
+### M8-10 · Security sections in `arch.md` `S`
 Repo: K · Depends: M8-03 · Model: Fable 5.2
-- **Do:** Rewrite `security-and-kernel.md` from arch §2 and §16, including multi-tenant guidance and the `unsafe` policy.
-- **Done when:** it describes the system as built.
+- **Do:** Update `docs/arch.md` (§2, §13, and §16) with final multi-tenant guidance and the `unsafe` policy (replaces the removed `security-and-kernel.md`).
+- **Done when:** `docs/arch.md` describes the security invariants of the system as built.
 
 ### M8-11 · Compilation cache in the daemon `S`
 Repo: K · Depends: M8-01 · Model: Opus 5.5
 - **Do:** The on-disk compilation cache exists today, per CLI store directory. Define it for the daemon: one directory owned by the daemon and writable by nothing else, shared by all OSes, never reachable from a guest mount, with a size limit and eviction.
-- **Done when:** the rules are enforced at daemon start-up and recorded in the security document.
+- **Done when:** the rules are enforced at daemon start-up and recorded in `docs/arch.md`.
 
 ---
 
