@@ -74,7 +74,7 @@
     "libc-test/functional/utime": {
       "area": "vfs",
       "issue": "M6-04",
-      "reason": "utimensat does not persist explicit atime/mtime timestamps on VFS entries"
+      "reason": "utimensat returns ENOENT instead of ENOTDIR for /dev/null/invalid and does not yet handle UTIME_NOW/UTIME_OMIT semantics on all paths"
     },
     "libc-test/functional/wordexp": {
       "area": "shell",
@@ -116,11 +116,6 @@
       "issue": "M5-01",
       "reason": "Dynamic TLS DTV growth after dlopen faults (SIGSEGV)"
     },
-    "busybox-suite/cp": {
-      "area": "vfs",
-      "issue": "M6-04",
-      "reason": "Depends on touch creating nonexistent files (utimensat returns 0 instead of ENOENT) and hard links"
-    },
     "busybox-suite/dd": {
       "area": "vfs",
       "issue": "M6-04",
@@ -129,37 +124,12 @@
     "busybox-suite/du": {
       "area": "vfs",
       "issue": "M6-04",
-      "reason": "VFS st_blocks reporting and linkat hard links (ENOSYS)"
-    },
-    "busybox-suite/gzip": {
-      "area": "vfs",
-      "issue": "M6-04",
-      "reason": "Depends on touch creating nonexistent files (utimensat returns 0 instead of ENOENT)"
-    },
-    "busybox-suite/ln": {
-      "area": "vfs",
-      "issue": "M6-04",
-      "reason": "Hard links (linkat) return ENOSYS until M6-04 inodes in the VFS"
+      "reason": "VFS st_blocks reporting capped at 64 KiB (du-h-works expects 1.0M)"
     },
     "busybox-suite/mv": {
       "area": "vfs",
       "issue": "M6-04",
-      "reason": "Depends on touch creating nonexistent files (utimensat returns 0 instead of ENOENT)"
-    },
-    "busybox-suite/rm": {
-      "area": "vfs",
-      "issue": "M6-04",
-      "reason": "rm-removes-file creates test file with touch, which fails because utimensat returns 0 on ENOENT"
-    },
-    "busybox-suite/tar": {
-      "area": "vfs",
-      "issue": "M6-04",
-      "reason": "Depends on touch creating files, utimensat mtime persistence, and hard links"
-    },
-    "busybox-suite/touch": {
-      "area": "vfs",
-      "issue": "M6-04",
-      "reason": "utimensat returns 0 on nonexistent paths instead of ENOENT, preventing touch from creating files"
+      "reason": "rename() does not reject moving a directory into its own subdirectory (mv-refuses-mv-dir-to-subdir)"
     }
   }
 }

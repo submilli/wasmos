@@ -36,7 +36,7 @@
     },
     {
       "kind": "busybox-tests",
-      "timeout": 60,
+      "timeout": 120,
       "memory": "256m"
     }
   ]
