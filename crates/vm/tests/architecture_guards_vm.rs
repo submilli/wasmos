@@ -405,7 +405,90 @@ fn os_owns_run_queue_vm_state_is_removed_and_scheduler_is_vcpu_loop() {
         .split_once("pub(crate) async fn run_module_with_vfs(")
         .unwrap_or_else(|| panic!("missing run_module_with_vfs in scheduler.rs"));
     assert!(
-        run_body.contains("vcpu_loop(Arc::clone(&os)).await?;") && !run_body.contains("loop {"),
-        "run_module_with_vfs must delegate scheduling to `vcpu_loop` with no inline loop (M2-02)"
+        run_body.contains("run_vcpu_loops(&os, &tracker).await?;") && !run_body.contains("loop {"),
+        "run_module_with_vfs must delegate scheduling to `run_vcpu_loops` with no inline loop (M2-02, M2-03)"
+    );
+}
+
+#[test]
+fn host_worker_pool_spawns_n_vcpu_loops_and_workspace_denies_await_holding_lock() {
+    let root = workspace_root();
+
+    // 1. Workspace and standalone `wpkg` lints must deny `await_holding_lock` and
+    //    `await_holding_refcell_ref`, and no crate may suppress `await_holding_lock` (M2-03).
+    for manifest_rel in ["Cargo.toml", "crates/wpkg/Cargo.toml"] {
+        let manifest = fs::read_to_string(root.join(manifest_rel))
+            .unwrap_or_else(|e| panic!("read {manifest_rel}: {e}"));
+        assert!(
+            manifest.contains("await_holding_lock = \"deny\"")
+                && manifest.contains("await_holding_refcell_ref = \"deny\""),
+            "{manifest_rel} must deny `await_holding_lock` and `await_holding_refcell_ref` (M2-03)"
+        );
+    }
+    for crate_lib in ["crates/vm/src/lib.rs", "crates/kernel/src/lib.rs"] {
+        let lib_src = fs::read_to_string(root.join(crate_lib))
+            .unwrap_or_else(|e| panic!("read {crate_lib}: {e}"));
+        assert!(
+            lib_src.contains("#![deny(clippy::await_holding_lock)]"),
+            "{crate_lib} must enforce `#![deny(clippy::await_holding_lock)]` (M2-03)"
+        );
+    }
+
+    let mut all_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut all_files);
+    all_files.sort();
+    for file in &all_files {
+        let rel = file.strip_prefix(&root).unwrap_or(file).to_string_lossy().replace('\\', "/");
+        if rel == "crates/vm/tests/architecture_guards_vm.rs" {
+            continue;
+        }
+        let raw = fs::read_to_string(file).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        for (idx, line) in raw.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            assert!(
+                !code.contains("await_holding_lock") || code.contains("deny("),
+                "{rel}:{} must not suppress `clippy::await_holding_lock` (M2-03)",
+                idx.saturating_add(1)
+            );
+        }
+    }
+
+    // 2. Production `kernel` and `vm` sources must carry zero `!Send` interior mutability.
+    let mut prod_files = Vec::new();
+    collect_rs_files(&root.join("crates/kernel/src"), &mut prod_files);
+    collect_rs_files(&root.join("crates/vm/src"), &mut prod_files);
+    prod_files.sort();
+    for file in prod_files {
+        let rel = file.strip_prefix(&root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+        let raw = fs::read_to_string(&file).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let prod_part = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        for (idx, line) in prod_part.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for non_send in ["Rc", "RefCell", "Cell"] {
+                assert!(
+                    !contains_ident(code, non_send),
+                    "{rel}:{} uses `!Send` type `{non_send}` in VM/kernel code (M2-03)",
+                    idx.saturating_add(1)
+                );
+            }
+        }
+    }
+
+    // 3. `Host` owns the multi-thread worker pool and `run_vcpu_loops` spawns `0..os.vcpu_count()`
+    //    `vcpu_loop` tasks onto `os.host.worker_pool()`.
+    let host_rs = fs::read_to_string(root.join("crates/vm/src/host.rs"))
+        .unwrap_or_else(|e| panic!("read host.rs: {e}"));
+    assert!(
+        host_rs.contains("Builder::new_multi_thread()")
+            && host_rs.contains("pub(crate) fn worker_pool(&self) -> &Handle"),
+        "Host must own the shared multi-threaded Tokio worker pool (M2-03)"
+    );
+    let sched_rs = fs::read_to_string(root.join("crates/vm/src/scheduler.rs"))
+        .unwrap_or_else(|e| panic!("read scheduler.rs: {e}"));
+    assert!(
+        sched_rs.contains("for _ in 0..os.vcpu_count()")
+            && sched_rs.contains("join_set.spawn_on(")
+            && sched_rs.contains("os.host.worker_pool()"),
+        "run_vcpu_loops must spawn one `vcpu_loop` per vCPU onto `os.host.worker_pool()` (M2-03)"
     );
 }

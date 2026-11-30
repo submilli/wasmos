@@ -20,10 +20,14 @@ pub use crate::os_instance::Os;
 use crate::session::SessionInit;
 use crate::state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 
-/// Single OS runtime factory (`1 VM run = 1 Os + 1 vCPU`), backed by a shared [`Host`].
+/// Default number of vCPU scheduling loops spawned per [`Os`] (`docs/arch.md` §4.1; M2-03).
+pub const DEFAULT_OS_VCPUS: usize = 1;
+
+/// Guest OS runtime factory (`1 VM run = 1 Os + N vCPUs`), backed by a shared [`Host`].
 pub struct WasmOs {
     pub(crate) host: Arc<Host>,
     pub(crate) budget: Arc<MemoryBudget>,
+    pub(crate) vcpus: usize,
     pub(crate) store_limits: StoreResourceLimits,
     pub(crate) bins: BTreeMap<String, Module>,
     pub(crate) bin_bytes: BTreeMap<String, Arc<[u8]>>,
@@ -68,13 +72,14 @@ impl WasmOs {
         Ok(Self::with_host(host, memory_limit_bytes))
     }
 
-    /// Create a [`WasmOs`] instance sharing an existing [`Host`] (`Engine`, immutable `Linker`,
-    /// LRU `ModuleCache`, and epoch ticker).
+    /// Create a [`WasmOs`] instance sharing an existing [`Host`] (`Engine`, worker pool,
+    /// immutable `Linker`, LRU `ModuleCache`, and epoch ticker).
     #[must_use]
     pub fn with_host(host: Arc<Host>, memory_limit_bytes: u64) -> Self {
         Self {
             host,
             budget: MemoryBudget::new(memory_limit_bytes),
+            vcpus: DEFAULT_OS_VCPUS,
             store_limits: DEFAULT_PROCESS_STORE_LIMITS,
             bins: BTreeMap::new(),
             bin_bytes: BTreeMap::new(),
@@ -82,6 +87,20 @@ impl WasmOs {
             clock: Arc::new(HostClock::new()),
             active_os: Mutex::new(None),
         }
+    }
+
+    /// Configure the number of parallel vCPU loops spawned per [`Os`] run
+    /// (`docs/arch.md` §4.1, §4.2; `docs/arch-plan.md` M2-03).
+    #[must_use]
+    pub const fn with_vcpus(mut self, vcpus: usize) -> Self {
+        self.vcpus = vcpus;
+        self
+    }
+
+    /// Returns the configured vCPU count (`N`) for [`Os`] instances created by this [`WasmOs`].
+    #[must_use]
+    pub const fn vcpu_count(&self) -> usize {
+        self.vcpus
     }
 
     /// Returns the shared [`Host`] backing this [`WasmOs`].

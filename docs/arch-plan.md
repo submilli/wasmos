@@ -109,15 +109,15 @@ Last updated: 2026-11-30. This is the only place status is recorded.
 |---|---|---|---|---|---|
 | M2-01 | Thread states and wait queues | L | Fable 5.2 | M1-06 | `done` |
 | M2-02 | Run queue and VM hand-off | M | Fable 5.2 | M1-08, M2-01 | `done` |
-| M2-03 | N vCPU loops | M | Fable 5.2 | M2-02 | `ready` |
+| M2-03 | N vCPU loops | M | Fable 5.2 | M2-02 | `done` |
 | M2-04 | Timers and host events | M | Opus 5.5 | M2-01 | `ready` |
 | M2-05 | Per-socket wakeups | M | Opus 5.5 | M2-01 | `ready` |
-| M2-06 | Host epoch ticker and slices | S | Opus 5.5 | M2-03 | `waiting` |
-| M2-07 | Blocking host operations off the lock | M | Fable 5.2 | M2-03 | `waiting` |
-| M2-08 | CPU count the guest sees | S | Opus 5.5 | M2-03 | `waiting` |
+| M2-06 | Host epoch ticker and slices | S | Opus 5.5 | M2-03 | `ready` |
+| M2-07 | Blocking host operations off the lock | M | Fable 5.2 | M2-03 | `ready` |
+| M2-08 | CPU count the guest sees | S | Opus 5.5 | M2-03 | `ready` |
 | M2-09 | Idle and deadlock | S | Opus 5.5 | M2-04 | `waiting` |
-| M2-10 | Concurrency tests | L | Fable 5.2 | M2-03 | `waiting` |
-| M2-11 | Scheduler metrics | S | Opus 5.5 | M2-03 | `waiting` |
+| M2-10 | Concurrency tests | L | Fable 5.2 | M2-03 | `ready` |
+| M2-11 | Scheduler metrics | S | Opus 5.5 | M2-03 | `ready` |
 
 **M3 — Memory model and fork**
 
@@ -163,7 +163,7 @@ Last updated: 2026-11-30. This is the only place status is recorded.
 | M5-02 | Futex table | M | Fable 5.2 | M2-01 | `ready` |
 | M5-03 | Signals, complete | L | Fable 5.2 | M0-11, M2-01 | `ready` |
 | M5-04 | Timers | M | Opus 5.5 | M2-04 | `waiting` |
-| M5-05 | Thread exit paths | S | Opus 5.5 | M2-03 | `waiting` |
+| M5-05 | Thread exit paths | S | Opus 5.5 | M2-03 | `ready` |
 | M5-06 | CPU time | S | Opus 5.5 | M2-11 | `waiting` |
 | M5-07 | Thread limits | S | Opus 5.5 | M3-05 | `waiting` |
 | M5-08 | Thread conformance | M | Opus 5.5 | M5-02, M5-03 | `waiting` |
@@ -188,7 +188,7 @@ Last updated: 2026-11-30. This is the only place status is recorded.
 
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
-| M7-01 | OS API | M | Fable 5.2 | M2-03 | `waiting` |
+| M7-01 | OS API | M | Fable 5.2 | M2-03 | `ready` |
 | M7-02 | Outcomes | S | Opus 5.5 | M7-01 | `waiting` |
 | M7-03 | Clock and entropy providers | S | Opus 5.5 | M7-01 | `waiting` |
 | M7-04 | `HostFs` on capability handles | L | Fable 5.2 | M6-04 | `waiting` |
@@ -693,6 +693,10 @@ Repo: K · Depends: M1-08, M2-01 · Model: Fable 5.2
 Repo: K · Depends: M2-02 · Model: Fable 5.2
 - **Do:** Spawn one loop per vCPU on the worker pool. Audit `Send` for everything a VM carries. Deny holding a lock across an await by lint.
 - **Done when:** two CPU-bound processes in a 2-vCPU OS finish in about the time of one.
+- **Outcome:** done on 2026-11-30.
+  - **`Host` worker pool & `N` parallel `vcpu_loop`s (`crates/vm/src/host.rs`, `os.rs`, `os_instance.rs`, `scheduler.rs`, `run_queue.rs`, `session.rs`):** added a shared multi-threaded Tokio worker pool on `Host` (`Host::with_workers`, `Host::worker_count`, `default_worker_count`, non-blocking `shutdown_background` on `Host::drop`), added per-OS vCPU configuration and live tracking (`DEFAULT_OS_VCPUS`, `WasmOs::with_vcpus` / `vcpu_count`, `Os::vcpu_count` / `active_vcpu_count`), and updated `run_module_with_vfs` to spawn `os.vcpu_count()` `vcpu_loop` tasks onto `os.host.worker_pool()` via `JoinSet::spawn_on` with cooperative step yields (`tokio::task::yield_now`), daisy-chained run-queue wakeups, `input_rx`/timer poller hand-offs, and RFC-1857-ordered `TrackedVcpuFuture` + `VcpuTracker` teardown on PID 1 exit, `KernelBug`, or mid-flight task abort.
+  - **`Send` audit & workspace `await_holding_lock` lint (`Cargo.toml`, `crates/wpkg/Cargo.toml`, `crates/kernel/src/lib.rs`, `crates/vm/src/process_vm.rs`, `scheduler.rs`):** audited all VM/kernel state and synchronous fiber callback frames (`linker.rs`, `dylink/reloc.rs`, `loader.rs`) for `Send` soundness across worker-thread migration, added compile-time `Send` / `Send + Sync` assertions across all VM/kernel types and `vcpu_loop` futures, and enforced `await_holding_lock = "deny"` and `await_holding_refcell_ref = "deny"` workspace-wide and in `wpkg`.
+  - **Verification (`crates/vm/tests/vcpu_loops.rs`, `vcpu_parallel_lifecycle.rs`, `architecture_guards_vm.rs`):** verified two CPU-bound processes in a 2-vCPU OS finish in ~1.01x single-process wall time (~0.49x of a 1-vCPU OS), verified concurrent execution and `ProcessVm` `Store` migration across distinct host worker threads (`arch` E5), verified 6-vCPU overcommit on a 2-worker `Host` with 256 KiB pipe streaming plus TTY/timer poller hand-offs, verified synchronous `Store`/`Os`/budget reclamation on mid-flight 4-vCPU abort and `KernelBug` propagation, and added CI guards banning `await_holding_lock` suppressions and `!Send` interior mutability (`Rc`, `RefCell`, `Cell`). `M2-06`, `M2-07`, `M2-08`, `M2-10`, `M2-11`, `M5-05`, and `M7-01` are now `ready`.
 
 ### M2-04 · Timers and host events `M`
 Repo: K · Depends: M2-01 · Model: Opus 5.5

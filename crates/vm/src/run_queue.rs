@@ -13,13 +13,15 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::sync::Notify;
 use wasmos_kernel::sched::{ProcRunState, VmSchedHook};
 use wasmos_kernel::state::KernelState;
 
-use crate::error::KernelBug;
+use crate::error::{KernelBug, VmInputEvent};
+use crate::host::is_in_host_worker;
 use crate::os::Os;
 use crate::process_vm::ProcessVm;
 
@@ -43,6 +45,19 @@ pub(crate) enum PopAttempt {
     Park,
     /// The OS has finished or has no processes remaining.
     Stopped,
+}
+
+/// Outcome of parking a vCPU inside [`Os::wait_for_wakeup`], processed after dropping pinned
+/// `Notified` futures so wakeups never consume permits on an already-awake vCPU.
+pub(crate) enum WakeOutcome {
+    /// Woken by [`OsRunQueue`] or a timer deadline expiration.
+    Woke,
+    /// Received a host console/TTY input event (or `None` on channel EOF).
+    Input(Option<VmInputEvent>),
+    /// Signalled by `NetWakeQueue` for socket readiness.
+    Net,
+    /// All threads are blocked with no timers, live input, socket waiters, or running VMs.
+    IdleDeadlock,
 }
 
 #[derive(Default)]
@@ -129,6 +144,10 @@ impl OsRunQueue {
         self.lock_inner().stopped
     }
 
+    pub(crate) fn notify_one(&self) {
+        self.notify.notify_one();
+    }
+
     pub(crate) fn notify_all(&self) {
         self.notify.notify_waiters();
     }
@@ -160,11 +179,15 @@ impl OsRunQueue {
     /// Registers a newly constructed [`ProcessVm`] in [`VmRunState::Parked`] prior to calling
     /// [`KernelState::enqueue_runnable`] under the kernel lock.
     ///
-    /// Returns any displaced stale [`ProcessVm`] so callers can drop it outside [`Os::lock_kernel`].
+    /// Returns any displaced stale [`ProcessVm`] (or `proc_vm` itself if already stopped) so
+    /// callers can drop it outside [`Os::lock_kernel`].
     #[must_use]
     pub(crate) fn insert_parked(&self, proc_vm: Box<ProcessVm>) -> Option<Box<ProcessVm>> {
         let pid = proc_vm.pid;
         let mut g = self.lock_inner();
+        if g.stopped {
+            return Some(proc_vm);
+        }
         g.running.remove(&pid);
         g.queued_order.retain(|&q| q != pid);
         let prev_q = g.queued.remove(&pid);
@@ -176,7 +199,7 @@ impl OsRunQueue {
     /// from [`VmRunState::Queued`] to [`VmRunState::Running`].
     pub(crate) fn try_pop_next(&self, k: &mut KernelState) -> Option<(Box<ProcessVm>, i32)> {
         while let Some((pid, tid)) = k.pop_next_runnable_step() {
-            let taken = {
+            let (taken, more_queued) = {
                 let mut g = self.lock_inner();
                 if g.queued_order.front() == Some(&pid) {
                     g.queued_order.pop_front();
@@ -187,9 +210,12 @@ impl OsRunQueue {
                 if vm_opt.is_some() {
                     g.running.insert(pid);
                 }
-                vm_opt
+                (vm_opt, !g.queued_order.is_empty())
             };
             if let Some(proc_vm) = taken {
+                if more_queued {
+                    self.notify.notify_one();
+                }
                 return Some((proc_vm, tid));
             }
             k.finish_process_step(pid, tid);
@@ -204,6 +230,7 @@ impl OsRunQueue {
         &self,
         proc_vm: Box<ProcessVm>,
         new_state: ProcRunState,
+        has_timers: bool,
     ) -> Option<Box<ProcessVm>> {
         let pid = proc_vm.pid;
         let (displaced, notify_one, notify_all) = {
@@ -222,7 +249,7 @@ impl OsRunQueue {
                     let prev_q = g.queued.remove(&pid);
                     let prev_p = g.parked.insert(pid, proc_vm);
                     let idle = g.running.is_empty() && g.queued.is_empty();
-                    (prev_q.or(prev_p), false, idle)
+                    (prev_q.or(prev_p), !idle && has_timers, idle)
                 }
             }
         };
@@ -274,62 +301,78 @@ impl OsRunQueue {
                 PopAttempt::Park => {}
             }
 
-            let rq_notified = self.notify.notified();
-            tokio::pin!(rq_notified);
-            rq_notified.as_mut().enable();
+            let (wake_outcome, handoff_pollers) = {
+                let rq_notified = self.notify.notified();
+                tokio::pin!(rq_notified);
+                rq_notified.as_mut().enable();
 
-            let net_notified = os.net_wakes().notify_handle().notified();
-            tokio::pin!(net_notified);
-            net_notified.as_mut().enable();
+                let net_notified = os.net_wakes().notify_handle().notified();
+                tokio::pin!(net_notified);
+                net_notified.as_mut().enable();
 
-            let (rechecked, earliest_deadline, has_net_waiters, has_running_vms) = {
-                let mut k = os.lock_kernel()?;
-                k.flush_net_wakes();
-                let now = os.clock.now_instant();
-                if !k.timer_waiters.is_empty() {
-                    let _ = k.wake_expired_timers(now);
-                }
-                if self.is_stopped() {
-                    return Ok(None);
-                }
-                if let Some(step) = self.try_pop_next(&mut k) {
-                    (PopAttempt::Ready(step), None, false, false)
-                } else if k.processes.is_empty() {
-                    (PopAttempt::Stopped, None, false, false)
-                } else {
-                    let earliest = k.earliest_deadline();
-                    let net_waiters = k.net.has_active_waiters(|tid| {
-                        k.threads
-                            .get(&tid)
-                            .and_then(|t| k.processes.get(&t.pid))
-                            .is_some_and(|p| !p.stopped)
-                    });
-                    let running_vms = self.running_count() > 0;
-                    (PopAttempt::Park, earliest, net_waiters, running_vms)
-                }
-            };
+                let (rechecked, earliest_deadline, has_net_waiters, has_running_vms) = {
+                    let mut k = os.lock_kernel()?;
+                    k.flush_net_wakes();
+                    let now = os.clock.now_instant();
+                    if !k.timer_waiters.is_empty() {
+                        let _ = k.wake_expired_timers(now);
+                    }
+                    if self.is_stopped() {
+                        return Ok(None);
+                    }
+                    if let Some(step) = self.try_pop_next(&mut k) {
+                        (PopAttempt::Ready(step), None, false, false)
+                    } else if k.processes.is_empty() {
+                        (PopAttempt::Stopped, None, false, false)
+                    } else {
+                        let earliest = k.earliest_deadline();
+                        let net_waiters = k.net.has_active_waiters(|tid| {
+                            k.threads
+                                .get(&tid)
+                                .and_then(|t| k.processes.get(&t.pid))
+                                .is_some_and(|p| !p.stopped)
+                        });
+                        let running_vms = self.running_count() > 0;
+                        (PopAttempt::Park, earliest, net_waiters, running_vms)
+                    }
+                };
 
-            match rechecked {
-                PopAttempt::Ready(step) => return Ok(Some(step)),
-                PopAttempt::Stopped => {
-                    self.shutdown();
-                    return Ok(None);
+                match rechecked {
+                    PopAttempt::Ready(step) => return Ok(Some(step)),
+                    PopAttempt::Stopped => {
+                        self.shutdown();
+                        return Ok(None);
+                    }
+                    PopAttempt::Park => {}
                 }
-                PopAttempt::Park => {}
-            }
 
-            if !os
-                .wait_for_wakeup(
+                os.wait_for_wakeup(
                     rq_notified,
                     net_notified,
                     earliest_deadline,
                     has_net_waiters,
                     has_running_vms,
                 )
-                .await?
-            {
-                self.shutdown();
-                return Ok(None);
+                .await
+            };
+
+            match wake_outcome {
+                WakeOutcome::Woke => {}
+                WakeOutcome::Input(ev) => {
+                    if os.apply_recv_event(ev)? {
+                        self.notify_all();
+                    }
+                }
+                WakeOutcome::Net => {
+                    os.flush_net_waiters()?;
+                }
+                WakeOutcome::IdleDeadlock => {
+                    self.shutdown();
+                    return Ok(None);
+                }
+            }
+            if handoff_pollers && !self.is_stopped() {
+                self.notify_one();
             }
         }
     }
@@ -363,19 +406,85 @@ impl VmSchedHook for OsRunQueue {
     }
 }
 
-/// RAII session guard ensuring all `Parked` and `Queued` [`ProcessVm`]s in [`OsRunQueue`] are
-/// dropped on exit, error, or async cancellation so `StoreData -> Arc<Os>` cycles cannot leak.
-pub(crate) struct OsShutdownGuard<'a>(&'a Os);
+/// Coordinates deterministic reclamation of worker-pool `vcpu_loop` tasks on OS exit or mid-flight
+/// cancellation (`docs/arch-plan.md` M2-03), holding zero `Arc<Os>` references.
+pub(crate) struct VcpuTracker {
+    active: Mutex<usize>,
+    cvar: Condvar,
+}
+
+impl VcpuTracker {
+    #[must_use]
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: Mutex::new(0),
+            cvar: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn enter(self: &Arc<Self>) -> VcpuTaskGuard {
+        let mut g = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        *g = g.saturating_add(1);
+        drop(g);
+        VcpuTaskGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    pub(crate) fn wait_all_exited(&self) {
+        if is_in_host_worker() {
+            return;
+        }
+        let mut g = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        while *g > 0 {
+            let (next, res) = self
+                .cvar
+                .wait_timeout(g, Duration::from_secs(5))
+                .unwrap_or_else(PoisonError::into_inner);
+            g = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+pub(crate) struct VcpuTaskGuard {
+    tracker: Arc<VcpuTracker>,
+}
+
+impl Drop for VcpuTaskGuard {
+    fn drop(&mut self) {
+        let mut g = self
+            .tracker
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *g = g.saturating_sub(1);
+        if *g == 0 {
+            self.tracker.cvar.notify_all();
+        }
+    }
+}
+
+/// RAII session guard ensuring all `Parked`, `Queued`, and worker-held [`ProcessVm`]s are dropped
+/// on exit, error, or async cancellation so `StoreData -> Arc<Os>` cycles cannot leak.
+pub(crate) struct OsShutdownGuard<'a> {
+    os: &'a Os,
+    tracker: Arc<VcpuTracker>,
+}
 
 impl<'a> OsShutdownGuard<'a> {
     #[must_use]
-    pub(crate) const fn new(os: &'a Os) -> Self {
-        Self(os)
+    pub(crate) const fn new(os: &'a Os, tracker: Arc<VcpuTracker>) -> Self {
+        Self { os, tracker }
     }
 }
 
 impl Drop for OsShutdownGuard<'_> {
     fn drop(&mut self) {
-        self.0.sched.shutdown_all();
+        self.os.sched.shutdown_all();
+        self.os.engine().increment_epoch();
+        self.tracker.wait_all_exited();
     }
 }

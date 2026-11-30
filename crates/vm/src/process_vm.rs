@@ -10,11 +10,41 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
+use wasmos_kernel::state::{KernelState, ProcessEntry, ThreadEntry};
 use wasmtime::{Extern, Global, Instance, Memory, Module, Store};
 
 use crate::fault::{VmResult, classify_instantiation_error};
-use crate::os::Os;
-use crate::state::{DynamicProcessVm, StoreBudgetLimiter, StoreData};
+use crate::host::Host;
+use crate::loader::PreparedProcessVm;
+use crate::os::{Os, WasmOs};
+use crate::state::{DynamicProcessVm, LoadedDso, StoreBudgetLimiter, StoreData};
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send::<Store<StoreData>>();
+    assert_send::<StoreData>();
+    assert_send::<StoreBudgetLimiter>();
+    assert_send::<ProcessVm>();
+    assert_send::<ProcessVmParts>();
+    assert_send::<PreparedProcessVm>();
+    assert_send::<ThreadVm>();
+    assert_send::<PooledThreadInstance>();
+    assert_send::<DynamicProcessVm>();
+    assert_send::<LoadedDso>();
+    assert_send::<PostStep>();
+    assert_send::<KernelState>();
+    assert_send::<ProcessEntry>();
+    assert_send::<ThreadEntry>();
+
+    assert_send_sync::<Host>();
+    assert_send_sync::<Os>();
+    assert_send_sync::<WasmOs>();
+    assert_send_sync::<WaitQueue>();
+    assert_send_sync::<NetWakeQueue>();
+};
 
 pub(crate) const MAX_HOST_TO_WASM_ENTRY_DEPTH: usize = 128;
 

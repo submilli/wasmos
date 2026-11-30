@@ -74,6 +74,8 @@ pub struct Os {
     kernel: Mutex<KernelState>,
     pub(crate) sched: Arc<OsRunQueue>,
     pub(crate) budget: Arc<MemoryBudget>,
+    vcpus: usize,
+    active_vcpus: AtomicUsize,
     pub(crate) store_limits: StoreResourceLimits,
     pub(crate) host: Arc<Host>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -94,6 +96,7 @@ impl Os {
         kernel: KernelState,
         sched: Arc<OsRunQueue>,
         host: Arc<Host>,
+        vcpus: usize,
         store_limits: StoreResourceLimits,
         net_wakes: NetWakeQueue,
         input_rx: Option<mpsc::UnboundedReceiver<VmInputEvent>>,
@@ -108,6 +111,8 @@ impl Os {
             kernel: Mutex::new(kernel),
             sched,
             budget,
+            vcpus,
+            active_vcpus: AtomicUsize::new(0),
             store_limits,
             host,
             clock,
@@ -121,6 +126,26 @@ impl Os {
             live_stores: AtomicUsize::new(0),
             next_store_id: AtomicU64::new(1),
         }
+    }
+
+    /// Returns the configured vCPU count (`N`) for this [`Os`] (`docs/arch.md` §4.1, §4.2; M2-03).
+    #[must_use]
+    pub const fn vcpu_count(&self) -> usize {
+        self.vcpus
+    }
+
+    /// Returns the number of live `vcpu_loop` tasks currently executing or parked for this [`Os`].
+    #[must_use]
+    pub fn active_vcpu_count(&self) -> usize {
+        self.active_vcpus.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn note_vcpu_started(&self) {
+        self.active_vcpus.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn note_vcpu_stopped(&self) {
+        self.active_vcpus.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Returns this OS instance's explicit per-process `Store` resource count limits.
@@ -259,7 +284,8 @@ impl Os {
                 .processes
                 .get(&pid)
                 .map_or(ProcRunState::Parked, |p| p.run_state);
-            self.sched.checkin_after_step(proc_vm, new_state)
+            let has_timers = !k.timer_waiters.is_empty();
+            self.sched.checkin_after_step(proc_vm, new_state, has_timers)
         };
         drop(displaced);
         Ok(())

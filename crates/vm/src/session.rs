@@ -27,7 +27,7 @@ use wasmtime::Module;
 use crate::error::{KernelBug, RunOutput, VmInputEvent};
 use crate::loader::PreparedProcessVm;
 use crate::os::{Os, WasmOs};
-use crate::run_queue::{OsRunQueue, PopAttempt};
+use crate::run_queue::{OsRunQueue, PopAttempt, WakeOutcome};
 
 pub(crate) struct SessionInit<'a> {
     pub(crate) exe_path: &'a str,
@@ -208,6 +208,7 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
         kernel,
         sched,
         Arc::clone(&wasm_os.host),
+        wasm_os.vcpus,
         wasm_os.store_limits,
         net_wakes,
         input_rx,
@@ -282,13 +283,13 @@ fn apply_host_event(kernel: &mut KernelState, ev: VmInputEvent) {
 }
 
 impl Os {
-    fn flush_net_waiters(&self) -> Result<(), KernelBug> {
+    pub(crate) fn flush_net_waiters(&self) -> Result<(), KernelBug> {
         let mut kernel = self.lock_kernel()?;
         kernel.flush_net_wakes();
         Ok(())
     }
 
-    fn apply_recv_event(&self, ev: Option<VmInputEvent>) -> Result<bool, KernelBug> {
+    pub(crate) fn apply_recv_event(&self, ev: Option<VmInputEvent>) -> Result<bool, KernelBug> {
         let mut kernel = self.lock_kernel()?;
         if let Some(ev) = ev {
             apply_host_event(&mut kernel, ev);
@@ -362,7 +363,7 @@ impl Os {
         earliest_deadline: Option<Instant>,
         has_net_waiters: bool,
         has_running_vms: bool,
-    ) -> Result<bool, KernelBug> {
+    ) -> (WakeOutcome, bool) {
         let now = self.clock.now_instant();
         let mut rx_guard = if self.has_live_input() {
             self.input_rx().try_lock().ok()
@@ -370,45 +371,48 @@ impl Os {
             None
         };
         let rx_opt = rx_guard.as_mut().and_then(|g| g.as_mut());
+        let had_rx_guard = rx_opt.is_some();
+        let had_deadline = earliest_deadline.is_some();
 
-        let mut disconnected = false;
-        match (rx_opt, earliest_deadline) {
+        let outcome = match (rx_opt, earliest_deadline) {
             (Some(rx), Some(dl)) => tokio::select! {
-                () = rq_notified => {}
-                ev = rx.recv() => { disconnected = self.apply_recv_event(ev)?; }
-                () = net_notified => { self.flush_net_waiters()?; }
-                () = tokio::time::sleep(dl.saturating_duration_since(now)) => {}
+                () = rq_notified => WakeOutcome::Woke,
+                ev = rx.recv() => WakeOutcome::Input(ev),
+                () = net_notified => WakeOutcome::Net,
+                () = tokio::time::sleep(dl.saturating_duration_since(now)) => WakeOutcome::Woke,
             },
             (Some(rx), None) => tokio::select! {
-                () = rq_notified => {}
-                ev = rx.recv() => { disconnected = self.apply_recv_event(ev)?; }
-                () = net_notified => { self.flush_net_waiters()?; }
+                () = rq_notified => WakeOutcome::Woke,
+                ev = rx.recv() => WakeOutcome::Input(ev),
+                () = net_notified => WakeOutcome::Net,
             },
             (None, Some(dl)) => tokio::select! {
-                () = rq_notified => {}
-                () = net_notified => { self.flush_net_waiters()?; }
-                () = tokio::time::sleep(dl.saturating_duration_since(now)) => {}
+                () = rq_notified => WakeOutcome::Woke,
+                () = net_notified => WakeOutcome::Net,
+                () = tokio::time::sleep(dl.saturating_duration_since(now)) => WakeOutcome::Woke,
             },
             (None, None) => {
                 if has_net_waiters || has_running_vms || self.has_live_input() {
                     tokio::select! {
-                        () = rq_notified => {}
-                        () = net_notified => { self.flush_net_waiters()?; }
+                        () = rq_notified => WakeOutcome::Woke,
+                        () = net_notified => WakeOutcome::Net,
                     }
                 } else {
-                    return Ok(false);
+                    return (WakeOutcome::IdleDeadlock, false);
                 }
             }
-        }
+        };
 
-        if disconnected {
-            if let Some(mut guard) = rx_guard {
+        if matches!(outcome, WakeOutcome::Input(None)) {
+            if let Some(mut guard) = rx_guard.take() {
                 *guard = None;
             }
             self.clear_live_input();
-            self.sched.notify_all();
         }
-        Ok(true)
+        drop(rx_guard);
+
+        let handoff = (had_rx_guard && self.has_live_input()) || had_deadline;
+        (outcome, handoff)
     }
 }
 

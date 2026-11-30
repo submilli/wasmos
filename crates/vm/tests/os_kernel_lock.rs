@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use wasmos_abi::Errno;
 use wasmos_abi::signal::{SS_ONSTACK, StackT};
 use wasmos_kernel::entropy::Entropy;
+use wasmos_kernel::sched::ProcRunState;
 use wasmos_kernel::signal::SIGKILL;
 
 struct LockObservingEntropy {
@@ -146,26 +147,56 @@ fn kernel_lock_is_released_before_blocking_suspension() {
     let os_for_driver = Arc::clone(&wasm_os);
     let out = rt.block_on(async {
         let feeder = tokio::spawn(async move {
+            let mut ticks = 0_u32;
             loop {
+                ticks = ticks.saturating_add(1);
+                assert!(
+                    ticks < 2_500,
+                    "kernel lock must not be held across fiber suspension / wakeup wait"
+                );
                 if let Some(os) = os_for_driver.active_os() {
-                    // While the guest fiber is suspended in `SYS_read`, `is_kernel_locked()`
-                    // must be false and `lock_kernel()` must succeed immediately.
-                    assert!(
-                        !os.is_kernel_locked(),
-                        "kernel lock must not be held across fiber suspension / wakeup wait"
-                    );
-                    let blocked_on_tty = {
-                        let k = os
-                            .lock_kernel()
-                            .unwrap_or_else(|e| panic!("lock_kernel: {e}"));
-                        k.threads
-                            .get(&1)
-                            .is_some_and(|t| t.is_waiting_on(&k.tty_wq))
-                    };
-                    if blocked_on_tty {
-                        let _ = in_tx.send(VmInputEvent::Input(b"LOCK\n".to_vec()));
-                        let _ = in_tx.send(VmInputEvent::Eof);
-                        break;
+                    // `vcpu_loop` runs on `Host`'s worker pool (`M2-03`), so skip transient
+                    // synchronous critical sections before PID 1 finishes parking on `tty_wq`
+                    // without ever blocking indefinitely on a leaked lock.
+                    if !os.is_kernel_locked() {
+                        let blocked_and_parked = {
+                            let k = os
+                                .lock_kernel()
+                                .unwrap_or_else(|e| panic!("lock_kernel: {e}"));
+                            k.threads
+                                .get(&1)
+                                .is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                                && k.processes
+                                    .get(&1)
+                                    .is_some_and(|p| p.run_state == ProcRunState::Parked)
+                        };
+                        if blocked_and_parked {
+                            // Let the worker-pool `vcpu_loop` enter `wait_for_wakeup`, then
+                            // confirm `is_kernel_locked()` stays false and `lock_kernel()`
+                            // succeeds while the guest fiber remains suspended in `SYS_read`.
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            let mut wait_spins = 0_u32;
+                            while os.is_kernel_locked() {
+                                wait_spins = wait_spins.saturating_add(1);
+                                assert!(
+                                    wait_spins < 500,
+                                    "kernel lock must not be held across fiber suspension / wakeup wait"
+                                );
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                            let still_blocked = {
+                                let k = os
+                                    .lock_kernel()
+                                    .unwrap_or_else(|e| panic!("lock_kernel: {e}"));
+                                k.threads
+                                    .get(&1)
+                                    .is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                            };
+                            assert!(still_blocked, "PID 1 must still be blocked on tty_wq");
+                            let _ = in_tx.send(VmInputEvent::Input(b"LOCK\n".to_vec()));
+                            let _ = in_tx.send(VmInputEvent::Eof);
+                            break;
+                        }
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;

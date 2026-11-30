@@ -1,20 +1,25 @@
-//! Host-level shared runtime (`Engine`, immutable `Linker`, LRU `ModuleCache`, epoch ticker)
-//! (`docs/arch.md` §3.2, §3.4, §13.1; `docs/arch-plan.md` M1-07).
+//! Host-level shared runtime (`Engine`, worker pool, immutable `Linker`, LRU `ModuleCache`,
+//! epoch ticker) (`docs/arch.md` §1, §3.2, §3.4, §4.2, §13.1; `docs/arch-plan.md` M1-07, M2-03).
 //!
-//! Upholds `docs/arch.md` §3.4:
+//! Upholds `docs/arch.md` §3.4 & §4.2:
 //! - One immutable [`Linker`] holding host syscall functions is constructed once at [`Host`]
 //!   start-up and shared across every process of every [`crate::Os`].
 //! - Compiled modules are cached at the [`Host`] level, keyed by `(content_sha256,
 //!   engine_config_hash)`, with a byte budget and LRU eviction.
+//! - Every [`crate::Os`] spawns its `vcpu_loop` tasks onto [`Host`]'s shared multi-threaded Tokio
+//!   worker pool so multiple processes execute in parallel across host worker threads.
 
 #![forbid(unsafe_code)]
 
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+use tokio::runtime::{Handle, Runtime};
 use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, PAGE_SIZE, TargetHeader};
 use wasmtime::{Config, Engine, Linker, Module, ModuleVersionStrategy};
 
@@ -32,14 +37,37 @@ const ENGINE_MAX_WASM_STACK: usize = 8 << 20;
 const ENGINE_ASYNC_STACK_SIZE: usize = 16 << 20;
 const ENGINE_GC_HEAP_RESERVATION: u64 = 512 << 20;
 
-/// Process-wide host runtime shared across every [`crate::Os`] (`docs/arch.md` §3.2, §3.4).
+thread_local! {
+    static IN_HOST_WORKER: AtomicBool = const { AtomicBool::new(false) };
+}
+
+/// Returns `true` when called from a thread inside a [`Host`] worker pool.
+#[must_use]
+pub(crate) fn is_in_host_worker() -> bool {
+    IN_HOST_WORKER.with(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Default [`Host`] worker-pool thread count (`available_parallelism`, at least `2`).
+#[must_use]
+pub fn default_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(4)
+        .max(2)
+}
+
+/// Process-wide host runtime shared across every [`crate::Os`] (`docs/arch.md` §1, §3.2, §3.4,
+/// §4.2).
 ///
-/// Owns the Wasmtime [`Engine`], the single immutable host-function [`Linker`], the
-/// byte-budgeted LRU [`ModuleCache`], the optional uncompressed `.cwasm` disk cache, and the
-/// epoch ticker thread.
+/// Owns the Wasmtime [`Engine`], the multi-threaded Tokio worker pool, the single immutable
+/// host-function [`Linker`], the byte-budgeted LRU [`ModuleCache`], the optional uncompressed
+/// `.cwasm` disk cache, and the epoch ticker thread.
 pub struct Host {
     engine: Engine,
     task_size: u64,
+    workers: usize,
+    worker_handle: Handle,
+    worker_pool: Option<Runtime>,
     engine_config_hash: [u8; 32],
     linker: Linker<StoreData>,
     module_cache: ModuleCache,
@@ -52,6 +80,9 @@ impl Drop for Host {
         if let Ok(mut st) = self.ticker.state.lock() {
             st.shutdown = true;
             self.ticker.cvar.notify_all();
+        }
+        if let Some(pool) = self.worker_pool.take() {
+            pool.shutdown_background();
         }
     }
 }
@@ -145,11 +176,28 @@ impl Host {
         module_cache_bytes: usize,
         task_size_bytes: u64,
     ) -> Result<Self, KernelError> {
+        Self::with_workers(
+            cache_dir,
+            module_cache_bytes,
+            task_size_bytes,
+            default_worker_count(),
+        )
+    }
+
+    /// Creates a [`Host`] with an explicit multi-threaded worker-pool size (`workers`),
+    /// per-process `task_size_bytes`, in-memory `module_cache_bytes`, and optional on-disk cache.
+    pub fn with_workers(
+        cache_dir: Option<&Path>,
+        module_cache_bytes: usize,
+        task_size_bytes: u64,
+        workers: usize,
+    ) -> Result<Self, KernelError> {
         let version = cache_module_version();
         Self::build(
             cache_dir,
             module_cache_bytes,
             task_size_bytes,
+            workers,
             &version,
             DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES,
         )
@@ -167,6 +215,7 @@ impl Host {
             cache_dir,
             module_cache_bytes,
             task_size_bytes,
+            default_worker_count(),
             module_version,
             disk_cache_max_bytes,
         )
@@ -176,15 +225,33 @@ impl Host {
         cache_dir: Option<&Path>,
         module_cache_bytes: usize,
         task_size_bytes: u64,
+        workers: usize,
         module_version: &str,
         disk_cache_max_bytes: u64,
     ) -> Result<Self, KernelError> {
+        if workers == 0 {
+            return Err(KernelError::Guest(GuestFault::invalid_binary(
+                Errno::Einval,
+                "Host worker pool size (`workers`) must be at least 1",
+            )));
+        }
         if task_size_bytes < PAGE_SIZE || (task_size_bytes & PAGE_SIZE.saturating_sub(1)) != 0 {
             return Err(KernelError::Guest(GuestFault::invalid_binary(
                 Errno::Einval,
                 format!("task_size ({task_size_bytes} bytes) must be a non-zero multiple of {PAGE_SIZE}"),
             )));
         }
+
+        let worker_pool = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .thread_name("wasmos-worker")
+            .on_thread_start(|| {
+                IN_HOST_WORKER.with(|flag| flag.store(true, Ordering::Relaxed));
+            })
+            .enable_all()
+            .build()
+            .map_err(|e| KernelBug::Host(format!("failed to build Host worker pool: {e}")))?;
+        let worker_handle = worker_pool.handle().clone();
 
         let mut cfg = Config::new();
         cfg.wasm_memory64(true);
@@ -243,6 +310,9 @@ impl Host {
         Ok(Self {
             engine,
             task_size: task_size_bytes,
+            workers,
+            worker_handle,
+            worker_pool: Some(worker_pool),
             engine_config_hash,
             linker,
             module_cache,
@@ -255,6 +325,18 @@ impl Host {
     #[must_use]
     pub const fn task_size(&self) -> u64 {
         self.task_size
+    }
+
+    /// Returns the number of host threads in this [`Host`]'s shared worker pool.
+    #[must_use]
+    pub const fn worker_count(&self) -> usize {
+        self.workers
+    }
+
+    /// Returns a handle to this [`Host`]'s shared multi-threaded Tokio worker pool.
+    #[must_use]
+    pub(crate) fn worker_pool(&self) -> &Handle {
+        &self.worker_handle
     }
 
     /// Parses `submilli.target`, validates ABI v2 imports, and compiles (or retrieves from the

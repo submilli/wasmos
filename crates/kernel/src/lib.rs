@@ -1,5 +1,8 @@
 //! `wasmos-kernel`: `#![forbid(unsafe_code)]`, zero-panic Linux-compatible WebAssembly OS kernel.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::await_holding_lock)]
+
 pub mod budget;
 pub mod clock;
 pub mod dylink;

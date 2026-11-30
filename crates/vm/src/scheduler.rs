@@ -1,19 +1,27 @@
-//! vCPU loop iterating over [`Os`]'s [`crate::run_queue::OsRunQueue`] of per-process
-//! [`ProcessVm`]s (`docs/arch.md` §3.3, §3.5, §4.2, §4.3, §4.4, §4.7; `docs/arch-plan.md`
-//! M1-08, M2-01, M2-02).
+//! Parallel vCPU loops iterating over [`Os`]'s [`crate::run_queue::OsRunQueue`] of per-process
+//! [`ProcessVm`]s on [`crate::Host`]'s worker pool (`docs/arch.md` §3.3, §3.5, §4.1–§4.4, §4.7;
+//! `docs/arch-plan.md` M1-08, M2-01, M2-02, M2-03).
 //!
-//! Upholds `docs/arch.md` §3.5, §4.3 & §4.4:
+//! Upholds `docs/arch.md` §3.5, §4.2, §4.3 & §4.4:
+//! - An [`Os`] configured with `N` vCPUs spawns `N` [`vcpu_loop`] tasks onto [`crate::Host`]'s
+//!   shared multi-threaded worker pool; at most `N` [`ProcessVm`]s execute simultaneously, and
+//!   threads of a single process never execute in parallel because a [`ProcessVm`] is owned by
+//!   value on at most one vCPU at a time.
 //! - Every scheduler and lifecycle function inside the run loop returns
 //!   `Result<StepControl, KernelBug>` (via [`PostStep`]) — guest traps, uncaught exceptions, bad
 //!   `execve`s, and budget refusals are resolved per process and can never escape the scheduler.
-//! - Each live process executes inside its own `wasmtime::Store<StoreData>` owned by [`ProcessVm`].
 //! - [`Os::lock_kernel`] is acquired only in bounded synchronous blocks and never held while guest
 //!   Wasm runs or across any `.await` point (Invariant I5).
 
 #![forbid(unsafe_code)]
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
+use tokio::task::JoinSet;
+use wasmos_abi::Errno;
 use wasmos_kernel::signal::{
     DefaultSignalAction, SIG_DFL, SIGKILL, SIGSTOP, default_action, sig_bit,
 };
@@ -23,7 +31,7 @@ use wasmtime::FiberStep;
 
 use crate::dylink::dlfcn::{handle_dlfcn_request, handle_dlopen_request};
 use crate::dylink::{activate_thread_before_step, save_thread_after_step};
-use crate::error::{KernelBug, KernelError, RunOutput};
+use crate::error::{GuestFault, KernelBug, KernelError, RunOutput};
 use crate::fault::{
     StepControl, VmError, classify_wasm_exec_error, clear_pending_wasm_exception,
     take_if_kernel_bug,
@@ -37,7 +45,7 @@ use crate::linker::prepare_step;
 use crate::loader::spawn_image_into_new_store;
 use crate::os::{Os, WasmOs};
 use crate::process_vm::{PostStep, ProcessVm};
-use crate::run_queue::OsShutdownGuard;
+use crate::run_queue::{OsShutdownGuard, VcpuTaskGuard, VcpuTracker};
 use crate::session::{SessionBootstrap, SessionInit, build_os, collect_run_output, register_pid1};
 use crate::state::EpochRunGuard;
 
@@ -107,6 +115,7 @@ async fn step_process_vm(
         PostStep::ProcessExited { pid1_exited } => {
             if pid1_exited {
                 os.sched.shutdown();
+                os.engine().increment_epoch();
                 Ok(StepControl::ExitPid1)
             } else {
                 Ok(StepControl::Continue)
@@ -259,19 +268,122 @@ async fn handle_post_step(
 }
 
 /// Single vCPU scheduling loop over [`Os`]'s [`crate::run_queue::OsRunQueue`]
-/// (`docs/arch.md` §4.2; `docs/arch-plan.md` M2-02).
+/// (`docs/arch.md` §4.2; `docs/arch-plan.md` M2-02, M2-03).
 pub(crate) async fn vcpu_loop(os: Arc<Os>) -> Result<(), KernelBug> {
-    loop {
-        let Some((proc_vm, tid)) = os.sched.next(&os).await? else {
-            return Ok(());
-        };
-        if matches!(
-            step_process_vm(&os, proc_vm, tid).await?,
-            StepControl::ExitPid1
-        ) {
-            return Ok(());
+    let res: Result<(), KernelBug> = async {
+        loop {
+            let Some((proc_vm, tid)) = os.sched.next(&os).await? else {
+                return Ok(());
+            };
+            if matches!(
+                step_process_vm(&os, proc_vm, tid).await?,
+                StepControl::ExitPid1
+            ) {
+                return Ok(());
+            }
+            tokio::task::yield_now().await;
         }
     }
+    .await;
+    if res.is_err() {
+        os.sched.shutdown();
+        os.engine().increment_epoch();
+    }
+    res
+}
+
+struct OsActiveVcpuGuard(Arc<Os>);
+
+impl Drop for OsActiveVcpuGuard {
+    fn drop(&mut self) {
+        self.0.note_vcpu_stopped();
+    }
+}
+
+type BoxedVcpuFuture = Pin<Box<dyn Future<Output = Result<(), KernelBug>> + Send>>;
+
+struct TrackedVcpuFuture {
+    // Field drop order is load-bearing (RFC 1857): `inner` drops FIRST (releasing any checked-out
+    // `ProcessVm` and its `Store`), `_os_vcpu` drops SECOND (decrementing `active_vcpus` and
+    // releasing this task's `Arc<Os>`), and `_tracker` drops LAST (signalling `VcpuTracker`).
+    inner: Option<BoxedVcpuFuture>,
+    _os_vcpu: OsActiveVcpuGuard,
+    _tracker: VcpuTaskGuard,
+}
+
+impl Future for TrackedVcpuFuture {
+    type Output = Result<(), KernelBug>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let me = self.as_mut().get_mut();
+        let Some(fut) = me.inner.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        match fut.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(out) => {
+                me.inner = None;
+                Poll::Ready(out)
+            }
+        }
+    }
+}
+
+fn assert_vcpu_future_send<F: Future<Output = Result<(), KernelBug>> + Send + 'static>(_: &F) {}
+
+const _: fn(Arc<Os>, Arc<VcpuTracker>) = |os, tracker| {
+    let fut = vcpu_loop(Arc::clone(&os));
+    assert_vcpu_future_send(&fut);
+    let tracked = TrackedVcpuFuture {
+        inner: Some(Box::pin(fut)),
+        _os_vcpu: OsActiveVcpuGuard(os),
+        _tracker: tracker.enter(),
+    };
+    assert_vcpu_future_send(&tracked);
+};
+
+/// Spawns `os.vcpu_count()` parallel [`vcpu_loop`] tasks onto [`crate::Host`]'s worker pool and
+/// awaits completion (`docs/arch.md` §4.1, §4.2; `docs/arch-plan.md` M2-03).
+async fn run_vcpu_loops(os: &Arc<Os>, tracker: &Arc<VcpuTracker>) -> Result<(), KernelBug> {
+    let mut join_set = JoinSet::new();
+    let handle = os.host.worker_pool();
+    for _ in 0..os.vcpu_count() {
+        os.note_vcpu_started();
+        let tracker_guard = tracker.enter();
+        let task_os = Arc::clone(os);
+        let fut = TrackedVcpuFuture {
+            inner: Some(Box::pin(vcpu_loop(Arc::clone(&task_os)))),
+            _os_vcpu: OsActiveVcpuGuard(task_os),
+            _tracker: tracker_guard,
+        };
+        join_set.spawn_on(fut, handle);
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(bug)) => {
+                os.sched.shutdown();
+                os.engine().increment_epoch();
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Err(bug);
+            }
+            Err(join_err) => {
+                os.sched.shutdown();
+                os.engine().increment_epoch();
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                let msg = if join_err.is_panic() {
+                    "vCPU worker task panicked"
+                } else {
+                    "vCPU worker task cancelled unexpectedly"
+                };
+                return Err(KernelBug::Invariant(msg));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl WasmOs {
@@ -279,10 +391,17 @@ impl WasmOs {
         &self,
         mut init: SessionInit<'_>,
     ) -> Result<RunOutput, KernelError> {
+        if self.vcpus == 0 {
+            return Err(KernelError::Guest(GuestFault::invalid_binary(
+                Errno::Einval,
+                "OS vCPU count (`vcpus`) must be at least 1",
+            )));
+        }
         let _epoch_guard = EpochRunGuard::enter(Arc::clone(self.host.ticker()));
 
         let SessionBootstrap { os, root_fds } = build_os(self, &mut init);
-        let _shutdown_guard = OsShutdownGuard::new(&os);
+        let tracker = VcpuTracker::new();
+        let _shutdown_guard = OsShutdownGuard::new(&os, Arc::clone(&tracker));
         let (norm_exe, norm_cwd) = (
             normalize_lexical(init.exe_path),
             normalize_lexical(init.workdir),
@@ -300,7 +419,7 @@ impl WasmOs {
         .await?;
         register_pid1(&os, &init, root_fds, prepared_pid1)?;
 
-        vcpu_loop(Arc::clone(&os)).await?;
+        run_vcpu_loops(&os, &tracker).await?;
 
         Ok(collect_run_output(&os)?)
     }

@@ -20,6 +20,8 @@ unimplemented = "deny"
 unreachable = "deny"
 indexing_slicing = "deny"
 arithmetic_side_effects = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
 
 [patch.crates-io]
 wasmtime = { path = "vendor/wasmtime-49.0.6" }
