@@ -241,29 +241,28 @@ impl Wpkg {
             }
 
             let _ = writeln!(out, "Pulling {} ({}) ...", item.name, pull_ref);
-            let pulled = self
-                .oci
-                .pull_package(&item.name, &pull_ref, Some(target_abi))?;
-            if let Some(entry) = index_entry {
-                if item.tag.is_none()
-                    && !entry.layer_digest.is_empty()
-                    && pulled.layer_digest != entry.layer_digest
-                {
-                    return Err(format!(
-                        "layer digest mismatch for `{}`: index expects {}, got {}",
-                        item.name, entry.layer_digest, pulled.layer_digest
-                    ));
-                }
-            }
-            self.db
-                .verify_tar_gz_abi(&item.name, &pulled.layer_tar_gz, target_abi)?;
+            let expected_layer = index_entry
+                .filter(|_| item.tag.is_none())
+                .map(|e| e.layer_digest.as_str())
+                .filter(|s| !s.is_empty());
+            let pulled = self.oci.open_package_stream(
+                &item.name,
+                &pull_ref,
+                Some(target_abi),
+                expected_layer,
+            )?;
 
             let old_files = installed_map
                 .get(&item.name)
                 .map(|p| p.files.clone())
                 .unwrap_or_default();
 
-            let (files, embedded) = self.db.extract_tar_gz(&pulled.layer_tar_gz)?;
+            let (files, embedded) = self.db.install_tar_gz_stream(
+                &item.name,
+                target_abi,
+                &pulled.layer_digest,
+                pulled.reader,
+            )?;
 
             if !old_files.is_empty() {
                 let new_set: BTreeSet<&str> = files.iter().map(String::as_str).collect();

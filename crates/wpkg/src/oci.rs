@@ -4,7 +4,7 @@
 //! selection, `org.wasmos.abi` enforcement, and SHA-256 digest verification.
 
 use std::env;
-use std::io::{Cursor, Read};
+use std::io::Read;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
@@ -14,7 +14,9 @@ use sha2::{Digest, Sha256};
 use tar::Archive;
 
 use crate::model::{OciManifest, PackageIndex, ABI_LABEL_KEY, LEGACY_ABI_MAJOR};
-use crate::transport::{RegistryTransport, TransportResponse, UreqTransport};
+use crate::transport::{
+    hex_lower, HashingLimitReader, RegistryTransport, TransportResponse, UreqTransport,
+};
 
 const MAX_MANIFEST_BYTES: u64 = 8 << 20;
 const MAX_LAYER_BYTES: u64 = 512 << 20;
@@ -33,6 +35,16 @@ pub struct PulledPackage {
     pub layer_digest: String,
     pub abi_major: Option<u32>,
     pub layer_tar_gz: Vec<u8>,
+}
+
+/// Streaming OCI package layer handle (manifest & ABI already verified; call
+/// `reader.finish_and_verify(&layer_digest, ...)` after consuming the stream).
+pub struct PulledPackageStream {
+    pub image_ref: String,
+    pub manifest_digest: String,
+    pub layer_digest: String,
+    pub abi_major: Option<u32>,
+    pub reader: HashingLimitReader,
 }
 
 /// Client for pulling packages and the package index from an OCI registry.
@@ -76,50 +88,58 @@ impl OciClient {
         &self.org
     }
 
-    /// Pulls `<registry>/<org>/index:v<abi_major>` and extracts & validates `index.json`.
+    /// Pulls `<registry>/<org>/index:v<abi_major>` and streams & validates `index.json`.
     pub fn fetch_index(&self, abi_major: u32) -> Result<PackageIndex, String> {
         let tag = format!("v{abi_major}");
-        let pulled = self.pull_package("index", &tag, Some(abi_major))?;
-        let gz = GzDecoder::new(Cursor::new(&pulled.layer_tar_gz));
+        let pulled = self.open_package_stream("index", &tag, Some(abi_major), None)?;
+        let gz = GzDecoder::new(pulled.reader);
         let mut archive = Archive::new(gz);
-        let entries = archive
-            .entries()
-            .map_err(|e| format!("failed to read index archive: {e}"))?;
-        for entry_res in entries {
-            let mut entry =
-                entry_res.map_err(|e| format!("corrupt tar entry in index archive: {e}"))?;
-            let path = entry
-                .path()
-                .map_err(|e| format!("invalid path in index archive: {e}"))?;
-            let name = path.to_string_lossy();
-            let clean = name.trim_start_matches("./").trim_start_matches('/');
-            if clean == "index.json" {
-                let mut raw = Vec::new();
-                entry
-                    .read_to_end(&mut raw)
-                    .map_err(|e| format!("failed reading index.json: {e}"))?;
-                let index: PackageIndex = serde_json::from_slice(&raw)
-                    .map_err(|e| format!("failed parsing index.json: {e}"))?;
-                if index.abi != abi_major {
-                    return Err(format!(
-                        "ABI mismatch: package index declares ABI v{}, expected ABI v{abi_major}",
-                        index.abi
-                    ));
+        let mut found: Option<PackageIndex> = None;
+        {
+            let entries = archive
+                .entries()
+                .map_err(|e| format!("failed to read index archive: {e}"))?;
+            for entry_res in entries {
+                let mut entry =
+                    entry_res.map_err(|e| format!("corrupt tar entry in index archive: {e}"))?;
+                let path = entry
+                    .path()
+                    .map_err(|e| format!("invalid path in index archive: {e}"))?;
+                let name = path.to_string_lossy();
+                let clean = name.trim_start_matches("./").trim_start_matches('/');
+                if clean == "index.json" {
+                    let mut raw = Vec::new();
+                    entry
+                        .read_to_end(&mut raw)
+                        .map_err(|e| format!("failed reading index.json: {e}"))?;
+                    let index: PackageIndex = serde_json::from_slice(&raw)
+                        .map_err(|e| format!("failed parsing index.json: {e}"))?;
+                    if index.abi != abi_major {
+                        return Err(format!(
+                            "ABI mismatch: package index declares ABI v{}, expected ABI v{abi_major}",
+                            index.abi
+                        ));
+                    }
+                    found = Some(index);
+                    break;
                 }
-                return Ok(index);
             }
         }
-        Err("index archive did not contain `index.json`".to_string())
+        let reader = archive.into_inner().into_inner();
+        reader.finish_and_verify(&pulled.layer_digest, "index blob")?;
+        found.ok_or_else(|| "index archive did not contain `index.json`".to_string())
     }
 
-    /// Pulls `<registry>/<org>/<name>:<tag>` (or `@sha256:...` digest), enforces
-    /// `org.wasmos.abi == expected_abi` when provided, and verifies manifest & layer digests.
-    pub fn pull_package(
+    /// Opens a streaming `<registry>/<org>/<name>:<tag>` (or `@sha256:...` digest) layer,
+    /// enforcing manifest digest, `org.wasmos.abi == expected_abi`, and optional
+    /// `expected_layer_digest` before reading the compressed blob.
+    pub fn open_package_stream(
         &self,
         name: &str,
         tag_or_digest: &str,
         expected_abi: Option<u32>,
-    ) -> Result<PulledPackage, String> {
+        expected_layer_digest: Option<&str>,
+    ) -> Result<PulledPackageStream, String> {
         let repo = format!("{}/{}", self.org, name);
         let mut auth_header: Option<String> = None;
 
@@ -198,18 +218,58 @@ impl OciClient {
                 "unsupported zstd layer in package {repo} ({tag_or_digest}) (expected gzip tar)"
             ));
         }
+        if let Some(want_layer) = expected_layer_digest {
+            if !want_layer.is_empty() && layer.digest != want_layer {
+                return Err(format!(
+                    "layer digest mismatch for `{name}`: index expects {want_layer}, got {}",
+                    layer.digest
+                ));
+            }
+        }
 
-        let blob = self.fetch_blob_verified(&repo, &layer.digest, &mut auth_header)?;
+        let resp = self.get_with_auth(
+            &repo,
+            &format!("blobs/{}", layer.digest),
+            "*/*",
+            &mut auth_header,
+        )?;
         let image_ref = if tag_or_digest.starts_with("sha256:") {
             format!("{}/{repo}@{tag_or_digest}", self.registry)
         } else {
             format!("{}/{repo}:{tag_or_digest}", self.registry)
         };
-        Ok(PulledPackage {
+        Ok(PulledPackageStream {
             image_ref,
             manifest_digest,
             layer_digest: layer.digest.clone(),
             abi_major,
+            reader: HashingLimitReader::new(resp.body, MAX_LAYER_BYTES),
+        })
+    }
+
+    /// Pulls `<registry>/<org>/<name>:<tag>` (or `@sha256:...` digest) into memory,
+    /// verifying manifest & layer digests. Prefer [`Self::open_package_stream`] for
+    /// large packages to avoid buffering the compressed tarball in RAM.
+    pub fn pull_package(
+        &self,
+        name: &str,
+        tag_or_digest: &str,
+        expected_abi: Option<u32>,
+    ) -> Result<PulledPackage, String> {
+        let mut pulled = self.open_package_stream(name, tag_or_digest, expected_abi, None)?;
+        let mut blob = Vec::new();
+        pulled
+            .reader
+            .read_to_end(&mut blob)
+            .map_err(|e| format!("failed downloading blob {}: {e}", pulled.layer_digest))?;
+        pulled
+            .reader
+            .finish_and_verify(&pulled.layer_digest, &format!("{}/{name} blob", self.org))?;
+        Ok(PulledPackage {
+            image_ref: pulled.image_ref,
+            manifest_digest: pulled.manifest_digest,
+            layer_digest: pulled.layer_digest,
+            abi_major: pulled.abi_major,
             layer_tar_gz: blob,
         })
     }
@@ -232,45 +292,6 @@ impl OciClient {
         let parsed: OciManifest = serde_json::from_slice(&body)
             .map_err(|e| format!("invalid OCI manifest for {repo}:{tag_or_digest}: {e}"))?;
         Ok((body, parsed))
-    }
-
-    fn fetch_blob_verified(
-        &self,
-        repo: &str,
-        digest: &str,
-        auth_header: &mut Option<String>,
-    ) -> Result<Vec<u8>, String> {
-        let resp = self.get_with_auth(repo, &format!("blobs/{digest}"), "*/*", auth_header)?;
-        let mut reader = resp.body;
-        let mut out = Vec::new();
-        let mut hasher = Sha256::new();
-        let mut buf = [0_u8; 32_768];
-        let mut total: u64 = 0;
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| format!("failed downloading blob {digest}: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
-            total = total.saturating_add(n_u64);
-            if total > MAX_LAYER_BYTES {
-                return Err(format!(
-                    "blob {digest} exceeds maximum allowed size ({MAX_LAYER_BYTES} bytes)"
-                ));
-            }
-            let chunk = buf.get(..n).unwrap_or(&[]);
-            hasher.update(chunk);
-            out.extend_from_slice(chunk);
-        }
-        let actual = format!("sha256:{}", hex_lower(&hasher.finalize()));
-        if actual != digest {
-            return Err(format!(
-                "SHA-256 mismatch for {repo} blob: expected {digest}, got {actual}"
-            ));
-        }
-        Ok(out)
     }
 
     fn get_with_auth(
@@ -448,18 +469,4 @@ fn verify_digest(data: &[u8], expected: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len().saturating_mul(2));
-    for &b in bytes {
-        let hi = usize::from(b >> 4);
-        let lo = usize::from(b & 0x0f);
-        if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
-            s.push(char::from(c1));
-            s.push(char::from(c2));
-        }
-    }
-    s
 }

@@ -5,9 +5,10 @@
 //! deterministic, socket-free in-memory testing in sandboxed CI environments.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{self, Read};
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 /// Raw HTTP response returned by a [`RegistryTransport`].
@@ -120,4 +121,79 @@ impl RegistryTransport for UreqTransport {
             body: Box::new(reader),
         })
     }
+}
+
+/// Streaming `Read` adapter that hashes bytes with SHA-256 while enforcing a hard byte cap.
+pub struct HashingLimitReader {
+    inner: Box<dyn Read>,
+    hasher: Sha256,
+    limit: u64,
+    read_bytes: u64,
+}
+
+impl HashingLimitReader {
+    pub fn new(inner: Box<dyn Read>, limit: u64) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            limit,
+            read_bytes: 0,
+        }
+    }
+
+    /// Drains any unread trailing bytes (e.g. gzip trailer padding) and verifies
+    /// the SHA-256 digest of the entire stream against `expected_digest`.
+    pub fn finish_and_verify(mut self, expected_digest: &str, label: &str) -> Result<(), String> {
+        let mut scratch = [0_u8; 8_192];
+        loop {
+            let n = self
+                .read(&mut scratch)
+                .map_err(|e| format!("failed downloading {label}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+        }
+        let actual = format!("sha256:{}", hex_lower(&self.hasher.finalize()));
+        if actual != expected_digest {
+            return Err(format!(
+                "SHA-256 mismatch for {label}: expected {expected_digest}, got {actual}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Read for HashingLimitReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+        self.read_bytes = self.read_bytes.saturating_add(n_u64);
+        if self.read_bytes > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("blob exceeds maximum allowed size ({} bytes)", self.limit),
+            ));
+        }
+        if let Some(chunk) = buf.get(..n) {
+            self.hasher.update(chunk);
+        }
+        Ok(n)
+    }
+}
+
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        let hi = usize::from(b >> 4);
+        let lo = usize::from(b & 0x0f);
+        if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
+            s.push(char::from(c1));
+            s.push(char::from(c2));
+        }
+    }
+    s
 }

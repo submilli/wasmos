@@ -6,7 +6,10 @@ use std::fs;
 
 use serde_json::json;
 
-use support::{build_tgz, minimal_wasm_with_abi, temp_root, write_rootfs_abi, MockRegistry};
+use support::{
+    build_tgz, build_tgz_with_links, minimal_wasm_with_abi, temp_root, write_rootfs_abi,
+    MockRegistry,
+};
 use wpkg::db::PkgDb;
 use wpkg::model::PkgSpec;
 use wpkg::ops::Wpkg;
@@ -383,5 +386,141 @@ fn bearer_auth_and_multiarch_wasm64_index_selection() -> Result<(), String> {
     assert_eq!(pulled.manifest_digest, wasm64_md);
     assert_eq!(pulled.layer_digest, wasm64_ld);
     assert_eq!(pulled.abi_major, Some(2));
+    Ok(())
+}
+
+#[test]
+fn corrupted_blob_sha256_rolls_back_staged_install_without_touching_rootfs() -> Result<(), String> {
+    let reg = MockRegistry::new();
+    let root = temp_root("stream-rollback")?;
+    write_rootfs_abi(&root, 2)?;
+    let existing = root.join("usr/bin/app");
+    fs::create_dir_all(root.join("usr/bin")).map_err(|e| e.to_string())?;
+    fs::write(&existing, b"original-good-binary").map_err(|e| e.to_string())?;
+
+    let meta = serde_json::to_vec(&json!({
+        "name": "app",
+        "abi": 2,
+        "version": "1.0.0",
+        "rev": 0,
+        "full_version": "1.0.0-r0",
+        "tag": "v2-1.0.0-r0",
+        "kind": "runtime",
+        "description": "App",
+        "runtime_deps": [],
+        "files": ["/usr/bin/app", "/usr/bin/app-new"]
+    }))
+    .map_err(|e| e.to_string())?;
+    let good_wasm = minimal_wasm_with_abi(2);
+    let good_tgz = build_tgz(
+        &[
+            ("usr/bin/app", &good_wasm, 0o755),
+            ("usr/bin/app-new", b"new-file", 0o644),
+            ("usr/share/wasmos-pkg/app.json", &meta, 0o644),
+        ],
+        &[],
+    )?;
+    let (_, expected_ld) =
+        reg.publish_tgz_with_abi("wasmos-pkgs/app", "v2-1.0.0-r0", Some(2), good_tgz)?;
+
+    // Serve a different valid gzip tarball at the same blob digest route so gzip/tar/ABI
+    // succeed and the post-stream SHA-256 verification must catch the tampering and roll back.
+    let tampered_tgz = build_tgz(
+        &[
+            ("usr/bin/app", &good_wasm, 0o755),
+            ("usr/bin/app-new", b"tampered", 0o644),
+            ("usr/share/wasmos-pkg/app.json", &meta, 0o644),
+        ],
+        &[],
+    )?;
+    reg.insert_route(
+        format!("/v2/wasmos-pkgs/app/blobs/{expected_ld}"),
+        "application/octet-stream",
+        tampered_tgz,
+    )?;
+    reg.publish_index(2, "2026-01-01T00:00:00Z", json!([]))?;
+
+    let wpkg = Wpkg::new(PkgDb::new(root.clone()), reg.client("wasmos-pkgs"));
+    let mut buf = Vec::new();
+    let err = wpkg
+        .install(&[PkgSpec::parse("app@v2-1.0.0-r0")?], true, &mut buf)
+        .err()
+        .ok_or_else(|| "expected SHA-256 mismatch error".to_string())?;
+    assert!(
+        err.contains("SHA-256 mismatch"),
+        "expected SHA-256 mismatch error, got: {err}"
+    );
+    assert_eq!(
+        fs::read(&existing).map_err(|e| e.to_string())?,
+        b"original-good-binary"
+    );
+    assert!(!root.join("usr/bin/app-new").exists());
+    let state_dir = root.join("var/lib/wpkg");
+    if state_dir.is_dir() {
+        for entry in fs::read_dir(&state_dir).map_err(|e| e.to_string())? {
+            let name = entry
+                .map_err(|e| e.to_string())?
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                !name.starts_with(".staging-"),
+                "leftover staging dir: {name}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn streaming_install_preserves_hardlinks_across_staging_commit() -> Result<(), String> {
+    let reg = MockRegistry::new();
+    let root = temp_root("stream-hardlinks")?;
+    write_rootfs_abi(&root, 2)?;
+
+    let meta = serde_json::to_vec(&json!({
+        "name": "tool",
+        "abi": 2,
+        "version": "1.0.0",
+        "rev": 0,
+        "full_version": "1.0.0-r0",
+        "tag": "v2-1.0.0-r0",
+        "kind": "runtime",
+        "description": "Hardlinked tool",
+        "runtime_deps": [],
+        "files": ["/usr/bin/tool", "/usr/libexec/tool-alias"]
+    }))
+    .map_err(|e| e.to_string())?;
+    let bin = minimal_wasm_with_abi(2);
+    let tgz = build_tgz_with_links(
+        &[
+            ("usr/bin/tool", &bin, 0o755),
+            ("usr/share/wasmos-pkg/tool.json", &meta, 0o644),
+        ],
+        &[],
+        &[("usr/libexec/tool-alias", "usr/bin/tool")],
+    )?;
+    let _ = reg.publish_tgz_with_abi("wasmos-pkgs/tool", "v2-1.0.0-r0", Some(2), tgz)?;
+    reg.publish_index(2, "2026-01-01T00:00:00Z", json!([]))?;
+
+    let wpkg = Wpkg::new(PkgDb::new(root.clone()), reg.client("wasmos-pkgs"));
+    let mut buf = Vec::new();
+    wpkg.install(&[PkgSpec::parse("tool@v2-1.0.0-r0")?], false, &mut buf)?;
+
+    let p1 = root.join("usr/bin/tool");
+    let p2 = root.join("usr/libexec/tool-alias");
+    assert_eq!(fs::read(&p1).map_err(|e| e.to_string())?, bin);
+    assert_eq!(fs::read(&p2).map_err(|e| e.to_string())?, bin);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m1 = fs::metadata(&p1).map_err(|e| e.to_string())?;
+        let m2 = fs::metadata(&p2).map_err(|e| e.to_string())?;
+        assert_eq!(m1.ino(), m2.ino());
+        assert_eq!(m1.nlink(), 2);
+    }
+
+    let _ = fs::remove_dir_all(&root);
     Ok(())
 }

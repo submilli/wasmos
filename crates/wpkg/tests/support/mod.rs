@@ -245,6 +245,14 @@ pub fn build_tgz(
     files: &[(&str, &[u8], u32)],
     symlinks: &[(&str, &str)],
 ) -> Result<Vec<u8>, String> {
+    build_tgz_with_links(files, symlinks, &[])
+}
+
+pub fn build_tgz_with_links(
+    files: &[(&str, &[u8], u32)],
+    symlinks: &[(&str, &str)],
+    hardlinks: &[(&str, &str)],
+) -> Result<Vec<u8>, String> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
     {
         let mut tar = tar::Builder::new(&mut enc);
@@ -261,6 +269,14 @@ pub fn build_tgz(
             hdr.set_entry_type(tar::EntryType::Symlink);
             hdr.set_size(0);
             hdr.set_mode(0o777);
+            tar.append_link(&mut hdr, path, target)
+                .map_err(|e| e.to_string())?;
+        }
+        for (path, target) in hardlinks {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Link);
+            hdr.set_size(0);
+            hdr.set_mode(0o755);
             tar.append_link(&mut hdr, path, target)
                 .map_err(|e| e.to_string())?;
         }
