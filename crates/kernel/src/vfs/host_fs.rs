@@ -57,6 +57,7 @@ pub trait HostFs: Send + Sync {
     fn mkdir(&self, path: &Path, mode: u32) -> Result<(), Errno>;
     fn unlink(&self, path: &Path, remove_dir: bool) -> Result<(), Errno>;
     fn rename(&self, from: &Path, to: &Path) -> Result<(), Errno>;
+    fn hard_link(&self, src: &Path, dst: &Path) -> Result<(), Errno>;
     fn symlink(&self, target: &str, link_path: &Path) -> Result<(), Errno>;
     fn readlink(&self, path: &Path) -> Result<PathBuf, Errno>;
     fn readdir(&self, path: &Path) -> Result<Vec<(String, HostEntryKind)>, Errno>;
@@ -112,6 +113,10 @@ impl HostFs for StdHostFs {
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), Errno> {
         fs::rename(from, to).map_err(io_to_errno)
+    }
+
+    fn hard_link(&self, src: &Path, dst: &Path) -> Result<(), Errno> {
+        fs::hard_link(src, dst).map_err(io_to_errno)
     }
 
     fn readlink(&self, path: &Path) -> Result<PathBuf, Errno> {

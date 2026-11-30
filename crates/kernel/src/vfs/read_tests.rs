@@ -126,6 +126,9 @@ impl HostFs for CountingHostFs {
     fn rename(&self, _: &Path, _: &Path) -> Result<(), Errno> {
         Err(Errno::Erofs)
     }
+    fn hard_link(&self, _: &Path, _: &Path) -> Result<(), Errno> {
+        Err(Errno::Erofs)
+    }
     fn symlink(&self, _: &str, _: &Path) -> Result<(), Errno> {
         Err(Errno::Erofs)
     }

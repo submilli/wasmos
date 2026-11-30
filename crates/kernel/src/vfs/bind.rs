@@ -375,6 +375,22 @@ impl BindTable {
             .ok_or(Errno::Exdev)?
     }
 
+    pub(crate) fn link(&self, b1: &ResolvedBind, b2: &ResolvedBind) -> Result<(), Errno> {
+        if b1.is_mount_root || b2.is_mount_root {
+            return Err(Errno::Eperm);
+        }
+        if b1.read_only || b2.read_only {
+            return Err(Errno::Erofs);
+        }
+        if b1.mount_idx != b2.mount_idx {
+            return Err(Errno::Exdev);
+        }
+        if self.host_fs.symlink_metadata(&b1.host_path)?.is_dir() {
+            return Err(Errno::Eperm);
+        }
+        self.host_fs.hard_link(&b1.host_path, &b2.host_path)
+    }
+
     pub(crate) fn symlink(&self, target: &str, b: &ResolvedBind) -> Result<(), Errno> {
         self.writable_non_root(b, Errno::Eexist)?.symlink(target, &b.host_path)
     }

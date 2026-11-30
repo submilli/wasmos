@@ -141,8 +141,8 @@ mod tests {
     use crate::syscall::SyscallHarness;
     use crate::syscall::fs::{
         sys_chdir, sys_faccessat, sys_fchdir, sys_fchmod, sys_fchmodat, sys_fchown, sys_fchownat,
-        sys_flock, sys_ftruncate, sys_getcwd, sys_mkdirat, sys_openat, sys_renameat, sys_symlinkat,
-        sys_truncate, sys_unlinkat, sys_xattr,
+        sys_flock, sys_ftruncate, sys_getcwd, sys_linkat, sys_mkdirat, sys_openat, sys_renameat,
+        sys_symlinkat, sys_truncate, sys_unlinkat, sys_xattr,
     };
     use crate::syscall::process::sys_umask;
 
@@ -254,5 +254,45 @@ mod tests {
             (SyscallOutcome::ok(0), SyscallOutcome::ok(0))
         );
         assert_eq!(h.call(|c| sys_utimensat(c, AT_FDCWD, 0, 0, 0)), SyscallOutcome::ok(0));
+    }
+
+    #[test]
+    fn linkat_hardlinks_files_handles_symlink_follow_and_empty_path() {
+        let mut h = SyscallHarness::new();
+        let src = h.alloc_cstr("/src.txt");
+        let hard = h.alloc_cstr("/hard.txt");
+        let sym = h.alloc_cstr("/sym.txt");
+        let link_sym = h.alloc_cstr("/link_sym.txt");
+        let link_follow = h.alloc_cstr("/link_follow.txt");
+        let link_fd = h.alloc_cstr("/link_fd.txt");
+        let empty = h.alloc_cstr("");
+        let stat_buf = h.alloc(128);
+
+        assert_eq!(h.call(|c| sys_openat(c, AT_FDCWD, src, O_CREAT | O_RDWR, 0o644)), SyscallOutcome::ok(3));
+        assert_eq!(h.call(|c| sys_linkat(c, AT_FDCWD, src, AT_FDCWD, hard, 0)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_newfstatat(c, AT_FDCWD, hard, stat_buf, 0)), SyscallOutcome::ok(0));
+        let st_hard = h.mem.read_struct::<KStat>(stat_buf);
+        assert_eq!(st_hard.as_ref().map(|s| s.nlink), Ok(2));
+
+        // Unknown flags must return EINVAL.
+        assert_eq!(h.call(|c| sys_linkat(c, AT_FDCWD, src, AT_FDCWD, link_fd, 0x2000)), SyscallOutcome::err(Errno::Einval));
+
+        // Without AT_SYMLINK_FOLLOW, linking a symlink links the symlink itself; with AT_SYMLINK_FOLLOW, links its target.
+        assert_eq!(h.call(|c| sys_symlinkat(c, src, AT_FDCWD, sym)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_linkat(c, AT_FDCWD, sym, AT_FDCWD, link_sym, 0)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_newfstatat(c, AT_FDCWD, link_sym, stat_buf, AT_SYMLINK_NOFOLLOW)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<KStat>(stat_buf).map(|s| s.mode & S_IFMT), Ok(wasmos_abi::linux::S_IFLNK));
+
+        assert_eq!(
+            h.call(|c| sys_linkat(c, AT_FDCWD, sym, AT_FDCWD, link_follow, wasmos_abi::linux::AT_SYMLINK_FOLLOW)),
+            SyscallOutcome::ok(0)
+        );
+        assert_eq!(h.call(|c| sys_newfstatat(c, AT_FDCWD, link_follow, stat_buf, AT_SYMLINK_NOFOLLOW)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<KStat>(stat_buf).map(|s| (s.ino, s.nlink)), st_hard.map(|s| (s.ino, 3)));
+
+        // AT_EMPTY_PATH links directly from an open fd.
+        assert_eq!(h.call(|c| sys_linkat(c, 3, empty, AT_FDCWD, link_fd, AT_EMPTY_PATH)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_newfstatat(c, AT_FDCWD, src, stat_buf, 0)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<KStat>(stat_buf).map(|s| s.nlink), Ok(4));
     }
 }

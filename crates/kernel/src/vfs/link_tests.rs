@@ -1,0 +1,116 @@
+//! Unit tests for POSIX hardlinks (`Vfs::link` / `OverlayTmpFs::link` / bind mounts).
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use wasmos_abi::Errno;
+
+use super::{BaseImage, ProcView, Vfs};
+use crate::budget::MemoryBudget;
+
+fn empty_proc_view() -> ProcView {
+    ProcView {
+        current_pid: 1,
+        procs: BTreeMap::new(),
+        uptime_secs: 0,
+        mem_total_bytes: 4 << 20,
+        mem_used_bytes: 0,
+    }
+}
+
+#[test]
+fn overlay_hardlink_shares_inode_content_metadata_and_nlink() {
+    let mut vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(4 << 20));
+    let view = empty_proc_view();
+
+    assert_eq!(vfs.ensure_file("/tmp/a.txt", 0o644, false, true), Ok(()));
+    assert_eq!(vfs.write_at("/tmp/a.txt", 0, b"hello", false), Ok((5, 5)));
+    let st_a0 = vfs.stat("/tmp/a.txt", &view);
+    assert_eq!(st_a0.as_ref().map(|s| s.nlink), Ok(1));
+
+    assert_eq!(vfs.link("/tmp/a.txt", "/tmp/b.txt"), Ok(()));
+    let st_a1 = vfs.stat("/tmp/a.txt", &view);
+    let st_b1 = vfs.stat("/tmp/b.txt", &view);
+    assert_eq!(st_a1.as_ref().map(|s| (s.ino, s.nlink)), st_b1.as_ref().map(|s| (s.ino, s.nlink)));
+    assert_eq!(st_a1.as_ref().map(|s| s.nlink), Ok(2));
+
+    // Mutating through one link is immediately visible through the other.
+    assert_eq!(vfs.write_at("/tmp/b.txt", 5, b" world", false), Ok((6, 11)));
+    assert_eq!(vfs.read_all("/tmp/a.txt", &view), Ok(b"hello world".to_vec()));
+    assert_eq!(vfs.chmod("/tmp/b.txt", 0o755), Ok(()));
+    assert_eq!(vfs.stat("/tmp/a.txt", &view).map(|s| s.mode & 0o7777), Ok(0o755));
+    assert_eq!(vfs.truncate_file("/tmp/a.txt", 5), Ok(()));
+    assert_eq!(vfs.read_all("/tmp/b.txt", &view), Ok(b"hello".to_vec()));
+
+    // Renaming a hardlink onto another hardlink of the same inode is a POSIX no-op.
+    assert_eq!(vfs.rename("/tmp/a.txt", "/tmp/b.txt"), Ok(()));
+    assert_eq!(vfs.stat("/tmp/a.txt", &view).map(|s| s.nlink), Ok(2));
+
+    // Unlinking the original leaves the second link intact with nlink == 1.
+    assert_eq!(vfs.unlink("/tmp/a.txt", false), Ok(()));
+    assert_eq!(vfs.stat("/tmp/a.txt", &view), Err(Errno::Enoent));
+    assert_eq!(vfs.stat("/tmp/b.txt", &view).map(|s| s.nlink), Ok(1));
+    assert_eq!(vfs.read_all("/tmp/b.txt", &view), Ok(b"hello".to_vec()));
+}
+
+#[test]
+fn overlay_hardlink_unlinked_while_open_keeps_remaining_link_and_shares_writes() {
+    let mut vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(4 << 20));
+    let view = empty_proc_view();
+
+    assert_eq!(vfs.ensure_file("/tmp/open.txt", 0o644, false, true), Ok(()));
+    assert_eq!(vfs.write_at("/tmp/open.txt", 0, b"v1", false), Ok((2, 2)));
+    assert_eq!(vfs.link("/tmp/open.txt", "/tmp/keep.txt"), Ok(()));
+
+    let hidden = vfs.move_to_unlinked("/tmp/open.txt");
+    assert!(hidden.is_ok());
+    let hidden_path = hidden.unwrap_or_default();
+
+    assert_eq!(vfs.stat("/tmp/keep.txt", &view).map(|s| s.nlink), Ok(1));
+    assert_eq!(vfs.write_at(&hidden_path, 0, b"v2", false), Ok((2, 2)));
+    assert_eq!(vfs.read_all("/tmp/keep.txt", &view), Ok(b"v2".to_vec()));
+
+    vfs.purge_unlinked(&hidden_path);
+    assert_eq!(vfs.read_all("/tmp/keep.txt", &view), Ok(b"v2".to_vec()));
+}
+
+#[test]
+fn overlay_hardlink_error_cases() {
+    let mut vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(4 << 20));
+    assert_eq!(vfs.ensure_file("/tmp/src", 0o644, false, true), Ok(()));
+    assert_eq!(vfs.mkdir("/tmp/dir", 0o755), Ok(()));
+
+    assert_eq!(vfs.link("/tmp/missing", "/tmp/dst"), Err(Errno::Enoent));
+    assert_eq!(vfs.link("/tmp/dir", "/tmp/dir_link"), Err(Errno::Eperm));
+    assert_eq!(vfs.link("/tmp/src", "/tmp/src"), Err(Errno::Eexist));
+    assert_eq!(vfs.link("/tmp/src", "/tmp/no_parent/dst"), Err(Errno::Enoent));
+    assert_eq!(vfs.link("/tmp/src", "/tmp/src/child"), Err(Errno::Enotdir));
+    assert_eq!(vfs.link("/proc/version", "/tmp/pv"), Err(Errno::Eperm));
+    assert_eq!(vfs.link("/dev/null", "/tmp/dn"), Err(Errno::Eperm));
+}
+
+#[test]
+fn bind_mount_hardlink_works_and_enforces_sandbox_boundaries() {
+    let dir = std::env::temp_dir().join(format!("wasmos-link-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(std::fs::create_dir_all(&dir).is_ok());
+    assert!(std::fs::write(dir.join("orig.txt"), b"host-data").is_ok());
+
+    let mut vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(4 << 20));
+    vfs.add_bind_mount("/mnt", dir.clone(), false);
+    vfs.add_bind_mount("/ro", dir.clone(), true);
+    let view = empty_proc_view();
+
+    assert_eq!(vfs.link("/mnt/orig.txt", "/mnt/hard.txt"), Ok(()));
+    assert_eq!(vfs.read_all("/mnt/hard.txt", &view), Ok(b"host-data".to_vec()));
+
+    // Cross-mount hardlinks must fail with EXDEV; read-only bind must fail with EROFS.
+    assert_eq!(vfs.ensure_file("/tmp/ov.txt", 0o644, false, true), Ok(()));
+    assert_eq!(vfs.link("/tmp/ov.txt", "/mnt/cross.txt"), Err(Errno::Exdev));
+    assert_eq!(vfs.link("/mnt/orig.txt", "/tmp/cross.txt"), Err(Errno::Exdev));
+    assert_eq!(vfs.link("/ro/orig.txt", "/ro/ro_hard.txt"), Err(Errno::Erofs));
+    assert_eq!(vfs.link("/mnt/orig.txt", "/ro/cross_bind.txt"), Err(Errno::Erofs));
+
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -13,8 +13,9 @@ pub use self::stat::{
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, O_ACCMODE, O_CLOEXEC, O_CREAT, O_DIRECTORY,
-    O_EXCL, O_NOFOLLOW, O_RDWR, O_TRUNC, O_WRONLY, S_IFDIR, S_IFLNK, S_IFMT,
+    AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, O_ACCMODE,
+    O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDWR, O_TRUNC, O_WRONLY, S_IFDIR,
+    S_IFLNK, S_IFMT,
 };
 
 use super::seam::{SyscallCtx, SyscallOutcome};
@@ -169,6 +170,34 @@ pub fn sys_symlinkat(
         let target = ctx.mem.read_cstr(target_ptr)?;
         let (link_norm, _) = resolve_at(ctx, newdirfd, link_ptr, false)?;
         ctx.kernel.vfs.symlink(&target, &link_norm)?;
+        Ok(0)
+    })();
+    res.into()
+}
+
+pub fn sys_linkat(
+    ctx: &mut SyscallCtx<'_>,
+    olddirfd: i32,
+    old_ptr: u64,
+    newdirfd: i32,
+    new_ptr: u64,
+    flags: i32,
+) -> SyscallOutcome {
+    let res = (|| -> Result<i64, Errno> {
+        if (flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) != 0 {
+            return Err(Errno::Einval);
+        }
+        let old_norm = if (flags & AT_EMPTY_PATH) != 0 && ctx.mem.read_cstr(old_ptr)?.is_empty() {
+            match lookup_fd_kind(ctx.kernel, olddirfd)?.1 {
+                OpenFileKind::VfsFile { path, .. } => path.clone(),
+                _ => return Err(Errno::Enoent),
+            }
+        } else {
+            let follow_old = (flags & AT_SYMLINK_FOLLOW) != 0;
+            resolve_at(ctx, olddirfd, old_ptr, follow_old)?.0
+        };
+        let (new_norm, _) = resolve_at(ctx, newdirfd, new_ptr, false)?;
+        ctx.kernel.vfs.link(&old_norm, &new_norm)?;
         Ok(0)
     })();
     res.into()

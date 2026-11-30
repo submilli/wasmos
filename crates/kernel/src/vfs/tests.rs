@@ -435,6 +435,7 @@ fn with_host_fs_supports_custom_host_backend() {
         fn mkdir(&self, _: &Path, _: u32) -> Result<(), Errno> { Err(Errno::Erofs) }
         fn unlink(&self, _: &Path, _: bool) -> Result<(), Errno> { Err(Errno::Erofs) }
         fn rename(&self, _: &Path, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
+        fn hard_link(&self, _: &Path, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
         fn symlink(&self, _: &str, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
         fn readlink(&self, _: &Path) -> Result<PathBuf, Errno> { Err(Errno::Einval) }
         fn readdir(&self, path: &Path) -> Result<Vec<(String, HostEntryKind)>, Errno> {

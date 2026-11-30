@@ -11,6 +11,8 @@ pub mod overlay;
 pub mod path;
 
 #[cfg(test)]
+mod link_tests;
+#[cfg(test)]
 mod read_tests;
 #[cfg(test)]
 mod tests;
@@ -390,6 +392,30 @@ impl Vfs {
             return Err(Errno::Eexist);
         }
         self.overlay.symlink(target, link_norm)
+    }
+
+    pub fn link(&mut self, old_norm: &str, new_norm: &str) -> Result<(), Errno> {
+        if old_norm == "/"
+            || new_norm == "/"
+            || old_norm.starts_with("/proc")
+            || new_norm.starts_with("/proc")
+            || self.binds.is_mount_root(old_norm)
+            || self.binds.is_mount_root(new_norm)
+        {
+            return Err(Errno::Eperm);
+        }
+        match (
+            self.binds.resolve_nofollow(old_norm)?,
+            self.binds.resolve_nofollow(new_norm)?,
+        ) {
+            (Some(b1), Some(b2)) => return self.binds.link(&b1, &b2),
+            (Some(_), None) | (None, Some(_)) => return Err(Errno::Exdev),
+            (None, None) => {}
+        }
+        if DevFs::is_builtin(old_norm) || DevFs::is_builtin(new_norm) {
+            return Err(Errno::Eperm);
+        }
+        self.overlay.link(old_norm, new_norm)
     }
 
     pub fn chmod(&mut self, norm_path: &str, new_mode: u32) -> Result<(), Errno> {
