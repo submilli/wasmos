@@ -13,6 +13,8 @@ __LINUX_IMPORT("SYS_dlopen") long __linux_sys_dlopen(long, int, long, long, long
 __LINUX_IMPORT("SYS_dlsym") long __linux_sys_dlsym(long, long, long, long, long);
 __LINUX_IMPORT("SYS_dlclose") long __linux_sys_dlclose(long);
 __LINUX_IMPORT("SYS_dladdr") long __linux_sys_dladdr(long, long);
+__LINUX_IMPORT("SYS_backtrace") long __linux_sys_backtrace(long, int, int);
+__LINUX_IMPORT("SYS_backtrace_symbolize") long __linux_sys_backtrace_symbolize(long, long, long);
 __LINUX_IMPORT("SYS__syscall") long __linux_sys_fallback(long, long, long, long, long, long, long);
 
 __LINUX_IMPORT("SYS_io_setup") long __linux_sys_io_setup(long, long, long, long, long, long);

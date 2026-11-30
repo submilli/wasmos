@@ -221,6 +221,7 @@ These have no syscall number and cannot be reached through `syscall(nr, …)` or
 | `SYS_thread_clone` | `i64 i64 i64 i64 i64` | create a thread ([7](#7-threads)) |
 | `SYS_sigdeliver` | `i64` | take the next pending signal ([10](#10-signals)). **v2.** |
 | `SYS_dlopen`, `SYS_dlsym`, `SYS_dlclose`, `SYS_dladdr` | see [13.4](#134-run-time-loading) | run-time loading |
+| `SYS_backtrace`, `SYS_backtrace_symbolize` | see [15](#15-backtraces-and-symbolication) | live stack capture and DWARF symbolication |
 | `SYS__syscall` | `i64` number, then six `i64` | a syscall whose number is not a compile-time constant |
 
 **v2:** `SYS_vfork` no longer exists. libc implements `vfork` with `SYS_fork`.
@@ -737,6 +738,36 @@ At `execve` the kernel loads the main program and, breadth first, every library 
 
 - Packages, the package index and images carry the ABI major version, and a package of one major version cannot be installed into an image of another.
 - Toolchain and packages are consumed by digest.
+
+---
+
+## 15. Backtraces and symbolication
+
+WebAssembly call frames live outside guest linear memory, so libc (`backtrace` / `backtrace_symbols` / `libunwind`), Rust (`RUST_BACKTRACE=1`), and Python (`faulthandler`) capture and symbolize live call stacks through two synthetic imports:
+
+```wat
+(import "linux" "SYS_backtrace"           (func (param i64 i32 i32) (result i64)))
+(import "linux" "SYS_backtrace_symbolize" (func (param i64 i64 i64) (result i64)))
+```
+
+- **`SYS_backtrace(out_pcs, max_frames, skip_frames)`** captures up to `max_frames` (capped at `256`) call-stack frame PC tokens for the calling thread, skipping the innermost `skip_frames` frames, and writes them as little-endian `u64` values to `out_pcs`. Returns the number of frames written, or the total available frame depth when `max_frames == 0`. Negative `max_frames` or `skip_frames` returns `-EINVAL`; an invalid `out_pcs` returns `-EFAULT`.
+- **Wasm frame PC tokens** have bit 63 set (`0x8000_0000_0000_0000`), distinguishing them from linear-memory RV64 PCs (`< TASK_SIZE`, bit 63 clear). Bit 62 indicates a `func_index` fallback when no address map is present; bits `55..48` hold the DWARF inline frame index (`0` = innermost); bits `47..32` hold the per-process module ID (`0` = main executable, `1..` = loaded DSO); bits `31..0` hold the byte offset in the `.wasm` module (or `func_index`).
+- **`SYS_backtrace_symbolize(pc, out_buf, out_cap)`** resolves `pc` into a 48-byte `struct submilli_backtrace_sym` header followed by NUL-terminated UTF-8 strings (`module`, demangled `symbol`, source `file`) inside caller-provided `out_buf[..out_cap]` with zero guest allocations (async-signal-safe). Passing `out_cap == 0` returns the total required byte count; `0 < out_cap < 48` returns `-EINVAL`; unknown `pc` returns `-ENOENT`.
+
+```c
+struct submilli_backtrace_sym {
+    uint32_t size;           /*  0: 48 */
+    uint32_t flags;          /*  4: bit 0 = HAS_DWARF, bit 1 = INLINED, bit 2 = TRUNCATED */
+    uint64_t module_offset;  /*  8: byte offset in .wasm module (0 if unavailable) */
+    uint64_t func_offset;    /* 16: byte offset from function start (0 if unavailable) */
+    uint32_t func_index;     /* 24: Wasm function index */
+    uint32_t line;           /* 28: 1-based DWARF line (0 if unknown) */
+    uint32_t column;         /* 32: 1-based DWARF column (0 if unknown) */
+    uint32_t module_off;     /* 36: byte offset in out_buf to NUL-terminated module path (0 if absent) */
+    uint32_t symbol_off;     /* 40: byte offset in out_buf to NUL-terminated demangled symbol (0 if absent) */
+    uint32_t file_off;       /* 44: byte offset in out_buf to NUL-terminated source file (0 if absent) */
+};
+```
 
 ---
 

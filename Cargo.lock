@@ -1300,11 +1300,11 @@ dependencies = [
 
 [[package]]
 name = "wasmos-abi"
-version = "2.0.0"
+version = "2.0.1"
 
 [[package]]
 name = "wasmos-cli"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "clap",
  "rustix",
@@ -1317,14 +1317,14 @@ dependencies = [
 
 [[package]]
 name = "wasmos-cwasm"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "wasmtime",
 ]
 
 [[package]]
 name = "wasmos-kernel"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "getrandom 0.4.3",
  "tokio",
@@ -1333,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "wasmos-oci"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1348,9 +1348,11 @@ dependencies = [
 
 [[package]]
 name = "wasmos-vm"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
+ "cpp_demangle",
  "futures",
+ "rustc-demangle",
  "serde_json",
  "sha2",
  "tokio",
@@ -1394,6 +1396,7 @@ dependencies = [
  "bumpalo",
  "cc",
  "futures",
+ "gimli",
  "libc",
  "log",
  "mach2",

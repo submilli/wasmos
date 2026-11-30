@@ -104,6 +104,9 @@ pub(crate) struct RunArgs {
     /// Disable on-disk Wasmtime compiled-module cache (defaults to `$SUBMILLI_HOME/wasmos/cache` or `~/.submilli/wasmos/cache`).
     #[arg(long = "no-cache")]
     pub(crate) no_cache: bool,
+    /// Control symbolicated crash backtrace output to host stderr (`pid1`, `all`, `off`; overrides `$WASMOS_CRASH_LOG`).
+    #[arg(long = "crash-log")]
+    pub(crate) crash_log: Option<String>,
     /// Image reference (`ghcr.io/wasmos-pkgs/wasmos:v2`, `wasmos`, `wasmos-python`, or `.tar`/`.tar.gz`).
     pub(crate) image: String,
     /// Command and arguments to execute inside the VM (defaults to image `Cmd`).
@@ -130,6 +133,34 @@ pub(crate) struct ImportArgs {
     /// Default command (e.g. `/bin/bash`).
     #[arg(long, default_value = "/bin/bash")]
     pub(crate) cmd: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CrashLogMode {
+    Pid1,
+    All,
+    Off,
+}
+
+pub(crate) fn parse_crash_log_mode(spec: &str) -> Result<CrashLogMode, String> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "" | "pid1" | "1" | "default" => Ok(CrashLogMode::Pid1),
+        "all" => Ok(CrashLogMode::All),
+        "off" | "none" | "0" | "false" => Ok(CrashLogMode::Off),
+        other => Err(format!(
+            "unsupported --crash-log mode `{other}` (expected `pid1`, `all`, or `off`)"
+        )),
+    }
+}
+
+pub(crate) fn resolve_crash_log_mode(cli: Option<&str>) -> Result<CrashLogMode, String> {
+    if let Some(raw) = cli {
+        return parse_crash_log_mode(raw);
+    }
+    match env::var("WASMOS_CRASH_LOG") {
+        Ok(val) => parse_crash_log_mode(&val),
+        Err(_) => Ok(CrashLogMode::Pid1),
+    }
 }
 
 pub(crate) fn parse_memory_bytes(spec: &str) -> Result<u64, String> {
@@ -390,5 +421,11 @@ mod tests {
                 Some(PathBuf::from("/tmp/custom-wasmos-cache"))
             );
         }
+
+        assert_eq!(parse_crash_log_mode("pid1"), Ok(CrashLogMode::Pid1));
+        assert_eq!(parse_crash_log_mode("all"), Ok(CrashLogMode::All));
+        assert_eq!(parse_crash_log_mode("off"), Ok(CrashLogMode::Off));
+        assert_eq!(parse_crash_log_mode("0"), Ok(CrashLogMode::Off));
+        assert!(parse_crash_log_mode("bogus").is_err());
     }
 }

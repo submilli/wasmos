@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use wasmos_abi::Errno;
 
 use crate::budget::{BudgetedVec, MemoryBudget};
+use crate::crash::CrashLog;
 use crate::dylink::DlopenRequest;
 use crate::entropy::Entropy;
 use crate::event::WaitQueue;
@@ -245,6 +246,7 @@ pub struct KernelState {
     pub live_out_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     pub entropy: Arc<dyn Entropy>,
     pub sig2: SignalsV2,
+    pub crashes: CrashLog,
 }
 
 impl KernelState {
@@ -337,6 +339,7 @@ pub(crate) mod tests {
             live_out_tx: None,
             entropy: Arc::new(DeterministicEntropy::new(42)),
             sig2: SignalsV2::default(),
+            crashes: CrashLog::new(),
         }
     }
 

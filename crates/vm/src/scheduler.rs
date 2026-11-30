@@ -22,6 +22,7 @@ use std::task::{Context, Poll};
 
 use tokio::task::JoinSet;
 use wasmos_abi::Errno;
+use wasmos_kernel::crash::{CrashReason, CrashReport, signal_name};
 use wasmos_kernel::signal::{
     DefaultSignalAction, SIG_DFL, SIGKILL, SIGSTOP, default_action, sig_bit,
 };
@@ -29,6 +30,7 @@ use wasmos_kernel::state::KernelState;
 use wasmos_kernel::vfs::normalize_lexical;
 use wasmtime::FiberStep;
 
+use crate::crash::build_crash_report_from_error;
 use crate::dylink::dlfcn::{handle_dlfcn_request, handle_dlopen_request};
 use crate::dylink::{activate_thread_before_step, save_thread_after_step};
 use crate::error::{GuestFault, KernelBug, KernelError, RunOutput};
@@ -159,7 +161,26 @@ async fn run_process_vm_step(
         Ok(()) => {}
         Err(VmError::Bug(bug)) => return Err(bug),
         Err(VmError::Guest(fault)) => {
-            return finish_process(os, proc_vm, i32::from(fault.termination_signal()));
+            let sig = fault.termination_signal();
+            let mut k = os.lock_kernel()?;
+            let exe_path = k
+                .processes
+                .get(&pid)
+                .map(|p| p.exe_path.clone())
+                .unwrap_or_default();
+            k.crashes.push(CrashReport {
+                pid,
+                tid,
+                exe_path,
+                signal: sig,
+                signal_name: signal_name(sig),
+                reason: CrashReason::Other(fault.message().to_string()),
+                fault_address: None,
+                frames: Vec::new(),
+                truncated_frames: false,
+            });
+            drop(k);
+            return finish_process(os, proc_vm, i32::from(sig));
         }
     }
     proc_vm.store.data_mut().set_active_task(pid, tid);
@@ -261,7 +282,21 @@ async fn handle_post_step(
         Ok(FiberStep::Suspended) => Ok(PostStep::Keep(proc_vm)),
         Ok(FiberStep::Completed) => finish_single_thread(os, proc_vm, tid, 0),
         Err(err) => {
+            let exe_path = os
+                .lock_kernel()?
+                .processes
+                .get(&pid)
+                .map(|p| p.exe_path.clone())
+                .unwrap_or_default();
+            let modules = os.process_modules(pid);
+            let draft = build_crash_report_from_error(pid, tid, exe_path, 0, &err, &modules);
             let sig = classify_wasm_exec_error(&mut proc_vm.store, err)?;
+            let report = CrashReport {
+                signal: sig,
+                signal_name: signal_name(sig),
+                ..draft
+            };
+            os.lock_kernel()?.crashes.push(report);
             finish_process(os, proc_vm, i32::from(sig))
         }
     }

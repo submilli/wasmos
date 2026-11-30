@@ -34,6 +34,8 @@ SYNTHETIC_IMPORTS: list[tuple[str, str, list[str], bool]] = [
     ("SYS_dlsym", "dlsym", ["i64", "i64", "i64", "i64", "i64"], False),
     ("SYS_dlclose", "dlclose", ["i64"], False),
     ("SYS_dladdr", "dladdr", ["i64", "i64"], False),
+    ("SYS_backtrace", "backtrace", ["i64", "i32", "i32"], False),
+    ("SYS_backtrace_symbolize", "backtrace_symbolize", ["i64", "i64", "i64"], False),
     (
         "SYS__syscall",
         "fallback",

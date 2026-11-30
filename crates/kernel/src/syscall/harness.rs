@@ -94,6 +94,7 @@ impl SyscallHarness {
             live_out_tx: None,
             entropy: Arc::new(DeterministicEntropy::new(7)),
             sig2: SignalsV2::default(),
+            crashes: crate::crash::CrashLog::new(),
         };
 
         let in_ofd = kernel.alloc_ofd(OpenFileKind::StdinPipe, 0);

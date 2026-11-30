@@ -37,6 +37,8 @@ const SYNTHETIC_HANDLERS: &[(&str, SyscallHandler)] = &[
     ("SYS_dlsym", |c, a| process::sys_dlsym(c, arg_i64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3), arg_u64(a, 4))),
     ("SYS_dlclose", |c, a| process::sys_dlclose(c, arg_i64(a, 0))),
     ("SYS_dladdr", |c, a| process::sys_dladdr(c, arg_u64(a, 0), arg_u64(a, 1))),
+    ("SYS_backtrace", sys_enosys),
+    ("SYS_backtrace_symbolize", sys_enosys),
 ];
 
 const FS_IO_POLL_ENTRIES: &[(u32, SyscallHandler)] = &[

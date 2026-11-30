@@ -13,6 +13,7 @@ use tokio::sync::futures::Notified;
 use tokio::sync::mpsc;
 use wasmos_abi::linux::{O_RDWR, O_WRONLY};
 use wasmos_kernel::budget::BudgetedVec;
+use wasmos_kernel::crash::CrashLog;
 use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
 use wasmos_kernel::net::{NetSubsystem, NetworkConfig};
 use wasmos_kernel::sched::VmSchedHook;
@@ -202,6 +203,7 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
         live_out_tx: init.output_tx.take(),
         entropy: Arc::clone(&wasm_os.entropy),
         sig2: SignalsV2::default(),
+        crashes: CrashLog::new(),
     };
     let root_fds = init_root_fds(&mut kernel, init.interactive_tty);
     let os = Arc::new(Os::new(
@@ -429,5 +431,6 @@ pub(crate) fn collect_run_output(os: &Os) -> Result<RunOutput, KernelBug> {
         exit_code,
         stdout: k.stdout_buf.as_slice().to_vec(),
         stderr: k.stderr_buf.as_slice().to_vec(),
+        crashes: k.crashes.reports().to_vec(),
     })
 }

@@ -11,6 +11,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::await_holding_lock)]
 
+pub mod backtrace;
+pub(crate) mod crash;
 pub mod disk_cache;
 pub(crate) mod disk_store;
 pub(crate) mod dylink;
@@ -30,7 +32,9 @@ pub(crate) mod scheduler;
 pub(crate) mod session;
 pub(crate) mod state;
 pub(crate) mod validate;
+pub(crate) mod vm_handles;
 
+pub use backtrace::demangle_symbol;
 pub use disk_cache::{
     DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES, cache_module_version, default_disk_cache_dir,
     resolve_disk_cache_dir, resolve_submilli_home,
@@ -44,3 +48,6 @@ pub use os::{DEFAULT_OS_VCPUS, Os, WasmOs};
 pub use run_queue::VmRunState;
 pub use state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 pub use wasmos_abi::{DEFAULT_TASK_SIZE, PAGE_SIZE};
+pub use wasmos_kernel::crash::{
+    CrashFrame, CrashFrameKind, CrashLog, CrashReason, CrashReport, MAX_CRASH_REPORTS_PER_OS,
+};

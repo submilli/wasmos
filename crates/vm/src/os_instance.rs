@@ -15,54 +15,22 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::mpsc;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::clock::Clock;
+use wasmos_kernel::crash::CrashFrame;
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::event::NetWakeQueue;
 use wasmos_kernel::sched::ProcRunState;
 use wasmos_kernel::state::KernelState;
 use wasmtime::{Engine, Global, Linker, Memory, Module};
 
+use crate::backtrace::ProcessModuleEntry;
 use crate::error::{KernelBug, VmInputEvent};
 use crate::fault::VmResult;
 use crate::host::Host;
 use crate::process_vm::ProcessVm;
 use crate::run_queue::{OsRunQueue, VmRunState};
 use crate::state::{StoreData, StoreResourceLimits};
-
-/// Pending `dlsym` / `dlclose` / `dladdr` control operation queued from a guest fiber for the
-/// scheduler's post-step handler (`docs/arch.md` §5.2).
-#[derive(Clone, Debug)]
-pub(crate) enum PendingDlfcn {
-    Sym {
-        handle: i64,
-        name: String,
-        out_addr: u64,
-        err_buf: u64,
-        err_cap: u64,
-    },
-    Close {
-        handle: i64,
-    },
-    Addr {
-        addr: u64,
-        info_ptr: u64,
-    },
-}
-
-/// Leaf VM step-handle index synchronized with `ProcessVm` lifecycles so synchronous host
-/// callbacks (`Caller<'_, StoreData>`) can resolve a process's `Memory` or thread's
-/// `__stack_pointer` without storing VM tables inside `StoreData` or acquiring the kernel lock.
-///
-/// Lock-ordering rule: `vm_handles` is strictly a leaf lock — never acquire `kernel` (or any
-/// other lock) while holding `vm_handles`.
-#[derive(Default)]
-struct OsVmHandles {
-    process_stores: BTreeMap<i32, u64>,
-    store_instances: BTreeMap<u64, usize>,
-    memories: BTreeMap<i32, Memory>,
-    stack_pointers: BTreeMap<i32, Global>,
-    pending_dlfcn: BTreeMap<i32, PendingDlfcn>,
-    dlfcn_results: BTreeMap<i32, i64>,
-}
+pub(crate) use crate::vm_handles::PendingDlfcn;
+use crate::vm_handles::OsVmHandles;
 
 /// One isolated guest operating-system instance (`docs/arch.md` §1, §3.2, §3.4, §4.2, §4.4, §12.1).
 ///
@@ -381,13 +349,18 @@ impl Os {
         self.compile_cached_arc(wasm_bytes)
     }
 
-    pub(crate) fn set_process_vm(&self, pid: i32, store_id: u64, mem: Memory) {
+    pub(crate) fn set_process_vm(
+        &self,
+        pid: i32,
+        store_id: u64,
+        mem: Memory,
+        modules: Vec<ProcessModuleEntry>,
+    ) {
         let mut h = self
             .vm_handles
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        h.process_stores.insert(pid, store_id);
-        h.memories.insert(pid, mem);
+        h.set_process_vm(pid, store_id, mem, modules);
     }
 
     pub(crate) fn remove_process_vm(&self, pid: i32, store_id: u64) {
@@ -395,10 +368,41 @@ impl Os {
             .vm_handles
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if h.process_stores.get(&pid) == Some(&store_id) {
-            h.process_stores.remove(&pid);
-            h.memories.remove(&pid);
-        }
+        h.remove_process_vm(pid, store_id);
+    }
+
+    pub(crate) fn set_process_modules(&self, pid: i32, modules: Vec<ProcessModuleEntry>) {
+        let mut h = self
+            .vm_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        h.set_process_modules(pid, modules);
+    }
+
+    #[must_use]
+    pub(crate) fn process_modules(&self, pid: i32) -> Vec<ProcessModuleEntry> {
+        let h = self
+            .vm_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        h.process_modules(pid)
+    }
+
+    pub(crate) fn cache_backtrace_frames(&self, pid: i32, pairs: &[(u64, CrashFrame)]) {
+        let mut h = self
+            .vm_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        h.cache_backtrace_frames(pid, pairs);
+    }
+
+    #[must_use]
+    pub(crate) fn lookup_backtrace_frame(&self, pid: i32, pc: u64) -> Option<CrashFrame> {
+        let h = self
+            .vm_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        h.lookup_backtrace_frame(pid, pc)
     }
 
     #[must_use]

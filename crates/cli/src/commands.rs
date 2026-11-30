@@ -15,7 +15,8 @@ use wasmos_vm::{VmInputEvent, VmRunConfig, WasmOs};
 
 use crate::args::{
     format_size, merge_env, parse_bind_mount, parse_memory_bytes, parse_task_size_bytes,
-    resolve_cache_dir, resolve_image_ref, RunArgs, DEFAULT_BASE_IMAGE,
+    resolve_cache_dir, resolve_crash_log_mode, resolve_image_ref, CrashLogMode, RunArgs,
+    DEFAULT_BASE_IMAGE,
 };
 use crate::terminal::{query_host_winsize, RawTerminalGuard};
 
@@ -72,6 +73,7 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
 
     let mem_limit = parse_memory_bytes(&args.memory)?;
     let task_size = parse_task_size_bytes(&args.task_size)?;
+    let crash_log_mode = resolve_crash_log_mode(args.crash_log.as_deref())?;
     let mut binds = Vec::with_capacity(args.volumes.len());
     for v in &args.volumes {
         binds.push(parse_bind_mount(v)?);
@@ -239,6 +241,19 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     drop(raw_guard);
 
     let out = result.map_err(|e| e.to_string())?;
+    match crash_log_mode {
+        CrashLogMode::Pid1 => {
+            if let Some(crash) = out.pid1_crash() {
+                let _ = writeln!(io::stderr(), "{crash}");
+            }
+        }
+        CrashLogMode::All => {
+            for crash in &out.crashes {
+                let _ = writeln!(io::stderr(), "{crash}");
+            }
+        }
+        CrashLogMode::Off => {}
+    }
     Ok(u8::try_from(out.exit_code.clamp(0, 255)).unwrap_or(1))
 }
 

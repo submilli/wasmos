@@ -4,6 +4,7 @@
 //! target header v2, kernel block v2, signal frames, `SYS_spawn` layouts, Linux UAPI
 //! constants, and the generated `linux.SYS_*` syscall table.
 
+pub mod backtrace;
 pub mod errno;
 pub mod linux;
 pub mod signal;

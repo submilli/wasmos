@@ -5,6 +5,7 @@
 
 pub mod budget;
 pub mod clock;
+pub mod crash;
 pub mod dylink;
 pub mod entropy;
 pub mod event;

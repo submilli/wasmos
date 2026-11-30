@@ -17,6 +17,7 @@
 use std::fmt;
 
 use wasmos_abi::Errno;
+use wasmos_kernel::crash::CrashReport;
 use wasmos_kernel::net::NetworkConfig;
 use wasmos_kernel::signal::SIGSEGV;
 use wasmos_kernel::tty::WinSize;
@@ -216,4 +217,15 @@ pub struct RunOutput {
     pub exit_code: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// Structured crash reports captured for any guest processes that trapped or died by a
+    /// crash signal during this run (`SUB-2567`).
+    pub crashes: Vec<CrashReport>,
+}
+
+impl RunOutput {
+    /// Returns the crash report for PID 1, if PID 1 crashed during this run.
+    #[must_use]
+    pub fn pid1_crash(&self) -> Option<&CrashReport> {
+        self.crashes.iter().rev().find(|r| r.pid == 1)
+    }
 }

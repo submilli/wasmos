@@ -166,8 +166,26 @@ async fn load_discovered_dlopen(
             rollback_dlopen_batch(os, &mut proc_vm, dyn_state, prev, (region_base, alloc_bytes))?;
             Err(bug)
         }
-        Err(VmError::Guest(GuestFault::TrapSignal { signal, .. })) => {
+        Err(VmError::Guest(GuestFault::TrapSignal { signal, detail })) => {
             rollback_dlopen_batch(os, &mut proc_vm, dyn_state, prev, (region_base, alloc_bytes))?;
+            if let Ok(mut k) = os.lock_kernel() {
+                let exe_path = k
+                    .processes
+                    .get(&pid)
+                    .map(|p| p.exe_path.clone())
+                    .unwrap_or_default();
+                k.crashes.push(wasmos_kernel::crash::CrashReport {
+                    pid,
+                    tid,
+                    exe_path,
+                    signal,
+                    signal_name: wasmos_kernel::crash::signal_name(signal),
+                    reason: wasmos_kernel::crash::CrashReason::Other(detail),
+                    fault_address: None,
+                    frames: Vec::new(),
+                    truncated_frames: false,
+                });
+            }
             finish_process(os, proc_vm, i32::from(signal))
         }
         Err(VmError::Guest(fault)) => {
@@ -179,6 +197,7 @@ async fn load_discovered_dlopen(
         Ok(new_indices) => {
             let ctor_slots =
                 commit_dlopen_batch(&mut proc_vm, tid, dyn_state, cur_tls_bases, &new_indices);
+            proc_vm.sync_modules_to_os();
             write_ctors_out(&mut proc_vm.store, mem, req.ctors_buf, req.ctors_cap, &ctor_slots);
             finish_dlopen(os, tid, i64::try_from(root_handle).unwrap_or(1))?;
             Ok(PostStep::Keep(proc_vm))

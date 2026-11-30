@@ -21,8 +21,9 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use tokio::runtime::{Handle, Runtime};
 use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, PAGE_SIZE, TargetHeader};
-use wasmtime::{Config, Engine, Linker, Module, ModuleVersionStrategy};
+use wasmtime::{Config, Engine, Linker, Module, ModuleVersionStrategy, WasmBacktraceDetails};
 
+use crate::backtrace::ENGINE_BACKTRACE_MAX_FRAMES;
 use crate::disk_cache::{
     DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES, cache_module_version, resolve_disk_cache_dir,
 };
@@ -131,7 +132,7 @@ fn compute_engine_config_hash(
     module_version: &str,
 ) -> [u8; 32] {
     let mut hasher = Sha256Hasher(Sha256::new());
-    hasher.0.update(b"wasmos-engine-v5");
+    hasher.0.update(b"wasmos-engine-v6");
     hasher.0.update(module_version.as_bytes());
     hasher.0.update(task_size.to_le_bytes());
     engine.precompile_compatibility_hash().hash(&mut hasher);
@@ -266,6 +267,8 @@ impl Host {
         cfg.wasm_simd(true);
         cfg.wasm_threads(true);
         cfg.epoch_interruption(true);
+        cfg.wasm_backtrace_details(WasmBacktraceDetails::Enable);
+        cfg.wasm_backtrace_max_frames(NonZeroUsize::new(ENGINE_BACKTRACE_MAX_FRAMES));
         cfg.max_wasm_stack(ENGINE_MAX_WASM_STACK);
         cfg.async_stack_size(ENGINE_ASYNC_STACK_SIZE);
         cfg.memory_reservation(task_size_bytes);

@@ -14,6 +14,7 @@ use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
 use wasmos_kernel::state::{KernelState, ProcessEntry, ThreadEntry};
 use wasmtime::{Extern, Global, Instance, Memory, Module, Store};
 
+use crate::backtrace::ProcessModuleEntry;
 use crate::fault::{VmResult, classify_instantiation_error};
 use crate::host::Host;
 use crate::loader::PreparedProcessVm;
@@ -137,11 +138,49 @@ pub(crate) struct ProcessVm {
     free_thread_instances: Vec<PooledThreadInstance>,
 }
 
+fn collect_process_modules(
+    main_module: &Module,
+    dyn_state: Option<&DynamicProcessVm>,
+) -> Vec<ProcessModuleEntry> {
+    let mut out = Vec::new();
+    if let Some(ds) = dyn_state {
+        for (idx, dso) in ds.modules.iter().enumerate() {
+            let id = if dso.handle == 1 {
+                0
+            } else {
+                u16::try_from(idx.saturating_add(1)).unwrap_or(u16::MAX)
+            };
+            let path = if dso.path.is_empty() {
+                dso.soname.clone()
+            } else {
+                dso.path.clone()
+            };
+            out.push(ProcessModuleEntry {
+                id,
+                path,
+                module: dso.module.clone(),
+            });
+        }
+    }
+    if !out.iter().any(|e| Module::same(&e.module, main_module)) {
+        out.insert(
+            0,
+            ProcessModuleEntry {
+                id: 0,
+                path: String::new(),
+                module: main_module.clone(),
+            },
+        );
+    }
+    out
+}
+
 impl ProcessVm {
     #[must_use]
     pub(crate) fn new(os: Arc<Os>, mut parts: ProcessVmParts) -> Self {
         parts.store.data_mut().set_active_task(parts.pid, parts.pid);
-        os.set_process_vm(parts.pid, parts.store_id, parts.memory);
+        let modules = collect_process_modules(&parts.module, parts.dyn_state.as_ref());
+        os.set_process_vm(parts.pid, parts.store_id, parts.memory, modules);
         Self {
             os,
             pid: parts.pid,
@@ -153,6 +192,11 @@ impl ProcessVm {
             threads: BTreeMap::new(),
             free_thread_instances: Vec::new(),
         }
+    }
+
+    pub(crate) fn sync_modules_to_os(&self) {
+        let modules = collect_process_modules(&self.module, self.dyn_state.as_ref());
+        self.os.set_process_modules(self.pid, modules);
     }
 
     pub(crate) fn pop_pooled_thread_instance(&mut self) -> Option<PooledThreadInstance> {
