@@ -138,6 +138,9 @@ pub const AF_UNSPEC: u16 = 0;
 pub const AF_UNIX: u16 = 1;
 pub const AF_INET: u16 = 2;
 pub const AF_INET6: u16 = 10;
+pub const AF_NETLINK: u16 = 16;
+
+pub const NETLINK_ROUTE: i32 = 0;
 
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
@@ -259,6 +262,7 @@ pub const SIOCGIFFLAGS: u64 = 0x8913;
 pub const SIOCGIFADDR: u64 = 0x8915;
 pub const SIOCGIFNETMASK: u64 = 0x891b;
 pub const SIOCGIFINDEX: u64 = 0x8933;
+pub const SIOCGIFTXQLEN: u64 = 0x8942;
 
 // Dynamic linking (`dylink.0` & musl `dlfcn.h`, `docs/abi.md` §13)
 pub const DYLINK0_SECTION_NAME: &[u8] = b"dylink.0";

@@ -381,6 +381,7 @@ impl InStoreRegistry {
     ) -> Result<(Option<GuestSockAddr>, Option<String>), Errno> {
         match addr {
             GuestSockAddr::UnixUnnamed => Ok((None, None)),
+            GuestSockAddr::Netlink { .. } => Err(Errno::Eafnosupport),
             GuestSockAddr::UnixPath(ref p) => {
                 if dom != AF_UNIX {
                     return Err(Errno::Einval);
@@ -479,7 +480,7 @@ impl InStoreRegistry {
                     self.inet_udp_sockets.remove(&p);
                 }
             }
-            GuestSockAddr::UnixUnnamed => {}
+            GuestSockAddr::UnixUnnamed | GuestSockAddr::Netlink { .. } => {}
         }
     }
 }

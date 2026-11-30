@@ -5,10 +5,10 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use wasmos_abi::linux::{
-    AF_INET, AF_INET6, AF_UNIX, IPPROTO_IPV6, IPPROTO_TCP, IPV6_V6ONLY, SOCK_CLOEXEC, SOCK_DGRAM,
-    SOCK_NONBLOCK, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, SO_ACCEPTCONN, SO_DOMAIN, SO_PEERCRED,
-    SO_PROTOCOL, SO_RCVBUF, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE, TCP_FASTOPEN,
-    TCP_FASTOPEN_CONNECT, TCP_NODELAY,
+    AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, IPPROTO_IPV6, IPPROTO_TCP, IPV6_V6ONLY, SOCK_CLOEXEC,
+    SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, SO_ACCEPTCONN,
+    SO_DOMAIN, SO_PEERCRED, SO_PROTOCOL, SO_RCVBUF, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE,
+    TCP_FASTOPEN, TCP_FASTOPEN_CONNECT, TCP_NODELAY,
 };
 use wasmos_abi::Errno;
 use wasmos_abi::wire::{SockAddrIn, SockAddrIn6, UCred};
@@ -127,13 +127,14 @@ impl NetworkConfig {
     }
 }
 
-/// Decoded guest socket address across `AF_UNIX`, `AF_INET`, and `AF_INET6`.
+/// Decoded guest socket address across `AF_UNIX`, `AF_INET`, `AF_INET6`, and `AF_NETLINK`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GuestSockAddr {
     UnixUnnamed,
     UnixPath(String),
     UnixAbstract(Vec<u8>),
     Inet(SocketAddr),
+    Netlink { pid: u32, groups: u32 },
 }
 
 impl GuestSockAddr {
@@ -188,6 +189,19 @@ impl GuestSockAddr {
                     sin6.scope_id,
                 ))))
             }
+            AF_NETLINK => {
+                let pid = raw
+                    .get(4..8)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map(u32::from_le_bytes)
+                    .ok_or(Errno::Einval)?;
+                let groups = raw
+                    .get(8..12)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map(u32::from_le_bytes)
+                    .ok_or(Errno::Einval)?;
+                Ok(Self::Netlink { pid, groups })
+            }
             _ => Err(Errno::Eafnosupport),
         }
     }
@@ -233,6 +247,14 @@ impl GuestSockAddr {
             }
             .encode()
             .to_vec(),
+            Self::Netlink { pid, groups } => {
+                let mut out = Vec::with_capacity(12);
+                out.extend_from_slice(&AF_NETLINK.to_le_bytes());
+                out.extend_from_slice(&0_u16.to_le_bytes());
+                out.extend_from_slice(&pid.to_le_bytes());
+                out.extend_from_slice(&groups.to_le_bytes());
+                out
+            }
         }
     }
 
@@ -240,6 +262,7 @@ impl GuestSockAddr {
     pub(super) fn unspecified_for_domain(domain: u16, port: u16) -> Self {
         match domain {
             AF_UNIX => Self::UnixUnnamed,
+            AF_NETLINK => Self::Netlink { pid: 0, groups: 0 },
             AF_INET6 => Self::Inet(SocketAddr::V6(SocketAddrV6::new(
                 Ipv6Addr::UNSPECIFIED,
                 port,
@@ -263,13 +286,18 @@ pub(super) fn decode_socket_open(
     if unix_only && dom != AF_UNIX {
         return Err(Errno::Eopnotsupp);
     }
-    if !matches!(dom, AF_UNIX | AF_INET | AF_INET6) {
+    if !matches!(dom, AF_UNIX | AF_INET | AF_INET6 | AF_NETLINK) {
         return Err(Errno::Eafnosupport);
     }
     let nonblock = (raw_type & SOCK_NONBLOCK) != 0;
     let cloexec = (raw_type & SOCK_CLOEXEC) != 0;
     let base_type = raw_type & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
-    if !matches!(base_type, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET) {
+    let valid_type = if dom == AF_NETLINK {
+        matches!(base_type, SOCK_RAW | SOCK_DGRAM)
+    } else {
+        matches!(base_type, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET)
+    };
+    if !valid_type {
         return Err(Errno::Eprotonosupport);
     }
     Ok((dom, base_type, nonblock, cloexec))

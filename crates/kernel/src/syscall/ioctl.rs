@@ -8,8 +8,8 @@ use wasmos_abi::Errno;
 use wasmos_abi::linux::{
     CLOSE_RANGE_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC,
     FIONBIO, FIONREAD, O_ACCMODE, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_WRONLY, SIOCGIFADDR,
-    SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFINDEX, SIOCGIFNETMASK, TCGETS, TCSETS, TCSETSF, TCSETSW,
-    TIOCGPGRP, TIOCGSID, TIOCGWINSZ, TIOCOUTQ, TIOCSCTTY, TIOCSPGRP, TIOCSWINSZ,
+    SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFINDEX, SIOCGIFNETMASK, SIOCGIFTXQLEN, TCGETS, TCSETS,
+    TCSETSF, TCSETSW, TIOCGPGRP, TIOCGSID, TIOCGWINSZ, TIOCOUTQ, TIOCSCTTY, TIOCSPGRP, TIOCSWINSZ,
 };
 use wasmos_abi::wire::{IfConf, IfReq, Termios, WinSize};
 
@@ -261,6 +261,12 @@ fn ioctl_socket(ctx: &mut SyscallCtx<'_>, req: u64, arg_ptr: u64) -> Result<i64,
             ctx.write_struct(arg_ptr, &ifr)?;
             Ok(0)
         }
+        SIOCGIFTXQLEN => {
+            let mut ifr = ctx.read_struct::<IfReq>(arg_ptr)?;
+            ifr.set_qlen(1000);
+            ctx.write_struct(arg_ptr, &ifr)?;
+            Ok(0)
+        }
         _ => Err(Errno::Enotty),
     }
 }
@@ -418,5 +424,7 @@ mod tests {
         assert_eq!(h.mem.write_struct(ifr_ptr, &IfReq::with_name(b"lo")), Ok(()));
         assert_eq!(h.call(|c| sys_ioctl(c, 11, SIOCGIFADDR, ifr_ptr)), SyscallOutcome::ok(0));
         assert_eq!(h.mem.read_bytes(ifr_ptr.saturating_add(20), 4), Ok(vec![127, 0, 0, 1]));
+        assert_eq!(h.call(|c| sys_ioctl(c, 11, SIOCGIFTXQLEN, ifr_ptr)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_i32(ifr_ptr.saturating_add(16)), Ok(1000));
     }
 }

@@ -263,6 +263,10 @@ impl IfReq {
         put_slice(&mut self.ifr_data, 0, &idx.to_le_bytes());
     }
 
+    pub fn set_qlen(&mut self, qlen: i32) {
+        put_slice(&mut self.ifr_data, 0, &qlen.to_le_bytes());
+    }
+
     pub fn set_ipv4(&mut self, ip: [u8; 4]) {
         let sin = SockAddrIn {
             family: AF_INET,

@@ -244,6 +244,7 @@ impl DatagramSocket {
     ) -> Result<(Option<GuestSockAddr>, Option<String>), Errno> {
         match addr {
             GuestSockAddr::UnixUnnamed => Ok((None, None)),
+            GuestSockAddr::Netlink { .. } => Err(Errno::Eafnosupport),
             GuestSockAddr::UnixPath(ref p) => {
                 if dom != AF_UNIX {
                     return Err(Errno::Einval);
@@ -336,7 +337,7 @@ impl DatagramSocket {
                 }
                 HostUdpSocket::send_or_lazy_bind(&mut self.host_udp, env.host_net, data, sa, wq, env.wake_tx)
             }
-            GuestSockAddr::UnixUnnamed => Err(Errno::Einval),
+            GuestSockAddr::UnixUnnamed | GuestSockAddr::Netlink { .. } => Err(Errno::Einval),
         }
     }
 
