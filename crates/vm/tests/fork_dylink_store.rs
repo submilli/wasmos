@@ -15,7 +15,6 @@ use support::{
     push_uleb, run_wasm_with_env,
 };
 use tokio::sync::mpsc;
-use wasmos_kernel::state::WaitReason;
 
 struct DynFn {
     ty: u32,
@@ -332,7 +331,10 @@ fn dynamic_fork_creates_one_new_store_zero_parent_instances_and_preserves_relocs
             let observer = tokio::spawn(async move {
                 let (os, s1) = loop {
                     if let Some(os) = driver_os.active_os() {
-                        let g1 = os.lock_kernel().unwrap_or_else(|e| panic!("{e}")).threads.get(&1).is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead));
+                        let g1 = {
+                            let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                            k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                        };
                         if g1 {
                             assert_eq!((os.live_store_count(), os.process_instance_count(1), os.total_live_instances()), (1, Some(4), 4));
                             break (os.clone(), os.process_store_id(1).unwrap_or_else(|| panic!("missing PID 1 Store")));
@@ -346,8 +348,10 @@ fn dynamic_fork_creates_one_new_store_zero_parent_instances_and_preserves_relocs
                     let st = {
                         let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
                         let cpid = k.processes.keys().copied().find(|&pid| pid != 1);
-                        let p_tty = k.threads.get(&1).is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead));
-                        let c_pipe = cpid.is_some_and(|cp| matches!(k.threads.get(&cp).and_then(|t| t.wait_reason), Some(WaitReason::PipeRead(_))));
+                        let p_tty = k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq));
+                        let c_pipe = cpid.is_some_and(|cp| {
+                            k.threads.get(&cp).is_some_and(|t| k.pipes.values().any(|p| t.is_waiting_on(&p.read_wq)))
+                        });
                         (cpid, p_tty && c_pipe)
                     };
                     if let (Some(cpid), true) = st {
@@ -366,7 +370,7 @@ fn dynamic_fork_creates_one_new_store_zero_parent_instances_and_preserves_relocs
                 loop {
                     let ready = {
                         let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
-                        k.zombies.contains_key(&child_pid) && k.threads.get(&1).is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead))
+                        k.zombies.contains_key(&child_pid) && k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
                     };
                     if ready {
                         assert_eq!((os.live_store_count(), os.process_instance_count(child_pid), os.process_instance_count(1), os.total_live_instances()), (1, None, Some(4), 4));

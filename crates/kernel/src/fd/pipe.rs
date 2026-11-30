@@ -118,6 +118,7 @@ pub struct PipeChannel {
     pub is_fifo: bool,
     pub r_counter: u64,
     pub w_counter: u64,
+    pub open_wq: WaitQueue,
     pub read_wq: WaitQueue,
     pub write_wq: WaitQueue,
 }
@@ -131,12 +132,14 @@ impl PipeChannel {
             is_fifo: false,
             r_counter: 0,
             w_counter: 0,
+            open_wq: WaitQueue::new(),
             read_wq: WaitQueue::new(),
             write_wq: WaitQueue::new(),
         })
     }
 
     pub fn new_fifo(budget: &Arc<MemoryBudget>, cap: usize) -> Result<Self, Errno> {
+        let io_wq = WaitQueue::new();
         Ok(Self {
             buf: PipeRingBuf::new(budget, cap)?,
             readers: 0,
@@ -144,8 +147,9 @@ impl PipeChannel {
             is_fifo: true,
             r_counter: 0,
             w_counter: 0,
-            read_wq: WaitQueue::new(),
-            write_wq: WaitQueue::new(),
+            open_wq: WaitQueue::new(),
+            read_wq: io_wq.clone(),
+            write_wq: io_wq,
         })
     }
 }

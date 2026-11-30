@@ -13,7 +13,6 @@ use crate::signal::delivery::{
 use crate::signal::{
     KSigAction, SIGKILL, SIGSEGV, SIGSTOP, SignalTarget, apply_sigprocmask, sig_bit,
 };
-use crate::state::WaitReason;
 
 /// `SYS_sigdeliver(sp)`: dequeues the lowest deliverable caught signal and writes its `SigFrame`.
 pub fn sys_sigdeliver(ctx: &mut SyscallCtx<'_>, sp: u64) -> SyscallOutcome {
@@ -249,7 +248,7 @@ pub fn sys_rt_sigsuspend(ctx: &mut SyscallCtx<'_>, mask_ptr: u64, sigsetsize: u6
             SyscallOutcome::Block => return SyscallOutcome::Block,
         }
     }
-    ctx.block_on(WaitReason::WaitChild)
+    ctx.block_until_signal()
 }
 
 #[cfg(test)]

@@ -13,7 +13,6 @@ use support::{
     push_sleb, push_uleb,
 };
 use tokio::sync::mpsc;
-use wasmos_kernel::state::WaitReason;
 use wasmos_vm::DEFAULT_PROCESS_STORE_LIMITS;
 
 const THREAD_CLONE_FLAGS: u64 = linux::CLONE_VM
@@ -70,7 +69,7 @@ async fn wait_for_checkpoint(
             let ready = os.lock_kernel().is_ok_and(|k| {
                 k.next_pid >= min_next_pid
                     && k.threads.len() == 1
-                    && k.threads.get(&tid).is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead))
+                    && k.threads.get(&tid).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
             });
             if ready {
                 return os;

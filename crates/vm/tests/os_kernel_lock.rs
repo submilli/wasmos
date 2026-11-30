@@ -17,7 +17,6 @@ use wasmos_abi::Errno;
 use wasmos_abi::signal::{SS_ONSTACK, StackT};
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::signal::SIGKILL;
-use wasmos_kernel::state::WaitReason;
 
 struct LockObservingEntropy {
     inner: DeterministicEntropy,
@@ -161,7 +160,7 @@ fn kernel_lock_is_released_before_blocking_suspension() {
                             .unwrap_or_else(|e| panic!("lock_kernel: {e}"));
                         k.threads
                             .get(&1)
-                            .is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead))
+                            .is_some_and(|t| t.is_waiting_on(&k.tty_wq))
                     };
                     if blocked_on_tty {
                         let _ = in_tx.send(VmInputEvent::Input(b"LOCK\n".to_vec()));

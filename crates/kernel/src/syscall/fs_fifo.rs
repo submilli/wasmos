@@ -4,14 +4,13 @@
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, S_IFBLK, S_IFCHR, S_IFIFO,
-    S_IFMT, S_IFREG, S_IFSOCK,
+    O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, POLLIN, POLLOUT, S_IFBLK,
+    S_IFCHR, S_IFIFO, S_IFMT, S_IFREG, S_IFSOCK,
 };
 
 use super::super::resolve_at;
 use super::super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
 use crate::fd::{FdEntry, OpenFileKind, PIPE_CAPACITY_BYTES, PipeChannel};
-use crate::state::WaitReason;
 
 pub fn sys_mknodat(
     ctx: &mut SyscallCtx<'_>,
@@ -91,13 +90,16 @@ pub(super) fn resume_fifo_open(ctx: &mut SyscallCtx<'_>, flags: i32) -> Option<S
         return Some(sig_out);
     }
 
-    let ready = ctx.kernel.pipes.get(&pipe_id).is_some_and(|p| {
-        if is_reader {
+    let Some((ready, open_wq)) = ctx.kernel.pipes.get(&pipe_id).map(|p| {
+        let ok = if is_reader {
             p.writers > 0 || p.w_counter != peer_counter
         } else {
             p.readers > 0 || p.r_counter != peer_counter
-        }
-    });
+        };
+        (ok, p.open_wq.clone())
+    }) else {
+        return Some(SyscallOutcome::err(Errno::Enxio));
+    };
     if ready {
         let kind = if is_reader {
             OpenFileKind::PipeRead(pipe_id)
@@ -107,13 +109,9 @@ pub(super) fn resume_fifo_open(ctx: &mut SyscallCtx<'_>, flags: i32) -> Option<S
         return Some(finish_fifo_open(ctx, kind, flags, cloexec));
     }
 
-    let wait = if is_reader {
-        WaitReason::FifoOpenRead(pipe_id)
-    } else {
-        WaitReason::FifoOpenWrite(pipe_id)
-    };
+    let wait_ev = if is_reader { POLLIN } else { POLLOUT };
     ctx.set_block_state(SyscallBlockState::FifoOpen { pipe_id, is_reader, peer_counter });
-    Some(ctx.block_on(wait))
+    Some(ctx.block_on_wq(&open_wq, wait_ev))
 }
 
 /// Opens a resolved FIFO (`ResolvedTarget::Fifo(pipe_id)`) according to POSIX semantics.
@@ -135,9 +133,8 @@ pub(super) fn open_fifo(
             pipe.writers = pipe.writers.saturating_add(1);
             pipe.r_counter = pipe.r_counter.saturating_add(1);
             pipe.w_counter = pipe.w_counter.saturating_add(1);
-            ctx.kernel.wake_matching(|r| {
-                matches!(r, WaitReason::FifoOpenRead(id) | WaitReason::FifoOpenWrite(id) if id == pipe_id)
-            });
+            let open_wq = pipe.open_wq.clone();
+            let _ = ctx.kernel.notify_wq(&open_wq, POLLIN | POLLOUT);
             finish_fifo_open(ctx, OpenFileKind::PipeRdWr(pipe_id), flags, cloexec)
         }
         O_RDONLY => {
@@ -145,9 +142,8 @@ pub(super) fn open_fifo(
             pipe.r_counter = pipe.r_counter.saturating_add(1);
             let writers_now = pipe.writers;
             let peer_counter = pipe.w_counter;
-            ctx.kernel.wake_matching(|r| {
-                matches!(r, WaitReason::FifoOpenWrite(id) if id == pipe_id)
-            });
+            let open_wq = pipe.open_wq.clone();
+            let _ = ctx.kernel.notify_wq(&open_wq, POLLOUT);
             if nonblock || writers_now > 0 {
                 finish_fifo_open(ctx, OpenFileKind::PipeRead(pipe_id), flags, cloexec)
             } else {
@@ -156,7 +152,7 @@ pub(super) fn open_fifo(
                     is_reader: true,
                     peer_counter,
                 });
-                ctx.block_on(WaitReason::FifoOpenRead(pipe_id))
+                ctx.block_on_wq(&open_wq, POLLIN)
             }
         }
         O_WRONLY => {
@@ -167,9 +163,8 @@ pub(super) fn open_fifo(
             pipe.w_counter = pipe.w_counter.saturating_add(1);
             let readers_now = pipe.readers;
             let peer_counter = pipe.r_counter;
-            ctx.kernel.wake_matching(|r| {
-                matches!(r, WaitReason::FifoOpenRead(id) if id == pipe_id)
-            });
+            let open_wq = pipe.open_wq.clone();
+            let _ = ctx.kernel.notify_wq(&open_wq, POLLIN);
             if nonblock || readers_now > 0 {
                 finish_fifo_open(ctx, OpenFileKind::PipeWrite(pipe_id), flags, cloexec)
             } else {
@@ -178,7 +173,7 @@ pub(super) fn open_fifo(
                     is_reader: false,
                     peer_counter,
                 });
-                ctx.block_on(WaitReason::FifoOpenWrite(pipe_id))
+                ctx.block_on_wq(&open_wq, POLLOUT)
             }
         }
         _ => SyscallOutcome::err(Errno::Einval),
@@ -210,19 +205,16 @@ mod tests {
             SyscallOutcome::err(Errno::Eexist)
         );
 
-        // stat reports S_IFIFO.
         let st_ptr = h.alloc(128);
         assert_eq!(h.call(|c| sys_newfstatat(c, AT_FDCWD, path, st_ptr, 0)), SyscallOutcome::ok(0));
         let st = h.mem.read_struct::<KStat>(st_ptr).unwrap_or_default();
         assert_eq!(st.mode & S_IFMT, S_IFIFO);
 
-        // O_WRONLY | O_NONBLOCK with no readers -> ENXIO.
         assert_eq!(
             h.call(|c| sys_openat(c, AT_FDCWD, path, O_WRONLY | O_NONBLOCK, 0)),
             SyscallOutcome::err(Errno::Enxio)
         );
 
-        // GNU Make jobserver pattern: O_RDONLY|O_NONBLOCK then O_WRONLY|O_NONBLOCK, write tokens, read tokens.
         let SyscallOutcome::Done(rfd) =
             h.call(|c| sys_openat(c, AT_FDCWD, path, O_RDONLY | O_NONBLOCK, 0))
         else {
@@ -240,7 +232,6 @@ mod tests {
         assert_eq!(h.call(|c| sys_read(c, i32::try_from(rfd).unwrap_or(-1), tok_out, 1)), SyscallOutcome::ok(1));
         assert_eq!(h.mem.read_bytes(tok_out, 1), Ok(b"+".to_vec()));
 
-        // O_RDWR opens immediately and can read remaining tokens + write new ones.
         let SyscallOutcome::Done(rwfd) = h.call(|c| sys_openat(c, AT_FDCWD, path, O_RDWR, 0)) else {
             panic!("expected rdwr fd");
         };
@@ -250,7 +241,6 @@ mod tests {
         assert_eq!(h.call(|c| sys_write(c, rwfd_i32, tok_in, 1)), SyscallOutcome::ok(1));
         assert_eq!(h.call(|c| sys_read(c, rwfd_i32, tok_out, 1)), SyscallOutcome::ok(1));
 
-        // Unlink while open keeps channel alive until all FDs close, then frees pipe & budget.
         assert_eq!(h.call(|c| sys_unlinkat(c, AT_FDCWD, path, 0)), SyscallOutcome::ok(0));
         assert_eq!(h.kernel.pipes.len(), 1);
         assert_eq!(h.call(|c| sys_close(c, i32::try_from(rfd).unwrap_or(-1))), SyscallOutcome::ok(0));
@@ -266,14 +256,17 @@ mod tests {
         let mode = i32::try_from(S_IFIFO | 0o600).unwrap_or(0);
         assert_eq!(h.call(|c| sys_mknodat(c, AT_FDCWD, path, mode, 0)), SyscallOutcome::ok(0));
 
-        // Blocking O_RDONLY blocks until a writer opens the same FIFO, then succeeds.
         let out = h.run_fn_with_wakeup(
             |c| sys_openat(c, AT_FDCWD, path, O_RDONLY, 0),
             |kernel, _mem| {
-                if let Some(pipe) = kernel.pipes.values_mut().next() {
+                let open_wq = kernel.pipes.values_mut().next().map(|pipe| {
                     assert_eq!(pipe.readers, 1);
                     pipe.writers = pipe.writers.saturating_add(1);
                     pipe.w_counter = pipe.w_counter.saturating_add(1);
+                    pipe.open_wq.clone()
+                });
+                if let Some(wq) = open_wq {
+                    assert_eq!(kernel.notify_wq(&wq, POLLIN), 1);
                 }
             },
         );

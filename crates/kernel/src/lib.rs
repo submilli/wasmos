@@ -9,6 +9,7 @@ pub mod fd;
 pub mod mem;
 pub mod mm;
 pub mod net;
+pub mod sched;
 pub mod signal;
 pub mod state;
 pub mod sync;

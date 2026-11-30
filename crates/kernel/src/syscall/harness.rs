@@ -4,27 +4,25 @@
 //! [`DeterministicEntropy`] with page 0 (`[0, 64 KiB)`) marked `PROT_NONE`, requiring zero
 //! guest binaries and zero engine handles (`docs/arch.md` §5.2, §5.3).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::sync::mpsc;
 use wasmos_abi::kernel_block;
 use wasmos_abi::linux::O_WRONLY;
 
 use super::seam::{
-    SyscallBlockState, SyscallCtx, SyscallOutcome, begin_syscall, run_handler_step,
-    run_import_step, run_syscall_step,
+    SyscallCtx, SyscallOutcome, begin_syscall, run_handler_step, run_import_step, run_syscall_step,
 };
 use crate::budget::{BudgetedVec, MemoryBudget};
 use crate::clock::FakeClock;
 use crate::entropy::DeterministicEntropy;
-use crate::event::WaitQueue;
+use crate::event::{NetWakeQueue, WaitQueue};
 use crate::fd::{FdEntry, OpenFileKind};
 use crate::mem::{GuestMemExt, PagePerm, VecGuestMem};
 use crate::net::{NetSubsystem, NetworkConfig};
 use crate::signal::{SignalActions, SignalsV2};
-use crate::state::{KernelState, ProcessEntry, ThreadEntry};
+use crate::state::{FutexTable, KernelState, ProcRunState, ProcessEntry, ThreadEntry, ThreadState};
 use crate::tty::Tty;
 use crate::vfs::{BaseImage, Vfs};
 
@@ -60,7 +58,6 @@ impl SyscallHarness {
         let clock = Arc::clone(&fake_clock) as Arc<dyn crate::clock::Clock>;
         let mut vfs = Vfs::from_base_image(&BaseImage::new(), Arc::clone(&budget));
         vfs.set_clock(Arc::clone(&clock));
-        let (net_tx, _net_rx) = mpsc::unbounded_channel();
         let mut kernel = KernelState {
             budget: Arc::clone(&budget),
             boot_instant: Instant::now(),
@@ -68,7 +65,11 @@ impl SyscallHarness {
             vfs,
             tty: Tty::new(false, false),
             tty_wq: WaitQueue::new(),
-            net: NetSubsystem::new(NetworkConfig::default(), Arc::clone(&budget), net_tx),
+            net: NetSubsystem::new(
+                NetworkConfig::default(),
+                Arc::clone(&budget),
+                NetWakeQueue::new(),
+            ),
             bin_bytes: BTreeMap::new(),
             current_pid: 1,
             current_tid: 1,
@@ -80,10 +81,11 @@ impl SyscallHarness {
             file_locks: crate::fd::FileLockTable::default(),
             processes: BTreeMap::new(),
             threads: BTreeMap::new(),
-            futex_waiters: VecDeque::new(),
+            futex_queues: FutexTable::new(),
+            timer_waiters: BTreeSet::new(),
             zombies: BTreeMap::new(),
             pipes: BTreeMap::new(),
-            run_queue: VecDeque::new(),
+            proc_run_queue: VecDeque::new(),
             stdin_data: Vec::new(),
             stdin_pos: 0,
             stdout_buf: BudgetedVec::new(Arc::clone(&budget)),
@@ -102,32 +104,9 @@ impl SyscallHarness {
             (2, FdEntry { ofd_id: err_ofd, cloexec: false }),
         ]);
 
-        kernel.threads.insert(
-            1,
-            ThreadEntry {
-                tid: 1,
-                pid: 1,
-                kb_addr: Self::KB_ADDR,
-                frame_buf_addr: None,
-                extra_tls_vma: None,
-                sig_blocked: 0,
-                sig_pending: 0,
-                clear_child_tid: 0,
-                robust_list_head: 0,
-                wait_reason: None,
-                block_state: SyscallBlockState::Fresh,
-                thread_exit_code: None,
-                fork_requested: None,
-                clone_thread_requested: None,
-                clone_result: None,
-                dlopen_requested: None,
-                dlopen_result: None,
-                spawn_requested: None,
-                spawn_result: None,
-                exec_requested: None,
-                exec_result: None,
-            },
-        );
+        let mut t1 = ThreadEntry::new(1, 1, Self::KB_ADDR);
+        t1.state = ThreadState::Running;
+        kernel.threads.insert(1, t1);
         kernel.processes.insert(
             1,
             ProcessEntry {
@@ -155,6 +134,11 @@ impl SyscallHarness {
                 stop_report: None,
                 continue_report: false,
                 threads: vec![1],
+                run_state: ProcRunState::Running {
+                    woken_while_running: false,
+                },
+                runnable_threads: VecDeque::new(),
+                child_wq: WaitQueue::new(),
                 group_exit_status: None,
             },
         );
@@ -208,16 +192,54 @@ impl SyscallHarness {
         begin_syscall(&mut self.kernel, self.tid);
     }
 
+    fn prepare_harness_step(&mut self) {
+        let is_stopped = self
+            .kernel
+            .processes
+            .get(&self.pid)
+            .is_some_and(|p| p.stopped);
+        if !is_stopped {
+            if let Some(t) = self.kernel.threads.get_mut(&self.tid) {
+                if t.state == ThreadState::Runnable {
+                    t.state = ThreadState::Running;
+                    t.woken_while_running = false;
+                }
+            }
+            if let Some(p) = self.kernel.processes.get_mut(&self.pid) {
+                p.runnable_threads.retain(|&cand| cand != self.tid);
+                p.run_state = ProcRunState::Running {
+                    woken_while_running: false,
+                };
+            }
+        }
+    }
+
+    fn after_block_hook(&mut self) {
+        let now = self.kernel.clock.now_instant();
+        let _ = self.kernel.wake_expired_timers(now);
+        self.kernel.flush_net_wakes();
+        if self
+            .kernel
+            .threads
+            .get(&self.tid)
+            .is_some_and(|t| t.state == ThreadState::Blocked)
+        {
+            let _ = self.kernel.wake_thread(self.tid);
+        }
+    }
+
     /// Runs one full seam step (pre/post signals + `syscall_exit` epilogue) for `handler`.
     pub fn step_fn(
         &mut self,
         handler: impl FnOnce(&mut SyscallCtx<'_>) -> SyscallOutcome,
     ) -> SyscallOutcome {
+        self.prepare_harness_step();
         self.call(|ctx| run_handler_step(ctx, handler))
     }
 
     /// Runs one full seam step for `sys_nr` (`wasmos_abi::syscalls::nr::*`).
     pub fn step_nr(&mut self, sys_nr: u32, args: &[u64]) -> SyscallOutcome {
+        self.prepare_harness_step();
         self.call(|ctx| run_syscall_step(ctx, sys_nr, args))
     }
 
@@ -228,6 +250,7 @@ impl SyscallHarness {
         nr_opt: Option<u32>,
         args: &[u64],
     ) -> SyscallOutcome {
+        self.prepare_harness_step();
         self.call(|ctx| run_import_step(ctx, import_name, nr_opt, args))
     }
 
@@ -244,10 +267,8 @@ impl SyscallHarness {
             if out != SyscallOutcome::Block {
                 return out;
             }
-            if let Some(t) = self.kernel.threads.get_mut(&self.tid) {
-                t.wait_reason = None;
-            }
             on_block(&mut self.kernel, &mut self.mem);
+            self.after_block_hook();
         }
         SyscallOutcome::Block
     }
@@ -260,14 +281,13 @@ impl SyscallHarness {
     ) -> SyscallOutcome {
         self.begin();
         for _ in 0..MAX_HARNESS_BLOCK_ITERS {
+            self.prepare_harness_step();
             let out = self.call(|ctx| run_handler_step(ctx, &mut handler));
             if out != SyscallOutcome::Block {
                 return out;
             }
-            if let Some(t) = self.kernel.threads.get_mut(&self.tid) {
-                t.wait_reason = None;
-            }
             on_block(&mut self.kernel, &mut self.mem);
+            self.after_block_hook();
         }
         SyscallOutcome::Block
     }
@@ -279,12 +299,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use wasmos_abi::RESTART_SYSCALL;
+    use wasmos_abi::linux::POLLIN;
 
     use super::*;
     use crate::mem::GuestMem;
-    use crate::syscall::seam::SyscallControl;
     use crate::signal::{KSigAction, SA_RESTART, SIGCONT, SIGKILL, SIGSTOP, SIGUSR1};
-    use crate::state::WaitReason;
+    use crate::syscall::seam::SyscallControl;
 
     #[test]
     fn seam_handles_restartable_block_sa_restart_control_and_post_sigstop_idempotence() {
@@ -298,17 +318,25 @@ mod tests {
 
         // 1. Restartable wait (`restartable = true`) interrupted by `SA_RESTART` handler -> `RESTART_SYSCALL`
         //    and `signal_pending = 1` published in `VecGuestMem` kernel block.
+        let child_wq = h
+            .kernel
+            .processes
+            .get(&1)
+            .map_or_else(WaitQueue::new, |p| p.child_wq.clone());
+        let wq_for_step = child_wq.clone();
         h.begin();
         let step1 = h.step_fn(|ctx| {
             if let Some(sig_out) = ctx.check_signals_for_wait(true) {
                 return sig_out;
             }
-            ctx.block_on(WaitReason::WaitChild)
+            ctx.block_on_wq(&wq_for_step, POLLIN)
         });
         assert_eq!(step1, SyscallOutcome::Block);
-        assert_eq!(
-            h.kernel.threads.get(&1).and_then(|t| t.wait_reason),
-            Some(WaitReason::WaitChild)
+        assert!(
+            h.kernel
+                .threads
+                .get(&1)
+                .is_some_and(|t| t.is_waiting_on(&child_wq))
         );
 
         h.kernel.send_signal_to_pid(1, SIGUSR1);

@@ -22,7 +22,9 @@ use crate::budget::MemoryBudget;
 
 pub use self::addr::{GuestSockAddr, NetworkConfig, NetworkMode, PortMapping};
 pub use self::host_tcp::{ConnectTcpFuture, HostNetProvider, TokioHostNet};
-pub use crate::event::{EpollInstance, EpollReadyState, EpollReg, EventFdState, WaitQueue};
+pub use crate::event::{
+    EpollInstance, EpollReadyState, EpollReg, EventFdState, NetWakeQueue, WaitQueue,
+};
 pub use wasmos_abi::linux::{
     AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, AF_UNSPEC, EPOLLONESHOT, EPOLLRDHUP, EPOLLRDNORM,
     EPOLLWRNORM, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLET, IPPROTO_IP, IPPROTO_IPV6,
@@ -87,7 +89,7 @@ pub type SocketRecvOutcome = Option<(Vec<u8>, Option<GuestSockAddr>, Vec<u64>, b
 pub struct NetSubsystem {
     pub config: NetworkConfig,
     budget: Arc<MemoryBudget>,
-    wake_tx: mpsc::UnboundedSender<()>,
+    wakes: NetWakeQueue,
     host_net: Arc<dyn HostNetProvider>,
     next_sock_id: u64,
     pub sockets: BTreeMap<u64, SocketEntry>,
@@ -100,17 +102,37 @@ pub struct NetSubsystem {
 
 impl NetSubsystem {
     #[must_use]
-    pub fn new(config: NetworkConfig, budget: Arc<MemoryBudget>, wake_tx: mpsc::UnboundedSender<()>) -> Self {
-        Self::with_host_net(config, budget, wake_tx, Arc::new(TokioHostNet))
+    pub fn new(config: NetworkConfig, budget: Arc<MemoryBudget>, wakes: NetWakeQueue) -> Self {
+        Self::with_host_net(config, budget, wakes, Arc::new(TokioHostNet))
     }
 
     #[must_use]
-    pub fn with_host_net(config: NetworkConfig, budget: Arc<MemoryBudget>, wake_tx: mpsc::UnboundedSender<()>, host_net: Arc<dyn HostNetProvider>) -> Self {
+    pub fn with_host_net(config: NetworkConfig, budget: Arc<MemoryBudget>, wakes: NetWakeQueue, host_net: Arc<dyn HostNetProvider>) -> Self {
         Self {
-            config, budget, wake_tx, host_net, next_sock_id: 1, sockets: BTreeMap::new(),
+            config, budget, wakes, host_net, next_sock_id: 1, sockets: BTreeMap::new(),
             in_store: InStoreRegistry::new(), epolls: BTreeMap::new(), next_epoll_id: 1,
             eventfds: BTreeMap::new(), next_eventfd_id: 1,
         }
+    }
+
+    fn new_wq(&self) -> WaitQueue {
+        WaitQueue::with_wake_queue(self.wakes.clone())
+    }
+
+    #[must_use]
+    pub fn drain_wakes(&self) -> Vec<(WaitQueue, u32)> {
+        self.wakes.drain()
+    }
+
+    #[must_use]
+    pub fn socket_wq(&self, sock_id: u64) -> Option<WaitQueue> {
+        self.sockets.get(&sock_id).map(|s| s.wq.clone())
+    }
+
+    pub fn has_active_waiters(&self, pred: impl Fn(i32) -> bool) -> bool {
+        !self.sockets.is_empty()
+            && (self.sockets.values().any(|s| s.wq.any_waiter(&pred))
+                || self.epolls.values().any(|ep| ep.wq.any_waiter(&pred)))
     }
 
     fn alloc_sock_id(&mut self) -> u64 {
@@ -122,21 +144,21 @@ impl NetSubsystem {
     pub fn create_eventfd(&mut self, initval: u32, semaphore: bool) -> u64 {
         let id = self.next_eventfd_id;
         self.next_eventfd_id = self.next_eventfd_id.saturating_add(1);
-        self.eventfds.insert(id, EventFdState { counter: u64::from(initval), semaphore, wq: WaitQueue::new() });
+        self.eventfds.insert(id, EventFdState { counter: u64::from(initval), semaphore, wq: self.new_wq() });
         id
     }
 
     pub fn create_epoll(&mut self) -> u64 {
         let id = self.next_epoll_id;
         self.next_epoll_id = self.next_epoll_id.saturating_add(1);
-        self.epolls.insert(id, EpollInstance::new(id));
+        self.epolls.insert(id, EpollInstance::with_wq(id, self.new_wq()));
         id
     }
 
     pub fn create_socket(&mut self, domain: i32, raw_type: i32, protocol: i32) -> Result<(u64, bool, bool), Errno> {
         let (dom, base_type, nonblock, cloexec) = decode_socket_open(domain, raw_type, false)?;
         let id = self.alloc_sock_id();
-        let wq = WaitQueue::new();
+        let wq = self.new_wq();
         let state = match (dom, base_type) {
             (AF_NETLINK, _) => SocketState::Netlink(NetlinkSocket::new(protocol, wq.clone())?),
             (_, SOCK_DGRAM) => SocketState::Datagram(DatagramSocket::new(wq.clone())),
@@ -181,7 +203,7 @@ impl NetSubsystem {
         let (bound, vfs_path) = match &mut s.state {
             SocketState::Netlink(nl) => (Some(nl.bind(sock_id, addr)?), None),
             SocketState::Datagram(dg) => {
-                let mut env = DgramEnv { in_store: &mut self.in_store, budget: &self.budget, config: &self.config, host_net: self.host_net.as_ref(), wake_tx: &self.wake_tx };
+                let mut env = DgramEnv { in_store: &mut self.in_store, budget: &self.budget, config: &self.config, host_net: self.host_net.as_ref() };
                 dg.bind(s.domain, addr, &s.wq, &mut env)?
             }
             _ => self.in_store.bind_stream_addr(s.domain, addr)?,
@@ -231,7 +253,7 @@ impl NetSubsystem {
                             q.push_back(PendingAccept::HostStream { stream, local, peer });
                         }
                     };
-                    stop_txs.push(spawn_host_tcp_listener(self.host_net.as_ref(), hb, listener_wq.clone(), self.wake_tx.clone(), push)?);
+                    stop_txs.push(spawn_host_tcp_listener(self.host_net.as_ref(), hb, listener_wq.clone(), push)?);
                 }
             }
             GuestSockAddr::UnixUnnamed | GuestSockAddr::Netlink { .. } => return Err(Errno::Einval),
@@ -259,8 +281,8 @@ impl NetSubsystem {
                 (peer, Some(local), wq, SocketState::InStoreStream(ep))
             }
             PendingAccept::HostStream { stream, local, peer } => {
-                let wq = WaitQueue::new();
-                let ht = HostTcpSocket::from_accepted(stream, local, peer, wq.clone(), self.wake_tx.clone())?;
+                let wq = self.new_wq();
+                let ht = HostTcpSocket::from_accepted(stream, local, peer, wq.clone())?;
                 (GuestSockAddr::Inet(peer), Some(GuestSockAddr::Inet(local)), wq, SocketState::HostTcp(ht))
             }
         };
@@ -280,7 +302,6 @@ impl NetSubsystem {
             if update_bound { s.bound_addr = Some(client_addr); }
             s.state = SocketState::InStoreStream(ep_client);
         }
-        let _ = self.wake_tx.send(());
         Ok(true)
     }
 
@@ -326,7 +347,7 @@ impl NetSubsystem {
                 if !self.config.mode.allows_external() {
                     return Err(Errno::Eacces);
                 }
-                let ht = HostTcpSocket::spawn_connect(self.host_net.as_ref(), sa, client_wq, self.wake_tx.clone())?;
+                let ht = HostTcpSocket::spawn_connect(self.host_net.as_ref(), sa, client_wq)?;
                 if let Some(s) = self.sockets.get_mut(&sock_id) {
                     s.state = SocketState::HostTcp(ht);
                 }
@@ -339,21 +360,13 @@ impl NetSubsystem {
     pub fn try_send_socket(&mut self, sock_id: u64, data: &[u8], dest_opt: Option<GuestSockAddr>, rights_ofds: Vec<u64>) -> Result<Option<usize>, Errno> {
         let s = self.sockets.get_mut(&sock_id).ok_or(Errno::Ebadf)?;
         match &mut s.state {
-            SocketState::InStoreStream(ep) => {
-                let n = ep.write_bytes(data, rights_ofds)?;
-                let _ = self.wake_tx.send(());
-                Ok(Some(n))
-            }
+            SocketState::InStoreStream(ep) => Ok(Some(ep.write_bytes(data, rights_ofds)?)),
             SocketState::HostTcp(ht) => ht.try_write(data),
             SocketState::Datagram(dg) => {
-                let mut env = DgramEnv { in_store: &mut self.in_store, budget: &self.budget, config: &self.config, host_net: self.host_net.as_ref(), wake_tx: &self.wake_tx };
+                let mut env = DgramEnv { in_store: &mut self.in_store, budget: &self.budget, config: &self.config, host_net: self.host_net.as_ref() };
                 dg.send((s.domain, s.ipv6_v6only, s.wq.clone()), &mut s.bound_addr, data, dest_opt, rights_ofds, &mut env)
             }
-            SocketState::Netlink(nl) => {
-                let n = nl.send(sock_id, data)?;
-                let _ = self.wake_tx.send(());
-                Ok(Some(n))
-            }
+            SocketState::Netlink(nl) => Ok(Some(nl.send(sock_id, data)?)),
             SocketState::Unconnected | SocketState::Listening(_) => Err(Errno::Enotconn),
         }
     }
@@ -378,7 +391,6 @@ impl NetSubsystem {
         match &s.state {
             SocketState::InStoreStream(ep) => {
                 ep.shutdown(how);
-                let _ = self.wake_tx.send(());
                 Ok(())
             }
             SocketState::HostTcp(ht) => ht.shutdown(how),
@@ -480,11 +492,9 @@ impl NetSubsystem {
         if let Some(bound) = &s.bound_addr {
             self.in_store.unbind(sock_id, s.sock_type, bound);
         }
+        s.wq.notify(POLLIN | POLLOUT | POLLERR | POLLHUP | POLLNVAL);
         match s.state {
-            SocketState::InStoreStream(ep) => {
-                orphaned.extend(ep.close_endpoint());
-                let _ = self.wake_tx.send(());
-            }
+            SocketState::InStoreStream(ep) => orphaned.extend(ep.close_endpoint()),
             SocketState::HostTcp(ht) => ht.close(),
             SocketState::Listening(ls) => {
                 for tx in ls.stop_txs {

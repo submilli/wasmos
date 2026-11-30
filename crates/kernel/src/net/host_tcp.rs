@@ -101,7 +101,6 @@ impl HostTcpSocket {
         provider: &dyn HostNetProvider,
         target: SocketAddr,
         wq: WaitQueue,
-        wake_tx: mpsc::UnboundedSender<()>,
     ) -> Result<Self, Errno> {
         let connect_fut = provider.connect_tcp(target)?;
         let phase = Arc::new(Mutex::new(HostConnectPhase::Connecting));
@@ -116,7 +115,7 @@ impl HostTcpSocket {
                     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
                 });
                 let peer = tokio_stream.peer_addr().unwrap_or(target);
-                build_host_tcp_inner(tokio_stream, local, peer, wq_task.clone(), wake_tx.clone())
+                build_host_tcp_inner(tokio_stream, local, peer, wq_task.clone())
                     .map_err(|_| Errno::Eio)
             });
             match outcome {
@@ -136,7 +135,6 @@ impl HostTcpSocket {
                     wq_task.notify(POLLIN | POLLOUT | POLLERR | POLLHUP);
                 }
             }
-            let _ = wake_tx.send(());
         });
 
         Ok(Self {
@@ -151,9 +149,8 @@ impl HostTcpSocket {
         local: SocketAddr,
         peer: SocketAddr,
         wq: WaitQueue,
-        wake_tx: mpsc::UnboundedSender<()>,
     ) -> Result<Self, Errno> {
-        let inner = build_host_tcp_inner(tokio_stream, local, peer, wq.clone(), wake_tx)?;
+        let inner = build_host_tcp_inner(tokio_stream, local, peer, wq.clone())?;
         Ok(Self {
             phase: Arc::new(Mutex::new(HostConnectPhase::Connected(inner))),
             so_error: Arc::new(Mutex::new(None)),
@@ -363,7 +360,6 @@ fn spawn_fd_notifier(
     (arm, stop): (Arc<Notify>, Arc<Notify>),
     cached: Arc<Mutex<u32>>,
     wq: WaitQueue,
-    wake_tx: mpsc::UnboundedSender<()>,
     map_ready: fn(Ready) -> u32,
 ) {
     tokio::spawn(async move {
@@ -381,7 +377,6 @@ fn spawn_fd_notifier(
                         *c |= bits;
                     }
                     wq.notify(bits);
-                    let _ = wake_tx.send(());
                 }
             }
         }
@@ -393,7 +388,6 @@ fn build_host_tcp_inner(
     local: SocketAddr,
     peer: SocketAddr,
     wq: WaitQueue,
-    wake_tx: mpsc::UnboundedSender<()>,
 ) -> Result<HostTcpInner, Errno> {
     let std_stream = tokio_stream.into_std().map_err(|e| io_err_to_errno(&e))?;
     let _ = std_stream.set_nodelay(true);
@@ -412,7 +406,6 @@ fn build_host_tcp_inner(
         (Arc::clone(&arm_read), Arc::clone(&stop)),
         Arc::clone(&cached_ready),
         wq.clone(),
-        wake_tx.clone(),
         |r| {
             let mut bits = POLLIN | EPOLLRDNORM;
             if r.is_read_closed() {
@@ -427,7 +420,6 @@ fn build_host_tcp_inner(
         (Arc::clone(&arm_write), Arc::clone(&stop)),
         Arc::clone(&cached_ready),
         wq,
-        wake_tx,
         |r| {
             let mut bits = POLLOUT | EPOLLWRNORM;
             if r.is_write_closed() {
@@ -453,7 +445,6 @@ pub(super) fn spawn_host_tcp_listener<F>(
     provider: &dyn HostNetProvider,
     bind_addr: SocketAddr,
     listener_wq: WaitQueue,
-    wake_tx: mpsc::UnboundedSender<()>,
     on_accept: F,
 ) -> Result<mpsc::UnboundedSender<()>, Errno>
 where
@@ -471,7 +462,6 @@ where
                     let local = stream.local_addr().unwrap_or(bind_addr);
                     on_accept(stream, local, peer);
                     listener_wq.notify(POLLIN | EPOLLRDNORM);
-                    let _ = wake_tx.send(());
                 }
             }
         }

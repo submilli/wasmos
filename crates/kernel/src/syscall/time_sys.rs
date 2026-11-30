@@ -14,7 +14,6 @@ use wasmos_abi::wire::{ITimerVal, RUsage, Rlimit64, SysInfo, Timespec, Timeval, 
 use wasmos_abi::{Errno, SYS_RISCV_FLUSH_ICACHE_LOCAL};
 
 use super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
-use crate::state::WaitReason;
 
 /// Reads and validates a 16-byte Linux `struct timespec` from non-null `ts_ptr` via [`GuestMem`].
 pub fn read_timespec_duration(ctx: &SyscallCtx<'_>, ts_ptr: u64) -> Result<Duration, Errno> {
@@ -41,7 +40,7 @@ fn sleep_until(
     if let Some(sig_out) = ctx.check_signals_for_wait(false) {
         return sig_out;
     }
-    ctx.block_on(WaitReason::Sleep(deadline))
+    ctx.block_until_deadline(deadline)
 }
 
 pub fn sys_sysinfo(ctx: &mut SyscallCtx<'_>, info_ptr: u64) -> SyscallOutcome {

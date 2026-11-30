@@ -1,7 +1,7 @@
 //! 1-vCPU cooperative & 2ms-epoch-preemptive scheduler iterating over per-process [`ProcessVm`]s
-//! (`docs/arch.md` §3.3, §3.5, §4.2, §4.4, §4.7; `docs/arch-plan.md` M1-08).
+//! (`docs/arch.md` §3.3, §3.5, §4.2, §4.3, §4.4, §4.7; `docs/arch-plan.md` M1-08, M2-01).
 //!
-//! Upholds `docs/arch.md` §3.5 & §4.4:
+//! Upholds `docs/arch.md` §3.5, §4.3 & §4.4:
 //! - Every scheduler and lifecycle function inside the run loop returns
 //!   `Result<StepControl, KernelBug>` (via [`PostStep`]) — guest traps, uncaught exceptions, bad
 //!   `execve`s, and budget refusals are resolved per process and can never escape the scheduler.
@@ -89,48 +89,24 @@ fn check_preemptive_signal(
         }
         if let Some(p) = k.processes.get_mut(&pid) {
             p.sig_pending &= !sig_bit(sig);
-            p.stopped = true;
-            p.stop_report = Some(sig);
-            let ppid = p.ppid;
-            k.wake_wait4_parent(ppid);
         }
+        k.stop_process(pid, sig);
     }
     chosen
 }
 
 /// Selects the next queued [`ProcessVm`] and its next runnable `tid` in round-robin order
-/// (`docs/arch.md` §4.2, §4.7; `docs/arch-plan.md` M1-08).
+/// (`docs/arch.md` §4.2, §4.3, §4.7; `docs/arch-plan.md` M1-08, M2-01).
 fn next_runnable_process_vm(
     os: &Os,
     vm: &mut VmState,
 ) -> Result<Option<(Box<ProcessVm>, i32)>, KernelBug> {
     let mut k = os.lock_kernel()?;
-    vm.sync_from_kernel(&mut k);
-    while let Some(pid) = vm.pop_next_pid() {
-        let is_running_proc = k.processes.get(&pid).is_some_and(|p| !p.stopped);
-        if !is_running_proc {
-            if let Some(pvm) = vm.get_proc_mut(pid) {
-                pvm.clear_runnable_threads();
-            }
-            continue;
+    while let Some((pid, tid)) = k.pop_next_runnable_step() {
+        if let Some(proc_vm) = vm.checkout_process(pid) {
+            return Ok(Some((proc_vm, tid)));
         }
-        let picked = vm.get_proc_mut(pid).and_then(|pvm| {
-            while let Some(tid) = pvm.pick_thread() {
-                let runnable = k
-                    .threads
-                    .get(&tid)
-                    .is_some_and(|t| t.pid == pid && t.wait_reason.is_none());
-                if runnable {
-                    return Some(tid);
-                }
-            }
-            None
-        });
-        if let Some(tid) = picked {
-            if let Some(proc_vm) = vm.checkout_process(pid) {
-                return Ok(Some((proc_vm, tid)));
-            }
-        }
+        k.finish_process_step(pid, tid);
     }
     Ok(None)
 }
@@ -143,7 +119,9 @@ async fn step_process_vm(
 ) -> Result<StepControl, KernelBug> {
     match run_process_vm_step(os, vm, proc_vm, tid).await? {
         PostStep::Keep(proc_vm) => {
+            let pid = proc_vm.pid;
             vm.checkin_process(proc_vm);
+            os.lock_kernel()?.finish_process_step(pid, tid);
             Ok(StepControl::Continue)
         }
         PostStep::ProcessExited { pid1_exited } => Ok(if pid1_exited {
@@ -172,7 +150,6 @@ async fn run_process_vm_step(
             return Ok(PostStep::Keep(proc_vm));
         };
         if !k.processes.get(&pid).is_some_and(|p| !p.stopped) {
-            proc_vm.clear_runnable_threads();
             return Ok(PostStep::Keep(proc_vm));
         }
         check_preemptive_signal(&mut k, pid, tid, sig_blocked)
@@ -181,7 +158,6 @@ async fn run_process_vm_step(
         if is_fatal {
             return finish_process(os, proc_vm, i32::from(sig));
         }
-        proc_vm.clear_runnable_threads();
         return Ok(PostStep::Keep(proc_vm));
     }
 
@@ -292,16 +268,7 @@ async fn handle_post_step(
     }
 
     match step_res {
-        Ok(FiberStep::Suspended) => {
-            let mut k = os.lock_kernel()?;
-            let ok = k.threads.get(&tid).is_some_and(|t| {
-                t.wait_reason.is_none() && k.processes.get(&t.pid).is_some_and(|p| !p.stopped)
-            });
-            if ok {
-                k.enqueue_runnable(tid);
-            }
-            Ok(PostStep::Keep(proc_vm))
-        }
+        Ok(FiberStep::Suspended) => Ok(PostStep::Keep(proc_vm)),
         Ok(FiberStep::Completed) => finish_single_thread(os, proc_vm, tid, 0),
         Err(err) => {
             let sig = classify_wasm_exec_error(&mut proc_vm.store, err)?;
@@ -321,7 +288,7 @@ impl WasmOs {
         let SessionBootstrap {
             os,
             mut vm,
-            mut net_wake_rx,
+            net_wakes,
             root_fds,
         } = build_os(self, &mut init, input_rx.is_some());
         let (norm_exe, norm_cwd) = (
@@ -342,7 +309,7 @@ impl WasmOs {
         register_pid1(&os, &mut vm, &init, root_fds, prepared_pid1)?;
 
         loop {
-            drain_nonblocking_events(&os, &mut input_rx, &mut net_wake_rx)?;
+            drain_nonblocking_events(&os, &mut input_rx)?;
             if let Some((proc_vm, tid)) = next_runnable_process_vm(&os, &mut vm)? {
                 if matches!(
                     step_process_vm(&os, &mut vm, proc_vm, tid).await?,
@@ -355,7 +322,7 @@ impl WasmOs {
             if os.lock_kernel()?.processes.is_empty() {
                 break;
             }
-            if !wait_for_wakeup(&os, &mut input_rx, &mut net_wake_rx).await? {
+            if !wait_for_wakeup(&os, &mut input_rx, &net_wakes).await? {
                 break;
             }
         }

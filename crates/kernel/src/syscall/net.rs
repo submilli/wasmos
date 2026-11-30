@@ -9,13 +9,16 @@ mod msg;
 pub use msg::*;
 
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{AF_INET, O_NONBLOCK, O_RDWR, SOCK_CLOEXEC, SOCK_NONBLOCK};
+use wasmos_abi::linux::{
+    AF_INET, EPOLLRDNORM, EPOLLWRNORM, O_NONBLOCK, O_RDWR, POLLIN, POLLOUT, SOCK_CLOEXEC,
+    SOCK_NONBLOCK,
+};
 
 use super::seam::{SyscallCtx, SyscallOutcome};
 use crate::fd::{FdEntry, OpenFileKind};
 use crate::mem::GuestMem;
 use crate::net::GuestSockAddr;
-use crate::state::{KernelState, WaitReason};
+use crate::state::KernelState;
 
 /// Resolves `fd` in the active process to `(sock_id, is_nonblocking)`.
 pub fn lookup_socket_fd(kernel: &KernelState, fd: i32) -> Result<(u64, bool), Errno> {
@@ -213,7 +216,10 @@ pub fn sys_accept4(
             if listener_nonblock {
                 return SyscallOutcome::err(Errno::Eagain);
             }
-            ctx.block_on(WaitReason::NetIo)
+            let Some(wq) = ctx.kernel.net.socket_wq(sock_id) else {
+                return SyscallOutcome::err(Errno::Ebadf);
+            };
+            ctx.block_on_wq(&wq, POLLIN | EPOLLRDNORM)
         }
         Err(e) => SyscallOutcome::err(e),
     }
@@ -244,7 +250,10 @@ pub fn sys_connect(ctx: &mut SyscallCtx<'_>, fd: i32, addr_ptr: u64, addrlen: i3
             if let Some(sig_out) = ctx.check_signals_for_wait(true) {
                 return sig_out;
             }
-            ctx.block_on(WaitReason::NetIo)
+            let Some(wq) = ctx.kernel.net.socket_wq(sock_id) else {
+                return SyscallOutcome::err(Errno::Ebadf);
+            };
+            ctx.block_on_wq(&wq, POLLOUT | EPOLLWRNORM | POLLIN)
         }
         Err(e) => SyscallOutcome::err(e),
     }

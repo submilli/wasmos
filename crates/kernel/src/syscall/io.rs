@@ -12,7 +12,8 @@ mod iovec;
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    EPOLLRDNORM, EPOLLWRNORM, O_ACCMODE, O_APPEND, O_NONBLOCK, O_RDWR, O_WRONLY, POLLIN, POLLOUT,
+    EPOLLRDHUP, EPOLLRDNORM, EPOLLWRNORM, O_ACCMODE, O_APPEND, O_NONBLOCK, O_RDWR, O_WRONLY,
+    POLLIN, POLLOUT,
 };
 
 pub use self::ioctl::{
@@ -21,15 +22,30 @@ pub use self::ioctl::{
 pub use self::iopvec::{sys_preadv, sys_preadv2, sys_pwritev, sys_pwritev2};
 pub use self::iovec::{sys_pread64, sys_pwrite64, sys_readv, sys_writev};
 use super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
+use crate::event::WaitQueue;
 use crate::fd::OpenFileKind;
 use crate::signal::SIGPIPE;
-use crate::state::{KernelState, WaitReason};
+use crate::state::KernelState;
 use crate::vfs::CharDevice;
 
 pub(super) fn lookup_ofd(k: &KernelState, fd: i32) -> Result<(u64, OpenFileKind, i32), Errno> {
     let entry = k.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?;
     let ofd = k.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
     Ok((entry.ofd_id, ofd.kind.clone(), ofd.status_flags))
+}
+
+fn lookup_ofd_with_wq(
+    k: &KernelState,
+    fd: i32,
+) -> Result<(u64, OpenFileKind, i32, WaitQueue), Errno> {
+    let entry = k.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?;
+    let ofd = k.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
+    Ok((
+        entry.ofd_id,
+        ofd.kind.clone(),
+        ofd.status_flags,
+        ofd.wq.clone(),
+    ))
 }
 
 fn broken_pipe(ctx: &mut SyscallCtx<'_>, written: usize) -> SyscallOutcome {
@@ -46,7 +62,7 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
         return sig_out;
     }
     let max_len = usize::try_from(count).unwrap_or(usize::MAX).min(1 << 20);
-    let (ofd_id, kind, status_flags) = match lookup_ofd(ctx.kernel, fd) {
+    let (ofd_id, kind, status_flags, ofd_wq) = match lookup_ofd_with_wq(ctx.kernel, fd) {
         Ok(v) => v,
         Err(e) => return SyscallOutcome::err(e),
     };
@@ -105,11 +121,7 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
                 }
             };
             if let Some(wq) = w_wq {
-                wq.notify(POLLOUT | EPOLLWRNORM);
-                ctx.kernel.wake_matching(|r| {
-                    matches!(r, WaitReason::PipeWrite(id) if id == pipe_id)
-                        || matches!(r, WaitReason::Poll { .. })
-                });
+                let _ = ctx.kernel.notify_wq(&wq, POLLOUT | EPOLLWRNORM);
             }
             result
         }
@@ -127,21 +139,26 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
             if max_len < 8 {
                 return SyscallOutcome::err(Errno::Einval);
             }
-            let Some(efd) = ctx.kernel.net.eventfds.get_mut(&efd_id) else {
-                return SyscallOutcome::err(Errno::Ebadf);
-            };
-            if efd.counter > 0 {
-                let val = if efd.semaphore {
-                    efd.counter = efd.counter.saturating_sub(1);
-                    1_u64
-                } else {
-                    std::mem::replace(&mut efd.counter, 0)
+            let (val_opt, notify_wq) = {
+                let Some(efd) = ctx.kernel.net.eventfds.get_mut(&efd_id) else {
+                    return SyscallOutcome::err(Errno::Ebadf);
                 };
-                efd.wq.notify(POLLOUT | EPOLLWRNORM);
-                Some(val.to_le_bytes().to_vec())
-            } else {
-                None
+                if efd.counter > 0 {
+                    let val = if efd.semaphore {
+                        efd.counter = efd.counter.saturating_sub(1);
+                        1_u64
+                    } else {
+                        std::mem::replace(&mut efd.counter, 0)
+                    };
+                    (Some(val.to_le_bytes().to_vec()), Some(efd.wq.clone()))
+                } else {
+                    (None, None)
+                }
+            };
+            if let Some(wq) = notify_wq {
+                let _ = ctx.kernel.notify_wq(&wq, POLLOUT | EPOLLWRNORM);
             }
+            val_opt
         }
         OpenFileKind::VfsFile { ref path, offset, .. } => {
             let view = ctx.kernel.build_proc_view();
@@ -175,20 +192,13 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
     if (status_flags & O_NONBLOCK) != 0 {
         return SyscallOutcome::err(Errno::Eagain);
     }
-    let wait_reason = match kind {
-        OpenFileKind::PipeRead(pipe_id) | OpenFileKind::PipeRdWr(pipe_id) => {
-            WaitReason::PipeRead(pipe_id)
-        }
-        OpenFileKind::Socket(_) => WaitReason::NetIo,
-        OpenFileKind::EventFd(_) => WaitReason::Poll { deadline: None },
-        _ => WaitReason::TtyRead,
-    };
-    ctx.block_on(wait_reason)
+    ctx.block_on_wq(&ofd_wq, POLLIN | EPOLLRDNORM | EPOLLRDHUP)
 }
 
 fn write_socket(
     ctx: &mut SyscallCtx<'_>,
     sock_id: u64,
+    sock_wq: &WaitQueue,
     buf: u64,
     count: u64,
     nonblock: bool,
@@ -210,6 +220,7 @@ fn write_socket(
         let rem = payload.get(sent..).unwrap_or(&[]);
         match ctx.kernel.net.try_send_socket(sock_id, rem, None, Vec::new()) {
             Ok(Some(n)) => {
+                ctx.kernel.flush_net_wakes();
                 sent = sent.saturating_add(n);
                 if sent >= payload.len() || nonblock {
                     return (SyscallOutcome::ok(i64::try_from(sent).unwrap_or(0)), sent);
@@ -217,7 +228,7 @@ fn write_socket(
             }
             Ok(None) if sent > 0 => return (SyscallOutcome::ok(i64::try_from(sent).unwrap_or(0)), sent),
             Ok(None) if nonblock => return (SyscallOutcome::err(Errno::Eagain), sent),
-            Ok(None) => return (ctx.block_on(WaitReason::NetIo), sent),
+            Ok(None) => return (ctx.block_on_wq(sock_wq, POLLOUT | EPOLLWRNORM), sent),
             Err(Errno::Epipe) => return (broken_pipe(ctx, sent), sent),
             Err(e) => return (SyscallOutcome::err(e), sent),
         }
@@ -285,11 +296,7 @@ fn write_pipe_step(
         };
         written = written.saturating_add(n);
         if n > 0 {
-            r_wq.notify(POLLIN | EPOLLRDNORM);
-            ctx.kernel.wake_matching(|r| {
-                matches!(r, WaitReason::PipeRead(id) if id == pipe_id)
-                    || matches!(r, WaitReason::Poll { .. })
-            });
+            let _ = ctx.kernel.notify_wq(&r_wq, POLLIN | EPOLLRDNORM);
         }
         if written >= total || nonblock {
             return (SyscallOutcome::ok(i64::try_from(written).unwrap_or(0)), written);
@@ -302,7 +309,10 @@ fn write_pipe_step(
         };
     }
 
-    (ctx.block_on(WaitReason::PipeWrite(pipe_id)), written)
+    let Some(w_wq) = ctx.kernel.pipes.get(&pipe_id).map(|p| p.write_wq.clone()) else {
+        return (broken_pipe(ctx, written), written);
+    };
+    (ctx.block_on_wq(&w_wq, POLLOUT | EPOLLWRNORM), written)
 }
 
 pub(super) fn write_single_step(
@@ -312,7 +322,7 @@ pub(super) fn write_single_step(
     count: u64,
     already_sent: usize,
 ) -> (SyscallOutcome, usize) {
-    let (ofd_id, kind, status_flags) = match lookup_ofd(ctx.kernel, fd) {
+    let (ofd_id, kind, status_flags, ofd_wq) = match lookup_ofd_with_wq(ctx.kernel, fd) {
         Ok(v) => v,
         Err(e) => return (SyscallOutcome::err(e), already_sent),
     };
@@ -322,7 +332,7 @@ pub(super) fn write_single_step(
     }
     let nonblock = (status_flags & O_NONBLOCK) != 0;
     if let OpenFileKind::Socket(sock_id) = kind {
-        return write_socket(ctx, sock_id, buf, count, nonblock, already_sent);
+        return write_socket(ctx, sock_id, &ofd_wq, buf, count, nonblock, already_sent);
     }
     if let OpenFileKind::PipeWrite(pipe_id) | OpenFileKind::PipeRdWr(pipe_id) = kind {
         return write_pipe_step(ctx, pipe_id, buf, count, nonblock, already_sent);
@@ -366,8 +376,7 @@ pub(super) fn write_single_step(
                 efd.counter = next;
                 efd.wq.clone()
             };
-            wq.notify(POLLIN | EPOLLRDNORM);
-            ctx.kernel.wake_matching(|r| matches!(r, WaitReason::Poll { .. }));
+            let _ = ctx.kernel.notify_wq(&wq, POLLIN | EPOLLRDNORM);
             Ok(8)
         })(),
         OpenFileKind::VfsFile { path, offset, .. } => (|| -> Result<i64, Errno> {

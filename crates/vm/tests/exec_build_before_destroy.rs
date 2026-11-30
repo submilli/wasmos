@@ -19,7 +19,6 @@ use wasmos_abi::ARG_SINGLE_MAX_BYTES;
 use wasmos_abi::signal::{SIG_BLOCK, SIG_SETMASK, SIGUSR1};
 use wasmos_abi::wire::KSigAction;
 use wasmos_kernel::signal::sig_bit;
-use wasmos_kernel::state::WaitReason;
 use wasm_builders::{WasmMod, push_dylink0_section, push_target_v2_section};
 
 fn encode_dylink(
@@ -231,7 +230,10 @@ fn failed_execve_returns_errno_and_leaves_caller_store_memory_fds_and_signals_in
         let observer = tokio::spawn(async move {
             let (os, store_before) = loop {
                 if let Some(os) = driver_os.active_os() {
-                    let waiting = os.lock_kernel().unwrap_or_else(|e| panic!("{e}")).threads.get(&1).is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead));
+                    let waiting = {
+                        let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                        k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                    };
                     if waiting {
                         assert_eq!(os.live_store_count(), 1);
                         let sid = os.process_store_id(1).unwrap_or_else(|| panic!("missing PID 1"));
@@ -246,7 +248,7 @@ fn failed_execve_returns_errno_and_leaves_caller_store_memory_fds_and_signals_in
                     let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
                     let view = k.build_proc_view();
                     let len = k.vfs.stat("/tmp/log.bin", &view).map_or(0, |st| st.size);
-                    (k.threads.get(&1).is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead)), len)
+                    (k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq)), len)
                 };
                 if waiting && log_len >= 17 * 8 {
                     assert_eq!(os.live_store_count(), 1, "failed execve must leak zero Stores");
@@ -260,7 +262,7 @@ fn failed_execve_returns_errno_and_leaves_caller_store_memory_fds_and_signals_in
                 let maybe_log = {
                     let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
                     let switched = k.processes.get(&1).is_some_and(|p| p.exe_path == "/bin/after")
-                        && k.threads.get(&1).is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead));
+                        && k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq));
                     if switched {
                         let view = k.build_proc_view();
                         k.vfs.read_all("/tmp/log.bin", &view).ok()

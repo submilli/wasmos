@@ -10,17 +10,25 @@ use std::time::{Duration, Instant};
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    EFD_SEMAPHORE, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLET, EPOLLONESHOT, O_CLOEXEC,
-    O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, POLLOUT,
+    EFD_SEMAPHORE, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLET, EPOLLONESHOT,
+    EPOLLRDNORM, O_CLOEXEC, O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI,
 };
 use wasmos_abi::wire::{EpollEvent, PollFd, Timespec};
 
 use super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
-use crate::event::EpollReg;
+use crate::event::{EpollReg, WaitQueue};
 use crate::fd::{
     FdEntry, MAX_FD_TABLE_SIZE, OpenFileKind, poll_fd_revents, poll_ofd_events,
 };
-use crate::state::WaitReason;
+use crate::state::KernelState;
+
+fn fd_wait_queue(kernel: &KernelState, fd: i32) -> Option<WaitQueue> {
+    if fd < 0 {
+        return None;
+    }
+    let ofd_id = kernel.active_proc().ok()?.fds.get(&fd)?.ofd_id;
+    kernel.open_files.get(&ofd_id).map(|ofd| ofd.wq.clone())
+}
 
 fn read_opt_timespec_deadline(ctx: &SyscallCtx<'_>, ts_ptr: u64) -> Result<Option<Instant>, Errno> {
     if ts_ptr == 0 {
@@ -62,6 +70,7 @@ pub fn sys_ppoll(
     let stride = u64::try_from(PollFd::BYTES).unwrap_or(8);
     let count_usize = usize::try_from(nfds).unwrap_or(0);
     let mut pfds = Vec::with_capacity(count_usize);
+    let mut watched_wqs = Vec::with_capacity(count_usize);
     let mut ready_count = 0_i64;
     for idx in 0..count_usize {
         let Some(addr) = fds_ptr.checked_add(u64::try_from(idx).unwrap_or(0).saturating_mul(stride)) else {
@@ -74,6 +83,9 @@ pub fn sys_ppoll(
         pfd.revents = poll_fd_revents(ctx.kernel, pfd.fd, pfd.events);
         if pfd.revents != 0 {
             ready_count = ready_count.saturating_add(1);
+        } else if let Some(wq) = fd_wait_queue(ctx.kernel, pfd.fd) {
+            let req_u32 = u32::from(u16::from_ne_bytes(pfd.events.to_ne_bytes()));
+            watched_wqs.push((wq, req_u32));
         }
         pfds.push((addr, pfd));
     }
@@ -86,7 +98,7 @@ pub fn sys_ppoll(
         }
         return SyscallOutcome::ok(ready_count);
     }
-    ctx.block_on(WaitReason::Poll { deadline })
+    ctx.block_on_wqs(&watched_wqs, deadline)
 }
 
 pub fn sys_pselect6(
@@ -128,32 +140,56 @@ pub fn sys_pselect6(
         Vec::new()
     };
 
+    let orig_e = if exceptfds_ptr != 0 && set_u64 > 0 {
+        match ctx.mem.read_bytes(exceptfds_ptr, set_u64) {
+            Ok(b) => b,
+            Err(e) => return SyscallOutcome::err(e),
+        }
+    } else {
+        Vec::new()
+    };
+
     let pollin_i16 = i16::try_from(POLLIN).unwrap_or(1);
     let pollout_i16 = i16::try_from(POLLOUT).unwrap_or(4);
     let mut out_r = vec![0_u8; set_bytes];
     let mut out_w = vec![0_u8; set_bytes];
     let out_e = vec![0_u8; set_bytes];
+    let mut watched_wqs = Vec::new();
     let mut ready = 0_i64;
 
     for fd in 0..nfds {
         let fd_u = usize::try_from(fd).unwrap_or(0);
         let byte_idx = fd_u >> 3;
         let bit_mask = 1_u8.wrapping_shl(u32::try_from(fd_u & 7).unwrap_or(0));
-        if orig_r.get(byte_idx).is_some_and(|&b| (b & bit_mask) != 0)
-            && poll_fd_revents(ctx.kernel, fd, pollin_i16) != 0
-        {
+        let want_r = orig_r.get(byte_idx).is_some_and(|&b| (b & bit_mask) != 0);
+        let want_w = orig_w.get(byte_idx).is_some_and(|&b| (b & bit_mask) != 0);
+        let want_e = orig_e.get(byte_idx).is_some_and(|&b| (b & bit_mask) != 0);
+        if want_r && poll_fd_revents(ctx.kernel, fd, pollin_i16) != 0 {
             if let Some(dst) = out_r.get_mut(byte_idx) {
                 *dst |= bit_mask;
             }
             ready = ready.saturating_add(1);
         }
-        if orig_w.get(byte_idx).is_some_and(|&b| (b & bit_mask) != 0)
-            && poll_fd_revents(ctx.kernel, fd, pollout_i16) != 0
-        {
+        if want_w && poll_fd_revents(ctx.kernel, fd, pollout_i16) != 0 {
             if let Some(dst) = out_w.get_mut(byte_idx) {
                 *dst |= bit_mask;
             }
             ready = ready.saturating_add(1);
+        }
+        if (want_r || want_w || want_e) && ready == 0 {
+            if let Some(wq) = fd_wait_queue(ctx.kernel, fd) {
+                let mut mask = 0_u32;
+                if want_r {
+                    mask |= POLLIN;
+                }
+                if want_w {
+                    mask |= POLLOUT;
+                }
+                if want_e {
+                    mask |= POLLPRI;
+                }
+                watched_wqs.push((wq, mask));
+            }
         }
     }
 
@@ -175,7 +211,7 @@ pub fn sys_pselect6(
         }
         return SyscallOutcome::ok(ready);
     }
-    ctx.block_on(WaitReason::Poll { deadline })
+    ctx.block_on_wqs(&watched_wqs, deadline)
 }
 
 pub fn sys_eventfd2(ctx: &mut SyscallCtx<'_>, initval: i32, flags: i32) -> SyscallOutcome {
@@ -248,24 +284,39 @@ pub fn sys_epoll_ctl(
         if let OpenFileKind::Socket(sid) = target_kind {
             ctx.kernel.net.arm_socket_notifiers(sid);
         }
-        let ep = ctx.kernel.net.epolls.get_mut(&ep_id).ok_or(Errno::Ebadf)?;
-        if op == EPOLL_CTL_ADD && ep.regs.contains_key(&key) {
-            return Err(Errno::Eexist);
-        }
-        if op == EPOLL_CTL_MOD && !ep.regs.contains_key(&key) {
-            return Err(Errno::Enoent);
-        }
-        let reg = EpollReg {
-            events: ev.events & !(EPOLLET | EPOLLONESHOT),
-            data: ev.data,
-            edge_triggered: (ev.events & EPOLLET) != 0,
-            oneshot: (ev.events & EPOLLONESHOT) != 0,
-            disabled: false,
-            wait_queue: target_wq.clone(),
+        let ep_wq = {
+            let ep = ctx.kernel.net.epolls.get_mut(&ep_id).ok_or(Errno::Ebadf)?;
+            if op == EPOLL_CTL_ADD && ep.regs.contains_key(&key) {
+                return Err(Errno::Eexist);
+            }
+            if op == EPOLL_CTL_MOD && !ep.regs.contains_key(&key) {
+                return Err(Errno::Enoent);
+            }
+            let reg = EpollReg {
+                events: ev.events & !(EPOLLET | EPOLLONESHOT),
+                data: ev.data,
+                edge_triggered: (ev.events & EPOLLET) != 0,
+                oneshot: (ev.events & EPOLLONESHOT) != 0,
+                disabled: false,
+                wait_queue: target_wq.clone(),
+            };
+            target_wq.subscribe_epoll(
+                ep_id,
+                key,
+                reg.events,
+                Arc::clone(&ep.ready_state),
+                ep.wq.clone(),
+            );
+            ep.regs.insert(key, reg);
+            ep.enqueue_key(key);
+            ep.wq.clone()
         };
-        target_wq.subscribe(ep_id, key, reg.events, Arc::clone(&ep.ready_state));
-        ep.regs.insert(key, reg);
-        ep.enqueue_key(key);
+        if (poll_ofd_events(ctx.kernel, target_ofd_id)
+            & ((ev.events & !(EPOLLET | EPOLLONESHOT)) | POLLERR | POLLHUP))
+            != 0
+        {
+            let _ = ctx.kernel.notify_wq(&ep_wq, POLLIN | EPOLLRDNORM);
+        }
         Ok(0)
     })();
     res.into()
@@ -316,7 +367,13 @@ pub fn sys_epoll_pwait(
         return sig_out;
     }
 
-    let Some(ready_state_arc) = ctx.kernel.net.epolls.get(&ep_id).map(|ep| Arc::clone(&ep.ready_state)) else {
+    let Some((ready_state_arc, ep_wq)) = ctx
+        .kernel
+        .net
+        .epolls
+        .get(&ep_id)
+        .map(|ep| (Arc::clone(&ep.ready_state), ep.wq.clone()))
+    else {
         return SyscallOutcome::err(Errno::Ebadf);
     };
     let batch_keys: Vec<(i32, u64)> = {
@@ -385,118 +442,10 @@ pub fn sys_epoll_pwait(
         }
         return SyscallOutcome::ok(i64::try_from(out_events.len()).unwrap_or(0));
     }
-    ctx.block_on(WaitReason::Poll { deadline })
+    ctx.block_on_wqs(&[(ep_wq, POLLIN | EPOLLRDNORM)], deadline)
 }
 
 #[cfg(test)]
 #[allow(clippy::panic)]
-mod tests {
-    use super::*;
-    use crate::mem::{GuestMem, GuestMemExt};
-    use crate::syscall::SyscallHarness;
-    use crate::syscall::io::{sys_pipe2, sys_read, sys_write};
-
-    #[test]
-    fn eventfd2_counter_and_semaphore_modes_work() {
-        let mut h = SyscallHarness::new();
-        let SyscallOutcome::Done(efd_i64) = h.call(|c| sys_eventfd2(c, 2, O_NONBLOCK)) else {
-            panic!("eventfd2 failed");
-        };
-        let efd = i32::try_from(efd_i64).unwrap_or(-1);
-        assert!(efd >= 3);
-
-        let wbuf = h.alloc(16);
-        let rbuf = h.alloc(16);
-        assert_eq!(h.mem.write_u64(wbuf, 5), Ok(()));
-        assert_eq!(h.call(|c| sys_write(c, efd, wbuf, 8)), SyscallOutcome::ok(8));
-        assert_eq!(h.call(|c| sys_read(c, efd, rbuf, 8)), SyscallOutcome::ok(8));
-        assert_eq!(h.mem.read_u64(rbuf), Ok(7));
-        assert_eq!(h.call(|c| sys_read(c, efd, rbuf, 8)), SyscallOutcome::err(Errno::Eagain));
-
-        let SyscallOutcome::Done(sem_i64) = h.call(|c| sys_eventfd2(c, 2, O_NONBLOCK | EFD_SEMAPHORE)) else {
-            panic!("eventfd2 semaphore failed");
-        };
-        let sem = i32::try_from(sem_i64).unwrap_or(-1);
-        assert_eq!(h.call(|c| sys_read(c, sem, rbuf, 8)), SyscallOutcome::ok(8));
-        assert_eq!(h.mem.read_u64(rbuf), Ok(1));
-        assert_eq!(h.call(|c| sys_read(c, sem, rbuf, 8)), SyscallOutcome::ok(8));
-        assert_eq!(h.mem.read_u64(rbuf), Ok(1));
-        assert_eq!(h.call(|c| sys_read(c, sem, rbuf, 8)), SyscallOutcome::err(Errno::Eagain));
-    }
-
-    #[test]
-    fn epoll_supports_level_epollet_and_epolloneshot() {
-        let mut h = SyscallHarness::new();
-        let SyscallOutcome::Done(epfd_i64) = h.call(|c| sys_epoll_create1(c, O_CLOEXEC)) else {
-            panic!("epoll_create1 failed");
-        };
-        let epfd = i32::try_from(epfd_i64).unwrap_or(-1);
-        let pair_ptr = h.alloc(16);
-        assert_eq!(h.call(|c| sys_pipe2(c, pair_ptr, O_NONBLOCK)), SyscallOutcome::ok(0));
-        let rfd = h.mem.read_i32(pair_ptr).unwrap_or(-1);
-        let wfd = h.mem.read_i32(pair_ptr.saturating_add(4)).unwrap_or(-1);
-
-        let data_ptr = h.alloc(16);
-        let ev_in = h.alloc(16);
-        let ev_out = h.alloc(64);
-        assert_eq!(h.mem.write_bytes(data_ptr, b"ping"), Ok(()));
-        assert_eq!(h.call(|c| sys_write(c, wfd, data_ptr, 4)), SyscallOutcome::ok(4));
-        assert_eq!(h.mem.write_struct(ev_in, &EpollEvent { events: POLLIN | EPOLLET, data: 0xaa }), Ok(()));
-        assert_eq!(h.call(|c| sys_epoll_ctl(c, epfd, EPOLL_CTL_ADD, rfd, ev_in)), SyscallOutcome::ok(0));
-
-        assert_eq!(h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, Some(0), None)), SyscallOutcome::ok(1));
-        assert_eq!(h.mem.read_struct::<EpollEvent>(ev_out).map(|e| e.data), Ok(0xaa));
-        h.begin();
-        assert_eq!(h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, Some(0), None)), SyscallOutcome::ok(0));
-        assert_eq!(h.call(|c| sys_write(c, wfd, data_ptr, 4)), SyscallOutcome::ok(4));
-        h.begin();
-        assert_eq!(h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, Some(0), None)), SyscallOutcome::ok(1));
-
-        assert_eq!(h.mem.write_struct(ev_in, &EpollEvent { events: POLLIN | EPOLLONESHOT, data: 0xbb }), Ok(()));
-        assert_eq!(h.call(|c| sys_epoll_ctl(c, epfd, EPOLL_CTL_MOD, rfd, ev_in)), SyscallOutcome::ok(0));
-        h.begin();
-        assert_eq!(h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, Some(0), None)), SyscallOutcome::ok(1));
-        assert_eq!(h.call(|c| sys_write(c, wfd, data_ptr, 4)), SyscallOutcome::ok(4));
-        h.begin();
-        assert_eq!(h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, Some(0), None)), SyscallOutcome::ok(0));
-        assert_eq!(h.call(|c| sys_epoll_ctl(c, epfd, EPOLL_CTL_MOD, rfd, ev_in)), SyscallOutcome::ok(0));
-        h.begin();
-        assert_eq!(h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, Some(0), None)), SyscallOutcome::ok(1));
-        assert_eq!(h.call(|c| sys_epoll_ctl(c, epfd, EPOLL_CTL_DEL, rfd, 0)), SyscallOutcome::ok(0));
-    }
-
-    #[test]
-    fn ppoll_and_pselect6_honor_fake_clock_deadlines_and_readiness() {
-        let mut h = SyscallHarness::new();
-        let pair_ptr = h.alloc(16);
-        assert_eq!(h.call(|c| sys_pipe2(c, pair_ptr, O_NONBLOCK)), SyscallOutcome::ok(0));
-        let rfd = h.mem.read_i32(pair_ptr).unwrap_or(-1);
-        let wfd = h.mem.read_i32(pair_ptr.saturating_add(4)).unwrap_or(-1);
-
-        let pfd_ptr = h.alloc(16);
-        let ts_ptr = h.alloc(16);
-        assert_eq!(h.mem.write_struct(pfd_ptr, &PollFd { fd: rfd, events: 1, revents: 0 }), Ok(()));
-        assert_eq!(h.mem.write_struct(ts_ptr, &Timespec { secs: 0, nsecs: 25_000_000 }), Ok(()));
-
-        let clk = Arc::clone(&h.fake_clock);
-        let out = h.run_fn_with_wakeup(
-            |c| sys_ppoll(c, pfd_ptr, 1, ts_ptr),
-            move |_k, _m| clk.advance(Duration::from_millis(30)),
-        );
-        assert_eq!(out, SyscallOutcome::ok(0));
-
-        let byte_ptr = h.alloc(16);
-        assert_eq!(h.mem.write_bytes(byte_ptr, b"!"), Ok(()));
-        assert_eq!(h.call(|c| sys_write(c, wfd, byte_ptr, 1)), SyscallOutcome::ok(1));
-        let r_mask = 1_u64.wrapping_shl(u32::try_from(rfd).unwrap_or(0));
-        let w_mask = 1_u64.wrapping_shl(u32::try_from(wfd).unwrap_or(0));
-        let rset_ptr = h.alloc(16);
-        let wset_ptr = h.alloc(16);
-        assert_eq!(h.mem.write_u64(rset_ptr, r_mask), Ok(()));
-        assert_eq!(h.mem.write_u64(wset_ptr, w_mask), Ok(()));
-        h.begin();
-        assert_eq!(h.call(|c| sys_pselect6(c, 8, rset_ptr, wset_ptr, 0, 0)), SyscallOutcome::ok(2));
-        assert_eq!(h.mem.read_u64(rset_ptr), Ok(r_mask));
-        assert_eq!(h.mem.read_u64(wset_ptr), Ok(w_mask));
-    }
-}
+#[path = "poll_tests.rs"]
+mod tests;

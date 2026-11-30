@@ -15,7 +15,6 @@ use wasmos_kernel::mm::insert_free_vma;
 use wasmos_kernel::state::{ThreadEntry, ZombieChild};
 use wasmos_kernel::sync::walk_robust_list;
 use wasmos_kernel::syscall::mm::flush_shared_mmaps_range_mem;
-use wasmos_kernel::syscall::seam::SyscallBlockState;
 use wasmtime::{ExternType, Instance, Module, Mutability, Store, Val};
 
 pub(crate) use self::exec_spawn::{exec_replace_process, spawn_new_process};
@@ -103,40 +102,22 @@ pub(super) fn build_thread_entry(
     sig_blocked: u64,
     clear_child_tid: u64,
 ) -> ThreadEntry {
-    ThreadEntry {
-        tid,
-        pid,
-        kb_addr,
-        frame_buf_addr,
-        extra_tls_vma,
-        sig_blocked,
-        sig_pending: 0,
-        clear_child_tid,
-        robust_list_head: 0,
-        wait_reason: None,
-        block_state: SyscallBlockState::Fresh,
-        thread_exit_code: None,
-        fork_requested: None,
-        clone_thread_requested: None,
-        clone_result: None,
-        dlopen_requested: None,
-        dlopen_result: None,
-        spawn_requested: None,
-        spawn_result: None,
-        exec_requested: None,
-        exec_result: None,
-    }
+    let mut entry = ThreadEntry::new(tid, pid, kb_addr);
+    entry.frame_buf_addr = frame_buf_addr;
+    entry.extra_tls_vma = extra_tls_vma;
+    entry.sig_blocked = sig_blocked;
+    entry.clear_child_tid = clear_child_tid;
+    entry
 }
 
 pub(super) fn remove_kernel_threads(os: &Os, pid: i32, tids: &[i32]) -> Result<(), KernelBug> {
     let mut k = os.lock_kernel()?;
-    k.run_queue.retain(|t| !tids.contains(t));
-    k.futex_waiters.retain(|w| !tids.contains(&w.tid));
-    k.sig2.forget_process(pid);
+    k.proc_run_queue.retain(|&p| p != pid);
     for &tid in tids {
+        let _ = k.mark_thread_dead(tid);
         k.sig2.forget_thread(tid);
-        k.threads.remove(&tid);
     }
+    k.sig2.forget_process(pid);
     Ok(())
 }
 
@@ -159,9 +140,17 @@ pub(super) fn finish_kernel_process(
     let mut k = os.lock_kernel()?;
     k.release_all_locks_for_pid(pid);
     k.release_fd_table(proc_entry.fds);
+    let mut reparented_to_init = false;
     for child in k.processes.values_mut() {
         if child.ppid == pid {
             child.ppid = 1;
+            reparented_to_init = true;
+        }
+    }
+    for z in k.zombies.values_mut() {
+        if z.ppid == pid {
+            z.ppid = 1;
+            reparented_to_init = true;
         }
     }
     k.zombies.insert(
@@ -173,6 +162,9 @@ pub(super) fn finish_kernel_process(
         },
     );
     k.wake_wait4_parent(proc_entry.ppid);
+    if reparented_to_init && proc_entry.ppid != 1 {
+        k.wake_wait4_parent(1);
+    }
     Ok(PostStep::ProcessExited {
         pid1_exited: pid == 1,
     })
@@ -187,10 +179,8 @@ pub(crate) fn finish_single_thread(
 ) -> Result<PostStep, KernelBug> {
     let removed_thread = {
         let mut k = os.lock_kernel()?;
-        k.run_queue.retain(|&t| t != tid);
-        k.futex_waiters.retain(|w| w.tid != tid);
         k.sig2.forget_thread(tid);
-        k.threads.remove(&tid)
+        k.mark_thread_dead(tid)
     };
     proc_vm.abort_and_remove_thread(tid);
     let Some(thread_entry) = removed_thread else {

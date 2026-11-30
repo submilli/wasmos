@@ -258,3 +258,90 @@ fn wasmtime_patch_matches_arch_15_and_vm_uses_sync_limiter_and_thread_pool() {
         "ProcessVm must install synchronous Store::limiter and pool static thread instances (M1-11)"
     );
 }
+
+#[test]
+fn no_wake_path_iterates_over_all_threads_and_wait_reason_is_gone() {
+    let root = workspace_root();
+
+    // 1. Neither `WaitReason` nor `wake_matching` exists anywhere under `crates/`.
+    let mut all_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut all_files);
+    all_files.sort();
+    for file in &all_files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "crates/vm/tests/architecture_guards_vm.rs" {
+            continue;
+        }
+        let raw = fs::read_to_string(file).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        for (idx, line) in raw.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for forbidden in ["WaitReason", "wake_matching"] {
+                assert!(
+                    !contains_ident(code, forbidden),
+                    "{rel}:{} still references removed `{forbidden}` (M2-01)",
+                    idx.saturating_add(1)
+                );
+            }
+        }
+    }
+
+    // 2. No production module in `crates/kernel/src` or `crates/vm/src` iterates over
+    //    `KernelState::threads` (`.threads.iter`, `.threads.values`, `.threads.keys`,
+    //    `.threads.retain`, or `for ... in &...threads`) (`docs/arch-plan.md` M2-01).
+    let mut prod_files = Vec::new();
+    collect_rs_files(&root.join("crates/kernel/src"), &mut prod_files);
+    collect_rs_files(&root.join("crates/vm/src"), &mut prod_files);
+    prod_files.sort();
+    let forbidden_scans = [
+        "self.threads.iter",
+        "self.threads.values",
+        "self.threads.keys",
+        "self.threads.retain",
+        "self.threads.into_iter",
+        "k.threads.iter",
+        "k.threads.values",
+        "k.threads.keys",
+        "k.threads.retain",
+        "k.threads.into_iter",
+        "kernel.threads.iter",
+        "kernel.threads.values",
+        "kernel.threads.keys",
+        "kernel.threads.retain",
+        "kernel.threads.into_iter",
+        "in &self.threads",
+        "in &mut self.threads",
+        "in &k.threads",
+        "in &mut k.threads",
+        "in &kernel.threads",
+        "in &mut kernel.threads",
+        "in &ctx.kernel.threads",
+        "in &mut ctx.kernel.threads",
+    ];
+    for file in prod_files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        // `ProcessVm` owns per-process `threads: BTreeMap<i32, ThreadVm>` (not `KernelState`).
+        if rel == "crates/vm/src/process_vm.rs" {
+            continue;
+        }
+        let raw = fs::read_to_string(&file).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let prod_part = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        for (idx, line) in prod_part.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for pat in forbidden_scans {
+                assert!(
+                    !code.contains(pat),
+                    "{rel}:{} scans all kernel threads via `{pat}` instead of per-object wait queues (M2-01)",
+                    idx.saturating_add(1)
+                );
+            }
+        }
+    }
+}

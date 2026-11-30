@@ -19,7 +19,6 @@ use support::{
     WinSize, decode_i64s, kernel_block, push_uleb,
 };
 use tokio::sync::mpsc;
-use wasmos_kernel::state::WaitReason;
 
 const INIT_NONZERO: i64 = 0x1122_3344_5566_7788;
 const MUTATED_NONZERO: i64 = -0x6655_4433_2211_0100;
@@ -158,12 +157,10 @@ fn static_fork_creates_one_new_store_zero_parent_instances_and_preserves_mutated
             let observer = tokio::spawn(async move {
                 let (os, parent_store_id) = loop {
                     if let Some(os) = driver_os.active_os() {
-                        let at_gate1 = os
-                            .lock_kernel()
-                            .unwrap_or_else(|e| panic!("{e}"))
-                            .threads
-                            .get(&1)
-                            .is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead));
+                        let at_gate1 = {
+                            let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                            k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                        };
                         if at_gate1 {
                             assert_eq!(os.live_store_count(), 1);
                             assert_eq!(os.process_instance_count(1), Some(1));
@@ -183,12 +180,11 @@ fn static_fork_creates_one_new_store_zero_parent_instances_and_preserves_mutated
                         let parent_tty = k
                             .threads
                             .get(&1)
-                            .is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead));
+                            .is_some_and(|t| t.is_waiting_on(&k.tty_wq));
                         let child_pipe = cpid.is_some_and(|cp| {
-                            matches!(
-                                k.threads.get(&cp).and_then(|t| t.wait_reason),
-                                Some(WaitReason::PipeRead(_))
-                            )
+                            k.threads.get(&cp).is_some_and(|t| {
+                                k.pipes.values().any(|p| t.is_waiting_on(&p.read_wq))
+                            })
                         });
                         (cpid, parent_tty && child_pipe)
                     };
@@ -216,7 +212,7 @@ fn static_fork_creates_one_new_store_zero_parent_instances_and_preserves_mutated
                             k.zombies.contains_key(&child_pid),
                             k.threads
                                 .get(&1)
-                                .is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead)),
+                                .is_some_and(|t| t.is_waiting_on(&k.tty_wq)),
                         )
                     };
                     if zombie && parent_tty {
@@ -345,12 +341,10 @@ fn static_parent_survives_10050_sequential_forks_without_creating_parent_instanc
             let observer = tokio::spawn(async move {
                 loop {
                     if let Some(os) = driver_os.active_os() {
-                        let done_loop = os
-                            .lock_kernel()
-                            .unwrap_or_else(|e| panic!("{e}"))
-                            .threads
-                            .get(&1)
-                            .is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead));
+                        let done_loop = {
+                            let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                            k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                        };
                         if done_loop {
                             assert_eq!(os.live_store_count(), 1);
                             assert_eq!(

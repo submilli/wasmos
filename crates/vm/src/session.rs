@@ -1,21 +1,20 @@
 //! Per-session [`Os`] bootstrap, PID 1 [`ProcessVm`] registration, host event draining, and
-//! output collection (`docs/arch.md` §3.2, §3.3; `docs/arch-plan.md` M1-08).
+//! output collection (`docs/arch.md` §3.2, §3.3, §4.3; `docs/arch-plan.md` M1-08, M2-01).
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
 use wasmos_abi::linux::{O_RDWR, O_WRONLY};
 use wasmos_kernel::budget::BudgetedVec;
-use wasmos_kernel::event::WaitQueue;
+use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
 use wasmos_kernel::net::{NetSubsystem, NetworkConfig};
 use wasmos_kernel::signal::{SignalActions, SignalsV2};
 use wasmos_kernel::state::{
-    FdEntry, KernelState, OpenFileKind, ProcessEntry, ThreadEntry, WaitReason,
+    FdEntry, FutexTable, KernelState, OpenFileKind, ProcRunState, ProcessEntry, ThreadEntry,
 };
-use wasmos_kernel::syscall::seam::SyscallBlockState;
 use wasmos_kernel::tty::{Tty, WinSize};
 use wasmos_kernel::vfs::{BaseImage, BindMount, Vfs, normalize_lexical};
 use wasmtime::Module;
@@ -75,7 +74,7 @@ impl<'a> SessionInit<'a> {
 pub(crate) struct SessionBootstrap {
     pub(crate) os: Arc<Os>,
     pub(crate) vm: VmState,
-    pub(crate) net_wake_rx: mpsc::UnboundedReceiver<()>,
+    pub(crate) net_wakes: NetWakeQueue,
     pub(crate) root_fds: BTreeMap<i32, FdEntry>,
 }
 
@@ -120,9 +119,27 @@ fn init_root_fds(kernel: &mut KernelState, interactive_tty: bool) -> BTreeMap<i3
         ]
     };
     BTreeMap::from([
-        (0, FdEntry { ofd_id: in_ofd, cloexec: false }),
-        (1, FdEntry { ofd_id: out_ofd, cloexec: false }),
-        (2, FdEntry { ofd_id: err_ofd, cloexec: false }),
+        (
+            0,
+            FdEntry {
+                ofd_id: in_ofd,
+                cloexec: false,
+            },
+        ),
+        (
+            1,
+            FdEntry {
+                ofd_id: out_ofd,
+                cloexec: false,
+            },
+        ),
+        (
+            2,
+            FdEntry {
+                ofd_id: err_ofd,
+                cloexec: false,
+            },
+        ),
     ])
 }
 
@@ -149,8 +166,8 @@ pub(crate) fn build_os(
         }
     }
 
-    let (net_wake_tx, net_wake_rx) = mpsc::unbounded_channel::<()>();
-    let net = NetSubsystem::new(network, Arc::clone(&wasm_os.budget), net_wake_tx);
+    let net_wakes = NetWakeQueue::new();
+    let net = NetSubsystem::new(network, Arc::clone(&wasm_os.budget), net_wakes.clone());
     let mut kernel = KernelState {
         budget: Arc::clone(&wasm_os.budget),
         boot_instant: wasm_os.clock.now_instant(),
@@ -170,10 +187,11 @@ pub(crate) fn build_os(
         file_locks: wasmos_kernel::fd::FileLockTable::default(),
         processes: BTreeMap::new(),
         threads: BTreeMap::new(),
-        futex_waiters: VecDeque::new(),
+        futex_queues: FutexTable::new(),
+        timer_waiters: BTreeSet::new(),
         zombies: BTreeMap::new(),
         pipes: BTreeMap::new(),
-        run_queue: VecDeque::new(),
+        proc_run_queue: VecDeque::new(),
         stdin_data: init.stdin.to_vec(),
         stdin_pos: 0,
         stdout_buf: BudgetedVec::new(Arc::clone(&wasm_os.budget)),
@@ -195,7 +213,7 @@ pub(crate) fn build_os(
     SessionBootstrap {
         os,
         vm: VmState::new(),
-        net_wake_rx,
+        net_wakes,
         root_fds,
     }
 }
@@ -213,32 +231,7 @@ pub(crate) fn register_pid1(
     vm.insert_process(pid1_vm);
 
     let mut kernel = os.lock_kernel()?;
-    kernel.threads.insert(
-        1,
-        ThreadEntry {
-            tid: 1,
-            pid: 1,
-            kb_addr,
-            frame_buf_addr: None,
-            extra_tls_vma: None,
-            sig_blocked: 0,
-            sig_pending: 0,
-            clear_child_tid: 0,
-            robust_list_head: 0,
-            wait_reason: None,
-            block_state: SyscallBlockState::Fresh,
-            thread_exit_code: None,
-            fork_requested: None,
-            clone_thread_requested: None,
-            clone_result: None,
-            dlopen_requested: None,
-            dlopen_result: None,
-            spawn_requested: None,
-            spawn_result: None,
-            exec_requested: None,
-            exec_result: None,
-        },
-    );
+    kernel.threads.insert(1, ThreadEntry::new(1, 1, kb_addr));
     kernel.processes.insert(
         1,
         ProcessEntry {
@@ -266,6 +259,9 @@ pub(crate) fn register_pid1(
             stop_report: None,
             continue_report: false,
             threads: vec![1],
+            run_state: ProcRunState::Parked,
+            runnable_threads: VecDeque::new(),
+            child_wq: WaitQueue::new(),
             group_exit_status: None,
         },
     );
@@ -281,9 +277,9 @@ fn apply_host_event(kernel: &mut KernelState, ev: VmInputEvent) {
     }
 }
 
-fn wake_net_waiters(os: &Os) -> Result<(), KernelBug> {
+fn flush_net_waiters(os: &Os) -> Result<(), KernelBug> {
     let mut kernel = os.lock_kernel()?;
-    kernel.wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
+    kernel.flush_net_wakes();
     Ok(())
 }
 
@@ -301,7 +297,6 @@ fn apply_recv_event(os: &Os, ev: Option<VmInputEvent>) -> Result<bool, KernelBug
 pub(crate) fn drain_nonblocking_events(
     os: &Os,
     input_rx: &mut Option<mpsc::UnboundedReceiver<VmInputEvent>>,
-    net_wake_rx: &mut mpsc::UnboundedReceiver<()>,
 ) -> Result<(), KernelBug> {
     let mut pending_events = Vec::new();
     let mut disconnected = false;
@@ -321,11 +316,6 @@ pub(crate) fn drain_nonblocking_events(
         *input_rx = None;
     }
 
-    let mut had_net_wake = false;
-    while net_wake_rx.try_recv().is_ok() {
-        had_net_wake = true;
-    }
-
     let now = os.clock.now_instant();
     let mut kernel = os.lock_kernel()?;
     for ev in pending_events {
@@ -334,64 +324,48 @@ pub(crate) fn drain_nonblocking_events(
     if disconnected {
         apply_host_event(&mut kernel, VmInputEvent::Eof);
     }
-    if had_net_wake {
-        kernel.wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
-    }
-    kernel.wake_matching(|r| match r {
-        WaitReason::Sleep(dl) => now >= dl,
-        WaitReason::Poll { deadline: Some(dl) } | WaitReason::Futex { deadline: Some(dl), .. } => {
-            now >= dl
-        }
-        _ => false,
-    });
+    kernel.flush_net_wakes();
+    let _ = kernel.wake_expired_timers(now);
     Ok(())
 }
 
 pub(crate) async fn wait_for_wakeup(
     os: &Os,
     input_rx: &mut Option<mpsc::UnboundedReceiver<VmInputEvent>>,
-    net_wake_rx: &mut mpsc::UnboundedReceiver<()>,
+    net_wakes: &NetWakeQueue,
 ) -> Result<bool, KernelBug> {
     let now = os.clock.now_instant();
     let (earliest_deadline, has_net_waiters) = {
         let k = os.lock_kernel()?;
-        let earliest = k
-            .threads
-            .values()
-            .filter(|t| k.processes.get(&t.pid).is_some_and(|p| !p.stopped))
-            .filter_map(|t| match t.wait_reason {
-                Some(WaitReason::Sleep(dl)) => Some(dl),
-                Some(
-                    WaitReason::Poll { deadline: Some(dl) }
-                    | WaitReason::Futex { deadline: Some(dl), .. },
-                ) => Some(dl),
-                _ => None,
-            })
-            .min();
-        let net_waiters = k.threads.values().any(|t| {
-            k.processes.get(&t.pid).is_some_and(|p| !p.stopped)
-                && matches!(t.wait_reason, Some(WaitReason::NetIo | WaitReason::Poll { .. }))
-        }) && !k.net.sockets.is_empty();
+        let earliest = k.earliest_deadline();
+        let net_waiters = k.net.has_active_waiters(|tid| {
+            k.threads
+                .get(&tid)
+                .and_then(|t| k.processes.get(&t.pid))
+                .is_some_and(|p| !p.stopped)
+        });
         (earliest, net_waiters)
     };
+    let net_notify = Arc::clone(net_wakes.notify_handle());
 
     let input_closed = match (input_rx.as_mut(), earliest_deadline) {
         (Some(rx), Some(dl)) => tokio::select! {
             ev = rx.recv() => apply_recv_event(os, ev)?,
-            _ = net_wake_rx.recv() => { wake_net_waiters(os)?; false }
+            () = net_notify.notified() => { flush_net_waiters(os)?; false }
             () = tokio::time::sleep(dl.saturating_duration_since(now)) => false,
         },
         (Some(rx), None) => tokio::select! {
             ev = rx.recv() => apply_recv_event(os, ev)?,
-            _ = net_wake_rx.recv() => { wake_net_waiters(os)?; false }
+            () = net_notify.notified() => { flush_net_waiters(os)?; false }
         },
         (None, Some(dl)) => tokio::select! {
-            _ = net_wake_rx.recv() => { wake_net_waiters(os)?; false }
+            () = net_notify.notified() => { flush_net_waiters(os)?; false }
             () = tokio::time::sleep(dl.saturating_duration_since(now)) => false,
         },
         (None, None) => {
-            if has_net_waiters && net_wake_rx.recv().await.is_some() {
-                wake_net_waiters(os)?;
+            if has_net_waiters {
+                net_notify.notified().await;
+                flush_net_waiters(os)?;
                 return Ok(true);
             }
             return Ok(false);

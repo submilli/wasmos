@@ -7,8 +7,8 @@
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    AF_INET, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC,
-    SCM_RIGHTS, SOL_SOCKET,
+    AF_INET, EPOLLRDHUP, EPOLLRDNORM, EPOLLWRNORM, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT,
+    MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, POLLIN, POLLOUT, SCM_RIGHTS, SOL_SOCKET,
 };
 use wasmos_abi::wire::{CMsgHdr, IoVec, MMsgHdr, MsgHdr};
 
@@ -16,7 +16,7 @@ use super::{lookup_socket_fd, write_sockaddr_out};
 use crate::fd::FdEntry;
 use crate::net::GuestSockAddr;
 use crate::signal::SIGPIPE;
-use crate::state::{KernelState, WaitReason};
+use crate::state::KernelState;
 use crate::syscall::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
 
 fn release_ofds(kernel: &mut KernelState, ofds: &[u64]) {
@@ -221,8 +221,11 @@ pub fn sys_sendto(
                 if nonblock {
                     return SyscallOutcome::err(Errno::Eagain);
                 }
+                let Some(wq) = ctx.kernel.net.socket_wq(sock_id) else {
+                    return SyscallOutcome::err(Errno::Ebadf);
+                };
                 ctx.set_block_state(SyscallBlockState::PartialTransfer { transferred: sent_total });
-                return ctx.block_on(WaitReason::NetIo);
+                return ctx.block_on_wq(&wq, POLLOUT | EPOLLWRNORM);
             }
             Err(Errno::Epipe) => {
                 maybe_sigpipe(ctx, flags);
@@ -275,7 +278,10 @@ pub fn sys_recvfrom(
             if sock_nb || (flags & MSG_DONTWAIT) != 0 {
                 return SyscallOutcome::err(Errno::Eagain);
             }
-            ctx.block_on(WaitReason::NetIo)
+            let Some(wq) = ctx.kernel.net.socket_wq(sock_id) else {
+                return SyscallOutcome::err(Errno::Ebadf);
+            };
+            ctx.block_on_wq(&wq, POLLIN | EPOLLRDNORM | EPOLLRDHUP)
         }
         Err(e) => SyscallOutcome::err(e),
     }
@@ -312,7 +318,10 @@ pub fn sys_sendmsg(ctx: &mut SyscallCtx<'_>, fd: i32, msg_ptr: u64, flags: i32) 
             if nonblock {
                 return SyscallOutcome::err(Errno::Eagain);
             }
-            ctx.block_on(WaitReason::NetIo)
+            let Some(wq) = ctx.kernel.net.socket_wq(sock_id) else {
+                return SyscallOutcome::err(Errno::Ebadf);
+            };
+            ctx.block_on_wq(&wq, POLLOUT | EPOLLWRNORM)
         }
         Err(e) => {
             release_ofds(ctx.kernel, &rights_ofds);
@@ -380,7 +389,12 @@ pub fn sys_recvmsg(ctx: &mut SyscallCtx<'_>, fd: i32, msg_ptr: u64, flags: i32) 
             SyscallOutcome::ok(i64::try_from(bytes.len()).unwrap_or(0))
         }
         Ok(None) if sock_nb || (flags & MSG_DONTWAIT) != 0 => SyscallOutcome::err(Errno::Eagain),
-        Ok(None) => ctx.block_on(WaitReason::NetIo),
+        Ok(None) => {
+            let Some(wq) = ctx.kernel.net.socket_wq(sock_id) else {
+                return SyscallOutcome::err(Errno::Ebadf);
+            };
+            ctx.block_on_wq(&wq, POLLIN | EPOLLRDNORM | EPOLLRDHUP)
+        }
         Err(e) => SyscallOutcome::err(e),
     }
 }

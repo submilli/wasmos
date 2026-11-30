@@ -1,5 +1,5 @@
-//! Per-process VM (`ProcessVm`), thread fiber handles (`ThreadVm`), and `ProcessVm` run-queue
-//! table (`VmState`) (`docs/arch.md` §3.1–§3.3, §4.2, §4.7; `docs/arch-plan.md` M1-08).
+//! Per-process VM (`ProcessVm`), thread fiber handles (`ThreadVm`), and `ProcessVm` checkout
+//! table (`VmState`) (`docs/arch.md` §3.1–§3.3, §4.2, §4.7; `docs/arch-plan.md` M1-08, M2-01).
 //!
 //! Every live guest process owns exactly one `wasmtime::Store<StoreData>` inside its [`ProcessVm`].
 //! Exiting a process or replacing its image via `execve` drops its [`ProcessVm`] and `Store`,
@@ -7,10 +7,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use wasmos_kernel::state::KernelState;
 use wasmtime::{Extern, Global, Instance, Memory, Module, Store};
 
 use crate::fault::{VmResult, classify_instantiation_error};
@@ -105,7 +104,6 @@ pub(crate) struct ProcessVm {
     pub(crate) memory: Memory,
     pub(crate) dyn_state: Option<DynamicProcessVm>,
     threads: BTreeMap<i32, ThreadVm>,
-    runnable_threads: VecDeque<i32>,
     free_thread_instances: Vec<PooledThreadInstance>,
 }
 
@@ -123,7 +121,6 @@ impl ProcessVm {
             memory: parts.memory,
             dyn_state: parts.dyn_state,
             threads: BTreeMap::new(),
-            runnable_threads: VecDeque::new(),
             free_thread_instances: Vec::new(),
         }
     }
@@ -159,7 +156,6 @@ impl ProcessVm {
     }
 
     pub(crate) fn abort_and_remove_thread(&mut self, tid: i32) {
-        self.runnable_threads.retain(|&t| t != tid);
         self.os.forget_thread(tid);
         if let Some(mut tv) = self.threads.remove(&tid) {
             if let Some(fid) = tv.fiber_id.take() {
@@ -177,25 +173,6 @@ impl ProcessVm {
             }
         }
     }
-
-    pub(crate) fn enqueue_thread(&mut self, tid: i32) {
-        if self.threads.contains_key(&tid) && !self.runnable_threads.contains(&tid) {
-            self.runnable_threads.push_back(tid);
-        }
-    }
-
-    pub(crate) fn pick_thread(&mut self) -> Option<i32> {
-        self.runnable_threads.pop_front()
-    }
-
-    pub(crate) fn clear_runnable_threads(&mut self) {
-        self.runnable_threads.clear();
-    }
-
-    #[must_use]
-    pub(crate) fn has_runnable_threads(&self) -> bool {
-        !self.runnable_threads.is_empty()
-    }
 }
 
 impl Drop for ProcessVm {
@@ -211,11 +188,13 @@ impl Drop for ProcessVm {
     }
 }
 
-/// Per-OS collection of live [`ProcessVm`]s and the round-robin process run queue (`M1-08`).
+/// Per-OS checkout table of live [`ProcessVm`]s (`M1-08`, `M2-01`).
+///
+/// Round-robin process and thread scheduling state (`ProcRunState`, `proc_run_queue`, and
+/// `runnable_threads`) lives inside `KernelState` under the kernel lock (`docs/arch.md` §4.2, §4.3).
 #[derive(Default)]
 pub(crate) struct VmState {
     processes: BTreeMap<i32, Box<ProcessVm>>,
-    run_queue: VecDeque<i32>,
 }
 
 impl VmState {
@@ -226,11 +205,7 @@ impl VmState {
 
     pub(crate) fn insert_process(&mut self, proc_vm: Box<ProcessVm>) {
         let pid = proc_vm.pid;
-        let has_runnable = proc_vm.has_runnable_threads();
         self.processes.insert(pid, proc_vm);
-        if has_runnable && !self.run_queue.contains(&pid) {
-            self.run_queue.push_back(pid);
-        }
     }
 
     pub(crate) fn checkin_process(&mut self, proc_vm: Box<ProcessVm>) {
@@ -241,40 +216,8 @@ impl VmState {
         self.processes.remove(&pid)
     }
 
-    pub(crate) fn get_proc_mut(&mut self, pid: i32) -> Option<&mut ProcessVm> {
-        self.processes.get_mut(&pid).map(Box::as_mut)
-    }
-
-    pub(crate) fn pop_next_pid(&mut self) -> Option<i32> {
-        self.run_queue.pop_front()
-    }
-
-    /// Routes newly runnable `tid`s from [`KernelState::run_queue`] into their owning
-    /// [`ProcessVm`]s and enqueues each runnable `pid` in FIFO round-robin order (`arch.md` §4.7).
-    pub(crate) fn sync_from_kernel(&mut self, k: &mut KernelState) {
-        while let Some(tid) = k.run_queue.pop_front() {
-            let Some((pid, wait_none)) = k
-                .threads
-                .get(&tid)
-                .map(|t| (t.pid, t.wait_reason.is_none()))
-            else {
-                continue;
-            };
-            if !wait_none || !k.processes.get(&pid).is_some_and(|p| !p.stopped) {
-                continue;
-            }
-            if let Some(proc_vm) = self.processes.get_mut(&pid) {
-                proc_vm.enqueue_thread(tid);
-                if !self.run_queue.contains(&pid) {
-                    self.run_queue.push_back(pid);
-                }
-            }
-        }
-    }
-
     /// Drops every remaining [`ProcessVm`] and its `Store` on OS shutdown.
     pub(crate) fn shutdown_all(&mut self) {
-        self.run_queue.clear();
         self.processes.clear();
     }
 }

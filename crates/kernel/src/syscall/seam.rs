@@ -14,13 +14,14 @@ use wasmos_abi::Errno;
 
 use super::dispatch::{lookup_nr_handler, resolve_syscall};
 use crate::dylink::DlopenRequest;
+use crate::event::WaitQueue;
 use crate::mem::{AbiStruct, GuestMem, GuestMemExt};
 use crate::signal::delivery::syscall_exit_mem;
 use crate::signal::{
     DefaultSignalAction, SIG_DFL, SIG_IGN, SIGKILL, SIGSTOP, default_action, dequeue_unmasked,
 };
 use crate::state::{
-    ExecRequest, ForkRequest, KernelState, SpawnRequest, ThreadCloneRequest, WaitReason,
+    ExecRequest, ForkRequest, FutexKey, KernelState, SpawnRequest, ThreadCloneRequest,
 };
 
 /// Per-thread state preserved across [`SyscallOutcome::Block`] and [`SyscallControl::GrowMemory`]
@@ -32,8 +33,13 @@ pub enum SyscallBlockState {
     Fresh,
     /// Cached absolute `Instant` deadline computed on first entry of a relative-timeout syscall.
     Deadline(Option<Instant>),
-    /// Active `FUTEX_WAIT` / `FUTEX_WAIT_BITSET` waiter with its cached optional deadline.
-    FutexWaiting { deadline: Option<Instant> },
+    /// Active `FUTEX_WAIT` / `FUTEX_WAIT_BITSET` waiter with its key, bitset, and optional deadline.
+    FutexWaiting {
+        key: FutexKey,
+        bitset: u32,
+        deadline: Option<Instant>,
+        woken: bool,
+    },
     /// `rt_sigsuspend` original signal mask saved on first entry.
     SigSuspend { saved_mask: u64 },
     /// Bytes already transferred in a multi-chunk blocking `write` / `sendto`.
@@ -187,25 +193,50 @@ impl<'a> SyscallCtx<'a> {
     }
 
     pub fn clear_block_state(&mut self) {
-        let prev = self
-            .kernel
-            .threads
-            .get_mut(&self.tid)
-            .map(|t| {
-                t.wait_reason = None;
-                std::mem::replace(&mut t.block_state, SyscallBlockState::Fresh)
-            });
-        if matches!(prev, Some(SyscallBlockState::FutexWaiting { .. })) {
-            let tid = self.tid;
-            self.kernel.futex_waiters.retain(|w| w.tid != tid);
+        self.kernel.cleanup_thread_wait(self.tid);
+        if let Some(t) = self.kernel.threads.get_mut(&self.tid) {
+            t.block_state = SyscallBlockState::Fresh;
         }
     }
 
-    /// Marks the calling thread blocked on `reason` and returns [`SyscallOutcome::Block`].
-    pub fn block_on(&mut self, reason: WaitReason) -> SyscallOutcome {
-        if let Some(t) = self.kernel.threads.get_mut(&self.tid) {
-            t.wait_reason = Some(reason);
-        }
+    /// Registers the calling thread on `wq` for `mask` and marks it [`crate::state::ThreadState::Blocked`].
+    pub fn block_on_wq(&mut self, wq: &WaitQueue, mask: u32) -> SyscallOutcome {
+        self.kernel
+            .block_thread(self.tid, &[(wq.clone(), mask)], None);
+        SyscallOutcome::Block
+    }
+
+    /// Registers the calling thread on `wqs` + optional `deadline` and marks it `Blocked`.
+    pub fn block_on_wqs(
+        &mut self,
+        wqs: &[(WaitQueue, u32)],
+        deadline: Option<Instant>,
+    ) -> SyscallOutcome {
+        self.kernel.block_thread(self.tid, wqs, deadline);
+        SyscallOutcome::Block
+    }
+
+    /// Marks the calling thread `Blocked` until `deadline` (or an interrupting signal).
+    pub fn block_until_deadline(&mut self, deadline: Instant) -> SyscallOutcome {
+        self.kernel.block_thread(self.tid, &[], Some(deadline));
+        SyscallOutcome::Block
+    }
+
+    /// Marks the calling thread `Blocked` until an unmasked signal arrives (`rt_sigsuspend`).
+    pub fn block_until_signal(&mut self) -> SyscallOutcome {
+        self.kernel.block_thread(self.tid, &[], None);
+        SyscallOutcome::Block
+    }
+
+    /// Enqueues the calling thread on per-key futex queue `key` + optional `deadline` and marks it `Blocked`.
+    pub fn block_on_futex(
+        &mut self,
+        key: FutexKey,
+        bitset: u32,
+        deadline: Option<Instant>,
+    ) -> SyscallOutcome {
+        self.kernel
+            .block_thread_futex(self.tid, key, bitset, deadline);
         SyscallOutcome::Block
     }
 
@@ -246,14 +277,7 @@ impl<'a> SyscallCtx<'a> {
             if sig == SIGSTOP
                 || (act.handler == SIG_DFL && default_action(sig) == DefaultSignalAction::Stop)
             {
-                let ppid = if let Some(p) = self.kernel.processes.get_mut(&self.pid) {
-                    p.stopped = true;
-                    p.stop_report = Some(sig);
-                    p.ppid
-                } else {
-                    0
-                };
-                self.kernel.wake_wait4_parent(ppid);
+                self.kernel.stop_process(self.pid, sig);
                 return Some(SyscallOutcome::Block);
             }
 
@@ -325,7 +349,9 @@ pub fn run_handler_step(
         return SyscallOutcome::Done(final_ret);
     }
 
-    match handler(ctx) {
+    let out = handler(ctx);
+    ctx.kernel.flush_net_wakes();
+    match out {
         SyscallOutcome::Done(raw_ret) => {
             ctx.clear_block_state();
             if let Some(post_sig) = ctx.check_default_signals() {

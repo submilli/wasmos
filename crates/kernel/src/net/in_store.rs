@@ -140,7 +140,7 @@ impl InStoreEndpoint {
         client_wq: WaitQueue,
         listener_wq: &WaitQueue,
     ) -> (Self, InStorePendingAccept) {
-        let server_wq = WaitQueue::new();
+        let server_wq = listener_wq.new_sibling();
         let (ep_client, _) = Self::new_pair(
             budget,
             client_addr.clone(),

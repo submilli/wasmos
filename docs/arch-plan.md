@@ -107,11 +107,11 @@ Last updated: 2026-11-30. This is the only place status is recorded.
 
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
-| M2-01 | Thread states and wait queues | L | Fable 5.2 | M1-06 | `ready` |
-| M2-02 | Run queue and VM hand-off | M | Fable 5.2 | M1-08, M2-01 | `waiting` |
+| M2-01 | Thread states and wait queues | L | Fable 5.2 | M1-06 | `done` |
+| M2-02 | Run queue and VM hand-off | M | Fable 5.2 | M1-08, M2-01 | `ready` |
 | M2-03 | N vCPU loops | M | Fable 5.2 | M2-02 | `waiting` |
-| M2-04 | Timers and host events | M | Opus 5.5 | M2-01 | `waiting` |
-| M2-05 | Per-socket wakeups | M | Opus 5.5 | M2-01 | `waiting` |
+| M2-04 | Timers and host events | M | Opus 5.5 | M2-01 | `ready` |
+| M2-05 | Per-socket wakeups | M | Opus 5.5 | M2-01 | `ready` |
 | M2-06 | Host epoch ticker and slices | S | Opus 5.5 | M2-03 | `waiting` |
 | M2-07 | Blocking host operations off the lock | M | Fable 5.2 | M2-03 | `waiting` |
 | M2-08 | CPU count the guest sees | S | Opus 5.5 | M2-03 | `waiting` |
@@ -160,8 +160,8 @@ Last updated: 2026-11-30. This is the only place status is recorded.
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
 | M5-01 | Thread context in the VM | M | Fable 5.2 | M1-08 | `ready` |
-| M5-02 | Futex table | M | Fable 5.2 | M2-01 | `waiting` |
-| M5-03 | Signals, complete | L | Fable 5.2 | M0-11, M2-01 | `waiting` |
+| M5-02 | Futex table | M | Fable 5.2 | M2-01 | `ready` |
+| M5-03 | Signals, complete | L | Fable 5.2 | M0-11, M2-01 | `ready` |
 | M5-04 | Timers | M | Opus 5.5 | M2-04 | `waiting` |
 | M5-05 | Thread exit paths | S | Opus 5.5 | M2-03 | `waiting` |
 | M5-06 | CPU time | S | Opus 5.5 | M2-11 | `waiting` |
@@ -675,6 +675,10 @@ Goal: arch §4.
 Repo: K · Depends: M1-06 · Model: Fable 5.2
 - **Do:** Give threads explicit states. Replace the predicate scans over all threads with per-object wait queues. Implement the wake protocol of arch §4.3, including the "woken while running" flag.
 - **Done when:** no wake path iterates over all threads; unit tests cover each ordering of wait and wake.
+- **Outcome:** done on 2026-11-30.
+  - **Explicit `ThreadState`, `ProcRunState`, and arch §4.3 wake protocol (`crates/kernel/src/sched/`, `state.rs`, `crates/vm/src/process_vm.rs`, `scheduler.rs`):** gave every `ThreadEntry` an explicit `ThreadState` (`Running`, `Runnable`, `Blocked`, `Stopped`, `Dead`) plus `woken_while_running` and active wait registrations (`wait_queues`, `wait_deadline`, `wait_futex_key`), and gave every `ProcessEntry` a kernel-locked `ProcRunState` (`Parked`, `Queued`, `Running { woken_while_running }`), `runnable_threads` deque, and `proc_run_queue`. Removed `WaitReason`, `KernelState::wake_matching`, and duplicate `VmState` run-queue scanning, implementing both single-phase (`block_thread`) and two-phase (`prepare_thread_wait` / `commit_thread_wait`) waiting and preserving wakeups arriving between handler unlock and fiber suspension (`woken_while_running`) as well as wakeups arriving while a process is `Stopped` (`Blocked -> Stopped`, resumed on `SIGCONT`).
+  - **Per-object wait queues, futex queues, and timer deadlines (`crates/kernel/src/event.rs`, `sync.rs`, `fd/`, `net/`, `syscall/`, `crates/vm/src/session.rs`):** extended `WaitQueue` with thread waiter registration and bounded-depth cascading `epoll` wakeups, added `NetWakeQueue` (`VecDeque<(WaitQueue, u32)>` + `tokio::sync::Notify`) so sync in-store and async host TCP/UDP socket events wake only matching waiters on that socket or `epoll` instance, replaced flat `futex_waiters` with per-key `FutexTable`, added per-inode wait queues to `FileLockTable` and per-process `child_wq` for `wait4`, and indexed sleeps/timeouts in `BTreeSet<(Instant, i32)>` (`earliest_deadline` / `wake_expired_timers`).
+  - **Verification (`crates/kernel/src/sched/tests.rs`, `crates/vm/tests/architecture_guards_vm.rs`):** unit-tested all six wait/wake orderings and `SIGSTOP`/`SIGCONT`/`SIGKILL`/`Dead` transitions plus per-object isolation across pipes, sockets, `wait4`, futexes, and file locks, and added a CI guard forbidding `WaitReason`, `wake_matching`, and any `KernelState::threads` iteration across `crates/kernel/src` and `crates/vm/src`. `M2-02`, `M2-04`, `M2-05`, `M5-02`, and `M5-03` are now `ready`.
 
 ### M2-02 · Run queue and VM hand-off `M`
 Repo: K · Depends: M1-08, M2-01 · Model: Fable 5.2

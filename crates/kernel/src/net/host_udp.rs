@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::Notify;
 use wasmos_abi::linux::{AF_INET, AF_INET6, AF_UNIX, EPOLLRDNORM, EPOLLWRNORM, POLLIN, POLLOUT};
 use wasmos_abi::Errno;
 
@@ -35,7 +35,6 @@ impl HostUdpSocket {
         provider: &dyn HostNetProvider,
         bind_addr: SocketAddr,
         wq: WaitQueue,
-        wake_tx: mpsc::UnboundedSender<()>,
     ) -> Result<Self, Errno> {
         let std_sock = provider.bind_udp(bind_addr)?;
         let local_addr = std_sock.local_addr().unwrap_or(bind_addr);
@@ -61,7 +60,6 @@ impl HostUdpSocket {
                             break;
                         }
                         wq.notify(POLLIN | EPOLLRDNORM);
-                        let _ = wake_tx.send(());
                     }
                 }
             }
@@ -81,11 +79,10 @@ impl HostUdpSocket {
         config: &NetworkConfig,
         sa: &mut SocketAddr,
         wq: &WaitQueue,
-        wake_tx: &mpsc::UnboundedSender<()>,
     ) -> Result<Option<Self>, Errno> {
         let port = sa.port();
         if config.mode == NetworkMode::Host {
-            let host_udp = Self::bind_new(provider, *sa, wq.clone(), wake_tx.clone())?;
+            let host_udp = Self::bind_new(provider, *sa, wq.clone())?;
             sa.set_port(host_udp.local_addr.port());
             return Ok(Some(host_udp));
         }
@@ -94,7 +91,7 @@ impl HostUdpSocket {
             for pm in &config.published_ports {
                 if pm.udp && pm.guest_port == port {
                     let host_bind = SocketAddr::new(pm.host_ip, pm.host_port);
-                    bound = Some(Self::bind_new(provider, host_bind, wq.clone(), wake_tx.clone())?);
+                    bound = Some(Self::bind_new(provider, host_bind, wq.clone())?);
                 }
             }
             return Ok(bound);
@@ -108,7 +105,6 @@ impl HostUdpSocket {
         data: &[u8],
         target: SocketAddr,
         wq: WaitQueue,
-        wake_tx: &mpsc::UnboundedSender<()>,
     ) -> Result<Option<usize>, Errno> {
         if slot.is_none() {
             let bind_family = match target {
@@ -117,7 +113,7 @@ impl HostUdpSocket {
                 }
                 SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
             };
-            *slot = Some(Self::bind_new(provider, bind_family, wq, wake_tx.clone())?);
+            *slot = Some(Self::bind_new(provider, bind_family, wq)?);
         }
         let Some(hu) = slot.as_ref() else {
             return Err(Errno::Eio);
@@ -198,7 +194,6 @@ pub(super) struct DgramEnv<'a> {
     pub(super) budget: &'a Arc<MemoryBudget>,
     pub(super) config: &'a NetworkConfig,
     pub(super) host_net: &'a dyn HostNetProvider,
-    pub(super) wake_tx: &'a mpsc::UnboundedSender<()>,
 }
 
 /// Unified `SOCK_DGRAM` state combining in-Store `AF_UNIX`/loopback queue and optional host UDP.
@@ -282,7 +277,7 @@ impl DatagramSocket {
         }
         env.in_store.register_inet_udp(sa.port(), Arc::clone(&self.loopback_rx));
         if let Some(hu) =
-            HostUdpSocket::bind_for_guest_port(env.host_net, env.config, &mut sa, wq, env.wake_tx)?
+            HostUdpSocket::bind_for_guest_port(env.host_net, env.config, &mut sa, wq)?
         {
             self.host_udp = Some(hu);
         }
@@ -318,24 +313,18 @@ impl DatagramSocket {
 
         match target {
             GuestSockAddr::UnixPath(_) | GuestSockAddr::UnixAbstract(_) => {
-                let res = env.in_store.send_unix_dgram(env.budget, &target, sender, data, rights_ofds)?;
-                if res.is_some() {
-                    let _ = env.wake_tx.send(());
-                }
-                Ok(res)
+                env.in_store.send_unix_dgram(env.budget, &target, sender, data, rights_ofds)
             }
             GuestSockAddr::Inet(raw_sa) => {
                 let sa = normalize_dual_stack_target(raw_sa, ipv6_v6only);
                 if env.config.routes_in_store_loopback(sa) {
-                    if env.in_store.send_loopback_udp(env.budget, sa, sender, data)? {
-                        let _ = env.wake_tx.send(());
-                    }
+                    let _ = env.in_store.send_loopback_udp(env.budget, sa, sender, data)?;
                     return Ok(Some(data.len()));
                 }
                 if !env.config.mode.allows_external() {
                     return Err(Errno::Eacces);
                 }
-                HostUdpSocket::send_or_lazy_bind(&mut self.host_udp, env.host_net, data, sa, wq, env.wake_tx)
+                HostUdpSocket::send_or_lazy_bind(&mut self.host_udp, env.host_net, data, sa, wq)
             }
             GuestSockAddr::UnixUnnamed | GuestSockAddr::Netlink { .. } => Err(Errno::Einval),
         }

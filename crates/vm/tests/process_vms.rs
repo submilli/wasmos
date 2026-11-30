@@ -16,7 +16,6 @@ use support::{
     WinSize, kernel_block, linux, push_uleb,
 };
 use tokio::sync::mpsc;
-use wasmos_kernel::state::WaitReason;
 
 fn build_pipe_blocker_wasm(read_fd: i32, pages: u64) -> Vec<u8> {
     let mut p = WasmProg::new().with_mem_pages(pages);
@@ -156,15 +155,13 @@ fn each_live_process_owns_distinct_store_and_exit_drops_it_immediately_while_zom
                 if let Some(os) = driver_os.active_os() {
                     let ready = {
                         let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
-                        k.threads.get(&1).is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead))
-                            && matches!(
-                                k.threads.get(&2).and_then(|t| t.wait_reason),
-                                Some(WaitReason::PipeRead(_))
-                            )
-                            && matches!(
-                                k.threads.get(&3).and_then(|t| t.wait_reason),
-                                Some(WaitReason::PipeRead(_))
-                            )
+                        k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                            && k.threads.get(&2).is_some_and(|t| {
+                                k.pipes.values().any(|p| t.is_waiting_on(&p.read_wq))
+                            })
+                            && k.threads.get(&3).is_some_and(|t| {
+                                k.pipes.values().any(|p| t.is_waiting_on(&p.read_wq))
+                            })
                     };
                     if ready {
                         assert_eq!(os.live_store_count(), 3);
@@ -191,7 +188,7 @@ fn each_live_process_owns_distinct_store_and_exit_drops_it_immediately_while_zom
                     let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
                     (
                         k.zombies.contains_key(&2),
-                        k.threads.get(&1).is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead)),
+                        k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq)),
                     )
                 };
                 if pid2_zombie && pid1_waiting {
@@ -216,7 +213,7 @@ fn each_live_process_owns_distinct_store_and_exit_drops_it_immediately_while_zom
                     let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
                     (
                         k.zombies.contains_key(&3),
-                        k.threads.get(&1).is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead)),
+                        k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq)),
                     )
                 };
                 if pid3_zombie && pid1_waiting {
@@ -310,12 +307,10 @@ fn execve_builds_new_store_and_drops_old_store_reclaiming_grown_memory() {
         let observer = tokio::spawn(async move {
             let (os, store_before, used_before) = loop {
                 if let Some(os) = driver_os.active_os() {
-                    let waiting = os
-                        .lock_kernel()
-                        .unwrap_or_else(|e| panic!("{e}"))
-                        .threads
-                        .get(&1)
-                        .is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead));
+                    let waiting = {
+                        let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                        k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                    };
                     if waiting {
                         assert_eq!(os.live_store_count(), 1);
                         let sid = os.process_store_id(1).unwrap_or_else(|| panic!("missing PID 1 Store"));
@@ -336,7 +331,7 @@ fn execve_builds_new_store_and_drops_old_store_reclaiming_grown_memory() {
                         .is_some_and(|p| p.exe_path == "/bin/tiny_after")
                         && k.threads
                             .get(&1)
-                            .is_some_and(|t| t.wait_reason == Some(WaitReason::TtyRead))
+                            .is_some_and(|t| t.is_waiting_on(&k.tty_wq))
                 };
                 if switched_and_waiting {
                     assert_eq!(os.live_store_count(), 1);

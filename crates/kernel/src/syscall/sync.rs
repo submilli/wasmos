@@ -14,7 +14,7 @@ use wasmos_abi::wire::Timespec;
 
 use super::seam::{SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome};
 use super::time_sys::read_timespec_duration;
-use crate::state::{FutexKey, FutexWaiter, WaitReason};
+use crate::state::FutexKey;
 
 fn futex_wait(
     ctx: &mut SyscallCtx<'_>,
@@ -25,70 +25,63 @@ fn futex_wait(
     timeout_ptr: u64,
     val3: u32,
 ) -> SyscallOutcome {
-    let uaddr = key.1;
-    let deadline = match ctx.block_state() {
-        SyscallBlockState::FutexWaiting { deadline } => deadline,
-        _ => {
-            let bitset = if cmd == FUTEX_WAIT { u32::MAX } else { val3 };
-            if bitset == 0 || (realtime && cmd == FUTEX_WAIT) {
-                return SyscallOutcome::err(Errno::Einval);
-            }
-            let cur = match ctx.mem.atomic_load_u32(uaddr) {
-                Ok(v) => v,
-                Err(e) => return SyscallOutcome::err(e),
-            };
-            if cur != val {
-                return SyscallOutcome::err(Errno::Eagain);
-            }
-            let deadline = if timeout_ptr == 0 {
-                None
-            } else {
-                let dur = match read_timespec_duration(ctx, timeout_ptr) {
-                    Ok(d) => d,
-                    Err(e) => return SyscallOutcome::err(e),
-                };
-                if cmd == FUTEX_WAIT {
-                    Some(ctx.kernel.clock.deadline_after(dur))
-                } else {
-                    Some(ctx.kernel.clock.abs_deadline(realtime, dur))
-                }
-            };
-            if deadline.is_some_and(|dl| ctx.kernel.clock.now_instant() >= dl) {
-                return SyscallOutcome::err(Errno::Etimedout);
-            }
-            let my_tid = ctx.tid;
-            ctx.kernel.futex_waiters.push_back(FutexWaiter {
-                tid: my_tid,
-                key,
-                bitset,
-            });
-            ctx.set_block_state(SyscallBlockState::FutexWaiting { deadline });
-            deadline
+    if let SyscallBlockState::FutexWaiting {
+        key: cur_key,
+        bitset,
+        deadline,
+        woken,
+    } = ctx.block_state()
+    {
+        if woken {
+            return SyscallOutcome::ok(0);
         }
-    };
-
-    let my_tid = ctx.tid;
-    let wait_key_opt = ctx
-        .kernel
-        .futex_waiters
-        .iter()
-        .find(|w| w.tid == my_tid)
-        .map(|w| w.key);
-    let Some(wait_key) = wait_key_opt else {
-        return SyscallOutcome::ok(0);
-    };
-
-    if let Some(sig_out) = ctx.check_signals_for_wait(false) {
-        if sig_out != SyscallOutcome::Block {
-            ctx.kernel.futex_waiters.retain(|w| w.tid != my_tid);
+        if let Some(sig_out) = ctx.check_signals_for_wait(false) {
+            return sig_out;
         }
-        return sig_out;
+        if deadline.is_some_and(|dl| ctx.kernel.clock.now_instant() >= dl) {
+            return SyscallOutcome::err(Errno::Etimedout);
+        }
+        return ctx.block_on_futex(cur_key, bitset, deadline);
     }
+
+    let uaddr = key.1;
+    let bitset = if cmd == FUTEX_WAIT { u32::MAX } else { val3 };
+    if bitset == 0 || (realtime && cmd == FUTEX_WAIT) {
+        return SyscallOutcome::err(Errno::Einval);
+    }
+    let cur = match ctx.mem.atomic_load_u32(uaddr) {
+        Ok(v) => v,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    if cur != val {
+        return SyscallOutcome::err(Errno::Eagain);
+    }
+    let deadline = if timeout_ptr == 0 {
+        None
+    } else {
+        let dur = match read_timespec_duration(ctx, timeout_ptr) {
+            Ok(d) => d,
+            Err(e) => return SyscallOutcome::err(e),
+        };
+        if cmd == FUTEX_WAIT {
+            Some(ctx.kernel.clock.deadline_after(dur))
+        } else {
+            Some(ctx.kernel.clock.abs_deadline(realtime, dur))
+        }
+    };
     if deadline.is_some_and(|dl| ctx.kernel.clock.now_instant() >= dl) {
-        ctx.kernel.futex_waiters.retain(|w| w.tid != my_tid);
         return SyscallOutcome::err(Errno::Etimedout);
     }
-    ctx.block_on(WaitReason::Futex { key: wait_key, deadline })
+    if let Some(sig_out) = ctx.check_signals_for_wait(false) {
+        return sig_out;
+    }
+    ctx.set_block_state(SyscallBlockState::FutexWaiting {
+        key,
+        bitset,
+        deadline,
+        woken: false,
+    });
+    ctx.block_on_futex(key, bitset, deadline)
 }
 
 fn futex_wake_op(
@@ -343,7 +336,7 @@ mod tests {
             move |_k, _m| clk.advance(Duration::from_millis(30)),
         );
         assert_eq!(tmo_out, SyscallOutcome::err(Errno::Etimedout));
-        assert!(h.kernel.futex_waiters.is_empty());
+        assert!(h.kernel.futex_queues.is_empty());
     }
 
     #[test]
@@ -356,8 +349,8 @@ mod tests {
         let uaddr2 = h.alloc(16);
         assert_eq!(h.mem.write_u32(uaddr1, 42), Ok(()));
         assert_eq!(h.mem.write_u32(uaddr2, 5), Ok(()));
-        h.kernel.futex_waiters.push_back(FutexWaiter { tid: 2, key: (1, uaddr1), bitset: u32::MAX });
-        h.kernel.futex_waiters.push_back(FutexWaiter { tid: 3, key: (1, uaddr1), bitset: u32::MAX });
+        h.kernel.block_thread_futex(2, (1, uaddr1), u32::MAX, None);
+        h.kernel.block_thread_futex(3, (1, uaddr1), u32::MAX, None);
 
         assert_eq!(
             h.call(|c| sys_futex(c, uaddr1, i32_op(FUTEX_CMP_REQUEUE), 1, 1, uaddr2, 99)),
@@ -367,11 +360,8 @@ mod tests {
             h.call(|c| sys_futex(c, uaddr1, i32_op(FUTEX_CMP_REQUEUE), 1, 1, uaddr2, 42)),
             SyscallOutcome::ok(2)
         );
-        assert!(h.kernel.run_queue.contains(&2));
-        assert_eq!(
-            h.kernel.futex_waiters.front().map(|w| (w.tid, w.key)),
-            Some((3, (1, uaddr2)))
-        );
+        assert!(h.kernel.is_thread_runnable(2));
+        assert_eq!(h.kernel.futex_queues.front_tid((1, uaddr2)), Some(3));
         // `FUTEX_WAKE_OP`: add 1 to `*uaddr2` (`5 -> 6`), compare `old == 5` -> wakes tid 3.
         let op_enc = i32_op((1 << 28) | (1 << 12) | 5);
         assert_eq!(
@@ -379,7 +369,7 @@ mod tests {
             SyscallOutcome::ok(1)
         );
         assert_eq!(h.mem.read_u32(uaddr2), Ok(6));
-        assert!(h.kernel.run_queue.contains(&3));
+        assert!(h.kernel.is_thread_runnable(3));
     }
 
     #[test]

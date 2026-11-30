@@ -7,12 +7,13 @@ use std::collections::BTreeMap;
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
     F_GETLK, F_RDLCK, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK, O_ACCMODE, O_RDONLY, O_WRONLY,
-    SEEK_CUR, SEEK_END, SEEK_SET,
+    POLLIN, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use wasmos_abi::wire::Flock;
 
+use crate::event::WaitQueue;
 use crate::fd::OpenFileKind;
-use crate::state::{KernelState, WaitReason};
+use crate::state::KernelState;
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
 
 /// Unique file identity `(st_dev, st_ino)` for advisory record locks.
@@ -36,13 +37,25 @@ impl FileLockEntry {
     }
 }
 
-/// Kernel-wide table of POSIX advisory record locks keyed by `(dev, ino)`.
+/// Kernel-wide table of POSIX advisory record locks and per-inode [`WaitQueue`]s keyed by `(dev, ino)`.
 #[derive(Clone, Debug, Default)]
 pub struct FileLockTable {
     by_inode: BTreeMap<InodeKey, Vec<FileLockEntry>>,
+    waiters: BTreeMap<InodeKey, WaitQueue>,
 }
 
 impl FileLockTable {
+    pub fn wait_queue_for(&mut self, key: InodeKey) -> WaitQueue {
+        self.waiters.entry(key).or_default().clone()
+    }
+
+    pub fn take_wake_queue(&mut self, key: InodeKey) -> Option<WaitQueue> {
+        if self.by_inode.contains_key(&key) {
+            self.waiters.get(&key).cloned()
+        } else {
+            self.waiters.remove(&key)
+        }
+    }
     #[must_use]
     pub fn get_conflict(
         &self,
@@ -190,7 +203,9 @@ impl KernelState {
     pub fn release_locks_on_fd_close(&mut self, pid: i32, ofd_id: u64) {
         if let Some((key, _, _)) = resolve_ofd_inode(self, ofd_id) {
             if self.file_locks.release_for_inode(key, pid) {
-                self.wake_matching(|r| matches!(r, WaitReason::FileLock(d, i) if (d, i) == key));
+                if let Some(wq) = self.file_locks.take_wake_queue(key) {
+                    let _ = self.notify_wq(&wq, POLLIN);
+                }
             }
         }
     }
@@ -199,7 +214,9 @@ impl KernelState {
     pub fn release_all_locks_for_pid(&mut self, pid: i32) {
         let keys = self.file_locks.release_for_pid(pid);
         for key in keys {
-            self.wake_matching(|r| matches!(r, WaitReason::FileLock(d, i) if (d, i) == key));
+            if let Some(wq) = self.file_locks.take_wake_queue(key) {
+                let _ = self.notify_wq(&wq, POLLIN);
+            }
         }
     }
 }
@@ -269,8 +286,9 @@ pub fn fcntl_record_lock(
     match ctx.kernel.file_locks.set_lock(key, pid, fl.l_type, start, end) {
         Ok(woke) => {
             if woke {
-                ctx.kernel
-                    .wake_matching(|r| matches!(r, WaitReason::FileLock(d, i) if (d, i) == key));
+                if let Some(wq) = ctx.kernel.file_locks.take_wake_queue(key) {
+                    let _ = ctx.kernel.notify_wq(&wq, POLLIN);
+                }
             }
             SyscallOutcome::ok(0)
         }
@@ -278,7 +296,8 @@ pub fn fcntl_record_lock(
             if let Some(sig_out) = ctx.check_signals_for_wait(false) {
                 return sig_out;
             }
-            ctx.block_on(WaitReason::FileLock(key.0, key.1))
+            let wq = ctx.kernel.file_locks.wait_queue_for(key);
+            ctx.block_on_wq(&wq, POLLIN)
         }
         Err(e) => SyscallOutcome::err(e),
     }

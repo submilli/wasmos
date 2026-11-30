@@ -1,7 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
 use wasmos_abi::Errno;
 
 use crate::budget::MemoryBudget;
@@ -11,8 +10,7 @@ use super::*;
 #[test]
 fn in_store_unix_socketpair_passes_scm_rights_and_loopback_tcp_works() {
     let budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024));
-    let (wake_tx, _wake_rx) = mpsc::unbounded_channel();
-    let mut net = NetSubsystem::new(NetworkConfig::default(), Arc::clone(&budget), wake_tx);
+    let mut net = NetSubsystem::new(NetworkConfig::default(), Arc::clone(&budget), NetWakeQueue::new());
 
     // 1. AF_UNIX socketpair + SCM_RIGHTS fd passing
     let pair_res = net.create_socketpair(i32::from(AF_UNIX), SOCK_STREAM, 0);
@@ -62,7 +60,7 @@ fn in_store_unix_socketpair_passes_scm_rights_and_loopback_tcp_works() {
             ..NetworkConfig::default()
         },
         Arc::clone(&budget),
-        mpsc::unbounded_channel().0,
+        NetWakeQueue::new(),
     );
     let (srv, _, _) = net_isolated
         .create_socket(i32::from(AF_INET), SOCK_STREAM, 0)
@@ -296,8 +294,7 @@ fn drain_epoll_once(ep: &mut EpollInstance, live_events: u32) -> Vec<((i32, u64)
 #[test]
 fn wait_queue_and_epoll_multi_subscriber_unsubscribe_and_oneshot() {
     let budget = MemoryBudget::new(8 << 20);
-    let (wake_tx, _wake_rx) = mpsc::unbounded_channel();
-    let mut net = NetSubsystem::new(NetworkConfig::default(), budget, wake_tx);
+    let mut net = NetSubsystem::new(NetworkConfig::default(), budget, NetWakeQueue::new());
     assert_eq!(net.config.mode, NetworkMode::Isolated);
 
     let efd_id = net.create_eventfd(0, false);
@@ -436,13 +433,13 @@ impl HostNetProvider for DenyHostNet {
 #[test]
 fn custom_host_net_provider_intercepts_tcp_and_udp_creation() {
     let budget = MemoryBudget::new(8 << 20);
-    let (wake_tx, _wake_rx) = mpsc::unbounded_channel();
     let cfg = NetworkConfig {
         mode: NetworkMode::Host,
         published_ports: Vec::new(),
         dns_servers: Vec::new(),
     };
-    let mut net = NetSubsystem::with_host_net(cfg, budget, wake_tx, Arc::new(DenyHostNet));
+    let mut net =
+        NetSubsystem::with_host_net(cfg, budget, NetWakeQueue::new(), Arc::new(DenyHostNet));
 
     let (tcp_id, _, _) = net
         .create_socket(i32::from(AF_INET), SOCK_STREAM, 0)

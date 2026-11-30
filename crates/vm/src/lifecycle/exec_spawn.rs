@@ -4,11 +4,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
+use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::state::{
-    ExecRequest, KernelState, ProcessEntry, SpawnPgid, SpawnRequest, SpawnSid,
+    ExecRequest, KernelState, ProcRunState, ProcessEntry, SpawnPgid, SpawnRequest, SpawnSid,
 };
 use wasmos_kernel::syscall::mm::flush_shared_mmaps_range_mem;
 
@@ -120,11 +121,9 @@ pub(crate) async fn exec_replace_process(
         .get(&caller_tid)
         .map_or((0, 0), |t| (t.sig_blocked, t.sig_pending));
 
-    k.run_queue.retain(|t| !old_tids.contains(t));
-    k.futex_waiters.retain(|w| !old_tids.contains(&w.tid));
     k.sig2.prepare_exec(pid, &old_tids, caller_tid);
     for &old_tid in &old_tids {
-        k.threads.remove(&old_tid);
+        let _ = k.mark_thread_dead(old_tid);
     }
     for &(_, ofd_id) in &cloexec_fds {
         k.release_ofd(ofd_id);
@@ -154,6 +153,7 @@ pub(crate) async fn exec_replace_process(
     p.shared_mmaps.clear();
     p.sig_actions.reset_on_exec();
     p.threads = vec![pid];
+    p.runnable_threads.clear();
     p.group_exit_status = None;
     k.enqueue_runnable(pid);
     Ok(PostStep::Keep(new_proc_vm))
@@ -271,6 +271,9 @@ pub(crate) async fn spawn_new_process(
                 stop_report: None,
                 continue_report: false,
                 threads: vec![child],
+                run_state: ProcRunState::Parked,
+                runnable_threads: VecDeque::new(),
+                child_wq: WaitQueue::new(),
                 group_exit_status: None,
             },
         );

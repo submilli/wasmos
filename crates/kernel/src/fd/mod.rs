@@ -7,10 +7,10 @@ pub mod pipe;
 use std::collections::BTreeMap;
 
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{EPOLLRDHUP, EPOLLRDNORM, POLLERR, POLLHUP, POLLIN, POLLOUT};
+use wasmos_abi::linux::{EPOLLRDHUP, EPOLLRDNORM, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
 
 use crate::event::WaitQueue;
-use crate::state::{KernelState, WaitReason};
+use crate::state::{KernelState, ThreadState};
 use crate::tty::WinSize;
 use crate::vfs::{CharDevice, ProcEntrySnapshot, ProcView};
 
@@ -45,6 +45,11 @@ impl KernelState {
                 .eventfds
                 .get(eid)
                 .map_or_else(WaitQueue::new, |e| e.wq.clone()),
+            OpenFileKind::Epoll(eid) => self
+                .net
+                .epolls
+                .get(eid)
+                .map_or_else(WaitQueue::new, |ep| ep.wq.clone()),
             _ => WaitQueue::new(),
         };
         let id = self.next_ofd_id;
@@ -103,17 +108,20 @@ impl KernelState {
                 for orphan in self.net.close_socket(sock_id) {
                     self.release_ofd(orphan);
                 }
-                self.wake_matching(|r| matches!(r, WaitReason::NetIo | WaitReason::Poll { .. }));
+                self.flush_net_wakes();
             }
             OpenFileKind::Epoll(ep_id) => {
                 if let Some(ep) = self.net.epolls.remove(&ep_id) {
                     for (&k, reg) in &ep.regs {
                         reg.wait_queue.unsubscribe(ep_id, k);
                     }
+                    let _ = self.notify_wq(&ep.wq, POLLERR | POLLHUP | POLLNVAL);
                 }
             }
             OpenFileKind::EventFd(efd_id) => {
-                self.net.eventfds.remove(&efd_id);
+                if let Some(efd) = self.net.eventfds.remove(&efd_id) {
+                    let _ = self.notify_wq(&efd.wq, POLLERR | POLLHUP | POLLNVAL);
+                }
             }
             OpenFileKind::VfsFile { path, .. } if path.starts_with("/.unlinked/") => {
                 let still_open = self.open_files.values().any(|o| {
@@ -155,14 +163,8 @@ impl KernelState {
             self.pipes.remove(&pipe_id);
         }
         if let Some((wq, mask)) = notify_wq {
-            wq.notify(mask);
+            let _ = self.notify_wq(&wq, mask);
         }
-        self.wake_matching(|r| match r {
-            WaitReason::PipeWrite(id) if is_reader && id == pipe_id => true,
-            WaitReason::PipeRead(id) if !is_reader && id == pipe_id => true,
-            WaitReason::Poll { .. } => true,
-            _ => false,
-        });
     }
 
     /// Releases pipe channels owned by unlinked FIFO inodes once no open descriptors remain.
@@ -187,10 +189,11 @@ impl KernelState {
     pub fn build_proc_view_for(&self, current_pid: i32) -> ProcView {
         let mut procs = BTreeMap::new();
         for (&pid, p) in &self.processes {
-            let any_running = p
-                .threads
-                .iter()
-                .any(|tid| self.threads.get(tid).is_some_and(|t| t.wait_reason.is_none()));
+            let any_running = p.threads.iter().any(|tid| {
+                self.threads
+                    .get(tid)
+                    .is_some_and(|t| matches!(t.state, ThreadState::Running | ThreadState::Runnable))
+            });
             let state = if p.stopped {
                 'T'
             } else if any_running {
@@ -271,8 +274,8 @@ impl KernelState {
             self.send_signal_to_pgid(pgid, sig);
         }
         if self.tty.can_read_immediately() {
-            self.tty_wq.notify(POLLIN | EPOLLRDNORM);
-            self.wake_matching(|r| matches!(r, WaitReason::TtyRead | WaitReason::Poll { .. }));
+            let wq = self.tty_wq.clone();
+            let _ = self.notify_wq(&wq, POLLIN | EPOLLRDNORM);
         }
     }
 
@@ -284,8 +287,8 @@ impl KernelState {
 
     pub fn apply_tty_eof(&mut self) {
         self.tty.host_eof = true;
-        self.tty_wq.notify(POLLIN | POLLHUP | EPOLLRDHUP);
-        self.wake_matching(|r| matches!(r, WaitReason::TtyRead | WaitReason::Poll { .. }));
+        let wq = self.tty_wq.clone();
+        let _ = self.notify_wq(&wq, POLLIN | POLLHUP | EPOLLRDHUP);
     }
 }
 

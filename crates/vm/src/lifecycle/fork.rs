@@ -11,16 +11,17 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use wasmos_abi::Errno;
 use wasmos_abi::signal::StackT;
+use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::fd::FdEntry;
 use wasmos_kernel::mem::{GuestMemory, SliceGuestMem};
 use wasmos_kernel::mm::{SharedMmap, insert_free_vma};
 use wasmos_kernel::signal::{SIGSEGV, SignalActions};
-use wasmos_kernel::state::{ForkRequest, ProcessEntry};
+use wasmos_kernel::state::{ForkRequest, ProcRunState, ProcessEntry};
 use wasmtime::{Global, Instance, Memory, Module, Store, Val};
 
 use super::{
@@ -400,18 +401,11 @@ pub(crate) async fn clone_forked_process(
         if let Some(alt_stack) = snap.alt_stack {
             k.sig2.alt_stacks.insert(id, alt_stack);
         }
-        k.threads.insert(
-            id,
-            build_thread_entry(
-                id,
-                id,
-                kb_addr,
-                snap.frame_buf_addr,
-                child.child_extra_tls_vma,
-                snap.sig_blocked,
-                req.clear_child_tid,
-            ),
+        let c_entry = build_thread_entry(
+            id, id, kb_addr, snap.frame_buf_addr, child.child_extra_tls_vma,
+            snap.sig_blocked, req.clear_child_tid,
         );
+        k.threads.insert(id, c_entry);
         k.processes.insert(
             id,
             ProcessEntry {
@@ -439,6 +433,9 @@ pub(crate) async fn clone_forked_process(
                 stop_report: None,
                 continue_report: false,
                 threads: vec![id],
+                run_state: ProcRunState::Parked,
+                runnable_threads: VecDeque::new(),
+                child_wq: WaitQueue::new(),
                 group_exit_status: None,
             },
         );

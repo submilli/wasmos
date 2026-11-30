@@ -10,8 +10,8 @@ pub use spawn_exec::*;
 
 use wasmos_abi::linux::{
     CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID,
-    CLONE_SIGHAND, CLONE_THREAD, CLONE_VFORK, CLONE_VM, CSIGNAL, THREAD_CLONE_FLAGS, WCONTINUED,
-    WNOHANG, WUNTRACED,
+    CLONE_SIGHAND, CLONE_THREAD, CLONE_VFORK, CLONE_VM, CSIGNAL, POLLIN, THREAD_CLONE_FLAGS,
+    WCONTINUED, WNOHANG, WUNTRACED,
 };
 use wasmos_abi::wire::RUsage;
 use wasmos_abi::{Errno, kernel_block};
@@ -19,7 +19,7 @@ use wasmos_abi::{Errno, kernel_block};
 use super::seam::{SyscallControl, SyscallCtx, SyscallOutcome};
 use crate::dylink::DlopenRequest;
 use crate::signal::{SA_NOCLDSTOP, SIGCHLD, fork_refused_in_handler_mem};
-use crate::state::{ForkRequest, ThreadCloneRequest, WaitReason};
+use crate::state::{ForkRequest, ThreadCloneRequest};
 
 /// `SYS_fork`: marks the calling thread's kernel block `STATE_UNWINDING` (`docs/abi.md` §8).
 pub fn sys_fork(ctx: &mut SyscallCtx<'_>, req: ForkRequest) -> SyscallOutcome {
@@ -362,12 +362,17 @@ pub fn sys_wait4(
     if let Some(sig_out) = ctx.check_signals_for_wait(true) {
         return sig_out;
     }
-    let (cur_pid, cur_pgid, nocldstop) = {
+    let (cur_pid, cur_pgid, nocldstop, child_wq) = {
         let Ok(p) = ctx.kernel.active_proc() else {
             return SyscallOutcome::err(Errno::Esrch);
         };
         let chld_flags = p.sig_actions.get(SIGCHLD).map_or(0, |a| a.flags);
-        (p.pid, p.pgid, (chld_flags & SA_NOCLDSTOP) != 0)
+        (
+            p.pid,
+            p.pgid,
+            (chld_flags & SA_NOCLDSTOP) != 0,
+            p.child_wq.clone(),
+        )
     };
 
     let found_zombie = ctx
@@ -425,7 +430,7 @@ pub fn sys_wait4(
     if (options & WNOHANG) != 0 {
         return SyscallOutcome::ok(0);
     }
-    ctx.block_on(WaitReason::WaitChild)
+    ctx.block_on_wq(&child_wq, POLLIN)
 }
 
 #[cfg(test)]
