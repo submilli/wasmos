@@ -387,6 +387,7 @@ def run_case(
     store_dir: pathlib.Path,
     default_timeout: float,
     known_failures: dict[str, dict],
+    proc_env: dict[str, str],
 ) -> CaseResult:
     test_id = case["id"]
     argv = case["argv"]
@@ -430,6 +431,7 @@ def run_case(
             capture_output=True,
             timeout=timeout,
             check=False,
+            env=proc_env,
         )
     except subprocess.TimeoutExpired:
         dur = time.monotonic() - t0
@@ -658,6 +660,12 @@ def main() -> int:
             print(f"ERROR: no conformance tests matched filter `{args.filter}`", file=sys.stderr)
             return 1
 
+        submilli_home = tmp_dir / "submilli"
+        proc_env = dict(os.environ)
+        proc_env["SUBMILLI_HOME"] = str(submilli_home)
+        proc_env.pop("WASMOS_CACHE_DIR", None)
+        proc_env.pop("WASMOS_NO_CACHE", None)
+
         # Warm up compiled-module cache for /bin/busybox once so parallel workers hit disk cache.
         warmup_argv = suite.get("warmup_argv")
         if warmup_argv and args.jobs > 1:
@@ -677,6 +685,7 @@ def main() -> int:
                 capture_output=True,
                 timeout=60,
                 check=False,
+                env=proc_env,
             )
 
         print(f"Conformance suite: {suite.get('name', suite_path.name)}")
@@ -698,6 +707,7 @@ def main() -> int:
                         store_dir,
                         args.timeout,
                         known_failures,
+                        proc_env,
                     )
                 )
         else:
@@ -711,6 +721,7 @@ def main() -> int:
                         store_dir,
                         args.timeout,
                         known_failures,
+                        proc_env,
                     )
                     for case in cases
                 ]

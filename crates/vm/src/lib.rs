@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::await_holding_lock)]
 
+pub mod disk_cache;
 pub(crate) mod dylink;
 pub mod error;
 pub mod fault;
@@ -28,6 +29,10 @@ pub(crate) mod session;
 pub(crate) mod state;
 pub(crate) mod validate;
 
+pub use disk_cache::{
+    DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES, cache_module_version, default_disk_cache_dir,
+    resolve_disk_cache_dir, resolve_submilli_home,
+};
 pub use error::{GuestFault, KernelBug, KernelError, RunOutput, VmInputEvent, VmRunConfig};
 pub use fault::trap_to_signal;
 pub use host::Host;

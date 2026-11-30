@@ -98,7 +98,10 @@ pub(crate) struct RunArgs {
     /// Per-process virtual address-space reservation (`TASK_SIZE`, e.g. `4g`, `16g`, `64g`).
     #[arg(long = "task-size", default_value = "16g")]
     pub(crate) task_size: String,
-    /// Disable on-disk Wasmtime compiled-module cache (defaults to `<store-dir>/cache`).
+    /// Override on-disk compiled-module cache directory (defaults to `$WASMOS_CACHE_DIR` or `$SUBMILLI_HOME/wasmos/cache`, where `SUBMILLI_HOME` defaults to `~/.submilli`).
+    #[arg(long = "cache-dir")]
+    pub(crate) cache_dir: Option<PathBuf>,
+    /// Disable on-disk Wasmtime compiled-module cache (defaults to `$SUBMILLI_HOME/wasmos/cache` or `~/.submilli/wasmos/cache`).
     #[arg(long = "no-cache")]
     pub(crate) no_cache: bool,
     /// Image reference (`ghcr.io/wasmos-pkgs/wasmos:v2`, `wasmos`, `wasmos-python`, or `.tar`/`.tar.gz`).
@@ -212,20 +215,11 @@ pub(crate) fn resolve_store_dir(explicit: Option<PathBuf>) -> PathBuf {
     PathBuf::from(".wasmos")
 }
 
-pub(crate) fn resolve_cache_dir(store_dir: &Path, no_cache: bool) -> Option<PathBuf> {
-    if no_cache {
-        return None;
-    }
-    if env::var("WASMOS_NO_CACHE")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-    {
-        return None;
-    }
-    env::var("WASMOS_CACHE_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| Some(store_dir.join("cache")))
+pub(crate) fn resolve_cache_dir(
+    explicit_cache_dir: Option<&Path>,
+    no_cache: bool,
+) -> Option<PathBuf> {
+    wasmos_vm::resolve_disk_cache_dir(explicit_cache_dir, no_cache)
 }
 
 pub(crate) fn resolve_image_ref(store: &ImageStore, requested: &str) -> String {
@@ -373,12 +367,28 @@ mod tests {
             "run",
             "--task-size",
             "64g",
+            "--cache-dir",
+            "/tmp/custom-wasmos-cache",
             "wasmos",
             "/bin/true",
         ]);
         assert!(matches!(
             custom_ts,
-            Ok(Cli { command: Commands::Run(r), .. }) if r.task_size == "64g"
+            Ok(Cli { command: Commands::Run(r), .. })
+                if r.task_size == "64g"
+                    && r.cache_dir == Some(PathBuf::from("/tmp/custom-wasmos-cache"))
+                    && !r.no_cache
         ));
+
+        assert_eq!(
+            resolve_cache_dir(Some(Path::new("/tmp/custom-wasmos-cache")), true),
+            None
+        );
+        if env::var("WASMOS_NO_CACHE").is_err() {
+            assert_eq!(
+                resolve_cache_dir(Some(Path::new("/tmp/custom-wasmos-cache")), false),
+                Some(PathBuf::from("/tmp/custom-wasmos-cache"))
+            );
+        }
     }
 }

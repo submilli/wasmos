@@ -37,6 +37,14 @@ impl WasmOs {
         Self::with_cache_dir(memory_limit_bytes, None)
     }
 
+    /// Create a [`WasmOs`] instance backed by a fresh [`Host`] using the default on-disk
+    /// compiled-module cache (`$SUBMILLI_HOME/wasmos/cache`, defaulting to `~/.submilli/wasmos/cache`,
+    /// unless overridden by `WASMOS_CACHE_DIR` or disabled via `WASMOS_NO_CACHE`).
+    pub fn with_default_cache(memory_limit_bytes: u64) -> Result<Self, KernelError> {
+        let cache_dir = crate::disk_cache::resolve_disk_cache_dir(None, false);
+        Self::with_cache_dir(memory_limit_bytes, cache_dir.as_deref())
+    }
+
     /// Create a [`WasmOs`] instance backed by a fresh [`Host`] with an optional on-disk cache.
     pub fn with_cache_dir(
         memory_limit_bytes: u64,

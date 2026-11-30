@@ -47,11 +47,7 @@ pub(crate) fn cmd_pull(store: &ImageStore, image: &str) -> Result<u8, String> {
     Ok(0)
 }
 
-pub(crate) async fn cmd_run(
-    store: &ImageStore,
-    store_dir: &Path,
-    args: RunArgs,
-) -> Result<u8, String> {
+pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, String> {
     let _ = (args.rm, &args.name);
 
     ensure_env_base_image(store);
@@ -150,7 +146,7 @@ pub(crate) async fn cmd_run(
     let env = merge_env(&oci_cfg.env, &args.env);
     let workdir = args.workdir.unwrap_or_else(|| oci_cfg.working_dir.clone());
 
-    let cache_dir = resolve_cache_dir(store_dir, args.no_cache);
+    let cache_dir = resolve_cache_dir(args.cache_dir.as_deref(), args.no_cache);
     let os = WasmOs::with_cache_and_task_size(mem_limit, task_size, cache_dir.as_deref())
         .map_err(|e| e.to_string())?;
 
