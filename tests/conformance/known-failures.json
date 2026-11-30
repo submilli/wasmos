@@ -8,7 +8,7 @@
     },
     "libc-test/functional/dlopen": {
       "area": "dylink",
-      "issue": "M0-17",
+      "issue": "M5-01",
       "reason": "dlsym(RTLD_DEFAULT, \"main\") and re-open symbol resolution fail in dylink.0 loader"
     },
     "libc-test/functional/fcntl": {
@@ -39,7 +39,7 @@
     },
     "libc-test/functional/pthread_cancel-points": {
       "area": "threads",
-      "issue": "M5-03",
+      "issue": "M5-05",
       "reason": "pthread cancellation during shm_open/blocking syscalls not yet delivered"
     },
     "libc-test/functional/pthread_mutex_pi": {
@@ -87,18 +87,18 @@
     },
     "libc-test/regression/daemon-failure": {
       "area": "rlimit",
-      "issue": "M7-07",
+      "issue": "M5-07",
       "reason": "RLIMIT_NPROC is not enforced on fork(), so daemon() succeeds instead of failing"
     },
     "libc-test/regression/pthread_atfork-errno-clobber": {
       "area": "rlimit",
-      "issue": "M7-07",
+      "issue": "M5-07",
       "aarch64_musl_fails": true,
       "reason": "RLIMIT_NPROC is not enforced on fork() (also fails as root on native aarch64-linux-musl Alpine 3.21)"
     },
     "libc-test/regression/pthread_cond_wait-cancel_ignored": {
       "area": "threads",
-      "issue": "M5-03",
+      "issue": "M5-05",
       "reason": "pthread_cond_wait cancellation delivery not yet implemented"
     },
     "libc-test/regression/regex-backref-oob": {

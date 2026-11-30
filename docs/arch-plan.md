@@ -764,8 +764,8 @@ Repo: K · Depends: M3-04 · Model: Opus 5.5
 
 ### M3-06 · Fork by VMA `M`
 Repo: K · Depends: M3-01, M1-09 · Model: Opus 5.5
-- **Do:** Copy private mappings only, after charging the budget. On failure, rewind the parent with the errno.
-- **Done when:** a fork that cannot fit returns `ENOMEM` to the caller and the OS continues.
+- **Do:** Copy private mappings only, after charging the budget. On failure, rewind the parent with the errno. Also copy module-defined mutable Wasm globals into the child `Store` (not only `__stack_pointer` and `__tls_base`) so `protocol/shifted_globals` passes and leaves `tests/conformance/known-failures.json`.
+- **Done when:** a fork that cannot fit returns `ENOMEM` to the caller and the OS continues; `protocol/shifted_globals` passes.
 
 ### M3-07 · Lazy fork frame buffer `S`
 Repo: K · Depends: M3-01 · Model: Opus 5.5
@@ -881,13 +881,13 @@ Goal: arch §9 and §10, complete and tested.
 
 ### M5-01 · Thread context in the VM `M`
 Repo: K · Depends: M1-08 · Model: Fable 5.2
-- **Do:** Make the static and dynamic thread context models explicit in the VM layer. Document and test the global swap for dynamic linking.
-- **Done when:** thread switching has unit tests in both link modes.
+- **Do:** Make the static and dynamic thread context models explicit in the VM layer. Document and test the global swap for dynamic linking. Fix `dylink.0` dynamic TLS allocation/DTV growth and `dlopen`/`dlsym` symbol lookup (`RTLD_DEFAULT` / reopen) uncovered by M0-17 (`libc-test/functional/dlopen`, `tls_align_dlopen`, `tls_init_dlopen`, `libc-test/regression/tls_get_new-dtv`) and remove them from `tests/conformance/known-failures.json`.
+- **Done when:** thread switching has unit tests in both link modes; the four `libc-test` `dlopen`/dynamic-TLS conformance tests pass.
 
 ### M5-02 · Futex table `M`
 Repo: K · Depends: M2-01 · Model: Fable 5.2
-- **Do:** Per-key wait queues; timeouts on the timer heap; requeue; wake-op; robust lists.
-- **Done when:** no futex operation scans all waiters.
+- **Do:** Per-key wait queues; timeouts on the timer heap; requeue; wake-op; robust lists; PI futexes (`FUTEX_LOCK_PI`/`FUTEX_UNLOCK_PI`) for `PTHREAD_PRIO_INHERIT`.
+- **Done when:** no futex operation scans all waiters; `libc-test/functional/pthread_mutex_pi` and `pthread_robust` pass and leave `tests/conformance/known-failures.json`.
 
 ### M5-03 · Signals, complete `L`
 Repo: K · Depends: M0-11, M2-01 · Model: Fable 5.2
@@ -901,8 +901,8 @@ Repo: K · Depends: M2-04 · Model: Opus 5.5
 
 ### M5-05 · Thread exit paths `S`
 Repo: K · Depends: M2-03 · Model: Opus 5.5
-- **Do:** Cancellation, `exit` against `exit_group` races, `set_tid_address`, clear-child-tid wakeups.
-- **Done when:** stress tests of create, join and cancel pass under several vCPUs.
+- **Do:** Cancellation, `exit` against `exit_group` races, `set_tid_address`, clear-child-tid wakeups. Clear the M0-17 cancellation failures (`libc-test/functional/pthread_cancel-points`, `libc-test/regression/pthread_cond_wait-cancel_ignored`) from `tests/conformance/known-failures.json`.
+- **Done when:** stress tests of create, join and cancel pass under several vCPUs; both `libc-test` cancellation tests pass.
 
 ### M5-06 · CPU time `S`
 Repo: K · Depends: M2-11 · Model: Opus 5.5
@@ -911,8 +911,8 @@ Repo: K · Depends: M2-11 · Model: Opus 5.5
 
 ### M5-07 · Thread limits `S`
 Repo: K · Depends: M3-05 · Model: Opus 5.5
-- **Do:** Count threads in `pids.max`. Enforce `RLIMIT_NPROC`. Make the fiber stack size a Host setting and charge it.
-- **Done when:** a thread bomb ends in `EAGAIN`.
+- **Do:** Count threads in `pids.max`. Enforce `RLIMIT_NPROC` on `fork` and thread creation. Make the fiber stack size a Host setting and charge it. Clear `libc-test/regression/daemon-failure` from `tests/conformance/known-failures.json`.
+- **Done when:** a thread bomb ends in `EAGAIN`; `libc-test/regression/daemon-failure` passes.
 
 ### M5-08 · Thread conformance `M`
 Repo: K, P · Depends: M5-02, M5-03 · Model: Opus 5.5
@@ -947,8 +947,8 @@ Repo: K · Depends: M6-01, M3-06 · Model: Opus 5.5
 
 ### M6-04 · Inodes in the VFS `XL`
 Repo: K · Depends: M1-03 · Model: Fable 5.2
-- **Do:** In parts: an inode table and directory entries; open files hold inodes; unlink and rename on inodes, removing the hidden unlinked directory; name-based directory cursors; hard links; modification times from the clock.
-- **Done when:** a descriptor survives rename; `rm -r` of a large directory succeeds.
+- **Do:** In parts: an inode table and directory entries; open files hold inodes; unlink and rename on inodes (rejecting moving a directory into its own subdirectory with `EINVAL`), removing the hidden unlinked directory; name-based directory cursors; hard links; modification/access times from the clock (including `utimensat` `ENOTDIR` and `UTIME_NOW`/`UTIME_OMIT` semantics); per-inode POSIX advisory record locks (`fcntl` `F_SETLK`/`F_GETLK`/`F_SETLKW` enforced across processes and `fork`); accurate `st_blocks` reporting; and `/dev/full` returning `ENOSPC` on write.
+- **Done when:** a descriptor survives rename; `rm -r` of a large directory succeeds; `libc-test/functional/fcntl`, `libc-test/functional/utime`, `busybox-suite/dd`, `busybox-suite/du`, and `busybox-suite/mv` pass and leave `tests/conformance/known-failures.json`.
 
 ### M6-05 · Mappable file content `M`
 Repo: K · Depends: M6-04, M6-01 · Model: Opus 5.5
@@ -975,10 +975,10 @@ Repo: K · Depends: M6-05, M7-04 · Model: Fable 5.2
 - **Do:** Map a host-mounted file directly, with the never-shrink rule applied to the mapping.
 - **Done when:** two processes share a mapping of a host file.
 
-### M6-10 · System V shared memory `M`
+### M6-10 · System V IPC and shared memory `M`
 Repo: K · Depends: M6-03 · Model: Opus 5.5
-- **Do:** `shmget`, `shmat`, `shmdt`, `shmctl`. Only if a package needs it.
-- **Done when:** a consumer's tests pass.
+- **Do:** `shmget`, `shmat`, `shmdt`, `shmctl`, plus `msgget`/`msgctl` and `semget`/`semctl` if needed for conformance (`libc-test/functional/ipc_shm`, `ipc_msg`, `ipc_sem`). Only if a package needs it.
+- **Done when:** a consumer's tests and the `libc-test/functional/ipc_*` cases pass and leave `tests/conformance/known-failures.json`.
 
 ---
 
@@ -1018,8 +1018,8 @@ Repo: K · Depends: M7-01 · Model: Opus 5.5
 
 ### M7-07 · Limits and budget audit `L`
 Repo: K · Depends: M3-05 · Model: Fable 5.2
-- **Do:** Enforce pids, descriptors and rlimits. Charge kernel objects. Replace the per-append budget guard with a resizable reservation. Bound every queue a guest or peer can grow.
-- **Done when:** a test per object type shows the charge and its release.
+- **Do:** Enforce pids, descriptors (`setrlimit`/`getrlimit` `RLIMIT_NOFILE`) and rlimits. Charge kernel objects. Replace the per-append budget guard with a resizable reservation. Bound every queue a guest or peer can grow. Clear `libc-test/regression/rlimit-open-files` from `tests/conformance/known-failures.json`.
+- **Done when:** a test per object type shows the charge and its release; `libc-test/regression/rlimit-open-files` passes.
 
 ### M7-08 · Init and shutdown `S`
 Repo: K · Depends: M7-01 · Model: Opus 5.5
