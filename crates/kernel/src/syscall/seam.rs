@@ -42,6 +42,11 @@ pub enum SyscallBlockState {
     },
     /// `rt_sigsuspend` original signal mask saved on first entry.
     SigSuspend { saved_mask: u64 },
+    /// `pselect6` / `ppoll` / `epoll_pwait*` cached deadline and optional saved signal mask.
+    PollWait {
+        deadline: Option<Instant>,
+        saved_mask: Option<u64>,
+    },
     /// Bytes already transferred in a multi-chunk blocking `write` / `sendto`.
     PartialTransfer { transferred: usize },
     /// Progress across a scatter-gather blocking `readv` / `writev`.
@@ -333,7 +338,12 @@ pub fn run_handler_step(
 
     if let Some(pre_sig) = ctx.check_default_signals() {
         if matches!(pre_sig, SyscallOutcome::Control(_)) {
-            if let SyscallBlockState::SigSuspend { saved_mask } = ctx.block_state() {
+            let saved = match ctx.block_state() {
+                SyscallBlockState::SigSuspend { saved_mask } => Some(saved_mask),
+                SyscallBlockState::PollWait { saved_mask, .. } => saved_mask,
+                _ => None,
+            };
+            if let Some(saved_mask) = saved {
                 if let Some(t) = ctx.kernel.threads.get_mut(&ctx.tid) {
                     t.sig_blocked = saved_mask;
                 }

@@ -1,3 +1,7 @@
+use std::time::Duration;
+
+use wasmos_abi::wire::Timespec;
+
 use super::*;
 use crate::mem::{GuestMem, GuestMemExt};
 use crate::syscall::SyscallHarness;
@@ -78,7 +82,7 @@ fn epoll_supports_level_epollet_and_epolloneshot() {
     );
 
     assert_eq!(
-        h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, Some(0), None)),
+        h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, EpollTimeout::Millis(0), 0, 0)),
         SyscallOutcome::ok(1)
     );
     assert_eq!(
@@ -87,7 +91,7 @@ fn epoll_supports_level_epollet_and_epolloneshot() {
     );
     h.begin();
     assert_eq!(
-        h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, Some(0), None)),
+        h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, EpollTimeout::Millis(0), 0, 0)),
         SyscallOutcome::ok(0)
     );
     assert_eq!(
@@ -96,7 +100,7 @@ fn epoll_supports_level_epollet_and_epolloneshot() {
     );
     h.begin();
     assert_eq!(
-        h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, Some(0), None)),
+        h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, EpollTimeout::Millis(0), 0, 0)),
         SyscallOutcome::ok(1)
     );
 
@@ -116,7 +120,7 @@ fn epoll_supports_level_epollet_and_epolloneshot() {
     );
     h.begin();
     assert_eq!(
-        h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, Some(0), None)),
+        h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, EpollTimeout::Millis(0), 0, 0)),
         SyscallOutcome::ok(1)
     );
     assert_eq!(
@@ -125,7 +129,7 @@ fn epoll_supports_level_epollet_and_epolloneshot() {
     );
     h.begin();
     assert_eq!(
-        h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, Some(0), None)),
+        h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, EpollTimeout::Millis(0), 0, 0)),
         SyscallOutcome::ok(0)
     );
     assert_eq!(
@@ -134,7 +138,7 @@ fn epoll_supports_level_epollet_and_epolloneshot() {
     );
     h.begin();
     assert_eq!(
-        h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, Some(0), None)),
+        h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, EpollTimeout::Millis(0), 0, 0)),
         SyscallOutcome::ok(1)
     );
     assert_eq!(
@@ -180,7 +184,7 @@ fn ppoll_and_pselect6_honor_fake_clock_deadlines_and_readiness() {
 
     let clk = Arc::clone(&h.fake_clock);
     let out = h.run_fn_with_wakeup(
-        |c| sys_ppoll(c, pfd_ptr, 1, ts_ptr),
+        |c| sys_ppoll(c, pfd_ptr, 1, ts_ptr, 0, 0),
         move |_k, _m| clk.advance(Duration::from_millis(30)),
     );
     assert_eq!(out, SyscallOutcome::ok(0));
@@ -199,7 +203,7 @@ fn ppoll_and_pselect6_honor_fake_clock_deadlines_and_readiness() {
     assert_eq!(h.mem.write_u64(wset_ptr, w_mask), Ok(()));
     h.begin();
     assert_eq!(
-        h.call(|c| sys_pselect6(c, 8, rset_ptr, wset_ptr, 0, 0)),
+        h.call(|c| sys_pselect6(c, 8, rset_ptr, wset_ptr, 0, 0, 0)),
         SyscallOutcome::ok(2)
     );
     assert_eq!(h.mem.read_u64(rset_ptr), Ok(r_mask));
