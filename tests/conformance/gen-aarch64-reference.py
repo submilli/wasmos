@@ -86,7 +86,7 @@ def run_focused_native(check_only: bool) -> int:
                 cflags = ["-O2", "-pthread", "-std=gnu11"]
                 if rel.startswith("signals/"):
                     cflags.append(f"-I{FIXTURES / 'signals'}")
-                subprocess.run([cc, *cflags, str(src), "-o", str(out_bin)], check=True)
+                subprocess.run([cc, *cflags, str(src), "-o", str(out_bin), "-latomic"], check=True)
                 proc = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30, check=False)
                 actual = f"{proc.stdout}status {proc.returncode}\n"
                 if check_only:
@@ -178,7 +178,7 @@ def main() -> int:
         if args.skip_libc_test:
             inner_args.append("--skip-libc-test")
         inner_cmd = (
-            "apk add --no-cache build-base clang git python3 linux-headers >/dev/null && "
+            "apk add --no-cache build-base clang git python3 linux-headers libatomic >/dev/null && "
             f"python3 /work/tests/conformance/gen-aarch64-reference.py {' '.join(inner_args)}"
         )
         cmd = [
