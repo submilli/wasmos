@@ -5,6 +5,8 @@
 
 #[path = "ioctl.rs"]
 mod ioctl;
+#[path = "io_pvec.rs"]
+mod iopvec;
 #[path = "io_vec.rs"]
 mod iovec;
 
@@ -16,6 +18,7 @@ use wasmos_abi::linux::{
 pub use self::ioctl::{
     sys_close, sys_close_range, sys_dup, sys_dup3, sys_fcntl, sys_ioctl, sys_lseek, sys_pipe2,
 };
+pub use self::iopvec::{sys_preadv, sys_preadv2, sys_pwritev, sys_pwritev2};
 pub use self::iovec::{sys_pread64, sys_pwrite64, sys_readv, sys_writev};
 use super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
 use crate::fd::OpenFileKind;

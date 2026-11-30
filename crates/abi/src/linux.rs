@@ -264,6 +264,13 @@ pub const SIOCGIFNETMASK: u64 = 0x891b;
 pub const SIOCGIFINDEX: u64 = 0x8933;
 pub const SIOCGIFTXQLEN: u64 = 0x8942;
 
+// `preadv2` / `pwritev2` flags (`<linux/fs.h>`)
+pub const RWF_HIPRI: i32 = 0x0000_0001;
+pub const RWF_DSYNC: i32 = 0x0000_0002;
+pub const RWF_SYNC: i32 = 0x0000_0004;
+pub const RWF_NOWAIT: i32 = 0x0000_0008;
+pub const RWF_APPEND: i32 = 0x0000_0010;
+
 // Dynamic linking (`dylink.0` & musl `dlfcn.h`, `docs/abi.md` §13)
 pub const DYLINK0_SECTION_NAME: &[u8] = b"dylink.0";
 pub const WASM_SYM_BINDING_WEAK: u32 = 0x01;

@@ -956,9 +956,9 @@ Repo: K · Depends: M6-04, M6-01 · Model: Opus 5.5
 - **Done when:** a write through the mapping is visible to `read`, and the reverse.
 
 ### M6-06 · POSIX shm and memfd `M`
-Repo: K · Depends: M6-05 · Model: Opus 5.5
-- **Do:** `/dev/shm`, `shm_open` and `shm_unlink`, `memfd_create`, `ftruncate` with logical shrink, `msync`.
-- **Done when:** the POSIX shm tests of `libc-test` pass.
+Repo: K, P · Depends: M6-05 · Model: Opus 5.5
+- **Do:** `/dev/shm`, `shm_open` and `shm_unlink`, `memfd_create`, `ftruncate` with logical shrink, `msync`. Remove `ac_cv_func_memfd_create=no` from `packages/python*` (`python`, `python3.12`, `python3.14`).
+- **Done when:** the POSIX shm tests of `libc-test` pass and Python's `os.memfd_create` works without `config.site` overrides.
 
 ### M6-07 · Shared futex keys `S`
 Repo: K · Depends: M6-03, M5-02 · Model: Opus 5.5
@@ -967,7 +967,7 @@ Repo: K · Depends: M6-03, M5-02 · Model: Opus 5.5
 
 ### M6-08 · Shared-memory conformance `M`
 Repo: K, P · Depends: M6-06, M6-07 · Model: Opus 5.5
-- **Do:** Process-shared mutex, condition variable and semaphore tests. Enable `_posixshmem` in the Python package and run `multiprocessing.shared_memory` tests.
+- **Do:** Process-shared mutex, condition variable and semaphore tests. Remove `py_cv_module__posixshmem=n/a` and `py_cv_module__multiprocessing=n/a` from `packages/python*` (`python`, `python3.12`, `python3.14`) and run `multiprocessing` / `multiprocessing.shared_memory` tests.
 - **Done when:** they run in CI.
 
 ### M6-09 · Shared mappings of host files `M`
@@ -976,9 +976,9 @@ Repo: K · Depends: M6-05, M7-04 · Model: Fable 5.2
 - **Done when:** two processes share a mapping of a host file.
 
 ### M6-10 · System V IPC and shared memory `M`
-Repo: K · Depends: M6-03 · Model: Opus 5.5
-- **Do:** `shmget`, `shmat`, `shmdt`, `shmctl`, plus `msgget`/`msgctl` and `semget`/`semctl` if needed for conformance (`libc-test/functional/ipc_shm`, `ipc_msg`, `ipc_sem`). Only if a package needs it.
-- **Done when:** a consumer's tests and the `libc-test/functional/ipc_*` cases pass and leave `tests/conformance/known-failures.json`.
+Repo: K, P · Depends: M6-03 · Model: Opus 5.5
+- **Do:** `shmget`, `shmat`, `shmdt`, `shmctl`, plus `msgget`/`msgctl` and `semget`/`semctl` if needed for conformance (`libc-test/functional/ipc_shm`, `ipc_msg`, `ipc_sem`). Remove `ext/IPC-SysV` from `--disable-mod` in `packages/perl/build.py`.
+- **Done when:** Perl's `IPC::SysV` and the `libc-test/functional/ipc_*` cases pass and leave `tests/conformance/known-failures.json`.
 
 ---
 
