@@ -57,12 +57,15 @@ impl SyscallHarness {
     pub fn new() -> Self {
         let budget = MemoryBudget::new(32 << 20);
         let fake_clock = Arc::new(FakeClock::new(1_700_000_000));
+        let clock = Arc::clone(&fake_clock) as Arc<dyn crate::clock::Clock>;
+        let mut vfs = Vfs::from_base_image(&BaseImage::new(), Arc::clone(&budget));
+        vfs.set_clock(Arc::clone(&clock));
         let (net_tx, _net_rx) = mpsc::unbounded_channel();
         let mut kernel = KernelState {
             budget: Arc::clone(&budget),
             boot_instant: Instant::now(),
-            clock: Arc::clone(&fake_clock) as Arc<dyn crate::clock::Clock>,
-            vfs: Vfs::from_base_image(&BaseImage::new(), Arc::clone(&budget)),
+            clock,
+            vfs,
             tty: Tty::new(false, false),
             tty_wq: WaitQueue::new(),
             net: NetSubsystem::new(NetworkConfig::default(), Arc::clone(&budget), net_tx),

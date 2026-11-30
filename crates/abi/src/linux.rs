@@ -33,6 +33,10 @@ pub const AT_REMOVEDIR: i32 = 0x200;
 pub const AT_SYMLINK_FOLLOW: i32 = 0x400;
 pub const AT_EMPTY_PATH: i32 = 0x1000;
 
+// `utimensat(2)` special `tv_nsec` values
+pub const UTIME_NOW: i64 = 0x3fff_ffff;
+pub const UTIME_OMIT: i64 = 0x3fff_fffe;
+
 // `wait4` / `waitpid` options
 pub const WNOHANG: i32 = 1;
 pub const WUNTRACED: i32 = 2;

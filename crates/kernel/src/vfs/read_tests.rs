@@ -76,11 +76,11 @@ impl HostFs for CountingHostFs {
 
     fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
         match path.to_str() {
-            Some("/mock") => Ok(HostMetadata { kind: HostEntryKind::Dir, len: 0 }),
+            Some("/mock") => Ok(HostMetadata { kind: HostEntryKind::Dir, len: 0, mtime_sec: 1_700_000_000, mtime_nsec: 0 }),
             Some("/mock/huge.bin") => {
-                Ok(HostMetadata { kind: HostEntryKind::File, len: self.file_len })
+                Ok(HostMetadata { kind: HostEntryKind::File, len: self.file_len, mtime_sec: 1_700_000_000, mtime_nsec: 0 })
             }
-            Some("/mock/small.bin") => Ok(HostMetadata { kind: HostEntryKind::File, len: 64 }),
+            Some("/mock/small.bin") => Ok(HostMetadata { kind: HostEntryKind::File, len: 64, mtime_sec: 1_700_000_000, mtime_nsec: 0 }),
             _ => Err(Errno::Enoent),
         }
     }

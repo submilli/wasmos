@@ -12,6 +12,7 @@ use wasmos_abi::wire::{DirEntry, KStat};
 use super::base::{BaseEntry, BaseImage};
 use super::path::{read_slice_at, split_parent};
 use crate::budget::{BudgetedVec, MemoryBudget};
+use crate::clock::{Clock, HostClock};
 
 const DEFAULT_MTIME: i64 = 1_700_000_000;
 
@@ -46,20 +47,23 @@ impl FileContent {
 }
 
 pub(crate) enum VfsNode {
-    Dir { ino: u64, mode: u32, uid: u32, gid: u32, mtime: i64 },
-    File { ino: u64, mode: u32, uid: u32, gid: u32, mtime: i64, content: FileContent },
-    Symlink { ino: u64, target: String, mtime: i64 },
-    Socket { ino: u64, mode: u32, mtime: i64 },
+    Dir { ino: u64, mode: u32, uid: u32, gid: u32 },
+    File { ino: u64, mode: u32, uid: u32, gid: u32, content: FileContent },
+    Symlink { ino: u64, target: String },
+    Socket { ino: u64, mode: u32 },
 }
 
 struct InodeEntry {
     nlink: u32,
+    mtime_sec: i64,
+    mtime_nsec: i64,
     node: VfsNode,
 }
 
 /// Budgeted Copy-on-Write in-memory overlay filesystem seeded from an immutable [`BaseImage`].
 pub struct OverlayTmpFs {
     budget: Arc<MemoryBudget>,
+    clock: Arc<dyn Clock>,
     paths: BTreeMap<String, u64>,
     inodes: BTreeMap<u64, InodeEntry>,
     next_ino: u64,
@@ -68,31 +72,36 @@ pub struct OverlayTmpFs {
 impl OverlayTmpFs {
     #[must_use]
     pub fn from_base_image(base: &BaseImage, budget: Arc<MemoryBudget>) -> Self {
-        let mut fs = Self { budget, paths: BTreeMap::new(), inodes: BTreeMap::new(), next_ino: 100 };
+        let mut fs = Self {
+            budget, clock: Arc::new(HostClock::new()),
+            paths: BTreeMap::new(), inodes: BTreeMap::new(), next_ino: 100,
+        };
         for (path, entry) in base.iter() {
             let ino = fs.alloc_ino();
-            let node = match entry {
-                BaseEntry::Dir { mode, uid, gid, mtime } => {
-                    VfsNode::Dir { ino, mode: *mode, uid: *uid, gid: *gid, mtime: *mtime }
+            let (mtime, node) = match entry {
+                BaseEntry::Dir { mode, uid, gid, mtime } => (*mtime, VfsNode::Dir { ino, mode: *mode, uid: *uid, gid: *gid }),
+                BaseEntry::File { mode, uid, gid, mtime, data } => {
+                    (*mtime, VfsNode::File { ino, mode: *mode, uid: *uid, gid: *gid, content: FileContent::Shared(Arc::clone(data)) })
                 }
-                BaseEntry::File { mode, uid, gid, mtime, data } => VfsNode::File {
-                    ino, mode: *mode, uid: *uid, gid: *gid, mtime: *mtime,
-                    content: FileContent::Shared(Arc::clone(data)),
-                },
-                BaseEntry::Symlink { target, mtime } => {
-                    VfsNode::Symlink { ino, target: target.clone(), mtime: *mtime }
-                }
+                BaseEntry::Symlink { target, mtime } => (*mtime, VfsNode::Symlink { ino, target: target.clone() }),
             };
-            fs.insert_fresh(path.to_string(), ino, node);
+            fs.insert_fresh(path.to_string(), ino, (mtime, 0), node);
         }
         for dir in ["/", "/dev", "/dev/pts", "/proc", "/tmp"] {
             if !fs.paths.contains_key(dir) {
                 let ino = fs.alloc_ino();
                 let mode = if dir == "/tmp" { 0o1777 } else { 0o755 };
-                fs.insert_fresh(dir.to_string(), ino, VfsNode::Dir { ino, mode, uid: 0, gid: 0, mtime: DEFAULT_MTIME });
+                fs.insert_fresh(dir.to_string(), ino, (DEFAULT_MTIME, 0), VfsNode::Dir { ino, mode, uid: 0, gid: 0 });
             }
         }
         fs
+    }
+
+    pub fn set_clock(&mut self, clock: Arc<dyn Clock>) { self.clock = clock; }
+
+    fn now(&self) -> (i64, i64) {
+        let d = self.clock.realtime();
+        (i64::try_from(d.as_secs()).unwrap_or(i64::MAX), i64::from(d.subsec_nanos()))
     }
 
     fn alloc_ino(&mut self) -> u64 {
@@ -101,38 +110,22 @@ impl OverlayTmpFs {
         ino
     }
 
-    fn insert_fresh(&mut self, path: String, ino: u64, node: VfsNode) {
-        self.inodes.insert(ino, InodeEntry { nlink: 1, node });
-        if let Some(old_ino) = self.paths.insert(path, ino) {
-            self.dec_nlink(old_ino);
-        }
+    fn insert_fresh(&mut self, path: String, ino: u64, (mtime_sec, mtime_nsec): (i64, i64), node: VfsNode) {
+        self.inodes.insert(ino, InodeEntry { nlink: 1, mtime_sec, mtime_nsec, node });
+        if let Some(old_ino) = self.paths.insert(path, ino) { self.dec_nlink(old_ino); }
     }
 
     fn dec_nlink(&mut self, ino: u64) {
-        let should_remove = if let Some(entry) = self.inodes.get_mut(&ino) {
-            entry.nlink = entry.nlink.saturating_sub(1);
-            entry.nlink == 0
-        } else {
-            false
-        };
-        if should_remove && !self.paths.contains_key(&format!("/.unlinked/{ino}")) {
-            self.inodes.remove(&ino);
-        }
+        let dead = self.inodes.get_mut(&ino).is_some_and(|e| {
+            e.nlink = e.nlink.saturating_sub(1);
+            e.nlink == 0
+        });
+        if dead && !self.paths.contains_key(&format!("/.unlinked/{ino}")) { self.inodes.remove(&ino); }
     }
 
-    fn entry(&self, norm_path: &str) -> Option<&InodeEntry> {
-        let ino = self.paths.get(norm_path)?;
-        self.inodes.get(ino)
-    }
-
-    fn node(&self, norm_path: &str) -> Option<&VfsNode> {
-        self.entry(norm_path).map(|e| &e.node)
-    }
-
-    fn node_mut(&mut self, norm_path: &str) -> Option<&mut VfsNode> {
-        let ino = *self.paths.get(norm_path)?;
-        self.inodes.get_mut(&ino).map(|e| &mut e.node)
-    }
+    fn entry(&self, norm_path: &str) -> Option<&InodeEntry> { self.inodes.get(self.paths.get(norm_path)?) }
+    fn entry_mut(&mut self, norm_path: &str) -> Option<&mut InodeEntry> { self.inodes.get_mut(self.paths.get(norm_path)?) }
+    fn node(&self, norm_path: &str) -> Option<&VfsNode> { self.entry(norm_path).map(|e| &e.node) }
 
     fn require_parent_dir(&self, norm_path: &str, root_err: Errno, non_dir_err: Errno) -> Result<(), Errno> {
         let (parent, _) = split_parent(norm_path).ok_or(root_err)?;
@@ -143,22 +136,12 @@ impl OverlayTmpFs {
         }
     }
 
-    #[must_use]
-    pub fn budget_limit(&self) -> u64 {
-        self.budget.limit()
-    }
-
-    #[must_use]
-    pub fn contains(&self, norm_path: &str) -> bool {
-        self.paths.contains_key(norm_path)
-    }
+    #[must_use] pub fn budget_limit(&self) -> u64 { self.budget.limit() }
+    #[must_use] pub fn contains(&self, norm_path: &str) -> bool { self.paths.contains_key(norm_path) }
 
     #[must_use]
     pub fn symlink_target(&self, norm_path: &str) -> Option<String> {
-        match self.node(norm_path)? {
-            VfsNode::Symlink { target, .. } => Some(target.clone()),
-            _ => None,
-        }
+        match self.node(norm_path)? { VfsNode::Symlink { target, .. } => Some(target.clone()), _ => None }
     }
 
     pub fn ensure_dir_chain(&mut self, norm_path: &str) {
@@ -168,44 +151,51 @@ impl OverlayTmpFs {
             cur.push_str(seg);
             if !self.paths.contains_key(&cur) {
                 let ino = self.alloc_ino();
-                self.insert_fresh(
-                    cur.clone(),
-                    ino,
-                    VfsNode::Dir { ino, mode: 0o755, uid: 0, gid: 0, mtime: DEFAULT_MTIME },
-                );
+                self.insert_fresh(cur.clone(), ino, (DEFAULT_MTIME, 0), VfsNode::Dir { ino, mode: 0o755, uid: 0, gid: 0 });
             }
         }
     }
 
     pub fn stat(&self, norm_path: &str) -> Result<KStat, Errno> {
         let entry = self.entry(norm_path).ok_or(Errno::Enoent)?;
-        match &entry.node {
-            VfsNode::Dir { ino, mode, uid, gid, mtime } => {
-                let mut st = KStat::synthetic(*ino, S_IFDIR | *mode, 4096, 0, *mtime);
-                st.uid = *uid;
-                st.gid = *gid;
-                Ok(st)
+        let mut st = match &entry.node {
+            VfsNode::Dir { ino, mode, uid, gid } => {
+                let mut s = KStat::synthetic(*ino, S_IFDIR | *mode, 4096, 0, entry.mtime_sec);
+                s.uid = *uid;
+                s.gid = *gid;
+                s
             }
-            VfsNode::File { ino, mode, uid, gid, mtime, content } => {
+            VfsNode::File { ino, mode, uid, gid, content } => {
                 let sz = u64::try_from(content.len()).unwrap_or(0);
-                let mut st = KStat::synthetic(*ino, S_IFREG | *mode, sz, 0, *mtime);
-                st.nlink = entry.nlink;
-                st.uid = *uid;
-                st.gid = *gid;
-                Ok(st)
+                let mut s = KStat::synthetic(*ino, S_IFREG | *mode, sz, 0, entry.mtime_sec);
+                s.nlink = entry.nlink;
+                s.uid = *uid;
+                s.gid = *gid;
+                s
             }
-            VfsNode::Symlink { ino, target, mtime } => {
+            VfsNode::Symlink { ino, target } => {
                 let sz = u64::try_from(target.len()).unwrap_or(0);
-                let mut st = KStat::synthetic(*ino, S_IFLNK | 0o777, sz, 0, *mtime);
-                st.nlink = entry.nlink;
-                Ok(st)
+                let mut s = KStat::synthetic(*ino, S_IFLNK | 0o777, sz, 0, entry.mtime_sec);
+                s.nlink = entry.nlink;
+                s
             }
-            VfsNode::Socket { ino, mode, mtime } => {
-                let mut st = KStat::synthetic(*ino, S_IFSOCK | *mode, 0, 0, *mtime);
-                st.nlink = entry.nlink;
-                Ok(st)
+            VfsNode::Socket { ino, mode } => {
+                let mut s = KStat::synthetic(*ino, S_IFSOCK | *mode, 0, 0, entry.mtime_sec);
+                s.nlink = entry.nlink;
+                s
             }
+        };
+        st.mtime_nsec = entry.mtime_nsec;
+        Ok(st)
+    }
+
+    pub fn set_mtime(&mut self, norm_path: &str, mtime: Option<(i64, i64)>) -> Result<(), Errno> {
+        let entry = self.entry_mut(norm_path).ok_or(Errno::Enoent)?;
+        if let Some((sec, nsec)) = mtime {
+            entry.mtime_sec = sec;
+            entry.mtime_nsec = nsec;
         }
+        Ok(())
     }
 
     pub fn readlink(&self, norm_path: &str) -> Result<String, Errno> {
@@ -233,15 +223,17 @@ impl OverlayTmpFs {
 
     pub fn ensure_file(&mut self, norm_path: &str, mode: u32, truncate: bool, exclusive: bool) -> Result<(), Errno> {
         let budget = Arc::clone(&self.budget);
-        if let Some(existing) = self.node_mut(norm_path) {
+        let now = self.now();
+        if let Some(entry) = self.entry_mut(norm_path) {
             if exclusive {
                 return Err(Errno::Eexist);
             }
-            return match existing {
+            return match &mut entry.node {
                 VfsNode::Dir { .. } => Err(Errno::Eisdir),
                 VfsNode::File { content, .. } => {
                     if truncate {
                         *content = FileContent::Owned(BudgetedVec::new(budget));
+                        (entry.mtime_sec, entry.mtime_nsec) = now;
                     }
                     Ok(())
                 }
@@ -255,7 +247,8 @@ impl OverlayTmpFs {
         self.insert_fresh(
             norm_path.to_string(),
             ino,
-            VfsNode::File { ino, mode: mode & 0o7777, uid: 0, gid: 0, mtime: DEFAULT_MTIME, content },
+            now,
+            VfsNode::File { ino, mode: mode & 0o7777, uid: 0, gid: 0, content },
         );
         Ok(())
     }
@@ -263,8 +256,12 @@ impl OverlayTmpFs {
     pub fn write_at(&mut self, norm_path: &str, offset: u64, data: &[u8], append: bool) -> Result<(usize, u64), Errno> {
         let data_len_u64 = u64::try_from(data.len()).map_err(|_| Errno::Efbig)?;
         let budget = Arc::clone(&self.budget);
+        let now = self.now();
         let exists = self.paths.contains_key(norm_path);
-        let Some(VfsNode::File { content, .. }) = self.node_mut(norm_path) else {
+        let Some(entry) = self.entry_mut(norm_path) else {
+            return Err(Errno::Enoent);
+        };
+        let VfsNode::File { content, .. } = &mut entry.node else {
             return if exists { Err(Errno::Eisdir) } else { Err(Errno::Enoent) };
         };
         let cur_len_u64 = u64::try_from(content.len()).map_err(|_| Errno::Efbig)?;
@@ -277,17 +274,20 @@ impl OverlayTmpFs {
         let end = usize::try_from(end_u64).map_err(|_| Errno::Enospc)?;
 
         let bv = content.make_owned(&budget)?;
-        if pos == bv.len() {
+        let new_end = if pos == bv.len() {
             bv.try_extend_from_slice(data).map_err(|_| Errno::Enospc)?;
-            return Ok((data.len(), u64::try_from(bv.len()).unwrap_or(0)));
-        }
-        if end > bv.len() {
-            bv.try_resize_zeroed(end).map_err(|_| Errno::Enospc)?;
-        }
-        if let Some(dst) = bv.as_mut_slice().get_mut(pos..end) {
-            dst.copy_from_slice(data);
-        }
-        Ok((data.len(), end_u64))
+            u64::try_from(bv.len()).unwrap_or(0)
+        } else {
+            if end > bv.len() {
+                bv.try_resize_zeroed(end).map_err(|_| Errno::Enospc)?;
+            }
+            if let Some(dst) = bv.as_mut_slice().get_mut(pos..end) {
+                dst.copy_from_slice(data);
+            }
+            end_u64
+        };
+        (entry.mtime_sec, entry.mtime_nsec) = now;
+        Ok((data.len(), new_end))
     }
 
     pub fn truncate_file(&mut self, norm_path: &str, length: u64) -> Result<(), Errno> {
@@ -296,9 +296,10 @@ impl OverlayTmpFs {
         }
         let new_len = usize::try_from(length).map_err(|_| Errno::Enospc)?;
         let budget = Arc::clone(&self.budget);
-        let exists = self.paths.contains_key(norm_path);
-        let Some(VfsNode::File { content, .. }) = self.node_mut(norm_path) else {
-            return if exists { Err(Errno::Eisdir) } else { Err(Errno::Enoent) };
+        let now = self.now();
+        let entry = self.entry_mut(norm_path).ok_or(Errno::Enoent)?;
+        let VfsNode::File { content, .. } = &mut entry.node else {
+            return Err(Errno::Eisdir);
         };
         match content {
             FileContent::Owned(bv) => bv.try_resize_zeroed(new_len).map_err(|_| Errno::Enospc)?,
@@ -311,6 +312,7 @@ impl OverlayTmpFs {
                 *content = FileContent::Owned(bv);
             }
         }
+        (entry.mtime_sec, entry.mtime_nsec) = now;
         Ok(())
     }
 
@@ -320,11 +322,8 @@ impl OverlayTmpFs {
         }
         self.require_parent_dir(norm_path, Errno::Eexist, Errno::Enotdir)?;
         let ino = self.alloc_ino();
-        self.insert_fresh(
-            norm_path.to_string(),
-            ino,
-            VfsNode::Dir { ino, mode: mode & 0o7777, uid: 0, gid: 0, mtime: DEFAULT_MTIME },
-        );
+        let now = self.now();
+        self.insert_fresh(norm_path.to_string(), ino, now, VfsNode::Dir { ino, mode: mode & 0o7777, uid: 0, gid: 0 });
         Ok(())
     }
 
@@ -427,16 +426,14 @@ impl OverlayTmpFs {
         }
         self.require_parent_dir(link_norm, Errno::Einval, Errno::Enoent)?;
         let ino = self.alloc_ino();
-        self.insert_fresh(
-            link_norm.to_string(),
-            ino,
-            VfsNode::Symlink { ino, target: target.to_string(), mtime: DEFAULT_MTIME },
-        );
+        let now = self.now();
+        self.insert_fresh(link_norm.to_string(), ino, now, VfsNode::Symlink { ino, target: target.to_string() });
         Ok(())
     }
 
     pub fn chmod(&mut self, norm_path: &str, new_mode: u32) -> Result<(), Errno> {
-        match self.node_mut(norm_path).ok_or(Errno::Enoent)? {
+        let entry = self.entry_mut(norm_path).ok_or(Errno::Enoent)?;
+        match &mut entry.node {
             VfsNode::Dir { mode, .. } | VfsNode::File { mode, .. } | VfsNode::Socket { mode, .. } => {
                 *mode = new_mode & 0o7777;
                 Ok(())
@@ -451,11 +448,8 @@ impl OverlayTmpFs {
         }
         self.require_parent_dir(norm_path, Errno::Einval, Errno::Enoent)?;
         let ino = self.alloc_ino();
-        self.insert_fresh(
-            norm_path.to_string(),
-            ino,
-            VfsNode::Socket { ino, mode: mode & 0o7777, mtime: DEFAULT_MTIME },
-        );
+        let now = self.now();
+        self.insert_fresh(norm_path.to_string(), ino, now, VfsNode::Socket { ino, mode: mode & 0o7777 });
         Ok(())
     }
 
@@ -482,9 +476,7 @@ impl OverlayTmpFs {
             }
             if let Some(rest) = k.strip_prefix(&prefix) {
                 if !rest.is_empty() && !rest.contains('/') && seen.insert(rest.to_string()) {
-                    let Some(entry) = self.inodes.get(ino) else {
-                        continue;
-                    };
+                    let Some(entry) = self.inodes.get(ino) else { continue };
                     let (id, dtype) = match &entry.node {
                         VfsNode::Dir { ino, .. } => (*ino, DT_DIR),
                         VfsNode::File { ino, .. } => (*ino, DT_REG),

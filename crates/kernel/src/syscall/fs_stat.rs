@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
-use wasmos_abi::wire::{KStat, StatFs, encode_dirent64};
+use wasmos_abi::linux::{AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, UTIME_NOW, UTIME_OMIT};
+use wasmos_abi::wire::{KStat, StatFs, Timespec, encode_dirent64};
 
 use super::{lookup_fd_kind, parse_proc_self_fd};
 use crate::fd::{OpenFileKind, fstat_fd};
@@ -117,14 +117,57 @@ pub fn sys_fsync(_ctx: &SyscallCtx<'_>, _fd: i32) -> SyscallOutcome {
     SyscallOutcome::ok(0)
 }
 
+fn validate_utimens_nsec(nsec: i64) -> Result<(), Errno> {
+    if nsec == UTIME_NOW || nsec == UTIME_OMIT || (0..1_000_000_000).contains(&nsec) {
+        Ok(())
+    } else {
+        Err(Errno::Einval)
+    }
+}
+
 pub fn sys_utimensat(
-    _ctx: &SyscallCtx<'_>,
-    _dirfd: i32,
-    _path_ptr: u64,
-    _times_ptr: u64,
-    _flags: i32,
+    ctx: &mut SyscallCtx<'_>,
+    dirfd: i32,
+    path_ptr: u64,
+    times_ptr: u64,
+    flags: i32,
 ) -> SyscallOutcome {
-    SyscallOutcome::ok(0)
+    let res = (|| -> Result<i64, Errno> {
+        if (flags & !AT_SYMLINK_NOFOLLOW) != 0 {
+            return Err(Errno::Einval);
+        }
+        let now_dur = ctx.kernel.clock.realtime();
+        let now = (
+            i64::try_from(now_dur.as_secs()).unwrap_or(i64::MAX),
+            i64::from(now_dur.subsec_nanos()),
+        );
+        let new_mtime = if times_ptr == 0 {
+            Some(now)
+        } else {
+            let atime = ctx.read_struct::<Timespec>(times_ptr)?;
+            let mtime_ptr = times_ptr.checked_add(16).ok_or(Errno::Efault)?;
+            let mtime = ctx.read_struct::<Timespec>(mtime_ptr)?;
+            validate_utimens_nsec(atime.nsecs)?;
+            validate_utimens_nsec(mtime.nsecs)?;
+            match mtime.nsecs {
+                UTIME_OMIT => None,
+                UTIME_NOW => Some(now),
+                _ => Some((mtime.secs, mtime.nsecs)),
+            }
+        };
+        let norm = if path_ptr == 0 {
+            match lookup_fd_kind(ctx.kernel, dirfd)?.1 {
+                OpenFileKind::VfsFile { path, .. } => path.clone(),
+                _ => return Ok(0),
+            }
+        } else {
+            let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+            resolve_at(ctx, dirfd, path_ptr, follow)?.0
+        };
+        ctx.kernel.vfs.set_mtime(&norm, new_mtime)?;
+        Ok(0)
+    })();
+    res.into()
 }
 
 #[cfg(test)]
@@ -253,7 +296,48 @@ mod tests {
             (h.call(|c| sys_fchown(c, 1, 0, 0)), h.call(|c| sys_fchownat(c, AT_FDCWD, 0, 0, 0, 0))),
             (SyscallOutcome::ok(0), SyscallOutcome::ok(0))
         );
-        assert_eq!(h.call(|c| sys_utimensat(c, AT_FDCWD, 0, 0, 0)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_utimensat(c, AT_FDCWD, link_p, 0, AT_SYMLINK_NOFOLLOW)), SyscallOutcome::ok(0));
+    }
+
+    #[test]
+    fn real_mtime_and_utimensat_update_nanosecond_timestamps() {
+        let mut h = SyscallHarness::new();
+        let file_p = h.alloc_cstr("/stamp.txt");
+        let stat_buf = h.alloc(128);
+        let times_buf = h.alloc(32);
+        let mtime_slot = times_buf.saturating_add(16);
+
+        h.fake_clock.advance(std::time::Duration::new(10, 250_000_000));
+        assert_eq!(h.call(|c| sys_openat(c, AT_FDCWD, file_p, O_CREAT | O_RDWR, 0o644)), SyscallOutcome::ok(3));
+        assert_eq!(h.call(|c| sys_fstat(c, 3, stat_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<KStat>(stat_buf).map(|s| (s.mtime_sec, s.mtime_nsec)), Ok((1_700_000_010, 250_000_000)));
+
+        // Truncating advances mtime to the current clock.
+        h.fake_clock.advance(std::time::Duration::new(5, 500_000_000));
+        assert_eq!(h.call(|c| sys_ftruncate(c, 3, 4)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_fstat(c, 3, stat_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<KStat>(stat_buf).map(|s| (s.mtime_sec, s.mtime_nsec)), Ok((1_700_000_015, 750_000_000)));
+
+        // Explicit utimensat sets exact (sec, nsec); UTIME_OMIT preserves it; NULL sets to now.
+        assert_eq!(h.mem.write_struct(times_buf, &Timespec { secs: 1_750_000_000, nsecs: 0 }), Ok(()));
+        assert_eq!(h.mem.write_struct(mtime_slot, &Timespec { secs: 1_760_000_123, nsecs: 456_789_000 }), Ok(()));
+        assert_eq!(h.call(|c| sys_utimensat(c, AT_FDCWD, file_p, times_buf, 0)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_fstat(c, 3, stat_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<KStat>(stat_buf).map(|s| (s.mtime_sec, s.mtime_nsec)), Ok((1_760_000_123, 456_789_000)));
+
+        assert_eq!(h.mem.write_struct(mtime_slot, &Timespec { secs: 0, nsecs: UTIME_OMIT }), Ok(()));
+        assert_eq!(h.call(|c| sys_utimensat(c, 3, 0, times_buf, 0)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_fstat(c, 3, stat_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<KStat>(stat_buf).map(|s| (s.mtime_sec, s.mtime_nsec)), Ok((1_760_000_123, 456_789_000)));
+
+        h.fake_clock.advance(std::time::Duration::new(2, 0));
+        assert_eq!(h.call(|c| sys_utimensat(c, AT_FDCWD, file_p, 0, 0)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_fstat(c, 3, stat_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<KStat>(stat_buf).map(|s| (s.mtime_sec, s.mtime_nsec)), Ok((1_700_000_017, 750_000_000)));
+
+        // Invalid nsec returns EINVAL.
+        assert_eq!(h.mem.write_struct(mtime_slot, &Timespec { secs: 0, nsecs: 1_000_000_000 }), Ok(()));
+        assert_eq!(h.call(|c| sys_utimensat(c, AT_FDCWD, file_p, times_buf, 0)), SyscallOutcome::err(Errno::Einval));
     }
 
     #[test]

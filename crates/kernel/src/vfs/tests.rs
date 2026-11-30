@@ -413,8 +413,8 @@ fn with_host_fs_supports_custom_host_backend() {
         }
         fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
             match path.to_str() {
-                Some("/mock") => Ok(HostMetadata { kind: HostEntryKind::Dir, len: 0 }),
-                Some("/mock/hello.txt") => Ok(HostMetadata { kind: HostEntryKind::File, len: 5 }),
+                Some("/mock") => Ok(HostMetadata { kind: HostEntryKind::Dir, len: 0, mtime_sec: 1_700_000_000, mtime_nsec: 0 }),
+                Some("/mock/hello.txt") => Ok(HostMetadata { kind: HostEntryKind::File, len: 5, mtime_sec: 1_700_000_000, mtime_nsec: 0 }),
                 _ => Err(Errno::Enoent),
             }
         }

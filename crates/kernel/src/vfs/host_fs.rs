@@ -24,6 +24,8 @@ pub enum HostEntryKind {
 pub struct HostMetadata {
     pub kind: HostEntryKind,
     pub len: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
 }
 
 impl HostMetadata {
@@ -125,7 +127,14 @@ impl HostFs for StdHostFs {
 
     fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
         let meta = fs::symlink_metadata(path).map_err(io_to_errno)?;
-        Ok(HostMetadata { kind: classify_file_type(meta.file_type()), len: meta.len() })
+        let (mtime_sec, mtime_nsec) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((1_700_000_000, 0), |d| {
+                (i64::try_from(d.as_secs()).unwrap_or(i64::MAX), i64::from(d.subsec_nanos()))
+            });
+        Ok(HostMetadata { kind: classify_file_type(meta.file_type()), len: meta.len(), mtime_sec, mtime_nsec })
     }
 
     fn read_all(&self, path: &Path, max_bytes: u64) -> Result<Vec<u8>, Errno> {

@@ -34,6 +34,7 @@ use self::bind::BindTable;
 pub use self::overlay::OverlayTmpFs;
 pub use self::path::{MAX_SYMLINKS, join_clean, normalize_lexical, split_parent};
 use crate::budget::MemoryBudget;
+use crate::clock::Clock;
 
 /// Resolved target of a VFS lookup.
 #[derive(Clone, Debug)]
@@ -72,6 +73,10 @@ impl Vfs {
             overlay: OverlayTmpFs::from_base_image(base, Arc::clone(&budget)),
             binds: BindTable::new(host_fs, budget),
         }
+    }
+
+    pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
+        self.overlay.set_clock(clock);
     }
 
     pub fn add_bind_mount(&mut self, guest_path: &str, host_root: PathBuf, read_only: bool) {
@@ -426,6 +431,19 @@ impl Vfs {
             return Ok(());
         }
         self.overlay.chmod(norm_path, new_mode)
+    }
+
+    pub fn set_mtime(&mut self, norm_path: &str, mtime: Option<(i64, i64)>) -> Result<(), Errno> {
+        if norm_path.starts_with("/proc") {
+            return Err(Errno::Eacces);
+        }
+        if let Some(b) = self.binds.resolve_nofollow(norm_path)? {
+            return self.binds.chmod(&b);
+        }
+        if DevFs::is_builtin(norm_path) {
+            return Ok(());
+        }
+        self.overlay.set_mtime(norm_path, mtime)
     }
 
     pub fn create_unix_socket(&mut self, norm_path: &str, mode: u32) -> Result<(), Errno> {

@@ -17,8 +17,6 @@ use super::host_fs::{HostEntryKind, HostFs};
 use super::path::{MAX_SYMLINKS, hash_ino, join_clean};
 use crate::budget::MemoryBudget;
 
-const DEFAULT_MTIME: i64 = 1_700_000_000;
-
 /// Host bind mount (`-v /host:/guest[:ro]`).
 #[derive(Clone, Debug)]
 pub struct BindMount {
@@ -230,7 +228,9 @@ impl BindTable {
             HostEntryKind::Symlink => S_IFLNK | 0o777,
             HostEntryKind::File | HostEntryKind::Other => S_IFREG | 0o755,
         };
-        Ok(KStat::synthetic(hash_ino(norm_path), mode, meta.len, 0, DEFAULT_MTIME))
+        let mut st = KStat::synthetic(hash_ino(norm_path), mode, meta.len, 0, meta.mtime_sec);
+        st.mtime_nsec = meta.mtime_nsec;
+        Ok(st)
     }
 
     pub(crate) fn readlink(&self, b: &ResolvedBind) -> Result<String, Errno> {
