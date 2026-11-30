@@ -1304,7 +1304,7 @@ version = "2.0.0"
 
 [[package]]
 name = "wasmos-cli"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "clap",
  "rustix",
@@ -1317,14 +1317,14 @@ dependencies = [
 
 [[package]]
 name = "wasmos-cwasm"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "wasmtime",
 ]
 
 [[package]]
 name = "wasmos-kernel"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "getrandom 0.4.3",
  "tokio",
@@ -1333,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "wasmos-oci"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1348,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "wasmos-vm"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "futures",
  "serde_json",
