@@ -67,7 +67,24 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
             ctx.kernel.tty.try_read(max_len)
         }
         OpenFileKind::CharDev(CharDevice::Null) => Some(Vec::new()),
-        OpenFileKind::CharDev(CharDevice::Zero) => Some(vec![0_u8; max_len.min(65_536)]),
+        OpenFileKind::CharDev(CharDevice::Zero | CharDevice::Full) => {
+            if let Err(e) = ctx.mem.validate_range(buf, u64::try_from(max_len).unwrap_or(0)) {
+                return SyscallOutcome::err(e);
+            }
+            static ZERO_CHUNK: [u8; 65_536] = [0_u8; 65_536];
+            let mut off = 0_usize;
+            while off < max_len {
+                let step = max_len.saturating_sub(off).min(ZERO_CHUNK.len());
+                let Some(dst) = buf.checked_add(u64::try_from(off).unwrap_or(0)) else {
+                    return SyscallOutcome::err(Errno::Efault);
+                };
+                if let Err(e) = ctx.mem.copy_out(dst, ZERO_CHUNK.get(..step).unwrap_or(&[])) {
+                    return SyscallOutcome::err(e);
+                }
+                off = off.saturating_add(step);
+            }
+            return SyscallOutcome::ok(i64::try_from(max_len).unwrap_or(0));
+        }
         OpenFileKind::CharDev(CharDevice::Urandom) => {
             match ctx.kernel.generate_random_bytes(max_len.min(65_536)) {
                 Ok(b) => Some(b),
@@ -329,6 +346,7 @@ pub(super) fn write_single_step(
         OpenFileKind::CharDev(CharDevice::Null | CharDevice::Zero | CharDevice::Urandom) => {
             Ok(i64::try_from(bytes.len()).unwrap_or(0))
         }
+        OpenFileKind::CharDev(CharDevice::Full) => Err(Errno::Enospc),
         OpenFileKind::EventFd(efd_id) => (|| -> Result<i64, Errno> {
             let add_val = bytes
                 .get(..8)

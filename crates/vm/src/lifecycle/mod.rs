@@ -16,12 +16,83 @@ use wasmos_kernel::state::{ThreadEntry, ZombieChild};
 use wasmos_kernel::sync::walk_robust_list;
 use wasmos_kernel::syscall::mm::flush_shared_mmaps_range_mem;
 use wasmos_kernel::syscall::seam::SyscallBlockState;
+use wasmtime::{ExternType, Instance, Module, Mutability, Store, Val};
 
 pub(crate) use self::exec_spawn::{exec_replace_process, spawn_new_process};
 use crate::error::KernelBug;
 use crate::memory::{FORK_FRAME_BUF_BYTES, with_os_kernel_and_mem};
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm};
+use crate::state::StoreData;
+
+/// Store-independent scalar snapshot of a mutable exported Wasm global across `fork()`.
+#[derive(Clone, Copy)]
+pub(super) enum SavedGlobalVal {
+    I32(i32),
+    I64(i64),
+    F32(u32),
+    F64(u64),
+    V128(u128),
+}
+
+impl SavedGlobalVal {
+    fn from_val(val: Val) -> Option<Self> {
+        match val {
+            Val::I32(v) => Some(Self::I32(v)),
+            Val::I64(v) => Some(Self::I64(v)),
+            Val::F32(v) => Some(Self::F32(v)),
+            Val::F64(v) => Some(Self::F64(v)),
+            Val::V128(v) => Some(Self::V128(v.as_u128())),
+            _ => None,
+        }
+    }
+
+    fn to_val(self) -> Val {
+        match self {
+            Self::I32(v) => Val::I32(v),
+            Self::I64(v) => Val::I64(v),
+            Self::F32(v) => Val::F32(v),
+            Self::F64(v) => Val::F64(v),
+            Self::V128(v) => Val::V128(v.into()),
+        }
+    }
+}
+
+pub(super) fn snapshot_mutable_globals(
+    store: &mut Store<StoreData>,
+    module: &Module,
+    instance: &Instance,
+) -> Vec<(String, SavedGlobalVal)> {
+    let mut out = Vec::new();
+    for exp in module.exports() {
+        let name = exp.name();
+        if matches!(name, "__stack_pointer" | "__tls_base" | "__kernel_block") {
+            continue;
+        }
+        if matches!(exp.ty(), ExternType::Global(gt) if gt.mutability() == Mutability::Var) {
+            if let Some(g) = instance.get_global(&mut *store, name) {
+                if let Some(saved) = SavedGlobalVal::from_val(g.get(&mut *store)) {
+                    out.push((name.to_string(), saved));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn restore_mutable_globals(
+    store: &mut Store<StoreData>,
+    instance: &Instance,
+    globals: &[(String, SavedGlobalVal)],
+) -> Result<(), KernelBug> {
+    for (name, val) in globals {
+        if let Some(g) = instance.get_global(&mut *store, name) {
+            g.set(&mut *store, val.to_val())
+                .map_err(KernelBug::Engine)?;
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn build_thread_entry(
     tid: i32,
@@ -86,6 +157,7 @@ pub(super) fn finish_kernel_process(
     remove_kernel_threads(os, pid, &proc_entry.threads)?;
 
     let mut k = os.lock_kernel()?;
+    k.release_all_locks_for_pid(pid);
     k.release_fd_table(proc_entry.fds);
     for child in k.processes.values_mut() {
         if child.ppid == pid {

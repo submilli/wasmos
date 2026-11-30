@@ -337,6 +337,8 @@ fn kstat_encode_statx_and_dirent64_binary_layouts() {
         size: 8192,
         blksize: 4096,
         blocks: 16,
+        atime_sec: 1_700_000_123,
+        atime_nsec: 456_789,
         mtime_sec: 1_700_000_123,
         mtime_nsec: 456_789,
     };

@@ -764,8 +764,8 @@ Repo: K · Depends: M3-04 · Model: Opus 5.5
 
 ### M3-06 · Fork by VMA `M`
 Repo: K · Depends: M3-01, M1-09 · Model: Opus 5.5
-- **Do:** Copy private mappings only, after charging the budget. On failure, rewind the parent with the errno. Also copy module-defined mutable Wasm globals into the child `Store` (not only `__stack_pointer` and `__tls_base`) so `protocol/shifted_globals` passes and leaves `tests/conformance/known-failures.json`.
-- **Done when:** a fork that cannot fit returns `ENOMEM` to the caller and the OS continues; `protocol/shifted_globals` passes.
+- **Do:** Copy private mappings only, after charging the budget. On failure, rewind the parent with the errno. (Mutable exported Wasm globals on static `fork` were fixed early; `protocol/shifted_globals` already passes.)
+- **Done when:** a fork that cannot fit returns `ENOMEM` to the caller and the OS continues.
 
 ### M3-07 · Lazy fork frame buffer `S`
 Repo: K · Depends: M3-01 · Model: Opus 5.5
@@ -947,8 +947,8 @@ Repo: K · Depends: M6-01, M3-06 · Model: Opus 5.5
 
 ### M6-04 · Inodes in the VFS `XL`
 Repo: K · Depends: M1-03 · Model: Fable 5.2
-- **Do:** In parts: an inode table and directory entries; open files hold inodes; unlink and rename on inodes (rejecting moving a directory into its own subdirectory with `EINVAL`), removing the hidden unlinked directory; name-based directory cursors; hard links; modification/access times from the clock (including `utimensat` `ENOTDIR` and `UTIME_NOW`/`UTIME_OMIT` semantics); per-inode POSIX advisory record locks (`fcntl` `F_SETLK`/`F_GETLK`/`F_SETLKW` enforced across processes and `fork`); accurate `st_blocks` reporting; and `/dev/full` returning `ENOSPC` on write.
-- **Done when:** a descriptor survives rename; `rm -r` of a large directory succeeds; `libc-test/functional/fcntl`, `libc-test/functional/utime`, `busybox-suite/dd`, `busybox-suite/du`, and `busybox-suite/mv` pass and leave `tests/conformance/known-failures.json`.
+- **Do:** In parts: an inode table and directory entries; open files hold inodes; unlink and rename on inodes, removing the hidden unlinked directory; name-based directory cursors; hard links; modification/access times from the clock; and move advisory record locks onto VFS inodes. (Directory-into-subdir `rename`, `/dev/full`, `/dev/zero` 1 MiB reads, `utimensat` `atime`/`ENOTDIR`, and POSIX `fcntl` record locks were fixed early; `busybox-suite/{dd,du,mv}`, `libc-test/functional/utime`, and `libc-test/functional/fcntl` already pass.)
+- **Done when:** a descriptor survives rename; `rm -r` of a large directory succeeds.
 
 ### M6-05 · Mappable file content `M`
 Repo: K · Depends: M6-04, M6-01 · Model: Opus 5.5
@@ -1018,8 +1018,8 @@ Repo: K · Depends: M7-01 · Model: Opus 5.5
 
 ### M7-07 · Limits and budget audit `L`
 Repo: K · Depends: M3-05 · Model: Fable 5.2
-- **Do:** Enforce pids, descriptors (`setrlimit`/`getrlimit` `RLIMIT_NOFILE`) and rlimits. Charge kernel objects. Replace the per-append budget guard with a resizable reservation. Bound every queue a guest or peer can grow. Clear `libc-test/regression/rlimit-open-files` from `tests/conformance/known-failures.json`.
-- **Done when:** a test per object type shows the charge and its release; `libc-test/regression/rlimit-open-files` passes.
+- **Do:** Enforce pids, descriptors, and remaining rlimits. Charge kernel objects. Replace the per-append budget guard with a resizable reservation. Bound every queue a guest or peer can grow. (`RLIMIT_NOFILE` persistence and fd-allocation enforcement were fixed early; `libc-test/regression/rlimit-open-files` already passes.)
+- **Done when:** a test per object type shows the charge and its release.
 
 ### M7-08 · Init and shutdown `S`
 Repo: K · Depends: M7-01 · Model: Opus 5.5

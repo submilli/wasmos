@@ -141,19 +141,21 @@ pub fn sys_utimensat(
             i64::try_from(now_dur.as_secs()).unwrap_or(i64::MAX),
             i64::from(now_dur.subsec_nanos()),
         );
-        let new_mtime = if times_ptr == 0 {
-            Some(now)
+        let resolve_ts = |ts: Timespec| -> Result<Option<(i64, i64)>, Errno> {
+            validate_utimens_nsec(ts.nsecs)?;
+            Ok(match ts.nsecs {
+                UTIME_OMIT => None,
+                UTIME_NOW => Some(now),
+                _ => Some((ts.secs, ts.nsecs)),
+            })
+        };
+        let (new_atime, new_mtime) = if times_ptr == 0 {
+            (Some(now), Some(now))
         } else {
             let atime = ctx.read_struct::<Timespec>(times_ptr)?;
             let mtime_ptr = times_ptr.checked_add(16).ok_or(Errno::Efault)?;
             let mtime = ctx.read_struct::<Timespec>(mtime_ptr)?;
-            validate_utimens_nsec(atime.nsecs)?;
-            validate_utimens_nsec(mtime.nsecs)?;
-            match mtime.nsecs {
-                UTIME_OMIT => None,
-                UTIME_NOW => Some(now),
-                _ => Some((mtime.secs, mtime.nsecs)),
-            }
+            (resolve_ts(atime)?, resolve_ts(mtime)?)
         };
         let norm = if path_ptr == 0 {
             match lookup_fd_kind(ctx.kernel, dirfd)?.1 {
@@ -164,7 +166,7 @@ pub fn sys_utimensat(
             let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
             resolve_at(ctx, dirfd, path_ptr, follow)?.0
         };
-        ctx.kernel.vfs.set_mtime(&norm, new_mtime)?;
+        ctx.kernel.vfs.set_times(&norm, new_atime, new_mtime)?;
         Ok(0)
     })();
     res.into()
@@ -378,5 +380,45 @@ mod tests {
         assert_eq!(h.call(|c| sys_linkat(c, 3, empty, AT_FDCWD, link_fd, AT_EMPTY_PATH)), SyscallOutcome::ok(0));
         assert_eq!(h.call(|c| sys_newfstatat(c, AT_FDCWD, src, stat_buf, 0)), SyscallOutcome::ok(0));
         assert_eq!(h.mem.read_struct::<KStat>(stat_buf).map(|s| s.nlink), Ok(4));
+    }
+
+    #[test]
+    fn utimensat_tracks_independent_atime_and_rejects_non_dir_traversal() {
+        let mut h = SyscallHarness::new();
+        let file_p = h.alloc_cstr("/utime_test.txt");
+        let file_child_p = h.alloc_cstr("/utime_test.txt/child");
+        let dev_null_child_p = h.alloc_cstr("/dev/null/invalid");
+        let stat_buf = h.alloc(128);
+        let times_buf = h.alloc(32);
+        let mtime_slot = times_buf.saturating_add(16);
+
+        assert_eq!(h.call(|c| sys_openat(c, AT_FDCWD, file_p, O_CREAT | O_RDWR, 0o644)), SyscallOutcome::ok(3));
+
+        // Traversing through a non-directory (/dev/null or regular file) must fail with ENOTDIR.
+        assert_eq!(h.mem.write_struct(times_buf, &Timespec { secs: 0, nsecs: UTIME_OMIT }), Ok(()));
+        assert_eq!(h.mem.write_struct(mtime_slot, &Timespec { secs: 0, nsecs: UTIME_OMIT }), Ok(()));
+        assert_eq!(h.call(|c| sys_utimensat(c, AT_FDCWD, dev_null_child_p, times_buf, 0)), SyscallOutcome::err(Errno::Enotdir));
+        assert_eq!(h.call(|c| sys_utimensat(c, AT_FDCWD, file_child_p, times_buf, 0)), SyscallOutcome::err(Errno::Enotdir));
+
+        // Set atime = UTIME_NOW, mtime = 0: st_atim must reflect now while st_mtim == 0.
+        h.fake_clock.advance(std::time::Duration::new(42, 123_000));
+        assert_eq!(h.mem.write_struct(times_buf, &Timespec { secs: 0, nsecs: UTIME_NOW }), Ok(()));
+        assert_eq!(h.mem.write_struct(mtime_slot, &Timespec { secs: 0, nsecs: 0 }), Ok(()));
+        assert_eq!(h.call(|c| sys_utimensat(c, AT_FDCWD, file_p, times_buf, 0)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_fstat(c, 3, stat_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_i64(stat_buf.saturating_add(72)), Ok(1_700_000_042));
+        assert_eq!(h.mem.read_i64(stat_buf.saturating_add(80)), Ok(123_000));
+        assert_eq!(h.mem.read_i64(stat_buf.saturating_add(88)), Ok(0));
+        assert_eq!(h.mem.read_i64(stat_buf.saturating_add(96)), Ok(0));
+
+        // Set atime = 0, mtime = UTIME_NOW: st_atim == 0 while st_mtim reflects now.
+        h.fake_clock.advance(std::time::Duration::new(8, 456_000));
+        assert_eq!(h.mem.write_struct(times_buf, &Timespec { secs: 0, nsecs: 0 }), Ok(()));
+        assert_eq!(h.mem.write_struct(mtime_slot, &Timespec { secs: 0, nsecs: UTIME_NOW }), Ok(()));
+        assert_eq!(h.call(|c| sys_utimensat(c, AT_FDCWD, file_p, times_buf, 0)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_fstat(c, 3, stat_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_i64(stat_buf.saturating_add(72)), Ok(0));
+        assert_eq!(h.mem.read_i64(stat_buf.saturating_add(88)), Ok(1_700_000_050));
+        assert_eq!(h.mem.read_i64(stat_buf.saturating_add(96)), Ok(579_000));
     }
 }

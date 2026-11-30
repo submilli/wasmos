@@ -55,16 +55,26 @@ pub struct FdEntry {
     pub cloexec: bool,
 }
 
-/// Allocates the lowest unused descriptor number `>= min_fd.max(0)` below [`MAX_FD_TABLE_SIZE`].
-pub fn alloc_lowest_fd(fds: &BTreeMap<i32, FdEntry>, min_fd: i32) -> Result<i32, Errno> {
+/// Allocates the lowest unused descriptor number `>= min_fd.max(0)` below `limit.clamp(0, MAX_FD_TABLE_SIZE)`.
+pub fn alloc_lowest_fd_below(
+    fds: &BTreeMap<i32, FdEntry>,
+    min_fd: i32,
+    limit: i32,
+) -> Result<i32, Errno> {
+    let cap = limit.clamp(0, MAX_FD_TABLE_SIZE);
     let mut cand = min_fd.max(0);
-    while cand < MAX_FD_TABLE_SIZE {
+    while cand < cap {
         if !fds.contains_key(&cand) {
             return Ok(cand);
         }
         cand = cand.saturating_add(1);
     }
     Err(Errno::Emfile)
+}
+
+/// Allocates the lowest unused descriptor number `>= min_fd.max(0)` below [`MAX_FD_TABLE_SIZE`].
+pub fn alloc_lowest_fd(fds: &BTreeMap<i32, FdEntry>, min_fd: i32) -> Result<i32, Errno> {
+    alloc_lowest_fd_below(fds, min_fd, MAX_FD_TABLE_SIZE)
 }
 
 /// Open/Closed capability dispatch over [`OpenFileKind`] for readiness polling and `fstat`.

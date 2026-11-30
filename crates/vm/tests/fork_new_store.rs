@@ -384,3 +384,33 @@ fn static_parent_survives_10050_sequential_forks_without_creating_parent_instanc
     assert_eq!(decode_i64s(tail), vec![TOTAL_FORKS]);
     assert_eq!(wasm_os.budget().used(), 0);
 }
+
+#[test]
+fn static_fork_preserves_exported_mutable_globals() {
+    let wasm = include_bytes!("../../kernel/tests/fixtures/protocol/shifted_globals.wasm");
+    let mut base = BaseImage::new();
+    base.insert_file("/bin/shifted_globals", 0o755, wasm.as_slice());
+    let wasm_os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+    let cfg = VmRunConfig {
+        base_image: base,
+        binds: Vec::new(),
+        argv: vec!["/bin/shifted_globals".to_string()],
+        env: Vec::new(),
+        workdir: "/".to_string(),
+        interactive_tty: false,
+        raw_host_tty: false,
+        initial_winsize: WinSize::default(),
+        initial_stdin: Vec::new(),
+        network: NetworkConfig::default(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("rt: {e}"));
+    let out = rt
+        .block_on(wasm_os.run_vm(cfg, None, None))
+        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+    assert_eq!(out.exit_code, 0);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout, "log= slots=103,106\nlog= slots=4345,106\n");
+}

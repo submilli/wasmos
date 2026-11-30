@@ -23,7 +23,10 @@ use wasmos_kernel::signal::{SIGSEGV, SignalActions};
 use wasmos_kernel::state::{ForkRequest, ProcessEntry};
 use wasmtime::{Global, Instance, Memory, Module, Store, Val};
 
-use super::{build_thread_entry, finish_process};
+use super::{
+    SavedGlobalVal, build_thread_entry, finish_process, restore_mutable_globals,
+    snapshot_mutable_globals,
+};
 use crate::dylink::fork::{
     ParentDynSnapshot, finalize_dynamic_child_tls, instantiate_dynamic_child_for_fork,
     snapshot_parent_dyn_state,
@@ -49,6 +52,7 @@ struct ParentForkSnapshot {
     module: Module,
     sp_i64: i64,
     tls_i64: Option<i64>,
+    extra_globals: Vec<(String, SavedGlobalVal)>,
     kb_addr: u64,
     dso_tls_bases: Vec<i64>,
     extra_tls_vma: Option<(u64, u64)>,
@@ -59,6 +63,7 @@ struct ParentForkSnapshot {
     mmap_tails: BTreeMap<u64, (u64, u64)>,
     shared_mmaps: BTreeMap<u64, SharedMmap>,
     fds: BTreeMap<i32, FdEntry>,
+    rlim_nofile: (u64, u64),
     pgid: i32,
     sid: i32,
     cwd: String,
@@ -80,11 +85,12 @@ fn snapshot_parent_for_fork(
 ) -> Result<ParentForkSnapshot, KernelBug> {
     let parent_pid = parent_vm.pid;
     let is_dynamic = parent_vm.dyn_state.is_some();
-    let (sp_global, saved_sp, tls_opt, dso_tls_bases, entry_boot_ptr) = {
+    let (entry_instance, sp_global, saved_sp, tls_opt, dso_tls_bases, entry_boot_ptr) = {
         let tv = parent_vm
             .get_thread(calling_tid)
             .ok_or(KernelBug::Invariant("missing calling thread VM on fork"))?;
         (
+            tv.entry_instance,
             tv.stack_pointer,
             tv.saved_sp,
             tv.tls_base,
@@ -98,6 +104,11 @@ fn snapshot_parent_for_fork(
         sp_global.get(&mut parent_vm.store).i64().unwrap_or(0)
     };
     let tls_i64 = tls_opt.map(|g| g.get(&mut parent_vm.store).i64().unwrap_or(0));
+    let extra_globals = if is_dynamic {
+        Vec::new()
+    } else {
+        snapshot_mutable_globals(&mut parent_vm.store, &parent_vm.module, &entry_instance)
+    };
     let dyn_snap = if is_dynamic {
         Some(snapshot_parent_dyn_state(parent_vm)?)
     } else {
@@ -134,6 +145,7 @@ fn snapshot_parent_for_fork(
         module: parent_vm.module.clone(),
         sp_i64,
         tls_i64,
+        extra_globals,
         kb_addr: t.kb_addr,
         dso_tls_bases,
         extra_tls_vma: t.extra_tls_vma,
@@ -144,6 +156,7 @@ fn snapshot_parent_for_fork(
         mmap_tails: p.mmap_tails.clone(),
         shared_mmaps: p.shared_mmaps.clone(),
         fds: p.fds.clone(),
+        rlim_nofile: p.rlim_nofile,
         pgid: p.pgid,
         sid: p.sid,
         cwd: p.cwd.clone(),
@@ -308,6 +321,7 @@ async fn build_fork_child(
         child_tls
             .set(&mut child_store, Val::I64(tls_i64))
             .map_err(KernelBug::Engine)?;
+        restore_mutable_globals(&mut child_store, &child_instance, &snap.extra_globals)?;
         let child_fiber = spawn_entry_fiber(&mut child_store, &child_instance, snap.entry_boot_ptr)?;
         Ok(ChildForkHandles {
             store_id,
@@ -416,6 +430,7 @@ pub(crate) async fn clone_forked_process(
                 mmap_tails: snap.mmap_tails,
                 shared_mmaps: snap.shared_mmaps,
                 fds: snap.fds,
+                rlim_nofile: snap.rlim_nofile,
                 cwd: snap.cwd,
                 umask: snap.umask,
                 sig_actions: snap.sig_actions,

@@ -132,10 +132,12 @@ wire_structs! {
     pub struct KStat(128) {
         0 => pub dev: u64, 8 => pub ino: u64, 16 => pub mode: u32, 20 => pub nlink: u32,
         24 => pub uid: u32, 28 => pub gid: u32, 32 => pub rdev: u64, 48 => pub size: i64,
-        56 => pub blksize: i32, 64 => pub blocks: i64, 88 => pub mtime_sec: i64, 96 => pub mtime_nsec: i64,
+        56 => pub blksize: i32, 64 => pub blocks: i64,
+        72 => pub atime_sec: i64, 80 => pub atime_nsec: i64,
+        88 => pub mtime_sec: i64, 96 => pub mtime_nsec: i64,
     }
     [encode_hook(s, out) {
-        for (so, no) in [(72, 80), (104, 112)] { s.mtime_sec.put(out, so); s.mtime_nsec.put(out, no); }
+        s.mtime_sec.put(out, 104); s.mtime_nsec.put(out, 112);
     }]
     #[derive(Default)]
     pub struct StatFs(120) {
@@ -160,6 +162,7 @@ wire_structs! {
     #[derive(Default)] pub struct IoVec(16) { 0 => pub iov_base: u64, 8 => pub iov_len: u64 }
     #[derive(Default)] pub struct PollFd(8) { 0 => pub fd: i32, 4 => pub events: i16, 6 => pub revents: i16 }
     #[derive(Default)] pub struct EpollEvent(16) { 0 => pub events: u32, 8 => pub data: u64 }
+    #[derive(Default)] pub struct Flock(32) { 0 => pub l_type: i16, 2 => pub l_whence: i16, 8 => pub l_start: i64, 16 => pub l_len: i64, 24 => pub l_pid: i32 }
     #[derive(Default)] pub struct DlInfo(32) { 0 => pub dli_fname: u64, 8 => pub dli_fbase: u64, 16 => pub dli_sname: u64, 24 => pub dli_saddr: u64 }
     #[derive(Default)] pub struct KSigAction(32) { 0 => pub handler: u64, 8 => pub flags: u64, 16 => pub restorer: u64, 24 => pub mask: u64 }
     [decode_hook(v) { v.mask &= !UNBLOCKABLE_SIG_MASK; }]
@@ -197,6 +200,7 @@ impl KStat {
             size: i64::try_from(size).unwrap_or(i64::MAX),
             blksize: 4096,
             blocks: i64::try_from(size.saturating_add(511) >> 9).unwrap_or(0),
+            atime_sec: mtime_sec,
             mtime_sec,
             ..Self::default()
         }
@@ -228,8 +232,12 @@ impl KStat {
         u64::try_from(self.blocks.max(0))
             .unwrap_or(0)
             .put(&mut b, 48);
-        for off in [64, 80, 96, 112] {
+        self.atime_sec.put(&mut b, 64);
+        u32::try_from(self.atime_nsec.max(0)).unwrap_or(0).put(&mut b, 72);
+        let m_nsec = u32::try_from(self.mtime_nsec.max(0)).unwrap_or(0);
+        for off in [80, 96, 112] {
             self.mtime_sec.put(&mut b, off);
+            m_nsec.put(&mut b, off.saturating_add(8));
         }
         b
     }

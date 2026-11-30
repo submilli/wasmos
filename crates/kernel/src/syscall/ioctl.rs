@@ -6,17 +6,17 @@ use std::sync::Arc;
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    CLOSE_RANGE_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC,
-    FIONBIO, FIONREAD, O_ACCMODE, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_WRONLY, SIOCGIFADDR,
-    SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFINDEX, SIOCGIFNETMASK, SIOCGIFTXQLEN, TCGETS, TCSETS,
-    TCSETSF, TCSETSW, TIOCGPGRP, TIOCGSID, TIOCGWINSZ, TIOCOUTQ, TIOCSCTTY, TIOCSPGRP, TIOCSWINSZ,
+    CLOSE_RANGE_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_SETFD, F_SETFL,
+    F_SETLK, F_SETLKW, FD_CLOEXEC, FIONBIO, FIONREAD, O_ACCMODE, O_APPEND, O_CLOEXEC, O_NONBLOCK,
+    O_WRONLY, SIOCGIFADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFINDEX, SIOCGIFNETMASK, SIOCGIFTXQLEN,
+    TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCGPGRP, TIOCGSID, TIOCGWINSZ, TIOCOUTQ, TIOCSCTTY,
+    TIOCSPGRP, TIOCSWINSZ,
 };
 use wasmos_abi::wire::{IfConf, IfReq, Termios, WinSize};
 
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
 use crate::fd::{
     FdEntry, FdOps, MAX_FD_TABLE_SIZE, OpenFileKind, PIPE_CAPACITY_BYTES, PipeChannel,
-    alloc_lowest_fd,
 };
 use crate::vfs::CharDevice;
 
@@ -28,7 +28,7 @@ pub fn sys_dup(ctx: &mut SyscallCtx<'_>, oldfd: i32, min_fd: i32, cloexec: bool)
         let (ofd_id, newfd) = {
             let p = ctx.kernel.active_proc()?;
             let ofd_id = p.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
-            (ofd_id, alloc_lowest_fd(&p.fds, min_fd)?)
+            (ofd_id, p.alloc_fd(min_fd)?)
         };
         ctx.kernel.retain_ofd(ofd_id);
         ctx.kernel.active_proc_mut()?.fds.insert(newfd, FdEntry { ofd_id, cloexec });
@@ -39,7 +39,8 @@ pub fn sys_dup(ctx: &mut SyscallCtx<'_>, oldfd: i32, min_fd: i32, cloexec: bool)
 
 pub fn sys_dup3(ctx: &mut SyscallCtx<'_>, oldfd: i32, newfd: i32, flags: i32) -> SyscallOutcome {
     let res = (|| -> Result<i64, Errno> {
-        if !(0..MAX_FD_TABLE_SIZE).contains(&newfd) {
+        let fd_limit = ctx.kernel.active_proc()?.fd_limit();
+        if !(0..fd_limit).contains(&newfd) {
             return Err(Errno::Ebadf);
         }
         if oldfd == newfd || (flags & !O_CLOEXEC) != 0 {
@@ -47,7 +48,9 @@ pub fn sys_dup3(ctx: &mut SyscallCtx<'_>, oldfd: i32, newfd: i32, flags: i32) ->
         }
         let ofd_id = ctx.kernel.active_proc()?.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
         ctx.kernel.retain_ofd(ofd_id);
+        let pid = ctx.kernel.current_pid;
         if let Some(prev) = ctx.kernel.active_proc_mut()?.fds.remove(&newfd) {
+            ctx.kernel.release_locks_on_fd_close(pid, prev.ofd_id);
             ctx.kernel.release_ofd(prev.ofd_id);
         }
         let cloexec = (flags & O_CLOEXEC) != 0;
@@ -57,10 +60,11 @@ pub fn sys_dup3(ctx: &mut SyscallCtx<'_>, oldfd: i32, newfd: i32, flags: i32) ->
     res.into()
 }
 
-pub fn sys_fcntl(ctx: &mut SyscallCtx<'_>, fd: i32, cmd: i32, arg: i32) -> SyscallOutcome {
+pub fn sys_fcntl(ctx: &mut SyscallCtx<'_>, fd: i32, cmd: i32, arg: u64) -> SyscallOutcome {
+    let arg_i32 = i32::from_ne_bytes(u32::try_from(arg & 0xffff_ffff).unwrap_or(0).to_ne_bytes());
     match cmd {
-        F_DUPFD => sys_dup(ctx, fd, arg, false),
-        F_DUPFD_CLOEXEC => sys_dup(ctx, fd, arg, true),
+        F_DUPFD => sys_dup(ctx, fd, arg_i32, false),
+        F_DUPFD_CLOEXEC => sys_dup(ctx, fd, arg_i32, true),
         F_GETFD => ctx
             .kernel
             .active_proc()
@@ -72,7 +76,7 @@ pub fn sys_fcntl(ctx: &mut SyscallCtx<'_>, fd: i32, cmd: i32, arg: i32) -> Sysca
             .active_proc_mut()
             .and_then(|p| p.fds.get_mut(&fd).ok_or(Errno::Ebadf))
             .map(|entry| {
-                entry.cloexec = (arg & FD_CLOEXEC) != 0;
+                entry.cloexec = (arg_i32 & FD_CLOEXEC) != 0;
                 0
             })
             .into(),
@@ -86,17 +90,20 @@ pub fn sys_fcntl(ctx: &mut SyscallCtx<'_>, fd: i32, cmd: i32, arg: i32) -> Sysca
         F_SETFL => (|| -> Result<i64, Errno> {
             let ofd_id = ctx.kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
             let ofd = ctx.kernel.open_files.get_mut(&ofd_id).ok_or(Errno::Ebadf)?;
-            ofd.status_flags = (ofd.status_flags & O_ACCMODE) | (arg & (O_APPEND | O_NONBLOCK));
+            ofd.status_flags = (ofd.status_flags & O_ACCMODE) | (arg_i32 & (O_APPEND | O_NONBLOCK));
             Ok(0)
         })()
         .into(),
+        F_GETLK | F_SETLK | F_SETLKW => crate::fd::locks::fcntl_record_lock(ctx, fd, cmd, arg),
         _ => SyscallOutcome::ok(0),
     }
 }
 
 pub fn sys_close(ctx: &mut SyscallCtx<'_>, fd: i32) -> SyscallOutcome {
     let res = (|| -> Result<i64, Errno> {
+        let pid = ctx.kernel.current_pid;
         let entry = ctx.kernel.active_proc_mut()?.fds.remove(&fd).ok_or(Errno::Ebadf)?;
+        ctx.kernel.release_locks_on_fd_close(pid, entry.ofd_id);
         ctx.kernel.release_ofd(entry.ofd_id);
         Ok(0)
     })();
@@ -130,10 +137,12 @@ pub fn sys_close_range(
             .filter(|(&fd, _)| fd >= first && fd <= upper)
             .map(|(&fd, e)| (fd, e.ofd_id))
             .collect();
+        let pid = ctx.kernel.current_pid;
         for (fd, ofd_id) in to_close {
             if let Ok(p) = ctx.kernel.active_proc_mut() {
                 p.fds.remove(&fd);
             }
+            ctx.kernel.release_locks_on_fd_close(pid, ofd_id);
             ctx.kernel.release_ofd(ofd_id);
         }
         Ok(0)
@@ -148,8 +157,8 @@ pub fn sys_pipe2(ctx: &mut SyscallCtx<'_>, fds_ptr: u64, flags: i32) -> SyscallO
         let _ = ctx.mem.check_access(fds_ptr, 8, true)?;
         let (rfd, wfd) = {
             let p = ctx.kernel.active_proc()?;
-            let rfd = alloc_lowest_fd(&p.fds, 3)?;
-            (rfd, alloc_lowest_fd(&p.fds, rfd.saturating_add(1))?)
+            let rfd = p.alloc_fd(0)?;
+            (rfd, p.alloc_fd(rfd.saturating_add(1))?)
         };
         let chan = PipeChannel::new(&Arc::clone(&ctx.kernel.budget), PIPE_CAPACITY_BYTES)?;
         let pipe_id = ctx.kernel.next_pipe_id;

@@ -45,6 +45,7 @@ pub enum WaitReason {
     Sleep(Instant),
     Poll { deadline: Option<Instant> },
     Futex { key: FutexKey, deadline: Option<Instant> },
+    FileLock(u64, u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +77,7 @@ pub struct ExecRequest {
 pub struct SpawnRequest {
     pub image: ExecRequest,
     pub fds: BTreeMap<i32, FdEntry>,
+    pub rlim_nofile: (u64, u64),
     pub cwd: String,
     pub umask: u32,
     pub sig_actions: SignalActions,
@@ -138,6 +140,7 @@ pub struct ProcessEntry {
     pub mmap_tails: BTreeMap<u64, (u64, u64)>,
     pub shared_mmaps: BTreeMap<u64, SharedMmap>,
     pub fds: BTreeMap<i32, FdEntry>,
+    pub rlim_nofile: (u64, u64),
     pub cwd: String,
     pub umask: u32,
     pub sig_actions: SignalActions,
@@ -147,6 +150,20 @@ pub struct ProcessEntry {
     pub continue_report: bool,
     pub threads: Vec<i32>,
     pub group_exit_status: Option<i32>,
+}
+
+impl ProcessEntry {
+    pub const DEFAULT_RLIMIT_NOFILE: (u64, u64) = (1024, 1024);
+
+    #[must_use]
+    pub fn fd_limit(&self) -> i32 {
+        let cap = u64::try_from(crate::fd::MAX_FD_TABLE_SIZE).unwrap_or(1024);
+        i32::try_from(self.rlim_nofile.0.min(cap)).unwrap_or(crate::fd::MAX_FD_TABLE_SIZE)
+    }
+
+    pub fn alloc_fd(&self, min_fd: i32) -> Result<i32, Errno> {
+        crate::fd::alloc_lowest_fd_below(&self.fds, min_fd, self.fd_limit())
+    }
 }
 
 /// Engine-free OS kernel state (`docs/arch.md` §3.2, §5.1).
@@ -166,6 +183,7 @@ pub struct KernelState {
     pub next_pipe_id: u32,
     pub next_ofd_id: u64,
     pub open_files: BTreeMap<u64, OpenFileDesc>,
+    pub file_locks: crate::fd::FileLockTable,
     pub processes: BTreeMap<i32, ProcessEntry>,
     pub threads: BTreeMap<i32, ThreadEntry>,
     pub futex_waiters: VecDeque<FutexWaiter>,
@@ -387,7 +405,7 @@ pub(crate) mod tests {
             net: NetSubsystem::new(NetworkConfig::default(), Arc::clone(&budget), net_tx),
             bin_bytes: BTreeMap::new(), current_pid: 1, current_tid: 1,
             next_pid: 2, next_mem_id: 2, next_pipe_id: 1, next_ofd_id: 1,
-            open_files: BTreeMap::new(), processes: BTreeMap::new(), threads: BTreeMap::new(),
+            open_files: BTreeMap::new(), file_locks: crate::fd::FileLockTable::default(), processes: BTreeMap::new(), threads: BTreeMap::new(),
             futex_waiters: VecDeque::new(), zombies: BTreeMap::new(), pipes: BTreeMap::new(),
             run_queue: VecDeque::new(), stdin_data: Vec::new(), stdin_pos: 0,
             stdout_buf: BudgetedVec::new(Arc::clone(&budget)), stderr_buf: BudgetedVec::new(budget),
@@ -416,7 +434,7 @@ pub(crate) mod tests {
             wasm_bytes: Arc::from(&b"\0asm\x01\0\0\0"[..]), is_dynamic: false,
             mem_id: u64::try_from(pid).unwrap_or(1), brk_pos: 0x4_0000,
             free_vmas: BTreeMap::new(), mmap_tails: BTreeMap::new(), shared_mmaps: BTreeMap::new(),
-            fds: BTreeMap::new(), cwd: "/".to_string(), umask: 0o022,
+            fds: BTreeMap::new(), rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE, cwd: "/".to_string(), umask: 0o022,
             sig_actions: SignalActions::default(), sig_pending: 0, stopped: false,
             stop_report: None, continue_report: false, threads: vec![tid],
             group_exit_status: None,

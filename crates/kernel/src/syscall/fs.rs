@@ -20,7 +20,7 @@ use wasmos_abi::linux::{
 
 use super::seam::{SyscallCtx, SyscallOutcome};
 use super::{resolve_at, resolve_dirfd_base};
-use crate::fd::{FdEntry, MAX_FD_TABLE_SIZE, OpenFileKind, alloc_lowest_fd};
+use crate::fd::{FdEntry, MAX_FD_TABLE_SIZE, OpenFileKind};
 use crate::state::KernelState;
 use crate::vfs::{CharDevice, ResolvedTarget};
 
@@ -47,7 +47,7 @@ fn dup_fd_into_proc(
         return Err(Errno::Einval);
     }
     let ofd_id = kernel.active_proc()?.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
-    let newfd = alloc_lowest_fd(&kernel.active_proc()?.fds, min_fd)?;
+    let newfd = kernel.active_proc()?.alloc_fd(min_fd)?;
     kernel.retain_ofd(ofd_id);
     kernel.active_proc_mut()?.fds.insert(newfd, FdEntry { ofd_id, cloexec });
     Ok(i64::from(newfd))
@@ -338,7 +338,7 @@ pub fn sys_openat(
             }
         };
 
-        let fd = alloc_lowest_fd(&ctx.kernel.active_proc()?.fds, 0)?;
+        let fd = ctx.kernel.active_proc()?.alloc_fd(0)?;
         let ofd_id = ctx.kernel.alloc_ofd(kind, flags);
         ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(fd))

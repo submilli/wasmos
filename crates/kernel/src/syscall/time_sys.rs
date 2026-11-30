@@ -118,20 +118,48 @@ pub fn sys_times(ctx: &mut SyscallCtx<'_>, tms_ptr: u64) -> SyscallOutcome {
         .into()
 }
 
-pub fn sys_prlimit64(ctx: &mut SyscallCtx<'_>, resource: i32, old_ptr: u64) -> SyscallOutcome {
-    if old_ptr == 0 {
-        return SyscallOutcome::ok(0);
-    }
-    let mem_lim = ctx.kernel.budget.limit();
-    // Standard Linux `RLIMIT_*`: 3 = STACK, 5 = DATA, 7 = NOFILE, 9 = AS; others = RLIM_INFINITY.
-    let (cur, max) = match resource {
-        3 => (8 << 20, 16 << 20),
-        7 => (1024, 1024),
-        5 | 9 => (mem_lim, mem_lim),
-        _ => (u64::MAX, u64::MAX),
-    };
-    let rlim = Rlimit64 { cur, max };
-    ctx.write_struct(old_ptr, &rlim).map(|()| 0).into()
+pub fn sys_prlimit64(
+    ctx: &mut SyscallCtx<'_>,
+    pid: i32,
+    resource: i32,
+    new_ptr: u64,
+    old_ptr: u64,
+) -> SyscallOutcome {
+    let res = (|| -> Result<i64, Errno> {
+        if pid < 0 || !(0..16).contains(&resource) {
+            return Err(Errno::Einval);
+        }
+        let target_pid = if pid == 0 { ctx.kernel.current_pid } else { pid };
+        let new_lim = if new_ptr != 0 {
+            let lim = ctx.read_struct::<Rlimit64>(new_ptr)?;
+            if lim.cur > lim.max {
+                return Err(Errno::Einval);
+            }
+            Some(lim)
+        } else {
+            None
+        };
+        let mem_lim = ctx.kernel.budget.limit();
+        let cur_nofile = ctx.kernel.processes.get(&target_pid).ok_or(Errno::Esrch)?.rlim_nofile;
+        // Standard Linux `RLIMIT_*`: 3 = STACK, 5 = DATA, 7 = NOFILE, 9 = AS; others = RLIM_INFINITY.
+        let old_lim = match resource {
+            3 => Rlimit64 { cur: 8 << 20, max: 16 << 20 },
+            7 => Rlimit64 { cur: cur_nofile.0, max: cur_nofile.1 },
+            5 | 9 => Rlimit64 { cur: mem_lim, max: mem_lim },
+            _ => Rlimit64 { cur: u64::MAX, max: u64::MAX },
+        };
+        if old_ptr != 0 {
+            ctx.write_struct(old_ptr, &old_lim)?;
+        }
+        if let Some(lim) = new_lim {
+            if resource == 7 {
+                let p = ctx.kernel.processes.get_mut(&target_pid).ok_or(Errno::Esrch)?;
+                p.rlim_nofile = (lim.cur, lim.max);
+            }
+        }
+        Ok(0)
+    })();
+    res.into()
 }
 
 pub fn sys_getrusage(ctx: &mut SyscallCtx<'_>, usage_ptr: u64) -> SyscallOutcome {
@@ -282,9 +310,9 @@ mod tests {
             Ok(Timeval { secs: 42, usecs: 250_000 })
         );
 
-        assert_eq!(h.call(|c| sys_prlimit64(c, 7, rlim_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_prlimit64(c, 0, 7, 0, rlim_buf)), SyscallOutcome::ok(0));
         assert_eq!(h.mem.read_struct::<Rlimit64>(rlim_buf), Ok(Rlimit64 { cur: 1024, max: 1024 }));
-        assert_eq!(h.call(|c| sys_prlimit64(c, 9, rlim_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_prlimit64(c, 0, 9, 0, rlim_buf)), SyscallOutcome::ok(0));
         assert_eq!(
             h.mem.read_struct::<Rlimit64>(rlim_buf),
             Ok(Rlimit64 { cur: 32 << 20, max: 32 << 20 })
@@ -394,5 +422,37 @@ mod tests {
             SyscallOutcome::ok(0)
         );
         assert_eq!(h.call(|c| sys_riscv_flush_icache(c, 0, 0, 2)), SyscallOutcome::err(Errno::Einval));
+    }
+
+    #[test]
+    fn rlimit_nofile_persists_and_enforces_fd_allocation() {
+        let mut h = SyscallHarness::new();
+        let new_lim = h.alloc(16);
+        let old_lim = h.alloc(16);
+        let dev_null = h.alloc_cstr("/dev/null");
+        let at_fdcwd = u64::from_ne_bytes(i64::from(wasmos_abi::linux::AT_FDCWD).to_ne_bytes());
+
+        // cur > max must fail with EINVAL.
+        assert_eq!(h.mem.write_struct(new_lim, &Rlimit64 { cur: 20, max: 10 }), Ok(()));
+        assert_eq!(h.step_nr(nr::SETRLIMIT, &[7, new_lim]), SyscallOutcome::err(Errno::Einval));
+
+        // Lower RLIMIT_NOFILE to 5 (fds 0,1,2 are open, so 3 and 4 succeed, then EMFILE).
+        assert_eq!(h.mem.write_struct(new_lim, &Rlimit64 { cur: 5, max: 42 }), Ok(()));
+        assert_eq!(h.step_nr(nr::PRLIMIT64, &[0, 7, new_lim, old_lim]), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<Rlimit64>(old_lim), Ok(Rlimit64 { cur: 1024, max: 1024 }));
+        assert_eq!(h.step_nr(nr::GETRLIMIT, &[7, old_lim]), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<Rlimit64>(old_lim), Ok(Rlimit64 { cur: 5, max: 42 }));
+
+        assert_eq!(h.step_nr(nr::OPENAT, &[at_fdcwd, dev_null, 0, 0]), SyscallOutcome::ok(3));
+        assert_eq!(h.step_nr(nr::DUP, &[3]), SyscallOutcome::ok(4));
+        assert_eq!(h.step_nr(nr::DUP, &[3]), SyscallOutcome::err(Errno::Emfile));
+        assert_eq!(h.step_nr(nr::DUP3, &[3, 5, 0]), SyscallOutcome::err(Errno::Ebadf));
+        assert_eq!(h.step_nr(nr::OPENAT, &[at_fdcwd, dev_null, 0, 0]), SyscallOutcome::err(Errno::Emfile));
+
+        // Lowering RLIMIT_NOFILE to 0 blocks allocating any new fd.
+        assert_eq!(h.mem.write_struct(new_lim, &Rlimit64 { cur: 0, max: 42 }), Ok(()));
+        assert_eq!(h.step_nr(nr::SETRLIMIT, &[7, new_lim]), SyscallOutcome::ok(0));
+        assert_eq!(h.step_nr(nr::CLOSE, &[3]), SyscallOutcome::ok(0));
+        assert_eq!(h.step_nr(nr::DUP, &[0]), SyscallOutcome::err(Errno::Emfile));
     }
 }

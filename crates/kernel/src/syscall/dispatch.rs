@@ -60,7 +60,7 @@ const FS_IO_POLL_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::EPOLL_PWAIT2, |c, a| poll::sys_epoll_pwait(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), None, Some(arg_u64(a, 3)))),
     (nr::DUP, |c, a| io::sys_dup(c, arg_i32(a, 0), 0, false)),
     (nr::DUP3, |c, a| io::sys_dup3(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2))),
-    (nr::FCNTL, |c, a| io::sys_fcntl(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2))),
+    (nr::FCNTL, |c, a| io::sys_fcntl(c, arg_i32(a, 0), arg_i32(a, 1), arg_u64(a, 2))),
     (nr::IOCTL, |c, a| io::sys_ioctl(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
     (nr::FLOCK, |c, a| fs::sys_flock(c, arg_i32(a, 0), arg_i32(a, 1))),
     (nr::MKDIRAT, |c, a| fs::sys_mkdirat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
@@ -159,8 +159,8 @@ const TASK_SYNC_SIG_TIME_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::GETGROUPS, sys_ok_zero),
     (nr::SETGROUPS, sys_ok_zero),
     (nr::UNAME, |c, a| time_sys::sys_uname(c, arg_u64(a, 0))),
-    (nr::GETRLIMIT, |c, a| time_sys::sys_prlimit64(c, arg_i32(a, 0), arg_u64(a, 1))),
-    (nr::SETRLIMIT, sys_ok_zero),
+    (nr::GETRLIMIT, |c, a| time_sys::sys_prlimit64(c, 0, arg_i32(a, 0), 0, arg_u64(a, 1))),
+    (nr::SETRLIMIT, |c, a| time_sys::sys_prlimit64(c, 0, arg_i32(a, 0), arg_u64(a, 1), 0)),
     (nr::GETRUSAGE, |c, a| time_sys::sys_getrusage(c, arg_u64(a, 1))),
     (nr::UMASK, |c, a| process::sys_umask(c, arg_i32(a, 0))),
     (nr::PRCTL, sys_ok_zero),
@@ -179,7 +179,7 @@ const TASK_SYNC_SIG_TIME_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::RISCV_HWPROBE, |c, a| time_sys::sys_riscv_hwprobe(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3), arg_i32(a, 4))),
     (nr::RISCV_FLUSH_ICACHE, |c, a| time_sys::sys_riscv_flush_icache(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
     (nr::WAIT4, |c, a| process::sys_wait4(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 3))),
-    (nr::PRLIMIT64, |c, a| time_sys::sys_prlimit64(c, arg_i32(a, 1), arg_u64(a, 3))),
+    (nr::PRLIMIT64, |c, a| time_sys::sys_prlimit64(c, arg_i32(a, 0), arg_i32(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
     (nr::GETRANDOM, |c, a| time_sys::sys_getrandom(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
 ];
 

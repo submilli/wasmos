@@ -55,6 +55,8 @@ pub(crate) enum VfsNode {
 
 struct InodeEntry {
     nlink: u32,
+    atime_sec: i64,
+    atime_nsec: i64,
     mtime_sec: i64,
     mtime_nsec: i64,
     node: VfsNode,
@@ -110,8 +112,8 @@ impl OverlayTmpFs {
         ino
     }
 
-    fn insert_fresh(&mut self, path: String, ino: u64, (mtime_sec, mtime_nsec): (i64, i64), node: VfsNode) {
-        self.inodes.insert(ino, InodeEntry { nlink: 1, mtime_sec, mtime_nsec, node });
+    fn insert_fresh(&mut self, path: String, ino: u64, (sec, nsec): (i64, i64), node: VfsNode) {
+        self.inodes.insert(ino, InodeEntry { nlink: 1, atime_sec: sec, atime_nsec: nsec, mtime_sec: sec, mtime_nsec: nsec, node });
         if let Some(old_ino) = self.paths.insert(path, ino) { self.dec_nlink(old_ino); }
     }
 
@@ -138,6 +140,7 @@ impl OverlayTmpFs {
 
     #[must_use] pub fn budget_limit(&self) -> u64 { self.budget.limit() }
     #[must_use] pub fn contains(&self, norm_path: &str) -> bool { self.paths.contains_key(norm_path) }
+    #[must_use] pub fn is_non_dir(&self, norm_path: &str) -> bool { self.node(norm_path).is_some_and(|n| !matches!(n, VfsNode::Dir { .. })) }
 
     #[must_use]
     pub fn symlink_target(&self, norm_path: &str) -> Option<String> {
@@ -185,16 +188,16 @@ impl OverlayTmpFs {
                 s
             }
         };
+        st.atime_sec = entry.atime_sec;
+        st.atime_nsec = entry.atime_nsec;
         st.mtime_nsec = entry.mtime_nsec;
         Ok(st)
     }
 
-    pub fn set_mtime(&mut self, norm_path: &str, mtime: Option<(i64, i64)>) -> Result<(), Errno> {
+    pub fn set_times(&mut self, norm_path: &str, atime: Option<(i64, i64)>, mtime: Option<(i64, i64)>) -> Result<(), Errno> {
         let entry = self.entry_mut(norm_path).ok_or(Errno::Enoent)?;
-        if let Some((sec, nsec)) = mtime {
-            entry.mtime_sec = sec;
-            entry.mtime_nsec = nsec;
-        }
+        if let Some((sec, nsec)) = atime { (entry.atime_sec, entry.atime_nsec) = (sec, nsec); }
+        if let Some((sec, nsec)) = mtime { (entry.mtime_sec, entry.mtime_nsec) = (sec, nsec); }
         Ok(())
     }
 
@@ -401,6 +404,9 @@ impl OverlayTmpFs {
             return Ok(());
         }
         let is_dir = matches!(self.inodes.get(&old_ino).map(|e| &e.node), Some(VfsNode::Dir { .. }));
+        if is_dir && new_norm.starts_with(&format!("{old_norm}/")) {
+            return Err(Errno::Einval);
+        }
         self.paths.remove(old_norm);
         if let Some(replaced_ino) = self.paths.insert(new_norm.to_string(), old_ino) {
             self.dec_nlink(replaced_ino);

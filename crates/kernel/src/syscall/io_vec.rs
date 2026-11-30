@@ -234,4 +234,107 @@ mod tests {
         assert_eq!(h.call(|c| sys_pread64(c, 30, out, 4, 0)), SyscallOutcome::ok(4));
         assert_eq!(h.mem.read_bytes(out, 4), Ok(b"AwCD".to_vec()));
     }
+
+    #[test]
+    fn dev_full_and_dev_zero_read_write_semantics() {
+        use wasmos_abi::linux::{AT_FDCWD, O_RDONLY, O_WRONLY};
+        use crate::syscall::fs::sys_openat;
+
+        let mut h = SyscallHarness::new();
+        let full_p = h.alloc_cstr("/dev/full");
+        let zero_p = h.alloc_cstr("/dev/zero");
+
+        let SyscallOutcome::Done(full_wfd) = h.call(|c| sys_openat(c, AT_FDCWD, full_p, O_WRONLY, 0))
+        else {
+            panic!("expected /dev/full write fd");
+        };
+        let SyscallOutcome::Done(full_rfd) = h.call(|c| sys_openat(c, AT_FDCWD, full_p, O_RDONLY, 0))
+        else {
+            panic!("expected /dev/full read fd");
+        };
+        let SyscallOutcome::Done(zero_rfd) = h.call(|c| sys_openat(c, AT_FDCWD, zero_p, O_RDONLY, 0))
+        else {
+            panic!("expected /dev/zero read fd");
+        };
+
+        let payload = h.alloc(16);
+        assert_eq!(h.mem.write_bytes(payload, b"hello"), Ok(()));
+        assert_eq!(
+            h.call(|c| sys_write(c, i32::try_from(full_wfd).unwrap_or(-1), payload, 5)),
+            SyscallOutcome::err(Errno::Enospc)
+        );
+
+        let full_buf = h.alloc(16);
+        assert_eq!(h.mem.write_bytes(full_buf, &[0xff; 8]), Ok(()));
+        assert_eq!(
+            h.call(|c| sys_read(c, i32::try_from(full_rfd).unwrap_or(-1), full_buf, 8)),
+            SyscallOutcome::ok(8)
+        );
+        assert_eq!(h.mem.read_bytes(full_buf, 8), Ok(vec![0_u8; 8]));
+
+        // Reading 256 KiB from /dev/zero must return the full 256 KiB, not short-read at 64 KiB.
+        let big_len: u64 = 256 << 10;
+        let big_buf = h.alloc(big_len);
+        assert_eq!(h.mem.write_bytes(big_buf, &[0xaa; 16]), Ok(()));
+        assert_eq!(
+            h.call(|c| sys_read(c, i32::try_from(zero_rfd).unwrap_or(-1), big_buf, big_len)),
+            SyscallOutcome::ok(256 << 10)
+        );
+        assert_eq!(h.mem.read_bytes(big_buf, 16), Ok(vec![0_u8; 16]));
+    }
+
+    #[test]
+    fn fcntl_record_locks_detect_conflicts_across_processes_and_release_on_close() {
+        use wasmos_abi::linux::{
+            AT_FDCWD, F_GETLK, F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_CREAT, O_RDWR, SEEK_SET,
+        };
+        use wasmos_abi::wire::Flock;
+        use crate::state::tests::insert_test_proc_and_thread;
+        use crate::syscall::fs::sys_openat;
+
+        let mut h = SyscallHarness::new();
+        let path = h.alloc_cstr("/lockfile");
+        let fl_ptr = h.alloc(32);
+
+        assert_eq!(h.call(|c| sys_openat(c, AT_FDCWD, path, O_CREAT | O_RDWR, 0o644)), SyscallOutcome::ok(3));
+        assert_eq!(
+            h.mem.write_struct(fl_ptr, &Flock { l_type: F_WRLCK, l_whence: SEEK_SET, l_start: 0, l_len: 100, l_pid: 0 }),
+            Ok(())
+        );
+        assert_eq!(h.call(|c| sys_fcntl(c, 3, F_SETLK, fl_ptr)), SyscallOutcome::ok(0));
+
+        // Switch to PID 2 opening the same file: F_SETLK fails EAGAIN, F_GETLK reports PID 1.
+        insert_test_proc_and_thread(&mut h.kernel, 2, 2, SyscallHarness::KB_ADDR);
+        h.pid = 2;
+        h.tid = 2;
+        assert_eq!(h.call(|c| sys_openat(c, AT_FDCWD, path, O_RDWR, 0)), SyscallOutcome::ok(0));
+        assert_eq!(
+            h.mem.write_struct(fl_ptr, &Flock { l_type: F_RDLCK, l_whence: SEEK_SET, l_start: 50, l_len: 20, l_pid: 0 }),
+            Ok(())
+        );
+        assert_eq!(h.call(|c| sys_fcntl(c, 0, F_SETLK, fl_ptr)), SyscallOutcome::err(Errno::Eagain));
+        assert_eq!(h.call(|c| sys_fcntl(c, 0, F_GETLK, fl_ptr)), SyscallOutcome::ok(0));
+        assert_eq!(
+            h.mem.read_struct::<Flock>(fl_ptr),
+            Ok(Flock { l_type: F_WRLCK, l_whence: SEEK_SET, l_start: 0, l_len: 100, l_pid: 1 })
+        );
+
+        // PID 1 closes fd 3 -> releases its lock -> PID 2 sees F_UNLCK and can acquire F_WRLCK.
+        h.pid = 1;
+        h.tid = 1;
+        assert_eq!(h.call(|c| sys_close(c, 3)), SyscallOutcome::ok(0));
+        h.pid = 2;
+        h.tid = 2;
+        assert_eq!(
+            h.mem.write_struct(fl_ptr, &Flock { l_type: F_WRLCK, l_whence: SEEK_SET, l_start: 50, l_len: 20, l_pid: 0 }),
+            Ok(())
+        );
+        assert_eq!(h.call(|c| sys_fcntl(c, 0, F_GETLK, fl_ptr)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<Flock>(fl_ptr).map(|f| f.l_type), Ok(F_UNLCK));
+        assert_eq!(
+            h.mem.write_struct(fl_ptr, &Flock { l_type: F_WRLCK, l_whence: SEEK_SET, l_start: 50, l_len: 20, l_pid: 0 }),
+            Ok(())
+        );
+        assert_eq!(h.call(|c| sys_fcntl(c, 0, F_SETLK, fl_ptr)), SyscallOutcome::ok(0));
+    }
 }

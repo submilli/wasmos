@@ -178,6 +178,7 @@ pub(crate) async fn spawn_new_process(
     let SpawnRequest {
         image,
         fds,
+        rlim_nofile,
         cwd,
         umask,
         sig_actions,
@@ -261,6 +262,7 @@ pub(crate) async fn spawn_new_process(
                 mmap_tails: BTreeMap::new(),
                 shared_mmaps: BTreeMap::new(),
                 fds,
+                rlim_nofile,
                 cwd,
                 umask,
                 sig_actions,

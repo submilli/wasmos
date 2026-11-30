@@ -1,20 +1,10 @@
 {
   "schema_version": 1,
   "known_failures": {
-    "protocol/shifted_globals": {
-      "area": "fork",
-      "issue": "M3-06",
-      "reason": "fork() into a new Store copies __stack_pointer and __tls_base, not arbitrary module-defined mutable Wasm globals"
-    },
     "libc-test/functional/dlopen": {
       "area": "dylink",
       "issue": "M5-01",
       "reason": "dlsym(RTLD_DEFAULT, \"main\") and re-open symbol resolution fail in dylink.0 loader"
-    },
-    "libc-test/functional/fcntl": {
-      "area": "vfs",
-      "issue": "M6-04",
-      "reason": "POSIX record locking (F_SETLK / F_GETLK) across fork is not yet enforced across processes"
     },
     "libc-test/functional/ipc_msg": {
       "area": "ipc",
@@ -74,11 +64,6 @@
       "issue": "M5-01",
       "reason": "Dynamic TLS initializer for dlopen'd DSO faults (SIGSEGV)"
     },
-    "libc-test/functional/utime": {
-      "area": "vfs",
-      "issue": "M6-04",
-      "reason": "utimensat returns ENOENT instead of ENOTDIR for /dev/null/invalid and does not yet handle UTIME_NOW/UTIME_OMIT semantics on all paths"
-    },
     "libc-test/functional/wordexp": {
       "area": "shell",
       "issue": "M0-17",
@@ -113,30 +98,10 @@
       "aarch64_musl_fails": true,
       "reason": "musl 1.2.5 TRE regex backref submatch offset regression (also fails identically on native aarch64-linux-musl Alpine 3.21)"
     },
-    "libc-test/regression/rlimit-open-files": {
-      "area": "rlimit",
-      "issue": "M7-07",
-      "reason": "setrlimit(RLIMIT_NOFILE) is not yet persisted and enforced on open/dup"
-    },
     "libc-test/regression/tls_get_new-dtv": {
       "area": "dylink",
       "issue": "M5-01",
       "reason": "Dynamic TLS DTV growth after dlopen faults (SIGSEGV)"
-    },
-    "busybox-suite/dd": {
-      "area": "vfs",
-      "issue": "M6-04",
-      "reason": "/dev/full device is not implemented (dd-reports-write-errors expects ENOSPC)"
-    },
-    "busybox-suite/du": {
-      "area": "vfs",
-      "issue": "M6-04",
-      "reason": "VFS st_blocks reporting capped at 64 KiB (du-h-works expects 1.0M)"
-    },
-    "busybox-suite/mv": {
-      "area": "vfs",
-      "issue": "M6-04",
-      "reason": "rename() does not reject moving a directory into its own subdirectory (mv-refuses-mv-dir-to-subdir)"
     }
   }
 }

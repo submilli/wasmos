@@ -17,6 +17,7 @@ const DEFAULT_MTIME: i64 = 1_700_000_000;
 pub enum CharDevice {
     Null,
     Zero,
+    Full,
     Urandom,
     Tty,
 }
@@ -27,6 +28,7 @@ impl CharDevice {
         match self {
             Self::Null => (1 << 8) | 3,
             Self::Zero => (1 << 8) | 5,
+            Self::Full => (1 << 8) | 7,
             Self::Urandom => (1 << 8) | 9,
             Self::Tty => 5 << 8,
         }
@@ -85,6 +87,7 @@ const DEV_NODES: &[(&str, DevNode)] = &[
     ("/dev", DevNode::Dir { ino: 30, mode: 0o755 }),
     ("/dev/console", DevNode::Char { ino: 37, mode: 0o600, dev: CharDevice::Tty }),
     ("/dev/fd", DevNode::Symlink { ino: 39, target: "/proc/self/fd" }),
+    ("/dev/full", DevNode::Char { ino: 43, mode: 0o666, dev: CharDevice::Full }),
     ("/dev/null", DevNode::Char { ino: 32, mode: 0o666, dev: CharDevice::Null }),
     ("/dev/pts", DevNode::Dir { ino: 31, mode: 0o755 }),
     ("/dev/pts/0", DevNode::Char { ino: 38, mode: 0o620, dev: CharDevice::Tty }),

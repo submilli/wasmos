@@ -229,6 +229,7 @@ impl BindTable {
             HostEntryKind::File | HostEntryKind::Other => S_IFREG | 0o755,
         };
         let mut st = KStat::synthetic(hash_ino(norm_path), mode, meta.len, 0, meta.mtime_sec);
+        st.atime_nsec = meta.mtime_nsec;
         st.mtime_nsec = meta.mtime_nsec;
         Ok(st)
     }

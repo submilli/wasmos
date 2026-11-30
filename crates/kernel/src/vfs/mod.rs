@@ -157,9 +157,19 @@ impl Vfs {
                     return self.resolve_loop(&combined, follow_last, proc_view, symlinks);
                 }
             }
+            if !is_last && self.is_existing_non_dir(&next, proc_view) {
+                return Err(Errno::Enotdir);
+            }
             cur = next;
         }
         Ok(cur)
+    }
+
+    fn is_existing_non_dir(&self, norm_path: &str, proc_view: &ProcView) -> bool {
+        if ProcFs::is_proc_path(norm_path) {
+            return matches!(ProcFs::lookup(norm_path, proc_view), Ok(ProcNode::File(_)));
+        }
+        DevFs::char_device(norm_path).is_some() || self.overlay.is_non_dir(norm_path)
     }
 
     fn read_symlink_raw(&self, norm_path: &str, proc_view: &ProcView) -> Option<String> {
@@ -433,7 +443,12 @@ impl Vfs {
         self.overlay.chmod(norm_path, new_mode)
     }
 
-    pub fn set_mtime(&mut self, norm_path: &str, mtime: Option<(i64, i64)>) -> Result<(), Errno> {
+    pub fn set_times(
+        &mut self,
+        norm_path: &str,
+        atime: Option<(i64, i64)>,
+        mtime: Option<(i64, i64)>,
+    ) -> Result<(), Errno> {
         if norm_path.starts_with("/proc") {
             return Err(Errno::Eacces);
         }
@@ -443,7 +458,7 @@ impl Vfs {
         if DevFs::is_builtin(norm_path) {
             return Ok(());
         }
-        self.overlay.set_mtime(norm_path, mtime)
+        self.overlay.set_times(norm_path, atime, mtime)
     }
 
     pub fn create_unix_socket(&mut self, norm_path: &str, mode: u32) -> Result<(), Errno> {

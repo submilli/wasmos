@@ -13,7 +13,7 @@ use wasmos_abi::linux::{
 use wasmos_abi::wire::{CMsgHdr, IoVec, MMsgHdr, MsgHdr};
 
 use super::{lookup_socket_fd, write_sockaddr_out};
-use crate::fd::{FdEntry, alloc_lowest_fd};
+use crate::fd::FdEntry;
 use crate::net::GuestSockAddr;
 use crate::signal::SIGPIPE;
 use crate::state::{KernelState, WaitReason};
@@ -132,7 +132,7 @@ fn write_recv_scm_rights(
         let mut installed = Vec::with_capacity(rights_ofds.len());
         for ofd_id in rights_ofds {
             if let Ok(p) = ctx.kernel.active_proc_mut() {
-                if let Ok(nfd) = alloc_lowest_fd(&p.fds, 0) {
+                if let Ok(nfd) = p.alloc_fd(0) {
                     p.fds.insert(nfd, FdEntry { ofd_id, cloexec });
                     installed.push(nfd);
                     continue;

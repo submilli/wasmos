@@ -8,7 +8,7 @@ use wasmos_abi::kernel_block::KernelBlock;
 use wasmos_abi::signal::{MContext, SigFrame, SigInfo, StackT, UContext};
 use wasmos_abi::spawn::SpawnAction;
 use wasmos_abi::wire::{
-    AbiDecode, AbiEncode, CMsgHdr, DlInfo, EpollEvent, ITimerVal, IfConf, IfReq, IoVec, KSigAction,
+    AbiDecode, AbiEncode, CMsgHdr, DlInfo, EpollEvent, Flock, ITimerVal, IfConf, IfReq, IoVec, KSigAction,
     KStat, MMsgHdr, MsgHdr, PollFd, RUsage, Rlimit64, SockAddrIn, SockAddrIn6, StatFs, SysInfo,
     Termios, Timespec, Timeval, Tms, UCred, UtsName, WinSize,
 };
@@ -68,7 +68,7 @@ macro_rules! impl_abi_struct_wire {
 
 impl_abi_struct_wire!(
     KStat, StatFs, SysInfo, UtsName, Timespec, Timeval, ITimerVal, Tms, Rlimit64, RUsage, IoVec,
-    PollFd, EpollEvent, DlInfo, KSigAction, Termios, WinSize, MsgHdr, CMsgHdr, MMsgHdr, IfConf,
+    PollFd, EpollEvent, Flock, DlInfo, KSigAction, Termios, WinSize, MsgHdr, CMsgHdr, MMsgHdr, IfConf,
     IfReq, UCred, SockAddrIn, SockAddrIn6,
 );
 

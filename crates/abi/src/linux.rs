@@ -22,7 +22,18 @@ pub const F_GETFD: i32 = 1;
 pub const F_SETFD: i32 = 2;
 pub const F_GETFL: i32 = 3;
 pub const F_SETFL: i32 = 4;
+pub const F_GETLK: i32 = 5;
+pub const F_SETLK: i32 = 6;
+pub const F_SETLKW: i32 = 7;
 pub const F_DUPFD_CLOEXEC: i32 = 1030;
+
+pub const F_RDLCK: i16 = 0;
+pub const F_WRLCK: i16 = 1;
+pub const F_UNLCK: i16 = 2;
+
+pub const SEEK_SET: i16 = 0;
+pub const SEEK_CUR: i16 = 1;
+pub const SEEK_END: i16 = 2;
 
 pub const CLOSE_RANGE_CLOEXEC: i32 = 4;
 

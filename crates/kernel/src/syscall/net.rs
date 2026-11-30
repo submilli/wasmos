@@ -12,7 +12,7 @@ use wasmos_abi::Errno;
 use wasmos_abi::linux::{AF_INET, O_NONBLOCK, O_RDWR, SOCK_CLOEXEC, SOCK_NONBLOCK};
 
 use super::seam::{SyscallCtx, SyscallOutcome};
-use crate::fd::{FdEntry, OpenFileKind, alloc_lowest_fd};
+use crate::fd::{FdEntry, OpenFileKind};
 use crate::mem::GuestMem;
 use crate::net::GuestSockAddr;
 use crate::state::{KernelState, WaitReason};
@@ -58,7 +58,7 @@ fn install_socket_fd(
     let status = if nonblock { O_RDWR | O_NONBLOCK } else { O_RDWR };
     let ofd_id = kernel.alloc_ofd(OpenFileKind::Socket(sock_id), status);
     let res = kernel.active_proc_mut().and_then(|p| {
-        let fd = alloc_lowest_fd(&p.fds, 0)?;
+        let fd = p.alloc_fd(0)?;
         p.fds.insert(fd, FdEntry { ofd_id, cloexec });
         Ok(fd)
     });

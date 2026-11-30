@@ -19,7 +19,7 @@ use wasmos_abi::spawn::{
 };
 
 use crate::syscall::seam::{SyscallControl, SyscallCtx, SyscallOutcome};
-use crate::fd::{FdEntry, OpenFileKind, alloc_lowest_fd};
+use crate::fd::{FdEntry, OpenFileKind};
 use crate::signal::{KSigAction, SIGKILL, SIGSTOP, sig_bit};
 use crate::state::{ExecRequest, KernelState, SpawnPgid, SpawnRequest, SpawnSid};
 use crate::syscall::{resolve_at, resolve_dirfd_base};
@@ -219,7 +219,7 @@ pub fn prepare_spawn(
     let args = read_spawn_args(ctx, args_ptr)?;
     let actions = read_spawn_actions(ctx, &args)?;
 
-    let (sid, pgid, sig_actions, sig_blocked, umask) = {
+    let (sid, pgid, sig_actions, sig_blocked, umask, rlim_nofile) = {
         let parent = ctx.kernel.active_proc()?;
         let parent_blocked = ctx.kernel.active_thread()?.sig_blocked;
         let has = |flag: u64| (args.flags & flag) != 0;
@@ -258,7 +258,7 @@ pub fn prepare_spawn(
         } else {
             parent_blocked
         };
-        (sid, pgid, sig_actions, sig_blocked, parent.umask)
+        (sid, pgid, sig_actions, sig_blocked, parent.umask, parent.rlim_nofile)
     };
 
     let (mut fds, cwd) = run_spawn_actions(ctx, &actions)?;
@@ -275,7 +275,7 @@ pub fn prepare_spawn(
             return Err(e);
         }
     };
-    Ok(SpawnRequest { image, fds, cwd, umask, sig_actions, sig_blocked, pgid, sid })
+    Ok(SpawnRequest { image, fds, rlim_nofile, cwd, umask, sig_actions, sig_blocked, pgid, sid })
 }
 
 /// Runs `SYS_spawn` file actions on a cloned descriptor table and restores the parent's table/cwd.
@@ -363,7 +363,7 @@ fn spawn_dup_lowest(kernel: &mut KernelState, oldfd: i32, cloexec: bool) -> Resu
     let ofd_id = kernel.active_proc()?.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
     kernel.retain_ofd(ofd_id);
     let p = kernel.active_proc_mut()?;
-    let newfd = alloc_lowest_fd(&p.fds, 0)?;
+    let newfd = p.alloc_fd(0)?;
     p.fds.insert(newfd, FdEntry { ofd_id, cloexec });
     Ok(newfd)
 }
@@ -437,7 +437,7 @@ fn spawn_openat_cwd(ctx: &mut SyscallCtx<'_>, path_ptr: u64, flags: i32, mode: i
 
     let ofd_id = ctx.kernel.alloc_ofd(kind, flags);
     let p = ctx.kernel.active_proc_mut()?;
-    let fd = alloc_lowest_fd(&p.fds, 0)?;
+    let fd = p.alloc_fd(0)?;
     p.fds.insert(fd, FdEntry { ofd_id, cloexec });
     Ok(fd)
 }

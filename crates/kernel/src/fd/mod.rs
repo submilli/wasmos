@@ -1,5 +1,6 @@
 //! File descriptor table, open file descriptions, and budgeted pipes.
 
+pub mod locks;
 pub mod ops;
 pub mod pipe;
 
@@ -13,7 +14,10 @@ use crate::state::{KernelState, WaitReason};
 use crate::tty::WinSize;
 use crate::vfs::{CharDevice, ProcEntrySnapshot, ProcView};
 
-pub use ops::{FdEntry, MAX_FD_TABLE_SIZE, OpenFileDesc, OpenFileKind, alloc_lowest_fd};
+pub use locks::FileLockTable;
+pub use ops::{
+    FdEntry, MAX_FD_TABLE_SIZE, OpenFileDesc, OpenFileKind, alloc_lowest_fd, alloc_lowest_fd_below,
+};
 pub use pipe::{PIPE_CAPACITY_BYTES, PipeChannel, PipeRingBuf};
 
 #[allow(unused_imports)]

@@ -114,3 +114,17 @@ fn bind_mount_hardlink_works_and_enforces_sandbox_boundaries() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn overlay_rename_rejects_moving_directory_into_descendant() {
+    let mut vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(4 << 20));
+    let view = empty_proc_view();
+    assert_eq!(vfs.mkdir("/tmp/dir", 0o755), Ok(()));
+    assert_eq!(vfs.mkdir("/tmp/dir/sub", 0o755), Ok(()));
+    assert_eq!(vfs.rename("/tmp/dir", "/tmp/dir/sub"), Err(Errno::Einval));
+    assert_eq!(vfs.rename("/tmp/dir", "/tmp/dir/sub/nested"), Err(Errno::Einval));
+    assert!(vfs.stat("/tmp/dir/sub", &view).is_ok());
+    // Sibling prefix must still succeed.
+    assert_eq!(vfs.rename("/tmp/dir", "/tmp/dir2"), Ok(()));
+    assert!(vfs.stat("/tmp/dir2/sub", &view).is_ok());
+}
