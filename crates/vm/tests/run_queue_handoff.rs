@@ -374,10 +374,13 @@ fn aborting_vcpu_run_with_parked_and_queued_vms_drops_all_stores_and_os() {
         };
         assert_eq!(os.live_store_count(), 3);
         // Put PID 2 into `Queued` while PID 1 and PID 3 remain `Parked`, then abort the task!
-        os.lock_kernel()
-            .unwrap_or_else(|e| panic!("{e}"))
-            .enqueue_runnable(2);
-        assert_eq!(os.vm_run_state(2), Some(VmRunState::Queued));
+        // Hold the kernel lock across the state assertion so the worker-pool `vcpu_loop` cannot
+        // pop and re-park PID 2 between `enqueue_runnable(2)` and `vm_run_state(2)`.
+        {
+            let mut k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+            k.enqueue_runnable(2);
+            assert_eq!(os.vm_run_state(2), Some(VmRunState::Queued));
+        }
         drop(os);
 
         task.abort();

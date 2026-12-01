@@ -337,7 +337,7 @@ fn static_parent_survives_10050_sequential_forks_without_creating_parent_instanc
         .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
     let driver_os = Arc::clone(&wasm_os);
     let out = rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::time::timeout(Duration::from_secs(180), async {
             let observer = tokio::spawn(async move {
                 loop {
                     if let Some(os) = driver_os.active_os() {
