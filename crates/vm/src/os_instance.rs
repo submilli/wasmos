@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc};
+use wasmos_hostmem::Reservation;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::clock::Clock;
 use wasmos_kernel::crash::CrashFrame;
@@ -34,7 +35,7 @@ use crate::process_vm::ProcessVm;
 use crate::run_queue::{OsRunQueue, VmRunState};
 use crate::state::{StoreData, StoreResourceLimits};
 pub(crate) use crate::vm_handles::PendingDlfcn;
-use crate::vm_handles::OsVmHandles;
+use crate::vm_handles::{OsVmHandles, ProcessVmHandles};
 
 /// One isolated guest operating-system instance (`docs/arch.md` §1, §3.2, §3.4, §4.2, §4.4, §12.1).
 ///
@@ -409,19 +410,14 @@ impl Os {
         self.compile_cached_arc(wasm_bytes)
     }
 
-    pub(crate) fn set_process_vm(
-        &self,
-        pid: i32,
-        store_id: u64,
-        mem: Memory,
-        slice_state: Arc<ActiveSliceState>,
-        modules: Vec<ProcessModuleEntry>,
-    ) {
-        let mut h = self
-            .vm_handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        h.set_process_vm(pid, store_id, mem, slice_state, modules);
+    pub(crate) fn set_process_vm(&self, pid: i32, handles: ProcessVmHandles) {
+        self.lock_handles().set_process_vm(pid, handles);
+    }
+
+    /// The `hostmem` reservation backing `pid`'s linear memory (`docs/arch.md` §6.2).
+    #[must_use]
+    pub(crate) fn process_reservation(&self, pid: i32) -> Option<Arc<Reservation>> {
+        self.lock_handles().reservations.get(&pid)?.upgrade()
     }
 
     #[must_use]

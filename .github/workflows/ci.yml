@@ -19,6 +19,32 @@ jobs:
       - name: Verify committed binary fixtures
         run: python3 scripts/check-fixtures.py --require-sha256-digest
 
+  # `wasmos-hostmem` has a Windows backend that ships in the Windows release but that no other
+  # job in this workflow builds. Lint and test it there.
+  hostmem-windows:
+    name: hostmem lint & test (windows-x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: hostmem-windows-x86_64
+
+      - name: Vendor and patch Wasmtime
+        shell: bash
+        run: python scripts/apply-wasmtime-patch.py
+
+      - name: Lint hostmem with clippy
+        run: cargo clippy -p wasmos-hostmem --all-targets --features wasmtime -- -D warnings
+
+      - name: Run hostmem tests
+        run: cargo test -p wasmos-hostmem --features wasmtime
+
   kernel:
     name: Build, lint, test & conformance (${{ matrix.target }})
     runs-on: ${{ matrix.os }}

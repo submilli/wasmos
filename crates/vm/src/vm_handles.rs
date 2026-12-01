@@ -6,8 +6,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+use wasmos_hostmem::Reservation;
 use wasmos_kernel::crash::CrashFrame;
 use wasmtime::{Global, Memory};
 
@@ -34,6 +35,16 @@ pub(crate) enum PendingDlfcn {
     },
 }
 
+/// The handles a new `ProcessVm` registers for its process.
+pub(crate) struct ProcessVmHandles {
+    pub(crate) store_id: u64,
+    pub(crate) memory: Memory,
+    /// The `hostmem` reservation backing `memory` (`docs/arch.md` §6.2).
+    pub(crate) reservation: Option<Arc<Reservation>>,
+    pub(crate) slice_state: Arc<ActiveSliceState>,
+    pub(crate) modules: Vec<ProcessModuleEntry>,
+}
+
 /// Leaf VM step-handle index synchronized with `ProcessVm` lifecycles so synchronous host
 /// callbacks (`Caller<'_, StoreData>`) can resolve a process's `Memory`, loaded `Module` list,
 /// symbolized backtrace cache, or thread's `__stack_pointer` without storing VM tables inside
@@ -43,6 +54,8 @@ pub(crate) struct OsVmHandles {
     pub(crate) process_stores: BTreeMap<i32, u64>,
     pub(crate) store_instances: BTreeMap<u64, usize>,
     pub(crate) memories: BTreeMap<i32, Memory>,
+    /// Weak, so a process's `Store` stays the only owner of its host mapping (Invariant I8).
+    pub(crate) reservations: BTreeMap<i32, Weak<Reservation>>,
     pub(crate) process_slices: BTreeMap<i32, Arc<ActiveSliceState>>,
     pub(crate) process_modules: BTreeMap<i32, Vec<ProcessModuleEntry>>,
     pub(crate) backtrace_caches: BTreeMap<i32, ProcessBacktraceCache>,
@@ -52,18 +65,15 @@ pub(crate) struct OsVmHandles {
 }
 
 impl OsVmHandles {
-    pub(crate) fn set_process_vm(
-        &mut self,
-        pid: i32,
-        store_id: u64,
-        mem: Memory,
-        slice_state: Arc<ActiveSliceState>,
-        modules: Vec<ProcessModuleEntry>,
-    ) {
-        self.process_stores.insert(pid, store_id);
-        self.memories.insert(pid, mem);
-        self.process_slices.insert(pid, slice_state);
-        self.process_modules.insert(pid, modules);
+    pub(crate) fn set_process_vm(&mut self, pid: i32, handles: ProcessVmHandles) {
+        self.process_stores.insert(pid, handles.store_id);
+        self.memories.insert(pid, handles.memory);
+        match handles.reservation {
+            Some(reservation) => self.reservations.insert(pid, Arc::downgrade(&reservation)),
+            None => self.reservations.remove(&pid),
+        };
+        self.process_slices.insert(pid, handles.slice_state);
+        self.process_modules.insert(pid, handles.modules);
         self.backtrace_caches.remove(&pid);
     }
 
@@ -71,6 +81,7 @@ impl OsVmHandles {
         if self.process_stores.get(&pid) == Some(&store_id) {
             self.process_stores.remove(&pid);
             self.memories.remove(&pid);
+            self.reservations.remove(&pid);
             self.process_slices.remove(&pid);
             self.process_modules.remove(&pid);
             self.backtrace_caches.remove(&pid);

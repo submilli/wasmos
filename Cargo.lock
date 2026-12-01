@@ -1323,6 +1323,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmos-hostmem"
+version = "0.2.9"
+dependencies = [
+ "libc",
+ "wasmtime",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "wasmos-kernel"
 version = "0.2.9"
 dependencies = [
@@ -1358,6 +1367,7 @@ dependencies = [
  "tokio",
  "wasmos-abi",
  "wasmos-cwasm",
+ "wasmos-hostmem",
  "wasmos-kernel",
  "wasmtime",
 ]

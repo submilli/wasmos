@@ -499,6 +499,29 @@ index 568825a..8042868 100644
          #[cfg(feature = "component-model-async")]
          if self.concurrency_support() {
              let unwind = self.unwinder();
+diff --git a/src/runtime/trampoline/memory.rs b/src/runtime/trampoline/memory.rs
+index 71c8883..6a0543c 100644
+--- a/src/runtime/trampoline/memory.rs
++++ b/src/runtime/trampoline/memory.rs
+@@ -50,9 +50,17 @@ pub async fn create_memory(
+     // associated with external objects. The configured instance allocator
+     // should only be used when creating module instances as we don't want host
+     // objects to count towards instance limits.
++    //
++    // The on-demand allocator is given the engine's custom memory creator, if
++    // any, so that a host-created `Memory` is backed by the same embedder-owned
++    // mapping as a memory defined by a module.
+     let allocator = SingleMemoryInstance {
+         preallocation,
+-        ondemand: OnDemandInstanceAllocator::default(),
++        ondemand: OnDemandInstanceAllocator::new(
++            store.engine().config().mem_creator.clone(),
++            0,
++            false,
++        ),
+     };
+     unsafe {
+         store
 diff --git a/src/runtime/vm/libcalls.rs b/src/runtime/vm/libcalls.rs
 index b8d9f63..e6f65c8 100644
 --- a/src/runtime/vm/libcalls.rs

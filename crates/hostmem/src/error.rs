@@ -1,0 +1,88 @@
+//! Error type shared by every `hostmem` entry point.
+
+use std::fmt;
+use std::io;
+
+use crate::access::{Access, PageState};
+
+/// Why a `hostmem` operation was refused or failed.
+///
+/// Every variant except [`HostMemError::Host`] is a range or state check that failed before any
+/// host call was made, so the reservation is unchanged.
+#[derive(Debug)]
+pub enum HostMemError {
+    /// The requested reservation geometry is not representable.
+    InvalidSpec(&'static str),
+    /// `offset` or `len` is not a multiple of the reservation's page size.
+    Unaligned {
+        offset: usize,
+        len: usize,
+        page_size: usize,
+    },
+    /// `[offset, offset + len)` overflows or does not lie inside the reservation.
+    OutOfRange {
+        offset: usize,
+        len: usize,
+        size: usize,
+    },
+    /// `commit` found a page that is already committed (at byte `offset`).
+    AlreadyCommitted { offset: usize },
+    /// `protect` found a page that is not committed (at byte `offset`).
+    NotCommitted { offset: usize },
+    /// `check_access` found a page without the required access. `offset` is the first byte of
+    /// the checked range that lacks it.
+    AccessDenied {
+        offset: usize,
+        required: Access,
+        actual: PageState,
+    },
+    /// The host refused the operation (for example `ENOMEM` from `mmap` or `mprotect`).
+    Host {
+        op: &'static str,
+        source: io::Error,
+    },
+}
+
+impl fmt::Display for HostMemError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSpec(why) => write!(f, "invalid reservation spec: {why}"),
+            Self::Unaligned {
+                offset,
+                len,
+                page_size,
+            } => write!(
+                f,
+                "range (offset {offset:#x}, len {len:#x}) is not aligned to the {page_size:#x}-byte page"
+            ),
+            Self::OutOfRange { offset, len, size } => write!(
+                f,
+                "range (offset {offset:#x}, len {len:#x}) is outside the {size:#x}-byte reservation"
+            ),
+            Self::AlreadyCommitted { offset } => {
+                write!(f, "page at offset {offset:#x} is already committed")
+            }
+            Self::NotCommitted { offset } => {
+                write!(f, "page at offset {offset:#x} is not committed")
+            }
+            Self::AccessDenied {
+                offset,
+                required,
+                actual,
+            } => write!(
+                f,
+                "offset {offset:#x} requires {required:?} access but the page is {actual:?}"
+            ),
+            Self::Host { op, source } => write!(f, "host {op} failed: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for HostMemError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Host { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}

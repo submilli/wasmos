@@ -179,6 +179,7 @@ fn wasmtime_patch_matches_arch_15_and_vm_uses_sync_limiter_and_thread_pool() {
         "src/runtime/store/async_.rs",
         "src/runtime/store/data.rs",
         "src/runtime/store/gc.rs",
+        "src/runtime/trampoline/memory.rs",
         "src/runtime/vm/libcalls.rs",
         "src/runtime/vm/memory.rs",
         "src/runtime/vm/traphandlers.rs",

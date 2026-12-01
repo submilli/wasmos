@@ -1,0 +1,79 @@
+//! `wasmos-hostmem`: the host mappings behind guest address spaces (`docs/arch.md` §6.2, §11.2).
+//!
+//! A [`Reservation`] is `TASK_SIZE` bytes of host address space with nothing accessible. The
+//! kernel makes guest pages usable with [`Reservation::commit`], changes their access with
+//! [`Reservation::protect`], and returns them to the host with [`Reservation::decommit`]. A
+//! per-page permission table records the result, and [`Reservation::check_access`] is the check
+//! host code makes before it copies to or from guest memory.
+//!
+//! The crate knows nothing about kernel policy: no VMAs, no accounting, no errno. It answers
+//! one question for every request, namely whether the range lies inside a reservation it
+//! created, and then does exactly what was asked.
+//!
+//! With the `wasmtime` feature, [`HostMemoryCreator`] plugs reservations into the engine's
+//! memory-creator hook, so every linear memory the engine allocates is a `Reservation`.
+//!
+//! # `unsafe` policy
+//!
+//! This is the one crate in the workspace where `unsafe` is allowed (`docs/arch.md` I9). It is
+//! kept honest by these rules, which `crates/vm/tests/architecture_guards.rs` checks:
+//!
+//! 1. **Opt-in per module.** `unsafe_code` is denied crate-wide and re-allowed, by name, on the
+//!    modules listed below. Everything else, including all range arithmetic
+//!    ([`layout`](crate::layout)) and the commit/protect/decommit state machine
+//!    ([`reservation`](crate::reservation)), is safe code.
+//!
+//!    | Module | What needs `unsafe` |
+//!    |---|---|
+//!    | `sys` (and its `unix`/`windows` backends) | the host virtual-memory calls |
+//!    | `backing` | viewing the table's bytes as `&[AtomicU8]` |
+//!    | `creator` (feature `wasmtime`) | the engine's `unsafe trait`s |
+//!
+//! 2. **Every `unsafe` block and `unsafe impl` carries a `// SAFETY:` comment**, and every
+//!    `unsafe fn` a `# Safety` section. One block holds one unsafe operation. Clippy enforces
+//!    all three (`undocumented_unsafe_blocks`, `multiple_unsafe_ops_per_block`,
+//!    `missing_safety_doc`), together with `unsafe_op_in_unsafe_fn`.
+//! 3. **The public API is safe and validates everything.** No public function takes a raw
+//!    pointer to dereference or trusts a caller-supplied range. A range that is unaligned,
+//!    overflows, or leaves the reservation is refused before any host call.
+//! 4. **Raw pointers do not cross module boundaries as capabilities.** `sys::Mapping` owns its
+//!    region and re-checks every range itself; `Backing` owns the mapping and refuses any
+//!    operation that would touch the permission table.
+//! 5. **No references into guest memory.** The crate never forms a `&[u8]` or `&mut [u8]` over
+//!    the data range (`docs/arch.md` I6). The only slice it creates is the table of atomics.
+//! 6. **The table never promises more than the host grants.** Access is granted on the host
+//!    first and recorded second; it is removed from the table first and on the host second.
+//!
+//! What the type system cannot express is stated on [`Reservation`]: removing access from a
+//! range is memory-safe in itself, but host code that touches the range afterwards without
+//! checking the table takes a fatal host fault. That is why the kernel reaches guest memory
+//! only through `GuestMem`.
+
+#![deny(unsafe_code)]
+
+mod access;
+#[allow(unsafe_code)]
+mod backing;
+#[cfg(feature = "wasmtime")]
+#[allow(unsafe_code)]
+mod creator;
+mod error;
+mod layout;
+mod registry;
+mod reservation;
+#[allow(unsafe_code)]
+mod sys;
+
+pub use access::{Access, PERM_COMMITTED, PERM_READ, PERM_WRITE, PageState};
+#[cfg(feature = "wasmtime")]
+pub use creator::HostMemoryCreator;
+pub use error::HostMemError;
+pub use layout::ReservationSpec;
+pub use registry::ReservationRegistry;
+pub use reservation::Reservation;
+
+/// The host page size in bytes: the smallest granule a [`ReservationSpec`] may use.
+#[must_use]
+pub fn host_page_size() -> usize {
+    sys::host_page_size()
+}

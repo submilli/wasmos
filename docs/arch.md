@@ -328,6 +328,17 @@ The kernel owns the host mapping behind each linear memory, through `hostmem`. T
 - So `PROT_NONE`, read-only mappings, guard pages and the null page are enforced for Wasm code. A stray access becomes `SIGSEGV` for that process.
 - A sparse layout costs nothing, because unmapped ranges cannot be touched.
 
+`hostmem` records the state of every guest page in a **permission table**: one byte per 64 KiB page, kept in the same host mapping as the address space, below a guard.
+
+| Page state | Meaning |
+|---|---|
+| reserved | address space only: no content, no access |
+| committed, no access | holds content; a touch faults |
+| committed, read / read-write | usable |
+
+- `commit` turns reserved pages into zero-filled committed pages. `protect` changes the access of committed pages and keeps their content. `decommit` discards the content and returns the pages to the host.
+- **The table never records more access than the host grants.** Access is granted on the host first and recorded second, and taken away in the opposite order. A check against the table followed by a copy therefore cannot fault, provided the address space is not changed in between.
+
 Two things are needed to make this safe, and both are part of the Wasmtime fork ([section 15](#15-wasmtime-integration)):
 
 1. **Bulk memory instructions must become fault-safe.** `memory.copy`, `memory.fill` and `memory.init` are host calls or unchecked inline copies; over a protected page they kill the host process today **[E2]**. They must consult the memory's permission table and trap.
@@ -335,7 +346,7 @@ Two things are needed to make this safe, and both are part of the Wasmtime fork 
 
 Protection changes are safe from races because only the owning process can change its own address space, and it does so while its VM is held by one vCPU.
 
-Until the fork changes land, the memory runs in **flat mode**: the accessible range is contiguous from zero, protections are recorded but not enforced for Wasm code, `PROT_EXEC` mappings are refused, and accounting is by extent. Flat mode is a bring-up state, not the target.
+Until the fork changes land, the memory runs in **flat mode**: the accessible range is contiguous from zero, protections are recorded but not enforced for Wasm code, `PROT_EXEC` mappings are refused, and accounting is by extent. The memory is already a `hostmem` reservation of `TASK_SIZE`: the range up to the current size is committed read-write and everything above it is reserved. Flat mode is a bring-up state, not the target.
 
 ### 6.3 What is charged
 
@@ -688,6 +699,11 @@ The one crate allowed `unsafe` (I9). It:
 - provides race-tolerant copies and atomic word operations on guest memory.
 
 Its surface is small, it has no knowledge of kernel policy, and every entry point validates that the range lies inside a live reservation it created.
+
+- `unsafe` is denied crate-wide and re-allowed module by module: the host calls, the view of the permission table, and the engine's memory-creator traits. Range arithmetic and the page-state logic are safe code. The rules are in the crate's top-level documentation and are checked by the architecture guards.
+- The public API is safe. It takes offsets into a reservation, never pointers.
+- One thing the type system cannot express: taking access away from a range is memory-safe in itself, but host code that touches the range afterwards without checking the table takes a fatal host fault. This is why kernel code reaches guest memory only through `GuestMem` ([5.3](#53-guestmem)).
+- The engine glue is an optional feature of the crate, so the rest builds and is tested without Wasmtime.
 
 ### 11.3 Kernel access under sharing
 

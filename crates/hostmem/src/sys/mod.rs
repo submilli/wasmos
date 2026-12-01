@@ -1,0 +1,240 @@
+//! The host virtual-memory primitives behind a [`Mapping`]: reserve, commit, protect, decommit
+//! and release. This module and its platform backends hold every host call the crate makes.
+//!
+//! The backends expose `unsafe fn`s over raw pointers. [`Mapping`] is the safe wrapper: it owns
+//! one reserved region, and every method re-checks that the range it is given is host-page
+//! aligned and inside that region before it reaches a backend.
+
+use std::io;
+use std::ptr::NonNull;
+use std::sync::OnceLock;
+
+use crate::access::Access;
+use crate::layout::is_aligned;
+
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod imp;
+
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod imp;
+
+#[cfg(not(any(unix, windows)))]
+compile_error!("wasmos-hostmem supports Unix and Windows hosts only");
+
+#[cfg(test)]
+pub(crate) mod probe;
+
+/// The host page size in bytes.
+pub(crate) fn host_page_size() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(imp::page_size)
+}
+
+/// One reserved region of host address space, released on drop.
+#[derive(Debug)]
+pub(crate) struct Mapping {
+    base: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: `Mapping` owns its region outright and holds no thread-affine state; the host calls it
+// makes are thread-safe. Callers serialise operations that must not interleave.
+unsafe impl Send for Mapping {}
+// SAFETY: every method takes `&self` and only issues thread-safe host calls on the owned region.
+unsafe impl Sync for Mapping {}
+
+impl Mapping {
+    /// Reserves `len` bytes of address space with nothing accessible. `len` must be a non-zero
+    /// multiple of the host page size.
+    pub(crate) fn reserve(len: usize) -> io::Result<Self> {
+        if len == 0 || !is_aligned(len, host_page_size()) {
+            return Err(invalid("reservation length is not a non-zero host-page multiple"));
+        }
+        let base = imp::reserve(len)?;
+        Ok(Self { base, len })
+    }
+
+    /// First byte of the region.
+    pub(crate) const fn base(&self) -> NonNull<u8> {
+        self.base
+    }
+
+    /// Pointer to `offset` bytes into the region. `offset` must not exceed the region length;
+    /// larger values are clamped to one past the end.
+    pub(crate) fn ptr_at(&self, offset: usize) -> NonNull<u8> {
+        let clamped = offset.min(self.len);
+        // SAFETY: `clamped <= self.len`, so the result is inside the owned region or one past
+        // its end, and the region does not wrap the address space.
+        unsafe { self.base.add(clamped) }
+    }
+
+    /// Makes fresh pages in `[offset, offset + len)` usable with `access`. The pages must be
+    /// reserved and not committed; they read as zeros.
+    pub(crate) fn commit(&self, offset: usize, len: usize, access: Access) -> io::Result<()> {
+        let Some(ptr) = self.sub_range(offset, len)? else {
+            return Ok(());
+        };
+        // SAFETY: `sub_range` proved `[ptr, ptr + len)` is a host-page-aligned range inside the
+        // region this `Mapping` reserved and still owns.
+        unsafe { imp::commit(ptr, len, access) }
+    }
+
+    /// Changes the access of committed pages in `[offset, offset + len)`, keeping their content.
+    pub(crate) fn protect(&self, offset: usize, len: usize, access: Access) -> io::Result<()> {
+        let Some(ptr) = self.sub_range(offset, len)? else {
+            return Ok(());
+        };
+        // SAFETY: as in `commit`; `sub_range` validated the range against the owned region.
+        unsafe { imp::protect(ptr, len, access) }
+    }
+
+    /// Discards the content of `[offset, offset + len)` and removes all access. The pages go
+    /// back to the host and read as zeros when committed again.
+    pub(crate) fn decommit(&self, offset: usize, len: usize) -> io::Result<()> {
+        let Some(ptr) = self.sub_range(offset, len)? else {
+            return Ok(());
+        };
+        // SAFETY: as in `commit`; `sub_range` validated the range against the owned region.
+        unsafe { imp::decommit(ptr, len) }
+    }
+
+    /// Validates a range and returns its first byte, or `None` when it is empty.
+    fn sub_range(&self, offset: usize, len: usize) -> io::Result<Option<NonNull<u8>>> {
+        let page = host_page_size();
+        if !is_aligned(offset, page) || !is_aligned(len, page) {
+            return Err(invalid("range is not host-page aligned"));
+        }
+        match offset.checked_add(len) {
+            Some(end) if end <= self.len => {}
+            _ => return Err(invalid("range is outside the mapping")),
+        }
+        Ok((len != 0).then(|| self.ptr_at(offset)))
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: `base`/`len` are exactly the region `imp::reserve` returned, released once.
+        // Nothing can still point into it: every pointer handed out is tied to an owner that
+        // keeps this `Mapping` alive.
+        unsafe { imp::release(self.base, self.len) }
+    }
+}
+
+fn invalid(why: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, why)
+}
+
+#[cfg(test)]
+#[allow(clippy::panic, clippy::arithmetic_side_effects)]
+mod tests {
+    use super::probe::{host_access, peek, poke};
+    use super::*;
+
+    fn reserve(pages: usize) -> Mapping {
+        Mapping::reserve(pages * host_page_size()).unwrap_or_else(|e| panic!("reserve: {e}"))
+    }
+
+    fn is_invalid_input(res: io::Result<()>) -> bool {
+        res.is_err_and(|e| e.kind() == io::ErrorKind::InvalidInput)
+    }
+
+    #[test]
+    fn host_page_size_is_a_power_of_two() {
+        assert!(host_page_size().is_power_of_two());
+        assert!(host_page_size() >= 4096);
+    }
+
+    #[test]
+    fn reserve_rejects_zero_and_unaligned_lengths() {
+        for len in [0, 1, host_page_size() + 1] {
+            let err = Mapping::reserve(len).err().map(|e| e.kind());
+            assert_eq!(err, Some(io::ErrorKind::InvalidInput), "len {len}");
+        }
+    }
+
+    #[test]
+    fn a_fresh_mapping_has_nothing_accessible() {
+        let page = host_page_size();
+        let m = reserve(4);
+        for i in 0..4 {
+            assert_eq!(host_access(m.ptr_at(i * page)), Access::None);
+        }
+    }
+
+    #[test]
+    fn every_operation_rejects_unaligned_and_out_of_bounds_ranges() {
+        let page = host_page_size();
+        let m = reserve(4);
+        let top = usize::MAX & !(page - 1);
+        let bad = [
+            (1, page),
+            (page, 1),
+            (page / 2, page),
+            (0, 5 * page),
+            (4 * page, page),
+            (5 * page, 0),
+            (3 * page, 2 * page),
+            (page, top),
+            (top, page),
+            (top, top),
+        ];
+        for (offset, len) in bad {
+            assert!(is_invalid_input(m.commit(offset, len, Access::ReadWrite)), "commit {offset:#x}+{len:#x}");
+            assert!(is_invalid_input(m.protect(offset, len, Access::Read)), "protect {offset:#x}+{len:#x}");
+            assert!(is_invalid_input(m.decommit(offset, len)), "decommit {offset:#x}+{len:#x}");
+        }
+        // Nothing above reached the host.
+        for i in 0..4 {
+            assert_eq!(host_access(m.ptr_at(i * page)), Access::None);
+        }
+        // Empty ranges are valid anywhere up to and including the end.
+        assert!(m.commit(4 * page, 0, Access::ReadWrite).is_ok());
+        assert!(m.protect(0, 0, Access::None).is_ok());
+        assert!(m.decommit(2 * page, 0).is_ok());
+    }
+
+    #[test]
+    fn commit_protect_and_decommit_change_exactly_the_requested_pages() {
+        let page = host_page_size();
+        let m = reserve(4);
+        m.commit(page, 2 * page, Access::ReadWrite)
+            .unwrap_or_else(|e| panic!("commit: {e}"));
+        let levels = |m: &Mapping| -> Vec<Access> {
+            (0..4).map(|i| host_access(m.ptr_at(i * page))).collect()
+        };
+        assert_eq!(levels(&m), [Access::None, Access::ReadWrite, Access::ReadWrite, Access::None]);
+
+        let p = m.ptr_at(page);
+        assert!(poke(p, 0xAB));
+        m.protect(page, page, Access::Read).unwrap_or_else(|e| panic!("protect: {e}"));
+        assert_eq!(levels(&m), [Access::None, Access::Read, Access::ReadWrite, Access::None]);
+        assert_eq!(peek(p), Some(0xAB), "protect keeps content");
+        assert!(!poke(p, 0xCD), "a read-only page refuses writes");
+
+        m.protect(page, page, Access::None).unwrap_or_else(|e| panic!("protect: {e}"));
+        assert_eq!(levels(&m), [Access::None, Access::None, Access::ReadWrite, Access::None]);
+        assert_eq!(peek(p), None);
+        m.protect(page, page, Access::ReadWrite).unwrap_or_else(|e| panic!("protect: {e}"));
+        assert_eq!(peek(p), Some(0xAB), "no-access pages keep content");
+
+        m.decommit(page, page).unwrap_or_else(|e| panic!("decommit: {e}"));
+        assert_eq!(levels(&m), [Access::None, Access::None, Access::ReadWrite, Access::None]);
+        m.commit(page, page, Access::ReadWrite).unwrap_or_else(|e| panic!("commit: {e}"));
+        assert_eq!(peek(p), Some(0), "decommit discards content");
+    }
+
+    #[test]
+    fn commit_with_read_or_no_access_is_honoured() {
+        let page = host_page_size();
+        let m = reserve(2);
+        m.commit(0, page, Access::Read).unwrap_or_else(|e| panic!("commit: {e}"));
+        m.commit(page, page, Access::None).unwrap_or_else(|e| panic!("commit: {e}"));
+        assert_eq!(host_access(m.ptr_at(0)), Access::Read);
+        assert_eq!(host_access(m.ptr_at(page)), Access::None);
+        assert_eq!(peek(m.ptr_at(0)), Some(0));
+        assert_eq!(peek(m.ptr_at(page)), None);
+    }
+}

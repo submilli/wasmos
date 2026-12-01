@@ -4,11 +4,12 @@ Guidelines for keeping `wasmos` modular, SOLID, and within strict crate boundari
 
 ## Crate Boundaries
 
-Dependency flow: `wasmos-abi` -> `wasmos-kernel` -> `{wasmos-vm, wasmos-oci}` -> `wasmos-cli`.
+Dependency flow: `wasmos-abi` -> `wasmos-kernel` -> `{wasmos-vm, wasmos-oci}` -> `wasmos-cli`. `wasmos-hostmem` and `wasmos-cwasm` are leaves that only `wasmos-vm` depends on.
 
 - `crates/abi` (`wasmos-abi`): ABI v2 constants, `Errno`, wire codecs (`wire.rs`), and generated `syscalls.rs`. Zero runtime dependencies.
 - `crates/kernel` (`wasmos-kernel`): **100% engine-free** Linux-compatible kernel (`vfs/`, `net/`, `fd/`, `tty/`, `signal/`, `mm.rs`, `sync.rs`, `syscall/`). **Never** add `wasmtime`, HTTP (`ureq`), or archive (`tar`, `flate2`, `zstd`) dependencies here.
-- `crates/vm` (`wasmos-vm`): The **only** crate allowed to depend on `wasmtime` (`os.rs`, `scheduler.rs`, `loader.rs`, `linker.rs`, `memory.rs`, `dylink/`, `lifecycle/`). Adapts Wasmtime onto `wasmos-kernel` via `CallerSyscallEnv`.
+- `crates/vm` (`wasmos-vm`): The Wasmtime execution layer (`os.rs`, `scheduler.rs`, `loader.rs`, `linker.rs`, `memory.rs`, `dylink/`, `lifecycle/`). Adapts Wasmtime onto `wasmos-kernel` via `CallerSyscallEnv`. Only `wasmos-vm`, `wasmos-cwasm` and `wasmos-hostmem` may depend on `wasmtime`.
+- `crates/hostmem` (`wasmos-hostmem`): The **one** crate where `unsafe` is allowed. Host address-space reservations, page commit/protect/decommit, and the per-page permission table (`reservation.rs`, `layout.rs`, `backing.rs`, `sys/`), plus the Wasmtime `MemoryCreator` behind the optional `wasmtime` feature (`creator.rs`). No kernel policy, no dependency on other workspace crates. **Never** make `wasmos-kernel` depend on it.
 - `crates/oci` (`wasmos-oci`): OCI image store, layer whiteouts, and registry client (`RegistryTransport`).
 - `crates/cli` (`wasmos-cli`): Thin `wasmos` CLI (`main.rs`, `args.rs`, `commands.rs`, `terminal.rs`). Keep runtime, kernel, and OCI internals out of the CLI.
 - `crates/wpkg` (standalone crate, excluded from workspace): Package manager (`model.rs`, `db.rs`, `archive.rs`, `oci.rs`, `transport.rs`, `ops.rs`).
@@ -20,7 +21,7 @@ Dependency flow: `wasmos-abi` -> `wasmos-kernel` -> `{wasmos-vm, wasmos-oci}` ->
 3. **Extend cleanly**:
    - File-descriptor readiness/stat/close behavior belongs in `FdOps` (`crates/kernel/src/fd/ops.rs`).
    - Syscalls belong in domain modules under `crates/kernel/src/syscall/` over `&mut dyn SyscallEnv`, dispatched via `wasmos_abi::syscalls::nr::*` constants (never raw syscall numbers) and `wasmos_abi::wire` (`AbiEncode` / `AbiDecode`).
-4. **Safety & lints (`Cargo.toml`)**: `#![forbid(unsafe_code)]` everywhere. Do not use `.unwrap()`, `.expect()`, `panic!`, `todo!`, `unimplemented!`, `unreachable!`, slice indexing (`buf[i]` -> `.get()`), or unchecked arithmetic (`+`/`-`/`*` -> `checked_*` / `saturating_*`).
+4. **Safety & lints (`Cargo.toml`)**: `#![forbid(unsafe_code)]` everywhere except `wasmos-hostmem`, which follows the `unsafe` policy at the top of `crates/hostmem/src/lib.rs`: `unsafe` only in the modules listed there (the list is mirrored in `crates/vm/tests/architecture_guards_hostmem.rs`), a `// SAFETY:` comment on every block, one unsafe operation per block, and a safe public API that validates every range. Do not use `.unwrap()`, `.expect()`, `panic!`, `todo!`, `unimplemented!`, `unreachable!`, slice indexing (`buf[i]` -> `.get()`), or unchecked arithmetic (`+`/`-`/`*` -> `checked_*` / `saturating_*`).
 
 ## Testing & Verification
 

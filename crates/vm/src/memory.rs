@@ -1,5 +1,5 @@
-//! Per-process Wasmtime linear memory allocation, kernel-block helpers, and locked
-//! [`Os`] + [`SliceGuestMem`] adapter.
+//! Per-process linear memory allocation on `hostmem` reservations, kernel-block helpers, and
+//! locked [`Os`] + [`SliceGuestMem`] adapter.
 
 #![forbid(unsafe_code)]
 
@@ -102,7 +102,9 @@ pub(crate) fn kernel_memory_grow(
 
 /// Allocates the process's `memory64` inside its dedicated `Store` (`docs/arch.md` §3.3, §6.1).
 ///
-/// Reclaimed automatically when the owning `Store` drops on process exit or `execve`.
+/// The memory is a `hostmem` reservation of `TASK_SIZE` bytes with only its first `init_pages`
+/// committed (`docs/arch.md` §6.2). It is unmapped when the owning `Store` drops on process exit
+/// or `execve`.
 pub(crate) fn allocate_process_memory(
     store: &mut Store<StoreData>,
     init_pages: u64,
@@ -122,7 +124,53 @@ pub(crate) fn allocate_process_memory(
     mem_ty.memory64(true);
     mem_ty.min(min_pages);
     let built_ty = mem_ty.build().map_err(classify_resource_error)?;
-    kernel_memory_new(store, built_ty).map_err(classify_resource_error)
+    let mem = kernel_memory_new(store, built_ty).map_err(classify_resource_error)?;
+    // The engine must have taken the memory from `hostmem`, as one reservation of `TASK_SIZE`.
+    let registry = store.data().os().host.address_spaces();
+    let Some(reservation) = registry.lookup(mem.data_ptr(&*store)) else {
+        return Err(KernelBug::Host(
+            "process memory is not a hostmem reservation: the vendored Wasmtime lacks the \
+             memory-creator change (delete vendor/ and run scripts/apply-wasmtime-patch.py)"
+                .to_string(),
+        )
+        .into());
+    };
+    let spans_task_size = u64::try_from(reservation.size()).is_ok_and(|size| size == task_size)
+        && u64::try_from(reservation.page_size()).is_ok_and(|page| page == WASM_PAGE_SIZE);
+    if !spans_task_size {
+        return Err(KernelBug::Invariant("process reservation does not span TASK_SIZE").into());
+    }
+    Ok(mem)
+}
+
+/// Host-side view of one process address space (`docs/arch.md` §6.1, §6.2; `docs/arch-plan.md`
+/// M3-02).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddressSpaceStats {
+    /// Bytes of host address space reserved for the process: its `TASK_SIZE`.
+    pub reserved_bytes: u64,
+    /// Bytes of the reservation that are committed. Everything else is inaccessible.
+    pub committed_bytes: u64,
+    /// Granule of commit and protection: the 64 KiB guest page.
+    pub page_bytes: u64,
+    /// Bytes kept inaccessible on each side of the reservation.
+    pub guard_bytes: u64,
+}
+
+impl Os {
+    /// Returns the `hostmem` reservation behind `pid`'s linear memory, or `None` if `pid` has no
+    /// live `ProcessVm`.
+    #[must_use]
+    pub fn process_address_space(&self, pid: i32) -> Option<AddressSpaceStats> {
+        let reservation = self.process_reservation(pid)?;
+        let bytes = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        Some(AddressSpaceStats {
+            reserved_bytes: bytes(reservation.size()),
+            committed_bytes: bytes(reservation.committed_bytes()),
+            page_bytes: bytes(reservation.page_size()),
+            guard_bytes: bytes(reservation.guard_before().min(reservation.guard_after())),
+        })
+    }
 }
 
 /// Runs a synchronous closure under `os`'s kernel lock with [`SliceGuestMem`] over `mem`.

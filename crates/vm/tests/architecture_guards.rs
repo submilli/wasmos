@@ -190,8 +190,8 @@ fn resolved_dependency_graph_enforces_crate_boundaries() {
                 });
             assert_eq!(
                 direct_wasmtime,
-                matches!(name, "wasmos-vm" | "wasmos-cwasm"),
-                "only `wasmos-vm` and `wasmos-cwasm` may directly depend on `wasmtime*` (found on `{name}`)"
+                matches!(name, "wasmos-vm" | "wasmos-cwasm" | "wasmos-hostmem"),
+                "only `wasmos-vm`, `wasmos-cwasm` and `wasmos-hostmem` may directly depend on `wasmtime*` (found on `{name}`)"
             );
         }
     }
@@ -247,7 +247,7 @@ fn resolved_dependency_graph_enforces_crate_boundaries() {
             !dep.starts_with("wasmtime")
                 && !matches!(
                     dep.as_str(),
-                    "ureq" | "flate2" | "zstd" | "tar" | "wasmos-vm" | "wasmos-oci"
+                    "ureq" | "flate2" | "zstd" | "tar" | "wasmos-vm" | "wasmos-oci" | "wasmos-hostmem"
                 ),
             "wasmos-kernel must not transitively depend on `{dep}` (tree: {kernel_deps:?})"
         );

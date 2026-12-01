@@ -21,7 +21,10 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use tokio::runtime::{Handle, Runtime};
 use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, PAGE_SIZE, TargetHeader};
-use wasmtime::{Config, Engine, Linker, Module, ModuleVersionStrategy, WasmBacktraceDetails};
+use wasmos_hostmem::{HostMemoryCreator, ReservationRegistry};
+use wasmtime::{
+    Config, Engine, Linker, MemoryCreator, Module, ModuleVersionStrategy, WasmBacktraceDetails,
+};
 
 use crate::backtrace::ENGINE_BACKTRACE_MAX_FRAMES;
 use crate::disk_cache::{
@@ -88,6 +91,7 @@ pub fn default_worker_count() -> usize {
 /// `.cwasm` disk cache, and the epoch ticker thread.
 pub struct Host {
     engine: Engine,
+    address_spaces: Arc<ReservationRegistry>,
     task_size: u64,
     workers: usize,
     worker_handle: Handle,
@@ -126,7 +130,7 @@ fn compute_engine_config_hash(
     module_version: &str,
 ) -> [u8; 32] {
     let mut hasher = Sha256Hasher(Sha256::new());
-    hasher.0.update(b"wasmos-engine-v6");
+    hasher.0.update(b"wasmos-engine-v7");
     hasher.0.update(module_version.as_bytes());
     hasher.0.update(task_size.to_le_bytes());
     engine.precompile_compatibility_hash().hash(&mut hasher);
@@ -299,6 +303,10 @@ impl Host {
         cfg.async_stack_size(ENGINE_ASYNC_STACK_SIZE);
         cfg.memory_reservation(task_size_bytes);
         cfg.memory_may_move(false);
+        // Every linear memory is a `hostmem` reservation the kernel owns (`docs/arch.md` §6.2).
+        let memory_creator = Arc::new(HostMemoryCreator::new());
+        let address_spaces = Arc::clone(memory_creator.registry());
+        cfg.with_host_memory(memory_creator as Arc<dyn MemoryCreator>);
         cfg.gc_heap_reservation(ENGINE_GC_HEAP_RESERVATION);
         cfg.gc_heap_may_move(false);
         cfg.module_version(ModuleVersionStrategy::Custom(module_version.to_string()))
@@ -331,6 +339,7 @@ impl Host {
 
         Ok(Self {
             engine,
+            address_spaces,
             task_size: task_size_bytes,
             workers,
             worker_handle,
@@ -347,6 +356,26 @@ impl Host {
     #[must_use]
     pub const fn task_size(&self) -> u64 {
         self.task_size
+    }
+
+    /// The `hostmem` reservations behind the linear memories this [`Host`]'s engine holds
+    /// (`docs/arch.md` §6.2; `docs/arch-plan.md` M3-02).
+    #[must_use]
+    pub(crate) fn address_spaces(&self) -> &ReservationRegistry {
+        &self.address_spaces
+    }
+
+    /// Returns the number of live `hostmem` reservations: one per process memory, plus one per
+    /// `Store` that has allocated an engine GC heap. Zero once every [`crate::Os`] is gone.
+    #[must_use]
+    pub fn live_address_spaces(&self) -> usize {
+        self.address_spaces.live_count()
+    }
+
+    /// Returns the host bytes currently committed across all live `hostmem` reservations.
+    #[must_use]
+    pub fn committed_address_space_bytes(&self) -> u64 {
+        self.address_spaces.committed_bytes()
     }
 
     /// Returns the number of host threads in this [`Host`]'s shared worker pool.

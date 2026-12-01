@@ -1,0 +1,42 @@
+[package]
+name = "wasmos-hostmem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The one unsafe crate: kernel-owned address-space reservations, page protection, and the per-page permission table"
+
+[features]
+# `wasmtime::MemoryCreator` / `wasmtime::LinearMemory` implementations over `Reservation`.
+# Off by default so the reservation core builds and tests without an engine.
+wasmtime = ["dep:wasmtime"]
+
+[dependencies]
+wasmtime = { version = "49.0", default-features = false, features = ["runtime", "std"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_SystemInformation"] }
+
+[[test]]
+name = "wasmtime_creator"
+required-features = ["wasmtime"]
+
+# `unsafe` is denied crate-wide and re-allowed module by module (see the policy in `src/lib.rs`).
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+missing_safety_doc = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"

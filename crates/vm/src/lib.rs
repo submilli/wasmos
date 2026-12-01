@@ -2,8 +2,9 @@
 //! `dylink.0` loaders, cooperative fiber scheduler, fault boundary, and `SyscallCtx` seam adapter
 //! onto `wasmos-kernel`).
 //!
-//! Upholds `docs/arch.md` §3.2, §3.5, §4.4, & §5.1: `wasmos-vm` is the *only* crate in the
-//! workspace that depends on `wasmtime`, keeping `wasmos-kernel` 100% engine-free; [`Os`] owns
+//! Upholds `docs/arch.md` §3.2, §3.5, §4.4, & §5.1: `wasmos-vm` is the crate that drives
+//! `wasmtime` (beside the two small `unsafe` boundaries `wasmos-cwasm` and `wasmos-hostmem`),
+//! keeping `wasmos-kernel` 100% engine-free; [`Os`] owns
 //! [`wasmos_kernel::state::KernelState`] behind the single per-OS kernel lock (never held across
 //! `.await` or fiber suspension, Invariant I5); and [`GuestFault`]s are strictly separated from
 //! [`KernelBug`]s so guest faults never escape the scheduler.
@@ -54,6 +55,7 @@ pub use error::{
 pub use fault::trap_to_signal;
 pub use host::{Host, default_worker_count};
 pub use loader::{extract_target_header, validate_v2_module};
+pub use memory::AddressSpaceStats;
 pub use metrics::{KernelLockGuard, SchedulerMetrics};
 pub use module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCacheStats};
 pub use os::{DEFAULT_OS_VCPUS, MAX_OS_VCPUS, Os, WasmOs};

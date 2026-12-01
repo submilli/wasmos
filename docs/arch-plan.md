@@ -124,8 +124,8 @@ Last updated: 2026-12-01. This is the only place status is recorded.
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
 | M3-01 | Address spaces as VMAs | L | Opus 5.5 | M1-03 | `done` |
-| M3-02 | `hostmem`: kernel-owned address spaces | L | Fable 5.2 | M1-08 | `ready` |
-| M3-03 | Fault-safe bulk memory operations | M | Fable 5.2 | M3-02 | `waiting` |
+| M3-02 | `hostmem`: kernel-owned address spaces | L | Fable 5.2 | M1-08 | `done` |
+| M3-03 | Fault-safe bulk memory operations | M | Fable 5.2 | M3-02 | `ready` |
 | M3-04 | Enforced protection | M | Fable 5.2 | M3-01, M3-03 | `waiting` |
 | M3-05 | Commit accounting and the limit policy | M | Opus 5.5 | M3-04 | `waiting` |
 | M3-06 | Fork by VMA | M | Opus 5.5 | M3-01, M1-09 | `ready` |
@@ -173,8 +173,8 @@ Last updated: 2026-12-01. This is the only place status is recorded.
 
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
-| M6-01 | `hostmem`: shared objects and aliasing | M | Fable 5.2 | M3-02 | `waiting` |
-| M6-02 | Race-tolerant guest memory access | M | Fable 5.2 | M3-02 | `waiting` |
+| M6-01 | `hostmem`: shared objects and aliasing | M | Fable 5.2 | M3-02 | `ready` |
+| M6-02 | Race-tolerant guest memory access | M | Fable 5.2 | M3-02 | `ready` |
 | M6-03 | Shared anonymous mappings | M | Opus 5.5 | M6-01, M3-06 | `waiting` |
 | M6-04 | Inodes in the VFS | XL | Fable 5.2 | M1-03 | `ready` |
 | M6-05 | Mappable file content | M | Opus 5.5 | M6-04, M6-01 | `waiting` |
@@ -785,6 +785,11 @@ Repo: K · Depends: M1-03 · Model: Opus 5.5
 Repo: K · Depends: M1-08 · Model: Fable 5.2
 - **Do:** Create the crate and its `unsafe` policy. Reserve `TASK_SIZE` per process through Wasmtime's memory-creator hook, with nothing accessible. Provide commit, protect, decommit, and the per-page permission table. Include the fork change that makes host-created memories use the creator.
 - **Done when:** a process memory is a `hostmem` reservation; the crate's tests cover every range check.
+- **Outcome:** done on 2026-12-01.
+  - **The crate (`crates/hostmem/src/{lib,layout,reservation,backing,access,registry,error}.rs`, `sys/{mod,unix,windows}.rs`):** a `Reservation` is one host mapping laid out as `permission table | guard | data | guard`, with nothing in the data range or the guards accessible. Pages are *reserved* or *committed* with no, read, or read-write access. `commit` makes reserved pages usable and zero-filled, `protect` changes access and keeps content, `decommit` discards content and returns the pages to the host, and `check_access` is the byte-range check `GuestMem` will make before copying (M3-04). The table is one atomic byte per page and never records more access than the host grants. Backends: `mmap`/`mprotect` on Unix (decommit remaps with `MAP_FIXED`, because `MADV_DONTNEED` does not zero on macOS) and `VirtualAlloc`/`VirtualProtect`/`VirtualFree` on Windows.
+  - **`unsafe` policy (`crates/hostmem/src/lib.rs`, `crates/hostmem/Cargo.toml`):** `unsafe_code` is denied crate-wide and re-allowed on three modules only (`sys`, `backing`, and `creator`). Range arithmetic and the commit/protect/decommit state machine are safe code. Every block has a `// SAFETY:` comment and holds one unsafe operation (`undocumented_unsafe_blocks`, `multiple_unsafe_ops_per_block`, `unsafe_op_in_unsafe_fn`). The public API is safe, takes offsets instead of pointers, and validates every range before any host call.
+  - **Engine hook and fork change (`crates/hostmem/src/creator.rs`, `patches/wasmtime-49.0.6-submilli.patch`, `crates/vm/src/{host,memory,process_vm,vm_handles}.rs`):** `HostMemoryCreator` (feature `wasmtime`) implements Wasmtime's `MemoryCreator`, so every linear memory is a reservation of `memory_reservation` (`TASK_SIZE`) bytes with a guard on both sides, in flat mode: the minimum is committed and growth commits up to the new size. The fork now passes the engine's creator to `Memory::new` (`trampoline/memory.rs`); upstream uses it only for memories a module defines. `Host` installs the creator, `allocate_process_memory` refuses a memory that is not a `TASK_SIZE` reservation, and `Os::process_address_space` / `Host::live_address_spaces` expose the result. The VM keeps only a weak handle to a process's reservation, so the `Store` stays the sole owner of the mapping (I8). The engine cache key moves to `wasmos-engine-v7` for the fork change. `scripts/apply-wasmtime-patch.py` now fails on a `vendor/` tree that predates the patch instead of silently keeping it.
+  - **Verification (`crates/hostmem/src/**` unit tests, `crates/hostmem/tests/wasmtime_creator.rs`, `crates/vm/tests/{hostmem_address_space,architecture_guards_hostmem}.rs`):** every range check (alignment, overflow, bounds, already-committed, not-committed, access-denied with the first failing byte) is tested at each layer that makes it. Tests probe the protection the host really enforces, without faulting, and compare it with the table after each operation, including 400 seeded random operations against a model and a 16 GiB reservation. The engine tests fail without the fork change. End to end, a forked child and its parent each own a `TASK_SIZE` reservation (16 GiB by default, 1 GiB when configured), `mmap` commits only in the caller's reservation, and exit unmaps it; the live count returns to zero after every OS. Guards pin `unsafe` to the listed files and `Memory::new` to one call site. Run on macOS arm64 (16 KiB host pages) when written; the Linux backend runs in the existing CI jobs and a new Windows job in `ci.yml` lints and tests the crate there. `M3-03`, `M6-01`, and `M6-02` are now `ready`.
 
 ### M3-03 · Fault-safe bulk memory operations `M`
 Repo: K · Depends: M3-02 · Model: Fable 5.2

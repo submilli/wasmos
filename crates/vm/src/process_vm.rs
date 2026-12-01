@@ -23,6 +23,7 @@ use crate::host::Host;
 use crate::loader::PreparedProcessVm;
 use crate::os::{Os, WasmOs};
 use crate::state::{DynamicProcessVm, LoadedDso, StoreBudgetLimiter, StoreData};
+use crate::vm_handles::ProcessVmHandles;
 
 const _: fn() = || {
     fn assert_send<T: Send>() {}
@@ -188,12 +189,19 @@ impl ProcessVm {
         parts.store.data_mut().set_active_task(parts.pid, parts.pid);
         let slice_state = Arc::new(ActiveSliceState::new());
         let modules = collect_process_modules(&parts.module, parts.dyn_state.as_ref());
+        let reservation = os
+            .host
+            .address_spaces()
+            .lookup(parts.memory.data_ptr(&parts.store));
         os.set_process_vm(
             parts.pid,
-            parts.store_id,
-            parts.memory,
-            Arc::clone(&slice_state),
-            modules,
+            ProcessVmHandles {
+                store_id: parts.store_id,
+                memory: parts.memory,
+                reservation,
+                slice_state: Arc::clone(&slice_state),
+                modules,
+            },
         );
         Self {
             os,

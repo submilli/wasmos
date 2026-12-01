@@ -123,7 +123,21 @@ def main() -> None:
         dst = ROOT / "vendor" / crate_dir
         patch = ROOT / patch_rel
         if dst.exists():
-            print(f"{dst} already exists; skipping copy.")
+            # A tree vendored before the patch last changed still builds, but without the
+            # newer fork changes. Refuse it instead of leaving that to a test failure.
+            env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(dst.parent))
+            current = subprocess.run(
+                ["git", "apply", "--reverse", "--check", str(patch)],
+                cwd=dst,
+                env=env,
+                capture_output=True,
+            )
+            if current.returncode != 0:
+                raise SystemExit(
+                    f"{dst} does not match {patch_rel} (the patch changed since it was vendored).\n"
+                    f"Delete {dst} and run this script again."
+                )
+            print(f"{dst} already exists and matches {patch.name}; skipping copy.")
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         src_dir = find_cached_crate_dir(crate_dir)
