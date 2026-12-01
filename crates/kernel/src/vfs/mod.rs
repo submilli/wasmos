@@ -1,5 +1,5 @@
 //! Layered POSIX Virtual Filesystem (`VFS`) routing cleanly across synthetic `/dev` (`DevFs`),
-//! `/proc` (`ProcFs`), sandboxed host bind mounts (`HostFs`), and budgeted CoW `OverlayTmpFs`.
+//! `/proc` (`ProcFs`), `/sys` (`SysFs`), sandboxed host bind mounts (`HostFs`), and budgeted CoW `OverlayTmpFs`.
 
 #![forbid(unsafe_code)]
 
@@ -13,6 +13,7 @@ pub mod host_fs;
 pub mod overlay;
 pub mod path;
 pub mod plan;
+pub mod sysfs;
 
 #[cfg(test)]
 mod async_edge_tests;
@@ -61,8 +62,19 @@ pub use self::host_fs::{
 };
 pub use self::overlay::OverlayTmpFs;
 pub use self::path::{MAX_SYMLINKS, join_clean, normalize_lexical, split_parent};
+pub use self::sysfs::{CPU_MAX_PERIOD_US, SysFs};
 use crate::budget::MemoryBudget;
 use crate::clock::Clock;
+
+fn check_ro_synth_write(norm_path: &str) -> Result<(), Errno> {
+    if SysFs::is_sys_path(norm_path) { return Err(Errno::Erofs); }
+    if ProcFs::is_proc_path(norm_path) { return Err(Errno::Eacces); }
+    Ok(())
+}
+
+fn is_ro_synth_path(norm_path: &str) -> bool {
+    ProcFs::is_proc_path(norm_path) || SysFs::is_sys_path(norm_path)
+}
 
 /// Resolved target of a VFS lookup.
 #[derive(Clone, Debug)]
@@ -126,8 +138,15 @@ impl Vfs {
     }
 
     pub fn lookup(&self, norm_path: &str, proc_view: &ProcView) -> Result<ResolvedTarget, Errno> {
-        if ProcFs::is_proc_path(norm_path) {
-            return match ProcFs::lookup(norm_path, proc_view)? {
+        let synth = if ProcFs::is_proc_path(norm_path) {
+            Some(ProcFs::lookup(norm_path, proc_view)?)
+        } else if SysFs::is_sys_path(norm_path) {
+            Some(SysFs::lookup(norm_path, proc_view)?)
+        } else {
+            None
+        };
+        if let Some(node) = synth {
+            return match node {
                 ProcNode::File(b) => Ok(ResolvedTarget::ProcFile(b)),
                 ProcNode::Dir(d) => Ok(ResolvedTarget::ProcDir(d)),
                 ProcNode::Symlink(s) => Ok(ResolvedTarget::ProcSymlink(s)),
@@ -153,58 +172,37 @@ impl Vfs {
     }
 
     pub fn stat(&self, norm_path: &str, proc_view: &ProcView) -> Result<KStat, Errno> {
-        if ProcFs::is_proc_path(norm_path) {
-            return ProcFs::stat(norm_path, proc_view);
-        }
-        if self.binds.matches(norm_path) {
-            return self.binds.stat_path(norm_path);
-        }
-        if DevFs::is_builtin(norm_path) {
-            return DevFs::stat(norm_path);
-        }
+        if ProcFs::is_proc_path(norm_path) { return ProcFs::stat(norm_path, proc_view); }
+        if SysFs::is_sys_path(norm_path) { return SysFs::stat(norm_path, proc_view); }
+        if self.binds.matches(norm_path) { return self.binds.stat_path(norm_path); }
+        if DevFs::is_builtin(norm_path) { return DevFs::stat(norm_path); }
         self.overlay.stat(norm_path)
     }
 
     pub fn readlink(&self, norm_path: &str, proc_view: &ProcView) -> Result<String, Errno> {
-        if ProcFs::is_proc_path(norm_path) {
-            return ProcFs::readlink(norm_path, proc_view);
-        }
-        if self.binds.matches(norm_path) {
-            return self.binds.readlink_path(norm_path);
-        }
-        if DevFs::is_builtin(norm_path) {
-            return DevFs::readlink(norm_path);
-        }
+        if ProcFs::is_proc_path(norm_path) { return ProcFs::readlink(norm_path, proc_view); }
+        if SysFs::is_sys_path(norm_path) { return SysFs::readlink(norm_path, proc_view); }
+        if self.binds.matches(norm_path) { return self.binds.readlink_path(norm_path); }
+        if DevFs::is_builtin(norm_path) { return DevFs::readlink(norm_path); }
         self.overlay.readlink(norm_path)
     }
 
     pub fn read_all(&self, norm_path: &str, proc_view: &ProcView) -> Result<Vec<u8>, Errno> {
-        if ProcFs::is_proc_path(norm_path) {
-            return ProcFs::read_all(norm_path, proc_view);
-        }
-        if self.binds.matches(norm_path) {
-            return self.binds.read_path_all_budgeted(norm_path).map(|(v, _)| v);
-        }
-        if DevFs::is_builtin(norm_path) {
-            return DevFs::read_all(norm_path);
-        }
+        if ProcFs::is_proc_path(norm_path) { return ProcFs::read_all(norm_path, proc_view); }
+        if SysFs::is_sys_path(norm_path) { return SysFs::read_all(norm_path, proc_view); }
+        if self.binds.matches(norm_path) { return self.binds.read_path_all_budgeted(norm_path).map(|(v, _)| v); }
+        if DevFs::is_builtin(norm_path) { return DevFs::read_all(norm_path); }
         self.overlay.read_all(norm_path)
     }
 
     /// Reads a file as a shared `Arc<[u8]>`, avoiding a full copy for unmodified base-image files.
     pub fn read_shared(&self, norm_path: &str, proc_view: &ProcView) -> Result<Arc<[u8]>, Errno> {
-        if ProcFs::is_proc_path(norm_path) {
-            return ProcFs::read_all(norm_path, proc_view).map(Arc::from);
-        }
+        if ProcFs::is_proc_path(norm_path) { return ProcFs::read_all(norm_path, proc_view).map(Arc::from); }
+        if SysFs::is_sys_path(norm_path) { return SysFs::read_all(norm_path, proc_view).map(Arc::from); }
         if self.binds.matches(norm_path) {
-            return self
-                .binds
-                .read_path_all_budgeted(norm_path)
-                .map(|(v, _)| Arc::from(v));
+            return self.binds.read_path_all_budgeted(norm_path).map(|(v, _)| Arc::from(v));
         }
-        if DevFs::is_builtin(norm_path) {
-            return DevFs::read_all(norm_path).map(Arc::from);
-        }
+        if DevFs::is_builtin(norm_path) { return DevFs::read_all(norm_path).map(Arc::from); }
         self.overlay.read_shared(norm_path)
     }
 
@@ -215,18 +213,12 @@ impl Vfs {
         max_len: usize,
         proc_view: &ProcView,
     ) -> Result<Vec<u8>, Errno> {
-        if ProcFs::is_proc_path(norm_path) {
-            return ProcFs::read_at(norm_path, offset, max_len, proc_view);
-        }
+        if ProcFs::is_proc_path(norm_path) { return ProcFs::read_at(norm_path, offset, max_len, proc_view); }
+        if SysFs::is_sys_path(norm_path) { return SysFs::read_at(norm_path, offset, max_len, proc_view); }
         if self.binds.matches(norm_path) {
-            return self
-                .binds
-                .read_path_at_budgeted(norm_path, offset, max_len)
-                .map(|(v, _)| v);
+            return self.binds.read_path_at_budgeted(norm_path, offset, max_len).map(|(v, _)| v);
         }
-        if DevFs::is_builtin(norm_path) {
-            return DevFs::read_at(norm_path, offset, max_len);
-        }
+        if DevFs::is_builtin(norm_path) { return DevFs::read_at(norm_path, offset, max_len); }
         self.overlay.read_at(norm_path, offset, max_len)
     }
 
@@ -237,9 +229,7 @@ impl Vfs {
         truncate: bool,
         exclusive: bool,
     ) -> Result<(), Errno> {
-        if norm_path.starts_with("/proc") {
-            return Err(Errno::Eacces);
-        }
+        check_ro_synth_write(norm_path)?;
         if self.binds.matches(norm_path) {
             return self.binds.ensure_file(norm_path, truncate, exclusive);
         }
@@ -265,9 +255,7 @@ impl Vfs {
         data: &[u8],
         append: bool,
     ) -> Result<(usize, u64), Errno> {
-        if norm_path.starts_with("/proc") {
-            return Err(Errno::Eacces);
-        }
+        check_ro_synth_write(norm_path)?;
         if self.binds.matches(norm_path) {
             let limit = self.overlay.budget_limit();
             return self.binds.write_path_at(norm_path, offset, data, append, limit);
@@ -279,6 +267,7 @@ impl Vfs {
     }
 
     pub fn truncate_file(&mut self, norm_path: &str, length: u64) -> Result<(), Errno> {
+        check_ro_synth_write(norm_path)?;
         if length > self.overlay.budget_limit() {
             return Err(Errno::Enospc);
         }
@@ -292,9 +281,7 @@ impl Vfs {
     }
 
     pub fn mkdir(&mut self, norm_path: &str, mode: u32) -> Result<(), Errno> {
-        if norm_path.starts_with("/proc") {
-            return Err(Errno::Eacces);
-        }
+        check_ro_synth_write(norm_path)?;
         if self.binds.matches(norm_path) {
             return self.binds.mkdir_path(norm_path, mode);
         }
@@ -306,7 +293,7 @@ impl Vfs {
 
     pub fn unlink(&mut self, norm_path: &str, remove_dir: bool) -> Result<(), Errno> {
         if norm_path == "/"
-            || norm_path.starts_with("/proc")
+            || is_ro_synth_path(norm_path)
             || norm_path.starts_with("/dev")
             || self.binds.is_mount_or_ancestor(norm_path)
         {
@@ -321,7 +308,7 @@ impl Vfs {
     /// Moves an open regular VFS file to `/.unlinked/<ino>` until the last `fd` closes.
     pub fn move_to_unlinked(&mut self, norm_path: &str) -> Result<String, Errno> {
         if norm_path == "/"
-            || norm_path.starts_with("/proc")
+            || is_ro_synth_path(norm_path)
             || norm_path.starts_with("/dev")
             || self.binds.is_mount_or_ancestor(norm_path)
         {
@@ -342,8 +329,8 @@ impl Vfs {
     pub fn rename(&mut self, old_norm: &str, new_norm: &str) -> Result<(), Errno> {
         if old_norm == "/"
             || new_norm == "/"
-            || old_norm.starts_with("/proc")
-            || new_norm.starts_with("/proc")
+            || is_ro_synth_path(old_norm)
+            || is_ro_synth_path(new_norm)
             || self.binds.is_mount_or_ancestor(old_norm)
             || self.binds.is_mount_or_ancestor(new_norm)
         {
@@ -364,9 +351,7 @@ impl Vfs {
     }
 
     pub fn symlink(&mut self, target: &str, link_norm: &str) -> Result<(), Errno> {
-        if link_norm.starts_with("/proc") {
-            return Err(Errno::Eacces);
-        }
+        check_ro_synth_write(link_norm)?;
         if self.binds.matches(link_norm) {
             return self.binds.symlink_path(target, link_norm);
         }
@@ -379,8 +364,8 @@ impl Vfs {
     pub fn link(&mut self, old_norm: &str, new_norm: &str) -> Result<(), Errno> {
         if old_norm == "/"
             || new_norm == "/"
-            || old_norm.starts_with("/proc")
-            || new_norm.starts_with("/proc")
+            || is_ro_synth_path(old_norm)
+            || is_ro_synth_path(new_norm)
             || self.binds.is_mount_root(old_norm)
             || self.binds.is_mount_root(new_norm)
         {
@@ -398,6 +383,7 @@ impl Vfs {
     }
 
     pub fn chmod(&mut self, norm_path: &str, new_mode: u32) -> Result<(), Errno> {
+        check_ro_synth_write(norm_path)?;
         if self.binds.matches(norm_path) {
             return self.binds.chmod_path(norm_path, true);
         }
@@ -413,9 +399,7 @@ impl Vfs {
         atime: Option<(i64, i64)>,
         mtime: Option<(i64, i64)>,
     ) -> Result<(), Errno> {
-        if norm_path.starts_with("/proc") {
-            return Err(Errno::Eacces);
-        }
+        check_ro_synth_write(norm_path)?;
         if self.binds.matches(norm_path) {
             return self.binds.chmod_path(norm_path, false);
         }
@@ -426,7 +410,8 @@ impl Vfs {
     }
 
     pub fn create_unix_socket(&mut self, norm_path: &str, mode: u32) -> Result<(), Errno> {
-        if norm_path.starts_with("/proc") || norm_path.starts_with("/dev") {
+        check_ro_synth_write(norm_path)?;
+        if norm_path.starts_with("/dev") {
             return Err(Errno::Eacces);
         }
         if self.binds.matches(norm_path) {
@@ -436,7 +421,8 @@ impl Vfs {
     }
 
     pub fn create_fifo(&mut self, norm_path: &str, mode: u32, pipe_id: u32) -> Result<(), Errno> {
-        if norm_path.starts_with("/proc") || norm_path.starts_with("/dev") { return Err(Errno::Eacces); }
+        check_ro_synth_write(norm_path)?;
+        if norm_path.starts_with("/dev") { return Err(Errno::Eacces); }
         if self.binds.matches(norm_path) { return Err(Errno::Eopnotsupp); }
         self.overlay.create_fifo(norm_path, mode, pipe_id)
     }
@@ -444,9 +430,8 @@ impl Vfs {
     pub fn drain_dropped_fifos(&mut self) -> Vec<u32> { self.overlay.drain_dropped_fifos() }
 
     pub fn readdir(&self, norm_path: &str, proc_view: &ProcView) -> Result<Vec<DirEntry>, Errno> {
-        if ProcFs::is_proc_path(norm_path) {
-            return ProcFs::readdir(norm_path, proc_view);
-        }
+        if ProcFs::is_proc_path(norm_path) { return ProcFs::readdir(norm_path, proc_view); }
+        if SysFs::is_sys_path(norm_path) { return SysFs::readdir(norm_path, proc_view); }
         if self.binds.matches(norm_path) {
             return self.binds.readdir_path(norm_path);
         }

@@ -185,6 +185,7 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
     );
     let mut kernel = KernelState {
         budget: Arc::clone(&wasm_os.budget),
+        vcpu_count: wasm_os.vcpus,
         boot_instant: wasm_os.clock.now_instant(),
         clock: Arc::clone(&wasm_os.clock),
         vfs,

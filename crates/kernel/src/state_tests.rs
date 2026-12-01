@@ -22,6 +22,7 @@ pub(crate) fn test_kernel_state() -> KernelState {
     let net_wakes = NetWakeQueue::new();
     KernelState {
         budget: Arc::clone(&budget),
+        vcpu_count: 1,
         boot_instant: Instant::now(),
         clock: Arc::new(crate::clock::HostClock::new()),
         vfs: Vfs::from_base_image(&BaseImage::new(), Arc::clone(&budget)),

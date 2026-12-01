@@ -239,9 +239,24 @@ pub fn sys_sched_yield(_ctx: &mut SyscallCtx<'_>) -> SyscallOutcome {
     SyscallOutcome::Control(SyscallControl::Yield)
 }
 
-/// `SYS_sched_setparam` / `SYS_sched_setscheduler` / `SYS_sched_getscheduler` / `SYS_sched_setaffinity`.
+/// `SYS_sched_setparam` / `SYS_sched_setscheduler` / `SYS_sched_getscheduler` / priority bounds.
 pub fn sys_sched_noop(_ctx: &SyscallCtx<'_>) -> SyscallOutcome {
     SyscallOutcome::ok(0)
+}
+
+fn cpu_mask_word(nr_cpus: usize, word_idx: usize) -> u64 {
+    let base = word_idx.saturating_mul(64);
+    let rem = nr_cpus.saturating_sub(base);
+    if rem >= 64 {
+        u64::MAX
+    } else if rem == 0 {
+        0
+    } else {
+        1_u64
+            .checked_shl(u32::try_from(rem).unwrap_or(0))
+            .unwrap_or(0)
+            .saturating_sub(1)
+    }
 }
 
 /// `SYS_sched_getparam(pid, param_ptr)`.
@@ -262,15 +277,15 @@ pub fn sys_sched_getparam(ctx: &mut SyscallCtx<'_>, pid: i32, param_ptr: u64) ->
     res.into()
 }
 
-/// `SYS_sched_getaffinity(pid, cpusetsize, mask_ptr)`.
-pub fn sys_sched_getaffinity(
+/// `SYS_sched_setaffinity(pid, cpusetsize, mask_ptr)`.
+pub fn sys_sched_setaffinity(
     ctx: &mut SyscallCtx<'_>,
     pid: i32,
     cpusetsize: u64,
     mask_ptr: u64,
 ) -> SyscallOutcome {
     let res = (|| -> Result<i64, Errno> {
-        if pid < 0 || cpusetsize < 8 {
+        if pid < 0 {
             return Err(Errno::Einval);
         }
         if pid > 0
@@ -279,8 +294,66 @@ pub fn sys_sched_getaffinity(
         {
             return Err(Errno::Esrch);
         }
-        ctx.mem.write_u64(mask_ptr, 1)?;
-        Ok(8)
+        if mask_ptr == 0 {
+            return Err(Errno::Efault);
+        }
+        if cpusetsize == 0 {
+            return Err(Errno::Einval);
+        }
+        let nr_cpus = ctx.kernel.vcpu_count.max(1);
+        let max_relevant_bytes = u64::try_from(nr_cpus.div_ceil(8)).unwrap_or(u64::MAX);
+        let to_read = cpusetsize.min(max_relevant_bytes);
+        let bytes = ctx.mem.read_bytes(mask_ptr, to_read)?;
+        let has_online = bytes.iter().enumerate().any(|(byte_idx, &b)| {
+            let base_bit = byte_idx.saturating_mul(8);
+            let rem = nr_cpus.saturating_sub(base_bit);
+            let valid_bits = if rem >= 8 {
+                u8::MAX
+            } else {
+                1_u8.checked_shl(u32::try_from(rem).unwrap_or(0))
+                    .unwrap_or(0)
+                    .saturating_sub(1)
+            };
+            (b & valid_bits) != 0
+        });
+        if !has_online {
+            return Err(Errno::Einval);
+        }
+        Ok(0)
+    })();
+    res.into()
+}
+
+/// `SYS_sched_getaffinity(pid, cpusetsize, mask_ptr)`.
+pub fn sys_sched_getaffinity(
+    ctx: &mut SyscallCtx<'_>,
+    pid: i32,
+    cpusetsize: u64,
+    mask_ptr: u64,
+) -> SyscallOutcome {
+    let res = (|| -> Result<i64, Errno> {
+        let nr_cpus = ctx.kernel.vcpu_count.max(1);
+        let word_count = nr_cpus.div_ceil(64);
+        let required_bytes = word_count.saturating_mul(8);
+        let required_u64 = u64::try_from(required_bytes).map_err(|_| Errno::Einval)?;
+        if pid < 0 || cpusetsize < required_u64 || (cpusetsize & 7) != 0 {
+            return Err(Errno::Einval);
+        }
+        if mask_ptr == 0 {
+            return Err(Errno::Efault);
+        }
+        if pid > 0
+            && !ctx.kernel.processes.contains_key(&pid)
+            && !ctx.kernel.threads.contains_key(&pid)
+        {
+            return Err(Errno::Esrch);
+        }
+        let mut buf = Vec::with_capacity(required_bytes);
+        for word_idx in 0..word_count {
+            buf.extend_from_slice(&cpu_mask_word(nr_cpus, word_idx).to_le_bytes());
+        }
+        ctx.mem.write_bytes(mask_ptr, &buf)?;
+        i64::try_from(required_bytes).map_err(|_| Errno::Einval)
     })();
     res.into()
 }
@@ -293,106 +366,5 @@ pub fn sys_sched_rr_get_interval(ctx: &mut SyscallCtx<'_>, tp_ptr: u64) -> Sysca
 }
 
 #[cfg(test)]
-#[allow(clippy::panic)]
-mod tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use super::*;
-    use crate::mem::{GuestMem, GuestMemExt};
-    use crate::state::tests::insert_test_proc_and_thread;
-    use crate::syscall::SyscallHarness;
-
-    fn i32_op(cmd: u32) -> i32 {
-        i32::from_ne_bytes(cmd.to_ne_bytes())
-    }
-
-    #[test]
-    fn futex_wait_mismatch_wake_and_fake_clock_timeout() {
-        let mut h = SyscallHarness::new();
-        let uaddr = h.alloc(16);
-        assert_eq!(h.mem.write_u32(uaddr, 7), Ok(()));
-        assert_eq!(
-            h.call(|c| sys_futex(c, uaddr, i32_op(FUTEX_WAIT), 8, 0, 0, 0)),
-            SyscallOutcome::err(Errno::Eagain)
-        );
-
-        let out = h.run_fn_with_wakeup(
-            |c| sys_futex(c, uaddr, i32_op(FUTEX_WAIT), 7, 0, 0, 0),
-            move |k, mem| {
-                // Waker updates word before waking; re-entry must NOT fail with EAGAIN.
-                assert_eq!(mem.write_u32(uaddr, 99), Ok(()));
-                assert_eq!(k.futex_wake((1, uaddr), u32::MAX, 1), 1);
-            },
-        );
-        assert_eq!(out, SyscallOutcome::ok(0));
-
-        assert_eq!(h.mem.write_u32(uaddr, 7), Ok(()));
-        let ts_ptr = h.alloc(16);
-        assert_eq!(h.mem.write_struct(ts_ptr, &Timespec { secs: 0, nsecs: 25_000_000 }), Ok(()));
-        let clk = Arc::clone(&h.fake_clock);
-        let tmo_out = h.run_fn_with_wakeup(
-            |c| sys_futex(c, uaddr, i32_op(FUTEX_WAIT), 7, ts_ptr, 0, 0),
-            move |_k, _m| clk.advance(Duration::from_millis(30)),
-        );
-        assert_eq!(tmo_out, SyscallOutcome::err(Errno::Etimedout));
-        assert!(h.kernel.futex_queues.is_empty());
-    }
-
-    #[test]
-    fn futex_cmp_requeue_and_wake_op_update_memory_and_waiters() {
-        let mut h = SyscallHarness::new();
-        insert_test_proc_and_thread(&mut h.kernel, 1, 2, 0x2_0000);
-        insert_test_proc_and_thread(&mut h.kernel, 1, 3, 0x2_1000);
-
-        let uaddr1 = h.alloc(16);
-        let uaddr2 = h.alloc(16);
-        assert_eq!(h.mem.write_u32(uaddr1, 42), Ok(()));
-        assert_eq!(h.mem.write_u32(uaddr2, 5), Ok(()));
-        h.kernel.block_thread_futex(2, (1, uaddr1), u32::MAX, None);
-        h.kernel.block_thread_futex(3, (1, uaddr1), u32::MAX, None);
-
-        assert_eq!(
-            h.call(|c| sys_futex(c, uaddr1, i32_op(FUTEX_CMP_REQUEUE), 1, 1, uaddr2, 99)),
-            SyscallOutcome::err(Errno::Eagain)
-        );
-        assert_eq!(
-            h.call(|c| sys_futex(c, uaddr1, i32_op(FUTEX_CMP_REQUEUE), 1, 1, uaddr2, 42)),
-            SyscallOutcome::ok(2)
-        );
-        assert!(h.kernel.is_thread_runnable(2));
-        assert_eq!(h.kernel.futex_queues.front_tid((1, uaddr2)), Some(3));
-        // `FUTEX_WAKE_OP`: add 1 to `*uaddr2` (`5 -> 6`), compare `old == 5` -> wakes tid 3.
-        let op_enc = i32_op((1 << 28) | (1 << 12) | 5);
-        assert_eq!(
-            h.call(|c| sys_futex(c, uaddr1, i32_op(FUTEX_WAKE_OP), 0, 1, uaddr2, op_enc)),
-            SyscallOutcome::ok(1)
-        );
-        assert_eq!(h.mem.read_u32(uaddr2), Ok(6));
-        assert!(h.kernel.is_thread_runnable(3));
-    }
-
-    #[test]
-    fn robust_list_and_sched_helpers_round_trip() {
-        let mut h = SyscallHarness::new();
-        let head_out = h.alloc(16);
-        let len_out = h.alloc(16);
-        let mask_out = h.alloc(16);
-        let param_out = h.alloc(16);
-        let rr_out = h.alloc(16);
-
-        assert_eq!(h.call(|c| sys_set_robust_list(c, 0x4_0000, 16)), SyscallOutcome::err(Errno::Einval));
-        assert_eq!(h.call(|c| sys_set_robust_list(c, 0x4_0000, 24)), SyscallOutcome::ok(0));
-        assert_eq!(h.call(|c| sys_get_robust_list(c, 0, head_out, len_out)), SyscallOutcome::ok(0));
-        assert_eq!(h.mem.read_u64(head_out), Ok(0x4_0000));
-        assert_eq!(h.mem.read_u64(len_out), Ok(24));
-
-        assert_eq!(h.call(|c| sys_sched_getaffinity(c, 0, 8, mask_out)), SyscallOutcome::ok(8));
-        assert_eq!(h.mem.read_u64(mask_out), Ok(1));
-        assert_eq!(h.call(|c| sys_sched_getparam(c, 0, param_out)), SyscallOutcome::ok(0));
-        assert_eq!(h.mem.read_i32(param_out), Ok(0));
-        assert_eq!(h.call(|c| sys_sched_rr_get_interval(c, rr_out)), SyscallOutcome::ok(0));
-        assert_eq!(h.mem.read_struct::<Timespec>(rr_out), Ok(Timespec { secs: 0, nsecs: 2_000_000 }));
-        assert_eq!(h.call(sys_sched_yield), SyscallOutcome::Control(SyscallControl::Yield));
-    }
-}
+#[path = "sync_tests.rs"]
+mod tests;

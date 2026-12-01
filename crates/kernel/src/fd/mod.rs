@@ -331,6 +331,7 @@ impl KernelState {
         }
         ProcView {
             current_pid,
+            vcpu_count: self.vcpu_count.max(1),
             mem_total_bytes: self.budget.limit(),
             mem_used_bytes: self.budget.used(),
             uptime_secs: self.clock.monotonic_elapsed().as_secs(),

@@ -229,6 +229,7 @@ impl ProcessEntry {
 /// Engine-free OS kernel state (`docs/arch.md` §3.2, §4.3, §5.1).
 pub struct KernelState {
     pub budget: Arc<MemoryBudget>,
+    pub vcpu_count: usize,
     pub boot_instant: Instant,
     pub clock: Arc<dyn crate::clock::Clock>,
     pub vfs: Vfs,

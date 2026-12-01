@@ -26,6 +26,9 @@ use crate::state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 /// Default number of vCPU scheduling loops spawned per [`Os`] (`docs/arch.md` §4.1; M2-03).
 pub const DEFAULT_OS_VCPUS: usize = 1;
 
+/// Maximum supported vCPU count per [`Os`] (matches Linux/musl `CPU_SETSIZE = 1024`; M2-08).
+pub const MAX_OS_VCPUS: usize = 1024;
+
 /// Guest OS runtime factory (`1 VM run = 1 Os + N vCPUs`), backed by a shared [`Host`].
 pub struct WasmOs {
     pub(crate) host: Arc<Host>,
@@ -318,6 +321,7 @@ impl WasmOs {
             .unwrap_or_else(|| "/bin/sh".to_string());
         let empty_view = ProcView {
             current_pid: 1,
+            vcpu_count: self.vcpus.max(1),
             mem_total_bytes: self.budget.limit(),
             mem_used_bytes: 0,
             uptime_secs: 0,

@@ -13,7 +13,7 @@ use crate::fd::{FdEntry, MAX_FD_TABLE_SIZE, OpenFileKind};
 use crate::state::KernelState;
 use crate::syscall::fs_async::{AsyncFsStep, dispatch_path_at};
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
-use crate::vfs::{CharDevice, HostFsResult, ResolvedTarget};
+use crate::vfs::{CharDevice, HostFsResult, ResolvedTarget, SysFs};
 
 pub(crate) fn parse_proc_self_fd(norm: &str, current_pid: i32) -> Option<i32> {
     let suffix = norm
@@ -167,6 +167,9 @@ pub fn sys_openat(
                 }
                 if is_dir && (wants_write || trunc) {
                     return Err(Errno::Eisdir);
+                }
+                if (wants_write || trunc) && SysFs::is_sys_path(&norm) {
+                    return Err(Errno::Erofs);
                 }
                 if !creat
                     && trunc

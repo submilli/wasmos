@@ -294,6 +294,7 @@ mod tests {
         let vfs = Vfs::from_base_image(&base, MemoryBudget::new(4 << 20));
         let view = ProcView {
             current_pid: 1,
+            vcpu_count: 1,
             mem_total_bytes: 64 << 20,
             mem_used_bytes: 0,
             uptime_secs: 0,

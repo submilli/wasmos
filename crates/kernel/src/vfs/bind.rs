@@ -15,6 +15,7 @@ pub use super::bind_walk::resolve_in_bind;
 use super::dev_proc::{DevFs, ProcFs};
 use super::host_fs::{HostEntryKind, HostFs};
 use super::path::hash_ino;
+use super::sysfs::SysFs;
 use crate::budget::{BudgetGuard, MemoryBudget};
 
 /// Host bind mount (`-v /host:/guest[:ro]`).
@@ -157,7 +158,10 @@ impl BindTable {
         &'a self,
         norm_path: &'p str,
     ) -> Option<(usize, &'a BindMount, &'p str)> {
-        if ProcFs::is_proc_path(norm_path) || DevFs::is_builtin(norm_path) {
+        if ProcFs::is_proc_path(norm_path)
+            || SysFs::is_sys_path(norm_path)
+            || DevFs::is_builtin(norm_path)
+        {
             return None;
         }
         let is_dev_subpath = norm_path == "/dev" || norm_path.starts_with("/dev/");

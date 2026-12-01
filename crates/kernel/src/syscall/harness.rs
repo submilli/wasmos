@@ -63,6 +63,7 @@ impl SyscallHarness {
         let net_wakes = NetWakeQueue::new();
         let mut kernel = KernelState {
             budget: Arc::clone(&budget),
+            vcpu_count: 1,
             boot_instant: Instant::now(),
             clock,
             vfs,

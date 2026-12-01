@@ -25,7 +25,7 @@ use super::spawn_async::{CachedSpawnAttrs, PendingSpawnDraft, SnapSpawnAction};
 use crate::fd::{FdEntry, OpenFileKind};
 use crate::signal::{KSigAction, SIGKILL, SIGSTOP, sig_bit};
 use crate::state::{KernelState, SpawnPgid, SpawnSid};
-use crate::vfs::{CharDevice, HostFsResult, ResolvedTarget};
+use crate::vfs::{CharDevice, HostFsResult, ResolvedTarget, SysFs};
 
 pub(super) fn build_initial_spawn_draft(
     ctx: &mut SyscallCtx<'_>,
@@ -435,6 +435,9 @@ fn step_spawn_open(
             }
             if is_dir && (wants_write || trunc) {
                 return SpawnActionStep::Ready(Err(Errno::Eisdir));
+            }
+            if (wants_write || trunc) && SysFs::is_sys_path(&norm) {
+                return SpawnActionStep::Ready(Err(Errno::Erofs));
             }
             if !creat
                 && trunc

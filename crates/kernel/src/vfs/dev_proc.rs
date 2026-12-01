@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use wasmos_abi::linux::{DT_CHR, DT_DIR, DT_LNK, DT_REG, S_IFCHR, S_IFDIR, S_IFLNK, S_IFREG};
 use wasmos_abi::wire::{DirEntry, KStat};
@@ -53,14 +54,45 @@ pub struct ProcEntrySnapshot {
     pub fds: Vec<i32>,
 }
 
-/// Snapshot of system & process state used when reading `/proc`.
+/// Snapshot of system & process state used when reading `/proc` and `/sys`.
 #[derive(Clone, Debug)]
 pub struct ProcView {
     pub current_pid: i32,
+    pub vcpu_count: usize,
     pub mem_total_bytes: u64,
     pub mem_used_bytes: u64,
     pub uptime_secs: u64,
     pub procs: BTreeMap<i32, ProcEntrySnapshot>,
+}
+
+fn format_cpuinfo(vcpu_count: usize) -> Vec<u8> {
+    let nr = vcpu_count.max(1);
+    let mut out = String::with_capacity(nr.saturating_mul(112));
+    for cpu in 0..nr {
+        if cpu > 0 {
+            out.push('\n');
+        }
+        let _ = write!(
+            out,
+            "processor\t: {cpu}\nBogoMIPS\t: 2000.00\nFeatures\t: memory64 bulk-memory exnref simd128 tail-call\nCPU architecture: wasm64\n"
+        );
+    }
+    out.into_bytes()
+}
+
+fn format_proc_stat(vcpu_count: usize) -> Vec<u8> {
+    let nr = vcpu_count.max(1);
+    let nr_u64 = u64::try_from(nr).unwrap_or(1);
+    let user = 100_u64.saturating_mul(nr_u64);
+    let sys = 50_u64.saturating_mul(nr_u64);
+    let idle = 10_000_u64.saturating_mul(nr_u64);
+    let mut out = String::with_capacity(nr.saturating_mul(40).saturating_add(128));
+    let _ = writeln!(out, "cpu  {user} 0 {sys} {idle} 0 0 0 0 0 0");
+    for cpu in 0..nr {
+        let _ = writeln!(out, "cpu{cpu} 100 0 50 10000 0 0 0 0 0 0");
+    }
+    out.push_str("ctxt 250\nbtime 1700000000\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n");
+    out.into_bytes()
 }
 
 fn de(ino: u64, dtype: u8, name: impl Into<String>) -> DirEntry {
@@ -299,8 +331,8 @@ impl ProcFs {
             "/proc/net/udp" => file(b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"),
             "/proc/net/route" => file(b"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\neth0\t00000000\t0202000A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"),
             "/proc/net/if_inet6" => file(b"00000000000000000000000000000001 01 80 10 80       lo\n"),
-            "/proc/mounts" => file(b"rootfs / rootfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n"),
-            "/proc/filesystems" => file(b"nodev\trootfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\n"),
+            "/proc/mounts" => file(b"rootfs / rootfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\ndevtmpfs /dev devtmpfs rw 0 0\nsysfs /sys sysfs ro,nosuid,nodev,noexec 0 0\ncgroup2 /sys/fs/cgroup cgroup2 ro,nosuid,nodev,noexec 0 0\n"),
+            "/proc/filesystems" => file(b"nodev\trootfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tsysfs\nnodev\tcgroup2\n"),
             "/proc/version" => file(b"Linux version 6.12.0-submilli (wasmos@submilli) #1 SMP PREEMPT_DYNAMIC\n"),
             "/proc/uptime" => Some(ProcNode::File(format!("{}.00 0.00\n", view.uptime_secs).into_bytes())),
             "/proc/loadavg" => file(b"0.10 0.10 0.05 1/1 1\n"),
@@ -315,8 +347,8 @@ impl ProcFs {
             "/proc/sys/kernel/hostname" => file(b"wasmos\n"),
             "/proc/sys/kernel/pid_max" => file(b"32768\n"),
             "/proc/sys/kernel/ngroups_max" => file(b"65536\n"),
-            "/proc/cpuinfo" => file(b"processor\t: 0\nBogoMIPS\t: 2000.00\nFeatures\t: memory64 bulk-memory exnref simd128 tail-call\nCPU architecture: wasm64\n"),
-            "/proc/stat" => file(b"cpu  100 0 50 10000 0 0 0 0 0 0\ncpu0 100 0 50 10000 0 0 0 0 0 0\nctxt 250\nbtime 1700000000\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n"),
+            "/proc/cpuinfo" => Some(ProcNode::File(format_cpuinfo(view.vcpu_count))),
+            "/proc/stat" => Some(ProcNode::File(format_proc_stat(view.vcpu_count))),
             "/proc/meminfo" => {
                 let total_kb = view.mem_total_bytes >> 10;
                 let free_kb = total_kb.saturating_sub(view.mem_used_bytes >> 10);
@@ -335,10 +367,16 @@ impl ProcFs {
                 de(1, DT_DIR, "."), de(1, DT_DIR, ".."), de(2, DT_REG, "stat"),
                 de(3, DT_REG, "status"), de(4, DT_REG, "cmdline"), de(5, DT_REG, "comm"),
                 de(6, DT_LNK, "exe"), de(7, DT_LNK, "cwd"), de(8, DT_DIR, "fd"),
-                de(9, DT_REG, "environ"), de(10, DT_REG, "statm"),
+                de(9, DT_REG, "environ"), de(10, DT_REG, "statm"), de(11, DT_REG, "cgroup"),
+                de(12, DT_REG, "mountinfo"),
             ]));
         }
         match parts.get(1).copied() {
+            Some("cgroup") if parts.len() == 2 => Ok(ProcNode::File(b"0::/\n".to_vec())),
+            Some("mountinfo") if parts.len() == 2 => Ok(ProcNode::File(
+                b"1 1 0:1 / / rw - rootfs rootfs rw\n2 1 0:2 / /proc rw,nosuid,nodev,noexec - proc proc rw\n3 1 0:3 / /dev rw - devtmpfs devtmpfs rw\n4 1 0:4 / /sys ro,nosuid,nodev,noexec - sysfs sysfs ro\n5 4 0:5 / /sys/fs/cgroup ro,nosuid,nodev,noexec - cgroup2 cgroup2 ro\n"
+                    .to_vec(),
+            )),
             Some("comm") if parts.len() == 2 => Ok(ProcNode::File(format!("{}\n", p.comm).into_bytes())),
             Some("cmdline") if parts.len() == 2 => Ok(join_nul(&p.argv)),
             Some("environ") if parts.len() == 2 => Ok(join_nul(&p.env)),

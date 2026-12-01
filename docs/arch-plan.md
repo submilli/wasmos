@@ -114,7 +114,7 @@ Last updated: 2026-12-01. This is the only place status is recorded.
 | M2-05 | Per-socket wakeups | M | Opus 5.5 | M2-01 | `done` |
 | M2-06 | Host epoch ticker and slices | S | Opus 5.5 | M2-03 | `done` |
 | M2-07 | Blocking host operations off the lock | M | Fable 5.2 | M2-03 | `done` |
-| M2-08 | CPU count the guest sees | S | Opus 5.5 | M2-03 | `ready` |
+| M2-08 | CPU count the guest sees | S | Opus 5.5 | M2-03 | `done` |
 | M2-09 | Idle and deadlock | S | Opus 5.5 | M2-04 | `ready` |
 | M2-10 | Concurrency tests | L | Fable 5.2 | M2-03 | `ready` |
 | M2-11 | Scheduler metrics | S | Opus 5.5 | M2-03 | `ready` |
@@ -739,6 +739,10 @@ Repo: K · Depends: M2-03 · Model: Fable 5.2
 Repo: K · Depends: M2-03 · Model: Opus 5.5
 - **Do:** Report the vCPU count in affinity, `/proc/cpuinfo`, `/proc/stat` and `cpu.max`. Add `--cpus` to the CLI.
 - **Done when:** `nproc` prints the configured count.
+- **Outcome:** done on 2026-12-01.
+  - **Kernel vCPU count & affinity (`crates/kernel/src/state.rs`, `fd/mod.rs`, `syscall/sync.rs`, `syscall/dispatch.rs`, `crates/vm/src/os.rs`, `session.rs`, `scheduler.rs`):** plumbed `vcpu_count` into `KernelState` and `ProcView` (`DEFAULT_OS_VCPUS = 1`, `MAX_OS_VCPUS = 1024`), updated `SYS_sched_getaffinity` to emit multi-word little-endian masks covering `0..vcpu_count` with Linux alignment/size validation (`EINVAL` / `EFAULT` / `ESRCH`), and implemented `SYS_sched_setaffinity` online-CPU intersection validation.
+  - **`/proc` and read-only synthetic `/sys` (`crates/kernel/src/vfs/dev_proc.rs`, `sysfs.rs`, `mod.rs`, `bind.rs`, `plan.rs`, `base.rs`, `overlay.rs`, `syscall/fs_open.rs`, `spawn_actions.rs`, `fs_async_two.rs`):** synthesized `N` processor stanzas in `/proc/cpuinfo` and matching aggregate + `cpu0..cpu{N-1}` lines in `/proc/stat`, added `SysFs` exposing read-only `/sys/fs/cgroup/cpu.max` (`{N * 100000} 100000`), `/sys/fs/cgroup/cgroup.controllers`, and `/sys/devices/system/cpu/{online,possible,present,cpu0..cpu{N-1}}`, and advertised `sysfs`/`cgroup2` in `/proc/mounts`, `/proc/filesystems`, `/proc/<pid>/cgroup`, and `/proc/<pid>/mountinfo`.
+  - **CLI `--cpus` & verification (`crates/cli/src/args.rs`, `commands.rs`, `crates/kernel/src/syscall/sync_tests.rs`, `crates/kernel/src/vfs/sysfs.rs`, `crates/vm/tests/cpu_count.rs`, `tests/conformance/runner.py`, `suite.json`):** added `--cpus <1..=1024>` to `wasmos run`, unit- and VM-tested `nproc`, `nproc --all`, multi-word affinity masks (65/128 vCPUs), `/proc/cpuinfo`, `/proc/stat`, and read-only `/sys/fs/cgroup/cpu.max`, and added `busybox/nproc_and_cpu_visibility` (`--cpus 4`) to the conformance suite (40/40 passing).
 
 ### M2-09 · Idle and deadlock `S`
 Repo: K · Depends: M2-04 · Model: Opus 5.5

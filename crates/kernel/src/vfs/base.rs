@@ -75,6 +75,7 @@ impl BaseImage {
             "/var",
             "/dev",
             "/proc",
+            "/sys",
         ] {
             self.entries.entry(dir.to_string()).or_insert(BaseEntry::Dir {
                 mode: 0o755,

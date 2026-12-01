@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Parser, Subcommand};
 use wasmos_kernel::vfs::BindMount;
 use wasmos_oci::ImageStore;
-use wasmos_vm::PAGE_SIZE;
+use wasmos_vm::{MAX_OS_VCPUS, PAGE_SIZE};
 
 pub(crate) const DEFAULT_BASE_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos:v2";
 pub(crate) const DEFAULT_PYTHON_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos-python:v2-3.13";
@@ -95,6 +95,9 @@ pub(crate) struct RunArgs {
     /// Memory limit for the entire OS instance (e.g. `256m`, `512m`, `1g`).
     #[arg(short = 'm', long = "memory", default_value = "512m")]
     pub(crate) memory: String,
+    /// Number of virtual CPUs exposed to the OS instance (1..=1024).
+    #[arg(long = "cpus", default_value = "1")]
+    pub(crate) cpus: String,
     /// Per-process virtual address-space reservation (`TASK_SIZE`, e.g. `4g`, `16g`, `64g`).
     #[arg(long = "task-size", default_value = "16g")]
     pub(crate) task_size: String,
@@ -199,6 +202,19 @@ pub(crate) fn parse_task_size_bytes(spec: &str) -> Result<u64, String> {
         ));
     }
     Ok(bytes)
+}
+
+pub(crate) fn parse_cpus(spec: &str) -> Result<usize, String> {
+    let trimmed = spec.trim();
+    let count: usize = trimmed.parse().map_err(|_| {
+        format!("invalid --cpus `{spec}`: expected an integer between 1 and {MAX_OS_VCPUS}")
+    })?;
+    if count == 0 || count > MAX_OS_VCPUS {
+        return Err(format!(
+            "invalid --cpus `{spec}`: must be between 1 and {MAX_OS_VCPUS}"
+        ));
+    }
+    Ok(count)
 }
 
 pub(crate) fn parse_bind_mount(spec: &str) -> Result<BindMount, String> {
@@ -324,6 +340,12 @@ mod tests {
         for bad_ts in ["0", "4k", "100000", "abc"] {
             assert!(parse_task_size_bytes(bad_ts).is_err());
         }
+        assert_eq!(parse_cpus("1"), Ok(1));
+        assert_eq!(parse_cpus(" 4 "), Ok(4));
+        assert_eq!(parse_cpus(&MAX_OS_VCPUS.to_string()), Ok(MAX_OS_VCPUS));
+        for bad_cpus in ["", "0", "-1", "1.5", "abc", "1025"] {
+            assert!(parse_cpus(bad_cpus).is_err(), "expected error for --cpus `{bad_cpus}`");
+        }
     }
 
     #[test]
@@ -385,6 +407,7 @@ mod tests {
             if let Commands::Run(r) = cli.command {
                 assert!(r.interactive && r.tty && r.rm);
                 assert_eq!(r.memory, "256m");
+                assert_eq!(r.cpus, "1");
                 assert_eq!(r.task_size, "16g");
                 assert_eq!(r.network, "none");
                 assert_eq!(r.command, vec!["/bin/sh", "-c", "echo hi"]);
@@ -396,6 +419,8 @@ mod tests {
         let custom_ts = Cli::try_parse_from([
             "wasmos",
             "run",
+            "--cpus",
+            "4",
             "--task-size",
             "64g",
             "--cache-dir",
@@ -406,7 +431,8 @@ mod tests {
         assert!(matches!(
             custom_ts,
             Ok(Cli { command: Commands::Run(r), .. })
-                if r.task_size == "64g"
+                if r.cpus == "4"
+                    && r.task_size == "64g"
                     && r.cache_dir == Some(PathBuf::from("/tmp/custom-wasmos-cache"))
                     && !r.no_cache
         ));

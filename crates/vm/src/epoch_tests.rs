@@ -68,6 +68,7 @@ fn make_minimal_os(host: Arc<Host>, slice_ticks: u64) -> Arc<Os> {
     );
     let kernel = KernelState {
         budget: Arc::clone(&budget),
+        vcpu_count: 1,
         boot_instant: clock.now_instant(),
         clock,
         vfs,

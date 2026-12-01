@@ -129,7 +129,7 @@ const TASK_SYNC_SIG_TIME_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::SCHED_SETSCHEDULER, |c, _| sync::sys_sched_noop(c)),
     (nr::SCHED_GETSCHEDULER, |c, _| sync::sys_sched_noop(c)),
     (nr::SCHED_GETPARAM, |c, a| sync::sys_sched_getparam(c, arg_i32(a, 0), arg_u64(a, 1))),
-    (nr::SCHED_SETAFFINITY, |c, _| sync::sys_sched_noop(c)),
+    (nr::SCHED_SETAFFINITY, |c, a| sync::sys_sched_setaffinity(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
     (nr::SCHED_GETAFFINITY, |c, a| sync::sys_sched_getaffinity(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
     (nr::SCHED_YIELD, |c, _| sync::sys_sched_yield(c)),
     (nr::SCHED_GET_PRIORITY_MAX, |c, _| sync::sys_sched_noop(c)),

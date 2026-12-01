@@ -12,6 +12,7 @@ use crate::budget::MemoryBudget;
 fn empty_proc_view() -> ProcView {
     ProcView {
         current_pid: 1,
+        vcpu_count: 1,
         procs: BTreeMap::new(),
         uptime_secs: 0,
         mem_total_bytes: 4 << 20,

@@ -37,6 +37,7 @@ impl Drop for TempDirGuard {
 fn empty_proc_view() -> ProcView {
     ProcView {
         current_pid: 1,
+        vcpu_count: 1,
         mem_total_bytes: 64 << 20,
         mem_used_bytes: 0,
         uptime_secs: 0,
@@ -261,6 +262,7 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
     );
     let view = ProcView {
         current_pid: 42,
+        vcpu_count: 1,
         mem_total_bytes: 64 << 20, // 65536 kB
         mem_used_bytes: 16 << 20,  // 16384 kB -> 49152 kB free
         uptime_secs: 1234,

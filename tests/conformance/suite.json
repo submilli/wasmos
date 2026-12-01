@@ -141,6 +141,7 @@
       { "dest": "/usr/bin/md5sum", "target": "/bin/busybox" },
       { "dest": "/usr/bin/mkfifo", "target": "/bin/busybox" },
       { "dest": "/usr/bin/nl", "target": "/bin/busybox" },
+      { "dest": "/usr/bin/nproc", "target": "/bin/busybox" },
       { "dest": "/usr/bin/od", "target": "/bin/busybox" },
       { "dest": "/usr/bin/paste", "target": "/bin/busybox" },
       { "dest": "/usr/bin/patch", "target": "/bin/busybox" },
@@ -205,6 +206,17 @@
       "id": "busybox/uname_machine",
       "argv": ["/bin/uname", "-sm"],
       "expected_stdout": "Linux wasm64\n",
+      "expected_status": 0
+    },
+    {
+      "id": "busybox/nproc_and_cpu_visibility",
+      "cpus": 4,
+      "argv": [
+        "/bin/sh",
+        "-c",
+        "nproc && nproc --all && grep -c '^processor' /proc/cpuinfo && grep -c '^cpu[0-9]' /proc/stat && cat /sys/fs/cgroup/cpu.max && cat /sys/devices/system/cpu/online && cat /proc/self/cgroup"
+      ],
+      "expected_stdout": "4\n4\n4\n4\n400000 100000\n0-3\n0::/\n",
       "expected_status": 0
     },
     {

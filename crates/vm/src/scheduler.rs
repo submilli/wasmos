@@ -439,10 +439,13 @@ impl WasmOs {
         &self,
         mut init: SessionInit<'_>,
     ) -> Result<RunOutput, KernelError> {
-        if self.vcpus == 0 {
+        if self.vcpus == 0 || self.vcpus > crate::os::MAX_OS_VCPUS {
             return Err(KernelError::Guest(GuestFault::invalid_binary(
                 Errno::Einval,
-                "OS vCPU count (`vcpus`) must be at least 1",
+                format!(
+                    "OS vCPU count (`vcpus`) must be within 1..={}",
+                    crate::os::MAX_OS_VCPUS
+                ),
             )));
         }
         validate_slice_ticks(self.slice_ticks)?;

@@ -7,7 +7,10 @@ use wasmos_abi::Errno;
 
 use super::{AsyncFsStep, poll_pending_fs_op, run_host_fs_op};
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
-use crate::vfs::{BindPathPlan, BindTable, BindWalkResult, HostFsResult, PathPlan, ResolvedTargetPath};
+use crate::vfs::{
+    BindPathPlan, BindTable, BindWalkResult, HostFsResult, PathPlan, ProcFs, ResolvedTargetPath,
+    SysFs,
+};
 
 fn spawn_single_bind_target(
     ctx: &mut SyscallCtx<'_>,
@@ -94,7 +97,7 @@ where
         }
         (ResolvedTargetPath::Bind(b), ResolvedTargetPath::Local(l))
         | (ResolvedTargetPath::Local(l), ResolvedTargetPath::Bind(b)) => {
-            if l == "/" || l.starts_with("/proc") {
+            if l == "/" || ProcFs::is_proc_path(&l) || SysFs::is_sys_path(&l) {
                 return SyscallOutcome::err(Errno::Eperm);
             }
             if is_rename

@@ -51,7 +51,7 @@ pub use fault::trap_to_signal;
 pub use host::{Host, default_worker_count};
 pub use loader::{extract_target_header, validate_v2_module};
 pub use module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCacheStats};
-pub use os::{DEFAULT_OS_VCPUS, Os, WasmOs};
+pub use os::{DEFAULT_OS_VCPUS, MAX_OS_VCPUS, Os, WasmOs};
 pub use run_queue::VmRunState;
 pub use state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 pub use wasmos_abi::{DEFAULT_TASK_SIZE, PAGE_SIZE};

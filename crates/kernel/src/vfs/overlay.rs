@@ -93,7 +93,7 @@ impl OverlayTmpFs {
             };
             fs.insert_fresh(path.to_string(), ino, (mtime, 0), node);
         }
-        for dir in ["/", "/dev", "/dev/pts", "/proc", "/tmp"] {
+        for dir in ["/", "/dev", "/dev/pts", "/proc", "/sys", "/tmp"] {
             if !fs.paths.contains_key(dir) {
                 let ino = fs.alloc_ino();
                 let mode = if dir == "/tmp" { 0o1777 } else { 0o755 };

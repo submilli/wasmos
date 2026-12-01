@@ -15,6 +15,7 @@ use super::async_op::{BindPathPlan, BindWalkResult, HostFsResult, PathPlan, Path
 use super::bind::{BindTable, ResolvedBind};
 use super::dev_proc::{DevFs, ProcFs, ProcNode, ProcView};
 use super::path::{MAX_SYMLINKS, can_ascend_parent, join_clean};
+use super::sysfs::SysFs;
 use crate::budget::BudgetGuard;
 
 impl BindTable {
@@ -315,6 +316,9 @@ impl Vfs {
     pub(super) fn is_existing_non_dir(&self, norm_path: &str, proc_view: &ProcView) -> bool {
         if ProcFs::is_proc_path(norm_path) {
             return matches!(ProcFs::lookup(norm_path, proc_view), Ok(ProcNode::File(_)));
+        }
+        if SysFs::is_sys_path(norm_path) {
+            return matches!(SysFs::lookup(norm_path, proc_view), Ok(ProcNode::File(_)));
         }
         DevFs::char_device(norm_path).is_some() || self.overlay.is_non_dir(norm_path)
     }
