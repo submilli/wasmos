@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use wasmos_abi::Errno;
 
-use super::SharedMmap;
+use super::SharedWritebackSpan;
 use crate::budget::{BudgetGuard, MemoryBudget};
 use crate::mem::GuestMem;
 use crate::state::KernelState;
@@ -49,9 +49,13 @@ pub struct BindMmapChunkFlush {
 impl BindMmapChunkFlush {
     pub fn execute(self) -> Result<(), Errno> {
         let _keep = self._guard;
-        let res = self
-            .binds
-            .write_path_at(&self.path, self.file_off, &self.bytes, false, self.budget_limit);
+        let res = self.binds.write_path_at(
+            &self.path,
+            self.file_off,
+            &self.bytes,
+            false,
+            self.budget_limit,
+        );
         drop(self.bytes);
         res.map(|_| ())
     }
@@ -122,29 +126,30 @@ pub fn take_bind_shared_mmap_teardown(
     mem: &dyn GuestMem,
     pid: i32,
 ) -> Option<BindMmapTeardownPlan> {
-    let entries: Vec<(u64, SharedMmap)> = {
+    let entries: Vec<SharedWritebackSpan> = {
         let p = kernel.processes.get_mut(&pid)?;
-        std::mem::take(&mut p.shared_mmaps).into_iter().collect()
+        p.mm.take_all_shared_writebacks()
     };
     let mem_bytes = mem.mem_len();
     let mut spans = Vec::new();
-    for (m_start, m) in entries {
-        let ov_end = m_start.saturating_add(m.len).min(mem_bytes);
-        if ov_end <= m_start {
+    for sp in entries {
+        let ov_end = sp.end.min(mem_bytes);
+        if ov_end <= sp.start {
             continue;
         }
-        if kernel.vfs.is_bind_path(&m.path) {
-            if let (Ok(mem_start), Ok(mem_end)) = (usize::try_from(m_start), usize::try_from(ov_end))
+        if kernel.vfs.is_bind_path(&sp.path) {
+            if let (Ok(mem_start), Ok(mem_end)) =
+                (usize::try_from(sp.start), usize::try_from(ov_end))
             {
                 spans.push(BindMmapSpan {
-                    path: m.path,
-                    file_off: m.offset,
+                    path: sp.path,
+                    file_off: sp.file_off,
                     mem_start,
                     mem_end,
                 });
             }
-        } else if let Ok(bytes) = mem.read_bytes(m_start, ov_end.saturating_sub(m_start)) {
-            let _ = kernel.vfs.write_at(&m.path, m.offset, &bytes, false);
+        } else if let Ok(bytes) = mem.read_bytes(sp.start, ov_end.saturating_sub(sp.start)) {
+            let _ = kernel.vfs.write_at(&sp.path, sp.file_off, &bytes, false);
         }
     }
     let (munmap_rem, inflight_waits) = kernel.fs_async.drain_munmap_teardown_for_pid(pid);
@@ -200,27 +205,20 @@ pub fn next_msync_bind_chunk(
     }
     let rs = addr.saturating_add(cursor);
     let re = addr.saturating_add(len);
-    let overlapping: Vec<(u64, SharedMmap)> = {
+    let overlapping: Vec<SharedWritebackSpan> = {
         let Some(p) = kernel.processes.get(&pid) else {
             return Ok(None);
         };
-        p.shared_mmaps
-            .iter()
-            .filter_map(|(&m_start, m)| {
-                let m_end = m_start.saturating_add(m.len);
-                (m_start < re && m_end > rs).then(|| (m_start, m.clone()))
-            })
-            .collect()
+        p.mm.shared_writebacks_in_range(rs, re)
     };
     let mem_bytes = mem.mem_len();
-    for (m_start, m) in overlapping {
-        let ov_start = m_start.max(rs);
-        let ov_end = m_start.saturating_add(m.len).min(re).min(mem_bytes);
+    for sp in overlapping {
+        let ov_start = sp.start;
+        let ov_end = sp.end.min(mem_bytes);
         if ov_end <= ov_start {
             continue;
         }
-        let file_off = m.offset.saturating_add(ov_start.saturating_sub(m_start));
-        if kernel.vfs.is_bind_path(&m.path) {
+        if kernel.vfs.is_bind_path(&sp.path) {
             let Some(binds) = kernel.vfs.bind_snapshot() else {
                 continue;
             };
@@ -232,8 +230,8 @@ pub fn next_msync_bind_chunk(
                 BindMmapChunkFlush {
                     binds,
                     budget_limit: kernel.vfs.budget_limit(),
-                    path: m.path,
-                    file_off,
+                    path: sp.path,
+                    file_off: sp.file_off,
                     bytes,
                     _guard,
                 },
@@ -241,91 +239,42 @@ pub fn next_msync_bind_chunk(
             )));
         }
         let bytes = mem.read_bytes(ov_start, ov_end.saturating_sub(ov_start))?;
-        kernel.vfs.write_at(&m.path, file_off, &bytes, false)?;
+        kernel.vfs.write_at(&sp.path, sp.file_off, &bytes, false)?;
     }
     Ok(None)
 }
 
-/// Atomically carves all `MAP_SHARED` ranges overlapping `[rs, re)` out of `p.shared_mmaps`,
-/// flushing overlay mappings inline and returning bind-mount ranges for private per-`tid` flushing.
+/// Flushes overlay `MAP_SHARED` spans inline and returns bind-mount ranges for private per-`tid`
+/// chunked flushing during `sys_munmap`.
 pub fn extract_munmap_bind_flushes(
     kernel: &mut KernelState,
     mem: &dyn GuestMem,
-    pid: i32,
-    rs: u64,
-    re: u64,
+    extracted: Vec<SharedWritebackSpan>,
 ) -> Result<VecDeque<PendingBindFlush>, Errno> {
-    if re <= rs {
-        return Ok(VecDeque::new());
-    }
-    let extracted: Vec<(u64, u64, String, u64)> = {
-        let Some(p) = kernel.processes.get_mut(&pid) else {
-            return Ok(VecDeque::new());
-        };
-        let hits: Vec<(u64, SharedMmap)> = p
-            .shared_mmaps
-            .iter()
-            .filter_map(|(&m_start, m)| {
-                let m_end = m_start.saturating_add(m.len);
-                (m_start < re && m_end > rs).then(|| (m_start, m.clone()))
-            })
-            .collect();
-        let mut spans = Vec::with_capacity(hits.len());
-        for (m_start, m) in hits {
-            p.shared_mmaps.remove(&m_start);
-            let m_end = m_start.saturating_add(m.len);
-            if m_start < rs {
-                p.shared_mmaps.insert(
-                    m_start,
-                    SharedMmap {
-                        len: rs.saturating_sub(m_start),
-                        path: m.path.clone(),
-                        offset: m.offset,
-                    },
-                );
-            }
-            if m_end > re {
-                p.shared_mmaps.insert(
-                    re,
-                    SharedMmap {
-                        len: m_end.saturating_sub(re),
-                        path: m.path.clone(),
-                        offset: m.offset.saturating_add(re.saturating_sub(m_start)),
-                    },
-                );
-            }
-            let ov_start = m_start.max(rs);
-            let ov_end = m_end.min(re);
-            let ov_file_off = m.offset.saturating_add(ov_start.saturating_sub(m_start));
-            spans.push((ov_start, ov_end, m.path, ov_file_off));
-        }
-        spans
-    };
-
     let mem_bytes = mem.mem_len();
     let mut bind_flushes = VecDeque::new();
-    for (ov_start, ov_end, path, file_off) in extracted {
-        let eff_end = ov_end.min(mem_bytes);
-        if eff_end <= ov_start {
+    for sp in extracted {
+        let eff_end = sp.end.min(mem_bytes);
+        if eff_end <= sp.start {
             continue;
         }
-        if kernel.vfs.is_bind_path(&path) {
+        if kernel.vfs.is_bind_path(&sp.path) {
             bind_flushes.push_back(PendingBindFlush {
-                start: ov_start,
+                start: sp.start,
                 end: eff_end,
-                path,
-                file_off,
+                path: sp.path,
+                file_off: sp.file_off,
             });
         } else {
-            let bytes = mem.read_bytes(ov_start, eff_end.saturating_sub(ov_start))?;
-            let _ = kernel.vfs.write_at(&path, file_off, &bytes, false);
+            let bytes = mem.read_bytes(sp.start, eff_end.saturating_sub(sp.start))?;
+            let _ = kernel.vfs.write_at(&sp.path, sp.file_off, &bytes, false);
         }
     }
     Ok(bind_flushes)
 }
 
 /// Pops the next bounded (`<= 1 MiB`) bind-mount `munmap` writeback chunk from `tid`'s extracted
-/// flush queue without re-inserting into `p.shared_mmaps`.
+/// flush queue without re-inserting into `p.mm`.
 pub fn pop_munmap_bind_chunk(
     kernel: &mut KernelState,
     mem: &dyn GuestMem,

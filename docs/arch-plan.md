@@ -123,13 +123,13 @@ Last updated: 2026-12-01. This is the only place status is recorded.
 
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
-| M3-01 | Address spaces as VMAs | L | Opus 5.5 | M1-03 | `ready` |
+| M3-01 | Address spaces as VMAs | L | Opus 5.5 | M1-03 | `done` |
 | M3-02 | `hostmem`: kernel-owned address spaces | L | Fable 5.2 | M1-08 | `ready` |
 | M3-03 | Fault-safe bulk memory operations | M | Fable 5.2 | M3-02 | `waiting` |
 | M3-04 | Enforced protection | M | Fable 5.2 | M3-01, M3-03 | `waiting` |
 | M3-05 | Commit accounting and the limit policy | M | Opus 5.5 | M3-04 | `waiting` |
-| M3-06 | Fork by VMA | M | Opus 5.5 | M3-01, M1-09 | `waiting` |
-| M3-07 | Lazy fork frame buffer | S | Opus 5.5 | M3-01 | `waiting` |
+| M3-06 | Fork by VMA | M | Opus 5.5 | M3-01, M1-09 | `ready` |
+| M3-07 | Lazy fork frame buffer | S | Opus 5.5 | M3-01 | `ready` |
 | M3-08 | Fork refusal rules | S | Opus 5.5 | M3-06, M0-12 | `waiting` |
 | M3-09 | Fork and exec conformance | M | Opus 5.5 | M3-06 | `waiting` |
 
@@ -776,6 +776,10 @@ Goal: arch §6 and §7.
 Repo: K · Depends: M1-03 · Model: Opus 5.5
 - **Do:** Implement the address-space type in the kernel crate: VMA tree, `brk`, `mmap`, `munmap`, `mprotect`, `mremap`, 64 KiB pages, placement policy with the `mmap` region at or above `DYN_BASE`. Start in flat mode. Property-test it.
 - **Done when:** every memory syscall goes through it; `mprotect` and `madvise` are no longer silent stubs.
+- **Outcome:** done on 2026-12-01.
+  - **VMA-based `AddressSpace` (`crates/kernel/src/mm/{mod,types,tree,ops,mremap_madvise,flush}.rs`, `crates/abi/src/linux.rs`, `crates/kernel/src/mem.rs`):** replaced `ProcessEntry`'s legacy `brk_pos` / `free_vmas` / `mmap_tails` / `shared_mmaps` / `unmapping_vmas` fields with a single `mm: AddressSpace` maintaining a sorted, strictly non-overlapping, maximally coalesced 64 KiB page-aligned `BTreeMap<u64, Vma>` with page 0 permanently unmapped, `VmaProt`/`VmaSharing`/`VmaFlags`/`VmaBacking` (`Anonymous`, `File` with writeback clamping and `file_writable`/`may_have_dirty`, `SharedObject`, and `Kernel` regions protecting `KernelBlock` from guest unmap/reprotect), and transient `unmapping` reservations for off-lock bind-mount `munmap` writeback. Supports both `AddressSpaceMode::Flat` (active bring-up default: contiguous linear memory, `PROT_EXEC` refused with `EACCES`, compact placement above `brk`) and `AddressSpaceMode::Sparse` (`mmap` region at or above `max(DYN_BASE, brk)`, `PROT_EXEC` permitted only `>= DYN_BASE`), plus bounded zero-heap `GuestMem::copy_within` for `mremap`.
+  - **Every memory syscall & VM lifecycle caller routed through `AddressSpace` (`crates/kernel/src/syscall/{mm,mm_ops,dispatch}.rs`, `crates/vm/src/{memory,loader,session}.rs`, `dylink/`, `lifecycle/`):** wired `SYS_brk` (including shrink + zero-on-regrow), `SYS_mmap` (64 KiB alignment, `MAP_FIXED`, `MAP_FIXED_NOREPLACE`), `SYS_munmap`, `SYS_msync` (flag & coverage validation), `SYS_mprotect` (alignment, atomic gap check `ENOMEM`, `PROT_EXEC` and `O_RDONLY` `MAP_SHARED` `EACCES`, VMA split/coalesce), `SYS_madvise` (advice validation, VMA flag recording including `MADV_DONTFORK`/`MADV_WIPEONFORK` honored on `fork()`, `MADV_POPULATE_*`, and `MADV_DONTNEED` zeroing of anonymous private pages), and `SYS_mremap` (in-place shrink/grow, `MREMAP_MAYMOVE`, `MREMAP_FIXED`, `MREMAP_DONTUNMAP`), plus unified VM kernel-region allocation (`alloc_kernel_vma`) for initial images, `SYS_thread_clone` frame buffers/TLS, `dlopen`, and `dladdr`.
+  - **Verification (`crates/kernel/src/mm/{tests,proptest}.rs`, `crates/kernel/src/syscall/mm_tests.rs`, `crates/vm/tests/{syscalls_mm,vma_address_space}.rs`):** added unit tests for both `Flat` and `Sparse` modes, seeded property tests comparing 4,800 randomized operations across `Flat` and `Sparse` modes against an exact per-page reference oracle plus structural VMA invariant checks after every step, end-to-end VM tests covering `brk` shrink/regrow, 64 KiB alignment, `mprotect`, `madvise`, `mremap`, `MAP_FIXED_NOREPLACE`, and `MADV_WIPEONFORK`/`MADV_DONTFORK` across `fork(2)`, and an architecture guard verifying all memory syscalls route through `AddressSpace` with legacy flat fields and `SUBPAGE_MASK` removed. `M3-06` and `M3-07` are now `ready`.
 
 ### M3-02 · `hostmem`: kernel-owned address spaces `L`
 Repo: K · Depends: M1-08 · Model: Fable 5.2

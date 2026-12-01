@@ -210,7 +210,7 @@ const NET_MM_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::MREMAP, |c, a| mm::sys_mremap(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_i32(a, 3), arg_u64(a, 4))),
     (nr::MMAP, |c, a| mm::sys_mmap(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i32(a, 3), arg_i32(a, 4), arg_u64(a, 5))),
     (nr::MPROTECT, |c, a| mm::sys_mprotect(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
-    (nr::MSYNC, |c, a| mm::sys_msync(c, arg_u64(a, 0), arg_u64(a, 1))),
+    (nr::MSYNC, |c, a| mm::sys_msync(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
     (nr::MADVISE, |c, a| mm::sys_madvise(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
 ];
 

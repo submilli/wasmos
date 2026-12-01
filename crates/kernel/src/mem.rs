@@ -288,6 +288,41 @@ pub trait GuestMem {
         Ok(())
     }
 
+    /// Copies `len` bytes from guest `[src, src + len)` to `[dst, dst + len)` in bounded 4 KiB
+    /// stack chunks (Invariant I6/I7: zero heap allocation), safely handling overlaps.
+    fn copy_within(&mut self, src: u64, dst: u64, len: u64) -> Result<(), Errno> {
+        if len == 0 || src == dst {
+            return Ok(());
+        }
+        let _ = self.check_access(src, len, false)?;
+        let _ = self.check_access(dst, len, true)?;
+        let mut buf = [0_u8; 4096];
+        if dst > src && dst < src.saturating_add(len) {
+            let mut rem = len;
+            while rem > 0 {
+                let step_u64 = rem.min(4096);
+                let step = usize::try_from(step_u64).unwrap_or(0);
+                rem = rem.saturating_sub(step_u64);
+                if let Some(chunk) = buf.get_mut(..step) {
+                    self.read_into(src.saturating_add(rem), chunk)?;
+                    self.write_bytes(dst.saturating_add(rem), chunk)?;
+                }
+            }
+        } else {
+            let mut off = 0_u64;
+            while off < len {
+                let step_u64 = len.saturating_sub(off).min(4096);
+                let step = usize::try_from(step_u64).unwrap_or(0);
+                if let Some(chunk) = buf.get_mut(..step) {
+                    self.read_into(src.saturating_add(off), chunk)?;
+                    self.write_bytes(dst.saturating_add(off), chunk)?;
+                }
+                off = off.saturating_add(step_u64);
+            }
+        }
+        Ok(())
+    }
+
     /// Reads a NUL-terminated UTF-8 string up to `max_bytes` (including NUL) without holding a slice.
     fn read_cstr_bounded(&self, addr: u64, max_bytes: usize) -> Result<String, Errno> {
         read_cstr_chunked(self, addr, max_bytes, Errno::Efault)

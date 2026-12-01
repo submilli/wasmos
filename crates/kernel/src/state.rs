@@ -29,7 +29,10 @@ pub use crate::fd::{
     FdEntry, OpenFileDesc, OpenFileKind, PIPE_CAPACITY_BYTES, PipeChannel, PipeRingBuf,
 };
 #[allow(unused_imports)]
-pub use crate::mm::{SharedMmap, insert_free_vma, remove_free_vma_range, take_free_vma};
+pub use crate::mm::{
+    AddressSpace, AddressSpaceMode, InitialRegion, KernelVmaKind, SharedWritebackSpan, Vma,
+    VmaBacking, VmaProt, VmaSharing,
+};
 pub use crate::sched::{ProcRunState, ThreadState, TimerHeap, VmSchedHook};
 #[allow(unused_imports)]
 pub use crate::sync::{FutexKey, FutexTable, FutexWaiter};
@@ -191,11 +194,7 @@ pub struct ProcessEntry {
     pub is_dynamic: bool,
     pub loaded_dsos: Vec<(String, String)>,
     pub mem_id: u64,
-    pub brk_pos: u64,
-    pub free_vmas: BTreeMap<u64, u64>,
-    pub mmap_tails: BTreeMap<u64, (u64, u64)>,
-    pub shared_mmaps: BTreeMap<u64, SharedMmap>,
-    pub unmapping_vmas: BTreeMap<u64, u64>,
+    pub mm: AddressSpace,
     pub fds: BTreeMap<i32, FdEntry>,
     pub rlim_nofile: (u64, u64),
     pub cwd: String,

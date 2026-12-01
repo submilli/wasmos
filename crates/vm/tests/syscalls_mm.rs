@@ -45,7 +45,7 @@ fn record_load_i64_at_dyn(p: &mut WasmProg, base_loc: u32, offset: u64) -> u32 {
 }
 
 #[test]
-fn brk_query_grow_across_pages_read_write_shrink_noop_and_regrow_zeroed() {
+fn brk_query_grow_across_pages_read_write_shrink_and_regrow_zeroed() {
     let mut p = WasmProg::new();
     let s1 = 0x1122_3344_5566_7788_i64;
     let s2 = 0x5a5a_6b6b_7c7c_0d0d_i64;
@@ -73,13 +73,14 @@ fn brk_query_grow_across_pages_read_write_shrink_noop_and_regrow_zeroed() {
     let _ = record_load_i64_at_dyn(&mut p, brk0, 0);
     let _ = record_load_i64_at_dyn(&mut p, brk0, span2.saturating_sub(8));
 
-    // 4. Lower-address brk request returns current brk without shrinking; subsequent grow across
-    //    another page boundary zero-fills newly allocated pages
+    // 4. Lower-address brk request (>= brk0) shrinks the heap and unmaps freed pages; regrowing
+    //    re-maps and zero-fills the previously dirtied pages.
     let shrink_req = add_local_u64(&mut p, brk0, PAGE_SIZE);
     let _ = p.record_sys("SYS_brk", &[Arg::LocalI64(shrink_req)]);
     let span3 = PAGE_SIZE.saturating_mul(3).saturating_add(4096);
     let req3 = add_local_u64(&mut p, brk0, span3);
     let brk3 = p.record_sys("SYS_brk", &[Arg::LocalI64(req3)]);
+    let _ = record_load_i64_at_dyn(&mut p, brk0, span2.saturating_sub(8));
     let _ = record_load_i64_at_dyn(&mut p, brk0, PAGE_SIZE.saturating_mul(3));
 
     // 5. Once mmap allocates above aligned_cur_brk, brk refuses to collide and returns cur_brk
@@ -107,6 +108,7 @@ fn brk_query_grow_across_pages_read_write_shrink_noop_and_regrow_zeroed() {
     assert_eq!(brk0_val.rem_euclid(page_i64), 0);
     let expected_brk1 = brk0_val.saturating_add(4096);
     let expected_brk2 = brk0_val.saturating_add(i64::try_from(span2).unwrap_or(0));
+    let expected_shrink = brk0_val.saturating_add(page_i64);
     let expected_brk3 = brk0_val.saturating_add(i64::try_from(span3).unwrap_or(0));
     let expected_mmap = brk0_val.saturating_add(page_i64.saturating_mul(4));
     assert_eq!(
@@ -122,8 +124,9 @@ fn brk_query_grow_across_pages_read_write_shrink_noop_and_regrow_zeroed() {
             0,
             s1,
             s3,
-            expected_brk2,
+            expected_shrink,
             expected_brk3,
+            0,
             0,
             expected_mmap,
             expected_brk3,
@@ -199,6 +202,8 @@ fn mmap_anonymous_munmap_vma_reuse_zero_fill_map_fixed_mprotect_and_madvise() {
         "SYS_madvise",
         &[Arg::LocalI64(m1), Arg::U64(two_pages), Arg::I32(MADV_DONTNEED)],
     );
+    let _ = record_load_i64_at_dyn(&mut p, m1, 0);
+    let _ = record_load_i64_at_dyn(&mut p, m1, PAGE_SIZE);
     let _ = p.record_sys(
         "SYS_madvise",
         &[Arg::LocalI64(m1), Arg::U64(two_pages), Arg::I32(MADV_NORMAL)],
@@ -231,15 +236,13 @@ fn mmap_anonymous_munmap_vma_reuse_zero_fill_map_fixed_mprotect_and_madvise() {
     let _ = record_load_i64_at_dyn(&mut p, r1, 0);
     let _ = record_load_i64_at_dyn(&mut p, r2, 0);
 
-    // 4. MAP_FIXED replacing middle 4 KiB subpage zeroes [r1+4096 .. r1+8192) while preserving neighbors
-    store_i64_at_dyn(&mut p, r1, 0, keep_lo);
-    store_i64_at_dyn(&mut p, r1, 4096, wipe_mid);
-    store_i64_at_dyn(&mut p, r1, 8192, keep_hi);
-    let mid_addr = add_local_u64(&mut p, r1, 4096);
+    // 4. 64 KiB alignment enforced on MAP_FIXED (r1 + 4096 -> EINVAL); MAP_FIXED replacing middle
+    //    64 KiB page zeroes page 1 while preserving neighbors in a 3-page mapping, then mremap moves it.
+    let subpage_addr = add_local_u64(&mut p, r1, 4096);
     let _ = p.record_sys(
         "SYS_mmap",
         &[
-            Arg::LocalI64(mid_addr),
+            Arg::LocalI64(subpage_addr),
             Arg::I64(4096),
             Arg::I32(linux::PROT_READ | linux::PROT_WRITE),
             Arg::I32(linux::MAP_PRIVATE | linux::MAP_ANONYMOUS | linux::MAP_FIXED),
@@ -247,9 +250,49 @@ fn mmap_anonymous_munmap_vma_reuse_zero_fill_map_fixed_mprotect_and_madvise() {
             Arg::I64(0),
         ],
     );
-    let _ = record_load_i64_at_dyn(&mut p, r1, 0);
-    let _ = record_load_i64_at_dyn(&mut p, r1, 4096);
-    let _ = record_load_i64_at_dyn(&mut p, r1, 8192);
+    let r3 = p.record_sys(
+        "SYS_mmap",
+        &[
+            Arg::I64(0),
+            Arg::U64(PAGE_SIZE.saturating_mul(3)),
+            Arg::I32(linux::PROT_READ | linux::PROT_WRITE),
+            Arg::I32(linux::MAP_PRIVATE | linux::MAP_ANONYMOUS),
+            Arg::I32(-1),
+            Arg::I64(0),
+        ],
+    );
+    store_i64_at_dyn(&mut p, r3, 0, keep_lo);
+    store_i64_at_dyn(&mut p, r3, PAGE_SIZE, wipe_mid);
+    store_i64_at_dyn(&mut p, r3, PAGE_SIZE.saturating_mul(2), keep_hi);
+    let mid_page = add_local_u64(&mut p, r3, PAGE_SIZE);
+    let _ = p.record_sys(
+        "SYS_mmap",
+        &[
+            Arg::LocalI64(mid_page),
+            Arg::U64(PAGE_SIZE),
+            Arg::I32(linux::PROT_READ | linux::PROT_WRITE),
+            Arg::I32(linux::MAP_PRIVATE | linux::MAP_ANONYMOUS | linux::MAP_FIXED),
+            Arg::I32(-1),
+            Arg::I64(0),
+        ],
+    );
+    let _ = record_load_i64_at_dyn(&mut p, r3, 0);
+    let _ = record_load_i64_at_dyn(&mut p, r3, PAGE_SIZE);
+    let _ = record_load_i64_at_dyn(&mut p, r3, PAGE_SIZE.saturating_mul(2));
+
+    // 5. mremap with MREMAP_MAYMOVE expands r3 page 0 (blocked by page 1) into a new 2-page mapping.
+    let moved = p.record_sys(
+        "SYS_mremap",
+        &[
+            Arg::LocalI64(r3),
+            Arg::U64(PAGE_SIZE),
+            Arg::U64(two_pages),
+            Arg::I32(linux::MREMAP_MAYMOVE),
+            Arg::I64(0),
+        ],
+    );
+    let _ = record_load_i64_at_dyn(&mut p, moved, 0);
+    let _ = record_load_i64_at_dyn(&mut p, moved, PAGE_SIZE);
 
     let out = run_wasm(&p.finish(), &["/bin/mm_anon"], &[], b"");
     assert_eq!(out.exit_code, 0);
@@ -259,6 +302,8 @@ fn mmap_anonymous_munmap_vma_reuse_zero_fill_map_fixed_mprotect_and_madvise() {
     assert!(base >= page_i64.saturating_mul(8));
     assert_eq!(base.rem_euclid(page_i64), 0);
     let second_page = base.saturating_add(page_i64);
+    let r3_expected = base.saturating_add(page_i64.saturating_mul(2));
+    let moved_expected = r3_expected.saturating_add(page_i64.saturating_mul(3));
     assert_eq!(
         rets,
         vec![
@@ -274,14 +319,21 @@ fn mmap_anonymous_munmap_vma_reuse_zero_fill_map_fixed_mprotect_and_madvise() {
             0,
             0,
             0,
+            0,
+            0,
             base,
             second_page,
             0,
             0,
-            base.saturating_add(4096),
+            Errno::Einval.to_syscall_ret(),
+            r3_expected,
+            r3_expected.saturating_add(page_i64),
             keep_lo,
             0,
             keep_hi,
+            moved_expected,
+            keep_lo,
+            0,
         ]
     );
 }
@@ -428,7 +480,7 @@ fn mmap_file_backed_private_vs_shared_msync_and_munmap_flush() {
             24,
             0,
             24,
-            0,
+            Errno::Enomem.to_syscall_ret(), // msync after munmap fails with ENOMEM!
             24,
             0,
         ]

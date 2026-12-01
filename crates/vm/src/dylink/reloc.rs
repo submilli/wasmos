@@ -5,22 +5,19 @@
 
 use std::collections::BTreeMap;
 
-use wasmos_abi::{DYN_BASE, Errno, GuestAddr};
+use wasmos_abi::{DYN_BASE, GuestAddr};
 use wasmos_kernel::dylink::DylinkMetadata;
 use wasmos_kernel::signal::SIGSEGV;
 use wasmtime::{
-    AsContextMut, Extern, Func, FuncType, Global, GlobalType, Instance, Memory, Module, Mutability,
-    Ref, Store, Table, TypedFunc, Val, ValType,
+    Extern, Func, FuncType, Global, GlobalType, Instance, Memory, Module, Mutability, Ref, Store,
+    Table, TypedFunc, Val, ValType,
 };
 
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{
     HostTrap, VmResult, classify_instantiation_error, classify_resource_error,
 };
-use crate::memory::WASM_PAGE_SIZE;
 use crate::state::{DynamicProcessVm, StoreData};
-
-static ZERO_PAGE: [u8; 65_536] = [0_u8; 65_536];
 
 pub(super) fn is_synthetic_linker_export(name: &str) -> bool {
     matches!(
@@ -365,36 +362,6 @@ async fn patch_single_got_mem(
                 Val::I64(i64::from_ne_bytes(slot.to_ne_bytes())),
             )
             .map_err(KernelBug::Engine)?;
-    }
-    Ok(())
-}
-
-pub(super) fn zero_dirty_range<C: AsContextMut>(
-    mut ctx: C,
-    mem: Memory,
-    start: u64,
-    len: u64,
-) -> Result<(), Errno> {
-    if len == 0 {
-        return Ok(());
-    }
-    let total_bytes = u64::try_from(mem.data(&ctx).len()).map_err(|_| Errno::Efault)?;
-    let end = GuestAddr::new(start).validate_range(len, total_bytes)?;
-    let mut pos = start;
-    while pos < end {
-        let page_rem = WASM_PAGE_SIZE.saturating_sub(pos & WASM_PAGE_SIZE.saturating_sub(1));
-        let chunk_u64 = end.saturating_sub(pos).min(page_rem);
-        let chunk_len = usize::try_from(chunk_u64).map_err(|_| Errno::Efault)?;
-        let off = usize::try_from(pos).map_err(|_| Errno::Efault)?;
-        let is_dirty = mem
-            .data(&ctx)
-            .get(off..off.saturating_add(chunk_len))
-            .is_some_and(|s| s.iter().any(|&b| b != 0));
-        if is_dirty {
-            let zeros = ZERO_PAGE.get(..chunk_len).ok_or(Errno::Efault)?;
-            mem.write(&mut ctx, off, zeros).map_err(|_| Errno::Efault)?;
-        }
-        pos = pos.saturating_add(chunk_u64);
     }
     Ok(())
 }

@@ -13,6 +13,7 @@ use wasmos_abi::{
 };
 use wasmos_kernel::dylink::{PreloadedDsoCache, has_dylink_section};
 use wasmos_kernel::entropy::Entropy;
+use wasmos_kernel::mm::{AddressSpace, AddressSpaceMode, InitialRegion};
 use wasmos_kernel::signal::SIGILL;
 use wasmtime::{
     Extern, ExternType, Func, FuncType, Global, GlobalType, Instance, Linker, Memory, Module,
@@ -22,8 +23,8 @@ use wasmtime::{
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{HostTrap, VmResult, classify_resource_error};
 use crate::memory::{
-    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, allocate_process_memory, bytes_to_pages,
-    init_kernel_block_at,
+    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, allocate_process_memory,
+    build_initial_image_regions, bytes_to_pages, init_kernel_block_at,
 };
 use crate::os::Os;
 use crate::process_vm::{
@@ -81,7 +82,20 @@ pub(crate) struct SpawnedImage {
     pub(crate) kb_addr: u64,
     pub(crate) dso_tls_bases: Vec<i64>,
     pub(crate) brk_start: u64,
+    pub(crate) initial_regions: Vec<InitialRegion>,
     pub(crate) dyn_state: Option<DynamicProcessVm>,
+}
+
+impl SpawnedImage {
+    #[must_use]
+    pub(crate) fn build_address_space(&self, task_size: u64) -> AddressSpace {
+        AddressSpace::from_initial_regions(
+            AddressSpaceMode::Flat,
+            &self.initial_regions,
+            self.brk_start,
+            task_size,
+        )
+    }
 }
 
 /// Newly constructed `Store<StoreData>`, instantiated image, and `_start` fiber ready to become
@@ -467,6 +481,13 @@ async fn load_static_image(
             .set(&mut *store, Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())))
             .map_err(KernelBug::Engine)?;
     }
+    let initial_regions = build_initial_image_regions(
+        aux_page_base,
+        aux_page_base,
+        aux_bytes,
+        frame_buf_start,
+        brk_start,
+    );
     Ok(SpawnedImage {
         memory: mem,
         instance,
@@ -477,6 +498,7 @@ async fn load_static_image(
         kb_addr,
         dso_tls_bases: Vec::new(),
         brk_start,
+        initial_regions,
         dyn_state: None,
     })
 }

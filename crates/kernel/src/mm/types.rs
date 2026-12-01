@@ -1,0 +1,430 @@
+//! Core types and 64 KiB page-alignment helpers for [`super::AddressSpace`]
+//! (`docs/arch.md` §6; `docs/abi.md` §3; `docs/arch-plan.md` M3-01).
+
+#![forbid(unsafe_code)]
+
+use wasmos_abi::linux::{PROT_EXEC, PROT_READ, PROT_WRITE};
+use wasmos_abi::{Errno, PAGE_SHIFT, PAGE_SIZE};
+
+use super::AddressSpace;
+
+/// Mask for the low 16 bits within a 64 KiB guest page (`PAGE_SIZE - 1`).
+pub const PAGE_MASK: u64 = PAGE_SIZE.saturating_sub(1);
+
+/// Returns `true` iff `addr` is aligned to the 64 KiB guest page size.
+#[must_use]
+pub const fn is_page_aligned(addr: u64) -> bool {
+    (addr & PAGE_MASK) == 0
+}
+
+/// Rounds `val` up to the next multiple of `PAGE_SIZE`, returning `None` on `u64` overflow.
+#[must_use]
+pub const fn page_align_up(val: u64) -> Option<u64> {
+    match val.checked_add(PAGE_MASK) {
+        Some(sum) => Some(sum & !PAGE_MASK),
+        None => None,
+    }
+}
+
+/// Rounds `val` down to the nearest multiple of `PAGE_SIZE`.
+#[must_use]
+pub const fn page_align_down(val: u64) -> u64 {
+    val & !PAGE_MASK
+}
+
+/// Converts a byte count to the number of 64 KiB pages required, returning `None` on overflow.
+#[must_use]
+pub const fn bytes_to_pages_checked(bytes: u64) -> Option<u64> {
+    match page_align_up(bytes) {
+        Some(aligned) => Some(aligned >> PAGE_SHIFT),
+        None => None,
+    }
+}
+
+/// Address-space backing mode (`docs/arch.md` §6.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AddressSpaceMode {
+    /// Bring-up flat mode: contiguous linear memory from 0, protections tracked in VMAs,
+    /// `PROT_EXEC` refused, non-fixed `mmap` placed compactly above `brk`.
+    #[default]
+    Flat,
+    /// Target sparse mode: sparse `TASK_SIZE` reservation, non-fixed `mmap` placed at or above
+    /// `max(DYN_BASE, brk)`, `PROT_EXEC` allowed only at or above `DYN_BASE`.
+    Sparse,
+}
+
+/// Page protection bitmask (`PROT_READ`, `PROT_WRITE`, `PROT_EXEC`; empty = `PROT_NONE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct VmaProt(u8);
+
+impl VmaProt {
+    pub const NONE: Self = Self(0);
+    pub const READ: Self = Self(1 << 0);
+    pub const WRITE: Self = Self(1 << 1);
+    pub const EXEC: Self = Self(1 << 2);
+    pub const RW: Self = Self((1 << 0) | (1 << 1));
+    pub const RX: Self = Self((1 << 0) | (1 << 2));
+    pub const RWX: Self = Self((1 << 0) | (1 << 1) | (1 << 2));
+
+    pub fn from_linux_prot(prot: i32) -> Result<Self, Errno> {
+        let allowed = PROT_READ | PROT_WRITE | PROT_EXEC;
+        if (prot & !allowed) != 0 {
+            return Err(Errno::Einval);
+        }
+        let mut bits = 0_u8;
+        if (prot & PROT_READ) != 0 {
+            bits |= Self::READ.0;
+        }
+        if (prot & PROT_WRITE) != 0 {
+            bits |= Self::WRITE.0;
+        }
+        if (prot & PROT_EXEC) != 0 {
+            bits |= Self::EXEC.0;
+        }
+        Ok(Self(bits))
+    }
+
+    #[must_use]
+    pub const fn to_linux_prot(self) -> i32 {
+        let mut out = 0_i32;
+        if self.contains_read() {
+            out |= PROT_READ;
+        }
+        if self.contains_write() {
+            out |= PROT_WRITE;
+        }
+        if self.contains_exec() {
+            out |= PROT_EXEC;
+        }
+        out
+    }
+
+    #[must_use]
+    pub const fn contains_read(self) -> bool {
+        (self.0 & Self::READ.0) != 0
+    }
+
+    #[must_use]
+    pub const fn contains_write(self) -> bool {
+        (self.0 & Self::WRITE.0) != 0
+    }
+
+    #[must_use]
+    pub const fn contains_exec(self) -> bool {
+        (self.0 & Self::EXEC.0) != 0
+    }
+
+    #[must_use]
+    pub const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` when this protection commits host pages (`PROT_NONE` is free; arch §6.3).
+    #[must_use]
+    pub const fn is_committed(self) -> bool {
+        self.0 != 0
+    }
+}
+
+/// Sharing mode of a VMA (`MAP_PRIVATE` vs `MAP_SHARED`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VmaSharing {
+    Private,
+    Shared,
+}
+
+/// Advisory access pattern recorded by `madvise(2)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VmaAdvice {
+    #[default]
+    Normal,
+    Random,
+    Sequential,
+    WillNeed,
+}
+
+/// Per-VMA policy flags updated by `madvise(2)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct VmaFlags {
+    pub advice: VmaAdvice,
+    pub dontfork: bool,
+    pub wipeonfork: bool,
+}
+
+/// Sub-category of kernel-owned regions mapped into the guest address space (`docs/abi.md` §3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KernelVmaKind {
+    /// Static or dynamic program image (stack, data, BSS, DSO static memory).
+    Image,
+    /// Initial `argv`/`envp`/`auxv` string area.
+    Aux,
+    /// Per-thread kernel block and fork unwind frame buffer (guest must not unmap/reprotect).
+    KernelBlock,
+    /// Runtime dynamic-linker allocations (`dlopen`, extra TLS, `dladdr` strings).
+    Dylink,
+}
+
+/// Backing store of a VMA (`docs/arch.md` §6.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VmaBacking {
+    /// Demand-zero anonymous private or shared memory (`brk`, stacks, `MAP_ANONYMOUS`).
+    Anonymous,
+    /// File-backed mapping (`MAP_PRIVATE` copy or `MAP_SHARED` VFS writeback).
+    File {
+        path: String,
+        offset: u64,
+        /// Byte length covered by the original mapping for `MAP_SHARED` writeback clamping
+        /// (`<= vma.len`).
+        valid_len: u64,
+        /// Whether the backing FD was opened writable (`O_RDWR`); gates `mprotect(PROT_WRITE)`
+        /// on `MAP_SHARED` mappings.
+        file_writable: bool,
+        /// Whether this `MAP_SHARED` mapping has ever been writable and therefore requires
+        /// writeback on `msync`, `munmap`, or process teardown.
+        may_have_dirty: bool,
+    },
+    /// Shared memory object backing (reserved for M6 `shm` / shared anonymous mappings).
+    SharedObject { id: u64, offset: u64 },
+    /// Kernel-managed mapping (image, auxv, kernel block / frame buffer, dynamic-linker memory).
+    Kernel(KernelVmaKind),
+}
+
+/// One contiguous, 64 KiB page-aligned virtual memory area in an [`AddressSpace`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vma {
+    pub start: u64,
+    pub len: u64,
+    pub prot: VmaProt,
+    pub sharing: VmaSharing,
+    pub flags: VmaFlags,
+    pub backing: VmaBacking,
+}
+
+impl Vma {
+    #[must_use]
+    pub const fn end(&self) -> u64 {
+        self.start.saturating_add(self.len)
+    }
+
+    #[must_use]
+    pub const fn is_kernel_block(&self) -> bool {
+        matches!(self.backing, VmaBacking::Kernel(KernelVmaKind::KernelBlock))
+    }
+
+    #[must_use]
+    pub fn is_shared_dirty_file(&self) -> bool {
+        self.sharing == VmaSharing::Shared
+            && matches!(
+                self.backing,
+                VmaBacking::File {
+                    valid_len,
+                    may_have_dirty: true,
+                    ..
+                } if valid_len > 0
+            )
+    }
+
+    /// Splits `self` at page-aligned interior boundary `mid` (`self.start < mid < self.end()`).
+    #[must_use]
+    pub(crate) fn split_at(self, mid: u64) -> (Self, Self) {
+        let left_len = mid.saturating_sub(self.start);
+        let right_len = self.end().saturating_sub(mid);
+        let (left_backing, right_backing) = match self.backing {
+            VmaBacking::Anonymous => (VmaBacking::Anonymous, VmaBacking::Anonymous),
+            VmaBacking::Kernel(k) => (VmaBacking::Kernel(k), VmaBacking::Kernel(k)),
+            VmaBacking::SharedObject { id, offset } => (
+                VmaBacking::SharedObject { id, offset },
+                VmaBacking::SharedObject { id, offset: offset.saturating_add(left_len) },
+            ),
+            VmaBacking::File { path, offset, valid_len, file_writable, may_have_dirty } => (
+                VmaBacking::File {
+                    path: path.clone(),
+                    offset,
+                    valid_len: valid_len.min(left_len),
+                    file_writable,
+                    may_have_dirty,
+                },
+                VmaBacking::File {
+                    path,
+                    offset: offset.saturating_add(left_len),
+                    valid_len: valid_len.saturating_sub(left_len),
+                    file_writable,
+                    may_have_dirty,
+                },
+            ),
+        };
+        (
+            Self { start: self.start, len: left_len, prot: self.prot, sharing: self.sharing, flags: self.flags, backing: left_backing },
+            Self { start: mid, len: right_len, prot: self.prot, sharing: self.sharing, flags: self.flags, backing: right_backing },
+        )
+    }
+
+    /// Returns `true` iff `self` and immediately following `next` can coalesce into one VMA.
+    #[must_use]
+    pub(crate) fn can_merge_with(&self, next: &Self) -> bool {
+        if self.end() != next.start
+            || self.prot != next.prot
+            || self.sharing != next.sharing
+            || self.flags != next.flags
+        {
+            return false;
+        }
+        match (&self.backing, &next.backing) {
+            (VmaBacking::Anonymous, VmaBacking::Anonymous)
+            | (VmaBacking::Kernel(KernelVmaKind::Image), VmaBacking::Kernel(KernelVmaKind::Image)) => true,
+            (
+                VmaBacking::SharedObject { id: id1, offset: o1 },
+                VmaBacking::SharedObject { id: id2, offset: o2 },
+            ) => id1 == id2 && o1.checked_add(self.len) == Some(*o2),
+            (
+                VmaBacking::File { path: p1, offset: o1, valid_len: vl1, file_writable: w1, may_have_dirty: d1 },
+                VmaBacking::File { path: p2, offset: o2, file_writable: w2, may_have_dirty: d2, .. },
+            ) => p1 == p2 && w1 == w2 && d1 == d2 && *vl1 == self.len && o1.checked_add(self.len) == Some(*o2),
+            _ => false,
+        }
+    }
+
+    /// Merges `next` into `self` (caller must have checked [`Self::can_merge_with`]).
+    pub(crate) fn merge_right(&mut self, next: Self) {
+        let old_len = self.len;
+        self.len = self.len.saturating_add(next.len);
+        if let (
+            VmaBacking::File { valid_len: vl1, .. },
+            VmaBacking::File { valid_len: vl2, .. },
+        ) = (&mut self.backing, &next.backing)
+        {
+            *vl1 = old_len.saturating_add(*vl2);
+        }
+    }
+
+    /// Extracts a `MAP_SHARED` file writeback span if `self` is a dirty-capable shared file VMA.
+    #[must_use]
+    pub(crate) fn shared_writeback_span(&self) -> Option<SharedWritebackSpan> {
+        if self.sharing != VmaSharing::Shared {
+            return None;
+        }
+        if let VmaBacking::File { path, offset, valid_len, may_have_dirty: true, .. } = &self.backing {
+            if *valid_len > 0 {
+                return Some(SharedWritebackSpan {
+                    start: self.start,
+                    end: self.start.saturating_add(*valid_len),
+                    path: path.clone(),
+                    file_off: *offset,
+                });
+            }
+        }
+        None
+    }
+}
+
+/// Extracted `MAP_SHARED` file-backed writeback slice returned when unmapping or tearing down VMAs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedWritebackSpan {
+    pub start: u64,
+    pub end: u64,
+    pub path: String,
+    pub file_off: u64,
+}
+
+/// Initial region descriptor supplied by static/dynamic image loaders (`loader.rs`, `dylink/`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InitialRegion {
+    pub start: u64,
+    pub len: u64,
+    pub prot: VmaProt,
+    pub kind: KernelVmaKind,
+}
+
+/// Planned `SYS_brk` transition produced before mutating linear memory or `AddressSpace`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrkPlan {
+    NoChange { cur_brk: u64 },
+    Shrink { new_brk: u64, unmap_start: u64, unmap_end: u64 },
+    Grow { new_brk: u64, map_start: u64, map_end: u64 },
+}
+
+/// Requested backing kind for [`AddressSpace::plan_mmap`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MmapBackingReq {
+    Anonymous,
+    File {
+        path: String,
+        offset: u64,
+        file_writable: bool,
+    },
+}
+
+/// Parsed request parameters for [`AddressSpace::plan_mmap`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MmapRequest {
+    pub addr: u64,
+    pub len: u64,
+    pub prot: i32,
+    pub flags: i32,
+    pub backing: MmapBackingReq,
+}
+
+/// Validated placement plan for `SYS_mmap`, applied via [`AddressSpace::commit_mmap`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MmapPlan {
+    pub start: u64,
+    pub aligned_len: u64,
+    pub requested_len: u64,
+    pub prot: VmaProt,
+    pub sharing: VmaSharing,
+    pub replace_existing: bool,
+}
+
+impl MmapPlan {
+    #[must_use]
+    pub const fn end(&self) -> u64 {
+        self.start.saturating_add(self.aligned_len)
+    }
+}
+
+/// Result of [`AddressSpace::munmap`]: page-aligned unmapped span and extracted `MAP_SHARED` flushes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MunmapResult {
+    pub start: u64,
+    pub end: u64,
+    pub shared_flushes: Vec<SharedWritebackSpan>,
+}
+
+/// Parsed request parameters for [`AddressSpace::plan_mremap`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MremapRequest {
+    pub old_addr: u64,
+    pub old_size: u64,
+    pub new_size: u64,
+    pub flags: i32,
+    pub new_addr: u64,
+}
+
+/// Validated transition plan for `SYS_mremap`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MremapPlan {
+    pub old_start: u64,
+    pub old_len: u64,
+    pub new_start: u64,
+    pub new_len: u64,
+    pub copy_len: u64,
+    pub zero_ranges: Vec<(u64, u64)>,
+    pub shrink_unmap: Option<(u64, u64)>,
+    pub replace_target: bool,
+    pub remove_old: bool,
+    pub new_vma: Vma,
+}
+
+/// Outcome of [`AddressSpace::madvise`]: guest memory ranges (if any) that must be zeroed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MadvisePlan {
+    pub zero_ranges: Vec<(u64, u64)>,
+}
+
+/// Cloned child [`AddressSpace`] produced by [`AddressSpace::clone_for_fork`] along with any
+/// `MADV_WIPEONFORK` ranges that must be zeroed in the child's linear memory.
+#[derive(Clone, Debug)]
+pub struct ForkMmSnapshot {
+    pub child_mm: AddressSpace,
+    pub wipe_ranges: Vec<(u64, u64)>,
+}

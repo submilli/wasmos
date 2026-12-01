@@ -81,11 +81,7 @@ pub(crate) fn insert_test_proc_and_thread(
             is_dynamic: false,
             loaded_dsos: Vec::new(),
             mem_id: u64::try_from(pid).unwrap_or(1),
-            brk_pos: 0x4_0000,
-            free_vmas: BTreeMap::new(),
-            mmap_tails: BTreeMap::new(),
-            shared_mmaps: BTreeMap::new(),
-            unmapping_vmas: BTreeMap::new(),
+            mm: crate::mm::AddressSpace::new_flat(0x4_0000, wasmos_abi::DEFAULT_TASK_SIZE),
             fds: BTreeMap::new(),
             rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE,
             cwd: "/".to_string(),
@@ -173,7 +169,7 @@ fn kernel_modules_contain_no_engine_crate_references() {
     let forbidden = concat!("wasm", "time");
     let required_roots = [
         "budget.rs", "clock.rs", "dylink.rs", "entropy.rs", "event.rs", "fd", "lib.rs",
-        "mem.rs", "mm.rs", "net", "sched", "signal", "state.rs", "sync.rs", "syscall",
+        "mem.rs", "mm", "net", "sched", "signal", "state.rs", "sync.rs", "syscall",
         "tty", "vfs",
     ];
     for req in required_roots {

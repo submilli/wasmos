@@ -424,7 +424,7 @@ async fn munmap_vma_race_msync_error_symlinkat_utimensat_escapes_and_exec_budget
     let maddr = u64::try_from(maddr_i64).unwrap_or(0);
     host.fail_writes.store(true, Ordering::Release);
     assert_eq!(
-        run_async_tid(&mut h, 1, 1, |c| sys_msync(c, maddr, 4096)).await,
+        run_async_tid(&mut h, 1, 1, |c| sys_msync(c, maddr, 4096, wasmos_abi::linux::MS_SYNC)).await,
         SyscallOutcome::err(Errno::Eio)
     );
     host.fail_writes.store(false, Ordering::Release);

@@ -11,7 +11,6 @@ pub(crate) mod fork;
 pub(crate) mod threads;
 
 use wasmos_kernel::mem::GuestMemory;
-use wasmos_kernel::mm::insert_free_vma;
 use wasmos_kernel::state::{ThreadEntry, ZombieChild};
 use wasmos_kernel::sync::walk_robust_list;
 use wasmos_kernel::syscall::mm::{BindMmapTeardownPlan, take_bind_shared_mmap_teardown};
@@ -214,10 +213,10 @@ pub(crate) async fn finish_single_thread(
         let mut k = os.lock_kernel()?;
         if let Some(p) = k.processes.get_mut(&pid) {
             if let Some(fb_addr) = thread_entry.frame_buf_addr {
-                insert_free_vma(&mut p.free_vmas, fb_addr, FORK_FRAME_BUF_BYTES);
+                p.mm.free_kernel_region(fb_addr, FORK_FRAME_BUF_BYTES);
             }
             if let Some((vma_addr, vma_len)) = thread_entry.extra_tls_vma {
-                insert_free_vma(&mut p.free_vmas, vma_addr, vma_len);
+                p.mm.free_kernel_region(vma_addr, vma_len);
             }
         }
     }

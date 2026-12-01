@@ -6,13 +6,14 @@ use wasmos_abi::wire::DlInfo;
 use wasmos_abi::{DYN_BASE, Errno};
 use wasmos_kernel::dylink::{RTLD_DEFAULT_HANDLE, RTLD_NEXT_HANDLE};
 use wasmos_kernel::mem::{GuestMem, SliceGuestMem};
-use wasmos_kernel::mm::{insert_free_vma, take_free_vma};
+use wasmos_kernel::mm::KernelVmaKind;
 use wasmtime::{Func, Memory, Ref, Store, Table};
 
 pub(crate) use super::dlopen::handle_dlopen_request;
-use super::reloc::{store_write_bytes, zero_dirty_range};
+use super::reloc::store_write_bytes;
 use crate::error::KernelBug;
-use crate::memory::{WASM_PAGE_SIZE, align_up_pow2, bytes_to_pages, kernel_memory_grow};
+use crate::fault::VmError;
+use crate::memory::alloc_kernel_vma;
 use crate::os::Os;
 use crate::os_instance::PendingDlfcn;
 use crate::process_vm::ProcessVm;
@@ -263,39 +264,20 @@ async fn intern_dladdr_string(
     let Ok(len_u64) = u64::try_from(bytes.len()) else {
         return Ok(Err(Errno::Enomem));
     };
-    let pages = bytes_to_pages(len_u64).max(1);
-    let alloc_bytes = pages.saturating_mul(WASM_PAGE_SIZE);
-    let reused = {
-        let mut kernel = os.lock_kernel()?;
-        kernel
-            .processes
-            .get_mut(&pid)
-            .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes))
-    };
-    let addr = if let Some(a) = reused {
-        if let Err(e) = zero_dirty_range(&mut proc_vm.store, mem, a, alloc_bytes) {
-            return Ok(Err(e));
-        }
-        a
-    } else {
-        let Ok(old) = kernel_memory_grow(&mut proc_vm.store, mem, pages) else {
-            return Ok(Err(Errno::Enomem));
-        };
-        old.saturating_mul(WASM_PAGE_SIZE)
+    let addr = match alloc_kernel_vma(
+        os,
+        &mut proc_vm.store,
+        mem,
+        pid,
+        len_u64,
+        KernelVmaKind::Dylink,
+    ) {
+        Ok((a, _)) => a,
+        Err(VmError::Bug(bug)) => return Err(bug),
+        Err(VmError::Guest(fault)) => return Ok(Err(fault.errno())),
     };
     if let Err(e) = SliceGuestMem(mem.data_mut(&mut proc_vm.store)).copy_out(addr, &bytes) {
         return Ok(Err(e));
-    }
-    let rem = alloc_bytes.saturating_sub(align_up_pow2(len_u64, 64));
-    if rem >= 4096 {
-        let mut kernel = os.lock_kernel()?;
-        if let Some(p) = kernel.processes.get_mut(&pid) {
-            insert_free_vma(
-                &mut p.free_vmas,
-                addr.saturating_add(align_up_pow2(len_u64, 64)),
-                rem,
-            );
-        }
     }
     if let Some(ds) = proc_vm.dyn_state.as_mut() {
         ds.dladdr_strings.insert(s.to_string(), addr);

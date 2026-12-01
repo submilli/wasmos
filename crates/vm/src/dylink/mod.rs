@@ -17,6 +17,7 @@ use std::sync::Arc;
 use wasmos_abi::kernel_block;
 use wasmos_kernel::dylink::{PreloadedDsoCache, parent_dir_of, parse_dylink0};
 use wasmos_kernel::entropy::Entropy;
+use wasmos_kernel::mm::KernelVmaKind;
 use wasmtime::{
     Global, GlobalType, Linker, Memory, Module, Mutability, Ref, RefType, Store, Table, TableType,
     TypedFunc, Val, ValType,
@@ -28,8 +29,8 @@ use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmResult, classify_resource_error, classify_wasm_exec_error};
 use crate::loader::{SpawnedImage, write_initial_stack};
 use crate::memory::{
-    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, allocate_process_memory, bytes_to_pages,
-    init_kernel_block_at, kernel_memory_grow,
+    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, alloc_kernel_vma, allocate_process_memory,
+    build_initial_image_regions, bytes_to_pages, init_kernel_block_at,
 };
 use crate::os::Os;
 use crate::process_vm::ProcessVm;
@@ -46,11 +47,15 @@ pub(crate) async fn activate_thread_before_step(
     proc_vm: &mut ProcessVm,
     tid: i32,
 ) -> VmResult<()> {
-    allocate_missing_thread_tls(proc_vm, tid).await?;
+    allocate_missing_thread_tls(os, proc_vm, tid).await?;
     restore_thread_globals_and_tls(os, proc_vm, tid).await
 }
 
-async fn allocate_missing_thread_tls(proc_vm: &mut ProcessVm, tid: i32) -> VmResult<()> {
+async fn allocate_missing_thread_tls(
+    os: &Os,
+    proc_vm: &mut ProcessVm,
+    tid: i32,
+) -> VmResult<()> {
     let missing_tls = {
         let Some(ds) = &proc_vm.dyn_state else {
             return Ok(());
@@ -83,10 +88,15 @@ async fn allocate_missing_thread_tls(proc_vm: &mut ProcessVm, tid: i32) -> VmRes
         }
     }
     let mut cursor = if total_bytes > 0 {
-        let pages = bytes_to_pages(total_bytes).max(1);
-        let old_pages = kernel_memory_grow(&mut proc_vm.store, mem, pages)
-            .map_err(classify_resource_error)?;
-        old_pages.saturating_mul(WASM_PAGE_SIZE)
+        let (base, _) = alloc_kernel_vma(
+            os,
+            &mut proc_vm.store,
+            mem,
+            proc_vm.pid,
+            total_bytes,
+            KernelVmaKind::Dylink,
+        )?;
+        base
     } else {
         0
     };
@@ -407,6 +417,13 @@ async fn instantiate_dynamic_image(
         .map(|m| m.instance)
         .ok_or_else(|| GuestFault::missing_export("_start"))?;
 
+    let initial_regions = build_initial_image_regions(
+        layout.stack_high,
+        layout.aux_page_base,
+        layout.aux_bytes,
+        layout.frame_buf_page,
+        layout.brk_start,
+    );
     Ok(SpawnedImage {
         memory: mem,
         instance: main_instance,
@@ -417,6 +434,7 @@ async fn instantiate_dynamic_image(
         kb_addr,
         dso_tls_bases,
         brk_start: layout.brk_start,
+        initial_regions,
         dyn_state: Some(dyn_state),
     })
 }

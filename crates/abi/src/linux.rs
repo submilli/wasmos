@@ -109,7 +109,7 @@ pub const GRND_NONBLOCK: u32 = 0x0001;
 pub const GRND_RANDOM: u32 = 0x0002;
 pub const GRND_INSECURE: u32 = 0x0004;
 
-// `mmap(2)` / `mprotect(2)` protection and mapping flags (`asm-generic/mman-common.h`)
+// `mmap(2)` / `mprotect(2)` / `mremap(2)` / `msync(2)` / `madvise(2)` flags (`asm-generic/mman-common.h`)
 pub const PROT_NONE: i32 = 0x0;
 pub const PROT_READ: i32 = 0x1;
 pub const PROT_WRITE: i32 = 0x2;
@@ -117,8 +117,45 @@ pub const PROT_EXEC: i32 = 0x4;
 
 pub const MAP_SHARED: i32 = 0x01;
 pub const MAP_PRIVATE: i32 = 0x02;
+pub const MAP_SHARED_VALIDATE: i32 = 0x03;
+pub const MAP_TYPE: i32 = 0x0f;
 pub const MAP_FIXED: i32 = 0x10;
 pub const MAP_ANONYMOUS: i32 = 0x20;
+pub const MAP_NORESERVE: i32 = 0x4000;
+pub const MAP_POPULATE: i32 = 0x8000;
+pub const MAP_NONBLOCK: i32 = 0x0001_0000;
+pub const MAP_STACK: i32 = 0x0002_0000;
+pub const MAP_FIXED_NOREPLACE: i32 = 0x0010_0000;
+
+pub const MREMAP_MAYMOVE: i32 = 0x1;
+pub const MREMAP_FIXED: i32 = 0x2;
+pub const MREMAP_DONTUNMAP: i32 = 0x4;
+
+pub const MS_ASYNC: i32 = 0x1;
+pub const MS_INVALIDATE: i32 = 0x2;
+pub const MS_SYNC: i32 = 0x4;
+
+pub const MADV_NORMAL: i32 = 0;
+pub const MADV_RANDOM: i32 = 1;
+pub const MADV_SEQUENTIAL: i32 = 2;
+pub const MADV_WILLNEED: i32 = 3;
+pub const MADV_DONTNEED: i32 = 4;
+pub const MADV_FREE: i32 = 8;
+pub const MADV_REMOVE: i32 = 9;
+pub const MADV_DONTFORK: i32 = 10;
+pub const MADV_DOFORK: i32 = 11;
+pub const MADV_MERGEABLE: i32 = 12;
+pub const MADV_UNMERGEABLE: i32 = 13;
+pub const MADV_HUGEPAGE: i32 = 14;
+pub const MADV_NOHUGEPAGE: i32 = 15;
+pub const MADV_DONTDUMP: i32 = 16;
+pub const MADV_DODUMP: i32 = 17;
+pub const MADV_WIPEONFORK: i32 = 18;
+pub const MADV_KEEPONFORK: i32 = 19;
+pub const MADV_COLD: i32 = 20;
+pub const MADV_PAGEOUT: i32 = 21;
+pub const MADV_POPULATE_READ: i32 = 22;
+pub const MADV_POPULATE_WRITE: i32 = 23;
 
 // Timer and eventfd flags
 pub const TIMER_ABSTIME: i32 = 1;

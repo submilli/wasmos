@@ -3,8 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-use wasmos_abi::{DEFAULT_FORK_FRAME_BUF_BYTES, Errno, PAGE_SHIFT, PAGE_SIZE, kernel_block};
+use wasmos_abi::{
+    DEFAULT_FORK_FRAME_BUF_BYTES, Errno, GuestAddr, PAGE_SHIFT, PAGE_SIZE, kernel_block,
+};
 use wasmos_kernel::mem::SliceGuestMem;
+use wasmos_kernel::mm::{InitialRegion, KernelVmaKind, VmaProt};
 use wasmos_kernel::state::KernelState;
 use wasmtime::{AsContextMut, Memory, MemoryType, MemoryTypeBuilder, Store};
 
@@ -132,4 +135,117 @@ pub(crate) fn with_os_kernel_and_mem<R>(
     let mut guest_mem = SliceGuestMem(mem.data_mut(store));
     let mut kernel = os.lock_kernel()?;
     Ok(f(&mut kernel, &mut guest_mem))
+}
+
+static ZERO_PAGE: [u8; 65_536] = [0_u8; 65_536];
+
+/// Zeroes only non-zero 64 KiB pages within `[start, start + len)` of `mem`, avoiding touching
+/// untouched demand-zero pages.
+pub(crate) fn zero_dirty_pages(store: &mut Store<StoreData>, mem: Memory, start: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let total_bytes = u64::try_from(mem.data(&*store).len()).unwrap_or(0);
+    let Ok(end) = GuestAddr::new(start).validate_range(len, total_bytes) else {
+        return;
+    };
+    let mut pos = start;
+    while pos < end {
+        let page_rem = WASM_PAGE_SIZE.saturating_sub(pos & WASM_PAGE_SIZE.saturating_sub(1));
+        let chunk_u64 = end.saturating_sub(pos).min(page_rem);
+        let (Ok(chunk_len), Ok(off)) = (usize::try_from(chunk_u64), usize::try_from(pos)) else {
+            return;
+        };
+        let is_dirty = mem
+            .data(&*store)
+            .get(off..off.saturating_add(chunk_len))
+            .is_some_and(|s| s.iter().any(|&b| b != 0));
+        if is_dirty {
+            if let Some(zeros) = ZERO_PAGE.get(..chunk_len) {
+                let _ = mem.write(&mut *store, off, zeros);
+            }
+        }
+        pos = pos.saturating_add(chunk_u64);
+    }
+}
+
+/// Allocates a 64 KiB-aligned kernel-owned VMA (`KernelBlock` / `Dylink`) inside process `pid`'s
+/// [`wasmos_kernel::mm::AddressSpace`], growing flat linear memory only if the chosen placement
+/// exceeds the current extent and zeroing reused pages.
+pub(crate) fn alloc_kernel_vma(
+    os: &Os,
+    store: &mut Store<StoreData>,
+    mem: Memory,
+    pid: i32,
+    bytes: u64,
+    kind: KernelVmaKind,
+) -> VmResult<(u64, u64)> {
+    let (base, aligned) = {
+        let k = os.lock_kernel()?;
+        let p = k
+            .processes
+            .get(&pid)
+            .ok_or(KernelBug::Invariant("missing process during kernel VMA alloc"))?;
+        p.mm.plan_kernel_region(bytes)
+            .map_err(|_| GuestFault::oom("address space exhausted for kernel region"))?
+    };
+    let needed_end = base
+        .checked_add(aligned)
+        .ok_or_else(|| GuestFault::oom("kernel VMA end overflow"))?;
+    let cur_bytes = mem.size(&*store).saturating_mul(WASM_PAGE_SIZE);
+    if needed_end > cur_bytes {
+        let delta_pages = bytes_to_pages(needed_end.saturating_sub(cur_bytes));
+        let _ = kernel_memory_grow(&mut *store, mem, delta_pages)
+            .map_err(classify_resource_error)?;
+    }
+    let dirty_end = needed_end.min(cur_bytes);
+    if dirty_end > base {
+        zero_dirty_pages(&mut *store, mem, base, dirty_end.saturating_sub(base));
+    }
+    {
+        let mut k = os.lock_kernel()?;
+        if let Some(p) = k.processes.get_mut(&pid) {
+            p.mm.commit_kernel_region(base, aligned, kind)
+                .map_err(|_| GuestFault::oom("kernel VMA commit failed"))?;
+        }
+    }
+    Ok((base, aligned))
+}
+
+/// Builds the standard initial `[Image, Aux, KernelBlock]` VMA descriptors for a newly loaded
+/// static or dynamic process image (`docs/abi.md` §3).
+#[must_use]
+pub(crate) fn build_initial_image_regions(
+    image_end: u64,
+    aux_base: u64,
+    aux_bytes: u64,
+    kb_start: u64,
+    brk_start: u64,
+) -> Vec<InitialRegion> {
+    let mut regions = Vec::with_capacity(3);
+    if image_end > WASM_PAGE_SIZE {
+        regions.push(InitialRegion {
+            start: WASM_PAGE_SIZE,
+            len: image_end.saturating_sub(WASM_PAGE_SIZE),
+            prot: VmaProt::RW,
+            kind: KernelVmaKind::Image,
+        });
+    }
+    if aux_bytes > 0 {
+        regions.push(InitialRegion {
+            start: aux_base,
+            len: aux_bytes,
+            prot: VmaProt::RW,
+            kind: KernelVmaKind::Aux,
+        });
+    }
+    if brk_start > kb_start {
+        regions.push(InitialRegion {
+            start: kb_start,
+            len: brk_start.saturating_sub(kb_start),
+            prot: VmaProt::RW,
+            kind: KernelVmaKind::KernelBlock,
+        });
+    }
+    regions
 }

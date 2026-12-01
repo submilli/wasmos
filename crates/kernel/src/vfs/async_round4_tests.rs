@@ -156,13 +156,13 @@ async fn multichunk_munmap_extracts_shared_mmaps_and_trims_on_racing_map_fixed()
         step_tid(&mut h, 1, 1, |c| sys_munmap(c, base, 131_072)),
         SyscallOutcome::Block
     );
-    // R4-H2(a): `p.shared_mmaps` must ALREADY be empty so any concurrent `fork()` cannot inherit it!
+    // R4-H2(a): `p.mm` must ALREADY have no shared file mmaps so any concurrent `fork()` cannot inherit it!
     assert!(
         h.kernel
             .processes
             .get(&1)
-            .is_some_and(|p| p.shared_mmaps.is_empty()),
-        "in-flight munmap must remove SharedMmap from p.shared_mmaps on initial entry"
+            .is_some_and(|p| !p.mm.has_shared_file_mmaps()),
+        "in-flight munmap must remove MAP_SHARED VMA from p.mm on initial entry"
     );
 
     // Release budget so sibling tid=2 can `MAP_FIXED` `/mnt/b.bin` over `second_page` and write `0xBB`.
@@ -194,8 +194,15 @@ async fn multichunk_munmap_extracts_shared_mmaps_and_trims_on_racing_map_fixed()
         .kernel
         .processes
         .get(&1)
-        .and_then(|p| p.shared_mmaps.get(&second_page))
-        .is_some_and(|m| m.path == "/mnt/b.bin" && m.len == 65_536);
+        .and_then(|p| p.mm.vma_at(second_page))
+        .is_some_and(|v| {
+            v.sharing == crate::mm::VmaSharing::Shared
+                && matches!(
+                    &v.backing,
+                    crate::mm::VmaBacking::File { path, valid_len, .. }
+                        if path == "/mnt/b.bin" && *valid_len == 65_536
+                )
+        });
     assert!(b_still_mapped, "racing MAP_FIXED SharedMmap must survive sibling munmap");
     let a_bytes = mock.get_file("/host/a.bin").unwrap_or_default();
     assert_eq!(a_bytes.get(..65_536), Some(vec![0xAA_u8; 65_536].as_slice()));

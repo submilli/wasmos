@@ -7,20 +7,19 @@ use wasmos_kernel::dylink::{
     DlopenRequest, PreloadedDsoCache, RTLD_GLOBAL, RTLD_NOLOAD, RTLD_NOW, basename_of,
     parent_dir_of, parse_dylink0,
 };
-use wasmos_kernel::mm::{insert_free_vma, take_free_vma};
+use wasmos_kernel::mm::KernelVmaKind;
 use wasmtime::{Memory, Store};
 
 use super::batch::{BatchLinkConfig, DsoBatchItem, instantiate_and_link_dso_batch};
 use super::dlfcn::{write_ctors_out, write_dl_err};
-use super::reloc::zero_dirty_range;
 use super::topo::{
     DiscoveredDso, PreloadedDso, TopoRoot, collect_needed_topological,
     resolve_shared_library_async,
 };
 use crate::error::{GuestFault, KernelBug};
-use crate::fault::{VmError, VmResult, classify_resource_error};
+use crate::fault::{VmError, VmResult};
 use crate::lifecycle::finish_process;
-use crate::memory::{WASM_PAGE_SIZE, align_up_pow2, bytes_to_pages, kernel_memory_grow};
+use crate::memory::{WASM_PAGE_SIZE, align_up_pow2, alloc_kernel_vma, bytes_to_pages};
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm};
 use crate::state::{DynamicProcessVm, StoreData};
@@ -427,24 +426,11 @@ async fn alloc_dlopen_region(
     store: &mut Store<StoreData>,
     pid: i32,
     mem: Memory,
-    needed_pages: u64,
+    _needed_pages: u64,
     alloc_bytes: u64,
 ) -> VmResult<u64> {
-    let reused_vma = {
-        let mut kernel = os.lock_kernel()?;
-        kernel
-            .processes
-            .get_mut(&pid)
-            .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes))
-    };
-    if let Some(addr) = reused_vma {
-        let _ = zero_dirty_range(&mut *store, mem, addr, alloc_bytes);
-        Ok(addr)
-    } else {
-        let old_pages = kernel_memory_grow(store, mem, needed_pages)
-            .map_err(classify_resource_error)?;
-        Ok(old_pages.saturating_mul(WASM_PAGE_SIZE))
-    }
+    let (base, _) = alloc_kernel_vma(os, store, mem, pid, alloc_bytes, KernelVmaKind::Dylink)?;
+    Ok(base)
 }
 
 fn rollback_dlopen_batch(
@@ -462,7 +448,7 @@ fn rollback_dlopen_batch(
     proc_vm.dyn_state = Some(dyn_state);
     let mut kernel = os.lock_kernel()?;
     if let Some(p) = kernel.processes.get_mut(&pid) {
-        insert_free_vma(&mut p.free_vmas, region_base, alloc_bytes);
+        p.mm.free_kernel_region(region_base, alloc_bytes);
     }
     Ok(())
 }

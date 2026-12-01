@@ -12,7 +12,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    AT_FDCWD, MAP_ANONYMOUS, MAP_FIXED, MAP_SHARED, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE,
+    AT_FDCWD, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MS_SYNC, O_RDONLY, O_RDWR,
+    PROT_READ, PROT_WRITE,
 };
 
 use super::{BaseImage, HostEntryKind, HostFs, HostMetadata, Vfs};
@@ -305,7 +306,7 @@ fn munmap_and_msync_flush_dirty_shared_pages_even_at_zero_budget_headroom() {
     let held = budget.try_reserve(rem).unwrap_or_else(|_| panic!("reserve failed"));
     assert_eq!(budget.used(), budget.limit());
 
-    assert_eq!(h.call(|c| sys_msync(c, addr, len)), SyscallOutcome::ok(0));
+    assert_eq!(h.call(|c| sys_msync(c, addr, len, MS_SYNC)), SyscallOutcome::ok(0));
     assert_eq!(mock.get_file("/host/shared.bin"), Some(vec![0xAA; 131_072]));
 
     assert_eq!(h.mem.write_bytes(addr, &vec![0xBB; 131_072]), Ok(()));
@@ -351,7 +352,7 @@ async fn overlapping_partial_munmap_and_map_fixed_never_double_free_or_corrupt_v
                 m3_mid,
                 65_536,
                 PROT_READ | PROT_WRITE,
-                MAP_FIXED | MAP_ANONYMOUS,
+                MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS,
                 -1,
                 0,
             )
@@ -394,7 +395,7 @@ async fn overlapping_partial_munmap_and_map_fixed_never_double_free_or_corrupt_v
     );
     assert_eq!(
         run_async_tid(&mut h, 1, 2, |c| {
-            sys_mmap(c, base, 65_536, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANONYMOUS, -1, 0)
+            sys_mmap(c, base, 65_536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0)
         })
         .await,
         SyscallOutcome::ok(i64::try_from(base).unwrap_or(0))
@@ -410,7 +411,7 @@ async fn overlapping_partial_munmap_and_map_fixed_never_double_free_or_corrupt_v
     );
 
     let SyscallOutcome::Done(next_i64) = run_async_tid(&mut h, 1, 1, |c| {
-        sys_mmap(c, 0, 65_536, PROT_READ | PROT_WRITE, MAP_ANONYMOUS, -1, 0)
+        sys_mmap(c, 0, 65_536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
     })
     .await
     else {

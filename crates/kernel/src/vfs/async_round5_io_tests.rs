@@ -119,15 +119,15 @@ async fn munmap_map_fixed_remunmap_race_does_not_free_second_unmapping_vma() {
         SyscallOutcome::ok(0)
     );
     let proc_entry = h.kernel.processes.get(&1);
-    assert_eq!(proc_entry.and_then(|p| p.unmapping_vmas.get(&base)).copied(), Some(65_536));
-    assert_eq!(proc_entry.and_then(|p| p.free_vmas.get(&base)), None);
+    assert_eq!(proc_entry.and_then(|p| p.mm.unmapping_ranges().get(&base)).copied(), Some(65_536));
+    assert_eq!(proc_entry.and_then(|p| p.mm.vma_at(base)), None);
 
     g2.release();
     assert_eq!(
         finish_tid(&mut h, 1, 2, |c| sys_munmap(c, base, 65_536)).await,
         SyscallOutcome::ok(0)
     );
-    assert_eq!(h.kernel.processes.get(&1).and_then(|p| p.unmapping_vmas.get(&base)), None);
+    assert_eq!(h.kernel.processes.get(&1).and_then(|p| p.mm.unmapping_ranges().get(&base)), None);
 }
 
 #[tokio::test]
@@ -468,7 +468,7 @@ async fn teardown_waits_for_inflight_msync_before_flushing_newer_map_shared_byte
         *wg = Some(Arc::clone(&gate));
     }
     begin_syscall(&mut h.kernel, 1);
-    assert_eq!(step_tid(&mut h, 1, 1, |c| sys_msync(c, base, 4096)), SyscallOutcome::Block);
+    assert_eq!(step_tid(&mut h, 1, 1, |c| sys_msync(c, base, 4096, wasmos_abi::linux::MS_SYNC)), SyscallOutcome::Block);
     while !gate.entered.load(Ordering::Acquire) {
         tokio::task::yield_now().await;
     }

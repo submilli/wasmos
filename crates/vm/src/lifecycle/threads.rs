@@ -2,11 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use wasmos_abi::{GuestAddr, kernel_block};
+use wasmos_abi::kernel_block;
 use wasmos_kernel::mem::{GuestMemory, SliceGuestMem};
-use wasmos_kernel::mm::{insert_free_vma, take_free_vma};
+use wasmos_kernel::mm::KernelVmaKind;
 use wasmos_kernel::state::ThreadCloneRequest;
-use wasmtime::{Global, Instance, Linker, Memory, Store, TypedFunc, Val};
+use wasmtime::{Global, Instance, Linker, Store, TypedFunc, Val};
 
 use super::{build_thread_entry, finish_process};
 use crate::error::{GuestFault, KernelBug};
@@ -15,44 +15,13 @@ use crate::fault::{
 };
 use crate::loader::{extract_process_globals, instantiate_with_memory};
 use crate::memory::{
-    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, bytes_to_pages, init_kernel_block_at,
-    kernel_memory_grow,
+    FORK_FRAME_BUF_BYTES, align_up_pow2, alloc_kernel_vma, init_kernel_block_at,
 };
 use crate::os::Os;
 use crate::process_vm::{PooledThreadInstance, PostStep, ProcessVm, ThreadVm};
 use crate::state::{DynamicProcessVm, StoreData};
 
 type DsoTlsInitSpec = (Option<Global>, u64, u64, Option<TypedFunc<i64, ()>>);
-
-static ZERO_PAGE: [u8; 65_536] = [0_u8; 65_536];
-
-fn zero_dirty_range(store: &mut Store<StoreData>, mem: Memory, start: u64, len: u64) {
-    if len == 0 {
-        return;
-    }
-    let total_bytes = u64::try_from(mem.data(&*store).len()).unwrap_or(0);
-    let Ok(end) = GuestAddr::new(start).validate_range(len, total_bytes) else {
-        return;
-    };
-    let mut pos = start;
-    while pos < end {
-        let page_rem = WASM_PAGE_SIZE.saturating_sub(pos & WASM_PAGE_SIZE.saturating_sub(1));
-        let chunk_u64 = end.saturating_sub(pos).min(page_rem);
-        let (Ok(chunk_len), Ok(off)) = (usize::try_from(chunk_u64), usize::try_from(pos)) else {
-            return;
-        };
-        let is_dirty = mem
-            .data(&*store)
-            .get(off..off.saturating_add(chunk_len))
-            .is_some_and(|s| s.iter().any(|&b| b != 0));
-        if is_dirty {
-            if let Some(zeros) = ZERO_PAGE.get(..chunk_len) {
-                let _ = mem.write(&mut *store, off, zeros);
-            }
-        }
-        pos = pos.saturating_add(chunk_u64);
-    }
-}
 
 struct ClonedThreadVmInit {
     kb_addr: u64,
@@ -113,22 +82,14 @@ async fn init_dynamic_cloned_thread(
     }
 
     let (mut extra_cursor, extra_tls_vma) = if total_extra_tls > 0 {
-        let pages = bytes_to_pages(total_extra_tls).max(1);
-        let alloc_bytes = pages.saturating_mul(WASM_PAGE_SIZE);
-        let reused = {
-            let mut k = os.lock_kernel()?;
-            k.processes
-                .get_mut(&pid)
-                .and_then(|p| take_free_vma(&mut p.free_vmas, alloc_bytes))
-        };
-        let base = if let Some(addr) = reused {
-            zero_dirty_range(&mut proc_vm.store, mem, addr, alloc_bytes);
-            addr
-        } else {
-            let old_pages = kernel_memory_grow(&mut proc_vm.store, mem, pages)
-                .map_err(classify_resource_error)?;
-            old_pages.saturating_mul(WASM_PAGE_SIZE)
-        };
+        let (base, alloc_bytes) = alloc_kernel_vma(
+            os,
+            &mut proc_vm.store,
+            mem,
+            pid,
+            total_extra_tls,
+            KernelVmaKind::Dylink,
+        )?;
         (base, Some((base, alloc_bytes)))
     } else {
         (0, None)
@@ -184,7 +145,7 @@ async fn init_dynamic_cloned_thread(
             if let Some((vma_addr, vma_len)) = extra_tls_vma {
                 let mut k = os.lock_kernel()?;
                 if let Some(p) = k.processes.get_mut(&pid) {
-                    insert_free_vma(&mut p.free_vmas, vma_addr, vma_len);
+                    p.mm.free_kernel_region(vma_addr, vma_len);
                 }
             }
             return Err(e);
@@ -301,7 +262,7 @@ fn fail_thread_clone(
     let mut k = os.lock_kernel()?;
     if let Some(fb_addr) = reclaim_fb {
         if let Some(p) = k.processes.get_mut(&pid) {
-            insert_free_vma(&mut p.free_vmas, fb_addr, FORK_FRAME_BUF_BYTES);
+            p.mm.free_kernel_region(fb_addr, FORK_FRAME_BUF_BYTES);
         }
     }
     if let Some(t) = k.threads.get_mut(&parent_tid) {
@@ -337,28 +298,19 @@ pub(crate) async fn spawn_cloned_thread(
         tls
     };
 
-    let reused_fb = {
-        let mut k = os.lock_kernel()?;
-        k.processes
-            .get_mut(&pid)
-            .and_then(|p| take_free_vma(&mut p.free_vmas, FORK_FRAME_BUF_BYTES))
-    };
-    let frame_buf_start = if let Some(addr) = reused_fb {
-        zero_dirty_range(&mut proc_vm.store, mem, addr, FORK_FRAME_BUF_BYTES);
-        addr
-    } else {
-        let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
-        match kernel_memory_grow(&mut proc_vm.store, mem, fb_pages) {
-            Ok(old_pages) => old_pages.saturating_mul(WASM_PAGE_SIZE),
-            Err(e) => {
-                return match classify_resource_error(e) {
-                    VmError::Bug(bug) => Err(bug),
-                    VmError::Guest(fault) => {
-                        fail_thread_clone(os, pid, parent_tid, None, &fault)?;
-                        Ok(PostStep::Keep(proc_vm))
-                    }
-                };
-            }
+    let frame_buf_start = match alloc_kernel_vma(
+        os,
+        &mut proc_vm.store,
+        mem,
+        pid,
+        FORK_FRAME_BUF_BYTES,
+        KernelVmaKind::KernelBlock,
+    ) {
+        Ok((addr, _)) => addr,
+        Err(VmError::Bug(bug)) => return Err(bug),
+        Err(VmError::Guest(fault)) => {
+            fail_thread_clone(os, pid, parent_tid, None, &fault)?;
+            return Ok(PostStep::Keep(proc_vm));
         }
     };
     let sp_i64 = i64::from_ne_bytes(req.sp.to_ne_bytes());

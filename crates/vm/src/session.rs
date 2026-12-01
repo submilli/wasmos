@@ -246,7 +246,8 @@ pub(crate) fn register_pid1(
 ) -> Result<(), KernelBug> {
     let is_dynamic = prepared.spawned.dyn_state.is_some();
     let pid1_loaded_dsos = prepared.loaded_dso_pairs();
-    let (kb_addr, brk_start) = (prepared.spawned.kb_addr, prepared.spawned.brk_start);
+    let kb_addr = prepared.spawned.kb_addr;
+    let pid1_mm = prepared.spawned.build_address_space(os.task_size());
     let pid1_vm = prepared.into_process_vm(os, 1, init.module.clone());
 
     let displaced = {
@@ -268,11 +269,7 @@ pub(crate) fn register_pid1(
                 is_dynamic,
                 loaded_dsos: pid1_loaded_dsos,
                 mem_id: 1,
-                brk_pos: brk_start,
-                free_vmas: BTreeMap::new(),
-                mmap_tails: BTreeMap::new(),
-                shared_mmaps: BTreeMap::new(),
-                unmapping_vmas: BTreeMap::new(),
+                mm: pid1_mm,
                 fds: root_fds,
                 rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE,
                 cwd: normalize_lexical(init.workdir),

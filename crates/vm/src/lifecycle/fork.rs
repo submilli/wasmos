@@ -12,7 +12,7 @@ use wasmos_abi::signal::StackT;
 use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::fd::FdEntry;
 use wasmos_kernel::mem::{GuestMemory, SliceGuestMem};
-use wasmos_kernel::mm::{SharedMmap, insert_free_vma, split_out_shared_mmaps};
+use wasmos_kernel::mm::AddressSpace;
 use wasmos_kernel::signal::{SIGSEGV, SignalActions};
 use wasmos_kernel::state::{ForkRequest, ProcRunState, ProcessEntry, ZombieChild};
 use wasmtime::{Global, Instance, Memory, Module, Store, Val};
@@ -31,7 +31,7 @@ use crate::lifecycle::threads::{spawn_dynamic_entry_fiber, spawn_entry_fiber};
 use crate::loader::{extract_process_globals, find_imported_memory_min, instantiate_with_memory};
 use crate::memory::{
     FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, allocate_process_memory, bytes_to_pages,
-    set_rewind_result,
+    set_rewind_result, zero_dirty_pages,
 };
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm, ProcessVmParts, ThreadVm, new_process_store};
@@ -51,10 +51,8 @@ struct ParentForkSnapshot {
     extra_tls_vma: Option<(u64, u64)>,
     entry_boot_ptr: Option<i64>,
     frame_buf_addr: Option<u64>,
-    brk_pos: u64,
-    free_vmas: BTreeMap<u64, u64>,
-    mmap_tails: BTreeMap<u64, (u64, u64)>,
-    shared_mmaps: BTreeMap<u64, SharedMmap>,
+    child_mm: AddressSpace,
+    wipe_ranges: Vec<(u64, u64)>,
     fds: BTreeMap<i32, FdEntry>,
     rlim_nofile: (u64, u64),
     pgid: i32,
@@ -112,25 +110,21 @@ fn snapshot_parent_for_fork(
         .get(&calling_tid)
         .ok_or(KernelBug::Invariant("missing calling thread on fork"))?;
 
-    let mut child_free_vmas = p.free_vmas.clone();
-    let mut child_shared_mmaps = p.shared_mmaps.clone();
-    for (&u_addr, &u_len) in &p.unmapping_vmas {
-        insert_free_vma(&mut child_free_vmas, u_addr, u_len);
-        split_out_shared_mmaps(&mut child_shared_mmaps, u_addr, u_addr.saturating_add(u_len));
-    }
+    let mut dead_sibling_regions = Vec::new();
     for &sib_tid in &p.threads {
         if sib_tid == calling_tid {
             continue;
         }
         if let Some(sib) = k.threads.get(&sib_tid) {
             if let Some(fb_addr) = sib.frame_buf_addr {
-                insert_free_vma(&mut child_free_vmas, fb_addr, FORK_FRAME_BUF_BYTES);
+                dead_sibling_regions.push((fb_addr, FORK_FRAME_BUF_BYTES));
             }
             if let Some((vma_addr, vma_len)) = sib.extra_tls_vma {
-                insert_free_vma(&mut child_free_vmas, vma_addr, vma_len);
+                dead_sibling_regions.push((vma_addr, vma_len));
             }
         }
     }
+    let fork_mm = p.mm.clone_for_fork(&dead_sibling_regions);
 
     Ok(ParentForkSnapshot {
         wasm_bytes: Arc::clone(&p.wasm_bytes),
@@ -144,10 +138,8 @@ fn snapshot_parent_for_fork(
         extra_tls_vma: t.extra_tls_vma,
         entry_boot_ptr,
         frame_buf_addr: t.frame_buf_addr,
-        brk_pos: p.brk_pos,
-        free_vmas: child_free_vmas,
-        mmap_tails: p.mmap_tails.clone(),
-        shared_mmaps: child_shared_mmaps,
+        child_mm: fork_mm.child_mm,
+        wipe_ranges: fork_mm.wipe_ranges,
         fds: p.fds.clone(),
         rlim_nofile: p.rlim_nofile,
         pgid: p.pgid,
@@ -269,6 +261,9 @@ async fn build_fork_child(
             pages,
             |page_idx| touched_pages.binary_search(&page_idx).is_ok(),
         )?;
+        for &(ws, wl) in &snap.wipe_ranges {
+            zero_dirty_pages(&mut child_store, child_mem, ws, wl);
+        }
         finalize_dynamic_child_tls(&mut child_store, &child_dyn, &snap.dso_tls_bases).await?;
         let child_sp = child_dyn.stack_pointer;
         let (child_entry_instance, child_fiber) =
@@ -304,6 +299,9 @@ async fn build_fork_child(
             pages,
             |page_idx| page_idx < static_init_pages,
         )?;
+        for &(ws, wl) in &snap.wipe_ranges {
+            zero_dirty_pages(&mut child_store, child_mem, ws, wl);
+        }
         if let Some(g) = child_kb_global {
             g.set(&mut child_store, kb_value)
                 .map_err(KernelBug::Engine)?;
@@ -459,11 +457,7 @@ pub(crate) async fn clone_forked_process(
                     is_dynamic: snap.is_dynamic,
                     loaded_dsos: snap.loaded_dsos,
                     mem_id: child_mem_id,
-                    brk_pos: snap.brk_pos,
-                    free_vmas: snap.free_vmas,
-                    mmap_tails: snap.mmap_tails,
-                    shared_mmaps: snap.shared_mmaps,
-                    unmapping_vmas: std::collections::BTreeMap::new(),
+                    mm: snap.child_mm,
                     fds: snap.fds,
                     rlim_nofile: snap.rlim_nofile,
                     cwd: snap.cwd,

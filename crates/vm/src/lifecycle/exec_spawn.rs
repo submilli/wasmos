@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -91,7 +91,8 @@ pub(crate) async fn exec_replace_process(
     //    handles so `ProcessVm::drop` never clears `pid`'s newly registered `stack_pointer`/`memory`.
     let is_dynamic = prepared.spawned.dyn_state.is_some();
     let new_loaded_dsos = prepared.loaded_dso_pairs();
-    let (kb_addr, brk_start) = (prepared.spawned.kb_addr, prepared.spawned.brk_start);
+    let kb_addr = prepared.spawned.kb_addr;
+    let new_mm = prepared.spawned.build_address_space(os.task_size());
     let old_mem = old_proc_vm.memory;
     let mut teardown =
         with_os_kernel_and_mem(os, &mut old_proc_vm.store, old_mem, |kernel, slice_mem| {
@@ -179,11 +180,7 @@ pub(crate) async fn exec_replace_process(
         p.is_dynamic = is_dynamic;
         p.loaded_dsos = new_loaded_dsos;
         p.mem_id = new_mem_id;
-        p.brk_pos = brk_start;
-        p.free_vmas.clear();
-        p.mmap_tails.clear();
-        p.shared_mmaps.clear();
-        p.unmapping_vmas.clear();
+        p.mm = new_mm;
         p.sig_actions.reset_on_exec();
         p.threads = vec![pid];
         p.runnable_threads.clear();
@@ -293,7 +290,8 @@ pub(crate) async fn spawn_new_process(
 
     let is_dynamic = prepared.spawned.dyn_state.is_some();
     let child_loaded_dsos = prepared.loaded_dso_pairs();
-    let (kb_addr, brk_start) = (prepared.spawned.kb_addr, prepared.spawned.brk_start);
+    let kb_addr = prepared.spawned.kb_addr;
+    let child_mm = prepared.spawned.build_address_space(os.task_size());
     let (child, mem_id) = {
         let mut k = os.lock_kernel()?;
         (k.alloc_task_id(), k.alloc_mem_id())
@@ -328,11 +326,7 @@ pub(crate) async fn spawn_new_process(
                 is_dynamic,
                 loaded_dsos: child_loaded_dsos,
                 mem_id,
-                brk_pos: brk_start,
-                free_vmas: BTreeMap::new(),
-                mmap_tails: BTreeMap::new(),
-                shared_mmaps: BTreeMap::new(),
-                unmapping_vmas: BTreeMap::new(),
+                mm: child_mm,
                 fds,
                 rlim_nofile,
                 cwd,

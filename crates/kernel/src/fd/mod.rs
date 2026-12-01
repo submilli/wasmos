@@ -128,9 +128,7 @@ impl KernelState {
         if let Some(claims) = claims_opt {
             if let Some(pid) = self.threads.get(&tid).map(|t| t.pid) {
                 if let Some(p) = self.processes.get_mut(&pid) {
-                    for (cs, cl) in claims {
-                        crate::mm::remove_free_vma_range(&mut p.unmapping_vmas, cs, cl);
-                    }
+                    p.mm.finish_unmapping(&claims);
                 }
             }
         }
@@ -323,7 +321,7 @@ impl KernelState {
                     cwd: p.cwd.clone(),
                     argv: p.argv.clone(),
                     env: p.env.clone(),
-                    vm_size_bytes: p.brk_pos.max(65_536),
+                    vm_size_bytes: p.mm.mapped_bytes().max(65_536),
                     num_threads: p.threads.len().max(1),
                     fds: p.fds.keys().copied().collect(),
                 },

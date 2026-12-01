@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use wasmos_abi::kernel_block;
 use wasmos_abi::linux::O_WRONLY;
+use wasmos_abi::{DEFAULT_TASK_SIZE, kernel_block};
 
 use super::seam::{
     SyscallCtx, SyscallOutcome, begin_syscall, run_handler_step, run_import_step, run_syscall_step,
@@ -125,11 +125,7 @@ impl SyscallHarness {
                 is_dynamic: false,
                 loaded_dsos: Vec::new(),
                 mem_id: 1,
-                brk_pos: Self::INITIAL_BRK,
-                free_vmas: BTreeMap::new(),
-                mmap_tails: BTreeMap::new(),
-                shared_mmaps: BTreeMap::new(),
-                unmapping_vmas: BTreeMap::new(),
+                mm: crate::mm::AddressSpace::new_flat(Self::INITIAL_BRK, DEFAULT_TASK_SIZE),
                 fds,
                 rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE,
                 cwd: "/".to_string(),
