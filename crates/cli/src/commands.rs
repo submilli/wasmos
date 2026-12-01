@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use wasmos_kernel::net::{NetworkConfig, NetworkMode, PortMapping};
 use wasmos_kernel::tty::WinSize;
 use wasmos_oci::{ImageStore, OciRuntimeConfig};
-use wasmos_vm::{VmInputEvent, VmRunConfig, WasmOs};
+use wasmos_vm::{OsOutcome, VmInputEvent, VmRunConfig, WasmOs};
 
 use crate::args::{
     format_size, merge_env, parse_bind_mount, parse_cpus, parse_memory_bytes,
@@ -255,6 +255,9 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
             }
         }
         CrashLogMode::Off => {}
+    }
+    if out.outcome == OsOutcome::Deadlocked {
+        let _ = writeln!(io::stderr(), "wasmos: OS deadlocked");
     }
     Ok(u8::try_from(out.exit_code.clamp(0, 255)).unwrap_or(1))
 }

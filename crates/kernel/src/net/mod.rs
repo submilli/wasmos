@@ -86,6 +86,15 @@ impl SocketEntry {
     fn new(id: u64, domain: u16, sock_type: i32, protocol: i32, bound_addr: Option<GuestSockAddr>, wq: WaitQueue, state: SocketState) -> Self {
         Self { id, domain, sock_type, protocol, reuse_addr: true, ipv6_v6only: false, tcp_nodelay: true, bound_addr, wq, state }
     }
+
+    fn has_host_event_source(&self) -> bool {
+        match &self.state {
+            SocketState::HostTcp(_) => true,
+            SocketState::Listening(ls) => !ls._tasks.is_empty(),
+            SocketState::Datagram(dg) => dg.has_host_udp(),
+            SocketState::Unconnected | SocketState::InStoreStream(_) | SocketState::Netlink(_) => false,
+        }
+    }
 }
 
 /// Return payload from [`NetSubsystem::try_recv_socket`]: `(bytes, peer_addr, rights_ofds, msg_trunc)`.
@@ -144,10 +153,13 @@ impl NetSubsystem {
         self.sockets.get(&sock_id).map(|s| s.wq.clone())
     }
 
+    /// Returns `true` if any active waiter satisfying `pred` can still be woken by an external
+    /// host socket event (directly or through a subscribed `epoll` chain). Purely in-OS sockets
+    /// (`AF_UNIX` / loopback) are excluded so self-deadlocked local IPC is detected promptly.
     pub fn has_active_waiters(&self, pred: impl Fn(i32) -> bool) -> bool {
-        !self.sockets.is_empty()
-            && (self.sockets.values().any(|s| s.wq.any_waiter(&pred))
-                || self.epolls.values().any(|ep| ep.wq.any_waiter(&pred)))
+        self.sockets
+            .values()
+            .any(|s| s.has_host_event_source() && s.wq.any_waiter(&pred))
     }
 
     fn alloc_sock_id(&mut self) -> u64 {

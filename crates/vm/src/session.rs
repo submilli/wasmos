@@ -22,7 +22,7 @@ use wasmos_kernel::tty::{Tty, WinSize};
 use wasmos_kernel::vfs::{BaseImage, BindMount, FsAsyncQueue, Vfs, normalize_lexical};
 use wasmtime::Module;
 
-use crate::error::{KernelBug, RunOutput, VmInputEvent};
+use crate::error::{KernelBug, OsOutcome, RunOutput, VmInputEvent};
 use crate::loader::PreparedProcessVm;
 use crate::os::{Os, WasmOs};
 use crate::run_queue::OsRunQueue;
@@ -298,17 +298,28 @@ pub(crate) fn register_pid1(
 
 pub(crate) fn collect_run_output(os: &Os) -> Result<RunOutput, KernelBug> {
     os.sched.shutdown_all();
-    let k = os.lock_kernel()?;
-    let w = k.zombies.get(&1).map_or(0, |z| z.wait_status);
-    let exit_code = if (w & 0x7f) != 0 {
-        128_i32.saturating_add(w & 0x7f)
-    } else {
-        (w >> 8) & 0xff
+    let (outcome, stdout, stderr, crashes) = {
+        let k = os.lock_kernel()?;
+        let outcome = if let Some(z) = k.zombies.get(&1) {
+            OsOutcome::from_wait_status(z.wait_status)
+        } else if let Some(recorded) = os.sched.outcome() {
+            recorded
+        } else {
+            OsOutcome::Deadlocked
+        };
+        (
+            outcome,
+            k.stdout_buf.as_slice().to_vec(),
+            k.stderr_buf.as_slice().to_vec(),
+            k.crashes.reports().to_vec(),
+        )
     };
     Ok(RunOutput {
-        exit_code,
-        stdout: k.stdout_buf.as_slice().to_vec(),
-        stderr: k.stderr_buf.as_slice().to_vec(),
-        crashes: k.crashes.reports().to_vec(),
+        outcome,
+        exit_code: outcome.exit_code(),
+        stdout,
+        stderr,
+        crashes,
+        scheduler_metrics: os.scheduler_metrics(),
     })
 }

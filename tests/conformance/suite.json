@@ -220,6 +220,13 @@
       "expected_status": 0
     },
     {
+      "id": "busybox/stopped_child_deadlock",
+      "cpus": 2,
+      "argv": ["/bin/sh", "-c", "(kill -STOP $$) & wait"],
+      "expected_stdout": "",
+      "expected_status": 125
+    },
+    {
       "id": "dyncall/table_and_sigill",
       "argv": ["/bin/dyncall"],
       "expected_file": "crates/kernel/tests/fixtures/dyncall/dyncall.expected"

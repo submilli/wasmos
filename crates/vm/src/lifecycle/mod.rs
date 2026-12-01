@@ -18,7 +18,7 @@ use wasmos_kernel::syscall::mm::{BindMmapTeardownPlan, take_bind_shared_mmap_tea
 use wasmtime::{ExternType, Instance, Module, Mutability, Store, Val};
 
 pub(crate) use self::exec_spawn::{exec_replace_process, spawn_new_process};
-use crate::error::KernelBug;
+use crate::error::{KernelBug, OsOutcome};
 use crate::memory::{FORK_FRAME_BUF_BYTES, with_os_kernel_and_mem};
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm};
@@ -119,10 +119,11 @@ pub(crate) fn finish_kernel_process(
     wait_status: i32,
 ) -> Result<PostStep, KernelBug> {
     let is_pid1 = pid == 1;
+    let pid1_outcome = is_pid1.then(|| OsOutcome::from_wait_status(wait_status));
     let stray_vm = {
         let mut k = os.lock_kernel()?;
         let Some(proc_entry) = k.processes.remove(&pid) else {
-            let stray = os.sched.finish_exited_process(pid, is_pid1);
+            let stray = os.sched.finish_exited_process(pid, pid1_outcome);
             drop(k);
             drop(stray);
             return Ok(PostStep::ProcessExited {
@@ -163,7 +164,7 @@ pub(crate) fn finish_kernel_process(
         if reparented_to_init && proc_entry.ppid != 1 {
             k.wake_wait4_parent(1);
         }
-        os.sched.finish_exited_process(pid, is_pid1)
+        os.sched.finish_exited_process(pid, pid1_outcome)
     };
     drop(stray_vm);
     Ok(PostStep::ProcessExited {

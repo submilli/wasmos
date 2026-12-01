@@ -262,10 +262,10 @@ pub(crate) async fn console_event_task(
                     }
                     if disconnected {
                         apply_host_event(&mut k, VmInputEvent::Eof);
+                        os.clear_live_input();
                     }
                 }
                 if disconnected {
-                    os.clear_live_input();
                     os.sched.notify_all();
                     return Ok(());
                 }
@@ -274,8 +274,8 @@ pub(crate) async fn console_event_task(
                 {
                     let mut k = os.lock_kernel()?;
                     apply_host_event(&mut k, VmInputEvent::Eof);
+                    os.clear_live_input();
                 }
-                os.clear_live_input();
                 os.sched.notify_all();
                 return Ok(());
             }

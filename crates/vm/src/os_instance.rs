@@ -29,6 +29,7 @@ use crate::epoch::{ActiveSliceState, HostYieldHook, slice_ticks_to_duration};
 use crate::error::{KernelBug, VmInputEvent};
 use crate::fault::VmResult;
 use crate::host::Host;
+use crate::metrics::{KernelLockGuard, SchedulerMetricsInner, acquire_kernel_lock};
 use crate::process_vm::ProcessVm;
 use crate::run_queue::{OsRunQueue, VmRunState};
 use crate::state::{StoreData, StoreResourceLimits};
@@ -44,6 +45,7 @@ use crate::vm_handles::OsVmHandles;
 pub struct Os {
     kernel: Mutex<KernelState>,
     pub(crate) sched: Arc<OsRunQueue>,
+    pub(crate) metrics: SchedulerMetricsInner,
     pub(crate) budget: Arc<MemoryBudget>,
     vcpus: usize,
     slice_ticks: u64,
@@ -87,6 +89,7 @@ impl Os {
         Self {
             kernel: Mutex::new(kernel),
             sched,
+            metrics: SchedulerMetricsInner::default(),
             budget,
             vcpus,
             slice_ticks,
@@ -165,14 +168,13 @@ impl Os {
         self.host.task_size()
     }
 
-    /// Acquires the single per-OS kernel lock (`docs/arch.md` §4.4).
+    /// Acquires the single per-OS kernel lock (`docs/arch.md` §4.4), recording wait and hold
+    /// durations in [`Os::scheduler_metrics`] (`docs/arch-plan.md` M2-11).
     ///
-    /// Callers must drop the returned [`MutexGuard`] before suspending a fiber, entering guest
+    /// Callers must drop the returned [`KernelLockGuard`] before suspending a fiber, entering guest
     /// Wasm, or awaiting an async future (Invariant I5).
-    pub fn lock_kernel(&self) -> Result<MutexGuard<'_, KernelState>, KernelBug> {
-        self.kernel
-            .lock()
-            .map_err(|_| KernelBug::Invariant("OS kernel lock poisoned"))
+    pub fn lock_kernel(&self) -> Result<KernelLockGuard<'_>, KernelBug> {
+        acquire_kernel_lock(&self.kernel, &self.metrics)
     }
 
     /// Returns `true` if the per-OS kernel lock is currently held.
@@ -278,7 +280,7 @@ impl Os {
         let displaced = {
             let mut k = self.lock_kernel()?;
             if self.sched.is_stopped() || !k.processes.contains_key(&pid) {
-                let stray = self.sched.finish_exited_process(pid, false);
+                let stray = self.sched.finish_exited_process(pid, None);
                 drop(k);
                 drop(stray);
                 drop(proc_vm);

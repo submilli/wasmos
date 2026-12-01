@@ -23,6 +23,62 @@ use wasmos_kernel::signal::SIGSEGV;
 use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::{BaseImage, BindMount};
 
+use crate::metrics::SchedulerMetrics;
+
+/// CLI exit code for [`OsOutcome::Deadlocked`] (`docs/arch.md` §12.3; `docs/arch-plan.md` M2-09).
+pub const DEADLOCK_EXIT_CODE: i32 = 125;
+
+/// Exit outcome of a guest [`crate::Os`] run (`docs/arch.md` §4.8, §12.3; `docs/arch-plan.md`
+/// M2-09).
+///
+/// Nothing is reported as success (`Exited(0)`) unless PID 1 explicitly exited with status 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsOutcome {
+    /// PID 1 exited normally with the given exit status (`0..=255`).
+    Exited(i32),
+    /// PID 1 was terminated by a fatal signal (`1..=64`).
+    Signaled(u8),
+    /// No thread can ever run again: every live thread is blocked or stopped with no armed timer,
+    /// no active host socket/FS waiter, and no live host event source (`docs/arch.md` §4.8).
+    Deadlocked,
+}
+
+impl OsOutcome {
+    /// Decodes a POSIX `wait_status` recorded for PID 1 into an [`OsOutcome`].
+    #[must_use]
+    pub fn from_wait_status(wait_status: i32) -> Self {
+        let sig = wait_status & 0x7f;
+        if sig != 0 {
+            Self::Signaled(u8::try_from(sig).unwrap_or(0))
+        } else {
+            Self::Exited((wait_status >> 8) & 0xff)
+        }
+    }
+
+    /// Maps this OS outcome to the CLI exit code defined in `docs/arch.md` §12.3:
+    /// - `Exited(code)` -> `code`
+    /// - `Signaled(sig)` -> `128 + sig`
+    /// - `Deadlocked` -> [`DEADLOCK_EXIT_CODE`] (`125`)
+    #[must_use]
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::Exited(code) => code,
+            Self::Signaled(sig) => 128_i32.saturating_add(i32::from(sig)),
+            Self::Deadlocked => DEADLOCK_EXIT_CODE,
+        }
+    }
+}
+
+impl fmt::Display for OsOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exited(code) => write!(f, "exited({code})"),
+            Self::Signaled(sig) => write!(f, "signaled({sig})"),
+            Self::Deadlocked => write!(f, "deadlocked"),
+        }
+    }
+}
+
 /// A failure caused by guest actions, an untrusted guest binary, or per-OS resource limits
 /// (`docs/arch.md` §3.5).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,12 +274,17 @@ pub struct VmRunConfig {
 /// Result of running a command or VM session in [`crate::WasmOs`].
 #[derive(Debug)]
 pub struct RunOutput {
+    /// Distinct OS termination outcome (`Exited`, `Signaled`, or `Deadlocked`).
+    pub outcome: OsOutcome,
+    /// CLI-compatible exit code derived from [`Self::outcome`].
     pub exit_code: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     /// Structured crash reports captured for any guest processes that trapped or died by a
     /// crash signal during this run (`SUB-2567`).
     pub crashes: Vec<CrashReport>,
+    /// Final per-OS scheduler and kernel-lock metrics snapshot (`docs/arch-plan.md` M2-11).
+    pub scheduler_metrics: SchedulerMetrics,
 }
 
 impl RunOutput {

@@ -316,10 +316,14 @@ async fn handle_post_step(
 /// (`docs/arch.md` §4.2; `docs/arch-plan.md` M2-02, M2-03).
 pub(crate) async fn vcpu_loop(os: Arc<Os>) -> Result<(), KernelBug> {
     let res: Result<(), KernelBug> = async {
+        let mut last_pid_tid: Option<(i32, i32)> = None;
         loop {
             let Some((proc_vm, tid)) = os.sched.next(&os).await? else {
                 return Ok(());
             };
+            let pid = proc_vm.pid;
+            os.record_context_switch(last_pid_tid, pid, tid);
+            last_pid_tid = Some((pid, tid));
             if matches!(
                 step_process_vm(&os, proc_vm, tid).await?,
                 StepControl::ExitPid1

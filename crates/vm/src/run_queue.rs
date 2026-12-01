@@ -20,7 +20,8 @@ use tokio::sync::Notify;
 use wasmos_kernel::sched::{ProcRunState, ThreadState, VmSchedHook};
 use wasmos_kernel::state::KernelState;
 
-use crate::error::KernelBug;
+use crate::error::{KernelBug, OsOutcome};
+use crate::metrics::ParkedVcpuGuard;
 use crate::os::Os;
 use crate::process_vm::ProcessVm;
 pub(crate) use crate::teardown::{OsShutdownGuard, VcpuTaskGuard, VcpuTracker};
@@ -56,12 +57,14 @@ struct OsRunQueueInner {
     queued_order: VecDeque<i32>,
     running: BTreeSet<i32>,
     stopped: bool,
+    outcome: Option<OsOutcome>,
 }
 
 /// Per-[`Os`] run queue and [`ProcessVm`] ownership table (`docs/arch.md` §3.2, §4.2, §4.3).
 pub(crate) struct OsRunQueue {
     inner: Mutex<OsRunQueueInner>,
     stopped: AtomicBool,
+    max_queued_len: AtomicUsize,
     notify: Notify,
     shutdown_notify: Arc<Notify>,
     timer_notify: Arc<Notify>,
@@ -83,6 +86,7 @@ impl OsRunQueue {
         Arc::new(Self {
             inner: Mutex::new(OsRunQueueInner::default()),
             stopped: AtomicBool::new(false),
+            max_queued_len: AtomicUsize::new(0),
             notify: Notify::new(),
             shutdown_notify: Arc::new(Notify::new()),
             timer_notify,
@@ -171,9 +175,36 @@ impl OsRunQueue {
         self.lock_inner().queued_order.len()
     }
 
+    /// Returns `(run_queue_len, run_queue_max_len, running_vms, parked_vms)` under one lock
+    /// acquisition for [`crate::metrics::SchedulerMetrics`].
+    #[must_use]
+    pub(crate) fn queue_snapshot(&self) -> (usize, usize, usize, usize) {
+        let g = self.lock_inner();
+        let queued = g.queued_order.len();
+        let max_q = self.max_queued_len.load(Ordering::Relaxed).max(queued);
+        (queued, max_q, g.running.len(), g.parked.len())
+    }
+
+    /// Returns the recorded OS run outcome once PID 1 has exited or deadlock was detected.
+    #[must_use]
+    pub(crate) fn outcome(&self) -> Option<OsOutcome> {
+        self.lock_inner().outcome
+    }
+
     #[must_use]
     pub(crate) fn running_count(&self) -> usize {
         self.lock_inner().running.len()
+    }
+
+    fn mark_deadlocked_locked(&self) {
+        let mut g = self.lock_inner();
+        if !g.stopped {
+            g.stopped = true;
+            if g.outcome.is_none() {
+                g.outcome = Some(OsOutcome::Deadlocked);
+            }
+            self.stopped.store(true, Ordering::Release);
+        }
     }
 
     #[must_use]
@@ -269,49 +300,51 @@ impl OsRunQueue {
         new_state: ProcRunState,
     ) -> Option<Box<ProcessVm>> {
         let pid = proc_vm.pid;
-        let (displaced, notify_one, notify_all) = {
+        let (displaced, notify_one) = {
             let mut g = self.lock_inner();
             g.running.remove(&pid);
             match new_state {
                 ProcRunState::Queued => {
                     if !g.queued_order.contains(&pid) {
                         g.queued_order.push_back(pid);
+                        self.max_queued_len
+                            .fetch_max(g.queued_order.len(), Ordering::Relaxed);
                     }
                     let prev = g.queued.insert(pid, proc_vm);
-                    (prev, true, false)
+                    (prev, true)
                 }
                 ProcRunState::Parked | ProcRunState::Running { .. } => {
                     g.queued_order.retain(|&q| q != pid);
                     let prev_q = g.queued.remove(&pid);
                     let prev_p = g.parked.insert(pid, proc_vm);
-                    let idle = g.running.is_empty() && g.queued.is_empty();
-                    (prev_q.or(prev_p), false, idle)
+                    (prev_q.or(prev_p), false)
                 }
             }
         };
         if notify_one {
             self.notify.notify_one();
-        } else if notify_all {
-            self.notify.notify_waiters();
         }
         displaced
     }
 
     /// Cleans up [`VmRunState::Running`] tracking for `pid` when its process exits, stopping the
-    /// run queue if `is_pid1` is `true`.
+    /// run queue and recording `pid1_outcome` when PID 1 exits.
     #[must_use]
     pub(crate) fn finish_exited_process(
         &self,
         pid: i32,
-        is_pid1: bool,
+        pid1_outcome: Option<OsOutcome>,
     ) -> Option<Box<ProcessVm>> {
-        let (stray, stop_all, wake_vcpus) = {
+        let (stray, stop_all, wake_one) = {
             let mut g = self.lock_inner();
             g.running.remove(&pid);
             g.queued_order.retain(|&q| q != pid);
             let stray = g.queued.remove(&pid).or_else(|| g.parked.remove(&pid));
-            if is_pid1 {
+            if let Some(outcome) = pid1_outcome {
                 g.stopped = true;
+                if g.outcome.is_none() {
+                    g.outcome = Some(outcome);
+                }
                 self.stopped.store(true, Ordering::Release);
                 (stray, true, false)
             } else {
@@ -321,8 +354,8 @@ impl OsRunQueue {
         };
         if stop_all {
             self.wake_all_tasks();
-        } else if wake_vcpus {
-            self.notify.notify_waiters();
+        } else if wake_one {
+            self.notify.notify_one();
         }
         stray
     }
@@ -370,6 +403,7 @@ impl OsRunQueue {
                     {
                         PopAttempt::Park
                     } else {
+                        self.mark_deadlocked_locked();
                         PopAttempt::IdleDeadlock
                     }
                 }
@@ -377,11 +411,17 @@ impl OsRunQueue {
 
             match decision {
                 PopAttempt::Ready(step) => return Ok(Some(step)),
-                PopAttempt::Stopped | PopAttempt::IdleDeadlock => {
+                PopAttempt::Stopped => {
                     self.shutdown();
                     return Ok(None);
                 }
+                PopAttempt::IdleDeadlock => {
+                    self.wake_all_tasks();
+                    os.bump_epoch_for_shutdown();
+                    return Ok(None);
+                }
                 PopAttempt::Park => {
+                    let _parked = ParkedVcpuGuard::enter(os.metrics());
                     rq_notified.await;
                 }
             }
@@ -396,6 +436,8 @@ impl VmSchedHook for OsRunQueue {
             if let Some(vm) = g.parked.remove(&pid) {
                 if !g.queued_order.contains(&pid) {
                     g.queued_order.push_back(pid);
+                    self.max_queued_len
+                        .fetch_max(g.queued_order.len(), Ordering::Relaxed);
                 }
                 let _ = g.queued.insert(pid, vm);
                 true
@@ -409,10 +451,16 @@ impl VmSchedHook for OsRunQueue {
     }
 
     fn on_unqueued_to_parked(&self, pid: i32) {
-        let mut g = self.lock_inner();
-        g.queued_order.retain(|&q| q != pid);
-        if let Some(vm) = g.queued.remove(&pid) {
-            let _ = g.parked.insert(pid, vm);
+        let idle = {
+            let mut g = self.lock_inner();
+            g.queued_order.retain(|&q| q != pid);
+            if let Some(vm) = g.queued.remove(&pid) {
+                let _ = g.parked.insert(pid, vm);
+            }
+            g.running.is_empty() && g.queued.is_empty()
+        };
+        if idle {
+            self.notify.notify_one();
         }
     }
 }

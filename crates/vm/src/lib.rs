@@ -25,6 +25,7 @@ pub(crate) mod lifecycle;
 pub(crate) mod linker;
 pub mod loader;
 pub(crate) mod memory;
+pub mod metrics;
 pub mod module_cache;
 pub mod os;
 pub(crate) mod os_instance;
@@ -46,10 +47,14 @@ pub use epoch::{
     DEFAULT_EPOCH_TICK_INTERVAL, DEFAULT_SLICE_TICKS, EpochRunGuard, HostYieldHook,
     HostYieldOutcome, MAX_SLICE_TICKS, duration_to_slice_ticks, slice_ticks_to_duration,
 };
-pub use error::{GuestFault, KernelBug, KernelError, RunOutput, VmInputEvent, VmRunConfig};
+pub use error::{
+    DEADLOCK_EXIT_CODE, GuestFault, KernelBug, KernelError, OsOutcome, RunOutput, VmInputEvent,
+    VmRunConfig,
+};
 pub use fault::trap_to_signal;
 pub use host::{Host, default_worker_count};
 pub use loader::{extract_target_header, validate_v2_module};
+pub use metrics::{KernelLockGuard, SchedulerMetrics};
 pub use module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCacheStats};
 pub use os::{DEFAULT_OS_VCPUS, MAX_OS_VCPUS, Os, WasmOs};
 pub use run_queue::VmRunState;

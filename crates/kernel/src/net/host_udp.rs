@@ -232,6 +232,10 @@ impl DatagramSocket {
         }
     }
 
+    pub(super) const fn has_host_udp(&self) -> bool {
+        self.host_udp.is_some()
+    }
+
     pub(super) fn new_unix_pair(
         id_a: u64,
         id_b: u64,

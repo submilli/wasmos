@@ -115,9 +115,9 @@ Last updated: 2026-12-01. This is the only place status is recorded.
 | M2-06 | Host epoch ticker and slices | S | Opus 5.5 | M2-03 | `done` |
 | M2-07 | Blocking host operations off the lock | M | Fable 5.2 | M2-03 | `done` |
 | M2-08 | CPU count the guest sees | S | Opus 5.5 | M2-03 | `done` |
-| M2-09 | Idle and deadlock | S | Opus 5.5 | M2-04 | `ready` |
+| M2-09 | Idle and deadlock | S | Opus 5.5 | M2-04 | `done` |
 | M2-10 | Concurrency tests | L | Fable 5.2 | M2-03 | `ready` |
-| M2-11 | Scheduler metrics | S | Opus 5.5 | M2-03 | `ready` |
+| M2-11 | Scheduler metrics | S | Opus 5.5 | M2-03 | `done` |
 
 **M3 — Memory model and fork**
 
@@ -164,7 +164,7 @@ Last updated: 2026-12-01. This is the only place status is recorded.
 | M5-03 | Signals, complete | L | Fable 5.2 | M0-11, M2-01 | `ready` |
 | M5-04 | Timers | M | Opus 5.5 | M2-04 | `ready` |
 | M5-05 | Thread exit paths | S | Opus 5.5 | M2-03 | `ready` |
-| M5-06 | CPU time | S | Opus 5.5 | M2-11 | `waiting` |
+| M5-06 | CPU time | S | Opus 5.5 | M2-11 | `ready` |
 | M5-07 | Thread limits | S | Opus 5.5 | M3-05 | `waiting` |
 | M5-08 | Thread conformance | M | Opus 5.5 | M5-02, M5-03 | `waiting` |
 | M5-09 | Poll overhead | S | Opus 5.5 | M0-20 | `ready` |
@@ -748,6 +748,10 @@ Repo: K · Depends: M2-03 · Model: Opus 5.5
 Repo: K · Depends: M2-04 · Model: Opus 5.5
 - **Do:** Park idle vCPUs. Detect that no thread can ever run again and end the OS as `Deadlocked`.
 - **Done when:** the stopped-child case from the review ends with a non-zero, distinct outcome.
+- **Outcome:** done on 2026-12-01.
+  - **Distinct `OsOutcome::Deadlocked` & CLI exit code (`crates/vm/src/error.rs`, `run_queue.rs`, `lifecycle/mod.rs`, `session.rs`, `metrics.rs`, `lib.rs`, `crates/cli/src/commands.rs`):** added `OsOutcome::{Exited(i32), Signaled(u8), Deadlocked}` and `DEADLOCK_EXIT_CODE = 125` (`docs/arch.md` §4.8, §12.3), exposed `Os::outcome()` and `RunOutput::outcome`, recorded PID 1's exit/signal outcome atomically on `finish_exited_process` and `OsOutcome::Deadlocked` atomically under `Os::lock_kernel()` on `PopAttempt::IdleDeadlock` (preventing any silent exit-0 fallback when PID 1 never exited), and updated `wasmos run` to report `wasmos: OS deadlocked` on stderr and exit `125`.
+  - **Idle vCPU parking & exact external-event detection (`crates/vm/src/run_queue.rs`, `events.rs`, `metrics.rs`, `crates/kernel/src/net/mod.rs`, `host_udp.rs`):** added RAII `ParkedVcpuGuard` tracking `Os::parked_vcpu_count()` and `vcpu_parks`, eliminated spurious broadcast wakeups when a VM parks in `checkin_after_step`, closed the `console_event_task` disconnect race by clearing `has_live_input` under the kernel lock, and restricted `NetSubsystem::has_active_waiters` to sockets with real host event sources (`HostTcp`, host-published `Listening`, and `HostUdp`) so purely in-OS `AF_UNIX`/loopback IPC deadlocks are detected instead of hanging.
+  - **Verification (`crates/vm/tests/idle_and_deadlock.rs`, `tests/conformance/suite.json`):** verified the stopped-child case (`SIGSTOP` + `wait4(0)` without `WUNTRACED`, plus BusyBox `sh -c '(kill -STOP $$) & wait'`) ends with `OsOutcome::Deadlocked` / exit code `125` (while `wait4(WUNTRACED)` + `SIGCONT` recovers cleanly with `Exited(0)`), verified self-`SIGSTOP`, `FUTEX_WAIT`, `AF_UNIX` `socketpair`, multi-vCPU circular pipe, and stopped-child-with-timer deadlocks, verified 4-vCPU idle parking with zero spurious wakeups/lock polling, verified live host input channel deferral until disconnect, and added `busybox/stopped_child_deadlock` (`expected_status: 125`) to the conformance suite.
 
 ### M2-10 · Concurrency tests `L`
 Repo: K · Depends: M2-03 · Model: Fable 5.2
@@ -758,6 +762,9 @@ Repo: K · Depends: M2-03 · Model: Fable 5.2
 Repo: K · Depends: M2-03 · Model: Opus 5.5
 - **Do:** Record kernel-lock hold and wait times, run-queue length and context switches per OS.
 - **Done when:** the numbers are available through the OS handle.
+- **Outcome:** done on 2026-12-01.
+  - **Per-OS `SchedulerMetrics` & instrumented `KernelLockGuard` (`crates/vm/src/metrics.rs`, `os_instance.rs`, `run_queue.rs`, `scheduler.rs`, `linker.rs`, `session.rs`, `lib.rs`):** added lock-free atomic `SchedulerMetricsInner` on `Os` and `Os::scheduler_metrics() -> SchedulerMetrics` (also snapshotted in `RunOutput::scheduler_metrics`). Wrapped `Os::lock_kernel()` in `!Send` `KernelLockGuard<'_>` using a `try_lock` fast path to record `kernel_lock_acquisitions`, `kernel_lock_contentions`, `kernel_lock_wait_{total,max}`, `kernel_lock_hold_{total,max}`, and mean helpers (`avg_kernel_lock_hold`, `avg_kernel_lock_wait`, `avg_contended_lock_wait`); tracked live/peak run-queue length (`run_queue_len`, `run_queue_max_len`, `running_vms`, `parked_vms`) in `OsRunQueue::queue_snapshot()`, per-vCPU dispatch/thread/process switches (`context_switches`, `thread_switches`, `process_switches`) in `vcpu_loop`, and `vcpu_parks`/`parked_vcpus`/`active_vcpus`.
+  - **Verification (`crates/vm/src/metrics.rs`, `crates/vm/tests/scheduler_metrics.rs`):** unit-tested atomic accounting and zero-division-safe averages, and end-to-end tested live `Os::scheduler_metrics()` snapshots during multi-process run-queue depth (`run_queue_len == 2`, `run_queue_max_len >= 2`, `process_switches >= 4`), deterministic contended kernel-lock wait/hold measurement (`kernel_lock_contentions >= 1`, `kernel_lock_hold_max >= 10 ms`, `kernel_lock_wait_total >= 2 ms`), and single-process multi-threaded switching (`thread_switches > 0`, `process_switches == 0`). `M5-06` is now `ready`.
 
 ---
 

@@ -7,14 +7,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 
 use wasmos_abi::syscalls::{LINUX_MODULE, SYSCALL_SPECS, WasmScalar, nr};
 use wasmos_abi::{Errno, PAGE_SIZE};
 use wasmos_kernel::crash::{CrashReason, is_crash_signal};
 use wasmos_kernel::mem::SliceGuestMem;
 use wasmos_kernel::signal::SIGILL;
-use wasmos_kernel::state::KernelState;
 use wasmos_kernel::syscall::dispatch::{
     SyscallHandler, lookup_import_handler, lookup_nr_handler,
 };
@@ -30,6 +29,7 @@ use crate::epoch::HostYieldOutcome;
 use crate::error::KernelBug;
 use crate::fault::{HostTrap, VmError};
 use crate::memory::kernel_memory_grow;
+use crate::metrics::KernelLockGuard;
 use crate::os::Os;
 use crate::os_instance::PendingDlfcn;
 use crate::state::StoreData;
@@ -45,7 +45,7 @@ fn val_to_raw_u64(v: &Val) -> u64 {
     }
 }
 
-fn lock_caller_kernel(os: &Os) -> Result<MutexGuard<'_, KernelState>, HostTrap> {
+fn lock_caller_kernel(os: &Os) -> Result<KernelLockGuard<'_>, HostTrap> {
     os.lock_kernel()
         .map_err(|bug| HostTrap::KernelBug(bug.to_string()))
 }
