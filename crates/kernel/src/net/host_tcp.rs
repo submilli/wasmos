@@ -1,74 +1,29 @@
 //! Readiness-only host TCP socket (`fdnotifier` + direct non-blocking OS buffer I/O)
 //! and pluggable [`HostNetProvider`] trait (`TokioHostNet` default).
+//!
+//! All background Tokio tasks (connect, readiness notifier, listener accept loop) are owned
+//! via [`SocketTaskHandle`] in the OS's [`SocketTaskRegistry`] and aborted on socket close
+//! or `Os`/`NetSubsystem` drop (`docs/arch-plan.md` M2-05).
 
-use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4};
-use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::io::{Interest, Ready};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Notify};
-use wasmos_abi::linux::{
-    EPOLLRDHUP, EPOLLRDNORM, EPOLLWRNORM, POLLERR, POLLHUP, POLLIN, POLLOUT, SHUT_RD, SHUT_RDWR,
-    SHUT_WR,
-};
+use tokio::net::TcpStream;
 use wasmos_abi::Errno;
+use wasmos_abi::linux::{
+    EPOLLRDHUP, EPOLLRDNORM, EPOLLWRNORM, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, SHUT_RD,
+    SHUT_RDWR, SHUT_WR,
+};
 
 use crate::event::WaitQueue;
 
 use super::addr::io_err_to_errno;
-
-/// Boxed future resolving an outbound host TCP connection.
-pub type ConnectTcpFuture =
-    Pin<Box<dyn Future<Output = Result<TcpStream, Errno>> + Send + 'static>>;
-
-/// Pluggable host socket factory (SOLID Dependency Inversion Principle).
-///
-/// Production OS instances default to [`TokioHostNet`]. Embedders and tests can
-/// inject custom implementations to enforce fine-grained egress/ingress policy,
-/// remap target addresses, or deny host TCP/UDP creation entirely.
-pub trait HostNetProvider: Send + Sync {
-    /// Authorize and start a non-blocking outbound TCP connection.
-    fn connect_tcp(&self, target: SocketAddr) -> Result<ConnectTcpFuture, Errno>;
-
-    /// Bind a non-blocking host TCP listener (`--network host` or `-p`).
-    fn bind_tcp_listener(&self, bind_addr: SocketAddr) -> Result<std::net::TcpListener, Errno>;
-
-    /// Bind a non-blocking host UDP socket (`--network host`, `-p .../udp`, or outbound UDP).
-    fn bind_udp(&self, bind_addr: SocketAddr) -> Result<std::net::UdpSocket, Errno>;
-}
-
-/// Default host network provider backed by `std::net` and `tokio::net`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TokioHostNet;
-
-impl HostNetProvider for TokioHostNet {
-    fn connect_tcp(&self, target: SocketAddr) -> Result<ConnectTcpFuture, Errno> {
-        Ok(Box::pin(async move {
-            TcpStream::connect(target)
-                .await
-                .map_err(|e| io_err_to_errno(&e))
-        }))
-    }
-
-    fn bind_tcp_listener(&self, bind_addr: SocketAddr) -> Result<std::net::TcpListener, Errno> {
-        let listener =
-            std::net::TcpListener::bind(bind_addr).map_err(|e| io_err_to_errno(&e))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| io_err_to_errno(&e))?;
-        Ok(listener)
-    }
-
-    fn bind_udp(&self, bind_addr: SocketAddr) -> Result<std::net::UdpSocket, Errno> {
-        let sock = std::net::UdpSocket::bind(bind_addr).map_err(|e| io_err_to_errno(&e))?;
-        sock.set_nonblocking(true)
-            .map_err(|e| io_err_to_errno(&e))?;
-        Ok(sock)
-    }
-}
+use super::provider::{
+    HostNetProvider, spawn_tcp_notifier, try_io_peek, try_io_read, try_io_write,
+};
+use super::tasks::{ARM_READ, ARM_WRITE, NotifierArm, SocketTaskHandle, SocketTaskRegistry};
 
 struct HostTcpInner {
     stream: Arc<TcpStream>,
@@ -77,23 +32,32 @@ struct HostTcpInner {
     ctrl: std::net::TcpStream,
     local: SocketAddr,
     peer: SocketAddr,
-    arm_read: Arc<Notify>,
-    arm_write: Arc<Notify>,
-    stop: Arc<Notify>,
+    arm: Arc<NotifierArm>,
     cached_ready: Arc<Mutex<u32>>,
+    read_eof: AtomicBool,
+    _notifier_task: SocketTaskHandle,
 }
 
 enum HostConnectPhase {
-    Connecting,
+    Connecting {
+        task: Option<SocketTaskHandle>,
+        pending_arm: u8,
+    },
     Connected(HostTcpInner),
     Failed(Errno),
+    Closed,
 }
 
-#[derive(Clone)]
 pub(super) struct HostTcpSocket {
     phase: Arc<Mutex<HostConnectPhase>>,
     so_error: Arc<Mutex<Option<Errno>>>,
     wq: WaitQueue,
+}
+
+impl Drop for HostTcpSocket {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl HostTcpSocket {
@@ -101,41 +65,83 @@ impl HostTcpSocket {
         provider: &dyn HostNetProvider,
         target: SocketAddr,
         wq: WaitQueue,
+        tasks: &SocketTaskRegistry,
     ) -> Result<Self, Errno> {
         let connect_fut = provider.connect_tcp(target)?;
-        let phase = Arc::new(Mutex::new(HostConnectPhase::Connecting));
+        let phase = Arc::new(Mutex::new(HostConnectPhase::Connecting {
+            task: None,
+            pending_arm: 0,
+        }));
         let so_error = Arc::new(Mutex::new(None));
         let phase_task = Arc::clone(&phase);
         let err_task = Arc::clone(&so_error);
         let wq_task = wq.clone();
+        let tasks_clone = tasks.clone();
 
-        tokio::spawn(async move {
-            let outcome = connect_fut.await.and_then(|tokio_stream| {
-                let local = tokio_stream.local_addr().unwrap_or_else(|_| {
-                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
-                });
-                let peer = tokio_stream.peer_addr().unwrap_or(target);
-                build_host_tcp_inner(tokio_stream, local, peer, wq_task.clone())
-                    .map_err(|_| Errno::Eio)
-            });
-            match outcome {
-                Ok(inner) => {
-                    if let Ok(mut p) = phase_task.lock() {
-                        *p = HostConnectPhase::Connected(inner);
+        let mut p_guard = phase.lock().map_err(|_| Errno::Eio)?;
+        let handle = tasks
+            .spawn(async move {
+                let res = connect_fut.await;
+                let (notify_bits, old_phase) = match res {
+                    Ok(tokio_stream) => {
+                        let local = tokio_stream.local_addr().unwrap_or_else(|_| {
+                            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+                        });
+                        let peer = tokio_stream.peer_addr().unwrap_or(target);
+                        let Ok(mut p) = phase_task.lock() else {
+                            return;
+                        };
+                        let pending_arm = match &*p {
+                            HostConnectPhase::Connecting { pending_arm, .. } => *pending_arm,
+                            _ => return,
+                        };
+                        match build_host_tcp_inner(
+                            tokio_stream,
+                            local,
+                            peer,
+                            wq_task.clone(),
+                            pending_arm & ARM_READ,
+                            &tasks_clone,
+                        ) {
+                            Ok(inner) => {
+                                let old =
+                                    std::mem::replace(&mut *p, HostConnectPhase::Connected(inner));
+                                (POLLOUT | EPOLLWRNORM, old)
+                            }
+                            Err(errno) => {
+                                let old =
+                                    std::mem::replace(&mut *p, HostConnectPhase::Failed(errno));
+                                if let Ok(mut e) = err_task.lock() {
+                                    *e = Some(errno);
+                                }
+                                (POLLIN | POLLOUT | POLLERR | POLLHUP, old)
+                            }
+                        }
                     }
-                    wq_task.notify(POLLOUT | EPOLLWRNORM | POLLIN | EPOLLRDNORM);
+                    Err(errno) => {
+                        let Ok(mut p) = phase_task.lock() else {
+                            return;
+                        };
+                        if !matches!(*p, HostConnectPhase::Connecting { .. }) {
+                            return;
+                        }
+                        let old = std::mem::replace(&mut *p, HostConnectPhase::Failed(errno));
+                        if let Ok(mut e) = err_task.lock() {
+                            *e = Some(errno);
+                        }
+                        (POLLIN | POLLOUT | POLLERR | POLLHUP, old)
+                    }
+                };
+                if let HostConnectPhase::Connecting { task: Some(h), .. } = old_phase {
+                    h.finish_self();
                 }
-                Err(errno) => {
-                    if let Ok(mut p) = phase_task.lock() {
-                        *p = HostConnectPhase::Failed(errno);
-                    }
-                    if let Ok(mut e) = err_task.lock() {
-                        *e = Some(errno);
-                    }
-                    wq_task.notify(POLLIN | POLLOUT | POLLERR | POLLHUP);
-                }
-            }
-        });
+                wq_task.notify(notify_bits);
+            })
+            .ok_or(Errno::Eio)?;
+        if let HostConnectPhase::Connecting { task, .. } = &mut *p_guard {
+            *task = Some(handle);
+        }
+        drop(p_guard);
 
         Ok(Self {
             phase,
@@ -149,8 +155,9 @@ impl HostTcpSocket {
         local: SocketAddr,
         peer: SocketAddr,
         wq: WaitQueue,
+        tasks: &SocketTaskRegistry,
     ) -> Result<Self, Errno> {
-        let inner = build_host_tcp_inner(tokio_stream, local, peer, wq.clone())?;
+        let inner = build_host_tcp_inner(tokio_stream, local, peer, wq.clone(), 0, tasks)?;
         Ok(Self {
             phase: Arc::new(Mutex::new(HostConnectPhase::Connected(inner))),
             so_error: Arc::new(Mutex::new(None)),
@@ -161,7 +168,7 @@ impl HostTcpSocket {
     pub(super) fn poll_connect(&self) -> Result<bool, Errno> {
         let p = self.phase.lock().map_err(|_| Errno::Eio)?;
         match &*p {
-            HostConnectPhase::Connecting => Ok(false),
+            HostConnectPhase::Connecting { .. } => Ok(false),
             HostConnectPhase::Connected(_) => Ok(true),
             HostConnectPhase::Failed(errno) => {
                 let code = *errno;
@@ -171,6 +178,7 @@ impl HostTcpSocket {
                 }
                 Err(code)
             }
+            HostConnectPhase::Closed => Err(Errno::Ebadf),
         }
     }
 
@@ -190,11 +198,40 @@ impl HostTcpSocket {
         }
     }
 
-    pub(super) fn arm(&self) {
-        if let Ok(p) = self.phase.lock() {
-            if let HostConnectPhase::Connected(inner) = &*p {
-                inner.arm_read.notify_one();
-                inner.arm_write.notify_one();
+    /// Arms only the host readiness directions requested by `mask` that are not already satisfied.
+    pub(super) fn arm_interest(&self, mask: u32) {
+        let want_read =
+            (mask & (POLLIN | EPOLLRDNORM | EPOLLRDHUP | POLLPRI)) != 0 || mask == 0;
+        let want_write = (mask & (POLLOUT | EPOLLWRNORM)) != 0;
+        if let Ok(mut p) = self.phase.lock() {
+            match &mut *p {
+                HostConnectPhase::Connecting { pending_arm, .. } => {
+                    if want_read {
+                        *pending_arm |= ARM_READ;
+                    }
+                    if want_write {
+                        *pending_arm |= ARM_WRITE;
+                    }
+                }
+                HostConnectPhase::Connected(inner) => {
+                    let mut bits = 0_u8;
+                    if want_read && !inner.read_eof.load(Ordering::Acquire) {
+                        bits |= ARM_READ;
+                    }
+                    if want_write {
+                        let writable = inner
+                            .cached_ready
+                            .lock()
+                            .is_ok_and(|c| (*c & POLLOUT) != 0);
+                        if !writable {
+                            bits |= ARM_WRITE;
+                        }
+                    }
+                    if bits != 0 {
+                        inner.arm.arm(bits);
+                    }
+                }
+                HostConnectPhase::Failed(_) | HostConnectPhase::Closed => {}
             }
         }
     }
@@ -204,19 +241,34 @@ impl HostTcpSocket {
             return POLLERR;
         };
         match &*p {
-            HostConnectPhase::Connecting => 0,
+            HostConnectPhase::Connecting { .. } => 0,
             HostConnectPhase::Failed(_) => POLLIN | POLLOUT | POLLERR | POLLHUP,
+            HostConnectPhase::Closed => POLLHUP,
             HostConnectPhase::Connected(inner) => {
                 let mut probe = [0_u8; 1];
                 let mut ev = inner.cached_ready.lock().map_or(POLLOUT, |c| *c);
-                match inner.ctrl.peek(&mut probe) {
-                    Ok(0) => ev |= POLLIN | EPOLLRDHUP,
+                match try_io_peek(&inner.stream, &inner.ctrl, &mut probe) {
+                    Ok(0) => {
+                        inner.read_eof.store(true, Ordering::Release);
+                        ev |= POLLIN | EPOLLRDHUP;
+                        if let Ok(mut c) = inner.cached_ready.lock() {
+                            *c |= POLLIN | EPOLLRDHUP;
+                        }
+                    }
                     Ok(_) => ev |= POLLIN | EPOLLRDNORM,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         ev &= !(POLLIN | EPOLLRDNORM);
-                        inner.arm_read.notify_one();
+                        if let Ok(mut c) = inner.cached_ready.lock() {
+                            *c &= !(POLLIN | EPOLLRDNORM);
+                        }
                     }
-                    Err(_) => ev |= POLLIN | POLLERR | POLLHUP,
+                    Err(_) => {
+                        inner.read_eof.store(true, Ordering::Release);
+                        ev |= POLLIN | POLLERR | POLLHUP;
+                        if let Ok(mut c) = inner.cached_ready.lock() {
+                            *c |= POLLIN | POLLERR | POLLHUP;
+                        }
+                    }
                 }
                 if self.so_error.lock().is_ok_and(|e| e.is_some()) {
                     ev |= POLLERR;
@@ -259,7 +311,8 @@ impl HostTcpSocket {
     pub(super) fn try_read(&self, max_len: usize, peek: bool) -> Result<Option<Vec<u8>>, Errno> {
         let p = self.phase.lock().map_err(|_| Errno::Eio)?;
         match &*p {
-            HostConnectPhase::Connecting => Err(Errno::Eagain),
+            HostConnectPhase::Connecting { .. } => Err(Errno::Eagain),
+            HostConnectPhase::Closed => Err(Errno::Ebadf),
             HostConnectPhase::Failed(errno) => {
                 if let Ok(mut e) = self.so_error.lock() {
                     *e = None;
@@ -269,14 +322,15 @@ impl HostTcpSocket {
             HostConnectPhase::Connected(inner) => {
                 let mut buf = vec![0_u8; max_len.min(65_536)];
                 let io_res = if peek {
-                    inner.ctrl.peek(&mut buf)
+                    try_io_peek(&inner.stream, &inner.ctrl, &mut buf)
                 } else {
-                    inner.stream.try_read(&mut buf)
+                    try_io_read(&inner.stream, &inner.ctrl, &mut buf)
                 };
                 match io_res {
                     Ok(n) => {
                         buf.truncate(n);
                         if n == 0 {
+                            inner.read_eof.store(true, Ordering::Release);
                             if let Ok(mut c) = inner.cached_ready.lock() {
                                 *c |= POLLIN | EPOLLRDHUP;
                             }
@@ -287,7 +341,7 @@ impl HostTcpSocket {
                         if let Ok(mut c) = inner.cached_ready.lock() {
                             *c &= !(POLLIN | EPOLLRDNORM);
                         }
-                        inner.arm_read.notify_one();
+                        inner.arm.arm(ARM_READ);
                         Ok(None)
                     }
                     Err(e) => Err(io_err_to_errno(&e)),
@@ -300,24 +354,27 @@ impl HostTcpSocket {
     pub(super) fn try_write(&self, data: &[u8]) -> Result<Option<usize>, Errno> {
         let p = self.phase.lock().map_err(|_| Errno::Eio)?;
         match &*p {
-            HostConnectPhase::Connecting => Ok(None),
+            HostConnectPhase::Connecting { .. } => Ok(None),
+            HostConnectPhase::Closed => Err(Errno::Ebadf),
             HostConnectPhase::Failed(errno) => {
                 if let Ok(mut e) = self.so_error.lock() {
                     *e = None;
                 }
                 Err(*errno)
             }
-            HostConnectPhase::Connected(inner) => match inner.stream.try_write(data) {
-                Ok(n) => Ok(Some(n)),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if let Ok(mut c) = inner.cached_ready.lock() {
-                        *c &= !(POLLOUT | EPOLLWRNORM);
+            HostConnectPhase::Connected(inner) => {
+                match try_io_write(&inner.stream, &inner.ctrl, data) {
+                    Ok(n) => Ok(Some(n)),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if let Ok(mut c) = inner.cached_ready.lock() {
+                            *c &= !(POLLOUT | EPOLLWRNORM);
+                        }
+                        inner.arm.arm(ARM_WRITE);
+                        Ok(None)
                     }
-                    inner.arm_write.notify_one();
-                    Ok(None)
+                    Err(e) => Err(io_err_to_errno(&e)),
                 }
-                Err(e) => Err(io_err_to_errno(&e)),
-            },
+            }
         }
     }
 
@@ -331,6 +388,12 @@ impl HostTcpSocket {
         let p = self.phase.lock().map_err(|_| Errno::Eio)?;
         if let HostConnectPhase::Connected(inner) = &*p {
             inner.ctrl.shutdown(mode).map_err(|e| io_err_to_errno(&e))?;
+            if matches!(how, SHUT_RD | SHUT_RDWR) {
+                inner.read_eof.store(true, Ordering::Release);
+                if let Ok(mut c) = inner.cached_ready.lock() {
+                    *c |= POLLIN | EPOLLRDHUP;
+                }
+            }
             self.wq.notify(POLLIN | EPOLLRDHUP);
             return Ok(());
         }
@@ -346,41 +409,13 @@ impl HostTcpSocket {
     }
 
     pub(super) fn close(&self) {
-        if let Ok(p) = self.phase.lock() {
-            if let HostConnectPhase::Connected(inner) = &*p {
-                inner.stop.notify_waiters();
-            }
-        }
+        let old = self
+            .phase
+            .lock()
+            .ok()
+            .map(|mut p| std::mem::replace(&mut *p, HostConnectPhase::Closed));
+        drop(old);
     }
-}
-
-fn spawn_fd_notifier(
-    stream: Arc<TcpStream>,
-    interest: Interest,
-    (arm, stop): (Arc<Notify>, Arc<Notify>),
-    cached: Arc<Mutex<u32>>,
-    wq: WaitQueue,
-    map_ready: fn(Ready) -> u32,
-) {
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                () = stop.notified() => break,
-                () = arm.notified() => {}
-            }
-            tokio::select! {
-                () = stop.notified() => break,
-                res = stream.ready(interest) => {
-                    let Ok(r) = res else { break };
-                    let bits = map_ready(r);
-                    if let Ok(mut c) = cached.lock() {
-                        *c |= bits;
-                    }
-                    wq.notify(bits);
-                }
-            }
-        }
-    });
 }
 
 fn build_host_tcp_inner(
@@ -388,83 +423,32 @@ fn build_host_tcp_inner(
     local: SocketAddr,
     peer: SocketAddr,
     wq: WaitQueue,
+    initial_arm: u8,
+    tasks: &SocketTaskRegistry,
 ) -> Result<HostTcpInner, Errno> {
     let std_stream = tokio_stream.into_std().map_err(|e| io_err_to_errno(&e))?;
     let _ = std_stream.set_nodelay(true);
     let ctrl = std_stream.try_clone().map_err(|e| io_err_to_errno(&e))?;
     let stream = Arc::new(TcpStream::from_std(std_stream).map_err(|e| io_err_to_errno(&e))?);
 
-    let arm_read = Arc::new(Notify::new());
-    let arm_write = Arc::new(Notify::new());
-    let stop = Arc::new(Notify::new());
+    let arm = Arc::new(NotifierArm::new(initial_arm));
     let cached_ready = Arc::new(Mutex::new(POLLOUT | EPOLLWRNORM));
-
-    arm_read.notify_one();
-    spawn_fd_notifier(
+    let notifier_task = spawn_tcp_notifier(
         Arc::clone(&stream),
-        Interest::READABLE,
-        (Arc::clone(&arm_read), Arc::clone(&stop)),
-        Arc::clone(&cached_ready),
-        wq.clone(),
-        |r| {
-            let mut bits = POLLIN | EPOLLRDNORM;
-            if r.is_read_closed() {
-                bits |= EPOLLRDHUP;
-            }
-            bits
-        },
-    );
-    spawn_fd_notifier(
-        Arc::clone(&stream),
-        Interest::WRITABLE,
-        (Arc::clone(&arm_write), Arc::clone(&stop)),
+        Arc::clone(&arm),
         Arc::clone(&cached_ready),
         wq,
-        |r| {
-            let mut bits = POLLOUT | EPOLLWRNORM;
-            if r.is_write_closed() {
-                bits |= POLLERR | POLLHUP;
-            }
-            bits
-        },
-    );
+        tasks,
+    )?;
 
     Ok(HostTcpInner {
         stream,
         ctrl,
         local,
         peer,
-        arm_read,
-        arm_write,
-        stop,
+        arm,
         cached_ready,
+        read_eof: AtomicBool::new(false),
+        _notifier_task: notifier_task,
     })
-}
-
-pub(super) fn spawn_host_tcp_listener<F>(
-    provider: &dyn HostNetProvider,
-    bind_addr: SocketAddr,
-    listener_wq: WaitQueue,
-    on_accept: F,
-) -> Result<mpsc::UnboundedSender<()>, Errno>
-where
-    F: Fn(TcpStream, SocketAddr, SocketAddr) + Send + 'static,
-{
-    let std_listener = provider.bind_tcp_listener(bind_addr)?;
-    let listener = TcpListener::from_std(std_listener).map_err(|e| io_err_to_errno(&e))?;
-    let (stop_tx, mut stop_rx) = mpsc::unbounded_channel::<()>();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = stop_rx.recv() => break,
-                res = listener.accept() => {
-                    let Ok((stream, peer)) = res else { break };
-                    let local = stream.local_addr().unwrap_or(bind_addr);
-                    on_accept(stream, local, peer);
-                    listener_wq.notify(POLLIN | EPOLLRDNORM);
-                }
-            }
-        }
-    });
-    Ok(stop_tx)
 }

@@ -111,7 +111,7 @@ Last updated: 2026-12-01. This is the only place status is recorded.
 | M2-02 | Run queue and VM hand-off | M | Fable 5.2 | M1-08, M2-01 | `done` |
 | M2-03 | N vCPU loops | M | Fable 5.2 | M2-02 | `done` |
 | M2-04 | Timers and host events | M | Opus 5.5 | M2-01 | `done` |
-| M2-05 | Per-socket wakeups | M | Opus 5.5 | M2-01 | `ready` |
+| M2-05 | Per-socket wakeups | M | Opus 5.5 | M2-01 | `done` |
 | M2-06 | Host epoch ticker and slices | S | Opus 5.5 | M2-03 | `ready` |
 | M2-07 | Blocking host operations off the lock | M | Fable 5.2 | M2-03 | `done` |
 | M2-08 | CPU count the guest sees | S | Opus 5.5 | M2-03 | `ready` |
@@ -192,7 +192,7 @@ Last updated: 2026-12-01. This is the only place status is recorded.
 | M7-02 | Outcomes | S | Opus 5.5 | M7-01 | `waiting` |
 | M7-03 | Clock and entropy providers | S | Opus 5.5 | M7-01 | `waiting` |
 | M7-04 | `HostFs` on capability handles | L | Fable 5.2 | M6-04 | `waiting` |
-| M7-05 | `HostNet` and policy | L | Fable 5.2 | M2-05 | `waiting` |
+| M7-05 | `HostNet` and policy | L | Fable 5.2 | M2-05 | `ready` |
 | M7-06 | Console | M | Opus 5.5 | M7-01 | `waiting` |
 | M7-07 | Limits and budget audit | L | Fable 5.2 | M3-05 | `waiting` |
 | M7-08 | Init and shutdown | S | Opus 5.5 | M7-01 | `waiting` |
@@ -711,6 +711,10 @@ Repo: K · Depends: M2-01 · Model: Opus 5.5
 Repo: K · Depends: M2-01 · Model: Opus 5.5
 - **Do:** Wake only the waiters of the socket that became ready. Fix the busy loop when polling a connected host socket. Own host socket tasks and stop them on close and on OS drop.
 - **Done when:** an idle `poll` on a connected socket uses no CPU; no global network wake remains.
+- **Outcome:** done on 2026-12-01.
+  - **Owned host socket tasks (`crates/kernel/src/net/tasks.rs`, `provider.rs`, `host_tcp.rs`, `host_udp.rs`, `mod.rs`; `crates/vm/src/os.rs`, `os_instance.rs`, `session.rs`, `teardown.rs`):** introduced per-OS `SocketTaskRegistry` and RAII `SocketTaskHandle` owning every host TCP connect, unified TCP readiness notifier (1 task per socket instead of 2), TCP listener accept, and UDP readiness notifier task — removing all detached `tokio::spawn` calls and `Notify::notify_waiters()` stop races. Closing any socket (including mid-connect) or dropping `NetSubsystem` / tearing down `Os` (`finish_os_teardown`, `OsShutdownGuard::drop`) aborts all owned tasks immediately and releases host ports; exposed `WasmOs::with_host_net`, `Os::active_host_socket_tasks`, and `Os::net_wake_count`.
+  - **Zero-CPU idle host-socket polling & per-socket interest arming (`crates/kernel/src/net/provider.rs`, `host_tcp.rs`, `host_udp.rs`, `fd/ops.rs`, `syscall/poll.rs`, `poll_mask.rs`, `event.rs`):** routed host TCP/UDP `peek`/`read`/`write`/`recv_from` through Tokio's `try_io(Interest::READABLE/WRITABLE, ...)` with direct non-blocking fallback so `WouldBlock` always clears Tokio's edge-triggered cached readiness (eliminating the post-recv busy loop), replaced unconditional `arm_socket_notifiers` with demand-driven `arm_socket_interest(sid, mask)` + `NotifierArm` (arming `READABLE` only when read/error is requested and not at EOF, and `WRITABLE` only when send-buffer backpressure cleared `POLLOUT`), notified only `POLLOUT | EPOLLWRNORM` on connect completion, coalesced consecutive identical `WaitQueue` entries in `NetWakeQueue`, and fixed `NetworkMode::Host` UDP port-0 binding to use OS-assigned ephemeral ports.
+  - **Verification (`crates/kernel/src/net/tasks.rs`, `host_wake_tests.rs`, `crates/vm/tests/per_socket_wakeups.rs`):** unit- and VM-tested zero-wakeup/zero-CPU idle `ppoll` and `epoll_pwait` on connected host TCP (before and after draining `recv`) and UDP sockets, per-socket wakeup isolation across 2 vCPUs, host TCP `POLLOUT` backpressure, immediate task abort and port release on `close()` and mid-flight `Os` drop, and CI guards forbidding `wake_tx`, `arm_socket_notifiers`, and detached `tokio::spawn` in `crates/kernel/src/net/`. `M7-05` is now `ready`.
 
 ### M2-06 · Host epoch ticker and slices `S`
 Repo: K · Depends: M2-03 · Model: Opus 5.5

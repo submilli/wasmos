@@ -5,10 +5,16 @@
 use std::time::{Duration, Instant};
 
 use wasmos_abi::Errno;
+use wasmos_abi::linux::{
+    EPOLLRDHUP, EPOLLRDNORM, EPOLLWRNORM, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI,
+};
 use wasmos_abi::wire::Timespec;
 
 use super::super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
+use crate::event::WaitQueue;
+use crate::fd::OpenFileKind;
 use crate::signal::{SIGKILL, SIGSTOP, sig_bit};
+use crate::state::KernelState;
 
 const SIGSET_BYTES: u64 = 8;
 const UNBLOCKABLE: u64 = sig_bit(SIGKILL) | sig_bit(SIGSTOP);
@@ -161,4 +167,37 @@ impl PollWaitGuard {
         self.deadline
             .is_some_and(|dl| ctx.kernel.clock.now_instant() >= dl)
     }
+}
+
+pub(super) fn fd_wait_info(kernel: &KernelState, fd: i32) -> Option<(WaitQueue, Option<u64>)> {
+    if fd < 0 {
+        return None;
+    }
+    let ofd_id = kernel.active_proc().ok()?.fds.get(&fd)?.ofd_id;
+    let ofd = kernel.open_files.get(&ofd_id)?;
+    let sock_id = match ofd.kind {
+        OpenFileKind::Socket(sid) => Some(sid),
+        _ => None,
+    };
+    Some((ofd.wq.clone(), sock_id))
+}
+
+/// Computes the unsatisfied host-socket interest bits to arm given `interest` and `live_ev`.
+pub(super) fn unsatisfied_socket_mask(interest: u32, live_ev: u32) -> Option<u32> {
+    let want_read = (interest & (POLLIN | EPOLLRDNORM | EPOLLRDHUP | POLLPRI)) != 0;
+    let want_write = (interest & (POLLOUT | EPOLLWRNORM)) != 0;
+    let mut arm = 0_u32;
+    if want_read && (live_ev & (POLLIN | EPOLLRDNORM | EPOLLRDHUP | POLLERR | POLLHUP)) == 0 {
+        arm |= POLLIN;
+    }
+    if want_write && (live_ev & (POLLOUT | EPOLLWRNORM | POLLERR | POLLHUP)) == 0 {
+        arm |= POLLOUT;
+    }
+    if arm != 0 {
+        return Some(arm);
+    }
+    if interest == 0 && (live_ev & (POLLERR | POLLHUP)) == 0 {
+        return Some(0);
+    }
+    None
 }

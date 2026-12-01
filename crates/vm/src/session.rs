@@ -177,7 +177,12 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
         Arc::clone(&timer_notify),
         Arc::clone(net_wakes.notify_handle()),
     );
-    let net = NetSubsystem::new(network, Arc::clone(&wasm_os.budget), net_wakes.clone());
+    let net = NetSubsystem::with_host_net(
+        network,
+        Arc::clone(&wasm_os.budget),
+        net_wakes.clone(),
+        Arc::clone(&wasm_os.host_net),
+    );
     let mut kernel = KernelState {
         budget: Arc::clone(&wasm_os.budget),
         boot_instant: wasm_os.clock.now_instant(),

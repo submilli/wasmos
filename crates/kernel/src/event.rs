@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
@@ -33,6 +34,7 @@ impl EpollReadyState {
 pub struct NetWakeQueue {
     pending: Arc<Mutex<VecDeque<(WaitQueue, u32)>>>,
     notify: Arc<Notify>,
+    push_count: Arc<AtomicU64>,
 }
 
 impl NetWakeQueue {
@@ -42,10 +44,25 @@ impl NetWakeQueue {
     }
 
     pub fn push(&self, wq: WaitQueue, events: u32) {
+        self.push_count.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut q) = self.pending.lock() {
+            if let Some(last) = q.back_mut() {
+                if last.0.same(&wq) {
+                    last.1 |= events;
+                    drop(q);
+                    self.notify.notify_one();
+                    return;
+                }
+            }
             q.push_back((wq, events));
         }
         self.notify.notify_one();
+    }
+
+    /// Returns the total number of per-object readiness notifications pushed to this queue.
+    #[must_use]
+    pub fn push_count(&self) -> u64 {
+        self.push_count.load(Ordering::Relaxed)
     }
 
     #[must_use]

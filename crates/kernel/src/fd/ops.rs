@@ -239,7 +239,7 @@ pub fn poll_ofd_events(kernel: &KernelState, ofd_id: u64) -> u32 {
         .map_or(POLLNVAL, |ofd| ofd.kind.poll_events(kernel))
 }
 
-/// Computes `pollfd.revents` for `fd` on the active process, arming socket notifiers when needed.
+/// Computes `pollfd.revents` for `fd` on the active process without arming background notifiers.
 #[allow(dead_code)]
 pub fn poll_fd_revents(kernel: &KernelState, fd: i32, events: i16) -> i16 {
     if fd < 0 {
@@ -251,11 +251,6 @@ pub fn poll_fd_revents(kernel: &KernelState, fd: i32, events: i16) -> i16 {
     let Some(entry) = p.fds.get(&fd) else {
         return i16::try_from(POLLNVAL).unwrap_or(0);
     };
-    if let Some(ofd) = kernel.open_files.get(&entry.ofd_id) {
-        if let OpenFileKind::Socket(sid) = ofd.kind {
-            kernel.net.arm_socket_notifiers(sid);
-        }
-    }
     let req_u32 = u32::from(u16::from_ne_bytes(events.to_ne_bytes()));
     let avail = poll_ofd_events(kernel, entry.ofd_id);
     let masked = (avail & (req_u32 | POLLERR | POLLHUP | POLLNVAL)) & 0xffff;

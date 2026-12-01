@@ -20,22 +20,14 @@ use wasmos_abi::wire::{EpollEvent, PollFd};
 
 pub use self::poll_mask::EpollTimeout;
 use self::poll_mask::{
-    PollSigMask, enter_poll_wait, read_epoll_deadline, read_opt_timespec_deadline,
+    PollSigMask, enter_poll_wait, fd_wait_info, read_epoll_deadline, read_opt_timespec_deadline,
+    unsatisfied_socket_mask,
 };
 use super::seam::{SyscallCtx, SyscallOutcome};
-use crate::event::{EpollReg, WaitQueue};
+use crate::event::EpollReg;
 use crate::fd::{
     FdEntry, MAX_FD_TABLE_SIZE, OpenFileKind, poll_fd_revents, poll_ofd_events,
 };
-use crate::state::KernelState;
-
-fn fd_wait_queue(kernel: &KernelState, fd: i32) -> Option<WaitQueue> {
-    if fd < 0 {
-        return None;
-    }
-    let ofd_id = kernel.active_proc().ok()?.fds.get(&fd)?.ofd_id;
-    kernel.open_files.get(&ofd_id).map(|ofd| ofd.wq.clone())
-}
 
 pub fn sys_ppoll(
     ctx: &mut SyscallCtx<'_>,
@@ -62,6 +54,7 @@ pub fn sys_ppoll(
 
     let count_usize = usize::try_from(nfds).unwrap_or(0);
     let mut watched_wqs = Vec::with_capacity(count_usize);
+    let mut watched_sockets = Vec::new();
     let scan = (|| -> Result<Option<i64>, Errno> {
         let stride = u64::try_from(PollFd::BYTES).unwrap_or(8);
         let mut pfds = Vec::with_capacity(count_usize);
@@ -74,9 +67,12 @@ pub fn sys_ppoll(
             pfd.revents = poll_fd_revents(ctx.kernel, pfd.fd, pfd.events);
             if pfd.revents != 0 {
                 ready_count = ready_count.saturating_add(1);
-            } else if let Some(wq) = fd_wait_queue(ctx.kernel, pfd.fd) {
+            } else if let Some((wq, sock_id)) = fd_wait_info(ctx.kernel, pfd.fd) {
                 let req_u32 = u32::from(u16::from_ne_bytes(pfd.events.to_ne_bytes()));
                 watched_wqs.push((wq, req_u32));
+                if let Some(sid) = sock_id {
+                    watched_sockets.push((sid, req_u32));
+                }
             }
             pfds.push((addr, pfd));
         }
@@ -93,7 +89,13 @@ pub fn sys_ppoll(
     match scan {
         Ok(Some(ready_count)) => guard.finish_result(ctx, Ok(ready_count)),
         Err(e) => guard.finish_result(ctx, Err(e)),
-        Ok(None) => ctx.block_on_wqs(&watched_wqs, guard.deadline),
+        Ok(None) => {
+            let out = ctx.block_on_wqs(&watched_wqs, guard.deadline);
+            for &(sid, mask) in &watched_sockets {
+                ctx.kernel.net.arm_socket_interest(sid, mask);
+            }
+            out
+        }
     }
 }
 
@@ -122,6 +124,7 @@ pub fn sys_pselect6(
     }
 
     let mut watched_wqs = Vec::new();
+    let mut watched_sockets = Vec::new();
     let scan = (|| -> Result<Option<i64>, Errno> {
         let n_usize = usize::try_from(nfds).unwrap_or(0);
         let set_bytes = (n_usize.saturating_add(63) >> 6).saturating_mul(8);
@@ -169,7 +172,7 @@ pub fn sys_pselect6(
                 ready = ready.saturating_add(1);
             }
             if (want_r || want_w || want_e) && ready == 0 {
-                if let Some(wq) = fd_wait_queue(ctx.kernel, fd) {
+                if let Some((wq, sock_id)) = fd_wait_info(ctx.kernel, fd) {
                     let mut mask = 0_u32;
                     if want_r {
                         mask |= POLLIN;
@@ -181,6 +184,9 @@ pub fn sys_pselect6(
                         mask |= POLLPRI;
                     }
                     watched_wqs.push((wq, mask));
+                    if let Some(sid) = sock_id {
+                        watched_sockets.push((sid, mask));
+                    }
                 }
             }
         }
@@ -203,7 +209,13 @@ pub fn sys_pselect6(
     match scan {
         Ok(Some(ready)) => guard.finish_result(ctx, Ok(ready)),
         Err(e) => guard.finish_result(ctx, Err(e)),
-        Ok(None) => ctx.block_on_wqs(&watched_wqs, guard.deadline),
+        Ok(None) => {
+            let out = ctx.block_on_wqs(&watched_wqs, guard.deadline);
+            for &(sid, mask) in &watched_sockets {
+                ctx.kernel.net.arm_socket_interest(sid, mask);
+            }
+            out
+        }
     }
 }
 
@@ -273,10 +285,7 @@ pub fn sys_epoll_ctl(
             return Err(Errno::Einval);
         }
         let ev = ctx.read_struct::<EpollEvent>(event_ptr)?;
-
-        if let OpenFileKind::Socket(sid) = target_kind {
-            ctx.kernel.net.arm_socket_notifiers(sid);
-        }
+        let interest_mask = ev.events & !(EPOLLET | EPOLLONESHOT);
         let ep_wq = {
             let ep = ctx.kernel.net.epolls.get_mut(&ep_id).ok_or(Errno::Ebadf)?;
             if op == EPOLL_CTL_ADD && ep.regs.contains_key(&key) {
@@ -286,7 +295,7 @@ pub fn sys_epoll_ctl(
                 return Err(Errno::Enoent);
             }
             let reg = EpollReg {
-                events: ev.events & !(EPOLLET | EPOLLONESHOT),
+                events: interest_mask,
                 data: ev.data,
                 edge_triggered: (ev.events & EPOLLET) != 0,
                 oneshot: (ev.events & EPOLLONESHOT) != 0,
@@ -304,11 +313,14 @@ pub fn sys_epoll_ctl(
             ep.enqueue_key(key);
             ep.wq.clone()
         };
-        if (poll_ofd_events(ctx.kernel, target_ofd_id)
-            & ((ev.events & !(EPOLLET | EPOLLONESHOT)) | POLLERR | POLLHUP))
-            != 0
-        {
+        let live_ev = poll_ofd_events(ctx.kernel, target_ofd_id);
+        if (live_ev & (interest_mask | POLLERR | POLLHUP)) != 0 {
             let _ = ctx.kernel.notify_wq(&ep_wq, POLLIN | EPOLLRDNORM);
+        }
+        if let OpenFileKind::Socket(sid) = target_kind {
+            if let Some(arm_mask) = unsatisfied_socket_mask(interest_mask, live_ev) {
+                ctx.kernel.net.arm_socket_interest(sid, arm_mask);
+            }
         }
         Ok(0)
     })();
@@ -385,6 +397,7 @@ pub fn sys_epoll_pwait(
                 break;
             }
             let live_ev = poll_ofd_events(ctx.kernel, key.1);
+            let mut rearm_interest = None;
             if let Some(ep) = ctx.kernel.net.epolls.get_mut(&ep_id) {
                 if let Some(reg) = ep.regs.get_mut(&key) {
                     if reg.disabled {
@@ -398,6 +411,17 @@ pub fn sys_epoll_pwait(
                         } else if !reg.edge_triggered {
                             requeue_keys.push(key);
                         }
+                    } else {
+                        rearm_interest = Some(reg.events);
+                    }
+                }
+            }
+            if let Some(interest) = rearm_interest {
+                if let Some(OpenFileKind::Socket(sid)) =
+                    ctx.kernel.open_files.get(&key.1).map(|o| &o.kind)
+                {
+                    if let Some(arm_mask) = unsatisfied_socket_mask(interest, live_ev) {
+                        ctx.kernel.net.arm_socket_interest(*sid, arm_mask);
                     }
                 }
             }

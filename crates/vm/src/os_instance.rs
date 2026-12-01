@@ -18,6 +18,7 @@ use wasmos_kernel::clock::Clock;
 use wasmos_kernel::crash::CrashFrame;
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::event::NetWakeQueue;
+use wasmos_kernel::net::SocketTaskRegistry;
 use wasmos_kernel::sched::ProcRunState;
 use wasmos_kernel::state::KernelState;
 use wasmtime::{Engine, Global, Linker, Memory, Module};
@@ -49,6 +50,7 @@ pub struct Os {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) entropy: Arc<dyn Entropy>,
     net_wakes: NetWakeQueue,
+    host_socket_tasks: SocketTaskRegistry,
     timer_notify: Arc<Notify>,
     input_rx: Mutex<Option<mpsc::UnboundedReceiver<VmInputEvent>>>,
     has_live_input: AtomicBool,
@@ -76,6 +78,7 @@ impl Os {
         let budget = Arc::clone(&kernel.budget);
         let clock = Arc::clone(&kernel.clock);
         let entropy = Arc::clone(&kernel.entropy);
+        let host_socket_tasks = kernel.net.task_registry().clone();
         let live_in = input_rx.is_some();
         Self {
             kernel: Mutex::new(kernel),
@@ -88,6 +91,7 @@ impl Os {
             clock,
             entropy,
             net_wakes,
+            host_socket_tasks,
             timer_notify,
             input_rx: Mutex::new(input_rx),
             has_live_input: AtomicBool::new(live_in),
@@ -267,6 +271,23 @@ impl Os {
     }
 
     #[must_use]
+    pub(crate) fn host_socket_tasks(&self) -> &SocketTaskRegistry {
+        &self.host_socket_tasks
+    }
+
+    /// Returns the exact number of live host socket background tasks owned by this [`Os`].
+    #[must_use]
+    pub fn active_host_socket_tasks(&self) -> usize {
+        self.host_socket_tasks.active_tasks()
+    }
+
+    /// Returns the total number of per-object readiness wakes pushed into this [`Os`]'s wake queue.
+    #[must_use]
+    pub fn net_wake_count(&self) -> u64 {
+        self.net_wakes.push_count()
+    }
+
+    #[must_use]
     pub(crate) fn timer_notify(&self) -> &Arc<Notify> {
         &self.timer_notify
     }
@@ -378,62 +399,39 @@ impl Os {
         h.remove_process_vm(pid, store_id);
     }
 
+    fn lock_handles(&self) -> MutexGuard<'_, OsVmHandles> {
+        self.vm_handles.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(crate) fn set_process_modules(&self, pid: i32, modules: Vec<ProcessModuleEntry>) {
-        let mut h = self
-            .vm_handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        h.set_process_modules(pid, modules);
+        self.lock_handles().set_process_modules(pid, modules);
     }
 
     #[must_use]
     pub(crate) fn process_modules(&self, pid: i32) -> Vec<ProcessModuleEntry> {
-        let h = self
-            .vm_handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        h.process_modules(pid)
+        self.lock_handles().process_modules(pid)
     }
 
     pub(crate) fn cache_backtrace_frames(&self, pid: i32, pairs: &[(u64, CrashFrame)]) {
-        let mut h = self
-            .vm_handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        h.cache_backtrace_frames(pid, pairs);
+        self.lock_handles().cache_backtrace_frames(pid, pairs);
     }
 
     #[must_use]
     pub(crate) fn lookup_backtrace_frame(&self, pid: i32, pc: u64) -> Option<CrashFrame> {
-        let h = self
-            .vm_handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        h.lookup_backtrace_frame(pid, pc)
+        self.lock_handles().lookup_backtrace_frame(pid, pc)
     }
 
     #[must_use]
     pub(crate) fn process_memory(&self, pid: i32) -> Option<Memory> {
-        let h = self
-            .vm_handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        h.memories.get(&pid).copied()
+        self.lock_handles().memories.get(&pid).copied()
     }
 
     pub(crate) fn set_thread_stack_pointer(&self, tid: i32, sp: Global) {
-        let mut h = self
-            .vm_handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        h.stack_pointers.insert(tid, sp);
+        self.lock_handles().stack_pointers.insert(tid, sp);
     }
 
     pub(crate) fn forget_thread(&self, tid: i32) {
-        let mut h = self
-            .vm_handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut h = self.lock_handles();
         h.stack_pointers.remove(&tid);
         h.pending_dlfcn.remove(&tid);
         h.dlfcn_results.remove(&tid);
@@ -441,42 +439,22 @@ impl Os {
 
     #[must_use]
     pub(crate) fn thread_stack_pointer(&self, tid: i32) -> Option<Global> {
-        let h = self
-            .vm_handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        h.stack_pointers.get(&tid).copied()
+        self.lock_handles().stack_pointers.get(&tid).copied()
     }
 
     pub(crate) fn set_pending_dlfcn(&self, tid: i32, req: PendingDlfcn) {
-        let mut h = self
-            .vm_handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        h.pending_dlfcn.insert(tid, req);
+        self.lock_handles().pending_dlfcn.insert(tid, req);
     }
 
     pub(crate) fn take_pending_dlfcn(&self, tid: i32) -> Option<PendingDlfcn> {
-        let mut h = self
-            .vm_handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        h.pending_dlfcn.remove(&tid)
+        self.lock_handles().pending_dlfcn.remove(&tid)
     }
 
     pub(crate) fn set_dlfcn_result(&self, tid: i32, res: i64) {
-        let mut h = self
-            .vm_handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        h.dlfcn_results.insert(tid, res);
+        self.lock_handles().dlfcn_results.insert(tid, res);
     }
 
     pub(crate) fn take_dlfcn_result(&self, tid: i32) -> Option<i64> {
-        let mut h = self
-            .vm_handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        h.dlfcn_results.remove(&tid)
+        self.lock_handles().dlfcn_results.remove(&tid)
     }
 }

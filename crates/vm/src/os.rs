@@ -9,6 +9,7 @@ use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, TargetHeader};
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::clock::{Clock, HostClock};
 use wasmos_kernel::entropy::{Entropy, HostEntropy};
+use wasmos_kernel::net::{HostNetProvider, TokioHostNet};
 use wasmos_kernel::syscall::process::resolve_executable_or_shebang;
 use wasmos_kernel::vfs::{HostFs, ProcView, StdHostFs, Vfs};
 use wasmtime::Module;
@@ -34,6 +35,7 @@ pub struct WasmOs {
     pub(crate) entropy: Arc<dyn Entropy>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) host_fs: Arc<dyn HostFs>,
+    pub(crate) host_net: Arc<dyn HostNetProvider>,
     active_os: Mutex<Option<Weak<Os>>>,
 }
 
@@ -87,6 +89,7 @@ impl WasmOs {
             entropy: Arc::new(HostEntropy),
             clock: Arc::new(HostClock::new()),
             host_fs: Arc::new(StdHostFs),
+            host_net: Arc::new(TokioHostNet),
             active_os: Mutex::new(None),
         }
     }
@@ -147,6 +150,13 @@ impl WasmOs {
     #[must_use]
     pub fn with_host_fs(mut self, host_fs: Arc<dyn HostFs>) -> Self {
         self.host_fs = host_fs;
+        self
+    }
+
+    /// Override the host network provider used for outbound/inbound host TCP and UDP sockets.
+    #[must_use]
+    pub fn with_host_net(mut self, host_net: Arc<dyn HostNetProvider>) -> Self {
+        self.host_net = host_net;
         self
     }
 
