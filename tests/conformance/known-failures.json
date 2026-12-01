@@ -42,6 +42,11 @@
       "issue": "M5-02",
       "reason": "Robust / PI mutexes (set_robust_list / PTHREAD_PRIO_INHERIT) not yet implemented"
     },
+    "libc-test/functional/sem_open": {
+      "area": "ipc",
+      "issue": "M6-06",
+      "reason": "No /dev/shm, so sem_open(O_CREAT) fails with ENOENT; the test then blocks forever on the missing semaphore and the OS ends as deadlocked (exit 125). Counted as a pass before M2-09 only because a deadlocked OS used to exit 0"
+    },
     "libc-test/functional/strptime": {
       "area": "musl",
       "issue": "M0-17",
@@ -85,6 +90,11 @@
       "area": "threads",
       "issue": "M5-05",
       "reason": "pthread_cond_wait cancellation delivery not yet implemented"
+    },
+    "libc-test/regression/raise-race": {
+      "area": "signals",
+      "issue": "M3-08",
+      "reason": "The test forks inside a signal handler, which the kernel refuses with ENOSYS (docs/abi.md 8.3); it then never finishes and the OS ends as deadlocked (exit 125). Counted as a pass before M2-09 only because a deadlocked OS used to exit 0"
     },
     "libc-test/regression/regex-backref-oob": {
       "area": "musl",
