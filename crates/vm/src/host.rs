@@ -265,14 +265,11 @@ impl Host {
             )));
         }
 
-        let worker_slots = Arc::new(AtomicUsize::new(workers));
-        let slots_for_name = Arc::clone(&worker_slots);
+        let spawned_threads = Arc::new(AtomicUsize::new(0));
         let worker_pool = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
             .thread_name_fn(move || {
-                let prev = slots_for_name
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
-                if prev.is_ok() {
+                if spawned_threads.fetch_add(1, Ordering::Relaxed) < workers {
                     "wasmos-worker".into()
                 } else {
                     "wasmos-blocking".into()
