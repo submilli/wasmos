@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::panic)]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -41,7 +41,7 @@ pub(crate) fn test_kernel_state() -> KernelState {
         processes: BTreeMap::new(),
         threads: BTreeMap::new(),
         futex_queues: FutexTable::new(),
-        timer_waiters: BTreeSet::new(),
+        timers: TimerHeap::new(),
         zombies: BTreeMap::new(),
         pipes: BTreeMap::new(),
         proc_run_queue: VecDeque::new(),

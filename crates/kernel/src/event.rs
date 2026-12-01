@@ -56,6 +56,12 @@ impl NetWakeQueue {
         q.drain(..).collect()
     }
 
+    /// Returns `true` if there is at least one queued wakeup not yet drained under the kernel lock.
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        self.pending.lock().is_ok_and(|q| !q.is_empty())
+    }
+
     #[must_use]
     pub fn notify_handle(&self) -> &Arc<Notify> {
         &self.notify

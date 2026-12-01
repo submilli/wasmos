@@ -4,7 +4,7 @@
 //! [`DeterministicEntropy`] with page 0 (`[0, 64 KiB)`) marked `PROT_NONE`, requiring zero
 //! guest binaries and zero engine handles (`docs/arch.md` §5.2, §5.3).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,7 +22,9 @@ use crate::fd::{FdEntry, OpenFileKind};
 use crate::mem::{GuestMemExt, PagePerm, VecGuestMem};
 use crate::net::{NetSubsystem, NetworkConfig};
 use crate::signal::{SignalActions, SignalsV2};
-use crate::state::{FutexTable, KernelState, ProcRunState, ProcessEntry, ThreadEntry, ThreadState};
+use crate::state::{
+    FutexTable, KernelState, ProcRunState, ProcessEntry, ThreadEntry, ThreadState, TimerHeap,
+};
 use crate::tty::Tty;
 use crate::vfs::{BaseImage, FsAsyncQueue, Vfs};
 
@@ -80,7 +82,7 @@ impl SyscallHarness {
             processes: BTreeMap::new(),
             threads: BTreeMap::new(),
             futex_queues: FutexTable::new(),
-            timer_waiters: BTreeSet::new(),
+            timers: TimerHeap::new(),
             zombies: BTreeMap::new(),
             pipes: BTreeMap::new(),
             proc_run_queue: VecDeque::new(),

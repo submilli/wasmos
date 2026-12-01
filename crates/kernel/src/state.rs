@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -30,7 +30,7 @@ pub use crate::fd::{
 };
 #[allow(unused_imports)]
 pub use crate::mm::{SharedMmap, insert_free_vma, remove_free_vma_range, take_free_vma};
-pub use crate::sched::{ProcRunState, ThreadState, VmSchedHook};
+pub use crate::sched::{ProcRunState, ThreadState, TimerHeap, VmSchedHook};
 #[allow(unused_imports)]
 pub use crate::sync::{FutexKey, FutexTable, FutexWaiter};
 
@@ -248,7 +248,7 @@ pub struct KernelState {
     pub processes: BTreeMap<i32, ProcessEntry>,
     pub threads: BTreeMap<i32, ThreadEntry>,
     pub futex_queues: FutexTable,
-    pub timer_waiters: BTreeSet<(Instant, i32)>,
+    pub timers: TimerHeap,
     pub zombies: BTreeMap<i32, ZombieChild>,
     pub pipes: BTreeMap<u32, PipeChannel>,
     pub proc_run_queue: VecDeque<i32>,

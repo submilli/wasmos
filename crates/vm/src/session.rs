@@ -4,19 +4,16 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::pin::Pin;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
 
-use tokio::sync::futures::Notified;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use wasmos_abi::linux::{O_RDWR, O_WRONLY};
 use wasmos_kernel::budget::BudgetedVec;
 use wasmos_kernel::crash::CrashLog;
 use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
 use wasmos_kernel::net::{NetSubsystem, NetworkConfig};
-use wasmos_kernel::sched::VmSchedHook;
+use wasmos_kernel::sched::{TimerHeap, VmSchedHook};
 use wasmos_kernel::signal::{SignalActions, SignalsV2};
 use wasmos_kernel::state::{
     FdEntry, FutexTable, KernelState, OpenFileKind, ProcRunState, ProcessEntry, ThreadEntry,
@@ -28,7 +25,7 @@ use wasmtime::Module;
 use crate::error::{KernelBug, RunOutput, VmInputEvent};
 use crate::loader::PreparedProcessVm;
 use crate::os::{Os, WasmOs};
-use crate::run_queue::{OsRunQueue, PopAttempt, WakeOutcome};
+use crate::run_queue::OsRunQueue;
 
 pub(crate) struct SessionInit<'a> {
     pub(crate) exe_path: &'a str,
@@ -174,8 +171,12 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
         }
     }
 
-    let sched = OsRunQueue::new();
+    let timer_notify = Arc::new(Notify::new());
     let net_wakes = NetWakeQueue::new();
+    let sched = OsRunQueue::new(
+        Arc::clone(&timer_notify),
+        Arc::clone(net_wakes.notify_handle()),
+    );
     let net = NetSubsystem::new(network, Arc::clone(&wasm_os.budget), net_wakes.clone());
     let mut kernel = KernelState {
         budget: Arc::clone(&wasm_os.budget),
@@ -198,7 +199,7 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
         processes: BTreeMap::new(),
         threads: BTreeMap::new(),
         futex_queues: FutexTable::new(),
-        timer_waiters: BTreeSet::new(),
+        timers: TimerHeap::with_notify(Arc::clone(&timer_notify)),
         zombies: BTreeMap::new(),
         pipes: BTreeMap::new(),
         proc_run_queue: VecDeque::new(),
@@ -220,6 +221,7 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
         wasm_os.vcpus,
         wasm_os.store_limits,
         net_wakes,
+        timer_notify,
         input_rx,
         wasm_os.bins.clone(),
         wasm_os.bin_bytes.clone(),
@@ -285,148 +287,6 @@ pub(crate) fn register_pid1(
     };
     drop(displaced);
     Ok(())
-}
-
-fn apply_host_event(kernel: &mut KernelState, ev: VmInputEvent) {
-    match ev {
-        VmInputEvent::Input(bytes) => kernel.apply_tty_input(&bytes),
-        VmInputEvent::Resize(ws) => kernel.apply_tty_resize(ws),
-        VmInputEvent::Eof => kernel.apply_tty_eof(),
-    }
-}
-
-impl Os {
-    pub(crate) fn flush_net_waiters(&self) -> Result<(), KernelBug> {
-        let mut kernel = self.lock_kernel()?;
-        kernel.flush_net_wakes();
-        Ok(())
-    }
-
-    pub(crate) fn apply_recv_event(&self, ev: Option<VmInputEvent>) -> Result<bool, KernelBug> {
-        let mut kernel = self.lock_kernel()?;
-        if let Some(ev) = ev {
-            apply_host_event(&mut kernel, ev);
-            Ok(false)
-        } else {
-            apply_host_event(&mut kernel, VmInputEvent::Eof);
-            Ok(true)
-        }
-    }
-
-    pub(crate) fn drain_events_and_try_pop(&self) -> Result<PopAttempt, KernelBug> {
-        let mut pending_events = Vec::new();
-        let mut disconnected = false;
-        if self.has_live_input() {
-            if let Ok(mut guard) = self.input_rx().try_lock() {
-                if let Some(rx) = guard.as_mut() {
-                    loop {
-                        match rx.try_recv() {
-                            Ok(ev) => pending_events.push(ev),
-                            Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => {
-                                disconnected = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if disconnected {
-                    *guard = None;
-                    self.clear_live_input();
-                }
-            }
-        }
-
-        let attempt = {
-            let mut k = self.lock_kernel()?;
-            for ev in pending_events {
-                apply_host_event(&mut k, ev);
-            }
-            if disconnected {
-                apply_host_event(&mut k, VmInputEvent::Eof);
-            }
-            k.flush_net_wakes();
-            if !k.timer_waiters.is_empty() {
-                let now = self.clock.now_instant();
-                let _ = k.wake_expired_timers(now);
-            }
-            if self.sched.is_stopped() {
-                PopAttempt::Stopped
-            } else if let Some(step) = self.sched.try_pop_next(&mut k) {
-                PopAttempt::Ready(step)
-            } else if k.processes.is_empty() && !self.sched.has_inflight_teardowns() {
-                PopAttempt::Stopped
-            } else {
-                PopAttempt::Park
-            }
-        };
-        if disconnected {
-            self.sched.notify_all();
-        }
-        if matches!(attempt, PopAttempt::Stopped) {
-            self.sched.shutdown();
-        }
-        Ok(attempt)
-    }
-
-    pub(crate) async fn wait_for_wakeup(
-        &self,
-        rq_notified: Pin<&mut Notified<'_>>,
-        net_notified: Pin<&mut Notified<'_>>,
-        earliest_deadline: Option<Instant>,
-        has_net_waiters: bool,
-        has_running_vms: bool,
-    ) -> (WakeOutcome, bool) {
-        let now = self.clock.now_instant();
-        let mut rx_guard = if self.has_live_input() {
-            self.input_rx().try_lock().ok()
-        } else {
-            None
-        };
-        let rx_opt = rx_guard.as_mut().and_then(|g| g.as_mut());
-        let had_rx_guard = rx_opt.is_some();
-        let had_deadline = earliest_deadline.is_some();
-
-        let outcome = match (rx_opt, earliest_deadline) {
-            (Some(rx), Some(dl)) => tokio::select! {
-                () = rq_notified => WakeOutcome::Woke,
-                ev = rx.recv() => WakeOutcome::Input(ev),
-                () = net_notified => WakeOutcome::Net,
-                () = tokio::time::sleep(dl.saturating_duration_since(now)) => WakeOutcome::Woke,
-            },
-            (Some(rx), None) => tokio::select! {
-                () = rq_notified => WakeOutcome::Woke,
-                ev = rx.recv() => WakeOutcome::Input(ev),
-                () = net_notified => WakeOutcome::Net,
-            },
-            (None, Some(dl)) => tokio::select! {
-                () = rq_notified => WakeOutcome::Woke,
-                () = net_notified => WakeOutcome::Net,
-                () = tokio::time::sleep(dl.saturating_duration_since(now)) => WakeOutcome::Woke,
-            },
-            (None, None) => {
-                if has_net_waiters || has_running_vms || self.has_live_input() {
-                    tokio::select! {
-                        () = rq_notified => WakeOutcome::Woke,
-                        () = net_notified => WakeOutcome::Net,
-                    }
-                } else {
-                    return (WakeOutcome::IdleDeadlock, false);
-                }
-            }
-        };
-
-        if matches!(outcome, WakeOutcome::Input(None)) {
-            if let Some(mut guard) = rx_guard.take() {
-                *guard = None;
-            }
-            self.clear_live_input();
-        }
-        drop(rx_guard);
-
-        let handoff = (had_rx_guard && self.has_live_input()) || had_deadline;
-        (outcome, handoff)
-    }
 }
 
 pub(crate) fn collect_run_output(os: &Os) -> Result<RunOutput, KernelBug> {

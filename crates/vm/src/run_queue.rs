@@ -17,10 +17,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::Notify;
-use wasmos_kernel::sched::{ProcRunState, VmSchedHook};
+use wasmos_kernel::sched::{ProcRunState, ThreadState, VmSchedHook};
 use wasmos_kernel::state::KernelState;
 
-use crate::error::{KernelBug, VmInputEvent};
+use crate::error::KernelBug;
 use crate::os::Os;
 use crate::process_vm::ProcessVm;
 pub(crate) use crate::teardown::{OsShutdownGuard, VcpuTaskGuard, VcpuTracker};
@@ -38,25 +38,14 @@ pub enum VmRunState {
 }
 
 /// Result of attempting a non-blocking run-queue check-out before parking a vCPU.
-pub(crate) enum PopAttempt {
+enum PopAttempt {
     /// Checked out a [`VmRunState::Running`] `(ProcessVm, tid)` ready to execute.
     Ready((Box<ProcessVm>, i32)),
-    /// No [`ProcessVm`] is queued right now; park this vCPU until notified or woken.
+    /// No [`ProcessVm`] is queued right now; park this vCPU until notified on [`OsRunQueue`].
     Park,
     /// The OS has finished or has no processes remaining.
     Stopped,
-}
-
-/// Outcome of parking a vCPU inside [`Os::wait_for_wakeup`], processed after dropping pinned
-/// `Notified` futures so wakeups never consume permits on an already-awake vCPU.
-pub(crate) enum WakeOutcome {
-    /// Woken by [`OsRunQueue`] or a timer deadline expiration.
-    Woke,
-    /// Received a host console/TTY input event (or `None` on channel EOF).
-    Input(Option<VmInputEvent>),
-    /// Signalled by `NetWakeQueue` for socket readiness.
-    Net,
-    /// All threads are blocked with no timers, live input, socket waiters, or running VMs.
+    /// All threads are blocked with no armed timers, live input, socket/fs waiters, or running VMs.
     IdleDeadlock,
 }
 
@@ -73,6 +62,9 @@ struct OsRunQueueInner {
 pub(crate) struct OsRunQueue {
     inner: Mutex<OsRunQueueInner>,
     notify: Notify,
+    shutdown_notify: Arc<Notify>,
+    timer_notify: Arc<Notify>,
+    net_notify: Arc<Notify>,
     inflight_teardowns: AtomicUsize,
     tracker: Arc<VcpuTracker>,
 }
@@ -86,13 +78,28 @@ const _: fn() = || {
 
 impl OsRunQueue {
     #[must_use]
-    pub(crate) fn new() -> Arc<Self> {
+    pub(crate) fn new(timer_notify: Arc<Notify>, net_notify: Arc<Notify>) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(OsRunQueueInner::default()),
             notify: Notify::new(),
+            shutdown_notify: Arc::new(Notify::new()),
+            timer_notify,
+            net_notify,
             inflight_teardowns: AtomicUsize::new(0),
             tracker: VcpuTracker::new(),
         })
+    }
+
+    #[must_use]
+    pub(crate) fn shutdown_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.shutdown_notify)
+    }
+
+    fn wake_all_tasks(&self) {
+        self.notify.notify_waiters();
+        self.shutdown_notify.notify_waiters();
+        self.timer_notify.notify_waiters();
+        self.net_notify.notify_waiters();
     }
 
     #[must_use]
@@ -172,18 +179,14 @@ impl OsRunQueue {
         self.lock_inner().stopped
     }
 
-    pub(crate) fn notify_one(&self) {
-        self.notify.notify_one();
-    }
-
     pub(crate) fn notify_all(&self) {
         self.notify.notify_waiters();
     }
 
-    /// Marks the OS run queue stopped and wakes every parked vCPU.
+    /// Marks the OS run queue stopped and wakes every parked vCPU and OS event task.
     pub(crate) fn shutdown(&self) {
         self.lock_inner().stopped = true;
-        self.notify.notify_waiters();
+        self.wake_all_tasks();
     }
 
     /// Stops the run queue and drops every remaining `Parked` and `Queued` [`ProcessVm`] outside
@@ -199,7 +202,7 @@ impl OsRunQueue {
                 std::mem::take(&mut g.queued),
             )
         };
-        self.notify.notify_waiters();
+        self.wake_all_tasks();
         drop(parked);
         drop(queued);
     }
@@ -258,7 +261,6 @@ impl OsRunQueue {
         &self,
         proc_vm: Box<ProcessVm>,
         new_state: ProcRunState,
-        has_timers: bool,
     ) -> Option<Box<ProcessVm>> {
         let pid = proc_vm.pid;
         let (displaced, notify_one, notify_all) = {
@@ -277,7 +279,7 @@ impl OsRunQueue {
                     let prev_q = g.queued.remove(&pid);
                     let prev_p = g.parked.insert(pid, proc_vm);
                     let idle = g.running.is_empty() && g.queued.is_empty();
-                    (prev_q.or(prev_p), !idle && has_timers, idle)
+                    (prev_q.or(prev_p), false, idle)
                 }
             }
         };
@@ -297,109 +299,84 @@ impl OsRunQueue {
         pid: i32,
         is_pid1: bool,
     ) -> Option<Box<ProcessVm>> {
-        let (stray, should_wake_all) = {
+        let (stray, stop_all, wake_vcpus) = {
             let mut g = self.lock_inner();
             g.running.remove(&pid);
             g.queued_order.retain(|&q| q != pid);
             let stray = g.queued.remove(&pid).or_else(|| g.parked.remove(&pid));
             if is_pid1 {
                 g.stopped = true;
-                (stray, true)
+                (stray, true, false)
             } else {
                 let idle = g.running.is_empty() && g.queued.is_empty();
-                (stray, idle)
+                (stray, false, idle)
             }
         };
-        if should_wake_all {
+        if stop_all {
+            self.wake_all_tasks();
+        } else if wake_vcpus {
             self.notify.notify_waiters();
         }
         stray
     }
 
     /// Awaits and checks out the next queued `(ProcessVm, tid)` for a vCPU loop (`docs/arch.md`
-    /// §4.2, §4.8), parking this vCPU until a [`ProcessVm`] is queued or the OS finishes.
+    /// §4.2, §4.6, §4.8), parking purely on the run-queue [`Notify`] while the per-OS timer,
+    /// socket-wake, and console-event tasks route external events through the kernel lock.
     pub(crate) async fn next(&self, os: &Os) -> Result<Option<(Box<ProcessVm>, i32)>, KernelBug> {
         loop {
             if self.is_stopped() {
                 return Ok(None);
             }
-            match os.drain_events_and_try_pop()? {
-                PopAttempt::Ready(step) => return Ok(Some(step)),
-                PopAttempt::Stopped => return Ok(None),
-                PopAttempt::Park => {}
-            }
 
-            let (wake_outcome, handoff_pollers) = {
-                let rq_notified = self.notify.notified();
-                tokio::pin!(rq_notified);
-                rq_notified.as_mut().enable();
+            let rq_notified = self.notify.notified();
+            tokio::pin!(rq_notified);
+            rq_notified.as_mut().enable();
 
-                let net_notified = os.net_wakes().notify_handle().notified();
-                tokio::pin!(net_notified);
-                net_notified.as_mut().enable();
-
-                let (rechecked, earliest_deadline, has_net_waiters, has_running_vms) = {
-                    let mut k = os.lock_kernel()?;
-                    k.flush_net_wakes();
-                    let now = os.clock.now_instant();
-                    if !k.timer_waiters.is_empty() {
-                        let _ = k.wake_expired_timers(now);
-                    }
-                    if self.is_stopped() {
-                        return Ok(None);
-                    }
-                    if let Some(step) = self.try_pop_next(&mut k) {
-                        (PopAttempt::Ready(step), None, false, false)
-                    } else if k.processes.is_empty() && !self.has_inflight_teardowns() {
-                        (PopAttempt::Stopped, None, false, false)
+            let decision = {
+                let mut k = os.lock_kernel()?;
+                if self.is_stopped() {
+                    PopAttempt::Stopped
+                } else if let Some(step) = self.try_pop_next(&mut k) {
+                    PopAttempt::Ready(step)
+                } else if k.processes.is_empty() && !self.has_inflight_teardowns() {
+                    PopAttempt::Stopped
+                } else {
+                    let has_timers = k.earliest_deadline().is_some();
+                    let has_net_or_fs = k.net.has_active_waiters(|tid| {
+                        k.threads
+                            .get(&tid)
+                            .and_then(|t| k.processes.get(&t.pid))
+                            .is_some_and(|p| !p.stopped)
+                    }) || k.fs_async.has_active_waiters(|tid| {
+                        k.threads
+                            .get(&tid)
+                            .is_some_and(|t| t.state != ThreadState::Dead)
+                    });
+                    let has_running = self.running_count() > 0 || self.has_inflight_teardowns();
+                    let has_pending_net = os.net_wakes().has_pending();
+                    if has_timers
+                        || has_net_or_fs
+                        || has_running
+                        || has_pending_net
+                        || os.has_live_input()
+                    {
+                        PopAttempt::Park
                     } else {
-                        let earliest = k.earliest_deadline();
-                        let net_waiters = k.net.has_active_waiters(|tid| {
-                            k.threads.get(&tid).and_then(|t| k.processes.get(&t.pid)).is_some_and(|p| !p.stopped)
-                        }) || k.fs_async.has_active_waiters(|tid| {
-                            k.threads.get(&tid).is_some_and(|t| t.state != wasmos_kernel::sched::ThreadState::Dead)
-                        });
-                        let running_vms = self.running_count() > 0 || self.has_inflight_teardowns();
-                        (PopAttempt::Park, earliest, net_waiters, running_vms)
+                        PopAttempt::IdleDeadlock
                     }
-                };
-
-                match rechecked {
-                    PopAttempt::Ready(step) => return Ok(Some(step)),
-                    PopAttempt::Stopped => {
-                        self.shutdown();
-                        return Ok(None);
-                    }
-                    PopAttempt::Park => {}
                 }
-
-                os.wait_for_wakeup(
-                    rq_notified,
-                    net_notified,
-                    earliest_deadline,
-                    has_net_waiters,
-                    has_running_vms,
-                )
-                .await
             };
 
-            match wake_outcome {
-                WakeOutcome::Woke => {}
-                WakeOutcome::Input(ev) => {
-                    if os.apply_recv_event(ev)? {
-                        self.notify_all();
-                    }
-                }
-                WakeOutcome::Net => {
-                    os.flush_net_waiters()?;
-                }
-                WakeOutcome::IdleDeadlock => {
+            match decision {
+                PopAttempt::Ready(step) => return Ok(Some(step)),
+                PopAttempt::Stopped | PopAttempt::IdleDeadlock => {
                     self.shutdown();
                     return Ok(None);
                 }
-            }
-            if handoff_pollers && !self.is_stopped() {
-                self.notify_one();
+                PopAttempt::Park => {
+                    rq_notified.await;
+                }
             }
         }
     }

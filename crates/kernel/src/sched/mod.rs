@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 mod signal;
+pub mod timer;
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod hook_tests;
@@ -21,6 +22,7 @@ mod tests;
 
 use std::time::Instant;
 
+pub use self::timer::TimerHeap;
 use crate::event::WaitQueue;
 use crate::state::{FutexKey, KernelState, ThreadEntry};
 
@@ -86,7 +88,7 @@ impl KernelState {
             wq.unregister_thread(tid);
         }
         if let Some(dl) = deadline {
-            self.timer_waiters.remove(&(dl, tid));
+            let _ = self.timers.remove(dl, tid);
         }
         if let Some(fkey) = futex_key {
             let _ = self.futex_queues.remove_tid(fkey, tid);
@@ -114,7 +116,7 @@ impl KernelState {
         }
         if let Some(dl) = deadline {
             t.wait_deadline = Some(dl);
-            self.timer_waiters.insert((dl, tid));
+            let _ = self.timers.insert(dl, tid);
         }
     }
 
@@ -167,7 +169,7 @@ impl KernelState {
             t.wait_futex_key = Some(key);
             if let Some(dl) = deadline {
                 t.wait_deadline = Some(dl);
-                self.timer_waiters.insert((dl, tid));
+                let _ = self.timers.insert(dl, tid);
             }
             t.state = ThreadState::Blocked;
         }
@@ -446,40 +448,40 @@ impl KernelState {
         count
     }
 
-    /// Drains pending socket [`WaitQueue`] notifications from `self.net` and wakes matching threads.
+    /// Drains pending socket/async-fs [`WaitQueue`] notifications from `self.net` and wakes
+    /// matching threads.
     pub fn flush_net_wakes(&mut self) {
+        let _ = self.flush_net_wakes_count();
+    }
+
+    /// Drains pending socket/async-fs [`WaitQueue`] notifications from `self.net` and wakes
+    /// matching threads, returning `(drained_events, woken_threads)`.
+    pub fn flush_net_wakes_count(&mut self) -> (usize, usize) {
         let wakes = self.net.drain_wakes();
+        let drained = wakes.len();
+        let mut woken = 0_usize;
         for (wq, events) in wakes {
-            let _ = self.notify_wq(&wq, events);
+            woken = woken.saturating_add(self.notify_wq(&wq, events));
         }
+        (drained, woken)
     }
 
     /// Returns the earliest armed timer deadline belonging to a non-stopped process without
     /// scanning `self.threads`.
     #[must_use]
     pub fn earliest_deadline(&self) -> Option<Instant> {
-        self.timer_waiters
-            .iter()
-            .find(|&&(_, tid)| {
-                self.threads
-                    .get(&tid)
-                    .and_then(|t| self.processes.get(&t.pid))
-                    .is_some_and(|p| !p.stopped)
-            })
-            .map(|&(dl, _)| dl)
+        self.timers.earliest_matching(|tid| {
+            self.threads
+                .get(&tid)
+                .and_then(|t| self.processes.get(&t.pid))
+                .is_some_and(|p| !p.stopped)
+        })
     }
 
     /// Wakes all threads whose timer deadline `<= now` in `O(expired * log W)` without scanning
     /// uninvolved threads.
     pub fn wake_expired_timers(&mut self, now: Instant) -> usize {
-        let mut expired = Vec::new();
-        while let Some(&(dl, tid)) = self.timer_waiters.first() {
-            if dl > now {
-                break;
-            }
-            self.timer_waiters.pop_first();
-            expired.push(tid);
-        }
+        let expired = self.timers.pop_expired(now);
         let mut count = 0_usize;
         for tid in expired {
             if let Some(t) = self.threads.get_mut(&tid) {

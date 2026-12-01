@@ -35,7 +35,7 @@ M0 is mostly toolchain and pipeline work in `T` and `P`. It can run in parallel 
 
 ## Status board
 
-Last updated: 2026-11-30. This is the only place status is recorded.
+Last updated: 2026-12-01. This is the only place status is recorded.
 
 | Status | Meaning |
 |---|---|
@@ -110,12 +110,12 @@ Last updated: 2026-11-30. This is the only place status is recorded.
 | M2-01 | Thread states and wait queues | L | Fable 5.2 | M1-06 | `done` |
 | M2-02 | Run queue and VM hand-off | M | Fable 5.2 | M1-08, M2-01 | `done` |
 | M2-03 | N vCPU loops | M | Fable 5.2 | M2-02 | `done` |
-| M2-04 | Timers and host events | M | Opus 5.5 | M2-01 | `ready` |
+| M2-04 | Timers and host events | M | Opus 5.5 | M2-01 | `done` |
 | M2-05 | Per-socket wakeups | M | Opus 5.5 | M2-01 | `ready` |
 | M2-06 | Host epoch ticker and slices | S | Opus 5.5 | M2-03 | `ready` |
 | M2-07 | Blocking host operations off the lock | M | Fable 5.2 | M2-03 | `done` |
 | M2-08 | CPU count the guest sees | S | Opus 5.5 | M2-03 | `ready` |
-| M2-09 | Idle and deadlock | S | Opus 5.5 | M2-04 | `waiting` |
+| M2-09 | Idle and deadlock | S | Opus 5.5 | M2-04 | `ready` |
 | M2-10 | Concurrency tests | L | Fable 5.2 | M2-03 | `ready` |
 | M2-11 | Scheduler metrics | S | Opus 5.5 | M2-03 | `ready` |
 
@@ -162,7 +162,7 @@ Last updated: 2026-11-30. This is the only place status is recorded.
 | M5-01 | Thread context in the VM | M | Fable 5.2 | M1-08 | `ready` |
 | M5-02 | Futex table | M | Fable 5.2 | M2-01 | `ready` |
 | M5-03 | Signals, complete | L | Fable 5.2 | M0-11, M2-01 | `ready` |
-| M5-04 | Timers | M | Opus 5.5 | M2-04 | `waiting` |
+| M5-04 | Timers | M | Opus 5.5 | M2-04 | `ready` |
 | M5-05 | Thread exit paths | S | Opus 5.5 | M2-03 | `ready` |
 | M5-06 | CPU time | S | Opus 5.5 | M2-11 | `waiting` |
 | M5-07 | Thread limits | S | Opus 5.5 | M3-05 | `waiting` |
@@ -702,6 +702,10 @@ Repo: K · Depends: M2-02 · Model: Fable 5.2
 Repo: K · Depends: M2-01 · Model: Opus 5.5
 - **Do:** Add the per-OS timer heap and its task. Route console, socket and embedder events through the kernel lock to the wait queues.
 - **Done when:** no sleep or timeout is found by scanning threads.
+- **Outcome:** done on 2026-12-01.
+  - **Per-OS `TimerHeap`, `Clock::advance_notify`, and embedder signal routing (`crates/kernel/src/sched/timer.rs`, `sched/mod.rs`, `sched/signal.rs`, `clock.rs`, `event.rs`, `state.rs`):** replaced raw `timer_waiters` with `TimerHeap` tracking the timer task's `armed_deadline` and notifying `timer_task` via `tokio::sync::Notify` whenever an earlier deadline is inserted, an active deadline is armed while unarmed, or a `SIGSTOP`-stopped process with pending timers resumes on `SIGCONT`. Added `Clock::advance_notify()` (implemented on `FakeClock`) so deterministic virtual-clock tests advance timers without wall-clock sleeps, added `NetWakeQueue::has_pending()` and `KernelState::flush_net_wakes_count()`, and added `KernelState::apply_embedder_signal` / `apply_embedder_signal_to_pid` (routing terminal signals `SIGINT`/`SIGQUIT`/`SIGTSTP`/`SIGWINCH` to `tty.fg_pgid` when a controlling TTY is enabled and other signals to PID 1 with sender PID 0).
+  - **Per-OS timer & host-event tasks and decoupled `vcpu_loop` (`crates/vm/src/events.rs`, `run_queue.rs`, `os_instance.rs`, `session.rs`, `scheduler.rs`, `error.rs`):** added dedicated per-OS worker-pool tasks (`timer_task`, `net_wake_task`, and `console_event_task` when a host input channel is attached) tracked by `VcpuTracker` and woken cleanly on `OsRunQueue::shutdown` / `shutdown_all` / PID 1 exit, added `VmInputEvent::Signal(u8)` plus direct embedder methods on `Os` (`send_event`, `send_console_input`, `resize_console`, `close_console_input`, `send_signal`, `send_signal_to_pid`), and simplified `OsRunQueue::next()` to park purely on the run-queue `Notify` (removing `wait_for_wakeup`, `drain_events_and_try_pop`, `handoff_pollers`, and `tokio::sync::Mutex` around `input_rx`).
+  - **Verification (`crates/kernel/src/sched/timer.rs`, `crates/vm/tests/timers_task.rs`, `host_events_routing.rs`):** unit-tested `TimerHeap` re-arming, stopped-process filtering, `SIGCONT` timer notifications, and embedder terminal vs. PID 1 signal routing; end-to-end tested `FakeClock` multi-syscall (`nanosleep`, `ppoll`, `epoll_pwait`, `futex`) unsorted deadline re-arming, `HostClock` timer wakeups under a saturated 1-vCPU spinner, `SIGSTOP`/`SIGCONT` timer resume, console input/resize/direct-embedder & channel signals, out-of-lock `NetWakeQueue` wakeups through `net_wake_task` to `epoll_pwait`, and CI decoupling guards. `M2-09` and `M5-04` are now `ready`.
 
 ### M2-05 · Per-socket wakeups `M`
 Repo: K · Depends: M2-01 · Model: Opus 5.5

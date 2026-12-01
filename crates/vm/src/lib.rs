@@ -17,6 +17,7 @@ pub mod disk_cache;
 pub(crate) mod disk_store;
 pub(crate) mod dylink;
 pub mod error;
+pub(crate) mod events;
 pub mod fault;
 pub mod host;
 pub(crate) mod lifecycle;

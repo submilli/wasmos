@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::clock::Clock;
 use wasmos_kernel::crash::CrashFrame;
@@ -49,7 +49,8 @@ pub struct Os {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) entropy: Arc<dyn Entropy>,
     net_wakes: NetWakeQueue,
-    input_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<VmInputEvent>>>,
+    timer_notify: Arc<Notify>,
+    input_rx: Mutex<Option<mpsc::UnboundedReceiver<VmInputEvent>>>,
     has_live_input: AtomicBool,
     bins: BTreeMap<String, Module>,
     bin_bytes: BTreeMap<String, Arc<[u8]>>,
@@ -67,6 +68,7 @@ impl Os {
         vcpus: usize,
         store_limits: StoreResourceLimits,
         net_wakes: NetWakeQueue,
+        timer_notify: Arc<Notify>,
         input_rx: Option<mpsc::UnboundedReceiver<VmInputEvent>>,
         bins: BTreeMap<String, Module>,
         bin_bytes: BTreeMap<String, Arc<[u8]>>,
@@ -86,7 +88,8 @@ impl Os {
             clock,
             entropy,
             net_wakes,
-            input_rx: tokio::sync::Mutex::new(input_rx),
+            timer_notify,
+            input_rx: Mutex::new(input_rx),
             has_live_input: AtomicBool::new(live_in),
             bins,
             bin_bytes,
@@ -252,8 +255,7 @@ impl Os {
                 .processes
                 .get(&pid)
                 .map_or(ProcRunState::Parked, |p| p.run_state);
-            let has_timers = !k.timer_waiters.is_empty();
-            self.sched.checkin_after_step(proc_vm, new_state, has_timers)
+            self.sched.checkin_after_step(proc_vm, new_state)
         };
         drop(displaced);
         Ok(())
@@ -265,10 +267,15 @@ impl Os {
     }
 
     #[must_use]
-    pub(crate) fn input_rx(
-        &self,
-    ) -> &tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<VmInputEvent>>> {
-        &self.input_rx
+    pub(crate) fn timer_notify(&self) -> &Arc<Notify> {
+        &self.timer_notify
+    }
+
+    pub(crate) fn take_input_rx(&self) -> Option<mpsc::UnboundedReceiver<VmInputEvent>> {
+        self.input_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     #[must_use]

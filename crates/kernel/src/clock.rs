@@ -3,8 +3,11 @@
 //! Upholds `docs/arch.md` Invariant I12 ("Time and entropy come from providers chosen by the
 //! embedder, never from ambient host calls in the kernel") and SOLID Dependency Inversion.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::Notify;
 
 const DEFAULT_EPOCH_SECS: u64 = 1_700_000_000;
 
@@ -34,6 +37,15 @@ pub trait Clock: Send + Sync {
         };
         let delta = target.saturating_sub(cur);
         self.deadline_after(delta)
+    }
+
+    /// Optional wakeup handle for virtual/controllable clocks that only advance when notified
+    /// (such as [`FakeClock`]).
+    ///
+    /// Returns `None` for real host clocks whose deadlines advance with host wall-clock time;
+    /// when `Some`, the per-OS timer task awaits this handle instead of host wall-clock sleep.
+    fn advance_notify(&self) -> Option<&Arc<Notify>> {
+        None
     }
 }
 
@@ -78,6 +90,7 @@ pub struct FakeClock {
     anchor: Instant,
     mono_nanos: AtomicU64,
     real_base_secs: u64,
+    notify: Arc<Notify>,
 }
 
 impl FakeClock {
@@ -87,6 +100,7 @@ impl FakeClock {
             anchor: Instant::now(),
             mono_nanos: AtomicU64::new(0),
             real_base_secs,
+            notify: Arc::new(Notify::new()),
         }
     }
 
@@ -105,6 +119,7 @@ impl FakeClock {
                 Err(actual) => cur = actual,
             }
         }
+        self.notify.notify_waiters();
     }
 }
 
@@ -126,6 +141,10 @@ impl Clock for FakeClock {
     fn now_instant(&self) -> Instant {
         let elapsed = self.monotonic_elapsed();
         self.anchor.checked_add(elapsed).unwrap_or(self.anchor)
+    }
+
+    fn advance_notify(&self) -> Option<&Arc<Notify>> {
+        Some(&self.notify)
     }
 }
 

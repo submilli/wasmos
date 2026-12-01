@@ -6,8 +6,8 @@ use wasmos_abi::linux::POLLIN;
 
 use super::ThreadState;
 use crate::signal::{
-    DefaultSignalAction, SIG_DFL, SIG_IGN, SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN,
-    SIGTTOU, default_action, sig_bit,
+    DefaultSignalAction, SIG_DFL, SIG_IGN, SIGCHLD, SIGCONT, SIGINT, SIGKILL, SIGQUIT, SIGSTOP,
+    SIGTSTP, SIGTTIN, SIGTTOU, SIGWINCH, SignalTarget, default_action, sig_bit,
 };
 use crate::state::{KernelState, ProcessEntry};
 
@@ -57,6 +57,9 @@ impl KernelState {
         }
         for tid in to_enqueue {
             self.enqueue_proc_thread(pid, tid);
+        }
+        if !self.timers.is_empty() {
+            self.timers.notify_one();
         }
         Some(ppid)
     }
@@ -159,6 +162,47 @@ impl KernelState {
         for pid in pids {
             self.send_signal_to_pid(pid, sig);
         }
+    }
+
+    /// Routes a signal originating from the host embedder (`docs/arch.md` §4.6, §12.4; M2-04):
+    /// terminal signals (`SIGINT`, `SIGQUIT`, `SIGTSTP`, `SIGWINCH`) target the foreground
+    /// process group when a controlling TTY is enabled, and all other signals target PID 1.
+    ///
+    /// Returns `true` if at least one live guest process received the signal.
+    pub fn apply_embedder_signal(&mut self, sig: u8) -> bool {
+        if sig == 0 || sig > 64 {
+            return false;
+        }
+        let is_terminal_sig = matches!(sig, SIGINT | SIGQUIT | SIGTSTP | SIGWINCH);
+        if is_terminal_sig && self.tty.enabled && self.tty.fg_pgid > 0 {
+            let pgid = self.tty.fg_pgid;
+            let targets: Vec<i32> = self
+                .processes
+                .values()
+                .filter(|p| p.pgid == pgid)
+                .map(|p| p.pid)
+                .collect();
+            if targets.is_empty() {
+                return false;
+            }
+            for pid in targets {
+                self.send_signal_to_pid(pid, sig);
+                self.sig2.note_sent(SignalTarget::Process(pid), sig, false, 0);
+            }
+            return true;
+        }
+        self.apply_embedder_signal_to_pid(1, sig)
+    }
+
+    /// Delivers an embedder-originated signal directly to `pid` (recording sender PID 0 in
+    /// `siginfo_t`), returning `true` if `pid` is a live process.
+    pub fn apply_embedder_signal_to_pid(&mut self, pid: i32, sig: u8) -> bool {
+        if sig == 0 || sig > 64 || !self.processes.contains_key(&pid) {
+            return false;
+        }
+        self.send_signal_to_pid(pid, sig);
+        self.sig2.note_sent(SignalTarget::Process(pid), sig, false, 0);
+        true
     }
 
     /// Wakes `ppid`'s per-process `child_wq` (`wait4`) and delivers `SIGCHLD` if caught.

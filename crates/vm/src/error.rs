@@ -188,12 +188,16 @@ impl From<KernelBug> for KernelError {
     }
 }
 
-/// Interactive input event sent from the host CLI into a running VM.
-#[derive(Clone, Debug)]
+/// Interactive input and embedder event sent from the host into a running [`crate::Os`]
+/// (`docs/arch.md` §4.6, §12.4; `docs/arch-plan.md` M2-04).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VmInputEvent {
     Input(Vec<u8>),
     Resize(WinSize),
     Eof,
+    /// Host/embedder signal routed to PID 1 (or the controlling TTY's foreground process group
+    /// for terminal signals `SIGINT`, `SIGQUIT`, `SIGTSTP`, `SIGWINCH`).
+    Signal(u8),
 }
 
 /// Launch configuration for [`crate::WasmOs::run_vm`].

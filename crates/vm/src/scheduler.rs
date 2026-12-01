@@ -389,10 +389,12 @@ const _: fn(Arc<Os>, Arc<VcpuTracker>) = |os, tracker| {
     assert_vcpu_future_send(&tracked);
 };
 
-/// Spawns `os.vcpu_count()` parallel [`vcpu_loop`] tasks onto [`crate::Host`]'s worker pool and
-/// awaits completion (`docs/arch.md` §4.1, §4.2; `docs/arch-plan.md` M2-03).
+/// Spawns the per-OS timer/host-event tasks plus `os.vcpu_count()` parallel [`vcpu_loop`] tasks
+/// onto [`crate::Host`]'s worker pool and awaits completion (`docs/arch.md` §4.1, §4.2, §4.6;
+/// `docs/arch-plan.md` M2-03, M2-04).
 async fn run_vcpu_loops(os: &Arc<Os>, tracker: &Arc<VcpuTracker>) -> Result<(), KernelBug> {
     let mut join_set = JoinSet::new();
+    crate::events::spawn_os_event_tasks(os, tracker, &mut join_set);
     let handle = os.host.worker_pool();
     for _ in 0..os.vcpu_count() {
         os.note_vcpu_started();
