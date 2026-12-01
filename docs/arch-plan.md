@@ -112,7 +112,7 @@ Last updated: 2026-12-01. This is the only place status is recorded.
 | M2-03 | N vCPU loops | M | Fable 5.2 | M2-02 | `done` |
 | M2-04 | Timers and host events | M | Opus 5.5 | M2-01 | `done` |
 | M2-05 | Per-socket wakeups | M | Opus 5.5 | M2-01 | `done` |
-| M2-06 | Host epoch ticker and slices | S | Opus 5.5 | M2-03 | `ready` |
+| M2-06 | Host epoch ticker and slices | S | Opus 5.5 | M2-03 | `done` |
 | M2-07 | Blocking host operations off the lock | M | Fable 5.2 | M2-03 | `done` |
 | M2-08 | CPU count the guest sees | S | Opus 5.5 | M2-03 | `ready` |
 | M2-09 | Idle and deadlock | S | Opus 5.5 | M2-04 | `ready` |
@@ -720,6 +720,11 @@ Repo: K · Depends: M2-01 · Model: Opus 5.5
 Repo: K · Depends: M2-03 · Model: Opus 5.5
 - **Do:** One ticker per Host. Slice length is configurable. Provide the yield hook that long-running host code uses.
 - **Done when:** a tight loop cannot hold a vCPU beyond one slice.
+- **Outcome:** done on 2026-12-01.
+  - **Single per-`Host` `EpochTicker` (`crates/vm/src/epoch.rs`, `host.rs`, `scheduler.rs`, `teardown.rs`):** extracted `EpochTicker` and `EpochRunGuard` into `crates/vm/src/epoch.rs` with one `"wasmos-epoch"` thread per `Host`, configurable tick interval (`Host::with_epoch_tick_interval`, `DEFAULT_EPOCH_TICK_INTERVAL = 2 ms`, rejecting zero with `EINVAL`), drift-free `Condvar::wait_timeout` cadence that parks with zero CPU when `active_runs == 0`, synchronized `Host::current_epoch()` / `epoch_ticker_ticks()` / `active_epoch_runs()`, synchronous `JoinHandle::join()` on `Host::drop`, and centralized epoch bumping (`Host::bump_epoch` / `Os::bump_epoch_for_shutdown`) removing all scattered `engine().increment_epoch()` calls (including the cross-OS-perturbing call in `prepare_step`).
+  - **Configurable per-`Os` time slices (`crates/vm/src/epoch.rs`, `os.rs`, `os_instance.rs`, `session.rs`, `process_vm.rs`, `scheduler.rs`, `state.rs`):** added `WasmOs::with_slice_ticks`, `WasmOs::with_slice_duration`, `slice_ticks()`, and `slice_duration()` (plus `Os::slice_ticks`, `Os::slice_duration`, `DEFAULT_SLICE_TICKS = 1`, `MAX_SLICE_TICKS = 10_000`, `duration_to_slice_ticks`, `slice_ticks_to_duration`, and `EINVAL` startup validation); wired `os.slice_ticks()` into `new_process_store` (`epoch_deadline_release_task_fiber(os.slice_ticks())`) and `epoch::prepare_step` (arming both Wasmtime's `Store` deadline/release delta and `StoreData`'s slice deadline before every step).
+  - **Cooperative yield hooks for long-running host code (`crates/vm/src/epoch.rs`, `linker.rs`, `run_queue.rs`, `state.rs`):** added lock-free `HostYieldHook` (`should_yield`, `remaining_ticks`, `reset_slice`, `checkpoint_with`, `force_yield_with`, `maybe_yield_async`, `Os::yield_hook`) and in-fiber `host_slice_expired` / `host_yield_if_expired` / `host_yield_now` returning `HostYieldOutcome::{Continue, Yielded { signal_pending }}` on `Caller<'_, StoreData>` (wired into `SyscallControl::Yield` and backed by lock-free `OsRunQueue::is_stopped`), ready for long-running host loops such as the M4 RV64 interpreter.
+  - **Verification (`crates/vm/src/epoch_tests.rs`, `crates/vm/tests/epoch_slices.rs`):** unit- and VM-tested idle parking, shared single-ticker cadence across concurrent OSes with independent slice lengths, tight-loop preemption within one slice on a 1-vCPU OS, measurable slice scaling (`slice_ticks = 1` vs. `6`), immediate sibling-vCPU preemption on PID 1 exit under a 2-second slice, `HostYieldHook` + in-fiber `host_yield_if_expired` / `host_yield_now` preemption and `signal_pending` delivery, `EINVAL` validation, and CI guards enforcing a single `"wasmos-epoch"` spawn site, zero raw `.increment_epoch(` outside `epoch.rs`, and zero hardcoded 1-tick deadlines.
 
 ### M2-07 · Blocking host operations off the lock `M`
 Repo: K · Depends: M2-03 · Model: Fable 5.2

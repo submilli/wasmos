@@ -14,8 +14,8 @@
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -28,11 +28,12 @@ use crate::disk_cache::{
     DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES, cache_module_version, resolve_disk_cache_dir,
 };
 use crate::disk_store::DiskModuleCache;
+use crate::epoch::{DEFAULT_EPOCH_TICK_INTERVAL, EpochRunGuard, EpochTicker};
 use crate::error::{GuestFault, KernelBug, KernelError};
 use crate::fault::VmResult;
 use crate::linker::build_shared_linker;
 use crate::module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCache, ModuleCacheStats};
-use crate::state::{EpochTickerInner, EpochTickerState, StoreData};
+use crate::state::StoreData;
 
 const ENGINE_MAX_WASM_STACK: usize = 8 << 20;
 const ENGINE_ASYNC_STACK_SIZE: usize = 16 << 20;
@@ -95,45 +96,16 @@ pub struct Host {
     linker: Linker<StoreData>,
     module_cache: ModuleCache,
     disk_cache: Option<DiskModuleCache>,
-    ticker: Arc<EpochTickerInner>,
+    ticker: EpochTicker,
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
-        if let Ok(mut st) = self.ticker.state.lock() {
-            st.shutdown = true;
-            self.ticker.cvar.notify_all();
-        }
+        self.ticker.shutdown();
         if let Some(pool) = self.worker_pool.take() {
             pool.shutdown_background();
         }
     }
-}
-
-fn spawn_epoch_ticker(engine: Engine, ticker: Arc<EpochTickerInner>) {
-    let _ = std::thread::Builder::new()
-        .name("wasmos-epoch".into())
-        .spawn(move || loop {
-            let should_tick = {
-                let Ok(mut guard) = ticker.state.lock() else {
-                    break;
-                };
-                while !guard.shutdown && guard.active_runs == 0 {
-                    let Ok(next) = ticker.cvar.wait(guard) else {
-                        return;
-                    };
-                    guard = next;
-                }
-                if guard.shutdown {
-                    break;
-                }
-                guard.active_runs > 0
-            };
-            if should_tick {
-                std::thread::sleep(Duration::from_millis(2));
-                engine.increment_epoch();
-            }
-        });
 }
 
 struct Sha256Hasher(Sha256);
@@ -215,12 +187,32 @@ impl Host {
         task_size_bytes: u64,
         workers: usize,
     ) -> Result<Self, KernelError> {
+        Self::with_epoch_tick_interval(
+            cache_dir,
+            module_cache_bytes,
+            task_size_bytes,
+            workers,
+            DEFAULT_EPOCH_TICK_INTERVAL,
+        )
+    }
+
+    /// Creates a [`Host`] with an explicit epoch-ticker interval (`tick_interval`), worker-pool
+    /// size (`workers`), per-process `task_size_bytes`, in-memory `module_cache_bytes`, and
+    /// optional on-disk cache (`docs/arch.md` §4.5, §13.1; `docs/arch-plan.md` M2-06).
+    pub fn with_epoch_tick_interval(
+        cache_dir: Option<&Path>,
+        module_cache_bytes: usize,
+        task_size_bytes: u64,
+        workers: usize,
+        tick_interval: Duration,
+    ) -> Result<Self, KernelError> {
         let version = cache_module_version();
         Self::build(
             cache_dir,
             module_cache_bytes,
             task_size_bytes,
             workers,
+            tick_interval,
             &version,
             DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES,
         )
@@ -239,6 +231,7 @@ impl Host {
             module_cache_bytes,
             task_size_bytes,
             default_worker_count(),
+            DEFAULT_EPOCH_TICK_INTERVAL,
             module_version,
             disk_cache_max_bytes,
         )
@@ -249,6 +242,7 @@ impl Host {
         module_cache_bytes: usize,
         task_size_bytes: u64,
         workers: usize,
+        tick_interval: Duration,
         module_version: &str,
         disk_cache_max_bytes: u64,
     ) -> Result<Self, KernelError> {
@@ -256,6 +250,12 @@ impl Host {
             return Err(KernelError::Guest(GuestFault::invalid_binary(
                 Errno::Einval,
                 "Host worker pool size (`workers`) must be at least 1",
+            )));
+        }
+        if tick_interval.is_zero() {
+            return Err(KernelError::Guest(GuestFault::invalid_binary(
+                Errno::Einval,
+                "Host epoch tick interval must be non-zero",
             )));
         }
         if task_size_bytes < PAGE_SIZE || (task_size_bytes & PAGE_SIZE.saturating_sub(1)) != 0 {
@@ -330,14 +330,7 @@ impl Host {
 
         let linker = build_shared_linker(&engine)?;
         let module_cache = ModuleCache::new(module_cache_bytes);
-        let ticker = Arc::new(EpochTickerInner {
-            state: Mutex::new(EpochTickerState {
-                active_runs: 0,
-                shutdown: false,
-            }),
-            cvar: Condvar::new(),
-        });
-        spawn_epoch_ticker(engine.clone(), Arc::clone(&ticker));
+        let ticker = EpochTicker::spawn(engine.clone(), tick_interval)?;
 
         Ok(Self {
             engine,
@@ -422,8 +415,40 @@ impl Host {
         &self.linker
     }
 
+    /// Returns the configured tick interval of this [`Host`]'s single epoch ticker thread
+    /// (`docs/arch.md` §4.5).
     #[must_use]
-    pub(crate) fn ticker(&self) -> &Arc<EpochTickerInner> {
-        &self.ticker
+    pub const fn epoch_tick_interval(&self) -> Duration {
+        self.ticker.tick_interval()
+    }
+
+    /// Returns the current engine epoch counter mirrored by this [`Host`]'s ticker.
+    #[must_use]
+    pub fn current_epoch(&self) -> u64 {
+        self.ticker.current_epoch()
+    }
+
+    /// Returns the number of ticks emitted by this [`Host`]'s background epoch ticker thread.
+    #[must_use]
+    pub fn epoch_ticker_ticks(&self) -> u64 {
+        self.ticker.ticker_ticks()
+    }
+
+    /// Returns the number of active OS runs currently keeping this [`Host`]'s epoch ticker awake.
+    #[must_use]
+    pub fn active_epoch_runs(&self) -> usize {
+        self.ticker.active_runs()
+    }
+
+    /// Keeps this [`Host`]'s single epoch ticker awake for the lifetime of the returned guard.
+    #[must_use]
+    pub fn enter_epoch_run(&self) -> EpochRunGuard {
+        self.ticker.enter_run()
+    }
+
+    /// Advances the shared engine epoch by `ticks` ticks so spinning vCPUs in a shutting-down OS
+    /// exit their active slice immediately without waiting for remaining ticks.
+    pub(crate) fn bump_epoch(&self, ticks: u64) {
+        self.ticker.bump_epoch(ticks);
     }
 }

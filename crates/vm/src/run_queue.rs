@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::Notify;
@@ -61,6 +61,7 @@ struct OsRunQueueInner {
 /// Per-[`Os`] run queue and [`ProcessVm`] ownership table (`docs/arch.md` §3.2, §4.2, §4.3).
 pub(crate) struct OsRunQueue {
     inner: Mutex<OsRunQueueInner>,
+    stopped: AtomicBool,
     notify: Notify,
     shutdown_notify: Arc<Notify>,
     timer_notify: Arc<Notify>,
@@ -81,6 +82,7 @@ impl OsRunQueue {
     pub(crate) fn new(timer_notify: Arc<Notify>, net_notify: Arc<Notify>) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(OsRunQueueInner::default()),
+            stopped: AtomicBool::new(false),
             notify: Notify::new(),
             shutdown_notify: Arc::new(Notify::new()),
             timer_notify,
@@ -176,7 +178,7 @@ impl OsRunQueue {
 
     #[must_use]
     pub(crate) fn is_stopped(&self) -> bool {
-        self.lock_inner().stopped
+        self.stopped.load(Ordering::Acquire)
     }
 
     pub(crate) fn notify_all(&self) {
@@ -185,7 +187,10 @@ impl OsRunQueue {
 
     /// Marks the OS run queue stopped and wakes every parked vCPU and OS event task.
     pub(crate) fn shutdown(&self) {
-        self.lock_inner().stopped = true;
+        let mut g = self.lock_inner();
+        g.stopped = true;
+        self.stopped.store(true, Ordering::Release);
+        drop(g);
         self.wake_all_tasks();
     }
 
@@ -195,6 +200,7 @@ impl OsRunQueue {
         let (parked, queued) = {
             let mut g = self.lock_inner();
             g.stopped = true;
+            self.stopped.store(true, Ordering::Release);
             g.queued_order.clear();
             g.running.clear();
             (
@@ -306,6 +312,7 @@ impl OsRunQueue {
             let stray = g.queued.remove(&pid).or_else(|| g.parked.remove(&pid));
             if is_pid1 {
                 g.stopped = true;
+                self.stopped.store(true, Ordering::Release);
                 (stray, true, false)
             } else {
                 let idle = g.running.is_empty() && g.queued.is_empty();

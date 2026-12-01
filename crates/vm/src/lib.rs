@@ -16,6 +16,7 @@ pub(crate) mod crash;
 pub mod disk_cache;
 pub(crate) mod disk_store;
 pub(crate) mod dylink;
+pub mod epoch;
 pub mod error;
 pub(crate) mod events;
 pub mod fault;
@@ -40,6 +41,10 @@ pub use backtrace::demangle_symbol;
 pub use disk_cache::{
     DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES, cache_module_version, default_disk_cache_dir,
     resolve_disk_cache_dir, resolve_submilli_home,
+};
+pub use epoch::{
+    DEFAULT_EPOCH_TICK_INTERVAL, DEFAULT_SLICE_TICKS, EpochRunGuard, HostYieldHook,
+    HostYieldOutcome, MAX_SLICE_TICKS, duration_to_slice_ticks, slice_ticks_to_duration,
 };
 pub use error::{GuestFault, KernelBug, KernelError, RunOutput, VmInputEvent, VmRunConfig};
 pub use fault::trap_to_signal;

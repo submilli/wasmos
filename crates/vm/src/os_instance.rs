@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc};
 use wasmos_kernel::budget::MemoryBudget;
@@ -24,6 +25,7 @@ use wasmos_kernel::state::KernelState;
 use wasmtime::{Engine, Global, Linker, Memory, Module};
 
 use crate::backtrace::ProcessModuleEntry;
+use crate::epoch::{ActiveSliceState, HostYieldHook, slice_ticks_to_duration};
 use crate::error::{KernelBug, VmInputEvent};
 use crate::fault::VmResult;
 use crate::host::Host;
@@ -44,6 +46,7 @@ pub struct Os {
     pub(crate) sched: Arc<OsRunQueue>,
     pub(crate) budget: Arc<MemoryBudget>,
     vcpus: usize,
+    slice_ticks: u64,
     active_vcpus: AtomicUsize,
     pub(crate) store_limits: StoreResourceLimits,
     pub(crate) host: Arc<Host>,
@@ -68,6 +71,7 @@ impl Os {
         sched: Arc<OsRunQueue>,
         host: Arc<Host>,
         vcpus: usize,
+        slice_ticks: u64,
         store_limits: StoreResourceLimits,
         net_wakes: NetWakeQueue,
         timer_notify: Arc<Notify>,
@@ -85,6 +89,7 @@ impl Os {
             sched,
             budget,
             vcpus,
+            slice_ticks,
             active_vcpus: AtomicUsize::new(0),
             store_limits,
             host,
@@ -107,6 +112,31 @@ impl Os {
     #[must_use]
     pub const fn vcpu_count(&self) -> usize {
         self.vcpus
+    }
+
+    /// Returns the configured per-step time-slice length in Host epoch ticks (`docs/arch.md` §4.2,
+    /// §4.5; M2-06).
+    #[must_use]
+    pub const fn slice_ticks(&self) -> u64 {
+        self.slice_ticks
+    }
+
+    /// Returns the nominal per-step time-slice [`Duration`] for this [`Os`].
+    #[must_use]
+    pub fn slice_duration(&self) -> Duration {
+        slice_ticks_to_duration(self.slice_ticks, self.host.epoch_tick_interval())
+    }
+
+    /// Creates a [`HostYieldHook`] aligned with this [`Os`]'s [`Host`] ticker and `slice_ticks`.
+    #[must_use]
+    pub fn yield_hook(&self) -> HostYieldHook {
+        HostYieldHook::for_os(self)
+    }
+
+    /// Advances the shared Host epoch enough to break any spinning vCPU in this [`Os`] out of its
+    /// active time slice during shutdown or abort.
+    pub(crate) fn bump_epoch_for_shutdown(&self) {
+        self.host.bump_epoch(self.slice_ticks);
     }
 
     /// Returns the number of live `vcpu_loop` tasks currently executing or parked for this [`Os`].
@@ -382,13 +412,19 @@ impl Os {
         pid: i32,
         store_id: u64,
         mem: Memory,
+        slice_state: Arc<ActiveSliceState>,
         modules: Vec<ProcessModuleEntry>,
     ) {
         let mut h = self
             .vm_handles
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        h.set_process_vm(pid, store_id, mem, modules);
+        h.set_process_vm(pid, store_id, mem, slice_state, modules);
+    }
+
+    #[must_use]
+    pub(crate) fn process_slice_state(&self, pid: i32) -> Option<Arc<ActiveSliceState>> {
+        self.lock_handles().process_slices.get(&pid).cloned()
     }
 
     pub(crate) fn remove_process_vm(&self, pid: i32, store_id: u64) {

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, TargetHeader};
@@ -14,6 +15,7 @@ use wasmos_kernel::syscall::process::resolve_executable_or_shebang;
 use wasmos_kernel::vfs::{HostFs, ProcView, StdHostFs, Vfs};
 use wasmtime::Module;
 
+use crate::epoch::{DEFAULT_SLICE_TICKS, duration_to_slice_ticks, slice_ticks_to_duration};
 use crate::error::{GuestFault, KernelError, RunOutput, VmInputEvent, VmRunConfig};
 use crate::host::Host;
 use crate::module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCacheStats};
@@ -29,6 +31,7 @@ pub struct WasmOs {
     pub(crate) host: Arc<Host>,
     pub(crate) budget: Arc<MemoryBudget>,
     pub(crate) vcpus: usize,
+    pub(crate) slice_ticks: u64,
     pub(crate) store_limits: StoreResourceLimits,
     pub(crate) bins: BTreeMap<String, Module>,
     pub(crate) bin_bytes: BTreeMap<String, Arc<[u8]>>,
@@ -83,6 +86,7 @@ impl WasmOs {
             host,
             budget: MemoryBudget::new(memory_limit_bytes),
             vcpus: DEFAULT_OS_VCPUS,
+            slice_ticks: DEFAULT_SLICE_TICKS,
             store_limits: DEFAULT_PROCESS_STORE_LIMITS,
             bins: BTreeMap::new(),
             bin_bytes: BTreeMap::new(),
@@ -106,6 +110,40 @@ impl WasmOs {
     #[must_use]
     pub const fn vcpu_count(&self) -> usize {
         self.vcpus
+    }
+
+    /// Configure the per-step time-slice length in Host epoch ticks (`docs/arch.md` §4.2, §4.5;
+    /// `docs/arch-plan.md` M2-06).
+    ///
+    /// Must be within `1..=MAX_SLICE_TICKS`; invalid values fail OS startup with `EINVAL`.
+    #[must_use]
+    pub const fn with_slice_ticks(mut self, slice_ticks: u64) -> Self {
+        self.slice_ticks = slice_ticks;
+        self
+    }
+
+    /// Configure the per-step time-slice length as a [`Duration`], quantized against this
+    /// [`Host`]'s epoch tick interval (`docs/arch.md` §4.5; `docs/arch-plan.md` M2-06).
+    ///
+    /// Zero durations map to `0` ticks (rejected with `EINVAL` on startup); non-zero durations
+    /// quantize to `floor(slice / tick_interval).max(1)` ticks so a tight loop never exceeds the
+    /// configured duration once `slice >= tick_interval`.
+    #[must_use]
+    pub fn with_slice_duration(mut self, slice: Duration) -> Self {
+        self.slice_ticks = duration_to_slice_ticks(slice, self.host.epoch_tick_interval());
+        self
+    }
+
+    /// Returns the configured per-step time-slice length in Host epoch ticks.
+    #[must_use]
+    pub const fn slice_ticks(&self) -> u64 {
+        self.slice_ticks
+    }
+
+    /// Returns the nominal per-step time-slice [`Duration`] (`slice_ticks * host.epoch_tick_interval()`).
+    #[must_use]
+    pub fn slice_duration(&self) -> Duration {
+        slice_ticks_to_duration(self.slice_ticks, self.host.epoch_tick_interval())
     }
 
     /// Returns the shared [`Host`] backing this [`WasmOs`].

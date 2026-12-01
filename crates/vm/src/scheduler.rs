@@ -34,6 +34,7 @@ use wasmtime::FiberStep;
 use crate::crash::build_crash_report_from_error;
 use crate::dylink::dlfcn::{handle_dlfcn_request, handle_dlopen_request};
 use crate::dylink::{activate_thread_before_step, save_thread_after_step};
+use crate::epoch::{IDLE_EPOCH_DEADLINE, prepare_step, validate_slice_ticks};
 use crate::error::{GuestFault, KernelBug, KernelError, RunOutput};
 use crate::fault::{
     StepControl, VmError, classify_wasm_exec_error, clear_pending_wasm_exception,
@@ -44,13 +45,11 @@ use crate::lifecycle::threads::spawn_cloned_thread;
 use crate::lifecycle::{
     exec_replace_process, finish_process, finish_single_thread, spawn_new_process,
 };
-use crate::linker::prepare_step;
 use crate::loader::spawn_image_into_new_store;
 use crate::os::{Os, WasmOs};
 use crate::process_vm::{PostStep, ProcessVm};
 use crate::run_queue::{OsShutdownGuard, VcpuTaskGuard, VcpuTracker};
 use crate::session::{SessionBootstrap, SessionInit, build_os, collect_run_output, register_pid1};
-use crate::state::EpochRunGuard;
 
 fn check_preemptive_signal(
     k: &mut KernelState,
@@ -120,7 +119,7 @@ async fn step_process_vm(
         PostStep::ProcessExited { pid1_exited } => {
             if pid1_exited {
                 os.sched.shutdown();
-                os.engine().increment_epoch();
+                os.bump_epoch_for_shutdown();
                 Ok(StepControl::ExitPid1)
             } else {
                 Ok(StepControl::Continue)
@@ -198,7 +197,7 @@ async fn run_process_vm_step(
     prepare_step(os, &mut proc_vm, tid)?;
     let step_res = proc_vm.store.step_task_fiber(fiber_id).await;
     proc_vm.store.clear_signal_poll();
-    proc_vm.store.set_epoch_deadline(1_000_000);
+    proc_vm.store.set_epoch_deadline(IDLE_EPOCH_DEADLINE);
     save_thread_after_step(&mut proc_vm, tid);
     handle_post_step(os, proc_vm, tid, step_res).await
 }
@@ -333,7 +332,7 @@ pub(crate) async fn vcpu_loop(os: Arc<Os>) -> Result<(), KernelBug> {
     .await;
     if res.is_err() {
         os.sched.shutdown();
-        os.engine().increment_epoch();
+        os.bump_epoch_for_shutdown();
     }
     res
 }
@@ -413,14 +412,14 @@ async fn run_vcpu_loops(os: &Arc<Os>, tracker: &Arc<VcpuTracker>) -> Result<(), 
             Ok(Ok(())) => {}
             Ok(Err(bug)) => {
                 os.sched.shutdown();
-                os.engine().increment_epoch();
+                os.bump_epoch_for_shutdown();
                 join_set.abort_all();
                 while join_set.join_next().await.is_some() {}
                 return Err(bug);
             }
             Err(join_err) => {
                 os.sched.shutdown();
-                os.engine().increment_epoch();
+                os.bump_epoch_for_shutdown();
                 join_set.abort_all();
                 while join_set.join_next().await.is_some() {}
                 let msg = if join_err.is_panic() {
@@ -446,7 +445,8 @@ impl WasmOs {
                 "OS vCPU count (`vcpus`) must be at least 1",
             )));
         }
-        let _epoch_guard = EpochRunGuard::enter(Arc::clone(self.host.ticker()));
+        validate_slice_ticks(self.slice_ticks)?;
+        let _epoch_guard = self.host.enter_epoch_run();
 
         let SessionBootstrap { os, root_fds } = build_os(self, &mut init);
         let tracker = Arc::clone(os.sched.tracker());

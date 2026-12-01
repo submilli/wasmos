@@ -6,11 +6,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use wasmos_kernel::crash::CrashFrame;
 use wasmtime::{Global, Memory};
 
 use crate::backtrace::{ProcessBacktraceCache, ProcessModuleEntry};
+use crate::epoch::ActiveSliceState;
 
 /// Pending `dlsym` / `dlclose` / `dladdr` control operation queued from a guest fiber for the
 /// scheduler's post-step handler (`docs/arch.md` §5.2).
@@ -41,6 +43,7 @@ pub(crate) struct OsVmHandles {
     pub(crate) process_stores: BTreeMap<i32, u64>,
     pub(crate) store_instances: BTreeMap<u64, usize>,
     pub(crate) memories: BTreeMap<i32, Memory>,
+    pub(crate) process_slices: BTreeMap<i32, Arc<ActiveSliceState>>,
     pub(crate) process_modules: BTreeMap<i32, Vec<ProcessModuleEntry>>,
     pub(crate) backtrace_caches: BTreeMap<i32, ProcessBacktraceCache>,
     pub(crate) stack_pointers: BTreeMap<i32, Global>,
@@ -54,10 +57,12 @@ impl OsVmHandles {
         pid: i32,
         store_id: u64,
         mem: Memory,
+        slice_state: Arc<ActiveSliceState>,
         modules: Vec<ProcessModuleEntry>,
     ) {
         self.process_stores.insert(pid, store_id);
         self.memories.insert(pid, mem);
+        self.process_slices.insert(pid, slice_state);
         self.process_modules.insert(pid, modules);
         self.backtrace_caches.remove(&pid);
     }
@@ -66,6 +71,7 @@ impl OsVmHandles {
         if self.process_stores.get(&pid) == Some(&store_id) {
             self.process_stores.remove(&pid);
             self.memories.remove(&pid);
+            self.process_slices.remove(&pid);
             self.process_modules.remove(&pid);
             self.backtrace_caches.remove(&pid);
         }

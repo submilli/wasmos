@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 
 use wasmos_abi::DYN_BASE;
 use wasmos_kernel::budget::MemoryBudget;
@@ -345,37 +345,5 @@ impl DynamicProcessVm {
             }
         }
         order
-    }
-}
-
-pub(crate) struct EpochTickerInner {
-    pub(crate) state: Mutex<EpochTickerState>,
-    pub(crate) cvar: Condvar,
-}
-
-pub(crate) struct EpochTickerState {
-    pub(crate) active_runs: usize,
-    pub(crate) shutdown: bool,
-}
-
-pub(crate) struct EpochRunGuard {
-    ticker: Arc<EpochTickerInner>,
-}
-
-impl EpochRunGuard {
-    pub(crate) fn enter(ticker: Arc<EpochTickerInner>) -> Self {
-        if let Ok(mut st) = ticker.state.lock() {
-            st.active_runs = st.active_runs.saturating_add(1);
-            ticker.cvar.notify_one();
-        }
-        Self { ticker }
-    }
-}
-
-impl Drop for EpochRunGuard {
-    fn drop(&mut self) {
-        if let Ok(mut st) = self.ticker.state.lock() {
-            st.active_runs = st.active_runs.saturating_sub(1);
-        }
     }
 }

@@ -14,7 +14,6 @@ use wasmos_abi::{Errno, PAGE_SIZE};
 use wasmos_kernel::crash::{CrashReason, is_crash_signal};
 use wasmos_kernel::mem::SliceGuestMem;
 use wasmos_kernel::signal::SIGILL;
-use wasmos_kernel::signal::delivery::publish_pending_mem;
 use wasmos_kernel::state::KernelState;
 use wasmos_kernel::syscall::dispatch::{
     SyscallHandler, lookup_import_handler, lookup_nr_handler,
@@ -27,12 +26,12 @@ use wasmtime::{Caller, Engine, FuncType, Linker, Memory, Val, ValType, WasmBackt
 
 use crate::backtrace::{exec_sys_backtrace_args, exec_sys_backtrace_symbolize_args};
 use crate::crash::build_crash_report_from_backtrace;
+use crate::epoch::HostYieldOutcome;
 use crate::error::KernelBug;
 use crate::fault::{HostTrap, VmError};
-use crate::memory::{kernel_memory_grow, with_os_kernel_and_mem};
+use crate::memory::kernel_memory_grow;
 use crate::os::Os;
 use crate::os_instance::PendingDlfcn;
-use crate::process_vm::ProcessVm;
 use crate::state::StoreData;
 
 fn val_to_raw_u64(v: &Val) -> u64 {
@@ -83,6 +82,35 @@ fn suspend_caller_fiber(caller: &mut Caller<'_, StoreData>) -> wasmtime::Result<
     caller
         .suspend_fiber()
         .map_err(|e| HostTrap::KernelBug(format!("suspend_fiber failed: {e:#}")).into())
+}
+
+/// Lock-free check from inside a host import returning `true` when the slice expired or OS stopped.
+#[allow(dead_code)] // Consumed by long-running in-fiber host code (e.g. M4 RV64 interpreter).
+#[must_use]
+pub(crate) fn host_slice_expired(caller: &Caller<'_, StoreData>) -> bool {
+    let (os, pid) = (caller.data().os(), caller.data().pid());
+    os.sched.is_stopped() || os.process_slice_state(pid).is_some_and(|s| s.is_expired(os))
+}
+
+/// Cooperative yield hook for long-running in-fiber host code (`docs/arch.md` §4.5, §8.6; M2-06).
+#[allow(dead_code)] // Consumed by long-running in-fiber host code (e.g. M4 RV64 interpreter).
+pub(crate) fn host_yield_if_expired(
+    caller: &mut Caller<'_, StoreData>,
+) -> wasmtime::Result<HostYieldOutcome> {
+    if !host_slice_expired(caller) {
+        return Ok(HostYieldOutcome::Continue);
+    }
+    host_yield_now(caller)
+}
+
+/// Unconditionally suspends the guest fiber and reports the resumed slice's `signal_pending` flag.
+pub(crate) fn host_yield_now(
+    caller: &mut Caller<'_, StoreData>,
+) -> wasmtime::Result<HostYieldOutcome> {
+    let (os, pid) = (Arc::clone(caller.data().os()), caller.data().pid());
+    suspend_caller_fiber(caller)?;
+    let signal_pending = os.process_slice_state(pid).is_some_and(|s| s.take_signal_pending());
+    Ok(HostYieldOutcome::Yielded { signal_pending })
 }
 
 fn suspend_for_dlfcn(
@@ -223,7 +251,7 @@ fn apply_syscall_control(
         ),
         SyscallControl::GrowMemory { .. } => Ok(Errno::Enomem.to_syscall_ret()),
         SyscallControl::Yield => {
-            suspend_caller_fiber(caller)?;
+            let _ = host_yield_now(caller)?;
             let cur_mem = os.process_memory(pid).unwrap_or(mem);
             finish_caller_return(caller, os, pid, tid, cur_mem, 0)
         }
@@ -465,30 +493,6 @@ fn register_syscalls(linker: &mut Linker<StoreData>) -> Result<(), KernelBug> {
                 },
             )
             .map_err(KernelBug::Engine)?;
-    }
-    Ok(())
-}
-
-/// Publishes `signal_pending` before stepping `tid`'s fiber and arms an engine-safepoint poll
-/// on `proc_vm.store` when an unmasked handled signal is deliverable while `STATE_RUNNING`
-/// (`M0-20`, `M1-08`).
-pub(crate) fn prepare_step(
-    os: &Os,
-    proc_vm: &mut ProcessVm,
-    tid: i32,
-) -> Result<(), KernelBug> {
-    let mem = proc_vm.memory;
-    let want_poll = with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
-        publish_pending_mem(kernel, slice_mem, tid)
-    })?;
-
-    if want_poll {
-        proc_vm.store.set_epoch_deadline(1);
-        os.engine().increment_epoch();
-        proc_vm.store.request_signal_poll();
-    } else {
-        proc_vm.store.clear_signal_poll();
-        proc_vm.store.set_epoch_deadline(1);
     }
     Ok(())
 }

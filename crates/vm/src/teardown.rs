@@ -115,7 +115,7 @@ impl Drop for VcpuTaskGuard {
 pub(crate) async fn finish_os_teardown(os: &Os, tracker: &VcpuTracker) {
     os.sched.shutdown_all();
     os.host_socket_tasks().abort_all();
-    os.engine().increment_epoch();
+    os.bump_epoch_for_shutdown();
     tracker.wait_all_exited_async().await;
     os.host_socket_tasks().wait_all_stopped().await;
 }
@@ -139,7 +139,7 @@ impl Drop for OsShutdownGuard<'_> {
     fn drop(&mut self) {
         self.os.sched.shutdown_all();
         self.os.host_socket_tasks().abort_all();
-        self.os.engine().increment_epoch();
+        self.os.bump_epoch_for_shutdown();
         self.tracker.wait_all_exited();
     }
 }
@@ -174,7 +174,7 @@ impl ExitTeardownGuard {
             finish_kernel_process(&self.os, self.pid, self.wait_status)
         {
             self.os.sched.shutdown();
-            self.os.engine().increment_epoch();
+            self.os.bump_epoch_for_shutdown();
         }
         self.os.sched.dec_inflight_teardowns();
         self.os.sched.notify_all();

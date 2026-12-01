@@ -224,6 +224,7 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
         sched,
         Arc::clone(&wasm_os.host),
         wasm_os.vcpus,
+        wasm_os.slice_ticks,
         wasm_os.store_limits,
         net_wakes,
         timer_notify,

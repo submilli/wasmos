@@ -17,6 +17,7 @@ use wasmos_kernel::vfs::OpDoneSignal;
 use wasmtime::{Extern, Global, Instance, Memory, Module, Store};
 
 use crate::backtrace::ProcessModuleEntry;
+use crate::epoch::{ActiveSliceState, IDLE_EPOCH_DEADLINE};
 use crate::fault::{VmResult, classify_instantiation_error};
 use crate::host::Host;
 use crate::loader::PreparedProcessVm;
@@ -66,8 +67,8 @@ pub(crate) fn new_process_store(
     );
     store.limiter(|s| s.limiter_mut());
     store.set_max_wasm_entry_depth(Some(MAX_HOST_TO_WASM_ENTRY_DEPTH));
-    store.set_epoch_deadline(1_000_000);
-    store.epoch_deadline_release_task_fiber(1);
+    store.set_epoch_deadline(IDLE_EPOCH_DEADLINE);
+    store.epoch_deadline_release_task_fiber(os.slice_ticks());
     (store, store_id)
 }
 
@@ -137,6 +138,7 @@ pub(crate) struct ProcessVm {
     pub(crate) store: Store<StoreData>,
     pub(crate) module: Module,
     pub(crate) memory: Memory,
+    pub(crate) slice_state: Arc<ActiveSliceState>,
     pub(crate) dyn_state: Option<DynamicProcessVm>,
     threads: BTreeMap<i32, ThreadVm>,
     free_thread_instances: Vec<PooledThreadInstance>,
@@ -184,8 +186,15 @@ impl ProcessVm {
     #[must_use]
     pub(crate) fn new(os: Arc<Os>, mut parts: ProcessVmParts) -> Self {
         parts.store.data_mut().set_active_task(parts.pid, parts.pid);
+        let slice_state = Arc::new(ActiveSliceState::new());
         let modules = collect_process_modules(&parts.module, parts.dyn_state.as_ref());
-        os.set_process_vm(parts.pid, parts.store_id, parts.memory, modules);
+        os.set_process_vm(
+            parts.pid,
+            parts.store_id,
+            parts.memory,
+            Arc::clone(&slice_state),
+            modules,
+        );
         Self {
             os,
             pid: parts.pid,
@@ -193,6 +202,7 @@ impl ProcessVm {
             store: parts.store,
             module: parts.module,
             memory: parts.memory,
+            slice_state,
             dyn_state: parts.dyn_state,
             threads: BTreeMap::new(),
             free_thread_instances: Vec::new(),
