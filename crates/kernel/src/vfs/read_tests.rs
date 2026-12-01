@@ -170,7 +170,7 @@ fn bind_mount_read_all_checks_budget_before_reading_for_execve() {
     drop(held);
     assert_eq!(vfs.read_all("/mnt/small.bin", &view), Ok(vec![0x55; 64]));
     assert_eq!(host.read_all_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(host.last_read_all_max.load(Ordering::SeqCst), 1 << 20);
+    assert_eq!(host.last_read_all_max.load(Ordering::SeqCst), 64);
     assert_eq!(budget.used(), 0);
 
     // Directory read_all still returns EISDIR.

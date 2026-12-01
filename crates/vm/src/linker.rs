@@ -231,7 +231,7 @@ fn apply_syscall_control(
             let queued = {
                 let mut kernel = lock_caller_kernel(os)?;
                 if let Some(t) = kernel.threads.get_mut(&tid) {
-                    t.exec_requested = Some(req);
+                    t.exec_requested = Some(*req);
                     Ok(())
                 } else {
                     Err(Errno::Esrch)
@@ -449,21 +449,14 @@ fn register_syscalls(linker: &mut Linker<StoreData>) -> Result<(), KernelBug> {
                         *slot = val_to_raw_u64(val);
                     }
                     let ret = match dispatch {
-                        SyscallDispatchKind::Static(handler) => {
-                            run_syscall(&mut caller, static_needs_sp, handler, &raw)?
-                        }
+                        SyscallDispatchKind::Static(h) => run_syscall(&mut caller, static_needs_sp, h, &raw)?,
                         SyscallDispatchKind::Fallback => {
-                            let dyn_nr = u32::try_from(raw[0]).unwrap_or(u32::MAX);
+                            let dyn_nr = u32::try_from(raw.first().copied().unwrap_or(u64::MAX)).unwrap_or(u32::MAX);
                             let sub_args = raw.get(1..).unwrap_or(&[]);
-                            let handler = lookup_nr_handler(dyn_nr);
-                            run_syscall(&mut caller, dyn_nr == nr::SIGALTSTACK, handler, sub_args)?
+                            run_syscall(&mut caller, dyn_nr == nr::SIGALTSTACK, lookup_nr_handler(dyn_nr), sub_args)?
                         }
-                        SyscallDispatchKind::Backtrace => {
-                            run_backtrace_import(&mut caller, false, &raw)?
-                        }
-                        SyscallDispatchKind::BacktraceSymbolize => {
-                            run_backtrace_import(&mut caller, true, &raw)?
-                        }
+                        SyscallDispatchKind::Backtrace => run_backtrace_import(&mut caller, false, &raw)?,
+                        SyscallDispatchKind::BacktraceSymbolize => run_backtrace_import(&mut caller, true, &raw)?,
                     };
                     if let Some(slot) = results.first_mut() {
                         *slot = Val::I64(ret);

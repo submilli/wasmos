@@ -389,7 +389,7 @@ pub(crate) async fn spawn_cloned_thread(
         Ok(v) => v,
         Err(VmError::Bug(bug)) => return Err(bug),
         Err(VmError::Guest(GuestFault::TrapSignal { signal, .. })) => {
-            return finish_process(os, proc_vm, i32::from(signal));
+            return finish_process(os, proc_vm, i32::from(signal)).await;
         }
         Err(VmError::Guest(fault)) => {
             fail_thread_clone(os, pid, parent_tid, Some(frame_buf_start), &fault)?;

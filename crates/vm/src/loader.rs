@@ -11,7 +11,7 @@ use wasmos_abi::{
     ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, AT_HWCAP_RV64GC, Errno, SUBMILLI_KERNEL_BLOCK_IMPORT,
     SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE, kernel_block,
 };
-use wasmos_kernel::dylink::has_dylink_section;
+use wasmos_kernel::dylink::{PreloadedDsoCache, has_dylink_section};
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::signal::SIGILL;
 use wasmtime::{
@@ -94,6 +94,19 @@ pub(crate) struct PreparedProcessVm {
 }
 
 impl PreparedProcessVm {
+    #[must_use]
+    pub(crate) fn loaded_dso_pairs(&self) -> Vec<(String, String)> {
+        self.spawned
+            .dyn_state
+            .as_ref()
+            .map_or_else(Vec::new, |ds| {
+                ds.modules
+                    .iter()
+                    .map(|m| (m.path.clone(), m.soname.clone()))
+                    .collect()
+            })
+    }
+
     #[must_use]
     pub(crate) fn into_process_vm(self, os: &Arc<Os>, pid: i32, module: Module) -> Box<ProcessVm> {
         let mut proc_vm = Box::new(ProcessVm::new(
@@ -367,6 +380,7 @@ pub(crate) async fn spawn_image_into_new_store(
     module: &Module,
     argv: &[&str],
     env: &[&str],
+    preloaded_dsos: &PreloadedDsoCache,
 ) -> VmResult<PreparedProcessVm> {
     let arg_area_bytes = compute_arg_area_bytes(argv, env)?;
     let aux_pages = bytes_to_pages(arg_area_bytes).max(1);
@@ -374,26 +388,17 @@ pub(crate) async fn spawn_image_into_new_store(
     let spawned = if has_dylink_section(&wasm_bytes) {
         crate::dylink::spawn_dynamic_image(
             os, &mut store, lookup_pid, exe_path, cwd, wasm_bytes, module, aux_pages, argv, env,
+            preloaded_dsos,
         )
         .await?
     } else {
         let min_pages = find_imported_memory_min(module)?;
         let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
-        let init_pages = min_pages
-            .saturating_add(aux_pages)
-            .saturating_add(fb_pages);
+        let init_pages = min_pages.saturating_add(aux_pages).saturating_add(fb_pages);
         let mem = allocate_process_memory(&mut store, init_pages)?;
         load_static_image(
-            &*os.entropy,
-            os.linker(),
-            &mut store,
-            module,
-            mem,
-            min_pages,
-            aux_pages,
-            init_pages,
-            argv,
-            env,
+            &*os.entropy, os.linker(), &mut store, module, mem, min_pages, aux_pages, init_pages,
+            argv, env,
         )
         .await?
     };

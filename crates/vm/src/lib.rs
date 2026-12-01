@@ -31,6 +31,7 @@ pub mod run_queue;
 pub(crate) mod scheduler;
 pub(crate) mod session;
 pub(crate) mod state;
+pub(crate) mod teardown;
 pub(crate) mod validate;
 pub(crate) mod vm_handles;
 

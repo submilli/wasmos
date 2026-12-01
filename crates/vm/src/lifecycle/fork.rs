@@ -1,13 +1,6 @@
 //! Cooperative Asyncify-style `fork` into a dedicated child [`ProcessVm`] `Store` while the
 //! parent re-enters its existing `Instance` (`docs/abi.md` §8; `docs/arch.md` §3.3, §3.7, §7.1;
 //! `docs/arch-plan.md` M1-09).
-//!
-//! Upholds the M1-09 invariants:
-//! - Every `fork` creates exactly **one** new `wasmtime::Store` (owned by the child [`ProcessVm`])
-//!   and **zero** new `Instance`s, `Global`s, `Table`s, or `Func`s in the parent's `Store`.
-//! - `build_fork_child` borrows `&parent_vm.store` immutably and copies `parent_vm.memory` into
-//!   `child_mem` **after** instantiating the child's module(s), so active data segments never
-//!   clobber runtime `.data` mutations or dynamic relocations in either process.
 
 #![forbid(unsafe_code)]
 
@@ -19,7 +12,7 @@ use wasmos_abi::signal::StackT;
 use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::fd::FdEntry;
 use wasmos_kernel::mem::{GuestMemory, SliceGuestMem};
-use wasmos_kernel::mm::{SharedMmap, insert_free_vma};
+use wasmos_kernel::mm::{SharedMmap, insert_free_vma, split_out_shared_mmaps};
 use wasmos_kernel::signal::{SIGSEGV, SignalActions};
 use wasmos_kernel::state::{ForkRequest, ProcRunState, ProcessEntry, ZombieChild};
 use wasmtime::{Global, Instance, Memory, Module, Store, Val};
@@ -48,6 +41,7 @@ static ZERO_PAGE: [u8; 65_536] = [0_u8; 65_536];
 
 struct ParentForkSnapshot {
     wasm_bytes: Arc<[u8]>,
+    wasm_budget: Option<wasmos_kernel::budget::SharedBudgetGuard>,
     module: Module,
     sp_i64: i64,
     tls_i64: Option<i64>,
@@ -74,6 +68,7 @@ struct ParentForkSnapshot {
     argv: Vec<String>,
     env: Vec<String>,
     is_dynamic: bool,
+    loaded_dsos: Vec<(String, String)>,
     dyn_snap: Option<ParentDynSnapshot>,
 }
 
@@ -88,14 +83,7 @@ fn snapshot_parent_for_fork(
         let tv = parent_vm
             .get_thread(calling_tid)
             .ok_or(KernelBug::Invariant("missing calling thread VM on fork"))?;
-        (
-            tv.entry_instance,
-            tv.stack_pointer,
-            tv.saved_sp,
-            tv.tls_base,
-            tv.dso_tls_bases.clone(),
-            tv.entry_boot_ptr,
-        )
+        (tv.entry_instance, tv.stack_pointer, tv.saved_sp, tv.tls_base, tv.dso_tls_bases.clone(), tv.entry_boot_ptr)
     };
     let sp_i64 = if is_dynamic {
         saved_sp
@@ -125,6 +113,11 @@ fn snapshot_parent_for_fork(
         .ok_or(KernelBug::Invariant("missing calling thread on fork"))?;
 
     let mut child_free_vmas = p.free_vmas.clone();
+    let mut child_shared_mmaps = p.shared_mmaps.clone();
+    for (&u_addr, &u_len) in &p.unmapping_vmas {
+        insert_free_vma(&mut child_free_vmas, u_addr, u_len);
+        split_out_shared_mmaps(&mut child_shared_mmaps, u_addr, u_addr.saturating_add(u_len));
+    }
     for &sib_tid in &p.threads {
         if sib_tid == calling_tid {
             continue;
@@ -141,6 +134,7 @@ fn snapshot_parent_for_fork(
 
     Ok(ParentForkSnapshot {
         wasm_bytes: Arc::clone(&p.wasm_bytes),
+        wasm_budget: p.wasm_budget.clone(),
         module: parent_vm.module.clone(),
         sp_i64,
         tls_i64,
@@ -153,7 +147,7 @@ fn snapshot_parent_for_fork(
         brk_pos: p.brk_pos,
         free_vmas: child_free_vmas,
         mmap_tails: p.mmap_tails.clone(),
-        shared_mmaps: p.shared_mmaps.clone(),
+        shared_mmaps: child_shared_mmaps,
         fds: p.fds.clone(),
         rlim_nofile: p.rlim_nofile,
         pgid: p.pgid,
@@ -167,6 +161,7 @@ fn snapshot_parent_for_fork(
         argv: p.argv.clone(),
         env: p.env.clone(),
         is_dynamic,
+        loaded_dsos: p.loaded_dsos.clone(),
         dyn_snap,
     })
 }
@@ -355,7 +350,7 @@ pub(crate) async fn clone_forked_process(
         Ok(fid) => fid,
         Err(VmError::Bug(bug)) => return Err(bug),
         Err(VmError::Guest(fault)) => {
-            return finish_process(os, parent_vm, i32::from(fault.termination_signal()));
+            return finish_process(os, parent_vm, i32::from(fault.termination_signal())).await;
         }
     };
 
@@ -376,7 +371,7 @@ pub(crate) async fn clone_forked_process(
             )
             .is_err()
             {
-                return finish_process(os, parent_vm, i32::from(SIGSEGV));
+                return finish_process(os, parent_vm, i32::from(SIGSEGV)).await;
             }
             os.lock_kernel()?.enqueue_runnable(parent_tid);
             return Ok(PostStep::Keep(parent_vm));
@@ -460,12 +455,15 @@ pub(crate) async fn clone_forked_process(
                     argv: snap.argv,
                     env: snap.env,
                     wasm_bytes: snap.wasm_bytes,
+                    wasm_budget: snap.wasm_budget,
                     is_dynamic: snap.is_dynamic,
+                    loaded_dsos: snap.loaded_dsos,
                     mem_id: child_mem_id,
                     brk_pos: snap.brk_pos,
                     free_vmas: snap.free_vmas,
                     mmap_tails: snap.mmap_tails,
                     shared_mmaps: snap.shared_mmaps,
+                    unmapping_vmas: std::collections::BTreeMap::new(),
                     fds: snap.fds,
                     rlim_nofile: snap.rlim_nofile,
                     cwd: snap.cwd,
@@ -491,7 +489,7 @@ pub(crate) async fn clone_forked_process(
 
     if set_rewind_result(&mut parent_vm.store, parent_mem, kb_addr, i64::from(child_pid)).is_err()
     {
-        return finish_process(os, parent_vm, i32::from(SIGSEGV));
+        return finish_process(os, parent_vm, i32::from(SIGSEGV)).await;
     }
     Ok(PostStep::Keep(parent_vm))
 }

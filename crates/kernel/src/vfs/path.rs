@@ -1,9 +1,49 @@
-//! Lexical POSIX path normalization, parent splitting, joining, and inode hashing.
+//! Lexical POSIX path normalization, parent splitting, joining, ceiling checks, and inode hashing.
 
 #![forbid(unsafe_code)]
 
+use wasmos_abi::Errno;
+
 /// Maximum symlink expansions permitted during a single VFS path resolution (`ELOOP`).
 pub const MAX_SYMLINKS: usize = 40;
+
+/// Returns `true` when normalized `norm_path` lies at or beneath `ceiling` (or `ceiling` is `None`).
+#[must_use]
+pub fn is_within_ceiling(norm_path: &str, ceiling: Option<&str>) -> bool {
+    let Some(ceil) = ceiling else {
+        return true;
+    };
+    if ceil == "/" {
+        return norm_path.starts_with('/');
+    }
+    norm_path == ceil
+        || (norm_path.starts_with(ceil) && norm_path.as_bytes().get(ceil.len()) == Some(&b'/'))
+}
+
+/// Ascends one `..` step from normalized `cur`, refusing to cross above `ceiling` (`EACCES`).
+pub fn can_ascend_parent(cur: &str, ceiling: Option<&str>) -> Result<String, Errno> {
+    if let Some(ceil) = ceiling {
+        if cur == ceil || !is_within_ceiling(cur, Some(ceil)) {
+            return Err(Errno::Eacces);
+        }
+    }
+    Ok(split_parent(cur)
+        .map(|(p, _)| p.to_string())
+        .unwrap_or_else(|| "/".to_string()))
+}
+
+/// Tightens an existing symlink ceiling to the deeper/longer of `existing` and `mount_prefix`.
+#[must_use]
+pub fn tighten_ceiling(existing: Option<&str>, mount_prefix: &str) -> String {
+    match existing {
+        Some(prev)
+            if prev.len() >= mount_prefix.len() && is_within_ceiling(prev, Some(mount_prefix)) =>
+        {
+            prev.to_string()
+        }
+        _ => mount_prefix.to_string(),
+    }
+}
 
 /// Lexically normalizes `path` into an absolute `/`-rooted path without `.` or `..` segments.
 #[must_use]

@@ -60,17 +60,12 @@ fn install_socket_fd(
 ) -> Result<(i32, u64), Errno> {
     let status = if nonblock { O_RDWR | O_NONBLOCK } else { O_RDWR };
     let ofd_id = kernel.alloc_ofd(OpenFileKind::Socket(sock_id), status);
-    let res = kernel.active_proc_mut().and_then(|p| {
-        let fd = p.alloc_fd(0)?;
-        p.fds.insert(fd, FdEntry { ofd_id, cloexec });
+    match kernel.alloc_proc_fd(0).and_then(|fd| {
+        kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
         Ok(fd)
-    });
-    match res {
+    }) {
         Ok(fd) => Ok((fd, ofd_id)),
-        Err(e) => {
-            kernel.release_ofd(ofd_id);
-            Err(e)
-        }
+        Err(e) => { kernel.release_ofd(ofd_id); Err(e) }
     }
 }
 

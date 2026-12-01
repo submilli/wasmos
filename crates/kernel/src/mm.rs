@@ -1,6 +1,15 @@
 //! Per-process virtual memory tracking (`AddressSpace`, `SharedMmap`, free-VMA coalescing).
 
+#[path = "mm_flush.rs"]
+mod mm_flush;
+
 use std::collections::BTreeMap;
+
+pub use self::mm_flush::{
+    BindMmapChunkFlush, BindMmapSpan, BindMmapTeardownPlan, extract_munmap_bind_flushes,
+    flush_shared_mmaps_range_mem, next_msync_bind_chunk, pop_munmap_bind_chunk,
+    take_bind_shared_mmap_teardown,
+};
 
 /// Active `MAP_SHARED` file-backed mapping tracked for writeback on `msync`, `munmap`, and exit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +147,110 @@ pub fn remove_free_vma_range(free_vmas: &mut BTreeMap<u64, u64>, start: u64, len
         if next_end > end {
             free_vmas.insert(end, next_end.saturating_sub(end));
             break;
+        }
+    }
+}
+
+/// Claims all sub-intervals of `[start, start + len)` that are neither in `free_vmas` nor
+/// already in `unmapping_vmas`, adding them to `unmapping_vmas` and returning the claimed spans.
+pub fn claim_unmapping_vmas(
+    free_vmas: &BTreeMap<u64, u64>,
+    unmapping_vmas: &mut BTreeMap<u64, u64>,
+    start: u64,
+    len: u64,
+) -> Vec<(u64, u64)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let end = start.saturating_add(len);
+    let mut cand = BTreeMap::new();
+    insert_free_vma(&mut cand, start, len);
+    for (&fs, &fl) in free_vmas.range(..end) {
+        if fs.saturating_add(fl) > start {
+            remove_free_vma_range(&mut cand, fs, fl);
+        }
+    }
+    for (&us, &ul) in unmapping_vmas.range(..end) {
+        if us.saturating_add(ul) > start {
+            remove_free_vma_range(&mut cand, us, ul);
+        }
+    }
+    let claims: Vec<(u64, u64)> = cand.into_iter().collect();
+    for &(cs, cl) in &claims {
+        insert_free_vma(unmapping_vmas, cs, cl);
+    }
+    claims
+}
+
+/// Releases `claims` from `unmapping_vmas`, moving any sub-intervals not reclaimed by a racing
+/// `MAP_FIXED` into `free_vmas`.
+pub fn finish_unmapping_vmas(
+    free_vmas: &mut BTreeMap<u64, u64>,
+    unmapping_vmas: &mut BTreeMap<u64, u64>,
+    claims: &[(u64, u64)],
+) {
+    for &(cs, cl) in claims {
+        if cl == 0 {
+            continue;
+        }
+        let ce = cs.saturating_add(cl);
+        let mut to_free = Vec::new();
+        for (&us, &ul) in unmapping_vmas.range(..ce) {
+            let ue = us.saturating_add(ul);
+            if ue > cs {
+                let ov_s = cs.max(us);
+                let ov_e = ce.min(ue);
+                if ov_e > ov_s {
+                    to_free.push((ov_s, ov_e.saturating_sub(ov_s)));
+                }
+            }
+        }
+        remove_free_vma_range(unmapping_vmas, cs, cl);
+        for (fs, fl) in to_free {
+            insert_free_vma(free_vmas, fs, fl);
+        }
+    }
+}
+
+/// Carves `[rs, re)` out of `shared_mmaps`, preserving any non-overlapping left/right suffixes
+/// when `MAP_FIXED` overwrites a sub-range of an existing `MAP_SHARED` mapping.
+pub fn split_out_shared_mmaps(
+    shared_mmaps: &mut BTreeMap<u64, SharedMmap>,
+    rs: u64,
+    re: u64,
+) {
+    if re <= rs {
+        return;
+    }
+    let hits: Vec<(u64, SharedMmap)> = shared_mmaps
+        .iter()
+        .filter_map(|(&m_start, m)| {
+            let m_end = m_start.saturating_add(m.len);
+            (m_start < re && m_end > rs).then(|| (m_start, m.clone()))
+        })
+        .collect();
+    for (m_start, m) in hits {
+        shared_mmaps.remove(&m_start);
+        let m_end = m_start.saturating_add(m.len);
+        if m_start < rs {
+            shared_mmaps.insert(
+                m_start,
+                SharedMmap {
+                    len: rs.saturating_sub(m_start),
+                    path: m.path.clone(),
+                    offset: m.offset,
+                },
+            );
+        }
+        if m_end > re {
+            shared_mmaps.insert(
+                re,
+                SharedMmap {
+                    len: m_end.saturating_sub(re),
+                    path: m.path,
+                    offset: m.offset.saturating_add(re.saturating_sub(m_start)),
+                },
+            );
         }
     }
 }

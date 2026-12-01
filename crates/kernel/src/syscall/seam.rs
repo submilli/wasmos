@@ -18,7 +18,8 @@ use crate::event::WaitQueue;
 use crate::mem::{AbiStruct, GuestMem, GuestMemExt};
 use crate::signal::delivery::syscall_exit_mem;
 use crate::signal::{
-    DefaultSignalAction, SIG_DFL, SIG_IGN, SIGKILL, SIGSTOP, default_action, dequeue_unmasked,
+    DefaultSignalAction, SIG_DFL, SIG_IGN, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU,
+    default_action, dequeue_unmasked, sig_bit,
 };
 use crate::state::{
     ExecRequest, ForkRequest, FutexKey, KernelState, SpawnRequest, ThreadCloneRequest,
@@ -61,6 +62,13 @@ pub enum SyscallBlockState {
         is_reader: bool,
         peer_counter: u64,
     },
+    /// Blocking `fcntl(F_SETLKW)` waiter with resolved inode key, lock type, and byte range.
+    LockWait {
+        key: (u64, u64),
+        kind: i16,
+        start: u64,
+        end: u64,
+    },
     /// Linear memory grown by the VM in response to [`SyscallControl::GrowMemory`].
     MemoryGrown { base_addr: u64, pages: u64 },
     /// VM memory growth failed (`ENOMEM`) in response to [`SyscallControl::GrowMemory`].
@@ -80,7 +88,7 @@ pub enum SyscallControl {
     /// `SYS_spawn`: validate & instantiate child process, resume caller with pid or `-errno`.
     Spawn(Box<SpawnRequest>),
     /// `SYS_execve`: validate & replace the calling process image (or return `-ENOEXEC`).
-    Exec(ExecRequest),
+    Exec(Box<ExecRequest>),
     /// `SYS_thread_clone`: suspend caller, spawn sibling fiber, resume caller with `child_tid`.
     CloneThread(ThreadCloneRequest),
     /// `SYS_dlopen`: suspend caller, load/link shared object(s), resume caller with handle or `-1`.
@@ -198,14 +206,23 @@ impl<'a> SyscallCtx<'a> {
     }
 
     pub fn clear_block_state(&mut self) {
+        self.clear_block_state_opts(false);
+    }
+
+    fn clear_block_state_opts(&mut self, preserve_munmap: bool) {
         self.kernel.cleanup_thread_wait(self.tid);
+        self.kernel.cancel_fifo_open(self.tid);
+        self.kernel.clear_fs_async_tid_opts(self.tid, preserve_munmap);
+        self.kernel.clear_spawn_draft(self.tid);
         if let Some(t) = self.kernel.threads.get_mut(&self.tid) {
             t.block_state = SyscallBlockState::Fresh;
+            t.syscall_iovs = None;
         }
     }
 
     /// Registers the calling thread on `wq` for `mask` and marks it [`crate::state::ThreadState::Blocked`].
     pub fn block_on_wq(&mut self, wq: &WaitQueue, mask: u32) -> SyscallOutcome {
+        self.kernel.clear_fs_async_tid(self.tid);
         self.kernel
             .block_thread(self.tid, &[(wq.clone(), mask)], None);
         SyscallOutcome::Block
@@ -217,18 +234,21 @@ impl<'a> SyscallCtx<'a> {
         wqs: &[(WaitQueue, u32)],
         deadline: Option<Instant>,
     ) -> SyscallOutcome {
+        self.kernel.clear_fs_async_tid(self.tid);
         self.kernel.block_thread(self.tid, wqs, deadline);
         SyscallOutcome::Block
     }
 
     /// Marks the calling thread `Blocked` until `deadline` (or an interrupting signal).
     pub fn block_until_deadline(&mut self, deadline: Instant) -> SyscallOutcome {
+        self.kernel.clear_fs_async_tid(self.tid);
         self.kernel.block_thread(self.tid, &[], Some(deadline));
         SyscallOutcome::Block
     }
 
     /// Marks the calling thread `Blocked` until an unmasked signal arrives (`rt_sigsuspend`).
     pub fn block_until_signal(&mut self) -> SyscallOutcome {
+        self.kernel.clear_fs_async_tid(self.tid);
         self.kernel.block_thread(self.tid, &[], None);
         SyscallOutcome::Block
     }
@@ -240,6 +260,7 @@ impl<'a> SyscallCtx<'a> {
         bitset: u32,
         deadline: Option<Instant>,
     ) -> SyscallOutcome {
+        self.kernel.clear_fs_async_tid(self.tid);
         self.kernel
             .block_thread_futex(self.tid, key, bitset, deadline);
         SyscallOutcome::Block
@@ -247,9 +268,16 @@ impl<'a> SyscallCtx<'a> {
 
     /// Processes pending unmasked default-action signals (`SIGKILL`, `SIGSTOP`, default `Terminate`).
     pub fn check_default_signals(&mut self) -> Option<SyscallOutcome> {
+        let stop_mask =
+            sig_bit(SIGSTOP) | sig_bit(SIGTSTP) | sig_bit(SIGTTIN) | sig_bit(SIGTTOU);
         loop {
             let sig_blocked = self.kernel.threads.get(&self.tid).map(|t| t.sig_blocked)?;
-            let held = sig_blocked | self.kernel.caught_mask(self.pid);
+            let defer_stop = if self.kernel.has_inflight_fs_op(self.tid) {
+                stop_mask
+            } else {
+                0
+            };
+            let held = sig_blocked | self.kernel.caught_mask(self.pid) | defer_stop;
             let from_thread = self
                 .kernel
                 .threads
@@ -323,8 +351,11 @@ impl<'a> SyscallCtx<'a> {
 
 /// Resets `tid`'s [`SyscallBlockState`] to [`SyscallBlockState::Fresh`] before a new syscall begins.
 pub fn begin_syscall(kernel: &mut KernelState, tid: i32) {
+    kernel.clear_fs_async_tid(tid);
+    kernel.clear_spawn_draft(tid);
     if let Some(t) = kernel.threads.get_mut(&tid) {
         t.block_state = SyscallBlockState::Fresh;
+        t.syscall_iovs = None;
     }
 }
 
@@ -348,7 +379,9 @@ pub fn run_handler_step(
                     t.sig_blocked = saved_mask;
                 }
             }
-            ctx.clear_block_state();
+            let preserve_munmap =
+                matches!(pre_sig, SyscallOutcome::Control(SyscallControl::TerminateSignal { .. }));
+            ctx.clear_block_state_opts(preserve_munmap);
         }
         return pre_sig;
     }
@@ -369,6 +402,10 @@ pub fn run_handler_step(
                     ctx.set_block_state(SyscallBlockState::Completed(raw_ret));
                 }
                 return post_sig;
+            }
+            if ctx.kernel.processes.get(&ctx.pid).is_some_and(|p| p.stopped) {
+                ctx.set_block_state(SyscallBlockState::Completed(raw_ret));
+                return SyscallOutcome::Block;
             }
             let final_ret = syscall_exit_mem(ctx.kernel, ctx.mem, raw_ret);
             SyscallOutcome::Done(final_ret)

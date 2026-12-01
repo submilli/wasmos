@@ -23,6 +23,7 @@ use std::task::{Context, Poll};
 use tokio::task::JoinSet;
 use wasmos_abi::Errno;
 use wasmos_kernel::crash::{CrashReason, CrashReport, signal_name};
+use wasmos_kernel::dylink::PreloadedDsoCache;
 use wasmos_kernel::signal::{
     DefaultSignalAction, SIG_DFL, SIGKILL, SIGSTOP, default_action, sig_bit,
 };
@@ -57,13 +58,14 @@ fn check_preemptive_signal(
     tid: i32,
     sig_blocked: u64,
 ) -> Option<(u8, bool)> {
+    let defer_stop = k.has_inflight_fs_op(tid);
     let combined = k.threads.get(&tid).map_or(0, |t| t.sig_pending)
         | k.processes.get(&pid).map_or(0, |p| p.sig_pending);
     let deliverable = combined & !sig_blocked;
     let mut chosen: Option<(u8, bool)> = None;
     if (combined & sig_bit(SIGKILL)) != 0 {
         chosen = Some((SIGKILL, true));
-    } else if (combined & sig_bit(SIGSTOP)) != 0 {
+    } else if !defer_stop && (combined & sig_bit(SIGSTOP)) != 0 {
         chosen = Some((SIGSTOP, false));
     } else if deliverable != 0 {
         let mut rem = deliverable;
@@ -83,7 +85,7 @@ fn check_preemptive_signal(
                         chosen = Some((cand, true));
                         break;
                     }
-                    DefaultSignalAction::Stop => {
+                    DefaultSignalAction::Stop if !defer_stop => {
                         chosen = Some((cand, false));
                         break;
                     }
@@ -114,6 +116,7 @@ async fn step_process_vm(
             os.after_step(proc_vm, tid)?;
             Ok(StepControl::Continue)
         }
+        PostStep::Detached => Ok(StepControl::Continue),
         PostStep::ProcessExited { pid1_exited } => {
             if pid1_exited {
                 os.sched.shutdown();
@@ -142,14 +145,25 @@ async fn run_process_vm_step(
         else {
             return Ok(PostStep::Keep(proc_vm));
         };
-        if !k.processes.get(&pid).is_some_and(|p| !p.stopped) {
+        if k.processes
+            .get(&pid)
+            .is_none_or(|p| p.stopped && !k.has_inflight_fs_op(tid))
+        {
             return Ok(PostStep::Keep(proc_vm));
         }
         check_preemptive_signal(&mut k, pid, tid, sig_blocked)
     };
     if let Some((sig, is_fatal)) = sig_choice {
         if is_fatal {
-            return finish_process(os, proc_vm, i32::from(sig));
+            return finish_process(os, proc_vm, i32::from(sig)).await;
+        }
+        return Ok(PostStep::Keep(proc_vm));
+    }
+    if let Some((wq, done)) = proc_vm.poll_exec_teardown_barrier() {
+        let mut k = os.lock_kernel()?;
+        k.block_thread(tid, &[(wq, wasmos_abi::linux::POLLIN)], None);
+        if done.load(std::sync::atomic::Ordering::Acquire) {
+            k.wake_thread(tid);
         }
         return Ok(PostStep::Keep(proc_vm));
     }
@@ -162,25 +176,22 @@ async fn run_process_vm_step(
         Err(VmError::Bug(bug)) => return Err(bug),
         Err(VmError::Guest(fault)) => {
             let sig = fault.termination_signal();
-            let mut k = os.lock_kernel()?;
-            let exe_path = k
-                .processes
-                .get(&pid)
-                .map(|p| p.exe_path.clone())
-                .unwrap_or_default();
-            k.crashes.push(CrashReport {
-                pid,
-                tid,
-                exe_path,
-                signal: sig,
-                signal_name: signal_name(sig),
-                reason: CrashReason::Other(fault.message().to_string()),
-                fault_address: None,
-                frames: Vec::new(),
-                truncated_frames: false,
-            });
-            drop(k);
-            return finish_process(os, proc_vm, i32::from(sig));
+            {
+                let mut k = os.lock_kernel()?;
+                let exe_path = k.processes.get(&pid).map(|p| p.exe_path.clone()).unwrap_or_default();
+                k.crashes.push(CrashReport {
+                    pid,
+                    tid,
+                    exe_path,
+                    signal: sig,
+                    signal_name: signal_name(sig),
+                    reason: CrashReason::Other(fault.message().to_string()),
+                    fault_address: None,
+                    frames: Vec::new(),
+                    truncated_frames: false,
+                });
+            }
+            return finish_process(os, proc_vm, i32::from(sig)).await;
         }
     }
     proc_vm.store.data_mut().set_active_task(pid, tid);
@@ -248,10 +259,10 @@ async fn handle_post_step(
         os.lock_kernel()?.release_fd_table(req.fds);
     }
     if let Some(wstatus) = group_exit {
-        return finish_process(os, proc_vm, wstatus);
+        return finish_process(os, proc_vm, wstatus).await;
     }
     if let Some(code) = thread_exit {
-        return finish_single_thread(os, proc_vm, tid, code);
+        return finish_single_thread(os, proc_vm, tid, code).await;
     }
     if let Some(req) = exec_req {
         if step_res.is_ok() {
@@ -280,7 +291,7 @@ async fn handle_post_step(
 
     match step_res {
         Ok(FiberStep::Suspended) => Ok(PostStep::Keep(proc_vm)),
-        Ok(FiberStep::Completed) => finish_single_thread(os, proc_vm, tid, 0),
+        Ok(FiberStep::Completed) => finish_single_thread(os, proc_vm, tid, 0).await,
         Err(err) => {
             let exe_path = os
                 .lock_kernel()?
@@ -297,7 +308,7 @@ async fn handle_post_step(
                 ..draft
             };
             os.lock_kernel()?.crashes.push(report);
-            finish_process(os, proc_vm, i32::from(sig))
+            finish_process(os, proc_vm, i32::from(sig)).await
         }
     }
 }
@@ -350,6 +361,7 @@ impl Future for TrackedVcpuFuture {
     type Output = Result<(), KernelBug>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let _worker_scope = crate::host::HostWorkerScope::enter();
         let me = self.as_mut().get_mut();
         let Some(fut) = me.inner.as_mut() else {
             return Poll::Ready(Ok(()));
@@ -435,12 +447,13 @@ impl WasmOs {
         let _epoch_guard = EpochRunGuard::enter(Arc::clone(self.host.ticker()));
 
         let SessionBootstrap { os, root_fds } = build_os(self, &mut init);
-        let tracker = VcpuTracker::new();
+        let tracker = Arc::clone(os.sched.tracker());
         let _shutdown_guard = OsShutdownGuard::new(&os, Arc::clone(&tracker));
         let (norm_exe, norm_cwd) = (
             normalize_lexical(init.exe_path),
             normalize_lexical(init.workdir),
         );
+        let empty_preloaded = PreloadedDsoCache::new();
         let prepared_pid1 = spawn_image_into_new_store(
             &os,
             1,
@@ -450,11 +463,13 @@ impl WasmOs {
             &init.module,
             init.argv,
             init.env,
+            &empty_preloaded,
         )
         .await?;
         register_pid1(&os, &init, root_fds, prepared_pid1)?;
 
         run_vcpu_loops(&os, &tracker).await?;
+        crate::teardown::finish_os_teardown(&os, &tracker).await;
 
         Ok(collect_run_output(&os)?)
     }

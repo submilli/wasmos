@@ -14,7 +14,9 @@ use wasmos_abi::wire::Flock;
 use crate::event::WaitQueue;
 use crate::fd::OpenFileKind;
 use crate::state::KernelState;
-use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
+use crate::syscall::fs_async::{AsyncFsStep, dispatch_bind_stat, lookup_or_pinned_ofd};
+use crate::syscall::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
+use crate::vfs::path::hash_ino;
 
 /// Unique file identity `(st_dev, st_ino)` for advisory record locks.
 pub type InodeKey = (u64, u64);
@@ -186,22 +188,26 @@ pub fn compute_lock_range(
     }
 }
 
-pub(crate) fn resolve_ofd_inode(kernel: &KernelState, ofd_id: u64) -> Option<(InodeKey, u64, i64)> {
+/// Computes `(dev, ino)` lock key and current offset without touching `HostFs` for bind mounts.
+pub(crate) fn resolve_ofd_inode_key(kernel: &KernelState, ofd_id: u64) -> Option<(InodeKey, u64)> {
     let ofd = kernel.open_files.get(&ofd_id)?;
     match &ofd.kind {
         OpenFileKind::VfsFile { path, offset, .. } => {
+            if kernel.vfs.is_bind_path(path) {
+                return Some(((0, hash_ino(path)), *offset));
+            }
             let view = kernel.build_proc_view();
             let st = kernel.vfs.stat(path, &view).ok()?;
-            Some(((st.dev, st.ino), *offset, st.size))
+            Some(((st.dev, st.ino), *offset))
         }
-        _ => Some(((0, ofd_id), 0, 0)),
+        _ => Some(((0, ofd_id), 0)),
     }
 }
 
 impl KernelState {
     /// Releases all POSIX advisory locks held by `pid` on the inode of `ofd_id` and wakes waiters.
     pub fn release_locks_on_fd_close(&mut self, pid: i32, ofd_id: u64) {
-        if let Some((key, _, _)) = resolve_ofd_inode(self, ofd_id) {
+        if let Some((key, _)) = resolve_ofd_inode_key(self, ofd_id) {
             if self.file_locks.release_for_inode(key, pid) {
                 if let Some(wq) = self.file_locks.take_wake_queue(key) {
                     let _ = self.notify_wq(&wq, POLLIN);
@@ -228,42 +234,97 @@ pub fn fcntl_record_lock(
     cmd: i32,
     arg_ptr: u64,
 ) -> SyscallOutcome {
-    let mut fl = match ctx.read_struct::<Flock>(arg_ptr) {
-        Ok(v) => v,
-        Err(e) => return SyscallOutcome::err(e),
+    let pid = ctx.kernel.current_pid;
+    if let SyscallBlockState::LockWait {
+        key,
+        kind,
+        start,
+        end,
+    } = ctx.block_state()
+    {
+        let out = apply_record_lock(ctx, key, pid, cmd, kind, start, end);
+        if out != SyscallOutcome::Block {
+            ctx.kernel.clear_fs_async_tid(ctx.tid);
+        }
+        return out;
+    }
+
+    let mut fl = match ctx.kernel.fs_async.flock_snap(ctx.tid) {
+        Some(cached) => cached,
+        None => match ctx.read_struct::<Flock>(arg_ptr) {
+            Ok(v) => v,
+            Err(e) => return SyscallOutcome::err(e),
+        },
     };
     if !matches!(fl.l_type, F_RDLCK | F_WRLCK | F_UNLCK)
         || (cmd == F_GETLK && fl.l_type == F_UNLCK)
     {
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
         return SyscallOutcome::err(Errno::Einval);
     }
 
-    let (pid, ofd_id, status_flags) = match (|| -> Result<(i32, u64, i32), Errno> {
-        let pid = ctx.kernel.current_pid;
-        let ofd_id = ctx.kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
-        let status_flags = ctx.kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?.status_flags;
-        Ok((pid, ofd_id, status_flags))
-    })() {
+    let (ofd_id, _, status_flags) = match lookup_or_pinned_ofd(ctx.kernel, ctx.tid, fd) {
         Ok(v) => v,
-        Err(e) => return SyscallOutcome::err(e),
+        Err(e) => {
+            ctx.kernel.clear_fs_async_tid(ctx.tid);
+            return SyscallOutcome::err(e);
+        }
     };
 
     if matches!(cmd, F_SETLK | F_SETLKW) {
         let acc = status_flags & O_ACCMODE;
-        if fl.l_type == F_RDLCK && acc == O_WRONLY {
-            return SyscallOutcome::err(Errno::Ebadf);
-        }
-        if fl.l_type == F_WRLCK && acc == O_RDONLY {
+        if (fl.l_type == F_RDLCK && acc == O_WRONLY) || (fl.l_type == F_WRLCK && acc == O_RDONLY) {
+            ctx.kernel.clear_fs_async_tid(ctx.tid);
             return SyscallOutcome::err(Errno::Ebadf);
         }
     }
 
-    let Some((key, cur_off, file_size)) = resolve_ofd_inode(ctx.kernel, ofd_id) else {
+    let Some((key, cur_off)) = resolve_ofd_inode_key(ctx.kernel, ofd_id) else {
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
         return SyscallOutcome::err(Errno::Ebadf);
+    };
+    let file_size = if fl.l_whence == SEEK_END {
+        let bind_path = ctx.kernel.open_files.get(&ofd_id).and_then(|o| match &o.kind {
+            OpenFileKind::VfsFile { path, .. } if ctx.kernel.vfs.is_bind_path(path) => {
+                Some(path.clone())
+            }
+            _ => None,
+        });
+        if let Some(path) = bind_path {
+            ctx.kernel.fs_async.set_flock_snap(ctx.tid, fl);
+            match dispatch_bind_stat(ctx, ofd_id, path) {
+                AsyncFsStep::Blocked => return SyscallOutcome::Block,
+                AsyncFsStep::Ready(Ok(st)) => {
+                    ctx.kernel.clear_fs_async_tid(ctx.tid);
+                    st.size
+                }
+                AsyncFsStep::Ready(Err(e)) => {
+                    ctx.kernel.clear_fs_async_tid(ctx.tid);
+                    return SyscallOutcome::err(e);
+                }
+            }
+        } else {
+            let view = ctx.kernel.build_proc_view();
+            match ctx.kernel.open_files.get(&ofd_id).map(|o| &o.kind) {
+                Some(OpenFileKind::VfsFile { path, .. }) => match ctx.kernel.vfs.stat(path, &view) {
+                    Ok(st) => st.size,
+                    Err(e) => {
+                        ctx.kernel.clear_fs_async_tid(ctx.tid);
+                        return SyscallOutcome::err(e);
+                    }
+                },
+                _ => 0,
+            }
+        }
+    } else {
+        0
     };
     let (start, end) = match compute_lock_range(fl.l_whence, fl.l_start, fl.l_len, cur_off, file_size) {
         Ok(r) => r,
-        Err(e) => return SyscallOutcome::err(e),
+        Err(e) => {
+            ctx.kernel.clear_fs_async_tid(ctx.tid);
+            return SyscallOutcome::err(e);
+        }
     };
 
     if cmd == F_GETLK {
@@ -280,10 +341,27 @@ pub fn fcntl_record_lock(
         } else {
             fl.l_type = F_UNLCK;
         }
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
         return ctx.write_struct(arg_ptr, &fl).map(|()| 0).into();
     }
 
-    match ctx.kernel.file_locks.set_lock(key, pid, fl.l_type, start, end) {
+    let out = apply_record_lock(ctx, key, pid, cmd, fl.l_type, start, end);
+    if out != SyscallOutcome::Block {
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
+    }
+    out
+}
+
+fn apply_record_lock(
+    ctx: &mut SyscallCtx<'_>,
+    key: InodeKey,
+    pid: i32,
+    cmd: i32,
+    kind: i16,
+    start: u64,
+    end: u64,
+) -> SyscallOutcome {
+    match ctx.kernel.file_locks.set_lock(key, pid, kind, start, end) {
         Ok(woke) => {
             if woke {
                 if let Some(wq) = ctx.kernel.file_locks.take_wake_queue(key) {
@@ -296,6 +374,12 @@ pub fn fcntl_record_lock(
             if let Some(sig_out) = ctx.check_signals_for_wait(false) {
                 return sig_out;
             }
+            ctx.set_block_state(SyscallBlockState::LockWait {
+                key,
+                kind,
+                start,
+                end,
+            });
             let wq = ctx.kernel.file_locks.wait_queue_for(key);
             ctx.block_on_wq(&wq, POLLIN)
         }

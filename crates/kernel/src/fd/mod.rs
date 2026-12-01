@@ -61,6 +61,8 @@ impl KernelState {
                 status_flags,
                 ref_count: 1,
                 wq,
+                pos_owner: None,
+                pos_wq: WaitQueue::new(),
             },
         );
         id
@@ -69,6 +71,106 @@ impl KernelState {
     pub fn retain_ofd(&mut self, ofd_id: u64) {
         if let Some(ofd) = self.open_files.get_mut(&ofd_id) {
             ofd.ref_count = ofd.ref_count.saturating_add(1);
+        }
+    }
+
+    pub fn pin_fs_ofd(&mut self, tid: i32, ofd_id: u64) {
+        if self.fs_async.insert_pinned_ofd(tid, ofd_id) {
+            self.retain_ofd(ofd_id);
+        }
+    }
+
+    pub fn alloc_proc_fd(&self, min_fd: i32) -> Result<i32, Errno> {
+        let p = self.active_proc()?;
+        let cap = p.fd_limit().clamp(0, MAX_FD_TABLE_SIZE);
+        let mut cand = min_fd.max(0);
+        while cand < cap {
+            if !p.fds.contains_key(&cand) && !self.fs_async.is_proc_fd_reserved(p.pid, cand) {
+                return Ok(cand);
+            }
+            cand = cand.saturating_add(1);
+        }
+        Err(Errno::Emfile)
+    }
+
+    pub fn reserve_open_fd(&mut self, tid: i32) -> Result<i32, Errno> {
+        if let Some(fd) = self.fs_async.reserved_fd(tid) {
+            return Ok(fd);
+        }
+        let pid = self.active_proc()?.pid;
+        let fd = self.alloc_proc_fd(0)?;
+        self.fs_async.set_reserved_fd(tid, pid, fd);
+        Ok(fd)
+    }
+
+    #[must_use]
+    pub fn has_inflight_fs_op(&self, tid: i32) -> bool {
+        self.fs_async.has_pending(tid)
+            || self.fs_async.has_munmap_state(tid)
+            || self
+                .fs_async
+                .pinned_ofd(tid)
+                .and_then(|id| self.open_files.get(&id))
+                .is_some_and(|o| o.pos_owner == Some(tid))
+    }
+
+    pub fn clear_fs_async_tid(&mut self, tid: i32) {
+        self.clear_fs_async_tid_opts(tid, false);
+    }
+
+    pub fn clear_fs_async_tid_opts(&mut self, tid: i32, preserve_munmap: bool) {
+        let keep_reserved_fd = self.threads.get(&tid).is_some_and(|t| {
+            matches!(t.block_state, crate::syscall::SyscallBlockState::FifoOpen { .. })
+        });
+        let (ofd_opt, claims_opt) =
+            self.fs_async
+                .clear_tid_opts(tid, keep_reserved_fd, preserve_munmap);
+        if let Some(claims) = claims_opt {
+            if let Some(pid) = self.threads.get(&tid).map(|t| t.pid) {
+                if let Some(p) = self.processes.get_mut(&pid) {
+                    for (cs, cl) in claims {
+                        crate::mm::remove_free_vma_range(&mut p.unmapping_vmas, cs, cl);
+                    }
+                }
+            }
+        }
+        if let Some(ofd_id) = ofd_opt {
+            let mut wake_pos = None;
+            if let Some(ofd) = self.open_files.get_mut(&ofd_id) {
+                if ofd.pos_owner == Some(tid) {
+                    ofd.pos_owner = None;
+                    wake_pos = Some(ofd.pos_wq.clone());
+                }
+            }
+            if let Some(wq) = wake_pos {
+                let _ = self.notify_wq(&wq, POLLIN);
+            }
+            self.release_ofd(ofd_id);
+        }
+    }
+
+    pub fn release_unowned_kind(&mut self, kind: &OpenFileKind) {
+        match *kind {
+            OpenFileKind::PipeRead(pipe_id) => self.close_pipe_endpoint(pipe_id, true),
+            OpenFileKind::PipeWrite(pipe_id) => self.close_pipe_endpoint(pipe_id, false),
+            OpenFileKind::PipeRdWr(pipe_id) => {
+                self.close_pipe_endpoint(pipe_id, true);
+                self.close_pipe_endpoint(pipe_id, false);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn cancel_fifo_open(&mut self, tid: i32) {
+        let fifo_wait = self.threads.get_mut(&tid).and_then(|t| match t.block_state {
+            crate::syscall::SyscallBlockState::FifoOpen { pipe_id, is_reader, .. } => {
+                t.block_state = crate::syscall::SyscallBlockState::Fresh;
+                Some((pipe_id, is_reader))
+            }
+            _ => None,
+        });
+        if let Some((pipe_id, is_reader)) = fifo_wait {
+            self.close_pipe_endpoint(pipe_id, is_reader);
         }
     }
 

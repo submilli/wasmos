@@ -47,6 +47,8 @@ pub struct OpenFileDesc {
     pub status_flags: i32,
     pub ref_count: u32,
     pub wq: WaitQueue,
+    pub pos_owner: Option<i32>,
+    pub pos_wq: WaitQueue,
 }
 
 /// Per-process file descriptor table slot.

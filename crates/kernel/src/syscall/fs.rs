@@ -5,10 +5,18 @@
 #![forbid(unsafe_code)]
 
 #[path = "fs_fifo.rs"]
-mod fifo;
+pub(super) mod fifo;
+#[path = "fs_open.rs"]
+mod open;
 #[path = "fs_stat.rs"]
 mod stat;
+#[cfg(test)]
+#[path = "fs_tests.rs"]
+mod tests;
+
 pub use self::fifo::sys_mknodat;
+pub(super) use self::open::parse_proc_self_fd;
+pub use self::open::sys_openat;
 pub use self::stat::{
     sys_fstat, sys_fsync, sys_getdents64, sys_newfstatat, sys_readlinkat, sys_statfs, sys_statx,
     sys_sync, sys_utimensat,
@@ -17,43 +25,26 @@ pub use self::stat::{
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
     AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, O_ACCMODE,
-    O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDWR, O_TRUNC, O_WRONLY, S_IFDIR,
-    S_IFLNK, S_IFMT,
+    O_RDWR, O_WRONLY, S_IFDIR, S_IFMT,
 };
 
+use self::stat::dispatch_stat_at;
+use super::fs_async::{
+    AsyncFsStep, dispatch_bind_stat, dispatch_bind_unit, dispatch_path_at, dispatch_two_path_at,
+    dispatch_unit_path_op, lookup_or_pinned_ofd, plan_at_initial,
+};
 use super::seam::{SyscallCtx, SyscallOutcome};
-use super::{resolve_at, resolve_dirfd_base};
-use crate::fd::{FdEntry, MAX_FD_TABLE_SIZE, OpenFileKind};
+use crate::fd::OpenFileKind;
 use crate::state::KernelState;
-use crate::vfs::{CharDevice, ResolvedTarget};
+use crate::vfs::{BindPathPlan, HostFsResult, PathPlan};
 
-pub(super) fn parse_proc_self_fd(norm: &str, current_pid: i32) -> Option<i32> {
-    let suffix = norm
-        .strip_prefix(&format!("/proc/{current_pid}/fd/"))
-        .or_else(|| norm.strip_prefix("/proc/self/fd/"))?;
-    suffix.parse::<i32>().ok()
-}
-
-pub(super) fn lookup_fd_kind(kernel: &KernelState, fd: i32) -> Result<(u64, &OpenFileKind), Errno> {
-    let ofd_id = kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
-    let ofd = kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
-    Ok((ofd_id, &ofd.kind))
-}
-
-fn dup_fd_into_proc(
-    kernel: &mut KernelState,
-    oldfd: i32,
-    min_fd: i32,
-    cloexec: bool,
-) -> Result<i64, Errno> {
-    if !(0..MAX_FD_TABLE_SIZE).contains(&min_fd) {
-        return Err(Errno::Einval);
-    }
-    let ofd_id = kernel.active_proc()?.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
-    let newfd = kernel.active_proc()?.alloc_fd(min_fd)?;
-    kernel.retain_ofd(ofd_id);
-    kernel.active_proc_mut()?.fds.insert(newfd, FdEntry { ofd_id, cloexec });
-    Ok(i64::from(newfd))
+pub(super) fn lookup_fd_kind(
+    kernel: &KernelState,
+    tid: i32,
+    fd: i32,
+) -> Result<(u64, OpenFileKind), Errno> {
+    let (ofd_id, kind, _) = lookup_or_pinned_ofd(kernel, tid, fd)?;
+    Ok((ofd_id, kind))
 }
 
 pub fn sys_xattr(_ctx: &SyscallCtx<'_>) -> SyscallOutcome {
@@ -79,89 +70,143 @@ pub fn sys_getcwd(ctx: &mut SyscallCtx<'_>, buf: u64, size: u64) -> SyscallOutco
 }
 
 pub fn sys_chdir(ctx: &mut SyscallCtx<'_>, path_ptr: u64) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let (norm, view) = resolve_at(ctx, AT_FDCWD, path_ptr, true)?;
-        if (ctx.kernel.vfs.stat(&norm, &view)?.mode & S_IFMT) != S_IFDIR {
-            return Err(Errno::Enotdir);
+    let step = dispatch_path_at(
+        ctx,
+        AT_FDCWD,
+        path_ptr,
+        true,
+        |binds, norm| {
+            if (binds.stat_path(&norm)?.mode & S_IFMT) != S_IFDIR {
+                return Err(Errno::Enotdir);
+            }
+            Ok(HostFsResult::Resolved(norm))
+        },
+        |c, norm, view| {
+            if (c.kernel.vfs.stat(&norm, view)?.mode & S_IFMT) != S_IFDIR {
+                return Err(Errno::Enotdir);
+            }
+            Ok(HostFsResult::Resolved(norm))
+        },
+    );
+    match step {
+        AsyncFsStep::Blocked => SyscallOutcome::Block,
+        AsyncFsStep::Ready(Ok(HostFsResult::Resolved(norm))) => {
+            ctx.kernel.active_proc_mut().map(|p| { p.cwd = norm; 0 }).into()
         }
-        ctx.kernel.active_proc_mut()?.cwd = norm;
-        Ok(0)
-    })();
-    res.into()
+        AsyncFsStep::Ready(Ok(_)) => SyscallOutcome::err(Errno::Eio),
+        AsyncFsStep::Ready(Err(e)) => SyscallOutcome::err(e),
+    }
 }
 
 pub fn sys_fchdir(ctx: &mut SyscallCtx<'_>, fd: i32) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let path = resolve_dirfd_base(ctx.kernel, fd)?;
-        let view = ctx.kernel.build_proc_view();
-        if (ctx.kernel.vfs.stat(&path, &view)?.mode & S_IFMT) != S_IFDIR {
-            return Err(Errno::Enotdir);
+    let out = (|| -> SyscallOutcome {
+        let (ofd_id, path) = match lookup_fd_kind(ctx.kernel, ctx.tid, fd) {
+            Ok((id, OpenFileKind::VfsFile { path, .. })) => (id, path),
+            Ok(_) => return SyscallOutcome::err(Errno::Enotdir),
+            Err(e) => return SyscallOutcome::err(e),
+        };
+        let st = if ctx.kernel.vfs.is_bind_path(&path) {
+            match dispatch_bind_stat(ctx, ofd_id, path.clone()) {
+                AsyncFsStep::Blocked => return SyscallOutcome::Block,
+                AsyncFsStep::Ready(Ok(s)) => s,
+                AsyncFsStep::Ready(Err(e)) => return SyscallOutcome::err(e),
+            }
+        } else {
+            let view = ctx.kernel.build_proc_view();
+            match ctx.kernel.vfs.stat(&path, &view) {
+                Ok(s) => s,
+                Err(e) => return SyscallOutcome::err(e),
+            }
+        };
+        if (st.mode & S_IFMT) != S_IFDIR {
+            return SyscallOutcome::err(Errno::Enotdir);
         }
-        ctx.kernel.active_proc_mut()?.cwd = path;
-        Ok(0)
+        ctx.kernel.active_proc_mut().map(|p| { p.cwd = path; 0 }).into()
     })();
-    res.into()
+    if out != SyscallOutcome::Block {
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
+    }
+    out
 }
 
 pub fn sys_faccessat(
-    ctx: &SyscallCtx<'_>,
+    ctx: &mut SyscallCtx<'_>,
     dirfd: i32,
     path_ptr: u64,
     mode: i32,
     flags: i32,
 ) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let (norm, view) = resolve_at(ctx, dirfd, path_ptr, (flags & AT_SYMLINK_NOFOLLOW) == 0)?;
-        let st = ctx.kernel.vfs.stat(&norm, &view)?;
-        if (mode & 1) != 0 && (st.mode & S_IFMT) != S_IFDIR && (st.mode & 0o111) == 0 {
-            return Err(Errno::Eacces);
+    let out = match dispatch_stat_at(ctx, dirfd, path_ptr, (flags & AT_SYMLINK_NOFOLLOW) == 0) {
+        AsyncFsStep::Blocked => SyscallOutcome::Block,
+        AsyncFsStep::Ready(Ok(st)) => {
+            if (mode & 1) != 0 && (st.mode & S_IFMT) != S_IFDIR && (st.mode & 0o111) == 0 {
+                SyscallOutcome::err(Errno::Eacces)
+            } else {
+                SyscallOutcome::ok(0)
+            }
         }
-        Ok(0)
-    })();
-    res.into()
+        AsyncFsStep::Ready(Err(e)) => SyscallOutcome::err(e),
+    };
+    if out != SyscallOutcome::Block {
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
+    }
+    out
 }
 
 pub fn sys_mkdirat(ctx: &mut SyscallCtx<'_>, dirfd: i32, path_ptr: u64, mode: i32) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let (norm, _) = resolve_at(ctx, dirfd, path_ptr, false)?;
-        let umask = ctx.kernel.active_proc()?.umask;
-        let mode_u32 = u32::try_from(mode & 0o7777).unwrap_or(0o755) & !umask;
-        ctx.kernel.vfs.mkdir(&norm, mode_u32)?;
-        Ok(0)
-    })();
-    res.into()
+    let umask = match ctx.kernel.active_proc() {
+        Ok(p) => p.umask,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    let mode_u32 = u32::try_from(mode & 0o7777).unwrap_or(0o755) & !umask;
+    dispatch_unit_path_op(
+        ctx,
+        dirfd,
+        path_ptr,
+        false,
+        move |binds, norm| binds.mkdir_path(norm, mode_u32),
+        |c, norm, _| {
+            c.kernel.vfs.mkdir(norm, mode_u32)?;
+            Ok(0)
+        },
+    )
 }
 
 pub fn sys_unlinkat(ctx: &mut SyscallCtx<'_>, dirfd: i32, path_ptr: u64, flags: i32) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let (norm, _) = resolve_at(ctx, dirfd, path_ptr, false)?;
-        let rmdir = (flags & AT_REMOVEDIR) != 0;
-        if !rmdir {
-            let has_open_refs = ctx.kernel.open_files.values().any(|o| {
-                o.ref_count > 0 && matches!(&o.kind, OpenFileKind::VfsFile { path, .. } if path == &norm)
-            });
-            if has_open_refs {
-                match ctx.kernel.vfs.move_to_unlinked(&norm) {
-                    Ok(hidden_path) => {
-                        for ofd in ctx.kernel.open_files.values_mut() {
-                            if let OpenFileKind::VfsFile { path, .. } = &mut ofd.kind {
-                                if path == &norm {
-                                    *path = hidden_path.clone();
+    let rmdir = (flags & AT_REMOVEDIR) != 0;
+    dispatch_unit_path_op(
+        ctx,
+        dirfd,
+        path_ptr,
+        false,
+        move |binds, norm| binds.unlink_path(norm, rmdir),
+        |c, norm, _| {
+            if !rmdir {
+                let has_open_refs = c.kernel.open_files.values().any(|o| {
+                    o.ref_count > 0 && matches!(&o.kind, OpenFileKind::VfsFile { path, .. } if path == norm)
+                });
+                if has_open_refs {
+                    match c.kernel.vfs.move_to_unlinked(norm) {
+                        Ok(hidden_path) => {
+                            for ofd in c.kernel.open_files.values_mut() {
+                                if let OpenFileKind::VfsFile { path, .. } = &mut ofd.kind {
+                                    if path == norm {
+                                        *path = hidden_path.clone();
+                                    }
                                 }
                             }
+                            return Ok(0);
                         }
-                        return Ok(0);
+                        Err(Errno::Exdev | Errno::Einval) => return Ok(0),
+                        Err(e) => return Err(e),
                     }
-                    Err(Errno::Exdev | Errno::Einval) => return Ok(0),
-                    Err(e) => return Err(e),
                 }
             }
-        }
-        ctx.kernel.vfs.unlink(&norm, rmdir)?;
-        ctx.kernel.gc_dropped_fifos();
-        Ok(0)
-    })();
-    res.into()
+            c.kernel.vfs.unlink(norm, rmdir)?;
+            c.kernel.gc_dropped_fifos();
+            Ok(0)
+        },
+    )
 }
 
 pub fn sys_symlinkat(
@@ -170,13 +215,33 @@ pub fn sys_symlinkat(
     newdirfd: i32,
     link_ptr: u64,
 ) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let target = ctx.mem.read_cstr(target_ptr)?;
-        let (link_norm, _) = resolve_at(ctx, newdirfd, link_ptr, false)?;
-        ctx.kernel.vfs.symlink(&target, &link_norm)?;
-        Ok(0)
-    })();
-    res.into()
+    let target = if ctx.kernel.fs_async.has_pending(ctx.tid) {
+        ctx.kernel.fs_async.symlink_target(ctx.tid).unwrap_or("").to_string()
+    } else {
+        match ctx.mem.read_cstr(target_ptr) {
+            Ok(s) => {
+                ctx.kernel.fs_async.set_symlink_target(ctx.tid, s.clone());
+                s
+            }
+            Err(e) => return SyscallOutcome::err(e),
+        }
+    };
+    let target_local = target.clone();
+    let out = dispatch_unit_path_op(
+        ctx,
+        newdirfd,
+        link_ptr,
+        false,
+        move |binds, link_norm| binds.symlink_path(&target, link_norm),
+        move |c, link_norm, _| {
+            c.kernel.vfs.symlink(&target_local, link_norm)?;
+            Ok(0)
+        },
+    );
+    if out != SyscallOutcome::Block {
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
+    }
+    out
 }
 
 pub fn sys_linkat(
@@ -187,24 +252,42 @@ pub fn sys_linkat(
     new_ptr: u64,
     flags: i32,
 ) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        if (flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) != 0 {
-            return Err(Errno::Einval);
-        }
-        let old_norm = if (flags & AT_EMPTY_PATH) != 0 && ctx.mem.read_cstr(old_ptr)?.is_empty() {
-            match lookup_fd_kind(ctx.kernel, olddirfd)?.1 {
-                OpenFileKind::VfsFile { path, .. } => path.clone(),
-                _ => return Err(Errno::Enoent),
+    if !ctx.kernel.fs_async.has_pending(ctx.tid)
+        && (flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) != 0
+    {
+        return SyscallOutcome::err(Errno::Einval);
+    }
+    let follow_old = (flags & AT_SYMLINK_FOLLOW) != 0;
+    dispatch_two_path_at(
+        ctx,
+        false,
+        |c| {
+            if (flags & AT_EMPTY_PATH) != 0 && c.mem.read_cstr(old_ptr)?.is_empty() {
+                return match lookup_fd_kind(c.kernel, c.tid, olddirfd)? {
+                    (_, OpenFileKind::VfsFile { path, .. }) => {
+                        if c.kernel.vfs.is_bind_path(&path) {
+                            Ok(PathPlan::Bind(BindPathPlan {
+                                start_path: path,
+                                remaining: Vec::new(),
+                                follow_last: false,
+                                symlinks_used: 0,
+                            }))
+                        } else {
+                            Ok(PathPlan::Local(path))
+                        }
+                    }
+                    _ => Err(Errno::Enoent),
+                };
             }
-        } else {
-            let follow_old = (flags & AT_SYMLINK_FOLLOW) != 0;
-            resolve_at(ctx, olddirfd, old_ptr, follow_old)?.0
-        };
-        let (new_norm, _) = resolve_at(ctx, newdirfd, new_ptr, false)?;
-        ctx.kernel.vfs.link(&old_norm, &new_norm)?;
-        Ok(0)
-    })();
-    res.into()
+            plan_at_initial(c, olddirfd, old_ptr, follow_old).map(|(p, _)| p)
+        },
+        |c| plan_at_initial(c, newdirfd, new_ptr, false).map(|(p, _)| p),
+        |binds, o, n| binds.link_paths(o, n),
+        |c, o, n| {
+            c.kernel.vfs.link(o, n)?;
+            Ok(0)
+        },
+    )
 }
 
 pub fn sys_renameat(
@@ -214,48 +297,81 @@ pub fn sys_renameat(
     newdirfd: i32,
     new_ptr: u64,
 ) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let (old_norm, _) = resolve_at(ctx, olddirfd, old_ptr, false)?;
-        let (new_norm, _) = resolve_at(ctx, newdirfd, new_ptr, false)?;
-        ctx.kernel.vfs.rename(&old_norm, &new_norm)?;
-        ctx.kernel.gc_dropped_fifos();
-        Ok(0)
-    })();
-    res.into()
+    dispatch_two_path_at(
+        ctx,
+        true,
+        |c| plan_at_initial(c, olddirfd, old_ptr, false).map(|(p, _)| p),
+        |c| plan_at_initial(c, newdirfd, new_ptr, false).map(|(p, _)| p),
+        |binds, o, n| binds.rename_paths(o, n),
+        |c, o, n| {
+            c.kernel.vfs.rename(o, n)?;
+            c.kernel.gc_dropped_fifos();
+            Ok(0)
+        },
+    )
 }
 
 pub fn sys_truncate(ctx: &mut SyscallCtx<'_>, path_ptr: u64, len: u64) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let (norm, _) = resolve_at(ctx, AT_FDCWD, path_ptr, true)?;
-        ctx.kernel.vfs.truncate_file(&norm, len)?;
-        Ok(0)
-    })();
-    res.into()
+    if len > ctx.kernel.vfs.budget_limit() {
+        return SyscallOutcome::err(Errno::Enospc);
+    }
+    dispatch_unit_path_op(
+        ctx,
+        AT_FDCWD,
+        path_ptr,
+        true,
+        move |binds, norm| binds.truncate_path(norm, len),
+        |c, norm, _| {
+            c.kernel.vfs.truncate_file(norm, len)?;
+            Ok(0)
+        },
+    )
 }
 
 pub fn sys_ftruncate(ctx: &mut SyscallCtx<'_>, fd: i32, len: u64) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let path = match lookup_fd_kind(ctx.kernel, fd)?.1 {
-            OpenFileKind::VfsFile { path, .. } => path.clone(),
-            _ => return Err(Errno::Einval),
+    let out = (|| -> SyscallOutcome {
+        let (ofd_id, kind, status_flags) = match lookup_or_pinned_ofd(ctx.kernel, ctx.tid, fd) {
+            Ok(v) => v,
+            Err(e) => return SyscallOutcome::err(e),
         };
-        ctx.kernel.vfs.truncate_file(&path, len)?;
-        Ok(0)
+        let acc = status_flags & O_ACCMODE;
+        if acc != O_WRONLY && acc != O_RDWR {
+            return SyscallOutcome::err(Errno::Einval);
+        }
+        let OpenFileKind::VfsFile { path, .. } = kind else {
+            return SyscallOutcome::err(Errno::Einval);
+        };
+        if len > ctx.kernel.vfs.budget_limit() {
+            return SyscallOutcome::err(Errno::Enospc);
+        }
+        if ctx.kernel.vfs.is_bind_path(&path) {
+            return dispatch_bind_unit(ctx, ofd_id, move |binds| binds.truncate_path(&path, len));
+        }
+        ctx.kernel.vfs.truncate_file(&path, len).map(|()| 0).into()
     })();
-    res.into()
+    if out != SyscallOutcome::Block {
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
+    }
+    out
 }
 
 pub fn sys_fchmod(ctx: &mut SyscallCtx<'_>, fd: i32, mode: i32) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let path = match lookup_fd_kind(ctx.kernel, fd)?.1 {
-            OpenFileKind::VfsFile { path, .. } => path.clone(),
-            _ => return Ok(0),
+    let out = (|| -> SyscallOutcome {
+        let (ofd_id, path) = match lookup_fd_kind(ctx.kernel, ctx.tid, fd) {
+            Ok((id, OpenFileKind::VfsFile { path, .. })) => (id, path),
+            Ok(_) => return SyscallOutcome::ok(0),
+            Err(e) => return SyscallOutcome::err(e),
         };
+        if ctx.kernel.vfs.is_bind_path(&path) {
+            return dispatch_bind_unit(ctx, ofd_id, move |binds| binds.chmod_path(&path, true));
+        }
         let mode_u32 = u32::try_from(mode & 0o7777).unwrap_or(0o644);
-        ctx.kernel.vfs.chmod(&path, mode_u32)?;
-        Ok(0)
+        ctx.kernel.vfs.chmod(&path, mode_u32).map(|()| 0).into()
     })();
-    res.into()
+    if out != SyscallOutcome::Block {
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
+    }
+    out
 }
 
 pub fn sys_fchmodat(
@@ -264,13 +380,18 @@ pub fn sys_fchmodat(
     path_ptr: u64,
     mode: i32,
 ) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let (norm, _) = resolve_at(ctx, dirfd, path_ptr, true)?;
-        let mode_u32 = u32::try_from(mode & 0o7777).unwrap_or(0o644);
-        ctx.kernel.vfs.chmod(&norm, mode_u32)?;
-        Ok(0)
-    })();
-    res.into()
+    let mode_u32 = u32::try_from(mode & 0o7777).unwrap_or(0o644);
+    dispatch_unit_path_op(
+        ctx,
+        dirfd,
+        path_ptr,
+        true,
+        |binds, norm| binds.chmod_path(norm, true),
+        |c, norm, _| {
+            c.kernel.vfs.chmod(norm, mode_u32)?;
+            Ok(0)
+        },
+    )
 }
 
 pub fn sys_fchown(_ctx: &SyscallCtx<'_>, _fd: i32, _uid: i32, _gid: i32) -> SyscallOutcome {
@@ -286,79 +407,4 @@ pub fn sys_fchownat(
     _flags: i32,
 ) -> SyscallOutcome {
     SyscallOutcome::ok(0)
-}
-
-pub fn sys_openat(
-    ctx: &mut SyscallCtx<'_>,
-    dirfd: i32,
-    path_ptr: u64,
-    flags: i32,
-    mode: i32,
-) -> SyscallOutcome {
-    if let Some(out) = fifo::resume_fifo_open(ctx, flags) {
-        return out;
-    }
-    let res = (|| -> Result<SyscallOutcome, Errno> {
-        let (creat, excl, nofollow) = (
-            (flags & O_CREAT) != 0,
-            (flags & O_EXCL) != 0,
-            (flags & O_NOFOLLOW) != 0,
-        );
-        let (norm, view) = resolve_at(ctx, dirfd, path_ptr, !nofollow && !(creat && excl))?;
-        let cloexec = (flags & O_CLOEXEC) != 0;
-        let accmode = flags & O_ACCMODE;
-        let wants_write = accmode == O_WRONLY || accmode == O_RDWR;
-        let (trunc, must_dir) = ((flags & O_TRUNC) != 0, (flags & O_DIRECTORY) != 0);
-
-        if let Some(target_fd) = parse_proc_self_fd(&norm, view.current_pid) {
-            return dup_fd_into_proc(ctx.kernel, target_fd, 0, cloexec).map(SyscallOutcome::ok);
-        }
-        if nofollow
-            && !(creat && excl)
-            && ctx.kernel.vfs.stat(&norm, &view).is_ok_and(|st| (st.mode & S_IFMT) == S_IFLNK)
-        {
-            return Err(Errno::Eloop);
-        }
-
-        if creat {
-            let umask = ctx.kernel.active_proc()?.umask;
-            let eff_mode = u32::try_from(mode & 0o7777).unwrap_or(0o666) & !umask;
-            ctx.kernel.vfs.ensure_file(&norm, eff_mode, trunc && wants_write, excl)?;
-        } else if trunc && wants_write {
-            let lookup = ctx.kernel.vfs.lookup(&norm, &view)?;
-            if matches!(lookup, ResolvedTarget::VfsPath(_) | ResolvedTarget::HostBind { .. }) {
-                ctx.kernel.vfs.truncate_file(&norm, 0)?;
-            }
-        }
-
-        let kind = match ctx.kernel.vfs.lookup(&norm, &view)? {
-            ResolvedTarget::Fifo(pipe_id) => {
-                if must_dir {
-                    return Err(Errno::Enotdir);
-                }
-                return Ok(fifo::open_fifo(ctx, pipe_id, flags, cloexec));
-            }
-            ResolvedTarget::CharDev(CharDevice::Tty) => OpenFileKind::Tty,
-            ResolvedTarget::CharDev(dev) => OpenFileKind::CharDev(dev),
-            _ => {
-                let is_dir = (ctx.kernel.vfs.stat(&norm, &view)?.mode & S_IFMT) == S_IFDIR;
-                if must_dir && !is_dir {
-                    return Err(Errno::Enotdir);
-                }
-                if is_dir && wants_write {
-                    return Err(Errno::Eisdir);
-                }
-                OpenFileKind::VfsFile { path: norm, offset: 0, dir_index: 0 }
-            }
-        };
-
-        let fd = ctx.kernel.active_proc()?.alloc_fd(0)?;
-        let ofd_id = ctx.kernel.alloc_ofd(kind, flags);
-        ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
-        Ok(SyscallOutcome::ok(i64::from(fd)))
-    })();
-    match res {
-        Ok(out) => out,
-        Err(e) => SyscallOutcome::err(e),
-    }
 }

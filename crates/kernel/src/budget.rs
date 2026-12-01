@@ -115,6 +115,18 @@ impl Drop for BudgetGuard {
     }
 }
 
+/// Cloneable shared [`BudgetGuard`] wrapper implementing `PartialEq`/`Eq` for request structs.
+#[derive(Clone, Debug)]
+pub struct SharedBudgetGuard(pub Arc<BudgetGuard>);
+
+impl PartialEq for SharedBudgetGuard {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SharedBudgetGuard {}
+
 /// A heap byte buffer whose capacity is accounted against [`MemoryBudget`].
 #[derive(Debug)]
 pub struct BudgetedVec {

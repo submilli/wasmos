@@ -1,0 +1,196 @@
+//! `openat` syscall handler with async host bind-mount offloading and `/proc/self/fd` duping.
+
+#![forbid(unsafe_code)]
+
+use wasmos_abi::Errno;
+use wasmos_abi::linux::{
+    O_ACCMODE, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDWR, O_TRUNC, O_WRONLY,
+    S_IFDIR, S_IFLNK, S_IFMT,
+};
+
+use super::fifo;
+use crate::fd::{FdEntry, MAX_FD_TABLE_SIZE, OpenFileKind};
+use crate::state::KernelState;
+use crate::syscall::fs_async::{AsyncFsStep, dispatch_path_at};
+use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
+use crate::vfs::{CharDevice, HostFsResult, ResolvedTarget};
+
+pub(crate) fn parse_proc_self_fd(norm: &str, current_pid: i32) -> Option<i32> {
+    let suffix = norm
+        .strip_prefix(&format!("/proc/{current_pid}/fd/"))
+        .or_else(|| norm.strip_prefix("/proc/self/fd/"))?;
+    suffix.parse::<i32>().ok()
+}
+
+fn dup_fd_into_proc(
+    kernel: &mut KernelState,
+    tid: i32,
+    oldfd: i32,
+    min_fd: i32,
+    cloexec: bool,
+) -> Result<i64, Errno> {
+    if !(0..MAX_FD_TABLE_SIZE).contains(&min_fd) {
+        return Err(Errno::Einval);
+    }
+    let ofd_id = kernel.active_proc()?.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
+    let newfd = match kernel.fs_async.take_reserved_fd(tid).filter(|&f| f >= min_fd) {
+        Some(f) => f,
+        None => kernel.alloc_proc_fd(min_fd)?,
+    };
+    kernel.retain_ofd(ofd_id);
+    kernel.active_proc_mut()?.fds.insert(newfd, FdEntry { ofd_id, cloexec });
+    Ok(i64::from(newfd))
+}
+
+fn finish_open_kind(
+    ctx: &mut SyscallCtx<'_>,
+    kind: OpenFileKind,
+    flags: i32,
+    cloexec: bool,
+) -> SyscallOutcome {
+    let out: SyscallOutcome = (|| -> Result<i64, Errno> {
+        let fd = match ctx.kernel.fs_async.take_reserved_fd(ctx.tid) {
+            Some(f) => f,
+            None => ctx.kernel.alloc_proc_fd(0)?,
+        };
+        let ofd_id = ctx.kernel.alloc_ofd(kind, flags);
+        ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
+        Ok(i64::from(fd))
+    })()
+    .into();
+    ctx.kernel.clear_fs_async_tid(ctx.tid);
+    out
+}
+
+pub fn sys_openat(
+    ctx: &mut SyscallCtx<'_>,
+    dirfd: i32,
+    path_ptr: u64,
+    flags: i32,
+    mode: i32,
+) -> SyscallOutcome {
+    if let Some(out) = fifo::resume_fifo_open(ctx, flags) {
+        if out != SyscallOutcome::Block {
+            ctx.kernel.clear_fs_async_tid(ctx.tid);
+        }
+        return out;
+    }
+    if let Err(e) = ctx.kernel.reserve_open_fd(ctx.tid) {
+        return SyscallOutcome::err(e);
+    }
+    let cloexec = (flags & O_CLOEXEC) != 0;
+    let (creat, excl, nofollow) = (
+        (flags & O_CREAT) != 0,
+        (flags & O_EXCL) != 0,
+        (flags & O_NOFOLLOW) != 0,
+    );
+    let step = dispatch_path_at(
+        ctx,
+        dirfd,
+        path_ptr,
+        !nofollow && !(creat && excl),
+        move |binds, norm| binds.open_resolved(norm, flags),
+        |_c, norm, _view| Ok(HostFsResult::Resolved(norm)),
+    );
+    let norm = match step {
+        AsyncFsStep::Blocked => return SyscallOutcome::Block,
+        AsyncFsStep::Ready(Err(e)) => {
+            ctx.kernel.clear_fs_async_tid(ctx.tid);
+            return SyscallOutcome::err(e);
+        }
+        AsyncFsStep::Ready(Ok(HostFsResult::OpenBind { norm_path, .. })) => {
+            return finish_open_kind(
+                ctx,
+                OpenFileKind::VfsFile { path: norm_path, offset: 0, dir_index: 0 },
+                flags,
+                cloexec,
+            );
+        }
+        AsyncFsStep::Ready(Ok(HostFsResult::Resolved(n))) => n,
+        AsyncFsStep::Ready(Ok(_)) => {
+            ctx.kernel.clear_fs_async_tid(ctx.tid);
+            return SyscallOutcome::err(Errno::Eio);
+        }
+    };
+
+    let view = ctx.kernel.build_proc_view();
+    let res = (|| -> Result<SyscallOutcome, Errno> {
+        let accmode = flags & O_ACCMODE;
+        let wants_write = accmode == O_WRONLY || accmode == O_RDWR;
+        let (trunc, must_dir) = ((flags & O_TRUNC) != 0, (flags & O_DIRECTORY) != 0);
+
+        if let Some(target_fd) = parse_proc_self_fd(&norm, view.current_pid) {
+            return dup_fd_into_proc(ctx.kernel, ctx.tid, target_fd, 0, cloexec)
+                .map(SyscallOutcome::ok);
+        }
+        if nofollow
+            && !(creat && excl)
+            && ctx.kernel.vfs.stat(&norm, &view).is_ok_and(|st| (st.mode & S_IFMT) == S_IFLNK)
+        {
+            return Err(Errno::Eloop);
+        }
+
+        if creat && must_dir {
+            if excl && ctx.kernel.vfs.stat(&norm, &view).is_ok() {
+                return Err(Errno::Eexist);
+            }
+        } else if creat {
+            let umask = ctx.kernel.active_proc()?.umask;
+            let eff_mode = u32::try_from(mode & 0o7777).unwrap_or(0o666) & !umask;
+            ctx.kernel.vfs.ensure_file(&norm, eff_mode, trunc && wants_write, excl)?;
+        }
+
+        let lookup = ctx.kernel.vfs.lookup(&norm, &view)?;
+        let kind = match lookup {
+            ResolvedTarget::Fifo(pipe_id) => {
+                if must_dir {
+                    return Err(Errno::Enotdir);
+                }
+                return Ok(fifo::open_fifo(ctx, pipe_id, flags, cloexec));
+            }
+            ResolvedTarget::CharDev(CharDevice::Tty) => {
+                if must_dir {
+                    return Err(Errno::Enotdir);
+                }
+                OpenFileKind::Tty
+            }
+            ResolvedTarget::CharDev(dev) => {
+                if must_dir {
+                    return Err(Errno::Enotdir);
+                }
+                OpenFileKind::CharDev(dev)
+            }
+            _ => {
+                let is_dir = (ctx.kernel.vfs.stat(&norm, &view)?.mode & S_IFMT) == S_IFDIR;
+                if must_dir && !is_dir {
+                    return Err(Errno::Enotdir);
+                }
+                if is_dir && (wants_write || trunc) {
+                    return Err(Errno::Eisdir);
+                }
+                if !creat
+                    && trunc
+                    && wants_write
+                    && matches!(lookup, ResolvedTarget::VfsPath(_) | ResolvedTarget::HostBind { .. })
+                {
+                    ctx.kernel.vfs.truncate_file(&norm, 0)?;
+                }
+                OpenFileKind::VfsFile { path: norm, offset: 0, dir_index: 0 }
+            }
+        };
+
+        Ok(finish_open_kind(ctx, kind, flags, cloexec))
+    })();
+    match res {
+        Ok(out) => {
+            if out != SyscallOutcome::Block {
+                ctx.kernel.clear_fs_async_tid(ctx.tid);
+            }
+            out
+        }
+        Err(e) => {
+            ctx.kernel.clear_fs_async_tid(ctx.tid);
+            SyscallOutcome::err(e)
+        }
+    }
+}

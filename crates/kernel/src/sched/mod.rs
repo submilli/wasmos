@@ -215,7 +215,8 @@ impl KernelState {
         if cur_state == ThreadState::Dead {
             return;
         }
-        let is_stopped = self.processes.get(&pid).is_some_and(|p| p.stopped);
+        let is_stopped =
+            self.processes.get(&pid).is_some_and(|p| p.stopped) && !self.has_inflight_fs_op(tid);
         if let Some(t) = self.threads.get_mut(&tid) {
             t.woken_while_running = false;
             t.state = if is_stopped {
@@ -241,7 +242,8 @@ impl KernelState {
         let Some((pid, state)) = self.threads.get(&tid).map(|t| (t.pid, t.state)) else {
             return false;
         };
-        let is_stopped = self.processes.get(&pid).is_some_and(|p| p.stopped);
+        let is_stopped =
+            self.processes.get(&pid).is_some_and(|p| p.stopped) && !self.has_inflight_fs_op(tid);
         match state {
             ThreadState::Blocked => {
                 if is_stopped {
@@ -290,7 +292,9 @@ impl KernelState {
             };
             if is_stopped {
                 self.park_stopped_process(pid);
-                continue;
+                if self.processes.get(&pid).is_none_or(|p| p.runnable_threads.is_empty()) {
+                    continue;
+                }
             }
             let mut picked = None;
             let mut unqueued_to_parked = false;
@@ -337,7 +341,7 @@ impl KernelState {
         let Some(is_stopped) = self.processes.get(&pid).map(|p| p.stopped) else {
             return;
         };
-        if is_stopped {
+        if is_stopped && !self.has_inflight_fs_op(tid) {
             if let Some(t) = self.threads.get_mut(&tid) {
                 if matches!(t.state, ThreadState::Running | ThreadState::Runnable) {
                     t.woken_while_running = false;
@@ -345,20 +349,16 @@ impl KernelState {
                 }
             }
             self.park_stopped_process(pid);
-            if let Some(p) = self.processes.get_mut(&pid) {
-                p.run_state = ProcRunState::Parked;
-            }
-            return;
-        }
-
-        let mut push_tid = false;
-        if let Some(t) = self.threads.get_mut(&tid) {
+        } else if let Some(t) = self.threads.get_mut(&tid) {
             if t.pid == pid && t.state == ThreadState::Running {
                 t.woken_while_running = false;
                 t.state = ThreadState::Runnable;
-                push_tid = true;
             }
         }
+        let push_tid = self
+            .threads
+            .get(&tid)
+            .is_some_and(|t| t.pid == pid && t.state == ThreadState::Runnable);
 
         let valid_tids = &self.threads;
         if let Some(p) = self.processes.get_mut(&pid) {
@@ -382,10 +382,25 @@ impl KernelState {
     }
 
     pub(super) fn park_stopped_process(&mut self, pid: i32) {
+        let tids = match self.processes.get(&pid) {
+            Some(p) => p.threads.clone(),
+            None => return,
+        };
+        let mut inflight = Vec::new();
+        for &tid in &tids {
+            if self.has_inflight_fs_op(tid) {
+                inflight.push(tid);
+            } else if let Some(t) = self.threads.get_mut(&tid) {
+                if matches!(t.state, ThreadState::Running | ThreadState::Runnable) {
+                    t.woken_while_running = false;
+                    t.state = ThreadState::Stopped;
+                }
+            }
+        }
         let mut unqueued_to_parked = false;
-        let tids = match self.processes.get_mut(&pid) {
-            Some(p) => {
-                p.runnable_threads.clear();
+        if let Some(p) = self.processes.get_mut(&pid) {
+            p.runnable_threads.retain(|t| inflight.contains(t));
+            if p.runnable_threads.is_empty() {
                 if p.run_state == ProcRunState::Queued {
                     self.proc_run_queue.retain(|&q| q != pid);
                     unqueued_to_parked = true;
@@ -393,21 +408,11 @@ impl KernelState {
                 if !matches!(p.run_state, ProcRunState::Running { .. }) {
                     p.run_state = ProcRunState::Parked;
                 }
-                p.threads.clone()
             }
-            None => return,
-        };
+        }
         if unqueued_to_parked {
             if let Some(hook) = &self.sched_hook {
                 hook.on_unqueued_to_parked(pid);
-            }
-        }
-        for tid in tids {
-            if let Some(t) = self.threads.get_mut(&tid) {
-                if matches!(t.state, ThreadState::Running | ThreadState::Runnable) {
-                    t.woken_while_running = false;
-                    t.state = ThreadState::Stopped;
-                }
             }
         }
     }
@@ -416,6 +421,9 @@ impl KernelState {
     /// and removes its [`ThreadEntry`] from `self.threads`.
     pub fn mark_thread_dead(&mut self, tid: i32) -> Option<ThreadEntry> {
         self.cleanup_thread_wait(tid);
+        self.cancel_fifo_open(tid);
+        self.clear_fs_async_tid(tid);
+        self.clear_spawn_draft(tid);
         let mut entry = self.threads.remove(&tid)?;
         entry.state = ThreadState::Dead;
         entry.woken_while_running = false;

@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use wasmos_abi::kernel_block;
-use wasmos_kernel::dylink::{parent_dir_of, parse_dylink0};
+use wasmos_kernel::dylink::{PreloadedDsoCache, parent_dir_of, parse_dylink0};
 use wasmos_kernel::entropy::Entropy;
 use wasmtime::{
     Global, GlobalType, Linker, Memory, Module, Mutability, Ref, RefType, Store, Table, TableType,
@@ -272,6 +272,7 @@ pub(crate) async fn spawn_dynamic_image(
     aux_pages: u64,
     argv: &[&str],
     env: &[&str],
+    preloaded_dsos: &PreloadedDsoCache,
 ) -> VmResult<SpawnedImage> {
     let main_dylink = parse_dylink0(&main_bytes)
         .map_err(|e| GuestFault::invalid_binary(e, "invalid dylink.0 custom section"))?;
@@ -291,11 +292,14 @@ pub(crate) async fn spawn_dynamic_image(
             ld_library_path: &ld_library_path,
             path: exe_path,
             bytes: main_bytes,
+            wasm_budget: None,
             module: main_module.clone(),
             dylink: main_dylink,
         },
+        preloaded_dsos,
         |_, _| false,
-    )?;
+    )
+    .await?;
 
     let layout = plan_dynamic_image_layout(discovered, aux_pages);
     let mem = allocate_process_memory(store, layout.init_pages)?;

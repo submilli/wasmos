@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 #[path = "spawn_exec.rs"]
-mod spawn_exec;
+pub(crate) mod spawn_exec;
 pub use spawn_exec::*;
 
 use wasmos_abi::linux::{
@@ -16,8 +16,8 @@ use wasmos_abi::linux::{
 use wasmos_abi::wire::RUsage;
 use wasmos_abi::{Errno, kernel_block};
 
+pub use super::dso_preload::{sys_dladdr, sys_dlclose, sys_dlopen, sys_dlsym};
 use super::seam::{SyscallControl, SyscallCtx, SyscallOutcome};
-use crate::dylink::DlopenRequest;
 use crate::signal::{SA_NOCLDSTOP, SIGCHLD, fork_refused_in_handler_mem};
 use crate::state::{ForkRequest, ThreadCloneRequest};
 
@@ -99,110 +99,6 @@ pub fn sys_thread_clone(
         boot_ptr,
         clear_child_tid,
     }))
-}
-
-fn write_dl_err(ctx: &mut SyscallCtx<'_>, err_buf: u64, err_cap: u64, msg: &str) {
-    if err_buf == 0 || err_cap == 0 {
-        return;
-    }
-    let max_bytes = usize::try_from(err_cap.saturating_sub(1)).unwrap_or(0).min(512);
-    let take = msg.len().min(max_bytes);
-    let mut out = Vec::with_capacity(take.saturating_add(1));
-    if let Some(s) = msg.as_bytes().get(..take) {
-        out.extend_from_slice(s);
-    }
-    out.push(0);
-    let _ = ctx.mem.copy_out(err_buf, &out);
-}
-
-/// `SYS_dlopen(path, flags, ctors_buf, ctors_cap, err_buf, err_cap)`.
-#[allow(clippy::too_many_arguments)]
-pub fn sys_dlopen(
-    ctx: &mut SyscallCtx<'_>,
-    path_ptr: u64,
-    flags: i32,
-    ctors_buf: u64,
-    ctors_cap: u64,
-    err_buf: u64,
-    err_cap: u64,
-) -> SyscallOutcome {
-    let is_dyn = match ctx.kernel.active_proc() {
-        Ok(p) => p.is_dynamic,
-        Err(e) => return SyscallOutcome::err(e),
-    };
-    if !is_dyn {
-        if err_buf != 0 && err_cap > 0 {
-            let msg = b"Dynamic loading not supported in static binary\0";
-            let take = msg.len().min(usize::try_from(err_cap).unwrap_or(0));
-            if let Some(slice) = msg.get(..take) {
-                let _ = ctx.mem.copy_out(err_buf, slice);
-            }
-        }
-        return SyscallOutcome::err(Errno::Enosys);
-    }
-    let path = if path_ptr == 0 {
-        None
-    } else {
-        match ctx.mem.read_cstr(path_ptr) {
-            Ok(s) => Some(s),
-            Err(e) => return SyscallOutcome::err(e),
-        }
-    };
-    SyscallOutcome::Control(SyscallControl::Dlopen(DlopenRequest {
-        path,
-        flags,
-        ctors_buf,
-        ctors_cap,
-        err_buf,
-        err_cap,
-    }))
-}
-
-/// `SYS_dlsym(handle, name_ptr, out_addr, err_buf, err_cap)`.
-pub fn sys_dlsym(
-    ctx: &mut SyscallCtx<'_>,
-    handle: i64,
-    name_ptr: u64,
-    out_addr: u64,
-    err_buf: u64,
-    err_cap: u64,
-) -> SyscallOutcome {
-    let Ok(name) = ctx.mem.read_cstr(name_ptr) else {
-        return SyscallOutcome::err(Errno::Efault);
-    };
-    let is_dyn = match ctx.kernel.active_proc() {
-        Ok(p) => p.is_dynamic,
-        Err(e) => return SyscallOutcome::err(e),
-    };
-    if !is_dyn {
-        write_dl_err(ctx, err_buf, err_cap, "Dynamic loading not supported in static binary");
-        return SyscallOutcome::ok(-1);
-    }
-    SyscallOutcome::Control(SyscallControl::DlSym {
-        handle,
-        name,
-        out_addr,
-        err_buf,
-        err_cap,
-    })
-}
-
-/// `SYS_dlclose(handle)`.
-pub fn sys_dlclose(_ctx: &mut SyscallCtx<'_>, handle: i64) -> SyscallOutcome {
-    if handle <= 0 {
-        SyscallOutcome::ok(-1)
-    } else {
-        SyscallOutcome::Control(SyscallControl::DlClose { handle })
-    }
-}
-
-/// `SYS_dladdr(addr, info_ptr)`.
-pub fn sys_dladdr(_ctx: &mut SyscallCtx<'_>, addr: u64, info_ptr: u64) -> SyscallOutcome {
-    if addr == 0 || info_ptr == 0 {
-        SyscallOutcome::ok(0)
-    } else {
-        SyscallOutcome::Control(SyscallControl::DlAddr { addr, info_ptr })
-    }
 }
 
 /// `SYS_exit(code)`: exits only the calling thread.

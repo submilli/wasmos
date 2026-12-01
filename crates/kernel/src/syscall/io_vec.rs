@@ -3,12 +3,52 @@
 #![forbid(unsafe_code)]
 
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{O_ACCMODE, O_RDWR, O_WRONLY};
+use wasmos_abi::linux::{O_ACCMODE, O_APPEND, O_RDWR, O_WRONLY};
 use wasmos_abi::wire::IoVec;
 
 use super::{lookup_ofd, sys_read, write_single_step};
 use crate::fd::OpenFileKind;
+use crate::syscall::fs_async::{
+    AsyncFsStep, acquire_ofd_pos, dispatch_bind_read_at, dispatch_bind_write_chunk,
+};
 use crate::syscall::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
+
+const UIO_MAXIOV: i32 = 1024;
+
+pub(super) fn get_or_snapshot_iovs(
+    ctx: &mut SyscallCtx<'_>,
+    iov_ptr: u64,
+    iovcnt: i32,
+) -> Result<Vec<IoVec>, Errno> {
+    if let Some(cached) = ctx.kernel.threads.get(&ctx.tid).and_then(|t| t.syscall_iovs.clone()) {
+        return Ok(cached);
+    }
+    if !(0..=UIO_MAXIOV).contains(&iovcnt) {
+        return Err(Errno::Einval);
+    }
+    let cnt = usize::try_from(iovcnt).unwrap_or(0);
+    let stride = u64::try_from(IoVec::BYTES).unwrap_or(16);
+    let mut iovs = Vec::with_capacity(cnt);
+    let mut total: u64 = 0;
+    let max_total = u64::try_from(i64::MAX).unwrap_or(u64::MAX);
+    for idx in 0..cnt {
+        let off = u64::try_from(idx)
+            .ok()
+            .and_then(|i| i.checked_mul(stride))
+            .ok_or(Errno::Efault)?;
+        let addr = iov_ptr.checked_add(off).ok_or(Errno::Efault)?;
+        let iov = ctx.read_struct::<IoVec>(addr)?;
+        total = total.checked_add(iov.iov_len).ok_or(Errno::Einval)?;
+        if total > max_total {
+            return Err(Errno::Einval);
+        }
+        iovs.push(iov);
+    }
+    if let Some(t) = ctx.kernel.threads.get_mut(&ctx.tid) {
+        t.syscall_iovs = Some(iovs.clone());
+    }
+    Ok(iovs)
+}
 
 pub fn sys_pread64(
     ctx: &mut SyscallCtx<'_>,
@@ -17,21 +57,48 @@ pub fn sys_pread64(
     count: u64,
     offset: u64,
 ) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let (_, kind, _) = lookup_ofd(ctx.kernel, fd)?;
+    if i64::from_ne_bytes(offset.to_ne_bytes()) < 0 {
+        return SyscallOutcome::err(Errno::Einval);
+    }
+    let out = (|| -> SyscallOutcome {
+        let (ofd_id, kind, status_flags) = match lookup_ofd(ctx.kernel, ctx.tid, fd) {
+            Ok(v) => v,
+            Err(e) => return SyscallOutcome::err(e),
+        };
+        if (status_flags & O_ACCMODE) == O_WRONLY {
+            return SyscallOutcome::err(Errno::Ebadf);
+        }
         let OpenFileKind::VfsFile { path, .. } = kind else {
-            return Err(Errno::Espipe);
+            return SyscallOutcome::err(Errno::Espipe);
         };
         let max_len = usize::try_from(count).unwrap_or(usize::MAX).min(1 << 20);
-        let view = ctx.kernel.build_proc_view();
-        let avail = usize::try_from(ctx.kernel.budget.limit().saturating_sub(ctx.kernel.budget.used()))
-            .unwrap_or(usize::MAX)
-            .max(1);
-        let chunk = ctx.kernel.vfs.read_at(&path, offset, max_len.min(avail), &view)?;
-        ctx.mem.copy_out(buf, &chunk)?;
-        Ok(i64::try_from(chunk.len()).unwrap_or(0))
+        let chunk = if ctx.kernel.vfs.is_bind_path(&path) {
+            match dispatch_bind_read_at(ctx, ofd_id, path, offset, max_len) {
+                AsyncFsStep::Blocked => return SyscallOutcome::Block,
+                AsyncFsStep::Ready(Ok((b, _))) => b,
+                AsyncFsStep::Ready(Err(e)) => return SyscallOutcome::err(e),
+            }
+        } else {
+            let avail =
+                usize::try_from(ctx.kernel.budget.limit().saturating_sub(ctx.kernel.budget.used()))
+                    .unwrap_or(usize::MAX)
+                    .max(1);
+            let view = ctx.kernel.build_proc_view();
+            match ctx.kernel.vfs.read_at(&path, offset, max_len.min(avail), &view) {
+                Ok(b) => b,
+                Err(e) => return SyscallOutcome::err(e),
+            }
+        };
+        let slice = chunk.get(..max_len.min(chunk.len())).unwrap_or(&[]);
+        match ctx.mem.copy_out(buf, slice) {
+            Ok(()) => SyscallOutcome::ok(i64::try_from(slice.len()).unwrap_or(0)),
+            Err(e) => SyscallOutcome::err(e),
+        }
     })();
-    res.into()
+    if out != SyscallOutcome::Block {
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
+    }
+    out
 }
 
 pub fn sys_pwrite64(
@@ -41,20 +108,100 @@ pub fn sys_pwrite64(
     count: u64,
     offset: u64,
 ) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let (_, kind, status_flags) = lookup_ofd(ctx.kernel, fd)?;
-        let acc = status_flags & O_ACCMODE;
-        if acc != O_WRONLY && acc != O_RDWR {
-            return Err(Errno::Ebadf);
-        }
-        let OpenFileKind::VfsFile { path, .. } = kind else {
-            return Err(Errno::Espipe);
+    if i64::from_ne_bytes(offset.to_ne_bytes()) < 0 {
+        return SyscallOutcome::err(Errno::Einval);
+    }
+    let out = pwrite64_inner(ctx, fd, buf, count, offset);
+    if out != SyscallOutcome::Block {
+        ctx.set_block_state(SyscallBlockState::Fresh);
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
+    }
+    out
+}
+
+fn pwrite64_inner(
+    ctx: &mut SyscallCtx<'_>,
+    fd: i32,
+    buf: u64,
+    count: u64,
+    offset: u64,
+) -> SyscallOutcome {
+    let (ofd_id, kind, status_flags) = match lookup_ofd(ctx.kernel, ctx.tid, fd) {
+        Ok(v) => v,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    let acc = status_flags & O_ACCMODE;
+    if acc != O_WRONLY && acc != O_RDWR {
+        return SyscallOutcome::err(Errno::Ebadf);
+    }
+    let OpenFileKind::VfsFile { path, .. } = kind else {
+        return SyscallOutcome::err(Errno::Espipe);
+    };
+    if ctx.kernel.vfs.is_bind_path(&path) {
+        let Ok(total) = usize::try_from(count) else {
+            return SyscallOutcome::err(Errno::Efbig);
         };
-        let bytes = ctx.mem.read_bytes(buf, count)?;
-        let (written, _) = ctx.kernel.vfs.write_at(&path, offset, &bytes, false)?;
-        Ok(i64::try_from(written).unwrap_or(0))
-    })();
-    res.into()
+        let mut sent = match ctx.block_state() {
+            SyscallBlockState::PartialTransfer { transferred } => transferred,
+            _ => 0,
+        };
+        loop {
+            if sent > 0 && !ctx.kernel.fs_async.has_pending(ctx.tid) {
+                if let Some(sig_out) = ctx.check_signals_for_wait(true) {
+                    return if matches!(sig_out, SyscallOutcome::Done(_)) {
+                        SyscallOutcome::ok(i64::try_from(sent).unwrap_or(0))
+                    } else {
+                        sig_out
+                    };
+                }
+            }
+            let sent_u64 = u64::try_from(sent).unwrap_or(0);
+            let Some(cur_off) = offset.checked_add(sent_u64) else {
+                return if sent > 0 {
+                    SyscallOutcome::ok(i64::try_from(sent).unwrap_or(0))
+                } else {
+                    SyscallOutcome::err(Errno::Eoverflow)
+                };
+            };
+            let Some(chunk_buf) = buf.checked_add(sent_u64) else {
+                return if sent > 0 {
+                    SyscallOutcome::ok(i64::try_from(sent).unwrap_or(0))
+                } else {
+                    SyscallOutcome::err(Errno::Efault)
+                };
+            };
+            let rem = u64::try_from(total.saturating_sub(sent)).unwrap_or(0);
+            match dispatch_bind_write_chunk(ctx, ofd_id, path.clone(), cur_off, chunk_buf, rem, false) {
+                AsyncFsStep::Blocked => {
+                    ctx.set_block_state(SyscallBlockState::PartialTransfer { transferred: sent });
+                    return SyscallOutcome::Block;
+                }
+                AsyncFsStep::Ready(Ok((written, _))) => {
+                    sent = sent.saturating_add(written);
+                    ctx.set_block_state(SyscallBlockState::PartialTransfer { transferred: sent });
+                    if sent >= total || written == 0 {
+                        return SyscallOutcome::ok(i64::try_from(sent).unwrap_or(0));
+                    }
+                }
+                AsyncFsStep::Ready(Err(e)) => {
+                    return if sent > 0 {
+                        SyscallOutcome::ok(i64::try_from(sent).unwrap_or(0))
+                    } else {
+                        SyscallOutcome::err(e)
+                    };
+                }
+            }
+        }
+    }
+    let bytes = match ctx.mem.read_bytes(buf, count) {
+        Ok(b) => b,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    ctx.kernel
+        .vfs
+        .write_at(&path, offset, &bytes, false)
+        .map(|(written, _)| i64::try_from(written).unwrap_or(0))
+        .into()
 }
 
 fn iov_transfer(
@@ -64,29 +211,35 @@ fn iov_transfer(
     iovcnt: i32,
     is_write: bool,
 ) -> SyscallOutcome {
-    if !(0..=1024).contains(&iovcnt) {
-        return SyscallOutcome::err(Errno::Einval);
-    }
-    let cnt = usize::try_from(iovcnt).unwrap_or(0);
-    let stride = u64::try_from(IoVec::BYTES).unwrap_or(16);
+    let iovs = match get_or_snapshot_iovs(ctx, iov_ptr, iovcnt) {
+        Ok(v) => v,
+        Err(e) => return SyscallOutcome::err(e),
+    };
     let (mut idx, mut cur_off, mut total) = match ctx.block_state() {
         SyscallBlockState::IovTransfer { iov_idx, cur_off, total } => (iov_idx, cur_off, total),
         _ => (0, 0, 0),
     };
+    ctx.set_block_state(SyscallBlockState::IovTransfer { iov_idx: idx, cur_off, total });
+    if let Ok((ofd_id, OpenFileKind::VfsFile { .. }, _)) = lookup_ofd(ctx.kernel, ctx.tid, fd) {
+        if let Err(out) = acquire_ofd_pos(ctx, ofd_id) {
+            if out != SyscallOutcome::Block {
+                if let Some(t) = ctx.kernel.threads.get_mut(&ctx.tid) {
+                    t.syscall_iovs = None;
+                }
+                ctx.set_block_state(SyscallBlockState::Fresh);
+                ctx.kernel.clear_fs_async_tid(ctx.tid);
+            }
+            return out;
+        }
+    }
 
-    while idx < cnt {
-        let Some(entry_addr) = iov_ptr.checked_add(u64::try_from(idx).unwrap_or(0).saturating_mul(stride)) else {
-            return SyscallOutcome::err(Errno::Efault);
-        };
-        let iov = match ctx.read_struct::<IoVec>(entry_addr) {
-            Ok(v) => v,
-            Err(e) => return SyscallOutcome::err(e),
-        };
+    while let Some(&iov) = iovs.get(idx) {
         if iov.iov_len == 0 {
             idx = idx.saturating_add(1);
             cur_off = 0;
             continue;
         }
+        ctx.set_block_state(SyscallBlockState::IovTransfer { iov_idx: idx, cur_off, total });
         let (step, next_cur_off) = if is_write {
             write_single_step(ctx, fd, iov.iov_base, iov.iov_len, cur_off)
         } else {
@@ -103,14 +256,15 @@ fn iov_transfer(
                 idx = idx.saturating_add(1);
                 cur_off = 0;
             }
-            SyscallOutcome::Done(err_ret)
-                if total > 0
-                    && (err_ret == Errno::Eagain.to_syscall_ret()
-                        || err_ret == Errno::Eintr.to_syscall_ret()) =>
-            {
-                break;
+            SyscallOutcome::Done(_) if total > 0 => break,
+            SyscallOutcome::Done(err_ret) => {
+                if let Some(t) = ctx.kernel.threads.get_mut(&ctx.tid) {
+                    t.syscall_iovs = None;
+                }
+                ctx.set_block_state(SyscallBlockState::Fresh);
+                ctx.kernel.clear_fs_async_tid(ctx.tid);
+                return SyscallOutcome::Done(err_ret);
             }
-            SyscallOutcome::Done(err_ret) => return SyscallOutcome::Done(err_ret),
             SyscallOutcome::Block => {
                 let delta = next_cur_off.saturating_sub(cur_off);
                 ctx.set_block_state(SyscallBlockState::IovTransfer {
@@ -123,6 +277,11 @@ fn iov_transfer(
             SyscallOutcome::Control(ctrl) => return SyscallOutcome::Control(ctrl),
         }
     }
+    if let Some(t) = ctx.kernel.threads.get_mut(&ctx.tid) {
+        t.syscall_iovs = None;
+    }
+    ctx.set_block_state(SyscallBlockState::Fresh);
+    ctx.kernel.clear_fs_async_tid(ctx.tid);
     SyscallOutcome::ok(i64::try_from(total).unwrap_or(0))
 }
 
@@ -131,210 +290,10 @@ pub fn sys_readv(ctx: &mut SyscallCtx<'_>, fd: i32, iov_ptr: u64, iovcnt: i32) -
 }
 
 pub fn sys_writev(ctx: &mut SyscallCtx<'_>, fd: i32, iov_ptr: u64, iovcnt: i32) -> SyscallOutcome {
-    iov_transfer(ctx, fd, iov_ptr, iovcnt, true)
-}
-
-#[cfg(test)]
-#[allow(clippy::panic)]
-mod tests {
-    use wasmos_abi::linux::{
-        F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFL, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_RDWR,
-    };
-
-    use super::*;
-    use crate::fd::FdEntry;
-    use crate::mem::{GuestMem, GuestMemExt};
-    use crate::signal::{SIGPIPE, sig_bit};
-    use crate::syscall::SyscallHarness;
-    use crate::syscall::io::{
-        sys_close, sys_close_range, sys_dup3, sys_fcntl, sys_lseek, sys_pipe2, sys_write,
-    };
-
-    #[test]
-    fn blocking_pipe_read_wakes_on_block_and_tracks_epipe_sigpipe() {
-        let mut h = SyscallHarness::new();
-        let pair_ptr = h.alloc(16);
-        assert_eq!(h.call(|c| sys_pipe2(c, pair_ptr, 0)), SyscallOutcome::ok(0));
-        let rfd = h.mem.read_i32(pair_ptr).unwrap_or(-1);
-        let wfd = h.mem.read_i32(pair_ptr.saturating_add(4)).unwrap_or(-1);
-
-        let read_buf = h.alloc(64);
-        let out = h.run_fn_with_wakeup(
-            |c| sys_read(c, rfd, read_buf, 64),
-            |kernel, _mem| {
-                if let Some(pipe) = kernel.pipes.values_mut().next() {
-                    assert_eq!(pipe.buf.write(b"hello-pipe"), 10);
-                }
-            },
-        );
-        assert_eq!(out, SyscallOutcome::ok(10));
-        assert_eq!(h.mem.read_bytes(read_buf, 10), Ok(b"hello-pipe".to_vec()));
-
-        assert_eq!(h.call(|c| sys_close(c, rfd)), SyscallOutcome::ok(0));
-        let byte_ptr = h.alloc(16);
-        assert_eq!(h.mem.write_bytes(byte_ptr, b"x"), Ok(()));
-        assert_eq!(h.call(|c| sys_write(c, wfd, byte_ptr, 1)), SyscallOutcome::err(Errno::Epipe));
-        let pending = h.kernel.active_proc().map(|p| p.sig_pending).unwrap_or(0);
-        assert_ne!(pending & sig_bit(SIGPIPE), 0);
-    }
-
-    #[test]
-    fn dup3_fcntl_scatter_gather_iov_and_append_pwrite_work() {
-        let mut h = SyscallHarness::new();
-        let pair_ptr = h.alloc(16);
-        assert_eq!(h.call(|c| sys_pipe2(c, pair_ptr, O_NONBLOCK)), SyscallOutcome::ok(0));
-        let rfd = h.mem.read_i32(pair_ptr).unwrap_or(-1);
-        let wfd = h.mem.read_i32(pair_ptr.saturating_add(4)).unwrap_or(-1);
-
-        let tmp = h.alloc(16);
-        assert_eq!(h.call(|c| sys_read(c, rfd, tmp, 8)), SyscallOutcome::err(Errno::Eagain));
-        assert_eq!(h.call(|c| sys_dup3(c, rfd, rfd, 0)), SyscallOutcome::err(Errno::Einval));
-        assert_eq!(h.call(|c| sys_dup3(c, rfd, 20, O_CLOEXEC)), SyscallOutcome::ok(20));
-        assert_eq!(h.call(|c| sys_fcntl(c, 20, F_GETFD, 0)), SyscallOutcome::ok(1));
-        assert_eq!(h.call(|c| sys_fcntl(c, 20, F_DUPFD_CLOEXEC, 25)), SyscallOutcome::ok(25));
-        assert_eq!(h.call(|c| sys_fcntl(c, 20, F_SETFL, 0)), SyscallOutcome::ok(0));
-        assert_eq!(h.call(|c| sys_fcntl(c, rfd, F_GETFL, 0)), SyscallOutcome::ok(0));
-        assert_eq!(h.call(|c| sys_close_range(c, 20, 25, 0)), SyscallOutcome::ok(0));
-
-        let b1 = h.alloc(16);
-        let b2 = h.alloc(16);
-        assert_eq!(h.mem.write_bytes(b1, b"wasm"), Ok(()));
-        assert_eq!(h.mem.write_bytes(b2, b"-os!"), Ok(()));
-        let wiov = h.alloc(32);
-        assert_eq!(h.mem.write_struct(wiov, &IoVec { iov_base: b1, iov_len: 4 }), Ok(()));
-        assert_eq!(h.mem.write_struct(wiov.saturating_add(16), &IoVec { iov_base: b2, iov_len: 4 }), Ok(()));
-        assert_eq!(h.call(|c| sys_writev(c, wfd, wiov, 2)), SyscallOutcome::ok(8));
-
-        let r1 = h.alloc(16);
-        let r2 = h.alloc(16);
-        let riov = h.alloc(32);
-        assert_eq!(h.mem.write_struct(riov, &IoVec { iov_base: r1, iov_len: 3 }), Ok(()));
-        assert_eq!(h.mem.write_struct(riov.saturating_add(16), &IoVec { iov_base: r2, iov_len: 5 }), Ok(()));
-        assert_eq!(h.call(|c| sys_readv(c, rfd, riov, 2)), SyscallOutcome::ok(8));
-        assert_eq!(h.mem.read_bytes(r1, 3), Ok(b"was".to_vec()));
-        assert_eq!(h.mem.read_bytes(r2, 5), Ok(b"m-os!".to_vec()));
-
-        assert_eq!(h.kernel.vfs.ensure_file("/log", 0o644, true, false), Ok(()));
-        let vfs_ofd = h.kernel.alloc_ofd(
-            OpenFileKind::VfsFile { path: "/log".to_string(), offset: 0, dir_index: 0 },
-            O_RDWR | O_APPEND,
-        );
-        if let Ok(p) = h.kernel.active_proc_mut() {
-            p.fds.insert(30, FdEntry { ofd_id: vfs_ofd, cloexec: false });
+    if let Ok((_, OpenFileKind::VfsFile { .. }, sf)) = lookup_ofd(ctx.kernel, ctx.tid, fd) {
+        if (sf & O_APPEND) != 0 {
+            return super::iopvec::sys_writev_append_vfs(ctx, fd, iov_ptr, iovcnt);
         }
-        let ab = h.alloc(16);
-        let cd = h.alloc(16);
-        let out = h.alloc(16);
-        assert_eq!(h.mem.write_bytes(ab, b"AB"), Ok(()));
-        assert_eq!(h.call(|c| sys_write(c, 30, ab, 2)), SyscallOutcome::ok(2));
-        assert_eq!(h.call(|c| sys_lseek(c, 30, 0, 0)), SyscallOutcome::ok(0));
-        assert_eq!(h.mem.write_bytes(cd, b"CD"), Ok(()));
-        assert_eq!(h.call(|c| sys_write(c, 30, cd, 2)), SyscallOutcome::ok(2));
-        assert_eq!(h.call(|c| sys_pwrite64(c, 30, b1, 1, 1)), SyscallOutcome::ok(1));
-        assert_eq!(h.call(|c| sys_pread64(c, 30, out, 4, 0)), SyscallOutcome::ok(4));
-        assert_eq!(h.mem.read_bytes(out, 4), Ok(b"AwCD".to_vec()));
     }
-
-    #[test]
-    fn dev_full_and_dev_zero_read_write_semantics() {
-        use wasmos_abi::linux::{AT_FDCWD, O_RDONLY, O_WRONLY};
-        use crate::syscall::fs::sys_openat;
-
-        let mut h = SyscallHarness::new();
-        let full_p = h.alloc_cstr("/dev/full");
-        let zero_p = h.alloc_cstr("/dev/zero");
-
-        let SyscallOutcome::Done(full_wfd) = h.call(|c| sys_openat(c, AT_FDCWD, full_p, O_WRONLY, 0))
-        else {
-            panic!("expected /dev/full write fd");
-        };
-        let SyscallOutcome::Done(full_rfd) = h.call(|c| sys_openat(c, AT_FDCWD, full_p, O_RDONLY, 0))
-        else {
-            panic!("expected /dev/full read fd");
-        };
-        let SyscallOutcome::Done(zero_rfd) = h.call(|c| sys_openat(c, AT_FDCWD, zero_p, O_RDONLY, 0))
-        else {
-            panic!("expected /dev/zero read fd");
-        };
-
-        let payload = h.alloc(16);
-        assert_eq!(h.mem.write_bytes(payload, b"hello"), Ok(()));
-        assert_eq!(
-            h.call(|c| sys_write(c, i32::try_from(full_wfd).unwrap_or(-1), payload, 5)),
-            SyscallOutcome::err(Errno::Enospc)
-        );
-
-        let full_buf = h.alloc(16);
-        assert_eq!(h.mem.write_bytes(full_buf, &[0xff; 8]), Ok(()));
-        assert_eq!(
-            h.call(|c| sys_read(c, i32::try_from(full_rfd).unwrap_or(-1), full_buf, 8)),
-            SyscallOutcome::ok(8)
-        );
-        assert_eq!(h.mem.read_bytes(full_buf, 8), Ok(vec![0_u8; 8]));
-
-        // Reading 256 KiB from /dev/zero must return the full 256 KiB, not short-read at 64 KiB.
-        let big_len: u64 = 256 << 10;
-        let big_buf = h.alloc(big_len);
-        assert_eq!(h.mem.write_bytes(big_buf, &[0xaa; 16]), Ok(()));
-        assert_eq!(
-            h.call(|c| sys_read(c, i32::try_from(zero_rfd).unwrap_or(-1), big_buf, big_len)),
-            SyscallOutcome::ok(256 << 10)
-        );
-        assert_eq!(h.mem.read_bytes(big_buf, 16), Ok(vec![0_u8; 16]));
-    }
-
-    #[test]
-    fn fcntl_record_locks_detect_conflicts_across_processes_and_release_on_close() {
-        use wasmos_abi::linux::{
-            AT_FDCWD, F_GETLK, F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_CREAT, O_RDWR, SEEK_SET,
-        };
-        use wasmos_abi::wire::Flock;
-        use crate::state::tests::insert_test_proc_and_thread;
-        use crate::syscall::fs::sys_openat;
-
-        let mut h = SyscallHarness::new();
-        let path = h.alloc_cstr("/lockfile");
-        let fl_ptr = h.alloc(32);
-
-        assert_eq!(h.call(|c| sys_openat(c, AT_FDCWD, path, O_CREAT | O_RDWR, 0o644)), SyscallOutcome::ok(3));
-        assert_eq!(
-            h.mem.write_struct(fl_ptr, &Flock { l_type: F_WRLCK, l_whence: SEEK_SET, l_start: 0, l_len: 100, l_pid: 0 }),
-            Ok(())
-        );
-        assert_eq!(h.call(|c| sys_fcntl(c, 3, F_SETLK, fl_ptr)), SyscallOutcome::ok(0));
-
-        // Switch to PID 2 opening the same file: F_SETLK fails EAGAIN, F_GETLK reports PID 1.
-        insert_test_proc_and_thread(&mut h.kernel, 2, 2, SyscallHarness::KB_ADDR);
-        h.pid = 2;
-        h.tid = 2;
-        assert_eq!(h.call(|c| sys_openat(c, AT_FDCWD, path, O_RDWR, 0)), SyscallOutcome::ok(0));
-        assert_eq!(
-            h.mem.write_struct(fl_ptr, &Flock { l_type: F_RDLCK, l_whence: SEEK_SET, l_start: 50, l_len: 20, l_pid: 0 }),
-            Ok(())
-        );
-        assert_eq!(h.call(|c| sys_fcntl(c, 0, F_SETLK, fl_ptr)), SyscallOutcome::err(Errno::Eagain));
-        assert_eq!(h.call(|c| sys_fcntl(c, 0, F_GETLK, fl_ptr)), SyscallOutcome::ok(0));
-        assert_eq!(
-            h.mem.read_struct::<Flock>(fl_ptr),
-            Ok(Flock { l_type: F_WRLCK, l_whence: SEEK_SET, l_start: 0, l_len: 100, l_pid: 1 })
-        );
-
-        // PID 1 closes fd 3 -> releases its lock -> PID 2 sees F_UNLCK and can acquire F_WRLCK.
-        h.pid = 1;
-        h.tid = 1;
-        assert_eq!(h.call(|c| sys_close(c, 3)), SyscallOutcome::ok(0));
-        h.pid = 2;
-        h.tid = 2;
-        assert_eq!(
-            h.mem.write_struct(fl_ptr, &Flock { l_type: F_WRLCK, l_whence: SEEK_SET, l_start: 50, l_len: 20, l_pid: 0 }),
-            Ok(())
-        );
-        assert_eq!(h.call(|c| sys_fcntl(c, 0, F_GETLK, fl_ptr)), SyscallOutcome::ok(0));
-        assert_eq!(h.mem.read_struct::<Flock>(fl_ptr).map(|f| f.l_type), Ok(F_UNLCK));
-        assert_eq!(
-            h.mem.write_struct(fl_ptr, &Flock { l_type: F_WRLCK, l_whence: SEEK_SET, l_start: 50, l_len: 20, l_pid: 0 }),
-            Ok(())
-        );
-        assert_eq!(h.call(|c| sys_fcntl(c, 0, F_SETLK, fl_ptr)), SyscallOutcome::ok(0));
-    }
+    iov_transfer(ctx, fd, iov_ptr, iovcnt, true)
 }

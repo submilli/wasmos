@@ -21,6 +21,10 @@ pub use self::ioctl::{
 };
 pub use self::iopvec::{sys_preadv, sys_preadv2, sys_pwritev, sys_pwritev2};
 pub use self::iovec::{sys_pread64, sys_pwrite64, sys_readv, sys_writev};
+use super::fs_async::{
+    AsyncFsStep, acquire_ofd_pos, dispatch_bind_read_at, dispatch_bind_write_chunk,
+    lookup_or_pinned_ofd, lookup_or_pinned_ofd_with_wq,
+};
 use super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
 use crate::event::WaitQueue;
 use crate::fd::OpenFileKind;
@@ -28,24 +32,8 @@ use crate::signal::SIGPIPE;
 use crate::state::KernelState;
 use crate::vfs::CharDevice;
 
-pub(super) fn lookup_ofd(k: &KernelState, fd: i32) -> Result<(u64, OpenFileKind, i32), Errno> {
-    let entry = k.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?;
-    let ofd = k.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
-    Ok((entry.ofd_id, ofd.kind.clone(), ofd.status_flags))
-}
-
-fn lookup_ofd_with_wq(
-    k: &KernelState,
-    fd: i32,
-) -> Result<(u64, OpenFileKind, i32, WaitQueue), Errno> {
-    let entry = k.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?;
-    let ofd = k.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
-    Ok((
-        entry.ofd_id,
-        ofd.kind.clone(),
-        ofd.status_flags,
-        ofd.wq.clone(),
-    ))
+pub(super) fn lookup_ofd(k: &KernelState, tid: i32, fd: i32) -> Result<(u64, OpenFileKind, i32), Errno> {
+    lookup_or_pinned_ofd(k, tid, fd)
 }
 
 fn broken_pipe(ctx: &mut SyscallCtx<'_>, written: usize) -> SyscallOutcome {
@@ -58,14 +46,19 @@ fn broken_pipe(ctx: &mut SyscallCtx<'_>, written: usize) -> SyscallOutcome {
 }
 
 pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> SyscallOutcome {
-    if let Some(sig_out) = ctx.check_signals_for_wait(true) {
-        return sig_out;
+    if !ctx.kernel.fs_async.has_pending(ctx.tid) {
+        if let Some(sig_out) = ctx.check_signals_for_wait(true) {
+            let in_iov = matches!(ctx.block_state(), SyscallBlockState::IovTransfer { .. });
+            if sig_out != SyscallOutcome::Block && !in_iov { ctx.kernel.clear_fs_async_tid(ctx.tid); }
+            return sig_out;
+        }
     }
     let max_len = usize::try_from(count).unwrap_or(usize::MAX).min(1 << 20);
-    let (ofd_id, kind, status_flags, ofd_wq) = match lookup_ofd_with_wq(ctx.kernel, fd) {
-        Ok(v) => v,
-        Err(e) => return SyscallOutcome::err(e),
-    };
+    let (ofd_id, kind, status_flags, ofd_wq) =
+        match lookup_or_pinned_ofd_with_wq(ctx.kernel, ctx.tid, fd) {
+            Ok(v) => v,
+            Err(e) => return SyscallOutcome::err(e),
+        };
     if (status_flags & O_ACCMODE) == O_WRONLY {
         return SyscallOutcome::err(Errno::Ebadf);
     }
@@ -160,22 +153,49 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
             }
             val_opt
         }
-        OpenFileKind::VfsFile { ref path, offset, .. } => {
-            let view = ctx.kernel.build_proc_view();
-            let avail = usize::try_from(ctx.kernel.budget.limit().saturating_sub(ctx.kernel.budget.used()))
-                .unwrap_or(usize::MAX)
-                .max(1);
-            let out = match ctx.kernel.vfs.read_at(path, offset, max_len.min(avail), &view) {
-                Ok(b) => b,
-                Err(e) => return SyscallOutcome::err(e),
+        OpenFileKind::VfsFile { .. } => {
+            if let Err(out) = acquire_ofd_pos(ctx, ofd_id) {
+                return out;
+            }
+            let release_if_top = |c: &mut SyscallCtx<'_>| {
+                if !matches!(c.block_state(), SyscallBlockState::IovTransfer { .. }) {
+                    c.kernel.clear_fs_async_tid(c.tid);
+                }
             };
-            let n_u64 = u64::try_from(out.len()).unwrap_or(0);
+            let Some((path, offset)) = ctx.kernel.open_files.get(&ofd_id).and_then(|o| match &o.kind {
+                OpenFileKind::VfsFile { path, offset, .. } => Some((path.clone(), *offset)),
+                _ => None,
+            }) else {
+                release_if_top(ctx);
+                return SyscallOutcome::err(Errno::Ebadf);
+            };
+            let res = if ctx.kernel.vfs.is_bind_path(&path) {
+                match dispatch_bind_read_at(ctx, ofd_id, path, offset, max_len) {
+                    AsyncFsStep::Blocked => return SyscallOutcome::Block,
+                    AsyncFsStep::Ready(r) => r.map(|(b, _)| b),
+                }
+            } else {
+                let avail = usize::try_from(ctx.kernel.budget.limit().saturating_sub(ctx.kernel.budget.used())).unwrap_or(usize::MAX).max(1);
+                let view = ctx.kernel.build_proc_view();
+                ctx.kernel.vfs.read_at(&path, offset, max_len.min(avail), &view)
+            };
+            let out = match res {
+                Ok(b) => b,
+                Err(e) => { release_if_top(ctx); return SyscallOutcome::err(e); }
+            };
+            let slice = out.get(..max_len.min(out.len())).unwrap_or(&[]);
+            if let Err(e) = ctx.mem.copy_out(buf, slice) {
+                release_if_top(ctx);
+                return SyscallOutcome::err(e);
+            }
+            let n_u64 = u64::try_from(slice.len()).unwrap_or(0);
             if let Some(ofd) = ctx.kernel.open_files.get_mut(&ofd_id) {
                 if let OpenFileKind::VfsFile { offset: off_ref, .. } = &mut ofd.kind {
                     *off_ref = off_ref.saturating_add(n_u64);
                 }
             }
-            Some(out)
+            release_if_top(ctx);
+            return SyscallOutcome::ok(i64::try_from(slice.len()).unwrap_or(0));
         }
         OpenFileKind::StdoutCapture
         | OpenFileKind::StderrCapture
@@ -322,10 +342,11 @@ pub(super) fn write_single_step(
     count: u64,
     already_sent: usize,
 ) -> (SyscallOutcome, usize) {
-    let (ofd_id, kind, status_flags, ofd_wq) = match lookup_ofd_with_wq(ctx.kernel, fd) {
-        Ok(v) => v,
-        Err(e) => return (SyscallOutcome::err(e), already_sent),
-    };
+    let (ofd_id, kind, status_flags, ofd_wq) =
+        match lookup_or_pinned_ofd_with_wq(ctx.kernel, ctx.tid, fd) {
+            Ok(v) => v,
+            Err(e) => return (SyscallOutcome::err(e), already_sent),
+        };
     let acc = status_flags & O_ACCMODE;
     if acc != O_WRONLY && acc != O_RDWR {
         return (SyscallOutcome::err(Errno::Ebadf), already_sent);
@@ -338,23 +359,96 @@ pub(super) fn write_single_step(
         return write_pipe_step(ctx, pipe_id, buf, count, nonblock, already_sent);
     }
 
+    if matches!(kind, OpenFileKind::VfsFile { .. }) {
+        if let Err(out) = acquire_ofd_pos(ctx, ofd_id) {
+            return (out, already_sent);
+        }
+        let Some((path, offset)) = ctx.kernel.open_files.get(&ofd_id).and_then(|o| match &o.kind {
+            OpenFileKind::VfsFile { path, offset, .. } => Some((path.clone(), *offset)),
+            _ => None,
+        }) else {
+            return (SyscallOutcome::err(Errno::Ebadf), already_sent);
+        };
+        if ctx.kernel.vfs.is_bind_path(&path) {
+            let Ok(total) = usize::try_from(count) else {
+                return (SyscallOutcome::err(Errno::Efbig), already_sent);
+            };
+            let append = (status_flags & O_APPEND) != 0;
+            let mut sent = already_sent;
+            loop {
+                if sent > 0 && !ctx.kernel.fs_async.has_pending(ctx.tid) {
+                    if let Some(sig_out) = ctx.check_signals_for_wait(true) {
+                        return if matches!(sig_out, SyscallOutcome::Done(_)) {
+                            (SyscallOutcome::ok(i64::try_from(sent).unwrap_or(0)), sent)
+                        } else {
+                            (sig_out, sent)
+                        };
+                    }
+                }
+                let cur_off = ctx.kernel.open_files.get(&ofd_id).map_or(offset, |o| match &o.kind {
+                    OpenFileKind::VfsFile { offset: off_v, .. } => *off_v,
+                    _ => offset,
+                });
+                let Some(chunk_buf) = buf.checked_add(u64::try_from(sent).unwrap_or(0)) else {
+                    return if sent > 0 {
+                        (SyscallOutcome::ok(i64::try_from(sent).unwrap_or(0)), sent)
+                    } else {
+                        (SyscallOutcome::err(Errno::Efault), 0)
+                    };
+                };
+                let rem = u64::try_from(total.saturating_sub(sent)).unwrap_or(0);
+                match dispatch_bind_write_chunk(ctx, ofd_id, path.clone(), cur_off, chunk_buf, rem, append) {
+                    AsyncFsStep::Blocked => return (SyscallOutcome::Block, sent),
+                    AsyncFsStep::Ready(Ok((written, new_off))) => {
+                        if let Some(ofd) = ctx.kernel.open_files.get_mut(&ofd_id) {
+                            if let OpenFileKind::VfsFile { offset: off_ref, .. } = &mut ofd.kind {
+                                *off_ref = new_off;
+                            }
+                        }
+                        sent = sent.saturating_add(written);
+                        if sent >= total || written == 0 {
+                            return (SyscallOutcome::ok(i64::try_from(sent).unwrap_or(0)), sent);
+                        }
+                    }
+                    AsyncFsStep::Ready(Err(e)) => {
+                        return if sent > 0 {
+                            (SyscallOutcome::ok(i64::try_from(sent).unwrap_or(0)), sent)
+                        } else {
+                            (SyscallOutcome::err(e), 0)
+                        };
+                    }
+                }
+            }
+        }
+        let bytes = match ctx.mem.read_bytes(buf, count) {
+            Ok(b) => b,
+            Err(e) => return (SyscallOutcome::err(e), already_sent),
+        };
+        let res = ctx.kernel.vfs.write_at(&path, offset, &bytes, (status_flags & O_APPEND) != 0).map(|(_, new_off)| {
+            if let Some(ofd) = ctx.kernel.open_files.get_mut(&ofd_id) {
+                if let OpenFileKind::VfsFile { offset: off_ref, .. } = &mut ofd.kind {
+                    *off_ref = new_off;
+                }
+            }
+            i64::try_from(bytes.len()).unwrap_or(0)
+        });
+        return (res.into(), bytes.len());
+    }
+
     let bytes = match ctx.mem.read_bytes(buf, count) {
         Ok(b) => b,
         Err(e) => return (SyscallOutcome::err(e), already_sent),
     };
     let res: Result<i64, Errno> = match kind {
-        OpenFileKind::StdoutCapture => ctx
-            .kernel
-            .emit_live_output(&bytes, false, false)
-            .map(|()| i64::try_from(bytes.len()).unwrap_or(0)),
-        OpenFileKind::StderrCapture => ctx
-            .kernel
-            .emit_live_output(&bytes, true, false)
-            .map(|()| i64::try_from(bytes.len()).unwrap_or(0)),
-        OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => ctx
-            .kernel
-            .emit_live_output(&bytes, false, true)
-            .map(|()| i64::try_from(bytes.len()).unwrap_or(0)),
+        OpenFileKind::StdoutCapture => {
+            ctx.kernel.emit_live_output(&bytes, false, false).map(|()| i64::try_from(bytes.len()).unwrap_or(0))
+        }
+        OpenFileKind::StderrCapture => {
+            ctx.kernel.emit_live_output(&bytes, true, false).map(|()| i64::try_from(bytes.len()).unwrap_or(0))
+        }
+        OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => {
+            ctx.kernel.emit_live_output(&bytes, false, true).map(|()| i64::try_from(bytes.len()).unwrap_or(0))
+        }
         OpenFileKind::CharDev(CharDevice::Null | CharDevice::Zero | CharDevice::Urandom) => {
             Ok(i64::try_from(bytes.len()).unwrap_or(0))
         }
@@ -368,30 +462,15 @@ pub(super) fn write_single_step(
                 .ok_or(Errno::Einval)?;
             let wq = {
                 let efd = ctx.kernel.net.eventfds.get_mut(&efd_id).ok_or(Errno::Ebadf)?;
-                let next = efd
-                    .counter
-                    .checked_add(add_val)
-                    .filter(|&n| n != u64::MAX)
-                    .ok_or(Errno::Eagain)?;
+                let next = efd.counter.checked_add(add_val).filter(|&n| n != u64::MAX).ok_or(Errno::Eagain)?;
                 efd.counter = next;
                 efd.wq.clone()
             };
             let _ = ctx.kernel.notify_wq(&wq, POLLIN | EPOLLRDNORM);
             Ok(8)
         })(),
-        OpenFileKind::VfsFile { path, offset, .. } => (|| -> Result<i64, Errno> {
-            let (_, new_off) = ctx
-                .kernel
-                .vfs
-                .write_at(&path, offset, &bytes, (status_flags & O_APPEND) != 0)?;
-            if let Some(ofd) = ctx.kernel.open_files.get_mut(&ofd_id) {
-                if let OpenFileKind::VfsFile { offset: off_ref, .. } = &mut ofd.kind {
-                    *off_ref = new_off;
-                }
-            }
-            Ok(i64::try_from(bytes.len()).unwrap_or(0))
-        })(),
-        OpenFileKind::StdinPipe
+        OpenFileKind::VfsFile { .. }
+        | OpenFileKind::StdinPipe
         | OpenFileKind::PipeRead(_)
         | OpenFileKind::PipeWrite(_)
         | OpenFileKind::PipeRdWr(_)
@@ -411,6 +490,8 @@ pub fn sys_write(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sys
         ctx.set_block_state(SyscallBlockState::PartialTransfer {
             transferred: next_transferred,
         });
+    } else {
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
     }
     out
 }

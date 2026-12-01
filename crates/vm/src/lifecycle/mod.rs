@@ -14,7 +14,7 @@ use wasmos_kernel::mem::GuestMemory;
 use wasmos_kernel::mm::insert_free_vma;
 use wasmos_kernel::state::{ThreadEntry, ZombieChild};
 use wasmos_kernel::sync::walk_robust_list;
-use wasmos_kernel::syscall::mm::flush_shared_mmaps_range_mem;
+use wasmos_kernel::syscall::mm::{BindMmapTeardownPlan, take_bind_shared_mmap_teardown};
 use wasmtime::{ExternType, Instance, Module, Mutability, Store, Val};
 
 pub(crate) use self::exec_spawn::{exec_replace_process, spawn_new_process};
@@ -113,7 +113,7 @@ pub(super) fn build_thread_entry(
 /// Removes `pid` from [`wasmos_kernel::state::KernelState`] and [`crate::run_queue::OsRunQueue`],
 /// closes descriptors, reparents children to PID 1, records [`ZombieChild`], and wakes `wait4`
 /// after its [`ProcessVm`] has already been dropped.
-pub(super) fn finish_kernel_process(
+pub(crate) fn finish_kernel_process(
     os: &Os,
     pid: i32,
     wait_status: i32,
@@ -172,7 +172,7 @@ pub(super) fn finish_kernel_process(
 }
 
 /// Terminates a single thread (`SYS_exit` or returning from thread entry).
-pub(crate) fn finish_single_thread(
+pub(crate) async fn finish_single_thread(
     os: &Os,
     mut proc_vm: Box<ProcessVm>,
     tid: i32,
@@ -206,7 +206,7 @@ pub(crate) fn finish_single_thread(
     })?;
 
     if is_last_thread {
-        return finish_process(os, proc_vm, (exit_code & 0xff) << 8);
+        return finish_process(os, proc_vm, (exit_code & 0xff) << 8).await;
     }
 
     {
@@ -231,19 +231,28 @@ pub(crate) fn finish_single_thread(
     Ok(PostStep::Keep(proc_vm))
 }
 
-/// Tears down process `pid`, flushing `MAP_SHARED` mappings, dropping its [`ProcessVm`] and
-/// `wasmtime::Store`, closing open file descriptors, reparenting children to PID 1, and waking
-/// `wait4` (`docs/arch.md` §3.3).
-pub(crate) fn finish_process(
+/// Tears down process `pid`, flushing `MAP_SHARED` mappings (offloading host bind-mount writes),
+/// dropping its [`ProcessVm`] and `wasmtime::Store`, closing open file descriptors, reparenting
+/// children to PID 1, and waking `wait4` (`docs/arch.md` §3.3).
+pub(crate) async fn finish_process(
     os: &Os,
     mut proc_vm: Box<ProcessVm>,
     wait_status: i32,
 ) -> Result<PostStep, KernelBug> {
     let pid = proc_vm.pid;
     let mem = proc_vm.memory;
-    with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
-        let _ = flush_shared_mmaps_range_mem(kernel, slice_mem, pid, None);
+    let mut teardown = with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
+        take_bind_shared_mmap_teardown(kernel, slice_mem, pid)
     })?;
+    if let Some(prev_exec_sig) = proc_vm.take_pending_exec_teardown_done() {
+        match &mut teardown {
+            Some(plan) => plan.push_inflight_wait(prev_exec_sig),
+            None => teardown = Some(BindMmapTeardownPlan::wait_only(prev_exec_sig)),
+        }
+    }
+    if let Some(plan) = teardown {
+        return crate::teardown::offload_process_exit_teardown(proc_vm, plan, wait_status);
+    }
     drop(proc_vm);
     finish_kernel_process(os, pid, wait_status)
 }

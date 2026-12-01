@@ -222,6 +222,7 @@ pub(crate) struct LoadedDso {
     pub(crate) path: String,
     pub(crate) soname: String,
     pub(crate) wasm_bytes: Arc<[u8]>,
+    pub(crate) wasm_budget: Option<wasmos_kernel::budget::SharedBudgetGuard>,
     pub(crate) module: Module,
     pub(crate) dylink: DylinkMetadata,
     pub(crate) instance: Instance,

@@ -6,12 +6,15 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
+use wasmos_abi::linux::POLLIN;
 use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::state::{
     ExecRequest, KernelState, ProcRunState, ProcessEntry, SpawnPgid, SpawnRequest, SpawnSid,
 };
-use wasmos_kernel::syscall::mm::flush_shared_mmaps_range_mem;
+use wasmos_kernel::syscall::mm::{BindMmapTeardownPlan, take_bind_shared_mmap_teardown};
+use wasmos_kernel::vfs::OpDoneSignal;
 
 use super::build_thread_entry;
 use crate::error::{GuestFault, KernelBug};
@@ -20,6 +23,7 @@ use crate::loader::spawn_image_into_new_store;
 use crate::memory::with_os_kernel_and_mem;
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm};
+use crate::teardown::{ExecTeardownGuard, spawn_exec_old_vm_teardown};
 
 fn finish_exec_error(
     os: &Os,
@@ -51,14 +55,6 @@ pub(crate) async fn exec_replace_process(
     req: ExecRequest,
 ) -> Result<PostStep, KernelBug> {
     let pid = old_proc_vm.pid;
-    let cur_cwd = {
-        let k = os.lock_kernel()?;
-        k.processes
-            .get(&pid)
-            .ok_or(KernelBug::Invariant("missing process on execve"))?
-            .cwd
-            .clone()
-    };
 
     // 1. Construct the new VM completely while `old_proc_vm` remains intact.
     let new_module = match os.resolve_compiled_module(&req.exe_path, &req.wasm_bytes) {
@@ -75,11 +71,12 @@ pub(crate) async fn exec_replace_process(
         os,
         pid,
         &req.exe_path,
-        &cur_cwd,
+        &req.cwd,
         Arc::clone(&req.wasm_bytes),
         &new_module,
         &argv_refs,
         &env_refs,
+        &req.preloaded_dsos,
     )
     .await
     {
@@ -90,73 +87,138 @@ pub(crate) async fn exec_replace_process(
         }
     };
 
-    // 2. Point of no return: flush and drop the old VM before registering the new VM's handles so
-    //    `ProcessVm::drop` never clears `pid`'s newly registered `stack_pointer` or `memory`.
+    // 2. Point of no return: flush/detach and drop the old VM before registering the new VM's
+    //    handles so `ProcessVm::drop` never clears `pid`'s newly registered `stack_pointer`/`memory`.
     let is_dynamic = prepared.spawned.dyn_state.is_some();
+    let new_loaded_dsos = prepared.loaded_dso_pairs();
     let (kb_addr, brk_start) = (prepared.spawned.kb_addr, prepared.spawned.brk_start);
     let old_mem = old_proc_vm.memory;
-    with_os_kernel_and_mem(os, &mut old_proc_vm.store, old_mem, |kernel, slice_mem| {
-        let _ = flush_shared_mmaps_range_mem(kernel, slice_mem, pid, None);
-    })?;
-    drop(old_proc_vm);
-    let new_proc_vm = prepared.into_process_vm(os, pid, new_module);
+    let mut teardown =
+        with_os_kernel_and_mem(os, &mut old_proc_vm.store, old_mem, |kernel, slice_mem| {
+            take_bind_shared_mmap_teardown(kernel, slice_mem, pid)
+        })?;
+    if let Some(prev_exec_sig) = old_proc_vm.take_pending_exec_teardown_done() {
+        match &mut teardown {
+            Some(plan) => plan.push_inflight_wait(prev_exec_sig),
+            None => teardown = Some(BindMmapTeardownPlan::wait_only(prev_exec_sig)),
+        }
+    }
+    let pending_old_teardown = match teardown {
+        Some(plan) => {
+            old_proc_vm.detach_from_os();
+            let wq = WaitQueue::with_wake_queue(os.net_wakes().clone());
+            let done = Arc::new(AtomicBool::new(false));
+            let done_sig = OpDoneSignal::new();
+            // Enter guard BEFORE `insert_parked` removes `pid` from `running` so no sibling vCPU
+            // can observe `running_count == 0 && inflight_teardowns == 0` (`IdleDeadlock`).
+            let guard = ExecTeardownGuard::enter(
+                Arc::clone(os),
+                wq.clone(),
+                Arc::clone(&done),
+                done_sig.clone(),
+            );
+            Some((old_proc_vm, plan, wq, done, done_sig, guard))
+        }
+        None => {
+            drop(old_proc_vm);
+            None
+        }
+    };
+    let mut new_proc_vm = prepared.into_process_vm(os, pid, new_module);
+    if let Some((_, _, ref wq, ref done, ref done_sig, _)) = pending_old_teardown {
+        new_proc_vm.set_exec_teardown_barrier(wq.clone(), Arc::clone(done), done_sig.clone());
+    }
 
     // 3. Commit kernel state atomically, preserving signal mask & pending signals (`arch.md` §7.3).
-    let mut k = os.lock_kernel()?;
-    let (old_tids, cloexec_fds) = {
+    let commit_res: Result<Result<Box<ProcessVm>, Option<Box<ProcessVm>>>, KernelBug> = (|| {
+        let mut k = os.lock_kernel()?;
+        let (old_tids, cloexec_fds) = {
+            let p = k
+                .processes
+                .get(&pid)
+                .ok_or(KernelBug::Invariant("missing process on execve commit"))?;
+            let cloexec: Vec<(i32, u64)> = p
+                .fds
+                .iter()
+                .filter(|(_, e)| e.cloexec)
+                .map(|(&fd, e)| (fd, e.ofd_id))
+                .collect();
+            (p.threads.clone(), cloexec)
+        };
+        let (caller_sig_blocked, caller_sig_pending) = k
+            .threads
+            .get(&caller_tid)
+            .map_or((0, 0), |t| (t.sig_blocked, t.sig_pending));
+
+        k.sig2.prepare_exec(pid, &old_tids, caller_tid);
+        for &old_tid in &old_tids {
+            let _ = k.mark_thread_dead(old_tid);
+        }
+        for &(_, ofd_id) in &cloexec_fds {
+            k.release_ofd(ofd_id);
+        }
+
+        let new_mem_id = k.alloc_mem_id();
+        let mut main_thread =
+            build_thread_entry(pid, pid, kb_addr, None, None, caller_sig_blocked, 0);
+        main_thread.sig_pending = caller_sig_pending;
+        k.threads.insert(pid, main_thread);
+
         let p = k
             .processes
-            .get(&pid)
+            .get_mut(&pid)
             .ok_or(KernelBug::Invariant("missing process on execve commit"))?;
-        let cloexec: Vec<(i32, u64)> = p
-            .fds
-            .iter()
-            .filter(|(_, e)| e.cloexec)
-            .map(|(&fd, e)| (fd, e.ofd_id))
-            .collect();
-        (p.threads.clone(), cloexec)
+        for (fd, _) in cloexec_fds {
+            p.fds.remove(&fd);
+        }
+        p.exe_path = req.exe_path;
+        p.argv = req.argv;
+        p.env = req.env;
+        p.wasm_bytes = req.wasm_bytes;
+        p.wasm_budget = req.wasm_budget;
+        p.is_dynamic = is_dynamic;
+        p.loaded_dsos = new_loaded_dsos;
+        p.mem_id = new_mem_id;
+        p.brk_pos = brk_start;
+        p.free_vmas.clear();
+        p.mmap_tails.clear();
+        p.shared_mmaps.clear();
+        p.unmapping_vmas.clear();
+        p.sig_actions.reset_on_exec();
+        p.threads = vec![pid];
+        p.runnable_threads.clear();
+        p.group_exit_status = None;
+        if let Some((_, _, ref wq, _, _, _)) = pending_old_teardown {
+            p.run_state = ProcRunState::Parked;
+            k.block_thread(pid, &[(wq.clone(), POLLIN)], None);
+            Ok(Err(os.sched.insert_parked(new_proc_vm)))
+        } else {
+            k.enqueue_runnable(pid);
+            Ok(Ok(new_proc_vm))
+        }
+    })();
+    let displaced = match commit_res {
+        Ok(d) => d,
+        Err(bug) => {
+            if let Some((old_vm, _, _, _, _, guard)) = pending_old_teardown {
+                drop(old_vm);
+                guard.abort();
+            }
+            return Err(bug);
+        }
     };
-    let (caller_sig_blocked, caller_sig_pending) = k
-        .threads
-        .get(&caller_tid)
-        .map_or((0, 0), |t| (t.sig_blocked, t.sig_pending));
-
-    k.sig2.prepare_exec(pid, &old_tids, caller_tid);
-    for &old_tid in &old_tids {
-        let _ = k.mark_thread_dead(old_tid);
+    match (displaced, pending_old_teardown) {
+        (Ok(vm), _) => Ok(PostStep::Keep(vm)),
+        (Err(disp), Some((old_vm, plan, _, _, _, guard))) => {
+            drop(disp);
+            spawn_exec_old_vm_teardown(os, old_vm, plan, guard);
+            Ok(PostStep::Detached)
+        }
+        (Err(disp), None) => {
+            drop(disp);
+            Ok(PostStep::Detached)
+        }
     }
-    for &(_, ofd_id) in &cloexec_fds {
-        k.release_ofd(ofd_id);
-    }
-
-    let new_mem_id = k.alloc_mem_id();
-    let mut main_thread = build_thread_entry(pid, pid, kb_addr, None, None, caller_sig_blocked, 0);
-    main_thread.sig_pending = caller_sig_pending;
-    k.threads.insert(pid, main_thread);
-
-    let p = k
-        .processes
-        .get_mut(&pid)
-        .ok_or(KernelBug::Invariant("missing process on execve commit"))?;
-    for (fd, _) in cloexec_fds {
-        p.fds.remove(&fd);
-    }
-    p.exe_path = req.exe_path;
-    p.argv = req.argv;
-    p.env = req.env;
-    p.wasm_bytes = req.wasm_bytes;
-    p.is_dynamic = is_dynamic;
-    p.mem_id = new_mem_id;
-    p.brk_pos = brk_start;
-    p.free_vmas.clear();
-    p.mmap_tails.clear();
-    p.shared_mmaps.clear();
-    p.sig_actions.reset_on_exec();
-    p.threads = vec![pid];
-    p.runnable_threads.clear();
-    p.group_exit_status = None;
-    k.enqueue_runnable(pid);
-    Ok(PostStep::Keep(new_proc_vm))
 }
 
 fn finish_spawn_caller(k: &mut KernelState, parent_tid: i32, ret: i64) {
@@ -212,6 +274,7 @@ pub(crate) async fn spawn_new_process(
         &module,
         &argv_refs,
         &env_refs,
+        &image.preloaded_dsos,
     )
     .await
     {
@@ -229,6 +292,7 @@ pub(crate) async fn spawn_new_process(
     };
 
     let is_dynamic = prepared.spawned.dyn_state.is_some();
+    let child_loaded_dsos = prepared.loaded_dso_pairs();
     let (kb_addr, brk_start) = (prepared.spawned.kb_addr, prepared.spawned.brk_start);
     let (child, mem_id) = {
         let mut k = os.lock_kernel()?;
@@ -260,12 +324,15 @@ pub(crate) async fn spawn_new_process(
                 argv: image.argv,
                 env: image.env,
                 wasm_bytes: image.wasm_bytes,
+                wasm_budget: image.wasm_budget,
                 is_dynamic,
+                loaded_dsos: child_loaded_dsos,
                 mem_id,
                 brk_pos: brk_start,
                 free_vmas: BTreeMap::new(),
                 mmap_tails: BTreeMap::new(),
                 shared_mmaps: BTreeMap::new(),
+                unmapping_vmas: BTreeMap::new(),
                 fds,
                 rlim_nofile,
                 cwd,

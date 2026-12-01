@@ -3,13 +3,35 @@
 
 #![forbid(unsafe_code)]
 
+pub mod async_op;
 pub mod base;
 pub mod bind;
+pub mod bind_readdir;
+pub mod bind_walk;
 pub mod dev_proc;
 pub mod host_fs;
 pub mod overlay;
 pub mod path;
+pub mod plan;
 
+#[cfg(test)]
+mod async_edge_tests;
+#[cfg(test)]
+mod async_race_tests;
+#[cfg(test)]
+mod async_round2_io_tests;
+#[cfg(test)]
+mod async_round2_tests;
+#[cfg(test)]
+mod async_round3_tests;
+#[cfg(test)]
+mod async_round4_tests;
+#[cfg(test)]
+mod async_round5_io_tests;
+#[cfg(test)]
+mod async_round5_tests;
+#[cfg(test)]
+mod async_tests;
 #[cfg(test)]
 mod link_tests;
 #[cfg(test)]
@@ -27,10 +49,16 @@ pub use wasmos_abi::linux::{
 pub use wasmos_abi::wire::{DirEntry, KStat, encode_dirent64};
 use wasmos_abi::Errno;
 
+pub use self::async_op::{
+    BindPathPlan, BindWalkResult, FsAsyncQueue, HostFsResult, OpDoneSignal, PathPlan, PathSeg,
+    PendingBindFlush, PendingFsOp, ResolvedTargetPath,
+};
 pub use self::base::{BaseEntry, BaseImage};
+pub use self::bind::BindTable;
 pub use self::dev_proc::{CharDevice, DevFs, ProcEntrySnapshot, ProcFs, ProcNode, ProcView};
-pub use self::host_fs::{BindMount, HostEntryKind, HostFs, HostMetadata, ResolvedBind, StdHostFs};
-use self::bind::BindTable;
+pub use self::host_fs::{
+    BindMount, HostEntryKind, HostFile, HostFs, HostMetadata, ResolvedBind, StdHostFs,
+};
 pub use self::overlay::OverlayTmpFs;
 pub use self::path::{MAX_SYMLINKS, join_clean, normalize_lexical, split_parent};
 use crate::budget::MemoryBudget;
@@ -86,97 +114,15 @@ impl Vfs {
         self.binds.add_mount(norm, host_root, read_only);
     }
 
-    /// Resolves `(base_dir, raw_path)` following symlinks up to [`MAX_SYMLINKS`].
-    pub fn resolve_path(
-        &self,
-        base_dir: &str,
-        raw_path: &str,
-        follow_last: bool,
-        proc_view: &ProcView,
-    ) -> Result<String, Errno> {
-        if raw_path.is_empty() {
-            return Err(Errno::Enoent);
-        }
-        let mut symlinks_followed = 0_usize;
-        let initial = if raw_path.starts_with('/') {
-            raw_path.to_string()
-        } else if base_dir == "/" {
-            format!("/{raw_path}")
-        } else {
-            format!("{base_dir}/{raw_path}")
-        };
-        self.resolve_loop(&initial, follow_last, proc_view, &mut symlinks_followed)
-    }
-
-    fn resolve_loop(
-        &self,
-        input_path: &str,
-        follow_last: bool,
-        proc_view: &ProcView,
-        symlinks: &mut usize,
-    ) -> Result<String, Errno> {
-        let parts: Vec<&str> = input_path.split('/').filter(|s| !s.is_empty()).collect();
-        let mut cur = String::from("/");
-
-        for (idx, &seg) in parts.iter().enumerate() {
-            let is_last = idx.saturating_add(1) == parts.len();
-            if seg == "." {
-                continue;
-            }
-            if seg == ".." {
-                cur = split_parent(&cur)
-                    .map(|(p, _)| p.to_string())
-                    .unwrap_or_else(|| "/".to_string());
-                continue;
-            }
-
-            let next = join_clean(&cur, seg);
-            let should_follow = !is_last || follow_last;
-
-            if let Some(resolved) = self.binds.resolve_step(&next, should_follow, symlinks)? {
-                cur = resolved.guest_path;
-                continue;
-            }
-
-            if should_follow {
-                if let Some(link_target) = self.read_symlink_raw(&next, proc_view) {
-                    *symlinks = symlinks.saturating_add(1);
-                    if *symlinks > MAX_SYMLINKS {
-                        return Err(Errno::Eloop);
-                    }
-                    let rest = parts.get(idx.saturating_add(1)..).unwrap_or(&[]).join("/");
-                    let base = if link_target.starts_with('/') {
-                        link_target
-                    } else {
-                        join_clean(&cur, &link_target)
-                    };
-                    let combined = if rest.is_empty() {
-                        base
-                    } else {
-                        format!("{base}/{rest}")
-                    };
-                    return self.resolve_loop(&combined, follow_last, proc_view, symlinks);
-                }
-            }
-            if !is_last && self.is_existing_non_dir(&next, proc_view) {
-                return Err(Errno::Enotdir);
-            }
-            cur = next;
-        }
-        Ok(cur)
-    }
-
-    fn is_existing_non_dir(&self, norm_path: &str, proc_view: &ProcView) -> bool {
-        if ProcFs::is_proc_path(norm_path) {
-            return matches!(ProcFs::lookup(norm_path, proc_view), Ok(ProcNode::File(_)));
-        }
-        DevFs::char_device(norm_path).is_some() || self.overlay.is_non_dir(norm_path)
-    }
-
-    fn read_symlink_raw(&self, norm_path: &str, proc_view: &ProcView) -> Option<String> {
-        ProcFs::traversal_symlink(norm_path, proc_view)
-            .or_else(|| DevFs::symlink_target(norm_path))
-            .or_else(|| self.overlay.symlink_target(norm_path))
+    pub fn add_canonical_bind_mount(
+        &mut self,
+        guest_path: &str,
+        canonical_host_root: PathBuf,
+        read_only: bool,
+    ) {
+        let norm = normalize_lexical(guest_path);
+        self.overlay.ensure_dir_chain(&norm);
+        self.binds.add_canonical_mount(norm, canonical_host_root, read_only);
     }
 
     pub fn lookup(&self, norm_path: &str, proc_view: &ProcView) -> Result<ResolvedTarget, Errno> {
@@ -187,7 +133,7 @@ impl Vfs {
                 ProcNode::Symlink(s) => Ok(ResolvedTarget::ProcSymlink(s)),
             };
         }
-        if let Some(b) = self.binds.resolve_following(norm_path)? {
+        if let Some(b) = self.binds.lookup_bind(norm_path)? {
             return Ok(ResolvedTarget::HostBind {
                 mount_idx: b.mount_idx,
                 host_path: b.host_path,
@@ -210,8 +156,8 @@ impl Vfs {
         if ProcFs::is_proc_path(norm_path) {
             return ProcFs::stat(norm_path, proc_view);
         }
-        if let Some(b) = self.binds.resolve_nofollow(norm_path)? {
-            return self.binds.stat(norm_path, &b);
+        if self.binds.matches(norm_path) {
+            return self.binds.stat_path(norm_path);
         }
         if DevFs::is_builtin(norm_path) {
             return DevFs::stat(norm_path);
@@ -223,8 +169,8 @@ impl Vfs {
         if ProcFs::is_proc_path(norm_path) {
             return ProcFs::readlink(norm_path, proc_view);
         }
-        if let Some(b) = self.binds.resolve_nofollow(norm_path)? {
-            return self.binds.readlink(&b);
+        if self.binds.matches(norm_path) {
+            return self.binds.readlink_path(norm_path);
         }
         if DevFs::is_builtin(norm_path) {
             return DevFs::readlink(norm_path);
@@ -236,8 +182,8 @@ impl Vfs {
         if ProcFs::is_proc_path(norm_path) {
             return ProcFs::read_all(norm_path, proc_view);
         }
-        if let Some(b) = self.binds.resolve_following(norm_path)? {
-            return self.binds.read_all(&b);
+        if self.binds.matches(norm_path) {
+            return self.binds.read_path_all_budgeted(norm_path).map(|(v, _)| v);
         }
         if DevFs::is_builtin(norm_path) {
             return DevFs::read_all(norm_path);
@@ -250,8 +196,11 @@ impl Vfs {
         if ProcFs::is_proc_path(norm_path) {
             return ProcFs::read_all(norm_path, proc_view).map(Arc::from);
         }
-        if let Some(b) = self.binds.resolve_following(norm_path)? {
-            return self.binds.read_all(&b).map(Arc::from);
+        if self.binds.matches(norm_path) {
+            return self
+                .binds
+                .read_path_all_budgeted(norm_path)
+                .map(|(v, _)| Arc::from(v));
         }
         if DevFs::is_builtin(norm_path) {
             return DevFs::read_all(norm_path).map(Arc::from);
@@ -269,8 +218,11 @@ impl Vfs {
         if ProcFs::is_proc_path(norm_path) {
             return ProcFs::read_at(norm_path, offset, max_len, proc_view);
         }
-        if let Some(b) = self.binds.resolve_following(norm_path)? {
-            return self.binds.read_at(&b, offset, max_len);
+        if self.binds.matches(norm_path) {
+            return self
+                .binds
+                .read_path_at_budgeted(norm_path, offset, max_len)
+                .map(|(v, _)| v);
         }
         if DevFs::is_builtin(norm_path) {
             return DevFs::read_at(norm_path, offset, max_len);
@@ -316,9 +268,9 @@ impl Vfs {
         if norm_path.starts_with("/proc") {
             return Err(Errno::Eacces);
         }
-        if let Some(b) = self.binds.resolve_following(norm_path)? {
+        if self.binds.matches(norm_path) {
             let limit = self.overlay.budget_limit();
-            return self.binds.write_at(&b, offset, data, append, limit);
+            return self.binds.write_path_at(norm_path, offset, data, append, limit);
         }
         if DevFs::is_builtin(norm_path) {
             return Err(Errno::Eisdir);
@@ -330,8 +282,8 @@ impl Vfs {
         if length > self.overlay.budget_limit() {
             return Err(Errno::Enospc);
         }
-        if let Some(b) = self.binds.resolve_following(norm_path)? {
-            return self.binds.truncate(&b, length);
+        if self.binds.matches(norm_path) {
+            return self.binds.truncate_path(norm_path, length);
         }
         if DevFs::is_builtin(norm_path) {
             return Err(Errno::Eisdir);
@@ -343,8 +295,8 @@ impl Vfs {
         if norm_path.starts_with("/proc") {
             return Err(Errno::Eacces);
         }
-        if let Some(b) = self.binds.resolve_nofollow(norm_path)? {
-            return self.binds.mkdir(&b, mode);
+        if self.binds.matches(norm_path) {
+            return self.binds.mkdir_path(norm_path, mode);
         }
         if DevFs::is_builtin(norm_path) {
             return Err(Errno::Eexist);
@@ -356,12 +308,12 @@ impl Vfs {
         if norm_path == "/"
             || norm_path.starts_with("/proc")
             || norm_path.starts_with("/dev")
-            || self.binds.is_mount_root(norm_path)
+            || self.binds.is_mount_or_ancestor(norm_path)
         {
             return Err(Errno::Eperm);
         }
-        if let Some(b) = self.binds.resolve_nofollow(norm_path)? {
-            return self.binds.unlink(&b, remove_dir);
+        if self.binds.matches(norm_path) {
+            return self.binds.unlink_path(norm_path, remove_dir);
         }
         self.overlay.unlink(norm_path, remove_dir)
     }
@@ -371,7 +323,7 @@ impl Vfs {
         if norm_path == "/"
             || norm_path.starts_with("/proc")
             || norm_path.starts_with("/dev")
-            || self.binds.is_mount_root(norm_path)
+            || self.binds.is_mount_or_ancestor(norm_path)
         {
             return Err(Errno::Eperm);
         }
@@ -400,13 +352,10 @@ impl Vfs {
         if old_norm == new_norm {
             return Ok(());
         }
-        match (
-            self.binds.resolve_nofollow(old_norm)?,
-            self.binds.resolve_nofollow(new_norm)?,
-        ) {
-            (Some(b1), Some(b2)) => return self.binds.rename(&b1, &b2),
-            (Some(_), None) | (None, Some(_)) => return Err(Errno::Exdev),
-            (None, None) => {}
+        match (self.binds.matches(old_norm), self.binds.matches(new_norm)) {
+            (true, true) => return self.binds.rename_paths(old_norm, new_norm),
+            (true, false) | (false, true) => return Err(Errno::Exdev),
+            (false, false) => {}
         }
         if DevFs::is_builtin(old_norm) || DevFs::is_builtin(new_norm) {
             return Err(Errno::Eperm);
@@ -418,8 +367,8 @@ impl Vfs {
         if link_norm.starts_with("/proc") {
             return Err(Errno::Eacces);
         }
-        if let Some(b) = self.binds.resolve_nofollow(link_norm)? {
-            return self.binds.symlink(target, &b);
+        if self.binds.matches(link_norm) {
+            return self.binds.symlink_path(target, link_norm);
         }
         if DevFs::is_builtin(link_norm) {
             return Err(Errno::Eexist);
@@ -437,13 +386,10 @@ impl Vfs {
         {
             return Err(Errno::Eperm);
         }
-        match (
-            self.binds.resolve_nofollow(old_norm)?,
-            self.binds.resolve_nofollow(new_norm)?,
-        ) {
-            (Some(b1), Some(b2)) => return self.binds.link(&b1, &b2),
-            (Some(_), None) | (None, Some(_)) => return Err(Errno::Exdev),
-            (None, None) => {}
+        match (self.binds.matches(old_norm), self.binds.matches(new_norm)) {
+            (true, true) => return self.binds.link_paths(old_norm, new_norm),
+            (true, false) | (false, true) => return Err(Errno::Exdev),
+            (false, false) => {}
         }
         if DevFs::is_builtin(old_norm) || DevFs::is_builtin(new_norm) {
             return Err(Errno::Eperm);
@@ -452,8 +398,8 @@ impl Vfs {
     }
 
     pub fn chmod(&mut self, norm_path: &str, new_mode: u32) -> Result<(), Errno> {
-        if let Some(b) = self.binds.resolve_following(norm_path)? {
-            return self.binds.chmod(&b);
+        if self.binds.matches(norm_path) {
+            return self.binds.chmod_path(norm_path, true);
         }
         if DevFs::is_builtin(norm_path) {
             return Ok(());
@@ -470,8 +416,8 @@ impl Vfs {
         if norm_path.starts_with("/proc") {
             return Err(Errno::Eacces);
         }
-        if let Some(b) = self.binds.resolve_nofollow(norm_path)? {
-            return self.binds.chmod(&b);
+        if self.binds.matches(norm_path) {
+            return self.binds.chmod_path(norm_path, false);
         }
         if DevFs::is_builtin(norm_path) {
             return Ok(());
@@ -501,8 +447,8 @@ impl Vfs {
         if ProcFs::is_proc_path(norm_path) {
             return ProcFs::readdir(norm_path, proc_view);
         }
-        if let Some(b) = self.binds.resolve_following(norm_path)? {
-            return self.binds.readdir(norm_path, &b);
+        if self.binds.matches(norm_path) {
+            return self.binds.readdir_path(norm_path);
         }
         if DevFs::is_builtin(norm_path) {
             let mut entries = DevFs::readdir(norm_path)?;

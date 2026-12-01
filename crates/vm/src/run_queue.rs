@@ -13,17 +13,17 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::Notify;
 use wasmos_kernel::sched::{ProcRunState, VmSchedHook};
 use wasmos_kernel::state::KernelState;
 
 use crate::error::{KernelBug, VmInputEvent};
-use crate::host::is_in_host_worker;
 use crate::os::Os;
 use crate::process_vm::ProcessVm;
+pub(crate) use crate::teardown::{OsShutdownGuard, VcpuTaskGuard, VcpuTracker};
 
 /// Explicit scheduling state of a [`ProcessVm`] owned by an [`Os`] (`docs/arch.md` §4.2;
 /// `docs/arch-plan.md` M2-02).
@@ -73,6 +73,8 @@ struct OsRunQueueInner {
 pub(crate) struct OsRunQueue {
     inner: Mutex<OsRunQueueInner>,
     notify: Notify,
+    inflight_teardowns: AtomicUsize,
+    tracker: Arc<VcpuTracker>,
 }
 
 const _: fn() = || {
@@ -88,7 +90,33 @@ impl OsRunQueue {
         Arc::new(Self {
             inner: Mutex::new(OsRunQueueInner::default()),
             notify: Notify::new(),
+            inflight_teardowns: AtomicUsize::new(0),
+            tracker: VcpuTracker::new(),
         })
+    }
+
+    #[must_use]
+    pub(crate) fn tracker(&self) -> &Arc<VcpuTracker> {
+        &self.tracker
+    }
+
+    #[must_use]
+    pub(crate) fn has_inflight_teardowns(&self) -> bool {
+        self.inflight_teardowns.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn inc_inflight_teardowns(&self) {
+        self.inflight_teardowns.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn dec_inflight_teardowns(&self) {
+        self.inflight_teardowns.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn remove_running_for_teardown(&self, pid: i32) {
+        let mut g = self.lock_inner();
+        g.running.remove(&pid);
+        g.queued_order.retain(|&q| q != pid);
     }
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, OsRunQueueInner> {
@@ -322,17 +350,16 @@ impl OsRunQueue {
                     }
                     if let Some(step) = self.try_pop_next(&mut k) {
                         (PopAttempt::Ready(step), None, false, false)
-                    } else if k.processes.is_empty() {
+                    } else if k.processes.is_empty() && !self.has_inflight_teardowns() {
                         (PopAttempt::Stopped, None, false, false)
                     } else {
                         let earliest = k.earliest_deadline();
                         let net_waiters = k.net.has_active_waiters(|tid| {
-                            k.threads
-                                .get(&tid)
-                                .and_then(|t| k.processes.get(&t.pid))
-                                .is_some_and(|p| !p.stopped)
+                            k.threads.get(&tid).and_then(|t| k.processes.get(&t.pid)).is_some_and(|p| !p.stopped)
+                        }) || k.fs_async.has_active_waiters(|tid| {
+                            k.threads.get(&tid).is_some_and(|t| t.state != wasmos_kernel::sched::ThreadState::Dead)
                         });
-                        let running_vms = self.running_count() > 0;
+                        let running_vms = self.running_count() > 0 || self.has_inflight_teardowns();
                         (PopAttempt::Park, earliest, net_waiters, running_vms)
                     }
                 };
@@ -403,88 +430,5 @@ impl VmSchedHook for OsRunQueue {
         if let Some(vm) = g.queued.remove(&pid) {
             let _ = g.parked.insert(pid, vm);
         }
-    }
-}
-
-/// Coordinates deterministic reclamation of worker-pool `vcpu_loop` tasks on OS exit or mid-flight
-/// cancellation (`docs/arch-plan.md` M2-03), holding zero `Arc<Os>` references.
-pub(crate) struct VcpuTracker {
-    active: Mutex<usize>,
-    cvar: Condvar,
-}
-
-impl VcpuTracker {
-    #[must_use]
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            active: Mutex::new(0),
-            cvar: Condvar::new(),
-        })
-    }
-
-    pub(crate) fn enter(self: &Arc<Self>) -> VcpuTaskGuard {
-        let mut g = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        *g = g.saturating_add(1);
-        drop(g);
-        VcpuTaskGuard {
-            tracker: Arc::clone(self),
-        }
-    }
-
-    pub(crate) fn wait_all_exited(&self) {
-        if is_in_host_worker() {
-            return;
-        }
-        let mut g = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        while *g > 0 {
-            let (next, res) = self
-                .cvar
-                .wait_timeout(g, Duration::from_secs(5))
-                .unwrap_or_else(PoisonError::into_inner);
-            g = next;
-            if res.timed_out() {
-                break;
-            }
-        }
-    }
-}
-
-pub(crate) struct VcpuTaskGuard {
-    tracker: Arc<VcpuTracker>,
-}
-
-impl Drop for VcpuTaskGuard {
-    fn drop(&mut self) {
-        let mut g = self
-            .tracker
-            .active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *g = g.saturating_sub(1);
-        if *g == 0 {
-            self.tracker.cvar.notify_all();
-        }
-    }
-}
-
-/// RAII session guard ensuring all `Parked`, `Queued`, and worker-held [`ProcessVm`]s are dropped
-/// on exit, error, or async cancellation so `StoreData -> Arc<Os>` cycles cannot leak.
-pub(crate) struct OsShutdownGuard<'a> {
-    os: &'a Os,
-    tracker: Arc<VcpuTracker>,
-}
-
-impl<'a> OsShutdownGuard<'a> {
-    #[must_use]
-    pub(crate) const fn new(os: &'a Os, tracker: Arc<VcpuTracker>) -> Self {
-        Self { os, tracker }
-    }
-}
-
-impl Drop for OsShutdownGuard<'_> {
-    fn drop(&mut self) {
-        self.os.sched.shutdown_all();
-        self.os.engine().increment_epoch();
-        self.tracker.wait_all_exited();
     }
 }

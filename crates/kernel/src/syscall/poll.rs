@@ -212,7 +212,7 @@ pub fn sys_eventfd2(ctx: &mut SyscallCtx<'_>, initval: i32, flags: i32) -> Sysca
         let init_u32 = u32::try_from(initval.max(0)).unwrap_or(0);
         let cloexec = (flags & O_CLOEXEC) != 0;
         let status = if (flags & O_NONBLOCK) != 0 { O_RDWR | O_NONBLOCK } else { O_RDWR };
-        let fd = ctx.kernel.active_proc()?.alloc_fd(0)?;
+        let fd = ctx.kernel.alloc_proc_fd(0)?;
         let efd_id = ctx.kernel.net.create_eventfd(init_u32, (flags & EFD_SEMAPHORE) != 0);
         let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::EventFd(efd_id), status);
         ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
@@ -227,7 +227,7 @@ pub fn sys_epoll_create1(ctx: &mut SyscallCtx<'_>, flags: i32) -> SyscallOutcome
             return Err(Errno::Einval);
         }
         let cloexec = (flags & O_CLOEXEC) != 0;
-        let fd = ctx.kernel.active_proc()?.alloc_fd(0)?;
+        let fd = ctx.kernel.alloc_proc_fd(0)?;
         let ep_id = ctx.kernel.net.create_epoll();
         let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::Epoll(ep_id), O_RDWR);
         ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });

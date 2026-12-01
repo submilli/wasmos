@@ -14,6 +14,7 @@ use wasmos_abi::linux::{
 };
 use wasmos_abi::wire::{IfConf, IfReq, Termios, WinSize};
 
+use crate::syscall::fs_async::{AsyncFsStep, dispatch_bind_stat, lookup_or_pinned_ofd};
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
 use crate::fd::{
     FdEntry, FdOps, MAX_FD_TABLE_SIZE, OpenFileKind, PIPE_CAPACITY_BYTES, PipeChannel,
@@ -28,7 +29,7 @@ pub fn sys_dup(ctx: &mut SyscallCtx<'_>, oldfd: i32, min_fd: i32, cloexec: bool)
         let (ofd_id, newfd) = {
             let p = ctx.kernel.active_proc()?;
             let ofd_id = p.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
-            (ofd_id, p.alloc_fd(min_fd)?)
+            (ofd_id, ctx.kernel.alloc_proc_fd(min_fd)?)
         };
         ctx.kernel.retain_ofd(ofd_id);
         ctx.kernel.active_proc_mut()?.fds.insert(newfd, FdEntry { ofd_id, cloexec });
@@ -46,9 +47,12 @@ pub fn sys_dup3(ctx: &mut SyscallCtx<'_>, oldfd: i32, newfd: i32, flags: i32) ->
         if oldfd == newfd || (flags & !O_CLOEXEC) != 0 {
             return Err(Errno::Einval);
         }
+        let pid = ctx.kernel.current_pid;
+        if ctx.kernel.fs_async.is_proc_fd_reserved(pid, newfd) {
+            return Err(Errno::Ebusy);
+        }
         let ofd_id = ctx.kernel.active_proc()?.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
         ctx.kernel.retain_ofd(ofd_id);
-        let pid = ctx.kernel.current_pid;
         if let Some(prev) = ctx.kernel.active_proc_mut()?.fds.remove(&newfd) {
             ctx.kernel.release_locks_on_fd_close(pid, prev.ofd_id);
             ctx.kernel.release_ofd(prev.ofd_id);
@@ -156,9 +160,8 @@ pub fn sys_pipe2(ctx: &mut SyscallCtx<'_>, fds_ptr: u64, flags: i32) -> SyscallO
         let nonblock = flags & O_NONBLOCK;
         let _ = ctx.mem.check_access(fds_ptr, 8, true)?;
         let (rfd, wfd) = {
-            let p = ctx.kernel.active_proc()?;
-            let rfd = p.alloc_fd(0)?;
-            (rfd, p.alloc_fd(rfd.saturating_add(1))?)
+            let rfd = ctx.kernel.alloc_proc_fd(0)?;
+            (rfd, ctx.kernel.alloc_proc_fd(rfd.saturating_add(1))?)
         };
         let chan = PipeChannel::new(&Arc::clone(&ctx.kernel.budget), PIPE_CAPACITY_BYTES)?;
         let pipe_id = ctx.kernel.next_pipe_id;
@@ -184,29 +187,42 @@ pub fn sys_pipe2(ctx: &mut SyscallCtx<'_>, fds_ptr: u64, flags: i32) -> SyscallO
 }
 
 pub fn sys_lseek(ctx: &mut SyscallCtx<'_>, fd: i32, off_u64: u64, whence: i32) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let off = i64::from_ne_bytes(off_u64.to_ne_bytes());
-        let (ofd_id, path, cur_off) = {
-            let ofd_id = ctx.kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
-            let ofd = ctx.kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
-            match &ofd.kind {
-                OpenFileKind::VfsFile { path, offset, .. } => (ofd_id, path.clone(), *offset),
-                OpenFileKind::CharDev(_) => return Ok(0),
-                _ => return Err(Errno::Espipe),
-            }
-        };
-        let view = ctx.kernel.build_proc_view();
-        let st = ctx.kernel.vfs.stat(&path, &view)?;
+    let off = i64::from_ne_bytes(off_u64.to_ne_bytes());
+    let ofd_id = match lookup_or_pinned_ofd(ctx.kernel, ctx.tid, fd) {
+        Ok((id, OpenFileKind::VfsFile { .. }, _)) => id,
+        Ok((_, OpenFileKind::CharDev(_), _)) => return SyscallOutcome::ok(0),
+        Ok(_) => return SyscallOutcome::err(Errno::Espipe),
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    if let Err(out) = crate::syscall::fs_async::acquire_ofd_pos(ctx, ofd_id) {
+        return out;
+    }
+    let Some((path, cur_off)) = ctx.kernel.open_files.get(&ofd_id).and_then(|o| match &o.kind {
+        OpenFileKind::VfsFile { path, offset, .. } => Some((path.clone(), *offset)),
+        _ => None,
+    }) else {
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
+        return SyscallOutcome::err(Errno::Ebadf);
+    };
+    let res: Result<i64, Errno> = (|| {
         let base_i64 = match whence {
             0 => 0_i64,
             1 => i64::try_from(cur_off).unwrap_or(0),
-            2 => st.size,
+            2 => {
+                if ctx.kernel.vfs.is_bind_path(&path) {
+                    match dispatch_bind_stat(ctx, ofd_id, path) {
+                        AsyncFsStep::Blocked => return Err(Errno::Eagain),
+                        AsyncFsStep::Ready(Ok(st)) => st.size,
+                        AsyncFsStep::Ready(Err(e)) => return Err(e),
+                    }
+                } else {
+                    let view = ctx.kernel.build_proc_view();
+                    ctx.kernel.vfs.stat(&path, &view)?.size
+                }
+            }
             _ => return Err(Errno::Einval),
         };
-        let next_i64 = base_i64.checked_add(off).ok_or(Errno::Einval)?;
-        if next_i64 < 0 {
-            return Err(Errno::Einval);
-        }
+        let next_i64 = base_i64.checked_add(off).filter(|&v| v >= 0).ok_or(Errno::Einval)?;
         let next_u64 = u64::try_from(next_i64).unwrap_or(0);
         if let Some(ofd) = ctx.kernel.open_files.get_mut(&ofd_id) {
             if let OpenFileKind::VfsFile { offset, dir_index, .. } = &mut ofd.kind {
@@ -218,6 +234,10 @@ pub fn sys_lseek(ctx: &mut SyscallCtx<'_>, fd: i32, off_u64: u64, whence: i32) -
         }
         Ok(next_i64)
     })();
+    if whence == 2 && matches!(res, Err(Errno::Eagain)) && ctx.kernel.fs_async.has_pending(ctx.tid) {
+        return SyscallOutcome::Block;
+    }
+    ctx.kernel.clear_fs_async_tid(ctx.tid);
     res.into()
 }
 

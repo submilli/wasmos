@@ -10,7 +10,7 @@ use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::clock::{Clock, HostClock};
 use wasmos_kernel::entropy::{Entropy, HostEntropy};
 use wasmos_kernel::syscall::process::resolve_executable_or_shebang;
-use wasmos_kernel::vfs::{ProcView, Vfs};
+use wasmos_kernel::vfs::{HostFs, ProcView, StdHostFs, Vfs};
 use wasmtime::Module;
 
 use crate::error::{GuestFault, KernelError, RunOutput, VmInputEvent, VmRunConfig};
@@ -33,6 +33,7 @@ pub struct WasmOs {
     pub(crate) bin_bytes: BTreeMap<String, Arc<[u8]>>,
     pub(crate) entropy: Arc<dyn Entropy>,
     pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) host_fs: Arc<dyn HostFs>,
     active_os: Mutex<Option<Weak<Os>>>,
 }
 
@@ -85,6 +86,7 @@ impl WasmOs {
             bin_bytes: BTreeMap::new(),
             entropy: Arc::new(HostEntropy),
             clock: Arc::new(HostClock::new()),
+            host_fs: Arc::new(StdHostFs),
             active_os: Mutex::new(None),
         }
     }
@@ -138,6 +140,13 @@ impl WasmOs {
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Override the host filesystem backend used for sandboxed bind mounts.
+    #[must_use]
+    pub fn with_host_fs(mut self, host_fs: Arc<dyn HostFs>) -> Self {
+        self.host_fs = host_fs;
         self
     }
 
@@ -254,11 +263,6 @@ impl WasmOs {
         for (p, bytes) in &self.bin_bytes {
             config.base_image.insert_file(p, 0o755, Arc::clone(bytes));
         }
-        let mut vfs_probe = Vfs::from_base_image(&config.base_image, Arc::clone(&self.budget));
-        for b in &config.binds {
-            vfs_probe.add_bind_mount(&b.guest_prefix, b.host_root.clone(), b.read_only);
-        }
-
         let raw_prog = config
             .argv
             .first()
@@ -271,20 +275,86 @@ impl WasmOs {
             uptime_secs: 0,
             procs: BTreeMap::new(),
         };
-        let (resolved_exe, final_argv, wasm_bytes) = resolve_executable_or_shebang(
-            &vfs_probe,
-            &config.workdir,
-            &raw_prog,
-            &config.argv,
-            &config.env,
-            &empty_view,
-        )
-        .map_err(|errno| {
-            KernelError::Guest(GuestFault::invalid_binary(
-                errno,
-                format!("failed to resolve `{raw_prog}`"),
-            ))
-        })?;
+
+        let (resolved_exe, final_argv, wasm_bytes, wasm_budget) = if config.binds.is_empty() {
+            let vfs_probe = Vfs::with_host_fs(
+                &config.base_image,
+                Arc::clone(&self.budget),
+                Arc::clone(&self.host_fs),
+            );
+            let (exe, argv, bytes) = resolve_executable_or_shebang(
+                &vfs_probe,
+                &config.workdir,
+                &raw_prog,
+                &config.argv,
+                &config.env,
+                &empty_view,
+            )
+            .map_err(|errno| {
+                KernelError::Guest(GuestFault::invalid_binary(
+                    errno,
+                    format!("failed to resolve `{raw_prog}`"),
+                ))
+            })?;
+            (exe, argv, bytes, None)
+        } else {
+            let base_for_probe = config.base_image.clone();
+            let budget = Arc::clone(&self.budget);
+            let host_fs = Arc::clone(&self.host_fs);
+            let binds = std::mem::take(&mut config.binds);
+            let workdir = config.workdir.clone();
+            let raw_prog_cl = raw_prog.clone();
+            let argv_cl = config.argv.clone();
+            let env_cl = config.env.clone();
+            let (canon_binds, resolved) = self
+                .host
+                .worker_pool()
+                .spawn_blocking(move || {
+                    let mut vfs_probe =
+                        Vfs::with_host_fs(&base_for_probe, Arc::clone(&budget), Arc::clone(&host_fs));
+                    let mut canon = Vec::with_capacity(binds.len());
+                    for mut b in binds {
+                        b.host_root = host_fs.canonicalize(&b.host_root).unwrap_or(b.host_root);
+                        vfs_probe.add_canonical_bind_mount(
+                            &b.guest_prefix,
+                            b.host_root.clone(),
+                            b.read_only,
+                        );
+                        canon.push(b);
+                    }
+                    let (exe, argv, bytes) = resolve_executable_or_shebang(
+                        &vfs_probe,
+                        &workdir,
+                        &raw_prog_cl,
+                        &argv_cl,
+                        &env_cl,
+                        &empty_view,
+                    )?;
+                    let guard = if vfs_probe.is_bind_path(&exe) {
+                        let len_u64 = u64::try_from(bytes.len()).map_err(|_| Errno::Enomem)?;
+                        Some(wasmos_kernel::budget::SharedBudgetGuard(Arc::new(
+                            budget.try_reserve(len_u64)?,
+                        )))
+                    } else {
+                        None
+                    };
+                    Ok::<_, Errno>((canon, (exe, argv, bytes, guard)))
+                })
+                .await
+                .map_err(|_| {
+                    KernelError::Bug(crate::error::KernelBug::Invariant(
+                        "blocking boot VFS probe task panicked",
+                    ))
+                })?
+                .map_err(|errno| {
+                    KernelError::Guest(GuestFault::invalid_binary(
+                        errno,
+                        format!("failed to resolve `{raw_prog}`"),
+                    ))
+                })?;
+            config.binds = canon_binds;
+            resolved
+        };
 
         let (root_module, _) = self.host.compile_cached_arc(&wasm_bytes)?;
         let argv_refs: Vec<&str> = final_argv.iter().map(String::as_str).collect();
@@ -293,6 +363,7 @@ impl WasmOs {
         self.run_module_with_vfs(SessionInit {
             exe_path: &resolved_exe,
             wasm_bytes,
+            wasm_budget,
             module: root_module,
             base_image: config.base_image,
             binds: config.binds,

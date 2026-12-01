@@ -9,7 +9,9 @@
 #![forbid(unsafe_code)]
 
 pub mod dispatch;
+pub mod dso_preload;
 pub mod fs;
+pub mod fs_async;
 pub mod harness;
 pub mod io;
 pub mod mm;
@@ -18,6 +20,8 @@ pub mod poll;
 pub mod process;
 pub mod seam;
 pub mod signal;
+mod spawn_actions;
+pub mod spawn_async;
 pub mod sync;
 pub mod time_sys;
 

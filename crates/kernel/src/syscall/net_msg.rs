@@ -131,8 +131,8 @@ fn write_recv_scm_rights(
     if !rights_ofds.is_empty() && hdr.msg_control != 0 && hdr.msg_controllen >= 20 {
         let mut installed = Vec::with_capacity(rights_ofds.len());
         for ofd_id in rights_ofds {
-            if let Ok(p) = ctx.kernel.active_proc_mut() {
-                if let Ok(nfd) = p.alloc_fd(0) {
+            if let Ok(nfd) = ctx.kernel.alloc_proc_fd(0) {
+                if let Ok(p) = ctx.kernel.active_proc_mut() {
                     p.fds.insert(nfd, FdEntry { ofd_id, cloexec });
                     installed.push(nfd);
                     continue;

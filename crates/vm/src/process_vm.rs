@@ -9,9 +9,11 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
 use wasmos_kernel::state::{KernelState, ProcessEntry, ThreadEntry};
+use wasmos_kernel::vfs::OpDoneSignal;
 use wasmtime::{Extern, Global, Instance, Memory, Module, Store};
 
 use crate::backtrace::ProcessModuleEntry;
@@ -119,6 +121,8 @@ pub(crate) struct ProcessVmParts {
 pub(crate) enum PostStep {
     /// The process remains alive; return its [`ProcessVm`] to [`crate::run_queue::OsRunQueue`].
     Keep(Box<ProcessVm>),
+    /// [`ProcessVm`] was handed off to an off-vCPU teardown task (or parked awaiting old-VM flush).
+    Detached,
     /// The process terminated and its [`ProcessVm`] (and `Store`) has been dropped.
     ProcessExited { pid1_exited: bool },
 }
@@ -136,6 +140,7 @@ pub(crate) struct ProcessVm {
     pub(crate) dyn_state: Option<DynamicProcessVm>,
     threads: BTreeMap<i32, ThreadVm>,
     free_thread_instances: Vec<PooledThreadInstance>,
+    exec_teardown_barrier: Option<(WaitQueue, Arc<AtomicBool>, OpDoneSignal)>,
 }
 
 fn collect_process_modules(
@@ -191,12 +196,37 @@ impl ProcessVm {
             dyn_state: parts.dyn_state,
             threads: BTreeMap::new(),
             free_thread_instances: Vec::new(),
+            exec_teardown_barrier: None,
         }
     }
 
     pub(crate) fn sync_modules_to_os(&self) {
         let modules = collect_process_modules(&self.module, self.dyn_state.as_ref());
         self.os.set_process_modules(self.pid, modules);
+    }
+
+    pub(crate) fn set_exec_teardown_barrier(
+        &mut self,
+        wq: WaitQueue,
+        done: Arc<AtomicBool>,
+        sig: OpDoneSignal,
+    ) {
+        self.exec_teardown_barrier = Some((wq, done, sig));
+    }
+
+    pub(crate) fn poll_exec_teardown_barrier(&mut self) -> Option<(WaitQueue, Arc<AtomicBool>)> {
+        let (wq, done, _) = self.exec_teardown_barrier.as_ref()?;
+        if done.load(Ordering::Acquire) {
+            self.exec_teardown_barrier = None;
+            None
+        } else {
+            Some((wq.clone(), Arc::clone(done)))
+        }
+    }
+
+    pub(crate) fn take_pending_exec_teardown_done(&mut self) -> Option<OpDoneSignal> {
+        let (_, done, sig) = self.exec_teardown_barrier.take()?;
+        (!done.load(Ordering::Acquire) && !sig.is_done()).then_some(sig)
     }
 
     pub(crate) fn pop_pooled_thread_instance(&mut self) -> Option<PooledThreadInstance> {
@@ -247,10 +277,12 @@ impl ProcessVm {
             }
         }
     }
-}
+    #[must_use]
+    pub(crate) fn os_arc(&self) -> &Arc<Os> {
+        &self.os
+    }
 
-impl Drop for ProcessVm {
-    fn drop(&mut self) {
+    pub(crate) fn detach_from_os(&mut self) {
         let tids: Vec<i32> = self.threads.keys().copied().collect();
         for tid in tids {
             self.os.forget_thread(tid);
@@ -258,6 +290,13 @@ impl Drop for ProcessVm {
                 self.store.abort_task_fiber(fid);
             }
         }
+        self.threads.clear();
         self.os.remove_process_vm(self.pid, self.store_id);
+    }
+}
+
+impl Drop for ProcessVm {
+    fn drop(&mut self) {
+        self.detach_from_os();
     }
 }

@@ -22,7 +22,7 @@ use wasmos_kernel::state::{
     FdEntry, FutexTable, KernelState, OpenFileKind, ProcRunState, ProcessEntry, ThreadEntry,
 };
 use wasmos_kernel::tty::{Tty, WinSize};
-use wasmos_kernel::vfs::{BaseImage, BindMount, Vfs, normalize_lexical};
+use wasmos_kernel::vfs::{BaseImage, BindMount, FsAsyncQueue, Vfs, normalize_lexical};
 use wasmtime::Module;
 
 use crate::error::{KernelBug, RunOutput, VmInputEvent};
@@ -33,6 +33,7 @@ use crate::run_queue::{OsRunQueue, PopAttempt, WakeOutcome};
 pub(crate) struct SessionInit<'a> {
     pub(crate) exe_path: &'a str,
     pub(crate) wasm_bytes: Arc<[u8]>,
+    pub(crate) wasm_budget: Option<wasmos_kernel::budget::SharedBudgetGuard>,
     pub(crate) module: Module,
     pub(crate) base_image: BaseImage,
     pub(crate) binds: Vec<BindMount>,
@@ -60,6 +61,7 @@ impl<'a> SessionInit<'a> {
         Self {
             exe_path,
             wasm_bytes,
+            wasm_budget: None,
             module,
             base_image: BaseImage::new(),
             binds: Vec::new(),
@@ -102,9 +104,13 @@ fn build_vfs(
         }
         base.insert_file("/etc/resolv.conf", 0o644, resolv.into_bytes());
     }
-    let mut vfs = Vfs::from_base_image(&base, Arc::clone(&wasm_os.budget));
+    let mut vfs = Vfs::with_host_fs(
+        &base,
+        Arc::clone(&wasm_os.budget),
+        Arc::clone(&wasm_os.host_fs),
+    );
     for b in binds {
-        vfs.add_bind_mount(&b.guest_prefix, b.host_root, b.read_only);
+        vfs.add_canonical_bind_mount(&b.guest_prefix, b.host_root, b.read_only);
     }
     vfs
 }
@@ -176,6 +182,7 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
         boot_instant: wasm_os.clock.now_instant(),
         clock: Arc::clone(&wasm_os.clock),
         vfs,
+        fs_async: FsAsyncQueue::new(net_wakes.clone()),
         tty,
         tty_wq: WaitQueue::new(),
         net,
@@ -229,6 +236,7 @@ pub(crate) fn register_pid1(
     prepared: PreparedProcessVm,
 ) -> Result<(), KernelBug> {
     let is_dynamic = prepared.spawned.dyn_state.is_some();
+    let pid1_loaded_dsos = prepared.loaded_dso_pairs();
     let (kb_addr, brk_start) = (prepared.spawned.kb_addr, prepared.spawned.brk_start);
     let pid1_vm = prepared.into_process_vm(os, 1, init.module.clone());
 
@@ -247,12 +255,15 @@ pub(crate) fn register_pid1(
                 argv: init.argv.iter().map(|&a| a.to_string()).collect(),
                 env: init.env.iter().map(|&e| e.to_string()).collect(),
                 wasm_bytes: Arc::clone(&init.wasm_bytes),
+                wasm_budget: init.wasm_budget.clone(),
                 is_dynamic,
+                loaded_dsos: pid1_loaded_dsos,
                 mem_id: 1,
                 brk_pos: brk_start,
                 free_vmas: BTreeMap::new(),
                 mmap_tails: BTreeMap::new(),
                 shared_mmaps: BTreeMap::new(),
+                unmapping_vmas: BTreeMap::new(),
                 fds: root_fds,
                 rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE,
                 cwd: normalize_lexical(init.workdir),
@@ -343,7 +354,7 @@ impl Os {
                 PopAttempt::Stopped
             } else if let Some(step) = self.sched.try_pop_next(&mut k) {
                 PopAttempt::Ready(step)
-            } else if k.processes.is_empty() {
+            } else if k.processes.is_empty() && !self.sched.has_inflight_teardowns() {
                 PopAttempt::Stopped
             } else {
                 PopAttempt::Park

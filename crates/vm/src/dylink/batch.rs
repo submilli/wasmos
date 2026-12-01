@@ -273,6 +273,7 @@ async fn instantiate_batch_item(
         path: disc.path,
         soname: disc.soname,
         wasm_bytes: disc.wasm_bytes,
+        wasm_budget: disc.wasm_budget,
         module: disc.module,
         dylink: disc.dylink,
         instance,

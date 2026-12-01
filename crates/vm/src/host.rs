@@ -14,7 +14,7 @@
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -39,13 +39,35 @@ const ENGINE_ASYNC_STACK_SIZE: usize = 16 << 20;
 const ENGINE_GC_HEAP_RESERVATION: u64 = 512 << 20;
 
 thread_local! {
-    static IN_HOST_WORKER: AtomicBool = const { AtomicBool::new(false) };
+    static HOST_WORKER_POLL_DEPTH: AtomicUsize = const { AtomicUsize::new(0) };
 }
 
-/// Returns `true` when called from a thread inside a [`Host`] worker pool.
+/// RAII scope marking the current thread as actively polling a `vcpu_loop` task on a [`Host`]
+/// worker thread, so synchronous `Drop` guards never self-deadlock on the worker pool.
+pub(crate) struct HostWorkerScope;
+
+impl HostWorkerScope {
+    #[must_use]
+    pub(crate) fn enter() -> Self {
+        HOST_WORKER_POLL_DEPTH.with(|d| {
+            d.store(d.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
+        });
+        Self
+    }
+}
+
+impl Drop for HostWorkerScope {
+    fn drop(&mut self) {
+        HOST_WORKER_POLL_DEPTH.with(|d| {
+            d.store(d.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
+        });
+    }
+}
+
+/// Returns `true` when called from inside an active `vcpu_loop` poll on a [`Host`] worker thread.
 #[must_use]
 pub(crate) fn is_in_host_worker() -> bool {
-    IN_HOST_WORKER.with(|flag| flag.load(Ordering::Relaxed))
+    HOST_WORKER_POLL_DEPTH.with(|d| d.load(Ordering::Relaxed) > 0)
 }
 
 /// Default [`Host`] worker-pool thread count (`available_parallelism`, at least `2`).
@@ -243,11 +265,18 @@ impl Host {
             )));
         }
 
+        let worker_slots = Arc::new(AtomicUsize::new(workers));
+        let slots_for_name = Arc::clone(&worker_slots);
         let worker_pool = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
-            .thread_name("wasmos-worker")
-            .on_thread_start(|| {
-                IN_HOST_WORKER.with(|flag| flag.store(true, Ordering::Relaxed));
+            .thread_name_fn(move || {
+                let prev = slots_for_name
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+                if prev.is_ok() {
+                    "wasmos-worker".into()
+                } else {
+                    "wasmos-blocking".into()
+                }
             })
             .enable_all()
             .build()

@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 use wasmos_kernel::dylink::{
-    DlopenRequest, RTLD_GLOBAL, RTLD_NOLOAD, RTLD_NOW, basename_of, parent_dir_of, parse_dylink0,
-    resolve_shared_library,
+    DlopenRequest, PreloadedDsoCache, RTLD_GLOBAL, RTLD_NOLOAD, RTLD_NOW, basename_of,
+    parent_dir_of, parse_dylink0,
 };
 use wasmos_kernel::mm::{insert_free_vma, take_free_vma};
 use wasmtime::{Memory, Store};
@@ -13,7 +13,10 @@ use wasmtime::{Memory, Store};
 use super::batch::{BatchLinkConfig, DsoBatchItem, instantiate_and_link_dso_batch};
 use super::dlfcn::{write_ctors_out, write_dl_err};
 use super::reloc::zero_dirty_range;
-use super::topo::{DiscoveredDso, TopoRoot, collect_needed_topological};
+use super::topo::{
+    DiscoveredDso, PreloadedDso, TopoRoot, collect_needed_topological,
+    resolve_shared_library_async,
+};
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmError, VmResult, classify_resource_error};
 use crate::lifecycle::finish_process;
@@ -50,14 +53,19 @@ pub(crate) async fn handle_dlopen_request(
     let is_global = (req.flags & RTLD_GLOBAL) != 0;
     let is_noload = (req.flags & RTLD_NOLOAD) != 0;
 
-    if let Some((idx, handle)) = find_already_loaded(os, &proc_vm, &raw_path)? {
-        if is_global {
-            promote_dso_global_scope(&mut proc_vm, idx);
-        }
-        write_ctors_out(&mut proc_vm.store, mem, req.ctors_buf, req.ctors_cap, &[]);
-        finish_dlopen(os, tid, i64::try_from(handle).unwrap_or(1))?;
-        return Ok(PostStep::Keep(proc_vm));
-    }
+    let preloaded =
+        match probe_loaded_or_preload(os, &proc_vm, &raw_path, is_noload, &req).await? {
+            DlopenProbe::AlreadyLoaded { idx, handle } => {
+                if is_global {
+                    promote_dso_global_scope(&mut proc_vm, idx);
+                }
+                write_ctors_out(&mut proc_vm.store, mem, req.ctors_buf, req.ctors_cap, &[]);
+                finish_dlopen(os, tid, i64::try_from(handle).unwrap_or(1))?;
+                return Ok(PostStep::Keep(proc_vm));
+            }
+            DlopenProbe::NotDynamic => None,
+            DlopenProbe::Unloaded(res) => Some(res),
+        };
 
     if is_noload {
         write_ctors_out(&mut proc_vm.store, mem, req.ctors_buf, req.ctors_cap, &[]);
@@ -65,7 +73,20 @@ pub(crate) async fn handle_dlopen_request(
         return Ok(PostStep::Keep(proc_vm));
     }
 
-    let Some(discovered_res) = discover_dlopen_batch(os, &mut proc_vm, tid, &raw_path)? else {
+    let Some(preloaded_res) = preloaded else {
+        write_dl_err(
+            &mut proc_vm.store,
+            mem,
+            req.err_buf,
+            req.err_cap,
+            "Dynamic loading not supported in static binary",
+        );
+        finish_dlopen(os, tid, -1)?;
+        return Ok(PostStep::Keep(proc_vm));
+    };
+    let Some(discovered_res) =
+        discover_dlopen_batch(os, &mut proc_vm, tid, preloaded_res, &req).await?
+    else {
         write_dl_err(
             &mut proc_vm.store,
             mem,
@@ -169,24 +190,15 @@ async fn load_discovered_dlopen(
         Err(VmError::Guest(GuestFault::TrapSignal { signal, detail })) => {
             rollback_dlopen_batch(os, &mut proc_vm, dyn_state, prev, (region_base, alloc_bytes))?;
             if let Ok(mut k) = os.lock_kernel() {
-                let exe_path = k
-                    .processes
-                    .get(&pid)
-                    .map(|p| p.exe_path.clone())
-                    .unwrap_or_default();
+                let exe_path = k.processes.get(&pid).map(|p| p.exe_path.clone()).unwrap_or_default();
                 k.crashes.push(wasmos_kernel::crash::CrashReport {
-                    pid,
-                    tid,
-                    exe_path,
-                    signal,
+                    pid, tid, exe_path, signal,
                     signal_name: wasmos_kernel::crash::signal_name(signal),
                     reason: wasmos_kernel::crash::CrashReason::Other(detail),
-                    fault_address: None,
-                    frames: Vec::new(),
-                    truncated_frames: false,
+                    fault_address: None, frames: Vec::new(), truncated_frames: false,
                 });
             }
-            finish_process(os, proc_vm, i32::from(signal))
+            finish_process(os, proc_vm, i32::from(signal)).await
         }
         Err(VmError::Guest(fault)) => {
             rollback_dlopen_batch(os, &mut proc_vm, dyn_state, prev, (region_base, alloc_bytes))?;
@@ -195,9 +207,12 @@ async fn load_discovered_dlopen(
             Ok(PostStep::Keep(proc_vm))
         }
         Ok(new_indices) => {
-            let ctor_slots =
+            let (ctor_slots, all_loaded) =
                 commit_dlopen_batch(&mut proc_vm, tid, dyn_state, cur_tls_bases, &new_indices);
             proc_vm.sync_modules_to_os();
+            if let Some(p) = os.lock_kernel()?.processes.get_mut(&pid) {
+                p.loaded_dsos = all_loaded;
+            }
             write_ctors_out(&mut proc_vm.store, mem, req.ctors_buf, req.ctors_cap, &ctor_slots);
             finish_dlopen(os, tid, i64::try_from(root_handle).unwrap_or(1))?;
             Ok(PostStep::Keep(proc_vm))
@@ -235,39 +250,65 @@ fn handle_dlopen_null(
     finish_dlopen(os, tid, 1)
 }
 
-fn find_already_loaded(
+enum DlopenProbe {
+    NotDynamic,
+    AlreadyLoaded { idx: usize, handle: u64 },
+    Unloaded(Result<PreloadedDso, GuestFault>),
+}
+
+async fn probe_loaded_or_preload(
     os: &Os,
     proc_vm: &ProcessVm,
     raw_path: &str,
-) -> Result<Option<(usize, u64)>, KernelBug> {
+    is_noload: bool,
+    req: &DlopenRequest,
+) -> Result<DlopenProbe, KernelBug> {
     let Some(ds) = proc_vm.dyn_state.as_ref() else {
-        return Ok(None);
+        return Ok(DlopenProbe::NotDynamic);
     };
-    let pid = proc_vm.pid;
-    let resolved_opt = {
-        let kernel = os.lock_kernel()?;
-        let Some(p) = kernel.processes.get(&pid) else {
-            return Ok(None);
-        };
-        let view = kernel.build_proc_view_for(pid);
-        resolve_shared_library(
-            &kernel.vfs,
-            &p.cwd,
-            &ds.exe_dir,
-            &[],
-            &ds.ld_library_path,
-            raw_path,
-            &view,
-        )
-        .ok()
-        .map(|(norm, _)| norm)
-    };
-    let probe_path = resolved_opt.as_deref().unwrap_or(raw_path);
     let base = basename_of(raw_path);
-    let Some(idx) = ds.find_loaded(probe_path, base) else {
-        return Ok(None);
+    if let Some(idx) = ds.find_loaded(raw_path, base) {
+        if let Some(m) = ds.modules.get(idx) {
+            return Ok(DlopenProbe::AlreadyLoaded { idx, handle: m.handle });
+        }
+    }
+    let pid = proc_vm.pid;
+    let view_opt = {
+        let kernel = os.lock_kernel()?;
+        kernel
+            .processes
+            .contains_key(&pid)
+            .then(|| kernel.build_proc_view_for(pid))
     };
-    Ok(ds.modules.get(idx).map(|m| (idx, m.handle)))
+    let Some(view) = view_opt else {
+        return Ok(DlopenProbe::NotDynamic);
+    };
+    let main_rpaths = ds
+        .find_by_handle(1)
+        .and_then(|i| ds.modules.get(i))
+        .map_or_else(Vec::new, |m| m.dylink.rpaths.clone());
+    let resolved = resolve_shared_library_async(
+        os,
+        pid,
+        &req.cwd,
+        &ds.exe_dir,
+        &main_rpaths,
+        &ds.ld_library_path,
+        raw_path,
+        &view,
+        !is_noload,
+        &req.preloaded_dsos,
+    )
+    .await?;
+    let probe_path = resolved
+        .as_ref()
+        .map_or(raw_path, |(norm, _, _)| norm.as_str());
+    if let Some(idx) = ds.find_loaded(probe_path, base) {
+        if let Some(m) = ds.modules.get(idx) {
+            return Ok(DlopenProbe::AlreadyLoaded { idx, handle: m.handle });
+        }
+    }
+    Ok(DlopenProbe::Unloaded(resolved))
 }
 
 fn promote_dso_global_scope(proc_vm: &mut ProcessVm, idx: usize) {
@@ -283,72 +324,46 @@ fn promote_dso_global_scope(proc_vm: &mut ProcessVm, idx: usize) {
     }
 }
 
-struct DlopenSearchEnv {
-    cwd: String,
-    exe_dir: String,
+struct DlopenSearchEnv<'a> {
+    cwd: &'a str,
     ld_lib: String,
-    main_rpaths: Vec<String>,
     loaded_pairs: Vec<(String, String)>,
+    preloaded_dsos: &'a PreloadedDsoCache,
 }
 
-fn discover_dlopen_batch(
+async fn discover_dlopen_batch(
     os: &Os,
     proc_vm: &mut ProcessVm,
     tid: i32,
-    raw_path: &str,
+    preloaded: Result<PreloadedDso, GuestFault>,
+    req: &DlopenRequest,
 ) -> Result<Option<VmResult<DiscoveredDlopen>>, KernelBug> {
     let Some(ds) = proc_vm.dyn_state.as_ref() else {
         return Ok(None);
     };
-    let pid = proc_vm.pid;
-    let cwd_opt = {
-        let kernel = os.lock_kernel()?;
-        kernel.processes.get(&pid).map(|p| p.cwd.clone())
-    };
-    let Some(cwd) = cwd_opt else {
-        return Ok(None);
-    };
-    let main_rpaths = ds
-        .find_by_handle(1)
-        .and_then(|i| ds.modules.get(i))
-        .map_or_else(Vec::new, |m| m.dylink.rpaths.clone());
     let loaded_pairs = ds
         .modules
         .iter()
         .map(|m| (m.path.clone(), m.soname.clone()))
         .collect();
     let env = DlopenSearchEnv {
-        cwd,
-        exe_dir: ds.exe_dir.clone(),
+        cwd: &req.cwd,
         ld_lib: ds.ld_library_path.clone(),
-        main_rpaths,
         loaded_pairs,
+        preloaded_dsos: &req.preloaded_dsos,
     };
-    Ok(Some(discover_dlopen_inner(os, proc_vm, tid, raw_path, &env)))
+    Ok(Some(discover_dlopen_inner(os, proc_vm, tid, preloaded, &env).await))
 }
 
-fn discover_dlopen_inner(
+async fn discover_dlopen_inner(
     os: &Os,
     proc_vm: &mut ProcessVm,
     tid: i32,
-    raw_path: &str,
-    env: &DlopenSearchEnv,
+    preloaded: Result<PreloadedDso, GuestFault>,
+    env: &DlopenSearchEnv<'_>,
 ) -> VmResult<DiscoveredDlopen> {
     let pid = proc_vm.pid;
-    let (norm_path, root_vec) = {
-        let kernel = os.lock_kernel()?;
-        let view = kernel.build_proc_view_for(pid);
-        resolve_shared_library(
-            &kernel.vfs,
-            &env.cwd,
-            &env.exe_dir,
-            &env.main_rpaths,
-            &env.ld_lib,
-            raw_path,
-            &view,
-        )
-        .map_err(GuestFault::enoexec)?
-    };
+    let (norm_path, root_vec, root_budget) = preloaded?;
     let root_dylink = parse_dylink0(&root_vec)
         .map_err(|_| GuestFault::enoexec(format!("Invalid dylink.0 section in {norm_path}")))?;
     let root_mod = match os.compile_cached_arc(&root_vec) {
@@ -365,20 +380,23 @@ fn discover_dlopen_inner(
         os,
         pid,
         TopoRoot {
-            cwd: &env.cwd,
+            cwd: env.cwd,
             exe_dir: &root_dir,
             ld_library_path: &env.ld_lib,
             path: &norm_path,
             bytes: root_vec,
+            wasm_budget: root_budget,
             module: root_mod,
             dylink: root_dylink,
         },
+        env.preloaded_dsos,
         |cand_path, cand_so| {
             env.loaded_pairs
                 .iter()
                 .any(|(lp, ls)| lp == cand_path || (!cand_so.is_empty() && ls == cand_so))
         },
-    )?;
+    )
+    .await?;
     let ds = proc_vm
         .dyn_state
         .take()
@@ -455,7 +473,7 @@ fn commit_dlopen_batch(
     mut dyn_state: DynamicProcessVm,
     cur_tls_bases: Vec<i64>,
     new_indices: &[usize],
-) -> Vec<u64> {
+) -> (Vec<u64>, Vec<(String, String)>) {
     let mut ctor_slots = Vec::new();
     for &idx in new_indices {
         if let Some(m) = dyn_state.modules.get_mut(idx) {
@@ -467,9 +485,14 @@ fn commit_dlopen_batch(
             }
         }
     }
+    let all_loaded = dyn_state
+        .modules
+        .iter()
+        .map(|m| (m.path.clone(), m.soname.clone()))
+        .collect();
     if let Some(tv) = proc_vm.get_thread_mut(tid) {
         tv.dso_tls_bases = cur_tls_bases;
     }
     proc_vm.dyn_state = Some(dyn_state);
-    ctor_slots
+    (ctor_slots, all_loaded)
 }

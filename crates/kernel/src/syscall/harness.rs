@@ -24,7 +24,7 @@ use crate::net::{NetSubsystem, NetworkConfig};
 use crate::signal::{SignalActions, SignalsV2};
 use crate::state::{FutexTable, KernelState, ProcRunState, ProcessEntry, ThreadEntry, ThreadState};
 use crate::tty::Tty;
-use crate::vfs::{BaseImage, Vfs};
+use crate::vfs::{BaseImage, FsAsyncQueue, Vfs};
 
 const MAX_HARNESS_BLOCK_ITERS: usize = 1_024;
 
@@ -58,18 +58,16 @@ impl SyscallHarness {
         let clock = Arc::clone(&fake_clock) as Arc<dyn crate::clock::Clock>;
         let mut vfs = Vfs::from_base_image(&BaseImage::new(), Arc::clone(&budget));
         vfs.set_clock(Arc::clone(&clock));
+        let net_wakes = NetWakeQueue::new();
         let mut kernel = KernelState {
             budget: Arc::clone(&budget),
             boot_instant: Instant::now(),
             clock,
             vfs,
+            fs_async: FsAsyncQueue::new(net_wakes.clone()),
             tty: Tty::new(false, false),
             tty_wq: WaitQueue::new(),
-            net: NetSubsystem::new(
-                NetworkConfig::default(),
-                Arc::clone(&budget),
-                NetWakeQueue::new(),
-            ),
+            net: NetSubsystem::new(NetworkConfig::default(), Arc::clone(&budget), net_wakes),
             bin_bytes: BTreeMap::new(),
             current_pid: 1,
             current_tid: 1,
@@ -120,12 +118,15 @@ impl SyscallHarness {
                 argv: vec!["/bin/test".to_string()],
                 env: vec!["PATH=/bin".to_string()],
                 wasm_bytes: Arc::from(&b"\0asm\x01\0\0\0"[..]),
+                wasm_budget: None,
                 is_dynamic: false,
+                loaded_dsos: Vec::new(),
                 mem_id: 1,
                 brk_pos: Self::INITIAL_BRK,
                 free_vmas: BTreeMap::new(),
                 mmap_tails: BTreeMap::new(),
                 shared_mmaps: BTreeMap::new(),
+                unmapping_vmas: BTreeMap::new(),
                 fds,
                 rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE,
                 cwd: "/".to_string(),

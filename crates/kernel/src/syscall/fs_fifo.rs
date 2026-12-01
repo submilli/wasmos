@@ -8,9 +8,10 @@ use wasmos_abi::linux::{
     S_IFCHR, S_IFIFO, S_IFMT, S_IFREG, S_IFSOCK,
 };
 
-use super::super::resolve_at;
+use super::super::fs_async::{AsyncFsStep, dispatch_path_at};
 use super::super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
 use crate::fd::{FdEntry, OpenFileKind, PIPE_CAPACITY_BYTES, PipeChannel};
+use crate::vfs::HostFsResult;
 
 pub fn sys_mknodat(
     ctx: &mut SyscallCtx<'_>,
@@ -19,12 +20,37 @@ pub fn sys_mknodat(
     mode: i32,
     _dev: u64,
 ) -> SyscallOutcome {
+    let umask = match ctx.kernel.active_proc() {
+        Ok(p) => p.umask,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    let raw_mode = u32::try_from(mode).unwrap_or(0);
+    let ftype = raw_mode & S_IFMT;
+    let eff_mode = (raw_mode & 0o7777) & !umask;
+    let step = dispatch_path_at(
+        ctx,
+        dirfd,
+        path_ptr,
+        false,
+        move |binds, norm| match ftype {
+            S_IFIFO | S_IFSOCK => Err(Errno::Eopnotsupp),
+            S_IFCHR | S_IFBLK => Err(Errno::Eperm),
+            0 | S_IFREG => {
+                binds.ensure_file(&norm, false, true)?;
+                Ok(HostFsResult::Unit)
+            }
+            _ => Err(Errno::Einval),
+        },
+        |_c, norm, _view| Ok(HostFsResult::Resolved(norm)),
+    );
+    let norm = match step {
+        AsyncFsStep::Blocked => return SyscallOutcome::Block,
+        AsyncFsStep::Ready(Err(e)) => return SyscallOutcome::err(e),
+        AsyncFsStep::Ready(Ok(HostFsResult::Unit)) => return SyscallOutcome::ok(0),
+        AsyncFsStep::Ready(Ok(HostFsResult::Resolved(n))) => n,
+        AsyncFsStep::Ready(Ok(_)) => return SyscallOutcome::err(Errno::Eio),
+    };
     let res = (|| -> Result<i64, Errno> {
-        let (norm, _) = resolve_at(ctx, dirfd, path_ptr, false)?;
-        let umask = ctx.kernel.active_proc()?.umask;
-        let raw_mode = u32::try_from(mode).unwrap_or(0);
-        let ftype = raw_mode & S_IFMT;
-        let eff_mode = (raw_mode & 0o7777) & !umask;
         match ftype {
             S_IFIFO => {
                 let pipe_id = ctx.kernel.next_pipe_id;
@@ -60,34 +86,44 @@ fn finish_fifo_open(
     flags: i32,
     cloexec: bool,
 ) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let fd = ctx.kernel.active_proc()?.alloc_fd(0)?;
-        let ofd_id = ctx.kernel.alloc_ofd(kind, flags);
-        ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
-        Ok(i64::from(fd))
-    })();
-    res.into()
+    let fd = match ctx.kernel.fs_async.take_reserved_fd(ctx.tid) {
+        Some(f) => f,
+        None => match ctx.kernel.alloc_proc_fd(0) {
+            Ok(f) => f,
+            Err(e) => {
+                ctx.kernel.release_unowned_kind(&kind);
+                return SyscallOutcome::err(e);
+            }
+        },
+    };
+    if ctx.kernel.active_proc().is_err() {
+        ctx.kernel.release_unowned_kind(&kind);
+        return SyscallOutcome::err(Errno::Esrch);
+    }
+    let ofd_id = ctx.kernel.alloc_ofd(kind, flags);
+    if let Ok(p) = ctx.kernel.active_proc_mut() {
+        p.fds.insert(fd, FdEntry { ofd_id, cloexec });
+    }
+    SyscallOutcome::ok(i64::from(fd))
 }
 
-/// Resumes a thread blocked in `openat` waiting for a FIFO peer reader or writer.
-pub(super) fn resume_fifo_open(ctx: &mut SyscallCtx<'_>, flags: i32) -> Option<SyscallOutcome> {
+/// Outcome of polling an in-progress blocking FIFO `open` rendezvous.
+pub(crate) enum FifoOpenPoll {
+    Ready(OpenFileKind),
+    Blocked,
+    Interrupted(SyscallOutcome),
+}
+
+/// Polls a thread blocked in `FifoOpen` waiting for a peer reader or writer.
+pub(crate) fn poll_fifo_open(ctx: &mut SyscallCtx<'_>) -> Option<FifoOpenPoll> {
     let SyscallBlockState::FifoOpen { pipe_id, is_reader, peer_counter } = ctx.block_state() else {
         return None;
     };
-    let cloexec = (flags & O_CLOEXEC) != 0;
     if let Some(sig_out) = ctx.check_signals_for_wait(true) {
-        if let Some(pipe) = ctx.kernel.pipes.get_mut(&pipe_id) {
-            if is_reader {
-                pipe.readers = pipe.readers.saturating_sub(1);
-            } else {
-                pipe.writers = pipe.writers.saturating_sub(1);
-            }
-            let remove = !pipe.is_fifo && pipe.readers == 0 && pipe.writers == 0;
-            if remove {
-                ctx.kernel.pipes.remove(&pipe_id);
-            }
+        if sig_out != SyscallOutcome::Block {
+            ctx.kernel.cancel_fifo_open(ctx.tid);
         }
-        return Some(sig_out);
+        return Some(FifoOpenPoll::Interrupted(sig_out));
     }
 
     let Some((ready, open_wq)) = ctx.kernel.pipes.get(&pipe_id).map(|p| {
@@ -98,33 +134,36 @@ pub(super) fn resume_fifo_open(ctx: &mut SyscallCtx<'_>, flags: i32) -> Option<S
         };
         (ok, p.open_wq.clone())
     }) else {
-        return Some(SyscallOutcome::err(Errno::Enxio));
+        ctx.set_block_state(SyscallBlockState::Fresh);
+        return Some(FifoOpenPoll::Interrupted(SyscallOutcome::err(Errno::Enxio)));
     };
     if ready {
+        ctx.set_block_state(SyscallBlockState::Fresh);
         let kind = if is_reader {
             OpenFileKind::PipeRead(pipe_id)
         } else {
             OpenFileKind::PipeWrite(pipe_id)
         };
-        return Some(finish_fifo_open(ctx, kind, flags, cloexec));
+        return Some(FifoOpenPoll::Ready(kind));
     }
 
     let wait_ev = if is_reader { POLLIN } else { POLLOUT };
     ctx.set_block_state(SyscallBlockState::FifoOpen { pipe_id, is_reader, peer_counter });
-    Some(ctx.block_on_wq(&open_wq, wait_ev))
+    let _ = ctx.block_on_wq(&open_wq, wait_ev);
+    Some(FifoOpenPoll::Blocked)
 }
 
-/// Opens a resolved FIFO (`ResolvedTarget::Fifo(pipe_id)`) according to POSIX semantics.
-pub(super) fn open_fifo(
+/// Initiates a POSIX FIFO open, returning `Ok(Some(kind))` if ready immediately or `Ok(None)` if
+/// the thread is now registered on `open_wq` in [`SyscallBlockState::FifoOpen`].
+pub(crate) fn begin_fifo_open(
     ctx: &mut SyscallCtx<'_>,
     pipe_id: u32,
     flags: i32,
-    cloexec: bool,
-) -> SyscallOutcome {
+) -> Result<Option<OpenFileKind>, Errno> {
     let accmode = flags & O_ACCMODE;
     let nonblock = (flags & O_NONBLOCK) != 0;
     let Some(pipe) = ctx.kernel.pipes.get_mut(&pipe_id) else {
-        return SyscallOutcome::err(Errno::Enxio);
+        return Err(Errno::Enxio);
     };
 
     match accmode {
@@ -135,7 +174,7 @@ pub(super) fn open_fifo(
             pipe.w_counter = pipe.w_counter.saturating_add(1);
             let open_wq = pipe.open_wq.clone();
             let _ = ctx.kernel.notify_wq(&open_wq, POLLIN | POLLOUT);
-            finish_fifo_open(ctx, OpenFileKind::PipeRdWr(pipe_id), flags, cloexec)
+            Ok(Some(OpenFileKind::PipeRdWr(pipe_id)))
         }
         O_RDONLY => {
             pipe.readers = pipe.readers.saturating_add(1);
@@ -145,19 +184,20 @@ pub(super) fn open_fifo(
             let open_wq = pipe.open_wq.clone();
             let _ = ctx.kernel.notify_wq(&open_wq, POLLOUT);
             if nonblock || writers_now > 0 {
-                finish_fifo_open(ctx, OpenFileKind::PipeRead(pipe_id), flags, cloexec)
+                Ok(Some(OpenFileKind::PipeRead(pipe_id)))
             } else {
                 ctx.set_block_state(SyscallBlockState::FifoOpen {
                     pipe_id,
                     is_reader: true,
                     peer_counter,
                 });
-                ctx.block_on_wq(&open_wq, POLLIN)
+                let _ = ctx.block_on_wq(&open_wq, POLLIN);
+                Ok(None)
             }
         }
         O_WRONLY => {
             if nonblock && pipe.readers == 0 {
-                return SyscallOutcome::err(Errno::Enxio);
+                return Err(Errno::Enxio);
             }
             pipe.writers = pipe.writers.saturating_add(1);
             pipe.w_counter = pipe.w_counter.saturating_add(1);
@@ -166,17 +206,42 @@ pub(super) fn open_fifo(
             let open_wq = pipe.open_wq.clone();
             let _ = ctx.kernel.notify_wq(&open_wq, POLLIN);
             if nonblock || readers_now > 0 {
-                finish_fifo_open(ctx, OpenFileKind::PipeWrite(pipe_id), flags, cloexec)
+                Ok(Some(OpenFileKind::PipeWrite(pipe_id)))
             } else {
                 ctx.set_block_state(SyscallBlockState::FifoOpen {
                     pipe_id,
                     is_reader: false,
                     peer_counter,
                 });
-                ctx.block_on_wq(&open_wq, POLLOUT)
+                let _ = ctx.block_on_wq(&open_wq, POLLOUT);
+                Ok(None)
             }
         }
-        _ => SyscallOutcome::err(Errno::Einval),
+        _ => Err(Errno::Einval),
+    }
+}
+
+/// Resumes a thread blocked in `openat` waiting for a FIFO peer reader or writer.
+pub(super) fn resume_fifo_open(ctx: &mut SyscallCtx<'_>, flags: i32) -> Option<SyscallOutcome> {
+    let cloexec = (flags & O_CLOEXEC) != 0;
+    match poll_fifo_open(ctx)? {
+        FifoOpenPoll::Ready(kind) => Some(finish_fifo_open(ctx, kind, flags, cloexec)),
+        FifoOpenPoll::Blocked => Some(SyscallOutcome::Block),
+        FifoOpenPoll::Interrupted(out) => Some(out),
+    }
+}
+
+/// Opens a resolved FIFO (`ResolvedTarget::Fifo(pipe_id)`) according to POSIX semantics.
+pub(super) fn open_fifo(
+    ctx: &mut SyscallCtx<'_>,
+    pipe_id: u32,
+    flags: i32,
+    cloexec: bool,
+) -> SyscallOutcome {
+    match begin_fifo_open(ctx, pipe_id, flags) {
+        Ok(Some(kind)) => finish_fifo_open(ctx, kind, flags, cloexec),
+        Ok(None) => SyscallOutcome::Block,
+        Err(e) => SyscallOutcome::err(e),
     }
 }
 

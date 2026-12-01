@@ -5,10 +5,12 @@
 //! without depending on Wasmtime.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use wasmos_abi::Errno;
 
-use crate::vfs::{normalize_lexical, ProcView, Vfs};
+use crate::budget::SharedBudgetGuard;
+use crate::vfs::normalize_lexical;
 
 pub use wasmos_abi::linux::{
     DYLINK0_SECTION_NAME, RTLD_DEFAULT_HANDLE, RTLD_GLOBAL, RTLD_LAZY, RTLD_NEXT_HANDLE,
@@ -69,6 +71,18 @@ impl DylinkMetadata {
     }
 }
 
+/// Preloaded shared-library image (or `RTLD_NOLOAD` stat probe) resolved off-vCPU via
+/// `SyscallOutcome::Block` before `SyscallControl::{Spawn, Exec, Dlopen}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreloadedDsoHit {
+    pub norm_path: String,
+    pub bytes: Arc<[u8]>,
+    pub budget: Option<SharedBudgetGuard>,
+}
+
+/// Cache of `(base_dir, raw_candidate) -> Result<PreloadedDsoHit, Errno>` populated off-vCPU.
+pub type PreloadedDsoCache = BTreeMap<(String, String), Result<PreloadedDsoHit, Errno>>;
+
 /// Request queued by `SYS_dlopen` when loading a new shared object requires async instantiation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DlopenRequest {
@@ -78,6 +92,8 @@ pub struct DlopenRequest {
     pub ctors_cap: u64,
     pub err_buf: u64,
     pub err_cap: u64,
+    pub cwd: String,
+    pub preloaded_dsos: PreloadedDsoCache,
 }
 
 /// Returns `true` if `wasm` begins with `\0asm\x01\0\0\0` and contains a `dylink.0` custom section.
@@ -329,38 +345,21 @@ pub fn basename_of(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Resolves a shared library from `Vfs` following ELF / musl search order:
-/// 1. Direct/relative path if `requested` contains `'/'`
-/// 2. `rpaths` (expanding `$ORIGIN`)
-/// 3. `LD_LIBRARY_PATH` colon-separated directories
-/// 4. Default system library directories (`/lib`, `/usr/lib`, `/usr/local/lib`)
-pub fn resolve_shared_library(
-    vfs: &Vfs,
+/// Returns ordered `(base_dir, raw_path)` search candidates for a shared library request
+/// following ELF / musl order (direct path, `rpaths`, `LD_LIBRARY_PATH`, system lib dirs).
+pub fn shared_library_candidates(
     cwd: &str,
     origin_dir: &str,
     rpaths: &[String],
     ld_library_path: &str,
     requested: &str,
-    view: &ProcView,
-) -> Result<(String, std::sync::Arc<[u8]>), String> {
+) -> Result<Vec<(String, String)>, String> {
     if requested.is_empty() {
         return Err("Error loading shared library: empty path".to_string());
     }
     if requested.contains('/') {
-        let norm = vfs
-            .resolve_path(cwd, requested, true, view)
-            .map_err(|e| format!("Error loading shared library {requested}: {e:?}"))?;
-        let bytes = vfs
-            .read_shared(&norm, view)
-            .map_err(|e| format!("Error loading shared library {requested}: {e:?}"))?;
-        if !bytes.starts_with(b"\0asm") {
-            return Err(format!(
-                "Error loading shared library {requested}: Exec format error"
-            ));
-        }
-        return Ok((norm, bytes));
+        return Ok(vec![(cwd.to_string(), requested.to_string())]);
     }
-
     let mut search_dirs: Vec<String> = Vec::new();
     for rp in rpaths {
         for part in rp.split(':') {
@@ -377,25 +376,16 @@ pub fn resolve_shared_library(
     for sys_dir in ["/lib", "/usr/lib", "/usr/local/lib"] {
         search_dirs.push(sys_dir.to_string());
     }
-
+    let mut out = Vec::with_capacity(search_dirs.len());
     for dir in search_dirs {
         let candidate = if dir == "/" {
             format!("/{requested}")
         } else {
             format!("{dir}/{requested}")
         };
-        if let Ok(norm) = vfs.resolve_path("/", &candidate, true, view) {
-            if let Ok(bytes) = vfs.read_shared(&norm, view) {
-                if bytes.starts_with(b"\0asm") {
-                    return Ok((norm, bytes));
-                }
-            }
-        }
+        out.push(("/".to_string(), candidate));
     }
-
-    Err(format!(
-        "Error loading shared library {requested}: No such file or directory"
-    ))
+    Ok(out)
 }
 
 #[cfg(test)]
