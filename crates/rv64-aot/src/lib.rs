@@ -15,13 +15,15 @@
 #![forbid(unsafe_code)]
 
 mod compile;
-mod decode;
 mod elf;
 mod envelope;
 mod flow;
 mod jumptable;
 mod lower;
 mod program;
+
+// The instruction set is defined once, for this translator and for the interpreter.
+use wasmos_rv64::decode;
 
 pub use compile::{translate, Translation, FINGERPRINT};
 pub use envelope::TARGET_HEADER;

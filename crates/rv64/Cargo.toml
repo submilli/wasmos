@@ -1,0 +1,11 @@
+[package]
+name = "wasmos-rv64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RV64 instruction decoder and interpreter for the WasmOS kernel"
+
+[dependencies]
+
+[lints]
+workspace = true

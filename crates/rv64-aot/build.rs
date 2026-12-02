@@ -3,16 +3,17 @@
 //!
 //! The engine's version, Cranelift settings and configuration are covered separately by the
 //! engine's own compatibility hash. What that hash cannot see is hashed here: this crate's
-//! sources, the ABI crate (the syscall table the imports are chosen from, the kernel block
-//! layout), and the patches to the vendored engine, which keep its version number.
+//! sources, the instruction decoder it shares with the interpreter (`wasmos-rv64`), the ABI crate
+//! (the syscall table the imports are chosen from, the kernel block layout), and the patches to
+//! the vendored engine, which keep its version number.
 
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-/// Relative to this crate. The last two are absent when the crate is built outside the
+/// Relative to this crate. All but the first are absent when the crate is built outside the
 /// repository; then the crate's own sources are all there is to hash.
-const INPUTS: [&str; 3] = ["src", "../abi/src", "../../patches"];
+const INPUTS: [&str; 4] = ["src", "../rv64/src/decode", "../abi/src", "../../patches"];
 
 fn collect(path: &Path, out: &mut Vec<PathBuf>) {
     match std::fs::read_dir(path) {

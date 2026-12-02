@@ -242,6 +242,16 @@ fn resolved_dependency_graph_enforces_crate_boundaries() {
         "wasmos-abi must have zero dependencies, found: {abi_deps:?}"
     );
 
+    // The instruction set, shared by the translator and the interpreter: nothing under it.
+    let rv64_core_id = id_by_workspace_name
+        .get("wasmos-rv64")
+        .unwrap_or_else(|| panic!("missing workspace member wasmos-rv64"));
+    let rv64_core_deps = transitive_deps(rv64_core_id, &deps_by_id, &name_by_id);
+    assert!(
+        rv64_core_deps.is_empty(),
+        "wasmos-rv64 must have zero dependencies, found: {rv64_core_deps:?}"
+    );
+
     let kernel_id = id_by_workspace_name
         .get("wasmos-kernel")
         .unwrap_or_else(|| panic!("missing workspace member wasmos-kernel"));
@@ -262,8 +272,8 @@ fn resolved_dependency_graph_enforces_crate_boundaries() {
         .unwrap_or_else(|| panic!("missing workspace member wasmos-rv64-aot"));
     for dep in &transitive_deps(rv64_id, &deps_by_id, &name_by_id) {
         assert!(
-            dep != "wasmtime" && (!dep.starts_with("wasmos-") || dep == "wasmos-abi"),
-            "wasmos-rv64-aot must depend on no workspace crate but wasmos-abi, and not on the engine's runtime (found `{dep}`)"
+            dep != "wasmtime" && (!dep.starts_with("wasmos-") || dep == "wasmos-abi" || dep == "wasmos-rv64"),
+            "wasmos-rv64-aot must depend on no workspace crate but wasmos-abi and wasmos-rv64, and not on the engine's runtime (found `{dep}`)"
         );
     }
 
@@ -298,7 +308,7 @@ fn ci_workflow_runs_workspace_and_wpkg_all_targets_tests() {
     );
     // The workspace tests cover linux-x86_64 and darwin-arm64. Translated RISC-V code is
     // compiled differently on every host, so the other release hosts run its tests too.
-    for needed in ["ubuntu-24.04-arm", "windows-latest", "cargo test -p wasmos-rv64-aot", "cargo test -p wasmos-vm --test rv64_elf"] {
+    for needed in ["ubuntu-24.04-arm", "windows-latest", "cargo test -p wasmos-rv64 -p wasmos-rv64-aot", "cargo test -p wasmos-vm --test rv64_elf"] {
         assert!(ci_yml.contains(needed), "CI must run the RISC-V executable tests on every release host (`{needed}`)");
     }
 }

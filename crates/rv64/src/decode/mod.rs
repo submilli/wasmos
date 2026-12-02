@@ -1,5 +1,8 @@
 //! RV64GC instruction decoder: RV64I, M, A, F, D, C, Zicsr, Zifencei.
 //!
+//! This is the instruction set of the kernel, for code translated ahead of time and for code
+//! interpreted at run time alike. Whatever is not decoded here is [`Op::Illegal`] to both.
+//!
 //! Compressed instructions decode to the base instruction they abbreviate, so everything after
 //! the decoder sees one instruction set. `Inst::len` keeps the encoded length (2 or 4).
 

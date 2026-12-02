@@ -253,9 +253,11 @@ crates/
              task/ sched/ mm/ fs/ net/ signal/ futex/ tty/ time/ budget/ syscall/
   vm/        the Wasmtime layer: Host, process VMs, loader, fork/exec, dynamic-link
              runtime, vCPU loops, the GuestMem implementation, RV64 glue
-  rv64/      RV64GC interpreter. Pure; no Wasmtime, no kernel.
+  rv64/      the RV64GC decoder and the interpreter (8.4). Pure; no Wasmtime, no kernel,
+             no dependencies.
   rv64-aot/  ahead-of-time translator for linux/riscv64 executables (8.12). RISC-V to
-             Cranelift IR; depends on abi and the engine's compiler-side crates only.
+             Cranelift IR; depends on abi, rv64 (for the decoder) and the engine's
+             compiler-side crates only.
   hostmem/   the only unsafe crate: address-space reservations, page protection,
              shared mappings, race-tolerant copies
   caps/      host capability implementations: files, network, clock, entropy, console
@@ -515,12 +517,14 @@ For scalar prototypes this is exactly the RISC-V LP64D calling convention, so st
 
 ### 8.4 The interpreter
 
-A separate crate, `rv64`, with `#![forbid(unsafe_code)]` and no dependency on Wasmtime or the kernel.
+A separate crate, `rv64` (`wasmos-rv64`), with `#![forbid(unsafe_code)]` and no dependencies: nothing of Wasmtime or the kernel.
 
 - **ISA:** RV64IMAFDC, Zicsr restricted to the floating-point CSRs, Zifencei. Everything else is an illegal instruction (`SIGILL`).
-- **Shape:** a resumable state machine. `run(cpu, bus, budget)` executes until an event and returns it: returned to caller, `ecall`, call out to a Wasm function, budget exhausted, or fault. The VM layer handles the event and calls `run` again. The interpreter never calls back into anything.
-- **Memory:** through a `Bus` trait backed by `GuestMem`, with a small permission cache. Fetch requires execute permission, loads read, stores write. A violation is `SIGSEGV`.
-- **Floating point:** a pure-Rust port of Berkeley SoftFloat is the source of truth for rounding modes, exception flags and NaN rules. A host-float fast path can be added later under the same tests.
+- **One instruction set.** The decoder is a module of this crate, and the ahead-of-time translator ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) decodes with the same one. Code a program generates at run time and a whole RISC-V executable therefore accept exactly the same instructions. Each side dispatches on the decoded operation in a match with no default case, so an extension is added to both or the build fails; `riscv_hwprobe` and `AT_HWCAP` ([8.9](#89-what-the-guest-sees)) then have one answer that is true for both.
+- **Shape:** a resumable state machine. `run(cpu, bus, budget)` executes until an event and returns it: `ecall`, `ebreak`, budget exhausted, a fault, or control leaving RISC-V code. The last is a jump to an address below `DYN_BASE`, which the hart is told at creation: the VM layer tells a return to the Wasm caller (the return sentinel) from a call out to a Wasm table entry by the target, and after a call out continues at `ra`, as if the callee had returned. The VM layer handles the event and calls `run` again. The interpreter never calls back into anything.
+- **Precise events.** A fault leaves the hart as it was before the faulting instruction, with `pc` at it. After an `ecall`, `pc` is past the instruction. The count of completed instructions is kept on the hart; the budget is a number of instructions.
+- **Memory:** through a `Bus` trait backed by `GuestMem`, with a small permission cache. Fetch requires execute permission, loads read, stores write. A violation is `SIGSEGV`, reported with the first address that was refused. The second half of a 32-bit instruction is fetched only when the first half asks for it. Loads and stores may be misaligned.
+- **Floating point:** the host's, not a software implementation. All RISC-V code, interpreted or translated ahead of time, has the floating-point model of WebAssembly ([`abi.md` 12.5](abi.md#125-what-rv64-code-sees)): arithmetic rounds to nearest, and no exception flags accrue. NaN results are made canonical, as RISC-V requires, so a result depends neither on the host nor on which of the two ways the code ran, and the two can be compared bit for bit. This was decided on 2026-12-02 against an exact software implementation (SoftFloat). The interpreter's callers are WebAssembly programs, whose own compiled code cannot have rounding modes or flags. Translated code could only get them through software arithmetic, because compiled code has no access to the host's floating-point environment. An exact mode can be added behind the same decoder if a consumer needs one; Linear SUB-2594 is where that is revisited.
 - **Atomics:** `LR`/`SC` as a reservation plus compare-exchange against the loaded value; the reservation is cleared on preemption and on syscalls. `AMO*` are atomic read-modify-write operations on guest memory.
 - **Written for this project.** No existing Rust emulator combines complete RV64GC, exact floating point, no `unsafe`, pluggable memory and user-mode operation.
 
@@ -594,8 +598,8 @@ JITs patch code in place and commonly use writable-and-executable mappings.
 
 ### 8.10 Conformance and later work
 
-- `riscv-tests` (rv64ui, um, ua, uf, ud, uc), built against a user-mode environment, run on every change. The built binaries are committed.
-- Differential testing against the Sail and Spike reference models, and fuzzing of the decoder and executor, run in CI.
+- `riscv-tests` (rv64ui, um, ua, uf, ud, uc), built against a user-mode environment, run on every change. The built binaries are committed. The floating-point ones are built without their comparisons of the exception flags and without the cases that set a rounding mode ([8.4](#84-the-interpreter)).
+- Differential testing of the interpreter against the translator, bit for bit, and of both against the Sail and Spike reference models (exception flags and rounding modes aside), and fuzzing of the decoder and executor, run in CI.
 - **A translating tier is later work.** Cold RV64 code always starts in the interpreter (skipping one-shot Sparkplug init functions, unused Ignition handlers, and cold deopt paths) with a low hotness threshold (e.g. 16–64 hits, or backward loop branches). While interpreting, a trace recorder captures multi-block hot traces / loop regions (capped at a few hundred instructions) so that register allocation stays in host hardware registers across the loop instead of spilling at every basic-block boundary. Two compilation targets are kept open for M4-16: (1) translating hot traces to Wasm modules (zero extra TCB, heavier per-module instantiation cost, heavier still for whole executables, which are now translated ahead of time without it, see [8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) or (2) translating hot traces directly to Cranelift IR via `cranelift-codegen` into a reusable `hostmem` code slab keyed by `pc -> CompiledTrace` (fast compile & invalidation, no Wasmtime Store module bloat, explicit bounds/epoch checks). In both designs, CPU state is explicit at trace exits so preemption, `ecall`, invalidation (`riscv_flush_icache`/`fence.i`/`mprotect`), and `fork` keep working through the same dispatcher. Nothing in M4 depends on it.
 
 Guest libraries that generate code (libffi, JITs) need an "emit RV64" build flavour, because their native riscv64 ports assume the whole program is RISC-V code.
@@ -619,7 +623,7 @@ Node also creates child processes through libuv, which forks and then execs on L
 
 Sections 8.1 to 8.11 are about RISC-V code a WebAssembly program writes into its own memory at run time. A statically linked `linux/riscv64` *executable* is a different case: all of its code is known before it starts. The kernel translates it ahead of time, in the `wasmos-rv64-aot` crate, and runs the result as an ordinary process. The guest-visible contract is [`abi.md` section 16](abi.md#16-risc-v-executables).
 
-**No WebAssembly in the middle.** The translator reads RISC-V instructions and writes Cranelift IR, the register-based SSA form the engine's compiler consumes. Going through WebAssembly would force every function through a stack machine with structured control flow and then ask the compiler to undo it.
+**No WebAssembly in the middle.** The translator reads RISC-V instructions, with the decoder it shares with the interpreter ([8.4](#84-the-interpreter)), and writes Cranelift IR, the register-based SSA form the engine's compiler consumes. Going through WebAssembly would force every function through a stack machine with structured control flow and then ask the compiler to undo it.
 
 **What the engine is given.** Two things, and the engine compiles them into one module:
 
@@ -652,7 +656,7 @@ The price is in the register dataflow: a register that a loop has changed must h
 
 **Trust.** The executable comes from a guest filesystem. The translator runs in the host process and treats the file as hostile: it is `#![forbid(unsafe_code)]`, every size derived from the file is bounded, and a malformed file is `ENOEXEC`. The code it generates reaches memory only through the engine's checked accesses and the host only through the module's imports, so it can do nothing compiled WebAssembly cannot. The engine does not enforce that, though: the hook accepts any Cranelift IR. The translator is therefore part of the trusted computing base ([16](#16-security-model)), and the rule that keeps it safe is that every load and store it emits goes through the hook's bounds-checked address computation.
 
-**Not yet** (`arch-plan.md` M4-20 to M4-24): threads for RISC-V executables, code of 32 MiB or more, dynamically linked executables, and instructions beyond RV64GC. Threads need the module to export `__submilli_thread_start`. A handler for a fault does not run either, as for WebAssembly ([3.5](#35-the-fault-boundary)); here nothing of the guest's state is lost in a trap, so it could. The 32 MiB bound is the function table: one slot per two bytes of code, charged to the OS budget at eight bytes a slot and capped below `DYN_BASE`. None of these changes the design above.
+**Not yet** (`arch-plan.md` M4-20 to M4-24): threads for RISC-V executables, code of 32 MiB or more, dynamically linked executables, and instructions beyond RV64GC. A NaN result still has the host's bit pattern instead of the canonical one ([8.4](#84-the-interpreter), M4-03). Threads need the module to export `__submilli_thread_start`. A handler for a fault does not run either, as for WebAssembly ([3.5](#35-the-fault-boundary)); here nothing of the guest's state is lost in a trap, so it could. The 32 MiB bound is the function table: one slot per two bytes of code, charged to the OS budget at eight bytes a slot and capped below `DYN_BASE`. None of these changes the design above.
 
 ## 9. Threads
 
@@ -1041,7 +1045,7 @@ What is kept open:
 
 | # | Question | Decided by |
 |---|---|---|
-| 1 | Is the SoftFloat port acceptable after an audit, or is a different base needed? | M4 |
+| 1 | Closed on 2026-12-02: no software floating point. RISC-V code has WebAssembly's model with canonical NaNs ([8.4](#84-the-interpreter)), so there is no SoftFloat port to audit. Revisited in Linear SUB-2594 | decided |
 | 2 | Is an overcommit valve (`commit_ratio`) needed in practice? | experience after M3 |
 | 3 | Is a borrowed-address-space `vfork` worth adding for programs that call `fork` then `exec` directly? | measurement after M3 |
 | 4 | Daemon control protocol: our own, or compatible with an existing container-runtime interface? | M8 |

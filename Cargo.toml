@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/abi", "crates/cli", "crates/cwasm", "crates/hostmem", "crates/kernel", "crates/oci", "crates/rv64-aot", "crates/vm"]
+members = ["crates/abi", "crates/cli", "crates/cwasm", "crates/hostmem", "crates/kernel", "crates/oci", "crates/rv64", "crates/rv64-aot", "crates/vm"]
 exclude = ["crates/wpkg"]
 resolver = "2"
 

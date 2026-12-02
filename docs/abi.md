@@ -673,6 +673,17 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 | `AT_HWCAP` | `0x112D` |
 | `uname -m` | `wasm64` |
 
+**Floating point.** F and D behave as RISC-V specifies, with two exceptions. They are the ones WebAssembly makes, so RV64 code computes as the WebAssembly code around it does:
+
+| | RISC-V | Here |
+|---|---|---|
+| Rounding | the mode in the instruction, or in `frm` | to nearest, ties to even, for every arithmetic instruction. Only a conversion from floating point to an integer obeys the mode in the instruction (`rtz`, `rdn`, `rup`, `rmm`); its dynamic mode is to nearest too. |
+| Exception flags | accrued in `fflags` | never set by an instruction |
+
+`fflags`, `frm` and `fcsr` can be read and written, and hold what was last written. So `fesetround` succeeds and `fegetround` returns the mode that was set, but results stay rounded to nearest, and `fetestexcept` reports nothing.
+
+Everything else is exact: singles are NaN-boxed, `fmin` and `fmax` treat a NaN as RISC-V does, conversions to integers saturate, and **the NaN an arithmetic instruction produces is the canonical one** (`0x7fc00000`, `0x7ff8000000000000`). A result therefore does not depend on the host the kernel runs on. The same holds for a RISC-V executable ([16](#16-risc-v-executables)), whose translated code does not make NaN results canonical yet (`arch-plan.md` M4-03).
+
 ### 12.6 Fork and dynamic code
 
 A module linked with `--dyncall-may-fork` has every gate treated as a `fork` call site, and the `DYNCALL_MAY_FORK` flag. The option belongs to the linker: `wasm-ld --dyncall-may-fork`, or `-Wl,--dyncall-may-fork` through the compiler driver. The linker sets the flag in the header it writes, and `postlink` instruments any module that arrives with it. `postlink` takes the same option directly, for a module linked without it.
@@ -791,7 +802,7 @@ This section is the contract for such a program. It replaces sections 2 and 4 fo
 `execve`, `SYS_spawn` and a `#!` line accept a file that starts with the ELF magic, is `ELFCLASS64`, little-endian, `ET_EXEC` or `ET_DYN`, and has `e_machine = EM_RISCV` (243). Such a file needs no `submilli.target` section. It runs if all of these hold; otherwise the call fails with `ENOEXEC`:
 
 - **No `PT_INTERP`.** Static and static-PIE executables only. An `ET_DYN` image is loaded at 64 KiB; an `ET_EXEC` image where it was linked.
-- **RV64GC** (IMAFDC with `Zicsr` and `Zifencei`), LP64D. An instruction outside it traps with `SIGILL` when reached.
+- **RV64GC** (IMAFDC with `Zicsr` and `Zifencei`), LP64D. An instruction outside it traps with `SIGILL` when reached. Floating point rounds to nearest and sets no exception flags ([12.5](#125-what-rv64-code-sees)).
 - Every `PT_LOAD` segment lies at or above 64 KiB and below 1 TiB, and the entry point is in executable code.
 - From the first byte of code to the last is less than 32 MiB. The module's function table has one slot per two bytes of code and may not reach `DYN_BASE` slots.
 

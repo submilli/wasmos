@@ -75,8 +75,8 @@ jobs:
         shell: bash
         run: ${{ matrix.python }} scripts/apply-wasmtime-patch.py
 
-      - name: Test the RISC-V translator
-        run: cargo test -p wasmos-rv64-aot
+      - name: Test the RISC-V decoder, interpreter and translator
+        run: cargo test -p wasmos-rv64 -p wasmos-rv64-aot
 
       - name: Run RISC-V executables under the kernel
         run: cargo test -p wasmos-vm --test rv64_elf

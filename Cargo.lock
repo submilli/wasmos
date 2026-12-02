@@ -1356,6 +1356,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmos-rv64"
+version = "0.2.10"
+
+[[package]]
 name = "wasmos-rv64-aot"
 version = "0.2.10"
 dependencies = [
@@ -1365,6 +1369,7 @@ dependencies = [
  "sha2",
  "wasm-encoder",
  "wasmos-abi",
+ "wasmos-rv64",
  "wasmtime-environ",
  "wasmtime-internal-cranelift",
 ]

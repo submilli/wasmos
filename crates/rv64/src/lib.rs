@@ -1,0 +1,27 @@
+//! RV64 for the WasmOS kernel: the instruction decoder, and the interpreter for code a guest
+//! writes into executable memory at run time (`docs/arch.md` §8).
+//!
+//! - [`decode`] is the one definition of the instruction set. The ahead-of-time translator
+//!   (`wasmos-rv64-aot`) and the interpreter each dispatch on its [`decode::Op`] in a match
+//!   with no wildcard arm, so an instruction added there does not compile until both of them
+//!   handle it.
+//! - [`run`] interprets. It is a resumable state machine: it executes instructions on a
+//!   [`Cpu`] against a [`Bus`] until something its caller has to deal with happens, returns
+//!   that [`Event`], and can be called again. It never calls back into anything.
+//!
+//! The interpreter executes RV64I and M so far. The rest of what the decoder knows (A, F, D
+//! and the floating-point CSRs) is an illegal instruction when reached; compressed forms of
+//! the instructions it does execute already run, since the decoder expands them.
+//!
+//! No dependencies, and nothing here knows about the engine or the kernel.
+
+#![forbid(unsafe_code)]
+
+mod bus;
+mod cpu;
+pub mod decode;
+mod interp;
+
+pub use bus::{Bus, BusFault};
+pub use cpu::Cpu;
+pub use interp::{run, Event, Fault};

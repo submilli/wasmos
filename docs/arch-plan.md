@@ -138,11 +138,11 @@ Last updated: 2026-12-02. This is the only place status is recorded.
 
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
-| M4-01 | `rv64`: base interpreter | L | Fable 5.2 | none | `ready` |
-| M4-02 | Atomics extension | S | Opus 5.5 | M4-01 | `waiting` |
-| M4-03 | Floating point | L | Opus 5.5 | M4-01 | `waiting` |
-| M4-04 | Compressed instructions | M | Opus 5.5 | M4-01 | `waiting` |
-| M4-05 | Conformance harness | M | Opus 5.5 | M4-01 | `waiting` |
+| M4-01 | `rv64`: base interpreter | L | Fable 5.2 | none | `done` |
+| M4-02 | Atomics extension | S | Opus 5.5 | M4-01 | `ready` |
+| M4-03 | Floating point | M | Opus 5.5 | M4-01 | `ready` |
+| M4-04 | Compressed instructions | M | Opus 5.5 | M4-01 | `ready` |
+| M4-05 | Conformance harness | M | Opus 5.5 | M4-01 | `ready` |
 | M4-06 | Executable mappings and identification | S | Opus 5.5 | M3-04 | `ready` |
 | M4-07 | Dynamic-call binding | M | Fable 5.2 | M4-01, M4-06, M0-12 | `waiting` |
 | M4-08 | Calls out and `ecall` | M | Fable 5.2 | M4-07 | `waiting` |
@@ -897,25 +897,35 @@ Goal: arch §8.
 Repo: K · Depends: none · Model: Fable 5.2
 - **Do:** Create the crate: decoder and executor for RV64I and M, the resumable `run` interface, the `Bus` trait, the instruction budget. No `unsafe`.
 - **Done when:** rv64ui and rv64um pass (with M4-05).
+- **Outcome:** done on 2026-12-02, in `crates/rv64` (`wasmos-rv64`, no dependencies).
+  - **One decoder for both ways of running RISC-V code.** The crate was not written from nothing: the RV64GC decoder of the ahead-of-time translator (M4-18) moved into it as `wasmos_rv64::decode`, and `wasmos-rv64-aot` now depends on the crate for it. The interpreter and the translator therefore accept the same instructions. Each dispatches on `decode::Op` in a match with no wildcard arm (`interp::execute`, `Lower::inst`), so an instruction added to the decoder does not compile until both give it a meaning. The translator's cache fingerprint covers the decoder's sources (`crates/rv64-aot/build.rs`).
+  - **Executed so far:** RV64I and M, and `fence` / `fence.i` as no-ops. Compressed forms of those run already, because the decoder expands them. A, F, D and the CSR instructions are decoded and stop as an illegal instruction until M4-02 and M4-03; a test pins that down so the change is visible when they land.
+  - **Interface (arch §8.4):** `run(&mut Cpu, &mut impl Bus, budget) -> Event`. Events: `Budget`, `Ecall` (`pc` past it), `Ebreak` (`pc` at it), `Fault` (illegal instruction, or a fetch, load or store refused by the bus, with the first refused address) and `Outside { target }`. `Outside` is one event where arch §8.4 used to list two: control went below the code base given to `Cpu::new` (`DYN_BASE`), and whether that is the return sentinel or a call to a table entry is for the binding to say (M4-07). `jalr` keeps the low bit of such a target. Faults are precise. `Cpu::instret` counts completed instructions. `Bus` is `fetch`, `load` and `store` on byte slices; an atomic compare-and-exchange is for M4-02 to add.
+  - **Not here:** no decode cache (M4-12), no binding to `GuestMem` or to `dyncall` (M4-07); nothing in `wasmos-vm` uses the interpreter yet.
+  - **Verification:** 30 tests in `crates/rv64/tests/` (every RV64I and M operation with edge values, the events and the state each leaves, precise faults, fetches at the edge of executable memory, small programs, and every 16-bit encoding plus 200,000 random 32-bit ones executed or refused without a panic). The upstream `riscv-tests` (commit `fbf2e99`) were built locally with Zig 0.16.0 against a ten-line user-mode environment header and run through the interpreter: all 54 of rv64ui and all 13 of rv64um pass, and so do the same tests assembled with compressed instructions and the integer part of rv64uc. Breaking `sltu` on purpose fails both that run and the crate's own tests. The binaries are not committed and nothing in CI runs them: that is M4-05.
 
 ### M4-02 · Atomics extension `S`
 Repo: K · Depends: M4-01 · Model: Opus 5.5
-- **Do:** `LR`/`SC` with a reservation and compare-exchange; `AMO*`.
+- **Do:** `LR`/`SC` with a reservation and compare-exchange; `AMO*`. They are decoded since M4-01; what is left is executing them in `crates/rv64/src/interp/`, with the meaning the translator gives them (`crates/rv64-aot/src/lower/ops.rs`), and a compare-and-exchange on the `Bus` trait.
 - **Done when:** rv64ua passes.
 
-### M4-03 · Floating point `L`
+### M4-03 · Floating point `M`
 Repo: K · Depends: M4-01 · Model: Opus 5.5
-- **Do:** Audit and vendor the pure-Rust SoftFloat port. Implement F and D with all rounding modes, flags, NaN-boxing and canonical NaNs.
-- **Done when:** rv64uf and rv64ud pass.
+- **Decided on 2026-12-02:** no SoftFloat. RISC-V code has one floating-point model, interpreted or translated: WebAssembly's, with canonical NaNs (arch §8.4, `abi.md` §12.5). Arithmetic rounds to nearest, no exception flags accrue, `fflags` / `frm` / `fcsr` hold what was written to them. The issue was size `L` for the audit and the port; it is `M` now. Linear SUB-2594 is the reminder to revisit this and to consider SoftFloat on both sides.
+- **Do:**
+  - *Interpreter (`crates/rv64/src/interp/`):* F and D on the host's `f32` and `f64`, with the meaning the translator gives each instruction (`crates/rv64-aot/src/lower/fp.rs`): NaN-boxed singles, `fmin` / `fmax`, sign injection, saturating conversions that obey a static rounding mode, `fclass`, comparisons. The three floating-point CSRs, any other CSR being an illegal instruction. The float registers and `fcsr` join `Cpu`. The compressed floating-point loads and stores then run too (M4-04).
+  - *Canonical NaNs, on both sides:* the NaN an arithmetic instruction produces becomes the canonical one. The translator does not do this today, so `0.0 / 0.0` has the sign of the host's default NaN, which differs between x86-64 and arm64. Record what the check costs on a floating-point loop.
+  - *Differential test:* the same instructions on the same operands through the interpreter and through the translator, compared bit for bit, NaNs included, on every CI host. The rv64uf and rv64ud binaries of M4-05 are a ready set of operands.
+- **Done when:** rv64uf and rv64ud, built without their comparisons of the exception flags and without the cases that set a rounding mode, pass through the interpreter and through the translator; the differential test passes on all four hosts; and a translated program prints the same NaN on x86-64 and on arm64.
 
 ### M4-04 · Compressed instructions `M`
 Repo: K · Depends: M4-01 · Model: Opus 5.5
-- **Do:** Decode the C extension, including reserved encodings and hints.
+- **Do:** Decode the C extension, including reserved encodings and hints. Most of this exists: the shared decoder expands compressed instructions (M4-18, M4-01), and the integer ones run. Left: the floating-point loads and stores, which need M4-03, and a check of the reserved encodings and hints against the specification.
 - **Done when:** rv64uc passes.
 
 ### M4-05 · Conformance harness `M`
 Repo: K · Depends: M4-01 · Model: Opus 5.5
-- **Do:** Build `riscv-tests` against a user-mode environment, commit the binaries, and run them in CI through a minimal `Bus`.
+- **Do:** Build `riscv-tests` against a user-mode environment, commit the binaries, and run them in CI through a minimal `Bus`. M4-01 did this by hand and found it small: Zig's bundled clang assembles the tests for `riscv64-freestanding`, the environment is a header that ends a test with `exit(0)` or `exit(test number)`, and the runner loads the `PT_LOAD` segments into one block of memory. Run the same binaries through the translator as well (M4-24 asks for that).
 - **Done when:** the gate is required for merges that touch `rv64`.
 
 ### M4-06 · Executable mappings and identification `S`
@@ -955,7 +965,7 @@ Repo: K · Depends: M4-07 · Model: Opus 5.5
 
 ### M4-13 · Differential testing and fuzzing `M`
 Repo: K · Depends: M4-05 · Model: Opus 5.5
-- **Do:** Compare against the Sail and Spike models on generated programs. Fuzz the decoder and executor.
+- **Do:** Compare against the Sail and Spike models on generated programs, leaving out the exception flags and rounding modes of floating point, which differ by decision (M4-03). Compare the interpreter with the translator on the same programs, bit for bit. Fuzz the decoder and executor.
 - **Done when:** both run in CI.
 
 ### M4-14 · First consumer: libffi `L`
@@ -1031,7 +1041,7 @@ Repo: K · Depends: M4-18 · Model: Fable 5.2
 
 ### M4-24 · RISC-V extensions beyond RV64GC `M`
 Repo: K · Depends: M4-18 · Model: Opus 5.5
-- **Do:** Translate the extensions compilers now emit by default for newer profiles, starting with Zba, Zbb, Zbs and Zicond, and report them in `AT_HWCAP` / `riscv_hwprobe` only once translated (arch Appendix D question 7). Today an instruction outside RV64GC is `SIGILL` when reached.
+- **Do:** Translate the extensions compilers now emit by default for newer profiles, starting with Zba, Zbb, Zbs and Zicond, and report them in `AT_HWCAP` / `riscv_hwprobe` only once translated (arch Appendix D question 7). Today an instruction outside RV64GC is `SIGILL` when reached. The decoder is shared with the interpreter (M4-01), so each extension is added to both in the same change, and reported only when both run it.
 - **Done when:** a program built with `-march=rv64gc_zba_zbb_zbs_zicond` passes the torture fixture, and `riscv-tests` for those extensions pass through the translator.
 
 ### M4-25 · The Go toolchain as the first RISC-V package `M`
@@ -1278,7 +1288,7 @@ Repo: K · Depends: M8-01 · Model: Opus 5.5
 | 6 | Moving ten thousand lines of handlers regresses behaviour | M1-03 | conformance suite first (M0-17); move and port in separate pull requests |
 | 7 | One kernel lock limits syscall-heavy parallel workloads | M2 | metrics in M2-11 decide where to split the lock |
 | 8 | Many guest mappings exhaust the host mapping limit | M3-05, M8 | since M3-04: a start-up warning, neighbours with equal protection merged, `ENOMEM` on a host refusal, the sysctl documented (arch §6.2). M3-05 adds the per-OS limit that free `PROT_NONE` mappings make necessary |
-| 9 | The SoftFloat port is a single-maintainer dependency | M4-03 | audit and vendor; full `riscv-tests` floating-point coverage |
+| 9 | RISC-V floating point is not exact: one rounding mode, no exception flags. A program that calls `fesetround` or `fetestexcept` gets wrong answers silently | M4-03 | the model is WebAssembly's and is stated in `abi.md` §12.5; NaNs are canonical, so results do not vary by host; an exact mode can be added behind the shared decoder if a consumer needs one (Linear SUB-2594) |
 | 10 | A world rebuild is slow or flaky | M0-15 | dependency-ordered builds; digests; the rebuild is one dispatch |
 | 11 | The RISC-V translator reads untrusted files in the host process and emits compiler IR the engine does not check for sandbox safety | M4-18 | no `unsafe`; every size taken from the file is bounded; damaged-input tests; all memory accesses go through the hook's checked address computation (arch §8.12, §16); output compared with native builds |
 
