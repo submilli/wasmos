@@ -66,6 +66,36 @@ fn sparse_placement_places_mmap_at_or_above_dyn_base_and_enforces_exec_boundary(
 }
 
 #[test]
+fn sparse_non_exec_falls_back_below_dyn_base_only_when_upper_region_is_full() {
+    let init_brk = PAGE_SIZE.saturating_mul(4);
+    let task_size = DYN_BASE.saturating_add(PAGE_SIZE.saturating_mul(4));
+    let mut mm = AddressSpace::new_sparse(init_brk, task_size);
+
+    // Fill the entire `[DYN_BASE, task_size)` region with PROT_NONE.
+    assert_eq!(
+        mm.mmap(anon_req(0, PAGE_SIZE.saturating_mul(4), PROT_NONE, ANON_PRIV)),
+        Ok(DYN_BASE)
+    );
+    // PROT_EXEC must still never fall back below DYN_BASE.
+    assert_eq!(
+        mm.mmap(anon_req(0, PAGE_SIZE, RX, ANON_PRIV)),
+        Err(Errno::Enomem)
+    );
+    // Non-exec mapping falls back to `[init_brk, DYN_BASE)`, blocking brk once placed there.
+    let fallback_len = DYN_BASE.saturating_sub(init_brk);
+    assert_eq!(
+        mm.mmap(anon_req(0, fallback_len, PROT_NONE, ANON_PRIV)),
+        Ok(init_brk)
+    );
+    assert_eq!(mm.brk(init_brk.saturating_add(PAGE_SIZE)), init_brk);
+    assert_eq!(
+        mm.mmap(anon_req(0, PAGE_SIZE, PROT_NONE, ANON_PRIV)),
+        Err(Errno::Enomem)
+    );
+    assert_eq!(mm.check_invariants(), Ok(()));
+}
+
+#[test]
 fn sparse_placement_above_large_image_uses_end_of_heap_when_higher_than_dyn_base() {
     let big_brk = DYN_BASE.saturating_add(PAGE_SIZE.saturating_mul(8));
     let mut mm = AddressSpace::new_sparse(big_brk, DEFAULT_TASK_SIZE);

@@ -293,11 +293,18 @@ fn run_fuzz_session(mode: AddressSpaceMode, seed: u64, steps: usize) {
                     backing,
                 };
                 let floor_before = mm.mmap_floor();
+                let brk_floor_before = page_align_up(mm.brk_end()).unwrap_or(PAGE_SIZE);
                 if let Ok(base) = mm.mmap(req) {
                     if fixed_kind < 2 {
+                        let vp_chk = VmaProt::from_linux_prot(prot).unwrap_or(VmaProt::NONE);
+                        let min_floor = if vp_chk.contains_exec() {
+                            floor_before
+                        } else {
+                            brk_floor_before
+                        };
                         assert!(
-                            base >= floor_before,
-                            "seed={seed} step={step}: non-fixed mmap {base:#x} < floor {floor_before:#x}"
+                            base >= min_floor,
+                            "seed={seed} step={step}: non-fixed mmap {base:#x} < floor {min_floor:#x}"
                         );
                     }
                     let vp = VmaProt::from_linux_prot(prot).unwrap_or(VmaProt::NONE);

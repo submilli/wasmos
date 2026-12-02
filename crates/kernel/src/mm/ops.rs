@@ -178,7 +178,21 @@ impl AddressSpace {
         } else {
             self.check_exec_allowed(self.mmap_floor(), prot)?;
             let hint = (req.addr != 0).then_some(req.addr);
-            let start = self.find_free_region(aligned_len, hint, flat_hint_limit)?;
+            let start = match self.find_free_region(aligned_len, hint, flat_hint_limit) {
+                Ok(addr) => addr,
+                Err(Errno::Enomem)
+                    if self.mode == super::AddressSpaceMode::Sparse && !prot.contains_exec() =>
+                {
+                    // When the primary `[DYN_BASE, task_size)` region is completely full, allow
+                    // non-executable mappings to use any remaining gap in `[brk_end, DYN_BASE)`
+                    // (preserving the `DYN_BASE` executable-code boundary while matching Linux's
+                    // virtual address-space exhaustion semantics).
+                    let brk_floor = page_align_up(self.brk_end).unwrap_or(self.task_size);
+                    let low_limit = self.mmap_floor().min(self.task_size);
+                    self.find_free_in_bounds(brk_floor, low_limit, aligned_len)?
+                }
+                Err(e) => return Err(e),
+            };
             self.check_exec_allowed(start, prot)?;
             Ok(MmapPlan {
                 start,

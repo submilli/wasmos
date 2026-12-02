@@ -176,12 +176,20 @@ impl AddressSpace {
                 }
             }
         }
+        self.find_free_in_bounds(floor, self.task_size, len)
+    }
+
+    /// Finds the lowest free 64 KiB-aligned interval `[base, base + len)` within `[floor, limit)`.
+    pub(crate) fn find_free_in_bounds(&self, floor: u64, limit: u64, len: u64) -> Result<u64, Errno> {
+        if len == 0 || !is_page_aligned(len) || floor >= limit {
+            return Err(Errno::Enomem);
+        }
         let mut cursor = floor;
         loop {
             let Some(cand_end) = cursor.checked_add(len) else {
                 return Err(Errno::Enomem);
             };
-            if cand_end > self.task_size {
+            if cand_end > limit {
                 return Err(Errno::Enomem);
             }
             if let Some(block_end) = self.next_occupied_overlap_end(cursor, cand_end) {
