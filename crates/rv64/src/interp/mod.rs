@@ -4,7 +4,7 @@ mod int;
 
 use crate::bus::{Bus, BusFault};
 use crate::cpu::Cpu;
-use crate::decode::{decode, Inst, Op};
+use crate::decode::{decode, Inst, Op, COUNTER_CSRS};
 use int::sext32;
 
 /// Why an instruction could not be executed. Nothing it would have changed has changed, and
@@ -200,14 +200,19 @@ fn execute<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, pc: u64, inst: &Inst) ->
             return Err(Event::Ecall);
         }
         Ebreak => return Err(Event::Ebreak),
+        // The counters, which are read-only. The floating-point CSRs come with F (M4-03).
+        Csrrw | Csrrs | Csrrc | Csrrwi | Csrrsi | Csrrci => {
+            if !COUNTER_CSRS.contains(&inst.imm) || inst.csr_writes() {
+                return Err(Event::Fault(Fault::Illegal));
+            }
+            bus.time()
+        }
 
-        // Decoded, not executed yet: A (`arch-plan.md` M4-02), then F, D and the
-        // floating-point CSRs (M4-03).
+        // Decoded, not executed yet: A (`arch-plan.md` M4-02), then F and D (M4-03).
         Lr | Sc | AmoSwap | AmoAdd | AmoXor | AmoAnd | AmoOr | AmoMin | AmoMax | AmoMinu | AmoMaxu
         | Fl | Fs | Fmadd | Fmsub | Fnmsub | Fnmadd | Fadd | Fsub | Fmul | Fdiv | Fsqrt
         | Fsgnj | Fsgnjn | Fsgnjx | Fmin | Fmax | FcvtToInt | FcvtFromInt | FcvtFloat
         | FmvToInt | FmvFromInt | Feq | Flt | Fle | Fclass
-        | Csrrw | Csrrs | Csrrc | Csrrwi | Csrrsi | Csrrci
         | Illegal => return Err(Event::Fault(Fault::Illegal)),
     };
     cpu.set_x(inst.rd, value);

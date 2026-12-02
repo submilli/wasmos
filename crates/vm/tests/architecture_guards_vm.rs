@@ -173,6 +173,9 @@ fn wasmtime_patch_matches_arch_15_and_vm_uses_sync_limiter_and_thread_pool() {
         "src/compile.rs",
         "src/compile/code_builder.rs",
         "src/compile/runtime.rs",
+        // `Config::precomputed_table_limit`, and the cache's check that ignores it (§15).
+        "src/config.rs",
+        "src/engine/serialization.rs",
         "src/runtime.rs",
         "src/runtime/fiber.rs",
         "src/runtime/func.rs",

@@ -27,6 +27,7 @@ use wasmos_abi::{DEFAULT_TASK_SIZE, DYN_BASE, Errno, PAGE_SIZE};
 
 pub use self::accounting::{MmChargeError, MmReservation};
 use self::accounting::MmAccounting;
+use crate::mem::PagePerm;
 
 pub use self::flush::{
     BindMmapChunkFlush, BindMmapSpan, BindMmapTeardownPlan, extract_munmap_bind_flushes,
@@ -56,6 +57,9 @@ pub struct AddressSpace {
     pub(crate) vmas: BTreeMap<u64, Vma>,
     pub(crate) unmapping: BTreeMap<u64, u64>,
     pub(crate) accounting: Option<MmAccounting>,
+    /// Access to the null page: [`NULL_PAGE_PERM`], or none at all (see
+    /// [`Self::forbid_null_page_reads`]). Never writable.
+    pub(crate) null_page: PagePerm,
 }
 
 impl Default for AddressSpace {
@@ -96,6 +100,7 @@ impl AddressSpace {
             vmas,
             unmapping: BTreeMap::new(),
             accounting: None,
+            null_page: NULL_PAGE_PERM,
         }
     }
 
@@ -131,6 +136,7 @@ impl AddressSpace {
             vmas: BTreeMap::new(),
             unmapping: BTreeMap::new(),
             accounting: None,
+            null_page: NULL_PAGE_PERM,
         };
         for r in regions {
             if r.len == 0

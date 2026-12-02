@@ -15,6 +15,9 @@
 //! `flow` for when they are written back and reloaded.
 
 mod control;
+mod counter;
+mod exits;
+mod fault;
 mod fp;
 mod glue;
 mod ops;
@@ -29,9 +32,9 @@ pub use thread::{thread_clone_function, thread_start_function, ThreadLayout};
 use std::collections::BTreeMap;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{F64, I32, I64};
-use cranelift_codegen::ir::{self, InstBuilder, JumpTableData, Value};
-use cranelift_frontend::Variable;
+use cranelift_codegen::ir::types::{F64, I64};
+use cranelift_codegen::ir::{self, InstBuilder, Value};
+use cranelift_frontend::{Switch, Variable};
 use wasmos_abi::syscalls::WasmScalar;
 use wasmtime_environ::WasmResult;
 use wasmtime_internal_cranelift::ForeignCx;
@@ -61,6 +64,8 @@ pub const UNWOUND: u64 = 1;
 pub struct SignalLayout {
     /// Imported `linux.SYS_sigdeliver`.
     pub sigdeliver: Option<u32>,
+    /// Imported `linux.SYS_sigfault`: raises a fault for a handler (`fault`).
+    pub sigfault: Option<u32>,
     pub rt_sigreturn: Option<SyscallImport>,
     pub rt_sigaction: Option<SyscallImport>,
     /// `__rv64_signal(pc)`: starts a handler if a signal is waiting for one.
@@ -104,6 +109,8 @@ pub struct Layout {
     /// `mprotect` import so that a stack overflow faults.
     pub stack_guard: u64,
     pub mprotect: Option<SyscallImport>,
+    /// What the counter CSRs read (`counter`).
+    pub clock_gettime: Option<SyscallImport>,
     pub signals: SignalLayout,
     pub threads: ThreadLayout,
 }
@@ -172,6 +179,17 @@ pub(crate) struct Lower<'l, 'a, 'f, 'e> {
     polls: Vec<(ir::Block, u64, RegSet)>,
     /// Whether the function has an `sc`: see `drop_reservation`.
     has_sc: bool,
+    /// The address of the instruction being lowered.
+    at: u64,
+    /// The registers changed since the register file was last written: what a fault in the
+    /// instruction being lowered stores (`fault`).
+    dirty: RegSet,
+    /// The block every null-pointer fault in the function jumps to (`fault`).
+    fault: Option<ir::Block>,
+    /// The registers whose value an access in this block has already tested for the null
+    /// page (`fault`).
+    checked: RegSet,
+    exits: exits::Exits,
 }
 
 /// Builds guest function `index`, or with `twin` its enter-anywhere copy.
@@ -201,12 +219,15 @@ pub fn guest_function(
         .collect();
     let polls = Vec::new();
     let has_sc = blocks.iter().flat_map(|block| &block.insts).any(|(_, inst)| matches!(inst.op, Op::Sc));
-    let mut lower = Lower { cx, prog, layout, func, xv, fv, tmp, dispatch_pc, dispatch, ir_blocks, twin, polls, has_sc };
+    let mut lower =
+        Lower { cx, prog, layout, func, xv, fv, tmp, dispatch_pc, dispatch, ir_blocks, twin, polls, has_sc, at: 0, dirty: 0, fault: None, checked: 0, exits: exits::Exits::default() };
     lower.entry(index, &blocks, &flow)?;
     for (i, block) in blocks.iter().enumerate() {
         lower.block(i, block, &flow)?;
     }
     lower.polls()?;
+    lower.fault_exit()?;
+    lower.fill_exits()?;
     lower.cx.builder.seal_all_blocks();
     Ok(())
 }
@@ -226,6 +247,7 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
     }
 
     fn set_x(&mut self, reg: u8, value: Value) {
+        self.checked &= !xbit(reg);
         if reg != 0 {
             let var = self.var(false, reg);
             self.cx.builder.def_var(var, value);
@@ -343,22 +365,18 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
         let lookup = self.cx.builder.create_block();
         self.cx.builder.ins().brif(inside, lookup, &[], unknown, &[]);
 
+        // Only the start of a block is a target, so the cases are the blocks, not the bytes: a
+        // jump table with a slot per two bytes put an edge, and with it a stub of register
+        // moves, on every slot, and made the code several times the size of the guest's.
+        // `Switch` compares its way to sparse cases and keeps a jump table for dense runs.
         self.cx.builder.switch_to_block(lookup);
-        let one = self.iconst(1);
-        let slot = self.cx.builder.ins().ushr(offset, one);
-        let slot = self.cx.builder.ins().ireduce(I32, slot);
-        let mut targets = vec![unknown; size.div_ceil(2) as usize];
+        let mut switch = Switch::new();
         for block in blocks {
-            let slot = block.start.saturating_sub(self.func.start) >> 1;
-            if let (Some(entry), Some(ir_block)) = (targets.get_mut(slot as usize), self.ir_block(block.start)) {
-                *entry = ir_block;
+            if let Some(ir_block) = self.ir_block(block.start) {
+                switch.set_entry(u128::from(block.start.saturating_sub(self.func.start)), ir_block);
             }
         }
-        // Every entry gets its own block call: the SSA builder appends arguments to them.
-        let entries: Vec<_> = targets.iter().map(|&block| self.cx.builder.func.dfg.block_call(block, &[])).collect();
-        let default = self.cx.builder.func.dfg.block_call(unknown, &[]);
-        let table = self.cx.builder.create_jump_table(JumpTableData::new(default, &entries));
-        self.cx.builder.ins().br_table(slot, table);
+        switch.emit(self.cx.builder, offset, unknown);
 
         // An address that starts no block. The register file is up to date on every path here
         // (the entry has changed nothing, and an indirect jump stores before it dispatches),
@@ -392,8 +410,11 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
             self.drop_reservation()?;
         }
         let dirty = flow.dirty_at_end(index);
+        self.dirty = flow.dirty_in(index);
+        self.checked = 0;
         let mut insts = block.insts.iter().peekable();
         while let Some(&(pc, inst)) = insts.next() {
+            self.at = pc;
             // A twin reports no source locations: its function-level range in the debug
             // address space is not the original function's.
             if !self.twin {
@@ -402,7 +423,11 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
             if insts.peek().is_none() && !matches!(block.term, Term::Fall { .. }) {
                 return self.terminator(pc, &inst, block.term, dirty, flow);
             }
+            if let Some((base, imm)) = flow::fault_base(&inst) {
+                self.null_check(base, imm, flow.syncs_at(pc))?;
+            }
             self.inst(pc, &inst)?;
+            self.dirty |= inst.uses_defs().1;
         }
         match block.term {
             Term::Fall { next } => self.goto(next, dirty),

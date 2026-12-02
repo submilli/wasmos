@@ -5,7 +5,7 @@ use wasmos_abi::wire::Timespec;
 use super::*;
 use crate::mem::{GuestMem, GuestMemExt};
 use crate::syscall::SyscallHarness;
-use crate::syscall::io::{sys_pipe2, sys_read, sys_write};
+use crate::syscall::io::{sys_close, sys_dup, sys_pipe2, sys_read, sys_write};
 
 #[test]
 fn eventfd2_counter_and_semaphore_modes_work() {
@@ -208,4 +208,38 @@ fn ppoll_and_pselect6_honor_fake_clock_deadlines_and_readiness() {
     );
     assert_eq!(h.mem.read_u64(rset_ptr), Ok(r_mask));
     assert_eq!(h.mem.read_u64(wset_ptr), Ok(w_mask));
+}
+
+#[test]
+fn an_epoll_registration_outlives_a_closed_copy_of_its_descriptor() {
+    // As on Linux, the entry belongs to the open file description: closing a `dup` of the
+    // descriptor (or a `fork` child's copy, when the child exits) keeps it.
+    let mut h = SyscallHarness::new();
+    let SyscallOutcome::Done(epfd_i64) = h.call(|c| sys_epoll_create1(c, O_CLOEXEC)) else {
+        panic!("epoll_create1 failed");
+    };
+    let epfd = i32::try_from(epfd_i64).unwrap_or(-1);
+    let pair_ptr = h.alloc(16);
+    assert_eq!(h.call(|c| sys_pipe2(c, pair_ptr, O_NONBLOCK)), SyscallOutcome::ok(0));
+    let rfd = h.mem.read_i32(pair_ptr).unwrap_or(-1);
+    let wfd = h.mem.read_i32(pair_ptr.saturating_add(4)).unwrap_or(-1);
+    let ev_in = h.alloc(16);
+    let ev_out = h.alloc(64);
+    assert_eq!(h.mem.write_struct(ev_in, &EpollEvent { events: POLLIN, data: 7 }), Ok(()));
+    assert_eq!(h.call(|c| sys_epoll_ctl(c, epfd, EPOLL_CTL_ADD, rfd, ev_in)), SyscallOutcome::ok(0));
+
+    let SyscallOutcome::Done(copy) = h.call(|c| sys_dup(c, rfd, 0, false)) else {
+        panic!("dup failed");
+    };
+    let copy = i32::try_from(copy).unwrap_or(-1);
+    assert_eq!(h.call(|c| sys_close(c, copy)), SyscallOutcome::ok(0));
+
+    let byte_ptr = h.alloc(8);
+    assert_eq!(h.call(|c| sys_write(c, wfd, byte_ptr, 1)), SyscallOutcome::ok(1));
+    h.begin();
+    assert_eq!(
+        h.call(|c| sys_epoll_pwait(c, epfd, ev_out, 4, EpollTimeout::Millis(0), 0, 0)),
+        SyscallOutcome::ok(1)
+    );
+    assert_eq!(h.mem.read_struct::<EpollEvent>(ev_out).map(|e| e.data), Ok(7));
 }

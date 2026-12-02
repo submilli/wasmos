@@ -110,7 +110,7 @@ impl Lower<'_, '_, '_, '_> {
                 let Some(&resumed_at) = results.as_ref().and_then(|results| results.first()) else { return Ok(()) };
                 self.drop_reservation()?;
                 let Some(&(ret_index, ret_block)) = self.ir_blocks.get(&ret) else {
-                    self.cx.return_(&[resumed_at]);
+                    self.exit(resumed_at);
                     return Ok(());
                 };
                 let expected = self.iconst(ret);
@@ -120,7 +120,7 @@ impl Lower<'_, '_, '_, '_> {
                 self.cx.builder.set_cold_block(elsewhere);
                 self.cx.builder.ins().brif(returned_here, resume, &[], elsewhere, &[]);
                 self.cx.builder.switch_to_block(elsewhere);
-                self.cx.return_(&[resumed_at]);
+                self.exit(resumed_at);
                 self.cx.builder.switch_to_block(resume);
                 self.reload(flow.live_in(ret_index))?;
                 self.cx.builder.ins().jump(ret_block, &[]);
@@ -129,7 +129,7 @@ impl Lower<'_, '_, '_, '_> {
             Term::Ret => {
                 let target = self.jalr_target(inst);
                 self.flush(dirty)?;
-                self.cx.return_(&[target]);
+                self.exit(target);
                 Ok(())
             }
             Term::IndirectJump { link } => {
@@ -170,7 +170,10 @@ impl Lower<'_, '_, '_, '_> {
     /// A non-negative displacement is passed to the bounds check as a static offset, so one
     /// check on the base register covers every field reached from it. The only difference
     /// from RISC-V is an address that wraps past 2^64, which traps here instead of wrapping.
-    pub(super) fn mem(&mut self, rs1: u8, imm: i64, size: u8) -> (Value, MemFlagsData) {
+    ///
+    /// A null pointer has been checked for already (`fault`), so that a handler can take the
+    /// fault.
+    pub(super) fn mem(&mut self, rs1: u8, imm: i64, size: u8) -> WasmResult<(Value, MemFlagsData)> {
         let base = self.x(rs1);
         let (index, offset) = match u32::try_from(imm) {
             Ok(offset) => (base, offset),
@@ -179,7 +182,7 @@ impl Lower<'_, '_, '_, '_> {
                 (self.cx.builder.ins().iadd(base, disp), 0)
             }
         };
-        match self.cx.heap_addr(Layout::MEMORY, index, offset, size) {
+        Ok(match self.cx.heap_addr(Layout::MEMORY, index, offset, size) {
             Some(access) => access,
             None => {
                 // Statically out of bounds: a trap ended the block. What follows is dead.
@@ -187,6 +190,6 @@ impl Lower<'_, '_, '_, '_> {
                 self.cx.builder.switch_to_block(dead);
                 (self.iconst(0), MemFlagsData::new())
             }
-        }
+        })
     }
 }

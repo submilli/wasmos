@@ -96,6 +96,7 @@ impl AddressSpace {
             vmas: child_vmas,
             unmapping: BTreeMap::new(),
             accounting: None,
+            null_page: self.null_page,
         };
         for &(addr, len) in dead_sibling_regions {
             child_mm.free_kernel_region(addr, len);

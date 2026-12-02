@@ -308,6 +308,11 @@ impl Host {
         let memory_creator = Arc::new(HostMemoryCreator::kernel_managed());
         let address_spaces = Arc::clone(memory_creator.registry());
         cfg.with_host_memory(memory_creator as Arc<dyn MemoryCreator>);
+        // A table's contents are computed at compile time, not written by a startup function
+        // that sets each element in turn, up to the largest table the kernel allows. A
+        // translated RISC-V executable has one slot per two bytes of code, so a few MiB of it
+        // is past Wasmtime's default limit, and its startup function took gigabytes to compile.
+        cfg.precomputed_table_limit(wasmos_abi::DYN_BASE);
         cfg.gc_heap_reservation(ENGINE_GC_HEAP_RESERVATION);
         cfg.gc_heap_may_move(false);
         cfg.module_version(ModuleVersionStrategy::Custom(module_version.to_string()))

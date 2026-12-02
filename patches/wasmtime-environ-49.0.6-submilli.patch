@@ -53,3 +53,78 @@ index dbfd044..3384377 100644
      /// Compile a trampoline for an array-call host function caller calling the
      /// `index`th Wasm function.
      ///
+diff --git a/src/compile/module_environ.rs b/src/compile/module_environ.rs
+index 165013a2d95de9c98e8ef2966dab5d9b106af935..4af8cc62cdc2a02faae551e38bb5a1eac9de617c 100644
+--- a/src/compile/module_environ.rs
++++ b/src/compile/module_environ.rs
+@@ -1504,7 +1504,7 @@ impl ModuleTranslation<'_> {
+     /// tables into static precomputed images.
+     pub fn finalize_table_init(&mut self, tunables: &Tunables, types: &mut ModuleTypesBuilder) {
+         if tunables.table_lazy_init {
+-            self.try_func_table_init();
++            self.try_func_table_init(tunables.precomputed_table_limit);
+         }
+ 
+         // If any table has a non-null initializers, or if there's any active
+@@ -1525,11 +1525,10 @@ impl ModuleTranslation<'_> {
+     /// FuncTable form where possible. This enables lazy table
+     /// initialization later by providing a one-to-one map of initial
+     /// table values, without having to parse all segments.
+-    fn try_func_table_init(&mut self) {
+-        // This should be large enough to support very large Wasm
+-        // modules with huge funcref tables, but small enough to avoid
+-        // OOMs or DoS on truly sparse tables.
+-        const MAX_FUNC_TABLE_SIZE: u64 = 1024 * 1024;
++    fn try_func_table_init(&mut self, max_func_table_size: u64) {
++        // `Tunables::precomputed_table_limit`: large enough to support very
++        // large Wasm modules with huge funcref tables, but small enough to
++        // avoid OOMs or DoS on truly sparse tables.
+ 
+         // First convert any element-initialized tables to images of just that
+         // single function if the minimum size of the table allows doing so.
+@@ -1540,7 +1539,7 @@ impl ModuleTranslation<'_> {
+                 .skip(self.module.num_imported_tables),
+         ) {
+             let table_size = table.limits.min;
+-            if table_size > MAX_FUNC_TABLE_SIZE {
++            if table_size > max_func_table_size {
+                 continue;
+             }
+             if let TableInitialValue::Expr(expr) = init {
+@@ -1594,7 +1593,7 @@ impl ModuleTranslation<'_> {
+                 None => break,
+             };
+             let table_size = self.module.tables[segment.table_index].limits.min;
+-            if top > table_size || top > MAX_FUNC_TABLE_SIZE {
++            if top > table_size || top > max_func_table_size {
+                 break;
+             }
+ 
+diff --git a/src/tunables.rs b/src/tunables.rs
+index 8e0c6f03ab88cee04ee00a7978a04ac70f29b7c6..6fc39e1f5eb7f5e918ca6494cb94834df7cba16c 100644
+--- a/src/tunables.rs
++++ b/src/tunables.rs
+@@ -113,6 +113,15 @@ define_tunables! {
+         /// instantiation.
+         pub table_lazy_init: bool,
+ 
++        /// submilli: the largest funcref table whose initial contents are
++        /// computed at compile time, when `table_lazy_init` is on. The contents
++        /// of a larger table are written by the module's startup function, one
++        /// `table.set` per element, which for a table of millions of elements
++        /// is a function too large to compile. The limit is against sparse
++        /// tables: the precomputed image holds every element up to the last one
++        /// a segment sets.
++        pub precomputed_table_limit: u64,
++
+         /// Indicates whether an address map from compiled native code back to wasm
+         /// offsets in the original file is generated.
+         pub generate_address_map: bool,
+@@ -265,6 +274,7 @@ impl Tunables {
+             memory_may_move: true,
+             guard_before_linear_memory: true,
+             table_lazy_init: true,
++            precomputed_table_limit: 1 << 20,
+             generate_address_map: true,
+             debug_adapter_modules: false,
+             relaxed_simd_deterministic: false,

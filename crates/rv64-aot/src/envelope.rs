@@ -42,6 +42,8 @@ const FALLBACK_IMPORT: &str = "SYS__syscall";
 const MAX_SYSCALL_ARGS: usize = 6;
 /// `linux.SYS_sigdeliver`: takes the next signal a handler is waiting for (`docs/abi.md` §10.3).
 const SIGDELIVER_IMPORT: &str = "SYS_sigdeliver";
+/// `linux.SYS_sigfault`: raises a fault for a handler (`docs/abi.md` §5.3).
+const SIGFAULT_IMPORT: &str = "SYS_sigfault";
 /// `linux.SYS_thread_clone`: makes a thread (`docs/abi.md` §7.1).
 const THREAD_CLONE_IMPORT: &str = "SYS_thread_clone";
 /// Defined functions before the first guest function: `_start`, `__rv64_enter`, the unknown
@@ -73,7 +75,9 @@ struct SyscallImports {
     typed_ecalls: BTreeMap<u64, SyscallImport>,
     fallback_func: Option<u32>,
     mprotect: Option<SyscallImport>,
+    clock_gettime: Option<SyscallImport>,
     sigdeliver: Option<u32>,
+    sigfault: Option<u32>,
     rt_sigreturn: Option<SyscallImport>,
     rt_sigaction: Option<SyscallImport>,
     mmap: Option<SyscallImport>,
@@ -89,8 +93,9 @@ fn syscall_imports(program: &Program) -> SyscallImports {
     let sites = program.syscall_sites();
     // Function indices follow the syscall numbers, so the same program always gets the same
     // module. `_start` needs `mprotect` whatever the program calls, signal delivery its two
-    // calls, and a new thread a page for its registers.
+    // calls, a new thread a page for its registers, and the counter CSRs the clock.
     let always = [
+        syscalls::nr::CLOCK_GETTIME,
         syscalls::nr::MPROTECT,
         syscalls::nr::RT_SIGACTION,
         syscalls::nr::RT_SIGRETURN,
@@ -123,13 +128,16 @@ fn syscall_imports(program: &Program) -> SyscallImports {
     };
     let fallback_func = by_name(FALLBACK_IMPORT);
     let sigdeliver = by_name(SIGDELIVER_IMPORT);
+    let sigfault = by_name(SIGFAULT_IMPORT);
     let thread_clone = by_name(THREAD_CLONE_IMPORT);
     SyscallImports {
         specs,
         typed_ecalls,
         fallback_func,
         mprotect: imports.get(&syscalls::nr::MPROTECT).copied(),
+        clock_gettime: imports.get(&syscalls::nr::CLOCK_GETTIME).copied(),
         sigdeliver,
+        sigfault,
         rt_sigreturn: imports.get(&syscalls::nr::RT_SIGRETURN).copied(),
         rt_sigaction: imports.get(&syscalls::nr::RT_SIGACTION).copied(),
         mmap: imports.get(&syscalls::nr::MMAP).copied(),
@@ -178,8 +186,10 @@ pub fn build(program: &Program) -> Envelope {
         phdr: image.phdr,
         stack_guard,
         mprotect: linux.mprotect,
+        clock_gettime: linux.clock_gettime,
         signals: SignalLayout {
             sigdeliver: linux.sigdeliver,
+            sigfault: linux.sigfault,
             rt_sigreturn: linux.rt_sigreturn,
             rt_sigaction: linux.rt_sigaction,
             deliver_func: func_signal,

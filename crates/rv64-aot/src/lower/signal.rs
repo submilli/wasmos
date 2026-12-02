@@ -287,11 +287,4 @@ impl Lower<'_, '_, '_, '_> {
         }
         Ok(())
     }
-
-    /// Leaves the function for `__rv64_signal(pc)`, with every register in the register file.
-    /// Execution continues at the address that returns: in a handler, or at `pc` again if no
-    /// signal was waiting after all.
-    pub(super) fn leave_to_signal(&mut self, pc: Value) -> WasmResult<()> {
-        self.cx.return_call(self.layout.signals.deliver_func, &[pc])
-    }
 }

@@ -19,6 +19,7 @@ mod elf;
 mod envelope;
 mod flow;
 mod jumptable;
+mod loops;
 mod lower;
 mod program;
 

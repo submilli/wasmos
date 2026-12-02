@@ -11,7 +11,8 @@ use crate::signal::delivery::{
     SignalFault, sys_rt_sigreturn_mem, sys_sigaltstack_mem, sys_sigdeliver_mem,
 };
 use crate::signal::{
-    KSigAction, SIGKILL, SIGSEGV, SIGSTOP, SignalTarget, apply_sigprocmask, sig_bit,
+    KSigAction, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SignalTarget,
+    apply_sigprocmask, sig_bit,
 };
 
 /// `SYS_sigdeliver(sp)`: dequeues the lowest deliverable caught signal and writes its `SigFrame`.
@@ -20,6 +21,36 @@ pub fn sys_sigdeliver(ctx: &mut SyscallCtx<'_>, sp: u64) -> SyscallOutcome {
         Ok(frame) => SyscallOutcome::ok(frame),
         Err(SignalFault) => SyscallOutcome::Control(SyscallControl::TerminateSignal { sig: SIGSEGV }),
     }
+}
+
+/// The signals a fault of the program's own raises.
+const FAULT_SIGNALS: [u8; 5] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP];
+
+/// `SYS_sigfault(sig, code, addr)`: the calling thread faulted at `addr`, as `sig` with
+/// `si_code` `code` (`docs/abi.md` §5.3). Returns 1 if a handler will take the signal: it is
+/// then pending for the thread, and `SYS_sigdeliver` reports `code` and `addr`. Returns 0 if
+/// its default action applies, which the caller carries out by letting the fault happen; a
+/// blocked fault signal is not deferred on Linux either. `EINVAL` for any other signal.
+pub fn sys_sigfault(ctx: &mut SyscallCtx<'_>, sig: i32, code: i32, addr: u64) -> SyscallOutcome {
+    let res = (|| -> Result<i64, Errno> {
+        let sig = u8::try_from(sig)
+            .ok()
+            .filter(|sig| FAULT_SIGNALS.contains(sig))
+            .ok_or(Errno::Einval)?;
+        let caught = ctx.kernel.caught_mask(ctx.pid) & sig_bit(sig) != 0;
+        let blocked = ctx
+            .kernel
+            .threads
+            .get(&ctx.tid)
+            .is_none_or(|t| t.sig_blocked & sig_bit(sig) != 0);
+        if !caught || blocked {
+            return Ok(0);
+        }
+        ctx.kernel.send_signal_to_tid(ctx.tid, sig);
+        ctx.kernel.sig2.note_fault(ctx.tid, sig, code, addr);
+        Ok(1)
+    })();
+    res.into()
 }
 
 /// `SYS_rt_sigreturn(frame)`: restores `uc_sigmask` from `frame`.
@@ -360,5 +391,37 @@ mod tests {
             frame_addr.saturating_add(u64::try_from(SigFrame::UC_SIGMASK_OFFSET).unwrap_or(0)),
         );
         assert_eq!(saved_mask, Ok(sig_bit(SIGUSR1)));
+    }
+
+    #[test]
+    fn sigfault_queues_a_fault_only_for_a_handler_that_can_run() {
+        let mut h = SyscallHarness::new();
+        // No handler: the caller makes the access fault for real.
+        assert_eq!(h.call(|c| sys_sigfault(c, i32::from(SIGSEGV), 1, 0x18)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_sigfault(c, i32::from(SIGUSR1), 1, 0x18)), SyscallOutcome::err(Errno::Einval));
+
+        let act_ptr = h.alloc(32);
+        let act = KSigAction { handler: 9, flags: 0, restorer: 0, mask: 0 };
+        assert_eq!(h.mem.write_struct(act_ptr, &act), Ok(()));
+        assert_eq!(h.call(|c| sys_rt_sigaction(c, i32::from(SIGSEGV), act_ptr, 0, 8)), SyscallOutcome::ok(0));
+        // Blocked, it is not taken either.
+        if let Some(t) = h.kernel.threads.get_mut(&1) {
+            t.sig_blocked = sig_bit(SIGSEGV);
+        }
+        assert_eq!(h.call(|c| sys_sigfault(c, i32::from(SIGSEGV), 1, 0x18)), SyscallOutcome::ok(0));
+        if let Some(t) = h.kernel.threads.get_mut(&1) {
+            t.sig_blocked = 0;
+        }
+
+        assert_eq!(h.call(|c| sys_sigfault(c, i32::from(SIGSEGV), 1, 0x18)), SyscallOutcome::ok(1));
+        let SyscallOutcome::Done(frame_i64) = h.call(|c| sys_sigdeliver(c, 0x3_0000)) else {
+            panic!("expected sigdeliver frame");
+        };
+        let frame_addr = u64::from_ne_bytes(frame_i64.to_ne_bytes());
+        let decoded = h.mem.read_struct::<SigFrame>(frame_addr);
+        assert_eq!(
+            decoded.map(|f| (f.handler, f.signo, f.info.si_code, f.info.si_addr)),
+            Ok((9, i32::from(SIGSEGV), 1, 0x18))
+        );
     }
 }

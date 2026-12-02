@@ -136,6 +136,13 @@ fn threads_run_as_they_do_on_linux() {
 }
 
 #[test]
+fn what_the_go_runtime_needs_from_the_kernel() {
+    let os = os_with(None, &[("goruntime", "rv64/goruntime.elf")]);
+    let actual = run(&os, &["/bin/goruntime"], &[]);
+    assert_eq!(actual, format!("{}status 0\n", expected("rv64/goruntime.expected")));
+}
+
+#[test]
 fn a_wasm_shell_runs_and_pipes_riscv64_programs() {
     let os = os_with(None, &[("torture", "rv64/torture.elf"), ("process", "rv64/process.elf")]);
     let script = "torture a | head -n 1; process echo from the shell; echo \"exit $?\"";

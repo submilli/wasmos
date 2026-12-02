@@ -34,7 +34,7 @@ impl Lower<'_, '_, '_, '_> {
         self.cx.builder.set_cold_block(redirected);
         self.cx.builder.ins().brif(unchanged, stay, &[], redirected, &[]);
         self.cx.builder.switch_to_block(redirected);
-        self.cx.return_(&[now]);
+        self.exit(now);
         self.cx.builder.switch_to_block(stay);
 
         // What libc's syscall wrapper does for a WebAssembly program (`docs/abi.md` §5.5):
@@ -124,7 +124,7 @@ impl Lower<'_, '_, '_, '_> {
         self.cx.builder.ins().brif(unwinding, unwind, &[], running, &[]);
         self.cx.builder.switch_to_block(unwind);
         let unwound = self.iconst(UNWOUND);
-        self.cx.return_(&[unwound]);
+        self.exit(unwound);
         self.cx.builder.switch_to_block(running);
         Ok(())
     }

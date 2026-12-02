@@ -46,7 +46,8 @@ impl From<VmaProt> for PagePerm {
 /// argument hands the callee a null `va_list`, and libc functions such as `fcntl` and `ioctl`
 /// read their optional argument before they know whether one was passed
 /// (`docs/abi.md` section 3). When the toolchain stops doing so this becomes
-/// [`PagePerm::NONE`] (`docs/arch-plan.md` M3-10).
+/// [`PagePerm::NONE`] (`docs/arch-plan.md` M3-10). A program that never does this can have
+/// no access at all already ([`AddressSpace::forbid_null_page_reads`]).
 pub const NULL_PAGE_PERM: PagePerm = PagePerm::RO;
 
 /// What the address space says about the pages starting at one address.
@@ -64,6 +65,24 @@ enum Span {
 }
 
 impl AddressSpace {
+    /// Access to the null page in this address space: [`NULL_PAGE_PERM`] unless
+    /// [`Self::forbid_null_page_reads`] was called. A `fork` child inherits it; an `exec` builds
+    /// a new address space and starts again from [`NULL_PAGE_PERM`].
+    #[must_use]
+    pub const fn null_page(&self) -> PagePerm {
+        self.null_page
+    }
+
+    /// Makes a load from the null page fault too, for an image whose code never reads there on
+    /// purpose: a `linux/riscv64` executable, built against stock libc (`docs/abi.md` §16.4).
+    /// The Go runtime relies on it: its compiler leaves out the check of a pointer it will
+    /// load from at a small offset, and turns the fault into a panic.
+    ///
+    /// Call it before the address space is charged ([`Self::charge_initial`]) and mirrored.
+    pub fn forbid_null_page_reads(&mut self) {
+        self.null_page = PagePerm::NONE;
+    }
+
     /// The span starting at page-aligned `cur` and where it ends (at most `limit`).
     fn span_at(&self, cur: u64, limit: u64) -> (Span, u64) {
         if cur < PAGE_SIZE {
@@ -89,7 +108,7 @@ impl AddressSpace {
 
     /// Makes the pages of `[start, end)` match the address space: pages under a VMA get its
     /// protection and keep what they hold, pages under no VMA are discarded, and the null page
-    /// gets [`NULL_PAGE_PERM`].
+    /// gets [`Self::null_page`].
     ///
     /// The range is widened to whole pages and cut off at [`GuestMem::mem_len`]. Ranges a
     /// `munmap` in progress still has to write back are left alone. If the host refuses a
@@ -109,7 +128,7 @@ impl AddressSpace {
             }
             let len = span_end.saturating_sub(cur);
             let res = match span {
-                Span::Null => mem.protect_pages(cur, len, NULL_PAGE_PERM),
+                Span::Null => mem.protect_pages(cur, len, self.null_page),
                 Span::Mapped(prot) => mem.protect_pages(cur, len, prot.into()),
                 Span::Free => mem.discard_pages(cur, len),
                 Span::Unmapping => Ok(()),

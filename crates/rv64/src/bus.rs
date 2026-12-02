@@ -20,4 +20,8 @@ pub trait Bus {
 
     /// Writes `bytes`. Needs write permission.
     fn store(&mut self, addr: u64, bytes: &[u8]) -> Result<(), BusFault>;
+
+    /// The monotonic clock in nanoseconds: what the counter CSRs read
+    /// (`decode::COUNTER_CSRS`).
+    fn time(&mut self) -> u64;
 }

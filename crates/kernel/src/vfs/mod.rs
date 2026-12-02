@@ -285,6 +285,21 @@ impl Vfs {
         self.overlay.truncate_file(norm_path, length)
     }
 
+    /// `fallocate` mode 0: makes the file at least `end` bytes long. The tmpfs backs every
+    /// byte of a file, so a range inside it needs nothing. A host bind mount does not
+    /// preallocate (`EOPNOTSUPP`, as a Linux filesystem without the operation says).
+    pub fn allocate_file(&mut self, norm_path: &str, end: u64) -> Result<(), Errno> {
+        check_ro_synth_write(norm_path)?;
+        if self.binds.matches(norm_path) || DevFs::is_builtin(norm_path) {
+            return Err(Errno::Eopnotsupp);
+        }
+        let size = u64::try_from(self.overlay.stat(norm_path)?.size).unwrap_or(0);
+        if end <= size {
+            return Ok(());
+        }
+        self.truncate_file(norm_path, end)
+    }
+
     pub fn mkdir(&mut self, norm_path: &str, mode: u32) -> Result<(), Errno> {
         check_ro_synth_write(norm_path)?;
         if self.binds.matches(norm_path) {

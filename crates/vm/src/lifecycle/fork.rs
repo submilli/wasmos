@@ -12,9 +12,8 @@ use wasmos_abi::signal::StackT;
 use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::fd::FdEntry;
 use wasmos_kernel::fork_policy::ProcessForkInfo;
-use wasmos_kernel::mem::PagePerm;
 use wasmos_kernel::mm::{
-    AddressSpace, ForkCopyVma, ForkSharedObjectVma, ForkZeroVma, KernelVmaKind, NULL_PAGE_PERM,
+    AddressSpace, ForkCopyVma, ForkSharedObjectVma, ForkZeroVma, KernelVmaKind,
     VmaBacking,
 };
 use wasmos_kernel::signal::{SIGSEGV, SignalActions};
@@ -221,7 +220,7 @@ async fn build_fork_child(
         .into());
     }
     snap.child_mm
-        .charge_initial(&os.budget, NULL_PAGE_PERM != PagePerm::NONE)
+        .charge_initial(&os.budget, true)
         .map_err(|err| mm_charge_to_vm_error(os, parent_pid, "fork", err))?;
     let linker = os.linker();
     let (mut child_store, store_id) = new_process_store(os, parent_pid, parent_tid);
@@ -245,7 +244,7 @@ async fn build_fork_child(
             page_overlaps_dso_data(&dso_ranges, page_idx)
         })?;
         finalize_dynamic_child_tls(&mut child_store, &child_dyn, &snap.dso_tls_bases).await?;
-        finish_child_memory(&mut child_store, child_mem, &snap.copy_vmas, &snap.zero_vmas)?;
+        finish_child_memory(&mut child_store, child_mem, snap.child_mm.null_page(), &snap.copy_vmas, &snap.zero_vmas)?;
         let child_sp = child_dyn.stack_pointer;
         let (child_entry_instance, child_fiber) =
             spawn_dynamic_entry_fiber(&mut child_store, &child_dyn, snap.entry_boot_ptr)?;
@@ -274,7 +273,7 @@ async fn build_fork_child(
         copy_private_vmas(&parent, &snap.copy_vmas, &mut child_store, child_mem, |page_idx| {
             page_idx < static_init_pages
         })?;
-        finish_child_memory(&mut child_store, child_mem, &snap.copy_vmas, &snap.zero_vmas)?;
+        finish_child_memory(&mut child_store, child_mem, snap.child_mm.null_page(), &snap.copy_vmas, &snap.zero_vmas)?;
         if let Some(g) = child_kb_global {
             g.set(&mut child_store, kb_value)
                 .map_err(KernelBug::Engine)?;

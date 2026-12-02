@@ -215,15 +215,25 @@ fn bulk_memory_operations_are_fault_safe_and_active_data_is_refused() {
     };
 
     // Host calls: both builtins can fail, and both ask the memory before they touch it. The
-    // third vendored crate changes only for that and for the foreign-code hook's trait method.
+    // third vendored crate changes only for that, for the foreign-code hook's trait method, and
+    // for the size up to which a table is computed at compile time (`docs/arch.md` §15).
     let environ_patch = read_text(&root.join("patches/wasmtime-environ-49.0.6-submilli.patch"));
     let environ_files: Vec<&str> =
         environ_patch.lines().filter_map(|l| l.strip_prefix("diff --git a/")).collect();
     assert_eq!(
         environ_files,
-        ["src/builtin.rs b/src/builtin.rs", "src/compile/mod.rs b/src/compile/mod.rs"]
+        [
+            "src/builtin.rs b/src/builtin.rs",
+            "src/compile/mod.rs b/src/compile/mod.rs",
+            "src/compile/module_environ.rs b/src/compile/module_environ.rs",
+            "src/tunables.rs b/src/tunables.rs",
+        ]
     );
     let environ = added("wasmtime-environ-49.0.6-submilli.patch");
+    // The table limit is a setting with Wasmtime's default, raised only by the VM.
+    assert!(environ.contains("pub precomputed_table_limit: u64,") && environ.contains("precomputed_table_limit: 1 << 20,"));
+    assert!(added("wasmtime-49.0.6-submilli.patch").contains("pub fn precomputed_table_limit(&mut self, elements: u64)"));
+    assert!(read_text(&root.join("crates/vm/src/host.rs")).contains("cfg.precomputed_table_limit(wasmos_abi::DYN_BASE);"));
     for builtin in [
         "memory_copy(vmctx: vmctx, dst: pointer, src: pointer, len: size) -> bool;",
         "memory_fill(vmctx: vmctx, dst: pointer, val: u32, len: size) -> bool;",

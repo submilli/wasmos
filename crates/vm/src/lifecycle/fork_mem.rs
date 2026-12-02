@@ -12,7 +12,7 @@
 //! 2. [`copy_private_vmas`] copies each VMA in `copy_vmas` from the parent, including committed
 //!    `PROT_NONE` VMAs (temporarily toggling read access on the parent's pages while holding the
 //!    parent's `Store`). All-zero pages stay untouched unless instantiation may have written them.
-//! 3. [`finish_child_memory`] commits the null page (`NULL_PAGE_PERM`), narrows each copied VMA
+//! 3. [`finish_child_memory`] commits the null page (`AddressSpace::null_page`), narrows each copied VMA
 //!    from temporary `RW` to its real `vma.prot`, and commits fresh zero-filled pages directly at
 //!    `vma.prot` for each committed `MADV_WIPEONFORK` VMA (`zero_vmas`). Empty gaps are already
 //!    uncommitted and require zero host calls.
@@ -21,7 +21,9 @@
 
 use wasmos_abi::Errno;
 use wasmos_kernel::mem::{GuestMem, PagePerm};
-use wasmos_kernel::mm::{ForkCopyVma, ForkZeroVma, NULL_PAGE_PERM};
+use wasmos_kernel::mm::{ForkCopyVma, ForkZeroVma};
+#[cfg(doc)]
+use wasmos_kernel::mm::AddressSpace;
 use wasmtime::{Memory, Store};
 
 use crate::error::{GuestFault, KernelBug};
@@ -128,21 +130,23 @@ pub(super) fn copy_private_vmas(
 }
 
 /// Applies final page protections to the freshly built child reservation:
-/// - commits the null page at [`NULL_PAGE_PERM`] when non-`NONE`,
+/// - commits the null page at `null_page`, the child's [`AddressSpace::null_page`], when
+///   non-`NONE`,
 /// - narrows non-`RW` copied VMAs to their exact `vma.prot` (preserving content for `PROT_NONE`),
 /// - commits fresh zero-filled pages directly at `vma.prot` for each `MADV_WIPEONFORK` VMA in
 ///   `zero_vmas`.
 pub(super) fn finish_child_memory(
     child_store: &mut Store<StoreData>,
     child_mem: Memory,
+    null_page: PagePerm,
     copy_vmas: &[ForkCopyVma],
     zero_vmas: &[ForkZeroVma],
 ) -> VmResult<()> {
     let mut child = ProcMem::new(child_store, child_mem)?;
     let protect_failed = |_| GuestFault::oom("the host could not protect the forked child");
-    if NULL_PAGE_PERM != PagePerm::NONE {
+    if null_page != PagePerm::NONE {
         child
-            .protect_pages(0, WASM_PAGE_SIZE, NULL_PAGE_PERM)
+            .protect_pages(0, WASM_PAGE_SIZE, null_page)
             .map_err(protect_failed)?;
     }
     for vma in copy_vmas {

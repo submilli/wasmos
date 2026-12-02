@@ -81,6 +81,44 @@ jobs:
       - name: Run RISC-V executables under the kernel
         run: cargo test -p wasmos-vm --test rv64_elf
 
+  # The Go toolchain package (arch-plan.md M4-25): `wasmos pull`, then `go version`, `gofmt`,
+  # `go build` of a program with goroutines and a child process, and the program it built.
+  # Release build: the translator and the engine compile every Go tool on a cold cache.
+  go-toolchain:
+    name: Go toolchain package (linux-x86_64)
+    runs-on: ubuntu-latest
+    env:
+      GO_IMAGE: ghcr.io/wasmos-pkgs/go:v2-1.27.4-r0
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: go-toolchain
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Build wasmos
+        run: cargo build --release -p wasmos-cli --bin wasmos
+
+      # Compiled code is keyed by the translator's fingerprint, so a stale entry is never used.
+      - name: Cache compiled Go tools
+        uses: actions/cache@v4
+        with:
+          path: target/go-cache
+          key: go-compiled-${{ github.sha }}
+          restore-keys: go-compiled-
+
+      - name: Pull and run the Go toolchain
+        run: |
+          python3 tests/go/check.py \
+            --wasmos target/release/wasmos \
+            --image "$GO_IMAGE" \
+            --cache-dir target/go-cache
+
   kernel:
     name: Build, lint, test & conformance (${{ matrix.target }})
     runs-on: ${{ matrix.os }}

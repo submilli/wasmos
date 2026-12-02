@@ -51,6 +51,20 @@ fn futex_wait_mismatch_wake_and_fake_clock_timeout() {
 }
 
 #[test]
+fn a_futex_wait_resumed_without_a_wake_returns_if_the_word_changed() {
+    // Whatever resumed the thread (a signal another thread took) left it without the
+    // `FUTEX_WAKE` that came with the change: blocking again would wait forever.
+    let mut h = SyscallHarness::new();
+    let uaddr = h.alloc(16);
+    assert_eq!(h.mem.write_u32(uaddr, 7), Ok(()));
+    let out = h.run_fn_with_wakeup(
+        |c| sys_futex(c, uaddr, i32_op(FUTEX_WAIT), 7, 0, 0, 0),
+        move |_k, mem| assert_eq!(mem.write_u32(uaddr, 8), Ok(())),
+    );
+    assert_eq!(out, SyscallOutcome::ok(0));
+}
+
+#[test]
 fn futex_cmp_requeue_and_wake_op_update_memory_and_waiters() {
     let mut h = SyscallHarness::new();
     insert_test_proc_and_thread(&mut h.kernel, 1, 2, 0x2_0000);

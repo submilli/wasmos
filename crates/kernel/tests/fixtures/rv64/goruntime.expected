@@ -1,0 +1,14 @@
+counters: in order 1, near the clock 1
+load: addr 0x8 code 1
+store: addr 0x100 code 1
+registers: addr 0x18 s2 0x1234 s3 0x5678 pc at the load
+many sites: 10922560
+many sites: fault after 318, addr 0
+repeated: 100
+no handler: signaled 1, signal 11
+after the leading nop: 42, from the start: 42
+epoll after a child exits: 1 event, data 7
+fallocate: 0, size 5000
+fallocate keep size: 0, size 5000
+fallocate inside: 0, size 5000
+fallocate on a pipe: -1, ESPIPE

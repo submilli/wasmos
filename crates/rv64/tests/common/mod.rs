@@ -30,12 +30,14 @@ pub struct Ram {
     pub exec: Range<u64>,
     pub read: Range<u64>,
     pub write: Range<u64>,
+    /// What `Bus::time` returns.
+    pub now: u64,
 }
 
 impl Ram {
     pub fn new(base: u64, size: usize) -> Self {
         let whole = base..base.saturating_add(size as u64);
-        Self { base, bytes: vec![0; size], exec: whole.clone(), read: whole.clone(), write: whole }
+        Self { base, bytes: vec![0; size], exec: whole.clone(), read: whole.clone(), write: whole, now: 0 }
     }
 
     /// The part of `self.bytes` an access of `len` bytes at `addr` covers, if `allowed` and the
@@ -94,6 +96,10 @@ impl Bus for Ram {
         let span = self.span(&self.write, addr, bytes.len())?;
         self.bytes.get_mut(span).ok_or(BusFault { addr })?.copy_from_slice(bytes);
         Ok(())
+    }
+
+    fn time(&mut self) -> u64 {
+        self.now
     }
 }
 

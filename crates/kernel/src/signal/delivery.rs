@@ -167,13 +167,13 @@ pub fn sys_sigdeliver_mem(
             si_errno: 0,
             si_code: origin.map_or(SI_USER, |o| o.code),
             si_pid: origin.map_or(0, |o| o.sender_pid),
-            si_uid: 0, si_status: 0, si_value: 0, si_addr: 0,
+            si_uid: 0, si_status: 0, si_value: 0, si_addr: origin.map_or(0, |o| o.addr),
         },
         uc: UContext {
             uc_flags: 0, uc_link: 0,
             uc_stack: report_alt_stack(alt, was_on_alt),
             uc_sigmask: saved_mask,
-            uc_mcontext: MContext { sp, pc: 0, fault_address: 0 },
+            uc_mcontext: MContext { sp, pc: 0, fault_address: origin.map_or(0, |o| o.addr) },
         },
     };
     if mem.write_struct(frame_addr, &frame).is_err() {

@@ -113,7 +113,19 @@ pub const fn fbit(r: u8) -> RegSet {
 pub const ECALL_USES: RegSet = (1 << 17) | (0x3f << 10);
 pub const A0: RegSet = 1 << 10;
 
+/// The CSR numbers of the counters `cycle`, `time` and `instret`, which `rdcycle`, `rdtime`
+/// and `rdinstret` read. Their high halves (`0xc80`..) exist on RV32 only. All three read
+/// the monotonic clock in nanoseconds (`docs/abi.md` §12.5), and none can be written.
+pub const COUNTER_CSRS: core::ops::RangeInclusive<i64> = 0xc00..=0xc02;
+
 impl Inst {
+    /// Whether a CSR instruction writes its CSR: `csrrw` always, `csrrs` and `csrrc` (and
+    /// their immediate forms) only with a source other than zero. A write to a read-only CSR
+    /// is illegal, a read of it is not.
+    pub fn csr_writes(&self) -> bool {
+        matches!(self.op, Op::Csrrw | Op::Csrrwi) || self.rs1 != 0
+    }
+
     #[rustfmt::skip]
     pub fn shape(&self) -> Shape {
         use Op::*;

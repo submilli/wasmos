@@ -134,6 +134,9 @@ pub enum SignalTarget {
 pub struct SignalOrigin {
     pub code: i32,
     pub sender_pid: i32,
+    /// `si_addr` and the frame's `fault_address`: the address a fault was raised for
+    /// (`SYS_sigfault`), zero for a signal that was sent.
+    pub addr: u64,
 }
 
 /// Returns a disabled `stack_t` (`SS_DISABLE`).
@@ -203,6 +206,12 @@ impl SignalsV2 {
         }
     }
 
+    /// Remember the fault a signal stands for, for `siginfo_t` (`SYS_sigfault`).
+    pub fn note_fault(&mut self, tid: i32, sig: u8, code: i32, addr: u64) {
+        let origin = SignalOrigin { code, sender_pid: 0, addr };
+        self.origins.insert((SignalTarget::Thread(tid), sig), origin);
+    }
+
     /// Remember who sent a signal, for `siginfo_t`.
     pub fn note_sent(
         &mut self,
@@ -217,6 +226,7 @@ impl SignalsV2 {
             SignalOrigin {
                 code,
                 sender_pid,
+                addr: 0,
             },
         );
     }

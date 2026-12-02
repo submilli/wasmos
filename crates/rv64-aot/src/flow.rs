@@ -10,11 +10,40 @@
 //!   are stored at a sync point.
 //! - **live** (backward, may): registers possibly read before being written. Only these are
 //!   loaded at function entry and after a call returns. A store at a sync point is a read.
+//!
+//! A *fault site* (`fault_base`) is a load or store that tests for a null pointer first, and
+//! stores the dirty registers on its cold side to enter a `SIGSEGV` handler. On a path with
+//! no call, nothing else stores them, so in a long stretch of such code every register the
+//! function writes is dirty and every site stores them all: most of the code, and most of
+//! the compiler's work, for paths that are almost never taken. So a site where more than
+//! `SYNC_ABOVE` registers are dirty is a sync point too: it stores them on the normal path,
+//! and the sites after it store what changed since.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::decode::{RegSet, A0};
+use crate::decode::{xbit, Inst, Op, RegSet, A0};
 use crate::program::{Block, Term};
+
+/// A fault site with more dirty registers than this stores them on the normal path.
+const SYNC_ABOVE: u32 = 8;
+/// Only a function with at least this many fault sites syncs at any: see `choose_syncs`.
+const SYNC_MIN_SITES: usize = 256;
+
+/// `sp`, `gp` and `tp`: base registers that hold a valid address in any program that runs.
+pub const NEVER_NULL: RegSet = xbit(2) | xbit(3) | xbit(4);
+
+/// The base register and offset of an access that tests for a null pointer before it is made
+/// (`lower::fault`). The first access through a register's value in a block is tested; a
+/// later one through the same value is not. An `sc` is never one: it only stores after an
+/// `lr` on the same address succeeded.
+pub fn fault_base(inst: &Inst) -> Option<(u8, i64)> {
+    use Op::*;
+    match inst.op {
+        Lb | Lh | Lw | Ld | Lbu | Lhu | Lwu | Sb | Sh | Sw | Sd | Fl | Fs => Some((inst.rs1, inst.imm)),
+        Lr | AmoSwap | AmoAdd | AmoXor | AmoAnd | AmoOr | AmoMin | AmoMax | AmoMinu | AmoMaxu => Some((inst.rs1, 0)),
+        _ => None,
+    }
+}
 
 pub struct Flow {
     /// Registers to store when a signal poll leaves from the start of block `i`.
@@ -25,6 +54,8 @@ pub struct Flow {
     live_in: Vec<RegSet>,
     /// Registers that must hold a value at the dispatch block (entry at any block).
     pub live_dispatch: RegSet,
+    /// The fault sites that store the dirty registers on the normal path, by address.
+    syncs: BTreeSet<u64>,
 }
 
 impl Flow {
@@ -39,14 +70,25 @@ impl Flow {
     pub fn live_in(&self, block: usize) -> RegSet {
         set_at(&self.live_in, block)
     }
+
+    /// Whether the fault site at `pc` stores the dirty registers before its test.
+    pub fn syncs_at(&self, pc: u64) -> bool {
+        self.syncs.contains(&pc)
+    }
+}
+
+/// One instruction, as the analysis sees it.
+struct Step {
+    pc: u64,
+    uses: RegSet,
+    defs: RegSet,
+    /// A fault site: it reads every dirty register.
+    site: bool,
 }
 
 /// What the analysis needs to know about one block.
 struct Node {
-    /// Read before written inside the block (the terminator's operands included).
-    uses: RegSet,
-    /// Written before the terminator's sync.
-    defs: RegSet,
+    steps: Vec<Step>,
     /// In-function successors that inherit this block's SSA values.
     succs: Vec<usize>,
     /// The block can leave the function, which stores the dirty registers.
@@ -58,22 +100,49 @@ struct Node {
     poll: bool,
 }
 
+impl Node {
+    /// The dirty registers at the end of the block, given those on entry, and before each
+    /// fault site in `sites` (if given). A site in `syncs` empties the set.
+    fn dirty(&self, dirty_in: RegSet, syncs: &BTreeSet<u64>, mut sites: Option<&mut Vec<(u64, RegSet)>>) -> RegSet {
+        let mut dirty = dirty_in;
+        for step in &self.steps {
+            if step.site {
+                if let Some(sites) = sites.as_deref_mut() {
+                    sites.push((step.pc, dirty));
+                }
+                if syncs.contains(&step.pc) {
+                    dirty = 0;
+                }
+            }
+            dirty |= step.defs;
+        }
+        dirty
+    }
+}
+
 fn node(block: &Block, index: &BTreeMap<u64, usize>) -> Node {
     let ecall = matches!(block.term, Term::Ecall { .. });
-    let (mut uses, mut defs) = (0, 0);
+    let mut steps = Vec::with_capacity(block.insts.len());
+    let mut checked: RegSet = 0;
     let mut insts = block.insts.iter().peekable();
-    while let Some((_, inst)) = insts.next() {
-        let (u, mut d) = inst.uses_defs();
+    while let Some(&(pc, ref inst)) = insts.next() {
+        let (uses, mut defs) = inst.uses_defs();
         if ecall && insts.peek().is_none() {
             // `a0` is written after the sync, not before it.
-            d = 0;
+            defs = 0;
         }
-        uses |= u & !defs;
-        defs |= d;
+        let site = match fault_base(inst) {
+            Some((base, _)) if (NEVER_NULL | checked) & xbit(base) == 0 => {
+                checked |= xbit(base);
+                true
+            }
+            _ => false,
+        };
+        checked &= !defs;
+        steps.push(Step { pc, uses, defs, site });
     }
 
-    let mut node =
-        Node { uses, defs, succs: Vec::new(), leaves: false, indirect: false, ecall, poll: block.loop_header };
+    let mut node = Node { steps, succs: Vec::new(), leaves: false, indirect: false, ecall, poll: block.loop_header };
     let mut edge = |addr: u64| match index.get(&addr) {
         Some(&to) => node.succs.push(to),
         None => node.leaves = true,
@@ -98,22 +167,19 @@ fn set_at(sets: &[RegSet], at: usize) -> RegSet {
     sets.get(at).copied().unwrap_or(0)
 }
 
-pub fn analyze(blocks: &[Block]) -> Flow {
-    let index: BTreeMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
-    let nodes: Vec<Node> = blocks.iter().map(|block| node(block, &index)).collect();
-    let n = nodes.len();
-
-    // Forward: dirty registers at the end of each block, before its terminator syncs.
-    //
-    // An indirect jump stores its dirty registers before it dispatches, so the blocks it can
-    // land on (any of them) inherit nothing dirty from it. Without that, one `switch` would
-    // make every register it has seen written count as dirty at every call in the function.
-    let mut dirty_in: Vec<RegSet> = vec![0; n];
-    let mut dirty_at_end: Vec<RegSet> = vec![0; n];
+/// Forward: dirty registers on entry to and at the end of each block, before its terminator
+/// syncs.
+///
+/// An indirect jump stores its dirty registers before it dispatches, so the blocks it can
+/// land on (any of them) inherit nothing dirty from it. Without that, one `switch` would make
+/// every register it has seen written count as dirty at every call in the function.
+fn dirty(nodes: &[Node], syncs: &BTreeSet<u64>) -> (Vec<RegSet>, Vec<RegSet>) {
+    let mut dirty_in: Vec<RegSet> = vec![0; nodes.len()];
+    let mut dirty_at_end: Vec<RegSet> = vec![0; nodes.len()];
     loop {
         let mut changed = false;
         for (i, node) in nodes.iter().enumerate() {
-            let at_end = set_at(&dirty_in, i) | node.defs;
+            let at_end = node.dirty(set_at(&dirty_in, i), syncs, None);
             if let Some(slot) = dirty_at_end.get_mut(i) {
                 *slot = at_end;
             }
@@ -127,35 +193,102 @@ pub fn analyze(blocks: &[Block]) -> Flow {
             }
         }
         if !changed {
-            break;
+            return (dirty_in, dirty_at_end);
         }
     }
+}
+
+/// The fault sites that sync: in each block that is on no cycle, in order, a site that would
+/// store more than `SYNC_ABOVE` registers, given what an analysis without syncs finds dirty
+/// on entry. Fixing them first keeps the analysis with them monotone.
+///
+/// A sync costs stores each time it runs. In a loop that is every iteration, and in a small
+/// function every call: either made Go's `encoding/json` and `fmt` a tenth to a fifth slower.
+/// What a function's sites cost the compiler grows with their number times what each stores,
+/// so it is the large functions, often run once (those that initialize tables), that blow up:
+/// `cmd/internal/obj/arm64.init` stored 22 registers at each of 14,000 sites. So only a
+/// function with `SYNC_MIN_SITES` sites syncs, and only outside its loops.
+fn choose_syncs(nodes: &[Node], dirty_in: &[RegSet]) -> BTreeSet<u64> {
+    // An indirect jump can land on any block.
+    let all: Vec<usize> = (0..nodes.len()).collect();
+    let graph: Vec<Vec<usize>> =
+        nodes.iter().map(|node| if node.indirect { all.clone() } else { node.succs.clone() }).collect();
+    let cyclic = crate::loops::on_cycle(&graph);
+    let mut syncs = BTreeSet::new();
+    if nodes.iter().flat_map(|node| &node.steps).filter(|step| step.site).count() < SYNC_MIN_SITES {
+        return syncs;
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        if cyclic.get(i).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut dirty = set_at(dirty_in, i);
+        for step in &node.steps {
+            if step.site && dirty.count_ones() > SYNC_ABOVE {
+                syncs.insert(step.pc);
+                dirty = 0;
+            }
+            dirty |= step.defs;
+        }
+    }
+    syncs
+}
+
+pub fn analyze(blocks: &[Block]) -> Flow {
+    let index: BTreeMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let nodes: Vec<Node> = blocks.iter().map(|block| node(block, &index)).collect();
+    let none = BTreeSet::new();
+    let (unsynced_in, _) = dirty(&nodes, &none);
+    let syncs = choose_syncs(&nodes, &unsynced_in);
+    let (dirty_in, dirty_at_end) = dirty(&nodes, &syncs);
+
+    // What each fault site stores, which it reads.
+    let site_reads: Vec<Vec<(u64, RegSet)>> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| {
+            let mut sites = Vec::new();
+            node.dirty(set_at(&dirty_in, i), &syncs, Some(&mut sites));
+            sites
+        })
+        .collect();
 
     // Backward: live registers on entry to each block.
+    let n = nodes.len();
     let mut live_in: Vec<RegSet> = vec![0; n];
     let mut live_dispatch: RegSet = 0;
     loop {
         let mut changed = false;
         for (i, node) in nodes.iter().enumerate().rev() {
-            let mut out = node.succs.iter().fold(0, |acc, &to| acc | set_at(&live_in, to));
+            let mut live = node.succs.iter().fold(0, |acc, &to| acc | set_at(&live_in, to));
             if node.ecall {
                 // The result register is written after the sync.
-                out &= !A0;
+                live &= !A0;
             }
             if node.indirect {
-                out |= live_dispatch;
+                live |= live_dispatch;
             }
             if node.leaves || node.ecall {
-                out |= set_at(&dirty_at_end, i);
+                live |= set_at(&dirty_at_end, i);
             }
-            let mut new = node.uses | (out & !node.defs);
+            let mut reads = site_reads.get(i).map(|sites| sites.iter().rev().peekable());
+            for step in node.steps.iter().rev() {
+                live = (live & !step.defs) | step.uses;
+                if step.site {
+                    // The test comes before the access, so it reads the registers dirty
+                    // before the instruction writes any.
+                    if let Some(&(_, dirty)) = reads.as_mut().and_then(|reads| reads.next()) {
+                        live |= dirty;
+                    }
+                }
+            }
             if node.poll {
                 // The poll's store reads each of them, so each must hold a value on every path
                 // to the loop, including the ones that never wrote it.
-                new |= set_at(&dirty_in, i);
+                live |= set_at(&dirty_in, i);
             }
-            if let Some(slot) = live_in.get_mut(i).filter(|slot| **slot != new) {
-                *slot = new;
+            if let Some(slot) = live_in.get_mut(i).filter(|slot| **slot != live) {
+                *slot = live;
                 changed = true;
             }
         }
@@ -169,5 +302,5 @@ pub fn analyze(blocks: &[Block]) -> Flow {
         }
     }
 
-    Flow { dirty_in, dirty_at_end, live_in, live_dispatch }
+    Flow { dirty_in, dirty_at_end, live_in, live_dispatch, syncs }
 }

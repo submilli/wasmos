@@ -427,6 +427,16 @@
       "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
     },
     {
+      "path": "rv64/goruntime.elf",
+      "sha256": "d024e1ee589e77a4154b0a952d341034c767a56dae919a6cca24455553c4fe68",
+      "size": 39048,
+      "abi_major": 2,
+      "source": "rv64/goruntime.c",
+      "expected": "rv64/goruntime.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
       "path": "rv64/process.elf",
       "sha256": "06c26e41c68fa0a1e8b756a42cb48cd2568f981ff1e0fb5cd430e808cb278fc7",
       "size": 43728,

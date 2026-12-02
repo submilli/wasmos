@@ -30,6 +30,7 @@ SYNTHETIC_IMPORTS: list[tuple[str, str, list[str], bool]] = [
     ("SYS_spawn", "spawn", ["i64", "i64", "i64", "i64"], False),
     ("SYS_thread_clone", "thread_clone", ["i64", "i64", "i64", "i64", "i64"], False),
     ("SYS_sigdeliver", "sigdeliver", ["i64"], False),
+    ("SYS_sigfault", "sigfault", ["i32", "i32", "i64"], False),
     ("SYS_dlopen", "dlopen", ["i64", "i32", "i64", "i64", "i64", "i64"], False),
     ("SYS_dlsym", "dlsym", ["i64", "i64", "i64", "i64", "i64"], False),
     ("SYS_dlclose", "dlclose", ["i64"], False),

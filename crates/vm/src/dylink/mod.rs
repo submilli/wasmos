@@ -17,8 +17,7 @@ use std::sync::Arc;
 use wasmos_abi::TargetHeader;
 use wasmos_kernel::dylink::{PreloadedDsoCache, parent_dir_of, parse_dylink0};
 use wasmos_kernel::entropy::Entropy;
-use wasmos_kernel::mem::PagePerm;
-use wasmos_kernel::mm::{AddressSpace, AddressSpaceMode, KernelVmaKind, NULL_PAGE_PERM};
+use wasmos_kernel::mm::{AddressSpace, AddressSpaceMode, KernelVmaKind};
 use wasmtime::{
     Global, GlobalType, Linker, Memory, Module, Mutability, Ref, RefType, Store, Table, TableType,
     TypedFunc, Val, ValType,
@@ -333,7 +332,7 @@ pub(crate) async fn spawn_dynamic_image(
         os.task_size(),
     );
     initial_mm
-        .charge_initial(&os.budget, NULL_PAGE_PERM != PagePerm::NONE)
+        .charge_initial(&os.budget, true)
         .map_err(|err| mm_charge_to_vm_error(os, lookup_pid, "exec", err))?;
     let mem = allocate_image_memory(store, layout.init_pages)?;
     instantiate_dynamic_image(

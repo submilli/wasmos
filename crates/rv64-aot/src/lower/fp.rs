@@ -13,6 +13,8 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I32, I64};
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value};
 
+use wasmtime_environ::WasmResult;
+
 use super::Lower;
 use crate::decode::{Inst, Op};
 
@@ -76,12 +78,12 @@ impl Lower<'_, '_, '_, '_> {
         self.cx.builder.ins().fcmp(FloatCC::Unordered, value, value)
     }
 
-    pub(super) fn float(&mut self, inst: &Inst) {
+    pub(super) fn float(&mut self, inst: &Inst) -> WasmResult<()> {
         use Op::*;
         let (rd, rs1, rs2, dbl) = (inst.rd, inst.rs1, inst.rs2, inst.dbl);
         match inst.op {
             Fl => {
-                let (addr, flags) = self.mem(rs1, inst.imm, if dbl { 8 } else { 4 });
+                let (addr, flags) = self.mem(rs1, inst.imm, if dbl { 8 } else { 4 })?;
                 if dbl {
                     let value = self.cx.builder.ins().load(F64, flags, addr, 0);
                     self.set_f(rd, value);
@@ -92,7 +94,7 @@ impl Lower<'_, '_, '_, '_> {
             }
             Fs => {
                 let value = self.f(rs2);
-                let (addr, flags) = self.mem(rs1, inst.imm, if dbl { 8 } else { 4 });
+                let (addr, flags) = self.mem(rs1, inst.imm, if dbl { 8 } else { 4 })?;
                 if dbl {
                     self.cx.builder.ins().store(flags, value, addr, 0);
                 } else {
@@ -263,6 +265,7 @@ impl Lower<'_, '_, '_, '_> {
             // `inst` sends only the operations above here.
             _ => {}
         }
+        Ok(())
     }
 
     /// Rounds `value` to an integral value in rounding mode `rm`, ahead of a conversion that

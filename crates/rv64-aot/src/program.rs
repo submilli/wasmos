@@ -166,6 +166,7 @@ impl Program {
             }
         }
         program.scan_code_pointers(&mut extra);
+        program.after_leading_nops(&mut extra);
         program.extra_leaders = extra;
         program.twins = (0..program.functions.len())
             .filter(|&index| {
@@ -203,6 +204,26 @@ impl Program {
                     consider(u64::from_le_bytes(*word));
                 }
                 addr = addr.wrapping_add(8);
+            }
+        }
+    }
+
+    /// Records the instruction after a `nop` that starts a function, or that starts code
+    /// whose address the program takes. That is where the Go runtime sends every goroutine
+    /// when its function returns: the return address it gives one is `runtime.goexit + 4`,
+    /// computed at run time, and `goexit` begins with a `nop` so that the instruction before
+    /// that address is still in `goexit` for tracebacks (`runtime/asm_riscv64.s`). In a
+    /// stripped executable `goexit` is no symbol, only an address in data. Other code that
+    /// starts with a `nop` (patchable function entries) only gets one more entry point.
+    fn after_leading_nops(&self, out: &mut BTreeSet<u64>) {
+        let taken: Vec<u64> = out.iter().copied().collect();
+        for start in self.functions.iter().map(|func| func.start).chain(taken) {
+            let Some(first) = self.image.bytes_at(start).and_then(decode::decode) else { continue };
+            let nop = first.op == Op::Addi && first.rd == 0 && first.rs1 == 0 && first.imm == 0;
+            let next = start.saturating_add(u64::from(first.len));
+            let inside = self.function_containing(start).and_then(|f| self.functions.get(f)).is_some_and(|f| next < f.end);
+            if nop && inside {
+                out.insert(next);
             }
         }
     }

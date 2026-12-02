@@ -236,3 +236,37 @@ fn utimensat_tracks_independent_atime_and_rejects_non_dir_traversal() {
     assert_eq!(h.mem.read_i64(stat_buf.saturating_add(88)), Ok(1_700_000_050));
     assert_eq!(h.mem.read_i64(stat_buf.saturating_add(96)), Ok(579_000));
 }
+
+#[test]
+fn fallocate_grows_a_file_and_refuses_what_it_cannot_do() {
+    let mut h = SyscallHarness::new();
+    let file_p = h.alloc_cstr("/grow");
+    assert_eq!(h.call(|c| sys_openat(c, AT_FDCWD, file_p, O_CREAT | O_RDWR, 0o600)), SyscallOutcome::ok(3));
+    let stat_buf = h.alloc(128);
+    let size = |h: &mut SyscallHarness| {
+        assert_eq!(h.call(|c| sys_fstat(c, 3, stat_buf)), SyscallOutcome::ok(0));
+        h.mem.read_struct::<KStat>(stat_buf).map(|s| s.size)
+    };
+
+    assert_eq!(h.call(|c| sys_fallocate(c, 3, 0, 0, 5000)), SyscallOutcome::ok(0));
+    assert_eq!(size(&mut h), Ok(5000));
+    // `FALLOC_FL_KEEP_SIZE` reserves without growing, and a range inside the file changes
+    // nothing.
+    assert_eq!(h.call(|c| sys_fallocate(c, 3, 1, 0, 9000)), SyscallOutcome::ok(0));
+    assert_eq!(h.call(|c| sys_fallocate(c, 3, 0, 100, 100)), SyscallOutcome::ok(0));
+    assert_eq!(size(&mut h), Ok(5000));
+
+    // Punching holes and the other modes are not supported; bad ranges are invalid.
+    assert_eq!(h.call(|c| sys_fallocate(c, 3, 3, 0, 10)), SyscallOutcome::err(Errno::Eopnotsupp));
+    assert_eq!(h.call(|c| sys_fallocate(c, 3, 0, 0, 0)), SyscallOutcome::err(Errno::Einval));
+    assert_eq!(h.call(|c| sys_fallocate(c, 3, 0, -1, 10)), SyscallOutcome::err(Errno::Einval));
+    assert_eq!(h.call(|c| sys_fallocate(c, 3, 0, i64::MAX, 10)), SyscallOutcome::err(Errno::Efbig));
+
+    let ro_fd = h.call(|c| sys_openat(c, AT_FDCWD, file_p, O_RDONLY, 0));
+    assert_eq!(ro_fd, SyscallOutcome::ok(4));
+    assert_eq!(h.call(|c| sys_fallocate(c, 4, 0, 0, 10)), SyscallOutcome::err(Errno::Ebadf));
+    let pair = h.alloc(8);
+    assert_eq!(h.call(|c| crate::syscall::io::sys_pipe2(c, pair, 0)), SyscallOutcome::ok(0));
+    let wfd = h.mem.read_i32(pair.saturating_add(4)).unwrap_or(-1);
+    assert_eq!(h.call(|c| sys_fallocate(c, wfd, 0, 0, 10)), SyscallOutcome::err(Errno::Espipe));
+}

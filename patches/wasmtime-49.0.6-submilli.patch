@@ -1011,3 +1011,42 @@ index 7ea34b1..91a293a 100644
          pub(crate) fn trace_gc_roots(
              &mut self,
              modules: &ModuleRegistry,
+diff --git a/src/config.rs b/src/config.rs
+index 53b62803cbd7c6ce29eb1f16a0e1dc53b97d291a..90fb38d9dec16625afd2c668e018f13133fa0ec9 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -2187,6 +2187,19 @@ impl Config {
+         self
+     }
+ 
++    /// submilli: the largest funcref table, in elements, whose initial
++    /// contents are computed when a module is compiled instead of being
++    /// written by its startup function. Applies with
++    /// [`Config::table_lazy_init`].
++    ///
++    /// ## Default
++    ///
++    /// `1 << 20`.
++    pub fn precomputed_table_limit(&mut self, elements: u64) -> &mut Self {
++        self.tunables.precomputed_table_limit = Some(elements);
++        self
++    }
++
+     /// Configure the version information used in serialized and deserialized [`crate::Module`]s.
+     /// This effects the behavior of [`crate::Module::serialize()`], as well as
+     /// [`crate::Module::deserialize()`] and related functions.
+diff --git a/src/engine/serialization.rs b/src/engine/serialization.rs
+index b335db1cca8c9000ecccd3c8e1244449be714aae..90a861bbbd5d39578eda2f11847406bf7caebaef 100644
+--- a/src/engine/serialization.rs
++++ b/src/engine/serialization.rs
+@@ -319,6 +319,10 @@ impl Metadata<'_> {
+             // This doesn't affect compilation, it's just a runtime setting.
+             memory_reservation_for_growth: _,
+ 
++            // This only decides how table contents are computed: a module
++            // compiled under any value is correct under any other.
++            precomputed_table_limit: _,
++
+             // This does technically affect compilation but modules with/without
+             // trap information can be loaded into engines with the opposite
+             // setting just fine (it's just a section in the compiled file and

@@ -9,6 +9,7 @@ __LINUX_IMPORT("SYS_fork") long __linux_sys_fork(void);
 __LINUX_IMPORT("SYS_spawn") long __linux_sys_spawn(long, long, long, long);
 __LINUX_IMPORT("SYS_thread_clone") long __linux_sys_thread_clone(long, long, long, long, long);
 __LINUX_IMPORT("SYS_sigdeliver") long __linux_sys_sigdeliver(long);
+__LINUX_IMPORT("SYS_sigfault") long __linux_sys_sigfault(int, int, long);
 __LINUX_IMPORT("SYS_dlopen") long __linux_sys_dlopen(long, int, long, long, long, long);
 __LINUX_IMPORT("SYS_dlsym") long __linux_sys_dlsym(long, long, long, long, long);
 __LINUX_IMPORT("SYS_dlclose") long __linux_sys_dlclose(long);

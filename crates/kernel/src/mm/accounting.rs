@@ -5,7 +5,7 @@
 //! it holds RAII leases ([`BudgetGuard`] and [`VmaCountGuard`]) covering:
 //! - every committed page in `self.vmas` (`vma.committed == true`),
 //! - any pages currently held in `self.unmapping` awaiting bind-mount `MAP_SHARED` writeback,
-//! - the null page (when committed read-only on the host, [`NULL_PAGE_PERM`]), and
+//! - the null page (when committed read-only on the host, [`AddressSpace::null_page`]), and
 //! - every live VMA's metadata bytes ([`VMA_METADATA_BYTES`]) and per-OS VMA count cap.
 //!
 //! Dropping an [`AddressSpace`] (on process exit, `execve`, failed `fork`, or `OomKilled`)
@@ -21,7 +21,7 @@ use wasmos_abi::linux::{
 };
 use wasmos_abi::PAGE_SIZE;
 
-use super::{AddressSpace, MremapPlan, NULL_PAGE_PERM, VmaProt, is_page_aligned, page_align_up};
+use super::{AddressSpace, MremapPlan, VmaProt, is_page_aligned, page_align_up};
 use crate::budget::{BudgetGuard, ChargeError, MemoryBudget, VMA_METADATA_BYTES, VmaCountGuard};
 use crate::mem::PagePerm;
 
@@ -283,14 +283,14 @@ impl AddressSpace {
     }
 
     /// Charges all currently mapped committed pages, VMA metadata, VMA slots, and (when
-    /// `charge_null_page` is true and [`NULL_PAGE_PERM`] is committed) the null page against
+    /// `charge_null_page` is true and [`AddressSpace::null_page`] is committed) the null page against
     /// `budget`, attaching RAII accounting to `self`.
     pub fn charge_initial(
         &mut self,
         budget: &Arc<MemoryBudget>,
         charge_null_page: bool,
     ) -> Result<(), MmChargeError> {
-        let null_page_bytes = if charge_null_page && NULL_PAGE_PERM != PagePerm::NONE {
+        let null_page_bytes = if charge_null_page && self.null_page != PagePerm::NONE {
             PAGE_SIZE
         } else {
             0

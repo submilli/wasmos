@@ -355,6 +355,45 @@ pub fn sys_ftruncate(ctx: &mut SyscallCtx<'_>, fd: i32, len: u64) -> SyscallOutc
     out
 }
 
+/// `fallocate(fd, mode, offset, len)`. Mode 0 and `FALLOC_FL_KEEP_SIZE` reserve the range,
+/// which here only means growing the file for mode 0; punching holes, zeroing and collapsing
+/// ranges are `EOPNOTSUPP`, which callers take to mean the filesystem lacks them.
+pub fn sys_fallocate(ctx: &mut SyscallCtx<'_>, fd: i32, mode: i32, offset: i64, len: i64) -> SyscallOutcome {
+    const FALLOC_FL_KEEP_SIZE: i32 = 1;
+    let res = (|| -> Result<i64, Errno> {
+        let (_, kind, status_flags) = lookup_or_pinned_ofd(ctx.kernel, ctx.tid, fd)?;
+        let acc = status_flags & O_ACCMODE;
+        if acc != O_WRONLY && acc != O_RDWR {
+            return Err(Errno::Ebadf);
+        }
+        let path = match kind {
+            OpenFileKind::VfsFile { path, .. } => path,
+            OpenFileKind::PipeRead(_) | OpenFileKind::PipeWrite(_) | OpenFileKind::PipeRdWr(_) => {
+                return Err(Errno::Espipe);
+            }
+            _ => return Err(Errno::Enodev),
+        };
+        if offset < 0 || len <= 0 {
+            return Err(Errno::Einval);
+        }
+        // A file's size is an `off_t`: an end past the largest one is too big.
+        let end = offset.checked_add(len).and_then(|end| u64::try_from(end).ok()).ok_or(Errno::Efbig)?;
+        if mode & !FALLOC_FL_KEEP_SIZE != 0 {
+            return Err(Errno::Eopnotsupp);
+        }
+        if end > ctx.kernel.vfs.budget_limit() {
+            return Err(Errno::Enospc);
+        }
+        if mode == 0 {
+            ctx.kernel.vfs.allocate_file(&path, end)?;
+        }
+        Ok(0)
+    })();
+    let out = res.into();
+    ctx.kernel.clear_fs_async_tid(ctx.tid);
+    out
+}
+
 pub fn sys_fchmod(ctx: &mut SyscallCtx<'_>, fd: i32, mode: i32) -> SyscallOutcome {
     let out = (|| -> SyscallOutcome {
         let (ofd_id, path) = match lookup_fd_kind(ctx.kernel, ctx.tid, fd) {

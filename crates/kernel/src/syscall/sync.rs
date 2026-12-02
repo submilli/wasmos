@@ -35,6 +35,16 @@ fn futex_wait(
         if woken {
             return SyscallOutcome::ok(0);
         }
+        // Anything that wakes the thread (a signal for the process, which another thread may
+        // take) also takes it off the futex queue, and a `FUTEX_WAKE` issued before it
+        // blocks again finds nobody. So the word is compared again, as at the start: if it
+        // changed, the wake may have been missed, and this returns as a spurious wakeup,
+        // which callers of `FUTEX_WAIT` handle.
+        match ctx.mem.atomic_load_u32(cur_key.1) {
+            Ok(cur) if cur != val => return SyscallOutcome::ok(0),
+            Ok(_) => {}
+            Err(e) => return SyscallOutcome::err(e),
+        }
         if let Some(sig_out) = ctx.check_signals_for_wait(false) {
             return sig_out;
         }

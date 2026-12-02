@@ -187,6 +187,11 @@ impl KernelState {
                 self.open_files.remove(&ofd_id);
             }
         }
+        let Some(kind) = closed_kind else {
+            return;
+        };
+        // As on Linux, an `epoll` entry lives as long as the open file description, not the
+        // descriptor: closing a `dup` of it, or a `fork` child's copy, keeps the entry.
         for ep in self.net.epolls.values_mut() {
             let keys: Vec<(i32, u64)> = ep
                 .regs
@@ -200,9 +205,6 @@ impl KernelState {
                 }
             }
         }
-        let Some(kind) = closed_kind else {
-            return;
-        };
         match kind {
             OpenFileKind::Socket(sock_id) => {
                 for orphan in self.net.close_socket(sock_id) {

@@ -225,6 +225,7 @@ These have no syscall number and cannot be reached through `syscall(nr, …)` or
 | `SYS_spawn` | `i64 i64 i64 i64` | create a process from an executable ([9](#9-spawn)). **v2.** |
 | `SYS_thread_clone` | `i64 i64 i64 i64 i64` | create a thread ([7](#7-threads)) |
 | `SYS_sigdeliver` | `i64` | take the next pending signal ([10](#10-signals)). **v2.** |
+| `SYS_sigfault` | `i32` signal, `i32` `si_code`, `i64` address | raise a fault of the calling thread's own for its handler. Returns 1 if the signal is one a fault raises (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP`), is caught and is not blocked: it is then pending for the thread, with that `si_code` and `si_addr`, and the caller delivers it. Returns 0 otherwise, and the caller lets the fault happen, which takes the default action. `-EINVAL` for any other signal. Used by translated RISC-V code ([16.6](#166-signals)). |
 | `SYS_dlopen`, `SYS_dlsym`, `SYS_dlclose`, `SYS_dladdr` | see [13.4](#134-run-time-loading) | run-time loading |
 | `SYS_backtrace`, `SYS_backtrace_symbolize` | see [15](#15-backtraces-and-symbolication) | live stack capture and DWARF symbolication |
 | `SYS__syscall` | `i64` number, then six `i64` | a syscall whose number is not a compile-time constant |
@@ -673,6 +674,7 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 | `riscv_hwprobe` (258) | reports IMA, F, D and C, and nothing optional |
 | `AT_HWCAP` | `0x112D` |
 | `uname -m` | `wasm64` |
+| `cycle`, `time`, `instret` (CSRs `0xc00`..`0xc02`) | each reads `CLOCK_MONOTONIC` in nanoseconds: there is no count of cycles or instructions. A write to one is an illegal instruction, as on hardware. The same holds in a RISC-V executable ([16](#16-risc-v-executables)), where the Go runtime's `cputicks` is `rdtime`. |
 
 **Floating point.** F and D behave as RISC-V specifies, with two exceptions. They are the ones WebAssembly makes, so RV64 code computes as the WebAssembly code around it does:
 
@@ -815,7 +817,7 @@ The translated module is an ordinary ABI v2 static image with the header `major 
 
 | | |
 |---|---|
-| Imports | `submilli.memory`, `submilli.__kernel_block`, and `linux.SYS_*` as below. Every module imports `SYS_mprotect`, `SYS_mmap`, `SYS_munmap`, `SYS__syscall`, `SYS_rt_sigaction`, `SYS_rt_sigreturn`, `SYS_sigdeliver` and `SYS_thread_clone`, whatever the program calls. No dyncall gates, no `env` imports. |
+| Imports | `submilli.memory`, `submilli.__kernel_block`, and `linux.SYS_*` as below. Every module imports `SYS_mprotect`, `SYS_mmap`, `SYS_munmap`, `SYS__syscall`, `SYS_rt_sigaction`, `SYS_rt_sigreturn`, `SYS_sigdeliver`, `SYS_sigfault`, `SYS_thread_clone` and `SYS_clock_gettime` (for the counter CSRs, [12.5](#125-what-rv64-code-sees)), whatever the program calls. No dyncall gates, no `env` imports. |
 | Exports | `_start` and `__submilli_thread_start` ([16.8](#168-threads)); `__stack_pointer` (`sp`, `x2`) and `__tls_base` (`tp`, `x4`); the whole register file as mutable globals `rv64.x1`..`rv64.x31`, `rv64.f0`..`rv64.f31`, `rv64.fcsr`, `rv64.pc`, `rv64.reserved_addr`, `rv64.reserved_value`, `rv64.child_sp`. No `__submilli_signal_poll` ([16.6](#166-signals)). |
 | Table | one slot per two bytes of code, holding the function that contains that address, and one slot after them for the address a signal handler returns to |
 | Data | passive segments only, copied in by `_start` |
@@ -847,6 +849,7 @@ Differences a program can observe, beyond those of [section 5.4](#54-differences
 - The auxiliary vector also has `AT_PHDR` (3), `AT_PHENT` (4) and `AT_PHNUM` (5) when the program headers are part of a loaded segment. libc finds the thread-local storage template and the exception tables through them.
 - `AT_PAGESZ` is 65536. A libc that reads the page size at run time, as musl does on riscv64, works; one built for a fixed 4 KiB page does not.
 - The main stack is 8 MiB, placed above the image. An overflow ends the process with `SIGSEGV`.
+- The null page (below 64 KiB) can be neither read nor written: a load from it faults too, unlike in a WebAssembly program (`arch.md` 6.2).
 
 ### 16.5 Fork
 
@@ -891,9 +894,11 @@ The handler then runs with `a0` the signal number, `a1` the `siginfo`, `a2` the 
 
 **No nesting on the native stack.** Delivery and return only change registers; the handler runs from the same loop as all other guest code. `siglongjmp` out of a handler therefore needs nothing from the module, and `fork` in a handler works ([16.5](#165-fork)).
 
+**A null pointer.** A load, store, `lr` or `amo` whose address is in the null page raises `SIGSEGV` with `si_code` `SEGV_MAPERR` and `si_addr` the address, and a handler runs with `pc` at the faulting instruction and every register as it was before it. That is how the Go runtime turns a nil dereference into a panic. The generated code tests the address before the access and asks the kernel with `SYS_sigfault` ([5.3](#53-imports-that-are-not-linux-syscalls)); without a handler, or with the signal blocked, the access is made and the process ends with `SIGSEGV`. One test covers every access through the same value of a base register in a block, so an access at an offset that reaches into the null page from a pointer just above it is not raised to a handler: it ends the process.
+
 Differences from Linux:
 
-- A signal caused by a fault always takes its default action ([10.1](#101-what-the-kernel-does-itself)), so a handler for `SIGSEGV`, `SIGBUS`, `SIGILL` or `SIGFPE` does not run for a fault of the program's own.
+- Any other signal caused by a fault takes its default action ([10.1](#101-what-the-kernel-does-itself)), so a handler for `SIGSEGV`, `SIGBUS`, `SIGILL` or `SIGFPE` runs only for a null pointer.
 - Two frames go on the stack, 1488 bytes together. `MINSIGSTKSZ` is 2048, as on Linux.
 - `rt_sigreturn` does not apply a `uc_stack` that the handler changed.
 - The `ucontext` carries no state beyond RV64GC, because the program has none ([16.1](#161-what-is-accepted)).

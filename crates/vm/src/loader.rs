@@ -14,8 +14,7 @@ use wasmos_abi::{
 use wasmos_kernel::dylink::{PreloadedDsoCache, has_dylink_section};
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::fork_policy::ProcessForkInfo;
-use wasmos_kernel::mem::PagePerm;
-use wasmos_kernel::mm::{AddressSpace, AddressSpaceMode, NULL_PAGE_PERM};
+use wasmos_kernel::mm::{AddressSpace, AddressSpaceMode};
 use wasmos_kernel::signal::SIGILL;
 use wasmtime::{
     Extern, ExternType, Func, FuncType, Global, GlobalType, Instance, Linker, Memory, Module,
@@ -438,8 +437,11 @@ pub(crate) async fn spawn_image_into_new_store(
             brk_start,
             os.task_size(),
         );
+        if is_riscv_aot {
+            initial_mm.forbid_null_page_reads();
+        }
         initial_mm
-            .charge_initial(&os.budget, NULL_PAGE_PERM != PagePerm::NONE)
+            .charge_initial(&os.budget, true)
             .map_err(|err| mm_charge_to_vm_error(os, lookup_pid, "exec", err))?;
         let mem = allocate_image_memory(&mut store, init_pages)?;
         load_static_image(

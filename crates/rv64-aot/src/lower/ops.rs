@@ -5,6 +5,7 @@ use cranelift_codegen::ir::types::{I32, I64};
 use cranelift_codegen::ir::{AtomicRmwOp, InstBuilder, Type, Value};
 use wasmtime_environ::WasmResult;
 
+use crate::decode::COUNTER_CSRS;
 use super::{Layout, Lower};
 use crate::decode::{Inst, Op};
 
@@ -71,7 +72,7 @@ impl Lower<'_, '_, '_, '_> {
                     Lw | Lwu => 4,
                     _ => 8,
                 };
-                let (addr, flags) = self.mem(rs1, imm, size);
+                let (addr, flags) = self.mem(rs1, imm, size)?;
                 let ins = self.cx.builder.ins();
                 let value = match inst.op {
                     Lb => ins.sload8(I64, flags, addr, 0),
@@ -92,7 +93,7 @@ impl Lower<'_, '_, '_, '_> {
                     _ => 8,
                 };
                 let value = self.x(rs2);
-                let (addr, flags) = self.mem(rs1, imm, size);
+                let (addr, flags) = self.mem(rs1, imm, size)?;
                 let ins = self.cx.builder.ins();
                 match inst.op {
                     Sb => ins.istore8(flags, value, addr, 0),
@@ -109,7 +110,7 @@ impl Lower<'_, '_, '_, '_> {
             Csrrw | Csrrs | Csrrc | Csrrwi | Csrrsi | Csrrci => self.csr(inst)?,
             Fl | Fs | Fmadd | Fmsub | Fnmsub | Fnmadd | Fadd | Fsub | Fmul | Fdiv | Fsqrt | Fsgnj | Fsgnjn
             | Fsgnjx | Fmin | Fmax | FcvtToInt | FcvtFromInt | FcvtFloat | FmvToInt | FmvFromInt | Feq | Flt
-            | Fle | Fclass => self.float(inst),
+            | Fle | Fclass => self.float(inst)?,
             // These end a block and are lowered as its terminator (`control`).
             Jal | Jalr | Beq | Bne | Blt | Bge | Bltu | Bgeu | Ecall | Ebreak | Illegal => {}
         }
@@ -227,7 +228,7 @@ impl Lower<'_, '_, '_, '_> {
         };
         match inst.op {
             Op::Lr => {
-                let (addr, flags) = self.mem(inst.rs1, 0, size);
+                let (addr, flags) = self.mem(inst.rs1, 0, size)?;
                 let loaded = self.cx.builder.ins().atomic_load(ty, flags, addr);
                 let value = widen(self, loaded);
                 self.cx.global_set(Layout::RESERVED_ADDR, guest_addr)?;
@@ -248,7 +249,7 @@ impl Lower<'_, '_, '_, '_> {
                 self.cx.builder.switch_to_block(attempt);
                 let expected = self.cx.global_get(Layout::RESERVED_VALUE)?;
                 let expected = narrow(self, expected);
-                let (addr, flags) = self.mem(inst.rs1, 0, size);
+                let (addr, flags) = self.mem(inst.rs1, 0, size)?;
                 let old = self.cx.builder.ins().atomic_cas(flags, addr, expected, new);
                 let failed = self.flag(IntCC::NotEqual, old, expected);
                 self.cx.builder.def_var(self.tmp, failed);
@@ -274,7 +275,7 @@ impl Lower<'_, '_, '_, '_> {
                 };
                 let operand = self.x(inst.rs2);
                 let operand = narrow(self, operand);
-                let (addr, flags) = self.mem(inst.rs1, 0, size);
+                let (addr, flags) = self.mem(inst.rs1, 0, size)?;
                 let old = self.cx.builder.ins().atomic_rmw(ty, flags, rmw, addr, operand);
                 let value = widen(self, old);
                 self.set_x(inst.rd, value);
@@ -283,13 +284,14 @@ impl Lower<'_, '_, '_, '_> {
         Ok(())
     }
 
-    /// The floating-point CSRs: `fflags` (1), `frm` (2), `fcsr` (3). Any other CSR is an
-    /// illegal instruction in user mode here.
+    /// The floating-point CSRs: `fflags` (1), `frm` (2), `fcsr` (3), and the counters
+    /// (`counter`). Any other CSR is an illegal instruction in user mode here.
     fn csr(&mut self, inst: &Inst) -> WasmResult<()> {
         let (shift, mask): (u64, u64) = match inst.imm {
             1 => (0, 0x1f),
             2 => (5, 0x7),
             3 => (0, 0xff),
+            csr if COUNTER_CSRS.contains(&csr) => return self.counter(inst),
             _ => {
                 self.cx.trap_unreachable();
                 let dead = self.cx.builder.create_block();
@@ -305,9 +307,7 @@ impl Lower<'_, '_, '_, '_> {
 
         let immediate = matches!(inst.op, Op::Csrrwi | Op::Csrrsi | Op::Csrrci);
         let source = if immediate { self.iconst(u64::from(inst.rs1)) } else { self.x(inst.rs1) };
-        // `csrrs`/`csrrc` with a zero source do not write.
-        let writes = matches!(inst.op, Op::Csrrw | Op::Csrrwi) || inst.rs1 != 0;
-        if writes {
+        if inst.csr_writes() {
             let new = match inst.op {
                 Op::Csrrw | Op::Csrrwi => source,
                 Op::Csrrs | Op::Csrrsi => self.cx.builder.ins().bor(old, source),

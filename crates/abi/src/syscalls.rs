@@ -374,6 +374,12 @@ pub const SYSCALL_SPECS: &[SyscallSpec] = &[
     },
     SyscallSpec {
         nr: None,
+        import_name: "SYS_sigfault",
+        params: &[WasmScalar::I32, WasmScalar::I32, WasmScalar::I64],
+        is_process_fork: false,
+    },
+    SyscallSpec {
+        nr: None,
         import_name: "SYS_dlopen",
         params: &[WasmScalar::I64, WasmScalar::I32, WasmScalar::I64, WasmScalar::I64, WasmScalar::I64, WasmScalar::I64],
         is_process_fork: false,
