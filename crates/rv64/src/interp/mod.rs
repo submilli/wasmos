@@ -1,5 +1,6 @@
 //! The interpreter: fetch, decode, execute, until an event.
 
+mod atomic;
 mod int;
 
 use crate::bus::{Bus, BusFault};
@@ -17,8 +18,12 @@ pub enum Fault {
     Fetch { addr: u64 },
     /// It reads memory that is not readable (`SIGSEGV`).
     Load { addr: u64 },
-    /// It writes memory that is not writable (`SIGSEGV`).
+    /// It writes memory that is not writable (`SIGSEGV`). An `sc` or `amo*` that may not
+    /// both read and write is one, as on RISC-V.
     Store { addr: u64 },
+    /// An `lr`, `sc` or `amo*` at an address that is not a multiple of its size (`SIGBUS`).
+    /// Other loads and stores may be misaligned.
+    Misaligned { addr: u64 },
 }
 
 /// Why [`run`] returned. Each one leaves the hart in a state `run` can be called on again
@@ -40,7 +45,16 @@ pub enum Event {
 
 /// Executes at most `budget` instructions, starting at `Cpu::pc`, and says why it stopped.
 /// `Cpu::instret` counts the instructions that completed.
+///
+/// Returning drops the reservation of an `lr`: whatever the caller does next, another thread
+/// may run, so an `sc` after `run` is called again fails.
 pub fn run<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, budget: u64) -> Event {
+    let event = run_until_event(cpu, bus, budget);
+    cpu.drop_reservation();
+    event
+}
+
+fn run_until_event<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, budget: u64) -> Event {
     let mut left = budget;
     loop {
         let pc = cpu.pc();
@@ -104,15 +118,22 @@ fn execute<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, pc: u64, inst: &Inst) ->
         Lui => imm,
         Auipc => pc.wrapping_add(imm),
 
+        // Calls, returns and backward jumps drop the reservation (`atomic`): these are where
+        // translated code drops it, at a function's entry, after a call and at a loop header.
         Jal => {
+            let target = pc.wrapping_add(imm);
+            if inst.rd != 0 || target <= pc {
+                cpu.drop_reservation();
+            }
             cpu.set_x(inst.rd, next);
-            return Ok(pc.wrapping_add(imm));
+            return Ok(target);
         }
         Jalr => {
             // RISC-V clears the low bit of the target. Below the code base the value is not
             // an address and is kept as computed (`docs/arch.md` §8.3).
             let target = a.wrapping_add(imm);
             let target = if target >= cpu.code_base() { target & !1 } else { target };
+            cpu.drop_reservation();
             cpu.set_x(inst.rd, next);
             return Ok(target);
         }
@@ -125,7 +146,14 @@ fn execute<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, pc: u64, inst: &Inst) ->
                 Bltu => a < b,
                 _ => a >= b,
             };
-            return Ok(if taken { pc.wrapping_add(imm) } else { next });
+            if !taken {
+                return Ok(next);
+            }
+            let target = pc.wrapping_add(imm);
+            if target <= pc {
+                cpu.drop_reservation();
+            }
+            return Ok(target);
         }
 
         Lb => load(bus, a.wrapping_add(imm), 1)? as i8 as u64,
@@ -208,9 +236,14 @@ fn execute<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, pc: u64, inst: &Inst) ->
             bus.time()
         }
 
-        // Decoded, not executed yet: A (`arch-plan.md` M4-02), then F and D (M4-03).
-        Lr | Sc | AmoSwap | AmoAdd | AmoXor | AmoAnd | AmoOr | AmoMin | AmoMax | AmoMinu | AmoMaxu
-        | Fl | Fs | Fmadd | Fmsub | Fnmsub | Fnmadd | Fadd | Fsub | Fmul | Fdiv | Fsqrt
+        Lr => atomic::lr(cpu, bus, inst)?,
+        Sc => atomic::sc(cpu, bus, inst)?,
+        AmoSwap | AmoAdd | AmoXor | AmoAnd | AmoOr | AmoMin | AmoMax | AmoMinu | AmoMaxu => {
+            atomic::amo(cpu, bus, inst)?
+        }
+
+        // Decoded, not executed yet: F and D (`arch-plan.md` M4-03).
+        Fl | Fs | Fmadd | Fmsub | Fnmsub | Fnmadd | Fadd | Fsub | Fmul | Fdiv | Fsqrt
         | Fsgnj | Fsgnjn | Fsgnjx | Fmin | Fmax | FcvtToInt | FcvtFromInt | FcvtFloat
         | FmvToInt | FmvFromInt | Feq | Flt | Fle | Fclass
         | Illegal => return Err(Event::Fault(Fault::Illegal)),

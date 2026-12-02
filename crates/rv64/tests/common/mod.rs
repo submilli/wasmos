@@ -98,6 +98,21 @@ impl Bus for Ram {
         Ok(())
     }
 
+    fn compare_exchange(&mut self, addr: u64, old: &mut [u8], new: &[u8]) -> Result<bool, BusFault> {
+        assert!(matches!(new.len(), 4 | 8) && old.len() == new.len(), "compare_exchange of {} bytes", new.len());
+        assert_eq!(addr % new.len() as u64, 0, "misaligned compare_exchange at {addr:#x}");
+        self.span(&self.read, addr, new.len())?;
+        let span = self.span(&self.write, addr, new.len())?;
+        let held = self.bytes.get_mut(span).ok_or(BusFault { addr })?;
+        if held == old {
+            held.copy_from_slice(new);
+            Ok(true)
+        } else {
+            old.copy_from_slice(held);
+            Ok(false)
+        }
+    }
+
     fn time(&mut self) -> u64 {
         self.now
     }
@@ -215,3 +230,24 @@ pub fn jal(rd: u8, offset: i32) -> u32 {
 pub fn jalr(rd: u8, rs1: u8, imm: i32) -> u32 {
     i_type(0x67, 0, rd, rs1, imm)
 }
+
+pub fn sw(rs2: u8, rs1: u8, offset: i32) -> u32 {
+    s_type(0x23, 2, rs1, rs2, offset)
+}
+
+/// An instruction of the A extension: `funct5` names it, `dbl` picks `.d` over `.w`.
+pub fn amo(funct5: u32, dbl: bool, rd: u8, rs1: u8, rs2: u8) -> u32 {
+    r_type(0x2f, if dbl { 3 } else { 2 }, funct5 << 2, rd, rs1, rs2)
+}
+
+pub const LR: u32 = 0x02;
+pub const SC: u32 = 0x03;
+pub const AMOSWAP: u32 = 0x01;
+pub const AMOADD: u32 = 0x00;
+pub const AMOXOR: u32 = 0x04;
+pub const AMOAND: u32 = 0x0c;
+pub const AMOOR: u32 = 0x08;
+pub const AMOMIN: u32 = 0x10;
+pub const AMOMAX: u32 = 0x14;
+pub const AMOMINU: u32 = 0x18;
+pub const AMOMAXU: u32 = 0x1c;

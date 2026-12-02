@@ -9,7 +9,7 @@
 //!   [`Cpu`] against a [`Bus`] until something its caller has to deal with happens, returns
 //!   that [`Event`], and can be called again. It never calls back into anything.
 //!
-//! The interpreter executes RV64I and M so far. The rest of what the decoder knows (A, F, D
+//! The interpreter executes RV64I, M and A so far. The rest of what the decoder knows (F, D
 //! and the floating-point CSRs) is an illegal instruction when reached; compressed forms of
 //! the instructions it does execute already run, since the decoder expands them.
 //!

@@ -11,12 +11,21 @@ pub struct Cpu {
     pc: u64,
     instret: u64,
     code_base: u64,
+    /// What the last `lr` reserved, until an `sc` or a drop (`interp::atomic`).
+    reservation: Option<Reservation>,
+}
+
+/// The address an `lr` read and the value it read there, sign-extended to 64 bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reservation {
+    pub addr: u64,
+    pub value: u64,
 }
 
 impl Cpu {
     /// A hart with every register zero. Pass 0 as `code_base` when every address is code.
     pub const fn new(code_base: u64) -> Self {
-        Self { x: [0; 32], pc: 0, instret: 0, code_base }
+        Self { x: [0; 32], pc: 0, instret: 0, code_base, reservation: None }
     }
 
     /// Integer register `x<reg>`; `x0` reads as zero.
@@ -50,6 +59,20 @@ impl Cpu {
 
     pub const fn code_base(&self) -> u64 {
         self.code_base
+    }
+
+    pub(crate) fn reserve(&mut self, addr: u64, value: u64) {
+        self.reservation = Some(Reservation { addr, value });
+    }
+
+    /// Removes the reservation and returns what it was.
+    pub(crate) fn take_reservation(&mut self) -> Option<Reservation> {
+        self.reservation.take()
+    }
+
+    /// Forgets the reservation, so that the next `sc` fails unless an `lr` comes first.
+    pub(crate) fn drop_reservation(&mut self) {
+        self.reservation = None;
     }
 
     /// Moves past an instruction that completed.

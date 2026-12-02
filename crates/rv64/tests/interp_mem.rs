@@ -152,13 +152,11 @@ fn an_illegal_instruction_changes_nothing() {
     }
 }
 
-/// The interpreter executes RV64I and M so far. What else the decoder knows stops as an
-/// illegal instruction until `arch-plan.md` M4-02 (A) and M4-03 (F, D and their CSRs).
+/// The interpreter executes RV64I, M and A so far. What else the decoder knows stops as an
+/// illegal instruction until `arch-plan.md` M4-03 (F, D and their CSRs).
 #[test]
-fn atomics_and_floating_point_are_decoded_but_not_executed_yet() {
-    let cases: [(u32, Op); 5] = [
-        (0x1005_b52f, Op::Lr),      // lr.d a0, (a1)
-        (0x00c5_a52f, Op::AmoAdd),  // amoadd.w a0, a2, (a1)
+fn floating_point_is_decoded_but_not_executed_yet() {
+    let cases: [(u32, Op); 3] = [
         (0x02c5_f553, Op::Fadd),    // fadd.d fa0, fa1, fa2
         (0x0005_b507, Op::Fl),      // fld fa0, 0(a1)
         (0x0030_22f3, Op::Csrrs),   // frcsr t0

@@ -139,7 +139,7 @@ Last updated: 2026-12-02. This is the only place status is recorded.
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
 | M4-01 | `rv64`: base interpreter | L | Fable 5.2 | none | `done` |
-| M4-02 | Atomics extension | S | Opus 5.5 | M4-01 | `ready` |
+| M4-02 | Atomics extension | S | Opus 5.5 | M4-01 | `done` |
 | M4-03 | Floating point | M | Opus 5.5 | M4-01 | `ready` |
 | M4-04 | Compressed instructions | M | Opus 5.5 | M4-01 | `ready` |
 | M4-05 | Conformance harness | M | Opus 5.5 | M4-01 | `ready` |
@@ -920,6 +920,12 @@ Repo: K · Depends: M4-01 · Model: Opus 5.5
 - **Do:** `LR`/`SC` with a reservation and compare-exchange; `AMO*`. They are decoded since M4-01; what is left is executing them in `crates/rv64/src/interp/`, with the meaning the translator gives them (`crates/rv64-aot/src/lower/ops.rs`), and a compare-and-exchange on the `Bus` trait.
 - **The reservation rule, since M4-20:** in a translated executable an `sc` succeeds only if no other thread of the process can have run since its `lr`. The translator drops the reservation at the entry of a function that has an `sc`, at its loop headers, after a call and after an `ecall` (`Lower::drop_reservation`, `abi.md` §16.8). The interpreter has no functions and no loop headers to attach that to. Decide here what it does instead (at the least, drop the reservation whenever it returns an `Event`), and say for which sequences the two may then differ, so that the comparison in M4-13 knows. A sequence a compiler emits must give the same result in both. Linear SUB-2595 (item 3) records the difference from Linux this rule makes, and an exact rule to move both sides to if a program needs one.
 - **Done when:** rv64ua passes.
+- **Outcome:** done on 2026-12-02, in `crates/rv64/src/interp/atomic.rs`.
+  - **`Bus::compare_exchange(addr, old, new) -> bool`**, on 4 or 8 aligned bytes, needing read and write permission whether or not it stores; on a mismatch it copies what memory holds into `old`. It is the only new primitive: `sc` is one exchange of the reserved value, and an `amo*` a loop of them that starts from a guess of zero, so it is atomic against other threads without a read-modify-write per operation on the bus. The trait now also says that an aligned `load` or `store` of 4 or 8 bytes must not tear, which `lr` relies on and RISC-V requires anyway.
+  - **Same meaning as the translator:** the reservation is an address and the sign-extended value `lr` read (`Cpu` holds it, private); `sc` compares the address, exchanges against the value narrowed to its own width, writes 1 on failure, and touches no memory without a matching reservation, so it fails rather than faults on memory it may not write. A store by the same thread that puts the value back is not noticed, as in translated code.
+  - **The reservation rule (decided here):** dropped whenever `run` returns, at every `jal` that links, every `jalr`, and every taken branch or jump to an address at or below its own. arch §8.4 lists where it can then differ from translated code, for M4-13: loop headers reached without a backward jump and forward jumps into another function (translated code drops, the interpreter does not), a `jalr` inside a function (the reverse), and a budget that ends between `lr` and `sc` (one extra retry). Compiler sequences, with only a forward branch between the two, end the same in both.
+  - **Misaligned** `lr`, `sc` and `amo*` stop with a new `Fault::Misaligned { addr }` (`SIGBUS`, as Linux does). Other loads and stores may still be misaligned.
+  - **Verification:** 14 tests in `crates/rv64/tests/interp_atomic.rs`: every `amo*` at both widths against an independent reference on 81 operand pairs each, with the neighbouring word of a `.w` untouched; `lr`/`sc` success, a second `sc`, another address, a changed and a restored value; each place that drops the reservation and the forward branch and jump that do not; the compiler's compare-and-exchange loop; faults and permissions; and a bus with a second writer that makes an `amo` retry and an `sc` fail. The rv64ua binaries of `riscv-tests` (commit `fbf2e99`), built with Zig 0.16.0 as in M4-01, all 19 pass through the interpreter; making `amominu` signed or `sc` succeed without a reservation fails both them and the crate's tests. Not committed and not in CI: that is still M4-05.
 
 ### M4-03 · Floating point `M`
 Repo: K · Depends: M4-01 · Model: Opus 5.5
@@ -1329,7 +1335,7 @@ Repo: K · Depends: M8-01 · Model: Opus 5.5
 | 9 | RISC-V floating point is not exact: one rounding mode, no exception flags. A program that calls `fesetround` or `fetestexcept` gets wrong answers silently | M4-03 | the model is WebAssembly's and is stated in `abi.md` §12.5; NaNs are canonical, so results do not vary by host; an exact mode can be added behind the shared decoder if a consumer needs one (Linear SUB-2594) |
 | 10 | A world rebuild is slow or flaky | M0-15 | dependency-ordered builds; digests; the rebuild is one dispatch |
 | 11 | The RISC-V translator reads untrusted files in the host process and emits compiler IR the engine does not check for sandbox safety | M4-18 | no `unsafe`; every size taken from the file is bounded; damaged-input tests; all memory accesses go through the hook's checked address computation (arch §8.12, §16); output compared with native builds |
-| 12 | A hand-written `lr`/`sc` pair with a call or a loop in between never succeeds in a RISC-V executable, so its retry loop hangs instead of failing | M4-20, M4-02 | compilers emit nothing between the two but a forward branch; the specification lets such a pair fail forever; stated in `abi.md` §16.8; an exact rule is sketched in Linear SUB-2595 |
+| 12 | A hand-written `lr`/`sc` pair with a call or a loop in between never succeeds in a RISC-V executable or in the interpreter, so its retry loop hangs instead of failing | M4-20, M4-02 | compilers emit nothing between the two but a forward branch; the specification lets such a pair fail forever; stated in `abi.md` §16.8; an exact rule is sketched in Linear SUB-2595 |
 
 ## Not planned
 
