@@ -860,11 +860,17 @@ Repo: K · Depends: M3-01 · Model: Opus 5.5
 ### M3-08 · Fork refusal rules `S`
 Repo: K · Depends: M3-06, M0-12 · Model: Opus 5.5
 - **Do:** Refuse fork inside a signal handler and under dynamic-call frames without the flag, and log the module when refusing. At load time, combine the modules' `FORK_FROM_TABLE` flags with the table slots the dynamic linker assigns, so the process's class (arch §8.7) is known before it runs and shown by `inspect`. Test fork from a non-main thread.
+- **State on 2026-12-02, after M4-18:**
+  - **A fork has three entries:** `linux.SYS_fork`, `linux.SYS_clone`, and `clone` through `linux.SYS__syscall`, which the kernel serves and whose callers `postlink` instruments from toolchain 0.2.11 on (`abi.md` §5.4, §8.2). All three end in `sys_fork` (`crates/kernel/src/syscall/process.rs`). Put every rule there, not on one import, and test each rule through all three.
+  - **Inside a signal handler** is already refused there (`fork_refused_in_handler_mem`) and tested for `SYS_fork` (`signals/fork_in_handler`). What is left is the test through the two `clone` entries.
+  - **The first row of `abi.md` §8.3 is not enforced:** a process none of whose modules has `FORK_INSTRUMENTED` gets its fork started and then runs on with the state *unwinding*. The kernel reads no header flag today; each module's header is in `ModuleCache`. Refuse with `ENOSYS`, as the table says. The same plumbing carries `FORK_FROM_TABLE` and `DYNCALL_MAY_FORK`.
+  - **Translated RISC-V executables** (arch §8.12) have `FORK_INSTRUMENTED` and no other flag, no gates and no frame buffer. Their class is "fork not reachable from dynamic code"; `inspect` has to say so and not expect a `postlink` report.
+  - **Not detectable, and not this issue's job:** a WebAssembly module linked before toolchain 0.2.11 that forks through `syscall(SYS_clone, …)`. It has `FORK_INSTRUMENTED` but no instrumentation at that call. It was decided not to add a header flag for it; the world rebuild removes such binaries.
 - **Done when:** each case has a test; the class of a loaded process is visible.
 
 ### M3-09 · Fork and exec conformance `M`
 Repo: K, T · Depends: M3-06 · Model: Opus 5.5
-- **Do:** Add the relevant `libc-test` cases, a subset of the bash test suite, and tests for `clone` and `vfork` flag combinations and `clone3`.
+- **Do:** Add the relevant `libc-test` cases, a subset of the bash test suite, and tests for `clone` and `vfork` flag combinations and `clone3`. Found in M4-18: `clone3` has no handler in the kernel and returns `ENOSYS`, while `abi.md` §5.4 says it creates a process as `clone` does: implement it or change the specification. `clone(CLONE_VM | CLONE_VFORK)` is a fork with a null stack and `ENOSYS` with a stack of its own. Include `syscall(SYS_clone, SIGCHLD, 0)`: it needs binaries linked with toolchain 0.2.11.
 - **Done when:** they run in CI.
 
 ### M3-10 · No loads from the null page `S`
