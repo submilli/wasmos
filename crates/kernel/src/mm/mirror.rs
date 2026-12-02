@@ -5,7 +5,7 @@
 //!
 //! | Address space | Pages |
 //! |---|---|
-//! | the null page | read-only zeros ([`NULL_PAGE_PERM`]) |
+//! | the null page | no access ([`NULL_PAGE_PERM`]) |
 //! | no VMA | hold nothing, no access |
 //! | VMA with `PROT_NONE` | keep what they hold, no access |
 //! | VMA with read or execute access | read-only |
@@ -40,15 +40,9 @@ impl From<VmaProt> for PagePerm {
 
 /// Access to the null page, `[0, 64 KiB)`, which no mapping can ever cover.
 ///
-/// A store to it faults, which is what makes a null-pointer write and a stack overflow of a
-/// static image end with `SIGSEGV`. A load from it reads zeros instead of faulting, because the
-/// toolchain makes correct programs do exactly that: a variadic call that passes no variadic
-/// argument hands the callee a null `va_list`, and libc functions such as `fcntl` and `ioctl`
-/// read their optional argument before they know whether one was passed
-/// (`docs/abi.md` section 3). When the toolchain stops doing so this becomes
-/// [`PagePerm::NONE`] (`docs/arch-plan.md` M3-10). A program that never does this can have
-/// no access at all already ([`AddressSpace::forbid_null_page_reads`]).
-pub const NULL_PAGE_PERM: PagePerm = PagePerm::RO;
+/// Both loads and stores to page 0 fault, ending the process with `SIGSEGV` (`docs/abi.md`
+/// section 3, `docs/arch-plan.md` M3-10). The page stays reserved (uncommitted) on the host.
+pub const NULL_PAGE_PERM: PagePerm = PagePerm::NONE;
 
 /// What the address space says about the pages starting at one address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +122,13 @@ impl AddressSpace {
             }
             let len = span_end.saturating_sub(cur);
             let res = match span {
-                Span::Null => mem.protect_pages(cur, len, self.null_page),
+                Span::Null => {
+                    if self.null_page == PagePerm::NONE {
+                        mem.discard_pages(cur, len)
+                    } else {
+                        mem.protect_pages(cur, len, self.null_page)
+                    }
+                }
                 Span::Mapped(prot) => mem.protect_pages(cur, len, prot.into()),
                 Span::Free => mem.discard_pages(cur, len),
                 Span::Unmapping => Ok(()),
@@ -247,7 +247,7 @@ mod tests {
         assert_eq!(mm.mirror_range(&mut mem, 0, 0), Ok(()));
         assert_eq!(mem.page_perm(0), PagePerm::RW);
         // No mapping covers the null page, and it is not treated as a gap either.
-        assert_ne!(NULL_PAGE_PERM, PagePerm::RW, "a store to the null page must fault");
+        assert_eq!(NULL_PAGE_PERM, PagePerm::NONE, "any load or store on the null page must fault");
         assert_eq!(mm.mirror_range(&mut mem, 0, 1), Ok(()));
         assert_eq!(mem.page_perm(0), NULL_PAGE_PERM);
     }

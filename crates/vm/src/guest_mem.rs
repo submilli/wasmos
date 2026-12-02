@@ -230,8 +230,8 @@ impl GuestMem for ProcMem<'_> {
 
     fn check_access(&self, addr: u64, len: u64, write: bool) -> Result<u64, Errno> {
         let end = GuestAddr::new(addr).validate_range(len, self.mem_len())?;
-        // An address in the null page is a null pointer, whatever a guest load reads there
-        // (`wasmos_kernel::mm::NULL_PAGE_PERM`): the kernel never follows one.
+        // Page 0 is never mapped (`wasmos_kernel::mm::NULL_PAGE_PERM`): the kernel never
+        // follows a null pointer.
         if len > 0 && addr < PAGE_SIZE {
             return Err(Errno::Efault);
         }

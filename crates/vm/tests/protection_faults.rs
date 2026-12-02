@@ -120,24 +120,43 @@ fn a_null_pointer_write_in_pid_1_ends_the_os_as_signaled_with_a_crash_report() {
     assert_eq!(crash.fault_address, Some(16));
 }
 
-/// The null page reads as zeros (`NULL_PAGE_PERM`): the toolchain makes correct programs read
-/// it, through the null `va_list` of a variadic call without variadic arguments.
+/// Page 0 is never mapped (`NULL_PAGE_PERM == PagePerm::NONE`, M3-10): any load from `[0, 64 KiB)`
+/// ends only that process with `SIGSEGV`, while loads starting at `64 KiB` succeed.
 #[test]
-fn a_null_pointer_read_sees_zeros() {
-    for addr in [0, 8, PAGE - 8] {
+fn a_null_pointer_read_ends_only_that_process_with_sigsegv() {
+    for addr in [0, 8, PAGE - 8, PAGE - 4] {
         let status = child_status(
             forking_prog(),
             |_| {},
             |p| {
-                // if load(addr) != 0 { exit_group(7) }
                 p.load_i64_at(addr);
-                p.raw(&[0x50, 0x45, 0x04, 0x40]);
-                p.exit_group(7);
-                p.raw(&[0x0b]);
+                p.drop_top();
             },
         );
-        assert_eq!(status, EXITED_0, "load from {addr:#x}");
+        assert_eq!(status, KILLED_BY_SIGSEGV, "load from {addr:#x}");
     }
+    // A load starting at the image base, just above the null page, succeeds.
+    let status = child_status(
+        forking_prog(),
+        |_| {},
+        |p| {
+            p.load_i64_at(PAGE);
+            p.drop_top();
+        },
+    );
+    assert_eq!(status, EXITED_0);
+}
+
+#[test]
+fn a_null_pointer_read_in_pid_1_ends_the_os_as_signaled_with_a_crash_report() {
+    let mut p = WasmProg::new();
+    p.load_i64_at(0);
+    p.drop_top();
+    let out = run_wasm(&p.finish(), &["/bin/null-read"], &[], b"");
+    assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV));
+    let crash = out.crashes.first().unwrap_or_else(|| panic!("a crash report"));
+    assert_eq!((crash.pid, crash.signal), (1, SIGSEGV));
+    assert_eq!(crash.fault_address, Some(0));
 }
 
 #[test]

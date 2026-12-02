@@ -60,7 +60,7 @@ def parse_target_header_v2(data: bytes) -> tuple[int, int, int, int]:
                     raise ValueError(f"bad target magic {magic!r}")
                 if reserved != b"\x00\x00\x00":
                     raise ValueError(f"non-zero reserved bytes {reserved!r}")
-                if major != 2 or minor != 0 or profile != 0:
+                if major != 2 or minor > 1 or profile != 0:
                     raise ValueError(
                         f"unsupported ABI header major={major} minor={minor} profile={profile}"
                     )

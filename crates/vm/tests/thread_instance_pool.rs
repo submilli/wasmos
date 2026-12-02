@@ -91,7 +91,7 @@ fn assert_exited_threads_left_no_pages(os: &wasmos_vm::Os) {
     let host = os
         .process_address_space(1)
         .unwrap_or_else(|| panic!("process 1 has a reservation"));
-    assert_eq!(host.committed_bytes, mapped.saturating_add(support::PAGE_SIZE));
+    assert_eq!(host.committed_bytes, mapped);
 }
 
 fn make_tty_cfg(base: BaseImage, exe: &str) -> VmRunConfig {

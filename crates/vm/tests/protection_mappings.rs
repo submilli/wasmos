@@ -360,8 +360,9 @@ fn only_what_is_mapped_with_access_is_committed_and_munmap_returns_it() {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             };
             let (image, image_mapped) = committed_at_stage(&os, 1).await;
-            // The null page is committed (it reads as zeros) but belongs to no mapping.
-            assert_eq!(image, image_mapped.saturating_add(PAGE_SIZE));
+            // The null page is unmapped (`NULL_PAGE_PERM == PagePerm::NONE`, M3-10), so
+            // committed host bytes equal mapped VMA bytes.
+            assert_eq!(image, image_mapped);
             assert_eq!(driver_os.host().committed_address_space_bytes(), image);
             // Pages each later stage holds beyond the image.
             for (stage, extra) in [(2, 64), (3, 0), (4, 0), (5, 16), (6, 16), (7, 0), (8, 32), (9, 0)]

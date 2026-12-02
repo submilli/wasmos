@@ -322,7 +322,7 @@ fn process_start_and_thread_creation_map_no_frame_buffer_until_first_fork() {
                 assert_eq!(k.threads.get(&1)?.frame_buf_addr, None);
                 assert_eq!(p1.mm.iter_vmas().filter(|v| v.is_fork_frame_buffer()).count(), 0);
                 let host = os.process_address_space(1)?;
-                assert_eq!(host.committed_bytes, p1.mm.committed_bytes().saturating_add(PAGE_SIZE));
+                assert_eq!(host.committed_bytes, p1.mm.committed_bytes());
                 Some(p1.mm.committed_bytes())
             })
             .await;
@@ -346,7 +346,7 @@ fn process_start_and_thread_creation_map_no_frame_buffer_until_first_fork() {
                     "4 threads must add 4 kernel-block pages only, not 4 * 512 KiB frame buffers"
                 );
                 let host = os.process_address_space(1)?;
-                assert_eq!(host.committed_bytes, p1.mm.committed_bytes().saturating_add(PAGE_SIZE));
+                assert_eq!(host.committed_bytes, p1.mm.committed_bytes());
                 Some(())
             })
             .await;
@@ -393,8 +393,8 @@ fn process_start_and_thread_creation_map_no_frame_buffer_until_first_fork() {
                 );
                 let p_host = os.process_address_space(1)?;
                 let c_host = os.process_address_space(cpid)?;
-                assert_eq!(p_host.committed_bytes, p1.mm.committed_bytes().saturating_add(PAGE_SIZE));
-                assert_eq!(c_host.committed_bytes, pc.mm.committed_bytes().saturating_add(PAGE_SIZE));
+                assert_eq!(p_host.committed_bytes, p1.mm.committed_bytes());
+                assert_eq!(c_host.committed_bytes, pc.mm.committed_bytes());
                 Some(())
             })
             .await;
@@ -413,7 +413,7 @@ fn process_start_and_thread_creation_map_no_frame_buffer_until_first_fork() {
                 assert_eq!(p1.mm.iter_vmas().filter(|v| v.is_fork_frame_buffer()).count(), 0);
                 assert_eq!(p1.mm.committed_bytes(), c1_mm);
                 let host = os.process_address_space(1)?;
-                assert_eq!(host.committed_bytes, c1_mm.saturating_add(PAGE_SIZE));
+                assert_eq!(host.committed_bytes, c1_mm);
                 Some(())
             })
             .await;

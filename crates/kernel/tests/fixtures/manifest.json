@@ -2,110 +2,98 @@
   "schema_version": 1,
   "abi_major": 2,
   "toolchains": {
-    "release-0.2.0": {
-      "digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807",
-      "status": "pipeline",
-      "built_on": "2026-11-29",
-      "notes": "Built via scripts/rebuild-fixtures.py."
-    },
-    "release-0.2.3": {
-      "digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee",
-      "status": "pipeline",
-      "built_on": "2026-11-30",
-      "notes": "Built against official wasmos-pkgs/toolchain release 0.2.3."
-    },
-    "release-0.2.11": {
-      "digest": "sha256:0477021f6e38c4941f2d14de7228b0d3f939a5c0b56fd98702254dfa4515a36b",
-      "status": "pipeline",
-      "built_on": "2026-12-02",
-      "notes": "Built against official wasmos-pkgs/toolchain release 0.2.11 (postlink instruments linux.SYS__syscall as a fork site)."
-    },
     "zig-0.16.0": {
       "digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489",
       "status": "manual",
       "built_on": "2026-12-02",
       "notes": "linux/riscv64 ELF fixtures (rv64/*.elf), built by rv64/build.sh with Zig 0.16.0 (bundled clang, lld and musl). The digest is that of the official zig-aarch64-macos-0.16.0.tar.xz. scripts/rebuild-fixtures.py leaves these alone."
+    },
+    "toolchain-0.2.12": {
+      "digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35",
+      "status": "pipeline",
+      "built_on": "2026-12-02",
+      "notes": "Built via scripts/rebuild-fixtures.py."
     }
   },
   "fixtures": [
     {
       "path": "atomics/atomics_basic.wasm",
-      "sha256": "3caa0f309ab4db0423ab959613a882d462ce9443f84d8a5ea87085bcd74378d6",
+      "sha256": "ff6810a9d616fe91236a703e5c38c29443d1dda7cca7ed9c582a1f7b9ff21c89",
       "size": 39748,
       "abi_major": 2,
       "source": "atomics/atomics_basic.c",
       "expected": "atomics/atomics_basic.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "atomics/atomics_mt.wasm",
-      "sha256": "dbb4c0fdc3b184303747074184868ba5ca6ab06455faf8de792e594c5f5a2fc9",
+      "sha256": "c1e2da834ff502919da29e255bd6cbcae6dc1567638d4b02cf824752dc6f233d",
       "size": 41944,
       "abi_major": 2,
       "source": "atomics/atomics_mt.c",
       "expected": "atomics/atomics_mt.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "dyncall/busybox-v2.wasm",
-      "sha256": "b7bbe3d89f0ae2abbba1b18bb609a0cdcae08f096ce1aa92e13951d82e201020",
-      "size": 841873,
+      "sha256": "09d50b911ea743e395b01e0e73089371a44077f4c325191c87eaec66b3d61f6e",
+      "size": 930877,
       "abi_major": 2,
       "source": "busybox-1.37.0 (wasmos-pkgs/packages busybox recipe)",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "dyncall/dyncall.wasm",
-      "sha256": "64935163b04565494a096f51eeebc63501479ab81e7a5ab9d479f6ed5647827b",
-      "size": 4908,
+      "sha256": "e077d759e3c0b79e0a189091be633d9d031e75355220501cebba6d2713887d32",
+      "size": 4904,
       "abi_major": 2,
       "source": "dyncall/dyncall.c",
       "expected": "dyncall/dyncall.expected",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "dyncall/fork_through_pointer.wasm",
-      "sha256": "d4cf0e35acfd3ee17e443bde39fd52e4e302044d20a34b9618a4646d5acee9bf",
-      "size": 11323,
+      "sha256": "04355d009c9dd9fcdfc4c25aacce625eb9aeca5833b2923aadfc3b2801928e6a",
+      "size": 11319,
       "abi_major": 2,
       "source": "dyncall/fork_through_pointer.c",
       "expected": "dyncall/fork_through_pointer.expected",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "fork_exec/clone_vfork.wasm",
-      "sha256": "9c460f5d78135d15202cd09a2318e3e17124e70996ac1267ba56127af7c47863",
-      "size": 48058,
+      "sha256": "5198cad31dd2c0449cd64913ae7d0e3258450487fa84be6ece0558dd00bd0274",
+      "size": 48079,
       "abi_major": 2,
       "source": "fork_exec/clone_vfork.c",
       "expected": "fork_exec/clone_vfork.expected",
-      "toolchain": "release-0.2.11",
-      "toolchain_digest": "sha256:0477021f6e38c4941f2d14de7228b0d3f939a5c0b56fd98702254dfa4515a36b"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "fork_exec/exec_basic.wasm",
-      "sha256": "4e154daf0afd890ebbc006031357c78488d279732c1c45c692f8e71b9a91d0fc",
-      "size": 52901,
+      "sha256": "effa5e3027c6a323a02475300d2fbed1b01dd5d494a9b44a59771a257041b63a",
+      "size": 52961,
       "abi_major": 2,
       "source": "fork_exec/exec_basic.c",
       "expected": "fork_exec/exec_basic.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "fork_exec/fork_basic.wasm",
-      "sha256": "4710dccf0eeaeb5283a03a500b4f5b1ec030ad6fb64a6c52cebd34a2d972195d",
+      "sha256": "577c496fd50eb6ce527ce99bf4d34e7141472008bcdd29af08730052bb4c5b9e",
       "size": 39812,
       "abi_major": 2,
       "source": "fork_exec/fork_basic.c",
       "expected": "fork_exec/fork_basic.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "protocol/atomics_in_fork.wasm",
@@ -114,8 +102,8 @@
       "abi_major": 2,
       "source": "protocol/atomics_in_fork.wat",
       "expected": "protocol/atomics_in_fork.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "protocol/block_if_params.wasm",
@@ -124,8 +112,8 @@
       "abi_major": 2,
       "source": "protocol/block_if_params.wat",
       "expected": "protocol/block_if_params.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "protocol/fork_br_table.wasm",
@@ -134,8 +122,8 @@
       "abi_major": 2,
       "source": "protocol/fork_br_table.wat",
       "expected": "protocol/fork_br_table.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "protocol/fork_in_if.wasm",
@@ -144,8 +132,8 @@
       "abi_major": 2,
       "source": "protocol/fork_in_if.wat",
       "expected": "protocol/fork_in_if.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "protocol/fork_in_loop.wasm",
@@ -154,8 +142,8 @@
       "abi_major": 2,
       "source": "protocol/fork_in_loop.wat",
       "expected": "protocol/fork_in_loop.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "protocol/fork_indirect_call.wasm",
@@ -164,8 +152,8 @@
       "abi_major": 2,
       "source": "protocol/fork_indirect_call.wat",
       "expected": "protocol/fork_indirect_call.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "protocol/fork_try_table.wasm",
@@ -174,8 +162,8 @@
       "abi_major": 2,
       "source": "protocol/fork_try_table.wat",
       "expected": "protocol/fork_try_table.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "protocol/nested_scalar_locals.wasm",
@@ -184,8 +172,8 @@
       "abi_major": 2,
       "source": "protocol/nested_scalar_locals.wat",
       "expected": "protocol/nested_scalar_locals.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "protocol/operand_stack.wasm",
@@ -194,8 +182,8 @@
       "abi_major": 2,
       "source": "protocol/operand_stack.wat",
       "expected": "protocol/operand_stack.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "protocol/recursive_fork.wasm",
@@ -204,8 +192,8 @@
       "abi_major": 2,
       "source": "protocol/recursive_fork.wat",
       "expected": "protocol/recursive_fork.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "protocol/shifted_globals.wasm",
@@ -214,8 +202,8 @@
       "abi_major": 2,
       "source": "protocol/shifted_globals.wat",
       "expected": "protocol/shifted_globals.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "protocol/straight_line.wasm",
@@ -224,8 +212,8 @@
       "abi_major": 2,
       "source": "protocol/straight_line.wat",
       "expected": "protocol/straight_line.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "protocol/tail_call_fork.wasm",
@@ -234,8 +222,8 @@
       "abi_major": 2,
       "source": "protocol/tail_call_fork.wat",
       "expected": "protocol/tail_call_fork.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "protocol/vector_across_fork.wasm",
@@ -244,168 +232,168 @@
       "abi_major": 2,
       "source": "protocol/vector_across_fork.wat",
       "expected": "protocol/vector_across_fork.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "signals/altstack.wasm",
-      "sha256": "42c5885fbd3bfe1295071422220270485bb269bffeef4e1eec89f3876c537a51",
-      "size": 8895,
+      "sha256": "2f0b34b936bd1883758e6deadad2e91c56a63647b894c9565c7fff623332af0d",
+      "size": 8891,
       "abi_major": 2,
       "source": "signals/altstack.c",
       "expected": "signals/altstack.expected",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "signals/fork_in_handler.wasm",
-      "sha256": "733af6a3b162cdbaba1dfe9a362a81dc17cde437e4f9bec1e92dc0ff1ab65200",
-      "size": 11851,
+      "sha256": "f015131a150daea6b00c08c96a296a35cd4fb4fbc4241e55c2d179b74d5d4d8f",
+      "size": 11847,
       "abi_major": 2,
       "source": "signals/fork_in_handler.c",
       "expected": "signals/fork_in_handler.expected",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "signals/longjmp.wasm",
-      "sha256": "296c4caeee7b17c945382bb5c3a9676c57747f3f145d2cc9c78efa33fd049ccb",
-      "size": 9385,
+      "sha256": "14d8ee7763f12921256307487594084eae8127998a7e975bb91619d381f99959",
+      "size": 9381,
       "abi_major": 2,
       "source": "signals/longjmp.c",
       "expected": "signals/longjmp.expected",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "signals/mask.wasm",
-      "sha256": "a8fee0c2eb7e071f589cbc31daf9a2bd110dd64a44c2b8632164335bed55cade",
-      "size": 9125,
+      "sha256": "6c89388957c6d02d644333db2852bf64ce3222ba100016272d864bd7b2dbca33",
+      "size": 9121,
       "abi_major": 2,
       "source": "signals/mask.c",
       "expected": "signals/mask.expected",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "signals/nested.wasm",
-      "sha256": "e8988f361113a41951a155439409a113a3904d40271d8c18c24332f748c63135",
-      "size": 7993,
+      "sha256": "3cfbd0f7b45da94869a5784befb88665cf4fe06444cdc33837b103ef9b66be2f",
+      "size": 7989,
       "abi_major": 2,
       "source": "signals/nested.c",
       "expected": "signals/nested.expected",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "signals/process_signals.wasm",
-      "sha256": "c39c4a5ed02547888f4a76c358c554d6c11959a412e7f0570d045eccb1b8d621",
+      "sha256": "98af13afb631a33a2a1ca11664eff9bf3a6dc8c04b03c4fceacc414de9bbd5cd",
       "size": 37317,
       "abi_major": 2,
       "source": "signals/process_signals.c",
       "expected": "signals/process_signals.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "signals/raise.wasm",
-      "sha256": "d15b469c98175d0194853b18240de97ac4898bea357a24e1a870e44c027b4d07",
-      "size": 8102,
+      "sha256": "6ba9e929f0998524f0ad83f66a8344028f9350852b88c86c0815f9d9e0fb3f8c",
+      "size": 8098,
       "abi_major": 2,
       "source": "signals/raise.c",
       "expected": "signals/raise.expected",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "signals/resethand.wasm",
-      "sha256": "cdb0936384f5d35bbd4068fb1fcf5f8d3a27603ca44c04b4047ed9ec4fbac813",
-      "size": 8684,
+      "sha256": "dfe353491ae0ac4c4457716f3f5847f309607b8d3a389856c663647e6f34baec",
+      "size": 8680,
       "abi_major": 2,
       "source": "signals/resethand.c",
       "expected": "signals/resethand.expected",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "signals/restart_thread.wasm",
-      "sha256": "0ed534d67c3fa2ecfdb18afdaf4ff7491692ab5747349b8cb87326384860f0b4",
-      "size": 17664,
+      "sha256": "925ea1c3ecac08db33b2828bbe60e8e4562fd79839c3092986385aef2b1a346e",
+      "size": 17660,
       "abi_major": 2,
       "source": "signals/restart_thread.c",
       "expected": "signals/restart_thread.expected",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "signals/siginfo.wasm",
-      "sha256": "2ead2a55153c616db6d1c4d565e652cd0af891d17579904118eb2693cf7e1dc4",
-      "size": 8543,
+      "sha256": "cf70ccf2efd1170b68fd0bce5ec185d51c57a295aa96666b5002a5256b4c3b65",
+      "size": 8539,
       "abi_major": 2,
       "source": "signals/siginfo.c",
       "expected": "signals/siginfo.expected",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "signals/sigsuspend.wasm",
-      "sha256": "aba674e556fa7f78fca591c840534320d3eb2eb4854193e61f4a3c2bd0b446dd",
-      "size": 9153,
+      "sha256": "b3297ebeaae2baebed58d67a5ad8d6ab01a98c91603f68b75d381dc8bfd81c94",
+      "size": 9149,
       "abi_major": 2,
       "source": "signals/sigsuspend.c",
       "expected": "signals/sigsuspend.expected",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "signals/ucmask.wasm",
-      "sha256": "a9ccdfc6782fe9b919e79aef50357ea94da330947e274ac7c943a3e85c6c3dc7",
-      "size": 8798,
+      "sha256": "3c2c7e869214c9e843b6480d82fd57f471a532c84f6704686f95a29ed5b042a6",
+      "size": 8794,
       "abi_major": 2,
       "source": "signals/ucmask.c",
       "expected": "signals/ucmask.expected",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "spawn/spawn.wasm",
-      "sha256": "543211c76e462559c6d6c492f548d58e6808a65f2426fd831175aa2a7da2d331",
-      "size": 59363,
+      "sha256": "b9ae38d7e64bac0269c4267913a8d069374298a635cf496527590e889ecb464c",
+      "size": 59408,
       "abi_major": 2,
       "source": "spawn/spawn.c",
       "expected": "spawn/spawn.expected",
-      "toolchain": "release-0.2.0",
-      "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "spawn/spawn_posix.wasm",
-      "sha256": "06cee779e37f3b1449bb15661e678e85c3458e18a01fa498a38f74d720488df2",
-      "size": 55159,
+      "sha256": "43b7594da8be5999547629c73b3b0425417113e7267c519b9a7f42aa47aa75f6",
+      "size": 55208,
       "abi_major": 2,
       "source": "spawn/spawn_posix.c",
       "expected": "spawn/spawn_posix.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "threads/threads_lifecycle.wasm",
-      "sha256": "d1c446ad4e08bd02da4117f66a814e2324beb9818149fc39bd10ef44e724bdda",
+      "sha256": "e17ccd56be1db689571a2431a1914c7476481000c60d7d7007eef769c27a581d",
       "size": 43849,
       "abi_major": 2,
       "source": "threads/threads_lifecycle.c",
       "expected": "threads/threads_lifecycle.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "threads/threads_sync.wasm",
-      "sha256": "6613c1be5a589f71f2e56fa136555b8c2ea8bf32bcf6e450af50c6e32377a9e9",
+      "sha256": "200a492cc8d4dbf030813962daeaf5225012e9a8b860bf455b96502fd03bb42b",
       "size": 48081,
       "abi_major": 2,
       "source": "threads/threads_sync.c",
       "expected": "threads/threads_sync.expected",
-      "toolchain": "release-0.2.3",
-      "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+      "toolchain": "toolchain-0.2.12",
+      "toolchain_digest": "sha256:51d7d1eaa7a4a28a047fbbc624c01da9833b71d7548c8c0f7a634f2bdaa1cd35"
     },
     {
       "path": "rv64/crash.elf",

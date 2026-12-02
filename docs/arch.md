@@ -321,7 +321,7 @@ The kernel reaches the host only through traits the embedder supplies when it cr
 
 | Range | Use |
 |---|---|
-| `[0, 64 KiB)` | the null page: never mapped. A store faults; a load reads zeros for now in a WebAssembly program, and faults in a RISC-V executable ([6.2](#62-page-protection)) |
+| `[0, 64 KiB)` | the null page: never mapped. Both loads and stores fault with `SIGSEGV` ([6.2](#62-page-protection)) |
 | from 64 KiB | program image, main stack, then `brk` heap growing up |
 | from `DYN_BASE` (16 MiB) or the end of the heap, whichever is higher | `mmap` region |
 
@@ -343,13 +343,13 @@ The engine commits nothing in a process memory. Its size is only the bound compi
 | VMA with `PROT_NONE` | no access. They keep what they hold; a mapping that was never given access holds nothing and costs nothing |
 | VMA with read or execute access | committed, read-only |
 | VMA with write access | committed, read-write |
-| the null page | committed, read-only, always zero (see below) |
+| the null page | reserved: never mapped; both loads and stores fault with `SIGSEGV` |
 
 - Every syscall that changes the address space carries the change into the pages: `mmap` and `brk` back a range with fresh pages, `mprotect` changes their access, and `munmap`, a shrinking `brk` and `MADV_DONTNEED` give them back to the host. A page under no VMA holds nothing, so a new mapping is zero-filled by the host and never by the kernel.
 - A new image, a forked child, and the end of an operation that another one may have overtaken (a `munmap` that had to write a file back first) derive the pages from the tree instead, so the two cannot drift apart.
 - If the host refuses a change, the syscall fails with `ENOMEM` and the pages are left with no more access than the VMA allows.
 - **Guard pages.** The main stack of a static image starts at 64 KiB and overflows into the null page. A dynamic image has one unmapped page below its main stack. Thread stacks get their guard from libc, as a `PROT_NONE` mapping.
-- **The null page reads as zeros; only a store to it faults.** This is a concession to the toolchain, not the design. A variadic call that passes no variadic argument hands the callee a null `va_list`, and libc functions such as `fcntl` and `ioctl` read their optional argument before they know whether one was passed, so correct programs load from address 0. Until the toolchain stops doing that ([`arch-plan.md`](arch-plan.md) issue M3-10) the page is committed read-only. A null-pointer write and a stack overflow still end the process with `SIGSEGV`. A translated RISC-V executable has no such loads, so for it the page is not readable either (`AddressSpace::forbid_null_page_reads`).
+- **Page 0 is never mapped.** Neither loads nor stores can touch `[0, 64 KiB)`, so null-pointer dereferences and static main-stack overflows end the process with `SIGSEGV` without committing a host page. (Until M3-10 / ABI 2.1, page 0 was kept committed read-only for WebAssembly programs because empty variadic calls passed a null `va_list` that libc read in `fcntl`/`ioctl`/etc.; the toolchain now passes a zeroed stack slot.)
 - **Host mappings are a limited resource.** Each run of guest pages with one protection is a host mapping, and Linux caps them per process (`vm.max_map_count`, 65,530 by default). The VMA tree merges neighbours with equal protection, and so does the host. A guest that alternates protection page by page still needs one mapping per page, so the CLI warns at start when the host limit is below one mapping per 64 KiB of the OS memory limit, and a request the host refuses fails with `ENOMEM`. While accounting is by extent (below), the memory limit bounds the mappings an OS can create.
 
 `hostmem` records the state of every guest page in a **permission table**: one byte per 64 KiB page, kept in the same host mapping as the address space, below a guard.

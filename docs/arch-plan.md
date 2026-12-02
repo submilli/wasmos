@@ -132,7 +132,7 @@ Last updated: 2026-12-02. This is the only place status is recorded.
 | M3-07 | Lazy fork frame buffer | S | Opus 5.5 | M3-01 | `done` |
 | M3-08 | Fork refusal rules | S | Opus 5.5 | M3-06, M0-12 | `done` |
 | M3-09 | Fork and exec conformance | M | Opus 5.5 | M3-06 | `done` |
-| M3-10 | No loads from the null page | S | Opus 5.5 | M3-04 | `ready` |
+| M3-10 | No loads from the null page | S | Opus 5.5 | M3-04 | `done` |
 
 **M4 — Dynamic code (RV64)**
 
@@ -891,6 +891,12 @@ Repo: T, P, K · Depends: M3-04 · Model: Opus 5.5
 - **Why:** a variadic call that passes no variadic argument gives the callee a null `va_list` (the WebAssembly backend passes 0 for an empty argument buffer), and libc reads the optional argument of `fcntl`, `ioctl`, `open`, `prctl`, `semctl` and `syscall` before it knows one was passed. Correct programs therefore load from address 0, and the kernel keeps the null page readable for them (arch §6.2).
 - **Do:** In the toolchain, pass the address of a zeroed slot instead of null for an empty variadic buffer, or make libc read the optional argument only for the commands that have one; the first fixes third-party code too. Add a toolchain test that a variadic callee reading one argument too many does not load from page 0. Rebuild the packages. Then set `NULL_PAGE_PERM` to no access, bump the ABI minor so the kernel can tell old binaries, and correct `docs/abi.md` section 3.
 - **Done when:** a load from address 0 ends the process with `SIGSEGV`, and the conformance suite passes on rebuilt packages.
+- **Outcome (2026-12-02):**
+  - **ABI 2.1 (`crates/abi`, tag `abi-v2.1.0`, `v0.2.11`):** bumped `wasmos-abi` to `2.1.0` (`TARGET_ABI_MINOR = 1`) so the kernel can distinguish binaries built before (`minor == 0`) and after (`minor == 1`) M3-10 while still rejecting `minor > 1` with `ENOEXEC`.
+  - **Toolchain (`wasmos-pkgs/toolchain` `a3b9fd9`, release `0.2.12`):** patched `WebAssemblyTargetLowering::LowerCall` (`llvm-21.1.8-submilli.patch`) to allocate and zero a pointer-sized stack slot instead of passing `0` for empty variadic calls (covering both C/C++ `wasm64-submilli-linux-musl` and Rust `wasm64-unknown-unknown` targets); updated `wasm-ld`'s `SubmilliTargetSection` to emit `minor = 1`; pinned `abi-v2.1.0` in `postlink`, `safepoint`, and `musl`; poisoned page 0 with `0xAA` in `sigtest` and added `varargs_null_page` (direct, indirect, multi-arg, and `fcntl(1, F_GETFD)`) and `target_header_is_abi_v2_1` tests.
+  - **Packages (`wasmos-pkgs/packages` `436dceb`):** bumped `toolchain.toml` to `0.2.12` (17 pinned digests), rebuilt all ABI v2 packages across waves 1–4, and published the updated ABI v2 package index to GHCR.
+  - **Kernel & fixtures (`crates/kernel/src/mm/mirror.rs`, `crates/vm/tests/{protection_faults,protection_mappings}.rs`, `scripts/check-fixtures.py`, `crates/kernel/tests/fixtures/`, `tests/conformance/suite-full.json`, `docs/{abi,arch}.md`):** set `NULL_PAGE_PERM = PagePerm::NONE` (keeping page 0 uncommitted/reserved on the host so zero host bytes are charged for it), rebuilt all 38 committed `.wasm` fixtures (including `dyncall/busybox-v2.wasm`) under toolchain `0.2.12`, pinned `suite-full.json` overlays (`musl`, `ncurses`, `bash`, `busybox`, `libc-test`, `busybox-tests`) to the rebuilt GHCR digests, and updated `docs/abi.md` §3 and `docs/arch.md` §6.1–§6.2.
+  - **Verification:** `protection_faults` verifies loads from `[0, 8, PAGE-8, PAGE-4]` end a child or PID 1 with `SIGSEGV` (with crash report at `0x0`) while loads at `PAGE` succeed; `protection_mappings` verifies committed host bytes equal mapped VMA bytes (page 0 uncommitted); all workspace + `wpkg` clippy and test checks, `check-fixtures.py --require-sha256-digest` (44 fixtures), offline `suite.json` (43/43), and full `suite-full.json --strict-xpass` (259 passed, 0 failed, 19 tracked xfail, 0 xpass) pass.
 
 ---
 

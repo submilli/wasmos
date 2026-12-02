@@ -447,8 +447,8 @@ fn fork_by_vma_skips_dontfork_and_prot_none_and_copies_sparse_high_address() {
                             let c_host = os
                                 .process_address_space(cpid)
                                 .unwrap_or_else(|| panic!("child reservation"));
-                            assert_eq!(p_host.committed_bytes, p_mm.saturating_add(PAGE_SIZE));
-                            assert_eq!(c_host.committed_bytes, c_mm.saturating_add(PAGE_SIZE));
+                            assert_eq!(p_host.committed_bytes, p_mm);
+                            assert_eq!(c_host.committed_bytes, c_mm);
                             assert_eq!(
                                 p_mm.saturating_sub(c_mm),
                                 41 * PAGE_SIZE,

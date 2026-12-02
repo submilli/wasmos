@@ -141,14 +141,14 @@ Each process has one address space of `TASK_SIZE` bytes. `TASK_SIZE` is a host s
 
 - **The page size is 64 KiB.** `AT_PAGESZ` and `sysconf(_SC_PAGESIZE)` report 65536. `mmap`, `munmap`, `mprotect`, `mremap` and `brk` work in 64 KiB units, and an address or offset that is not a multiple of 64 KiB is rejected where Linux would reject a non-page-aligned one.
 - **Only the kernel changes the address space**, through those calls.
-- **Protection is enforced.** A load or store that the page's protection does not allow ends the process with `SIGSEGV`. This includes read-only mappings, `PROT_NONE`, guard pages, addresses that are not mapped, and stores to page 0. A system call given such an address fails with `EFAULT` instead.
-- **Page 0 reads as zeros.** A store to it faults; a load from it does not. Programs must not rely on that: it is there because a variadic call without variadic arguments passes a null `va_list`, which libc reads in functions like `fcntl`. Page 0 will stop being readable when the toolchain no longer does this.
+- **Protection is enforced.** A load or store that the page's protection does not allow ends the process with `SIGSEGV`. This includes read-only mappings, `PROT_NONE`, guard pages, addresses that are not mapped, and any load or store on page 0. A system call given such an address fails with `EFAULT` instead.
+- **Page 0 is never mapped.** Both loads and stores on `[0, 64 KiB)` end the process with `SIGSEGV`. Starting in ABI 2.1 (M3-10), empty variadic calls pass the address of a zeroed stack slot instead of null, so correct programs never load from page 0.
 - **The main stack has a guard.** In a static image the stack is the lowest part of the image, so it overflows into page 0. In a dynamic image the page below the stack is not mapped.
 - `PROT_WRITE` implies `PROT_READ`, and `PROT_EXEC` implies `PROT_READ`.
 
 | Range | Use |
 |---|---|
-| `[0, 64 KiB)` | never mapped; reads as zeros |
+| `[0, 64 KiB)` | never mapped; loads and stores fault with `SIGSEGV` |
 | from 64 KiB | the image: main stack, data, then the `brk` heap growing up |
 | from `DYN_BASE` or the end of the image, whichever is higher | mappings placed by the kernel |
 
@@ -970,6 +970,7 @@ Differences from Linux:
 | Guest `memory.grow` | possible | rejected at link time; fails at run time | M0-07, M0-13 |
 | Page size in checks | 4 KiB alignment on a 64 KiB page | 64 KiB throughout | M3-01 |
 | `PROT_EXEC` | not restricted | only at or above `DYN_BASE` | M4-06 |
+| Null page & empty varargs | page 0 readable; empty varargs passed null | page 0 unmapped (`SIGSEGV` on loads and stores); empty varargs pass a zeroed stack slot (ABI 2.1) | M3-10 |
 
 ## Appendix B: Open points
 
