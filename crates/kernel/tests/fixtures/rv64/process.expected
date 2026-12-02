@@ -5,6 +5,9 @@ parent: reaped=1 exited=1 code=42
 parent: sum=22452 counter=100 heap=parent samepid=1
 raw clone child: counter=100
 raw clone: reaped=1 exited=1 code=11
+clone3 child: counter=100 tid-stored=1
+clone3: reaped=1 exited=1 code=12
+clone3 with a pidfd: Function not implemented, tid-stored=0
 echo: spawned by posix_spawn
 posix_spawn: 0
 posix_spawn: reaped=1 exited=1 code=3

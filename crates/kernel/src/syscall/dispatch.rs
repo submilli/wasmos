@@ -13,7 +13,7 @@ use wasmos_abi::syscalls::{SYSCALL_SPECS, nr};
 
 use super::seam::{SyscallCtx, SyscallOutcome};
 use super::{
-    arg_i32, arg_i64, arg_u64, fs, io, mm, net, poll, process, signal, sync, time_sys,
+    arg_i32, arg_i64, arg_u64, clone3, fs, io, mm, net, poll, process, signal, sync, time_sys,
 };
 use crate::state::ForkRequest;
 
@@ -178,6 +178,7 @@ const TASK_SYNC_SIG_TIME_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::GETTID, |c, _| process::sys_gettid(c)),
     (nr::SYSINFO, |c, a| time_sys::sys_sysinfo(c, arg_u64(a, 0))),
     (nr::CLONE, |c, a| process::sys_clone(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3), arg_u64(a, 4))),
+    (nr::CLONE3, |c, a| clone3::sys_clone3(c, arg_u64(a, 0), arg_u64(a, 1))),
     (nr::EXECVE, |c, a| process::sys_execve(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
     (nr::RISCV_HWPROBE, |c, a| time_sys::sys_riscv_hwprobe(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3), arg_i32(a, 4))),
     (nr::RISCV_FLUSH_ICACHE, |c, a| time_sys::sys_riscv_flush_icache(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2))),

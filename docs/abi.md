@@ -236,7 +236,8 @@ These have no syscall number and cannot be reached through `syscall(nr, …)` or
 | Syscall | Difference |
 |---|---|
 | `rt_sigreturn` (139) | takes one `i64`, the signal frame ([10.3](#103-delivery)). **v2.** |
-| `clone` (220), `clone3` (435) | without `CLONE_VM` and with a null stack they create a process, as `SYS_fork` does, and honour the tid flags. Any other use fails with `ENOSYS`; threads are created with `SYS_thread_clone`. |
+| `clone` (220) | without `CLONE_VM`, or with `CLONE_VM \| CLONE_VFORK`, and with a null stack it creates a process, as `SYS_fork` does, and honours the tid flags. Any other use fails with `ENOSYS`; threads are created with `SYS_thread_clone`. |
+| `clone3` (435) | takes Linux's `struct clone_args` (64 to 4096 bytes) and creates a process in the cases `clone` does. Arguments Linux rejects fail with its error: `EINVAL`, `E2BIG` for a size above 4096 or a non-zero byte past the 88 the kernel knows, `EFAULT`. Unlike `clone`, it ignores nothing: a flag other than `CLONE_VM`, `CLONE_VFORK` and the three tid flags (so `CLONE_PIDFD`, a namespace, a cgroup), an exit signal other than `SIGCHLD`, `set_tid`, or a stack fails with `ENOSYS`, on which callers fall back to `clone` or `fork`. |
 | `clone` through `SYS__syscall` | behaves as through `SYS_clone`. The number is only known at run time, so every call through this import is treated as one that may create a process ([8.2](#82-what-postlink-instruments)). |
 | `riscv_hwprobe` (258), `riscv_flush_icache` (259) | present, with riscv64's numbers ([12.5](#125-what-rv64-code-sees)). **v2.** |
 
@@ -819,6 +820,7 @@ Differences a program can observe, beyond those of [section 5.4](#54-differences
 | Call | Behaviour |
 |---|---|
 | `clone` with `CLONE_VM \| CLONE_VFORK` and without `CLONE_THREAD` | creates a process as `fork` does, and the child starts on the stack the call names. The child's memory is a copy: its stores are not seen by the parent, and the parent is not held until the child calls `execve` or `_exit`. musl's `posix_spawn`, `system` and `popen` are built on this call and report the child's failure through a pipe, so they behave as on Linux. |
+| `clone3` | as for a WebAssembly program ([5.4](#54-differences-from-linux)). A call that names a stack for the child fails with `ENOSYS`, so a C library that tries `clone3` first for its `vfork`-style call repeats it with `clone`. |
 | `clone` with `CLONE_THREAD` | fails with `ENOSYS`: `pthread_create` returns `EAGAIN`. Threads are not available to a RISC-V executable in this version. |
 | `rt_sigaction` with a handler | is accepted, but the handler is never called and the signal stays pending, so blocking calls keep failing with `EINTR`. Default actions and `SIG_IGN` work. Signal handlers are not available to a RISC-V executable in this version. |
 

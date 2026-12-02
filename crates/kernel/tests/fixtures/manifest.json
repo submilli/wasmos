@@ -412,8 +412,8 @@
     },
     {
       "path": "rv64/process.elf",
-      "sha256": "bb44843417f406fbb162e306fa65b9342aa1ea157c06d5ef570bdad3d0374837",
-      "size": 43344,
+      "sha256": "06c26e41c68fa0a1e8b756a42cb48cd2568f981ff1e0fb5cd430e808cb278fc7",
+      "size": 43728,
       "abi_major": 2,
       "source": "rv64/process.c",
       "expected": "rv64/process.expected",

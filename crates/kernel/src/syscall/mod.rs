@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clone3;
 pub mod dispatch;
 pub mod dso_preload;
 pub mod fs;

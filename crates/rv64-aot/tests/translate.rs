@@ -97,8 +97,9 @@ fn every_fixture_translates_to_a_valid_abi_v2_module_description() {
 fn a_system_call_with_a_constant_number_is_a_typed_import() {
     let shape = shape(&envelope("process"));
     let linux: BTreeSet<&str> = shape.imports.iter().map(|(_, name)| name.as_str()).collect();
-    // libc's own wrappers load the number right before the `ecall`.
-    for typed in ["SYS_clone", "SYS_execve", "SYS_exit_group", "SYS_pipe2", "SYS_writev", "SYS_mprotect"] {
+    // libc's own wrappers load the number right before the `ecall`, and so does the fixture's
+    // `clone3`.
+    for typed in ["SYS_clone", "SYS_clone3", "SYS_execve", "SYS_exit_group", "SYS_pipe2", "SYS_writev", "SYS_mprotect"] {
         assert!(linux.contains(typed), "no {typed} in {linux:?}");
     }
     // `syscall()` and libc's cancellation-point wrapper (behind `waitpid`) take the number as

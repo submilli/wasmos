@@ -870,7 +870,7 @@ Repo: K · Depends: M3-06, M0-12 · Model: Opus 5.5
 
 ### M3-09 · Fork and exec conformance `M`
 Repo: K, T · Depends: M3-06 · Model: Opus 5.5
-- **Do:** Add the relevant `libc-test` cases, a subset of the bash test suite, and tests for `clone` and `vfork` flag combinations and `clone3`. Found in M4-18: `clone3` has no handler in the kernel and returns `ENOSYS`, while `abi.md` §5.4 says it creates a process as `clone` does: implement it or change the specification. `clone(CLONE_VM | CLONE_VFORK)` is a fork with a null stack and `ENOSYS` with a stack of its own. Include `syscall(SYS_clone, SIGCHLD, 0)`: it needs binaries linked with toolchain 0.2.11.
+- **Do:** Add the relevant `libc-test` cases, a subset of the bash test suite, and tests for `clone` and `vfork` flag combinations and `clone3`. `clone3` itself was added on 2026-12-02 (`crates/kernel/src/syscall/clone3.rs`, with unit tests and a case in the `rv64/process` fixture): it checks its arguments as Linux does and refuses with `ENOSYS` what `clone` silently ignores (`abi.md` §5.4). What is left for it here is a WebAssembly fixture, and deciding whether `clone` should refuse the same flags. `clone(CLONE_VM | CLONE_VFORK)` is a fork with a null stack and `ENOSYS` with a stack of its own. Include `syscall(SYS_clone, SIGCHLD, 0)`: it needs binaries linked with toolchain 0.2.11.
 - **Done when:** they run in CI.
 
 ### M3-10 · No loads from the null page `S`

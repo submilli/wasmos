@@ -1,13 +1,14 @@
 // A `linux/riscv64` program that creates processes every way stock musl does
 // (`docs/abi.md` section 16): `fork` from the middle of a call chain, `clone` through the
-// generic `syscall()` wrapper, the `vfork`-style `clone` behind `posix_spawn`, `system` and
-// `popen`, and `execv`. It also runs a child off the end of its stack.
+// generic `syscall()` wrapper, `clone3`, the `vfork`-style `clone` behind `posix_spawn`,
+// `system` and `popen`, and `execv`. It also runs a child off the end of its stack.
 //
 // The test installs it as /bin/process next to a WebAssembly busybox (/bin/sh, /bin/echo).
 // See README.md for how the binary was built.
 #include <errno.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,21 @@ extern char **environ;
 
 static int counter = 100;
 static char *heap;
+
+// `struct clone_args` of `linux/sched.h`, which musl does not declare.
+struct clone3_args {
+    uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup;
+};
+
+// musl has no wrapper for `clone3`. With the number loaded right before the `ecall`, this is
+// a system call the translator knows by name.
+static inline __attribute__((always_inline)) long clone3(struct clone3_args *args) {
+    register long a0 __asm__("a0") = (long)args;
+    register long a1 __asm__("a1") = sizeof *args;
+    register long a7 __asm__("a7") = SYS_clone3;
+    __asm__ volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a7) : "memory");
+    return a0;
+}
 
 static pid_t fork_checked(void) {
     fflush(stdout);
@@ -106,6 +122,20 @@ int main(int argc, char **argv) {
         exit(11);
     }
     reap((pid_t)raw, "raw clone");
+
+    static volatile pid_t child_tid;
+    struct clone3_args args = {.flags = 0x01000000 /* CLONE_CHILD_SETTID */, .exit_signal = SIGCHLD};
+    args.child_tid = (uintptr_t)&child_tid;
+    fflush(stdout);
+    long made = clone3(&args);
+    if (made == 0) {
+        printf("clone3 child: counter=%d tid-stored=%d\n", counter, child_tid == getpid());
+        exit(12);
+    }
+    reap((pid_t)made, "clone3");
+    // The kernel has no pidfds. `clone3` says so, where `clone` would ignore the flag.
+    args.flags = 0x1000 /* CLONE_PIDFD */;
+    printf("clone3 with a pidfd: %s, tid-stored=%d\n", strerror((int)-clone3(&args)), child_tid != 0);
 
     pid_t pid = -1;
     char *echo_args[] = {argv[0], "echo", "spawned", "by", "posix_spawn", NULL};
