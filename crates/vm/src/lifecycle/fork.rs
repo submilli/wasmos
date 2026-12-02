@@ -7,16 +7,15 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use wasmos_abi::Errno;
 use wasmos_abi::signal::StackT;
 use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::fd::FdEntry;
-use wasmos_kernel::mem::{GuestMemory, SliceGuestMem};
 use wasmos_kernel::mm::AddressSpace;
 use wasmos_kernel::signal::{SIGSEGV, SignalActions};
 use wasmos_kernel::state::{ForkRequest, ProcRunState, ProcessEntry, ZombieChild};
 use wasmtime::{Global, Instance, Memory, Module, Store, Val};
 
+use super::fork_mem::{back_child_memory, copy_parent_memory, finish_child_memory, parent_view};
 use super::{
     SavedGlobalVal, build_thread_entry, finish_process, restore_mutable_globals,
     snapshot_mutable_globals,
@@ -30,14 +29,11 @@ use crate::fault::{VmError, VmResult};
 use crate::lifecycle::threads::{spawn_dynamic_entry_fiber, spawn_entry_fiber};
 use crate::loader::{extract_process_globals, find_imported_memory_min, instantiate_with_memory};
 use crate::memory::{
-    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, allocate_process_memory, bytes_to_pages,
-    set_rewind_result, zero_dirty_pages,
+    FORK_FRAME_BUF_BYTES, allocate_process_memory, bytes_to_pages, set_rewind_result, write_guest,
 };
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm, ProcessVmParts, ThreadVm, new_process_store};
 use crate::state::{DynamicProcessVm, StoreData};
-
-static ZERO_PAGE: [u8; 65_536] = [0_u8; 65_536];
 
 struct ParentForkSnapshot {
     wasm_bytes: Arc<[u8]>,
@@ -170,48 +166,6 @@ fn spawn_parent_rewind_fiber(parent_vm: &mut ProcessVm, calling_tid: i32) -> VmR
     spawn_entry_fiber(&mut parent_vm.store, &entry_instance, entry_boot_ptr)
 }
 
-/// Copies 64 KiB pages from `parent_mem` (`parent_store`) over `child_mem` (`child_store`) after
-/// child module instantiation, leaving untouched demand-zero regions uncommitted while zeroing any
-/// candidate page dirtied by instantiation if the parent had zeroed that page at runtime.
-fn copy_parent_memory(
-    parent_store: &Store<StoreData>,
-    parent_mem: Memory,
-    child_store: &mut Store<StoreData>,
-    child_mem: Memory,
-    pages: u64,
-    may_be_touched_by_instantiation: impl Fn(u64) -> bool,
-) -> Result<(), GuestFault> {
-    let page_len = usize::try_from(WASM_PAGE_SIZE).unwrap_or(65_536);
-    let parent_data = parent_mem.data(parent_store);
-    for page_idx in 0..pages {
-        let byte_off_u64 = page_idx.saturating_mul(WASM_PAGE_SIZE);
-        let Ok(byte_off) = usize::try_from(byte_off_u64) else {
-            break;
-        };
-        let Some(src) = parent_data.get(byte_off..byte_off.saturating_add(page_len)) else {
-            break;
-        };
-        if src.iter().any(|&b| b != 0) {
-            child_mem
-                .write(&mut *child_store, byte_off, src)
-                .map_err(|_| GuestFault::invalid_binary(Errno::Efault, "fork page copy failed"))?;
-        } else if may_be_touched_by_instantiation(page_idx) {
-            let child_dirty = child_mem
-                .data(&*child_store)
-                .get(byte_off..byte_off.saturating_add(page_len))
-                .is_some_and(|dst| dst.iter().any(|&b| b != 0));
-            if child_dirty {
-                child_mem
-                    .write(&mut *child_store, byte_off, &ZERO_PAGE)
-                    .map_err(|_| {
-                        GuestFault::invalid_binary(Errno::Efault, "fork zero page write failed")
-                    })?;
-            }
-        }
-    }
-    Ok(())
-}
-
 struct ChildForkHandles {
     store_id: u64,
     child_store: Store<StoreData>,
@@ -236,6 +190,8 @@ async fn build_fork_child(
     let (mut child_store, store_id) = new_process_store(os, 0, 0);
     let pages = parent_mem.size(parent_store);
     let child_mem = allocate_process_memory(&mut child_store, pages)?;
+    let parent = parent_view(parent_store, parent_mem)?;
+    let held = back_child_memory(&parent, &mut child_store, child_mem)?;
 
     if let Some(dyn_snap) = snap.dyn_snap.take() {
         let mut touched_pages = Vec::new();
@@ -253,18 +209,11 @@ async fn build_fork_child(
             snap.kb_addr,
         )
         .await?;
-        copy_parent_memory(
-            parent_store,
-            parent_mem,
-            &mut child_store,
-            child_mem,
-            pages,
-            |page_idx| touched_pages.binary_search(&page_idx).is_ok(),
-        )?;
-        for &(ws, wl) in &snap.wipe_ranges {
-            zero_dirty_pages(&mut child_store, child_mem, ws, wl);
-        }
+        copy_parent_memory(&parent, &held, &mut child_store, child_mem, |page_idx| {
+            touched_pages.binary_search(&page_idx).is_ok()
+        })?;
         finalize_dynamic_child_tls(&mut child_store, &child_dyn, &snap.dso_tls_bases).await?;
+        finish_child_memory(&mut child_store, child_mem, &snap.child_mm, &snap.wipe_ranges)?;
         let child_sp = child_dyn.stack_pointer;
         let (child_entry_instance, child_fiber) =
             spawn_dynamic_entry_fiber(&mut child_store, &child_dyn, snap.entry_boot_ptr)?;
@@ -291,17 +240,10 @@ async fn build_fork_child(
         let kb_value = Val::I64(i64::from_ne_bytes(snap.kb_addr.to_ne_bytes()));
         let (child_instance, child_kb_global) =
             instantiate_with_memory(linker, &mut child_store, &snap.module, child_mem).await?;
-        copy_parent_memory(
-            parent_store,
-            parent_mem,
-            &mut child_store,
-            child_mem,
-            pages,
-            |page_idx| page_idx < static_init_pages,
-        )?;
-        for &(ws, wl) in &snap.wipe_ranges {
-            zero_dirty_pages(&mut child_store, child_mem, ws, wl);
-        }
+        copy_parent_memory(&parent, &held, &mut child_store, child_mem, |page_idx| {
+            page_idx < static_init_pages
+        })?;
+        finish_child_memory(&mut child_store, child_mem, &snap.child_mm, &snap.wipe_ranges)?;
         if let Some(g) = child_kb_global {
             g.set(&mut child_store, kb_value)
                 .map_err(KernelBug::Engine)?;
@@ -411,12 +353,10 @@ pub(crate) async fn clone_forked_process(
 
     let child_mem = child_vm.memory;
     if let Some(ptid_ptr) = req.parent_tid_ptr {
-        let _ = SliceGuestMem(parent_mem.data_mut(&mut parent_vm.store))
-            .write_i32(ptid_ptr, child_pid);
+        let _ = write_guest(&mut parent_vm.store, parent_mem, ptid_ptr, &child_pid.to_le_bytes());
     }
     if let Some(ctid_ptr) = req.child_tid_ptr {
-        let _ = SliceGuestMem(child_mem.data_mut(&mut child_vm.store))
-            .write_i32(ctid_ptr, child_pid);
+        let _ = write_guest(&mut child_vm.store, child_mem, ctid_ptr, &child_pid.to_le_bytes());
     }
 
     if set_rewind_result(&mut child_vm.store, child_mem, kb_addr, 0).is_err() {

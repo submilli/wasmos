@@ -401,13 +401,14 @@ fn os_object_owns_kernel_lock_and_store_data_is_minimal_and_vm_private() {
         .collect();
     assert_eq!(
         field_names,
-        vec!["os", "pid", "current_tid", "limiter"],
-        "StoreData must shrink strictly to `(os, pid, current_tid, limiter)`"
+        vec!["os", "pid", "current_tid", "limiter", "address_space"],
+        "StoreData is `(os, pid, current_tid, limiter)` plus the reservation behind the process memory, whose permission table every kernel access asks (M3-04): no kernel state"
     );
 
     // 4. Legacy `StoreState` and `data_and_store_mut` must not exist anywhere, and nothing
     //    outside `wasmos-vm`'s store/caller glue may read `Store::data` or `Caller::data`.
     let allowed_store_data_readers: BTreeSet<&str> = BTreeSet::from([
+        "crates/vm/src/guest_mem.rs",
         "crates/vm/src/linker.rs",
         "crates/vm/src/memory.rs",
         "crates/vm/src/process_vm.rs",

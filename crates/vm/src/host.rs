@@ -303,8 +303,9 @@ impl Host {
         cfg.async_stack_size(ENGINE_ASYNC_STACK_SIZE);
         cfg.memory_reservation(task_size_bytes);
         cfg.memory_may_move(false);
-        // Every linear memory is a `hostmem` reservation the kernel owns (`docs/arch.md` §6.2).
-        let memory_creator = Arc::new(HostMemoryCreator::new());
+        // Every linear memory is a `hostmem` reservation in which the engine commits nothing:
+        // the kernel maps each page a process may touch (`docs/arch.md` §6.2).
+        let memory_creator = Arc::new(HostMemoryCreator::kernel_managed());
         let address_spaces = Arc::clone(memory_creator.registry());
         cfg.with_host_memory(memory_creator as Arc<dyn MemoryCreator>);
         cfg.gc_heap_reservation(ENGINE_GC_HEAP_RESERVATION);

@@ -126,12 +126,13 @@ Last updated: 2026-12-01. This is the only place status is recorded.
 | M3-01 | Address spaces as VMAs | L | Opus 5.5 | M1-03 | `done` |
 | M3-02 | `hostmem`: kernel-owned address spaces | L | Fable 5.2 | M1-08 | `done` |
 | M3-03 | Fault-safe bulk memory operations | M | Fable 5.2 | M3-02 | `done` |
-| M3-04 | Enforced protection | M | Fable 5.2 | M3-01, M3-03 | `ready` |
-| M3-05 | Commit accounting and the limit policy | M | Opus 5.5 | M3-04 | `waiting` |
+| M3-04 | Enforced protection | M | Fable 5.2 | M3-01, M3-03 | `done` |
+| M3-05 | Commit accounting and the limit policy | M | Opus 5.5 | M3-04 | `ready` |
 | M3-06 | Fork by VMA | M | Opus 5.5 | M3-01, M1-09 | `ready` |
 | M3-07 | Lazy fork frame buffer | S | Opus 5.5 | M3-01 | `ready` |
 | M3-08 | Fork refusal rules | S | Opus 5.5 | M3-06, M0-12 | `waiting` |
 | M3-09 | Fork and exec conformance | M | Opus 5.5 | M3-06 | `waiting` |
+| M3-10 | No loads from the null page | S | Opus 5.5 | M3-04 | `ready` |
 
 **M4 — Dynamic code (RV64)**
 
@@ -142,7 +143,7 @@ Last updated: 2026-12-01. This is the only place status is recorded.
 | M4-03 | Floating point | L | Opus 5.5 | M4-01 | `waiting` |
 | M4-04 | Compressed instructions | M | Opus 5.5 | M4-01 | `waiting` |
 | M4-05 | Conformance harness | M | Opus 5.5 | M4-01 | `waiting` |
-| M4-06 | Executable mappings and identification | S | Opus 5.5 | M3-04 | `waiting` |
+| M4-06 | Executable mappings and identification | S | Opus 5.5 | M3-04 | `ready` |
 | M4-07 | Dynamic-call binding | M | Fable 5.2 | M4-01, M4-06, M0-12 | `waiting` |
 | M4-08 | Calls out and `ecall` | M | Fable 5.2 | M4-07 | `waiting` |
 | M4-09 | Preemption and signals in the interpreter | S | Opus 5.5 | M4-08, M0-11 | `waiting` |
@@ -805,6 +806,16 @@ Repo: K · Depends: M3-02 · Model: Fable 5.2
 Repo: K · Depends: M3-01, M3-03 · Model: Fable 5.2
 - **Do:** Mirror VMAs into host page protection. Unmap the null page. Enforce guard pages and read-only mappings. `GuestMem` checks the permission table before every copy. Protection faults become `SIGSEGV`.
 - **Done when:** a null-pointer write in a guest ends that process with `SIGSEGV`; `munmap` returns host memory.
+- **Outcome:** done on 2026-12-02.
+  - **The kernel owns every page (`crates/hostmem/src/creator.rs`, `crates/vm/src/{host,memory,state}.rs`):** `HostMemoryCreator::kernel_managed()` commits nothing in a `memory64`, at creation or on growth, so the size of a process memory is only the bound compiled code checks. A 32-bit memory is still committed for the engine: that is the GC heap of a `Store`, which comes from the same hook and which the engine touches from host code without asking (the first run with nothing committed died there). `allocate_process_memory` refuses a memory with a committed page and keeps the reservation in `StoreData`.
+  - **VMAs mirrored into pages (`crates/kernel/src/{mem,mem_vec}.rs`, `mm/{mirror,flush}.rs`, `syscall/{mm,mm_ops}.rs`):** `GuestMem` gains `protect_pages` (give pages an access and keep what they hold) and `discard_pages` (give them back to the host). `brk`, `mmap`, `munmap`, `mprotect`, `mremap` and `madvise` call them, and `AddressSpace::mirror_range` derives the pages from the tree where an operation can be overtaken or starts from nothing. A page under no VMA holds nothing, so new mappings are zero-filled by the host and the kernel's zeroing of reused ranges is gone. `PROT_NONE` keeps content, and a `PROT_NONE` mapping that never had access costs no page. The kernel's own work ignores guest protection: writeback of a shared file mapping, the move in `mremap`, and `MADV_DONTNEED` work on `PROT_NONE` and read-only pages. A `munmap` that first has to write a bind-mounted file back takes the guest's access away at once and returns the pages when it ends.
+  - **Checked access (`crates/vm/src/guest_mem.rs`, and every former user of the engine's accessors in `linker`, `loader`, `memory`, `teardown`, `dylink/`, `lifecycle/`):** `ProcMem` is the `GuestMem` of a process. It asks the reservation's permission table before every copy and takes the engine's slice for that one copy; `GuestView` does the same for a `Store` held shared. An address the table does not grant is `EFAULT`, and so is any address in the null page. A string is read page by page, so one that ends just below an unreadable page is still read. Kernel-owned regions (kernel blocks, frame buffers, thread-local storage, `dlopen`) are backed when allocated and returned when freed.
+  - **Fork (`crates/vm/src/lifecycle/fork_mem.rs`):** the child is built from the page runs the parent holds, not by reading the parent end to end: backed read-write for instantiation, copied (pages the parent has at `PROT_NONE` included), then mirrored from the child's address space, which also drops `MADV_DONTFORK` mappings and the regions of threads that do not exist in the child.
+  - **Faults and guards:** a protected or unmapped page traps as `MemoryOutOfBounds`, which was already `SIGSEGV` for the process (arch §3.5). A static image overflows its stack into the null page; a dynamic image now has an unmapped page below its main stack (`crates/vm/src/dylink/mod.rs`); thread stacks keep the `PROT_NONE` guard libc maps.
+  - **The null page reads as zeros (`NULL_PAGE_PERM`, `docs/arch.md` §6.2, `docs/abi.md` §3):** with page 0 unmapped, `libc-test/functional/socket` died in `fcntl`. The compiler passes a null `va_list` when a variadic call has no variadic arguments, and libc reads the optional argument of `fcntl`, `ioctl` and others unconditionally, so correct programs load from address 0. Page 0 is therefore committed read-only: stores and stack overflows fault, loads read zeros, and the kernel still refuses it. Removing the loads is M3-10.
+  - **Host mappings (`crates/hostmem/src/limits.rs`, `crates/vm/src/host_limits.rs`, `crates/cli/src/commands.rs`):** each run of pages with one protection is a host mapping. Neighbours with equal protection are merged by the VMA tree and by the host; a host refusal is `ENOMEM` for the guest; the CLI warns at start when `vm.max_map_count` is below one mapping per 64 KiB of the OS memory limit. That limit bounds an OS only while accounting is by extent, so M3-05 adds a limit of its own.
+  - **Still flat (`docs/arch.md` §6.2):** compact placement, no `PROT_EXEC`, and accounting by extent. `munmap` returns pages to the host but not bytes to the budget until M3-05.
+  - **Verification (`crates/vm/tests/{protection_faults,protection_mappings}.rs`, `architecture_guards_hostmem.rs`, `thread_instance_pool.rs`, `crates/kernel/src/syscall/{mm_mirror_tests,mm_tests}.rs`, `mm/mirror.rs`, unit tests in `creator.rs`, `limits.rs`, `host_limits.rs`, `dylink/mod.rs`):** in a forked child, a store to the null page, to a read-only mapping, to a mapping made read-only, a load or store on `PROT_NONE`, on a stack guard and on unmapped ranges, and `memory.copy` and `memory.fill` across a protected page each end the child with `SIGSEGV` while the parent reports the status and exits 0; the same access by PID 1 ends the OS as signaled with a crash report. The kernel returns `EFAULT` for the same pages in `read`, `write`, `clock_gettime` and `openat`. The committed bytes of a live process follow `mmap`, `munmap`, `PROT_NONE`, `mprotect`, `MADV_DONTNEED` and `brk` exactly, and return to the image after 1,200 threads have come and gone. Content is kept or dropped as on Linux across the same calls, `MAP_FIXED` and `mremap`; a forked child inherits content and protection; a shared mapping of a host file is written back from `PROT_NONE` pages on `munmap` and at exit. A seeded property test runs 24 sequences of 200 memory syscalls and checks the access and the content of every page after each call. Eighteen deliberate breaks of the new code (no table check, no mirroring of image, child or freed region, no discard, a writable null page, and so on) each fail a test. A guard keeps the engine's memory accessors in `guest_mem.rs`. The full conformance suite passes with 234 tests and 22 tracked failures: `libc-test/regression/sem_close-unmap` is new, a store through the null result of an unsupported `sem_open` that used to land in page 0. Cost, measured in a release build on Apple silicon with 6 million 64-byte `read` and `write` calls (busybox `dd`): the table check adds about 13 ns per call, 5% of a syscall that does nothing else. Run on macOS arm64 (16 KiB host pages) when written; Linux runs in the existing CI jobs. `M3-05`, `M3-10` and `M4-06` are now `ready`.
 
 ### M3-05 · Commit accounting and the limit policy `M`
 Repo: K · Depends: M3-04 · Model: Opus 5.5
@@ -814,6 +825,8 @@ Repo: K · Depends: M3-04 · Model: Opus 5.5
   - Under `KillOs`, a charge over the limit ends the OS with outcome `OomKilled`, recording what crossed the limit and the largest consumers.
   - Return `ENOMEM` for a request that cannot fit in an empty OS, and `ENOSPC` for stored-data growth, without ending the OS.
   - Add the `oom` counter. Report the limit in `/proc/meminfo` and the cgroup-style files.
+  - Move the size of a process memory to `TASK_SIZE` and placement to sparse mode (arch §6.2): the size is then only a bound, and nothing is charged for it.
+  - Limit the host mappings an OS can create. Each run of pages with one protection is one, and once `PROT_NONE` mappings are free the memory limit no longer bounds them (arch §6.2, risk 8). Charge VMAs to the budget and cap them per OS, with `ENOMEM` at the cap.
 - **Done when:** tests cover both policies; a memory hog ends the OS as `OomKilled` with the diagnosis attached; a request larger than the limit gets `ENOMEM` and the OS continues; budget use returns to zero after every test.
 
 ### M3-06 · Fork by VMA `M`
@@ -835,6 +848,12 @@ Repo: K · Depends: M3-06, M0-12 · Model: Opus 5.5
 Repo: K, T · Depends: M3-06 · Model: Opus 5.5
 - **Do:** Add the relevant `libc-test` cases, a subset of the bash test suite, and tests for `clone` and `vfork` flag combinations and `clone3`.
 - **Done when:** they run in CI.
+
+### M3-10 · No loads from the null page `S`
+Repo: T, P, K · Depends: M3-04 · Model: Opus 5.5
+- **Why:** a variadic call that passes no variadic argument gives the callee a null `va_list` (the WebAssembly backend passes 0 for an empty argument buffer), and libc reads the optional argument of `fcntl`, `ioctl`, `open`, `prctl`, `semctl` and `syscall` before it knows one was passed. Correct programs therefore load from address 0, and the kernel keeps the null page readable for them (arch §6.2).
+- **Do:** In the toolchain, pass the address of a zeroed slot instead of null for an empty variadic buffer, or make libc read the optional argument only for the commands that have one; the first fixes third-party code too. Add a toolchain test that a variadic callee reading one argument too many does not load from page 0. Rebuild the packages. Then set `NULL_PAGE_PERM` to no access, bump the ABI minor so the kernel can tell old binaries, and correct `docs/abi.md` section 3.
+- **Done when:** a load from address 0 ends the process with `SIGSEGV`, and the conformance suite passes on rebuilt packages.
 
 ---
 
@@ -1159,12 +1178,12 @@ Repo: K · Depends: M8-01 · Model: Opus 5.5
 |---|---|---|---|
 | 1 | Engine-safepoint cold blocks regress Cranelift register allocation on Linux x86-64 or arm64 | M5-09 | benchmarked on macOS arm64 in M0-20 (−4.5% / +0.6%); re-verify on Linux in M5-09 |
 | 2 | The dynamic-call gate slows indirect-call-heavy code | M0-12 | measured in M0-12; gates are small enough to inline later |
-| 3 | Enforced protection behaves differently on Linux | M3-03 | the conformance test in M3-03 runs on both hosts; flat mode remains as a fallback |
+| 3 | Enforced protection behaves differently on Linux | M3-03, M3-04 | the tests of M3-03 and M3-04 run on both hosts in CI |
 | 4 | The Wasmtime fork makes upgrades slow | all | keep the fork to the table in arch §15; one test per change; upgrade on a schedule |
 | 5 | postlink grows complex with no tests today | M0 | M0-07 adds the test suite before the new passes |
 | 6 | Moving ten thousand lines of handlers regresses behaviour | M1-03 | conformance suite first (M0-17); move and port in separate pull requests |
 | 7 | One kernel lock limits syscall-heavy parallel workloads | M2 | metrics in M2-11 decide where to split the lock |
-| 8 | Many guest mappings exhaust the host mapping limit | M3-04, M8 | start-up check; merge adjacent mappings; document the sysctl |
+| 8 | Many guest mappings exhaust the host mapping limit | M3-05, M8 | since M3-04: a start-up warning, neighbours with equal protection merged, `ENOMEM` on a host refusal, the sysctl documented (arch §6.2). M3-05 adds the per-OS limit that free `PROT_NONE` mappings make necessary |
 | 9 | The SoftFloat port is a single-maintainer dependency | M4-03 | audit and vendor; full `riscv-tests` floating-point coverage |
 | 10 | A world rebuild is slow or flaky | M0-15 | dependency-ordered builds; digests; the rebuild is one dispatch |
 

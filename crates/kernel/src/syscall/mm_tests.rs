@@ -11,7 +11,7 @@ use wasmos_abi::linux::{
 
 use super::*;
 use crate::fd::{FdEntry, alloc_lowest_fd};
-use crate::mem::{GuestMem, SliceGuestMem};
+use crate::mem::{GuestMem, PagePerm, SliceGuestMem};
 use crate::syscall::SyscallHarness;
 
 const RW: i32 = PROT_READ | PROT_WRITE;
@@ -209,7 +209,7 @@ fn map_shared_msync_mprotect_ro_and_exit_flush_writeback_to_vfs() {
     assert_eq!(h.kernel.vfs.read_at("/shared.dat", 0, 12, &view2), Ok(b"WASM-KERNEL!".to_vec()));
 
     assert_eq!(h.mem.write_bytes(mapped_addr.saturating_add(5), b"SHARED!"), Ok(()));
-    assert_eq!(flush_shared_mmaps_range_mem(&mut h.kernel, &h.mem, 1, None), Ok(()));
+    assert_eq!(flush_shared_mmaps_range_mem(&mut h.kernel, &mut h.mem, 1, None), Ok(()));
     let view3 = h.kernel.build_proc_view();
     assert_eq!(h.kernel.vfs.read_at("/shared.dat", 0, 12, &view3), Ok(b"WASM-SHARED!".to_vec()));
 
@@ -220,6 +220,61 @@ fn map_shared_msync_mprotect_ro_and_exit_flush_writeback_to_vfs() {
         h.call(|c| sys_msync(c, mapped_addr, 12, MS_SYNC)),
         SyscallOutcome::err(Errno::Enomem)
     );
+}
+
+/// The pages of a shared file mapping are the kernel's only copy of what was written to the
+/// file, so their protection is the guest's business and not the writeback's (M3-04).
+#[test]
+fn shared_file_writeback_does_not_depend_on_the_guests_protection() {
+    let mut h = SyscallHarness::new();
+    assert_eq!(h.kernel.vfs.ensure_file("/hidden.dat", 0o644, true, false), Ok(()));
+    assert_eq!(h.kernel.vfs.write_at("/hidden.dat", 0, b"............", false), Ok((12, 12)));
+    let kind = OpenFileKind::VfsFile { path: "/hidden.dat".to_string(), offset: 0, dir_index: 0 };
+    let ofd_id = h.kernel.alloc_ofd(kind, O_RDWR);
+    let fd = match h.kernel.active_proc_mut() {
+        Ok(p) => {
+            let fd = alloc_lowest_fd(&p.fds, 3).unwrap_or(3);
+            p.fds.insert(fd, FdEntry { ofd_id, cloexec: false });
+            fd
+        }
+        Err(e) => panic!("missing active proc: {e:?}"),
+    };
+    let file = |h: &SyscallHarness| {
+        let view = h.kernel.build_proc_view();
+        h.kernel.vfs.read_at("/hidden.dat", 0, 12, &view)
+    };
+    let SyscallOutcome::Done(addr) = h.call(|c| sys_mmap(c, 0, 12, RW, MAP_SHARED, fd, 0)) else {
+        panic!("mmap");
+    };
+    let addr = u64::try_from(addr).unwrap_or(0);
+    let page = addr >> wasmos_abi::PAGE_SHIFT;
+
+    // Written, then hidden from the guest: `msync` still writes it, and leaves it hidden.
+    assert_eq!(h.mem.write_bytes(addr, b"first write!"), Ok(()));
+    assert_eq!(h.call(|c| sys_mprotect(c, addr, PAGE_SIZE, PROT_NONE)), SyscallOutcome::ok(0));
+    assert_eq!(h.mem.read_bytes(addr, 12), Err(Errno::Efault));
+    assert_eq!(h.call(|c| sys_msync(c, addr, 12, MS_SYNC)), SyscallOutcome::ok(0));
+    assert_eq!(file(&h), Ok(b"first write!".to_vec()));
+    assert_eq!(h.mem.page_perm(page), PagePerm::NONE);
+
+    // Changed and hidden again: unmapping writes it back and returns the pages.
+    assert_eq!(h.call(|c| sys_mprotect(c, addr, PAGE_SIZE, RW)), SyscallOutcome::ok(0));
+    assert_eq!(h.mem.write_bytes(addr, b"second write"), Ok(()));
+    assert_eq!(h.call(|c| sys_mprotect(c, addr, PAGE_SIZE, PROT_NONE)), SyscallOutcome::ok(0));
+    assert_eq!(h.call(|c| sys_munmap(c, addr, PAGE_SIZE)), SyscallOutcome::ok(0));
+    assert_eq!(file(&h), Ok(b"second write".to_vec()));
+    assert_eq!(h.mem.page_perm(page), PagePerm::NONE);
+    assert_eq!(h.mem.as_slice().get(usize::try_from(addr).unwrap_or(0)), Some(&0));
+
+    // And so does the end of the process, for a mapping that is still there.
+    let SyscallOutcome::Done(addr) = h.call(|c| sys_mmap(c, 0, 12, RW, MAP_SHARED, fd, 0)) else {
+        panic!("mmap again");
+    };
+    let addr = u64::try_from(addr).unwrap_or(0);
+    assert_eq!(h.mem.write_bytes(addr, b"final write!"), Ok(()));
+    assert_eq!(h.call(|c| sys_mprotect(c, addr, PAGE_SIZE, PROT_NONE)), SyscallOutcome::ok(0));
+    assert!(take_bind_shared_mmap_teardown(&mut h.kernel, &mut h.mem, 1).is_none());
+    assert_eq!(file(&h), Ok(b"final write!".to_vec()));
 }
 
 #[test]

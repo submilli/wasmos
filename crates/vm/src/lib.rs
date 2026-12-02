@@ -21,7 +21,9 @@ pub mod epoch;
 pub mod error;
 pub(crate) mod events;
 pub mod fault;
+pub(crate) mod guest_mem;
 pub mod host;
+pub mod host_limits;
 pub(crate) mod lifecycle;
 pub(crate) mod linker;
 pub mod loader;
@@ -54,6 +56,7 @@ pub use error::{
 };
 pub use fault::trap_to_signal;
 pub use host::{Host, default_worker_count};
+pub use host_limits::{HOST_MAPPINGS_RESERVED, MappingShortfall, mapping_shortfall};
 pub use loader::{extract_target_header, validate_v2_module};
 pub use memory::AddressSpaceStats;
 pub use metrics::{KernelLockGuard, SchedulerMetrics};

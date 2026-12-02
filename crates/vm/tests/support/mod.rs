@@ -5,6 +5,7 @@
 
 #![allow(dead_code, unused_imports, clippy::panic)]
 
+mod fork_prog;
 mod passive_data;
 mod wasm_enc;
 

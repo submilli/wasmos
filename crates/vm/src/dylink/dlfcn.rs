@@ -5,7 +5,6 @@
 use wasmos_abi::wire::DlInfo;
 use wasmos_abi::{DYN_BASE, Errno};
 use wasmos_kernel::dylink::{RTLD_DEFAULT_HANDLE, RTLD_NEXT_HANDLE};
-use wasmos_kernel::mem::{GuestMem, SliceGuestMem};
 use wasmos_kernel::mm::KernelVmaKind;
 use wasmtime::{Func, Memory, Ref, Store, Table};
 
@@ -13,7 +12,7 @@ pub(crate) use super::dlopen::handle_dlopen_request;
 use super::reloc::store_write_bytes;
 use crate::error::KernelBug;
 use crate::fault::VmError;
-use crate::memory::alloc_kernel_vma;
+use crate::memory::{alloc_kernel_vma, write_guest};
 use crate::os::Os;
 use crate::os_instance::PendingDlfcn;
 use crate::process_vm::ProcessVm;
@@ -223,10 +222,7 @@ async fn exec_dlsym(
         }
     };
 
-    if SliceGuestMem(mem.data_mut(&mut proc_vm.store))
-        .copy_out(out_addr, &resolved_addr.to_le_bytes())
-        .is_err()
-    {
+    if write_guest(&mut proc_vm.store, mem, out_addr, &resolved_addr.to_le_bytes()).is_err() {
         return Ok(Errno::Efault.to_syscall_ret());
     }
     Ok(0)
@@ -276,7 +272,7 @@ async fn intern_dladdr_string(
         Err(VmError::Bug(bug)) => return Err(bug),
         Err(VmError::Guest(fault)) => return Ok(Err(fault.errno())),
     };
-    if let Err(e) = SliceGuestMem(mem.data_mut(&mut proc_vm.store)).copy_out(addr, &bytes) {
+    if let Err(e) = write_guest(&mut proc_vm.store, mem, addr, &bytes) {
         return Ok(Err(e));
     }
     if let Some(ds) = proc_vm.dyn_state.as_mut() {
@@ -346,10 +342,7 @@ async fn exec_dladdr(
         dli_saddr: saddr,
     };
     let mem = proc_vm.memory;
-    if SliceGuestMem(mem.data_mut(&mut proc_vm.store))
-        .copy_out(info_ptr, &info.encode())
-        .is_err()
-    {
+    if write_guest(&mut proc_vm.store, mem, info_ptr, &info.encode()).is_err() {
         return Ok(0);
     }
     Ok(1)

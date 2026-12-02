@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod flush;
+mod mirror;
 mod mremap_madvise;
 mod ops;
 mod tree;
@@ -27,6 +28,7 @@ pub use self::flush::{
     flush_shared_mmaps_range_mem, next_msync_bind_chunk, pop_munmap_bind_chunk,
     take_bind_shared_mmap_teardown,
 };
+pub use self::mirror::NULL_PAGE_PERM;
 pub use self::types::{
     AddressSpaceMode, BrkPlan, ForkMmSnapshot, InitialRegion, KernelVmaKind, MadvisePlan,
     MmapBackingReq, MmapPlan, MmapRequest, MremapPlan, MremapRequest, MunmapResult, PAGE_MASK,

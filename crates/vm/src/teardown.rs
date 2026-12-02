@@ -19,6 +19,7 @@ use wasmos_kernel::syscall::mm::BindMmapTeardownPlan;
 use wasmos_kernel::vfs::OpDoneSignal;
 
 use crate::error::KernelBug;
+use crate::guest_mem::GuestView;
 use crate::host::is_in_host_worker;
 use crate::lifecycle::finish_kernel_process;
 use crate::os::Os;
@@ -195,6 +196,16 @@ impl Drop for ExitTeardownGuard {
     }
 }
 
+/// Writes the shared file mappings of an ended process back from its memory, in place. A span
+/// on a page that cannot be read is skipped: the plan made its pages readable, so that only
+/// happens if the host refused.
+fn write_back_shared_mappings(proc_vm: &ProcessVm, plan: &BindMmapTeardownPlan) {
+    match GuestView::new(&proc_vm.store, proc_vm.memory) {
+        Some(view) => plan.execute_with(|start, end| view.bytes(start, end)),
+        None => plan.execute_with(|_, _| None),
+    }
+}
+
 /// Offloads a dying process's bind-mount `MAP_SHARED` writeback and `Store` drop onto Tokio's
 /// blocking thread pool, immediately freeing the calling `vcpu_loop` to step other processes.
 pub(crate) fn offload_process_exit_teardown(
@@ -235,8 +246,7 @@ pub(crate) fn offload_process_exit_teardown(
 
     os.host.worker_pool().spawn_blocking(move || {
         let mut guard = guard;
-        let mem = proc_vm.memory;
-        plan.execute_on_slice(mem.data(&proc_vm.store));
+        write_back_shared_mappings(&proc_vm, &plan);
         drop(proc_vm);
         guard.complete();
     });
@@ -316,8 +326,7 @@ pub(crate) fn spawn_exec_old_vm_teardown(
 ) {
     os.host.worker_pool().spawn_blocking(move || {
         let mut guard = guard;
-        let old_mem = old_proc_vm.memory;
-        plan.execute_on_slice(old_mem.data(&old_proc_vm.store));
+        write_back_shared_mappings(&old_proc_vm, &plan);
         drop(old_proc_vm);
         guard.complete();
     });

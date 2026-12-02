@@ -1,8 +1,9 @@
 //! Per-`Store` data, budget limiter, dynamic-linker process state, and epoch ticker structures
 //! (`docs/arch.md` §3.2; `docs/arch-plan.md` M1-06, M1-08).
 //!
-//! [`StoreData`] holds **only** the [`Os`] handle, active `pid`, `current_tid`, and
-//! [`StoreBudgetLimiter`] — zero kernel state or process/thread tables live inside a `Store`.
+//! [`StoreData`] holds **only** the [`Os`] handle, active `pid`, `current_tid`, the
+//! [`StoreBudgetLimiter`], and the reservation behind the process memory — zero kernel state or
+//! process/thread tables live inside a `Store`.
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use wasmos_abi::DYN_BASE;
+use wasmos_hostmem::Reservation;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::dylink::DylinkMetadata;
 use wasmtime::{Func, Global, Instance, Module, ResourceLimiter, Table, Tag, TypedFunc};
@@ -167,6 +169,10 @@ pub(crate) struct StoreData {
     pid: i32,
     current_tid: i32,
     limiter: StoreBudgetLimiter,
+    /// The `hostmem` reservation behind the process memory of this `Store`, whose permission
+    /// table every kernel access to that memory is checked against (`docs/arch.md` §6.2). It is
+    /// dropped with the `Store`, like the memory itself.
+    address_space: Option<Arc<Reservation>>,
 }
 
 impl StoreData {
@@ -178,7 +184,18 @@ impl StoreData {
             pid,
             current_tid,
             limiter,
+            address_space: None,
         }
+    }
+
+    /// The reservation behind this `Store`'s process memory, once it has been allocated.
+    #[must_use]
+    pub(crate) fn address_space(&self) -> Option<&Reservation> {
+        self.address_space.as_deref()
+    }
+
+    pub(crate) fn set_address_space(&mut self, reservation: Arc<Reservation>) {
+        self.address_space = Some(reservation);
     }
 
     #[must_use]

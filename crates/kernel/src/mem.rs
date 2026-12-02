@@ -6,14 +6,16 @@
 //! - typed reads and writes of ABI structs (`AbiStruct`),
 //! - bounded NUL-terminated C-string and string-vector reads,
 //! - atomic 32-bit load and compare-exchange for `futex`,
-//! - page-permission checks yielding `Errno::Efault` on unmapped or protected pages.
+//! - page-permission checks yielding `Errno::Efault` on unmapped or protected pages,
+//! - the two operations that mirror the address space into page protection
+//!   ([`GuestMem::protect_pages`], [`GuestMem::discard_pages`]; `docs/arch.md` §6.2).
 
 #[path = "mem_abi.rs"]
 pub mod abi_struct;
 #[path = "mem_vec.rs"]
 mod vec_mem;
 
-use wasmos_abi::{ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, Errno, GuestAddr};
+use wasmos_abi::{ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, Errno, GuestAddr, PAGE_SIZE};
 
 pub use self::abi_struct::{AbiStruct, ByteArray};
 pub use self::vec_mem::{SliceGuestMem, VecGuestMem};
@@ -23,7 +25,8 @@ pub const MAX_CSTR_SCAN_BYTES: usize = 4_096;
 pub const MAX_STR_VEC_LEN: usize = ARG_MAX_BYTES / 8;
 pub const MAX_COPY_BYTES: usize = 64 << 20;
 
-/// Per-page read/write access permissions consulted by [`GuestMem::check_access`].
+/// Per-page read/write access permissions consulted by [`GuestMem::check_access`] and set by
+/// [`GuestMem::protect_pages`]. A page is never writable without being readable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PagePerm {
     pub read: bool,
@@ -80,10 +83,15 @@ fn read_cstr_chunked<M: GuestMem + ?Sized>(
     let mut chunk = [0_u8; 4096];
     let mut scanned: usize = 0;
     while scanned < scan_limit {
-        let step = (scan_limit.saturating_sub(scanned)).min(chunk.len());
         let cur_addr = addr
             .checked_add(u64::try_from(scanned).unwrap_or(u64::MAX))
             .ok_or(Errno::Efault)?;
+        // A chunk never crosses a page boundary: the string may end just below a page the
+        // caller cannot read, and that page must not be touched to find the terminator.
+        let page_rem = PAGE_SIZE.saturating_sub(cur_addr & PAGE_SIZE.saturating_sub(1));
+        let step = (scan_limit.saturating_sub(scanned))
+            .min(chunk.len())
+            .min(usize::try_from(page_rem).unwrap_or(chunk.len()));
         let Some(dst) = chunk.get_mut(..step) else {
             return Err(Errno::Efault);
         };
@@ -118,7 +126,26 @@ pub trait GuestMem {
     fn write_bytes(&mut self, addr: u64, src: &[u8]) -> Result<(), Errno>;
 
     /// Grows linear memory by `delta_pages` 64 KiB Wasm pages (`Errno::Enomem` on budget/cap failure).
+    ///
+    /// Growing raises [`Self::mem_len`] and nothing else: the new pages are unmapped until
+    /// [`Self::protect_pages`] gives them access.
     fn grow_pages(&mut self, delta_pages: u64) -> Result<(), Errno>;
+
+    /// Gives the pages of `[addr, addr + len)` the access `perm` and keeps what they hold. A
+    /// page that holds nothing yet reads as zeros once it has access.
+    ///
+    /// This is how a mapping reaches the pages behind it (`docs/arch.md` §6.2): after it, a
+    /// guest load or store and [`Self::check_access`] agree with `perm`. `addr` and `len` are
+    /// multiples of the 64 KiB page and the range lies below [`Self::mem_len`]. Fails with
+    /// `Errno::Enomem` when the host cannot back the pages; access is then no wider than it
+    /// was or than `perm`, whichever is lower.
+    fn protect_pages(&mut self, addr: u64, len: u64, perm: PagePerm) -> Result<(), Errno>;
+
+    /// Throws away what the pages of `[addr, addr + len)` hold, removes all access and gives
+    /// their memory back to the host. They read as zeros if they are given access again.
+    ///
+    /// The range is page aligned and below [`Self::mem_len`], as for [`Self::protect_pages`].
+    fn discard_pages(&mut self, addr: u64, len: u64) -> Result<(), Errno>;
 
     /// Returns `true` when `grow_pages` can grow memory directly while borrowed (e.g. `VecGuestMem`).
     ///

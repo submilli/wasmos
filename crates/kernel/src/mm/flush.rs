@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use wasmos_abi::Errno;
 
-use super::SharedWritebackSpan;
+use super::{SharedWritebackSpan, page_align_down, page_align_up};
 use crate::budget::{BudgetGuard, MemoryBudget};
-use crate::mem::GuestMem;
+use crate::mem::{GuestMem, PagePerm};
 use crate::state::KernelState;
 use crate::vfs::{BindTable, OpDoneSignal, PendingBindFlush};
 
@@ -34,6 +34,31 @@ fn reserve_mmap_flush_budget(budget: &Arc<MemoryBudget>, want: u64) -> (u64, Opt
             return (take, Some(guard));
         }
     }
+}
+
+/// The whole pages that hold `[start, start + len)`, as `(first byte, length)`.
+fn page_span(start: u64, len: u64) -> Option<(u64, u64)> {
+    let first = page_align_down(start);
+    let end = page_align_up(start.checked_add(len)?)?;
+    Some((first, end.saturating_sub(first)))
+}
+
+/// Reads `[start, start + len)` of a shared file mapping for writeback.
+///
+/// The pages are the kernel's only copy of the file content, so the protection the guest gave
+/// them does not apply: a mapping that was written and then set to `PROT_NONE` is still written
+/// back. Such pages are made readable for the copy and inaccessible again after it. All of the
+/// range lies in one mapping, so its pages share one protection.
+fn read_shared_bytes(mem: &mut dyn GuestMem, start: u64, len: u64) -> Result<Vec<u8>, Errno> {
+    if let Ok(bytes) = mem.read_bytes(start, len) {
+        return Ok(bytes);
+    }
+    let (first, span) = page_span(start, len).ok_or(Errno::Efault)?;
+    mem.protect_pages(first, span, PagePerm::RO)?;
+    let bytes = mem.read_bytes(start, len);
+    let hidden = mem.protect_pages(first, span, PagePerm::NONE);
+    let bytes = bytes?;
+    hidden.map(|()| bytes)
 }
 
 /// Single bounded (`<= 1 MiB`) host bind-mount `MAP_SHARED` writeback chunk.
@@ -96,7 +121,15 @@ impl BindMmapTeardownPlan {
         }
     }
 
+    /// [`Self::execute_with`] over a plain copy of the memory, every byte of which is readable.
     pub fn execute_on_slice(&self, mem_slice: &[u8]) {
+        self.execute_with(|start, end| mem_slice.get(start..end));
+    }
+
+    /// Writes every span back to its file. `span_bytes(start, end)` returns the bytes of the
+    /// dead process's memory in `[start, end)`, or `None` if they cannot be read; such a span
+    /// is skipped. The caller, which owns that memory, decides what "can be read" means.
+    pub fn execute_with<'m>(&self, span_bytes: impl Fn(usize, usize) -> Option<&'m [u8]>) {
         // Wait for any older in-flight `munmap`/`msync`/`execve` writebacks BEFORE flushing
         // final spans so delayed earlier snapshots can never clobber newer `MAP_SHARED` bytes.
         for sig in &self.inflight_waits {
@@ -104,7 +137,7 @@ impl BindMmapTeardownPlan {
         }
         if let Some(binds) = &self.binds {
             for sp in &self.spans {
-                if let Some(bytes) = mem_slice.get(sp.mem_start..sp.mem_end) {
+                if let Some(bytes) = span_bytes(sp.mem_start, sp.mem_end) {
                     let _ = binds.write_path_at(
                         &sp.path,
                         sp.file_off,
@@ -118,12 +151,24 @@ impl BindMmapTeardownPlan {
     }
 }
 
+/// Makes the pages of `[start, end)` readable for a writeback that reads them in place after
+/// the process is gone. Nothing of the process runs again, so the access is never taken back.
+fn expose_for_teardown(mem: &mut dyn GuestMem, start: u64, end: u64) {
+    let len = end.saturating_sub(start);
+    if mem.check_access(start, len, false).is_ok() {
+        return;
+    }
+    if let Some((first, span)) = page_span(start, len) {
+        let _ = mem.protect_pages(first, span, PagePerm::RO);
+    }
+}
+
 /// Flushes overlay `MAP_SHARED` mappings inline and builds a zero-copy [`BindMmapTeardownPlan`]
 /// for process exit or `execve` teardown, including any un-popped or in-flight `munmap` bind
 /// writeback chunks belonging to `pid`'s threads.
 pub fn take_bind_shared_mmap_teardown(
     kernel: &mut KernelState,
-    mem: &dyn GuestMem,
+    mem: &mut dyn GuestMem,
     pid: i32,
 ) -> Option<BindMmapTeardownPlan> {
     let entries: Vec<SharedWritebackSpan> = {
@@ -141,6 +186,7 @@ pub fn take_bind_shared_mmap_teardown(
             if let (Ok(mem_start), Ok(mem_end)) =
                 (usize::try_from(sp.start), usize::try_from(ov_end))
             {
+                expose_for_teardown(mem, sp.start, ov_end);
                 spans.push(BindMmapSpan {
                     path: sp.path,
                     file_off: sp.file_off,
@@ -148,7 +194,8 @@ pub fn take_bind_shared_mmap_teardown(
                     mem_end,
                 });
             }
-        } else if let Ok(bytes) = mem.read_bytes(sp.start, ov_end.saturating_sub(sp.start)) {
+        } else if let Ok(bytes) = read_shared_bytes(mem, sp.start, ov_end.saturating_sub(sp.start))
+        {
             let _ = kernel.vfs.write_at(&sp.path, sp.file_off, &bytes, false);
         }
     }
@@ -159,6 +206,7 @@ pub fn take_bind_shared_mmap_teardown(
             continue;
         }
         if let (Ok(mem_start), Ok(mem_end)) = (usize::try_from(f.start), usize::try_from(ov_end)) {
+            expose_for_teardown(mem, f.start, ov_end);
             spans.push(BindMmapSpan {
                 path: f.path,
                 file_off: f.file_off,
@@ -194,7 +242,7 @@ pub fn take_bind_shared_mmap_teardown(
 /// Produces the next bounded (`<= 1 MiB`) bind-mount `msync` chunk in `[addr + cursor, addr + len)`.
 pub fn next_msync_bind_chunk(
     kernel: &mut KernelState,
-    mem: &dyn GuestMem,
+    mem: &mut dyn GuestMem,
     pid: i32,
     addr: u64,
     len: u64,
@@ -224,7 +272,7 @@ pub fn next_msync_bind_chunk(
             };
             let (take, _guard) =
                 reserve_mmap_flush_budget(&kernel.budget, ov_end.saturating_sub(ov_start));
-            let bytes = mem.read_bytes(ov_start, take)?;
+            let bytes = read_shared_bytes(mem, ov_start, take)?;
             let next_cursor = ov_start.saturating_add(take).saturating_sub(addr);
             return Ok(Some((
                 BindMmapChunkFlush {
@@ -238,7 +286,7 @@ pub fn next_msync_bind_chunk(
                 next_cursor,
             )));
         }
-        let bytes = mem.read_bytes(ov_start, ov_end.saturating_sub(ov_start))?;
+        let bytes = read_shared_bytes(mem, ov_start, ov_end.saturating_sub(ov_start))?;
         kernel.vfs.write_at(&sp.path, sp.file_off, &bytes, false)?;
     }
     Ok(None)
@@ -248,7 +296,7 @@ pub fn next_msync_bind_chunk(
 /// chunked flushing during `sys_munmap`.
 pub fn extract_munmap_bind_flushes(
     kernel: &mut KernelState,
-    mem: &dyn GuestMem,
+    mem: &mut dyn GuestMem,
     extracted: Vec<SharedWritebackSpan>,
 ) -> Result<VecDeque<PendingBindFlush>, Errno> {
     let mem_bytes = mem.mem_len();
@@ -266,7 +314,7 @@ pub fn extract_munmap_bind_flushes(
                 file_off: sp.file_off,
             });
         } else {
-            let bytes = mem.read_bytes(sp.start, eff_end.saturating_sub(sp.start))?;
+            let bytes = read_shared_bytes(mem, sp.start, eff_end.saturating_sub(sp.start))?;
             let _ = kernel.vfs.write_at(&sp.path, sp.file_off, &bytes, false);
         }
     }
@@ -277,7 +325,7 @@ pub fn extract_munmap_bind_flushes(
 /// flush queue without re-inserting into `p.mm`.
 pub fn pop_munmap_bind_chunk(
     kernel: &mut KernelState,
-    mem: &dyn GuestMem,
+    mem: &mut dyn GuestMem,
     tid: i32,
 ) -> Result<Option<BindMmapChunkFlush>, Errno> {
     let mem_bytes = mem.mem_len();
@@ -303,7 +351,7 @@ pub fn pop_munmap_bind_chunk(
                 },
             );
         }
-        let bytes = mem.read_bytes(f.start, take)?;
+        let bytes = read_shared_bytes(mem, f.start, take)?;
         return Ok(Some(BindMmapChunkFlush {
             binds,
             budget_limit: kernel.vfs.budget_limit(),
@@ -319,7 +367,7 @@ pub fn pop_munmap_bind_chunk(
 /// Flushes dirty `MAP_SHARED` file-backed mappings for `pid` back to `kernel.vfs` synchronously.
 pub fn flush_shared_mmaps_range_mem(
     kernel: &mut KernelState,
-    mem: &dyn GuestMem,
+    mem: &mut dyn GuestMem,
     pid: i32,
     range: Option<(u64, u64)>,
 ) -> Result<(), Errno> {

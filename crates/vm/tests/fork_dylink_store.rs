@@ -403,9 +403,9 @@ fn dynamic_fork_creates_one_new_store_zero_parent_instances_and_preserves_relocs
 #[test]
 fn dynamic_multithreaded_tls_fork_from_worker_thread_into_new_store() {
     let mut tls_so = DynMod {
-        mem_size: 128,
+        mem_size: 128, // placed first, at 64 KiB; the main thread's TLS block is at +64 (0 would be the null page)
         target_flags: TargetHeader::FLAG_FORK_INSTRUMENTED,
-        defined_globals: vec![(true, 0, "__tls_base"), (false, 16, "__tls_size"), (false, 16, "__tls_align")],
+        defined_globals: vec![(true, 65_600, "__tls_base"), (false, 16, "__tls_size"), (false, 16, "__tls_align")],
         ..DynMod::default()
     };
     let (t_init, t_get, t_set) = (

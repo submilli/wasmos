@@ -42,6 +42,12 @@ impl VecGuestMem {
         }
     }
 
+    /// The simulated permission of 64 KiB guest page `page_idx` (read-write unless changed).
+    #[must_use]
+    pub fn page_perm(&self, page_idx: u64) -> PagePerm {
+        self.page_perms.get(&page_idx).copied().unwrap_or(PagePerm::RW)
+    }
+
     /// Convenience helper for tests: writes a NUL-terminated string at `addr`.
     pub fn put_cstr(&mut self, addr: u64, s: &str) -> Result<(), Errno> {
         let mut raw = Vec::with_capacity(s.len().saturating_add(1));
@@ -98,12 +104,53 @@ impl GuestMem for VecGuestMem {
             return Err(Errno::Enomem);
         }
         let new_len = usize::try_from(new_len_u64).map_err(|_| Errno::Enomem)?;
+        let old_pages = self.mem_len().saturating_add(PAGE_SIZE.saturating_sub(1)) >> PAGE_SHIFT;
         self.data.resize(new_len, 0);
+        // Like a process memory, growth only raises the bound: the new pages are unmapped.
+        for page in old_pages..(new_len_u64 >> PAGE_SHIFT) {
+            self.page_perms.insert(page, PagePerm::NONE);
+        }
+        Ok(())
+    }
+
+    fn protect_pages(&mut self, addr: u64, len: u64, perm: PagePerm) -> Result<(), Errno> {
+        let end = page_range_end(addr, len, self.mem_len())?;
+        for page in (addr >> PAGE_SHIFT)..(end >> PAGE_SHIFT) {
+            self.set_page_perm(page, perm);
+        }
+        Ok(())
+    }
+
+    fn discard_pages(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
+        let end = page_range_end(addr, len, self.mem_len())?;
+        zero_slice(&mut self.data, addr, end);
+        for page in (addr >> PAGE_SHIFT)..(end >> PAGE_SHIFT) {
+            self.set_page_perm(page, PagePerm::NONE);
+        }
         Ok(())
     }
 }
 
-/// Non-growable slice-backed [`GuestMem`] view (e.g. from `Memory::data_and_store_mut`).
+/// Validates a page-aligned range against `mem_len` and returns its end.
+fn page_range_end(addr: u64, len: u64, mem_len: u64) -> Result<u64, Errno> {
+    let mask = PAGE_SIZE.saturating_sub(1);
+    if (addr & mask) != 0 || (len & mask) != 0 {
+        return Err(Errno::Einval);
+    }
+    GuestAddr::new(addr).validate_range(len, mem_len)
+}
+
+fn zero_slice(data: &mut [u8], start: u64, end: u64) {
+    let (Ok(s), Ok(e)) = (usize::try_from(start), usize::try_from(end)) else {
+        return;
+    };
+    if let Some(range) = data.get_mut(s..e) {
+        range.fill(0);
+    }
+}
+
+/// Non-growable slice-backed [`GuestMem`] view without page protection, for tests of the
+/// `SyscallControl::GrowMemory` path. A process memory is `wasmos-vm`'s `ProcMem`.
 pub struct SliceGuestMem<'a>(pub &'a mut [u8]);
 
 impl GuestMem for SliceGuestMem<'_> {
@@ -137,6 +184,17 @@ impl GuestMem for SliceGuestMem<'_> {
 
     fn can_grow_inline(&self) -> bool {
         false
+    }
+
+    /// A plain slice has no page protection: every page stays readable and writable.
+    fn protect_pages(&mut self, addr: u64, len: u64, _perm: PagePerm) -> Result<(), Errno> {
+        page_range_end(addr, len, self.mem_len()).map(|_| ())
+    }
+
+    fn discard_pages(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
+        let end = page_range_end(addr, len, self.mem_len())?;
+        zero_slice(self.0, addr, end);
+        Ok(())
     }
 }
 

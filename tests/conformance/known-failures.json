@@ -45,7 +45,7 @@
     "libc-test/functional/sem_open": {
       "area": "ipc",
       "issue": "M6-06",
-      "reason": "No /dev/shm, so sem_open(O_CREAT) fails with ENOENT; the test then blocks forever on the missing semaphore and the OS ends as deadlocked (exit 125). Counted as a pass before M2-09 only because a deadlocked OS used to exit 0"
+      "reason": "No /dev/shm, so sem_open(O_CREAT) fails with ENOENT and returns SEM_FAILED, a null pointer; the test goes on to use it, and the first store through it ends the process with SIGSEGV (exit 139). Before M3-04 the null page was ordinary memory, so the test blocked forever on a semaphore there and the OS ended as deadlocked"
     },
     "libc-test/functional/strptime": {
       "area": "musl",
@@ -107,6 +107,11 @@
       "issue": "M0-17",
       "aarch64_musl_fails": true,
       "reason": "musl 1.2.5 TRE regex backref submatch offset regression (also fails identically on native aarch64-linux-musl Alpine 3.21)"
+    },
+    "libc-test/regression/sem_close-unmap": {
+      "area": "ipc",
+      "issue": "M6-06",
+      "reason": "No /dev/shm, so sem_open fails and returns SEM_FAILED, a null pointer; the test does not check it, and sem_post stores through it, which ends the process with SIGSEGV (exit 139). Counted as a pass before M3-04 only because the null page was ordinary writable memory"
     },
     "libc-test/regression/tls_get_new-dtv": {
       "area": "dylink",

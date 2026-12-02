@@ -364,7 +364,7 @@ async fn sigkill_during_multichunk_munmap_preserves_remaining_chunks_and_waits_i
     );
 
     // Teardown plan must capture BOTH the un-popped chunk 2 span AND chunk 1's in-flight signal!
-    let Some(plan) = take_bind_shared_mmap_teardown(&mut h.kernel, &h.mem, 1) else {
+    let Some(plan) = take_bind_shared_mmap_teardown(&mut h.kernel, &mut h.mem, 1) else {
         panic!("expected teardown plan for interrupted multichunk munmap");
     };
     assert_eq!(plan.spans.len(), 1);
@@ -475,7 +475,7 @@ async fn teardown_waits_for_inflight_msync_before_flushing_newer_map_shared_byte
 
     // Sibling thread updates the mapping to `NEW_DATA` and tears down while `msync` holds `OLD_DATA`.
     assert_eq!(h.mem.write_bytes(base, b"NEW_DATA"), Ok(()));
-    let Some(plan) = take_bind_shared_mmap_teardown(&mut h.kernel, &h.mem, 1) else {
+    let Some(plan) = take_bind_shared_mmap_teardown(&mut h.kernel, &mut h.mem, 1) else {
         panic!("expected teardown plan");
     };
     assert_eq!(plan.inflight_waits.len(), 1);

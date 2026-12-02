@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use wasmos_abi::{DYN_BASE, GuestAddr};
+use wasmos_abi::DYN_BASE;
 use wasmos_kernel::dylink::DylinkMetadata;
 use wasmos_kernel::signal::SIGSEGV;
 use wasmtime::{
@@ -17,6 +17,7 @@ use crate::error::{GuestFault, KernelBug};
 use crate::fault::{
     HostTrap, VmResult, classify_instantiation_error, classify_resource_error,
 };
+use crate::memory::write_guest;
 use crate::state::{DynamicProcessVm, StoreData};
 
 pub(super) fn is_synthetic_linker_export(name: &str) -> bool {
@@ -372,15 +373,5 @@ pub(super) fn store_write_bytes(
     addr: u64,
     bytes: &[u8],
 ) -> bool {
-    let Ok(len_u64) = u64::try_from(bytes.len()) else {
-        return false;
-    };
-    let limit = u64::try_from(mem.data(&*store).len()).unwrap_or(0);
-    if GuestAddr::new(addr).validate_range(len_u64, limit).is_err() {
-        return false;
-    }
-    let Ok(off) = usize::try_from(addr) else {
-        return false;
-    };
-    mem.write(store, off, bytes).is_ok()
+    write_guest(store, mem, addr, bytes).is_ok()
 }

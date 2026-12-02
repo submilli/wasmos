@@ -23,8 +23,8 @@ use wasmtime::{
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{HostTrap, VmResult, classify_resource_error};
 use crate::memory::{
-    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, allocate_process_memory,
-    build_initial_image_regions, bytes_to_pages, init_kernel_block_at,
+    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, allocate_image_memory,
+    build_initial_image_regions, bytes_to_pages, init_kernel_block_at, protect_image, write_guest,
 };
 use crate::os::Os;
 use crate::process_vm::{
@@ -226,8 +226,7 @@ pub(crate) fn write_initial_stack(
         let mut bytes = Vec::with_capacity(s.len().saturating_add(1));
         bytes.extend_from_slice(s.as_bytes());
         bytes.push(0);
-        let off = usize::try_from(ptr).map_err(|_| efault())?;
-        mem.write(&mut *store, off, &bytes).map_err(|_| efault())?;
+        write_guest(&mut *store, mem, ptr, &bytes).map_err(|_| efault())?;
         str_cursor = next;
         Ok(ptr)
     };
@@ -253,9 +252,7 @@ pub(crate) fn write_initial_stack(
     entropy
         .fill_bytes(&mut rand_seed)
         .map_err(|e| KernelBug::Host(format!("entropy provider failed: {e:?}")))?;
-    let rand_off = usize::try_from(random_ptr).map_err(|_| efault())?;
-    mem.write(&mut *store, rand_off, &rand_seed)
-        .map_err(|_| efault())?;
+    write_guest(&mut *store, mem, random_ptr, &rand_seed).map_err(|_| efault())?;
 
     let mut words: Vec<u64> = Vec::new();
     words.push(u64::try_from(argv_ptrs.len()).unwrap_or(0));
@@ -299,9 +296,7 @@ pub(crate) fn write_initial_stack(
     for w in words {
         raw_vec.extend_from_slice(&w.to_le_bytes());
     }
-    let sp_off = usize::try_from(sp_aligned).map_err(|_| efault())?;
-    mem.write(&mut *store, sp_off, &raw_vec)
-        .map_err(|_| efault())?;
+    write_guest(&mut *store, mem, sp_aligned, &raw_vec).map_err(|_| efault())?;
     Ok(sp_aligned)
 }
 
@@ -409,13 +404,15 @@ pub(crate) async fn spawn_image_into_new_store(
         let min_pages = find_imported_memory_min(module)?;
         let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
         let init_pages = min_pages.saturating_add(aux_pages).saturating_add(fb_pages);
-        let mem = allocate_process_memory(&mut store, init_pages)?;
+        let mem = allocate_image_memory(&mut store, init_pages)?;
         load_static_image(
             &*os.entropy, os.linker(), &mut store, module, mem, min_pages, aux_pages, init_pages,
             argv, env,
         )
         .await?
     };
+    // The image is laid out: from here on its pages have the protection of their mappings.
+    protect_image(&mut store, spawned.memory, &spawned.build_address_space(os.task_size()))?;
     let start_fn = spawned
         .instance
         .get_typed_func::<(), ()>(&mut store, "_start")
@@ -483,8 +480,8 @@ async fn load_static_image(
     }
     let initial_regions = build_initial_image_regions(
         aux_page_base,
-        aux_page_base,
-        aux_bytes,
+        None,
+        (aux_page_base, aux_bytes),
         frame_buf_start,
         brk_start,
     );

@@ -19,7 +19,7 @@ use wasmos_kernel::signal::{KSigAction, SIGUSR1, SignalActions, SignalsV2, sig_b
 use wasmos_kernel::state::{KernelState, ProcessEntry, ThreadEntry};
 use wasmos_kernel::tty::Tty;
 use wasmos_kernel::vfs::{BaseImage, FsAsyncQueue, Vfs};
-use wasmtime::{Extern, FiberStep, Func, FuncType, MemoryType, Module};
+use wasmtime::{Extern, FiberStep, Func, FuncType, Module};
 
 use super::{
     DEFAULT_EPOCH_TICK_INTERVAL, DEFAULT_SLICE_TICKS, HostYieldHook, HostYieldOutcome,
@@ -29,7 +29,7 @@ use super::{
 use crate::error::{GuestFault, KernelError};
 use crate::host::Host;
 use crate::linker::{host_slice_expired, host_yield_if_expired, host_yield_now};
-use crate::memory::{init_kernel_block_at, kernel_memory_new};
+use crate::memory::{allocate_image_memory, init_kernel_block_at};
 use crate::module_cache::DEFAULT_MODULE_CACHE_BYTES;
 use crate::os::Os;
 use crate::process_vm::{ProcessVm, ProcessVmParts, instantiate_in_store, new_process_store};
@@ -291,8 +291,8 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
         let _run_guard = host.enter_epoch_run();
 
         let (mut store, store_id) = new_process_store(&os, 1, 1);
-        let mem = kernel_memory_new(&mut store, MemoryType::new64(2, None))
-            .unwrap_or_else(|e| panic!("kernel_memory_new failed: {e}"));
+        let mem = allocate_image_memory(&mut store, 2)
+            .unwrap_or_else(|e| panic!("allocate_image_memory failed: {e:?}"));
 
         let kb_addr = PAGE_SIZE;
         init_kernel_block_at(&mut store, mem, kb_addr, 0, 0)

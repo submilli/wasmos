@@ -8,6 +8,7 @@
 
 pub(crate) mod exec_spawn;
 pub(crate) mod fork;
+mod fork_mem;
 pub(crate) mod threads;
 
 use wasmos_kernel::mem::GuestMemory;
@@ -18,7 +19,7 @@ use wasmtime::{ExternType, Instance, Module, Mutability, Store, Val};
 
 pub(crate) use self::exec_spawn::{exec_replace_process, spawn_new_process};
 use crate::error::{KernelBug, OsOutcome};
-use crate::memory::{FORK_FRAME_BUF_BYTES, with_os_kernel_and_mem};
+use crate::memory::{FORK_FRAME_BUF_BYTES, free_kernel_vma, with_os_kernel_and_mem};
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm};
 use crate::state::StoreData;
@@ -209,16 +210,11 @@ pub(crate) async fn finish_single_thread(
         return finish_process(os, proc_vm, (exit_code & 0xff) << 8).await;
     }
 
-    {
-        let mut k = os.lock_kernel()?;
-        if let Some(p) = k.processes.get_mut(&pid) {
-            if let Some(fb_addr) = thread_entry.frame_buf_addr {
-                p.mm.free_kernel_region(fb_addr, FORK_FRAME_BUF_BYTES);
-            }
-            if let Some((vma_addr, vma_len)) = thread_entry.extra_tls_vma {
-                p.mm.free_kernel_region(vma_addr, vma_len);
-            }
-        }
+    if let Some(fb_addr) = thread_entry.frame_buf_addr {
+        free_kernel_vma(os, &mut proc_vm.store, mem, pid, fb_addr, FORK_FRAME_BUF_BYTES)?;
+    }
+    if let Some((vma_addr, vma_len)) = thread_entry.extra_tls_vma {
+        free_kernel_vma(os, &mut proc_vm.store, mem, pid, vma_addr, vma_len)?;
     }
 
     if thread_entry.clear_child_tid != 0 {

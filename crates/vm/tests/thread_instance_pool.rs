@@ -79,6 +79,21 @@ async fn wait_for_checkpoint(
     }
 }
 
+/// M3-04: once its threads have exited, a process holds host pages for what its address space
+/// maps (plus the null page) and nothing else: a thread's kernel-owned regions go back to the
+/// host with the thread (`docs/arch.md` §6.2).
+fn assert_exited_threads_left_no_pages(os: &wasmos_vm::Os) {
+    let mapped = os
+        .lock_kernel()
+        .ok()
+        .and_then(|k| k.processes.get(&1).map(|p| p.mm.committed_bytes()))
+        .unwrap_or_else(|| panic!("process 1 is alive"));
+    let host = os
+        .process_address_space(1)
+        .unwrap_or_else(|| panic!("process 1 has a reservation"));
+    assert_eq!(host.committed_bytes, mapped.saturating_add(support::PAGE_SIZE));
+}
+
 fn make_tty_cfg(base: BaseImage, exe: &str) -> VmRunConfig {
     VmRunConfig {
         base_image: base,
@@ -283,6 +298,7 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
     let out = rt.block_on(async {
         let obs = tokio::spawn(async move {
             let os = wait_for_checkpoint(&obs_os, 1, 1_202).await;
+            assert_exited_threads_left_no_pages(&os);
             assert_eq!(
                 os.process_instance_count(1),
                 Some(2),
@@ -291,6 +307,7 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
             let _ = in_tx.send(VmInputEvent::Input(b"1\n".to_vec()));
 
             let os = wait_for_checkpoint(&obs_os, 1, 1_206).await;
+            assert_exited_threads_left_no_pages(&os);
             assert_eq!(
                 os.process_instance_count(1),
                 Some(5),
@@ -299,6 +316,7 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
             let _ = in_tx.send(VmInputEvent::Input(b"2\n".to_vec()));
 
             let os = wait_for_checkpoint(&obs_os, 1, 1_210).await;
+            assert_exited_threads_left_no_pages(&os);
             assert_eq!(
                 os.process_instance_count(1),
                 Some(5),

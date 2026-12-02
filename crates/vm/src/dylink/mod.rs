@@ -29,7 +29,7 @@ use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmResult, classify_resource_error, classify_wasm_exec_error};
 use crate::loader::{SpawnedImage, write_initial_stack};
 use crate::memory::{
-    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, alloc_kernel_vma, allocate_process_memory,
+    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, alloc_kernel_vma, allocate_image_memory,
     build_initial_image_regions, bytes_to_pages, init_kernel_block_at,
 };
 use crate::os::Os;
@@ -213,6 +213,7 @@ pub(crate) fn save_thread_after_step(proc_vm: &mut ProcessVm, tid: i32) {
 struct DynamicImageLayout {
     batch: Vec<DsoBatchItem>,
     next_dep_handle: u64,
+    stack_guard: u64,
     stack_high: u64,
     aux_page_base: u64,
     aux_bytes: u64,
@@ -250,8 +251,12 @@ fn plan_dynamic_image_layout(discovered: Vec<DiscoveredDso>, aux_pages: u64) -> 
         });
     }
 
-    cursor = align_up_pow2(cursor, WASM_PAGE_SIZE);
-    let stack_high = cursor.saturating_add(DYNAMIC_MAIN_STACK_BYTES);
+    // One page below the main stack stays unmapped, so a stack overflow faults instead of
+    // running into the data of the module below it (`docs/arch.md` §6.2).
+    let stack_guard = align_up_pow2(cursor, WASM_PAGE_SIZE);
+    let stack_high = stack_guard
+        .saturating_add(WASM_PAGE_SIZE)
+        .saturating_add(DYNAMIC_MAIN_STACK_BYTES);
     let aux_page_base = stack_high;
     let aux_bytes = aux_pages.max(1).saturating_mul(WASM_PAGE_SIZE);
     let frame_buf_page = aux_page_base.saturating_add(aux_bytes);
@@ -261,6 +266,7 @@ fn plan_dynamic_image_layout(discovered: Vec<DiscoveredDso>, aux_pages: u64) -> 
     DynamicImageLayout {
         batch,
         next_dep_handle,
+        stack_guard,
         stack_high,
         aux_page_base,
         aux_bytes,
@@ -312,7 +318,7 @@ pub(crate) async fn spawn_dynamic_image(
     .await?;
 
     let layout = plan_dynamic_image_layout(discovered, aux_pages);
-    let mem = allocate_process_memory(store, layout.init_pages)?;
+    let mem = allocate_image_memory(store, layout.init_pages)?;
     instantiate_dynamic_image(
         &*os.entropy,
         os.linker(),
@@ -419,8 +425,8 @@ async fn instantiate_dynamic_image(
 
     let initial_regions = build_initial_image_regions(
         layout.stack_high,
-        layout.aux_page_base,
-        layout.aux_bytes,
+        Some(layout.stack_guard),
+        (layout.aux_page_base, layout.aux_bytes),
         layout.frame_buf_page,
         layout.brk_start,
     );
@@ -437,4 +443,49 @@ async fn instantiate_dynamic_image(
         initial_regions,
         dyn_state: Some(dyn_state),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use wasmos_abi::DEFAULT_TASK_SIZE;
+    use wasmos_kernel::mm::{AddressSpace, AddressSpaceMode};
+
+    use super::*;
+
+    /// M3-04: the main stack of a dynamic image has an unmapped page below it, so an overflow
+    /// faults instead of writing into the data of the last module (`docs/arch.md` §6.2).
+    #[test]
+    fn the_main_stack_of_a_dynamic_image_sits_above_an_unmapped_guard_page() {
+        let layout = plan_dynamic_image_layout(Vec::new(), 1);
+        let stack_low = layout.stack_guard.saturating_add(WASM_PAGE_SIZE);
+        assert_eq!(layout.stack_guard % WASM_PAGE_SIZE, 0);
+        assert!(layout.stack_guard >= WASM_PAGE_SIZE, "the null page is not the guard");
+        assert_eq!(layout.stack_high, stack_low.saturating_add(DYNAMIC_MAIN_STACK_BYTES));
+        assert_eq!(layout.aux_page_base, layout.stack_high);
+
+        let regions = build_initial_image_regions(
+            layout.stack_high,
+            Some(layout.stack_guard),
+            (layout.aux_page_base, layout.aux_bytes),
+            layout.frame_buf_page,
+            layout.brk_start,
+        );
+        let mm = AddressSpace::from_initial_regions(
+            AddressSpaceMode::Flat,
+            &regions,
+            layout.brk_start,
+            DEFAULT_TASK_SIZE,
+        );
+        for addr in [layout.stack_guard, stack_low.saturating_sub(1)] {
+            assert!(mm.vma_at(addr).is_none(), "{addr:#x} is in the guard page");
+        }
+        for addr in [stack_low, layout.stack_high.saturating_sub(8), layout.frame_buf_page] {
+            assert!(mm.vma_at(addr).is_some_and(|v| v.prot.contains_write()), "{addr:#x}");
+        }
+        // Everything from the stack to the end of the image is mapped, and nothing else is
+        // left out: one page separates the image's mapped bytes from its extent.
+        let extent = layout.brk_start.saturating_sub(WASM_PAGE_SIZE);
+        assert_eq!(mm.mapped_bytes(), extent.saturating_sub(WASM_PAGE_SIZE));
+    }
 }

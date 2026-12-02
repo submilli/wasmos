@@ -287,7 +287,9 @@ The only way kernel code touches guest memory.
 
 - It offers bounded copy-in and copy-out, typed reads and writes of ABI structs, bounded C-string reads, and atomic 32-bit load and compare-exchange for futex.
 - It never hands out a slice or reference into guest memory (I6).
-- Every access is checked against the address space's page permissions first. An unmapped or protected address yields `EFAULT`, never a host fault.
+- Every access is checked against the address space's page permissions first. An unmapped or protected address yields `EFAULT`, never a host fault. The check is made against the permission table of the process memory ([6.2](#62-page-protection)), which is what the host really grants.
+- An address in the null page is `EFAULT` for the kernel, whatever a guest load may read there.
+- The kernel's own work on a mapping does not depend on the protection the guest gave it: writing a shared file mapping back, moving a mapping in `mremap`, and copying it in `fork` all work on `PROT_NONE` pages.
 - Sizes read from the guest are capped before any allocation.
 
 ### 5.4 Host capabilities
@@ -314,7 +316,7 @@ The kernel reaches the host only through traits the embedder supplies when it cr
 
 | Range | Use |
 |---|---|
-| `[0, 64 KiB)` | never mapped; a null-pointer access faults |
+| `[0, 64 KiB)` | the null page: never mapped. A store faults; a load reads zeros for now ([6.2](#62-page-protection)) |
 | from 64 KiB | program image, main stack, then `brk` heap growing up |
 | from `DYN_BASE` (16 MiB) or the end of the heap, whichever is higher | `mmap` region |
 
@@ -327,6 +329,23 @@ The kernel owns the host mapping behind each linear memory, through `hostmem`. T
 - A plain Wasm load or store on a protected page is a clean trap, and the Store stays usable **[E2]**. Wasmtime already relies on this mechanism for the range between the current size and the reservation.
 - So `PROT_NONE`, read-only mappings, guard pages and the null page are enforced for Wasm code. A stray access becomes `SIGSEGV` for that process.
 - A sparse layout costs nothing, because unmapped ranges cannot be touched.
+
+The engine commits nothing in a process memory. Its size is only the bound compiled code checks an address against; below it, the kernel mirrors the VMA tree into the pages:
+
+| Address space | Pages |
+|---|---|
+| no VMA | reserved: they hold nothing and cannot be touched |
+| VMA with `PROT_NONE` | no access. They keep what they hold; a mapping that was never given access holds nothing and costs nothing |
+| VMA with read or execute access | committed, read-only |
+| VMA with write access | committed, read-write |
+| the null page | committed, read-only, always zero (see below) |
+
+- Every syscall that changes the address space carries the change into the pages: `mmap` and `brk` back a range with fresh pages, `mprotect` changes their access, and `munmap`, a shrinking `brk` and `MADV_DONTNEED` give them back to the host. A page under no VMA holds nothing, so a new mapping is zero-filled by the host and never by the kernel.
+- A new image, a forked child, and the end of an operation that another one may have overtaken (a `munmap` that had to write a file back first) derive the pages from the tree instead, so the two cannot drift apart.
+- If the host refuses a change, the syscall fails with `ENOMEM` and the pages are left with no more access than the VMA allows.
+- **Guard pages.** The main stack of a static image starts at 64 KiB and overflows into the null page. A dynamic image has one unmapped page below its main stack. Thread stacks get their guard from libc, as a `PROT_NONE` mapping.
+- **The null page reads as zeros; only a store to it faults.** This is a concession to the toolchain, not the design. A variadic call that passes no variadic argument hands the callee a null `va_list`, and libc functions such as `fcntl` and `ioctl` read their optional argument before they know whether one was passed, so correct programs load from address 0. Until the toolchain stops doing that ([`arch-plan.md`](arch-plan.md) issue M3-10) the page is committed read-only. A null-pointer write and a stack overflow still end the process with `SIGSEGV`.
+- **Host mappings are a limited resource.** Each run of guest pages with one protection is a host mapping, and Linux caps them per process (`vm.max_map_count`, 65,530 by default). The VMA tree merges neighbours with equal protection, and so does the host. A guest that alternates protection page by page still needs one mapping per page, so the CLI warns at start when the host limit is below one mapping per 64 KiB of the OS memory limit, and a request the host refuses fails with `ENOMEM`. While accounting is by extent (below), the memory limit bounds the mappings an OS can create.
 
 `hostmem` records the state of every guest page in a **permission table**: one byte per 64 KiB page, kept in the same host mapping as the address space, below a guard.
 
@@ -345,11 +364,13 @@ Two things are needed to make this safe:
    - The host calls ask the memory before they touch it. The engine's `LinearMemory` trait has a method for this, `is_accessible`, and `hostmem` answers it from the permission table. A refused operation traps before a byte is moved.
    - A small copy of constant length is expanded inline. Its loads and stores now carry the same trap code as a plain load or store, so a fault in one of them is a trap.
    - The engine applies an active data segment through the same host call, so that path is covered too. The loader nevertheless refuses a module that has one ([`abi.md`](abi.md) section 2.2): a module is instantiated into memory that is in use, once per thread and again in a forked child, and an active segment would overwrite live data each time.
-2. **No other host code may touch a protected page.** The kernel's `GuestMem` checks permissions before copying. A host read through Wasmtime's own accessors on a protected page also kills the process **[E2]**, so kernel code never uses those accessors directly.
+2. **No other host code may touch a protected page.** The kernel's `GuestMem` checks permissions before copying. A host read through Wasmtime's own accessors on a protected page also kills the process **[E2]**, so kernel code never uses those accessors directly: in the VM layer they appear in one file, behind the check.
+
+The engine also allocates its own storage, the GC heap of a Store, through the memory-creator hook, and touches it from host code without asking. That is a 32-bit memory no guest address reaches, and `hostmem` commits it for the engine. Only `memory64` memories, which are the process memories, are kernel-managed.
 
 Protection changes are safe from races because only the owning process can change its own address space, and it does so while its VM is held by one vCPU.
 
-Until the kernel mirrors VMAs into host protection, the memory runs in **flat mode**: the accessible range is contiguous from zero, protections are recorded but not enforced for Wasm code, `PROT_EXEC` mappings are refused, and accounting is by extent. The memory is already a `hostmem` reservation of `TASK_SIZE`: the range up to the current size is committed read-write and everything above it is reserved. Flat mode is a bring-up state, not the target.
+What is left of **flat mode**, the bring-up state: mappings are placed compactly above the heap instead of at or above `DYN_BASE`, `PROT_EXEC` mappings are refused, and accounting is by extent. The size of the memory, which is the bound compiled code checks, grows to cover the highest mapping and is what the budget is charged for; it never shrinks, so `munmap` returns pages to the host but not yet bytes to the budget. Commit accounting ([6.3](#63-what-is-charged)) replaces this, and with it the placement becomes sparse.
 
 ### 6.3 What is charged
 
@@ -357,13 +378,13 @@ The OS budget is charged for everything a guest can make the host hold (I7):
 
 | Charged | When |
 |---|---|
-| Private mappings with any access (anonymous, file copies, stack, heap, image) | when mapped or made accessible; released on `munmap` or `mprotect(PROT_NONE)`, and the host pages are returned |
+| Private mappings with any access (anonymous, file copies, stack, heap, image) | when mapped or made accessible; released on `munmap`, when the host pages are returned. Pages set to `PROT_NONE` keep what they hold, as on Linux, so they stay charged until they are unmapped or dropped with `MADV_DONTNEED` |
 | Shared objects (`shm`, shared anonymous memory, mapped tmpfs files) | once, to the object, at creation or growth |
 | tmpfs file content, pipe and socket buffers | as they grow; buffers are bounded per object |
 | Kernel objects (processes, threads, fds, inodes, VMAs, epoll entries, queued signals) | a fixed estimate per object |
 | Per-thread fiber stack and per-process VM overhead | a fixed estimate per thread and process |
 
-`PROT_NONE` mappings are free. This is commit accounting: memory is charged when the guest gains the ability to use it, not when it first touches it. Touch-time accounting would need the host to report page faults inside a linear memory, which it does not.
+A `PROT_NONE` mapping that never had access holds no page and is free. This is commit accounting: memory is charged when the guest gains the ability to use it, not when it first touches it. Touch-time accounting would need the host to report page faults inside a linear memory, which it does not.
 
 ### 6.4 The memory limit
 
@@ -890,7 +911,7 @@ WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not
 | Calling Wasm from a synchronous host function on a fiber | kept for dynamic-link stubs and the RV64 interpreter; **changed** to inherit the stack limit and enforce a depth cap ([3.6](#36-bounded-host-stack)) |
 | Resetting and decommitting a memory for reuse | removed; a process's memory dies with its Store |
 | Growing memory and tables from a synchronous host function | removed; the address space no longer grows through Wasmtime |
-| Honouring the custom memory creator for host-created memories | added; `hostmem` owns the mappings |
+| Honouring the custom memory creator for host-created memories | added; `hostmem` owns the mappings, and commits nothing in a process memory ([6.2](#62-page-protection)) |
 | Fault-safe `memory.copy`, `memory.fill`, `memory.init`, in host calls and in inlined copies: `LinearMemory::is_accessible`, asked by the `memory_copy` and `memory_fill` builtins, which now return a trap flag; trapping loads and stores in the inline expansion | added; required for enforced page protection ([6.2](#62-page-protection)) |
 | Calling `__submilli_signal_poll` from the cold slow path of the epoch check when requested on the Store | added; delivers handled signals into compute loops with zero fast-path overhead ([10.1](#101-delivery-runs-inside-wasm)) |
 | Guard-zone index clamping (`index > memory_reservation` → `memory_reservation`) before `+ offset` on immovable `memory64` heaps, paired with `minimum <= memory_reservation` enforcement | added; deduplicates `memory64` bounds/Spectre checks across struct fields via GVN and folds `+ offset` into `[reg + #imm]` while keeping OOB accesses inside the `PROT_NONE` guard region |
@@ -980,9 +1001,9 @@ What is kept open:
 | 3 | Is a borrowed-address-space `vfork` worth adding for programs that call `fork` then `exec` directly? | measurement after M3 |
 | 4 | Daemon control protocol: our own, or compatible with an existing container-runtime interface? | M8 |
 | 5 | The on-disk compilation cache in a daemon: who owns the directory, whether OSes share it, and how it is evicted | M8-11 |
-| 6 | Enforced protection and stack-overflow behaviour on Linux (x86-64 and arm64) | M3 |
+| 6 | Enforced protection and stack-overflow behaviour on Linux (x86-64 and arm64): the tests of M3-03 and M3-04 run on both in CI | M3 |
 | 7 | Whether to advertise optional RISC-V extensions (Zba, Zbb) once a consumer benefits | M4 |
-| 8 | How many host mappings a large OS creates, against `vm.max_map_count` | M3 |
+| 8 | How many host mappings a large OS creates, against `vm.max_map_count`. At most one per 64 KiB of its memory limit while accounting is by extent ([6.2](#62-page-protection)); a limit of its own is needed once `PROT_NONE` mappings are free | M3-05 |
 | 9 | Real demand for parallel threads within a process | product |
 | 10 | JavaScript: V8's simulator build, V8 on the kernel's RV64 interpreter, or an engine with a portable interpreter; and whether libuv's spawn path can use `posix_spawn` in the packaged version | M4-17 |
 

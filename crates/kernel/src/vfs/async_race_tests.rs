@@ -243,7 +243,7 @@ async fn run_async_tid(
 async fn iovec_toctou_short_transfer_chunked_budget_write_and_shared_ofd_pos_serialization() {
     let mut h = SyscallHarness::new();
     // Grow VecGuestMem to 4 MiB for multi-MiB chunked write test.
-    assert!(h.mem.grow_pages(64).is_ok());
+    assert!(h.grow_scratch(64).is_ok());
     let budget = Arc::clone(&h.kernel.budget);
     let host = RaceHostFs::new(Arc::clone(&budget));
     h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, host.clone());

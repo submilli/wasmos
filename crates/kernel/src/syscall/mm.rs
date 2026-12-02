@@ -3,10 +3,14 @@
 //! `docs/arch-plan.md` M3-01).
 //!
 //! All handlers are synchronous functions over [`SyscallCtx`] returning [`SyscallOutcome`].
-//! When running over a non-inline-growable [`GuestMem`] (such as `SliceGuestMem` in `wasmos-vm`),
+//! When running over a non-inline-growable [`GuestMem`] (such as `ProcMem` in `wasmos-vm`),
 //! memory growth yields [`SyscallControl::GrowMemory`] so the VM drops the slice, grows Wasm
 //! linear memory, sets [`SyscallBlockState::MemoryGrown`] / [`SyscallBlockState::MemoryGrowFailed`],
 //! and re-enters the handler without partially mutating [`AddressSpace`].
+//!
+//! Every handler carries its change into page protection (`docs/arch.md` §6.2; `docs/arch-plan.md`
+//! M3-04): a mapping gets pages with its protection, and unmapping gives them back to the host.
+//! A page under no mapping holds nothing, which is why a new mapping never needs zeroing.
 
 #![forbid(unsafe_code)]
 
@@ -20,13 +24,14 @@ use wasmos_abi::linux::{
 use wasmos_abi::{Errno, PAGE_SIZE};
 
 pub use self::mm_ops::{sys_madvise, sys_mprotect, sys_mremap};
-use self::mm_ops::{dirty_limit_after_grow, ensure_flat_capacity};
+use self::mm_ops::{back_new_mapping, ensure_flat_capacity, mirror};
 use super::fs_async::{
     AsyncFsStep, dispatch_bind_read_at_guarded, lookup_or_pinned_ofd, poll_pending_fs_op,
     run_host_fs_op,
 };
 use super::seam::{SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome};
 use crate::fd::OpenFileKind;
+use crate::mem::PagePerm;
 pub use crate::mm::{
     BindMmapTeardownPlan, flush_shared_mmaps_range_mem, take_bind_shared_mmap_teardown,
 };
@@ -47,7 +52,11 @@ pub fn sys_brk(ctx: &mut SyscallCtx<'_>, requested: u64) -> SyscallOutcome {
     }
     match plan {
         BrkPlan::NoChange { cur_brk } => SyscallOutcome::ok(i64::try_from(cur_brk).unwrap_or(0)),
-        BrkPlan::Shrink { .. } => {
+        BrkPlan::Shrink {
+            unmap_start,
+            unmap_end,
+            ..
+        } => {
             let (new_brk, flushes) = match ctx.kernel.active_proc_mut() {
                 Ok(p) => p.mm.commit_brk(plan),
                 Err(e) => return SyscallOutcome::err(e),
@@ -55,24 +64,22 @@ pub fn sys_brk(ctx: &mut SyscallCtx<'_>, requested: u64) -> SyscallOutcome {
             if !flushes.is_empty() {
                 let _ = extract_munmap_bind_flushes(ctx.kernel, ctx.mem, flushes);
             }
+            let _ = mirror(ctx, unmap_start, unmap_end);
             SyscallOutcome::ok(i64::try_from(new_brk).unwrap_or(0))
         }
         BrkPlan::Grow {
             map_start, map_end, ..
         } => {
             if map_end > map_start {
-                let pre_mem_len = ctx.mem.mem_len();
                 if let Err(out) = ensure_flat_capacity(ctx, map_end) {
                     return match out {
                         SyscallOutcome::Control(ctrl) => SyscallOutcome::Control(ctrl),
                         _ => SyscallOutcome::ok(i64::try_from(cur_brk).unwrap_or(0)),
                     };
                 }
-                let dirty_end = dirty_limit_after_grow(ctx.block_state(), pre_mem_len, map_end);
-                if dirty_end > map_start {
-                    let _ = ctx
-                        .mem
-                        .zero_range(map_start, dirty_end.saturating_sub(map_start));
+                let len = map_end.saturating_sub(map_start);
+                if back_new_mapping(ctx.mem, map_start, len, PagePerm::RW, None).is_err() {
+                    return SyscallOutcome::ok(i64::try_from(cur_brk).unwrap_or(0));
                 }
             }
             let new_brk = match ctx.kernel.active_proc_mut() {
@@ -161,7 +168,25 @@ pub fn sys_msync(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64, flags: i32) -> S
     }
 }
 
+/// Ends a `munmap`: releases the range it held for writeback and gives every page of
+/// `[addr, addr + len)` that is not mapped (again) back to the host.
+fn finish_munmap(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64) {
+    if let Some(claims) = ctx.kernel.fs_async.take_munmap_claims(ctx.tid) {
+        if let Ok(p) = ctx.kernel.active_proc_mut() {
+            p.mm.finish_unmapping(&claims);
+        }
+    }
+    let end = crate::mm::page_align_up(len).map_or(u64::MAX, |l| addr.saturating_add(l));
+    let _ = mirror(ctx, addr, end);
+    ctx.set_block_state(SyscallBlockState::Fresh);
+    ctx.kernel.clear_fs_async_tid(ctx.tid);
+}
+
 /// `SYS_munmap` (`nr = 215`).
+///
+/// The guest loses the range at once. Its pages go back to the host when the call returns,
+/// which for a shared mapping of a bind-mounted file is after its content has been written
+/// back; until then the pages are kept, with no access for the guest.
 pub fn sys_munmap(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64) -> SyscallOutcome {
     if let Some(step) = poll_pending_fs_op(ctx) {
         match step {
@@ -188,13 +213,12 @@ pub fn sys_munmap(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64) -> SyscallOutco
         {
             Ok(f) => f,
             Err(e) => {
-                ctx.kernel.clear_fs_async_tid(ctx.tid);
+                finish_munmap(ctx, addr, len);
                 return SyscallOutcome::err(e);
             }
         };
         if flushes.is_empty() {
-            ctx.set_block_state(SyscallBlockState::Fresh);
-            ctx.kernel.clear_fs_async_tid(ctx.tid);
+            finish_munmap(ctx, addr, len);
             return SyscallOutcome::ok(0);
         }
         let claims = match ctx.kernel.active_proc_mut() {
@@ -204,6 +228,11 @@ pub fn sys_munmap(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64) -> SyscallOutco
                 return SyscallOutcome::err(e);
             }
         };
+        let kept_end = munmap_res.end.min(ctx.mem.mem_len());
+        if kept_end > munmap_res.start {
+            let kept = kept_end.saturating_sub(munmap_res.start);
+            let _ = ctx.mem.protect_pages(munmap_res.start, kept, PagePerm::NONE);
+        }
         ctx.kernel
             .fs_async
             .set_munmap_state(ctx.tid, pid, claims, flushes);
@@ -221,19 +250,12 @@ pub fn sys_munmap(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64) -> SyscallOutco
             }
             Ok(None) => break,
             Err(e) => {
-                ctx.set_block_state(SyscallBlockState::Fresh);
-                ctx.kernel.clear_fs_async_tid(ctx.tid);
+                finish_munmap(ctx, addr, len);
                 return SyscallOutcome::err(e);
             }
         }
     }
-    if let Some(claims) = ctx.kernel.fs_async.take_munmap_claims(ctx.tid) {
-        if let Ok(p) = ctx.kernel.active_proc_mut() {
-            p.mm.finish_unmapping(&claims);
-        }
-    }
-    ctx.set_block_state(SyscallBlockState::Fresh);
-    ctx.kernel.clear_fs_async_tid(ctx.tid);
+    finish_munmap(ctx, addr, len);
     SyscallOutcome::ok(0)
 }
 
@@ -385,23 +407,20 @@ pub fn sys_mmap(
         return out;
     }
 
-    let dirty_end = dirty_limit_after_grow(ctx.block_state(), pre_mem_len, needed_end);
-    if dirty_end > plan.start {
-        if let Err(e) = ctx
-            .mem
-            .zero_range(plan.start, dirty_end.saturating_sub(plan.start))
-        {
-            ctx.kernel.clear_fs_async_tid(ctx.tid);
-            return SyscallOutcome::err(e);
+    let content = file_backing.as_ref().map(|(_, _, _, bytes, _)| bytes.as_slice());
+    if let Err(e) =
+        back_new_mapping(ctx.mem, plan.start, plan.aligned_len, plan.prot.into(), content)
+    {
+        // The range holds nothing usable now. Whatever was mapped there is gone, as it is
+        // when Linux fails a `MAP_FIXED` request after unmapping its target.
+        let _ = ctx.mem.discard_pages(plan.start, plan.aligned_len);
+        if let Ok(p) = ctx.kernel.active_proc_mut() {
+            let _ = p.mm.munmap(plan.start, plan.aligned_len);
         }
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
+        return SyscallOutcome::err(e);
     }
-
-    if let Some((_, _, _, bytes, _guard)) = file_backing {
-        if let Err(e) = ctx.mem.copy_out(plan.start, &bytes) {
-            ctx.kernel.clear_fs_async_tid(ctx.tid);
-            return SyscallOutcome::err(e);
-        }
-    }
+    drop(file_backing);
 
     let base_addr = match ctx.kernel.active_proc_mut() {
         Ok(p) => p.mm.commit_mmap(&plan, backing_req),
@@ -427,3 +446,7 @@ pub fn sys_mmap(
 #[cfg(test)]
 #[path = "mm_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "mm_mirror_tests.rs"]
+mod mirror_tests;

@@ -164,8 +164,9 @@ fn process_memories_are_created_only_through_the_hostmem_creator() {
     let root = workspace_root();
     let host_rs = read_text(&root.join("crates/vm/src/host.rs"));
     assert!(
-        host_rs.contains("HostMemoryCreator::new()") && host_rs.contains("cfg.with_host_memory("),
-        "Host must install the hostmem memory creator on its engine"
+        host_rs.contains("HostMemoryCreator::kernel_managed()")
+            && host_rs.contains("cfg.with_host_memory("),
+        "Host must install the kernel-managed hostmem memory creator on its engine"
     );
 
     // `Memory::new` appears once, in `kernel_memory_new`, and the process allocator checks what
@@ -283,4 +284,88 @@ fn ci_runs_hostmem_on_every_host_family_it_has_a_backend_for() {
         ci.contains("windows-latest") && ci.contains("cargo test -p wasmos-hostmem --features wasmtime"),
         "CI must run the hostmem tests on Windows, where no other job exercises its backend"
     );
+}
+
+/// M3-04: a process memory has pages host code cannot touch, so guest memory is reached only
+/// through `guest_mem.rs`, which asks the permission table before every copy
+/// (`docs/arch.md` §5.3, §6.2).
+#[test]
+fn guest_memory_is_touched_only_through_the_permission_checked_view() {
+    let root = workspace_root();
+    let host_rs = read_text(&root.join("crates/vm/src/host.rs"));
+    assert!(
+        !host_rs.contains("HostMemoryCreator::new()"),
+        "the engine must not commit process memories: the kernel maps every page"
+    );
+
+    // The engine's accessors that read or write linear memory, or hand out a slice of it.
+    let accessors = [".data(", ".data_mut(", ".read(&", ".write(&mut", "data_and_store_mut"];
+    let mut vm_files = Vec::new();
+    collect_rs_files(&root.join("crates/vm/src"), &mut vm_files);
+    vm_files.sort();
+    for file in &vm_files {
+        let rel = file.strip_prefix(&root).unwrap_or(file).to_string_lossy().replace('\\', "/");
+        if rel == "crates/vm/src/guest_mem.rs" {
+            continue;
+        }
+        for (idx, line) in read_text(file).lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for pat in accessors {
+                // `store.data()` and `caller.data()` return the `StoreData`, not memory.
+                let hit = code
+                    .match_indices(pat)
+                    .any(|(at, _)| !code.get(at.saturating_add(pat.len())..).is_some_and(|rest| rest.starts_with(')')));
+                assert!(
+                    !hit,
+                    "{rel}:{}: `{pat}` touches guest memory without asking the permission table; use `ProcMem`",
+                    idx.saturating_add(1)
+                );
+            }
+        }
+    }
+
+    // `ProcMem` asks the table in the one function every copy goes through, never follows a
+    // pointer into the null page, and maps pages only by way of the reservation.
+    let guest_mem = read_text(&root.join("crates/vm/src/guest_mem.rs"));
+    let check = guest_mem
+        .find("fn check_access(")
+        .and_then(|at| guest_mem.get(at..))
+        .unwrap_or_else(|| panic!("ProcMem::check_access is missing"));
+    assert!(check.contains(".check_access(offset, len, required)"));
+    assert!(check.contains("addr < PAGE_SIZE"), "the kernel must refuse addresses in the null page");
+    for copy in ["fn read_into(", "fn write_bytes(", "pub(crate) fn is_zero(", "pub(crate) fn bytes("] {
+        let body = guest_mem
+            .find(copy)
+            .and_then(|at| guest_mem.get(at..))
+            .and_then(|rest| rest.split_once("\n    }\n").map(|(body, _)| body))
+            .unwrap_or_else(|| panic!("`{copy}` is missing from guest_mem.rs"));
+        let checked = body.find("checked_range(").or_else(|| body.find(".check_access("));
+        let touched = body.find(".data(").or_else(|| body.find(".data_mut("));
+        assert!(
+            matches!((checked, touched), (Some(c), Some(t)) if c < t),
+            "`{copy}` must ask the permission table before it touches the memory"
+        );
+    }
+
+    // The kernel crate reaches pages only through the two `GuestMem` operations, and the
+    // syscalls that change the address space all mirror the change.
+    let mem_rs = read_text(&root.join("crates/kernel/src/mem.rs"));
+    assert!(mem_rs.contains("fn protect_pages(") && mem_rs.contains("fn discard_pages("));
+    let mm = [
+        read_text(&root.join("crates/kernel/src/syscall/mm.rs")),
+        read_text(&root.join("crates/kernel/src/syscall/mm_ops.rs")),
+    ]
+    .concat();
+    assert!(!mm.contains("zero_range("), "an unmapped page holds nothing: mappings are never zeroed by hand");
+    for handler in ["pub fn sys_brk(", "pub fn sys_munmap(", "pub fn sys_mmap(", "pub fn sys_mprotect(", "pub fn sys_madvise(", "pub fn sys_mremap("] {
+        let body = mm
+            .find(handler)
+            .and_then(|at| mm.get(at..))
+            .and_then(|rest| rest.split_once("\n}\n").map(|(body, _)| body))
+            .unwrap_or_else(|| panic!("`{handler}` is missing"));
+        assert!(
+            ["mirror(ctx", "back_new_mapping(", "finish_munmap(ctx"].iter().any(|m| body.contains(m)),
+            "`{handler}` must carry its change into page protection"
+        );
+    }
 }

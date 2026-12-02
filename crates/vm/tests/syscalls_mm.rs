@@ -440,7 +440,8 @@ fn mmap_file_backed_private_vs_shared_msync_and_munmap_flush() {
         &[Arg::WrapLocalI64(fd), Arg::I64(chk_munmap), Arg::I64(24), Arg::I64(0)],
     );
 
-    store_i64_at_dyn(&mut p, sh_map, 0, i64::from_le_bytes(*b"IGNORED!"));
+    // The mapping is gone: `msync` on it fails, and a store to it would now end the process
+    // with `SIGSEGV` (`protection_faults.rs` covers that).
     let _ = p.record_sys("SYS_msync", &[Arg::LocalI64(sh_map), Arg::I64(16), Arg::I32(MS_SYNC)]);
     let _ = p.record_sys(
         "SYS_pread64",

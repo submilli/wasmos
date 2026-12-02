@@ -2,7 +2,7 @@
 //!
 //! Executes every syscall exclusively through the `docs/arch.md` §4.4 & §5.2 [`SyscallCtx`] seam
 //! (`Done` / `Block` / `Control`) under [`Os::lock_kernel`], releasing the kernel lock and all
-//! [`SliceGuestMem`] borrows before any fiber suspension, Wasm execution, or memory growth
+//! [`ProcMem`] borrows before any fiber suspension, Wasm execution, or memory growth
 //! (Invariants I4–I6).
 
 #![forbid(unsafe_code)]
@@ -12,7 +12,6 @@ use std::sync::Arc;
 use wasmos_abi::syscalls::{LINUX_MODULE, SYSCALL_SPECS, WasmScalar, nr};
 use wasmos_abi::{Errno, PAGE_SIZE};
 use wasmos_kernel::crash::{CrashReason, is_crash_signal};
-use wasmos_kernel::mem::SliceGuestMem;
 use wasmos_kernel::signal::SIGILL;
 use wasmos_kernel::syscall::dispatch::{
     SyscallHandler, lookup_import_handler, lookup_nr_handler,
@@ -28,6 +27,7 @@ use crate::crash::build_crash_report_from_backtrace;
 use crate::epoch::HostYieldOutcome;
 use crate::error::KernelBug;
 use crate::fault::{HostTrap, VmError};
+use crate::guest_mem::ProcMem;
 use crate::memory::kernel_memory_grow;
 use crate::metrics::KernelLockGuard;
 use crate::os::Os;
@@ -58,7 +58,7 @@ fn finish_caller_return(
     mem: Memory,
     ret: i64,
 ) -> wasmtime::Result<i64> {
-    let mut guest_mem = SliceGuestMem(mem.data_mut(caller));
+    let mut guest_mem = ProcMem::for_caller(caller, mem)?;
     let mut kernel = lock_caller_kernel(os)?;
     Ok(finish_control_return(&mut kernel, pid, tid, &mut guest_mem, ret))
 }
@@ -361,7 +361,7 @@ fn run_syscall(
             .ok_or_else(|| HostTrap::KernelBug(format!("missing active memory for pid {pid}")))?;
 
         let outcome = {
-            let mut guest_mem = SliceGuestMem(mem.data_mut(&mut *caller));
+            let mut guest_mem = ProcMem::for_caller(caller, mem)?;
             let mut kernel = lock_caller_kernel(&os)?;
             let mut ctx = SyscallCtx::new(&mut kernel, pid, tid, sp, &mut guest_mem);
             run_handler_step(&mut ctx, |c| handler(c, call_args))
@@ -435,11 +435,11 @@ fn run_backtrace_import(
         .ok_or_else(|| HostTrap::KernelBug(format!("missing active memory for pid {pid}")))?;
 
     let ret = if symbolize {
-        let mut guest_mem = SliceGuestMem(mem.data_mut(&mut *caller));
+        let mut guest_mem = ProcMem::for_caller(caller, mem)?;
         exec_sys_backtrace_symbolize_args(&os, pid, &mut guest_mem, args)
     } else {
         let bt = WasmBacktrace::capture(&*caller);
-        let mut guest_mem = SliceGuestMem(mem.data_mut(&mut *caller));
+        let mut guest_mem = ProcMem::for_caller(caller, mem)?;
         exec_sys_backtrace_args(&os, pid, &exe_path, &bt, &mut guest_mem, args)
     };
     finish_caller_return(caller, &os, pid, tid, mem, ret)

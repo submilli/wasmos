@@ -19,7 +19,9 @@ use super::topo::{
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmError, VmResult};
 use crate::lifecycle::finish_process;
-use crate::memory::{WASM_PAGE_SIZE, align_up_pow2, alloc_kernel_vma, bytes_to_pages};
+use crate::memory::{
+    WASM_PAGE_SIZE, align_up_pow2, alloc_kernel_vma, bytes_to_pages, free_kernel_vma,
+};
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm};
 use crate::state::{DynamicProcessVm, StoreData};
@@ -446,11 +448,8 @@ fn rollback_dlopen_batch(
     dyn_state.extra_table_slots.truncate(prev_extra_len);
     dyn_state.next_handle = prev_next_handle;
     proc_vm.dyn_state = Some(dyn_state);
-    let mut kernel = os.lock_kernel()?;
-    if let Some(p) = kernel.processes.get_mut(&pid) {
-        p.mm.free_kernel_region(region_base, alloc_bytes);
-    }
-    Ok(())
+    let mem = proc_vm.memory;
+    free_kernel_vma(os, &mut proc_vm.store, mem, pid, region_base, alloc_bytes)
 }
 
 fn commit_dlopen_batch(

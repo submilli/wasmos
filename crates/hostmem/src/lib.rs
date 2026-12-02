@@ -59,6 +59,7 @@ mod backing;
 mod creator;
 mod error;
 mod layout;
+mod limits;
 mod registry;
 mod reservation;
 #[allow(unsafe_code)]
@@ -69,6 +70,7 @@ pub use access::{Access, PERM_COMMITTED, PERM_READ, PERM_WRITE, PageState};
 pub use creator::HostMemoryCreator;
 pub use error::HostMemError;
 pub use layout::ReservationSpec;
+pub use limits::host_mapping_limit;
 pub use registry::ReservationRegistry;
 pub use reservation::Reservation;
 

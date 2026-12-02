@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use wasmos_abi::linux::O_WRONLY;
-use wasmos_abi::{DEFAULT_TASK_SIZE, kernel_block};
+use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, kernel_block};
 
 use super::seam::{
     SyscallCtx, SyscallOutcome, begin_syscall, run_handler_step, run_import_step, run_syscall_step,
@@ -19,7 +19,7 @@ use crate::clock::FakeClock;
 use crate::entropy::DeterministicEntropy;
 use crate::event::{NetWakeQueue, WaitQueue};
 use crate::fd::{FdEntry, OpenFileKind};
-use crate::mem::{GuestMemExt, PagePerm, VecGuestMem};
+use crate::mem::{GuestMem, GuestMemExt, PagePerm, VecGuestMem};
 use crate::net::{NetSubsystem, NetworkConfig};
 use crate::signal::{SignalActions, SignalsV2};
 use crate::state::{
@@ -160,6 +160,15 @@ impl SyscallHarness {
             sp: Self::DEFAULT_SP,
             scratch_cursor: Self::SCRATCH_BASE,
         }
+    }
+
+    /// Grows `VecGuestMem` by `pages` and makes the new pages readable and writable, as scratch
+    /// space for a test. Growth alone leaves them unmapped, as it does for a process memory.
+    pub fn grow_scratch(&mut self, pages: u64) -> Result<(), Errno> {
+        let old_len = self.mem.mem_len();
+        self.mem.grow_pages(pages)?;
+        let added = self.mem.mem_len().saturating_sub(old_len);
+        self.mem.protect_pages(old_len, added, PagePerm::RW)
     }
 
     /// Bump-allocates a 16-byte-aligned zeroed buffer in `VecGuestMem` above page 1.
