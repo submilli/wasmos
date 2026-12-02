@@ -635,7 +635,7 @@ def load_suite(suite_path: pathlib.Path) -> dict:
     base = load_suite((ROOT / raw["extends"]).resolve())
     merged = dict(base)
     for k, v in raw.items():
-        if k in ("extends", "image_source", "tests", "discover"):
+        if k in ("extends", "image_source", "tests", "discover", "warmup_argvs"):
             continue
         merged[k] = v
     if "image_source" in raw:
@@ -651,6 +651,8 @@ def load_suite(suite_path: pathlib.Path) -> dict:
         merged["tests"] = list(base.get("tests", [])) + list(raw["tests"])
     if "discover" in raw:
         merged["discover"] = list(base.get("discover", [])) + list(raw["discover"])
+    if "warmup_argvs" in raw:
+        merged["warmup_argvs"] = list(base.get("warmup_argvs", [])) + list(raw["warmup_argvs"])
     return merged
 
 
@@ -785,27 +787,36 @@ def main() -> int:
         proc_env.pop("WASMOS_CACHE_DIR", None)
         proc_env.pop("WASMOS_NO_CACHE", None)
 
-        # Warm up compiled-module cache for /bin/busybox once so parallel workers hit disk cache.
+        # Warm up compiled-module disk cache once per shared binary (e.g. /bin/busybox,
+        # /bin/bash + its DSOs) so parallel workers hit the cache instead of stampeding
+        # Cranelift compilation in debug builds.
+        warmup_cmds: list[list[str]] = []
         warmup_argv = suite.get("warmup_argv")
-        if warmup_argv and args.jobs > 1:
-            subprocess.run(
-                [
-                    str(wasmos_bin),
-                    "--store-dir",
-                    str(store_dir),
-                    "run",
-                    "--network",
-                    "none",
-                    "-m",
-                    "256m",
-                    image_arg,
-                    *warmup_argv,
-                ],
-                capture_output=True,
-                timeout=60,
-                check=False,
-                env=proc_env,
-            )
+        if warmup_argv:
+            warmup_cmds.append(list(warmup_argv))
+        for extra_warmup in suite.get("warmup_argvs", []):
+            if extra_warmup:
+                warmup_cmds.append(list(extra_warmup))
+        if warmup_cmds and args.jobs > 1:
+            for cmd in warmup_cmds:
+                subprocess.run(
+                    [
+                        str(wasmos_bin),
+                        "--store-dir",
+                        str(store_dir),
+                        "run",
+                        "--network",
+                        "none",
+                        "-m",
+                        "256m",
+                        image_arg,
+                        *cmd,
+                    ],
+                    capture_output=True,
+                    timeout=180,
+                    check=False,
+                    env=proc_env,
+                )
 
         print(f"Conformance suite: {suite.get('name', suite_path.name)}")
         print(f"CLI binary:        {wasmos_bin}")

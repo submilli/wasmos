@@ -2,6 +2,7 @@
   "schema_version": 1,
   "name": "wasmos-abi-v2-full",
   "extends": "tests/conformance/suite.json",
+  "warmup_argvs": [["/bin/bash", "-c", "true"]],
   "image_source": {
     "overlays": [
       {
@@ -83,7 +84,7 @@
         "varenv",
         "vredir"
       ],
-      "timeout": 60,
+      "timeout": 120,
       "memory": "256m"
     }
   ]
