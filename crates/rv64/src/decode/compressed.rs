@@ -1,4 +1,8 @@
 //! The 16-bit (C extension) encodings, each decoded to the base instruction it abbreviates.
+//!
+//! A reserved encoding is [`Op::Illegal`]. A HINT decodes to the instruction it expands to,
+//! which writes `x0` or leaves its register as it was, so it runs as a no-op. Every encoding
+//! is checked against the specification's table in `tests/decode_compressed.rs`.
 
 use super::{sext, Inst, Op};
 

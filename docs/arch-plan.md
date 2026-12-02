@@ -141,7 +141,7 @@ Last updated: 2026-12-02. This is the only place status is recorded.
 | M4-01 | `rv64`: base interpreter | L | Fable 5.2 | none | `done` |
 | M4-02 | Atomics extension | S | Opus 5.5 | M4-01 | `done` |
 | M4-03 | Floating point | M | Opus 5.5 | M4-01 | `done` |
-| M4-04 | Compressed instructions | M | Opus 5.5 | M4-01 | `ready` |
+| M4-04 | Compressed instructions | M | Opus 5.5 | M4-01 | `done` |
 | M4-05 | Conformance harness | M | Opus 5.5 | M4-01 | `ready` |
 | M4-06 | Executable mappings and identification | S | Opus 5.5 | M3-04 | `ready` |
 | M4-07 | Dynamic-call binding | M | Fable 5.2 | M4-01, M4-06, M0-12 | `waiting` |
@@ -945,6 +945,10 @@ Repo: K · Depends: M4-01 · Model: Opus 5.5
 Repo: K · Depends: M4-01 · Model: Opus 5.5
 - **Do:** Decode the C extension, including reserved encodings and hints. Most of this exists: the shared decoder expands compressed instructions (M4-18, M4-01), and the integer ones run. Left: a check of the reserved encodings and hints against the specification. The floating-point loads and stores run since M4-03.
 - **Done when:** rv64uc passes.
+- **Outcome:** done on 2026-12-02. The decoder needed no change: every 16-bit encoding already decoded as the specification says.
+  - **Checked against the specification:** `crates/rv64/tests/decode_compressed.rs` holds the C extension's table for RV64, written from the specification and not from the decoder: for each of the 49,152 16-bit encodings, the 32-bit instruction it expands to, or that it is reserved. Each compressed instruction must decode to what its expansion decodes to (operation, width, immediate and the register fields it uses), and each of the 2,409 reserved encodings (all-zero and the rest of `c.addi4spn` with a zero immediate, quadrant 0 `funct3 = 100`, `c.addiw` / `c.lwsp` / `c.ldsp` with `rd = 0`, `c.addi16sp` and `c.lui` with a zero immediate, the two unused `c.subw` / `c.addw` slots, `c.jr x0`) to `Op::Illegal`, which the interpreter stops on as an illegal instruction with nothing changed. The encodings Zcb, Zcmp and Zcmt give a meaning to stay reserved, since RV64GC has none of them (M4-24).
+  - **HINTs** are not reserved: each of the 394 in the specification's table (`c.nop` with an immediate, `c.addi`, `c.li`, `c.lui`, `c.slli`, `c.mv` and `c.add` with `rd = 0`, `c.addi` with a zero immediate, shifts by zero) decodes to the instruction it expands to, which writes `x0` or leaves its register as it was. A test runs each and checks that only `pc` moves. The translator shares the decoder, so both run the same instructions and refuse the same ones.
+  - **Verification:** the three tests above, and five deliberate breaks of `decode/compressed.rs` (an immediate scrambled, `c.subw` decoded as `sub`, three reserved encodings accepted) each fail them; rv64uc notices only the first two, because it runs no reserved encoding. `rv64uc-rvc` of `riscv-tests` (commit `fbf2e99`), built with Zig 0.16.0 as in M4-01, passes through the interpreter and translated under the kernel; an expected value changed on purpose fails both with its test number. It has no floating-point case; `c.fld`, `c.fsd`, `c.fldsp` and `c.fsdsp` are covered by the table and by `interp_float.rs` (M4-03). Committing the binary and running it in CI is M4-05.
 
 ### M4-05 · Conformance harness `M`
 Repo: K · Depends: M4-01 · Model: Opus 5.5
