@@ -24,7 +24,7 @@ pub use wasmos_kernel::tty::WinSize;
 pub use wasmos_kernel::vfs::{BaseImage, BindMount};
 pub use wasmos_vm::{KernelError, RunOutput, VmInputEvent, VmRunConfig, WasmOs};
 
-use wasm_enc::{encode_wasm_module, HelperFunc};
+use wasm_enc::{encode_wasm_module, HelperFunc, ImportFunc};
 
 /// Operand passed to `WasmProg::sys` or `WasmProg::record_sys`.
 #[derive(Clone, Copy, Debug)]
@@ -43,7 +43,7 @@ pub struct WasmProg {
     flags: u32,
     mem_min_pages: u64,
     import_kernel_block: bool,
-    syscalls: Vec<(&'static str, Vec<u8>)>,
+    syscalls: Vec<ImportFunc>,
     extra_funcs: Vec<HelperFunc>,
     table_funcs: Vec<u32>,
     locals: Vec<u8>,
@@ -143,7 +143,8 @@ impl WasmProg {
     }
 
     pub fn import_sys(&mut self, import_name: &'static str) -> u32 {
-        if let Some(pos) = self.syscalls.iter().position(|(n, _)| *n == import_name) {
+        let known = |imp: &ImportFunc| imp.module == "linux" && imp.name == import_name;
+        if let Some(pos) = self.syscalls.iter().position(known) {
             return u32::try_from(pos).unwrap_or(0);
         }
         let spec = lookup_by_import_name(import_name)
@@ -156,9 +157,30 @@ impl WasmProg {
                 WasmScalar::I64 => 0x7e,
             })
             .collect();
+        self.import_func("linux", import_name, &params, &[0x7e])
+    }
+
+    /// Imports `module.name` with the given value types and returns its function index, for
+    /// [`Self::call`]. A function already imported under that name keeps its index.
+    pub fn import_func(&mut self, module: &'static str, name: &str, params: &[u8], results: &[u8]) -> u32 {
+        let known = |imp: &ImportFunc| imp.module == module && imp.name == name;
+        if let Some(pos) = self.syscalls.iter().position(known) {
+            return u32::try_from(pos).unwrap_or(0);
+        }
         let idx = u32::try_from(self.syscalls.len()).unwrap_or(0);
-        self.syscalls.push((import_name, params));
+        self.syscalls.push(ImportFunc {
+            module,
+            name: name.to_string(),
+            params: params.to_vec(),
+            results: results.to_vec(),
+        });
         idx
+    }
+
+    /// Emits a call of the imported function `fn_idx`, whose arguments are on the Wasm stack.
+    pub fn call(&mut self, fn_idx: u32) {
+        self.body.push(0x10);
+        push_uleb(&mut self.body, u64::from(fn_idx));
     }
 
     /// Adds a helper function to the module and returns its defined-function offset (`0..`).

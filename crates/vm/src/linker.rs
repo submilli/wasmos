@@ -45,7 +45,7 @@ fn val_to_raw_u64(v: &Val) -> u64 {
     }
 }
 
-fn lock_caller_kernel(os: &Os) -> Result<KernelLockGuard<'_>, HostTrap> {
+pub(crate) fn lock_caller_kernel(os: &Os) -> Result<KernelLockGuard<'_>, HostTrap> {
     os.lock_kernel()
         .map_err(|bug| HostTrap::KernelBug(bug.to_string()))
 }
@@ -89,15 +89,14 @@ fn suspend_caller_fiber(caller: &mut Caller<'_, StoreData>) -> wasmtime::Result<
 }
 
 /// Lock-free check from inside a host import returning `true` when the slice expired or OS stopped.
-#[allow(dead_code)] // Consumed by long-running in-fiber host code (e.g. M4 RV64 interpreter).
 #[must_use]
 pub(crate) fn host_slice_expired(caller: &Caller<'_, StoreData>) -> bool {
     let (os, pid) = (caller.data().os(), caller.data().pid());
     os.sched.is_stopped() || os.process_slice_state(pid).is_some_and(|s| s.is_expired(os))
 }
 
-/// Cooperative yield hook for long-running in-fiber host code (`docs/arch.md` §4.5, §8.6; M2-06).
-#[allow(dead_code)] // Consumed by long-running in-fiber host code (e.g. M4 RV64 interpreter).
+/// Cooperative yield hook for long-running in-fiber host code (`docs/arch.md` §4.5, §8.6; M2-06):
+/// the RV64 interpreter calls it each time its instruction budget runs out (`dyncall`).
 pub(crate) fn host_yield_if_expired(
     caller: &mut Caller<'_, StoreData>,
 ) -> wasmtime::Result<HostYieldOutcome> {

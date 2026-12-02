@@ -19,7 +19,7 @@ use super::reloc::{
 use super::topo::DiscoveredDso;
 use crate::error::GuestFault;
 use crate::fault::{VmResult, classify_resource_error};
-use crate::loader::{dyncall_stub, is_dyncall_import};
+use crate::loader::is_dyncall_import;
 use crate::process_vm::instantiate_in_store;
 use crate::state::{DynamicProcessVm, LoadedDso, StoreData};
 
@@ -399,7 +399,7 @@ fn resolve_dso_func_import(
 ) -> VmResult<Extern> {
     let (mod_name, sym_name) = (imp.module(), imp.name());
     if is_dyncall_import(mod_name, sym_name) {
-        return Ok(Extern::Func(dyncall_stub(&mut *store, fty)));
+        return Ok(Extern::Func(crate::dyncall::bind(&mut *store, fty)));
     }
     if mod_name == LINUX_MODULE {
         return linker

@@ -13,6 +13,9 @@ use crate::fault::HostTrap;
 /// Extracts the guest linear-memory fault address attached by Wasmtime (`vm::WasmFault`), if any.
 #[must_use]
 pub(crate) fn extract_fault_address(err: &wasmtime::Error) -> Option<u64> {
+    if let Some(HostTrap::Rv64Fault { addr, .. }) = err.downcast_ref::<HostTrap>() {
+        return *addr;
+    }
     for cause in err.chain() {
         let msg = cause.to_string();
         if let Some(rest) = msg.strip_prefix("memory fault at wasm address 0x") {
@@ -28,8 +31,13 @@ pub(crate) fn extract_fault_address(err: &wasmtime::Error) -> Option<u64> {
 /// Classifies the structured [`CrashReason`] for a guest-fault `wasmtime::Error`.
 #[must_use]
 pub(crate) fn classify_crash_reason(err: &wasmtime::Error) -> CrashReason {
-    if let Some(HostTrap::FaultSignal(_)) = err.downcast_ref::<HostTrap>() {
-        return CrashReason::HostStubFault(err.to_string());
+    match err.downcast_ref::<HostTrap>() {
+        Some(HostTrap::FaultSignal(_)) => return CrashReason::HostStubFault(err.to_string()),
+        // What the code did, not the engine's note that it happened under a Wasm frame.
+        Some(trap @ HostTrap::Rv64Fault { .. }) => {
+            return CrashReason::HostStubFault(trap.to_string());
+        }
+        _ => {}
     }
     if err.is::<ThrownException>() {
         return CrashReason::UncaughtException;

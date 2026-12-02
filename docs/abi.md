@@ -624,7 +624,9 @@ typedef struct __ucontext {         /* 232 bytes */
 - **A signature with any other type, or more than one result**, has no bridge. Its gate executes `unreachable` for a target at or above `DYN_BASE`, and the process ends with `SIGILL`.
 - libc and every library are gated like everything else, so a callback passed to `qsort`, `pthread_create` or `sigaction` may be RV64 code.
 - `postlink` recognises the gates it wrote, so running it on its own output changes nothing.
-- **Until the kernel has the interpreter**, it resolves every `dyncall_<sig>` import to a function that ends the process with `SIGILL`.
+- **The kernel binds an import by its type**, not by its name: the last parameter is the target, the ones before it and the result are bridged as [12.2](#122-the-bridge-convention) says. An import whose type has no bridge ends the process with `SIGILL` when it is called; `postlink` writes none.
+- **A call through the import** runs the code at the target until it returns to the sentinel. The low bit of the target is dropped, as `jalr` does. A target below `DYN_BASE` is `SIGSEGV`: a gate never passes one, and nothing there is executable.
+- **Calls into RV64 code nest**, once the code can call back out ([12.3](#123-jumps-below-dyn_base)). A thread may have 128 of them at a time; one more is `SIGSEGV`.
 
 ### 12.2 The bridge convention
 
@@ -633,14 +635,14 @@ The bridge is defined on Wasm signatures, in both directions.
 | Item | Rule |
 |---|---|
 | integer and pointer parameters | `a0` to `a7`, in order. A 32-bit value is sign-extended. |
-| floating-point parameters | `fa0` to `fa7`, in order. An `f32` is NaN-boxed. |
-| further parameters of either kind | on the stack, in 8-byte slots, in order, lowest address first |
-| result | `a0` for an integer, `fa0` for a floating-point value |
-| `sp` | the thread's `__stack_pointer`. RV64 code and Wasm code share one C stack, 16-byte aligned at every crossing. |
+| floating-point parameters | `fa0` to `fa7`, in order. An `f32` is NaN-boxed. Once those eight are used, a floating-point parameter is passed as an integer would be: its bits in the next of `a0` to `a7`. |
+| parameters that find no register | on the stack, in 8-byte slots, in order, the first at `sp`. A slot holds what a register would: a 32-bit integer sign-extended, an `f32` NaN-boxed. |
+| result | `a0` for an integer, `fa0` for a floating-point value. A 32-bit integer is the low half of `a0`. An `f32` that is not NaN-boxed in `fa0` is the canonical NaN, as it is to any instruction that reads it. |
+| `sp` | the thread's `__stack_pointer`, less the stack parameters, rounded down to a multiple of 16. RV64 code and Wasm code share one C stack, 16-byte aligned at every crossing. |
 | `ra` on entry | 1, the **return sentinel** |
 | other registers on entry | zero. The floating-point control register is zero: round to nearest, no flags. |
 
-For scalar prototypes this is the RISC-V LP64D convention, so an unmodified riscv64 code generator works. Aggregates passed by value and variadic arguments follow the Wasm C ABI instead: by pointer, and through an argument buffer. A code generator ported to this target has to produce that.
+For scalar prototypes this is the RISC-V LP64D convention, so an unmodified riscv64 code generator works. That is why a ninth floating-point parameter goes to an integer register before it goes to the stack: LP64D does so. Aggregates passed by value and variadic arguments follow the Wasm C ABI instead: by pointer, and through an argument buffer. A code generator ported to this target has to produce that.
 
 ### 12.3 Jumps below `DYN_BASE`
 
@@ -656,7 +658,11 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 | a function whose signature has no bridge | `SIGILL` |
 
 - Across a call out, the callee-saved registers and `sp` are preserved. The other registers are undefined afterwards.
-- Fetching an instruction from memory that is not executable is `SIGSEGV`.
+- Fetching an instruction from memory that is not executable is `SIGSEGV`. So is a load from memory that is not readable and a store to memory that is not writable; the code's own pages are writable only if it mapped them so.
+- An instruction outside the supported set is `SIGILL`, `ebreak` is `SIGTRAP`, and an `lr`, `sc` or `amo*` at an address that is not a multiple of its size is `SIGBUS`.
+- These signals always take their default action ([10.1](#101-what-the-kernel-does-itself)): the process ends, and no handler runs.
+- RV64 code does not keep the CPU. A loop that never returns is preempted like any other code, and `SIGKILL` ends it.
+- **Until the kernel has calls out and system calls** (`arch-plan.md` M4-08), a jump to a table index and an `ecall` ([12.4](#124-system-calls-from-rv64-code)) end the process with `SIGILL`.
 
 ### 12.4 System calls from RV64 code
 

@@ -1,0 +1,224 @@
+//! What the dynamic-call tests share: RV64 functions written out as instruction words, and a
+//! guest that maps them executable and calls them through `submilli.dyncall_<sig>` imports,
+//! as a gate would (`docs/abi.md` §12.1).
+
+// Each test binary uses its own part of this.
+#![allow(dead_code)]
+
+#[path = "../rv64_fp/asm.rs"]
+pub mod asm;
+
+use asm::{b_type, i_type, op_fp, r_type, s_type};
+
+use crate::support::{Arg, DYN_BASE, PAGE_SIZE, WasmProg, linux};
+
+pub const RA: u8 = 1;
+pub const SP: u8 = 2;
+pub const T0: u8 = 5;
+pub const T1: u8 = 6;
+pub const A0: u8 = 10;
+pub const A1: u8 = 11;
+pub const A7: u8 = 17;
+/// Float registers: two temporaries, and the first and the last argument register.
+pub const FT0: u8 = 0;
+pub const FT1: u8 = 1;
+pub const FA0: u8 = 10;
+pub const FA1: u8 = 11;
+pub const FA7: u8 = 17;
+
+/// Where a guest's code is: the first mapping the kernel places is at `DYN_BASE`.
+pub const CODE: u64 = DYN_BASE;
+
+pub const RW: i32 = linux::PROT_READ | linux::PROT_WRITE;
+pub const RX: i32 = linux::PROT_READ | linux::PROT_EXEC;
+
+/// `ret`: `jalr x0, 0(ra)`.
+pub const RET: u32 = 0x0000_8067;
+pub const EBREAK: u32 = 0x0010_0073;
+
+pub fn jalr(rd: u8, rs1: u8) -> u32 {
+    i_type(0x67, 0, rd, rs1, 0)
+}
+
+pub fn add(rd: u8, rs1: u8, rs2: u8) -> u32 {
+    r_type(0x33, 0, 0, rd, rs1, rs2)
+}
+
+pub fn or(rd: u8, rs1: u8, rs2: u8) -> u32 {
+    r_type(0x33, 6, 0, rd, rs1, rs2)
+}
+
+pub fn slli(rd: u8, rs1: u8, shift: i32) -> u32 {
+    i_type(0x13, 1, rd, rs1, shift)
+}
+
+pub fn ld(rd: u8, rs1: u8, offset: i32) -> u32 {
+    i_type(0x03, 3, rd, rs1, offset)
+}
+
+pub fn sd(rs2: u8, rs1: u8, offset: i32) -> u32 {
+    s_type(0x23, 3, rs1, rs2, offset)
+}
+
+pub fn bne(rs1: u8, rs2: u8, offset: i32) -> u32 {
+    b_type(1, rs1, rs2, offset)
+}
+
+/// `fadd` (`funct5` 0), `fsub` (1) or `fmul` (2) in single (`fmt` 0) or double (1) precision.
+pub fn farith(funct5: u32, fmt: u32, rd: u8, rs1: u8, rs2: u8) -> u32 {
+    op_fp(funct5, fmt, 0, rd, rs1, rs2)
+}
+
+/// `fcvt.d.w` (`long` false) or `fcvt.d.l`: an integer register to a double.
+pub fn fcvt_d_int(rd: u8, rs1: u8, long: bool) -> u32 {
+    op_fp(0x1a, 1, 0, rd, rs1, if long { 2 } else { 0 })
+}
+
+/// `fcvt.d.s`: a single to a double.
+pub fn fcvt_d_s(rd: u8, rs1: u8) -> u32 {
+    op_fp(0x08, 1, 0, rd, rs1, 0)
+}
+
+/// `fmv.x.d`: the bits of a float register.
+pub fn fmv_x_d(rd: u8, rs1: u8) -> u32 {
+    op_fp(0x1c, 1, 0, rd, rs1, 0)
+}
+
+/// `fmv.d.x`: bits into a float register.
+pub fn fmv_d_x(rd: u8, rs1: u8) -> u32 {
+    op_fp(0x1e, 1, 0, rd, rs1, 0)
+}
+
+/// RV64 functions, one after another from [`CODE`].
+#[derive(Default)]
+pub struct Code {
+    words: Vec<u32>,
+}
+
+impl Code {
+    /// Adds a function and returns its address.
+    pub fn func(&mut self, words: &[u32]) -> u64 {
+        let addr = CODE + 4 * self.words.len() as u64;
+        self.words.extend_from_slice(words);
+        addr
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        self.words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+}
+
+/// An argument of a call.
+#[derive(Clone, Copy)]
+pub enum V {
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    /// A single-precision value given as its bits.
+    F32Bits(u32),
+}
+
+/// The Wasm value type of a letter of an import name.
+fn val_type(letter: char) -> u8 {
+    match letter {
+        'i' => 0x7f,
+        'j' => 0x7e,
+        'f' => 0x7d,
+        'd' => 0x7c,
+        other => panic!("`{other}` is not a type letter"),
+    }
+}
+
+/// Maps one page at [`CODE`] with protection `prot` and copies `code` into it.
+pub fn map(p: &mut WasmProg, code: &Code, prot: i32) {
+    let bytes = code.bytes();
+    let src = p.data(&bytes);
+    let anon = linux::MAP_PRIVATE | linux::MAP_ANONYMOUS;
+    let args = [Arg::I64(0), Arg::U64(PAGE_SIZE), Arg::I32(prot), Arg::I32(anon), Arg::I32(-1), Arg::I64(0)];
+    p.sys("SYS_mmap", &args);
+    p.drop_top();
+    // memory.copy(CODE, src, len)
+    p.u64_const(CODE);
+    p.i64_const(src);
+    p.i64_const(bytes.len() as i64);
+    p.raw(&[0xfc, 0x0a, 0x00, 0x00]);
+}
+
+/// Calls `target` with `args` through the import `submilli.dyncall_<sig>`; `sig` is the result
+/// letter, `_`, and a letter per parameter. A result is written to stdout as 8 bytes: an
+/// `i32` sign-extended, a float as its bits.
+pub fn call(p: &mut WasmProg, sig: &str, args: &[V], target: u64) {
+    let (result, params) = sig.split_once('_').unwrap_or_else(|| panic!("bad signature `{sig}`"));
+    let params = if params == "v" { "" } else { params };
+    assert_eq!(params.len(), args.len(), "`{sig}` and its arguments");
+    let mut types: Vec<u8> = params.chars().map(val_type).collect();
+    types.push(0x7e);
+    let results: Vec<u8> = if result == "v" { Vec::new() } else { result.chars().map(val_type).collect() };
+    let import = p.import_func("submilli", &format!("dyncall_{sig}"), &types, &results);
+
+    for (&arg, letter) in args.iter().zip(params.chars()) {
+        match (arg, letter) {
+            (V::I32(v), 'i') => p.i32_const(v),
+            (V::I64(v), 'j') => p.i64_const(v),
+            (V::F32(v), 'f') => p.raw(&[&[0x43][..], &v.to_le_bytes()].concat()),
+            (V::F32Bits(v), 'f') => p.raw(&[&[0x43][..], &v.to_le_bytes()].concat()),
+            (V::F64(v), 'd') => p.raw(&[&[0x44][..], &v.to_le_bytes()].concat()),
+            _ => panic!("an argument of `{sig}` has the wrong type"),
+        }
+    }
+    p.u64_const(target);
+    p.call(import);
+    // The result as an i64: extend_i32_s, reinterpret and extend_i32_u, or reinterpret.
+    match result {
+        "v" => return,
+        "i" => p.raw(&[0xac]),
+        "j" => {}
+        "f" => p.raw(&[0xbc, 0xad]),
+        "d" => p.raw(&[0xbd]),
+        other => panic!("`{other}` is not a result letter"),
+    }
+    let loc = p.local_i64();
+    p.local_set(loc);
+    p.record_local_i64(loc);
+}
+
+/// A program that has its RV64 code mapped at [`CODE`] and calls into it.
+pub struct Guest {
+    pub p: WasmProg,
+}
+
+impl Guest {
+    /// The code is written to a writable mapping, which is then made executable and flushed,
+    /// as a code generator does on Linux.
+    pub fn new(code: &Code) -> Self {
+        let mut guest = Self::with_prot(code, RX);
+        guest.p.sys("SYS_riscv_flush_icache", &[Arg::U64(CODE), Arg::U64(CODE + PAGE_SIZE), Arg::I64(0)]);
+        guest.p.drop_top();
+        guest
+    }
+
+    /// The code in a mapping that ends up with the protection `prot`.
+    pub fn with_prot(code: &Code, prot: i32) -> Self {
+        let mut guest = Self { p: WasmProg::new() };
+        map(&mut guest.p, code, prot | linux::PROT_WRITE);
+        if prot & linux::PROT_WRITE == 0 {
+            guest.protect(prot);
+        }
+        guest
+    }
+
+    pub fn protect(&mut self, prot: i32) {
+        self.p.sys("SYS_mprotect", &[Arg::U64(CODE), Arg::U64(PAGE_SIZE), Arg::I32(prot)]);
+        self.p.drop_top();
+    }
+
+    /// [`call`] in this guest.
+    pub fn call(&mut self, sig: &str, args: &[V], target: u64) {
+        call(&mut self.p, sig, args, target);
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        self.p.finish()
+    }
+}

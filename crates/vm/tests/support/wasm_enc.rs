@@ -6,6 +6,14 @@ use wasmos_abi::TargetHeader;
 
 use super::passive_data::passive_data;
 
+/// An imported function: `linux.SYS_*`, or any other the program names.
+pub(crate) struct ImportFunc {
+    pub(crate) module: &'static str,
+    pub(crate) name: String,
+    pub(crate) params: Vec<u8>,
+    pub(crate) results: Vec<u8>,
+}
+
 pub(crate) struct HelperFunc {
     pub(crate) export_name: Option<&'static str>,
     pub(crate) params: Vec<u8>,
@@ -59,7 +67,7 @@ pub(crate) fn encode_wasm_module(
     flags: u32,
     mem_min_pages: u64,
     import_kernel_block: bool,
-    syscalls: &[(&'static str, Vec<u8>)],
+    syscalls: &[ImportFunc],
     extra_funcs: &[HelperFunc],
     table_funcs: &[u32],
     locals: &[u8],
@@ -89,11 +97,12 @@ pub(crate) fn encode_wasm_module(
         .saturating_add(extra_funcs.len());
     push_uleb(&mut types, u64::try_from(total_types).unwrap_or(0));
     types.extend_from_slice(&[0x60, 0x00, 0x00]);
-    for (_, params) in syscalls {
+    for imp in syscalls {
         types.push(0x60);
-        push_uleb(&mut types, u64::try_from(params.len()).unwrap_or(0));
-        types.extend_from_slice(params);
-        types.extend_from_slice(&[0x01, 0x7e]);
+        push_uleb(&mut types, u64::try_from(imp.params.len()).unwrap_or(0));
+        types.extend_from_slice(&imp.params);
+        push_uleb(&mut types, u64::try_from(imp.results.len()).unwrap_or(0));
+        types.extend_from_slice(&imp.results);
     }
     for hf in extra_funcs {
         types.push(0x60);
@@ -121,9 +130,9 @@ pub(crate) fn encode_wasm_module(
         imps.extend_from_slice(&[0x03, 0x7e, 0x01]);
     }
 
-    for (i, (name, _)) in syscalls.iter().enumerate() {
-        push_str(&mut imps, "linux");
-        push_str(&mut imps, name);
+    for (i, imp) in syscalls.iter().enumerate() {
+        push_str(&mut imps, imp.module);
+        push_str(&mut imps, &imp.name);
         imps.push(0x00);
         push_uleb(&mut imps, u64::try_from(i.saturating_add(1)).unwrap_or(1));
     }

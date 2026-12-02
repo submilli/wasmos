@@ -230,6 +230,19 @@ impl<'a> ProcMem<'a> {
         Ok(bytes.iter().all(|&b| b == 0))
     }
 
+    /// Copies instruction bytes out of pages the guest may execute, for the RV64 interpreter
+    /// (`docs/abi.md` §12.3). An executable page is readable, which the table checks with the
+    /// same lookup.
+    pub(crate) fn fetch_into(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
+        let len = u64::try_from(dst.len()).map_err(|_| Errno::Efault)?;
+        let end = self.check_exec(addr, len)?;
+        let start = usize::try_from(addr).map_err(|_| Errno::Efault)?;
+        let end = usize::try_from(end).map_err(|_| Errno::Efault)?;
+        let src = self.mem.data(&self.store).get(start..end).ok_or(Errno::Efault)?;
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+
     fn checked_range(&self, addr: u64, len: usize, write: bool) -> Result<(usize, usize), Errno> {
         let len_u64 = u64::try_from(len).map_err(|_| Errno::Efault)?;
         let end = self.check_access(addr, len_u64, write)?;

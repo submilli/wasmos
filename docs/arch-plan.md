@@ -144,12 +144,12 @@ Last updated: 2026-12-02. This is the only place status is recorded.
 | M4-04 | Compressed instructions | M | Opus 5.5 | M4-01 | `done` |
 | M4-05 | Conformance harness | M | Opus 5.5 | M4-01 | `ready` |
 | M4-06 | Executable mappings and identification | S | Opus 5.5 | M3-04 | `done` |
-| M4-07 | Dynamic-call binding | M | Fable 5.2 | M4-01, M4-06, M0-12 | `ready` |
-| M4-08 | Calls out and `ecall` | M | Fable 5.2 | M4-07 | `waiting` |
+| M4-07 | Dynamic-call binding | M | Fable 5.2 | M4-01, M4-06, M0-12 | `done` |
+| M4-08 | Calls out and `ecall` | M | Fable 5.2 | M4-07 | `ready` |
 | M4-09 | Preemption and signals in the interpreter | S | Opus 5.5 | M4-08, M0-11 | `waiting` |
 | M4-10 | Fork under interpreter frames | M | Fable 5.2 | M4-08, M3-06 | `waiting` |
 | M4-11 | Exceptions across interpreter frames | S | Fable 5.2 | M4-08 | `waiting` |
-| M4-12 | Decode cache | M | Opus 5.5 | M4-07 | `waiting` |
+| M4-12 | Decode cache | M | Opus 5.5 | M4-07 | `ready` |
 | M4-13 | Differential testing and fuzzing | M | Opus 5.5 | M4-05 | `waiting` |
 | M4-14 | First consumer: libffi | L | Fable 5.2 | M4-10 | `waiting` |
 | M4-15 | Second consumer and benchmarks | M | Opus 5.5 | M4-14 | `waiting` |
@@ -969,15 +969,33 @@ Repo: K · Depends: M3-04 · Model: Opus 5.5
 Repo: K · Depends: M4-01, M4-06, M0-12 · Model: Fable 5.2
 - **Do:** Bind `submilli.dyncall_<sig>` imports to the interpreter with the bridging convention, the return sentinel, and the nesting cap (abi §12.2, §12.3). A `jalr` target below `DYN_BASE` keeps its low bit.
 - **Done when:** a guest test writes RV64 code into an executable mapping and calls it with integer and floating-point arguments.
+- **Outcome:** done on 2026-12-02, in `crates/vm/src/dyncall/`. `wasmos-vm` now depends on `wasmos-rv64`.
+  - **The binding (`mod.rs`):** the three places that resolve imports (`loader.rs`, `dylink/batch.rs`, `dylink/fork.rs`) give each `submilli.dyncall_<sig>` import a host function made for its type, in place of the stub that raised `SIGILL`. The type decides the bridge, not the name; a type with no bridge keeps the `SIGILL`. A call builds a hart, calls `wasmos_rv64::run` in a loop, and returns `a0` or `fa0` when the code jumps to the sentinel. Two rules the specification did not have are in abi §12.1 now: a target below `DYN_BASE` is `SIGSEGV`, and the low bit of a target is dropped, as `jalr` does.
+  - **The bridge (`bridge.rs`, no engine types):** `Signature::new` gives each parameter a register or a stack slot, once per import; `enter` builds the hart and the bytes of the stack parameters, `leave` reads the result. M4-08 needs the same assignment in the other direction.
+  - **abi §12.2 corrected.** It sent every parameter beyond eight of a kind to the stack, and said in the next paragraph that scalar prototypes follow LP64D. LP64D passes a floating-point parameter in an integer register once `fa0`–`fa7` are used, and code from a riscv64 code generator expects it there, so that is what the bridge does. Also written down: a stack slot holds what a register would (sign-extended, NaN-boxed), a 32-bit result is the low half of `a0`, and an `f32` result that is not NaN-boxed is the canonical NaN.
+  - **Memory (`bus.rs`):** the interpreter's `Bus` on `ProcMem`, so every fetch, load and store asks the permission table. `ProcMem::fetch_into` is the fetch, checked against the execute bit of M4-06. There is no permission cache: arch §8.4 had one, and it is left to the decode cache (M4-12), which has a benchmark to justify it. `compare_exchange` is a read, a comparison and a write, which is one step while the threads of a process do not run in parallel; M6-02 has to replace it for shared mappings.
+  - **The nesting cap:** each activation is counted in `ThreadEntry::dyncall_depth`, the count `fork` already refuses on (M3-08), and released on every way out. More than 128, the cap on host-to-Wasm entries (arch §3.6), is `SIGSEGV`. Nothing can nest before M4-08, so the test puts the frames below the guest's own.
+  - **Preemption, ahead of M4-09:** the loop gives `run` a budget of 16,384 instructions and calls `host_yield_if_expired` each time it is spent. Without that a guest holds a vCPU for ever with `j .` (invariant I1). Left for M4-09: running signal handlers at those yields.
+  - **What ends the process:** an illegal instruction (`SIGILL`), a refused fetch, load or store (`SIGSEGV`), a misaligned atomic (`SIGBUS`), `ebreak` (`SIGTRAP`), a jump to 0 (`SIGSEGV`). These are a new `HostTrap::Rv64Fault`; the crash report says what the code did and at which `pc`, and has the refused address. A call to a table entry and an `ecall` are `SIGILL` until M4-08.
+  - **Verification:** 10 unit tests (`dyncall::bridge`, `dyncall`), and 14 guest tests in `crates/vm/tests/rv64_dyncall_calls.rs` and `rv64_dyncall_faults.rs`. The guests are hand-assembled ABI v2 modules that map a page, copy RV64 instruction words into it, make it executable and call them through `submilli.dyncall_<sig>` imports, as a gate does.
+    - **Calls:** integer and floating-point arguments and results of every type, mixed (`d_idfj`); ten integers, of which two are on the stack; ten doubles, of which two are in `a0` and `a1`; a seventeenth parameter of each kind after eight integers and eight doubles, in the first stack slot; the state at entry; loads, stores, `amoadd.d`, a compressed instruction and `rdtime`; a loop of three million instructions.
+    - **Faults:** each signal above with its address, a fetch from a page without the execute bit and after `mprotect` took it away, a store to the code's own page, an access that straddles a page, the cap at 128 frames and the count after a return, and a child that spins in `j .` until its parent's `SIGKILL` ends it.
+    - **13 deliberate breaks, each caught:** an `i32` zero-extended; an `f32` not boxed; the ninth float sent to the stack; the low bit of the target kept; `sp` not aligned; an `f32` result not unboxed; a frame never left; no cap; a target below `DYN_BASE` accepted; a fetch that does not ask for the execute bit; a compare-exchange that always stores; a fault that reports the start of the access; no yield on the budget (the kill test hangs).
+    - **A C program**, built by hand with a local toolchain and not committed (no fixture can be rebuilt until the toolchain release with `postlink` gates is pinned): it `mmap`s a page, writes three functions, and calls them through function pointers, one of them as the comparator of `qsort`. It prints the right results, so real gates in libc reach the binding.
+    - **Changed expectation:** the committed gate fixture (`dyncall.wasm`, M0-12) calls a target above `DYN_BASE` that is not mapped. That was `SIGILL` from the stub and is `SIGSEGV` from the interpreter now.
+    - **Speed, measured once:** the three-million-instruction loop takes under 60 ms in a release build on macOS arm64 with module compilation included, so a budget is at most a third of a millisecond. A debug build is about 25 times slower and overruns a 2 ms slice by a few milliseconds.
+    - **CI:** `rv64_dyncall_calls` joins the tests the other release hosts run (`rv64-other-hosts`). Run here on macOS arm64 only.
 
 ### M4-08 · Calls out and `ecall` `M`
 Repo: K · Depends: M4-07 · Model: Fable 5.2
 - **Do:** Call Wasm table entries from RV64 code by signature. Route `ecall` through the syscall path.
+- **Where it goes, since M4-07:** `crates/vm/src/dyncall/mod.rs` turns `Event::Outside` with any target but the sentinel, and `Event::Ecall`, into `SIGILL` (`stop`). The parameters of a table entry are where `bridge::Signature` puts them; it needs the reverse of `enter` and `leave`. A call out is a nested entry into Wasm, which the engine caps at 128 (`set_max_wasm_entry_depth`), and the interpreter frame above it is already counted in `dyncall_depth`.
+- **Fork before M4-10:** with a call out or an `ecall`, `fork` becomes reachable under an interpreter frame. The kernel refuses it without `DYNCALL_MAY_FORK` (M3-08) and allows it with the flag, but nothing saves the hart until M4-10. Refuse it in both cases until then.
 - **Done when:** RV64 code calls a libc function and issues a blocking syscall.
 
 ### M4-09 · Preemption and signals in the interpreter `S`
 Repo: K · Depends: M4-08, M0-11 · Model: Opus 5.5
-- **Do:** Yield on the instruction budget. Deliver pending signals at yields and after `ecall`.
+- **Do:** Deliver pending signals at yields and after `ecall`. The yield on the instruction budget exists since M4-07, and a signal that terminates already takes effect there; `host_yield_if_expired` returns `signal_pending`, which the loop in `crates/vm/src/dyncall/mod.rs` ignores so far.
 - **Done when:** a tight RV64 loop is preempted and interrupted by a signal handler.
 
 ### M4-10 · Fork under interpreter frames `M`

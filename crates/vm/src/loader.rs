@@ -15,14 +15,13 @@ use wasmos_kernel::dylink::{PreloadedDsoCache, has_dylink_section};
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::fork_policy::ProcessForkInfo;
 use wasmos_kernel::mm::{AddressSpace, AddressSpaceMode};
-use wasmos_kernel::signal::SIGILL;
 use wasmtime::{
-    Extern, ExternType, Func, FuncType, Global, GlobalType, Instance, Linker, Memory, Module,
+    Extern, ExternType, Global, GlobalType, Instance, Linker, Memory, Module,
     Mutability, Store, Val, ValType,
 };
 
 use crate::error::{GuestFault, KernelBug};
-use crate::fault::{HostTrap, VmResult, classify_resource_error};
+use crate::fault::{VmResult, classify_resource_error};
 use crate::memory::{
     WASM_PAGE_SIZE, align_up_pow2, allocate_image_memory, build_initial_image_regions,
     bytes_to_pages, init_kernel_block_at, mm_charge_to_vm_error, protect_image, write_guest,
@@ -312,14 +311,6 @@ pub(crate) fn write_initial_stack(
     Ok(sp_aligned)
 }
 
-/// Stub for `submilli.dyncall_<sig>` (`docs/abi.md` §12.1): terminates the faulting process
-/// with `SIGILL` until the M4 RV64 interpreter is attached.
-pub(crate) fn dyncall_stub(store: &mut Store<StoreData>, ty: FuncType) -> Func {
-    Func::new(store, ty, |_caller, _args, _results| {
-        Err(HostTrap::FaultSignal(SIGILL).into())
-    })
-}
-
 /// Resolves a single static-module import against the shared immutable `linker` and per-process
 /// handles (`docs/arch.md` §3.4; `docs/arch-plan.md` M1-07).
 fn resolve_static_import(
@@ -356,7 +347,7 @@ fn resolve_static_import(
             Ok(Extern::Global(g))
         }
         ExternType::Func(ty) if is_dyncall_import(mod_name, sym_name) => {
-            Ok(Extern::Func(dyncall_stub(&mut *store, ty)))
+            Ok(Extern::Func(crate::dyncall::bind(&mut *store, ty)))
         }
         _ => match linker
             .try_get_by_import(&mut *store, imp)

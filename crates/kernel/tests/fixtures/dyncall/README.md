@@ -5,7 +5,7 @@ indirect call with a call to a gate (`docs/abi.md` section 12.1).
 
 | Fixture | What it checks |
 |---|---|
-| `dyncall` | a function pointer below `DYN_BASE` is called through the table; one at or above it is RV64 code, which this kernel cannot run yet, so the process ends with `SIGILL` |
+| `dyncall` | a function pointer below `DYN_BASE` is called through the table; one at or above it is RV64 code, which the gate hands to the kernel's interpreter. Nothing is mapped at the address the program calls, so the process ends with `SIGSEGV` |
 | `fork_through_pointer` | `fork` called through a function pointer: the call is gated and is a fork call site, and both the parent and the child come back through it |
 | `busybox-v2.wasm` | a whole program. The test runs a shell script with a pipeline, a command substitution and a subshell |
 

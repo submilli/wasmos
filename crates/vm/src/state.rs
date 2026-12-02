@@ -16,7 +16,9 @@ use wasmos_kernel::budget::{ChargeError, MemoryBudget};
 use wasmos_kernel::dylink::DylinkMetadata;
 use wasmos_kernel::fork_policy::{LoadedModuleForkInfo, ProcessForkInfo};
 use wasmos_kernel::oom::OomDiagnosis;
-use wasmtime::{Func, Global, Instance, Module, ResourceLimiter, Store, Table, Tag, TypedFunc};
+use wasmtime::{
+    Caller, Func, Global, Instance, Module, ResourceLimiter, Store, Table, Tag, TypedFunc,
+};
 
 use crate::os::Os;
 
@@ -285,6 +287,13 @@ impl StoreData {
     pub(crate) fn limiter_mut(&mut self) -> &mut StoreBudgetLimiter {
         &mut self.limiter
     }
+}
+
+/// The kernel object and the `(pid, tid)` of the task a host import was called by, for host
+/// code outside the store glue.
+pub(crate) fn caller_task(caller: &Caller<'_, StoreData>) -> (Arc<Os>, i32, i32) {
+    let data = caller.data();
+    (Arc::clone(data.os()), data.pid(), data.current_tid())
 }
 
 impl Drop for StoreData {

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use support::{Arg, WasmOs, WasmProg, decode_i64s};
 use wasm_builders::{WasmMod, op_call, op_i32, op_i64};
 use wasmos_abi::Errno;
-use wasmos_kernel::signal::SIGILL;
+use wasmos_kernel::signal::SIGSEGV;
 use wasmos_vm::{GuestFault, Host, KernelError, Os};
 use wasmtime::Module;
 
@@ -220,7 +220,7 @@ fn host_module_cache_evicts_lru_entries_under_tight_byte_budget() {
 }
 
 #[test]
-fn explicit_static_imports_resolve_dyncall_stubs_and_reject_unknown_imports() {
+fn explicit_static_imports_resolve_dyncall_imports_and_reject_unknown_imports() {
     let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")));
     let os = WasmOs::with_host(Arc::clone(&host), 64 << 20);
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -229,19 +229,20 @@ fn explicit_static_imports_resolve_dyncall_stubs_and_reject_unknown_imports() {
         .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
 
     // 1. Static module importing `submilli.dyncall_v` + `submilli.__kernel_block` runs cleanly
-    //    when the stub is not called.
+    //    when the import is not called.
     let safe_wasm = build_dyncall_static_wasm(false);
     let out_ok = rt
         .block_on(os.run_command(&safe_wasm, &["/bin/dyncall_ok"], &[], b""))
         .unwrap_or_else(|e| panic!("safe dyncall run: {e:?}"));
     assert_eq!(out_ok.exit_code, 0);
 
-    // 2. Calling the explicitly bound `submilli.dyncall_v` stub ends the process with SIGILL.
+    // 2. Calling the explicitly bound `submilli.dyncall_v` import enters the RV64 interpreter;
+    //    nothing is mapped at the target, so the process ends with SIGSEGV.
     let trap_wasm = build_dyncall_static_wasm(true);
     let out_trap = rt
         .block_on(os.run_command(&trap_wasm, &["/bin/dyncall_trap"], &[], b""))
         .unwrap_or_else(|e| panic!("trap dyncall run: {e:?}"));
-    assert_eq!(out_trap.exit_code, 128 + i32::from(SIGILL));
+    assert_eq!(out_trap.exit_code, 128 + i32::from(SIGSEGV));
 
     // 3. Static module with an unknown `env.missing_host_fn` import fails with ENOEXEC guest fault.
     let bad_wasm = build_unknown_import_static_wasm();

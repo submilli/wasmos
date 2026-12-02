@@ -2,8 +2,9 @@
 //!
 //! `postlink` replaces every indirect call with a call to a gate. A target below `DYN_BASE`
 //! goes through the function table as before; a target at or above it is RV64 code and goes
-//! to the kernel through `submilli.dyncall_<sig>`. There is no RV64 interpreter yet
-//! (milestone M4), so such a call is an illegal instruction.
+//! to the kernel through `submilli.dyncall_<sig>`, which interprets it. The fixture calls an
+//! address where nothing is mapped, so the first fetch is a segmentation fault; calls that
+//! run code are in `rv64_dyncall_calls.rs`.
 //!
 //! The signal tests in `signals_v2.rs` run gated binaries too: libc calls every handler
 //! through a gate.
@@ -53,7 +54,7 @@ fn check(name: &str) {
 }
 
 #[test]
-fn table_target_is_called_and_dynamic_target_is_sigill() {
+fn table_target_is_called_and_unmapped_dynamic_target_is_sigsegv() {
     check("dyncall");
 }
 

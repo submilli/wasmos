@@ -17,6 +17,7 @@ pub(crate) mod crash;
 pub mod disk_cache;
 pub(crate) mod disk_store;
 pub(crate) mod dylink;
+pub(crate) mod dyncall;
 pub mod epoch;
 pub mod error;
 pub(crate) mod events;

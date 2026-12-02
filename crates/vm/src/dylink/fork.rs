@@ -31,7 +31,7 @@ use crate::fault::{
     VmError, VmResult, classify_instantiation_error, classify_resource_error,
     classify_store_resource_error,
 };
-use crate::loader::{dyncall_stub, is_dyncall_import};
+use crate::loader::is_dyncall_import;
 use crate::process_vm::instantiate_in_store;
 use crate::state::{DynamicProcessVm, LoadedDso, StoreData};
 
@@ -326,7 +326,7 @@ fn resolve_fork_import(
         }
         ExternType::Func(fty) => {
             if is_dyncall_import(mod_name, sym_name) {
-                return Ok(Extern::Func(dyncall_stub(&mut *store, fty)));
+                return Ok(Extern::Func(crate::dyncall::bind(&mut *store, fty)));
             }
             if mod_name == LINUX_MODULE {
                 return linker
