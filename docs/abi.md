@@ -279,7 +279,8 @@ Each thread has a kernel block: 128 bytes of linear memory, 16-byte aligned, thr
 | 24 | 8 | `frame_buf_top` | instrumented code; the kernel resets it |
 | 32 | 8 | `fork_result` | the kernel |
 | 40 | 4 | `sig_depth`: number of signal handlers running on this thread. **v2.** | libc |
-| 44 | 84 | reserved, zero | |
+| 44 | 20 | reserved, zero | |
+| 64 | 64 | scratch | the thread's own code. The kernel reads or writes it only when a syscall argument points there. A translated RISC-V executable builds `rt_sigaction`'s structures in it ([16.6](#166-signals)); libc does not use it. |
 
 - The block is ordinary writable memory. The kernel keeps its own copy of everything it relies on and treats what it reads from the block as a hint. A program that corrupts its block can only break itself.
 - The three `frame_buf` fields are zero until the thread's first `fork`.
@@ -472,6 +473,7 @@ When the kernel resumes a thread whose `state` is *running* and that has an unbl
 - Binaries carry no compiled-in loop-poll instructions.
 - In a position-independent module other than libc, `__submilli_signal_poll` is the import `env.__submilli_signal_poll` (`() -> ()`). `postlink` appends that import when the module lacks it, and the kernel's dynamic linker binds it directly to libc's exported Wasm function so no host frame sits under a handler.
 - RV64 code has no Wasm safepoints. The kernel calls `__submilli_signal_poll` on its behalf when an `ecall` returns and when a time slice ends, if `signal_pending` is set.
+- A translated RISC-V executable ([section 16](#16-risc-v-executables)) has no `__submilli_signal_poll`. Its generated code is polled at the same two kinds of place and delivers the signal itself ([16.6](#166-signals)).
 - **Known limit:** a handler that jumps back into the very function it interrupted is caught only where the compiler already expected a jump, because a loop with no calls is not inside any `try_table`.
 
 Measured on 2026-11-28 (`spikes/poll-gate-cost`, macOS arm64, extra retired instructions relative to an unpolled binary across nine busybox and six Python workloads):
@@ -801,8 +803,9 @@ The translated module is an ordinary ABI v2 static image with the header `major 
 
 | | |
 |---|---|
-| Imports | `submilli.memory`, `submilli.__kernel_block`, and `linux.SYS_*` as below. No dyncall gates, no `env` imports. |
-| Exports | `_start`; `__stack_pointer` (`sp`, `x2`) and `__tls_base` (`tp`, `x4`); the whole register file as mutable globals `rv64.x1`..`rv64.x31`, `rv64.f0`..`rv64.f31`, `rv64.fcsr`, `rv64.pc`, `rv64.reserved_addr`, `rv64.reserved_value`, `rv64.child_sp` |
+| Imports | `submilli.memory`, `submilli.__kernel_block`, and `linux.SYS_*` as below. Every module imports `SYS_mprotect`, `SYS__syscall`, `SYS_rt_sigaction`, `SYS_rt_sigreturn` and `SYS_sigdeliver`, whatever the program calls. No dyncall gates, no `env` imports. |
+| Exports | `_start`; `__stack_pointer` (`sp`, `x2`) and `__tls_base` (`tp`, `x4`); the whole register file as mutable globals `rv64.x1`..`rv64.x31`, `rv64.f0`..`rv64.f31`, `rv64.fcsr`, `rv64.pc`, `rv64.reserved_addr`, `rv64.reserved_value`, `rv64.child_sp`. No `__submilli_signal_poll` ([16.6](#166-signals)). |
+| Table | one slot per two bytes of code, holding the function that contains that address, and one slot after them for the address a signal handler returns to |
 | Data | passive segments only, copied in by `_start` |
 
 Guest addresses are linear-memory addresses, unchanged: a pointer in the program is the address the kernel sees.
@@ -811,7 +814,7 @@ Guest addresses are linear-memory addresses, unchanged: a pointer in the program
 
 riscv64 Linux uses the generic syscall numbers this ABI is built on, so an `ecall` is one import call with `a0`..`a5` as arguments and the result in `a0`.
 
-- **An `ecall` whose number is a constant calls the typed import** `linux.SYS_<name>`, with each argument narrowed to the import's parameter type. The number is constant when the last write to `a7` before the `ecall`, in straight-line code, loads an immediate, which is how libc's own wrappers are compiled.
+- **An `ecall` whose number is a constant calls the typed import** `linux.SYS_<name>`, with each argument narrowed to the import's parameter type. The number is constant when the last write to `a7` before the `ecall`, in straight-line code, loads an immediate, which is how libc's own wrappers are compiled. The generated code still compares `a7` with that constant, because an `ecall` can be entered on its own (a restarted call, [16.6](#166-signals)), and takes the next path when they differ.
 - **Any other `ecall` calls `linux.SYS__syscall`** ([5.3](#53-imports-that-are-not-linux-syscalls)): libc's `syscall()` function and its cancellation-point wrapper take the number as an argument. The number can be `clone`'s, so `syscall(SYS_clone, SIGCHLD, 0)` is a `fork`, as on Linux, and the generated code treats every such call as one that may have created a process ([16.5](#165-fork)).
 - A syscall the kernel does not implement returns `-ENOSYS`, as on Linux.
 
@@ -822,7 +825,8 @@ Differences a program can observe, beyond those of [section 5.4](#54-differences
 | `clone` with `CLONE_VM \| CLONE_VFORK` and without `CLONE_THREAD` | creates a process as `fork` does, and the child starts on the stack the call names. The child's memory is a copy: its stores are not seen by the parent, and the parent is not held until the child calls `execve` or `_exit`. musl's `posix_spawn`, `system` and `popen` are built on this call and report the child's failure through a pipe, so they behave as on Linux. |
 | `clone3` | as for a WebAssembly program ([5.4](#54-differences-from-linux)). A call that names a stack for the child fails with `ENOSYS`, so a C library that tries `clone3` first for its `vfork`-style call repeats it with `clone`. |
 | `clone` with `CLONE_THREAD` | fails with `ENOSYS`: `pthread_create` returns `EAGAIN`. Threads are not available to a RISC-V executable in this version. |
-| `rt_sigaction` with a handler | is accepted, but the handler is never called and the signal stays pending, so blocking calls keep failing with `EINTR`. Default actions and `SIG_IGN` work. Signal handlers are not available to a RISC-V executable in this version. |
+| `rt_sigaction` | takes riscv64's `struct sigaction` (handler, flags, 8-byte mask; no restorer), which the module converts to and from the kernel's ([10.5](#105-structures-and-constants)). A pointer that is not readable or writable ends the process with `SIGSEGV` where Linux returns `EFAULT`. |
+| `rt_sigreturn` | takes no argument, as on Linux: the frame is the one at `sp` ([16.6](#166-signals)). |
 
 ### 16.4 Process start
 
@@ -840,9 +844,49 @@ There is no frame buffer and no `postlink` step. Between two functions the progr
 2. Generated code checks the state after every `ecall` that may have created a process: `clone`, `clone3`, and every `ecall` whose number is only known at run time. Seeing *unwinding*, it returns to its caller, and so does each caller, until `_start` returns to the kernel. The address to continue at is in `rv64.pc`.
 3. The kernel copies the process and calls `_start` in both. Seeing *rewinding*, `_start` sets the state to *running*, puts `fork_result` in `a0`, and continues at `rv64.pc`.
 
-[Section 8.3](#83-when-fork-is-refused) applies unchanged.
+[Section 8.3](#83-when-fork-is-refused) applies, except for its second row: `fork` works inside a signal handler, as on Linux. The module never raises `sig_depth`, because a handler leaves nothing on the native stack either ([16.6](#166-signals)).
 
-### 16.6 Backtraces
+### 16.6 Signals
+
+The program's libc knows nothing of `signal_pending`, `SYS_sigdeliver` or the frame of [section 10](#10-signals). The translated module does that part, and what the program sees is what Linux does on riscv64.
+
+**Where a signal is taken.** At the places of [10.2](#102-polling-and-engine-safepoints):
+
+| Place | What the generated code does |
+|---|---|
+| after every `ecall` | checks `signal_pending` and the restart code |
+| at loop headers and function entries | nothing on the fast path. When the engine's preemption check finds a poll requested, it branches to code of the function that stores the registers the function holds and delivers |
+
+**Delivery.** The module calls `SYS_sigdeliver(sp)`. The kernel chooses the signal and the stack and writes its frame ([10.5](#105-structures-and-constants)). Directly below it the module writes Linux's riscv64 `struct rt_sigframe`, 1088 bytes:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 128 | `siginfo_t` |
+| 128 | 8 | `uc_flags`: 0 |
+| 136 | 8 | `uc_link`: null |
+| 144 | 24 | `uc_stack`: the alternate stack |
+| 168 | 128 | `uc_sigmask`: the mask to return to in the first 8 bytes, then zeros |
+| 304 | 256 | `uc_mcontext.__gregs`: `pc`, then `x1`..`x31` |
+| 560 | 256 | `uc_mcontext.__fpregs`: `f0`..`f31` |
+| 816 | 4 | `fcsr` |
+| 1076 | 12 | zero: no further register state follows |
+
+The handler then runs with `a0` the signal number, `a1` the `siginfo`, `a2` the `ucontext`, `sp` the frame, and `ra` an address that is not code. All three arguments are passed whether or not the handler was installed with `SA_SIGINFO`.
+
+**Return.** A handler that returns jumps to that address, and the module does what `rt_sigreturn` does; a handler may also issue `rt_sigreturn` itself. The frame is the one at `sp`. The signal mask comes from `uc_sigmask`, and **every register is loaded from the frame**, `pc` included. A handler that changes them in its `ucontext` changes where and with what the interrupted code continues, which is how the Go runtime preempts a goroutine. If another signal is deliverable under the restored mask, it is delivered before the interrupted code continues.
+
+**Restart.** When a system call returns the restart code ([5.5](#55-the-restart-code)), the frame's `pc` is the address of the `ecall` and its `a0` is the call's first argument, so the call is made again when the handler returns. The restart code never reaches the program.
+
+**No nesting on the native stack.** Delivery and return only change registers; the handler runs from the same loop as all other guest code. `siglongjmp` out of a handler therefore needs nothing from the module, and `fork` in a handler works ([16.5](#165-fork)).
+
+Differences from Linux:
+
+- A signal caused by a fault always takes its default action ([10.1](#101-what-the-kernel-does-itself)), so a handler for `SIGSEGV`, `SIGBUS`, `SIGILL` or `SIGFPE` does not run for a fault of the program's own.
+- Two frames go on the stack, 1488 bytes together. `MINSIGSTKSZ` is 2048, as on Linux.
+- `rt_sigreturn` does not apply a `uc_stack` that the handler changed.
+- The `ucontext` carries no state beyond RV64GC, because the program has none ([16.1](#161-what-is-accepted)).
+
+### 16.7 Backtraces
 
 A crash report and `SYS_backtrace` show one frame per RISC-V function, named from the ELF symbol table (`sub_<address>` in a stripped file). If the file has DWARF, frames carry the source file and line of the RISC-V instruction.
 

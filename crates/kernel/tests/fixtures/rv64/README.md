@@ -10,15 +10,18 @@ are: it translates each one ahead of time into an ABI v2 module (`docs/abi.md` s
 | `torture.elf` | `torture.c` | integer and floating-point arithmetic, jump tables, calls through pointers, `setjmp`/`longjmp`, the heap, atomics, thread-local storage |
 | `exceptions.elf` | `exceptions.cpp` | C++ exceptions: the unwinder returns to addresses the caller did not expect |
 | `process.elf` | `process.c` | `fork`, `clone` through `syscall()`, `posix_spawn`/`system`/`popen`, `execv`, a stack overflow; static-PIE |
+| `signals.elf` | `signals.c` | signal handlers: the `siginfo` and `ucontext` arguments, masks, nesting, `sigaltstack`, `siglongjmp`; a handler that interrupts a sleep, a blocked `read` (with and without `SA_RESTART`), a loop and a chain of tail calls; `fork` in a handler; a handler that rewrites `pc` and other registers in its `ucontext` |
 | `crash.elf` | `crash.c` | a wild store, for the crash report |
 
 `torture.expected` and `exceptions.expected` are the output of a native build of the same
 source (`cc -O2 torture.c -lm`, run as `RV64_MODE=fixture ./a.out one two`; `c++ -std=c++17 -O2
-exceptions.cpp`). `process.expected` was checked by hand against the source; it ends with the exit status.
+exceptions.cpp`). `process.expected` and `signals.expected` were checked by hand against the
+source; the first ends with the exit status. `signals.c` reads registers from the riscv64
+`ucontext`, so it has no native build on another architecture.
 
 ## Rebuilding
 
-`./build.sh` needs only Zig 0.16.0. All four binaries are stripped, and a rebuild with the same
+`./build.sh` needs only Zig 0.16.0. All five binaries are stripped, and a rebuild with the same
 Zig reproduces them bit for bit. After a rebuild, update `sha256` and `size` for each binary in
 `../manifest.json` and run `python3 scripts/check-fixtures.py`.
 `scripts/rebuild-fixtures.py` rebuilds the WebAssembly fixtures only and leaves these alone.

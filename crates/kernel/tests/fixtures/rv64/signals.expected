@@ -1,0 +1,54 @@
+handler got signal 10
+siginfo names it 1
+sent with tkill 1
+sent by us 1
+saved sp is just above the handler 1
+saved pc is set 1
+not on an alternate stack 1
+raise returned
+sigaction reports the handler 1
+sigaction reports the mask 1
+sigaction reports the flags 1
+blocked signal is pending 1
+in handler: USR1 blocked 1
+in handler: USR2 blocked by sa_mask 1
+in handler: TERM blocked 0
+after: USR1 blocked 0
+after: USR2 blocked 0
+handler left USR2 blocked 1
+outer handler begins
+  inner handler
+outer handler ends
+sigaltstack 0
+plain handler on the alternate stack 0
+SA_ONSTACK handler on the alternate stack 1
+kernel says on the stack 1
+changing it fails 1
+plain handler on the alternate stack 1
+after: on the stack 0
+jumped out of a handler with 10
+USR1 blocked 0
+jumped out of a loop with 12
+USR2 blocked 0
+sleep failed with EINTR 1
+handler ran 1
+woke early 1
+SA_RESTART, inline: read restarted and got 120
+  handler ran 1
+SA_RESTART, libc: read restarted and got 120
+  handler ran 1
+no SA_RESTART, inline: read failed with EINTR 1
+  the next read gets 120
+  handler ran 1
+no SA_RESTART, libc: read failed with EINTR 1
+  the next read gets 120
+  handler ran 1
+loop interrupted 1
+its registers survived 1
+tail calls return 2
+tail calls interrupted 1
+fork in a handler: child exited with 9
+landed with a0 1234
+landed with fa0 times two 5
+USR1 blocked 0
+done

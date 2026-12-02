@@ -222,13 +222,14 @@ impl Program {
     /// block the `ecall` ends loads a constant. `None` for an `ecall` whose number is computed
     /// (libc's `syscall()` and its cancellation-point wrapper take it as an argument).
     ///
-    /// A block of an ordinary function copy is only ever entered at its start, so the constant
-    /// holds there. A twin can be entered at the `ecall` itself and has to check.
+    /// The constant is what straight-line code leaves in `a7`. An `ecall` is also an entry point
+    /// of its function (a call that a signal interrupted is restarted there, `docs/abi.md`
+    /// §16.6), so generated code compares `a7` with it before relying on it.
     pub fn syscall_sites(&self) -> BTreeMap<u64, Option<u32>> {
         const A7: u8 = 17;
         let mut sites = BTreeMap::new();
         for index in 0..self.functions.len() {
-            for block in self.blocks(index, false) {
+            for block in self.split(index, false, false) {
                 let (Term::Ecall { .. }, Some((&(pc, _), before))) = (block.term, block.insts.split_last()) else {
                     continue;
                 };
@@ -246,7 +247,12 @@ impl Program {
 
     /// Decodes function `index` into basic blocks, sorted by address. With `every_instruction`,
     /// each instruction is a block of its own, so the function can be entered at any of them.
+    /// An `ecall` always starts a block: it is where a restarted system call re-enters.
     pub fn blocks(&self, index: usize, every_instruction: bool) -> Vec<Block> {
+        self.split(index, every_instruction, true)
+    }
+
+    fn split(&self, index: usize, every_instruction: bool, at_ecalls: bool) -> Vec<Block> {
         let Some(func) = self.functions.get(index) else { return Vec::new() };
         let mut insts = Vec::new();
         let mut pc = func.start;
@@ -271,6 +277,9 @@ impl Program {
             let next = pc.saturating_add(u64::from(inst.len));
             let term = classify(pc, &inst, pair_target(prev, &inst));
             prev = Some((pc, inst));
+            if at_ecalls && inst.op == Op::Ecall {
+                leaders.insert(pc);
+            }
             match term {
                 Term::Fall { .. } => continue,
                 Term::Branch { taken: target, .. } | Term::Jump { target, .. }

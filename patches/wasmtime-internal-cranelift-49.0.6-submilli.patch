@@ -74,7 +74,7 @@ index 3abf843..037442e 100644
          && heap.memory.minimum_byte_size().unwrap_or(u64::MAX) <= memory_reservation
          && !heap.memory.memory_may_move(&memory_tunables)
 diff --git a/src/compiler.rs b/src/compiler.rs
-index 980a498..fb02659 100644
+index 980a498..abbffed 100644
 --- a/src/compiler.rs
 +++ b/src/compiler.rs
 @@ -62,6 +62,10 @@ struct CompilerContext {
@@ -96,7 +96,7 @@ index 980a498..fb02659 100644
          }
      }
  }
-@@ -609,6 +614,131 @@ impl wasmtime_environ::Compiler for Compiler {
+@@ -609,6 +614,139 @@ impl wasmtime_environ::Compiler for Compiler {
          })
      }
  
@@ -204,8 +204,16 @@ index 980a498..fb02659 100644
 +                }
 +            }
 +
++            // A function that takes signal polls itself gets the one its entry
++            // check finds requested in a block of its own.
++            let entry_poll = source
++                .takes_signal_poll(def_func_index)
++                .then(|| builder.create_block());
++            func_env.signal_poll_block = entry_poll;
 +            func_env.before_translate_function(&mut builder)?;
-+            let mut foreign_cx = crate::foreign::ForeignCx::new(&mut builder, &mut func_env, params);
++            func_env.signal_poll_block = None;
++            let mut foreign_cx =
++                crate::foreign::ForeignCx::new(&mut builder, &mut func_env, params, entry_poll);
 +            source.translate(def_func_index, &mut foreign_cx)?;
 +            func_env.after_translate_function(&mut builder)?;
 +            builder.finalize(crate::translate::TargetEnvironment::target_config(&func_env));
@@ -228,7 +236,7 @@ index 980a498..fb02659 100644
      fn compile_trampoline(
          &self,
          translation: Option<&ModuleTranslation<'_>>,
-@@ -1704,13 +1834,15 @@ impl FunctionCompiler<'_> {
+@@ -1704,13 +1842,15 @@ impl FunctionCompiler<'_> {
  
          if let Some((body, tunables)) = body_and_tunables {
              let data = body.get_binary_reader();
@@ -253,10 +261,10 @@ index 980a498..fb02659 100644
          if isa.flags().unwind_info() {
 diff --git a/src/foreign.rs b/src/foreign.rs
 new file mode 100644
-index 0000000..d3f90dd
+index 0000000..67d764c
 --- /dev/null
 +++ b/src/foreign.rs
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,293 @@
 +//! submilli: function bodies supplied as Cranelift IR by a non-Wasm frontend.
 +//!
 +//! A module compiled this way is still a Wasm module to everything outside
@@ -310,6 +318,16 @@ index 0000000..d3f90dd
 +        let _ = index;
 +        None
 +    }
++
++    /// Whether function `index` answers a signal poll the Store requested
++    /// itself. The engine then never calls the module's
++    /// `__submilli_signal_poll` from this function's epoch checks: the check
++    /// at function entry branches to [`ForeignCx::entry_poll`], and each loop
++    /// header to the block given to [`ForeignCx::loop_header_with_poll`].
++    fn takes_signal_poll(&self, index: DefinedFuncIndex) -> bool {
++        let _ = index;
++        false
++    }
 +}
 +
 +/// The object `CodeBuilder::compile_module_with_foreign_code` expects.
@@ -322,6 +340,7 @@ index 0000000..d3f90dd
 +    env: &'a mut FuncEnvironment<'e>,
 +    params: SmallVec<[Value; 4]>,
 +    srcloc: ir::SourceLoc,
++    entry_poll: Option<ir::Block>,
 +}
 +
 +impl<'a, 'f, 'e> ForeignCx<'a, 'f, 'e> {
@@ -329,13 +348,23 @@ index 0000000..d3f90dd
 +        builder: &'a mut FunctionBuilder<'f>,
 +        env: &'a mut FuncEnvironment<'e>,
 +        params: SmallVec<[Value; 4]>,
++        entry_poll: Option<ir::Block>,
 +    ) -> Self {
 +        Self {
 +            builder,
 +            env,
 +            params,
 +            srcloc: ir::SourceLoc::default(),
++            entry_poll,
 +        }
++    }
++
++    /// The block the function-entry epoch check branches to when the Store
++    /// requested a signal poll. `Some` exactly when the source said it
++    /// [takes the poll](ForeignFunctionSource::takes_signal_poll) for this
++    /// function. The block has no parameters, and the source must fill it.
++    pub fn entry_poll(&self) -> Option<ir::Block> {
++        self.entry_poll
 +    }
 +
 +    /// The function's Wasm-level parameters, in order.
@@ -475,6 +504,15 @@ index 0000000..d3f90dd
 +        self.env.translate_loop_header(self.builder);
 +    }
 +
++    /// As [`Self::loop_header`], for a function that takes signal polls
++    /// itself: when the Store requested one, control goes to `on_poll`, a
++    /// block of the caller's without parameters that the caller fills.
++    pub fn loop_header_with_poll(&mut self, on_poll: ir::Block) {
++        let saved = self.env.signal_poll_block.replace(on_poll);
++        self.env.translate_loop_header(self.builder);
++        self.env.signal_poll_block = saved;
++    }
++
 +    /// Copies `len` bytes at offset `src` of passive data segment `segment`
 +    /// to address `dst` of linear memory `memory`, as `memory.init` does.
 +    pub fn memory_init(
@@ -521,7 +559,7 @@ index 0000000..d3f90dd
 +    }
 +}
 diff --git a/src/func_environ.rs b/src/func_environ.rs
-index 96a17cc..9af9d96 100644
+index 96a17cc..21673d6 100644
 --- a/src/func_environ.rs
 +++ b/src/func_environ.rs
 @@ -35,14 +35,14 @@ use wasmparser::{
@@ -547,7 +585,7 @@ index 96a17cc..9af9d96 100644
  };
  use wasmtime_environ::{FUNCREF_INIT_BIT, FUNCREF_MASK};
  
-@@ -238,6 +238,14 @@ pub struct FuncEnvironment<'module_environment> {
+@@ -238,6 +238,19 @@ pub struct FuncEnvironment<'module_environment> {
      /// Module-relative byte offset of the current function body's start.
      func_body_offset: u64,
  
@@ -559,10 +597,15 @@ index 96a17cc..9af9d96 100644
 +    /// defined/exported or imported, if present in this module.
 +    signal_poll_func: Option<FuncIndex>,
 +
++    /// Where an epoch check sends control when the Store requested a signal
++    /// poll, in a function that answers the poll itself instead of having
++    /// `__submilli_signal_poll` called for it (see `foreign`).
++    pub(crate) signal_poll_block: Option<ir::Block>,
++
      /// Cached alias regions for alias analysis.
      pub(crate) alias_regions: AliasRegions<VMOffsets<u8>>,
  }
-@@ -267,6 +275,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -267,6 +280,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
  
          let isa = compiler.isa();
          let offsets = VMOffsets::new(isa.pointer_bytes(), &translation.module);
@@ -570,12 +613,13 @@ index 96a17cc..9af9d96 100644
          Self {
              key,
              isa,
-@@ -308,11 +317,55 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -308,11 +322,56 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
  
              branch_hints,
              func_body_offset,
 +            func_index,
 +            signal_poll_func,
++            signal_poll_block: None,
  
              alias_regions: AliasRegions::new(offsets),
          }
@@ -626,7 +670,7 @@ index 96a17cc..9af9d96 100644
      /// Consume the branch hint for the instruction at module-relative `offset`
      /// (i.e. `builder.srcloc().bits()`), if any. The lazy decoder only moves
      /// forward, making this O(n) over a function body.
-@@ -477,6 +530,40 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -477,6 +536,40 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
          }
      }
  
@@ -667,7 +711,7 @@ index 96a17cc..9af9d96 100644
      /// Build the `MemFlags` for accessing a passive element segment's runtime
      /// `ValRaw` storage: little-endian, tagged with the `ElementSegment` region.
      fn element_segment_memflags(&mut self, func: &mut Function) -> ir::MemFlagsData {
-@@ -867,10 +954,76 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -867,10 +960,92 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
  
          let new_epoch = self.builtin_functions.new_epoch(builder.func);
          let vmctx = self.vmctx_val(&mut builder.cursor());
@@ -678,6 +722,22 @@ index 96a17cc..9af9d96 100644
          let call = builder.ins().call(new_epoch, &[vmctx]);
 -        let new_deadline = *builder.func.dfg.inst_results(call).first().unwrap();
 +        let raw_deadline = *builder.func.dfg.inst_results(call).first().unwrap();
++
++        if let Some(poll_block) = self.signal_poll_block {
++            // The function takes the poll itself: with the request bit set,
++            // control goes to its block, which it fills and seals.
++            let new_deadline = builder.ins().band_imm_u(raw_deadline, i64::MAX);
++            builder.def_var(self.epoch_deadline_var, new_deadline);
++            let want_poll = builder
++                .ins()
++                .icmp_imm_s(IntCC::SignedLessThan, raw_deadline, 0);
++            builder
++                .ins()
++                .brif(want_poll, poll_block, &[], continuation_block, &[]);
++            builder.seal_block(continuation_block);
++            builder.switch_to_block(continuation_block);
++            return;
++        }
 +
 +        if let (Some(cur_func), Some(poll_func_idx)) = (self.func_index, self.signal_poll_func) {
 +            if cur_func != poll_func_idx {
@@ -747,7 +807,7 @@ index 96a17cc..9af9d96 100644
          builder.def_var(self.epoch_deadline_var, new_deadline);
          builder.ins().jump(continuation_block, &[]);
          builder.seal_block(continuation_block);
-@@ -3733,9 +3886,9 @@ impl FuncEnvironment<'_> {
+@@ -3733,9 +3908,9 @@ impl FuncEnvironment<'_> {
          } = op
          {
              if bytes <= INLINE_COPY_MAX_BYTES {
@@ -760,7 +820,7 @@ index 96a17cc..9af9d96 100644
                  return Ok(());
              }
          }
-@@ -4644,33 +4797,26 @@ impl FuncEnvironment<'_> {
+@@ -4644,33 +4819,26 @@ impl FuncEnvironment<'_> {
      /// greedily with the widest convenient access (`i8x16` down to `i8`). Every
      /// chunk is loaded before any is stored, so overlapping ranges keep `memmove`
      /// semantics. The caller has already bounds-checked the range.

@@ -39,6 +39,9 @@ impl ForeignFunctionSource for GuestCode {
             0 => lower::start_function(cx, &self.layout, &self.segments),
             1 => lower::enter_function(cx, &self.layout),
             2 => lower::unknown_function(cx),
+            3 => lower::deliver_function(cx, &self.layout),
+            4 => lower::sigreturn_function(cx, &self.layout),
+            5 => lower::sigaction_function(cx, &self.layout),
             n => {
                 let guest = n.saturating_sub(SYNTHETIC_FUNCS as usize);
                 match guest.checked_sub(self.program.functions.len()) {
@@ -50,6 +53,12 @@ impl ForeignFunctionSource for GuestCode {
                 }
             }
         }
+    }
+
+    /// Guest code delivers signals itself (`lower::signal`): a handler is entered by changing
+    /// the registers, which only the function that holds them can do.
+    fn takes_signal_poll(&self, index: DefinedFuncIndex) -> bool {
+        index.index() >= SYNTHETIC_FUNCS as usize
     }
 
     fn srcloc_range(&self, index: DefinedFuncIndex) -> Option<(u32, u32)> {

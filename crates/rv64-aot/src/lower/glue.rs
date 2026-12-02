@@ -2,7 +2,7 @@
 //! keeps guest code running, and the target of jumps to nowhere.
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{I32, I64};
+use cranelift_codegen::ir::types::{F64, I32, I64};
 use cranelift_codegen::ir::{self, InstBuilder, MemFlagsData, Value};
 use cranelift_frontend::Variable;
 use wasmos_abi::kernel_block;
@@ -14,6 +14,7 @@ use crate::envelope::PAGE;
 
 /// Kernel block fields (`docs/abi.md` §6), in the types the code generator takes them in.
 pub(super) const KB_STATE: u32 = kernel_block::STATE_OFFSET as u32;
+pub(super) const KB_SIGNAL_PENDING: u32 = kernel_block::SIGNAL_PENDING_OFFSET as u32;
 const KB_FORK_RESULT: u32 = kernel_block::FORK_RESULT_OFFSET as u32;
 const STATE_RUNNING: i64 = kernel_block::STATE_RUNNING as i64;
 pub(super) const STATE_UNWINDING: i64 = kernel_block::STATE_UNWINDING as i64;
@@ -154,16 +155,33 @@ fn skip_to_zero(cx: &mut ForeignCx<'_, '_, '_>, cursor: Variable, step: i64) {
 }
 
 fn load_word(cx: &mut ForeignCx<'_, '_, '_>, addr: Value) -> Value {
-    match cx.heap_addr(Layout::MEMORY, addr, 0, 8) {
-        Some((native, flags)) => cx.builder.ins().load(I64, flags, native, 0),
-        None => unreachable_value(cx),
-    }
+    load(cx, I64, addr, 0)
 }
 
 fn store_word(cx: &mut ForeignCx<'_, '_, '_>, addr: Value, word: Value) {
-    match cx.heap_addr(Layout::MEMORY, addr, 0, 8) {
+    store(cx, addr, 0, word);
+}
+
+/// Loads a `ty` from guest address `addr + offset`, through the engine's bounds check.
+pub(super) fn load(cx: &mut ForeignCx<'_, '_, '_>, ty: ir::Type, addr: Value, offset: u32) -> Value {
+    match cx.heap_addr(Layout::MEMORY, addr, offset, ty.bytes() as u8) {
+        Some((native, flags)) => cx.builder.ins().load(ty, flags, native, 0),
+        None => {
+            unreachable_value(cx);
+            match ty {
+                F64 => cx.builder.ins().f64const(0.0),
+                _ => cx.builder.ins().iconst(ty, 0),
+            }
+        }
+    }
+}
+
+/// Stores `value` at guest address `addr + offset`, through the engine's bounds check.
+pub(super) fn store(cx: &mut ForeignCx<'_, '_, '_>, addr: Value, offset: u32, value: Value) {
+    let size = cx.builder.func.dfg.value_type(value).bytes() as u8;
+    match cx.heap_addr(Layout::MEMORY, addr, offset, size) {
         Some((native, flags)) => {
-            cx.builder.ins().store(flags, word, native, 0);
+            cx.builder.ins().store(flags, value, native, 0);
         }
         None => {
             unreachable_value(cx);

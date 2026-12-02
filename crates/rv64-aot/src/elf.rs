@@ -19,9 +19,10 @@ pub const MIN_IMAGE_START: u64 = 0x1_0000;
 /// later computation on addresses clear of overflow.
 pub const MAX_IMAGE_END: u64 = 1 << 40;
 /// Largest distance from the first to the last code byte: just under 32 MiB. The module's
-/// function table has one slot per two bytes of it, and the kernel allows a table fewer than
-/// `DYN_BASE` slots (`docs/abi.md` §12).
-pub const MAX_TEXT_SPAN: u64 = wasmos_abi::DYN_BASE.saturating_sub(2).saturating_mul(2);
+/// function table has one slot per two bytes of it and one more for the address a signal
+/// handler returns to, and the kernel allows a table fewer than `DYN_BASE` slots
+/// (`docs/abi.md` §12).
+pub const MAX_TEXT_SPAN: u64 = wasmos_abi::DYN_BASE.saturating_sub(3).saturating_mul(2);
 
 #[derive(Debug)]
 pub struct Segment {

@@ -122,6 +122,13 @@ fn fork_clone_spawn_exec_and_stack_overflow() {
 }
 
 #[test]
+fn signal_handlers_run_as_they_do_on_linux() {
+    let os = os_with(None, &[("signals", "rv64/signals.elf")]);
+    let actual = run(&os, &["/bin/signals"], &[]);
+    assert_eq!(actual, format!("{}status 0\n", expected("rv64/signals.expected")));
+}
+
+#[test]
 fn a_wasm_shell_runs_and_pipes_riscv64_programs() {
     let os = os_with(None, &[("torture", "rv64/torture.elf"), ("process", "rv64/process.elf")]);
     let script = "torture a | head -n 1; process echo from the shell; echo \"exit $?\"";

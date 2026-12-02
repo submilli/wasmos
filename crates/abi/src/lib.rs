@@ -206,6 +206,10 @@ pub mod kernel_block {
     pub const FRAME_BUF_TOP_OFFSET: u64 = 24;
     pub const FORK_RESULT_OFFSET: u64 = 32;
     pub const SIG_DEPTH_OFFSET: u64 = 40;
+    /// Scratch for the thread's own code (`docs/abi.md` §6): the kernel reads and writes it
+    /// only as the memory a syscall argument points at.
+    pub const SCRATCH_OFFSET: u64 = 64;
+    pub const SCRATCH_BYTES: u64 = 64;
 
     pub const STATE_RUNNING: u32 = 0;
     pub const STATE_UNWINDING: u32 = 1;

@@ -18,9 +18,11 @@ mod control;
 mod fp;
 mod glue;
 mod ops;
+mod signal;
 mod syscall;
 
 pub use glue::{enter_function, start_function, unknown_function};
+pub use signal::{deliver_function, sigaction_function, sigreturn_function};
 
 use std::collections::BTreeMap;
 
@@ -51,6 +53,23 @@ pub struct SyscallImport {
 /// too, down to the kernel: the `fork` unwind. No `jalr` produces it, because `jalr` clears
 /// bit 0 of its target.
 pub const UNWOUND: u64 = 1;
+
+/// What signal delivery uses (`signal`, `docs/abi.md` §16.6).
+#[derive(Clone, Copy, Debug)]
+pub struct SignalLayout {
+    /// Imported `linux.SYS_sigdeliver`.
+    pub sigdeliver: Option<u32>,
+    pub rt_sigreturn: Option<SyscallImport>,
+    pub rt_sigaction: Option<SyscallImport>,
+    /// `__rv64_signal(pc)`: starts a handler if a signal is waiting for one.
+    pub deliver_func: u32,
+    /// `__rv64_sigreturn`: leaves a handler.
+    pub return_func: u32,
+    /// `__rv64_sigaction`: `rt_sigaction` with riscv64's `struct sigaction`.
+    pub action_func: u32,
+    /// The return address a handler is given. Its table slot holds `return_func`.
+    pub return_addr: u64,
+}
 
 /// Where everything the generated code refers to sits in the module.
 #[derive(Clone, Debug)]
@@ -83,6 +102,7 @@ pub struct Layout {
     /// `mprotect` import so that a stack overflow faults.
     pub stack_guard: u64,
     pub mprotect: Option<SyscallImport>,
+    pub signals: SignalLayout,
 }
 
 impl Layout {
@@ -97,7 +117,7 @@ impl Layout {
     /// The value that `lr` loaded.
     pub const RESERVED_VALUE: u32 = 66;
     /// Set to the address after an `ecall` before the host is called. The host may change it
-    /// to redirect the guest (signal delivery, `rt_sigreturn`, a cloned thread's first step).
+    /// to redirect the guest (a cloned thread's first step).
     pub const PC: u32 = 67;
     /// The module's own globals are `FIRST_DEFINED_GLOBAL..GLOBAL_END`.
     pub const FIRST_DEFINED_GLOBAL: u32 = 1;
@@ -143,6 +163,10 @@ pub(crate) struct Lower<'l, 'a, 'f, 'e> {
     ir_blocks: BTreeMap<u64, (usize, ir::Block)>,
     /// Whether this is the enter-anywhere copy of the function.
     twin: bool,
+    /// Signal polls at loop headers, filled in once the function's own blocks are: the block
+    /// the engine's check branches to, the address of the loop header, and the registers to
+    /// store there.
+    polls: Vec<(ir::Block, u64, RegSet)>,
 }
 
 /// Builds guest function `index`, or with `twin` its enter-anywhere copy.
@@ -170,11 +194,13 @@ pub fn guest_function(
         .enumerate()
         .map(|(i, b)| (b.start, (i, cx.builder.create_block())))
         .collect();
-    let mut lower = Lower { cx, prog, layout, func, xv, fv, tmp, dispatch_pc, dispatch, ir_blocks, twin };
+    let polls = Vec::new();
+    let mut lower = Lower { cx, prog, layout, func, xv, fv, tmp, dispatch_pc, dispatch, ir_blocks, twin, polls };
     lower.entry(index, &blocks, &flow)?;
     for (i, block) in blocks.iter().enumerate() {
         lower.block(i, block, &flow)?;
     }
+    lower.polls()?;
     lower.cx.builder.seal_all_blocks();
     Ok(())
 }
@@ -332,7 +358,12 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
         let Some(ir_block) = self.ir_block(block.start) else { return Ok(()) };
         self.cx.builder.switch_to_block(ir_block);
         if block.loop_header {
-            self.cx.loop_header();
+            // The engine's preemption check. When it finds a signal poll requested, it
+            // branches to a block that `polls` fills.
+            let poll = self.cx.builder.create_block();
+            self.cx.builder.set_cold_block(poll);
+            self.cx.loop_header_with_poll(poll);
+            self.polls.push((poll, block.start, flow.dirty_in(index)));
         }
         let dirty = flow.dirty_at_end(index);
         let mut insts = block.insts.iter().peekable();

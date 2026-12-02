@@ -14,7 +14,7 @@ use wasmos_abi::{TargetHeader, TARGET_SECTION_NAME};
 use wasmos_rv64_aot::{translate, Error, FINGERPRINT, TARGET_HEADER};
 use wasmtime_environ::wasmparser::{Parser, Payload, TypeRef, Validator, WasmFeatures};
 
-const FIXTURES: [&str; 4] = ["crash", "exceptions", "process", "torture"];
+const FIXTURES: [&str; 5] = ["crash", "exceptions", "process", "signals", "torture"];
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -106,6 +106,25 @@ fn a_system_call_with_a_constant_number_is_a_typed_import() {
     // an argument, which only the generic import can serve.
     assert!(linux.contains("SYS__syscall"), "{linux:?}");
     assert!(!linux.contains("SYS_wait4"), "{linux:?}");
+}
+
+/// A RISC-V libc has no `__submilli_signal_poll`, so the module does what that function does
+/// for a WebAssembly program (`docs/abi.md` section 16.6).
+#[test]
+fn every_module_delivers_signals_itself() {
+    for name in FIXTURES {
+        let shape = shape(&envelope(name));
+        let linux: BTreeSet<&str> = shape.imports.iter().map(|(_, import)| import.as_str()).collect();
+        // Taking a signal, leaving its handler, and `rt_sigaction` in the kernel's layout,
+        // whatever the program itself calls. An `ecall` can be entered with any number in
+        // `a7` (a restarted call re-enters there), so the generic import is always present.
+        for import in ["SYS_sigdeliver", "SYS_rt_sigreturn", "SYS_rt_sigaction", "SYS__syscall"] {
+            assert!(linux.contains(import), "{name}: no {import} in {linux:?}");
+        }
+        // Guest code takes a requested poll where it can store its registers. A function of
+        // this name would be called by the engine instead, from the middle of guest code.
+        assert!(!shape.exports.contains("__submilli_signal_poll"), "{name}");
+    }
 }
 
 #[test]

@@ -2,8 +2,9 @@
 //! where its view of the registers and the module's register file have to agree.
 //!
 //! Inside a function a guest register is an SSA value. The register file (one Wasm global per
-//! register) is only brought up to date at a *sync point*: a call, an `ecall`, and any way out
-//! of the function. Two dataflow problems keep those points cheap:
+//! register) is only brought up to date at a *sync point*: a call, an `ecall`, any way out of
+//! the function, and a signal poll at a loop header, which is a way out that is taken only
+//! when a signal is waiting. Two dataflow problems keep those points cheap:
 //!
 //! - **dirty** (forward, may): registers possibly written since the last sync point. Only these
 //!   are stored at a sync point.
@@ -16,6 +17,8 @@ use crate::decode::{RegSet, A0};
 use crate::program::{Block, Term};
 
 pub struct Flow {
+    /// Registers to store when a signal poll leaves from the start of block `i`.
+    dirty_in: Vec<RegSet>,
     /// Registers to store before block `i`'s terminator leaves or syncs.
     dirty_at_end: Vec<RegSet>,
     /// Registers that must hold a value on entry to block `i`.
@@ -25,6 +28,10 @@ pub struct Flow {
 }
 
 impl Flow {
+    pub fn dirty_in(&self, block: usize) -> RegSet {
+        set_at(&self.dirty_in, block)
+    }
+
     pub fn dirty_at_end(&self, block: usize) -> RegSet {
         set_at(&self.dirty_at_end, block)
     }
@@ -47,6 +54,8 @@ struct Node {
     /// Ends in an indirect jump, which can land on any block.
     indirect: bool,
     ecall: bool,
+    /// A loop header: a signal poll there stores what is dirty on entry to the block.
+    poll: bool,
 }
 
 fn node(block: &Block, index: &BTreeMap<u64, usize>) -> Node {
@@ -63,7 +72,8 @@ fn node(block: &Block, index: &BTreeMap<u64, usize>) -> Node {
         defs |= d;
     }
 
-    let mut node = Node { uses, defs, succs: Vec::new(), leaves: false, indirect: false, ecall };
+    let mut node =
+        Node { uses, defs, succs: Vec::new(), leaves: false, indirect: false, ecall, poll: block.loop_header };
     let mut edge = |addr: u64| match index.get(&addr) {
         Some(&to) => node.succs.push(to),
         None => node.leaves = true,
@@ -138,7 +148,12 @@ pub fn analyze(blocks: &[Block]) -> Flow {
             if node.leaves || node.ecall {
                 out |= set_at(&dirty_at_end, i);
             }
-            let new = node.uses | (out & !node.defs);
+            let mut new = node.uses | (out & !node.defs);
+            if node.poll {
+                // The poll's store reads each of them, so each must hold a value on every path
+                // to the loop, including the ones that never wrote it.
+                new |= set_at(&dirty_in, i);
+            }
             if let Some(slot) = live_in.get_mut(i).filter(|slot| **slot != new) {
                 *slot = new;
                 changed = true;
@@ -154,5 +169,5 @@ pub fn analyze(blocks: &[Block]) -> Flow {
         }
     }
 
-    Flow { dirty_at_end, live_in, live_dispatch }
+    Flow { dirty_in, dirty_at_end, live_in, live_dispatch }
 }
