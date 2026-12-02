@@ -156,8 +156,11 @@ pub enum KernelVmaKind {
     Image,
     /// Initial `argv`/`envp`/`auxv` string area.
     Aux,
-    /// Per-thread kernel block and fork unwind frame buffer (guest must not unmap/reprotect).
+    /// Per-thread kernel block (guest must not unmap/reprotect).
     KernelBlock,
+    /// Per-thread `fork` unwind frame buffer, allocated lazily at the thread's first `fork`
+    /// (guest must not unmap/reprotect; `docs/abi.md` §3, §8.1).
+    ForkFrameBuffer,
     /// Runtime dynamic-linker allocations (`dlopen`, extra TLS, `dladdr` strings).
     Dylink,
 }
@@ -209,9 +212,21 @@ impl Vma {
         self.start.saturating_add(self.len)
     }
 
+    /// Returns `true` for kernel-protected per-thread mappings (`KernelBlock` and
+    /// `ForkFrameBuffer`) that guest memory syscalls must not unmap, reprotect, or overwrite
+    /// (`docs/abi.md` §3).
     #[must_use]
     pub const fn is_kernel_block(&self) -> bool {
-        matches!(self.backing, VmaBacking::Kernel(KernelVmaKind::KernelBlock))
+        matches!(
+            self.backing,
+            VmaBacking::Kernel(KernelVmaKind::KernelBlock | KernelVmaKind::ForkFrameBuffer)
+        )
+    }
+
+    /// Returns `true` iff this VMA is a lazily allocated per-thread `fork` unwind frame buffer.
+    #[must_use]
+    pub const fn is_fork_frame_buffer(&self) -> bool {
+        matches!(self.backing, VmaBacking::Kernel(KernelVmaKind::ForkFrameBuffer))
     }
 
     /// Returns `true` when this VMA is backed by per-process pages (charged to this

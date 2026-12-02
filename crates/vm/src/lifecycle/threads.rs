@@ -2,7 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-use wasmos_abi::kernel_block;
 use wasmos_kernel::mem::GuestMemory;
 use wasmos_kernel::mm::KernelVmaKind;
 use wasmos_kernel::state::ThreadCloneRequest;
@@ -16,7 +15,7 @@ use crate::fault::{
 use crate::loader::{extract_process_globals, instantiate_with_memory};
 use crate::guest_mem::ProcMem;
 use crate::memory::{
-    FORK_FRAME_BUF_BYTES, align_up_pow2, alloc_kernel_vma, free_kernel_vma, init_kernel_block_at,
+    WASM_PAGE_SIZE, align_up_pow2, alloc_kernel_vma, free_kernel_vma, init_kernel_block_at,
 };
 use crate::os::Os;
 use crate::process_vm::{PooledThreadInstance, PostStep, ProcessVm, ThreadVm};
@@ -39,20 +38,13 @@ async fn init_dynamic_cloned_thread(
     os: &Os,
     proc_vm: &mut ProcessVm,
     wasm_tls: u64,
-    frame_buf_start: u64,
+    kb_addr: u64,
     sp_i64: i64,
     boot_ptr: i64,
 ) -> VmResult<ClonedThreadVmInit> {
     let pid = proc_vm.pid;
     let mem = proc_vm.memory;
-    let kb_addr = frame_buf_start;
-    init_kernel_block_at(
-        &mut proc_vm.store,
-        mem,
-        kb_addr,
-        frame_buf_start.saturating_add(kernel_block::BYTES),
-        frame_buf_start.saturating_add(FORK_FRAME_BUF_BYTES),
-    )?;
+    init_kernel_block_at(&mut proc_vm.store, mem, kb_addr)?;
 
     let (stack_pointer, kernel_block_ptr, thread_entry_idx, dso_tls_specs, libc_instance) = {
         let ds = proc_vm
@@ -166,7 +158,7 @@ async fn init_static_cloned_thread(
     linker: &Linker<StoreData>,
     proc_vm: &mut ProcessVm,
     wasm_tls: u64,
-    frame_buf_start: u64,
+    kb_addr: u64,
     sp_i64: i64,
     boot_ptr: i64,
 ) -> VmResult<ClonedThreadVmInit> {
@@ -188,23 +180,16 @@ async fn init_static_cloned_thread(
         }
     };
 
-    let static_kb_addr = frame_buf_start;
     let setup_res: VmResult<u64> = async {
         pooled
             .stack_pointer
             .set(&mut proc_vm.store, Val::I64(sp_i64))
             .map_err(KernelBug::Engine)?;
-        init_kernel_block_at(
-            &mut proc_vm.store,
-            mem,
-            static_kb_addr,
-            frame_buf_start.saturating_add(kernel_block::BYTES),
-            frame_buf_start.saturating_add(FORK_FRAME_BUF_BYTES),
-        )?;
+        init_kernel_block_at(&mut proc_vm.store, mem, kb_addr)?;
         if let Some(g) = pooled.kb_global {
             g.set(
                 &mut proc_vm.store,
-                Val::I64(i64::from_ne_bytes(static_kb_addr.to_ne_bytes())),
+                Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())),
             )
             .map_err(KernelBug::Engine)?;
         }
@@ -239,7 +224,7 @@ async fn init_static_cloned_thread(
     };
 
     Ok(ClonedThreadVmInit {
-        kb_addr: static_kb_addr,
+        kb_addr,
         kb_global: pooled.kb_global,
         extra_tls_vma: None,
         child_fiber,
@@ -254,12 +239,12 @@ fn fail_thread_clone(
     os: &Os,
     proc_vm: &mut ProcessVm,
     parent_tid: i32,
-    reclaim_fb: Option<u64>,
+    reclaim_kb: Option<u64>,
     fault: &GuestFault,
 ) -> Result<(), KernelBug> {
-    if let Some(fb_addr) = reclaim_fb {
+    if let Some(kb_addr) = reclaim_kb {
         let (pid, mem) = (proc_vm.pid, proc_vm.memory);
-        free_kernel_vma(os, &mut proc_vm.store, mem, pid, fb_addr, FORK_FRAME_BUF_BYTES)?;
+        free_kernel_vma(os, &mut proc_vm.store, mem, pid, kb_addr, WASM_PAGE_SIZE)?;
     }
     let mut k = os.lock_kernel()?;
     if let Some(t) = k.threads.get_mut(&parent_tid) {
@@ -295,12 +280,12 @@ pub(crate) async fn spawn_cloned_thread(
         tls
     };
 
-    let frame_buf_start = match alloc_kernel_vma(
+    let kb_addr = match alloc_kernel_vma(
         os,
         &mut proc_vm.store,
         mem,
         pid,
-        FORK_FRAME_BUF_BYTES,
+        WASM_PAGE_SIZE,
         KernelVmaKind::KernelBlock,
     ) {
         Ok((addr, _)) => addr,
@@ -322,7 +307,7 @@ pub(crate) async fn spawn_cloned_thread(
             os,
             &mut proc_vm,
             wasm_tls,
-            frame_buf_start,
+            kb_addr,
             sp_i64,
             req.boot_ptr,
         )
@@ -332,7 +317,7 @@ pub(crate) async fn spawn_cloned_thread(
             os.linker(),
             &mut proc_vm,
             wasm_tls,
-            frame_buf_start,
+            kb_addr,
             sp_i64,
             req.boot_ptr,
         )
@@ -351,7 +336,7 @@ pub(crate) async fn spawn_cloned_thread(
             return finish_process(os, proc_vm, i32::from(signal)).await;
         }
         Err(VmError::Guest(fault)) => {
-            fail_thread_clone(os, &mut proc_vm, parent_tid, Some(frame_buf_start), &fault)?;
+            fail_thread_clone(os, &mut proc_vm, parent_tid, Some(kb_addr), &fault)?;
             return Ok(PostStep::Keep(proc_vm));
         }
     };
@@ -376,7 +361,7 @@ pub(crate) async fn spawn_cloned_thread(
             req.child_tid,
             pid,
             init.kb_addr,
-            Some(frame_buf_start),
+            None,
             init.extra_tls_vma,
             parent_blocked,
             req.clear_child_tid,

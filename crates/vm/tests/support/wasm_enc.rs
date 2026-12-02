@@ -152,9 +152,11 @@ pub(crate) fn encode_wasm_module(
 
     // Section 6: Globals (`__stack_pointer`, `__tls_base`)
     let glob_base = u64::from(import_kernel_block);
+    let init_sp =
+        i64::try_from(mem_min_pages.clamp(2, 6).saturating_mul(0x1_0000)).unwrap_or(0x2_0000);
     let mut globs = Vec::new();
     push_uleb(&mut globs, 2);
-    for init_val in [0x6_0000_i64, 0x1_0000_i64] {
+    for init_val in [init_sp, 0x1_0000_i64] {
         globs.extend_from_slice(&[0x7e, 0x01, 0x42]);
         push_sleb(&mut globs, init_val);
         globs.push(0x0b);

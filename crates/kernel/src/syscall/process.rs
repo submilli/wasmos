@@ -14,29 +14,109 @@ use wasmos_abi::linux::{
     WCONTINUED, WNOHANG, WUNTRACED,
 };
 use wasmos_abi::wire::RUsage;
-use wasmos_abi::{Errno, kernel_block};
+use wasmos_abi::{DEFAULT_FORK_FRAME_BUF_BYTES, Errno, kernel_block};
 
 pub use super::dso_preload::{sys_dladdr, sys_dlclose, sys_dlopen, sys_dlsym};
+use super::mm::{back_new_mapping, ensure_flat_capacity, mm_charge_outcome};
 use super::seam::{SyscallControl, SyscallCtx, SyscallOutcome};
+use crate::budget::VMA_METADATA_BYTES;
+use crate::mem::PagePerm;
+use crate::mm::KernelVmaKind;
 use crate::signal::{SA_NOCLDSTOP, SIGCHLD, fork_refused_in_handler_mem};
 use crate::state::{ForkRequest, ThreadCloneRequest};
 
-/// `SYS_fork`: marks the calling thread's kernel block `STATE_UNWINDING` (`docs/abi.md` §8).
+/// Lazily maps the calling thread's `fork` unwind frame buffer on its first `fork`
+/// (`docs/abi.md` §6, §8.1; `docs/arch-plan.md` M3-07).
+///
+/// Returns `(fb_addr, newly_allocated)` on success, or a ready [`SyscallOutcome`] (`-ENOMEM`,
+/// `OomKill`, or `GrowMemory`) with `state` left `STATE_RUNNING` and zero leaked pages/budget.
+fn ensure_fork_frame_buffer(
+    ctx: &mut SyscallCtx<'_>,
+    existing_fb: Option<u64>,
+) -> Result<(u64, bool), SyscallOutcome> {
+    if let Some(fb_addr) = existing_fb {
+        return Ok((fb_addr, false));
+    }
+    let (base, aligned, resv) = {
+        let p = ctx.kernel.active_proc().map_err(SyscallOutcome::err)?;
+        let (base, aligned) = p
+            .mm
+            .plan_kernel_region(DEFAULT_FORK_FRAME_BUF_BYTES)
+            .map_err(SyscallOutcome::err)?;
+        let charge = aligned.saturating_add(VMA_METADATA_BYTES);
+        let resv = p.mm.reserve_delta(1, charge, charge).map_err(|err| {
+            mm_charge_outcome(ctx, "fork_frame_buf", err, SyscallOutcome::err(Errno::Enomem))
+        })?;
+        (base, aligned, resv)
+    };
+    let end = base
+        .checked_add(aligned)
+        .ok_or_else(|| SyscallOutcome::err(Errno::Enomem))?;
+    ensure_flat_capacity(ctx, end)?;
+    if let Err(e) = back_new_mapping(ctx.mem, base, aligned, PagePerm::RW, None) {
+        return Err(SyscallOutcome::err(e));
+    }
+    let committed = ctx.kernel.active_proc_mut().and_then(|p| {
+        p.mm.commit_kernel_region(base, aligned, KernelVmaKind::ForkFrameBuffer)?;
+        p.mm.absorb_and_reconcile(resv);
+        Ok(())
+    });
+    if let Err(e) = committed {
+        let _ = ctx.mem.discard_pages(base, aligned);
+        return Err(SyscallOutcome::err(e));
+    }
+    if let Ok(t) = ctx.kernel.active_thread_mut() {
+        t.frame_buf_addr = Some(base);
+    }
+    Ok((base, true))
+}
+
+fn write_fork_kernel_block(
+    ctx: &mut SyscallCtx<'_>,
+    kb_addr: u64,
+    fb_addr: u64,
+) -> Result<(), Errno> {
+    let fb_end = fb_addr.saturating_add(DEFAULT_FORK_FRAME_BUF_BYTES);
+    ctx.mem
+        .write_u64(kb_addr.saturating_add(kernel_block::FRAME_BUF_START_OFFSET), fb_addr)?;
+    ctx.mem
+        .write_u64(kb_addr.saturating_add(kernel_block::FRAME_BUF_END_OFFSET), fb_end)?;
+    ctx.mem
+        .write_u64(kb_addr.saturating_add(kernel_block::FRAME_BUF_TOP_OFFSET), fb_addr)?;
+    ctx.mem.write_u32(
+        kb_addr.saturating_add(kernel_block::STATE_OFFSET),
+        kernel_block::STATE_UNWINDING,
+    )
+}
+
+/// `SYS_fork`: lazily allocates the calling thread's frame buffer if absent, populates the
+/// `frame_buf_*` fields, and marks the kernel block `STATE_UNWINDING` (`docs/abi.md` §8).
 pub fn sys_fork(ctx: &mut SyscallCtx<'_>, req: ForkRequest) -> SyscallOutcome {
     if fork_refused_in_handler_mem(ctx.kernel, ctx.mem) {
         return SyscallOutcome::err(Errno::Enosys);
     }
-    let kb_addr = match ctx.kernel.active_thread() {
-        Ok(t) => t.kb_addr,
+    let (kb_addr, existing_fb) = match ctx.kernel.active_thread() {
+        Ok(t) => (t.kb_addr, t.frame_buf_addr),
         Err(e) => return SyscallOutcome::err(e),
     };
     if kb_addr == 0 {
         return SyscallOutcome::err(Errno::Efault);
     }
-    if let Err(e) = ctx.mem.write_u32(
-        kb_addr.saturating_add(kernel_block::STATE_OFFSET),
-        kernel_block::STATE_UNWINDING,
-    ) {
+    let (fb_addr, newly_allocated) = match ensure_fork_frame_buffer(ctx, existing_fb) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    if let Err(e) = write_fork_kernel_block(ctx, kb_addr, fb_addr) {
+        if newly_allocated {
+            if let Ok(t) = ctx.kernel.active_thread_mut() {
+                t.frame_buf_addr = None;
+            }
+            if let Ok(p) = ctx.kernel.active_proc_mut() {
+                p.mm.free_kernel_region(fb_addr, DEFAULT_FORK_FRAME_BUF_BYTES);
+                let _ = ctx.mem.discard_pages(fb_addr, DEFAULT_FORK_FRAME_BUF_BYTES);
+                p.mm.reconcile_release();
+            }
+        }
         return SyscallOutcome::err(e);
     }
     SyscallOutcome::Control(SyscallControl::Fork(req))

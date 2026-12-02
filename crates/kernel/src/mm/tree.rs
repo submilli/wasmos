@@ -234,6 +234,48 @@ impl AddressSpace {
         jump
     }
 
+    /// Finds the highest free 64 KiB-aligned interval `[base, base + len)` within `[floor, limit)`.
+    pub(crate) fn find_free_top_down(&self, floor: u64, limit: u64, len: u64) -> Result<u64, Errno> {
+        if len == 0 || !is_page_aligned(len) || floor >= limit {
+            return Err(Errno::Enomem);
+        }
+        let mut end = limit;
+        loop {
+            let Some(cand_start) = end.checked_sub(len) else {
+                return Err(Errno::Enomem);
+            };
+            if cand_start < floor {
+                return Err(Errno::Enomem);
+            }
+            if let Some(block_start) = self.prev_occupied_overlap_start(cand_start, end) {
+                if block_start >= end {
+                    return Err(Errno::Enomem);
+                }
+                end = block_start;
+            } else {
+                return Ok(cand_start);
+            }
+        }
+    }
+
+    /// If `[start, end)` overlaps any VMA or `unmapping` interval, returns the lowest start among
+    /// the highest overlapping VMA / `unmapping` intervals so [`Self::find_free_top_down`] can
+    /// jump directly below them without skipping any valid placement.
+    fn prev_occupied_overlap_start(&self, start: u64, end: u64) -> Option<u64> {
+        let mut jump: Option<u64> = None;
+        if let Some((&vs, vma)) = self.vmas.range(..end).next_back() {
+            if vma.end() > start {
+                jump = Some(vs);
+            }
+        }
+        if let Some((&us, &ul)) = self.unmapping.range(..end).next_back() {
+            if us.saturating_add(ul) > start {
+                jump = Some(jump.map_or(us, |j| j.min(us)));
+            }
+        }
+        jump
+    }
+
     /// Splits any VMA strictly straddling `boundary` (`vma.start < boundary < vma.end()`).
     pub(crate) fn split_at_boundary(&mut self, boundary: u64) {
         let split_key = self
@@ -351,10 +393,17 @@ impl AddressSpace {
         }
     }
 
-    /// Plans a free 64 KiB-aligned kernel-internal allocation (`KernelBlock`, `Dylink`).
+    /// Plans a free 64 KiB-aligned kernel-internal allocation (`KernelBlock`, `ForkFrameBuffer`,
+    /// `Dylink`). In [`AddressSpaceMode::Sparse`], places top-down from `task_size` so lazy
+    /// kernel mappings never reuse or fragment guest `mmap` addresses growing up from `DYN_BASE`.
     pub fn plan_kernel_region(&self, len: u64) -> Result<(u64, u64), Errno> {
         let aligned = page_align_up(len.max(PAGE_SIZE)).ok_or(Errno::Enomem)?;
-        let base = self.find_free_region(aligned, None, None)?;
+        let base = match self.mode {
+            AddressSpaceMode::Flat => self.find_free_region(aligned, None, None)?,
+            AddressSpaceMode::Sparse => {
+                self.find_free_top_down(self.mmap_floor(), self.task_size, aligned)?
+            }
+        };
         Ok((base, aligned))
     }
 

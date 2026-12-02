@@ -9,7 +9,7 @@ use wasmos_abi::linux::{
 };
 use wasmos_abi::{
     ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, AT_HWCAP_RV64GC, Errno, SUBMILLI_KERNEL_BLOCK_IMPORT,
-    SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE, kernel_block,
+    SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE,
 };
 use wasmos_kernel::dylink::{PreloadedDsoCache, has_dylink_section};
 use wasmos_kernel::entropy::Entropy;
@@ -24,9 +24,8 @@ use wasmtime::{
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{HostTrap, VmResult, classify_resource_error};
 use crate::memory::{
-    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, allocate_image_memory,
-    build_initial_image_regions, bytes_to_pages, init_kernel_block_at, mm_charge_to_vm_error,
-    protect_image, write_guest,
+    WASM_PAGE_SIZE, align_up_pow2, allocate_image_memory, build_initial_image_regions,
+    bytes_to_pages, init_kernel_block_at, mm_charge_to_vm_error, protect_image, write_guest,
 };
 use crate::os::Os;
 use crate::process_vm::{
@@ -414,17 +413,17 @@ pub(crate) async fn spawn_image_into_new_store(
         .await?
     } else {
         let min_pages = find_imported_memory_min(module)?;
-        let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
-        let init_pages = min_pages.saturating_add(aux_pages).saturating_add(fb_pages);
+        let kb_pages = 1_u64;
+        let init_pages = min_pages.saturating_add(aux_pages).saturating_add(kb_pages);
         let aux_page_base = min_pages.saturating_mul(WASM_PAGE_SIZE);
         let aux_bytes = aux_pages.saturating_mul(WASM_PAGE_SIZE);
-        let frame_buf_start = aux_page_base.saturating_add(aux_bytes);
+        let kb_addr = aux_page_base.saturating_add(aux_bytes);
         let brk_start = init_pages.saturating_mul(WASM_PAGE_SIZE);
         let initial_regions = build_initial_image_regions(
             aux_page_base,
             None,
             (aux_page_base, aux_bytes),
-            frame_buf_start,
+            kb_addr,
             brk_start,
         );
         let mut initial_mm = AddressSpace::from_initial_regions(
@@ -443,7 +442,7 @@ pub(crate) async fn spawn_image_into_new_store(
             &mut store,
             module,
             mem,
-            (aux_page_base, aux_bytes, frame_buf_start),
+            (aux_page_base, aux_bytes, kb_addr),
             initial_mm,
             argv,
             env,
@@ -474,14 +473,13 @@ async fn load_static_image(
     store: &mut Store<StoreData>,
     module: &Module,
     mem: Memory,
-    (aux_page_base, aux_bytes, frame_buf_start): (u64, u64, u64),
+    (aux_page_base, aux_bytes, kb_addr): (u64, u64, u64),
     mm: AddressSpace,
     argv: &[&str],
     env: &[&str],
 ) -> VmResult<SpawnedImage> {
     let (instance, kb_global) = instantiate_with_memory(linker, &mut *store, module, mem).await?;
     let (tls_base, stack_pointer) = extract_process_globals(&mut *store, &instance)?;
-    let frame_buf_end = frame_buf_start.saturating_add(FORK_FRAME_BUF_BYTES);
 
     let sp_val = write_initial_stack(
         entropy,
@@ -498,14 +496,7 @@ async fn load_static_image(
         .set(&mut *store, Val::I64(sp_i64))
         .map_err(KernelBug::Engine)?;
 
-    let kb_addr = frame_buf_start;
-    init_kernel_block_at(
-        &mut *store,
-        mem,
-        kb_addr,
-        frame_buf_start.saturating_add(kernel_block::BYTES),
-        frame_buf_end,
-    )?;
+    init_kernel_block_at(&mut *store, mem, kb_addr)?;
     if let Some(kb_global) = kb_global {
         kb_global
             .set(&mut *store, Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())))

@@ -19,7 +19,9 @@ use wasmtime::{ExternType, Instance, Module, Mutability, Store, Val};
 
 pub(crate) use self::exec_spawn::{exec_replace_process, spawn_new_process};
 use crate::error::{KernelBug, OsOutcome};
-use crate::memory::{FORK_FRAME_BUF_BYTES, free_kernel_vma, with_os_kernel_and_mem};
+use crate::memory::{
+    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, free_kernel_vma, with_os_kernel_and_mem,
+};
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm};
 use crate::state::StoreData;
@@ -210,6 +212,9 @@ pub(crate) async fn finish_single_thread(
         return finish_process(os, proc_vm, (exit_code & 0xff) << 8).await;
     }
 
+    if thread_entry.kb_addr != 0 {
+        free_kernel_vma(os, &mut proc_vm.store, mem, pid, thread_entry.kb_addr, WASM_PAGE_SIZE)?;
+    }
     if let Some(fb_addr) = thread_entry.frame_buf_addr {
         free_kernel_vma(os, &mut proc_vm.store, mem, pid, fb_addr, FORK_FRAME_BUF_BYTES)?;
     }

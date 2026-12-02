@@ -295,7 +295,7 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
             .unwrap_or_else(|e| panic!("allocate_image_memory failed: {e:?}"));
 
         let kb_addr = PAGE_SIZE;
-        init_kernel_block_at(&mut store, mem, kb_addr, 0, 0)
+        init_kernel_block_at(&mut store, mem, kb_addr)
             .unwrap_or_else(|e| panic!("init_kernel_block_at: {e:?}"));
         {
             let mut k = os.lock_kernel().unwrap_or_else(|e| panic!("lock: {e:?}"));

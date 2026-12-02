@@ -18,7 +18,7 @@ use crate::vfs::HostFsResult;
 
 /// Translates an [`MmChargeError`] into either the caller's `ENOMEM`-equivalent outcome or
 /// [`SyscallControl::OomKill`] carrying an [`crate::oom::OomDiagnosis`].
-pub(super) fn mm_charge_outcome(
+pub(crate) fn mm_charge_outcome(
     ctx: &SyscallCtx<'_>,
     op: &str,
     err: MmChargeError,
@@ -55,7 +55,7 @@ pub(super) fn mirror(ctx: &mut SyscallCtx<'_>, start: u64, end: u64) -> Result<(
 ///
 /// Whatever the range held is discarded first, so a mapping never shows what an earlier one
 /// left behind. A mapping without non-empty content and without access needs no page at all.
-pub(super) fn back_new_mapping(
+pub(crate) fn back_new_mapping(
     mem: &mut dyn GuestMem,
     start: u64,
     len: u64,
@@ -72,7 +72,7 @@ pub(super) fn back_new_mapping(
 
 /// Ensures linear memory extends at least to `needed_end`, yielding
 /// [`SyscallControl::GrowMemory`] when the [`GuestMem`] cannot grow inline.
-pub(super) fn ensure_flat_capacity(
+pub(crate) fn ensure_flat_capacity(
     ctx: &mut SyscallCtx<'_>,
     needed_end: u64,
 ) -> Result<(), SyscallOutcome> {

@@ -14,7 +14,6 @@ mod topo;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use wasmos_abi::kernel_block;
 use wasmos_kernel::dylink::{PreloadedDsoCache, parent_dir_of, parse_dylink0};
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::mem::PagePerm;
@@ -30,7 +29,7 @@ use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmResult, classify_resource_error, classify_wasm_exec_error};
 use crate::loader::{SpawnedImage, write_initial_stack};
 use crate::memory::{
-    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, alloc_kernel_vma, allocate_image_memory,
+    WASM_PAGE_SIZE, align_up_pow2, alloc_kernel_vma, allocate_image_memory,
     build_initial_image_regions, bytes_to_pages, init_kernel_block_at, mm_charge_to_vm_error,
 };
 use crate::os::Os;
@@ -38,7 +37,6 @@ use crate::process_vm::ProcessVm;
 use crate::state::{DynamicProcessVm, StoreData};
 
 const DYNAMIC_MAIN_STACK_BYTES: u64 = 8 << 20;
-const DYNAMIC_KB_BYTES: u64 = kernel_block::BYTES;
 
 type DsoTlsInitSpec = (Option<Global>, u64, u64, Option<TypedFunc<i64, ()>>);
 type DsoTlsStepSpec = (Option<Global>, Option<TypedFunc<(), ()>>, i64);
@@ -218,7 +216,7 @@ struct DynamicImageLayout {
     stack_high: u64,
     aux_page_base: u64,
     aux_bytes: u64,
-    frame_buf_page: u64,
+    kb_page: u64,
     brk_start: u64,
     init_pages: u64,
 }
@@ -260,9 +258,8 @@ fn plan_dynamic_image_layout(discovered: Vec<DiscoveredDso>, aux_pages: u64) -> 
         .saturating_add(DYNAMIC_MAIN_STACK_BYTES);
     let aux_page_base = stack_high;
     let aux_bytes = aux_pages.max(1).saturating_mul(WASM_PAGE_SIZE);
-    let frame_buf_page = aux_page_base.saturating_add(aux_bytes);
-    let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
-    let brk_start = frame_buf_page.saturating_add(fb_pages.saturating_mul(WASM_PAGE_SIZE));
+    let kb_page = aux_page_base.saturating_add(aux_bytes);
+    let brk_start = kb_page.saturating_add(WASM_PAGE_SIZE);
     let init_pages = bytes_to_pages(brk_start);
     DynamicImageLayout {
         batch,
@@ -271,7 +268,7 @@ fn plan_dynamic_image_layout(discovered: Vec<DiscoveredDso>, aux_pages: u64) -> 
         stack_high,
         aux_page_base,
         aux_bytes,
-        frame_buf_page,
+        kb_page,
         brk_start,
         init_pages,
     }
@@ -323,7 +320,7 @@ pub(crate) async fn spawn_dynamic_image(
         layout.stack_high,
         Some(layout.stack_guard),
         (layout.aux_page_base, layout.aux_bytes),
-        layout.frame_buf_page,
+        layout.kb_page,
         layout.brk_start,
     );
     let mut initial_mm = AddressSpace::from_initial_regions(
@@ -362,10 +359,8 @@ async fn instantiate_dynamic_image(
     argv: &[&str],
     env: &[&str],
 ) -> VmResult<SpawnedImage> {
-    let kb_addr = layout.frame_buf_page;
-    let kb_buf_start = layout.frame_buf_page.saturating_add(DYNAMIC_KB_BYTES);
-    let kb_buf_end = layout.frame_buf_page.saturating_add(FORK_FRAME_BUF_BYTES);
-    init_kernel_block_at(&mut *store, mem, kb_addr, kb_buf_start, kb_buf_end)?;
+    let kb_addr = layout.kb_page;
+    init_kernel_block_at(&mut *store, mem, kb_addr)?;
 
     let stack_pointer = Global::new(
         &mut *store,
@@ -479,7 +474,7 @@ mod tests {
             layout.stack_high,
             Some(layout.stack_guard),
             (layout.aux_page_base, layout.aux_bytes),
-            layout.frame_buf_page,
+            layout.kb_page,
             layout.brk_start,
         );
         let mm = AddressSpace::from_initial_regions(
@@ -491,7 +486,7 @@ mod tests {
         for addr in [layout.stack_guard, stack_low.saturating_sub(1)] {
             assert!(mm.vma_at(addr).is_none(), "{addr:#x} is in the guard page");
         }
-        for addr in [stack_low, layout.stack_high.saturating_sub(8), layout.frame_buf_page] {
+        for addr in [stack_low, layout.stack_high.saturating_sub(8), layout.kb_page] {
             assert!(mm.vma_at(addr).is_some_and(|v| v.prot.contains_write()), "{addr:#x}");
         }
         // Everything from the stack to the end of the image is mapped, and nothing else is

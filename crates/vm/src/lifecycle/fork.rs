@@ -13,7 +13,8 @@ use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::fd::FdEntry;
 use wasmos_kernel::mem::PagePerm;
 use wasmos_kernel::mm::{
-    AddressSpace, ForkCopyVma, ForkSharedObjectVma, ForkZeroVma, NULL_PAGE_PERM,
+    AddressSpace, ForkCopyVma, ForkSharedObjectVma, ForkZeroVma, KernelVmaKind, NULL_PAGE_PERM,
+    VmaBacking,
 };
 use wasmos_kernel::signal::{SIGSEGV, SignalActions};
 use wasmos_kernel::state::{ForkRequest, ProcRunState, ProcessEntry};
@@ -33,7 +34,7 @@ use crate::dylink::fork::{
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmError, VmResult};
 use crate::lifecycle::threads::{spawn_dynamic_entry_fiber, spawn_entry_fiber};
-use crate::loader::{extract_process_globals, find_imported_memory_min, instantiate_with_memory};
+use crate::loader::{extract_process_globals, instantiate_with_memory};
 use crate::memory::{
     FORK_FRAME_BUF_BYTES, allocate_process_memory, bytes_to_pages, mm_charge_to_vm_error,
     set_rewind_result, write_guest,
@@ -122,16 +123,17 @@ fn snapshot_parent_for_fork(
             continue;
         }
         if let Some(sib) = k.threads.get(&sib_tid) {
-            if let Some(fb_addr) = sib.frame_buf_addr {
-                dead_sibling_regions.push((fb_addr, FORK_FRAME_BUF_BYTES));
-            } else if sib.kb_addr != calling_kb_addr {
+            if sib.kb_addr != 0 && sib.kb_addr != calling_kb_addr {
                 if let Some(kb_vma) = p.mm.vma_at(sib.kb_addr) {
-                    if kb_vma.is_kernel_block()
+                    if kb_vma.backing == VmaBacking::Kernel(KernelVmaKind::KernelBlock)
                         && (calling_kb_addr < kb_vma.start || calling_kb_addr >= kb_vma.end())
                     {
                         dead_sibling_regions.push((kb_vma.start, kb_vma.len));
                     }
                 }
+            }
+            if let Some(fb_addr) = sib.frame_buf_addr {
+                dead_sibling_regions.push((fb_addr, FORK_FRAME_BUF_BYTES));
             }
             if let Some((vma_addr, vma_len)) = sib.extra_tls_vma {
                 dead_sibling_regions.push((vma_addr, vma_len));
@@ -262,9 +264,7 @@ async fn build_fork_child(
         let tls_i64 = snap
             .tls_i64
             .ok_or_else(|| GuestFault::missing_export("__tls_base"))?;
-        let min_pages = find_imported_memory_min(&snap.module)?;
-        let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
-        let static_init_pages = min_pages.saturating_add(1_u64.saturating_add(fb_pages));
+        let static_init_pages = bytes_to_pages(snap.child_mm.brk_start());
         let kb_value = Val::I64(i64::from_ne_bytes(snap.kb_addr.to_ne_bytes()));
         let (child_instance, child_kb_global) =
             instantiate_with_memory(linker, &mut child_store, &snap.module, child_mem).await?;

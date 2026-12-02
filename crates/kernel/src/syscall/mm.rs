@@ -24,7 +24,8 @@ use wasmos_abi::linux::{
 use wasmos_abi::{Errno, PAGE_SIZE};
 
 pub use self::mm_ops::{sys_madvise, sys_mprotect, sys_mremap, sys_msync};
-use self::mm_ops::{back_new_mapping, ensure_flat_capacity, mirror, mm_charge_outcome};
+pub(crate) use self::mm_ops::{back_new_mapping, ensure_flat_capacity, mm_charge_outcome};
+use self::mm_ops::mirror;
 use super::fs_async::{
     AsyncFsStep, dispatch_bind_read_at_guarded, lookup_or_pinned_ofd, poll_pending_fs_op,
     run_host_fs_op,

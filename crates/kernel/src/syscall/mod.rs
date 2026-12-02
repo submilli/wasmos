@@ -26,6 +26,9 @@ pub mod spawn_async;
 pub mod sync;
 pub mod time_sys;
 
+#[cfg(test)]
+mod fork_fb_tests;
+
 pub use self::dispatch::{SyscallHandler, lookup_import_handler, lookup_nr_handler, resolve_syscall};
 pub use self::harness::SyscallHarness;
 pub use self::seam::{SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome};

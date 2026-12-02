@@ -129,7 +129,7 @@ Last updated: 2026-12-02. This is the only place status is recorded.
 | M3-04 | Enforced protection | M | Fable 5.2 | M3-01, M3-03 | `done` |
 | M3-05 | Commit accounting and the limit policy | M | Opus 5.5 | M3-04 | `done` |
 | M3-06 | Fork by VMA | M | Opus 5.5 | M3-01, M1-09 | `done` |
-| M3-07 | Lazy fork frame buffer | S | Opus 5.5 | M3-01 | `ready` |
+| M3-07 | Lazy fork frame buffer | S | Opus 5.5 | M3-01 | `done` |
 | M3-08 | Fork refusal rules | S | Opus 5.5 | M3-06, M0-12 | `ready` |
 | M3-09 | Fork and exec conformance | M | Opus 5.5 | M3-06 | `ready` |
 | M3-10 | No loads from the null page | S | Opus 5.5 | M3-04 | `ready` |
@@ -856,6 +856,10 @@ Repo: K · Depends: M3-01, M1-09 · Model: Opus 5.5
 Repo: K · Depends: M3-01 · Model: Opus 5.5
 - **Do:** Allocate a thread's frame buffer at its first fork.
 - **Done when:** creating a thread maps no frame buffer.
+- **Outcome (2026-12-02):**
+  - **Distinct `ForkFrameBuffer` VMA & lazy `sys_fork` allocation (`crates/kernel/src/mm/{types,tree}.rs`, `crates/kernel/src/syscall/{process,mm,mm_ops}.rs`):** added `KernelVmaKind::ForkFrameBuffer` (covered by `Vma::is_kernel_block` so guest `munmap`, `mprotect`, `madvise`, `mremap`, and `MAP_FIXED` refuse touching it, while `Vma::is_fork_frame_buffer` distinguishes it from per-thread `KernelBlock` VMAs). `sys_fork` now lazily plans, budget-charges, backs RW, and commits a 512 KiB `ForkFrameBuffer` VMA on a thread's first `fork` (after checking handler refusal so refused forks allocate nothing), records `ThreadEntry::frame_buf_addr`, and writes `frame_buf_start`, `frame_buf_end`, `frame_buf_top`, and `STATE_UNWINDING` into the kernel block (reusing the existing buffer and resetting `frame_buf_*` on subsequent forks, and returning `-ENOMEM`/`OomKill` with `STATE_RUNNING` if the charge fails). In `AddressSpaceMode::Sparse`, `plan_kernel_region` places kernel-internal mappings top-down from `task_size` so lazy `fork`/thread allocations never collide with or reuse freshly `munmap`ped guest addresses growing up from `DYN_BASE`.
+  - **No eager frame buffers at process or thread creation (`crates/vm/src/{memory,loader,dylink/mod,lifecycle/threads,lifecycle/mod,lifecycle/fork}.rs`):** static/dynamic process startup and `SYS_thread_clone` now allocate only a 1-page (64 KiB) `KernelBlock` VMA with `frame_buf_{start,end,top} = 0` (`init_kernel_block_at`) and `ThreadEntry::frame_buf_addr = None`. `finish_single_thread` frees the exiting thread's `kb_addr` page and (if allocated) its `frame_buf_addr` independently; `snapshot_parent_for_fork` drops both dead sibling `KernelBlock` and `ForkFrameBuffer` VMAs independently.
+  - **Verification (`crates/kernel/src/syscall/fork_fb_tests.rs`, `crates/vm/tests/{lazy_fork_frame_buffer,lazy_fork_frame_buffer_edge}.rs`):** verified zero `ForkFrameBuffer` VMAs and zero `frame_buf_*` fields at static/dynamic process start and across 4 live cloned threads (mapping only 4 × 64 KiB kernel blocks instead of 4 × 512 KiB), lazy 512 KiB allocation on the first `fork()` of a single worker (reused on second `fork()`, protected from guest `munmap`/`mprotect`/`MAP_FIXED`, inherited by the child while dropping all dead sibling kernel blocks, and freed when the worker exits), refused-in-handler and OOM/`VmaCap`/`EFAULT` failure cleanliness without unwinding, and full conformance suite (42/42) and workspace tests passing with zero budget/reservation leaks.
 
 ### M3-08 · Fork refusal rules `S`
 Repo: K · Depends: M3-06, M0-12 · Model: Opus 5.5

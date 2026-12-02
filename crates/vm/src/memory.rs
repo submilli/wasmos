@@ -49,19 +49,19 @@ pub(crate) fn write_guest(
         .write_bytes(addr, bytes)
 }
 
+/// Initializes a newly allocated thread kernel block (`docs/abi.md` §6): `state = RUNNING` and
+/// `frame_buf_{start,end,top} = 0` until the thread's first `fork` (M3-07).
 pub(crate) fn init_kernel_block_at(
     store: &mut Store<StoreData>,
     mem: Memory,
     kb_addr: u64,
-    buf_start: u64,
-    buf_end: u64,
 ) -> Result<(), GuestFault> {
     let init = kernel_block::KernelBlock {
         state: kernel_block::STATE_RUNNING,
         signal_pending: 0,
-        frame_buf_start: buf_start,
-        frame_buf_end: buf_end,
-        frame_buf_top: buf_start,
+        frame_buf_start: 0,
+        frame_buf_end: 0,
+        frame_buf_top: 0,
         fork_result: 0,
         sig_depth: 0,
     }
