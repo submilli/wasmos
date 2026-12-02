@@ -1,20 +1,16 @@
 //! `clone3`: Linux's `struct clone_args`, checked as Linux checks it and then served by
 //! [`sys_clone`] (`docs/abi.md` §5.4).
 //!
-//! `clone3` exists so that a kernel can refuse what it does not understand, where `clone`
-//! silently ignores it. A request for anything this kernel does not do therefore fails with
-//! `ENOSYS`, which is what callers fall back to `clone` or `fork` on.
+//! `clone3` checks malformed arguments as Linux does (`EINVAL`/`E2BIG`/`EFAULT`), and refuses
+//! unimplemented requests with `ENOSYS`, which is what callers fall back to `clone` or `fork` on.
 
 #![forbid(unsafe_code)]
 
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{
-    CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_DETACHED, CLONE_PARENT_SETTID, CLONE_SIGHAND,
-    CLONE_THREAD, CLONE_VFORK, CLONE_VM, CSIGNAL,
-};
+use wasmos_abi::linux::{CLONE_DETACHED, CLONE_SIGHAND, CLONE_THREAD, CSIGNAL};
 use wasmos_abi::signal::{NSIG, SIGCHLD};
 
-use super::process::sys_clone;
+use super::process::{SERVED_CLONE_FLAGS, sys_clone};
 use super::seam::{SyscallCtx, SyscallOutcome};
 
 /// `sizeof(struct clone_args)` when `clone3` appeared (Linux 5.3): the smallest size accepted.
@@ -32,10 +28,6 @@ const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
 const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 /// Every flag Linux defines for `clone3`.
 const KNOWN_FLAGS: u64 = 0xffff_ffff | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP;
-/// The flags a process is created with here. With any other, the child would not be what the
-/// caller asked for.
-const SERVED_FLAGS: u64 =
-    CLONE_VM | CLONE_VFORK | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
 
 /// `struct clone_args` (`linux/sched.h`), each field a little-endian `u64` in this order.
 /// `pidfd` is where `CLONE_PIDFD` would store a descriptor; it is not served, so not read.
@@ -101,7 +93,7 @@ impl CloneArgs {
 
     /// Whether the request is one `clone` serves here without ignoring any part of it.
     fn is_served(&self) -> bool {
-        (self.flags & !SERVED_FLAGS) == 0
+        (self.flags & !SERVED_CLONE_FLAGS) == 0
             && self.exit_signal == u64::from(SIGCHLD)
             && self.set_tid == 0
     }

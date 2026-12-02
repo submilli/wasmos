@@ -4,21 +4,23 @@ This directory holds the guest conformance runner, suite definitions, tracked kn
 
 ## Suites
 
-1. **Core offline suite (`suite.json`)** — 39 tests using only committed ABI v2 fixtures under `crates/kernel/tests/fixtures/` (zero network required):
-   - BusyBox shell, VFS, shebang, and `uname` smoke tests (`busybox/*`)
+1. **Core offline suite (`suite.json`)** — committed ABI v2 fixtures under `crates/kernel/tests/fixtures/` (zero network required):
+   - BusyBox shell, VFS, shebang, CPU/memory visibility, and `uname` smoke tests (`busybox/*`)
    - Dynamic-call gate and indirect fork tests (`dyncall/*`)
-   - Focused `fork`/`execve`/`execvp`/CLOEXEC/signal-disposition tests (`fork_exec/*`)
+   - Focused `fork`/`vfork`/`clone`/`clone3`/`execve`/`execvp`/CLOEXEC/signal-disposition tests (`fork_exec/*`)
    - Focused C11 atomics (1/2/4/8/16/24-byte + multi-threaded contention) tests (`atomics/*`)
    - Focused pthreads lifecycle, TLS, destructors, mutex/condvar/rwlock/barrier/semaphore tests (`threads/*`)
    - Signals v2 single-process and multi-process delivery tests (`signals/*`)
    - `SYS_spawn` / `posix_spawn` / `system` / `popen` tests (`spawn/*`)
    - All 14 `postlink` unwind/rewind protocol fixtures (`protocol/*`), mirroring `postlink/0.1.0/src/crates/postlink/tests/protocol.rs` in `wasmos-pkgs/toolchain` as real ABI v2 executables under the kernel
 
-2. **Full M0-17 suite (`suite-full.json`)** — extends `suite.json` with digest-pinned ABI v2 OCI package overlays from `ghcr.io/wasmos-pkgs/*`:
-   - `musl` (dynamic loader / `libc.so` for `dlopen` tests)
+2. **Full suite (`suite-full.json`)** — extends `suite.json` with digest-pinned ABI v2 OCI package overlays from `ghcr.io/wasmos-pkgs/*` (built with toolchain 0.2.11) and pinned upstream test archives:
+   - `musl` (dynamic loader / `libc.so` for `dlopen` and dynamic PIE tests)
+   - `ncurses` and `bash` (dynamically linked GNU Bash 5.3)
    - `busybox` (matching `.config` for `busybox-tests`)
    - `libc-test` (upstream musl `libc-test` functional + regression suites)
    - `busybox-tests` (upstream BusyBox 1.37.0 applet test suite across all 71 enabled applets)
+   - `bash-tests` (20-suite subset of upstream GNU Bash 5.3 `tests/` covering pipelines, subshells, command substitution, coprocesses, process substitution, variable FD redirections, traps, and functions)
 
 ## Running locally
 

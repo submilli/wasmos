@@ -154,18 +154,62 @@ def fetch_oci_overlay(
     return cached_tgz, manifest_digest
 
 
+def fetch_url_archive(
+    name: str,
+    urls: list[str],
+    expected_sha256: str,
+    cache_dir: pathlib.Path,
+) -> tuple[pathlib.Path, str]:
+    """Download a digest-pinned `.tar.gz` archive into `cache_dir`, verifying exact SHA-256."""
+    if not expected_sha256.startswith("sha256:"):
+        raise SystemExit(f"Archive `{name}` must pin `sha256:<hex>`, got `{expected_sha256}`")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    digest_hex = expected_sha256.split(":", 1)[1]
+    cached_tgz = cache_dir / f"archive_{name}-{digest_hex[:16]}.tar.gz"
+
+    if cached_tgz.is_file() and _sha256_file(cached_tgz) == expected_sha256:
+        return cached_tgz, expected_sha256
+
+    last_err = "no URLs provided"
+    tmp_tgz = cached_tgz.with_suffix(".part")
+    for url in urls:
+        res = subprocess.run(
+            ["curl", "-fsSL", "--retry", "3", "-o", str(tmp_tgz), url],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            tmp_tgz.unlink(missing_ok=True)
+            last_err = f"{url}: {res.stderr.strip()}"
+            continue
+        actual = _sha256_file(tmp_tgz)
+        if actual != expected_sha256:
+            tmp_tgz.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Digest mismatch for `{name}` from {url}: expected {expected_sha256}, got {actual}"
+            )
+        tmp_tgz.replace(cached_tgz)
+        return cached_tgz, expected_sha256
+    raise RuntimeError(f"Failed downloading archive `{name}`: {last_err}")
+
+
 def resolve_overlay(
     overlay_spec: dict,
     local_overrides: dict[str, pathlib.Path],
     cache_dir: pathlib.Path,
 ) -> tuple[pathlib.Path, str]:
-    """Resolve an overlay entry from a local override path or a digest-pinned OCI reference."""
+    """Resolve an overlay entry from a local override path, digest-pinned OCI ref, or pinned URL."""
     name = str(overlay_spec["name"])
     if name in local_overrides:
         p = local_overrides[name].resolve()
         if not p.is_file():
             raise SystemExit(f"Local overlay `{name}` not found at {p}")
         return p, f"local:{_sha256_file(p)}"
+    if "urls" in overlay_spec:
+        urls = [str(u) for u in overlay_spec["urls"]]
+        sha = str(overlay_spec["sha256"])
+        return fetch_url_archive(name, urls, sha, cache_dir)
     ref = str(overlay_spec["reference"])
     expected_abi = int(overlay_spec.get("abi", 2))
     return fetch_oci_overlay(ref, cache_dir, expected_abi=expected_abi)

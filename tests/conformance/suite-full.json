@@ -7,23 +7,43 @@
       {
         "name": "musl",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/musl@sha256:e02ab2d9fb117a7e7f005e04cf7c04912464ef2b4bc0617e03b9457db8a3457b"
+        "reference": "ghcr.io/wasmos-pkgs/musl@sha256:45666bf5af63a769b57a49880725d243c699372efab1753d265a7eab8a2cb8ce"
+      },
+      {
+        "name": "ncurses",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/ncurses@sha256:ffa04427ef6d3bb6e8856899a57933af314e387949ec73eee4ad29da44618766"
+      },
+      {
+        "name": "bash",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/bash@sha256:06db5f21f9c38e1e6a4b119c14c5fc2bcdfa41b4f121fd19d50bfc8f0e4e0cf4"
       },
       {
         "name": "busybox",
         "abi": 2,
         "after_files": true,
-        "reference": "ghcr.io/wasmos-pkgs/busybox@sha256:4d70790b10a93608446dd839c581cfabe897d1b6113121406f6f73f3c7d28482"
+        "reference": "ghcr.io/wasmos-pkgs/busybox@sha256:306a97b10a6fbe8f0525f21e4da87327762bd1a53a4fb3cb2e2f513454acb843"
       },
       {
         "name": "libc-test",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/libc-test@sha256:c26612b20de3a1245f189776f752f203f04a1f5a9f2425901004ec62bb737b2a"
+        "reference": "ghcr.io/wasmos-pkgs/libc-test@sha256:3ff7a87cc7ccd2fec6ee51300ef787fe838a891eca6d3a533b6ff9a29034a5d4"
       },
       {
         "name": "busybox-tests",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/busybox-tests@sha256:506c9fa6d255250554af595b1dbaf845d6a56bba5f4a87c0846d7482e5c6d620"
+        "reference": "ghcr.io/wasmos-pkgs/busybox-tests@sha256:52fcca4496efe9844cf40dd3e32bbba3bd197af050f0a878ca0b4df7ac124db0"
+      },
+      {
+        "name": "bash-tests",
+        "urls": [
+          "https://ftpmirror.gnu.org/gnu/bash/bash-5.3.tar.gz",
+          "https://ftp.gnu.org/gnu/bash/bash-5.3.tar.gz"
+        ],
+        "sha256": "sha256:0d5cd86965f869a26cf64f4b71be7b96f90a3ba8b3d74e27e8e9d9d5550f31ba",
+        "strip_prefix": "bash-5.3/tests",
+        "dest_prefix": "usr/share/bash-tests/tests"
       }
     ]
   },
@@ -37,6 +57,33 @@
     {
       "kind": "busybox-tests",
       "timeout": 120,
+      "memory": "256m"
+    },
+    {
+      "kind": "bash-tests",
+      "tests": [
+        "arith",
+        "arith-for",
+        "braces",
+        "case",
+        "comsub",
+        "comsub-eof",
+        "comsub-posix",
+        "comsub2",
+        "coproc",
+        "exportfunc",
+        "func",
+        "herestr",
+        "invert",
+        "lastpipe",
+        "posixpipe",
+        "procsub",
+        "set-e",
+        "trap",
+        "varenv",
+        "vredir"
+      ],
+      "timeout": 60,
       "memory": "256m"
     }
   ]

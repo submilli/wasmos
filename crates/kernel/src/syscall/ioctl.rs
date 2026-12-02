@@ -22,6 +22,16 @@ use crate::fd::{
 use crate::vfs::CharDevice;
 
 pub fn sys_dup(ctx: &mut SyscallCtx<'_>, oldfd: i32, min_fd: i32, cloexec: bool) -> SyscallOutcome {
+    sys_dup_inner(ctx, oldfd, min_fd, cloexec, false)
+}
+
+fn sys_dup_inner(
+    ctx: &mut SyscallCtx<'_>,
+    oldfd: i32,
+    min_fd: i32,
+    cloexec: bool,
+    einval_past_rlimit: bool,
+) -> SyscallOutcome {
     let res = (|| -> Result<i64, Errno> {
         if !(0..MAX_FD_TABLE_SIZE).contains(&min_fd) {
             return Err(Errno::Einval);
@@ -29,6 +39,9 @@ pub fn sys_dup(ctx: &mut SyscallCtx<'_>, oldfd: i32, min_fd: i32, cloexec: bool)
         let (ofd_id, newfd) = {
             let p = ctx.kernel.active_proc()?;
             let ofd_id = p.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
+            if einval_past_rlimit && min_fd >= p.fd_limit() {
+                return Err(Errno::Einval);
+            }
             (ofd_id, ctx.kernel.alloc_proc_fd(min_fd)?)
         };
         ctx.kernel.retain_ofd(ofd_id);
@@ -67,8 +80,8 @@ pub fn sys_dup3(ctx: &mut SyscallCtx<'_>, oldfd: i32, newfd: i32, flags: i32) ->
 pub fn sys_fcntl(ctx: &mut SyscallCtx<'_>, fd: i32, cmd: i32, arg: u64) -> SyscallOutcome {
     let arg_i32 = i32::from_ne_bytes(u32::try_from(arg & 0xffff_ffff).unwrap_or(0).to_ne_bytes());
     match cmd {
-        F_DUPFD => sys_dup(ctx, fd, arg_i32, false),
-        F_DUPFD_CLOEXEC => sys_dup(ctx, fd, arg_i32, true),
+        F_DUPFD => sys_dup_inner(ctx, fd, arg_i32, false, true),
+        F_DUPFD_CLOEXEC => sys_dup_inner(ctx, fd, arg_i32, true, true),
         F_GETFD => ctx
             .kernel
             .active_proc()

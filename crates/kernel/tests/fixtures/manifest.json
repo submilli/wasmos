@@ -14,6 +14,12 @@
       "built_on": "2026-11-30",
       "notes": "Built against official wasmos-pkgs/toolchain release 0.2.3."
     },
+    "release-0.2.11": {
+      "digest": "sha256:0477021f6e38c4941f2d14de7228b0d3f939a5c0b56fd98702254dfa4515a36b",
+      "status": "pipeline",
+      "built_on": "2026-12-02",
+      "notes": "Built against official wasmos-pkgs/toolchain release 0.2.11 (postlink instruments linux.SYS__syscall as a fork site)."
+    },
     "zig-0.16.0": {
       "digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489",
       "status": "manual",
@@ -70,6 +76,16 @@
       "expected": "dyncall/fork_through_pointer.expected",
       "toolchain": "release-0.2.0",
       "toolchain_digest": "sha256:a216741c326076b4a319dc04aeda1a25947147a2e00928b02d9c886b822fa807"
+    },
+    {
+      "path": "fork_exec/clone_vfork.wasm",
+      "sha256": "9c460f5d78135d15202cd09a2318e3e17124e70996ac1267ba56127af7c47863",
+      "size": 48058,
+      "abi_major": 2,
+      "source": "fork_exec/clone_vfork.c",
+      "expected": "fork_exec/clone_vfork.expected",
+      "toolchain": "release-0.2.11",
+      "toolchain_digest": "sha256:0477021f6e38c4941f2d14de7228b0d3f939a5c0b56fd98702254dfa4515a36b"
     },
     {
       "path": "fork_exec/exec_basic.wasm",

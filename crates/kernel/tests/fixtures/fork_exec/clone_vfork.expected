@@ -1,0 +1,46 @@
+vfork_exit: waited=1 exited=1 code=17
+vfork_exec: waited=1 exited=1 code=0
+clone_generic_sigchld: waited=1 exited=1 code=23
+clone_generic_parent: sum=177 counter=100
+clone_direct_sigchld: waited=1 exited=1 code=29
+clone_tid_flags: waited=1 exited=1 code=31
+clone_tid_parent: ptid_ok=1 ctid_untouched=1
+clone_vfork_only: waited=1 exited=1 code=33
+clone_vm_vfork_null_stack: waited=1 exited=1 code=0
+clone_refuse_vm_vfork_stack: r=-1 enosys=1
+clone_refuse_fork_stack: r=-1 enosys=1
+clone_refuse_vm_without_vfork: r=-1 enosys=1
+clone_refuse_pidfd: r=-1 enosys=1
+clone_refuse_pidfd_untouched: 1
+clone_refuse_newns: r=-1 enosys=1
+clone_refuse_newuser: r=-1 enosys=1
+clone_refuse_newpid: r=-1 enosys=1
+clone_refuse_files: r=-1 enosys=1
+clone_refuse_fs: r=-1 enosys=1
+clone_refuse_sighand: r=-1 enosys=1
+clone_refuse_settls: r=-1 enosys=1
+clone_refuse_thread: r=-1 enosys=1
+clone_refuse_no_sig: r=-1 enosys=1
+clone_refuse_vm_vfork_no_sig: r=-1 enosys=1
+clone_refuse_sigusr1: r=-1 enosys=1
+clone3_plain_nested: waited=1 exited=1 code=41
+clone3_direct_size64: waited=1 exited=1 code=43
+clone3_size128: waited=1 exited=1 code=45
+clone3_vfork_tids: waited=1 exited=1 code=47
+clone3_tids_parent: ptid_ok=1 ctid_untouched=1
+clone3_err_vfork_stack: r=-1 match=1
+clone3_err_vm_only: r=-1 match=1
+clone3_err_pidfd: r=-1 match=1
+clone3_err_newns: r=-1 match=1
+clone3_err_cgroup: r=-1 match=1
+clone3_err_no_sig: r=-1 match=1
+clone3_err_sigusr1: r=-1 match=1
+clone3_err_set_tid: r=-1 match=1
+clone3_err_size56: r=-1 match=1
+clone3_err_size4097: r=-1 match=1
+clone3_err_nonzero_tail: r=-1 match=1
+clone3_err_sig_in_flags: r=-1 match=1
+clone3_err_detached: r=-1 match=1
+clone3_err_stack_no_size: r=-1 match=1
+clone3_err_null_uargs: r=-1 match=1
+status 0

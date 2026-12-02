@@ -73,17 +73,34 @@ def _merge_overlay_tar(
     overlay_tgz: pathlib.Path,
     entries: dict[str, tuple[tarfile.TarInfo, bytes | None]],
     extracted_json: dict[str, dict],
+    *,
+    strip_prefix: str = "",
+    dest_prefix: str = "",
 ) -> None:
-    """Merge entries from an OCI package `.tar.gz` into `entries` and capture suite manifests."""
+    """Merge entries from a `.tar.gz` overlay into `entries` and capture suite manifests."""
     wanted_manifests = {
         "usr/share/libc-test/manifest.json",
         "usr/share/busybox-tests/manifest.json",
     }
+    clean_strip = _norm_tar_path(strip_prefix)
+    clean_dest = _norm_tar_path(dest_prefix)
     with tarfile.open(overlay_tgz, mode="r:gz") as tf:
         for member in tf.getmembers():
             norm = _norm_tar_path(member.name)
             if not norm:
                 continue
+            if clean_strip:
+                if norm == clean_strip:
+                    rel = ""
+                elif norm.startswith(clean_strip + "/"):
+                    rel = norm[len(clean_strip) + 1 :]
+                else:
+                    continue
+                norm = f"{clean_dest}/{rel}".strip("/") if clean_dest else rel
+                if not norm:
+                    continue
+            elif clean_dest:
+                norm = f"{clean_dest}/{norm}"
             info = tarfile.TarInfo(norm)
             info.type = member.type
             info.mode = member.mode
@@ -169,7 +186,13 @@ def build_pinned_fixture_rootfs(
                 continue
             ov_path, ov_digest = oci_overlay.resolve_overlay(ov_spec, local_overrides, cache_dir)
             overlay_digests.append(f"{ov_spec['name']}={ov_digest}")
-            _merge_overlay_tar(ov_path, entries, extracted_json)
+            _merge_overlay_tar(
+                ov_path,
+                entries,
+                extracted_json,
+                strip_prefix=str(ov_spec.get("strip_prefix", "")),
+                dest_prefix=str(ov_spec.get("dest_prefix", "")),
+            )
 
     for item in sorted(image_cfg.get("files", []), key=lambda x: x["dest"]):
         fixture_rel = item["fixture"]
@@ -199,11 +222,72 @@ def build_pinned_fixture_rootfs(
     for ov_spec in post_overlays:
         ov_path, ov_digest = oci_overlay.resolve_overlay(ov_spec, local_overrides, cache_dir)
         overlay_digests.append(f"{ov_spec['name']}={ov_digest}")
-        _merge_overlay_tar(ov_path, entries, extracted_json)
+        _merge_overlay_tar(
+            ov_path,
+            entries,
+            extracted_json,
+            strip_prefix=str(ov_spec.get("strip_prefix", "")),
+            dest_prefix=str(ov_spec.get("dest_prefix", "")),
+        )
 
     # If busybox-tests overlay is present, ensure /usr/share/busybox-tests/busybox points to /bin/busybox.
     if "usr/share/busybox-tests/manifest.json" in extracted_json and "bin/busybox" in entries:
         add_symlink("usr/share/busybox-tests/busybox", "/bin/busybox")
+
+    # If upstream GNU Bash tests are present, install clean-room helper scripts (recho, zecho, xcase)
+    # and record the discovered runner scripts for `discover: bash-tests`.
+    bash_runners = sorted(
+        k[len("usr/share/bash-tests/tests/run-") :]
+        for k in entries
+        if k.startswith("usr/share/bash-tests/tests/run-")
+    )
+    if bash_runners and "bin/bash" in entries:
+        extracted_json["usr/share/bash-tests/manifest.json"] = {"tests": bash_runners}
+        add_bytes(
+            "usr/share/bash-tests/bin/recho",
+            (
+                "#!/bin/bash\n"
+                "i=1\n"
+                "for a in \"$@\"; do\n"
+                "    printf 'argv[%d] = <' \"$i\"\n"
+                "    printf '%s' \"$a\" | awk 'BEGIN{ORS=\"\"; for(c=1;c<32;c++) m[sprintf(\"%c\",c)]=\"^\"sprintf(\"%c\",c+64); m[sprintf(\"%c\",127)]=\"^?\"} {if(NR>1) printf \"^J\"; n=length($0); for(j=1;j<=n;j++){ch=substr($0,j,1); printf \"%s\", (ch in m ? m[ch] : ch)}}'\n"
+                "    printf '>\\n'\n"
+                "    i=$((i + 1))\n"
+                "done\n"
+            ).encode("utf-8"),
+            0o755,
+        )
+        add_bytes(
+            "usr/share/bash-tests/bin/zecho",
+            b"#!/bin/bash\nIFS=' '\nprintf '%s\\n' \"$*\"\n",
+            0o755,
+        )
+        add_bytes(
+            "usr/share/bash-tests/bin/xcase",
+            (
+                "#!/bin/bash\n"
+                "op=\n"
+                "while getopts 'lnu' opt; do\n"
+                "    case \"$opt\" in\n"
+                "        u) op=u ;;\n"
+                "        l) op=l ;;\n"
+                "        n) ;;\n"
+                "    esac\n"
+                "done\n"
+                "shift $((OPTIND - 1))\n"
+                "if [ $# -gt 0 ] && [ \"$1\" != '-' ]; then\n"
+                "    exec < \"$1\"\n"
+                "fi\n"
+                "while IFS= read -r line; do\n"
+                "    case \"$op\" in\n"
+                "        u) printf '%s\\n' \"${line^^}\" ;;\n"
+                "        l) printf '%s\\n' \"${line,,}\" ;;\n"
+                "        *) printf '%s\\n' \"$line\" ;;\n"
+                "    esac\n"
+                "done\n"
+            ).encode("utf-8"),
+            0o755,
+        )
 
     # Emit parent directories deterministically before children.
     all_parents: set[str] = set()
@@ -344,6 +428,39 @@ def expand_discovered_cases(
                         "memory": memory,
                         "timeout": timeout,
                         "check_mode": "busybox_applet",
+                        "expected_status": 0,
+                    }
+                )
+        elif kind == "bash-tests":
+            manifest = extracted_manifests.get("usr/share/bash-tests/manifest.json")
+            if manifest is None:
+                continue
+            available = set(manifest.get("tests", []))
+            selected = spec.get("tests", sorted(available))
+            timeout = float(spec.get("timeout", 60.0))
+            memory = str(spec.get("memory", "256m"))
+            for raw_name in selected:
+                name = str(raw_name)
+                if name not in available:
+                    raise SystemExit(
+                        f"Bash test `{name}` not found in /usr/share/bash-tests/tests/run-{name}"
+                    )
+                discovered.append(
+                    {
+                        "id": f"bash-suite/{name}",
+                        "argv": ["/bin/bash", f"./run-{name}"],
+                        "workdir": "/usr/share/bash-tests/tests",
+                        "env": [
+                            "PATH=/usr/share/bash-tests/bin:/usr/bin:/bin",
+                            "THIS_SH=/bin/bash",
+                            "BASH_TSTOUT=/tmp/xx",
+                            "TMPDIR=/tmp",
+                            "HOME=/tmp",
+                            "LC_ALL=C",
+                        ],
+                        "memory": memory,
+                        "timeout": timeout,
+                        "check_mode": "exit_only",
                         "expected_status": 0,
                     }
                 )

@@ -27,6 +27,8 @@ pub mod sync;
 pub mod time_sys;
 
 #[cfg(test)]
+mod clone_tests;
+#[cfg(test)]
 mod fork_fb_tests;
 #[cfg(test)]
 mod fork_refusal_tests;

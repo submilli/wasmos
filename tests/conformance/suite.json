@@ -10,6 +10,7 @@
       { "fixture": "dyncall/busybox-v2.wasm", "dest": "/bin/busybox", "mode": "755" },
       { "fixture": "dyncall/dyncall.wasm", "dest": "/bin/dyncall", "mode": "755" },
       { "fixture": "dyncall/fork_through_pointer.wasm", "dest": "/bin/fork_through_pointer", "mode": "755" },
+      { "fixture": "fork_exec/clone_vfork.wasm", "dest": "/bin/clone_vfork", "mode": "755" },
       { "fixture": "fork_exec/fork_basic.wasm", "dest": "/bin/fork_basic", "mode": "755" },
       { "fixture": "fork_exec/exec_basic.wasm", "dest": "/bin/exec_basic", "mode": "755" },
       { "fixture": "atomics/atomics_basic.wasm", "dest": "/bin/atomics_basic", "mode": "755" },
@@ -245,6 +246,11 @@
       "id": "dyncall/fork_through_pointer",
       "argv": ["/bin/fork_through_pointer"],
       "expected_file": "crates/kernel/tests/fixtures/dyncall/fork_through_pointer.expected"
+    },
+    {
+      "id": "fork_exec/clone_vfork",
+      "argv": ["/bin/clone_vfork"],
+      "expected_file": "crates/kernel/tests/fixtures/fork_exec/clone_vfork.expected"
     },
     {
       "id": "fork_exec/fork_basic",

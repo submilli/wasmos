@@ -144,7 +144,15 @@ pub fn sys_fork(ctx: &mut SyscallCtx<'_>, req: ForkRequest) -> SyscallOutcome {
     SyscallOutcome::Control(SyscallControl::Fork(req))
 }
 
-/// `SYS_clone(flags, child_stack, ptid_ptr, tls, ctid_ptr)` process-fork path.
+/// Process-fork `clone` / `clone3` flags served by this kernel (`docs/abi.md` §5.4).
+///
+/// Any flag outside this set (e.g. `CLONE_PIDFD`, `CLONE_FILES`, `CLONE_FS`, `CLONE_SIGHAND`,
+/// `CLONE_THREAD`, `CLONE_SETTLS`, namespace flags) is refused with `ENOSYS` rather than
+/// silently ignored.
+pub(crate) const SERVED_CLONE_FLAGS: u64 =
+    CLONE_VM | CLONE_VFORK | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+
+/// `SYS_clone(flags, child_stack, ptid_ptr, tls, ctid_ptr)` process-fork path (`docs/abi.md` §5.4).
 pub fn sys_clone(
     ctx: &mut SyscallCtx<'_>,
     flags: u64,
@@ -153,16 +161,22 @@ pub fn sys_clone(
     _tls: u64,
     ctid_ptr: u64,
 ) -> SyscallOutcome {
-    let is_vfork = (flags & (CLONE_VM | CLONE_VFORK)) == (CLONE_VM | CLONE_VFORK);
-    if ((flags & CLONE_VM) == 0 || is_vfork) && child_stack == 0 {
-        let fork_req = ForkRequest {
-            parent_tid_ptr: ((flags & CLONE_PARENT_SETTID) != 0 && ptid_ptr != 0).then_some(ptid_ptr),
-            child_tid_ptr: ((flags & CLONE_CHILD_SETTID) != 0 && ctid_ptr != 0).then_some(ctid_ptr),
-            clear_child_tid: if (flags & CLONE_CHILD_CLEARTID) != 0 { ctid_ptr } else { 0 },
-        };
-        return sys_fork(ctx, fork_req);
+    let high_flags = flags & !CSIGNAL;
+    let exit_signal = flags & CSIGNAL;
+    let is_vfork = (high_flags & (CLONE_VM | CLONE_VFORK)) == (CLONE_VM | CLONE_VFORK);
+    if (high_flags & !SERVED_CLONE_FLAGS) != 0
+        || ((high_flags & CLONE_VM) != 0 && !is_vfork)
+        || exit_signal != u64::from(SIGCHLD)
+        || child_stack != 0
+    {
+        return SyscallOutcome::err(Errno::Enosys);
     }
-    SyscallOutcome::err(Errno::Enosys)
+    let fork_req = ForkRequest {
+        parent_tid_ptr: ((flags & CLONE_PARENT_SETTID) != 0 && ptid_ptr != 0).then_some(ptid_ptr),
+        child_tid_ptr: ((flags & CLONE_CHILD_SETTID) != 0 && ctid_ptr != 0).then_some(ctid_ptr),
+        clear_child_tid: if (flags & CLONE_CHILD_CLEARTID) != 0 { ctid_ptr } else { 0 },
+    };
+    sys_fork(ctx, fork_req)
 }
 
 /// `SYS_thread_clone(flags, sp, ptid_ptr, boot_u64, ctid_ptr)`.
@@ -429,80 +443,4 @@ pub fn sys_wait4(
         return SyscallOutcome::ok(0);
     }
     ctx.block_on_wq(&child_wq, POLLIN)
-}
-
-#[cfg(test)]
-#[allow(clippy::panic)]
-mod tests {
-    use super::*;
-    use crate::mem::{GuestMem, GuestMemExt};
-    use crate::state::ZombieChild;
-    use crate::state::tests::insert_test_proc_and_thread;
-    use crate::syscall::SyscallHarness;
-
-    #[test]
-    fn wait4_reaps_zombie_respects_wnohang_and_wakes_on_child_exit() {
-        let mut h = SyscallHarness::new();
-        assert_eq!(h.call(|c| sys_wait4(c, -1, 0, 0, 0)), SyscallOutcome::err(Errno::Echild));
-
-        insert_test_proc_and_thread(&mut h.kernel, 2, 2, 0x2_0000);
-        if let Some(c) = h.kernel.processes.get_mut(&2) {
-            c.ppid = 1;
-        }
-        let status_ptr = h.alloc(16);
-        let ru_ptr = h.alloc(144);
-        assert_eq!(h.call(|c| sys_wait4(c, -1, status_ptr, WNOHANG, 0)), SyscallOutcome::ok(0));
-
-        let out = h.run_fn_with_wakeup(
-            |c| sys_wait4(c, -1, status_ptr, 0, ru_ptr),
-            |k, _m| {
-                k.processes.remove(&2);
-                k.zombies.insert(2, ZombieChild { ppid: 1, pgid: 2, wait_status: 7 << 8 });
-            },
-        );
-        assert_eq!(out, SyscallOutcome::ok(2));
-        assert_eq!(h.mem.read_i32(status_ptr), Ok(7 << 8));
-        assert_eq!(h.mem.read_struct::<RUsage>(ru_ptr), Ok(RUsage::default()));
-        assert!(!h.kernel.zombies.contains_key(&2));
-    }
-
-    #[test]
-    fn setpgid_setsid_and_exit_codes_behave_per_linux() {
-        let mut h = SyscallHarness::new();
-        insert_test_proc_and_thread(&mut h.kernel, 5, 5, 0x2_0000);
-        h.pid = 5;
-        h.tid = 5;
-        if let Some(p) = h.kernel.processes.get_mut(&5) {
-            p.pgid = 1;
-            p.sid = 1;
-        }
-        assert_eq!(h.call(|c| sys_setpgid(c, 0, 5)), SyscallOutcome::ok(0));
-        assert_eq!(h.call(|c| sys_getpgid(c, 0)), SyscallOutcome::ok(5));
-        assert_eq!(h.call(sys_setsid), SyscallOutcome::ok(5));
-        assert_eq!(h.call(|c| sys_getsid(c, 0)), SyscallOutcome::ok(5));
-
-        assert_eq!(h.call(|c| sys_exit(c, 9)), SyscallOutcome::Control(SyscallControl::ExitThread { code: 9 }));
-        assert_eq!(h.kernel.threads.get(&5).and_then(|t| t.thread_exit_code), Some(9));
-        assert_eq!(
-            h.call(|c| sys_exit_group(c, 3)),
-            SyscallOutcome::Control(SyscallControl::ExitGroup { code: 3 })
-        );
-        assert_eq!(h.kernel.processes.get(&5).and_then(|p| p.group_exit_status), Some(3 << 8));
-    }
-
-    #[test]
-    fn fork_sets_unwinding_and_refuses_inside_signal_handler() {
-        let mut h = SyscallHarness::new();
-        assert_eq!(
-            h.call(|c| sys_fork(c, ForkRequest::default())),
-            SyscallOutcome::Control(SyscallControl::Fork(ForkRequest::default()))
-        );
-        assert_eq!(
-            h.mem.read_u32(SyscallHarness::KB_ADDR.saturating_add(kernel_block::STATE_OFFSET)),
-            Ok(kernel_block::STATE_UNWINDING)
-        );
-
-        let _ = h.mem.write_u32(SyscallHarness::KB_ADDR.saturating_add(kernel_block::SIG_DEPTH_OFFSET), 1);
-        assert_eq!(h.call(|c| sys_fork(c, ForkRequest::default())), SyscallOutcome::err(Errno::Enosys));
-    }
 }

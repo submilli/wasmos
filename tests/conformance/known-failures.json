@@ -59,16 +59,6 @@
       "aarch64_musl_fails": true,
       "reason": "musl 1.2.5 strtold hex-float rounding edge case (also fails identically on native aarch64-linux-musl Alpine 3.21)"
     },
-    "libc-test/functional/tls_align_dlopen": {
-      "area": "dylink",
-      "issue": "M5-01",
-      "reason": "Dynamic TLS allocation for dlopen'd DSO faults (SIGSEGV)"
-    },
-    "libc-test/functional/tls_init_dlopen": {
-      "area": "dylink",
-      "issue": "M5-01",
-      "reason": "Dynamic TLS initializer for dlopen'd DSO faults (SIGSEGV)"
-    },
     "libc-test/functional/wordexp": {
       "area": "shell",
       "issue": "M0-17",
@@ -112,11 +102,6 @@
       "area": "ipc",
       "issue": "M6-06",
       "reason": "No /dev/shm, so sem_open fails and returns SEM_FAILED, a null pointer; the test does not check it, and sem_post stores through it, which ends the process with SIGSEGV (exit 139). Counted as a pass before M3-04 only because the null page was ordinary writable memory"
-    },
-    "libc-test/regression/tls_get_new-dtv": {
-      "area": "dylink",
-      "issue": "M5-01",
-      "reason": "Dynamic TLS DTV growth after dlopen faults (SIGSEGV)"
     }
   }
 }
