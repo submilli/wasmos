@@ -42,6 +42,8 @@ impl ForeignFunctionSource for GuestCode {
             3 => lower::deliver_function(cx, &self.layout),
             4 => lower::sigreturn_function(cx, &self.layout),
             5 => lower::sigaction_function(cx, &self.layout),
+            6 => lower::thread_clone_function(cx, &self.layout),
+            7 => lower::thread_start_function(cx, &self.layout),
             n => {
                 let guest = n.saturating_sub(SYNTHETIC_FUNCS as usize);
                 match guest.checked_sub(self.program.functions.len()) {

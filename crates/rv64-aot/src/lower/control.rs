@@ -108,6 +108,7 @@ impl Lower<'_, '_, '_, '_> {
                 };
                 // `None`: the call was lowered to a trap, which ended the block.
                 let Some(&resumed_at) = results.as_ref().and_then(|results| results.first()) else { return Ok(()) };
+                self.drop_reservation()?;
                 let Some(&(ret_index, ret_block)) = self.ir_blocks.get(&ret) else {
                     self.cx.return_(&[resumed_at]);
                     return Ok(());

@@ -10,11 +10,11 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use wasmos_abi::syscalls::{lookup_by_import_name, LINUX_MODULE};
-use wasmos_abi::{TargetHeader, TARGET_SECTION_NAME};
+use wasmos_abi::{TargetHeader, EXPORT_THREAD_START, TARGET_SECTION_NAME};
 use wasmos_rv64_aot::{translate, Error, FINGERPRINT, TARGET_HEADER};
 use wasmtime_environ::wasmparser::{Parser, Payload, TypeRef, Validator, WasmFeatures};
 
-const FIXTURES: [&str; 5] = ["crash", "exceptions", "process", "signals", "torture"];
+const FIXTURES: [&str; 6] = ["crash", "exceptions", "process", "signals", "threads", "torture"];
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -89,7 +89,7 @@ fn every_fixture_translates_to_a_valid_abi_v2_module_description() {
             assert!(shape.exports.contains(export), "{name}: no export {export}");
         }
         // The entry glue and at least `_start`, `main` and something they call.
-        assert!(shape.functions > 6, "{name}: {} functions", shape.functions);
+        assert!(shape.functions > 8, "{name}: {} functions", shape.functions);
     }
 }
 
@@ -125,6 +125,26 @@ fn every_module_delivers_signals_itself() {
         // this name would be called by the engine instead, from the middle of guest code.
         assert!(!shape.exports.contains("__submilli_signal_poll"), "{name}");
     }
+}
+
+/// A RISC-V libc makes a thread with `clone` and expects it to start with its creator's
+/// registers. The module turns that into `SYS_thread_clone` and is where the new thread
+/// starts (`docs/abi.md` section 16.8).
+#[test]
+fn every_module_makes_and_starts_threads_itself() {
+    for name in FIXTURES {
+        let shape = shape(&envelope(name));
+        let linux: BTreeSet<&str> = shape.imports.iter().map(|(_, import)| import.as_str()).collect();
+        // The call that makes a thread, and the page its registers travel in. A program that
+        // never names `clone` can still issue it through `syscall()`.
+        for import in ["SYS_thread_clone", "SYS_mmap", "SYS_munmap"] {
+            assert!(linux.contains(import), "{name}: no {import} in {linux:?}");
+        }
+        assert!(shape.exports.contains(EXPORT_THREAD_START), "{name}");
+    }
+    // The fixture that uses threads calls `clone` with a constant number, as libc does.
+    let shape = shape(&envelope("threads"));
+    assert!(shape.imports.iter().any(|(_, import)| import == "SYS_clone"));
 }
 
 #[test]

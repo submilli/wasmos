@@ -9,12 +9,12 @@ use wasmos_abi::RESTART_SYSCALL;
 use wasmtime_environ::WasmResult;
 
 use super::glue::{kernel_block_load, KB_SIGNAL_PENDING, KB_STATE, STATE_UNWINDING};
+use super::thread::{wants_thread, CLONE_THREAD};
 use super::{Layout, Lower, SyscallImport, UNWOUND};
 use crate::decode::{RegSet, A0};
 
 const CLONE_VM: i64 = 0x100;
 const CLONE_VFORK: i64 = 0x4000;
-const CLONE_THREAD: i64 = 0x1_0000;
 
 impl Lower<'_, '_, '_, '_> {
     /// Lowers the `ecall` at `pc`; execution continues at `next`.
@@ -24,6 +24,7 @@ impl Lower<'_, '_, '_, '_> {
         self.cx.global_set(Layout::PC, after)?;
         let typed = self.layout.typed_ecalls.get(&pc).copied();
         let Some(result) = self.syscall(typed)? else { return Ok(()) };
+        self.drop_reservation()?;
         // The host redirects the guest by changing the saved address; it has then written the
         // register file itself, so nothing here may overwrite it.
         let now = self.cx.global_get(Layout::PC)?;
@@ -143,10 +144,35 @@ impl Lower<'_, '_, '_, '_> {
                 WasmScalar::I32 => self.cx.builder.ins().ireduce(I32, value),
             });
         }
-        if import.number == nr::CLONE {
-            self.vfork_as_fork(&mut args)?;
+        if import.number != nr::CLONE {
+            return Ok(self.cx.call(import.func, &args)?.and_then(|results| results.first().copied()));
         }
-        Ok(self.cx.call(import.func, &args)?.and_then(|results| results.first().copied()))
+        // `clone` makes a thread or a process, and only the second is the kernel's `clone`.
+        let Some(&flags) = args.first() else { return Ok(None) };
+        let thread = self.cx.builder.create_block();
+        let process = self.cx.builder.create_block();
+        let join = self.cx.builder.create_block();
+        let for_thread = wants_thread(self.cx, flags);
+        self.cx.builder.ins().brif(for_thread, thread, &[], process, &[]);
+        self.cx.builder.switch_to_block(thread);
+        if let Some(result) = self.thread_clone()? {
+            self.cx.builder.def_var(self.tmp, result);
+            self.cx.builder.ins().jump(join, &[]);
+        }
+        self.cx.builder.switch_to_block(process);
+        self.vfork_as_fork(&mut args)?;
+        if let Some(&result) = self.cx.call(import.func, &args)?.as_ref().and_then(|results| results.first()) {
+            self.cx.builder.def_var(self.tmp, result);
+            self.cx.builder.ins().jump(join, &[]);
+        }
+        self.cx.builder.switch_to_block(join);
+        Ok(Some(self.cx.builder.use_var(self.tmp)))
+    }
+
+    /// `clone` with `CLONE_THREAD` (`thread`): the arguments are in the register file.
+    fn thread_clone(&mut self) -> WasmResult<Option<Value>> {
+        let unused = self.iconst(0);
+        Ok(self.cx.call(self.layout.threads.clone_func, &[unused])?.and_then(|results| results.first().copied()))
     }
 
     /// `rt_sigreturn`: every register comes back from the frame at `sp`, so no value this
@@ -186,7 +212,7 @@ impl Lower<'_, '_, '_, '_> {
     }
 
     /// The call for a number that is only known at run time: `linux.SYS__syscall(a7, a0, ...,
-    /// a5)`, except for the two calls the module answers itself. The number can be `clone`'s,
+    /// a5)`, except for the three calls the module answers itself. The number can be `clone`'s,
     /// so the caller treats every one as a possible `fork` (`docs/abi.md` §8.2).
     fn untyped_syscall(&mut self) -> WasmResult<Option<Value>> {
         let Some(func) = self.layout.fallback_func else {
@@ -197,9 +223,11 @@ impl Lower<'_, '_, '_, '_> {
         let leave = self.cx.builder.create_block();
         let stay = self.cx.builder.create_block();
         let action = self.cx.builder.create_block();
+        let not_action = self.cx.builder.create_block();
+        let thread = self.cx.builder.create_block();
         let other = self.cx.builder.create_block();
         let join = self.cx.builder.create_block();
-        for block in [leave, action] {
+        for block in [leave, action, thread] {
             self.cx.builder.set_cold_block(block);
         }
         let is_return = self.cx.builder.ins().icmp_imm_u(IntCC::Equal, number, i64::from(nr::RT_SIGRETURN));
@@ -208,10 +236,22 @@ impl Lower<'_, '_, '_, '_> {
         self.sigreturn()?;
         self.cx.builder.switch_to_block(stay);
         let is_action = self.cx.builder.ins().icmp_imm_u(IntCC::Equal, number, i64::from(nr::RT_SIGACTION));
-        self.cx.builder.ins().brif(is_action, action, &[], other, &[]);
+        self.cx.builder.ins().brif(is_action, action, &[], not_action, &[]);
 
         self.cx.builder.switch_to_block(action);
         if let Some(result) = self.sigaction()? {
+            self.cx.builder.def_var(self.tmp, result);
+            self.cx.builder.ins().jump(join, &[]);
+        }
+        self.cx.builder.switch_to_block(not_action);
+        let is_clone = self.cx.builder.ins().icmp_imm_u(IntCC::Equal, number, i64::from(nr::CLONE));
+        let flags = self.x(10);
+        let thread_flag = self.cx.builder.ins().band_imm_u(flags, CLONE_THREAD);
+        let zero = self.iconst(0);
+        let for_thread = self.cx.builder.ins().select(is_clone, thread_flag, zero);
+        self.cx.builder.ins().brif(for_thread, thread, &[], other, &[]);
+        self.cx.builder.switch_to_block(thread);
+        if let Some(result) = self.thread_clone()? {
             self.cx.builder.def_var(self.tmp, result);
             self.cx.builder.ins().jump(join, &[]);
         }

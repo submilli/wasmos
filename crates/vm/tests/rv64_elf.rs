@@ -89,7 +89,7 @@ fn a_riscv64_executable_compiles_to_an_abi_v2_module() {
         assert!(imports.iter().any(|i| i == name), "missing import {name} in {imports:?}");
     }
     assert!(imports.iter().all(|i| i.starts_with("submilli.") || i.starts_with("linux.SYS_")));
-    for name in ["_start", "__stack_pointer", "__tls_base", "rv64.x10", "rv64.f31", "rv64.pc"] {
+    for name in ["_start", "__submilli_thread_start", "__stack_pointer", "__tls_base", "rv64.x10", "rv64.f31", "rv64.pc"] {
         assert!(module.get_export(name).is_some(), "missing export {name}");
     }
 
@@ -126,6 +126,13 @@ fn signal_handlers_run_as_they_do_on_linux() {
     let os = os_with(None, &[("signals", "rv64/signals.elf")]);
     let actual = run(&os, &["/bin/signals"], &[]);
     assert_eq!(actual, format!("{}status 0\n", expected("rv64/signals.expected")));
+}
+
+#[test]
+fn threads_run_as_they_do_on_linux() {
+    let os = os_with(None, &[("threads", "rv64/threads.elf")]);
+    let actual = run(&os, &["/bin/threads"], &[]);
+    assert_eq!(actual, format!("{}status 0\n", expected("rv64/threads.expected")));
 }
 
 #[test]

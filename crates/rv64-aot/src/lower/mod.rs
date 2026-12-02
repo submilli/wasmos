@@ -20,9 +20,11 @@ mod glue;
 mod ops;
 mod signal;
 mod syscall;
+mod thread;
 
 pub use glue::{enter_function, start_function, unknown_function};
 pub use signal::{deliver_function, sigaction_function, sigreturn_function};
+pub use thread::{thread_clone_function, thread_start_function, ThreadLayout};
 
 use std::collections::BTreeMap;
 
@@ -34,7 +36,7 @@ use wasmos_abi::syscalls::WasmScalar;
 use wasmtime_environ::WasmResult;
 use wasmtime_internal_cranelift::ForeignCx;
 
-use crate::decode::{fbit, xbit, RegSet};
+use crate::decode::{fbit, xbit, Op, RegSet};
 use crate::elf::ProgramHeaders;
 use crate::flow::{self, Flow};
 use crate::program::{Block, Function, Program, Term};
@@ -103,6 +105,7 @@ pub struct Layout {
     pub stack_guard: u64,
     pub mprotect: Option<SyscallImport>,
     pub signals: SignalLayout,
+    pub threads: ThreadLayout,
 }
 
 impl Layout {
@@ -167,6 +170,8 @@ pub(crate) struct Lower<'l, 'a, 'f, 'e> {
     /// the engine's check branches to, the address of the loop header, and the registers to
     /// store there.
     polls: Vec<(ir::Block, u64, RegSet)>,
+    /// Whether the function has an `sc`: see `drop_reservation`.
+    has_sc: bool,
 }
 
 /// Builds guest function `index`, or with `twin` its enter-anywhere copy.
@@ -195,7 +200,8 @@ pub fn guest_function(
         .map(|(i, b)| (b.start, (i, cx.builder.create_block())))
         .collect();
     let polls = Vec::new();
-    let mut lower = Lower { cx, prog, layout, func, xv, fv, tmp, dispatch_pc, dispatch, ir_blocks, twin, polls };
+    let has_sc = blocks.iter().flat_map(|block| &block.insts).any(|(_, inst)| matches!(inst.op, Op::Sc));
+    let mut lower = Lower { cx, prog, layout, func, xv, fv, tmp, dispatch_pc, dispatch, ir_blocks, twin, polls, has_sc };
     lower.entry(index, &blocks, &flow)?;
     for (i, block) in blocks.iter().enumerate() {
         lower.block(i, block, &flow)?;
@@ -277,6 +283,24 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
         Ok(())
     }
 
+    /// Forgets the reservation of the last `lr`, where another thread of the process may have
+    /// run since: at the function's entry and its loop headers, where the engine can preempt
+    /// it, after a call, and after an `ecall`.
+    ///
+    /// Linux drops the reservation on every switch to another thread, so an `sc` only succeeds
+    /// if nothing else ran since its `lr`. Without this, a thread preempted between the two
+    /// could come back to a word that was changed and changed back, and store over it. Only a
+    /// function with an `sc` needs it: whatever happened before control last arrived in that
+    /// function is forgotten on arrival. In the sequences compilers emit, nothing between the
+    /// `lr` and the `sc` is such a place, so they are not slowed down and never fail for this.
+    pub(super) fn drop_reservation(&mut self) -> WasmResult<()> {
+        if !self.has_sc {
+            return Ok(());
+        }
+        let none = self.iconst(u64::MAX);
+        self.cx.global_set(Layout::RESERVED_ADDR, none)
+    }
+
     /// Entry: the function's start is the fast path; any other address goes through the
     /// dispatch block, which also serves indirect jumps inside the function.
     fn entry(&mut self, index: usize, blocks: &[Block], flow: &Flow) -> WasmResult<()> {
@@ -288,6 +312,7 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
             self.cx.trap_unreachable();
             return Ok(());
         };
+        self.drop_reservation()?;
         let start = self.iconst(self.func.start);
         let at_start = self.cx.builder.ins().icmp(IntCC::Equal, pc, start);
         let fast = self.cx.builder.create_block();
@@ -364,6 +389,7 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
             self.cx.builder.set_cold_block(poll);
             self.cx.loop_header_with_poll(poll);
             self.polls.push((poll, block.start, flow.dirty_in(index)));
+            self.drop_reservation()?;
         }
         let dirty = flow.dirty_at_end(index);
         let mut insts = block.insts.iter().peekable();

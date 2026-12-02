@@ -13,3 +13,4 @@ zig cc $FLAGS -static -fPIE -pie -o process.elf process.c
 zig c++ $FLAGS -static -o exceptions.elf exceptions.cpp
 zig cc $FLAGS -static -o crash.elf crash.c
 zig cc $FLAGS -static -o signals.elf signals.c
+zig cc $FLAGS -static -o threads.elf threads.c

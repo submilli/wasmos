@@ -6,10 +6,11 @@ use cranelift_codegen::ir::types::{F64, I32, I64};
 use cranelift_codegen::ir::{self, InstBuilder, MemFlagsData, Value};
 use cranelift_frontend::Variable;
 use wasmos_abi::kernel_block;
+use wasmos_abi::syscalls::WasmScalar;
 use wasmtime_environ::WasmResult;
 use wasmtime_internal_cranelift::ForeignCx;
 
-use super::{Layout, UNWOUND};
+use super::{Layout, SyscallImport, UNWOUND};
 use crate::envelope::PAGE;
 
 /// Kernel block fields (`docs/abi.md` §6), in the types the code generator takes them in.
@@ -18,7 +19,7 @@ pub(super) const KB_SIGNAL_PENDING: u32 = kernel_block::SIGNAL_PENDING_OFFSET as
 const KB_FORK_RESULT: u32 = kernel_block::FORK_RESULT_OFFSET as u32;
 const STATE_RUNNING: i64 = kernel_block::STATE_RUNNING as i64;
 pub(super) const STATE_UNWINDING: i64 = kernel_block::STATE_UNWINDING as i64;
-const STATE_REWINDING: i64 = kernel_block::STATE_REWINDING as i64;
+pub(super) const STATE_REWINDING: i64 = kernel_block::STATE_REWINDING as i64;
 
 const PROT_NONE: i64 = 0;
 
@@ -29,36 +30,15 @@ const AT_PHNUM: i64 = 5;
 
 /// `_start()`: the entry the kernel calls for a new process, and again after a `fork`.
 pub fn start_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, segments: &[(u64, u32)]) -> WasmResult<()> {
-    // `fork` step 5 (`docs/abi.md` §8.1): the kernel calls `_start` again in both processes.
-    // All there is to restore is already in the globals and in memory, so rewinding is one
-    // jump to the saved address with `fork`'s result in `a0`.
     let Some(state) = kernel_block_load(cx, I32, KB_STATE)? else { return Ok(()) };
     let rewinding = cx.builder.ins().icmp_imm_u(IntCC::Equal, state, STATE_REWINDING);
-    let rewind = cx.builder.create_block();
+    let after_fork = cx.builder.create_block();
     let first_start = cx.builder.create_block();
-    cx.builder.set_cold_block(rewind);
-    cx.builder.ins().brif(rewinding, rewind, &[], first_start, &[]);
+    cx.builder.set_cold_block(after_fork);
+    cx.builder.ins().brif(rewinding, after_fork, &[], first_start, &[]);
 
-    cx.builder.switch_to_block(rewind);
-    if let Some((addr, flags)) = kernel_block_field(cx, KB_STATE, 4)? {
-        let running = cx.builder.ins().iconst(I32, STATE_RUNNING);
-        cx.builder.ins().store(flags, running, addr, 0);
-        if let Some(result) = kernel_block_load(cx, I64, KB_FORK_RESULT)? {
-            cx.global_set(Layout::x_global(10), result)?;
-            // The child of a `vfork`-style `clone` starts on the stack the call named.
-            let child_sp = cx.global_get(Layout::CHILD_SP)?;
-            let zero = cx.builder.ins().iconst(I64, 0);
-            cx.global_set(Layout::CHILD_SP, zero)?;
-            let is_child = cx.builder.ins().icmp(IntCC::Equal, result, zero);
-            let sp = cx.global_get(Layout::x_global(2))?;
-            let on_child_stack = cx.builder.ins().select(is_child, child_sp, zero);
-            let moved = cx.builder.ins().icmp(IntCC::NotEqual, on_child_stack, zero);
-            let new_sp = cx.builder.ins().select(moved, child_sp, sp);
-            cx.global_set(Layout::x_global(2), new_sp)?;
-            let pc = cx.global_get(Layout::PC)?;
-            cx.return_call(layout.enter_func, &[pc])?;
-        }
-    }
+    cx.builder.switch_to_block(after_fork);
+    rewind(cx, layout)?;
 
     cx.builder.switch_to_block(first_start);
     for (index, &(vaddr, len)) in segments.iter().enumerate() {
@@ -81,6 +61,43 @@ pub fn start_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, segments:
     cx.return_call(layout.enter_func, &[entry])?;
     cx.builder.seal_all_blocks();
     Ok(())
+}
+
+/// `fork` step 5 (`docs/abi.md` §8.1): the kernel has called the thread's entry again, in both
+/// processes. All there is to restore is already in the globals and in memory, so rewinding
+/// is one jump to the saved address with `fork`'s result in `a0`. Ends the block.
+pub(super) fn rewind(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+    let Some((addr, flags)) = kernel_block_field(cx, KB_STATE, 4)? else { return Ok(()) };
+    let running = cx.builder.ins().iconst(I32, STATE_RUNNING);
+    cx.builder.ins().store(flags, running, addr, 0);
+    let Some(result) = kernel_block_load(cx, I64, KB_FORK_RESULT)? else { return Ok(()) };
+    cx.global_set(Layout::x_global(10), result)?;
+    // The child of a `vfork`-style `clone` starts on the stack the call named.
+    let child_sp = cx.global_get(Layout::CHILD_SP)?;
+    let zero = cx.builder.ins().iconst(I64, 0);
+    cx.global_set(Layout::CHILD_SP, zero)?;
+    let is_child = cx.builder.ins().icmp(IntCC::Equal, result, zero);
+    let sp = cx.global_get(Layout::x_global(2))?;
+    let on_child_stack = cx.builder.ins().select(is_child, child_sp, zero);
+    let moved = cx.builder.ins().icmp(IntCC::NotEqual, on_child_stack, zero);
+    let new_sp = cx.builder.ins().select(moved, child_sp, sp);
+    cx.global_set(Layout::x_global(2), new_sp)?;
+    let pc = cx.global_get(Layout::PC)?;
+    cx.return_call(layout.enter_func, &[pc])
+}
+
+/// Calls the typed import `import` with `args`, each narrowed to the type the import takes.
+/// `None`: the call was lowered to a trap.
+pub(super) fn call_import(cx: &mut ForeignCx<'_, '_, '_>, import: SyscallImport, args: &[Value]) -> WasmResult<Option<Value>> {
+    let args: Vec<Value> = args
+        .iter()
+        .zip(import.params)
+        .map(|(&value, param)| match param {
+            WasmScalar::I64 => value,
+            WasmScalar::I32 => cx.builder.ins().ireduce(I32, value),
+        })
+        .collect();
+    Ok(cx.call(import.func, &args)?.and_then(|results| results.first().copied()))
 }
 
 /// Adds `entries` to the auxiliary vector of the argument block at `sp` (`docs/abi.md` §4).

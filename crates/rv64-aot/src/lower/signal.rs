@@ -27,11 +27,10 @@ use cranelift_codegen::ir::types::{F64, I32, I64};
 use cranelift_codegen::ir::{InstBuilder, Value};
 use wasmos_abi::kernel_block;
 use wasmos_abi::signal::{SigFrame, UContext};
-use wasmos_abi::syscalls::WasmScalar;
 use wasmtime_environ::WasmResult;
 use wasmtime_internal_cranelift::ForeignCx;
 
-use super::glue::{kernel_block_load, load, store, KB_SIGNAL_PENDING};
+use super::glue::{call_import, kernel_block_load, load, store, KB_SIGNAL_PENDING};
 use super::{Layout, Lower};
 
 /// Size of Linux's riscv64 `struct rt_sigframe`: a 128-byte `siginfo` and a 960-byte
@@ -245,14 +244,7 @@ pub fn sigaction_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Wa
     cx.builder.switch_to_block(issue);
     let act_arg = cx.builder.use_var(act_arg);
     let old_arg = cx.builder.ins().select(old, kold, zero);
-    let mut args = Vec::with_capacity(4);
-    for (value, param) in [signo, act_arg, old_arg, size].into_iter().zip(import.params) {
-        args.push(match param {
-            WasmScalar::I64 => value,
-            WasmScalar::I32 => cx.builder.ins().ireduce(I32, value),
-        });
-    }
-    let Some(result) = call(cx, import.func, &args)? else { return Ok(()) };
+    let Some(result) = call_import(cx, import, &[signo, act_arg, old_arg, size])? else { return Ok(()) };
     let succeeded = cx.builder.ins().icmp(IntCC::Equal, result, zero);
     let wanted = cx.builder.ins().icmp(IntCC::NotEqual, old, zero);
     let report = cx.builder.ins().band(succeeded, wanted);

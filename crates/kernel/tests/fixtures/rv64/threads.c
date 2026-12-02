@@ -1,0 +1,578 @@
+// A `linux/riscv64` program with threads (`docs/abi.md` section 16.8): `pthread_create` and
+// `pthread_join`, a mutex and a condition variable, thread-local storage, the atomic
+// instructions between threads that preempt each other, a signal sent to one thread, `fork`
+// from a thread, and threads made with a raw `clone` the way the Go runtime makes them: no
+// `CLONE_SETTLS`, the new thread's arguments kept below the stack pointer it starts with.
+//
+// Only the main thread prints, so the output has one order.
+// See README.md for how the binary was built.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <linux/futex.h>
+#include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void say(const char *s) { write(1, s, strlen(s)); }
+
+// Prints "label value\n".
+static void sayn(const char *label, long v) {
+    char buf[32];
+    int i = 30;
+    int neg = v < 0;
+    unsigned long u = neg ? -(unsigned long)v : (unsigned long)v;
+    buf[31] = '\n';
+    do {
+        buf[i--] = (char)('0' + u % 10);
+        u /= 10;
+    } while (u);
+    if (neg) buf[i--] = '-';
+    say(label);
+    say(" ");
+    write(1, buf + i + 1, (size_t)(31 - i));
+}
+
+#define THREADS 4
+
+// --- create and join ---
+
+static pid_t tids[8];
+
+static void *square(void *arg) {
+    long n = (long)arg;
+    tids[n] = (pid_t)syscall(SYS_gettid);
+    if (n == 7) pthread_exit((void *)(n * n));
+    return (void *)(n * n);
+}
+
+static void test_join(void) {
+    pthread_t t[8];
+    long sum = 0, distinct = 1;
+    for (long i = 0; i < 8; i++) {
+        if (pthread_create(&t[i], 0, square, (void *)i)) say("pthread_create failed\n");
+    }
+    for (long i = 0; i < 8; i++) {
+        void *ret;
+        pthread_join(t[i], &ret);
+        sum += (long)ret;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (tids[i] <= 0 || tids[i] == getpid()) distinct = 0;
+        for (int j = 0; j < i; j++) {
+            if (tids[i] == tids[j]) distinct = 0;
+        }
+    }
+    sayn("eight threads returned squares that sum to", sum);
+    sayn("each had a thread id of its own", distinct);
+    sayn("the main thread's id is the process id", syscall(SYS_gettid) == getpid());
+}
+
+// --- threads preempt each other in loops that make no system call ---
+
+static volatile long progress[2];
+static atomic_int running;
+
+static void *spin(void *arg) {
+    long me = (long)arg, other = 1 - me;
+    long last = progress[other], seen = 0;
+    atomic_fetch_add(&running, 1);
+    while (atomic_load(&running) < 2) sched_yield();
+    // Each time the other thread's count has moved, it ran while this one was stopped.
+    for (long i = 0; i < 4000000000L && seen < 3; i++) {
+        long now = progress[other];
+        progress[me]++;
+        if (now != last) {
+            last = now;
+            seen++;
+        }
+    }
+    return (void *)seen;
+}
+
+static void test_preemption(void) {
+    pthread_t t[2];
+    void *seen[2];
+    for (long i = 0; i < 2; i++) pthread_create(&t[i], 0, spin, (void *)i);
+    for (int i = 0; i < 2; i++) pthread_join(t[i], &seen[i]);
+    sayn("two busy threads take turns", (long)seen[0] == 3 && (long)seen[1] == 3);
+}
+
+// --- mutex ---
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile long guarded;
+
+static void *add_locked(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 300000; i++) {
+        pthread_mutex_lock(&lock);
+        guarded = guarded + 1;
+        pthread_mutex_unlock(&lock);
+    }
+    return 0;
+}
+
+static void test_mutex(void) {
+    pthread_t t[THREADS];
+    for (int i = 0; i < THREADS; i++) pthread_create(&t[i], 0, add_locked, 0);
+    for (int i = 0; i < THREADS; i++) pthread_join(t[i], 0);
+    sayn("counter under a mutex", guarded);
+}
+
+// --- condition variable: a bounded queue ---
+
+#define SLOTS 4
+#define ITEMS 2000
+
+static pthread_mutex_t qlock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t not_empty = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t not_full = PTHREAD_COND_INITIALIZER;
+static long queue[SLOTS];
+static int queued, head, producers_left;
+
+static void *produce(void *arg) {
+    long base = (long)arg;
+    for (long i = 1; i <= ITEMS; i++) {
+        pthread_mutex_lock(&qlock);
+        while (queued == SLOTS) pthread_cond_wait(&not_full, &qlock);
+        queue[(head + queued++) % SLOTS] = base + i;
+        pthread_cond_signal(&not_empty);
+        pthread_mutex_unlock(&qlock);
+    }
+    pthread_mutex_lock(&qlock);
+    producers_left--;
+    pthread_cond_broadcast(&not_empty);
+    pthread_mutex_unlock(&qlock);
+    return 0;
+}
+
+static void *consume(void *arg) {
+    long sum = 0;
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&qlock);
+        while (queued == 0 && producers_left) pthread_cond_wait(&not_empty, &qlock);
+        if (queued == 0) {
+            pthread_mutex_unlock(&qlock);
+            return (void *)sum;
+        }
+        sum += queue[head];
+        head = (head + 1) % SLOTS;
+        queued--;
+        pthread_cond_signal(&not_full);
+        pthread_mutex_unlock(&qlock);
+    }
+}
+
+static void test_condvar(void) {
+    pthread_t p[2], c[2];
+    long sum = 0;
+    producers_left = 2;
+    for (long i = 0; i < 2; i++) pthread_create(&c[i], 0, consume, 0);
+    for (long i = 0; i < 2; i++) pthread_create(&p[i], 0, produce, (void *)(i * 1000000));
+    for (int i = 0; i < 2; i++) pthread_join(p[i], 0);
+    for (int i = 0; i < 2; i++) {
+        void *part;
+        pthread_join(c[i], &part);
+        sum += (long)part;
+    }
+    // 2 * (1 + ... + 2000), and 2000 times the second producer's base.
+    sayn("two consumers took everything two producers made", sum == 2 * 2001000L + 2000 * 1000000L);
+}
+
+// --- thread-local storage ---
+
+static __thread long tls_init = 7;
+static __thread long tls_zero;
+static __thread char tls_name[16] = "template";
+static long *tls_addr[THREADS];
+static atomic_int tls_ok;
+static pthread_barrier_t tls_barrier;
+
+static void *use_tls(void *arg) {
+    long n = (long)arg;
+    int ok = tls_init == 7 && tls_zero == 0 && !strcmp(tls_name, "template");
+    tls_init += n;
+    tls_zero = n * 100;
+    tls_name[0] = (char)('A' + n);
+    tls_addr[n] = &tls_init;
+    errno = (int)(40 + n);
+    // Every thread has written before any thread reads back.
+    pthread_barrier_wait(&tls_barrier);
+    ok = ok && tls_init == 7 + n && tls_zero == n * 100 && tls_name[0] == 'A' + n && errno == 40 + n;
+    atomic_fetch_add(&tls_ok, ok);
+    return 0;
+}
+
+static void test_tls(void) {
+    pthread_t t[THREADS];
+    int distinct = 1;
+    errno = 5;
+    pthread_barrier_init(&tls_barrier, 0, THREADS);
+    for (long i = 0; i < THREADS; i++) pthread_create(&t[i], 0, use_tls, (void *)i);
+    for (int i = 0; i < THREADS; i++) pthread_join(t[i], 0);
+    for (int i = 0; i < THREADS; i++) {
+        if (tls_addr[i] == &tls_init) distinct = 0;
+        for (int j = 0; j < i; j++) {
+            if (tls_addr[i] == tls_addr[j]) distinct = 0;
+        }
+    }
+    sayn("threads that saw their own thread-local values", atomic_load(&tls_ok));
+    sayn("each at an address of its own", distinct);
+    sayn("the main thread's are untouched", tls_init == 7 && tls_zero == 0 && !strcmp(tls_name, "template") && errno == 5);
+}
+
+static pthread_key_t key;
+static atomic_long destroyed;
+
+static void destroy(void *value) { atomic_fetch_add(&destroyed, (long)value); }
+
+static void *set_key(void *arg) {
+    pthread_setspecific(key, arg);
+    return pthread_getspecific(key);
+}
+
+static void test_keys(void) {
+    pthread_t t[THREADS];
+    long got = 0;
+    pthread_key_create(&key, destroy);
+    for (long i = 0; i < THREADS; i++) pthread_create(&t[i], 0, set_key, (void *)(i + 1));
+    for (int i = 0; i < THREADS; i++) {
+        void *value;
+        pthread_join(t[i], &value);
+        got += (long)value;
+    }
+    sayn("thread-specific values", got);
+    sayn("their destructors ran at thread exit", atomic_load(&destroyed));
+}
+
+// --- atomic instructions between threads ---
+
+#define ROUNDS 200000
+
+static atomic_long added;        // `amoadd`
+static atomic_long swapped;      // an `lr`/`sc` loop
+static atomic_int spinlock;      // `lr`/`sc` again, guarding the next one
+static volatile long under_spinlock;
+static atomic_long maximum;
+
+static void *hammer(void *arg) {
+    long n = (long)arg;
+    for (long i = 0; i < ROUNDS; i++) {
+        atomic_fetch_add(&added, 1);
+
+        long old = atomic_load(&swapped);
+        while (!atomic_compare_exchange_weak(&swapped, &old, old + 2)) {}
+
+        int unlocked = 0;
+        while (!atomic_compare_exchange_strong(&spinlock, &unlocked, 1)) {
+            unlocked = 0;
+            sched_yield();
+        }
+        under_spinlock = under_spinlock + 1;
+        atomic_store(&spinlock, 0);
+
+        long seen = atomic_load(&maximum), mine = n * ROUNDS + i;
+        while (seen < mine && !atomic_compare_exchange_weak(&maximum, &seen, mine)) {}
+    }
+    return 0;
+}
+
+static void test_atomics(void) {
+    pthread_t t[THREADS];
+    for (long i = 0; i < THREADS; i++) pthread_create(&t[i], 0, hammer, (void *)i);
+    for (int i = 0; i < THREADS; i++) pthread_join(t[i], 0);
+    sayn("atomic adds", atomic_load(&added));
+    sayn("compare-and-swap adds of two", atomic_load(&swapped));
+    sayn("counter under a spinlock", under_spinlock);
+    sayn("atomic maximum", atomic_load(&maximum));
+}
+
+// --- a reservation does not outlive the thread's turn ---
+
+// lr_wait_sc(word, armed, turn): `lr.w` on `word`, then a loop until `*turn` is set, then
+// `sc.w` of the loaded value plus 100. Returns what `sc.w` did: 0 if it stored.
+long lr_wait_sc(int *word, volatile int *armed, volatile int *turn);
+// lr_syscall_sc(word): the same with a system call in between instead of a loop.
+long lr_syscall_sc(int *word);
+__asm__(
+    ".text\n"
+    ".globl lr_wait_sc\n"
+    ".type lr_wait_sc, %function\n"
+    "lr_wait_sc:\n"
+    "    lr.w t0, (a0)\n"
+    "    li t1, 1\n"
+    "    sw t1, 0(a1)\n"
+    "1:\n"
+    "    lw t1, 0(a2)\n"
+    "    beqz t1, 1b\n"
+    "    addi t0, t0, 100\n"
+    "    sc.w t2, t0, (a0)\n"
+    "    mv a0, t2\n"
+    "    ret\n"
+    ".globl lr_syscall_sc\n"
+    ".type lr_syscall_sc, %function\n"
+    "lr_syscall_sc:\n"
+    "    mv t3, a0\n"
+    "    lr.w t0, (t3)\n"
+    "    li a7, 124\n"
+    "    ecall\n"
+    "    addi t0, t0, 100\n"
+    "    sc.w t2, t0, (t3)\n"
+    "    mv a0, t2\n"
+    "    ret\n");
+
+static int reserved_word = 1000;
+static volatile int armed, turn;
+
+// Changes the word and puts the old value back while the other thread sits between its
+// `lr` and its `sc`: a store the value alone does not show.
+static void *write_it_back(void *arg) {
+    (void)arg;
+    while (!armed) sched_yield();
+    reserved_word = 5;
+    reserved_word = 1000;
+    turn = 1;
+    return 0;
+}
+
+static void test_reservation(void) {
+    pthread_t t;
+    pthread_create(&t, 0, write_it_back, 0);
+    long failed = lr_wait_sc(&reserved_word, &armed, &turn);
+    pthread_join(t, 0);
+    sayn("sc fails after another thread wrote the word back", failed != 0 && reserved_word == 1000);
+    failed = lr_syscall_sc(&reserved_word);
+    sayn("sc fails after a system call", failed != 0 && reserved_word == 1000);
+}
+
+// --- a signal sent to one thread ---
+
+static pthread_t handled_on;
+static atomic_int handled;
+static sem_t ready;
+
+static void on_usr1(int sig) {
+    (void)sig;
+    handled_on = pthread_self();
+    atomic_store(&handled, 1);
+}
+
+static void *wait_for_signal(void *arg) {
+    (void)arg;
+    sem_post(&ready);
+    while (!atomic_load(&handled)) {}
+    return 0;
+}
+
+static void test_signal(void) {
+    pthread_t t;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &sa, 0);
+    sem_init(&ready, 0, 0);
+    pthread_create(&t, 0, wait_for_signal, 0);
+    sem_wait(&ready);
+    pthread_kill(t, SIGUSR1);
+    pthread_join(t, 0);
+    sayn("pthread_kill ran the handler on that thread", pthread_equal(handled_on, t) && !pthread_equal(handled_on, pthread_self()));
+}
+
+// --- fork from a thread ---
+
+static void *fork_here(void *arg) {
+    int status = 0;
+    tls_zero = (long)arg;
+    pid_t pid = fork();
+    if (pid == 0) {
+        // The child is this thread alone, with this thread's stack and thread-local storage.
+        _exit(tls_zero == (long)arg && syscall(SYS_gettid) == getpid() ? 23 : 1);
+    }
+    while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {}
+    return (void *)(long)(pid > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+}
+
+static void test_fork(void) {
+    pthread_t t;
+    void *status;
+    pthread_create(&t, 0, fork_here, (void *)99);
+    pthread_join(t, &status);
+    sayn("fork in a thread: child exited with", (long)status);
+}
+
+// --- a detached thread, and many threads one after another ---
+
+static sem_t detached_done;
+
+static void *detached(void *arg) {
+    (void)arg;
+    sem_post(&detached_done);
+    return 0;
+}
+
+static void *nothing(void *arg) { return arg; }
+
+static void test_many(void) {
+    pthread_attr_t attr;
+    pthread_t t;
+    long made = 0;
+    sem_init(&detached_done, 0, 0);
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_create(&t, &attr, detached, 0);
+    sem_wait(&detached_done);
+    say("a detached thread ran\n");
+
+    // Enough of them that anything left behind by each one would exhaust memory.
+    for (long i = 0; i < 6000; i++) {
+        void *ret = 0;
+        if (pthread_create(&t, 0, nothing, (void *)i)) break;
+        pthread_join(t, &ret);
+        made += ret == (void *)i;
+    }
+    sayn("threads made one after another", made);
+}
+
+// --- raw clone, as a runtime without a libc makes a thread ---
+
+// raw_thread(flags, stack_top, fn, arg, ptid, ctid) -> thread id or negative errno.
+//
+// The Go runtime's `clone`: what the new thread needs is stored below the stack pointer it
+// starts with, and read back from there. Nothing else may write to that stack before the
+// thread does. `s2` and `fs0` are set first: the new thread must start with every register
+// its creator had, and it passes these two on to `fn(arg, s2, fs0)`.
+long raw_thread(unsigned long flags, void *stack_top, void (*fn)(void *, long, double), void *arg, pid_t *ptid, pid_t *ctid);
+__asm__(
+    ".text\n"
+    ".globl raw_thread\n"
+    ".type raw_thread, %function\n"
+    "raw_thread:\n"
+    "    addi sp, sp, -16\n"
+    "    sd s2, 0(sp)\n"
+    "    fsd fs0, 8(sp)\n"
+    "    sd a2, -8(a1)\n"
+    "    sd a3, -16(a1)\n"
+    "    li t0, 1234\n"
+    "    sd t0, -24(a1)\n"
+    "    li s2, 0x5eed\n"
+    "    fcvt.d.l fs0, s2\n"
+    "    mv a2, a4\n"
+    "    li a3, 0\n"
+    "    mv a4, a5\n"
+    "    li a7, 220\n"
+    "    ecall\n"
+    "    beqz a0, 1f\n"
+    "    ld s2, 0(sp)\n"
+    "    fld fs0, 8(sp)\n"
+    "    addi sp, sp, 16\n"
+    "    ret\n"
+    "1:\n"
+    "    ld t0, -24(sp)\n"
+    "    li t1, 1234\n"
+    "    bne t0, t1, 2f\n"
+    "    ld t2, -8(sp)\n"
+    "    ld a0, -16(sp)\n"
+    "    mv a1, s2\n"
+    "    fmv.d fa0, fs0\n"
+    "    jalr t2\n"
+    "2:\n"
+    "    li a0, 0\n"
+    "    li a7, 93\n"
+    "    ecall\n"
+    "    j 2b\n");
+
+// What the Go runtime passes: memory, filesystem state, descriptors, signal handlers and
+// System V semaphore undo lists shared, in the same thread group.
+#define GO_FLAGS 0x50f00UL
+
+struct raw_result {
+    atomic_int done;
+    pid_t tid;
+    long s2;
+    double fs0;
+    long *tls;
+    uintptr_t stack_var;
+};
+
+static long shared_global = 31;
+
+// Runs with its creator's thread pointer, so it stays away from anything in libc that
+// belongs to a thread.
+static void raw_child(void *arg, long s2, double fs0) {
+    struct raw_result *r = arg;
+    char here;
+    r->tid = (pid_t)syscall(SYS_gettid);
+    r->s2 = s2;
+    r->fs0 = fs0;
+    r->tls = &tls_init;
+    r->stack_var = (uintptr_t)&here;
+    shared_global += 11;
+    atomic_store(&r->done, 1);
+    syscall(SYS_futex, &r->done, FUTEX_WAKE, 1, 0, 0, 0);
+}
+
+static void *new_stack(size_t size) {
+    char *base = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return base == MAP_FAILED ? 0 : base + size;
+}
+
+static void test_raw_clone(void) {
+    static struct raw_result r, r2;
+    static pid_t ptid, ctid;
+    size_t size = 256 << 10;
+    char *top = new_stack(size);
+    long tid = raw_thread(GO_FLAGS, top, raw_child, &r, 0, 0);
+    while (!atomic_load(&r.done)) syscall(SYS_futex, &r.done, FUTEX_WAIT, 0, 0, 0, 0);
+    sayn("raw clone returned a new thread id", tid > 0 && tid != getpid());
+    sayn("the thread saw that id", r.tid == tid);
+    sayn("it ran on the stack it was given", r.stack_var < (uintptr_t)top && r.stack_var > (uintptr_t)top - size);
+    sayn("it found what was left below the stack pointer", r.done);
+    sayn("it started with its creator's s2", r.s2 == 0x5eed);
+    sayn("and fs0", r.fs0 == (double)0x5eed);
+    sayn("and thread pointer", r.tls == &tls_init);
+    sayn("it shares memory", shared_global);
+
+    // The same with the thread ids the kernel stores and clears.
+    ctid = -1;
+    top = new_stack(size);
+    tid = raw_thread(GO_FLAGS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID, top, raw_child, &r2, &ptid, &ctid);
+    sayn("CLONE_PARENT_SETTID stored the id", tid > 0 && ptid == tid);
+    // Cleared, with a wake, when the thread has exited.
+    for (pid_t now; (now = ctid) != 0;) syscall(SYS_futex, &ctid, FUTEX_WAIT, now, 0, 0, 0);
+    sayn("CLONE_CHILD_CLEARTID cleared it at exit", ctid == 0 && atomic_load(&r2.done));
+
+    // Calls the kernel refuses leave nothing behind, however many there are.
+    long refused = 0;
+    for (int i = 0; i < 6000; i++) {
+        // A thread has to share its creator's signal handlers.
+        refused += raw_thread(CLONE_VM | CLONE_THREAD, top, raw_child, &r2, 0, 0) == -EINVAL;
+    }
+    sayn("clone calls refused with EINVAL", refused);
+    sayn("a thread needs a stack", syscall(SYS_clone, GO_FLAGS, 0, 0, 0, 0) == -1 && errno == EINVAL);
+}
+
+int main(void) {
+    test_join();
+    test_preemption();
+    test_mutex();
+    test_condvar();
+    test_tls();
+    test_keys();
+    test_atomics();
+    test_reservation();
+    test_signal();
+    test_fork();
+    test_many();
+    test_raw_clone();
+    say("done\n");
+    return 0;
+}

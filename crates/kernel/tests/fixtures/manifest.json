@@ -431,6 +431,16 @@
       "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
     },
     {
+      "path": "rv64/threads.elf",
+      "sha256": "7f3457642518dd84862eb3ea5762da96604543b3e4dab831844cd94243ca7503",
+      "size": 23632,
+      "abi_major": 2,
+      "source": "rv64/threads.c",
+      "expected": "rv64/threads.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
       "path": "rv64/torture.elf",
       "sha256": "8320ee64a5e0547d3626190716cf26c62b66576ee1b419e41611a4165686138e",
       "size": 61064,

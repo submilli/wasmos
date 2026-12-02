@@ -210,7 +210,11 @@ impl Lower<'_, '_, '_, '_> {
     ///
     /// `lr` records the address and the value it read; `sc` succeeds if the address matches
     /// and a compare-and-swap against that value does. Unlike a hardware reservation, this
-    /// does not notice a store in between that put the same value back.
+    /// does not notice a store in between that put the same value back, when the thread
+    /// itself made it. A store by another thread is noticed: the reservation does not
+    /// survive any point where another thread can run (`Lower::drop_reservation`). Each of
+    /// these instructions is one atomic host operation, and the engine preempts a thread only
+    /// between guest instructions.
     fn atomic(&mut self, inst: &Inst) -> WasmResult<()> {
         let ty = if inst.dbl { I64 } else { I32 };
         let size = if inst.dbl { 8 } else { 4 };

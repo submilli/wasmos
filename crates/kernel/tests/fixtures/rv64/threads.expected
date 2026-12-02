@@ -1,0 +1,34 @@
+eight threads returned squares that sum to 140
+each had a thread id of its own 1
+the main thread's id is the process id 1
+two busy threads take turns 1
+counter under a mutex 1200000
+two consumers took everything two producers made 1
+threads that saw their own thread-local values 4
+each at an address of its own 1
+the main thread's are untouched 1
+thread-specific values 10
+their destructors ran at thread exit 10
+atomic adds 800000
+compare-and-swap adds of two 1600000
+counter under a spinlock 800000
+atomic maximum 799999
+sc fails after another thread wrote the word back 1
+sc fails after a system call 1
+pthread_kill ran the handler on that thread 1
+fork in a thread: child exited with 23
+a detached thread ran
+threads made one after another 6000
+raw clone returned a new thread id 1
+the thread saw that id 1
+it ran on the stack it was given 1
+it found what was left below the stack pointer 1
+it started with its creator's s2 1
+and fs0 1
+and thread pointer 1
+it shares memory 42
+CLONE_PARENT_SETTID stored the id 1
+CLONE_CHILD_CLEARTID cleared it at exit 1
+clone calls refused with EINVAL 6000
+a thread needs a stack 1
+done

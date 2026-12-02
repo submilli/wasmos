@@ -20,9 +20,9 @@ use wasm_encoder::{
     TableType, TypeSection, ValType,
 };
 use wasmos_abi::syscalls::{self, SyscallSpec, WasmScalar};
-use wasmos_abi::{TargetHeader, TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL, TARGET_SECTION_NAME};
+use wasmos_abi::{TargetHeader, EXPORT_THREAD_START, TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL, TARGET_SECTION_NAME};
 
-use crate::lower::{Layout, SignalLayout, SyscallImport};
+use crate::lower::{Layout, SignalLayout, SyscallImport, ThreadLayout};
 use crate::program::Program;
 
 /// The kernel's page size (`docs/abi.md` §3).
@@ -42,9 +42,12 @@ const FALLBACK_IMPORT: &str = "SYS__syscall";
 const MAX_SYSCALL_ARGS: usize = 6;
 /// `linux.SYS_sigdeliver`: takes the next signal a handler is waiting for (`docs/abi.md` §10.3).
 const SIGDELIVER_IMPORT: &str = "SYS_sigdeliver";
+/// `linux.SYS_thread_clone`: makes a thread (`docs/abi.md` §7.1).
+const THREAD_CLONE_IMPORT: &str = "SYS_thread_clone";
 /// Defined functions before the first guest function: `_start`, `__rv64_enter`, the unknown
-/// target, and the three that deliver signals (`lower::signal`).
-pub const SYNTHETIC_FUNCS: u32 = 6;
+/// target, the three that deliver signals (`lower::signal`) and the two that make and start a
+/// thread (`lower::thread`).
+pub const SYNTHETIC_FUNCS: u32 = 8;
 /// Largest passive data segment; a longer run of file bytes is split.
 const MAX_DATA_SEGMENT: usize = 1 << 30;
 
@@ -73,6 +76,9 @@ struct SyscallImports {
     sigdeliver: Option<u32>,
     rt_sigreturn: Option<SyscallImport>,
     rt_sigaction: Option<SyscallImport>,
+    mmap: Option<SyscallImport>,
+    munmap: Option<SyscallImport>,
+    thread_clone: Option<u32>,
 }
 
 fn typed_spec(number: u32) -> Option<&'static SyscallSpec> {
@@ -82,9 +88,15 @@ fn typed_spec(number: u32) -> Option<&'static SyscallSpec> {
 fn syscall_imports(program: &Program) -> SyscallImports {
     let sites = program.syscall_sites();
     // Function indices follow the syscall numbers, so the same program always gets the same
-    // module. `_start` needs `mprotect` whatever the program calls, and signal delivery its
-    // two calls.
-    let always = [syscalls::nr::MPROTECT, syscalls::nr::RT_SIGACTION, syscalls::nr::RT_SIGRETURN];
+    // module. `_start` needs `mprotect` whatever the program calls, signal delivery its two
+    // calls, and a new thread a page for its registers.
+    let always = [
+        syscalls::nr::MPROTECT,
+        syscalls::nr::RT_SIGACTION,
+        syscalls::nr::RT_SIGRETURN,
+        syscalls::nr::MMAP,
+        syscalls::nr::MUNMAP,
+    ];
     let mut numbers: Vec<u32> = sites.values().flatten().copied().chain(always).collect();
     numbers.sort_unstable();
     numbers.dedup();
@@ -111,6 +123,7 @@ fn syscall_imports(program: &Program) -> SyscallImports {
     };
     let fallback_func = by_name(FALLBACK_IMPORT);
     let sigdeliver = by_name(SIGDELIVER_IMPORT);
+    let thread_clone = by_name(THREAD_CLONE_IMPORT);
     SyscallImports {
         specs,
         typed_ecalls,
@@ -119,6 +132,9 @@ fn syscall_imports(program: &Program) -> SyscallImports {
         sigdeliver,
         rt_sigreturn: imports.get(&syscalls::nr::RT_SIGRETURN).copied(),
         rt_sigaction: imports.get(&syscalls::nr::RT_SIGACTION).copied(),
+        mmap: imports.get(&syscalls::nr::MMAP).copied(),
+        munmap: imports.get(&syscalls::nr::MUNMAP).copied(),
+        thread_clone,
     }
 }
 
@@ -135,13 +151,16 @@ pub fn build(program: &Program) -> Envelope {
 
     let linux = syscall_imports(program);
     // Function indices: the imports, then `_start`, `__rv64_enter`, the unknown-target
-    // function, the signal functions, the guest functions and their twins.
+    // function, the signal functions, the thread functions, the guest functions and their
+    // twins.
     let func_start = linux.specs.len() as u32;
     let func_enter = func_start.saturating_add(1);
     let func_unknown = func_start.saturating_add(2);
     let func_signal = func_start.saturating_add(3);
     let func_sigreturn = func_start.saturating_add(4);
     let func_sigaction = func_start.saturating_add(5);
+    let func_thread_clone = func_start.saturating_add(6);
+    let func_thread_start = func_start.saturating_add(7);
     let first_guest = func_start.saturating_add(SYNTHETIC_FUNCS);
     let first_twin = first_guest.saturating_add(program.functions.len() as u32);
     let mut layout = Layout {
@@ -168,6 +187,12 @@ pub fn build(program: &Program) -> Envelope {
             action_func: func_sigaction,
             // The slot after the last one of the code: no instruction is there.
             return_addr: text_base.saturating_add(slots.saturating_mul(2)),
+        },
+        threads: ThreadLayout {
+            thread_clone: linux.thread_clone,
+            mmap: linux.mmap,
+            munmap: linux.munmap,
+            clone_func: func_thread_clone,
         },
     };
 
@@ -205,6 +230,7 @@ pub fn build(program: &Program) -> Envelope {
     let mut functions = FunctionSection::new();
     functions.function(TYPE_START).function(TYPE_ENTER).function(TYPE_GUEST);
     functions.function(TYPE_GUEST).function(TYPE_GUEST).function(TYPE_GUEST);
+    functions.function(TYPE_GUEST).function(TYPE_ENTER);
     for _ in 0..guest_funcs {
         functions.function(TYPE_GUEST);
     }
@@ -239,6 +265,7 @@ pub fn build(program: &Program) -> Envelope {
     // copies a process's exported mutable globals, and these are its registers.
     let mut exports = ExportSection::new();
     exports.export("_start", ExportKind::Func, func_start);
+    exports.export(EXPORT_THREAD_START, ExportKind::Func, func_thread_start);
     exports.export("__stack_pointer", ExportKind::Global, Layout::x_global(2));
     exports.export("__tls_base", ExportKind::Global, Layout::x_global(4));
     for reg in 1..32u8 {
@@ -303,6 +330,8 @@ pub fn build(program: &Program) -> Envelope {
     func_names.append(func_signal, "__rv64_signal");
     func_names.append(func_sigreturn, "__rv64_sigreturn");
     func_names.append(func_sigaction, "__rv64_sigaction");
+    func_names.append(func_thread_clone, "__rv64_thread_clone");
+    func_names.append(func_thread_start, "__rv64_thread_start");
     for (func, index) in program.functions.iter().zip(first_guest..) {
         func_names.append(index, &func.name);
     }
