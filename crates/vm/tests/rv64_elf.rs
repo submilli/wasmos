@@ -77,7 +77,7 @@ fn a_riscv64_executable_compiles_to_an_abi_v2_module() {
     let elf = read("rv64/torture.elf");
     let os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("create OS: {e:?}"));
     let (module, header) = os.compile(&elf).unwrap_or_else(|e| panic!("compile: {e:?}"));
-    assert_eq!((header.major, header.minor, header.profile), (2, 0, 0));
+    assert_eq!((header.major, header.minor, header.profile), (2, wasmos_abi::TARGET_ABI_MINOR, 0));
     // Any system call of a translated program can unwind for `fork`.
     assert_eq!(header.flags, TargetHeader::FLAG_FORK_INSTRUMENTED);
 

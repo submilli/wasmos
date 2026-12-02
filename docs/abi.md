@@ -85,7 +85,7 @@ Every module carries a custom section named `submilli.target` with a 16-byte pay
 |---:|---:|---|
 | 0 | 4 | magic, the bytes `smli` |
 | 4 | 2 | major version: **2** |
-| 6 | 2 | minor version: 0 |
+| 6 | 2 | minor version: **1** (`0` for binaries built before M3-10) |
 | 8 | 1 | profile: 0 |
 | 9 | 3 | reserved, zero |
 | 12 | 4 | flags (**v2:** 32 bits, moved from offset 9) |
@@ -811,7 +811,7 @@ An ELF file for any other machine is not an executable.
 
 ### 16.2 The module
 
-The translated module is an ordinary ABI v2 static image with the header `major 2, minor 0, profile 0, flags FORK_INSTRUMENTED`.
+The translated module is an ordinary ABI v2 static image with the header `major 2, minor 1, profile 0, flags FORK_INSTRUMENTED`.
 
 | | |
 |---|---|
