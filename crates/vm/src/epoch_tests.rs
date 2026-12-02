@@ -178,19 +178,34 @@ fn host_epoch_ticker_parks_when_idle_and_ticks_at_single_cadence() {
     assert_eq!(host.epoch_ticker_ticks(), 0);
     assert_eq!(host.current_epoch(), 0);
 
-    // Overlapping OS runs share ONE ticker thread without doubling or spurious early ticks.
+    // Overlapping OS runs share ONE ticker thread: it ticks, and never faster than its cadence.
+    // Neither bound assumes how long a sleep takes, because a busy runner stretches sleeps and
+    // starves the ticker thread. The lower bound waits for the ticks. The upper bound follows
+    // from a tick being a full interval after the one before it, so the count cannot exceed
+    // the wall-clock time measured around it.
+    let interval = host.epoch_tick_interval();
+    let started = Instant::now();
     let g1 = host.enter_epoch_run();
     assert_eq!(host.active_epoch_runs(), 1);
     std::thread::sleep(Duration::from_millis(12));
     let g2 = host.enter_epoch_run();
     assert_eq!(host.active_epoch_runs(), 2);
     std::thread::sleep(Duration::from_millis(30));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.epoch_ticker_ticks() < 4 {
+        assert!(
+            Instant::now() < deadline,
+            "ticker made only {} ticks in 10s at a 5ms cadence",
+            host.epoch_ticker_ticks()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let ticks_active = host.epoch_ticker_ticks();
+    let most = started.elapsed().as_nanos() / interval.as_nanos();
     assert!(
-        (4..=16).contains(&ticks_active),
-        "expected ~8 ticks over ~42ms at 5ms cadence, got {ticks_active}"
+        u128::from(ticks_active) <= most,
+        "two runs must not double the cadence: {ticks_active} ticks where at most {most} fit"
     );
-    assert_eq!(host.current_epoch(), ticks_active);
 
     drop(g1);
     assert_eq!(host.active_epoch_runs(), 1);
@@ -206,6 +221,8 @@ fn host_epoch_ticker_parks_when_idle_and_ticks_at_single_cadence() {
         frozen,
         "ticker must park with zero ticks once all runs end"
     );
+    // Compared once the ticker is parked: while it runs, a tick can land between the two reads.
+    assert_eq!(host.current_epoch(), frozen);
 }
 
 #[test]
