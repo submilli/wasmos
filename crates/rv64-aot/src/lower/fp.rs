@@ -6,11 +6,17 @@
 //! Where this differs from RISC-V, all of it about state most programs never look at:
 //! - the accrued exception flags (`fflags`) are not updated;
 //! - arithmetic always rounds to nearest-even: a dynamic rounding mode other than that, and a
-//!   static one on anything but a float-to-integer conversion, is ignored;
-//! - a NaN result keeps the host's payload instead of becoming the canonical NaN.
+//!   static one on anything but a float-to-integer conversion, is ignored.
+//!
+//! Every NaN an arithmetic instruction produces is the canonical one, as RISC-V specifies
+//! (`canonical`); the host's own NaN differs between x86-64 and arm64. Moves, loads, stores
+//! and sign injection keep a NaN's bits. The interpreter gives every instruction the same
+//! meaning (`crates/rv64/src/interp/float.rs`), and a test compares the two bit for bit
+//! (`crates/vm/tests/rv64_fp_differential.rs`).
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I32, I64};
+use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value};
 
 use wasmtime_environ::WasmResult;
@@ -19,6 +25,8 @@ use super::Lower;
 use crate::decode::{Inst, Op};
 
 const BOX: u64 = 0xffff_ffff_0000_0000;
+const CANONICAL_F32: u32 = 0x7fc0_0000;
+const CANONICAL_F64: u64 = 0x7ff8_0000_0000_0000;
 
 impl Lower<'_, '_, '_, '_> {
     fn bits64(&mut self, value: Value) -> Value {
@@ -78,6 +86,24 @@ impl Lower<'_, '_, '_, '_> {
         self.cx.builder.ins().fcmp(FloatCC::Unordered, value, value)
     }
 
+    /// `value`, the result of an arithmetic instruction, with a NaN replaced by the canonical
+    /// one.
+    fn canonical(&mut self, value: Value, dbl: bool) -> Value {
+        let nan = self.is_nan(value);
+        let canonical = if dbl {
+            self.cx.builder.ins().f64const(Ieee64::with_bits(CANONICAL_F64))
+        } else {
+            self.cx.builder.ins().f32const(Ieee32::with_bits(CANONICAL_F32))
+        };
+        self.cx.builder.ins().select(nan, canonical, value)
+    }
+
+    /// Writes the result of an arithmetic instruction: a NaN becomes the canonical one.
+    fn fset_arith(&mut self, reg: u8, dbl: bool, value: Value) {
+        let value = self.canonical(value, dbl);
+        self.fset(reg, dbl, value);
+    }
+
     pub(super) fn float(&mut self, inst: &Inst) -> WasmResult<()> {
         use Op::*;
         let (rd, rs1, rs2, dbl) = (inst.rd, inst.rs1, inst.rs2, inst.dbl);
@@ -112,12 +138,12 @@ impl Lower<'_, '_, '_, '_> {
                     Fmul => ins.fmul(a, b),
                     _ => ins.fdiv(a, b),
                 };
-                self.fset(rd, dbl, value);
+                self.fset_arith(rd, dbl, value);
             }
             Fsqrt => {
                 let a = self.fget(rs1, dbl);
                 let value = self.cx.builder.ins().sqrt(a);
-                self.fset(rd, dbl, value);
+                self.fset_arith(rd, dbl, value);
             }
             Fmadd | Fmsub | Fnmsub | Fnmadd => {
                 let (mut a, b, mut c) = (self.fget(rs1, dbl), self.fget(rs2, dbl), self.fget(inst.rs3, dbl));
@@ -129,10 +155,11 @@ impl Lower<'_, '_, '_, '_> {
                     c = self.cx.builder.ins().fneg(c);
                 }
                 let value = self.cx.builder.ins().fma(a, b, c);
-                self.fset(rd, dbl, value);
+                self.fset_arith(rd, dbl, value);
             }
             Fmin | Fmax => {
-                // RISC-V returns the other operand when one is a NaN; Cranelift returns NaN.
+                // RISC-V returns the other operand when one is a NaN, and the canonical NaN
+                // when both are; Cranelift returns a NaN when either is.
                 let (a, b) = (self.fget(rs1, dbl), self.fget(rs2, dbl));
                 let both = if inst.op == Fmin {
                     self.cx.builder.ins().fmin(a, b)
@@ -142,7 +169,7 @@ impl Lower<'_, '_, '_, '_> {
                 let (a_nan, b_nan) = (self.is_nan(a), self.is_nan(b));
                 let unless_b_nan = self.cx.builder.ins().select(b_nan, a, both);
                 let value = self.cx.builder.ins().select(a_nan, b, unless_b_nan);
-                self.fset(rd, dbl, value);
+                self.fset_arith(rd, dbl, value);
             }
             Fsgnj | Fsgnjn | Fsgnjx => {
                 let (a, b) = (self.fget(rs1, dbl), self.fget(rs2, dbl));
@@ -173,11 +200,11 @@ impl Lower<'_, '_, '_, '_> {
                 if dbl {
                     let a = self.f32(rs1);
                     let value = self.cx.builder.ins().fpromote(F64, a);
-                    self.set_f(rd, value);
+                    self.fset_arith(rd, true, value);
                 } else {
                     let a = self.f(rs1);
                     let value = self.cx.builder.ins().fdemote(F32, a);
-                    self.fset(rd, false, value);
+                    self.fset_arith(rd, false, value);
                 }
             }
             FcvtToInt => {

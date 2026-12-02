@@ -152,25 +152,6 @@ fn an_illegal_instruction_changes_nothing() {
     }
 }
 
-/// The interpreter executes RV64I, M and A so far. What else the decoder knows stops as an
-/// illegal instruction until `arch-plan.md` M4-03 (F, D and their CSRs).
-#[test]
-fn floating_point_is_decoded_but_not_executed_yet() {
-    let cases: [(u32, Op); 3] = [
-        (0x02c5_f553, Op::Fadd),    // fadd.d fa0, fa1, fa2
-        (0x0005_b507, Op::Fl),      // fld fa0, 0(a1)
-        (0x0030_22f3, Op::Csrrs),   // frcsr t0
-    ];
-    for (word, op) in cases {
-        assert_eq!(decode(&word.to_le_bytes()).map(|inst| inst.op), Some(op), "{word:#010x}");
-        let (mut cpu, mut ram) = machine(&word.to_le_bytes());
-        cpu.set_x(A1, DATA);
-        let before = cpu.clone();
-        assert_eq!(run(&mut cpu, &mut ram, 100), Event::Fault(Fault::Illegal), "{word:#010x}");
-        assert_eq!(cpu, before);
-    }
-}
-
 /// Every 16-bit encoding and a spread of 32-bit ones: the interpreter takes any bytes without
 /// a panic, executes at most the one instruction, and refuses what the decoder refuses.
 #[test]

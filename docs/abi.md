@@ -685,7 +685,7 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 
 `fflags`, `frm` and `fcsr` can be read and written, and hold what was last written. So `fesetround` succeeds and `fegetround` returns the mode that was set, but results stay rounded to nearest, and `fetestexcept` reports nothing.
 
-Everything else is exact: singles are NaN-boxed, `fmin` and `fmax` treat a NaN as RISC-V does, conversions to integers saturate, and **the NaN an arithmetic instruction produces is the canonical one** (`0x7fc00000`, `0x7ff8000000000000`). A result therefore does not depend on the host the kernel runs on. The same holds for a RISC-V executable ([16](#16-risc-v-executables)), whose translated code does not make NaN results canonical yet (`arch-plan.md` M4-03).
+Everything else is exact: singles are NaN-boxed, `fmin` and `fmax` treat a NaN as RISC-V does, conversions to integers saturate, and **the NaN an arithmetic instruction produces is the canonical one** (`0x7fc00000`, `0x7ff8000000000000`). A result therefore does not depend on the host the kernel runs on. The same holds for a RISC-V executable ([16](#16-risc-v-executables)): interpreted and translated code give every floating-point instruction the same result, bit for bit.
 
 ### 12.6 Fork and dynamic code
 

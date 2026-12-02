@@ -1,24 +1,21 @@
-//! The counter CSRs: `rdcycle`, `rdtime` and `rdinstret` read `Bus::time`, and nothing writes
-//! them (`docs/abi.md` §12.5).
+//! The CSRs: the counters `rdcycle`, `rdtime` and `rdinstret` read `Bus::time`, and nothing
+//! writes them (`docs/abi.md` §12.5); `fflags`, `frm` and `fcsr` are fields of one register
+//! that holds what is written to it. Every other CSR is an illegal instruction.
 
 // A failed step in a test should stop it with a message; addresses are computed freely.
 #![allow(clippy::panic, clippy::arithmetic_side_effects)]
 
 mod common;
 
-use common::{machine, A0, A1};
+use common::{csr, machine, words, A0, A1, A2};
 use wasmos_rv64::{run, Event, Fault};
 
 const CYCLE: u32 = 0xc00;
 const TIME: u32 = 0xc01;
 const INSTRET: u32 = 0xc02;
+const FFLAGS: u32 = 0x001;
+const FRM: u32 = 0x002;
 const FCSR: u32 = 0x003;
-
-/// `csrr{w,s,c}` (`funct3` 1..3) and their immediate forms (5..7): `csr`, `rs1` (or the
-/// immediate), `rd`.
-fn csr(funct3: u32, csr: u32, rs1: u8, rd: u8) -> u32 {
-    (csr << 20) | (u32::from(rs1) << 15) | (funct3 << 12) | (u32::from(rd) << 7) | 0x73
-}
 
 fn run_one(word: u32, now: u64) -> (Event, u64) {
     let (mut cpu, mut ram) = machine(&word.to_le_bytes());
@@ -53,7 +50,48 @@ fn a_counter_cannot_be_written() {
 }
 
 #[test]
-fn other_csrs_are_still_illegal() {
-    let (event, _) = run_one(csr(2, FCSR, 0, A0), 1);
-    assert_eq!(event, Event::Fault(Fault::Illegal));
+fn other_csrs_are_illegal() {
+    // `mstatus`, `sstatus`, `satp`, `ustatus`, `vl`, `seed` and the high counters of RV32.
+    for number in [0x300, 0x100, 0x180, 0x000, 0xc20, 0x015, 0xc80, 0xc81, 0x004] {
+        for funct3 in [1, 2] {
+            let (event, _) = run_one(csr(funct3, number, 0, A0), 1);
+            assert_eq!(event, Event::Fault(Fault::Illegal), "csr {number:#x} funct3 {funct3}");
+        }
+    }
+}
+
+/// Runs `program` to its end and returns `fcsr` and `a0`.
+fn fp_csr(program: &[u32], fcsr: u32, a1: u64) -> (u32, u64) {
+    let (mut cpu, mut ram) = machine(&words(program));
+    cpu.set_fcsr(fcsr);
+    cpu.set_x(A1, a1);
+    let steps = program.len() as u64;
+    assert_eq!(run(&mut cpu, &mut ram, steps), Event::Budget);
+    assert_eq!(cpu.instret(), steps);
+    (cpu.fcsr(), cpu.x(A0))
+}
+
+#[test]
+fn the_floating_point_csrs_are_fields_of_fcsr() {
+    // Reads: `fflags` is bits 0..5, `frm` bits 5..8, `fcsr` both.
+    assert_eq!(fp_csr(&[csr(2, FFLAGS, 0, A0)], 0b101_10011, 0), (0b101_10011, 0b10011));
+    assert_eq!(fp_csr(&[csr(2, FRM, 0, A0)], 0b101_10011, 0), (0b101_10011, 0b101));
+    assert_eq!(fp_csr(&[csr(2, FCSR, 0, A0)], 0b101_10011, 0), (0b101_10011, 0b101_10011));
+
+    // `csrrw` returns the old field and writes the new one, keeping the other field; bits of
+    // the source beyond the field are dropped.
+    assert_eq!(fp_csr(&[csr(1, FRM, A1, A0)], 0b010_00101, 0xfff3), (0b011_00101, 0b010));
+    assert_eq!(fp_csr(&[csr(1, FFLAGS, A1, A0)], 0b010_00101, 0xffea), (0b010_01010, 0b00101));
+    assert_eq!(fp_csr(&[csr(1, FCSR, A1, A0)], 0b010_00101, 0x1234), (0x34, 0b010_00101));
+
+    // Set and clear bits, from a register and from an immediate.
+    assert_eq!(fp_csr(&[csr(2, FFLAGS, A1, A0)], 0b001_00001, 0b10000), (0b001_10001, 1));
+    assert_eq!(fp_csr(&[csr(3, FCSR, A1, A0)], 0xff, 0x0f), (0xf0, 0xff));
+    assert_eq!(fp_csr(&[csr(5, FRM, 4, A0)], 0b111_00000, 0), (0b100_00000, 0b111));
+    assert_eq!(fp_csr(&[csr(6, FFLAGS, 2, A0)], 0, 0), (2, 0));
+    assert_eq!(fp_csr(&[csr(7, FCSR, 0x1f, A0)], 0xff, 0), (0xe0, 0xff));
+
+    // `fsrm`/`frrm` in sequence, `rd` zero writes and returns nothing.
+    let program = [csr(1, FRM, A1, 0), csr(2, FRM, 0, A2), csr(2, FCSR, 0, A0)];
+    assert_eq!(fp_csr(&program, 0x1f, 3), (0x7f, 0x7f));
 }

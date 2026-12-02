@@ -9,9 +9,9 @@
 //!   [`Cpu`] against a [`Bus`] until something its caller has to deal with happens, returns
 //!   that [`Event`], and can be called again. It never calls back into anything.
 //!
-//! The interpreter executes RV64I, M and A so far. The rest of what the decoder knows (F, D
-//! and the floating-point CSRs) is an illegal instruction when reached; compressed forms of
-//! the instructions it does execute already run, since the decoder expands them.
+//! The interpreter executes all of RV64GC: RV64I, M, A, F, D, the floating-point and counter
+//! CSRs, and the compressed forms of these, which the decoder expands. Floating point follows
+//! the model of translated code (WebAssembly's, with canonical NaNs, `docs/arch.md` §8.4).
 //!
 //! No dependencies, and nothing here knows about the engine or the kernel.
 

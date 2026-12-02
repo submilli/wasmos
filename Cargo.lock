@@ -1388,6 +1388,7 @@ dependencies = [
  "wasmos-cwasm",
  "wasmos-hostmem",
  "wasmos-kernel",
+ "wasmos-rv64",
  "wasmos-rv64-aot",
  "wasmtime",
 ]

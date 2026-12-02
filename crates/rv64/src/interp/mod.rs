@@ -1,11 +1,12 @@
 //! The interpreter: fetch, decode, execute, until an event.
 
 mod atomic;
+mod float;
 mod int;
 
 use crate::bus::{Bus, BusFault};
 use crate::cpu::Cpu;
-use crate::decode::{decode, Inst, Op, COUNTER_CSRS};
+use crate::decode::{decode, Inst, Op};
 use int::sext32;
 
 /// Why an instruction could not be executed. Nothing it would have changed has changed, and
@@ -228,13 +229,7 @@ fn execute<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, pc: u64, inst: &Inst) ->
             return Err(Event::Ecall);
         }
         Ebreak => return Err(Event::Ebreak),
-        // The counters, which are read-only. The floating-point CSRs come with F (M4-03).
-        Csrrw | Csrrs | Csrrc | Csrrwi | Csrrsi | Csrrci => {
-            if !COUNTER_CSRS.contains(&inst.imm) || inst.csr_writes() {
-                return Err(Event::Fault(Fault::Illegal));
-            }
-            bus.time()
-        }
+        Csrrw | Csrrs | Csrrc | Csrrwi | Csrrsi | Csrrci => float::csr(cpu, bus, inst)?,
 
         Lr => atomic::lr(cpu, bus, inst)?,
         Sc => atomic::sc(cpu, bus, inst)?,
@@ -242,11 +237,14 @@ fn execute<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, pc: u64, inst: &Inst) ->
             atomic::amo(cpu, bus, inst)?
         }
 
-        // Decoded, not executed yet: F and D (`arch-plan.md` M4-03).
         Fl | Fs | Fmadd | Fmsub | Fnmsub | Fnmadd | Fadd | Fsub | Fmul | Fdiv | Fsqrt
         | Fsgnj | Fsgnjn | Fsgnjx | Fmin | Fmax | FcvtToInt | FcvtFromInt | FcvtFloat
-        | FmvToInt | FmvFromInt | Feq | Flt | Fle | Fclass
-        | Illegal => return Err(Event::Fault(Fault::Illegal)),
+        | FmvToInt | FmvFromInt | Feq | Flt | Fle | Fclass => {
+            float::execute(cpu, bus, inst)?;
+            return Ok(next);
+        }
+
+        Illegal => return Err(Event::Fault(Fault::Illegal)),
     };
     cpu.set_x(inst.rd, value);
     Ok(next)

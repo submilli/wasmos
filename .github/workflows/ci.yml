@@ -79,7 +79,7 @@ jobs:
         run: cargo test -p wasmos-rv64 -p wasmos-rv64-aot
 
       - name: Run RISC-V executables under the kernel
-        run: cargo test -p wasmos-vm --test rv64_elf
+        run: cargo test -p wasmos-vm --test rv64_elf --test rv64_fp_differential
 
   # The Go toolchain package (arch-plan.md M4-25): `wasmos pull`, then `go version`, `gofmt`,
   # `go build` of a program with goroutines and a child process, and the program it built.

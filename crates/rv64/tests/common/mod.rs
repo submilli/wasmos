@@ -251,3 +251,36 @@ pub const AMOMIN: u32 = 0x10;
 pub const AMOMAX: u32 = 0x14;
 pub const AMOMINU: u32 = 0x18;
 pub const AMOMAXU: u32 = 0x1c;
+
+// F and D. `fmt` is 0 for single precision and 1 for double.
+
+pub const FA0: u8 = 10;
+pub const FA1: u8 = 11;
+pub const FA2: u8 = 12;
+pub const FA3: u8 = 13;
+
+/// An `OP-FP` instruction: `funct5` and `fmt` make `funct7`, `rm` is `funct3`.
+pub fn op_fp(funct5: u32, fmt: u32, rm: u32, rd: u8, rs1: u8, rs2: u8) -> u32 {
+    r_type(0x53, rm, funct5 << 2 | fmt, rd, rs1, rs2)
+}
+
+/// `fmadd` (0x43), `fmsub` (0x47), `fnmsub` (0x4b) or `fnmadd` (0x4f).
+pub fn fma(opcode: u32, fmt: u32, rd: u8, rs1: u8, rs2: u8, rs3: u8) -> u32 {
+    r_type(opcode, 0, u32::from(rs3) << 2 | fmt, rd, rs1, rs2)
+}
+
+/// `flw` (`fmt` 0) or `fld` (1).
+pub fn fload(fmt: u32, rd: u8, rs1: u8, offset: i32) -> u32 {
+    i_type(0x07, 2 + fmt, rd, rs1, offset)
+}
+
+/// `fsw` (`fmt` 0) or `fsd` (1).
+pub fn fstore(fmt: u32, rs2: u8, rs1: u8, offset: i32) -> u32 {
+    s_type(0x27, 2 + fmt, rs1, rs2, offset)
+}
+
+/// `csrr{w,s,c}` (`funct3` 1..3) and their immediate forms (5..7): `csr`, `rs1` (or the
+/// immediate), `rd`.
+pub fn csr(funct3: u32, csr: u32, rs1: u8, rd: u8) -> u32 {
+    (csr << 20) | (u32::from(rs1) << 15) | (funct3 << 12) | (u32::from(rd) << 7) | 0x73
+}

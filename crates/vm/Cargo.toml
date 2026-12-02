@@ -17,6 +17,8 @@ sha2 = "0.10"
 tokio = { version = "1.52", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "io-util", "net"] }
 
 [dev-dependencies]
+# The interpreter, compared with translated code in `tests/rv64_fp_differential.rs`.
+wasmos-rv64 = { path = "../rv64" }
 futures = { version = "0.3", default-features = false, features = ["executor", "std"] }
 serde_json = "1.0"
 

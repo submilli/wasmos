@@ -8,12 +8,19 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cpu {
     x: [u64; 32],
+    /// Float registers as raw bits; a single-precision value is NaN-boxed (`interp::float`).
+    f: [u64; 32],
+    /// `fcsr`: the accrued exception flags in bits 0..5, the rounding mode in bits 5..8.
+    fcsr: u32,
     pc: u64,
     instret: u64,
     code_base: u64,
     /// What the last `lr` reserved, until an `sc` or a drop (`interp::atomic`).
     reservation: Option<Reservation>,
 }
+
+/// The bits of `fcsr` that exist: `fflags` (0..5) and `frm` (5..8).
+pub(crate) const FCSR_MASK: u32 = 0xff;
 
 /// The address an `lr` read and the value it read there, sign-extended to 64 bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +32,7 @@ pub(crate) struct Reservation {
 impl Cpu {
     /// A hart with every register zero. Pass 0 as `code_base` when every address is code.
     pub const fn new(code_base: u64) -> Self {
-        Self { x: [0; 32], pc: 0, instret: 0, code_base, reservation: None }
+        Self { x: [0; 32], f: [0; 32], fcsr: 0, pc: 0, instret: 0, code_base, reservation: None }
     }
 
     /// Integer register `x<reg>`; `x0` reads as zero.
@@ -41,6 +48,28 @@ impl Cpu {
         if let Some(slot) = self.x.get_mut(usize::from(reg & 31)) {
             *slot = value;
         }
+    }
+
+    /// The raw bits of float register `f<reg>`.
+    pub fn f(&self, reg: u8) -> u64 {
+        self.f.get(usize::from(reg & 31)).copied().unwrap_or(0)
+    }
+
+    /// Writes the raw bits of float register `f<reg>`.
+    pub fn set_f(&mut self, reg: u8, bits: u64) {
+        if let Some(slot) = self.f.get_mut(usize::from(reg & 31)) {
+            *slot = bits;
+        }
+    }
+
+    /// The floating-point control and status register. Only its low 8 bits exist.
+    pub const fn fcsr(&self) -> u32 {
+        self.fcsr
+    }
+
+    /// Writes `fcsr`; bits above the low 8 are dropped, as on RISC-V.
+    pub fn set_fcsr(&mut self, value: u32) {
+        self.fcsr = value & FCSR_MASK;
     }
 
     /// The address of the next instruction to execute.
