@@ -16,6 +16,7 @@ use wasmtime::{Engine, Module};
 use crate::disk_store::DiskModuleCache;
 use crate::fault::{VmResult, classify_compile_error};
 use crate::loader::{extract_target_header, validate_v2_module};
+use crate::rv64;
 
 /// Default in-memory compiled-module cache budget per [`crate::Host`] (1 GiB).
 ///
@@ -45,6 +46,7 @@ impl ModuleCacheKey {
     pub(crate) fn new(wasm_bytes: &[u8], engine_config_hash: [u8; 32]) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(wasm_bytes);
+        rv64::mix_cache_key(&mut hasher, wasm_bytes);
         let mut content_sha256 = [0_u8; 32];
         content_sha256.copy_from_slice(&hasher.finalize());
         Self {
@@ -294,14 +296,22 @@ impl ModuleCache {
             }
         }
 
-        let header = extract_target_header(wasm_bytes)?;
+        // A RISC-V executable is translated to a module with a fixed header (`rv64`).
+        let riscv = rv64::is_image(wasm_bytes);
+        let header = match riscv {
+            true => rv64::TARGET_HEADER,
+            false => extract_target_header(wasm_bytes)?,
+        };
         let compiled = if let Some(loaded) =
             disk_cache.and_then(|dc| dc.load(engine, key.content_sha256))
         {
             validate_v2_module(wasm_bytes, &loaded)?;
             loaded
         } else {
-            let fresh = Module::new(engine, wasm_bytes).map_err(classify_compile_error)?;
+            let fresh = match riscv {
+                true => rv64::compile(engine, wasm_bytes)?,
+                false => Module::new(engine, wasm_bytes).map_err(classify_compile_error)?,
+            };
             validate_v2_module(wasm_bytes, &fresh)?;
             if let Some(dc) = disk_cache {
                 dc.record_miss();

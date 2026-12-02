@@ -326,6 +326,19 @@ mod tests {
             h.step_import("SYS_unknown", None, &[]),
             SyscallOutcome::err(Errno::Enosys)
         );
+        // `clone(SIGCHLD, 0)` creates a process through the generic import as through its own
+        // (abi §5.4). Callers of either unwind: the ABI marks both as able to fork (abi §8.2).
+        let sigchld = 17_u64;
+        for (import, number, args) in [
+            ("SYS_clone", Some(nr::CLONE), &[sigchld, 0, 0, 0, 0, 0, 0][..]),
+            ("SYS__syscall", None, &[u64::from(nr::CLONE), sigchld, 0, 0, 0, 0, 0][..]),
+        ] {
+            assert!(
+                matches!(h.step_import(import, number, args), SyscallOutcome::Control(SyscallControl::Fork(_))),
+                "{import}"
+            );
+            assert!(wasmos_abi::syscalls::lookup_by_import_name(import).is_some_and(|spec| spec.is_process_fork));
+        }
         assert_eq!(h.step_nr(999_999, &[]), SyscallOutcome::err(Errno::Enosys));
 
         // Miscellaneous identity, capability, and resource no-op syscalls through the table.

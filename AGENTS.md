@@ -4,12 +4,13 @@ Guidelines for keeping `wasmos` modular, SOLID, and within strict crate boundari
 
 ## Crate Boundaries
 
-Dependency flow: `wasmos-abi` -> `wasmos-kernel` -> `{wasmos-vm, wasmos-oci}` -> `wasmos-cli`. `wasmos-hostmem` and `wasmos-cwasm` are leaves that only `wasmos-vm` depends on.
+Dependency flow: `wasmos-abi` -> `wasmos-kernel` -> `{wasmos-vm, wasmos-oci}` -> `wasmos-cli`. `wasmos-hostmem`, `wasmos-cwasm` and `wasmos-rv64-aot` are leaves that only `wasmos-vm` depends on (`wasmos-rv64-aot` itself depends on `wasmos-abi`).
 
 - `crates/abi` (`wasmos-abi`): ABI v2 constants, `Errno`, wire codecs (`wire.rs`), and generated `syscalls.rs`. Zero runtime dependencies.
 - `crates/kernel` (`wasmos-kernel`): **100% engine-free** Linux-compatible kernel (`vfs/`, `net/`, `fd/`, `tty/`, `signal/`, `mm.rs`, `sync.rs`, `syscall/`). **Never** add `wasmtime`, HTTP (`ureq`), or archive (`tar`, `flate2`, `zstd`) dependencies here.
-- `crates/vm` (`wasmos-vm`): The Wasmtime execution layer (`os.rs`, `scheduler.rs`, `loader.rs`, `linker.rs`, `memory.rs`, `guest_mem.rs`, `dylink/`, `lifecycle/`). Adapts Wasmtime onto `wasmos-kernel` via `CallerSyscallEnv`. Only `wasmos-vm`, `wasmos-cwasm` and `wasmos-hostmem` may depend on `wasmtime`. A process memory has pages host code cannot touch, so guest memory is read and written **only** through `ProcMem` / `GuestView` in `guest_mem.rs`, which ask the permission table first. **Never** call `Memory::data`, `data_mut`, `read` or `write` anywhere else: a miss is a host crash, not an error.
+- `crates/vm` (`wasmos-vm`): The Wasmtime execution layer (`os.rs`, `scheduler.rs`, `loader.rs`, `linker.rs`, `memory.rs`, `guest_mem.rs`, `dylink/`, `lifecycle/`). Adapts Wasmtime onto `wasmos-kernel` via `CallerSyscallEnv`. Only `wasmos-vm`, `wasmos-cwasm` and `wasmos-hostmem` may depend on `wasmtime`; `wasmos-rv64-aot` may depend on the compiler-side crates `wasmtime-environ` and `wasmtime-internal-cranelift` only. A process memory has pages host code cannot touch, so guest memory is read and written **only** through `ProcMem` / `GuestView` in `guest_mem.rs`, which ask the permission table first. **Never** call `Memory::data`, `data_mut`, `read` or `write` anywhere else: a miss is a host crash, not an error.
 - `crates/hostmem` (`wasmos-hostmem`): The **one** crate where `unsafe` is allowed. Host address-space reservations, page commit/protect/decommit, and the per-page permission table (`reservation.rs`, `layout.rs`, `backing.rs`, `sys/`), plus the Wasmtime `MemoryCreator` behind the optional `wasmtime` feature (`creator.rs`). No kernel policy, no dependency on other workspace crates. **Never** make `wasmos-kernel` depend on it.
+- `crates/rv64-aot` (`wasmos-rv64-aot`): Ahead-of-time translator from statically linked `linux/riscv64` ELF executables to Cranelift IR (`elf.rs`, `decode/`, `program.rs`, `jumptable.rs`, `flow.rs`, `lower/`, `envelope.rs`, `compile.rs`; `docs/arch.md` §8.12, `docs/abi.md` §16). `translate()` returns a module description plus a source of function bodies; `crates/vm/src/rv64.rs` hands both to the engine. The input file is untrusted: bound every size taken from it and return `Error`, never panic. It never runs code, so **never** add the `wasmtime` runtime crate, and keep RISC-V knowledge out of the Wasmtime patches (`patches/`): the fork only gets generic hooks. Anything that changes the generated code is picked up by the cache fingerprint in `build.rs` automatically.
 - `crates/oci` (`wasmos-oci`): OCI image store, layer whiteouts, and registry client (`RegistryTransport`).
 - `crates/cli` (`wasmos-cli`): Thin `wasmos` CLI (`main.rs`, `args.rs`, `commands.rs`, `terminal.rs`). Keep runtime, kernel, and OCI internals out of the CLI.
 - `crates/wpkg` (standalone crate, excluded from workspace): Package manager (`model.rs`, `db.rs`, `archive.rs`, `oci.rs`, `transport.rs`, `ops.rs`).
@@ -27,7 +28,8 @@ Dependency flow: `wasmos-abi` -> `wasmos-kernel` -> `{wasmos-vm, wasmos-oci}` ->
 ## Testing & Verification
 
 - Prefer fast, engine-free unit tests in `wasmos-kernel` (`VecGuestMem`, `TestSyscallEnv`, `FakeClock`, `MockTransport`).
-- Put end-to-end Wasm execution tests in `crates/vm/tests/`. Keep committed binary fixtures in `crates/kernel/tests/fixtures/`.
+- Put end-to-end Wasm execution tests in `crates/vm/tests/`. Keep committed binary fixtures in `crates/kernel/tests/fixtures/`, each recorded in `manifest.json` (`.wasm`/`.so` are rebuilt by `scripts/rebuild-fixtures.py`, the RISC-V `rv64/*.elf` by `rv64/build.sh`).
+- `dev` and `test` builds carry no debug info (`[profile.dev] debug = false` in both `Cargo.toml`s): it made up most of a `target/` directory that grew past 100 GB. Leave it off. When a specific problem needs line numbers or a debugger, set `CARGO_PROFILE_DEV_DEBUG=line-tables-only` (or `true`) for that run instead of changing the profile, and `cargo clean` afterwards.
 - Run all CI checks locally before finishing:
 
 ```sh

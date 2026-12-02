@@ -13,6 +13,12 @@
       "status": "pipeline",
       "built_on": "2026-11-30",
       "notes": "Built against official wasmos-pkgs/toolchain release 0.2.3."
+    },
+    "zig-0.16.0": {
+      "digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489",
+      "status": "manual",
+      "built_on": "2026-12-02",
+      "notes": "linux/riscv64 ELF fixtures (rv64/*.elf), built by rv64/build.sh with Zig 0.16.0 (bundled clang, lld and musl). The digest is that of the official zig-aarch64-macos-0.16.0.tar.xz. scripts/rebuild-fixtures.py leaves these alone."
     }
   },
   "fixtures": [
@@ -384,6 +390,45 @@
       "expected": "threads/threads_sync.expected",
       "toolchain": "release-0.2.3",
       "toolchain_digest": "sha256:db5bdbb480b973977a29eb56ae5e69f8a1abad731d1bcb98026057fe3fcba6ee"
+    },
+    {
+      "path": "rv64/crash.elf",
+      "sha256": "e369a611d71f1651860e33d1531aa118660a74151dc00186be4ac8bedeb81396",
+      "size": 6152,
+      "abi_major": 2,
+      "source": "rv64/crash.c",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "rv64/exceptions.elf",
+      "sha256": "8b6097e5a06e9368f89c21f7a7496547885d30c5234677ae0a37b595513e37ee",
+      "size": 212328,
+      "abi_major": 2,
+      "source": "rv64/exceptions.cpp",
+      "expected": "rv64/exceptions.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "rv64/process.elf",
+      "sha256": "bb44843417f406fbb162e306fa65b9342aa1ea157c06d5ef570bdad3d0374837",
+      "size": 43344,
+      "abi_major": 2,
+      "source": "rv64/process.c",
+      "expected": "rv64/process.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "rv64/torture.elf",
+      "sha256": "8320ee64a5e0547d3626190716cf26c62b66576ee1b419e41611a4165686138e",
+      "size": 61064,
+      "abi_major": 2,
+      "source": "rv64/torture.c",
+      "expected": "rv64/torture.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
     }
   ]
 }

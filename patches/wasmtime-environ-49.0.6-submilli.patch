@@ -20,3 +20,36 @@ index fa1db40..95d2980 100644
              // Returns the current size of the passive `elem` segment.
              passive_elem_segment_len(vmctx: vmctx, elem: u32) -> size;
              // Returns the base address of the passive `elem` segment.
+diff --git a/src/compile/mod.rs b/src/compile/mod.rs
+index dbfd044..3384377 100644
+--- a/src/compile/mod.rs
++++ b/src/compile/mod.rs
+@@ -256,6 +256,28 @@ pub trait Compiler: Send + Sync {
+         symbol: &str,
+     ) -> Result<CompiledFunctionBody, CompileError>;
+ 
++    /// submilli: compiles the defined function `key` of `translation` from a
++    /// non-Wasm ("foreign") source instead of from its Wasm body.
++    ///
++    /// `source` is an embedder-supplied object the compiler implementation
++    /// downcasts; this crate attaches no meaning to it. The function keeps the
++    /// Wasm-level signature `translation` declares for it, so everything
++    /// built around a compiled function (trampolines, the object file, trap
++    /// and address tables) applies to it unchanged.
++    fn compile_foreign_function(
++        &self,
++        translation: &ModuleTranslation<'_>,
++        key: FuncKey,
++        source: &(dyn Any + Send + Sync),
++        types: &ModuleTypesBuilder,
++        symbol: &str,
++    ) -> Result<CompiledFunctionBody, CompileError> {
++        let _ = (translation, key, source, types);
++        Err(CompileError::Codegen(format!(
++            "this compiler cannot build `{symbol}` from a foreign source"
++        )))
++    }
++
+     /// Compile a trampoline for an array-call host function caller calling the
+     /// `index`th Wasm function.
+     ///

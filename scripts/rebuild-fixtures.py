@@ -126,6 +126,9 @@ def main() -> int:
                 rebuilt_paths.add(rel)
             continue
 
+        if rel.endswith(".elf"):
+            # linux/riscv64 executables are built by rv64/build.sh, not by this toolchain.
+            continue
         src_rel = entry.get("source")
         if not isinstance(src_rel, str):
             continue

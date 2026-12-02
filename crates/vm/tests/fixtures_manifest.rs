@@ -1,6 +1,7 @@
 //! Verifies that every committed binary fixture under `tests/fixtures/` is recorded in
 //! `manifest.json` with its SHA-256 digest, a non-empty toolchain digest, and a valid
-//! ABI v2 `submilli.target` header (plan issue M0-16).
+//! ABI v2 `submilli.target` header (plan issue M0-16). A `linux/riscv64` `.elf` fixture has no
+//! header of its own: the kernel must translate it into a module that has one.
 
 #![allow(clippy::panic)]
 
@@ -21,7 +22,7 @@ fn collect_binaries(dir: &Path, root: &Path, out: &mut BTreeSet<String>) {
             collect_binaries(&path, root, out);
         } else if matches!(
             path.extension().and_then(|s| s.to_str()),
-            Some("wasm" | "so")
+            Some("wasm" | "so" | "elf")
         ) {
             let rel = path
                 .strip_prefix(root)

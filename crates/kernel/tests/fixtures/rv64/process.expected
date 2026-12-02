@@ -1,0 +1,20 @@
+child: sum=22452 counter=101 heap=child newpid=1
+grandchild: counter=111 heap=child
+child: reaped=1 exited=1 code=7
+parent: reaped=1 exited=1 code=42
+parent: sum=22452 counter=100 heap=parent samepid=1
+raw clone child: counter=100
+raw clone: reaped=1 exited=1 code=11
+echo: spawned by posix_spawn
+posix_spawn: 0
+posix_spawn: reaped=1 exited=1 code=3
+posix_spawn of a missing file: No such file or directory
+from system
+system: exited=1 code=5
+popen: one
+popen: two
+pclose: 0 lines=2
+overflow: reaped=1 signal=11
+counter=100 heap=parent
+echo: after execv
+status 3

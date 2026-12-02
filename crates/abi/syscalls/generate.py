@@ -36,11 +36,13 @@ SYNTHETIC_IMPORTS: list[tuple[str, str, list[str], bool]] = [
     ("SYS_dladdr", "dladdr", ["i64", "i64"], False),
     ("SYS_backtrace", "backtrace", ["i64", "i32", "i32"], False),
     ("SYS_backtrace_symbolize", "backtrace_symbolize", ["i64", "i64", "i64"], False),
+    # The number is only known at run time and can be `clone`, so a caller has to treat every
+    # call as one that may create a process (docs/abi.md §8.2).
     (
         "SYS__syscall",
         "fallback",
         ["i64", "i64", "i64", "i64", "i64", "i64", "i64"],
-        False,
+        True,
     ),
 ]
 
@@ -337,7 +339,8 @@ def render_rust_module(entries: list[tuple[str, int]]) -> str:
         "    pub import_name: &'static str,",
         "    /// Parameter types; return type is always `WasmScalar::I64`.",
         "    pub params: &'static [WasmScalar],",
-        "    /// Whether calling this import can clone the process address space (`fork`).",
+        "    /// Whether calling this import can clone the process address space (`fork`). True for",
+        "    /// `SYS__syscall` too: its number is only known at run time and can be `clone`.",
         "    pub is_process_fork: bool,",
         "}",
         "",
@@ -429,6 +432,8 @@ def render_rust_module(entries: list[tuple[str, int]]) -> str:
             '        assert!(hwprobe.is_some_and(|s| s.import_name == "SYS_riscv_hwprobe" && s.nr == Some(258)));',
             "        let icache = lookup_by_nr(nr::RISCV_FLUSH_ICACHE);",
             '        assert!(icache.is_some_and(|s| s.import_name == "SYS_riscv_flush_icache" && s.nr == Some(259)));',
+            '        let generic = lookup_by_import_name("SYS__syscall");',
+            "        assert!(generic.is_some_and(|s| s.is_process_fork && s.nr.is_none()));",
             '        let read = lookup_by_import_name("SYS_read");',
             "        assert!(read.is_some_and(|s| !s.is_process_fork));",
             "    }",

@@ -12,6 +12,7 @@ Claims marked **[E*n*]** were checked by experiment and are listed in [Appendix 
 | Memory model and the memory limit | [6](#6-memory) |
 | Fork, exec and spawn | [7](#7-fork-exec-and-spawn) |
 | Dynamic code, RISC-V, fork under JIT frames | [8](#8-dynamic-code-rv64) |
+| `linux/riscv64` executables, translated ahead of time | [8.12](#812-whole-risc-v-executables-translated-ahead-of-time) |
 | Threads, futex, atomics | [9](#9-threads) |
 | Signals | [10](#10-signals) |
 | Shared memory | [11](#11-shared-memory) |
@@ -53,7 +54,7 @@ The decisions the rest of the document elaborates:
 5. **The kernel owns each process's address space**: sparse, page-protected, charged to the OS budget when mapped.
 6. **An OS that exceeds its memory limit is ended as a whole.** There is no init inside it to supervise a partial kill. The host and other OSes are never affected.
 7. **`fork` is stack unwind/rewind plus a copy into a new Store.** `posix_spawn` is a direct syscall with no unwinding.
-8. **Dynamic code is RV64GC, executed by a memory-safe interpreter**, entered through a gate on indirect calls.
+8. **Dynamic code is RV64GC, executed by a memory-safe interpreter**, entered through a gate on indirect calls. A whole statically linked `linux/riscv64` executable is not interpreted: it is translated ahead of time into a module and runs as compiled code.
 9. **Signal handlers run purely inside Wasm.** The kernel never calls a guest handler from host code.
 10. **Shared memory is host page aliasing** between process memories, through one small `unsafe` crate.
 11. **ABI v2** carries the guest-visible parts of the above, and has one source of truth in this repository.
@@ -120,7 +121,7 @@ The Store's data is small: a handle to the OS, the pid, the currently running ti
 
 - `Engine`, `Module` and `Linker` are `Send + Sync` **[E7]**. One immutable `Linker` holding the host functions is built per Host and shared by every process of every OS.
 - A process's memory is Store-owned, so it cannot be defined in that shared Linker. Imports are resolved per instantiation into an explicit list: host functions from the Linker, the memory from the process VM **[E6]**.
-- Compiled modules are cached at the Host, keyed by content hash and engine configuration, so a binary compiles once for all OSes. The cache has a byte budget and evicts least recently used entries.
+- Compiled modules are cached at the Host, keyed by content hash and engine configuration, so a binary compiles once for all OSes. The cache has a byte budget and evicts least recently used entries. An executable that is translated before it is compiled ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) has the translator's fingerprint in its key as well.
 - Compiled code is also kept on disk through Wasmtime's compilation cache, which the kernel already uses. That directory holds native code the host loads as is, so it is trusted input: only the host may write it, and no guest mount may ever expose it.
 
 ### 3.5 The fault boundary
@@ -253,6 +254,8 @@ crates/
   vm/        the Wasmtime layer: Host, process VMs, loader, fork/exec, dynamic-link
              runtime, vCPU loops, the GuestMem implementation, RV64 glue
   rv64/      RV64GC interpreter. Pure; no Wasmtime, no kernel.
+  rv64-aot/  ahead-of-time translator for linux/riscv64 executables (8.12). RISC-V to
+             Cranelift IR; depends on abi and the engine's compiler-side crates only.
   hostmem/   the only unsafe crate: address-space reservations, page protection,
              shared mappings, race-tolerant copies
   caps/      host capability implementations: files, network, clock, entropy, console
@@ -564,6 +567,7 @@ This requires the Wasm frames above the gate to be instrumented. Treating every 
 | bash | 2,349 | 1,816 | 1,816 | 2.15 MB → 2.15 MB |
 | Python (`libpython3.13.so`) | 6,431 | 5,615 | 5,618 | 6.79 MB → 6.79 MB |
 
+- These were measured before `linux.SYS__syscall` counted as reaching `fork` (`abi.md` 8.2). A program that calls libc's `syscall()` from widely used code has more instrumented functions in both columns now.
 - **For the two interpreters the flag costs almost nothing.** `fork` is reachable from their evaluation loops, so most of their code is instrumented already.
 - **For busybox it triples the instrumented functions** and adds 60% to the code. This is the case the opt-in exists for.
 - A raw forking `ecall` from RV64 code is treated like the fourth class unless the flag is set.
@@ -592,7 +596,7 @@ JITs patch code in place and commonly use writable-and-executable mappings.
 
 - `riscv-tests` (rv64ui, um, ua, uf, ud, uc), built against a user-mode environment, run on every change. The built binaries are committed.
 - Differential testing against the Sail and Spike reference models, and fuzzing of the decoder and executor, run in CI.
-- **A translating tier is later work.** Cold RV64 code always starts in the interpreter (skipping one-shot Sparkplug init functions, unused Ignition handlers, and cold deopt paths) with a low hotness threshold (e.g. 16–64 hits, or backward loop branches). While interpreting, a trace recorder captures multi-block hot traces / loop regions (capped at a few hundred instructions) so that register allocation stays in host hardware registers across the loop instead of spilling at every basic-block boundary. Two compilation targets are kept open for M4-16: (1) translating hot traces to Wasm modules (zero extra TCB, heavier per-module instantiation cost, best fit for AOT whole-binary `linux/riscv64` ELFs) or (2) translating hot traces directly to Cranelift IR via `cranelift-codegen` into a reusable `hostmem` code slab keyed by `pc -> CompiledTrace` (fast compile & invalidation, no Wasmtime Store module bloat, explicit bounds/epoch checks). In both designs, CPU state is explicit at trace exits so preemption, `ecall`, invalidation (`riscv_flush_icache`/`fence.i`/`mprotect`), and `fork` keep working through the same dispatcher. Nothing in M4 depends on it.
+- **A translating tier is later work.** Cold RV64 code always starts in the interpreter (skipping one-shot Sparkplug init functions, unused Ignition handlers, and cold deopt paths) with a low hotness threshold (e.g. 16–64 hits, or backward loop branches). While interpreting, a trace recorder captures multi-block hot traces / loop regions (capped at a few hundred instructions) so that register allocation stays in host hardware registers across the loop instead of spilling at every basic-block boundary. Two compilation targets are kept open for M4-16: (1) translating hot traces to Wasm modules (zero extra TCB, heavier per-module instantiation cost, heavier still for whole executables, which are now translated ahead of time without it, see [8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) or (2) translating hot traces directly to Cranelift IR via `cranelift-codegen` into a reusable `hostmem` code slab keyed by `pc -> CompiledTrace` (fast compile & invalidation, no Wasmtime Store module bloat, explicit bounds/epoch checks). In both designs, CPU state is explicit at trace exits so preemption, `ecall`, invalidation (`riscv_flush_icache`/`fence.i`/`mprotect`), and `fork` keep working through the same dispatcher. Nothing in M4 depends on it.
 
 Guest libraries that generate code (libffi, JITs) need an "emit RV64" build flavour, because their native riscv64 ports assume the whole program is RISC-V code.
 
@@ -610,6 +614,36 @@ A wasm64 build of V8 has two possible shapes:
 Either way JavaScript runs on an interpreter that is itself interpreted, in jitless mode and with the JIT. Which shape is faster is a measurement, not a design decision ([Appendix D](#appendix-d-open-questions)). JavaScript engines with a portable interpreter avoid the problem entirely.
 
 Node also creates child processes through libuv, which forks and then execs on Linux. Switching that path to `posix_spawn` removes `fork` from Node, and with it the question of forking under generated code.
+
+### 8.12 Whole RISC-V executables, translated ahead of time
+
+Sections 8.1 to 8.11 are about RISC-V code a WebAssembly program writes into its own memory at run time. A statically linked `linux/riscv64` *executable* is a different case: all of its code is known before it starts. The kernel translates it ahead of time, in the `wasmos-rv64-aot` crate, and runs the result as an ordinary process. The guest-visible contract is [`abi.md` section 16](abi.md#16-risc-v-executables).
+
+**No WebAssembly in the middle.** The translator reads RISC-V instructions and writes Cranelift IR, the register-based SSA form the engine's compiler consumes. Going through WebAssembly would force every function through a stack machine with structured control flow and then ask the compiler to undo it.
+
+**What the engine is given.** Two things, and the engine compiles them into one module:
+
+- an *envelope*: a WebAssembly binary that carries the module's shape (imports, exports, table, globals, data, names, DWARF) and placeholder function bodies. It is a valid ABI v2 module, so everything that inspects a module keeps working: validation, instantiation, `fork`, backtraces, the caches.
+- a *foreign function source*: for each function of the envelope, a callback that builds its body as Cranelift IR. This is the only engine change ([15](#15-wasmtime-integration)), and it knows nothing about RISC-V.
+
+**Functions stay functions.** One function of the executable becomes one compiled function of type `(pc) -> pc`, with the original name. The parameter is the guest address to start at; the result is the guest address execution continues at when the function returns.
+
+- A direct call is a direct call. An indirect call or jump goes through the module's function table, which has one slot per two bytes of code holding the function that contains that address.
+- A function is entered at its start in the common case. Any other address (a `longjmp` target, a landing pad, a `switch` through a jump table) enters through a per-function dispatch on the address.
+- A caller compares the address a callee returned with the return address it expected. If they differ (an exception being unwound, a `longjmp`, a coroutine switch), it returns that address to its own caller, until the loop in `__rv64_enter` re-enters guest code there. The guest's stack is in linear memory, so dropping native frames loses nothing.
+- A function with an indirect jump the translator cannot explain also gets a second copy in which every instruction is an entry point. The ordinary copy hands over to it when it is entered somewhere unexpected.
+
+**Registers.** Inside a function the 31 integer and 32 floating-point registers are SSA values, so the compiler keeps them in host registers. Between functions they are WebAssembly globals. A per-function dataflow analysis stores only the registers a function has changed and reloads only the ones it reads, at calls, returns and system calls.
+
+**Memory.** A guest address is a linear-memory address. Loads and stores are the engine's own `memory64` accesses, with the same bounds and page-protection behaviour as compiled WebAssembly.
+
+**Fork** needs no instrumentation pass, because nothing lives on the native stack across a system call: after a call that may have forked, generated code checks the kernel block and returns up the stack, and `_start` re-enters at the saved address in both processes ([`abi.md` 16.5](abi.md#165-fork)).
+
+**Caching.** The translator runs only on a miss of both module caches ([3.4](#34-instantiation)). A translated module is stored and mapped back like any other. Its cache key is the SHA-256 of the ELF file together with a fingerprint of the translator: a hash, taken at build time, of the translator's sources, the ABI crate and the engine patches. A change to how code is generated therefore misses every existing entry, with no version to bump. The engine's own version and settings are covered by the cache directory's name, as for WebAssembly.
+
+**Trust.** The executable comes from a guest filesystem. The translator runs in the host process and treats the file as hostile: it is `#![forbid(unsafe_code)]`, every size derived from the file is bounded, and a malformed file is `ENOEXEC`. The code it generates reaches memory only through the engine's checked accesses and the host only through the module's imports, so it can do nothing compiled WebAssembly cannot. The engine does not enforce that, though: the hook accepts any Cranelift IR. The translator is therefore part of the trusted computing base ([16](#16-security-model)), and the rule that keeps it safe is that every load and store it emits goes through the hook's bounds-checked address computation.
+
+**Not yet** (`arch-plan.md` M4-19 to M4-24): signal handlers and threads for RISC-V executables, code of 32 MiB or more, dynamically linked executables, and instructions beyond RV64GC. Threads and handlers need the module to export `__submilli_thread_start` and `__submilli_signal_poll`. The 32 MiB bound is the function table: one slot per two bytes of code, charged to the OS budget at eight bytes a slot and capped below `DYN_BASE`. None of these changes the design above.
 
 ## 9. Threads
 
@@ -903,7 +937,7 @@ Source of truth (I11):
 
 ## 15. Wasmtime integration
 
-WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not as a patch against one crate's tarball. The codegen changes below live in `wasmtime-internal-cranelift`, and the signatures of the two bulk-memory builtins in `wasmtime-environ`.
+WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not as a patch against one crate's tarball. The codegen changes below live in `wasmtime-internal-cranelift`, and the signatures of the two bulk-memory builtins in `wasmtime-environ`. The foreign-code hook adds an entry point to `wasmtime`'s `CodeBuilder` and passes the function source through `wasmtime-environ` to the compiler.
 
 | Change | Status in this architecture |
 |---|---|
@@ -914,6 +948,7 @@ WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not
 | Honouring the custom memory creator for host-created memories | added; `hostmem` owns the mappings, and commits nothing in a process memory ([6.2](#62-page-protection)) |
 | Fault-safe `memory.copy`, `memory.fill`, `memory.init`, in host calls and in inlined copies: `LinearMemory::is_accessible`, asked by the `memory_copy` and `memory_fill` builtins, which now return a trap flag; trapping loads and stores in the inline expansion | added; required for enforced page protection ([6.2](#62-page-protection)) |
 | Calling `__submilli_signal_poll` from the cold slow path of the epoch check when requested on the Store | added; delivers handled signals into compute loops with zero fast-path overhead ([10.1](#101-delivery-runs-inside-wasm)) |
+| Compiling a module whose function bodies are supplied as Cranelift IR by the embedder instead of being translated from the code section: `CodeBuilder::compile_module_with_foreign_code` and the `ForeignFunctionSource` trait | added; how `linux/riscv64` executables are compiled ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)). The fork gains no knowledge of RISC-V |
 | Guard-zone index clamping (`index > memory_reservation` → `memory_reservation`) before `+ offset` on immovable `memory64` heaps, paired with `minimum <= memory_reservation` enforcement | added; deduplicates `memory64` bounds/Spectre checks across struct fields via GVN and folds `+ offset` into `[reg + #imm]` while keeping OOB accesses inside the `PROT_NONE` guard region |
 
 Rules:
@@ -929,13 +964,13 @@ Rules:
 
 | Boundary | Protected by |
 |---|---|
-| guest code ↔ host | Wasmtime's sandbox; the RV64 interpreter's software checks |
+| guest code ↔ host | Wasmtime's sandbox; the RV64 interpreter's software checks; for a translated RISC-V executable, the same sandbox, given that the translator emits only checked memory accesses ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) |
 | guest ↔ host resources (files, network, time, entropy) | capability traits; nothing ambient in the kernel |
 | process ↔ process in one OS | separate Stores and memories; kernel checks |
 | OS ↔ OS in one host process | separate kernel state, budgets and namespaces; the same sandbox |
 | tenant ↔ tenant | a host process each |
 
-**Trusted computing base:** Wasmtime plus our fork changes, `hostmem`, `vm`, `kernel`, `rv64` and `caps`. Of these only the fork and `hostmem` contain `unsafe`. The on-disk compilation cache is part of it too: whoever can write that directory can run native code in the host process.
+**Trusted computing base:** Wasmtime plus our fork changes, `hostmem`, `vm`, `kernel`, `rv64`, `rv64-aot` and `caps`. Of these only the fork and `hostmem` contain `unsafe`. The on-disk compilation cache is part of it too: whoever can write that directory can run native code in the host process.
 
 **What the kernel being host-side means.** A logic error in the kernel cannot corrupt host memory, but it can misuse whatever host authority the kernel holds. The design therefore keeps that authority narrow: the kernel crate holds none, and `caps` is the only code that opens host files or sockets.
 
@@ -1006,5 +1041,7 @@ What is kept open:
 | 8 | How many host mappings a large OS creates, against `vm.max_map_count`. At most one per 64 KiB of its memory limit while accounting is by extent ([6.2](#62-page-protection)); a limit of its own is needed once `PROT_NONE` mappings are free | M3-05 |
 | 9 | Real demand for parallel threads within a process | product |
 | 10 | JavaScript: V8's simulator build, V8 on the kernel's RV64 interpreter, or an engine with a portable interpreter; and whether libuv's spawn path can use `posix_spawn` in the packaged version | M4-17 |
+| 11 | Dynamically linked `linux/riscv64` executables: translate each shared object to its own module and link them as the dynamic-link runtime does, or keep requiring static linking | M4-23 |
+| 12 | `vfork`-style `clone` in a RISC-V executable is a `fork` whose child starts on the given stack ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time), `abi.md` 16.3). Enough for musl's `posix_spawn`; whether anything depends on the child sharing memory with the parent is the same question as 3 | experience with real programs |
 
 Settled: loop-header signal polls use engine safepoints on the cold slow path of Wasmtime's epoch check (`arch-plan.md` issue M0-20; see [10.1](#101-delivery-runs-inside-wasm) and **[P1]**).

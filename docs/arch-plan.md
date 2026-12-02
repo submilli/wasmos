@@ -25,7 +25,7 @@ This is the work that takes the code from its current state to [`arch.md`](arch.
 | **M1** One Store per process | Process exit and exec return all host memory. A process fault no longer ends the OS. | M0-16, M0-18 |
 | **M2** vCPUs | An OS runs N processes in parallel under one kernel lock. | M1 |
 | **M3** Memory model and fork | Kernel-owned, page-protected address spaces; exact memory accounting and limit policy; fork hardened. | M1 |
-| **M4** Dynamic code | RV64GC code in `PROT_EXEC` memory runs, including under fork. | M3, M0-12 |
+| **M4** Dynamic code | RV64GC code in `PROT_EXEC` memory runs, including under fork. Statically linked `linux/riscv64` executables run, translated ahead of time (M4-18 on; these depend on M3-04 only). | M3, M0-12 |
 | **M5** Threads and signals | Complete, conformance-tested pthreads, futex, timers and signals. | M2, M0-11 |
 | **M6** Shared memory | `MAP_SHARED`, POSIX shm and process-shared primitives across vCPUs. | M3, M2 |
 | **M7** The OS | A public OS object with capabilities, limits and outcomes. | M2 |
@@ -155,6 +155,13 @@ Last updated: 2026-12-02. This is the only place status is recorded.
 | M4-15 | Second consumer and benchmarks | M | Opus 5.5 | M4-14 | `waiting` |
 | M4-16 | Translating tier: design note | S | Fable 5.2 | M4-15 | `waiting` |
 | M4-17 | JavaScript runtime strategy | S | Fable 5.2 | M4-08 | `waiting` |
+| M4-18 | RISC-V executables, translated ahead of time | L | Fable 5.2 | M3-04 | `done` |
+| M4-19 | Signal handlers in RISC-V executables | M | Fable 5.2 | M4-18 | `waiting` |
+| M4-20 | Threads in RISC-V executables | M | Fable 5.2 | M4-18 | `waiting` |
+| M4-21 | RISC-V executables: benchmark | S | Opus 5.5 | M4-18 | `waiting` |
+| M4-22 | RISC-V executables with 32 MiB of code or more | M | Fable 5.2 | M4-18 | `waiting` |
+| M4-23 | Dynamically linked RISC-V executables | L | Fable 5.2 | M4-18 | `waiting` |
+| M4-24 | RISC-V extensions beyond RV64GC | M | Opus 5.5 | M4-18 | `waiting` |
 
 **M5 — Threads and signals**
 
@@ -948,13 +955,58 @@ Repo: P · Depends: M4-14 · Model: Opus 5.5
 
 ### M4-16 · Translating tier: design note `S`
 Repo: K · Depends: M4-15 · Model: Fable 5.2
-- **Do:** Write the design for interpreter-guided hot-trace / superblock translation (low hotness threshold to skip cold Sparkplug/Ignition/deopt paths, multi-block loop trace recording to avoid per-block register spills, `pc -> CompiledTrace` cache and `riscv_flush_icache`/`fence.i`/`mprotect` invalidation). Compare compiling hot traces to Wasm modules vs. emitting Cranelift IR directly via `cranelift-codegen` into a `hostmem` code slab (compile latency, Store module bloat, TCB/bounds-check cost). No implementation.
+- **Do:** Write the design for interpreter-guided hot-trace / superblock translation of *dynamic* code (low hotness threshold to skip cold Sparkplug/Ignition/deopt paths, multi-block loop trace recording to avoid per-block register spills, `pc -> CompiledTrace` cache and `riscv_flush_icache`/`fence.i`/`mprotect` invalidation). Compare compiling hot traces to Wasm modules vs. emitting Cranelift IR directly via `cranelift-codegen` into a `hostmem` code slab (compile latency, Store module bloat, TCB/bounds-check cost). The second option now has a starting point: M4-18 lowers RV64GC to Cranelift IR for whole executables (`wasmos-rv64-aot`, through the foreign-code hook of arch §15), compiled as a module and not into a code slab; say what of it a trace compiler can reuse. No implementation.
 - **Done when:** the note picks the target architecture and states whether to build it.
 
 ### M4-17 · JavaScript runtime strategy `S`
 Repo: K, P · Depends: M4-08 · Model: Fable 5.2
 - **Do:** Decide how JavaScript runs (arch §8.11). Measure V8's RISC-V simulator build against V8's generated code on the kernel's interpreter, in jitless mode. Compare with an engine that has a portable interpreter. Check whether the packaged libuv can spawn through `posix_spawn`, which would remove `fork` from Node.
 - **Done when:** the choice and the numbers are recorded, and `abi.md` no longer claims jitless V8 runs at native Wasm speed.
+
+### M4-18 · RISC-V executables, translated ahead of time `L`
+Repo: K · Depends: M3-04 · Model: Fable 5.2
+- **Do:** Run statically linked `linux/riscv64` ELF executables (arch §8.12, `abi.md` §16). Recognise the file in `execve`, `SYS_spawn` and `#!` resolution; translate RV64GC straight to Cranelift IR in a crate of its own, with no WebAssembly in between and with the original functions kept; compile through one generic hook in the Wasmtime fork; cache the result in memory and on disk under a key that changes with the translator.
+- **Done when:** the `rv64/` fixtures (arithmetic and control flow against a native build, C++ exceptions, `fork`/`clone`/`posix_spawn`/`execv`, a crash report) pass in CI from the ELF files alone, a second host loads them from the disk cache, and damaged files are `ENOEXEC`.
+- **Outcome:** done on 2026-12-02 (Linear SUB-2572), released in 0.2.10.
+  - **Recognition (`crates/abi/src/image.rs`, `crates/kernel/src/syscall/{spawn_exec,spawn_async}.rs`):** `ImageFormat::sniff` tells a WebAssembly module from a RISC-V executable by the identifying header fields. The kernel stays engine-free; what the file is worth is decided when the VM layer loads it.
+  - **Translator (`crates/rv64-aot`):** decoder, function and basic-block recovery (symbols, call targets, jump tables, code pointers in data), a per-function register dataflow, and the lowering to Cranelift IR. It depends on `wasmos-abi` and on `wasmtime-environ` / `wasmtime-internal-cranelift` only, which `architecture_guards.rs` enforces. The file is untrusted input: sizes are bounded and about 4,000 damaged variants of a fixture are refused or translated without a panic (`crates/rv64-aot/tests/translate.rs`).
+  - **Compile and cache (`crates/vm/src/{rv64,module_cache}.rs`):** one branch in `ModuleCache`. The key adds a build-time fingerprint of the translator's sources, the `abi` crate and `patches/`; a disk hit translates nothing.
+  - **The fork (`patches/`, arch §15):** `CodeBuilder::compile_module_with_foreign_code` and `ForeignFunctionSource`, additive and without RISC-V knowledge (+147, +33 and +460 patch lines in `wasmtime`, `wasmtime-environ`, `wasmtime-internal-cranelift`).
+  - **No postlink:** the header flags, the kernel-block import and the `fork` unwind/rewind come from the translator by construction; there is no frame buffer (`abi.md` §16.5).
+  - **Found on the way:** the kernel's auxiliary vector has no `AT_PHDR`, which static musl needs for TLS and the exception tables, so `_start` adds it. musl's `posix_spawn` uses `clone(CLONE_VM | CLONE_VFORK)`, which the kernel refuses; the module turns it into a `fork` whose child starts on the given stack (`abi.md` §16.3, arch Appendix D question 12). `abi.md` §5.4 said `clone` through `SYS__syscall` fails with `ENOSYS`, but the kernel forks there, and `postlink` did not instrument callers of that import, so a WebAssembly module that forked this way ran on with the state *unwinding*. Decided: the kernel is right and the rule is that any call through `SYS__syscall` may fork. The ABI table now marks the import `is_process_fork` (`crates/abi/syscalls/generate.py`, `wasmos-abi` 2.0.2), which is what `postlink` reads; `postlink` also takes `syscall` as a fork-reaching name (toolchain 0.2.10, built against `abi-v2.0.2`). Translated RISC-V code already checked after every such call. Cost on WebAssembly: everything that can reach libc's `syscall()` is instrumented; in `lld`, 15,937 functions reach it by direct calls against 418 that reach `fork` today, mostly through `__cxa_guard_acquire`. SUB-2591 (constant numbers use the typed imports) brings that back down. Binaries have to be relinked with the new `postlink` to be correct here.
+  - **Fixtures:** `crates/kernel/tests/fixtures/rv64/` (Zig 0.16.0, `build.sh`), recorded in `manifest.json`; `scripts/check-fixtures.py` and `fixtures_manifest.rs` accept `.elf`, and `scripts/rebuild-fixtures.py` leaves them alone.
+  - **Hosts:** run locally on macOS arm64 only. In CI the workspace tests cover linux-x86_64 and darwin-arm64, and the `rv64-other-hosts` job runs the translator's and the end-to-end tests on linux-arm64 and windows-x86_64 (`.github/workflows/ci.yml`, pinned by `architecture_guards.rs`). The first CI run is the first time the lowering meets the x86-64 backend.
+  - **Left for later:** signal handlers (M4-19), threads (M4-20), a benchmark (M4-21), code of 32 MiB or more (M4-22), dynamically linked executables (M4-23), and extensions beyond RV64GC (M4-24).
+
+### M4-19 · Signal handlers in RISC-V executables `M`
+Repo: K · Depends: M4-18 · Model: Fable 5.2
+- **Do:** Have the translated module export `__submilli_signal_poll` and call it where libc would (after each `ecall`, and from the engine safepoint): fetch the signal with `SYS_sigdeliver`, run the RISC-V handler on the frame the kernel built, return through `rt_sigreturn`, and restart an interrupted call on the restart code (`abi.md` §5.5, §10). Registers must be in their globals wherever a poll can run.
+- **Done when:** a RISC-V build of the signal fixtures passes: a handler interrupts `sleep` and a compute loop, `SA_RESTART`, `sigaltstack`, `siglongjmp` out of a handler. Today a handler never runs and its signal stays pending, so blocking calls keep returning `EINTR`.
+
+### M4-20 · Threads in RISC-V executables `M`
+Repo: K · Depends: M4-18 · Model: Fable 5.2
+- **Do:** Map `clone(CLONE_VM | CLONE_THREAD | ...)` onto `SYS_thread_clone` and export `__submilli_thread_start`, which loads the new thread's `sp`, `tp` and start address and enters guest code. Honour `CLONE_SETTLS`, `CLONE_PARENT_SETTID` and `CLONE_CHILD_CLEARTID`; make `lr`/`sc` and the atomic instructions correct between fibers of one process.
+- **Done when:** a RISC-V build of the thread fixtures passes (`pthread_create`/`join`, mutex and condition variable, thread-local storage per thread). Today `pthread_create` returns `EAGAIN`.
+
+### M4-21 · RISC-V executables: benchmark `S`
+Repo: K · Depends: M4-18 · Model: Opus 5.5
+- **Do:** Record translation time, compile time, code size and run time for one compute-bound and one call-heavy program against the same source built for wasm64, on x86-64 and arm64.
+- **Done when:** the numbers are in the issue, with the two or three changes they suggest.
+
+### M4-22 · RISC-V executables with 32 MiB of code or more `M`
+Repo: K · Depends: M4-18 · Model: Fable 5.2
+- **Do:** Remove the bound that comes from the function table having one slot per two bytes of code (capped below `DYN_BASE`, and eight bytes of budget a slot). Candidates: a slot per function start with a search for other targets, or a table per code range.
+- **Done when:** an executable with more than 32 MiB of code runs, and a small program's table costs less budget than today.
+
+### M4-23 · Dynamically linked RISC-V executables `L`
+Repo: K · Depends: M4-18 · Model: Fable 5.2
+- **Do:** Decide arch Appendix D question 11 first: translate each shared object into its own module and bind them as the dynamic-link runtime binds WebAssembly libraries, or run the program's own `ld.so` over one address space of translated code. Then build it: `PT_INTERP`, relocations, `dlopen`, and a cache entry per object. Today a file with `PT_INTERP` is `ENOEXEC`.
+- **Done when:** a dynamically linked `linux/riscv64` program from a stock distribution image runs, with its libraries compiled once and shared between programs.
+
+### M4-24 · RISC-V extensions beyond RV64GC `M`
+Repo: K · Depends: M4-18 · Model: Opus 5.5
+- **Do:** Translate the extensions compilers now emit by default for newer profiles, starting with Zba, Zbb, Zbs and Zicond, and report them in `AT_HWCAP` / `riscv_hwprobe` only once translated (arch Appendix D question 7). Today an instruction outside RV64GC is `SIGILL` when reached.
+- **Done when:** a program built with `-march=rv64gc_zba_zbb_zbs_zicond` passes the torture fixture, and `riscv-tests` for those extensions pass through the translator.
 
 ---
 
@@ -1196,6 +1248,7 @@ Repo: K · Depends: M8-01 · Model: Opus 5.5
 | 8 | Many guest mappings exhaust the host mapping limit | M3-05, M8 | since M3-04: a start-up warning, neighbours with equal protection merged, `ENOMEM` on a host refusal, the sysctl documented (arch §6.2). M3-05 adds the per-OS limit that free `PROT_NONE` mappings make necessary |
 | 9 | The SoftFloat port is a single-maintainer dependency | M4-03 | audit and vendor; full `riscv-tests` floating-point coverage |
 | 10 | A world rebuild is slow or flaky | M0-15 | dependency-ordered builds; digests; the rebuild is one dispatch |
+| 11 | The RISC-V translator reads untrusted files in the host process and emits compiler IR the engine does not check for sandbox safety | M4-18 | no `unsafe`; every size taken from the file is bounded; damaged-input tests; all memory accesses go through the hook's checked address computation (arch §8.12, §16); output compared with native builds |
 
 ## Not planned
 
@@ -1203,7 +1256,7 @@ Repo: K · Depends: M8-01 · Model: Opus 5.5
 |---|---|
 | Parallel threads within a process | arch Appendix B |
 | Copy-on-write fork | possible later because the kernel owns the mappings; not needed for correctness |
-| A translating tier for RV64 | design note only (M4-16) |
+| A translating tier for RV64 dynamic code | design note only (M4-16). Whole executables are translated ahead of time (M4-18) |
 | Memory overcommit | decided by experience after M3 |
 | A process-level OOM killer | the default is to end the whole OS; killing one process only makes sense once an OS runs something that supervises its children |
 | Unloading libraries on `dlclose` | Wasmtime cannot free instances from a live Store |

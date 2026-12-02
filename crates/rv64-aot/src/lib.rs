@@ -1,0 +1,50 @@
+//! Ahead-of-time translation of statically linked `linux/riscv64` executables.
+//!
+//! [`translate`] turns an ELF file into the two things the engine compiles a module from:
+//!
+//! - an **envelope**: a WebAssembly binary that describes the module (its imports, exports,
+//!   table, globals and data) and is an ordinary ABI v2 module in every respect except that its
+//!   function bodies are placeholders;
+//! - the **code**: a source of Cranelift IR for each of those functions, produced directly from
+//!   the RISC-V instructions. No guest instruction is ever expressed as WebAssembly.
+//!
+//! The caller hands both to the engine (`CodeBuilder::compile_module_with_foreign_code`) and
+//! gets a module that loads, caches and runs like one compiled from WebAssembly. See
+//! `docs/arch.md` §8.12 for the design.
+
+#![forbid(unsafe_code)]
+
+mod compile;
+mod decode;
+mod elf;
+mod envelope;
+mod flow;
+mod jumptable;
+mod lower;
+mod program;
+
+pub use compile::{translate, Translation, FINGERPRINT};
+pub use envelope::TARGET_HEADER;
+
+/// Why an executable was not translated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Not a 64-bit little-endian RISC-V ELF executable.
+    NotRiscv64,
+    /// A RISC-V executable of a kind this translator does not handle.
+    Unsupported(&'static str),
+    /// The file contradicts itself.
+    Malformed(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRiscv64 => f.write_str("not a 64-bit little-endian RISC-V ELF executable"),
+            Self::Unsupported(what) => write!(f, "unsupported RISC-V executable: {what}"),
+            Self::Malformed(why) => write!(f, "malformed RISC-V executable: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}

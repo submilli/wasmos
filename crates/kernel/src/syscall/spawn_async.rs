@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use wasmos_abi::Errno;
+use wasmos_abi::image::ImageFormat;
 use wasmos_abi::spawn::SpawnAction;
 
 use super::dso_preload::{DsoPreloadState, step_dso_preload};
@@ -190,8 +191,8 @@ fn resolve_exec_image_step(
             }
         };
 
-        if bytes.starts_with(b"\0asm") {
-            if !bytes.starts_with(WASM_V1_HEADER) {
+        if let Some(format) = ImageFormat::sniff(&bytes) {
+            if format == ImageFormat::Wasm && !bytes.starts_with(WASM_V1_HEADER) {
                 return AsyncFsStep::Ready(Err(Errno::Enoexec));
             }
             return AsyncFsStep::Ready(Ok(ExecRequest {

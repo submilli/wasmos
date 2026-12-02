@@ -34,6 +34,7 @@ pub mod os;
 pub(crate) mod os_instance;
 pub(crate) mod process_vm;
 pub mod run_queue;
+pub(crate) mod rv64;
 pub(crate) mod scheduler;
 pub(crate) mod session;
 pub(crate) mod state;

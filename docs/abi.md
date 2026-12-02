@@ -8,7 +8,7 @@ This is the contract between a compiled program and the WasmOS kernel. It is wri
 - **This document changes as the work finds problems.** A change that would make an already-built binary misbehave raises the minor or major version ([section 14](#14-versioning)).
 - **Marked "v2"** means the rule is new or different from version 1. [Appendix A](#appendix-a-changes-from-version-1) lists every such rule with the plan issue that implements it.
 
-Contents: [1 Data model](#1-target-and-data-model) · [2 Module format](#2-module-format) · [3 Address space](#3-address-space) · [4 Process start](#4-process-start) · [5 System calls](#5-system-calls) · [6 Kernel block](#6-the-kernel-block) · [7 Threads](#7-threads) · [8 Fork](#8-fork) · [9 Spawn](#9-spawn) · [10 Signals](#10-signals) · [11 Non-local jumps](#11-non-local-jumps-and-exceptions) · [12 Dynamic code](#12-dynamic-code) · [13 Dynamic linking](#13-dynamic-linking) · [14 Versioning](#14-versioning)
+Contents: [1 Data model](#1-target-and-data-model) · [2 Module format](#2-module-format) · [3 Address space](#3-address-space) · [4 Process start](#4-process-start) · [5 System calls](#5-system-calls) · [6 Kernel block](#6-the-kernel-block) · [7 Threads](#7-threads) · [8 Fork](#8-fork) · [9 Spawn](#9-spawn) · [10 Signals](#10-signals) · [11 Non-local jumps](#11-non-local-jumps-and-exceptions) · [12 Dynamic code](#12-dynamic-code) · [13 Dynamic linking](#13-dynamic-linking) · [14 Versioning](#14-versioning) · [15 Backtraces](#15-backtraces-and-symbolication) · [16 RISC-V executables](#16-risc-v-executables)
 
 ---
 
@@ -237,7 +237,7 @@ These have no syscall number and cannot be reached through `syscall(nr, …)` or
 |---|---|
 | `rt_sigreturn` (139) | takes one `i64`, the signal frame ([10.3](#103-delivery)). **v2.** |
 | `clone` (220), `clone3` (435) | without `CLONE_VM` and with a null stack they create a process, as `SYS_fork` does, and honour the tid flags. Any other use fails with `ENOSYS`; threads are created with `SYS_thread_clone`. |
-| `clone` through `SYS__syscall` | fails with `ENOSYS`. **v2.** A process is created only through an import that `postlink` can see. |
+| `clone` through `SYS__syscall` | behaves as through `SYS_clone`. The number is only known at run time, so every call through this import is treated as one that may create a process ([8.2](#82-what-postlink-instruments)). |
 | `riscv_hwprobe` (258), `riscv_flush_icache` (259) | present, with riscv64's numbers ([12.5](#125-what-rv64-code-sees)). **v2.** |
 
 ### 5.5 The restart code
@@ -351,8 +351,9 @@ Rules:
 A function is instrumented when it can reach one of these, directly or through other functions:
 
 - the imports `linux.SYS_fork`, `SYS_clone` and `SYS_clone3`;
+- the import `linux.SYS__syscall`, because the number it is given at run time can be `clone`'s. This makes libc's `syscall()` and everything that can call it instrumented.
 - an imported function that a library exports and that can itself reach `fork`. `postlink` reads the libraries named at link time to find these.
-- an imported function with one of these names: `fork`, `_Fork`, `vfork`, `wordexp`, and the start-up chain `__libc_start_main`, `__main_argc_argv`, `__main_void` and `main`. **v2:** `system` and `popen` are no longer on the list, because they use `SYS_spawn`.
+- an imported function with one of these names: `fork`, `_Fork`, `vfork`, `syscall`, `wordexp`, and the start-up chain `__libc_start_main`, `__main_argc_argv`, `__main_void` and `main`. **v2:** `system` and `popen` are no longer on the list, because they use `SYS_spawn`.
 - an indirect call whose signature matches a function that reaches `fork` and whose address is taken;
 - with `--dyncall-may-fork`, every gate ([12.1](#121-the-gate)).
 
@@ -776,6 +777,75 @@ struct submilli_backtrace_sym {
 
 ---
 
+## 16. RISC-V executables
+
+The kernel also runs statically linked `linux/riscv64` ELF executables: programs built for Linux with an unmodified toolchain and libc. It translates the executable ahead of time into a module of this ABI and from then on treats it as one. Nothing is interpreted, and no part of the program is ever expressed as WebAssembly: the translator turns RISC-V instructions directly into the compiler's intermediate representation ([`arch.md` 8.12](arch.md#812-whole-risc-v-executables-translated-ahead-of-time)).
+
+This section is the contract for such a program. It replaces sections 2 and 4 for it; everything else applies through the translated module.
+
+### 16.1 What is accepted
+
+`execve`, `SYS_spawn` and a `#!` line accept a file that starts with the ELF magic, is `ELFCLASS64`, little-endian, `ET_EXEC` or `ET_DYN`, and has `e_machine = EM_RISCV` (243). Such a file needs no `submilli.target` section. It runs if all of these hold; otherwise the call fails with `ENOEXEC`:
+
+- **No `PT_INTERP`.** Static and static-PIE executables only. An `ET_DYN` image is loaded at 64 KiB; an `ET_EXEC` image where it was linked.
+- **RV64GC** (IMAFDC with `Zicsr` and `Zifencei`), LP64D. An instruction outside it traps with `SIGILL` when reached.
+- Every `PT_LOAD` segment lies at or above 64 KiB and below 1 TiB, and the entry point is in executable code.
+- From the first byte of code to the last is less than 32 MiB. The module's function table has one slot per two bytes of code and may not reach `DYN_BASE` slots.
+
+An ELF file for any other machine is not an executable.
+
+### 16.2 The module
+
+The translated module is an ordinary ABI v2 static image with the header `major 2, minor 0, profile 0, flags FORK_INSTRUMENTED`.
+
+| | |
+|---|---|
+| Imports | `submilli.memory`, `submilli.__kernel_block`, and `linux.SYS_*` as below. No dyncall gates, no `env` imports. |
+| Exports | `_start`; `__stack_pointer` (`sp`, `x2`) and `__tls_base` (`tp`, `x4`); the whole register file as mutable globals `rv64.x1`..`rv64.x31`, `rv64.f0`..`rv64.f31`, `rv64.fcsr`, `rv64.pc`, `rv64.reserved_addr`, `rv64.reserved_value`, `rv64.child_sp` |
+| Data | passive segments only, copied in by `_start` |
+
+Guest addresses are linear-memory addresses, unchanged: a pointer in the program is the address the kernel sees.
+
+### 16.3 System calls
+
+riscv64 Linux uses the generic syscall numbers this ABI is built on, so an `ecall` is one import call with `a0`..`a5` as arguments and the result in `a0`.
+
+- **An `ecall` whose number is a constant calls the typed import** `linux.SYS_<name>`, with each argument narrowed to the import's parameter type. The number is constant when the last write to `a7` before the `ecall`, in straight-line code, loads an immediate, which is how libc's own wrappers are compiled.
+- **Any other `ecall` calls `linux.SYS__syscall`** ([5.3](#53-imports-that-are-not-linux-syscalls)): libc's `syscall()` function and its cancellation-point wrapper take the number as an argument. The number can be `clone`'s, so `syscall(SYS_clone, SIGCHLD, 0)` is a `fork`, as on Linux, and the generated code treats every such call as one that may have created a process ([16.5](#165-fork)).
+- A syscall the kernel does not implement returns `-ENOSYS`, as on Linux.
+
+Differences a program can observe, beyond those of [section 5.4](#54-differences-from-linux):
+
+| Call | Behaviour |
+|---|---|
+| `clone` with `CLONE_VM \| CLONE_VFORK` and without `CLONE_THREAD` | creates a process as `fork` does, and the child starts on the stack the call names. The child's memory is a copy: its stores are not seen by the parent, and the parent is not held until the child calls `execve` or `_exit`. musl's `posix_spawn`, `system` and `popen` are built on this call and report the child's failure through a pipe, so they behave as on Linux. |
+| `clone` with `CLONE_THREAD` | fails with `ENOSYS`: `pthread_create` returns `EAGAIN`. Threads are not available to a RISC-V executable in this version. |
+| `rt_sigaction` with a handler | is accepted, but the handler is never called and the signal stays pending, so blocking calls keep failing with `EINTR`. Default actions and `SIG_IGN` work. Signal handlers are not available to a RISC-V executable in this version. |
+
+### 16.4 Process start
+
+`_start` copies the image into memory, makes the page below the stack inaccessible, and jumps to the ELF entry point with `sp` at the argument block of [section 4](#4-process-start) and every other register zero.
+
+- The auxiliary vector also has `AT_PHDR` (3), `AT_PHENT` (4) and `AT_PHNUM` (5) when the program headers are part of a loaded segment. libc finds the thread-local storage template and the exception tables through them.
+- `AT_PAGESZ` is 65536. A libc that reads the page size at run time, as musl does on riscv64, works; one built for a fixed 4 KiB page does not.
+- The main stack is 8 MiB, placed above the image. An overflow ends the process with `SIGSEGV`.
+
+### 16.5 Fork
+
+There is no frame buffer and no `postlink` step. Between two functions the program's whole state is its registers, which are globals, and its memory, and `fork` copies both.
+
+1. The kernel sets the state to *unwinding* and returns from the system call.
+2. Generated code checks the state after every `ecall` that may have created a process: `clone`, `clone3`, and every `ecall` whose number is only known at run time. Seeing *unwinding*, it returns to its caller, and so does each caller, until `_start` returns to the kernel. The address to continue at is in `rv64.pc`.
+3. The kernel copies the process and calls `_start` in both. Seeing *rewinding*, `_start` sets the state to *running*, puts `fork_result` in `a0`, and continues at `rv64.pc`.
+
+[Section 8.3](#83-when-fork-is-refused) applies unchanged.
+
+### 16.6 Backtraces
+
+A crash report and `SYS_backtrace` show one frame per RISC-V function, named from the ELF symbol table (`sub_<address>` in a stripped file). If the file has DWARF, frames carry the source file and line of the RISC-V instruction.
+
+---
+
 ## Appendix A: Changes from version 1
 
 | Area | Version 1 | Version 2 | Plan issue |
@@ -793,7 +863,7 @@ struct submilli_backtrace_sym {
 | `ucontext_t`, `mcontext_t` | arm64's | compact ([10.5](#105-structures-and-constants)) | M0-09 |
 | `jmp_buf` | words 2 and 3 unused | word 2 holds `sig_depth` | M0-09 |
 | Indirect calls | plain `call_indirect` | gated; `submilli.dyncall_<sig>` | M0-12 |
-| Process creation | everything is `fork`; `SYS_vfork` existed | `SYS_spawn`; `SYS_vfork` removed; `clone` through `SYS__syscall` fails | M0-02, M0-14 |
+| Process creation | everything is `fork`; `SYS_vfork` existed | `SYS_spawn`; `SYS_vfork` removed; every call through `SYS__syscall` may fork | M0-02, M0-14 |
 | Dynamic code | not implemented | RV64GC; syscalls 258 and 259; `AT_HWCAP` | M0-13, M4 |
 | `submilli.yield` | imported | removed | M0-02 |
 | Guest `memory.grow` | possible | rejected at link time; fails at run time | M0-07, M0-13 |

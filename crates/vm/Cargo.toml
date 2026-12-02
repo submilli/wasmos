@@ -9,6 +9,7 @@ wasmos-abi = { path = "../abi" }
 wasmos-cwasm = { path = "../cwasm" }
 wasmos-hostmem = { path = "../hostmem", features = ["wasmtime"] }
 wasmos-kernel = { path = "../kernel" }
+wasmos-rv64-aot = { path = "../rv64-aot" }
 wasmtime = { version = "49.0", default-features = false, features = ["cranelift", "runtime", "std", "async", "gc", "gc-drc", "parallel-compilation", "threads", "addr2line", "demangle"] }
 cpp_demangle = "0.5"
 rustc-demangle = "0.1"

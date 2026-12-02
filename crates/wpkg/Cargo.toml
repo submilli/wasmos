@@ -2,7 +2,7 @@
 
 [package]
 name = "wpkg"
-version = "0.2.9"
+version = "0.2.10"
 edition = "2021"
 license = "Apache-2.0"
 description = "Package manager for WasmOS (linux/wasm64 OCI packages)"
@@ -41,3 +41,9 @@ indexing_slicing = "deny"
 arithmetic_side_effects = "deny"
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
+
+# Debug info is off for `dev` and `test` builds: it made up most of a `target/` directory that
+# grew past 100 GB. Panics still name functions; for line numbers or a debugger, build with
+# `CARGO_PROFILE_DEV_DEBUG=line-tables-only` (or `true`).
+[profile.dev]
+debug = false

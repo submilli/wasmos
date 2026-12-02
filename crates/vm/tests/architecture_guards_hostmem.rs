@@ -214,12 +214,15 @@ fn bulk_memory_operations_are_fault_safe_and_active_data_is_refused() {
             .join("\n")
     };
 
-    // Host calls: both builtins can fail, and both ask the memory before they touch it. That
-    // is the only change to the third vendored crate.
+    // Host calls: both builtins can fail, and both ask the memory before they touch it. The
+    // third vendored crate changes only for that and for the foreign-code hook's trait method.
     let environ_patch = read_text(&root.join("patches/wasmtime-environ-49.0.6-submilli.patch"));
     let environ_files: Vec<&str> =
         environ_patch.lines().filter_map(|l| l.strip_prefix("diff --git a/")).collect();
-    assert_eq!(environ_files, ["src/builtin.rs b/src/builtin.rs"]);
+    assert_eq!(
+        environ_files,
+        ["src/builtin.rs b/src/builtin.rs", "src/compile/mod.rs b/src/compile/mod.rs"]
+    );
     let environ = added("wasmtime-environ-49.0.6-submilli.patch");
     for builtin in [
         "memory_copy(vmctx: vmctx, dst: pointer, src: pointer, len: size) -> bool;",

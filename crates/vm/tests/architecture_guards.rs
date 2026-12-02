@@ -178,20 +178,24 @@ fn resolved_dependency_graph_enforces_crate_boundaries() {
         name_by_id.insert(id.to_string(), name.to_string());
         if workspace_members.contains(id) {
             id_by_workspace_name.insert(name.to_string(), id.to_string());
-            let direct_wasmtime = pkg
+            let direct_wasmtime: BTreeSet<&str> = pkg
                 .get("dependencies")
                 .and_then(Value::as_array)
-                .is_some_and(|deps| {
-                    deps.iter().any(|d| {
-                        d.get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|n| n.starts_with("wasmtime"))
-                    })
-                });
-            assert_eq!(
-                direct_wasmtime,
-                matches!(name, "wasmos-vm" | "wasmos-cwasm" | "wasmos-hostmem"),
-                "only `wasmos-vm`, `wasmos-cwasm` and `wasmos-hostmem` may directly depend on `wasmtime*` (found on `{name}`)"
+                .map(|deps| deps.iter().filter_map(|d| d.get("name").and_then(Value::as_str)).collect())
+                .unwrap_or_default();
+            let direct_wasmtime: BTreeSet<&str> =
+                direct_wasmtime.into_iter().filter(|n| n.starts_with("wasmtime")).collect();
+            // The translator hands Cranelift IR to the engine's compiler. It never runs code,
+            // so it gets the compiler-side crates and not the runtime.
+            let compiler_side = BTreeSet::from(["wasmtime-environ", "wasmtime-internal-cranelift"]);
+            let allowed = match name {
+                "wasmos-vm" | "wasmos-cwasm" | "wasmos-hostmem" => !direct_wasmtime.is_empty(),
+                "wasmos-rv64-aot" => direct_wasmtime == compiler_side,
+                _ => direct_wasmtime.is_empty(),
+            };
+            assert!(
+                allowed,
+                "only `wasmos-vm`, `wasmos-cwasm` and `wasmos-hostmem` may directly depend on `wasmtime*`, and `wasmos-rv64-aot` on {compiler_side:?} (found {direct_wasmtime:?} on `{name}`)"
             );
         }
     }
@@ -253,6 +257,16 @@ fn resolved_dependency_graph_enforces_crate_boundaries() {
         );
     }
 
+    let rv64_id = id_by_workspace_name
+        .get("wasmos-rv64-aot")
+        .unwrap_or_else(|| panic!("missing workspace member wasmos-rv64-aot"));
+    for dep in &transitive_deps(rv64_id, &deps_by_id, &name_by_id) {
+        assert!(
+            dep != "wasmtime" && (!dep.starts_with("wasmos-") || dep == "wasmos-abi"),
+            "wasmos-rv64-aot must depend on no workspace crate but wasmos-abi, and not on the engine's runtime (found `{dep}`)"
+        );
+    }
+
     let oci_id = id_by_workspace_name
         .get("wasmos-oci")
         .unwrap_or_else(|| panic!("missing workspace member wasmos-oci"));
@@ -282,6 +296,11 @@ fn ci_workflow_runs_workspace_and_wpkg_all_targets_tests() {
         ci_yml.contains("cargo test --manifest-path crates/wpkg/Cargo.toml --all-targets"),
         "CI must run `cargo test --manifest-path crates/wpkg/Cargo.toml --all-targets`"
     );
+    // The workspace tests cover linux-x86_64 and darwin-arm64. Translated RISC-V code is
+    // compiled differently on every host, so the other release hosts run its tests too.
+    for needed in ["ubuntu-24.04-arm", "windows-latest", "cargo test -p wasmos-rv64-aot", "cargo test -p wasmos-vm --test rv64_elf"] {
+        assert!(ci_yml.contains(needed), "CI must run the RISC-V executable tests on every release host (`{needed}`)");
+    }
 }
 
 #[test]

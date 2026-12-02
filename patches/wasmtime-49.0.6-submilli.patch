@@ -1,3 +1,100 @@
+diff --git a/src/compile.rs b/src/compile.rs
+index deb540d..16ff393 100644
+--- a/src/compile.rs
++++ b/src/compile.rs
+@@ -65,6 +65,26 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
+ ) -> Result<(
+     T,
+     Option<(CompiledModuleInfo, CompiledFunctionsTable, ModuleTypes)>,
++)> {
++    build_module_artifacts_from::<T>(engine, wasm, dwarf_package, None, obj_state)
++}
++
++/// submilli: [`build_module_artifacts`], with the bodies of the module's
++/// defined functions optionally taken from `foreign` instead of from `wasm`.
++///
++/// With a foreign source, `wasm` still describes the module (its types,
++/// imports, exports, memories, tables, globals and segments) and is parsed
++/// and validated as usual, except that the bodies in its code section are
++/// placeholders that are never translated.
++pub(crate) fn build_module_artifacts_from<T: FinishedObject>(
++    engine: &Engine,
++    wasm: &[u8],
++    dwarf_package: Option<&[u8]>,
++    foreign: Option<&(dyn core::any::Any + Send + Sync)>,
++    obj_state: &T::State,
++) -> Result<(
++    T,
++    Option<(CompiledModuleInfo, CompiledFunctionsTable, ModuleTypes)>,
+ )> {
+     let compiler = engine.try_compiler()?;
+     let tunables = engine.tunables();
+@@ -88,7 +108,7 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
+     prepare_translation(engine, compiler, &mut translation, &mut types);
+     let functions = mem::take(&mut translation.function_body_inputs);
+ 
+-    let compile_inputs = CompileInputs::for_module(&types, &translation, functions);
++    let compile_inputs = CompileInputs::for_module(&types, &translation, functions, foreign);
+     let unlinked_compile_outputs = compile_inputs.compile(engine, &types)?;
+     let PreLinkOutput {
+         needs_gc_heap,
+@@ -309,11 +329,16 @@ impl<'a> CompileInputs<'a> {
+         types: &'a ModuleTypesBuilder,
+         translation: &'a ModuleTranslation<'a>,
+         functions: PrimaryMap<DefinedFuncIndex, FunctionBodyData<'a>>,
++        foreign: Option<&'a (dyn core::any::Any + Send + Sync)>,
+     ) -> Self {
+         let mut ret = CompileInputs { inputs: vec![] };
+ 
+         let module_index = StaticModuleIndex::from_u32(0);
+-        ret.collect_inputs_in_translations(types, [(module_index, translation, functions)]);
++        ret.collect_inputs_in_translations(
++            types,
++            [(module_index, translation, functions)],
++            foreign,
++        );
+ 
+         ret
+     }
+@@ -337,7 +362,11 @@ impl<'a> CompileInputs<'a> {
+ 
+         let mut ret = CompileInputs { inputs: vec![] };
+ 
+-        ret.collect_inputs_in_translations(types.module_types_builder(), module_translations);
++        ret.collect_inputs_in_translations(
++            types.module_types_builder(),
++            module_translations,
++            None,
++        );
+         let tunables = engine.tunables();
+ 
+         for i in component
+@@ -478,6 +507,7 @@ impl<'a> CompileInputs<'a> {
+                 PrimaryMap<DefinedFuncIndex, FunctionBodyData<'a>>,
+             ),
+         >,
++        foreign: Option<&'a (dyn core::any::Any + Send + Sync)>,
+     ) {
+         for (module, translation, functions) in translations {
+             for (def_func_index, func_body_data) in functions {
+@@ -506,9 +536,14 @@ impl<'a> CompileInputs<'a> {
+                     let data = func_body.get_binary_reader();
+                     let offset = data.original_position();
+                     let start_srcloc = FilePos::new(u32::try_from(offset).unwrap());
+-                    let function = compiler
+-                        .compile_function(translation, key, func_body_data, types, &symbol)
+-                        .with_context(|| format!("failed to compile: {symbol}"))?;
++                    // submilli: a foreign source replaces the Wasm body.
++                    let function = match foreign {
++                        Some(source) => compiler
++                            .compile_foreign_function(translation, key, source, types, &symbol),
++                        None => compiler
++                            .compile_function(translation, key, func_body_data, types, &symbol),
++                    }
++                    .with_context(|| format!("failed to compile: {symbol}"))?;
+ 
+                     Ok(CompileOutput {
+                         key,
 diff --git a/src/compile/code_builder.rs b/src/compile/code_builder.rs
 index 6915e9f..e70b694 100644
 --- a/src/compile/code_builder.rs
@@ -9,6 +106,56 @@ index 6915e9f..e70b694 100644
 +        "submilli-engine-safepoint-v4".hash(hasher);
      }
  }
+diff --git a/src/compile/runtime.rs b/src/compile/runtime.rs
+index 6ccc8dd..0c23471 100644
+--- a/src/compile/runtime.rs
++++ b/src/compile/runtime.rs
+@@ -131,6 +131,45 @@ impl<'a> CodeBuilder<'a> {
+         Module::from_parts(self.engine, code, info_and_types)
+     }
+ 
++    /// submilli: compiles a [`Module`](crate::Module) whose function bodies
++    /// come from `source` instead of from the configured Wasm binary.
++    ///
++    /// The Wasm binary still describes the module: its types, imports,
++    /// exports, memories, tables, globals and segments are parsed and
++    /// validated as usual. Each body in its code section is a placeholder
++    /// that is never translated; the compiler asks `source` for that
++    /// function's Cranelift IR. `source` is whatever the engine's compiler
++    /// downcasts it to (`wasmtime_internal_cranelift::ForeignCode`).
++    ///
++    /// The result is an ordinary [`Module`](crate::Module): it serializes,
++    /// deserializes and instantiates like one compiled from Wasm. The
++    /// compilation cache is not consulted, because `source` is not part of
++    /// its key.
++    pub fn compile_module_with_foreign_code(
++        &self,
++        source: &(dyn core::any::Any + Send + Sync),
++    ) -> Result<Module> {
++        ensure!(
++            self.get_unsafe_intrinsics_import().is_none(),
++            "`CodeBuilder::expose_unsafe_intrinsics` can only be used with components"
++        );
++        self.engine
++            .check_compatible_with_native_host()
++            .context("compilation settings are not compatible with the native host")?;
++        let wasm = self.get_wasm()?;
++        let dwarf_package = self.get_dwarf_package();
++        let custom_alignment = self.custom_alignment();
++        let (mmap, info_and_types) = super::build_module_artifacts_from::<MmapVecWrapper>(
++            self.engine,
++            &wasm,
++            dwarf_package.as_deref(),
++            Some(source),
++            &custom_alignment,
++        )?;
++        let code = publish_mmap(self.engine, mmap.0)?;
++        Module::from_parts(self.engine, code, info_and_types)
++    }
++
+     /// Same as [`CodeBuilder::compile_module`] except that it compiles a
+     /// [`Component`] instead of a module.
+     #[cfg(feature = "component-model")]
 diff --git a/src/runtime.rs b/src/runtime.rs
 index 883f10a..76c1d86 100644
 --- a/src/runtime.rs

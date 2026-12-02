@@ -6,6 +6,7 @@
 
 pub mod backtrace;
 pub mod errno;
+pub mod image;
 pub mod linux;
 pub mod signal;
 pub mod spawn;

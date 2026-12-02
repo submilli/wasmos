@@ -170,7 +170,9 @@ fn wasmtime_patch_matches_arch_15_and_vm_uses_sync_limiter_and_thread_pool() {
         .collect();
     patched_files.sort();
     let expected_wt_files = vec![
+        "src/compile.rs",
         "src/compile/code_builder.rs",
+        "src/compile/runtime.rs",
         "src/runtime.rs",
         "src/runtime/fiber.rs",
         "src/runtime/func.rs",
@@ -204,7 +206,16 @@ fn wasmtime_patch_matches_arch_15_and_vm_uses_sync_limiter_and_thread_pool() {
         .map(String::from)
         .collect();
     cl_files.sort();
-    assert_eq!(cl_files, vec!["src/bounds_checks.rs", "src/func_environ.rs"]);
+    // `compiler.rs`, `foreign.rs` and `lib.rs` are the foreign-code hook (arch §15): function
+    // bodies supplied as Cranelift IR. Nothing in it knows what the bodies are translated from.
+    assert_eq!(
+        cl_files,
+        vec!["src/bounds_checks.rs", "src/compiler.rs", "src/foreign.rs", "src/func_environ.rs", "src/lib.rs"]
+    );
+    assert!(
+        !cl_patch.to_ascii_lowercase().contains("risc") && !cl_patch.contains("rv64"),
+        "the foreign-code hook must stay generic: RISC-V knowledge belongs in `wasmos-rv64-aot`"
+    );
 
     // 2. `wasmos-vm` uses synchronous `ResourceLimiter` (no `ResourceLimiterAsync`, no
     //    `async-trait`, no `grow_on_fiber`, no `reset_and_decommit`, no memory slot pool).

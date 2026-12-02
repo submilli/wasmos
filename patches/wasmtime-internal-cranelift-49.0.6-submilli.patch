@@ -73,6 +73,453 @@ index 3abf843..037442e 100644
      if can_use_virtual_memory
          && heap.memory.minimum_byte_size().unwrap_or(u64::MAX) <= memory_reservation
          && !heap.memory.memory_may_move(&memory_tunables)
+diff --git a/src/compiler.rs b/src/compiler.rs
+index 980a498..fb02659 100644
+--- a/src/compiler.rs
++++ b/src/compiler.rs
+@@ -62,6 +62,10 @@ struct CompilerContext {
+     validator_allocations: FuncValidatorAllocations,
+     debug_slot_descriptor: Option<FrameStateSlotBuilder>,
+     abi: Option<Abi>,
++    /// submilli: for a function built by a `ForeignFunctionSource`, the range
++    /// of source locations it covers, used for its address map in place of
++    /// the placeholder Wasm body's range.
++    foreign_srcloc_range: Option<(u32, u32)>,
+ }
+ 
+ impl Default for CompilerContext {
+@@ -73,6 +77,7 @@ impl Default for CompilerContext {
+             validator_allocations: Default::default(),
+             debug_slot_descriptor: None,
+             abi: None,
++            foreign_srcloc_range: None,
+         }
+     }
+ }
+@@ -609,6 +614,131 @@ impl wasmtime_environ::Compiler for Compiler {
+         })
+     }
+ 
++    /// submilli: `compile_function`, with the body built by a
++    /// `ForeignFunctionSource` instead of translated from Wasm bytecode.
++    ///
++    /// Everything around the body is what `compile_function` sets up: the
++    /// Wasm-call signature for the function's declared type, the function
++    /// name, the `FuncEnvironment`, and the stack-limit and epoch prologue.
++    fn compile_foreign_function(
++        &self,
++        translation: &ModuleTranslation<'_>,
++        key: FuncKey,
++        source: &(dyn Any + Send + Sync),
++        types: &ModuleTypesBuilder,
++        symbol: &str,
++    ) -> Result<CompiledFunctionBody, CompileError> {
++        log::trace!("compiling foreign function: {key:?} = {symbol:?}");
++        let Some(crate::foreign::ForeignCode(source)) =
++            source.downcast_ref::<crate::foreign::ForeignCode>()
++        else {
++            return Err(CompileError::Codegen(format!(
++                "`{symbol}`: the foreign source is not a `ForeignCode`"
++            )));
++        };
++
++        let isa = &*self.isa;
++        let module = &translation.module;
++        let (module_index, def_func_index) = key.unwrap_defined_wasm_function();
++        debug_assert_eq!(translation.module_index(), module_index);
++        let func_index = module.func_index(def_func_index);
++        let sig = translation.module.functions[func_index]
++            .signature
++            .unwrap_module_type_index();
++        let wasm_func_ty = types[sig].unwrap_func();
++
++        let mut compiler = self.function_compiler();
++        compiler.cx.foreign_srcloc_range = source.srcloc_range(def_func_index);
++        let cx = &mut *compiler.cx;
++        let context = &mut cx.codegen_context;
++        context.func.signature = wasm_call_signature(isa, wasm_func_ty, &self.tunables);
++        let (namespace, index) = key.into_raw_parts();
++        context.func.name = UserFuncName::User(UserExternalName { namespace, index });
++        if self.tunables.debug_native {
++            context.func.collect_debug_info();
++        }
++
++        let mut func_env = FuncEnvironment::new(
++            self,
++            translation,
++            types,
++            wasm_func_ty,
++            key,
++            Some(func_index),
++            0,
++        );
++
++        // The stack-overflow check, exactly as in `compile_function`.
++        if !isa.triple().is_pulley() {
++            let store_ctx = func_env
++                .alias_regions
++                .vmctx()
++                .store_context()
++                .to_deferred_load(&mut context.func);
++            let stack_limit = func_env
++                .alias_regions
++                .vm_store_context()
++                .stack_limit()
++                .to_deferred_load(&mut context.func);
++            let stack_limit = VmctxLoadChain::new([store_ctx, stack_limit].into());
++            if self.tunables.signals_based_traps {
++                let stack_limit = stack_limit.emit_global(&mut context.func);
++                context.func.stack_limit = Some(stack_limit);
++            } else {
++                func_env.stack_limit_at_function_entry = Some(stack_limit);
++            }
++        }
++
++        {
++            let mut builder =
++                FunctionBuilder::new(&mut context.func, cx.func_translator.context());
++            // A function's first source location becomes the base every later
++            // one is stored relative to, and the prologue below already
++            // creates cursors. Without a location here the base would be the
++            // invalid one and no instruction could carry a location at all.
++            if let Some((start, _)) = cx.foreign_srcloc_range {
++                let start = ir::SourceLoc::new(start);
++                builder.set_srcloc(start);
++                func_env.next_srcloc = start;
++            }
++            builder.make_stack_map_alias_region(Box::new(
++                crate::alias_region::AliasRegions::<u8>::stack_map_region,
++            ));
++            let entry_block = builder.create_block();
++            builder.append_block_params_for_function_params(entry_block);
++            builder.switch_to_block(entry_block);
++            builder.seal_block(entry_block);
++            func_env.create_state_slot(&mut builder);
++            builder.ensure_inserted_block();
++
++            let mut params = smallvec::SmallVec::<[ir::Value; 4]>::new();
++            for i in 0..builder.func.signature.params.len() {
++                if func_env.clif_param_as_wasm_param(i).is_some() {
++                    params.push(builder.block_params(entry_block)[i]);
++                }
++            }
++
++            func_env.before_translate_function(&mut builder)?;
++            let mut foreign_cx = crate::foreign::ForeignCx::new(&mut builder, &mut func_env, params);
++            source.translate(def_func_index, &mut foreign_cx)?;
++            func_env.after_translate_function(&mut builder)?;
++            builder.finalize(crate::translate::TargetEnvironment::target_config(&func_env));
++        }
++        crate::alias_region::debug_assert_all_mem_insts_have_alias_regions(&context.func);
++        log::trace!("foreign `{symbol}` as CLIF:\n{}", context.func.display());
++
++        let needs_gc_heap = func_env.needs_gc_heap();
++        if let Some((_, slot_builder)) = func_env.state_slot {
++            cx.debug_slot_descriptor = Some(slot_builder);
++        }
++        let _ = cranelift_codegen::timing::take_current();
++
++        Ok(CompiledFunctionBody {
++            code: box_dyn_any_compiler_context(Some(compiler.cx)),
++            needs_gc_heap,
++        })
++    }
++
+     fn compile_trampoline(
+         &self,
+         translation: Option<&ModuleTranslation<'_>>,
+@@ -1704,13 +1834,15 @@ impl FunctionCompiler<'_> {
+ 
+         if let Some((body, tunables)) = body_and_tunables {
+             let data = body.get_binary_reader();
+-            let offset = data.original_position();
+-            let len = data.bytes_remaining();
+-            compiled_function.set_address_map(
+-                offset.try_into().unwrap(),
+-                len.try_into().unwrap(),
+-                tunables.generate_address_map,
+-            );
++            let (offset, len) = match self.cx.foreign_srcloc_range.take() {
++                // submilli: a foreign body covers the range its source names.
++                Some((start, end)) => (start, end.saturating_sub(start)),
++                None => (
++                    data.original_position().try_into().unwrap(),
++                    data.bytes_remaining().try_into().unwrap(),
++                ),
++            };
++            compiled_function.set_address_map(offset, len, tunables.generate_address_map);
+         }
+ 
+         if isa.flags().unwind_info() {
+diff --git a/src/foreign.rs b/src/foreign.rs
+new file mode 100644
+index 0000000..d3f90dd
+--- /dev/null
++++ b/src/foreign.rs
+@@ -0,0 +1,263 @@
++//! submilli: function bodies supplied as Cranelift IR by a non-Wasm frontend.
++//!
++//! A module compiled this way is still a Wasm module to everything outside
++//! this file. Its types, imports, exports, memories, tables, globals and
++//! segments come from an ordinary (code-free) Wasm binary, and each defined
++//! function keeps the Wasm-level signature that binary declares for it. Only
++//! the step "turn this function's body into Cranelift IR" is replaced: instead
++//! of running `FuncTranslator` over Wasm bytecode, the compiler hands a
++//! [`ForeignCx`] to a [`ForeignFunctionSource`].
++//!
++//! The source never touches the VM's layout directly. Every access to guest
++//! state goes through a [`ForeignCx`] method that calls the same
++//! `FuncEnvironment` code a Wasm operator would: linear-memory accesses get
++//! Wasmtime's bounds check and trap metadata, globals are read where Wasmtime
++//! keeps them, calls use Wasmtime's calling convention and table checks, and
++//! loop headers get the engine's epoch check. A foreign body therefore cannot
++//! reach anything a Wasm body in the same module could not.
++
++use crate::Reachability;
++use crate::bounds_checks::{BoundsCheck, bounds_check_and_compute_addr};
++use crate::func_environ::FuncEnvironment;
++use crate::trap::TranslateTrap;
++use cranelift_codegen::ir::{self, InstBuilder, MemFlagsData, Value};
++use cranelift_frontend::FunctionBuilder;
++use smallvec::SmallVec;
++use std::sync::Arc;
++use wasmtime_environ::{
++    DefinedFuncIndex, FuncIndex, GlobalIndex, MemoryIndex, TableIndex, TypeIndex, WasmError,
++    WasmResult,
++};
++
++/// Values a call returns: the callee's Wasm-level results.
++pub type ForeignRets = SmallVec<[Value; 4]>;
++
++/// Builds the Cranelift IR of a module's defined functions.
++///
++/// One object serves the whole module and is called from several compilation
++/// threads at once, once per defined function.
++pub trait ForeignFunctionSource: Send + Sync + 'static {
++    /// Builds the body of defined function `index`.
++    ///
++    /// On entry the builder is positioned in the sealed entry block, after the
++    /// engine's own prologue (stack-limit and epoch checks). The body must
++    /// leave every block it creates filled, terminated and sealed.
++    fn translate(&self, index: DefinedFuncIndex, cx: &mut ForeignCx<'_, '_, '_>) -> WasmResult<()>;
++
++    /// The half-open range of source locations ([`ForeignCx::set_srcloc`]
++    /// values) function `index` covers, recorded in the module's address map
++    /// in place of the placeholder body's range.
++    fn srcloc_range(&self, index: DefinedFuncIndex) -> Option<(u32, u32)> {
++        let _ = index;
++        None
++    }
++}
++
++/// The object `CodeBuilder::compile_module_with_foreign_code` expects.
++pub struct ForeignCode(pub Arc<dyn ForeignFunctionSource>);
++
++/// What a [`ForeignFunctionSource`] builds one function with.
++pub struct ForeignCx<'a, 'f, 'e> {
++    /// The function under construction.
++    pub builder: &'a mut FunctionBuilder<'f>,
++    env: &'a mut FuncEnvironment<'e>,
++    params: SmallVec<[Value; 4]>,
++    srcloc: ir::SourceLoc,
++}
++
++impl<'a, 'f, 'e> ForeignCx<'a, 'f, 'e> {
++    pub(crate) fn new(
++        builder: &'a mut FunctionBuilder<'f>,
++        env: &'a mut FuncEnvironment<'e>,
++        params: SmallVec<[Value; 4]>,
++    ) -> Self {
++        Self {
++            builder,
++            env,
++            params,
++            srcloc: ir::SourceLoc::default(),
++        }
++    }
++
++    /// The function's Wasm-level parameters, in order.
++    pub fn params(&self) -> &[Value] {
++        &self.params
++    }
++
++    /// Sets the source location of the instructions built from here on. The
++    /// module's address map records it, so a backtrace frame reports it as the
++    /// frame's module offset.
++    pub fn set_srcloc(&mut self, loc: u32) {
++        self.srcloc = ir::SourceLoc::new(loc);
++        self.builder.set_srcloc(self.srcloc);
++        self.env.next_srcloc = self.srcloc;
++    }
++
++    /// Bounds-checks an access of `access_size` bytes at `index + offset` in
++    /// linear memory `memory` and returns its native address together with the
++    /// flags a load or store of it must carry. `None` means the access always
++    /// traps, and a trap has been emitted.
++    ///
++    /// `index` has the memory's index type (`i64` for a memory64).
++    pub fn heap_addr(
++        &mut self,
++        memory: u32,
++        index: Value,
++        offset: u32,
++        access_size: u8,
++    ) -> Option<(Value, MemFlagsData)> {
++        let memory_index = MemoryIndex::from_u32(memory);
++        let heap = self.env.get_or_create_heap(self.builder.func, memory_index);
++        let heap = self.env.heaps()[heap].clone();
++        let addr = match bounds_check_and_compute_addr(
++            self.builder,
++            self.env,
++            &heap,
++            index,
++            BoundsCheck::StaticOffset {
++                offset,
++                access_size,
++            },
++            ir::TrapCode::HEAP_OUT_OF_BOUNDS,
++        ) {
++            Reachability::Reachable(addr) => addr,
++            Reachability::Unreachable => return None,
++        };
++        let mut flags = MemFlagsData::new();
++        flags.set_endianness(ir::Endianness::Little);
++        let region = self.env.memory_alias_region(self.builder.func, memory_index);
++        flags.set_alias_region(Some(region));
++        Some((addr, flags))
++    }
++
++    /// Reads global `index`.
++    pub fn global_get(&mut self, index: u32) -> WasmResult<Value> {
++        self.env
++            .translate_global_get(self.builder, GlobalIndex::from_u32(index))
++    }
++
++    /// Writes global `index`.
++    pub fn global_set(&mut self, index: u32, value: Value) -> WasmResult<()> {
++        self.env
++            .translate_global_set(self.builder, GlobalIndex::from_u32(index), value)
++    }
++
++    /// Calls function `func` of the module (imported or defined). `None` means
++    /// the call always traps.
++    pub fn call(&mut self, func: u32, args: &[Value]) -> WasmResult<Option<ForeignRets>> {
++        let func = FuncIndex::from_u32(func);
++        let sig_ref = self.direct_sig_ref(func)?;
++        match self
++            .env
++            .translate_call(self.builder, self.srcloc, func, sig_ref, args)?
++        {
++            Reachability::Reachable(rets) => Ok(Some(rets)),
++            Reachability::Unreachable => Ok(None),
++        }
++    }
++
++    /// Tail-calls function `func` of the module. Terminates the current block.
++    pub fn return_call(&mut self, func: u32, args: &[Value]) -> WasmResult<()> {
++        let func = FuncIndex::from_u32(func);
++        let sig_ref = self.direct_sig_ref(func)?;
++        self.env
++            .translate_return_call(self.builder, self.srcloc, func, sig_ref, args)
++    }
++
++    /// Calls the function at index `callee` of table `table`, which must have
++    /// type `ty`. An out-of-range index or a null entry traps, as
++    /// `call_indirect` does. `None` means the call always traps.
++    pub fn call_indirect(
++        &mut self,
++        table: u32,
++        ty: u32,
++        callee: Value,
++        args: &[Value],
++    ) -> WasmResult<Option<ForeignRets>> {
++        let ty = TypeIndex::from_u32(ty);
++        let sig_ref = self.env.get_or_create_sig_ref(self.builder.func, ty);
++        self.env.translate_call_indirect(
++            self.builder,
++            self.srcloc,
++            TableIndex::from_u32(table),
++            ty,
++            sig_ref,
++            callee,
++            args,
++        )
++    }
++
++    /// The tail-call form of [`Self::call_indirect`]. Terminates the current
++    /// block.
++    pub fn return_call_indirect(
++        &mut self,
++        table: u32,
++        ty: u32,
++        callee: Value,
++        args: &[Value],
++    ) -> WasmResult<()> {
++        let ty = TypeIndex::from_u32(ty);
++        let sig_ref = self.env.get_or_create_sig_ref(self.builder.func, ty);
++        self.env.translate_return_call_indirect(
++            self.builder,
++            self.srcloc,
++            TableIndex::from_u32(table),
++            ty,
++            sig_ref,
++            callee,
++            args,
++        )
++    }
++
++    /// Emits what the engine puts at a Wasm loop header: the epoch (and fuel)
++    /// check that makes a loop preemptible. Call it in the target block of
++    /// every backward branch.
++    pub fn loop_header(&mut self) {
++        self.env.translate_loop_header(self.builder);
++    }
++
++    /// Copies `len` bytes at offset `src` of passive data segment `segment`
++    /// to address `dst` of linear memory `memory`, as `memory.init` does.
++    pub fn memory_init(
++        &mut self,
++        memory: u32,
++        segment: u32,
++        dst: Value,
++        src: Value,
++        len: Value,
++    ) -> WasmResult<()> {
++        self.env.translate_memory_init(
++            self.builder,
++            MemoryIndex::from_u32(memory),
++            segment,
++            dst,
++            src,
++            len,
++        )
++    }
++
++    /// Emits an unconditional `unreachable` trap. Terminates the current
++    /// block.
++    pub fn trap_unreachable(&mut self) {
++        self.env.trap(self.builder, crate::TRAP_UNREACHABLE);
++    }
++
++    /// Returns `values` from the function. Terminates the current block.
++    pub fn return_(&mut self, values: &[Value]) {
++        self.env.handle_before_return(values, self.builder);
++        self.builder.ins().return_(values);
++    }
++
++    fn direct_sig_ref(&mut self, func: FuncIndex) -> WasmResult<ir::SigRef> {
++        let Some(function) = self.env.module.functions.get(func) else {
++            return Err(WasmError::User(format!(
++                "foreign body calls function {} which the module does not have",
++                func.as_u32()
++            )));
++        };
++        let ty = function.signature.unwrap_module_type_index();
++        Ok(self
++            .env
++            .get_or_create_interned_sig_ref(self.builder.func, ty))
++    }
++}
 diff --git a/src/func_environ.rs b/src/func_environ.rs
 index 96a17cc..9af9d96 100644
 --- a/src/func_environ.rs
@@ -360,3 +807,16 @@ index 96a17cc..9af9d96 100644
          const WIDTHS: &[(u64, ir::Type)] = &[
              (16, ir::types::I8X16),
              (8, ir::types::I64),
+diff --git a/src/lib.rs b/src/lib.rs
+index 062e77a..9d931d7 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -43,6 +43,8 @@ mod builder;
+ mod compiler;
+ mod component_sync_call;
+ mod debug;
++mod foreign;
++pub use foreign::{ForeignCode, ForeignCx, ForeignFunctionSource, ForeignRets};
+ mod func_environ;
+ mod translate;
+ mod trap;

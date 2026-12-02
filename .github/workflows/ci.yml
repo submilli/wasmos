@@ -45,6 +45,42 @@ jobs:
       - name: Run hostmem tests
         run: cargo test -p wasmos-hostmem --features wasmtime
 
+  # The `kernel` job below runs the workspace tests, the `linux/riscv64` ones among them, on
+  # linux-x86_64 and darwin-arm64. These are the other two hosts a release is built for. Each
+  # compiles translated RISC-V code with a different backend or calling convention, so the
+  # translator's tests and the end-to-end tests run there too.
+  rv64-other-hosts:
+    name: RISC-V executables (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            python: python3
+          - os: windows-latest
+            target: windows-x86_64
+            python: python
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rv64-${{ matrix.target }}
+
+      - name: Vendor and patch Wasmtime
+        shell: bash
+        run: ${{ matrix.python }} scripts/apply-wasmtime-patch.py
+
+      - name: Test the RISC-V translator
+        run: cargo test -p wasmos-rv64-aot
+
+      - name: Run RISC-V executables under the kernel
+        run: cargo test -p wasmos-vm --test rv64_elf
+
   kernel:
     name: Build, lint, test & conformance (${{ matrix.target }})
     runs-on: ${{ matrix.os }}

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use wasmos_abi::Errno;
+use wasmos_abi::image::ImageFormat;
 use wasmos_abi::spawn::{
     SPAWN_ACTION_CHDIR, SPAWN_ACTION_CLOSE, SPAWN_ACTION_DUP2, SPAWN_ACTION_FCHDIR,
     SPAWN_ACTION_OPEN, SpawnAction, SpawnArgs,
@@ -40,7 +41,7 @@ pub fn resolve_executable_or_shebang(
     for _ in 0..MAX_SHEBANG_DEPTH {
         let norm = vfs.resolve_path(cwd, &cur_path, true, view)?;
         let bytes = vfs.read_shared(&norm, view)?;
-        if bytes.starts_with(b"\0asm") {
+        if ImageFormat::sniff(&bytes).is_some() {
             return Ok((norm, cur_argv, bytes));
         }
         if let Some(rest) = bytes.strip_prefix(b"#!") {

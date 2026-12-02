@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify that every committed binary test fixture is recorded in manifest.json
-with its SHA-256, toolchain digest, and valid ABI v2 `submilli.target` header.
+with its SHA-256, toolchain digest, and valid ABI v2 `submilli.target` header
+(for a `linux/riscv64` `.elf` fixture: a RISC-V executable header).
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_FIXTURES_DIR = ROOT / "crates/kernel/tests/fixtures"
 DEFAULT_MANIFEST = DEFAULT_FIXTURES_DIR / "manifest.json"
-BINARY_SUFFIXES = {".wasm", ".so"}
+BINARY_SUFFIXES = {".wasm", ".so", ".elf"}
 KNOWN_V2_FLAGS = (1 << 0) | (1 << 2) | (1 << 3)
 
 
@@ -68,6 +69,20 @@ def parse_target_header_v2(data: bytes) -> tuple[int, int, int, int]:
                 return major, minor, profile, flags
         pos = sec_end
     raise ValueError("missing submilli.target custom section")
+
+
+def check_riscv64_elf(data: bytes) -> None:
+    """A `.elf` fixture is a `linux/riscv64` executable, which the kernel translates into an
+    ABI v2 module itself (docs/abi.md section 16): it carries no target header to check."""
+    if data[:4] != b"\x7fELF":
+        raise ValueError("not an ELF file")
+    if len(data) < 20 or data[4] != 2 or data[5] != 1:
+        raise ValueError("not a 64-bit little-endian ELF file")
+    e_type, machine = struct.unpack_from("<HH", data, 16)
+    if machine != 243:
+        raise ValueError(f"e_machine {machine} is not EM_RISCV (243)")
+    if e_type not in (2, 3):
+        raise ValueError(f"e_type {e_type} is not an executable")
 
 
 def main() -> int:
@@ -144,7 +159,10 @@ def main() -> int:
         if entry.get("abi_major") != 2:
             errors.append(f"{rel}: abi_major must be 2, got {entry.get('abi_major')!r}")
         try:
-            parse_target_header_v2(data)
+            if rel.endswith(".elf"):
+                check_riscv64_elf(data)
+            else:
+                parse_target_header_v2(data)
         except ValueError as exc:
             errors.append(f"{rel}: invalid ABI v2 target header: {exc}")
 

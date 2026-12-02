@@ -1,2 +1,5 @@
 *.patch text eol=lf
 *.sh text eol=lf
+# Tests compare program output with these byte for byte, on every host.
+*.expected text eol=lf
+*.elf binary
