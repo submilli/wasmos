@@ -3,8 +3,9 @@
 //!
 //! Child DSO instantiation (`instantiate_dynamic_child_for_fork`) runs **before** the parent's
 //! live memory pages are copied into `child_mem`, and [`finalize_dynamic_child_tls`] runs
-//! **after**, so active data segments in PIE/shared-library modules never clobber runtime
-//! `.data` mutations or `__wasm_apply_data_relocs` pointer relocations.
+//! **after**, so the data that PIE/shared-library modules copy into place from their start
+//! functions never clobbers runtime `.data` mutations or `__wasm_apply_data_relocs` pointer
+//! relocations.
 
 #![forbid(unsafe_code)]
 

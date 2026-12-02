@@ -179,6 +179,39 @@ index 7aa674c..6cb5f74 100644
      /// Invokes this WebAssembly function with the specified parameters.
      ///
      /// Returns either the results of the call, or a [`Trap`] if one happened.
+diff --git a/src/runtime/memory.rs b/src/runtime/memory.rs
+index ab41825..88b9701 100644
+--- a/src/runtime/memory.rs
++++ b/src/runtime/memory.rs
+@@ -759,6 +759,28 @@ pub unsafe trait LinearMemory: Send + Sync + 'static {
+ 
+     /// Return the allocated memory as a mutable pointer to u8.
+     fn as_ptr(&self) -> *mut u8;
++
++    /// Returns whether host code may read, and if `write` is set also write,
++    /// every byte of `[offset, offset + len)`, where `offset` is relative to
++    /// [`LinearMemory::as_ptr`].
++    ///
++    /// The engine asks this before the host side of a bulk memory operation
++    /// (`memory.copy`, `memory.fill`, `memory.init` and the initialization of
++    /// an active data segment) touches the memory. A fault taken in host code
++    /// cannot be turned into a trap, so when this returns `false` the
++    /// operation traps with `MemoryOutOfBounds` before anything is copied.
++    ///
++    /// The default is `true`, which is what the trait requires otherwise: all
++    /// of `[0, byte_size())` is readable and writable. An implementation that
++    /// removes access from pages inside that range, for example with page
++    /// protection, must override this and report those pages.
++    ///
++    /// A plain load or store of such a page needs no check: it faults in
++    /// compiled code, which the engine already turns into a trap.
++    fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {
++        let _ = (offset, len, write);
++        true
++    }
+ }
+ 
+ /// A memory creator. Can be used to provide a memory creator
 diff --git a/src/runtime/store.rs b/src/runtime/store.rs
 index 1904167..b0a2144 100644
 --- a/src/runtime/store.rs
@@ -500,7 +533,7 @@ index 568825a..8042868 100644
          if self.concurrency_support() {
              let unwind = self.unwinder();
 diff --git a/src/runtime/trampoline/memory.rs b/src/runtime/trampoline/memory.rs
-index 71c8883..6a0543c 100644
+index 71c8883..662566e 100644
 --- a/src/runtime/trampoline/memory.rs
 +++ b/src/runtime/trampoline/memory.rs
 @@ -50,9 +50,17 @@ pub async fn create_memory(
@@ -522,11 +555,146 @@ index 71c8883..6a0543c 100644
      };
      unsafe {
          store
+@@ -96,6 +104,10 @@ impl RuntimeLinearMemory for LinearMemoryProxy {
+             current_length: self.mem.byte_size().into(),
+         }
+     }
++
++    fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {
++        self.mem.is_accessible(offset, len, write)
++    }
+ }
+ 
+ #[derive(Clone)]
+diff --git a/src/runtime/vm/instance.rs b/src/runtime/vm/instance.rs
+index 5be8d45..7001526 100644
+--- a/src/runtime/vm/instance.rs
++++ b/src/runtime/vm/instance.rs
+@@ -1427,6 +1427,54 @@ impl Instance {
+         fault
+     }
+ 
++    /// Returns whether host code may touch `[ptr, ptr + len)`, for reading or,
++    /// if `write` is set, for reading and writing.
++    ///
++    /// This is the check the bulk memory libcalls make before they copy or
++    /// fill. They receive raw host addresses that compiled code has already
++    /// bounds-checked, so this looks for the linear memory of this instance,
++    /// defined or imported, that `ptr` points into and asks it
++    /// (`LinearMemory::is_accessible`). A range that lies in no linear memory,
++    /// such as a data segment, a table or a GC array, is storage the engine
++    /// owns and is always accessible.
++    pub(crate) fn host_access_allowed(&self, ptr: *const u8, len: usize, write: bool) -> bool {
++        if len == 0 {
++            return true;
++        }
++        let addr = ptr.addr();
++        let module = self.env_module();
++        for index in module.memories.keys() {
++            // Compare against the memory's definition first, which is two
++            // loads: when an instance has several memories, or the copy is
++            // between tables, most pointers seen here do not match.
++            let (definition, owner, defined) = match module.defined_memory_index(index) {
++                Some(defined) => (self.memory(defined), None, defined),
++                None => {
++                    let import = self.imported_memory(index);
++                    // SAFETY: an import of a valid instance points at the
++                    // live `VMMemoryDefinition` of the instance defining it.
++                    let definition = unsafe { VMMemoryDefinition::load(import.from.as_ptr()) };
++                    (definition, Some(import.vmctx.as_non_null()), import.index)
++                }
++            };
++            let base = definition.base.as_ptr().addr();
++            let Some(offset) = addr.checked_sub(base) else {
++                continue;
++            };
++            if offset >= definition.current_length() {
++                continue;
++            }
++            let memory = match owner {
++                None => self.get_defined_memory(defined),
++                // SAFETY: validity of this `Instance` guarantees validity of
++                // the `vmctx` of the instance its import comes from.
++                Some(vmctx) => unsafe { self.sibling_vmctx(vmctx).get_defined_memory(defined) },
++            };
++            return memory.is_accessible(offset, len, write);
++        }
++        true
++    }
++
+     /// Returns the id, within this instance's store, that it's assigned.
+     pub fn id(&self) -> InstanceId {
+         self.id
 diff --git a/src/runtime/vm/libcalls.rs b/src/runtime/vm/libcalls.rs
-index b8d9f63..e6f65c8 100644
+index b8d9f63..a9ede46 100644
 --- a/src/runtime/vm/libcalls.rs
 +++ b/src/runtime/vm/libcalls.rs
-@@ -734,8 +734,18 @@ fn new_epoch(store: &mut dyn VMStore, _instance: InstanceId) -> Result<NextEpoch
+@@ -357,27 +357,49 @@ fn passive_elem_segment_drop(
+     Ok(())
+ }
+ 
+-// Implementation of `memory.copy`.
++// Implementation of `memory.copy`, and of every other bulk copy that compiled
++// code leaves to the host: `memory.init`, the initialization of an active data
++// segment, and copies between tables and between GC arrays.
++//
++// The range is bounds-checked by the caller, but a linear memory may have
++// pages inside its bounds that the host cannot touch
++// (`LinearMemory::is_accessible`). A fault here, in host code, would take the
++// process down, so such a copy traps before a byte is moved.
+ unsafe fn memory_copy(
+-    _store: &mut dyn VMStore,
+-    _instance: InstanceId,
++    store: &mut dyn VMStore,
++    instance: InstanceId,
+     dst: *mut u8,
+     src: *mut u8,
+     len: usize,
+-) {
++) -> Result<()> {
+     let src = src.cast_const();
++    let instance = store.instance(instance);
++    if !instance.host_access_allowed(src, len, false)
++        || !instance.host_access_allowed(dst, len, true)
++    {
++        return Err(Trap::MemoryOutOfBounds.into());
++    }
+     // FIXME(#4203): this is known to not be sound in the presence of shared
+     // memories.
+     unsafe { src.copy_to(dst, len) }
++    Ok(())
+ }
+ 
++// Implementation of `memory.fill`, and of the table and GC array fills that
++// compiled code leaves to the host. Checked like `memory_copy` above.
+ unsafe fn memory_fill(
+-    _store: &mut dyn VMStore,
+-    _instance: InstanceId,
++    store: &mut dyn VMStore,
++    instance: InstanceId,
+     dst: *mut u8,
+     val: u32,
+     len: usize,
+-) {
++) -> Result<()> {
++    if !store
++        .instance(instance)
++        .host_access_allowed(dst, len, true)
++    {
++        return Err(Trap::MemoryOutOfBounds.into());
++    }
+     // FIXME(#4203): this is known to not be sound in the presence of shared
+     // memories.
+     unsafe {
+@@ -388,6 +410,7 @@ unsafe fn memory_fill(
+         )]
+         dst.write_bytes(val as u8, len);
+     }
++    Ok(())
+ }
+ 
+ // Implementation of `ref.func`.
+@@ -734,8 +757,18 @@ fn new_epoch(store: &mut dyn VMStore, _instance: InstanceId) -> Result<NextEpoch
  
          // Set a new deadline and return the new epoch deadline so
          // the Wasm code doesn't have to reload it.
@@ -547,10 +715,27 @@ index b8d9f63..e6f65c8 100644
  }
  
 diff --git a/src/runtime/vm/memory.rs b/src/runtime/vm/memory.rs
-index 0419a76..4f656f5 100644
+index 0419a76..c3f50ea 100644
 --- a/src/runtime/vm/memory.rs
 +++ b/src/runtime/vm/memory.rs
-@@ -249,6 +249,13 @@ impl Memory {
+@@ -191,6 +191,16 @@ pub trait RuntimeLinearMemory: Send + Sync {
+         let _ = len;
+         panic!("CoW images used with this memory and it doesn't support it");
+     }
++
++    /// Returns whether host code may read, and if `write` is set also write,
++    /// every byte of `[offset, offset + len)`.
++    ///
++    /// See `LinearMemory::is_accessible`: only an embedder's memory that
++    /// protects pages inside its accessible range answers anything but `true`.
++    fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {
++        let _ = (offset, len, write);
++        true
++    }
+ }
+ 
+ /// The base pointer of a memory allocation.
+@@ -249,6 +259,13 @@ impl Memory {
          let (minimum, maximum) = Self::limit_new(ty, limiter).await?;
          let tunables = engine.tunables();
          let memory_tunables = MemoryTunables::new(tunables, kind);
@@ -564,6 +749,68 @@ index 0419a76..4f656f5 100644
          let allocation = creator.new_memory(ty, &memory_tunables, minimum, maximum)?;
  
          let memory = LocalMemory::new(ty, &memory_tunables, allocation, memory_image)?;
+@@ -520,6 +537,18 @@ impl Memory {
+         }
+     }
+ 
++    /// Returns whether host code may read, and if `write` is set also write,
++    /// every byte of `[offset, offset + len)` of this memory.
++    ///
++    /// This is the check made before a bulk memory operation runs in the host,
++    /// see `LinearMemory::is_accessible`.
++    pub fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {
++        match self {
++            Memory::Local(mem) => mem.is_accessible(offset, len, write),
++            Memory::Shared(mem) => mem.is_accessible(offset, len, write),
++        }
++    }
++
+     fn ty(&self) -> &wasmtime_environ::Memory {
+         match self {
+             Memory::Local(mem) => mem.ty(),
+@@ -757,6 +786,10 @@ impl LocalMemory {
+         self.alloc.byte_size()
+     }
+ 
++    pub fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {
++        self.alloc.is_accessible(offset, len, write)
++    }
++
+     pub fn needs_init(&self) -> bool {
+         match &self.memory_image {
+             Some(image) => !image.has_image(),
+diff --git a/src/runtime/vm/memory/shared_memory.rs b/src/runtime/vm/memory/shared_memory.rs
+index 9f0721b..f408602 100644
+--- a/src/runtime/vm/memory/shared_memory.rs
++++ b/src/runtime/vm/memory/shared_memory.rs
+@@ -202,6 +202,14 @@ impl SharedMemory {
+     pub(crate) fn wasm_accessible(&self) -> Range<usize> {
+         self.0.memory.read().unwrap().wasm_accessible()
+     }
++
++    pub(crate) fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {
++        self.0
++            .memory
++            .read()
++            .unwrap()
++            .is_accessible(offset, len, write)
++    }
+ }
+ 
+ thread_local! {
+diff --git a/src/runtime/vm/memory/shared_memory_disabled.rs b/src/runtime/vm/memory/shared_memory_disabled.rs
+index e9d470a..3deb956 100644
+--- a/src/runtime/vm/memory/shared_memory_disabled.rs
++++ b/src/runtime/vm/memory/shared_memory_disabled.rs
+@@ -64,4 +64,8 @@ impl SharedMemory {
+     pub(crate) fn wasm_accessible(&self) -> Range<usize> {
+         match *self {}
+     }
++
++    pub(crate) fn is_accessible(&self, _offset: usize, _len: usize, _write: bool) -> bool {
++        match *self {}
++    }
+ }
 diff --git a/src/runtime/vm/traphandlers.rs b/src/runtime/vm/traphandlers.rs
 index 7ea34b1..91a293a 100644
 --- a/src/runtime/vm/traphandlers.rs

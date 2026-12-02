@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Vendor `wasmtime-49.0.6` and `wasmtime-internal-cranelift-49.0.6` into `vendor/` and apply submilli patches.
+"""Vendor the Wasmtime 49.0.6 crates the fork changes into `vendor/` and apply the submilli patches.
+
+The crates are `wasmtime`, `wasmtime-internal-cranelift` and `wasmtime-environ`. Each one is
+listed in `[patch.crates-io]` of the workspace `Cargo.toml`.
 
 Works both locally (reusing `$CARGO_HOME/registry`) and on a clean CI checkout
 (downloading `.crate` tarballs from crates.io and verifying SHA-256 against the
@@ -28,6 +31,7 @@ CRATES = [
         "49.0.6",
         "patches/wasmtime-internal-cranelift-49.0.6-submilli.patch",
     ),
+    ("wasmtime-environ", "49.0.6", "patches/wasmtime-environ-49.0.6-submilli.patch"),
 ]
 
 

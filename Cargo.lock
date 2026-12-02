@@ -1437,8 +1437,6 @@ dependencies = [
 [[package]]
 name = "wasmtime-environ"
 version = "49.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c10f8ef1c9ee5e0f125c775fe56a4d07b8525db30a96e6358c61d93bd11dee4"
 dependencies = [
  "anyhow",
  "cpp_demangle",

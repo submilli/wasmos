@@ -1,5 +1,5 @@
-//! ABI v2 `submilli.target` custom-section decoding and module import/table validation
-//! (`docs/abi.md` §2.3–§2.5).
+//! ABI v2 `submilli.target` custom-section decoding and module import/table/data validation
+//! (`docs/abi.md` §2.1–§2.5).
 
 #![forbid(unsafe_code)]
 
@@ -17,7 +17,8 @@ pub(crate) fn is_dyncall_import(module: &str, name: &str) -> bool {
     module == SUBMILLI_MODULE && name.starts_with(SUBMILLI_DYNCALL_PREFIX)
 }
 
-/// Parses and validates the `submilli.target` v2 custom section and rejects modules defining memory.
+/// Parses and validates the `submilli.target` v2 custom section, and rejects a module that
+/// defines its own memory or carries an active data segment (`docs/abi.md` §2.1, §2.2).
 pub fn extract_target_header(wasm: &[u8]) -> Result<TargetHeader, GuestFault> {
     let enoexec = |msg: &'static str| GuestFault::invalid_binary(Errno::Enoexec, msg);
     if wasm.get(..8).ok_or_else(|| enoexec("truncated Wasm header"))? != b"\0asm\x01\0\0\0" {
@@ -61,6 +62,11 @@ pub fn extract_target_header(wasm: &[u8]) -> Result<TargetHeader, GuestFault> {
                     "module defines its own memory instead of importing submilli.memory",
                 ));
             }
+        } else if sec_id == 11 {
+            let section = wasm
+                .get(..sec_end)
+                .ok_or_else(|| enoexec("data section out of bounds"))?;
+            reject_active_data_segments(section, next_pos)?;
         }
         pos = sec_end;
     }
@@ -141,6 +147,35 @@ pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), GuestFault
     Ok(())
 }
 
+/// Rejects a data section, starting at `pos` and ending with `wasm`, that holds an active
+/// segment (`docs/abi.md` §2.2).
+///
+/// The engine applies an active segment every time the module is instantiated. A v2 module is
+/// instantiated into memory that is already in use, once per thread and again in a forked child,
+/// so its data has to be passive and copied by the module's own guarded `memory.init`.
+///
+/// A passive segment is the flag `1` and a byte vector. Anything else is active (flag `0`, or
+/// `2` with a memory index) or not a segment at all, and is refused at the first one seen, so
+/// no offset expression is ever parsed here.
+fn reject_active_data_segments(wasm: &[u8], pos: usize) -> Result<(), GuestFault> {
+    let (count, mut pos) = read_uleb128(wasm, pos)?;
+    for _ in 0..count {
+        let (flag, after_flag) = read_uleb128(wasm, pos)?;
+        if flag != 1 {
+            return Err(GuestFault::enoexec(
+                "module has an active data segment; ABI v2 data segments are passive",
+            ));
+        }
+        let (len, data_start) = read_uleb128(wasm, after_flag)?;
+        pos = usize::try_from(len)
+            .ok()
+            .and_then(|len| data_start.checked_add(len))
+            .filter(|&end| end <= wasm.len())
+            .ok_or_else(|| GuestFault::enoexec("truncated data segment"))?;
+    }
+    Ok(())
+}
+
 fn read_uleb128(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), GuestFault> {
     let mut val = 0_u64;
     let mut shift = 0_u32;
@@ -157,5 +192,117 @@ fn read_uleb128(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), GuestFault
             return Ok((val, pos));
         }
         shift = shift.saturating_add(7);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use wasmos_abi::Errno;
+
+    use super::*;
+
+    /// A data section body: the segment count, then each segment as given.
+    fn data_section(segments: &[&[u8]]) -> Vec<u8> {
+        let mut body = vec![u8::try_from(segments.len()).unwrap_or(0)];
+        for seg in segments {
+            body.extend_from_slice(seg);
+        }
+        body
+    }
+
+    fn check(segments: &[&[u8]]) -> Result<(), String> {
+        reject_active_data_segments(&data_section(segments), 0).map_err(|e| match e {
+            GuestFault::InvalidBinary { errno, detail } => {
+                assert_eq!(errno, Errno::Enoexec);
+                detail
+            }
+            other => panic!("expected InvalidBinary, got {other:?}"),
+        })
+    }
+
+    const PASSIVE: &[u8] = &[0x01, 0x03, b'a', b'b', b'c'];
+    const PASSIVE_EMPTY: &[u8] = &[0x01, 0x00];
+    /// `(data (i64.const 16) "x")`
+    const ACTIVE: &[u8] = &[0x00, 0x42, 0x10, 0x0b, 0x01, b'x'];
+    /// `(data (memory 0) (i64.const 16) "x")`
+    const ACTIVE_EXPLICIT_MEMORY: &[u8] = &[0x02, 0x00, 0x42, 0x10, 0x0b, 0x01, b'x'];
+
+    #[test]
+    fn passive_segments_are_accepted() {
+        assert_eq!(check(&[]), Ok(()));
+        assert_eq!(check(&[PASSIVE]), Ok(()));
+        assert_eq!(check(&[PASSIVE_EMPTY, PASSIVE, PASSIVE_EMPTY]), Ok(()));
+    }
+
+    #[test]
+    fn an_active_segment_is_refused_wherever_it_sits() {
+        let active = "module has an active data segment; ABI v2 data segments are passive";
+        for segments in [
+            &[ACTIVE][..],
+            &[ACTIVE_EXPLICIT_MEMORY][..],
+            &[ACTIVE, PASSIVE][..],
+            &[PASSIVE, ACTIVE][..],
+            &[PASSIVE, PASSIVE_EMPTY, ACTIVE_EXPLICIT_MEMORY][..],
+            // An unknown flag is not a passive segment either.
+            &[&[0x03, 0x00][..]][..],
+        ] {
+            assert_eq!(check(segments), Err(active.to_string()), "{segments:?}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_section_is_refused_without_reading_past_it() {
+        for (bytes, why) in [
+            // Two segments announced, one present.
+            (&[0x02, 0x01, 0x00][..], "truncated ULEB128"),
+            (&[0x01, 0x01][..], "truncated ULEB128"),
+            (&[0x01, 0x80][..], "truncated ULEB128"),
+            (&[0x01, 0x01, 0x05, b'a'][..], "truncated data segment"),
+            // A length that does not fit the section, and one that overflows `usize`.
+            (&[0x01, 0x01, 0xff, 0xff, 0xff, 0x7f][..], "truncated data segment"),
+            (
+                &[0x01, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01][..],
+                "truncated data segment",
+            ),
+        ] {
+            match reject_active_data_segments(bytes, 0) {
+                Err(GuestFault::InvalidBinary { errno: Errno::Enoexec, detail }) => {
+                    assert_eq!(detail, why, "{bytes:?}");
+                }
+                other => panic!("{bytes:?}: expected ENOEXEC, got {other:?}"),
+            }
+        }
+    }
+
+    /// A module holding only a data section: enough to see which check answers first.
+    fn module_with_data(segments: &[&[u8]]) -> Vec<u8> {
+        let body = data_section(segments);
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        wasm.push(11);
+        wasm.push(u8::try_from(body.len()).unwrap_or(0));
+        wasm.extend_from_slice(&body);
+        wasm
+    }
+
+    #[test]
+    fn the_module_scan_refuses_active_data_before_anything_else() {
+        let detail = |wasm: &[u8]| match extract_target_header(wasm) {
+            Err(GuestFault::InvalidBinary { errno: Errno::Enoexec, detail }) => detail,
+            other => panic!("expected ENOEXEC, got {other:?}"),
+        };
+        assert_eq!(
+            detail(&module_with_data(&[PASSIVE, ACTIVE])),
+            "module has an active data segment; ABI v2 data segments are passive"
+        );
+        // A passive data section passes, and the scan goes on to miss the target header.
+        assert_eq!(
+            detail(&module_with_data(&[PASSIVE, PASSIVE_EMPTY])),
+            "missing submilli.target custom section"
+        );
+        // A segment may not run past the end of its section into what follows it.
+        let mut wasm = module_with_data(&[&[0x01, 0x04, b'a'][..]]);
+        wasm.extend_from_slice(&[0x00, 0x01, 0x00]);
+        assert_eq!(detail(&wasm), "truncated data segment");
     }
 }

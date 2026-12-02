@@ -339,14 +339,17 @@ The kernel owns the host mapping behind each linear memory, through `hostmem`. T
 - `commit` turns reserved pages into zero-filled committed pages. `protect` changes the access of committed pages and keeps their content. `decommit` discards the content and returns the pages to the host.
 - **The table never records more access than the host grants.** Access is granted on the host first and recorded second, and taken away in the opposite order. A check against the table followed by a copy therefore cannot fault, provided the address space is not changed in between.
 
-Two things are needed to make this safe, and both are part of the Wasmtime fork ([section 15](#15-wasmtime-integration)):
+Two things are needed to make this safe:
 
-1. **Bulk memory instructions must become fault-safe.** `memory.copy`, `memory.fill` and `memory.init` are host calls or unchecked inline copies; over a protected page they kill the host process today **[E2]**. They must consult the memory's permission table and trap.
+1. **Bulk memory instructions are fault-safe.** In upstream Wasmtime `memory.copy`, `memory.fill` and `memory.init` are host calls or unchecked inline copies, and over a protected page they kill the host process **[E2]**. The fork ([section 15](#15-wasmtime-integration)) changes both forms:
+   - The host calls ask the memory before they touch it. The engine's `LinearMemory` trait has a method for this, `is_accessible`, and `hostmem` answers it from the permission table. A refused operation traps before a byte is moved.
+   - A small copy of constant length is expanded inline. Its loads and stores now carry the same trap code as a plain load or store, so a fault in one of them is a trap.
+   - The engine applies an active data segment through the same host call, so that path is covered too. The loader nevertheless refuses a module that has one ([`abi.md`](abi.md) section 2.2): a module is instantiated into memory that is in use, once per thread and again in a forked child, and an active segment would overwrite live data each time.
 2. **No other host code may touch a protected page.** The kernel's `GuestMem` checks permissions before copying. A host read through Wasmtime's own accessors on a protected page also kills the process **[E2]**, so kernel code never uses those accessors directly.
 
 Protection changes are safe from races because only the owning process can change its own address space, and it does so while its VM is held by one vCPU.
 
-Until the fork changes land, the memory runs in **flat mode**: the accessible range is contiguous from zero, protections are recorded but not enforced for Wasm code, `PROT_EXEC` mappings are refused, and accounting is by extent. The memory is already a `hostmem` reservation of `TASK_SIZE`: the range up to the current size is committed read-write and everything above it is reserved. Flat mode is a bring-up state, not the target.
+Until the kernel mirrors VMAs into host protection, the memory runs in **flat mode**: the accessible range is contiguous from zero, protections are recorded but not enforced for Wasm code, `PROT_EXEC` mappings are refused, and accounting is by extent. The memory is already a `hostmem` reservation of `TASK_SIZE`: the range up to the current size is committed read-write and everything above it is reserved. Flat mode is a bring-up state, not the target.
 
 ### 6.3 What is charged
 
@@ -879,7 +882,7 @@ Source of truth (I11):
 
 ## 15. Wasmtime integration
 
-WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not as a patch against one crate's tarball. The codegen changes below live in `wasmtime-internal-cranelift`.
+WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not as a patch against one crate's tarball. The codegen changes below live in `wasmtime-internal-cranelift`, and the signatures of the two bulk-memory builtins in `wasmtime-environ`.
 
 | Change | Status in this architecture |
 |---|---|
@@ -888,7 +891,7 @@ WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not
 | Resetting and decommitting a memory for reuse | removed; a process's memory dies with its Store |
 | Growing memory and tables from a synchronous host function | removed; the address space no longer grows through Wasmtime |
 | Honouring the custom memory creator for host-created memories | added; `hostmem` owns the mappings |
-| Fault-safe `memory.copy`, `memory.fill`, `memory.init`, in host calls and in inlined copies | added; required for enforced page protection ([6.2](#62-page-protection)) |
+| Fault-safe `memory.copy`, `memory.fill`, `memory.init`, in host calls and in inlined copies: `LinearMemory::is_accessible`, asked by the `memory_copy` and `memory_fill` builtins, which now return a trap flag; trapping loads and stores in the inline expansion | added; required for enforced page protection ([6.2](#62-page-protection)) |
 | Calling `__submilli_signal_poll` from the cold slow path of the epoch check when requested on the Store | added; delivers handled signals into compute loops with zero fast-path overhead ([10.1](#101-delivery-runs-inside-wasm)) |
 | Guard-zone index clamping (`index > memory_reservation` → `memory_reservation`) before `+ offset` on immovable `memory64` heaps, paired with `minimum <= memory_reservation` enforcement | added; deduplicates `memory64` bounds/Spectre checks across struct fields via GVN and folds `+ offset` into `[reg + #imm]` while keeping OOB accesses inside the `PROT_NONE` guard region |
 
@@ -926,7 +929,7 @@ Experiments E1–E9 are in `spikes/arch-exp` and were run on macOS arm64 (16 KiB
 | G1 | How long can one OS run commands today? | `/bin/true` in a loop: "instance count too high at 10001" between 3,000 and 3,500 iterations; the OS dies. |
 | G2 | Does host memory grow per command today? | RSS 222 MiB after 200 commands, 523 MiB after 3,000, with a 512 MiB budget. |
 | E1 | Do atomics work on an unshared memory64? | Compare-exchange and add work. A misaligned access traps. `notify` returns 0, `wait32` traps. Requires only the `threads` cargo feature. |
-| E2 | What happens on a host-protected page inside a linear memory? | Load and store: clean `MemoryOutOfBounds` trap; the Store stays usable. `memory.fill`, `memory.copy`, `memory.init`: the host process is killed by a signal. Host-side `Memory::read`: the host process is killed. |
+| E2 | What happens on a host-protected page inside a linear memory? | Load and store: clean `MemoryOutOfBounds` trap; the Store stays usable. `memory.fill`, `memory.copy`, `memory.init`: the host process is killed by a signal. Host-side `Memory::read`: the host process is killed. (With the fork changes of [section 15](#15-wasmtime-integration) the three bulk instructions trap as well; `crates/vm/tests/protected_pages.rs` runs every instruction class.) |
 | E5 | Can a Store with suspended fibers move between host threads? | A fiber suspended in a host import resumed on other threads. A compute loop preempted by epochs ran as 435 slices on 435 different threads and finished correctly. |
 | E6 | What does a Store per process cost, and is it reclaimed? | 39–47 µs to create a Store and memory, instantiate static busybox with 89 imports from a shared Linker, and drop. RSS flat over 20,000 iterations. In one Store: 11–18 KiB retained per instance. |
 | E7 | What is `Send`/`Sync`? | `Store<T: Send>` is `Send`; `Engine`, `Module` and `Linker<T>` are `Send + Sync`. |

@@ -9,7 +9,8 @@ use wasmos_kernel::vfs::BaseImage;
 use wasmos_vm::{VmRunConfig, WasmOs};
 
 use wasm_builders::{
-    push_dylink0_section, push_section, push_sleb, push_str, push_target_v2_section, push_uleb,
+    passive_data, push_dylink0_section, push_section, push_sleb, push_str, push_target_v2_section,
+    push_uleb,
 };
 
 #[test]
@@ -196,7 +197,8 @@ fn executes_v2_dynamic_pie_shared_library_and_dlopen() {
     code.extend_from_slice(&body);
     push_section(&mut app_pie, 10, &code);
 
-    // Active data segments relative to `__memory_base` (global 0)
+    // Data relative to `__memory_base` (global 0), written as active segments and made passive
+    // below, because the loader refuses active ones.
     let mut data = Vec::new();
     push_uleb(&mut data, 3);
     for (off, bytes) in [
@@ -216,6 +218,7 @@ fn executes_v2_dynamic_pie_shared_library_and_dlopen() {
         data.extend_from_slice(bytes);
     }
     push_section(&mut app_pie, 11, &data);
+    let app_pie = passive_data(&app_pie);
 
     assert!(has_dylink_section(&mathx_so));
     assert!(has_dylink_section(&plugin_so));

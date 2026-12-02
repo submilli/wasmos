@@ -137,7 +137,27 @@ fn rejects_v1_header_legacy_imports_and_invalid_v2_modules() {
     push_section(&mut shared_wasm, 10, &[1, 2, 0, 0x0b]);
     assert_enoexec(&os, &shared_wasm);
 
-    // 7. Legacy `wali.SYS_getpid` cannot link.
+    // 7. A module with an active data segment is rejected, wherever the segment points, and
+    //    never reaches the engine. The same bytes as a passive segment are accepted.
+    for addr in [0x1_2000, 0, i64::MAX] {
+        let mut active = WasmMod {
+            target_flags: Some(0),
+            import_mem64_min: Some(4),
+            data_segs: vec![(0x1_2000, b"passive".to_vec()), (addr, b"active".to_vec())],
+            keep_active_data: true,
+            ..WasmMod::default()
+        };
+        assert_enoexec(&os, &active.encode());
+        active.keep_active_data = false;
+        assert!(os.compile(&active.encode()).is_ok(), "passive data at {addr:#x} must load");
+    }
+    let mut explicit_memory = b"\0asm\x01\0\0\0".to_vec();
+    push_target_v2_section(&mut explicit_memory, 0);
+    // `(data (memory 0) (i64.const 0) "x")`
+    push_section(&mut explicit_memory, 11, &[1, 0x02, 0x00, 0x42, 0x00, 0x0b, 1, b'x']);
+    assert_enoexec(&os, &explicit_memory);
+
+    // 8. Legacy `wali.SYS_getpid` cannot link.
     let wali_mod = MinV2Mod {
         extra_funcs: &[("wali", "SYS_getpid", 3)],
         types_extra: &[(&[], &[0x7e])],

@@ -6,8 +6,8 @@
 mod support;
 
 use support::{
-    decode_i64s, kernel_block, linux, lookup_by_import_name, push_section, push_sleb, push_str,
-    push_uleb, run_wasm, run_wasm_with_env, Arg, BaseImage, Errno, NetworkConfig, TargetHeader,
+    decode_i64s, kernel_block, linux, lookup_by_import_name, passive_data, push_section, push_sleb,
+    push_str, push_uleb, run_wasm, run_wasm_with_env, Arg, BaseImage, Errno, NetworkConfig, TargetHeader,
     WasmProg, WasmScalar,
 };
 
@@ -210,7 +210,7 @@ impl DylinkMod {
             }
             push_section(&mut wasm, 11, &data);
         }
-        wasm
+        passive_data(&wasm)
     }
 }
 

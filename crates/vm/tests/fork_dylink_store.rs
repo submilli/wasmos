@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use support::{
     BaseImage, NetworkConfig, TargetHeader, VmInputEvent, VmRunConfig, WasmOs, WasmScalar, WinSize,
-    decode_i64s, kernel_block, linux, lookup_by_import_name, push_section, push_sleb, push_str,
-    push_uleb, run_wasm_with_env,
+    decode_i64s, kernel_block, linux, lookup_by_import_name, passive_data, push_section, push_sleb,
+    push_str, push_uleb, run_wasm_with_env,
 };
 use tokio::sync::mpsc;
 
@@ -167,7 +167,7 @@ impl DynMod {
             }
             push_section(&mut wasm, 11, &data);
         }
-        wasm
+        passive_data(&wasm)
     }
 }
 

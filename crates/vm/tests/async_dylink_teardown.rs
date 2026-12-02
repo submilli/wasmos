@@ -21,8 +21,8 @@ use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
 
 use support::{
     Arg, BaseImage, BindMount, Errno, NetworkConfig, TargetHeader, VmRunConfig, WasmOs, WasmProg,
-    WasmScalar, WinSize, linux, lookup_by_import_name, push_section, push_sleb, push_str,
-    push_uleb,
+    WasmScalar, WinSize, linux, lookup_by_import_name, passive_data, push_section, push_sleb,
+    push_str, push_uleb,
 };
 
 struct Gate {
@@ -293,7 +293,7 @@ fn encode_dynamic_dlopen_spawner() -> Vec<u8> {
     push_uleb(&mut data, u64::try_from(blob.len()).unwrap_or(0));
     data.extend_from_slice(&blob);
     push_section(&mut wasm, 11, &data);
-    wasm
+    passive_data(&wasm)
 }
 
 #[tokio::test]

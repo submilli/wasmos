@@ -59,6 +59,7 @@ A module must not contain:
 | Not allowed | What happens if present |
 |---|---|
 | a memory of its own, or a shared memory | exec fails with `ENOEXEC` |
+| an active data segment | exec fails with `ENOEXEC` ([2.2](#22-code-generation-rules)) |
 | `memory.grow` | `postlink` rejects the module. At run time it returns −1. |
 | `memory.atomic.wait32`, `wait64`, `notify` | `postlink` rejects the module. At run time `wait` ends the process with `SIGILL` and `notify` returns 0. Blocking goes through `futex`. |
 | the legacy exception instructions (`try`, `catch`, `rethrow`) | exec fails with `ENOEXEC` |
@@ -72,6 +73,7 @@ The value of `memory.size` is unspecified. Programs learn about their address sp
 - **One function table**, with 64-bit indices, named `__indirect_function_table`. The linker places functions from index 2. The table never reaches `DYN_BASE` entries.
 - **The image starts at 64 KiB**, so page 0 is never mapped.
 - **The main stack comes first (v2).** In a statically linked program the main thread's stack is the lowest part of the image, directly above page 0, so an overflow faults instead of overwriting data. Its size is set at link time (`-z stack-size`, default 1 MiB). In a dynamically linked program the kernel allocates the main stack (8 MiB) with an unmapped page below it.
+- **Data segments are passive.** The linker emits every data segment as a passive one, and a start function (`__wasm_init_memory`) that copies them into place with `memory.init` and zeroes `.bss`. The function does this once: it sets a flag in the module's own data and returns at once when the flag is already set. An active segment would instead be applied by the engine each time the module is instantiated, and a module is instantiated more than once into the same memory, for each thread and in a forked child. It would overwrite data the program has changed.
 - **Mutable globals.** The only mutable globals a module defines are `__stack_pointer` and `__tls_base`. Both are exported. The kernel saves them per thread and copies them on `fork`.
 - **Indirect calls are gated (v2)**: [section 12.1](#121-the-gate).
 

@@ -130,7 +130,7 @@ fn compute_engine_config_hash(
     module_version: &str,
 ) -> [u8; 32] {
     let mut hasher = Sha256Hasher(Sha256::new());
-    hasher.0.update(b"wasmos-engine-v7");
+    hasher.0.update(b"wasmos-engine-v8");
     hasher.0.update(module_version.as_bytes());
     hasher.0.update(task_size.to_le_bytes());
     engine.precompile_compatibility_hash().hash(&mut hasher);

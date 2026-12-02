@@ -4,6 +4,10 @@
 //! engine's configured reservation size, with a guard on both sides. The memory runs in **flat
 //! mode** (`docs/arch.md` §6.2): the accessible range is contiguous from zero, and growing it
 //! commits the pages in between. Nothing here ever removes access.
+//!
+//! Whoever holds the reservation through the registry may remove access, and the engine has to
+//! survive that. Its compiled code does, because a fault there is a trap. Its host code asks
+//! first, through `LinearMemory::is_accessible`, which is answered from the permission table.
 
 use std::sync::Arc;
 
@@ -144,10 +148,15 @@ impl FlatMemory {
 //   access, and `byte_capacity` is exactly the data range.
 // - `grow_to` never relocates and refuses a size above `byte_capacity`.
 //
+// - `is_accessible` never says yes for a byte the host would fault on: it is the permission
+//   table's answer, and the table records no more access than the host grants.
+//
 // One obligation lies outside this module. The same `Reservation` is reachable through the
-// registry, and whoever takes it from there can remove access from `[0, byte_size)`. They must
-// follow the contract on `Reservation`: no engine slice accessor may be used on a range whose
-// access was removed (`docs/arch.md` §6.2).
+// registry, and whoever takes it from there can remove access from `[0, byte_size)`. The engine
+// itself stays safe when they do: compiled code faults into a trap, and its host-side bulk
+// memory operations ask `is_accessible` first (`docs/arch.md` §6.2, §15). What is left to the
+// caller is the contract on `Reservation`: no engine slice accessor (`Memory::data`,
+// `Memory::read`, `Memory::write`) may be used on a range whose access was removed.
 unsafe impl LinearMemory for FlatMemory {
     fn byte_size(&self) -> usize {
         self.len
@@ -163,6 +172,11 @@ unsafe impl LinearMemory for FlatMemory {
 
     fn as_ptr(&self) -> *mut u8 {
         self.reservation.as_ptr()
+    }
+
+    fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {
+        let required = if write { Access::ReadWrite } else { Access::Read };
+        self.reservation.check_access(offset, len, required).is_ok()
     }
 }
 
@@ -282,6 +296,44 @@ mod tests {
         mem.grow(4 * PAGE).unwrap_or_else(|e| panic!("grow: {e}"));
         assert_eq!(host_at(&mem, 4 * PAGE as isize - 1), Access::ReadWrite);
         assert_eq!(host_at(&mem, 4 * PAGE as isize), Access::None);
+    }
+
+    #[test]
+    fn is_accessible_is_the_permission_tables_answer() {
+        let c = HostMemoryCreator::new();
+        let mem = create(&c, WASM_PAGE, 4 * PAGE, Some(8 * PAGE), PAGE);
+        assert!(mem.is_accessible(0, 4 * PAGE, true));
+        let r = &mem.reservation;
+        // Page 0 read-write, 1 read-only, 2 no access, 3 read-write, 4 and up reserved.
+        r.protect(PAGE, PAGE, Access::Read).unwrap_or_else(|e| panic!("protect: {e}"));
+        r.protect(2 * PAGE, PAGE, Access::None).unwrap_or_else(|e| panic!("protect: {e}"));
+        for (offset, len, read, write) in [
+            (0, PAGE, true, true),
+            (PAGE - 1, 1, true, true),
+            (PAGE, 1, true, false),
+            (PAGE - 1, 2, true, false),
+            (0, 2 * PAGE, true, false),
+            (2 * PAGE - 1, 1, true, false),
+            (2 * PAGE - 1, 2, false, false),
+            (2 * PAGE, 1, false, false),
+            (3 * PAGE - 1, 1, false, false),
+            (3 * PAGE - 1, 2, false, false),
+            (3 * PAGE, PAGE, true, true),
+            (0, 4 * PAGE, false, false),
+            // Above the committed extent, at the end of the reservation, and past it.
+            (4 * PAGE - 1, 2, false, false),
+            (4 * PAGE, 1, false, false),
+            (8 * PAGE - 1, 1, false, false),
+            (8 * PAGE, 1, false, false),
+            (3 * PAGE, usize::MAX, false, false),
+            (usize::MAX, 2, false, false),
+        ] {
+            assert_eq!(mem.is_accessible(offset, len, false), read, "read ({offset:#x}, {len:#x})");
+            assert_eq!(mem.is_accessible(offset, len, true), write, "write ({offset:#x}, {len:#x})");
+        }
+        // Restoring access is seen at once, and so is committing above the extent by growing.
+        r.protect(PAGE, 2 * PAGE, Access::ReadWrite).unwrap_or_else(|e| panic!("protect: {e}"));
+        assert!(mem.is_accessible(0, 4 * PAGE, true));
     }
 
     #[test]

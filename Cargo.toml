@@ -25,4 +25,5 @@ await_holding_refcell_ref = "deny"
 
 [patch.crates-io]
 wasmtime = { path = "vendor/wasmtime-49.0.6" }
+wasmtime-environ = { path = "vendor/wasmtime-environ-49.0.6" }
 wasmtime-internal-cranelift = { path = "vendor/wasmtime-internal-cranelift-49.0.6" }

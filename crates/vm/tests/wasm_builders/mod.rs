@@ -1,9 +1,16 @@
 #![allow(dead_code, clippy::panic)]
 
+// A test that uses both this builder and `support` loads the file through each of them.
+#[allow(clippy::duplicate_mod)]
+#[path = "../support/passive_data.rs"]
+mod passive_data;
+
 use std::path::PathBuf;
 
 use wasmos_abi::TargetHeader;
 use wasmtime::{Config, Engine};
+
+pub use passive_data::passive_data;
 
 pub type TestResult = wasmtime::Result<()>;
 pub type DefinedFunc = (u32, Vec<(u32, u8)>, Vec<u8>);
@@ -115,7 +122,11 @@ pub struct WasmMod {
     pub globals: Vec<(u8, bool, i64)>,
     pub exports: Vec<(&'static str, u8, u32)>,
     pub elem_at_2: Vec<u32>,
+    /// Bytes placed at an address before `_start` runs. Encoded as passive segments copied by
+    /// a start function, because the loader refuses active ones (`docs/abi.md` §2.2).
     pub data_segs: Vec<(i64, Vec<u8>)>,
+    /// Leaves `data_segs` as the active segments they are written as, for tests of that refusal.
+    pub keep_active_data: bool,
 }
 
 impl WasmMod {
@@ -275,7 +286,11 @@ impl WasmMod {
             push_section(&mut wasm, 11, &sec);
         }
 
-        wasm
+        if self.keep_active_data {
+            wasm
+        } else {
+            passive_data(&wasm)
+        }
     }
 }
 

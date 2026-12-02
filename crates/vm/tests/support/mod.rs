@@ -5,10 +5,12 @@
 
 #![allow(dead_code, unused_imports, clippy::panic)]
 
+mod passive_data;
 mod wasm_enc;
 
 use std::sync::Arc;
 
+pub use passive_data::passive_data;
 pub use wasm_enc::{push_section, push_sleb, push_str, push_uleb};
 pub use wasmos_abi::linux;
 pub use wasmos_abi::syscalls::{lookup_by_import_name, nr, WasmScalar};

@@ -200,6 +200,81 @@ fn process_memories_are_created_only_through_the_hostmem_creator() {
     );
 }
 
+/// M3-03: the engine never touches a protected page from host code, and a module cannot make
+/// it write to memory while it instantiates (`docs/arch.md` §6.2, §15).
+#[test]
+fn bulk_memory_operations_are_fault_safe_and_active_data_is_refused() {
+    let root = workspace_root();
+    let added = |patch: &str| -> String {
+        read_text(&root.join("patches").join(patch))
+            .lines()
+            .filter(|l| l.starts_with('+'))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Host calls: both builtins can fail, and both ask the memory before they touch it. That
+    // is the only change to the third vendored crate.
+    let environ_patch = read_text(&root.join("patches/wasmtime-environ-49.0.6-submilli.patch"));
+    let environ_files: Vec<&str> =
+        environ_patch.lines().filter_map(|l| l.strip_prefix("diff --git a/")).collect();
+    assert_eq!(environ_files, ["src/builtin.rs b/src/builtin.rs"]);
+    let environ = added("wasmtime-environ-49.0.6-submilli.patch");
+    for builtin in [
+        "memory_copy(vmctx: vmctx, dst: pointer, src: pointer, len: size) -> bool;",
+        "memory_fill(vmctx: vmctx, dst: pointer, val: u32, len: size) -> bool;",
+    ] {
+        assert!(environ.contains(builtin), "the builtin must return a trap flag: `{builtin}`");
+    }
+    let runtime = added("wasmtime-49.0.6-submilli.patch");
+    assert_eq!(
+        runtime.matches(".host_access_allowed(").count(),
+        3,
+        "memory_copy checks its source and its destination, memory_fill its destination"
+    );
+    assert_eq!(runtime.matches("return Err(Trap::MemoryOutOfBounds.into());").count(), 2);
+    assert!(runtime.contains("fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {"));
+    assert!(runtime.contains("return memory.is_accessible(offset, len, write);"));
+
+    // Inlined copies: an access to a linear memory keeps the heap trap code.
+    let cranelift = added("wasmtime-internal-cranelift-49.0.6-submilli.patch");
+    assert!(
+        cranelift.contains("CheckedEntity::Memory(_) if self.clif_memory_traps_enabled() =>")
+            && cranelift.contains("ir::MemFlagsData::new()")
+            && cranelift.contains("let load_flags = self.inline_copy_memflags(builder.func, src_entity);")
+            && cranelift.contains("let store_flags = self.inline_copy_memflags(builder.func, dst_entity);"),
+        "an inlined copy must be able to trap on a linear memory"
+    );
+
+    // The answer comes from the permission table.
+    let creator = read_text(&root.join("crates/hostmem/src/creator.rs"));
+    assert!(
+        creator.contains("fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {")
+            && creator.contains("self.reservation.check_access(offset, len, required).is_ok()"),
+        "FlatMemory must answer the engine from the reservation's permission table"
+    );
+
+    // The loader refuses active data segments before the engine sees the module, and all three
+    // vendored crates are the patched ones.
+    let validate = read_text(&root.join("crates/vm/src/validate.rs"));
+    assert!(validate.contains("reject_active_data_segments(section, next_pos)?;"));
+    let cache = read_text(&root.join("crates/vm/src/module_cache.rs"));
+    let (check, compile) = (cache.find("extract_target_header(wasm_bytes)?"), cache.find("Module::new("));
+    assert!(matches!((check, compile), (Some(check), Some(compile)) if check < compile));
+    let manifest = read_text(&root.join("Cargo.toml"));
+    let script = read_text(&root.join("scripts/apply-wasmtime-patch.py"));
+    for krate in ["wasmtime", "wasmtime-internal-cranelift", "wasmtime-environ"] {
+        assert!(
+            manifest.contains(&format!("{krate} = {{ path = \"vendor/{krate}-49.0.6\" }}")),
+            "Cargo.toml must patch in the vendored `{krate}`"
+        );
+        assert!(
+            script.contains(&format!("patches/{krate}-49.0.6-submilli.patch")),
+            "the vendoring script must apply the `{krate}` patch"
+        );
+    }
+}
+
 #[test]
 fn ci_runs_hostmem_on_every_host_family_it_has_a_backend_for() {
     let ci = read_text(&workspace_root().join(".github/workflows/ci.yml"));

@@ -7,8 +7,8 @@ mod support;
 
 use support::{
     Arg, BaseImage, Errno, NetworkConfig, TargetHeader, VmRunConfig, WasmOs, WasmProg, WinSize,
-    decode_i64s, linux, lookup_by_import_name, push_section, push_sleb, push_str, push_uleb,
-    run_wasm,
+    decode_i64s, linux, lookup_by_import_name, passive_data, push_section, push_sleb, push_str,
+    push_uleb, run_wasm,
 };
 use wasmos_abi::syscalls::WasmScalar;
 use wasmos_vm::StoreResourceLimits;
@@ -276,7 +276,7 @@ fn build_min_dso(name: &str, is_pie: bool, needed: &[&str], dlopen_path: Option<
         data.extend_from_slice(&bytes);
         push_section(&mut wasm, 11, &data);
     }
-    wasm
+    passive_data(&wasm)
 }
 
 #[test]

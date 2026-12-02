@@ -74,7 +74,7 @@ index 3abf843..037442e 100644
          && heap.memory.minimum_byte_size().unwrap_or(u64::MAX) <= memory_reservation
          && !heap.memory.memory_may_move(&memory_tunables)
 diff --git a/src/func_environ.rs b/src/func_environ.rs
-index 96a17cc..2213323 100644
+index 96a17cc..9af9d96 100644
 --- a/src/func_environ.rs
 +++ b/src/func_environ.rs
 @@ -35,14 +35,14 @@ use wasmparser::{
@@ -179,7 +179,48 @@ index 96a17cc..2213323 100644
      /// Consume the branch hint for the instruction at module-relative `offset`
      /// (i.e. `builder.srcloc().bits()`), if any. The lazy decoder only moves
      /// forward, making this O(n) over a function body.
-@@ -867,10 +920,76 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -477,6 +530,40 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+         }
+     }
+ 
++    /// Build the `MemFlags` for one side of an inline bulk copy
++    /// (`emit_inline_memcpy`) of `entity`.
++    ///
++    /// The access is little-endian and tagged with the entity's alias region,
++    /// so alias analysis keeps it in the same disjoint memory category as the
++    /// entity's other (region-tagged) accesses; otherwise a region-less load
++    /// could be forwarded a stale value across an intervening region-tagged
++    /// store to the same address.
++    ///
++    /// Storage the engine owns (tables, the GC heap, data segments) is always
++    /// accessible once bounds-checked, so those accesses are `notrap`. A
++    /// linear memory is different: its embedder may have removed host access
++    /// from pages inside its bounds (`LinearMemory::is_accessible`). An access
++    /// to a memory therefore keeps the heap trap code, exactly as a plain
++    /// wasm load or store does, and a fault on such a page becomes a
++    /// `MemoryOutOfBounds` trap instead of an unrecognized fault in compiled
++    /// code. Larger copies get the same result from the check in the
++    /// `memory_copy` libcall.
++    fn inline_copy_memflags(
++        &mut self,
++        func: &mut Function,
++        entity: CheckedEntity,
++    ) -> ir::MemFlagsData {
++        let region = self.bulk_copy_alias_region(func, entity);
++        let base = match entity {
++            CheckedEntity::Memory(_) if self.clif_memory_traps_enabled() => {
++                ir::MemFlagsData::new()
++            }
++            _ => ir::MemFlagsData::trusted(),
++        };
++        base.with_endianness(Endianness::Little)
++            .with_alias_region(Some(region))
++    }
++
+     /// Build the `MemFlags` for accessing a passive element segment's runtime
+     /// `ValRaw` storage: little-endian, tagged with the `ElementSegment` region.
+     fn element_segment_memflags(&mut self, func: &mut Function) -> ir::MemFlagsData {
+@@ -867,10 +954,76 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
  
          let new_epoch = self.builtin_functions.new_epoch(builder.func);
          let vmctx = self.vmctx_val(&mut builder.cursor());
@@ -259,3 +300,63 @@ index 96a17cc..2213323 100644
          builder.def_var(self.epoch_deadline_var, new_deadline);
          builder.ins().jump(continuation_block, &[]);
          builder.seal_block(continuation_block);
+@@ -3733,9 +3886,9 @@ impl FuncEnvironment<'_> {
+         } = op
+         {
+             if bytes <= INLINE_COPY_MAX_BYTES {
+-                let src_region = self.bulk_copy_alias_region(builder.func, src_entity);
+-                let dst_region = self.bulk_copy_alias_region(builder.func, dst_entity);
+-                self.emit_inline_memcpy(builder, dst, src, bytes, src_region, dst_region);
++                let load_flags = self.inline_copy_memflags(builder.func, src_entity);
++                let store_flags = self.inline_copy_memflags(builder.func, dst_entity);
++                self.emit_inline_memcpy(builder, dst, src, bytes, load_flags, store_flags);
+                 return Ok(());
+             }
+         }
+@@ -4644,33 +4797,26 @@ impl FuncEnvironment<'_> {
+     /// greedily with the widest convenient access (`i8x16` down to `i8`). Every
+     /// chunk is loaded before any is stored, so overlapping ranges keep `memmove`
+     /// semantics. The caller has already bounds-checked the range.
++    ///
++    /// `load_flags` and `store_flags` come from `inline_copy_memflags`. Where
++    /// they are `trusted()` (notrap + aligned) that is sound: the range is
++    /// already bounds-checked, and each load feeds only its paired store, so
++    /// the backend selects unaligned moves regardless of the `aligned` flag.
++    /// Where they can trap, a load that faults does so before any store, and a
++    /// store that faults may leave the chunks before it written, which is what
++    /// a fault in the middle of a copy means anywhere else. Endianness is
++    /// pinned to `Little` because Pulley's `v128` load/store only encode the
++    /// little-endian variant, and matching load/store endianness preserves the
++    /// destination bytes either way.
+     fn emit_inline_memcpy(
+         &mut self,
+         builder: &mut FunctionBuilder<'_>,
+         dst_addr: ir::Value,
+         src_addr: ir::Value,
+         bytes: u64,
+-        src_region: ir::AliasRegion,
+-        dst_region: ir::AliasRegion,
++        load_flags: ir::MemFlagsData,
++        store_flags: ir::MemFlagsData,
+     ) {
+-        // `trusted()` (notrap + aligned) is sound: the range is already
+-        // bounds-checked, and each load feeds only its paired store, so the
+-        // backend selects unaligned moves regardless of the `aligned` flag.
+-        // Endianness is pinned to `Little` because Pulley's `v128` load/store
+-        // only encode the little-endian variant, and matching load/store
+-        // endianness preserves the destination bytes either way.
+-        //
+-        // The loads/stores carry the source/destination entity's alias region
+-        // so alias analysis keeps them in the same disjoint memory category as
+-        // the entity's other (region-tagged) accesses; otherwise a region-less
+-        // load here could be forwarded a stale value across an intervening
+-        // region-tagged store to the same address.
+-        let load_flags = ir::MemFlagsData::trusted()
+-            .with_endianness(Endianness::Little)
+-            .with_alias_region(Some(src_region));
+-        let store_flags = ir::MemFlagsData::trusted()
+-            .with_endianness(Endianness::Little)
+-            .with_alias_region(Some(dst_region));
+         const WIDTHS: &[(u64, ir::Type)] = &[
+             (16, ir::types::I8X16),
+             (8, ir::types::I64),

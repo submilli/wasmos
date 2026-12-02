@@ -4,6 +4,8 @@
 
 use wasmos_abi::TargetHeader;
 
+use super::passive_data::passive_data;
+
 pub(crate) struct HelperFunc {
     pub(crate) export_name: Option<&'static str>,
     pub(crate) params: Vec<u8>,
@@ -253,5 +255,6 @@ pub(crate) fn encode_wasm_module(
         push_section(&mut wasm, 11, &data);
     }
 
-    wasm
+    // The loader refuses active data segments (`docs/abi.md` §2.2).
+    passive_data(&wasm)
 }
