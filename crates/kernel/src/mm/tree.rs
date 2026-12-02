@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use wasmos_abi::{DYN_BASE, Errno, PAGE_SIZE};
 
 use super::{
-    AddressSpace, AddressSpaceMode, ForkMmSnapshot, KernelVmaKind, SharedWritebackSpan, Vma,
-    VmaBacking, VmaFlags, VmaProt, VmaSharing, is_page_aligned, page_align_down, page_align_up,
+    AddressSpace, AddressSpaceMode, KernelVmaKind, SharedWritebackSpan, Vma, VmaBacking, VmaFlags,
+    VmaProt, VmaSharing, is_page_aligned, page_align_down, page_align_up,
 };
 
 /// Inserts `[start, start + len)` into a coalesced interval map (`unmapping`).
@@ -400,42 +400,5 @@ impl AddressSpace {
             return;
         };
         let _ = self.remove_range(base, end.min(self.task_size));
-    }
-
-    /// Clones this address space for `fork(2)`: drops transient `unmapping` reservations, removes
-    /// `MADV_DONTFORK` VMAs and dead sibling thread regions, and reports `MADV_WIPEONFORK` spans.
-    #[must_use]
-    pub fn clone_for_fork(&self, dead_sibling_regions: &[(u64, u64)]) -> ForkMmSnapshot {
-        let mut child_vmas = BTreeMap::new();
-        let mut wipe_ranges = Vec::new();
-        for (&start, vma) in &self.vmas {
-            if vma.flags.dontfork {
-                continue;
-            }
-            let mut cloned = vma.clone();
-            if vma.flags.wipeonfork {
-                wipe_ranges.push((vma.start, vma.len));
-                if !vma.prot.is_committed() {
-                    cloned.committed = false;
-                }
-            }
-            child_vmas.insert(start, cloned);
-        }
-        let mut child_mm = Self {
-            mode: self.mode,
-            task_size: self.task_size,
-            brk_start: self.brk_start,
-            brk_end: self.brk_end,
-            vmas: child_vmas,
-            unmapping: BTreeMap::new(),
-            accounting: None,
-        };
-        for &(addr, len) in dead_sibling_regions {
-            child_mm.free_kernel_region(addr, len);
-        }
-        ForkMmSnapshot {
-            child_mm,
-            wipe_ranges,
-        }
     }
 }

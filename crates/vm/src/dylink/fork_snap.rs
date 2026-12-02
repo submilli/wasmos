@@ -55,20 +55,37 @@ pub(crate) struct ParentDynSnapshot {
 }
 
 impl ParentDynSnapshot {
+    /// Returns each loaded DSO's static data range `[mem_base, mem_base + mem_size)` so fork copy
+    /// can test whether a page may have been written during child DSO instantiation in O(#DSOs).
+    #[must_use]
+    pub(crate) fn dso_data_ranges(&self) -> Vec<(u64, u64)> {
+        self.dso_specs
+            .iter()
+            .filter(|d| d.mem_size > 0)
+            .map(|d| (d.mem_base, d.mem_base.saturating_add(d.mem_size)))
+            .collect()
+    }
+
     /// Returns `true` if 64 KiB page `page_idx` overlaps page 0 or any loaded DSO's static data
     /// segment (`[mem_base, mem_base + mem_size)`), i.e. could be written during DSO instantiation.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn page_may_be_touched_by_instantiation(&self, page_idx: u64) -> bool {
-        if page_idx == 0 {
-            return true;
-        }
-        let page_start = page_idx.saturating_mul(PAGE_SIZE);
-        let page_end = page_start.saturating_add(PAGE_SIZE);
-        self.dso_specs.iter().any(|d| {
-            let dso_end = d.mem_base.saturating_add(d.mem_size);
-            d.mem_base < page_end && dso_end > page_start
-        })
+        page_overlaps_dso_data(&self.dso_data_ranges(), page_idx)
     }
+}
+
+/// Returns `true` if 64 KiB page `page_idx` overlaps page 0 or any `(start, end)` DSO data span.
+#[must_use]
+pub(crate) fn page_overlaps_dso_data(dso_ranges: &[(u64, u64)], page_idx: u64) -> bool {
+    if page_idx == 0 {
+        return true;
+    }
+    let page_start = page_idx.saturating_mul(PAGE_SIZE);
+    let page_end = page_start.saturating_add(PAGE_SIZE);
+    dso_ranges
+        .iter()
+        .any(|&(start, end)| start < page_end && end > page_start)
 }
 
 /// Snapshots `parent_vm`'s dynamic linker metadata and GOT values without retaining any

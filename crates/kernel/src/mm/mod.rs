@@ -9,6 +9,7 @@
 
 mod accounting;
 mod flush;
+mod fork;
 mod mirror;
 mod mremap_madvise;
 mod ops;
@@ -32,11 +33,12 @@ pub use self::flush::{
     flush_shared_mmaps_range_mem, next_msync_bind_chunk, pop_munmap_bind_chunk,
     take_bind_shared_mmap_teardown,
 };
+pub use self::fork::{ForkCopyVma, ForkMmSnapshot, ForkSharedObjectVma, ForkZeroVma};
 pub use self::mirror::NULL_PAGE_PERM;
 pub use self::types::{
-    AddressSpaceMode, BrkPlan, ForkMmSnapshot, InitialRegion, KernelVmaKind, MadvisePlan,
-    MmapBackingReq, MmapPlan, MmapRequest, MprotectPlan, MremapPlan, MremapRequest, MunmapResult,
-    PAGE_MASK, SharedWritebackSpan, Vma, VmaAdvice, VmaBacking, VmaFlags, VmaProt, VmaSharing,
+    AddressSpaceMode, BrkPlan, InitialRegion, KernelVmaKind, MadvisePlan, MmapBackingReq,
+    MmapPlan, MmapRequest, MprotectPlan, MremapPlan, MremapRequest, MunmapResult, PAGE_MASK,
+    SharedWritebackSpan, Vma, VmaAdvice, VmaBacking, VmaFlags, VmaProt, VmaSharing,
     bytes_to_pages_checked, is_page_aligned, page_align_down, page_align_up,
 };
 
@@ -272,13 +274,15 @@ impl AddressSpace {
         self.vmas.values().fold(0_u64, |acc, v| acc.saturating_add(v.len))
     }
 
-    /// Total committed bytes across all VMAs holding host pages (arch §6.3): includes any VMA
-    /// that has or previously had access until unmapped or dropped via `MADV_DONTNEED`.
+    /// Total committed private bytes across all VMAs holding per-process host pages (arch §6.3,
+    /// §11.4): includes any private-backed VMA that has or previously had access until unmapped or
+    /// dropped via `MADV_DONTNEED`, and excludes [`VmaBacking::SharedObject`] VMAs (charged once
+    /// to the shared object).
     #[must_use]
     pub fn committed_bytes(&self) -> u64 {
         self.vmas
             .values()
-            .filter(|v| v.committed)
+            .filter(|v| v.committed && v.has_private_pages())
             .fold(0_u64, |acc, v| acc.saturating_add(v.len))
     }
 

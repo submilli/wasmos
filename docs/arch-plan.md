@@ -128,10 +128,10 @@ Last updated: 2026-12-02. This is the only place status is recorded.
 | M3-03 | Fault-safe bulk memory operations | M | Fable 5.2 | M3-02 | `done` |
 | M3-04 | Enforced protection | M | Fable 5.2 | M3-01, M3-03 | `done` |
 | M3-05 | Commit accounting and the limit policy | M | Opus 5.5 | M3-04 | `done` |
-| M3-06 | Fork by VMA | M | Opus 5.5 | M3-01, M1-09 | `ready` |
+| M3-06 | Fork by VMA | M | Opus 5.5 | M3-01, M1-09 | `done` |
 | M3-07 | Lazy fork frame buffer | S | Opus 5.5 | M3-01 | `ready` |
-| M3-08 | Fork refusal rules | S | Opus 5.5 | M3-06, M0-12 | `waiting` |
-| M3-09 | Fork and exec conformance | M | Opus 5.5 | M3-06 | `waiting` |
+| M3-08 | Fork refusal rules | S | Opus 5.5 | M3-06, M0-12 | `ready` |
+| M3-09 | Fork and exec conformance | M | Opus 5.5 | M3-06 | `ready` |
 | M3-10 | No loads from the null page | S | Opus 5.5 | M3-04 | `ready` |
 
 **M4 — Dynamic code (RV64)**
@@ -839,6 +839,10 @@ Repo: K · Depends: M3-04 · Model: Opus 5.5
 Repo: K · Depends: M3-01, M1-09 · Model: Opus 5.5
 - **Do:** Copy private mappings only, after charging the budget. On failure, rewind the parent with the errno. (Mutable exported Wasm globals on static `fork` were fixed early; `protocol/shifted_globals` already passes.)
 - **Done when:** a fork that cannot fit returns `ENOMEM` to the caller and the OS continues.
+- **Outcome (2026-12-02):**
+  - **VMA-by-VMA fork planner & private-page accounting (`crates/kernel/src/mm/{fork.rs,mod.rs,types.rs,tree.rs,accounting.rs}`):** moved `AddressSpace::clone_for_fork` into `mm/fork.rs` returning `ForkMmSnapshot` with explicit disjoint, sorted `copy_vmas` (`ForkCopyVma`), `zero_vmas` (`ForkZeroVma`), and `shared_objects` (`ForkSharedObjectVma`) lists. Added `Vma::has_private_pages()` so `VmaBacking::SharedObject` VMAs are excluded from private `committed_bytes` accounting (charged once to the shared object, only VMA metadata per mapping) and from private-page copying. `MADV_DONTFORK`, dead sibling thread regions (including a dead main thread's `KernelBlock` when a secondary thread forks), parent transient `unmapping` ranges, and uncommitted `PROT_NONE` VMAs (including `PROT_NONE` `MADV_WIPEONFORK`) are excluded from backing and copying.
+  - **VMA-driven child memory clone & failure rewind (`crates/vm/src/lifecycle/{fork_mem.rs,fork.rs}`, `crates/vm/src/dylink/{fork.rs,fork_snap.rs}`, `crates/vm/src/fault.rs`):** replaced full-reservation `committed_runs` scanning and `mirror_all` gap-discarding with strictly VMA-driven `back_child_private_vmas`, `copy_private_vmas`, and `finish_child_memory` (O(VMAs + committed private pages), committing `MADV_WIPEONFORK` VMAs directly at their final protection with zero copy/discard and preserving `Errno::Enomem` on host copy failures). `snap.child_mm.charge_initial` runs before creating the child `Store` or backing any pages; `child_store` attributes `StoreBudgetLimiter` charges to `parent_pid` and surfaces `KillOs` via `classify_store_resource_error`; `set_rewind_result` on the child runs inside `build_fork_child` before allocating `child_pid` or touching `ptid_ptr`. On any `GuestFault` failure (`OomPolicy::Fail`, `max_vmas` cap under `KillOs`, or host/Store refusal), the partial child `Store` and `AddressSpace` accounting guards drop immediately and the parent rewinds with the errno while the OS continues.
+  - **Verification (`crates/kernel/src/mm/fork.rs`, `crates/vm/tests/{fork_by_vma,fork_dylink_oom}.rs`):** verified kernel VMA partitioning, `SharedObject` exclusion, and zero-leak budget refusal; verified end-to-end static and dynamic (`dylink.0`) `fork` `-ENOMEM` rewind and post-`munmap` recovery under `OomPolicy::Fail`, `max_vmas` cap `-ENOMEM` recovery under default `OomPolicy::KillOs`, tight-budget `fork` skipping `MADV_DONTFORK` and 64 MiB uncommitted `PROT_NONE`, `MADV_WIPEONFORK` (RW and `PROT_NONE`), 4 GiB sparse `MAP_FIXED` copy, and exact child `hostmem` committed bytes matching `child_mm`. `M3-08` and `M3-09` are now `ready`.
 
 ### M3-07 · Lazy fork frame buffer `S`
 Repo: K · Depends: M3-01 · Model: Opus 5.5

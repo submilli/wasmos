@@ -6,8 +6,6 @@
 use wasmos_abi::linux::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use wasmos_abi::{Errno, PAGE_SHIFT, PAGE_SIZE};
 
-use super::AddressSpace;
-
 /// Mask for the low 16 bits within a 64 KiB guest page (`PAGE_SIZE - 1`).
 pub const PAGE_MASK: u64 = PAGE_SIZE.saturating_sub(1);
 
@@ -214,6 +212,15 @@ impl Vma {
     #[must_use]
     pub const fn is_kernel_block(&self) -> bool {
         matches!(self.backing, VmaBacking::Kernel(KernelVmaKind::KernelBlock))
+    }
+
+    /// Returns `true` when this VMA is backed by per-process pages (charged to this
+    /// `AddressSpace` and copied on `fork`), as opposed to a [`VmaBacking::SharedObject`] whose
+    /// pages are owned by the shared object and aliased across `fork` (`docs/arch.md` §6.3, §7.1,
+    /// §11.4).
+    #[must_use]
+    pub const fn has_private_pages(&self) -> bool {
+        !matches!(self.backing, VmaBacking::SharedObject { .. })
     }
 
     #[must_use]
@@ -436,12 +443,4 @@ pub struct MremapPlan {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MadvisePlan {
     pub zero_ranges: Vec<(u64, u64)>,
-}
-
-/// Cloned child [`AddressSpace`] produced by [`AddressSpace::clone_for_fork`] along with any
-/// `MADV_WIPEONFORK` ranges that must be zeroed in the child's linear memory.
-#[derive(Debug)]
-pub struct ForkMmSnapshot {
-    pub child_mm: AddressSpace,
-    pub wipe_ranges: Vec<(u64, u64)>,
 }

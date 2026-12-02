@@ -80,7 +80,7 @@ impl AddressSpace {
         self.accounting.is_some()
     }
 
-    /// Computes committed bytes currently covered by VMAs overlapping `[start, end)`.
+    /// Computes committed private bytes currently covered by VMAs overlapping `[start, end)`.
     #[must_use]
     pub fn committed_bytes_in_range(&self, start: u64, end: u64) -> u64 {
         if end <= start {
@@ -88,7 +88,7 @@ impl AddressSpace {
         }
         let mut total = 0_u64;
         for (_, vma) in self.vmas.range(..end) {
-            if vma.end() <= start || !vma.committed {
+            if vma.end() <= start || !vma.committed || !vma.has_private_pages() {
                 continue;
             }
             let ov_s = vma.start.max(start);
@@ -117,7 +117,7 @@ impl AddressSpace {
         total
     }
 
-    /// Computes additional committed bytes required to change `[start, end)` to `new_prot`
+    /// Computes additional committed private bytes required to change `[start, end)` to `new_prot`
     /// (`mprotect` upgrading previously uncommitted `PROT_NONE` VMAs).
     #[must_use]
     pub fn mprotect_commit_delta(&self, start: u64, end: u64, new_prot: VmaProt) -> u64 {
@@ -126,7 +126,7 @@ impl AddressSpace {
         }
         let mut delta = 0_u64;
         for (_, vma) in self.vmas.range(..end) {
-            if vma.end() <= start || vma.committed {
+            if vma.end() <= start || vma.committed || !vma.has_private_pages() {
                 continue;
             }
             let ov_s = vma.start.max(start);
@@ -214,21 +214,28 @@ impl AddressSpace {
     pub fn predict_mremap_charge(&self, plan: &MremapPlan) -> (u64, u64, u64) {
         let old_end = plan.old_start.saturating_add(plan.old_len);
         let new_end = plan.new_start.saturating_add(plan.new_len);
-        let old_committed = if plan.old_committed { plan.old_len } else { 0 };
+        let is_private = plan.new_vma.has_private_pages();
+        let old_committed = if is_private && plan.old_committed {
+            plan.old_len
+        } else {
+            0
+        };
         let target_committed = if plan.replace_target {
             self.committed_bytes_in_range(plan.new_start, new_end)
                 .saturating_add(self.unmapping_bytes_in_range(plan.new_start, new_end))
         } else {
             0
         };
-        let new_committed = if plan.new_vma.prot.is_committed() {
+        let new_committed = if !is_private {
+            0
+        } else if plan.new_vma.prot.is_committed() {
             plan.new_len
         } else if plan.old_committed {
             plan.old_len.min(plan.new_len)
         } else {
             0
         };
-        let old_after = if plan.new_start != plan.old_start && !plan.remove_old {
+        let old_after = if is_private && plan.new_start != plan.old_start && !plan.remove_old {
             if plan.new_vma.prot.is_committed() {
                 plan.old_len
             } else {

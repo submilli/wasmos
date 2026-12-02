@@ -187,6 +187,18 @@ pub(crate) fn classify_resource_error(err: wasmtime::Error) -> VmError {
     }
 }
 
+/// Classifies a `Store`-backed resource error (`Table::new`, `Table::grow`, etc.), surfacing any
+/// `KillOs` OOM trigger recorded on `store`'s [`crate::state::StoreBudgetLimiter`].
+pub(crate) fn classify_store_resource_error(
+    store: &mut Store<StoreData>,
+    err: wasmtime::Error,
+) -> VmError {
+    if let Some(diag) = take_store_oom_kill(store) {
+        return VmError::OomKill(Box::new(diag));
+    }
+    classify_resource_error(err)
+}
+
 /// Classifies an error from `Instance::new_async` or DSO data relocations (`docs/arch.md` §3.4, §3.5).
 /// relocation into [`GuestFault`] (`TrapSignal`, `OutOfMemory`, `InvalidBinary`) vs [`KernelBug`].
 pub(crate) fn classify_instantiation_error(

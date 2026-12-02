@@ -445,7 +445,7 @@ Properties:
 - **The snapshot is consistent without stopping anything.** Sibling threads are fibers in the VM the vCPU holds, so nothing in the process runs during the copy.
 - **Only the calling thread exists in the child**, as POSIX requires.
 - **The child is an independent process VM** and can run on another vCPU immediately.
-- **The copy is by VMA**, charged to the budget before it starts. If the charge or the copy fails, the parent is rewound with `fork` returning the errno. Nothing ends the OS.
+- **The copy is by VMA**, charged to the budget before it starts. If the charge or the copy fails (under `OomPolicy::Fail`, at the per-OS VMA cap, or on a host/Store refusal), the parent is rewound with `fork` returning the errno and the OS continues; under `OomPolicy::KillOs`, crossing `memory.max` ends the OS as `OomKilled` ([section 6.4](#64-the-memory-limit)).
 - **The frame buffer is allocated at the first fork**, not per thread up front.
 - **The copy is eager.** Copy-on-write is possible later, because the kernel owns the mappings, but it is not part of this design.
 

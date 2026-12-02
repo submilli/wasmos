@@ -18,7 +18,9 @@ use wasmtime::{
     Store, Table, TableType, Tag, Val, ValType,
 };
 
-pub(crate) use super::fork_snap::{ParentDynSnapshot, snapshot_parent_dyn_state};
+pub(crate) use super::fork_snap::{
+    ParentDynSnapshot, page_overlaps_dso_data, snapshot_parent_dyn_state,
+};
 use super::fork_snap::{DsoCloneSpec, build_spec_search_order, resolve_spec_winner};
 use super::reloc::{
     collect_dso_exports, ensure_func_table_slot, extract_dso_tls_exports, func_types_equal,
@@ -27,6 +29,7 @@ use super::reloc::{
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{
     VmError, VmResult, classify_instantiation_error, classify_resource_error,
+    classify_store_resource_error,
 };
 use crate::loader::{dyncall_stub, is_dyncall_import};
 use crate::process_vm::instantiate_in_store;
@@ -74,7 +77,7 @@ pub(crate) async fn instantiate_dynamic_child_for_fork(
         TableType::new64(RefType::FUNCREF, snap.table_size, None),
         Ref::Func(None),
     )
-    .map_err(classify_resource_error)?;
+    .map_err(|e| classify_store_resource_error(child_store, e))?;
 
     let parent_got_func_keys: BTreeSet<String> =
         snap.got_func_vals.iter().map(|(k, _)| k.clone()).collect();

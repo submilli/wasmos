@@ -1,23 +1,27 @@
-//! The memory of a forked child (`docs/arch.md` §6.2, §7.1; `docs/arch-plan.md` M3-04).
+//! VMA-by-VMA memory cloning for a forked child (`docs/arch.md` §6.2, §7.1;
+//! `docs/arch-plan.md` M3-04, M3-06).
 //!
-//! A process memory is sparse: only pages the address space maps are backed, and only those
-//! with access can be read. The child is therefore built from what the parent **holds**, page
-//! run by page run, and never by reading the parent's memory end to end:
+//! A process memory is a sparse `TASK_SIZE` reservation owned by the kernel. Rather than scanning
+//! linear memory end to end, the child is built strictly from the VMA plan produced by
+//! [`wasmos_kernel::mm::AddressSpace::clone_for_fork`]:
 //!
-//! 1. [`back_child_memory`] backs, in the child, every page the parent holds. The pages are
-//!    read-write for now, so instantiating the image in the child can write its data.
-//! 2. [`copy_parent_memory`] copies the parent's content over them, including pages the parent
-//!    has set to `PROT_NONE`, which still hold their content.
-//! 3. [`finish_child_memory`] empties `MADV_WIPEONFORK` ranges and gives every page the
-//!    protection of its mapping in the child's address space. Pages of mappings the child does
-//!    not inherit go back to the host.
+//! 1. [`back_child_private_vmas`] backs only `copy_vmas` (committed private-page VMAs) read-write
+//!    and zero-filled so module instantiation can run safely. `MADV_DONTFORK`, `MADV_WIPEONFORK`,
+//!    uncommitted `PROT_NONE`, dead sibling regions, parent `unmapping` ranges, and `SharedObject`
+//!    VMAs are never backed here.
+//! 2. [`copy_private_vmas`] copies each VMA in `copy_vmas` from the parent, including committed
+//!    `PROT_NONE` VMAs (temporarily toggling read access on the parent's pages while holding the
+//!    parent's `Store`). All-zero pages stay untouched unless instantiation may have written them.
+//! 3. [`finish_child_memory`] commits the null page (`NULL_PAGE_PERM`), narrows each copied VMA
+//!    from temporary `RW` to its real `vma.prot`, and commits fresh zero-filled pages directly at
+//!    `vma.prot` for each committed `MADV_WIPEONFORK` VMA (`zero_vmas`). Empty gaps are already
+//!    uncommitted and require zero host calls.
 
 #![forbid(unsafe_code)]
 
 use wasmos_abi::Errno;
-use wasmos_hostmem::Access;
 use wasmos_kernel::mem::{GuestMem, PagePerm};
-use wasmos_kernel::mm::AddressSpace;
+use wasmos_kernel::mm::{ForkCopyVma, ForkZeroVma, NULL_PAGE_PERM};
 use wasmtime::{Memory, Store};
 
 use crate::error::{GuestFault, KernelBug};
@@ -26,39 +30,43 @@ use crate::guest_mem::{GuestView, ProcMem, committed_runs};
 use crate::memory::WASM_PAGE_SIZE;
 use crate::state::StoreData;
 
-/// One run of pages the parent holds: `(address, length, the parent's access)`.
-pub(super) type HeldRun = (u64, u64, Access);
-
-fn copy_failed(_: Errno) -> GuestFault {
-    GuestFault::invalid_binary(Errno::Efault, "fork page copy failed")
+fn copy_failed(err: Errno) -> GuestFault {
+    if err == Errno::Enomem {
+        GuestFault::oom("the host could not copy a forked mapping")
+    } else {
+        GuestFault::invalid_binary(err, "fork page copy failed")
+    }
 }
 
 /// The parent's memory, which stays untouched except for access the copy takes and gives back.
-pub(super) fn parent_view(store: &Store<StoreData>, mem: Memory) -> Result<GuestView<'_>, KernelBug> {
+pub(super) fn parent_view(
+    store: &Store<StoreData>,
+    mem: Memory,
+) -> Result<GuestView<'_>, KernelBug> {
     GuestView::new(store, mem).ok_or(KernelBug::Invariant(
         "fork parent memory is not the hostmem reservation of its Store",
     ))
 }
 
-/// Backs in the child every page the parent holds, read-write and zero-filled, and returns the
-/// runs to copy.
-pub(super) fn back_child_memory(
-    parent: &GuestView<'_>,
+/// Backs in the child only the private VMAs in `copy_vmas`, read-write and zero-filled, before
+/// instantiating the child's Wasm module(s).
+pub(super) fn back_child_private_vmas(
+    copy_vmas: &[ForkCopyVma],
     child_store: &mut Store<StoreData>,
     child_mem: Memory,
-) -> VmResult<Vec<HeldRun>> {
-    let runs = committed_runs(parent.pages(), WASM_PAGE_SIZE, parent.len());
+) -> VmResult<()> {
     let mut child = ProcMem::new(child_store, child_mem)?;
-    for &(addr, len, _) in &runs {
+    for vma in copy_vmas {
         child
-            .protect_pages(addr, len, PagePerm::RW)
+            .protect_pages(vma.start, vma.len, PagePerm::RW)
             .map_err(|_| GuestFault::oom("the host could not back the forked child"))?;
     }
-    Ok(runs)
+    Ok(())
 }
 
-/// Copies the pages of one run. A page of zeros is not written, so it costs the child no
-/// memory, unless instantiating the child's image may have written to it.
+/// Copies the pages of one committed run inside a private VMA. A page of zeros is not written, so
+/// it costs the child no resident memory, unless instantiating the child's image may have written
+/// to it.
 fn copy_run(
     parent: &GuestView<'_>,
     child: &mut ProcMem<'_>,
@@ -84,46 +92,72 @@ fn copy_run(
     Ok(())
 }
 
-/// Copies the content of `runs` from the parent to the child, after the child's image has been
-/// instantiated. `may_be_touched_by_instantiation(page)` says whether instantiation may have
-/// written to that page of the child.
-pub(super) fn copy_parent_memory(
+/// Copies the committed parent pages for each private VMA in `copy_vmas`, after the child's image
+/// has been instantiated. `may_be_touched_by_instantiation(page)` says whether instantiation may
+/// have written to that page of the child.
+pub(super) fn copy_private_vmas(
     parent: &GuestView<'_>,
-    runs: &[HeldRun],
+    copy_vmas: &[ForkCopyVma],
     child_store: &mut Store<StoreData>,
     child_mem: Memory,
     may_be_touched_by_instantiation: impl Fn(u64) -> bool,
 ) -> VmResult<()> {
     let mut child = ProcMem::new(child_store, child_mem)?;
-    for &(addr, len, access) in runs {
-        parent
-            .with_readable(addr, len, access, |parent| {
-                copy_run(parent, &mut child, (addr, len), &may_be_touched_by_instantiation)
-            })
-            .and_then(|copied| copied)
-            .map_err(copy_failed)?;
+    let mem_len = parent.len();
+    for vma in copy_vmas {
+        let vma_end = vma.start.saturating_add(vma.len).min(mem_len);
+        if vma_end <= vma.start {
+            continue;
+        }
+        let runs = committed_runs(parent.pages(), vma.start, vma_end);
+        for (addr, len, access) in runs {
+            parent
+                .with_readable(addr, len, access, |parent| {
+                    copy_run(
+                        parent,
+                        &mut child,
+                        (addr, len),
+                        &may_be_touched_by_instantiation,
+                    )
+                })
+                .and_then(|copied| copied)
+                .map_err(copy_failed)?;
+        }
     }
     Ok(())
 }
 
-/// Empties the `MADV_WIPEONFORK` ranges and mirrors the child's address space into its pages.
+/// Applies final page protections to the freshly built child reservation:
+/// - commits the null page at [`NULL_PAGE_PERM`] when non-`NONE`,
+/// - narrows non-`RW` copied VMAs to their exact `vma.prot` (preserving content for `PROT_NONE`),
+/// - commits fresh zero-filled pages directly at `vma.prot` for each `MADV_WIPEONFORK` VMA in
+///   `zero_vmas`.
 pub(super) fn finish_child_memory(
     child_store: &mut Store<StoreData>,
     child_mem: Memory,
-    child_mm: &AddressSpace,
-    wipe_ranges: &[(u64, u64)],
+    copy_vmas: &[ForkCopyVma],
+    zero_vmas: &[ForkZeroVma],
 ) -> VmResult<()> {
     let mut child = ProcMem::new(child_store, child_mem)?;
-    for &(start, len) in wipe_ranges {
-        let end = start.saturating_add(len).min(child.mem_len());
-        if end > start {
+    let protect_failed = |_| GuestFault::oom("the host could not protect the forked child");
+    if NULL_PAGE_PERM != PagePerm::NONE {
+        child
+            .protect_pages(0, WASM_PAGE_SIZE, NULL_PAGE_PERM)
+            .map_err(protect_failed)?;
+    }
+    for vma in copy_vmas {
+        let perm = PagePerm::from(vma.prot);
+        if perm != PagePerm::RW {
             child
-                .discard_pages(start, end.saturating_sub(start))
-                .map_err(copy_failed)?;
+                .protect_pages(vma.start, vma.len, perm)
+                .map_err(protect_failed)?;
         }
     }
-    child_mm
-        .mirror_all(&mut child)
-        .map_err(|_| GuestFault::oom("the host could not protect the forked child"))?;
+    for vma in zero_vmas {
+        let perm = PagePerm::from(vma.prot);
+        child
+            .protect_pages(vma.start, vma.len, perm)
+            .map_err(protect_failed)?;
+    }
     Ok(())
 }
