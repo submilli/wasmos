@@ -372,6 +372,7 @@ impl AddressSpace {
             start: base,
             len: aligned_len,
             prot: VmaProt::RW,
+            committed: true,
             sharing: VmaSharing::Private,
             flags: VmaFlags::default(),
             backing: VmaBacking::Kernel(kind),
@@ -403,10 +404,14 @@ impl AddressSpace {
             if vma.flags.dontfork {
                 continue;
             }
+            let mut cloned = vma.clone();
             if vma.flags.wipeonfork {
                 wipe_ranges.push((vma.start, vma.len));
+                if !vma.prot.is_committed() {
+                    cloned.committed = false;
+                }
             }
-            child_vmas.insert(start, vma.clone());
+            child_vmas.insert(start, cloned);
         }
         let mut child_mm = Self {
             mode: self.mode,
@@ -415,6 +420,7 @@ impl AddressSpace {
             brk_end: self.brk_end,
             vmas: child_vmas,
             unmapping: BTreeMap::new(),
+            accounting: None,
         };
         for &(addr, len) in dead_sibling_regions {
             child_mm.free_kernel_region(addr, len);

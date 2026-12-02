@@ -101,6 +101,11 @@ pub(crate) async fn handle_dlopen_request(
     let (discovered, dyn_state, cur_tls_bases) = match discovered_res {
         Ok(v) => v,
         Err(VmError::Bug(bug)) => return Err(bug),
+        Err(VmError::OomKill(diag)) => {
+            os.trigger_oom_kill(*diag);
+            drop(proc_vm);
+            return Ok(PostStep::ProcessExited { pid1_exited: true });
+        }
         Err(VmError::Guest(fault)) => {
             write_dl_err(&mut proc_vm.store, mem, req.err_buf, req.err_cap, fault.message());
             finish_dlopen(os, tid, 0)?;
@@ -139,6 +144,12 @@ async fn load_discovered_dlopen(
             Err(VmError::Bug(bug)) => {
                 proc_vm.dyn_state = Some(dyn_state);
                 return Err(bug);
+            }
+            Err(VmError::OomKill(diag)) => {
+                proc_vm.dyn_state = Some(dyn_state);
+                os.trigger_oom_kill(*diag);
+                drop(proc_vm);
+                return Ok(PostStep::ProcessExited { pid1_exited: true });
             }
             Err(VmError::Guest(fault)) => {
                 proc_vm.dyn_state = Some(dyn_state);
@@ -187,6 +198,12 @@ async fn load_discovered_dlopen(
         Err(VmError::Bug(bug)) => {
             rollback_dlopen_batch(os, &mut proc_vm, dyn_state, prev, (region_base, alloc_bytes))?;
             Err(bug)
+        }
+        Err(VmError::OomKill(diag)) => {
+            rollback_dlopen_batch(os, &mut proc_vm, dyn_state, prev, (region_base, alloc_bytes))?;
+            os.trigger_oom_kill(*diag);
+            drop(proc_vm);
+            Ok(PostStep::ProcessExited { pid1_exited: true })
         }
         Err(VmError::Guest(GuestFault::TrapSignal { signal, detail })) => {
             rollback_dlopen_batch(os, &mut proc_vm, dyn_state, prev, (region_base, alloc_bytes))?;
@@ -370,6 +387,7 @@ async fn discover_dlopen_inner(
     let root_mod = match os.compile_cached_arc(&root_vec) {
         Ok(m) => m,
         Err(VmError::Bug(bug)) => return Err(VmError::Bug(bug)),
+        Err(VmError::OomKill(diag)) => return Err(VmError::OomKill(diag)),
         Err(VmError::Guest(_)) => {
             return Err(
                 GuestFault::enoexec(format!("Failed to compile shared object {norm_path}")).into(),

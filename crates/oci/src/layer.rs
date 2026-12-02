@@ -297,6 +297,8 @@ mod tests {
             vcpu_count: 1,
             mem_total_bytes: 64 << 20,
             mem_used_bytes: 0,
+            mem_oom_count: 0,
+            mem_oom_kill_count: 0,
             uptime_secs: 0,
             procs: BTreeMap::new(),
         };

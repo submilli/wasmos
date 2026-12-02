@@ -10,7 +10,8 @@ use std::sync::Arc;
 use wasmos_abi::signal::StackT;
 use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::fd::FdEntry;
-use wasmos_kernel::mm::AddressSpace;
+use wasmos_kernel::mem::PagePerm;
+use wasmos_kernel::mm::{AddressSpace, NULL_PAGE_PERM};
 use wasmos_kernel::signal::{SIGSEGV, SignalActions};
 use wasmos_kernel::state::{ForkRequest, ProcRunState, ProcessEntry, ZombieChild};
 use wasmtime::{Global, Instance, Memory, Module, Store, Val};
@@ -29,7 +30,8 @@ use crate::fault::{VmError, VmResult};
 use crate::lifecycle::threads::{spawn_dynamic_entry_fiber, spawn_entry_fiber};
 use crate::loader::{extract_process_globals, find_imported_memory_min, instantiate_with_memory};
 use crate::memory::{
-    FORK_FRAME_BUF_BYTES, allocate_process_memory, bytes_to_pages, set_rewind_result, write_guest,
+    FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, allocate_process_memory, bytes_to_pages,
+    mm_charge_to_vm_error, set_rewind_result, write_guest,
 };
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm, ProcessVmParts, ThreadVm, new_process_store};
@@ -182,10 +184,14 @@ struct ChildForkHandles {
 
 async fn build_fork_child(
     os: &Arc<Os>,
+    parent_pid: i32,
     parent_store: &Store<StoreData>,
     parent_mem: Memory,
     snap: &mut ParentForkSnapshot,
 ) -> VmResult<ChildForkHandles> {
+    snap.child_mm
+        .charge_initial(&os.budget, NULL_PAGE_PERM != PagePerm::NONE)
+        .map_err(|err| mm_charge_to_vm_error(os, parent_pid, "fork", err))?;
     let linker = os.linker();
     let (mut child_store, store_id) = new_process_store(os, 0, 0);
     let pages = parent_mem.size(parent_store);
@@ -195,9 +201,15 @@ async fn build_fork_child(
 
     if let Some(dyn_snap) = snap.dyn_snap.take() {
         let mut touched_pages = Vec::new();
-        for p_idx in 0..pages {
-            if dyn_snap.page_may_be_touched_by_instantiation(p_idx) {
-                touched_pages.push(p_idx);
+        for &(addr, len, _) in &held {
+            let mut cur = addr;
+            let end = addr.saturating_add(len);
+            while cur < end {
+                let p_idx = cur / WASM_PAGE_SIZE;
+                if dyn_snap.page_may_be_touched_by_instantiation(p_idx) {
+                    touched_pages.push(p_idx);
+                }
+                cur = cur.saturating_add(WASM_PAGE_SIZE);
             }
         }
         let child_dyn = instantiate_dynamic_child_for_fork(
@@ -289,17 +301,29 @@ pub(crate) async fn clone_forked_process(
     let parent_fiber_id = match spawn_parent_rewind_fiber(&mut parent_vm, parent_tid) {
         Ok(fid) => fid,
         Err(VmError::Bug(bug)) => return Err(bug),
+        Err(VmError::OomKill(diag)) => {
+            os.trigger_oom_kill(*diag);
+            drop(parent_vm);
+            return Ok(PostStep::ProcessExited { pid1_exited: true });
+        }
         Err(VmError::Guest(fault)) => {
             return finish_process(os, parent_vm, i32::from(fault.termination_signal())).await;
         }
     };
 
     let parent_mem = parent_vm.memory;
-    let child = match build_fork_child(os, &parent_vm.store, parent_mem, &mut snap).await {
+    let child = match build_fork_child(os, parent_pid, &parent_vm.store, parent_mem, &mut snap).await
+    {
         Ok(v) => v,
         Err(VmError::Bug(bug)) => {
             parent_vm.store.abort_task_fiber(parent_fiber_id);
             return Err(bug);
+        }
+        Err(VmError::OomKill(diag)) => {
+            parent_vm.store.abort_task_fiber(parent_fiber_id);
+            os.trigger_oom_kill(*diag);
+            drop(parent_vm);
+            return Ok(PostStep::ProcessExited { pid1_exited: true });
         }
         Err(VmError::Guest(fault)) => {
             parent_vm.update_thread_rewind(parent_tid, parent_fiber_id, snap.sp_i64);

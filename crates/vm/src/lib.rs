@@ -51,12 +51,14 @@ pub use epoch::{
     HostYieldOutcome, MAX_SLICE_TICKS, duration_to_slice_ticks, slice_ticks_to_duration,
 };
 pub use error::{
-    DEADLOCK_EXIT_CODE, GuestFault, KernelBug, KernelError, OsOutcome, RunOutput, VmInputEvent,
-    VmRunConfig,
+    DEADLOCK_EXIT_CODE, GuestFault, KernelBug, KernelError, OOM_KILLED_EXIT_CODE, OsOutcome,
+    RunOutput, VmInputEvent, VmRunConfig,
 };
 pub use fault::trap_to_signal;
 pub use host::{Host, default_worker_count};
-pub use host_limits::{HOST_MAPPINGS_RESERVED, MappingShortfall, mapping_shortfall};
+pub use host_limits::{
+    HOST_MAPPINGS_RESERVED, MappingShortfall, mapping_shortfall, mapping_shortfall_with_vma_cap,
+};
 pub use loader::{extract_target_header, validate_v2_module};
 pub use memory::AddressSpaceStats;
 pub use metrics::{KernelLockGuard, SchedulerMetrics};
@@ -65,6 +67,8 @@ pub use os::{DEFAULT_OS_VCPUS, MAX_OS_VCPUS, Os, WasmOs};
 pub use run_queue::VmRunState;
 pub use state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 pub use wasmos_abi::{DEFAULT_TASK_SIZE, PAGE_SIZE};
+pub use wasmos_kernel::budget::{ChargeError, DEFAULT_MAX_VMAS_PER_OS, VMA_METADATA_BYTES};
 pub use wasmos_kernel::crash::{
     CrashFrame, CrashFrameKind, CrashLog, CrashReason, CrashReport, MAX_CRASH_REPORTS_PER_OS,
 };
+pub use wasmos_kernel::oom::{OomConsumer, OomDiagnosis, OomPolicy};

@@ -270,6 +270,10 @@ async fn intern_dladdr_string(
     ) {
         Ok((a, _)) => a,
         Err(VmError::Bug(bug)) => return Err(bug),
+        Err(VmError::OomKill(diag)) => {
+            os.trigger_oom_kill(*diag);
+            return Ok(Err(Errno::Enomem));
+        }
         Err(VmError::Guest(fault)) => return Ok(Err(fault.errno())),
     };
     if let Err(e) = write_guest(&mut proc_vm.store, mem, addr, &bytes) {

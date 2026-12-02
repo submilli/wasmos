@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::Notify;
+use wasmos_kernel::oom::OomDiagnosis;
 use wasmos_kernel::sched::{ProcRunState, ThreadState, VmSchedHook};
 use wasmos_kernel::state::KernelState;
 
@@ -185,10 +186,24 @@ impl OsRunQueue {
         (queued, max_q, g.running.len(), g.parked.len())
     }
 
-    /// Returns the recorded OS run outcome once PID 1 has exited or deadlock was detected.
+    /// Returns the recorded OS run outcome once PID 1 has exited, OOM-killed, or deadlocked.
     #[must_use]
     pub(crate) fn outcome(&self) -> Option<OsOutcome> {
-        self.lock_inner().outcome
+        self.lock_inner().outcome.clone()
+    }
+
+    /// Marks the OS terminated by `OomPolicy::KillOs`, recording `diag` as the outcome and waking
+    /// every vCPU and OS event task (`docs/arch.md` §6.4).
+    pub(crate) fn mark_oom_killed(&self, diag: OomDiagnosis) {
+        {
+            let mut g = self.lock_inner();
+            g.stopped = true;
+            if !matches!(g.outcome, Some(OsOutcome::OomKilled(_))) {
+                g.outcome = Some(OsOutcome::OomKilled(Box::new(diag)));
+            }
+            self.stopped.store(true, Ordering::Release);
+        }
+        self.wake_all_tasks();
     }
 
     #[must_use]

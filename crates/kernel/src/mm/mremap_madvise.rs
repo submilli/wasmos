@@ -36,6 +36,7 @@ impl AddressSpace {
 
         let mut cur = addr;
         let mut zero_ranges = Vec::new();
+        let mut decommits_none = false;
         while cur < end {
             let vma = self.vma_at(cur).ok_or(Errno::Enomem)?;
             let ov_end = vma.end().min(end);
@@ -62,10 +63,26 @@ impl AddressSpace {
                 MADV_POPULATE_WRITE if !vma.prot.contains_write() => return Err(Errno::Efault),
                 MADV_DONTNEED if is_anon_priv => {
                     zero_ranges.push((cur, ov_end.saturating_sub(cur)));
+                    if !vma.prot.is_committed() && vma.committed {
+                        decommits_none = true;
+                    }
                 }
                 _ => {}
             }
             cur = ov_end;
+        }
+
+        if decommits_none {
+            self.split_at_boundary(addr);
+            self.split_at_boundary(end);
+            for (_, vma) in self.vmas.range_mut(addr..end) {
+                let is_anon_priv = vma.sharing == VmaSharing::Private
+                    && matches!(vma.backing, VmaBacking::Anonymous);
+                if is_anon_priv && !vma.prot.is_committed() {
+                    vma.committed = false;
+                }
+            }
+            self.coalesce_range(addr, end);
         }
 
         let modifies_flags = matches!(
@@ -141,11 +158,13 @@ impl AddressSpace {
         }
 
         let rel_off = req.old_addr.saturating_sub(src_vma.start);
+        let old_committed = src_vma.committed;
         let new_backing = slice_backing_for_mremap(&src_vma.backing, rel_off, req.new_size, new_len);
         let mk_vma = |start: u64, backing: VmaBacking| Vma {
             start,
             len: new_len,
             prot: src_vma.prot,
+            committed: src_vma.prot.is_committed() || old_committed,
             sharing: src_vma.sharing,
             flags: src_vma.flags,
             backing,
@@ -179,6 +198,7 @@ impl AddressSpace {
             return Ok(MremapPlan {
                 old_start: req.old_addr,
                 old_len,
+                old_committed,
                 new_start: req.new_addr,
                 new_len,
                 copy_len: old_len.min(new_len),
@@ -196,6 +216,7 @@ impl AddressSpace {
             return Ok(MremapPlan {
                 old_start: req.old_addr,
                 old_len,
+                old_committed,
                 new_start,
                 new_len,
                 copy_len: old_len,
@@ -213,6 +234,7 @@ impl AddressSpace {
             return Ok(MremapPlan {
                 old_start: req.old_addr,
                 old_len,
+                old_committed,
                 new_start: req.old_addr,
                 new_len,
                 copy_len: 0,
@@ -229,6 +251,7 @@ impl AddressSpace {
                 return Ok(MremapPlan {
                     old_start: req.old_addr,
                     old_len,
+                    old_committed,
                     new_start: req.old_addr,
                     new_len,
                     copy_len: 0,
@@ -249,6 +272,7 @@ impl AddressSpace {
         Ok(MremapPlan {
             old_start: req.old_addr,
             old_len,
+            old_committed,
             new_start,
             new_len,
             copy_len: old_len,
@@ -280,12 +304,23 @@ impl AddressSpace {
         if plan.new_start == plan.old_start && plan.new_len == plan.old_len {
             return (plan.new_start, Vec::new());
         }
+        let insert_new = |mm: &mut Self, vma: Vma| {
+            if plan.new_len > plan.old_len && !vma.prot.is_committed() && plan.old_committed {
+                let mid = plan.new_start.saturating_add(plan.old_len);
+                let (head, mut tail) = vma.split_at(mid);
+                tail.committed = false;
+                mm.insert_and_coalesce(head);
+                mm.insert_and_coalesce(tail);
+            } else {
+                mm.insert_and_coalesce(vma);
+            }
+        };
         if plan.new_start == plan.old_start {
             let _ = self.remove_range(
                 plan.old_start,
                 plan.old_start.saturating_add(plan.old_len),
             );
-            self.insert_and_coalesce(plan.new_vma);
+            insert_new(self, plan.new_vma);
             return (plan.new_start, Vec::new());
         }
         if plan.replace_target {
@@ -293,13 +328,18 @@ impl AddressSpace {
             let _ = self.remove_range(plan.new_start, new_end);
             remove_interval(&mut self.unmapping, plan.new_start, plan.new_len);
         }
+        let old_end = plan.old_start.saturating_add(plan.old_len);
         if plan.remove_old {
-            let _ = self.remove_range(
-                plan.old_start,
-                plan.old_start.saturating_add(plan.old_len),
-            );
+            let _ = self.remove_range(plan.old_start, old_end);
+        } else if !plan.new_vma.prot.is_committed() {
+            self.split_at_boundary(plan.old_start);
+            self.split_at_boundary(old_end);
+            for (_, vma) in self.vmas.range_mut(plan.old_start..old_end) {
+                vma.committed = false;
+            }
+            self.coalesce_range(plan.old_start, old_end);
         }
-        self.insert_and_coalesce(plan.new_vma);
+        insert_new(self, plan.new_vma);
         (plan.new_start, Vec::new())
     }
 

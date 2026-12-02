@@ -19,6 +19,7 @@ use std::fmt;
 use wasmos_abi::Errno;
 use wasmos_kernel::crash::CrashReport;
 use wasmos_kernel::net::NetworkConfig;
+use wasmos_kernel::oom::OomDiagnosis;
 use wasmos_kernel::signal::SIGSEGV;
 use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::{BaseImage, BindMount};
@@ -28,11 +29,15 @@ use crate::metrics::SchedulerMetrics;
 /// CLI exit code for [`OsOutcome::Deadlocked`] (`docs/arch.md` §12.3; `docs/arch-plan.md` M2-09).
 pub const DEADLOCK_EXIT_CODE: i32 = 125;
 
-/// Exit outcome of a guest [`crate::Os`] run (`docs/arch.md` §4.8, §12.3; `docs/arch-plan.md`
-/// M2-09).
+/// CLI exit code for [`OsOutcome::OomKilled`] (`docs/arch.md` §6.4, §12.3; `docs/arch-plan.md`
+/// M3-05).
+pub const OOM_KILLED_EXIT_CODE: i32 = 137;
+
+/// Exit outcome of a guest [`crate::Os`] run (`docs/arch.md` §4.8, §6.4, §12.3; `docs/arch-plan.md`
+/// M2-09, M3-05).
 ///
 /// Nothing is reported as success (`Exited(0)`) unless PID 1 explicitly exited with status 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OsOutcome {
     /// PID 1 exited normally with the given exit status (`0..=255`).
     Exited(i32),
@@ -41,6 +46,8 @@ pub enum OsOutcome {
     /// No thread can ever run again: every live thread is blocked or stopped with no armed timer,
     /// no active host socket/FS waiter, and no live host event source (`docs/arch.md` §4.8).
     Deadlocked,
+    /// The OS exceeded its memory limit under `OomPolicy::KillOs` (`docs/arch.md` §6.4).
+    OomKilled(Box<OomDiagnosis>),
 }
 
 impl OsOutcome {
@@ -59,12 +66,14 @@ impl OsOutcome {
     /// - `Exited(code)` -> `code`
     /// - `Signaled(sig)` -> `128 + sig`
     /// - `Deadlocked` -> [`DEADLOCK_EXIT_CODE`] (`125`)
+    /// - `OomKilled(_)` -> [`OOM_KILLED_EXIT_CODE`] (`137`)
     #[must_use]
-    pub fn exit_code(self) -> i32 {
+    pub fn exit_code(&self) -> i32 {
         match self {
-            Self::Exited(code) => code,
-            Self::Signaled(sig) => 128_i32.saturating_add(i32::from(sig)),
+            Self::Exited(code) => *code,
+            Self::Signaled(sig) => 128_i32.saturating_add(i32::from(*sig)),
             Self::Deadlocked => DEADLOCK_EXIT_CODE,
+            Self::OomKilled(_) => OOM_KILLED_EXIT_CODE,
         }
     }
 }
@@ -75,6 +84,7 @@ impl fmt::Display for OsOutcome {
             Self::Exited(code) => write!(f, "exited({code})"),
             Self::Signaled(sig) => write!(f, "signaled({sig})"),
             Self::Deadlocked => write!(f, "deadlocked"),
+            Self::OomKilled(diag) => write!(f, "oom-killed({diag})"),
         }
     }
 }
@@ -285,6 +295,8 @@ pub struct RunOutput {
     pub crashes: Vec<CrashReport>,
     /// Final per-OS scheduler and kernel-lock metrics snapshot (`docs/arch-plan.md` M2-11).
     pub scheduler_metrics: SchedulerMetrics,
+    /// Number of times a memory charge hit the OS limit during this run (`docs/arch.md` §6.4).
+    pub oom_count: u64,
 }
 
 impl RunOutput {

@@ -82,7 +82,17 @@ fn for_each_run(
 /// Gives every page of the range `access`, keeping what committed pages hold. A page that holds
 /// nothing is committed (zero-filled) if it gets access and left alone if it gets none.
 fn set_access(pages: &Reservation, start: usize, len: usize, access: Access) -> Result<(), Errno> {
-    for_each_run(pages, start, len, |offset, run, state| {
+    let eff_len = if access == Access::None {
+        let hw = pages.committed_high_water();
+        let end = start.checked_add(len).ok_or(Errno::Efault)?.min(hw);
+        if end <= start {
+            return Ok(());
+        }
+        end.saturating_sub(start)
+    } else {
+        len
+    };
+    for_each_run(pages, start, eff_len, |offset, run, state| {
         let res = match state {
             PageState::Reserved if access == Access::None => Ok(()),
             PageState::Reserved => pages.commit(offset, run, access),
@@ -96,9 +106,15 @@ fn set_access(pages: &Reservation, start: usize, len: usize, access: Access) -> 
 /// Returns every committed page of the range to the host. A range that holds nothing costs no
 /// host call.
 fn discard(pages: &Reservation, start: usize, len: usize) -> Result<(), Errno> {
+    let hw = pages.committed_high_water();
+    let end = start.checked_add(len).ok_or(Errno::Efault)?.min(hw);
+    if end <= start {
+        return Ok(());
+    }
+    let eff_len = end.saturating_sub(start);
     let mut first: Option<usize> = None;
     let mut last_end = start;
-    for_each_run(pages, start, len, |offset, run, state| {
+    for_each_run(pages, start, eff_len, |offset, run, state| {
         if matches!(state, PageState::Committed(_)) {
             first.get_or_insert(offset);
             last_end = offset.saturating_add(run);
@@ -119,6 +135,10 @@ pub(crate) fn committed_runs(pages: &Reservation, start: u64, end: u64) -> Vec<(
     let (Ok(s), Ok(e)) = (usize::try_from(start), usize::try_from(end)) else {
         return Vec::new();
     };
+    let e = e.min(pages.committed_high_water());
+    if e <= s {
+        return Vec::new();
+    }
     let mut runs = Vec::new();
     let _ = for_each_run(pages, s, e.saturating_sub(s), |offset, run, state| {
         if let PageState::Committed(access) = state {

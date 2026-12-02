@@ -12,9 +12,10 @@ use std::sync::Arc;
 
 use wasmos_abi::DYN_BASE;
 use wasmos_hostmem::Reservation;
-use wasmos_kernel::budget::MemoryBudget;
+use wasmos_kernel::budget::{ChargeError, MemoryBudget};
 use wasmos_kernel::dylink::DylinkMetadata;
-use wasmtime::{Func, Global, Instance, Module, ResourceLimiter, Table, Tag, TypedFunc};
+use wasmos_kernel::oom::OomDiagnosis;
+use wasmtime::{Func, Global, Instance, Module, ResourceLimiter, Store, Table, Tag, TypedFunc};
 
 use crate::os::Os;
 
@@ -56,6 +57,7 @@ pub(crate) struct StoreBudgetLimiter {
     limits: StoreResourceLimits,
     held_bytes: u64,
     pub(crate) allow_memory_grow: bool,
+    pending_oom_kill: Option<(u64, u64, u64, &'static str)>,
 }
 
 impl StoreBudgetLimiter {
@@ -70,6 +72,7 @@ impl StoreBudgetLimiter {
             limits,
             held_bytes: 0,
             allow_memory_grow: false,
+            pending_oom_kill: None,
         }
     }
 
@@ -77,6 +80,32 @@ impl StoreBudgetLimiter {
     pub(crate) const fn store_id(&self) -> u64 {
         self.store_id
     }
+
+    /// Takes any `KillOs` OOM trigger recorded by the last denied GC-heap or table growth.
+    pub(crate) fn take_oom_kill(&mut self) -> Option<(u64, u64, u64, &'static str)> {
+        self.pending_oom_kill.take()
+    }
+}
+
+/// Checks if `store`'s [`StoreBudgetLimiter`] recorded a `KillOs` OOM event during the last
+/// GC-heap or table growth, building an [`OomDiagnosis`] snapshot if so.
+pub(crate) fn take_store_oom_kill(store: &mut Store<StoreData>) -> Option<OomDiagnosis> {
+    let (requested, used, limit, op) = store.data_mut().limiter_mut().take_oom_kill()?;
+    let pid = store.data().pid();
+    let os = store.data().os();
+    let diag = match os.lock_kernel() {
+        Ok(k) => k.build_oom_diagnosis(pid, op, requested, used, limit),
+        Err(_) => OomDiagnosis {
+            pid,
+            process_name: String::from("<unknown>"),
+            operation: op.to_string(),
+            requested_bytes: requested,
+            used_bytes: used,
+            limit_bytes: limit,
+            largest_consumers: Vec::new(),
+        },
+    };
+    Some(diag)
 }
 
 impl Drop for StoreBudgetLimiter {
@@ -96,8 +125,19 @@ impl ResourceLimiter for StoreBudgetLimiter {
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
         let is_guest_linear_memory = maximum.is_none_or(|m| m > (1_usize << 32));
-        if !self.allow_memory_grow && is_guest_linear_memory {
-            return Ok(false);
+        if is_guest_linear_memory {
+            // Guest `memory.grow` is always disabled; kernel-managed `memory64` size is
+            // `TASK_SIZE` (only an address-space bound), and committed pages are charged by
+            // `AddressSpace` (`docs/arch.md` §6.2, §6.3; `docs/arch-plan.md` M3-05).
+            if !self.allow_memory_grow {
+                return Ok(false);
+            }
+            if let Some(max) = maximum {
+                if desired > max {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
         }
         if let Some(max) = maximum {
             if desired > max {
@@ -109,12 +149,21 @@ impl ResourceLimiter for StoreBudgetLimiter {
         let Some(delta) = des_u64.checked_sub(cur_u64) else {
             return Ok(true);
         };
-        if let Ok(guard) = self.budget.try_reserve(delta) {
-            std::mem::forget(guard);
-            self.held_bytes = self.held_bytes.saturating_add(delta);
-            Ok(true)
-        } else {
-            Ok(false)
+        match self.budget.try_charge_commit(delta, delta) {
+            Ok(guard) => {
+                std::mem::forget(guard);
+                self.held_bytes = self.held_bytes.saturating_add(delta);
+                Ok(true)
+            }
+            Err(ChargeError::KillOs {
+                requested,
+                used,
+                limit,
+            }) => {
+                self.pending_oom_kill = Some((requested, used, limit, "gc_heap_grow"));
+                Ok(false)
+            }
+            Err(ChargeError::ExceedsLimit | ChargeError::FailedLimit) => Ok(false),
         }
     }
 
@@ -138,12 +187,21 @@ impl ResourceLimiter for StoreBudgetLimiter {
         let Some(delta_bytes) = delta_elems.checked_mul(8) else {
             return Ok(false);
         };
-        if let Ok(guard) = self.budget.try_reserve(delta_bytes) {
-            std::mem::forget(guard);
-            self.held_bytes = self.held_bytes.saturating_add(delta_bytes);
-            Ok(true)
-        } else {
-            Ok(false)
+        match self.budget.try_charge_commit(delta_bytes, delta_bytes) {
+            Ok(guard) => {
+                std::mem::forget(guard);
+                self.held_bytes = self.held_bytes.saturating_add(delta_bytes);
+                Ok(true)
+            }
+            Err(ChargeError::KillOs {
+                requested,
+                used,
+                limit,
+            }) => {
+                self.pending_oom_kill = Some((requested, used, limit, "table_grow"));
+                Ok(false)
+            }
+            Err(ChargeError::ExceedsLimit | ChargeError::FailedLimit) => Ok(false),
         }
     }
 

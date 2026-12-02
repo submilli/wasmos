@@ -11,6 +11,7 @@ use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::clock::{Clock, HostClock};
 use wasmos_kernel::entropy::{Entropy, HostEntropy};
 use wasmos_kernel::net::{HostNetProvider, TokioHostNet};
+use wasmos_kernel::oom::OomPolicy;
 use wasmos_kernel::syscall::process::resolve_executable_or_shebang;
 use wasmos_kernel::vfs::{HostFs, ProcView, StdHostFs, Vfs};
 use wasmtime::Module;
@@ -232,6 +233,38 @@ impl WasmOs {
         &self.budget
     }
 
+    /// Configures the memory-limit policy for OS runs launched by this [`WasmOs`]
+    /// (`docs/arch.md` §6.4; default [`OomPolicy::KillOs`]).
+    #[must_use]
+    pub fn with_oom_policy(mut self, policy: OomPolicy) -> Self {
+        let limit = self.budget.limit();
+        let max_vmas = self.budget.max_vmas();
+        self.budget = MemoryBudget::with_config(limit, policy, max_vmas);
+        self
+    }
+
+    /// Returns the configured [`OomPolicy`].
+    #[must_use]
+    pub fn oom_policy(&self) -> OomPolicy {
+        self.budget.oom_policy()
+    }
+
+    /// Configures the maximum number of VMAs (host mappings) an OS may hold simultaneously
+    /// (`docs/arch.md` §6.2, Appendix D risk 8; default `DEFAULT_MAX_VMAS_PER_OS`).
+    #[must_use]
+    pub fn with_max_vmas(mut self, max_vmas: u64) -> Self {
+        let limit = self.budget.limit();
+        let policy = self.budget.oom_policy();
+        self.budget = MemoryBudget::with_config(limit, policy, max_vmas);
+        self
+    }
+
+    /// Returns the configured per-OS VMA cap.
+    #[must_use]
+    pub fn max_vmas(&self) -> u64 {
+        self.budget.max_vmas()
+    }
+
     /// Parse and validate the `submilli.target` section and compile (or hit the Host cache for)
     /// the Wasm module.
     pub fn compile(&self, wasm_bytes: &[u8]) -> Result<(Module, TargetHeader), KernelError> {
@@ -324,6 +357,8 @@ impl WasmOs {
             vcpu_count: self.vcpus.max(1),
             mem_total_bytes: self.budget.limit(),
             mem_used_bytes: 0,
+            mem_oom_count: 0,
+            mem_oom_kill_count: 0,
             uptime_secs: 0,
             procs: BTreeMap::new(),
         };

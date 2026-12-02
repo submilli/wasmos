@@ -40,6 +40,8 @@ fn empty_proc_view() -> ProcView {
         vcpu_count: 1,
         mem_total_bytes: 64 << 20,
         mem_used_bytes: 0,
+        mem_oom_count: 0,
+        mem_oom_kill_count: 0,
         uptime_secs: 0,
         procs: BTreeMap::new(),
     }
@@ -256,6 +258,7 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
             argv: vec!["/usr/bin/app".to_string(), "--serve".to_string()],
             env: vec!["RUST_LOG=info".to_string()],
             vm_size_bytes: 131_072,
+            vm_rss_bytes: 131_072,
             num_threads: 2,
             fds: vec![0, 1, 2],
         },
@@ -265,6 +268,8 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
         vcpu_count: 1,
         mem_total_bytes: 64 << 20, // 65536 kB
         mem_used_bytes: 16 << 20,  // 16384 kB -> 49152 kB free
+        mem_oom_count: 0,
+        mem_oom_kill_count: 0,
         uptime_secs: 1234,
         procs,
     };

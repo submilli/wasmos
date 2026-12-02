@@ -373,6 +373,7 @@ pub(super) async fn collect_needed_topological(
         let dep_mod = match os.compile_cached_arc(&dep_vec) {
             Ok(m) => m,
             Err(VmError::Bug(bug)) => return Err(VmError::Bug(bug)),
+            Err(VmError::OomKill(diag)) => return Err(VmError::OomKill(diag)),
             Err(VmError::Guest(_)) => {
                 return Err(GuestFault::enoexec(format!(
                     "Failed to compile shared library {dep_norm}"

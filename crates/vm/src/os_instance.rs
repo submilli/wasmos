@@ -21,6 +21,7 @@ use wasmos_kernel::crash::CrashFrame;
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::event::NetWakeQueue;
 use wasmos_kernel::net::SocketTaskRegistry;
+use wasmos_kernel::oom::{OomDiagnosis, OomPolicy};
 use wasmos_kernel::sched::ProcRunState;
 use wasmos_kernel::state::KernelState;
 use wasmtime::{Engine, Global, Linker, Memory, Module};
@@ -188,6 +189,30 @@ impl Os {
     #[must_use]
     pub fn budget(&self) -> &Arc<MemoryBudget> {
         &self.budget
+    }
+
+    /// Returns this OS instance's configured [`OomPolicy`].
+    #[must_use]
+    pub fn oom_policy(&self) -> OomPolicy {
+        self.budget.oom_policy()
+    }
+
+    /// Returns how many times a memory charge hit the OS limit (`docs/arch.md` §6.4).
+    #[must_use]
+    pub fn oom_count(&self) -> u64 {
+        self.budget.oom_count()
+    }
+
+    /// Returns how many times `OomPolicy::KillOs` terminated this OS.
+    #[must_use]
+    pub fn oom_kill_count(&self) -> u64 {
+        self.budget.oom_kill_count()
+    }
+
+    /// Ends the OS with [`crate::OsOutcome::OomKilled`] and interrupts every running vCPU.
+    pub(crate) fn trigger_oom_kill(&self, diag: OomDiagnosis) {
+        self.sched.mark_oom_killed(diag);
+        self.bump_epoch_for_shutdown();
     }
 
     /// Returns the exact number of undropped `wasmtime::Store` instances owned by this [`Os`]

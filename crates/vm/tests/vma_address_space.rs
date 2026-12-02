@@ -62,11 +62,12 @@ fn vm_mprotect_madvise_mremap_and_map_fixed_noreplace_are_live_vma_operations() 
     let pat_a = 0x1122_3344_5566_7788_i64;
     let pat_b = 0x2233_4455_6677_0899_i64;
 
-    // 1. Flat mode rejects PROT_EXEC mmap with -EACCES.
-    let _ = p.record_sys(
+    // 1. Sparse mode allows PROT_EXEC at >= DYN_BASE and rejects PROT_EXEC below DYN_BASE with -EACCES.
+    let rx_map = p.record_sys(
         "SYS_mmap",
         &[Arg::I64(0), Arg::U64(PAGE_SIZE), Arg::I32(rx), Arg::I32(anon_priv), Arg::I32(-1), Arg::I64(0)],
     );
+    let _ = p.record_sys("SYS_munmap", &[Arg::LocalI64(rx_map), Arg::U64(PAGE_SIZE)]);
 
     // 2. Map 2 pages, write sentinel, test mprotect validation & errors.
     let m1 = p.record_sys(
@@ -76,10 +77,10 @@ fn vm_mprotect_madvise_mremap_and_map_fixed_noreplace_are_live_vma_operations() 
     store_i64_at(&mut p, m1, 0, pat_a);
     store_i64_at(&mut p, m1, PAGE_SIZE, pat_b);
 
-    // Unaligned mprotect -> -EINVAL; PROT_EXEC in flat mode -> -EACCES; unmapped gap -> -ENOMEM.
+    // Unaligned mprotect -> -EINVAL; PROT_EXEC below DYN_BASE -> -EACCES; unmapped gap -> -ENOMEM.
     let bad_align = add_local_u64(&mut p, m1, 4096);
     let _ = p.record_sys("SYS_mprotect", &[Arg::LocalI64(bad_align), Arg::U64(PAGE_SIZE), Arg::I32(linux::PROT_READ)]);
-    let _ = p.record_sys("SYS_mprotect", &[Arg::LocalI64(m1), Arg::U64(PAGE_SIZE), Arg::I32(rx)]);
+    let _ = p.record_sys("SYS_mprotect", &[Arg::U64(PAGE_SIZE), Arg::U64(PAGE_SIZE), Arg::I32(rx)]);
     let unmapped = add_local_u64(&mut p, m1, PAGE_SIZE.saturating_mul(2));
     let _ = p.record_sys("SYS_mprotect", &[Arg::LocalI64(unmapped), Arg::U64(PAGE_SIZE), Arg::I32(linux::PROT_READ)]);
 
@@ -129,13 +130,16 @@ fn vm_mprotect_madvise_mremap_and_map_fixed_noreplace_are_live_vma_operations() 
     assert_eq!(out.exit_code, 0);
     let rets = decode_i64s(&out.stdout);
     let page_i64 = i64::try_from(PAGE_SIZE).unwrap_or(65_536);
-    let m1_val = rets.get(1).copied().unwrap_or(0);
+    let dyn_base_i64 = i64::try_from(wasmos_abi::DYN_BASE).unwrap_or(0);
+    let m1_val = rets.get(2).copied().unwrap_or(0);
+    assert_eq!(m1_val, dyn_base_i64);
     let free_val = m1_val.saturating_add(page_i64.saturating_mul(2));
     let cloned_val = m1_val.saturating_add(page_i64.saturating_mul(3));
     assert_eq!(
         rets,
         vec![
-            Errno::Eacces.to_syscall_ret(),
+            dyn_base_i64,
+            0,
             m1_val,
             Errno::Einval.to_syscall_ret(),
             Errno::Eacces.to_syscall_ret(),
@@ -287,16 +291,20 @@ fn architecture_guard_every_memory_syscall_routes_through_address_space_and_stub
         .unwrap_or_else(|e| panic!("read syscall/mm.rs: {e}"));
     let mm_ops = fs::read_to_string(root.join("crates/kernel/src/syscall/mm_ops.rs"))
         .unwrap_or_else(|e| panic!("read syscall/mm_ops.rs: {e}"));
-    for expected in ["p.mm.plan_brk(", "p.mm.validate_msync(", "p.mm.munmap(", "p.mm.plan_mmap("] {
+    let mm_combined = format!("{mm_sys}\n{mm_ops}");
+    for expected in [
+        "p.mm.plan_brk(",
+        "p.mm.validate_msync(",
+        "p.mm.munmap(",
+        "p.mm.plan_mmap(",
+        "p.mm.plan_mprotect(",
+        "p.mm.commit_mprotect(",
+        "p.mm.madvise(",
+        "p.mm.plan_mremap(",
+    ] {
         assert!(
-            mm_sys.contains(expected),
-            "syscall/mm.rs must route through `{expected}` (M3-01)"
-        );
-    }
-    for expected in ["p.mm.mprotect(", "p.mm.madvise(", "p.mm.plan_mremap("] {
-        assert!(
-            mm_ops.contains(expected),
-            "syscall/mm_ops.rs must route through `{expected}` (M3-01)"
+            mm_combined.contains(expected),
+            "syscall/mm{{,_ops}}.rs must route through `{expected}` (M3-01, M3-05)"
         );
     }
     assert!(

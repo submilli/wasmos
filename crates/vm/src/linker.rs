@@ -74,6 +74,10 @@ fn validate_exec_bytes(
     match os.compile_cached_arc(wasm_bytes) {
         Ok(_) => Ok(Ok(())),
         Err(VmError::Guest(fault)) => Ok(Err(fault.errno())),
+        Err(VmError::OomKill(diag)) => {
+            os.trigger_oom_kill(*diag);
+            Err(HostTrap::ControlUnwind)
+        }
         Err(VmError::Bug(bug)) => Err(HostTrap::KernelBug(bug.to_string())),
     }
 }
@@ -323,6 +327,10 @@ fn apply_syscall_control(
                 let mut kernel = lock_caller_kernel(os)?;
                 kernel.crashes.push(report);
             }
+            Err(HostTrap::ControlUnwind.into())
+        }
+        SyscallControl::OomKill(diag) => {
+            os.trigger_oom_kill(*diag);
             Err(HostTrap::ControlUnwind.into())
         }
     }

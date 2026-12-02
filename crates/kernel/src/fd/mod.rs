@@ -322,6 +322,7 @@ impl KernelState {
                     argv: p.argv.clone(),
                     env: p.env.clone(),
                     vm_size_bytes: p.mm.mapped_bytes().max(65_536),
+                    vm_rss_bytes: p.mm.committed_bytes().max(65_536),
                     num_threads: p.threads.len().max(1),
                     fds: p.fds.keys().copied().collect(),
                 },
@@ -332,6 +333,8 @@ impl KernelState {
             vcpu_count: self.vcpu_count.max(1),
             mem_total_bytes: self.budget.limit(),
             mem_used_bytes: self.budget.used(),
+            mem_oom_count: self.budget.oom_count(),
+            mem_oom_kill_count: self.budget.oom_kill_count(),
             uptime_secs: self.clock.monotonic_elapsed().as_secs(),
             procs,
         }

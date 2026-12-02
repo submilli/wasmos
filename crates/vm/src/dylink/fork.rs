@@ -378,6 +378,7 @@ async fn resolve_deferred_got_funcs(
                         .map_err(KernelBug::Engine)?;
                 }
                 Err(VmError::Bug(bug)) => return Err(VmError::Bug(bug)),
+                Err(VmError::OomKill(diag)) => return Err(VmError::OomKill(diag)),
                 Err(VmError::Guest(_)) => {}
             }
         }

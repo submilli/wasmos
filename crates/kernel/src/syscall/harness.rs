@@ -14,13 +14,14 @@ use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, kernel_block};
 use super::seam::{
     SyscallCtx, SyscallOutcome, begin_syscall, run_handler_step, run_import_step, run_syscall_step,
 };
-use crate::budget::{BudgetedVec, MemoryBudget};
+use crate::budget::{BudgetedVec, DEFAULT_MAX_VMAS_PER_OS, MemoryBudget};
 use crate::clock::FakeClock;
 use crate::entropy::DeterministicEntropy;
 use crate::event::{NetWakeQueue, WaitQueue};
 use crate::fd::{FdEntry, OpenFileKind};
 use crate::mem::{GuestMem, GuestMemExt, PagePerm, VecGuestMem};
 use crate::net::{NetSubsystem, NetworkConfig};
+use crate::oom::OomPolicy;
 use crate::signal::{SignalActions, SignalsV2};
 use crate::state::{
     FutexTable, KernelState, ProcRunState, ProcessEntry, ThreadEntry, ThreadState, TimerHeap,
@@ -55,7 +56,19 @@ impl SyscallHarness {
 
     #[must_use]
     pub fn new() -> Self {
-        let budget = MemoryBudget::new(32 << 20);
+        Self::with_budget_config(32 << 20, OomPolicy::KillOs, DEFAULT_MAX_VMAS_PER_OS, false)
+    }
+
+    /// Constructs a [`SyscallHarness`] with explicit memory limit, [`OomPolicy`], VMA cap, and
+    /// optional commit-accounting attached to PID 1's [`crate::mm::AddressSpace`].
+    #[must_use]
+    pub fn with_budget_config(
+        limit_bytes: u64,
+        policy: OomPolicy,
+        max_vmas: u64,
+        charge_mm: bool,
+    ) -> Self {
+        let budget = MemoryBudget::with_config(limit_bytes, policy, max_vmas);
         let fake_clock = Arc::new(FakeClock::new(1_700_000_000));
         let clock = Arc::clone(&fake_clock) as Arc<dyn crate::clock::Clock>;
         let mut vfs = Vfs::from_base_image(&BaseImage::new(), Arc::clone(&budget));
@@ -91,7 +104,7 @@ impl SyscallHarness {
             stdin_data: Vec::new(),
             stdin_pos: 0,
             stdout_buf: BudgetedVec::new(Arc::clone(&budget)),
-            stderr_buf: BudgetedVec::new(budget),
+            stderr_buf: BudgetedVec::new(Arc::clone(&budget)),
             live_out_tx: None,
             entropy: Arc::new(DeterministicEntropy::new(7)),
             sig2: SignalsV2::default(),
@@ -106,6 +119,11 @@ impl SyscallHarness {
             (1, FdEntry { ofd_id: out_ofd, cloexec: false }),
             (2, FdEntry { ofd_id: err_ofd, cloexec: false }),
         ]);
+
+        let mut mm = crate::mm::AddressSpace::new_flat(Self::INITIAL_BRK, DEFAULT_TASK_SIZE);
+        if charge_mm {
+            let _ = mm.charge_initial(&budget, false);
+        }
 
         let mut t1 = ThreadEntry::new(1, 1, Self::KB_ADDR);
         t1.state = ThreadState::Running;
@@ -125,7 +143,7 @@ impl SyscallHarness {
                 is_dynamic: false,
                 loaded_dsos: Vec::new(),
                 mem_id: 1,
-                mm: crate::mm::AddressSpace::new_flat(Self::INITIAL_BRK, DEFAULT_TASK_SIZE),
+                mm,
                 fds,
                 rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE,
                 cwd: "/".to_string(),

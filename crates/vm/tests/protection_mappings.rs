@@ -370,10 +370,9 @@ fn only_what_is_mapped_with_access_is_committed_and_munmap_returns_it() {
                 let (host, mapped) = committed_at_stage(&os, stage).await;
                 let extra_bytes = PAGE_SIZE.saturating_mul(extra);
                 assert_eq!(host, image.saturating_add(extra_bytes), "stage {stage}");
-                // Stage 6 holds content without access: the host keeps it, the mapping does
-                // not count it.
-                let with_access = if stage == 6 { 0 } else { extra_bytes };
-                assert_eq!(mapped, image_mapped.saturating_add(with_access), "stage {stage}");
+                // Stage 6 holds content without access: the host keeps it and commit accounting
+                // keeps it charged until unmapped or dropped with MADV_DONTNEED (M3-05).
+                assert_eq!(mapped, image_mapped.saturating_add(extra_bytes), "stage {stage}");
             }
             let _ = in_tx.send(VmInputEvent::Input(b"n\n".to_vec()));
             let _ = in_tx.send(VmInputEvent::Eof);

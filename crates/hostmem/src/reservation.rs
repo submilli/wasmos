@@ -42,6 +42,7 @@ pub struct Reservation {
     /// atomic with respect to other writers.
     writer: Mutex<()>,
     committed_pages: AtomicUsize,
+    committed_high_water_pages: AtomicUsize,
 }
 
 impl fmt::Debug for Reservation {
@@ -71,6 +72,7 @@ impl Reservation {
             backing,
             writer: Mutex::new(()),
             committed_pages: AtomicUsize::new(0),
+            committed_high_water_pages: AtomicUsize::new(0),
         })
     }
 
@@ -123,6 +125,20 @@ impl Reservation {
             .offset_of(self.committed_pages.load(Ordering::Relaxed))
     }
 
+    /// Upper bound (in bytes) past the highest page ever committed in this reservation.
+    ///
+    /// Every page at or above this offset is guaranteed to be [`PageState::Reserved`], allowing
+    /// scans over sparse `TASK_SIZE` reservations to stop early in O(1) when nothing above is
+    /// committed.
+    #[must_use]
+    pub fn committed_high_water(&self) -> usize {
+        if self.committed_pages.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        self.layout
+            .offset_of(self.committed_high_water_pages.load(Ordering::Acquire))
+    }
+
     /// Commits the reserved pages of `[offset, offset + len)` with `access`. They read as zeros.
     ///
     /// Fails with [`HostMemError::AlreadyCommitted`], changing nothing, if any page in the
@@ -146,7 +162,9 @@ impl Reservation {
         }
         let entry = PageState::Committed(access).to_entry();
         self.backing.update(pages.clone(), |_| entry);
-        self.committed_pages.fetch_add(pages.len(), Ordering::Relaxed);
+        self.committed_high_water_pages
+            .fetch_max(pages.end, Ordering::Release);
+        self.committed_pages.fetch_add(pages.len(), Ordering::Release);
         Ok(())
     }
 
@@ -188,7 +206,7 @@ impl Reservation {
             .decommit(self.layout.mapping_offset(offset), len)
             .map_err(host_err("decommit"))?;
         self.backing.update(pages, |_| 0);
-        self.committed_pages.fetch_sub(was_committed, Ordering::Relaxed);
+        self.committed_pages.fetch_sub(was_committed, Ordering::Release);
         Ok(())
     }
 

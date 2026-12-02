@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use wasmos_abi::linux::POLLIN;
 use wasmos_kernel::event::WaitQueue;
+use wasmos_kernel::oom::OomDiagnosis;
 use wasmos_kernel::state::{
     ExecRequest, KernelState, ProcRunState, ProcessEntry, SpawnPgid, SpawnRequest, SpawnSid,
 };
@@ -39,6 +40,12 @@ fn finish_exec_error(
     Ok(PostStep::Keep(old_proc_vm))
 }
 
+fn finish_exec_oom(os: &Os, diag: OomDiagnosis, old_proc_vm: Box<ProcessVm>) -> PostStep {
+    os.trigger_oom_kill(diag);
+    drop(old_proc_vm);
+    PostStep::ProcessExited { pid1_exited: true }
+}
+
 /// Replaces `old_proc_vm` with a brand-new [`ProcessVm`] owning a fresh `Store` (`SYS_execve`),
 /// building the entire replacement VM *before* tearing down the old one (`docs/arch.md` §3.3, §7.3;
 /// `docs/arch-plan.md` M1-10).
@@ -60,6 +67,7 @@ pub(crate) async fn exec_replace_process(
     let new_module = match os.resolve_compiled_module(&req.exe_path, &req.wasm_bytes) {
         Ok(m) => m,
         Err(VmError::Bug(bug)) => return Err(bug),
+        Err(VmError::OomKill(diag)) => return Ok(finish_exec_oom(os, *diag, old_proc_vm)),
         Err(VmError::Guest(fault)) => {
             return finish_exec_error(os, caller_tid, &fault, old_proc_vm);
         }
@@ -82,6 +90,7 @@ pub(crate) async fn exec_replace_process(
     {
         Ok(v) => v,
         Err(VmError::Bug(bug)) => return Err(bug),
+        Err(VmError::OomKill(diag)) => return Ok(finish_exec_oom(os, *diag, old_proc_vm)),
         Err(VmError::Guest(fault)) => {
             return finish_exec_error(os, caller_tid, &fault, old_proc_vm);
         }
@@ -92,7 +101,6 @@ pub(crate) async fn exec_replace_process(
     let is_dynamic = prepared.spawned.dyn_state.is_some();
     let new_loaded_dsos = prepared.loaded_dso_pairs();
     let kb_addr = prepared.spawned.kb_addr;
-    let new_mm = prepared.spawned.build_address_space(os.task_size());
     let old_mem = old_proc_vm.memory;
     let mut teardown =
         with_os_kernel_and_mem(os, &mut old_proc_vm.store, old_mem, |kernel, slice_mem| {
@@ -125,7 +133,7 @@ pub(crate) async fn exec_replace_process(
             None
         }
     };
-    let mut new_proc_vm = prepared.into_process_vm(os, pid, new_module);
+    let (mut new_proc_vm, new_mm) = prepared.into_process_vm(os, pid, new_module);
     if let Some((_, _, ref wq, ref done, ref done_sig, _)) = pending_old_teardown {
         new_proc_vm.set_exec_teardown_barrier(wq.clone(), Arc::clone(done), done_sig.clone());
     }
@@ -252,6 +260,11 @@ pub(crate) async fn spawn_new_process(
             os.lock_kernel()?.release_fd_table(fds);
             return Err(bug);
         }
+        Err(VmError::OomKill(diag)) => {
+            os.lock_kernel()?.release_fd_table(fds);
+            os.trigger_oom_kill(*diag);
+            return Ok(());
+        }
         Err(VmError::Guest(fault)) => {
             let mut k = os.lock_kernel()?;
             k.release_fd_table(fds);
@@ -280,6 +293,11 @@ pub(crate) async fn spawn_new_process(
             os.lock_kernel()?.release_fd_table(fds);
             return Err(bug);
         }
+        Err(VmError::OomKill(diag)) => {
+            os.lock_kernel()?.release_fd_table(fds);
+            os.trigger_oom_kill(*diag);
+            return Ok(());
+        }
         Err(VmError::Guest(fault)) => {
             let mut k = os.lock_kernel()?;
             k.release_fd_table(fds);
@@ -291,12 +309,11 @@ pub(crate) async fn spawn_new_process(
     let is_dynamic = prepared.spawned.dyn_state.is_some();
     let child_loaded_dsos = prepared.loaded_dso_pairs();
     let kb_addr = prepared.spawned.kb_addr;
-    let child_mm = prepared.spawned.build_address_space(os.task_size());
     let (child, mem_id) = {
         let mut k = os.lock_kernel()?;
         (k.alloc_task_id(), k.alloc_mem_id())
     };
-    let child_vm = prepared.into_process_vm(os, child, module);
+    let (child_vm, child_mm) = prepared.into_process_vm(os, child, module);
 
     let displaced = {
         let mut k = os.lock_kernel()?;

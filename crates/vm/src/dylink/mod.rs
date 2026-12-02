@@ -17,7 +17,8 @@ use std::sync::Arc;
 use wasmos_abi::kernel_block;
 use wasmos_kernel::dylink::{PreloadedDsoCache, parent_dir_of, parse_dylink0};
 use wasmos_kernel::entropy::Entropy;
-use wasmos_kernel::mm::KernelVmaKind;
+use wasmos_kernel::mem::PagePerm;
+use wasmos_kernel::mm::{AddressSpace, AddressSpaceMode, KernelVmaKind, NULL_PAGE_PERM};
 use wasmtime::{
     Global, GlobalType, Linker, Memory, Module, Mutability, Ref, RefType, Store, Table, TableType,
     TypedFunc, Val, ValType,
@@ -30,7 +31,7 @@ use crate::fault::{VmResult, classify_resource_error, classify_wasm_exec_error};
 use crate::loader::{SpawnedImage, write_initial_stack};
 use crate::memory::{
     FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, alloc_kernel_vma, allocate_image_memory,
-    build_initial_image_regions, bytes_to_pages, init_kernel_block_at,
+    build_initial_image_regions, bytes_to_pages, init_kernel_block_at, mm_charge_to_vm_error,
 };
 use crate::os::Os;
 use crate::process_vm::ProcessVm;
@@ -318,6 +319,22 @@ pub(crate) async fn spawn_dynamic_image(
     .await?;
 
     let layout = plan_dynamic_image_layout(discovered, aux_pages);
+    let initial_regions = build_initial_image_regions(
+        layout.stack_high,
+        Some(layout.stack_guard),
+        (layout.aux_page_base, layout.aux_bytes),
+        layout.frame_buf_page,
+        layout.brk_start,
+    );
+    let mut initial_mm = AddressSpace::from_initial_regions(
+        AddressSpaceMode::Sparse,
+        &initial_regions,
+        layout.brk_start,
+        os.task_size(),
+    );
+    initial_mm
+        .charge_initial(&os.budget, NULL_PAGE_PERM != PagePerm::NONE)
+        .map_err(|err| mm_charge_to_vm_error(os, lookup_pid, "exec", err))?;
     let mem = allocate_image_memory(store, layout.init_pages)?;
     instantiate_dynamic_image(
         &*os.entropy,
@@ -325,6 +342,7 @@ pub(crate) async fn spawn_dynamic_image(
         store,
         mem,
         layout,
+        initial_mm,
         (ld_library_path, exe_dir),
         argv,
         env,
@@ -339,6 +357,7 @@ async fn instantiate_dynamic_image(
     store: &mut Store<StoreData>,
     mem: Memory,
     layout: DynamicImageLayout,
+    mm: AddressSpace,
     (ld_library_path, exe_dir): (String, String),
     argv: &[&str],
     env: &[&str],
@@ -423,13 +442,6 @@ async fn instantiate_dynamic_image(
         .map(|m| m.instance)
         .ok_or_else(|| GuestFault::missing_export("_start"))?;
 
-    let initial_regions = build_initial_image_regions(
-        layout.stack_high,
-        Some(layout.stack_guard),
-        (layout.aux_page_base, layout.aux_bytes),
-        layout.frame_buf_page,
-        layout.brk_start,
-    );
     Ok(SpawnedImage {
         memory: mem,
         instance: main_instance,
@@ -439,8 +451,7 @@ async fn instantiate_dynamic_image(
         saved_sp: sp_i64,
         kb_addr,
         dso_tls_bases,
-        brk_start: layout.brk_start,
-        initial_regions,
+        mm,
         dyn_state: Some(dyn_state),
     })
 }

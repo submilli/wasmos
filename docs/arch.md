@@ -370,7 +370,7 @@ The engine also allocates its own storage, the GC heap of a Store, through the m
 
 Protection changes are safe from races because only the owning process can change its own address space, and it does so while its VM is held by one vCPU.
 
-What is left of **flat mode**, the bring-up state: mappings are placed compactly above the heap instead of at or above `DYN_BASE`, `PROT_EXEC` mappings are refused, and accounting is by extent. The size of the memory, which is the bound compiled code checks, grows to cover the highest mapping and is what the budget is charged for; it never shrinks, so `munmap` returns pages to the host but not yet bytes to the budget. Commit accounting ([6.3](#63-what-is-charged)) replaces this, and with it the placement becomes sparse.
+Process memories run in **sparse mode** with **commit accounting** ([6.3](#63-what-is-charged)): a process linear memory's Wasm size is `TASK_SIZE` (an address-space bound only, uncharged), non-fixed mappings are placed at or above `DYN_BASE`, `PROT_EXEC` mappings are permitted at or above `DYN_BASE`, and committed pages are charged on map and released immediately on unmap or `MADV_DONTNEED` of `PROT_NONE` pages. Each OS also charges VMA metadata (`VMA_METADATA_BYTES`) and enforces a per-OS VMA cap (`DEFAULT_MAX_VMAS_PER_OS = 16_384`, returning `ENOMEM` at the cap) so free `PROT_NONE` reservations cannot exhaust host mappings (`vm.max_map_count`, Appendix D risk 8).
 
 ### 6.3 What is charged
 

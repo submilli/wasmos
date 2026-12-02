@@ -1,16 +1,46 @@
-//! Engine-free `mprotect`, `madvise`, `mremap` syscall handlers, flat-mode capacity helpers, and
-//! the helpers that carry a change of the address space into page protection
-//! (`docs/arch.md` §6; `docs/abi.md` §3; `docs/arch-plan.md` M3-01, M3-04).
+//! Engine-free `mprotect`, `madvise`, `mremap` syscall handlers, commit-accounting charge helpers,
+//! and the helpers that carry a change of the address space into page protection
+//! (`docs/arch.md` §6; `docs/abi.md` §3; `docs/arch-plan.md` M3-01, M3-04, M3-05).
 
 #![forbid(unsafe_code)]
 
 use wasmos_abi::{Errno, PAGE_SHIFT};
 
+use super::super::fs_async::{AsyncFsStep, poll_pending_fs_op, run_host_fs_op};
 use super::super::seam::{SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome};
+use crate::budget::{ChargeError, VMA_METADATA_BYTES};
 use crate::mem::{GuestMem, PagePerm};
 use crate::mm::{
-    MremapPlan, MremapRequest, bytes_to_pages_checked, extract_munmap_bind_flushes, page_align_up,
+    MmChargeError, MremapPlan, MremapRequest, bytes_to_pages_checked, extract_munmap_bind_flushes,
+    next_msync_bind_chunk,
 };
+use crate::vfs::HostFsResult;
+
+/// Translates an [`MmChargeError`] into either the caller's `ENOMEM`-equivalent outcome or
+/// [`SyscallControl::OomKill`] carrying an [`crate::oom::OomDiagnosis`].
+pub(super) fn mm_charge_outcome(
+    ctx: &SyscallCtx<'_>,
+    op: &str,
+    err: MmChargeError,
+    enomem_outcome: SyscallOutcome,
+) -> SyscallOutcome {
+    match err {
+        MmChargeError::VmaCap
+        | MmChargeError::Budget(ChargeError::ExceedsLimit | ChargeError::FailedLimit) => {
+            enomem_outcome
+        }
+        MmChargeError::Budget(ChargeError::KillOs {
+            requested,
+            used,
+            limit,
+        }) => {
+            let diag = ctx
+                .kernel
+                .build_oom_diagnosis(ctx.pid, op, requested, used, limit);
+            SyscallOutcome::Control(SyscallControl::OomKill(Box::new(diag)))
+        }
+    }
+}
 
 /// Brings the pages of `[start, end)` back in step with the caller's address space
 /// (`docs/arch.md` §6.2): mapped pages get their mapping's protection, unmapped ones are
@@ -24,7 +54,7 @@ pub(super) fn mirror(ctx: &mut SyscallCtx<'_>, start: u64, end: u64) -> Result<(
 /// start and zeros after it, with the access `perm`.
 ///
 /// Whatever the range held is discarded first, so a mapping never shows what an earlier one
-/// left behind. A mapping without content and without access needs no page at all.
+/// left behind. A mapping without non-empty content and without access needs no page at all.
 pub(super) fn back_new_mapping(
     mem: &mut dyn GuestMem,
     start: u64,
@@ -33,14 +63,14 @@ pub(super) fn back_new_mapping(
     content: Option<&[u8]>,
 ) -> Result<(), Errno> {
     mem.discard_pages(start, len)?;
-    if let Some(bytes) = content {
+    if let Some(bytes) = content.filter(|b| !b.is_empty()) {
         mem.protect_pages(start, len, PagePerm::RW)?;
         mem.copy_out(start, bytes)?;
     }
     mem.protect_pages(start, len, perm)
 }
 
-/// Ensures flat linear memory extends at least to `needed_end`, yielding
+/// Ensures linear memory extends at least to `needed_end`, yielding
 /// [`SyscallControl::GrowMemory`] when the [`GuestMem`] cannot grow inline.
 pub(super) fn ensure_flat_capacity(
     ctx: &mut SyscallCtx<'_>,
@@ -73,27 +103,61 @@ pub(super) fn ensure_flat_capacity(
 }
 
 /// `SYS_mprotect` (`nr = 226`) — validates alignment, coverage, permissions, and `PROT_EXEC`
-/// policy, updates and coalesces VMAs in [`crate::mm::AddressSpace`], and gives the pages the
-/// new protection. Pages set to `PROT_NONE` keep what they hold.
+/// policy, charges any newly committed pages and split VMAs, updates and coalesces VMAs in
+/// [`crate::mm::AddressSpace`], and gives the pages the new protection. Pages set to `PROT_NONE`
+/// keep what they hold and stay charged until unmapped or dropped via `MADV_DONTNEED`.
 pub fn sys_mprotect(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64, prot: i32) -> SyscallOutcome {
-    let res = ctx
+    let plan = match ctx
         .kernel
-        .active_proc_mut()
-        .and_then(|p| p.mm.mprotect(addr, len, prot));
-    if let Err(e) = res {
-        return SyscallOutcome::err(e);
+        .active_proc()
+        .and_then(|p| p.mm.plan_mprotect(addr, len, prot))
+    {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return SyscallOutcome::ok(0),
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    let vma_bytes = plan.vma_delta.saturating_mul(VMA_METADATA_BYTES);
+    let charge_bytes = plan.commit_delta.saturating_add(vma_bytes);
+    let resv = match ctx.kernel.active_proc() {
+        Ok(p) => match p.mm.reserve_delta(plan.vma_delta, charge_bytes, charge_bytes) {
+            Ok(r) => r,
+            Err(err) => {
+                return mm_charge_outcome(ctx, "mprotect", err, SyscallOutcome::err(Errno::Enomem));
+            }
+        },
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    if let Ok(p) = ctx.kernel.active_proc_mut() {
+        p.mm.commit_mprotect(plan);
+        p.mm.absorb_and_reconcile(resv);
     }
-    let end = page_align_up(len).map_or(u64::MAX, |l| addr.saturating_add(l));
     // If the host cannot grant the access, the pages are left with less than the mapping
     // allows: a later touch faults, which is the safe way round.
-    SyscallOutcome::from_result(mirror(ctx, addr, end).map(|()| 0).map_err(|_| Errno::Enomem))
+    SyscallOutcome::from_result(
+        mirror(ctx, plan.start, plan.end)
+            .map(|()| 0)
+            .map_err(|_| Errno::Enomem),
+    )
 }
 
 /// `SYS_madvise` (`nr = 233`) — validates advice and VMA coverage, records VMA flags
 /// (`MADV_DONTFORK`, `MADV_WIPEONFORK`, access hints), and on `MADV_DONTNEED` gives the pages of
-/// private anonymous mappings back to the host, whatever their protection. They read as zeros
-/// afterwards.
+/// private anonymous mappings back to the host, releasing committed budget for `PROT_NONE` pages.
 pub fn sys_madvise(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64, advice: i32) -> SyscallOutcome {
+    let vma_delta = match ctx.kernel.active_proc() {
+        Ok(p) => p.mm.predict_madvise_vma_delta(addr, len, advice),
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    let vma_bytes = vma_delta.saturating_mul(VMA_METADATA_BYTES);
+    let resv = match ctx.kernel.active_proc() {
+        Ok(p) => match p.mm.reserve_delta(vma_delta, vma_bytes, vma_bytes) {
+            Ok(r) => r,
+            Err(err) => {
+                return mm_charge_outcome(ctx, "madvise", err, SyscallOutcome::err(Errno::Enomem));
+            }
+        },
+        Err(e) => return SyscallOutcome::err(e),
+    };
     let plan = match ctx
         .kernel
         .active_proc_mut()
@@ -109,8 +173,14 @@ pub fn sys_madvise(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64, advice: i32) -
         }
         let dropped = ctx.mem.discard_pages(z_start, z_end.saturating_sub(z_start));
         if let Err(e) = dropped.and_then(|()| mirror(ctx, z_start, z_end)) {
+            if let Ok(p) = ctx.kernel.active_proc_mut() {
+                p.mm.absorb_and_reconcile(resv);
+            }
             return SyscallOutcome::err(e);
         }
+    }
+    if let Ok(p) = ctx.kernel.active_proc_mut() {
+        p.mm.absorb_and_reconcile(resv);
     }
     SyscallOutcome::ok(0)
 }
@@ -121,15 +191,30 @@ pub fn sys_madvise(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64, advice: i32) -
 /// made readable and the destination writable for the copy. [`mirror`] then gives both ranges
 /// the protection the address space ends up with.
 fn move_mapping_content(mem: &mut dyn GuestMem, plan: &MremapPlan) -> Result<(), Errno> {
-    back_new_mapping(mem, plan.new_start, plan.new_len, PagePerm::RW, None)?;
-    if PagePerm::from(plan.new_vma.prot) == PagePerm::NONE {
-        mem.protect_pages(plan.old_start, plan.old_len, PagePerm::RO)?;
+    let dest_perm = PagePerm::from(plan.new_vma.prot);
+    if dest_perm == PagePerm::NONE && !plan.old_committed {
+        return mem.discard_pages(plan.new_start, plan.new_len);
     }
-    mem.copy_within(plan.old_start, plan.new_start, plan.copy_len)
+    let back_len = if dest_perm == PagePerm::NONE {
+        plan.copy_len
+    } else {
+        plan.new_len
+    };
+    mem.discard_pages(plan.new_start, plan.new_len)?;
+    if back_len > 0 {
+        mem.protect_pages(plan.new_start, back_len, PagePerm::RW)?;
+    }
+    if plan.copy_len > 0 {
+        if dest_perm == PagePerm::NONE {
+            mem.protect_pages(plan.old_start, plan.old_len, PagePerm::RO)?;
+        }
+        mem.copy_within(plan.old_start, plan.new_start, plan.copy_len)?;
+    }
+    Ok(())
 }
 
 /// `SYS_mremap` (`nr = 216`) — supports in-place shrink/grow, `MREMAP_MAYMOVE`, `MREMAP_FIXED`,
-/// and `MREMAP_DONTUNMAP` over [`crate::mm::AddressSpace`].
+/// and `MREMAP_DONTUNMAP` over [`crate::mm::AddressSpace`] with commit and VMA accounting.
 pub fn sys_mremap(
     ctx: &mut SyscallCtx<'_>,
     old_addr: u64,
@@ -148,9 +233,12 @@ pub fn sys_mremap(
         flags,
         new_addr,
     };
-    let (pid, plan) = match ctx.kernel.active_proc() {
+    let (pid, plan, charge) = match ctx.kernel.active_proc() {
         Ok(p) => match p.mm.plan_mremap(req) {
-            Ok(plan) => (p.pid, plan),
+            Ok(plan) => {
+                let charge = p.mm.predict_mremap_charge(&plan);
+                (p.pid, plan, charge)
+            }
             Err(e) => return SyscallOutcome::err(e),
         },
         Err(e) => return SyscallOutcome::err(e),
@@ -158,6 +246,16 @@ pub fn sys_mremap(
 
     let (old_start, old_end) = (plan.old_start, plan.old_start.saturating_add(plan.old_len));
     let (new_start, new_end) = (plan.new_start, plan.new_start.saturating_add(plan.new_len));
+    let (vma_delta, byte_delta, request_total) = charge;
+    let resv = match ctx.kernel.active_proc() {
+        Ok(p) => match p.mm.reserve_delta(vma_delta, byte_delta, request_total) {
+            Ok(r) => r,
+            Err(err) => {
+                return mm_charge_outcome(ctx, "mremap", err, SyscallOutcome::err(Errno::Enomem));
+            }
+        },
+        Err(e) => return SyscallOutcome::err(e),
+    };
     if let Err(out) = ensure_flat_capacity(ctx, new_end) {
         return out;
     }
@@ -176,7 +274,11 @@ pub fn sys_mremap(
     // `MREMAP_DONTUNMAP` keeps the old range mapped but empty.
     let empties_old = moves && !plan.remove_old;
     let (ret_addr, shrink_flushes) = match ctx.kernel.active_proc_mut() {
-        Ok(p) => p.mm.commit_mremap(plan),
+        Ok(p) => {
+            let res = p.mm.commit_mremap(plan);
+            p.mm.absorb_and_reconcile(resv);
+            res
+        }
         Err(e) => return SyscallOutcome::err(e),
     };
     if replace_target {
@@ -188,7 +290,9 @@ pub fn sys_mremap(
         let _ = extract_munmap_bind_flushes(ctx.kernel, ctx.mem, shrink_flushes);
     }
     if empties_old {
-        let _ = ctx.mem.discard_pages(old_start, old_end.saturating_sub(old_start));
+        let _ = ctx
+            .mem
+            .discard_pages(old_start, old_end.saturating_sub(old_start));
     }
     // The old range covers an in-place shrink (its tail is discarded); the new range covers an
     // in-place growth (its tail gets pages) and the target of a move.
@@ -197,4 +301,81 @@ pub fn sys_mremap(
         return SyscallOutcome::err(e);
     }
     SyscallOutcome::ok(i64::try_from(ret_addr).unwrap_or(0))
+}
+
+/// `SYS_msync` (`nr = 227`).
+pub fn sys_msync(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64, flags: i32) -> SyscallOutcome {
+    if let Some(step) = poll_pending_fs_op(ctx) {
+        match step {
+            AsyncFsStep::Blocked => return SyscallOutcome::Block,
+            AsyncFsStep::Ready(Ok(_)) => {}
+            AsyncFsStep::Ready(Err(e)) => {
+                ctx.set_block_state(SyscallBlockState::Fresh);
+                ctx.kernel.clear_fs_async_tid(ctx.tid);
+                return SyscallOutcome::err(e);
+            }
+        }
+    }
+    let is_initial = !matches!(ctx.block_state(), SyscallBlockState::PartialTransfer { .. });
+    let pid = match ctx.kernel.active_proc() {
+        Ok(p) => {
+            if is_initial {
+                if let Err(e) = p.mm.validate_msync(addr, len, flags) {
+                    ctx.set_block_state(SyscallBlockState::Fresh);
+                    ctx.kernel.clear_fs_async_tid(ctx.tid);
+                    return SyscallOutcome::err(e);
+                }
+            }
+            p.pid
+        }
+        Err(e) => {
+            ctx.set_block_state(SyscallBlockState::Fresh);
+            ctx.kernel.clear_fs_async_tid(ctx.tid);
+            return SyscallOutcome::err(e);
+        }
+    };
+    if len == 0 {
+        ctx.set_block_state(SyscallBlockState::Fresh);
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
+        return SyscallOutcome::ok(0);
+    }
+    let mut cursor = match ctx.block_state() {
+        SyscallBlockState::PartialTransfer { transferred } => {
+            u64::try_from(transferred).unwrap_or(u64::MAX)
+        }
+        _ => 0,
+    };
+    loop {
+        match next_msync_bind_chunk(ctx.kernel, ctx.mem, pid, addr, len, cursor) {
+            Ok(Some((chunk, next_cursor))) => {
+                cursor = next_cursor;
+                ctx.set_block_state(SyscallBlockState::PartialTransfer {
+                    transferred: usize::try_from(cursor).unwrap_or(usize::MAX),
+                });
+                ctx.kernel.fs_async.set_msync_pid(ctx.tid, pid);
+                match run_host_fs_op(ctx, move || {
+                    chunk.execute()?;
+                    Ok(HostFsResult::Unit)
+                }) {
+                    AsyncFsStep::Blocked => return SyscallOutcome::Block,
+                    AsyncFsStep::Ready(Ok(_)) => {}
+                    AsyncFsStep::Ready(Err(e)) => {
+                        ctx.set_block_state(SyscallBlockState::Fresh);
+                        ctx.kernel.clear_fs_async_tid(ctx.tid);
+                        return SyscallOutcome::err(e);
+                    }
+                }
+            }
+            Ok(None) => {
+                ctx.set_block_state(SyscallBlockState::Fresh);
+                ctx.kernel.clear_fs_async_tid(ctx.tid);
+                return SyscallOutcome::ok(0);
+            }
+            Err(e) => {
+                ctx.set_block_state(SyscallBlockState::Fresh);
+                ctx.kernel.clear_fs_async_tid(ctx.tid);
+                return SyscallOutcome::err(e);
+            }
+        }
+    }
 }

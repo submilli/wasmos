@@ -120,6 +120,11 @@ impl Vfs {
         self.overlay.set_clock(clock);
     }
 
+    #[must_use]
+    pub fn tmpfs_used_bytes(&self) -> u64 {
+        self.overlay.owned_bytes()
+    }
+
     pub fn add_bind_mount(&mut self, guest_path: &str, host_root: PathBuf, read_only: bool) {
         let norm = normalize_lexical(guest_path);
         self.overlay.ensure_dir_chain(&norm);

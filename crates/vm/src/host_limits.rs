@@ -37,13 +37,34 @@ pub fn mapping_shortfall(host_limit: u64, memory_limit: u64) -> Option<MappingSh
     })
 }
 
+/// Compares a host limit with the worst case of an OS limited to `memory_limit` bytes and
+/// `max_vmas` VMAs.
+#[must_use]
+pub fn mapping_shortfall_with_vma_cap(
+    host_limit: u64,
+    memory_limit: u64,
+    max_vmas: u64,
+) -> Option<MappingShortfall> {
+    let worst_case = (memory_limit / PAGE_SIZE)
+        .min(max_vmas)
+        .saturating_add(HOST_MAPPINGS_RESERVED);
+    (worst_case > host_limit).then_some(MappingShortfall {
+        host_limit,
+        worst_case,
+    })
+}
+
 impl WasmOs {
     /// Returns how far the host's limit on mappings falls short of what this OS can need, or
     /// `None` if it is enough or the host has no such limit. Running short is not fatal: the
     /// guest request that would exceed the limit fails with `ENOMEM`.
     #[must_use]
     pub fn host_mapping_shortfall(&self) -> Option<MappingShortfall> {
-        mapping_shortfall(wasmos_hostmem::host_mapping_limit()?, self.budget().limit())
+        mapping_shortfall_with_vma_cap(
+            wasmos_hostmem::host_mapping_limit()?,
+            self.budget().limit(),
+            self.budget().max_vmas(),
+        )
     }
 }
 

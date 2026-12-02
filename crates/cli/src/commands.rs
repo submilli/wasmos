@@ -14,7 +14,7 @@ use wasmos_oci::{ImageStore, OciRuntimeConfig};
 use wasmos_vm::{OsOutcome, VmInputEvent, VmRunConfig, WasmOs};
 
 use crate::args::{
-    format_size, merge_env, parse_bind_mount, parse_cpus, parse_memory_bytes,
+    format_size, merge_env, parse_bind_mount, parse_cpus, parse_memory_bytes, parse_oom_policy,
     parse_task_size_bytes, resolve_cache_dir, resolve_crash_log_mode, resolve_image_ref,
     CrashLogMode, RunArgs, DEFAULT_BASE_IMAGE,
 };
@@ -72,6 +72,7 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     }
 
     let mem_limit = parse_memory_bytes(&args.memory)?;
+    let oom_policy = parse_oom_policy(&args.oom_policy)?;
     let cpus = parse_cpus(&args.cpus)?;
     let task_size = parse_task_size_bytes(&args.task_size)?;
     let crash_log_mode = resolve_crash_log_mode(args.crash_log.as_deref())?;
@@ -152,6 +153,7 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     let cache_dir = resolve_cache_dir(args.cache_dir.as_deref(), args.no_cache);
     let os = WasmOs::with_cache_and_task_size(mem_limit, task_size, cache_dir.as_deref())
         .map_err(|e| e.to_string())?
+        .with_oom_policy(oom_policy)
         .with_vcpus(cpus);
     if let Some(short) = os.host_mapping_shortfall() {
         let _ = writeln!(
@@ -265,8 +267,14 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
         }
         CrashLogMode::Off => {}
     }
-    if out.outcome == OsOutcome::Deadlocked {
-        let _ = writeln!(io::stderr(), "wasmos: OS deadlocked");
+    match &out.outcome {
+        OsOutcome::Deadlocked => {
+            let _ = writeln!(io::stderr(), "wasmos: OS deadlocked");
+        }
+        OsOutcome::OomKilled(diag) => {
+            let _ = writeln!(io::stderr(), "wasmos: {diag}");
+        }
+        OsOutcome::Exited(_) | OsOutcome::Signaled(_) => {}
     }
     Ok(u8::try_from(out.exit_code.clamp(0, 255)).unwrap_or(1))
 }

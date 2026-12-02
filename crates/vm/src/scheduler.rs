@@ -40,6 +40,7 @@ use crate::fault::{
     StepControl, VmError, classify_wasm_exec_error, clear_pending_wasm_exception,
     take_if_kernel_bug,
 };
+use crate::state::take_store_oom_kill;
 use crate::lifecycle::fork::clone_forked_process;
 use crate::lifecycle::threads::spawn_cloned_thread;
 use crate::lifecycle::{
@@ -173,6 +174,11 @@ async fn run_process_vm_step(
     match activate_thread_before_step(os, &mut proc_vm, tid).await {
         Ok(()) => {}
         Err(VmError::Bug(bug)) => return Err(bug),
+        Err(VmError::OomKill(diag)) => {
+            os.trigger_oom_kill(*diag);
+            drop(proc_vm);
+            return Ok(PostStep::ProcessExited { pid1_exited: true });
+        }
         Err(VmError::Guest(fault)) => {
             let sig = fault.termination_signal();
             {
@@ -216,6 +222,17 @@ async fn handle_post_step(
         Ok(step) => Ok(step),
         Err(err) => Err(take_if_kernel_bug(err)?),
     };
+    if os.sched.is_stopped() {
+        drop(proc_vm);
+        return Ok(PostStep::ProcessExited { pid1_exited: true });
+    }
+    if step_res.is_err() {
+        if let Some(diag) = take_store_oom_kill(&mut proc_vm.store) {
+            os.trigger_oom_kill(diag);
+            drop(proc_vm);
+            return Ok(PostStep::ProcessExited { pid1_exited: true });
+        }
+    }
 
     if matches!(step_res, Ok(FiberStep::Completed) | Err(_)) {
         if let Some(tv) = proc_vm.get_thread_mut(tid) {
@@ -253,6 +270,10 @@ async fn handle_post_step(
     if let Some(req) = spawn_req {
         if step_res.is_ok() && group_exit.is_none() && thread_exit.is_none() && exec_req.is_none() {
             spawn_new_process(os, pid, tid, req).await?;
+            if os.sched.is_stopped() {
+                drop(proc_vm);
+                return Ok(PostStep::ProcessExited { pid1_exited: true });
+            }
             return Ok(PostStep::Keep(proc_vm));
         }
         os.lock_kernel()?.release_fd_table(req.fds);
@@ -276,6 +297,10 @@ async fn handle_post_step(
     if let Some(df_req) = dlfcn_req {
         if step_res.is_ok() {
             handle_dlfcn_request(os, &mut proc_vm, tid, df_req).await?;
+            if os.sched.is_stopped() {
+                drop(proc_vm);
+                return Ok(PostStep::ProcessExited { pid1_exited: true });
+            }
             return Ok(PostStep::Keep(proc_vm));
         }
     }
@@ -463,7 +488,7 @@ impl WasmOs {
             normalize_lexical(init.workdir),
         );
         let empty_preloaded = PreloadedDsoCache::new();
-        let prepared_pid1 = spawn_image_into_new_store(
+        let prepared_pid1 = match spawn_image_into_new_store(
             &os,
             1,
             &norm_exe,
@@ -474,7 +499,16 @@ impl WasmOs {
             init.env,
             &empty_preloaded,
         )
-        .await?;
+        .await
+        {
+            Ok(p) => p,
+            Err(VmError::OomKill(diag)) => {
+                os.trigger_oom_kill(*diag);
+                crate::teardown::finish_os_teardown(&os, &tracker).await;
+                return Ok(collect_run_output(&os)?);
+            }
+            Err(e) => return Err(e.into()),
+        };
         register_pid1(&os, &init, root_fds, prepared_pid1)?;
 
         run_vcpu_loops(&os, &tracker).await?;

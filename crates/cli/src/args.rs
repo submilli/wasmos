@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Parser, Subcommand};
 use wasmos_kernel::vfs::BindMount;
 use wasmos_oci::ImageStore;
-use wasmos_vm::{MAX_OS_VCPUS, PAGE_SIZE};
+use wasmos_vm::{MAX_OS_VCPUS, OomPolicy, PAGE_SIZE};
 
 pub(crate) const DEFAULT_BASE_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos:v2";
 pub(crate) const DEFAULT_PYTHON_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos-python:v2-3.13";
@@ -95,6 +95,9 @@ pub(crate) struct RunArgs {
     /// Memory limit for the entire OS instance (e.g. `256m`, `512m`, `1g`).
     #[arg(short = 'm', long = "memory", default_value = "512m")]
     pub(crate) memory: String,
+    /// Memory-limit policy (`kill-os` [default] or `fail`).
+    #[arg(long = "oom-policy", default_value = "kill-os")]
+    pub(crate) oom_policy: String,
     /// Number of virtual CPUs exposed to the OS instance (1..=1024).
     #[arg(long = "cpus", default_value = "1")]
     pub(crate) cpus: String,
@@ -202,6 +205,16 @@ pub(crate) fn parse_task_size_bytes(spec: &str) -> Result<u64, String> {
         ));
     }
     Ok(bytes)
+}
+
+pub(crate) fn parse_oom_policy(spec: &str) -> Result<OomPolicy, String> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "kill-os" | "kill_os" | "killos" => Ok(OomPolicy::KillOs),
+        "fail" => Ok(OomPolicy::Fail),
+        other => Err(format!(
+            "unsupported --oom-policy `{other}` (expected `kill-os` or `fail`)"
+        )),
+    }
 }
 
 pub(crate) fn parse_cpus(spec: &str) -> Result<usize, String> {
@@ -453,5 +466,9 @@ mod tests {
         assert_eq!(parse_crash_log_mode("off"), Ok(CrashLogMode::Off));
         assert_eq!(parse_crash_log_mode("0"), Ok(CrashLogMode::Off));
         assert!(parse_crash_log_mode("bogus").is_err());
+
+        assert_eq!(parse_oom_policy("kill-os"), Ok(OomPolicy::KillOs));
+        assert_eq!(parse_oom_policy("fail"), Ok(OomPolicy::Fail));
+        assert!(parse_oom_policy("bogus").is_err());
     }
 }

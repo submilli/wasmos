@@ -35,6 +35,13 @@ fn format_cpu_max(vcpu_count: usize) -> Vec<u8> {
     format!("{quota} {CPU_MAX_PERIOD_US}\n").into_bytes()
 }
 
+fn format_memory_events(oom: u64, oom_kill: u64) -> Vec<u8> {
+    format!(
+        "low 0\nhigh 0\nmax {oom}\noom {oom}\noom_kill {oom_kill}\noom_group_kill {oom_kill}\n"
+    )
+    .into_bytes()
+}
+
 fn parse_cpu_dir_index(name: &str, nr_cpus: usize) -> Option<usize> {
     let digits = name.strip_prefix("cpu")?;
     let idx = digits.parse::<usize>().ok()?;
@@ -70,9 +77,22 @@ impl SysFs {
                 de(hash_ino("/sys/fs"), DT_DIR, ".."),
                 de(hash_ino("/sys/fs/cgroup/cgroup.controllers"), DT_REG, "cgroup.controllers"),
                 de(hash_ino("/sys/fs/cgroup/cpu.max"), DT_REG, "cpu.max"),
+                de(hash_ino("/sys/fs/cgroup/memory.max"), DT_REG, "memory.max"),
+                de(hash_ino("/sys/fs/cgroup/memory.current"), DT_REG, "memory.current"),
+                de(hash_ino("/sys/fs/cgroup/memory.events"), DT_REG, "memory.events"),
             ])),
-            "/sys/fs/cgroup/cgroup.controllers" => Ok(ProcNode::File(b"cpu\n".to_vec())),
+            "/sys/fs/cgroup/cgroup.controllers" => Ok(ProcNode::File(b"cpu memory\n".to_vec())),
             "/sys/fs/cgroup/cpu.max" => Ok(ProcNode::File(format_cpu_max(nr))),
+            "/sys/fs/cgroup/memory.max" => {
+                Ok(ProcNode::File(format!("{}\n", view.mem_total_bytes).into_bytes()))
+            }
+            "/sys/fs/cgroup/memory.current" => {
+                Ok(ProcNode::File(format!("{}\n", view.mem_used_bytes).into_bytes()))
+            }
+            "/sys/fs/cgroup/memory.events" => Ok(ProcNode::File(format_memory_events(
+                view.mem_oom_count,
+                view.mem_oom_kill_count,
+            ))),
             "/sys/devices" => Ok(ProcNode::Dir(vec![
                 de(hash_ino("/sys/devices"), DT_DIR, "."),
                 de(hash_ino("/sys"), DT_DIR, ".."),
@@ -187,6 +207,8 @@ mod tests {
             vcpu_count,
             mem_total_bytes: 64 << 20,
             mem_used_bytes: 0,
+            mem_oom_count: 0,
+            mem_oom_kill_count: 0,
             uptime_secs: 0,
             procs: BTreeMap::new(),
         }
@@ -197,7 +219,19 @@ mod tests {
         let vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(4 << 20));
         let v1 = view_with_cpus(1);
         assert_eq!(vfs.read_all("/sys/fs/cgroup/cpu.max", &v1), Ok(b"100000 100000\n".to_vec()));
-        assert_eq!(vfs.read_all("/sys/fs/cgroup/cgroup.controllers", &v1), Ok(b"cpu\n".to_vec()));
+        assert_eq!(
+            vfs.read_all("/sys/fs/cgroup/cgroup.controllers", &v1),
+            Ok(b"cpu memory\n".to_vec())
+        );
+        assert_eq!(
+            vfs.read_all("/sys/fs/cgroup/memory.max", &v1),
+            Ok(format!("{}\n", 64_u64 << 20).into_bytes())
+        );
+        assert_eq!(vfs.read_all("/sys/fs/cgroup/memory.current", &v1), Ok(b"0\n".to_vec()));
+        assert_eq!(
+            vfs.read_all("/sys/fs/cgroup/memory.events", &v1),
+            Ok(b"low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n".to_vec())
+        );
         assert_eq!(vfs.read_all("/sys/devices/system/cpu/online", &v1), Ok(b"0\n".to_vec()));
         assert!(vfs.stat("/sys/devices/system/cpu/cpu0", &v1).is_ok());
         assert_eq!(vfs.stat("/sys/devices/system/cpu/cpu1", &v1), Err(Errno::Enoent));

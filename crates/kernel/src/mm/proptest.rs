@@ -44,6 +44,7 @@ impl Rng {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OraclePage {
     prot: VmaProt,
+    committed: bool,
     sharing: VmaSharing,
     flags: VmaFlags,
     is_kernel_block: bool,
@@ -64,6 +65,7 @@ impl PageOracle {
             if let Some(slot) = pages.get_mut(p) {
                 *slot = Some(OraclePage {
                     prot: VmaProt::RW,
+                    committed: true,
                     sharing: VmaSharing::Private,
                     flags: VmaFlags::default(),
                     is_kernel_block: kb_page == Some(p),
@@ -111,10 +113,14 @@ impl PageOracle {
                 (None, None) => {}
                 (Some(vma), Some(op)) => {
                     expected_mapped = expected_mapped.saturating_add(PAGE_SIZE);
-                    if op.prot.is_committed() {
+                    if op.committed {
                         expected_committed = expected_committed.saturating_add(PAGE_SIZE);
                     }
                     assert_eq!(vma.prot, op.prot, "seed={seed} step={step} page={p}: prot");
+                    assert_eq!(
+                        vma.committed, op.committed,
+                        "seed={seed} step={step} page={p}: committed"
+                    );
                     assert_eq!(vma.sharing, op.sharing, "seed={seed} step={step} page={p}: sharing");
                     assert_eq!(vma.flags, op.flags, "seed={seed} step={step} page={p}: flags");
                     assert_eq!(vma.is_kernel_block(), op.is_kernel_block, "seed={seed} step={step} page={p}: kb");
@@ -215,6 +221,7 @@ fn run_fuzz_session(mode: AddressSpaceMode, seed: u64, steps: usize) {
                             new_pe.saturating_sub(old_pe),
                             Some(OraclePage {
                                 prot: VmaProt::RW,
+                                committed: true,
                                 sharing: VmaSharing::Private,
                                 flags: VmaFlags::default(),
                                 is_kernel_block: false,
@@ -301,6 +308,7 @@ fn run_fuzz_session(mode: AddressSpaceMode, seed: u64, steps: usize) {
                         aligned_p,
                         Some(OraclePage {
                             prot: vp,
+                            committed: vp.is_committed(),
                             sharing: if is_shared {
                                 VmaSharing::Shared
                             } else {
@@ -365,6 +373,9 @@ fn run_fuzz_session(mode: AddressSpaceMode, seed: u64, steps: usize) {
                     for p in sp..sp.saturating_add(count).min(num_pages) {
                         if let Some(Some(op)) = oracle.pages.get_mut(p) {
                             op.prot = vp;
+                            if vp.is_committed() {
+                                op.committed = true;
+                            }
                         }
                     }
                 }
@@ -396,8 +407,24 @@ fn run_fuzz_session(mode: AddressSpaceMode, seed: u64, steps: usize) {
                     }
                     if (flags & MREMAP_DONTUNMAP) == 0 && (nsp != sp || new_c < old_c) {
                         oracle.set_range(sp, old_c, None);
+                    } else if (flags & MREMAP_DONTUNMAP) != 0 && nsp != sp {
+                        for p in sp..sp.saturating_add(old_c).min(num_pages) {
+                            if let Some(Some(op)) = oracle.pages.get_mut(p) {
+                                if !op.prot.is_committed() {
+                                    op.committed = false;
+                                }
+                            }
+                        }
                     }
-                    oracle.set_range(nsp, new_c, template);
+                    let copy_c = old_c.min(new_c);
+                    oracle.set_range(nsp, copy_c, template.clone());
+                    if new_c > copy_c {
+                        let tail = template.map(|mut op| {
+                            op.committed = op.prot.is_committed();
+                            op
+                        });
+                        oracle.set_range(nsp.saturating_add(copy_c), new_c.saturating_sub(copy_c), tail);
+                    }
                 }
             }
             // 7: madvise
@@ -429,6 +456,13 @@ fn run_fuzz_session(mode: AddressSpaceMode, seed: u64, steps: usize) {
                                 MADV_DOFORK => op.flags.dontfork = false,
                                 MADV_WIPEONFORK => op.flags.wipeonfork = true,
                                 MADV_KEEPONFORK => op.flags.wipeonfork = false,
+                                MADV_DONTNEED
+                                    if op.is_anon
+                                        && op.sharing == VmaSharing::Private
+                                        && !op.prot.is_committed() =>
+                                {
+                                    op.committed = false;
+                                }
                                 _ => {}
                             }
                         }
@@ -455,6 +489,7 @@ fn run_fuzz_session(mode: AddressSpaceMode, seed: u64, steps: usize) {
                             page_idx(kl),
                             Some(OraclePage {
                                 prot: VmaProt::RW,
+                                committed: true,
                                 sharing: VmaSharing::Private,
                                 flags: VmaFlags::default(),
                                 is_kernel_block: is_kb,

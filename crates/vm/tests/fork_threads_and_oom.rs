@@ -205,7 +205,9 @@ fn secondary_thread_fork_inherits_tls_and_sigaltstack_and_tight_budget_oom_keeps
     oom.record_local_i64(oom_res);
     let oom_wasm = oom.finish();
 
-    let tight_os = WasmOs::new(20 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+    let tight_os = WasmOs::new(20 << 20)
+        .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
+        .with_oom_policy(wasmos_vm::OomPolicy::Fail);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

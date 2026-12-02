@@ -227,6 +227,16 @@
       "expected_status": 125
     },
     {
+      "id": "busybox/memory_cgroup_and_meminfo",
+      "argv": [
+        "/bin/sh",
+        "-c",
+        "cat /sys/fs/cgroup/cgroup.controllers && mmax=$(cat /sys/fs/cgroup/memory.max) && mcur=$(cat /sys/fs/cgroup/memory.current) && test \"$mmax\" -gt 0 && test \"$mcur\" -gt 0 && test \"$mcur\" -lt \"$mmax\" && grep -q '^oom 0$' /sys/fs/cgroup/memory.events && grep -q '^oom_kill 0$' /sys/fs/cgroup/memory.events && grep -q '^CommitLimit:' /proc/meminfo && grep -q '^Committed_AS:' /proc/meminfo && echo mem_ok"
+      ],
+      "expected_stdout": "cpu memory\nmem_ok\n",
+      "expected_status": 0
+    },
+    {
       "id": "dyncall/table_and_sigill",
       "argv": ["/bin/dyncall"],
       "expected_file": "crates/kernel/tests/fixtures/dyncall/dyncall.expected"

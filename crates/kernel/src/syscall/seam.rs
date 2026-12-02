@@ -13,6 +13,7 @@ use std::time::Instant;
 use wasmos_abi::Errno;
 
 use super::dispatch::{lookup_nr_handler, resolve_syscall};
+use crate::budget::OomDiagnosis;
 use crate::dylink::DlopenRequest;
 use crate::event::WaitQueue;
 use crate::mem::{AbiStruct, GuestMem, GuestMemExt};
@@ -113,6 +114,9 @@ pub enum SyscallControl {
     ExitGroup { code: i32 },
     /// Terminate all threads in the calling process due to uncaught/fatal signal `sig`.
     TerminateSignal { sig: u8 },
+    /// Terminate the entire OS under `OomPolicy::KillOs` with the captured OOM diagnosis
+    /// (`docs/arch.md` §6.4; `docs/arch-plan.md` M3-05).
+    OomKill(Box<OomDiagnosis>),
     /// `SYS_sched_yield`: yield the current time slice once and return `0` when resumed.
     Yield,
 }

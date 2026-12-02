@@ -279,7 +279,9 @@ fn fork_under_tight_budget_rewinds_parent_with_enomem_and_host_bug_surfaces_clea
         ("__tls_base", 0x03, 2),
     ];
 
-    let tight_os = WasmOs::new(2_500_000).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+    let tight_os = WasmOs::new(2_500_000)
+        .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
+        .with_oom_policy(wasmos_vm::OomPolicy::Fail);
     let oom_out = run_async(tight_os.run_command(&fork_oom.encode(), &["/bin/foom"], &[], b""))
         .unwrap_or_else(|e| panic!("fork OOM escaped scheduler: {e:?}"));
     assert_eq!(oom_out.exit_code, 0);

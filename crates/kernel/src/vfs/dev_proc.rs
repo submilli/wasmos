@@ -50,6 +50,7 @@ pub struct ProcEntrySnapshot {
     pub argv: Vec<String>,
     pub env: Vec<String>,
     pub vm_size_bytes: u64,
+    pub vm_rss_bytes: u64,
     pub num_threads: usize,
     pub fds: Vec<i32>,
 }
@@ -61,6 +62,8 @@ pub struct ProcView {
     pub vcpu_count: usize,
     pub mem_total_bytes: u64,
     pub mem_used_bytes: u64,
+    pub mem_oom_count: u64,
+    pub mem_oom_kill_count: u64,
     pub uptime_secs: u64,
     pub procs: BTreeMap<i32, ProcEntrySnapshot>,
 }
@@ -351,9 +354,10 @@ impl ProcFs {
             "/proc/stat" => Some(ProcNode::File(format_proc_stat(view.vcpu_count))),
             "/proc/meminfo" => {
                 let total_kb = view.mem_total_bytes >> 10;
-                let free_kb = total_kb.saturating_sub(view.mem_used_bytes >> 10);
+                let used_kb = view.mem_used_bytes >> 10;
+                let free_kb = total_kb.saturating_sub(used_kb);
                 let txt = format!(
-                    "MemTotal:       {total_kb:8} kB\nMemFree:        {free_kb:8} kB\nMemAvailable:   {free_kb:8} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"
+                    "MemTotal:       {total_kb:8} kB\nMemFree:        {free_kb:8} kB\nMemAvailable:   {free_kb:8} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nCommitLimit:    {total_kb:8} kB\nCommitted_AS:   {used_kb:8} kB\n"
                 );
                 Some(ProcNode::File(txt.into_bytes()))
             }
@@ -381,12 +385,15 @@ impl ProcFs {
             Some("cmdline") if parts.len() == 2 => Ok(join_nul(&p.argv)),
             Some("environ") if parts.len() == 2 => Ok(join_nul(&p.env)),
             Some("statm") if parts.len() == 2 => {
-                let pages = (p.vm_size_bytes >> 12).max(1);
-                Ok(ProcNode::File(format!("{pages} {pages} 0 1 0 {pages} 0\n").into_bytes()))
+                let vsize_pages = (p.vm_size_bytes >> 12).max(1);
+                let rss_pages = p.vm_rss_bytes >> 12;
+                Ok(ProcNode::File(
+                    format!("{vsize_pages} {rss_pages} 0 1 0 {rss_pages} 0\n").into_bytes(),
+                ))
             }
             Some("stat") if parts.len() == 2 => {
                 let vsize = p.vm_size_bytes.max(65_536);
-                let rss = (vsize >> 12).max(1);
+                let rss = p.vm_rss_bytes >> 12;
                 let threads = p.num_threads.max(1);
                 let line = format!(
                     "{pid} ({}) {} {} {} {} 0 {} 0 0 0 0 0 1 0 0 0 20 0 {threads} 0 1 {vsize} {rss} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
@@ -396,9 +403,10 @@ impl ProcFs {
             }
             Some("status") if parts.len() == 2 => {
                 let vm_kb = (p.vm_size_bytes >> 10).max(64);
+                let rss_kb = p.vm_rss_bytes >> 10;
                 let threads = p.num_threads.max(1);
                 let txt = format!(
-                    "Name:\t{}\nState:\t{} (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmPeak:\t{vm_kb:8} kB\nVmSize:\t{vm_kb:8} kB\nVmRSS:\t{vm_kb:8} kB\nRssAnon:\t{vm_kb:8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nThreads:\t{threads}\n",
+                    "Name:\t{}\nState:\t{} (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmPeak:\t{vm_kb:8} kB\nVmSize:\t{vm_kb:8} kB\nVmRSS:\t{rss_kb:8} kB\nRssAnon:\t{rss_kb:8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nThreads:\t{threads}\n",
                     p.comm, p.state, p.ppid,
                 );
                 Ok(ProcNode::File(txt.into_bytes()))

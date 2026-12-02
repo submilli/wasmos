@@ -195,6 +195,11 @@ pub struct Vma {
     pub start: u64,
     pub len: u64,
     pub prot: VmaProt,
+    /// `true` once pages have been committed for this VMA (mapped with access or file content, or
+    /// previously given access via `mprotect`). `PROT_NONE` VMAs that have never had access (or
+    /// whose pages were dropped via `MADV_DONTNEED`) have `committed == false` and cost no pages
+    /// (`docs/arch.md` §6.3; `docs/arch-plan.md` M3-05).
+    pub committed: bool,
     pub sharing: VmaSharing,
     pub flags: VmaFlags,
     pub backing: VmaBacking,
@@ -254,8 +259,8 @@ impl Vma {
             ),
         };
         (
-            Self { start: self.start, len: left_len, prot: self.prot, sharing: self.sharing, flags: self.flags, backing: left_backing },
-            Self { start: mid, len: right_len, prot: self.prot, sharing: self.sharing, flags: self.flags, backing: right_backing },
+            Self { start: self.start, len: left_len, prot: self.prot, committed: self.committed, sharing: self.sharing, flags: self.flags, backing: left_backing },
+            Self { start: mid, len: right_len, prot: self.prot, committed: self.committed, sharing: self.sharing, flags: self.flags, backing: right_backing },
         )
     }
 
@@ -264,6 +269,7 @@ impl Vma {
     pub(crate) fn can_merge_with(&self, next: &Self) -> bool {
         if self.end() != next.start
             || self.prot != next.prot
+            || self.committed != next.committed
             || self.sharing != next.sharing
             || self.flags != next.flags
         {
@@ -400,11 +406,22 @@ pub struct MremapRequest {
     pub new_addr: u64,
 }
 
+/// Validated transition plan for `SYS_mprotect`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MprotectPlan {
+    pub start: u64,
+    pub end: u64,
+    pub new_prot: VmaProt,
+    pub commit_delta: u64,
+    pub vma_delta: u64,
+}
+
 /// Validated transition plan for `SYS_mremap`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MremapPlan {
     pub old_start: u64,
     pub old_len: u64,
+    pub old_committed: bool,
     pub new_start: u64,
     pub new_len: u64,
     pub copy_len: u64,
@@ -423,7 +440,7 @@ pub struct MadvisePlan {
 
 /// Cloned child [`AddressSpace`] produced by [`AddressSpace::clone_for_fork`] along with any
 /// `MADV_WIPEONFORK` ranges that must be zeroed in the child's linear memory.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ForkMmSnapshot {
     pub child_mm: AddressSpace,
     pub wipe_ranges: Vec<(u64, u64)>,

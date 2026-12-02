@@ -152,6 +152,15 @@ impl OverlayTmpFs {
     }
 
     #[must_use] pub fn budget_limit(&self) -> u64 { self.budget.limit() }
+    #[must_use]
+    pub fn owned_bytes(&self) -> u64 {
+        self.inodes.values().fold(0_u64, |acc, entry| match &entry.node {
+            VfsNode::File { content: FileContent::Owned(bv), .. } => {
+                acc.saturating_add(u64::try_from(bv.len()).unwrap_or(0))
+            }
+            _ => acc,
+        })
+    }
     #[must_use] pub fn contains(&self, norm_path: &str) -> bool { self.paths.contains_key(norm_path) }
     #[must_use] pub fn is_non_dir(&self, norm_path: &str) -> bool { self.node(norm_path).is_some_and(|n| !matches!(n, VfsNode::Dir { .. })) }
 

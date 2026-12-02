@@ -8,6 +8,7 @@
 
 use std::fmt;
 
+use wasmos_kernel::oom::OomDiagnosis;
 use wasmos_kernel::signal::{SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV};
 use wasmtime::{
     AsContextMut, GcHeapOutOfMemory, OutOfMemory, RootScope, Store, ThrownException, Trap,
@@ -15,7 +16,7 @@ use wasmtime::{
 };
 
 use crate::error::{GuestFault, KernelBug, KernelError};
-use crate::state::StoreData;
+use crate::state::{StoreData, take_store_oom_kill};
 
 /// Scheduler control action after stepping or servicing a thread lifecycle transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub(crate) enum StepControl {
 #[derive(Debug)]
 pub(crate) enum VmError {
     Guest(GuestFault),
+    OomKill(Box<OomDiagnosis>),
     Bug(KernelBug),
 }
 
@@ -49,6 +51,7 @@ impl From<VmError> for KernelError {
     fn from(value: VmError) -> Self {
         match value {
             VmError::Guest(g) => Self::Guest(g),
+            VmError::OomKill(diag) => Self::Guest(GuestFault::oom(diag.to_string())),
             VmError::Bug(b) => Self::Bug(b),
         }
     }
@@ -191,6 +194,9 @@ pub(crate) fn classify_instantiation_error(
     err: wasmtime::Error,
 ) -> VmError {
     clear_pending_wasm_exception(store);
+    if let Some(diag) = take_store_oom_kill(store) {
+        return VmError::OomKill(Box::new(diag));
+    }
     let err = match take_if_kernel_bug(err) {
         Err(bug) => return VmError::Bug(bug),
         Ok(e) => e,

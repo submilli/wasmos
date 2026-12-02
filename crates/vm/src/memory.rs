@@ -7,13 +7,15 @@
 #![forbid(unsafe_code)]
 
 use wasmos_abi::{DEFAULT_FORK_FRAME_BUF_BYTES, Errno, PAGE_SHIFT, PAGE_SIZE, kernel_block};
+use wasmos_kernel::budget::{ChargeError, VMA_METADATA_BYTES};
 use wasmos_kernel::mem::{GuestMem, PagePerm};
-use wasmos_kernel::mm::{AddressSpace, InitialRegion, KernelVmaKind, VmaProt};
+use wasmos_kernel::mm::{AddressSpace, InitialRegion, KernelVmaKind, MmChargeError, VmaProt};
+use wasmos_kernel::oom::OomDiagnosis;
 use wasmos_kernel::state::KernelState;
 use wasmtime::{AsContextMut, Memory, MemoryType, MemoryTypeBuilder, Store};
 
 use crate::error::{GuestFault, KernelBug};
-use crate::fault::{VmResult, classify_resource_error};
+use crate::fault::{VmError, VmResult, classify_resource_error};
 use crate::guest_mem::ProcMem;
 use crate::os::Os;
 use crate::state::StoreData;
@@ -105,12 +107,52 @@ pub(crate) fn kernel_memory_grow(
     res
 }
 
-/// Allocates the process's `memory64` inside its dedicated `Store` (`docs/arch.md` §3.3, §6.1).
+/// Translates an [`MmChargeError`] into either [`VmError::OomKill`] (under `OomPolicy::KillOs`)
+/// or [`VmError::Guest`] (`GuestFault::oom`).
+pub(crate) fn mm_charge_to_vm_error(
+    os: &Os,
+    pid: i32,
+    op: &str,
+    err: MmChargeError,
+) -> VmError {
+    match err {
+        MmChargeError::VmaCap => GuestFault::oom(format!("{op}: per-OS VMA limit reached")).into(),
+        MmChargeError::Budget(ChargeError::ExceedsLimit) => {
+            GuestFault::oom(format!("{op}: request exceeds OS memory limit")).into()
+        }
+        MmChargeError::Budget(ChargeError::FailedLimit) => {
+            GuestFault::oom(format!("{op}: OS memory budget exhausted")).into()
+        }
+        MmChargeError::Budget(ChargeError::KillOs {
+            requested,
+            used,
+            limit,
+        }) => {
+            let diag = match os.lock_kernel() {
+                Ok(k) => k.build_oom_diagnosis(pid, op, requested, used, limit),
+                Err(_) => OomDiagnosis {
+                    pid,
+                    process_name: String::from("<unknown>"),
+                    operation: op.to_string(),
+                    requested_bytes: requested,
+                    used_bytes: used,
+                    limit_bytes: limit,
+                    largest_consumers: Vec::new(),
+                },
+            };
+            VmError::OomKill(Box::new(diag))
+        }
+    }
+}
+
+/// Allocates the process's `memory64` inside its dedicated `Store` (`docs/arch.md` §3.3, §6.1,
+/// §6.2).
 ///
-/// The memory is a `hostmem` reservation of `TASK_SIZE` bytes. Its first `init_pages` are in
-/// bounds for compiled code, and **none** of them is accessible: the caller maps what the
-/// address space will contain (`docs/arch.md` §6.2). The reservation is unmapped when the owning
-/// `Store` drops on process exit or `execve`.
+/// The memory is a `hostmem` reservation of `TASK_SIZE` bytes whose linear-memory bound is
+/// `TASK_SIZE` (nothing is charged for this bound; committed pages are charged by
+/// [`AddressSpace`]). **None** of the pages is accessible initially: the caller maps what the
+/// address space will contain. The reservation is unmapped when the owning `Store` drops on
+/// process exit or `execve`.
 pub(crate) fn allocate_process_memory(
     store: &mut Store<StoreData>,
     init_pages: u64,
@@ -126,9 +168,10 @@ pub(crate) fn allocate_process_memory(
         ))
         .into());
     }
+    let task_pages = (task_size >> WASM_PAGE_SHIFT).max(min_pages);
     let mut mem_ty = MemoryTypeBuilder::default();
     mem_ty.memory64(true);
-    mem_ty.min(min_pages);
+    mem_ty.min(task_pages);
     let built_ty = mem_ty.build().map_err(classify_resource_error)?;
     let mem = kernel_memory_new(store, built_ty).map_err(classify_resource_error)?;
     // The engine must have taken the memory from `hostmem`, as one reservation of `TASK_SIZE`.
@@ -153,9 +196,9 @@ pub(crate) fn allocate_process_memory(
     Ok(mem)
 }
 
-/// [`allocate_process_memory`] for a new image: every page above the null page is mapped
-/// read-write and zero-filled, so the loader can lay the image out. Once the address space of
-/// the image exists, [`wasmos_kernel::mm::AddressSpace::mirror_all`] gives each page the
+/// [`allocate_process_memory`] for a new image: every page of `[PAGE_SIZE, init_pages * PAGE_SIZE)`
+/// is mapped read-write and zero-filled, so the loader can lay the image out. Once the address
+/// space of the image exists, [`wasmos_kernel::mm::AddressSpace::mirror_all`] gives each page the
 /// protection of its mapping and unmaps the rest. Page 0 is never mapped.
 pub(crate) fn allocate_image_memory(
     store: &mut Store<StoreData>,
@@ -163,10 +206,16 @@ pub(crate) fn allocate_image_memory(
 ) -> VmResult<Memory> {
     let mem = allocate_process_memory(store, init_pages)?;
     let mut guest_mem = ProcMem::new(&mut *store, mem)?;
-    let image_bytes = guest_mem.mem_len().saturating_sub(WASM_PAGE_SIZE);
-    guest_mem
-        .protect_pages(WASM_PAGE_SIZE, image_bytes, PagePerm::RW)
-        .map_err(|_| GuestFault::oom("the host could not back the process image"))?;
+    let image_end = init_pages
+        .max(1)
+        .saturating_mul(WASM_PAGE_SIZE)
+        .min(guest_mem.mem_len());
+    let image_bytes = image_end.saturating_sub(WASM_PAGE_SIZE);
+    if image_bytes > 0 {
+        guest_mem
+            .protect_pages(WASM_PAGE_SIZE, image_bytes, PagePerm::RW)
+            .map_err(|_| GuestFault::oom("the host could not back the process image"))?;
+    }
     Ok(mem)
 }
 
@@ -235,14 +284,25 @@ pub(crate) fn alloc_kernel_vma(
     bytes: u64,
     kind: KernelVmaKind,
 ) -> VmResult<(u64, u64)> {
-    let (base, aligned) = {
+    let (base, aligned, resv) = {
         let k = os.lock_kernel()?;
         let p = k
             .processes
             .get(&pid)
             .ok_or(KernelBug::Invariant("missing process during kernel VMA alloc"))?;
-        p.mm.plan_kernel_region(bytes)
-            .map_err(|_| GuestFault::oom("address space exhausted for kernel region"))?
+        let (base, aligned) = p
+            .mm
+            .plan_kernel_region(bytes)
+            .map_err(|_| GuestFault::oom("address space exhausted for kernel region"))?;
+        let charge = aligned.saturating_add(VMA_METADATA_BYTES);
+        let resv = match p.mm.reserve_delta(1, charge, charge) {
+            Ok(r) => r,
+            Err(err) => {
+                drop(k);
+                return Err(mm_charge_to_vm_error(os, pid, "kernel_vma", err));
+            }
+        };
+        (base, aligned, resv)
     };
     let needed_end = base
         .checked_add(aligned)
@@ -261,9 +321,13 @@ pub(crate) fn alloc_kernel_vma(
         .map_err(|_| GuestFault::oom("the host could not back a kernel region"))?;
     let committed = {
         let mut k = os.lock_kernel()?;
-        k.processes
-            .get_mut(&pid)
-            .map_or(Ok(()), |p| p.mm.commit_kernel_region(base, aligned, kind))
+        k.processes.get_mut(&pid).map_or(Ok(()), |p| {
+            let res = p.mm.commit_kernel_region(base, aligned, kind);
+            if res.is_ok() {
+                p.mm.absorb_and_reconcile(resv);
+            }
+            res
+        })
     };
     if committed.is_err() {
         let _ = guest_mem.discard_pages(base, aligned);
@@ -285,6 +349,7 @@ pub(crate) fn free_kernel_vma(
         if let Some(p) = kernel.processes.get_mut(&pid) {
             p.mm.free_kernel_region(base, len);
             let _ = p.mm.mirror_range(guest_mem, base, base.saturating_add(len));
+            p.mm.reconcile_release();
         }
     })
 }

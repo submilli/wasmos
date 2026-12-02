@@ -17,6 +17,8 @@ fn empty_proc_view() -> ProcView {
         uptime_secs: 0,
         mem_total_bytes: 4 << 20,
         mem_used_bytes: 0,
+        mem_oom_count: 0,
+        mem_oom_kill_count: 0,
     }
 }
 

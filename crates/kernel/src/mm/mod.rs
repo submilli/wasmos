@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod accounting;
 mod flush;
 mod mirror;
 mod mremap_madvise;
@@ -23,6 +24,9 @@ use std::collections::BTreeMap;
 
 use wasmos_abi::{DEFAULT_TASK_SIZE, DYN_BASE, Errno, PAGE_SIZE};
 
+pub use self::accounting::{MmChargeError, MmReservation};
+use self::accounting::MmAccounting;
+
 pub use self::flush::{
     BindMmapChunkFlush, BindMmapSpan, BindMmapTeardownPlan, extract_munmap_bind_flushes,
     flush_shared_mmaps_range_mem, next_msync_bind_chunk, pop_munmap_bind_chunk,
@@ -31,8 +35,8 @@ pub use self::flush::{
 pub use self::mirror::NULL_PAGE_PERM;
 pub use self::types::{
     AddressSpaceMode, BrkPlan, ForkMmSnapshot, InitialRegion, KernelVmaKind, MadvisePlan,
-    MmapBackingReq, MmapPlan, MmapRequest, MremapPlan, MremapRequest, MunmapResult, PAGE_MASK,
-    SharedWritebackSpan, Vma, VmaAdvice, VmaBacking, VmaFlags, VmaProt, VmaSharing,
+    MmapBackingReq, MmapPlan, MmapRequest, MprotectPlan, MremapPlan, MremapRequest, MunmapResult,
+    PAGE_MASK, SharedWritebackSpan, Vma, VmaAdvice, VmaBacking, VmaFlags, VmaProt, VmaSharing,
     bytes_to_pages_checked, is_page_aligned, page_align_down, page_align_up,
 };
 
@@ -41,7 +45,7 @@ pub use self::types::{
 /// Stores mapped 64 KiB-aligned [`Vma`]s in a sorted, strictly non-overlapping, maximally coalesced
 /// `BTreeMap` keyed by `Vma::start`, plus transient `unmapping` reservations held while off-lock
 /// bind-mount `MAP_SHARED` `munmap` writebacks drain.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct AddressSpace {
     pub(crate) mode: AddressSpaceMode,
     pub(crate) task_size: u64,
@@ -49,6 +53,7 @@ pub struct AddressSpace {
     pub(crate) brk_end: u64,
     pub(crate) vmas: BTreeMap<u64, Vma>,
     pub(crate) unmapping: BTreeMap<u64, u64>,
+    pub(crate) accounting: Option<MmAccounting>,
 }
 
 impl Default for AddressSpace {
@@ -74,6 +79,7 @@ impl AddressSpace {
                     start: PAGE_SIZE,
                     len: aligned_brk.saturating_sub(PAGE_SIZE),
                     prot: VmaProt::RW,
+                    committed: true,
                     sharing: VmaSharing::Private,
                     flags: VmaFlags::default(),
                     backing: VmaBacking::Kernel(KernelVmaKind::Image),
@@ -87,6 +93,7 @@ impl AddressSpace {
             brk_end: aligned_brk,
             vmas,
             unmapping: BTreeMap::new(),
+            accounting: None,
         }
     }
 
@@ -121,6 +128,7 @@ impl AddressSpace {
             brk_end: aligned_brk,
             vmas: BTreeMap::new(),
             unmapping: BTreeMap::new(),
+            accounting: None,
         };
         for r in regions {
             if r.len == 0
@@ -140,6 +148,7 @@ impl AddressSpace {
                 start: r.start,
                 len: r.len,
                 prot: r.prot,
+                committed: r.prot.is_committed(),
                 sharing: VmaSharing::Private,
                 flags: VmaFlags::default(),
                 backing: VmaBacking::Kernel(r.kind),
@@ -263,12 +272,13 @@ impl AddressSpace {
         self.vmas.values().fold(0_u64, |acc, v| acc.saturating_add(v.len))
     }
 
-    /// Total committed bytes across all VMAs with non-empty protection (`PROT_NONE` is free; arch §6.3).
+    /// Total committed bytes across all VMAs holding host pages (arch §6.3): includes any VMA
+    /// that has or previously had access until unmapped or dropped via `MADV_DONTNEED`.
     #[must_use]
     pub fn committed_bytes(&self) -> u64 {
         self.vmas
             .values()
-            .filter(|v| v.prot.is_committed())
+            .filter(|v| v.committed)
             .fold(0_u64, |acc, v| acc.saturating_add(v.len))
     }
 

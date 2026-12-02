@@ -23,13 +23,14 @@ use wasmos_abi::linux::{
 };
 use wasmos_abi::{Errno, PAGE_SIZE};
 
-pub use self::mm_ops::{sys_madvise, sys_mprotect, sys_mremap};
-use self::mm_ops::{back_new_mapping, ensure_flat_capacity, mirror};
+pub use self::mm_ops::{sys_madvise, sys_mprotect, sys_mremap, sys_msync};
+use self::mm_ops::{back_new_mapping, ensure_flat_capacity, mirror, mm_charge_outcome};
 use super::fs_async::{
     AsyncFsStep, dispatch_bind_read_at_guarded, lookup_or_pinned_ofd, poll_pending_fs_op,
     run_host_fs_op,
 };
 use super::seam::{SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome};
+use crate::budget::VMA_METADATA_BYTES;
 use crate::fd::OpenFileKind;
 use crate::mem::PagePerm;
 pub use crate::mm::{
@@ -37,7 +38,7 @@ pub use crate::mm::{
 };
 use crate::mm::{
     BrkPlan, MmapBackingReq, MmapRequest, VmaProt, extract_munmap_bind_flushes, is_page_aligned,
-    next_msync_bind_chunk, pop_munmap_bind_chunk,
+    page_align_up, pop_munmap_bind_chunk,
 };
 use crate::vfs::HostFsResult;
 
@@ -65,105 +66,47 @@ pub fn sys_brk(ctx: &mut SyscallCtx<'_>, requested: u64) -> SyscallOutcome {
                 let _ = extract_munmap_bind_flushes(ctx.kernel, ctx.mem, flushes);
             }
             let _ = mirror(ctx, unmap_start, unmap_end);
+            if let Ok(p) = ctx.kernel.active_proc_mut() {
+                p.mm.reconcile_release();
+            }
             SyscallOutcome::ok(i64::try_from(new_brk).unwrap_or(0))
         }
         BrkPlan::Grow {
             map_start, map_end, ..
         } => {
+            let mut resv = None;
             if map_end > map_start {
+                let len = map_end.saturating_sub(map_start);
+                let charge = len.saturating_add(VMA_METADATA_BYTES);
+                let cur_ok = SyscallOutcome::ok(i64::try_from(cur_brk).unwrap_or(0));
+                match ctx.kernel.active_proc() {
+                    Ok(p) => match p.mm.reserve_delta(1, charge, charge) {
+                        Ok(r) => resv = Some(r),
+                        Err(err) => return mm_charge_outcome(ctx, "brk", err, cur_ok),
+                    },
+                    Err(e) => return SyscallOutcome::err(e),
+                }
                 if let Err(out) = ensure_flat_capacity(ctx, map_end) {
                     return match out {
                         SyscallOutcome::Control(ctrl) => SyscallOutcome::Control(ctrl),
-                        _ => SyscallOutcome::ok(i64::try_from(cur_brk).unwrap_or(0)),
+                        _ => cur_ok,
                     };
                 }
-                let len = map_end.saturating_sub(map_start);
                 if back_new_mapping(ctx.mem, map_start, len, PagePerm::RW, None).is_err() {
-                    return SyscallOutcome::ok(i64::try_from(cur_brk).unwrap_or(0));
+                    return cur_ok;
                 }
             }
             let new_brk = match ctx.kernel.active_proc_mut() {
-                Ok(p) => p.mm.commit_brk(plan).0,
+                Ok(p) => {
+                    let nb = p.mm.commit_brk(plan).0;
+                    if let Some(r) = resv {
+                        p.mm.absorb_and_reconcile(r);
+                    }
+                    nb
+                }
                 Err(e) => return SyscallOutcome::err(e),
             };
             SyscallOutcome::ok(i64::try_from(new_brk).unwrap_or(0))
-        }
-    }
-}
-
-/// `SYS_msync` (`nr = 227`).
-pub fn sys_msync(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64, flags: i32) -> SyscallOutcome {
-    if let Some(step) = poll_pending_fs_op(ctx) {
-        match step {
-            AsyncFsStep::Blocked => return SyscallOutcome::Block,
-            AsyncFsStep::Ready(Ok(_)) => {}
-            AsyncFsStep::Ready(Err(e)) => {
-                ctx.set_block_state(SyscallBlockState::Fresh);
-                ctx.kernel.clear_fs_async_tid(ctx.tid);
-                return SyscallOutcome::err(e);
-            }
-        }
-    }
-    let is_initial = !matches!(ctx.block_state(), SyscallBlockState::PartialTransfer { .. });
-    let pid = match ctx.kernel.active_proc() {
-        Ok(p) => {
-            if is_initial {
-                if let Err(e) = p.mm.validate_msync(addr, len, flags) {
-                    ctx.set_block_state(SyscallBlockState::Fresh);
-                    ctx.kernel.clear_fs_async_tid(ctx.tid);
-                    return SyscallOutcome::err(e);
-                }
-            }
-            p.pid
-        }
-        Err(e) => {
-            ctx.set_block_state(SyscallBlockState::Fresh);
-            ctx.kernel.clear_fs_async_tid(ctx.tid);
-            return SyscallOutcome::err(e);
-        }
-    };
-    if len == 0 {
-        ctx.set_block_state(SyscallBlockState::Fresh);
-        ctx.kernel.clear_fs_async_tid(ctx.tid);
-        return SyscallOutcome::ok(0);
-    }
-    let mut cursor = match ctx.block_state() {
-        SyscallBlockState::PartialTransfer { transferred } => {
-            u64::try_from(transferred).unwrap_or(u64::MAX)
-        }
-        _ => 0,
-    };
-    loop {
-        match next_msync_bind_chunk(ctx.kernel, ctx.mem, pid, addr, len, cursor) {
-            Ok(Some((chunk, next_cursor))) => {
-                cursor = next_cursor;
-                ctx.set_block_state(SyscallBlockState::PartialTransfer {
-                    transferred: usize::try_from(cursor).unwrap_or(usize::MAX),
-                });
-                ctx.kernel.fs_async.set_msync_pid(ctx.tid, pid);
-                match run_host_fs_op(ctx, move || {
-                    chunk.execute()?;
-                    Ok(HostFsResult::Unit)
-                }) {
-                    AsyncFsStep::Blocked => return SyscallOutcome::Block,
-                    AsyncFsStep::Ready(Ok(_)) => {}
-                    AsyncFsStep::Ready(Err(e)) => {
-                        ctx.set_block_state(SyscallBlockState::Fresh);
-                        ctx.kernel.clear_fs_async_tid(ctx.tid);
-                        return SyscallOutcome::err(e);
-                    }
-                }
-            }
-            Ok(None) => {
-                ctx.set_block_state(SyscallBlockState::Fresh);
-                ctx.kernel.clear_fs_async_tid(ctx.tid);
-                return SyscallOutcome::ok(0);
-            }
-            Err(e) => {
-                ctx.set_block_state(SyscallBlockState::Fresh);
-                ctx.kernel.clear_fs_async_tid(ctx.tid);
-                return SyscallOutcome::err(e);
-            }
         }
     }
 }
@@ -176,8 +119,11 @@ fn finish_munmap(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64) {
             p.mm.finish_unmapping(&claims);
         }
     }
-    let end = crate::mm::page_align_up(len).map_or(u64::MAX, |l| addr.saturating_add(l));
+    let end = page_align_up(len).map_or(u64::MAX, |l| addr.saturating_add(l));
     let _ = mirror(ctx, addr, end);
+    if let Ok(p) = ctx.kernel.active_proc_mut() {
+        p.mm.reconcile_release();
+    }
     ctx.set_block_state(SyscallBlockState::Fresh);
     ctx.kernel.clear_fs_async_tid(ctx.tid);
 }
@@ -196,6 +142,36 @@ pub fn sys_munmap(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64) -> SyscallOutco
     }
     let is_initial = !matches!(ctx.block_state(), SyscallBlockState::PartialTransfer { .. });
     if is_initial {
+        let resv = match ctx.kernel.active_proc() {
+            Ok(p) => match p.mm.validate_munmap(addr, len) {
+                Ok((start, end)) => {
+                    let vma_delta = p.mm.predict_remove_vma_delta(start, end);
+                    let vma_bytes = vma_delta.saturating_mul(VMA_METADATA_BYTES);
+                    let removed = p.mm.committed_bytes_in_range(start, end);
+                    let byte_delta = vma_bytes.saturating_sub(removed);
+                    match p.mm.reserve_delta(vma_delta, byte_delta, vma_bytes) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            ctx.kernel.clear_fs_async_tid(ctx.tid);
+                            return mm_charge_outcome(
+                                ctx,
+                                "munmap",
+                                err,
+                                SyscallOutcome::err(Errno::Enomem),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    ctx.kernel.clear_fs_async_tid(ctx.tid);
+                    return SyscallOutcome::err(e);
+                }
+            },
+            Err(e) => {
+                ctx.kernel.clear_fs_async_tid(ctx.tid);
+                return SyscallOutcome::err(e);
+            }
+        };
         let (pid, munmap_res) = match ctx.kernel.active_proc_mut() {
             Ok(p) => match p.mm.munmap(addr, len) {
                 Ok(res) => (p.pid, res),
@@ -213,16 +189,26 @@ pub fn sys_munmap(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64) -> SyscallOutco
         {
             Ok(f) => f,
             Err(e) => {
+                if let Ok(p) = ctx.kernel.active_proc_mut() {
+                    p.mm.absorb_and_reconcile(resv);
+                }
                 finish_munmap(ctx, addr, len);
                 return SyscallOutcome::err(e);
             }
         };
         if flushes.is_empty() {
+            if let Ok(p) = ctx.kernel.active_proc_mut() {
+                p.mm.absorb_and_reconcile(resv);
+            }
             finish_munmap(ctx, addr, len);
             return SyscallOutcome::ok(0);
         }
         let claims = match ctx.kernel.active_proc_mut() {
-            Ok(p) => p.mm.reserve_unmapping(munmap_res.start, munmap_res.end),
+            Ok(p) => {
+                let claims = p.mm.reserve_unmapping(munmap_res.start, munmap_res.end);
+                p.mm.absorb_and_reconcile(resv);
+                claims
+            }
             Err(e) => {
                 ctx.kernel.clear_fs_async_tid(ctx.tid);
                 return SyscallOutcome::err(e);
@@ -297,9 +283,20 @@ pub fn sys_mmap(
         ctx.kernel.clear_fs_async_tid(ctx.tid);
         return SyscallOutcome::err(e);
     }
-    if let Err(e) = ctx.kernel.active_proc() {
-        ctx.kernel.clear_fs_async_tid(ctx.tid);
-        return SyscallOutcome::err(e);
+    match ctx.kernel.active_proc() {
+        Ok(p) => {
+            if p.mm.has_budget()
+                && VmaProt::from_linux_prot(prot).is_ok_and(VmaProt::is_committed)
+                && page_align_up(len).is_none_or(|l| l > ctx.kernel.budget.limit())
+            {
+                ctx.kernel.clear_fs_async_tid(ctx.tid);
+                return SyscallOutcome::err(Errno::Enomem);
+            }
+        }
+        Err(e) => {
+            ctx.kernel.clear_fs_async_tid(ctx.tid);
+            return SyscallOutcome::err(e);
+        }
     }
 
     let file_backing = if (flags & MAP_ANONYMOUS) == 0 {
@@ -408,14 +405,53 @@ pub fn sys_mmap(
     }
 
     let content = file_backing.as_ref().map(|(_, _, _, bytes, _)| bytes.as_slice());
+    let will_commit = plan.prot.is_committed() || content.is_some_and(|b| !b.is_empty());
+    let resv = match ctx.kernel.active_proc() {
+        Ok(p) => {
+            let new_committed = if will_commit { plan.aligned_len } else { 0 };
+            let replaced = if plan.replace_existing {
+                p.mm.committed_bytes_in_range(plan.start, needed_end)
+                    .saturating_add(p.mm.unmapping_bytes_in_range(plan.start, needed_end))
+            } else {
+                0
+            };
+            let vma_delta = if plan.replace_existing {
+                p.mm.predict_replace_vma_delta(plan.start, needed_end, 1)
+            } else {
+                1
+            };
+            let vma_bytes = vma_delta.saturating_mul(VMA_METADATA_BYTES);
+            let request_total = new_committed.saturating_add(vma_bytes);
+            let byte_delta = request_total.saturating_sub(replaced);
+            match p.mm.reserve_delta(vma_delta, byte_delta, request_total) {
+                Ok(r) => r,
+                Err(err) => {
+                    ctx.kernel.clear_fs_async_tid(ctx.tid);
+                    return mm_charge_outcome(
+                        ctx,
+                        "mmap",
+                        err,
+                        SyscallOutcome::err(Errno::Enomem),
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            ctx.kernel.clear_fs_async_tid(ctx.tid);
+            return SyscallOutcome::err(e);
+        }
+    };
+
     if let Err(e) =
         back_new_mapping(ctx.mem, plan.start, plan.aligned_len, plan.prot.into(), content)
     {
+        drop(resv);
         // The range holds nothing usable now. Whatever was mapped there is gone, as it is
         // when Linux fails a `MAP_FIXED` request after unmapping its target.
         let _ = ctx.mem.discard_pages(plan.start, plan.aligned_len);
         if let Ok(p) = ctx.kernel.active_proc_mut() {
             let _ = p.mm.munmap(plan.start, plan.aligned_len);
+            p.mm.reconcile_release();
         }
         ctx.kernel.clear_fs_async_tid(ctx.tid);
         return SyscallOutcome::err(e);
@@ -423,7 +459,11 @@ pub fn sys_mmap(
     drop(file_backing);
 
     let base_addr = match ctx.kernel.active_proc_mut() {
-        Ok(p) => p.mm.commit_mmap(&plan, backing_req),
+        Ok(p) => {
+            let addr = p.mm.commit_mmap_with_commit(&plan, backing_req, will_commit);
+            p.mm.absorb_and_reconcile(resv);
+            addr
+        }
         Err(e) => {
             ctx.kernel.clear_fs_async_tid(ctx.tid);
             return SyscallOutcome::err(e);
@@ -450,3 +490,7 @@ mod tests;
 #[cfg(test)]
 #[path = "mm_mirror_tests.rs"]
 mod mirror_tests;
+
+#[cfg(test)]
+#[path = "mm_accounting_tests.rs"]
+mod accounting_tests;

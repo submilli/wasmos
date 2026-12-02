@@ -98,20 +98,35 @@ fn vma_splitting_coalescing_mprotect_and_commit_accounting() {
     assert_eq!(base, DYN_BASE);
     assert_eq!(mm.vma_count(), 2); // image + 4-page anon
 
-    // Protect middle two pages as PROT_NONE -> splits into 3 VMAs, drops committed bytes by 2 pages.
+    // Protect middle two pages as PROT_NONE -> splits into 3 VMAs; pages keep content so they
+    // stay committed until unmapped or dropped with MADV_DONTNEED (docs/arch.md §6.3).
     let mid = base.saturating_add(PAGE_SIZE);
     let committed_before = mm.committed_bytes();
     assert_eq!(mm.mprotect(mid, PAGE_SIZE.saturating_mul(2), PROT_NONE), Ok(()));
     assert_eq!(mm.vma_count(), 4);
+    assert_eq!(mm.committed_bytes(), committed_before);
+    assert_eq!(mm.vma_at(mid).map(|v| (v.prot, v.committed)), Some((VmaProt::NONE, true)));
+    assert_eq!(mm.check_access(mid, 16, false, false), Err(Errno::Efault));
+
+    // MADV_DONTNEED on PROT_NONE private anonymous pages drops their committed charge.
+    assert!(mm.madvise(mid, PAGE_SIZE.saturating_mul(2), MADV_DONTNEED).is_ok());
     assert_eq!(
         mm.committed_bytes(),
         committed_before.saturating_sub(PAGE_SIZE.saturating_mul(2))
     );
-    assert_eq!(mm.vma_at(mid).map(|v| v.prot), Some(VmaProt::NONE));
-    assert_eq!(mm.check_access(mid, 16, false, false), Err(Errno::Efault));
+    assert_eq!(mm.vma_at(mid).map(|v| v.committed), Some(false));
 
-    // Restore middle to RW -> coalesces back into a single 4-page VMA!
+    // A fresh PROT_NONE mapping holds no pages and is free.
+    let guard_base = mm.mmap(anon_req(0, PAGE_SIZE.saturating_mul(3), PROT_NONE, ANON_PRIV)).unwrap_or(0);
+    assert_eq!(
+        mm.committed_bytes(),
+        committed_before.saturating_sub(PAGE_SIZE.saturating_mul(2))
+    );
+    assert_eq!(mm.munmap(guard_base, PAGE_SIZE.saturating_mul(3)).map(|_| ()), Ok(()));
+
+    // Restore middle to RW -> re-commits and coalesces back into a single 4-page VMA!
     assert_eq!(mm.mprotect(mid, PAGE_SIZE.saturating_mul(2), RW), Ok(()));
+    assert_eq!(mm.committed_bytes(), committed_before);
     assert_eq!(mm.vma_count(), 2);
     assert_eq!(mm.vma_at(base).map(|v| v.len), Some(PAGE_SIZE.saturating_mul(4)));
 

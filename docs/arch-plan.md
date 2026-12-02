@@ -35,7 +35,7 @@ M0 is mostly toolchain and pipeline work in `T` and `P`. It can run in parallel 
 
 ## Status board
 
-Last updated: 2026-12-01. This is the only place status is recorded.
+Last updated: 2026-12-02. This is the only place status is recorded.
 
 | Status | Meaning |
 |---|---|
@@ -127,7 +127,7 @@ Last updated: 2026-12-01. This is the only place status is recorded.
 | M3-02 | `hostmem`: kernel-owned address spaces | L | Fable 5.2 | M1-08 | `done` |
 | M3-03 | Fault-safe bulk memory operations | M | Fable 5.2 | M3-02 | `done` |
 | M3-04 | Enforced protection | M | Fable 5.2 | M3-01, M3-03 | `done` |
-| M3-05 | Commit accounting and the limit policy | M | Opus 5.5 | M3-04 | `ready` |
+| M3-05 | Commit accounting and the limit policy | M | Opus 5.5 | M3-04 | `done` |
 | M3-06 | Fork by VMA | M | Opus 5.5 | M3-01, M1-09 | `ready` |
 | M3-07 | Lazy fork frame buffer | S | Opus 5.5 | M3-01 | `ready` |
 | M3-08 | Fork refusal rules | S | Opus 5.5 | M3-06, M0-12 | `waiting` |
@@ -166,7 +166,7 @@ Last updated: 2026-12-01. This is the only place status is recorded.
 | M5-04 | Timers | M | Opus 5.5 | M2-04 | `ready` |
 | M5-05 | Thread exit paths | S | Opus 5.5 | M2-03 | `ready` |
 | M5-06 | CPU time | S | Opus 5.5 | M2-11 | `ready` |
-| M5-07 | Thread limits | S | Opus 5.5 | M3-05 | `waiting` |
+| M5-07 | Thread limits | S | Opus 5.5 | M3-05 | `ready` |
 | M5-08 | Thread conformance | M | Opus 5.5 | M5-02, M5-03 | `waiting` |
 | M5-09 | Poll overhead | S | Opus 5.5 | M0-20 | `ready` |
 
@@ -195,9 +195,9 @@ Last updated: 2026-12-01. This is the only place status is recorded.
 | M7-04 | `HostFs` on capability handles | L | Fable 5.2 | M6-04 | `waiting` |
 | M7-05 | `HostNet` and policy | L | Fable 5.2 | M2-05 | `ready` |
 | M7-06 | Console | M | Opus 5.5 | M7-01 | `waiting` |
-| M7-07 | Limits and budget audit | L | Fable 5.2 | M3-05 | `waiting` |
+| M7-07 | Limits and budget audit | L | Fable 5.2 | M3-05 | `ready` |
 | M7-08 | Init and shutdown | S | Opus 5.5 | M7-01 | `waiting` |
-| M7-09 | System information | S | Opus 5.5 | M3-05, M2-08 | `waiting` |
+| M7-09 | System information | S | Opus 5.5 | M3-05, M2-08 | `ready` |
 | M7-10 | Authority lint | S | Opus 5.5 | M7-04, M7-05 | `waiting` |
 
 **M8 — Daemon and multi-OS**
@@ -828,6 +828,12 @@ Repo: K · Depends: M3-04 · Model: Opus 5.5
   - Move the size of a process memory to `TASK_SIZE` and placement to sparse mode (arch §6.2): the size is then only a bound, and nothing is charged for it.
   - Limit the host mappings an OS can create. Each run of pages with one protection is one, and once `PROT_NONE` mappings are free the memory limit no longer bounds them (arch §6.2, risk 8). Charge VMAs to the budget and cap them per OS, with `ENOMEM` at the cap.
 - **Done when:** tests cover both policies; a memory hog ends the OS as `OomKilled` with the diagnosis attached; a request larger than the limit gets `ENOMEM` and the OS continues; budget use returns to zero after every test.
+- **Outcome (2026-12-02):**
+  - **Commit accounting & VMA cap (`crates/kernel/src/{oom.rs,budget.rs,mm/accounting.rs}`, `crates/kernel/src/syscall/{mm.rs,mm_ops.rs}`):** `AddressSpace` tracks per-VMA `committed: bool` and holds RAII byte + VMA-count guards (`MmAccounting`). Pages with any access (plus `NULL_PAGE_PERM` while page 0 is readable) are charged on map/upgrade and released immediately on unmap, shrink, `MADV_DONTNEED` of private anonymous `PROT_NONE` pages, or process drop; `mprotect(..., PROT_NONE)` keeps committed pages charged while fresh `PROT_NONE` mappings hold no pages and are free (only `VMA_METADATA_BYTES = 256` per VMA). Each OS enforces a per-OS VMA cap (`DEFAULT_MAX_VMAS_PER_OS = 16_384`, configurable via `WasmOs::with_max_vmas`), returning `ENOMEM` at the cap without ending the OS.
+  - **Limit policy & outcomes (`crates/kernel/src/oom.rs`, `crates/vm/src/{error.rs,run_queue.rs,os_instance.rs,os.rs,scheduler.rs,session.rs}`, `crates/cli/src/{args.rs,commands.rs}`):** `OomPolicy::{KillOs, Fail}` defaults to `KillOs` (CLI `--oom-policy kill-os|fail`). Under `KillOs`, an incremental commit charge crossing `memory.max` ends the OS with `OsOutcome::OomKilled(Box<OomDiagnosis>)` (CLI exit code `137`), recording the triggering pid/process/operation/requested/used/limit bytes and largest consumers. Single requests exceeding `memory.max` fail with `ENOMEM`, and stored-data growth (`tmpfs`) fails with `ENOSPC`, without ending the OS.
+  - **Guest visibility (`crates/kernel/src/vfs/{dev_proc.rs,sysfs.rs}`):** `/proc/meminfo` reports `MemTotal`, `MemFree`, `MemAvailable`, `CommitLimit`, and `Committed_AS`; read-only `/sys/fs/cgroup/{cgroup.controllers,memory.max,memory.current,memory.events}` expose the `memory` controller, limit, current usage, and `oom`/`oom_kill` counters (`Os::oom_count()`, `RunOutput::oom_count`).
+  - **Sparse mode & `TASK_SIZE` bound (`crates/hostmem/src/reservation.rs`, `crates/vm/src/{guest_mem.rs,state.rs,memory.rs,loader.rs,dylink/mod.rs,lifecycle/fork.rs}`):** process `memory64` size is now `TASK_SIZE` (uncharged in `StoreBudgetLimiter`; guest `memory.grow` stays disabled) with `AddressSpaceMode::Sparse` placement at `>= DYN_BASE`. `Reservation::committed_high_water()` keeps `discard`, `set_access(None)`, and `committed_runs` O(committed high-water) rather than scanning `TASK_SIZE`.
+  - **Verification:** `crates/kernel/src/syscall/mm_accounting_tests.rs`, `crates/kernel/src/mm/proptest.rs`, `crates/vm/tests/commit_accounting_oom.rs`, and `busybox/memory_cgroup_and_meminfo` in `tests/conformance/suite.json` verify both policies, `OomKilled` with diagnosis and exit code 137, `ENOMEM` on oversized requests and VMA cap, `ENOSPC` on `tmpfs`, sparse `TASK_SIZE` placement, cgroup/meminfo visibility, and zero budget/reservation leak after every test. `M5-07`, `M7-07`, and `M7-09` are now `ready`.
 
 ### M3-06 · Fork by VMA `M`
 Repo: K · Depends: M3-01, M1-09 · Model: Opus 5.5

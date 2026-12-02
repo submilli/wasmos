@@ -13,7 +13,8 @@ use wasmos_abi::{
 };
 use wasmos_kernel::dylink::{PreloadedDsoCache, has_dylink_section};
 use wasmos_kernel::entropy::Entropy;
-use wasmos_kernel::mm::{AddressSpace, AddressSpaceMode, InitialRegion};
+use wasmos_kernel::mem::PagePerm;
+use wasmos_kernel::mm::{AddressSpace, AddressSpaceMode, NULL_PAGE_PERM};
 use wasmos_kernel::signal::SIGILL;
 use wasmtime::{
     Extern, ExternType, Func, FuncType, Global, GlobalType, Instance, Linker, Memory, Module,
@@ -24,7 +25,8 @@ use crate::error::{GuestFault, KernelBug};
 use crate::fault::{HostTrap, VmResult, classify_resource_error};
 use crate::memory::{
     FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, align_up_pow2, allocate_image_memory,
-    build_initial_image_regions, bytes_to_pages, init_kernel_block_at, protect_image, write_guest,
+    build_initial_image_regions, bytes_to_pages, init_kernel_block_at, mm_charge_to_vm_error,
+    protect_image, write_guest,
 };
 use crate::os::Os;
 use crate::process_vm::{
@@ -81,21 +83,8 @@ pub(crate) struct SpawnedImage {
     pub(crate) saved_sp: i64,
     pub(crate) kb_addr: u64,
     pub(crate) dso_tls_bases: Vec<i64>,
-    pub(crate) brk_start: u64,
-    pub(crate) initial_regions: Vec<InitialRegion>,
+    pub(crate) mm: AddressSpace,
     pub(crate) dyn_state: Option<DynamicProcessVm>,
-}
-
-impl SpawnedImage {
-    #[must_use]
-    pub(crate) fn build_address_space(&self, task_size: u64) -> AddressSpace {
-        AddressSpace::from_initial_regions(
-            AddressSpaceMode::Flat,
-            &self.initial_regions,
-            self.brk_start,
-            task_size,
-        )
-    }
 }
 
 /// Newly constructed `Store<StoreData>`, instantiated image, and `_start` fiber ready to become
@@ -122,32 +111,55 @@ impl PreparedProcessVm {
     }
 
     #[must_use]
-    pub(crate) fn into_process_vm(self, os: &Arc<Os>, pid: i32, module: Module) -> Box<ProcessVm> {
+    pub(crate) fn into_process_vm(
+        self,
+        os: &Arc<Os>,
+        pid: i32,
+        module: Module,
+    ) -> (Box<ProcessVm>, AddressSpace) {
+        let Self {
+            store_id,
+            store,
+            spawned,
+            entry_fiber,
+        } = self;
+        let SpawnedImage {
+            memory,
+            instance,
+            kb_global,
+            tls_base,
+            stack_pointer,
+            saved_sp,
+            dso_tls_bases,
+            mm,
+            dyn_state,
+            ..
+        } = spawned;
         let mut proc_vm = Box::new(ProcessVm::new(
             Arc::clone(os),
             ProcessVmParts {
                 pid,
-                store_id: self.store_id,
-                store: self.store,
+                store_id,
+                store,
                 module,
-                memory: self.spawned.memory,
-                dyn_state: self.spawned.dyn_state,
+                memory,
+                dyn_state,
             },
         ));
         proc_vm.insert_thread(
             pid,
             ThreadVm {
-                fiber_id: Some(self.entry_fiber),
-                entry_instance: self.spawned.instance,
-                kb_global: self.spawned.kb_global,
+                fiber_id: Some(entry_fiber),
+                entry_instance: instance,
+                kb_global,
                 entry_boot_ptr: None,
-                tls_base: self.spawned.tls_base,
-                stack_pointer: self.spawned.stack_pointer,
-                saved_sp: self.spawned.saved_sp,
-                dso_tls_bases: self.spawned.dso_tls_bases,
+                tls_base,
+                stack_pointer,
+                saved_sp,
+                dso_tls_bases,
             },
         );
-        proc_vm
+        (proc_vm, mm)
     }
 }
 
@@ -404,15 +416,42 @@ pub(crate) async fn spawn_image_into_new_store(
         let min_pages = find_imported_memory_min(module)?;
         let fb_pages = bytes_to_pages(FORK_FRAME_BUF_BYTES).max(1);
         let init_pages = min_pages.saturating_add(aux_pages).saturating_add(fb_pages);
+        let aux_page_base = min_pages.saturating_mul(WASM_PAGE_SIZE);
+        let aux_bytes = aux_pages.saturating_mul(WASM_PAGE_SIZE);
+        let frame_buf_start = aux_page_base.saturating_add(aux_bytes);
+        let brk_start = init_pages.saturating_mul(WASM_PAGE_SIZE);
+        let initial_regions = build_initial_image_regions(
+            aux_page_base,
+            None,
+            (aux_page_base, aux_bytes),
+            frame_buf_start,
+            brk_start,
+        );
+        let mut initial_mm = AddressSpace::from_initial_regions(
+            AddressSpaceMode::Sparse,
+            &initial_regions,
+            brk_start,
+            os.task_size(),
+        );
+        initial_mm
+            .charge_initial(&os.budget, NULL_PAGE_PERM != PagePerm::NONE)
+            .map_err(|err| mm_charge_to_vm_error(os, lookup_pid, "exec", err))?;
         let mem = allocate_image_memory(&mut store, init_pages)?;
         load_static_image(
-            &*os.entropy, os.linker(), &mut store, module, mem, min_pages, aux_pages, init_pages,
-            argv, env,
+            &*os.entropy,
+            os.linker(),
+            &mut store,
+            module,
+            mem,
+            (aux_page_base, aux_bytes, frame_buf_start),
+            initial_mm,
+            argv,
+            env,
         )
         .await?
     };
     // The image is laid out: from here on its pages have the protection of their mappings.
-    protect_image(&mut store, spawned.memory, &spawned.build_address_space(os.task_size()))?;
+    protect_image(&mut store, spawned.memory, &spawned.mm)?;
     let start_fn = spawned
         .instance
         .get_typed_func::<(), ()>(&mut store, "_start")
@@ -435,20 +474,14 @@ async fn load_static_image(
     store: &mut Store<StoreData>,
     module: &Module,
     mem: Memory,
-    min_pages: u64,
-    aux_pages: u64,
-    init_pages: u64,
+    (aux_page_base, aux_bytes, frame_buf_start): (u64, u64, u64),
+    mm: AddressSpace,
     argv: &[&str],
     env: &[&str],
 ) -> VmResult<SpawnedImage> {
     let (instance, kb_global) = instantiate_with_memory(linker, &mut *store, module, mem).await?;
     let (tls_base, stack_pointer) = extract_process_globals(&mut *store, &instance)?;
-
-    let aux_page_base = min_pages.saturating_mul(WASM_PAGE_SIZE);
-    let aux_bytes = aux_pages.saturating_mul(WASM_PAGE_SIZE);
-    let frame_buf_start = aux_page_base.saturating_add(aux_bytes);
     let frame_buf_end = frame_buf_start.saturating_add(FORK_FRAME_BUF_BYTES);
-    let brk_start = init_pages.saturating_mul(WASM_PAGE_SIZE);
 
     let sp_val = write_initial_stack(
         entropy,
@@ -478,13 +511,6 @@ async fn load_static_image(
             .set(&mut *store, Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())))
             .map_err(KernelBug::Engine)?;
     }
-    let initial_regions = build_initial_image_regions(
-        aux_page_base,
-        None,
-        (aux_page_base, aux_bytes),
-        frame_buf_start,
-        brk_start,
-    );
     Ok(SpawnedImage {
         memory: mem,
         instance,
@@ -494,8 +520,7 @@ async fn load_static_image(
         saved_sp: sp_i64,
         kb_addr,
         dso_tls_bases: Vec::new(),
-        brk_start,
-        initial_regions,
+        mm,
         dyn_state: None,
     })
 }

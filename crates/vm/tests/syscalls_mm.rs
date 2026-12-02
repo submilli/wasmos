@@ -83,7 +83,8 @@ fn brk_query_grow_across_pages_read_write_shrink_and_regrow_zeroed() {
     let _ = record_load_i64_at_dyn(&mut p, brk0, span2.saturating_sub(8));
     let _ = record_load_i64_at_dyn(&mut p, brk0, PAGE_SIZE.saturating_mul(3));
 
-    // 5. Once mmap allocates above aligned_cur_brk, brk refuses to collide and returns cur_brk
+    // 5. In sparse mode, non-fixed mmap places at DYN_BASE (16 MiB); placing a MAP_FIXED VMA
+    //    right above aligned_cur_brk prevents brk from colliding and returns cur_brk.
     let _ = p.record_sys(
         "SYS_mmap",
         &[
@@ -91,6 +92,18 @@ fn brk_query_grow_across_pages_read_write_shrink_and_regrow_zeroed() {
             Arg::U64(PAGE_SIZE),
             Arg::I32(linux::PROT_READ | linux::PROT_WRITE),
             Arg::I32(linux::MAP_PRIVATE | linux::MAP_ANONYMOUS),
+            Arg::I32(-1),
+            Arg::I64(0),
+        ],
+    );
+    let fence_addr = add_local_u64(&mut p, brk0, PAGE_SIZE.saturating_mul(4));
+    let _ = p.record_sys(
+        "SYS_mmap",
+        &[
+            Arg::LocalI64(fence_addr),
+            Arg::U64(PAGE_SIZE),
+            Arg::I32(linux::PROT_READ | linux::PROT_WRITE),
+            Arg::I32(linux::MAP_PRIVATE | linux::MAP_ANONYMOUS | linux::MAP_FIXED),
             Arg::I32(-1),
             Arg::I64(0),
         ],
@@ -110,7 +123,8 @@ fn brk_query_grow_across_pages_read_write_shrink_and_regrow_zeroed() {
     let expected_brk2 = brk0_val.saturating_add(i64::try_from(span2).unwrap_or(0));
     let expected_shrink = brk0_val.saturating_add(page_i64);
     let expected_brk3 = brk0_val.saturating_add(i64::try_from(span3).unwrap_or(0));
-    let expected_mmap = brk0_val.saturating_add(page_i64.saturating_mul(4));
+    let expected_mmap = i64::try_from(wasmos_abi::DYN_BASE).unwrap_or(0);
+    let expected_fence = brk0_val.saturating_add(page_i64.saturating_mul(4));
     assert_eq!(
         rets,
         vec![
@@ -129,6 +143,7 @@ fn brk_query_grow_across_pages_read_write_shrink_and_regrow_zeroed() {
             0,
             0,
             expected_mmap,
+            expected_fence,
             expected_brk3,
         ]
     );

@@ -247,8 +247,7 @@ pub(crate) fn register_pid1(
     let is_dynamic = prepared.spawned.dyn_state.is_some();
     let pid1_loaded_dsos = prepared.loaded_dso_pairs();
     let kb_addr = prepared.spawned.kb_addr;
-    let pid1_mm = prepared.spawned.build_address_space(os.task_size());
-    let pid1_vm = prepared.into_process_vm(os, 1, init.module.clone());
+    let (pid1_vm, pid1_mm) = prepared.into_process_vm(os, 1, init.module.clone());
 
     let displaced = {
         let mut kernel = os.lock_kernel()?;
@@ -297,10 +296,10 @@ pub(crate) fn collect_run_output(os: &Os) -> Result<RunOutput, KernelBug> {
     os.sched.shutdown_all();
     let (outcome, stdout, stderr, crashes) = {
         let k = os.lock_kernel()?;
-        let outcome = if let Some(z) = k.zombies.get(&1) {
-            OsOutcome::from_wait_status(z.wait_status)
-        } else if let Some(recorded) = os.sched.outcome() {
+        let outcome = if let Some(recorded) = os.sched.outcome() {
             recorded
+        } else if let Some(z) = k.zombies.get(&1) {
+            OsOutcome::from_wait_status(z.wait_status)
         } else {
             OsOutcome::Deadlocked
         };
@@ -311,12 +310,14 @@ pub(crate) fn collect_run_output(os: &Os) -> Result<RunOutput, KernelBug> {
             k.crashes.reports().to_vec(),
         )
     };
+    let exit_code = outcome.exit_code();
     Ok(RunOutput {
         outcome,
-        exit_code: outcome.exit_code(),
+        exit_code,
         stdout,
         stderr,
         crashes,
         scheduler_metrics: os.scheduler_metrics(),
+        oom_count: os.oom_count(),
     })
 }

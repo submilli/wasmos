@@ -11,7 +11,7 @@ use wasmos_abi::{Errno, PAGE_SIZE};
 
 use super::tree::remove_interval;
 use super::{
-    AddressSpace, BrkPlan, MmapBackingReq, MmapPlan, MmapRequest, MunmapResult,
+    AddressSpace, BrkPlan, MmapBackingReq, MmapPlan, MmapRequest, MprotectPlan, MunmapResult,
     SharedWritebackSpan, Vma, VmaBacking, VmaFlags, VmaProt, VmaSharing, is_page_aligned,
     page_align_up,
 };
@@ -94,6 +94,7 @@ impl AddressSpace {
                         start: map_start,
                         len: map_end.saturating_sub(map_start),
                         prot: VmaProt::RW,
+                        committed: true,
                         sharing: VmaSharing::Private,
                         flags: VmaFlags::default(),
                         backing: VmaBacking::Anonymous,
@@ -193,6 +194,17 @@ impl AddressSpace {
     /// Commits a planned `mmap` into the VMA tree, replacing overlapping VMAs and trimming any
     /// overlapping `unmapping` reservations when `plan.replace_existing` is set.
     pub fn commit_mmap(&mut self, plan: &MmapPlan, backing: MmapBackingReq) -> u64 {
+        self.commit_mmap_with_commit(plan, backing, plan.prot.is_committed())
+    }
+
+    /// Commits a planned `mmap` with explicit initial page commitment state (`committed == true`
+    /// when `prot` grants access or file content was copied into the mapping).
+    pub fn commit_mmap_with_commit(
+        &mut self,
+        plan: &MmapPlan,
+        backing: MmapBackingReq,
+        committed: bool,
+    ) -> u64 {
         let end = plan.end();
         if plan.replace_existing {
             let _ = self.remove_range(plan.start, end);
@@ -216,6 +228,7 @@ impl AddressSpace {
             start: plan.start,
             len: plan.aligned_len,
             prot: plan.prot,
+            committed,
             sharing: plan.sharing,
             flags: VmaFlags::default(),
             backing: vma_backing,
@@ -229,8 +242,8 @@ impl AddressSpace {
         Ok(self.commit_mmap(&plan, req.backing))
     }
 
-    /// Unmaps `[addr, align_up(addr + len))`, returning any extracted `MAP_SHARED` writeback spans.
-    pub fn munmap(&mut self, addr: u64, len: u64) -> Result<MunmapResult, Errno> {
+    /// Validates `SYS_munmap(addr, len)` arguments without mutating `self`, returning `(start, end)`.
+    pub fn validate_munmap(&self, addr: u64, len: u64) -> Result<(u64, u64), Errno> {
         if len == 0 || !is_page_aligned(addr) {
             return Err(Errno::Einval);
         }
@@ -242,9 +255,15 @@ impl AddressSpace {
         if self.overlaps_kernel_block(addr, end) {
             return Err(Errno::Einval);
         }
-        let shared_flushes = self.remove_range(addr, end);
+        Ok((addr, end))
+    }
+
+    /// Unmaps `[addr, align_up(addr + len))`, returning any extracted `MAP_SHARED` writeback spans.
+    pub fn munmap(&mut self, addr: u64, len: u64) -> Result<MunmapResult, Errno> {
+        let (start, end) = self.validate_munmap(addr, len)?;
+        let shared_flushes = self.remove_range(start, end);
         Ok(MunmapResult {
-            start: addr,
+            start,
             end,
             shared_flushes,
         })
@@ -255,8 +274,14 @@ impl AddressSpace {
         self.claim_unmapping(start, end)
     }
 
-    /// Updates protection bits on `[addr, align_up(addr + len))` (`SYS_mprotect`).
-    pub fn mprotect(&mut self, addr: u64, len: u64, prot: i32) -> Result<(), Errno> {
+    /// Validates and plans `SYS_mprotect(addr, len, prot)` without mutating `self`.
+    /// Returns `Ok(None)` for the valid no-op `len == 0`.
+    pub fn plan_mprotect(
+        &self,
+        addr: u64,
+        len: u64,
+        prot: i32,
+    ) -> Result<Option<MprotectPlan>, Errno> {
         if !is_page_aligned(addr) {
             return Err(Errno::Einval);
         }
@@ -265,7 +290,7 @@ impl AddressSpace {
             return Err(Errno::Enomem);
         }
         if len == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let aligned_len = page_align_up(len).ok_or(Errno::Enomem)?;
         let end = addr.checked_add(aligned_len).ok_or(Errno::Enomem)?;
@@ -292,17 +317,40 @@ impl AddressSpace {
             cur = vma.end().min(end);
         }
 
-        self.split_at_boundary(addr);
-        self.split_at_boundary(end);
-        for (_, vma) in self.vmas.range_mut(addr..end) {
-            vma.prot = new_prot;
-            if new_prot.contains_write() && vma.sharing == VmaSharing::Shared {
+        let commit_delta = self.mprotect_commit_delta(addr, end, new_prot);
+        let vma_delta = self.predict_split_vma_delta(addr, end);
+        Ok(Some(MprotectPlan {
+            start: addr,
+            end,
+            new_prot,
+            commit_delta,
+            vma_delta,
+        }))
+    }
+
+    /// Applies a previously validated [`MprotectPlan`] to `self`.
+    pub fn commit_mprotect(&mut self, plan: MprotectPlan) {
+        self.split_at_boundary(plan.start);
+        self.split_at_boundary(plan.end);
+        for (_, vma) in self.vmas.range_mut(plan.start..plan.end) {
+            vma.prot = plan.new_prot;
+            if plan.new_prot.is_committed() {
+                vma.committed = true;
+            }
+            if plan.new_prot.contains_write() && vma.sharing == VmaSharing::Shared {
                 if let VmaBacking::File { may_have_dirty, .. } = &mut vma.backing {
                     *may_have_dirty = true;
                 }
             }
         }
-        self.coalesce_range(addr, end);
+        self.coalesce_range(plan.start, plan.end);
+    }
+
+    /// Updates protection bits on `[addr, align_up(addr + len))` (`SYS_mprotect`).
+    pub fn mprotect(&mut self, addr: u64, len: u64, prot: i32) -> Result<(), Errno> {
+        if let Some(plan) = self.plan_mprotect(addr, len, prot)? {
+            self.commit_mprotect(plan);
+        }
         Ok(())
     }
 
