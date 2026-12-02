@@ -671,10 +671,24 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 | Interface | Value |
 |---|---|
 | `riscv_flush_icache` (259) | must be called after writing code, as on Linux. Flags other than 0 and `SYS_RISCV_FLUSH_ICACHE_LOCAL` fail with `EINVAL`. |
-| `riscv_hwprobe` (258) | reports IMA, F, D and C, and nothing optional |
+| `riscv_hwprobe` (258) | reports IMA, F, D and C, and nothing optional; see below |
 | `AT_HWCAP` | `0x112D` |
+| `/proc/cpuinfo` | `isa : rv64imafdc_zicsr_zifencei` for every CPU |
 | `uname -m` | `wasm64` |
 | `cycle`, `time`, `instret` (CSRs `0xc00`..`0xc02`) | each reads `CLOCK_MONOTONIC` in nanoseconds: there is no count of cycles or instructions. A write to one is an illegal instruction, as on hardware. The same holds in a RISC-V executable ([16](#16-risc-v-executables)), where the Go runtime's `cputicks` is `rdtime`. |
+
+**`riscv_hwprobe`.** Every CPU gives the same answers, so any CPU set that names an online CPU gets them, and the null set of size 0 means all CPUs; a set that names none fails with `EINVAL`. `flags` must be 0: `RISCV_HWPROBE_WHICH_CPUS` fails with `EINVAL`, as on Linux before 6.9.
+
+| Key | Value |
+|---|---|
+| `MVENDORID`, `MARCHID`, `MIMPID` (0–2) | 0 |
+| `BASE_BEHAVIOR` (3) | `IMA` |
+| `IMA_EXT_0` (4) | `FD` \| `C`: no V and no Z extension |
+| `CPUPERF_0` (5), `MISALIGNED_SCALAR_PERF` (9) | `MISALIGNED_UNKNOWN` |
+| `ZICBOZ_BLOCK_SIZE` (6) | 0 |
+| `HIGHEST_VIRT_ADDRESS` (7) | `TASK_SIZE` − 1 |
+| `TIME_CSR_FREQ` (8) | 1,000,000,000: `time` counts nanoseconds |
+| any other | the key becomes −1 and the value 0 |
 
 **Floating point.** F and D behave as RISC-V specifies, with two exceptions. They are the ones WebAssembly makes, so RV64 code computes as the WebAssembly code around it does:
 

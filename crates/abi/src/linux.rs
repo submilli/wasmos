@@ -104,6 +104,24 @@ pub const AT_HWCAP: u64 = 16;
 pub const AT_SECURE: u64 = 23;
 pub const AT_RANDOM: u64 = 25;
 
+// `riscv_hwprobe(2)` keys and values (`asm/hwprobe.h`). A pair is `{ __s64 key; __u64 value; }`.
+pub const RISCV_HWPROBE_PAIR_BYTES: u64 = 16;
+pub const RISCV_HWPROBE_KEY_MVENDORID: i64 = 0;
+pub const RISCV_HWPROBE_KEY_MARCHID: i64 = 1;
+pub const RISCV_HWPROBE_KEY_MIMPID: i64 = 2;
+pub const RISCV_HWPROBE_KEY_BASE_BEHAVIOR: i64 = 3;
+pub const RISCV_HWPROBE_BASE_BEHAVIOR_IMA: u64 = 1 << 0;
+pub const RISCV_HWPROBE_KEY_IMA_EXT_0: i64 = 4;
+pub const RISCV_HWPROBE_IMA_FD: u64 = 1 << 0;
+pub const RISCV_HWPROBE_IMA_C: u64 = 1 << 1;
+pub const RISCV_HWPROBE_KEY_CPUPERF_0: i64 = 5;
+pub const RISCV_HWPROBE_MISALIGNED_UNKNOWN: u64 = 0;
+pub const RISCV_HWPROBE_KEY_ZICBOZ_BLOCK_SIZE: i64 = 6;
+pub const RISCV_HWPROBE_KEY_HIGHEST_VIRT_ADDRESS: i64 = 7;
+pub const RISCV_HWPROBE_KEY_TIME_CSR_FREQ: i64 = 8;
+pub const RISCV_HWPROBE_KEY_MISALIGNED_SCALAR_PERF: i64 = 9;
+pub const RISCV_HWPROBE_WHICH_CPUS: u32 = 1 << 0;
+
 // `getrandom(2)` flags (`linux/random.h`)
 pub const GRND_NONBLOCK: u32 = 0x0001;
 pub const GRND_RANDOM: u32 = 0x0002;

@@ -359,9 +359,11 @@ The engine commits nothing in a process memory. Its size is only the bound compi
 | reserved | address space only: no content, no access |
 | committed, no access | holds content; a touch faults |
 | committed, read / read-write | usable |
+| committed, read / read-write, executable | usable, and RV64 code may run from it |
 
 - `commit` turns reserved pages into zero-filled committed pages. `protect` changes the access of committed pages and keeps their content. `decommit` discards the content and returns the pages to the host.
 - **The table never records more access than the host grants.** Access is granted on the host first and recorded second, and taken away in the opposite order. A check against the table followed by a copy therefore cannot fault, provided the address space is not changed in between.
+- **Execute is a bit of the table, not a host protection.** A page of a `PROT_EXEC` mapping is marked executable: the interpreter may fetch RV64 instructions from it ([8.1](#81-model)), and `GuestMem::check_exec` is the check before a fetch. The host never maps guest memory executable, so nothing backs the bit but read access, which it requires. It is kept while a page stays readable and cleared when the page loses all access or is decommitted; the mapping's protection sets it again on every `mprotect`, `mremap` and `fork`, through the same mirroring as the rest.
 
 Two things are needed to make this safe:
 
@@ -593,9 +595,9 @@ JITs patch code in place and commonly use writable-and-executable mappings.
 | Interface | Value |
 |---|---|
 | `riscv_flush_icache` (259) | implemented; flags other than 0 and `LOCAL` return `EINVAL` |
-| `riscv_hwprobe` (258) | reports IMA plus F, D and C; nothing optional |
+| `riscv_hwprobe` (258) | reports IMA plus F, D and C; nothing optional (details in [`abi.md`](abi.md) §12.5) |
 | `AT_HWCAP` | `0x112D` (IMAFDC) |
-| `/proc/cpuinfo` | an `isa` line starting `rv64imafdc` |
+| `/proc/cpuinfo` | `isa : rv64imafdc_zicsr_zifencei` for every CPU |
 | `uname -m` | unchanged (`wasm64`) |
 
 ### 8.10 Conformance and later work

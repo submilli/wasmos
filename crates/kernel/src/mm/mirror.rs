@@ -11,6 +11,9 @@
 //! | VMA with read or execute access | read-only |
 //! | VMA with write access | read-write |
 //!
+//! A VMA with execute access also makes its pages executable ([`PagePerm::exec`]): the guest may
+//! run RV64 code from them. `mmap` and `mprotect` allow that only at or above `DYN_BASE`.
+//!
 //! Syscalls that know exactly what changed call those two operations themselves. Everything
 //! else (a new image, a forked child, the end of an operation that can be overtaken by another)
 //! calls [`AddressSpace::mirror_range`], which derives the pages from the tree and so cannot
@@ -25,16 +28,12 @@ use crate::mem::{GuestMem, PagePerm};
 
 impl From<VmaProt> for PagePerm {
     /// The page access that enforces `prot`. The host has no write-only or execute-only page,
-    /// so write access includes read access and execute access is read access: executable
+    /// so write access includes read access and execute access includes read access: executable
     /// guest memory holds RV64 code that an interpreter reads (`docs/arch.md` §8.1).
     fn from(prot: VmaProt) -> Self {
-        if prot.contains_write() {
-            Self::RW
-        } else if prot.contains_read() || prot.contains_exec() {
-            Self::RO
-        } else {
-            Self::NONE
-        }
+        let exec = prot.contains_exec();
+        let read = prot.contains_read() || prot.contains_write() || exec;
+        Self { read, write: prot.contains_write(), exec }
     }
 }
 
@@ -180,14 +179,51 @@ mod tests {
         for (prot, perm) in [
             (VmaProt::NONE, PagePerm::NONE),
             (VmaProt::READ, PagePerm::RO),
-            (VmaProt::EXEC, PagePerm::RO),
-            (VmaProt::RX, PagePerm::RO),
+            (VmaProt::EXEC, PagePerm::RX),
+            (VmaProt::RX, PagePerm::RX),
             (VmaProt::WRITE, PagePerm::RW),
             (VmaProt::RW, PagePerm::RW),
-            (VmaProt::RWX, PagePerm::RW),
+            (VmaProt::RWX, PagePerm::RWX),
         ] {
             assert_eq!(PagePerm::from(prot), perm, "{prot:?}");
         }
+    }
+
+    #[test]
+    fn execute_access_reaches_the_pages_and_leaves_with_it() {
+        use wasmos_abi::DYN_BASE;
+        use wasmos_abi::linux::PROT_EXEC;
+        let mut mm = AddressSpace::new_sparse(2 * P, DEFAULT_TASK_SIZE);
+        let code = anon(&mut mm, 2, PROT_READ | PROT_EXEC);
+        let data = anon(&mut mm, 1, PROT_READ | PROT_WRITE);
+        assert_eq!((code, data), (DYN_BASE, DYN_BASE + 2 * P));
+        let mem_len = usize::try_from(DYN_BASE + 4 * P).unwrap_or(0);
+        let mut mem = VecGuestMem::with_max_bytes(mem_len, DYN_BASE + 4 * P);
+        assert_eq!(mm.mirror_all(&mut mem), Ok(()));
+        let exec = |mem: &VecGuestMem, addr: u64| mem.check_exec(addr, 4).is_ok();
+        assert!(exec(&mem, code) && exec(&mem, code + P), "PROT_EXEC pages are executable");
+        assert!(!exec(&mem, data) && !exec(&mem, 2 * P), "other pages are not");
+        assert_eq!(mem.check_exec(code + P - 2, 4), Ok(code + P + 2), "across two code pages");
+        assert_eq!(mem.check_exec(code + 2 * P - 2, 4), Err(Errno::Efault), "into data");
+        assert_eq!(mem.check_access(code, 4, false), Ok(code + 4), "executable is readable");
+        assert_eq!(mem.check_access(code, 4, true), Err(Errno::Efault), "and not writable");
+
+        // A JIT's W^X flip: writable and not executable, then executable and not writable.
+        assert_eq!(mm.mprotect(code, P, PROT_READ | PROT_WRITE), Ok(()));
+        assert_eq!(mm.mirror_range(&mut mem, code, code + P), Ok(()));
+        assert!(!exec(&mem, code) && exec(&mem, code + P));
+        assert_eq!(mm.mprotect(code, P, PROT_READ | PROT_EXEC), Ok(()));
+        assert_eq!(mm.mirror_range(&mut mem, code, code + P), Ok(()));
+        assert!(exec(&mem, code));
+        // Writable and executable at once is allowed above DYN_BASE.
+        assert_eq!(mm.mprotect(data, P, PROT_READ | PROT_WRITE | PROT_EXEC), Ok(()));
+        assert_eq!(mm.mirror_range(&mut mem, data, data + P), Ok(()));
+        assert_eq!(mem.page_perm(data >> PAGE_SHIFT), PagePerm::RWX);
+        // No access, and unmapping, take execute away.
+        assert_eq!(mm.mprotect(code, P, PROT_NONE), Ok(()));
+        mm.munmap(code + P, P).unwrap_or_else(|e| panic!("munmap: {e:?}"));
+        assert_eq!(mm.mirror_range(&mut mem, code, code + 2 * P), Ok(()));
+        assert!(!exec(&mem, code) && !exec(&mem, code + P));
     }
 
     #[test]

@@ -4,13 +4,18 @@
 pub const PERM_READ: u8 = 0b0000_0001;
 /// Table bit: the page may be written. Never set without [`PERM_READ`].
 pub const PERM_WRITE: u8 = 0b0000_0010;
+/// Table bit: the guest may fetch RV64 instructions from the page (`docs/arch.md` §8.1). Never
+/// set without [`PERM_READ`]. It is guest metadata only: the host never maps a page of a linear
+/// memory executable, so no host protection backs it and [`Access`] does not include it.
+pub const PERM_EXEC: u8 = 0b0000_0100;
 /// Table bit: the page is committed (it holds content, even if it has no access).
 pub const PERM_COMMITTED: u8 = 0b1000_0000;
 
 /// Host access to a committed page.
 ///
 /// There is no execute level: guest code is Wasm or interpreted RV64, so no page of a linear
-/// memory is ever host-executable.
+/// memory is ever host-executable. Whether the guest may execute a page is the separate
+/// [`PERM_EXEC`] bit of the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Access {
     /// No access. A touch faults.
@@ -107,6 +112,10 @@ mod tests {
         assert_eq!(PageState::Reserved.to_entry(), 0);
         assert_eq!(Access::ReadWrite.bits() & PERM_READ, PERM_READ);
         assert_eq!(Access::from_bits(PERM_COMMITTED), Access::None);
+        // The execute bit is not host access: it decodes to the access beside it.
+        let rx = PERM_COMMITTED | PERM_READ | PERM_EXEC;
+        assert_eq!(PageState::from_entry(rx), PageState::Committed(Access::Read));
+        assert_eq!(Access::ReadWrite.bits() & PERM_EXEC, 0);
     }
 
     #[test]

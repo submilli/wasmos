@@ -379,7 +379,7 @@ fn riscv_syscalls_and_at_hwcap_follow_abi_v2() {
     push_sleb(&mut body, i64::try_from(AT_HWCAP_RV64GC).unwrap_or(0));
     body.extend_from_slice(&[0x52, 0x04, 0x40, 0x41, 11, 0x10, 1, 0x1a, 0x0b]);
     body.extend_from_slice(&[0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x41, 0, 0x10, 2, 0x42]);
-    push_sleb(&mut body, Errno::Enosys.to_syscall_ret());
+    push_sleb(&mut body, 0); // `riscv_hwprobe` with no pairs
     body.extend_from_slice(&[0x52, 0x04, 0x40, 0x41, 12, 0x10, 1, 0x1a, 0x0b]);
     body.extend_from_slice(&[
         0x42, 0, 0x42, 0, 0x42, 0, 0x10, 3, 0x42, 0, 0x52, 0x04, 0x40, 0x41, 13, 0x10, 1, 0x1a,

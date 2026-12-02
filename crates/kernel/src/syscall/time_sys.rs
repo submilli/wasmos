@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use wasmos_abi::linux::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, TIMER_ABSTIME};
 use wasmos_abi::wire::{ITimerVal, RUsage, Rlimit64, SysInfo, Timespec, Timeval, Tms, UtsName};
-use wasmos_abi::{Errno, SYS_RISCV_FLUSH_ICACHE_LOCAL};
+use wasmos_abi::Errno;
 
 use super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
 
@@ -210,30 +210,6 @@ pub fn sys_getrandom(
     res.into()
 }
 
-pub fn sys_riscv_hwprobe(
-    _ctx: &SyscallCtx<'_>,
-    _pairs_ptr: u64,
-    _pair_count: u64,
-    _cpusetsize: u64,
-    _cpus_ptr: u64,
-    _flags: i32,
-) -> SyscallOutcome {
-    SyscallOutcome::err(Errno::Enosys)
-}
-
-pub fn sys_riscv_flush_icache(
-    _ctx: &SyscallCtx<'_>,
-    _start: u64,
-    _end: u64,
-    flags: u64,
-) -> SyscallOutcome {
-    if flags == 0 || flags == SYS_RISCV_FLUSH_ICACHE_LOCAL {
-        SyscallOutcome::ok(0)
-    } else {
-        SyscallOutcome::err(Errno::Einval)
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
@@ -393,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn getrandom_setitimer_getcpu_and_riscv_icache_validate_inputs_and_permissions() {
+    fn getrandom_setitimer_and_getcpu_validate_inputs_and_permissions() {
         let mut h = SyscallHarness::new();
         let rnd_buf = h.alloc(64);
         let cpu_buf = h.alloc(16);
@@ -414,13 +390,6 @@ mod tests {
 
         assert_eq!(h.call(|c| sys_setitimer(c, itimer_buf)), SyscallOutcome::ok(0));
         assert_eq!(h.call(|c| sys_getcpu(c, cpu_buf, cpu_buf.saturating_add(4))), SyscallOutcome::ok(0));
-        assert_eq!(h.call(|c| sys_riscv_hwprobe(c, 0, 0, 0, 0, 0)), SyscallOutcome::err(Errno::Enosys));
-        assert_eq!(h.call(|c| sys_riscv_flush_icache(c, 0, 0, 0)), SyscallOutcome::ok(0));
-        assert_eq!(
-            h.call(|c| sys_riscv_flush_icache(c, 0, 0, SYS_RISCV_FLUSH_ICACHE_LOCAL)),
-            SyscallOutcome::ok(0)
-        );
-        assert_eq!(h.call(|c| sys_riscv_flush_icache(c, 0, 0, 2)), SyscallOutcome::err(Errno::Einval));
     }
 
     #[test]

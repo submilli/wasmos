@@ -36,6 +36,9 @@ pub enum HostMemError {
         required: Access,
         actual: PageState,
     },
+    /// `check_exec` found a page the guest may not execute, or `set_exec` a page that cannot
+    /// be made executable because it is not readable. `offset` is the first such byte.
+    NotExecutable { offset: usize },
     /// The host refused the operation (for example `ENOMEM` from `mmap` or `mprotect`).
     Host {
         op: &'static str,
@@ -73,6 +76,9 @@ impl fmt::Display for HostMemError {
                 f,
                 "offset {offset:#x} requires {required:?} access but the page is {actual:?}"
             ),
+            Self::NotExecutable { offset } => {
+                write!(f, "offset {offset:#x} is not on an executable page")
+            }
             Self::Host { op, source } => write!(f, "host {op} failed: {source}"),
         }
     }

@@ -4,7 +4,9 @@
 //! kernel makes guest pages usable with [`Reservation::commit`], changes their access with
 //! [`Reservation::protect`], and returns them to the host with [`Reservation::decommit`]. A
 //! per-page permission table records the result, and [`Reservation::check_access`] is the check
-//! host code makes before it copies to or from guest memory.
+//! host code makes before it copies to or from guest memory. The table also records which pages
+//! the guest may execute ([`Reservation::set_exec`], [`Reservation::check_exec`]); that bit is
+//! guest metadata, never host protection.
 //!
 //! The crate knows nothing about kernel policy: no VMAs, no accounting, no errno. It answers
 //! one question for every request, namely whether the range lies inside a reservation it
@@ -65,7 +67,7 @@ mod reservation;
 #[allow(unsafe_code)]
 mod sys;
 
-pub use access::{Access, PERM_COMMITTED, PERM_READ, PERM_WRITE, PageState};
+pub use access::{Access, PERM_COMMITTED, PERM_EXEC, PERM_READ, PERM_WRITE, PageState};
 #[cfg(feature = "wasmtime")]
 pub use creator::HostMemoryCreator;
 pub use error::HostMemError;

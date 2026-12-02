@@ -7,13 +7,13 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use crate::access::{Access, PERM_COMMITTED, PERM_READ, PERM_WRITE, PageState};
+use crate::access::{Access, PERM_COMMITTED, PERM_EXEC, PERM_READ, PERM_WRITE, PageState};
 use crate::error::HostMemError;
 use crate::layout::{Layout, ReservationSpec};
 use crate::backing::Backing;
 use crate::sys::host_page_size;
 
-const ACCESS_BITS: u8 = PERM_READ | PERM_WRITE;
+const ACCESS_BITS: u8 = PERM_READ | PERM_WRITE | PERM_EXEC;
 
 /// A reserved range of host address space with per-page commit state and protection.
 ///
@@ -170,6 +170,9 @@ impl Reservation {
 
     /// Changes the access of the committed pages of `[offset, offset + len)`, keeping content.
     ///
+    /// The execute bit ([`Self::set_exec`]) is kept on pages that stay readable and cleared on
+    /// pages that lose all access.
+    ///
     /// Fails with [`HostMemError::NotCommitted`], changing nothing, if any page in the range is
     /// not committed. If the host refuses the change, the table is left recording, per page,
     /// the lower of the old and the requested access.
@@ -184,12 +187,51 @@ impl Reservation {
         // Drop what the new level removes before the host does, then record what it adds once
         // the host has granted it.
         let keep = PERM_COMMITTED | access.bits();
-        self.backing.update(pages.clone(), |e| e & keep);
+        let keep_exec = if access == Access::None { 0 } else { PERM_EXEC };
+        self.backing.update(pages.clone(), |e| e & (keep | keep_exec));
         self.backing
             .protect(self.layout.mapping_offset(offset), len, access)
             .map_err(host_err("protect"))?;
-        self.backing.update(pages, |_| keep);
+        self.backing.update(pages, |e| keep | (e & keep_exec));
         Ok(())
+    }
+
+    /// Records whether the guest may execute the pages of `[offset, offset + len)`. Only the
+    /// table changes: the host never maps guest memory executable, and execution means an
+    /// interpreter reading the bytes, which [`Self::check_exec`] permits.
+    ///
+    /// Making pages executable fails with [`HostMemError::NotExecutable`], changing nothing, if
+    /// any of them is not committed readable. Clearing the bit accepts any page in range.
+    pub fn set_exec(&self, offset: usize, len: usize, exec: bool) -> Result<(), HostMemError> {
+        let pages = self.layout.page_range(offset, len)?;
+        let _writer = self.lock_writer();
+        if !exec {
+            self.backing.update(pages, |e| e & !PERM_EXEC);
+            return Ok(());
+        }
+        let readable = PERM_COMMITTED | PERM_READ;
+        if let Some(page) = self.backing.find(pages.clone(), |e| e & readable != readable) {
+            return Err(HostMemError::NotExecutable {
+                offset: self.layout.offset_of(page),
+            });
+        }
+        self.backing.update(pages, |e| e | PERM_EXEC);
+        Ok(())
+    }
+
+    /// Checks that every byte of `[offset, offset + len)` lies inside the reservation on a page
+    /// the guest may execute, which also makes it readable. The range need not be page aligned.
+    ///
+    /// On [`HostMemError::NotExecutable`], `offset` is the first byte of the range that is not.
+    pub fn check_exec(&self, offset: usize, len: usize) -> Result<(), HostMemError> {
+        let pages = self.layout.touched_pages(offset, len)?;
+        let need = PERM_COMMITTED | PERM_READ | PERM_EXEC;
+        match self.backing.find(pages, |e| e & need != need) {
+            None => Ok(()),
+            Some(page) => Err(HostMemError::NotExecutable {
+                offset: offset.max(self.layout.offset_of(page)),
+            }),
+        }
     }
 
     /// Discards the content of `[offset, offset + len)`, removes all access and returns the
@@ -260,3 +302,7 @@ impl Reservation {
 #[cfg(test)]
 #[path = "reservation_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "reservation_exec_tests.rs"]
+mod exec_tests;

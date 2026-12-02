@@ -143,8 +143,8 @@ Last updated: 2026-12-02. This is the only place status is recorded.
 | M4-03 | Floating point | M | Opus 5.5 | M4-01 | `done` |
 | M4-04 | Compressed instructions | M | Opus 5.5 | M4-01 | `done` |
 | M4-05 | Conformance harness | M | Opus 5.5 | M4-01 | `ready` |
-| M4-06 | Executable mappings and identification | S | Opus 5.5 | M3-04 | `ready` |
-| M4-07 | Dynamic-call binding | M | Fable 5.2 | M4-01, M4-06, M0-12 | `waiting` |
+| M4-06 | Executable mappings and identification | S | Opus 5.5 | M3-04 | `done` |
+| M4-07 | Dynamic-call binding | M | Fable 5.2 | M4-01, M4-06, M0-12 | `ready` |
 | M4-08 | Calls out and `ecall` | M | Fable 5.2 | M4-07 | `waiting` |
 | M4-09 | Preemption and signals in the interpreter | S | Opus 5.5 | M4-08, M0-11 | `waiting` |
 | M4-10 | Fork under interpreter frames | M | Fable 5.2 | M4-08, M3-06 | `waiting` |
@@ -959,6 +959,11 @@ Repo: K · Depends: M4-01 · Model: Opus 5.5
 Repo: K · Depends: M3-04 · Model: Opus 5.5
 - **Do:** Allow `PROT_EXEC` only at or above `DYN_BASE`. Add the execute bit to the permission table. Implement `riscv_flush_icache` and `riscv_hwprobe`, `AT_HWCAP`, and the `isa` line.
 - **Done when:** the values in arch §8.9 are observable from a guest.
+- **Outcome:** done on 2026-12-02. Much was there already: `mmap` and `mprotect` refused `PROT_EXEC` below `DYN_BASE` with `EACCES` (M3-02), `AT_HWCAP` was `0x112D`, and `riscv_flush_icache` checked its flags. What was missing:
+  - **The execute bit (`wasmos-hostmem`, arch §6.2):** `PERM_EXEC` in the permission table, set by `Reservation::set_exec` and checked by `Reservation::check_exec`. It is guest metadata only: the host never maps guest memory executable, so it is not part of `Access` and needs read access, which `set_exec` checks. `protect` keeps it while a page stays readable and clears it with the last access; `decommit` clears it. In the kernel, `PagePerm` gains `exec` (`RX`, `RWX`), which `From<VmaProt>` sets for an executable mapping, so every path that mirrors the address space (`mmap`, `mprotect`, `mremap`, a forked child) carries it; `ProcMem::protect_pages` records it. `GuestMem::check_exec` is the check M4-07 makes before fetching an instruction: `ProcMem` and `VecGuestMem` answer it from their pages, and a memory without protection has no executable page.
+  - **`riscv_hwprobe`** (`crates/kernel/src/syscall/riscv.rs`, which `riscv_flush_icache` moved to as well): IMA, F, D and C, nothing optional, the `time` CSR at 1 GHz and `TASK_SIZE` − 1 as the highest address; an unknown key reads back as −1. Any CPU set that names an online CPU gets the answers; `RISCV_HWPROBE_WHICH_CPUS` is `EINVAL`, as before Linux 6.9. The table is in `abi.md` §12.5.
+  - **`/proc/cpuinfo`** has `isa : rv64imafdc_zicsr_zifencei` for each CPU (`wasmos_abi::RV64_ISA`).
+  - **Verification:** `crates/vm/tests/rv64_identification.rs` runs a guest that calls both syscalls, maps `PROT_EXEC` at `DYN_BASE`, is refused it at 8 MiB by `mmap` and on its image by `mprotect`, and reads `/proc/cpuinfo`; and a guest that maps code, makes part of it writable and forks, while the test reads the permission table of the parent and of the child (`Os::process_executable`). Unit tests in `reservation_exec_tests.rs` (the bit across commit, protect, decommit, and the host still granting only read or read-write), `mm/mirror.rs` (W^X flips, `PROT_NONE`, `munmap`), `syscall/riscv_tests.rs` and `vfs/sysfs.rs`. `abi_v2_validation.rs` expected `ENOSYS` from `riscv_hwprobe` and now expects 0. Leaving out the bit in `ProcMem::protect_pages` fails the VM test. Nothing executes from those pages yet: M4-07 is now `ready`.
 
 ### M4-07 · Dynamic-call binding `M`
 Repo: K · Depends: M4-01, M4-06, M0-12 · Model: Fable 5.2

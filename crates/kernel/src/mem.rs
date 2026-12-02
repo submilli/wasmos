@@ -25,18 +25,23 @@ pub const MAX_CSTR_SCAN_BYTES: usize = 4_096;
 pub const MAX_STR_VEC_LEN: usize = ARG_MAX_BYTES / 8;
 pub const MAX_COPY_BYTES: usize = 64 << 20;
 
-/// Per-page read/write access permissions consulted by [`GuestMem::check_access`] and set by
-/// [`GuestMem::protect_pages`]. A page is never writable without being readable.
+/// Per-page access permissions consulted by [`GuestMem::check_access`] and
+/// [`GuestMem::check_exec`] and set by [`GuestMem::protect_pages`]. A page is never writable or
+/// executable without being readable. `exec` means the guest may run RV64 code from the page
+/// (`docs/arch.md` §8.1); the host never executes guest memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PagePerm {
     pub read: bool,
     pub write: bool,
+    pub exec: bool,
 }
 
 impl PagePerm {
-    pub const NONE: Self = Self { read: false, write: false };
-    pub const RO: Self = Self { read: true, write: false };
-    pub const RW: Self = Self { read: true, write: true };
+    pub const NONE: Self = Self { read: false, write: false, exec: false };
+    pub const RO: Self = Self { read: true, write: false, exec: false };
+    pub const RW: Self = Self { read: true, write: true, exec: false };
+    pub const RX: Self = Self { read: true, write: false, exec: true };
+    pub const RWX: Self = Self { read: true, write: true, exec: true };
 }
 
 fn read_struct_impl<M: GuestMem + ?Sized, T: AbiStruct>(mem: &M, addr: u64) -> Result<T, Errno> {
@@ -119,6 +124,13 @@ pub trait GuestMem {
         GuestAddr::new(addr).validate_range(len, self.mem_len())
     }
 
+    /// Checks that `[addr, addr + len)` lies in bounds on pages the guest may execute, returning
+    /// `addr + len` or `Errno::Efault`. This is the check before fetching RV64 instructions.
+    /// A memory without page protection has no executable page.
+    fn check_exec(&self, _addr: u64, _len: u64) -> Result<u64, Errno> {
+        Err(Errno::Efault)
+    }
+
     /// Copies `dst.len()` bytes starting at guest `addr` into `dst`, or returns `Errno::Efault`.
     fn read_into(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno>;
 
@@ -135,7 +147,7 @@ pub trait GuestMem {
     /// page that holds nothing yet reads as zeros once it has access.
     ///
     /// This is how a mapping reaches the pages behind it (`docs/arch.md` §6.2): after it, a
-    /// guest load or store and [`Self::check_access`] agree with `perm`. `addr` and `len` are
+    /// guest load or store, [`Self::check_access`] and [`Self::check_exec`] agree with `perm`. `addr` and `len` are
     /// multiples of the 64 KiB page and the range lies below [`Self::mem_len`]. Fails with
     /// `Errno::Enomem` when the host cannot back the pages; access is then no wider than it
     /// was or than `perm`, whichever is lower.

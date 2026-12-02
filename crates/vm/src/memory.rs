@@ -259,6 +259,18 @@ impl Os {
             guard_bytes: bytes(reservation.guard_before().min(reservation.guard_after())),
         })
     }
+
+    /// Whether the guest may execute every byte of `[addr, addr + len)` in `pid`'s memory, as
+    /// the permission table records it (`docs/arch.md` §8.1), or `None` if `pid` has no live
+    /// `ProcessVm`.
+    #[must_use]
+    pub fn process_executable(&self, pid: i32, addr: u64, len: u64) -> Option<bool> {
+        let reservation = self.process_reservation(pid)?;
+        let (Ok(addr), Ok(len)) = (usize::try_from(addr), usize::try_from(len)) else {
+            return Some(false);
+        };
+        Some(reservation.check_exec(addr, len).is_ok())
+    }
 }
 
 /// Runs a synchronous closure under `os`'s kernel lock with [`ProcMem`] over `mem`.

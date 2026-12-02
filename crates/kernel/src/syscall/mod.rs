@@ -19,6 +19,7 @@ pub mod mm;
 pub mod net;
 pub mod poll;
 pub mod process;
+pub mod riscv;
 pub mod seam;
 pub mod signal;
 mod spawn_actions;

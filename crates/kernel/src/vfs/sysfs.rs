@@ -289,6 +289,9 @@ mod tests {
             proc_lines,
             vec!["processor\t: 0", "processor\t: 1", "processor\t: 2", "processor\t: 3"]
         );
+        // Each CPU names the RV64 instruction set of executable memory (`docs/arch.md` §8.9).
+        let isa: Vec<&str> = cpuinfo.lines().filter(|l| l.starts_with("isa")).collect();
+        assert_eq!(isa, vec!["isa\t\t: rv64imafdc_zicsr_zifencei"; 4]);
 
         let stat = String::from_utf8(
             h.kernel.vfs.read_all("/proc/stat", &view).unwrap_or_default(),

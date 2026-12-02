@@ -33,7 +33,7 @@ impl VecGuestMem {
         &self.data
     }
 
-    /// Sets the simulated read/write permission of 64 KiB guest page `page_idx`.
+    /// Sets the simulated permission of 64 KiB guest page `page_idx`.
     pub fn set_page_perm(&mut self, page_idx: u64, perm: PagePerm) {
         if perm == PagePerm::RW {
             self.page_perms.remove(&page_idx);
@@ -70,6 +70,21 @@ impl GuestMem for VecGuestMem {
             for page in first_page..=last_page {
                 let perm = self.page_perms.get(&page).copied().unwrap_or(PagePerm::RW);
                 if !perm.read || (write && !perm.write) {
+                    return Err(Errno::Efault);
+                }
+            }
+        }
+        Ok(end)
+    }
+
+    /// A page is executable only once [`Self::set_page_perm`] or `protect_pages` made it so.
+    fn check_exec(&self, addr: u64, len: u64) -> Result<u64, Errno> {
+        let end = GuestAddr::new(addr).validate_range(len, self.mem_len())?;
+        if len > 0 {
+            let last_page = end.saturating_sub(1) >> PAGE_SHIFT;
+            for page in (addr >> PAGE_SHIFT)..=last_page {
+                let perm = self.page_perm(page);
+                if !(perm.read && perm.exec) {
                     return Err(Errno::Efault);
                 }
             }

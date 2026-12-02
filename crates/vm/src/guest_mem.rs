@@ -103,6 +103,22 @@ fn set_access(pages: &Reservation, start: usize, len: usize, access: Access) -> 
     })
 }
 
+/// Records whether the guest may execute the pages of the range. Only committed readable pages
+/// can be executable, and [`set_access`] has just made them so when `exec` is set. A range that
+/// holds nothing needs no clearing.
+fn set_exec(pages: &Reservation, start: usize, len: usize, exec: bool) -> Result<(), Errno> {
+    let len = if exec {
+        len
+    } else {
+        let end = start.checked_add(len).ok_or(Errno::Efault)?;
+        end.min(pages.committed_high_water()).saturating_sub(start)
+    };
+    if len == 0 {
+        return Ok(());
+    }
+    pages.set_exec(start, len, exec).map_err(|e| errno_of(&e))
+}
+
 /// Returns every committed page of the range to the host. A range that holds nothing costs no
 /// host call.
 fn discard(pages: &Reservation, start: usize, len: usize) -> Result<(), Errno> {
@@ -275,7 +291,18 @@ impl GuestMem for ProcMem<'_> {
     fn protect_pages(&mut self, addr: u64, len: u64, perm: PagePerm) -> Result<(), Errno> {
         let pages = self.pages()?;
         let (start, len) = page_range(pages, addr, len, self.mem_len())?;
-        set_access(pages, start, len, access_of(perm))
+        set_access(pages, start, len, access_of(perm))?;
+        set_exec(pages, start, len, perm.exec && perm.read)
+    }
+
+    fn check_exec(&self, addr: u64, len: u64) -> Result<u64, Errno> {
+        let end = GuestAddr::new(addr).validate_range(len, self.mem_len())?;
+        let offset = usize::try_from(addr).map_err(|_| Errno::Efault)?;
+        let len = usize::try_from(len).map_err(|_| Errno::Efault)?;
+        self.pages()?
+            .check_exec(offset, len)
+            .map_err(|_| Errno::Efault)?;
+        Ok(end)
     }
 
     fn discard_pages(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
