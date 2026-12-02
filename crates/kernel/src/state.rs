@@ -18,6 +18,7 @@ use crate::crash::CrashLog;
 use crate::dylink::{DlopenRequest, PreloadedDsoCache};
 use crate::entropy::Entropy;
 use crate::event::WaitQueue;
+use crate::fork_policy::{ForkRefusalLog, ProcessForkInfo};
 use crate::net::NetSubsystem;
 use crate::signal::{SignalActions, SignalsV2};
 use crate::syscall::seam::SyscallBlockState;
@@ -104,6 +105,7 @@ pub struct ThreadEntry {
     pub woken_while_running: bool,
     pub kb_addr: u64,
     pub frame_buf_addr: Option<u64>,
+    pub dyncall_depth: u32,
     pub extra_tls_vma: Option<(u64, u64)>,
     pub sig_blocked: u64,
     pub sig_pending: u64,
@@ -138,6 +140,7 @@ impl ThreadEntry {
             woken_while_running: false,
             kb_addr,
             frame_buf_addr: None,
+            dyncall_depth: 0,
             extra_tls_vma: None,
             sig_blocked: 0,
             sig_pending: 0,
@@ -193,6 +196,7 @@ pub struct ProcessEntry {
     pub wasm_budget: Option<SharedBudgetGuard>,
     pub is_dynamic: bool,
     pub loaded_dsos: Vec<(String, String)>,
+    pub fork_info: ProcessForkInfo,
     pub mem_id: u64,
     pub mm: AddressSpace,
     pub fds: BTreeMap<i32, FdEntry>,
@@ -261,6 +265,7 @@ pub struct KernelState {
     pub entropy: Arc<dyn Entropy>,
     pub sig2: SignalsV2,
     pub crashes: CrashLog,
+    pub fork_refusals: ForkRefusalLog,
 }
 
 impl KernelState {
@@ -298,6 +303,21 @@ impl KernelState {
         let mut out = vec![0_u8; n];
         self.entropy.fill_bytes(&mut out)?;
         Ok(out)
+    }
+
+    /// Records entry into an active dynamic-call / RV64 interpreter activation on `tid`
+    /// (`docs/abi.md` §8.3; `docs/arch.md` §8.7).
+    pub fn enter_dyncall_frame(&mut self, tid: i32) -> Result<u32, Errno> {
+        let t = self.threads.get_mut(&tid).ok_or(Errno::Esrch)?;
+        t.dyncall_depth = t.dyncall_depth.saturating_add(1);
+        Ok(t.dyncall_depth)
+    }
+
+    /// Records return from an active dynamic-call / RV64 interpreter activation on `tid`.
+    pub fn leave_dyncall_frame(&mut self, tid: i32) -> Result<u32, Errno> {
+        let t = self.threads.get_mut(&tid).ok_or(Errno::Esrch)?;
+        t.dyncall_depth = t.dyncall_depth.saturating_sub(1);
+        Ok(t.dyncall_depth)
     }
 }
 

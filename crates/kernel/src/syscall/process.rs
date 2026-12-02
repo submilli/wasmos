@@ -22,7 +22,7 @@ use super::seam::{SyscallControl, SyscallCtx, SyscallOutcome};
 use crate::budget::VMA_METADATA_BYTES;
 use crate::mem::PagePerm;
 use crate::mm::KernelVmaKind;
-use crate::signal::{SA_NOCLDSTOP, SIGCHLD, fork_refused_in_handler_mem};
+use crate::signal::{SA_NOCLDSTOP, SIGCHLD, signal_handler_depth_mem};
 use crate::state::{ForkRequest, ThreadCloneRequest};
 
 /// Lazily maps the calling thread's `fork` unwind frame buffer on its first `fork`
@@ -89,18 +89,40 @@ fn write_fork_kernel_block(
     )
 }
 
-/// `SYS_fork`: lazily allocates the calling thread's frame buffer if absent, populates the
-/// `frame_buf_*` fields, and marks the kernel block `STATE_UNWINDING` (`docs/abi.md` §8).
+/// `SYS_fork`: enforces all ABI v2 §8.3 refusal rules, lazily allocates the calling thread's
+/// frame buffer if absent (except for translated RISC-V executables, `docs/abi.md` §16.5), and
+/// marks the kernel block `STATE_UNWINDING` (`docs/abi.md` §8).
 pub fn sys_fork(ctx: &mut SyscallCtx<'_>, req: ForkRequest) -> SyscallOutcome {
-    if fork_refused_in_handler_mem(ctx.kernel, ctx.mem) {
+    let sig_depth = signal_handler_depth_mem(ctx.kernel, ctx.mem);
+    let (kb_addr, existing_fb, is_riscv_aot, refusal) = {
+        let p = match ctx.kernel.active_proc() {
+            Ok(p) => p,
+            Err(e) => return SyscallOutcome::err(e),
+        };
+        let t = match ctx.kernel.active_thread() {
+            Ok(t) => t,
+            Err(e) => return SyscallOutcome::err(e),
+        };
+        let refusal = p
+            .fork_info
+            .check_refusal(ctx.pid, ctx.tid, &p.exe_path, sig_depth, t.dyncall_depth);
+        (t.kb_addr, t.frame_buf_addr, p.fork_info.is_riscv_aot, refusal)
+    };
+    if let Some(record) = refusal {
+        ctx.kernel.fork_refusals.push(record);
         return SyscallOutcome::err(Errno::Enosys);
     }
-    let (kb_addr, existing_fb) = match ctx.kernel.active_thread() {
-        Ok(t) => (t.kb_addr, t.frame_buf_addr),
-        Err(e) => return SyscallOutcome::err(e),
-    };
     if kb_addr == 0 {
         return SyscallOutcome::err(Errno::Efault);
+    }
+    if is_riscv_aot {
+        if let Err(e) = ctx.mem.write_u32(
+            kb_addr.saturating_add(kernel_block::STATE_OFFSET),
+            kernel_block::STATE_UNWINDING,
+        ) {
+            return SyscallOutcome::err(e);
+        }
+        return SyscallOutcome::Control(SyscallControl::Fork(req));
     }
     let (fb_addr, newly_allocated) = match ensure_fork_frame_buffer(ctx, existing_fb) {
         Ok(v) => v,

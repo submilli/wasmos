@@ -55,6 +55,7 @@ pub(crate) fn test_kernel_state() -> KernelState {
         entropy: Arc::new(DeterministicEntropy::new(42)),
         sig2: SignalsV2::default(),
         crashes: CrashLog::new(),
+        fork_refusals: crate::fork_policy::ForkRefusalLog::new(),
     }
 }
 
@@ -80,6 +81,7 @@ pub(crate) fn insert_test_proc_and_thread(
             wasm_budget: None,
             is_dynamic: false,
             loaded_dsos: Vec::new(),
+            fork_info: crate::fork_policy::ProcessForkInfo::default_instrumented("/bin/sh"),
             mem_id: u64::try_from(pid).unwrap_or(1),
             mm: crate::mm::AddressSpace::new_flat(0x4_0000, wasmos_abi::DEFAULT_TASK_SIZE),
             fds: BTreeMap::new(),

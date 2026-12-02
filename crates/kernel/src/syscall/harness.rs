@@ -109,6 +109,7 @@ impl SyscallHarness {
             entropy: Arc::new(DeterministicEntropy::new(7)),
             sig2: SignalsV2::default(),
             crashes: crate::crash::CrashLog::new(),
+            fork_refusals: crate::fork_policy::ForkRefusalLog::new(),
         };
 
         let in_ofd = kernel.alloc_ofd(OpenFileKind::StdinPipe, 0);
@@ -142,6 +143,7 @@ impl SyscallHarness {
                 wasm_budget: None,
                 is_dynamic: false,
                 loaded_dsos: Vec::new(),
+                fork_info: crate::fork_policy::ProcessForkInfo::default_instrumented("/bin/test"),
                 mem_id: 1,
                 mm,
                 fds,

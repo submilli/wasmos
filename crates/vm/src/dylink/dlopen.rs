@@ -228,7 +228,16 @@ async fn load_discovered_dlopen(
             let (ctor_slots, all_loaded) =
                 commit_dlopen_batch(&mut proc_vm, tid, dyn_state, cur_tls_bases, &new_indices);
             proc_vm.sync_modules_to_os();
-            if let Some(p) = os.lock_kernel()?.processes.get_mut(&pid) {
+            let fork_info = proc_vm.dyn_state.as_ref().map(DynamicProcessVm::compute_fork_info);
+            if let Some(fi) = fork_info {
+                if pid == 1 {
+                    os.set_pid1_fork_info(fi.clone());
+                }
+                if let Some(p) = os.lock_kernel()?.processes.get_mut(&pid) {
+                    p.loaded_dsos = all_loaded;
+                    p.fork_info = fi;
+                }
+            } else if let Some(p) = os.lock_kernel()?.processes.get_mut(&pid) {
                 p.loaded_dsos = all_loaded;
             }
             write_ctors_out(&mut proc_vm.store, mem, req.ctors_buf, req.ctors_cap, &ctor_slots);
@@ -384,8 +393,8 @@ async fn discover_dlopen_inner(
     let (norm_path, root_vec, root_budget) = preloaded?;
     let root_dylink = parse_dylink0(&root_vec)
         .map_err(|_| GuestFault::enoexec(format!("Invalid dylink.0 section in {norm_path}")))?;
-    let root_mod = match os.compile_cached_arc(&root_vec) {
-        Ok(m) => m,
+    let (root_mod, root_header) = match os.compile_cached_arc(&root_vec) {
+        Ok(v) => v,
         Err(VmError::Bug(bug)) => return Err(VmError::Bug(bug)),
         Err(VmError::OomKill(diag)) => return Err(VmError::OomKill(diag)),
         Err(VmError::Guest(_)) => {
@@ -406,6 +415,7 @@ async fn discover_dlopen_inner(
             bytes: root_vec,
             wasm_budget: root_budget,
             module: root_mod,
+            target_header: root_header,
             dylink: root_dylink,
         },
         env.preloaded_dsos,

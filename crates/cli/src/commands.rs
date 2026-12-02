@@ -267,6 +267,9 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
         }
         CrashLogMode::Off => {}
     }
+    for refusal in &out.fork_refusals {
+        let _ = writeln!(io::stderr(), "{refusal}");
+    }
     match &out.outcome {
         OsOutcome::Deadlocked => {
             let _ = writeln!(io::stderr(), "wasmos: OS deadlocked");
@@ -334,14 +337,5 @@ pub(crate) fn cmd_import(
 
 pub(crate) fn cmd_tag(store: &ImageStore, src: &str, dst: &str) -> Result<u8, String> {
     store.tag(src, dst)?;
-    Ok(0)
-}
-
-pub(crate) fn cmd_inspect(store: &ImageStore, image: &str) -> Result<u8, String> {
-    ensure_env_base_image(store);
-    let image = resolve_image_ref(store, image);
-    let (_base, _runtime_cfg, raw_oci_doc) = store.load(&image)?;
-    let json = serde_json::to_string_pretty(&raw_oci_doc).map_err(|e| e.to_string())?;
-    println!("{json}");
     Ok(0)
 }

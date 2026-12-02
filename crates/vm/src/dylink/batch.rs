@@ -275,6 +275,7 @@ async fn instantiate_batch_item(
         wasm_bytes: disc.wasm_bytes,
         wasm_budget: disc.wasm_budget,
         module: disc.module,
+        target_header: disc.target_header,
         dylink: disc.dylink,
         instance,
         mem_base,

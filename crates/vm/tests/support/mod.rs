@@ -5,12 +5,14 @@
 
 #![allow(dead_code, unused_imports, clippy::panic)]
 
+mod dylink_enc;
 mod fork_prog;
 mod passive_data;
 mod wasm_enc;
 
 use std::sync::Arc;
 
+pub use dylink_enc::DynMod;
 pub use passive_data::passive_data;
 pub use wasm_enc::{push_section, push_sleb, push_str, push_uleb};
 pub use wasmos_abi::linux;

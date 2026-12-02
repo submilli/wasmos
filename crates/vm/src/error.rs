@@ -18,6 +18,7 @@ use std::fmt;
 
 use wasmos_abi::Errno;
 use wasmos_kernel::crash::CrashReport;
+use wasmos_kernel::fork_policy::{ForkRefusalRecord, ProcessForkInfo};
 use wasmos_kernel::net::NetworkConfig;
 use wasmos_kernel::oom::OomDiagnosis;
 use wasmos_kernel::signal::SIGSEGV;
@@ -293,6 +294,10 @@ pub struct RunOutput {
     /// Structured crash reports captured for any guest processes that trapped or died by a
     /// crash signal during this run (`SUB-2567`).
     pub crashes: Vec<CrashReport>,
+    /// Structured fork refusal log recorded when `sys_fork` returned `-ENOSYS` (`docs/arch.md` §8.7).
+    pub fork_refusals: Vec<ForkRefusalRecord>,
+    /// Final load-time fork classification of PID 1 (`docs/arch.md` §8.7; M3-08).
+    pub pid1_fork_info: Option<ProcessForkInfo>,
     /// Final per-OS scheduler and kernel-lock metrics snapshot (`docs/arch-plan.md` M2-11).
     pub scheduler_metrics: SchedulerMetrics,
     /// Number of times a memory charge hit the OS limit during this run (`docs/arch.md` §6.4).

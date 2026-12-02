@@ -64,8 +64,8 @@ pub(crate) async fn exec_replace_process(
     let pid = old_proc_vm.pid;
 
     // 1. Construct the new VM completely while `old_proc_vm` remains intact.
-    let new_module = match os.resolve_compiled_module(&req.exe_path, &req.wasm_bytes) {
-        Ok(m) => m,
+    let (new_module, new_header) = match os.resolve_compiled_module(&req.exe_path, &req.wasm_bytes) {
+        Ok(v) => v,
         Err(VmError::Bug(bug)) => return Err(bug),
         Err(VmError::OomKill(diag)) => return Ok(finish_exec_oom(os, *diag, old_proc_vm)),
         Err(VmError::Guest(fault)) => {
@@ -82,6 +82,7 @@ pub(crate) async fn exec_replace_process(
         &req.cwd,
         Arc::clone(&req.wasm_bytes),
         &new_module,
+        new_header,
         &argv_refs,
         &env_refs,
         &req.preloaded_dsos,
@@ -100,6 +101,7 @@ pub(crate) async fn exec_replace_process(
     //    handles so `ProcessVm::drop` never clears `pid`'s newly registered `stack_pointer`/`memory`.
     let is_dynamic = prepared.spawned.dyn_state.is_some();
     let new_loaded_dsos = prepared.loaded_dso_pairs();
+    let new_fork_info = prepared.spawned.fork_info.clone();
     let kb_addr = prepared.spawned.kb_addr;
     let old_mem = old_proc_vm.memory;
     let mut teardown =
@@ -187,6 +189,10 @@ pub(crate) async fn exec_replace_process(
         p.wasm_budget = req.wasm_budget;
         p.is_dynamic = is_dynamic;
         p.loaded_dsos = new_loaded_dsos;
+        if pid == 1 {
+            os.set_pid1_fork_info(new_fork_info.clone());
+        }
+        p.fork_info = new_fork_info;
         p.mem_id = new_mem_id;
         p.mm = new_mm;
         p.sig_actions.reset_on_exec();
@@ -254,8 +260,8 @@ pub(crate) async fn spawn_new_process(
         sid,
     } = req;
 
-    let module = match os.resolve_compiled_module(&image.exe_path, &image.wasm_bytes) {
-        Ok(m) => m,
+    let (module, header) = match os.resolve_compiled_module(&image.exe_path, &image.wasm_bytes) {
+        Ok(v) => v,
         Err(VmError::Bug(bug)) => {
             os.lock_kernel()?.release_fd_table(fds);
             return Err(bug);
@@ -282,6 +288,7 @@ pub(crate) async fn spawn_new_process(
         &cwd,
         Arc::clone(&image.wasm_bytes),
         &module,
+        header,
         &argv_refs,
         &env_refs,
         &image.preloaded_dsos,
@@ -308,6 +315,7 @@ pub(crate) async fn spawn_new_process(
 
     let is_dynamic = prepared.spawned.dyn_state.is_some();
     let child_loaded_dsos = prepared.loaded_dso_pairs();
+    let child_fork_info = prepared.spawned.fork_info.clone();
     let kb_addr = prepared.spawned.kb_addr;
     let (child, mem_id) = {
         let mut k = os.lock_kernel()?;
@@ -342,6 +350,7 @@ pub(crate) async fn spawn_new_process(
                 wasm_budget: image.wasm_budget,
                 is_dynamic,
                 loaded_dsos: child_loaded_dsos,
+                fork_info: child_fork_info,
                 mem_id,
                 mm: child_mm,
                 fds,

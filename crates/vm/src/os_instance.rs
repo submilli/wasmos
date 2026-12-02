@@ -14,12 +14,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc};
+use wasmos_abi::TargetHeader;
 use wasmos_hostmem::Reservation;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::clock::Clock;
 use wasmos_kernel::crash::CrashFrame;
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::event::NetWakeQueue;
+use wasmos_kernel::fork_policy::ProcessForkInfo;
 use wasmos_kernel::net::SocketTaskRegistry;
 use wasmos_kernel::oom::{OomDiagnosis, OomPolicy};
 use wasmos_kernel::sched::ProcRunState;
@@ -61,8 +63,9 @@ pub struct Os {
     timer_notify: Arc<Notify>,
     input_rx: Mutex<Option<mpsc::UnboundedReceiver<VmInputEvent>>>,
     has_live_input: AtomicBool,
-    bins: BTreeMap<String, Module>,
+    bins: BTreeMap<String, (Module, TargetHeader)>,
     bin_bytes: BTreeMap<String, Arc<[u8]>>,
+    pub(crate) pid1_fork_info: Mutex<Option<ProcessForkInfo>>,
     vm_handles: Mutex<OsVmHandles>,
     live_stores: AtomicUsize,
     next_store_id: AtomicU64,
@@ -80,7 +83,7 @@ impl Os {
         net_wakes: NetWakeQueue,
         timer_notify: Arc<Notify>,
         input_rx: Option<mpsc::UnboundedReceiver<VmInputEvent>>,
-        bins: BTreeMap<String, Module>,
+        bins: BTreeMap<String, (Module, TargetHeader)>,
         bin_bytes: BTreeMap<String, Arc<[u8]>>,
     ) -> Self {
         let budget = Arc::clone(&kernel.budget);
@@ -107,6 +110,7 @@ impl Os {
             has_live_input: AtomicBool::new(live_in),
             bins,
             bin_bytes,
+            pid1_fork_info: Mutex::new(None),
             vm_handles: Mutex::new(OsVmHandles::default()),
             live_stores: AtomicUsize::new(0),
             next_store_id: AtomicU64::new(1),
@@ -414,15 +418,18 @@ impl Os {
         self.bin_bytes.contains_key(exe_path)
     }
 
-    pub(crate) fn compile_cached_arc(&self, wasm_bytes: &Arc<[u8]>) -> VmResult<Module> {
-        self.host.compile_cached_arc(wasm_bytes).map(|(m, _)| m)
+    pub(crate) fn compile_cached_arc(
+        &self,
+        wasm_bytes: &Arc<[u8]>,
+    ) -> VmResult<(Module, TargetHeader)> {
+        self.host.compile_cached_arc(wasm_bytes)
     }
 
     pub(crate) fn resolve_compiled_module(
         &self,
         exe_path: &str,
         wasm_bytes: &Arc<[u8]>,
-    ) -> VmResult<Module> {
+    ) -> VmResult<(Module, TargetHeader)> {
         if self
             .bin_bytes
             .get(exe_path)

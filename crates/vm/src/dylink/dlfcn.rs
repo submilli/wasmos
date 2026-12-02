@@ -217,6 +217,13 @@ async fn exec_dlsym(
                     dso.func_slots.insert(sym_name.to_string(), slot);
                 }
                 ds.extra_table_slots.push((slot, dso_idx, sym_name.to_string()));
+                let fi = ds.compute_fork_info();
+                if proc_vm.pid == 1 {
+                    os.set_pid1_fork_info(fi.clone());
+                }
+                if let Some(p) = os.lock_kernel()?.processes.get_mut(&proc_vm.pid) {
+                    p.fork_info = fi;
+                }
             }
             slot
         }

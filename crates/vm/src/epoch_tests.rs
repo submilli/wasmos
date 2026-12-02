@@ -101,6 +101,7 @@ fn make_minimal_os(host: Arc<Host>, slice_ticks: u64) -> Arc<Os> {
         entropy,
         sig2: SignalsV2::default(),
         crashes: CrashLog::new(),
+        fork_refusals: wasmos_kernel::fork_policy::ForkRefusalLog::new(),
     };
     Arc::new(Os::new(
         kernel,
@@ -318,6 +319,9 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
                     wasm_budget: None,
                     is_dynamic: false,
                     loaded_dsos: Vec::new(),
+                    fork_info: wasmos_kernel::fork_policy::ProcessForkInfo::default_instrumented(
+                        "/bin/test",
+                    ),
                     mem_id: 1,
                     mm: wasmos_kernel::mm::AddressSpace::new_flat(
                         PAGE_SIZE.saturating_mul(2),

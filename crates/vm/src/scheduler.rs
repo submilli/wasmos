@@ -495,6 +495,7 @@ impl WasmOs {
             &norm_cwd,
             Arc::clone(&init.wasm_bytes),
             &init.module,
+            init.target_header,
             init.argv,
             init.env,
             &empty_preloaded,

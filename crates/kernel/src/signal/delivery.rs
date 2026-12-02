@@ -92,19 +92,26 @@ pub fn syscall_exit_mem(
     if restart && ret == Errno::Eintr.to_syscall_ret() { RESTART_SYSCALL } else { ret }
 }
 
-/// Returns `true` when `fork` must fail with `ENOSYS` because `sig_depth != 0` (`docs/abi.md` §8.3).
-#[allow(dead_code)]
-pub fn fork_refused_in_handler_mem(kernel: &KernelState, mem: &dyn GuestMem) -> bool {
+/// Returns the calling thread's current signal-handler nesting depth (`sig_depth` in the kernel
+/// block, `docs/abi.md` §6, §8.3), or `0` if unavailable.
+#[must_use]
+pub fn signal_handler_depth_mem(kernel: &KernelState, mem: &dyn GuestMem) -> u32 {
     let Some(kb) = kernel
         .threads
         .get(&kernel.current_tid)
         .map(|t| t.kb_addr)
         .filter(|&kb| kb != 0)
     else {
-        return false;
+        return 0;
     };
     mem.read_u32(kb.saturating_add(kernel_block::SIG_DEPTH_OFFSET))
-        .is_ok_and(|depth| depth != 0)
+        .unwrap_or(0)
+}
+
+/// Returns `true` when `fork` must fail with `ENOSYS` because `sig_depth != 0` (`docs/abi.md` §8.3).
+#[allow(dead_code)]
+pub fn fork_refused_in_handler_mem(kernel: &KernelState, mem: &dyn GuestMem) -> bool {
+    signal_handler_depth_mem(kernel, mem) != 0
 }
 
 /// `SYS_sigdeliver(sp)`: dequeues the lowest deliverable caught signal and writes its [`SigFrame`].

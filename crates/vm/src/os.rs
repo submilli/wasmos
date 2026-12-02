@@ -37,7 +37,7 @@ pub struct WasmOs {
     pub(crate) vcpus: usize,
     pub(crate) slice_ticks: u64,
     pub(crate) store_limits: StoreResourceLimits,
-    pub(crate) bins: BTreeMap<String, Module>,
+    pub(crate) bins: BTreeMap<String, (Module, TargetHeader)>,
     pub(crate) bin_bytes: BTreeMap<String, Arc<[u8]>>,
     pub(crate) entropy: Arc<dyn Entropy>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -279,7 +279,7 @@ impl WasmOs {
     ) -> Result<TargetHeader, KernelError> {
         let (module, hdr) = self.compile(wasm_bytes)?;
         let shared: Arc<[u8]> = Arc::from(wasm_bytes.to_vec());
-        self.bins.insert(path.to_string(), module);
+        self.bins.insert(path.to_string(), (module, hdr));
         self.bin_bytes.insert(path.to_string(), shared);
         Ok(hdr)
     }
@@ -294,10 +294,10 @@ impl WasmOs {
         let (module, hdr) = self.compile(wasm_bytes)?;
         let shared: Arc<[u8]> = Arc::from(wasm_bytes.to_vec());
         for &sym in symlinks {
-            self.bins.insert(sym.to_string(), module.clone());
+            self.bins.insert(sym.to_string(), (module.clone(), hdr));
             self.bin_bytes.insert(sym.to_string(), Arc::clone(&shared));
         }
-        self.bins.insert(primary_path.to_string(), module);
+        self.bins.insert(primary_path.to_string(), (module, hdr));
         self.bin_bytes.insert(primary_path.to_string(), shared);
         Ok(hdr)
     }
@@ -316,10 +316,12 @@ impl WasmOs {
                 format!("unregistered executable `{path}`"),
             ))
         };
-        let module = self.bins.get(path).cloned().ok_or_else(enoent)?;
+        let (module, hdr) = self.bins.get(path).cloned().ok_or_else(enoent)?;
         let wasm_bytes = self.bin_bytes.get(path).cloned().ok_or_else(enoent)?;
-        self.run_module_with_vfs(SessionInit::batch(path, wasm_bytes, module, argv, env, stdin))
-            .await
+        self.run_module_with_vfs(SessionInit::batch(
+            path, wasm_bytes, module, hdr, argv, env, stdin,
+        ))
+        .await
     }
 
     /// Execute `wasm_bytes` with `argv`, `env`, and `stdin` in an isolated [`Os`].
@@ -330,11 +332,13 @@ impl WasmOs {
         env: &[&str],
         stdin: &[u8],
     ) -> Result<RunOutput, KernelError> {
-        let (module, _) = self.compile(wasm_bytes)?;
+        let (module, hdr) = self.compile(wasm_bytes)?;
         let exe_path = argv.first().copied().unwrap_or("/bin/app");
         let shared: Arc<[u8]> = Arc::from(wasm_bytes.to_vec());
-        self.run_module_with_vfs(SessionInit::batch(exe_path, shared, module, argv, env, stdin))
-            .await
+        self.run_module_with_vfs(SessionInit::batch(
+            exe_path, shared, module, hdr, argv, env, stdin,
+        ))
+        .await
     }
 
     /// Boots a full interactive or batch [`Os`] from [`VmRunConfig`] (`1 Store per process`).
@@ -443,7 +447,7 @@ impl WasmOs {
             resolved
         };
 
-        let (root_module, _) = self.host.compile_cached_arc(&wasm_bytes)?;
+        let (root_module, root_header) = self.host.compile_cached_arc(&wasm_bytes)?;
         let argv_refs: Vec<&str> = final_argv.iter().map(String::as_str).collect();
         let env_refs: Vec<&str> = config.env.iter().map(String::as_str).collect();
 
@@ -452,6 +456,7 @@ impl WasmOs {
             wasm_bytes,
             wasm_budget,
             module: root_module,
+            target_header: root_header,
             base_image: config.base_image,
             binds: config.binds,
             argv: &argv_refs,

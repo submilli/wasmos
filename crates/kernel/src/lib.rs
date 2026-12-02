@@ -10,6 +10,7 @@ pub mod dylink;
 pub mod entropy;
 pub mod event;
 pub mod fd;
+pub mod fork_policy;
 pub mod mem;
 pub mod mm;
 pub mod net;

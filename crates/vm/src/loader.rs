@@ -9,10 +9,11 @@ use wasmos_abi::linux::{
 };
 use wasmos_abi::{
     ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, AT_HWCAP_RV64GC, Errno, SUBMILLI_KERNEL_BLOCK_IMPORT,
-    SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE,
+    SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE, TargetHeader,
 };
 use wasmos_kernel::dylink::{PreloadedDsoCache, has_dylink_section};
 use wasmos_kernel::entropy::Entropy;
+use wasmos_kernel::fork_policy::ProcessForkInfo;
 use wasmos_kernel::mem::PagePerm;
 use wasmos_kernel::mm::{AddressSpace, AddressSpaceMode, NULL_PAGE_PERM};
 use wasmos_kernel::signal::SIGILL;
@@ -83,6 +84,7 @@ pub(crate) struct SpawnedImage {
     pub(crate) kb_addr: u64,
     pub(crate) dso_tls_bases: Vec<i64>,
     pub(crate) mm: AddressSpace,
+    pub(crate) fork_info: ProcessForkInfo,
     pub(crate) dyn_state: Option<DynamicProcessVm>,
 }
 
@@ -398,6 +400,7 @@ pub(crate) async fn spawn_image_into_new_store(
     cwd: &str,
     wasm_bytes: Arc<[u8]>,
     module: &Module,
+    target_header: TargetHeader,
     argv: &[&str],
     env: &[&str],
     preloaded_dsos: &PreloadedDsoCache,
@@ -407,11 +410,14 @@ pub(crate) async fn spawn_image_into_new_store(
     let (mut store, store_id) = new_process_store(os, 0, 0);
     let spawned = if has_dylink_section(&wasm_bytes) {
         crate::dylink::spawn_dynamic_image(
-            os, &mut store, lookup_pid, exe_path, cwd, wasm_bytes, module, aux_pages, argv, env,
-            preloaded_dsos,
+            os, &mut store, lookup_pid, exe_path, cwd, wasm_bytes, module, target_header,
+            aux_pages, argv, env, preloaded_dsos,
         )
         .await?
     } else {
+        let is_riscv_aot = crate::rv64::is_image(&wasm_bytes);
+        let fork_info =
+            ProcessForkInfo::static_module(exe_path.to_string(), target_header.flags, is_riscv_aot);
         let min_pages = find_imported_memory_min(module)?;
         let kb_pages = 1_u64;
         let init_pages = min_pages.saturating_add(aux_pages).saturating_add(kb_pages);
@@ -444,6 +450,7 @@ pub(crate) async fn spawn_image_into_new_store(
             mem,
             (aux_page_base, aux_bytes, kb_addr),
             initial_mm,
+            fork_info,
             argv,
             env,
         )
@@ -475,6 +482,7 @@ async fn load_static_image(
     mem: Memory,
     (aux_page_base, aux_bytes, kb_addr): (u64, u64, u64),
     mm: AddressSpace,
+    fork_info: ProcessForkInfo,
     argv: &[&str],
     env: &[&str],
 ) -> VmResult<SpawnedImage> {
@@ -512,6 +520,7 @@ async fn load_static_image(
         kb_addr,
         dso_tls_bases: Vec::new(),
         mm,
+        fork_info,
         dyn_state: None,
     })
 }

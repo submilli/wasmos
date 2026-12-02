@@ -243,6 +243,7 @@ async fn instantiate_forked_dso(
         wasm_bytes: Arc::clone(&spec.wasm_bytes),
         wasm_budget: spec.wasm_budget.clone(),
         module,
+        target_header: spec.target_header,
         dylink: spec.dylink.clone(),
         instance,
         mem_base: spec.mem_base,

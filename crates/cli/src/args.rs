@@ -46,10 +46,13 @@ pub(crate) enum Commands {
         source_image: String,
         target_image: String,
     },
-    /// Display low-level OCI Image Config JSON for an image.
+    /// Inspect an OCI image or executable (OCI config and load-time fork class).
     Inspect {
-        /// Image reference (`repo[:tag]`).
+        /// Image reference (`repo[:tag]`), rootfs archive, or standalone `.wasm`/RISC-V ELF binary.
         image: String,
+        /// Guest executable path inside the image to inspect for its load-time fork class.
+        #[arg(long = "exe")]
+        exe: Option<String>,
     },
 }
 
@@ -470,5 +473,18 @@ mod tests {
         assert_eq!(parse_oom_policy("kill-os"), Ok(OomPolicy::KillOs));
         assert_eq!(parse_oom_policy("fail"), Ok(OomPolicy::Fail));
         assert!(parse_oom_policy("bogus").is_err());
+
+        let inspect_parsed = Cli::try_parse_from([
+            "wasmos",
+            "inspect",
+            "wasmos:v2",
+            "--exe",
+            "/bin/busybox",
+        ]);
+        assert!(matches!(
+            inspect_parsed,
+            Ok(Cli { command: Commands::Inspect { image, exe }, .. })
+                if image == "wasmos:v2" && exe.as_deref() == Some("/bin/busybox")
+        ));
     }
 }

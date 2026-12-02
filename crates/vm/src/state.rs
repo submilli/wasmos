@@ -10,10 +10,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use wasmos_abi::DYN_BASE;
+use wasmos_abi::{DYN_BASE, TargetHeader};
 use wasmos_hostmem::Reservation;
 use wasmos_kernel::budget::{ChargeError, MemoryBudget};
 use wasmos_kernel::dylink::DylinkMetadata;
+use wasmos_kernel::fork_policy::{LoadedModuleForkInfo, ProcessForkInfo};
 use wasmos_kernel::oom::OomDiagnosis;
 use wasmtime::{Func, Global, Instance, Module, ResourceLimiter, Store, Table, Tag, TypedFunc};
 
@@ -299,6 +300,7 @@ pub(crate) struct LoadedDso {
     pub(crate) wasm_bytes: Arc<[u8]>,
     pub(crate) wasm_budget: Option<wasmos_kernel::budget::SharedBudgetGuard>,
     pub(crate) module: Module,
+    pub(crate) target_header: TargetHeader,
     pub(crate) dylink: DylinkMetadata,
     pub(crate) instance: Instance,
     pub(crate) mem_base: u64,
@@ -420,5 +422,33 @@ impl DynamicProcessVm {
             }
         }
         order
+    }
+
+    /// Combines every loaded DSO's target-header flags with the indirect-function-table slots
+    /// assigned by the dynamic linker (`docs/arch.md` §8.7; M3-08).
+    #[must_use]
+    pub(crate) fn compute_fork_info(&self) -> ProcessForkInfo {
+        let mut ordered: Vec<&LoadedDso> = Vec::with_capacity(self.modules.len());
+        if let Some(main_idx) = self.find_by_handle(1) {
+            if let Some(m) = self.modules.get(main_idx) {
+                ordered.push(m);
+            }
+        }
+        for m in &self.modules {
+            if m.handle != 1 {
+                ordered.push(m);
+            }
+        }
+        let mods = ordered
+            .into_iter()
+            .map(|m| LoadedModuleForkInfo {
+                path: m.path.clone(),
+                soname: (!m.soname.is_empty()).then(|| m.soname.clone()),
+                flags: m.target_header.flags,
+                is_riscv_aot: false,
+                dylink_table_slots: m.func_slots.keys().cloned().collect(),
+            })
+            .collect();
+        ProcessForkInfo::from_modules(mods, true)
     }
 }

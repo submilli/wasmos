@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use wasmos_abi::Errno;
+use wasmos_abi::{Errno, TargetHeader};
 use wasmos_kernel::budget::SharedBudgetGuard;
 use wasmos_kernel::dylink::{
     DylinkMetadata, PreloadedDsoCache, basename_of, parent_dir_of, parse_dylink0,
@@ -29,6 +29,7 @@ pub(super) struct DiscoveredDso {
     pub(super) wasm_bytes: Arc<[u8]>,
     pub(super) wasm_budget: Option<SharedBudgetGuard>,
     pub(super) module: Module,
+    pub(super) target_header: TargetHeader,
     pub(super) dylink: DylinkMetadata,
     pub(super) resolved_deps: Vec<(String, String)>,
 }
@@ -41,6 +42,7 @@ pub(super) struct TopoRoot<'a> {
     pub(super) bytes: Arc<[u8]>,
     pub(super) wasm_budget: Option<SharedBudgetGuard>,
     pub(super) module: Module,
+    pub(super) target_header: TargetHeader,
     pub(super) dylink: DylinkMetadata,
 }
 
@@ -246,6 +248,7 @@ struct DfsFrame {
     bytes: Arc<[u8]>,
     wasm_budget: Option<SharedBudgetGuard>,
     module: Module,
+    target_header: TargetHeader,
     dylink: DylinkMetadata,
     eff_origin: String,
     combined_rpaths: Vec<String>,
@@ -262,6 +265,7 @@ fn build_frame(
     bytes: Arc<[u8]>,
     wasm_budget: Option<SharedBudgetGuard>,
     module: Module,
+    target_header: TargetHeader,
     dylink: DylinkMetadata,
 ) -> DfsFrame {
     let mut combined_rpaths = dylink.rpaths.clone();
@@ -283,6 +287,7 @@ fn build_frame(
         bytes,
         wasm_budget,
         module,
+        target_header,
         dylink,
         eff_origin,
         combined_rpaths,
@@ -319,6 +324,7 @@ pub(super) async fn collect_needed_topological(
         root.bytes,
         root.wasm_budget,
         root.module,
+        root.target_header,
         root.dylink,
     )];
 
@@ -331,6 +337,7 @@ pub(super) async fn collect_needed_topological(
                     wasm_bytes: done.bytes,
                     wasm_budget: done.wasm_budget,
                     module: done.module,
+                    target_header: done.target_header,
                     dylink: done.dylink,
                     resolved_deps: done.resolved_deps,
                 });
@@ -370,8 +377,8 @@ pub(super) async fn collect_needed_topological(
         }
         let dep_dylink = parse_dylink0(&dep_vec)
             .map_err(|_| GuestFault::enoexec(format!("Invalid dylink.0 section in {dep_norm}")))?;
-        let dep_mod = match os.compile_cached_arc(&dep_vec) {
-            Ok(m) => m,
+        let (dep_mod, dep_header) = match os.compile_cached_arc(&dep_vec) {
+            Ok(v) => v,
             Err(VmError::Bug(bug)) => return Err(VmError::Bug(bug)),
             Err(VmError::OomKill(diag)) => return Err(VmError::OomKill(diag)),
             Err(VmError::Guest(_)) => {
@@ -393,6 +400,7 @@ pub(super) async fn collect_needed_topological(
             dep_vec,
             dep_budget,
             dep_mod,
+            dep_header,
             dep_dylink,
         ));
     }

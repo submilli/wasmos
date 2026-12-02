@@ -19,8 +19,8 @@ pub use wasmos_abi::wire::KSigAction;
 
 #[allow(unused_imports)]
 pub use delivery::{
-    SignalFault, fork_refused_in_handler_mem, publish_pending_mem, sys_rt_sigreturn_mem,
-    sys_sigaltstack_mem, sys_sigdeliver_mem, syscall_exit_mem,
+    SignalFault, fork_refused_in_handler_mem, publish_pending_mem, signal_handler_depth_mem,
+    sys_rt_sigreturn_mem, sys_sigaltstack_mem, sys_sigdeliver_mem, syscall_exit_mem,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

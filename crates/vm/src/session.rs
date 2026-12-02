@@ -8,10 +8,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use tokio::sync::{Notify, mpsc};
+use wasmos_abi::TargetHeader;
 use wasmos_abi::linux::{O_RDWR, O_WRONLY};
 use wasmos_kernel::budget::BudgetedVec;
 use wasmos_kernel::crash::CrashLog;
 use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
+use wasmos_kernel::fork_policy::ForkRefusalLog;
 use wasmos_kernel::net::{NetSubsystem, NetworkConfig};
 use wasmos_kernel::sched::{TimerHeap, VmSchedHook};
 use wasmos_kernel::signal::{SignalActions, SignalsV2};
@@ -32,6 +34,7 @@ pub(crate) struct SessionInit<'a> {
     pub(crate) wasm_bytes: Arc<[u8]>,
     pub(crate) wasm_budget: Option<wasmos_kernel::budget::SharedBudgetGuard>,
     pub(crate) module: Module,
+    pub(crate) target_header: TargetHeader,
     pub(crate) base_image: BaseImage,
     pub(crate) binds: Vec<BindMount>,
     pub(crate) argv: &'a [&'a str],
@@ -51,6 +54,7 @@ impl<'a> SessionInit<'a> {
         exe_path: &'a str,
         wasm_bytes: Arc<[u8]>,
         module: Module,
+        target_header: TargetHeader,
         argv: &'a [&'a str],
         env: &'a [&'a str],
         stdin: &'a [u8],
@@ -60,6 +64,7 @@ impl<'a> SessionInit<'a> {
             wasm_bytes,
             wasm_budget: None,
             module,
+            target_header,
             base_image: BaseImage::new(),
             binds: Vec::new(),
             argv,
@@ -218,6 +223,7 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
         entropy: Arc::clone(&wasm_os.entropy),
         sig2: SignalsV2::default(),
         crashes: CrashLog::new(),
+        fork_refusals: ForkRefusalLog::new(),
     };
     let root_fds = init_root_fds(&mut kernel, init.interactive_tty);
     let os = Arc::new(Os::new(
@@ -246,8 +252,10 @@ pub(crate) fn register_pid1(
 ) -> Result<(), KernelBug> {
     let is_dynamic = prepared.spawned.dyn_state.is_some();
     let pid1_loaded_dsos = prepared.loaded_dso_pairs();
+    let pid1_fork_info = prepared.spawned.fork_info.clone();
     let kb_addr = prepared.spawned.kb_addr;
     let (pid1_vm, pid1_mm) = prepared.into_process_vm(os, 1, init.module.clone());
+    os.set_pid1_fork_info(pid1_fork_info.clone());
 
     let displaced = {
         let mut kernel = os.lock_kernel()?;
@@ -267,6 +275,7 @@ pub(crate) fn register_pid1(
                 wasm_budget: init.wasm_budget.clone(),
                 is_dynamic,
                 loaded_dsos: pid1_loaded_dsos,
+                fork_info: pid1_fork_info,
                 mem_id: 1,
                 mm: pid1_mm,
                 fds: root_fds,
@@ -294,7 +303,7 @@ pub(crate) fn register_pid1(
 
 pub(crate) fn collect_run_output(os: &Os) -> Result<RunOutput, KernelBug> {
     os.sched.shutdown_all();
-    let (outcome, stdout, stderr, crashes) = {
+    let (outcome, stdout, stderr, crashes, fork_refusals) = {
         let k = os.lock_kernel()?;
         let outcome = if let Some(recorded) = os.sched.outcome() {
             recorded
@@ -308,6 +317,7 @@ pub(crate) fn collect_run_output(os: &Os) -> Result<RunOutput, KernelBug> {
             k.stdout_buf.as_slice().to_vec(),
             k.stderr_buf.as_slice().to_vec(),
             k.crashes.reports().to_vec(),
+            k.fork_refusals.records().to_vec(),
         )
     };
     let exit_code = outcome.exit_code();
@@ -317,6 +327,8 @@ pub(crate) fn collect_run_output(os: &Os) -> Result<RunOutput, KernelBug> {
         stdout,
         stderr,
         crashes,
+        fork_refusals,
+        pid1_fork_info: os.pid1_fork_info(),
         scheduler_metrics: os.scheduler_metrics(),
         oom_count: os.oom_count(),
     })

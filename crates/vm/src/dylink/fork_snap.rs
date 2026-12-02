@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use wasmos_abi::{EXPORT_SIGNAL_POLL, PAGE_SIZE};
+use wasmos_abi::{EXPORT_SIGNAL_POLL, PAGE_SIZE, TargetHeader};
 use wasmos_kernel::dylink::DylinkMetadata;
 use wasmtime::Module;
 
@@ -24,6 +24,7 @@ pub(super) struct DsoCloneSpec {
     pub(super) wasm_bytes: Arc<[u8]>,
     pub(super) wasm_budget: Option<wasmos_kernel::budget::SharedBudgetGuard>,
     pub(super) module: Module,
+    pub(super) target_header: TargetHeader,
     pub(super) dylink: DylinkMetadata,
     pub(super) mem_base: u64,
     pub(super) mem_size: u64,
@@ -127,6 +128,7 @@ pub(crate) fn snapshot_parent_dyn_state(
             wasm_bytes: Arc::clone(&m.wasm_bytes),
             wasm_budget: m.wasm_budget.clone(),
             module: m.module.clone(),
+            target_header: m.target_header,
             dylink: m.dylink.clone(),
             mem_base: m.mem_base,
             mem_size: m.mem_size,
@@ -251,6 +253,12 @@ mod tests {
             wasm_bytes: Arc::from(wasm.as_slice()),
             wasm_budget: None,
             module: module.clone(),
+            target_header: TargetHeader {
+                major: 2,
+                minor: 0,
+                profile: 0,
+                flags: 0,
+            },
             dylink: DylinkMetadata::default(),
             mem_base,
             mem_size,

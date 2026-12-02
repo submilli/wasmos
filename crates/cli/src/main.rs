@@ -3,6 +3,7 @@
 
 mod args;
 mod commands;
+mod inspect;
 mod terminal;
 
 use std::io::{self, Write};
@@ -12,7 +13,8 @@ use clap::Parser;
 use wasmos_oci::ImageStore;
 
 use crate::args::{resolve_store_dir, Cli, Commands};
-use crate::commands::{cmd_images, cmd_import, cmd_inspect, cmd_load, cmd_pull, cmd_run, cmd_tag};
+use crate::commands::{cmd_images, cmd_import, cmd_load, cmd_pull, cmd_run, cmd_tag};
+use crate::inspect::cmd_inspect;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -32,7 +34,7 @@ async fn main() -> ExitCode {
             source_image,
             target_image,
         } => cmd_tag(&store, &source_image, &target_image),
-        Commands::Inspect { image } => cmd_inspect(&store, &image),
+        Commands::Inspect { image, exe } => cmd_inspect(&store, &image, exe.as_deref()).await,
     };
 
     match res {

@@ -14,6 +14,7 @@ mod topo;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use wasmos_abi::TargetHeader;
 use wasmos_kernel::dylink::{PreloadedDsoCache, parent_dir_of, parse_dylink0};
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::mem::PagePerm;
@@ -283,6 +284,7 @@ pub(crate) async fn spawn_dynamic_image(
     cwd: &str,
     main_bytes: Arc<[u8]>,
     main_module: &Module,
+    main_header: TargetHeader,
     aux_pages: u64,
     argv: &[&str],
     env: &[&str],
@@ -308,6 +310,7 @@ pub(crate) async fn spawn_dynamic_image(
             bytes: main_bytes,
             wasm_budget: None,
             module: main_module.clone(),
+            target_header: main_header,
             dylink: main_dylink,
         },
         preloaded_dsos,
@@ -437,6 +440,7 @@ async fn instantiate_dynamic_image(
         .map(|m| m.instance)
         .ok_or_else(|| GuestFault::missing_export("_start"))?;
 
+    let fork_info = dyn_state.compute_fork_info();
     Ok(SpawnedImage {
         memory: mem,
         instance: main_instance,
@@ -447,6 +451,7 @@ async fn instantiate_dynamic_image(
         kb_addr,
         dso_tls_bases,
         mm,
+        fork_info,
         dyn_state: Some(dyn_state),
     })
 }

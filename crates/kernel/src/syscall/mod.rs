@@ -28,6 +28,8 @@ pub mod time_sys;
 
 #[cfg(test)]
 mod fork_fb_tests;
+#[cfg(test)]
+mod fork_refusal_tests;
 
 pub use self::dispatch::{SyscallHandler, lookup_import_handler, lookup_nr_handler, resolve_syscall};
 pub use self::harness::SyscallHarness;

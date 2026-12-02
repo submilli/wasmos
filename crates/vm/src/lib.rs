@@ -24,6 +24,7 @@ pub mod fault;
 pub(crate) mod guest_mem;
 pub mod host;
 pub mod host_limits;
+pub mod inspect;
 pub(crate) mod lifecycle;
 pub(crate) mod linker;
 pub mod loader;
@@ -67,9 +68,14 @@ pub use module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCacheStats};
 pub use os::{DEFAULT_OS_VCPUS, MAX_OS_VCPUS, Os, WasmOs};
 pub use run_queue::VmRunState;
 pub use state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
+pub use wasmos_abi::image::ImageFormat;
 pub use wasmos_abi::{DEFAULT_TASK_SIZE, PAGE_SIZE};
 pub use wasmos_kernel::budget::{ChargeError, DEFAULT_MAX_VMAS_PER_OS, VMA_METADATA_BYTES};
 pub use wasmos_kernel::crash::{
     CrashFrame, CrashFrameKind, CrashLog, CrashReason, CrashReport, MAX_CRASH_REPORTS_PER_OS,
+};
+pub use wasmos_kernel::fork_policy::{
+    ForkClass, ForkRefusalLog, ForkRefusalReason, ForkRefusalRecord, LoadedModuleForkInfo,
+    MAX_FORK_REFUSALS_PER_OS, ProcessForkInfo,
 };
 pub use wasmos_kernel::oom::{OomConsumer, OomDiagnosis, OomPolicy};

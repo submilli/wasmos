@@ -11,6 +11,7 @@ use wasmos_abi::Errno;
 use wasmos_abi::signal::StackT;
 use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::fd::FdEntry;
+use wasmos_kernel::fork_policy::ProcessForkInfo;
 use wasmos_kernel::mem::PagePerm;
 use wasmos_kernel::mm::{
     AddressSpace, ForkCopyVma, ForkSharedObjectVma, ForkZeroVma, KernelVmaKind, NULL_PAGE_PERM,
@@ -73,6 +74,7 @@ struct ParentForkSnapshot {
     env: Vec<String>,
     is_dynamic: bool,
     loaded_dsos: Vec<(String, String)>,
+    fork_info: ProcessForkInfo,
     dyn_snap: Option<ParentDynSnapshot>,
 }
 
@@ -172,6 +174,7 @@ fn snapshot_parent_for_fork(
         env: p.env.clone(),
         is_dynamic,
         loaded_dsos: p.loaded_dsos.clone(),
+        fork_info: p.fork_info.clone(),
         dyn_snap,
     })
 }
@@ -441,6 +444,7 @@ pub(crate) async fn clone_forked_process(
                 wasm_budget: snap.wasm_budget,
                 is_dynamic: snap.is_dynamic,
                 loaded_dsos: snap.loaded_dsos,
+                fork_info: snap.fork_info,
                 mem_id: child_mem_id,
                 mm: snap.child_mm,
                 fds: snap.fds,
