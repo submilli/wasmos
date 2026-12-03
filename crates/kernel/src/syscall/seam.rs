@@ -292,7 +292,7 @@ impl<'a> SyscallCtx<'a> {
             }
             if let Some(p) = self.kernel.processes.get_mut(&self.pid) {
                 p.sig_pending.flush_mask(sig_bit(SIGKILL));
-                p.group_exit_status = Some(i32::from(SIGKILL));
+                let _ = p.latch_group_exit(i32::from(SIGKILL));
             }
             return Some(SyscallOutcome::Control(SyscallControl::TerminateSignal {
                 sig: SIGKILL,
@@ -332,7 +332,7 @@ impl<'a> SyscallCtx<'a> {
 
             if sig == SIGKILL {
                 if let Some(p) = self.kernel.processes.get_mut(&self.pid) {
-                    p.group_exit_status = Some(i32::from(SIGKILL));
+                    let _ = p.latch_group_exit(i32::from(SIGKILL));
                 }
                 return Some(SyscallOutcome::Control(SyscallControl::TerminateSignal {
                     sig: SIGKILL,
@@ -354,7 +354,7 @@ impl<'a> SyscallCtx<'a> {
                     DefaultSignalAction::Ignore | DefaultSignalAction::Continue => continue,
                     DefaultSignalAction::Terminate => {
                         if let Some(p) = self.kernel.processes.get_mut(&self.pid) {
-                            p.group_exit_status = Some(i32::from(sig));
+                            let _ = p.latch_group_exit(i32::from(sig));
                         }
                         return Some(SyscallOutcome::Control(SyscallControl::TerminateSignal {
                             sig,

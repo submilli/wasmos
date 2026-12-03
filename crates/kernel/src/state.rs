@@ -231,6 +231,12 @@ impl ProcessEntry {
     pub fn alloc_fd(&self, min_fd: i32) -> Result<i32, Errno> {
         crate::fd::alloc_lowest_fd_below(&self.fds, min_fd, self.fd_limit())
     }
+
+    /// Latches the process's group-exit wait status (first-writer-wins, matching Linux
+    /// `SIGNAL_GROUP_EXIT`), returning the winning wait status.
+    pub fn latch_group_exit(&mut self, wait_status: i32) -> i32 {
+        *self.group_exit_status.get_or_insert(wait_status)
+    }
 }
 
 /// Engine-free OS kernel state (`docs/arch.md` §3.2, §4.3, §5.1).

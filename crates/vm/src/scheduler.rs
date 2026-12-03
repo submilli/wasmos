@@ -131,24 +131,31 @@ async fn run_process_vm_step(
     tid: i32,
 ) -> Result<PostStep, KernelBug> {
     let pid = proc_vm.pid;
-    let sig_choice = {
+    let (latched_exit, sig_choice) = {
         let mut k = os.lock_kernel()?;
-        let Some(sig_blocked) = k
-            .threads
-            .get(&tid)
-            .filter(|t| t.pid == pid)
-            .map(|t| t.sig_blocked)
-        else {
-            return Ok(PostStep::Keep(proc_vm));
-        };
-        if k.processes
-            .get(&pid)
-            .is_none_or(|p| p.stopped && !k.has_inflight_fs_op(tid))
-        {
-            return Ok(PostStep::Keep(proc_vm));
+        if let Some(wstatus) = k.processes.get(&pid).and_then(|p| p.group_exit_status) {
+            (Some(wstatus), None)
+        } else {
+            let Some(sig_blocked) = k
+                .threads
+                .get(&tid)
+                .filter(|t| t.pid == pid)
+                .map(|t| t.sig_blocked)
+            else {
+                return Ok(PostStep::Keep(proc_vm));
+            };
+            if k.processes
+                .get(&pid)
+                .is_none_or(|p| p.stopped && !k.has_inflight_fs_op(tid))
+            {
+                return Ok(PostStep::Keep(proc_vm));
+            }
+            (None, check_preemptive_signal(&mut k, pid, tid, sig_blocked))
         }
-        check_preemptive_signal(&mut k, pid, tid, sig_blocked)
     };
+    if let Some(wstatus) = latched_exit {
+        return finish_process(os, proc_vm, wstatus).await;
+    }
     if let Some((sig, is_fatal)) = sig_choice {
         if is_fatal {
             return finish_process(os, proc_vm, i32::from(sig)).await;

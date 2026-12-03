@@ -297,7 +297,7 @@ fn apply_syscall_control(
         }
         SyscallControl::ExitGroup { code } => {
             if let Some(p) = lock_caller_kernel(os)?.processes.get_mut(&pid) {
-                p.group_exit_status = Some((code & 0xff) << 8);
+                let _ = p.latch_group_exit((code & 0xff) << 8);
             }
             Err(HostTrap::ControlUnwind.into())
         }
@@ -307,7 +307,7 @@ fn apply_syscall_control(
             let exe_path = {
                 let mut kernel = lock_caller_kernel(os)?;
                 if let Some(p) = kernel.processes.get_mut(&pid) {
-                    p.group_exit_status = Some(i32::from(sig));
+                    let _ = p.latch_group_exit(i32::from(sig));
                     Some(p.exe_path.clone())
                 } else {
                     None

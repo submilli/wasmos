@@ -86,6 +86,9 @@ fn futex_wait(
         if woken {
             return SyscallOutcome::ok(0);
         }
+        if let Some(sig_out) = ctx.check_signals_for_wait(false) {
+            return sig_out;
+        }
         // Anything that wakes the thread (a signal for the process, which another thread may
         // take) also takes it off the futex queue, and a `FUTEX_WAKE` issued before it blocks
         // again finds nobody. Compare against the expected word for `cur_key`: if it changed,
@@ -96,9 +99,6 @@ fn futex_wait(
                 Ok(_) => {}
                 Err(e) => return SyscallOutcome::err(e),
             }
-        }
-        if let Some(sig_out) = ctx.check_signals_for_wait(false) {
-            return sig_out;
         }
         if deadline.is_some_and(|dl| ctx.kernel.clock.now_instant() >= dl) {
             return SyscallOutcome::err(Errno::Etimedout);

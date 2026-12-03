@@ -185,19 +185,26 @@ pub(crate) async fn finish_single_thread(
         kernel.exit_thread_futex_state(slice_mem, mem_id, tid, robust_head);
         kernel.sig2.forget_thread(tid);
         let thread_entry = kernel.mark_thread_dead(tid)?;
-        let is_last_thread = kernel.processes.get_mut(&pid).is_none_or(|p| {
-            p.threads.retain(|&t| t != tid);
-            p.threads.is_empty()
-        });
-        Some((thread_entry, pid, mem_id, is_last_thread))
+        let group_exit = match kernel.processes.get_mut(&pid) {
+            Some(p) => {
+                p.threads.retain(|&t| t != tid);
+                if p.threads.is_empty() {
+                    Some(p.latch_group_exit((exit_code & 0xff) << 8))
+                } else {
+                    p.group_exit_status
+                }
+            }
+            None => Some((exit_code & 0xff) << 8),
+        };
+        Some((thread_entry, pid, mem_id, group_exit))
     })?;
     proc_vm.abort_and_remove_thread(tid);
-    let Some((thread_entry, pid, mem_id, is_last_thread)) = exited else {
+    let Some((thread_entry, pid, mem_id, group_exit)) = exited else {
         return Ok(PostStep::Keep(proc_vm));
     };
 
-    if is_last_thread {
-        return finish_process(os, proc_vm, (exit_code & 0xff) << 8).await;
+    if let Some(wstatus) = group_exit {
+        return finish_process(os, proc_vm, wstatus).await;
     }
 
     if thread_entry.kb_addr != 0 {
@@ -210,12 +217,16 @@ pub(crate) async fn finish_single_thread(
         free_kernel_vma(os, &mut proc_vm.store, mem, pid, vma_addr, vma_len)?;
     }
 
-    if thread_entry.clear_child_tid != 0 {
-        with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
-            if slice_mem.write_u32(thread_entry.clear_child_tid, 0).is_ok() {
-                let _ = kernel.futex_wake((mem_id, thread_entry.clear_child_tid), u32::MAX, 1);
-            }
-        })?;
+    let post_group_exit = with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
+        let ctid = thread_entry.clear_child_tid;
+        if ctid != 0 && slice_mem.write_u32(ctid, 0).is_ok() && (ctid & 3) == 0 {
+            let _ = kernel.futex_wake((mem_id, ctid), u32::MAX, 1);
+        }
+        let _ = kernel.retarget_process_signals_on_thread_exit(pid);
+        kernel.processes.get(&pid).and_then(|p| p.group_exit_status)
+    })?;
+    if let Some(wstatus) = post_group_exit {
+        return finish_process(os, proc_vm, wstatus).await;
     }
     Ok(PostStep::Keep(proc_vm))
 }
@@ -230,21 +241,26 @@ pub(crate) async fn finish_process(
 ) -> Result<PostStep, KernelBug> {
     let pid = proc_vm.pid;
     let mem = proc_vm.memory;
-    let mut teardown = with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
-        if let Some((mem_id, tasks)) = kernel.processes.get(&pid).map(|p| {
-            let tasks: Vec<(i32, u64)> = p
-                .threads
-                .iter()
-                .filter_map(|&tid| kernel.threads.get(&tid).map(|t| (tid, t.robust_list_head)))
-                .collect();
-            (p.mem_id, tasks)
-        }) {
-            for (tid, robust_head) in tasks {
-                kernel.exit_thread_futex_state(slice_mem, mem_id, tid, robust_head);
+    let (final_status, mut teardown) =
+        with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
+            let latched = kernel
+                .processes
+                .get_mut(&pid)
+                .map_or(wait_status, |p| p.latch_group_exit(wait_status));
+            if let Some((mem_id, tasks)) = kernel.processes.get(&pid).map(|p| {
+                let tasks: Vec<(i32, u64)> = p
+                    .threads
+                    .iter()
+                    .filter_map(|&tid| kernel.threads.get(&tid).map(|t| (tid, t.robust_list_head)))
+                    .collect();
+                (p.mem_id, tasks)
+            }) {
+                for (tid, robust_head) in tasks {
+                    kernel.exit_thread_futex_state(slice_mem, mem_id, tid, robust_head);
+                }
             }
-        }
-        take_bind_shared_mmap_teardown(kernel, slice_mem, pid)
-    })?;
+            (latched, take_bind_shared_mmap_teardown(kernel, slice_mem, pid))
+        })?;
     if let Some(prev_exec_sig) = proc_vm.take_pending_exec_teardown_done() {
         match &mut teardown {
             Some(plan) => plan.push_inflight_wait(prev_exec_sig),
@@ -252,8 +268,8 @@ pub(crate) async fn finish_process(
         }
     }
     if let Some(plan) = teardown {
-        return crate::teardown::offload_process_exit_teardown(proc_vm, plan, wait_status);
+        return crate::teardown::offload_process_exit_teardown(proc_vm, plan, final_status);
     }
     drop(proc_vm);
-    finish_kernel_process(os, pid, wait_status)
+    finish_kernel_process(os, pid, final_status)
 }

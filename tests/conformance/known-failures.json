@@ -24,8 +24,8 @@
     },
     "libc-test/functional/pthread_cancel-points": {
       "area": "threads",
-      "issue": "M5-05",
-      "reason": "pthread cancellation during shm_open/blocking syscalls not yet delivered"
+      "issue": "M6-06",
+      "reason": "All cancellation-point subtests (sem_wait, sem_timedwait, pthread_join) pass; only the non-cancellation-point shm_open subtest fails because /dev/shm does not exist yet (M6-06), so shm_open returns ENOENT and the test's error-logging t_printf -> write() (a cancellation point) cancels the thread"
     },
     "libc-test/functional/sem_open": {
       "area": "ipc",
@@ -64,7 +64,7 @@
     "libc-test/regression/pthread_cond_wait-cancel_ignored": {
       "area": "threads",
       "issue": "M5-05",
-      "reason": "pthread_cond_wait cancellation delivery not yet implemented"
+      "reason": "Kernel delivers SIGCANCEL (33) and returns -EINTR from FUTEX_WAIT, but musl's wasm64 __wasm_cp_check/__wasm_cp_finish in wasmos-pkgs/toolchain check self->canceldisable == 0 instead of != PTHREAD_CANCEL_DISABLE (1), ignoring PTHREAD_CANCEL_MASKED (2) set by __pthread_cond_timedwait; requires toolchain musl fix and libc-test package rebuild"
     },
     "libc-test/regression/raise-race": {
       "area": "signals",

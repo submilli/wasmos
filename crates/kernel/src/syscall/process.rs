@@ -228,7 +228,7 @@ pub fn sys_exit(ctx: &mut SyscallCtx<'_>, code: i32) -> SyscallOutcome {
 /// `SYS_exit_group(code)`: exits all threads in the calling process.
 pub fn sys_exit_group(ctx: &mut SyscallCtx<'_>, code: i32) -> SyscallOutcome {
     if let Ok(p) = ctx.kernel.active_proc_mut() {
-        p.group_exit_status = Some((code & 0xff) << 8);
+        let _ = p.latch_group_exit((code & 0xff) << 8);
     }
     SyscallOutcome::Control(SyscallControl::ExitGroup { code })
 }

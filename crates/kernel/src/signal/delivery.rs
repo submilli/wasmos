@@ -24,7 +24,7 @@ pub struct SignalFault;
 
 fn kill_with_sigsegv_mem(kernel: &mut KernelState) -> SignalFault {
     if let Ok(p) = kernel.active_proc_mut() {
-        p.group_exit_status = Some(i32::from(SIGSEGV));
+        let _ = p.latch_group_exit(i32::from(SIGSEGV));
     }
     SignalFault
 }

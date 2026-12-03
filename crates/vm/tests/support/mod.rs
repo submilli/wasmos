@@ -234,6 +234,15 @@ impl WasmProg {
         def_offset
     }
 
+    /// Returns the Wasm function index of a helper returned by `add_exported_func` /
+    /// `add_helper_func`, assuming all imports have already been registered.
+    #[must_use]
+    pub fn defined_func_index(&self, def_offset: u32) -> u32 {
+        u32::try_from(self.syscalls.len())
+            .unwrap_or(0)
+            .saturating_add(def_offset)
+    }
+
     /// Adds an exception tag with one `i64`, as `__c_longjmp` and `__cpp_exception` have
     /// (`docs/abi.md` §11), and returns its index for `throw` and `try_table`.
     pub fn add_tag(&mut self) -> u32 {

@@ -239,7 +239,7 @@ pub(crate) fn offload_process_exit_teardown(
             p.threads.clear();
             p.runnable_threads.clear();
             p.run_state = ProcRunState::Parked;
-            p.group_exit_status = Some(wait_status);
+            let _ = p.latch_group_exit(wait_status);
         }
         os.sched.remove_running_for_teardown(pid);
     }

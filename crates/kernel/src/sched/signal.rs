@@ -368,4 +368,56 @@ impl KernelState {
         self.send_signal_to_pid_info(pid, sig, user_siginfo(sig, 0, false));
         true
     }
+
+    /// Re-routes any process-directed pending signals in `pid` to surviving threads after a
+    /// non-last thread exits, preventing signals routed to the exiting thread from stranding
+    /// blocked siblings (`docs/arch-plan.md` M5-05).
+    pub fn retarget_process_signals_on_thread_exit(&mut self, pid: i32) -> bool {
+        let pending_mask = match self.processes.get(&pid) {
+            Some(p) if !p.threads.is_empty() => p.sig_pending.mask(),
+            _ => return false,
+        };
+        if pending_mask == 0 {
+            return false;
+        }
+        if (pending_mask & sig_bit(SIGKILL)) != 0 {
+            self.apply_sigkill_to_proc(pid);
+            return true;
+        }
+        let mut woke = false;
+        let mut rem = pending_mask;
+        while rem != 0 {
+            let Ok(sig) = u8::try_from(rem.trailing_zeros().saturating_add(1)) else {
+                break;
+            };
+            rem &= !sig_bit(sig);
+            if self.is_ignored_for_pid(pid, sig) {
+                continue;
+            }
+            let act = self.signal_action(pid, sig);
+            let bit = sig_bit(sig);
+            let effective_stop = sig == SIGSTOP
+                || (act.handler == SIG_DFL
+                    && default_action(sig) == DefaultSignalAction::Stop
+                    && self.pick_wake_tid_for_pid(pid, sig).is_some_and(|tid| {
+                        self.threads
+                            .get(&tid)
+                            .is_none_or(|t| !thread_waits_for_sig(t.block_state, bit))
+                    }));
+            if effective_stop {
+                if self.processes.get(&pid).is_some_and(|p| !p.stopped) {
+                    if let Some(p) = self.processes.get_mut(&pid) {
+                        p.sig_pending.flush_mask(bit);
+                    }
+                    self.stop_process(pid, sig);
+                    woke = true;
+                }
+                continue;
+            }
+            if let Some(wake_tid) = self.pick_wake_tid_for_pid(pid, sig) {
+                woke |= self.wake_thread(wake_tid);
+            }
+        }
+        woke
+    }
 }
