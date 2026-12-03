@@ -85,7 +85,7 @@ Every module carries a custom section named `submilli.target` with a 16-byte pay
 |---:|---:|---|
 | 0 | 4 | magic, the bytes `smli` |
 | 4 | 2 | major version: **2** |
-| 6 | 2 | minor version: **1** (`0` for binaries built before M3-10) |
+| 6 | 2 | minor version: **2** (`1` for binaries built before variadic arguments took 8-byte slots, `0` before M3-10) |
 | 8 | 1 | profile: 0 |
 | 9 | 3 | reserved, zero |
 | 12 | 4 | flags (**v2:** 32 bits, moved from offset 9) |
@@ -666,7 +666,8 @@ What that means for a C prototype, as the compiler lowers it (libffi's port is t
 | a struct, union, `_Complex` or `long double` result | no result. The caller passes the address for it as an extra first parameter. A struct with one scalar member is returned as that scalar. |
 | the arguments after the last named parameter of a variadic function | one pointer, after the named parameters, to a buffer that holds them in order |
 
-- **In the argument buffer** each argument is aligned to its own alignment and to at least 4. An integer narrower than 32 bits takes 4 bytes, a `float` is passed as a `double` as C promotes it, a `long double` takes 16 bytes aligned to 16, and an aggregate is 8 bytes: a pointer to a copy. A struct with one scalar member lies there as that scalar, not promoted.
+- **In the argument buffer** each argument takes an 8-byte slot aligned to 8, in order. A `long double` takes 16 bytes aligned to 16. An integer narrower than 64 bits is sign-extended to 64 bits, whatever its type, as a register holds it under LP64D, so a callee may read an `int` argument as a `long`, as C code written for 64-bit Linux does (`syscall`, `fcntl`, `ioctl`, `prctl`). A `float` is passed as a `double`, as C promotes it, and an aggregate as a pointer to a copy. A struct with one scalar member lies there as that scalar would; a `float` member fills the low 4 bytes of its slot, and the rest is undefined.
+- **Before ABI 2.2** each argument took only its own size, aligned to it and to at least 4, so an `int` took 4 bytes, and `syscall(SYS_tgkill, pid, tid, sig)` handed the kernel `pid` and `tid` as one argument. A binary built for 2.1 runs on a 2.2 kernel; code built for 2.1 and code built for 2.2 must not call each other's variadic functions.
 - **A call with no variadic arguments** still passes the pointer, to 16 zero bytes, never null ([section 3](#3-address-space)).
 - **Narrow integers** are extended to 32 bits by whoever produces them: the caller for a parameter, the callee for a result.
 
@@ -909,7 +910,7 @@ An ELF file for any other machine is not an executable.
 
 ### 16.2 The module
 
-The translated module is an ordinary ABI v2 static image with the header `major 2, minor 1, profile 0, flags FORK_INSTRUMENTED`.
+The translated module is an ordinary ABI v2 static image with the header `major 2, minor 2, profile 0, flags FORK_INSTRUMENTED`.
 
 | | |
 |---|---|
@@ -1067,6 +1068,7 @@ Differences from Linux:
 | Page size in checks | 4 KiB alignment on a 64 KiB page | 64 KiB throughout | M3-01 |
 | `PROT_EXEC` | not restricted | only at or above `DYN_BASE` | M4-06 |
 | Null page & empty varargs | page 0 readable; empty varargs passed null | page 0 unmapped (`SIGSEGV` on loads and stores); empty varargs pass a zeroed stack slot (ABI 2.1) | M3-10 |
+| Variadic arguments | each in its own size, an `int` in 4 bytes | each in an 8-byte slot, integers sign-extended to 64 bits (ABI 2.2, [12.2](#122-the-bridge-convention)) | M4-17 |
 
 ## Appendix B: Open points
 

@@ -113,7 +113,7 @@ impl GuestAddr {
 pub const TARGET_SECTION_NAME: &str = "submilli.target";
 pub const TARGET_MAGIC: [u8; 4] = *b"smli";
 pub const TARGET_ABI_MAJOR: u16 = 2;
-pub const TARGET_ABI_MINOR: u16 = 1;
+pub const TARGET_ABI_MINOR: u16 = 2;
 pub const TARGET_PROFILE_WASM64_MUSL: u8 = 0;
 pub const TARGET_HEADER_BYTES: usize = 16;
 
@@ -122,7 +122,8 @@ pub const TARGET_HEADER_BYTES: usize = 16;
 /// Layout (16 bytes, little-endian):
 /// - `0..4`: magic `"smli"`
 /// - `4..6`: major version (`2`)
-/// - `6..8`: minor version (`1`; `0` for binaries built before M3-10)
+/// - `6..8`: minor version (`2`; `1` for binaries built before variadic arguments took
+///   8-byte slots, `0` for binaries built before M3-10)
 /// - `8`: profile (`0`)
 /// - `9..12`: reserved (`0, 0, 0`)
 /// - `12..16`: 32-bit flags
@@ -352,14 +353,13 @@ mod tests {
         };
         assert_eq!(TargetHeader::decode(&v1_hdr.encode()), Err(Errno::Enoexec));
 
-        let older_minor = TargetHeader {
-            minor: 0,
-            ..header
-        };
-        assert_eq!(
-            TargetHeader::decode(&older_minor.encode()),
-            Ok(older_minor)
-        );
+        for minor in 0..TARGET_ABI_MINOR {
+            let older_minor = TargetHeader { minor, ..header };
+            assert_eq!(
+                TargetHeader::decode(&older_minor.encode()),
+                Ok(older_minor)
+            );
+        }
 
         let newer_minor = TargetHeader {
             minor: TARGET_ABI_MINOR.saturating_add(1),
