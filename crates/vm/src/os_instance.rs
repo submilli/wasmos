@@ -26,7 +26,7 @@ use wasmos_kernel::net::SocketTaskRegistry;
 use wasmos_kernel::oom::{OomDiagnosis, OomPolicy};
 use wasmos_kernel::sched::ProcRunState;
 use wasmos_kernel::state::KernelState;
-use wasmtime::{Engine, Global, Linker, Memory, Module};
+use wasmtime::{Engine, Func, Global, Linker, Memory, Module};
 
 use crate::backtrace::ProcessModuleEntry;
 use crate::epoch::{ActiveSliceState, HostYieldHook, slice_ticks_to_duration};
@@ -458,11 +458,13 @@ impl Os {
     }
 
     pub(crate) fn remove_process_vm(&self, pid: i32, store_id: u64) {
-        let mut h = self
-            .vm_handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        h.remove_process_vm(pid, store_id);
+        self.lock_handles().remove_process_vm(pid, store_id);
+    }
+
+    /// libc's `__submilli_signal_poll` in `pid`, if it is dynamically linked.
+    #[must_use]
+    pub(crate) fn process_signal_poll(&self, pid: i32) -> Option<Func> {
+        self.lock_handles().signal_polls.get(&pid).copied()
     }
 
     fn lock_handles(&self) -> MutexGuard<'_, OsVmHandles> {

@@ -35,7 +35,7 @@ M0 is mostly toolchain and pipeline work in `T` and `P`. It can run in parallel 
 
 ## Status board
 
-Last updated: 2026-12-02. This is the only place status is recorded.
+Last updated: 2026-12-03. This is the only place status is recorded.
 
 | Status | Meaning |
 |---|---|
@@ -146,7 +146,7 @@ Last updated: 2026-12-02. This is the only place status is recorded.
 | M4-06 | Executable mappings and identification | S | Opus 5.5 | M3-04 | `done` |
 | M4-07 | Dynamic-call binding | M | Fable 5.2 | M4-01, M4-06, M0-12 | `done` |
 | M4-08 | Calls out and `ecall` | M | Fable 5.2 | M4-07 | `done` |
-| M4-09 | Preemption and signals in the interpreter | S | Opus 5.5 | M4-08, M0-11 | `ready` |
+| M4-09 | Preemption and signals in the interpreter | S | Opus 5.5 | M4-08, M0-11 | `done` |
 | M4-10 | Fork under interpreter frames | M | Fable 5.2 | M4-08, M3-06 | `ready` |
 | M4-11 | Exceptions across interpreter frames | S | Fable 5.2 | M4-08 | `ready` |
 | M4-12 | Decode cache | M | Opus 5.5 | M4-07 | `ready` |
@@ -1018,6 +1018,20 @@ Repo: K · Depends: M4-08, M0-11 · Model: Opus 5.5
 - **Do:** Deliver pending signals at yields and after `ecall`. The yield on the instruction budget exists since M4-07, and a signal that terminates already takes effect there; `host_yield_if_expired` returns `signal_pending`, which the loop in `crates/vm/src/dyncall/mod.rs` ignores so far.
 - **Since M4-08:** `dyncall::ecall` turns the restart code into `-EINTR`. With handlers delivered that becomes: poll, then make the call again; its arguments are still in `a1`–`a7`, and only `a0` has to be kept. The poll is an ordinary nested call (`Func::call_on_fiber`, as in `callout.rs`), of an export of the module that has libc, not of a table entry. `crates/vm/tests/rv64_dyncall_ecall.rs` has the test that expects `-EINTR` today.
 - **Done when:** a tight RV64 loop is preempted and interrupted by a signal handler.
+- **Outcome:** done on 2026-12-03, in `crates/vm/src/dyncall/signals.rs`.
+  - **Where handlers run:** at a yield on the instruction budget when the slice the thread resumes in reports `signal_pending`, and after every `ecall` when `signal_pending` in the kernel block is set, which is what libc's syscall epilogue reads. The kernel calls `__submilli_signal_poll` there as a nested call on the fiber, with `__stack_pointer` at the hart's `sp` rounded down to 16 and put back afterwards. That is `callout::call_below`, which calls out now share. The signal frame goes below the code's stack, and the alternate stack is chosen by the code's `sp`, as `sigaltstack` already reported it. The hart is not in the frame and does not change.
+  - **Which poll:** the export of the module that called the gate, which in a statically linked program is the calling thread's own instance. A position-independent module only imports the poll, so in a dynamically linked process `ProcessVm::new` looks up libc's once (`DynamicProcessVm::signal_poll`) and keeps it among the process's handles (`Os::process_signal_poll`). A program with neither runs no handler inside RV64 code, as before.
+  - **Restart:** an `ecall` that returns the restart code polls and is made again with the number and the arguments it started with, as libc's wrapper does. Only a program without a poll still turns the restart code into `-EINTR`.
+  - **The engine's own poll request** is left set across the yield. It is used up by the epoch check at the entry of `__submilli_signal_poll`, which the engine never polls from, so nothing is delivered twice. Clearing it instead would leave the epoch deadline at 0 and release the fiber at the next safepoint.
+  - **Verification:** 4 new guest tests, in `crates/vm/tests/rv64_dyncall_signals.rs` and `rv64_dyncall_dylink.rs`, with a hand-written poll that does what libc's does (`rv64_dyncall::with_signal_poll`).
+    - **The "done when":** RV64 code spins on a flag with `ld` and `beqz`, with no call out and no `ecall`, until a child signals its parent 20 ms in. The handler runs at a yield and the loop returns 1. Should it not, the child kills its parent after 5 s, so the test fails instead of hanging.
+    - A `kill` by `ecall` is handled before the next instruction. The handler runs on a frame below the code's own stack, not the caller's, and the caller's `__stack_pointer` is the same afterwards.
+    - A `read` of an empty pipe by `ecall`, with the signal already pending: with `SA_RESTART` the handler writes to the pipe and the call made again returns its 8 bytes. Without it the call returns `-EINTR` after the handler has run.
+    - In a dynamically linked process, the poll and the handler of a shared library run for RV64 code that the program called.
+    - **Changed expectation:** the M4-08 test that expected `-EINTR` for the restart code now covers a module without a poll, and passes unchanged under its new name.
+    - **6 deliberate breaks, each caught:** no delivery at a yield (the loop test fails after 5 s); no poll after an `ecall`; no restart; a restart that reads `a0` again; the poll run on the caller's stack; no poll kept for a dynamically linked process.
+    - **A C program**, built by hand with the local toolchain and not committed, as in M4-07, with the real libc's poll. An `SA_SIGINFO` handler interrupts the spin loop and sees its `siginfo`. A signal sent by a child 30 ms into a blocked `read` by `ecall` restarts the call with `SA_RESTART`, which then returns what the handler wrote, and gives `-EINTR` without it.
+    - **Checks:** clippy, the workspace tests, the fixture check, the build, and the default conformance suite (43 passed) all pass. Run on macOS arm64. `rv64_dyncall_signals` joins the tests the other release hosts run (`rv64-other-hosts`).
 
 ### M4-10 · Fork under interpreter frames `M`
 Repo: K · Depends: M4-08, M3-06 · Model: Fable 5.2
@@ -1030,6 +1044,7 @@ Repo: K · Depends: M4-08 · Model: Fable 5.2
 - **Do:** Propagate a Wasm exception through an interpreter frame.
 - **Since M4-08:** a call out is `Func::call_on_fiber` in `callout.rs`. Whatever the callee fails with comes back as its error and passes through `dyncall::call`, which releases the frame count on every way out. Whether a thrown exception arrives at a `try_table` above the gate that way has not been tried.
 - **Done when:** `longjmp` from a Wasm callback to a `setjmp` above the RV64 frames works.
+- **Since M4-09:** a signal handler that interrupted RV64 code runs inside `__submilli_signal_poll`, which `dyncall/signals.rs` calls with `callout::call_below`, the same nested call as a call out. A `siglongjmp` out of such a handler is the same case, and needs the same test.
 
 ### M4-12 · Decode cache `M`
 Repo: K · Depends: M4-07 · Model: Opus 5.5

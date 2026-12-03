@@ -476,7 +476,7 @@ When the kernel resumes a thread whose `state` is *running* and that has an unbl
 
 - Binaries carry no compiled-in loop-poll instructions.
 - In a position-independent module other than libc, `__submilli_signal_poll` is the import `env.__submilli_signal_poll` (`() -> ()`). `postlink` appends that import when the module lacks it, and the kernel's dynamic linker binds it directly to libc's exported Wasm function so no host frame sits under a handler.
-- RV64 code has no Wasm safepoints. The kernel calls `__submilli_signal_poll` on its behalf when an `ecall` returns and when a time slice ends, if `signal_pending` is set.
+- RV64 code has no Wasm safepoints. The kernel calls `__submilli_signal_poll` on its behalf when an `ecall` returns and when a time slice ends, if `signal_pending` is set ([12.4](#124-system-calls-from-rv64-code)). The poll is the one the module that called the code exports, or libc's in a dynamically linked process; a program without one runs no handler inside RV64 code.
 - A translated RISC-V executable ([section 16](#16-risc-v-executables)) has no `__submilli_signal_poll`. Its generated code is polled at the same two kinds of place and delivers the signal itself ([16.6](#166-signals)).
 - **Known limit:** a handler that jumps back into the very function it interrupted is caught only where the compiler already expected a jump, because a loop with no calls is not inside any `try_table`.
 
@@ -682,7 +682,9 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 
 - The imports of [5.3](#53-imports-that-are-not-linux-syscalls) have no number and cannot be called.
 - The number is all 64 bits of `a7`. One the table does not have returns `-ENOSYS`.
-- The restart code is handled inside the kernel; RV64 code never sees it. **Not yet:** no signal handler runs inside RV64 code (`arch-plan.md` M4-09), so a call a signal interrupts returns `-EINTR`, also where the handler has `SA_RESTART`. The handler runs when the code has returned to WebAssembly.
+- **After the call, the kernel does what libc's wrapper does** ([5.5](#55-the-restart-code)): if `signal_pending` is set it runs the handlers, and if the call returned the restart code it makes it again, with the same number and arguments. RV64 code never sees the restart code. A call that a handler without `SA_RESTART` interrupted returns `-EINTR` after the handler has run.
+- **Handlers run on the code's stack.** The kernel calls `__submilli_signal_poll` ([10.2](#102-polling-and-engine-safepoints)) as it calls a table entry ([12.3](#123-jumps-below-dyn_base)): with `__stack_pointer` at the code's `sp` rounded down to a multiple of 16, which is the `sp` the signal frame records, and put back afterwards. The same happens when a time slice of RV64 code ends with a handled signal waiting, so a loop that never makes a call is interrupted too. The hart is not in the frame and no handler can change it: the code goes on where it stopped.
+- **Without a poll**, in a program that neither exports `__submilli_signal_poll` nor loads a libc that does, no handler runs inside RV64 code. A call a signal interrupts then returns `-EINTR`, also where the handler has `SA_RESTART`.
 - `sigaltstack` compares the code's `sp` with the alternate stack, not the `__stack_pointer` of the WebAssembly code that called it ([10.4](#104-the-alternate-stack)).
 - `clone` without `CLONE_VM` forks, subject to [8.3](#83-when-fork-is-refused), which for now refuses it.
 

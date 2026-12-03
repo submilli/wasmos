@@ -196,9 +196,10 @@ fn exit_group_from_rv64_code_ends_the_process() {
 }
 
 /// The restart code is for libc, which makes the call again once the handler has run. RV64
-/// code never sees it: until handlers run inside RV64 code (M4-09), its call was interrupted.
+/// code never sees it. In a module without `__submilli_signal_poll` no handler can run inside
+/// RV64 code, so its call was interrupted; `rv64_dyncall_signals.rs` has the module with one.
 #[test]
-fn an_interrupted_system_call_is_eintr_in_rv64_code_not_the_restart_code() {
+fn without_a_signal_poll_an_interrupted_system_call_is_eintr_in_rv64_code() {
     let mut p = WasmProg::new().with_kernel_block();
     // void handler(int signal) {}, installed with SA_RESTART.
     let handler = p.add_table_func(&[I32], &[], &[], Vec::new());

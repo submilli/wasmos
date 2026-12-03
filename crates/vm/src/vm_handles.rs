@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 
 use wasmos_hostmem::Reservation;
 use wasmos_kernel::crash::CrashFrame;
-use wasmtime::{Global, Memory, Module};
+use wasmtime::{Func, Global, Memory, Module};
 
 use crate::backtrace::{ProcessBacktraceCache, ProcessModuleEntry};
 use crate::epoch::ActiveSliceState;
@@ -44,6 +44,9 @@ pub(crate) struct ProcessVmHandles {
     pub(crate) reservation: Option<Arc<Reservation>>,
     pub(crate) slice_state: Arc<ActiveSliceState>,
     pub(crate) modules: Vec<ProcessModuleEntry>,
+    /// libc's `__submilli_signal_poll` in a dynamically linked process, which the kernel calls
+    /// for RV64 code (`docs/arch.md` §8.6). A static module exports its own.
+    pub(crate) signal_poll: Option<Func>,
 }
 
 /// Leaf VM step-handle index synchronized with `ProcessVm` lifecycles so synchronous host
@@ -61,6 +64,7 @@ pub(crate) struct OsVmHandles {
     pub(crate) process_modules: BTreeMap<i32, Vec<ProcessModuleEntry>>,
     pub(crate) backtrace_caches: BTreeMap<i32, ProcessBacktraceCache>,
     pub(crate) stack_pointers: BTreeMap<i32, Global>,
+    pub(crate) signal_polls: BTreeMap<i32, Func>,
     pub(crate) pending_dlfcn: BTreeMap<i32, PendingDlfcn>,
     pub(crate) dlfcn_results: BTreeMap<i32, i64>,
 }
@@ -75,6 +79,10 @@ impl OsVmHandles {
         };
         self.process_slices.insert(pid, handles.slice_state);
         self.process_modules.insert(pid, handles.modules);
+        match handles.signal_poll {
+            Some(poll) => self.signal_polls.insert(pid, poll),
+            None => self.signal_polls.remove(&pid),
+        };
         self.backtrace_caches.remove(&pid);
     }
 
@@ -85,6 +93,7 @@ impl OsVmHandles {
             self.reservations.remove(&pid);
             self.process_slices.remove(&pid);
             self.process_modules.remove(&pid);
+            self.signal_polls.remove(&pid);
             self.backtrace_caches.remove(&pid);
         }
     }

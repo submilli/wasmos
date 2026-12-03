@@ -6,30 +6,31 @@
 //! process memory ([`bus`]) until the code returns to the sentinel in `ra`. Anything else the
 //! code does that the interpreter stops for is handled here, between two calls of `run`: a
 //! call to a function-table entry ([`callout`]), and an `ecall`, which is a system call
-//! (§12.4, `docs/arch.md` §8.5).
+//! (§12.4, `docs/arch.md` §8.5). Signal handlers run at the same places ([`signals`]): after
+//! an `ecall`, and when the code gives up the CPU at the end of a time slice (§8.6).
 //!
-//! Not here yet (`docs/arch-plan.md` M4-09 to M4-11): signal delivery at a yield and after an
-//! `ecall`, and `fork` and exceptions under an interpreter frame. The kernel refuses a `fork`
-//! while a thread has interpreter frames.
+//! Not here yet (`docs/arch-plan.md` M4-10, M4-11): `fork` and exceptions under an
+//! interpreter frame. The kernel refuses a `fork` while a thread has interpreter frames.
 
 #![forbid(unsafe_code)]
 
 mod bridge;
 mod bus;
 mod callout;
+mod signals;
 
-use wasmos_abi::{DYN_BASE, DYN_RETURN_SENTINEL, Errno, RESTART_SYSCALL};
+use wasmos_abi::{DYN_BASE, DYN_RETURN_SENTINEL};
 use wasmos_kernel::mem::GuestMem;
 use wasmos_kernel::signal::{SIGBUS, SIGILL, SIGSEGV, SIGTRAP};
-use wasmos_kernel::syscall::dispatch::lookup_nr_handler;
 use wasmos_rv64::{Cpu, Event, Fault, run};
 use wasmtime::{Caller, Func, FuncType, Store, Table, Val, ValType};
 
-use self::bridge::{A0, A7, SP, Scalar, Signature};
+use self::bridge::{SP, Scalar, Signature};
 use self::bus::GuestBus;
+use crate::epoch::HostYieldOutcome;
 use crate::fault::HostTrap;
 use crate::guest_mem::ProcMem;
-use crate::linker::{host_yield_if_expired, lock_caller_kernel, run_syscall};
+use crate::linker::{host_yield_if_expired, lock_caller_kernel};
 use crate::os::Os;
 use crate::process_vm::MAX_HOST_TO_WASM_ENTRY_DEPTH;
 use crate::state::{StoreData, caller_task};
@@ -140,22 +141,6 @@ fn stop(cpu: &Cpu, event: Event) -> HostTrap {
     }
 }
 
-/// One `ecall`: the number is in `a7`, the arguments in `a0` to `a5`, and the result goes to
-/// `a0` (`docs/abi.md` §12.4). It is the call `linux.SYS__syscall` makes, on the same path: it
-/// may block, which suspends the fiber, and it may end the thread or the process, which comes
-/// back as the error.
-fn ecall(caller: &mut Caller<'_, StoreData>, cpu: &mut Cpu) -> wasmtime::Result<()> {
-    let nr = u32::try_from(cpu.x(A7)).unwrap_or(u32::MAX);
-    let args = [0_u8, 1, 2, 3, 4, 5].map(|arg| cpu.x(A0.saturating_add(arg)));
-    let ret = run_syscall(caller, cpu.x(SP), lookup_nr_handler(nr), &args)?;
-    // The restart code asks for the call to be made again once the handler has run. No
-    // handler runs inside RV64 code yet (`docs/arch-plan.md` M4-09), and the code never sees
-    // the restart code, so the call was interrupted.
-    let ret = if ret == RESTART_SYSCALL { Errno::Eintr.to_syscall_ret() } else { ret };
-    cpu.set_x(A0, ret.cast_unsigned());
-    Ok(())
-}
-
 fn proc_mem<'a>(
     caller: &'a mut Caller<'_, StoreData>,
     os: &Os,
@@ -214,14 +199,17 @@ fn interpret(
                 budget = budget.saturating_sub(EXIT_COST);
             }
             Event::Ecall => {
-                ecall(caller, &mut cpu)?;
+                signals::ecall(caller, os, (pid, tid), &mut cpu)?;
                 budget = budget.saturating_sub(EXIT_COST);
             }
             other => return Err(stop(&cpu, other).into()),
         }
-        // The code goes on when the thread is scheduled again, or never if it was killed.
+        // The code goes on when the thread is scheduled again, or never if it was killed. A
+        // signal that came meanwhile is handled first, as at an engine safepoint.
         if budget == 0 {
-            let _ = host_yield_if_expired(caller)?;
+            if let HostYieldOutcome::Yielded { signal_pending: true } = host_yield_if_expired(caller)? {
+                signals::deliver(caller, os, (pid, tid), &cpu)?;
+            }
             budget = SLICE_BUDGET;
         }
     }

@@ -546,13 +546,17 @@ Both happen between two calls of the interpreter's `run`, in `crates/vm/src/dync
   - The thread's `__stack_pointer` is set to `sp`, rounded down to 16, for the duration of the call and put back afterwards, so the caller of the RV64 code finds its own. Nothing else of the hart changes but `a0` or `fa0`, which get the result, and the program counter, which becomes `ra` as a `ret` would use it. A jump that left the sentinel in `ra` is therefore a tail call.
   - It is a nested entry into Wasm on the same fiber and counts against the nesting cap ([3.6](#36-bounded-host-stack)), like the interpreter frame above it. A trap in the callee, or the end of its process, passes through the interpreter as an error.
 - **`ecall`** takes the syscall number from `a7` and arguments from `a0`–`a5`, and goes through the normal syscall path: the one `linux.SYS__syscall` takes with that number, including blocking and the calls that end a thread or a process. The stack pointer the kernel sees is the hart's.
-  - The restart code never reaches the code. Until handlers run inside RV64 code ([8.6](#86-preemption-signals-and-blocking)) the call returns `-EINTR` instead.
+  - The restart code never reaches the code. The handlers run ([8.6](#86-preemption-signals-and-blocking)) and the call is made again, as libc's wrapper does; only `a0` has changed, so the arguments are still in their registers.
 - A Wasm exception thrown below an interpreter frame (a `longjmp`) propagates through it; the interpreter frame is discarded.
 
 ### 8.6 Preemption, signals and blocking
 
 - The interpreter is given an instruction budget and returns when it is spent. The VM layer then looks at the time slice and, if it has ended, yields exactly like an epoch preemption. The budget is 16,384 instructions: at most a third of a millisecond in a release build before the decode cache, against a slice of 2 ms. Termination by a signal takes effect at such a yield, so RV64 code that never returns can be killed. The budget lasts across calls out and system calls, and each of those takes 256 instructions from it: they cost far more time than an instruction, and code that does nothing else, such as a loop around an `ecall`, has to reach the end of a budget too.
-- At each such point, and after each `ecall`, pending signals are delivered ([section 10](#10-signals)). RV64 code has no polls of its own, so the VM layer calls libc's exported `__submilli_signal_poll` on its behalf, as a normal call out to Wasm.
+- At each such point, and after each `ecall`, pending signals are delivered ([section 10](#10-signals)). RV64 code has no polls of its own, so the VM layer calls libc's exported `__submilli_signal_poll` on its behalf, as a normal call out to Wasm (`crates/vm/src/dyncall/signals.rs`).
+  - At a yield it polls when the slice it resumes in says a handled signal is waiting (`HostYieldOutcome::Yielded { signal_pending }`). After an `ecall` it reads `signal_pending` in the kernel block, as libc does.
+  - The poll is the export of the module that called the gate, which in a statically linked program is also each thread's own instance. In a dynamically linked process it is libc's, which `ProcessVm::new` looks up once and keeps among the handles of the process (`Os::process_signal_poll`).
+  - Its `__stack_pointer` is the hart's `sp`, as for a call out, so the signal frame goes below the code's stack, and the alternate stack is chosen by the code's `sp` as `sigaltstack` reports it.
+  - The engine's request for a poll, made when the thread resumed, is left alone. The first epoch check after the yield is the one at the entry of `__submilli_signal_poll`, which the engine never polls from, so the request is used up there and no handler runs twice.
 - A blocking syscall issued by RV64 code suspends the fiber like any other.
 
 ### 8.7 Fork under interpreter frames

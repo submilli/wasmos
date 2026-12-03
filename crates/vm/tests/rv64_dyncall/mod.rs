@@ -10,7 +10,9 @@ pub mod asm;
 
 use asm::{addi, b_type, i_type, op_fp, r_type, s_type};
 
-use crate::support::{Arg, DYN_BASE, PAGE_SIZE, WasmProg, linux};
+use wasmos_abi::EXPORT_SIGNAL_POLL;
+
+use crate::support::{Arg, DYN_BASE, PAGE_SIZE, WasmProg, linux, push_uleb};
 
 pub const RA: u8 = 1;
 pub const SP: u8 = 2;
@@ -256,4 +258,33 @@ impl Guest {
     pub fn finish(self) -> Vec<u8> {
         self.p.finish()
     }
+}
+
+/// The global a program with a kernel block has its `__stack_pointer` in.
+pub const STACK_POINTER: u8 = 1;
+
+/// Gives a program with a kernel block a `__submilli_signal_poll` that does what libc's does
+/// (`docs/abi.md` §10.3), for handlers of type `void(void)`: each frame `SYS_sigdeliver`
+/// returns becomes the stack while its handler runs, and goes to `SYS_rt_sigreturn` after.
+pub fn with_signal_poll(p: &mut WasmProg) {
+    let deliver = p.import_sys("SYS_sigdeliver");
+    let sigreturn = p.import_sys("SYS_rt_sigreturn");
+    let call = |b: &mut Vec<u8>, func: u32| {
+        b.push(0x10);
+        push_uleb(b, u64::from(func));
+    };
+    // Locals: 0 is the frame, 1 the stack pointer of the poll's caller.
+    // loop { frame = SYS_sigdeliver(sp); if (frame == 0) return;
+    let mut b = vec![0x03, 0x40, 0x23, STACK_POINTER];
+    call(&mut b, deliver);
+    b.extend_from_slice(&[0x22, 0x00, 0x50, 0x04, 0x40, 0x0f, 0x0b]);
+    // saved = sp; sp = frame; frame->handler(); sp = saved;
+    b.extend_from_slice(&[0x23, STACK_POINTER, 0x21, 0x01, 0x20, 0x00, 0x24, STACK_POINTER]);
+    b.extend_from_slice(&[0x20, 0x00, 0x29, 0x03, 0x00, 0x11, 0x00, 0x00]);
+    b.extend_from_slice(&[0x20, 0x01, 0x24, STACK_POINTER]);
+    // SYS_rt_sigreturn(frame); }
+    b.extend_from_slice(&[0x20, 0x00]);
+    call(&mut b, sigreturn);
+    b.extend_from_slice(&[0x1a, 0x0c, 0x00, 0x0b]);
+    let _ = p.add_exported_func(EXPORT_SIGNAL_POLL, &[], &[], &[(2, 0x7e)], b);
 }

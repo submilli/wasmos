@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use wasmos_abi::{DYN_BASE, TargetHeader};
+use wasmos_abi::{DYN_BASE, EXPORT_SIGNAL_POLL, TargetHeader};
 use wasmos_hostmem::Reservation;
 use wasmos_kernel::budget::{ChargeError, MemoryBudget};
 use wasmos_kernel::dylink::DylinkMetadata;
@@ -358,6 +358,14 @@ impl DynamicProcessVm {
     #[must_use]
     pub(crate) fn find_by_handle(&self, handle: u64) -> Option<usize> {
         self.modules.iter().position(|m| m.handle == handle)
+    }
+
+    /// libc's `__submilli_signal_poll`: the import every other module binds to it, found in
+    /// any loaded module (`docs/abi.md` §10.2).
+    #[must_use]
+    pub(crate) fn signal_poll(&self) -> Option<Func> {
+        let all: Vec<usize> = (0..self.modules.len()).collect();
+        self.resolve_func_in_order(EXPORT_SIGNAL_POLL, &all).map(|(_, poll)| poll)
     }
 
     #[must_use]

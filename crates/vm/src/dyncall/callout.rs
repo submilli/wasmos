@@ -36,6 +36,29 @@ fn table_entry(caller: &mut Caller<'_, StoreData>, table: Option<Table>, index: 
     }
 }
 
+/// Calls `func` as a nested entry into WebAssembly on the same fiber, for RV64 code whose stack
+/// pointer is `sp`. WebAssembly code and RV64 code share one C stack: the callee's frames go
+/// below the code's own, at `sp` rounded down to 16, and the caller of the RV64 code gets its
+/// `__stack_pointer` back unchanged.
+pub(super) fn call_below(
+    caller: &mut Caller<'_, StoreData>,
+    os: &Os,
+    tid: i32,
+    sp: u64,
+    func: Func,
+    args: &[Val],
+    results: &mut [Val],
+) -> wasmtime::Result<()> {
+    let stack_pointer = os
+        .thread_stack_pointer(tid)
+        .ok_or_else(|| HostTrap::KernelBug(format!("thread {tid} has no __stack_pointer")))?;
+    let callers = stack_pointer.get(&mut *caller);
+    stack_pointer.set(&mut *caller, Val::I64((sp & !15).cast_signed()))?;
+    let outcome = func.call_on_fiber(&mut *caller, args, results);
+    stack_pointer.set(&mut *caller, callers)?;
+    outcome
+}
+
 /// Where `ret` goes with `ra` in the register: RISC-V clears the low bit of an address, and a
 /// value below `DYN_BASE` is not one (`docs/abi.md` §12.3).
 const fn return_target(ra: u64) -> u64 {
@@ -82,16 +105,7 @@ pub(super) fn call(
         .collect();
     let mut results: Vec<Val> = sig.result().map(|scalar| val_of(scalar, 0)).into_iter().collect();
 
-    // WebAssembly code and RV64 code share one C stack: the callee's frames go below the
-    // code's own. The caller of the RV64 code gets its `__stack_pointer` back unchanged.
-    let stack_pointer = os
-        .thread_stack_pointer(tid)
-        .ok_or_else(|| HostTrap::KernelBug(format!("thread {tid} has no __stack_pointer")))?;
-    let callers = stack_pointer.get(&mut *caller);
-    stack_pointer.set(&mut *caller, Val::I64((sp & !15).cast_signed()))?;
-    let outcome = func.call_on_fiber(&mut *caller, &args, &mut results);
-    stack_pointer.set(&mut *caller, callers)?;
-    outcome?;
+    call_below(caller, os, tid, sp, func, &args, &mut results)?;
 
     if let Some(result) = results.first() {
         sig.set_result(cpu, bits_of(result));
