@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+mod job_control;
 mod signal;
 pub mod timer;
 #[cfg(test)]
@@ -207,8 +208,7 @@ impl KernelState {
         }
     }
 
-    /// Marks newly created or control-resumed `tid` [`ThreadState::Runnable`] (or
-    /// [`ThreadState::Stopped`] if its process is currently stopped) and queues its process VM.
+    /// Marks newly created or control-resumed `tid` `Runnable` (or `Stopped` if `pid` is stopped).
     pub fn enqueue_runnable(&mut self, tid: i32) {
         self.cleanup_thread_wait(tid);
         let Some((pid, cur_state)) = self.threads.get(&tid).map(|t| (t.pid, t.state)) else {
@@ -232,13 +232,7 @@ impl KernelState {
         }
     }
 
-    /// Wakes `tid` per `docs/arch.md` §4.3 step 3:
-    /// - Cleans up all active wait registrations for `tid`.
-    /// - `Blocked` -> `Runnable` (or `Stopped` if its process is stopped, preserving the wakeup
-    ///   for `SIGCONT`), queuing the process VM if `Parked` or flagging `woken_while_running` if
-    ///   the process VM is currently `Running`.
-    /// - `Running` -> sets `t.woken_while_running = true` and `p.run_state`'s
-    ///   `woken_while_running = true`.
+    /// Wakes `tid` per `docs/arch.md` §4.3 step 3 (`Blocked -> Runnable/Stopped`, `Running -> woken_while_running`).
     pub fn wake_thread(&mut self, tid: i32) -> bool {
         self.cleanup_thread_wait(tid);
         let Some((pid, state)) = self.threads.get(&tid).map(|t| (t.pid, t.state)) else {
@@ -284,8 +278,7 @@ impl KernelState {
         }
     }
 
-    /// Selects the next queued `(pid, tid)` in round-robin order and transitions both into
-    /// `Running` (`docs/arch.md` §4.2, §4.7).
+    /// Pops the next queued `(pid, tid)` in round-robin order (`docs/arch.md` §4.2, §4.7).
     pub fn pop_next_runnable_step(&mut self) -> Option<(i32, i32)> {
         while let Some(pid) = self.proc_run_queue.pop_front() {
             let is_stopped = match self.processes.get(&pid) {
@@ -340,6 +333,16 @@ impl KernelState {
     /// Completes a vCPU step on `(pid, tid)` (`docs/arch.md` §4.2, §4.3), requeuing `pid` if
     /// `tid` yielded/preempted, sibling threads remain runnable, or `woken_while_running` fired.
     pub fn finish_process_step(&mut self, pid: i32, tid: i32) {
+        if self.processes.get(&pid).is_some_and(|p| !p.stopped)
+            && self
+                .threads
+                .get(&tid)
+                .is_some_and(|t| t.pid == pid && t.state == ThreadState::Running)
+        {
+            if let Some(stop_sig) = self.take_pending_stop_signal(pid, tid) {
+                self.stop_process(pid, stop_sig);
+            }
+        }
         let Some(is_stopped) = self.processes.get(&pid).map(|p| p.stopped) else {
             return;
         };
@@ -419,8 +422,7 @@ impl KernelState {
         }
     }
 
-    /// Transitions `tid` to [`ThreadState::Dead`], cleans up all wait and run-queue registrations,
-    /// and removes its [`ThreadEntry`] from `self.threads`.
+    /// Transitions `tid` to `Dead`, cleans up wait/run-queue registrations, and removes it.
     pub fn mark_thread_dead(&mut self, tid: i32) -> Option<ThreadEntry> {
         self.cleanup_thread_wait(tid);
         self.futex_queues.detach_dead_owner(tid);
@@ -436,8 +438,7 @@ impl KernelState {
         Some(entry)
     }
 
-    /// Dispatches `events` on `wq` (including subscribed `epoll` instances) and wakes every
-    /// matching thread under the kernel lock.
+    /// Dispatches `events` on `wq` and wakes every matching thread under the kernel lock.
     pub fn notify_wq(&mut self, wq: &WaitQueue, events: u32) -> usize {
         let tids = wq.notify_and_take_threads(events);
         let mut count = 0_usize;

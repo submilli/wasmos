@@ -37,7 +37,11 @@ fn lookup_sock_and_cwd(kernel: &KernelState, fd: i32) -> Result<(u64, bool, Stri
 
 fn maybe_sigpipe(ctx: &mut SyscallCtx<'_>, flags: i32) {
     if (flags & MSG_NOSIGNAL) == 0 {
-        ctx.kernel.send_signal_to_pid(ctx.pid, SIGPIPE);
+        ctx.kernel.send_signal_to_tid_info(
+            ctx.tid,
+            SIGPIPE,
+            crate::signal::user_siginfo(SIGPIPE, ctx.pid, false),
+        );
     }
 }
 

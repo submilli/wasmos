@@ -12,7 +12,7 @@ mod fork_mem;
 pub(crate) mod threads;
 
 use wasmos_kernel::mem::GuestMemory;
-use wasmos_kernel::state::{ThreadEntry, ZombieChild};
+use wasmos_kernel::state::ThreadEntry;
 use wasmos_kernel::syscall::mm::{BindMmapTeardownPlan, take_bind_shared_mmap_teardown};
 use wasmtime::{ExternType, Instance, Module, Mutability, Store, Val};
 
@@ -153,18 +153,13 @@ pub(crate) fn finish_kernel_process(
                 reparented_to_init = true;
             }
         }
-        k.zombies.insert(
+        k.record_child_exit(
             pid,
-            ZombieChild {
-                ppid: proc_entry.ppid,
-                pgid: proc_entry.pgid,
-                wait_status,
-            },
+            proc_entry.ppid,
+            proc_entry.pgid,
+            wait_status,
+            reparented_to_init,
         );
-        k.wake_wait4_parent(proc_entry.ppid);
-        if reparented_to_init && proc_entry.ppid != 1 {
-            k.wake_wait4_parent(1);
-        }
         os.sched.finish_exited_process(pid, pid1_outcome)
     };
     drop(stray_vm);

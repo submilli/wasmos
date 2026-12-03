@@ -20,7 +20,7 @@ use crate::entropy::Entropy;
 use crate::event::WaitQueue;
 use crate::fork_policy::{ForkRefusalLog, ProcessForkInfo};
 use crate::net::NetSubsystem;
-use crate::signal::{SignalActions, SignalsV2};
+use crate::signal::{DEFAULT_RLIMIT_SIGPENDING, SigPending, SignalActions, SignalsV2};
 use crate::syscall::seam::SyscallBlockState;
 use crate::tty::Tty;
 use crate::vfs::{FsAsyncQueue, Vfs};
@@ -71,6 +71,7 @@ pub struct SpawnRequest {
     pub image: ExecRequest,
     pub fds: BTreeMap<i32, FdEntry>,
     pub rlim_nofile: (u64, u64),
+    pub rlim_sigpending: (u64, u64),
     pub cwd: String,
     pub umask: u32,
     pub sig_actions: SignalActions,
@@ -108,7 +109,7 @@ pub struct ThreadEntry {
     pub dyncall_depth: u32,
     pub tls_vmas: Vec<(u64, u64)>,
     pub sig_blocked: u64,
-    pub sig_pending: u64,
+    pub sig_pending: SigPending,
     pub clear_child_tid: u64,
     pub robust_list_head: u64,
     pub(crate) wait_queues: Vec<WaitQueue>,
@@ -143,7 +144,7 @@ impl ThreadEntry {
             dyncall_depth: 0,
             tls_vmas: Vec::new(),
             sig_blocked: 0,
-            sig_pending: 0,
+            sig_pending: SigPending::default(),
             clear_child_tid: 0,
             robust_list_head: 0,
             wait_queues: Vec::new(),
@@ -201,10 +202,11 @@ pub struct ProcessEntry {
     pub mm: AddressSpace,
     pub fds: BTreeMap<i32, FdEntry>,
     pub rlim_nofile: (u64, u64),
+    pub rlim_sigpending: (u64, u64),
     pub cwd: String,
     pub umask: u32,
     pub sig_actions: SignalActions,
-    pub sig_pending: u64,
+    pub sig_pending: SigPending,
     pub stopped: bool,
     pub stop_report: Option<u8>,
     pub continue_report: bool,
@@ -217,6 +219,7 @@ pub struct ProcessEntry {
 
 impl ProcessEntry {
     pub const DEFAULT_RLIMIT_NOFILE: (u64, u64) = (1024, 1024);
+    pub const DEFAULT_RLIMIT_SIGPENDING: (u64, u64) = DEFAULT_RLIMIT_SIGPENDING;
 
     #[must_use]
     pub fn fd_limit(&self) -> i32 {
@@ -318,6 +321,18 @@ impl KernelState {
         let t = self.threads.get_mut(&tid).ok_or(Errno::Esrch)?;
         t.dyncall_depth = t.dyncall_depth.saturating_sub(1);
         Ok(t.dyncall_depth)
+    }
+
+    /// Returns the total number of queued `SigInfo` entries owned by `pid` and its threads.
+    #[must_use]
+    pub fn queued_signal_count(&self, pid: i32) -> u64 {
+        let Some(p) = self.processes.get(&pid) else {
+            return 0;
+        };
+        p.threads.iter().fold(p.sig_pending.queued_len(), |acc, tid| {
+            let n = self.threads.get(tid).map_or(0, |t| t.sig_pending.queued_len());
+            acc.saturating_add(n)
+        })
     }
 }
 

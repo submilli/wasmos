@@ -59,8 +59,8 @@ fn check_preemptive_signal(
     sig_blocked: u64,
 ) -> Option<(u8, bool)> {
     let defer_stop = k.has_inflight_fs_op(tid);
-    let combined = k.threads.get(&tid).map_or(0, |t| t.sig_pending)
-        | k.processes.get(&pid).map_or(0, |p| p.sig_pending);
+    let combined = k.threads.get(&tid).map_or(0, |t| t.sig_pending.mask())
+        | k.processes.get(&pid).map_or(0, |p| p.sig_pending.mask());
     let deliverable = combined & !sig_blocked;
     let mut chosen: Option<(u8, bool)> = None;
     if (combined & sig_bit(SIGKILL)) != 0 {
@@ -74,11 +74,7 @@ fn check_preemptive_signal(
                 break;
             };
             rem &= !sig_bit(cand);
-            let act = k
-                .processes
-                .get(&pid)
-                .and_then(|p| p.sig_actions.get(cand))
-                .unwrap_or_default();
+            let act = k.signal_action(pid, cand);
             if act.handler == SIG_DFL {
                 match default_action(cand) {
                     DefaultSignalAction::Terminate => {
@@ -96,10 +92,10 @@ fn check_preemptive_signal(
     }
     if let Some((sig, false)) = chosen {
         if let Some(t) = k.threads.get_mut(&tid) {
-            t.sig_pending &= !sig_bit(sig);
+            t.sig_pending.flush_mask(sig_bit(sig));
         }
         if let Some(p) = k.processes.get_mut(&pid) {
-            p.sig_pending &= !sig_bit(sig);
+            p.sig_pending.flush_mask(sig_bit(sig));
         }
         k.stop_process(pid, sig);
     }

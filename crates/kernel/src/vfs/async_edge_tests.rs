@@ -447,8 +447,11 @@ async fn fcntl_setlkw_seek_end_interrupts_on_signal_without_restat_and_execve_sn
         SyscallOutcome::err(Errno::Eintr)
     );
     assert_eq!(host.stat_calls.load(Ordering::Relaxed), stats_after_lock_wait);
+    if let Some(t) = h.kernel.threads.get_mut(&h.tid) {
+        t.sig_pending.clear();
+    }
     if let Some(p) = h.kernel.processes.get_mut(&1) {
-        p.sig_pending = 0;
+        p.sig_pending.clear();
     }
 
     // Now test `sys_execve_async` guest-memory TOCTOU snapshot while gated in `HostFs::read_all`.

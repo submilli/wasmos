@@ -447,7 +447,7 @@ mod tests {
         assert_eq!(h.call(|c| sys_ioctl(c, 10, TIOCSWINSZ, ws_in)), SyscallOutcome::ok(0));
         assert_eq!(h.call(|c| sys_ioctl(c, 10, TIOCGWINSZ, ws_out)), SyscallOutcome::ok(0));
         assert_eq!(h.mem.read_struct::<WinSize>(ws_out), Ok(ws));
-        let pending = h.kernel.active_proc().map(|p| p.sig_pending).unwrap_or(0);
+        let pending = h.kernel.active_proc().map(|p| p.sig_pending.mask()).unwrap_or(0);
         assert_ne!(pending & sig_bit(SIGWINCH), 0);
 
         let Ok((sid, _, _)) = h.kernel.net.create_socket(i32::from(AF_INET), SOCK_DGRAM, 0) else {

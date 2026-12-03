@@ -50,6 +50,11 @@ impl KernelState {
                 .epolls
                 .get(eid)
                 .map_or_else(WaitQueue::new, |ep| ep.wq.clone()),
+            OpenFileKind::SignalFd(sid) => self
+                .sig2
+                .signalfds
+                .get(sid)
+                .map_or_else(WaitQueue::new, |s| s.wq.clone()),
             _ => WaitQueue::new(),
         };
         let id = self.next_ofd_id;
@@ -223,6 +228,11 @@ impl KernelState {
             OpenFileKind::EventFd(efd_id) => {
                 if let Some(efd) = self.net.eventfds.remove(&efd_id) {
                     let _ = self.notify_wq(&efd.wq, POLLERR | POLLHUP | POLLNVAL);
+                }
+            }
+            OpenFileKind::SignalFd(sfd_id) => {
+                if let Some(sfd) = self.sig2.signalfds.remove(&sfd_id) {
+                    let _ = self.notify_wq(&sfd.wq, POLLERR | POLLHUP | POLLNVAL);
                 }
             }
             OpenFileKind::VfsFile { path, .. } if path.starts_with("/.unlinked/") => {

@@ -86,10 +86,11 @@ pub(crate) fn insert_test_proc_and_thread(
             mm: crate::mm::AddressSpace::new_flat(0x4_0000, wasmos_abi::DEFAULT_TASK_SIZE),
             fds: BTreeMap::new(),
             rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE,
+            rlim_sigpending: ProcessEntry::DEFAULT_RLIMIT_SIGPENDING,
             cwd: "/".to_string(),
             umask: 0o022,
             sig_actions: SignalActions::default(),
-            sig_pending: 0,
+            sig_pending: crate::signal::SigPending::default(),
             stopped: false,
             stop_report: None,
             continue_report: false,
@@ -138,8 +139,14 @@ fn kernel_state_operates_without_engine() {
             (3, FdEntry { ofd_id: r_ofd, cloexec: false }),
             (4, FdEntry { ofd_id: w_ofd, cloexec: false }),
         ]);
-        assert_eq!(k.budget.used(), PIPE_CAPACITY_BYTES as u64);
+        assert_eq!(
+            k.budget.used(),
+            (PIPE_CAPACITY_BYTES as u64).saturating_add(crate::signal::QUEUED_SIGNAL_BYTES)
+        );
         k.release_fd_table(fds);
+        if let Some(p) = k.processes.get_mut(&1) {
+            p.sig_pending.clear();
+        }
         assert!(k.pipes.is_empty() && k.budget.used() == 0);
     }
 

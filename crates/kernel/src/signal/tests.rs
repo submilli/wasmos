@@ -12,8 +12,8 @@ use super::delivery::{
 use super::{
     DefaultSignalAction, KSigAction, NSIG, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIG_BLOCK,
     SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGSEGV,
-    SIGSTOP, SIGTERM, SIGUSR1, SIGUSR2, SignalActions, SignalTarget, apply_sigprocmask,
-    default_action, dequeue_unmasked, sig_bit,
+    SIGSTOP, SIGTERM, SIGUSR1, SIGUSR2, SignalActions, apply_sigprocmask, default_action,
+    dequeue_unmasked, sig_bit, user_siginfo,
 };
 use crate::mem::{GuestMemory, VecGuestMem};
 use crate::state::ForkRequest;
@@ -310,8 +310,7 @@ fn sigaltstack_sigdeliver_and_sigreturn_roundtrip_on_vec_guest_mem() {
         );
     }
     k.stash_suspend_mask(sig_bit(SIGTERM));
-    k.sig2.note_sent(SignalTarget::Thread(1), SIGUSR1, true, 99);
-    k.send_signal_to_tid(1, SIGUSR1);
+    k.send_signal_to_tid_info(1, SIGUSR1, user_siginfo(SIGUSR1, 99, true));
 
     let caller_sp = 0x2_8000_u64;
     let frame_res = sys_sigdeliver_mem(&mut k, &mut mem, caller_sp);

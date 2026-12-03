@@ -2,18 +2,27 @@
 //! default dispositions, and ABI v2 kernel signal delivery state.
 
 pub mod delivery;
+pub mod queue;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use wasmos_abi::Errno;
-use wasmos_abi::signal::{SI_TKILL, SI_USER, SS_DISABLE, StackT};
+use wasmos_abi::signal::{SS_DISABLE, StackT};
 use wasmos_abi::wire::UNBLOCKABLE_SIG_MASK;
 
+use crate::event::WaitQueue;
+
+pub use queue::{
+    DEFAULT_RLIMIT_SIGPENDING, QUEUED_SIGNAL_BYTES, QueuedSignal, SigPending, default_siginfo,
+    dequeue_from_pair, user_siginfo,
+};
 pub use wasmos_abi::signal::{
-    NSIG, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIGABRT,
+    CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, CLD_TRAPPED, NSIG,
+    SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_SIGINFO,
+    SI_QUEUE, SI_TKILL, SI_USER, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SIGABRT,
     SIGALRM, SIGBUS, SIGCHLD, SIGCONT, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGKILL, SIGPIPE, SIGQUIT,
-    SIGSEGV, SIGSTKFLT, SIGSTOP, SIGTERM, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGUSR1,
-    SIGUSR2, SIGWINCH, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK,
+    SIGRTMAX, SIGRTMIN, SIGSEGV, SIGSTKFLT, SIGSTOP, SIGTERM, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU,
+    SIGURG, SIGUSR1, SIGUSR2, SIGWINCH, SS_AUTODISARM, SigInfo,
 };
 pub use wasmos_abi::wire::KSigAction;
 
@@ -129,16 +138,6 @@ pub enum SignalTarget {
     Process(i32),
 }
 
-/// What `siginfo_t` says about a pending signal.
-#[derive(Clone, Copy, Debug)]
-pub struct SignalOrigin {
-    pub code: i32,
-    pub sender_pid: i32,
-    /// `si_addr` and the frame's `fault_address`: the address a fault was raised for
-    /// (`SYS_sigfault`), zero for a signal that was sent.
-    pub addr: u64,
-}
-
 /// Returns a disabled `stack_t` (`SS_DISABLE`).
 #[must_use]
 pub const fn disabled_alt_stack() -> StackT {
@@ -149,86 +148,74 @@ pub const fn disabled_alt_stack() -> StackT {
     }
 }
 
+/// Kernel state for an open `signalfd4` description.
+#[derive(Clone)]
+pub struct SignalFdEntry {
+    pub mask: u64,
+    pub wq: WaitQueue,
+}
+
 /// Per-OS ABI v2 signal delivery state (`docs/abi.md` section 10).
 #[derive(Default)]
 pub struct SignalsV2 {
     /// `sigaltstack` setting per thread.
     pub alt_stacks: BTreeMap<i32, StackT>,
-    /// Set by `rt_sigsuspend`: the mask to save in the next frame in place of the current one.
+    /// Set by `rt_sigsuspend` / `ppoll` / `pselect6` / `epoll_pwait*`: original mask to restore.
     pub suspend_saved: BTreeMap<i32, u64>,
     /// Threads whose interrupted syscall is to return the restart code and not `EINTR`.
     pub restart: BTreeSet<i32>,
-    /// Sender metadata keyed by `(target, signo)`.
-    pub origins: BTreeMap<(SignalTarget, u8), SignalOrigin>,
+    /// Open `signalfd` instances keyed by ID.
+    pub signalfds: BTreeMap<u64, SignalFdEntry>,
+    pub next_signalfd_id: u64,
 }
 
 impl SignalsV2 {
-    pub fn forget_process(&mut self, pid: i32) {
-        self.origins
-            .retain(|(target, _), _| *target != SignalTarget::Process(pid));
+    pub fn alloc_signalfd(&mut self, mask: u64) -> u64 {
+        let id = self.next_signalfd_id;
+        self.next_signalfd_id = self.next_signalfd_id.saturating_add(1);
+        self.signalfds.insert(
+            id,
+            SignalFdEntry {
+                mask: mask & !UNBLOCKABLE_SIG_MASK,
+                wq: WaitQueue::new(),
+            },
+        );
+        id
     }
+
+    #[must_use]
+    pub fn has_matching_signalfd(&self, sig: u8) -> bool {
+        let bit = sig_bit(sig);
+        bit != 0 && self.signalfds.values().any(|s| (s.mask & bit) != 0)
+    }
+
+    #[must_use]
+    pub fn matching_signalfd_wqs(&self, sig: u8) -> Vec<WaitQueue> {
+        let bit = sig_bit(sig);
+        if bit == 0 {
+            return Vec::new();
+        }
+        self.signalfds
+            .values()
+            .filter(|s| (s.mask & bit) != 0)
+            .map(|s| s.wq.clone())
+            .collect()
+    }
+
+    pub fn forget_process(&mut self, _pid: i32) {}
 
     pub fn forget_thread(&mut self, tid: i32) {
         self.alt_stacks.remove(&tid);
         self.suspend_saved.remove(&tid);
         self.restart.remove(&tid);
-        self.origins
-            .retain(|(target, _), _| *target != SignalTarget::Thread(tid));
     }
 
-    /// Cleans up per-thread ABI v2 signal state across `execve` while preserving process-directed
-    /// signal origins and migrating any pending thread-directed origins from `caller_tid` to `pid`
-    /// (`docs/arch.md` §7.3).
-    pub fn prepare_exec(&mut self, pid: i32, old_tids: &[i32], caller_tid: i32) {
-        let mut migrated = Vec::new();
+    /// Cleans up per-thread ABI v2 signal state across `execve` (`docs/arch.md` §7.3).
+    pub fn prepare_exec(&mut self, pid: i32, old_tids: &[i32], _caller_tid: i32) {
         for &old_tid in old_tids {
-            self.alt_stacks.remove(&old_tid);
-            self.suspend_saved.remove(&old_tid);
-            self.restart.remove(&old_tid);
+            self.forget_thread(old_tid);
         }
-        self.alt_stacks.remove(&pid);
-        self.suspend_saved.remove(&pid);
-        self.restart.remove(&pid);
-        self.origins.retain(|&(target, sig), origin| match target {
-            SignalTarget::Process(_) => true,
-            SignalTarget::Thread(t) if t == caller_tid => {
-                if caller_tid != pid {
-                    migrated.push((sig, *origin));
-                    false
-                } else {
-                    true
-                }
-            }
-            SignalTarget::Thread(t) => !old_tids.contains(&t),
-        });
-        for (sig, origin) in migrated {
-            self.origins.insert((SignalTarget::Thread(pid), sig), origin);
-        }
-    }
-
-    /// Remember the fault a signal stands for, for `siginfo_t` (`SYS_sigfault`).
-    pub fn note_fault(&mut self, tid: i32, sig: u8, code: i32, addr: u64) {
-        let origin = SignalOrigin { code, sender_pid: 0, addr };
-        self.origins.insert((SignalTarget::Thread(tid), sig), origin);
-    }
-
-    /// Remember who sent a signal, for `siginfo_t`.
-    pub fn note_sent(
-        &mut self,
-        target: SignalTarget,
-        sig: u8,
-        by_tkill: bool,
-        sender_pid: i32,
-    ) {
-        let code = if by_tkill { SI_TKILL } else { SI_USER };
-        self.origins.insert(
-            (target, sig),
-            SignalOrigin {
-                code,
-                sender_pid,
-                addr: 0,
-            },
-        );
+        self.forget_thread(pid);
     }
 }
 

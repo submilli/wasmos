@@ -22,6 +22,7 @@ pub mod process;
 pub mod riscv;
 pub mod seam;
 pub mod signal;
+pub mod signal_ext;
 mod spawn_actions;
 pub mod spawn_async;
 pub mod sync;
@@ -33,6 +34,8 @@ mod clone_tests;
 mod fork_fb_tests;
 #[cfg(test)]
 mod fork_refusal_tests;
+#[cfg(test)]
+mod signal_complete_tests;
 
 pub use self::dispatch::{SyscallHandler, lookup_import_handler, lookup_nr_handler, resolve_syscall};
 pub use self::harness::SyscallHarness;

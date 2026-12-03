@@ -33,6 +33,7 @@ pub enum OpenFileKind {
     Socket(u64),
     Epoll(u64),
     EventFd(u64),
+    SignalFd(u64),
     VfsFile {
         path: String,
         offset: u64,
@@ -162,6 +163,24 @@ impl FdOps for OpenFileKind {
                     0
                 }
             }
+            Self::SignalFd(sfd_id) => {
+                let Some(sfd) = kernel.sig2.signalfds.get(sfd_id) else {
+                    return POLLNVAL;
+                };
+                let tp = kernel
+                    .threads
+                    .get(&kernel.current_tid)
+                    .map_or(0, |t| t.sig_pending.mask());
+                let pp = kernel
+                    .processes
+                    .get(&kernel.current_pid)
+                    .map_or(0, |p| p.sig_pending.mask());
+                if ((tp | pp) & sfd.mask) != 0 {
+                    POLLIN | EPOLLRDNORM
+                } else {
+                    0
+                }
+            }
             Self::CharDev(_) | Self::VfsFile { .. } => {
                 POLLIN | POLLOUT | EPOLLRDNORM | EPOLLWRNORM
             }
@@ -195,7 +214,7 @@ impl FdOps for OpenFileKind {
                 0,
                 SYNTHETIC_MTIME_SEC,
             )),
-            Self::Epoll(eid) | Self::EventFd(eid) => Ok(KStat::synthetic(
+            Self::Epoll(eid) | Self::EventFd(eid) | Self::SignalFd(eid) => Ok(KStat::synthetic(
                 eid.saturating_add(20_000),
                 S_IFREG | 0o600,
                 0,
@@ -224,6 +243,21 @@ impl FdOps for OpenFileKind {
                 Some(kernel.pipes.get(id).map_or(0, |p| p.buf.len()))
             }
             Self::Socket(sid) => Some(kernel.net.readable_len(*sid)),
+            Self::SignalFd(sfd_id) => kernel.sig2.signalfds.get(sfd_id).map(|sfd| {
+                let tp = kernel
+                    .threads
+                    .get(&kernel.current_tid)
+                    .map_or(0, |t| t.sig_pending.mask());
+                let pp = kernel
+                    .processes
+                    .get(&kernel.current_pid)
+                    .map_or(0, |p| p.sig_pending.mask());
+                if ((tp | pp) & sfd.mask) != 0 {
+                    wasmos_abi::signal::SigInfo::BYTES
+                } else {
+                    0
+                }
+            }),
             Self::StdinPipe => Some(kernel.stdin_data.len().saturating_sub(kernel.stdin_pos)),
             _ => None,
         }

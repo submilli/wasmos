@@ -12,7 +12,7 @@ use wasmos_kernel::dylink::{
     DylinkMetadata, PreloadedDsoCache, basename_of, parent_dir_of, parse_dylink0,
     parse_module_soname, shared_library_candidates,
 };
-use wasmos_kernel::signal::{SIGKILL, sig_bit};
+use wasmos_kernel::signal::SIGKILL;
 use wasmos_kernel::state::KernelState;
 use wasmos_kernel::vfs::{BindWalkResult, PathPlan, PathSeg, ProcView};
 use wasmtime::Module;
@@ -59,13 +59,10 @@ enum BindCandidateStep {
 fn proc_has_fatal_kill(kernel: &KernelState, pid: i32) -> bool {
     kernel.processes.get(&pid).is_some_and(|p| {
         p.group_exit_status.is_some()
-            || (p.sig_pending & sig_bit(SIGKILL)) != 0
-            || p.threads.iter().any(|tid| {
-                kernel
-                    .threads
-                    .get(tid)
-                    .is_some_and(|t| (t.sig_pending & sig_bit(SIGKILL)) != 0)
-            })
+            || p.sig_pending.has(SIGKILL)
+            || p.threads
+                .iter()
+                .any(|tid| kernel.threads.get(tid).is_some_and(|t| t.sig_pending.has(SIGKILL)))
     })
 }
 

@@ -3,14 +3,14 @@
 
 use wasmos_abi::kernel_block;
 use wasmos_abi::signal::{
-    MContext, MINSIGSTKSZ, SA_ONSTACK, SI_USER, SS_DISABLE, SS_ONSTACK, SigFrame, SigInfo, StackT,
+    MContext, MINSIGSTKSZ, SA_ONSTACK, SS_AUTODISARM, SS_DISABLE, SS_ONSTACK, SigFrame, StackT,
     UContext,
 };
 use wasmos_abi::{Errno, PAGE_SIZE, RESTART_SYSCALL};
 
 use super::{
     KSigAction, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIG_IGN, SIGKILL, SIGSEGV, SIGSTOP,
-    SignalTarget, dequeue_unmasked, disabled_alt_stack, sig_bit,
+    dequeue_from_pair, disabled_alt_stack, sig_bit,
 };
 use crate::mem::{GuestMem, GuestMemExt};
 use crate::state::KernelState;
@@ -36,14 +36,16 @@ fn on_alt_stack(alt: &StackT, sp: u64) -> bool {
 }
 
 fn report_alt_stack(alt: StackT, on_stack: bool) -> StackT {
-    let ss_flags = if (alt.ss_flags & SS_DISABLE) != 0 {
-        SS_DISABLE
-    } else if on_stack {
-        SS_ONSTACK
+    if (alt.ss_flags & SS_DISABLE) != 0 {
+        disabled_alt_stack()
     } else {
-        0
-    };
-    StackT { ss_sp: alt.ss_sp, ss_flags, ss_size: alt.ss_size }
+        let base = if on_stack { SS_ONSTACK } else { 0 };
+        StackT {
+            ss_sp: alt.ss_sp,
+            ss_flags: base | (alt.ss_flags & SS_AUTODISARM),
+            ss_size: alt.ss_size,
+        }
+    }
 }
 
 /// Publishes `signal_pending` in `tid`'s kernel block (`docs/abi.md` §10.2).
@@ -125,23 +127,24 @@ pub fn sys_sigdeliver_mem(
     let caught = kernel.caught_mask(pid);
     let blocked = kernel.threads.get(&tid).map_or(0, |t| t.sig_blocked);
     let not_ours = blocked | !caught;
-    let found = kernel
-        .threads
-        .get_mut(&tid)
-        .and_then(|t| dequeue_unmasked(&mut t.sig_pending, not_ours))
-        .map(|sig| (sig, SignalTarget::Thread(tid)))
-        .or_else(|| {
-            kernel
-                .processes
-                .get_mut(&pid)
-                .and_then(|p| dequeue_unmasked(&mut p.sig_pending, not_ours))
-                .map(|sig| (sig, SignalTarget::Process(pid)))
-        });
-    let Some((sig, target)) = found else {
+    let found = match (
+        kernel.threads.get_mut(&tid),
+        kernel.processes.get_mut(&pid),
+    ) {
+        (Some(t), Some(p)) => dequeue_from_pair(&mut t.sig_pending, &mut p.sig_pending, not_ours),
+        (Some(t), None) => t.sig_pending.dequeue_unmasked(not_ours),
+        (None, Some(p)) => p.sig_pending.dequeue_unmasked(not_ours),
+        (None, None) => None,
+    };
+    let Some((sig, info)) = found else {
+        if let Some(saved) = kernel.sig2.suspend_saved.remove(&tid) {
+            if let Some(t) = kernel.threads.get_mut(&tid) {
+                t.sig_blocked = saved & !UNBLOCKABLE;
+            }
+        }
         publish_pending_mem(kernel, mem, tid);
         return Ok(0);
     };
-    let origin = kernel.sig2.origins.remove(&(target, sig));
     let saved_mask = kernel.sig2.suspend_saved.remove(&tid).unwrap_or(blocked);
     let alt = kernel.sig2.alt_stacks.get(&tid).copied().unwrap_or_else(disabled_alt_stack);
     let act = kernel.signal_action(pid, sig);
@@ -158,26 +161,25 @@ pub fn sys_sigdeliver_mem(
         return Err(kill_with_sigsegv_mem(kernel));
     };
 
+    let uc_stack = report_alt_stack(alt, was_on_alt);
     let frame = SigFrame {
         handler: act.handler,
         flags: u32::try_from(act.flags & 0xffff_ffff).unwrap_or(0),
         signo: i32::from(sig),
-        info: SigInfo {
-            si_signo: i32::from(sig),
-            si_errno: 0,
-            si_code: origin.map_or(SI_USER, |o| o.code),
-            si_pid: origin.map_or(0, |o| o.sender_pid),
-            si_uid: 0, si_status: 0, si_value: 0, si_addr: origin.map_or(0, |o| o.addr),
-        },
+        info,
         uc: UContext {
-            uc_flags: 0, uc_link: 0,
-            uc_stack: report_alt_stack(alt, was_on_alt),
+            uc_flags: 0,
+            uc_link: 0,
+            uc_stack,
             uc_sigmask: saved_mask,
-            uc_mcontext: MContext { sp, pc: 0, fault_address: origin.map_or(0, |o| o.addr) },
+            uc_mcontext: MContext { sp, pc: 0, fault_address: info.si_addr },
         },
     };
     if mem.write_struct(frame_addr, &frame).is_err() {
         return Err(kill_with_sigsegv_mem(kernel));
+    }
+    if (alt.ss_flags & SS_DISABLE) == 0 && (alt.ss_flags & SS_AUTODISARM) != 0 {
+        kernel.sig2.alt_stacks.remove(&tid);
     }
 
     if let Some(t) = kernel.threads.get_mut(&tid) {
@@ -209,8 +211,25 @@ pub fn sys_rt_sigreturn_mem(
     let Ok(mask) = mem.read_u64(mask_at) else {
         return Err(kill_with_sigsegv_mem(kernel));
     };
+    let tid = kernel.current_tid;
     if let Ok(t) = kernel.active_thread_mut() {
         t.sig_blocked = mask & !UNBLOCKABLE;
+    }
+    let stack_off = SigFrame::UC_OFFSET.saturating_add(UContext::UC_STACK_OFFSET);
+    let stack_at = frame.saturating_add(u64::try_from(stack_off).unwrap_or(0));
+    if let std::collections::btree_map::Entry::Vacant(slot) = kernel.sig2.alt_stacks.entry(tid) {
+        if let Ok(uc_stack) = mem.read_struct::<StackT>(stack_at) {
+            if (uc_stack.ss_flags & SS_AUTODISARM) != 0
+                && (uc_stack.ss_flags & SS_DISABLE) == 0
+                && uc_stack.ss_size >= MINSIGSTKSZ
+            {
+                slot.insert(StackT {
+                    ss_sp: uc_stack.ss_sp,
+                    ss_flags: SS_AUTODISARM,
+                    ss_size: uc_stack.ss_size,
+                });
+            }
+        }
     }
     Ok(0)
 }
@@ -236,10 +255,12 @@ pub fn sys_sigaltstack_mem(
             return Err(Errno::Eperm);
         }
         let new = mem.read_struct::<StackT>(new_ptr)?;
-        if (new.ss_flags & !(SS_DISABLE | SS_ONSTACK)) != 0 {
+        let allowed = SS_DISABLE | SS_ONSTACK | SS_AUTODISARM;
+        let mode = new.ss_flags & !SS_AUTODISARM;
+        if (new.ss_flags & !allowed) != 0 || mode == (SS_DISABLE | SS_ONSTACK) {
             return Err(Errno::Einval);
         }
-        if (new.ss_flags & SS_DISABLE) != 0 {
+        if (mode & SS_DISABLE) != 0 {
             kernel.sig2.alt_stacks.remove(&tid);
         } else {
             if new.ss_size < MINSIGSTKSZ {
@@ -247,7 +268,11 @@ pub fn sys_sigaltstack_mem(
             }
             kernel.sig2.alt_stacks.insert(
                 tid,
-                StackT { ss_sp: new.ss_sp, ss_flags: 0, ss_size: new.ss_size },
+                StackT {
+                    ss_sp: new.ss_sp,
+                    ss_flags: new.ss_flags & SS_AUTODISARM,
+                    ss_size: new.ss_size,
+                },
             );
         }
     }
@@ -273,8 +298,11 @@ impl KernelState {
         if caught == 0 {
             return 0;
         }
-        let (tp, blk) = self.threads.get(&tid).map_or((0, 0), |t| (t.sig_pending, t.sig_blocked));
-        let pp = self.processes.get(&pid).map_or(0, |p| p.sig_pending);
+        let (tp, blk) = self
+            .threads
+            .get(&tid)
+            .map_or((0, 0), |t| (t.sig_pending.mask(), t.sig_blocked));
+        let pp = self.processes.get(&pid).map_or(0, |p| p.sig_pending.mask());
         (tp | pp) & !blk & caught
     }
 

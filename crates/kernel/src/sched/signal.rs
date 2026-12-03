@@ -1,158 +1,310 @@
-//! Signal-driven thread/process wakeups, stop/continue transitions, and `wait4` parent wakes.
+//! Signal-driven thread/process routing, queueing, target wakeup selection, and embedder signal
+//! delivery (`docs/arch.md` §4.3, §10; `docs/arch-plan.md` M5-03).
 
 #![forbid(unsafe_code)]
 
-use wasmos_abi::linux::POLLIN;
+use wasmos_abi::Errno;
+use wasmos_abi::linux::{EPOLLRDNORM, POLLIN};
+use wasmos_abi::signal::SigInfo;
 
-use super::ThreadState;
+use super::{ProcRunState, ThreadState};
 use crate::signal::{
-    DefaultSignalAction, SIG_DFL, SIG_IGN, SIGCHLD, SIGCONT, SIGINT, SIGKILL, SIGQUIT, SIGSTOP,
-    SIGTSTP, SIGTTIN, SIGTTOU, SIGWINCH, SignalTarget, default_action, sig_bit,
+    DefaultSignalAction, SIG_DFL, SIG_IGN, SIGCONT, SIGINT, SIGKILL, SIGQUIT, SIGSTOP, SIGTSTP,
+    SIGTTIN, SIGTTOU, SIGWINCH, default_action, default_siginfo, sig_bit, user_siginfo,
 };
 use crate::state::{KernelState, ProcessEntry};
+use crate::syscall::seam::SyscallBlockState;
 
-const STOP_SIG_MASK: u64 =
+pub(crate) const STOP_SIG_MASK: u64 =
     sig_bit(SIGSTOP) | sig_bit(SIGTSTP) | sig_bit(SIGTTIN) | sig_bit(SIGTTOU);
 
-fn is_signal_ignored(proc_entry: &ProcessEntry, sig: u8) -> bool {
+fn thread_waits_for_sig(block_state: SyscallBlockState, bit: u64) -> bool {
+    matches!(
+        block_state,
+        SyscallBlockState::SigTimedWait { wait_mask, .. } if (wait_mask & bit) != 0
+    )
+}
+
+fn is_disposition_ignored(proc_entry: &ProcessEntry, sig: u8) -> bool {
+    if sig == SIGKILL || sig == SIGSTOP {
+        return false;
+    }
     let act = proc_entry.sig_actions.get(sig).unwrap_or_default();
     act.handler == SIG_IGN
-        || (act.handler == SIG_DFL && default_action(sig) == DefaultSignalAction::Ignore)
+        || (act.handler == SIG_DFL
+            && matches!(
+                default_action(sig),
+                DefaultSignalAction::Ignore | DefaultSignalAction::Continue
+            ))
 }
 
 impl KernelState {
-    /// Stops process `pid` due to stop signal `sig`, transitioning `Running`/`Runnable` threads
-    /// to [`ThreadState::Stopped`] while leaving `Blocked` threads registered on their wait queues,
-    /// and notifies `ppid`'s `child_wq`.
-    pub fn stop_process(&mut self, pid: i32, sig: u8) {
-        let ppid = match self.processes.get_mut(&pid) {
-            Some(p) => {
-                p.stopped = true;
-                p.stop_report = Some(sig);
-                p.ppid
-            }
-            None => return,
-        };
-        self.park_stopped_process(pid);
-        self.wake_wait4_parent(ppid);
+    fn notify_signalfds(&mut self, sig: u8) {
+        for wq in self.sig2.matching_signalfd_wqs(sig) {
+            let _ = self.notify_wq(&wq, POLLIN | EPOLLRDNORM);
+        }
     }
 
-    fn resume_stopped_process(&mut self, pid: i32) -> Option<i32> {
-        let (ppid, tids) = {
-            let p = self.processes.get_mut(&pid)?;
-            p.stopped = false;
-            p.continue_report = true;
-            p.sig_pending &= !STOP_SIG_MASK;
-            (p.ppid, p.threads.clone())
+    fn is_ignored_for_tid(&self, pid: i32, tid: i32, sig: u8) -> bool {
+        let Some(p) = self.processes.get(&pid) else {
+            return true;
         };
-        let mut to_enqueue = Vec::new();
-        for tid in tids {
-            if let Some(t) = self.threads.get_mut(&tid) {
-                t.sig_pending &= !STOP_SIG_MASK;
-                if t.state == ThreadState::Stopped {
-                    t.state = ThreadState::Runnable;
-                    to_enqueue.push(tid);
+        if !is_disposition_ignored(p, sig) || self.sig2.has_matching_signalfd(sig) {
+            return false;
+        }
+        let bit = sig_bit(sig);
+        self.threads.get(&tid).is_none_or(|t| {
+            (t.sig_blocked & bit) == 0 && !thread_waits_for_sig(t.block_state, bit)
+        })
+    }
+
+    fn is_ignored_for_pid(&self, pid: i32, sig: u8) -> bool {
+        let Some(p) = self.processes.get(&pid) else {
+            return true;
+        };
+        if !is_disposition_ignored(p, sig) || self.sig2.has_matching_signalfd(sig) {
+            return false;
+        }
+        let bit = sig_bit(sig);
+        let mut any_live = false;
+        let mut all_blocked = true;
+        for &tid in &p.threads {
+            if let Some(t) = self.threads.get(&tid) {
+                if t.state == ThreadState::Dead {
+                    continue;
+                }
+                any_live = true;
+                if thread_waits_for_sig(t.block_state, bit) {
+                    return false;
+                }
+                if (t.sig_blocked & bit) == 0 {
+                    all_blocked = false;
                 }
             }
         }
-        for tid in to_enqueue {
-            self.enqueue_proc_thread(pid, tid);
-        }
-        if !self.timers.is_empty() {
-            self.timers.notify_one();
-        }
-        Some(ppid)
+        !(any_live && all_blocked)
     }
 
-    fn force_wake_for_kill(&mut self, pid: i32, tid: i32) {
-        if let Some(p) = self.processes.get_mut(&pid) {
-            p.stopped = false;
+    fn is_proc_running_or_inflight(&self, pid: i32) -> bool {
+        let Some(p) = self.processes.get(&pid) else {
+            return false;
+        };
+        if matches!(p.run_state, ProcRunState::Running { .. }) {
+            return true;
         }
-        if self.threads.get(&tid).map(|t| t.state) == Some(ThreadState::Stopped) {
-            self.enqueue_runnable(tid);
-        } else {
+        p.threads.iter().any(|&tid| {
+            self.has_inflight_fs_op(tid)
+                || self
+                    .threads
+                    .get(&tid)
+                    .is_some_and(|t| t.state == ThreadState::Running)
+        })
+    }
+
+    fn pick_wake_tid_for_pid(&self, pid: i32, sig: u8) -> Option<i32> {
+        let p = self.processes.get(&pid)?;
+        let bit = sig_bit(sig);
+        let unblocked = |tid: i32| -> Option<(i32, ThreadState, SyscallBlockState)> {
+            let t = self.threads.get(&tid)?;
+            if t.state == ThreadState::Dead {
+                return None;
+            }
+            if thread_waits_for_sig(t.block_state, bit)
+                || (t.sig_blocked & bit) == 0
+                || sig == SIGSTOP
+            {
+                Some((tid, t.state, t.block_state))
+            } else {
+                None
+            }
+        };
+        let cands: Vec<(i32, ThreadState, SyscallBlockState)> =
+            p.threads.iter().copied().filter_map(unblocked).collect();
+        cands
+            .iter()
+            .find(|&&(_, _, bs)| thread_waits_for_sig(bs, bit))
+            .or_else(|| cands.iter().find(|&&(_, st, _)| st == ThreadState::Blocked))
+            .or_else(|| cands.first())
+            .map(|&(tid, _, _)| tid)
+    }
+
+    fn deliver_to_pid(
+        &mut self,
+        pid: i32,
+        sig: u8,
+        info: SigInfo,
+        is_sigqueue: bool,
+    ) -> Result<(), Errno> {
+        if sig == 0 || sig > 64 {
+            return Err(Errno::Einval);
+        }
+        if !self.processes.contains_key(&pid) {
+            return Ok(());
+        }
+        if sig == SIGKILL {
+            self.apply_sigkill_to_proc(pid);
+            return Ok(());
+        }
+        if sig == SIGCONT {
+            self.resume_stopped_process(pid);
+        }
+        let bit = sig_bit(sig);
+        let is_stop_sig = (STOP_SIG_MASK & bit) != 0;
+        if is_stop_sig && (sig == SIGSTOP || !self.is_ignored_for_pid(pid, sig)) {
+            self.flush_proc_signal_mask(pid, sig_bit(SIGCONT));
+        }
+        if self.is_ignored_for_pid(pid, sig) {
+            return Ok(());
+        }
+        let act = self.signal_action(pid, sig);
+        let effective_stop = sig == SIGSTOP
+            || (act.handler == SIG_DFL
+                && default_action(sig) == DefaultSignalAction::Stop
+                && self.pick_wake_tid_for_pid(pid, sig).is_some_and(|tid| {
+                    self.threads
+                        .get(&tid)
+                        .is_none_or(|t| !thread_waits_for_sig(t.block_state, bit))
+                }));
+        if effective_stop && !self.is_proc_running_or_inflight(pid) {
+            if self.processes.get(&pid).is_some_and(|p| !p.stopped) {
+                self.stop_process(pid, sig);
+            }
+            return Ok(());
+        }
+
+        let cur_q = self.queued_signal_count(pid);
+        let budget = self.budget.clone();
+        if let Some(p) = self.processes.get_mut(&pid) {
+            let rlim = p.rlim_sigpending.0;
+            if is_sigqueue {
+                p.sig_pending.push_queued(sig, info, &budget, cur_q, rlim)?;
+            } else {
+                p.sig_pending
+                    .push_standard_or_rt(sig, info, &budget, cur_q, rlim);
+            }
+        }
+        self.notify_signalfds(sig);
+        if effective_stop {
+            let running_tids: Vec<i32> = self
+                .processes
+                .get(&pid)
+                .map(|p| p.threads.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|tid| {
+                    self.threads
+                        .get(tid)
+                        .is_some_and(|t| t.state == ThreadState::Running)
+                })
+                .collect();
+            for rtid in running_tids {
+                let _ = self.wake_thread(rtid);
+            }
+        } else if let Some(wake_tid) = self.pick_wake_tid_for_pid(pid, sig) {
+            let _ = self.wake_thread(wake_tid);
+        }
+        Ok(())
+    }
+
+    fn deliver_to_tid(
+        &mut self,
+        tid: i32,
+        sig: u8,
+        info: SigInfo,
+        is_sigqueue: bool,
+    ) -> Result<(), Errno> {
+        if sig == 0 || sig > 64 {
+            return Err(Errno::Einval);
+        }
+        let Some(pid) = self.threads.get(&tid).map(|t| t.pid) else {
+            return Ok(());
+        };
+        if sig == SIGKILL {
+            self.apply_sigkill_to_proc(pid);
+            return Ok(());
+        }
+        if sig == SIGCONT {
+            self.resume_stopped_process(pid);
+        }
+        let bit = sig_bit(sig);
+        let is_stop_sig = (STOP_SIG_MASK & bit) != 0;
+        if is_stop_sig && (sig == SIGSTOP || !self.is_ignored_for_tid(pid, tid, sig)) {
+            self.flush_proc_signal_mask(pid, sig_bit(SIGCONT));
+        }
+        if self.is_ignored_for_tid(pid, tid, sig) {
+            return Ok(());
+        }
+        let act = self.signal_action(pid, sig);
+        let unblocked_on_tid = self.threads.get(&tid).is_some_and(|t| {
+            !thread_waits_for_sig(t.block_state, bit)
+                && ((t.sig_blocked & bit) == 0 || sig == SIGSTOP)
+        });
+        let effective_stop = sig == SIGSTOP
+            || (act.handler == SIG_DFL
+                && default_action(sig) == DefaultSignalAction::Stop
+                && unblocked_on_tid);
+        if effective_stop && !self.is_proc_running_or_inflight(pid) {
+            if self.processes.get(&pid).is_some_and(|p| !p.stopped) {
+                self.stop_process(pid, sig);
+            }
+            return Ok(());
+        }
+
+        let cur_q = self.queued_signal_count(pid);
+        let rlim = self.processes.get(&pid).map_or(0, |p| p.rlim_sigpending.0);
+        let budget = self.budget.clone();
+        let mut should_wake = false;
+        if let Some(t) = self.threads.get_mut(&tid) {
+            if is_sigqueue {
+                t.sig_pending.push_queued(sig, info, &budget, cur_q, rlim)?;
+            } else {
+                t.sig_pending
+                    .push_standard_or_rt(sig, info, &budget, cur_q, rlim);
+            }
+            should_wake = (t.sig_blocked & bit) == 0
+                || sig == SIGSTOP
+                || thread_waits_for_sig(t.block_state, bit);
+        }
+        self.notify_signalfds(sig);
+        if effective_stop {
+            if self.threads.get(&tid).map(|t| t.state) == Some(ThreadState::Running) {
+                let _ = self.wake_thread(tid);
+            }
+        } else if should_wake {
             let _ = self.wake_thread(tid);
         }
+        Ok(())
     }
 
     pub fn send_signal_to_pid(&mut self, pid: i32, sig: u8) {
-        if sig == 0 || sig > 64 {
-            return;
-        }
-        let wake_parent = if sig == SIGCONT {
-            self.resume_stopped_process(pid)
-        } else {
-            None
-        };
+        let _ = self.deliver_to_pid(pid, sig, default_siginfo(sig), false);
+    }
 
-        let mut target_tid = None;
-        if let Some(p) = self.processes.get_mut(&pid) {
-            if !is_signal_ignored(p, sig) {
-                p.sig_pending |= sig_bit(sig);
-                for &tid in &p.threads {
-                    let unmasked = self.threads.get(&tid).is_some_and(|t| {
-                        t.state != ThreadState::Dead
-                            && ((t.sig_blocked & sig_bit(sig)) == 0
-                                || sig == SIGKILL
-                                || sig == SIGSTOP)
-                    });
-                    if unmasked {
-                        target_tid = Some(tid);
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(tid) = target_tid {
-            if sig == SIGKILL {
-                self.force_wake_for_kill(pid, tid);
-            } else {
-                let _ = self.wake_thread(tid);
-            }
-        }
-        if let Some(ppid) = wake_parent {
-            self.wake_wait4_parent(ppid);
-        }
+    pub fn send_signal_to_pid_info(&mut self, pid: i32, sig: u8, info: SigInfo) {
+        let _ = self.deliver_to_pid(pid, sig, info, false);
+    }
+
+    pub fn queue_signal_to_pid(&mut self, pid: i32, sig: u8, info: SigInfo) -> Result<(), Errno> {
+        self.deliver_to_pid(pid, sig, info, true)
     }
 
     pub fn send_signal_to_tid(&mut self, tid: i32, sig: u8) {
-        if sig == 0 || sig > 64 {
-            return;
-        }
-        let Some(pid) = self.threads.get(&tid).map(|t| t.pid) else {
-            return;
-        };
-        let wake_parent = if sig == SIGCONT {
-            self.resume_stopped_process(pid)
-        } else {
-            None
-        };
-        let ignored = self
-            .processes
-            .get(&pid)
-            .is_none_or(|p| is_signal_ignored(p, sig));
-        if !ignored {
-            let mut should_wake = false;
-            if let Some(t) = self.threads.get_mut(&tid) {
-                t.sig_pending |= sig_bit(sig);
-                if (t.sig_blocked & sig_bit(sig)) == 0 || sig == SIGKILL || sig == SIGSTOP {
-                    should_wake = true;
-                }
-            }
-            if should_wake {
-                if sig == SIGKILL {
-                    self.force_wake_for_kill(pid, tid);
-                } else {
-                    let _ = self.wake_thread(tid);
-                }
-            }
-        }
-        if let Some(ppid) = wake_parent {
-            self.wake_wait4_parent(ppid);
-        }
+        let _ = self.deliver_to_tid(tid, sig, default_siginfo(sig), false);
+    }
+
+    pub fn send_signal_to_tid_info(&mut self, tid: i32, sig: u8, info: SigInfo) {
+        let _ = self.deliver_to_tid(tid, sig, info, false);
+    }
+
+    pub fn queue_signal_to_tid(&mut self, tid: i32, sig: u8, info: SigInfo) -> Result<(), Errno> {
+        self.deliver_to_tid(tid, sig, info, true)
     }
 
     pub fn send_signal_to_pgid(&mut self, pgid: i32, sig: u8) {
+        self.send_signal_to_pgid_info(pgid, sig, default_siginfo(sig));
+    }
+
+    pub fn send_signal_to_pgid_info(&mut self, pgid: i32, sig: u8, info: SigInfo) {
         let pids: Vec<i32> = self
             .processes
             .values()
@@ -160,15 +312,11 @@ impl KernelState {
             .map(|p| p.pid)
             .collect();
         for pid in pids {
-            self.send_signal_to_pid(pid, sig);
+            self.send_signal_to_pid_info(pid, sig, info);
         }
     }
 
-    /// Routes a signal originating from the host embedder (`docs/arch.md` §4.6, §12.4; M2-04):
-    /// terminal signals (`SIGINT`, `SIGQUIT`, `SIGTSTP`, `SIGWINCH`) target the foreground
-    /// process group when a controlling TTY is enabled, and all other signals target PID 1.
-    ///
-    /// Returns `true` if at least one live guest process received the signal.
+    /// Routes an embedder-originated signal (`docs/arch.md` §4.6, §12.4; M2-04).
     pub fn apply_embedder_signal(&mut self, sig: u8) -> bool {
         if sig == 0 || sig > 64 {
             return false;
@@ -185,55 +333,21 @@ impl KernelState {
             if targets.is_empty() {
                 return false;
             }
+            let info = user_siginfo(sig, 0, false);
             for pid in targets {
-                self.send_signal_to_pid(pid, sig);
-                self.sig2.note_sent(SignalTarget::Process(pid), sig, false, 0);
+                self.send_signal_to_pid_info(pid, sig, info);
             }
             return true;
         }
         self.apply_embedder_signal_to_pid(1, sig)
     }
 
-    /// Delivers an embedder-originated signal directly to `pid` (recording sender PID 0 in
-    /// `siginfo_t`), returning `true` if `pid` is a live process.
+    /// Delivers an embedder-originated signal directly to `pid` (sender PID 0).
     pub fn apply_embedder_signal_to_pid(&mut self, pid: i32, sig: u8) -> bool {
         if sig == 0 || sig > 64 || !self.processes.contains_key(&pid) {
             return false;
         }
-        self.send_signal_to_pid(pid, sig);
-        self.sig2.note_sent(SignalTarget::Process(pid), sig, false, 0);
+        self.send_signal_to_pid_info(pid, sig, user_siginfo(sig, 0, false));
         true
-    }
-
-    /// Wakes `ppid`'s per-process `child_wq` (`wait4`) and delivers `SIGCHLD` if caught.
-    pub fn wake_wait4_parent(&mut self, ppid: i32) {
-        let (child_wq, chld_tid) = {
-            let Some(parent) = self.processes.get_mut(&ppid) else {
-                return;
-            };
-            let chld_caught = parent
-                .sig_actions
-                .get(SIGCHLD)
-                .is_some_and(|a| a.handler >= 2);
-            let mut sig_tid = None;
-            if chld_caught {
-                parent.sig_pending |= sig_bit(SIGCHLD);
-                for &tid in &parent.threads {
-                    if self
-                        .threads
-                        .get(&tid)
-                        .is_some_and(|t| (t.sig_blocked & sig_bit(SIGCHLD)) == 0)
-                    {
-                        sig_tid = Some(tid);
-                        break;
-                    }
-                }
-            }
-            (parent.child_wq.clone(), sig_tid)
-        };
-        let _ = self.notify_wq(&child_wq, POLLIN);
-        if let Some(tid) = chld_tid {
-            let _ = self.wake_thread(tid);
-        }
     }
 }

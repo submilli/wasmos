@@ -20,7 +20,7 @@ use crate::mem::{AbiStruct, GuestMem, GuestMemExt};
 use crate::signal::delivery::syscall_exit_mem;
 use crate::signal::{
     DefaultSignalAction, SIG_DFL, SIG_IGN, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU,
-    default_action, dequeue_unmasked, sig_bit,
+    default_action, dequeue_from_pair, sig_bit,
 };
 use crate::state::{
     ExecRequest, ForkRequest, FutexKey, KernelState, SpawnRequest, ThreadCloneRequest,
@@ -51,6 +51,11 @@ pub enum SyscallBlockState {
     },
     /// `rt_sigsuspend` original signal mask saved on first entry.
     SigSuspend { saved_mask: u64 },
+    /// Active `rt_sigtimedwait` waiter (`wait_mask` excludes `SIGKILL | SIGSTOP`).
+    SigTimedWait {
+        wait_mask: u64,
+        deadline: Option<Instant>,
+    },
     /// `pselect6` / `ppoll` / `epoll_pwait*` cached deadline and optional saved signal mask.
     PollWait {
         deadline: Option<Instant>,
@@ -277,10 +282,28 @@ impl<'a> SyscallCtx<'a> {
         SyscallOutcome::Block
     }
 
-    /// Processes pending unmasked default-action signals (`SIGKILL`, `SIGSTOP`, default `Terminate`).
+    /// Processes pending unmasked default-action signals (`SIGKILL` first, `SIGSTOP`, default `Terminate`).
     pub fn check_default_signals(&mut self) -> Option<SyscallOutcome> {
         let stop_mask =
             sig_bit(SIGSTOP) | sig_bit(SIGTSTP) | sig_bit(SIGTTIN) | sig_bit(SIGTTOU);
+        if self.kernel.has_pending_sigkill(self.pid, self.tid) {
+            if let Some(t) = self.kernel.threads.get_mut(&self.tid) {
+                t.sig_pending.flush_mask(sig_bit(SIGKILL));
+            }
+            if let Some(p) = self.kernel.processes.get_mut(&self.pid) {
+                p.sig_pending.flush_mask(sig_bit(SIGKILL));
+                p.group_exit_status = Some(i32::from(SIGKILL));
+            }
+            return Some(SyscallOutcome::Control(SyscallControl::TerminateSignal {
+                sig: SIGKILL,
+            }));
+        }
+        let wait_held = match self.block_state() {
+            SyscallBlockState::SigTimedWait { wait_mask, .. } => {
+                wait_mask & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP))
+            }
+            _ => 0,
+        };
         loop {
             let sig_blocked = self.kernel.threads.get(&self.tid).map(|t| t.sig_blocked)?;
             let defer_stop = if self.kernel.has_inflight_fs_op(self.tid) {
@@ -288,19 +311,17 @@ impl<'a> SyscallCtx<'a> {
             } else {
                 0
             };
-            let held = sig_blocked | self.kernel.caught_mask(self.pid) | defer_stop;
-            let from_thread = self
-                .kernel
-                .threads
-                .get_mut(&self.tid)
-                .and_then(|t| dequeue_unmasked(&mut t.sig_pending, held));
-            let sig = if let Some(s) = from_thread {
-                s
-            } else {
-                self.kernel
-                    .processes
-                    .get_mut(&self.pid)
-                    .and_then(|p| dequeue_unmasked(&mut p.sig_pending, held))?
+            let held =
+                (sig_blocked | self.kernel.caught_mask(self.pid) | defer_stop | wait_held)
+                    & !sig_bit(SIGKILL);
+            let (sig, _) = match (
+                self.kernel.threads.get_mut(&self.tid),
+                self.kernel.processes.get_mut(&self.pid),
+            ) {
+                (Some(t), Some(p)) => dequeue_from_pair(&mut t.sig_pending, &mut p.sig_pending, held)?,
+                (Some(t), None) => t.sig_pending.dequeue_unmasked(held)?,
+                (None, Some(p)) => p.sig_pending.dequeue_unmasked(held)?,
+                (None, None) => return None,
             };
             let act = self
                 .kernel

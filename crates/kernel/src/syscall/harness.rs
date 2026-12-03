@@ -148,10 +148,11 @@ impl SyscallHarness {
                 mm,
                 fds,
                 rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE,
+                rlim_sigpending: ProcessEntry::DEFAULT_RLIMIT_SIGPENDING,
                 cwd: "/".to_string(),
                 umask: 0o022,
                 sig_actions: SignalActions::default(),
-                sig_pending: 0,
+                sig_pending: crate::signal::SigPending::default(),
                 stopped: false,
                 stop_report: None,
                 continue_report: false,
@@ -384,7 +385,7 @@ mod tests {
         );
         // Clear pending `SIGUSR1` before next scenario.
         if let Some(p) = h.kernel.processes.get_mut(&1) {
-            p.sig_pending = 0;
+            p.sig_pending.clear();
         }
 
         // 2. Post-handler `SIGSTOP` stashes `Completed(ret)` so `SIGCONT` finishes without re-running handler!

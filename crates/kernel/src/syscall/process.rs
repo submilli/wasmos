@@ -22,7 +22,7 @@ use super::seam::{SyscallControl, SyscallCtx, SyscallOutcome};
 use crate::budget::VMA_METADATA_BYTES;
 use crate::mem::PagePerm;
 use crate::mm::KernelVmaKind;
-use crate::signal::{SA_NOCLDSTOP, SIGCHLD, signal_handler_depth_mem};
+use crate::signal::{SIGCHLD, signal_handler_depth_mem};
 use crate::state::{ForkRequest, ThreadCloneRequest};
 
 /// Lazily maps the calling thread's `fork` unwind frame buffer on its first `fork`
@@ -371,20 +371,11 @@ pub fn sys_wait4(
     options: i32,
     rusage_ptr: u64,
 ) -> SyscallOutcome {
-    if let Some(sig_out) = ctx.check_signals_for_wait(true) {
-        return sig_out;
-    }
-    let (cur_pid, cur_pgid, nocldstop, child_wq) = {
+    let (cur_pid, cur_pgid, child_wq) = {
         let Ok(p) = ctx.kernel.active_proc() else {
             return SyscallOutcome::err(Errno::Esrch);
         };
-        let chld_flags = p.sig_actions.get(SIGCHLD).map_or(0, |a| a.flags);
-        (
-            p.pid,
-            p.pgid,
-            (chld_flags & SA_NOCLDSTOP) != 0,
-            p.child_wq.clone(),
-        )
+        (p.pid, p.pgid, p.child_wq.clone())
     };
 
     let found_zombie = ctx
@@ -404,7 +395,7 @@ pub fn sys_wait4(
         return SyscallOutcome::ok(i64::from(child_pid));
     }
 
-    if (options & WUNTRACED) != 0 && !nocldstop {
+    if (options & WUNTRACED) != 0 {
         let stopped_child = ctx
             .kernel
             .processes
@@ -441,6 +432,9 @@ pub fn sys_wait4(
     }
     if (options & WNOHANG) != 0 {
         return SyscallOutcome::ok(0);
+    }
+    if let Some(sig_out) = ctx.check_signals_for_wait(true) {
+        return sig_out;
     }
     ctx.block_on_wq(&child_wq, POLLIN)
 }

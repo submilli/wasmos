@@ -48,10 +48,28 @@ pub const AT_EMPTY_PATH: i32 = 0x1000;
 pub const UTIME_NOW: i64 = 0x3fff_ffff;
 pub const UTIME_OMIT: i64 = 0x3fff_fffe;
 
-// `wait4` / `waitpid` options
+// `wait4` / `waitpid` / `waitid` options and id types
 pub const WNOHANG: i32 = 1;
 pub const WUNTRACED: i32 = 2;
+pub const WSTOPPED: i32 = 2;
+pub const WEXITED: i32 = 4;
 pub const WCONTINUED: i32 = 8;
+pub const WNOWAIT: i32 = 0x0100_0000;
+pub const __WNOTHREAD: i32 = 0x2000_0000;
+pub const __WALL: i32 = 0x4000_0000;
+pub const __WCLONE: i32 = i32::MIN;
+
+pub const P_ALL: i32 = 0;
+pub const P_PID: i32 = 1;
+pub const P_PGID: i32 = 2;
+pub const P_PIDFD: i32 = 3;
+
+// `prlimit64` resource numbers (`asm-generic/resource.h`)
+pub const RLIMIT_STACK: i32 = 3;
+pub const RLIMIT_DATA: i32 = 5;
+pub const RLIMIT_NOFILE: i32 = 7;
+pub const RLIMIT_AS: i32 = 9;
+pub const RLIMIT_SIGPENDING: i32 = 11;
 
 // `clone(2)` flags (`linux/sched.h`)
 pub const CLONE_VM: u64 = 0x0000_0100;
@@ -201,11 +219,13 @@ pub const MADV_PAGEOUT: i32 = 21;
 pub const MADV_POPULATE_READ: i32 = 22;
 pub const MADV_POPULATE_WRITE: i32 = 23;
 
-// Timer and eventfd flags
+// Timer, eventfd, and signalfd flags
 pub const TIMER_ABSTIME: i32 = 1;
 pub const EFD_SEMAPHORE: i32 = 1;
 pub const EFD_NONBLOCK: i32 = 0o4_000;
 pub const EFD_CLOEXEC: i32 = 0o2_000_000;
+pub const SFD_NONBLOCK: i32 = 0o4_000;
+pub const SFD_CLOEXEC: i32 = 0o2_000_000;
 
 // `stat` file type bits (`st_mode`) and `getdents64` `d_type` values
 pub const S_IFMT: u32 = 0o170_000;

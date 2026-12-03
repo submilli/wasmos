@@ -170,12 +170,12 @@ Last updated: 2026-12-03. This is the only place status is recorded.
 |---|---|---|---|---|---|
 | M5-01 | Thread context in the VM | M | Fable 5.2 | M1-08 | `done` |
 | M5-02 | Futex table | M | Fable 5.2 | M2-01 | `done` |
-| M5-03 | Signals, complete | L | Fable 5.2 | M0-11, M2-01 | `ready` |
+| M5-03 | Signals, complete | L | Fable 5.2 | M0-11, M2-01 | `done` |
 | M5-04 | Timers | M | Opus 5.5 | M2-04 | `ready` |
 | M5-05 | Thread exit paths | S | Opus 5.5 | M2-03 | `ready` |
 | M5-06 | CPU time | S | Opus 5.5 | M2-11 | `ready` |
 | M5-07 | Thread limits | S | Opus 5.5 | M3-05 | `ready` |
-| M5-08 | Thread conformance | M | Opus 5.5 | M5-02, M5-03 | `waiting` |
+| M5-08 | Thread conformance | M | Opus 5.5 | M5-02, M5-03 | `ready` |
 | M5-09 | Poll overhead | S | Opus 5.5 | M0-20 | `ready` |
 
 **M6 — Shared memory**
@@ -1244,6 +1244,7 @@ Repo: K · Depends: M2-01 · Model: Fable 5.2
 Repo: K · Depends: M0-11, M2-01 · Model: Fable 5.2
 - **Do:** Queued `siginfo` and real-time signals; thread-directed signals; `sigtimedwait` and `sigwaitinfo`; the mask-swapping syscalls; the full `SA_*` matrix; `SIGKILL` priority; stop and continue under several vCPUs.
 - **Done when:** the signal sections of `libc-test` pass.
+- **Outcome (2026-12-03):** Fixed `SigInfo::encode`/`decode` union layout handling across `SI_QUEUE`, `SIGCHLD` (`CLD_*`), and fault signals, added `signalfd_siginfo` encoding, and exported `SIGRTMIN`/`SIGRTMAX`, `CLD_*`, `RLIMIT_SIGPENDING`, `SFD_*`, and `waitid` UAPI constants (`crates/abi/src/signal.rs`, `crates/abi/src/linux.rs`). Replaced plain pending bitmasks and `SignalsV2::origins` with RAII `MemoryBudget`-accounted (`QUEUED_SIGNAL_BYTES`) per-process and per-thread `SigPending` queues (`crates/kernel/src/signal/queue.rs`) enforcing `RLIMIT_SIGPENDING` (`prlimit64` resource 11), coalescing standard signals (`1..32`), and delivering real-time signals (`32..=64`) lowest-signal-first in FIFO order. Implemented `SYS_rt_sigtimedwait` (`sigwait`/`sigwaitinfo`/`sigtimedwait`), `SYS_rt_sigqueueinfo`, `SYS_rt_tgsigqueueinfo`, `SYS_signalfd4` (`OpenFileKind::SignalFd` in `FdOps`), and `SYS_waitid` (`WNOWAIT`/`WEXITED`/`WSTOPPED`/`WCONTINUED`) in `crates/kernel/src/syscall/signal_ext.rs`. Completed the `SA_*` matrix (`SA_NOCLDWAIT` and `SIGCHLD == SIG_IGN` auto-reaping, `SA_NOCLDSTOP` gating `SIGCHLD` without suppressing `wait4(WUNTRACED)`, `SS_AUTODISARM` disarm/re-arm on `sigaltstack`/`SYS_sigdeliver`/`SYS_rt_sigreturn`, pending-signal flushes on `rt_sigaction`, and `suspend_saved` restoration on empty `SYS_sigdeliver`), thread-directed `SIGPIPE`, `SIGKILL` top priority across `seam.rs` and `scheduler.rs`, and multi-vCPU stop/continue (`crates/kernel/src/sched/signal.rs`, `crates/kernel/src/sched/job_control.rs`, `crates/kernel/src/sched/mod.rs`), verified by engine-free unit tests (`crates/kernel/src/syscall/signal_complete_tests.rs`), 4-vCPU VM tests (`crates/vm/tests/signals_complete.rs`), and `suite-full.json` conformance.
 
 ### M5-04 · Timers `M`
 Repo: K · Depends: M2-04 · Model: Opus 5.5

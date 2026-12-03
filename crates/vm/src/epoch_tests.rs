@@ -15,7 +15,7 @@ use wasmos_kernel::entropy::HostEntropy;
 use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
 use wasmos_kernel::net::{NetSubsystem, NetworkConfig};
 use wasmos_kernel::sched::{ProcRunState, TimerHeap, VmSchedHook};
-use wasmos_kernel::signal::{KSigAction, SIGUSR1, SignalActions, SignalsV2, sig_bit};
+use wasmos_kernel::signal::{KSigAction, SIGUSR1, SignalActions, SignalsV2};
 use wasmos_kernel::state::{KernelState, ProcessEntry, ThreadEntry};
 use wasmos_kernel::tty::Tty;
 use wasmos_kernel::vfs::{BaseImage, FsAsyncQueue, Vfs};
@@ -38,14 +38,8 @@ use crate::state::DEFAULT_PROCESS_STORE_LIMITS;
 
 fn make_test_host(tick_interval: Duration) -> Arc<Host> {
     Arc::new(
-        Host::with_epoch_tick_interval(
-            None,
-            DEFAULT_MODULE_CACHE_BYTES,
-            DEFAULT_TASK_SIZE,
-            2,
-            tick_interval,
-        )
-        .unwrap_or_else(|e| panic!("Host::with_epoch_tick_interval failed: {e:?}")),
+        Host::with_epoch_tick_interval(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 2, tick_interval)
+            .unwrap_or_else(|e| panic!("Host::with_epoch_tick_interval failed: {e:?}")),
     )
 }
 
@@ -329,10 +323,11 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
                     ),
                     fds: BTreeMap::new(),
                     rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE,
+                    rlim_sigpending: ProcessEntry::DEFAULT_RLIMIT_SIGPENDING,
                     cwd: "/".to_string(),
                     umask: 0o022,
                     sig_actions,
-                    sig_pending: 0,
+                    sig_pending: wasmos_kernel::signal::SigPending::default(),
                     stopped: false,
                     stop_report: None,
                     continue_report: false,
@@ -426,7 +421,7 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
         {
             let mut k = os.lock_kernel().unwrap_or_else(|e| panic!("lock: {e:?}"));
             if let Some(t) = k.threads.get_mut(&1) {
-                t.sig_pending |= sig_bit(SIGUSR1);
+                t.sig_pending.insert_bit(SIGUSR1);
             }
         }
         let epoch_before_step2 = host.current_epoch();
@@ -450,7 +445,7 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
         {
             let mut k = os.lock_kernel().unwrap_or_else(|e| panic!("lock: {e:?}"));
             if let Some(t) = k.threads.get_mut(&1) {
-                t.sig_pending = 0;
+                t.sig_pending.clear();
             }
         }
         prepare_step(&os, &mut proc_vm, 1).unwrap_or_else(|e| panic!("prepare_step 3: {e:?}"));

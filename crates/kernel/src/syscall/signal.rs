@@ -11,8 +11,8 @@ use crate::signal::delivery::{
     SignalFault, sys_rt_sigreturn_mem, sys_sigaltstack_mem, sys_sigdeliver_mem,
 };
 use crate::signal::{
-    KSigAction, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SignalTarget,
-    apply_sigprocmask, sig_bit,
+    KSigAction, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, apply_sigprocmask,
+    sig_bit, user_siginfo,
 };
 
 /// `SYS_sigdeliver(sp)`: dequeues the lowest deliverable caught signal and writes its `SigFrame`.
@@ -46,8 +46,11 @@ pub fn sys_sigfault(ctx: &mut SyscallCtx<'_>, sig: i32, code: i32, addr: u64) ->
         if !caught || blocked {
             return Ok(0);
         }
-        ctx.kernel.send_signal_to_tid(ctx.tid, sig);
-        ctx.kernel.sig2.note_fault(ctx.tid, sig, code, addr);
+        let budget = ctx.kernel.budget.clone();
+        if let Some(t) = ctx.kernel.threads.get_mut(&ctx.tid) {
+            t.sig_pending.push_fault(sig, code, addr, &budget);
+        }
+        let _ = ctx.kernel.wake_thread(ctx.tid);
         Ok(1)
     })();
     res.into()
@@ -76,19 +79,17 @@ pub fn sys_kill(ctx: &mut SyscallCtx<'_>, pid: i32, sig: i32) -> SyscallOutcome 
         let cur_pid = ctx.pid;
         let cur_pgid = ctx.kernel.active_proc()?.pgid;
 
+        let info = user_siginfo(sig_u8, cur_pid, false);
         if pid > 0 {
             if !ctx.kernel.processes.contains_key(&pid) && !ctx.kernel.zombies.contains_key(&pid) {
                 return Err(Errno::Esrch);
             }
             if sig_u8 != 0 {
-                ctx.kernel.send_signal_to_pid(pid, sig_u8);
-                ctx.kernel
-                    .sig2
-                    .note_sent(SignalTarget::Process(pid), sig_u8, false, cur_pid);
+                ctx.kernel.send_signal_to_pid_info(pid, sig_u8, info);
             }
         } else if pid == 0 {
             if sig_u8 != 0 {
-                ctx.kernel.send_signal_to_pgid(cur_pgid, sig_u8);
+                ctx.kernel.send_signal_to_pgid_info(cur_pgid, sig_u8, info);
             }
         } else if pid == -1 {
             let targets: Vec<i32> = ctx
@@ -98,9 +99,12 @@ pub fn sys_kill(ctx: &mut SyscallCtx<'_>, pid: i32, sig: i32) -> SyscallOutcome 
                 .copied()
                 .filter(|&p| p > 1 && p != cur_pid)
                 .collect();
-            for t in targets {
-                if sig_u8 != 0 {
-                    ctx.kernel.send_signal_to_pid(t, sig_u8);
+            if targets.is_empty() {
+                return Err(Errno::Esrch);
+            }
+            if sig_u8 != 0 {
+                for t in targets {
+                    ctx.kernel.send_signal_to_pid_info(t, sig_u8, info);
                 }
             }
         } else {
@@ -109,7 +113,7 @@ pub fn sys_kill(ctx: &mut SyscallCtx<'_>, pid: i32, sig: i32) -> SyscallOutcome 
                 return Err(Errno::Esrch);
             }
             if sig_u8 != 0 {
-                ctx.kernel.send_signal_to_pgid(pgid, sig_u8);
+                ctx.kernel.send_signal_to_pgid_info(pgid, sig_u8, info);
             }
         }
         Ok(0)
@@ -141,10 +145,8 @@ fn tkill_common(
         let sig_u8 = u8::try_from(sig).unwrap_or(0);
         if sig_u8 != 0 {
             let sender = ctx.pid;
-            ctx.kernel.send_signal_to_tid(tid, sig_u8);
             ctx.kernel
-                .sig2
-                .note_sent(SignalTarget::Thread(tid), sig_u8, true, sender);
+                .send_signal_to_tid_info(tid, sig_u8, user_siginfo(sig_u8, sender, true));
         }
         Ok(0)
     })();
@@ -185,10 +187,7 @@ pub fn sys_rt_sigaction(
         }
         if act_ptr != 0 {
             let decoded = ctx.read_struct::<KSigAction>(act_ptr)?;
-            ctx.kernel
-                .active_proc_mut()?
-                .sig_actions
-                .set(sig_u8, decoded)?;
+            ctx.kernel.set_sigaction(ctx.pid, sig_u8, decoded)?;
         }
         Ok(0)
     })();
@@ -230,7 +229,7 @@ pub fn sys_rt_sigpending(ctx: &mut SyscallCtx<'_>, set_ptr: u64, sigsetsize: u64
         let pending = {
             let p = ctx.kernel.active_proc()?;
             let t = ctx.kernel.active_thread()?;
-            (p.sig_pending | t.sig_pending) & t.sig_blocked
+            (p.sig_pending.mask() | t.sig_pending.mask()) & t.sig_blocked
         };
         ctx.mem.write_u64(set_ptr, pending)?;
         Ok(0)

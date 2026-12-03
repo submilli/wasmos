@@ -214,8 +214,8 @@ mod tests {
 
         // Terminal signal (`SIGINT`, `SIGWINCH`) routes to foreground process group (`pgid == 2`), not PID 1.
         assert!(h.kernel.apply_embedder_signal(SIGINT));
-        assert_eq!(h.kernel.processes.get(&1).map(|p| p.sig_pending & sig_bit(SIGINT)), Some(0));
-        assert_ne!(h.kernel.processes.get(&2).map(|p| p.sig_pending & sig_bit(SIGINT)), Some(0));
+        assert_eq!(h.kernel.processes.get(&1).map(|p| p.sig_pending.mask() & sig_bit(SIGINT)), Some(0));
+        assert_ne!(h.kernel.processes.get(&2).map(|p| p.sig_pending.mask() & sig_bit(SIGINT)), Some(0));
 
         // `SIGWINCH` is ignored by default on Linux unless caught; install a handler on both processes.
         for pid in [1, 2] {
@@ -232,18 +232,18 @@ mod tests {
             }
         }
         assert!(h.kernel.apply_embedder_signal(SIGWINCH));
-        assert_eq!(h.kernel.processes.get(&1).map(|p| p.sig_pending & sig_bit(SIGWINCH)), Some(0));
-        assert_ne!(h.kernel.processes.get(&2).map(|p| p.sig_pending & sig_bit(SIGWINCH)), Some(0));
+        assert_eq!(h.kernel.processes.get(&1).map(|p| p.sig_pending.mask() & sig_bit(SIGWINCH)), Some(0));
+        assert_ne!(h.kernel.processes.get(&2).map(|p| p.sig_pending.mask() & sig_bit(SIGWINCH)), Some(0));
 
         // Non-terminal embedder signal (`SIGTERM`) routes to PID 1 even when `fg_pgid == 2`.
         assert!(h.kernel.apply_embedder_signal(SIGTERM));
-        assert_ne!(h.kernel.processes.get(&1).map(|p| p.sig_pending & sig_bit(SIGTERM)), Some(0));
-        assert_eq!(h.kernel.processes.get(&2).map(|p| p.sig_pending & sig_bit(SIGTERM)), Some(0));
+        assert_ne!(h.kernel.processes.get(&1).map(|p| p.sig_pending.mask() & sig_bit(SIGTERM)), Some(0));
+        assert_eq!(h.kernel.processes.get(&2).map(|p| p.sig_pending.mask() & sig_bit(SIGTERM)), Some(0));
 
         // With TTY disabled, `SIGINT` falls back to PID 1.
         h.kernel.tty.enabled = false;
         assert!(h.kernel.apply_embedder_signal(SIGINT));
-        assert_ne!(h.kernel.processes.get(&1).map(|p| p.sig_pending & sig_bit(SIGINT)), Some(0));
+        assert_ne!(h.kernel.processes.get(&1).map(|p| p.sig_pending.mask() & sig_bit(SIGINT)), Some(0));
 
         // `SIGCONT` on a stopped multi-threaded process whose sibling thread holds an armed timer
         // wakes `TimerHeap::notify_handle()` so `timer_task` re-arms `earliest_deadline()`.

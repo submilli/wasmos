@@ -13,7 +13,8 @@ use wasmos_abi::syscalls::{SYSCALL_SPECS, nr};
 
 use super::seam::{SyscallCtx, SyscallOutcome};
 use super::{
-    arg_i32, arg_i64, arg_u64, clone3, fs, io, mm, net, poll, process, riscv, signal, sync, time_sys,
+    arg_i32, arg_i64, arg_u64, clone3, fs, io, mm, net, poll, process, riscv, signal, signal_ext,
+    sync, time_sys,
 };
 use crate::state::ForkRequest;
 
@@ -104,6 +105,7 @@ const FS_IO_POLL_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::PWRITEV2, |c, a| io::sys_pwritev2(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i64(a, 3), arg_i32(a, 5))),
     (nr::PSELECT6, |c, a| poll::sys_pselect6(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3), arg_u64(a, 4), arg_u64(a, 5))),
     (nr::PPOLL, |c, a| poll::sys_ppoll(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3), arg_u64(a, 4))),
+    (nr::SIGNALFD4, |c, a| signal_ext::sys_signalfd4(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_i32(a, 3))),
     (nr::READLINKAT, |c, a| fs::sys_readlinkat(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
     (nr::NEWFSTATAT, |c, a| fs::sys_newfstatat(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_i32(a, 3))),
     (nr::FSTAT, |c, a| fs::sys_fstat(c, arg_i32(a, 0), arg_u64(a, 1))),
@@ -118,6 +120,7 @@ const FS_IO_POLL_ENTRIES: &[(u32, SyscallHandler)] = &[
 const TASK_SYNC_SIG_TIME_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::EXIT, |c, a| process::sys_exit(c, arg_i32(a, 0))),
     (nr::EXIT_GROUP, |c, a| process::sys_exit_group(c, arg_i32(a, 0))),
+    (nr::WAITID, |c, a| signal_ext::sys_waitid(c, arg_i32(a, 0), arg_i32(a, 1), arg_u64(a, 2), arg_i32(a, 3), arg_u64(a, 4))),
     (nr::SET_TID_ADDRESS, |c, a| process::sys_set_tid_address(c, arg_u64(a, 0))),
     (nr::FUTEX, |c, a| sync::sys_futex(c, arg_u64(a, 0), arg_i32(a, 1), arg_i32(a, 2), arg_u64(a, 3), arg_u64(a, 4), arg_i32(a, 5))),
     (nr::SET_ROBUST_LIST, |c, a| sync::sys_set_robust_list(c, arg_u64(a, 0), arg_u64(a, 1))),
@@ -145,6 +148,9 @@ const TASK_SYNC_SIG_TIME_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::RT_SIGACTION, |c, a| signal::sys_rt_sigaction(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
     (nr::RT_SIGPROCMASK, |c, a| signal::sys_rt_sigprocmask(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
     (nr::RT_SIGPENDING, |c, a| signal::sys_rt_sigpending(c, arg_u64(a, 0), arg_u64(a, 1))),
+    (nr::RT_SIGTIMEDWAIT, |c, a| signal_ext::sys_rt_sigtimedwait(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
+    (nr::RT_SIGQUEUEINFO, |c, a| signal_ext::sys_rt_sigqueueinfo(c, arg_i32(a, 0), arg_i32(a, 1), arg_u64(a, 2))),
+    (nr::RT_TGSIGQUEUEINFO, |c, a| signal_ext::sys_rt_tgsigqueueinfo(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2), arg_u64(a, 3))),
     (nr::RT_SIGRETURN, |c, a| signal::sys_rt_sigreturn(c, arg_u64(a, 0))),
     (nr::SETREGID, sys_ok_zero),
     (nr::SETGID, sys_ok_zero),

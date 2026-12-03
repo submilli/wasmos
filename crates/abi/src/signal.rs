@@ -33,6 +33,9 @@ pub const SIGWINCH: u8 = 28;
 pub const SIGIO: u8 = 29;
 pub const SIGPWR: u8 = 30;
 pub const SIGSYS: u8 = 31;
+/// Lowest kernel real-time signal (`1..32` are standard signals; `32..=64` are FIFO-queued).
+pub const SIGRTMIN: u8 = 32;
+pub const SIGRTMAX: u8 = 64;
 pub const NSIG: u8 = 64;
 
 pub const SIG_DFL: u64 = 0;
@@ -63,7 +66,28 @@ pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
 pub const SI_QUEUE: i32 = -1;
 pub const SI_TIMER: i32 = -2;
+pub const SI_MESGQ: i32 = -3;
+pub const SI_ASYNCIO: i32 = -4;
+pub const SI_SIGIO: i32 = -5;
 pub const SI_TKILL: i32 = -6;
+
+pub const CLD_EXITED: i32 = 1;
+pub const CLD_KILLED: i32 = 2;
+pub const CLD_DUMPED: i32 = 3;
+pub const CLD_TRAPPED: i32 = 4;
+pub const CLD_STOPPED: i32 = 5;
+pub const CLD_CONTINUED: i32 = 6;
+
+/// Returns `true` when LP64 `siginfo_t` uses the `__sigfault` (`si_addr` at offset 16)
+/// union member rather than `__si_common` (`si_pid`, `si_uid`, `si_status`/`si_value`).
+#[must_use]
+pub const fn is_fault_siginfo(si_signo: i32, si_code: i32) -> bool {
+    si_code > 0
+        && matches!(
+            si_signo,
+            4 | 5 | 7 | 8 | 11 // SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV
+        )
+}
 
 /// `jmp_buf` layout (`docs/abi.md` §11): four 8-byte words; word 2 holds `sig_depth`.
 pub const JMP_BUF_WORDS: usize = 4;
@@ -207,12 +231,20 @@ impl SigInfo {
         write_i32_le(&mut out, 0, self.si_signo);
         write_i32_le(&mut out, 4, self.si_errno);
         write_i32_le(&mut out, 8, self.si_code);
-        if self.si_addr != 0 {
+        let fault_layout = is_fault_siginfo(self.si_signo, self.si_code)
+            || (self.si_addr != 0
+                && self.si_pid == 0
+                && self.si_uid == 0
+                && self.si_value == 0
+                && self.si_status == 0);
+        if fault_layout {
             write_u64_le(&mut out, 16, self.si_addr);
         } else {
             write_i32_le(&mut out, 16, self.si_pid);
             write_u32_le(&mut out, 20, self.si_uid);
-            if self.si_value != 0 {
+            if self.si_signo == i32::from(SIGCHLD) && self.si_code > 0 {
+                write_i32_le(&mut out, 24, self.si_status);
+            } else if self.si_value != 0 {
                 write_u64_le(&mut out, 24, self.si_value);
             } else {
                 write_i32_le(&mut out, 24, self.si_status);
@@ -225,16 +257,60 @@ impl SigInfo {
         if bytes.len() != Self::BYTES {
             return Err(Errno::Einval);
         }
-        Ok(Self {
-            si_signo: read_i32_le(bytes, 0)?,
-            si_errno: read_i32_le(bytes, 4)?,
-            si_code: read_i32_le(bytes, 8)?,
-            si_pid: read_i32_le(bytes, 16)?,
-            si_uid: read_u32_le(bytes, 20)?,
-            si_status: read_i32_le(bytes, 24)?,
-            si_value: read_u64_le(bytes, 24)?,
-            si_addr: read_u64_le(bytes, 16)?,
-        })
+        let si_signo = read_i32_le(bytes, 0)?;
+        let si_errno = read_i32_le(bytes, 4)?;
+        let si_code = read_i32_le(bytes, 8)?;
+        if is_fault_siginfo(si_signo, si_code) {
+            Ok(Self {
+                si_signo,
+                si_errno,
+                si_code,
+                si_pid: 0,
+                si_uid: 0,
+                si_status: 0,
+                si_value: 0,
+                si_addr: read_u64_le(bytes, 16)?,
+            })
+        } else if si_signo == i32::from(SIGCHLD) && si_code > 0 {
+            Ok(Self {
+                si_signo,
+                si_errno,
+                si_code,
+                si_pid: read_i32_le(bytes, 16)?,
+                si_uid: read_u32_le(bytes, 20)?,
+                si_status: read_i32_le(bytes, 24)?,
+                si_value: 0,
+                si_addr: 0,
+            })
+        } else {
+            Ok(Self {
+                si_signo,
+                si_errno,
+                si_code,
+                si_pid: read_i32_le(bytes, 16)?,
+                si_uid: read_u32_le(bytes, 20)?,
+                si_status: read_i32_le(bytes, 24)?,
+                si_value: read_u64_le(bytes, 24)?,
+                si_addr: 0,
+            })
+        }
+    }
+
+    /// Encodes this `SigInfo` into a 128-byte Linux `struct signalfd_siginfo`.
+    #[must_use]
+    pub fn encode_signalfd(self) -> [u8; Self::BYTES] {
+        let mut out = [0_u8; Self::BYTES];
+        write_u32_le(&mut out, 0, u32::try_from(self.si_signo).unwrap_or(0));
+        write_i32_le(&mut out, 4, self.si_errno);
+        write_i32_le(&mut out, 8, self.si_code);
+        write_u32_le(&mut out, 12, u32::from_ne_bytes(self.si_pid.to_ne_bytes()));
+        write_u32_le(&mut out, 16, self.si_uid);
+        write_i32_le(&mut out, 40, self.si_status);
+        let [v0, v1, v2, v3, _, _, _, _] = self.si_value.to_le_bytes();
+        write_i32_le(&mut out, 44, i32::from_le_bytes([v0, v1, v2, v3]));
+        write_u64_le(&mut out, 48, self.si_value);
+        write_u64_le(&mut out, 72, self.si_addr);
+        out
     }
 }
 
@@ -347,28 +423,16 @@ mod tests {
             signo: i32::from(SIGUSR1),
             info: SigInfo {
                 si_signo: i32::from(SIGUSR1),
-                si_errno: 0,
-                si_code: 0,
                 si_pid: 42,
                 si_uid: 1000,
-                si_status: 0,
-                si_value: 0,
-                si_addr: 0,
+                ..SigInfo::default()
             },
             uc: UContext {
                 uc_flags: 0,
                 uc_link: 0,
-                uc_stack: StackT {
-                    ss_sp: 0x0100_0000,
-                    ss_flags: SS_ONSTACK,
-                    ss_size: 8192,
-                },
+                uc_stack: StackT { ss_sp: 0x0100_0000, ss_flags: SS_ONSTACK, ss_size: 8192 },
                 uc_sigmask: 0x0000_0000_0000_0202,
-                uc_mcontext: MContext {
-                    sp: 0x0003_ff00,
-                    pc: 0,
-                    fault_address: 0,
-                },
+                uc_mcontext: MContext { sp: 0x0003_ff00, pc: 0, fault_address: 0 },
             },
         };
 
@@ -389,5 +453,38 @@ mod tests {
             assert_eq!(d.info.si_uid, 1000);
             assert_eq!(d.uc, frame.uc);
         }
+    }
+
+    #[test]
+    fn siginfo_union_variants_preserve_queue_value_chld_status_and_fault_addr() {
+        use super::{CLD_EXITED, SIGCHLD, SIGRTMIN, SIGSEGV, SI_QUEUE};
+
+        let queued = SigInfo {
+            si_signo: i32::from(SIGRTMIN),
+            si_errno: 3,
+            si_code: SI_QUEUE,
+            si_pid: 77,
+            si_uid: 1000,
+            si_status: -99,
+            si_value: 0xdead_beef_cafe_ff9d,
+            si_addr: 0,
+        };
+        let raw_q = queued.encode();
+        let dec_q = SigInfo::decode(&raw_q);
+        assert!(dec_q.is_ok());
+        if let Ok(d) = dec_q {
+            assert_eq!((d.si_pid, d.si_uid, d.si_errno, d.si_code), (77, 1000, 3, SI_QUEUE));
+            assert_eq!((d.si_value, d.si_addr), (0xdead_beef_cafe_ff9d, 0));
+            assert_eq!(SigInfo::decode(&d.encode()), Ok(d));
+        }
+        let sfd = queued.encode_signalfd();
+        assert_eq!(sfd.get(0..4), Some(&u32::from(SIGRTMIN).to_le_bytes()[..]));
+        assert_eq!(sfd.get(12..16), Some(&77_u32.to_le_bytes()[..]));
+        assert_eq!(sfd.get(48..56), Some(&0xdead_beef_cafe_ff9d_u64.to_le_bytes()[..]));
+
+        let chld = SigInfo { si_signo: i32::from(SIGCHLD), si_code: CLD_EXITED, si_pid: 12, si_status: 42, ..SigInfo::default() };
+        assert_eq!(SigInfo::decode(&chld.encode()), Ok(chld));
+        let fault = SigInfo { si_signo: i32::from(SIGSEGV), si_code: 1, si_addr: 0x1234_5678, ..SigInfo::default() };
+        assert_eq!(SigInfo::decode(&fault.encode()), Ok(fault));
     }
 }

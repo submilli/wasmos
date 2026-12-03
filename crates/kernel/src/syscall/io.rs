@@ -28,7 +28,7 @@ use super::fs_async::{
 use super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
 use crate::event::WaitQueue;
 use crate::fd::OpenFileKind;
-use crate::signal::SIGPIPE;
+use crate::signal::{SIGPIPE, user_siginfo};
 use crate::state::KernelState;
 use crate::vfs::CharDevice;
 
@@ -40,8 +40,8 @@ fn broken_pipe(ctx: &mut SyscallCtx<'_>, written: usize) -> SyscallOutcome {
     if written > 0 {
         return SyscallOutcome::ok(i64::try_from(written).unwrap_or(0));
     }
-    let cur = ctx.kernel.current_pid;
-    ctx.kernel.send_signal_to_pid(cur, SIGPIPE);
+    ctx.kernel
+        .send_signal_to_tid_info(ctx.tid, SIGPIPE, user_siginfo(SIGPIPE, ctx.pid, false));
     SyscallOutcome::err(Errno::Epipe)
 }
 
@@ -197,12 +197,15 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
             release_if_top(ctx);
             return SyscallOutcome::ok(i64::try_from(slice.len()).unwrap_or(0));
         }
+        OpenFileKind::SignalFd(sfd_id) => match super::signal_ext::try_read_signalfd(ctx, sfd_id, buf, max_len) {
+            Ok(v) => v,
+            Err(e) => return SyscallOutcome::err(e),
+        },
         OpenFileKind::StdoutCapture
         | OpenFileKind::StderrCapture
         | OpenFileKind::PipeWrite(_)
         | OpenFileKind::Epoll(_) => return SyscallOutcome::err(Errno::Ebadf),
     };
-
     if let Some(chunk) = chunk_opt {
         if let Err(e) = ctx.mem.copy_out(buf, &chunk) {
             return SyscallOutcome::err(e);
@@ -453,17 +456,12 @@ pub(super) fn write_single_step(
             Ok(i64::try_from(bytes.len()).unwrap_or(0))
         }
         OpenFileKind::CharDev(CharDevice::Full) => Err(Errno::Enospc),
+        OpenFileKind::SignalFd(_) => Err(Errno::Einval),
         OpenFileKind::EventFd(efd_id) => (|| -> Result<i64, Errno> {
-            let add_val = bytes
-                .get(..8)
-                .and_then(|s| <[u8; 8]>::try_from(s).ok())
-                .map(u64::from_le_bytes)
-                .filter(|&v| v != u64::MAX)
-                .ok_or(Errno::Einval)?;
+            let add_val = bytes.get(..8).and_then(|s| <[u8; 8]>::try_from(s).ok()).map(u64::from_le_bytes).filter(|&v| v != u64::MAX).ok_or(Errno::Einval)?;
             let wq = {
                 let efd = ctx.kernel.net.eventfds.get_mut(&efd_id).ok_or(Errno::Ebadf)?;
-                let next = efd.counter.checked_add(add_val).filter(|&n| n != u64::MAX).ok_or(Errno::Eagain)?;
-                efd.counter = next;
+                efd.counter = efd.counter.checked_add(add_val).filter(|&n| n != u64::MAX).ok_or(Errno::Eagain)?;
                 efd.wq.clone()
             };
             let _ = ctx.kernel.notify_wq(&wq, POLLIN | EPOLLRDNORM);

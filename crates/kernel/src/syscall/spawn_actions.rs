@@ -109,6 +109,7 @@ pub(super) fn build_initial_spawn_draft(
                 sig_blocked,
                 umask: parent.umask,
                 rlim_nofile: parent.rlim_nofile,
+                rlim_sigpending: parent.rlim_sigpending,
                 fd_limit: parent.fd_limit(),
             },
             parent.fds.clone(),

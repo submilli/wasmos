@@ -55,7 +55,7 @@ fn blocking_pipe_read_wakes_on_block_and_tracks_epipe_sigpipe() {
     let byte_ptr = h.alloc(16);
     assert_eq!(h.mem.write_bytes(byte_ptr, b"x"), Ok(()));
     assert_eq!(h.call(|c| sys_write(c, wfd, byte_ptr, 1)), SyscallOutcome::err(Errno::Epipe));
-    let pending = h.kernel.active_proc().map(|p| p.sig_pending).unwrap_or(0);
+    let pending = h.kernel.active_thread().map(|t| t.sig_pending.mask()).unwrap_or(0);
     assert_ne!(pending & sig_bit(SIGPIPE), 0);
 }
 

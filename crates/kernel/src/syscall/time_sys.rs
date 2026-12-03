@@ -139,12 +139,16 @@ pub fn sys_prlimit64(
             None
         };
         let mem_lim = ctx.kernel.budget.limit();
-        let cur_nofile = ctx.kernel.processes.get(&target_pid).ok_or(Errno::Esrch)?.rlim_nofile;
-        // Standard Linux `RLIMIT_*`: 3 = STACK, 5 = DATA, 7 = NOFILE, 9 = AS; others = RLIM_INFINITY.
+        let (cur_nofile, cur_sigpend) = {
+            let p = ctx.kernel.processes.get(&target_pid).ok_or(Errno::Esrch)?;
+            (p.rlim_nofile, p.rlim_sigpending)
+        };
+        // Standard Linux `RLIMIT_*`: 3 = STACK, 5 = DATA, 7 = NOFILE, 9 = AS, 11 = SIGPENDING.
         let old_lim = match resource {
             3 => Rlimit64 { cur: 8 << 20, max: 16 << 20 },
             7 => Rlimit64 { cur: cur_nofile.0, max: cur_nofile.1 },
             5 | 9 => Rlimit64 { cur: mem_lim, max: mem_lim },
+            11 => Rlimit64 { cur: cur_sigpend.0, max: cur_sigpend.1 },
             _ => Rlimit64 { cur: u64::MAX, max: u64::MAX },
         };
         if old_ptr != 0 {
@@ -154,6 +158,9 @@ pub fn sys_prlimit64(
             if resource == 7 {
                 let p = ctx.kernel.processes.get_mut(&target_pid).ok_or(Errno::Esrch)?;
                 p.rlim_nofile = (lim.cur, lim.max);
+            } else if resource == 11 {
+                let p = ctx.kernel.processes.get_mut(&target_pid).ok_or(Errno::Esrch)?;
+                p.rlim_sigpending = (lim.cur, lim.max);
             }
         }
         Ok(0)
@@ -355,7 +362,7 @@ mod tests {
             Ok(1)
         );
         if let Some(p) = h.kernel.processes.get_mut(&1) {
-            p.sig_pending = 0;
+            p.sig_pending.clear();
         }
 
         // Uncaught `SIGTERM` during `nanosleep` yields `Control(TerminateSignal { sig: SIGTERM })`.

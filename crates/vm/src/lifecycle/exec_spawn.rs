@@ -170,8 +170,11 @@ pub(crate) async fn exec_replace_process(
         };
         let (caller_sig_blocked, caller_sig_pending) = k
             .threads
-            .get(&caller_tid)
-            .map_or((0, 0), |t| (t.sig_blocked, t.sig_pending));
+            .get_mut(&caller_tid)
+            .map_or_else(
+                || (0, wasmos_kernel::signal::SigPending::default()),
+                |t| (t.sig_blocked, std::mem::take(&mut t.sig_pending)),
+            );
 
         k.sig2.prepare_exec(pid, &old_tids, caller_tid);
         for &old_tid in &old_tids {
@@ -264,6 +267,7 @@ pub(crate) async fn spawn_new_process(
         image,
         fds,
         rlim_nofile,
+        rlim_sigpending,
         cwd,
         umask,
         sig_actions,
@@ -367,10 +371,11 @@ pub(crate) async fn spawn_new_process(
                 mm: child_mm,
                 fds,
                 rlim_nofile,
+                rlim_sigpending,
                 cwd,
                 umask,
                 sig_actions,
-                sig_pending: 0,
+                sig_pending: wasmos_kernel::signal::SigPending::default(),
                 stopped: false,
                 stop_report: None,
                 continue_report: false,
