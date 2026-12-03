@@ -193,7 +193,10 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
         vcpu_count: wasm_os.vcpus,
         pids_max: wasm_os.pids_max,
         pids_max_events: 0,
-        fiber_stack_bytes: u64::try_from(wasm_os.fiber_stack_size()).unwrap_or(u64::MAX),
+        fiber_stack_bytes: u64::try_from(crate::host_config::fiber_stack_charge(
+            wasm_os.fiber_stack_size(),
+        ))
+        .unwrap_or(u64::MAX),
         boot_instant: wasm_os.clock.now_instant(),
         clock: Arc::clone(&wasm_os.clock),
         vfs,

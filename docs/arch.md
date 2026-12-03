@@ -765,7 +765,7 @@ ABI v2 compiles atomics to real Wasm atomic instructions on the unshared memory 
 ### 9.5 Stacks and thread-local storage
 
 - The C stack of a thread is guest memory allocated by libc with `mmap`, with a guard page that is enforced ([6.2](#62-page-protection)).
-- The Wasm value stack of a thread is its fiber stack on the host. Its size is a Host setting and is charged to the budget as a fixed estimate.
+- The Wasm value stack of a thread is its fiber stack on the host. Its size is a Host setting, 16 MiB by default, half of it for Wasm frames: 8 MiB, the stack Linux gives a program by default (`RLIMIT_STACK`), which programs such as Python size their recursion limits by. The host commits a fiber stack only as frames touch it, so a thread is charged to the budget a fixed estimate of what it uses, 4 MiB, or the whole stack if it is smaller.
 - Thread-local storage uses the linker's TLS model: one TLS block per thread per module, initialised through `__wasm_init_tls`.
 
 ### 9.6 Limits

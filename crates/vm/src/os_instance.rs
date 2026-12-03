@@ -191,7 +191,8 @@ impl Os {
 
     #[must_use]
     pub(crate) fn fiber_stack_charge_bytes(&self) -> u64 {
-        u64::try_from(self.host.fiber_stack_size()).unwrap_or(u64::MAX)
+        u64::try_from(crate::host_config::fiber_stack_charge(self.host.fiber_stack_size()))
+            .unwrap_or(u64::MAX)
     }
 
     /// Acquires the single per-OS kernel lock (`docs/arch.md` §4.4), recording wait and hold

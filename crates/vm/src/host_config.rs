@@ -13,9 +13,14 @@ use crate::epoch::DEFAULT_EPOCH_TICK_INTERVAL;
 use crate::error::{GuestFault, KernelError};
 use crate::module_cache::DEFAULT_MODULE_CACHE_BYTES;
 
-/// Default host fiber stack size per guest thread (`4 MiB`; `docs/arch.md` §9.5;
-/// `docs/arch-plan.md` M5-07).
-pub const DEFAULT_FIBER_STACK_SIZE: usize = 4 << 20;
+/// Default host fiber stack size per guest thread (`16 MiB`: an `8 MiB` Wasm stack, Linux's
+/// default `RLIMIT_STACK`; `docs/arch.md` §9.5; `docs/arch-plan.md` M5-07).
+pub const DEFAULT_FIBER_STACK_SIZE: usize = 16 << 20;
+
+/// Most a fiber stack is charged against the OS budget (`4 MiB`; `docs/arch.md` §9.5). A fiber
+/// stack is a reservation the host commits only as frames touch it, so the charge is a fixed
+/// estimate of what a thread uses, not its size.
+pub const FIBER_STACK_CHARGE_CAP: usize = 4 << 20;
 
 /// Minimum allowed host fiber stack size (`256 KiB`). Must be a multiple of [`PAGE_SIZE`].
 pub const MIN_FIBER_STACK_SIZE: usize = 256 << 10;
@@ -26,6 +31,17 @@ pub const MIN_FIBER_STACK_SIZE: usize = 256 << 10;
 #[must_use]
 pub const fn max_wasm_stack_for_fiber(fiber_stack_size: usize) -> usize {
     fiber_stack_size / 2
+}
+
+/// What one fiber stack of `fiber_stack_size` bytes is charged against the OS budget: its size,
+/// up to [`FIBER_STACK_CHARGE_CAP`].
+#[must_use]
+pub const fn fiber_stack_charge(fiber_stack_size: usize) -> usize {
+    if fiber_stack_size < FIBER_STACK_CHARGE_CAP {
+        fiber_stack_size
+    } else {
+        FIBER_STACK_CHARGE_CAP
+    }
 }
 
 /// Default [`crate::Host`] worker-pool thread count (`available_parallelism`, at least `2`).

@@ -132,7 +132,8 @@ impl ChargedFiber {
     }
 }
 
-/// Reserves one host fiber stack charge (`os.fiber_stack_size()`) against `os.budget`.
+/// Reserves one host fiber stack charge (`fiber_stack_charge(os.fiber_stack_size())`) against
+/// `os.budget`.
 pub(crate) fn reserve_fiber_stack(os: &Os, pid: i32, op: &str) -> VmResult<BudgetGuard> {
     let bytes = os.fiber_stack_charge_bytes();
     os.budget
