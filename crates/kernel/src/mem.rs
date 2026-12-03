@@ -71,6 +71,16 @@ fn read_cstr_chunked<M: GuestMem + ?Sized>(
     max_bytes: usize,
     over_err: Errno,
 ) -> Result<String, Errno> {
+    let bytes = read_cstr_bytes_chunked(mem, addr, max_bytes, over_err)?;
+    String::from_utf8(bytes).map_err(|_| Errno::Einval)
+}
+
+fn read_cstr_bytes_chunked<M: GuestMem + ?Sized>(
+    mem: &M,
+    addr: u64,
+    max_bytes: usize,
+    over_err: Errno,
+) -> Result<Vec<u8>, Errno> {
     if addr == 0 || max_bytes == 0 {
         return Err(Errno::Efault);
     }
@@ -105,7 +115,7 @@ fn read_cstr_chunked<M: GuestMem + ?Sized>(
             if let Some(prefix) = dst.get(..nul_pos) {
                 out.extend_from_slice(prefix);
             }
-            return String::from_utf8(out).map_err(|_| Errno::Einval);
+            return Ok(out);
         }
         out.extend_from_slice(dst);
         scanned = scanned.saturating_add(step);
@@ -370,6 +380,12 @@ pub trait GuestMem {
     /// Reads a NUL-terminated UTF-8 string up to `max_bytes` (including NUL) without holding a slice.
     fn read_cstr_bounded(&self, addr: u64, max_bytes: usize) -> Result<String, Errno> {
         read_cstr_chunked(self, addr, max_bytes, Errno::Efault)
+    }
+
+    /// Reads a NUL-terminated string that need not be UTF-8, up to `max_bytes` (including NUL).
+    /// For reporting a name [`GuestMem::read_cstr`] refused; the kernel's own names are UTF-8.
+    fn read_cstr_bytes_bounded(&self, addr: u64, max_bytes: usize) -> Result<Vec<u8>, Errno> {
+        read_cstr_bytes_chunked(self, addr, max_bytes, Errno::Efault)
     }
 
     /// Reads a NUL-terminated UTF-8 string (up to 4096 bytes) without holding a guest slice.

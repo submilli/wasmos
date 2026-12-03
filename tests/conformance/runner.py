@@ -81,6 +81,7 @@ def _merge_overlay_tar(
     wanted_manifests = {
         "usr/share/libc-test/manifest.json",
         "usr/share/busybox-tests/manifest.json",
+        "usr/share/python-ctypes-tests/manifest.json",
     }
     clean_strip = _norm_tar_path(strip_prefix)
     clean_dest = _norm_tar_path(dest_prefix)
@@ -458,6 +459,30 @@ def expand_discovered_cases(
                             "HOME=/tmp",
                             "LC_ALL=C",
                         ],
+                        "memory": memory,
+                        "timeout": timeout,
+                        "check_mode": "exit_only",
+                        "expected_status": 0,
+                    }
+                )
+        elif kind == "python-ctypes-tests":
+            # One case per module of CPython's `test_ctypes`. The package's runner skips the
+            # tests its manifest names, with the reason, and fails on a name no test has.
+            manifest = extracted_manifests.get("usr/share/python-ctypes-tests/manifest.json")
+            if manifest is None:
+                continue
+            exclude_modules = set(spec.get("exclude", []))
+            timeout = float(spec.get("timeout", 300.0))
+            memory = str(spec.get("memory", "1g"))
+            for raw_module in manifest.get("modules", []):
+                module = str(raw_module)
+                if module in exclude_modules:
+                    continue
+                discovered.append(
+                    {
+                        "id": f"ctypes/{module}",
+                        "argv": [str(manifest["python"]), str(manifest["runner"]), module],
+                        "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
                         "memory": memory,
                         "timeout": timeout,
                         "check_mode": "exit_only",

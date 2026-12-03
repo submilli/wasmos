@@ -307,17 +307,36 @@ pub fn step_dso_preload(ctx: &mut SyscallCtx<'_>, st: &mut DsoPreloadState) -> A
 }
 
 fn write_dl_err(ctx: &mut SyscallCtx<'_>, err_buf: u64, err_cap: u64, msg: &str) {
+    write_dl_err_bytes(ctx, err_buf, err_cap, msg.as_bytes());
+}
+
+fn write_dl_err_bytes(ctx: &mut SyscallCtx<'_>, err_buf: u64, err_cap: u64, msg: &[u8]) {
     if err_buf == 0 || err_cap == 0 {
         return;
     }
     let max_bytes = usize::try_from(err_cap.saturating_sub(1)).unwrap_or(0).min(512);
     let take = msg.len().min(max_bytes);
     let mut out = Vec::with_capacity(take.saturating_add(1));
-    if let Some(s) = msg.as_bytes().get(..take) {
+    if let Some(s) = msg.get(..take) {
         out.extend_from_slice(s);
     }
     out.push(0);
     let _ = ctx.mem.copy_out(err_buf, &out);
+}
+
+/// The `dlerror` text for a file name that could not be read. A name that is not UTF-8 names
+/// no file here, so it is reported as missing, with its bytes as the caller gave them.
+fn write_dl_path_err(ctx: &mut SyscallCtx<'_>, path_ptr: u64, err_buf: u64, err_cap: u64) {
+    const HEAD: &[u8] = b"Error loading shared library ";
+    let mut msg = HEAD.to_vec();
+    match ctx.mem.read_cstr_bytes_bounded(path_ptr, 256) {
+        Ok(name) => {
+            msg.extend_from_slice(&name);
+            msg.extend_from_slice(b": No such file or directory");
+        }
+        Err(_) => msg.extend_from_slice(b"(unreadable name): Bad address"),
+    }
+    write_dl_err_bytes(ctx, err_buf, err_cap, &msg);
 }
 
 /// `SYS_dlopen(path, flags, ctors_buf, ctors_cap, err_buf, err_cap)`.
@@ -366,7 +385,10 @@ pub fn sys_dlopen(
         }
         let path = match (path_ptr != 0).then(|| ctx.mem.read_cstr(path_ptr)).transpose() {
             Ok(s) => s,
-            Err(e) => return SyscallOutcome::err(e),
+            Err(e) => {
+                write_dl_path_err(ctx, path_ptr, err_buf, err_cap);
+                return SyscallOutcome::err(e);
+            }
         };
         let preload = path.as_deref().and_then(|raw_path| {
             if !raw_path.contains('/')

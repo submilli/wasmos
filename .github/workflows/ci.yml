@@ -119,6 +119,52 @@ jobs:
             --image "$GO_IMAGE" \
             --cache-dir target/go-cache
 
+  # Python `ctypes` on libffi's RV64 call stub and closures (arch-plan.md M4-14): CPython's
+  # `test_ctypes` from the `python-ctypes-tests` package, one case per test module. Release
+  # build: the interpreter is a 7 MB module, and every call through ctypes runs RV64 code.
+  python-ctypes:
+    name: Python ctypes over RV64 dynamic code (linux-x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: python-ctypes
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Build wasmos
+        run: cargo build --release -p wasmos-cli --bin wasmos
+
+      - name: Cache conformance OCI overlays
+        uses: actions/cache@v4
+        with:
+          path: target/conformance-cache
+          key: ctypes-overlays-${{ hashFiles('tests/conformance/suite-ctypes.json') }}
+
+      - name: Run test_ctypes under the kernel
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tests/conformance/runner.py \
+            --wasmos target/release/wasmos \
+            --suite tests/conformance/suite-ctypes.json \
+            --strict-xpass \
+            --quiet-pass \
+            --json-report target/ctypes-report.json
+
+      - name: Upload ctypes report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctypes-report
+          path: target/ctypes-report.json
+          if-no-files-found: ignore
+
   kernel:
     name: Build, lint, test & conformance (${{ matrix.target }})
     runs-on: ${{ matrix.os }}

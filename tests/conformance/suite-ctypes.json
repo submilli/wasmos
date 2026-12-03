@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "name": "wasmos-conformance-python-ctypes",
+  "warmup_argvs": [
+    ["/usr/bin/python3", "-c", "import ctypes, unittest, _ctypes_test"]
+  ],
+  "image_source": {
+    "kind": "fixture-rootfs",
+    "manifest": "crates/kernel/tests/fixtures/manifest.json",
+    "dirs": ["bin", "etc", "lib", "root", "tmp", "usr", "usr/bin", "usr/lib"],
+    "overlays": [
+      {
+        "name": "musl",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/musl@sha256:4724c466d9e35b54718e68661d7a21d03efcaf1c946d9ab1c5f0e2ed34f756af"
+      },
+      {
+        "name": "zlib",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/zlib@sha256:58cdf8564f4974a3903277b9780b61ddefaff5bca78519d9708daa3dd64d7010"
+      },
+      {
+        "name": "bzip2",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/bzip2@sha256:e4bdeb092e39a6aba46756a9e4d33cf92f41b37bba5c3e88ccd7fdb8e38fe62e"
+      },
+      {
+        "name": "xz",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/xz@sha256:bdee5799be18d5a5fc9fabb8c9bd8b3f713d203d2bc001d290678d2c35cb32a7"
+      },
+      {
+        "name": "sqlite",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/sqlite@sha256:96b943df293d7feb273d68f2d5fce2e2af9693a022c3d59040df3b18fa57a7c4"
+      },
+      {
+        "name": "openssl",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/openssl@sha256:a2901579e9fcef37378ec0b05b15af84ce470d9e10f954299ce08cd48cba453c"
+      },
+      {
+        "name": "ncurses",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/ncurses@sha256:96af6cc28da5f3cbb1b0406df28394a4b92bbebb27177b24554f1c300a2ea24e"
+      },
+      {
+        "name": "libffi",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/libffi@sha256:1dbf6a58fc12f7e332774b2ad37a8526f9ca303ce03fcbe0138c106c48cbee91"
+      },
+      {
+        "name": "python",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/python@sha256:71c4e296771f3492731f38e34b40e2b977283c62d25eecd46a46b350971cc6f0"
+      },
+      {
+        "name": "python-ctypes-tests",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/python-ctypes-tests@sha256:a5d5d6a3867b7e1860753e665061797e1c8620704e1d4987ca21b2459caeb949"
+      }
+    ]
+  },
+  "discover": [
+    {
+      "kind": "python-ctypes-tests",
+      "timeout": 300,
+      "memory": "1g"
+    }
+  ]
+}

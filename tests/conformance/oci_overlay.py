@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import subprocess
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -31,13 +32,19 @@ def _sha256_file(path: pathlib.Path) -> str:
     return f"sha256:{h.hexdigest()}"
 
 
-def _parse_oci_ref(ref: str) -> tuple[str, str, str]:
-    """Parse `registry/org/name@sha256:...` into `(registry, repo, digest)`."""
-    if "@sha256:" not in ref:
+def _parse_oci_ref(ref: str, allow_tag: bool = False) -> tuple[str, str, str]:
+    """Parse `registry/org/name@sha256:...` into `(registry, repo, digest)`.
+
+    With `allow_tag`, `registry/org/name:tag` is accepted too, and the third value is the tag.
+    """
+    if "@sha256:" in ref:
+        repo_part, digest = ref.split("@", 1)
+    elif allow_tag and ":" in ref.rsplit("/", 1)[-1]:
+        repo_part, digest = ref.rsplit(":", 1)
+    else:
         raise SystemExit(
             f"OCI overlay reference `{ref}` must be pinned by digest (`@sha256:...`)"
         )
-    repo_part, digest = ref.split("@", 1)
     parts = repo_part.split("/", 1)
     if len(parts) != 2:
         raise SystemExit(f"Invalid OCI overlay reference: `{ref}`")
@@ -154,6 +161,32 @@ def fetch_oci_overlay(
     return cached_tgz, manifest_digest
 
 
+def resolve_tag(ref: str) -> str:
+    """The digest-pinned form of `registry/org/name:tag`, as the registry answers now.
+
+    For a package version the suite names before it is published: once it is, put the digest
+    the runner prints in the suite instead.
+    """
+    registry, repo, tag = _parse_oci_ref(ref, allow_tag=True)
+    if tag.startswith("sha256:"):
+        return ref
+    try:
+        token = _bearer_token(registry, repo)
+    except RuntimeError as exc:
+        # The registry refuses a token for a repository that does not exist yet.
+        raise SystemExit(f"OCI overlay `{ref}` is not published, or not public ({exc})") from exc
+    req = urllib.request.Request(f"https://{registry}/v2/{repo}/manifests/{tag}")
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Accept", OCI_MANIFEST_ACCEPT)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw_manifest = resp.read()
+    except urllib.error.HTTPError as exc:
+        why = "is not published" if exc.code == 404 else "could not be resolved"
+        raise SystemExit(f"OCI overlay `{ref}` {why} (HTTP {exc.code})") from exc
+    return f"{registry}/{repo}@sha256:{hashlib.sha256(raw_manifest).hexdigest()}"
+
+
 def fetch_url_archive(
     name: str,
     urls: list[str],
@@ -211,5 +244,7 @@ def resolve_overlay(
         sha = str(overlay_spec["sha256"])
         return fetch_url_archive(name, urls, sha, cache_dir)
     ref = str(overlay_spec["reference"])
+    if overlay_spec.get("allow_tag"):
+        ref = resolve_tag(ref)
     expected_abi = int(overlay_spec.get("abi", 2))
     return fetch_oci_overlay(ref, cache_dir, expected_abi=expected_abi)

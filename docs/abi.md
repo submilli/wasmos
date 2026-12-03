@@ -655,6 +655,21 @@ On a call out:
 
 For scalar prototypes this is the RISC-V LP64D convention, so an unmodified riscv64 code generator works. That is why a ninth floating-point parameter goes to an integer register before it goes to the stack: LP64D does so. Aggregates passed by value and variadic arguments follow the Wasm C ABI instead: by pointer, and through an argument buffer. A code generator ported to this target has to produce that.
 
+What that means for a C prototype, as the compiler lowers it (libffi's port is the first to implement all of it):
+
+| In the C prototype | In the Wasm signature, and so in the registers |
+|---|---|
+| a struct, union or `_Complex` value as a parameter | one pointer. The caller makes a copy and passes its address; the callee may change it. |
+| a struct or union whose only member is one scalar, at any depth of nesting | that scalar |
+| a struct with no members | nothing |
+| `long double` as a parameter | two `i64`: the low half, then the high half |
+| a struct, union, `_Complex` or `long double` result | no result. The caller passes the address for it as an extra first parameter. A struct with one scalar member is returned as that scalar. |
+| the arguments after the last named parameter of a variadic function | one pointer, after the named parameters, to a buffer that holds them in order |
+
+- **In the argument buffer** each argument is aligned to its own alignment and to at least 4. An integer narrower than 32 bits takes 4 bytes, a `float` is passed as a `double` as C promotes it, a `long double` takes 16 bytes aligned to 16, and an aggregate is 8 bytes: a pointer to a copy. A struct with one scalar member lies there as that scalar, not promoted.
+- **A call with no variadic arguments** still passes the pointer, to 16 zero bytes, never null ([section 3](#3-address-space)).
+- **Narrow integers** are extended to 32 bits by whoever produces them: the caller for a parameter, the callee for a result.
+
 ### 12.3 Jumps below `DYN_BASE`
 
 RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `jalr`, `c.jr` or `c.jalr`. A `jal` or a branch whose target is below `DYN_BASE` has the same effect.
@@ -803,7 +818,7 @@ At `execve` the kernel loads the main program and, breadth first, every library 
 - **Handles.** 1 is the main program. `SYS_dlsym` also accepts `RTLD_DEFAULT` (0) and `RTLD_NEXT` (−1).
 - **`SYS_dlclose` never unloads.** It checks the handle and returns. Constructors run once and destructors run at exit.
 - **The constructor buffer** is an array of 8-byte words. The kernel writes the number of constructors to word 0 and their function pointers to the following words, in the order libc must call them.
-- **The error buffer** receives a NUL-terminated message when the call fails.
+- **The error buffer** receives a NUL-terminated message when the call fails. That includes a path the kernel cannot use as a name: file names are UTF-8, so a path that is not names no file, and the message reports it as missing with its bytes as given.
 - **`SYS_dlsym`** writes the symbol's value to the result address: a data address, or a function pointer.
 
 ---

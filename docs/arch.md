@@ -613,6 +613,8 @@ This requires the Wasm frames above the gate to be instrumented. Treating every 
 
 A recipe in the fourth class has two fixes: link with the flag, or stop calling `fork` by spawning through `posix_spawn`.
 
+**The flag is per module, and one module without it is enough for the refusal.** What the packages do (M4-14): `libffi.so` and Python are linked with it, at the cost in the table above (libffi: 19 → 22 instrumented functions). `libc.so` is not: the flag takes it from 338 to 524 instrumented functions of 1,856, the added ones are those that call through a pointer, stdio among them, and `fprintf` and `snprintf` became 45% to 100% slower in a measurement. Every dynamically linked program would pay that for a `fork` under generated code, so such a `fork` is `ENOSYS` in a dynamically linked program unless its image carries a `libc.so` linked with the flag. A statically linked program decides for itself with its own link.
+
 ### 8.8 Code changes
 
 JITs patch code in place and commonly use writable-and-executable mappings.
@@ -645,6 +647,13 @@ The interpreter keeps code decoded between calls, in a **decode cache** (`run_ca
 - **A translating tier is later work.** Cold RV64 code always starts in the interpreter (skipping one-shot Sparkplug init functions, unused Ignition handlers, and cold deopt paths) with a low hotness threshold (e.g. 16–64 hits, or backward loop branches). While interpreting, a trace recorder captures multi-block hot traces / loop regions (capped at a few hundred instructions) so that register allocation stays in host hardware registers across the loop instead of spilling at every basic-block boundary. Two compilation targets are kept open for M4-16: (1) translating hot traces to Wasm modules (zero extra TCB, heavier per-module instantiation cost, heavier still for whole executables, which are now translated ahead of time without it, see [8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) or (2) translating hot traces directly to Cranelift IR via `cranelift-codegen` into a reusable `hostmem` code slab keyed by `pc -> CompiledTrace` (fast compile & invalidation, no Wasmtime Store module bloat, explicit bounds/epoch checks). In both designs, CPU state is explicit at trace exits so preemption, `ecall`, invalidation (`riscv_flush_icache`/`fence.i`/`mprotect`), and `fork` keep working through the same dispatcher. Nothing in M4 depends on it.
 
 Guest libraries that generate code (libffi, JITs) need an "emit RV64" build flavour, because their native riscv64 ports assume the whole program is RISC-V code.
+
+**libffi is the first (M4-14), and its port is small because the bridge does the work.** It is not the riscv64 port with a switch; it is about 80 instructions of RV64 and the marshalling in C.
+
+- `ffi_call` fills the LP64D registers and stack slots and calls one RV64 stub that loads them and jumps to the target. The kernel reads the arguments by the target's own signature ([8.5](#85-calls-out-and-syscalls)), so libffi needs no table of signatures and calls any prototype.
+- A closure is a 24-byte trampoline that jumps to a shared entry; the entry saves the argument registers and calls out to a WebAssembly function of libffi.
+- What the port had to write is the lowering of C prototypes to scalars: aggregates, `long double`, variadic arguments (`abi.md` 12.2).
+- A call through the stub costs about 1 µs against 10 ns for a function pointer. Python's `ctypes` runs on it, and CPython's `test_ctypes` is a CI job (`tests/conformance/suite-ctypes.json`).
 
 ### 8.11 Runtimes whose interpreter is generated code: V8
 

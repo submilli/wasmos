@@ -33,6 +33,8 @@ pub mod timers;
 #[cfg(test)]
 mod clone_tests;
 #[cfg(test)]
+mod dlopen_name_tests;
+#[cfg(test)]
 mod fork_fb_tests;
 #[cfg(test)]
 mod fork_refusal_tests;

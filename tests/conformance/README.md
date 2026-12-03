@@ -22,6 +22,10 @@ This directory holds the guest conformance runner, suite definitions, tracked kn
    - `busybox-tests` (upstream BusyBox 1.37.0 applet test suite across all 71 enabled applets)
    - `bash-tests` (20-suite subset of upstream GNU Bash 5.3 `tests/` covering pipelines, subshells, command substitution, coprocesses, process substitution, variable FD redirections, traps, and functions)
 
+3. **Python `ctypes` suite (`suite-ctypes.json`)** — CPython's `test_ctypes`, one case per test module (`ctypes/*`), on a root built only from packages: `musl`, the libraries CPython links, `libffi`, `python`, and `python-ctypes-tests` (the tests, `_ctypes_test`, a runner, and the list of tests left out with their reasons). Every call through `ctypes` and every callback runs RV64 code under the kernel's interpreter (`docs/abi.md` §12, plan issue M4-14). It has its own CI job, `python-ctypes`, on a release build.
+
+   An overlay with `"allow_tag": true` may name a package version by tag (`ghcr.io/wasmos-pkgs/libffi:v2-3.8.2-r1`). The runner asks the registry for its digest, verifies the download against it, and prints it. This is for a version a suite names before it is published; replace the tag with the printed digest afterwards. No committed suite uses it.
+
 ## Running locally
 
 Core offline suite:
@@ -38,6 +42,17 @@ python3 tests/conformance/runner.py \
   --wasmos target/debug/wasmos \
   --suite tests/conformance/suite-full.json
 ```
+
+The `ctypes` suite, on a release build (a debug build works but is several times slower):
+
+```sh
+cargo build --release -p wasmos-cli --bin wasmos
+python3 tests/conformance/runner.py \
+  --wasmos target/release/wasmos \
+  --suite tests/conformance/suite-ctypes.json
+```
+
+To run it against packages built locally in the packages repository, give each one with `--overlay`: `--overlay libffi=.../libffi-v2-3.8.2-r1.tar.gz --overlay python=... --overlay python-ctypes-tests=...`.
 
 Useful options:
 
@@ -64,5 +79,6 @@ In GitHub Actions, `.github/workflows/aarch64-reference.yml` runs this natively 
 - [`oci_overlay.py`](oci_overlay.py) — digest-verified OCI v1.1 overlay fetcher and disk cache.
 - [`suite.json`](suite.json) — offline core + focused + postlink protocol suite.
 - [`suite-full.json`](suite-full.json) — full M0-17 suite extending `suite.json` with `musl`, `busybox`, `libc-test`, and `busybox-tests`.
+- [`suite-ctypes.json`](suite-ctypes.json) — CPython `test_ctypes` over `libffi`'s RV64 code, from packages only.
 - [`known-failures.json`](known-failures.json) — tracked list of expected failures (`XFAIL`) with root cause and milestone reference.
 - [`gen-aarch64-reference.py`](gen-aarch64-reference.py) — generates/verifies canonical `aarch64-linux-musl` expectations.

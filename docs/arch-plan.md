@@ -151,8 +151,8 @@ Last updated: 2026-12-03. This is the only place status is recorded.
 | M4-11 | Exceptions across interpreter frames | S | Fable 5.2 | M4-08 | `done` |
 | M4-12 | Decode cache | M | Opus 5.5 | M4-07 | `done` |
 | M4-13 | Differential testing and fuzzing | M | Opus 5.5 | M4-05 | `waiting` |
-| M4-14 | First consumer: libffi | L | Fable 5.2 | M4-10 | `ready` |
-| M4-15 | Second consumer and benchmarks | M | Opus 5.5 | M4-14 | `waiting` |
+| M4-14 | First consumer: libffi | L | Fable 5.2 | M4-10 | `done` |
+| M4-15 | Second consumer and benchmarks | M | Opus 5.5 | M4-14 | `ready` |
 | M4-16 | Translating tier: design note | S | Fable 5.2 | M4-15 | `waiting` |
 | M4-17 | JavaScript runtime strategy | S | Fable 5.2 | M4-08 | `ready` |
 | M4-18 | RISC-V executables, translated ahead of time | L | Fable 5.2 | M3-04 | `done` |
@@ -1118,10 +1118,57 @@ Repo: P · Depends: M4-10 · Model: Fable 5.2
 - **Do:** Port libffi with RV64 closure trampolines and an RV64 `ffi_call`, following the bridge convention. Enable Python `ctypes`.
 - **Since M4-10:** a `fork` under a closure or under `ffi_call` works only if every loaded module has `DYNCALL_MAY_FORK`, libc included; otherwise it is `ENOSYS` and logged (arch §8.7). Whether `libc.so`, `libffi` and `libpython` are linked with `--dyncall-may-fork` is a decision for their recipes. For Python the flag costs almost nothing (arch §8.7, [P3]).
 - **Done when:** the `ctypes` test subset passes under the kernel.
+- **Outcome:** done on 2026-12-03, with libffi 3.8.2 and CPython 3.13.2. CPython's `test_ctypes` passes under the kernel: 56 modules, 511 tests, 472 passed and 39 skipped. Of the skipped, 25 are for Windows, macOS or Android, 9 skip themselves (no compiler, no OpenGL, 2 GiB of memory, `_testbuffer`, a libc that is not `libc.so.6`, two that CPython disables), and 5 are left out by the test package, each with its reason (below). The kernel changed in one place, a `dlerror` text; the rest is in the packages repository.
+  - **`ffi_call` is one RV64 function for every signature.** `ffi_call` puts the arguments where LP64D has them, in a `struct rv64_call` (the target, `a0`–`a7`, `fa0`–`fa7`, the stack slots), and calls the **call stub**: 43 instructions that copy the stack slots, load the registers, `jalr` to the target and store `a0` and `fa0` back. The stub is entered through one gate (`dyncall_v_j`). When the target is a function-table entry the kernel takes the arguments by the function's own signature (`abi.md` §12.3), so no signature has to be known when libffi is built.
+    - The port it replaces called through a table generated for 4,465 signatures and had no closures. `libffi.so` went from 921,876 bytes and 4,465 gate imports to 37,217 bytes and 3.
+    - **A prototype that does not match the function no longer traps.** The callee gets what the registers hold, as on other machines. `test_ctypes` calls `atan2(double, double)` with a struct of two doubles; that returns a wrong number here instead of ending the process.
+  - **A closure is 24 bytes of RV64 code** in memory from libffi's own allocator (`closures.c`, unchanged: `mmap` with `PROT_EXEC`): `auipc t1, 0`, `ld t2, 16(t1)`, `jr t2`, and the address of the **closure entry**. The entry saves `a0`–`a7` and `fa0`–`fa7` in a frame whose integer part ends where the caller's stack arguments begin, calls out to `ffi_closure_inner` (WebAssembly; its table index is a literal in the code page) and loads the result. The stubs are one read-and-execute page per process, mapped on first use.
+  - **The toolchain has no RISC-V assembler,** so the recipe encodes the 80 words itself (`packages/libffi/rv64_stubs.py`, also the source of the offsets the C code asserts). `tests/test_libffi_rv64_stubs.py` in the packages repository compares every word with what LLVM's assembler gave for the same source.
+  - **What goes in the registers is the WebAssembly C ABI lowered to scalars,** which is the part a port has to write and `abi.md` §12.2 only named. It is spelled out there now: aggregates by pointer to a copy, a struct with one scalar member as that scalar, `long double` as two halves and returned through a pointer, `_Complex` as an aggregate, and variadic arguments through one pointer to a buffer with its own layout. Each rule was read off what clang emits before it was written.
+  - **Cost, release build on Apple silicon:** a call through a function pointer is 10–11 ns; `ffi_call` of the same function about 0.95 µs; a call of a closure about 0.9 µs; `ffi_call` of a closure 1.3 µs. Most of it is entering the interpreter and leaving it for the callee. A table of common signatures in front of the stub would make those calls fast again and bring the trap on a wrong prototype back for them; it was left out, and M4-15 measures the gate.
+  - **Decided here: `--dyncall-may-fork` for libffi and Python, not for `libc.so`.**
+
+    | Module | Instrumented functions without → with | Code without → with |
+    |---|---:|---|
+    | `libffi.so` | 19 → 22 | 29.5 KB → 30.9 KB |
+    | Python 3.13: `libpython`, the executable, 55 extension modules | 8,437 → 8,496 of 10,016 | 10.36 MB → 10.40 MB |
+    | `libc.so` | 338 → 524 of 1,856 | 550 KB → 626 KB |
+
+    - For `libc.so` the functions it adds are the ones that call through a pointer, and stdio is among them: with the flag `fprintf` took 45–50% longer, `snprintf` 65–100%, `fputc` about 30%, `qsort` and `bsearch` up to 35% (a 0.2.12 `libc.a` linked both ways, minimum of five runs on a busy machine; the direction is not in doubt, the exact numbers are). Every dynamically linked program would pay that.
+    - So with the published packages a `fork` under a `ctypes` call or inside a callback is `ENOSYS`, and the kernel's log names `/lib/libc.so` as the one module without the flag. `subprocess` and `os.fork()` outside a callback are unaffected. With a `libc.so` linked with the flag in the same image, `libc.fork()` called through `ctypes` and `os.fork()` in a `qsort` callback both work, parent and child. An image that needs this ships such a libc; the toolchain's default stays without.
+  - **The kernel change: `dlopen` of a name that is not UTF-8 left `dlerror` empty.** The kernel's names are UTF-8, the read of the name failed with `EINVAL` before any text was written, and libc reported "Dynamic loading failed". `test_ctypes` opens `missing\xff.so` and looks for the name in the message. `SYS_dlopen` now writes "Error loading shared library *name*: No such file or directory" with the bytes as given (`write_dl_path_err`, `GuestMem::read_cstr_bytes_bounded`); 3 unit tests in `syscall/dlopen_name_tests.rs`.
+  - **Packages** (`wasmos-packages`):
+    - `libffi` r1: the port (`wasm64_ffi.c`, `ffitarget.h`, `rv64_stubs.py`).
+    - `python` r4, `python3.12` r4, `python3.14` r3: `_ctypes` is built and required. `ctypes.util.find_library` asks `ldconfig`, `gcc` and `ld`, none of which an image has, so it got a last resort that reads the library directories (`packages/python/ctypes_wasmos.py`; `m`, `pthread`, `dl` and the like are libc, as in musl).
+    - `pip`, `pip3.12`, `pip3.14` r1: they installed a pure-Python stand-in over the standard library's `ctypes/__init__.py`, which would have replaced the real one. Removed; `pip --version`, `pip list` and `pip debug` run with the real module.
+    - `python-ctypes-tests` (new): `test_ctypes`, `test.support`, `_ctypes_test`, a runner for one test module, and a manifest with the modules and the tests left out. A name there that no test has makes the runner fail, so the list cannot go stale. Left out: one test that runs `gcc`, one that needs `_testcapi`, and the three that pass a struct of two doubles to `atan2`, which need a C ABI that passes such a struct in two float registers.
+  - **Verification beyond `test_ctypes`**, all under the kernel:
+    - libffi's own testsuite: all 238 programs of `libffi.call`, `closures`, `complex` and `threads` except one that is for PowerPC, and their 105 expected-output patterns; the 161 ABI tests of `libffi.bhaible` (81 calls, 80 callbacks).
+    - Two programs beside the recipe. `rv64_frames.c`: `fork` under `ffi_call`, in a closure, and in a closure under `ffi_call` (parent and child right with the flag, `ENOSYS` and logged without); `qsort` with a closure as comparator; 1,000 `longjmp`s across two levels of RV64 frames; calls with a wrong prototype; `snprintf` through `ffi_prep_cif_var`; 8,000 closures made and called on four threads. `int_results.c`: libffi's rule that an integer result fills the whole `ffi_arg`.
+    - `packages/libffi/tests/run.py --wasmos <binary>` builds and runs all of the above from the recipe's build directory, 402 programs in about 10 s, and takes another `libffi.a` to test with `--libffi`.
+    - `test_ctypes` of 3.12.16 (54 modules) and of 3.14.10 (58 modules, less the six tests under "found" below), each against its own package.
+    - **Deliberate breaks of the port:**
+
+      | Break | libffi tests failing (of 238 + 161) | `test_ctypes` modules failing |
+      |---|---|---|
+      | a single not NaN-boxed | 20 + 35 | 3 |
+      | a ninth float argument put on the stack, not in an integer register | 5 + 9 | not run |
+      | a struct passed without copying it | 8 + 0 | 2 |
+      | variadic arguments passed like fixed ones | 11 + 0 | 1 |
+      | a closure reading a ninth float from the float registers | 4 + 5 | 0 |
+      | an integer result not extended to its type | 0 + 0; `int_results.c` fails | not run |
+
+    - **Not caught by the CI job:** the closure reading a ninth float, since `test_ctypes` has no callback with nine floats. The two marked "not run" were not tried against it; `ctypes` reads a result at its own width, so the last one would not show there either. libffi's testsuite is not in CI: it is `run.py` above, run by hand after a change to the port.
+    - **The kernel fix taken out:** all 3 unit tests fail, and `test_dlerror` with them.
+  - **Found, not fixed, both in Python 3.14 only and neither about `ctypes`:**
+    - **Deep recursion in C ends the process:** `SIGSEGV`, "call stack exhausted", where 3.13 raises `RecursionError`. `json.loads("[" * 200000)` and `repr` of a deeply nested list do it, with no `ctypes` involved; recursion in Python code is still caught. Not looked into further. The likely cause: 3.14 bounds C recursion by the stack pointer instead of a count, the stack pointer it sees is the one in linear memory, and the engine's own stack runs out first. Four tests of `test_as_parameter`.
+    - **`dl_iterate_phdr` lists only the main program,** so 3.14's new `ctypes.util.dllist()` does. Two tests of `test_dllist`.
+  - **CI:** the `python-ctypes` job builds a release `wasmos` and runs `tests/conformance/suite-ctypes.json`: a root made only from packages, and a new `discover` kind, `python-ctypes-tests`, with one case per test module (about 27 s with six jobs here). Every overlay is pinned by digest, and the suite passes against the published packages (`libffi` r1, `python` r4 and `python-ctypes-tests` r0 from `wasmos-packages` `acb0a7e`). An overlay may also name a version by tag, with `"allow_tag": true`, for a suite written before its package is published: the runner resolves the tag to a digest, verifies against it and prints it. `--overlay name=<tarball>` runs a package built locally instead.
 
 ### M4-15 · Second consumer and benchmarks `M`
 Repo: P · Depends: M4-14 · Model: Opus 5.5
 - **Do:** Port one code generator (`tcc -run` or PCRE2's JIT). Record interpreter throughput and gate overhead.
+- **Since M4-14:** libffi is the baseline for the gate: a call through its RV64 stub costs about 0.95 µs against 10 ns for a function pointer, nearly all of it entering and leaving the interpreter, and M4-14 left a fast path out until this is measured. A code generator passes aggregates and variadic arguments by the rules now listed in `abi.md` §12.2. `libc.so` is not linked with `--dyncall-may-fork`, so a `fork` under generated code is `ENOSYS` in a dynamically linked program. For a test payload, `python-ctypes-tests` and `tests/conformance/suite-ctypes.json` are the pattern: a package with the tests and a manifest, a `discover` kind in the runner, a CI job of its own.
 - **Done when:** results are published with the port.
 
 ### M4-16 · Translating tier: design note `S`
