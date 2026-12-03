@@ -11,7 +11,7 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rv64_dyncall::asm::{ECALL, addi, j_type, li};
+use rv64_dyncall::asm::{addi, j_type, li};
 use rv64_dyncall::{A0, CODE, Code, EBREAK, Guest, RET, RW, RX, T0, V, add, jalr, ld, sd};
 use support::{
     Arg, BaseImage, NetworkConfig, PAGE_SIZE, RunOutput, TargetHeader, VmInputEvent, VmRunConfig,
@@ -118,12 +118,9 @@ fn a_target_that_is_not_rv64_code_is_sigsegv() {
 #[test]
 fn leaving_the_code_any_other_way_than_by_the_sentinel_ends_the_process() {
     assert_eq!(dies(guest_calling(&[EBREAK], None), SIGTRAP), None);
-    // A jump to address 0.
+    // A jump to address 0. Any other value below `DYN_BASE` is a call of a table entry, and
+    // an `ecall` is a system call: `rv64_dyncall_out.rs` and `rv64_dyncall_ecall.rs`.
     assert_eq!(dies(guest_calling(&[jalr(0, 0)], None), SIGSEGV), Some(0));
-    // Calls out to table entries and system calls come with M4-08; until then they are an
-    // illegal instruction, not something that silently does nothing.
-    assert_eq!(dies(guest_calling(&[addi(T0, 0, 2), jalr(1, T0)], None), SIGILL), None);
-    assert_eq!(dies(guest_calling(&[ECALL, RET], None), SIGILL), None);
 }
 
 #[test]

@@ -131,7 +131,7 @@ An import from `submilli` or `linux` that this document does not define makes ex
 
 - `_start` comes from the C start file and is exported by the main program. The other two functions are defined by libc and exported by the module that contains it.
 - In a position-independent module `__stack_pointer` and the table are imports, not exports ([13.1](#131-module-requirements)).
-- The kernel calls only these three functions and the linker-generated functions of [section 13](#13-dynamic-linking). It never calls a function through the table. **v2:** the export `__submilli_signal_deliver` no longer exists.
+- The kernel calls only these three functions and the linker-generated functions of [section 13](#13-dynamic-linking). It calls a function through the table only for RV64 code that jumps to its index ([12.3](#123-jumps-below-dyn_base)), which is what the export of the table is for. **v2:** the export `__submilli_signal_deliver` no longer exists.
 
 ---
 
@@ -375,6 +375,8 @@ A function is instrumented when it can reach one of these, directly or through o
 | a signal handler is running | `sig_depth` is not zero. The frames below a handler were interrupted at a poll, which is not a `fork` call site. **v2.** |
 | RV64 frames are on the stack and some loaded module lacks `DYNCALL_MAY_FORK` | the kernel tracks RV64 activations. **v2.** |
 
+**Not yet:** `fork` with RV64 frames on the stack is refused whether or not the modules have `DYNCALL_MAY_FORK`, until the kernel saves those frames (`arch-plan.md` M4-10).
+
 `vfork` is `fork`. A program that only needs to start another program should use `posix_spawn`, which has none of these limits.
 
 ---
@@ -532,7 +534,7 @@ Rules:
 
 ### 10.4 The alternate stack
 
-`sigaltstack` works as on Linux. The kernel decides whether the thread is on its alternate stack by comparing a stack pointer with the registered range: the `sp` passed to `SYS_sigdeliver` during delivery, and the thread's `__stack_pointer` global inside `sigaltstack` itself. No counter is involved, so a `siglongjmp` off the alternate stack leaves nothing stale.
+`sigaltstack` works as on Linux. The kernel decides whether the thread is on its alternate stack by comparing a stack pointer with the registered range: the `sp` passed to `SYS_sigdeliver` during delivery, and the thread's `__stack_pointer` global inside `sigaltstack` itself (for an `ecall` of RV64 code, the code's `sp`: [12.4](#124-system-calls-from-rv64-code)). No counter is involved, so a `siglongjmp` off the alternate stack leaves nothing stale.
 
 ### 10.5 Structures and constants
 
@@ -626,11 +628,11 @@ typedef struct __ucontext {         /* 232 bytes */
 - `postlink` recognises the gates it wrote, so running it on its own output changes nothing.
 - **The kernel binds an import by its type**, not by its name: the last parameter is the target, the ones before it and the result are bridged as [12.2](#122-the-bridge-convention) says. An import whose type has no bridge ends the process with `SIGILL` when it is called; `postlink` writes none.
 - **A call through the import** runs the code at the target until it returns to the sentinel. The low bit of the target is dropped, as `jalr` does. A target below `DYN_BASE` is `SIGSEGV`: a gate never passes one, and nothing there is executable.
-- **Calls into RV64 code nest**, once the code can call back out ([12.3](#123-jumps-below-dyn_base)). A thread may have 128 of them at a time; one more is `SIGSEGV`.
+- **Calls into RV64 code nest**, because the code can call back out ([12.3](#123-jumps-below-dyn_base)). A thread may have 128 of them at a time; one more is `SIGSEGV`.
 
 ### 12.2 The bridge convention
 
-The bridge is defined on Wasm signatures, in both directions.
+The bridge is defined on Wasm signatures, in both directions: a call from WebAssembly into RV64 code ([12.1](#121-the-gate)), and a call from RV64 code to a WebAssembly function ([12.3](#123-jumps-below-dyn_base)). The table is written for a call into RV64 code; a call out has the same places, and the notes below it say what the kernel reads and writes there.
 
 | Item | Rule |
 |---|---|
@@ -642,35 +644,47 @@ The bridge is defined on Wasm signatures, in both directions.
 | `ra` on entry | 1, the **return sentinel** |
 | other registers on entry | zero. The floating-point control register is zero: round to nearest, no flags. |
 
+On a call out:
+
+- **A 32-bit argument is the low half** of its integer register or stack slot. What is above it is not looked at: the caller need not have sign-extended an integer, and LP64D leaves the upper half of a single passed there undefined.
+- **A single in a float register** that is not NaN-boxed is the canonical NaN, as for a result.
+- **The result** is written as an argument is on the way in: a 32-bit integer sign-extended in `a0`, a single NaN-boxed in `fa0`. A function without a result leaves both registers as they were.
+- **The callee's `__stack_pointer`** is the code's `sp`, rounded down to a multiple of 16, so its frames are below everything the code has on the stack. When the callee has returned, `__stack_pointer` is again what the WebAssembly caller of the code left in it.
+
 For scalar prototypes this is the RISC-V LP64D convention, so an unmodified riscv64 code generator works. That is why a ninth floating-point parameter goes to an integer register before it goes to the stack: LP64D does so. Aggregates passed by value and variadic arguments follow the Wasm C ABI instead: by pointer, and through an argument buffer. A code generator ported to this target has to produce that.
 
 ### 12.3 Jumps below `DYN_BASE`
 
-RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `jalr`, `c.jr` or `c.jalr`.
+RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `jalr`, `c.jr` or `c.jalr`. A `jal` or a branch whose target is below `DYN_BASE` has the same effect.
 
 - **The low bit of such a target is kept.** RISC-V clears the low bit of every `jalr` target. Here that happens only when the target is at or above `DYN_BASE`. Below it, the value is a function-table index or the sentinel and is used as computed, so odd indices are callable.
 
 | Target | Effect |
 |---|---|
 | 1 | return to the Wasm caller, with the result in `a0` or `fa0` |
-| a table index holding a function | call that function, with arguments taken from the registers according to its signature. Execution then continues at the address in `ra`, with the result in `a0` or `fa0`, exactly as if the callee had executed `ret`. |
+| a table index holding a function | call that function, with arguments taken from the registers and the stack according to its signature ([12.2](#122-the-bridge-convention)). Execution then continues at the address in `ra`, with the result in `a0` or `fa0`, exactly as if the callee had executed `ret`. |
 | 0, an empty slot, or beyond the table | `SIGSEGV` |
 | a function whose signature has no bridge | `SIGILL` |
 
+- **The table** is the function table of the process: the one a statically linked module exports, or the one a position-independent module imports. In a module with neither, every index is beyond the table.
+- **A jump that leaves `ra` alone is a tail call.** With the sentinel still in `ra`, the function's result is returned to the WebAssembly caller of the code.
 - Across a call out, the callee-saved registers and `sp` are preserved. The other registers are undefined afterwards.
+- **A call out is a nested entry into WebAssembly.** It counts against the same bound as calls into RV64 code ([12.1](#121-the-gate)): code and functions that call each other without end reach it, and the process ends with `SIGSEGV`. A trap in the callee ends the process as it would without RV64 code in between.
+- Stack parameters that are not in readable memory are `SIGSEGV`.
 - Fetching an instruction from memory that is not executable is `SIGSEGV`. So is a load from memory that is not readable and a store to memory that is not writable; the code's own pages are writable only if it mapped them so.
 - An instruction outside the supported set is `SIGILL`, `ebreak` is `SIGTRAP`, and an `lr`, `sc` or `amo*` at an address that is not a multiple of its size is `SIGBUS`.
 - These signals always take their default action ([10.1](#101-what-the-kernel-does-itself)): the process ends, and no handler runs.
-- RV64 code does not keep the CPU. A loop that never returns is preempted like any other code, and `SIGKILL` ends it.
-- **Until the kernel has calls out and system calls** (`arch-plan.md` M4-08), a jump to a table index and an `ecall` ([12.4](#124-system-calls-from-rv64-code)) end the process with `SIGILL`.
+- RV64 code does not keep the CPU. A loop that never returns is preempted like any other code, and `SIGKILL` ends it. That holds for a loop that only calls out or only makes system calls too.
 
 ### 12.4 System calls from RV64 code
 
-`ecall` takes the syscall number from `a7` and arguments from `a0` to `a5`, and returns in `a0`. The numbers are the same table as [section 5](#5-system-calls).
+`ecall` takes the syscall number from `a7` and arguments from `a0` to `a5`, and returns in `a0`. No other register changes. The numbers are the same table as [section 5](#5-system-calls), and the call is the one `linux.SYS__syscall` makes with that number: it blocks, ends the thread or the process, and fails as that one does.
 
 - The imports of [5.3](#53-imports-that-are-not-linux-syscalls) have no number and cannot be called.
-- The restart code is handled inside the kernel; RV64 code never sees it.
-- `clone` without `CLONE_VM` forks, subject to [8.3](#83-when-fork-is-refused).
+- The number is all 64 bits of `a7`. One the table does not have returns `-ENOSYS`.
+- The restart code is handled inside the kernel; RV64 code never sees it. **Not yet:** no signal handler runs inside RV64 code (`arch-plan.md` M4-09), so a call a signal interrupts returns `-EINTR`, also where the handler has `SA_RESTART`. The handler runs when the code has returned to WebAssembly.
+- `sigaltstack` compares the code's `sp` with the alternate stack, not the `__stack_pointer` of the WebAssembly code that called it ([10.4](#104-the-alternate-stack)).
+- `clone` without `CLONE_VM` forks, subject to [8.3](#83-when-fork-is-refused), which for now refuses it.
 
 ### 12.5 What RV64 code sees
 

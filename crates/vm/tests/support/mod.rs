@@ -206,6 +206,13 @@ impl WasmProg {
         def_offset
     }
 
+    /// Adds a helper function to the function table and returns its table index, which is
+    /// its function pointer. The first is 2: slot 0 is null and slot 1 the return sentinel.
+    pub fn add_table_func(&mut self, params: &[u8], results: &[u8], locals: &[(u32, u8)], body: Vec<u8>) -> u64 {
+        let _ = self.add_helper_func(params, results, locals, body, true);
+        u64::try_from(self.table_funcs.len().saturating_add(1)).unwrap_or(2)
+    }
+
     pub fn add_exported_func(
         &mut self,
         export_name: &'static str,

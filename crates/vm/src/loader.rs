@@ -347,7 +347,7 @@ fn resolve_static_import(
             Ok(Extern::Global(g))
         }
         ExternType::Func(ty) if is_dyncall_import(mod_name, sym_name) => {
-            Ok(Extern::Func(crate::dyncall::bind(&mut *store, ty)))
+            Ok(Extern::Func(crate::dyncall::bind(&mut *store, ty, None)))
         }
         _ => match linker
             .try_get_by_import(&mut *store, imp)

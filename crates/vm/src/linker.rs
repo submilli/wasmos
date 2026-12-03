@@ -335,10 +335,19 @@ fn apply_syscall_control(
     }
 }
 
-/// Executes any syscall via `docs/arch.md` §4.4 & §5.2 (`Done` / `Block` / `Control`).
-fn run_syscall(
+/// The calling thread's `__stack_pointer`, or 0 if it has none.
+fn thread_sp(caller: &mut Caller<'_, StoreData>) -> u64 {
+    let (os, tid) = (Arc::clone(caller.data().os()), caller.data().current_tid());
+    os.thread_stack_pointer(tid)
+        .and_then(|g| g.get(&mut *caller).i64())
+        .map_or(0, i64::cast_unsigned)
+}
+
+/// Executes any syscall via `docs/arch.md` §4.4 & §5.2 (`Done` / `Block` / `Control`). `sp` is
+/// the caller's stack pointer for the one call that asks where its stack is, and 0 otherwise.
+pub(crate) fn run_syscall(
     caller: &mut Caller<'_, StoreData>,
-    needs_sp: bool,
+    sp: u64,
     handler: SyscallHandler,
     call_args: &[u64],
 ) -> wasmtime::Result<i64> {
@@ -349,13 +358,6 @@ fn run_syscall(
     if pid <= 0 {
         return Err(HostTrap::FaultSignal(SIGILL).into());
     }
-    let sp = if needs_sp {
-        os.thread_stack_pointer(tid)
-            .and_then(|g| g.get(&mut *caller).i64())
-            .map_or(0, |v| u64::from_ne_bytes(v.to_ne_bytes()))
-    } else {
-        0
-    };
 
     {
         let mut kernel = lock_caller_kernel(&os)?;
@@ -484,11 +486,14 @@ fn register_syscalls(linker: &mut Linker<StoreData>) -> Result<(), KernelBug> {
                         *slot = val_to_raw_u64(val);
                     }
                     let ret = match dispatch {
-                        SyscallDispatchKind::Static(h) => run_syscall(&mut caller, static_needs_sp, h, &raw)?,
+                        SyscallDispatchKind::Static(h) => {
+                            let sp = if static_needs_sp { thread_sp(&mut caller) } else { 0 };
+                            run_syscall(&mut caller, sp, h, &raw)?
+                        }
                         SyscallDispatchKind::Fallback => {
                             let dyn_nr = u32::try_from(raw.first().copied().unwrap_or(u64::MAX)).unwrap_or(u32::MAX);
-                            let sub_args = raw.get(1..).unwrap_or(&[]);
-                            run_syscall(&mut caller, dyn_nr == nr::SIGALTSTACK, lookup_nr_handler(dyn_nr), sub_args)?
+                            let sp = if dyn_nr == nr::SIGALTSTACK { thread_sp(&mut caller) } else { 0 };
+                            run_syscall(&mut caller, sp, lookup_nr_handler(dyn_nr), raw.get(1..).unwrap_or(&[]))?
                         }
                         SyscallDispatchKind::Backtrace => run_backtrace_import(&mut caller, false, &raw)?,
                         SyscallDispatchKind::BacktraceSymbolize => run_backtrace_import(&mut caller, true, &raw)?,

@@ -145,16 +145,16 @@ Last updated: 2026-12-02. This is the only place status is recorded.
 | M4-05 | Conformance harness | M | Opus 5.5 | M4-01 | `ready` |
 | M4-06 | Executable mappings and identification | S | Opus 5.5 | M3-04 | `done` |
 | M4-07 | Dynamic-call binding | M | Fable 5.2 | M4-01, M4-06, M0-12 | `done` |
-| M4-08 | Calls out and `ecall` | M | Fable 5.2 | M4-07 | `ready` |
-| M4-09 | Preemption and signals in the interpreter | S | Opus 5.5 | M4-08, M0-11 | `waiting` |
-| M4-10 | Fork under interpreter frames | M | Fable 5.2 | M4-08, M3-06 | `waiting` |
-| M4-11 | Exceptions across interpreter frames | S | Fable 5.2 | M4-08 | `waiting` |
+| M4-08 | Calls out and `ecall` | M | Fable 5.2 | M4-07 | `done` |
+| M4-09 | Preemption and signals in the interpreter | S | Opus 5.5 | M4-08, M0-11 | `ready` |
+| M4-10 | Fork under interpreter frames | M | Fable 5.2 | M4-08, M3-06 | `ready` |
+| M4-11 | Exceptions across interpreter frames | S | Fable 5.2 | M4-08 | `ready` |
 | M4-12 | Decode cache | M | Opus 5.5 | M4-07 | `ready` |
 | M4-13 | Differential testing and fuzzing | M | Opus 5.5 | M4-05 | `waiting` |
 | M4-14 | First consumer: libffi | L | Fable 5.2 | M4-10 | `waiting` |
 | M4-15 | Second consumer and benchmarks | M | Opus 5.5 | M4-14 | `waiting` |
 | M4-16 | Translating tier: design note | S | Fable 5.2 | M4-15 | `waiting` |
-| M4-17 | JavaScript runtime strategy | S | Fable 5.2 | M4-08 | `waiting` |
+| M4-17 | JavaScript runtime strategy | S | Fable 5.2 | M4-08 | `ready` |
 | M4-18 | RISC-V executables, translated ahead of time | L | Fable 5.2 | M3-04 | `done` |
 | M4-19 | Signal handlers in RISC-V executables | M | Fable 5.2 | M4-18 | `done` |
 | M4-20 | Threads in RISC-V executables | M | Fable 5.2 | M4-18 | `done` |
@@ -992,20 +992,43 @@ Repo: K · Depends: M4-07 · Model: Fable 5.2
 - **Where it goes, since M4-07:** `crates/vm/src/dyncall/mod.rs` turns `Event::Outside` with any target but the sentinel, and `Event::Ecall`, into `SIGILL` (`stop`). The parameters of a table entry are where `bridge::Signature` puts them; it needs the reverse of `enter` and `leave`. A call out is a nested entry into Wasm, which the engine caps at 128 (`set_max_wasm_entry_depth`), and the interpreter frame above it is already counted in `dyncall_depth`.
 - **Fork before M4-10:** with a call out or an `ecall`, `fork` becomes reachable under an interpreter frame. The kernel refuses it without `DYNCALL_MAY_FORK` (M3-08) and allows it with the flag, but nothing saves the hart until M4-10. Refuse it in both cases until then.
 - **Done when:** RV64 code calls a libc function and issues a blocking syscall.
+- **Outcome:** done on 2026-12-02, in `crates/vm/src/dyncall/`.
+  - **Calls out (`callout.rs`):** a jump to a value below `DYN_BASE` other than 0 and the sentinel calls that function-table entry. The entry's own type gives a `bridge::Signature`, and `Signature::arguments` and `set_result` are the reverse of `enter` and `leave`. The callee runs as a nested entry on the same fiber (`Func::call_on_fiber`), with the thread's `__stack_pointer` at the code's `sp` rounded down to 16 and put back afterwards. The hart then continues at `ra` as a `ret` would, so a jump that left the sentinel there is a tail call. An empty slot or an index beyond the table is `SIGSEGV`, a signature without a bridge `SIGILL`, unreadable stack parameters `SIGSEGV`.
+  - **Which table:** a position-independent module imports its table, so the two places that resolve imports for one (`dylink/batch.rs`, `dylink/fork.rs`) bind its gate imports with the table of the process. A statically linked module exports it (abi §2.5), and the binding takes the export of the module that called the gate, which for a thread is that thread's own instance.
+  - **`ecall` (`mod.rs`):** `a7` and `a0`–`a5` go to `linker::run_syscall` with the handler `SYS__syscall` would pick, so blocking, `exit` and the rest are the existing path. The stack pointer the kernel sees is the hart's, which only `sigaltstack` reads.
+  - **Decided here, and written into abi §12.2–§12.4:**
+    - A 32-bit argument of a call out is the low half of its register or slot, whatever is above it. LP64D leaves the upper half of a single in an integer register undefined, so nothing stricter can be asked of a code generator.
+    - The number of a system call is all of `a7`; one that does not fit the table is `ENOSYS`, not its low half.
+    - The restart code becomes `-EINTR`. The handler has to run before the call is made again, and no handler runs inside RV64 code before M4-09; made again without it the call would return the restart code for ever.
+    - A `jal` or a branch that lands below `DYN_BASE` is a call of that table entry too. The interpreter reports any such program counter the same way, and the specification named only `jalr`.
+  - **`fork`:** the kernel refuses it while a thread has interpreter frames, also when every module has `DYNCALL_MAY_FORK`, with the new reason `ForkRefusalReason::DyncallFramesNotSaved` (`crates/kernel/src/fork_policy.rs`). Two tests of M3-08 expected the fork with the flag to go through under frames that the test itself had counted; they now expect the refusal, and M4-10 turns them back.
+  - **Preemption:** the budget of 16,384 instructions now lasts across events instead of starting again at each one, and a call out or an `ecall` takes 256 from it. Without the first, `ecall; j -4` never reached the end of a budget and kept its vCPU for ever (invariant I1). The second keeps the time between two looks at the slice near what it is for plain instructions: an exit costs far more than one, and without the charge a budget could hold 8,000 system calls.
+  - **Nesting:** each call out is one more host-to-Wasm entry, and each call back in one more interpreter frame. Both are capped at 128 (arch §3.6), so code and a function that call each other without end are `SIGSEGV`; a hundred levels of each return.
+  - **Verification:** 5 new unit tests (`dyncall::bridge`, `dyncall::callout`, `dyncall`), and 16 guest tests in `crates/vm/tests/rv64_dyncall_out.rs`, `rv64_dyncall_ecall.rs` and `rv64_dyncall_dylink.rs`, hand-assembled as in M4-07.
+    - **Calls out:** integers and floats of every type from the registers, with a 32-bit argument whose upper half is not its sign extension and a single that is not boxed; parameters from the stack; the callee's `__stack_pointer` at the code's `sp` and, for an `sp` that is not a multiple of 16, 8 below it; `s0` and `s11` kept across a call; the `__stack_pointer` of the code's caller unchanged afterwards; a tail call; a function pointer handed through RV64 code and called back; a hundred levels of mutual recursion, and recursion without end; an empty slot, an index beyond the table, a module without a table, a function with two results, stack parameters in unmapped memory, a trap in the callee.
+    - **System calls:** `write`, `getpid`, six arguments to `mmap`, an unknown number and one above 32 bits; `nanosleep` for 30 ms, and a `read` of a pipe that blocks until another process writes; `exit_group`; `sigaltstack` with `sp` inside and outside the alternate stack; a `read` of an empty pipe with a signal pending whose handler has `SA_RESTART`, which gives the import the restart code and the `ecall` `-EINTR`; `clone` by `ecall` and `SYS_fork` from a called function, each with and without `DYNCALL_MAY_FORK`; a loop around an `ecall`, and one of calls out, ended by `SIGKILL`.
+    - **A dynamically linked process:** the program and its forked child each call a function of a shared library through RV64 code, by its `GOT.func` slot.
+    - **20 deliberate breaks, 19 caught:** the budget started again at every event (the kill test hangs); the restart code passed on; `sp` not given to the syscall; the number cut to 32 bits; the arguments one register off; `__stack_pointer` not set, not put back, not rounded; the result not extended; a single result not boxed; a single argument not unboxed; no stack parameters; stack slots in the wrong order; the bound table ignored; either `dylink` binding without its table; `fork` allowed with the flag; the low bit of `ra` kept; an empty slot called. **Not caught:** no charge for a call out. The loop of calls out is still preempted, because the callee is WebAssembly and has the engine's own check at its entry. No test pins the charge of 256.
+    - **A C program**, built by hand with a local toolchain and not committed, as in M4-07: `strlen` and `puts` called through a function pointer that goes through RV64 code, `qsort` with an RV64 comparator that calls a C function back, and `nanosleep`, a `read` of standard input, `getpid` and `write` by `ecall`. It prints the right results, so real gates and real libc functions reach both paths. This is the "done when".
+    - **Changed expectations:** the two assertions of M4-07 that a call to a table entry and an `ecall` are `SIGILL`, and the two M3-08 tests named above.
+    - **CI:** `rv64_dyncall_out` joins the tests the other release hosts run (`rv64-other-hosts`). Run here on macOS arm64 only.
 
 ### M4-09 · Preemption and signals in the interpreter `S`
 Repo: K · Depends: M4-08, M0-11 · Model: Opus 5.5
 - **Do:** Deliver pending signals at yields and after `ecall`. The yield on the instruction budget exists since M4-07, and a signal that terminates already takes effect there; `host_yield_if_expired` returns `signal_pending`, which the loop in `crates/vm/src/dyncall/mod.rs` ignores so far.
+- **Since M4-08:** `dyncall::ecall` turns the restart code into `-EINTR`. With handlers delivered that becomes: poll, then make the call again; its arguments are still in `a1`–`a7`, and only `a0` has to be kept. The poll is an ordinary nested call (`Func::call_on_fiber`, as in `callout.rs`), of an export of the module that has libc, not of a table entry. `crates/vm/tests/rv64_dyncall_ecall.rs` has the test that expects `-EINTR` today.
 - **Done when:** a tight RV64 loop is preempted and interrupted by a signal handler.
 
 ### M4-10 · Fork under interpreter frames `M`
 Repo: K · Depends: M4-08, M3-06 · Model: Fable 5.2
 - **Do:** Save and restore the interpreter record in the frame buffer on unwind and rewind. Handle a forking `ecall`. Refuse fork without `DYNCALL_MAY_FORK`.
+- **Since M4-08:** the kernel refuses every `fork` under interpreter frames (`ForkRefusalReason::DyncallFramesNotSaved`). Remove that reason here and turn back the tests that pin it: `crates/kernel/src/syscall/fork_refusal_tests.rs`, part C of `crates/vm/tests/fork_refusal_rules.rs`, and the flagged half of `fork_under_rv64_frames_is_refused_with_and_without_the_flag` in `rv64_dyncall_ecall.rs`. A call out sets `__stack_pointer` for its callee and puts it back (`callout.rs`); an unwinding callee returns through that code.
 - **Done when:** RV64 code that calls a Wasm function that forks returns correctly in parent and child.
 
 ### M4-11 · Exceptions across interpreter frames `S`
 Repo: K · Depends: M4-08 · Model: Fable 5.2
 - **Do:** Propagate a Wasm exception through an interpreter frame.
+- **Since M4-08:** a call out is `Func::call_on_fiber` in `callout.rs`. Whatever the callee fails with comes back as its error and passes through `dyncall::call`, which releases the frame count on every way out. Whether a thrown exception arrives at a `try_table` above the gate that way has not been tried.
 - **Done when:** `longjmp` from a Wasm callback to a `setjmp` above the RV64 frames works.
 
 ### M4-12 · Decode cache `M`

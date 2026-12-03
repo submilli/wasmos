@@ -8,7 +8,7 @@
 #[path = "../rv64_fp/asm.rs"]
 pub mod asm;
 
-use asm::{b_type, i_type, op_fp, r_type, s_type};
+use asm::{addi, b_type, i_type, op_fp, r_type, s_type};
 
 use crate::support::{Arg, DYN_BASE, PAGE_SIZE, WasmProg, linux};
 
@@ -16,9 +16,13 @@ pub const RA: u8 = 1;
 pub const SP: u8 = 2;
 pub const T0: u8 = 5;
 pub const T1: u8 = 6;
+pub const S0: u8 = 8;
 pub const A0: u8 = 10;
 pub const A1: u8 = 11;
+pub const A2: u8 = 12;
+pub const A3: u8 = 13;
 pub const A7: u8 = 17;
+pub const S11: u8 = 27;
 /// Float registers: two temporaries, and the first and the last argument register.
 pub const FT0: u8 = 0;
 pub const FT1: u8 = 1;
@@ -42,6 +46,10 @@ pub fn jalr(rd: u8, rs1: u8) -> u32 {
 
 pub fn add(rd: u8, rs1: u8, rs2: u8) -> u32 {
     r_type(0x33, 0, 0, rd, rs1, rs2)
+}
+
+pub fn sub(rd: u8, rs1: u8, rs2: u8) -> u32 {
+    r_type(0x33, 0, 0x20, rd, rs1, rs2)
 }
 
 pub fn or(rd: u8, rs1: u8, rs2: u8) -> u32 {
@@ -87,6 +95,23 @@ pub fn fmv_x_d(rd: u8, rs1: u8) -> u32 {
 /// `fmv.d.x`: bits into a float register.
 pub fn fmv_d_x(rd: u8, rs1: u8) -> u32 {
     op_fp(0x1e, 1, 0, rd, rs1, 0)
+}
+
+/// A tail call of function-table entry `index`: `ra` stays what the caller left in it, so
+/// the entry returns to the caller of this code.
+pub fn tail_call(index: u64) -> [u32; 2] {
+    [addi(T0, 0, index as i32), jalr(0, T0)]
+}
+
+/// A function with a frame that runs `before`, calls function-table entry `index`, runs
+/// `after` and returns. The frame is `frame` bytes, with `ra` saved at its top.
+pub fn calling(index: u64, frame: i32, before: &[u32], after: &[u32]) -> Vec<u32> {
+    let mut words = vec![addi(SP, SP, -frame), sd(RA, SP, frame - 8)];
+    words.extend_from_slice(before);
+    words.extend([addi(T0, 0, index as i32), jalr(RA, T0)]);
+    words.extend_from_slice(after);
+    words.extend([ld(RA, SP, frame - 8), addi(SP, SP, frame), RET]);
+    words
 }
 
 /// RV64 functions, one after another from [`CODE`].
@@ -192,7 +217,13 @@ impl Guest {
     /// The code is written to a writable mapping, which is then made executable and flushed,
     /// as a code generator does on Linux.
     pub fn new(code: &Code) -> Self {
-        let mut guest = Self::with_prot(code, RX);
+        Self::from_prog(WasmProg::new(), code)
+    }
+
+    /// [`Self::new`] in a program that already has something: the functions of its table,
+    /// whose indices the code was written with.
+    pub fn from_prog(p: WasmProg, code: &Code) -> Self {
+        let mut guest = Self::in_prog(p, code, RX);
         guest.p.sys("SYS_riscv_flush_icache", &[Arg::U64(CODE), Arg::U64(CODE + PAGE_SIZE), Arg::I64(0)]);
         guest.p.drop_top();
         guest
@@ -200,7 +231,11 @@ impl Guest {
 
     /// The code in a mapping that ends up with the protection `prot`.
     pub fn with_prot(code: &Code, prot: i32) -> Self {
-        let mut guest = Self { p: WasmProg::new() };
+        Self::in_prog(WasmProg::new(), code, prot)
+    }
+
+    fn in_prog(p: WasmProg, code: &Code, prot: i32) -> Self {
+        let mut guest = Self { p };
         map(&mut guest.p, code, prot | linux::PROT_WRITE);
         if prot & linux::PROT_WRITE == 0 {
             guest.protect(prot);

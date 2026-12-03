@@ -517,7 +517,7 @@ The bridge is defined on **Wasm signatures**, in both directions:
 
 For scalar prototypes this is exactly the RISC-V LP64D calling convention, so standard riscv64 code generators work unchanged. Aggregates passed by value and variadic calls follow the Wasm C ABI instead (by pointer, and through an argument buffer). Ports of code generators must account for that.
 
-**The binding** is `crates/vm/src/dyncall/`. The kernel resolves each `submilli.dyncall_<signature>` import to a host function made for the import's type. A call builds a hart: the arguments in their registers, the stack parameters written below the caller's `__stack_pointer`, `ra` the sentinel, everything else zero. It then calls the interpreter's `run` in a loop until the code jumps to the sentinel, and returns `a0` or `fa0`. Where each parameter goes is decided once per import, by a function that knows nothing of the engine; calls out ([8.5](#85-calls-out-and-syscalls)) are to use the same one in the other direction.
+**The binding** is `crates/vm/src/dyncall/`. The kernel resolves each `submilli.dyncall_<signature>` import to a host function made for the import's type. A call builds a hart: the arguments in their registers, the stack parameters written below the caller's `__stack_pointer`, `ra` the sentinel, everything else zero. It then calls the interpreter's `run` in a loop until the code jumps to the sentinel, and returns `a0` or `fa0`. Where each parameter goes is decided once per import, by a function that knows nothing of the engine; calls out ([8.5](#85-calls-out-and-syscalls)) use the same one in the other direction.
 
 - Each activation is counted on the thread in the kernel, which is how `fork` knows interpreter frames are on the stack ([8.7](#87-fork-under-interpreter-frames)). More than the nesting cap of [3.6](#36-bounded-host-stack) is `SIGSEGV`.
 - What ends the process: an illegal instruction (`SIGILL`), a fetch, load or store the page protection refuses (`SIGSEGV`), a misaligned atomic (`SIGBUS`), `ebreak` (`SIGTRAP`), a jump to 0 (`SIGSEGV`). The crash report says what the code did and at which `pc`, and carries the address of a refused access.
@@ -539,19 +539,27 @@ A separate crate, `rv64` (`wasmos-rv64`), with `#![forbid(unsafe_code)]` and no 
 
 ### 8.5 Calls out and syscalls
 
-- A call out to Wasm sets the thread's `__stack_pointer` from `sp`, enters the Wasm function, and reloads `sp` on return. It counts against the host-to-Wasm nesting cap ([3.6](#36-bounded-host-stack)).
-- `ecall` takes the syscall number from `a7` and arguments from `a0`–`a5`, and goes through the normal syscall path, including blocking.
+Both happen between two calls of the interpreter's `run`, in `crates/vm/src/dyncall/`, where nothing is borrowed from the process: its fiber may be suspended there, and WebAssembly may be entered.
+
+- **A call out** is a jump to a function-table index. The function is looked up in the table of the process: a position-independent module imports it, so its gate imports are bound with the table when the module is instantiated, also in the process a `fork` builds; a statically linked module exports it, and the binding takes the export of the module that called the gate.
+  - The function's own type decides where its arguments are, by the assignment of [8.3](#83-calling-convention-across-the-boundary). Stack parameters are read at `sp` through the permission table.
+  - The thread's `__stack_pointer` is set to `sp`, rounded down to 16, for the duration of the call and put back afterwards, so the caller of the RV64 code finds its own. Nothing else of the hart changes but `a0` or `fa0`, which get the result, and the program counter, which becomes `ra` as a `ret` would use it. A jump that left the sentinel in `ra` is therefore a tail call.
+  - It is a nested entry into Wasm on the same fiber and counts against the nesting cap ([3.6](#36-bounded-host-stack)), like the interpreter frame above it. A trap in the callee, or the end of its process, passes through the interpreter as an error.
+- **`ecall`** takes the syscall number from `a7` and arguments from `a0`–`a5`, and goes through the normal syscall path: the one `linux.SYS__syscall` takes with that number, including blocking and the calls that end a thread or a process. The stack pointer the kernel sees is the hart's.
+  - The restart code never reaches the code. Until handlers run inside RV64 code ([8.6](#86-preemption-signals-and-blocking)) the call returns `-EINTR` instead.
 - A Wasm exception thrown below an interpreter frame (a `longjmp`) propagates through it; the interpreter frame is discarded.
 
 ### 8.6 Preemption, signals and blocking
 
-- The interpreter is given an instruction budget and returns when it is spent. The VM layer then looks at the time slice and, if it has ended, yields exactly like an epoch preemption. The budget is 16,384 instructions: at most a third of a millisecond in a release build before the decode cache, against a slice of 2 ms. Termination by a signal takes effect at such a yield, so RV64 code that never returns can be killed.
+- The interpreter is given an instruction budget and returns when it is spent. The VM layer then looks at the time slice and, if it has ended, yields exactly like an epoch preemption. The budget is 16,384 instructions: at most a third of a millisecond in a release build before the decode cache, against a slice of 2 ms. Termination by a signal takes effect at such a yield, so RV64 code that never returns can be killed. The budget lasts across calls out and system calls, and each of those takes 256 instructions from it: they cost far more time than an instruction, and code that does nothing else, such as a loop around an `ecall`, has to reach the end of a budget too.
 - At each such point, and after each `ecall`, pending signals are delivered ([section 10](#10-signals)). RV64 code has no polls of its own, so the VM layer calls libc's exported `__submilli_signal_poll` on its behalf, as a normal call out to Wasm.
 - A blocking syscall issued by RV64 code suspends the fiber like any other.
 
 ### 8.7 Fork under interpreter frames
 
-An interpreter frame is a host frame, and `postlink` cannot instrument it. The interpreter can still take part in unwind and rewind, because all of its state is explicit:
+An interpreter frame is a host frame, and `postlink` cannot instrument it. The interpreter can still take part in unwind and rewind, because all of its state is explicit. **Not built yet** (`arch-plan.md` M4-10): until it is, the kernel refuses every `fork` of a thread that has interpreter frames, in each class of the table below, and logs it with its own reason.
+
+The design:
 
 - **Unwind:** when a call out returns with the thread unwinding, the interpreter writes a fixed-size record (program counter, integer and floating-point registers, FP control state, the pending call) to the frame buffer and returns to its Wasm caller.
 - **Rewind:** the instrumented Wasm caller re-issues the gate call with the original target. Its other arguments are not preserved across a fork, so the interpreter sees the rewinding state, restores everything from its record, and re-issues the call it was in.

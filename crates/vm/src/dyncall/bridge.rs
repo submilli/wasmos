@@ -2,18 +2,24 @@
 //! in the registers and on the stack of RV64 code (`docs/abi.md` §12.2).
 //!
 //! For scalar prototypes this is the LP64D calling convention, so code from an unmodified
-//! riscv64 code generator can be called. Nothing here touches the engine or guest memory: a
-//! call is a [`Cpu`] and the bytes of its stack parameters.
+//! riscv64 code generator can be called, and can call. Nothing here touches the engine or
+//! guest memory: a call is a [`Cpu`] and the bytes of its stack parameters.
+//!
+//! The convention has two directions. [`Signature::enter`] and [`Signature::leave`] are a call
+//! from WebAssembly into RV64 code; [`Signature::arguments`] and [`Signature::set_result`] are
+//! a call from RV64 code to a WebAssembly function (`docs/abi.md` §12.3).
 
 #![forbid(unsafe_code)]
 
 use wasmos_abi::{DYN_BASE, DYN_RETURN_SENTINEL};
 use wasmos_rv64::Cpu;
 
-const RA: u8 = 1;
+pub(crate) const RA: u8 = 1;
 pub(crate) const SP: u8 = 2;
 /// `a0` and `fa0`: the first of the eight argument registers of each kind, and the result.
-const A0: u8 = 10;
+pub(crate) const A0: u8 = 10;
+/// `a7`: the last integer argument register, and the number of a system call.
+pub(crate) const A7: u8 = 17;
 const FA0: u8 = 10;
 const ARG_REGS: u8 = 8;
 
@@ -43,6 +49,26 @@ impl Scalar {
             Self::I32 => i64::from((raw as u32).cast_signed()).cast_unsigned(),
             Self::F32 => (raw & 0xffff_ffff) | NAN_BOX,
             Self::I64 | Self::F64 => raw,
+        }
+    }
+
+    /// The value's own bits from the 64 an integer register or a stack slot holds. Only the
+    /// low half of a 32-bit value is read: LP64D leaves what is above a single there
+    /// undefined, and a caller need not have extended an integer the way the callee would.
+    const fn narrow(self, wide: u64) -> u64 {
+        match self {
+            Self::I32 | Self::F32 => wide & 0xffff_ffff,
+            Self::I64 | Self::F64 => wide,
+        }
+    }
+
+    /// The value's own bits from a float register. A single that is not NaN-boxed is the
+    /// canonical NaN, which is what any RV64 instruction would read from that register.
+    const fn unbox(self, bits: u64) -> u64 {
+        match self {
+            Self::F32 if bits & NAN_BOX == NAN_BOX => bits & 0xffff_ffff,
+            Self::F32 => CANONICAL_NAN_F32,
+            _ => bits,
         }
     }
 }
@@ -96,6 +122,11 @@ impl Signature {
         self.params.len()
     }
 
+    /// The types of the parameters, in order.
+    pub(crate) fn params(&self) -> impl Iterator<Item = Scalar> + '_ {
+        self.params.iter().map(|&(scalar, _)| scalar)
+    }
+
     pub(crate) const fn result(&self) -> Option<Scalar> {
         self.result
     }
@@ -125,18 +156,44 @@ impl Signature {
     }
 
     /// The bits of the result RV64 code left in `a0` or `fa0`, if the signature has one. A
-    /// single-precision result that is not NaN-boxed is the canonical NaN, which is what any
-    /// RV64 instruction would read from that register.
+    /// single-precision result that is not NaN-boxed is the canonical NaN.
     pub(crate) fn leave(&self, cpu: &Cpu) -> Option<u64> {
-        self.result.map(|scalar| match scalar {
-            Scalar::I32 => cpu.x(A0) & 0xffff_ffff,
-            Scalar::I64 => cpu.x(A0),
-            Scalar::F64 => cpu.f(FA0),
-            Scalar::F32 => {
-                let bits = cpu.f(FA0);
-                if bits & NAN_BOX == NAN_BOX { bits & 0xffff_ffff } else { CANONICAL_NAN_F32 }
-            }
+        self.result.map(|scalar| {
+            if scalar.is_float() { scalar.unbox(cpu.f(FA0)) } else { scalar.narrow(cpu.x(A0)) }
         })
+    }
+
+    /// How many bytes at `sp` hold parameters when RV64 code calls a function of this
+    /// signature: an 8-byte slot for each parameter that found no register.
+    pub(crate) fn stack_len(&self) -> usize {
+        let slots = self.params.iter().filter(|(_, place)| *place == Place::Stack).count();
+        slots.saturating_mul(8)
+    }
+
+    /// The arguments RV64 code is passing to a function of this signature that it calls: one
+    /// value per parameter, its bits in the low end of the `u64`. `stack` is the
+    /// [`Self::stack_len`] bytes at the hart's `sp`; a slot it does not have reads as zero.
+    pub(crate) fn arguments(&self, cpu: &Cpu, stack: &[u8]) -> Vec<u64> {
+        let mut slots = stack.as_chunks::<8>().0.iter().map(|slot| u64::from_le_bytes(*slot));
+        self.params
+            .iter()
+            .map(|&(scalar, place)| match place {
+                Place::X(reg) => scalar.narrow(cpu.x(reg)),
+                Place::F(reg) => scalar.unbox(cpu.f(reg)),
+                Place::Stack => scalar.narrow(slots.next().unwrap_or(0)),
+            })
+            .collect()
+    }
+
+    /// Puts the result of a function RV64 code called, given as its bits in the low end of
+    /// `raw`, where the code expects it: `a0` or `fa0`, extended as [`Self::enter`] extends an
+    /// argument. A function without a result changes neither register.
+    pub(crate) fn set_result(&self, cpu: &mut Cpu, raw: u64) {
+        match self.result {
+            Some(scalar) if scalar.is_float() => cpu.set_f(FA0, scalar.widen(raw)),
+            Some(scalar) => cpu.set_x(A0, scalar.widen(raw)),
+            None => {}
+        }
     }
 }
 
@@ -248,5 +305,64 @@ mod tests {
         // A single that is not boxed reads as the canonical NaN.
         cpu.set_f(10, 0x4049_0fdb);
         assert_eq!(leave(&cpu, Some(F32)), Some(0x7fc0_0000));
+    }
+
+    /// A hart as [`Signature::enter`] builds it, read back as a call out of the same
+    /// signature: the two directions agree on where everything is.
+    #[test]
+    fn a_call_out_reads_its_arguments_from_where_a_call_in_puts_them() {
+        // Every register of both kinds, then one parameter of each type on the stack.
+        let mut params = vec![I32, F32, I64, F64, I64, I64, I64, I64, I64, I64];
+        params.extend([F64; 6]);
+        params.extend([F32, F64, I32, I64]);
+        let sig = Signature::new(&params, None);
+        let args: Vec<u64> = (0..20).map(|i| 0x8000_0001 + i).collect();
+        let args: Vec<u64> = params
+            .iter()
+            .zip(&args)
+            .map(|(scalar, &raw)| if matches!(scalar, I32 | F32) { raw } else { raw << 20 | raw })
+            .collect();
+        let (cpu, stack) = sig.enter(&args, DYN_BASE, 0x6_0000);
+        assert_eq!(sig.stack_len(), stack.len());
+        assert_eq!(stack.len(), 32, "every register is used, so the last four are in slots");
+        assert_eq!(sig.arguments(&cpu, &stack), args);
+    }
+
+    #[test]
+    fn a_call_out_takes_32_bit_arguments_as_any_callee_would() {
+        let sig = Signature::new(&[I32, F32, F64, F64, F64, F64, F64, F64, F32, F32], None);
+        let mut cpu = Cpu::new(DYN_BASE);
+        // An integer that was not sign-extended, a single that is boxed and one that is not.
+        cpu.set_x(10, 0x1234_5678_8000_0001);
+        cpu.set_f(10, 0xffff_ffff_3f80_0000);
+        cpu.set_f(17, 0x0000_0001_3f80_0000);
+        // A single in an integer register: whatever is above it is not looked at.
+        cpu.set_x(11, 0xdead_beef_4000_0000);
+        let got = sig.arguments(&cpu, &[]);
+        assert_eq!(got.first(), Some(&0x8000_0001));
+        assert_eq!(got.get(1), Some(&0x3f80_0000));
+        assert_eq!(got.get(8), Some(&0x7fc0_0000), "fa7 is not boxed");
+        assert_eq!(got.get(9), Some(&0x4000_0000), "a1");
+        // A stack that is shorter than the signature needs reads as zeros.
+        let on_stack = Signature::new(&[I64; 10], None);
+        assert_eq!(on_stack.stack_len(), 16);
+        let got = on_stack.arguments(&cpu, &7_u64.to_le_bytes());
+        assert_eq!(got.get(8..), Some([7, 0].as_slice()));
+    }
+
+    #[test]
+    fn the_result_of_a_call_out_is_extended_like_an_argument() {
+        let result = |scalar, raw| {
+            let mut cpu = Cpu::new(DYN_BASE);
+            cpu.set_x(10, 0x1111);
+            cpu.set_f(10, 0x2222);
+            Signature::new(&[], scalar).set_result(&mut cpu, raw);
+            (cpu.x(10), cpu.f(10))
+        };
+        assert_eq!(result(None, 5), (0x1111, 0x2222), "no result leaves both alone");
+        assert_eq!(result(Some(I32), 0x8000_0000), (0xffff_ffff_8000_0000, 0x2222));
+        assert_eq!(result(Some(I64), 0x8000_0000), (0x8000_0000, 0x2222));
+        assert_eq!(result(Some(F32), 0x3f80_0000), (0x1111, 0xffff_ffff_3f80_0000));
+        assert_eq!(result(Some(F64), 0x3ff0_0000_0000_0000), (0x1111, 0x3ff0_0000_0000_0000));
     }
 }

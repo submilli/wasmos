@@ -248,7 +248,14 @@ impl ProcessForkInfo {
                 fork_from_table_modules: self.fork_from_table_modules(),
             });
         }
-        if dyncall_depth != 0 && !self.all_dyncall_may_fork {
+        if dyncall_depth != 0 {
+            // With the flag the Wasm frames can be unwound, but nothing saves the RV64 frames
+            // between them yet (`docs/arch-plan.md` M4-10), so that case is refused as well.
+            let reason = if self.all_dyncall_may_fork {
+                ForkRefusalReason::DyncallFramesNotSaved { dyncall_depth }
+            } else {
+                ForkRefusalReason::DyncallWithoutFlag { dyncall_depth }
+            };
             let mut modules = self.modules_without_dyncall_flag();
             if modules.is_empty() {
                 modules.push(exe_path.to_string());
@@ -257,7 +264,7 @@ impl ProcessForkInfo {
                 pid,
                 tid,
                 exe_path: exe_path.to_string(),
-                reason: ForkRefusalReason::DyncallWithoutFlag { dyncall_depth },
+                reason,
                 fork_class: self.class,
                 modules,
                 fork_from_table_modules: self.fork_from_table_modules(),
@@ -277,6 +284,9 @@ pub enum ForkRefusalReason {
     /// Calling thread has active dynamic-call / RV64 frames (`dyncall_depth != 0`) and at least
     /// one loaded module lacks `DYNCALL_MAY_FORK`.
     DyncallWithoutFlag { dyncall_depth: u32 },
+    /// Calling thread has active RV64 frames and every module has `DYNCALL_MAY_FORK`, but the
+    /// kernel cannot save those frames yet (`docs/arch-plan.md` M4-10).
+    DyncallFramesNotSaved { dyncall_depth: u32 },
 }
 
 /// Structured log entry recorded whenever the kernel refuses a `fork`/`clone` (`docs/arch.md` §8.7).
@@ -316,6 +326,12 @@ impl fmt::Display for ForkRefusalRecord {
                     self.modules.join(", ")
                 )
             }
+            ForkRefusalReason::DyncallFramesNotSaved { dyncall_depth } => write!(
+                f,
+                "RV64 frames active (depth={dyncall_depth}); fork under them is not supported \
+                 yet (class: {})",
+                self.fork_class
+            ),
             ForkRefusalReason::DyncallWithoutFlag { dyncall_depth } => {
                 write!(
                     f,

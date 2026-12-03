@@ -326,7 +326,7 @@ fn resolve_fork_import(
         }
         ExternType::Func(fty) => {
             if is_dyncall_import(mod_name, sym_name) {
-                return Ok(Extern::Func(crate::dyncall::bind(&mut *store, fty)));
+                return Ok(Extern::Func(crate::dyncall::bind(&mut *store, fty, Some(ctx.child_table))));
             }
             if mod_name == LINUX_MODULE {
                 return linker
