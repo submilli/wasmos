@@ -272,6 +272,38 @@ impl Guest {
 /// The global a program with a kernel block has its `__stack_pointer` in.
 pub const STACK_POINTER: u8 = 1;
 
+/// Records the `__stack_pointer` of a program with a kernel block.
+pub fn record_stack_pointer(p: &mut WasmProg) {
+    let loc = p.local_i64();
+    p.raw(&[0x23, STACK_POINTER]);
+    p.local_set(loc);
+    p.record_local_i64(loc);
+}
+
+/// `block (result i64) try_table (catch tag 0)`: what follows is left through the block, with
+/// the tag's `i64`, when something below it throws `tag`.
+pub fn try_catching(tag: u32) -> [u8; 8] {
+    [0x02, 0x7e, 0x1f, 0x40, 0x01, 0x00, tag as u8, 0x00]
+}
+
+/// The end of what [`try_catching`] opened. It leaves what was thrown on the stack, or `-1`
+/// if the code in between came to its end.
+pub const CAUGHT: [u8; 4] = [0x0b, 0x42, 0x7f, 0x0b];
+
+/// [`CAUGHT`] in `_start`, recorded.
+pub fn record_caught(p: &mut WasmProg) {
+    p.raw(&CAUGHT);
+    let loc = p.local_i64();
+    p.local_set(loc);
+    p.record_local_i64(loc);
+}
+
+/// The body of a function that throws `tag` with `value`, the instructions of an `i64`: what
+/// `longjmp` ends in (`docs/abi.md` §11).
+pub fn throwing(tag: u32, value: &[u8]) -> Vec<u8> {
+    [value, &[0x08, tag as u8]].concat()
+}
+
 /// Gives a program with a kernel block a `__submilli_signal_poll` that does what libc's does
 /// (`docs/abi.md` §10.3), for handlers of type `void(void)`: each frame `SYS_sigdeliver`
 /// returns becomes the stack while its handler runs, and goes to `SYS_rt_sigreturn` after.

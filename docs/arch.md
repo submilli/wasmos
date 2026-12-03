@@ -548,7 +548,11 @@ Both happen between two calls of the interpreter's `run`, in `crates/vm/src/dync
   - A callee that forks returns with its thread unwinding. The call is then not over: the interpreter saves the hart and returns too, and makes the call again when the thread rewinds ([8.7](#87-fork-under-interpreter-frames)).
 - **`ecall`** takes the syscall number from `a7` and arguments from `a0`–`a5`, and goes through the normal syscall path: the one `linux.SYS__syscall` takes with that number, including blocking and the calls that end a thread or a process. The stack pointer the kernel sees is the hart's.
   - The restart code never reaches the code. The handlers run ([8.6](#86-preemption-signals-and-blocking)) and the call is made again, as libc's wrapper does; only `a0` has changed, so the arguments are still in their registers.
-- A Wasm exception thrown below an interpreter frame (a `longjmp`) propagates through it; the interpreter frame is discarded.
+- **A Wasm exception thrown below an interpreter frame** (a `longjmp`, a C++ `throw`) propagates through it; the interpreter frame is discarded. Nothing in `dyncall/` handles exceptions:
+  - The engine keeps a thrown exception in the Store. A nested call whose callee does not catch it returns an error that only says so (`ThrownException`), and when a host function returns that error, the engine looks for a `try_table` in the Wasm frames that called the host function. The gate import is such a host function, and so is every level of a deeper nesting.
+  - So the error only has to come back unchanged, and it leaves the interpreter the way a trap does: `__stack_pointer` is put back for the caller of the code, the frame is counted out, and the hart is dropped. The function that catches is entered with the stack pointer it had at the gate.
+  - RV64 code has no landing pads, so none of it runs as the exception passes. Nothing is caught on the host side either: an exception that reaches the top of the fiber ends the process with `SIGABRT` ([3.5](#35-the-fault-boundary)).
+  - A callee that was called again after a `fork` ([8.7](#87-fork-under-interpreter-frames)) can throw as well. The stack pointer its caller gets back is then the one from the record.
 
 ### 8.6 Preemption, signals and blocking
 
@@ -558,6 +562,7 @@ Both happen between two calls of the interpreter's `run`, in `crates/vm/src/dync
   - The poll is the export of the module that called the gate, which in a statically linked program is also each thread's own instance. In a dynamically linked process it is libc's, which `ProcessVm::new` looks up once and keeps among the handles of the process (`Os::process_signal_poll`).
   - Its `__stack_pointer` is the hart's `sp`, as for a call out, so the signal frame goes below the code's stack, and the alternate stack is chosen by the code's `sp` as `sigaltstack` reports it.
   - The engine's request for a poll, made when the thread resumed, is left alone. The first epoch check after the yield is the one at the entry of `__submilli_signal_poll`, which the engine never polls from, so the request is used up there and no handler runs twice.
+  - A handler that leaves through `siglongjmp` throws out of the poll. That is the exception of [8.5](#85-calls-out-and-syscalls) on the same path: the poll is a nested call like a call out. An `ecall` that was waiting to be made again is not.
 - A blocking syscall issued by RV64 code suspends the fiber like any other.
 
 ### 8.7 Fork under interpreter frames

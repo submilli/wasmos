@@ -14,7 +14,15 @@
 //! frame buffer as a [`record`], and the gate import, called again while the thread rewinds,
 //! goes on from the record instead of starting the code.
 //!
-//! Not here yet (`docs/arch-plan.md` M4-11): exceptions under an interpreter frame.
+//! A WebAssembly exception that a function below the code throws, a `longjmp` or a C++
+//! `throw`, needs nothing of its own here (`docs/abi.md` §11, §12.3). The engine keeps the
+//! exception in the Store and gives the nested call an error for it, and when that error is
+//! what a host function returns, the engine goes on looking for a `try_table` in the
+//! WebAssembly frames above it. So everything between the call out and the gate import only
+//! has to pass the error on unchanged and leave as on any other way out: `__stack_pointer`
+//! goes back to the caller of the code ([`callout`]), the frame is no longer counted
+//! ([`call`]), and the hart is dropped. The same holds for a signal handler that leaves
+//! through `siglongjmp` ([`signals`]).
 
 #![forbid(unsafe_code)]
 

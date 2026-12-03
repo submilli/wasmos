@@ -82,6 +82,9 @@ impl Below {
 
 /// Calls `func` as a nested entry into WebAssembly on the same fiber, for RV64 code whose stack
 /// pointer is `sp`, with `__stack_pointer` below that stack for the duration ([`Below`]).
+///
+/// The global is put back on an error too. The error may be an exception on its way to a
+/// `try_table` above the code, and that function is then entered with the value it had.
 pub(super) fn call_below(
     caller: &mut Caller<'_, StoreData>,
     os: &Os,
@@ -107,7 +110,8 @@ const fn return_target(ra: u64) -> u64 {
 /// the callee's `ret` would: at the address in `ra`, with the result in its register.
 ///
 /// `sp` and the callee-saved registers are what they were, because nothing here writes them.
-/// A trap in the callee, or its process ending, comes back as the error.
+/// A trap in the callee, its process ending, or an exception it does not catch comes back as
+/// the error, after `__stack_pointer` is the caller's again.
 ///
 /// A callee that comes back with its thread unwinding has not returned: the hart is left as
 /// it was, and the answer is the call to make again, with `again` what [`Pending::Call`] then

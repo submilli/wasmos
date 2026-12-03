@@ -10,9 +10,12 @@ mod rv64_dyncall;
 mod support;
 
 use rv64_dyncall::asm::{ECALL, addi, b_type};
-use rv64_dyncall::{A0, A1, A2, A7, Code, Guest, RET, RX, SP, STACK_POINTER, T0, T1, V, add, ld, with_signal_poll};
+use rv64_dyncall::{
+    A0, A1, A2, A3, A7, Code, Guest, RET, RX, SP, STACK_POINTER, T0, T1, V, add, ld, record_caught,
+    record_stack_pointer, throwing, try_catching, with_signal_poll,
+};
 use support::{Arg, Errno, TargetHeader, WasmProg, decode_i64s, linux, nr, push_sleb, push_uleb, run_wasm};
-use wasmos_abi::signal::{SA_RESTART, SIGUSR1};
+use wasmos_abi::signal::{SA_RESTART, SIGUSR1, SIG_SETMASK};
 use wasmos_kernel::signal::SIGKILL;
 
 /// `i64.store` of the value on the stack at `addr`.
@@ -45,14 +48,6 @@ fn sigaction(p: &mut WasmProg, signal: u8, action: i64) {
 fn record_at(p: &mut WasmProg, addr: i64) {
     let loc = p.local_i64();
     p.load_i64_at(addr);
-    p.local_set(loc);
-    p.record_local_i64(loc);
-}
-
-/// Records the program's `__stack_pointer`.
-fn record_stack_pointer(p: &mut WasmProg) {
-    let loc = p.local_i64();
-    p.raw(&[0x23, STACK_POINTER]);
     p.local_set(loc);
     p.record_local_i64(loc);
 }
@@ -212,4 +207,122 @@ fn an_interrupted_ecall_runs_the_handler_and_is_made_again_with_sa_restart() {
             assert_eq!(text, [0; 8], "the interrupted read returned nothing");
         }
     }
+}
+
+/// What a handler that leaves by a jump throws. It has no byte a terminal would rewrite.
+const THROWN: i64 = 0x6042;
+
+/// M4-11: a handler that interrupted RV64 code leaves through `siglongjmp`, which is a
+/// `throw` (`docs/abi.md` §10.3, §11). The loop is the one of the first test and never ends
+/// by itself: the exception passes the poll the kernel called and the interpreter's frame,
+/// and arrives at the `try_table` of the function that called the code.
+#[test]
+fn a_handler_jumps_out_of_a_tight_rv64_loop_to_the_function_that_called_it() {
+    let mut p = WasmProg::new().with_flags(TargetHeader::FLAG_FORK_INSTRUMENTED).with_kernel_block();
+    let tag = p.add_tag();
+    let flag = p.scratch(8);
+    let mut thrown = vec![0x42];
+    push_sleb(&mut thrown, THROWN);
+    let handler = p.add_table_func(&[], &[], &[], throwing(tag, &thrown));
+    let usr1 = action(&mut p, handler, 0);
+    with_signal_poll(&mut p);
+    let status = p.scratch(8);
+    let nap = p.data(&[0_i64.to_le_bytes(), 20_000_000_i64.to_le_bytes()].concat());
+    let patience = p.data(&[5_i64.to_le_bytes(), 0_i64.to_le_bytes()].concat());
+
+    let mut code = Code::default();
+    let spin = code.func(&[ld(T0, A0, 0), b_type(0, T0, 0, -4), add(A0, T0, 0), RET]);
+    let next = code.func(&[addi(A0, A0, 1), RET]);
+
+    let fork_res = p.fork_after(|_| {});
+    p.in_child(fork_res, |p| {
+        p.sys("SYS_nanosleep", &[Arg::I64(nap), Arg::I64(0)]);
+        p.drop_top();
+        p.sys("SYS_getppid", &[]);
+        let parent = p.local_i64();
+        p.local_set(parent);
+        p.sys("SYS_kill", &[Arg::WrapLocalI64(parent), Arg::I32(i32::from(SIGUSR1))]);
+        p.drop_top();
+        p.sys("SYS_nanosleep", &[Arg::I64(patience), Arg::I64(0)]);
+        p.drop_top();
+        p.sys("SYS_kill", &[Arg::WrapLocalI64(parent), Arg::I32(i32::from(SIGKILL))]);
+        p.drop_top();
+    });
+    sigaction(&mut p, SIGUSR1, usr1);
+    rv64_dyncall::map(&mut p, &code, RX | linux::PROT_WRITE);
+    record_stack_pointer(&mut p);
+    p.raw(&try_catching(tag));
+    rv64_dyncall::call(&mut p, "j_j", &[V::I64(flag)], spin);
+    record_caught(&mut p);
+    record_stack_pointer(&mut p);
+    rv64_dyncall::call(&mut p, "j_j", &[V::I64(1)], next);
+    p.sys("SYS_kill", &[Arg::WrapLocalI64(fork_res), Arg::I32(i32::from(SIGKILL))]);
+    p.drop_top();
+    p.sys("SYS_wait4", &[Arg::I32(-1), Arg::I64(status), Arg::I32(0), Arg::I64(0)]);
+    p.drop_top();
+    record_at(&mut p, status);
+
+    let out = run_wasm(&p.finish(), &["/bin/test"], &[], b"");
+    assert_eq!(out.exit_code, 0, "crashes: {:#?}", out.crashes);
+    let got = decode_i64s(&out.stdout);
+    let [before, caught, after, next, status] = got[..] else { panic!("{got:?}") };
+    assert_eq!(caught, THROWN, "the handler's jump, and not the end of the loop");
+    assert_eq!(before, after, "the __stack_pointer of the function that called the code");
+    assert_eq!((next, status), (2, i64::from(SIGKILL)), "code runs afterwards; the child did not give up");
+}
+
+/// The same after an `ecall`, and what the jump leaves behind. The handler never came to
+/// `rt_sigreturn`, so its signal is still blocked, as after a `longjmp` on Linux: raised
+/// again it stays pending and the code returns. When the code unblocks it with an `ecall`,
+/// the handler runs after that call and jumps again.
+#[test]
+fn a_handler_jumps_out_after_an_ecall_and_again_once_its_signal_is_unblocked() {
+    let mut p = WasmProg::new().with_kernel_block();
+    let tag = p.add_tag();
+    let mut thrown = vec![0x42];
+    push_sleb(&mut thrown, THROWN);
+    let handler = p.add_table_func(&[], &[], &[], throwing(tag, &thrown));
+    let usr1 = action(&mut p, handler, 0);
+    let no_signals = p.scratch(8);
+    with_signal_poll(&mut p);
+
+    let mut code = Code::default();
+    // long raise(void) { return kill(getpid(), SIGUSR1); }
+    let raise = code.func(&[
+        addi(A7, 0, nr::GETPID as i32),
+        ECALL,
+        addi(A1, 0, i32::from(SIGUSR1)),
+        addi(A7, 0, nr::KILL as i32),
+        ECALL,
+        RET,
+    ]);
+    // long unblock(sigset_t *none) { return rt_sigprocmask(SIG_SETMASK, none, NULL, 8); }
+    let unblock = code.func(&[
+        add(A1, A0, 0),
+        addi(A0, 0, SIG_SETMASK),
+        addi(A2, 0, 0),
+        addi(A3, 0, 8),
+        addi(A7, 0, nr::RT_SIGPROCMASK as i32),
+        ECALL,
+        RET,
+    ]);
+
+    let mut guest = Guest::from_prog(p, &code);
+    sigaction(&mut guest.p, SIGUSR1, usr1);
+    record_stack_pointer(&mut guest.p);
+    for (sig, args, target) in [("j_v", &[][..], raise), ("j_v", &[], raise), ("j_j", &[V::I64(no_signals)], unblock)] {
+        guest.p.raw(&try_catching(tag));
+        guest.call(sig, args, target);
+        record_caught(&mut guest.p);
+    }
+    record_stack_pointer(&mut guest.p);
+
+    let out = run_wasm(&guest.finish(), &["/bin/test"], &[], b"");
+    assert_eq!(out.exit_code, 0, "crashes: {:#?}", out.crashes);
+    let got = decode_i64s(&out.stdout);
+    let [before, first, blocked, not_thrown, second, after] = got[..] else { panic!("{got:?}") };
+    assert_eq!(first, THROWN, "the handler ran after the `kill` and jumped");
+    assert_eq!((blocked, not_thrown), (0, -1), "raised while blocked, the signal waits and `kill` returns");
+    assert_eq!(second, THROWN, "the handler ran after the `rt_sigprocmask` that unblocked it");
+    assert_eq!(before, after, "the __stack_pointer of the function that called the code");
 }

@@ -26,6 +26,8 @@ pub struct DynMod {
     pub extra_global_imports: Vec<(&'static str, &'static str)>,
     pub defined_globals: Vec<(bool, i64, &'static str)>,
     pub func_imports: Vec<(&'static str, &'static str, u32)>,
+    /// Imported exception tags, each with the index of its function type.
+    pub tag_imports: Vec<(&'static str, &'static str, u32)>,
     pub funcs: Vec<DynFn>,
     pub elem_funcs: Vec<u32>,
     pub rodata: Vec<(i64, Vec<u8>)>,
@@ -127,7 +129,8 @@ impl DynMod {
 
         let imp_count = 6_usize
             .saturating_add(self.extra_global_imports.len())
-            .saturating_add(self.func_imports.len());
+            .saturating_add(self.func_imports.len())
+            .saturating_add(self.tag_imports.len());
         let mut imps = Vec::new();
         push_uleb(&mut imps, u64::try_from(imp_count).unwrap_or(0));
         push_str(&mut imps, "submilli");
@@ -156,6 +159,12 @@ impl DynMod {
             push_str(&mut imps, m);
             push_str(&mut imps, n);
             imps.push(0x00);
+            push_uleb(&mut imps, u64::from(ty_idx));
+        }
+        for &(m, n, ty_idx) in &self.tag_imports {
+            push_str(&mut imps, m);
+            push_str(&mut imps, n);
+            imps.extend_from_slice(&[0x04, 0x00]);
             push_uleb(&mut imps, u64::from(ty_idx));
         }
         push_section(&mut wasm, 2, &imps);

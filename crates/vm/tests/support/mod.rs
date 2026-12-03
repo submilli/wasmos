@@ -46,6 +46,7 @@ pub struct WasmProg {
     syscalls: Vec<ImportFunc>,
     extra_funcs: Vec<HelperFunc>,
     table_funcs: Vec<u32>,
+    tags: u32,
     locals: Vec<u8>,
     body: Vec<u8>,
     data_cursor: i64,
@@ -69,6 +70,7 @@ impl WasmProg {
             syscalls: Vec::new(),
             extra_funcs: Vec::new(),
             table_funcs: Vec::new(),
+            tags: 0,
             locals: Vec::new(),
             body: Vec::new(),
             data_cursor: 0x2_0000,
@@ -232,6 +234,14 @@ impl WasmProg {
         def_offset
     }
 
+    /// Adds an exception tag with one `i64`, as `__c_longjmp` and `__cpp_exception` have
+    /// (`docs/abi.md` §11), and returns its index for `throw` and `try_table`.
+    pub fn add_tag(&mut self) -> u32 {
+        let idx = self.tags;
+        self.tags = idx.saturating_add(1);
+        idx
+    }
+
     pub fn raw(&mut self, bytes: &[u8]) {
         self.body.extend_from_slice(bytes);
     }
@@ -373,6 +383,7 @@ impl WasmProg {
             &self.syscalls,
             &self.extra_funcs,
             &self.table_funcs,
+            self.tags,
             &self.locals,
             &self.body,
             &self.data_segs,

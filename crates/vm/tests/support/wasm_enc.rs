@@ -70,6 +70,7 @@ pub(crate) fn encode_wasm_module(
     syscalls: &[ImportFunc],
     extra_funcs: &[HelperFunc],
     table_funcs: &[u32],
+    tags: u32,
     locals: &[u8],
     body: &[u8],
     data_segs: &[(i64, Vec<u8>)],
@@ -92,9 +93,9 @@ pub(crate) fn encode_wasm_module(
 
     // Section 1: Types
     let mut types = Vec::new();
-    let total_types = 1_usize
-        .saturating_add(syscalls.len())
-        .saturating_add(extra_funcs.len());
+    // The last type is that of every tag: one `i64`, as `__c_longjmp` has (`docs/abi.md` §11).
+    let tag_type = 1_usize.saturating_add(syscalls.len()).saturating_add(extra_funcs.len());
+    let total_types = tag_type.saturating_add(usize::from(tags > 0));
     push_uleb(&mut types, u64::try_from(total_types).unwrap_or(0));
     types.extend_from_slice(&[0x60, 0x00, 0x00]);
     for imp in syscalls {
@@ -110,6 +111,9 @@ pub(crate) fn encode_wasm_module(
         types.extend_from_slice(&hf.params);
         push_uleb(&mut types, u64::try_from(hf.results.len()).unwrap_or(0));
         types.extend_from_slice(&hf.results);
+    }
+    if tags > 0 {
+        types.extend_from_slice(&[0x60, 0x01, 0x7e, 0x00]);
     }
     push_section(&mut wasm, 1, &types);
 
@@ -157,6 +161,17 @@ pub(crate) fn encode_wasm_module(
         tab.extend_from_slice(&[0x70, 0x04]);
         push_uleb(&mut tab, min_slots);
         push_section(&mut wasm, 4, &tab);
+    }
+
+    // Section 13: Tags, which come before the globals
+    if tags > 0 {
+        let mut sec = Vec::new();
+        push_uleb(&mut sec, u64::from(tags));
+        for _ in 0..tags {
+            sec.push(0x00);
+            push_uleb(&mut sec, u64::try_from(tag_type).unwrap_or(0));
+        }
+        push_section(&mut wasm, 13, &sec);
     }
 
     // Section 6: Globals (`__stack_pointer`, `__tls_base`)

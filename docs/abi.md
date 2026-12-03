@@ -582,7 +582,7 @@ typedef struct __ucontext {         /* 232 bytes */
 - `setjmp`, `longjmp` and C++ exceptions compile to Wasm exception handling. Code is built with `-fwasm-exceptions`, `-mllvm -wasm-enable-sjlj` and the `exnref` instruction form.
 - Two exception tags exist, each with one `i64` parameter: `__c_longjmp` and `__cpp_exception`. In a dynamically linked process every module imports them from `env`, and the kernel provides one tag per name per process.
 - An exception that nothing catches ends the process with `SIGABRT`.
-- A `longjmp` across RV64 frames works: the interpreter's frames are discarded as the exception passes.
+- A `longjmp` across RV64 frames works: the interpreter's frames are discarded as the exception passes ([12.3](#123-jumps-below-dyn_base)).
 
 `jmp_buf` is four 8-byte words:
 
@@ -672,6 +672,12 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 - **A jump that leaves `ra` alone is a tail call.** With the sentinel still in `ra`, the function's result is returned to the WebAssembly caller of the code.
 - Across a call out, the callee-saved registers and `sp` are preserved. The other registers are undefined afterwards.
 - **A call out is a nested entry into WebAssembly.** It counts against the same bound as calls into RV64 code ([12.1](#121-the-gate)): code and functions that call each other without end reach it, and the process ends with `SIGSEGV`. A trap in the callee ends the process as it would without RV64 code in between.
+- **An exception passes through RV64 code.** When a function the code called throws and does not catch, as `longjmp` and a C++ `throw` do ([section 11](#11-non-local-jumps-and-exceptions)), the exception goes on to the WebAssembly functions above the code, as if those had called the function themselves.
+  - The RV64 frames in between are discarded. Their code does not go on and nothing of it runs for the exception: RV64 code has no landing pads, as native code that a `longjmp` crosses on Linux has none that run. The frames no longer count against the bound of [12.1](#121-the-gate).
+  - The function that catches finds `__stack_pointer` as it was when it called the code, not where the code or the thrower had it. Compiled code sets the global from its own frame when it catches, so it does not depend on this.
+  - With the function between them catching, the code above it is not affected: it gets the function's result and goes on with its registers and its stack.
+  - An exception that nothing above the code catches ends the process with `SIGABRT`.
+  - RV64 code neither throws nor catches. It can call a function that throws, and it cannot be the target of a `longjmp`: `setjmp` exists only in compiled WebAssembly code.
 - Stack parameters that are not in readable memory are `SIGSEGV`.
 - Fetching an instruction from memory that is not executable is `SIGSEGV`. So is a load from memory that is not readable and a store to memory that is not writable; the code's own pages are writable only if it mapped them so.
 - An instruction outside the supported set is `SIGILL`, `ebreak` is `SIGTRAP`, and an `lr`, `sc` or `amo*` at an address that is not a multiple of its size is `SIGBUS`.
@@ -686,6 +692,7 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 - The number is all 64 bits of `a7`. One the table does not have returns `-ENOSYS`.
 - **After the call, the kernel does what libc's wrapper does** ([5.5](#55-the-restart-code)): if `signal_pending` is set it runs the handlers, and if the call returned the restart code it makes it again, with the same number and arguments. RV64 code never sees the restart code. A call that a handler without `SA_RESTART` interrupted returns `-EINTR` after the handler has run.
 - **Handlers run on the code's stack.** The kernel calls `__submilli_signal_poll` ([10.2](#102-polling-and-engine-safepoints)) as it calls a table entry ([12.3](#123-jumps-below-dyn_base)): with `__stack_pointer` at the code's `sp` rounded down to a multiple of 16, which is the `sp` the signal frame records, and put back afterwards. The same happens when a time slice of RV64 code ends with a handled signal waiting, so a loop that never makes a call is interrupted too. The hart is not in the frame and no handler can change it: the code goes on where it stopped.
+- **A handler may leave through `siglongjmp` or `longjmp`** ([10.3](#103-delivery)). The exception passes the poll and then the code, by the rule of [12.3](#123-jumps-below-dyn_base): the code does not go on, and a call the handler interrupted is not made again. What the jump leaves behind is what it leaves anywhere: `longjmp` restores `sig_depth`, and the signal stays blocked unless `siglongjmp` restores the mask.
 - **Without a poll**, in a program that neither exports `__submilli_signal_poll` nor loads a libc that does, no handler runs inside RV64 code. A call a signal interrupts then returns `-EINTR`, also where the handler has `SA_RESTART`.
 - `sigaltstack` compares the code's `sp` with the alternate stack, not the `__stack_pointer` of the WebAssembly code that called it ([10.4](#104-the-alternate-stack)).
 - `clone` without `CLONE_VM` forks, subject to [8.3](#83-when-fork-is-refused). The `ecall` returns the child's pid in the parent and 0 in the child, and like any other it changes no register but `a0` ([12.6](#126-fork-and-dynamic-code)).
