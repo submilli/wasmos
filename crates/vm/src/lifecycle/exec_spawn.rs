@@ -385,6 +385,7 @@ pub(crate) async fn spawn_new_process(
                 runnable_threads: VecDeque::new(),
                 child_wq: WaitQueue::new(),
                 group_exit_status: None,
+                dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
             },
         );
         finish_spawn_caller(&mut k, parent_tid, i64::from(child));

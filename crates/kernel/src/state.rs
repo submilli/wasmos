@@ -16,6 +16,7 @@ use wasmos_abi::wire::IoVec;
 use crate::budget::{BudgetedVec, MemoryBudget, SharedBudgetGuard};
 use crate::crash::CrashLog;
 use crate::dylink::{DlopenRequest, PreloadedDsoCache};
+use crate::dyncall_counts::DyncallCounts;
 use crate::entropy::Entropy;
 use crate::event::WaitQueue;
 use crate::fork_policy::{ForkRefusalLog, ProcessForkInfo};
@@ -216,6 +217,9 @@ pub struct ProcessEntry {
     pub runnable_threads: VecDeque<i32>,
     pub child_wq: WaitQueue,
     pub group_exit_status: Option<i32>,
+    /// What the process did in RV64 code (`/proc/<pid>/dyncall`). Zero in a new process, a
+    /// forked child included.
+    pub dyncall_counts: DyncallCounts,
 }
 
 impl ProcessEntry {
@@ -324,8 +328,12 @@ impl KernelState {
         Ok(t.dyncall_depth)
     }
 
-    /// Records return from an active dynamic-call / RV64 interpreter activation on `tid`.
-    pub fn leave_dyncall_frame(&mut self, tid: i32) -> Result<u32, Errno> {
+    /// Records return from an active dynamic-call / RV64 interpreter activation on `tid`, and
+    /// adds what the activation did to the counts of its process, `pid`.
+    pub fn leave_dyncall_frame(&mut self, pid: i32, tid: i32, counts: &DyncallCounts) -> Result<u32, Errno> {
+        if let Some(p) = self.processes.get_mut(&pid) {
+            p.dyncall_counts.add(counts);
+        }
         let t = self.threads.get_mut(&tid).ok_or(Errno::Esrch)?;
         t.dyncall_depth = t.dyncall_depth.saturating_sub(1);
         Ok(t.dyncall_depth)

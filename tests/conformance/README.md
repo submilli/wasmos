@@ -24,7 +24,9 @@ This directory holds the guest conformance runner, suite definitions, tracked kn
 
 3. **Python `ctypes` suite (`suite-ctypes.json`)** — CPython's `test_ctypes`, one case per test module (`ctypes/*`), on a root built only from packages: `musl`, the libraries CPython links, `libffi`, `python`, and `python-ctypes-tests` (the tests, `_ctypes_test`, a runner, and the list of tests left out with their reasons). Every call through `ctypes` and every callback runs RV64 code under the kernel's interpreter (`docs/abi.md` §12, plan issue M4-14). It has its own CI job, `python-ctypes`, on a release build.
 
-   An overlay with `"allow_tag": true` may name a package version by tag (`ghcr.io/wasmos-pkgs/libffi:v2-3.8.2-r1`). The runner asks the registry for its digest, verifies the download against it, and prints it. This is for a version a suite names before it is published; replace the tag with the printed digest afterwards. No committed suite uses it.
+   An overlay with `"allow_tag": true` may name a package version by tag (`ghcr.io/wasmos-pkgs/libffi:v2-3.8.2-r1`). The runner asks the registry for its digest, verifies the download against it, and prints it. This is for a version a suite names before it is published; replace the tag with the printed digest afterwards.
+
+4. **PCRE2 JIT suite (`suite-pcre2.json`)** — PCRE2 10.49 with its JIT, whose code is RV64 that the kernel interprets (plan issue M4-15), on a root of `musl`, `busybox` (with links for the applets the test scripts use), `pcre2` and `pcre2-tests`. One case per test of upstream's `RunTest`, each run with and without the JIT in 8-, 16- and 32-bit mode (`pcre2/runtest/*`), `RunGrepTest`, `pcre2_jit_test`, and `bench-smoke`: three reps of every case of `pcre2-bench`, which fails if the JIT and the interpreter find different matches. CI job `pcre2-jit`, on a release build. The benchmark itself is `tests/bench/pcre2_jit.py`, run by hand.
 
 ## Running locally
 

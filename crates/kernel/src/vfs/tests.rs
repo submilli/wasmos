@@ -261,6 +261,12 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
             vm_rss_bytes: 131_072,
             num_threads: 2,
             fds: vec![0, 1, 2],
+            dyncall: crate::dyncall_counts::DyncallCounts {
+                entries: 3,
+                instructions: 1000,
+                callouts: 2,
+                ecalls: 1,
+            },
         },
     );
     let view = ProcView {
@@ -313,6 +319,12 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
     }
     assert_eq!(vfs.read_at("/proc/meminfo", 0, 9, &view), Ok(b"MemTotal:".to_vec()));
     assert_eq!(vfs.read_all("/proc/uptime", &view), Ok(b"1234.00 0.00\n".to_vec()));
+
+    // /proc/<pid>/dyncall: what the process did in RV64 code
+    assert_eq!(
+        vfs.read_all("/proc/42/dyncall", &view),
+        Ok(b"entries 3\ninstructions 1000\ncallouts 2\necalls 1\n".to_vec())
+    );
 }
 
 #[test]

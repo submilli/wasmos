@@ -294,6 +294,7 @@ pub(crate) fn register_pid1(
                 runnable_threads: VecDeque::new(),
                 child_wq: WaitQueue::new(),
                 group_exit_status: None,
+                dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
             },
         );
         kernel.enqueue_runnable(1);

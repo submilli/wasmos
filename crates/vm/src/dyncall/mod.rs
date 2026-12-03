@@ -35,6 +35,7 @@ mod record;
 mod signals;
 
 use wasmos_abi::{DYN_BASE, DYN_RETURN_SENTINEL};
+use wasmos_kernel::dyncall_counts::DyncallCounts;
 use wasmos_kernel::mem::GuestMem;
 use wasmos_kernel::signal::{SIGBUS, SIGILL, SIGSEGV, SIGTRAP};
 use wasmos_rv64::{Cpu, Event, Fault, run_cached};
@@ -197,6 +198,9 @@ fn unwinds(
 ///
 /// `None` is a thread that unwinds for a `fork`: the hart is in the frame buffer, and the
 /// WebAssembly caller of the code has to save itself and return too.
+///
+/// What the code does is added to `counts`. A call made again from `pending` was counted when
+/// it was first made.
 fn interpret(
     caller: &mut Caller<'_, StoreData>,
     os: &Os,
@@ -204,6 +208,7 @@ fn interpret(
     table: Option<Table>,
     mut cpu: Cpu,
     pending: Option<Pending>,
+    counts: &mut DyncallCounts,
 ) -> wasmtime::Result<Option<Cpu>> {
     let Task { pid, .. } = task;
     let mut budget = SLICE_BUDGET;
@@ -224,16 +229,22 @@ fn interpret(
             let mut bus = GuestBus::new(proc_mem(caller, os, pid)?, &*os.clock);
             Ok::<_, HostTrap>(run_cached(&mut cpu, &mut bus, cache, budget))
         })?;
-        budget = budget.saturating_sub(cpu.instret().wrapping_sub(before));
+        let executed = cpu.instret().wrapping_sub(before);
+        counts.instructions = counts.instructions.saturating_add(executed);
+        budget = budget.saturating_sub(executed);
         // Nothing is borrowed from the process between two calls of `run`, so whatever is
         // done here may suspend its fiber or enter WebAssembly.
         let exit = match event {
             Event::Budget => None,
             Event::Outside { target } if target == DYN_RETURN_SENTINEL => return Ok(Some(cpu)),
             Event::Outside { target } if target != 0 => {
+                counts.callouts = counts.callouts.saturating_add(1);
                 Some(callout::call(caller, os, task, table, &mut cpu, target, None)?)
             }
-            Event::Ecall => Some(signals::ecall(caller, os, task, &mut cpu)?),
+            Event::Ecall => {
+                counts.ecalls = counts.ecalls.saturating_add(1);
+                Some(signals::ecall(caller, os, task, &mut cpu)?)
+            }
             other => return Err(stop(&cpu, other).into()),
         };
         if let Some(exit) = exit {
@@ -258,7 +269,8 @@ fn interpret(
 /// A gate that is entered while its thread rewinds is the call the thread unwound through,
 /// made again by the instrumented function above it. Only its target is the original one
 /// (`docs/abi.md` §8.1): the arguments are not looked at, and the hart comes from the frame
-/// buffer.
+/// buffer. Such a gate is not counted as an entry: the call it goes on with already was.
+#[allow(clippy::too_many_arguments)]
 fn enter(
     caller: &mut Caller<'_, StoreData>,
     os: &Os,
@@ -267,11 +279,13 @@ fn enter(
     table: Option<Table>,
     args: &[u64],
     target: u64,
+    counts: &mut DyncallCounts,
 ) -> wasmtime::Result<Option<Cpu>> {
     if fork::rewinding(caller, os, task)? {
         let (cpu, pending) = fork::restore(caller, os, task)?;
-        return interpret(caller, os, task, table, cpu, Some(pending));
+        return interpret(caller, os, task, table, cpu, Some(pending), counts);
     }
+    counts.entries = counts.entries.saturating_add(1);
     // A gate sends only targets at or above `DYN_BASE` here. Nothing below it is executable.
     if target < DYN_BASE {
         let what = format!("call of {target:#x}, which is below DYN_BASE");
@@ -290,7 +304,7 @@ fn enter(
             fault(SIGSEGV, Some(at), format!("no stack at {at:#x} for the parameters of {target:#x}"))
         })?;
     }
-    interpret(caller, os, task, table, cpu, None)
+    interpret(caller, os, task, table, cpu, None, counts)
 }
 
 /// One call through a gate: `args` are the callee's arguments followed by the target.
@@ -320,14 +334,16 @@ fn call(
         (depth, kernel.threads.get(&tid).map_or(0, |thread| thread.kb_addr))
     };
     let task = Task { pid, tid, kb };
+    let mut counts = DyncallCounts::default();
     let outcome = if usize::try_from(depth).is_ok_and(|d| d <= MAX_HOST_TO_WASM_ENTRY_DEPTH) {
-        enter(caller, &os, task, sig, table, &args, bits_of(target))
+        enter(caller, &os, task, sig, table, &args, bits_of(target), &mut counts)
     } else {
         Err(fault(SIGSEGV, None, format!("{depth} nested calls into RV64 code")).into())
     };
     // On every way out, a thread that unwinds included: it has no interpreter frame until it
-    // comes back in.
-    let _ = lock_caller_kernel(&os)?.leave_dyncall_frame(tid);
+    // comes back in. What the code did is added to its process here, under the lock this takes
+    // anyway (`/proc/<pid>/dyncall`, `docs/abi.md` §12.7).
+    let _ = lock_caller_kernel(&os)?.leave_dyncall_frame(pid, tid, &counts);
 
     // The caller of an unwinding thread does not look at the result, which is zero.
     let cpu = outcome?;

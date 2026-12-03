@@ -82,6 +82,7 @@ def _merge_overlay_tar(
         "usr/share/libc-test/manifest.json",
         "usr/share/busybox-tests/manifest.json",
         "usr/share/python-ctypes-tests/manifest.json",
+        "usr/share/pcre2-tests/manifest.json",
     }
     clean_strip = _norm_tar_path(strip_prefix)
     clean_dest = _norm_tar_path(dest_prefix)
@@ -483,6 +484,33 @@ def expand_discovered_cases(
                         "id": f"ctypes/{module}",
                         "argv": [str(manifest["python"]), str(manifest["runner"]), module],
                         "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+                        "memory": memory,
+                        "timeout": timeout,
+                        "check_mode": "exit_only",
+                        "expected_status": 0,
+                    }
+                )
+        elif kind == "pcre2-tests":
+            # PCRE2's own suites against the `pcre2` package, whose JIT emits RV64 code that the
+            # kernel interprets (`docs/abi.md` §12): one case per `RunTest` test, each with and
+            # without the JIT in 8-, 16- and 32-bit mode, `RunGrepTest`, `pcre2_jit_test`, and
+            # `pcre2-bench` with a minimal run, which checks the JIT finds what the interpreter
+            # finds.
+            manifest = extracted_manifests.get("usr/share/pcre2-tests/manifest.json")
+            if manifest is None:
+                continue
+            exclude_ids = set(spec.get("exclude", []))
+            timeout = float(spec.get("timeout", 600.0))
+            memory = str(spec.get("memory", "512m"))
+            for item in manifest.get("cases", []):
+                raw_id = str(item["id"])
+                if raw_id in exclude_ids:
+                    continue
+                discovered.append(
+                    {
+                        "id": f"pcre2/{raw_id}",
+                        "argv": [str(a) for a in item["argv"]],
+                        "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp", "LC_ALL=C"],
                         "memory": memory,
                         "timeout": timeout,
                         "check_mode": "exit_only",

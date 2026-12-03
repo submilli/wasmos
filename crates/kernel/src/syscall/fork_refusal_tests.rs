@@ -172,7 +172,9 @@ fn dyncall_frames_refuse_without_flag_logging_missing_module_and_allow_when_all_
         );
     }
     assert_eq!(h.kernel.fork_refusals.records().len(), 4, "nothing more was refused");
-    assert_eq!(h.kernel.leave_dyncall_frame(1), Ok(0));
+    let counts = crate::dyncall_counts::DyncallCounts { entries: 1, instructions: 7, callouts: 0, ecalls: 4 };
+    assert_eq!(h.kernel.leave_dyncall_frame(1, 1, &counts), Ok(0));
+    assert_eq!(h.kernel.processes.get(&1).map(|p| p.dyncall_counts), Some(counts), "added to the process");
 }
 
 #[test]

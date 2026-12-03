@@ -10,6 +10,7 @@ use wasmos_abi::wire::{DirEntry, KStat};
 use wasmos_abi::{Errno, RV64_ISA};
 
 use super::path::{hash_ino, read_slice_at};
+use crate::dyncall_counts::DyncallCounts;
 
 const DEFAULT_MTIME: i64 = 1_700_000_000;
 
@@ -53,6 +54,8 @@ pub struct ProcEntrySnapshot {
     pub vm_rss_bytes: u64,
     pub num_threads: usize,
     pub fds: Vec<i32>,
+    /// `/proc/<pid>/dyncall` (`docs/abi.md` §12.7).
+    pub dyncall: DyncallCounts,
 }
 
 /// Snapshot of system & process state used when reading `/proc` and `/sys`.
@@ -374,7 +377,7 @@ impl ProcFs {
                 de(3, DT_REG, "status"), de(4, DT_REG, "cmdline"), de(5, DT_REG, "comm"),
                 de(6, DT_LNK, "exe"), de(7, DT_LNK, "cwd"), de(8, DT_DIR, "fd"),
                 de(9, DT_REG, "environ"), de(10, DT_REG, "statm"), de(11, DT_REG, "cgroup"),
-                de(12, DT_REG, "mountinfo"),
+                de(12, DT_REG, "mountinfo"), de(13, DT_REG, "dyncall"),
             ]));
         }
         match parts.get(1).copied() {
@@ -383,6 +386,7 @@ impl ProcFs {
                 b"1 1 0:1 / / rw - rootfs rootfs rw\n2 1 0:2 / /proc rw,nosuid,nodev,noexec - proc proc rw\n3 1 0:3 / /dev rw - devtmpfs devtmpfs rw\n4 1 0:4 / /sys ro,nosuid,nodev,noexec - sysfs sysfs ro\n5 4 0:5 / /sys/fs/cgroup ro,nosuid,nodev,noexec - cgroup2 cgroup2 ro\n"
                     .to_vec(),
             )),
+            Some("dyncall") if parts.len() == 2 => Ok(ProcNode::File(p.dyncall.render().into_bytes())),
             Some("comm") if parts.len() == 2 => Ok(ProcNode::File(format!("{}\n", p.comm).into_bytes())),
             Some("cmdline") if parts.len() == 2 => Ok(join_nul(&p.argv)),
             Some("environ") if parts.len() == 2 => Ok(join_nul(&p.env)),

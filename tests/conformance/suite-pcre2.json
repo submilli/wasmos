@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "name": "wasmos-conformance-pcre2-jit",
+  "warmup_argvs": [
+    ["/usr/bin/pcre2test", "-C", "jit"]
+  ],
+  "image_source": {
+    "kind": "fixture-rootfs",
+    "manifest": "crates/kernel/tests/fixtures/manifest.json",
+    "dirs": ["bin", "etc", "lib", "root", "tmp", "usr", "usr/bin", "usr/lib"],
+    "overlays": [
+      {
+        "name": "musl",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/musl@sha256:4724c466d9e35b54718e68661d7a21d03efcaf1c946d9ab1c5f0e2ed34f756af"
+      },
+      {
+        "name": "busybox",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/busybox@sha256:b5a5ff1653019a1379b9e485cb0039d2ea78d509ee9fb7defb78d3c011488472"
+      },
+      {
+        "name": "pcre2",
+        "abi": 2,
+        "allow_tag": true,
+        "reference": "ghcr.io/wasmos-pkgs/pcre2:v2-10.49-r0"
+      },
+      {
+        "name": "pcre2-tests",
+        "abi": 2,
+        "allow_tag": true,
+        "reference": "ghcr.io/wasmos-pkgs/pcre2-tests:v2-10.49-r0"
+      }
+    ],
+    "symlinks": [
+      { "dest": "/bin/cat", "target": "/bin/busybox" },
+      { "dest": "/bin/cmp", "target": "/bin/busybox" },
+      { "dest": "/bin/cp", "target": "/bin/busybox" },
+      { "dest": "/bin/cut", "target": "/bin/busybox" },
+      { "dest": "/bin/diff", "target": "/bin/busybox" },
+      { "dest": "/bin/echo", "target": "/bin/busybox" },
+      { "dest": "/bin/env", "target": "/bin/busybox" },
+      { "dest": "/bin/expr", "target": "/bin/busybox" },
+      { "dest": "/bin/false", "target": "/bin/busybox" },
+      { "dest": "/bin/grep", "target": "/bin/busybox" },
+      { "dest": "/bin/head", "target": "/bin/busybox" },
+      { "dest": "/bin/ln", "target": "/bin/busybox" },
+      { "dest": "/bin/ls", "target": "/bin/busybox" },
+      { "dest": "/bin/mkdir", "target": "/bin/busybox" },
+      { "dest": "/bin/mv", "target": "/bin/busybox" },
+      { "dest": "/bin/printf", "target": "/bin/busybox" },
+      { "dest": "/bin/pwd", "target": "/bin/busybox" },
+      { "dest": "/bin/rm", "target": "/bin/busybox" },
+      { "dest": "/bin/sed", "target": "/bin/busybox" },
+      { "dest": "/bin/sh", "target": "/bin/busybox" },
+      { "dest": "/bin/sort", "target": "/bin/busybox" },
+      { "dest": "/bin/tail", "target": "/bin/busybox" },
+      { "dest": "/bin/test", "target": "/bin/busybox" },
+      { "dest": "/bin/touch", "target": "/bin/busybox" },
+      { "dest": "/bin/tr", "target": "/bin/busybox" },
+      { "dest": "/bin/true", "target": "/bin/busybox" },
+      { "dest": "/bin/uname", "target": "/bin/busybox" },
+      { "dest": "/bin/uniq", "target": "/bin/busybox" },
+      { "dest": "/bin/wc", "target": "/bin/busybox" },
+      { "dest": "/bin/which", "target": "/bin/busybox" }
+    ]
+  },
+  "discover": [
+    {
+      "kind": "pcre2-tests",
+      "timeout": 600,
+      "memory": "512m"
+    }
+  ]
+}

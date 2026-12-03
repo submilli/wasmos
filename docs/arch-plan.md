@@ -152,8 +152,8 @@ Last updated: 2026-12-03. This is the only place status is recorded.
 | M4-12 | Decode cache | M | Opus 5.5 | M4-07 | `done` |
 | M4-13 | Differential testing and fuzzing | M | Opus 5.5 | M4-05 | `waiting` |
 | M4-14 | First consumer: libffi | L | Fable 5.2 | M4-10 | `done` |
-| M4-15 | Second consumer and benchmarks | M | Opus 5.5 | M4-14 | `ready` |
-| M4-16 | Translating tier: design note | S | Fable 5.2 | M4-15 | `waiting` |
+| M4-15 | Second consumer and benchmarks | M | Opus 5.5 | M4-14 | `done` |
+| M4-16 | Translating tier: design note | S | Fable 5.2 | M4-15 | `ready` |
 | M4-17 | JavaScript runtime strategy | S | Fable 5.2 | M4-08 | `ready` |
 | M4-18 | RISC-V executables, translated ahead of time | L | Fable 5.2 | M3-04 | `done` |
 | M4-19 | Signal handlers in RISC-V executables | M | Fable 5.2 | M4-18 | `done` |
@@ -1170,11 +1170,52 @@ Repo: P · Depends: M4-14 · Model: Opus 5.5
 - **Do:** Port one code generator (`tcc -run` or PCRE2's JIT). Record interpreter throughput and gate overhead.
 - **Since M4-14:** libffi is the baseline for the gate: a call through its RV64 stub costs about 0.95 µs against 10 ns for a function pointer, nearly all of it entering and leaving the interpreter, and M4-14 left a fast path out until this is measured. A code generator passes aggregates and variadic arguments by the rules now listed in `abi.md` §12.2. `libc.so` is not linked with `--dyncall-may-fork`, so a `fork` under generated code is `ENOSYS` in a dynamically linked program. For a test payload, `python-ctypes-tests` and `tests/conformance/suite-ctypes.json` are the pattern: a package with the tests and a manifest, a `discover` kind in the runner, a CI job of its own.
 - **Done when:** results are published with the port.
+- **Outcome:** done on 2026-12-03, with PCRE2 10.49. The second consumer is PCRE2's JIT, chosen over `tcc -run`: it is a real code generator with a RISC-V backend that needs no change, it has a baseline to compare with (PCRE2's own interpreter, compiled to WebAssembly), and its tests are upstream's. What it leaves untested is a second producer of the aggregate and variadic rules of `abi.md` §12.2, which only libffi implements; `tcc` remains the candidate for that.
+  - **The port is configuration.** The library, `pcre2_jit_compile` and sljit itself are WebAssembly. sljit picks its target from a macro, so `sljitConfigPre.h` (sljit's own hook, `SLJIT_HAVE_CONFIG_PRE`) names `SLJIT_CONFIG_RISCV_64`, turns on the C and A extensions, and flushes with `riscv_flush_icache`. Zba, Zbb, Zicond and V stay off: sljit takes them only from `__riscv_*` macros, which a WebAssembly compiler never defines. `pcre2test -C` reports `RISCV (rv64gac) 64bit (little endian + unaligned)`. The JIT's code calls PCRE2's C helpers by `jalr` to their table indices, with scalar arguments: the bridge's claim that an unmodified generator works for scalar prototypes (§12.2) holds here.
+  - **One source change, in `pcre2grep`:** a callout script (`(?C"/bin/echo|...")`) runs its program with `fork` and `execv` from inside the match, which under the JIT is under RV64 code. With the published `libc.so`, linked without `--dyncall-may-fork` (M4-14), that `fork` is `ENOSYS`. It uses `posix_spawn` now, as §8.3 advises for a program that only starts another.
+  - **Counts, `/proc/<pid>/dyncall` (`abi.md` §12.7, new):** gate entries, instructions, calls out and `ecall`s of a process. The benchmark needs them to give a rate on code it did not write. `DyncallCounts` (`crates/kernel/src/dyncall_counts.rs`) is a field of `ProcessEntry`; `dyncall::call` counts in a local and adds it in `leave_dyncall_frame`, under the kernel lock it took there already, so the interpreter pays nothing more. A call is counted when it leaves; a call made again while a `fork` rewinds is not counted again.
+  - **Benchmark** (`tests/bench/pcre2_jit.py`, with `pcre2-bench` from `pcre2-tests`; release build, Apple silicon, best of three runs of at least 1 s per case). The same `bench.c` is built natively against the same release for the right-hand columns. Times per rep: one scan of a fixed 1 MiB text for every match of the pattern, 1000 calls on a 3-byte subject for `tiny-*`, one match with 1000 callouts, eight compiles.
+
+    | Case | wasmos JIT ms | wasmos no-JIT ms | JIT ÷ no-JIT | RV64 instructions | entries | M instr/s | native JIT ms | native no-JIT ms |
+    |---|---:|---:|---:|---:|---:|---:|---:|---:|
+    | literal `Sherlock` | 6.38 | 1.22 | 5.25 | 956,293 | 202 | 151 | 0.027 | 0.095 |
+    | class `[a-z]+ing\b` | 118.7 | 142.2 | 0.83 | 18,637,702 | 14,336 | 161 | 1.90 | 27.2 |
+    | alternation of five words | 44.3 | 5.99 | 7.40 | 5,948,112 | 12,363 | 143 | 1.10 | 1.73 |
+    | caseless `sherlock\s+holmes` | 9.02 | 17.6 | 0.51 | 1,429,426 | 270 | 159 | 0.054 | 1.17 |
+    | backref `\b(\w+)\s+\1\b` | 369.8 | 109.0 | 3.39 | 59,205,479 | 2,953 | 160 | 3.33 | 13.9 |
+    | e-mail address | 115.4 | 54.6 | 2.11 | 22,142,144 | 432 | 192 | 1.62 | 12.5 |
+    | UTF-8 `\p{Greek}+` | 295.1 | 61.8 | 4.78 | 51,436,849 | 7,249 | 175 | 1.80 | 15.3 |
+    | UTF-8 caseless words | 89.6 | 15.8 | 5.65 | 17,001,339 | 7,325 | 193 | 1.25 | 4.23 |
+    | `tiny-match` (1000 calls) | 0.808 | 0.296 | 2.73 | 77,000 | 1,000 | 129 | 0.010 | 0.025 |
+    | `tiny-nomatch` (1000 calls) | 0.825 | 0.278 | 2.97 | 68,000 | 1,000 | 111 | 0.011 | 0.053 |
+    | 1000 callouts in one match | 0.524 | 0.036 | 14.6 | 44,098 | 1 | 84 | 0.003 | 0.011 |
+    | compile eight patterns | 0.092 | 0.015 | 5.96 | – | – | – | 0.020 | 0.003 |
+
+    M instr/s takes out 213 ns per entry; what is left includes the WebAssembly side of `pcre2_match`. The gate alone, with RV64 code the benchmark writes (`gate-*`, not PCRE2): entering code that only returns and coming back costs **213 ns**; a call out to a C function that returns at once **188 ns**; a two-instruction loop runs at **135 M instructions/s**.
+    - **The interpreter runs real JIT code at 140–190 M instructions/s,** no slower than a tight loop: the decode cache (M4-12) holds, and the loads, stores and branches of generated code cost about what `addi` does. That is **40–240 times slower than the same JIT's native code.**
+    - **So the JIT loses to PCRE2's interpreter in six of eight scans,** by 2.1 to 7.4 times, and wins only where its code does much less work than the interpreter's (a class with a quantifier, a caseless literal). A program that runs here is better off without `pcre2_jit_compile` today. The library ships with the JIT, as PCRE2 leaves the choice to the program; `pcre2grep` uses it, as upstream does, and `--no-jit` turns it off.
+    - **The gate is about 20 times the cost of a native indirect call,** and on short subjects it is the larger part: `tiny-match` is 213 ns of entry and 77 instructions. Of libffi's 0.95 µs per call (M4-14), this entry and its stub's 43 instructions make about half. M4-14's fast path, a table of common signatures that calls the target without the stub, would save that half; it stays out until a workload needs it.
+    - **A call out from JIT code is 14.6 times one from WebAssembly** (524 against 36 ns per callout), most of it the 188 ns of leaving and re-entering the interpreter.
+    - **For the translating tier (M4-16):** compiled at native speed, the scans would drop to about the native JIT column, and the entries would then dominate: the alternation's 12,363 entries cost 2.6 ms at today's 213 ns, more than twice the native JIT's whole scan. Entry has to get about ten times cheaper along with the code.
+    - **Not about RV64, found on the way:** PCRE2's interpreter as WebAssembly is 3.5 to 16 times slower than natively. The worst cases, the literal and the caseless literal, are `memchr`-like scans, where Apple's libc uses vector instructions and musl's WebAssembly build does not.
+  - **Packages** (`wasmos-packages`):
+    - `pcre2` r0 (new): `libpcre2-8`, `-16`, `-32` and `-posix`, headers, `pcre2grep` and `pcre2test`, the JIT on.
+    - `pcre2-tests` r0 (new): `RunTest` and `RunGrepTest` with `testdata/`, `pcre2_jit_test`, `pcre2-bench` and its source, a `run.sh` that gives each script a directory of its own, and a manifest of 33 cases.
+  - **Verification**, all under the kernel, release build, macOS arm64:
+    - `RunTest`: every one of its 30 tests, each with and without the JIT in 8-, 16- and 32-bit mode, passes. The locale test skips itself (no `fr_FR` locale in the image), as do the EBCDIC ones and test 16 (for builds without the JIT).
+    - `RunGrepTest` passes, its script callouts included: RV64 code calls the callout, which starts `/bin/echo` with `posix_spawn`.
+    - `pcre2_jit_test`: all JIT regression tests and the invalid-UTF-8, -16 and -32 tests pass.
+    - 1 guest test, `crates/vm/tests/rv64_dyncall_counts.rs`: exact counts for a loop, a call out and an `ecall`, and zeros before any. Unit tests for the counts and the `/proc` file.
+    - **Deliberate breaks, each caught by the suite:** `lbu` in the interpreter sign-extending, 11 of 33 cases fail (several by running into their timeout); the JIT told the CPU has Zbb, 16 fail, `pcre2_jit_test` and `pcre2-bench` with `SIGILL`; `pcre2grep` back on `fork`, `RunGrepTest` fails with the refusal logged for `/lib/libc.so`.
+    - **Checks:** both `clippy` runs, the workspace tests (754) and the `wpkg` tests, `check-fixtures.py`, the build of the binaries and the conformance suite (43) pass. Run on macOS arm64 only.
+  - **Found, not fixed:** `wasmos run -i` with stdin from a pipe gives the guest nothing: `printf 'x\n' | wasmos run -i <root> /bin/busybox cat` prints nothing, and a `read` in `sh` gets an empty line. Not about dynamic code; the benchmark and the suite do not use stdin.
+  - **CI:** the `pcre2-jit` job runs `tests/conformance/suite-pcre2.json` (a root of `musl`, `busybox` with links for the applets the scripts use, `pcre2` and `pcre2-tests`) with the runner's new `pcre2-tests` discover kind: 33 cases, about 50 s with six jobs here. `pcre2` and `pcre2-tests` are named by tag (`allow_tag`) until they are published; then the tags become digests.
 
 ### M4-16 · Translating tier: design note `S`
 Repo: K · Depends: M4-15 · Model: Fable 5.2
 - **Do:** Write the design for interpreter-guided hot-trace / superblock translation of *dynamic* code (low hotness threshold to skip cold Sparkplug/Ignition/deopt paths, multi-block loop trace recording to avoid per-block register spills, `pc -> CompiledTrace` cache and `riscv_flush_icache`/`fence.i`/`mprotect` invalidation). Compare compiling hot traces to Wasm modules vs. emitting Cranelift IR directly via `cranelift-codegen` into a `hostmem` code slab (compile latency, Store module bloat, TCB/bounds-check cost). The second option now has a starting point: M4-18 lowers RV64GC to Cranelift IR for whole executables (`wasmos-rv64-aot`, through the foreign-code hook of arch §15), compiled as a module and not into a code slab; say what of it a trace compiler can reuse. No implementation.
-- **Done when:** the note picks the target architecture and states whether to build it.
+- **Since M4-15:** decided on 2026-12-03: the translating tier will be built, after this note; the note picks how. M4-15 measured what it has to beat, with PCRE2's JIT as the workload (`tests/bench/pcre2_jit.py`): the interpreter runs real JIT code at 140–190 M instructions/s, 40–230 times slower than the same JIT's native code, and slower than PCRE2's own interpreter compiled to WebAssembly in six of eight scans. Entering RV64 code costs about 210 ns and a call out about 190 ns; once instructions are cheap these dominate pattern searches with many short matches, so the design has to make entry cheaper too, not only the code. `/proc/<pid>/dyncall` gives the counts to judge a design by.
+- **Done when:** the note picks the target architecture.
 
 ### M4-17 · JavaScript runtime strategy `S`
 Repo: K, P · Depends: M4-08 · Model: Fable 5.2

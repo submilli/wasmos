@@ -766,6 +766,29 @@ A module linked with `--dyncall-may-fork` has every gate treated as a `fork` cal
 - **If the record does not fit** in the frame buffer, the process ends with `SIGILL`, as for a frame ([8.1](#81-the-sequence)). So does a gate import that is entered while `state` is *rewinding* and finds no record on top of the frame buffer: the frames are out of step, which a correctly instrumented program cannot cause.
 - **An RV64 frame that unwinds is no longer counted** against the 128, and is counted again when the thread comes back into it.
 
+### 12.7 Counts
+
+**v2.** `/proc/<pid>/dyncall` says what a process has done in RV64 code since it started. It is a wasmos file; Linux has none like it. One line per count, a name, a space and a decimal number:
+
+```text
+entries 4
+instructions 54
+callouts 1
+ecalls 1
+```
+
+| Name | Counts |
+|---|---|
+| `entries` | calls into RV64 code through a gate ([12.1](#121-the-gate)). A call that a `fork` takes out of the code and back in ([12.6](#126-fork-and-dynamic-code)) is one. |
+| `instructions` | instructions the interpreter completed. A jump below `DYN_BASE` and an `ecall` are among them; an instruction that ended the process is not. |
+| `callouts` | jumps below `DYN_BASE` that called a function-table entry ([12.3](#123-jumps-below-dyn_base)). A call made again when a `fork` rewinds is not counted again. |
+| `ecalls` | `ecall`s ([12.4](#124-system-calls-from-rv64-code)) |
+
+- **A call is counted when it returns** to the WebAssembly code that made it, or leaves through a `fork`, an exception or the end of the process. A call that is still running, such as the one a program reads the file from, is not in the counts yet.
+- All threads of the process count together. A new process starts at zero, a forked child included; `execve` does not reset them.
+- The numbers only grow. A count that reaches 2⁶⁴ − 1 stays there.
+- A program reads them before and after the work it measures; the cost of reading is that of any small file in `/proc`. It is how a benchmark finds the instructions it ran (arch-plan M4-15).
+
 ---
 
 ## 13. Dynamic linking
@@ -1038,7 +1061,7 @@ Differences from Linux:
 | `jmp_buf` | words 2 and 3 unused | word 2 holds `sig_depth` | M0-09 |
 | Indirect calls | plain `call_indirect` | gated; `submilli.dyncall_<sig>` | M0-12 |
 | Process creation | everything is `fork`; `SYS_vfork` existed | `SYS_spawn`; `SYS_vfork` removed; every call through `SYS__syscall` may fork | M0-02, M0-14 |
-| Dynamic code | not implemented | RV64GC; syscalls 258 and 259; `AT_HWCAP` | M0-13, M4 |
+| Dynamic code | not implemented | RV64GC; syscalls 258 and 259; `AT_HWCAP`; `/proc/<pid>/dyncall` | M0-13, M4 |
 | `submilli.yield` | imported | removed | M0-02 |
 | Guest `memory.grow` | possible | rejected at link time; fails at run time | M0-07, M0-13 |
 | Page size in checks | 4 KiB alignment on a 64 KiB page | 64 KiB throughout | M3-01 |

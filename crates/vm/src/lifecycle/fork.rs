@@ -466,6 +466,7 @@ pub(crate) async fn clone_forked_process(
                 runnable_threads: VecDeque::new(),
                 child_wq: WaitQueue::new(),
                 group_exit_status: None,
+                dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
             },
         );
         k.enqueue_runnable(child_pid);

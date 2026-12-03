@@ -165,6 +165,53 @@ jobs:
           path: target/ctypes-report.json
           if-no-files-found: ignore
 
+  # PCRE2 with its JIT emitting RV64 code (arch-plan.md M4-15): upstream's RunTest (every test
+  # with and without the JIT), RunGrepTest and pcre2_jit_test from the `pcre2-tests` package,
+  # one case each, and a short run of pcre2-bench that checks the JIT finds what the
+  # interpreter finds. Release build: the JIT's code runs in the interpreter.
+  pcre2-jit:
+    name: PCRE2 JIT over RV64 dynamic code (linux-x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pcre2-jit
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Build wasmos
+        run: cargo build --release -p wasmos-cli --bin wasmos
+
+      - name: Cache conformance OCI overlays
+        uses: actions/cache@v4
+        with:
+          path: target/conformance-cache
+          key: pcre2-overlays-${{ hashFiles('tests/conformance/suite-pcre2.json') }}
+
+      - name: Run PCRE2's tests under the kernel
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tests/conformance/runner.py \
+            --wasmos target/release/wasmos \
+            --suite tests/conformance/suite-pcre2.json \
+            --strict-xpass \
+            --quiet-pass \
+            --json-report target/pcre2-report.json
+
+      - name: Upload PCRE2 report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pcre2-report
+          path: target/pcre2-report.json
+          if-no-files-found: ignore
+
   kernel:
     name: Build, lint, test & conformance (${{ matrix.target }})
     runs-on: ${{ matrix.os }}

@@ -343,6 +343,7 @@ impl KernelState {
                     vm_rss_bytes: p.mm.committed_bytes().max(65_536),
                     num_threads: p.threads.len().max(1),
                     fds: p.fds.keys().copied().collect(),
+                    dyncall: p.dyncall_counts,
                 },
             );
         }
