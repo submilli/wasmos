@@ -177,6 +177,7 @@ pub(crate) async fn exec_replace_process(
             );
 
         k.sig2.prepare_exec(pid, &old_tids, caller_tid);
+        k.clear_posix_timers_for_exec(pid);
         for &old_tid in &old_tids {
             let _ = k.mark_thread_dead(old_tid);
         }

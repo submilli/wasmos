@@ -23,7 +23,7 @@ mod tests;
 
 use std::time::Instant;
 
-pub use self::timer::TimerHeap;
+pub use self::timer::{TimerHeap, TimerKey};
 use crate::event::WaitQueue;
 use crate::state::{FutexKey, KernelState, ThreadEntry};
 
@@ -472,26 +472,17 @@ impl KernelState {
     /// scanning `self.threads`.
     #[must_use]
     pub fn earliest_deadline(&self) -> Option<Instant> {
-        self.timers.earliest_matching(|tid| {
-            self.threads
-                .get(&tid)
-                .and_then(|t| self.processes.get(&t.pid))
-                .is_some_and(|p| !p.stopped)
-        })
+        self.timers
+            .earliest_matching_key(|key| self.is_timer_key_active(key))
     }
 
-    /// Wakes all threads whose timer deadline `<= now` in `O(expired * log W)` without scanning
-    /// uninvolved threads.
+    /// Fires all expired timer entries (`<= now`) in `O(expired * log W)` without scanning
+    /// uninvolved threads or timers, returning the count of threads woken.
     pub fn wake_expired_timers(&mut self, now: Instant) -> usize {
-        let expired = self.timers.pop_expired(now);
+        let expired = self.timers.pop_expired_keys(now);
         let mut count = 0_usize;
-        for tid in expired {
-            if let Some(t) = self.threads.get_mut(&tid) {
-                t.wait_deadline = None;
-            }
-            if self.wake_thread(tid) {
-                count = count.saturating_add(1);
-            }
+        for (dl, key) in expired {
+            count = count.saturating_add(self.fire_expired_timer_key(dl, key, now));
         }
         count
     }

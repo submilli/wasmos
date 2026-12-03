@@ -201,6 +201,10 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
             Ok(v) => v,
             Err(e) => return SyscallOutcome::err(e),
         },
+        OpenFileKind::TimerFd(tfd_id) => match super::timerfd::try_read_timerfd(ctx, tfd_id, buf, max_len) {
+            Ok(v) => v,
+            Err(e) => return SyscallOutcome::err(e),
+        },
         OpenFileKind::StdoutCapture
         | OpenFileKind::StderrCapture
         | OpenFileKind::PipeWrite(_)
@@ -456,7 +460,7 @@ pub(super) fn write_single_step(
             Ok(i64::try_from(bytes.len()).unwrap_or(0))
         }
         OpenFileKind::CharDev(CharDevice::Full) => Err(Errno::Enospc),
-        OpenFileKind::SignalFd(_) => Err(Errno::Einval),
+        OpenFileKind::SignalFd(_) | OpenFileKind::TimerFd(_) => Err(Errno::Einval),
         OpenFileKind::EventFd(efd_id) => (|| -> Result<i64, Errno> {
             let add_val = bytes.get(..8).and_then(|s| <[u8; 8]>::try_from(s).ok()).map(u64::from_le_bytes).filter(|&v| v != u64::MAX).ok_or(Errno::Einval)?;
             let wq = {

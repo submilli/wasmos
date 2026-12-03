@@ -55,6 +55,11 @@ impl KernelState {
                 .signalfds
                 .get(sid)
                 .map_or_else(WaitQueue::new, |s| s.wq.clone()),
+            OpenFileKind::TimerFd(tid) => self
+                .timer_objs
+                .timerfds
+                .get(tid)
+                .map_or_else(WaitQueue::new, |t| t.wq.clone()),
             _ => WaitQueue::new(),
         };
         let id = self.next_ofd_id;
@@ -235,6 +240,7 @@ impl KernelState {
                     let _ = self.notify_wq(&sfd.wq, POLLERR | POLLHUP | POLLNVAL);
                 }
             }
+            OpenFileKind::TimerFd(tfd_id) => self.close_timerfd(tfd_id),
             OpenFileKind::VfsFile { path, .. } if path.starts_with("/.unlinked/") => {
                 let still_open = self.open_files.values().any(|o| {
                     o.ref_count > 0

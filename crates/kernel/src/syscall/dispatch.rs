@@ -14,7 +14,7 @@ use wasmos_abi::syscalls::{SYSCALL_SPECS, nr};
 use super::seam::{SyscallCtx, SyscallOutcome};
 use super::{
     arg_i32, arg_i64, arg_u64, clone3, fs, io, mm, net, poll, process, riscv, signal, signal_ext,
-    sync, time_sys,
+    sync, time_sys, timerfd, timers,
 };
 use crate::state::ForkRequest;
 
@@ -112,6 +112,9 @@ const FS_IO_POLL_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::SYNC, |c, _| fs::sys_sync(c)),
     (nr::FSYNC, |c, a| fs::sys_fsync(c, arg_i32(a, 0))),
     (nr::FDATASYNC, |c, a| fs::sys_fsync(c, arg_i32(a, 0))),
+    (nr::TIMERFD_CREATE, |c, a| timerfd::sys_timerfd_create(c, arg_i32(a, 0), arg_i32(a, 1))),
+    (nr::TIMERFD_SETTIME, |c, a| timerfd::sys_timerfd_settime(c, arg_i32(a, 0), arg_i32(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
+    (nr::TIMERFD_GETTIME, |c, a| timerfd::sys_timerfd_gettime(c, arg_i32(a, 0), arg_u64(a, 1))),
     (nr::UTIMENSAT, |c, a| fs::sys_utimensat(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_i32(a, 3))),
     (nr::STATX, |c, a| fs::sys_statx(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 4))),
     (nr::CLOSE_RANGE, |c, a| io::sys_close_range(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2))),
@@ -126,7 +129,13 @@ const TASK_SYNC_SIG_TIME_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::SET_ROBUST_LIST, |c, a| sync::sys_set_robust_list(c, arg_u64(a, 0), arg_u64(a, 1))),
     (nr::GET_ROBUST_LIST, |c, a| sync::sys_get_robust_list(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
     (nr::NANOSLEEP, |c, a| time_sys::sys_nanosleep(c, arg_u64(a, 0))),
-    (nr::SETITIMER, |c, a| time_sys::sys_setitimer(c, arg_u64(a, 2))),
+    (nr::GETITIMER, |c, a| timers::sys_getitimer(c, arg_i32(a, 0), arg_u64(a, 1))),
+    (nr::SETITIMER, |c, a| timers::sys_setitimer(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::TIMER_CREATE, |c, a| timers::sys_timer_create(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
+    (nr::TIMER_GETTIME, |c, a| timers::sys_timer_gettime(c, arg_i64(a, 0), arg_u64(a, 1))),
+    (nr::TIMER_GETOVERRUN, |c, a| timers::sys_timer_getoverrun(c, arg_i64(a, 0))),
+    (nr::TIMER_SETTIME, |c, a| timers::sys_timer_settime(c, arg_i64(a, 0), arg_i32(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
+    (nr::TIMER_DELETE, |c, a| timers::sys_timer_delete(c, arg_i64(a, 0))),
     (nr::CLOCK_GETTIME, |c, a| time_sys::sys_clock_gettime(c, arg_i32(a, 0), arg_u64(a, 1))),
     (nr::CLOCK_GETRES, |c, a| time_sys::sys_clock_getres(c, arg_u64(a, 1))),
     (nr::CLOCK_NANOSLEEP, |c, a| time_sys::sys_clock_nanosleep(c, arg_i32(a, 0), arg_i32(a, 1), arg_u64(a, 2))),

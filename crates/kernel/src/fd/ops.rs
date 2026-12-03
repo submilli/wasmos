@@ -34,6 +34,7 @@ pub enum OpenFileKind {
     Epoll(u64),
     EventFd(u64),
     SignalFd(u64),
+    TimerFd(u64),
     VfsFile {
         path: String,
         offset: u64,
@@ -181,6 +182,16 @@ impl FdOps for OpenFileKind {
                     0
                 }
             }
+            Self::TimerFd(tfd_id) => {
+                let Some(tfd) = kernel.timer_objs.timerfds.get(tfd_id) else {
+                    return POLLNVAL;
+                };
+                let ready = tfd.expirations > 0
+                    || tfd
+                        .next_expiry
+                        .is_some_and(|dl| kernel.clock.now_instant() >= dl);
+                if ready { POLLIN | EPOLLRDNORM } else { 0 }
+            }
             Self::CharDev(_) | Self::VfsFile { .. } => {
                 POLLIN | POLLOUT | EPOLLRDNORM | EPOLLWRNORM
             }
@@ -214,7 +225,7 @@ impl FdOps for OpenFileKind {
                 0,
                 SYNTHETIC_MTIME_SEC,
             )),
-            Self::Epoll(eid) | Self::EventFd(eid) | Self::SignalFd(eid) => Ok(KStat::synthetic(
+            Self::Epoll(eid) | Self::EventFd(eid) | Self::SignalFd(eid) | Self::TimerFd(eid) => Ok(KStat::synthetic(
                 eid.saturating_add(20_000),
                 S_IFREG | 0o600,
                 0,
@@ -257,6 +268,13 @@ impl FdOps for OpenFileKind {
                 } else {
                     0
                 }
+            }),
+            Self::TimerFd(tfd_id) => kernel.timer_objs.timerfds.get(tfd_id).map(|tfd| {
+                let ready = tfd.expirations > 0
+                    || tfd
+                        .next_expiry
+                        .is_some_and(|dl| kernel.clock.now_instant() >= dl);
+                if ready { 8 } else { 0 }
             }),
             Self::StdinPipe => Some(kernel.stdin_data.len().saturating_sub(kernel.stdin_pos)),
             _ => None,

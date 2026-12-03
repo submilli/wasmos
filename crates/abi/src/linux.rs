@@ -219,8 +219,35 @@ pub const MADV_PAGEOUT: i32 = 21;
 pub const MADV_POPULATE_READ: i32 = 22;
 pub const MADV_POPULATE_WRITE: i32 = 23;
 
-// Timer, eventfd, and signalfd flags
+// Clock IDs (`<linux/time.h>`)
+pub const CLOCK_REALTIME: i32 = 0;
+pub const CLOCK_MONOTONIC: i32 = 1;
+pub const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+pub const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+pub const CLOCK_MONOTONIC_RAW: i32 = 4;
+pub const CLOCK_REALTIME_COARSE: i32 = 5;
+pub const CLOCK_MONOTONIC_COARSE: i32 = 6;
+pub const CLOCK_BOOTTIME: i32 = 7;
+pub const CLOCK_REALTIME_ALARM: i32 = 8;
+pub const CLOCK_BOOTTIME_ALARM: i32 = 9;
+
+// Interval timer types (`<sys/time.h>` / `<linux/time.h>`)
+pub const ITIMER_REAL: i32 = 0;
+pub const ITIMER_VIRTUAL: i32 = 1;
+pub const ITIMER_PROF: i32 = 2;
+
+// POSIX timer `sigevent` notification modes (`<asm-generic/siginfo.h>`)
+pub const SIGEV_SIGNAL: i32 = 0;
+pub const SIGEV_NONE: i32 = 1;
+pub const SIGEV_THREAD: i32 = 2;
+pub const SIGEV_THREAD_ID: i32 = 4;
+
+// Timer, timerfd, eventfd, and signalfd flags
 pub const TIMER_ABSTIME: i32 = 1;
+pub const TFD_TIMER_ABSTIME: i32 = 1;
+pub const TFD_TIMER_CANCEL_ON_SET: i32 = 2;
+pub const TFD_NONBLOCK: i32 = O_NONBLOCK;
+pub const TFD_CLOEXEC: i32 = O_CLOEXEC;
 pub const EFD_SEMAPHORE: i32 = 1;
 pub const EFD_NONBLOCK: i32 = 0o4_000;
 pub const EFD_CLOEXEC: i32 = 0o2_000_000;

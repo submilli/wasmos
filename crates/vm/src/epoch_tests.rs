@@ -83,6 +83,7 @@ fn make_minimal_os(host: Arc<Host>, slice_ticks: u64) -> Arc<Os> {
         threads: BTreeMap::new(),
         futex_queues: wasmos_kernel::state::FutexTable::new(),
         timers: TimerHeap::with_notify(Arc::clone(&timer_notify)),
+        timer_objs: Default::default(),
         zombies: BTreeMap::new(),
         pipes: BTreeMap::new(),
         proc_run_queue: VecDeque::new(),

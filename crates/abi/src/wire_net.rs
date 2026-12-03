@@ -1,10 +1,10 @@
-//! Network, socket-message, `ioctl`, and interval-timer UAPI wire layouts.
+//! Network, socket-message, and `ioctl` UAPI wire layouts.
 
 #![forbid(unsafe_code)]
 
 use crate::Errno;
 use crate::linux::AF_INET;
-use crate::wire::{AbiDecode, AbiEncode, Timeval};
+use crate::wire::{AbiDecode, AbiEncode};
 
 fn put_slice(dst: &mut [u8], off: usize, src: &[u8]) {
     if let Some(s) = dst.get_mut(off..off.saturating_add(src.len())) {
@@ -16,44 +16,6 @@ fn get_arr<const K: usize>(src: &[u8], off: usize) -> Result<[u8; K], Errno> {
     src.get(off..off.saturating_add(K))
         .and_then(|s| s.try_into().ok())
         .ok_or(Errno::Efault)
-}
-
-/// Linux `struct itimerval` (32 bytes).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ITimerVal {
-    pub it_interval: Timeval,
-    pub it_value: Timeval,
-}
-
-impl ITimerVal {
-    pub const BYTES: usize = 32;
-
-    #[must_use]
-    pub fn encode(&self) -> [u8; Self::BYTES] {
-        <Self as AbiEncode<32>>::encode(self)
-    }
-
-    pub fn decode(raw: &[u8]) -> Result<Self, Errno> {
-        <Self as AbiDecode<32>>::decode_slice(raw)
-    }
-}
-
-impl AbiEncode<32> for ITimerVal {
-    fn encode(&self) -> [u8; 32] {
-        let mut out = [0_u8; 32];
-        put_slice(&mut out, 0, &self.it_interval.encode());
-        put_slice(&mut out, 16, &self.it_value.encode());
-        out
-    }
-}
-
-impl AbiDecode<32> for ITimerVal {
-    fn decode(raw: &[u8; 32]) -> Result<Self, Errno> {
-        Ok(Self {
-            it_interval: Timeval::decode(&get_arr::<16>(raw, 0)?)?,
-            it_value: Timeval::decode(&get_arr::<16>(raw, 16)?)?,
-        })
-    }
 }
 
 /// Linux `struct msghdr` on LP64 / `wasm64` (56 bytes).
@@ -458,13 +420,7 @@ mod tests {
     use crate::linux::{AF_INET6, SCM_RIGHTS, SOL_SOCKET};
 
     #[test]
-    fn net_and_timer_wire_layouts_roundtrip() {
-        let itv = ITimerVal {
-            it_interval: Timeval { secs: 1, usecs: 250 },
-            it_value: Timeval { secs: 2, usecs: 500 },
-        };
-        assert_eq!(ITimerVal::decode(&itv.encode()), Ok(itv));
-
+    fn net_wire_layouts_roundtrip() {
         let mh = MsgHdr {
             msg_name: 0x1000,
             msg_namelen: 16,

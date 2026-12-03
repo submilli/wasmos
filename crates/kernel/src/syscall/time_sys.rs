@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use wasmos_abi::linux::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, TIMER_ABSTIME};
-use wasmos_abi::wire::{ITimerVal, RUsage, Rlimit64, SysInfo, Timespec, Timeval, Tms, UtsName};
+use wasmos_abi::wire::{RUsage, Rlimit64, SysInfo, Timespec, Timeval, Tms, UtsName};
 use wasmos_abi::Errno;
 
 use super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
@@ -174,10 +174,6 @@ pub fn sys_getrusage(ctx: &mut SyscallCtx<'_>, usage_ptr: u64) -> SyscallOutcome
     }
     let rusage = RUsage::from_elapsed(ctx.kernel.clock.monotonic_elapsed());
     ctx.write_struct(usage_ptr, &rusage).map(|()| 0).into()
-}
-
-pub fn sys_setitimer(ctx: &mut SyscallCtx<'_>, ovalue_ptr: u64) -> SyscallOutcome {
-    ctx.write_opt_struct(ovalue_ptr, &ITimerVal::default()).map(|()| 0).into()
 }
 
 pub fn sys_getcpu(ctx: &mut SyscallCtx<'_>, cpu_ptr: u64, node_ptr: u64) -> SyscallOutcome {
@@ -395,7 +391,7 @@ mod tests {
         assert_eq!(h.call(|c| sys_getrandom(c, rnd_buf, 16, 0x100)), SyscallOutcome::err(Errno::Einval));
         assert_eq!(h.call(|c| sys_getrandom(c, u64::MAX, 16, 0)), SyscallOutcome::err(Errno::Efault));
 
-        assert_eq!(h.call(|c| sys_setitimer(c, itimer_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| super::super::timers::sys_setitimer(c, 0, 0, itimer_buf)), SyscallOutcome::ok(0));
         assert_eq!(h.call(|c| sys_getcpu(c, cpu_buf, cpu_buf.saturating_add(4))), SyscallOutcome::ok(0));
     }
 

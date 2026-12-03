@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use wasmos_abi::Errno;
-use wasmos_abi::signal::{SI_TKILL, SI_USER, SIGKILL, SIGRTMIN, SigInfo};
+use wasmos_abi::signal::{SI_TIMER, SI_TKILL, SI_USER, SIGKILL, SIGRTMIN, SigInfo};
 
 use super::{NSIG, sig_bit};
 use crate::budget::{BudgetGuard, MemoryBudget};
@@ -239,6 +239,25 @@ impl SigPending {
             self.mask &= !bit;
         }
         Some(popped.map_or_else(|| default_siginfo(sig), |q| q.info))
+    }
+
+    /// If a `SI_TIMER` signal for `timer_id` is already queued in `self.queue`, increments its
+    /// overrun counter by `add_ticks` (capped at `i32::MAX`) and returns `Some(new_overrun)`.
+    pub fn coalesce_pending_timer(
+        &mut self,
+        sig: u8,
+        timer_id: i32,
+        add_ticks: u64,
+    ) -> Option<i32> {
+        let entry = self.queue.iter_mut().find(|q| {
+            q.sig == sig && q.info.si_code == SI_TIMER && q.info.si_timerid() == timer_id
+        })?;
+        let cur = u64::try_from(entry.info.si_overrun().max(0)).unwrap_or(0);
+        let max_overrun = u64::try_from(i32::MAX).unwrap_or(0);
+        let next = cur.saturating_add(add_ticks).min(max_overrun);
+        let next_i32 = i32::try_from(next).unwrap_or(i32::MAX);
+        entry.info.set_si_overrun(next_i32);
+        Some(next_i32)
     }
 
     /// Dequeues the highest-priority pending signal not in `held_mask`.

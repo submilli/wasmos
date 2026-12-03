@@ -225,6 +225,39 @@ pub struct SigInfo {
 impl SigInfo {
     pub const BYTES: usize = 128;
 
+    /// Constructs a `SI_TIMER` `SigInfo` carrying `(timer_id, overrun, value)` at Linux LP64
+    /// `_sifields._timer` offsets (`si_timerid` at +16, `si_overrun` at +20, `si_value` at +24).
+    #[must_use]
+    pub const fn timer(sig: u8, timer_id: i32, overrun: i32, value: u64) -> Self {
+        Self {
+            si_signo: sig as i32,
+            si_errno: 0,
+            si_code: SI_TIMER,
+            si_pid: timer_id,
+            si_uid: u32::from_ne_bytes(overrun.to_ne_bytes()),
+            si_status: 0,
+            si_value: value,
+            si_addr: 0,
+        }
+    }
+
+    /// Returns `si_timerid` for `SI_TIMER` signals (stored in the `_timer._tid` slot at +16).
+    #[must_use]
+    pub const fn si_timerid(&self) -> i32 {
+        self.si_pid
+    }
+
+    /// Returns `si_overrun` for `SI_TIMER` signals (stored in the `_timer._overrun` slot at +20).
+    #[must_use]
+    pub const fn si_overrun(&self) -> i32 {
+        i32::from_ne_bytes(self.si_uid.to_ne_bytes())
+    }
+
+    /// Updates `si_overrun` for a queued `SI_TIMER` signal.
+    pub const fn set_si_overrun(&mut self, overrun: i32) {
+        self.si_uid = u32::from_ne_bytes(overrun.to_ne_bytes());
+    }
+
     #[must_use]
     pub fn encode(self) -> [u8; Self::BYTES] {
         let mut out = [0_u8; Self::BYTES];
@@ -244,7 +277,7 @@ impl SigInfo {
             write_u32_le(&mut out, 20, self.si_uid);
             if self.si_signo == i32::from(SIGCHLD) && self.si_code > 0 {
                 write_i32_le(&mut out, 24, self.si_status);
-            } else if self.si_value != 0 {
+            } else if self.si_code == SI_TIMER || self.si_value != 0 {
                 write_u64_le(&mut out, 24, self.si_value);
             } else {
                 write_i32_le(&mut out, 24, self.si_status);
@@ -303,8 +336,13 @@ impl SigInfo {
         write_u32_le(&mut out, 0, u32::try_from(self.si_signo).unwrap_or(0));
         write_i32_le(&mut out, 4, self.si_errno);
         write_i32_le(&mut out, 8, self.si_code);
-        write_u32_le(&mut out, 12, u32::from_ne_bytes(self.si_pid.to_ne_bytes()));
-        write_u32_le(&mut out, 16, self.si_uid);
+        if self.si_code == SI_TIMER {
+            write_u32_le(&mut out, 24, u32::from_ne_bytes(self.si_pid.to_ne_bytes()));
+            write_u32_le(&mut out, 32, self.si_uid);
+        } else {
+            write_u32_le(&mut out, 12, u32::from_ne_bytes(self.si_pid.to_ne_bytes()));
+            write_u32_le(&mut out, 16, self.si_uid);
+        }
         write_i32_le(&mut out, 40, self.si_status);
         let [v0, v1, v2, v3, _, _, _, _] = self.si_value.to_le_bytes();
         write_i32_le(&mut out, 44, i32::from_le_bytes([v0, v1, v2, v3]));
@@ -486,5 +524,12 @@ mod tests {
         assert_eq!(SigInfo::decode(&chld.encode()), Ok(chld));
         let fault = SigInfo { si_signo: i32::from(SIGSEGV), si_code: 1, si_addr: 0x1234_5678, ..SigInfo::default() };
         assert_eq!(SigInfo::decode(&fault.encode()), Ok(fault));
+        let mut tmr = SigInfo::timer(SIGRTMIN, 7, 3, 0xfeed_face);
+        tmr.set_si_overrun(5);
+        assert_eq!((tmr.si_timerid(), tmr.si_overrun()), (7, 5));
+        let tmr_sfd = tmr.encode_signalfd();
+        assert_eq!(tmr_sfd.get(24..28), Some(&7_u32.to_le_bytes()[..]));
+        assert_eq!(tmr_sfd.get(32..36), Some(&5_u32.to_le_bytes()[..]));
+        assert_eq!(tmr_sfd.get(48..56), Some(&0xfeed_face_u64.to_le_bytes()[..]));
     }
 }

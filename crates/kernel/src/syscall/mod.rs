@@ -27,6 +27,8 @@ mod spawn_actions;
 pub mod spawn_async;
 pub mod sync;
 pub mod time_sys;
+pub mod timerfd;
+pub mod timers;
 
 #[cfg(test)]
 mod clone_tests;
@@ -36,6 +38,8 @@ mod fork_fb_tests;
 mod fork_refusal_tests;
 #[cfg(test)]
 mod signal_complete_tests;
+#[cfg(test)]
+mod timers_tests;
 
 pub use self::dispatch::{SyscallHandler, lookup_import_handler, lookup_nr_handler, resolve_syscall};
 pub use self::harness::SyscallHarness;

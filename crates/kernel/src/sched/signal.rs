@@ -39,10 +39,12 @@ fn is_disposition_ignored(proc_entry: &ProcessEntry, sig: u8) -> bool {
 }
 
 impl KernelState {
-    fn notify_signalfds(&mut self, sig: u8) {
+    fn notify_signalfds(&mut self, sig: u8) -> usize {
+        let mut woken = 0_usize;
         for wq in self.sig2.matching_signalfd_wqs(sig) {
-            let _ = self.notify_wq(&wq, POLLIN | EPOLLRDNORM);
+            woken = woken.saturating_add(self.notify_wq(&wq, POLLIN | EPOLLRDNORM));
         }
+        woken
     }
 
     fn is_ignored_for_tid(&self, pid: i32, tid: i32, sig: u8) -> bool {
@@ -134,19 +136,22 @@ impl KernelState {
         sig: u8,
         info: SigInfo,
         is_sigqueue: bool,
-    ) -> Result<(), Errno> {
+    ) -> Result<bool, Errno> {
         if sig == 0 || sig > 64 {
             return Err(Errno::Einval);
         }
         if !self.processes.contains_key(&pid) {
-            return Ok(());
+            return Ok(false);
         }
         if sig == SIGKILL {
             self.apply_sigkill_to_proc(pid);
-            return Ok(());
+            return Ok(true);
         }
+        let mut woke = false;
         if sig == SIGCONT {
+            let was_stopped = self.processes.get(&pid).is_some_and(|p| p.stopped);
             self.resume_stopped_process(pid);
+            woke |= was_stopped;
         }
         let bit = sig_bit(sig);
         let is_stop_sig = (STOP_SIG_MASK & bit) != 0;
@@ -154,7 +159,7 @@ impl KernelState {
             self.flush_proc_signal_mask(pid, sig_bit(SIGCONT));
         }
         if self.is_ignored_for_pid(pid, sig) {
-            return Ok(());
+            return Ok(woke);
         }
         let act = self.signal_action(pid, sig);
         let effective_stop = sig == SIGSTOP
@@ -169,7 +174,7 @@ impl KernelState {
             if self.processes.get(&pid).is_some_and(|p| !p.stopped) {
                 self.stop_process(pid, sig);
             }
-            return Ok(());
+            return Ok(woke);
         }
 
         let cur_q = self.queued_signal_count(pid);
@@ -183,7 +188,7 @@ impl KernelState {
                     .push_standard_or_rt(sig, info, &budget, cur_q, rlim);
             }
         }
-        self.notify_signalfds(sig);
+        woke |= self.notify_signalfds(sig) > 0;
         if effective_stop {
             let running_tids: Vec<i32> = self
                 .processes
@@ -198,12 +203,12 @@ impl KernelState {
                 })
                 .collect();
             for rtid in running_tids {
-                let _ = self.wake_thread(rtid);
+                woke |= self.wake_thread(rtid);
             }
         } else if let Some(wake_tid) = self.pick_wake_tid_for_pid(pid, sig) {
-            let _ = self.wake_thread(wake_tid);
+            woke |= self.wake_thread(wake_tid);
         }
-        Ok(())
+        Ok(woke)
     }
 
     fn deliver_to_tid(
@@ -212,19 +217,22 @@ impl KernelState {
         sig: u8,
         info: SigInfo,
         is_sigqueue: bool,
-    ) -> Result<(), Errno> {
+    ) -> Result<bool, Errno> {
         if sig == 0 || sig > 64 {
             return Err(Errno::Einval);
         }
         let Some(pid) = self.threads.get(&tid).map(|t| t.pid) else {
-            return Ok(());
+            return Ok(false);
         };
         if sig == SIGKILL {
             self.apply_sigkill_to_proc(pid);
-            return Ok(());
+            return Ok(true);
         }
+        let mut woke = false;
         if sig == SIGCONT {
+            let was_stopped = self.processes.get(&pid).is_some_and(|p| p.stopped);
             self.resume_stopped_process(pid);
+            woke |= was_stopped;
         }
         let bit = sig_bit(sig);
         let is_stop_sig = (STOP_SIG_MASK & bit) != 0;
@@ -232,7 +240,7 @@ impl KernelState {
             self.flush_proc_signal_mask(pid, sig_bit(SIGCONT));
         }
         if self.is_ignored_for_tid(pid, tid, sig) {
-            return Ok(());
+            return Ok(woke);
         }
         let act = self.signal_action(pid, sig);
         let unblocked_on_tid = self.threads.get(&tid).is_some_and(|t| {
@@ -247,7 +255,7 @@ impl KernelState {
             if self.processes.get(&pid).is_some_and(|p| !p.stopped) {
                 self.stop_process(pid, sig);
             }
-            return Ok(());
+            return Ok(woke);
         }
 
         let cur_q = self.queued_signal_count(pid);
@@ -265,15 +273,15 @@ impl KernelState {
                 || sig == SIGSTOP
                 || thread_waits_for_sig(t.block_state, bit);
         }
-        self.notify_signalfds(sig);
+        woke |= self.notify_signalfds(sig) > 0;
         if effective_stop {
             if self.threads.get(&tid).map(|t| t.state) == Some(ThreadState::Running) {
-                let _ = self.wake_thread(tid);
+                woke |= self.wake_thread(tid);
             }
         } else if should_wake {
-            let _ = self.wake_thread(tid);
+            woke |= self.wake_thread(tid);
         }
-        Ok(())
+        Ok(woke)
     }
 
     pub fn send_signal_to_pid(&mut self, pid: i32, sig: u8) {
@@ -284,8 +292,13 @@ impl KernelState {
         let _ = self.deliver_to_pid(pid, sig, info, false);
     }
 
+    pub fn send_signal_to_pid_info_woke(&mut self, pid: i32, sig: u8, info: SigInfo) -> bool {
+        self.deliver_to_pid(pid, sig, info, false).unwrap_or(false)
+    }
+
     pub fn queue_signal_to_pid(&mut self, pid: i32, sig: u8, info: SigInfo) -> Result<(), Errno> {
-        self.deliver_to_pid(pid, sig, info, true)
+        let _ = self.deliver_to_pid(pid, sig, info, true)?;
+        Ok(())
     }
 
     pub fn send_signal_to_tid(&mut self, tid: i32, sig: u8) {
@@ -296,8 +309,13 @@ impl KernelState {
         let _ = self.deliver_to_tid(tid, sig, info, false);
     }
 
+    pub fn send_signal_to_tid_info_woke(&mut self, tid: i32, sig: u8, info: SigInfo) -> bool {
+        self.deliver_to_tid(tid, sig, info, false).unwrap_or(false)
+    }
+
     pub fn queue_signal_to_tid(&mut self, tid: i32, sig: u8, info: SigInfo) -> Result<(), Errno> {
-        self.deliver_to_tid(tid, sig, info, true)
+        let _ = self.deliver_to_tid(tid, sig, info, true)?;
+        Ok(())
     }
 
     pub fn send_signal_to_pgid(&mut self, pgid: i32, sig: u8) {

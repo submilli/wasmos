@@ -137,6 +137,7 @@ pub(crate) fn finish_kernel_process(
             k.sig2.forget_thread(tid);
         }
         k.sig2.forget_process(pid);
+        k.forget_process_timers(pid);
         k.release_all_locks_for_pid(pid);
         k.release_fd_table(proc_entry.fds);
 

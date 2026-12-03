@@ -17,11 +17,25 @@ use std::time::Instant;
 
 use tokio::sync::Notify;
 
-/// Per-OS min-ordered timer heap tracking armed thread deadlines and waking the OS timer task
-/// whenever an earlier deadline is inserted or a stopped process with armed timers resumes.
+/// Identifier of an armed entry in the per-OS [`TimerHeap`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TimerKey {
+    /// Sleeping or timed-out thread (`nanosleep`, `ppoll`, `futex`, `rt_sigtimedwait`, ...).
+    Thread(i32),
+    /// Per-process interval timer (`ITIMER_REAL`, `ITIMER_VIRTUAL`, `ITIMER_PROF`).
+    ITimer { pid: i32, which: u8 },
+    /// Per-process POSIX timer created with `timer_create(2)`.
+    Posix { pid: i32, timer_id: i32 },
+    /// Kernel-wide `timerfd_create(2)` open file object.
+    TimerFd(u64),
+}
+
+/// Per-OS min-ordered timer heap tracking armed thread, interval, POSIX, and `timerfd` deadlines
+/// and waking the OS timer task whenever an earlier deadline is inserted or a stopped process with
+/// armed timers resumes.
 #[derive(Default)]
 pub struct TimerHeap {
-    entries: BTreeSet<(Instant, i32)>,
+    entries: BTreeSet<(Instant, TimerKey)>,
     armed_deadline: Option<Instant>,
     notify: Arc<Notify>,
 }
@@ -73,12 +87,12 @@ impl TimerHeap {
         self.armed_deadline = deadline;
     }
 
-    /// Inserts `(deadline, tid)` into the heap and wakes the timer task if `deadline` is strictly
+    /// Inserts `(deadline, key)` into the heap and wakes the timer task if `deadline` is strictly
     /// earlier than the timer task's currently armed sleep target (or if none is armed).
     ///
     /// Returns `true` if the timer task was notified.
-    pub fn insert(&mut self, deadline: Instant, tid: i32) -> bool {
-        self.entries.insert((deadline, tid));
+    pub fn insert_key(&mut self, deadline: Instant, key: TimerKey) -> bool {
+        self.entries.insert((deadline, key));
         if self.armed_deadline.is_none_or(|armed| deadline < armed) {
             self.notify.notify_one();
             true
@@ -87,33 +101,68 @@ impl TimerHeap {
         }
     }
 
-    /// Removes `(deadline, tid)` from the heap in `O(log N)` without leaving tombstones.
-    pub fn remove(&mut self, deadline: Instant, tid: i32) -> bool {
-        self.entries.remove(&(deadline, tid))
+    /// Removes `(deadline, key)` from the heap in `O(log N)` without leaving tombstones.
+    pub fn remove_key(&mut self, deadline: Instant, key: TimerKey) -> bool {
+        self.entries.remove(&(deadline, key))
     }
 
-    /// Returns the earliest deadline in the heap whose `tid` satisfies `is_active` (e.g., skipping
-    /// timers belonging to `SIGSTOP`-stopped processes) without scanning `KernelState::threads`.
+    /// Inserts `(deadline, tid)` into the heap and wakes the timer task if `deadline` is strictly
+    /// earlier than the timer task's currently armed sleep target (or if none is armed).
+    ///
+    /// Returns `true` if the timer task was notified.
+    pub fn insert(&mut self, deadline: Instant, tid: i32) -> bool {
+        self.insert_key(deadline, TimerKey::Thread(tid))
+    }
+
+    /// Removes `(deadline, tid)` from the heap in `O(log N)` without leaving tombstones.
+    pub fn remove(&mut self, deadline: Instant, tid: i32) -> bool {
+        self.remove_key(deadline, TimerKey::Thread(tid))
+    }
+
+    /// Returns the earliest deadline in the heap whose [`TimerKey`] satisfies `is_active`
+    /// without scanning `KernelState::threads`.
     #[must_use]
-    pub fn earliest_matching(&self, is_active: impl Fn(i32) -> bool) -> Option<Instant> {
+    pub fn earliest_matching_key(&self, is_active: impl Fn(TimerKey) -> bool) -> Option<Instant> {
         self.entries
             .iter()
-            .find(|&&(_, tid)| is_active(tid))
+            .find(|&&(_, key)| is_active(key))
             .map(|&(dl, _)| dl)
+    }
+
+    /// Returns the earliest thread deadline in the heap whose `tid` satisfies `is_active`
+    /// without scanning `KernelState::threads`.
+    #[must_use]
+    pub fn earliest_matching(&self, is_active: impl Fn(i32) -> bool) -> Option<Instant> {
+        self.earliest_matching_key(|key| match key {
+            TimerKey::Thread(tid) => is_active(tid),
+            _ => false,
+        })
+    }
+
+    /// Pops and returns all `(deadline, key)` pairs whose deadline is `<= now` in chronological
+    /// order (`O(expired * log W)`).
+    pub fn pop_expired_keys(&mut self, now: Instant) -> Vec<(Instant, TimerKey)> {
+        let mut expired = Vec::new();
+        while let Some(&(dl, key)) = self.entries.first() {
+            if dl > now {
+                break;
+            }
+            self.entries.pop_first();
+            expired.push((dl, key));
+        }
+        expired
     }
 
     /// Pops and returns all thread IDs whose deadline is `<= now` in chronological order
     /// (`O(expired * log W)`).
     pub fn pop_expired(&mut self, now: Instant) -> Vec<i32> {
-        let mut expired = Vec::new();
-        while let Some(&(dl, tid)) = self.entries.first() {
-            if dl > now {
-                break;
-            }
-            self.entries.pop_first();
-            expired.push(tid);
-        }
-        expired
+        self.pop_expired_keys(now)
+            .into_iter()
+            .filter_map(|(_, key)| match key {
+                TimerKey::Thread(tid) => Some(tid),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Explicitly wakes the timer task (used on `SIGCONT` when a resumed process may own pending

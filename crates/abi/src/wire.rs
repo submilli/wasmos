@@ -4,7 +4,10 @@
 
 #[path = "wire_net.rs"]
 mod net;
-pub use self::net::{CMsgHdr, ITimerVal, IfConf, IfReq, MMsgHdr, MsgHdr, SockAddrIn, SockAddrIn6, UCred};
+#[path = "wire_timer.rs"]
+mod timer;
+pub use self::net::{CMsgHdr, IfConf, IfReq, MMsgHdr, MsgHdr, SockAddrIn, SockAddrIn6, UCred};
+pub use self::timer::{ITimerSpec, ITimerVal, SigEvent};
 
 use std::time::Duration;
 
@@ -399,6 +402,14 @@ impl Timeval {
             secs: i64::try_from(dur.as_secs()).unwrap_or(0),
             usecs: i64::from(dur.subsec_micros()),
         }
+    }
+
+    pub fn to_duration(&self) -> Result<Duration, Errno> {
+        if self.secs < 0 || !(0..1_000_000).contains(&self.usecs) {
+            return Err(Errno::Einval);
+        }
+        let nsecs = u32::try_from(self.usecs).unwrap_or(0).saturating_mul(1_000);
+        Ok(Duration::new(u64::try_from(self.secs).unwrap_or(0), nsecs))
     }
 }
 

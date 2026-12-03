@@ -97,6 +97,7 @@ impl SyscallHarness {
             threads: BTreeMap::new(),
             futex_queues: FutexTable::new(),
             timers: TimerHeap::new(),
+            timer_objs: Default::default(),
             zombies: BTreeMap::new(),
             pipes: BTreeMap::new(),
             proc_run_queue: VecDeque::new(),

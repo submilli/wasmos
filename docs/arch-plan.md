@@ -171,7 +171,7 @@ Last updated: 2026-12-03. This is the only place status is recorded.
 | M5-01 | Thread context in the VM | M | Fable 5.2 | M1-08 | `done` |
 | M5-02 | Futex table | M | Fable 5.2 | M2-01 | `done` |
 | M5-03 | Signals, complete | L | Fable 5.2 | M0-11, M2-01 | `done` |
-| M5-04 | Timers | M | Opus 5.5 | M2-04 | `ready` |
+| M5-04 | Timers | M | Opus 5.5 | M2-04 | `done` |
 | M5-05 | Thread exit paths | S | Opus 5.5 | M2-03 | `ready` |
 | M5-06 | CPU time | S | Opus 5.5 | M2-11 | `ready` |
 | M5-07 | Thread limits | S | Opus 5.5 | M3-05 | `ready` |
@@ -1250,6 +1250,7 @@ Repo: K · Depends: M0-11, M2-01 · Model: Fable 5.2
 Repo: K · Depends: M2-04 · Model: Opus 5.5
 - **Do:** `setitimer` and `alarm`, POSIX timers, `timerfd`.
 - **Done when:** `alarm(1)` delivers `SIGALRM`.
+- **Outcome (2026-12-03):** Added `CLOCK_*`, `ITIMER_*`, `SIGEV_*`, and `TFD_*` UAPI constants, `ITimerSpec`/`SigEvent` wire codecs (`crates/abi/src/wire_timer.rs`), `Timeval::to_duration`, and `SI_TIMER` `siginfo_t`/`signalfd_siginfo` support (`crates/abi/src/linux.rs`, `crates/abi/src/signal.rs`). Generalized `TimerHeap` (`crates/kernel/src/sched/timer.rs`) to `TimerKey::{Thread, ITimer, Posix, TimerFd}` and added `KernelTimers` (`crates/kernel/src/timers.rs`) with O(1) drift-free periodic advancement, `SIGSTOP`-stopped process filtering, RAII `MemoryBudget` charges, and `SigPending::coalesce_pending_timer` overrun coalescing (`crates/kernel/src/signal/queue.rs`). Implemented `SYS_getitimer`, `SYS_setitimer` (backing musl `alarm(2)` across `ITIMER_REAL`/`ITIMER_VIRTUAL`/`ITIMER_PROF`), `SYS_timer_create`/`timer_settime`/`timer_gettime`/`timer_getoverrun`/`timer_delete` (`SIGEV_SIGNAL`, `SIGEV_THREAD_ID`, `SIGEV_NONE`, `TIMER_ABSTIME`), and `SYS_timerfd_create`/`timerfd_settime`/`timerfd_gettime` (`OpenFileKind::TimerFd` in `FdOps`, blocking/non-blocking `read`, `poll`/`epoll`, `FIONREAD`, `dup`, `close`) in `crates/kernel/src/syscall/{timers,timerfd}.rs`, preserving interval timers across `execve` while deleting POSIX timers and isolating both across `fork` (`crates/vm/src/lifecycle/{exec_spawn,mod}.rs`). Verified with engine-free unit tests (`crates/kernel/src/syscall/timers_tests.rs`) and end-to-end VM tests (`crates/vm/tests/{timers,timers_posix_fd}.rs`) including `HostClock` `alarm(1)` delivering `SIGALRM` (default termination and caught handler interrupting a pure Wasm loop).
 
 ### M5-05 · Thread exit paths `S`
 Repo: K · Depends: M2-03 · Model: Opus 5.5

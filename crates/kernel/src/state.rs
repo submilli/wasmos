@@ -22,6 +22,7 @@ use crate::fork_policy::{ForkRefusalLog, ProcessForkInfo};
 use crate::net::NetSubsystem;
 use crate::signal::{DEFAULT_RLIMIT_SIGPENDING, SigPending, SignalActions, SignalsV2};
 use crate::syscall::seam::SyscallBlockState;
+use crate::timers::KernelTimers;
 use crate::tty::Tty;
 use crate::vfs::{FsAsyncQueue, Vfs};
 
@@ -256,6 +257,7 @@ pub struct KernelState {
     pub threads: BTreeMap<i32, ThreadEntry>,
     pub futex_queues: FutexTable,
     pub timers: TimerHeap,
+    pub timer_objs: KernelTimers,
     pub zombies: BTreeMap<i32, ZombieChild>,
     pub pipes: BTreeMap<u32, PipeChannel>,
     pub proc_run_queue: VecDeque<i32>,

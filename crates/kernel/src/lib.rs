@@ -20,5 +20,6 @@ pub mod signal;
 pub mod state;
 pub mod sync;
 pub mod syscall;
+pub mod timers;
 pub mod tty;
 pub mod vfs;
