@@ -423,6 +423,7 @@ impl KernelState {
     /// and removes its [`ThreadEntry`] from `self.threads`.
     pub fn mark_thread_dead(&mut self, tid: i32) -> Option<ThreadEntry> {
         self.cleanup_thread_wait(tid);
+        self.futex_queues.detach_dead_owner(tid);
         self.cancel_fifo_open(tid);
         self.clear_fs_async_tid(tid);
         self.clear_spawn_draft(tid);

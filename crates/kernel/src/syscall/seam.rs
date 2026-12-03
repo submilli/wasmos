@@ -35,12 +35,19 @@ pub enum SyscallBlockState {
     Fresh,
     /// Cached absolute `Instant` deadline computed on first entry of a relative-timeout syscall.
     Deadline(Option<Instant>),
-    /// Active `FUTEX_WAIT` / `FUTEX_WAIT_BITSET` waiter with its key, bitset, and optional deadline.
+    /// Active `FUTEX_WAIT` / `FUTEX_WAIT_BITSET` / `FUTEX_WAIT_REQUEUE_PI` waiter.
     FutexWaiting {
         key: FutexKey,
         bitset: u32,
         deadline: Option<Instant>,
+        expected_val: Option<u32>,
         woken: bool,
+    },
+    /// Active `FUTEX_LOCK_PI` / `FUTEX_LOCK_PI2` (or PI-requeued `FUTEX_WAIT_REQUEUE_PI`) waiter.
+    FutexPiWaiting {
+        key: FutexKey,
+        deadline: Option<Instant>,
+        acquired: bool,
     },
     /// `rt_sigsuspend` original signal mask saved on first entry.
     SigSuspend { saved_mask: u64 },

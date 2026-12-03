@@ -13,7 +13,6 @@ pub(crate) mod threads;
 
 use wasmos_kernel::mem::GuestMemory;
 use wasmos_kernel::state::{ThreadEntry, ZombieChild};
-use wasmos_kernel::sync::walk_robust_list;
 use wasmos_kernel::syscall::mm::{BindMmapTeardownPlan, take_bind_shared_mmap_teardown};
 use wasmtime::{ExternType, Instance, Module, Mutability, Store, Val};
 
@@ -181,32 +180,25 @@ pub(crate) async fn finish_single_thread(
     tid: i32,
     exit_code: i32,
 ) -> Result<PostStep, KernelBug> {
-    let removed_thread = {
-        let mut k = os.lock_kernel()?;
-        k.sig2.forget_thread(tid);
-        k.mark_thread_dead(tid)
-    };
-    proc_vm.abort_and_remove_thread(tid);
-    let Some(thread_entry) = removed_thread else {
-        return Ok(PostStep::Keep(proc_vm));
-    };
-
-    let pid = thread_entry.pid;
     let mem = proc_vm.memory;
-    let proc_info = {
-        let mut k = os.lock_kernel()?;
-        k.processes.get_mut(&pid).map(|p| {
+    let exited = with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
+        let (pid, mem_id, robust_head) = kernel.threads.get(&tid).and_then(|t| {
+            let p = kernel.processes.get(&t.pid)?;
+            Some((t.pid, p.mem_id, t.robust_list_head))
+        })?;
+        kernel.exit_thread_futex_state(slice_mem, mem_id, tid, robust_head);
+        kernel.sig2.forget_thread(tid);
+        let thread_entry = kernel.mark_thread_dead(tid)?;
+        let is_last_thread = kernel.processes.get_mut(&pid).is_none_or(|p| {
             p.threads.retain(|&t| t != tid);
-            (p.mem_id, p.threads.is_empty())
-        })
-    };
-    let Some((mem_id, is_last_thread)) = proc_info else {
+            p.threads.is_empty()
+        });
+        Some((thread_entry, pid, mem_id, is_last_thread))
+    })?;
+    proc_vm.abort_and_remove_thread(tid);
+    let Some((thread_entry, pid, mem_id, is_last_thread)) = exited else {
         return Ok(PostStep::Keep(proc_vm));
     };
-
-    with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
-        walk_robust_list(kernel, slice_mem, mem_id, tid, thread_entry.robust_list_head);
-    })?;
 
     if is_last_thread {
         return finish_process(os, proc_vm, (exit_code & 0xff) << 8).await;
@@ -243,6 +235,18 @@ pub(crate) async fn finish_process(
     let pid = proc_vm.pid;
     let mem = proc_vm.memory;
     let mut teardown = with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
+        if let Some((mem_id, tasks)) = kernel.processes.get(&pid).map(|p| {
+            let tasks: Vec<(i32, u64)> = p
+                .threads
+                .iter()
+                .filter_map(|&tid| kernel.threads.get(&tid).map(|t| (tid, t.robust_list_head)))
+                .collect();
+            (p.mem_id, tasks)
+        }) {
+            for (tid, robust_head) in tasks {
+                kernel.exit_thread_futex_state(slice_mem, mem_id, tid, robust_head);
+            }
+        }
         take_bind_shared_mmap_teardown(kernel, slice_mem, pid)
     })?;
     if let Some(prev_exec_sig) = proc_vm.take_pending_exec_teardown_done() {

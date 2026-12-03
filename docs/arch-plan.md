@@ -169,7 +169,7 @@ Last updated: 2026-12-03. This is the only place status is recorded.
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
 | M5-01 | Thread context in the VM | M | Fable 5.2 | M1-08 | `done` |
-| M5-02 | Futex table | M | Fable 5.2 | M2-01 | `ready` |
+| M5-02 | Futex table | M | Fable 5.2 | M2-01 | `done` |
 | M5-03 | Signals, complete | L | Fable 5.2 | M0-11, M2-01 | `ready` |
 | M5-04 | Timers | M | Opus 5.5 | M2-04 | `ready` |
 | M5-05 | Thread exit paths | S | Opus 5.5 | M2-03 | `ready` |
@@ -1205,6 +1205,7 @@ Repo: K · Depends: M1-08 · Model: Fable 5.2
 Repo: K · Depends: M2-01 · Model: Fable 5.2
 - **Do:** Per-key wait queues; timeouts on the timer heap; requeue; wake-op; robust lists; PI futexes (`FUTEX_LOCK_PI`/`FUTEX_UNLOCK_PI`) for `PTHREAD_PRIO_INHERIT`.
 - **Done when:** no futex operation scans all waiters; `libc-test/functional/pthread_mutex_pi` and `pthread_robust` pass and leave `tests/conformance/known-failures.json`.
+- **Outcome (2026-12-03):** Replaced `VecDeque`-backed futex queues with indexed per-key FIFO `BTreeMap` queues (`fifo: BTreeMap<u64, FutexWaiter>`, `by_tid: BTreeMap<i32, u64>`) in `crates/kernel/src/sync.rs` so enqueue, timeout/signal removal, wake, and requeue execute in `O(log Q)` / `O(woken * log Q)` with zero full-waiter scans (enforced by `crates/vm/tests/futex_pi_and_robust.rs`). Added UAPI futex constants (`FUTEX_LOCK_PI`, `FUTEX_LOCK_PI2`, `FUTEX_UNLOCK_PI`, `FUTEX_TRYLOCK_PI`, `FUTEX_WAIT_REQUEUE_PI`, `FUTEX_CMP_REQUEUE_PI`, `FUTEX_OP_*`, `ROBUST_LIST_*`) in `crates/abi/src/linux.rs`; implemented per-key `PiFutexState` and per-owner `owner_pi_keys` (`crates/kernel/src/sync_pi.rs`), atomic `walk_robust_list` + `exit_pi_state_list` (`crates/kernel/src/sync_robust.rs`), PI/requeue-PI syscalls (`crates/kernel/src/syscall/futex_pi.rs`), signed 12-bit `FUTEX_WAKE_OP` and `FUTEX_CLOCK_REALTIME` deadline handling (`crates/kernel/src/syscall/sync.rs`), and VM thread/process/exec exit cleanup (`crates/vm/src/lifecycle/`). Removed `libc-test/functional/pthread_mutex_pi` and `libc-test/functional/pthread_robust` from `tests/conformance/known-failures.json`.
 
 ### M5-03 · Signals, complete `L`
 Repo: K · Depends: M0-11, M2-01 · Model: Fable 5.2

@@ -106,6 +106,18 @@ pub(crate) async fn exec_replace_process(
     let old_mem = old_proc_vm.memory;
     let mut teardown =
         with_os_kernel_and_mem(os, &mut old_proc_vm.store, old_mem, |kernel, slice_mem| {
+            if let Some((mem_id, tasks)) = kernel.processes.get(&pid).map(|p| {
+                let tasks: Vec<(i32, u64)> = p
+                    .threads
+                    .iter()
+                    .filter_map(|&tid| kernel.threads.get(&tid).map(|t| (tid, t.robust_list_head)))
+                    .collect();
+                (p.mem_id, tasks)
+            }) {
+                for (tid, robust_head) in tasks {
+                    kernel.exit_thread_futex_state(slice_mem, mem_id, tid, robust_head);
+                }
+            }
             take_bind_shared_mmap_teardown(kernel, slice_mem, pid)
         })?;
     if let Some(prev_exec_sig) = old_proc_vm.take_pending_exec_teardown_done() {

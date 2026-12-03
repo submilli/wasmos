@@ -1,32 +1,83 @@
-//! Synchronization primitives (`FutexKey`, per-key `FutexTable`, and robust list walking)
-//! (`docs/arch.md` §4.3, §9.4; `docs/arch-plan.md` M2-01).
+//! Synchronization primitives (`FutexKey`, indexed per-key `FutexTable`, PI futex state, and
+//! robust list / PI exit cleanup) (`docs/arch.md` §4.3, §9.4; `docs/arch-plan.md` M2-01, M5-02).
+//!
+//! Every wait, wake, timeout removal, requeue, and PI ownership handoff indexes directly by
+//! `FutexKey`, per-queue FIFO sequence, or per-owner `owner_pi_keys` — never scanning all threads
+//! or scanning untouched waiters.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+#[path = "sync_pi.rs"]
+mod pi;
+#[path = "sync_robust.rs"]
+mod robust;
+#[cfg(test)]
+#[path = "sync_unit_tests.rs"]
+mod tests;
 
-use wasmos_abi::linux::{FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS};
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::mem::GuestMemory;
+pub use self::pi::PiFutexState;
+pub use self::robust::{exit_pi_state_list, walk_robust_list};
 use crate::state::KernelState;
 use crate::syscall::seam::SyscallBlockState;
-
-const MAX_ROBUST_LIST_NODES: usize = 1024;
 
 /// Futex wait-queue key `(mem_id, guest_addr)`.
 pub type FutexKey = (u64, u64);
 
-/// Sleeping thread entry inside a per-key futex wait queue.
+/// Sleeping thread entry inside a per-key non-PI futex wait queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FutexWaiter {
     pub tid: i32,
     pub bitset: u32,
 }
 
-/// Per-key futex wait-queue table (`docs/arch.md` §4.3, §9.4), eliminating global waiter scans.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FutexWaitQueue {
+    pub(crate) fifo: BTreeMap<u64, FutexWaiter>,
+    pub(crate) by_tid: BTreeMap<i32, u64>,
+    pub(crate) requeue_pi_target: Option<FutexKey>,
+}
+
+impl FutexWaitQueue {
+    fn is_empty(&self) -> bool {
+        self.fifo.is_empty()
+    }
+
+    fn insert_or_update(&mut self, next_seq: &mut u64, tid: i32, bitset: u32) {
+        if let Some(&seq) = self.by_tid.get(&tid) {
+            if let Some(w) = self.fifo.get_mut(&seq) {
+                w.bitset = bitset;
+                return;
+            }
+        }
+        let seq = *next_seq;
+        *next_seq = next_seq.saturating_add(1);
+        self.fifo.insert(seq, FutexWaiter { tid, bitset });
+        self.by_tid.insert(tid, seq);
+    }
+
+    pub(crate) fn remove_tid(&mut self, tid: i32) -> bool {
+        let Some(seq) = self.by_tid.remove(&tid) else {
+            return false;
+        };
+        self.fifo.remove(&seq).is_some()
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<FutexWaiter> {
+        let (_, w) = self.fifo.pop_first()?;
+        self.by_tid.remove(&w.tid);
+        Some(w)
+    }
+}
+
+/// Per-key futex wait-queue and PI-futex state table (`docs/arch.md` §4.3, §9.4; M5-02).
 #[derive(Clone, Debug, Default)]
 pub struct FutexTable {
-    queues: BTreeMap<FutexKey, VecDeque<FutexWaiter>>,
+    pub(crate) next_seq: u64,
+    pub(crate) queues: BTreeMap<FutexKey, FutexWaitQueue>,
+    pub(crate) pi_states: BTreeMap<FutexKey, PiFutexState>,
+    pub(crate) owner_pi_keys: BTreeMap<i32, BTreeSet<FutexKey>>,
 }
 
 impl FutexTable {
@@ -37,44 +88,75 @@ impl FutexTable {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.queues.is_empty()
+        self.queues.is_empty() && self.pi_states.is_empty() && self.owner_pi_keys.is_empty()
     }
 
     #[must_use]
     pub fn key_waiter_count(&self, key: FutexKey) -> usize {
-        self.queues.get(&key).map_or(0, VecDeque::len)
+        self.queues.get(&key).map_or(0, |q| q.fifo.len())
+    }
+
+    #[must_use]
+    pub fn has_non_pi_waiters(&self, key: FutexKey) -> bool {
+        self.queues.contains_key(&key)
+    }
+
+    #[must_use]
+    pub fn requeue_pi_target(&self, key: FutexKey) -> Option<FutexKey> {
+        self.queues.get(&key).and_then(|q| q.requeue_pi_target)
+    }
+
+    /// Returns `true` when `key` has no conflicting PI state or mismatched `FUTEX_WAIT_REQUEUE_PI` target.
+    #[must_use]
+    pub fn can_enqueue_wait(&self, key: FutexKey, requeue_pi_target: Option<FutexKey>) -> bool {
+        if self.pi_states.contains_key(&key) {
+            return false;
+        }
+        self.queues
+            .get(&key)
+            .is_none_or(|q| q.requeue_pi_target == requeue_pi_target)
     }
 
     #[must_use]
     pub fn contains_tid(&self, key: FutexKey, tid: i32) -> bool {
         self.queues
             .get(&key)
-            .is_some_and(|q| q.iter().any(|w| w.tid == tid))
+            .is_some_and(|q| q.by_tid.contains_key(&tid))
+            || self
+                .pi_states
+                .get(&key)
+                .is_some_and(|ps| ps.contains_tid(tid))
     }
 
     #[must_use]
     pub fn front_tid(&self, key: FutexKey) -> Option<i32> {
-        self.queues.get(&key).and_then(|q| q.front().map(|w| w.tid))
+        self.queues
+            .get(&key)
+            .and_then(|q| q.fifo.first_key_value().map(|(_, w)| w.tid))
+            .or_else(|| self.pi_states.get(&key).and_then(PiFutexState::front_tid))
     }
 
     pub fn enqueue(&mut self, key: FutexKey, tid: i32, bitset: u32) {
         let q = self.queues.entry(key).or_default();
-        if let Some(existing) = q.iter_mut().find(|w| w.tid == tid) {
-            existing.bitset = bitset;
-        } else {
-            q.push_back(FutexWaiter { tid, bitset });
-        }
+        q.insert_or_update(&mut self.next_seq, tid, bitset);
+    }
+
+    pub fn enqueue_requeue_pi_source(&mut self, key1: FutexKey, key2: FutexKey, tid: i32) {
+        let q = self.queues.entry(key1).or_default();
+        q.requeue_pi_target = Some(key2);
+        q.insert_or_update(&mut self.next_seq, tid, u32::MAX);
     }
 
     pub fn remove_tid(&mut self, key: FutexKey, tid: i32) -> bool {
-        let Some(q) = self.queues.get_mut(&key) else {
-            return false;
-        };
-        let before = q.len();
-        q.retain(|w| w.tid != tid);
-        let removed = q.len() != before;
-        if q.is_empty() {
-            self.queues.remove(&key);
+        let mut removed = false;
+        if let Some(q) = self.queues.get_mut(&key) {
+            removed = q.remove_tid(tid);
+            if q.is_empty() {
+                self.queues.remove(&key);
+            }
+        }
+        if self.remove_pi_waiter(key, tid) {
+            removed = true;
         }
         removed
     }
@@ -83,22 +165,35 @@ impl FutexTable {
         if max_wake == 0 || bitset == 0 {
             return Vec::new();
         }
-        let Some(mut q) = self.queues.remove(&key) else {
+        let Some(q) = self.queues.get_mut(&key) else {
             return Vec::new();
         };
         let mut woken = Vec::new();
-        let mut woken_cnt = 0_u32;
-        let mut kept = VecDeque::with_capacity(q.len());
-        while let Some(w) = q.pop_front() {
-            if woken_cnt < max_wake && (w.bitset & bitset) != 0 {
-                woken_cnt = woken_cnt.saturating_add(1);
+        if bitset == u32::MAX {
+            for _ in 0..max_wake {
+                let Some(w) = q.pop_front() else {
+                    break;
+                };
                 woken.push(w.tid);
-            } else {
-                kept.push_back(w);
+            }
+        } else {
+            let mut matched_seqs = Vec::new();
+            for (&seq, w) in &q.fifo {
+                if (w.bitset & bitset) != 0 {
+                    matched_seqs.push((seq, w.tid));
+                    if u32::try_from(matched_seqs.len()).unwrap_or(u32::MAX) >= max_wake {
+                        break;
+                    }
+                }
+            }
+            for (seq, tid) in matched_seqs {
+                q.fifo.remove(&seq);
+                q.by_tid.remove(&tid);
+                woken.push(tid);
             }
         }
-        if !kept.is_empty() {
-            self.queues.insert(key, kept);
+        if q.is_empty() {
+            self.queues.remove(&key);
         }
         woken
     }
@@ -107,105 +202,35 @@ impl FutexTable {
         if max_move == 0 || from == to {
             return Vec::new();
         }
-        let Some(mut src) = self.queues.remove(&from) else {
-            return Vec::new();
-        };
-        let mut moved = Vec::new();
-        let mut moved_cnt = 0_u32;
         let mut to_move = Vec::new();
-        while moved_cnt < max_move {
-            let Some(w) = src.pop_front() else {
-                break;
-            };
-            moved_cnt = moved_cnt.saturating_add(1);
-            moved.push(w.tid);
-            to_move.push(w);
-        }
-        if !src.is_empty() {
-            self.queues.insert(from, src);
-        }
-        if !to_move.is_empty() {
-            let dst = self.queues.entry(to).or_default();
-            for w in to_move {
-                if !dst.iter().any(|existing| existing.tid == w.tid) {
-                    dst.push_back(w);
-                }
+        if let Some(src) = self.queues.get_mut(&from) {
+            for _ in 0..max_move {
+                let Some(w) = src.pop_front() else {
+                    break;
+                };
+                to_move.push(w);
+            }
+            if src.is_empty() {
+                self.queues.remove(&from);
             }
         }
+        if to_move.is_empty() {
+            return Vec::new();
+        }
+        let mut moved = Vec::with_capacity(to_move.len());
+        let mut seq_gen = self.next_seq;
+        let dst = self.queues.entry(to).or_default();
+        for w in to_move {
+            moved.push(w.tid);
+            if !dst.by_tid.contains_key(&w.tid) {
+                let seq = seq_gen;
+                seq_gen = seq_gen.saturating_add(1);
+                dst.fifo.insert(seq, w);
+                dst.by_tid.insert(w.tid, seq);
+            }
+        }
+        self.next_seq = seq_gen;
         moved
-    }
-}
-
-fn mark_robust_entry_dead(
-    kernel: &mut KernelState,
-    mem: &mut dyn GuestMemory,
-    mem_id: u64,
-    tid_u32: u32,
-    futex_offset: i64,
-    entry: u64,
-) {
-    let entry_addr = entry & !1_u64;
-    if entry_addr == 0 {
-        return;
-    }
-    let futex_addr = entry_addr.wrapping_add_signed(futex_offset);
-    if (futex_addr & 3) != 0 {
-        return;
-    }
-    let Ok(word) = mem.read_u32(futex_addr) else {
-        return;
-    };
-    if (word & FUTEX_TID_MASK) == tid_u32 {
-        let new_word = (word & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
-        if mem.write_u32(futex_addr, new_word).is_ok() {
-            let _ = kernel.futex_wake((mem_id, futex_addr), u32::MAX, 1);
-        }
-    }
-}
-
-/// Walks a Linux `robust_list_head` (`SYS_set_robust_list`) on thread exit, setting
-/// `FUTEX_OWNER_DIED` on futexes still owned by `tid` and waking one waiter per lock.
-#[allow(dead_code)]
-pub fn walk_robust_list(
-    kernel: &mut KernelState,
-    mem: &mut dyn GuestMemory,
-    mem_id: u64,
-    tid: i32,
-    head: u64,
-) {
-    if head == 0 {
-        return;
-    }
-    let Ok(first_entry) = mem.read_u64(head) else {
-        return;
-    };
-    let Ok(off_u64) = mem.read_u64(head.saturating_add(8)) else {
-        return;
-    };
-    let Ok(pending) = mem.read_u64(head.saturating_add(16)) else {
-        return;
-    };
-    let futex_offset = i64::from_ne_bytes(off_u64.to_ne_bytes());
-    let tid_u32 = u32::from_ne_bytes(tid.to_ne_bytes());
-
-    if pending != 0 && (pending & !1_u64) != head {
-        mark_robust_entry_dead(kernel, mem, mem_id, tid_u32, futex_offset, pending);
-    }
-
-    let mut cur = first_entry;
-    for _ in 0..MAX_ROBUST_LIST_NODES {
-        let cur_addr = cur & !1_u64;
-        if cur_addr == 0 || cur_addr == head {
-            break;
-        }
-        let next_opt = mem.read_u64(cur_addr).ok();
-        if cur_addr != (pending & !1_u64) {
-            mark_robust_entry_dead(kernel, mem, mem_id, tid_u32, futex_offset, cur);
-        }
-        let Some(next) = next_opt else {
-            break;
-        };
-        cur = next;
     }
 }
 
@@ -226,6 +251,16 @@ impl KernelState {
     }
 
     pub fn futex_requeue(&mut self, from: FutexKey, to: FutexKey, max_move: u32) -> u32 {
+        self.futex_requeue_with_val(from, to, max_move, None)
+    }
+
+    pub fn futex_requeue_with_val(
+        &mut self,
+        from: FutexKey,
+        to: FutexKey,
+        max_move: u32,
+        target_expected_val: Option<u32>,
+    ) -> u32 {
         let moved_tids = self.futex_queues.requeue(from, to, max_move);
         let moved_cnt = u32::try_from(moved_tids.len()).unwrap_or(u32::MAX);
         for tid in moved_tids {
@@ -233,58 +268,15 @@ impl KernelState {
                 if t.wait_futex_key == Some(from) {
                     t.wait_futex_key = Some(to);
                 }
-                if let SyscallBlockState::FutexWaiting { key, .. } = &mut t.block_state {
+                if let SyscallBlockState::FutexWaiting {
+                    key, expected_val, ..
+                } = &mut t.block_state
+                {
                     *key = to;
+                    *expected_val = target_expected_val;
                 }
             }
         }
         moved_cnt
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::panic)]
-mod tests {
-    use wasmos_abi::linux::{FUTEX_OWNER_DIED, FUTEX_WAITERS};
-
-    use super::*;
-    use crate::mem::{GuestMemory, VecGuestMem};
-    use crate::sched::ThreadState;
-    use crate::state::tests::{insert_test_proc_and_thread, test_kernel_state};
-
-    #[test]
-    fn walk_robust_list_marks_owned_and_pending_futexes_dead_and_wakes_waiter() {
-        let mut k = test_kernel_state();
-        insert_test_proc_and_thread(&mut k, 1, 1, 0x1_0000);
-        insert_test_proc_and_thread(&mut k, 1, 2, 0x1_0800);
-
-        let mut mem = VecGuestMem::new(0x2_0000);
-        let (head, node1, node2, pending_node, futex_off) = (0x2000, 0x2100, 0x2200, 0x2300, 8);
-
-        assert_eq!(mem.write_u64(head, node1 | 1), Ok(()));
-        assert_eq!(mem.write_u64(head.saturating_add(8), futex_off), Ok(()));
-        assert_eq!(mem.write_u64(head.saturating_add(16), pending_node), Ok(()));
-
-        assert_eq!(mem.write_u64(node1, node2), Ok(()));
-        assert_eq!(mem.write_u32(node1.saturating_add(futex_off), 2 | FUTEX_WAITERS), Ok(()));
-        assert_eq!(mem.write_u64(node2, head), Ok(()));
-        assert_eq!(mem.write_u32(node2.saturating_add(futex_off), 1), Ok(()));
-        assert_eq!(mem.write_u64(pending_node, head), Ok(()));
-        assert_eq!(mem.write_u32(pending_node.saturating_add(futex_off), 2), Ok(()));
-
-        let key1 = (1_u64, node1.saturating_add(futex_off));
-        k.block_thread_futex(1, key1, u32::MAX, None);
-        assert_eq!(k.threads.get(&1).map(|t| t.state), Some(ThreadState::Blocked));
-
-        walk_robust_list(&mut k, &mut mem, 1, 2, head);
-
-        assert_eq!(
-            mem.read_u32(node1.saturating_add(futex_off)),
-            Ok(FUTEX_OWNER_DIED | FUTEX_WAITERS)
-        );
-        assert_eq!(mem.read_u32(node2.saturating_add(futex_off)), Ok(1));
-        assert_eq!(mem.read_u32(pending_node.saturating_add(futex_off)), Ok(FUTEX_OWNER_DIED));
-        assert_eq!(k.threads.get(&1).map(|t| t.state), Some(ThreadState::Runnable));
-        assert!(k.is_thread_runnable(1));
     }
 }

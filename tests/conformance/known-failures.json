@@ -27,16 +27,6 @@
       "issue": "M5-05",
       "reason": "pthread cancellation during shm_open/blocking syscalls not yet delivered"
     },
-    "libc-test/functional/pthread_mutex_pi": {
-      "area": "threads",
-      "issue": "M5-02",
-      "reason": "PTHREAD_PRIO_INHERIT mutex protocol returns ENOSYS"
-    },
-    "libc-test/functional/pthread_robust": {
-      "area": "threads",
-      "issue": "M5-02",
-      "reason": "Robust / PI mutexes (set_robust_list / PTHREAD_PRIO_INHERIT) not yet implemented"
-    },
     "libc-test/functional/sem_open": {
       "area": "ipc",
       "issue": "M6-06",
