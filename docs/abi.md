@@ -345,6 +345,8 @@ A Wasm stack cannot be copied, so `fork` works by making the stack reconstructib
 Rules:
 
 - **The frame format is private to `postlink`.** The kernel never reads frames.
+- **The frame buffer is a stack.** A function pushes its frame at `frame_buf_top` on the way out and pops it on the way in, so the frames come back in the reverse of the order they were written. The kernel pushes and pops there too, one record for each RV64 frame the thread unwinds through ([12.6](#126-fork-and-dynamic-code)).
+- **`__stack_pointer` is not touched between the call of `SYS_fork` and its return.** An unwinding function returns without its epilogue and a rewinding one enters without its prologue, so in both processes the global holds, when `fork` returns, what it held when `fork` was called.
 - **If a frame does not fit** between `frame_buf_top` and `frame_buf_end`, the instrumented code executes `unreachable` and the process ends with `SIGILL`. The buffer is at least 512 KiB.
 - **If the child cannot be created**, the parent is rewound with a negative `fork_result`, and `fork` returns that errno.
 - **No signal handler runs during unwind or rewind.** The kernel sets `signal_pending` only while `state` is *running*.
@@ -375,7 +377,7 @@ A function is instrumented when it can reach one of these, directly or through o
 | a signal handler is running | `sig_depth` is not zero. The frames below a handler were interrupted at a poll, which is not a `fork` call site. **v2.** |
 | RV64 frames are on the stack and some loaded module lacks `DYNCALL_MAY_FORK` | the kernel tracks RV64 activations. **v2.** |
 
-**Not yet:** `fork` with RV64 frames on the stack is refused whether or not the modules have `DYNCALL_MAY_FORK`, until the kernel saves those frames (`arch-plan.md` M4-10).
+With `DYNCALL_MAY_FORK` on every loaded module, `fork` works with RV64 frames on the stack ([12.6](#126-fork-and-dynamic-code)).
 
 `vfork` is `fork`. A program that only needs to start another program should use `posix_spawn`, which has none of these limits.
 
@@ -686,7 +688,7 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 - **Handlers run on the code's stack.** The kernel calls `__submilli_signal_poll` ([10.2](#102-polling-and-engine-safepoints)) as it calls a table entry ([12.3](#123-jumps-below-dyn_base)): with `__stack_pointer` at the code's `sp` rounded down to a multiple of 16, which is the `sp` the signal frame records, and put back afterwards. The same happens when a time slice of RV64 code ends with a handled signal waiting, so a loop that never makes a call is interrupted too. The hart is not in the frame and no handler can change it: the code goes on where it stopped.
 - **Without a poll**, in a program that neither exports `__submilli_signal_poll` nor loads a libc that does, no handler runs inside RV64 code. A call a signal interrupts then returns `-EINTR`, also where the handler has `SA_RESTART`.
 - `sigaltstack` compares the code's `sp` with the alternate stack, not the `__stack_pointer` of the WebAssembly code that called it ([10.4](#104-the-alternate-stack)).
-- `clone` without `CLONE_VM` forks, subject to [8.3](#83-when-fork-is-refused), which for now refuses it.
+- `clone` without `CLONE_VM` forks, subject to [8.3](#83-when-fork-is-refused). The `ecall` returns the child's pid in the parent and 0 in the child, and like any other it changes no register but `a0` ([12.6](#126-fork-and-dynamic-code)).
 
 ### 12.5 What RV64 code sees
 
@@ -728,6 +730,19 @@ Everything else is exact: singles are NaN-boxed, `fmin` and `fmax` treat a NaN a
 A module linked with `--dyncall-may-fork` has every gate treated as a `fork` call site, and the `DYNCALL_MAY_FORK` flag. The option belongs to the linker: `wasm-ld --dyncall-may-fork`, or `-Wl,--dyncall-may-fork` through the compiler driver. The linker sets the flag in the header it writes, and `postlink` instruments any module that arrives with it. `postlink` takes the same option directly, for a module linked without it.
 
 `postlink` sets `FORK_FROM_TABLE` on any module in which a function that can reach `fork` is in the function table, which is the condition under which RV64 code could reach `fork` at all. The kernel's rule is in [8.3](#83-when-fork-is-refused).
+
+**What RV64 code sees of a `fork`** is what C code sees: the function it called, or its own `ecall`, returns once in each process. Every integer and floating-point register, `fcsr` and the memory are in the child what they were in the parent, except the result of the `fork`.
+
+**How.** RV64 code cannot be instrumented, so the kernel saves and restores it. The sequence of [8.1](#81-the-sequence) passes through an RV64 frame like this:
+
+1. **Unwind.** A function the code called returns with `state` *unwinding*, or an `ecall` of the code forked. The kernel pushes one **record** on the frame buffer, at `frame_buf_top`, and returns from the gate import. The result of the import is unspecified; the instrumented caller of the gate does not use it.
+2. **Rewind.** The instrumented caller calls the gate again with the original target. The import finds `state` *rewinding*, ignores its arguments, and pops the record. If the code was waiting for a function, the kernel calls that table entry again, and the code goes on when it returns. If the code had made the `ecall`, the kernel sets `state` to *running* and the `ecall` returns `fork_result`, as the code around `linux.SYS_fork` does.
+
+- **The record** holds the program counter, the integer and floating-point registers, `fcsr`, and what the code was waiting for. It is 560 bytes, and its format is private to the kernel. A thread can have 128 RV64 frames ([12.1](#121-the-gate)), so their records take at most 70 KiB of the frame buffer.
+- **`__stack_pointer`** follows the rule of [8.1](#81-the-sequence) here too. When a function the code called comes back unwinding, the kernel does not put the global back, and when it calls the function again it does not set it. The value for the caller of the code is in the record, and the global gets it when the function finally returns.
+- **A function can fork more than once** before it returns to the code. Each time the code's frame is saved again and the call is made again.
+- **If the record does not fit** in the frame buffer, the process ends with `SIGILL`, as for a frame ([8.1](#81-the-sequence)). So does a gate import that is entered while `state` is *rewinding* and finds no record on top of the frame buffer: the frames are out of step, which a correctly instrumented program cannot cause.
+- **An RV64 frame that unwinds is no longer counted** against the 128, and is counted again when the thread comes back into it.
 
 ---
 

@@ -8,18 +8,12 @@
 mod rv64_dyncall;
 mod support;
 
-use std::sync::Arc;
-use std::time::Duration;
-
 use rv64_dyncall::asm::{addi, j_type, li};
-use rv64_dyncall::{A0, CODE, Code, EBREAK, Guest, RET, RW, RX, T0, V, add, jalr, ld, sd};
-use support::{
-    Arg, BaseImage, NetworkConfig, PAGE_SIZE, RunOutput, TargetHeader, VmInputEvent, VmRunConfig,
-    WasmOs, WasmProg, WinSize, decode_i64s, linux, run_wasm,
+use rv64_dyncall::{
+    A0, CODE, Code, EBREAK, Guest, RET, RW, RX, T0, V, add, jalr, ld, run_with_frames, sd,
 };
-use tokio::sync::mpsc;
+use support::{Arg, PAGE_SIZE, TargetHeader, WasmProg, decode_i64s, linux, run_wasm};
 use wasmos_kernel::signal::{SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGTRAP};
-use wasmos_kernel::state::ThreadState;
 
 /// Marks how far a guest got: every guest here calls a function that returns this first. It
 /// has no byte a terminal would rewrite.
@@ -134,59 +128,6 @@ fn an_import_whose_type_has_no_bridge_is_sigill_when_called() {
     p.drop_top();
     let out = run_wasm(&p.finish(), &["/bin/test"], &[], b"");
     assert_eq!(out.exit_code, 128 + i32::from(SIGILL));
-}
-
-/// Runs `wasm`, which reads two bytes from its terminal first. While it waits, the kernel is
-/// told that its thread already has `frames` interpreter frames; then it gets its input.
-fn run_with_frames(wasm: Vec<u8>, frames: u32) -> RunOutput {
-    let wasm_os = Arc::new(WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
-    let mut base = BaseImage::new();
-    base.insert_file("/bin/test", 0o755, wasm);
-    let (in_tx, in_rx) = mpsc::unbounded_channel();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/test".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
-    };
-    let observed = Arc::clone(&wasm_os);
-    let observer = std::thread::spawn(move || {
-        for _ in 0..2_000 {
-            if let Some(live) = observed.active_os() {
-                let mut k = live.lock_kernel().unwrap_or_else(|e| panic!("lock: {e:?}"));
-                if k.threads.get(&1).is_some_and(|t| t.state == ThreadState::Blocked) {
-                    for _ in 0..frames {
-                        let _ = k.enter_dyncall_frame(1);
-                    }
-                    drop(k);
-                    let _ = in_tx.send(VmInputEvent::Input(b"g\n".to_vec()));
-                    return;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("the guest never waited for its terminal");
-    });
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("runtime: {e}"));
-    let mut out = rt
-        .block_on(wasm_os.run_vm(cfg, Some(in_rx), None))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
-    observer.join().unwrap_or_else(|_| panic!("observer panicked"));
-    // The terminal echoes the input before the guest writes anything.
-    let echo = out.stdout.strip_prefix(b"g\r\n").or_else(|| out.stdout.strip_prefix(b"g\n"));
-    if let Some(rest) = echo {
-        out.stdout = rest.to_vec();
-    }
-    out
 }
 
 /// The kernel counts the interpreter frames of a thread and refuses one more than the cap on

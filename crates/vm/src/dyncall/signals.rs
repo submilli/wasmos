@@ -16,8 +16,10 @@ use wasmtime::{Caller, Extern, Func};
 
 use super::bridge::{A0, A7, SP};
 use super::callout::call_below;
-use super::proc_mem;
-use crate::linker::{lock_caller_kernel, run_syscall};
+use super::fork::{self, Exit};
+use super::record::Pending;
+use super::{Task, proc_mem};
+use crate::linker::run_syscall;
 use crate::os::Os;
 use crate::state::StoreData;
 
@@ -35,12 +37,11 @@ fn poll_func(caller: &mut Caller<'_, StoreData>, os: &Os, pid: i32) -> Option<Fu
 
 /// Whether the kernel block of the thread says a handler is waiting, as libc reads it after a
 /// system call (`docs/abi.md` §5.5).
-fn signal_pending(caller: &mut Caller<'_, StoreData>, os: &Os, (pid, tid): (i32, i32)) -> wasmtime::Result<bool> {
-    let kb = lock_caller_kernel(os)?.threads.get(&tid).map_or(0, |thread| thread.kb_addr);
-    let Some(flag) = kb.checked_add(kernel_block::SIGNAL_PENDING_OFFSET).filter(|_| kb != 0) else {
+fn signal_pending(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task) -> wasmtime::Result<bool> {
+    let Some(flag) = task.kb.checked_add(kernel_block::SIGNAL_PENDING_OFFSET).filter(|_| task.kb != 0) else {
         return Ok(false);
     };
-    Ok(proc_mem(caller, os, pid)?.read_u32(flag).is_ok_and(|pending| pending != 0))
+    Ok(proc_mem(caller, os, task.pid)?.read_u32(flag).is_ok_and(|pending| pending != 0))
 }
 
 /// Runs the handlers of the signals waiting for the thread, with `__stack_pointer` at the
@@ -48,9 +49,9 @@ fn signal_pending(caller: &mut Caller<'_, StoreData>, os: &Os, (pid, tid): (i32,
 /// alternate stack only if `sp` is not already on it. Nothing of the hart changes.
 ///
 /// Without a poll this does nothing; the signal stays pending until WebAssembly code polls.
-pub(super) fn deliver(caller: &mut Caller<'_, StoreData>, os: &Os, (pid, tid): (i32, i32), cpu: &Cpu) -> wasmtime::Result<()> {
-    match poll_func(caller, os, pid) {
-        Some(poll) => call_below(caller, os, tid, cpu.x(SP), poll, &[], &mut []),
+pub(super) fn deliver(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, cpu: &Cpu) -> wasmtime::Result<()> {
+    match poll_func(caller, os, task.pid) {
+        Some(poll) => call_below(caller, os, task.tid, cpu.x(SP), poll, &[], &mut []),
         None => Ok(()),
     }
 }
@@ -62,18 +63,24 @@ pub(super) fn deliver(caller: &mut Caller<'_, StoreData>, os: &Os, (pid, tid): (
 ///
 /// Afterwards it does what libc's wrapper does: it runs the handlers if a signal is waiting,
 /// and makes the call again, with the same arguments, if it returned the restart code.
-pub(super) fn ecall(caller: &mut Caller<'_, StoreData>, os: &Os, (pid, tid): (i32, i32), cpu: &mut Cpu) -> wasmtime::Result<()> {
+///
+/// A call that forks returns with the thread unwinding. The hart is then past the `ecall`
+/// with nothing written to `a0`, and [`forked`] finishes the call when the thread has rewound.
+pub(super) fn ecall(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, cpu: &mut Cpu) -> wasmtime::Result<Exit> {
     let nr = u32::try_from(cpu.x(A7)).unwrap_or(u32::MAX);
     let args = [0_u8, 1, 2, 3, 4, 5].map(|arg| cpu.x(A0.saturating_add(arg)));
     loop {
         let ret = run_syscall(caller, cpu.x(SP), lookup_nr_handler(nr), &args)?;
-        let poll = if ret == RESTART_SYSCALL || signal_pending(caller, os, (pid, tid))? {
-            poll_func(caller, os, pid)
+        if fork::unwinding(caller, os, task)? {
+            return Ok(Exit::Unwinding(Pending::Fork));
+        }
+        let poll = if ret == RESTART_SYSCALL || signal_pending(caller, os, task)? {
+            poll_func(caller, os, task.pid)
         } else {
             None
         };
         if let Some(poll) = poll {
-            call_below(caller, os, tid, cpu.x(SP), poll, &[], &mut [])?;
+            call_below(caller, os, task.tid, cpu.x(SP), poll, &[], &mut [])?;
             if ret == RESTART_SYSCALL {
                 continue;
             }
@@ -82,6 +89,18 @@ pub(super) fn ecall(caller: &mut Caller<'_, StoreData>, os: &Os, (pid, tid): (i3
         // code, so the call was interrupted.
         let ret = if ret == RESTART_SYSCALL { Errno::Eintr.to_syscall_ret() } else { ret };
         cpu.set_x(A0, ret.cast_unsigned());
-        return Ok(());
+        return Ok(Exit::Done);
     }
+}
+
+/// The return of an `ecall` that forked, in the parent and in the child, for the hart [`ecall`]
+/// left: the thread runs again and `a0` gets the result of `fork`. Then the handlers run if a
+/// signal is waiting, as after any other call.
+pub(super) fn forked(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, cpu: &mut Cpu) -> wasmtime::Result<()> {
+    let result = fork::finish(caller, os, task)?;
+    cpu.set_x(A0, result.cast_unsigned());
+    if signal_pending(caller, os, task)? {
+        deliver(caller, os, task, cpu)?;
+    }
+    Ok(())
 }

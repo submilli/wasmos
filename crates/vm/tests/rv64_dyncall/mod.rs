@@ -7,12 +7,21 @@
 
 #[path = "../rv64_fp/asm.rs"]
 pub mod asm;
+pub mod forking;
+
+use std::sync::Arc;
+use std::time::Duration;
 
 use asm::{addi, b_type, i_type, op_fp, r_type, s_type};
 
+use tokio::sync::mpsc;
 use wasmos_abi::EXPORT_SIGNAL_POLL;
+use wasmos_kernel::state::ThreadState;
 
-use crate::support::{Arg, DYN_BASE, PAGE_SIZE, WasmProg, linux, push_uleb};
+use crate::support::{
+    Arg, BaseImage, DYN_BASE, NetworkConfig, PAGE_SIZE, RunOutput, VmInputEvent, VmRunConfig, WasmOs,
+    WasmProg, WinSize, linux, push_uleb,
+};
 
 pub const RA: u8 = 1;
 pub const SP: u8 = 2;
@@ -287,4 +296,57 @@ pub fn with_signal_poll(p: &mut WasmProg) {
     call(&mut b, sigreturn);
     b.extend_from_slice(&[0x1a, 0x0c, 0x00, 0x0b]);
     let _ = p.add_exported_func(EXPORT_SIGNAL_POLL, &[], &[], &[(2, 0x7e)], b);
+}
+
+/// Runs `wasm`, which reads two bytes from its terminal first. While it waits, the kernel is
+/// told that its thread already has `frames` interpreter frames; then it gets its input.
+pub fn run_with_frames(wasm: Vec<u8>, frames: u32) -> RunOutput {
+    let wasm_os = Arc::new(WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
+    let mut base = BaseImage::new();
+    base.insert_file("/bin/test", 0o755, wasm);
+    let (in_tx, in_rx) = mpsc::unbounded_channel();
+    let cfg = VmRunConfig {
+        base_image: base,
+        binds: Vec::new(),
+        argv: vec!["/bin/test".to_string()],
+        env: Vec::new(),
+        workdir: "/".to_string(),
+        interactive_tty: true,
+        raw_host_tty: false,
+        initial_winsize: WinSize::default(),
+        initial_stdin: Vec::new(),
+        network: NetworkConfig::default(),
+    };
+    let observed = Arc::clone(&wasm_os);
+    let observer = std::thread::spawn(move || {
+        for _ in 0..2_000 {
+            if let Some(live) = observed.active_os() {
+                let mut k = live.lock_kernel().unwrap_or_else(|e| panic!("lock: {e:?}"));
+                if k.threads.get(&1).is_some_and(|t| t.state == ThreadState::Blocked) {
+                    for _ in 0..frames {
+                        let _ = k.enter_dyncall_frame(1);
+                    }
+                    drop(k);
+                    let _ = in_tx.send(VmInputEvent::Input(b"g\n".to_vec()));
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the guest never waited for its terminal");
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("runtime: {e}"));
+    let mut out = rt
+        .block_on(wasm_os.run_vm(cfg, Some(in_rx), None))
+        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+    observer.join().unwrap_or_else(|_| panic!("observer panicked"));
+    // The terminal echoes the input before the guest writes anything.
+    let echo = out.stdout.strip_prefix(b"g\r\n").or_else(|| out.stdout.strip_prefix(b"g\n"));
+    if let Some(rest) = echo {
+        out.stdout = rest.to_vec();
+    }
+    out
 }

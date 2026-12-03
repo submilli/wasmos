@@ -147,11 +147,11 @@ Last updated: 2026-12-03. This is the only place status is recorded.
 | M4-07 | Dynamic-call binding | M | Fable 5.2 | M4-01, M4-06, M0-12 | `done` |
 | M4-08 | Calls out and `ecall` | M | Fable 5.2 | M4-07 | `done` |
 | M4-09 | Preemption and signals in the interpreter | S | Opus 5.5 | M4-08, M0-11 | `done` |
-| M4-10 | Fork under interpreter frames | M | Fable 5.2 | M4-08, M3-06 | `ready` |
+| M4-10 | Fork under interpreter frames | M | Fable 5.2 | M4-08, M3-06 | `done` |
 | M4-11 | Exceptions across interpreter frames | S | Fable 5.2 | M4-08 | `ready` |
 | M4-12 | Decode cache | M | Opus 5.5 | M4-07 | `ready` |
 | M4-13 | Differential testing and fuzzing | M | Opus 5.5 | M4-05 | `waiting` |
-| M4-14 | First consumer: libffi | L | Fable 5.2 | M4-10 | `waiting` |
+| M4-14 | First consumer: libffi | L | Fable 5.2 | M4-10 | `ready` |
 | M4-15 | Second consumer and benchmarks | M | Opus 5.5 | M4-14 | `waiting` |
 | M4-16 | Translating tier: design note | S | Fable 5.2 | M4-15 | `waiting` |
 | M4-17 | JavaScript runtime strategy | S | Fable 5.2 | M4-08 | `ready` |
@@ -1038,6 +1038,30 @@ Repo: K · Depends: M4-08, M3-06 · Model: Fable 5.2
 - **Do:** Save and restore the interpreter record in the frame buffer on unwind and rewind. Handle a forking `ecall`. Refuse fork without `DYNCALL_MAY_FORK`.
 - **Since M4-08:** the kernel refuses every `fork` under interpreter frames (`ForkRefusalReason::DyncallFramesNotSaved`). Remove that reason here and turn back the tests that pin it: `crates/kernel/src/syscall/fork_refusal_tests.rs`, part C of `crates/vm/tests/fork_refusal_rules.rs`, and the flagged half of `fork_under_rv64_frames_is_refused_with_and_without_the_flag` in `rv64_dyncall_ecall.rs`. A call out sets `__stack_pointer` for its callee and puts it back (`callout.rs`); an unwinding callee returns through that code.
 - **Done when:** RV64 code that calls a Wasm function that forks returns correctly in parent and child.
+- **Outcome:** done on 2026-12-03, in `crates/vm/src/dyncall/fork.rs` and `record.rs`.
+  - **The record (`record.rs`, no engine types):** the program counter, `x0`–`x31`, `f0`–`f31`, `fcsr`, and what the hart was waiting for: a call of a table entry, with its index, or an `ecall` that forked. 560 bytes, a multiple of 16 like every frame `postlink` writes. Its first word is a tag, so that bytes that are not a record are refused. The count of instructions and the reservation of an `lr` are not in it: nothing the code can observe depends on the first, and the second never outlives a return from the interpreter.
+  - **Unwind (`fork.rs`, `callout.rs`, `signals.rs`):** after every call out and every `ecall` the interpreter reads `state` in the thread's kernel block. If it is *unwinding*, it pushes the record at `frame_buf_top` and returns from the gate import with a zero result. The frame buffer is a stack (`postlink` pops what it pushed last), so the record needs no index: it lies between the frames of the callee and those of the caller.
+  - **Rewind (`mod.rs`):** a gate import that finds `state` *rewinding* does not read its arguments. It pops the record and goes on from it. A pending call is made again, by the same code as the first time, with the arguments the restored hart and its stack give; a pending `ecall` sets `state` to *running* and puts `fork_result` in `a0`, then polls for signals as after any `ecall`.
+  - **`__stack_pointer`, decided here** (abi §8.1 and §12.6 have it now). Instrumented functions leave the global alone on the way out and on the way in, so when `fork` returns it must hold what it held when `fork` was called. `callout.rs` moved it for the callee and put it back afterwards, which on the way out would have replaced that value with the caller's. So: a callee that comes back unwinding leaves the global as it is; a call that is made again does not move it; and the value for the caller of the code is in the record, from where it goes back when the callee finally returns. The alternative, to put it back and record the callee's value instead, also works, but it makes the interpreter the one frame that moves the global during an unwind and a rewind.
+  - **Which state decides:** the kernel block's, because that is what the instrumented functions above and below the interpreter read; a kernel-side flag could disagree with them. The bounds of the frame buffer are the kernel's own (`ThreadEntry::frame_buf_addr`), so a record is written and read only inside it.
+  - **A callee that forks twice** before it returns comes back unwinding from a call that was already made again. It is the same path: the record is pushed again with the caller's stack pointer it was restored with.
+  - **The count of frames** (`dyncall_depth`) goes down on every way out of the import, unwinding included, and up when the thread enters the frame again. The child's thread starts at zero.
+  - **What ends the process, `SIGILL`:** no room for the record, as for an instrumented frame, and a gate import entered rewinding with no record on top of the frame buffer. The crash report says which.
+  - **Kernel:** `ForkRefusalReason::DyncallFramesNotSaved` is gone; `check_refusal` refuses under RV64 frames only when a module lacks `DYNCALL_MAY_FORK`, as before M4-08. `signals.rs` no longer takes the kernel lock after each `ecall`: the address of the kernel block is looked up once per call through a gate.
+  - **Not changed:** nothing in `lifecycle/fork.rs`. The interpreter returns as an instrumented function does, the fiber ends, and the record is copied with the memory it is in.
+  - **Verification:** 3 unit tests (`dyncall::record`), 7 guest tests in `crates/vm/tests/rv64_dyncall_fork.rs` and 1 in `rv64_dyncall_dylink.rs`. The guests are hand-assembled as `postlink --dyncall-may-fork` leaves a program (`rv64_dyncall/forking.rs`): `_start` returns when the gate call comes back unwinding and makes it again when entered rewinding, with garbage where the arguments were.
+    - **The "done when":** RV64 code with a stack frame, a callee-saved register and a callee-saved float register calls a function that forks. Parent and child both get the right sum from the three, the function sees `__stack_pointer` at the return of `fork` where it was at the call (80 bytes below `_start`'s), `_start` has its own back, and `state` is *running*.
+    - **A forking `ecall`:** `clone(SIGCHLD)`, with a temporary register and `fcsr` set before it and read after it, in parent and child.
+    - **Nested:** `_start` → RV64 → an instrumented function that pushes and pops a 16-byte frame of its own → RV64 → a function that forks. Three things on the frame buffer, each taken back by the one that pushed it.
+    - **Twice:** a function called from RV64 code forks, and forks again in the parent before it returns. Two children and the parent each get their own result through the code, and the parent its stack pointer.
+    - **The count:** with 127 frames counted below the guest's, the fork under the 128th and a call into RV64 code after it both go through.
+    - **`SIGILL`:** a program that says it rewinds and never forked; one that forks from WebAssembly and calls a gate where it should take the result; a callee that leaves 16 bytes of the frame buffer.
+    - **A dynamically linked process:** the program calls RV64 code, which calls a function of a shared library through its `GOT.func` slot, which forks. The one `__stack_pointer` the modules share is right in both processes.
+    - **19 deliberate breaks, each caught:** the global set for a call made again; the global put back when the callee unwinds; the caller's stack pointer lost from the record, or taken from the global; float registers, integer registers, `pc` or `fcsr` not restored; the rewinding state ignored; `state` left *rewinding* after an `ecall`; `a0` not set; a frame not counted out; the top of the frame buffer not moved by the pop, or by the push; no look for unwinding after an `ecall`, or after a call out; no check for room; a record accepted without its tag (the unit test only: no guest puts other bytes there); the wrong table entry called again.
+    - **A C program**, built by hand with the local toolchain and not committed, as in M4-07. Its `wasm-ld` predates `--dyncall-may-fork`, so the program was linked without the driver and given to `wasmos-postlink --dyncall-may-fork`, which instrumented 33 of its 116 functions. musl's `fork()` under one RV64 frame, under two with C frames between them, `clone` by `ecall`, and a `fork` at the fifth comparison of a `qsort` whose comparator is RV64 code that tail-calls a C function: each returns in parent and child, the array is sorted in both, and a plain `fork` afterwards works. Linked without the flag, the same program gets `ENOSYS` three times, each logged with `DyncallWithoutFlag`.
+    - **Changed expectations:** the three tests named above are turned back. `fork_under_rv64_frames_is_refused_without_the_flag` keeps the half that is still refused.
+    - **Checks:** both `clippy` runs, the workspace tests (704) and the `wpkg` tests, `check-fixtures.py`, the build of the binaries and the conformance suite (43) pass. `aborting_vcpu_run_with_parked_and_queued_vms_drops_all_stores_and_os` (`run_queue_handoff.rs`, M2-02) failed once in a full run and passed in the next; it has no RV64 code and no `fork`, and fails as often without this change (3 of 40 runs of the commit before it, on a loaded machine).
+    - **CI:** `rv64_dyncall_fork` joins the tests the other release hosts run (`rv64-other-hosts`). Run here on macOS arm64 only.
 
 ### M4-11 · Exceptions across interpreter frames `S`
 Repo: K · Depends: M4-08 · Model: Fable 5.2
@@ -1059,6 +1083,7 @@ Repo: K · Depends: M4-05 · Model: Opus 5.5
 ### M4-14 · First consumer: libffi `L`
 Repo: P · Depends: M4-10 · Model: Fable 5.2
 - **Do:** Port libffi with RV64 closure trampolines and an RV64 `ffi_call`, following the bridge convention. Enable Python `ctypes`.
+- **Since M4-10:** a `fork` under a closure or under `ffi_call` works only if every loaded module has `DYNCALL_MAY_FORK`, libc included; otherwise it is `ENOSYS` and logged (arch §8.7). Whether `libc.so`, `libffi` and `libpython` are linked with `--dyncall-may-fork` is a decision for their recipes. For Python the flag costs almost nothing (arch §8.7, [P3]).
 - **Done when:** the `ctypes` test subset passes under the kernel.
 
 ### M4-15 · Second consumer and benchmarks `M`

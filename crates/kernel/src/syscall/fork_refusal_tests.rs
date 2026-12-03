@@ -103,7 +103,7 @@ fn signal_handler_refuses_all_fork_entries_and_logs_depth() {
 }
 
 #[test]
-fn dyncall_frames_refuse_without_flag_logging_missing_module_and_still_when_all_flagged() {
+fn dyncall_frames_refuse_without_flag_logging_missing_module_and_allow_when_all_flagged() {
     let mut h = SyscallHarness::new();
     if let Some(p) = h.kernel.processes.get_mut(&1) {
         p.fork_info = ProcessForkInfo::from_modules(
@@ -142,8 +142,8 @@ fn dyncall_frames_refuse_without_flag_logging_missing_module_and_still_when_all_
         assert_eq!(rec.fork_from_table_modules, vec!["/lib/libplugin.so".to_string()]);
     }
 
-    // With `DYNCALL_MAY_FORK` on every module the Wasm frames could be unwound, but the RV64
-    // frames between them are not saved before M4-10: the fork is refused for that reason.
+    // Once every loaded module has `DYNCALL_MAY_FORK`, the Wasm frames above each gate can be
+    // unwound and the interpreter saves its own between them: the fork goes through.
     if let Some(p) = h.kernel.processes.get_mut(&1) {
         p.fork_info = ProcessForkInfo::from_modules(
             vec![
@@ -166,25 +166,13 @@ fn dyncall_frames_refuse_without_flag_logging_missing_module_and_still_when_all_
         );
     }
     for (entry, out) in call_all_fork_entries(&mut h) {
-        assert_eq!(out, SyscallOutcome::err(Errno::Enosys), "{entry} must return ENOSYS");
-        assert_state_running_and_no_fb(&h);
-    }
-    let logs = h.kernel.fork_refusals.records();
-    assert_eq!(logs.len(), 8);
-    for rec in logs.get(4..).unwrap_or_default() {
-        assert_eq!(rec.reason, ForkRefusalReason::DyncallFramesNotSaved { dyncall_depth: 1 });
-        assert_eq!(rec.fork_class, ForkClass::ReachableInstrumented);
-        assert!(rec.to_string().contains("not supported yet"), "{rec}");
-    }
-
-    // Without a frame the same process forks.
-    assert_eq!(h.kernel.leave_dyncall_frame(1), Ok(0));
-    for (entry, out) in call_all_fork_entries(&mut h) {
         assert!(
             matches!(out, SyscallOutcome::Control(SyscallControl::Fork(_))),
-            "{entry} should fork with no RV64 frame on the stack, got {out:?}"
+            "{entry} should succeed when all modules have DYNCALL_MAY_FORK, got {out:?}"
         );
     }
+    assert_eq!(h.kernel.fork_refusals.records().len(), 4, "nothing more was refused");
+    assert_eq!(h.kernel.leave_dyncall_frame(1), Ok(0));
 }
 
 #[test]

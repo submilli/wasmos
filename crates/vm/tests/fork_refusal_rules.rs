@@ -233,7 +233,7 @@ fn run_with_dyncall_depth_at_gate(
 }
 
 #[test]
-fn dyncall_frames_refuse_without_flag_log_missing_module_and_also_with_flag() {
+fn dyncall_frames_refuse_without_flag_log_missing_module_and_allow_with_flag() {
     // Part A: static binary with FORK_INSTRUMENTED | FORK_FROM_TABLE (no DYNCALL_MAY_FORK).
     let mut p = WasmProg::new().with_flags(FI | FFT).with_kernel_block();
     let _ = p.import_sys("SYS_read");
@@ -367,17 +367,27 @@ fn dyncall_frames_refuse_without_flag_log_missing_module_and_also_with_flag() {
         assert_eq!(rec.fork_from_table_modules, vec!["/lib/libplug.so".to_string()]);
     }
 
-    // Part C: with FORK_INSTRUMENTED | FORK_FROM_TABLE | DYNCALL_MAY_FORK the Wasm frames can be
-    // unwound, but the kernel does not save RV64 frames before M4-10, so `fork` under them is
-    // refused as well, for its own reason.
-    let mut flagged = WasmProg::new().with_flags(FI | FFT | DMF).with_kernel_block();
-    let _ = flagged.import_sys("SYS_read");
-    let gate_c = flagged.scratch(16);
-    flagged.sys("SYS_read", &[Arg::I32(0), Arg::I64(gate_c), Arg::I64(2)]);
-    flagged.drop_top();
-    emit_record_three_refused_forks(&mut flagged);
+    // Part C: a static binary with FORK_INSTRUMENTED | FORK_FROM_TABLE | DYNCALL_MAY_FORK forks
+    // with dynamic-call frames counted on its thread. The count is all there is of them here;
+    // `rv64_dyncall_fork.rs` has the forks under real RV64 frames.
+    let mut ok = WasmProg::new().with_flags(FI | FFT | DMF).with_kernel_block();
+    let _ = ok.import_sys("SYS_read");
+    let _ = ok.import_sys("SYS_wait4");
+    let gate_ok = ok.scratch(16);
+    let wstatus = ok.scratch(8);
+    let fork_res = ok.fork_after(|p| {
+        p.sys("SYS_read", &[Arg::I32(0), Arg::I64(gate_ok), Arg::I64(2)]);
+        p.drop_top();
+    });
+    ok.in_child(fork_res, |_p| {});
+    ok.sys(
+        "SYS_wait4",
+        &[Arg::I32(-1), Arg::I64(wstatus), Arg::I32(0), Arg::I64(0)],
+    );
+    ok.drop_top();
+    ok.record_local_i64(fork_res);
     let mut base_c = BaseImage::new();
-    base_c.insert_file("/bin/with_dmf", 0o755, flagged.finish());
+    base_c.insert_file("/bin/with_dmf", 0o755, ok.finish());
 
     let out_c = run_with_dyncall_depth_at_gate(
         base_c,
@@ -385,15 +395,8 @@ fn dyncall_frames_refuse_without_flag_log_missing_module_and_also_with_flag() {
         ForkClass::ReachableInstrumented,
     );
     assert_eq!(out_c.exit_code, 0);
-    assert_eq!(
-        decode_i64s(&out_c.stdout),
-        vec![enosys, 0, 0, enosys, 0, 0, enosys, 0, 0]
-    );
-    assert_eq!(out_c.fork_refusals.len(), 3);
-    for rec in &out_c.fork_refusals {
-        assert_eq!(
-            rec.reason,
-            ForkRefusalReason::DyncallFramesNotSaved { dyncall_depth: 1 }
-        );
-    }
+    assert!(out_c.fork_refusals.is_empty());
+    let pids = decode_i64s(&out_c.stdout);
+    assert_eq!(pids.len(), 1);
+    assert!(pids.first().copied().unwrap_or(0) > 1);
 }

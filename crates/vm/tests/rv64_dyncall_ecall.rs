@@ -1,6 +1,7 @@
 //! M4-08: system calls from RV64 code (`docs/abi.md` §12.4, `docs/arch.md` §8.5), and the two
-//! things that go with them: `fork` is refused while RV64 frames are on the stack, and code
-//! that only makes system calls or calls out is preempted like any other.
+//! things that go with them: `fork` is refused while RV64 frames are on the stack of a program
+//! linked without `--dyncall-may-fork`, and code that only makes system calls or calls out is
+//! preempted like any other.
 
 // A failed step in a test should stop it with a message; offsets are computed freely.
 #![allow(clippy::panic, clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -17,7 +18,6 @@ use wasmos_kernel::signal::SIGKILL;
 use wasmos_vm::ForkRefusalReason;
 
 const FI: u32 = TargetHeader::FLAG_FORK_INSTRUMENTED;
-const DMF: u32 = TargetHeader::FLAG_DYNCALL_MAY_FORK;
 const FFT: u32 = TargetHeader::FLAG_FORK_FROM_TABLE;
 
 const I32: u8 = 0x7f;
@@ -229,37 +229,35 @@ fn without_a_signal_poll_an_interrupted_system_call_is_eintr_in_rv64_code() {
     assert_eq!(decode_i64s(&out.stdout), [RESTART_SYSCALL, Errno::Eintr.to_syscall_ret()]);
 }
 
-/// Nothing saves an RV64 frame across a `fork` before M4-10, so the kernel refuses one while
-/// a thread has such frames: from an `ecall`, and from a WebAssembly function the code
-/// calls, with and without `DYNCALL_MAY_FORK`. The process goes on.
+/// Without `DYNCALL_MAY_FORK` the WebAssembly frames above a gate are not instrumented, so
+/// the kernel refuses a `fork` while a thread has RV64 frames: from an `ecall`, and from a
+/// WebAssembly function the code calls. The process goes on. `rv64_dyncall_fork.rs` has the
+/// forks of a program with the flag.
 #[test]
-fn fork_under_rv64_frames_is_refused_with_and_without_the_flag() {
+fn fork_under_rv64_frames_is_refused_without_the_flag() {
+    let mut p = WasmProg::new().with_flags(FI | FFT).with_kernel_block();
+    // long do_fork(void) { return SYS_fork(); }
+    let sys_fork = p.import_sys("SYS_fork");
+    let mut body = vec![0x10];
+    push_uleb(&mut body, u64::from(sys_fork));
+    let do_fork = p.add_table_func(&[], &[I64], &[], body);
+
+    let mut code = Code::default();
+    let syscall = code.func(&syscall());
+    let via_table = code.func(&calling(do_fork, 16, &[], &[]));
+
+    let mut guest = Guest::from_prog(p, &code);
+    guest.call(SYSCALL, &syscall_args(nr::CLONE, &[i64::from(SIGCHLD)]), syscall);
+    guest.call("j_v", &[], via_table);
+    guest.call(SYSCALL, &syscall_args(nr::GETPID, &[]), syscall);
+
+    let out = run_wasm(&guest.finish(), &["/bin/test"], &[], b"");
+    assert_eq!(out.exit_code, 0, "crashes: {:#?}", out.crashes);
+    let enosys = Errno::Enosys.to_syscall_ret();
+    assert_eq!(decode_i64s(&out.stdout), [enosys, enosys, 1]);
+    let reasons: Vec<_> = out.fork_refusals.iter().map(|record| record.reason).collect();
     let without = ForkRefusalReason::DyncallWithoutFlag { dyncall_depth: 1 };
-    let unsaved = ForkRefusalReason::DyncallFramesNotSaved { dyncall_depth: 1 };
-    for (flags, reason) in [(FI | FFT, without), (FI | FFT | DMF, unsaved)] {
-        let mut p = WasmProg::new().with_flags(flags).with_kernel_block();
-        // long do_fork(void) { return SYS_fork(); }
-        let sys_fork = p.import_sys("SYS_fork");
-        let mut body = vec![0x10];
-        push_uleb(&mut body, u64::from(sys_fork));
-        let do_fork = p.add_table_func(&[], &[I64], &[], body);
-
-        let mut code = Code::default();
-        let syscall = code.func(&syscall());
-        let via_table = code.func(&calling(do_fork, 16, &[], &[]));
-
-        let mut guest = Guest::from_prog(p, &code);
-        guest.call(SYSCALL, &syscall_args(nr::CLONE, &[i64::from(SIGCHLD)]), syscall);
-        guest.call("j_v", &[], via_table);
-        guest.call(SYSCALL, &syscall_args(nr::GETPID, &[]), syscall);
-
-        let out = run_wasm(&guest.finish(), &["/bin/test"], &[], b"");
-        assert_eq!(out.exit_code, 0, "crashes: {:#?}", out.crashes);
-        let enosys = Errno::Enosys.to_syscall_ret();
-        assert_eq!(decode_i64s(&out.stdout), [enosys, enosys, 1]);
-        let reasons: Vec<_> = out.fork_refusals.iter().map(|record| record.reason).collect();
-        assert_eq!(reasons, [reason, reason]);
-    }
+    assert_eq!(reasons, [without, without]);
 }
 
 /// RV64 code that never returns and never runs a budget of instructions between two exits

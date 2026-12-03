@@ -9,14 +9,20 @@
 //! (§12.4, `docs/arch.md` §8.5). Signal handlers run at the same places ([`signals`]): after
 //! an `ecall`, and when the code gives up the CPU at the end of a time slice (§8.6).
 //!
-//! Not here yet (`docs/arch-plan.md` M4-10, M4-11): `fork` and exceptions under an
-//! interpreter frame. The kernel refuses a `fork` while a thread has interpreter frames.
+//! A `fork` under the code, by a function it called or by its own `ecall`, takes the thread
+//! out through this frame and back in again ([`fork`], §8.7): the hart is saved to the fork
+//! frame buffer as a [`record`], and the gate import, called again while the thread rewinds,
+//! goes on from the record instead of starting the code.
+//!
+//! Not here yet (`docs/arch-plan.md` M4-11): exceptions under an interpreter frame.
 
 #![forbid(unsafe_code)]
 
 mod bridge;
 mod bus;
 mod callout;
+mod fork;
+mod record;
 mod signals;
 
 use wasmos_abi::{DYN_BASE, DYN_RETURN_SENTINEL};
@@ -27,6 +33,8 @@ use wasmtime::{Caller, Func, FuncType, Store, Table, Val, ValType};
 
 use self::bridge::{SP, Scalar, Signature};
 use self::bus::GuestBus;
+use self::fork::Exit;
+use self::record::Pending;
 use crate::epoch::HostYieldOutcome;
 use crate::fault::HostTrap;
 use crate::guest_mem::ProcMem;
@@ -43,6 +51,15 @@ const SLICE_BUDGET: u64 = 16_384;
 /// instruction, and code that does nothing else must still come to the end of a budget: a
 /// loop around an `ecall` is preempted like any other (`docs/arch.md` §8.6).
 const EXIT_COST: u64 = 256;
+
+/// The thread a gate was called on. Its kernel block does not move while it lives.
+#[derive(Clone, Copy)]
+struct Task {
+    pid: i32,
+    tid: i32,
+    /// The address of the kernel block, or 0 for a thread without one.
+    kb: u64,
+}
 
 const fn scalar_of(ty: &ValType) -> Option<Scalar> {
     match ty {
@@ -152,36 +169,45 @@ fn proc_mem<'a>(
     ProcMem::for_caller(caller, mem)
 }
 
-/// Runs `target` with `args` until it returns to the sentinel, and returns the hart as the
-/// code left it.
+/// Saves the hart if `exit` says the thread is unwinding, and says whether it is.
+fn unwinds(
+    caller: &mut Caller<'_, StoreData>,
+    os: &Os,
+    task: Task,
+    cpu: &Cpu,
+    exit: Exit,
+) -> wasmtime::Result<bool> {
+    match exit {
+        Exit::Done => Ok(false),
+        Exit::Unwinding(pending) => fork::save(caller, os, task, cpu, pending).map(|()| true),
+    }
+}
+
+/// Runs the hart until its code returns to the sentinel, and returns it as the code left it.
+/// `pending` is what a hart that was saved for a `fork` has to finish first.
+///
+/// `None` is a thread that unwinds for a `fork`: the hart is in the frame buffer, and the
+/// WebAssembly caller of the code has to save itself and return too.
 fn interpret(
     caller: &mut Caller<'_, StoreData>,
     os: &Os,
-    (pid, tid): (i32, i32),
-    sig: &Signature,
+    task: Task,
     table: Option<Table>,
-    args: &[u64],
-    target: u64,
-) -> wasmtime::Result<Cpu> {
-    // A gate sends only targets at or above `DYN_BASE` here. Nothing below it is executable.
-    if target < DYN_BASE {
-        let what = format!("call of {target:#x}, which is below DYN_BASE");
-        return Err(fault(SIGSEGV, Some(target), what).into());
-    }
-    // RV64 code runs on the caller's C stack (`docs/abi.md` §12.2).
-    let sp = os
-        .thread_stack_pointer(tid)
-        .and_then(|global| global.get(&mut *caller).i64())
-        .map(i64::cast_unsigned)
-        .ok_or_else(|| HostTrap::KernelBug(format!("thread {tid} has no __stack_pointer")))?;
-    let (mut cpu, stack) = sig.enter(args, target, sp);
-    if !stack.is_empty() {
-        let at = cpu.x(SP);
-        proc_mem(caller, os, pid)?.write_bytes(at, &stack).map_err(|_| {
-            fault(SIGSEGV, Some(at), format!("no stack at {at:#x} for the parameters of {target:#x}"))
-        })?;
-    }
+    mut cpu: Cpu,
+    pending: Option<Pending>,
+) -> wasmtime::Result<Option<Cpu>> {
+    let Task { pid, .. } = task;
     let mut budget = SLICE_BUDGET;
+    match pending {
+        Some(Pending::Call { index, callers }) => {
+            let exit = callout::call(caller, os, task, table, &mut cpu, index, Some(callers))?;
+            if unwinds(caller, os, task, &cpu, exit)? {
+                return Ok(None);
+            }
+        }
+        Some(Pending::Fork) => signals::forked(caller, os, task, &mut cpu)?,
+        None => {}
+    }
     loop {
         let before = cpu.instret();
         let event = {
@@ -191,28 +217,70 @@ fn interpret(
         budget = budget.saturating_sub(cpu.instret().wrapping_sub(before));
         // Nothing is borrowed from the process between two calls of `run`, so whatever is
         // done here may suspend its fiber or enter WebAssembly.
-        match event {
-            Event::Budget => {}
-            Event::Outside { target } if target == DYN_RETURN_SENTINEL => return Ok(cpu),
+        let exit = match event {
+            Event::Budget => None,
+            Event::Outside { target } if target == DYN_RETURN_SENTINEL => return Ok(Some(cpu)),
             Event::Outside { target } if target != 0 => {
-                callout::call(caller, os, (pid, tid), table, &mut cpu, target)?;
-                budget = budget.saturating_sub(EXIT_COST);
+                Some(callout::call(caller, os, task, table, &mut cpu, target, None)?)
             }
-            Event::Ecall => {
-                signals::ecall(caller, os, (pid, tid), &mut cpu)?;
-                budget = budget.saturating_sub(EXIT_COST);
-            }
+            Event::Ecall => Some(signals::ecall(caller, os, task, &mut cpu)?),
             other => return Err(stop(&cpu, other).into()),
+        };
+        if let Some(exit) = exit {
+            if unwinds(caller, os, task, &cpu, exit)? {
+                return Ok(None);
+            }
+            budget = budget.saturating_sub(EXIT_COST);
         }
         // The code goes on when the thread is scheduled again, or never if it was killed. A
         // signal that came meanwhile is handled first, as at an engine safepoint.
         if budget == 0 {
             if let HostYieldOutcome::Yielded { signal_pending: true } = host_yield_if_expired(caller)? {
-                signals::deliver(caller, os, (pid, tid), &cpu)?;
+                signals::deliver(caller, os, task, &cpu)?;
             }
             budget = SLICE_BUDGET;
         }
     }
+}
+
+/// Runs `target` with `args`, or goes on with the code the thread left for a `fork`.
+///
+/// A gate that is entered while its thread rewinds is the call the thread unwound through,
+/// made again by the instrumented function above it. Only its target is the original one
+/// (`docs/abi.md` §8.1): the arguments are not looked at, and the hart comes from the frame
+/// buffer.
+fn enter(
+    caller: &mut Caller<'_, StoreData>,
+    os: &Os,
+    task: Task,
+    sig: &Signature,
+    table: Option<Table>,
+    args: &[u64],
+    target: u64,
+) -> wasmtime::Result<Option<Cpu>> {
+    if fork::rewinding(caller, os, task)? {
+        let (cpu, pending) = fork::restore(caller, os, task)?;
+        return interpret(caller, os, task, table, cpu, Some(pending));
+    }
+    // A gate sends only targets at or above `DYN_BASE` here. Nothing below it is executable.
+    if target < DYN_BASE {
+        let what = format!("call of {target:#x}, which is below DYN_BASE");
+        return Err(fault(SIGSEGV, Some(target), what).into());
+    }
+    // RV64 code runs on the caller's C stack (`docs/abi.md` §12.2).
+    let sp = os
+        .thread_stack_pointer(task.tid)
+        .and_then(|global| global.get(&mut *caller).i64())
+        .map(i64::cast_unsigned)
+        .ok_or_else(|| HostTrap::KernelBug(format!("thread {} has no __stack_pointer", task.tid)))?;
+    let (cpu, stack) = sig.enter(args, target, sp);
+    if !stack.is_empty() {
+        let at = cpu.x(SP);
+        proc_mem(caller, os, task.pid)?.write_bytes(at, &stack).map_err(|_| {
+            fault(SIGSEGV, Some(at), format!("no stack at {at:#x} for the parameters of {target:#x}"))
+        })?;
+    }
+    interpret(caller, os, task, table, cpu, None)
 }
 
 /// One call through a gate: `args` are the callee's arguments followed by the target.
@@ -234,18 +302,27 @@ fn call(
 
     // The kernel knows how many interpreter frames a thread has: `fork` asks (`docs/arch.md`
     // §8.7), and their number is bounded like every nesting of host frames (§3.6).
-    let depth = lock_caller_kernel(&os)?
-        .enter_dyncall_frame(tid)
-        .map_err(|e| HostTrap::KernelBug(format!("dynamic call on unknown thread {tid}: {e:?}")))?;
+    let (depth, kb) = {
+        let mut kernel = lock_caller_kernel(&os)?;
+        let depth = kernel
+            .enter_dyncall_frame(tid)
+            .map_err(|e| HostTrap::KernelBug(format!("dynamic call on unknown thread {tid}: {e:?}")))?;
+        (depth, kernel.threads.get(&tid).map_or(0, |thread| thread.kb_addr))
+    };
+    let task = Task { pid, tid, kb };
     let outcome = if usize::try_from(depth).is_ok_and(|d| d <= MAX_HOST_TO_WASM_ENTRY_DEPTH) {
-        interpret(caller, &os, (pid, tid), sig, table, &args, bits_of(target))
+        enter(caller, &os, task, sig, table, &args, bits_of(target))
     } else {
         Err(fault(SIGSEGV, None, format!("{depth} nested calls into RV64 code")).into())
     };
+    // On every way out, a thread that unwinds included: it has no interpreter frame until it
+    // comes back in.
     let _ = lock_caller_kernel(&os)?.leave_dyncall_frame(tid);
 
+    // The caller of an unwinding thread does not look at the result, which is zero.
     let cpu = outcome?;
-    if let (Some(slot), Some(scalar), Some(bits)) = (results.first_mut(), sig.result(), sig.leave(&cpu)) {
+    if let (Some(slot), Some(scalar)) = (results.first_mut(), sig.result()) {
+        let bits = cpu.as_ref().and_then(|cpu| sig.leave(cpu)).unwrap_or(0);
         *slot = val_of(scalar, bits);
     }
     Ok(())

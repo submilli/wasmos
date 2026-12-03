@@ -545,6 +545,7 @@ Both happen between two calls of the interpreter's `run`, in `crates/vm/src/dync
   - The function's own type decides where its arguments are, by the assignment of [8.3](#83-calling-convention-across-the-boundary). Stack parameters are read at `sp` through the permission table.
   - The thread's `__stack_pointer` is set to `sp`, rounded down to 16, for the duration of the call and put back afterwards, so the caller of the RV64 code finds its own. Nothing else of the hart changes but `a0` or `fa0`, which get the result, and the program counter, which becomes `ra` as a `ret` would use it. A jump that left the sentinel in `ra` is therefore a tail call.
   - It is a nested entry into Wasm on the same fiber and counts against the nesting cap ([3.6](#36-bounded-host-stack)), like the interpreter frame above it. A trap in the callee, or the end of its process, passes through the interpreter as an error.
+  - A callee that forks returns with its thread unwinding. The call is then not over: the interpreter saves the hart and returns too, and makes the call again when the thread rewinds ([8.7](#87-fork-under-interpreter-frames)).
 - **`ecall`** takes the syscall number from `a7` and arguments from `a0`–`a5`, and goes through the normal syscall path: the one `linux.SYS__syscall` takes with that number, including blocking and the calls that end a thread or a process. The stack pointer the kernel sees is the hart's.
   - The restart code never reaches the code. The handlers run ([8.6](#86-preemption-signals-and-blocking)) and the call is made again, as libc's wrapper does; only `a0` has changed, so the arguments are still in their registers.
 - A Wasm exception thrown below an interpreter frame (a `longjmp`) propagates through it; the interpreter frame is discarded.
@@ -561,13 +562,21 @@ Both happen between two calls of the interpreter's `run`, in `crates/vm/src/dync
 
 ### 8.7 Fork under interpreter frames
 
-An interpreter frame is a host frame, and `postlink` cannot instrument it. The interpreter can still take part in unwind and rewind, because all of its state is explicit. **Not built yet** (`arch-plan.md` M4-10): until it is, the kernel refuses every `fork` of a thread that has interpreter frames, in each class of the table below, and logs it with its own reason.
+An interpreter frame is a host frame, and `postlink` cannot instrument it. The interpreter still takes part in unwind and rewind, because all of its state is explicit: a hart, and what the hart is waiting for (`crates/vm/src/dyncall/fork.rs`, `record.rs`).
 
-The design:
+- **Unwind:** when a call out returns with the thread unwinding, the interpreter pushes a fixed-size record (program counter, integer and floating-point registers, FP control state, the pending call) on the frame buffer and returns to its Wasm caller. The frame buffer is a stack, so the record lies above the frames of what the code called and below those of what called the code.
+- **Rewind:** the instrumented Wasm caller re-issues the gate call with the original target. Its other arguments are not preserved across a fork, so the gate import, which finds the thread rewinding, does not read them: it pops its record, restores the hart, and re-issues the call the hart was in. When that call returns, the code goes on as after any call out.
+- **An `ecall` that forks** is handled the same way, with the interpreter itself as the fork site. The record says so, and on the way back in the interpreter does what the instrumented code around `linux.SYS_fork` does: it sets the thread running and gives the `ecall` the result of the `fork`.
 
-- **Unwind:** when a call out returns with the thread unwinding, the interpreter writes a fixed-size record (program counter, integer and floating-point registers, FP control state, the pending call) to the frame buffer and returns to its Wasm caller.
-- **Rewind:** the instrumented Wasm caller re-issues the gate call with the original target. Its other arguments are not preserved across a fork, so the interpreter sees the rewinding state, restores everything from its record, and re-issues the call it was in.
-- An `ecall` that forks is handled the same way, with the interpreter itself as the fork site.
+What makes this fit the rest of the kernel:
+
+- **Nothing in `fork` itself changed.** The interpreter returns from the gate import like an instrumented function returns, the fiber ends, and `clone_forked_process` sees a thread that unwound ([7.1](#71-fork)). The record is in linear memory and is copied to the child with it.
+- **`__stack_pointer`.** A call out moves the global below the code's stack and puts it back afterwards ([8.5](#85-calls-out-and-syscalls)). No unwinding function runs its epilogue, so the global must stay where the `fork` call left it until the `fork` returns: after a callee that comes back unwinding the interpreter does not put it back, and for a call it re-issues it does not move it. What the caller of the code had in the global is in the record, and goes back when the callee finally returns.
+- **Which state decides.** The interpreter reads `state` from the thread's kernel block, after every call out and `ecall` and at the entry of every gate import. That is what the instrumented functions around it read, so all of them take the same way out and back in. The bounds of the frame buffer are the kernel's own copy, so a record is written and read only inside it, whatever a program does to its kernel block.
+- **The count of frames** ([8.3](#83-calling-convention-across-the-boundary)) goes down when a frame unwinds and up when the thread enters it again. The child's thread starts at zero and counts its frames as it rewinds into them.
+- **What ends the process** with `SIGILL`: a record that does not fit in the frame buffer, as for an instrumented frame, and a gate import entered rewinding that finds no record on top of it.
+- **A callee can fork again** before it returns. The re-issued call then comes back unwinding like the first, and the same record is pushed once more.
+- A record is 560 bytes. With the nesting cap of 128 that is at most 70 KiB of a 512 KiB frame buffer.
 
 This requires the Wasm frames above the gate to be instrumented. Treating every gate as fork-reaching would instrument almost all code in every program, so it is opt-in: a binary linked with `--dyncall-may-fork` gets that instrumentation and a header flag. Without the flag, the kernel refuses `fork` while interpreter frames are on the stack. Process creation through `posix_spawn` needs neither.
 
