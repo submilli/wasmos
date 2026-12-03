@@ -14,6 +14,7 @@ use wasmos_abi::Errno;
 use wasmos_abi::wire::IoVec;
 
 use crate::budget::{BudgetedVec, MemoryBudget, SharedBudgetGuard};
+use crate::cputime::{ChildExitUsage, ProcessCpuTime, ThreadCpuTime};
 use crate::crash::CrashLog;
 use crate::dylink::{DlopenRequest, PreloadedDsoCache};
 use crate::dyncall_counts::DyncallCounts;
@@ -98,6 +99,7 @@ pub struct ZombieChild {
     pub ppid: i32,
     pub pgid: i32,
     pub wait_status: i32,
+    pub usage: ChildExitUsage,
 }
 
 /// Kernel-side thread descriptor (`docs/arch.md` §3.2, §4.3). Contains zero Wasmtime handles.
@@ -106,6 +108,7 @@ pub struct ThreadEntry {
     pub pid: i32,
     pub state: ThreadState,
     pub woken_while_running: bool,
+    pub cpu: ThreadCpuTime,
     pub kb_addr: u64,
     pub frame_buf_addr: Option<u64>,
     pub dyncall_depth: u32,
@@ -141,6 +144,7 @@ impl ThreadEntry {
             pid,
             state: ThreadState::Runnable,
             woken_while_running: false,
+            cpu: ThreadCpuTime::default(),
             kb_addr,
             frame_buf_addr: None,
             dyncall_depth: 0,
@@ -220,6 +224,7 @@ pub struct ProcessEntry {
     /// What the process did in RV64 code (`/proc/<pid>/dyncall`). Zero in a new process, a
     /// forked child included.
     pub dyncall_counts: DyncallCounts,
+    pub cpu: ProcessCpuTime,
 }
 
 impl ProcessEntry {

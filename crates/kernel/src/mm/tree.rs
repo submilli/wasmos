@@ -319,6 +319,7 @@ impl AddressSpace {
             }
         }
         self.vmas.insert(vma.start, vma);
+        self.update_peak_committed();
     }
 
     /// Coalesces compatible adjacent VMAs touching `boundary`.

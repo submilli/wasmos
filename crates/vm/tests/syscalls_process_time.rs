@@ -246,7 +246,7 @@ fn clocks_gettimeofday_nanosleep_and_clock_nanosleep() {
 
     let _ = p.record_sys("SYS_clock_gettime", &[Arg::I32(0), Arg::I64(tp_real)]);
     let _ = p.record_sys("SYS_clock_gettime", &[Arg::I32(1), Arg::I64(tp_mono0)]);
-    // Characterize current behavior: non-CLOCK_REALTIME IDs fall back to monotonic boot elapsed.
+    // Invalid clock ID (-1 has FD_CLOCK bits 0b11) returns EINVAL.
     let _ = p.record_sys("SYS_clock_gettime", &[Arg::I32(-1), Arg::I64(tp_other)]);
     let _ = p.record_sys("SYS_clock_gettime", &[Arg::I32(0), Arg::U64(u64::MAX)]);
     let _ = p.record_sys("SYS_clock_getres", &[Arg::I32(1), Arg::I64(res_buf)]);
@@ -304,7 +304,7 @@ fn clocks_gettimeofday_nanosleep_and_clock_nanosleep() {
     let einval = Errno::Einval.to_syscall_ret();
     assert_eq!(
         decode_i64s(out.stdout.get(..112).unwrap_or(&[])),
-        vec![0, 0, 0, Errno::Efault.to_syscall_ret(), 0, 0, einval, einval, 0, 0, 0, 0, einval, 0]
+        vec![0, 0, einval, Errno::Efault.to_syscall_ret(), 0, 0, einval, einval, 0, 0, 0, 0, einval, 0]
     );
 
     let tail = out.stdout.get(112..208).unwrap_or(&[]);

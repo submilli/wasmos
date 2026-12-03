@@ -391,8 +391,29 @@ pub fn begin_syscall(kernel: &mut KernelState, tid: i32) {
     }
 }
 
-/// Runs a single locked step of `handler` with pre/post signal handling and `syscall_exit` epilogue.
+/// Runs a single locked step of `handler` with pre/post signal handling, CPU sys/user accounting,
+/// and the `syscall_exit` epilogue.
 pub fn run_handler_step(
+    ctx: &mut SyscallCtx<'_>,
+    handler: impl FnOnce(&mut SyscallCtx<'_>) -> SyscallOutcome,
+) -> SyscallOutcome {
+    let was_active = ctx.kernel.enter_syscall_cpu_if_active(ctx.tid);
+    let outcome = run_handler_step_inner(ctx, handler);
+    if was_active {
+        match &outcome {
+            SyscallOutcome::Done(_) => ctx.kernel.leave_syscall_cpu(ctx.tid, false),
+            SyscallOutcome::Control(SyscallControl::GrowMemory { .. }) => {
+                ctx.kernel.leave_syscall_cpu(ctx.tid, true);
+            }
+            SyscallOutcome::Block | SyscallOutcome::Control(_) => {
+                ctx.kernel.end_thread_cpu_slice(ctx.tid);
+            }
+        }
+    }
+    outcome
+}
+
+fn run_handler_step_inner(
     ctx: &mut SyscallCtx<'_>,
     handler: impl FnOnce(&mut SyscallCtx<'_>) -> SyscallOutcome,
 ) -> SyscallOutcome {
@@ -480,5 +501,6 @@ pub fn finish_control_return(
 ) -> i64 {
     kernel.current_pid = pid;
     kernel.current_tid = tid;
+    kernel.resume_user_cpu_if_running(tid);
     syscall_exit_mem(kernel, mem, ret)
 }

@@ -326,6 +326,8 @@ impl KernelState {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("wasm")
                 .to_string();
+            let (u_ns, s_ns) = self.process_cpu_time_ns(pid).unwrap_or((0, 0));
+            let to_ticks = |ns: u64| ns.checked_div(crate::cputime::NS_PER_CLOCK_TICK).unwrap_or(0);
             procs.insert(
                 pid,
                 ProcEntrySnapshot {
@@ -344,6 +346,10 @@ impl KernelState {
                     num_threads: p.threads.len().max(1),
                     fds: p.fds.keys().copied().collect(),
                     dyncall: p.dyncall_counts,
+                    utime_ticks: to_ticks(u_ns),
+                    stime_ticks: to_ticks(s_ns),
+                    cutime_ticks: to_ticks(p.cpu.children_user_ns),
+                    cstime_ticks: to_ticks(p.cpu.children_sys_ns),
                 },
             );
         }

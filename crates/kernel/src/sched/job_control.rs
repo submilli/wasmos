@@ -13,6 +13,7 @@ use wasmos_abi::signal::{
 
 use super::signal::STOP_SIG_MASK;
 use super::{ProcRunState, ThreadState};
+use crate::cputime::ChildExitUsage;
 use crate::signal::{
     DefaultSignalAction, KSigAction, SIG_DFL, SIG_IGN, SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP,
     SIGTTIN, SIGTTOU, default_action, sig_bit,
@@ -229,6 +230,26 @@ impl KernelState {
         wait_status: i32,
         reparented_to_init: bool,
     ) {
+        self.record_child_exit_with_usage(
+            pid,
+            ppid,
+            pgid,
+            wait_status,
+            ChildExitUsage::default(),
+            reparented_to_init,
+        );
+    }
+
+    /// Records termination of `pid` together with its accumulated CPU time and peak RSS `usage`.
+    pub fn record_child_exit_with_usage(
+        &mut self,
+        pid: i32,
+        ppid: i32,
+        pgid: i32,
+        wait_status: i32,
+        usage: ChildExitUsage,
+        reparented_to_init: bool,
+    ) {
         let auto_reap = pid != 1
             && self.processes.get(&ppid).is_some_and(|parent| {
                 let act = parent.sig_actions.get(SIGCHLD).unwrap_or_default();
@@ -241,6 +262,7 @@ impl KernelState {
                     ppid,
                     pgid,
                     wait_status,
+                    usage,
                 },
             );
         }

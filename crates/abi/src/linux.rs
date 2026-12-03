@@ -230,6 +230,19 @@ pub const CLOCK_MONOTONIC_COARSE: i32 = 6;
 pub const CLOCK_BOOTTIME: i32 = 7;
 pub const CLOCK_REALTIME_ALARM: i32 = 8;
 pub const CLOCK_BOOTTIME_ALARM: i32 = 9;
+pub const CLOCK_TAI: i32 = 11;
+
+// Dynamic CPU clock ID bitfields (`<linux/posix-timers.h>`)
+pub const CPUCLOCK_PROF: i32 = 0;
+pub const CPUCLOCK_VIRT: i32 = 1;
+pub const CPUCLOCK_SCHED: i32 = 2;
+pub const CPUCLOCK_CLOCK_MASK: i32 = 3;
+pub const CPUCLOCK_PERTHREAD_MASK: i32 = 4;
+
+// `getrusage(2)` `who` selectors (`<uapi/linux/resource.h>`)
+pub const RUSAGE_SELF: i32 = 0;
+pub const RUSAGE_CHILDREN: i32 = -1;
+pub const RUSAGE_THREAD: i32 = 1;
 
 // Interval timer types (`<sys/time.h>` / `<linux/time.h>`)
 pub const ITIMER_REAL: i32 = 0;

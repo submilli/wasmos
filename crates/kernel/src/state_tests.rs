@@ -101,6 +101,7 @@ pub(crate) fn insert_test_proc_and_thread(
             child_wq: WaitQueue::new(),
             group_exit_status: None,
             dyncall_counts: crate::dyncall_counts::DyncallCounts::default(),
+            cpu: crate::cputime::ProcessCpuTime::default(),
         });
     k.enqueue_runnable(tid);
 }

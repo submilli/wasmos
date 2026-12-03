@@ -11,6 +11,7 @@ pub(crate) mod fork;
 mod fork_mem;
 pub(crate) mod threads;
 
+use wasmos_kernel::cputime::exit_usage_for_proc;
 use wasmos_kernel::mem::GuestMemory;
 use wasmos_kernel::state::ThreadEntry;
 use wasmos_kernel::syscall::mm::{BindMmapTeardownPlan, take_bind_shared_mmap_teardown};
@@ -123,6 +124,7 @@ pub(crate) fn finish_kernel_process(
     let pid1_outcome = is_pid1.then(|| OsOutcome::from_wait_status(wait_status));
     let stray_vm = {
         let mut k = os.lock_kernel()?;
+        k.flush_process_active_cpu_slice(pid);
         let Some(proc_entry) = k.processes.remove(&pid) else {
             let stray = os.sched.finish_exited_process(pid, pid1_outcome);
             drop(k);
@@ -131,6 +133,7 @@ pub(crate) fn finish_kernel_process(
                 pid1_exited: is_pid1,
             });
         };
+        let exit_usage = exit_usage_for_proc(&proc_entry);
         k.proc_run_queue.retain(|&p| p != pid);
         for &tid in &proc_entry.threads {
             let _ = k.mark_thread_dead(tid);
@@ -154,11 +157,12 @@ pub(crate) fn finish_kernel_process(
                 reparented_to_init = true;
             }
         }
-        k.record_child_exit(
+        k.record_child_exit_with_usage(
             pid,
             proc_entry.ppid,
             proc_entry.pgid,
             wait_status,
+            exit_usage,
             reparented_to_init,
         );
         os.sched.finish_exited_process(pid, pid1_outcome)

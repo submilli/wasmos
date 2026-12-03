@@ -467,6 +467,7 @@ pub(crate) async fn clone_forked_process(
                 child_wq: WaitQueue::new(),
                 group_exit_status: None,
                 dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
+                cpu: wasmos_kernel::cputime::ProcessCpuTime::default(),
             },
         );
         k.enqueue_runnable(child_pid);

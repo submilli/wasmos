@@ -13,7 +13,6 @@ use wasmos_abi::linux::{
     CLONE_SIGHAND, CLONE_THREAD, CLONE_VFORK, CLONE_VM, CSIGNAL, POLLIN, THREAD_CLONE_FLAGS,
     WCONTINUED, WNOHANG, WUNTRACED,
 };
-use wasmos_abi::wire::RUsage;
 use wasmos_abi::{DEFAULT_FORK_FRAME_BUF_BYTES, Errno, kernel_block};
 
 pub use super::dso_preload::{sys_dladdr, sys_dlclose, sys_dlopen, sys_dlsym};
@@ -383,15 +382,16 @@ pub fn sys_wait4(
         .zombies
         .iter()
         .find(|(&cpid, z)| z.ppid == cur_pid && child_matches_wait(pid, cur_pgid, cpid, z.pgid))
-        .map(|(&cpid, z)| (cpid, z.wait_status));
-    if let Some((child_pid, wstatus)) = found_zombie {
-        ctx.kernel.zombies.remove(&child_pid);
+        .map(|(&cpid, z)| (cpid, z.wait_status, z.usage));
+    if let Some((child_pid, wstatus, usage)) = found_zombie {
         if let Err(e) = write_opt_i32(ctx, status_ptr, wstatus) {
             return SyscallOutcome::err(e);
         }
-        if let Err(e) = ctx.write_opt_struct(rusage_ptr, &RUsage::default()) {
+        if let Err(e) = ctx.write_opt_struct(rusage_ptr, &usage.to_rusage()) {
             return SyscallOutcome::err(e);
         }
+        ctx.kernel.zombies.remove(&child_pid);
+        ctx.kernel.record_reaped_child_usage(cur_pid, usage);
         return SyscallOutcome::ok(i64::from(child_pid));
     }
 
@@ -403,6 +403,10 @@ pub fn sys_wait4(
             .find(|c| c.ppid == cur_pid && child_matches_wait(pid, cur_pgid, c.pid, c.pgid) && c.stop_report.is_some())
             .and_then(|c| c.stop_report.take().map(|sig| (c.pid, (i32::from(sig) << 8) | 0x7f)));
         if let Some((cpid, wstatus)) = stopped_child {
+            let ru = ctx.kernel.process_rusage(cpid).unwrap_or_default();
+            if let Err(e) = ctx.write_opt_struct(rusage_ptr, &ru) {
+                return SyscallOutcome::err(e);
+            }
             return write_opt_i32(ctx, status_ptr, wstatus).map(|()| i64::from(cpid)).into();
         }
     }
@@ -418,6 +422,10 @@ pub fn sys_wait4(
                 (c.pid, 0xffff_i32)
             });
         if let Some((cpid, wstatus)) = cont_child {
+            let ru = ctx.kernel.process_rusage(cpid).unwrap_or_default();
+            if let Err(e) = ctx.write_opt_struct(rusage_ptr, &ru) {
+                return SyscallOutcome::err(e);
+            }
             return write_opt_i32(ctx, status_ptr, wstatus).map(|()| i64::from(cpid)).into();
         }
     }

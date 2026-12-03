@@ -9,11 +9,17 @@
 
 use std::time::{Duration, Instant};
 
-use wasmos_abi::linux::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, TIMER_ABSTIME};
-use wasmos_abi::wire::{RUsage, Rlimit64, SysInfo, Timespec, Timeval, Tms, UtsName};
+use wasmos_abi::linux::{
+    CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE,
+    CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_ALARM,
+    CLOCK_REALTIME_COARSE, CLOCK_TAI, CLOCK_THREAD_CPUTIME_ID, GRND_INSECURE, GRND_NONBLOCK,
+    GRND_RANDOM, TIMER_ABSTIME,
+};
+use wasmos_abi::wire::{Rlimit64, SysInfo, Timespec, Timeval, UtsName};
 use wasmos_abi::Errno;
 
 use super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
+use crate::cputime::{duration_to_u64_ns, ns_to_clock_ticks};
 
 /// Reads and validates a 16-byte Linux `struct timespec` from non-null `ts_ptr` via [`GuestMem`].
 pub fn read_timespec_duration(ctx: &SyscallCtx<'_>, ts_ptr: u64) -> Result<Duration, Errno> {
@@ -61,19 +67,18 @@ pub fn sys_uname(ctx: &mut SyscallCtx<'_>, buf_ptr: u64) -> SyscallOutcome {
 }
 
 pub fn sys_clock_gettime(ctx: &mut SyscallCtx<'_>, clk_id: i32, tp_ptr: u64) -> SyscallOutcome {
-    if tp_ptr == 0 {
-        return SyscallOutcome::ok(0);
-    }
-    let dur = if clk_id == 0 {
-        ctx.kernel.clock.realtime()
-    } else {
-        ctx.kernel.clock.monotonic_elapsed()
+    let dur = match ctx.kernel.read_clock(ctx.pid, ctx.tid, clk_id) {
+        Ok(d) => d,
+        Err(e) => return SyscallOutcome::err(e),
     };
     let ts = Timespec::from_duration(dur);
     ctx.write_struct(tp_ptr, &ts).map(|()| 0).into()
 }
 
-pub fn sys_clock_getres(ctx: &mut SyscallCtx<'_>, res_ptr: u64) -> SyscallOutcome {
+pub fn sys_clock_getres(ctx: &mut SyscallCtx<'_>, clk_id: i32, res_ptr: u64) -> SyscallOutcome {
+    if let Err(e) = ctx.kernel.validate_clock(ctx.pid, ctx.tid, clk_id) {
+        return SyscallOutcome::err(e);
+    }
     let ts = Timespec { secs: 0, nsecs: 1 };
     ctx.write_opt_struct(res_ptr, &ts).map(|()| 0).into()
 }
@@ -99,21 +104,42 @@ pub fn sys_clock_nanosleep(
     flags: i32,
     req_ptr: u64,
 ) -> SyscallOutcome {
+    if (flags & !TIMER_ABSTIME) != 0 {
+        return SyscallOutcome::err(Errno::Einval);
+    }
+    let realtime = match clk_id {
+        CLOCK_REALTIME | CLOCK_TAI => true,
+        CLOCK_MONOTONIC | CLOCK_BOOTTIME => false,
+        CLOCK_THREAD_CPUTIME_ID => return SyscallOutcome::err(Errno::Einval),
+        CLOCK_PROCESS_CPUTIME_ID
+        | CLOCK_MONOTONIC_RAW
+        | CLOCK_REALTIME_COARSE
+        | CLOCK_MONOTONIC_COARSE
+        | CLOCK_REALTIME_ALARM
+        | CLOCK_BOOTTIME_ALARM => return SyscallOutcome::err(Errno::Eopnotsupp),
+        id if id < 0 => match ctx.kernel.validate_clock(ctx.pid, ctx.tid, id) {
+            Ok(()) => return SyscallOutcome::err(Errno::Eopnotsupp),
+            Err(e) => return SyscallOutcome::err(e),
+        },
+        _ => return SyscallOutcome::err(Errno::Einval),
+    };
     if (flags & TIMER_ABSTIME) == 0 {
         return sys_nanosleep(ctx, req_ptr);
     }
     sleep_until(ctx, |c| {
         let target = read_timespec_duration(c, req_ptr)?;
-        Ok(c.kernel.clock.abs_deadline(clk_id == 0, target))
+        Ok(c.kernel.clock.abs_deadline(realtime, target))
     })
 }
 
 pub fn sys_times(ctx: &mut SyscallCtx<'_>, tms_ptr: u64) -> SyscallOutcome {
-    let elapsed_ms = ctx.kernel.clock.monotonic_elapsed().as_millis();
-    let ticks = i64::try_from(elapsed_ms.checked_div(10).unwrap_or(0)).unwrap_or(0);
-    let tms = Tms { utime: ticks, ..Tms::default() };
+    let tms = match ctx.kernel.process_tms(ctx.pid) {
+        Ok(t) => t,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    let uptime_ticks = ns_to_clock_ticks(duration_to_u64_ns(ctx.kernel.clock.monotonic_elapsed()));
     ctx.write_opt_struct(tms_ptr, &tms)
-        .map(|()| ticks.saturating_add(100_000))
+        .map(|()| uptime_ticks.saturating_add(100_000))
         .into()
 }
 
@@ -168,11 +194,11 @@ pub fn sys_prlimit64(
     res.into()
 }
 
-pub fn sys_getrusage(ctx: &mut SyscallCtx<'_>, usage_ptr: u64) -> SyscallOutcome {
-    if usage_ptr == 0 {
-        return SyscallOutcome::ok(0);
-    }
-    let rusage = RUsage::from_elapsed(ctx.kernel.clock.monotonic_elapsed());
+pub fn sys_getrusage(ctx: &mut SyscallCtx<'_>, who: i32, usage_ptr: u64) -> SyscallOutcome {
+    let rusage = match ctx.kernel.rusage_for_who(ctx.pid, ctx.tid, who) {
+        Ok(ru) => ru,
+        Err(e) => return SyscallOutcome::err(e),
+    };
     ctx.write_struct(usage_ptr, &rusage).map(|()| 0).into()
 }
 
@@ -220,7 +246,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use wasmos_abi::kernel_block;
+    use wasmos_abi::linux::RUSAGE_SELF;
     use wasmos_abi::syscalls::nr;
+    use wasmos_abi::wire::{RUsage, Tms};
 
     use super::*;
     use crate::clock::Clock;
@@ -244,7 +272,7 @@ mod tests {
         let ru_buf = h.alloc(144);
         let rlim_buf = h.alloc(16);
 
-        assert_eq!(h.call(|c| sys_clock_gettime(c, 0, 0)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_clock_gettime(c, 0, 0)), SyscallOutcome::err(Errno::Efault));
         assert_eq!(h.call(|c| sys_clock_gettime(c, 0, tp_rt)), SyscallOutcome::ok(0));
         assert_eq!(
             h.mem.read_struct::<Timespec>(tp_rt),
@@ -257,7 +285,7 @@ mod tests {
             Ok(Timespec { secs: 42, nsecs: 250_000_000 })
         );
 
-        assert_eq!(h.call(|c| sys_clock_getres(c, res_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_clock_getres(c, 1, res_buf)), SyscallOutcome::ok(0));
         assert_eq!(h.mem.read_struct::<Timespec>(res_buf), Ok(Timespec { secs: 0, nsecs: 1 }));
 
         assert_eq!(h.call(|c| sys_gettimeofday(c, tv_buf)), SyscallOutcome::ok(0));
@@ -279,13 +307,14 @@ mod tests {
         assert_eq!(h.call(|c| sys_uname(c, uts_buf)), SyscallOutcome::ok(0));
         assert_eq!(h.mem.read_struct::<UtsName>(uts_buf), Ok(UtsName::wasmos_default()));
 
+        // Advancing wall/monotonic clock while the thread is not running leaves CPU times at 0.
         assert_eq!(h.call(|c| sys_times(c, tms_buf)), SyscallOutcome::ok(104_225));
-        assert_eq!(h.mem.read_struct::<Tms>(tms_buf).map(|t| t.utime), Ok(4_225));
+        assert_eq!(h.mem.read_struct::<Tms>(tms_buf), Ok(Tms::default()));
 
-        assert_eq!(h.call(|c| sys_getrusage(c, ru_buf)), SyscallOutcome::ok(0));
+        assert_eq!(h.call(|c| sys_getrusage(c, RUSAGE_SELF, ru_buf)), SyscallOutcome::ok(0));
         assert_eq!(
-            h.mem.read_struct::<RUsage>(ru_buf).map(|r| r.utime),
-            Ok(Timeval { secs: 42, usecs: 250_000 })
+            h.mem.read_struct::<RUsage>(ru_buf).map(|r| (r.utime, r.stime)),
+            Ok((Timeval::default(), Timeval::default()))
         );
 
         assert_eq!(h.call(|c| sys_prlimit64(c, 0, 7, 0, rlim_buf)), SyscallOutcome::ok(0));

@@ -365,8 +365,8 @@ pub fn sys_waitid(
             .find(|(&cpid, z)| {
                 z.ppid == cur_pid && matches_waitid(which, upid, cur_pgid, cpid, z.pgid)
             })
-            .map(|(&cpid, z)| (cpid, z.wait_status));
-        if let Some((cpid, wstatus)) = z_match {
+            .map(|(&cpid, z)| (cpid, z.wait_status, z.usage));
+        if let Some((cpid, wstatus, usage)) = z_match {
             let (si_code, si_status) = exit_status_to_cld(wstatus);
             let info = SigInfo {
                 si_signo: i32::from(SIGCHLD),
@@ -378,11 +378,12 @@ pub fn sys_waitid(
             if let Err(e) = ctx.write_opt_struct(infop, &info) {
                 return SyscallOutcome::err(e);
             }
-            if let Err(e) = ctx.write_opt_struct(rusage_ptr, &RUsage::default()) {
+            if let Err(e) = ctx.write_opt_struct(rusage_ptr, &usage.to_rusage()) {
                 return SyscallOutcome::err(e);
             }
             if !nowait {
                 ctx.kernel.zombies.remove(&cpid);
+                ctx.kernel.record_reaped_child_usage(cur_pid, usage);
             }
             return SyscallOutcome::ok(0);
         }
@@ -410,7 +411,8 @@ pub fn sys_waitid(
             if let Err(e) = ctx.write_opt_struct(infop, &info) {
                 return SyscallOutcome::err(e);
             }
-            if let Err(e) = ctx.write_opt_struct(rusage_ptr, &RUsage::default()) {
+            let ru = ctx.kernel.process_rusage(cpid).unwrap_or_default();
+            if let Err(e) = ctx.write_opt_struct(rusage_ptr, &ru) {
                 return SyscallOutcome::err(e);
             }
             if !nowait {
@@ -444,7 +446,8 @@ pub fn sys_waitid(
             if let Err(e) = ctx.write_opt_struct(infop, &info) {
                 return SyscallOutcome::err(e);
             }
-            if let Err(e) = ctx.write_opt_struct(rusage_ptr, &RUsage::default()) {
+            let ru = ctx.kernel.process_rusage(cpid).unwrap_or_default();
+            if let Err(e) = ctx.write_opt_struct(rusage_ptr, &ru) {
                 return SyscallOutcome::err(e);
             }
             if !nowait {

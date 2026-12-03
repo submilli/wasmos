@@ -424,6 +424,7 @@ impl KernelState {
 
     /// Transitions `tid` to `Dead`, cleans up wait/run-queue registrations, and removes it.
     pub fn mark_thread_dead(&mut self, tid: i32) -> Option<ThreadEntry> {
+        self.end_thread_cpu_slice(tid);
         self.cleanup_thread_wait(tid);
         self.futex_queues.detach_dead_owner(tid);
         self.cancel_fifo_open(tid);

@@ -170,7 +170,15 @@ fn wait4_reaps_zombie_respects_wnohang_and_wakes_on_child_exit() {
         |c| sys_wait4(c, -1, status_ptr, 0, ru_ptr),
         |k, _m| {
             k.processes.remove(&2);
-            k.zombies.insert(2, ZombieChild { ppid: 1, pgid: 2, wait_status: 7 << 8 });
+            k.zombies.insert(
+                2,
+                ZombieChild {
+                    ppid: 1,
+                    pgid: 2,
+                    wait_status: 7 << 8,
+                    usage: crate::cputime::ChildExitUsage::default(),
+                },
+            );
         },
     );
     assert_eq!(out, SyscallOutcome::ok(2));

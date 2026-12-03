@@ -267,6 +267,10 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
                 callouts: 2,
                 ecalls: 1,
             },
+            utime_ticks: 0,
+            stime_ticks: 0,
+            cutime_ticks: 0,
+            cstime_ticks: 0,
         },
     );
     let view = ProcView {

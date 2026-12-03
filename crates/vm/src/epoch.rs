@@ -431,6 +431,7 @@ pub(crate) fn prepare_step(
 ) -> Result<(), KernelBug> {
     let mem = proc_vm.memory;
     let want_poll = with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
+        kernel.begin_thread_cpu_slice(tid);
         publish_pending_mem(kernel, slice_mem, tid)
     })?;
 

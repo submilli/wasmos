@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use wasmos_abi::linux::POLLIN;
+use wasmos_kernel::cputime::ProcessCpuTime;
 use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::oom::OomDiagnosis;
 use wasmos_kernel::state::{
@@ -168,12 +169,20 @@ pub(crate) async fn exec_replace_process(
                 .collect();
             (p.threads.clone(), cloexec)
         };
-        let (caller_sig_blocked, caller_sig_pending) = k
+        k.flush_process_active_cpu_slice(pid);
+        let (caller_sig_blocked, caller_sig_pending, caller_cpu_user_ns, caller_cpu_sys_ns) = k
             .threads
             .get_mut(&caller_tid)
             .map_or_else(
-                || (0, wasmos_kernel::signal::SigPending::default()),
-                |t| (t.sig_blocked, std::mem::take(&mut t.sig_pending)),
+                || (0, wasmos_kernel::signal::SigPending::default(), 0, 0),
+                |t| {
+                    (
+                        t.sig_blocked,
+                        std::mem::take(&mut t.sig_pending),
+                        t.cpu.user_ns,
+                        t.cpu.sys_ns,
+                    )
+                },
             );
 
         k.sig2.prepare_exec(pid, &old_tids, caller_tid);
@@ -189,6 +198,8 @@ pub(crate) async fn exec_replace_process(
         let mut main_thread =
             build_thread_entry(pid, pid, kb_addr, None, Vec::new(), caller_sig_blocked, 0);
         main_thread.sig_pending = caller_sig_pending;
+        main_thread.cpu.user_ns = caller_cpu_user_ns;
+        main_thread.cpu.sys_ns = caller_cpu_sys_ns;
         k.threads.insert(pid, main_thread);
 
         let p = k
@@ -386,6 +397,7 @@ pub(crate) async fn spawn_new_process(
                 child_wq: WaitQueue::new(),
                 group_exit_status: None,
                 dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
+                cpu: ProcessCpuTime::default(),
             },
         );
         finish_spawn_caller(&mut k, parent_tid, i64::from(child));

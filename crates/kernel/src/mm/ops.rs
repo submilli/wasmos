@@ -358,6 +358,7 @@ impl AddressSpace {
             }
         }
         self.coalesce_range(plan.start, plan.end);
+        self.update_peak_committed();
     }
 
     /// Updates protection bits on `[addr, align_up(addr + len))` (`SYS_mprotect`).

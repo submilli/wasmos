@@ -5,6 +5,7 @@
 
 pub mod budget;
 pub mod clock;
+pub mod cputime;
 pub mod crash;
 pub mod dylink;
 pub mod dyncall_counts;

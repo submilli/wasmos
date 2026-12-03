@@ -96,11 +96,13 @@ impl AddressSpace {
             vmas: child_vmas,
             unmapping: BTreeMap::new(),
             accounting: None,
+            peak_committed_bytes: 0,
             null_page: self.null_page,
         };
         for &(addr, len) in dead_sibling_regions {
             child_mm.free_kernel_region(addr, len);
         }
+        child_mm.peak_committed_bytes = child_mm.committed_bytes();
 
         let mut copy_vmas = Vec::new();
         let mut zero_vmas = Vec::new();

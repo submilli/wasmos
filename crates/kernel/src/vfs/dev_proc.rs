@@ -56,6 +56,10 @@ pub struct ProcEntrySnapshot {
     pub fds: Vec<i32>,
     /// `/proc/<pid>/dyncall` (`docs/abi.md` §12.7).
     pub dyncall: DyncallCounts,
+    pub utime_ticks: u64,
+    pub stime_ticks: u64,
+    pub cutime_ticks: u64,
+    pub cstime_ticks: u64,
 }
 
 /// Snapshot of system & process state used when reading `/proc` and `/sys`.
@@ -402,8 +406,9 @@ impl ProcFs {
                 let rss = p.vm_rss_bytes >> 12;
                 let threads = p.num_threads.max(1);
                 let line = format!(
-                    "{pid} ({}) {} {} {} {} 0 {} 0 0 0 0 0 1 0 0 0 20 0 {threads} 0 1 {vsize} {rss} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+                    "{pid} ({}) {} {} {} {} 0 {} 0 0 0 0 0 {} {} {} {} 20 0 {threads} 0 1 {vsize} {rss} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
                     p.comm, p.state, p.ppid, p.pgid, p.sid, p.pgid,
+                    p.utime_ticks, p.stime_ticks, p.cutime_ticks, p.cstime_ticks,
                 );
                 Ok(ProcNode::File(line.into_bytes()))
             }

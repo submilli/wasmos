@@ -57,6 +57,8 @@ pub struct AddressSpace {
     pub(crate) vmas: BTreeMap<u64, Vma>,
     pub(crate) unmapping: BTreeMap<u64, u64>,
     pub(crate) accounting: Option<MmAccounting>,
+    /// High-water mark of committed private bytes observed for this address space (`ru_maxrss`).
+    pub(crate) peak_committed_bytes: u64,
     /// Access to the null page: [`NULL_PAGE_PERM`], or none at all (see
     /// [`Self::forbid_null_page_reads`]). Never writable.
     pub(crate) null_page: PagePerm,
@@ -92,6 +94,7 @@ impl AddressSpace {
                 },
             );
         }
+        let initial_committed = aligned_brk.saturating_sub(PAGE_SIZE);
         Self {
             mode,
             task_size: clamped_task,
@@ -100,6 +103,7 @@ impl AddressSpace {
             vmas,
             unmapping: BTreeMap::new(),
             accounting: None,
+            peak_committed_bytes: initial_committed,
             null_page: NULL_PAGE_PERM,
         }
     }
@@ -136,6 +140,7 @@ impl AddressSpace {
             vmas: BTreeMap::new(),
             unmapping: BTreeMap::new(),
             accounting: None,
+            peak_committed_bytes: 0,
             null_page: NULL_PAGE_PERM,
         };
         for r in regions {
@@ -290,6 +295,19 @@ impl AddressSpace {
             .values()
             .filter(|v| v.committed && v.has_private_pages())
             .fold(0_u64, |acc, v| acc.saturating_add(v.len))
+    }
+
+    /// Peak committed private bytes observed across this address space's lifetime (`ru_maxrss`).
+    #[must_use]
+    pub fn peak_committed_bytes(&self) -> u64 {
+        self.peak_committed_bytes.max(self.committed_bytes())
+    }
+
+    pub(crate) fn update_peak_committed(&mut self) {
+        let cur = self.committed_bytes();
+        if cur > self.peak_committed_bytes {
+            self.peak_committed_bytes = cur;
+        }
     }
 
     /// Highest end address across all mapped VMAs (or `brk_start` if empty).

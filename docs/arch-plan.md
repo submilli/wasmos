@@ -173,7 +173,7 @@ Last updated: 2026-12-03. This is the only place status is recorded.
 | M5-03 | Signals, complete | L | Fable 5.2 | M0-11, M2-01 | `done` |
 | M5-04 | Timers | M | Opus 5.5 | M2-04 | `done` |
 | M5-05 | Thread exit paths | S | Opus 5.5 | M2-03 | `doing` (kernel done; `pthread_cond_wait-cancel_ignored` needs `T`/`P` musl fix) |
-| M5-06 | CPU time | S | Opus 5.5 | M2-11 | `ready` |
+| M5-06 | CPU time | S | Opus 5.5 | M2-11 | `done` |
 | M5-07 | Thread limits | S | Opus 5.5 | M3-05 | `ready` |
 | M5-08 | Thread conformance | M | Opus 5.5 | M5-02, M5-03 | `ready` |
 | M5-09 | Poll overhead | S | Opus 5.5 | M0-20 | `ready` |
@@ -1355,6 +1355,7 @@ Repo: K, T, P · Depends: M2-03 · Model: Opus 5.5
 Repo: K · Depends: M2-11 · Model: Opus 5.5
 - **Do:** Per-thread and per-process CPU clocks, `times`, `getrusage`.
 - **Done when:** the clocks advance only while the thread runs.
+- **Outcome (2026-12-03):** Added `CLOCK_TAI`, `CPUCLOCK_*`, and `RUSAGE_SELF`/`RUSAGE_CHILDREN`/`RUSAGE_THREAD` constants (`crates/abi/src/linux.rs`), `AddressSpace::peak_committed_bytes` high-water RSS tracking (`crates/kernel/src/mm/`), and `crates/kernel/src/cputime.rs` (`ThreadCpuTime`, `ProcessCpuTime`, `ChildExitUsage`) backed by `KernelState::clock` (Invariant I12). Wired vCPU slice boundaries in `prepare_step` (`crates/vm/src/epoch.rs`) and `handle_post_step` (`crates/vm/src/scheduler.rs`), user/sys transitions and blocking pauses in `run_handler_step` / `finish_control_return` (`crates/kernel/src/syscall/seam.rs`), thread/process exit flushing and `ZombieChild` usage capture (`crates/kernel/src/sched/{mod,job_control}.rs`, `crates/vm/src/lifecycle/mod.rs`), `execve` CPU-time preservation (`crates/vm/src/lifecycle/exec_spawn.rs`), and fresh-zero initialization on `fork`/`SYS_spawn`. Updated `SYS_clock_gettime` and `SYS_clock_getres` (supporting `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`, and negative dynamic CPU clock IDs for `clock_getcpuclockid`/`pthread_getcpuclockid`), `SYS_clock_nanosleep` (rejecting CPU clocks), `SYS_times`, `SYS_getrusage` (`RUSAGE_SELF`/`RUSAGE_CHILDREN`/`RUSAGE_THREAD`), `SYS_wait4`/`SYS_waitid` `rusage` + reaped-child accumulation, and `/proc/<pid>/stat` fields 14–17 (`crates/kernel/src/syscall/{time_sys,dispatch,process,signal_ext}.rs`, `crates/kernel/src/fd/mod.rs`, `crates/kernel/src/vfs/dev_proc.rs`). Verified with engine-free unit tests (`crates/kernel/src/syscall/cputime_tests.rs`), end-to-end VM tests (`crates/vm/tests/cputime.rs` covering burn vs. sleep, blocked sibling threads + exited worker retention, `spawn`/`wait4`/`RUSAGE_CHILDREN`/`times`/`execve`, and multi-vCPU `SIGSTOP`/`SIGCONT`), clippy, fixture checks, and the conformance suite (43 passed).
 
 ### M5-07 · Thread limits `S`
 Repo: K · Depends: M3-05 · Model: Opus 5.5
