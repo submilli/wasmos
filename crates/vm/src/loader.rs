@@ -31,6 +31,7 @@ use crate::process_vm::{
     ProcessVm, ProcessVmParts, ThreadVm, instantiate_in_store, new_process_store,
 };
 use crate::state::{DynamicProcessVm, StoreData};
+use crate::thread_ctx::{StaticThreadContext, ThreadContext};
 pub use crate::validate::{extract_target_header, validate_v2_module};
 pub(crate) use crate::validate::is_dyncall_import;
 
@@ -74,13 +75,7 @@ pub(crate) fn compute_arg_area_bytes(argv: &[&str], env: &[&str]) -> Result<u64,
 
 pub(crate) struct SpawnedImage {
     pub(crate) memory: Memory,
-    pub(crate) instance: Instance,
-    pub(crate) kb_global: Option<Global>,
-    pub(crate) tls_base: Option<Global>,
-    pub(crate) stack_pointer: Global,
-    pub(crate) saved_sp: i64,
-    pub(crate) kb_addr: u64,
-    pub(crate) dso_tls_bases: Vec<i64>,
+    pub(crate) thread_ctx: ThreadContext,
     pub(crate) mm: AddressSpace,
     pub(crate) fork_info: ProcessForkInfo,
     pub(crate) dyn_state: Option<DynamicProcessVm>,
@@ -124,12 +119,7 @@ impl PreparedProcessVm {
         } = self;
         let SpawnedImage {
             memory,
-            instance,
-            kb_global,
-            tls_base,
-            stack_pointer,
-            saved_sp,
-            dso_tls_bases,
+            thread_ctx,
             mm,
             dyn_state,
             ..
@@ -149,13 +139,8 @@ impl PreparedProcessVm {
             pid,
             ThreadVm {
                 fiber_id: Some(entry_fiber),
-                entry_instance: instance,
-                kb_global,
                 entry_boot_ptr: None,
-                tls_base,
-                stack_pointer,
-                saved_sp,
-                dso_tls_bases,
+                ctx: thread_ctx,
             },
         );
         (proc_vm, mm)
@@ -452,18 +437,12 @@ pub(crate) async fn spawn_image_into_new_store(
     // The image is laid out: from here on its pages have the protection of their mappings.
     protect_image(&mut store, spawned.memory, &spawned.mm)?;
     let start_fn = spawned
-        .instance
+        .thread_ctx
+        .entry_instance()
         .get_typed_func::<(), ()>(&mut store, "_start")
         .map_err(|_| GuestFault::missing_export("_start"))?;
-    let entry_fiber = store
-        .spawn_task_fiber(start_fn, ())
-        .map_err(classify_resource_error)?;
-    Ok(PreparedProcessVm {
-        store_id,
-        store,
-        spawned,
-        entry_fiber,
-    })
+    let entry_fiber = store.spawn_task_fiber(start_fn, ()).map_err(classify_resource_error)?;
+    Ok(PreparedProcessVm { store_id, store, spawned, entry_fiber })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -481,22 +460,11 @@ async fn load_static_image(
 ) -> VmResult<SpawnedImage> {
     let (instance, kb_global) = instantiate_with_memory(linker, &mut *store, module, mem).await?;
     let (tls_base, stack_pointer) = extract_process_globals(&mut *store, &instance)?;
-
     let sp_val = write_initial_stack(
-        entropy,
-        &mut *store,
-        mem,
-        &stack_pointer,
-        argv,
-        env,
-        aux_page_base,
-        aux_bytes,
+        entropy, &mut *store, mem, &stack_pointer, argv, env, aux_page_base, aux_bytes,
     )?;
     let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
-    stack_pointer
-        .set(&mut *store, Val::I64(sp_i64))
-        .map_err(KernelBug::Engine)?;
-
+    stack_pointer.set(&mut *store, Val::I64(sp_i64)).map_err(KernelBug::Engine)?;
     init_kernel_block_at(&mut *store, mem, kb_addr)?;
     if let Some(kb_global) = kb_global {
         kb_global
@@ -505,13 +473,9 @@ async fn load_static_image(
     }
     Ok(SpawnedImage {
         memory: mem,
-        instance,
-        kb_global,
-        tls_base: Some(tls_base),
-        stack_pointer,
-        saved_sp: sp_i64,
-        kb_addr,
-        dso_tls_bases: Vec::new(),
+        thread_ctx: ThreadContext::Static(StaticThreadContext {
+            instance, stack_pointer, tls_base, kb_global, kb_addr,
+        }),
         mm,
         fork_info,
         dyn_state: None,

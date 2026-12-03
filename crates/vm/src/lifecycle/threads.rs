@@ -20,18 +20,23 @@ use crate::memory::{
 use crate::os::Os;
 use crate::process_vm::{PooledThreadInstance, PostStep, ProcessVm, ThreadVm};
 use crate::state::{DynamicProcessVm, StoreData};
+use crate::thread_ctx::{
+    DynamicThreadContext, StaticThreadContext, ThreadContext, ThreadLinkMode,
+    compute_tls_slab_bytes,
+};
 
-type DsoTlsInitSpec = (Option<Global>, u64, u64, Option<TypedFunc<i64, ()>>);
+type DsoTlsInitSpec = (
+    Option<Global>,
+    u64,
+    u64,
+    Option<TypedFunc<i64, ()>>,
+    Option<TypedFunc<(), ()>>,
+);
 
 struct ClonedThreadVmInit {
-    kb_addr: u64,
-    kb_global: Option<Global>,
-    extra_tls_vma: Option<(u64, u64)>,
+    tls_vmas: Vec<(u64, u64)>,
     child_fiber: u64,
-    entry_instance: Instance,
-    tls_base: Option<Global>,
-    stack_pointer: Global,
-    dso_tls_bases: Vec<i64>,
+    ctx: ThreadContext,
 }
 
 async fn init_dynamic_cloned_thread(
@@ -62,17 +67,28 @@ async fn init_dynamic_cloned_thread(
         let specs: Vec<DsoTlsInitSpec> = ds
             .modules
             .iter()
-            .map(|m| (m.tls_base, m.tls_size, m.tls_align, m.init_tls_fn.clone()))
+            .map(|m| {
+                (
+                    m.tls_base,
+                    m.tls_size,
+                    m.tls_align,
+                    m.init_tls_fn.clone(),
+                    m.apply_global_tls_relocs_fn.clone(),
+                )
+            })
             .collect();
         (ds.stack_pointer, ds.kernel_block_ptr, entry_idx, specs, libc_inst)
     };
 
-    let mut total_extra_tls = 0_u64;
-    for (idx, &(_, tls_sz, tls_al, _)) in dso_tls_specs.iter().enumerate() {
-        if tls_sz > 0 && (idx != thread_entry_idx || wasm_tls == 0) {
-            total_extra_tls = align_up_pow2(total_extra_tls, tls_al.max(16)).saturating_add(tls_sz);
-        }
-    }
+    let (total_extra_tls, max_align) = compute_tls_slab_bytes(
+        dso_tls_specs
+            .iter()
+            .enumerate()
+            .filter(|&(idx, &(_, tls_sz, _, _, _))| {
+                tls_sz > 0 && (idx != thread_entry_idx || wasm_tls == 0)
+            })
+            .map(|(_, &(_, tls_sz, tls_al, _, _))| (tls_sz, tls_al)),
+    );
 
     let (mut extra_cursor, extra_tls_vma) = if total_extra_tls > 0 {
         let (base, alloc_bytes) = alloc_kernel_vma(
@@ -83,7 +99,7 @@ async fn init_dynamic_cloned_thread(
             total_extra_tls,
             KernelVmaKind::Dylink,
         )?;
-        (base, Some((base, alloc_bytes)))
+        (align_up_pow2(base, max_align), Some((base, alloc_bytes)))
     } else {
         (0, None)
     };
@@ -91,7 +107,7 @@ async fn init_dynamic_cloned_thread(
     let store = &mut proc_vm.store;
     let init_res: VmResult<(Vec<i64>, u64)> = async {
         let mut dso_tls_bases = Vec::with_capacity(dso_tls_specs.len());
-        for (idx, (tls_global_opt, tls_sz, tls_al, init_fn_opt)) in
+        for (idx, (tls_global_opt, tls_sz, tls_al, init_fn_opt, reloc_fn_opt)) in
             dso_tls_specs.into_iter().enumerate()
         {
             if tls_sz == 0 {
@@ -115,6 +131,14 @@ async fn init_dynamic_cloned_thread(
                 if let Err(e) = init_fn.call_async(&mut *store, target_i64).await {
                     let sig = classify_wasm_exec_error(store, e)?;
                     return Err(GuestFault::trap(sig, "__wasm_init_tls trapped").into());
+                }
+            }
+            if let Some(reloc_fn) = reloc_fn_opt {
+                if let Err(e) = reloc_fn.call_async(&mut *store, ()).await {
+                    let sig = classify_wasm_exec_error(store, e)?;
+                    return Err(
+                        GuestFault::trap(sig, "__wasm_apply_global_tls_relocs trapped").into(),
+                    );
                 }
             }
             dso_tls_bases.push(target_i64);
@@ -143,14 +167,14 @@ async fn init_dynamic_cloned_thread(
     };
 
     Ok(ClonedThreadVmInit {
-        kb_addr,
-        kb_global: None,
-        extra_tls_vma,
+        tls_vmas: extra_tls_vma.into_iter().collect(),
         child_fiber,
-        entry_instance: libc_instance,
-        tls_base: None,
-        stack_pointer,
-        dso_tls_bases,
+        ctx: ThreadContext::Dynamic(DynamicThreadContext {
+            entry_instance: libc_instance,
+            saved_sp: sp_i64,
+            kb_addr,
+            dso_tls_bases,
+        }),
     })
 }
 
@@ -224,14 +248,15 @@ async fn init_static_cloned_thread(
     };
 
     Ok(ClonedThreadVmInit {
-        kb_addr,
-        kb_global: pooled.kb_global,
-        extra_tls_vma: None,
+        tls_vmas: Vec::new(),
         child_fiber,
-        entry_instance: pooled.instance,
-        tls_base: Some(pooled.tls_base),
-        stack_pointer: pooled.stack_pointer,
-        dso_tls_bases: Vec::new(),
+        ctx: ThreadContext::Static(StaticThreadContext {
+            instance: pooled.instance,
+            stack_pointer: pooled.stack_pointer,
+            tls_base: pooled.tls_base,
+            kb_global: pooled.kb_global,
+            kb_addr,
+        }),
     })
 }
 
@@ -263,7 +288,7 @@ pub(crate) async fn spawn_cloned_thread(
 ) -> Result<PostStep, KernelBug> {
     let pid = proc_vm.pid;
     let mem = proc_vm.memory;
-    let is_dynamic = proc_vm.dyn_state.is_some();
+    let link_mode = proc_vm.link_mode();
     let parent_blocked = os
         .lock_kernel()?
         .threads
@@ -302,26 +327,22 @@ pub(crate) async fn spawn_cloned_thread(
     };
     let sp_i64 = i64::from_ne_bytes(req.sp.to_ne_bytes());
 
-    let init_res = if is_dynamic {
-        init_dynamic_cloned_thread(
-            os,
-            &mut proc_vm,
-            wasm_tls,
-            kb_addr,
-            sp_i64,
-            req.boot_ptr,
-        )
-        .await
-    } else {
-        init_static_cloned_thread(
-            os.linker(),
-            &mut proc_vm,
-            wasm_tls,
-            kb_addr,
-            sp_i64,
-            req.boot_ptr,
-        )
-        .await
+    let init_res = match link_mode {
+        ThreadLinkMode::Dynamic => {
+            init_dynamic_cloned_thread(os, &mut proc_vm, wasm_tls, kb_addr, sp_i64, req.boot_ptr)
+                .await
+        }
+        ThreadLinkMode::Static => {
+            init_static_cloned_thread(
+                os.linker(),
+                &mut proc_vm,
+                wasm_tls,
+                kb_addr,
+                sp_i64,
+                req.boot_ptr,
+            )
+            .await
+        }
     };
 
     let init = match init_res {
@@ -341,17 +362,13 @@ pub(crate) async fn spawn_cloned_thread(
         }
     };
 
+    let init_kb_addr = init.ctx.kb_addr();
     proc_vm.insert_thread(
         req.child_tid,
         ThreadVm {
             fiber_id: Some(init.child_fiber),
-            entry_instance: init.entry_instance,
-            kb_global: init.kb_global,
             entry_boot_ptr: Some(req.boot_ptr),
-            tls_base: init.tls_base,
-            stack_pointer: init.stack_pointer,
-            saved_sp: sp_i64,
-            dso_tls_bases: init.dso_tls_bases,
+            ctx: init.ctx,
         },
     );
     let mut k = os.lock_kernel()?;
@@ -360,9 +377,9 @@ pub(crate) async fn spawn_cloned_thread(
         build_thread_entry(
             req.child_tid,
             pid,
-            init.kb_addr,
+            init_kb_addr,
             None,
-            init.extra_tls_vma,
+            init.tls_vmas,
             parent_blocked,
             req.clear_child_tid,
         ),

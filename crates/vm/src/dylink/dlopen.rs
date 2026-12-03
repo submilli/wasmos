@@ -8,7 +8,7 @@ use wasmos_kernel::dylink::{
     parent_dir_of, parse_dylink0,
 };
 use wasmos_kernel::mm::KernelVmaKind;
-use wasmtime::{Memory, Store};
+use wasmtime::Memory;
 
 use super::batch::{BatchLinkConfig, DsoBatchItem, instantiate_and_link_dso_batch};
 use super::dlfcn::{write_ctors_out, write_dl_err};
@@ -24,7 +24,7 @@ use crate::memory::{
 };
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm};
-use crate::state::{DynamicProcessVm, StoreData};
+use crate::state::DynamicProcessVm;
 
 type DiscoveredDlopen = (Vec<DiscoveredDso>, DynamicProcessVm, Vec<i64>);
 
@@ -75,28 +75,12 @@ pub(crate) async fn handle_dlopen_request(
     }
 
     let Some(preloaded_res) = preloaded else {
-        write_dl_err(
-            &mut proc_vm.store,
-            mem,
-            req.err_buf,
-            req.err_cap,
-            "Dynamic loading not supported in static binary",
-        );
-        finish_dlopen(os, tid, -1)?;
-        return Ok(PostStep::Keep(proc_vm));
+        return reject_static_dlopen(os, proc_vm, mem, tid, &req);
     };
     let Some(discovered_res) =
         discover_dlopen_batch(os, &mut proc_vm, tid, preloaded_res, &req).await?
     else {
-        write_dl_err(
-            &mut proc_vm.store,
-            mem,
-            req.err_buf,
-            req.err_cap,
-            "Dynamic loading not supported in static binary",
-        );
-        finish_dlopen(os, tid, -1)?;
-        return Ok(PostStep::Keep(proc_vm));
+        return reject_static_dlopen(os, proc_vm, mem, tid, &req);
     };
     let (discovered, dyn_state, cur_tls_bases) = match discovered_res {
         Ok(v) => v,
@@ -124,6 +108,18 @@ pub(crate) async fn handle_dlopen_request(
     .await
 }
 
+fn reject_static_dlopen(
+    os: &Os,
+    mut proc_vm: Box<ProcessVm>,
+    mem: Memory,
+    tid: i32,
+    req: &DlopenRequest,
+) -> Result<PostStep, KernelBug> {
+    write_dl_err(&mut proc_vm.store, mem, req.err_buf, req.err_cap, "Dynamic loading not supported in static binary");
+    finish_dlopen(os, tid, -1)?;
+    Ok(PostStep::Keep(proc_vm))
+}
+
 async fn load_discovered_dlopen(
     os: &Os,
     mut proc_vm: Box<ProcessVm>,
@@ -136,11 +132,11 @@ async fn load_discovered_dlopen(
     let mem = proc_vm.memory;
     let is_global = (req.flags & RTLD_GLOBAL) != 0;
     let strict_now = (req.flags & RTLD_NOW) != 0;
-    let (rel_offsets, needed_pages, alloc_bytes) = compute_dlopen_vma_layout(&discovered);
+    let (rel_offsets, max_align, alloc_bytes) = compute_dlopen_vma_layout(&discovered);
     let region_base =
-        match alloc_dlopen_region(os, &mut proc_vm.store, pid, mem, needed_pages, alloc_bytes).await
+        match alloc_kernel_vma(os, &mut proc_vm.store, mem, pid, alloc_bytes, KernelVmaKind::Dylink)
         {
-            Ok(base) => base,
+            Ok((base, _)) => base,
             Err(VmError::Bug(bug)) => {
                 proc_vm.dyn_state = Some(dyn_state);
                 return Err(bug);
@@ -159,6 +155,7 @@ async fn load_discovered_dlopen(
                 return Ok(PostStep::Keep(proc_vm));
             }
         };
+    let aligned_base = align_up_pow2(region_base, max_align);
 
     let prev = (
         dyn_state.modules.len(),
@@ -174,7 +171,7 @@ async fn load_discovered_dlopen(
         batch.push(DsoBatchItem {
             disc,
             handle: h,
-            mem_base: region_base.saturating_add(rel_off),
+            mem_base: aligned_base.saturating_add(rel_off),
             mem_size: sz,
             global_scope: is_global,
         });
@@ -229,16 +226,14 @@ async fn load_discovered_dlopen(
                 commit_dlopen_batch(&mut proc_vm, tid, dyn_state, cur_tls_bases, &new_indices);
             proc_vm.sync_modules_to_os();
             let fork_info = proc_vm.dyn_state.as_ref().map(DynamicProcessVm::compute_fork_info);
-            if let Some(fi) = fork_info {
-                if pid == 1 {
-                    os.set_pid1_fork_info(fi.clone());
-                }
-                if let Some(p) = os.lock_kernel()?.processes.get_mut(&pid) {
-                    p.loaded_dsos = all_loaded;
+            if let Some(fi) = fork_info.as_ref().filter(|_| pid == 1) {
+                os.set_pid1_fork_info(fi.clone());
+            }
+            if let Some(p) = os.lock_kernel()?.processes.get_mut(&pid) {
+                p.loaded_dsos = all_loaded;
+                if let Some(fi) = fork_info {
                     p.fork_info = fi;
                 }
-            } else if let Some(p) = os.lock_kernel()?.processes.get_mut(&pid) {
-                p.loaded_dsos = all_loaded;
             }
             write_ctors_out(&mut proc_vm.store, mem, req.ctors_buf, req.ctors_cap, &ctor_slots);
             finish_dlopen(os, tid, i64::try_from(root_handle).unwrap_or(1))?;
@@ -255,13 +250,7 @@ fn handle_dlopen_null(
     req: &DlopenRequest,
 ) -> Result<(), KernelBug> {
     let Some(ds) = &mut proc_vm.dyn_state else {
-        write_dl_err(
-            &mut proc_vm.store,
-            mem,
-            req.err_buf,
-            req.err_cap,
-            "Dynamic loading not supported in static binary",
-        );
+        write_dl_err(&mut proc_vm.store, mem, req.err_buf, req.err_cap, "Dynamic loading not supported in static binary");
         return finish_dlopen(os, tid, -1);
     };
     let mut pending_ctors = Vec::new();
@@ -293,9 +282,13 @@ async fn probe_loaded_or_preload(
     let Some(ds) = proc_vm.dyn_state.as_ref() else {
         return Ok(DlopenProbe::NotDynamic);
     };
-    let base = basename_of(raw_path);
-    if let Some(idx) = ds.find_loaded(raw_path, base) {
-        if let Some(m) = ds.modules.get(idx) {
+    let (has_slash, base) = (raw_path.contains('/'), basename_of(raw_path));
+    if !has_slash {
+        if let Some((idx, m)) = ds.find_loaded(raw_path, base).and_then(|i| Some((i, ds.modules.get(i)?))) {
+            return Ok(DlopenProbe::AlreadyLoaded { idx, handle: m.handle });
+        }
+    } else if is_noload {
+        if let Some((idx, m)) = ds.modules.iter().enumerate().find(|(_, m)| m.path == raw_path) {
             return Ok(DlopenProbe::AlreadyLoaded { idx, handle: m.handle });
         }
     }
@@ -327,10 +320,18 @@ async fn probe_loaded_or_preload(
         &req.preloaded_dsos,
     )
     .await?;
-    let probe_path = resolved
-        .as_ref()
-        .map_or(raw_path, |(norm, _, _)| norm.as_str());
-    if let Some(idx) = ds.find_loaded(probe_path, base) {
+    let loaded_idx = if has_slash {
+        resolved
+            .as_ref()
+            .ok()
+            .and_then(|(norm, _, _)| ds.modules.iter().position(|m| m.path == *norm))
+    } else {
+        let probe_path = resolved
+            .as_ref()
+            .map_or(raw_path, |(norm, _, _)| norm.as_str());
+        ds.find_loaded(probe_path, base)
+    };
+    if let Some(idx) = loaded_idx {
         if let Some(m) = ds.modules.get(idx) {
             return Ok(DlopenProbe::AlreadyLoaded { idx, handle: m.handle });
         }
@@ -368,15 +369,10 @@ async fn discover_dlopen_batch(
     let Some(ds) = proc_vm.dyn_state.as_ref() else {
         return Ok(None);
     };
-    let loaded_pairs = ds
-        .modules
-        .iter()
-        .map(|m| (m.path.clone(), m.soname.clone()))
-        .collect();
     let env = DlopenSearchEnv {
         cwd: &req.cwd,
         ld_lib: ds.ld_library_path.clone(),
-        loaded_pairs,
+        loaded_pairs: ds.modules.iter().map(|m| (m.path.clone(), m.soname.clone())).collect(),
         preloaded_dsos: &req.preloaded_dsos,
     };
     Ok(Some(discover_dlopen_inner(os, proc_vm, tid, preloaded, &env).await))
@@ -426,41 +422,33 @@ async fn discover_dlopen_inner(
         },
     )
     .await?;
+    crate::thread_ctx::ensure_thread_tls_allocated(os, proc_vm, tid).await?;
     let ds = proc_vm
         .dyn_state
         .take()
         .ok_or(KernelBug::Invariant("missing dynamic state on dlopen"))?;
     let t_bases = proc_vm
         .get_thread(tid)
-        .map_or_else(Vec::new, |tv| tv.dso_tls_bases.clone());
+        .map_or_else(Vec::new, |tv| tv.ctx.dso_tls_bases().to_vec());
     Ok((list, ds, t_bases))
 }
 
 fn compute_dlopen_vma_layout(discovered: &[DiscoveredDso]) -> (Vec<(u64, u64)>, u64, u64) {
     let mut rel_cursor = 0_u64;
+    let mut max_align = 4096_u64;
     let mut rel_offsets = Vec::with_capacity(discovered.len());
     for disc in discovered {
         let align = disc.dylink.mem_align_bytes().max(4096);
+        max_align = max_align.max(align);
         rel_cursor = align_up_pow2(rel_cursor, align);
         let sz = disc.dylink.mem_size.max(16);
         rel_offsets.push((rel_cursor, sz));
         rel_cursor = rel_cursor.saturating_add(sz);
     }
-    let needed_pages = bytes_to_pages(rel_cursor).max(1);
+    let head_pad = max_align.saturating_sub(WASM_PAGE_SIZE);
+    let needed_pages = bytes_to_pages(rel_cursor.saturating_add(head_pad)).max(1);
     let alloc_bytes = needed_pages.saturating_mul(WASM_PAGE_SIZE);
-    (rel_offsets, needed_pages, alloc_bytes)
-}
-
-async fn alloc_dlopen_region(
-    os: &Os,
-    store: &mut Store<StoreData>,
-    pid: i32,
-    mem: Memory,
-    _needed_pages: u64,
-    alloc_bytes: u64,
-) -> VmResult<u64> {
-    let (base, _) = alloc_kernel_vma(os, store, mem, pid, alloc_bytes, KernelVmaKind::Dylink)?;
-    Ok(base)
+    (rel_offsets, max_align, alloc_bytes)
 }
 
 fn rollback_dlopen_batch(
@@ -489,22 +477,14 @@ fn commit_dlopen_batch(
 ) -> (Vec<u64>, Vec<(String, String)>) {
     let mut ctor_slots = Vec::new();
     for &idx in new_indices {
-        if let Some(m) = dyn_state.modules.get_mut(idx) {
-            if !m.ctors_ran {
-                m.ctors_ran = true;
-                if let Some(slot) = m.ctor_slot {
-                    ctor_slots.push(slot);
-                }
-            }
+        if let Some(m) = dyn_state.modules.get_mut(idx).filter(|m| !m.ctors_ran) {
+            m.ctors_ran = true;
+            ctor_slots.extend(m.ctor_slot);
         }
     }
-    let all_loaded = dyn_state
-        .modules
-        .iter()
-        .map(|m| (m.path.clone(), m.soname.clone()))
-        .collect();
-    if let Some(tv) = proc_vm.get_thread_mut(tid) {
-        tv.dso_tls_bases = cur_tls_bases;
+    let all_loaded = dyn_state.modules.iter().map(|m| (m.path.clone(), m.soname.clone())).collect();
+    if let Some(dctx) = proc_vm.get_thread_mut(tid).and_then(|tv| tv.ctx.as_dynamic_mut()) {
+        dctx.dso_tls_bases = cur_tls_bases;
     }
     proc_vm.dyn_state = Some(dyn_state);
     (ctor_slots, all_loaded)

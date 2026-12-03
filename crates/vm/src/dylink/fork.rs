@@ -115,7 +115,15 @@ pub(crate) async fn instantiate_dynamic_child_for_fork(
         let cm = child_modules
             .get(dso_idx)
             .ok_or(KernelBug::Invariant("fork extra_table_slot DSO index out of bounds"))?;
-        let Some(Extern::Func(f)) = cm.instance.get_export(&mut *child_store, exp_name) else {
+        let resolved_fn = cm
+            .exported_funcs
+            .get(exp_name)
+            .map(|&(f, _)| f)
+            .or_else(|| match cm.instance.get_export(&mut *child_store, exp_name) {
+                Some(Extern::Func(f)) => Some(f),
+                _ => None,
+            });
+        let Some(f) = resolved_fn else {
             return Err(KernelBug::Invariant("fork extra_table_slot missing DSO export").into());
         };
         child_table

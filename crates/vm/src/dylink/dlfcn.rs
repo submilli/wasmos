@@ -2,23 +2,21 @@
 
 #![forbid(unsafe_code)]
 
-use wasmos_abi::wire::DlInfo;
 use wasmos_abi::{DYN_BASE, Errno};
 use wasmos_kernel::dylink::{RTLD_DEFAULT_HANDLE, RTLD_NEXT_HANDLE};
-use wasmos_kernel::mm::KernelVmaKind;
-use wasmtime::{Func, Memory, Ref, Store, Table};
+use wasmtime::{Func, Memory, Module, Ref, Store, Table};
 
+use super::dladdr::exec_dladdr;
 pub(crate) use super::dlopen::handle_dlopen_request;
-use super::reloc::store_write_bytes;
+use super::reloc::{find_elem_table_slot, store_write_bytes};
 use crate::error::KernelBug;
 use crate::fault::VmError;
-use crate::memory::{alloc_kernel_vma, write_guest};
+use crate::memory::write_guest;
 use crate::os::Os;
 use crate::os_instance::PendingDlfcn;
 use crate::process_vm::ProcessVm;
-use crate::state::StoreData;
-
-type DladdrMatch = (String, u64, Option<(String, u64)>);
+use crate::state::{DynamicProcessVm, LoadedDso, StoreData};
+use crate::thread_ctx::ensure_thread_tls_allocated;
 
 fn format_dl_err_bytes(err_buf: u64, err_cap: u64, msg: &str) -> Option<Vec<u8>> {
     if err_buf == 0 || err_cap == 0 {
@@ -72,6 +70,7 @@ pub(super) fn write_ctors_out(
 enum SymMatch {
     Func {
         dso_idx: usize,
+        export_key: String,
         func: Func,
         existing_slot: Option<u64>,
         table: Table,
@@ -84,12 +83,114 @@ enum DlsymErr {
     Msg(String),
 }
 
+fn resolve_rtld_next_order(ds: &DynamicProcessVm, caller_modules: &[Module]) -> Vec<usize> {
+    let libc_idx = ds.modules.iter().position(|m| {
+        m.soname.starts_with("libc.so")
+            || m.path.ends_with("/libc.so")
+            || m.exported_funcs.contains_key("__submilli_thread_start")
+    });
+    let frame_indices: Vec<usize> = caller_modules
+        .iter()
+        .filter_map(|cm| ds.modules.iter().position(|d| Module::same(&d.module, cm)))
+        .collect();
+    let caller_idx = match libc_idx {
+        Some(li) => frame_indices
+            .iter()
+            .copied()
+            .find(|&idx| idx != li)
+            .or_else(|| frame_indices.first().copied()),
+        None => frame_indices.first().copied(),
+    };
+    let Some(ci) = caller_idx else {
+        return ds.global_order.get(1..).unwrap_or(&[]).to_vec();
+    };
+    if let Some(pos) = ds.global_order.iter().position(|&i| i == ci) {
+        return ds
+            .global_order
+            .get(pos.saturating_add(1)..)
+            .unwrap_or(&[])
+            .to_vec();
+    }
+    let mut out: Vec<usize> = ds
+        .global_order
+        .iter()
+        .copied()
+        .filter(|&i| i != ci)
+        .collect();
+    for dep_i in ds.build_local_search_order(ci) {
+        if dep_i != ci && !out.contains(&dep_i) {
+            out.push(dep_i);
+        }
+    }
+    out
+}
+
+fn lookup_dso_symbol(
+    dso: &LoadedDso,
+    idx: usize,
+    sym_name: &str,
+    t_bases: &[i64],
+    table: Table,
+) -> Option<(SymMatch, bool)> {
+    if dso.handle == 1 && sym_name == "main" {
+        for cand in ["__original_main", "main", "__main_argc_argv", "__main_void"] {
+            if let Some(&(func, is_weak)) = dso.exported_funcs.get(cand) {
+                return Some((
+                    SymMatch::Func {
+                        dso_idx: idx,
+                        export_key: cand.to_string(),
+                        func,
+                        existing_slot: dso.func_slots.get(cand).copied(),
+                        table,
+                    },
+                    is_weak,
+                ));
+            }
+            if cand == "main" {
+                if let Some(&(offset, is_weak, is_tls)) = dso.exported_data.get("main") {
+                    let addr = if is_tls {
+                        let tb_i64 = t_bases.get(idx).copied().unwrap_or(0);
+                        u64::from_ne_bytes(tb_i64.to_ne_bytes()).wrapping_add(offset)
+                    } else {
+                        dso.mem_base.wrapping_add(offset)
+                    };
+                    return Some((SymMatch::Addr(addr), is_weak));
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(&(func, is_weak)) = dso.exported_funcs.get(sym_name) {
+        return Some((
+            SymMatch::Func {
+                dso_idx: idx,
+                export_key: sym_name.to_string(),
+                func,
+                existing_slot: dso.func_slots.get(sym_name).copied(),
+                table,
+            },
+            is_weak,
+        ));
+    }
+    if let Some(&(offset, is_weak, is_tls)) = dso.exported_data.get(sym_name) {
+        let addr = if is_tls {
+            let tb_i64 = t_bases.get(idx).copied().unwrap_or(0);
+            u64::from_ne_bytes(tb_i64.to_ne_bytes()).wrapping_add(offset)
+        } else {
+            dso.mem_base.wrapping_add(offset)
+        };
+        return Some((SymMatch::Addr(addr), is_weak));
+    }
+    None
+}
+
 fn lookup_dlsym_symbol(
     os: &Os,
     proc_vm: &ProcessVm,
     tid: i32,
     handle: i64,
     sym_name: &str,
+    caller_modules: &[Module],
 ) -> Result<Result<SymMatch, DlsymErr>, KernelBug> {
     let pid = proc_vm.pid;
     let proc_exists = {
@@ -106,13 +207,18 @@ fn lookup_dlsym_symbol(
     };
     let t_bases: &[i64] = proc_vm
         .get_thread(tid)
-        .map_or(&[], |tv| tv.dso_tls_bases.as_slice());
+        .map_or(&[], |tv| tv.ctx.dso_tls_bases());
 
-    let search_order: Vec<usize> = if handle == RTLD_DEFAULT_HANDLE {
+    // Handle `0` (`RTLD_DEFAULT`) and handle `1` (`dlopen(NULL, ...)` — the global symbol object)
+    // both search `ds.global_order`, including libraries later promoted with `RTLD_GLOBAL`.
+    let search_order: Vec<usize> = if handle == RTLD_DEFAULT_HANDLE || handle == 1 {
+        if handle == 1 && ds.find_by_handle(1).is_none() {
+            return Ok(Err(DlsymErr::Msg("Invalid dlsym library handle".to_string())));
+        }
         ds.global_order.clone()
     } else if handle == RTLD_NEXT_HANDLE {
-        ds.global_order.get(1..).unwrap_or(&[]).to_vec()
-    } else if handle > 0 {
+        resolve_rtld_next_order(ds, caller_modules)
+    } else if handle > 1 {
         let h_u64 = u64::try_from(handle).unwrap_or(0);
         let Some(root_idx) = ds.find_by_handle(h_u64) else {
             return Ok(Err(DlsymErr::Msg("Invalid dlsym library handle".to_string())));
@@ -127,27 +233,8 @@ fn lookup_dlsym_symbol(
         let Some(dso) = ds.modules.get(idx) else {
             continue;
         };
-        if let Some(&(func, is_weak)) = dso.exported_funcs.get(sym_name) {
-            let m = SymMatch::Func {
-                dso_idx: idx,
-                func,
-                existing_slot: dso.func_slots.get(sym_name).copied(),
-                table: ds.indirect_table,
-            };
-            if !is_weak {
-                return Ok(Ok(m));
-            }
-            if weak_hit.is_none() {
-                weak_hit = Some(m);
-            }
-        } else if let Some(&(offset, is_weak, is_tls)) = dso.exported_data.get(sym_name) {
-            let addr = if is_tls {
-                let tb_i64 = t_bases.get(idx).copied().unwrap_or(0);
-                u64::from_ne_bytes(tb_i64.to_ne_bytes()).wrapping_add(offset)
-            } else {
-                dso.mem_base.wrapping_add(offset)
-            };
-            let m = SymMatch::Addr(addr);
+        if let Some((m, is_weak)) = lookup_dso_symbol(dso, idx, sym_name, t_bases, ds.indirect_table)
+        {
             if !is_weak {
                 return Ok(Ok(m));
             }
@@ -166,12 +253,25 @@ async fn exec_dlsym(
     tid: i32,
     handle: i64,
     sym_name: &str,
+    caller_modules: &[Module],
     out_addr: u64,
     err_buf: u64,
     err_cap: u64,
 ) -> Result<i64, KernelBug> {
     let mem = proc_vm.memory;
-    let sym_match = match lookup_dlsym_symbol(os, proc_vm, tid, handle, sym_name)? {
+    match ensure_thread_tls_allocated(os, proc_vm, tid).await {
+        Ok(()) => {}
+        Err(VmError::Bug(bug)) => return Err(bug),
+        Err(VmError::OomKill(diag)) => {
+            os.trigger_oom_kill(*diag);
+            return Ok(Errno::Enomem.to_syscall_ret());
+        }
+        Err(VmError::Guest(fault)) => {
+            write_dl_err(&mut proc_vm.store, mem, err_buf, err_cap, fault.message());
+            return Ok(-1);
+        }
+    }
+    let sym_match = match lookup_dlsym_symbol(os, proc_vm, tid, handle, sym_name, caller_modules)? {
         Ok(m) => m,
         Err(DlsymErr::Esrch) => return Ok(Errno::Esrch.to_syscall_ret()),
         Err(DlsymErr::Msg(msg)) => {
@@ -188,44 +288,42 @@ async fn exec_dlsym(
         } => slot,
         SymMatch::Func {
             dso_idx,
+            export_key,
             func,
             existing_slot: None,
             table,
         } => {
-            if table.size(&proc_vm.store) >= DYN_BASE {
-                write_dl_err(
-                    &mut proc_vm.store,
-                    mem,
-                    err_buf,
-                    err_cap,
-                    "Out of table space in dlsym",
-                );
-                return Ok(-1);
+            let elem_slot = proc_vm
+                .dyn_state
+                .as_ref()
+                .and_then(|ds| ds.modules.get(dso_idx))
+                .and_then(|dso| find_elem_table_slot(&mut proc_vm.store, table, dso, func));
+            if let Some(slot) = elem_slot {
+                slot
+            } else {
+                if table.size(&proc_vm.store) >= DYN_BASE {
+                    write_dl_err(&mut proc_vm.store, mem, err_buf, err_cap, "Out of table space in dlsym");
+                    return Ok(-1);
+                }
+                let Ok(slot) = table.grow(&mut proc_vm.store, 1, Ref::Func(Some(func))) else {
+                    write_dl_err(&mut proc_vm.store, mem, err_buf, err_cap, "Out of table space in dlsym");
+                    return Ok(-1);
+                };
+                if let Some(ds) = proc_vm.dyn_state.as_mut() {
+                    if let Some(dso) = ds.modules.get_mut(dso_idx) {
+                        dso.func_slots.insert(export_key.clone(), slot);
+                    }
+                    ds.extra_table_slots.push((slot, dso_idx, export_key));
+                    let fi = ds.compute_fork_info();
+                    if proc_vm.pid == 1 {
+                        os.set_pid1_fork_info(fi.clone());
+                    }
+                    if let Some(p) = os.lock_kernel()?.processes.get_mut(&proc_vm.pid) {
+                        p.fork_info = fi;
+                    }
+                }
+                slot
             }
-            let Ok(slot) = table.grow(&mut proc_vm.store, 1, Ref::Func(Some(func))) else {
-                write_dl_err(
-                    &mut proc_vm.store,
-                    mem,
-                    err_buf,
-                    err_cap,
-                    "Out of table space in dlsym",
-                );
-                return Ok(-1);
-            };
-            if let Some(ds) = proc_vm.dyn_state.as_mut() {
-                if let Some(dso) = ds.modules.get_mut(dso_idx) {
-                    dso.func_slots.insert(sym_name.to_string(), slot);
-                }
-                ds.extra_table_slots.push((slot, dso_idx, sym_name.to_string()));
-                let fi = ds.compute_fork_info();
-                if proc_vm.pid == 1 {
-                    os.set_pid1_fork_info(fi.clone());
-                }
-                if let Some(p) = os.lock_kernel()?.processes.get_mut(&proc_vm.pid) {
-                    p.fork_info = fi;
-                }
-            }
-            slot
         }
     };
 
@@ -248,117 +346,6 @@ fn exec_dlclose(proc_vm: &ProcessVm, handle: i64) -> i64 {
     if exists { 0 } else { -1 }
 }
 
-async fn intern_dladdr_string(
-    os: &Os,
-    proc_vm: &mut ProcessVm,
-    s: &str,
-) -> Result<Result<u64, Errno>, KernelBug> {
-    if let Some(existing) = proc_vm
-        .dyn_state
-        .as_ref()
-        .and_then(|ds| ds.dladdr_strings.get(s).copied())
-    {
-        return Ok(Ok(existing));
-    }
-    let pid = proc_vm.pid;
-    let mem = proc_vm.memory;
-    let mut bytes = s.as_bytes().to_vec();
-    bytes.push(0);
-    let Ok(len_u64) = u64::try_from(bytes.len()) else {
-        return Ok(Err(Errno::Enomem));
-    };
-    let addr = match alloc_kernel_vma(
-        os,
-        &mut proc_vm.store,
-        mem,
-        pid,
-        len_u64,
-        KernelVmaKind::Dylink,
-    ) {
-        Ok((a, _)) => a,
-        Err(VmError::Bug(bug)) => return Err(bug),
-        Err(VmError::OomKill(diag)) => {
-            os.trigger_oom_kill(*diag);
-            return Ok(Err(Errno::Enomem));
-        }
-        Err(VmError::Guest(fault)) => return Ok(Err(fault.errno())),
-    };
-    if let Err(e) = write_guest(&mut proc_vm.store, mem, addr, &bytes) {
-        return Ok(Err(e));
-    }
-    if let Some(ds) = proc_vm.dyn_state.as_mut() {
-        ds.dladdr_strings.insert(s.to_string(), addr);
-    }
-    Ok(Ok(addr))
-}
-
-fn find_dladdr_match(proc_vm: &ProcessVm, addr: u64) -> Option<DladdrMatch> {
-    let ds = proc_vm.dyn_state.as_ref()?;
-
-    for dso in &ds.modules {
-        if let Some((sname, &slot)) = dso.func_slots.iter().find(|(_, &sl)| sl == addr) {
-            return Some((dso.path.clone(), dso.mem_base, Some((sname.clone(), slot))));
-        }
-        if dso.table_size > 0
-            && addr >= dso.table_base
-            && addr < dso.table_base.saturating_add(dso.table_size)
-        {
-            return Some((dso.path.clone(), dso.mem_base, None));
-        }
-    }
-
-    for dso in &ds.modules {
-        if addr >= dso.mem_base && addr < dso.mem_base.saturating_add(dso.mem_size) {
-            let rel = addr.saturating_sub(dso.mem_base);
-            let mut best: Option<(String, u64)> = None;
-            for (sname, &(off, _, is_tls)) in &dso.exported_data {
-                if !is_tls && off <= rel && best.as_ref().is_none_or(|(_, bo)| off >= *bo) {
-                    best = Some((sname.clone(), dso.mem_base.wrapping_add(off)));
-                }
-            }
-            return Some((dso.path.clone(), dso.mem_base, best));
-        }
-    }
-    None
-}
-
-async fn exec_dladdr(
-    os: &Os,
-    proc_vm: &mut ProcessVm,
-    addr: u64,
-    info_ptr: u64,
-) -> Result<i64, KernelBug> {
-    if addr == 0 || info_ptr == 0 {
-        return Ok(0);
-    }
-    let Some((fname, fbase, sym_opt)) = find_dladdr_match(proc_vm, addr) else {
-        return Ok(0);
-    };
-    let Ok(fname_ptr) = intern_dladdr_string(os, proc_vm, &fname).await? else {
-        return Ok(0);
-    };
-    let (sname_ptr, saddr) = if let Some((sname, sa)) = sym_opt {
-        match intern_dladdr_string(os, proc_vm, &sname).await? {
-            Ok(sp) => (sp, sa),
-            Err(_) => (0, 0),
-        }
-    } else {
-        (0, 0)
-    };
-
-    let info = DlInfo {
-        dli_fname: fname_ptr,
-        dli_fbase: fbase,
-        dli_sname: sname_ptr,
-        dli_saddr: saddr,
-    };
-    let mem = proc_vm.memory;
-    if write_guest(&mut proc_vm.store, mem, info_ptr, &info.encode()).is_err() {
-        return Ok(0);
-    }
-    Ok(1)
-}
-
 pub(crate) async fn handle_dlfcn_request(
     os: &Os,
     proc_vm: &mut ProcessVm,
@@ -372,7 +359,21 @@ pub(crate) async fn handle_dlfcn_request(
             out_addr,
             err_buf,
             err_cap,
-        } => exec_dlsym(os, proc_vm, tid, handle, &name, out_addr, err_buf, err_cap).await?,
+            caller_modules,
+        } => {
+            exec_dlsym(
+                os,
+                proc_vm,
+                tid,
+                handle,
+                &name,
+                &caller_modules,
+                out_addr,
+                err_buf,
+                err_cap,
+            )
+            .await?
+        }
         PendingDlfcn::Close { handle } => exec_dlclose(proc_vm, handle),
         PendingDlfcn::Addr { addr, info_ptr } => exec_dladdr(os, proc_vm, addr, info_ptr).await?,
     };

@@ -5,6 +5,7 @@
 use wasmos_abi::TargetHeader;
 use wasmos_abi::syscalls::{WasmScalar, lookup_by_import_name};
 
+use super::passive_data::passive_data;
 use super::wasm_enc::{push_section, push_sleb, push_str, push_uleb};
 
 pub struct DynFn {
@@ -17,13 +18,17 @@ pub struct DynFn {
 #[derive(Default)]
 pub struct DynMod {
     pub mem_size: u64,
+    pub mem_align_p2: u64,
     pub needed: Vec<&'static str>,
+    pub export_info: Vec<(&'static str, u64)>,
     pub target_flags: u32,
     pub types: Vec<(Vec<u8>, Vec<u8>)>,
     pub extra_global_imports: Vec<(&'static str, &'static str)>,
     pub defined_globals: Vec<(bool, i64, &'static str)>,
     pub func_imports: Vec<(&'static str, &'static str, u32)>,
     pub funcs: Vec<DynFn>,
+    pub elem_funcs: Vec<u32>,
+    pub rodata: Vec<(i64, Vec<u8>)>,
 }
 
 impl DynMod {
@@ -65,7 +70,9 @@ impl DynMod {
         let mut dy_sec = Vec::new();
         push_str(&mut dy_sec, "dylink.0");
         let mut mem_sub = Vec::new();
-        for v in [self.mem_size.max(64), 4, 0, 0] {
+        let align_p2 = if self.mem_align_p2 == 0 { 4 } else { self.mem_align_p2 };
+        let tbl_sz = u64::try_from(self.elem_funcs.len()).unwrap_or(0);
+        for v in [self.mem_size.max(64), align_p2, tbl_sz, 0] {
             push_uleb(&mut mem_sub, v);
         }
         dy_sec.push(1);
@@ -80,6 +87,17 @@ impl DynMod {
             dy_sec.push(2);
             push_uleb(&mut dy_sec, u64::try_from(need_sub.len()).unwrap_or(0));
             dy_sec.extend_from_slice(&need_sub);
+        }
+        if !self.export_info.is_empty() {
+            let mut exp_sub = Vec::new();
+            push_uleb(&mut exp_sub, u64::try_from(self.export_info.len()).unwrap_or(0));
+            for &(sym, flags) in &self.export_info {
+                push_str(&mut exp_sub, sym);
+                push_uleb(&mut exp_sub, flags);
+            }
+            dy_sec.push(3);
+            push_uleb(&mut dy_sec, u64::try_from(exp_sub.len()).unwrap_or(0));
+            dy_sec.extend_from_slice(&exp_sub);
         }
         push_section(&mut wasm, 0, &dy_sec);
 
@@ -163,22 +181,34 @@ impl DynMod {
         let fn_base = u64::try_from(self.func_imports.len()).unwrap_or(0);
         let glob_base = u64::try_from(4_usize.saturating_add(self.extra_global_imports.len()))
             .unwrap_or(4);
+        let exported_fn_cnt = self.funcs.iter().filter(|f| !f.export.is_empty()).count();
+        let exported_glob_cnt = self.defined_globals.iter().filter(|g| !g.2.is_empty()).count();
         let mut exps = Vec::new();
-        push_uleb(
-            &mut exps,
-            u64::try_from(self.funcs.len().saturating_add(self.defined_globals.len())).unwrap_or(0),
-        );
+        push_uleb(&mut exps, u64::try_from(exported_fn_cnt.saturating_add(exported_glob_cnt)).unwrap_or(0));
         for (i, f) in self.funcs.iter().enumerate() {
-            push_str(&mut exps, f.export);
-            exps.push(0x00);
-            push_uleb(&mut exps, fn_base.saturating_add(u64::try_from(i).unwrap_or(0)));
+            if !f.export.is_empty() {
+                push_str(&mut exps, f.export);
+                exps.push(0x00);
+                push_uleb(&mut exps, fn_base.saturating_add(u64::try_from(i).unwrap_or(0)));
+            }
         }
-        for (i, &(_, _, name)) in self.defined_globals.iter().enumerate() {
-            push_str(&mut exps, name);
-            exps.push(0x03);
-            push_uleb(&mut exps, glob_base.saturating_add(u64::try_from(i).unwrap_or(0)));
+        for (i, &(_, _, exp_name)) in self.defined_globals.iter().enumerate() {
+            if !exp_name.is_empty() {
+                push_str(&mut exps, exp_name);
+                exps.push(0x03);
+                push_uleb(&mut exps, glob_base.saturating_add(u64::try_from(i).unwrap_or(0)));
+            }
         }
         push_section(&mut wasm, 7, &exps);
+
+        if !self.elem_funcs.is_empty() {
+            let mut elem = vec![0x01, 0x00, 0x23, 0x01, 0x0b];
+            push_uleb(&mut elem, u64::try_from(self.elem_funcs.len()).unwrap_or(0));
+            for &def_idx in &self.elem_funcs {
+                push_uleb(&mut elem, fn_base.saturating_add(u64::from(def_idx)));
+            }
+            push_section(&mut wasm, 9, &elem);
+        }
 
         let mut code = Vec::new();
         push_uleb(&mut code, u64::try_from(self.funcs.len()).unwrap_or(0));
@@ -195,6 +225,24 @@ impl DynMod {
             code.extend_from_slice(&fb);
         }
         push_section(&mut wasm, 10, &code);
-        wasm
+        if self.rodata.is_empty() {
+            wasm
+        } else {
+            let mut data = Vec::new();
+            push_uleb(&mut data, u64::try_from(self.rodata.len()).unwrap_or(0));
+            for (off, bytes) in &self.rodata {
+                data.extend_from_slice(&[0x00, 0x23, 0x00]);
+                if *off != 0 {
+                    data.push(0x42);
+                    push_sleb(&mut data, *off);
+                    data.push(0x7c);
+                }
+                data.push(0x0b);
+                push_uleb(&mut data, u64::try_from(bytes.len()).unwrap_or(0));
+                data.extend_from_slice(bytes);
+            }
+            push_section(&mut wasm, 11, &data);
+            passive_data(&wasm)
+        }
     }
 }

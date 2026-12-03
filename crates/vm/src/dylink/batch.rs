@@ -17,8 +17,8 @@ use super::reloc::{
     wire_deps_and_build_search_order,
 };
 use super::topo::DiscoveredDso;
-use crate::error::GuestFault;
-use crate::fault::{VmResult, classify_resource_error};
+use crate::error::{GuestFault, KernelBug};
+use crate::fault::{VmResult, classify_instantiation_error, classify_resource_error};
 use crate::loader::is_dyncall_import;
 use crate::process_vm::instantiate_in_store;
 use crate::state::{DynamicProcessVm, LoadedDso, StoreData};
@@ -219,6 +219,11 @@ async fn instantiate_batch_item(
         reserve_dso_table_and_bases(store, dyn_state, mem_base, table_size).await?;
 
     let is_main_module = handle == 1;
+    let main_exports: BTreeSet<&str> = if is_main_module {
+        disc.module.exports().map(|e| e.name()).collect()
+    } else {
+        BTreeSet::new()
+    };
     let mut imports = Vec::with_capacity(disc.module.imports().len());
     for imp in disc.module.imports() {
         let ext = resolve_dso_import(
@@ -232,6 +237,7 @@ async fn instantiate_batch_item(
                 table_base_g,
                 is_main_module,
                 main_is_in_batch: cfg.main_is_in_batch,
+                main_exports: &main_exports,
             },
             batch_exported_names,
         )?;
@@ -241,10 +247,31 @@ async fn instantiate_batch_item(
     let instance = instantiate_in_store(store, &disc.module, &imports).await?;
 
     let tls = extract_dso_tls_exports(store, &instance);
-    let initial_tbase = tls
+    let mut initial_tbase = tls
         .tls_base
         .and_then(|g| g.get(&mut *store).i64())
         .unwrap_or(0);
+    if tls.tls_size > 0 && initial_tbase == 0 {
+        initial_tbase = i64::from_ne_bytes(mem_base.to_ne_bytes());
+        if let Some(g) = tls.tls_base {
+            g.set(&mut *store, Val::I64(initial_tbase))
+                .map_err(KernelBug::Engine)?;
+        }
+        if let Some(init_fn) = &tls.init_tls_fn {
+            init_fn
+                .call_async(&mut *store, initial_tbase)
+                .await
+                .map_err(|e| classify_instantiation_error(store, e))?;
+        }
+    }
+    if tls.tls_size > 0 {
+        if let Some(reloc_fn) = &tls.apply_global_tls_relocs_fn {
+            reloc_fn
+                .call_async(&mut *store, ())
+                .await
+                .map_err(|e| classify_instantiation_error(store, e))?;
+        }
+    }
     cur_thread_tls_bases.push(initial_tbase);
 
     let dso_idx = dyn_state.modules.len();
@@ -298,12 +325,13 @@ async fn instantiate_batch_item(
     Ok((dso_idx, resolved_deps))
 }
 
-struct DsoBaseGlobals {
+struct DsoBaseGlobals<'a> {
     mem: Memory,
     mem_base_g: Global,
     table_base_g: Global,
     is_main_module: bool,
     main_is_in_batch: bool,
+    main_exports: &'a BTreeSet<&'a str>,
 }
 
 fn resolve_dso_import(
@@ -311,7 +339,7 @@ fn resolve_dso_import(
     store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
     imp: &ImportType<'_>,
-    bases: &DsoBaseGlobals,
+    bases: &DsoBaseGlobals<'_>,
     batch_exported_names: &BTreeSet<String>,
 ) -> VmResult<Extern> {
     let mod_name = imp.module();
@@ -350,7 +378,7 @@ fn resolve_dso_global_import(
     mod_name: &str,
     sym_name: &str,
     gty: GlobalType,
-    bases: &DsoBaseGlobals,
+    bases: &DsoBaseGlobals<'_>,
 ) -> VmResult<Extern> {
     if mod_name == "env" && sym_name == "__stack_pointer" {
         Ok(Extern::Global(dyn_state.stack_pointer))
@@ -394,7 +422,7 @@ fn resolve_dso_func_import(
     dyn_state: &mut DynamicProcessVm,
     imp: &ImportType<'_>,
     fty: FuncType,
-    bases: &DsoBaseGlobals,
+    bases: &DsoBaseGlobals<'_>,
     batch_exported_names: &BTreeSet<String>,
 ) -> VmResult<Extern> {
     let (mod_name, sym_name) = (imp.module(), imp.name());
@@ -409,9 +437,17 @@ fn resolve_dso_func_import(
                 GuestFault::enoexec(format!("unknown linux import `{mod_name}.{sym_name}`")).into()
             });
     }
+    let unambiguous_main_bind = bases.is_main_module
+        && !bases.main_exports.contains(sym_name)
+        && dyn_state
+            .modules
+            .iter()
+            .filter(|m| m.exported_funcs.contains_key(sym_name))
+            .count()
+            == 1;
     let can_bind_direct = sym_name == EXPORT_SIGNAL_POLL
-        || ((!bases.main_is_in_batch || bases.is_main_module)
-            && (!batch_exported_names.contains(sym_name) || bases.is_main_module));
+        || unambiguous_main_bind
+        || (!bases.main_is_in_batch && !batch_exported_names.contains(sym_name));
     if can_bind_direct {
         let search = if bases.is_main_module || sym_name == EXPORT_SIGNAL_POLL {
             let all_prev: Vec<usize> = (0..dyn_state.modules.len()).collect();

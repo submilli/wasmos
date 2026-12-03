@@ -20,7 +20,7 @@ use wasmos_kernel::syscall::seam::{
     SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome, begin_syscall,
     finish_control_return, run_handler_step,
 };
-use wasmtime::{Caller, Engine, FuncType, Linker, Memory, Val, ValType, WasmBacktrace};
+use wasmtime::{Caller, Engine, Func, FuncType, Linker, Memory, Store, Val, ValType, WasmBacktrace};
 
 use crate::backtrace::{exec_sys_backtrace_args, exec_sys_backtrace_symbolize_args};
 use crate::crash::build_crash_report_from_backtrace;
@@ -116,19 +116,55 @@ pub(crate) fn host_yield_now(
     Ok(HostYieldOutcome::Yielded { signal_pending })
 }
 
+/// Wraps `libc.so`'s `dlclose` when `libc.so` does not import `linux.SYS_dlclose` directly:
+/// validates `handle` against loaded `dylink.0` modules (`0` on valid handle) and delegates
+/// invalid handles to `libc`'s `stub_invalid_handle` so musl populates thread-local `dlerror()`.
+pub(crate) fn make_libc_dlclose_shim(store: &mut Store<StoreData>, orig_dlclose: Func) -> Func {
+    let fty = orig_dlclose.ty(&*store);
+    let expected = FuncType::new(store.engine(), [ValType::I64], [ValType::I32]);
+    if fty.params().len() != expected.params().len()
+        || fty.results().len() != expected.results().len()
+        || !fty.params().zip(expected.params()).all(|(a, b)| ValType::eq(&a, &b))
+        || !fty.results().zip(expected.results()).all(|(a, b)| ValType::eq(&a, &b))
+    {
+        return orig_dlclose;
+    }
+    Func::new(&mut *store, fty, move |mut caller, args, results| {
+        let handle_u64 = args.first().map_or(0, val_to_raw_u64);
+        let handle = i64::from_ne_bytes(handle_u64.to_ne_bytes());
+        let (os, pid, tid) = {
+            let d = caller.data();
+            (Arc::clone(d.os()), d.pid(), d.current_tid())
+        };
+        if pid <= 0 {
+            return Err(HostTrap::FaultSignal(SIGILL).into());
+        }
+        let mem = os
+            .process_memory(pid)
+            .ok_or_else(|| HostTrap::KernelBug(format!("missing active memory for pid {pid}")))?;
+        begin_syscall(&mut *lock_caller_kernel(&os)?, tid);
+        let ret = suspend_for_dlfcn(&mut caller, &os, (pid, tid), mem, PendingDlfcn::Close { handle })?;
+        if ret == 0 {
+            if let Some(slot) = results.first_mut() {
+                *slot = Val::I32(0);
+            }
+            return Ok(());
+        }
+        orig_dlclose.call_on_fiber(&mut caller, args, results)
+    })
+}
+
 fn suspend_for_dlfcn(
     caller: &mut Caller<'_, StoreData>,
     os: &Os,
-    pid: i32,
-    tid: i32,
+    (pid, tid): (i32, i32),
     mem: Memory,
     req: PendingDlfcn,
 ) -> wasmtime::Result<i64> {
     os.set_pending_dlfcn(tid, req);
     suspend_caller_fiber(caller)?;
     let res = os.take_dlfcn_result(tid).unwrap_or(-1);
-    let cur_mem = os.process_memory(pid).unwrap_or(mem);
-    finish_caller_return(caller, os, pid, tid, cur_mem, res)
+    finish_caller_return(caller, os, pid, tid, os.process_memory(pid).unwrap_or(mem), res)
 }
 
 fn apply_syscall_control(
@@ -184,74 +220,44 @@ fn apply_syscall_control(
         }
         SyscallControl::CloneThread(req) => {
             let default_tid = i64::from(req.child_tid);
-            {
-                let mut kernel = lock_caller_kernel(os)?;
-                if let Some(t) = kernel.threads.get_mut(&tid) {
-                    t.clone_thread_requested = Some(req);
-                }
+            if let Some(t) = lock_caller_kernel(os)?.threads.get_mut(&tid) {
+                t.clone_thread_requested = Some(req);
             }
             suspend_caller_fiber(caller)?;
-            let res = {
-                let mut kernel = lock_caller_kernel(os)?;
-                kernel
-                    .threads
-                    .get_mut(&tid)
-                    .and_then(|t| t.clone_result.take())
-                    .unwrap_or(default_tid)
-            };
-            let cur_mem = os.process_memory(pid).unwrap_or(mem);
-            finish_caller_return(caller, os, pid, tid, cur_mem, res)
+            let res = lock_caller_kernel(os)?
+                .threads
+                .get_mut(&tid)
+                .and_then(|t| t.clone_result.take())
+                .unwrap_or(default_tid);
+            finish_caller_return(caller, os, pid, tid, os.process_memory(pid).unwrap_or(mem), res)
         }
         SyscallControl::Dlopen(req) => {
-            {
-                let mut kernel = lock_caller_kernel(os)?;
-                if let Some(t) = kernel.threads.get_mut(&tid) {
-                    t.dlopen_requested = Some(req);
-                }
+            if let Some(t) = lock_caller_kernel(os)?.threads.get_mut(&tid) {
+                t.dlopen_requested = Some(req);
             }
             suspend_caller_fiber(caller)?;
-            let res = {
-                let mut kernel = lock_caller_kernel(os)?;
-                kernel
-                    .threads
-                    .get_mut(&tid)
-                    .and_then(|t| t.dlopen_result.take())
-                    .unwrap_or(-1)
+            let res = lock_caller_kernel(os)?
+                .threads
+                .get_mut(&tid)
+                .and_then(|t| t.dlopen_result.take())
+                .unwrap_or(-1);
+            finish_caller_return(caller, os, pid, tid, os.process_memory(pid).unwrap_or(mem), res)
+        }
+        SyscallControl::DlSym { handle, name, out_addr, err_buf, err_cap } => {
+            let caller_modules = if handle == wasmos_kernel::dylink::RTLD_NEXT_HANDLE {
+                WasmBacktrace::capture(&*caller).frames().iter().map(|f| f.module().clone()).collect()
+            } else {
+                Vec::new()
             };
-            let cur_mem = os.process_memory(pid).unwrap_or(mem);
-            finish_caller_return(caller, os, pid, tid, cur_mem, res)
+            let req = PendingDlfcn::Sym { handle, name, out_addr, err_buf, err_cap, caller_modules };
+            suspend_for_dlfcn(caller, os, (pid, tid), mem, req)
         }
-        SyscallControl::DlSym {
-            handle,
-            name,
-            out_addr,
-            err_buf,
-            err_cap,
-        } => suspend_for_dlfcn(
-            caller,
-            os,
-            pid,
-            tid,
-            mem,
-            PendingDlfcn::Sym {
-                handle,
-                name,
-                out_addr,
-                err_buf,
-                err_cap,
-            },
-        ),
         SyscallControl::DlClose { handle } => {
-            suspend_for_dlfcn(caller, os, pid, tid, mem, PendingDlfcn::Close { handle })
+            suspend_for_dlfcn(caller, os, (pid, tid), mem, PendingDlfcn::Close { handle })
         }
-        SyscallControl::DlAddr { addr, info_ptr } => suspend_for_dlfcn(
-            caller,
-            os,
-            pid,
-            tid,
-            mem,
-            PendingDlfcn::Addr { addr, info_ptr },
-        ),
+        SyscallControl::DlAddr { addr, info_ptr } => {
+            suspend_for_dlfcn(caller, os, (pid, tid), mem, PendingDlfcn::Addr { addr, info_ptr })
+        }
         SyscallControl::GrowMemory { .. } => Ok(Errno::Enomem.to_syscall_ret()),
         SyscallControl::Yield => {
             let _ = host_yield_now(caller)?;
@@ -284,20 +290,14 @@ fn apply_syscall_control(
             finish_caller_return(caller, os, pid, tid, cur_mem, res)
         }
         SyscallControl::ExitThread { code } => {
-            {
-                let mut kernel = lock_caller_kernel(os)?;
-                if let Some(t) = kernel.threads.get_mut(&tid) {
-                    t.thread_exit_code = Some(code);
-                }
+            if let Some(t) = lock_caller_kernel(os)?.threads.get_mut(&tid) {
+                t.thread_exit_code = Some(code);
             }
             Err(HostTrap::ControlUnwind.into())
         }
         SyscallControl::ExitGroup { code } => {
-            {
-                let mut kernel = lock_caller_kernel(os)?;
-                if let Some(p) = kernel.processes.get_mut(&pid) {
-                    p.group_exit_status = Some((code & 0xff) << 8);
-                }
+            if let Some(p) = lock_caller_kernel(os)?.processes.get_mut(&pid) {
+                p.group_exit_status = Some((code & 0xff) << 8);
             }
             Err(HostTrap::ControlUnwind.into())
         }
@@ -315,16 +315,9 @@ fn apply_syscall_control(
             };
             if let (Some(bt), Some(exe_path)) = (bt, exe_path) {
                 let report = build_crash_report_from_backtrace(
-                    pid,
-                    tid,
-                    exe_path,
-                    sig,
-                    CrashReason::Signal,
-                    &bt,
-                    &modules,
+                    pid, tid, exe_path, sig, CrashReason::Signal, &bt, &modules,
                 );
-                let mut kernel = lock_caller_kernel(os)?;
-                kernel.crashes.push(report);
+                lock_caller_kernel(os)?.crashes.push(report);
             }
             Err(HostTrap::ControlUnwind.into())
         }
@@ -359,10 +352,7 @@ pub(crate) fn run_syscall(
         return Err(HostTrap::FaultSignal(SIGILL).into());
     }
 
-    {
-        let mut kernel = lock_caller_kernel(&os)?;
-        begin_syscall(&mut kernel, tid);
-    }
+    begin_syscall(&mut *lock_caller_kernel(&os)?, tid);
 
     loop {
         let mem = os

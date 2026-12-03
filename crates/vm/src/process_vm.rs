@@ -23,6 +23,9 @@ use crate::host::Host;
 use crate::loader::PreparedProcessVm;
 use crate::os::{Os, WasmOs};
 use crate::state::{DynamicProcessVm, LoadedDso, StoreBudgetLimiter, StoreData};
+use crate::thread_ctx::{
+    DynamicThreadContext, StaticThreadContext, ThreadContext, ThreadLinkMode,
+};
 use crate::vm_handles::ProcessVmHandles;
 
 const _: fn() = || {
@@ -36,6 +39,9 @@ const _: fn() = || {
     assert_send::<ProcessVmParts>();
     assert_send::<PreparedProcessVm>();
     assert_send::<ThreadVm>();
+    assert_send::<StaticThreadContext>();
+    assert_send::<DynamicThreadContext>();
+    assert_send::<ThreadContext>();
     assert_send::<PooledThreadInstance>();
     assert_send::<DynamicProcessVm>();
     assert_send::<LoadedDso>();
@@ -97,16 +103,12 @@ pub(crate) struct PooledThreadInstance {
     pub(crate) stack_pointer: Global,
 }
 
-/// VM-side per-thread handle state owned inside its process's [`ProcessVm`].
+/// VM-side per-thread handle state owned inside its process's [`ProcessVm`] (`docs/arch.md` §9.2;
+/// `docs/arch-plan.md` M5-01).
 pub(crate) struct ThreadVm {
     pub(crate) fiber_id: Option<u64>,
-    pub(crate) entry_instance: Instance,
-    pub(crate) kb_global: Option<Global>,
     pub(crate) entry_boot_ptr: Option<i64>,
-    pub(crate) tls_base: Option<Global>,
-    pub(crate) stack_pointer: Global,
-    pub(crate) saved_sp: i64,
-    pub(crate) dso_tls_bases: Vec<i64>,
+    pub(crate) ctx: ThreadContext,
 }
 
 /// Initial handles used to assemble a [`ProcessVm`].
@@ -141,7 +143,7 @@ pub(crate) struct ProcessVm {
     pub(crate) memory: Memory,
     pub(crate) slice_state: Arc<ActiveSliceState>,
     pub(crate) dyn_state: Option<DynamicProcessVm>,
-    threads: BTreeMap<i32, ThreadVm>,
+    pub(crate) threads: BTreeMap<i32, ThreadVm>,
     free_thread_instances: Vec<PooledThreadInstance>,
     exec_teardown_barrier: Option<(WaitQueue, Arc<AtomicBool>, OpDoneSignal)>,
 }
@@ -218,6 +220,15 @@ impl ProcessVm {
         }
     }
 
+    #[must_use]
+    pub(crate) const fn link_mode(&self) -> ThreadLinkMode {
+        if self.dyn_state.is_some() {
+            ThreadLinkMode::Dynamic
+        } else {
+            ThreadLinkMode::Static
+        }
+    }
+
     pub(crate) fn sync_modules_to_os(&self) {
         let modules = collect_process_modules(&self.module, self.dyn_state.as_ref());
         self.os.set_process_modules(self.pid, modules);
@@ -265,14 +276,17 @@ impl ProcessVm {
     }
 
     pub(crate) fn insert_thread(&mut self, tid: i32, thread_vm: ThreadVm) {
-        self.os
-            .set_thread_stack_pointer(tid, thread_vm.stack_pointer);
+        if let Some(sp) = thread_vm.ctx.active_sp_global(self.dyn_state.as_ref()) {
+            self.os.set_thread_stack_pointer(tid, sp);
+        }
         self.threads.insert(tid, thread_vm);
     }
 
     pub(crate) fn update_thread_rewind(&mut self, tid: i32, fiber_id: u64, saved_sp: i64) {
         if let Some(tv) = self.threads.get_mut(&tid) {
-            tv.saved_sp = saved_sp;
+            if let Some(dctx) = tv.ctx.as_dynamic_mut() {
+                dctx.saved_sp = saved_sp;
+            }
             tv.fiber_id = Some(fiber_id);
         }
     }
@@ -283,15 +297,8 @@ impl ProcessVm {
             if let Some(fid) = tv.fiber_id.take() {
                 self.store.abort_task_fiber(fid);
             }
-            if self.dyn_state.is_none() {
-                if let Some(tls_base) = tv.tls_base {
-                    self.free_thread_instances.push(PooledThreadInstance {
-                        instance: tv.entry_instance,
-                        kb_global: tv.kb_global,
-                        tls_base,
-                        stack_pointer: tv.stack_pointer,
-                    });
-                }
+            if let ThreadContext::Static(sctx) = tv.ctx {
+                self.free_thread_instances.push(sctx.into_pooled());
             }
         }
     }

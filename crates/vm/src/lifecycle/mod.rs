@@ -100,13 +100,13 @@ pub(super) fn build_thread_entry(
     pid: i32,
     kb_addr: u64,
     frame_buf_addr: Option<u64>,
-    extra_tls_vma: Option<(u64, u64)>,
+    tls_vmas: Vec<(u64, u64)>,
     sig_blocked: u64,
     clear_child_tid: u64,
 ) -> ThreadEntry {
     let mut entry = ThreadEntry::new(tid, pid, kb_addr);
     entry.frame_buf_addr = frame_buf_addr;
-    entry.extra_tls_vma = extra_tls_vma;
+    entry.tls_vmas = tls_vmas;
     entry.sig_blocked = sig_blocked;
     entry.clear_child_tid = clear_child_tid;
     entry
@@ -218,7 +218,7 @@ pub(crate) async fn finish_single_thread(
     if let Some(fb_addr) = thread_entry.frame_buf_addr {
         free_kernel_vma(os, &mut proc_vm.store, mem, pid, fb_addr, FORK_FRAME_BUF_BYTES)?;
     }
-    if let Some((vma_addr, vma_len)) = thread_entry.extra_tls_vma {
+    for (vma_addr, vma_len) in thread_entry.tls_vmas {
         free_kernel_vma(os, &mut proc_vm.store, mem, pid, vma_addr, vma_len)?;
     }
 

@@ -1,11 +1,6 @@
 {
   "schema_version": 1,
   "known_failures": {
-    "libc-test/functional/dlopen": {
-      "area": "dylink",
-      "issue": "M5-01",
-      "reason": "dlsym(RTLD_DEFAULT, \"main\") and re-open symbol resolution fail in dylink.0 loader"
-    },
     "libc-test/functional/ipc_msg": {
       "area": "ipc",
       "issue": "M6-10",

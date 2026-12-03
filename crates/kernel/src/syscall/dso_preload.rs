@@ -216,8 +216,12 @@ pub fn step_dso_preload(ctx: &mut SyscallCtx<'_>, st: &mut DsoPreloadState) -> A
             let soname = parse_module_soname(&hit.bytes)
                 .unwrap_or_else(|| basename_of(&hit.norm_path).to_string());
             if q.is_dlopen_root {
-                let req_base = basename_of(&q.requested);
-                if st.is_loaded(&hit.norm_path, req_base) {
+                let already = if q.requested.contains('/') {
+                    st.loaded_dsos.iter().any(|(lp, _)| lp == &hit.norm_path)
+                } else {
+                    st.is_loaded(&hit.norm_path, basename_of(&q.requested))
+                };
+                if already {
                     return AsyncFsStep::Ready(Ok(()));
                 }
                 let Ok(dylink) = parse_dylink0(&hit.bytes) else {
@@ -365,10 +369,10 @@ pub fn sys_dlopen(
             Err(e) => return SyscallOutcome::err(e),
         };
         let preload = path.as_deref().and_then(|raw_path| {
-            let base = basename_of(raw_path);
-            if loaded_dsos
-                .iter()
-                .any(|(lp, ls)| lp == raw_path || (!base.is_empty() && ls == base))
+            if !raw_path.contains('/')
+                && loaded_dsos.iter().any(|(lp, ls)| {
+                    basename_of(lp) == raw_path || (!raw_path.is_empty() && ls == raw_path)
+                })
             {
                 return None;
             }

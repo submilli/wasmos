@@ -253,7 +253,7 @@ pub(crate) fn register_pid1(
     let is_dynamic = prepared.spawned.dyn_state.is_some();
     let pid1_loaded_dsos = prepared.loaded_dso_pairs();
     let pid1_fork_info = prepared.spawned.fork_info.clone();
-    let kb_addr = prepared.spawned.kb_addr;
+    let kb_addr = prepared.spawned.thread_ctx.kb_addr();
     let (pid1_vm, pid1_mm) = prepared.into_process_vm(os, 1, init.module.clone());
     os.set_pid1_fork_info(pid1_fork_info.clone());
 

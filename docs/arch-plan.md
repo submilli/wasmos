@@ -168,7 +168,7 @@ Last updated: 2026-12-02. This is the only place status is recorded.
 
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
-| M5-01 | Thread context in the VM | M | Fable 5.2 | M1-08 | `ready` |
+| M5-01 | Thread context in the VM | M | Fable 5.2 | M1-08 | `done` |
 | M5-02 | Futex table | M | Fable 5.2 | M2-01 | `ready` |
 | M5-03 | Signals, complete | L | Fable 5.2 | M0-11, M2-01 | `ready` |
 | M5-04 | Timers | M | Opus 5.5 | M2-04 | `ready` |
@@ -1159,6 +1159,7 @@ Goal: arch §9 and §10, complete and tested.
 Repo: K · Depends: M1-08 · Model: Fable 5.2
 - **Do:** Make the static and dynamic thread context models explicit in the VM layer. Document and test the global swap for dynamic linking. Fix `dylink.0` dynamic TLS allocation/DTV growth and `dlopen`/`dlsym` symbol lookup (`RTLD_DEFAULT` / reopen) uncovered by M0-17 (`libc-test/functional/dlopen`, `tls_align_dlopen`, `tls_init_dlopen`, `libc-test/regression/tls_get_new-dtv`) and remove them from `tests/conformance/known-failures.json`.
 - **Done when:** thread switching has unit tests in both link modes; the four `libc-test` `dlopen`/dynamic-TLS conformance tests pass.
+- **Outcome (2026-12-02):** Replaced the flat `Option`-laden `ThreadVm` / `SpawnedImage` fields with explicit `ThreadLinkMode::{Static, Dynamic}` and `ThreadContext::{Static(StaticThreadContext), Dynamic(DynamicThreadContext)}` in `crates/vm/src/thread_ctx.rs`, documenting and unit-testing both models (`crates/vm/src/thread_ctx_tests.rs`, `crates/vm/tests/thread_context_dylink.rs`): structural no-op switching + `PooledThreadInstance` recycling in static mode, and `env.__stack_pointer`, `submilli.__kernel_block`, per-DSO `__tls_base` + `__wasm_apply_global_tls_relocs`, and cross-DSO `GOT.mem` TLS relocation swapping in dynamic mode. Fixed lazy post-`dlopen` DTV growth (`ensure_thread_tls_allocated`) and `SYS_thread_clone` to honor over-page TLS alignments and track all per-thread TLS VMAs on `ThreadEntry::tls_vmas` so thread exit and `fork` reclaim them without leaks; fixed `dlopen` explicit `'/'` path matching vs SONAME lookup and over-page `mem_align` VMA placement; fixed `dlsym` on `dlopen(NULL, ...)` (`handle == 1`) to search `global_order` (including `RTLD_GLOBAL`-promoted DSOs), resolved Clang `main` mangling (`__original_main` / `__main_argc_argv` / `__main_void`) on the main PIE, preserved canonical static `elem` table slots via `Func::to_raw` (`(void*)fn == dlsym(h, "fn")`) and `dladdr` symbol names, made `dlsym(RTLD_NEXT, ...)` caller-DSO-aware via `WasmBacktrace`, avoided premature reverse-topological direct binding of interposed imports in `batch.rs`, and shimmed `libc.so`'s `dlclose` onto `PendingDlfcn::Close`. Removed `libc-test/functional/dlopen` from `tests/conformance/known-failures.json` (`tls_align_dlopen`, `tls_init_dlopen`, and `tls_get_new-dtv` were already removed in M3-09 and pass alongside `dlopen`).
 
 ### M5-02 · Futex table `M`
 Repo: K · Depends: M2-01 · Model: Fable 5.2

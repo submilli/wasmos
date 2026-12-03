@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use wasmos_abi::DYN_BASE;
+use wasmos_abi::syscalls::LINUX_MODULE;
 use wasmos_kernel::dylink::DylinkMetadata;
 use wasmos_kernel::signal::SIGSEGV;
 use wasmtime::{
@@ -18,7 +19,7 @@ use crate::fault::{
     HostTrap, VmResult, classify_instantiation_error, classify_resource_error,
 };
 use crate::memory::write_guest;
-use crate::state::{DynamicProcessVm, StoreData};
+use crate::state::{DynamicProcessVm, LoadedDso, StoreData};
 
 pub(super) fn is_synthetic_linker_export(name: &str) -> bool {
     matches!(
@@ -175,7 +176,40 @@ pub(super) fn collect_dso_exports(
             _ => {}
         }
     }
+    let has_sys_dlclose = module
+        .imports()
+        .any(|imp| imp.module() == LINUX_MODULE && imp.name() == "SYS_dlclose");
+    if !has_sys_dlclose && exported_funcs.contains_key("__submilli_thread_start") {
+        if let Some((orig_fn, is_weak)) = exported_funcs.get("dlclose").copied() {
+            let shim = crate::linker::make_libc_dlclose_shim(store, orig_fn);
+            exported_funcs.insert("dlclose".to_string(), (shim, is_weak));
+        }
+    }
     (exported_funcs, exported_data)
+}
+
+/// Scans `dso`'s static `elem` segment (`[table_base, table_base + table_size)`) inside `table`
+/// for an existing entry referencing the exact same Wasm function `func`, so `GOT.func` and
+/// `dlsym` preserve canonical C function-pointer identity (`(void*)fn == dlsym(h, "fn")`).
+pub(super) fn find_elem_table_slot(
+    store: &mut Store<StoreData>,
+    table: Table,
+    dso: &LoadedDso,
+    func: Func,
+) -> Option<u64> {
+    if dso.table_size == 0 {
+        return None;
+    }
+    let want_raw = func.to_raw(&mut *store);
+    let end = dso.table_base.saturating_add(dso.table_size);
+    for slot in dso.table_base..end {
+        if let Some(Ref::Func(Some(existing))) = table.get(&mut *store, slot) {
+            if existing.to_raw(&mut *store) == want_raw {
+                return Some(slot);
+            }
+        }
+    }
+    None
 }
 
 pub(super) async fn ensure_func_table_slot(
@@ -185,18 +219,19 @@ pub(super) async fn ensure_func_table_slot(
     sym_name: &str,
     func: Func,
 ) -> VmResult<u64> {
-    if let Some(&existing_slot) = dyn_state
-        .modules
-        .get(def_idx)
-        .and_then(|m| m.func_slots.get(sym_name))
-    {
-        return Ok(existing_slot);
+    let table = dyn_state.indirect_table;
+    if let Some(dso) = dyn_state.modules.get(def_idx) {
+        if let Some(&existing_slot) = dso.func_slots.get(sym_name) {
+            return Ok(existing_slot);
+        }
+        if let Some(elem_slot) = find_elem_table_slot(store, table, dso, func) {
+            return Ok(elem_slot);
+        }
     }
-    if dyn_state.indirect_table.size(&*store) >= DYN_BASE {
+    if table.size(&*store) >= DYN_BASE {
         return Err(GuestFault::enoexec("Indirect function table reached DYN_BASE").into());
     }
-    let slot = dyn_state
-        .indirect_table
+    let slot = table
         .grow(&mut *store, 1, Ref::Func(Some(func)))
         .map_err(classify_resource_error)?;
     if let Some(dso) = dyn_state.modules.get_mut(def_idx) {

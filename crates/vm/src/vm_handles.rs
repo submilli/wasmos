@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 
 use wasmos_hostmem::Reservation;
 use wasmos_kernel::crash::CrashFrame;
-use wasmtime::{Global, Memory};
+use wasmtime::{Global, Memory, Module};
 
 use crate::backtrace::{ProcessBacktraceCache, ProcessModuleEntry};
 use crate::epoch::ActiveSliceState;
@@ -25,6 +25,7 @@ pub(crate) enum PendingDlfcn {
         out_addr: u64,
         err_buf: u64,
         err_cap: u64,
+        caller_modules: Vec<Module>,
     },
     Close {
         handle: i64,

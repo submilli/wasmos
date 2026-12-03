@@ -41,6 +41,7 @@ pub(crate) mod scheduler;
 pub(crate) mod session;
 pub(crate) mod state;
 pub(crate) mod teardown;
+pub mod thread_ctx;
 pub(crate) mod validate;
 pub(crate) mod vm_handles;
 
@@ -69,6 +70,7 @@ pub use module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCacheStats};
 pub use os::{DEFAULT_OS_VCPUS, MAX_OS_VCPUS, Os, WasmOs};
 pub use run_queue::VmRunState;
 pub use state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
+pub use thread_ctx::ThreadLinkMode;
 pub use wasmos_abi::image::ImageFormat;
 pub use wasmos_abi::{DEFAULT_TASK_SIZE, PAGE_SIZE};
 pub use wasmos_kernel::budget::{ChargeError, DEFAULT_MAX_VMAS_PER_OS, VMA_METADATA_BYTES};

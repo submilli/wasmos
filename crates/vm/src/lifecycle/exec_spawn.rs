@@ -102,7 +102,7 @@ pub(crate) async fn exec_replace_process(
     let is_dynamic = prepared.spawned.dyn_state.is_some();
     let new_loaded_dsos = prepared.loaded_dso_pairs();
     let new_fork_info = prepared.spawned.fork_info.clone();
-    let kb_addr = prepared.spawned.kb_addr;
+    let kb_addr = prepared.spawned.thread_ctx.kb_addr();
     let old_mem = old_proc_vm.memory;
     let mut teardown =
         with_os_kernel_and_mem(os, &mut old_proc_vm.store, old_mem, |kernel, slice_mem| {
@@ -171,7 +171,7 @@ pub(crate) async fn exec_replace_process(
 
         let new_mem_id = k.alloc_mem_id();
         let mut main_thread =
-            build_thread_entry(pid, pid, kb_addr, None, None, caller_sig_blocked, 0);
+            build_thread_entry(pid, pid, kb_addr, None, Vec::new(), caller_sig_blocked, 0);
         main_thread.sig_pending = caller_sig_pending;
         k.threads.insert(pid, main_thread);
 
@@ -316,7 +316,7 @@ pub(crate) async fn spawn_new_process(
     let is_dynamic = prepared.spawned.dyn_state.is_some();
     let child_loaded_dsos = prepared.loaded_dso_pairs();
     let child_fork_info = prepared.spawned.fork_info.clone();
-    let kb_addr = prepared.spawned.kb_addr;
+    let kb_addr = prepared.spawned.thread_ctx.kb_addr();
     let (child, mem_id) = {
         let mut k = os.lock_kernel()?;
         (k.alloc_task_id(), k.alloc_mem_id())
@@ -328,7 +328,7 @@ pub(crate) async fn spawn_new_process(
         let displaced = os.sched.insert_parked(child_vm);
         k.threads.insert(
             child,
-            build_thread_entry(child, child, kb_addr, None, None, sig_blocked, 0),
+            build_thread_entry(child, child, kb_addr, None, Vec::new(), sig_blocked, 0),
         );
         k.processes.insert(
             child,

@@ -33,7 +33,6 @@ use wasmtime::FiberStep;
 
 use crate::crash::build_crash_report_from_error;
 use crate::dylink::dlfcn::{handle_dlfcn_request, handle_dlopen_request};
-use crate::dylink::{activate_thread_before_step, save_thread_after_step};
 use crate::epoch::{IDLE_EPOCH_DEADLINE, prepare_step, validate_slice_ticks};
 use crate::error::{GuestFault, KernelBug, KernelError, RunOutput};
 use crate::fault::{
@@ -51,6 +50,7 @@ use crate::os::{Os, WasmOs};
 use crate::process_vm::{PostStep, ProcessVm};
 use crate::run_queue::{OsShutdownGuard, VcpuTaskGuard, VcpuTracker};
 use crate::session::{SessionBootstrap, SessionInit, build_os, collect_run_output, register_pid1};
+use crate::thread_ctx::{activate_thread_before_step, save_thread_after_step};
 
 fn check_preemptive_signal(
     k: &mut KernelState,

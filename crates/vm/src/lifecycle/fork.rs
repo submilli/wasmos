@@ -18,7 +18,7 @@ use wasmos_kernel::mm::{
 };
 use wasmos_kernel::signal::{SIGSEGV, SignalActions};
 use wasmos_kernel::state::{ForkRequest, ProcRunState, ProcessEntry};
-use wasmtime::{Global, Instance, Memory, Module, Store, Val};
+use wasmtime::{Memory, Module, Store, Val};
 
 use super::fork_mem::{
     back_child_private_vmas, copy_private_vmas, finish_child_memory, parent_view,
@@ -42,6 +42,7 @@ use crate::memory::{
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm, ProcessVmParts, ThreadVm, new_process_store};
 use crate::state::{DynamicProcessVm, StoreData};
+use crate::thread_ctx::{DynamicThreadContext, StaticThreadContext, ThreadContext};
 
 struct ParentForkSnapshot {
     wasm_bytes: Arc<[u8]>,
@@ -52,7 +53,7 @@ struct ParentForkSnapshot {
     extra_globals: Vec<(String, SavedGlobalVal)>,
     kb_addr: u64,
     dso_tls_bases: Vec<i64>,
-    extra_tls_vma: Option<(u64, u64)>,
+    tls_vmas: Vec<(u64, u64)>,
     entry_boot_ptr: Option<i64>,
     frame_buf_addr: Option<u64>,
     child_mm: AddressSpace,
@@ -83,23 +84,32 @@ fn snapshot_parent_for_fork(
     calling_tid: i32,
 ) -> Result<ParentForkSnapshot, KernelBug> {
     let parent_pid = parent_vm.pid;
-    let is_dynamic = parent_vm.dyn_state.is_some();
-    let (entry_instance, sp_global, saved_sp, tls_opt, dso_tls_bases, entry_boot_ptr) = {
-        let tv = parent_vm
-            .get_thread(calling_tid)
+    let (sp_i64, tls_i64, extra_globals, dso_tls_bases, entry_boot_ptr, is_dynamic) = {
+        let ProcessVm {
+            store,
+            module,
+            threads,
+            ..
+        } = parent_vm;
+        let tv = threads
+            .get(&calling_tid)
             .ok_or(KernelBug::Invariant("missing calling thread VM on fork"))?;
-        (tv.entry_instance, tv.stack_pointer, tv.saved_sp, tv.tls_base, tv.dso_tls_bases.clone(), tv.entry_boot_ptr)
-    };
-    let sp_i64 = if is_dynamic {
-        saved_sp
-    } else {
-        sp_global.get(&mut parent_vm.store).i64().unwrap_or(0)
-    };
-    let tls_i64 = tls_opt.map(|g| g.get(&mut parent_vm.store).i64().unwrap_or(0));
-    let extra_globals = if is_dynamic {
-        Vec::new()
-    } else {
-        snapshot_mutable_globals(&mut parent_vm.store, &parent_vm.module, &entry_instance)
+        match &tv.ctx {
+            ThreadContext::Static(sctx) => {
+                let sp = sctx.read_sp(store);
+                let tls = sctx.read_tls_base(store);
+                let extra = snapshot_mutable_globals(store, module, &sctx.instance);
+                (sp, Some(tls), extra, Vec::new(), tv.entry_boot_ptr, false)
+            }
+            ThreadContext::Dynamic(dctx) => (
+                dctx.saved_sp,
+                None,
+                Vec::new(),
+                dctx.dso_tls_bases.clone(),
+                tv.entry_boot_ptr,
+                true,
+            ),
+        }
     };
     let dyn_snap = if is_dynamic {
         Some(snapshot_parent_dyn_state(parent_vm)?)
@@ -136,7 +146,7 @@ fn snapshot_parent_for_fork(
             if let Some(fb_addr) = sib.frame_buf_addr {
                 dead_sibling_regions.push((fb_addr, FORK_FRAME_BUF_BYTES));
             }
-            if let Some((vma_addr, vma_len)) = sib.extra_tls_vma {
+            for &(vma_addr, vma_len) in &sib.tls_vmas {
                 dead_sibling_regions.push((vma_addr, vma_len));
             }
         }
@@ -152,7 +162,7 @@ fn snapshot_parent_for_fork(
         extra_globals,
         kb_addr: calling_kb_addr,
         dso_tls_bases,
-        extra_tls_vma: t.extra_tls_vma,
+        tls_vmas: t.tls_vmas.clone(),
         entry_boot_ptr,
         frame_buf_addr: t.frame_buf_addr,
         child_mm: fork_mm.child_mm,
@@ -185,7 +195,7 @@ fn spawn_parent_rewind_fiber(parent_vm: &mut ProcessVm, calling_tid: i32) -> VmR
         let tv = parent_vm
             .get_thread(calling_tid)
             .ok_or(KernelBug::Invariant("missing calling thread VM on fork"))?;
-        (tv.entry_instance, tv.entry_boot_ptr)
+        (tv.ctx.entry_instance(), tv.entry_boot_ptr)
     };
     spawn_entry_fiber(&mut parent_vm.store, &entry_instance, entry_boot_ptr)
 }
@@ -195,12 +205,8 @@ struct ChildForkHandles {
     child_store: Store<StoreData>,
     child_mem: Memory,
     child_fiber: u64,
-    child_entry_instance: Instance,
-    child_kb_global: Option<Global>,
-    child_tls_base: Option<Global>,
-    child_sp: Global,
-    child_dso_tls_bases: Vec<i64>,
-    child_extra_tls_vma: Option<(u64, u64)>,
+    child_ctx: ThreadContext,
+    child_tls_vmas: Vec<(u64, u64)>,
     child_dyn_state: Option<DynamicProcessVm>,
 }
 
@@ -245,7 +251,6 @@ async fn build_fork_child(
         })?;
         finalize_dynamic_child_tls(&mut child_store, &child_dyn, &snap.dso_tls_bases).await?;
         finish_child_memory(&mut child_store, child_mem, snap.child_mm.null_page(), &snap.copy_vmas, &snap.zero_vmas)?;
-        let child_sp = child_dyn.stack_pointer;
         let (child_entry_instance, child_fiber) =
             spawn_dynamic_entry_fiber(&mut child_store, &child_dyn, snap.entry_boot_ptr)?;
         set_rewind_result(&mut child_store, child_mem, snap.kb_addr, 0)?;
@@ -254,12 +259,13 @@ async fn build_fork_child(
             child_store,
             child_mem,
             child_fiber,
-            child_entry_instance,
-            child_kb_global: None,
-            child_tls_base: None,
-            child_sp,
-            child_dso_tls_bases: snap.dso_tls_bases.clone(),
-            child_extra_tls_vma: snap.extra_tls_vma,
+            child_ctx: ThreadContext::Dynamic(DynamicThreadContext {
+                entry_instance: child_entry_instance,
+                saved_sp: snap.sp_i64,
+                kb_addr: snap.kb_addr,
+                dso_tls_bases: snap.dso_tls_bases.clone(),
+            }),
+            child_tls_vmas: snap.tls_vmas.clone(),
             child_dyn_state: Some(child_dyn),
         })
     } else {
@@ -293,12 +299,14 @@ async fn build_fork_child(
             child_store,
             child_mem,
             child_fiber,
-            child_entry_instance: child_instance,
-            child_kb_global,
-            child_tls_base: Some(child_tls),
-            child_sp,
-            child_dso_tls_bases: Vec::new(),
-            child_extra_tls_vma: None,
+            child_ctx: ThreadContext::Static(StaticThreadContext {
+                instance: child_instance,
+                stack_pointer: child_sp,
+                tls_base: child_tls,
+                kb_global: child_kb_global,
+                kb_addr: snap.kb_addr,
+            }),
+            child_tls_vmas: Vec::new(),
             child_dyn_state: None,
         })
     }
@@ -370,7 +378,7 @@ pub(crate) async fn clone_forked_process(
     };
 
     parent_vm.update_thread_rewind(parent_tid, parent_fiber_id, snap.sp_i64);
-    let (kb_addr, sp_i64, entry_boot_ptr) = (snap.kb_addr, snap.sp_i64, snap.entry_boot_ptr);
+    let (kb_addr, entry_boot_ptr) = (snap.kb_addr, snap.entry_boot_ptr);
     let child_module = snap.module.clone();
     let (child_pid, child_mem_id) = {
         let mut k = os.lock_kernel()?;
@@ -392,13 +400,8 @@ pub(crate) async fn clone_forked_process(
         child_pid,
         ThreadVm {
             fiber_id: Some(child.child_fiber),
-            entry_instance: child.child_entry_instance,
-            kb_global: child.child_kb_global,
             entry_boot_ptr,
-            tls_base: child.child_tls_base,
-            stack_pointer: child.child_sp,
-            saved_sp: sp_i64,
-            dso_tls_bases: child.child_dso_tls_bases,
+            ctx: child.child_ctx,
         },
     );
 
@@ -424,7 +427,7 @@ pub(crate) async fn clone_forked_process(
             child_pid,
             kb_addr,
             snap.frame_buf_addr,
-            child.child_extra_tls_vma,
+            child.child_tls_vmas,
             snap.sig_blocked,
             req.clear_child_tid,
         );
