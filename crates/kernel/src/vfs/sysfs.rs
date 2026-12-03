@@ -80,8 +80,11 @@ impl SysFs {
                 de(hash_ino("/sys/fs/cgroup/memory.max"), DT_REG, "memory.max"),
                 de(hash_ino("/sys/fs/cgroup/memory.current"), DT_REG, "memory.current"),
                 de(hash_ino("/sys/fs/cgroup/memory.events"), DT_REG, "memory.events"),
+                de(hash_ino("/sys/fs/cgroup/pids.max"), DT_REG, "pids.max"),
+                de(hash_ino("/sys/fs/cgroup/pids.current"), DT_REG, "pids.current"),
+                de(hash_ino("/sys/fs/cgroup/pids.events"), DT_REG, "pids.events"),
             ])),
-            "/sys/fs/cgroup/cgroup.controllers" => Ok(ProcNode::File(b"cpu memory\n".to_vec())),
+            "/sys/fs/cgroup/cgroup.controllers" => Ok(ProcNode::File(b"cpu memory pids\n".to_vec())),
             "/sys/fs/cgroup/cpu.max" => Ok(ProcNode::File(format_cpu_max(nr))),
             "/sys/fs/cgroup/memory.max" => {
                 Ok(ProcNode::File(format!("{}\n", view.mem_total_bytes).into_bytes()))
@@ -93,6 +96,15 @@ impl SysFs {
                 view.mem_oom_count,
                 view.mem_oom_kill_count,
             ))),
+            "/sys/fs/cgroup/pids.max" => {
+                Ok(ProcNode::File(format!("{}\n", view.pids_max).into_bytes()))
+            }
+            "/sys/fs/cgroup/pids.current" => {
+                Ok(ProcNode::File(format!("{}\n", view.pids_current).into_bytes()))
+            }
+            "/sys/fs/cgroup/pids.events" => {
+                Ok(ProcNode::File(format!("max {}\n", view.pids_max_events).into_bytes()))
+            }
             "/sys/devices" => Ok(ProcNode::Dir(vec![
                 de(hash_ino("/sys/devices"), DT_DIR, "."),
                 de(hash_ino("/sys"), DT_DIR, ".."),
@@ -209,6 +221,9 @@ mod tests {
             mem_used_bytes: 0,
             mem_oom_count: 0,
             mem_oom_kill_count: 0,
+            pids_max: crate::state::DEFAULT_PIDS_MAX,
+            pids_current: 1,
+            pids_max_events: 0,
             uptime_secs: 0,
             procs: BTreeMap::new(),
         }
@@ -221,8 +236,11 @@ mod tests {
         assert_eq!(vfs.read_all("/sys/fs/cgroup/cpu.max", &v1), Ok(b"100000 100000\n".to_vec()));
         assert_eq!(
             vfs.read_all("/sys/fs/cgroup/cgroup.controllers", &v1),
-            Ok(b"cpu memory\n".to_vec())
+            Ok(b"cpu memory pids\n".to_vec())
         );
+        assert_eq!(vfs.read_all("/sys/fs/cgroup/pids.max", &v1), Ok(b"4096\n".to_vec()));
+        assert_eq!(vfs.read_all("/sys/fs/cgroup/pids.current", &v1), Ok(b"1\n".to_vec()));
+        assert_eq!(vfs.read_all("/sys/fs/cgroup/pids.events", &v1), Ok(b"max 0\n".to_vec()));
         assert_eq!(
             vfs.read_all("/sys/fs/cgroup/memory.max", &v1),
             Ok(format!("{}\n", 64_u64 << 20).into_bytes())

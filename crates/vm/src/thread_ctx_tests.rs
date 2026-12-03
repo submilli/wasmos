@@ -320,7 +320,7 @@ fn static_thread_context_isolates_per_thread_globals_and_pools_exited_instances(
         proc_vm.insert_thread(
             2,
             ThreadVm {
-                fiber_id: None,
+                fiber: None,
                 entry_boot_ptr: None,
                 ctx: ThreadContext::Static(StaticThreadContext {
                     instance: inst2,
@@ -391,7 +391,7 @@ fn dynamic_thread_context_swaps_globals_and_lazily_grows_over_aligned_dtv() {
         proc_vm.insert_thread(
             2,
             ThreadVm {
-                fiber_id: None,
+                fiber: None,
                 entry_boot_ptr: None,
                 ctx: ThreadContext::Dynamic(DynamicThreadContext {
                     entry_instance: entry_inst,

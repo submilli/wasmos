@@ -47,7 +47,7 @@ use crate::lifecycle::{
 };
 use crate::loader::spawn_image_into_new_store;
 use crate::os::{Os, WasmOs};
-use crate::process_vm::{PostStep, ProcessVm};
+use crate::process_vm::{ChargedFiber, PostStep, ProcessVm};
 use crate::run_queue::{OsShutdownGuard, VcpuTaskGuard, VcpuTracker};
 use crate::session::{SessionBootstrap, SessionInit, build_os, collect_run_output, register_pid1};
 use crate::thread_ctx::{activate_thread_before_step, save_thread_after_step};
@@ -171,7 +171,10 @@ async fn run_process_vm_step(
         return Ok(PostStep::Keep(proc_vm));
     }
 
-    let Some(fiber_id) = proc_vm.get_thread(tid).and_then(|tv| tv.fiber_id) else {
+    let Some(fiber_id) = proc_vm
+        .get_thread(tid)
+        .and_then(|tv| tv.fiber.as_ref().map(ChargedFiber::id))
+    else {
         return Ok(PostStep::Keep(proc_vm));
     };
     match activate_thread_before_step(os, &mut proc_vm, tid).await {
@@ -237,11 +240,11 @@ async fn handle_post_step(
         }
     }
 
-    if matches!(step_res, Ok(FiberStep::Completed) | Err(_)) {
-        if let Some(tv) = proc_vm.get_thread_mut(tid) {
-            tv.fiber_id = None;
-        }
-    }
+    let mut completed_fiber = if matches!(step_res, Ok(FiberStep::Completed) | Err(_)) {
+        proc_vm.get_thread_mut(tid).and_then(|tv| tv.fiber.take())
+    } else {
+        None
+    };
     let dlfcn_req = os.take_pending_dlfcn(tid);
     let (group_exit, thread_exit, exec_req, dlopen_req, clone_req, fork_req, spawn_req) = {
         let mut k = os.lock_kernel()?;
@@ -270,6 +273,9 @@ async fn handle_post_step(
         );
         (g_exit, t_exit, e_req, dl_req, c_req, f_req, s_req)
     };
+    if fork_req.is_none() {
+        completed_fiber = None;
+    }
 
     if let Some(req) = spawn_req {
         if step_res.is_ok() && group_exit.is_none() && thread_exit.is_none() && exec_req.is_none() {
@@ -314,7 +320,8 @@ async fn handle_post_step(
         }
     }
     if let Some(f_req) = fork_req {
-        return clone_forked_process(os, proc_vm, tid, f_req).await;
+        let guard = completed_fiber.map(ChargedFiber::into_guard);
+        return clone_forked_process(os, proc_vm, tid, f_req, guard).await;
     }
 
     match step_res {
@@ -479,6 +486,12 @@ impl WasmOs {
                     "OS vCPU count (`vcpus`) must be within 1..={}",
                     crate::os::MAX_OS_VCPUS
                 ),
+            )));
+        }
+        if self.pids_max == 0 {
+            return Err(KernelError::Guest(GuestFault::invalid_binary(
+                Errno::Einval,
+                "OS task limit (`pids_max`) must be at least 1",
             )));
         }
         validate_slice_ticks(self.slice_ticks)?;

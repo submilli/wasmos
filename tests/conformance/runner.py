@@ -394,7 +394,12 @@ def expand_discovered_cases(
                 discovered.append(
                     {
                         "id": f"libc-test/{raw_id}",
-                        "argv": [str(item["binary"])],
+                        "argv": [
+                            "/usr/libexec/libc-test/common/runtest",
+                            "-t",
+                            str(max(1, int(timeout))),
+                            str(item["binary"]),
+                        ],
                         "workdir": "/usr/libexec/libc-test",
                         "env": [
                             "PATH=/usr/bin:/bin",

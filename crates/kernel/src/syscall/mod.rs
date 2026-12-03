@@ -45,6 +45,8 @@ mod signal_complete_tests;
 #[cfg(test)]
 mod thread_exit_tests;
 #[cfg(test)]
+mod thread_limits_tests;
+#[cfg(test)]
 mod timers_tests;
 
 pub use self::dispatch::{SyscallHandler, lookup_import_handler, lookup_nr_handler, resolve_syscall};

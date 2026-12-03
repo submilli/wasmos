@@ -71,6 +71,9 @@ pub struct ProcView {
     pub mem_used_bytes: u64,
     pub mem_oom_count: u64,
     pub mem_oom_kill_count: u64,
+    pub pids_max: u64,
+    pub pids_current: u64,
+    pub pids_max_events: u64,
     pub uptime_secs: u64,
     pub procs: BTreeMap<i32, ProcEntrySnapshot>,
 }

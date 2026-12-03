@@ -316,7 +316,7 @@ fn dynamic_fork_enomem_rewinds_parent_and_subsequent_fork_succeeds() {
     base.insert_file("/usr/lib/libstate.so", 0o755, lib.encode());
     base.insert_file("/usr/bin/dyn_oom_fork", 0o755, pie.encode());
 
-    let os = WasmOs::new(12 << 20)
+    let os = WasmOs::new(20 << 20)
         .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
         .with_oom_policy(OomPolicy::Fail);
     let cfg = VmRunConfig {

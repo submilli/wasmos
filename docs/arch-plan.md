@@ -174,7 +174,7 @@ Last updated: 2026-12-03. This is the only place status is recorded.
 | M5-04 | Timers | M | Opus 5.5 | M2-04 | `done` |
 | M5-05 | Thread exit paths | S | Opus 5.5 | M2-03 | `doing` (kernel done; `pthread_cond_wait-cancel_ignored` needs `T`/`P` musl fix) |
 | M5-06 | CPU time | S | Opus 5.5 | M2-11 | `done` |
-| M5-07 | Thread limits | S | Opus 5.5 | M3-05 | `ready` |
+| M5-07 | Thread limits | S | Opus 5.5 | M3-05 | `done` |
 | M5-08 | Thread conformance | M | Opus 5.5 | M5-02, M5-03 | `ready` |
 | M5-09 | Poll overhead | S | Opus 5.5 | M0-20 | `ready` |
 
@@ -1361,6 +1361,7 @@ Repo: K · Depends: M2-11 · Model: Opus 5.5
 Repo: K · Depends: M3-05 · Model: Opus 5.5
 - **Do:** Count threads in `pids.max`. Enforce `RLIMIT_NPROC` on `fork` and thread creation. Make the fiber stack size a Host setting and charge it. Clear `libc-test/regression/daemon-failure` from `tests/conformance/known-failures.json`.
 - **Done when:** a thread bomb ends in `EAGAIN`; `libc-test/regression/daemon-failure` passes.
+- **Outcome (2026-12-03):** Added `RLIMIT_NPROC` (`crates/abi/src/linux.rs`), per-OS `pids_max` (`DEFAULT_PIDS_MAX = 4096`) / `pids_max_events` and per-process `rlim_nproc` (`crates/kernel/src/state.rs`), `KernelState::task_count` (counting live threads + unreaped zombies) and `KernelState::check_task_limits` enforcing both `pids.max` and `RLIMIT_NPROC` across `SYS_fork`/`SYS_clone`/`SYS_clone3`, `SYS_thread_clone`, and `SYS_spawn` (`crates/kernel/src/syscall/{process,time_sys,spawn_actions,spawn_async}.rs`) plus commit-time re-checks and `CLONE_{PARENT,CHILD}_SETTID` rollback in VM lifecycle paths (`crates/vm/src/lifecycle/{threads,fork,exec_spawn}.rs`). Exposed `/sys/fs/cgroup/pids.{max,current,events}` and the `pids` controller in `/sys/fs/cgroup/cgroup.controllers` (`crates/kernel/src/vfs/{dev_proc,sysfs}.rs`, `crates/kernel/src/fd/mod.rs`), added `WasmOs::with_pids_max` (`crates/vm/src/os.rs`), and added `HostConfig` / `Host::from_config` / `Host::with_fiber_stack_size` (`crates/vm/src/{host,host_config}.rs`, default `4 MiB`, min `256 KiB`, page-aligned). Wrapped every live Wasmtime task fiber in RAII `ChargedFiber` (`crates/vm/src/{process_vm,loader,scheduler}.rs`, `crates/vm/src/lifecycle/{threads,fork}.rs`) charging `fiber_stack_size` against `MemoryBudget`, including fiber stacks in `OomDiagnosis` (`crates/kernel/src/oom.rs`), and releasing immediately on thread/process exit. Updated `tests/conformance/runner.py` to execute discovered `libc-test` binaries under upstream `/usr/libexec/libc-test/common/runtest` (so tests do not run as PID 1, where `daemon-failure`'s `getppid() == 1` check falsely fires even when `daemon()` fails cleanly), and cleared both `libc-test/regression/daemon-failure` and `libc-test/regression/pthread_atfork-errno-clobber` from `tests/conformance/known-failures.json`. Verified with engine-free unit tests (`crates/kernel/src/syscall/thread_limits_tests.rs`), end-to-end VM tests (`crates/vm/tests/thread_limits.rs`), clippy, fixture checks, the core conformance suite (43 passed), and the full `libc-test` suite (130 passed, 0 failed, 14 xfail, 0 xpass).
 
 ### M5-08 · Thread conformance `M`
 Repo: K, P · Depends: M5-02, M5-03 · Model: Opus 5.5

@@ -42,7 +42,7 @@ fn assert_zero_after_run(os: &WasmOs) {
 
 #[test]
 fn kill_os_memory_hog_ends_as_oom_killed_with_diagnosis_and_returns_budget_to_zero() {
-    let limit = 4 << 20; // 4 MiB
+    let limit = 8 << 20; // 8 MiB (4 MiB fiber stack + ~4 MiB mmap headroom)
     let os = WasmOs::new(limit).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
     assert_eq!(os.oom_policy(), OomPolicy::KillOs);
 
@@ -98,7 +98,7 @@ fn kill_os_memory_hog_ends_as_oom_killed_with_diagnosis_and_returns_budget_to_ze
 
 #[test]
 fn fail_policy_returns_enomem_exposes_oom_counter_in_cgroup_and_continues() {
-    let limit = 4 << 20; // 4 MiB
+    let limit = 8 << 20; // 8 MiB (4 MiB fiber stack + ~4 MiB mmap headroom)
     let os = WasmOs::new(limit)
         .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
         .with_oom_policy(OomPolicy::Fail);
@@ -203,18 +203,18 @@ fn fail_policy_returns_enomem_exposes_oom_counter_in_cgroup_and_continues() {
     assert_eq!(out.exit_code, 0);
     assert!(out.oom_count >= 1);
     let txt = String::from_utf8(out.stdout).unwrap_or_default();
-    assert!(txt.contains("cpu memory\n"), "controllers missing memory: {txt}");
+    assert!(txt.contains("cpu memory pids\n"), "controllers missing memory/pids: {txt}");
     assert!(txt.contains(&format!("{limit}\n")), "memory.max missing: {txt}");
     assert!(txt.contains("oom 1\n"), "memory.events missing oom 1: {txt}");
     assert!(txt.contains("oom_kill 0\n"), "memory.events should have oom_kill 0: {txt}");
-    assert!(txt.contains("MemTotal:           4096 kB"), "meminfo MemTotal: {txt}");
-    assert!(txt.contains("CommitLimit:        4096 kB"), "meminfo CommitLimit: {txt}");
+    assert!(txt.contains("MemTotal:           8192 kB"), "meminfo MemTotal: {txt}");
+    assert!(txt.contains("CommitLimit:        8192 kB"), "meminfo CommitLimit: {txt}");
     assert_zero_after_run(&os);
 }
 
 #[test]
 fn oversize_request_free_prot_none_and_tmpfs_enospc_do_not_kill_os() {
-    let limit = 4 << 20; // 4 MiB under default KillOs
+    let limit = 8 << 20; // 8 MiB under default KillOs
     let os = WasmOs::new(limit).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
 
     let mut p = WasmProg::new().with_mem_pages(4);
@@ -391,7 +391,7 @@ fn sparse_task_size_bound_and_vma_cap_return_enomem_without_killing_os() {
 
 #[test]
 fn kill_os_ends_os_when_fork_crosses_limit_with_diagnosis() {
-    let limit = 4 << 20; // 4 MiB under default KillOs
+    let limit = 8 << 20; // 8 MiB under default KillOs (parent + 2 MiB mmap + 4 MiB fiber fits once)
     let os = WasmOs::new(limit).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
 
     let mut p = WasmProg::new()

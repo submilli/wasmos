@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tokio::runtime::{Handle, Runtime};
-use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, PAGE_SIZE, TargetHeader};
+use wasmos_abi::{DEFAULT_TASK_SIZE, TargetHeader};
 use wasmos_hostmem::{HostMemoryCreator, ReservationRegistry};
 use wasmtime::{
     Config, Engine, Linker, MemoryCreator, Module, ModuleVersionStrategy, WasmBacktraceDetails,
@@ -32,14 +32,16 @@ use crate::disk_cache::{
 };
 use crate::disk_store::DiskModuleCache;
 use crate::epoch::{DEFAULT_EPOCH_TICK_INTERVAL, EpochRunGuard, EpochTicker};
-use crate::error::{GuestFault, KernelBug, KernelError};
+use crate::error::{KernelBug, KernelError};
 use crate::fault::VmResult;
+pub use crate::host_config::{
+    DEFAULT_FIBER_STACK_SIZE, HostConfig, MIN_FIBER_STACK_SIZE, default_worker_count,
+};
+use crate::host_config::{max_wasm_stack_for_fiber, validate_host_config};
 use crate::linker::build_shared_linker;
 use crate::module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCache, ModuleCacheStats};
 use crate::state::StoreData;
 
-const ENGINE_MAX_WASM_STACK: usize = 8 << 20;
-const ENGINE_ASYNC_STACK_SIZE: usize = 16 << 20;
 const ENGINE_GC_HEAP_RESERVATION: u64 = 512 << 20;
 
 thread_local! {
@@ -74,15 +76,6 @@ pub(crate) fn is_in_host_worker() -> bool {
     HOST_WORKER_POLL_DEPTH.with(|d| d.load(Ordering::Relaxed) > 0)
 }
 
-/// Default [`Host`] worker-pool thread count (`available_parallelism`, at least `2`).
-#[must_use]
-pub fn default_worker_count() -> usize {
-    std::thread::available_parallelism()
-        .map(NonZeroUsize::get)
-        .unwrap_or(4)
-        .max(2)
-}
-
 /// Process-wide host runtime shared across every [`crate::Os`] (`docs/arch.md` §1, §3.2, §3.4,
 /// §4.2).
 ///
@@ -93,6 +86,7 @@ pub struct Host {
     engine: Engine,
     address_spaces: Arc<ReservationRegistry>,
     task_size: u64,
+    fiber_stack_size: usize,
     workers: usize,
     worker_handle: Handle,
     worker_pool: Option<Runtime>,
@@ -200,6 +194,20 @@ impl Host {
         )
     }
 
+    /// Creates a [`Host`] from an explicit [`HostConfig`].
+    pub fn from_config(config: HostConfig<'_>) -> Result<Self, KernelError> {
+        let version = cache_module_version();
+        Self::build(config, &version, DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES)
+    }
+
+    /// Creates a [`Host`] with an explicit per-thread host fiber stack size (`docs/arch.md` §9.5).
+    pub fn with_fiber_stack_size(fiber_stack_size: usize) -> Result<Self, KernelError> {
+        Self::from_config(HostConfig {
+            fiber_stack_size,
+            ..HostConfig::default()
+        })
+    }
+
     /// Creates a [`Host`] with an explicit epoch-ticker interval (`tick_interval`), worker-pool
     /// size (`workers`), per-process `task_size_bytes`, in-memory `module_cache_bytes`, and
     /// optional on-disk cache (`docs/arch.md` §4.5, §13.1; `docs/arch-plan.md` M2-06).
@@ -210,16 +218,14 @@ impl Host {
         workers: usize,
         tick_interval: Duration,
     ) -> Result<Self, KernelError> {
-        let version = cache_module_version();
-        Self::build(
+        Self::from_config(HostConfig {
             cache_dir,
             module_cache_bytes,
-            task_size_bytes,
+            task_size: task_size_bytes,
             workers,
-            tick_interval,
-            &version,
-            DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES,
-        )
+            epoch_tick_interval: tick_interval,
+            fiber_stack_size: DEFAULT_FIBER_STACK_SIZE,
+        })
     }
 
     #[cfg(test)]
@@ -231,43 +237,31 @@ impl Host {
         disk_cache_max_bytes: u64,
     ) -> Result<Self, KernelError> {
         Self::build(
-            cache_dir,
-            module_cache_bytes,
-            task_size_bytes,
-            default_worker_count(),
-            DEFAULT_EPOCH_TICK_INTERVAL,
+            HostConfig {
+                cache_dir,
+                module_cache_bytes,
+                task_size: task_size_bytes,
+                ..HostConfig::default()
+            },
             module_version,
             disk_cache_max_bytes,
         )
     }
 
     fn build(
-        cache_dir: Option<&Path>,
-        module_cache_bytes: usize,
-        task_size_bytes: u64,
-        workers: usize,
-        tick_interval: Duration,
+        config: HostConfig<'_>,
         module_version: &str,
         disk_cache_max_bytes: u64,
     ) -> Result<Self, KernelError> {
-        if workers == 0 {
-            return Err(KernelError::Guest(GuestFault::invalid_binary(
-                Errno::Einval,
-                "Host worker pool size (`workers`) must be at least 1",
-            )));
-        }
-        if tick_interval.is_zero() {
-            return Err(KernelError::Guest(GuestFault::invalid_binary(
-                Errno::Einval,
-                "Host epoch tick interval must be non-zero",
-            )));
-        }
-        if task_size_bytes < PAGE_SIZE || (task_size_bytes & PAGE_SIZE.saturating_sub(1)) != 0 {
-            return Err(KernelError::Guest(GuestFault::invalid_binary(
-                Errno::Einval,
-                format!("task_size ({task_size_bytes} bytes) must be a non-zero multiple of {PAGE_SIZE}"),
-            )));
-        }
+        validate_host_config(&config)?;
+        let HostConfig {
+            cache_dir,
+            module_cache_bytes,
+            task_size: task_size_bytes,
+            workers,
+            epoch_tick_interval: tick_interval,
+            fiber_stack_size,
+        } = config;
 
         let spawned_threads = Arc::new(AtomicUsize::new(0));
         let worker_pool = tokio::runtime::Builder::new_multi_thread()
@@ -299,8 +293,8 @@ impl Host {
         cfg.epoch_interruption(true);
         cfg.wasm_backtrace_details(WasmBacktraceDetails::Enable);
         cfg.wasm_backtrace_max_frames(NonZeroUsize::new(ENGINE_BACKTRACE_MAX_FRAMES));
-        cfg.max_wasm_stack(ENGINE_MAX_WASM_STACK);
-        cfg.async_stack_size(ENGINE_ASYNC_STACK_SIZE);
+        cfg.max_wasm_stack(max_wasm_stack_for_fiber(fiber_stack_size));
+        cfg.async_stack_size(fiber_stack_size);
         cfg.memory_reservation(task_size_bytes);
         cfg.memory_may_move(false);
         // Every linear memory is a `hostmem` reservation in which the engine commits nothing:
@@ -347,6 +341,7 @@ impl Host {
             engine,
             address_spaces,
             task_size: task_size_bytes,
+            fiber_stack_size,
             workers,
             worker_handle,
             worker_pool: Some(worker_pool),
@@ -362,6 +357,18 @@ impl Host {
     #[must_use]
     pub const fn task_size(&self) -> u64 {
         self.task_size
+    }
+
+    /// Returns the configured per-thread host fiber stack size in bytes (`docs/arch.md` §9.5).
+    #[must_use]
+    pub const fn fiber_stack_size(&self) -> usize {
+        self.fiber_stack_size
+    }
+
+    /// Returns the Wasm value-stack budget inside each fiber stack.
+    #[must_use]
+    pub const fn max_wasm_stack(&self) -> usize {
+        max_wasm_stack_for_fiber(self.fiber_stack_size)
     }
 
     /// The `hostmem` reservations behind the linear memories this [`Host`]'s engine holds

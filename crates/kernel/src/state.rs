@@ -41,12 +41,18 @@ pub use crate::sched::{ProcRunState, ThreadState, TimerHeap, VmSchedHook};
 #[allow(unused_imports)]
 pub use crate::sync::{FutexKey, FutexTable, FutexWaiter};
 
+/// Default per-OS maximum number of live processes and threads (`pids.max`, `docs/arch.md` §6.5,
+/// §9.6, §12.2).
+pub const DEFAULT_PIDS_MAX: u64 = 4_096;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadCloneRequest {
     pub child_tid: i32,
     pub sp: u64,
     pub boot_ptr: i64,
     pub clear_child_tid: u64,
+    pub rollback_ptid: Option<(u64, i32)>,
+    pub rollback_ctid: Option<(u64, i32)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,6 +80,7 @@ pub struct SpawnRequest {
     pub image: ExecRequest,
     pub fds: BTreeMap<i32, FdEntry>,
     pub rlim_nofile: (u64, u64),
+    pub rlim_nproc: (u64, u64),
     pub rlim_sigpending: (u64, u64),
     pub cwd: String,
     pub umask: u32,
@@ -208,6 +215,7 @@ pub struct ProcessEntry {
     pub mm: AddressSpace,
     pub fds: BTreeMap<i32, FdEntry>,
     pub rlim_nofile: (u64, u64),
+    pub rlim_nproc: (u64, u64),
     pub rlim_sigpending: (u64, u64),
     pub cwd: String,
     pub umask: u32,
@@ -229,6 +237,7 @@ pub struct ProcessEntry {
 
 impl ProcessEntry {
     pub const DEFAULT_RLIMIT_NOFILE: (u64, u64) = (1024, 1024);
+    pub const DEFAULT_RLIMIT_NPROC: (u64, u64) = (DEFAULT_PIDS_MAX, DEFAULT_PIDS_MAX);
     pub const DEFAULT_RLIMIT_SIGPENDING: (u64, u64) = DEFAULT_RLIMIT_SIGPENDING;
 
     #[must_use]
@@ -252,6 +261,9 @@ impl ProcessEntry {
 pub struct KernelState {
     pub budget: Arc<MemoryBudget>,
     pub vcpu_count: usize,
+    pub pids_max: u64,
+    pub pids_max_events: u64,
+    pub fiber_stack_bytes: u64,
     pub boot_instant: Instant,
     pub clock: Arc<dyn crate::clock::Clock>,
     pub vfs: Vfs,
@@ -354,6 +366,28 @@ impl KernelState {
             let n = self.threads.get(tid).map_or(0, |t| t.sig_pending.queued_len());
             acc.saturating_add(n)
         })
+    }
+
+    /// Current task count counted toward `pids.max` and `RLIMIT_NPROC`: all live threads
+    /// across all processes plus unreaped zombie processes (`docs/arch.md` §6.5, §9.6).
+    #[must_use]
+    pub fn task_count(&self) -> u64 {
+        u64::try_from(self.threads.len().saturating_add(self.zombies.len())).unwrap_or(u64::MAX)
+    }
+
+    /// Enforces the per-OS `pids.max` ceiling and `pid`'s soft `RLIMIT_NPROC` before creating
+    /// a new process or thread (`fork`, `clone`, `clone3`, `SYS_spawn`, `SYS_thread_clone`).
+    pub fn check_task_limits(&mut self, pid: i32) -> Result<(), Errno> {
+        let current = self.task_count();
+        if current >= self.pids_max {
+            self.pids_max_events = self.pids_max_events.saturating_add(1);
+            return Err(Errno::Eagain);
+        }
+        let rlim_cur = self.processes.get(&pid).ok_or(Errno::Esrch)?.rlim_nproc.0;
+        if current >= rlim_cur {
+            return Err(Errno::Eagain);
+        }
+        Ok(())
     }
 }
 

@@ -232,9 +232,9 @@
       "argv": [
         "/bin/sh",
         "-c",
-        "cat /sys/fs/cgroup/cgroup.controllers && mmax=$(cat /sys/fs/cgroup/memory.max) && mcur=$(cat /sys/fs/cgroup/memory.current) && test \"$mmax\" -gt 0 && test \"$mcur\" -gt 0 && test \"$mcur\" -lt \"$mmax\" && grep -q '^oom 0$' /sys/fs/cgroup/memory.events && grep -q '^oom_kill 0$' /sys/fs/cgroup/memory.events && grep -q '^CommitLimit:' /proc/meminfo && grep -q '^Committed_AS:' /proc/meminfo && echo mem_ok"
+        "cat /sys/fs/cgroup/cgroup.controllers && mmax=$(cat /sys/fs/cgroup/memory.max) && mcur=$(cat /sys/fs/cgroup/memory.current) && pmax=$(cat /sys/fs/cgroup/pids.max) && pcur=$(cat /sys/fs/cgroup/pids.current) && test \"$mmax\" -gt 0 && test \"$mcur\" -gt 0 && test \"$mcur\" -lt \"$mmax\" && test \"$pmax\" -gt 0 && test \"$pcur\" -ge 1 && grep -q '^oom 0$' /sys/fs/cgroup/memory.events && grep -q '^oom_kill 0$' /sys/fs/cgroup/memory.events && grep -q '^max 0$' /sys/fs/cgroup/pids.events && grep -q '^CommitLimit:' /proc/meminfo && grep -q '^Committed_AS:' /proc/meminfo && echo mem_ok"
       ],
-      "expected_stdout": "cpu memory\nmem_ok\n",
+      "expected_stdout": "cpu memory pids\nmem_ok\n",
       "expected_status": 0
     },
     {

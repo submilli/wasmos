@@ -157,6 +157,9 @@ mod tests {
                 mem_used_bytes: 0,
                 mem_oom_count: 0,
                 mem_oom_kill_count: 0,
+                pids_max: wasmos_kernel::state::DEFAULT_PIDS_MAX,
+                pids_current: 1,
+                pids_max_events: 0,
                 uptime_secs: 0,
                 procs: BTreeMap::new(),
             };

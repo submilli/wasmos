@@ -42,6 +42,9 @@ fn empty_proc_view() -> ProcView {
         mem_used_bytes: 0,
         mem_oom_count: 0,
         mem_oom_kill_count: 0,
+        pids_max: crate::state::DEFAULT_PIDS_MAX,
+        pids_current: 1,
+        pids_max_events: 0,
         uptime_secs: 0,
         procs: BTreeMap::new(),
     }
@@ -280,6 +283,9 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
         mem_used_bytes: 16 << 20,  // 16384 kB -> 49152 kB free
         mem_oom_count: 0,
         mem_oom_kill_count: 0,
+        pids_max: crate::state::DEFAULT_PIDS_MAX,
+        pids_current: 1,
+        pids_max_events: 0,
         uptime_secs: 1234,
         procs,
     };

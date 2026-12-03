@@ -12,6 +12,7 @@ use wasmos_kernel::clock::{Clock, HostClock};
 use wasmos_kernel::entropy::{Entropy, HostEntropy};
 use wasmos_kernel::net::{HostNetProvider, TokioHostNet};
 use wasmos_kernel::oom::OomPolicy;
+use wasmos_kernel::state::DEFAULT_PIDS_MAX;
 use wasmos_kernel::syscall::process::resolve_executable_or_shebang;
 use wasmos_kernel::vfs::{HostFs, ProcView, StdHostFs, Vfs};
 use wasmtime::Module;
@@ -35,6 +36,7 @@ pub struct WasmOs {
     pub(crate) host: Arc<Host>,
     pub(crate) budget: Arc<MemoryBudget>,
     pub(crate) vcpus: usize,
+    pub(crate) pids_max: u64,
     pub(crate) slice_ticks: u64,
     pub(crate) store_limits: StoreResourceLimits,
     pub(crate) bins: BTreeMap<String, (Module, TargetHeader)>,
@@ -90,6 +92,7 @@ impl WasmOs {
             host,
             budget: MemoryBudget::new(memory_limit_bytes),
             vcpus: DEFAULT_OS_VCPUS,
+            pids_max: DEFAULT_PIDS_MAX,
             slice_ticks: DEFAULT_SLICE_TICKS,
             store_limits: DEFAULT_PROCESS_STORE_LIMITS,
             bins: BTreeMap::new(),
@@ -114,6 +117,26 @@ impl WasmOs {
     #[must_use]
     pub const fn vcpu_count(&self) -> usize {
         self.vcpus
+    }
+
+    /// Configure the per-OS maximum task count (`pids.max`, counting processes and threads;
+    /// `docs/arch.md` §6.5, §9.6).
+    #[must_use]
+    pub const fn with_pids_max(mut self, pids_max: u64) -> Self {
+        self.pids_max = pids_max;
+        self
+    }
+
+    /// Returns the configured per-OS task limit (`pids.max`).
+    #[must_use]
+    pub const fn pids_max(&self) -> u64 {
+        self.pids_max
+    }
+
+    /// Returns the Host's configured per-thread fiber stack size in bytes (`docs/arch.md` §9.5).
+    #[must_use]
+    pub fn fiber_stack_size(&self) -> usize {
+        self.host.fiber_stack_size()
     }
 
     /// Configure the per-step time-slice length in Host epoch ticks (`docs/arch.md` §4.2, §4.5;
@@ -363,6 +386,9 @@ impl WasmOs {
             mem_used_bytes: 0,
             mem_oom_count: 0,
             mem_oom_kill_count: 0,
+            pids_max: self.pids_max,
+            pids_current: 1,
+            pids_max_events: 0,
             uptime_secs: 0,
             procs: BTreeMap::new(),
         };

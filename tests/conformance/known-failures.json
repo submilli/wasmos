@@ -50,17 +50,6 @@
       "aarch64_musl_fails": true,
       "reason": "musl wordexp delegates to /bin/sh (BusyBox ash); fails identically on native aarch64-linux-musl Alpine 3.21"
     },
-    "libc-test/regression/daemon-failure": {
-      "area": "rlimit",
-      "issue": "M5-07",
-      "reason": "RLIMIT_NPROC is not enforced on fork(), so daemon() succeeds instead of failing"
-    },
-    "libc-test/regression/pthread_atfork-errno-clobber": {
-      "area": "rlimit",
-      "issue": "M5-07",
-      "aarch64_musl_fails": true,
-      "reason": "RLIMIT_NPROC is not enforced on fork() (also fails as root on native aarch64-linux-musl Alpine 3.21)"
-    },
     "libc-test/regression/pthread_cond_wait-cancel_ignored": {
       "area": "threads",
       "issue": "M5-05",

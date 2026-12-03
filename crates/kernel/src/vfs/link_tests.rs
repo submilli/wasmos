@@ -19,6 +19,9 @@ fn empty_proc_view() -> ProcView {
         mem_used_bytes: 0,
         mem_oom_count: 0,
         mem_oom_kill_count: 0,
+        pids_max: crate::state::DEFAULT_PIDS_MAX,
+        pids_current: 1,
+        pids_max_events: 0,
     }
 }
 

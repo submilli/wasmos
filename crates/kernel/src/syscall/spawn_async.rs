@@ -35,6 +35,7 @@ pub struct CachedSpawnAttrs {
     pub sig_blocked: u64,
     pub umask: u32,
     pub rlim_nofile: (u64, u64),
+    pub rlim_nproc: (u64, u64),
     pub rlim_sigpending: (u64, u64),
     pub fd_limit: i32,
 }
@@ -421,6 +422,7 @@ pub fn sys_spawn_async(
                 image,
                 fds: done_draft.fds,
                 rlim_nofile: attrs.rlim_nofile,
+                rlim_nproc: attrs.rlim_nproc,
                 rlim_sigpending: attrs.rlim_sigpending,
                 cwd: done_draft.cwd,
                 umask: attrs.umask,

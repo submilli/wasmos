@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use wasmos_abi::Errno;
 use wasmos_abi::signal::StackT;
+use wasmos_kernel::budget::BudgetGuard;
 use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::fd::FdEntry;
 use wasmos_kernel::fork_policy::ProcessForkInfo;
@@ -33,14 +34,19 @@ use crate::dylink::fork::{
 };
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmError, VmResult};
-use crate::lifecycle::threads::{spawn_dynamic_entry_fiber, spawn_entry_fiber};
+use crate::lifecycle::threads::{
+    spawn_dynamic_entry_fiber, spawn_entry_fiber, spawn_entry_fiber_with_guard,
+};
 use crate::loader::{extract_process_globals, instantiate_with_memory};
 use crate::memory::{
     FORK_FRAME_BUF_BYTES, allocate_process_memory, bytes_to_pages, mm_charge_to_vm_error,
     set_rewind_result, write_guest,
 };
 use crate::os::Os;
-use crate::process_vm::{PostStep, ProcessVm, ProcessVmParts, ThreadVm, new_process_store};
+use crate::process_vm::{
+    ChargedFiber, PostStep, ProcessVm, ProcessVmParts, ThreadVm, new_process_store,
+    reserve_fiber_stack,
+};
 use crate::state::{DynamicProcessVm, StoreData};
 use crate::thread_ctx::{DynamicThreadContext, StaticThreadContext, ThreadContext};
 
@@ -62,6 +68,7 @@ struct ParentForkSnapshot {
     shared_objects: Vec<ForkSharedObjectVma>,
     fds: BTreeMap<i32, FdEntry>,
     rlim_nofile: (u64, u64),
+    rlim_nproc: (u64, u64),
     rlim_sigpending: (u64, u64),
     pgid: i32,
     sid: i32,
@@ -172,6 +179,7 @@ fn snapshot_parent_for_fork(
         shared_objects: fork_mm.shared_objects,
         fds: p.fds.clone(),
         rlim_nofile: p.rlim_nofile,
+        rlim_nproc: p.rlim_nproc,
         rlim_sigpending: p.rlim_sigpending,
         pgid: p.pgid,
         sid: p.sid,
@@ -192,21 +200,31 @@ fn snapshot_parent_for_fork(
 
 /// Spawns the parent's rewind fiber directly on `calling_tid`'s existing `entry_instance`
 /// without creating any Wasm `Instance` or touching `parent_vm.memory` (`docs/arch.md` §3.7).
-fn spawn_parent_rewind_fiber(parent_vm: &mut ProcessVm, calling_tid: i32) -> VmResult<u64> {
+fn spawn_parent_rewind_fiber(
+    os: &Os,
+    parent_vm: &mut ProcessVm,
+    calling_tid: i32,
+    preserved_guard: Option<BudgetGuard>,
+) -> VmResult<ChargedFiber> {
+    let pid = parent_vm.pid;
     let (entry_instance, entry_boot_ptr) = {
         let tv = parent_vm
             .get_thread(calling_tid)
             .ok_or(KernelBug::Invariant("missing calling thread VM on fork"))?;
         (tv.ctx.entry_instance(), tv.entry_boot_ptr)
     };
-    spawn_entry_fiber(&mut parent_vm.store, &entry_instance, entry_boot_ptr)
+    let guard = match preserved_guard {
+        Some(g) => g,
+        None => reserve_fiber_stack(os, pid, "fork")?,
+    };
+    spawn_entry_fiber_with_guard(&mut parent_vm.store, &entry_instance, entry_boot_ptr, guard)
 }
 
 struct ChildForkHandles {
     store_id: u64,
     child_store: Store<StoreData>,
     child_mem: Memory,
-    child_fiber: u64,
+    child_fiber: ChargedFiber,
     child_ctx: ThreadContext,
     child_tls_vmas: Vec<(u64, u64)>,
     child_dyn_state: Option<DynamicProcessVm>,
@@ -253,8 +271,14 @@ async fn build_fork_child(
         })?;
         finalize_dynamic_child_tls(&mut child_store, &child_dyn, &snap.dso_tls_bases).await?;
         finish_child_memory(&mut child_store, child_mem, snap.child_mm.null_page(), &snap.copy_vmas, &snap.zero_vmas)?;
-        let (child_entry_instance, child_fiber) =
-            spawn_dynamic_entry_fiber(&mut child_store, &child_dyn, snap.entry_boot_ptr)?;
+        let (child_entry_instance, child_fiber) = spawn_dynamic_entry_fiber(
+            os,
+            &mut child_store,
+            parent_pid,
+            "fork",
+            &child_dyn,
+            snap.entry_boot_ptr,
+        )?;
         set_rewind_result(&mut child_store, child_mem, snap.kb_addr, 0)?;
         Ok(ChildForkHandles {
             store_id,
@@ -294,7 +318,14 @@ async fn build_fork_child(
             .set(&mut child_store, Val::I64(tls_i64))
             .map_err(KernelBug::Engine)?;
         restore_mutable_globals(&mut child_store, &child_instance, &snap.extra_globals)?;
-        let child_fiber = spawn_entry_fiber(&mut child_store, &child_instance, snap.entry_boot_ptr)?;
+        let child_fiber = spawn_entry_fiber(
+            os,
+            &mut child_store,
+            parent_pid,
+            "fork",
+            &child_instance,
+            snap.entry_boot_ptr,
+        )?;
         set_rewind_result(&mut child_store, child_mem, snap.kb_addr, 0)?;
         Ok(ChildForkHandles {
             store_id,
@@ -323,22 +354,24 @@ pub(crate) async fn clone_forked_process(
     mut parent_vm: Box<ProcessVm>,
     parent_tid: i32,
     req: ForkRequest,
+    parent_fiber_guard: Option<BudgetGuard>,
 ) -> Result<PostStep, KernelBug> {
     let parent_pid = parent_vm.pid;
     let mut snap = snapshot_parent_for_fork(os, &mut parent_vm, parent_tid)?;
 
-    let parent_fiber_id = match spawn_parent_rewind_fiber(&mut parent_vm, parent_tid) {
-        Ok(fid) => fid,
-        Err(VmError::Bug(bug)) => return Err(bug),
-        Err(VmError::OomKill(diag)) => {
-            os.trigger_oom_kill(*diag);
-            drop(parent_vm);
-            return Ok(PostStep::ProcessExited { pid1_exited: true });
-        }
-        Err(VmError::Guest(fault)) => {
-            return finish_process(os, parent_vm, i32::from(fault.termination_signal())).await;
-        }
-    };
+    let parent_fiber =
+        match spawn_parent_rewind_fiber(os, &mut parent_vm, parent_tid, parent_fiber_guard) {
+            Ok(f) => f,
+            Err(VmError::Bug(bug)) => return Err(bug),
+            Err(VmError::OomKill(diag)) => {
+                os.trigger_oom_kill(*diag);
+                drop(parent_vm);
+                return Ok(PostStep::ProcessExited { pid1_exited: true });
+            }
+            Err(VmError::Guest(fault)) => {
+                return finish_process(os, parent_vm, i32::from(fault.termination_signal())).await;
+            }
+        };
 
     let parent_mem = parent_vm.memory;
     let child = match build_fork_child(
@@ -353,17 +386,19 @@ pub(crate) async fn clone_forked_process(
     {
         Ok(v) => v,
         Err(VmError::Bug(bug)) => {
-            parent_vm.store.abort_task_fiber(parent_fiber_id);
+            parent_vm.store.abort_task_fiber(parent_fiber.id());
+            drop(parent_fiber);
             return Err(bug);
         }
         Err(VmError::OomKill(diag)) => {
-            parent_vm.store.abort_task_fiber(parent_fiber_id);
+            parent_vm.store.abort_task_fiber(parent_fiber.id());
+            drop(parent_fiber);
             os.trigger_oom_kill(*diag);
             drop(parent_vm);
             return Ok(PostStep::ProcessExited { pid1_exited: true });
         }
         Err(VmError::Guest(fault)) => {
-            parent_vm.update_thread_rewind(parent_tid, parent_fiber_id, snap.sp_i64);
+            parent_vm.update_thread_rewind(parent_tid, parent_fiber, snap.sp_i64);
             if set_rewind_result(
                 &mut parent_vm.store,
                 parent_mem,
@@ -379,7 +414,7 @@ pub(crate) async fn clone_forked_process(
         }
     };
 
-    parent_vm.update_thread_rewind(parent_tid, parent_fiber_id, snap.sp_i64);
+    parent_vm.update_thread_rewind(parent_tid, parent_fiber, snap.sp_i64);
     let (kb_addr, entry_boot_ptr) = (snap.kb_addr, snap.entry_boot_ptr);
     let child_module = snap.module.clone();
     let (child_pid, child_mem_id) = {
@@ -401,81 +436,105 @@ pub(crate) async fn clone_forked_process(
     child_vm.insert_thread(
         child_pid,
         ThreadVm {
-            fiber_id: Some(child.child_fiber),
+            fiber: Some(child.child_fiber),
             entry_boot_ptr,
             ctx: child.child_ctx,
         },
     );
 
     let child_mem = child_vm.memory;
-    if let Some(ptid_ptr) = req.parent_tid_ptr {
-        let _ = write_guest(&mut parent_vm.store, parent_mem, ptid_ptr, &child_pid.to_le_bytes());
-    }
     if let Some(ctid_ptr) = req.child_tid_ptr {
         let _ = write_guest(&mut child_vm.store, child_mem, ctid_ptr, &child_pid.to_le_bytes());
     }
 
-    let displaced = {
+    let commit_res = {
         let mut k = os.lock_kernel()?;
-        let displaced = os.sched.insert_parked(child_vm);
-        for entry in snap.fds.values() {
-            k.retain_ofd(entry.ofd_id);
+        match k.check_task_limits(parent_pid) {
+            Err(errno) => Err((errno, child_vm)),
+            Ok(()) => {
+                let displaced = os.sched.insert_parked(child_vm);
+                for entry in snap.fds.values() {
+                    k.retain_ofd(entry.ofd_id);
+                }
+                if let Some(alt_stack) = snap.alt_stack {
+                    k.sig2.alt_stacks.insert(child_pid, alt_stack);
+                }
+                let c_entry = build_thread_entry(
+                    child_pid,
+                    child_pid,
+                    kb_addr,
+                    snap.frame_buf_addr,
+                    child.child_tls_vmas,
+                    snap.sig_blocked,
+                    req.clear_child_tid,
+                );
+                k.threads.insert(child_pid, c_entry);
+                k.processes.insert(
+                    child_pid,
+                    ProcessEntry {
+                        pid: child_pid,
+                        ppid: parent_pid,
+                        pgid: snap.pgid,
+                        sid: snap.sid,
+                        exe_path: snap.exe_path,
+                        argv: snap.argv,
+                        env: snap.env,
+                        wasm_bytes: snap.wasm_bytes,
+                        wasm_budget: snap.wasm_budget,
+                        is_dynamic: snap.is_dynamic,
+                        loaded_dsos: snap.loaded_dsos,
+                        fork_info: snap.fork_info,
+                        mem_id: child_mem_id,
+                        mm: snap.child_mm,
+                        fds: snap.fds,
+                        rlim_nofile: snap.rlim_nofile,
+                        rlim_nproc: snap.rlim_nproc,
+                        rlim_sigpending: snap.rlim_sigpending,
+                        cwd: snap.cwd,
+                        umask: snap.umask,
+                        sig_actions: snap.sig_actions,
+                        sig_pending: wasmos_kernel::signal::SigPending::default(),
+                        stopped: false,
+                        stop_report: None,
+                        continue_report: false,
+                        threads: vec![child_pid],
+                        run_state: ProcRunState::Parked,
+                        runnable_threads: VecDeque::new(),
+                        child_wq: WaitQueue::new(),
+                        group_exit_status: None,
+                        dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
+                        cpu: wasmos_kernel::cputime::ProcessCpuTime::default(),
+                    },
+                );
+                k.enqueue_runnable(child_pid);
+                k.enqueue_runnable(parent_tid);
+                Ok(displaced)
+            }
         }
-        if let Some(alt_stack) = snap.alt_stack {
-            k.sig2.alt_stacks.insert(child_pid, alt_stack);
+    };
+    let displaced = match commit_res {
+        Ok(d) => d,
+        Err((errno, rejected_child)) => {
+            drop(rejected_child);
+            if set_rewind_result(
+                &mut parent_vm.store,
+                parent_mem,
+                kb_addr,
+                errno.to_syscall_ret(),
+            )
+            .is_err()
+            {
+                return finish_process(os, parent_vm, i32::from(SIGSEGV)).await;
+            }
+            os.lock_kernel()?.enqueue_runnable(parent_tid);
+            return Ok(PostStep::Keep(parent_vm));
         }
-        let c_entry = build_thread_entry(
-            child_pid,
-            child_pid,
-            kb_addr,
-            snap.frame_buf_addr,
-            child.child_tls_vmas,
-            snap.sig_blocked,
-            req.clear_child_tid,
-        );
-        k.threads.insert(child_pid, c_entry);
-        k.processes.insert(
-            child_pid,
-            ProcessEntry {
-                pid: child_pid,
-                ppid: parent_pid,
-                pgid: snap.pgid,
-                sid: snap.sid,
-                exe_path: snap.exe_path,
-                argv: snap.argv,
-                env: snap.env,
-                wasm_bytes: snap.wasm_bytes,
-                wasm_budget: snap.wasm_budget,
-                is_dynamic: snap.is_dynamic,
-                loaded_dsos: snap.loaded_dsos,
-                fork_info: snap.fork_info,
-                mem_id: child_mem_id,
-                mm: snap.child_mm,
-                fds: snap.fds,
-                rlim_nofile: snap.rlim_nofile,
-                rlim_sigpending: snap.rlim_sigpending,
-                cwd: snap.cwd,
-                umask: snap.umask,
-                sig_actions: snap.sig_actions,
-                sig_pending: wasmos_kernel::signal::SigPending::default(),
-                stopped: false,
-                stop_report: None,
-                continue_report: false,
-                threads: vec![child_pid],
-                run_state: ProcRunState::Parked,
-                runnable_threads: VecDeque::new(),
-                child_wq: WaitQueue::new(),
-                group_exit_status: None,
-                dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
-                cpu: wasmos_kernel::cputime::ProcessCpuTime::default(),
-            },
-        );
-        k.enqueue_runnable(child_pid);
-        k.enqueue_runnable(parent_tid);
-        displaced
     };
     drop(displaced);
 
+    if let Some(ptid_ptr) = req.parent_tid_ptr {
+        let _ = write_guest(&mut parent_vm.store, parent_mem, ptid_ptr, &child_pid.to_le_bytes());
+    }
     if set_rewind_result(&mut parent_vm.store, parent_mem, kb_addr, i64::from(child_pid)).is_err()
     {
         return finish_process(os, parent_vm, i32::from(SIGSEGV)).await;

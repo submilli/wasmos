@@ -159,7 +159,12 @@ impl KernelState {
         for (&proc_pid, p) in &self.processes {
             let mm_bytes = p.mm.charged_bytes();
             let wasm_bytes = p.wasm_budget.as_ref().map_or(0, |g| g.0.bytes());
-            let total = mm_bytes.saturating_add(wasm_bytes);
+            let fiber_bytes = u64::try_from(p.threads.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(self.fiber_stack_bytes);
+            let total = mm_bytes
+                .saturating_add(wasm_bytes)
+                .saturating_add(fiber_bytes);
             if total > 0 {
                 let name = if p.exe_path.is_empty() {
                     p.argv.first().cloned().unwrap_or_else(|| "wasm".to_string())

@@ -13,7 +13,8 @@ use wasmos_abi::linux::{
     CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE,
     CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_ALARM,
     CLOCK_REALTIME_COARSE, CLOCK_TAI, CLOCK_THREAD_CPUTIME_ID, GRND_INSECURE, GRND_NONBLOCK,
-    GRND_RANDOM, TIMER_ABSTIME,
+    GRND_RANDOM, RLIMIT_AS, RLIMIT_DATA, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_SIGPENDING,
+    RLIMIT_STACK, TIMER_ABSTIME,
 };
 use wasmos_abi::wire::{Rlimit64, SysInfo, Timespec, Timeval, UtsName};
 use wasmos_abi::Errno;
@@ -165,26 +166,29 @@ pub fn sys_prlimit64(
             None
         };
         let mem_lim = ctx.kernel.budget.limit();
-        let (cur_nofile, cur_sigpend) = {
+        let (cur_nofile, cur_nproc, cur_sigpend) = {
             let p = ctx.kernel.processes.get(&target_pid).ok_or(Errno::Esrch)?;
-            (p.rlim_nofile, p.rlim_sigpending)
+            (p.rlim_nofile, p.rlim_nproc, p.rlim_sigpending)
         };
-        // Standard Linux `RLIMIT_*`: 3 = STACK, 5 = DATA, 7 = NOFILE, 9 = AS, 11 = SIGPENDING.
         let old_lim = match resource {
-            3 => Rlimit64 { cur: 8 << 20, max: 16 << 20 },
-            7 => Rlimit64 { cur: cur_nofile.0, max: cur_nofile.1 },
-            5 | 9 => Rlimit64 { cur: mem_lim, max: mem_lim },
-            11 => Rlimit64 { cur: cur_sigpend.0, max: cur_sigpend.1 },
+            RLIMIT_STACK => Rlimit64 { cur: 8 << 20, max: 16 << 20 },
+            RLIMIT_NPROC => Rlimit64 { cur: cur_nproc.0, max: cur_nproc.1 },
+            RLIMIT_NOFILE => Rlimit64 { cur: cur_nofile.0, max: cur_nofile.1 },
+            RLIMIT_DATA | RLIMIT_AS => Rlimit64 { cur: mem_lim, max: mem_lim },
+            RLIMIT_SIGPENDING => Rlimit64 { cur: cur_sigpend.0, max: cur_sigpend.1 },
             _ => Rlimit64 { cur: u64::MAX, max: u64::MAX },
         };
         if old_ptr != 0 {
             ctx.write_struct(old_ptr, &old_lim)?;
         }
         if let Some(lim) = new_lim {
-            if resource == 7 {
+            if resource == RLIMIT_NOFILE {
                 let p = ctx.kernel.processes.get_mut(&target_pid).ok_or(Errno::Esrch)?;
                 p.rlim_nofile = (lim.cur, lim.max);
-            } else if resource == 11 {
+            } else if resource == RLIMIT_NPROC {
+                let p = ctx.kernel.processes.get_mut(&target_pid).ok_or(Errno::Esrch)?;
+                p.rlim_nproc = (lim.cur, lim.max);
+            } else if resource == RLIMIT_SIGPENDING {
                 let p = ctx.kernel.processes.get_mut(&target_pid).ok_or(Errno::Esrch)?;
                 p.rlim_sigpending = (lim.cur, lim.max);
             }

@@ -107,27 +107,26 @@ pub(crate) fn kernel_memory_grow(
     res
 }
 
-/// Translates an [`MmChargeError`] into either [`VmError::OomKill`] (under `OomPolicy::KillOs`)
-/// or [`VmError::Guest`] (`GuestFault::oom`).
-pub(crate) fn mm_charge_to_vm_error(
+/// Translates a [`ChargeError`] into either [`VmError::OomKill`] (under `OomPolicy::KillOs`) or
+/// [`VmError::Guest`] (`GuestFault::oom`).
+pub(crate) fn charge_to_vm_error(
     os: &Os,
     pid: i32,
     op: &str,
-    err: MmChargeError,
+    err: ChargeError,
 ) -> VmError {
     match err {
-        MmChargeError::VmaCap => GuestFault::oom(format!("{op}: per-OS VMA limit reached")).into(),
-        MmChargeError::Budget(ChargeError::ExceedsLimit) => {
+        ChargeError::ExceedsLimit => {
             GuestFault::oom(format!("{op}: request exceeds OS memory limit")).into()
         }
-        MmChargeError::Budget(ChargeError::FailedLimit) => {
+        ChargeError::FailedLimit => {
             GuestFault::oom(format!("{op}: OS memory budget exhausted")).into()
         }
-        MmChargeError::Budget(ChargeError::KillOs {
+        ChargeError::KillOs {
             requested,
             used,
             limit,
-        }) => {
+        } => {
             let diag = match os.lock_kernel() {
                 Ok(k) => k.build_oom_diagnosis(pid, op, requested, used, limit),
                 Err(_) => OomDiagnosis {
@@ -142,6 +141,20 @@ pub(crate) fn mm_charge_to_vm_error(
             };
             VmError::OomKill(Box::new(diag))
         }
+    }
+}
+
+/// Translates an [`MmChargeError`] into either [`VmError::OomKill`] (under `OomPolicy::KillOs`)
+/// or [`VmError::Guest`] (`GuestFault::oom`).
+pub(crate) fn mm_charge_to_vm_error(
+    os: &Os,
+    pid: i32,
+    op: &str,
+    err: MmChargeError,
+) -> VmError {
+    match err {
+        MmChargeError::VmaCap => GuestFault::oom(format!("{op}: per-OS VMA limit reached")).into(),
+        MmChargeError::Budget(ce) => charge_to_vm_error(os, pid, op, ce),
     }
 }
 

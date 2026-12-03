@@ -52,6 +52,7 @@ pub struct Os {
     pub(crate) metrics: SchedulerMetricsInner,
     pub(crate) budget: Arc<MemoryBudget>,
     vcpus: usize,
+    pids_max: u64,
     slice_ticks: u64,
     active_vcpus: AtomicUsize,
     pub(crate) store_limits: StoreResourceLimits,
@@ -87,6 +88,7 @@ impl Os {
         bin_bytes: BTreeMap<String, Arc<[u8]>>,
     ) -> Self {
         let budget = Arc::clone(&kernel.budget);
+        let pids_max = kernel.pids_max;
         let clock = Arc::clone(&kernel.clock);
         let entropy = Arc::clone(&kernel.entropy);
         let host_socket_tasks = kernel.net.task_registry().clone();
@@ -97,6 +99,7 @@ impl Os {
             metrics: SchedulerMetricsInner::default(),
             budget,
             vcpus,
+            pids_max,
             slice_ticks,
             active_vcpus: AtomicUsize::new(0),
             store_limits,
@@ -172,6 +175,23 @@ impl Os {
     #[must_use]
     pub fn task_size(&self) -> u64 {
         self.host.task_size()
+    }
+
+    /// Returns the configured per-OS task limit (`pids.max`, `docs/arch.md` §6.5, §9.6).
+    #[must_use]
+    pub const fn pids_max(&self) -> u64 {
+        self.pids_max
+    }
+
+    /// Returns the Host's configured per-thread fiber stack size in bytes (`docs/arch.md` §9.5).
+    #[must_use]
+    pub fn fiber_stack_size(&self) -> usize {
+        self.host.fiber_stack_size()
+    }
+
+    #[must_use]
+    pub(crate) fn fiber_stack_charge_bytes(&self) -> u64 {
+        u64::try_from(self.host.fiber_stack_size()).unwrap_or(u64::MAX)
     }
 
     /// Acquires the single per-OS kernel lock (`docs/arch.md` §4.4), recording wait and hold

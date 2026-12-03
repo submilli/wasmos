@@ -360,6 +360,9 @@ impl KernelState {
             mem_used_bytes: self.budget.used(),
             mem_oom_count: self.budget.oom_count(),
             mem_oom_kill_count: self.budget.oom_kill_count(),
+            pids_max: self.pids_max,
+            pids_current: self.task_count(),
+            pids_max_events: self.pids_max_events,
             uptime_secs: self.clock.monotonic_elapsed().as_secs(),
             procs,
         }

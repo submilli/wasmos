@@ -114,6 +114,9 @@ pub fn sys_fork(ctx: &mut SyscallCtx<'_>, req: ForkRequest) -> SyscallOutcome {
     if kb_addr == 0 {
         return SyscallOutcome::err(Errno::Efault);
     }
+    if let Err(e) = ctx.kernel.check_task_limits(ctx.pid) {
+        return SyscallOutcome::err(e);
+    }
     if is_riscv_aot {
         if let Err(e) = ctx.mem.write_u32(
             kb_addr.saturating_add(kernel_block::STATE_OFFSET),
@@ -195,17 +198,42 @@ pub fn sys_thread_clone(
     {
         return SyscallOutcome::err(Errno::Einval);
     }
+    if let Err(e) = ctx.kernel.check_task_limits(ctx.pid) {
+        return SyscallOutcome::err(e);
+    }
     let child_tid = ctx.kernel.alloc_task_id();
-    if (flags & CLONE_PARENT_SETTID) != 0 && ptid_ptr != 0 {
+    let rollback_ptid = if (flags & CLONE_PARENT_SETTID) != 0 && ptid_ptr != 0 {
+        let prev = match ctx.mem.read_i32(ptid_ptr) {
+            Ok(v) => v,
+            Err(e) => return SyscallOutcome::err(e),
+        };
         if let Err(e) = ctx.mem.write_i32(ptid_ptr, child_tid) {
             return SyscallOutcome::err(e);
         }
-    }
-    if (flags & CLONE_CHILD_SETTID) != 0 && ctid_ptr != 0 {
+        Some((ptid_ptr, prev))
+    } else {
+        None
+    };
+    let rollback_ctid = if (flags & CLONE_CHILD_SETTID) != 0 && ctid_ptr != 0 {
+        let prev = match ctx.mem.read_i32(ctid_ptr) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some((ptr, val)) = rollback_ptid {
+                    let _ = ctx.mem.write_i32(ptr, val);
+                }
+                return SyscallOutcome::err(e);
+            }
+        };
         if let Err(e) = ctx.mem.write_i32(ctid_ptr, child_tid) {
+            if let Some((ptr, val)) = rollback_ptid {
+                let _ = ctx.mem.write_i32(ptr, val);
+            }
             return SyscallOutcome::err(e);
         }
-    }
+        Some((ctid_ptr, prev))
+    } else {
+        None
+    };
     let clear_child_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 { ctid_ptr } else { 0 };
     let boot_ptr = i64::from_ne_bytes(boot_u64.to_ne_bytes());
     SyscallOutcome::Control(SyscallControl::CloneThread(ThreadCloneRequest {
@@ -213,6 +241,8 @@ pub fn sys_thread_clone(
         sp,
         boot_ptr,
         clear_child_tid,
+        rollback_ptid,
+        rollback_ctid,
     }))
 }
 

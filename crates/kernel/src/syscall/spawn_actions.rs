@@ -53,6 +53,7 @@ pub(super) fn build_initial_spawn_draft(
         actions.push(SnapSpawnAction { act, path });
     }
 
+    ctx.kernel.check_task_limits(ctx.pid)?;
     let (attrs, fds, cwd) = {
         let parent = ctx.kernel.active_proc()?;
         let parent_blocked = ctx.kernel.active_thread()?.sig_blocked;
@@ -109,6 +110,7 @@ pub(super) fn build_initial_spawn_draft(
                 sig_blocked,
                 umask: parent.umask,
                 rlim_nofile: parent.rlim_nofile,
+                rlim_nproc: parent.rlim_nproc,
                 rlim_sigpending: parent.rlim_sigpending,
                 fd_limit: parent.fd_limit(),
             },

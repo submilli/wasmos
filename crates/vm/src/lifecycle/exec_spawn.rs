@@ -279,6 +279,7 @@ pub(crate) async fn spawn_new_process(
         image,
         fds,
         rlim_nofile,
+        rlim_nproc,
         rlim_sigpending,
         cwd,
         umask,
@@ -351,59 +352,72 @@ pub(crate) async fn spawn_new_process(
     };
     let (child_vm, child_mm) = prepared.into_process_vm(os, child, module);
 
-    let displaced = {
+    let commit_res = {
         let mut k = os.lock_kernel()?;
-        let displaced = os.sched.insert_parked(child_vm);
-        k.threads.insert(
-            child,
-            build_thread_entry(child, child, kb_addr, None, Vec::new(), sig_blocked, 0),
-        );
-        k.processes.insert(
-            child,
-            ProcessEntry {
-                pid: child,
-                ppid: parent_pid,
-                pgid: match pgid {
-                    SpawnPgid::Group(g) => g,
-                    SpawnPgid::Own => child,
-                },
-                sid: match sid {
-                    SpawnSid::Session(id) => id,
-                    SpawnSid::New => child,
-                },
-                exe_path: image.exe_path,
-                argv: image.argv,
-                env: image.env,
-                wasm_bytes: image.wasm_bytes,
-                wasm_budget: image.wasm_budget,
-                is_dynamic,
-                loaded_dsos: child_loaded_dsos,
-                fork_info: child_fork_info,
-                mem_id,
-                mm: child_mm,
-                fds,
-                rlim_nofile,
-                rlim_sigpending,
-                cwd,
-                umask,
-                sig_actions,
-                sig_pending: wasmos_kernel::signal::SigPending::default(),
-                stopped: false,
-                stop_report: None,
-                continue_report: false,
-                threads: vec![child],
-                run_state: ProcRunState::Parked,
-                runnable_threads: VecDeque::new(),
-                child_wq: WaitQueue::new(),
-                group_exit_status: None,
-                dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
-                cpu: ProcessCpuTime::default(),
-            },
-        );
-        finish_spawn_caller(&mut k, parent_tid, i64::from(child));
-        k.enqueue_runnable(child);
-        displaced
+        match k.check_task_limits(parent_pid) {
+            Err(errno) => {
+                k.release_fd_table(fds);
+                finish_spawn_caller(&mut k, parent_tid, errno.to_syscall_ret());
+                Err(child_vm)
+            }
+            Ok(()) => {
+                let displaced = os.sched.insert_parked(child_vm);
+                k.threads.insert(
+                    child,
+                    build_thread_entry(child, child, kb_addr, None, Vec::new(), sig_blocked, 0),
+                );
+                k.processes.insert(
+                    child,
+                    ProcessEntry {
+                        pid: child,
+                        ppid: parent_pid,
+                        pgid: match pgid {
+                            SpawnPgid::Group(g) => g,
+                            SpawnPgid::Own => child,
+                        },
+                        sid: match sid {
+                            SpawnSid::Session(id) => id,
+                            SpawnSid::New => child,
+                        },
+                        exe_path: image.exe_path,
+                        argv: image.argv,
+                        env: image.env,
+                        wasm_bytes: image.wasm_bytes,
+                        wasm_budget: image.wasm_budget,
+                        is_dynamic,
+                        loaded_dsos: child_loaded_dsos,
+                        fork_info: child_fork_info,
+                        mem_id,
+                        mm: child_mm,
+                        fds,
+                        rlim_nofile,
+                        rlim_nproc,
+                        rlim_sigpending,
+                        cwd,
+                        umask,
+                        sig_actions,
+                        sig_pending: wasmos_kernel::signal::SigPending::default(),
+                        stopped: false,
+                        stop_report: None,
+                        continue_report: false,
+                        threads: vec![child],
+                        run_state: ProcRunState::Parked,
+                        runnable_threads: VecDeque::new(),
+                        child_wq: WaitQueue::new(),
+                        group_exit_status: None,
+                        dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
+                        cpu: ProcessCpuTime::default(),
+                    },
+                );
+                finish_spawn_caller(&mut k, parent_tid, i64::from(child));
+                k.enqueue_runnable(child);
+                Ok(displaced)
+            }
+        }
     };
-    drop(displaced);
+    match commit_res {
+        Ok(displaced) => drop(displaced),
+        Err(rejected_child) => drop(rejected_child),
+    }
     Ok(())
 }

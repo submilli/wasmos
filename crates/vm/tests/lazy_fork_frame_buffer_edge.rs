@@ -132,7 +132,7 @@ fn second_fork_reuses_frame_buffer_and_first_fork_fb_oom_returns_enomem_without_
     p.drop_top();
     p.raw(&[0x0f, 0x0b]);
 
-    let os = WasmOs::new(8 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+    let os = WasmOs::new(12 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
     let out = run_on_os(&os, &p.finish_raw(), "/bin/reuse_fb");
     assert_eq!(out.outcome, OsOutcome::Exited(0));
     let vals = decode_i64s(&out.stdout);
@@ -189,7 +189,7 @@ fn second_fork_reuses_frame_buffer_and_first_fork_fb_oom_returns_enomem_without_
     oom.raw(&[0x05]);
     oom.sys(
         "SYS_mmap",
-        &[Arg::I64(0), Arg::U64(54 * PAGE_SIZE), Arg::I32(RW), Arg::I32(ANON), Arg::I32(-1), Arg::I64(0)],
+        &[Arg::I64(0), Arg::U64(86 * PAGE_SIZE), Arg::I32(RW), Arg::I32(ANON), Arg::I32(-1), Arg::I64(0)],
     );
     oom.local_set(mptr);
     let mut cfo1 = Vec::new();
@@ -205,7 +205,7 @@ fn second_fork_reuses_frame_buffer_and_first_fork_fb_oom_returns_enomem_without_
     oom.raw(&ldo);
     oom.local_set(st);
     oom.record_local_i64(st);
-    oom.sys("SYS_munmap", &[Arg::LocalI64(mptr), Arg::U64(54 * PAGE_SIZE)]);
+    oom.sys("SYS_munmap", &[Arg::LocalI64(mptr), Arg::U64(86 * PAGE_SIZE)]);
     oom.drop_top();
     let mut cfo2 = Vec::new();
     emit_call(&mut cfo2, f_fork_o);
@@ -213,7 +213,7 @@ fn second_fork_reuses_frame_buffer_and_first_fork_fb_oom_returns_enomem_without_
     oom.drop_top();
     oom.raw(&[0x0f, 0x0b]);
 
-    let tight_os = WasmOs::new(4 << 20)
+    let tight_os = WasmOs::new(10 << 20)
         .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
         .with_oom_policy(OomPolicy::Fail);
     let oom_out = run_on_os(&tight_os, &oom.finish_raw(), "/bin/fb_oom");
@@ -360,7 +360,7 @@ fn dynamic_image_starts_without_frame_buffer_and_allocates_on_fork() {
     push_section(&mut wasm, 10, &code);
     let wasm = passive_data(&wasm);
 
-    let os = WasmOs::new(24 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+    let os = WasmOs::new(32 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
     let out = run_on_os(&os, &wasm, "/usr/bin/dyn_lazy_fb");
     assert_eq!(out.outcome, OsOutcome::Exited(0));
     let vals = decode_i64s(&out.stdout);

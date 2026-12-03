@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use wasmos_kernel::budget::BudgetGuard;
 use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
 use wasmos_kernel::state::{KernelState, ProcessEntry, ThreadEntry};
 use wasmos_kernel::vfs::OpDoneSignal;
@@ -21,6 +22,7 @@ use crate::epoch::{ActiveSliceState, IDLE_EPOCH_DEADLINE};
 use crate::fault::{VmResult, classify_instantiation_error};
 use crate::host::Host;
 use crate::loader::PreparedProcessVm;
+use crate::memory::charge_to_vm_error;
 use crate::os::{Os, WasmOs};
 use crate::state::{DynamicProcessVm, LoadedDso, StoreBudgetLimiter, StoreData};
 use crate::thread_ctx::{
@@ -38,6 +40,7 @@ const _: fn() = || {
     assert_send::<ProcessVm>();
     assert_send::<ProcessVmParts>();
     assert_send::<PreparedProcessVm>();
+    assert_send::<ChargedFiber>();
     assert_send::<ThreadVm>();
     assert_send::<StaticThreadContext>();
     assert_send::<DynamicThreadContext>();
@@ -103,10 +106,44 @@ pub(crate) struct PooledThreadInstance {
     pub(crate) stack_pointer: Global,
 }
 
+/// Live Wasmtime task fiber paired with its per-OS host fiber-stack [`BudgetGuard`]
+/// (`docs/arch.md` §6.3, §9.5; `docs/arch-plan.md` M5-07).
+///
+/// Dropping a [`ChargedFiber`] automatically releases its fiber-stack budget charge.
+pub(crate) struct ChargedFiber {
+    id: u64,
+    stack_guard: BudgetGuard,
+}
+
+impl ChargedFiber {
+    #[must_use]
+    pub(crate) const fn with_guard(id: u64, stack_guard: BudgetGuard) -> Self {
+        Self { id, stack_guard }
+    }
+
+    #[must_use]
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[must_use]
+    pub(crate) fn into_guard(self) -> BudgetGuard {
+        self.stack_guard
+    }
+}
+
+/// Reserves one host fiber stack charge (`os.fiber_stack_size()`) against `os.budget`.
+pub(crate) fn reserve_fiber_stack(os: &Os, pid: i32, op: &str) -> VmResult<BudgetGuard> {
+    let bytes = os.fiber_stack_charge_bytes();
+    os.budget
+        .try_charge_commit(bytes, bytes)
+        .map_err(|err| charge_to_vm_error(os, pid, op, err))
+}
+
 /// VM-side per-thread handle state owned inside its process's [`ProcessVm`] (`docs/arch.md` §9.2;
 /// `docs/arch-plan.md` M5-01).
 pub(crate) struct ThreadVm {
-    pub(crate) fiber_id: Option<u64>,
+    pub(crate) fiber: Option<ChargedFiber>,
     pub(crate) entry_boot_ptr: Option<i64>,
     pub(crate) ctx: ThreadContext,
 }
@@ -283,20 +320,21 @@ impl ProcessVm {
         self.threads.insert(tid, thread_vm);
     }
 
-    pub(crate) fn update_thread_rewind(&mut self, tid: i32, fiber_id: u64, saved_sp: i64) {
+    pub(crate) fn update_thread_rewind(&mut self, tid: i32, fiber: ChargedFiber, saved_sp: i64) {
         if let Some(tv) = self.threads.get_mut(&tid) {
             if let Some(dctx) = tv.ctx.as_dynamic_mut() {
                 dctx.saved_sp = saved_sp;
             }
-            tv.fiber_id = Some(fiber_id);
+            tv.fiber = Some(fiber);
         }
     }
 
     pub(crate) fn abort_and_remove_thread(&mut self, tid: i32) {
         self.os.forget_thread(tid);
         if let Some(mut tv) = self.threads.remove(&tid) {
-            if let Some(fid) = tv.fiber_id.take() {
-                self.store.abort_task_fiber(fid);
+            if let Some(fiber) = tv.fiber.take() {
+                self.store.abort_task_fiber(fiber.id());
+                drop(fiber);
             }
             if let ThreadContext::Static(sctx) = tv.ctx {
                 self.free_thread_instances.push(sctx.into_pooled());
@@ -312,8 +350,9 @@ impl ProcessVm {
         let tids: Vec<i32> = self.threads.keys().copied().collect();
         for tid in tids {
             self.os.forget_thread(tid);
-            if let Some(fid) = self.threads.get_mut(&tid).and_then(|tv| tv.fiber_id.take()) {
-                self.store.abort_task_fiber(fid);
+            if let Some(fiber) = self.threads.get_mut(&tid).and_then(|tv| tv.fiber.take()) {
+                self.store.abort_task_fiber(fiber.id());
+                drop(fiber);
             }
         }
         self.threads.clear();

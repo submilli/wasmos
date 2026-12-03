@@ -63,6 +63,9 @@ fn make_minimal_os(host: Arc<Host>, slice_ticks: u64) -> Arc<Os> {
     let kernel = KernelState {
         budget: Arc::clone(&budget),
         vcpu_count: 1,
+        pids_max: wasmos_kernel::state::DEFAULT_PIDS_MAX,
+        pids_max_events: 0,
+        fiber_stack_bytes: 0,
         boot_instant: clock.now_instant(),
         clock,
         vfs,
@@ -324,6 +327,7 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
                     ),
                     fds: BTreeMap::new(),
                     rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE,
+                    rlim_nproc: ProcessEntry::DEFAULT_RLIMIT_NPROC,
                     rlim_sigpending: ProcessEntry::DEFAULT_RLIMIT_SIGPENDING,
                     cwd: "/".to_string(),
                     umask: 0o022,

@@ -24,6 +24,7 @@ pub(crate) mod events;
 pub mod fault;
 pub(crate) mod guest_mem;
 pub mod host;
+mod host_config;
 pub mod host_limits;
 pub mod inspect;
 pub(crate) mod lifecycle;
@@ -59,7 +60,9 @@ pub use error::{
     RunOutput, VmInputEvent, VmRunConfig,
 };
 pub use fault::trap_to_signal;
-pub use host::{Host, default_worker_count};
+pub use host::{
+    DEFAULT_FIBER_STACK_SIZE, Host, HostConfig, MIN_FIBER_STACK_SIZE, default_worker_count,
+};
 pub use host_limits::{
     HOST_MAPPINGS_RESERVED, MappingShortfall, mapping_shortfall, mapping_shortfall_with_vma_cap,
 };
@@ -82,3 +85,4 @@ pub use wasmos_kernel::fork_policy::{
     MAX_FORK_REFUSALS_PER_OS, ProcessForkInfo,
 };
 pub use wasmos_kernel::oom::{OomConsumer, OomDiagnosis, OomPolicy};
+pub use wasmos_kernel::state::DEFAULT_PIDS_MAX;

@@ -77,6 +77,9 @@ impl SyscallHarness {
         let mut kernel = KernelState {
             budget: Arc::clone(&budget),
             vcpu_count: 1,
+            pids_max: crate::state::DEFAULT_PIDS_MAX,
+            pids_max_events: 0,
+            fiber_stack_bytes: 0,
             boot_instant: Instant::now(),
             clock,
             vfs,
@@ -149,6 +152,7 @@ impl SyscallHarness {
                 mm,
                 fds,
                 rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE,
+                rlim_nproc: ProcessEntry::DEFAULT_RLIMIT_NPROC,
                 rlim_sigpending: ProcessEntry::DEFAULT_RLIMIT_SIGPENDING,
                 cwd: "/".to_string(),
                 umask: 0o022,

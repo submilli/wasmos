@@ -191,6 +191,9 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
     let mut kernel = KernelState {
         budget: Arc::clone(&wasm_os.budget),
         vcpu_count: wasm_os.vcpus,
+        pids_max: wasm_os.pids_max,
+        pids_max_events: 0,
+        fiber_stack_bytes: u64::try_from(wasm_os.fiber_stack_size()).unwrap_or(u64::MAX),
         boot_instant: wasm_os.clock.now_instant(),
         clock: Arc::clone(&wasm_os.clock),
         vfs,
@@ -261,6 +264,7 @@ pub(crate) fn register_pid1(
     let displaced = {
         let mut kernel = os.lock_kernel()?;
         let displaced = os.sched.insert_parked(pid1_vm);
+        let pids_max = kernel.pids_max;
         kernel.threads.insert(1, ThreadEntry::new(1, 1, kb_addr));
         kernel.processes.insert(
             1,
@@ -281,6 +285,7 @@ pub(crate) fn register_pid1(
                 mm: pid1_mm,
                 fds: root_fds,
                 rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE,
+                rlim_nproc: (pids_max, pids_max),
                 rlim_sigpending: ProcessEntry::DEFAULT_RLIMIT_SIGPENDING,
                 cwd: normalize_lexical(init.workdir),
                 umask: 0o022,

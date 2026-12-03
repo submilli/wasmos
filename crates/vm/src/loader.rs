@@ -28,7 +28,8 @@ use crate::memory::{
 };
 use crate::os::Os;
 use crate::process_vm::{
-    ProcessVm, ProcessVmParts, ThreadVm, instantiate_in_store, new_process_store,
+    ChargedFiber, ProcessVm, ProcessVmParts, ThreadVm, instantiate_in_store, new_process_store,
+    reserve_fiber_stack,
 };
 use crate::state::{DynamicProcessVm, StoreData};
 use crate::thread_ctx::{StaticThreadContext, ThreadContext};
@@ -87,7 +88,7 @@ pub(crate) struct PreparedProcessVm {
     pub(crate) store_id: u64,
     pub(crate) store: Store<StoreData>,
     pub(crate) spawned: SpawnedImage,
-    pub(crate) entry_fiber: u64,
+    pub(crate) entry_fiber: ChargedFiber,
 }
 
 impl PreparedProcessVm {
@@ -138,7 +139,7 @@ impl PreparedProcessVm {
         proc_vm.insert_thread(
             pid,
             ThreadVm {
-                fiber_id: Some(entry_fiber),
+                fiber: Some(entry_fiber),
                 entry_boot_ptr: None,
                 ctx: thread_ctx,
             },
@@ -441,7 +442,9 @@ pub(crate) async fn spawn_image_into_new_store(
         .entry_instance()
         .get_typed_func::<(), ()>(&mut store, "_start")
         .map_err(|_| GuestFault::missing_export("_start"))?;
-    let entry_fiber = store.spawn_task_fiber(start_fn, ()).map_err(classify_resource_error)?;
+    let stack_guard = reserve_fiber_stack(os, lookup_pid, "fiber_stack")?;
+    let entry_fiber_id = store.spawn_task_fiber(start_fn, ()).map_err(classify_resource_error)?;
+    let entry_fiber = ChargedFiber::with_guard(entry_fiber_id, stack_guard);
     Ok(PreparedProcessVm { store_id, store, spawned, entry_fiber })
 }
 

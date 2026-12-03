@@ -23,6 +23,9 @@ pub(crate) fn test_kernel_state() -> KernelState {
     KernelState {
         budget: Arc::clone(&budget),
         vcpu_count: 1,
+        pids_max: crate::state::DEFAULT_PIDS_MAX,
+        pids_max_events: 0,
+        fiber_stack_bytes: 0,
         boot_instant: Instant::now(),
         clock: Arc::new(crate::clock::HostClock::new()),
         vfs: Vfs::from_base_image(&BaseImage::new(), Arc::clone(&budget)),
@@ -87,6 +90,7 @@ pub(crate) fn insert_test_proc_and_thread(
             mm: crate::mm::AddressSpace::new_flat(0x4_0000, wasmos_abi::DEFAULT_TASK_SIZE),
             fds: BTreeMap::new(),
             rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE,
+            rlim_nproc: ProcessEntry::DEFAULT_RLIMIT_NPROC,
             rlim_sigpending: ProcessEntry::DEFAULT_RLIMIT_SIGPENDING,
             cwd: "/".to_string(),
             umask: 0o022,

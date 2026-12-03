@@ -67,6 +67,7 @@ pub const P_PIDFD: i32 = 3;
 // `prlimit64` resource numbers (`asm-generic/resource.h`)
 pub const RLIMIT_STACK: i32 = 3;
 pub const RLIMIT_DATA: i32 = 5;
+pub const RLIMIT_NPROC: i32 = 6;
 pub const RLIMIT_NOFILE: i32 = 7;
 pub const RLIMIT_AS: i32 = 9;
 pub const RLIMIT_SIGPENDING: i32 = 11;

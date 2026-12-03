@@ -169,7 +169,7 @@ fn fork_enomem_rewinds_parent_and_recovers_after_munmap() {
         },
     );
 
-    let os = WasmOs::new(4 << 20)
+    let os = WasmOs::new(10 << 20)
         .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
         .with_oom_policy(OomPolicy::Fail);
     let out = run_on_os(&os, &wasm, "/bin/fork_oom_recover");
@@ -241,7 +241,7 @@ fn fork_hitting_vma_cap_under_default_kill_os_returns_enomem_and_continues() {
         },
     );
 
-    let os = WasmOs::new(8 << 20)
+    let os = WasmOs::new(12 << 20)
         .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
         .with_max_vmas(18);
     assert_eq!(os.oom_policy(), OomPolicy::KillOs);
@@ -391,11 +391,12 @@ fn fork_by_vma_skips_dontfork_and_prot_none_and_copies_sparse_high_address() {
     p.record_local_i64(p_wrw);
     p.exit_group(0);
 
-    // 5 MiB (80 pages): parent + child without MADV_DONTFORK (~75 pages) fits cleanly;
-    // copying the 40-page (2.5 MiB) MADV_DONTFORK region would exceed 5 MiB and OOM-kill.
+    // 9 MiB (144 pages): parent + child without MADV_DONTFORK (~75 pages + two 2 MiB fiber stacks
+    // = ~139 pages) fits cleanly; copying the 40-page (2.5 MiB) MADV_DONTFORK region would exceed
+    // 9 MiB and OOM-kill.
     let mut base = BaseImage::new();
     base.insert_file("/bin/fork_vma_sel", 0o755, p.finish_raw());
-    let wasm_os = Arc::new(WasmOs::new(5 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
+    let wasm_os = Arc::new(WasmOs::new(14 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
     let cfg = VmRunConfig {
         base_image: base,
