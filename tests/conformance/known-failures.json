@@ -50,11 +50,6 @@
       "aarch64_musl_fails": true,
       "reason": "musl wordexp delegates to /bin/sh (BusyBox ash); fails identically on native aarch64-linux-musl Alpine 3.21"
     },
-    "libc-test/regression/pthread_cond_wait-cancel_ignored": {
-      "area": "threads",
-      "issue": "M5-05",
-      "reason": "Kernel delivers SIGCANCEL (33) and returns -EINTR from FUTEX_WAIT, but musl's wasm64 __wasm_cp_check/__wasm_cp_finish in wasmos-pkgs/toolchain check self->canceldisable == 0 instead of != PTHREAD_CANCEL_DISABLE (1), ignoring PTHREAD_CANCEL_MASKED (2) set by __pthread_cond_timedwait; requires toolchain musl fix and libc-test package rebuild"
-    },
     "libc-test/regression/raise-race": {
       "area": "signals",
       "issue": "M3-08",
