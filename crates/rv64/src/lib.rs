@@ -8,6 +8,9 @@
 //! - [`run`] interprets. It is a resumable state machine: it executes instructions on a
 //!   [`Cpu`] against a [`Bus`] until something its caller has to deal with happens, returns
 //!   that [`Event`], and can be called again. It never calls back into anything.
+//! - [`run_cached`] does the same with a [`DecodeCache`]: blocks of decoded instructions that
+//!   are checked against memory each time they are entered, so it behaves exactly as `run`
+//!   whatever rewrites the code (`docs/arch.md` §8.8).
 //!
 //! The interpreter executes all of RV64GC: RV64I, M, A, F, D, the floating-point and counter
 //! CSRs, and the compressed forms of these, which the decoder expands. Floating point follows
@@ -24,4 +27,4 @@ mod interp;
 
 pub use bus::{Bus, BusFault};
 pub use cpu::Cpu;
-pub use interp::{run, Event, Fault};
+pub use interp::{run, run_cached, DecodeCache, Event, Fault};

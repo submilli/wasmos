@@ -1,6 +1,7 @@
 //! The interpreter: fetch, decode, execute, until an event.
 
 mod atomic;
+mod cache;
 mod float;
 mod int;
 
@@ -8,6 +9,8 @@ use crate::bus::{Bus, BusFault};
 use crate::cpu::Cpu;
 use crate::decode::{decode, Inst, Op};
 use int::sext32;
+
+pub use cache::{run_cached, DecodeCache};
 
 /// Why an instruction could not be executed. Nothing it would have changed has changed, and
 /// `Cpu::pc` is its address.
@@ -67,7 +70,7 @@ fn run_until_event<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, budget: u64) -> 
         }
         left = left.saturating_sub(1);
         let inst = match fetch(bus, pc) {
-            Ok(inst) => inst,
+            Ok((inst, _)) => inst,
             Err(fault) => return Event::Fault(fault),
         };
         match execute(cpu, bus, pc, &inst) {
@@ -80,7 +83,9 @@ fn run_until_event<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, budget: u64) -> 
 /// Reads and decodes the instruction at `pc`. The second half of a 32-bit instruction is
 /// fetched only when the first half asks for it, so a 16-bit instruction can be the last
 /// thing in executable memory.
-fn fetch<B: Bus + ?Sized>(bus: &mut B, pc: u64) -> Result<Inst, Fault> {
+///
+/// Also returns the bytes read; those past `Inst::len` are zero.
+fn fetch<B: Bus + ?Sized>(bus: &mut B, pc: u64) -> Result<(Inst, [u8; 4]), Fault> {
     let fault = |refused: BusFault| Fault::Fetch { addr: refused.addr };
     let mut bytes = [0_u8; 4];
     let (low, high) = bytes.split_at_mut(2);
@@ -88,7 +93,8 @@ fn fetch<B: Bus + ?Sized>(bus: &mut B, pc: u64) -> Result<Inst, Fault> {
     if low.first().is_some_and(|byte| byte & 3 == 3) {
         bus.fetch(pc.wrapping_add(2), high).map_err(fault)?;
     }
-    decode(&bytes).ok_or(Fault::Illegal)
+    let inst = decode(&bytes).ok_or(Fault::Illegal)?;
+    Ok((inst, bytes))
 }
 
 fn load<B: Bus + ?Sized>(bus: &mut B, addr: u64, size: usize) -> Result<u64, Event> {
@@ -221,8 +227,9 @@ fn execute<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, pc: u64, inst: &Inst) ->
         Remw => sext32(int::remw(a32, b32)),
         Remuw => sext32(int::remuw(a32, b32)),
 
-        // One hart, and nothing decoded is kept between instructions: nothing to order or
-        // flush.
+        // One hart: nothing to order. What `run_cached` keeps decoded is checked against
+        // memory before it is used, so `fence.i` has nothing to make visible either; the
+        // cached loop still drops the cache on it (`cache`, `docs/arch.md` §8.8).
         Fence | FenceI => return Ok(next),
         Ecall => {
             cpu.retire(next);

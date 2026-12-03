@@ -8,7 +8,8 @@
 //!
 //! This is also the one place where the address space reaches the host: [`ProcMem`] implements
 //! [`GuestMem::protect_pages`] and [`GuestMem::discard_pages`] with the reservation's commit,
-//! protect and decommit.
+//! protect and decommit. Both drop what the RV64 decode cache holds of the range, and
+//! [`GuestMem::flush_icache`] drops all of it (`docs/arch.md` §8.8).
 //!
 //! The bytes themselves are still copied through the engine's slice over the memory. The slice
 //! spans pages that cannot be touched; it is taken for one copy at a time and only ever indexed
@@ -301,7 +302,9 @@ impl GuestMem for ProcMem<'_> {
         false
     }
 
+    /// Drops what the decode cache holds of the range, too (`docs/arch.md` §8.8).
     fn protect_pages(&mut self, addr: u64, len: u64, perm: PagePerm) -> Result<(), Errno> {
+        self.store.data_mut().decode_cache_mut().invalidate(addr, len);
         let pages = self.pages()?;
         let (start, len) = page_range(pages, addr, len, self.mem_len())?;
         set_access(pages, start, len, access_of(perm))?;
@@ -318,10 +321,16 @@ impl GuestMem for ProcMem<'_> {
         Ok(end)
     }
 
+    /// Drops what the decode cache holds of the range, too (`docs/arch.md` §8.8).
     fn discard_pages(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
+        self.store.data_mut().decode_cache_mut().invalidate(addr, len);
         let pages = self.pages()?;
         let (start, len) = page_range(pages, addr, len, self.mem_len())?;
         discard(pages, start, len)
+    }
+
+    fn flush_icache(&mut self) {
+        self.store.data_mut().decode_cache_mut().clear();
     }
 }
 

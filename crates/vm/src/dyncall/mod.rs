@@ -3,7 +3,8 @@
 //!
 //! A gate sends a call whose target is at or above `DYN_BASE` here. The call becomes a hart
 //! with the arguments in its registers ([`bridge`]), which the interpreter runs against the
-//! process memory ([`bus`]) until the code returns to the sentinel in `ra`. Anything else the
+//! process memory ([`bus`]), with the process's decode cache (§8.8), until the code returns to
+//! the sentinel in `ra`. Anything else the
 //! code does that the interpreter stops for is handled here, between two calls of `run`: a
 //! call to a function-table entry ([`callout`]), and an `ecall`, which is a system call
 //! (§12.4, `docs/arch.md` §8.5). Signal handlers run at the same places ([`signals`]): after
@@ -36,7 +37,7 @@ mod signals;
 use wasmos_abi::{DYN_BASE, DYN_RETURN_SENTINEL};
 use wasmos_kernel::mem::GuestMem;
 use wasmos_kernel::signal::{SIGBUS, SIGILL, SIGSEGV, SIGTRAP};
-use wasmos_rv64::{Cpu, Event, Fault, run};
+use wasmos_rv64::{Cpu, Event, Fault, run_cached};
 use wasmtime::{Caller, Func, FuncType, Store, Table, Val, ValType};
 
 use self::bridge::{SP, Scalar, Signature};
@@ -49,7 +50,7 @@ use crate::guest_mem::ProcMem;
 use crate::linker::{host_yield_if_expired, lock_caller_kernel};
 use crate::os::Os;
 use crate::process_vm::MAX_HOST_TO_WASM_ENTRY_DEPTH;
-use crate::state::{StoreData, caller_task};
+use crate::state::{StoreData, caller_task, with_decode_cache};
 
 /// Instructions the interpreter runs before this file looks at the time slice again. Small
 /// enough that a slice ends on time, large enough that looking costs nothing.
@@ -218,10 +219,11 @@ fn interpret(
     }
     loop {
         let before = cpu.instret();
-        let event = {
+        // With the process's decode cache (`docs/arch.md` §8.8).
+        let event = with_decode_cache(caller, |caller, cache| {
             let mut bus = GuestBus::new(proc_mem(caller, os, pid)?, &*os.clock);
-            run(&mut cpu, &mut bus, budget)
-        };
+            Ok::<_, HostTrap>(run_cached(&mut cpu, &mut bus, cache, budget))
+        })?;
         budget = budget.saturating_sub(cpu.instret().wrapping_sub(before));
         // Nothing is borrowed from the process between two calls of `run`, so whatever is
         // done here may suspend its fiber or enter WebAssembly.

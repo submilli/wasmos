@@ -9,3 +9,9 @@ description = "RV64 instruction decoder and interpreter for the WasmOS kernel"
 
 [lints]
 workspace = true
+
+# `cargo bench -p wasmos-rv64`: the interpreter with and without its decode cache. Under
+# `cargo test` it runs each program once, as a check that it still runs.
+[[bench]]
+name = "decode_cache"
+harness = false

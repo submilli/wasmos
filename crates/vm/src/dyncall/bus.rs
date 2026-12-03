@@ -10,8 +10,10 @@ use wasmos_rv64::{Bus, BusFault};
 use crate::guest_mem::ProcMem;
 
 /// [`ProcMem`] as the interpreter's [`Bus`]: a fetch needs an executable page, a load a
-/// readable one and a store a writable one. Nothing is cached, so every access sees the
-/// protection the address space has now.
+/// readable one and a store a writable one. No permission is cached, so every access sees the
+/// protection the address space has now. The decode cache keeps instructions, not
+/// permissions: it fetches a block's bytes through here each time it enters the block
+/// (`docs/arch.md` §8.8).
 pub(crate) struct GuestBus<'a> {
     mem: ProcMem<'a>,
     clock: &'a dyn Clock,

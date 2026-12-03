@@ -159,6 +159,11 @@ pub trait GuestMem {
     /// The range is page aligned and below [`Self::mem_len`], as for [`Self::protect_pages`].
     fn discard_pages(&mut self, addr: u64, len: u64) -> Result<(), Errno>;
 
+    /// Forgets every instruction decoded from this memory, for `riscv_flush_icache`
+    /// (`docs/arch.md` §8.8). The interpreter checks what it decoded against memory before it
+    /// uses it, so this frees memory and is never needed for the code to see a change.
+    fn flush_icache(&mut self) {}
+
     /// Returns `true` when `grow_pages` can grow memory directly while borrowed (e.g. `VecGuestMem`).
     ///
     /// Slice-backed VM views (`SliceGuestMem`) return `false` so memory syscalls yield

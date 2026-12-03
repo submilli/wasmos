@@ -107,15 +107,16 @@ pub fn sys_riscv_hwprobe(
     res.into()
 }
 
-/// `SYS_riscv_flush_icache(start, end, flags)`. Nothing to flush yet: the interpreter has no
-/// decode cache until `docs/arch-plan.md` M4-12, which drops it here (`docs/arch.md` §8.8).
+/// `SYS_riscv_flush_icache(start, end, flags)`: drops the process's decode cache, all of it,
+/// as Linux flushes the whole instruction cache whatever the range (`docs/arch.md` §8.8).
 pub fn sys_riscv_flush_icache(
-    _ctx: &SyscallCtx<'_>,
+    ctx: &mut SyscallCtx<'_>,
     _start: u64,
     _end: u64,
     flags: u64,
 ) -> SyscallOutcome {
     if flags == 0 || flags == SYS_RISCV_FLUSH_ICACHE_LOCAL {
+        ctx.mem.flush_icache();
         SyscallOutcome::ok(0)
     } else {
         SyscallOutcome::err(Errno::Einval)

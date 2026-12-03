@@ -2,8 +2,8 @@
 //! (`docs/arch.md` §3.2; `docs/arch-plan.md` M1-06, M1-08).
 //!
 //! [`StoreData`] holds **only** the [`Os`] handle, active `pid`, `current_tid`, the
-//! [`StoreBudgetLimiter`], and the reservation behind the process memory — zero kernel state or
-//! process/thread tables live inside a `Store`.
+//! [`StoreBudgetLimiter`], the reservation behind the process memory, and the decode cache of
+//! the RV64 code in it — zero kernel state or process/thread tables live inside a `Store`.
 
 #![forbid(unsafe_code)]
 
@@ -16,6 +16,7 @@ use wasmos_kernel::budget::{ChargeError, MemoryBudget};
 use wasmos_kernel::dylink::DylinkMetadata;
 use wasmos_kernel::fork_policy::{LoadedModuleForkInfo, ProcessForkInfo};
 use wasmos_kernel::oom::OomDiagnosis;
+use wasmos_rv64::DecodeCache;
 use wasmtime::{
     Caller, Func, Global, Instance, Module, ResourceLimiter, Store, Table, Tag, TypedFunc,
 };
@@ -234,6 +235,9 @@ pub(crate) struct StoreData {
     /// table every kernel access to that memory is checked against (`docs/arch.md` §6.2). It is
     /// dropped with the `Store`, like the memory itself.
     address_space: Option<Arc<Reservation>>,
+    /// RV64 code of this process, decoded (`docs/arch.md` §8.8). It is the process's, not a
+    /// thread's: its threads share the code and never run at the same time.
+    decode_cache: DecodeCache,
 }
 
 impl StoreData {
@@ -246,6 +250,7 @@ impl StoreData {
             current_tid,
             limiter,
             address_space: None,
+            decode_cache: DecodeCache::new(),
         }
     }
 
@@ -257,6 +262,10 @@ impl StoreData {
 
     pub(crate) fn set_address_space(&mut self, reservation: Arc<Reservation>) {
         self.address_space = Some(reservation);
+    }
+
+    pub(crate) fn decode_cache_mut(&mut self) -> &mut DecodeCache {
+        &mut self.decode_cache
     }
 
     #[must_use]
@@ -294,6 +303,20 @@ impl StoreData {
 pub(crate) fn caller_task(caller: &Caller<'_, StoreData>) -> (Arc<Os>, i32, i32) {
     let data = caller.data();
     (Arc::clone(data.os()), data.pid(), data.current_tid())
+}
+
+/// Runs `f` with the decode cache of the caller's process, which `f` may use while it
+/// borrows the process memory through `caller` too: the cache is taken out of the `Store`
+/// meanwhile and put back afterwards, whatever `f` returns (`docs/arch.md` §8.8). Nothing
+/// `f` does may want the cache: `run_cached` calls back into nothing.
+pub(crate) fn with_decode_cache<R>(
+    caller: &mut Caller<'_, StoreData>,
+    f: impl FnOnce(&mut Caller<'_, StoreData>, &mut DecodeCache) -> R,
+) -> R {
+    let mut cache = std::mem::take(caller.data_mut().decode_cache_mut());
+    let out = f(caller, &mut cache);
+    *caller.data_mut().decode_cache_mut() = cache;
+    out
 }
 
 impl Drop for StoreData {

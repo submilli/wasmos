@@ -701,7 +701,7 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 
 | Interface | Value |
 |---|---|
-| `riscv_flush_icache` (259) | must be called after writing code, as on Linux. Flags other than 0 and `SYS_RISCV_FLUSH_ICACHE_LOCAL` fail with `EINVAL`. |
+| `riscv_flush_icache` (259) | must be called after writing code, as on Linux. Flags other than 0 and `SYS_RISCV_FLUSH_ICACHE_LOCAL` fail with `EINVAL`. The kernel does not depend on it: code runs as memory holds it when it runs, with or without the call, `fence.i` or a change of protection ([`arch.md` 8.8](arch.md#88-code-changes)). |
 | `riscv_hwprobe` (258) | reports IMA, F, D and C, and nothing optional; see below |
 | `AT_HWCAP` | `0x112D` |
 | `/proc/cpuinfo` | `isa : rv64imafdc_zicsr_zifencei` for every CPU |

@@ -410,7 +410,8 @@ fn os_object_owns_kernel_lock_and_store_data_is_minimal_and_vm_private() {
         "Os must hold `KernelState` behind a private `kernel: Mutex<KernelState>` lock"
     );
 
-    // 3. `StoreData` must contain ONLY `(os, pid, current_tid, limiter)` (`docs/arch.md` §3.2).
+    // 3. `StoreData` must contain ONLY `(os, pid, current_tid, limiter)` (`docs/arch.md` §3.2),
+    //    and what belongs to the process memory: its reservation and its decoded RV64 code.
     let state_rs = fs::read_to_string(root.join("crates/vm/src/state.rs"))
         .unwrap_or_else(|e| panic!("read crates/vm/src/state.rs: {e}"));
     let (_, after_hdr) = state_rs
@@ -430,8 +431,8 @@ fn os_object_owns_kernel_lock_and_store_data_is_minimal_and_vm_private() {
         .collect();
     assert_eq!(
         field_names,
-        vec!["os", "pid", "current_tid", "limiter", "address_space"],
-        "StoreData is `(os, pid, current_tid, limiter)` plus the reservation behind the process memory, whose permission table every kernel access asks (M3-04): no kernel state"
+        vec!["os", "pid", "current_tid", "limiter", "address_space", "decode_cache"],
+        "StoreData is `(os, pid, current_tid, limiter)` plus the reservation behind the process memory, whose permission table every kernel access asks (M3-04), and the RV64 decode cache of that memory (M4-12): no kernel state"
     );
 
     // 4. Legacy `StoreState` and `data_and_store_mut` must not exist anywhere, and nothing

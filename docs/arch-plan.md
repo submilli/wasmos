@@ -149,7 +149,7 @@ Last updated: 2026-12-03. This is the only place status is recorded.
 | M4-09 | Preemption and signals in the interpreter | S | Opus 5.5 | M4-08, M0-11 | `done` |
 | M4-10 | Fork under interpreter frames | M | Fable 5.2 | M4-08, M3-06 | `done` |
 | M4-11 | Exceptions across interpreter frames | S | Fable 5.2 | M4-08 | `done` |
-| M4-12 | Decode cache | M | Opus 5.5 | M4-07 | `ready` |
+| M4-12 | Decode cache | M | Opus 5.5 | M4-07 | `done` |
 | M4-13 | Differential testing and fuzzing | M | Opus 5.5 | M4-05 | `waiting` |
 | M4-14 | First consumer: libffi | L | Fable 5.2 | M4-10 | `ready` |
 | M4-15 | Second consumer and benchmarks | M | Opus 5.5 | M4-14 | `waiting` |
@@ -1095,10 +1095,22 @@ Repo: K · Depends: M4-08 · Model: Fable 5.2
 Repo: K · Depends: M4-07 · Model: Opus 5.5
 - **Do:** Add a self-validating decode cache per executable region, dropped on flush, `mprotect`, `munmap` and `fence.i`.
 - **Done when:** a self-modifying-code test passes; a benchmark records the speed-up.
+- **Outcome:** done on 2026-12-03, in `crates/rv64/src/interp/cache.rs` (arch §8.8 has the design).
+  - **The interpreter (`wasmos-rv64`):** `run_cached(cpu, bus, cache, budget)` is `run` with a `DecodeCache`. The cache holds blocks: up to 32 instructions from one address to the first that always leaves it (a jump, `ecall`, `ebreak`, `fence.i`, an illegal instruction), with the bytes they were decoded from. A branch not taken goes on in its block. `Bus` is unchanged: a block's bytes are one `fetch`.
+  - **Self-validating, and exact:** each entry into a block fetches its bytes again and compares them; a refused fetch or a difference decodes the block again, so a later instruction that cannot be fetched still faults where `run` faults. Inside a block, a store, `sc` or `amo*` whose address may reach the block's own bytes ends it after that instruction. So `run_cached` gives `run`'s events, registers and memory, instruction for instruction, also for code that rewrites the next instruction without `fence.i`. RISC-V would allow the stale one; being exact keeps the cache out of what M4-13 compares.
+  - **Decided here: one cache per process, not per executable region.** It is in the `Store` (`StoreData::decode_cache_mut`), direct-mapped with 2,048 slots chosen by the block's address, so it is bounded (about 1.4 MiB at most) and needs no eviction. Threads share it: they share the code and never run at the same time. A forked child starts empty. For each call of `run_cached`, `state::with_decode_cache` takes it out of the `Store` while the bus borrows the memory, and puts it back.
+  - **Dropping**, which frees blocks and is never needed for a change to be seen: `ProcMem::protect_pages` and `discard_pages`, the two calls every `mmap`, `mprotect`, `munmap` and `mremap` reaches the pages through, drop the blocks that overlap their range; `riscv_flush_icache` drops all of them, through a new `GuestMem::flush_icache` (a no-op for every other memory); `fence.i` drops all of them in the interpreter.
+  - **Speed-up, release builds on Apple silicon.** Through a gate and the kernel (`crates/vm/tests/rv64_dyncall_speed.rs`, ignored, prints its numbers; three runs each, the "before" with the gate's loop switched back to `run`): a three-instruction loop, 90 million instructions, 50–52 M instructions/s before and 156–168 after (3.1×); a loop that calls a function summing 64 bytes with `lbu`, 105 million instructions, 44–56 before and 139–147 after (2.6×). The interpreter alone on the tests' memory, whose checks cost little (`cargo bench -p wasmos-rv64`, a `harness = false` bench that only runs each program once under `cargo test`): 84 → 243 and 83 → 222 M/s. A budget of 16,384 instructions is now about 0.1 ms.
+  - **Verification:** 7 tests in `crates/rv64/tests/interp_cache.rs`: a loop fetched once per iteration and decoded once (the count of `fetch` calls is exact: 1,016 against 6,004); a store over the next instruction of the same block; code rewritten between calls, also into shorter compressed instructions; a block whose page lost execute permission faults at the same instruction as `run`; the budget ending a block at every point; `fence.i`, `invalidate` and its edges; and 3,000 random programs of 40 instructions, compressed ones, branches both ways, calls, `jalr`, `fence.i`, and loads, stores and `amoadd.w` over the program itself, run both ways with random budgets and compared after every call (cpu, event, memory). 3 guest tests in `crates/vm/tests/rv64_dyncall_code_changes.rs`, the "done when": code the program's WebAssembly rewrites with no flush, under W^X with `mprotect`, and after `munmap` and a `MAP_FIXED` remap; RV64 code that stores over the instruction after next and runs it, twice; and code that patches a function it already ran and tail-calls it, with nothing, with `fence.i` and with `riscv_flush_icache` by `ecall`.
+    - **Deliberate breaks, each caught:** blocks used without checking their bytes (4 interpreter tests and all 3 guest tests fail); a store into the block not ending it (2 and 1).
+    - **Not caught by a test, on purpose:** leaving out any of the drops. They are not visible to a program; only memory use would show them.
+    - **Changed expectation:** the architecture guard that lists the fields of `StoreData` (`architecture_guards.rs`) has `decode_cache` after `address_space`: both belong to the process memory, and neither is kernel state.
+  - **CI:** `rv64_dyncall_code_changes` joins the tests the other release hosts run (`rv64-other-hosts`); `interp_cache` runs there with the rest of `wasmos-rv64`.
 
 ### M4-13 · Differential testing and fuzzing `M`
 Repo: K · Depends: M4-05 · Model: Opus 5.5
 - **Do:** Compare against the Sail and Spike models on generated programs, leaving out the exception flags and rounding modes of floating point, which differ by decision (M4-03). Compare the interpreter with the translator on the same programs, bit for bit. Fuzz the decoder and executor.
+- **Since M4-12:** the kernel runs RV64 code through `run_cached`, which must give exactly what `run` gives (arch §8.8). Fuzz the two against each other as well; `crates/rv64/tests/interp_cache.rs` has a generator of self-modifying programs to start from.
 - **Done when:** both run in CI.
 
 ### M4-14 · First consumer: libffi `L`
