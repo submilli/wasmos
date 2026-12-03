@@ -22,14 +22,12 @@
       {
         "name": "pcre2",
         "abi": 2,
-        "allow_tag": true,
-        "reference": "ghcr.io/wasmos-pkgs/pcre2:v2-10.49-r0"
+        "reference": "ghcr.io/wasmos-pkgs/pcre2@sha256:192fdcd56809068fec009ddc2bc07218f8eb0c16406214d5c98e9de8b23ca71d"
       },
       {
         "name": "pcre2-tests",
         "abi": 2,
-        "allow_tag": true,
-        "reference": "ghcr.io/wasmos-pkgs/pcre2-tests:v2-10.49-r0"
+        "reference": "ghcr.io/wasmos-pkgs/pcre2-tests@sha256:343b8c4e66aae9bb2682737c3041606a6a5fabc00fe0394c22d3845dd74f7fb3"
       }
     ],
     "symlinks": [
