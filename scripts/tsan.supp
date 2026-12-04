@@ -10,6 +10,11 @@ race:tokio4sync7oneshot
 race:crossbeam_epoch
 race:rayon_core
 
+# LLVM TSan does not model happens-before across Linux `epoll_ctl(EPOLL_CTL_ADD)` ->
+# `epoll_wait` token hand-off between multi-threaded Tokio worker threads (`tokio#5571`).
+race:tokio::runtime::io::scheduled_io
+race:ScheduledIo
+
 # Ubuntu's prebuilt `libgcc_s.so.1` is not instrumented by `-Zbuild-std`, so its internal DWARF
 # unwind cache in `_Unwind_Backtrace` (invoked when `anyhow::Error` captures backtraces) triggers
 # uninstrumented-library false positives.
