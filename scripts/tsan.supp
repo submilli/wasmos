@@ -1,0 +1,11 @@
+# ThreadSanitizer suppressions for third-party crates that synchronize via standalone
+# `std::sync::atomic::fence(Ordering::Acquire)` (`rust-lang/rust#80608`), which LLVM TSan does
+# not model on atomic fences.
+#
+# Never add `wasmos*` rules here; `ci_workflow_runs_concurrency_stress_and_tsan_jobs` enforces
+# that every workspace crate runs unsuppressed.
+
+race:tokio::sync::oneshot
+race:tokio4sync7oneshot
+race:crossbeam_epoch
+race:rayon_core

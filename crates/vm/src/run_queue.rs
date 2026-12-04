@@ -231,6 +231,16 @@ impl OsRunQueue {
         self.notify.notify_waiters();
     }
 
+    pub(crate) fn notify_if_idle(&self) {
+        let idle = {
+            let g = self.lock_inner();
+            !g.stopped && g.running.is_empty() && g.queued.is_empty()
+        };
+        if idle {
+            self.notify.notify_one();
+        }
+    }
+
     /// Marks the OS run queue stopped and wakes every parked vCPU and OS event task.
     pub(crate) fn shutdown(&self) {
         let mut g = self.lock_inner();
@@ -479,3 +489,8 @@ impl VmSchedHook for OsRunQueue {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+#[path = "run_queue_tests.rs"]
+mod tests;

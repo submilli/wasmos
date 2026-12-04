@@ -242,6 +242,85 @@ jobs:
       - name: Run 100,000 fork+exec leak gate
         run: cargo test --release -p wasmos-vm --test leak_gate fork_exec_100k_cycles_host_memory_stays_flat -- --ignored --nocapture
 
+  # Multi-vCPU concurrency stress gate (arch-plan.md M2-10): runs parallel `spawn`, `fork`+`exec`,
+  # `kill`/`SIGSTOP`/`SIGCONT` vs `exit`+`wait4`, and 2-stage `pipe2` workloads across 4 vCPUs
+  # (`1 ms` tick, 1-tick slices) for a fixed 20s duration on Linux and macOS.
+  concurrency-stress:
+    name: Multi-vCPU concurrency stress (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-latest
+            target: darwin-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: concurrency-stress-${{ matrix.target }}
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Run fixed-duration multi-vCPU concurrency stress suite
+        env:
+          WASMOS_CONCURRENCY_STRESS_SECS: "20"
+        run: cargo test --release -p wasmos-vm --test concurrency_stress multi_vcpu_concurrency_stress_fixed_duration -- --ignored --nocapture
+
+  # ThreadSanitizer job (arch-plan.md M2-10): instruments `std`, `wasmos-kernel`, `wasmos-hostmem`,
+  # and `wasmos-vm` with `-Zsanitizer=thread` (`-tsan-instrument-func-entry-exit=0` keeps all memory,
+  # atomic, and lock race checks active while allowing Wasmtime fiber stack migration across workers).
+  tsan:
+    name: ThreadSanitizer (linux-x86_64)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-Zsanitizer=thread -Cllvm-args=-tsan-instrument-func-entry-exit=0"
+      TSAN_OPTIONS: "suppressions=${{ github.workspace }}/scripts/tsan.supp:halt_on_error=1:second_deadlock_stack=1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: tsan-linux-x86_64
+
+      - name: Configure ASLR entropy for LLVM ThreadSanitizer
+        run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Run kernel unit & model-check tests under ThreadSanitizer
+        run: cargo -Zbuild-std test --target x86_64-unknown-linux-gnu -p wasmos-kernel --lib
+
+      - name: Run hostmem tests under ThreadSanitizer
+        run: cargo -Zbuild-std test --target x86_64-unknown-linux-gnu -p wasmos-hostmem --features wasmtime
+
+      - name: Run multi-vCPU VM & concurrency suites under ThreadSanitizer
+        run: |
+          cargo -Zbuild-std test --target x86_64-unknown-linux-gnu -p wasmos-vm --lib \
+            --test run_queue_handoff \
+            --test vcpu_loops \
+            --test vcpu_parallel_lifecycle \
+            --test epoch_slices \
+            --test scheduler_metrics \
+            --test idle_and_deadlock \
+            --test per_socket_wakeups \
+            --test async_host_fs \
+            --test thread_cancel_stress \
+            --test concurrency_pipelines \
+            --test concurrency_kill_exit_wait \
+            --test concurrency_stress
+
   kernel:
     name: Build, lint, test & conformance (${{ matrix.target }})
     runs-on: ${{ matrix.os }}

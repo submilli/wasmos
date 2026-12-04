@@ -47,16 +47,22 @@ impl Os {
     /// Routes a host/embedder [`VmInputEvent`] through the per-OS kernel lock to wait queues
     /// (`docs/arch.md` §4.6; M2-04).
     pub fn send_event(&self, event: VmInputEvent) -> Result<(), KernelBug> {
-        let mut kernel = self.lock_kernel()?;
-        apply_host_event(&mut kernel, event);
+        {
+            let mut kernel = self.lock_kernel()?;
+            apply_host_event(&mut kernel, event);
+        }
+        self.sched.notify_if_idle();
         Ok(())
     }
 
     /// Feeds console input bytes through the controlling TTY line discipline under the kernel lock,
     /// waking any waiters on `tty_wq` and delivering `ISIG` foreground signals (`docs/arch.md` §4.6).
     pub fn send_console_input(&self, bytes: &[u8]) -> Result<(), KernelBug> {
-        let mut kernel = self.lock_kernel()?;
-        kernel.apply_tty_input(bytes);
+        {
+            let mut kernel = self.lock_kernel()?;
+            kernel.apply_tty_input(bytes);
+        }
+        self.sched.notify_if_idle();
         Ok(())
     }
 
@@ -70,8 +76,11 @@ impl Os {
 
     /// Marks host console input EOF under the kernel lock and wakes any waiters on `tty_wq`.
     pub fn close_console_input(&self) -> Result<(), KernelBug> {
-        let mut kernel = self.lock_kernel()?;
-        kernel.apply_tty_eof();
+        {
+            let mut kernel = self.lock_kernel()?;
+            kernel.apply_tty_eof();
+        }
+        self.sched.notify_if_idle();
         Ok(())
     }
 
@@ -81,15 +90,23 @@ impl Os {
     ///
     /// Returns `true` if at least one live process received the signal.
     pub fn send_signal(&self, sig: u8) -> Result<bool, KernelBug> {
-        let mut kernel = self.lock_kernel()?;
-        Ok(kernel.apply_embedder_signal(sig))
+        let delivered = {
+            let mut kernel = self.lock_kernel()?;
+            kernel.apply_embedder_signal(sig)
+        };
+        self.sched.notify_if_idle();
+        Ok(delivered)
     }
 
     /// Delivers a signal from the embedder directly to `pid` through the kernel lock, returning
     /// `true` if `pid` is live.
     pub fn send_signal_to_pid(&self, pid: i32, sig: u8) -> Result<bool, KernelBug> {
-        let mut kernel = self.lock_kernel()?;
-        Ok(kernel.apply_embedder_signal_to_pid(pid, sig))
+        let delivered = {
+            let mut kernel = self.lock_kernel()?;
+            kernel.apply_embedder_signal_to_pid(pid, sig)
+        };
+        self.sched.notify_if_idle();
+        Ok(delivered)
     }
 }
 
@@ -269,6 +286,7 @@ pub(crate) async fn console_event_task(
                     os.sched.notify_all();
                     return Ok(());
                 }
+                os.sched.notify_if_idle();
             }
             None => {
                 {

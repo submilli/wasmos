@@ -324,6 +324,14 @@ pub fn sys_getresugid(
     res.into()
 }
 
+fn notify_parent_pgid_change(ctx: &mut SyscallCtx<'_>, ppid: i32, changed: bool) {
+    if changed {
+        if let Some(wq) = ctx.kernel.processes.get(&ppid).map(|p| p.child_wq.clone()) {
+            let _ = ctx.kernel.notify_wq(&wq, POLLIN);
+        }
+    }
+}
+
 /// `SYS_setpgid(target_pid, pgid)`.
 pub fn sys_setpgid(ctx: &mut SyscallCtx<'_>, target_pid: i32, pgid: i32) -> SyscallOutcome {
     if pgid < 0 {
@@ -331,15 +339,14 @@ pub fn sys_setpgid(ctx: &mut SyscallCtx<'_>, target_pid: i32, pgid: i32) -> Sysc
     }
     let pid_key = if target_pid == 0 { ctx.pid } else { target_pid };
     let new_pg = if pgid == 0 { pid_key } else { pgid };
-    ctx.kernel
-        .processes
-        .get_mut(&pid_key)
-        .ok_or(Errno::Esrch)
-        .map(|p| {
-            p.pgid = new_pg;
-            0
-        })
-        .into()
+    let Some((ppid, changed)) = ctx.kernel.processes.get_mut(&pid_key).map(|p| {
+        let old = std::mem::replace(&mut p.pgid, new_pg);
+        (p.ppid, old != new_pg)
+    }) else {
+        return SyscallOutcome::err(Errno::Esrch);
+    };
+    notify_parent_pgid_change(ctx, ppid, changed);
+    SyscallOutcome::ok(0)
 }
 
 /// `SYS_getpgid(target_pid)`.
@@ -365,15 +372,17 @@ pub fn sys_getsid(ctx: &SyscallCtx<'_>, target_pid: i32) -> SyscallOutcome {
 }
 
 /// `SYS_setsid()`.
-pub fn sys_setsid(ctx: &mut SyscallCtx<'_>) -> SyscallOutcome {
-    ctx.kernel
-        .active_proc_mut()
-        .map(|p| {
+pub fn sys_setsid(ctx: &mut SyscallCtx<'_>,) -> SyscallOutcome {
+    let (sid, ppid, changed) = match ctx.kernel.active_proc_mut() {
+        Ok(p) => {
             p.sid = p.pid;
-            p.pgid = p.pid;
-            i64::from(p.sid)
-        })
-        .into()
+            let old = std::mem::replace(&mut p.pgid, p.pid);
+            (p.sid, p.ppid, old != p.pid)
+        }
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    notify_parent_pgid_change(ctx, ppid, changed);
+    SyscallOutcome::ok(i64::from(sid))
 }
 
 fn child_matches_wait(pid_arg: i32, caller_pgid: i32, cpid: i32, cpgid: i32) -> bool {

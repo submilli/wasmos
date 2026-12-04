@@ -19,6 +19,9 @@ pub mod timer;
 mod hook_tests;
 #[cfg(test)]
 #[allow(clippy::panic)]
+mod model_check;
+#[cfg(test)]
+#[allow(clippy::panic)]
 mod tests;
 
 use std::time::Instant;
@@ -333,15 +336,8 @@ impl KernelState {
     /// Completes a vCPU step on `(pid, tid)` (`docs/arch.md` §4.2, §4.3), requeuing `pid` if
     /// `tid` yielded/preempted, sibling threads remain runnable, or `woken_while_running` fired.
     pub fn finish_process_step(&mut self, pid: i32, tid: i32) {
-        if self.processes.get(&pid).is_some_and(|p| !p.stopped)
-            && self
-                .threads
-                .get(&tid)
-                .is_some_and(|t| t.pid == pid && t.state == ThreadState::Running)
-        {
-            if let Some(stop_sig) = self.take_pending_stop_signal(pid, tid) {
-                self.stop_process(pid, stop_sig);
-            }
+        if let Some(stop_sig) = self.take_pending_stop_signal(pid, tid) {
+            self.stop_process(pid, stop_sig);
         }
         let Some(is_stopped) = self.processes.get(&pid).map(|p| p.stopped) else {
             return;

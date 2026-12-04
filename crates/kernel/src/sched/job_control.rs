@@ -11,7 +11,7 @@ use wasmos_abi::signal::{
     SigInfo,
 };
 
-use super::signal::STOP_SIG_MASK;
+use super::signal::{STOP_SIG_MASK, thread_waits_for_sig};
 use super::{ProcRunState, ThreadState};
 use crate::cputime::ChildExitUsage;
 use crate::signal::{
@@ -32,25 +32,48 @@ impl KernelState {
                 .is_some_and(|p| p.sig_pending.has(SIGKILL))
     }
 
-    /// Consumes a pending stop signal on `(pid, tid)` if `pid` has no pending `SIGKILL` and `tid`
-    /// has no inflight async FS op (used at vCPU slice check-in so multi-vCPU stops take effect
-    /// without an extra scheduling round-trip).
+    /// Consumes a pending stop signal on `pid` (or `tid`) at vCPU slice check-in if `pid` is not
+    /// exiting, has no pending `SIGKILL`, and has no thread in an inflight async FS op.
     pub fn take_pending_stop_signal(&mut self, pid: i32, tid: i32) -> Option<u8> {
-        if self.has_pending_sigkill(pid, tid) || self.has_inflight_fs_op(tid) {
+        let (proc_pending, tids) = {
+            let p = self.processes.get(&pid)?;
+            if p.stopped || p.group_exit_status.is_some() || p.sig_pending.has(SIGKILL) {
+                return None;
+            }
+            (p.sig_pending.mask(), p.threads.clone())
+        };
+        if tids.iter().any(|&t| {
+            self.has_inflight_fs_op(t)
+                || self.threads.get(&t).is_some_and(|te| te.sig_pending.has(SIGKILL))
+        }) {
             return None;
         }
-        let sig_blocked = self.threads.get(&tid).map(|t| t.sig_blocked)?;
-        let combined = self.threads.get(&tid).map_or(0, |t| t.sig_pending.mask())
-            | self.processes.get(&pid).map_or(0, |p| p.sig_pending.mask());
-        let chosen = if (combined & sig_bit(SIGSTOP)) != 0 {
+        let tid_info = self
+            .threads
+            .get(&tid)
+            .filter(|t| t.pid == pid && t.state != ThreadState::Dead)
+            .map(|t| (t.sig_pending.mask(), t.sig_blocked, t.block_state));
+        let chosen = if (proc_pending & sig_bit(SIGSTOP)) != 0
+            || tid_info.is_some_and(|(tp, _, _)| (tp & sig_bit(SIGSTOP)) != 0)
+        {
             Some(SIGSTOP)
         } else {
             let mut found = None;
             for cand in [SIGTSTP, SIGTTIN, SIGTTOU] {
+                if self.signal_action(pid, cand).handler != SIG_DFL {
+                    continue;
+                }
                 let bit = sig_bit(cand);
-                if (combined & !sig_blocked & bit) != 0
-                    && self.signal_action(pid, cand).handler == SIG_DFL
-                {
+                let on_tid = tid_info.is_some_and(|(tp, tb, bs)| {
+                    (tp & !tb & bit) != 0 && !thread_waits_for_sig(bs, bit)
+                });
+                let on_proc = (proc_pending & bit) != 0
+                    && self.pick_wake_tid_for_pid(pid, cand).is_some_and(|wtid| {
+                        self.threads
+                            .get(&wtid)
+                            .is_none_or(|wt| !thread_waits_for_sig(wt.block_state, bit))
+                    });
+                if on_tid || on_proc {
                     found = Some(cand);
                     break;
                 }
@@ -87,13 +110,13 @@ impl KernelState {
     /// and notifies `ppid`.
     pub fn stop_process(&mut self, pid: i32, sig: u8) {
         let ppid = match self.processes.get_mut(&pid) {
-            Some(p) => {
+            Some(p) if p.group_exit_status.is_none() => {
                 p.stopped = true;
                 p.stop_report = Some(sig);
                 p.continue_report = false;
                 p.ppid
             }
-            None => return,
+            _ => return,
         };
         self.flush_proc_signal_mask(pid, sig_bit(SIGCONT));
         self.park_stopped_process(pid);

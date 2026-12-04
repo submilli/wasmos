@@ -18,7 +18,7 @@ use crate::syscall::seam::SyscallBlockState;
 pub(crate) const STOP_SIG_MASK: u64 =
     sig_bit(SIGSTOP) | sig_bit(SIGTSTP) | sig_bit(SIGTTIN) | sig_bit(SIGTTOU);
 
-fn thread_waits_for_sig(block_state: SyscallBlockState, bit: u64) -> bool {
+pub(super) fn thread_waits_for_sig(block_state: SyscallBlockState, bit: u64) -> bool {
     matches!(
         block_state,
         SyscallBlockState::SigTimedWait { wait_mask, .. } if (wait_mask & bit) != 0
@@ -103,7 +103,7 @@ impl KernelState {
         })
     }
 
-    fn pick_wake_tid_for_pid(&self, pid: i32, sig: u8) -> Option<i32> {
+    pub(super) fn pick_wake_tid_for_pid(&self, pid: i32, sig: u8) -> Option<i32> {
         let p = self.processes.get(&pid)?;
         let bit = sig_bit(sig);
         let unblocked = |tid: i32| -> Option<(i32, ThreadState, SyscallBlockState)> {
@@ -140,7 +140,11 @@ impl KernelState {
         if sig == 0 || sig > 64 {
             return Err(Errno::Einval);
         }
-        if !self.processes.contains_key(&pid) {
+        if self
+            .processes
+            .get(&pid)
+            .is_none_or(|p| p.group_exit_status.is_some() && sig != SIGKILL)
+        {
             return Ok(false);
         }
         if sig == SIGKILL {
@@ -224,6 +228,13 @@ impl KernelState {
         let Some(pid) = self.threads.get(&tid).map(|t| t.pid) else {
             return Ok(false);
         };
+        if self
+            .processes
+            .get(&pid)
+            .is_none_or(|p| p.group_exit_status.is_some() && sig != SIGKILL)
+        {
+            return Ok(false);
+        }
         if sig == SIGKILL {
             self.apply_sigkill_to_proc(pid);
             return Ok(true);
