@@ -32,6 +32,11 @@ pub(crate) fn host_page_size() -> usize {
     *PAGE_SIZE.get_or_init(imp::page_size)
 }
 
+/// Current resident set size of this host process in bytes, where supported.
+pub(crate) fn rss_bytes() -> Option<u64> {
+    imp::rss_bytes()
+}
+
 /// One reserved region of host address space, released on drop.
 #[derive(Debug)]
 pub(crate) struct Mapping {
@@ -145,6 +150,25 @@ mod tests {
     fn host_page_size_is_a_power_of_two() {
         assert!(host_page_size().is_power_of_two());
         assert!(host_page_size() >= 4096);
+    }
+
+    #[test]
+    fn host_rss_bytes_reports_positive_value_on_linux_and_macos() {
+        let rss = rss_bytes();
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(rss.is_some_and(|bytes| bytes > 0), "expected positive RSS, got {rss:?}");
+        } else {
+            assert_eq!(rss, None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_status_rss_parser_reads_kib_to_bytes() {
+        let sample = "Name:\twasmos\nVmSize:\t  102400 kB\nVmRSS:\t   12345 kB\nThreads:\t2\n";
+        assert_eq!(imp::parse_proc_status_rss(sample), Some(12_345 * 1024));
+        assert_eq!(imp::parse_proc_status_rss("Name:\twasmos\n"), None);
+        assert_eq!(imp::parse_proc_status_rss("VmRSS:\tnotanumber kB\n"), None);
     }
 
     #[test]

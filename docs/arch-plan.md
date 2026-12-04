@@ -101,7 +101,7 @@ Last updated: 2026-12-03. This is the only place status is recorded.
 | M1-09 | Fork into a new Store | M | — | M1-08 | `done` |
 | M1-10 | Exec builds before it destroys | M | — | M1-08 | `done` |
 | M1-11 | Remove what one Store needed | S | — | M1-08 | `done` |
-| M1-12 | Leak gate | S | Opus 5.5 | M1-09, M1-10 | `ready` |
+| M1-12 | Leak gate | S | Opus 5.5 | M1-09, M1-10 | `done` |
 
 **M2 — vCPUs**
 
@@ -673,6 +673,10 @@ Repo: K · Depends: M1-08 · Model: Opus 5.5
 Repo: K · Depends: M1-09, M1-10 · Model: Opus 5.5
 - **Do:** Add a CI test that runs 100,000 fork-and-exec cycles in one OS and measures host memory.
 - **Done when:** the test passes with host memory flat after warm-up.
+- **Outcome (2026-12-03):**
+  - **Host RSS query (`crates/hostmem/src/lib.rs`, `sys/{mod,unix,windows}.rs`):** added safe `wasmos_hostmem::host_rss_bytes() -> Option<u64>`, reading `VmRSS` from `/proc/self/status` on Linux and `proc_pidinfo(..., PROC_PIDTASKINFO, ...)` (`pti_resident_size`) on macOS, covered by unit tests.
+  - **100,000 fork+exec leak gate (`crates/vm/tests/leak_gate.rs`):** runs 100,000 sequential `fork` → `execve` → `wait4` cycles inside one 64 MiB `Os`, alternating static children that `mmap` and fault in a 64 KiB page (exit 42) and 2-module `dylink.0` children importing `libleak.so` (exit 43) — 200,000 `wasmtime::Store`s and `hostmem::Reservation`s, 250,000 Wasm instances. Samples quiescent checkpoints every 10,000 cycles (post-warm-up baseline at 10,000), asserting `next_pid`/`next_mem_id` progress, exact zero drift across live `Store`s, Wasm instances, `hostmem` reservations/committed bytes, `MemoryBudget` bytes/VMAs, and kernel tables, flat host RSS within an 8 MiB drift bound after warm-up, and full return to zero on OS exit. A 200-cycle smoke test runs in every debug `cargo test`.
+  - **CI & measurement (`.github/workflows/ci.yml`):** added the `leak-gate` release CI job running `fork_exec_100k_cycles_host_memory_stays_flat` on both `linux-x86_64` and `darwin-arm64`. Verified locally on `darwin-arm64`: 100,000 cycles completed in 33.00s with host RSS at 15.50 MiB at cycle 10,000 and flat at 16.08 MiB from cycle 20,000 through 100,000 (+0.58 MiB net delta, 0.00 MiB drift over the final 80,000 cycles).
 
 ---
 

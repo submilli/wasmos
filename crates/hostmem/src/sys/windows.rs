@@ -33,6 +33,10 @@ pub(super) fn page_size() -> usize {
         .unwrap_or(4096)
 }
 
+pub(super) fn rss_bytes() -> Option<u64> {
+    None
+}
+
 pub(super) fn reserve(len: usize) -> io::Result<NonNull<u8>> {
     // SAFETY: reserving address space at a system-chosen address cannot affect existing memory.
     let ptr = unsafe { VirtualAlloc(ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) };

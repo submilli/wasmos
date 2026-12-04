@@ -212,6 +212,36 @@ jobs:
           path: target/pcre2-report.json
           if-no-files-found: ignore
 
+  # Leak gate (arch-plan.md M1-12): 100,000 sequential fork+exec cycles in one OS (alternating
+  # static mmap-faulting and 2-module dylink.0 children), asserting flat host RSS after warm-up
+  # and zero drift in Stores, instances, hostmem reservations, MemoryBudget, and kernel tables.
+  # Release build: runs in ~35s.
+  leak-gate:
+    name: Leak gate 100k fork+exec (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-latest
+            target: darwin-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: leak-gate-${{ matrix.target }}
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Run 100,000 fork+exec leak gate
+        run: cargo test --release -p wasmos-vm --test leak_gate fork_exec_100k_cycles_host_memory_stays_flat -- --ignored --nocapture
+
   kernel:
     name: Build, lint, test & conformance (${{ matrix.target }})
     runs-on: ${{ matrix.os }}

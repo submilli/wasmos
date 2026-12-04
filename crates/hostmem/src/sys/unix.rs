@@ -35,6 +35,42 @@ pub(super) fn page_size() -> usize {
         .unwrap_or(4096)
 }
 
+/// Parses `VmRSS:` (reported in KiB) from Linux `/proc/self/status`.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn parse_proc_status_rss(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return kib.checked_mul(1024);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn rss_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    parse_proc_status_rss(&text)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn rss_bytes() -> Option<u64> {
+    // SAFETY: `getpid` has no preconditions.
+    let pid = unsafe { libc::getpid() };
+    // SAFETY: `proc_taskinfo` is a plain C struct of integer counters; all-zero is valid.
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_taskinfo>()).ok()?;
+    let out = ptr::from_mut(&mut info).cast::<libc::c_void>();
+    // SAFETY: `out` points to `size` writable bytes of `proc_taskinfo` for `PROC_PIDTASKINFO`.
+    let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, out, size) };
+    (got == size).then_some(info.pti_resident_size)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn rss_bytes() -> Option<u64> {
+    None
+}
+
 pub(super) fn reserve(len: usize) -> io::Result<NonNull<u8>> {
     // SAFETY: an anonymous mapping at a host-chosen address cannot affect existing memory.
     let ptr = unsafe { libc::mmap(ptr::null_mut(), len, libc::PROT_NONE, RESERVE_FLAGS, -1, 0) };

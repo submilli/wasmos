@@ -81,3 +81,10 @@ pub use reservation::Reservation;
 pub fn host_page_size() -> usize {
     sys::host_page_size()
 }
+
+/// The current resident set size (RSS) of this host process in bytes, or `None` on hosts where
+/// it is not queried.
+#[must_use]
+pub fn host_rss_bytes() -> Option<u64> {
+    sys::rss_bytes()
+}
