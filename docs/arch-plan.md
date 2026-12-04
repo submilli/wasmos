@@ -35,7 +35,7 @@ M0 is mostly toolchain and pipeline work in `T` and `P`. It can run in parallel 
 
 ## Status board
 
-Last updated: 2026-12-03. This is the only place status is recorded.
+Last updated: 2026-12-04. This is the only place status is recorded.
 
 | Status | Meaning |
 |---|---|
@@ -154,7 +154,7 @@ Last updated: 2026-12-03. This is the only place status is recorded.
 | M4-14 | First consumer: libffi | L | Fable 5.2 | M4-10 | `done` |
 | M4-15 | Second consumer and benchmarks | M | Opus 5.5 | M4-14 | `done` |
 | M4-16 | Translating tier: design note | S | Fable 5.2 | M4-15 | `ready` |
-| M4-17 | JavaScript runtime strategy | S | Fable 5.2 | M4-08 | `ready` |
+| M4-17 | Node.js on V8, as a package | XL | Fable 5.2 | M4-10 | `ready` |
 | M4-18 | RISC-V executables, translated ahead of time | L | Fable 5.2 | M3-04 | `done` |
 | M4-19 | Signal handlers in RISC-V executables | M | Fable 5.2 | M4-18 | `done` |
 | M4-20 | Threads in RISC-V executables | M | Fable 5.2 | M4-18 | `done` |
@@ -1221,10 +1221,33 @@ Repo: K · Depends: M4-15 · Model: Fable 5.2
 - **Since M4-15:** decided on 2026-12-03: the translating tier will be built, after this note; the note picks how. M4-15 measured what it has to beat, with PCRE2's JIT as the workload (`tests/bench/pcre2_jit.py`): the interpreter runs real JIT code at 140–190 M instructions/s, 40–230 times slower than the same JIT's native code, and slower than PCRE2's own interpreter compiled to WebAssembly in six of eight scans. Entering RV64 code costs about 210 ns and a call out about 190 ns; once instructions are cheap these dominate pattern searches with many short matches, so the design has to make entry cheaper too, not only the code. `/proc/<pid>/dyncall` gives the counts to judge a design by.
 - **Done when:** the note picks the target architecture.
 
-### M4-17 · JavaScript runtime strategy `S`
-Repo: K, P · Depends: M4-08 · Model: Fable 5.2
-- **Do:** Decide how JavaScript runs (arch §8.11). Measure V8's RISC-V simulator build against V8's generated code on the kernel's interpreter, in jitless mode. Compare with an engine that has a portable interpreter. Check whether the packaged libuv can spawn through `posix_spawn`, which would remove `fork` from Node.
-- **Done when:** the choice and the numbers are recorded, and `abi.md` no longer claims jitless V8 runs at native Wasm speed.
+### M4-17 · Node.js on V8, as a package `XL`
+Repo: K, P · Depends: M4-10 · Model: Fable 5.2
+- **Decided on 2026-12-03:** JavaScript is Node.js on V8. V8 is built for wasm64 and generates RV64 code, which runs in `PROT_EXEC` memory on the kernel's interpreter (arch §8.11) and later on the translating tier (M4-16). Not pursued: an engine with a portable interpreter, V8's RISC-V simulator build, and a `linux/riscv64` Node through the ahead-of-time translator.
+- **Open: whether `node` runs with the JIT or with `--jitless` by default.** `--jitless` is a run-time flag, so one build with the compilers in it answers the question. In both modes the Ignition handlers and the builtins are RV64 code that `mksnapshot` generated at build time, and they run on the interpreter. With the JIT, hot functions are also compiled at run time, by compilers that are themselves WebAssembly. Things to weigh besides speed: `--jitless` turns `WebAssembly` off in V8, which parts of Node use (check `fetch`); the JIT patches, moves and frees code, so it exercises `riscv_flush_icache` and code invalidation far more. A build that leaves the compilers out (`v8_jitless`, lite mode) is smaller, but closes the first option; do not use it before the numbers say so.
+- **Do, in parts** (built straight as Node, not `d8` first: Node carries V8 and its build):
+  1. **Node for wasm64, with V8 generating RV64 code.** Done locally, see below.
+  2. **Measure, and pick the default.** Start-up, and a few benchmarks with the JIT and with `--jitless`, with the counts from `/proc/<pid>/dyncall`. Record them here, as M4-15 did; they are also input for M4-16.
+  3. **The package in CI**, then what is left out of the first build: ICU, the inspector, Node's startup snapshot and code cache, `node:ffi`, Temporal.
+- **State on 2026-12-03:** the recipe `packages/nodejs` in `P` (Node 26.14.0, V8 14.6) cross-compiles on macOS, and under the kernel `node` runs with the JIT: modules, `fs`, `crypto` and `zlib`, timers and promises, a worker thread, an HTTP server and client over loopback, `child_process` (`spawnSync`, `execFileSync`), WebAssembly through V8, and the exit code. How, in the recipe's patches:
+  - **V8 takes the host to be riscv64** when compiling for wasm64 (`V8_HOST_WASMOS`), so there is no simulator: C++ calls generated code through the gates, and generated code calls C++ through function-table indices. `V8_TARGET_WASMOS` marks the target in the code generator, which also runs in `mksnapshot` on the build machine (with V8's RISC-V simulator).
+  - **The builtins** are RV64 code that `mksnapshot` writes as assembly; the build turns it into C arrays, and `DefaultEmbeddedBlobCode()` copies them into `PROT_EXEC` memory once per process. They are position independent.
+  - **A runtime function that returns a pair** (`ObjectPair`) takes the address for it as a hidden first argument, as the WebAssembly C ABI has it (§12.2), not `a0`/`a1`: `CEntry` reserves two slots and loads them back, and the simulator does the same for `mksnapshot`.
+  - **Pages are 64 KiB** (`kMinimumOSPageSize`): with 16 KiB table segments V8 unmapped half pages at exit, which fails with `EINVAL`.
+  - **libuv starts children with `posix_spawn`** (`SYS_spawn`), the path it has for macOS: `fork` under RV64 frames is refused without `--dyncall-may-fork`, which would make every gate a fork site. Its threads start through a function of the right type: libuv passes `void (*)(void *)` as `void *(*)(void *)`, a trap in WebAssembly.
+  - **Two toolchain defects:** the sysroot's `<asm/unistd.h>` includes an `asm/unistd_64.h` it does not ship; and `syscall()` with `int` arguments passes the kernel garbage, because variadic `int`s take 4 bytes in the argument buffer and musl reads every argument as a `long` (about 30 call sites in Node, libuv, V8 and abseil, the futex wrapper among them). Fixed in the toolchain, not in the recipe: release 0.2.14 ships `asm/unistd_64.h`, and since ABI 2.2 (`abi.md` §12.2) every variadic argument takes an 8-byte slot with integers sign-extended, so C that reads an `int` as a `long` works as on 64-bit Linux. Packages pin 0.2.14 and Node builds and runs with no workaround.
+- **State on 2026-12-04:** the recipe is on `P` main, so CI builds and publishes `nodejs`, with a companion package `npm` (npm 11.21.3, the version Node 26.14.0 bundles, at `/usr/lib/node_modules/npm`). Under the kernel `npm init`, `npm install` from the registry, `npm run` and `npx` work; scripts need `/bin/sh`, as on Linux. The kernel-side CI test of the Done-when line is still to write.
+- **Measured on 2026-12-03** with a script that runs each phase in its own macrotask and reads `/proc/self/dyncall` in the next, because the file counts a call only once it has returned; release kernel on Apple silicon, wall-clock ms in the guest:
+
+  | Phase | JIT | `--jitless` | native Node 24 on the host |
+  |---|---:|---:|---:|
+  | `fib(27)` | 293 (41 M instructions) | 3,273 (272 M) | 5 |
+  | loop of 10⁷ | 1,039 (261 M) | 23,652 (3,391 M) | 10 |
+  | sort of 2·10⁵ with a comparator | 4,777 (660 M) | 9,818 (1,185 M) | 22 |
+  | 2,000 JSON round trips | 45 (3 M) | 88 (5 M) | 3 |
+
+  The JIT is 2 to 23 times faster than `--jitless`, so it is the default for now; the interpreter runs its code at 140–250 M instructions/s, as in M4-15, and 60–200 times slower than native. Start-up without Node's snapshot: `node -e 1` takes about 4 s of CPU in the guest once the module is compiled.
+- **Done when:** in CI, `wasmos pull` of the package followed by `node` running a script that reads a file, starts a child process and makes an HTTP request passes; the default mode and the numbers behind it are recorded here; and arch §8.11 and Appendix D question 10 say what was built.
 
 ### M4-18 · RISC-V executables, translated ahead of time `L`
 Repo: K · Depends: M3-04 · Model: Fable 5.2

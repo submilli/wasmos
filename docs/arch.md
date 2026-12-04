@@ -671,9 +671,13 @@ A wasm64 build of V8 has two possible shapes:
 | V8's own RISC-V simulator build | inside Wasm, by V8's C++ simulator; the kernel's interpreter and the gate are not involved | ordinary instrumentation; every frame is a Wasm frame |
 | RV64 code in `PROT_EXEC` memory | by the kernel's interpreter, through the gate | needs `--dyncall-may-fork`, or no `fork` at all |
 
-Either way JavaScript runs on an interpreter that is itself interpreted, in jitless mode and with the JIT. Which shape is faster is a measurement, not a design decision ([Appendix D](#appendix-d-open-questions)). JavaScript engines with a portable interpreter avoid the problem entirely.
+Either way JavaScript runs on an interpreter that is itself interpreted, in jitless mode and with the JIT. JavaScript engines with a portable interpreter avoid the problem entirely.
 
-Node also creates child processes through libuv, which forks and then execs on Linux. Switching that path to `posix_spawn` removes `fork` from Node, and with it the question of forking under generated code.
+**Decided on 2026-12-03:** the second shape, for Node.js. It is the one the translating tier will speed up, and it needs no second interpreter inside the guest. `--jitless` is a run-time flag, so the same build runs with the JIT or without; which is the default is a measurement ([Appendix D](#appendix-d-open-questions), M4-17).
+
+Node also creates child processes through libuv, which forks and then execs on Linux. The package switches that path to `posix_spawn`, the one libuv has for macOS, which removes `fork` from Node and with it the question of forking under generated code; `node` is not linked with `--dyncall-may-fork`.
+
+What the port changes in V8, and what it measured, is in arch-plan M4-17.
 
 ### 8.12 Whole RISC-V executables, translated ahead of time
 
@@ -1124,7 +1128,7 @@ What is kept open:
 | 7 | Whether to advertise optional RISC-V extensions (Zba, Zbb) once a consumer benefits | M4 |
 | 8 | How many host mappings a large OS creates, against `vm.max_map_count`. At most one per 64 KiB of its memory limit while accounting is by extent ([6.2](#62-page-protection)); a limit of its own is needed once `PROT_NONE` mappings are free | M3-05 |
 | 9 | Real demand for parallel threads within a process | product |
-| 10 | JavaScript: V8's simulator build, V8 on the kernel's RV64 interpreter, or an engine with a portable interpreter; and whether libuv's spawn path can use `posix_spawn` in the packaged version | M4-17 |
+| 10 | JavaScript is Node.js on V8, built for wasm64 with RV64 generated code on the kernel's interpreter (decided 2026-12-03). The package's libuv spawns with `posix_spawn`. Open: whether `node` runs with the JIT or `--jitless` by default | M4-17 |
 | 11 | Dynamically linked `linux/riscv64` executables: translate each shared object to its own module and link them as the dynamic-link runtime does, or keep requiring static linking | M4-23 |
 | 12 | `vfork`-style `clone` in a RISC-V executable is a `fork` whose child starts on the given stack ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time), `abi.md` 16.3). Enough for musl's `posix_spawn`; whether anything depends on the child sharing memory with the parent is the same question as 3 | experience with real programs |
 
