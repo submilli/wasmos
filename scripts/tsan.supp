@@ -9,3 +9,9 @@ race:tokio::sync::oneshot
 race:tokio4sync7oneshot
 race:crossbeam_epoch
 race:rayon_core
+
+# Ubuntu's prebuilt `libgcc_s.so.1` is not instrumented by `-Zbuild-std`, so its internal DWARF
+# unwind cache in `_Unwind_Backtrace` (invoked when `anyhow::Error` captures backtraces) triggers
+# uninstrumented-library false positives.
+called_from_lib:libgcc_s.so
+race:_Unwind_Backtrace
