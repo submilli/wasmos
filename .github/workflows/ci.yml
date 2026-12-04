@@ -274,13 +274,14 @@ jobs:
         run: cargo test --release -p wasmos-vm --test concurrency_stress multi_vcpu_concurrency_stress_fixed_duration -- --ignored --nocapture
 
   # ThreadSanitizer job (arch-plan.md M2-10): instruments `std`, `wasmos-kernel`, `wasmos-hostmem`,
-  # and `wasmos-vm` with `-Zsanitizer=thread` (`-tsan-instrument-func-entry-exit=0` keeps all memory,
-  # atomic, and lock race checks active while allowing Wasmtime fiber stack migration across workers).
+  # and `wasmos-vm` with `-Zsanitizer=thread` (`--cfg rustix_use_libc` routes `rustix` `mmap`/`munmap`
+  # through `libc` so TSan resets shadow memory on `munmap`; `-tsan-instrument-func-entry-exit=0`
+  # keeps all memory, atomic, and lock race checks active across Wasmtime fiber stack switches).
   tsan:
     name: ThreadSanitizer (linux-x86_64)
     runs-on: ubuntu-latest
     env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-Zsanitizer=thread -Cllvm-args=-tsan-instrument-func-entry-exit=0"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-Zsanitizer=thread --cfg rustix_use_libc -Cllvm-args=-tsan-instrument-func-entry-exit=0"
       TSAN_OPTIONS: "suppressions=${{ github.workspace }}/scripts/tsan.supp:halt_on_error=1:second_deadlock_stack=1"
     steps:
       - uses: actions/checkout@v4
