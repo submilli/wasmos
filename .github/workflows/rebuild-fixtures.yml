@@ -29,6 +29,12 @@ jobs:
       - name: Install zstd
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd
 
+      # build_protocol_fixtures.py assembles the protocol/*.wat fixtures with it.
+      - name: Install wasm-tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-tools@1.248.0
+
       - name: Install and verify ABI v2 toolchain release
         env:
           TOOLCHAIN_RELEASE: ${{ inputs.toolchain_release }}
