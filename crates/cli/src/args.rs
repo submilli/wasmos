@@ -107,6 +107,9 @@ pub(crate) struct RunArgs {
     /// Per-process virtual address-space reservation (`TASK_SIZE`, e.g. `4g`, `16g`, `64g`).
     #[arg(long = "task-size", default_value = "16g")]
     pub(crate) task_size: String,
+    /// Most memory mappings (VMAs) the OS may hold at once; each is a host mapping (`vm.max_map_count`).
+    #[arg(long = "max-vmas", default_value = "16384", value_parser = clap::value_parser!(u64).range(1..))]
+    pub(crate) max_vmas: u64,
     /// Override on-disk compiled-module cache directory (defaults to `$WASMOS_CACHE_DIR` or `$SUBMILLI_HOME/wasmos/cache`, where `SUBMILLI_HOME` defaults to `~/.submilli`).
     #[arg(long = "cache-dir")]
     pub(crate) cache_dir: Option<PathBuf>,
@@ -425,6 +428,7 @@ mod tests {
                 assert_eq!(r.memory, "256m");
                 assert_eq!(r.cpus, "1");
                 assert_eq!(r.task_size, "16g");
+                assert_eq!(r.max_vmas, 16_384);
                 assert_eq!(r.network, "none");
                 assert_eq!(r.command, vec!["/bin/sh", "-c", "echo hi"]);
             } else {
@@ -439,6 +443,8 @@ mod tests {
             "4",
             "--task-size",
             "64g",
+            "--max-vmas",
+            "65530",
             "--cache-dir",
             "/tmp/custom-wasmos-cache",
             "wasmos",
@@ -449,6 +455,7 @@ mod tests {
             Ok(Cli { command: Commands::Run(r), .. })
                 if r.cpus == "4"
                     && r.task_size == "64g"
+                    && r.max_vmas == 65_530
                     && r.cache_dir == Some(PathBuf::from("/tmp/custom-wasmos-cache"))
                     && !r.no_cache
         ));

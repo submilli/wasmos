@@ -154,13 +154,14 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     let os = WasmOs::with_cache_and_task_size(mem_limit, task_size, cache_dir.as_deref())
         .map_err(|e| e.to_string())?
         .with_oom_policy(oom_policy)
+        .with_max_vmas(args.max_vmas)
         .with_vcpus(cpus);
     if let Some(short) = os.host_mapping_shortfall() {
         let _ = writeln!(
             io::stderr(),
             "wasmos: warning: the host allows {} mappings (vm.max_map_count), but an OS with this \
              memory limit can need {}; a guest that fragments its address space may get ENOMEM. \
-             Raise it with `sysctl -w vm.max_map_count={}` or lower --memory.",
+             Raise it with `sysctl -w vm.max_map_count={}`, or lower --memory or --max-vmas.",
             short.host_limit, short.worst_case, short.worst_case
         );
     }
