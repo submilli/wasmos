@@ -118,7 +118,9 @@ fn run_base_on_vcpus(base: BaseImage, argv0: &str, vcpus: usize) -> support::Run
         Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, vcpus)
             .unwrap_or_else(|e| panic!("Host::with_workers: {e}")),
     );
-    let os = WasmOs::with_host(host, 128 << 20).with_vcpus(vcpus);
+    // Six race children of five threads each live at once, and every thread is charged its
+    // fiber stack (4 MiB): 128 MiB left the OOM killer to end PID 1 when all were up together.
+    let os = WasmOs::with_host(host, 256 << 20).with_vcpus(vcpus);
     let cfg = VmRunConfig {
         base_image: base,
         binds: Vec::new(),
