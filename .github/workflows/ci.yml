@@ -303,7 +303,7 @@ jobs:
         run: cargo -Zbuild-std test --target x86_64-unknown-linux-gnu -p wasmos-kernel --lib
 
       - name: Run hostmem tests under ThreadSanitizer
-        run: cargo -Zbuild-std test --target x86_64-unknown-linux-gnu -p wasmos-hostmem --features wasmtime
+        run: cargo -Zbuild-std test --target x86_64-unknown-linux-gnu -p wasmos-hostmem --features wasmtime --lib --tests
 
       - name: Run multi-vCPU VM & concurrency suites under ThreadSanitizer
         run: |
