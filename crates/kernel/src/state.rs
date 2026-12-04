@@ -236,7 +236,10 @@ pub struct ProcessEntry {
 }
 
 impl ProcessEntry {
-    pub const DEFAULT_RLIMIT_NOFILE: (u64, u64) = (1024, 1024);
+    /// systemd's default: a soft limit that keeps descriptors within `select()`'s `FD_SETSIZE`, and a
+    /// hard limit that programs which need many descriptors raise it to (Node.js does at start-up;
+    /// each worker thread holds several).
+    pub const DEFAULT_RLIMIT_NOFILE: (u64, u64) = (1024, 524_288);
     pub const DEFAULT_RLIMIT_NPROC: (u64, u64) = (DEFAULT_PIDS_MAX, DEFAULT_PIDS_MAX);
     pub const DEFAULT_RLIMIT_SIGPENDING: (u64, u64) = DEFAULT_RLIMIT_SIGPENDING;
 

@@ -21,6 +21,7 @@ use wasmos_abi::Errno;
 
 use super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
 use crate::cputime::{duration_to_u64_ns, ns_to_clock_ticks};
+use crate::fd::MAX_FD_TABLE_SIZE;
 
 /// Reads and validates a 16-byte Linux `struct timespec` from non-null `ts_ptr` via [`GuestMem`].
 pub fn read_timespec_duration(ctx: &SyscallCtx<'_>, ts_ptr: u64) -> Result<Duration, Errno> {
@@ -160,6 +161,10 @@ pub fn sys_prlimit64(
             let lim = ctx.read_struct::<Rlimit64>(new_ptr)?;
             if lim.cur > lim.max {
                 return Err(Errno::Einval);
+            }
+            // Linux refuses a descriptor limit above `fs.nr_open`.
+            if resource == RLIMIT_NOFILE && lim.max > u64::try_from(MAX_FD_TABLE_SIZE).unwrap_or(0) {
+                return Err(Errno::Eperm);
             }
             Some(lim)
         } else {
@@ -322,7 +327,7 @@ mod tests {
         );
 
         assert_eq!(h.call(|c| sys_prlimit64(c, 0, 7, 0, rlim_buf)), SyscallOutcome::ok(0));
-        assert_eq!(h.mem.read_struct::<Rlimit64>(rlim_buf), Ok(Rlimit64 { cur: 1024, max: 1024 }));
+        assert_eq!(h.mem.read_struct::<Rlimit64>(rlim_buf), Ok(Rlimit64 { cur: 1024, max: 524_288 }));
         assert_eq!(h.call(|c| sys_prlimit64(c, 0, 9, 0, rlim_buf)), SyscallOutcome::ok(0));
         assert_eq!(
             h.mem.read_struct::<Rlimit64>(rlim_buf),
@@ -443,7 +448,7 @@ mod tests {
         // Lower RLIMIT_NOFILE to 5 (fds 0,1,2 are open, so 3 and 4 succeed, then EMFILE).
         assert_eq!(h.mem.write_struct(new_lim, &Rlimit64 { cur: 5, max: 42 }), Ok(()));
         assert_eq!(h.step_nr(nr::PRLIMIT64, &[0, 7, new_lim, old_lim]), SyscallOutcome::ok(0));
-        assert_eq!(h.mem.read_struct::<Rlimit64>(old_lim), Ok(Rlimit64 { cur: 1024, max: 1024 }));
+        assert_eq!(h.mem.read_struct::<Rlimit64>(old_lim), Ok(Rlimit64 { cur: 1024, max: 524_288 }));
         assert_eq!(h.step_nr(nr::GETRLIMIT, &[7, old_lim]), SyscallOutcome::ok(0));
         assert_eq!(h.mem.read_struct::<Rlimit64>(old_lim), Ok(Rlimit64 { cur: 5, max: 42 }));
 
@@ -458,5 +463,13 @@ mod tests {
         assert_eq!(h.step_nr(nr::SETRLIMIT, &[7, new_lim]), SyscallOutcome::ok(0));
         assert_eq!(h.step_nr(nr::CLOSE, &[3]), SyscallOutcome::ok(0));
         assert_eq!(h.step_nr(nr::DUP, &[0]), SyscallOutcome::err(Errno::Emfile));
+
+        // A hard limit above `fs.nr_open` is refused; below it, descriptors past 1024 can be had.
+        assert_eq!(h.mem.write_struct(new_lim, &Rlimit64 { cur: 8, max: (1 << 20) + 1 }), Ok(()));
+        assert_eq!(h.step_nr(nr::SETRLIMIT, &[7, new_lim]), SyscallOutcome::err(Errno::Eperm));
+        assert_eq!(h.mem.write_struct(new_lim, &Rlimit64 { cur: 4096, max: 1 << 20 }), Ok(()));
+        assert_eq!(h.step_nr(nr::SETRLIMIT, &[7, new_lim]), SyscallOutcome::ok(0));
+        assert_eq!(h.step_nr(nr::DUP3, &[0, 3000, 0]), SyscallOutcome::ok(3000));
+        assert_eq!(h.step_nr(nr::DUP3, &[0, 4096, 0]), SyscallOutcome::err(Errno::Ebadf));
     }
 }

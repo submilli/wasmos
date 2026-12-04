@@ -15,8 +15,9 @@ use crate::vfs::CharDevice;
 
 const SYNTHETIC_MTIME_SEC: i64 = 1_700_000_000;
 
-/// Maximum per-process file descriptor table slot (`0..1024`).
-pub const MAX_FD_TABLE_SIZE: i32 = 1024;
+/// Size of a process's file descriptor table: Linux's default `fs.nr_open`. No descriptor can be
+/// `>=` this, whatever `RLIMIT_NOFILE` says; each open descriptor is charged to the OS budget.
+pub const MAX_FD_TABLE_SIZE: i32 = 1 << 20;
 
 /// Open file description stored in the kernel-wide open-file table (so `dup` and
 /// `fork` share file offsets and `O_APPEND` / `O_NONBLOCK` status flags).

@@ -214,7 +214,7 @@ fn system_info_limits_times_rusage_and_affinity() {
     assert_eq!(read_u32_le(info, 104), Some(1));
 
     let lims = out.stdout.get(606..654).unwrap_or(&[]);
-    assert_eq!((read_u64_le(lims, 0), read_u64_le(lims, 8)), (Some(1024), Some(1024)));
+    assert_eq!((read_u64_le(lims, 0), read_u64_le(lims, 8)), (Some(1024), Some(524_288)));
     assert_eq!((read_u64_le(lims, 16), read_u64_le(lims, 24)), (Some(8 << 20), Some(16 << 20)));
     assert_eq!(
         (read_u64_le(lims, 32), read_u64_le(lims, 40)),

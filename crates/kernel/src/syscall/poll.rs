@@ -37,7 +37,9 @@ pub fn sys_ppoll(
     sigmask_ptr: u64,
     sigsetsize: u64,
 ) -> SyscallOutcome {
-    if nfds > u64::try_from(MAX_FD_TABLE_SIZE).unwrap_or(1024) {
+    // As on Linux, `nfds` may not exceed the caller's `RLIMIT_NOFILE`, which bounds what is read here.
+    let limit = ctx.kernel.active_proc().map_or(0, |p| p.fd_limit());
+    if nfds > u64::try_from(limit.min(MAX_FD_TABLE_SIZE)).unwrap_or(0) {
         return SyscallOutcome::err(Errno::Einval);
     }
     let guard = match enter_poll_wait(
