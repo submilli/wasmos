@@ -54,7 +54,7 @@ The decisions the rest of the document elaborates:
 5. **The kernel owns each process's address space**: sparse, page-protected, charged to the OS budget when mapped.
 6. **An OS that exceeds its memory limit is ended as a whole.** There is no init inside it to supervise a partial kill. The host and other OSes are never affected.
 7. **`fork` is stack unwind/rewind plus a copy into a new Store.** `posix_spawn` is a direct syscall with no unwinding.
-8. **Dynamic code is RV64GC, executed by a memory-safe interpreter**, entered through a gate on indirect calls. A whole statically linked `linux/riscv64` executable is not interpreted: it is translated ahead of time into a module and runs as compiled code.
+8. **Dynamic code is RV64GCV, executed by a memory-safe interpreter**, entered through a gate on indirect calls. A whole statically linked `linux/riscv64` executable is not interpreted: it is translated ahead of time into a module and runs as compiled code.
 9. **Signal handlers run purely inside Wasm.** The kernel never calls a guest handler from host code.
 10. **Shared memory is host page aliasing** between process memories, through one small `unsafe` crate.
 11. **ABI v2** carries the guest-visible parts of the above, and has one source of truth in this repository.
@@ -253,7 +253,7 @@ crates/
              task/ sched/ mm/ fs/ net/ signal/ futex/ tty/ time/ budget/ syscall/
   vm/        the Wasmtime layer: Host, process VMs, loader, fork/exec, dynamic-link
              runtime, vCPU loops, the GuestMem implementation, RV64 glue
-  rv64/      the RV64GC decoder and the interpreter (8.4). Pure; no Wasmtime, no kernel,
+  rv64/      the RV64GCV decoder and the interpreter (8.4). Pure; no Wasmtime, no kernel,
              no dependencies.
   rv64-aot/  ahead-of-time translator for linux/riscv64 executables (8.12). RISC-V to
              Cranelift IR; depends on abi, rv64 (for the decoder) and the engine's
@@ -483,7 +483,7 @@ This is the common process-creation path for language runtimes, and it works und
 
 ### 8.1 Model
 
-Wasm modules cannot be modified at run time, but Linux programs emit machine code: libffi closures, JIT compilers, PCRE2, `tcc -run`. WasmOS defines one machine-code ISA for memory mapped `PROT_EXEC`: **RV64GC** (riscv64, LP64D, little-endian). A memory-safe interpreter in the host executes it against the process's linear memory.
+Wasm modules cannot be modified at run time, but Linux programs emit machine code: libffi closures, JIT compilers, PCRE2, `tcc -run`. WasmOS defines one machine-code ISA for memory mapped `PROT_EXEC`: **RV64GCV** (riscv64, LP64D, little-endian). A memory-safe interpreter in the host executes it against the process's linear memory.
 
 - No host executable pages are created. The Wasm sandbox boundary is unchanged.
 - riscv64 Linux uses the same generic syscall numbers and struct layouts the kernel already implements, so `ecall` maps straight onto the syscall dispatcher.
@@ -526,7 +526,8 @@ For scalar prototypes this is exactly the RISC-V LP64D calling convention, so st
 
 A separate crate, `rv64` (`wasmos-rv64`), with `#![forbid(unsafe_code)]` and no dependencies: nothing of Wasmtime or the kernel.
 
-- **ISA:** RV64IMAFDC, Zicsr restricted to the floating-point CSRs, Zifencei. Everything else is an illegal instruction (`SIGILL`).
+- **ISA:** RV64IMAFDCV, Zicsr restricted to the floating-point, counter and vector CSRs, Zifencei. Everything else is an illegal instruction (`SIGILL`).
+- **Vectors** (`vector/`): V 1.0 with VLEN 128, for V8's WebAssembly SIMD on RISC-V and for compilers that vectorize loops. The vector unit is a type of its own, `Vregs`: the 32 registers and the vector CSRs, and `execute(inst, scalars, bus)`, which takes the scalar registers an instruction reads and returns the one it writes. The hart holds one, and a translated executable calls the same code through an import ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)), so the two cannot differ. The OP-V and vector load and store encodings decode to ten operations that say only which scalar registers an instruction uses; the instruction word stays in the decoded instruction, and the unit decodes the rest (`decode/vector.rs`). The choices the specification leaves open are in [`abi.md` 12.5](abi.md#125-what-rv64-code-sees): agnostic elements are left undisturbed, floating point follows the scalar model, and a load writes its registers only once every element is read.
 - **One instruction set.** The decoder is a module of this crate, and the ahead-of-time translator ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) decodes with the same one. Code a program generates at run time and a whole RISC-V executable therefore accept exactly the same instructions. Each side dispatches on the decoded operation in a match with no default case, so an extension is added to both or the build fails; `riscv_hwprobe` and `AT_HWCAP` ([8.9](#89-what-the-guest-sees)) then have one answer that is true for both.
 - **Shape:** a resumable state machine. `run(cpu, bus, budget)` executes until an event and returns it: `ecall`, `ebreak`, budget exhausted, a fault, or control leaving RISC-V code. The last is a jump to an address below `DYN_BASE`, which the hart is told at creation: the VM layer tells a return to the Wasm caller (the return sentinel) from a call out to a Wasm table entry by the target, and after a call out continues at `ra`, as if the callee had returned. The VM layer handles the event and calls `run` again. The interpreter never calls back into anything.
 - **Precise events.** A fault leaves the hart as it was before the faulting instruction, with `pc` at it. After an `ecall`, `pc` is past the instruction. The count of completed instructions is kept on the hart; the budget is a number of instructions.
@@ -535,7 +536,7 @@ A separate crate, `rv64` (`wasmos-rv64`), with `#![forbid(unsafe_code)]` and no 
 - **Atomics:** with the meaning the translator gives them ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)), on one `Bus` primitive, `compare_exchange`. `lr` loads and reserves the address with the value it read; `sc` succeeds if the reservation is for its address and a compare-exchange against that value does, and ends the reservation either way. An `amo*` is a compare-exchange loop, so it is atomic against other threads. An `lr`, `sc` or `amo*` at an address that is not a multiple of its size is a fault (`SIGBUS`), as on Linux.
   - **Where the reservation is dropped** besides `sc`: whenever `run` returns, for any event (the caller may let another thread run before it calls `run` again), at every call (`jal` with a link register), every `jalr`, and every taken branch or jump to an address at or below its own. The translator drops it at the entry of a function with an `sc`, at its loop headers (targets of backward branches), after a call and after an `ecall` ([`abi.md` 16.8](abi.md#168-threads)), so the two agree on every sequence that has only forward branches and no call between `lr` and `sc`, which is every sequence a compiler emits.
   - **Where the two can differ**, for the differential test (`arch-plan.md` M4-13): a loop header reached by falling through or by a forward jump, and a forward jump into another function, drop the reservation in translated code only; a `jalr` that stays inside a function drops it in the interpreter only; and the budget can end `run` between an `lr` and its `sc`, which then fails once and succeeds when the loop retries. A misaligned atomic is the host's business in translated code. Compiler sequences end with the same memory and registers in both; only the number of retries can differ.
-- **Written for this project.** No existing Rust emulator combines complete RV64GC, exact floating point, no `unsafe`, pluggable memory and user-mode operation.
+- **Written for this project.** No existing Rust emulator combines complete RV64GCV, exact floating point, no `unsafe`, pluggable memory and user-mode operation.
 
 ### 8.5 Calls out and syscalls
 
@@ -636,8 +637,8 @@ The interpreter keeps code decoded between calls, in a **decode cache** (`run_ca
 |---|---|
 | `riscv_flush_icache` (259) | drops the decode cache ([8.8](#88-code-changes)); flags other than 0 and `LOCAL` return `EINVAL` |
 | `riscv_hwprobe` (258) | reports IMA plus F, D and C; nothing optional (details in [`abi.md`](abi.md) §12.5) |
-| `AT_HWCAP` | `0x112D` (IMAFDC) |
-| `/proc/cpuinfo` | `isa : rv64imafdc_zicsr_zifencei` for every CPU |
+| `AT_HWCAP` | `0x20112D` (IMAFDCV) |
+| `/proc/cpuinfo` | `isa : rv64imafdcv_zicsr_zifencei` for every CPU |
 | `uname -m` | unchanged (`wasm64`) |
 | `/proc/<pid>/dyncall` | gate entries, instructions, calls out and `ecall`s of the process (`abi.md` §12.7). A gate call adds its counts when it leaves, under the kernel lock it takes then anyway, so counting costs the interpreter nothing more. |
 
@@ -723,13 +724,15 @@ The price is in the register dataflow: a register that a loop has changed must h
 - Neither the kernel nor the VM layer changed. The cost is one `mmap` and one `munmap` per thread, next to the instance, the kernel block and the stack a thread already costs.
 - `lr`/`sc`: the reservation is two globals, so each thread has its own. A function that contains an `sc` drops it wherever another thread of the process may have run: at its entry and its loop headers (the engine's preemption points), after a call and after an `ecall`. Whatever happened before control last arrived in that function is thereby forgotten, so no other function needs the store. On Linux a thread switch drops the reservation; this gives the same result without the kernel knowing the module has one.
 
+**Vectors** ([`abi.md` 16.9](abi.md#169-vectors)) are not lowered to IR. A thread's vector state is 544 bytes of its memory at the address in the global `rv64.vstate`, mapped at its first vector instruction, and every vector instruction is a call of the imported `submilli.__rv64_vector` with that address, the instruction word and the scalar registers it reads. The VM executes it on the interpreter's vector unit ([8.4](#84-the-interpreter)) over the process memory, so translated and interpreted code give every vector instruction the same result, and nothing in the translator knows what a vector instruction means. The state being memory makes `fork` and threads need nothing further, and the signal frame copies it into Linux's vector context and back. A call per instruction is slower than lowering each one to the engine's SIMD instructions would be; that is the step to take if a program spends its time in vector code, and it can be taken one operation at a time behind the same import.
+
 **Compile cost.** The engine computes a table's contents at compile time only up to its default limit of 1 Mi slots; past it, `_start` would set the table one element at a time, and a few MiB of code made that one function tens of millions of IR instructions. The VM raises the limit to the largest table the kernel allows (`Config::precomputed_table_limit`). With that, the dispatch, the shared fault block and the exits, translating Go's compiler takes about a tenth of the memory and time it did (`arch-plan.md` M4-25). Register allocation is most of what remains.
 
 **Caching.** The translator runs only on a miss of both module caches ([3.4](#34-instantiation)). A translated module is stored and mapped back like any other. Its cache key is the SHA-256 of the ELF file together with a fingerprint of the translator: a hash, taken at build time, of the translator's sources, the ABI crate and the engine patches. A change to how code is generated therefore misses every existing entry, with no version to bump. The engine's own version and settings are covered by the cache directory's name, as for WebAssembly.
 
 **Trust.** The executable comes from a guest filesystem. The translator runs in the host process and treats the file as hostile: it is `#![forbid(unsafe_code)]`, every size derived from the file is bounded, and a malformed file is `ENOEXEC`. The code it generates reaches memory only through the engine's checked accesses and the host only through the module's imports, so it can do nothing compiled WebAssembly cannot. The engine does not enforce that, though: the hook accepts any Cranelift IR. The translator is therefore part of the trusted computing base ([16](#16-security-model)), and the rule that keeps it safe is that every load and store it emits goes through the hook's bounds-checked address computation.
 
-**Not yet** (`arch-plan.md` M4-22 to M4-24): code of 32 MiB or more, dynamically linked executables, and instructions beyond RV64GC. A handler for a fault other than a null pointer does not run, as for WebAssembly ([3.5](#35-the-fault-boundary)). The 32 MiB bound is the function table: one slot per two bytes of code, charged to the OS budget at eight bytes a slot and capped below `DYN_BASE`. None of these changes the design above.
+**Not yet** (`arch-plan.md` M4-22 to M4-24): code of 32 MiB or more, dynamically linked executables, and instructions beyond RV64GCV. A handler for a fault other than a null pointer does not run, as for WebAssembly ([3.5](#35-the-fault-boundary)). The 32 MiB bound is the function table: one slot per two bytes of code, charged to the OS budget at eight bytes a slot and capped below `DYN_BASE`. None of these changes the design above.
 
 ## 9. Threads
 

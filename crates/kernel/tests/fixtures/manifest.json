@@ -425,6 +425,16 @@
       "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
     },
     {
+      "path": "rv64/vector.elf",
+      "sha256": "afe918c1f51abe9d1c341d7914bd781451fb33a31743ab06fa10964d76c48b7f",
+      "size": 37640,
+      "abi_major": 2,
+      "source": "rv64/vector.c",
+      "expected": "rv64/vector.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
       "path": "rv64/process.elf",
       "sha256": "06c26e41c68fa0a1e8b756a42cb48cd2568f981ff1e0fb5cd430e808cb278fc7",
       "size": 43728,

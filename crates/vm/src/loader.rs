@@ -8,8 +8,8 @@ use wasmos_abi::linux::{
     AT_EGID, AT_EUID, AT_GID, AT_HWCAP, AT_NULL, AT_PAGESZ, AT_RANDOM, AT_SECURE, AT_UID,
 };
 use wasmos_abi::{
-    ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, AT_HWCAP_RV64GC, Errno, SUBMILLI_KERNEL_BLOCK_IMPORT,
-    SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE, TargetHeader,
+    ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, AT_HWCAP_RV64GCV, Errno, SUBMILLI_KERNEL_BLOCK_IMPORT,
+    SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE, SUBMILLI_RV64_VECTOR_IMPORT, TargetHeader,
 };
 use wasmos_kernel::dylink::{PreloadedDsoCache, has_dylink_section};
 use wasmos_kernel::entropy::Entropy;
@@ -263,7 +263,7 @@ pub(crate) fn write_initial_stack(
         (AT_EUID, 0),
         (AT_GID, 0),
         (AT_EGID, 0),
-        (AT_HWCAP, AT_HWCAP_RV64GC),
+        (AT_HWCAP, AT_HWCAP_RV64GCV),
         (AT_SECURE, 0),
         (AT_RANDOM, random_ptr),
         (AT_NULL, 0),
@@ -334,6 +334,9 @@ fn resolve_static_import(
         }
         ExternType::Func(ty) if is_dyncall_import(mod_name, sym_name) => {
             Ok(Extern::Func(crate::dyncall::bind(&mut *store, ty, None)))
+        }
+        ExternType::Func(_) if mod_name == SUBMILLI_MODULE && sym_name == SUBMILLI_RV64_VECTOR_IMPORT => {
+            Ok(Extern::Func(crate::dyncall::bind_vector(&mut *store)))
         }
         _ => match linker
             .try_get_by_import(&mut *store, imp)

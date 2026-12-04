@@ -1,5 +1,7 @@
 //! The state of one RV64 hart in user mode.
 
+use crate::vector::Vregs;
+
 /// Registers of the interpreted code, and where that code may be.
 ///
 /// Addresses below `code_base` are not RISC-V code: a guest function pointer with such a
@@ -17,6 +19,8 @@ pub struct Cpu {
     code_base: u64,
     /// What the last `lr` reserved, until an `sc` or a drop (`interp::atomic`).
     reservation: Option<Reservation>,
+    /// The vector registers and CSRs.
+    v: Vregs,
 }
 
 /// The bits of `fcsr` that exist: `fflags` (0..5) and `frm` (5..8).
@@ -30,9 +34,9 @@ pub(crate) struct Reservation {
 }
 
 impl Cpu {
-    /// A hart with every register zero. Pass 0 as `code_base` when every address is code.
+    /// A hart with every register zero and `vtype.vill` set. Pass 0 as `code_base` when every address is code.
     pub const fn new(code_base: u64) -> Self {
-        Self { x: [0; 32], f: [0; 32], fcsr: 0, pc: 0, instret: 0, code_base, reservation: None }
+        Self { x: [0; 32], f: [0; 32], fcsr: 0, pc: 0, instret: 0, code_base, reservation: None, v: Vregs::new() }
     }
 
     /// Integer register `x<reg>`; `x0` reads as zero.
@@ -70,6 +74,15 @@ impl Cpu {
     /// Writes `fcsr`; bits above the low 8 are dropped, as on RISC-V.
     pub fn set_fcsr(&mut self, value: u32) {
         self.fcsr = value & FCSR_MASK;
+    }
+
+    /// The vector registers and CSRs.
+    pub const fn vregs(&self) -> &Vregs {
+        &self.v
+    }
+
+    pub fn vregs_mut(&mut self) -> &mut Vregs {
+        &mut self.v
     }
 
     /// The address of the next instruction to execute.

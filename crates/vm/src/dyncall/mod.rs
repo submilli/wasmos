@@ -33,6 +33,7 @@ mod callout;
 mod fork;
 mod record;
 mod signals;
+mod vector;
 
 use wasmos_abi::{DYN_BASE, DYN_RETURN_SENTINEL};
 use wasmos_kernel::dyncall_counts::DyncallCounts;
@@ -110,6 +111,8 @@ fn signature_of(ty: &FuncType) -> Option<Signature> {
 ///
 /// `table` is the function table RV64 code called through this import calls out to. A module
 /// that imports its table is bound with it; `None` is the table the calling module exports.
+pub(crate) use self::vector::bind as bind_vector;
+
 pub(crate) fn bind(store: &mut Store<StoreData>, ty: FuncType, table: Option<Table>) -> Func {
     match signature_of(&ty) {
         Some(sig) => Func::new(store, ty, move |mut caller, args, results| {

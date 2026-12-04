@@ -2,12 +2,13 @@
 
 mod atomic;
 mod cache;
-mod float;
+pub(crate) mod float;
 mod int;
 
 use crate::bus::{Bus, BusFault};
 use crate::cpu::Cpu;
 use crate::decode::{decode, Inst, Op};
+use crate::vector::{Scalars, VFault};
 use int::sext32;
 
 pub use cache::{run_cached, DecodeCache};
@@ -248,6 +249,21 @@ fn execute<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, pc: u64, inst: &Inst) ->
         | Fsgnj | Fsgnjn | Fsgnjx | Fmin | Fmax | FcvtToInt | FcvtFromInt | FcvtFloat
         | FmvToInt | FmvFromInt | Feq | Flt | Fle | Fclass => {
             float::execute(cpu, bus, inst)?;
+            return Ok(next);
+        }
+
+        Vsetvli | Vsetivli | Vsetvl | Vv | Vx | Vf | VtoX | VtoF | Vload | Vstore => {
+            let scalars = Scalars { x1: a, x2: b, f1: cpu.f(inst.rs1) };
+            let out = cpu.vregs_mut().execute(inst, scalars, bus).map_err(|fault| Event::Fault(match fault {
+                VFault::Illegal => Fault::Illegal,
+                VFault::Load { addr } => Fault::Load { addr },
+                VFault::Store { addr } => Fault::Store { addr },
+            }))?;
+            match inst.op {
+                VtoF => cpu.set_f(inst.rd, out),
+                Vsetvli | Vsetivli | Vsetvl | VtoX => cpu.set_x(inst.rd, out),
+                _ => {}
+            }
             return Ok(next);
         }
 

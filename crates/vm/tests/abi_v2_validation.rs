@@ -2,7 +2,7 @@
 
 mod wasm_builders;
 
-use wasmos_abi::{Errno, AT_HWCAP_RV64GC, DYN_BASE};
+use wasmos_abi::{Errno, AT_HWCAP_RV64GCV, DYN_BASE};
 use wasmos_kernel::net::NetworkConfig;
 use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::BaseImage;
@@ -376,7 +376,7 @@ fn riscv_syscalls_and_at_hwcap_follow_abi_v2() {
     body.extend_from_slice(&[
         0x20, 0x00, 0x42, 16, 0x7c, 0x21, 0x00, 0x0c, 0x00, 0x0b, 0x0b, 0x20, 0x01, 0x42,
     ]);
-    push_sleb(&mut body, i64::try_from(AT_HWCAP_RV64GC).unwrap_or(0));
+    push_sleb(&mut body, i64::try_from(AT_HWCAP_RV64GCV).unwrap_or(0));
     body.extend_from_slice(&[0x52, 0x04, 0x40, 0x41, 11, 0x10, 1, 0x1a, 0x0b]);
     body.extend_from_slice(&[0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x41, 0, 0x10, 2, 0x42]);
     push_sleb(&mut body, 0); // `riscv_hwprobe` with no pairs

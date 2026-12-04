@@ -176,6 +176,20 @@ pub fn thread_start_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) ->
     let pc = load(cx, I64, boot, BOOT_PC);
     cx.global_set(Layout::PC, pc)?;
     let page = cx.builder.ins().iconst(I64, PAGE as i64);
+    // A new thread has no vector state, as on Linux, until its first vector instruction
+    // (`vector`). An instance from the pool still holds the page of the thread that ran in
+    // it before, which nothing else refers to.
+    let old_vstate = cx.global_get(Layout::VSTATE)?;
+    cx.global_set(Layout::VSTATE, zero)?;
+    let release = cx.builder.create_block();
+    let enter = cx.builder.create_block();
+    cx.builder.set_cold_block(release);
+    cx.builder.ins().brif(old_vstate, release, &[], enter, &[]);
+    cx.builder.switch_to_block(release);
+    if call_import(cx, munmap, &[old_vstate, page])?.is_some() {
+        cx.builder.ins().jump(enter, &[]);
+    }
+    cx.builder.switch_to_block(enter);
     if call_import(cx, munmap, &[boot, page])?.is_some() {
         cx.return_call(layout.enter_func, &[pc])?;
     }

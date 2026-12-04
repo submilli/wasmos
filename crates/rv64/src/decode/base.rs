@@ -1,6 +1,6 @@
 //! The 32-bit encodings.
 
-use super::{sext, Inst, Op};
+use super::{sext, vector, Inst, Op};
 
 pub(super) fn decode32(w: u32) -> Inst {
     let opcode = w & 0x7f;
@@ -163,13 +163,14 @@ pub(super) fn decode32(w: u32) -> Inst {
         0x07 => match f3 {
             2 => mk(Fl, imm_i),
             3 => Inst { dbl: true, ..mk(Fl, imm_i) },
-            _ => ill,
+            _ => vector_mem(w, Vload, mk),
         },
         0x27 => match f3 {
             2 => mk(Fs, imm_s),
             3 => Inst { dbl: true, ..mk(Fs, imm_s) },
-            _ => ill,
+            _ => vector_mem(w, Vstore, mk),
         },
+        0x57 => decode_op_v(w, f3, mk),
         0x43 | 0x47 | 0x4b | 0x4f => {
             let dbl = match (w >> 25) & 3 {
                 0 => false,
@@ -221,4 +222,36 @@ fn decode_op_fp(f7: u32, f3: u32, rs2: u8, base: Inst) -> Inst {
         _ => return Inst::illegal(4),
     };
     Inst { op, dbl, ..base }
+}
+
+/// A vector load or store keeps its whole word in `imm`; the vector unit takes it apart.
+fn vector_mem(w: u32, op: Op, mk: impl Fn(Op, i64) -> Inst) -> Inst {
+    match vector::mem(w) {
+        Some(_) => mk(op, i64::from(w)),
+        None => Inst::illegal(4),
+    }
+}
+
+/// OP-V. The word is kept in `imm`; `Op` says only which scalar registers it uses.
+fn decode_op_v(w: u32, f3: u32, mk: impl Fn(Op, i64) -> Inst) -> Inst {
+    use vector::{Src, VOp};
+    use Op::*;
+    let word = i64::from(w);
+    if f3 == 7 {
+        return match vector::vset(w) {
+            Some(vector::Vset::Vli { .. }) => mk(Vsetvli, word),
+            Some(vector::Vset::Vivli { .. }) => mk(Vsetivli, word),
+            Some(vector::Vset::Vl) => mk(Vsetvl, word),
+            None => Inst::illegal(4),
+        };
+    }
+    let Some(arith) = vector::arith(w) else { return Inst::illegal(4) };
+    let op = match (arith.op, arith.src) {
+        (VOp::MvXS | VOp::Cpop | VOp::First, _) => VtoX,
+        (VOp::FmvFS, _) => VtoF,
+        (_, Src::X) => Vx,
+        (_, Src::F) => Vf,
+        (_, Src::V | Src::I) => Vv,
+    };
+    mk(op, word)
 }

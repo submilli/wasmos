@@ -13,12 +13,16 @@
 #![forbid(unsafe_code)]
 
 use wasmos_abi::DYN_BASE;
+use wasmos_rv64::vector::Vregs;
 use wasmos_rv64::Cpu;
 
-/// The size of a record: 70 words. A multiple of 16, like every frame `postlink` writes, so
-/// the top of the frame buffer stays aligned.
-pub(super) const BYTES: usize = WORDS * 8;
+/// The size of a record: 70 words of scalar state, then the vector state
+/// (`Vregs::to_bytes`). A multiple of 16, like every frame `postlink` writes, so the top of
+/// the frame buffer stays aligned.
+pub(super) const BYTES: usize = SCALAR_BYTES + Vregs::STATE_BYTES;
+const SCALAR_BYTES: usize = WORDS * 8;
 const WORDS: usize = 70;
+const _: () = assert!(BYTES.is_multiple_of(16));
 
 /// The first word of a record, less its low byte, which says what was pending. A gate
 /// import entered while the thread rewinds must find a record at the top of the frame
@@ -49,7 +53,7 @@ pub(super) enum Pending {
     Fork,
 }
 
-/// The record of `cpu`, stopped for `pending`.
+/// The record of `cpu`, stopped for `pending`: every register, the vector ones included.
 ///
 /// The count of instructions and the reservation of an `lr` are not in it. Nothing the code
 /// can observe depends on the first, and the second never outlives a return from the
@@ -63,7 +67,8 @@ pub(super) fn encode(cpu: &Cpu, pending: Pending) -> Vec<u8> {
     let x = (0..32).map(|reg| cpu.x(reg));
     let f = (0..32).map(|reg| cpu.f(reg));
     let mut bytes: Vec<u8> = head.into_iter().chain(x).chain(f).flat_map(u64::to_le_bytes).collect();
-    bytes.resize(BYTES, 0);
+    bytes.resize(SCALAR_BYTES, 0);
+    bytes.extend_from_slice(&cpu.vregs().to_bytes());
     bytes
 }
 
@@ -73,7 +78,8 @@ pub(super) fn decode(bytes: &[u8]) -> Option<(Cpu, Pending)> {
     if bytes.len() != BYTES {
         return None;
     }
-    let words: Vec<u64> = bytes.as_chunks::<8>().0.iter().map(|word| u64::from_le_bytes(*word)).collect();
+    let (scalar, vector) = bytes.split_at(SCALAR_BYTES);
+    let words: Vec<u64> = scalar.as_chunks::<8>().0.iter().map(|word| u64::from_le_bytes(*word)).collect();
     let word = |at: usize| words.get(at).copied();
     let tag = word(TAG)?;
     let pending = match (tag & !0xff == MAGIC, tag & 0xff) {
@@ -88,6 +94,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<(Cpu, Pending)> {
         cpu.set_x(reg, word(X.saturating_add(usize::from(reg)))?);
         cpu.set_f(reg, word(F.saturating_add(usize::from(reg)))?);
     }
+    *cpu.vregs_mut() = Vregs::from_bytes(vector.try_into().ok()?);
     Some((cpu, pending))
 }
 
@@ -105,6 +112,15 @@ mod tests {
         }
         cpu.set_pc(DYN_BASE + 0x124);
         cpu.set_fcsr(0xe1);
+        // Vector registers of distinct bytes; `vtype` e32 m1, `vl` 3, `vstart` 1, `vcsr` 5.
+        let mut v = [0_u8; Vregs::STATE_BYTES];
+        for (i, byte) in v.iter_mut().enumerate().take(512) {
+            *byte = i as u8;
+        }
+        for (n, word) in [0x10_u64, 3, 1, 5].into_iter().enumerate() {
+            v[512 + n * 8..520 + n * 8].copy_from_slice(&word.to_le_bytes());
+        }
+        *cpu.vregs_mut() = Vregs::from_bytes(&v);
         cpu
     }
 

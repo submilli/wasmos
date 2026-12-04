@@ -20,7 +20,7 @@ use wasm_encoder::{
     TableType, TypeSection, ValType,
 };
 use wasmos_abi::syscalls::{self, SyscallSpec, WasmScalar};
-use wasmos_abi::{TargetHeader, EXPORT_THREAD_START, TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL, TARGET_SECTION_NAME};
+use wasmos_abi::{TargetHeader, EXPORT_THREAD_START, SUBMILLI_MODULE, SUBMILLI_RV64_VECTOR_IMPORT, TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL, TARGET_SECTION_NAME};
 
 use crate::lower::{Layout, SignalLayout, SyscallImport, ThreadLayout};
 use crate::program::Program;
@@ -158,10 +158,11 @@ pub fn build(program: &Program) -> Envelope {
     let stack_top = stack_guard.saturating_add(PAGE).saturating_add(STACK_BYTES);
 
     let linux = syscall_imports(program);
-    // Function indices: the imports, then `_start`, `__rv64_enter`, the unknown-target
+    // Function indices: the `linux.*` imports, `submilli.__rv64_vector`, then `_start`, `__rv64_enter`, the unknown-target
     // function, the signal functions, the thread functions, the guest functions and their
     // twins.
-    let func_start = linux.specs.len() as u32;
+    let func_vector = linux.specs.len() as u32;
+    let func_start = func_vector.saturating_add(1);
     let func_enter = func_start.saturating_add(1);
     let func_unknown = func_start.saturating_add(2);
     let func_signal = func_start.saturating_add(3);
@@ -204,6 +205,7 @@ pub fn build(program: &Program) -> Envelope {
             munmap: linux.munmap,
             clone_func: func_thread_clone,
         },
+        vector_func: func_vector,
     };
 
     let mut types = TypeSection::new();
@@ -235,6 +237,10 @@ pub fn build(program: &Program) -> Envelope {
         let ty = FIRST_SYSCALL_TYPE.saturating_add(index as u32);
         imports.import(syscalls::LINUX_MODULE, spec.import_name, EntityType::Function(ty));
     }
+    // `(state, word, x1, x2, f1) -> result` (`lower::vector`).
+    let vector_type = FIRST_SYSCALL_TYPE.saturating_add(signatures.len() as u32);
+    types.ty().function([ValType::I64, ValType::I32, ValType::I64, ValType::I64, ValType::I64], [ValType::I64]);
+    imports.import(SUBMILLI_MODULE, SUBMILLI_RV64_VECTOR_IMPORT, EntityType::Function(vector_type));
 
     let guest_funcs = program.functions.len().saturating_add(program.twins.len());
     let mut functions = FunctionSection::new();
@@ -289,6 +295,7 @@ pub fn build(program: &Program) -> Envelope {
     exports.export("rv64.reserved_value", ExportKind::Global, Layout::RESERVED_VALUE);
     exports.export("rv64.pc", ExportKind::Global, Layout::PC);
     exports.export("rv64.child_sp", ExportKind::Global, Layout::CHILD_SP);
+    exports.export("rv64.vstate", ExportKind::Global, Layout::VSTATE);
 
     // Slot `(pc - text_base) / 2` is the function containing `pc`. One segment per range of
     // code; the slots between ranges stay null, so a jump there faults.
@@ -334,6 +341,7 @@ pub fn build(program: &Program) -> Envelope {
     for (spec, func) in linux.specs.iter().zip(0u32..) {
         func_names.append(func, spec.import_name);
     }
+    func_names.append(func_vector, SUBMILLI_RV64_VECTOR_IMPORT);
     func_names.append(func_start, "__rv64_start");
     func_names.append(func_enter, "__rv64_enter");
     func_names.append(func_unknown, "__rv64_unknown_target");

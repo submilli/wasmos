@@ -15,3 +15,5 @@ zig cc $FLAGS -static -o crash.elf crash.c
 zig cc $FLAGS -static -o signals.elf signals.c
 zig cc $FLAGS -static -o threads.elf threads.c
 zig cc $FLAGS -static -o goruntime.elf goruntime.c
+# With the vector extension, which the compiler also uses for loops of its own and in musl.
+zig cc $FLAGS -mcpu=baseline_rv64+v -static -o vector.elf vector.c

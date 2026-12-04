@@ -108,6 +108,7 @@ impl Lower<'_, '_, '_, '_> {
                 self.atomic(inst)?;
             }
             Csrrw | Csrrs | Csrrc | Csrrwi | Csrrsi | Csrrci => self.csr(inst)?,
+            Vsetvli | Vsetivli | Vsetvl | Vv | Vx | Vf | VtoX | VtoF | Vload | Vstore => self.vector(inst)?,
             Fl | Fs | Fmadd | Fmsub | Fnmsub | Fnmadd | Fadd | Fsub | Fmul | Fdiv | Fsqrt | Fsgnj | Fsgnjn
             | Fsgnjx | Fmin | Fmax | FcvtToInt | FcvtFromInt | FcvtFloat | FmvToInt | FmvFromInt | Feq | Flt
             | Fle | Fclass => self.float(inst)?,
@@ -284,14 +285,15 @@ impl Lower<'_, '_, '_, '_> {
         Ok(())
     }
 
-    /// The floating-point CSRs: `fflags` (1), `frm` (2), `fcsr` (3), and the counters
-    /// (`counter`). Any other CSR is an illegal instruction in user mode here.
+    /// The floating-point CSRs: `fflags` (1), `frm` (2), `fcsr` (3), the counters
+    /// (`counter`) and the vector CSRs (`vector`). Any other CSR is an illegal instruction in user mode here.
     fn csr(&mut self, inst: &Inst) -> WasmResult<()> {
         let (shift, mask): (u64, u64) = match inst.imm {
             1 => (0, 0x1f),
             2 => (5, 0x7),
             3 => (0, 0xff),
             csr if COUNTER_CSRS.contains(&csr) => return self.counter(inst),
+            csr if wasmos_rv64::vector::is_csr(csr) => return self.vector_csr(inst),
             _ => {
                 self.cx.trap_unreachable();
                 let dead = self.cx.builder.create_block();

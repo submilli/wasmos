@@ -119,8 +119,12 @@ impl Block {
     }
 
     /// Whether `inst`, about to run with the registers of `cpu`, may store into the block.
-    /// Every store is at most 8 bytes.
+    /// Every scalar store is at most 8 bytes.
     fn may_rewrite(&self, cpu: &Cpu, inst: &Inst) -> bool {
+        // A vector store's bytes can be anywhere: it always ends the block.
+        if inst.op == Op::Vstore {
+            return true;
+        }
         if !stores(inst.op) {
             return false;
         }

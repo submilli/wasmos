@@ -51,12 +51,19 @@ fn a_counter_cannot_be_written() {
 
 #[test]
 fn other_csrs_are_illegal() {
-    // `mstatus`, `sstatus`, `satp`, `ustatus`, `vl`, `seed` and the high counters of RV32.
-    for number in [0x300, 0x100, 0x180, 0x000, 0xc20, 0x015, 0xc80, 0xc81, 0x004] {
+    // `mstatus`, `sstatus`, `satp`, `ustatus`, `seed` and the high counters of RV32.
+    for number in [0x300, 0x100, 0x180, 0x000, 0x015, 0xc80, 0xc81, 0x004] {
         for funct3 in [1, 2] {
             let (event, _) = run_one(csr(funct3, number, 0, A0), 1);
             assert_eq!(event, Event::Fault(Fault::Illegal), "csr {number:#x} funct3 {funct3}");
         }
+    }
+    // `vl`, `vtype` and `vlenb` can be read and not written.
+    for number in [0xc20, 0xc21, 0xc22] {
+        let (event, _) = run_one(csr(1, number, A1, A0), 1);
+        assert_eq!(event, Event::Fault(Fault::Illegal), "csrrw {number:#x}");
+        let (event, _) = run_one(csr(2, number, 0, A0), 1);
+        assert_eq!(event, Event::Budget, "csrr {number:#x}");
     }
 }
 

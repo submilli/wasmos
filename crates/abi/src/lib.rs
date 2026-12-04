@@ -45,21 +45,23 @@ pub const ARG_MAX_BYTES: usize = 2 << 20;
 /// Maximum length of a single `execve` argument or environment string (128 KiB, `docs/abi.md` §4).
 pub const ARG_SINGLE_MAX_BYTES: usize = 128 << 10;
 
-/// `AT_HWCAP` value advertising RV64IMAFDC (`docs/abi.md` §4, §12.5).
-pub const AT_HWCAP_RV64GC: u64 = 0x112D;
+/// `AT_HWCAP` value advertising RV64IMAFDCV (`docs/abi.md` §4, §12.5).
+pub const AT_HWCAP_RV64GCV: u64 = 0x0020_112D;
 
 /// `SYS_riscv_flush_icache` local-hart flag (`docs/abi.md` §12.5).
 pub const SYS_RISCV_FLUSH_ICACHE_LOCAL: u64 = 1;
 
 /// The `isa` line of `/proc/cpuinfo`: the RV64 instruction set executable memory runs
-/// (`docs/abi.md` §12.5, `docs/arch.md` §8.9). The same set as [`AT_HWCAP_RV64GC`].
-pub const RV64_ISA: &str = "rv64imafdc_zicsr_zifencei";
+/// (`docs/abi.md` §12.5, `docs/arch.md` §8.9). The same set as [`AT_HWCAP_RV64GCV`].
+pub const RV64_ISA: &str = "rv64imafdcv_zicsr_zifencei";
 
 /// Runtime import/export names (`docs/abi.md` §2.4, §2.5).
 pub const SUBMILLI_MODULE: &str = "submilli";
 pub const SUBMILLI_MEMORY_IMPORT: &str = "memory";
 pub const SUBMILLI_KERNEL_BLOCK_IMPORT: &str = "__kernel_block";
 pub const SUBMILLI_DYNCALL_PREFIX: &str = "dyncall_";
+/// The vector unit of a translated RISC-V executable (`docs/abi.md` §16.9).
+pub const SUBMILLI_RV64_VECTOR_IMPORT: &str = "__rv64_vector";
 
 pub const EXPORT_START: &str = "_start";
 pub const EXPORT_THREAD_START: &str = "__submilli_thread_start";

@@ -24,6 +24,7 @@ mod ops;
 mod signal;
 mod syscall;
 mod thread;
+mod vector;
 
 pub use glue::{enter_function, start_function, unknown_function};
 pub use signal::{deliver_function, sigaction_function, sigreturn_function};
@@ -113,6 +114,8 @@ pub struct Layout {
     pub clock_gettime: Option<SyscallImport>,
     pub signals: SignalLayout,
     pub threads: ThreadLayout,
+    /// Imported `submilli.__rv64_vector`: runs a vector instruction (`vector`).
+    pub vector_func: u32,
 }
 
 impl Layout {
@@ -131,10 +134,13 @@ impl Layout {
     pub const PC: u32 = 67;
     /// The module's own globals are `FIRST_DEFINED_GLOBAL..GLOBAL_END`.
     pub const FIRST_DEFINED_GLOBAL: u32 = 1;
-    pub const GLOBAL_END: u32 = 69;
+    pub const GLOBAL_END: u32 = 70;
     /// The stack a `vfork`-style `clone` gave its child, from the call until the child takes it
     /// (see `syscall`). Zero otherwise.
     pub const CHILD_SP: u32 = 68;
+    /// Address of the thread's vector state, or zero before its first vector instruction
+    /// (`vector`).
+    pub const VSTATE: u32 = 69;
 
     pub const fn x_global(reg: u8) -> u32 {
         reg as u32

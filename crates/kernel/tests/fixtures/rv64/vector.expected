@@ -1,0 +1,25 @@
+loop int32 ok
+loop saxpy ok
+memcpy strlen ok
+widening reduction ok
+ordered fp reduction ok
+mask merge ok
+cpop first ok
+compress ok
+gather ok
+slidedown ok
+strided ok
+indexed ok
+segment ok
+fcvt rtz ok
+fwcvt ok
+narrow clip ok
+vlenb ok
+vlmax e8m8 ok
+vxrm vcsr ok
+saturate vxsat ok
+signal frame vector context ok
+vector state after handler ok
+fork child vectors ok
+threads ok
+failures 0

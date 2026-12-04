@@ -175,7 +175,8 @@ fn spec(c: u32) -> Spec {
 fn meaning(inst: &Inst) -> (Op, bool, i64, [u8; 3]) {
     let (rd, rs1, rs2) = match inst.shape() {
         Shape::None | Shape::Ecall => (0, 0, 0),
-        Shape::Rd => (inst.rd, 0, 0),
+        Shape::Rd | Shape::Frd => (inst.rd, 0, 0),
+        Shape::Rs1 | Shape::Frs1 => (0, inst.rs1, 0),
         Shape::RdRs1 | Shape::FrdRs1 | Shape::FrdFrs1 | Shape::RdFrs1 => (inst.rd, inst.rs1, 0),
         Shape::Rs1Rs2 | Shape::Rs1Frs2 => (0, inst.rs1, inst.rs2),
         Shape::RdRs1Rs2 | Shape::FrdFrs1Frs2 | Shape::RdFrs1Frs2 | Shape::FrdFrs1Frs2Frs3 => {

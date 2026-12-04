@@ -163,6 +163,7 @@ Last updated: 2026-12-04. This is the only place status is recorded.
 | M4-23 | Dynamically linked RISC-V executables | L | Fable 5.2 | M4-18 | `waiting` |
 | M4-24 | RISC-V extensions beyond RV64GC | M | Opus 5.5 | M4-18 | `waiting` |
 | M4-25 | The Go toolchain as the first RISC-V package | M | Opus 5.5 | M4-19, M4-20 | `done` |
+| M4-26 | The vector extension (V) | L | Opus 5.5 | M4-10, M4-18 | `done` |
 
 **M5 — Threads and signals**
 
@@ -1340,6 +1341,17 @@ Repo: K, P · Depends: M4-19, M4-20 · Model: Opus 5.5
   - **Package:** `go` in `wasmos-packages` repackages the release under `/usr/local/go`, with `/usr/bin/go` and `/usr/bin/gofmt` linking to it; the package check accepts a static riscv64 ELF as an executable (`is_static_riscv64_elf`). One file of the release, `src/cmd/compile/profile.sh`, is executable without a `#!` line and loses the bit.
   - **CI:** the `go-toolchain` job pulls `ghcr.io/wasmos-pkgs/go:v2-1.27.4-r0` and runs `tests/go/check.py`: `go version`, `gofmt` of a badly formatted file, `go build` of `tests/go/demo` (four goroutines, and the program starting itself as a child), then the built program, each compared with what Linux prints. A cold run is about 45 s and 3.5 GB; compiled code is cached between runs. Run locally against the package the recipe built; the job goes green once the packages repository publishes the package.
   - **No Go binary among the fixtures.** `goruntime.c` covers each mechanism and rebuilds bit for bit with Zig; a Go binary is megabytes, takes seconds to translate in every test run, and would need a second toolchain. The real Go programs are the CI job's.
+
+### M4-26 · The vector extension (V) `L`
+Repo: K · Depends: M4-10, M4-18 · Model: Opus 5.5
+- **Why:** Node.js needs it (M4-17). pnpm 12 ships as `@pnpm/wasm`, a 45 MB WebAssembly module with about 281,000 SIMD instructions, and V8 compiles WebAssembly SIMD to RISC-V only through V (`CpuFeatures::SupportsWasmSimd128()` is `RISCV_SIMD`). Without V, Node refuses the module and pnpm cannot run; turning WebAssembly off in Node removes pnpm with it.
+- **Do:** V 1.0 with VLEN 128 in the interpreter and in RISC-V executables, with one implementation for both; report it in `AT_HWCAP`, `riscv_hwprobe` and `/proc/cpuinfo`; carry the vector state through `fork` under interpreter frames (M4-10), signal handlers and threads.
+- **Outcome:** done on 2026-12-04.
+  - **One vector unit** (`crates/rv64/src/vector/`): `Vregs` holds the registers and the vector CSRs and executes an instruction given the scalar registers it reads. The decoder gives the OP-V and vector memory encodings ten operations that say only which scalar registers they use (`decode/vector.rs` decodes the rest). Every instruction of V is there: integer, fixed point (`vxrm`, `vxsat`), widening and narrowing, carry, compares, reductions, masks, permutations, single- and double-precision floating point with the scalar model (`abi.md` §12.5) and the specification's `vfrec7` / `vfrsqrt7` tables, and loads and stores of every kind with segments and fault-only-first.
+  - **Interpreter:** the hart holds a `Vregs`. The fork record grows from 560 to 1104 bytes (`dyncall/record.rs`).
+  - **Translator:** no vector IR. Each vector instruction is a call of the new import `submilli.__rv64_vector` (`crates/vm/src/dyncall/vector.rs`) with the address of the thread's vector state, which is 544 bytes of its memory at `rv64.vstate`, mapped at first use (`abi.md` §16.9). `fork` copies it as memory; a new thread starts without one, and a reused instance unmaps the old thread's page. The signal frame gains Linux's vector context, so it is 1664 bytes for a thread with vector state and 1088 otherwise.
+  - **Tests:** `crates/rv64/tests/interp_vector.rs` (the unit through the interpreter) and the fixture `rv64/vector.elf`, built with `-mcpu=baseline_rv64+v`: loops clang vectorizes (musl's `memcpy` and `strlen` included), intrinsics for each group, the CSRs, a handler that reads the vector context and clobbers every register, `fork` and four threads with different `vtype`s. All of it passes translated.
+  - **Left:** V8 with VLEN 128 needs a patch to set it, since WebAssembly cannot read `vlenb` (packages, `nodejs` patch 0002). A call per instruction is the cost in translated code; lowering hot operations to the engine's SIMD is the step if a program spends its time there. Half precision (Zvfh) and the vector crypto and bit-manipulation extensions are not implemented. Linux may discard vector registers at a system call; here they are kept.
 
 ---
 

@@ -111,6 +111,7 @@ Exec fails with `ENOEXEC` when the section is missing or malformed, the major ve
 | `submilli` | `__kernel_block` | `(global (mut i64))` | address of the calling thread's kernel block ([section 6](#6-the-kernel-block)). **v2:** every module that needs the block imports this global, in every link mode. |
 | `linux` | `SYS_<name>` | function, result `i64` | a system call ([section 5](#5-system-calls)). **v2:** the module was `wali`. |
 | `submilli` | `dyncall_<sig>` | function | a call into RV64 code ([section 12](#12-dynamic-code)). Added by `postlink`. **v2.** |
+| `submilli` | `__rv64_vector` | `(func (param i64 i32 i64 i64 i64) (result i64))` | a vector instruction of a translated RISC-V executable ([16.9](#169-vectors)). Only such a module imports it. **v2.** |
 | `env`, `GOT.mem`, `GOT.func` | various | various | dynamic linking ([section 13](#13-dynamic-linking)) |
 
 **v2:** the import `submilli.yield` no longer exists. A thread gives up the processor with `sched_yield` and is preempted otherwise.
@@ -177,7 +178,7 @@ The auxiliary vector contains at least:
 |---|---|
 | `AT_PAGESZ` (6) | 65536 |
 | `AT_UID` (11), `AT_EUID` (12), `AT_GID` (13), `AT_EGID` (14) | the process credentials |
-| `AT_HWCAP` (16) | `0x112D`, the RV64 extensions IMAFDC. **v2.** |
+| `AT_HWCAP` (16) | `0x20112D`, the RV64 extensions IMAFDCV. **v2.** |
 | `AT_SECURE` (23) | 0 |
 | `AT_RANDOM` (25) | address of 16 random bytes |
 
@@ -718,9 +719,9 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 | Interface | Value |
 |---|---|
 | `riscv_flush_icache` (259) | must be called after writing code, as on Linux. Flags other than 0 and `SYS_RISCV_FLUSH_ICACHE_LOCAL` fail with `EINVAL`. The kernel does not depend on it: code runs as memory holds it when it runs, with or without the call, `fence.i` or a change of protection ([`arch.md` 8.8](arch.md#88-code-changes)). |
-| `riscv_hwprobe` (258) | reports IMA, F, D and C, and nothing optional; see below |
-| `AT_HWCAP` | `0x112D` |
-| `/proc/cpuinfo` | `isa : rv64imafdc_zicsr_zifencei` for every CPU |
+| `riscv_hwprobe` (258) | reports IMA, F, D, C and V, and no Z extension; see below |
+| `AT_HWCAP` | `0x20112D` |
+| `/proc/cpuinfo` | `isa : rv64imafdcv_zicsr_zifencei` for every CPU |
 | `uname -m` | `wasm64` |
 | `cycle`, `time`, `instret` (CSRs `0xc00`..`0xc02`) | each reads `CLOCK_MONOTONIC` in nanoseconds: there is no count of cycles or instructions. A write to one is an illegal instruction, as on hardware. The same holds in a RISC-V executable ([16](#16-risc-v-executables)), where the Go runtime's `cputicks` is `rdtime`. |
 
@@ -730,7 +731,7 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 |---|---|
 | `MVENDORID`, `MARCHID`, `MIMPID` (0–2) | 0 |
 | `BASE_BEHAVIOR` (3) | `IMA` |
-| `IMA_EXT_0` (4) | `FD` \| `C`: no V and no Z extension |
+| `IMA_EXT_0` (4) | `FD` \| `C` \| `V`: no Z extension |
 | `CPUPERF_0` (5), `MISALIGNED_SCALAR_PERF` (9) | `MISALIGNED_UNKNOWN` |
 | `ZICBOZ_BLOCK_SIZE` (6) | 0 |
 | `HIGHEST_VIRT_ADDRESS` (7) | `TASK_SIZE` − 1 |
@@ -746,6 +747,19 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 
 `fflags`, `frm` and `fcsr` can be read and written, and hold what was last written. So `fesetround` succeeds and `fegetround` returns the mode that was set, but results stay rounded to nearest, and `fetestexcept` reports nothing.
 
+**Vectors.** V is the vector extension 1.0 with `VLEN` = 128 (`vlenb` 16) and `ELEN` = 64: every instruction of it, the loads and stores of every kind (fault-only-first included), and the CSRs `vstart`, `vxsat`, `vxrm`, `vcsr`, `vl`, `vtype` and `vlenb`. The specification leaves some choices to an implementation; these are made:
+
+| | Here |
+|---|---|
+| tail- and mask-agnostic elements | left undisturbed |
+| `vl` for an AVL between VLMAX and 2·VLMAX | VLMAX |
+| floating point | single and double only (no Zvfh): an instruction at SEW 8 or 16 is illegal. Rounded to nearest, ties to even, except the `rtz` conversions and `vfncvt.rod`; no flags in `fflags`; the canonical NaN for every NaN produced, as for F and D |
+| `vfrec7.v`, `vfrsqrt7.v` | the specification's tables |
+| a fault in a load | the destination is unchanged and the instruction is not complete. A fault-only-first load faults only at element 0 and otherwise sets `vl` to the element that faulted |
+| a fault in a store | the elements before the faulting one are written and `vstart` names it. A whole-register store (`vs<n>r.v`) and a mask store (`vsm.v`) are written whole or not at all |
+
+A thread starts with `vtype.vill` set and the registers zero, and a vector instruction other than `vset*`, a whole-register move (`vmv<n>r.v`), load (`vl<n>r.v`) or store (`vs<n>r.v`) faults with `SIGILL` until a `vset*` has made a valid `vtype`. The interpreter and the translator ([16.9](#169-vectors)) execute vectors with the same code.
+
 Everything else is exact: singles are NaN-boxed, `fmin` and `fmax` treat a NaN as RISC-V does, conversions to integers saturate, and **the NaN an arithmetic instruction produces is the canonical one** (`0x7fc00000`, `0x7ff8000000000000`). A result therefore does not depend on the host the kernel runs on. The same holds for a RISC-V executable ([16](#16-risc-v-executables)): interpreted and translated code give every floating-point instruction the same result, bit for bit.
 
 ### 12.6 Fork and dynamic code
@@ -754,14 +768,14 @@ A module linked with `--dyncall-may-fork` has every gate treated as a `fork` cal
 
 `postlink` sets `FORK_FROM_TABLE` on any module in which a function that can reach `fork` is in the function table, which is the condition under which RV64 code could reach `fork` at all. The kernel's rule is in [8.3](#83-when-fork-is-refused).
 
-**What RV64 code sees of a `fork`** is what C code sees: the function it called, or its own `ecall`, returns once in each process. Every integer and floating-point register, `fcsr` and the memory are in the child what they were in the parent, except the result of the `fork`.
+**What RV64 code sees of a `fork`** is what C code sees: the function it called, or its own `ecall`, returns once in each process. Every integer, floating-point and vector register, `fcsr`, the vector CSRs and the memory are in the child what they were in the parent, except the result of the `fork`.
 
 **How.** RV64 code cannot be instrumented, so the kernel saves and restores it. The sequence of [8.1](#81-the-sequence) passes through an RV64 frame like this:
 
 1. **Unwind.** A function the code called returns with `state` *unwinding*, or an `ecall` of the code forked. The kernel pushes one **record** on the frame buffer, at `frame_buf_top`, and returns from the gate import. The result of the import is unspecified; the instrumented caller of the gate does not use it.
 2. **Rewind.** The instrumented caller calls the gate again with the original target. The import finds `state` *rewinding*, ignores its arguments, and pops the record. If the code was waiting for a function, the kernel calls that table entry again, and the code goes on when it returns. If the code had made the `ecall`, the kernel sets `state` to *running* and the `ecall` returns `fork_result`, as the code around `linux.SYS_fork` does.
 
-- **The record** holds the program counter, the integer and floating-point registers, `fcsr`, and what the code was waiting for. It is 560 bytes, and its format is private to the kernel. A thread can have 128 RV64 frames ([12.1](#121-the-gate)), so their records take at most 70 KiB of the frame buffer.
+- **The record** holds the program counter, the integer, floating-point and vector registers, `fcsr`, the vector CSRs, and what the code was waiting for. It is 1104 bytes, and its format is private to the kernel. A thread can have 128 RV64 frames ([12.1](#121-the-gate)), so their records take at most 138 KiB of the frame buffer.
 - **`__stack_pointer`** follows the rule of [8.1](#81-the-sequence) here too. When a function the code called comes back unwinding, the kernel does not put the global back, and when it calls the function again it does not set it. The value for the caller of the code is in the record, and the global gets it when the function finally returns.
 - **A function can fork more than once** before it returns to the code. Each time the code's frame is saved again and the call is made again.
 - **If the record does not fit** in the frame buffer, the process ends with `SIGILL`, as for a frame ([8.1](#81-the-sequence)). So does a gate import that is entered while `state` is *rewinding* and finds no record on top of the frame buffer: the frames are out of step, which a correctly instrumented program cannot cause.
@@ -902,7 +916,7 @@ This section is the contract for such a program. It replaces sections 2 and 4 fo
 `execve`, `SYS_spawn` and a `#!` line accept a file that starts with the ELF magic, is `ELFCLASS64`, little-endian, `ET_EXEC` or `ET_DYN`, and has `e_machine = EM_RISCV` (243). Such a file needs no `submilli.target` section. It runs if all of these hold; otherwise the call fails with `ENOEXEC`:
 
 - **No `PT_INTERP`.** Static and static-PIE executables only. An `ET_DYN` image is loaded at 64 KiB; an `ET_EXEC` image where it was linked.
-- **RV64GC** (IMAFDC with `Zicsr` and `Zifencei`), LP64D. An instruction outside it traps with `SIGILL` when reached. Floating point rounds to nearest and sets no exception flags ([12.5](#125-what-rv64-code-sees)).
+- **RV64GCV** (IMAFDCV with `Zicsr` and `Zifencei`), LP64D. An instruction outside it traps with `SIGILL` when reached. Floating point rounds to nearest and sets no exception flags, and vectors are as in [12.5](#125-what-rv64-code-sees).
 - Every `PT_LOAD` segment lies at or above 64 KiB and below 1 TiB, and the entry point is in executable code.
 - From the first byte of code to the last is less than 32 MiB. The module's function table has one slot per two bytes of code and may not reach `DYN_BASE` slots.
 
@@ -914,8 +928,8 @@ The translated module is an ordinary ABI v2 static image with the header `major 
 
 | | |
 |---|---|
-| Imports | `submilli.memory`, `submilli.__kernel_block`, and `linux.SYS_*` as below. Every module imports `SYS_mprotect`, `SYS_mmap`, `SYS_munmap`, `SYS__syscall`, `SYS_rt_sigaction`, `SYS_rt_sigreturn`, `SYS_sigdeliver`, `SYS_sigfault`, `SYS_thread_clone` and `SYS_clock_gettime` (for the counter CSRs, [12.5](#125-what-rv64-code-sees)), whatever the program calls. No dyncall gates, no `env` imports. |
-| Exports | `_start` and `__submilli_thread_start` ([16.8](#168-threads)); `__stack_pointer` (`sp`, `x2`) and `__tls_base` (`tp`, `x4`); the whole register file as mutable globals `rv64.x1`..`rv64.x31`, `rv64.f0`..`rv64.f31`, `rv64.fcsr`, `rv64.pc`, `rv64.reserved_addr`, `rv64.reserved_value`, `rv64.child_sp`. No `__submilli_signal_poll` ([16.6](#166-signals)). |
+| Imports | `submilli.memory`, `submilli.__kernel_block`, `submilli.__rv64_vector` ([16.9](#169-vectors)), and `linux.SYS_*` as below. Every module imports `SYS_mprotect`, `SYS_mmap`, `SYS_munmap`, `SYS__syscall`, `SYS_rt_sigaction`, `SYS_rt_sigreturn`, `SYS_sigdeliver`, `SYS_sigfault`, `SYS_thread_clone` and `SYS_clock_gettime` (for the counter CSRs, [12.5](#125-what-rv64-code-sees)), whatever the program calls. No dyncall gates, no `env` imports. |
+| Exports | `_start` and `__submilli_thread_start` ([16.8](#168-threads)); `__stack_pointer` (`sp`, `x2`) and `__tls_base` (`tp`, `x4`); the whole register file as mutable globals `rv64.x1`..`rv64.x31`, `rv64.f0`..`rv64.f31`, `rv64.fcsr`, `rv64.pc`, `rv64.reserved_addr`, `rv64.reserved_value`, `rv64.child_sp`, and `rv64.vstate` ([16.9](#169-vectors)). No `__submilli_signal_poll` ([16.6](#166-signals)). |
 | Table | one slot per two bytes of code, holding the function that contains that address, and one slot after them for the address a signal handler returns to |
 | Data | passive segments only, copied in by `_start` |
 
@@ -969,7 +983,7 @@ The program's libc knows nothing of `signal_pending`, `SYS_sigdeliver` or the fr
 | after every `ecall` | checks `signal_pending` and the restart code |
 | at loop headers and function entries | nothing on the fast path. When the engine's preemption check finds a poll requested, it branches to code of the function that stores the registers the function holds and delivers |
 
-**Delivery.** The module calls `SYS_sigdeliver(sp)`. The kernel chooses the signal and the stack and writes its frame ([10.5](#105-structures-and-constants)). Directly below it the module writes Linux's riscv64 `struct rt_sigframe`, 1088 bytes:
+**Delivery.** The module calls `SYS_sigdeliver(sp)`. The kernel chooses the signal and the stack and writes its frame ([10.5](#105-structures-and-constants)). Directly below it the module writes Linux's riscv64 `struct rt_sigframe`: 1088 bytes, or 1664 for a thread that has vector state ([16.9](#169-vectors)):
 
 | Offset | Size | Field |
 |---:|---:|---|
@@ -981,11 +995,15 @@ The program's libc knows nothing of `signal_pending`, `SYS_sigdeliver` or the fr
 | 304 | 256 | `uc_mcontext.__gregs`: `pc`, then `x1`..`x31` |
 | 560 | 256 | `uc_mcontext.__fpregs`: `f0`..`f31` |
 | 816 | 4 | `fcsr` |
-| 1076 | 12 | zero: no further register state follows |
+| 1076 | 4 | zero |
+| 1080 | 8 | the header of what follows: zero (`END`) when the thread has no vector state; otherwise `RISCV_V_MAGIC` (`0x53465457`) and the size 568 |
+| 1088 | 48 | with vector state, `struct __riscv_v_ext_state`: `vstart`, `vl`, `vtype`, `vcsr`, `vlenb`, and `datap`, the address of the registers below |
+| 1136 | 512 | `v0`..`v31` |
+| 1648 | 8 | zero (`END`) |
 
 The handler then runs with `a0` the signal number, `a1` the `siginfo`, `a2` the `ucontext`, `sp` the frame, and `ra` an address that is not code. All three arguments are passed whether or not the handler was installed with `SA_SIGINFO`.
 
-**Return.** A handler that returns jumps to that address, and the module does what `rt_sigreturn` does; a handler may also issue `rt_sigreturn` itself. The frame is the one at `sp`. The signal mask comes from `uc_sigmask`, and **every register is loaded from the frame**, `pc` included. A handler that changes them in its `ucontext` changes where and with what the interrupted code continues, which is how the Go runtime preempts a goroutine. If another signal is deliverable under the restored mask, it is delivered before the interrupted code continues.
+**Return.** A handler that returns jumps to that address, and the module does what `rt_sigreturn` does; a handler may also issue `rt_sigreturn` itself. The frame is the one at `sp`, and its size is the one the header at 1080 says. The signal mask comes from `uc_sigmask`, and **every register is loaded from the frame**, `pc` included, the vector registers and CSRs from `datap` and `__riscv_v_ext_state` when the frame has them. A handler that changes them in its `ucontext` changes where and with what the interrupted code continues, which is how the Go runtime preempts a goroutine. If another signal is deliverable under the restored mask, it is delivered before the interrupted code continues.
 
 **Restart.** When a system call returns the restart code ([5.5](#55-the-restart-code)), the frame's `pc` is the address of the `ecall` and its `a0` is the call's first argument, so the call is made again when the handler returns. The restart code never reaches the program.
 
@@ -996,9 +1014,9 @@ The handler then runs with `a0` the signal number, `a1` the `siginfo`, `a2` the 
 Differences from Linux:
 
 - Any other signal caused by a fault takes its default action ([10.1](#101-what-the-kernel-does-itself)), so a handler for `SIGSEGV`, `SIGBUS`, `SIGILL` or `SIGFPE` runs only for a null pointer.
-- Two frames go on the stack, 1488 bytes together. `MINSIGSTKSZ` is 2048, as on Linux.
+- Two frames go on the stack, 1488 bytes together, or 2064 for a thread with vector state. `MINSIGSTKSZ` is 2048, as on Linux; like Linux on a machine with V, a handler of a thread that has used vectors needs more, and the kernel does not report it in `AT_MINSIGSTKSZ`.
 - `rt_sigreturn` does not apply a `uc_stack` that the handler changed.
-- The `ucontext` carries no state beyond RV64GC, because the program has none ([16.1](#161-what-is-accepted)).
+- A fault in a vector instruction always takes the default action, even in the null page.
 
 ### 16.7 Backtraces
 
@@ -1014,7 +1032,7 @@ A program makes a thread as it does on Linux: `clone` with `CLONE_THREAD`. Its l
 - `sp`, which is the stack the call named;
 - `tp`, which is the call's `tls` argument if `CLONE_SETTLS` is set. Without the flag the thread keeps its creator's `tp`, which is how the Go runtime makes a thread.
 
-It continues at the instruction after the `ecall`. Nothing is written to the new stack: a caller may leave data below the stack pointer it passes and read it back in the new thread.
+It continues at the instruction after the `ecall`, with no vector state, as on Linux ([16.9](#169-vectors)). Nothing is written to the new stack: a caller may leave data below the stack pointer it passes and read it back in the new thread.
 
 **How.** Each thread runs its own instance of the module ([7.2](#72-per-thread-state)), so the register file of the new thread is a different set of globals and the registers travel through memory.
 
@@ -1042,6 +1060,21 @@ Differences from Linux:
 - An `lr` and `sc` with a function call or a loop between them never succeeds. Linux gives no guarantee for such a sequence; on most hardware it succeeds when nothing interferes.
 - Threads of one process do not run in parallel ([section 7](#7-threads)).
 
+### 16.9 Vectors
+
+The vector registers are not globals. A thread's vector state is 544 bytes of its memory: `v0`..`v31` (512 bytes), then `vtype`, `vl`, `vstart` and `vcsr`, eight bytes each. The global `rv64.vstate` holds its address, and zero while the thread has none.
+
+- **First use.** The first vector instruction of a thread maps one page with `SYS_mmap` and starts the state with `vtype.vill` set, as Linux gives a thread vector state when it first uses V. If the page cannot be mapped, the process ends with `SIGILL`, as on Linux.
+- **Each instruction**, and each access of a vector CSR, is a call of `submilli.__rv64_vector(state, word, x1, x2, f1)`: the address of the state, the instruction word, and the scalar registers it reads (`rs1`, `rs2`, and the raw bits of float register `rs1`; zero where it reads none). The kernel executes it on the vector unit of the interpreter, over the process memory and its permissions, and returns the value of the scalar register it writes: `vl` for `vset*`, the element for `vmv.x.s`, `vcpop.m` and `vfirst.m`, the raw bits for `vfmv.f.s`, the old value for a CSR. A CSR access is passed as the `csrr*` instruction, with its source operand in `x1`. A fault ends the process: an illegal instruction with `SIGILL`, a refused access with `SIGSEGV`.
+- **The state is the program's memory**, read and written as such, so `fork` copies it with the rest. Whatever the program writes there is made valid when it is next read: an impossible `vtype` is `vill`, `vl` at most VLMAX, and `vstart` and `vcsr` keep only bits that exist.
+- **A new thread** starts with `rv64.vstate` zero. An instance of the module that ran another thread before unmaps that thread's page first.
+- **A signal handler** gets the vector context in its frame ([16.6](#166-signals)), and its return loads it back.
+
+Differences from Linux:
+
+- The state is in the program's memory, where a stray store can reach it, and the page of a thread that exits stays mapped until another thread reuses its instance.
+- Linux may discard the vector registers across a system call; here they keep their values.
+
 ---
 
 ## Appendix A: Changes from version 1
@@ -1062,7 +1095,7 @@ Differences from Linux:
 | `jmp_buf` | words 2 and 3 unused | word 2 holds `sig_depth` | M0-09 |
 | Indirect calls | plain `call_indirect` | gated; `submilli.dyncall_<sig>` | M0-12 |
 | Process creation | everything is `fork`; `SYS_vfork` existed | `SYS_spawn`; `SYS_vfork` removed; every call through `SYS__syscall` may fork | M0-02, M0-14 |
-| Dynamic code | not implemented | RV64GC; syscalls 258 and 259; `AT_HWCAP`; `/proc/<pid>/dyncall` | M0-13, M4 |
+| Dynamic code | not implemented | RV64GCV; syscalls 258 and 259; `AT_HWCAP`; `/proc/<pid>/dyncall` | M0-13, M4 |
 | `submilli.yield` | imported | removed | M0-02 |
 | Guest `memory.grow` | possible | rejected at link time; fails at run time | M0-07, M0-13 |
 | Page size in checks | 4 KiB alignment on a 64 KiB page | 64 KiB throughout | M3-01 |

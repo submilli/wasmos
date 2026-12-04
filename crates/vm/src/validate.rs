@@ -6,7 +6,8 @@
 use wasmos_abi::syscalls::{LINUX_MODULE, WasmScalar, lookup_by_import_name};
 use wasmos_abi::{
     DYN_BASE, Errno, SUBMILLI_DYNCALL_PREFIX, SUBMILLI_KERNEL_BLOCK_IMPORT,
-    SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE, TARGET_SECTION_NAME, TargetHeader,
+    SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE, SUBMILLI_RV64_VECTOR_IMPORT, TARGET_SECTION_NAME,
+    TargetHeader,
 };
 use wasmtime::{ExternType, Module, Mutability, ValType};
 
@@ -110,7 +111,7 @@ pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), GuestFault
             }
             ExternType::Func(fty) => {
                 if mod_name == SUBMILLI_MODULE {
-                    if !is_dyncall_import(mod_name, sym_name) {
+                    if !is_dyncall_import(mod_name, sym_name) && sym_name != SUBMILLI_RV64_VECTOR_IMPORT {
                         return Err(enoexec("unknown submilli.* function import"));
                     }
                 } else if mod_name == LINUX_MODULE {

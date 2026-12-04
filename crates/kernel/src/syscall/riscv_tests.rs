@@ -45,7 +45,7 @@ fn hwprobe_reports_ima_fd_c_and_nothing_optional() {
             (1, 0),                                  // marchid
             (2, 0),                                  // mimpid
             (3, RISCV_HWPROBE_BASE_BEHAVIOR_IMA),    // base behavior: IMA
-            (4, RISCV_HWPROBE_IMA_FD | RISCV_HWPROBE_IMA_C), // F, D and C; no V, no Z*
+            (4, RISCV_HWPROBE_IMA_FD | RISCV_HWPROBE_IMA_C | RISCV_HWPROBE_IMA_V), // F, D, C and V; no Z*
             (5, RISCV_HWPROBE_MISALIGNED_UNKNOWN),
             (6, 0),                                  // no Zicboz
             (7, DEFAULT_TASK_SIZE - 1),
@@ -98,7 +98,7 @@ fn hwprobe_refuses_flags_and_unreadable_pairs() {
     let many = vec![RISCV_HWPROBE_KEY_IMA_EXT_0; 600];
     let ptr = write_keys(&mut h, &many);
     assert_eq!(h.call(|c| sys_riscv_hwprobe(c, ptr, 600, 0, 0, 0)), SyscallOutcome::ok(0));
-    let ext = RISCV_HWPROBE_IMA_FD | RISCV_HWPROBE_IMA_C;
+    let ext = RISCV_HWPROBE_IMA_FD | RISCV_HWPROBE_IMA_C | RISCV_HWPROBE_IMA_V;
     assert!(read_pairs(&h, ptr, 600).iter().all(|&p| p == (RISCV_HWPROBE_KEY_IMA_EXT_0, ext)));
 }
 

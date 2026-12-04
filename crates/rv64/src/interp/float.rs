@@ -21,13 +21,13 @@ use crate::cpu::{Cpu, FCSR_MASK};
 use crate::decode::{Inst, Op, COUNTER_CSRS};
 
 const BOX: u64 = 0xffff_ffff_0000_0000;
-const CANONICAL_F32: u32 = 0x7fc0_0000;
-const CANONICAL_F64: u64 = 0x7ff8_0000_0000_0000;
+pub(crate) const CANONICAL_F32: u32 = 0x7fc0_0000;
+pub(crate) const CANONICAL_F64: u64 = 0x7ff8_0000_0000_0000;
 const SIGN_F32: u32 = 0x8000_0000;
 const SIGN_F64: u64 = 0x8000_0000_0000_0000;
 
 /// The single-precision value in a register holding `bits`.
-fn unbox(bits: u64) -> f32 {
+pub(crate) fn unbox(bits: u64) -> f32 {
     if bits & BOX == BOX {
         f32::from_bits(bits as u32)
     } else {
@@ -35,7 +35,7 @@ fn unbox(bits: u64) -> f32 {
     }
 }
 
-const fn boxed(bits: u32) -> u64 {
+pub(crate) const fn boxed(bits: u32) -> u64 {
     BOX | bits as u64
 }
 
@@ -175,7 +175,7 @@ fn double<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, inst: &Inst) -> Result<()
 
 /// `fmin` / `fmax`: whether the result is the first operand (`Some(true)`), the second, or
 /// the canonical NaN. A NaN operand gives the other one; `-0` is less than `+0`.
-fn pick(a_nan: bool, b_nan: bool, less: bool, equal_and_a_negative: bool, op: Op) -> Option<bool> {
+pub(crate) fn pick(a_nan: bool, b_nan: bool, less: bool, equal_and_a_negative: bool, op: Op) -> Option<bool> {
     match (a_nan, b_nan) {
         (true, true) => None,
         (true, false) => Some(false),
@@ -235,7 +235,7 @@ fn to_int(nan: bool, rounded: f64, kind: u8) -> u64 {
 
 /// `fclass`: a one-hot classification of the float with `exp_bits` exponent and `frac_bits`
 /// fraction bits held in the low bits of `bits`.
-fn classify(bits: u64, exp_bits: u32, frac_bits: u32) -> u64 {
+pub(crate) fn classify(bits: u64, exp_bits: u32, frac_bits: u32) -> u64 {
     let exp_max = (1_u64 << exp_bits).wrapping_sub(1);
     let negative = bits.wrapping_shr(exp_bits.wrapping_add(frac_bits)) & 1 == 1;
     let exp = (bits >> frac_bits) & exp_max;
@@ -258,8 +258,15 @@ fn classify(bits: u64, exp_bits: u32, frac_bits: u32) -> u64 {
 
 /// A CSR instruction: the floating-point CSRs `fflags` (1), `frm` (2) and `fcsr` (3) are
 /// read and written as fields of `fcsr`; the counters (`COUNTER_CSRS`) read `Bus::time` and
-/// cannot be written. Any other CSR is an illegal instruction.
+/// cannot be written; the vector CSRs are the vector unit's (`Vregs::csr`). Any other CSR is
+/// an illegal instruction.
 pub(super) fn csr<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, inst: &Inst) -> Result<u64, Event> {
+    let immediate = matches!(inst.op, Op::Csrrwi | Op::Csrrsi | Op::Csrrci);
+    let source = if immediate { u64::from(inst.rs1) } else { cpu.x(inst.rs1) };
+    let writes = inst.csr_writes();
+    if let Some(old) = cpu.vregs_mut().csr(inst.imm, inst.op, source, writes) {
+        return Ok(old);
+    }
     let (shift, mask): (u32, u32) = match inst.imm {
         1 => (0, 0x1f),
         2 => (5, 0x7),

@@ -1,4 +1,4 @@
-//! RV64GC instruction decoder: RV64I, M, A, F, D, C, Zicsr, Zifencei.
+//! RV64GCV instruction decoder: RV64I, M, A, F, D, C, V, Zicsr, Zifencei.
 //!
 //! This is the instruction set of the kernel, for code translated ahead of time and for code
 //! interpreted at run time alike. Whatever is not decoded here is [`Op::Illegal`] to both.
@@ -10,6 +10,7 @@ mod base;
 mod compressed;
 #[cfg(test)]
 mod tests;
+pub mod vector;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[rustfmt::skip]
@@ -39,6 +40,27 @@ pub enum Op {
     FcvtFloat,
     FmvToInt, FmvFromInt, Feq, Flt, Fle, Fclass,
     Csrrw, Csrrs, Csrrc, Csrrwi, Csrrsi, Csrrci,
+    // V: `Inst::imm` holds the instruction word, which `vector` takes apart. The operation
+    // says only which scalar registers it uses.
+    /// `vsetvli rd, rs1, vtypei`.
+    Vsetvli,
+    /// `vsetivli rd, uimm, vtypei`.
+    Vsetivli,
+    /// `vsetvl rd, rs1, rs2`.
+    Vsetvl,
+    /// Vector arithmetic with no scalar operand (`.vv`, `.vi`, `.vs`, `.mm`, unary).
+    Vv,
+    /// Reads integer `rs1` (`.vx`, `vmv.s.x`, `vslide1*`).
+    Vx,
+    /// Reads float `rs1` (`.vf`, `vfmv.s.f`, `vfslide1*`).
+    Vf,
+    /// Writes integer `rd`: `vmv.x.s`, `vcpop.m`, `vfirst.m`.
+    VtoX,
+    /// Writes float `rd`: `vfmv.f.s`.
+    VtoF,
+    /// Reads integer `rs1`, and `rs2` when strided.
+    Vload,
+    Vstore,
     Illegal,
 }
 
@@ -96,6 +118,12 @@ pub enum Shape {
     RdFrs1Frs2,
     /// Reads `a7` and `a0`..`a5`, writes `a0`.
     Ecall,
+    /// Reads integer `rs1`.
+    Rs1,
+    /// Reads float `rs1`.
+    Frs1,
+    /// Writes float `rd`.
+    Frd,
 }
 
 /// A set of registers: bit `n` is `x<n>`, bit `32 + n` is `f<n>`. `x0` is never a member.
@@ -149,7 +177,15 @@ impl Inst {
             FcvtToInt | FmvToInt | Fclass => Shape::RdFrs1,
             Feq | Flt | Fle => Shape::RdFrs1Frs2,
             Ecall => Shape::Ecall,
-            Fence | FenceI | Ebreak | Illegal => Shape::None,
+            Vsetvli => Shape::RdRs1,
+            Vsetivli | VtoX => Shape::Rd,
+            Vsetvl => Shape::RdRs1Rs2,
+            Vx => Shape::Rs1,
+            Vf => Shape::Frs1,
+            VtoF => Shape::Frd,
+            Vload | Vstore if (self.imm >> 26) & 3 == 2 => Shape::Rs1Rs2,
+            Vload | Vstore => Shape::Rs1,
+            Fence | FenceI | Ebreak | Vv | Illegal => Shape::None,
         }
     }
 
@@ -170,6 +206,9 @@ impl Inst {
             Shape::RdFrs1 => (fbit(rs1), xbit(rd)),
             Shape::RdFrs1Frs2 => (fbit(rs1) | fbit(rs2), xbit(rd)),
             Shape::Ecall => (ECALL_USES, A0),
+            Shape::Rs1 => (xbit(rs1), 0),
+            Shape::Frs1 => (fbit(rs1), 0),
+            Shape::Frd => (0, fbit(rd)),
         }
     }
 }

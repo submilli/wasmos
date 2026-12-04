@@ -12,9 +12,12 @@
 //!   are checked against memory each time they are entered, so it behaves exactly as `run`
 //!   whatever rewrites the code (`docs/arch.md` §8.8).
 //!
-//! The interpreter executes all of RV64GC: RV64I, M, A, F, D, the floating-point and counter
-//! CSRs, and the compressed forms of these, which the decoder expands. Floating point follows
-//! the model of translated code (WebAssembly's, with canonical NaNs, `docs/arch.md` §8.4).
+//! The interpreter executes all of RV64GCV: RV64I, M, A, F, D, the floating-point, counter
+//! and vector CSRs, the compressed forms of these, which the decoder expands, and V. Floating
+//! point follows the model of translated code (WebAssembly's, with canonical NaNs,
+//! `docs/arch.md` §8.4).
+//! - [`vector`] is the vector unit, VLEN = 128. Translated code executes vector instructions
+//!   with it too, so the two ways of running them cannot differ.
 //!
 //! No dependencies, and nothing here knows about the engine or the kernel.
 
@@ -24,6 +27,7 @@ mod bus;
 mod cpu;
 pub mod decode;
 mod interp;
+pub mod vector;
 
 pub use bus::{Bus, BusFault};
 pub use cpu::Cpu;

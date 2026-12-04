@@ -27,6 +27,7 @@ use cranelift_codegen::ir::types::{F64, I32, I64};
 use cranelift_codegen::ir::{InstBuilder, Value};
 use wasmos_abi::kernel_block;
 use wasmos_abi::signal::{SigFrame, UContext};
+use wasmos_rv64::vector::Vregs;
 use wasmtime_environ::WasmResult;
 use wasmtime_internal_cranelift::ForeignCx;
 
@@ -36,6 +37,9 @@ use super::{Layout, Lower};
 /// Size of Linux's riscv64 `struct rt_sigframe`: a 128-byte `siginfo` and a 960-byte
 /// `ucontext`. A multiple of 16, so the frame is aligned when the kernel's is.
 const FRAME_BYTES: u32 = 1088;
+/// The same with the vector context after the `ucontext` (`V_HDR`), for a thread that has
+/// vector state, rounded up to a multiple of 16. Return tells the two apart by the header.
+const V_FRAME_BYTES: u32 = 1664;
 const INFO_WORDS: u32 = 16;
 /// `uc`, after the `siginfo`.
 const UC: u32 = 128;
@@ -52,6 +56,28 @@ const FCSR: u32 = 816;
 /// The last three words of the 528-byte floating-point union: one reserved, then the header
 /// that ends the list of further register state. Linux writes zeros and checks them.
 const FP_TAIL: u32 = 1076;
+/// That header, which says what follows the `ucontext`: the vector context when the thread
+/// has vector state, nothing (`END`, all zeros) otherwise. Then `struct __riscv_v_ext_state`
+/// (`vstart`, `vl`, `vtype`, `vcsr`, `vlenb`, `datap`), the 32 registers `datap` points at,
+/// and an `END` header.
+const V_HDR: u32 = 1080;
+const V_STATE: u32 = 1088;
+const V_DATAP: u32 = V_STATE + 40;
+const V_DATA: u32 = V_STATE + 48;
+const V_END: u32 = V_DATA + VLENB * 32;
+const RISCV_V_MAGIC: i64 = 0x5346_5457;
+/// The header, the state and the registers.
+const V_CONTEXT_BYTES: i64 = (V_END - V_HDR) as i64;
+const VLENB: u32 = wasmos_rv64::vector::VLENB as u32;
+const _: () = assert!(V_END + 8 <= V_FRAME_BYTES);
+/// Where `__riscv_v_ext_state` and the thread's vector state (`vector`) keep `vstart`, `vl`,
+/// `vtype` and `vcsr`.
+const V_FIELDS: [(u32, usize); 4] = [
+    (V_STATE, Vregs::VSTART_OFFSET),
+    (V_STATE + 8, Vregs::VL_OFFSET),
+    (V_STATE + 16, Vregs::VTYPE_OFFSET),
+    (V_STATE + 24, Vregs::VCSR_OFFSET),
+];
 
 /// Fields of the kernel's frame (`docs/abi.md` §10.5).
 const K_HANDLER: u32 = SigFrame::HANDLER_OFFSET as u32;
@@ -109,7 +135,11 @@ pub fn deliver_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Wasm
     // The kernel chose the stack (`sigaltstack`) and put its frame at the top of what is free
     // there. A store to a stack that has run out faults, and the process ends with `SIGSEGV`.
     cx.builder.switch_to_block(deliver);
-    let frame = cx.builder.ins().iadd_imm_s(kframe, i64::from(FRAME_BYTES).saturating_neg());
+    let vstate = cx.global_get(Layout::VSTATE)?;
+    let plain = cx.builder.ins().iconst(I64, i64::from(FRAME_BYTES).saturating_neg());
+    let with_v = cx.builder.ins().iconst(I64, i64::from(V_FRAME_BYTES).saturating_neg());
+    let size = cx.builder.ins().select(vstate, with_v, plain);
+    let frame = cx.builder.ins().iadd(kframe, size);
     let zero = cx.builder.ins().iconst(I64, 0);
     copy_words(cx, (kframe, K_INFO), (frame, 0), INFO_WORDS);
     store(cx, frame, UC, zero);
@@ -135,6 +165,7 @@ pub fn deliver_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Wasm
     for word in 0..3u32 {
         store(cx, frame, FP_TAIL.saturating_add(word.saturating_mul(4)), zero_word);
     }
+    save_vector(cx, frame)?;
 
     // What Linux sets before it resumes the thread in the handler. Every handler gets all
     // three arguments; one installed without `SA_SIGINFO` ignores the last two.
@@ -157,6 +188,55 @@ pub fn deliver_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Wasm
     Ok(())
 }
 
+/// Writes the vector context after the `ucontext`, if the thread has vector state.
+fn save_vector(cx: &mut ForeignCx<'_, '_, '_>, frame: Value) -> WasmResult<()> {
+    let state = cx.global_get(Layout::VSTATE)?;
+    let save = cx.builder.create_block();
+    let done = cx.builder.create_block();
+    cx.builder.ins().brif(state, save, &[], done, &[]);
+    cx.builder.switch_to_block(save);
+    let magic = cx.builder.ins().iconst(I32, RISCV_V_MAGIC);
+    store(cx, frame, V_HDR, magic);
+    let size = cx.builder.ins().iconst(I32, V_CONTEXT_BYTES);
+    store(cx, frame, V_HDR.saturating_add(4), size);
+    for (field, offset) in V_FIELDS {
+        copy_words(cx, (state, offset as u32), (frame, field), 1);
+    }
+    let vlenb = cx.builder.ins().iconst(I64, i64::from(VLENB));
+    store(cx, frame, V_STATE.saturating_add(32), vlenb);
+    let data = cx.builder.ins().iadd_imm_s(frame, i64::from(V_DATA));
+    store(cx, frame, V_DATAP, data);
+    copy_words(cx, (state, 0), (frame, V_DATA), VLENB.saturating_mul(4));
+    let end = cx.builder.ins().iconst(I64, 0);
+    store(cx, frame, V_END, end);
+    cx.builder.ins().jump(done, &[]);
+    cx.builder.switch_to_block(done);
+    Ok(())
+}
+
+/// Loads the vector state back from the frame, where the registers are at its `datap`, if
+/// the frame has a vector context and the thread vector state. The thread's vector unit
+/// makes valid whatever the handler left there.
+fn restore_vector(cx: &mut ForeignCx<'_, '_, '_>, frame: Value) -> WasmResult<()> {
+    let state = cx.global_get(Layout::VSTATE)?;
+    let magic = load(cx, I32, frame, V_HDR);
+    let has_context = cx.builder.ins().icmp_imm_u(IntCC::Equal, magic, RISCV_V_MAGIC);
+    let has_state = cx.builder.ins().icmp_imm_u(IntCC::NotEqual, state, 0);
+    let both = cx.builder.ins().band(has_context, has_state);
+    let restore = cx.builder.create_block();
+    let done = cx.builder.create_block();
+    cx.builder.ins().brif(both, restore, &[], done, &[]);
+    cx.builder.switch_to_block(restore);
+    for (field, offset) in V_FIELDS {
+        copy_words(cx, (frame, field), (state, offset as u32), 1);
+    }
+    let data = load(cx, I64, frame, V_DATAP);
+    copy_words(cx, (data, 0), (state, 0), VLENB.saturating_mul(4));
+    cx.builder.ins().jump(done, &[]);
+    cx.builder.switch_to_block(done);
+    Ok(())
+}
+
 /// An address execution continues at never has bit 0 set, as after a `jalr`. Without this a
 /// handler could make one that reads as `UNWOUND`.
 fn clear_bit_0(cx: &mut ForeignCx<'_, '_, '_>, pc: Value) -> Value {
@@ -174,7 +254,12 @@ pub fn sigreturn_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Wa
     let frame = cx.global_get(Layout::x_global(2))?;
     // The kernel takes the mask from its own frame, which is right above this one. The
     // handler may have changed the mask in the `ucontext` it was given.
-    let kframe = cx.builder.ins().iadd_imm_s(frame, i64::from(FRAME_BYTES));
+    let magic = load(cx, I32, frame, V_HDR);
+    let has_context = cx.builder.ins().icmp_imm_u(IntCC::Equal, magic, RISCV_V_MAGIC);
+    let plain = cx.builder.ins().iconst(I64, i64::from(FRAME_BYTES));
+    let with_v = cx.builder.ins().iconst(I64, i64::from(V_FRAME_BYTES));
+    let size = cx.builder.ins().select(has_context, with_v, plain);
+    let kframe = cx.builder.ins().iadd(frame, size);
     copy_words(cx, (frame, UC_SIGMASK), (kframe, K_UC_SIGMASK), 1);
     if cx.call(rt_sigreturn.func, &[kframe])?.is_none() {
         return Ok(());
@@ -191,6 +276,7 @@ pub fn sigreturn_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Wa
     let fcsr = cx.builder.ins().uextend(I64, fcsr);
     let fcsr = cx.builder.ins().band_imm_u(fcsr, FCSR_BITS);
     cx.global_set(Layout::FCSR, fcsr)?;
+    restore_vector(cx, frame)?;
     let none = cx.builder.ins().iconst(I64, -1);
     cx.global_set(Layout::RESERVED_ADDR, none)?;
     let pc = load(cx, I64, frame, GREGS);

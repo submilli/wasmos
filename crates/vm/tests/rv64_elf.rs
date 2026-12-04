@@ -136,6 +136,13 @@ fn threads_run_as_they_do_on_linux() {
 }
 
 #[test]
+fn vector_instructions_run_on_the_vector_unit() {
+    let os = os_with(None, &[("vector", "rv64/vector.elf")]);
+    let actual = run(&os, &["/bin/vector"], &[]);
+    assert_eq!(actual, format!("{}status 0\n", expected("rv64/vector.expected")));
+}
+
+#[test]
 fn what_the_go_runtime_needs_from_the_kernel() {
     let os = os_with(None, &[("goruntime", "rv64/goruntime.elf")]);
     let actual = run(&os, &["/bin/goruntime"], &[]);

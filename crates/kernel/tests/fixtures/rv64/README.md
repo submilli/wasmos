@@ -12,19 +12,20 @@ are: it translates each one ahead of time into an ABI v2 module (`docs/abi.md` s
 | `process.elf` | `process.c` | `fork`, `clone` through `syscall()`, `posix_spawn`/`system`/`popen`, `execv`, a stack overflow; static-PIE |
 | `signals.elf` | `signals.c` | signal handlers: the `siginfo` and `ucontext` arguments, masks, nesting, `sigaltstack`, `siglongjmp`; a handler that interrupts a sleep, a blocked `read` (with and without `SA_RESTART`), a loop and a chain of tail calls; `fork` in a handler; a handler that rewrites `pc` and other registers in its `ucontext` |
 | `threads.elf` | `threads.c` | threads: `pthread_create`/`join`, a mutex, a condition variable, thread-local storage and thread-specific keys, the atomic instructions between threads that preempt each other, an `lr`/`sc` pair with another thread's store in between, `pthread_kill`, `fork` from a thread, 6,000 threads one after another, and threads made with a raw `clone` and the Go runtime's flags (no `CLONE_SETTLS`, arguments kept below the new stack pointer) |
+| `vector.elf` | `vector.c` | the vector extension, built with `-mcpu=baseline_rv64+v`: loops the compiler vectorizes (musl's included), intrinsics for reductions, masks, permutations, strided, indexed and segment accesses, widening, narrowing and conversions, the vector CSRs, the vector context of a signal frame, vector state across a handler, a `fork` and threads |
 | `crash.elf` | `crash.c` | a wild store, for the crash report |
 | `goruntime.elf` | `goruntime.c` | what the Go runtime needs (M4-25): the counter CSRs, a null load or store raised as a `SIGSEGV` a handler takes, with the registers of the faulting instruction (also in a function large enough that the translator stores registers on the normal path), a return to the instruction after a leading `nop`, an epoll registration that outlives a forked child, `fallocate` |
 
 `torture.expected` and `exceptions.expected` are the output of a native build of the same
 source (`cc -O2 torture.c -lm`, run as `RV64_MODE=fixture ./a.out one two`; `c++ -std=c++17 -O2
-exceptions.cpp`). `process.expected`, `signals.expected`, `threads.expected` and `goruntime.expected` were checked by
+exceptions.cpp`). `process.expected`, `signals.expected`, `threads.expected`, `goruntime.expected` and `vector.expected` were checked by
 hand against the source; the first ends with the exit status. `signals.c` reads registers from
 the riscv64 `ucontext` and `threads.c` makes threads with RISC-V assembly, so neither has a
 native build on another architecture.
 
 ## Rebuilding
 
-`./build.sh` needs only Zig 0.16.0. All seven binaries are stripped, and a rebuild with the same
+`./build.sh` needs only Zig 0.16.0. All eight binaries are stripped, and a rebuild with the same
 Zig reproduces them bit for bit. After a rebuild, update `sha256` and `size` for each binary in
 `../manifest.json` and run `python3 scripts/check-fixtures.py`.
 `scripts/rebuild-fixtures.py` rebuilds the WebAssembly fixtures only and leaves these alone.
