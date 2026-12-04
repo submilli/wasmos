@@ -14,7 +14,7 @@ This directory holds the guest conformance runner, suite definitions, tracked kn
    - `SYS_spawn` / `posix_spawn` / `system` / `popen` tests (`spawn/*`)
    - All 14 `postlink` unwind/rewind protocol fixtures (`protocol/*`), mirroring `postlink/0.1.0/src/crates/postlink/tests/protocol.rs` in `wasmos-pkgs/toolchain` as real ABI v2 executables under the kernel
 
-2. **Full suite (`suite-full.json`)** — extends `suite.json` with digest-pinned ABI v2 OCI package overlays from `ghcr.io/wasmos-pkgs/*` (built with toolchain 0.2.13) and pinned upstream test archives:
+2. **Full suite (`suite-full.json`)** — extends `suite.json` with digest-pinned ABI v2 OCI package overlays from `ghcr.io/wasmos-pkgs/*` (built with toolchain 0.2.14) and pinned upstream test archives:
    - `musl` (dynamic loader / `libc.so` for `dlopen` and dynamic PIE tests)
    - `ncurses` and `bash` (dynamically linked GNU Bash 5.3)
    - `busybox` (matching `.config` for `busybox-tests`)

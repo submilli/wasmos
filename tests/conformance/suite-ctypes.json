@@ -12,52 +12,52 @@
       {
         "name": "musl",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/musl@sha256:4724c466d9e35b54718e68661d7a21d03efcaf1c946d9ab1c5f0e2ed34f756af"
+        "reference": "ghcr.io/wasmos-pkgs/musl@sha256:dc870dee55bbcc183497d4307f89ac1a0ecf2bde102f1605924f6b1972b85655"
       },
       {
         "name": "zlib",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/zlib@sha256:58cdf8564f4974a3903277b9780b61ddefaff5bca78519d9708daa3dd64d7010"
+        "reference": "ghcr.io/wasmos-pkgs/zlib@sha256:c90de41666767e9814ff1d489a8fc0322da475985f429eb08abaa10a145e8465"
       },
       {
         "name": "bzip2",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/bzip2@sha256:e4bdeb092e39a6aba46756a9e4d33cf92f41b37bba5c3e88ccd7fdb8e38fe62e"
+        "reference": "ghcr.io/wasmos-pkgs/bzip2@sha256:f95848047ab9232d2049d588befd6e3af3b172fa85b06839d43a61b765dad4b5"
       },
       {
         "name": "xz",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/xz@sha256:bdee5799be18d5a5fc9fabb8c9bd8b3f713d203d2bc001d290678d2c35cb32a7"
+        "reference": "ghcr.io/wasmos-pkgs/xz@sha256:0cf5f86738b638d1ced1becb7128e6cfcf0e6efc817e87ca62ba0480b03925ec"
       },
       {
         "name": "sqlite",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/sqlite@sha256:96b943df293d7feb273d68f2d5fce2e2af9693a022c3d59040df3b18fa57a7c4"
+        "reference": "ghcr.io/wasmos-pkgs/sqlite@sha256:353832b32a56074dc6ebba278b4346cd09073856b574ab33f6aaebff41635b52"
       },
       {
         "name": "openssl",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/openssl@sha256:a2901579e9fcef37378ec0b05b15af84ce470d9e10f954299ce08cd48cba453c"
+        "reference": "ghcr.io/wasmos-pkgs/openssl@sha256:5b5c210c2771ade300aef131a053ec14363e07493a5a5deeba9a74278dabea90"
       },
       {
         "name": "ncurses",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/ncurses@sha256:96af6cc28da5f3cbb1b0406df28394a4b92bbebb27177b24554f1c300a2ea24e"
+        "reference": "ghcr.io/wasmos-pkgs/ncurses@sha256:7fbc0727d8cd09c914976d743c9c6f691c072765ee2212ce642411219e63e8ba"
       },
       {
         "name": "libffi",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/libffi@sha256:1dbf6a58fc12f7e332774b2ad37a8526f9ca303ce03fcbe0138c106c48cbee91"
+        "reference": "ghcr.io/wasmos-pkgs/libffi@sha256:01d0062879c9ac488c5ea20f81490330c5c7eb0a08892f09373430dcee567af2"
       },
       {
         "name": "python",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/python@sha256:71c4e296771f3492731f38e34b40e2b977283c62d25eecd46a46b350971cc6f0"
+        "reference": "ghcr.io/wasmos-pkgs/python@sha256:f395b45b38eb4caac1aebacc9a92867663818fb53b9f5c9b4faad36183187c45"
       },
       {
         "name": "python-ctypes-tests",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/python-ctypes-tests@sha256:a5d5d6a3867b7e1860753e665061797e1c8620704e1d4987ca21b2459caeb949"
+        "reference": "ghcr.io/wasmos-pkgs/python-ctypes-tests@sha256:59a98fc485f2281d6d20929672f00bf38f218242802d29ad5b044e09391ecc58"
       }
     ]
   },

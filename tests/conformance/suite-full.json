@@ -8,33 +8,33 @@
       {
         "name": "musl",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/musl@sha256:a6955a25fe09064d384f8f4c41595702e9974d2d7501452bfaffa37fa13042be"
+        "reference": "ghcr.io/wasmos-pkgs/musl@sha256:dc870dee55bbcc183497d4307f89ac1a0ecf2bde102f1605924f6b1972b85655"
       },
       {
         "name": "ncurses",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/ncurses@sha256:3435ef6deb99163621d63c1bbb9ae81255807a2fe597c0fe62907eb9c6741986"
+        "reference": "ghcr.io/wasmos-pkgs/ncurses@sha256:7fbc0727d8cd09c914976d743c9c6f691c072765ee2212ce642411219e63e8ba"
       },
       {
         "name": "bash",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/bash@sha256:7fdb61188aa7727dba3dba20e60b88a9628c58d34bf5dcc8074530a0c62f499c"
+        "reference": "ghcr.io/wasmos-pkgs/bash@sha256:f5ae14e3eb68a7eabe891d0f246609e0d42f6f3e860c0b125c6fac0cafbd3961"
       },
       {
         "name": "busybox",
         "abi": 2,
         "after_files": true,
-        "reference": "ghcr.io/wasmos-pkgs/busybox@sha256:ba7bfa156dbd51681c7d298c8d3dc6a5a831c2fbfdd1f8127d05b335afde4719"
+        "reference": "ghcr.io/wasmos-pkgs/busybox@sha256:c4ad5c5867c7ea35f36307232c212a6d401f023381a0b63dd6d2b42d4ffc5d1e"
       },
       {
         "name": "libc-test",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/libc-test@sha256:026a01910c682ca37aeba1ab23b444fb23e9367d6c493574b5efc621940ab444"
+        "reference": "ghcr.io/wasmos-pkgs/libc-test@sha256:5d9d6e277d22498ed86c8fe5f30483267511322819c07c009ca22ba7cbd1fb3c"
       },
       {
         "name": "busybox-tests",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/busybox-tests@sha256:6be633dc898f3b00d4f3610d09a2ae4b153073a87636eb18820af41ab39a7d6d"
+        "reference": "ghcr.io/wasmos-pkgs/busybox-tests@sha256:24a221a782756bdbbfd2221cc730a6f6dc1e5fb13984e1160cf75ac48cc514b7"
       },
       {
         "name": "bash-tests",

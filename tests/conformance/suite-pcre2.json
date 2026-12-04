@@ -12,22 +12,22 @@
       {
         "name": "musl",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/musl@sha256:4724c466d9e35b54718e68661d7a21d03efcaf1c946d9ab1c5f0e2ed34f756af"
+        "reference": "ghcr.io/wasmos-pkgs/musl@sha256:dc870dee55bbcc183497d4307f89ac1a0ecf2bde102f1605924f6b1972b85655"
       },
       {
         "name": "busybox",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/busybox@sha256:b5a5ff1653019a1379b9e485cb0039d2ea78d509ee9fb7defb78d3c011488472"
+        "reference": "ghcr.io/wasmos-pkgs/busybox@sha256:c4ad5c5867c7ea35f36307232c212a6d401f023381a0b63dd6d2b42d4ffc5d1e"
       },
       {
         "name": "pcre2",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/pcre2@sha256:192fdcd56809068fec009ddc2bc07218f8eb0c16406214d5c98e9de8b23ca71d"
+        "reference": "ghcr.io/wasmos-pkgs/pcre2@sha256:cff68cfc723182a1f8b5b586a3a5625131e56b4625d78c38caef5c9fb3838eff"
       },
       {
         "name": "pcre2-tests",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/pcre2-tests@sha256:343b8c4e66aae9bb2682737c3041606a6a5fabc00fe0394c22d3845dd74f7fb3"
+        "reference": "ghcr.io/wasmos-pkgs/pcre2-tests@sha256:85bfb4ec50fbfd4037e469dff526fe8c8085dad8be250895c89785ddf898370e"
       }
     ],
     "symlinks": [
