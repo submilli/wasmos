@@ -142,7 +142,7 @@ Last updated: 2026-12-04. This is the only place status is recorded.
 | M4-02 | Atomics extension | S | Opus 5.5 | M4-01 | `done` |
 | M4-03 | Floating point | M | Opus 5.5 | M4-01 | `done` |
 | M4-04 | Compressed instructions | M | Opus 5.5 | M4-01 | `done` |
-| M4-05 | Conformance harness | M | Opus 5.5 | M4-01 | `ready` |
+| M4-05 | Conformance harness | M | Opus 5.5 | M4-01 | `done` |
 | M4-06 | Executable mappings and identification | S | Opus 5.5 | M3-04 | `done` |
 | M4-07 | Dynamic-call binding | M | Fable 5.2 | M4-01, M4-06, M0-12 | `done` |
 | M4-08 | Calls out and `ecall` | M | Fable 5.2 | M4-07 | `done` |
@@ -150,7 +150,7 @@ Last updated: 2026-12-04. This is the only place status is recorded.
 | M4-10 | Fork under interpreter frames | M | Fable 5.2 | M4-08, M3-06 | `done` |
 | M4-11 | Exceptions across interpreter frames | S | Fable 5.2 | M4-08 | `done` |
 | M4-12 | Decode cache | M | Opus 5.5 | M4-07 | `done` |
-| M4-13 | Differential testing and fuzzing | M | Opus 5.5 | M4-05 | `waiting` |
+| M4-13 | Differential testing and fuzzing | M | Opus 5.5 | M4-05 | `ready` |
 | M4-14 | First consumer: libffi | L | Fable 5.2 | M4-10 | `done` |
 | M4-15 | Second consumer and benchmarks | M | Opus 5.5 | M4-14 | `done` |
 | M4-16 | Translating tier: design note | S | Fable 5.2 | M4-15 | `ready` |
@@ -963,6 +963,12 @@ Repo: K · Depends: M4-01 · Model: Opus 5.5
 Repo: K · Depends: M4-01 · Model: Opus 5.5
 - **Do:** Build `riscv-tests` against a user-mode environment, commit the binaries, and run them in CI through a minimal `Bus`. M4-01 did this by hand and found it small: Zig's bundled clang assembles the tests for `riscv64-freestanding`, the environment is a header that ends a test with `exit(0)` or `exit(test number)`, and the runner loads the `PT_LOAD` segments into one block of memory. Run the same binaries through the translator as well (M4-24 asks for that).
 - **Done when:** the gate is required for merges that touch `rv64`.
+- **Outcome:** done on 2026-12-04.
+  - **Committed binaries (`crates/rv64/tests/riscv-tests/`):** all 110 user-mode RV64GC binaries from upstream `riscv-tests` (`fbf2e99730936310d54ed356467d2178d05d3328`) — `rv64ui` (54), `rv64um` (13), `rv64ua` (19), `rv64uf` (11), `rv64ud` (12), and `rv64uc` (1) — built reproducibly with Zig 0.16.0 via `build.py` against `env/riscv_test.h` (`SYS_exit` 93 with 0 on pass or `TESTNUM` on failure) and `env/link.ld` (`.text` at `0x10000`, above `MIN_IMAGE_START`). Assembled with `-mcpu=baseline_rv64-c` (`rv64g`, matching upstream `isa/Makefile` so 32-bit instructions stay uncompressed while `rv64uc/rvc.S` enables `.option rvc` explicitly), with the four `fflags` comparisons stripped from `test_macros.h` (M4-03, `docs/arch.md` §8.4). Total size 780.7 KiB, pinned by SHA-256 and byte size in `manifest.json`.
+  - **Interpreter runner (`crates/rv64/tests/riscv_tests.rs`):** parses ELF64 `PT_LOAD` segments directly with zero dependencies, loads them into `common::Ram`, and runs all 110 binaries through both `run` and `run_cached` (~0.01 s total), plus a mutated-binary check verifying non-zero `TESTNUM` reporting.
+  - **Translator runner (`crates/vm/tests/rv64_riscv_tests.rs`):** translates and executes the same binaries under `WasmOs` (~2.4 s total): all 109 static binaries pass (`rv64ui/fence_i` executes self-modified instructions in `.data` and is verified to terminate cleanly as a guest signal without crashing the host, while the interpreter runs it in full), alongside a mutated-binary check and exact `manifest.json` verification.
+  - **CI & guards (`.github/workflows/ci.yml`, `crates/vm/tests/architecture_guards.rs`):** `kernel` (`linux-x86_64`, `darwin-arm64`) runs both runners via `cargo test --workspace --all-targets`; `rv64-other-hosts` (`linux-arm64`, `windows-x86_64`) runs `cargo test -p wasmos-rv64 -p wasmos-rv64-aot` and now also `--test rv64_riscv_tests`, pinned in `architecture_guards.rs`.
+  - **Verification:** deliberate `Sltu` breaks in `crates/rv64/src/interp/mod.rs` and `crates/rv64-aot/src/lower/ops.rs` fail `riscv_tests::rv64ui` (`rv64ui/sltu` at `TESTNUM=35` in both `run` and `run_cached`) and `rv64_riscv_tests::rv64ui_translated` (`rv64ui/sltiu` status 6, `rv64ui/sltu` status 35). `M4-13` is now `ready`.
 
 ### M4-06 · Executable mappings and identification `S`
 Repo: K · Depends: M3-04 · Model: Opus 5.5

@@ -308,7 +308,7 @@ fn ci_workflow_runs_workspace_and_wpkg_all_targets_tests() {
     );
     // The workspace tests cover linux-x86_64 and darwin-arm64. Translated RISC-V code is
     // compiled differently on every host, so the other release hosts run its tests too.
-    for needed in ["ubuntu-24.04-arm", "windows-latest", "cargo test -p wasmos-rv64 -p wasmos-rv64-aot", "cargo test -p wasmos-vm --test rv64_elf"] {
+    for needed in ["ubuntu-24.04-arm", "windows-latest", "cargo test -p wasmos-rv64 -p wasmos-rv64-aot", "cargo test -p wasmos-vm --test rv64_elf", "--test rv64_riscv_tests"] {
         assert!(ci_yml.contains(needed), "CI must run the RISC-V executable tests on every release host (`{needed}`)");
     }
 }
