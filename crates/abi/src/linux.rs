@@ -439,3 +439,15 @@ pub const RTLD_NODELETE: i32 = 4096;
 
 pub const RTLD_DEFAULT_HANDLE: i64 = 0;
 pub const RTLD_NEXT_HANDLE: i64 = -1;
+
+/// Major number of a `dev_t`, split as glibc's and musl's `major()` do.
+#[must_use]
+pub fn dev_major(dev: u64) -> u32 {
+    u32::try_from(((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff)).unwrap_or(0)
+}
+
+/// Minor number of a `dev_t`, split as glibc's and musl's `minor()` do.
+#[must_use]
+pub fn dev_minor(dev: u64) -> u32 {
+    u32::try_from(((dev >> 12) & 0xffff_ff00) | (dev & 0xff)).unwrap_or(0)
+}

@@ -91,6 +91,17 @@ pub fn join_clean(dir: &str, seg: &str) -> String {
     }
 }
 
+/// `path` with its leading `old` replaced by `new`, when `path` is `old` or lies under it: where
+/// a path ends up after `rename(old, new)`. `None` for any other path.
+#[must_use]
+pub fn rebase_path(path: &str, old: &str, new: &str) -> Option<String> {
+    if path == old {
+        return Some(new.to_string());
+    }
+    let rest = path.strip_prefix(old)?.strip_prefix('/')?;
+    (old != "/").then(|| join_clean(new, rest))
+}
+
 /// Deterministic non-zero 64-bit FNV-1a inode hash for synthetic `/proc` and bind-mount paths.
 #[must_use]
 pub(crate) fn hash_ino(path: &str) -> u64 {

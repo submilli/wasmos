@@ -6,6 +6,7 @@
 pub mod async_op;
 pub mod base;
 pub mod bind;
+pub mod bind_hidden;
 pub mod bind_readdir;
 pub mod bind_walk;
 pub mod dev_proc;
@@ -36,6 +37,8 @@ mod async_tests;
 #[cfg(test)]
 mod link_tests;
 #[cfg(test)]
+mod open_names_async_tests;
+#[cfg(test)]
 mod read_tests;
 #[cfg(test)]
 mod tests;
@@ -60,7 +63,7 @@ pub use self::dev_proc::{CharDevice, DevFs, ProcEntrySnapshot, ProcFs, ProcNode,
 pub use self::host_fs::{
     BindMount, HostEntryKind, HostFile, HostFs, HostMetadata, ResolvedBind, StdHostFs,
 };
-pub use self::overlay::OverlayTmpFs;
+pub use self::overlay::{OverlayTmpFs, Renamed};
 pub use self::path::{MAX_SYMLINKS, join_clean, normalize_lexical, split_parent};
 pub use self::sysfs::{CPU_MAX_PERIOD_US, SysFs};
 use crate::budget::MemoryBudget;
@@ -347,27 +350,7 @@ impl Vfs {
     }
 
     pub fn rename(&mut self, old_norm: &str, new_norm: &str) -> Result<(), Errno> {
-        if old_norm == "/"
-            || new_norm == "/"
-            || is_ro_synth_path(old_norm)
-            || is_ro_synth_path(new_norm)
-            || self.binds.is_mount_or_ancestor(old_norm)
-            || self.binds.is_mount_or_ancestor(new_norm)
-        {
-            return Err(Errno::Eperm);
-        }
-        if old_norm == new_norm {
-            return Ok(());
-        }
-        match (self.binds.matches(old_norm), self.binds.matches(new_norm)) {
-            (true, true) => return self.binds.rename_paths(old_norm, new_norm),
-            (true, false) | (false, true) => return Err(Errno::Exdev),
-            (false, false) => {}
-        }
-        if DevFs::is_builtin(old_norm) || DevFs::is_builtin(new_norm) {
-            return Err(Errno::Eperm);
-        }
-        self.overlay.rename(old_norm, new_norm)
+        self.rename_keeping_open(old_norm, new_norm, false).map(|_| ())
     }
 
     pub fn symlink(&mut self, target: &str, link_norm: &str) -> Result<(), Errno> {

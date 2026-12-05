@@ -196,19 +196,7 @@ impl BindTable {
 
     pub fn unlink_path(&self, norm_path: &str, remove_dir: bool) -> Result<(), Errno> {
         let _ns = self.ns_write_for(norm_path);
-        if self.is_mount_or_ancestor(norm_path) {
-            return Err(Errno::Eperm);
-        }
-        let b = self.resolve_nofollow_inner(norm_path)?.ok_or(Errno::Enoent)?;
-        if b.is_mount_root || b.synthetic_dir || self.is_mount_or_ancestor(&b.guest_path) {
-            return Err(Errno::Eperm);
-        }
-        if b.read_only {
-            return Err(Errno::Erofs);
-        }
-        if remove_dir && b.final_is_symlink {
-            return Err(Errno::Enotdir);
-        }
+        let b = self.unlink_target_inner(norm_path, remove_dir)?;
         self.host_fs.unlink(&b.host_path, remove_dir)
     }
 
@@ -226,31 +214,7 @@ impl BindTable {
     }
 
     pub fn rename_paths(&self, old_norm: &str, new_norm: &str) -> Result<(), Errno> {
-        let _ns = self.ns_write_for_pair(old_norm, new_norm);
-        if self.is_mount_or_ancestor(old_norm) || self.is_mount_or_ancestor(new_norm) {
-            return Err(Errno::Eperm);
-        }
-        let b1 = self.resolve_nofollow_inner(old_norm)?.ok_or(Errno::Exdev)?;
-        if b1.is_mount_root || b1.synthetic_dir || self.is_mount_or_ancestor(&b1.guest_path) {
-            return Err(Errno::Eperm);
-        }
-        if b1.read_only {
-            return Err(Errno::Erofs);
-        }
-        if old_norm == new_norm {
-            self.host_fs.symlink_metadata(&b1.host_path)?;
-            return Ok(());
-        }
-        let b2 = self.resolve_nofollow_inner(new_norm)?.ok_or(Errno::Exdev)?;
-        if b2.is_mount_root || b2.synthetic_dir || self.is_mount_or_ancestor(&b2.guest_path) {
-            return Err(Errno::Eperm);
-        }
-        if b2.read_only {
-            return Err(Errno::Erofs);
-        }
-        (b1.mount_idx == b2.mount_idx)
-            .then(|| self.host_fs.rename(&b1.host_path, &b2.host_path))
-            .ok_or(Errno::Exdev)?
+        self.rename_keeping_open(old_norm, new_norm, &std::collections::BTreeSet::new())
     }
 
     pub fn link_paths(&self, old_norm: &str, new_norm: &str) -> Result<(), Errno> {

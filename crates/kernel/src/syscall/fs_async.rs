@@ -126,13 +126,16 @@ pub fn run_host_fs_op_pinned(
                 t.state = ThreadState::Running;
             }
             ctx.kernel.fs_async.remove_pending(tid);
+            ctx.kernel.apply_bind_moves();
             return AsyncFsStep::Ready(res);
         }
         return AsyncFsStep::Blocked;
     }
 
     let Ok(rt) = tokio::runtime::Handle::try_current() else {
-        return AsyncFsStep::Ready(work());
+        let res = work();
+        ctx.kernel.apply_bind_moves();
+        return AsyncFsStep::Ready(res);
     };
 
     if let Some(ofd_id) = pin_ofd {
@@ -187,6 +190,7 @@ pub fn poll_pending_fs_op(ctx: &mut SyscallCtx<'_>) -> Option<AsyncFsStep<HostFs
             t.state = ThreadState::Running;
         }
         ctx.kernel.fs_async.remove_pending(tid);
+        ctx.kernel.apply_bind_moves();
         return Some(AsyncFsStep::Ready(res));
     }
     Some(AsyncFsStep::Blocked)

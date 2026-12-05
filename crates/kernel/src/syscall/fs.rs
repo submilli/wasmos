@@ -13,6 +13,12 @@ mod stat;
 #[cfg(test)]
 #[path = "fs_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "fs_open_rename_tests.rs"]
+mod open_rename_tests;
+#[cfg(test)]
+#[path = "fs_bind_identity_tests.rs"]
+mod bind_identity_tests;
 
 pub use self::fifo::sys_mknodat;
 pub(super) use self::open::parse_proc_self_fd;
@@ -174,32 +180,22 @@ pub fn sys_mkdirat(ctx: &mut SyscallCtx<'_>, dirfd: i32, path_ptr: u64, mode: i3
 
 pub fn sys_unlinkat(ctx: &mut SyscallCtx<'_>, dirfd: i32, path_ptr: u64, flags: i32) -> SyscallOutcome {
     let rmdir = (flags & AT_REMOVEDIR) != 0;
+    let open = ctx.kernel.open_bind_paths();
     dispatch_unit_path_op(
         ctx,
         dirfd,
         path_ptr,
         false,
-        move |binds, norm| binds.unlink_path(norm, rmdir),
+        move |binds, norm| binds.unlink_keeping_open(norm, rmdir, &open),
         |c, norm, _| {
-            if !rmdir {
-                let has_open_refs = c.kernel.open_files.values().any(|o| {
-                    o.ref_count > 0 && matches!(&o.kind, OpenFileKind::VfsFile { path, .. } if path == norm)
-                });
-                if has_open_refs {
-                    match c.kernel.vfs.move_to_unlinked(norm) {
-                        Ok(hidden_path) => {
-                            for ofd in c.kernel.open_files.values_mut() {
-                                if let OpenFileKind::VfsFile { path, .. } = &mut ofd.kind {
-                                    if path == norm {
-                                        *path = hidden_path.clone();
-                                    }
-                                }
-                            }
-                            return Ok(0);
-                        }
-                        Err(Errno::Exdev | Errno::Einval) => return Ok(0),
-                        Err(e) => return Err(e),
+            if !rmdir && c.kernel.vfs_path_is_open(norm) {
+                match c.kernel.vfs.move_to_unlinked(norm) {
+                    Ok(hidden_path) => {
+                        c.kernel.retarget_vfs_paths(norm, &hidden_path);
+                        return Ok(0);
                     }
+                    Err(Errno::Exdev | Errno::Einval) => return Ok(0),
+                    Err(e) => return Err(e),
                 }
             }
             c.kernel.vfs.unlink(norm, rmdir)?;
@@ -297,14 +293,22 @@ pub fn sys_renameat(
     newdirfd: i32,
     new_ptr: u64,
 ) -> SyscallOutcome {
+    let open = ctx.kernel.open_bind_paths();
     dispatch_two_path_at(
         ctx,
         true,
         |c| plan_at_initial(c, olddirfd, old_ptr, false).map(|(p, _)| p),
         |c| plan_at_initial(c, newdirfd, new_ptr, false).map(|(p, _)| p),
-        |binds, o, n| binds.rename_paths(o, n),
+        move |binds, o, n| binds.rename_keeping_open(o, n, &open),
         |c, o, n| {
-            c.kernel.vfs.rename(o, n)?;
+            let keep_target = o != n && c.kernel.vfs_path_is_open(n);
+            let renamed = c.kernel.vfs.rename_keeping_open(o, n, keep_target)?;
+            if let Some(hidden) = renamed.hidden {
+                c.kernel.retarget_vfs_paths(n, &hidden);
+            }
+            if renamed.moved {
+                c.kernel.retarget_vfs_paths(o, n);
+            }
             c.kernel.gc_dropped_fifos();
             Ok(0)
         },

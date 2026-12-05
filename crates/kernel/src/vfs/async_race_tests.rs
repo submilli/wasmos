@@ -110,7 +110,7 @@ impl HostFs for RaceHostFs {
         if let Some(g) = self.meta_gate.lock().ok().and_then(|g| g.clone()) {
             g.wait_and_mark();
         }
-        let meta = |kind, len| HostMetadata { kind, len, mtime_sec: 1_700_000_000, mtime_nsec: 0 };
+        let meta = |kind, len| HostMetadata { kind, len, mtime_sec: 1_700_000_000, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0 };
         if self.symlinks.lock().is_ok_and(|s| s.contains_key(path)) {
             return Ok(meta(HostEntryKind::Symlink, 0));
         }

@@ -11,6 +11,7 @@ use wasmos_abi::Errno;
 use wasmos_abi::linux::{S_IFDIR, S_IFLNK, S_IFREG};
 use wasmos_abi::wire::KStat;
 
+use super::bind_hidden::HiddenNames;
 pub use super::bind_walk::resolve_in_bind;
 use super::dev_proc::{DevFs, ProcFs};
 use super::host_fs::{HostEntryKind, HostFs};
@@ -45,6 +46,15 @@ pub struct BindTable {
     pub(super) binds: Arc<[BindMount]>,
     pub(super) append_locks: Arc<[Mutex<()>; 16]>,
     ns_locks: Arc<[RwLock<()>]>,
+    pub(super) hidden: Arc<Mutex<HiddenNames>>,
+}
+
+/// `st_dev` of the in-memory filesystems (`KStat::synthetic`).
+const SYNTHETIC_DEV: u64 = 1;
+
+/// `st_dev` a bind-mounted host file reports: the host's, moved off the in-memory filesystems'.
+const fn guest_dev(host_dev: u64) -> u64 {
+    if host_dev == SYNTHETIC_DEV { host_dev | (1 << 62) } else { host_dev }
 }
 
 fn prefix_overlaps(a: &str, b: &str) -> bool {
@@ -63,6 +73,7 @@ impl BindTable {
             binds: Arc::from([]),
             append_locks: Arc::new([(); 16].map(|()| Mutex::new(()))),
             ns_locks: Arc::from([]),
+            hidden: Arc::default(),
         }
     }
 
@@ -198,6 +209,14 @@ impl BindTable {
         let mut st = KStat::synthetic(hash_ino(norm_path), mode, meta.len, 0, meta.mtime_sec);
         st.atime_nsec = meta.mtime_nsec;
         st.mtime_nsec = meta.mtime_nsec;
+        if meta.ino != 0 {
+            // The host's identity, so hard links share an inode and count their links, and a
+            // host file never takes the `(st_dev, st_ino)` of an overlay inode.
+            st.dev = guest_dev(meta.dev);
+            st.ino = meta.ino;
+            let nlink = meta.nlink.saturating_sub(self.hidden_links(meta.dev, meta.ino));
+            st.nlink = u32::try_from(nlink).unwrap_or(u32::MAX);
+        }
         Ok(st)
     }
 

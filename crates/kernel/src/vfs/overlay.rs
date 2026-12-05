@@ -16,6 +16,10 @@ use super::path::{read_slice_at, split_parent};
 use crate::budget::{BudgetedVec, MemoryBudget};
 use crate::clock::{Clock, HostClock};
 
+#[path = "overlay_rename.rs"]
+mod rename;
+pub use rename::Renamed;
+
 const DEFAULT_MTIME: i64 = 1_700_000_000;
 
 pub(crate) enum FileContent {
@@ -433,35 +437,6 @@ impl OverlayTmpFs {
                 }
             }
         }
-    }
-
-    pub fn rename(&mut self, old_norm: &str, new_norm: &str) -> Result<(), Errno> {
-        self.require_parent_dir(new_norm, Errno::Einval, Errno::Enoent)?;
-        let old_ino = *self.paths.get(old_norm).ok_or(Errno::Enoent)?;
-        if self.paths.get(new_norm) == Some(&old_ino) {
-            return Ok(());
-        }
-        let is_dir = matches!(self.inodes.get(&old_ino).map(|e| &e.node), Some(VfsNode::Dir { .. }));
-        if is_dir && new_norm.starts_with(&format!("{old_norm}/")) {
-            return Err(Errno::Einval);
-        }
-        self.paths.remove(old_norm);
-        if let Some(replaced_ino) = self.paths.insert(new_norm.to_string(), old_ino) {
-            self.dec_nlink(replaced_ino);
-        }
-        if is_dir {
-            let old_prefix = format!("{old_norm}/");
-            let child_keys: Vec<String> = self.paths.keys().filter(|k| k.starts_with(&old_prefix)).cloned().collect();
-            for k in child_keys {
-                if let Some(child_ino) = self.paths.remove(&k) {
-                    let suffix = k.strip_prefix(&old_prefix).unwrap_or("");
-                    if let Some(replaced) = self.paths.insert(format!("{new_norm}/{suffix}"), child_ino) {
-                        self.dec_nlink(replaced);
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 
     pub fn symlink(&mut self, target: &str, link_norm: &str) -> Result<(), Errno> {

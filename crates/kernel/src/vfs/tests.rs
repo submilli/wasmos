@@ -415,7 +415,7 @@ fn kstat_encode_statx_and_dirent64_binary_layouts() {
     assert_eq!(read_u32(&raw_statx, 128), Some(1));
     assert_eq!(read_u32(&raw_statx, 132), Some(5));
     assert_eq!(read_u32(&raw_statx, 136), Some(0));
-    assert_eq!(read_u32(&raw_statx, 140), Some(1));
+    assert_eq!(read_u32(&raw_statx, 140), Some(7));
 
     let entries = vec![
         DirEntry { ino: 10, dtype: DT_DIR, name: ".".to_string() },
@@ -450,8 +450,8 @@ fn with_host_fs_supports_custom_host_backend() {
         }
         fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
             match path.to_str() {
-                Some("/mock") => Ok(HostMetadata { kind: HostEntryKind::Dir, len: 0, mtime_sec: 1_700_000_000, mtime_nsec: 0 }),
-                Some("/mock/hello.txt") => Ok(HostMetadata { kind: HostEntryKind::File, len: 5, mtime_sec: 1_700_000_000, mtime_nsec: 0 }),
+                Some("/mock") => Ok(HostMetadata { kind: HostEntryKind::Dir, len: 0, mtime_sec: 1_700_000_000, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0 }),
+                Some("/mock/hello.txt") => Ok(HostMetadata { kind: HostEntryKind::File, len: 5, mtime_sec: 1_700_000_000, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0 }),
                 _ => Err(Errno::Enoent),
             }
         }

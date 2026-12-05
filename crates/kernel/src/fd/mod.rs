@@ -3,6 +3,7 @@
 pub mod locks;
 pub mod ops;
 pub mod pipe;
+mod retarget;
 
 use std::collections::BTreeMap;
 
@@ -241,15 +242,7 @@ impl KernelState {
                 }
             }
             OpenFileKind::TimerFd(tfd_id) => self.close_timerfd(tfd_id),
-            OpenFileKind::VfsFile { path, .. } if path.starts_with("/.unlinked/") => {
-                let still_open = self.open_files.values().any(|o| {
-                    o.ref_count > 0
-                        && matches!(&o.kind, OpenFileKind::VfsFile { path: p, .. } if p == &path)
-                });
-                if !still_open {
-                    self.vfs.purge_unlinked(&path);
-                }
-            }
+            OpenFileKind::VfsFile { path, .. } => self.release_vfs_path(&path),
             OpenFileKind::PipeRead(pipe_id) => self.close_pipe_endpoint(pipe_id, true),
             OpenFileKind::PipeWrite(pipe_id) => self.close_pipe_endpoint(pipe_id, false),
             OpenFileKind::PipeRdWr(pipe_id) => {

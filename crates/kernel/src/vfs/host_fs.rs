@@ -4,12 +4,17 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use wasmos_abi::Errno;
 
 pub use super::bind::{BindMount, ResolvedBind, resolve_in_bind};
+
+#[path = "host_fs_io.rs"]
+mod io;
+use io::{
+    classify_file_type, io_to_errno, metadata_to_host, read_all_file, read_at_file, write_at_file,
+};
 
 /// Host filesystem entry kind returned by [`HostFs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,12 +26,18 @@ pub enum HostEntryKind {
 }
 
 /// Host filesystem metadata without following the final symlink component.
+///
+/// `dev`, `ino` and `nlink` are the host's identity of the entry; a backend that cannot tell
+/// leaves `ino` at 0, and the bind table then makes up an inode number from the guest path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostMetadata {
     pub kind: HostEntryKind,
     pub len: u64,
     pub mtime_sec: i64,
     pub mtime_nsec: i64,
+    pub dev: u64,
+    pub ino: u64,
+    pub nlink: u64,
 }
 
 impl HostMetadata {
@@ -38,6 +49,12 @@ impl HostMetadata {
     #[must_use]
     pub const fn is_symlink(self) -> bool {
         matches!(self.kind, HostEntryKind::Symlink)
+    }
+
+    /// Whether `self` and `other` name the same host file (both identities known and equal).
+    #[must_use]
+    pub const fn same_file(self, other: Self) -> bool {
+        self.ino != 0 && self.ino == other.ino && self.dev == other.dev
     }
 }
 
@@ -124,150 +141,11 @@ pub trait HostFs: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StdHostFs;
 
-fn classify_file_type(ft: fs::FileType) -> HostEntryKind {
-    if ft.is_dir() {
-        HostEntryKind::Dir
-    } else if ft.is_symlink() {
-        HostEntryKind::Symlink
-    } else if ft.is_file() {
-        HostEntryKind::File
-    } else {
-        HostEntryKind::Other
-    }
-}
-
-fn file_read_at_once(file: &fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        file.read_at(buf, offset)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        file.seek_read(buf, offset)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let mut f = file;
-        f.seek(SeekFrom::Start(offset))?;
-        f.read(buf)
-    }
-}
-
 fn reject_final_symlink(path: &Path) -> Result<(), Errno> {
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(Errno::Eloop);
     }
     Ok(())
-}
-
-fn metadata_to_host(meta: &fs::Metadata) -> HostMetadata {
-    let (mtime_sec, mtime_nsec) = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or((1_700_000_000, 0), |d| {
-            (i64::try_from(d.as_secs()).unwrap_or(i64::MAX), i64::from(d.subsec_nanos()))
-        });
-    HostMetadata {
-        kind: classify_file_type(meta.file_type()),
-        len: meta.len(),
-        mtime_sec,
-        mtime_nsec,
-    }
-}
-
-fn read_all_file(f: &mut fs::File, max_bytes: u64) -> Result<Vec<u8>, Errno> {
-    let meta = f.metadata().map_err(io_to_errno)?;
-    if meta.is_dir() {
-        return Err(Errno::Eisdir);
-    }
-    if meta.len() > max_bytes {
-        return Err(Errno::Enomem);
-    }
-    let _ = f.seek(SeekFrom::Start(0));
-    let mut out = Vec::new();
-    if meta.is_file() {
-        let init = usize::try_from(meta.len()).map_err(|_| Errno::Enomem)?;
-        out.try_reserve_exact(init).map_err(|_| Errno::Enomem)?;
-    }
-    f.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(io_to_errno)?;
-    if u64::try_from(out.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(Errno::Enomem);
-    }
-    Ok(out)
-}
-
-fn read_at_file(f: &mut fs::File, offset: u64, max_len: usize) -> Result<Vec<u8>, Errno> {
-    let meta = f.metadata().map_err(io_to_errno)?;
-    if meta.is_dir() {
-        return Err(Errno::Eisdir);
-    }
-    if max_len == 0 {
-        return Ok(Vec::new());
-    }
-    if meta.is_file() {
-        let rem = meta.len().saturating_sub(offset);
-        let to_read = usize::try_from(rem).unwrap_or(usize::MAX).min(max_len);
-        if to_read == 0 {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        out.try_reserve_exact(to_read).map_err(|_| Errno::Enomem)?;
-        out.resize(to_read, 0);
-        let mut done = 0_usize;
-        while done < to_read {
-            let Some(dst) = out.get_mut(done..to_read) else {
-                break;
-            };
-            let pos = offset
-                .checked_add(u64::try_from(done).unwrap_or(u64::MAX))
-                .ok_or(Errno::Eio)?;
-            match file_read_at_once(f, dst, pos) {
-                Ok(0) => break,
-                Ok(n) => done = done.saturating_add(n),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(io_to_errno(e)),
-            }
-        }
-        out.truncate(done);
-        return Ok(out);
-    }
-    let _ = f.seek(SeekFrom::Start(offset));
-    let mut out = Vec::new();
-    f.take(u64::try_from(max_len).unwrap_or(u64::MAX))
-        .read_to_end(&mut out)
-        .map_err(io_to_errno)?;
-    Ok(out)
-}
-
-fn write_at_file(
-    f: &mut fs::File,
-    offset: u64,
-    data: &[u8],
-    append: bool,
-    max_end: u64,
-) -> Result<(usize, u64), Errno> {
-    let data_len = u64::try_from(data.len()).map_err(|_| Errno::Efbig)?;
-    let est_pos = if append {
-        f.metadata().map_err(io_to_errno)?.len()
-    } else {
-        f.seek(SeekFrom::Start(offset)).map_err(io_to_errno)?
-    };
-    let est_end = est_pos.checked_add(data_len).ok_or(Errno::Efbig)?;
-    if est_end > max_end {
-        return Err(Errno::Enospc);
-    }
-    f.write_all(data).map_err(io_to_errno)?;
-    let actual_end = if append && !data.is_empty() {
-        f.stream_position().unwrap_or(est_end)
-    } else {
-        est_end
-    };
-    Ok((data.len(), actual_end))
 }
 
 struct StdHostFile(fs::File);
@@ -461,19 +339,5 @@ impl HostFs for StdHostFs {
             }
         }
         Ok((out, truncated))
-    }
-}
-
-fn io_to_errno(err: std::io::Error) -> Errno {
-    use std::io::ErrorKind;
-    match err.kind() {
-        ErrorKind::NotFound => Errno::Enoent,
-        ErrorKind::PermissionDenied => Errno::Eacces,
-        ErrorKind::AlreadyExists => Errno::Eexist,
-        ErrorKind::InvalidInput => Errno::Einval,
-        ErrorKind::DirectoryNotEmpty => Errno::Enotempty,
-        ErrorKind::IsADirectory => Errno::Eisdir,
-        ErrorKind::NotADirectory => Errno::Enotdir,
-        _ => Errno::Eio,
     }
 }

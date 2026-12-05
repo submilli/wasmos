@@ -67,6 +67,7 @@ impl BindTable {
         let mut exclude = synth_children.clone();
         exclude.insert(".".to_string());
         exclude.insert("..".to_string());
+        exclude.extend(self.hidden_children(norm_path));
 
         let mut prefix = Vec::with_capacity(synth_children.len().saturating_add(2));
         prefix.push(DirEntry {

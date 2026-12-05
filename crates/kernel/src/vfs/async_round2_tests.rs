@@ -99,14 +99,14 @@ impl HostFs for Round2MockFs {
 
     fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
         if self.symlinks.lock().ok().is_some_and(|s| s.contains_key(path)) {
-            return Ok(HostMetadata { kind: HostEntryKind::Symlink, len: 4, mtime_sec: 1, mtime_nsec: 0 });
+            return Ok(HostMetadata { kind: HostEntryKind::Symlink, len: 4, mtime_sec: 1, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0 });
         }
         if self.dirs.lock().ok().is_some_and(|d| d.contains(path)) {
             return Ok(HostMetadata {
                 kind: HostEntryKind::Dir,
                 len: 4096,
                 mtime_sec: 1,
-                mtime_nsec: 0,
+                mtime_nsec: 0, dev: 0, ino: 0, nlink: 0,
             });
         }
         let files = self.files.lock().map_err(|_| Errno::Eio)?;
@@ -117,7 +117,7 @@ impl HostFs for Round2MockFs {
             kind: HostEntryKind::File,
             len: u64::try_from(data.len()).unwrap_or(0),
             mtime_sec: 1,
-            mtime_nsec: 0,
+            mtime_nsec: 0, dev: 0, ino: 0, nlink: 0,
         })
     }
 

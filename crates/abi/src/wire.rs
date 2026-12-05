@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::linux::{
     B38400, CREAD, CS8, ECHO, ECHOCTL, ECHOE, ECHOK, ECHOKE, ICANON, ICRNL, IEXTEN, ISIG, IUTF8,
-    IXON, ONLCR, OPOST, S_IFDIR, S_IFMT,
+    IXON, ONLCR, OPOST, S_IFDIR, S_IFMT, dev_major, dev_minor,
 };
 use crate::signal::{SIGKILL, SIGSTOP};
 use crate::Errno;
@@ -224,7 +224,7 @@ impl KStat {
         ] {
             v.put(&mut b, o);
         }
-        for (o, v) in [(128, rmaj), (132, rmin), (140, 1)] {
+        for (o, v) in [(128, rmaj), (132, rmin), (136, dev_major(self.dev)), (140, dev_minor(self.dev))] {
             v.put(&mut b, o);
         }
         u16::try_from(self.mode & 0xffff)
@@ -490,7 +490,7 @@ mod tests {
         assert_eq!(u32::get(&sx, 0), Ok(0x07ff));
         assert_eq!(u64::get(&sx, 32), Ok(0x0102_0304));
         assert_eq!((u32::get(&sx, 128), u32::get(&sx, 132)), (Ok(1), Ok(5)));
-        assert_eq!(u32::get(&sx, 140), Ok(1));
+        assert_eq!((u32::get(&sx, 136), u32::get(&sx, 140)), (Ok(0), Ok(7)));
 
         macro_rules! de {
             ($i:literal, $t:expr, $s:literal) => {
