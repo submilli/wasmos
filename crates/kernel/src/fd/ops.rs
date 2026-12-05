@@ -43,6 +43,41 @@ pub enum OpenFileKind {
     },
 }
 
+impl OpenFileKind {
+    /// Target of a `/proc/<pid>/fd/<n>` link to this description, in Linux's notation: the path
+    /// of a file, else `pipe:[id]`, `socket:[id]` or `anon_inode:[kind]`.
+    #[must_use]
+    pub fn proc_link(&self) -> String {
+        match self {
+            Self::VfsFile { path, .. } => path.clone(),
+            Self::Tty | Self::CharDev(CharDevice::Tty) => "/dev/pts/0".to_string(),
+            Self::CharDev(CharDevice::Null) => "/dev/null".to_string(),
+            Self::CharDev(CharDevice::Zero) => "/dev/zero".to_string(),
+            Self::CharDev(CharDevice::Full) => "/dev/full".to_string(),
+            Self::CharDev(CharDevice::Urandom) => "/dev/urandom".to_string(),
+            Self::StdinPipe | Self::StdoutCapture | Self::StderrCapture => "pipe:[0]".to_string(),
+            Self::PipeRead(id) | Self::PipeWrite(id) | Self::PipeRdWr(id) => format!("pipe:[{id}]"),
+            Self::Socket(id) => format!("socket:[{id}]"),
+            Self::Epoll(_) => "anon_inode:[eventpoll]".to_string(),
+            Self::EventFd(_) => "anon_inode:[eventfd]".to_string(),
+            Self::SignalFd(_) => "anon_inode:[signalfd]".to_string(),
+            Self::TimerFd(_) => "anon_inode:[timerfd]".to_string(),
+        }
+    }
+}
+
+/// `/proc/<pid>/fd` of a process: each descriptor with the target of its link.
+#[must_use]
+pub fn proc_fd_links(
+    open_files: &BTreeMap<u64, OpenFileDesc>,
+    fds: &BTreeMap<i32, FdEntry>,
+) -> Vec<(i32, String)> {
+    let link = |e: &FdEntry| open_files.get(&e.ofd_id).map(|o| o.kind.proc_link());
+    fds.iter()
+        .map(|(&fd, e)| (fd, link(e).unwrap_or_else(|| format!("anon_inode:[{fd}]"))))
+        .collect()
+}
+
 /// Kernel open file description entry.
 #[derive(Clone)]
 pub struct OpenFileDesc {

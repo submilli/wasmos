@@ -344,7 +344,7 @@ impl KernelState {
                     vm_size_bytes: p.mm.mapped_bytes().max(65_536),
                     vm_rss_bytes: p.mm.committed_bytes().max(65_536),
                     num_threads: p.threads.len().max(1),
-                    fds: p.fds.keys().copied().collect(),
+                    fds: ops::proc_fd_links(&self.open_files, &p.fds),
                     dyncall: p.dyncall_counts,
                     utime_ticks: to_ticks(u_ns),
                     stime_ticks: to_ticks(s_ns),

@@ -53,13 +53,22 @@ pub struct ProcEntrySnapshot {
     pub vm_size_bytes: u64,
     pub vm_rss_bytes: u64,
     pub num_threads: usize,
-    pub fds: Vec<i32>,
+    /// Each open descriptor with the target of its `/proc/<pid>/fd/<n>` link.
+    pub fds: Vec<(i32, String)>,
     /// `/proc/<pid>/dyncall` (`docs/abi.md` §12.7).
     pub dyncall: DyncallCounts,
     pub utime_ticks: u64,
     pub stime_ticks: u64,
     pub cutime_ticks: u64,
     pub cstime_ticks: u64,
+}
+
+impl ProcEntrySnapshot {
+    /// Target of the `/proc/<pid>/fd/<fd>` link, if `fd` is open.
+    #[must_use]
+    pub fn fd_link(&self, fd: i32) -> Option<&str> {
+        self.fds.iter().find(|(f, _)| *f == fd).map(|(_, t)| t.as_str())
+    }
 }
 
 /// Snapshot of system & process state used when reading `/proc` and `/sys`.
@@ -264,6 +273,12 @@ impl ProcFs {
         match comps.next()? {
             "exe" if comps.next().is_none() => Some(p.exe.clone()),
             "cwd" if comps.next().is_none() => Some(p.cwd.clone()),
+            // A descriptor's link leads to its file; pipes and sockets cannot be reopened by path.
+            "fd" => {
+                let fd = comps.next()?.parse::<i32>().ok()?;
+                let target = p.fd_link(fd).filter(|t| t.starts_with('/'))?;
+                comps.next().is_none().then(|| target.to_string())
+            }
             _ => None,
         }
     }
@@ -429,7 +444,7 @@ impl ProcFs {
             Some("cwd") if parts.len() == 2 => Ok(ProcNode::Symlink(p.cwd.clone())),
             Some("fd") if parts.len() == 2 => {
                 let mut entries = vec![de(1, DT_DIR, "."), de(1, DT_DIR, "..")];
-                for &fd in &p.fds {
+                for &(fd, _) in &p.fds {
                     let ino = u64::try_from(fd.max(0)).unwrap_or(0).saturating_add(10);
                     entries.push(de(ino, DT_LNK, fd.to_string()));
                 }
@@ -437,7 +452,7 @@ impl ProcFs {
             }
             Some("fd") if parts.len() == 3 => {
                 let fd = parts.get(2).and_then(|s| s.parse::<i32>().ok()).ok_or(Errno::Enoent)?;
-                p.fds.contains(&fd).then(|| ProcNode::Symlink(format!("fd:[{fd}]"))).ok_or(Errno::Enoent)
+                p.fd_link(fd).map(|t| ProcNode::Symlink(t.to_string())).ok_or(Errno::Enoent)
             }
             _ => Err(Errno::Enoent),
         }

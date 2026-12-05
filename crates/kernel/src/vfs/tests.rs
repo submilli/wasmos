@@ -263,7 +263,7 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
             vm_size_bytes: 131_072,
             vm_rss_bytes: 131_072,
             num_threads: 2,
-            fds: vec![0, 1, 2],
+            fds: vec![(0, "/dev/pts/0".into()), (1, "pipe:[3]".into()), (5, "/usr/bin/app".into())],
             dyncall: crate::dyncall_counts::DyncallCounts {
                 entries: 3,
                 instructions: 1000,
@@ -317,6 +317,12 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
     if let Ok(exe_path) = exe_resolved {
         assert_eq!(vfs.read_all(&exe_path, &view), Ok(b"\0asm\x01\0\0\0".to_vec()));
     }
+
+    // /proc/<pid>/fd links name the open file; a file's link leads to it
+    assert_eq!(vfs.readlink("/proc/42/fd/1", &view), Ok("pipe:[3]".to_string()));
+    assert_eq!(vfs.readlink("/proc/42/fd/5", &view), Ok("/usr/bin/app".to_string()));
+    assert_eq!(vfs.resolve_path("/", "/proc/self/fd/5", true, &view).as_deref(), Ok("/usr/bin/app"));
+    assert_eq!(vfs.readlink("/proc/42/fd/2", &view), Err(Errno::Enoent));
 
     // /proc/meminfo and /proc/uptime
     let meminfo_res = vfs.read_all("/proc/meminfo", &view);
