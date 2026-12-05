@@ -17,7 +17,7 @@ use crate::vfs::{CharDevice, ProcEntrySnapshot, ProcView};
 
 pub use locks::FileLockTable;
 pub use ops::{
-    FdEntry, MAX_FD_TABLE_SIZE, OpenFileDesc, OpenFileKind, alloc_lowest_fd, alloc_lowest_fd_below,
+    DirSnapshot, FdEntry, MAX_FD_TABLE_SIZE, OpenFileDesc, OpenFileKind, alloc_lowest_fd, alloc_lowest_fd_below,
 };
 pub use pipe::{PIPE_CAPACITY_BYTES, PipeChannel, PipeRingBuf};
 

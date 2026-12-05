@@ -23,7 +23,7 @@ use crate::syscall::{SyscallHarness, SyscallOutcome};
 
 fn open_vfs_fd(h: &mut SyscallHarness, fd: i32, path: &str, flags: i32) {
     let ofd = h.kernel.alloc_ofd(
-        OpenFileKind::VfsFile { path: path.to_string(), offset: 0, dir_index: 0 },
+        OpenFileKind::VfsFile { path: path.to_string(), offset: 0, dir_index: 0, dir_snapshot: None },
         flags,
     );
     if let Ok(p) = h.kernel.active_proc_mut() {

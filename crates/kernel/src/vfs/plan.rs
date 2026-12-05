@@ -150,6 +150,17 @@ impl BindTable {
         self.readdir_budgeted_inner(&b.guest_path, &b).map(|(v, _)| v)
     }
 
+    /// Lists a bind-mounted directory whole, charged to the memory budget for as long as the
+    /// caller keeps the guard: `ENOMEM` when it does not fit.
+    pub fn readdir_path_budgeted(&self, norm_path: &str) -> Result<(Vec<DirEntry>, BudgetGuard), Errno> {
+        let _ns = self.ns_read_for(norm_path);
+        let b = self.resolve_following_inner(norm_path)?.ok_or(Errno::Enoent)?;
+        if !b.synthetic_dir && !self.host_fs.symlink_metadata(&b.host_path)?.is_dir() {
+            return Err(Errno::Enotdir);
+        }
+        self.readdir_budgeted_inner(&b.guest_path, &b)
+    }
+
     pub fn readlink_path(&self, norm_path: &str) -> Result<String, Errno> {
         let _ns = self.ns_read_for(norm_path);
         let b = self.resolve_nofollow_inner(norm_path)?.ok_or(Errno::Enoent)?;

@@ -166,6 +166,8 @@ pub enum HostFsResult {
         entries: Vec<DirEntry>,
         _guard: BudgetGuard,
     },
+    /// A whole directory listing, where [`Self::ReadDir`] is one page of it.
+    ReadDirAll { entries: Vec<DirEntry>, guard: BudgetGuard },
     OpenBind {
         norm_path: String,
         is_dir: bool,

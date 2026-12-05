@@ -1,14 +1,16 @@
 //! Open file descriptions, per-process FD table helpers, and Open/Closed `FdOps` dispatch.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
     EPOLLRDHUP, EPOLLRDNORM, EPOLLWRNORM, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, S_IFCHR,
     S_IFIFO, S_IFREG, S_IFSOCK,
 };
-use wasmos_abi::wire::KStat;
+use wasmos_abi::wire::{DirEntry, KStat};
 
+use crate::budget::BudgetGuard;
 use crate::event::{EpollInstance, WaitQueue};
 use crate::state::KernelState;
 use crate::vfs::CharDevice;
@@ -40,7 +42,24 @@ pub enum OpenFileKind {
         path: String,
         offset: u64,
         dir_index: usize,
+        /// The listing `getdents64` pages from, taken at position 0 (`syscall/fs_getdents.rs`).
+        dir_snapshot: Option<Arc<DirSnapshot>>,
     },
+}
+
+/// A directory's entries as one `getdents64` pass over an open file description sees them.
+#[derive(Debug)]
+pub struct DirSnapshot {
+    pub entries: Vec<DirEntry>,
+    _charge: Option<BudgetGuard>,
+}
+
+impl DirSnapshot {
+    /// A listing, with the memory-budget charge it holds until dropped.
+    #[must_use]
+    pub fn new(entries: Vec<DirEntry>, charge: Option<BudgetGuard>) -> Self {
+        Self { entries, _charge: charge }
+    }
 }
 
 impl OpenFileKind {

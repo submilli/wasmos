@@ -145,11 +145,13 @@ impl BindTable {
         Ok((out, guard))
     }
 
-    /// Reads a budget-bounded page of directory entries starting at `start_idx` for `sys_getdents64`.
+    /// Reads a budget-bounded page of directory entries starting at `start_idx`, for
+    /// `sys_getdents64` on a directory whose whole listing does not fit the memory budget.
     ///
-    /// Note: each page opens a fresh host directory stream and skips `host_skip` entries rather
-    /// than holding an open host `DIR*` across guest syscalls, trading stable snapshots across
-    /// concurrent host-side directory mutations for bounded host-FD consumption until M7-04.
+    /// Each page opens a fresh host directory stream and skips `host_skip` entries rather than
+    /// holding an open host `DIR*` across guest syscalls, so an entry removed between pages
+    /// shifts the rest and one is missed; the whole listing (`readdir_path_budgeted`) has no
+    /// such gap and is what `getdents64` uses when it fits.
     pub fn readdir_page_budgeted(
         &self,
         norm_path: &str,

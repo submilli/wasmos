@@ -238,10 +238,13 @@ pub fn sys_lseek(ctx: &mut SyscallCtx<'_>, fd: i32, off_u64: u64, whence: i32) -
         let next_i64 = base_i64.checked_add(off).filter(|&v| v >= 0).ok_or(Errno::Einval)?;
         let next_u64 = u64::try_from(next_i64).unwrap_or(0);
         if let Some(ofd) = ctx.kernel.open_files.get_mut(&ofd_id) {
-            if let OpenFileKind::VfsFile { offset, dir_index, .. } = &mut ofd.kind {
+            if let OpenFileKind::VfsFile { offset, dir_index, dir_snapshot, .. } = &mut ofd.kind {
                 *offset = next_u64;
+                // A directory's position is the index `getdents64` returned as `d_off`
+                // (`seekdir`); 0 rewinds it and lists the directory afresh.
+                *dir_index = usize::try_from(next_u64).unwrap_or(usize::MAX);
                 if next_u64 == 0 {
-                    *dir_index = 0;
+                    *dir_snapshot = None;
                 }
             }
         }

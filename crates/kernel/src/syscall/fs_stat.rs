@@ -4,13 +4,13 @@
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, UTIME_NOW, UTIME_OMIT};
-use wasmos_abi::wire::{KStat, StatFs, Timespec, encode_dirent64};
+use wasmos_abi::wire::{KStat, StatFs, Timespec};
 
-use super::{lookup_fd_kind, parse_proc_self_fd};
+use super::parse_proc_self_fd;
 use crate::fd::OpenFileKind;
 use crate::syscall::fs_async::{
-    AsyncFsStep, acquire_ofd_pos, dispatch_bind_stat, dispatch_bind_unit, dispatch_path_at,
-    dispatch_unit_path_op, lookup_or_pinned_ofd, run_host_fs_op_pinned,
+    AsyncFsStep, dispatch_bind_stat, dispatch_bind_unit, dispatch_path_at,
+    dispatch_unit_path_op, lookup_or_pinned_ofd,
 };
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
 use crate::vfs::HostFsResult;
@@ -89,105 +89,6 @@ pub fn sys_readlinkat(
         .copy_out(buf_ptr, bytes.get(..take).unwrap_or(&[]))
         .map(|()| i64::try_from(take).unwrap_or(0))
         .into()
-}
-
-const MAX_GETDENTS_CHUNK: usize = 65_536;
-
-fn encode_dirent64_page(
-    page: &[wasmos_abi::wire::DirEntry],
-    base_idx: usize,
-    max_bytes: usize,
-) -> (Vec<u8>, usize) {
-    let mut out = Vec::new();
-    let mut local_idx = 0_usize;
-    while let Some(ent) = page.get(local_idx) {
-        let name_bytes = ent.name.as_bytes();
-        let reclen = 19_usize.saturating_add(name_bytes.len()).saturating_add(8) & !7_usize;
-        let Ok(reclen_u16) = u16::try_from(reclen) else {
-            break;
-        };
-        if out.len().saturating_add(reclen) > max_bytes {
-            break;
-        }
-        let abs_next = base_idx.saturating_add(local_idx).saturating_add(1);
-        let next_off = i64::try_from(abs_next).unwrap_or(i64::MAX);
-        out.extend_from_slice(&ent.ino.to_le_bytes());
-        out.extend_from_slice(&next_off.to_le_bytes());
-        out.extend_from_slice(&reclen_u16.to_le_bytes());
-        out.push(ent.dtype);
-        out.extend_from_slice(name_bytes);
-        let pad = reclen.saturating_sub(19_usize.saturating_add(name_bytes.len()));
-        out.resize(out.len().saturating_add(pad), 0);
-        local_idx = local_idx.saturating_add(1);
-    }
-    (out, base_idx.saturating_add(local_idx))
-}
-
-pub fn sys_getdents64(ctx: &mut SyscallCtx<'_>, fd: i32, dirp: u64, count: u64) -> SyscallOutcome {
-    let ofd_id = match lookup_fd_kind(ctx.kernel, ctx.tid, fd) {
-        Ok((id, OpenFileKind::VfsFile { .. })) => id,
-        Ok(_) => return SyscallOutcome::err(Errno::Enotdir),
-        Err(e) => return SyscallOutcome::err(e),
-    };
-    if let Err(out) = acquire_ofd_pos(ctx, ofd_id) {
-        return out;
-    }
-    let out = (|| -> SyscallOutcome {
-        let Some((path, start_idx)) = ctx.kernel.open_files.get(&ofd_id).and_then(|o| match &o.kind {
-            OpenFileKind::VfsFile { path, dir_index, .. } => Some((path.clone(), *dir_index)),
-            _ => None,
-        }) else {
-            return SyscallOutcome::err(Errno::Ebadf);
-        };
-        let max_bytes = usize::try_from(count).unwrap_or(usize::MAX);
-        let eff_bytes = max_bytes.min(MAX_GETDENTS_CHUNK);
-        let (encoded, next_idx) = if ctx.kernel.vfs.is_bind_path(&path) {
-            let Some(binds) = ctx.kernel.vfs.bind_snapshot() else {
-                return SyscallOutcome::err(Errno::Enoent);
-            };
-            match run_host_fs_op_pinned(ctx, Some(ofd_id), move || {
-                let (entries, guard) =
-                    binds.readdir_page_budgeted(&path, start_idx, eff_bytes)?;
-                Ok(HostFsResult::ReadDir { entries, _guard: guard })
-            }) {
-                AsyncFsStep::Blocked => return SyscallOutcome::Block,
-                AsyncFsStep::Ready(Ok(HostFsResult::ReadDir { entries, _guard })) => {
-                    if entries.is_empty() {
-                        return SyscallOutcome::ok(0);
-                    }
-                    encode_dirent64_page(&entries, start_idx, eff_bytes)
-                }
-                AsyncFsStep::Ready(Ok(_)) => return SyscallOutcome::err(Errno::Eio),
-                AsyncFsStep::Ready(Err(e)) => return SyscallOutcome::err(e),
-            }
-        } else {
-            let view = ctx.kernel.build_proc_view();
-            let entries = match ctx.kernel.vfs.readdir(&path, &view) {
-                Ok(e) => e,
-                Err(e) => return SyscallOutcome::err(e),
-            };
-            if start_idx >= entries.len() {
-                return SyscallOutcome::ok(0);
-            }
-            encode_dirent64(&entries, start_idx, eff_bytes)
-        };
-        if encoded.is_empty() {
-            return SyscallOutcome::err(Errno::Einval);
-        }
-        if let Err(e) = ctx.mem.copy_out(dirp, &encoded) {
-            return SyscallOutcome::err(e);
-        }
-        if let Some(ofd) = ctx.kernel.open_files.get_mut(&ofd_id) {
-            if let OpenFileKind::VfsFile { dir_index, .. } = &mut ofd.kind {
-                *dir_index = next_idx;
-            }
-        }
-        SyscallOutcome::ok(i64::try_from(encoded.len()).unwrap_or(0))
-    })();
-    if out != SyscallOutcome::Block {
-        ctx.kernel.clear_fs_async_tid(ctx.tid);
-    }
-    out
 }
 
 fn stat_at_async(ctx: &mut SyscallCtx<'_>, dirfd: i32, path_ptr: u64, flags: i32) -> AsyncFsStep<KStat> {

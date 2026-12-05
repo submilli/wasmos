@@ -287,6 +287,7 @@ fn sys_mmap_rejects_and_sys_read_caps_under_tight_budget() {
         path: "/mnt/huge.bin".to_string(),
         offset: 0,
         dir_index: 0,
+        dir_snapshot: None,
     };
     let ofd_id = h.kernel.alloc_ofd(kind, O_RDONLY);
     let fd = if let Ok(p) = h.kernel.active_proc_mut() {

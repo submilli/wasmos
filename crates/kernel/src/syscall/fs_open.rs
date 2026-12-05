@@ -101,7 +101,7 @@ pub fn sys_openat(
         AsyncFsStep::Ready(Ok(HostFsResult::OpenBind { norm_path, .. })) => {
             return finish_open_kind(
                 ctx,
-                OpenFileKind::VfsFile { path: norm_path, offset: 0, dir_index: 0 },
+                OpenFileKind::VfsFile { path: norm_path, offset: 0, dir_index: 0, dir_snapshot: None },
                 flags,
                 cloexec,
             );
@@ -178,7 +178,7 @@ pub fn sys_openat(
                 {
                     ctx.kernel.vfs.truncate_file(&norm, 0)?;
                 }
-                OpenFileKind::VfsFile { path: norm, offset: 0, dir_index: 0 }
+                OpenFileKind::VfsFile { path: norm, offset: 0, dir_index: 0, dir_snapshot: None }
             }
         };
 

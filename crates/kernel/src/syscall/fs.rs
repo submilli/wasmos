@@ -1,6 +1,6 @@
 //! Engine-free Linux VFS path, directory-mutation, and `openat` syscall handlers (`syscall::fs`).
 //!
-//! Metadata, `stat*`, `statfs`, `getdents64`, and `readlinkat` live in [`stat`].
+//! Metadata, `stat*`, `statfs`, and `readlinkat` live in [`stat`]; `getdents64` in [`getdents`].
 
 #![forbid(unsafe_code)]
 
@@ -8,6 +8,8 @@
 pub(super) mod fifo;
 #[path = "fs_open.rs"]
 mod open;
+#[path = "fs_getdents.rs"]
+mod getdents;
 #[path = "fs_stat.rs"]
 mod stat;
 #[cfg(test)]
@@ -19,12 +21,16 @@ mod open_rename_tests;
 #[cfg(test)]
 #[path = "fs_bind_identity_tests.rs"]
 mod bind_identity_tests;
+#[cfg(test)]
+#[path = "fs_getdents_tests.rs"]
+mod getdents_tests;
 
 pub use self::fifo::sys_mknodat;
 pub(super) use self::open::parse_proc_self_fd;
 pub use self::open::sys_openat;
+pub use self::getdents::sys_getdents64;
 pub use self::stat::{
-    sys_fstat, sys_fsync, sys_getdents64, sys_newfstatat, sys_readlinkat, sys_statfs, sys_statx,
+    sys_fstat, sys_fsync, sys_newfstatat, sys_readlinkat, sys_statfs, sys_statx,
     sys_sync, sys_utimensat,
 };
 

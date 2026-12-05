@@ -353,7 +353,7 @@ fn step_spawn_open(
                 &mut draft.fds,
                 fd_limit,
                 act.fd,
-                OpenFileKind::VfsFile { path: norm_path, offset: 0, dir_index: 0 },
+                OpenFileKind::VfsFile { path: norm_path, offset: 0, dir_index: 0, dir_snapshot: None },
                 flags,
             ));
         }
@@ -451,7 +451,7 @@ fn step_spawn_open(
                     return SpawnActionStep::Ready(Err(e));
                 }
             }
-            OpenFileKind::VfsFile { path: norm, offset: 0, dir_index: 0 }
+            OpenFileKind::VfsFile { path: norm, offset: 0, dir_index: 0, dir_snapshot: None }
         }
     };
     SpawnActionStep::Ready(finish_draft_open(
