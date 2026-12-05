@@ -491,3 +491,6 @@ fn os_run_queue_maintains_partition_invariants_under_four_thread_contention() {
     assert_eq!(out.exit_code, 0);
     assert_eq!(wasm_os.budget().used(), 0);
 }
+
+#[path = "run_queue_stop_tests.rs"]
+mod stop;

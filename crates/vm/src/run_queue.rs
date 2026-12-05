@@ -328,6 +328,10 @@ impl OsRunQueue {
         let (displaced, notify_one) = {
             let mut g = self.lock_inner();
             g.running.remove(&pid);
+            // Drained by `shutdown_all` since the caller's check: hand it back (Store -> Arc<Os>).
+            if g.stopped {
+                return Some(proc_vm);
+            }
             match new_state {
                 ProcRunState::Queued => {
                     if !g.queued_order.contains(&pid) {
