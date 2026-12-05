@@ -12,6 +12,9 @@ use wasmos_abi::{Errno, RV64_ISA};
 use super::path::{hash_ino, read_slice_at};
 use crate::dyncall_counts::DyncallCounts;
 
+#[path = "proc_pid.rs"]
+mod pid;
+
 const DEFAULT_MTIME: i64 = 1_700_000_000;
 
 /// Character device kinds exposed under `/dev`.
@@ -63,6 +66,10 @@ pub struct ProcEntrySnapshot {
     pub cstime_ticks: u64,
     /// Clock ticks since boot at which the process was created.
     pub start_ticks: u64,
+    /// Each thread's TID and `/proc` state letter (`/proc/<pid>/task`).
+    pub tasks: Vec<(i32, char)>,
+    /// PIDs of the live children (`/proc/<pid>/task/<tid>/children`).
+    pub children: Vec<i32>,
 }
 
 impl ProcEntrySnapshot {
@@ -346,13 +353,13 @@ impl ProcFs {
         let parts: Vec<&str> = rest.split('/').collect();
         let pid = parts.first().copied().ok_or(Errno::Enoent)?.parse::<i32>().map_err(|_| Errno::Enoent)?;
         let proc_info = view.procs.get(&pid).ok_or(Errno::Enoent)?;
-        Self::lookup_pid_entry(pid, proc_info, &parts)
+        pid::lookup(pid, proc_info, &parts)
     }
 
     fn lookup_system(norm_path: &str, view: &ProcView) -> Option<ProcNode> {
         let file = |b: &[u8]| Some(ProcNode::File(b.to_vec()));
         match norm_path {
-            "/proc/self" => Some(ProcNode::Symlink(format!("/proc/{}", view.current_pid))),
+            "/proc/self" => Some(ProcNode::Symlink(view.current_pid.to_string())),
             "/proc/net" => Some(ProcNode::Dir(vec![
                 de(10, DT_DIR, "."), de(1, DT_DIR, ".."), de(11, DT_REG, "dev"),
                 de(12, DT_REG, "tcp"), de(13, DT_REG, "udp"), de(14, DT_REG, "route"),
@@ -400,72 +407,6 @@ impl ProcFs {
                 Some(ProcNode::File(txt.into_bytes()))
             }
             _ => None,
-        }
-    }
-
-    fn lookup_pid_entry(pid: i32, p: &ProcEntrySnapshot, parts: &[&str]) -> Result<ProcNode, Errno> {
-        if parts.len() == 1 {
-            return Ok(ProcNode::Dir(vec![
-                de(1, DT_DIR, "."), de(1, DT_DIR, ".."), de(2, DT_REG, "stat"),
-                de(3, DT_REG, "status"), de(4, DT_REG, "cmdline"), de(5, DT_REG, "comm"),
-                de(6, DT_LNK, "exe"), de(7, DT_LNK, "cwd"), de(8, DT_DIR, "fd"),
-                de(9, DT_REG, "environ"), de(10, DT_REG, "statm"), de(11, DT_REG, "cgroup"),
-                de(12, DT_REG, "mountinfo"), de(13, DT_REG, "dyncall"),
-            ]));
-        }
-        match parts.get(1).copied() {
-            Some("cgroup") if parts.len() == 2 => Ok(ProcNode::File(b"0::/\n".to_vec())),
-            Some("mountinfo") if parts.len() == 2 => Ok(ProcNode::File(
-                b"1 1 0:1 / / rw - rootfs rootfs rw\n2 1 0:2 / /proc rw,nosuid,nodev,noexec - proc proc rw\n3 1 0:3 / /dev rw - devtmpfs devtmpfs rw\n4 1 0:4 / /sys ro,nosuid,nodev,noexec - sysfs sysfs ro\n5 4 0:5 / /sys/fs/cgroup ro,nosuid,nodev,noexec - cgroup2 cgroup2 ro\n"
-                    .to_vec(),
-            )),
-            Some("dyncall") if parts.len() == 2 => Ok(ProcNode::File(p.dyncall.render().into_bytes())),
-            Some("comm") if parts.len() == 2 => Ok(ProcNode::File(format!("{}\n", p.comm).into_bytes())),
-            Some("cmdline") if parts.len() == 2 => Ok(join_nul(&p.argv)),
-            Some("environ") if parts.len() == 2 => Ok(join_nul(&p.env)),
-            Some("statm") if parts.len() == 2 => {
-                let vsize_pages = (p.vm_size_bytes >> 12).max(1);
-                let rss_pages = p.vm_rss_bytes >> 12;
-                Ok(ProcNode::File(
-                    format!("{vsize_pages} {rss_pages} 0 1 0 {rss_pages} 0\n").into_bytes(),
-                ))
-            }
-            Some("stat") if parts.len() == 2 => {
-                let vsize = p.vm_size_bytes.max(65_536);
-                let rss = p.vm_rss_bytes >> 12;
-                let threads = p.num_threads.max(1);
-                let line = format!(
-                    "{pid} ({}) {} {} {} {} 0 {} 0 0 0 0 0 {} {} {} {} 20 0 {threads} 0 {} {vsize} {rss} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
-                    p.comm, p.state, p.ppid, p.pgid, p.sid, p.pgid,
-                    p.utime_ticks, p.stime_ticks, p.cutime_ticks, p.cstime_ticks, p.start_ticks,
-                );
-                Ok(ProcNode::File(line.into_bytes()))
-            }
-            Some("status") if parts.len() == 2 => {
-                let vm_kb = (p.vm_size_bytes >> 10).max(64);
-                let rss_kb = p.vm_rss_bytes >> 10;
-                let threads = p.num_threads.max(1);
-                let txt = format!(
-                    "Name:\t{}\nState:\t{} (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmPeak:\t{vm_kb:8} kB\nVmSize:\t{vm_kb:8} kB\nVmRSS:\t{rss_kb:8} kB\nRssAnon:\t{rss_kb:8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nThreads:\t{threads}\n",
-                    p.comm, p.state, p.ppid,
-                );
-                Ok(ProcNode::File(txt.into_bytes()))
-            }
-            Some("exe") if parts.len() == 2 => Ok(ProcNode::Symlink(p.exe.clone())),
-            Some("cwd") if parts.len() == 2 => Ok(ProcNode::Symlink(p.cwd.clone())),
-            Some("fd") if parts.len() == 2 => {
-                let mut entries = vec![de(1, DT_DIR, "."), de(1, DT_DIR, "..")];
-                for &(fd, _) in &p.fds {
-                    let ino = u64::try_from(fd.max(0)).unwrap_or(0).saturating_add(10);
-                    entries.push(de(ino, DT_LNK, fd.to_string()));
-                }
-                Ok(ProcNode::Dir(entries))
-            }
-            Some("fd") if parts.len() == 3 => {
-                let fd = parts.get(2).and_then(|s| s.parse::<i32>().ok()).ok_or(Errno::Enoent)?;
-                p.fd_link(fd).map(|t| ProcNode::Symlink(t.to_string())).ok_or(Errno::Enoent)
-            }
-            _ => Err(Errno::Enoent),
         }
     }
 }

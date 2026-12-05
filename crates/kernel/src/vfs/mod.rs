@@ -39,6 +39,8 @@ mod link_tests;
 #[cfg(test)]
 mod open_names_async_tests;
 #[cfg(test)]
+mod proc_pid_tests;
+#[cfg(test)]
 mod read_tests;
 #[cfg(test)]
 mod tests;

@@ -275,6 +275,8 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
             cutime_ticks: 0,
             cstime_ticks: 0,
             start_ticks: 4321,
+            tasks: vec![(42, 'R'), (43, 'S')],
+            children: vec![50, 51],
         },
     );
     let view = ProcView {
@@ -310,7 +312,7 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
     assert_eq!(vfs.read_all("/dev/zero", &view), Ok(Vec::new()));
 
     // /proc/self/exe symlink resolution and target read
-    assert_eq!(vfs.readlink("/proc/self", &view), Ok("/proc/42".to_string()));
+    assert_eq!(vfs.readlink("/proc/self", &view), Ok("42".to_string()));
     assert_eq!(vfs.resolve_path("/", "/proc/self/exe", false, &view), Ok("/proc/42/exe".to_string()));
     assert_eq!(vfs.readlink("/proc/42/exe", &view), Ok("/usr/bin/app".to_string()));
     let exe_resolved = vfs.resolve_path("/", "/proc/self/exe", true, &view);
