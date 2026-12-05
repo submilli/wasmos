@@ -23,6 +23,7 @@ use wasmos_abi::Errno;
 
 use crate::budget::MemoryBudget;
 
+pub(crate) use self::in_store::{EPHEMERAL_PORT_FIRST, EPHEMERAL_PORT_LAST};
 pub use self::addr::{GuestSockAddr, NetworkConfig, NetworkMode, PortMapping};
 pub use self::provider::{ConnectTcpFuture, HostNetProvider, TokioHostNet};
 pub use self::tasks::SocketTaskRegistry;

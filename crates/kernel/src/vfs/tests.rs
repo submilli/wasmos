@@ -335,6 +335,7 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
     }
     assert_eq!(vfs.read_at("/proc/meminfo", 0, 9, &view), Ok(b"MemTotal:".to_vec()));
     assert_eq!(vfs.read_all("/proc/uptime", &view), Ok(b"1234.00 0.00\n".to_vec()));
+    assert_eq!(vfs.read_all("/proc/sys/net/ipv4/ip_local_port_range", &view), Ok(b"49152\t65530\n".to_vec()));
 
     // /proc/<pid>/dyncall: what the process did in RV64 code
     assert_eq!(

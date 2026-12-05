@@ -343,6 +343,12 @@ impl InStoreDgramQueue {
     }
 }
 
+/// First port `bind` to port 0 and `connect` hand out on the in-Store
+/// network, as `/proc/sys/net/ipv4/ip_local_port_range` reports.
+pub(crate) const EPHEMERAL_PORT_FIRST: u16 = 49_152;
+/// Last port of that range.
+pub(crate) const EPHEMERAL_PORT_LAST: u16 = 65_530;
+
 /// In-Store routing table for `AF_UNIX` paths/abstract names and `127.0.0.1`/`::1` ports.
 pub(super) struct InStoreRegistry {
     next_ephemeral_port: u16,
@@ -355,7 +361,7 @@ pub(super) struct InStoreRegistry {
 impl InStoreRegistry {
     pub(super) fn new() -> Self {
         Self {
-            next_ephemeral_port: 49_152,
+            next_ephemeral_port: EPHEMERAL_PORT_FIRST,
             unix_listeners: BTreeMap::new(),
             unix_dgrams: BTreeMap::new(),
             inet_tcp_listeners: BTreeMap::new(),
@@ -366,7 +372,7 @@ impl InStoreRegistry {
     pub(super) fn alloc_ephemeral_port(&mut self) -> u16 {
         for _ in 0..16_000 {
             let p = self.next_ephemeral_port;
-            self.next_ephemeral_port = if p >= 65_530 { 49_152 } else { p.saturating_add(1) };
+            self.next_ephemeral_port = if p >= EPHEMERAL_PORT_LAST { EPHEMERAL_PORT_FIRST } else { p.saturating_add(1) };
             if !self.inet_tcp_listeners.contains_key(&p) && !self.inet_udp_sockets.contains_key(&p) {
                 return p;
             }

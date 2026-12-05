@@ -366,7 +366,16 @@ impl ProcFs {
             "/proc/version" => file(b"Linux version 6.12.0-submilli (wasmos@submilli) #1 SMP PREEMPT_DYNAMIC\n"),
             "/proc/uptime" => Some(ProcNode::File(format!("{}.00 0.00\n", view.uptime_secs).into_bytes())),
             "/proc/loadavg" => file(b"0.10 0.10 0.05 1/1 1\n"),
-            "/proc/sys" => Some(ProcNode::Dir(vec![de(17, DT_DIR, "."), de(1, DT_DIR, ".."), de(18, DT_DIR, "kernel")])),
+            "/proc/sys" => Some(ProcNode::Dir(vec![
+                de(17, DT_DIR, "."), de(1, DT_DIR, ".."), de(18, DT_DIR, "kernel"), de(24, DT_DIR, "net"),
+            ])),
+            "/proc/sys/net" => Some(ProcNode::Dir(vec![de(24, DT_DIR, "."), de(17, DT_DIR, ".."), de(25, DT_DIR, "ipv4")])),
+            "/proc/sys/net/ipv4" => Some(ProcNode::Dir(vec![
+                de(25, DT_DIR, "."), de(24, DT_DIR, ".."), de(26, DT_REG, "ip_local_port_range"),
+            ])),
+            "/proc/sys/net/ipv4/ip_local_port_range" => Some(ProcNode::File(
+                format!("{}\t{}\n", crate::net::EPHEMERAL_PORT_FIRST, crate::net::EPHEMERAL_PORT_LAST).into_bytes(),
+            )),
             "/proc/sys/kernel" => Some(ProcNode::Dir(vec![
                 de(18, DT_DIR, "."), de(17, DT_DIR, ".."), de(19, DT_REG, "osrelease"),
                 de(20, DT_REG, "ostype"), de(21, DT_REG, "hostname"), de(22, DT_REG, "pid_max"),
