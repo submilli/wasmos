@@ -16,6 +16,7 @@ use support::{
 use tokio::sync::mpsc;
 use wasmos_abi::{Errno, linux};
 use wasmos_kernel::entropy::Entropy;
+use wasmos_kernel::sched::ThreadState;
 use wasmos_kernel::signal::{SIGCONT, SIGSTOP};
 use wasmos_vm::VmRunState;
 
@@ -433,12 +434,20 @@ fn external_host_thread_wakeup_queues_parked_vm_and_wakes_idle_vcpu_via_run_queu
 
     let thread_os = Arc::clone(&wasm_os);
     let waker = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let os = loop {
             if let Some(os) = thread_os.active_os() {
-                if os.vm_run_state(1) == Some(VmRunState::Parked) {
+                // PID 1 is also Parked for a moment at startup, before its first run, so wait
+                // until its thread is blocked in `read` on the pipe (checked under the kernel lock).
+                let blocked = os.lock_kernel().is_ok_and(|k| {
+                    k.pipes.contains_key(&1)
+                        && k.threads.get(&1).is_some_and(|t| t.state == ThreadState::Blocked)
+                });
+                if blocked && os.vm_run_state(1) == Some(VmRunState::Parked) {
                     break os;
                 }
             }
+            assert!(std::time::Instant::now() < deadline, "PID 1 never blocked in read");
             std::thread::sleep(Duration::from_millis(1));
         };
         // Give `vcpu_loop` a moment to park inside `OsRunQueue::next`.
@@ -466,10 +475,14 @@ fn external_host_thread_wakeup_queues_parked_vm_and_wakes_idle_vcpu_via_run_queu
         .enable_all()
         .build()
         .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let out = rt
-        .block_on(wasm_os.run_vm(cfg, Some(in_rx), None))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+    // Bounded, so a panicking waker (which leaves the read unsatisfied) fails instead of hanging.
+    let run = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(120), wasm_os.run_vm(cfg, Some(in_rx), None)).await
+    });
     waker.join().unwrap_or_else(|_| panic!("waker thread panicked"));
+    let out = run
+        .unwrap_or_else(|_| panic!("run_vm timed out"))
+        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
 
     assert_eq!(out.exit_code, 0);
     assert!(wasm_os.active_os().is_none());
