@@ -343,6 +343,7 @@ impl KernelState {
                     stime_ticks: to_ticks(s_ns),
                     cutime_ticks: to_ticks(p.cpu.children_user_ns),
                     cstime_ticks: to_ticks(p.cpu.children_sys_ns),
+                    start_ticks: to_ticks(p.cpu.started_ns),
                 },
             );
         }

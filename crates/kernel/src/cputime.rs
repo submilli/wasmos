@@ -54,6 +54,16 @@ pub struct ProcessCpuTime {
     pub children_sys_ns: u64,
     /// Maximum peak RSS (bytes) observed across all waited-for terminated children.
     pub children_max_rss_bytes: u64,
+    /// Monotonic time since boot at which the process was created (`/proc/<pid>/stat` field 22).
+    pub started_ns: u64,
+}
+
+impl ProcessCpuTime {
+    /// Accounting for a process created `since_boot` after boot.
+    #[must_use]
+    pub fn started_at(since_boot: Duration) -> Self {
+        Self { started_ns: duration_to_u64_ns(since_boot), ..Self::default() }
+    }
 }
 
 /// Resource usage snapshot carried on [`crate::state::ZombieChild`] until reaped by `wait4`/`waitid`.

@@ -61,6 +61,8 @@ pub struct ProcEntrySnapshot {
     pub stime_ticks: u64,
     pub cutime_ticks: u64,
     pub cstime_ticks: u64,
+    /// Clock ticks since boot at which the process was created.
+    pub start_ticks: u64,
 }
 
 impl ProcEntrySnapshot {
@@ -433,9 +435,9 @@ impl ProcFs {
                 let rss = p.vm_rss_bytes >> 12;
                 let threads = p.num_threads.max(1);
                 let line = format!(
-                    "{pid} ({}) {} {} {} {} 0 {} 0 0 0 0 0 {} {} {} {} 20 0 {threads} 0 1 {vsize} {rss} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+                    "{pid} ({}) {} {} {} {} 0 {} 0 0 0 0 0 {} {} {} {} 20 0 {threads} 0 {} {vsize} {rss} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
                     p.comm, p.state, p.ppid, p.pgid, p.sid, p.pgid,
-                    p.utime_ticks, p.stime_ticks, p.cutime_ticks, p.cstime_ticks,
+                    p.utime_ticks, p.stime_ticks, p.cutime_ticks, p.cstime_ticks, p.start_ticks,
                 );
                 Ok(ProcNode::File(line.into_bytes()))
             }

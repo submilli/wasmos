@@ -274,6 +274,7 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
             stime_ticks: 0,
             cutime_ticks: 0,
             cstime_ticks: 0,
+            start_ticks: 4321,
         },
     );
     let view = ProcView {
@@ -336,6 +337,9 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
     assert_eq!(vfs.read_at("/proc/meminfo", 0, 9, &view), Ok(b"MemTotal:".to_vec()));
     assert_eq!(vfs.read_all("/proc/uptime", &view), Ok(b"1234.00 0.00\n".to_vec()));
     assert_eq!(vfs.read_all("/proc/sys/net/ipv4/ip_local_port_range", &view), Ok(b"49152\t65530\n".to_vec()));
+    // /proc/<pid>/stat field 22: when the process started, in clock ticks since boot
+    let stat = vfs.read_all("/proc/42/stat", &view).map(|b| String::from_utf8_lossy(&b).into_owned());
+    assert_eq!(stat.as_deref().ok().and_then(|s| s.split(' ').nth(21)), Some("4321"));
 
     // /proc/<pid>/dyncall: what the process did in RV64 code
     assert_eq!(

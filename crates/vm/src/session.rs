@@ -268,6 +268,7 @@ pub(crate) fn register_pid1(
         let mut kernel = os.lock_kernel()?;
         let displaced = os.sched.insert_parked(pid1_vm);
         let pids_max = kernel.pids_max;
+        let started = kernel.clock.monotonic_elapsed();
         kernel.threads.insert(1, ThreadEntry::new(1, 1, kb_addr));
         kernel.processes.insert(
             1,
@@ -303,7 +304,7 @@ pub(crate) fn register_pid1(
                 child_wq: WaitQueue::new(),
                 group_exit_status: None,
                 dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
-                cpu: wasmos_kernel::cputime::ProcessCpuTime::default(),
+                cpu: wasmos_kernel::cputime::ProcessCpuTime::started_at(started),
             },
         );
         kernel.enqueue_runnable(1);

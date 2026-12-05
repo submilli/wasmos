@@ -366,6 +366,7 @@ pub(crate) async fn spawn_new_process(
                     child,
                     build_thread_entry(child, child, kb_addr, None, Vec::new(), sig_blocked, 0),
                 );
+                let started = k.clock.monotonic_elapsed();
                 k.processes.insert(
                     child,
                     ProcessEntry {
@@ -406,7 +407,7 @@ pub(crate) async fn spawn_new_process(
                         child_wq: WaitQueue::new(),
                         group_exit_status: None,
                         dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
-                        cpu: ProcessCpuTime::default(),
+                        cpu: ProcessCpuTime::started_at(started),
                     },
                 );
                 finish_spawn_caller(&mut k, parent_tid, i64::from(child));
