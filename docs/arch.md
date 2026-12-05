@@ -433,7 +433,7 @@ Two things are left out of the first design. A process-level OOM killer, which w
 
 ### 6.5 Other limits and what the guest sees
 
-- Per process: `RLIMIT_AS`, `RLIMIT_DATA`, `RLIMIT_STACK`, `RLIMIT_NOFILE`. Exceeding them returns the usual errno.
+- Per process: `RLIMIT_STACK`, `RLIMIT_NOFILE`. Exceeding them returns the usual errno. `RLIMIT_AS` and `RLIMIT_DATA` are unlimited, as in a Linux container: the OS limit is on committed memory (`memory.max`), not on address space, and runtimes size their reservations by `RLIMIT_AS` (V8 reserves guard regions for WebAssembly memories only when it allows 16 GiB).
 - `RLIMIT_NOFILE` starts at 1024 soft and 524,288 hard, systemd's default: `select()` users stay within `FD_SETSIZE`, and programs that need more raise the soft limit (Node.js does at start-up, and each of its worker threads holds several descriptors). A descriptor table holds at most 1,048,576 entries, Linux's default `fs.nr_open`; a larger hard limit is `EPERM`. Each open descriptor is charged ([6.3](#63-what-is-charged)).
 - Per OS: `pids.max` (threads count), open file descriptions, mounts.
 - `/proc/meminfo` and `sysinfo` report the OS limit as total memory. Cgroup-style files (`memory.max`, `memory.current`, `memory.events`) are provided read-only for runtimes that size themselves from them.

@@ -13,7 +13,7 @@ use wasmos_abi::linux::{
     CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE,
     CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_ALARM,
     CLOCK_REALTIME_COARSE, CLOCK_TAI, CLOCK_THREAD_CPUTIME_ID, GRND_INSECURE, GRND_NONBLOCK,
-    GRND_RANDOM, RLIMIT_AS, RLIMIT_DATA, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_SIGPENDING,
+    GRND_RANDOM, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_SIGPENDING,
     RLIMIT_STACK, TIMER_ABSTIME,
 };
 use wasmos_abi::wire::{Rlimit64, SysInfo, Timespec, Timeval, UtsName};
@@ -170,7 +170,6 @@ pub fn sys_prlimit64(
         } else {
             None
         };
-        let mem_lim = ctx.kernel.budget.limit();
         let (cur_nofile, cur_nproc, cur_sigpend) = {
             let p = ctx.kernel.processes.get(&target_pid).ok_or(Errno::Esrch)?;
             (p.rlim_nofile, p.rlim_nproc, p.rlim_sigpending)
@@ -179,8 +178,10 @@ pub fn sys_prlimit64(
             RLIMIT_STACK => Rlimit64 { cur: 8 << 20, max: 16 << 20 },
             RLIMIT_NPROC => Rlimit64 { cur: cur_nproc.0, max: cur_nproc.1 },
             RLIMIT_NOFILE => Rlimit64 { cur: cur_nofile.0, max: cur_nofile.1 },
-            RLIMIT_DATA | RLIMIT_AS => Rlimit64 { cur: mem_lim, max: mem_lim },
             RLIMIT_SIGPENDING => Rlimit64 { cur: cur_sigpend.0, max: cur_sigpend.1 },
+            // `RLIMIT_AS` and `RLIMIT_DATA` among them: the memory budget is the OS's
+            // `memory.max`, a limit on what is committed, as a cgroup's is, not on address
+            // space. Runtimes size reservations by `RLIMIT_AS` (V8's Wasm guard regions).
             _ => Rlimit64 { cur: u64::MAX, max: u64::MAX },
         };
         if old_ptr != 0 {
@@ -328,11 +329,14 @@ mod tests {
 
         assert_eq!(h.call(|c| sys_prlimit64(c, 0, 7, 0, rlim_buf)), SyscallOutcome::ok(0));
         assert_eq!(h.mem.read_struct::<Rlimit64>(rlim_buf), Ok(Rlimit64 { cur: 1024, max: 524_288 }));
-        assert_eq!(h.call(|c| sys_prlimit64(c, 0, 9, 0, rlim_buf)), SyscallOutcome::ok(0));
-        assert_eq!(
-            h.mem.read_struct::<Rlimit64>(rlim_buf),
-            Ok(Rlimit64 { cur: 32 << 20, max: 32 << 20 })
-        );
+        // RLIMIT_AS (9) and RLIMIT_DATA (2) are unlimited: the 32 MiB budget is `memory.max`.
+        for resource in [9, 2] {
+            assert_eq!(h.call(|c| sys_prlimit64(c, 0, resource, 0, rlim_buf)), SyscallOutcome::ok(0));
+            assert_eq!(
+                h.mem.read_struct::<Rlimit64>(rlim_buf),
+                Ok(Rlimit64 { cur: u64::MAX, max: u64::MAX })
+            );
+        }
     }
 
     #[test]

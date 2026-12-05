@@ -216,10 +216,8 @@ fn system_info_limits_times_rusage_and_affinity() {
     let lims = out.stdout.get(606..654).unwrap_or(&[]);
     assert_eq!((read_u64_le(lims, 0), read_u64_le(lims, 8)), (Some(1024), Some(524_288)));
     assert_eq!((read_u64_le(lims, 16), read_u64_le(lims, 24)), (Some(8 << 20), Some(16 << 20)));
-    assert_eq!(
-        (read_u64_le(lims, 32), read_u64_le(lims, 40)),
-        (Some(EXPECTED_BUDGET), Some(EXPECTED_BUDGET))
-    );
+    // RLIMIT_AS is unlimited: the budget is `memory.max`, not an address-space limit.
+    assert_eq!((read_u64_le(lims, 32), read_u64_le(lims, 40)), (Some(u64::MAX), Some(u64::MAX)));
 
     let ru = out.stdout.get(654..670).unwrap_or(&[]);
     assert!(read_i64_le(ru, 0).is_some_and(|s| s >= 0));
