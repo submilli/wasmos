@@ -6,3 +6,5 @@ __pycache__/
 /vendor/
 /.wasmos/
 /.claude/
+/fuzz/corpus/
+/fuzz/artifacts/

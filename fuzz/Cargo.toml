@@ -1,0 +1,60 @@
+[workspace]
+
+[package]
+name = "wasmos-rv64-fuzz"
+version = "0.2.11"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Fuzz targets for the wasmos-rv64 decoder, executor, and decode cache"
+
+[package.metadata]
+cargo-fuzz = true
+
+[lib]
+name = "wasmos_rv64_fuzz"
+path = "src/lib.rs"
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "execute"
+path = "fuzz_targets/execute.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "run_vs_cached"
+path = "fuzz_targets/run_vs_cached.rs"
+test = false
+doc = false
+bench = false
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wasmos-rv64 = { path = "../crates/rv64" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+
+# Debug info is off for `dev` and `test` builds: see root `Cargo.toml`.
+[profile.dev]
+debug = false

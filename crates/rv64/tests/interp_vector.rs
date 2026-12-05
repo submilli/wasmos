@@ -391,3 +391,30 @@ fn vector_csrs_read_and_write() {
     assert_eq!(cpu.x(T0), u64::from(E16 | M2));
     assert_eq!(cpu.x(T1), 2 << 1);
 }
+
+#[test]
+fn unary_float_estimates_work_above_lmul_one() {
+    // `vfrec7.v` (`vs1` field = 5) at LMUL = 2 and `vfrsqrt7.v` (`vs1` field = 4) at LMUL = 8:
+    // the `vs1` field is a unary sub-opcode, not a source register group.
+    let f64_inputs: Vec<u8> = [1.0_f64, 2.0, 4.0, 8.0]
+        .iter()
+        .flat_map(|v| v.to_bits().to_le_bytes())
+        .collect();
+    let program_m2 = [
+        vsetivli(0, 4, E64 | M2),
+        vle(W64, 2, A1),
+        op(0x13, 1, 2, 0x05, FVV, 8), // vfrec7.v v8, v2 (m2)
+    ];
+    let (cpu, _) = exec(&program_m2, &f64_inputs, |_| {});
+    assert_eq!(u64::from_le_bytes(reg(&cpu, 8)[..8].try_into().unwrap()), 0.996_093_75_f64.to_bits());
+
+    let f32_inputs = bytes_f32(&[4.0; 32]);
+    let program_m8 = [
+        vsetvli(T0, 0, E32 | M8),
+        vle(W32, 0, A1),
+        op(0x13, 1, 0, 0x04, FVV, 8), // vfrsqrt7.v v8, v0 (m8, 32 elements)
+    ];
+    let (cpu, _) = exec(&program_m8, &f32_inputs, |_| {});
+    assert_eq!(f32::from_bits(words32(&reg(&cpu, 8))[0]), 255.0 / 512.0);
+    assert_eq!(f32::from_bits(words32(&reg(&cpu, 15))[3]), 255.0 / 512.0);
+}

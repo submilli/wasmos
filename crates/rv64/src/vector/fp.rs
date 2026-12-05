@@ -185,7 +185,8 @@ fn same_width(vr: &mut Vregs, cx: &Cx, a: &VArith, s: Scalars) -> Result<(), VFa
     let sew = float_sew(cx)?;
     cx.group(a.vd, sew)?;
     cx.group(a.vs2, sew)?;
-    if a.src == Src::V {
+    let has_vs1 = a.src == Src::V && !matches!(a.op, VOp::Fsqrt | VOp::Frsqrt7 | VOp::Frec7 | VOp::Fclass);
+    if has_vs1 {
         cx.group(a.rs1, sew)?;
     }
     let x = scalar_bits(sew, s.f1);
@@ -193,7 +194,7 @@ fn same_width(vr: &mut Vregs, cx: &Cx, a: &VArith, s: Scalars) -> Result<(), VFa
         if !cx.active(&vr.v, i) {
             continue;
         }
-        let o = if a.src == Src::V { get(&vr.v, a.rs1, sew, i) } else { x };
+        let o = if has_vs1 { get(&vr.v, a.rs1, sew, i) } else { x };
         let r = at_width(sew, a.op, get(&vr.v, a.vs2, sew, i), o, get(&vr.v, a.vd, sew, i));
         set(&mut vr.v, a.vd, sew, i, r);
     }

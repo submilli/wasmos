@@ -35,7 +35,7 @@ M0 is mostly toolchain and pipeline work in `T` and `P`. It can run in parallel 
 
 ## Status board
 
-Last updated: 2026-12-04. This is the only place status is recorded.
+Last updated: 2026-12-05. This is the only place status is recorded.
 
 | Status | Meaning |
 |---|---|
@@ -150,7 +150,7 @@ Last updated: 2026-12-04. This is the only place status is recorded.
 | M4-10 | Fork under interpreter frames | M | Fable 5.2 | M4-08, M3-06 | `done` |
 | M4-11 | Exceptions across interpreter frames | S | Fable 5.2 | M4-08 | `done` |
 | M4-12 | Decode cache | M | Opus 5.5 | M4-07 | `done` |
-| M4-13 | Differential testing and fuzzing | M | Opus 5.5 | M4-05 | `ready` |
+| M4-13 | Differential testing and fuzzing | M | Opus 5.5 | M4-05 | `done` |
 | M4-14 | First consumer: libffi | L | Fable 5.2 | M4-10 | `done` |
 | M4-15 | Second consumer and benchmarks | M | Opus 5.5 | M4-14 | `done` |
 | M4-16 | Translating tier: design note | S | Fable 5.2 | M4-15 | `ready` |
@@ -1127,6 +1127,16 @@ Repo: K · Depends: M4-05 · Model: Opus 5.5
 - **Do:** Compare against the Sail and Spike models on generated programs, leaving out the exception flags and rounding modes of floating point, which differ by decision (M4-03). Compare the interpreter with the translator on the same programs, bit for bit. Fuzz the decoder and executor.
 - **Since M4-12:** the kernel runs RV64 code through `run_cached`, which must give exactly what `run` gives (arch §8.8). Fuzz the two against each other as well; `crates/rv64/tests/interp_cache.rs` has a generator of self-modifying programs to start from.
 - **Done when:** both run in CI.
+- **Outcome:** done on 2026-12-05.
+  - **Bug found and fixed (`crates/rv64/src/vector/fp.rs`):** the unary `OPFVV` instructions `vfsqrt.v`, `vfrsqrt7.v`, `vfrec7.v` and `vfclass.v` (`VFUNARY1`) put their 5-bit sub-opcode (`0`, `4`, `5`, `16`) in the `vs1` field rather than a source vector register group. `fp::same_width` checked `vs1` alignment against `LMUL` whenever `src == Src::V`, rejecting `vfrec7.v` (`vs1 = 5`) at `LMUL ≥ 2` and `vfrsqrt7.v` (`vs1 = 4`) at `LMUL = 8` with `Fault::Illegal`. Caught by the differential generator against Sail and Spike; regression test `unary_float_estimates_work_above_lmul_one` added in `crates/rv64/tests/interp_vector.rs` before fixing.
+  - **5-way RV64GCV differential suite (`crates/vm/tests/rv64_differential.rs`, `crates/vm/tests/rv64_diff/`):** generates deterministic multi-function (`entry`, `sub_0`, `sub_1`) RV64IMAFDCV programs across six profiles (`IntAndBranch`, `MulDivAndMem`, `Atomics`, `Float`, `Vector`, `FullMix`) with bounded loops, diamond branches, direct `jal` and indirect `jalr` calls, mixed 16-bit/32-bit alignments, aligned and misaligned scalar/vector memory accesses, compiler-shaped `lr`/`sc` loops, NaN-boxed and unboxed `f32`/`f64` edge values, and RVV 1.0 (`VLEN = 128, ELEN = 64`), recording a 164-word (1,312 B) architectural signature per program (16 GPRs, 32 FPRs, 32 VPRs, `vl`/`vtype`/`vxsat`/`vxrm`, 256 B scratch memory, 128 B atomic memory):
+    - `generated_programs_match_across_interpreter_cached_and_translator` compares `wasmos_rv64::run`, `wasmos_rv64::run_cached` and `wasmos-rv64-aot` under `WasmOs` bit for bit across 144 programs (23,616 64-bit words, both symbolled and stripped ELFs, including WasmOS-specific `fcsr`/`vta`/`vma` cases) on all four release hosts.
+    - `generated_programs_match_sail_and_spike` packages the same generated machine code and `WorkArea`s as both Linux user ELFs and bare-metal HTIF ELFs and compares all five engines (`sail_riscv_sim` 0.16, `spike` with `rv64imafdcv_zicsr_zifencei_zicclsm` and exact reservation matching, `run`, `run_cached`, and `wasmos-rv64-aot`) bit for bit across 192 programs (31,488 64-bit words), plus mutated-state divergence checks.
+  - **Fuzzing (`fuzz/`, standalone `cargo-fuzz` workspace, `#![forbid(unsafe_code)]`):**
+    - `decode`: framing, Quadrant length, register/rounding bounds, `x0` exclusion in `uses_defs()`, trailing-byte independence, and RVV sub-decoder (`vector::{arith, mem, vset}`) consistency.
+    - `execute`: `wasmos_rv64::run` over arbitrary `Cpu` scalar/FP/CSR/`Vregs::from_bytes` states and permission-ranged `Bus` instances (including bounded `compare_exchange` contention and ticking `time()`), checking `x0 == 0`, `fcsr ≤ 0xff`, `Vregs` round-trip canonicality, `budget == 0` invariance, and single-step precise fault invariants.
+    - `run_cached` vs `run` (`run_vs_cached`): compares `Event`, `Cpu`, memory, and non-fetch bus operation trace hash step by step across (1) arbitrary fuzzer bytes at direct-mapped slot-colliding addresses (`BASE` and `BASE + 0x1000`) with random budgets, external code overwrites with and without `invalidate`, and permission changes, and (2) structured self-modifying RV64IMAFDCV programs where scalar, FP, atomic, compressed, and vector stores rewrite running code bytes alongside branches, calls, and `fence.i`.
+  - **CI (`.github/workflows/ci.yml`, `crates/vm/tests/architecture_guards_rv64.rs`):** `rv64-models` installs pinned Sail `0.16` (SHA-256 verified) and Spike (`1d1fdefd17e5`) via `scripts/setup-rv64-models.py` (cached) and runs the 5-way suite; `rv64-fuzz` builds and runs `decode`, `execute` and `run_vs_cached` with LLVM SanitizerCoverage + AddressSanitizer on nightly via `scripts/run-fuzz.py`; `rv64-other-hosts` runs `rv64_differential` on `linux-arm64` and `windows-x86_64`; `kernel` lints and tests `fuzz/Cargo.toml` on `linux-x86_64` and `darwin-arm64`.
 
 ### M4-14 · First consumer: libffi `L`
 Repo: P · Depends: M4-10 · Model: Fable 5.2
