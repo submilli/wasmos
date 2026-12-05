@@ -27,6 +27,17 @@ fn stat(id: i32, state: char, p: &ProcEntrySnapshot) -> ProcNode {
     )
 }
 
+/// The word Linux's `status` puts after the state letter.
+fn state_name(state: char) -> &'static str {
+    match state {
+        'R' => "running",
+        'T' => "stopped",
+        'Z' => "zombie",
+        'X' => "dead",
+        _ => "sleeping",
+    }
+}
+
 /// `status` of the process or of its thread `tid`.
 fn status(tid: i32, state: char, p: &ProcEntrySnapshot) -> ProcNode {
     let vm_kb = (p.vm_size_bytes >> 10).max(64);
@@ -34,8 +45,8 @@ fn status(tid: i32, state: char, p: &ProcEntrySnapshot) -> ProcNode {
     let threads = p.num_threads.max(1);
     ProcNode::File(
         format!(
-            "Name:\t{}\nState:\t{state} (running)\nTgid:\t{}\nPid:\t{tid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmPeak:\t{vm_kb:8} kB\nVmSize:\t{vm_kb:8} kB\nVmRSS:\t{rss_kb:8} kB\nRssAnon:\t{rss_kb:8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nThreads:\t{threads}\n",
-            p.comm, p.pid, p.ppid,
+            "Name:\t{}\nState:\t{state} ({})\nTgid:\t{}\nPid:\t{tid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmPeak:\t{vm_kb:8} kB\nVmSize:\t{vm_kb:8} kB\nVmRSS:\t{rss_kb:8} kB\nRssAnon:\t{rss_kb:8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nThreads:\t{threads}\n",
+            p.comm, state_name(state), p.pid, p.ppid,
         )
         .into_bytes(),
     )

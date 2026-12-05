@@ -422,6 +422,7 @@ fn per_object_wait_queues_wake_only_target_waiter_across_pipes_sockets_wait4_fut
             pgid: 8,
             wait_status: 0,
             usage: crate::cputime::ChildExitUsage::default(),
+            shown: crate::state::ExitedProc::default(),
         },
     );
     h.kernel.wake_wait4_parent(6);

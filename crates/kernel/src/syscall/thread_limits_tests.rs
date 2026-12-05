@@ -144,7 +144,7 @@ fn rlimit_nproc_persists_validates_and_enforces_fork_clone_thread_and_spawn() {
     }
     h.kernel.zombies.insert(
         9,
-        ZombieChild { ppid: 1, pgid: 1, wait_status: 0, usage: ChildExitUsage::default() },
+        ZombieChild { ppid: 1, pgid: 1, wait_status: 0, usage: ChildExitUsage::default(), shown: crate::state::ExitedProc::default() },
     );
     assert_eq!(h.call(|c| sys_fork(c, ForkRequest::default())), SyscallOutcome::err(Errno::Eagain));
     h.kernel.zombies.remove(&9);

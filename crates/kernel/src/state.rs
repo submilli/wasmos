@@ -107,6 +107,17 @@ pub struct ZombieChild {
     pub pgid: i32,
     pub wait_status: i32,
     pub usage: ChildExitUsage,
+    /// What `/proc/<pid>` shows of the process until it is reaped.
+    pub shown: ExitedProc,
+}
+
+/// What `/proc/<pid>` shows of a process that has exited and is not yet reaped (state `Z`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExitedProc {
+    pub comm: String,
+    pub sid: i32,
+    /// Monotonic time since boot at which the process was created.
+    pub started_ns: u64,
 }
 
 /// Kernel-side thread descriptor (`docs/arch.md` §3.2, §4.3). Contains zero Wasmtime handles.
@@ -236,6 +247,19 @@ pub struct ProcessEntry {
 }
 
 impl ProcessEntry {
+    /// The process's name in `/proc` (`comm`): the last component of `argv[0]`.
+    #[must_use]
+    pub fn comm(&self) -> String {
+        let name = self.argv.first().and_then(|s| s.rsplit('/').next()).filter(|s| !s.is_empty());
+        name.unwrap_or("wasm").to_string()
+    }
+
+    /// What `/proc/<pid>` keeps showing of the process once it has exited.
+    #[must_use]
+    pub fn exited(&self) -> ExitedProc {
+        ExitedProc { comm: self.comm(), sid: self.sid, started_ns: self.cpu.started_ns }
+    }
+
     /// systemd's default: a soft limit that keeps descriptors within `select()`'s `FD_SETSIZE`, and a
     /// hard limit that programs which need many descriptors raise it to (Node.js does at start-up;
     /// each worker thread holds several).

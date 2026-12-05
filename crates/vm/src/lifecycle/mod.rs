@@ -134,6 +134,7 @@ pub(crate) fn finish_kernel_process(
             });
         };
         let exit_usage = exit_usage_for_proc(&proc_entry);
+        let shown = proc_entry.exited();
         k.proc_run_queue.retain(|&p| p != pid);
         for &tid in &proc_entry.threads {
             let _ = k.mark_thread_dead(tid);
@@ -165,6 +166,9 @@ pub(crate) fn finish_kernel_process(
             exit_usage,
             reparented_to_init,
         );
+        if let Some(zombie) = k.zombies.get_mut(&pid) {
+            zombie.shown = shown;
+        }
         os.sched.finish_exited_process(pid, pid1_outcome)
     };
     drop(stray_vm);

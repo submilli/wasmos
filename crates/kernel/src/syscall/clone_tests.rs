@@ -177,6 +177,7 @@ fn wait4_reaps_zombie_respects_wnohang_and_wakes_on_child_exit() {
                     pgid: 2,
                     wait_status: 7 << 8,
                     usage: crate::cputime::ChildExitUsage::default(),
+                    shown: crate::state::ExitedProc::default(),
                 },
             );
         },

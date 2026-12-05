@@ -286,6 +286,7 @@ impl KernelState {
                     pgid,
                     wait_status,
                     usage,
+                    shown: crate::state::ExitedProc::default(),
                 },
             );
         }
