@@ -10,9 +10,9 @@ use super::seam::{SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome}
 use crate::signal::delivery::{
     SignalFault, sys_rt_sigreturn_mem, sys_sigaltstack_mem, sys_sigdeliver_mem,
 };
+use crate::signal::fault::FAULT_SIGNALS;
 use crate::signal::{
-    KSigAction, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, apply_sigprocmask,
-    sig_bit, user_siginfo,
+    KSigAction, SIGKILL, SIGSEGV, SIGSTOP, apply_sigprocmask, sig_bit, user_siginfo,
 };
 
 /// `SYS_sigdeliver(sp)`: dequeues the lowest deliverable caught signal and writes its `SigFrame`.
@@ -23,37 +23,16 @@ pub fn sys_sigdeliver(ctx: &mut SyscallCtx<'_>, sp: u64) -> SyscallOutcome {
     }
 }
 
-/// The signals a fault of the program's own raises.
-const FAULT_SIGNALS: [u8; 5] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP];
-
 /// `SYS_sigfault(sig, code, addr)`: the calling thread faulted at `addr`, as `sig` with
 /// `si_code` `code` (`docs/abi.md` §5.3). Returns 1 if a handler will take the signal: it is
 /// then pending for the thread, and `SYS_sigdeliver` reports `code` and `addr`. Returns 0 if
 /// its default action applies, which the caller carries out by letting the fault happen; a
 /// blocked fault signal is not deferred on Linux either. `EINVAL` for any other signal.
 pub fn sys_sigfault(ctx: &mut SyscallCtx<'_>, sig: i32, code: i32, addr: u64) -> SyscallOutcome {
-    let res = (|| -> Result<i64, Errno> {
-        let sig = u8::try_from(sig)
-            .ok()
-            .filter(|sig| FAULT_SIGNALS.contains(sig))
-            .ok_or(Errno::Einval)?;
-        let caught = ctx.kernel.caught_mask(ctx.pid) & sig_bit(sig) != 0;
-        let blocked = ctx
-            .kernel
-            .threads
-            .get(&ctx.tid)
-            .is_none_or(|t| t.sig_blocked & sig_bit(sig) != 0);
-        if !caught || blocked {
-            return Ok(0);
-        }
-        let budget = ctx.kernel.budget.clone();
-        if let Some(t) = ctx.kernel.threads.get_mut(&ctx.tid) {
-            t.sig_pending.push_fault(sig, code, addr, &budget);
-        }
-        let _ = ctx.kernel.wake_thread(ctx.tid);
-        Ok(1)
-    })();
-    res.into()
+    let Some(sig) = u8::try_from(sig).ok().filter(|sig| FAULT_SIGNALS.contains(sig)) else {
+        return SyscallOutcome::err(Errno::Einval);
+    };
+    SyscallOutcome::ok(i64::from(ctx.kernel.queue_fault(ctx.pid, ctx.tid, sig, code, addr)))
 }
 
 /// `SYS_rt_sigreturn(frame)`: restores `uc_sigmask` from `frame`.

@@ -8,7 +8,9 @@
 //! code does that the interpreter stops for is handled here, between two calls of `run`: a
 //! call to a function-table entry ([`callout`]), and an `ecall`, which is a system call
 //! (§12.4, `docs/arch.md` §8.5). Signal handlers run at the same places ([`signals`]): after
-//! an `ecall`, and when the code gives up the CPU at the end of a time slice (§8.6).
+//! an `ecall`, and when the code gives up the CPU at the end of a time slice (§8.6). A fault
+//! of the code goes to a handler too, which may change the registers it goes on with
+//! ([`trap`], §12.8).
 //!
 //! A `fork` under the code, by a function it called or by its own `ecall`, takes the thread
 //! out through this frame and back in again ([`fork`], §8.7): the hart is saved to the fork
@@ -33,6 +35,7 @@ mod callout;
 mod fork;
 mod record;
 mod signals;
+mod trap;
 mod vector;
 
 use wasmos_abi::{DYN_BASE, DYN_RETURN_SENTINEL};
@@ -150,7 +153,8 @@ fn fault(sig: u8, addr: Option<u64>, what: String) -> HostTrap {
     HostTrap::Rv64Fault { sig, addr, what }
 }
 
-/// What ends the process when the interpreter stops for `event` (`docs/abi.md` §12.3).
+/// What ends the process when the interpreter stops for `event` and no handler takes it
+/// (`docs/abi.md` §12.3, §12.8).
 fn stop(cpu: &Cpu, event: Event) -> HostTrap {
     let pc = cpu.pc();
     let refused = |sig, verb: &str, addr: u64| {
@@ -248,6 +252,8 @@ fn interpret(
                 counts.ecalls = counts.ecalls.saturating_add(1);
                 Some(signals::ecall(caller, os, task, &mut cpu)?)
             }
+            // A handler may see the fault and change where the code goes on (§12.8).
+            Event::Fault(why) if trap::raise(caller, os, task, &mut cpu, why)? => Some(Exit::Done),
             other => return Err(stop(&cpu, other).into()),
         };
         if let Some(exit) = exit {

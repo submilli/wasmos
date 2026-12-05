@@ -127,15 +127,20 @@ pub fn sys_sigdeliver_mem(
     let caught = kernel.caught_mask(pid);
     let blocked = kernel.threads.get(&tid).map_or(0, |t| t.sig_blocked);
     let not_ours = blocked | !caught;
-    let found = match (
-        kernel.threads.get_mut(&tid),
-        kernel.processes.get_mut(&pid),
-    ) {
-        (Some(t), Some(p)) => dequeue_from_pair(&mut t.sig_pending, &mut p.sig_pending, not_ours),
-        (Some(t), None) => t.sig_pending.dequeue_unmasked(not_ours),
-        (None, Some(p)) => p.sig_pending.dequeue_unmasked(not_ours),
-        (None, None) => None,
+    // A fault of RV64 code goes first, as Linux delivers a synchronous signal first (§12.8).
+    let fault = kernel.sig2.faults.remove(&tid);
+    let faulted = fault.filter(|f| not_ours & sig_bit(f.sig) == 0).and_then(|f| {
+        let info = kernel.threads.get_mut(&tid)?.sig_pending.take_sig(f.sig)?;
+        Some((f.sig, info, f))
+    });
+    let found = match (faulted, kernel.threads.get_mut(&tid), kernel.processes.get_mut(&pid)) {
+        (Some((sig, info, _)), _, _) => Some((sig, info)),
+        (None, Some(t), Some(p)) => dequeue_from_pair(&mut t.sig_pending, &mut p.sig_pending, not_ours),
+        (None, Some(t), None) => t.sig_pending.dequeue_unmasked(not_ours),
+        (None, None, Some(p)) => p.sig_pending.dequeue_unmasked(not_ours),
+        (None, None, None) => None,
     };
+    let (pc, rv64_regs) = faulted.map_or((0, 0), |(_, _, f)| (f.pc, f.regs));
     let Some((sig, info)) = found else {
         if let Some(saved) = kernel.sig2.suspend_saved.remove(&tid) {
             if let Some(t) = kernel.threads.get_mut(&tid) {
@@ -172,7 +177,7 @@ pub fn sys_sigdeliver_mem(
             uc_link: 0,
             uc_stack,
             uc_sigmask: saved_mask,
-            uc_mcontext: MContext { sp, pc: 0, fault_address: info.si_addr },
+            uc_mcontext: MContext { sp, pc, fault_address: info.si_addr, rv64_regs },
         },
     };
     if mem.write_struct(frame_addr, &frame).is_err() {

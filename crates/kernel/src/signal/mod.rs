@@ -2,6 +2,7 @@
 //! default dispositions, and ABI v2 kernel signal delivery state.
 
 pub mod delivery;
+pub mod fault;
 pub mod queue;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +33,7 @@ pub use delivery::{
     SignalFault, fork_refused_in_handler_mem, publish_pending_mem, signal_handler_depth_mem,
     sys_rt_sigreturn_mem, sys_sigaltstack_mem, sys_sigdeliver_mem, syscall_exit_mem,
 };
+pub use fault::FaultContext;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DefaultSignalAction {
@@ -168,6 +170,8 @@ pub struct SignalsV2 {
     /// Open `signalfd` instances keyed by ID.
     pub signalfds: BTreeMap<u64, SignalFdEntry>,
     pub next_signalfd_id: u64,
+    /// Faults of RV64 code raised for a handler and not yet delivered (`docs/abi.md` §12.8).
+    pub faults: BTreeMap<i32, FaultContext>,
 }
 
 impl SignalsV2 {
@@ -209,6 +213,7 @@ impl SignalsV2 {
         self.alt_stacks.remove(&tid);
         self.suspend_saved.remove(&tid);
         self.restart.remove(&tid);
+        self.faults.remove(&tid);
     }
 
     /// Cleans up per-thread ABI v2 signal state across `execve` (`docs/arch.md` §7.3).
@@ -220,5 +225,7 @@ impl SignalsV2 {
     }
 }
 
+#[cfg(test)]
+mod fault_tests;
 #[cfg(test)]
 mod tests;

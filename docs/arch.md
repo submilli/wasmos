@@ -565,6 +565,7 @@ Both happen between two calls of the interpreter's `run`, in `crates/vm/src/dync
   - Its `__stack_pointer` is the hart's `sp`, as for a call out, so the signal frame goes below the code's stack, and the alternate stack is chosen by the code's `sp` as `sigaltstack` reports it.
   - The engine's request for a poll, made when the thread resumed, is left alone. The first epoch check after the yield is the one at the entry of `__submilli_signal_poll`, which the engine never polls from, so the request is used up there and no handler runs twice.
   - A handler that leaves through `siglongjmp` throws out of the poll. That is the exception of [8.5](#85-calls-out-and-syscalls) on the same path: the poll is a nested call like a call out. An `ecall` that was waiting to be made again is not.
+- A fault of RV64 code goes to a handler the same way (`crates/vm/src/dyncall/trap.rs`, [`abi.md` §12.8](abi.md#128-faults-in-rv64-code)). The interpreter stops at the faulting instruction with nothing of it done, so the hart is exactly the state to report. The VM layer writes `pc` and `x1`..`x31` in Linux's `__gregs` order below the hart's `sp`, has the kernel queue the signal with a fault context (`KernelState::raise_rv64_fault`, `crates/kernel/src/signal/fault.rs`), and calls the poll below the block. `SYS_sigdeliver` takes that signal first and names the block in `mcontext_t`. When the poll returns, the hart takes `pc` and the integer registers back from the block, so a handler that edits them sends the code elsewhere, which is how V8's WebAssembly trap handler reaches its landing pad. A context the poll never took means no handler ran, and the fault ends the process as it did before.
 - A blocking syscall issued by RV64 code suspends the fiber like any other.
 
 ### 8.7 Fork under interpreter frames
@@ -807,7 +808,7 @@ Compiled-in loop-header polls were measured first and rejected ([`arch-plan.md`]
 ### 10.2 Default actions and faults
 
 - Terminate, stop and continue are carried out by the kernel directly, at syscall boundaries and at preemption, so `SIGKILL`, `SIGSTOP` and an uncaught `SIGINT` take effect in any loop without polls.
-- Synchronous faults (trap-derived `SIGSEGV`, `SIGFPE`, `SIGILL`, `SIGBUS`) always take the default action ([3.5](#35-the-fault-boundary)).
+- Synchronous faults (trap-derived `SIGSEGV`, `SIGFPE`, `SIGILL`, `SIGBUS`) always take the default action ([3.5](#35-the-fault-boundary)). The faults of RV64 code are not traps: the interpreter stops before the instruction, and a handler can take them ([8.6](#86-preemption-signals-and-blocking)).
 
 ### 10.3 Interrupted syscalls
 

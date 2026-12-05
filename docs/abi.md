@@ -459,7 +459,7 @@ Behaviour:
 ### 10.1 What the kernel does itself
 
 - **Default actions**: terminate, stop, continue and ignore are carried out by the kernel, at any syscall and at any preemption. `SIGKILL`, `SIGSTOP` and an unhandled `SIGINT` therefore take effect inside any loop.
-- **Faults**: a signal caused by a trap ([`arch.md` §3.5](arch.md#35-the-fault-boundary)) always takes its default action. The Wasm stack is gone after a trap, so a handler for it cannot run.
+- **Faults**: a signal caused by a trap ([`arch.md` §3.5](arch.md#35-the-fault-boundary)) always takes its default action. The Wasm stack is gone after a trap, so a handler for it cannot run. A fault of RV64 code is the exception: it goes to a handler, which sees and may change the code's registers ([12.8](#128-faults-in-rv64-code)).
 
 ### 10.2 Polling and engine safepoints
 
@@ -553,9 +553,9 @@ struct __submilli_sigframe {        /* 400 bytes, 16-byte aligned */
 
 typedef struct {                    /* 64 bytes */
     unsigned long sp;              /*  0: the sp passed to SYS_sigdeliver */
-    unsigned long pc;              /*  8: always 0 */
-    unsigned long fault_address;   /* 16: always 0 */
-    unsigned long __reserved[5];
+    unsigned long pc;              /*  8: a fault of RV64 code: its pc; otherwise 0 */
+    unsigned long fault_address;   /* 16: si_addr of a fault; otherwise 0 */
+    unsigned long __reserved[5];   /* 24: [0] is rv64_regs, the rest 0 */
 } mcontext_t;
 
 typedef struct __ucontext {         /* 232 bytes */
@@ -573,6 +573,8 @@ typedef struct __ucontext {         /* 232 bytes */
 | `SIGSTKSZ` | 8192 |
 | `SIG_DFL`, `SIG_IGN`, `SIG_ERR` | 0, 1, −1 |
 | restart code | −512 |
+
+- **`pc`, `fault_address` and `__reserved[0]`** have a meaning only in the frame of a fault of RV64 code ([12.8](#128-faults-in-rv64-code)): the address of the faulting instruction, the address the fault is for (as `si_addr`), and `rv64_regs`, the address of a 256-byte block `uint64_t gregs[32]` in riscv64 Linux's `__gregs` order: `gregs[0]` is `pc`, `gregs[i]` is `x<i>` for `i` from 1 to 31. In every other frame they are 0, except that `fault_address` is the `si_addr` of a fault `SYS_sigfault` raised ([5.3](#53-imports-that-are-not-linux-syscalls)).
 
 `struct sigaction` as passed to `rt_sigaction` is Linux's generic one: handler, flags, restorer, 8-byte mask. The restorer is ignored.
 
@@ -698,7 +700,7 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 - Stack parameters that are not in readable memory are `SIGSEGV`.
 - Fetching an instruction from memory that is not executable is `SIGSEGV`. So is a load from memory that is not readable and a store to memory that is not writable; the code's own pages are writable only if it mapped them so.
 - An instruction outside the supported set is `SIGILL`, `ebreak` is `SIGTRAP`, and an `lr`, `sc` or `amo*` at an address that is not a multiple of its size is `SIGBUS`.
-- These signals always take their default action ([10.1](#101-what-the-kernel-does-itself)): the process ends, and no handler runs.
+- A fault of a load, a store, a fetch, an atomic or an illegal instruction goes to the process's handler if it has one that can run ([12.8](#128-faults-in-rv64-code)). Otherwise, and for every other of these signals, the default action applies ([10.1](#101-what-the-kernel-does-itself)): the process ends, and no handler runs.
 - RV64 code does not keep the CPU. A loop that never returns is preempted like any other code, and `SIGKILL` ends it. That holds for a loop that only calls out or only makes system calls too.
 
 ### 12.4 System calls from RV64 code
@@ -803,6 +805,25 @@ ecalls 1
 - All threads of the process count together. A new process starts at zero, a forked child included; `execve` does not reset them.
 - The numbers only grow. A count that reaches 2⁶⁴ − 1 stays there.
 - A program reads them before and after the work it measures; the cost of reading is that of any small file in `/proc`. It is how a benchmark finds the instructions it ran (arch-plan M4-15).
+
+### 12.8 Faults in RV64 code
+
+**v2.** A fault of RV64 code is delivered to a handler as a page fault is on Linux: the handler sees the code's registers, may change them, and the code goes on from what it leaves. A WebAssembly engine's trap handler relies on it to send generated code from a faulting access to its landing pad.
+
+| Fault | Signal | `si_code` | `si_addr` |
+|---|---|---|---|
+| a load or store of memory the code may not use that way, a fetch from memory that is not executable | `SIGSEGV` | `SEGV_MAPERR` (1) if no mapping covers the address, `SEGV_ACCERR` (2) if one does | the address the instruction was refused at |
+| an `lr`, `sc` or `amo*` at a misaligned address | `SIGBUS` | `BUS_ADRALN` (1) | that address |
+| an instruction outside the supported set | `SIGILL` | `ILL_ILLOPC` (1) | the instruction's address |
+
+- **A handler takes the fault** if the process has one for the signal, not `SIG_DFL` or `SIG_IGN`, the thread does not block the signal, and a poll exists ([12.4](#124-system-calls-from-rv64-code)). Otherwise the process ends exactly as without one ([12.3](#123-jumps-below-dyn_base)), as Linux does when it forces a fault signal that is blocked or ignored.
+- **The register block.** The kernel writes the code's registers in a 256-byte block below the code's `sp`, aligned to 16: `uint64_t gregs[32]`, riscv64 Linux's `__gregs`, `pc` first and then `x1` to `x31`. If the block cannot be written there, the process ends as without a handler. The floating-point and vector registers are not in it and are not changed.
+- **Delivery.** The signal is pending for the faulting thread, and the kernel calls the poll with `__stack_pointer` at the block, so the signal frame goes below it, or on the alternate stack. `SYS_sigdeliver` delivers the fault before any other pending signal, as Linux delivers a synchronous signal first. In its frame `uc_mcontext.pc` is the address of the faulting instruction, `fault_address` is `si_addr`, and `__reserved[0]` (`rv64_regs`) is the address of the block ([10.5](#105-structures-and-constants)).
+- **Return.** When the poll returns, `pc` and `x1` to `x31` are loaded from the block, and the code goes on there. A handler that changed nothing makes the instruction fault again, as on Linux. One that set `gregs[0]` elsewhere continues the code at that address; a value below `DYN_BASE` is a jump there ([12.3](#123-jumps-below-dyn_base)).
+- **A handler may leave through `siglongjmp`** ([12.4](#124-system-calls-from-rv64-code)): the code does not go on.
+- A fault the poll did not deliver ends the process as without a handler.
+- `ebreak`, a jump to address 0, a call of an empty table slot and a call below `DYN_BASE` through a gate take their default action, as before.
+- `/proc/<pid>/dyncall` does not count the faulting instruction ([12.7](#127-counts)).
 
 ---
 

@@ -26,7 +26,7 @@ use crate::state::StoreData;
 /// The poll that runs the handlers of the calling thread. A statically linked module exports
 /// it; in a dynamically linked process it is libc's, which every other module imports
 /// (`docs/abi.md` §2.5, §10.2). A module without one runs no handler inside RV64 code.
-fn poll_func(caller: &mut Caller<'_, StoreData>, os: &Os, pid: i32) -> Option<Func> {
+pub(super) fn poll_func(caller: &mut Caller<'_, StoreData>, os: &Os, pid: i32) -> Option<Func> {
     let poll = match caller.get_export(EXPORT_SIGNAL_POLL) {
         Some(Extern::Func(poll)) => poll,
         _ => os.process_signal_poll(pid)?,
