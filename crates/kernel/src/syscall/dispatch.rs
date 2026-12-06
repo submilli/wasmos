@@ -13,7 +13,7 @@ use wasmos_abi::syscalls::{SYSCALL_SPECS, nr};
 
 use super::seam::{SyscallCtx, SyscallOutcome};
 use super::{
-    arg_i32, arg_i64, arg_u64, clone3, fs, io, mm, net, poll, prctl, process, riscv, signal,
+    arg_i32, arg_i64, arg_u64, clone3, copy, fs, io, mm, net, poll, prctl, process, riscv, signal,
     signal_ext, sync, time_sys, timerfd, timers,
 };
 use crate::state::ForkRequest;
@@ -97,6 +97,8 @@ const FS_IO_POLL_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::WRITE, |c, a| io::sys_write(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
     (nr::READV, |c, a| io::sys_readv(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
     (nr::WRITEV, |c, a| io::sys_writev(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::SENDFILE, |c, a| copy::sys_sendfile(c, arg_i32(a, 0), arg_i32(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
+    (nr::COPY_FILE_RANGE, |c, a| copy::sys_copy_file_range(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 3), arg_u64(a, 4), arg_i32(a, 5))),
     (nr::PREAD64, |c, a| io::sys_pread64(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
     (nr::PWRITE64, |c, a| io::sys_pwrite64(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
     (nr::PREADV, |c, a| io::sys_preadv(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i64(a, 3))),

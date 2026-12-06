@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod clone3;
+pub mod copy;
 pub mod dispatch;
 pub mod dso_preload;
 pub mod fs;
@@ -33,6 +34,8 @@ pub mod timers;
 
 #[cfg(test)]
 mod clone_tests;
+#[cfg(test)]
+mod copy_tests;
 #[cfg(test)]
 mod cputime_tests;
 #[cfg(test)]

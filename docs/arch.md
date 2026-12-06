@@ -962,6 +962,8 @@ The namespace is the image's root on the overlay tmpfs, with `/proc`, `/sys`, `/
 
 - `renameat2` checks its flags before either path, as Linux does. `RENAME_NOREPLACE` fails with `EEXIST` when the destination exists and `RENAME_EXCHANGE` swaps two existing names (`ENOENT` if either is missing, `EINVAL` if one lies under the other), with the trees under them and the open descriptions that name them. On the overlay the check and the move happen under the kernel lock. On a bind mount they happen under the mount's namespace lock and as one host call, Linux `renameat2` or Apple `renameatx_np` with `RENAME_EXCL` / `RENAME_SWAP`, so they are atomic against host processes too. `HostFs::rename_with` refuses with `EINVAL` where the host cannot do that, rather than emulating it in two steps. Names in `/proc`, `/sys`, `/dev` and `/dev/pts`, and mount points, cannot be renamed (`EPERM`); a rename between two filesystems is `EXDEV`.
 
+- `sendfile` and `copy_file_range` copy through a kernel buffer of at most 1 MiB per call (`crates/kernel/src/syscall/copy.rs`). A call keeps no state across blocking: no offset moves until the destination has taken the bytes, so a call that blocks on a full pipe or socket reads again when it resumes, and at most one host operation runs per call (a read of a bind-mounted source, a write to a bind-mounted destination, or both in one step). Positions follow Linux: a given offset is read and updated and the description's position left alone; otherwise the description's position moves.
+
 ## 13. The host daemon and multiple OSes
 
 ### 13.1 Sharing

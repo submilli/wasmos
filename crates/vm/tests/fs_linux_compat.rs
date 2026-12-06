@@ -1,5 +1,6 @@
-//! Filesystem syscalls end to end with hand-written programs: `renameat2` flags on the overlay
-//! and on a host bind mount, whose operations run off the kernel lock (`docs/arch.md` §12.5).
+//! Filesystem syscalls end to end with hand-written programs, on the overlay and on a host bind
+//! mount, whose operations run off the kernel lock: `renameat2` flags (`docs/arch.md` §12.5) and
+//! `sendfile` / `copy_file_range`.
 
 #![allow(clippy::panic)]
 
@@ -78,5 +79,64 @@ fn renameat2_noreplace_and_exchange_on_the_overlay_and_a_bind_mount() {
     assert_eq!(std::fs::read(dir.join("x")).ok(), Some(b"yyyy".to_vec()));
     assert_eq!(std::fs::read(dir.join("z")).ok(), Some(b"x".to_vec()));
     assert!(!dir.join("y").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn open_fd(p: &mut WasmProg, path: i64, flags: i32) -> u32 {
+    let fd = p.local_i64();
+    p.sys("SYS_openat", &[Arg::I32(AT_FDCWD), Arg::I64(path), Arg::I32(flags), Arg::I32(0o644)]);
+    p.local_set(fd);
+    fd
+}
+
+#[test]
+fn sendfile_and_copy_file_range_across_a_bind_mount_in_chunks() {
+    let dir = std::env::temp_dir().join(format!("wasmos-e2e-copy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(std::fs::create_dir_all(&dir).is_ok());
+    let data: Vec<u8> = (0..(3_u32 << 19)).map(|i| u8::try_from(i % 251).unwrap_or(0)).collect();
+    assert!(std::fs::write(dir.join("src"), &data).is_ok());
+
+    let mut p = WasmProg::new().with_mem_pages(4);
+    let (src, dst, ov, out) = (p.cstr("/m/src"), p.cstr("/m/dst"), p.cstr("/tmp/ov"), p.cstr("/m/out"));
+    let off = p.scratch(8);
+    let s = open_fd(&mut p, src, linux::O_RDONLY);
+    let d = open_fd(&mut p, dst, linux::O_CREAT | linux::O_WRONLY);
+    let o = open_fd(&mut p, ov, linux::O_CREAT | linux::O_RDWR);
+    let w = open_fd(&mut p, out, linux::O_CREAT | linux::O_WRONLY);
+    for _ in 0..3 {
+        let _ = p.record_sys(
+            "SYS_copy_file_range",
+            &[Arg::WrapLocalI64(s), Arg::I64(off), Arg::WrapLocalI64(d), Arg::I64(0), Arg::I64(4 << 20), Arg::I32(0)],
+        );
+    }
+    p.load_i64_at(off);
+    let v = p.local_i64();
+    p.local_set(v);
+    p.record_local_i64(v);
+    // bind -> overlay through the source position, then overlay -> bind from an offset.
+    let _ = p.record_sys("SYS_sendfile", &[Arg::WrapLocalI64(o), Arg::WrapLocalI64(s), Arg::I64(0), Arg::I64(100)]);
+    p.store_i64_at(off, 1);
+    let _ = p.record_sys("SYS_sendfile", &[Arg::WrapLocalI64(w), Arg::WrapLocalI64(o), Arg::I64(off), Arg::I64(10)]);
+    let _ = p.record_sys(
+        "SYS_copy_file_range",
+        &[Arg::WrapLocalI64(s), Arg::I64(0), Arg::WrapLocalI64(d), Arg::I64(0), Arg::I64(1), Arg::I32(1)],
+    );
+
+    let binds = vec![BindMount { guest_prefix: "/m".into(), host_root: dir.clone(), read_only: false }];
+    let out = support::run_wasm_with_env(
+        &p.finish(),
+        BaseImage::new(),
+        binds,
+        NetworkConfig::default(),
+        vec!["/bin/test".to_string()],
+        Vec::new(),
+    );
+    assert_eq!(out.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let len = i64::try_from(data.len()).unwrap_or(0);
+    let einval = Errno::Einval.to_syscall_ret();
+    assert_eq!(decode_i64s(&out.stdout), vec![1 << 20, len - (1 << 20), 0, len, 100, 10, einval]);
+    assert_eq!(std::fs::read(dir.join("dst")).ok(), Some(data.clone()));
+    assert_eq!(std::fs::read(dir.join("out")).ok(), data.get(1..11).map(<[u8]>::to_vec));
     let _ = std::fs::remove_dir_all(&dir);
 }
