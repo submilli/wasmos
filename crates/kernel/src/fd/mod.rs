@@ -29,6 +29,9 @@ impl KernelState {
     pub fn alloc_ofd(&mut self, kind: OpenFileKind, status_flags: i32) -> u64 {
         let wq = match &kind {
             OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => self.tty_wq.clone(),
+            OpenFileKind::PtyMaster(_) | OpenFileKind::PtySlave(_) => {
+                self.pty_attach(&kind).unwrap_or_default()
+            }
             OpenFileKind::PipeRead(pid) | OpenFileKind::PipeRdWr(pid) => self
                 .pipes
                 .get(pid)
@@ -167,6 +170,7 @@ impl KernelState {
                 self.close_pipe_endpoint(pipe_id, true);
                 self.close_pipe_endpoint(pipe_id, false);
             }
+            OpenFileKind::PtyMaster(_) => self.pty_release_unowned(kind),
             _ => {}
         }
     }
@@ -250,6 +254,7 @@ impl KernelState {
                 self.close_pipe_endpoint(pipe_id, true);
                 self.close_pipe_endpoint(pipe_id, false);
             }
+            OpenFileKind::PtyMaster(_) | OpenFileKind::PtySlave(_) => self.pty_release(&kind),
             _ => {}
         }
     }

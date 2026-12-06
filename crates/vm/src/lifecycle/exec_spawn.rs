@@ -287,6 +287,7 @@ pub(crate) async fn spawn_new_process(
         sig_blocked,
         pgid,
         sid,
+        ctty,
     } = req;
 
     let (module, header) = match os.resolve_compiled_module(&image.exe_path, &image.wasm_bytes) {
@@ -410,6 +411,9 @@ pub(crate) async fn spawn_new_process(
                         cpu: ProcessCpuTime::started_at(started),
                     },
                 );
+                if let Some(idx) = ctty {
+                    let _ = k.pty_acquire_ctty(idx, child, child);
+                }
                 finish_spawn_caller(&mut k, parent_tid, i64::from(child));
                 k.enqueue_runnable(child);
                 Ok(displaced)

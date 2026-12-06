@@ -9,17 +9,19 @@ use wasmos_abi::linux::{
     CLOSE_RANGE_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_SETFD, F_SETFL,
     F_SETLK, F_SETLKW, FD_CLOEXEC, FIONBIO, FIONREAD, O_ACCMODE, O_APPEND, O_CLOEXEC, O_NONBLOCK,
     O_WRONLY, SIOCGIFADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFINDEX, SIOCGIFNETMASK, SIOCGIFTXQLEN,
-    TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCGPGRP, TIOCGSID, TIOCGWINSZ, TIOCOUTQ, TIOCSCTTY,
-    TIOCSPGRP, TIOCSWINSZ,
 };
-use wasmos_abi::wire::{IfConf, IfReq, Termios, WinSize};
+use wasmos_abi::wire::{IfConf, IfReq};
 
 use crate::syscall::fs_async::{AsyncFsStep, dispatch_bind_stat, lookup_or_pinned_ofd};
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
 use crate::fd::{
     FdEntry, FdOps, MAX_FD_TABLE_SIZE, OpenFileKind, PIPE_CAPACITY_BYTES, PipeChannel,
 };
+use crate::tty::pty_side;
 use crate::vfs::CharDevice;
+
+#[path = "ioctl_tty.rs"]
+mod ioctl_tty;
 
 pub fn sys_dup(ctx: &mut SyscallCtx<'_>, oldfd: i32, min_fd: i32, cloexec: bool) -> SyscallOutcome {
     sys_dup_inner(ctx, oldfd, min_fd, cloexec, false)
@@ -317,6 +319,8 @@ fn ioctl_socket(ctx: &mut SyscallCtx<'_>, req: u64, arg_ptr: u64) -> Result<i64,
 }
 
 pub fn sys_ioctl(ctx: &mut SyscallCtx<'_>, fd: i32, req: u64, arg_ptr: u64) -> SyscallOutcome {
+    // The request is an `unsigned int`; libc's `int` parameter arrives sign-extended.
+    let req = req & 0xffff_ffff;
     let res = (|| -> Result<i64, Errno> {
         let (ofd_id, kind) = {
             let ofd_id = ctx.kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
@@ -343,64 +347,15 @@ pub fn sys_ioctl(ctx: &mut SyscallCtx<'_>, fd: i32, req: u64, arg_ptr: u64) -> S
         if matches!(kind, OpenFileKind::Socket(_)) {
             return ioctl_socket(ctx, req, arg_ptr);
         }
+        if let Some((idx, master)) = pty_side(&kind) {
+            return ioctl_tty::ioctl_pty(ctx, idx, master, req, arg_ptr);
+        }
         if !matches!(kind, OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty))
             || !ctx.kernel.tty.enabled
         {
             return Err(Errno::Enotty);
         }
-
-        match req {
-            TCGETS => {
-                let termios = ctx.kernel.tty.termios;
-                ctx.write_struct(arg_ptr, &termios)?;
-                Ok(0)
-            }
-            TCSETS | TCSETSW | TCSETSF => {
-                let next = ctx.read_struct::<Termios>(arg_ptr)?;
-                ctx.kernel.tty.apply_termios(next, req == TCSETSF);
-                Ok(0)
-            }
-            TIOCGWINSZ => {
-                let ws = ctx.kernel.tty.winsize;
-                ctx.write_struct(arg_ptr, &ws)?;
-                Ok(0)
-            }
-            TIOCSWINSZ => {
-                let ws = ctx.read_struct::<WinSize>(arg_ptr)?;
-                ctx.kernel.apply_tty_resize(ws);
-                Ok(0)
-            }
-            TIOCGPGRP => {
-                ctx.mem.write_i32(arg_ptr, ctx.kernel.tty.fg_pgid)?;
-                Ok(0)
-            }
-            TIOCSPGRP => {
-                let pgid = ctx.mem.read_i32(arg_ptr)?;
-                if pgid <= 0 {
-                    return Err(Errno::Einval);
-                }
-                ctx.kernel.tty.fg_pgid = pgid;
-                Ok(0)
-            }
-            TIOCGSID => {
-                ctx.mem.write_i32(arg_ptr, ctx.kernel.tty.session_sid)?;
-                Ok(0)
-            }
-            TIOCSCTTY => {
-                let (sid, pgid) = {
-                    let p = ctx.kernel.active_proc()?;
-                    (p.sid, p.pgid)
-                };
-                ctx.kernel.tty.session_sid = sid;
-                ctx.kernel.tty.fg_pgid = pgid;
-                Ok(0)
-            }
-            TIOCOUTQ => {
-                ctx.mem.write_i32(arg_ptr, 0)?;
-                Ok(0)
-            }
-            _ => Err(Errno::Enotty),
-        }
+        ioctl_tty::ioctl_console(ctx, req, arg_ptr)
     })();
     res.into()
 }
@@ -408,7 +363,8 @@ pub fn sys_ioctl(ctx: &mut SyscallCtx<'_>, fd: i32, req: u64, arg_ptr: u64) -> S
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use wasmos_abi::linux::{AF_INET, SOCK_DGRAM};
+    use wasmos_abi::linux::{AF_INET, SOCK_DGRAM, TCGETS, TIOCGWINSZ, TIOCSWINSZ};
+    use wasmos_abi::wire::WinSize;
 
     use super::*;
     use crate::mem::{GuestMem, GuestMemExt};

@@ -203,6 +203,7 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
         fs_async: FsAsyncQueue::new(net_wakes.clone()),
         tty,
         tty_wq: WaitQueue::new(),
+        ptys: Default::default(),
         net,
         bin_bytes: wasm_os.bin_bytes.clone(),
         current_pid: 1,

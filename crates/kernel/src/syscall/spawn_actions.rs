@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    O_ACCMODE, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDWR, O_TRUNC, O_WRONLY,
+    O_ACCMODE, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOCTTY, O_NOFOLLOW, O_RDWR, O_TRUNC, O_WRONLY,
     S_IFDIR, S_IFLNK, S_IFMT,
 };
 use wasmos_abi::spawn::{
@@ -113,6 +113,7 @@ pub(super) fn build_initial_spawn_draft(
                 rlim_nproc: parent.rlim_nproc,
                 rlim_sigpending: parent.rlim_sigpending,
                 fd_limit: parent.fd_limit(),
+                ctty: None,
             },
             parent.fds.clone(),
             parent.cwd.clone(),
@@ -191,6 +192,31 @@ fn finish_draft_open(
         kernel.release_ofd(prev.ofd_id);
     }
     Ok(())
+}
+
+/// Opens character device `dev` for the child. A child in a new session (`POSIX_SPAWN_SETSID`)
+/// that opens a pty slave without `O_NOCTTY` gets it as its controlling terminal once it exists.
+fn open_draft_char_device(
+    kernel: &mut KernelState,
+    draft: &mut PendingSpawnDraft,
+    dev: CharDevice,
+    flags: i32,
+) -> Result<OpenFileKind, Errno> {
+    let Some(attrs) = draft.attrs.as_mut() else {
+        return Err(Errno::Eio);
+    };
+    let sid = match attrs.sid {
+        SpawnSid::Session(sid) => sid,
+        SpawnSid::New => 0,
+    };
+    let kind = kernel.open_char_device(dev, sid)?;
+    if let OpenFileKind::PtySlave(idx) = kind {
+        let free = kernel.ptys.get(idx).is_some_and(|p| p.term.session_sid == 0);
+        if free && attrs.sid == SpawnSid::New && attrs.ctty.is_none() && (flags & O_NOCTTY) == 0 {
+            attrs.ctty = Some(idx);
+        }
+    }
+    Ok(kind)
 }
 
 pub(super) fn step_spawn_action(
@@ -416,17 +442,14 @@ fn step_spawn_open(
                 Err(e) => SpawnActionStep::Ready(Err(e)),
             };
         }
-        ResolvedTarget::CharDev(CharDevice::Tty) => {
-            if must_dir {
-                return SpawnActionStep::Ready(Err(Errno::Enotdir));
-            }
-            OpenFileKind::Tty
-        }
         ResolvedTarget::CharDev(dev) => {
             if must_dir {
                 return SpawnActionStep::Ready(Err(Errno::Enotdir));
             }
-            OpenFileKind::CharDev(dev)
+            match open_draft_char_device(ctx.kernel, draft, dev, flags) {
+                Ok(kind) => kind,
+                Err(e) => return SpawnActionStep::Ready(Err(e)),
+            }
         }
         _ => {
             let is_dir = match ctx.kernel.vfs.stat(&norm, &view) {

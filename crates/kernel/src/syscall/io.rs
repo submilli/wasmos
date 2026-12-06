@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "io_dev.rs"]
+mod iodev;
 #[path = "ioctl.rs"]
 mod ioctl;
 #[path = "io_pvec.rs"]
@@ -30,6 +32,7 @@ use crate::event::WaitQueue;
 use crate::fd::OpenFileKind;
 use crate::signal::{SIGPIPE, user_siginfo};
 use crate::state::KernelState;
+use crate::tty::pty_side;
 use crate::vfs::CharDevice;
 
 pub(super) fn lookup_ofd(k: &KernelState, tid: i32, fd: i32) -> Result<(u64, OpenFileKind, i32), Errno> {
@@ -77,22 +80,11 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
         }
         OpenFileKind::CharDev(CharDevice::Null) => Some(Vec::new()),
         OpenFileKind::CharDev(CharDevice::Zero | CharDevice::Full) => {
-            if let Err(e) = ctx.mem.validate_range(buf, u64::try_from(max_len).unwrap_or(0)) {
-                return SyscallOutcome::err(e);
-            }
-            static ZERO_CHUNK: [u8; 65_536] = [0_u8; 65_536];
-            let mut off = 0_usize;
-            while off < max_len {
-                let step = max_len.saturating_sub(off).min(ZERO_CHUNK.len());
-                let Some(dst) = buf.checked_add(u64::try_from(off).unwrap_or(0)) else {
-                    return SyscallOutcome::err(Errno::Efault);
-                };
-                if let Err(e) = ctx.mem.copy_out(dst, ZERO_CHUNK.get(..step).unwrap_or(&[])) {
-                    return SyscallOutcome::err(e);
-                }
-                off = off.saturating_add(step);
-            }
-            return SyscallOutcome::ok(i64::try_from(max_len).unwrap_or(0));
+            return iodev::read_zeros(ctx, buf, max_len);
+        }
+        OpenFileKind::PtyMaster(idx) | OpenFileKind::PtySlave(idx) => {
+            let master = matches!(kind, OpenFileKind::PtyMaster(_));
+            match ctx.kernel.pty_read(idx, master, max_len) { Ok(v) => v, Err(e) => return SyscallOutcome::err(e) }
         }
         OpenFileKind::CharDev(CharDevice::Urandom) => {
             match ctx.kernel.generate_random_bytes(max_len.min(65_536)) {
@@ -208,6 +200,7 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
         OpenFileKind::StdoutCapture
         | OpenFileKind::StderrCapture
         | OpenFileKind::PipeWrite(_)
+        | OpenFileKind::CharDev(CharDevice::CurrentTty | CharDevice::Ptmx | CharDevice::PtySlave(_))
         | OpenFileKind::Epoll(_) => return SyscallOutcome::err(Errno::Ebadf),
     };
     if let Some(chunk) = chunk_opt {
@@ -365,6 +358,9 @@ pub(super) fn write_single_step(
     if let OpenFileKind::PipeWrite(pipe_id) | OpenFileKind::PipeRdWr(pipe_id) = kind {
         return write_pipe_step(ctx, pipe_id, buf, count, nonblock, already_sent);
     }
+    if let Some((idx, master)) = pty_side(&kind) {
+        return iodev::write_pty_step(ctx, idx, master, buf, count, nonblock, already_sent);
+    }
 
     if matches!(kind, OpenFileKind::VfsFile { .. }) {
         if let Err(out) = acquire_ofd_pos(ctx, ofd_id) {
@@ -472,6 +468,9 @@ pub(super) fn write_single_step(
             Ok(8)
         })(),
         OpenFileKind::VfsFile { .. }
+        | OpenFileKind::CharDev(CharDevice::CurrentTty | CharDevice::Ptmx | CharDevice::PtySlave(_))
+        | OpenFileKind::PtyMaster(_)
+        | OpenFileKind::PtySlave(_)
         | OpenFileKind::StdinPipe
         | OpenFileKind::PipeRead(_)
         | OpenFileKind::PipeWrite(_)

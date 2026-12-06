@@ -295,7 +295,9 @@ impl Vfs {
         if SysFs::is_sys_path(norm_path) {
             return matches!(SysFs::lookup(norm_path, proc_view), Ok(ProcNode::File(_)));
         }
-        DevFs::char_device(norm_path).is_some() || self.overlay.is_non_dir(norm_path)
+        DevFs::char_device(norm_path).is_some()
+            || self.pts.slave_index(norm_path).is_some()
+            || self.overlay.is_non_dir(norm_path)
     }
 
     pub(super) fn read_symlink_raw(&self, norm_path: &str, proc_view: &ProcView) -> Option<String> {

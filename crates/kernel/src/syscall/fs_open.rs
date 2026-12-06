@@ -4,7 +4,7 @@
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    O_ACCMODE, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDWR, O_TRUNC, O_WRONLY,
+    O_ACCMODE, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOCTTY, O_NOFOLLOW, O_RDWR, O_TRUNC, O_WRONLY,
     S_IFDIR, S_IFLNK, S_IFMT,
 };
 
@@ -13,7 +13,7 @@ use crate::fd::{FdEntry, MAX_FD_TABLE_SIZE, OpenFileKind};
 use crate::state::KernelState;
 use crate::syscall::fs_async::{AsyncFsStep, dispatch_path_at};
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
-use crate::vfs::{CharDevice, HostFsResult, ResolvedTarget, SysFs};
+use crate::vfs::{HostFsResult, ResolvedTarget, SysFs};
 
 pub(crate) fn parse_proc_self_fd(norm: &str, current_pid: i32) -> Option<i32> {
     let suffix = norm
@@ -51,8 +51,11 @@ fn finish_open_kind(
     let out: SyscallOutcome = (|| -> Result<i64, Errno> {
         let fd = match ctx.kernel.fs_async.take_reserved_fd(ctx.tid) {
             Some(f) => f,
-            None => ctx.kernel.alloc_proc_fd(0)?,
+            None => ctx.kernel.alloc_proc_fd(0).inspect_err(|_| ctx.kernel.release_unowned_kind(&kind))?,
         };
+        if (flags & O_NOCTTY) == 0 {
+            ctx.kernel.pty_open_acquires_ctty(&kind, ctx.pid);
+        }
         let ofd_id = ctx.kernel.alloc_ofd(kind, flags);
         ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(fd))
@@ -148,17 +151,12 @@ pub fn sys_openat(
                 }
                 return Ok(fifo::open_fifo(ctx, pipe_id, flags, cloexec));
             }
-            ResolvedTarget::CharDev(CharDevice::Tty) => {
-                if must_dir {
-                    return Err(Errno::Enotdir);
-                }
-                OpenFileKind::Tty
-            }
             ResolvedTarget::CharDev(dev) => {
                 if must_dir {
                     return Err(Errno::Enotdir);
                 }
-                OpenFileKind::CharDev(dev)
+                let sid = ctx.kernel.active_proc()?.sid;
+                ctx.kernel.open_char_device(dev, sid)?
             }
             _ => {
                 let is_dir = (ctx.kernel.vfs.stat(&norm, &view)?.mode & S_IFMT) == S_IFDIR;

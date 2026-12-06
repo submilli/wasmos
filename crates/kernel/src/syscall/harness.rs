@@ -86,6 +86,7 @@ impl SyscallHarness {
             fs_async: FsAsyncQueue::new(net_wakes.clone()),
             tty: Tty::new(false, false),
             tty_wq: WaitQueue::new(),
+            ptys: Default::default(),
             net: NetSubsystem::new(NetworkConfig::default(), Arc::clone(&budget), net_wakes),
             bin_bytes: BTreeMap::new(),
             current_pid: 1,

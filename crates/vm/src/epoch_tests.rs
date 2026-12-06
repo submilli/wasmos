@@ -72,6 +72,7 @@ fn make_minimal_os(host: Arc<Host>, slice_ticks: u64) -> Arc<Os> {
         fs_async: FsAsyncQueue::new(net_wakes.clone()),
         tty: Tty::new(false, false),
         tty_wq: WaitQueue::new(),
+        ptys: Default::default(),
         net,
         bin_bytes: BTreeMap::new(),
         current_pid: 1,

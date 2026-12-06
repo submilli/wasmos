@@ -38,6 +38,8 @@ pub struct CachedSpawnAttrs {
     pub rlim_nproc: (u64, u64),
     pub rlim_sigpending: (u64, u64),
     pub fd_limit: i32,
+    /// Pty slave a file action opened that becomes the new session's controlling terminal.
+    pub ctty: Option<u32>,
 }
 
 /// Snapshotted `SpawnAction` with its C-string path pre-copied on initial `SYS_spawn` entry.
@@ -430,6 +432,7 @@ pub fn sys_spawn_async(
                 sig_blocked: attrs.sig_blocked,
                 pgid: attrs.pgid,
                 sid: attrs.sid,
+                ctty: attrs.ctty,
             })))
         }
         AsyncFsStep::Ready(Err(e)) => {

@@ -1,5 +1,13 @@
-//! Linux PTY/TTY line discipline (`termios`, `winsize`, canonical + raw input,
+//! Linux TTY line discipline (`termios`, `winsize`, canonical + raw input,
 //! `ISIG` Ctrl-C / Ctrl-Z / Ctrl-\ signals, and foreground process-group job control).
+//!
+//! One [`Tty`] is the session console (`KernelState::tty`); each Unix98 pseudo-terminal pair
+//! (`pty.rs`) has another as its slave side, so both run the same line discipline.
+
+pub mod pty;
+mod pty_kernel;
+
+pub use pty_kernel::pty_side;
 
 use std::collections::VecDeque;
 
@@ -37,8 +45,11 @@ pub struct Tty {
     edit_buf: Vec<u8>,
     /// Ready chunks for `SYS_read` (empty `Vec<u8>` item represents `^D` / EOF).
     ready_chunks: VecDeque<Vec<u8>>,
-    /// True once host stdin closes permanently.
+    /// True once host stdin closes permanently (for a pty slave: once the master hangs up).
     pub host_eof: bool,
+    /// Most bytes of input (complete lines plus the line being edited) the line discipline
+    /// holds. In `ICANON` mode an ordinary byte past it is dropped, so a newline still fits.
+    pub input_limit: usize,
 }
 
 impl Tty {
@@ -54,6 +65,25 @@ impl Tty {
             edit_buf: Vec::new(),
             ready_chunks: VecDeque::new(),
             host_eof: false,
+            input_limit: usize::MAX,
+        }
+    }
+
+    /// Bytes of input held: complete lines and raw input, plus the line being edited.
+    #[must_use]
+    pub fn pending_input_len(&self) -> usize {
+        self.readable_len().saturating_add(self.edit_buf.len())
+    }
+
+    /// How many more input bytes fit under [`Self::input_limit`]. In `ICANON` mode with no
+    /// complete line this is at least 1, as on Linux, so a writer can always finish the line.
+    #[must_use]
+    pub fn input_room(&self) -> usize {
+        let room = self.input_limit.saturating_sub(self.pending_input_len());
+        if (self.termios.c_lflag & ICANON) != 0 && self.ready_chunks.is_empty() {
+            room.max(1)
+        } else {
+            room
         }
     }
 
@@ -237,6 +267,10 @@ impl Tty {
                 continue;
             }
 
+            let ends_line = b == b'\n' || (veol != 0 && b == veol);
+            if !ends_line && self.pending_input_len() >= self.input_limit.saturating_sub(1) {
+                continue;
+            }
             self.edit_buf.push(b);
             if echo {
                 self.push_echo_byte(&mut res.echo_bytes, b, echoctl);
@@ -244,7 +278,7 @@ impl Tty {
                 res.echo_bytes.extend_from_slice(b"\r\n");
             }
 
-            if b == b'\n' || (veol != 0 && b == veol) {
+            if ends_line {
                 let line = std::mem::take(&mut self.edit_buf);
                 self.ready_chunks.push_back(line);
             }
@@ -277,22 +311,32 @@ impl Tty {
     /// Formats guest output written to the TTY (`OPOST` / `ONLCR` `\n` -> `\r\n` when attached to raw host TTY).
     #[must_use]
     pub fn format_output(&self, bytes: &[u8]) -> Vec<u8> {
-        if !self.enabled
-            || !self.translate_crlf_output
-            || (self.termios.c_oflag & OPOST) == 0
-            || (self.termios.c_oflag & ONLCR) == 0
-        {
-            return bytes.to_vec();
+        self.format_output_bounded(bytes, usize::MAX).1
+    }
+
+    /// [`Self::format_output`] of the longest prefix of `bytes` whose output fits in `room`
+    /// bytes: how many input bytes that consumed, and the output.
+    #[must_use]
+    pub fn format_output_bounded(&self, bytes: &[u8], room: usize) -> (usize, Vec<u8>) {
+        let onlcr = self.enabled
+            && self.translate_crlf_output
+            && (self.termios.c_oflag & OPOST) != 0
+            && (self.termios.c_oflag & ONLCR) != 0;
+        if !onlcr {
+            let n = bytes.len().min(room);
+            return (n, bytes.get(..n).unwrap_or(&[]).to_vec());
         }
-        let mut out = Vec::with_capacity(bytes.len().saturating_add(16));
+        let mut out = Vec::with_capacity(bytes.len().min(room).saturating_add(16));
+        let mut used = 0_usize;
         for &b in bytes {
-            if b == b'\n' {
-                out.extend_from_slice(b"\r\n");
-            } else {
-                out.push(b);
+            let expanded: &[u8] = if onlcr && b == b'\n' { b"\r\n" } else { std::slice::from_ref(&b) };
+            if out.len().saturating_add(expanded.len()) > room {
+                break;
             }
+            out.extend_from_slice(expanded);
+            used = used.saturating_add(1);
         }
-        out
+        (used, out)
     }
 }
 
@@ -310,5 +354,7 @@ fn pop_utf8_char(buf: &mut Vec<u8>) -> bool {
     true
 }
 
+#[cfg(test)]
+mod pty_tests;
 #[cfg(test)]
 mod tests;

@@ -24,18 +24,27 @@ pub enum CharDevice {
     Zero,
     Full,
     Urandom,
+    /// The session console (`/dev/console`, `/dev/pts/0`).
     Tty,
+    /// `/dev/tty`: the caller's controlling terminal, a pty slave or the console.
+    CurrentTty,
+    /// `/dev/ptmx`: opening it creates a pseudo-terminal pair (`tty/pty.rs`).
+    Ptmx,
+    /// `/dev/pts/<n>`, `n >= 1`: the slave of pair `n`.
+    PtySlave(u32),
 }
 
 impl CharDevice {
     #[must_use]
-    pub const fn rdev(self) -> u64 {
+    pub fn rdev(self) -> u64 {
         match self {
             Self::Null => (1 << 8) | 3,
             Self::Zero => (1 << 8) | 5,
             Self::Full => (1 << 8) | 7,
             Self::Urandom => (1 << 8) | 9,
-            Self::Tty => 5 << 8,
+            Self::Tty | Self::CurrentTty => 5 << 8,
+            Self::Ptmx => (5 << 8) | 2,
+            Self::PtySlave(idx) => super::devpts::pts_rdev(idx),
         }
     }
 }
@@ -154,13 +163,14 @@ const DEV_NODES: &[(&str, DevNode)] = &[
     ("/dev/fd", DevNode::Symlink { ino: 39, target: "/proc/self/fd" }),
     ("/dev/full", DevNode::Char { ino: 43, mode: 0o666, dev: CharDevice::Full }),
     ("/dev/null", DevNode::Char { ino: 32, mode: 0o666, dev: CharDevice::Null }),
+    ("/dev/ptmx", DevNode::Char { ino: 44, mode: 0o666, dev: CharDevice::Ptmx }),
     ("/dev/pts", DevNode::Dir { ino: 31, mode: 0o755 }),
     ("/dev/pts/0", DevNode::Char { ino: 38, mode: 0o620, dev: CharDevice::Tty }),
     ("/dev/random", DevNode::Char { ino: 35, mode: 0o666, dev: CharDevice::Urandom }),
     ("/dev/stderr", DevNode::Symlink { ino: 42, target: "/proc/self/fd/2" }),
     ("/dev/stdin", DevNode::Symlink { ino: 40, target: "/proc/self/fd/0" }),
     ("/dev/stdout", DevNode::Symlink { ino: 41, target: "/proc/self/fd/1" }),
-    ("/dev/tty", DevNode::Char { ino: 36, mode: 0o666, dev: CharDevice::Tty }),
+    ("/dev/tty", DevNode::Char { ino: 36, mode: 0o666, dev: CharDevice::CurrentTty }),
     ("/dev/urandom", DevNode::Char { ino: 34, mode: 0o666, dev: CharDevice::Urandom }),
     ("/dev/zero", DevNode::Char { ino: 33, mode: 0o666, dev: CharDevice::Zero }),
 ];

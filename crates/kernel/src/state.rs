@@ -26,6 +26,7 @@ use crate::signal::{DEFAULT_RLIMIT_SIGPENDING, SigPending, SignalActions, Signal
 use crate::syscall::seam::SyscallBlockState;
 use crate::timers::KernelTimers;
 use crate::tty::Tty;
+use crate::tty::pty::PtyTable;
 use crate::vfs::{FsAsyncQueue, Vfs};
 
 #[allow(unused_imports)]
@@ -88,6 +89,8 @@ pub struct SpawnRequest {
     pub sig_blocked: u64,
     pub pgid: SpawnPgid,
     pub sid: SpawnSid,
+    /// Pty slave that becomes the controlling terminal of the child's new session.
+    pub ctty: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,6 +300,8 @@ pub struct KernelState {
     pub fs_async: FsAsyncQueue,
     pub tty: Tty,
     pub tty_wq: WaitQueue,
+    /// Pseudo-terminal pairs (`/dev/ptmx`, `/dev/pts/<n>`; `tty/pty.rs`).
+    pub ptys: PtyTable,
     pub net: NetSubsystem,
     pub bin_bytes: BTreeMap<String, Arc<[u8]>>,
     pub current_pid: i32,

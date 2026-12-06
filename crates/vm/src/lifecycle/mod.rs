@@ -144,6 +144,9 @@ pub(crate) fn finish_kernel_process(
         k.forget_process_timers(pid);
         k.release_all_locks_for_pid(pid);
         k.release_fd_table(proc_entry.fds);
+        if proc_entry.sid == pid {
+            k.pty_disassociate_session(pid, true);
+        }
 
         let mut reparented_to_init = false;
         for child in k.processes.values_mut() {

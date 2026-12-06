@@ -10,6 +10,7 @@ pub mod bind_hidden;
 pub mod bind_readdir;
 pub mod bind_walk;
 pub mod dev_proc;
+pub mod devpts;
 pub mod host_fs;
 pub mod overlay;
 pub mod path;
@@ -62,6 +63,7 @@ pub use self::async_op::{
 pub use self::base::{BaseEntry, BaseImage};
 pub use self::bind::BindTable;
 pub use self::dev_proc::{CharDevice, DevFs, ProcEntrySnapshot, ProcFs, ProcNode, ProcView};
+pub use self::devpts::{DevPts, pts_stat};
 pub use self::host_fs::{
     BindMount, HostEntryKind, HostFile, HostFs, HostMetadata, ResolvedBind, StdHostFs,
 };
@@ -101,6 +103,7 @@ pub enum ResolvedTarget {
 pub struct Vfs {
     overlay: OverlayTmpFs,
     binds: BindTable,
+    pts: DevPts,
 }
 
 impl Vfs {
@@ -118,7 +121,23 @@ impl Vfs {
         Self {
             overlay: OverlayTmpFs::from_base_image(base, Arc::clone(&budget)),
             binds: BindTable::new(host_fs, budget),
+            pts: DevPts::default(),
         }
+    }
+
+    /// Adds `/dev/pts/<idx>` for a new pseudo-terminal pair.
+    pub fn add_pts(&mut self, idx: u32) {
+        self.pts.add(idx);
+    }
+
+    /// Removes `/dev/pts/<idx>` once its master closes.
+    pub fn remove_pts(&mut self, idx: u32) {
+        self.pts.remove(idx);
+    }
+
+    /// Whether `norm_path` is a `/dev` node: a static one or a live `/dev/pts/<n>`.
+    fn is_dev_node(&self, norm_path: &str) -> bool {
+        DevFs::is_builtin(norm_path) || self.pts.slave_index(norm_path).is_some()
     }
 
     pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
@@ -172,6 +191,9 @@ impl Vfs {
         if let Some(dev) = DevFs::char_device(norm_path) {
             return Ok(ResolvedTarget::CharDev(dev));
         }
+        if let Some(idx) = self.pts.slave_index(norm_path) {
+            return Ok(ResolvedTarget::CharDev(CharDevice::PtySlave(idx)));
+        }
         if let Some(pipe_id) = self.overlay.fifo_pipe_id(norm_path) {
             return Ok(ResolvedTarget::Fifo(pipe_id));
         }
@@ -185,6 +207,7 @@ impl Vfs {
         if ProcFs::is_proc_path(norm_path) { return ProcFs::stat(norm_path, proc_view); }
         if SysFs::is_sys_path(norm_path) { return SysFs::stat(norm_path, proc_view); }
         if self.binds.matches(norm_path) { return self.binds.stat_path(norm_path); }
+        if let Some(idx) = self.pts.slave_index(norm_path) { return Ok(pts_stat(idx)); }
         if DevFs::is_builtin(norm_path) { return DevFs::stat(norm_path); }
         self.overlay.stat(norm_path)
     }
@@ -243,11 +266,11 @@ impl Vfs {
         if self.binds.matches(norm_path) {
             return self.binds.ensure_file(norm_path, truncate, exclusive);
         }
-        if DevFs::is_builtin(norm_path) {
+        if self.is_dev_node(norm_path) {
             if exclusive {
                 return Err(Errno::Eexist);
             }
-            if DevFs::char_device(norm_path).is_some() {
+            if DevFs::char_device(norm_path).is_some() || self.pts.slave_index(norm_path).is_some() {
                 return Ok(());
             }
             if DevFs::symlink_target(norm_path).is_some() {
@@ -270,7 +293,7 @@ impl Vfs {
             let limit = self.overlay.budget_limit();
             return self.binds.write_path_at(norm_path, offset, data, append, limit);
         }
-        if DevFs::is_builtin(norm_path) {
+        if self.is_dev_node(norm_path) {
             return Err(Errno::Eisdir);
         }
         self.overlay.write_at(norm_path, offset, data, append)
@@ -284,7 +307,7 @@ impl Vfs {
         if self.binds.matches(norm_path) {
             return self.binds.truncate_path(norm_path, length);
         }
-        if DevFs::is_builtin(norm_path) {
+        if self.is_dev_node(norm_path) {
             return Err(Errno::Eisdir);
         }
         self.overlay.truncate_file(norm_path, length)
@@ -295,7 +318,7 @@ impl Vfs {
     /// preallocate (`EOPNOTSUPP`, as a Linux filesystem without the operation says).
     pub fn allocate_file(&mut self, norm_path: &str, end: u64) -> Result<(), Errno> {
         check_ro_synth_write(norm_path)?;
-        if self.binds.matches(norm_path) || DevFs::is_builtin(norm_path) {
+        if self.binds.matches(norm_path) || self.is_dev_node(norm_path) {
             return Err(Errno::Eopnotsupp);
         }
         let size = u64::try_from(self.overlay.stat(norm_path)?.size).unwrap_or(0);
@@ -310,7 +333,7 @@ impl Vfs {
         if self.binds.matches(norm_path) {
             return self.binds.mkdir_path(norm_path, mode);
         }
-        if DevFs::is_builtin(norm_path) {
+        if self.is_dev_node(norm_path) {
             return Err(Errno::Eexist);
         }
         self.overlay.mkdir(norm_path, mode)
@@ -360,7 +383,7 @@ impl Vfs {
         if self.binds.matches(link_norm) {
             return self.binds.symlink_path(target, link_norm);
         }
-        if DevFs::is_builtin(link_norm) {
+        if self.is_dev_node(link_norm) {
             return Err(Errno::Eexist);
         }
         self.overlay.symlink(target, link_norm)
@@ -381,7 +404,7 @@ impl Vfs {
             (true, false) | (false, true) => return Err(Errno::Exdev),
             (false, false) => {}
         }
-        if DevFs::is_builtin(old_norm) || DevFs::is_builtin(new_norm) {
+        if self.is_dev_node(old_norm) || self.is_dev_node(new_norm) {
             return Err(Errno::Eperm);
         }
         self.overlay.link(old_norm, new_norm)
@@ -392,7 +415,7 @@ impl Vfs {
         if self.binds.matches(norm_path) {
             return self.binds.chmod_path(norm_path, true);
         }
-        if DevFs::is_builtin(norm_path) {
+        if self.is_dev_node(norm_path) {
             return Ok(());
         }
         self.overlay.chmod(norm_path, new_mode)
@@ -408,7 +431,7 @@ impl Vfs {
         if self.binds.matches(norm_path) {
             return self.binds.chmod_path(norm_path, false);
         }
-        if DevFs::is_builtin(norm_path) {
+        if self.is_dev_node(norm_path) {
             return Ok(());
         }
         self.overlay.set_times(norm_path, atime, mtime)
@@ -440,8 +463,14 @@ impl Vfs {
         if self.binds.matches(norm_path) {
             return self.binds.readdir_path(norm_path);
         }
+        if self.pts.slave_index(norm_path).is_some() {
+            return Err(Errno::Enotdir);
+        }
         if DevFs::is_builtin(norm_path) {
             let mut entries = DevFs::readdir(norm_path)?;
+            if norm_path == "/dev/pts" {
+                entries.extend(self.pts.entries());
+            }
             for extra in self.overlay.direct_children(norm_path) {
                 if !entries.iter().any(|e| e.name == extra.name) {
                     entries.push(extra);

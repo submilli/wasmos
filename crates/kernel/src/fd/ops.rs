@@ -13,7 +13,8 @@ use wasmos_abi::wire::{DirEntry, KStat};
 use crate::budget::BudgetGuard;
 use crate::event::{EpollInstance, WaitQueue};
 use crate::state::KernelState;
-use crate::vfs::CharDevice;
+use crate::tty::pty::{PTY_HUNG_UP_EVENTS, PtyPair};
+use crate::vfs::{CharDevice, pts_stat};
 
 const SYNTHETIC_MTIME_SEC: i64 = 1_700_000_000;
 
@@ -30,6 +31,10 @@ pub enum OpenFileKind {
     StderrCapture,
     Tty,
     CharDev(CharDevice),
+    /// The master of pseudo-terminal pair `n` (`tty/pty.rs`).
+    PtyMaster(u32),
+    /// The slave of pair `n`, `/dev/pts/<n>`.
+    PtySlave(u32),
     PipeRead(u32),
     PipeWrite(u32),
     PipeRdWr(u32),
@@ -74,6 +79,9 @@ impl OpenFileKind {
             Self::CharDev(CharDevice::Zero) => "/dev/zero".to_string(),
             Self::CharDev(CharDevice::Full) => "/dev/full".to_string(),
             Self::CharDev(CharDevice::Urandom) => "/dev/urandom".to_string(),
+            Self::CharDev(CharDevice::CurrentTty) => "/dev/tty".to_string(),
+            Self::CharDev(CharDevice::Ptmx) | Self::PtyMaster(_) => "/dev/ptmx".to_string(),
+            Self::CharDev(CharDevice::PtySlave(n)) | Self::PtySlave(n) => format!("/dev/pts/{n}"),
             Self::StdinPipe | Self::StdoutCapture | Self::StderrCapture => "pipe:[0]".to_string(),
             Self::PipeRead(id) | Self::PipeWrite(id) | Self::PipeRdWr(id) => format!("pipe:[{id}]"),
             Self::Socket(id) => format!("socket:[{id}]"),
@@ -158,6 +166,8 @@ impl FdOps for OpenFileKind {
                 }
                 ev
             }
+            Self::PtyMaster(idx) => kernel.ptys.get(*idx).map_or(POLLERR | POLLHUP, PtyPair::master_poll),
+            Self::PtySlave(idx) => kernel.ptys.get(*idx).map_or(PTY_HUNG_UP_EVENTS, PtyPair::slave_poll),
             Self::PipeRead(id) => {
                 let mut ev = 0_u32;
                 if let Some(pipe) = kernel.pipes.get(id) {
@@ -255,13 +265,16 @@ impl FdOps for OpenFileKind {
 
     fn fstat(&self, kernel: &KernelState) -> Result<KStat, Errno> {
         match self {
+            // `/dev/pts/0`'s node, so `ttyname` finds the console by comparing the two.
             Self::Tty | Self::CharDev(CharDevice::Tty) => Ok(KStat::synthetic(
-                3,
+                38,
                 S_IFCHR | 0o620,
                 0,
                 CharDevice::Tty.rdev(),
                 SYNTHETIC_MTIME_SEC,
             )),
+            Self::PtySlave(idx) | Self::CharDev(CharDevice::PtySlave(idx)) => Ok(pts_stat(*idx)),
+            Self::PtyMaster(_) => Ok(KStat::synthetic(44, S_IFCHR | 0o666, 0, CharDevice::Ptmx.rdev(), SYNTHETIC_MTIME_SEC)),
             Self::CharDev(dev) => Ok(KStat::synthetic(
                 4,
                 S_IFCHR | 0o666,
@@ -305,6 +318,8 @@ impl FdOps for OpenFileKind {
     fn readable_bytes(&self, kernel: &KernelState) -> Option<usize> {
         match self {
             Self::Tty | Self::CharDev(CharDevice::Tty) => Some(kernel.tty.readable_len()),
+            Self::PtyMaster(idx) => Some(kernel.ptys.get(*idx).map_or(0, PtyPair::master_readable_len)),
+            Self::PtySlave(idx) => Some(kernel.ptys.get(*idx).map_or(0, |p| p.term.readable_len())),
             Self::PipeRead(id) | Self::PipeRdWr(id) => {
                 Some(kernel.pipes.get(id).map_or(0, |p| p.buf.len()))
             }

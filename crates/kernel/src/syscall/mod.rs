@@ -41,6 +41,10 @@ mod fork_fb_tests;
 #[cfg(test)]
 mod fork_refusal_tests;
 #[cfg(test)]
+mod pty_session_tests;
+#[cfg(test)]
+mod pty_tests;
+#[cfg(test)]
 mod signal_complete_tests;
 #[cfg(test)]
 mod thread_exit_tests;
