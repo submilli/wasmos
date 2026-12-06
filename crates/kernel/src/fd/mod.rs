@@ -78,6 +78,7 @@ impl KernelState {
                 wq,
                 pos_owner: None,
                 pos_wq: WaitQueue::new(),
+                ino: 0,
             },
         );
         id

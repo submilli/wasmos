@@ -32,6 +32,14 @@ impl KernelState {
         }
     }
 
+    /// Records the host inode of the file descriptor `fd` of the active process just opened.
+    pub fn note_open_ino(&mut self, fd: i32, ino: u64) {
+        let ofd_id = self.active_proc().ok().and_then(|p| p.fds.get(&fd)).map(|e| e.ofd_id);
+        if let Some(ofd) = ofd_id.and_then(|id| self.open_files.get_mut(&id)) {
+            ofd.ino = ino;
+        }
+    }
+
     /// `RENAME_EXCHANGE` of `a` and `b`: descriptions under one now name the same place under
     /// the other.
     pub fn swap_vfs_paths(&mut self, a: &str, b: &str) {

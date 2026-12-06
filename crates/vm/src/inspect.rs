@@ -119,6 +119,8 @@ impl WasmOs {
         let argv_owned = vec![exe_path.to_string()];
         let empty_view = ProcView {
             current_pid: 1,
+            current_tid: 1,
+            mounts: Default::default(),
             vcpu_count: self.vcpus.max(1),
             mem_total_bytes: self.budget.limit(),
             mem_used_bytes: 0,

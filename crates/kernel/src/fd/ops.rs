@@ -114,6 +114,9 @@ pub struct OpenFileDesc {
     pub wq: WaitQueue,
     pub pos_owner: Option<i32>,
     pub pos_wq: WaitQueue,
+    /// The inode of a bind-mounted file when it was opened (0 if not known), so
+    /// `/proc/<pid>/fdinfo` can name it without asking the host.
+    pub ino: u64,
 }
 
 /// Per-process file descriptor table slot.

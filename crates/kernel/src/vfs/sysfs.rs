@@ -216,6 +216,8 @@ mod tests {
     fn view_with_cpus(vcpu_count: usize) -> ProcView {
         ProcView {
             current_pid: 1,
+            current_tid: 1,
+            mounts: Default::default(),
             vcpu_count,
             mem_total_bytes: 64 << 20,
             mem_used_bytes: 0,

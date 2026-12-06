@@ -4,12 +4,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use wasmos_abi::linux::{DT_CHR, DT_DIR, DT_LNK, DT_REG, S_IFCHR, S_IFDIR, S_IFLNK, S_IFREG};
 use wasmos_abi::wire::{DirEntry, KStat};
 use wasmos_abi::{Errno, RV64_ISA};
 
 use super::path::{hash_ino, read_slice_at};
+use super::mounts::{MountEntry, render_mounts};
 use crate::dyncall_counts::DyncallCounts;
 
 #[path = "proc_pid.rs"]
@@ -49,6 +51,19 @@ impl CharDevice {
     }
 }
 
+/// What `/proc/<pid>/fdinfo/<fd>` shows of one descriptor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FdInfo {
+    pub fd: i32,
+    pub pos: u64,
+    /// Status flags, `O_CLOEXEC` included when the descriptor has it.
+    pub flags: i32,
+    pub mnt_id: u32,
+    pub ino: u64,
+    /// Lines of the descriptor's type (`eventfd-count`), each ending in a newline.
+    pub extra: String,
+}
+
 /// Snapshot of one process for `/proc` synthesis.
 #[derive(Clone, Debug)]
 pub struct ProcEntrySnapshot {
@@ -67,6 +82,8 @@ pub struct ProcEntrySnapshot {
     pub num_threads: usize,
     /// Each open descriptor with the target of its `/proc/<pid>/fd/<n>` link.
     pub fds: Vec<(i32, String)>,
+    /// `/proc/<pid>/fdinfo/<n>` of each open descriptor, in descriptor order.
+    pub fdinfo: Vec<FdInfo>,
     /// `/proc/<pid>/dyncall` (`docs/abi.md` §12.7).
     pub dyncall: DyncallCounts,
     pub utime_ticks: u64,
@@ -93,6 +110,8 @@ impl ProcEntrySnapshot {
 #[derive(Clone, Debug)]
 pub struct ProcView {
     pub current_pid: i32,
+    /// The calling thread, which `/proc/thread-self` names (its process's PID when it has none).
+    pub current_tid: i32,
     pub vcpu_count: usize,
     pub mem_total_bytes: u64,
     pub mem_used_bytes: u64,
@@ -103,6 +122,8 @@ pub struct ProcView {
     pub pids_max_events: u64,
     pub uptime_secs: u64,
     pub procs: BTreeMap<i32, ProcEntrySnapshot>,
+    /// The mount table (`mountinfo`, `/proc/mounts`).
+    pub mounts: Arc<[MountEntry]>,
 }
 
 /// One block per vCPU. The `isa` line is the RV64 instruction set executable memory runs
@@ -285,6 +306,9 @@ impl ProcFs {
         if norm_path == "/proc/self" {
             return Some(format!("/proc/{}", view.current_pid));
         }
+        if norm_path == "/proc/thread-self" {
+            return Some(format!("/proc/{}/task/{}", view.current_pid, view.current_tid));
+        }
         let rest = norm_path.strip_prefix("/proc/")?;
         let mut comps = rest.split('/');
         let pid = comps.next()?.parse::<i32>().ok()?;
@@ -348,7 +372,7 @@ impl ProcFs {
                 de(3, DT_REG, "mounts"), de(4, DT_REG, "meminfo"), de(5, DT_REG, "cpuinfo"),
                 de(6, DT_REG, "uptime"), de(7, DT_REG, "version"), de(8, DT_REG, "stat"),
                 de(9, DT_REG, "filesystems"), de(10, DT_DIR, "net"), de(16, DT_REG, "loadavg"),
-                de(17, DT_DIR, "sys"),
+                de(17, DT_DIR, "sys"), de(27, DT_LNK, "thread-self"),
             ];
             for &pid in view.procs.keys() {
                 let ino = u64::try_from(pid.max(1)).unwrap_or(100).saturating_add(1000);
@@ -363,13 +387,14 @@ impl ProcFs {
         let parts: Vec<&str> = rest.split('/').collect();
         let pid = parts.first().copied().ok_or(Errno::Enoent)?.parse::<i32>().map_err(|_| Errno::Enoent)?;
         let proc_info = view.procs.get(&pid).ok_or(Errno::Enoent)?;
-        pid::lookup(pid, proc_info, &parts)
+        pid::lookup(pid, proc_info, &parts, view)
     }
 
     fn lookup_system(norm_path: &str, view: &ProcView) -> Option<ProcNode> {
         let file = |b: &[u8]| Some(ProcNode::File(b.to_vec()));
         match norm_path {
             "/proc/self" => Some(ProcNode::Symlink(view.current_pid.to_string())),
+            "/proc/thread-self" => Some(ProcNode::Symlink(format!("{}/task/{}", view.current_pid, view.current_tid))),
             "/proc/net" => Some(ProcNode::Dir(vec![
                 de(10, DT_DIR, "."), de(1, DT_DIR, ".."), de(11, DT_REG, "dev"),
                 de(12, DT_REG, "tcp"), de(13, DT_REG, "udp"), de(14, DT_REG, "route"),
@@ -380,7 +405,7 @@ impl ProcFs {
             "/proc/net/udp" => file(b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"),
             "/proc/net/route" => file(b"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\neth0\t00000000\t0202000A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"),
             "/proc/net/if_inet6" => file(b"00000000000000000000000000000001 01 80 10 80       lo\n"),
-            "/proc/mounts" => file(b"rootfs / rootfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\ndevtmpfs /dev devtmpfs rw 0 0\nsysfs /sys sysfs ro,nosuid,nodev,noexec 0 0\ncgroup2 /sys/fs/cgroup cgroup2 ro,nosuid,nodev,noexec 0 0\n"),
+            "/proc/mounts" => Some(ProcNode::File(render_mounts(&view.mounts))),
             "/proc/filesystems" => file(b"nodev\trootfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tsysfs\nnodev\tcgroup2\n"),
             "/proc/version" => file(b"Linux version 6.12.0-submilli (wasmos@submilli) #1 SMP PREEMPT_DYNAMIC\n"),
             "/proc/uptime" => Some(ProcNode::File(format!("{}.00 0.00\n", view.uptime_secs).into_bytes())),

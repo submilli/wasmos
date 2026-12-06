@@ -126,6 +126,12 @@ impl BindTable {
         self.binds.is_empty()
     }
 
+    /// The host bind mounts, deepest mount point first.
+    #[must_use]
+    pub fn bind_mounts(&self) -> &[BindMount] {
+        &self.binds
+    }
+
     pub(crate) fn add_mount(&mut self, guest_prefix: String, host_root: PathBuf, read_only: bool) {
         let host_root = self.host_fs.canonicalize(&host_root).unwrap_or(host_root);
         self.add_canonical_mount(guest_prefix, host_root, read_only);

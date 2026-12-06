@@ -2,8 +2,16 @@
 
 use std::collections::BTreeMap;
 
+use wasmos_abi::linux::{O_CLOEXEC, O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC};
+
+use super::ops::{FdEntry, FdOps, OpenFileKind};
 use crate::state::{KernelState, ProcessEntry, ThreadState, ZombieChild};
-use crate::vfs::{ProcEntrySnapshot, ProcView};
+use crate::vfs::mounts::{ANON_MOUNT_ID, PIPEFS_MOUNT_ID, SOCKFS_MOUNT_ID};
+use crate::vfs::{FdInfo, ProcEntrySnapshot, ProcView};
+
+/// Open flags that only matter while opening: a description does not keep them (Linux's
+/// `f_flags` drops them too).
+const OPEN_ONLY_FLAGS: i32 = O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC;
 
 impl KernelState {
     pub fn build_proc_view(&self) -> ProcView {
@@ -37,6 +45,7 @@ impl KernelState {
                     tasks: p.threads.iter().map(|&tid| (tid, self.task_state(p, tid))).collect(),
                     children: self.children_of(pid),
                     fds: super::ops::proc_fd_links(&self.open_files, &p.fds),
+                    fdinfo: p.fds.iter().map(|(&fd, e)| self.fd_info(fd, *e)).collect(),
                     dyncall: p.dyncall_counts,
                     utime_ticks: to_ticks(u_ns),
                     stime_ticks: to_ticks(s_ns),
@@ -49,8 +58,13 @@ impl KernelState {
         for (&pid, z) in &self.zombies {
             procs.entry(pid).or_insert_with(|| zombie_snapshot(pid, z));
         }
+        let current_tid = Some(self.current_tid)
+            .filter(|t| self.threads.get(t).is_some_and(|th| th.pid == current_pid))
+            .unwrap_or(current_pid);
         ProcView {
             current_pid,
+            current_tid,
+            mounts: self.vfs.mounts(),
             vcpu_count: self.vcpu_count.max(1),
             mem_total_bytes: self.budget.limit(),
             mem_used_bytes: self.budget.used(),
@@ -62,6 +76,44 @@ impl KernelState {
             uptime_secs: self.clock.monotonic_elapsed().as_secs(),
             procs,
         }
+    }
+
+    /// `/proc/<pid>/fdinfo/<fd>` of descriptor `fd`. Nothing here touches the host: the inode
+    /// of a bind-mounted file is the one recorded when it was opened.
+    fn fd_info(&self, fd: i32, e: FdEntry) -> FdInfo {
+        let Some(ofd) = self.open_files.get(&e.ofd_id) else {
+            return FdInfo { fd, ..FdInfo::default() };
+        };
+        let cloexec = if e.cloexec { O_CLOEXEC } else { 0 };
+        let flags = (ofd.status_flags & !OPEN_ONLY_FLAGS) | cloexec;
+        let (pos, mnt_id, ino) = match &ofd.kind {
+            OpenFileKind::VfsFile { path, offset, .. } => {
+                (*offset, self.vfs.mount_id_of(path), self.vfs.ino_without_view(path, ofd.ino))
+            }
+            kind => {
+                let link = kind.proc_link();
+                let mnt_id = if link.starts_with('/') {
+                    self.vfs.mount_id_of(&link)
+                } else if link.starts_with("pipe:") {
+                    PIPEFS_MOUNT_ID
+                } else if link.starts_with("socket:") {
+                    SOCKFS_MOUNT_ID
+                } else {
+                    ANON_MOUNT_ID
+                };
+                (0, mnt_id, kind.fstat(self).map_or(0, |st| st.ino))
+            }
+        };
+        let extra = match &ofd.kind {
+            OpenFileKind::EventFd(id) => self
+                .net
+                .eventfds
+                .get(id)
+                .map(|efd| format!("eventfd-count: {:16x}\n", efd.counter))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        FdInfo { fd, pos, flags, mnt_id, ino, extra }
     }
 
     /// PIDs whose parent is `pid`, zombies included until they are reaped, in order.
@@ -109,6 +161,7 @@ fn zombie_snapshot(pid: i32, z: &ZombieChild) -> ProcEntrySnapshot {
         vm_rss_bytes: 0,
         num_threads: 1,
         fds: Vec::new(),
+        fdinfo: Vec::new(),
         dyncall: crate::dyncall_counts::DyncallCounts::default(),
         utime_ticks: to_ticks(z.usage.cpu_user_ns),
         stime_ticks: to_ticks(z.usage.cpu_sys_ns),

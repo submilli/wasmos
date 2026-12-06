@@ -74,6 +74,7 @@ impl BindTable {
         Ok(HostFsResult::OpenBind {
             norm_path: b.guest_path,
             is_dir,
+            ino: st.ino,
         })
     }
 

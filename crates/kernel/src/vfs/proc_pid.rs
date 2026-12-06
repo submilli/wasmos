@@ -5,12 +5,12 @@
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{DT_DIR, DT_LNK, DT_REG};
 
-use super::{ProcEntrySnapshot, ProcNode, de, join_nul};
+use super::super::mounts::render_mountinfo;
+use super::{FdInfo, ProcEntrySnapshot, ProcNode, ProcView, de, join_nul};
 
 /// The link `ns/pid` names: Linux's initial PID namespace, which every process of an OS shares.
 const PID_NAMESPACE: &str = "pid:[4026531836]";
 
-const MOUNTINFO: &[u8] = b"1 1 0:1 / / rw - rootfs rootfs rw\n2 1 0:2 / /proc rw,nosuid,nodev,noexec - proc proc rw\n3 1 0:3 / /dev rw - devtmpfs devtmpfs rw\n4 1 0:4 / /sys ro,nosuid,nodev,noexec - sysfs sysfs ro\n5 4 0:5 / /sys/fs/cgroup ro,nosuid,nodev,noexec - cgroup2 cgroup2 ro\n";
 
 /// `stat` of the process (`id` its PID) or of one of its threads (`id` the TID).
 fn stat(id: i32, state: char, p: &ProcEntrySnapshot) -> ProcNode {
@@ -66,11 +66,44 @@ fn children(tid: i32, p: &ProcEntrySnapshot) -> ProcNode {
     ProcNode::File(out.into_bytes())
 }
 
+/// `fdinfo/<fd>`: Linux's lines, `flags` in octal with a leading 0.
+fn fdinfo(info: &FdInfo) -> ProcNode {
+    let flags = u32::from_ne_bytes(info.flags.to_ne_bytes());
+    ProcNode::File(
+        format!("pos:\t{}\nflags:\t0{flags:o}\nmnt_id:\t{}\nino:\t{}\n{}", info.pos, info.mnt_id, info.ino, info.extra)
+            .into_bytes(),
+    )
+}
+
+/// `fd/…` and `fdinfo/…`, of a process and of each of its threads alike.
+fn fd_entries(p: &ProcEntrySnapshot, rest: &[&str]) -> Option<Result<ProcNode, Errno>> {
+    let listing = |dtype| {
+        let mut entries = vec![de(1, DT_DIR, "."), de(1, DT_DIR, "..")];
+        for &(fd, _) in &p.fds {
+            let ino = u64::try_from(fd.max(0)).unwrap_or(0).saturating_add(10);
+            entries.push(de(ino, dtype, fd.to_string()));
+        }
+        Ok(ProcNode::Dir(entries))
+    };
+    let parse = |fd: &str| fd.parse::<i32>().map_err(|_| Errno::Enoent);
+    Some(match rest {
+        ["fd"] => listing(DT_LNK),
+        ["fdinfo"] => listing(DT_REG),
+        ["fd", fd] => parse(fd).and_then(|fd| p.fd_link(fd).map(|t| ProcNode::Symlink(t.to_string())).ok_or(Errno::Enoent)),
+        ["fdinfo", fd] => parse(fd).and_then(|fd| p.fdinfo.iter().find(|i| i.fd == fd).map(fdinfo).ok_or(Errno::Enoent)),
+        _ => return None,
+    })
+}
+
 fn task(tid: i32, state: char, p: &ProcEntrySnapshot, rest: &[&str]) -> Result<ProcNode, Errno> {
+    if let Some(node) = fd_entries(p, rest) {
+        return node;
+    }
     match rest {
         [] => Ok(ProcNode::Dir(vec![
             de(1, DT_DIR, "."), de(1, DT_DIR, ".."), de(2, DT_REG, "stat"),
             de(3, DT_REG, "status"), de(4, DT_REG, "comm"), de(5, DT_REG, "children"),
+            de(6, DT_DIR, "fd"), de(7, DT_DIR, "fdinfo"),
         ])),
         ["stat"] => Ok(stat(tid, state, p)),
         ["status"] => Ok(status(tid, state, p)),
@@ -81,7 +114,10 @@ fn task(tid: i32, state: char, p: &ProcEntrySnapshot, rest: &[&str]) -> Result<P
 }
 
 /// The node at `/proc/<pid>/<parts[1..]>` (`parts[0]` is the PID).
-pub(super) fn lookup(pid: i32, p: &ProcEntrySnapshot, parts: &[&str]) -> Result<ProcNode, Errno> {
+pub(super) fn lookup(pid: i32, p: &ProcEntrySnapshot, parts: &[&str], view: &ProcView) -> Result<ProcNode, Errno> {
+    if let Some(node) = parts.get(1..).and_then(|rest| fd_entries(p, rest)) {
+        return node;
+    }
     match parts {
         [_] => Ok(ProcNode::Dir(vec![
             de(1, DT_DIR, "."), de(1, DT_DIR, ".."), de(2, DT_REG, "stat"),
@@ -89,10 +125,10 @@ pub(super) fn lookup(pid: i32, p: &ProcEntrySnapshot, parts: &[&str]) -> Result<
             de(6, DT_LNK, "exe"), de(7, DT_LNK, "cwd"), de(8, DT_DIR, "fd"),
             de(9, DT_REG, "environ"), de(10, DT_REG, "statm"), de(11, DT_REG, "cgroup"),
             de(12, DT_REG, "mountinfo"), de(13, DT_REG, "dyncall"), de(14, DT_DIR, "task"),
-            de(15, DT_DIR, "ns"),
+            de(15, DT_DIR, "ns"), de(16, DT_DIR, "fdinfo"),
         ])),
         [_, "cgroup"] => Ok(ProcNode::File(b"0::/\n".to_vec())),
-        [_, "mountinfo"] => Ok(ProcNode::File(MOUNTINFO.to_vec())),
+        [_, "mountinfo"] => Ok(ProcNode::File(render_mountinfo(&view.mounts))),
         [_, "dyncall"] => Ok(ProcNode::File(p.dyncall.render().into_bytes())),
         [_, "comm"] => Ok(ProcNode::File(format!("{}\n", p.comm).into_bytes())),
         [_, "cmdline"] => Ok(join_nul(&p.argv)),
@@ -106,18 +142,6 @@ pub(super) fn lookup(pid: i32, p: &ProcEntrySnapshot, parts: &[&str]) -> Result<
         [_, "status"] => Ok(status(pid, p.state, p)),
         [_, "exe"] => Ok(ProcNode::Symlink(p.exe.clone())),
         [_, "cwd"] => Ok(ProcNode::Symlink(p.cwd.clone())),
-        [_, "fd"] => {
-            let mut entries = vec![de(1, DT_DIR, "."), de(1, DT_DIR, "..")];
-            for &(fd, _) in &p.fds {
-                let ino = u64::try_from(fd.max(0)).unwrap_or(0).saturating_add(10);
-                entries.push(de(ino, DT_LNK, fd.to_string()));
-            }
-            Ok(ProcNode::Dir(entries))
-        }
-        [_, "fd", fd] => {
-            let fd = fd.parse::<i32>().map_err(|_| Errno::Enoent)?;
-            p.fd_link(fd).map(|t| ProcNode::Symlink(t.to_string())).ok_or(Errno::Enoent)
-        }
         [_, "ns"] => Ok(ProcNode::Dir(vec![de(1, DT_DIR, "."), de(1, DT_DIR, ".."), de(2, DT_LNK, "pid")])),
         [_, "ns", "pid"] => Ok(ProcNode::Symlink(PID_NAMESPACE.to_string())),
         [_, "task"] => {

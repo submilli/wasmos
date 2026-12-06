@@ -41,6 +41,8 @@ mod cputime_tests;
 #[cfg(test)]
 mod dlopen_name_tests;
 #[cfg(test)]
+mod fdinfo_tests;
+#[cfg(test)]
 mod fork_fb_tests;
 #[cfg(test)]
 mod fork_refusal_tests;

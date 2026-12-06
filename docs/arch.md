@@ -964,6 +964,8 @@ The namespace is the image's root on the overlay tmpfs, with `/proc`, `/sys`, `/
 
 - `sendfile` and `copy_file_range` copy through a kernel buffer of at most 1 MiB per call (`crates/kernel/src/syscall/copy.rs`). A call keeps no state across blocking: no offset moves until the destination has taken the bytes, so a call that blocks on a full pipe or socket reads again when it resumes, and at most one host operation runs per call (a read of a bind-mounted source, a write to a bind-mounted destination, or both in one step). Positions follow Linux: a given offset is read and updated and the description's position left alone; otherwise the description's position moves.
 
+- The mount table (`crates/kernel/src/vfs/mounts.rs`) has fixed IDs for the in-memory filesystems (1 `/`, 2 `/proc`, 3 `/dev`, 4 `/sys`, 5 `/sys/fs/cgroup`, 6 `/dev/pts`), unlisted ones for pipes, sockets and anonymous inodes (7 to 9, as Linux's `pipefs`, `sockfs` and `anon_inodefs`), and host bind mounts from 10, shortest mount point first. `/proc/<pid>/mountinfo` and `/proc/mounts` are rendered from it, and `/proc/<pid>/fdinfo/<fd>` names a descriptor's mount by the same ID, so a program can tell which filesystem a descriptor is on (openclaw's proc-safe opens `/proc` and checks its mount has no `hidepid=`). `fdinfo` is listed, like `fd`, under `/proc/<pid>`, `/proc/self`, `/proc/thread-self` and `/proc/<pid>/task/<tid>`. It is computed in the `/proc` snapshot without touching the host: the inode of a bind-mounted file is the one `open` saw.
+
 ## 13. The host daemon and multiple OSes
 
 ### 13.1 Sharing

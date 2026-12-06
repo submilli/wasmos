@@ -12,6 +12,7 @@ pub mod bind_walk;
 pub mod dev_proc;
 pub mod devpts;
 pub mod host_fs;
+pub mod mounts;
 pub mod overlay;
 pub mod path;
 pub mod plan;
@@ -62,11 +63,12 @@ pub use self::async_op::{
 };
 pub use self::base::{BaseEntry, BaseImage};
 pub use self::bind::BindTable;
-pub use self::dev_proc::{CharDevice, DevFs, ProcEntrySnapshot, ProcFs, ProcNode, ProcView};
+pub use self::dev_proc::{CharDevice, DevFs, FdInfo, ProcEntrySnapshot, ProcFs, ProcNode, ProcView};
 pub use self::devpts::{DevPts, pts_stat};
 pub use self::host_fs::{
     BindMount, HostEntryKind, HostFile, HostFs, HostMetadata, ResolvedBind, StdHostFs,
 };
+pub use self::mounts::MountEntry;
 pub use self::overlay::{OverlayTmpFs, RenameMode, Renamed};
 pub use self::path::{MAX_SYMLINKS, join_clean, normalize_lexical, split_parent};
 pub use self::sysfs::{CPU_MAX_PERIOD_US, SysFs};
@@ -104,6 +106,7 @@ pub struct Vfs {
     overlay: OverlayTmpFs,
     binds: BindTable,
     pts: DevPts,
+    mounts: Arc<[MountEntry]>,
 }
 
 impl Vfs {
@@ -122,6 +125,7 @@ impl Vfs {
             overlay: OverlayTmpFs::from_base_image(base, Arc::clone(&budget)),
             binds: BindTable::new(host_fs, budget),
             pts: DevPts::default(),
+            mounts: mounts::build_table(&[]),
         }
     }
 
@@ -153,6 +157,7 @@ impl Vfs {
         let norm = normalize_lexical(guest_path);
         self.overlay.ensure_dir_chain(&norm);
         self.binds.add_mount(norm, host_root, read_only);
+        self.refresh_mounts();
     }
 
     pub fn add_canonical_bind_mount(
@@ -164,6 +169,7 @@ impl Vfs {
         let norm = normalize_lexical(guest_path);
         self.overlay.ensure_dir_chain(&norm);
         self.binds.add_canonical_mount(norm, canonical_host_root, read_only);
+        self.refresh_mounts();
     }
 
     pub fn lookup(&self, norm_path: &str, proc_view: &ProcView) -> Result<ResolvedTarget, Errno> {

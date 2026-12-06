@@ -171,6 +171,8 @@ pub enum HostFsResult {
     OpenBind {
         norm_path: String,
         is_dir: bool,
+        /// The file's inode as `stat` reports it, for `/proc/<pid>/fdinfo`.
+        ino: u64,
     },
     Unit,
 }

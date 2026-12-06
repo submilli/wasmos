@@ -101,13 +101,17 @@ pub fn sys_openat(
             ctx.kernel.clear_fs_async_tid(ctx.tid);
             return SyscallOutcome::err(e);
         }
-        AsyncFsStep::Ready(Ok(HostFsResult::OpenBind { norm_path, .. })) => {
-            return finish_open_kind(
+        AsyncFsStep::Ready(Ok(HostFsResult::OpenBind { norm_path, ino, .. })) => {
+            let out = finish_open_kind(
                 ctx,
                 OpenFileKind::VfsFile { path: norm_path, offset: 0, dir_index: 0, dir_snapshot: None },
                 flags,
                 cloexec,
             );
+            if let SyscallOutcome::Done(fd) = out {
+                ctx.kernel.note_open_ino(i32::try_from(fd).unwrap_or(-1), ino);
+            }
+            return out;
         }
         AsyncFsStep::Ready(Ok(HostFsResult::Resolved(n))) => n,
         AsyncFsStep::Ready(Ok(_)) => {

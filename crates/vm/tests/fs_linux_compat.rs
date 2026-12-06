@@ -1,6 +1,6 @@
 //! Filesystem syscalls end to end with hand-written programs, on the overlay and on a host bind
 //! mount, whose operations run off the kernel lock: `renameat2` flags (`docs/arch.md` §12.5) and
-//! `sendfile` / `copy_file_range`.
+//! `sendfile` / `copy_file_range`, and `/proc/self/fdinfo` against `/proc/self/mountinfo`.
 
 #![allow(clippy::panic)]
 
@@ -138,5 +138,55 @@ fn sendfile_and_copy_file_range_across_a_bind_mount_in_chunks() {
     assert_eq!(decode_i64s(&out.stdout), vec![1 << 20, len - (1 << 20), 0, len, 100, 10, einval]);
     assert_eq!(std::fs::read(dir.join("dst")).ok(), Some(data.clone()));
     assert_eq!(std::fs::read(dir.join("out")).ok(), data.get(1..11).map(<[u8]>::to_vec));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Opens `path`, reads up to 4 KiB of it into `buf`, writes what it read to stdout, closes it.
+fn cat(p: &mut WasmProg, path: i64, buf: i64) {
+    let fd = open_fd(p, path, linux::O_RDONLY);
+    let n = p.local_i64();
+    p.sys("SYS_read", &[Arg::WrapLocalI64(fd), Arg::I64(buf), Arg::I64(4096)]);
+    p.local_set(n);
+    p.sys("SYS_write", &[Arg::I32(1), Arg::I64(buf), Arg::LocalI64(n)]);
+    p.drop_top();
+    p.sys("SYS_close", &[Arg::WrapLocalI64(fd)]);
+    p.drop_top();
+}
+
+#[test]
+fn fdinfo_of_an_open_proc_directory_names_the_proc_mount_in_mountinfo() {
+    let dir = std::env::temp_dir().join(format!("wasmos-e2e-fdinfo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(std::fs::create_dir_all(&dir).is_ok());
+    let mut p = WasmProg::new().with_mem_pages(4);
+    let buf = p.scratch(4096);
+    let (proc_dir, info, mounts) = (p.cstr("/proc"), p.cstr("/proc/self/fdinfo/3"), p.cstr("/proc/self/mountinfo"));
+    let _ = open_fd(&mut p, proc_dir, linux::O_RDONLY | linux::O_DIRECTORY | linux::O_CLOEXEC);
+    cat(&mut p, info, buf);
+    cat(&mut p, mounts, buf);
+
+    let binds = vec![BindMount { guest_prefix: "/w".into(), host_root: dir.clone(), read_only: false }];
+    let out = support::run_wasm_with_env(
+        &p.finish(),
+        BaseImage::new(),
+        binds,
+        NetworkConfig::default(),
+        vec!["/bin/test".to_string()],
+        Vec::new(),
+    );
+    assert_eq!(out.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mnt_id = text
+        .lines()
+        .find_map(|l| l.strip_prefix("mnt_id:\t"))
+        .unwrap_or_else(|| panic!("no mnt_id in {text}"));
+    let line = text
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some(mnt_id) && l.contains(" - "))
+        .unwrap_or_else(|| panic!("mount {mnt_id} not in mountinfo: {text}"));
+    let f: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!((f.get(4).copied(), f.get(7).copied()), (Some("/proc"), Some("proc")), "{line}");
+    assert!(!line.contains("hidepid"), "{line}");
+    assert!(text.lines().any(|l| l.contains(" /w rw - hostfs ")), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }

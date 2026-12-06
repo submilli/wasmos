@@ -37,6 +37,8 @@ impl Drop for TempDirGuard {
 fn empty_proc_view() -> ProcView {
     ProcView {
         current_pid: 1,
+        current_tid: 1,
+        mounts: Default::default(),
         vcpu_count: 1,
         mem_total_bytes: 64 << 20,
         mem_used_bytes: 0,
@@ -264,6 +266,7 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
             vm_rss_bytes: 131_072,
             num_threads: 2,
             fds: vec![(0, "/dev/pts/0".into()), (1, "pipe:[3]".into()), (5, "/usr/bin/app".into())],
+            fdinfo: Vec::new(),
             dyncall: crate::dyncall_counts::DyncallCounts {
                 entries: 3,
                 instructions: 1000,
@@ -281,6 +284,8 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
     );
     let view = ProcView {
         current_pid: 42,
+        current_tid: 42,
+        mounts: Default::default(),
         vcpu_count: 1,
         mem_total_bytes: 64 << 20, // 65536 kB
         mem_used_bytes: 16 << 20,  // 16384 kB -> 49152 kB free

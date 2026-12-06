@@ -21,6 +21,7 @@ fn view() -> ProcView {
         vm_rss_bytes: 1 << 20,
         num_threads: tasks.len(),
         fds: Vec::new(),
+        fdinfo: Vec::new(),
         dyncall: crate::dyncall_counts::DyncallCounts::default(),
         utime_ticks: 0,
         stime_ticks: 0,
@@ -35,6 +36,8 @@ fn view() -> ProcView {
     procs.insert(8, proc(8, 7, vec![(8, 'S')], Vec::new()));
     ProcView {
         current_pid: 7,
+        current_tid: 7,
+        mounts: Default::default(),
         vcpu_count: 1,
         mem_total_bytes: 64 << 20,
         mem_used_bytes: 0,
