@@ -148,7 +148,7 @@ A Wasm trap terminates the faulting process with a signal. The Wasm stack is gon
 
 A guest must not be able to overflow the host stack its fiber runs on (I1).
 
-Today each nested entry into Wasm from a host function resets the Wasm stack budget to a fresh 8 MiB, on the same 16 MiB fiber stack. Unbounded Wasm → host → Wasm recursion therefore runs off the end of the fiber stack and Wasmtime aborts the process **[E9]**. The kernel uses this same entry path today for the dynamic linker's host stubs and for signal handlers, so guest code can drive it.
+Today each nested entry into Wasm from a host function resets the Wasm stack budget to a fresh 128 MiB, on the same 256 MiB fiber stack. Unbounded Wasm → host → Wasm recursion therefore runs off the end of the fiber stack and Wasmtime aborts the process **[E9]**. The kernel uses this same entry path today for the dynamic linker's host stubs and for signal handlers, so guest code can drive it.
 
 The architecture requires:
 
@@ -787,7 +787,8 @@ ABI v2 compiles atomics to real Wasm atomic instructions on the unshared memory 
 ### 9.5 Stacks and thread-local storage
 
 - The C stack of a thread is guest memory allocated by libc with `mmap`, with a guard page that is enforced ([6.2](#62-page-protection)).
-- The Wasm value stack of a thread is its fiber stack on the host. Its size is a Host setting, 16 MiB by default, half of it for Wasm frames: 8 MiB, the stack Linux gives a program by default (`RLIMIT_STACK`), which programs such as Python size their recursion limits by. The host commits a fiber stack only as frames touch it, so a thread is charged to the budget a fixed estimate of what it uses, 4 MiB, or the whole stack if it is smaller.
+- The Wasm value stack of a thread is its fiber stack on the host. Its size is a Host setting, 256 MiB by default, half of it for Wasm frames: 128 MiB, sixteen times the stack Linux gives a program by default (`RLIMIT_STACK`, 8 MiB). On Linux a thread has one stack, and runtimes that check their own depth against it (V8, CPython) stop with an error before it runs out. Here the depth they can see is the C stack in guest memory, while the same frames also take Wasm stack, several times as much for code that keeps few locals in memory: V8's JSON parser in a Node.js worker with a 4 MiB stack needs more than 16 MiB of Wasm stack. The Wasm stack is therefore sized well past any C stack a guest sizes its checks by, so that such a check, not the end of the Wasm stack, is what stops the recursion.
+- The host commits a fiber stack only as frames touch it, so a thread is charged to the budget a fixed estimate of what it uses, 4 MiB, or the whole stack if it is smaller.
 - Thread-local storage uses the linker's TLS model: one TLS block per thread per module, initialised through `__wasm_init_tls`.
 
 ### 9.6 Limits

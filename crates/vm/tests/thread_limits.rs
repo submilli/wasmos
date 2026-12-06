@@ -400,7 +400,11 @@ fn host_fiber_stack_setting_is_validated_charged_and_released() {
 
     // 1. Live budget inspection: default Host uses DEFAULT_FIBER_STACK_SIZE; explicit 2 MiB Host
     //    charges >= 8 MiB for 4 live fibers and releases every byte once they exit.
-    assert_eq!(Host::new().unwrap_or_else(|e| panic!("{e:?}")).fiber_stack_size(), DEFAULT_FIBER_STACK_SIZE);
+    let default_host = Host::new().unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(default_host.fiber_stack_size(), DEFAULT_FIBER_STACK_SIZE);
+    // The Wasm stack outlasts any C stack a runtime sizes its depth checks by (arch.md §9.5):
+    // sixteen times Linux's 8 MiB `RLIMIT_STACK`.
+    assert!(default_host.max_wasm_stack() >= 16 * (8 << 20));
     let fiber_sz = 2 << 20;
     let host = Arc::new(Host::with_fiber_stack_size(fiber_sz).unwrap_or_else(|e| panic!("{e:?}")));
     assert_eq!(host.fiber_stack_size(), fiber_sz);

@@ -13,9 +13,16 @@ use crate::epoch::DEFAULT_EPOCH_TICK_INTERVAL;
 use crate::error::{GuestFault, KernelError};
 use crate::module_cache::DEFAULT_MODULE_CACHE_BYTES;
 
-/// Default host fiber stack size per guest thread (`16 MiB`: an `8 MiB` Wasm stack, Linux's
-/// default `RLIMIT_STACK`; `docs/arch.md` §9.5; `docs/arch-plan.md` M5-07).
-pub const DEFAULT_FIBER_STACK_SIZE: usize = 16 << 20;
+/// Default host fiber stack size per guest thread (`256 MiB`: a `128 MiB` Wasm stack;
+/// `docs/arch.md` §9.5; `docs/arch-plan.md` M5-07).
+///
+/// On Linux a thread has one stack, and a runtime that checks its own depth against that stack
+/// (V8, CPython) stops before it runs out. Here the depth such a runtime can see is the C stack
+/// in guest memory, while the frames themselves also take Wasm stack, several times as much for
+/// code that keeps few locals in memory. V8's JSON parser in a Node.js worker with a `4 MiB`
+/// stack needs more than `16 MiB` of it. The Wasm stack is therefore sized well past any C stack
+/// a guest sizes its checks by; the host commits it only as frames touch it.
+pub const DEFAULT_FIBER_STACK_SIZE: usize = 256 << 20;
 
 /// Most a fiber stack is charged against the OS budget (`4 MiB`; `docs/arch.md` §9.5). A fiber
 /// stack is a reservation the host commits only as frames touch it, so the charge is a fixed
