@@ -2,10 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-#[path = "wire_net.rs"]
-mod net;
-#[path = "wire_timer.rs"]
-mod timer;
+#[path = "wire_inotify.rs"] pub mod inotify;
+#[path = "wire_net.rs"] mod net;
+#[path = "wire_timer.rs"] mod timer;
 pub use self::net::{CMsgHdr, IfConf, IfReq, MMsgHdr, MsgHdr, SockAddrIn, SockAddrIn6, UCred};
 pub use self::timer::{ITimerSpec, ITimerVal, SigEvent};
 

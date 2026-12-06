@@ -6,6 +6,7 @@
 use wasmos_abi::Errno;
 
 use super::{AsyncFsStep, poll_pending_fs_op, run_host_fs_op};
+use crate::state::KernelState;
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
 use crate::vfs::{
     BindPathPlan, BindTable, BindWalkResult, HostFsResult, PathPlan, ProcFs, ResolvedTargetPath,
@@ -68,17 +69,25 @@ fn spawn_single_bind_target(
     })
 }
 
-fn finish_resolved_pair<B, L>(
+/// What a finished two-path bind operation reports, for inotify (`PairDone`).
+fn pair_done<D: FnOnce(&mut KernelState, &str, &str, bool)>(ctx: &mut SyscallCtx<'_>, res: HostFsResult, done: D) -> SyscallOutcome {
+    if let HostFsResult::PairDone { old, new, is_dir } = res {
+        done(ctx.kernel, &old, &new, is_dir);
+    }
+    SyscallOutcome::ok(0)
+}
+
+fn finish_resolved_pair<B, L, D>(
     ctx: &mut SyscallCtx<'_>,
     is_rename: bool,
-    old: ResolvedTargetPath,
-    new: ResolvedTargetPath,
-    bind_op: B,
+    (old, new): (ResolvedTargetPath, ResolvedTargetPath),
+    (bind_op, done): (B, D),
     local_op: L,
 ) -> SyscallOutcome
 where
-    B: Fn(&BindTable, &str, &str) -> Result<(), Errno> + Clone + Send + 'static,
+    B: Fn(&BindTable, &str, &str) -> Result<bool, Errno> + Clone + Send + 'static,
     L: FnOnce(&mut SyscallCtx<'_>, &str, &str) -> Result<i64, Errno>,
+    D: FnOnce(&mut KernelState, &str, &str, bool),
 {
     match (old, new) {
         (ResolvedTargetPath::Local(o), ResolvedTargetPath::Local(n)) => local_op(ctx, &o, &n).into(),
@@ -87,11 +96,11 @@ where
                 return SyscallOutcome::err(Errno::Enoent);
             };
             match run_host_fs_op(ctx, move || {
-                bind_op(&binds, &o, &n)?;
-                Ok(HostFsResult::Unit)
+                let is_dir = bind_op(&binds, &o, &n)?;
+                Ok(HostFsResult::PairDone { old: o, new: n, is_dir })
             }) {
                 AsyncFsStep::Blocked => SyscallOutcome::Block,
-                AsyncFsStep::Ready(Ok(_)) => SyscallOutcome::ok(0),
+                AsyncFsStep::Ready(Ok(res)) => pair_done(ctx, res, done),
                 AsyncFsStep::Ready(Err(e)) => SyscallOutcome::err(e),
             }
         }
@@ -117,22 +126,24 @@ where
     }
 }
 
-fn drive_two_path_result<B, L>(
+fn drive_two_path_result<B, L, D>(
     ctx: &mut SyscallCtx<'_>,
     is_rename: bool,
     mut res: HostFsResult,
-    bind_op: B,
+    (bind_op, done): (B, D),
     local_op: L,
 ) -> SyscallOutcome
 where
-    B: Fn(&BindTable, &str, &str) -> Result<(), Errno> + Clone + Send + 'static,
+    B: Fn(&BindTable, &str, &str) -> Result<bool, Errno> + Clone + Send + 'static,
     L: FnOnce(&mut SyscallCtx<'_>, &str, &str) -> Result<i64, Errno>,
+    D: FnOnce(&mut KernelState, &str, &str, bool),
 {
     loop {
         match res {
             HostFsResult::Unit => return SyscallOutcome::ok(0),
+            HostFsResult::PairDone { .. } => return pair_done(ctx, res, done),
             HostFsResult::TwoPathDone { old, new } => {
-                return finish_resolved_pair(ctx, is_rename, old, new, bind_op, local_op);
+                return finish_resolved_pair(ctx, is_rename, (old, new), (bind_op, done), local_op);
             }
             HostFsResult::TwoPathStep {
                 first_done,
@@ -195,25 +206,27 @@ where
 
 /// Dispatches a two-path bind/local operation (`renameat`, `linkat`), running pure `(Bind, Bind)`
 /// calls in a single off-thread step while handling arbitrary `..` / symlink escapes cleanly.
-pub fn dispatch_two_path_at<O, N, B, L>(
+/// `bind_op` returns whether it moved a directory; `bind_done` reports a finished bind operation
+/// to inotify, as `local_op` does for itself.
+pub fn dispatch_two_path_at<O, N, B, L, D>(
     ctx: &mut SyscallCtx<'_>,
     is_rename: bool,
-    plan_old: O,
-    plan_new: N,
-    bind_op: B,
+    (plan_old, plan_new): (O, N),
+    (bind_op, bind_done): (B, D),
     local_op: L,
 ) -> SyscallOutcome
 where
     O: FnOnce(&mut SyscallCtx<'_>) -> Result<PathPlan, Errno>,
     N: FnOnce(&mut SyscallCtx<'_>) -> Result<PathPlan, Errno>,
-    B: Fn(&BindTable, &str, &str) -> Result<(), Errno> + Clone + Send + 'static,
+    B: Fn(&BindTable, &str, &str) -> Result<bool, Errno> + Clone + Send + 'static,
     L: FnOnce(&mut SyscallCtx<'_>, &str, &str) -> Result<i64, Errno>,
+    D: FnOnce(&mut KernelState, &str, &str, bool),
 {
     if let Some(step) = poll_pending_fs_op(ctx) {
         return match step {
             AsyncFsStep::Blocked => SyscallOutcome::Block,
             AsyncFsStep::Ready(Ok(res)) => {
-                drive_two_path_result(ctx, is_rename, res, bind_op, local_op)
+                drive_two_path_result(ctx, is_rename, res, (bind_op, bind_done), local_op)
             }
             AsyncFsStep::Ready(Err(e)) => SyscallOutcome::err(e),
         };
@@ -264,8 +277,8 @@ where
                         symlinks_used,
                     }),
                     BindWalkResult::InBind(n_norm) => {
-                        bop(&binds, &o_norm, &n_norm)?;
-                        Ok(HostFsResult::Unit)
+                        let is_dir = bop(&binds, &o_norm, &n_norm)?;
+                        Ok(HostFsResult::PairDone { old: o_norm, new: n_norm, is_dir })
                     }
                 },
             })
@@ -281,7 +294,7 @@ where
     match step {
         AsyncFsStep::Blocked => SyscallOutcome::Block,
         AsyncFsStep::Ready(Ok(res)) => {
-            drive_two_path_result(ctx, is_rename, res, bind_op, local_op)
+            drive_two_path_result(ctx, is_rename, res, (bind_op, bind_done), local_op)
         }
         AsyncFsStep::Ready(Err(e)) => SyscallOutcome::err(e),
     }

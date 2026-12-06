@@ -371,7 +371,8 @@ fn step_spawn_open(
     let norm = match step {
         AsyncFsStep::Blocked => return SpawnActionStep::Blocked,
         AsyncFsStep::Ready(Err(e)) => return SpawnActionStep::Ready(Err(e)),
-        AsyncFsStep::Ready(Ok(HostFsResult::OpenBind { norm_path, .. })) => {
+        AsyncFsStep::Ready(Ok(HostFsResult::OpenBind { norm_path, created, .. })) => {
+            super::fs::report_open(ctx.kernel, &norm_path, created, flags, 0);
             return SpawnActionStep::Ready(finish_draft_open(
                 ctx.kernel,
                 &mut draft.fds,
@@ -408,6 +409,7 @@ fn step_spawn_open(
     {
         return SpawnActionStep::Ready(Err(Errno::Eloop));
     }
+    let created = creat && !must_dir && ctx.kernel.inotify.has_watches() && ctx.kernel.vfs.stat(&norm, &view).is_err();
     if creat && must_dir {
         if excl && ctx.kernel.vfs.stat(&norm, &view).is_ok() {
             return SpawnActionStep::Ready(Err(Errno::Eexist));
@@ -472,6 +474,7 @@ fn step_spawn_open(
                     return SpawnActionStep::Ready(Err(e));
                 }
             }
+            super::fs::report_open(ctx.kernel, &norm, created, flags, 0);
             OpenFileKind::VfsFile { path: norm, offset: 0, dir_index: 0, dir_snapshot: None }
         }
     };

@@ -102,7 +102,7 @@ fn positioned_preadv(
                 .max(1);
                 let want = remaining.min(CHUNK_CAP).min(avail);
                 let view = ctx.kernel.build_proc_view();
-                match ctx.kernel.vfs.read_at(&path, cur_off, want, &view) {
+                match ctx.kernel.read_file_at(&path, cur_off, want, &view) {
                     Ok(b) => (b, want),
                     Err(e) => return short_or_err(total, e),
                 }

@@ -7,9 +7,11 @@ use wasmos_abi::linux::{
     O_ACCMODE, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOCTTY, O_NOFOLLOW, O_RDWR, O_TRUNC, O_WRONLY,
     S_IFDIR, S_IFLNK, S_IFMT,
 };
+use wasmos_abi::wire::inotify::IN_OPEN;
 
 use super::fifo;
 use crate::fd::{FdEntry, MAX_FD_TABLE_SIZE, OpenFileKind};
+use crate::inotify::hooks::FsChange;
 use crate::state::KernelState;
 use crate::syscall::fs_async::{AsyncFsStep, dispatch_path_at_resolve};
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
@@ -65,6 +67,21 @@ fn finish_open_kind(
     out
 }
 
+/// inotify: `IN_CREATE` for a file `O_CREAT` made, else `IN_MODIFY` for one `O_TRUNC`
+/// emptied, then `IN_OPEN`, once `open` returned descriptor `fd`.
+pub(crate) fn report_open(k: &mut KernelState, path: &str, created: bool, flags: i32, fd: i64) {
+    if fd < 0 {
+        return;
+    }
+    let accmode = flags & O_ACCMODE;
+    if created {
+        k.fsn_changed(path, FsChange::Create { dir: false }, None);
+    } else if flags & O_TRUNC != 0 && (accmode == O_WRONLY || accmode == O_RDWR) {
+        k.fsn_changed(path, FsChange::Modify, None);
+    }
+    k.fsn_event(path, IN_OPEN);
+}
+
 pub fn sys_openat(
     ctx: &mut SyscallCtx<'_>,
     dirfd: i32,
@@ -111,7 +128,8 @@ pub(super) fn open_resolve(
             ctx.kernel.clear_fs_async_tid(ctx.tid);
             return SyscallOutcome::err(e);
         }
-        AsyncFsStep::Ready(Ok(HostFsResult::OpenBind { norm_path, ino, .. })) => {
+        AsyncFsStep::Ready(Ok(HostFsResult::OpenBind { norm_path, ino, created, .. })) => {
+            let path = norm_path.clone();
             let out = finish_open_kind(
                 ctx,
                 OpenFileKind::VfsFile { path: norm_path, offset: 0, dir_index: 0, dir_snapshot: None },
@@ -120,6 +138,7 @@ pub(super) fn open_resolve(
             );
             if let SyscallOutcome::Done(fd) = out {
                 ctx.kernel.note_open_ino(i32::try_from(fd).unwrap_or(-1), ino);
+                report_open(ctx.kernel, &path, created, flags, fd);
             }
             return out;
         }
@@ -147,6 +166,8 @@ pub(super) fn open_resolve(
             return Err(Errno::Eloop);
         }
 
+        let created = creat && !must_dir && ctx.kernel.inotify.has_watches() && ctx.kernel.vfs.stat(&norm, &view).is_err();
+        let opened = norm.clone();
         if creat && must_dir {
             if excl && ctx.kernel.vfs.stat(&norm, &view).is_ok() {
                 return Err(Errno::Eexist);
@@ -194,7 +215,11 @@ pub(super) fn open_resolve(
             }
         };
 
-        Ok(finish_open_kind(ctx, kind, flags, cloexec))
+        let out = finish_open_kind(ctx, kind, flags, cloexec);
+        if let SyscallOutcome::Done(fd) = out {
+            report_open(ctx.kernel, &opened, created, flags, fd);
+        }
+        Ok(out)
     })();
     match res {
         Ok(out) => {

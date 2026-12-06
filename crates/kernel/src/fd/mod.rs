@@ -12,7 +12,10 @@ mod retarget;
 use std::collections::BTreeMap;
 
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{EPOLLRDHUP, EPOLLRDNORM, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
+use wasmos_abi::linux::{
+    EPOLLRDHUP, EPOLLRDNORM, O_ACCMODE, O_RDONLY, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT,
+};
+use wasmos_abi::wire::inotify::{IN_CLOSE_NOWRITE, IN_CLOSE_WRITE};
 
 use crate::event::WaitQueue;
 use crate::state::KernelState;
@@ -69,6 +72,7 @@ impl KernelState {
                 .timerfds
                 .get(tid)
                 .map_or_else(WaitQueue::new, |t| t.wq.clone()),
+            OpenFileKind::Inotify(id) => self.inotify.get(*id).map_or_else(WaitQueue::new, |i| i.wq.clone()),
             _ => WaitQueue::new(),
         };
         let id = self.next_ofd_id;
@@ -204,11 +208,11 @@ impl KernelState {
         if let Some(ofd) = self.open_files.get_mut(&ofd_id) {
             ofd.ref_count = ofd.ref_count.saturating_sub(1);
             if ofd.ref_count == 0 {
-                closed_kind = Some(ofd.kind.clone());
+                closed_kind = Some((ofd.kind.clone(), ofd.status_flags & O_ACCMODE != O_RDONLY));
                 self.open_files.remove(&ofd_id);
             }
         }
-        let Some(kind) = closed_kind else {
+        let Some((kind, wrote)) = closed_kind else {
             return;
         };
         // As on Linux, an `epoll` entry lives as long as the open file description, not the
@@ -252,7 +256,15 @@ impl KernelState {
                 }
             }
             OpenFileKind::TimerFd(tfd_id) => self.close_timerfd(tfd_id),
-            OpenFileKind::VfsFile { path, .. } => self.release_vfs_path(&path),
+            OpenFileKind::VfsFile { path, .. } => {
+                self.fsn_event(&path, if wrote { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE });
+                self.release_vfs_path(&path);
+            }
+            OpenFileKind::Inotify(id) => {
+                if let Some(wq) = self.inotify.close(id) {
+                    let _ = self.notify_wq(&wq, POLLERR | POLLHUP | POLLNVAL);
+                }
+            }
             OpenFileKind::PipeRead(pipe_id) => self.close_pipe_endpoint(pipe_id, true),
             OpenFileKind::PipeWrite(pipe_id) => self.close_pipe_endpoint(pipe_id, false),
             OpenFileKind::PipeRdWr(pipe_id) => {

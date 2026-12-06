@@ -84,7 +84,7 @@ pub fn sys_pread64(
                     .unwrap_or(usize::MAX)
                     .max(1);
             let view = ctx.kernel.build_proc_view();
-            match ctx.kernel.vfs.read_at(&path, offset, max_len.min(avail), &view) {
+            match ctx.kernel.read_file_at(&path, offset, max_len.min(avail), &view) {
                 Ok(b) => b,
                 Err(e) => return SyscallOutcome::err(e),
             }

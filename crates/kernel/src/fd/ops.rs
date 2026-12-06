@@ -43,6 +43,8 @@ pub enum OpenFileKind {
     EventFd(u64),
     SignalFd(u64),
     TimerFd(u64),
+    /// An `inotify_init1` instance (`inotify/`).
+    Inotify(u64),
     VfsFile {
         path: String,
         offset: u64,
@@ -89,6 +91,7 @@ impl OpenFileKind {
             Self::EventFd(_) => "anon_inode:[eventfd]".to_string(),
             Self::SignalFd(_) => "anon_inode:[signalfd]".to_string(),
             Self::TimerFd(_) => "anon_inode:[timerfd]".to_string(),
+            Self::Inotify(_) => "anon_inode:inotify".to_string(),
         }
     }
 }
@@ -260,6 +263,11 @@ impl FdOps for OpenFileKind {
                         .is_some_and(|dl| kernel.clock.now_instant() >= dl);
                 if ready { POLLIN | EPOLLRDNORM } else { 0 }
             }
+            Self::Inotify(id) => match kernel.inotify.get(*id) {
+                Some(inst) if !inst.is_empty() => POLLIN | EPOLLRDNORM,
+                Some(_) => 0,
+                None => POLLNVAL,
+            },
             Self::CharDev(_) | Self::VfsFile { .. } => {
                 POLLIN | POLLOUT | EPOLLRDNORM | EPOLLWRNORM
             }
@@ -296,7 +304,7 @@ impl FdOps for OpenFileKind {
                 0,
                 SYNTHETIC_MTIME_SEC,
             )),
-            Self::Epoll(eid) | Self::EventFd(eid) | Self::SignalFd(eid) | Self::TimerFd(eid) => Ok(KStat::synthetic(
+            Self::Epoll(eid) | Self::EventFd(eid) | Self::SignalFd(eid) | Self::TimerFd(eid) | Self::Inotify(eid) => Ok(KStat::synthetic(
                 eid.saturating_add(20_000),
                 S_IFREG | 0o600,
                 0,
@@ -350,6 +358,7 @@ impl FdOps for OpenFileKind {
                 if ready { 8 } else { 0 }
             }),
             Self::StdinPipe => Some(kernel.stdin_data.len().saturating_sub(kernel.stdin_pos)),
+            Self::Inotify(id) => kernel.inotify.get(*id).map(crate::inotify::Instance::readable_bytes),
             _ => None,
         }
     }

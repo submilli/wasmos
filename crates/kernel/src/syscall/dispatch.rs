@@ -13,8 +13,8 @@ use wasmos_abi::syscalls::{SYSCALL_SPECS, nr};
 
 use super::seam::{SyscallCtx, SyscallOutcome};
 use super::{
-    arg_i32, arg_i64, arg_u64, clone3, copy, fs, io, mm, net, poll, prctl, process, riscv, signal,
-    signal_ext, sync, time_sys, timerfd, timers,
+    arg_i32, arg_i64, arg_u64, clone3, copy, fs, inotify, io, mm, net, poll, prctl, process, riscv,
+    signal, signal_ext, sync, time_sys, timerfd, timers,
 };
 use crate::state::ForkRequest;
 
@@ -58,6 +58,9 @@ const FS_IO_POLL_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::FREMOVEXATTR, |c, _| fs::sys_xattr(c)),
     (nr::GETCWD, |c, a| fs::sys_getcwd(c, arg_u64(a, 0), arg_u64(a, 1))),
     (nr::EVENTFD2, |c, a| poll::sys_eventfd2(c, arg_i32(a, 0), arg_i32(a, 1))),
+    (nr::INOTIFY_INIT1, |c, a| inotify::sys_inotify_init1(c, arg_i32(a, 0))),
+    (nr::INOTIFY_ADD_WATCH, |c, a| inotify::sys_inotify_add_watch(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::INOTIFY_RM_WATCH, |c, a| inotify::sys_inotify_rm_watch(c, arg_i32(a, 0), arg_i32(a, 1))),
     (nr::EPOLL_CREATE1, |c, a| poll::sys_epoll_create1(c, arg_i32(a, 0))),
     (nr::EPOLL_CTL, |c, a| poll::sys_epoll_ctl(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2), arg_u64(a, 3))),
     (nr::EPOLL_PWAIT, |c, a| poll::sys_epoll_pwait(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), poll::EpollTimeout::Millis(arg_i32(a, 3)), arg_u64(a, 4), arg_u64(a, 5))),

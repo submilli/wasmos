@@ -8,6 +8,7 @@ use wasmos_abi::wire::{KStat, StatFs, Timespec};
 
 use super::parse_proc_self_fd;
 use crate::fd::OpenFileKind;
+use crate::inotify::hooks::FsChange;
 use crate::syscall::fs_async::{
     AsyncFsStep, dispatch_bind_stat, dispatch_bind_unit, dispatch_path_at,
     dispatch_unit_path_op, lookup_or_pinned_ofd,
@@ -239,26 +240,21 @@ pub fn sys_utimensat(
             }
         };
         if ctx.kernel.vfs.is_bind_path(&path) {
-            let out = dispatch_bind_unit(ctx, ofd_id, move |binds| binds.chmod_path(&path, false));
+            let out = dispatch_bind_unit(ctx, (ofd_id, &path.clone(), FsChange::Attrib), move |binds| binds.chmod_path(&path, false));
             if out != SyscallOutcome::Block {
                 ctx.kernel.clear_fs_async_tid(ctx.tid);
             }
             return out;
         }
         ctx.kernel.clear_fs_async_tid(ctx.tid);
-        return ctx
-            .kernel
-            .vfs
-            .set_times(&path, new_atime, new_mtime)
-            .map(|()| 0)
-            .into();
+        let res = ctx.kernel.vfs.set_times(&path, new_atime, new_mtime);
+        return res.map(|()| ctx.kernel.fsn_changed(&path, FsChange::Attrib, None)).map(|()| 0).into();
     }
     let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
     let out = dispatch_unit_path_op(
         ctx,
-        dirfd,
-        path_ptr,
-        follow,
+        (dirfd, path_ptr, follow),
+        FsChange::Attrib,
         |binds, norm| binds.chmod_path(norm, false),
         move |c, norm, _| {
             c.kernel.vfs.set_times(norm, new_atime, new_mtime)?;

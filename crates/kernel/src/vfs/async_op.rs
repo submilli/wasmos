@@ -156,8 +156,12 @@ pub enum HostFsResult {
         is_dir: bool,
         /// The file's inode as `stat` reports it, for `/proc/<pid>/fdinfo`.
         ino: u64,
+        /// `O_CREAT` made the file, for inotify's `IN_CREATE`.
+        created: bool,
     },
     Unit,
+    /// A two-path bind operation finished on these paths; `is_dir` if it moved a directory.
+    PairDone { old: String, new: String, is_dir: bool },
 }
 
 /// Shared completion slot populated by the off-thread `HostFs` blocking task.

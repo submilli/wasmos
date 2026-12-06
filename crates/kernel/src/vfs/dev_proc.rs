@@ -443,7 +443,7 @@ impl ProcFs {
             "/proc/uptime" => Some(ProcNode::File(format_uptime(view))),
             "/proc/loadavg" => file(b"0.10 0.10 0.05 1/1 1\n"),
             "/proc/sys" => Some(ProcNode::Dir(vec![
-                de(17, DT_DIR, "."), de(1, DT_DIR, ".."), de(18, DT_DIR, "kernel"), de(24, DT_DIR, "net"),
+                de(17, DT_DIR, "."), de(1, DT_DIR, ".."), de(28, DT_DIR, "fs"), de(18, DT_DIR, "kernel"), de(24, DT_DIR, "net"),
             ])),
             "/proc/sys/net" => Some(ProcNode::Dir(vec![de(24, DT_DIR, "."), de(17, DT_DIR, ".."), de(25, DT_DIR, "ipv4")])),
             "/proc/sys/net/ipv4" => Some(ProcNode::Dir(vec![
@@ -473,7 +473,7 @@ impl ProcFs {
                 );
                 Some(ProcNode::File(txt.into_bytes()))
             }
-            _ => None,
+            _ => crate::inotify::proc_sys_node(norm_path),
         }
     }
 }

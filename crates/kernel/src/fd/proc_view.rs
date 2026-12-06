@@ -116,6 +116,7 @@ impl KernelState {
                 .get(id)
                 .map(|efd| format!("eventfd-count: {:16x}\n", efd.counter))
                 .unwrap_or_default(),
+            OpenFileKind::Inotify(id) => self.inotify.fdinfo(*id),
             _ => String::new(),
         };
         FdInfo { fd, pos, flags, mnt_id, ino, extra }

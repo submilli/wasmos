@@ -44,19 +44,18 @@ impl BindTable {
         {
             return Err(Errno::Eloop);
         }
-        if creat && must_dir {
-            if excl
-                && self.resolve_nofollow_inner(&norm)?.is_some_and(|nf| {
-                    nf.is_mount_root
-                        || nf.synthetic_dir
-                        || self.host_fs.symlink_metadata(&nf.host_path).is_ok()
-                })
-            {
-                return Err(Errno::Eexist);
-            }
-        } else if creat {
-            self.ensure_file_inner(&norm, trunc && wants_write, excl)?;
+        if creat
+            && must_dir
+            && excl
+            && self.resolve_nofollow_inner(&norm)?.is_some_and(|nf| {
+                nf.is_mount_root
+                    || nf.synthetic_dir
+                    || self.host_fs.symlink_metadata(&nf.host_path).is_ok()
+            })
+        {
+            return Err(Errno::Eexist);
         }
+        let created = creat && !must_dir && self.ensure_file_inner(&norm, trunc && wants_write, excl)?;
         let b = self.resolve_following_inner(&norm)?.ok_or(Errno::Enoent)?;
         let st = self.stat_inner(&b.guest_path, &b)?;
         let is_dir = (st.mode & S_IFMT) == S_IFDIR;
@@ -76,6 +75,7 @@ impl BindTable {
             norm_path: b.guest_path,
             is_dir,
             ino: st.ino,
+            created,
         })
     }
 
@@ -91,7 +91,7 @@ impl BindTable {
         exclusive: bool,
     ) -> Result<(), Errno> {
         let _ns = self.ns_write_for(norm_path);
-        self.ensure_file_inner(norm_path, truncate, exclusive)
+        self.ensure_file_inner(norm_path, truncate, exclusive).map(|_| ())
     }
 
     pub fn write_path_at(

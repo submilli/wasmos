@@ -25,6 +25,7 @@ use super::resolve_dirfd_base;
 use super::seam::{SyscallCtx, SyscallOutcome};
 use crate::event::WaitQueue;
 use crate::fd::OpenFileKind;
+use crate::inotify::hooks::FsChange;
 use crate::sched::ThreadState;
 use crate::state::KernelState;
 use crate::vfs::{
@@ -407,12 +408,12 @@ where
     }
 }
 
-/// Runs a unit-returning path op across bind mounts and `OverlayTmpFs` / `ProcFs` / `DevFs`.
+/// Runs a unit-returning path op across bind mounts and `OverlayTmpFs` / `ProcFs` / `DevFs`,
+/// and reports `change` to inotify once it succeeds.
 pub fn dispatch_unit_path_op(
     ctx: &mut SyscallCtx<'_>,
-    dirfd: i32,
-    path_ptr: u64,
-    follow_last: bool,
+    (dirfd, path_ptr, follow_last): (i32, u64, bool),
+    change: FsChange,
     bind_op: impl Fn(&BindTable, &str) -> Result<(), Errno> + Clone + Send + 'static,
     local_op: impl FnOnce(&mut SyscallCtx<'_>, &str, &ProcView) -> Result<i64, Errno>,
 ) -> SyscallOutcome {
@@ -423,15 +424,22 @@ pub fn dispatch_unit_path_op(
         follow_last,
         move |binds, norm| {
             bind_op(binds, &norm)?;
-            Ok(HostFsResult::Unit)
+            Ok(HostFsResult::Resolved(norm))
         },
         |c, norm, view| {
+            let pre = matches!(change, FsChange::Delete { .. }).then(|| c.kernel.fsn_capture(&norm)).flatten();
             local_op(c, &norm, view)?;
+            c.kernel.fsn_changed(&norm, change, pre);
             Ok(HostFsResult::Unit)
         },
     ) {
         AsyncFsStep::Blocked => SyscallOutcome::Block,
-        AsyncFsStep::Ready(Ok(_)) => SyscallOutcome::ok(0),
+        AsyncFsStep::Ready(Ok(done)) => {
+            if let HostFsResult::Resolved(norm) = done {
+                ctx.kernel.fsn_changed(&norm, change, None);
+            }
+            SyscallOutcome::ok(0)
+        }
         AsyncFsStep::Ready(Err(e)) => SyscallOutcome::err(e),
     }
 }

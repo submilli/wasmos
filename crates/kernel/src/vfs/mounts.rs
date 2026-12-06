@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::bind::BindMount;
 use super::path::hash_ino;
-use super::{DevFs, ProcFs, SysFs, Vfs, pts_stat};
+use super::{DevFs, ProcFs, S_IFDIR, S_IFMT, SysFs, Vfs, pts_stat};
 
 /// `/`, the overlay tmpfs.
 pub const ROOT_MOUNT_ID: u32 = 1;
@@ -26,7 +26,7 @@ pub const DEVPTS_MOUNT_ID: u32 = 6;
 pub const PIPEFS_MOUNT_ID: u32 = 7;
 /// Sockets (unlisted, as Linux's `sockfs`).
 pub const SOCKFS_MOUNT_ID: u32 = 8;
-/// `epoll`, `eventfd`, `signalfd`, `timerfd` (unlisted, as Linux's `anon_inodefs`).
+/// `epoll`, `eventfd`, `signalfd`, `timerfd`, `inotify` (unlisted, as Linux's `anon_inodefs`).
 pub const ANON_MOUNT_ID: u32 = 9;
 /// The first host bind mount's ID.
 pub const FIRST_BIND_ID: u32 = 10;
@@ -143,6 +143,18 @@ impl Vfs {
             return DevFs::stat(norm_path).map_or(0, |st| st.ino);
         }
         self.overlay.stat(norm_path).map_or(0, |st| st.ino)
+    }
+
+    /// The overlay inode `norm_path` names, without following a final symlink: its number,
+    /// whether it is a directory, and its link count. `None` for a path on another filesystem
+    /// or for nothing, so inotify can tell objects apart without asking the host.
+    #[must_use]
+    pub fn local_inode(&self, norm_path: &str) -> Option<(u64, bool, u32)> {
+        if self.binds.matches(norm_path) || self.is_dev_node(norm_path) || super::is_ro_synth_path(norm_path) {
+            return None;
+        }
+        let st = self.overlay.stat(norm_path).ok()?;
+        Some((st.ino, st.mode & S_IFMT == S_IFDIR, st.nlink))
     }
 
     pub(super) fn refresh_mounts(&mut self) {

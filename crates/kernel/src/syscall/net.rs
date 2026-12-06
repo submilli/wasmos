@@ -146,6 +146,7 @@ pub fn sys_bind(ctx: &mut SyscallCtx<'_>, fd: i32, addr_ptr: u64, addrlen: i32) 
         let parsed = GuestSockAddr::decode(&raw, &cwd)?;
         if let GuestSockAddr::UnixPath(ref path) = parsed {
             ctx.kernel.vfs.create_unix_socket(path, 0o777 & !umask)?;
+            ctx.kernel.fsn_changed(path, crate::inotify::hooks::FsChange::Create { dir: false }, None);
         }
         let _ = ctx.kernel.net.bind_socket(sock_id, parsed)?;
         Ok(0)

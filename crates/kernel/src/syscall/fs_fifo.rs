@@ -11,6 +11,7 @@ use wasmos_abi::linux::{
 use super::super::fs_async::{AsyncFsStep, dispatch_path_at};
 use super::super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
 use crate::fd::{FdEntry, OpenFileKind, PIPE_CAPACITY_BYTES, PipeChannel};
+use crate::inotify::hooks::FsChange;
 use crate::vfs::HostFsResult;
 
 pub fn sys_mknodat(
@@ -37,7 +38,7 @@ pub fn sys_mknodat(
             S_IFCHR | S_IFBLK => Err(Errno::Eperm),
             0 | S_IFREG => {
                 binds.ensure_file(&norm, false, true)?;
-                Ok(HostFsResult::Unit)
+                Ok(HostFsResult::OpenBind { norm_path: norm, is_dir: false, ino: 0, created: true })
             }
             _ => Err(Errno::Einval),
         },
@@ -46,7 +47,10 @@ pub fn sys_mknodat(
     let norm = match step {
         AsyncFsStep::Blocked => return SyscallOutcome::Block,
         AsyncFsStep::Ready(Err(e)) => return SyscallOutcome::err(e),
-        AsyncFsStep::Ready(Ok(HostFsResult::Unit)) => return SyscallOutcome::ok(0),
+        AsyncFsStep::Ready(Ok(HostFsResult::OpenBind { norm_path, .. })) => {
+            ctx.kernel.fsn_changed(&norm_path, FsChange::Create { dir: false }, None);
+            return SyscallOutcome::ok(0);
+        }
         AsyncFsStep::Ready(Ok(HostFsResult::Resolved(n))) => n,
         AsyncFsStep::Ready(Ok(_)) => return SyscallOutcome::err(Errno::Eio),
     };
@@ -77,6 +81,9 @@ pub fn sys_mknodat(
             _ => Err(Errno::Einval),
         }
     })();
+    if res.is_ok() {
+        ctx.kernel.fsn_changed(&norm, FsChange::Create { dir: false }, None);
+    }
     res.into()
 }
 

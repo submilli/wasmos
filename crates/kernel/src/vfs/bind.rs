@@ -314,7 +314,7 @@ impl BindTable {
         norm_path: &str,
         truncate: bool,
         exclusive: bool,
-    ) -> Result<(), Errno> {
+    ) -> Result<bool, Errno> {
         if exclusive {
             if let Some(nf) = self.resolve_nofollow_inner(norm_path)? {
                 if nf.is_mount_root
@@ -337,9 +337,9 @@ impl BindTable {
             Ok(meta) if meta.is_dir() => Err(Errno::Eisdir),
             Ok(meta) if meta.is_symlink() => Err(Errno::Eloop),
             Ok(_) if exclusive => Err(Errno::Eexist),
-            Ok(_) if truncate => check_rw().and_then(|()| self.host_fs.create_empty(&b.host_path)),
-            Ok(_) => Ok(()),
-            Err(Errno::Enoent) => check_rw().and_then(|()| self.host_fs.create_empty(&b.host_path)),
+            Ok(_) if truncate => check_rw().and_then(|()| self.host_fs.create_empty(&b.host_path)).map(|()| false),
+            Ok(_) => Ok(false),
+            Err(Errno::Enoent) => check_rw().and_then(|()| self.host_fs.create_empty(&b.host_path)).map(|()| true),
             Err(err) => Err(err),
         }
     }

@@ -21,6 +21,7 @@ use crate::dyncall_counts::DyncallCounts;
 use crate::entropy::Entropy;
 use crate::event::WaitQueue;
 use crate::fork_policy::{ForkRefusalLog, ProcessForkInfo};
+use crate::inotify::InotifyTable;
 use crate::net::NetSubsystem;
 use crate::rlimit::Rlimits;
 use crate::signal::{SigPending, SignalActions, SignalsV2};
@@ -316,6 +317,8 @@ pub struct KernelState {
     pub futex_queues: FutexTable,
     pub timers: TimerHeap,
     pub timer_objs: KernelTimers,
+    /// `inotify` instances and their watches (`inotify/`).
+    pub inotify: InotifyTable,
     pub zombies: BTreeMap<i32, ZombieChild>,
     pub pipes: BTreeMap<u32, PipeChannel>,
     pub proc_run_queue: VecDeque<i32>,

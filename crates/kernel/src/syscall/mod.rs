@@ -15,6 +15,7 @@ pub mod dso_preload;
 pub mod fs;
 pub mod fs_async;
 pub mod harness;
+pub mod inotify;
 pub mod io;
 pub mod mm;
 pub mod net;
@@ -42,6 +43,10 @@ mod cputime_tests;
 mod dlopen_name_tests;
 #[cfg(test)]
 mod fdinfo_tests;
+#[cfg(test)]
+mod inotify_tests;
+#[cfg(test)]
+mod inotify_vfs_tests;
 #[cfg(test)]
 mod openat2_tests;
 #[cfg(test)]

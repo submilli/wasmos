@@ -220,6 +220,7 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
         futex_queues: FutexTable::new(),
         timers: TimerHeap::with_notify(Arc::clone(&timer_notify)),
         timer_objs: Default::default(),
+        inotify: Default::default(),
         zombies: BTreeMap::new(),
         pipes: BTreeMap::new(),
         proc_run_queue: VecDeque::new(),

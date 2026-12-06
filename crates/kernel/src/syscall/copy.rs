@@ -14,6 +14,7 @@ mod out;
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{O_ACCMODE, O_APPEND, O_RDWR, O_WRONLY, S_IFDIR, S_IFMT};
+use wasmos_abi::wire::inotify::{IN_ACCESS, IN_MODIFY};
 
 use super::fs_async::{AsyncFsStep, acquire_ofd_pos, poll_pending_fs_op, run_host_fs_op};
 use super::seam::{SyscallCtx, SyscallOutcome};
@@ -130,6 +131,14 @@ fn commit(ctx: &mut SyscallCtx<'_>, plan: &Plan, n: usize, dst_end: Option<u64>)
         }
         Ok(n)
     })();
+    if res.is_ok() && n > 0 {
+        // The overlay reports its own writes (`KernelState::write_file_at`).
+        let bind_dst = plan.dst.file().map(|(p, _)| p.to_string()).filter(|p| ctx.kernel.vfs.is_bind_path(p));
+        ctx.kernel.fsn_event(&plan.src_path, IN_ACCESS);
+        if let Some(dst) = bind_dst {
+            ctx.kernel.fsn_event(&dst, IN_MODIFY);
+        }
+    }
     finish(ctx, res)
 }
 

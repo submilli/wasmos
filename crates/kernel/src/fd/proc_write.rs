@@ -4,6 +4,7 @@
 //! comes through here, so none of them knows about `/proc`.
 
 use wasmos_abi::Errno;
+use wasmos_abi::wire::inotify::IN_MODIFY;
 
 use crate::state::KernelState;
 use crate::vfs::{ProcFs, ProcTunable, parse_oom_score_adj};
@@ -13,7 +14,11 @@ impl KernelState {
     /// returns the bytes written and the offset after them.
     pub fn write_file_at(&mut self, norm_path: &str, offset: u64, data: &[u8], append: bool) -> Result<(usize, u64), Errno> {
         let Some((pid, tunable)) = ProcFs::tunable(norm_path) else {
-            return self.vfs.write_at(norm_path, offset, data, append);
+            let res = self.vfs.write_at(norm_path, offset, data, append);
+            if res.as_ref().is_ok_and(|&(n, _)| n > 0) {
+                self.fsn_event(norm_path, IN_MODIFY);
+            }
+            return res;
         };
         if data.is_empty() {
             return Ok((0, offset));

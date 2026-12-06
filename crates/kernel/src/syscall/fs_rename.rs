@@ -7,7 +7,8 @@ use wasmos_abi::linux::{RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
 
 use super::super::fs_async::{dispatch_two_path_at, plan_at_initial};
 use super::super::seam::{SyscallCtx, SyscallOutcome};
-use crate::vfs::RenameMode;
+use crate::state::KernelState;
+use crate::vfs::{BindTable, RenameMode, S_IFDIR, S_IFMT};
 
 /// The mode `renameat2` `flags` ask for. An unknown bit, or `RENAME_EXCHANGE` with
 /// `RENAME_NOREPLACE` or `RENAME_WHITEOUT`, is `EINVAL`, as Linux checks before resolving
@@ -55,15 +56,30 @@ pub fn sys_renameat2(
         Err(e) => return SyscallOutcome::err(e),
     };
     let open = ctx.kernel.open_bind_paths();
+    let exchange = mode == RenameMode::Exchange;
+    // A bind rename says whether it moved a directory only when inotify will ask.
+    let watching = ctx.kernel.inotify.has_watches();
     dispatch_two_path_at(
         ctx,
         true,
-        |c| plan_at_initial(c, olddirfd, old_ptr, false).map(|(p, _)| p),
-        |c| plan_at_initial(c, newdirfd, new_ptr, false).map(|(p, _)| p),
-        move |binds, o, n| binds.rename_with_mode(o, n, mode, &open),
+        (
+            |c: &mut SyscallCtx<'_>| plan_at_initial(c, olddirfd, old_ptr, false).map(|(p, _)| p),
+            |c: &mut SyscallCtx<'_>| plan_at_initial(c, newdirfd, new_ptr, false).map(|(p, _)| p),
+        ),
+        (
+            move |binds: &BindTable, o: &str, n: &str| {
+                binds.rename_with_mode(o, n, mode, &open)?;
+                Ok(watching && binds.stat_path(n).is_ok_and(|st| st.mode & S_IFMT == S_IFDIR))
+            },
+            move |k: &mut KernelState, o: &str, n: &str, dir| k.fsn_renamed((o, n), exchange, None, dir),
+        ),
         move |c, o, n| {
             let keep_target = o != n && c.kernel.vfs_path_is_open(n);
+            let replaced = c.kernel.fsn_capture(n);
             let renamed = c.kernel.vfs.rename_mode(o, n, mode, keep_target)?;
+            if renamed.moved {
+                c.kernel.fsn_renamed((o, n), exchange, replaced, false);
+            }
             if let Some(hidden) = renamed.hidden {
                 c.kernel.retarget_vfs_paths(n, &hidden);
             }

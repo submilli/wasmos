@@ -6,10 +6,12 @@
 use std::sync::Arc;
 
 use wasmos_abi::Errno;
+use wasmos_abi::wire::inotify::{IN_ACCESS, IN_MODIFY};
 use wasmos_abi::wire::{IoVec, KStat};
 
 use super::{AsyncFsStep, poll_pending_fs_op, run_host_fs_op_pinned};
 use crate::budget::{BudgetGuard, MemoryBudget};
+use crate::inotify::hooks::FsChange;
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
 use crate::vfs::{BindTable, HostFsResult};
 
@@ -38,6 +40,18 @@ fn reserve_io_chunk_budget(
 /// completed read BEFORE computing `avail` so the `BudgetGuard` held in `PendingFsOp` never
 /// self-clamps the returned byte count.
 pub fn dispatch_bind_read_at(
+    ctx: &mut SyscallCtx<'_>,
+    ofd_id: u64,
+    path: String,
+    offset: u64,
+    caller_max_len: usize,
+) -> AsyncFsStep<(Vec<u8>, usize)> {
+    let p = path.clone();
+    let step = bind_read_at(ctx, ofd_id, path, offset, caller_max_len);
+    bind_io_done(ctx, &p, IN_ACCESS, step, |(b, _)| !b.is_empty())
+}
+
+fn bind_read_at(
     ctx: &mut SyscallCtx<'_>,
     ofd_id: u64,
     path: String,
@@ -113,6 +127,18 @@ pub fn dispatch_bind_write_chunk(
     rem_count: u64,
     append: bool,
 ) -> AsyncFsStep<(usize, u64)> {
+    let p = path.clone();
+    let step = bind_write_chunk(ctx, ofd_id, path, (offset, buf, rem_count), append);
+    bind_io_done(ctx, &p, IN_MODIFY, step, |&(n, _)| n > 0)
+}
+
+fn bind_write_chunk(
+    ctx: &mut SyscallCtx<'_>,
+    ofd_id: u64,
+    path: String,
+    (offset, buf, rem_count): (u64, u64, u64),
+    append: bool,
+) -> AsyncFsStep<(usize, u64)> {
     if let Some(step) = poll_pending_fs_op(ctx) {
         return match step {
             AsyncFsStep::Blocked => AsyncFsStep::Blocked,
@@ -162,6 +188,18 @@ pub fn dispatch_bind_write_iov_append(
     iovs: &[IoVec],
     start_idx: usize,
     start_off: usize,
+) -> AsyncFsStep<(usize, u64)> {
+    let p = path.clone();
+    let step = bind_write_iov_append(ctx, ofd_id, path, iovs, (start_idx, start_off));
+    bind_io_done(ctx, &p, IN_MODIFY, step, |&(n, _)| n > 0)
+}
+
+fn bind_write_iov_append(
+    ctx: &mut SyscallCtx<'_>,
+    ofd_id: u64,
+    path: String,
+    iovs: &[IoVec],
+    (start_idx, start_off): (usize, usize),
 ) -> AsyncFsStep<(usize, u64)> {
     if let Some(step) = poll_pending_fs_op(ctx) {
         return match step {
@@ -282,10 +320,11 @@ pub fn dispatch_bind_stat(
     }
 }
 
-/// Helper for unit ops on an already-resolved bind-mounted `VfsFile` OFD (`ftruncate`, `fchmod`, `futimens`).
+/// Helper for unit ops on an already-resolved bind-mounted `VfsFile` OFD (`ftruncate`, `fchmod`,
+/// `futimens`), reporting `change` to the file at `path` to inotify once it succeeds.
 pub fn dispatch_bind_unit(
     ctx: &mut SyscallCtx<'_>,
-    ofd_id: u64,
+    (ofd_id, path, change): (u64, &str, FsChange),
     op: impl FnOnce(&BindTable) -> Result<(), Errno> + Send + 'static,
 ) -> SyscallOutcome {
     let Some(binds) = ctx.kernel.vfs.bind_snapshot() else {
@@ -296,7 +335,21 @@ pub fn dispatch_bind_unit(
         Ok(HostFsResult::Unit)
     }) {
         AsyncFsStep::Blocked => SyscallOutcome::Block,
-        AsyncFsStep::Ready(Ok(_)) => SyscallOutcome::ok(0),
+        AsyncFsStep::Ready(Ok(_)) => {
+            ctx.kernel.fsn_changed(path, change, None);
+            SyscallOutcome::ok(0)
+        }
         AsyncFsStep::Ready(Err(e)) => SyscallOutcome::err(e),
     }
+}
+
+/// Reports a finished bind write or read of `path` to inotify (`IN_MODIFY` / `IN_ACCESS`) when
+/// it moved a byte.
+fn bind_io_done<T>(ctx: &mut SyscallCtx<'_>, path: &str, event: u32, step: AsyncFsStep<T>, moved: impl Fn(&T) -> bool) -> AsyncFsStep<T> {
+    if let AsyncFsStep::Ready(Ok(v)) = &step {
+        if moved(v) {
+            ctx.kernel.fsn_event(path, event);
+        }
+    }
+    step
 }
