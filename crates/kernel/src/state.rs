@@ -243,6 +243,10 @@ pub struct ProcessEntry {
     pub runnable_threads: VecDeque<i32>,
     pub child_wq: WaitQueue,
     pub group_exit_status: Option<i32>,
+    /// `PR_SET_CHILD_SUBREAPER`: orphaned descendants are re-parented to this process rather
+    /// than to PID 1 (`docs/arch.md` §12.4). Kept across `execve`; a new process starts without
+    /// it, a forked child included, as on Linux.
+    pub child_subreaper: bool,
     /// What the process did in RV64 code (`/proc/<pid>/dyncall`). Zero in a new process, a
     /// forked child included.
     pub dyncall_counts: DyncallCounts,

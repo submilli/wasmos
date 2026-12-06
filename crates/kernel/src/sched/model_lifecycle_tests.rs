@@ -113,7 +113,7 @@ fn replay_lifecycle_trace(
                             for t in tids {
                                 let _ = rig.k.mark_thread_dead(t);
                             }
-                            rig.k.record_child_exit(pid, 1, pid, i32::from(sig), false);
+                            rig.k.record_child_exit(pid, 1, pid, i32::from(sig));
                             if let Ok(mut g) = rig.vm.lock() {
                                 g.finish_exited_process(v, pid);
                             }
@@ -161,7 +161,7 @@ fn replay_lifecycle_trace(
                     if empty {
                         let _ = rig.k.processes.remove(&2);
                         rig.k.proc_run_queue.retain(|&p| p != 2);
-                        rig.k.record_child_exit(2, 1, 2, 0, false);
+                        rig.k.record_child_exit(2, 1, 2, 0);
                         if let Ok(mut g) = rig.vm.lock() {
                             g.finish_exited_process(v, 2);
                         }

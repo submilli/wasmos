@@ -331,7 +331,7 @@ fn wait4_waitid_children_rusage_peak_rss_and_proc_stat_accumulate_transitively()
     let gc_usage = exit_usage_for_proc(&gc_entry);
     let _ = h.kernel.mark_thread_dead(3);
     h.kernel
-        .record_child_exit_with_usage(3, 2, 3, 0, gc_usage, false);
+        .record_child_exit_with_usage(3, 2, 3, 0, gc_usage);
     h.pid = 2;
     h.tid = 2;
     assert_eq!(
@@ -357,7 +357,7 @@ fn wait4_waitid_children_rusage_peak_rss_and_proc_stat_accumulate_transitively()
     let c2_usage = exit_usage_for_proc(&c2_entry);
     let _ = h.kernel.mark_thread_dead(2);
     h.kernel
-        .record_child_exit_with_usage(2, 1, 2, 0, c2_usage, false);
+        .record_child_exit_with_usage(2, 1, 2, 0, c2_usage);
 
     // Back to parent PID 1: before reaping, `RUSAGE_CHILDREN` is still zero.
     h.pid = 1;
@@ -440,7 +440,6 @@ fn wait4_waitid_children_rusage_peak_rss_and_proc_stat_accumulate_transitively()
             cpu_sys_ns: 10_000_000,
             max_rss_bytes: 10 << 20,
         },
-        false,
     );
     assert!(!h.kernel.zombies.contains_key(&4));
     assert_eq!(

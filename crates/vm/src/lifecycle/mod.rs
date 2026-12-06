@@ -11,7 +11,6 @@ pub(crate) mod fork;
 mod fork_mem;
 pub(crate) mod threads;
 
-use wasmos_kernel::cputime::exit_usage_for_proc;
 use wasmos_kernel::mem::GuestMemory;
 use wasmos_kernel::state::ThreadEntry;
 use wasmos_kernel::syscall::mm::{BindMmapTeardownPlan, take_bind_shared_mmap_teardown};
@@ -113,8 +112,8 @@ pub(super) fn build_thread_entry(
 }
 
 /// Removes `pid` from [`wasmos_kernel::state::KernelState`] and [`crate::run_queue::OsRunQueue`],
-/// closes descriptors, reparents children to PID 1, records [`ZombieChild`], and wakes `wait4`
-/// after its [`ProcessVm`] has already been dropped.
+/// closes descriptors, reparents children to the nearest subreaper or PID 1, records
+/// [`ZombieChild`], and wakes `wait4` after its [`ProcessVm`] has already been dropped.
 pub(crate) fn finish_kernel_process(
     os: &Os,
     pid: i32,
@@ -124,54 +123,7 @@ pub(crate) fn finish_kernel_process(
     let pid1_outcome = is_pid1.then(|| OsOutcome::from_wait_status(wait_status));
     let stray_vm = {
         let mut k = os.lock_kernel()?;
-        k.flush_process_active_cpu_slice(pid);
-        let Some(proc_entry) = k.processes.remove(&pid) else {
-            let stray = os.sched.finish_exited_process(pid, pid1_outcome);
-            drop(k);
-            drop(stray);
-            return Ok(PostStep::ProcessExited {
-                pid1_exited: is_pid1,
-            });
-        };
-        let exit_usage = exit_usage_for_proc(&proc_entry);
-        let shown = proc_entry.exited();
-        k.proc_run_queue.retain(|&p| p != pid);
-        for &tid in &proc_entry.threads {
-            let _ = k.mark_thread_dead(tid);
-            k.sig2.forget_thread(tid);
-        }
-        k.sig2.forget_process(pid);
-        k.forget_process_timers(pid);
-        k.release_all_locks_for_pid(pid);
-        k.release_fd_table(proc_entry.fds);
-        if proc_entry.sid == pid {
-            k.pty_disassociate_session(pid, true);
-        }
-
-        let mut reparented_to_init = false;
-        for child in k.processes.values_mut() {
-            if child.ppid == pid {
-                child.ppid = 1;
-                reparented_to_init = true;
-            }
-        }
-        for z in k.zombies.values_mut() {
-            if z.ppid == pid {
-                z.ppid = 1;
-                reparented_to_init = true;
-            }
-        }
-        k.record_child_exit_with_usage(
-            pid,
-            proc_entry.ppid,
-            proc_entry.pgid,
-            wait_status,
-            exit_usage,
-            reparented_to_init,
-        );
-        if let Some(zombie) = k.zombies.get_mut(&pid) {
-            zombie.shown = shown;
-        }
+        let _ = k.retire_process(pid, wait_status);
         os.sched.finish_exited_process(pid, pid1_outcome)
     };
     drop(stray_vm);
@@ -244,7 +196,7 @@ pub(crate) async fn finish_single_thread(
 
 /// Tears down process `pid`, flushing `MAP_SHARED` mappings (offloading host bind-mount writes),
 /// dropping its [`ProcessVm`] and `wasmtime::Store`, closing open file descriptors, reparenting
-/// children to PID 1, and waking `wait4` (`docs/arch.md` §3.3).
+/// children to the nearest subreaper or PID 1, and waking `wait4` (`docs/arch.md` §3.3).
 pub(crate) async fn finish_process(
     os: &Os,
     mut proc_vm: Box<ProcessVm>,

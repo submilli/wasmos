@@ -18,6 +18,7 @@ pub mod io;
 pub mod mm;
 pub mod net;
 pub mod poll;
+pub mod prctl;
 pub mod process;
 pub mod riscv;
 pub mod seam;
@@ -40,6 +41,8 @@ mod dlopen_name_tests;
 mod fork_fb_tests;
 #[cfg(test)]
 mod fork_refusal_tests;
+#[cfg(test)]
+mod prctl_tests;
 #[cfg(test)]
 mod pty_session_tests;
 #[cfg(test)]

@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 mod job_control;
+mod reaper;
 mod signal;
 pub mod timer;
 #[cfg(test)]
@@ -20,6 +21,9 @@ mod hook_tests;
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod model_check;
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod reaper_tests;
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests;

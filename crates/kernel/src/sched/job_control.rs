@@ -244,23 +244,9 @@ impl KernelState {
     }
 
     /// Records termination of `pid`, applying `SA_NOCLDWAIT` / `SIGCHLD == SIG_IGN` auto-reaping
-    /// and notifying `ppid` (plus PID 1 when orphaned children/zombies were reparented).
-    pub fn record_child_exit(
-        &mut self,
-        pid: i32,
-        ppid: i32,
-        pgid: i32,
-        wait_status: i32,
-        reparented_to_init: bool,
-    ) {
-        self.record_child_exit_with_usage(
-            pid,
-            ppid,
-            pgid,
-            wait_status,
-            ChildExitUsage::default(),
-            reparented_to_init,
-        );
+    /// and notifying `ppid`.
+    pub fn record_child_exit(&mut self, pid: i32, ppid: i32, pgid: i32, wait_status: i32) {
+        self.record_child_exit_with_usage(pid, ppid, pgid, wait_status, ChildExitUsage::default());
     }
 
     /// Records termination of `pid` together with its accumulated CPU time and peak RSS `usage`.
@@ -271,14 +257,8 @@ impl KernelState {
         pgid: i32,
         wait_status: i32,
         usage: ChildExitUsage,
-        reparented_to_init: bool,
     ) {
-        let auto_reap = pid != 1
-            && self.processes.get(&ppid).is_some_and(|parent| {
-                let act = parent.sig_actions.get(SIGCHLD).unwrap_or_default();
-                act.handler == SIG_IGN || (act.flags & SA_NOCLDWAIT) != 0
-            });
-        if !auto_reap {
+        if pid == 1 || !self.reaps_children_on_exit(ppid) {
             self.zombies.insert(
                 pid,
                 ZombieChild {
@@ -290,30 +270,34 @@ impl KernelState {
                 },
             );
         }
-        let (si_code, si_status) = if (wait_status & 0x7f) == 0 {
-            (CLD_EXITED, (wait_status >> 8) & 0xff)
-        } else if (wait_status & 0x80) != 0 {
-            (CLD_DUMPED, wait_status & 0x7f)
-        } else {
-            (CLD_KILLED, wait_status & 0x7f)
-        };
         if pid != 1 {
+            let (si_code, si_status) = cld_exit_code(wait_status);
             self.notify_parent_cld(ppid, pid, si_code, si_status, false);
         }
-        if reparented_to_init && ppid != 1 {
-            let init_auto_reap = self.processes.get(&1).is_some_and(|init| {
-                let act = init.sig_actions.get(SIGCHLD).unwrap_or_default();
-                act.handler == SIG_IGN || (act.flags & SA_NOCLDWAIT) != 0
-            });
-            if init_auto_reap {
-                self.zombies.retain(|&zpid, z| zpid == 1 || z.ppid != 1);
-            }
-            self.wake_wait4_parent(1);
-        }
+    }
+
+    /// Whether the children of `pid` are reaped as they exit, without becoming zombies: its
+    /// `SIGCHLD` disposition is `SIG_IGN` or carries `SA_NOCLDWAIT`.
+    pub(super) fn reaps_children_on_exit(&self, pid: i32) -> bool {
+        self.processes.get(&pid).is_some_and(|parent| {
+            let act = parent.sig_actions.get(SIGCHLD).unwrap_or_default();
+            act.handler == SIG_IGN || (act.flags & SA_NOCLDWAIT) != 0
+        })
     }
 
     /// Wakes `ppid`'s `child_wq` and delivers `SIGCHLD` unless `SIGCHLD` is `SIG_IGN`.
     pub fn wake_wait4_parent(&mut self, ppid: i32) {
         self.notify_parent_cld(ppid, 0, CLD_EXITED, 0, false);
+    }
+}
+
+/// `SIGCHLD`'s `si_code` and `si_status` for a child that ended with `wait_status`.
+pub(super) const fn cld_exit_code(wait_status: i32) -> (i32, i32) {
+    if (wait_status & 0x7f) == 0 {
+        (CLD_EXITED, (wait_status >> 8) & 0xff)
+    } else if (wait_status & 0x80) != 0 {
+        (CLD_DUMPED, wait_status & 0x7f)
+    } else {
+        (CLD_KILLED, wait_status & 0x7f)
     }
 }

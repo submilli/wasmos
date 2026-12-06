@@ -304,6 +304,7 @@ pub(crate) fn register_pid1(
                 runnable_threads: VecDeque::new(),
                 child_wq: WaitQueue::new(),
                 group_exit_status: None,
+                child_subreaper: false,
                 dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
                 cpu: wasmos_kernel::cputime::ProcessCpuTime::started_at(started),
             },

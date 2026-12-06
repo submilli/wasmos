@@ -503,6 +503,8 @@ pub(crate) async fn clone_forked_process(
                         runnable_threads: VecDeque::new(),
                         child_wq: WaitQueue::new(),
                         group_exit_status: None,
+                        // Linux clears `is_child_subreaper` in a forked child.
+                        child_subreaper: false,
                         dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
                         cpu: wasmos_kernel::cputime::ProcessCpuTime::started_at(started),
                     },

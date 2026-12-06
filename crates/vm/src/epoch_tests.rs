@@ -342,6 +342,7 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
                     runnable_threads: VecDeque::new(),
                     child_wq: WaitQueue::new(),
                     group_exit_status: None,
+                    child_subreaper: false,
                     dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
                     cpu: wasmos_kernel::cputime::ProcessCpuTime::default(),
                 },

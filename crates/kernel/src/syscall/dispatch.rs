@@ -13,8 +13,8 @@ use wasmos_abi::syscalls::{SYSCALL_SPECS, nr};
 
 use super::seam::{SyscallCtx, SyscallOutcome};
 use super::{
-    arg_i32, arg_i64, arg_u64, clone3, fs, io, mm, net, poll, process, riscv, signal, signal_ext,
-    sync, time_sys, timerfd, timers,
+    arg_i32, arg_i64, arg_u64, clone3, fs, io, mm, net, poll, prctl, process, riscv, signal,
+    signal_ext, sync, time_sys, timerfd, timers,
 };
 use crate::state::ForkRequest;
 
@@ -183,7 +183,7 @@ const TASK_SYNC_SIG_TIME_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::SETRLIMIT, |c, a| time_sys::sys_prlimit64(c, 0, arg_i32(a, 0), arg_u64(a, 1), 0)),
     (nr::GETRUSAGE, |c, a| time_sys::sys_getrusage(c, arg_i32(a, 0), arg_u64(a, 1))),
     (nr::UMASK, |c, a| process::sys_umask(c, arg_i32(a, 0))),
-    (nr::PRCTL, sys_ok_zero),
+    (nr::PRCTL, |c, a| prctl::sys_prctl(c, arg_i32(a, 0), arg_u64(a, 1))),
     (nr::GETCPU, |c, a| time_sys::sys_getcpu(c, arg_u64(a, 0), arg_u64(a, 1))),
     (nr::GETTIMEOFDAY, |c, a| time_sys::sys_gettimeofday(c, arg_u64(a, 0))),
     (nr::GETPID, |c, _| process::sys_getpid(c)),

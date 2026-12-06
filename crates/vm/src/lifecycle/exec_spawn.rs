@@ -407,6 +407,7 @@ pub(crate) async fn spawn_new_process(
                         runnable_threads: VecDeque::new(),
                         child_wq: WaitQueue::new(),
                         group_exit_status: None,
+                        child_subreaper: false,
                         dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
                         cpu: ProcessCpuTime::started_at(started),
                     },

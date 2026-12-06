@@ -105,6 +105,7 @@ pub(crate) fn insert_test_proc_and_thread(
             runnable_threads: VecDeque::new(),
             child_wq: WaitQueue::new(),
             group_exit_status: None,
+            child_subreaper: false,
             dyncall_counts: crate::dyncall_counts::DyncallCounts::default(),
             cpu: crate::cputime::ProcessCpuTime::default(),
         });

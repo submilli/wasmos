@@ -73,6 +73,10 @@ pub const RLIMIT_NOFILE: i32 = 7;
 pub const RLIMIT_AS: i32 = 9;
 pub const RLIMIT_SIGPENDING: i32 = 11;
 
+// `prctl(2)` options (`linux/prctl.h`)
+pub const PR_SET_CHILD_SUBREAPER: i32 = 36;
+pub const PR_GET_CHILD_SUBREAPER: i32 = 37;
+
 // `clone(2)` flags (`linux/sched.h`)
 pub const CLONE_VM: u64 = 0x0000_0100;
 pub const CLONE_FS: u64 = 0x0000_0200;

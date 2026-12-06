@@ -268,7 +268,7 @@ fn thread_directed_tgsigqueue_sigpipe_sigtimedwait_signalfd_and_waitid_work() {
 
     h.kernel.processes.remove(&3);
     let _ = h.kernel.mark_thread_dead(3);
-    h.kernel.record_child_exit(3, 1, 3, 19 << 8, false);
+    h.kernel.record_child_exit(3, 1, 3, 19 << 8);
 
     assert_eq!(h.mem.write_u64(mask_ptr, sig_bit(SIGCHLD)), Ok(()));
     assert_eq!(
@@ -470,7 +470,7 @@ fn sa_matrix_autodisarm_sigsuspend_race_and_sigkill_priority_hold() {
         |k, _m| {
             k.processes.remove(&4);
             let _ = k.mark_thread_dead(4);
-            k.record_child_exit(4, 1, 4, 0, false);
+            k.record_child_exit(4, 1, 4, 0);
         },
     );
     assert_eq!(wait_out, SyscallOutcome::err(Errno::Echild));

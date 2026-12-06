@@ -242,6 +242,7 @@ These have no syscall number and cannot be reached through `syscall(nr, …)` or
 | `clone3` (435) | takes Linux's `struct clone_args` (64 to 4096 bytes) and creates a process in the cases `clone` does. Arguments Linux rejects fail with its error: `EINVAL`, `E2BIG` for a size above 4096 or a non-zero byte past the 88 the kernel knows, `EFAULT`. A flag other than `CLONE_VM`, `CLONE_VFORK` and the three tid flags (so `CLONE_PIDFD`, a namespace, a cgroup), an exit signal other than `SIGCHLD`, `set_tid`, or a stack fails with `ENOSYS`, on which callers fall back to `clone` or `fork`. |
 | `clone` through `SYS__syscall` | behaves as through `SYS_clone`. The number is only known at run time, so every call through this import is treated as one that may create a process ([8.2](#82-what-postlink-instruments)). |
 | `openat` (56) of `/dev/tty`, `ioctl` (29) on terminals | `/dev/tty` with no controlling terminal is the console rather than `ENXIO`, and `TIOCNOTTY` by a process that does not lead its session does nothing: the controlling terminal is a session's (`docs/arch.md` §5.5). `/dev/ptmx` and `/dev/pts/<n>` are otherwise Linux's, pairs numbered from 1. |
+| `prctl` (167) | `PR_SET_CHILD_SUBREAPER` and `PR_GET_CHILD_SUBREAPER` are Linux's (`docs/arch.md` §12.4). Every other option returns 0 and does nothing. |
 | `riscv_hwprobe` (258), `riscv_flush_icache` (259) | present, with riscv64's numbers ([12.5](#125-what-rv64-code-sees)). **v2.** |
 
 ### 5.5 The restart code

@@ -952,7 +952,7 @@ An OS ends with exactly one outcome. Nothing is reported as success unless pid 1
 
 There is no init process. PID 1 is the command the OS was started with.
 
-- Orphaned processes are re-parented to pid 1.
+- Orphaned processes are re-parented to the nearest living ancestor that marked itself a child subreaper with `prctl(PR_SET_CHILD_SUBREAPER)`, or to pid 1 when there is none, as Linux's `find_new_reaper` does (`crates/kernel/src/sched/reaper.rs`). An ancestor that is already exiting is passed over. The mark belongs to the process, so all its threads share it; it survives `execve`, and a new process starts without it, a forked child included. The children of a process are its process's, not a thread's, so Linux's preference for another live thread of the exiting group has nothing to choose here. A zombie that changes parent is announced to the new one as if it had just exited (`SIGCHLD` with its pid and status, and a `wait4` wake-up), or reaped at once if that parent ignores `SIGCHLD` or set `SA_NOCLDWAIT`; a live child that changes parent is not announced. There are no PID namespaces, so the last resort is always pid 1.
 - When pid 1 exits, every other process is killed and the OS ends.
 - Signals sent by the embedder are delivered to pid 1, or to the foreground process group for terminal signals.
 
