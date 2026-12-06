@@ -306,34 +306,34 @@ fn rwlock_concurrent_readers_and_exclusive_writers() {
 
 #[test]
 fn condvar_wait_while_notify_all_and_timeouts() {
-    let pair = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+    let state = Arc::new((Mutex::new((0usize, false)), Condvar::new(), Condvar::new()));
     let handles: Vec<_> = (0..6)
         .map(|_| {
-            let p = Arc::clone(&pair);
+            let s = Arc::clone(&state);
             thread::spawn(move || {
-                let (mu, cv) = &*p;
+                let (mu, cv_ready, cv_go) = &*s;
                 let mut st = mu.lock().unwrap();
                 st.0 += 1;
-                cv.notify_one();
-                let _st = cv.wait_while(st, |s| !s.1).unwrap();
+                cv_ready.notify_one();
+                let _st = cv_go.wait_while(st, |v| !v.1).unwrap();
             })
         })
         .collect();
 
     {
-        let (mu, cv) = &*pair;
-        let mut st = cv.wait_while(mu.lock().unwrap(), |s| s.0 < 6).unwrap();
+        let (mu, cv_ready, cv_go) = &*state;
+        let mut st = cv_ready.wait_while(mu.lock().unwrap(), |v| v.0 < 6).unwrap();
         st.1 = true;
-        cv.notify_all();
+        cv_go.notify_all();
     }
     for h in handles {
         h.join().unwrap();
     }
 
-    let (mu, cv) = &*pair;
+    let (mu, _, cv_go) = &*state;
     let g = mu.lock().unwrap();
-    let (g2, timeout_res) = cv
-        .wait_timeout_while(g, Duration::from_millis(20), |s| s.1)
+    let (g2, timeout_res) = cv_go
+        .wait_timeout_while(g, Duration::from_millis(20), |v| v.1)
         .unwrap();
     assert!(timeout_res.timed_out());
     assert!(g2.1);
