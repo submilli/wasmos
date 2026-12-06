@@ -19,6 +19,7 @@
       { "fixture": "threads/threads_sync.wasm", "dest": "/bin/threads_sync", "mode": "755" },
       { "fixture": "signals/altstack.wasm", "dest": "/bin/sig_altstack", "mode": "755" },
       { "fixture": "signals/fork_in_handler.wasm", "dest": "/bin/sig_fork_in_handler", "mode": "755" },
+      { "fixture": "signals/handler_type.wasm", "dest": "/bin/sig_handler_type", "mode": "755" },
       { "fixture": "signals/longjmp.wasm", "dest": "/bin/sig_longjmp", "mode": "755" },
       { "fixture": "signals/mask.wasm", "dest": "/bin/sig_mask", "mode": "755" },
       { "fixture": "signals/nested.wasm", "dest": "/bin/sig_nested", "mode": "755" },
@@ -291,6 +292,11 @@
       "id": "signals/siginfo",
       "argv": ["/bin/sig_siginfo"],
       "expected_file": "crates/kernel/tests/fixtures/signals/siginfo.expected"
+    },
+    {
+      "id": "signals/handler_type",
+      "argv": ["/bin/sig_handler_type"],
+      "expected_file": "crates/kernel/tests/fixtures/signals/handler_type.expected"
     },
     {
       "id": "signals/mask",

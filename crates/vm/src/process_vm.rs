@@ -242,6 +242,7 @@ impl ProcessVm {
                 slice_state: Arc::clone(&slice_state),
                 modules,
                 signal_poll: parts.dyn_state.as_ref().and_then(DynamicProcessVm::signal_poll),
+                table: parts.dyn_state.as_ref().map(|ds| ds.indirect_table),
             },
         );
         Self {

@@ -256,6 +256,16 @@
       "toolchain_digest": "sha256:bdc0eeab193621a1e3a3b2337c0b1518261aa79c1ab26c278e76b47bb7eecd97"
     },
     {
+      "path": "signals/handler_type.wasm",
+      "sha256": "eb2c41ec3288d8e5043d9fde08a6e5f34f356bb603a71ac7b4ddbfd77b1ad67e",
+      "size": 8666,
+      "abi_major": 2,
+      "source": "signals/handler_type.c",
+      "expected": "signals/handler_type.expected",
+      "toolchain": "toolchain-0.2.14",
+      "toolchain_digest": "sha256:bdc0eeab193621a1e3a3b2337c0b1518261aa79c1ab26c278e76b47bb7eecd97"
+    },
+    {
       "path": "signals/longjmp.wasm",
       "sha256": "ed889785330313ac8b91bcb2f9d985de88c4e74b2268b27fadaffbbba8213e60",
       "size": 9505,

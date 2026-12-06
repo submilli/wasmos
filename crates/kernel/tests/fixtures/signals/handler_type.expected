@@ -1,0 +1,6 @@
+three-argument handler without SA_SIGINFO 15
+  si_signo 15
+  has ucontext 1
+one-argument handler with SA_SIGINFO 10
+done
+status 0

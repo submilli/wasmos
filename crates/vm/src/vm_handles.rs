@@ -10,10 +10,11 @@ use std::sync::{Arc, Weak};
 
 use wasmos_hostmem::Reservation;
 use wasmos_kernel::crash::CrashFrame;
-use wasmtime::{Func, Global, Memory, Module};
+use wasmtime::{Func, Global, Memory, Module, Table};
 
 use crate::backtrace::{ProcessBacktraceCache, ProcessModuleEntry};
 use crate::epoch::ActiveSliceState;
+use crate::os::Os;
 
 /// Pending `dlsym` / `dlclose` / `dladdr` control operation queued from a guest fiber for the
 /// scheduler's post-step handler (`docs/arch.md` §5.2).
@@ -47,6 +48,9 @@ pub(crate) struct ProcessVmHandles {
     /// libc's `__submilli_signal_poll` in a dynamically linked process, which the kernel calls
     /// for RV64 code (`docs/arch.md` §8.6). A static module exports its own.
     pub(crate) signal_poll: Option<Func>,
+    /// The function table every module of a dynamically linked process imports. A static
+    /// module exports its own (`docs/abi.md` §2.5).
+    pub(crate) table: Option<Table>,
 }
 
 /// Leaf VM step-handle index synchronized with `ProcessVm` lifecycles so synchronous host
@@ -65,6 +69,7 @@ pub(crate) struct OsVmHandles {
     pub(crate) backtrace_caches: BTreeMap<i32, ProcessBacktraceCache>,
     pub(crate) stack_pointers: BTreeMap<i32, Global>,
     pub(crate) signal_polls: BTreeMap<i32, Func>,
+    pub(crate) tables: BTreeMap<i32, Table>,
     pub(crate) pending_dlfcn: BTreeMap<i32, PendingDlfcn>,
     pub(crate) dlfcn_results: BTreeMap<i32, i64>,
 }
@@ -83,6 +88,10 @@ impl OsVmHandles {
             Some(poll) => self.signal_polls.insert(pid, poll),
             None => self.signal_polls.remove(&pid),
         };
+        match handles.table {
+            Some(table) => self.tables.insert(pid, table),
+            None => self.tables.remove(&pid),
+        };
         self.backtrace_caches.remove(&pid);
     }
 
@@ -94,6 +103,7 @@ impl OsVmHandles {
             self.process_slices.remove(&pid);
             self.process_modules.remove(&pid);
             self.signal_polls.remove(&pid);
+            self.tables.remove(&pid);
             self.backtrace_caches.remove(&pid);
         }
     }
@@ -120,5 +130,19 @@ impl OsVmHandles {
             .get(&pid)
             .and_then(|cache| cache.get(pc))
             .cloned()
+    }
+}
+
+impl Os {
+    /// libc's `__submilli_signal_poll` in `pid`, if it is dynamically linked.
+    #[must_use]
+    pub(crate) fn process_signal_poll(&self, pid: i32) -> Option<Func> {
+        self.lock_handles().signal_polls.get(&pid).copied()
+    }
+
+    /// The function table of `pid`, if it is dynamically linked.
+    #[must_use]
+    pub(crate) fn process_table(&self, pid: i32) -> Option<Table> {
+        self.lock_handles().tables.get(&pid).copied()
     }
 }

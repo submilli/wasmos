@@ -22,7 +22,6 @@ use wasmos_kernel::syscall::seam::{
 };
 use wasmtime::{Caller, Engine, Func, FuncType, Linker, Memory, Store, Val, ValType, WasmBacktrace};
 
-use crate::backtrace::{exec_sys_backtrace_args, exec_sys_backtrace_symbolize_args};
 use crate::crash::build_crash_report_from_backtrace;
 use crate::epoch::HostYieldOutcome;
 use crate::error::KernelBug;
@@ -50,7 +49,7 @@ pub(crate) fn lock_caller_kernel(os: &Os) -> Result<KernelLockGuard<'_>, HostTra
         .map_err(|bug| HostTrap::KernelBug(bug.to_string()))
 }
 
-fn finish_caller_return(
+pub(crate) fn finish_caller_return(
     caller: &mut Caller<'_, StoreData>,
     os: &Os,
     pid: i32,
@@ -328,6 +327,12 @@ fn apply_syscall_control(
     }
 }
 
+/// The caller's OS, thread group and thread.
+pub(crate) fn caller_task(caller: &Caller<'_, StoreData>) -> (Arc<Os>, i32, i32) {
+    let d = caller.data();
+    (Arc::clone(d.os()), d.pid(), d.current_tid())
+}
+
 /// The calling thread's `__stack_pointer`, or 0 if it has none.
 fn thread_sp(caller: &mut Caller<'_, StoreData>) -> u64 {
     let (os, tid) = (Arc::clone(caller.data().os()), caller.data().current_tid());
@@ -405,45 +410,10 @@ pub(crate) fn build_shared_linker(engine: &Engine) -> Result<Linker<StoreData>, 
 #[derive(Clone, Copy)]
 enum SyscallDispatchKind {
     Static(SyscallHandler),
+    SigDeliver,
     Fallback,
     Backtrace,
     BacktraceSymbolize,
-}
-
-fn run_backtrace_import(
-    caller: &mut Caller<'_, StoreData>,
-    symbolize: bool,
-    args: &[u64],
-) -> wasmtime::Result<i64> {
-    let (os, pid, tid) = {
-        let d = caller.data();
-        (Arc::clone(d.os()), d.pid(), d.current_tid())
-    };
-    if pid <= 0 {
-        return Err(HostTrap::FaultSignal(SIGILL).into());
-    }
-    let exe_path = {
-        let mut kernel = lock_caller_kernel(&os)?;
-        begin_syscall(&mut kernel, tid);
-        kernel
-            .processes
-            .get(&pid)
-            .map(|p| p.exe_path.clone())
-            .unwrap_or_default()
-    };
-    let mem = os
-        .process_memory(pid)
-        .ok_or_else(|| HostTrap::KernelBug(format!("missing active memory for pid {pid}")))?;
-
-    let ret = if symbolize {
-        let mut guest_mem = ProcMem::for_caller(caller, mem)?;
-        exec_sys_backtrace_symbolize_args(&os, pid, &mut guest_mem, args)
-    } else {
-        let bt = WasmBacktrace::capture(&*caller);
-        let mut guest_mem = ProcMem::for_caller(caller, mem)?;
-        exec_sys_backtrace_args(&os, pid, &exe_path, &bt, &mut guest_mem, args)
-    };
-    finish_caller_return(caller, &os, pid, tid, mem, ret)
 }
 
 /// Registers every `linux.SYS_*` import from `SYSCALL_SPECS` onto `linker`.
@@ -461,6 +431,7 @@ fn register_syscalls(linker: &mut Linker<StoreData>) -> Result<(), KernelBug> {
         let func_ty = FuncType::new(&engine, params, [ValType::I64]);
         let dispatch = match spec.import_name {
             "SYS__syscall" => SyscallDispatchKind::Fallback,
+            "SYS_sigdeliver" => SyscallDispatchKind::SigDeliver,
             "SYS_backtrace" => SyscallDispatchKind::Backtrace,
             "SYS_backtrace_symbolize" => SyscallDispatchKind::BacktraceSymbolize,
             _ => SyscallDispatchKind::Static(lookup_import_handler(spec.import_name, spec.nr)),
@@ -482,13 +453,23 @@ fn register_syscalls(linker: &mut Linker<StoreData>) -> Result<(), KernelBug> {
                             let sp = if static_needs_sp { thread_sp(&mut caller) } else { 0 };
                             run_syscall(&mut caller, sp, false, h, &raw)?
                         }
+                        SyscallDispatchKind::SigDeliver => {
+                            let (os, pid, _) = caller_task(&caller);
+                            crate::sig_handler_type::sigdeliver(&mut caller, &os, pid, &raw)?
+                        }
                         SyscallDispatchKind::Fallback => {
                             let dyn_nr = u32::try_from(raw.first().copied().unwrap_or(u64::MAX)).unwrap_or(u32::MAX);
                             let sp = if dyn_nr == nr::SIGALTSTACK { thread_sp(&mut caller) } else { 0 };
                             run_syscall(&mut caller, sp, false, lookup_nr_handler(dyn_nr), raw.get(1..).unwrap_or(&[]))?
                         }
-                        SyscallDispatchKind::Backtrace => run_backtrace_import(&mut caller, false, &raw)?,
-                        SyscallDispatchKind::BacktraceSymbolize => run_backtrace_import(&mut caller, true, &raw)?,
+                        SyscallDispatchKind::Backtrace => {
+                            let task = caller_task(&caller);
+                            crate::linker_backtrace::run_backtrace_import(&mut caller, task, false, &raw)?
+                        }
+                        SyscallDispatchKind::BacktraceSymbolize => {
+                            let task = caller_task(&caller);
+                            crate::linker_backtrace::run_backtrace_import(&mut caller, task, true, &raw)?
+                        }
                     };
                     if let Some(slot) = results.first_mut() {
                         *slot = Val::I64(ret);

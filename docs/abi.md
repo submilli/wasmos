@@ -550,7 +550,7 @@ Rules:
 ```c
 struct __submilli_sigframe {        /* 400 bytes, 16-byte aligned */
     uint64_t   handler;    /*   0: a function pointer */
-    uint32_t   flags;      /*   8: the handler's sa_flags */
+    uint32_t   flags;      /*   8: the handler's sa_flags, SA_SIGINFO by its type */
     int32_t    signo;      /*  12 */
     uint64_t   reserved[2];/*  16: zero */
     siginfo_t  info;       /*  32: 128 bytes, Linux layout */
@@ -583,6 +583,8 @@ typedef struct __ucontext {         /* 232 bytes */
 - **`pc`, `fault_address` and `__reserved[0]`** have a meaning only in the frame of a fault of RV64 code ([12.8](#128-faults-in-rv64-code)): the address of the faulting instruction, the address the fault is for (as `si_addr`), and `rv64_regs`, the address of a 256-byte block `uint64_t gregs[32]` in riscv64 Linux's `__gregs` order: `gregs[0]` is `pc`, `gregs[i]` is `x<i>` for `i` from 1 to 31. In every other frame they are 0, except that `fault_address` is the `si_addr` of a fault `SYS_sigfault` raised ([5.3](#53-imports-that-are-not-linux-syscalls)).
 
 `struct sigaction` as passed to `rt_sigaction` is Linux's generic one: handler, flags, restorer, 8-byte mask. The restorer is ignored.
+
+- **`flags`** is the handler's `sa_flags`, except `SA_SIGINFO`, which says how libc calls the handler: with the signal number only, or with `&info` and `&uc` after it. A native ABI does not care which, and programs rely on it: Node.js installs its SIGINT and SIGTERM handler, which takes three arguments, as `sa_sigaction` without `SA_SIGINFO`. A WebAssembly indirect call of the wrong type traps. So the host looks the handler up in the function table and sets `SA_SIGINFO` if it is `(i32, i64, i64) -> ()`, clears it if it is `(i32) -> ()`, and leaves it as `sigaction` gave it for any other value. A handler of three arguments installed without `SA_SIGINFO` therefore gets a real `info` and `uc`, as it would from Linux on x86-64.
 
 ---
 
