@@ -34,9 +34,7 @@ pub struct CachedSpawnAttrs {
     pub sig_actions: SignalActions,
     pub sig_blocked: u64,
     pub umask: u32,
-    pub rlim_nofile: (u64, u64),
-    pub rlim_nproc: (u64, u64),
-    pub rlim_sigpending: (u64, u64),
+    pub rlimits: crate::rlimit::Rlimits,
     pub fd_limit: i32,
     /// Pty slave a file action opened that becomes the new session's controlling terminal.
     pub ctty: Option<u32>,
@@ -423,9 +421,7 @@ pub fn sys_spawn_async(
             SyscallOutcome::Control(SyscallControl::Spawn(Box::new(SpawnRequest {
                 image,
                 fds: done_draft.fds,
-                rlim_nofile: attrs.rlim_nofile,
-                rlim_nproc: attrs.rlim_nproc,
-                rlim_sigpending: attrs.rlim_sigpending,
+                rlimits: attrs.rlimits,
                 cwd: done_draft.cwd,
                 umask: attrs.umask,
                 sig_actions: attrs.sig_actions,

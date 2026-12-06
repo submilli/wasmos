@@ -36,7 +36,7 @@ fn sys_spawn_enforces_rlimit_nofile_and_opens_fifos() {
     let _ = h.kernel.vfs.ensure_file("/bin/child", 0o755, true, false);
     let _ = h.kernel.vfs.write_at("/bin/child", 0, b"\0asm\x01\0\0\0", false);
     if let Ok(p) = h.kernel.active_proc_mut() {
-        p.rlim_nofile = (5, 5);
+        p.rlimits = p.rlimits.with(wasmos_abi::linux::RLIMIT_NOFILE, (5, 5));
     }
 
     let exe_p = h.alloc_cstr("/bin/child");

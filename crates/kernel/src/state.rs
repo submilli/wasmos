@@ -22,7 +22,8 @@ use crate::entropy::Entropy;
 use crate::event::WaitQueue;
 use crate::fork_policy::{ForkRefusalLog, ProcessForkInfo};
 use crate::net::NetSubsystem;
-use crate::signal::{DEFAULT_RLIMIT_SIGPENDING, SigPending, SignalActions, SignalsV2};
+use crate::rlimit::Rlimits;
+use crate::signal::{SigPending, SignalActions, SignalsV2};
 use crate::syscall::seam::SyscallBlockState;
 use crate::timers::KernelTimers;
 use crate::tty::Tty;
@@ -80,9 +81,7 @@ pub struct ExecRequest {
 pub struct SpawnRequest {
     pub image: ExecRequest,
     pub fds: BTreeMap<i32, FdEntry>,
-    pub rlim_nofile: (u64, u64),
-    pub rlim_nproc: (u64, u64),
-    pub rlim_sigpending: (u64, u64),
+    pub rlimits: Rlimits,
     pub cwd: String,
     pub umask: u32,
     pub sig_actions: SignalActions,
@@ -228,9 +227,9 @@ pub struct ProcessEntry {
     pub mem_id: u64,
     pub mm: AddressSpace,
     pub fds: BTreeMap<i32, FdEntry>,
-    pub rlim_nofile: (u64, u64),
-    pub rlim_nproc: (u64, u64),
-    pub rlim_sigpending: (u64, u64),
+    /// `getrlimit(2)`. A new process takes its parent's, a forked or spawned child included,
+    /// and `execve` keeps them, as on Linux.
+    pub rlimits: Rlimits,
     pub cwd: String,
     pub umask: u32,
     pub sig_actions: SignalActions,
@@ -270,17 +269,10 @@ impl ProcessEntry {
         ExitedProc { comm: self.comm(), sid: self.sid, started_ns: self.cpu.started_ns }
     }
 
-    /// systemd's default: a soft limit that keeps descriptors within `select()`'s `FD_SETSIZE`, and a
-    /// hard limit that programs which need many descriptors raise it to (Node.js does at start-up;
-    /// each worker thread holds several).
-    pub const DEFAULT_RLIMIT_NOFILE: (u64, u64) = (1024, 524_288);
-    pub const DEFAULT_RLIMIT_NPROC: (u64, u64) = (DEFAULT_PIDS_MAX, DEFAULT_PIDS_MAX);
-    pub const DEFAULT_RLIMIT_SIGPENDING: (u64, u64) = DEFAULT_RLIMIT_SIGPENDING;
-
     #[must_use]
     pub fn fd_limit(&self) -> i32 {
         let cap = u64::try_from(crate::fd::MAX_FD_TABLE_SIZE).unwrap_or(1024);
-        i32::try_from(self.rlim_nofile.0.min(cap)).unwrap_or(crate::fd::MAX_FD_TABLE_SIZE)
+        i32::try_from(self.rlimits.nofile().0.min(cap)).unwrap_or(crate::fd::MAX_FD_TABLE_SIZE)
     }
 
     pub fn alloc_fd(&self, min_fd: i32) -> Result<i32, Errno> {
@@ -422,7 +414,7 @@ impl KernelState {
             self.pids_max_events = self.pids_max_events.saturating_add(1);
             return Err(Errno::Eagain);
         }
-        let rlim_cur = self.processes.get(&pid).ok_or(Errno::Esrch)?.rlim_nproc.0;
+        let rlim_cur = self.processes.get(&pid).ok_or(Errno::Esrch)?.rlimits.nproc().0;
         if current >= rlim_cur {
             return Err(Errno::Eagain);
         }

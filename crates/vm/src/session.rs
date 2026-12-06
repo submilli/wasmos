@@ -9,12 +9,13 @@ use std::sync::Arc;
 
 use tokio::sync::{Notify, mpsc};
 use wasmos_abi::TargetHeader;
-use wasmos_abi::linux::{O_RDWR, O_WRONLY};
+use wasmos_abi::linux::{O_RDWR, O_WRONLY, RLIMIT_NPROC};
 use wasmos_kernel::budget::BudgetedVec;
 use wasmos_kernel::crash::CrashLog;
 use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
 use wasmos_kernel::fork_policy::ForkRefusalLog;
 use wasmos_kernel::net::{NetSubsystem, NetworkConfig};
+use wasmos_kernel::rlimit::Rlimits;
 use wasmos_kernel::sched::{TimerHeap, VmSchedHook};
 use wasmos_kernel::signal::{SignalActions, SignalsV2};
 use wasmos_kernel::state::{
@@ -289,9 +290,7 @@ pub(crate) fn register_pid1(
                 mem_id: 1,
                 mm: pid1_mm,
                 fds: root_fds,
-                rlim_nofile: ProcessEntry::DEFAULT_RLIMIT_NOFILE,
-                rlim_nproc: (pids_max, pids_max),
-                rlim_sigpending: ProcessEntry::DEFAULT_RLIMIT_SIGPENDING,
+                rlimits: Rlimits::DEFAULT.with(RLIMIT_NPROC, (pids_max, pids_max)),
                 cwd: normalize_lexical(init.workdir),
                 umask: 0o022,
                 sig_actions: SignalActions::default(),

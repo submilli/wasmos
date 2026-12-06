@@ -184,7 +184,7 @@ impl KernelState {
         let cur_q = self.queued_signal_count(pid);
         let budget = self.budget.clone();
         if let Some(p) = self.processes.get_mut(&pid) {
-            let rlim = p.rlim_sigpending.0;
+            let rlim = p.rlimits.sigpending().0;
             if is_sigqueue {
                 p.sig_pending.push_queued(sig, info, &budget, cur_q, rlim)?;
             } else {
@@ -270,7 +270,7 @@ impl KernelState {
         }
 
         let cur_q = self.queued_signal_count(pid);
-        let rlim = self.processes.get(&pid).map_or(0, |p| p.rlim_sigpending.0);
+        let rlim = self.processes.get(&pid).map_or(0, |p| p.rlimits.sigpending().0);
         let budget = self.budget.clone();
         let mut should_wake = false;
         if let Some(t) = self.threads.get_mut(&tid) {

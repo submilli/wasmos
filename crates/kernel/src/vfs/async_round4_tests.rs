@@ -251,7 +251,7 @@ fn blocking_fifo_openat_preserves_reserved_fd_and_error_releases_pipe_budget() {
         assert_eq!(step_tid(&mut h, 1, 1, |c| sys_close(c, fd)), SyscallOutcome::ok(0));
     }
 
-    // 2. Clear reserved_fd mid-wait and drop rlim_nofile to 0 after unlinking FIFO: `EMFILE` in
+    // 2. Clear reserved_fd mid-wait and drop RLIMIT_NOFILE to 0 after unlinking FIFO: `EMFILE` in
     //    `finish_fifo_open` must release `pipe.readers` and free the 64 KiB pipe budget!
     begin_syscall(&mut h.kernel, 1);
     assert_eq!(
@@ -268,7 +268,7 @@ fn blocking_fifo_openat_preserves_reserved_fd_and_error_releases_pipe_budget() {
     );
     h.kernel.gc_dropped_fifos();
     if let Some(p) = h.kernel.processes.get_mut(&1) {
-        p.rlim_nofile = (0, 0);
+        p.rlimits = p.rlimits.with(wasmos_abi::linux::RLIMIT_NOFILE, (0, 0));
     }
     let _ = h.kernel.wake_thread(1);
     assert_eq!(

@@ -96,6 +96,8 @@ pub struct ProcEntrySnapshot {
     pub start_ticks: u64,
     /// `/proc/<pid>/oom_score_adj`.
     pub oom_score_adj: i32,
+    /// `/proc/<pid>/limits`.
+    pub rlimits: crate::rlimit::Rlimits,
     /// Each thread's TID and `/proc` state letter (`/proc/<pid>/task`).
     pub tasks: Vec<(i32, char)>,
     /// PIDs of the live children (`/proc/<pid>/task/<tid>/children`).

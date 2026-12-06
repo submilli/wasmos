@@ -89,12 +89,22 @@ pub const P_PGID: i32 = 2;
 pub const P_PIDFD: i32 = 3;
 
 // `prlimit64` resource numbers (`asm-generic/resource.h`)
+pub const RLIMIT_CPU: i32 = 0;
+pub const RLIMIT_FSIZE: i32 = 1;
+pub const RLIMIT_DATA: i32 = 2;
 pub const RLIMIT_STACK: i32 = 3;
-pub const RLIMIT_DATA: i32 = 5;
+pub const RLIMIT_CORE: i32 = 4;
+pub const RLIMIT_RSS: i32 = 5;
 pub const RLIMIT_NPROC: i32 = 6;
 pub const RLIMIT_NOFILE: i32 = 7;
+pub const RLIMIT_MEMLOCK: i32 = 8;
 pub const RLIMIT_AS: i32 = 9;
+pub const RLIMIT_LOCKS: i32 = 10;
 pub const RLIMIT_SIGPENDING: i32 = 11;
+pub const RLIMIT_MSGQUEUE: i32 = 12;
+pub const RLIMIT_NICE: i32 = 13;
+pub const RLIMIT_RTPRIO: i32 = 14;
+pub const RLIMIT_RTTIME: i32 = 15;
 
 // `prctl(2)` options (`linux/prctl.h`)
 pub const PR_SET_CHILD_SUBREAPER: i32 = 36;

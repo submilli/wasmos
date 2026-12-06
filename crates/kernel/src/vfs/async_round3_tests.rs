@@ -77,7 +77,7 @@ async fn openat_never_truncates_on_enotdir_eisdir_or_emfile_and_reserves_fd_agai
 
     // 3. At RLIMIT_NOFILE (3 open fds: 0, 1, 2), O_WRONLY | O_TRUNC fails EMFILE BEFORE truncating!
     if let Ok(p) = h.kernel.active_proc_mut() {
-        p.rlim_nofile = (3, 3);
+        p.rlimits = p.rlimits.with(wasmos_abi::linux::RLIMIT_NOFILE, (3, 3));
     }
     assert_eq!(
         run_async_tid(&mut h, 1, 1, |c| sys_openat(c, AT_FDCWD, db_p, O_WRONLY | O_TRUNC, 0)).await,
@@ -87,7 +87,7 @@ async fn openat_never_truncates_on_enotdir_eisdir_or_emfile_and_reserves_fd_agai
 
     // 4. Raise limit to 5: while tid=1 is mid-openat (reserving fd=3), sibling dup3(0, 3, 0) gets EBUSY and dup(0) gets 4!
     if let Ok(p) = h.kernel.active_proc_mut() {
-        p.rlim_nofile = (5, 5);
+        p.rlimits = p.rlimits.with(wasmos_abi::linux::RLIMIT_NOFILE, (5, 5));
     }
     begin_syscall(&mut h.kernel, 1);
     assert_eq!(step_tid(&mut h, 1, 1, |c| sys_openat(c, AT_FDCWD, db_p, O_RDONLY, 0)), SyscallOutcome::Block);

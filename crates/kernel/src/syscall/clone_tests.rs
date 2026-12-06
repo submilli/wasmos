@@ -143,13 +143,13 @@ fn clone_refuses_unsupported_flags_exit_signals_and_non_null_stacks() {
 fn fcntl_dupfd_returns_einval_at_or_above_rlimit_nofile() {
     let mut h = SyscallHarness::new();
     if let Some(p) = h.kernel.processes.get_mut(&1) {
-        p.rlim_nofile = (6, 6);
+        p.rlimits = p.rlimits.with(wasmos_abi::linux::RLIMIT_NOFILE, (6, 6));
     }
     assert_eq!(h.call(|c| sys_fcntl(c, 0, F_DUPFD, 6)), SyscallOutcome::err(Errno::Einval));
     assert_eq!(h.call(|c| sys_fcntl(c, 0, F_DUPFD_CLOEXEC, 10)), SyscallOutcome::err(Errno::Einval));
     assert_eq!(h.call(|c| sys_fcntl(c, 99, F_DUPFD, 10)), SyscallOutcome::err(Errno::Ebadf));
     assert_eq!(h.call(|c| sys_fcntl(c, 0, F_DUPFD_CLOEXEC, 5)), SyscallOutcome::ok(5));
-    // Now fd 5 is occupied and min_fd=5 < rlim_nofile=6, so no slot remains -> EMFILE.
+    // Now fd 5 is occupied and min_fd=5 < RLIMIT_NOFILE=6, so no slot remains -> EMFILE.
     assert_eq!(h.call(|c| sys_fcntl(c, 0, F_DUPFD_CLOEXEC, 5)), SyscallOutcome::err(Errno::Emfile));
 }
 

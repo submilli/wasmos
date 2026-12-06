@@ -13,8 +13,7 @@ use wasmos_abi::linux::{
     CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE,
     CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_ALARM,
     CLOCK_REALTIME_COARSE, CLOCK_TAI, CLOCK_THREAD_CPUTIME_ID, GRND_INSECURE, GRND_NONBLOCK,
-    GRND_RANDOM, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_SIGPENDING,
-    RLIMIT_STACK, TIMER_ABSTIME,
+    GRND_RANDOM, RLIMIT_NOFILE, TIMER_ABSTIME,
 };
 use wasmos_abi::wire::{Rlimit64, SysInfo, Timespec, Timeval, UtsName};
 use wasmos_abi::Errno;
@@ -145,6 +144,8 @@ pub fn sys_times(ctx: &mut SyscallCtx<'_>, tms_ptr: u64) -> SyscallOutcome {
         .into()
 }
 
+/// `prlimit64(2)`, and `getrlimit` / `setrlimit` through it: reads and sets any resource of
+/// [`crate::rlimit::Rlimits`]. Raising a hard limit is allowed, since every process runs as root.
 pub fn sys_prlimit64(
     ctx: &mut SyscallCtx<'_>,
     pid: i32,
@@ -153,7 +154,7 @@ pub fn sys_prlimit64(
     old_ptr: u64,
 ) -> SyscallOutcome {
     let res = (|| -> Result<i64, Errno> {
-        if pid < 0 || !(0..16).contains(&resource) {
+        if pid < 0 {
             return Err(Errno::Einval);
         }
         let target_pid = if pid == 0 { ctx.kernel.current_pid } else { pid };
@@ -170,34 +171,13 @@ pub fn sys_prlimit64(
         } else {
             None
         };
-        let (cur_nofile, cur_nproc, cur_sigpend) = {
-            let p = ctx.kernel.processes.get(&target_pid).ok_or(Errno::Esrch)?;
-            (p.rlim_nofile, p.rlim_nproc, p.rlim_sigpending)
-        };
-        let old_lim = match resource {
-            RLIMIT_STACK => Rlimit64 { cur: 8 << 20, max: 16 << 20 },
-            RLIMIT_NPROC => Rlimit64 { cur: cur_nproc.0, max: cur_nproc.1 },
-            RLIMIT_NOFILE => Rlimit64 { cur: cur_nofile.0, max: cur_nofile.1 },
-            RLIMIT_SIGPENDING => Rlimit64 { cur: cur_sigpend.0, max: cur_sigpend.1 },
-            // `RLIMIT_AS` and `RLIMIT_DATA` among them: the memory budget is the OS's
-            // `memory.max`, a limit on what is committed, as a cgroup's is, not on address
-            // space. Runtimes size reservations by `RLIMIT_AS` (V8's Wasm guard regions).
-            _ => Rlimit64 { cur: u64::MAX, max: u64::MAX },
-        };
+        let (cur, max) = ctx.kernel.processes.get(&target_pid).ok_or(Errno::Esrch)?.rlimits.get(resource)?;
         if old_ptr != 0 {
-            ctx.write_struct(old_ptr, &old_lim)?;
+            ctx.write_struct(old_ptr, &Rlimit64 { cur, max })?;
         }
         if let Some(lim) = new_lim {
-            if resource == RLIMIT_NOFILE {
-                let p = ctx.kernel.processes.get_mut(&target_pid).ok_or(Errno::Esrch)?;
-                p.rlim_nofile = (lim.cur, lim.max);
-            } else if resource == RLIMIT_NPROC {
-                let p = ctx.kernel.processes.get_mut(&target_pid).ok_or(Errno::Esrch)?;
-                p.rlim_nproc = (lim.cur, lim.max);
-            } else if resource == RLIMIT_SIGPENDING {
-                let p = ctx.kernel.processes.get_mut(&target_pid).ok_or(Errno::Esrch)?;
-                p.rlim_sigpending = (lim.cur, lim.max);
-            }
+            let p = ctx.kernel.processes.get_mut(&target_pid).ok_or(Errno::Esrch)?;
+            p.rlimits.set(resource, (lim.cur, lim.max))?;
         }
         Ok(0)
     })();

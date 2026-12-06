@@ -53,6 +53,7 @@ impl KernelState {
                     cstime_ticks: to_ticks(p.cpu.children_sys_ns),
                     start_ticks: to_ticks(p.cpu.started_ns),
                     oom_score_adj: p.oom_score_adj,
+                    rlimits: p.rlimits,
                 },
             );
         }
@@ -173,6 +174,7 @@ fn zombie_snapshot(pid: i32, z: &ZombieChild) -> ProcEntrySnapshot {
         cstime_ticks: 0,
         start_ticks: to_ticks(z.shown.started_ns),
         oom_score_adj: 0,
+        rlimits: crate::rlimit::Rlimits::DEFAULT,
         tasks: vec![(pid, 'Z')],
         children: Vec::new(),
     }

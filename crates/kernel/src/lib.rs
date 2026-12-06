@@ -17,6 +17,7 @@ pub mod mem;
 pub mod mm;
 pub mod net;
 pub mod oom;
+pub mod rlimit;
 pub mod sched;
 pub mod signal;
 pub mod state;

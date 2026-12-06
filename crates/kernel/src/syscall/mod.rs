@@ -57,6 +57,8 @@ mod pty_session_tests;
 #[cfg(test)]
 mod pty_tests;
 #[cfg(test)]
+mod rlimit_tests;
+#[cfg(test)]
 mod signal_complete_tests;
 #[cfg(test)]
 mod thread_exit_tests;

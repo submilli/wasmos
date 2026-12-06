@@ -29,6 +29,7 @@ fn view() -> ProcView {
         cstime_ticks: 0,
         start_ticks: 99,
         oom_score_adj: 0,
+        rlimits: crate::rlimit::Rlimits::DEFAULT,
         tasks,
         children,
     };
@@ -109,4 +110,24 @@ fn oom_score_adj_is_the_one_file_under_a_pid_a_write_changes() {
     // 1 MiB of 64 MiB resident is 15 thousandths: (1000 + 15 - 500) * 2 / 3.
     assert_eq!(text(&vfs, "/proc/8/oom_score", &view), "343\n");
     assert_eq!(text(&vfs, "/proc/7/oom_score", &view), "676\n");
+}
+
+#[test]
+fn limits_is_a_read_only_table_of_the_process_s_rlimits() {
+    let vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(4 << 20));
+    let mut view = view();
+    if let Some(p) = view.procs.get_mut(&8) {
+        p.rlimits = p.rlimits.with(wasmos_abi::linux::RLIMIT_CORE, (1_048_576, 1_048_576));
+    }
+    let listed = vfs.readdir("/proc/7", &view).unwrap_or_default().into_iter().any(|e| e.name == "limits");
+    assert!(listed);
+    assert_eq!(vfs.stat("/proc/8/limits", &view).map(|st| st.mode & 0o7777), Ok(0o444));
+    assert_eq!(super::ProcFs::tunable("/proc/8/limits"), None);
+    let limits = text(&vfs, "/proc/8/limits", &view);
+    let lines: Vec<&str> = limits.lines().collect();
+    assert_eq!(lines.first(), Some(&"Limit                     Soft Limit           Hard Limit           Units     "));
+    assert_eq!(lines.get(5), Some(&"Max core file size        1048576              1048576              bytes     "));
+    assert_eq!(lines.get(10), Some(&"Max address space         unlimited            unlimited            bytes     "));
+    let core7 = text(&vfs, "/proc/7/limits", &view).lines().nth(5).map(str::to_string);
+    assert_eq!(core7.as_deref(), Some("Max core file size        unlimited            unlimited            bytes     "));
 }
