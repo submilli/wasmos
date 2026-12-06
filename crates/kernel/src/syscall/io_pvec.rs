@@ -179,7 +179,7 @@ fn positioned_pwritev(
                 AsyncFsStep::Ready(Err(e)) => return SyscallOutcome::err(e),
             }
         } else {
-            match ctx.kernel.vfs.write_at(&path, offset, &[], append) {
+            match ctx.kernel.write_file_at(&path, offset, &[], append) {
                 Ok((_, end)) => end,
                 Err(e) => return SyscallOutcome::err(e),
             }
@@ -299,7 +299,7 @@ fn positioned_pwritev(
                     Ok(b) => b,
                     Err(e) => return short_or_err(total, e),
                 };
-                match ctx.kernel.vfs.write_at(&path, cur_off, &bytes, append) {
+                match ctx.kernel.write_file_at(&path, cur_off, &bytes, append) {
                     Ok(v) => v,
                     Err(e) => return short_or_err(total, e),
                 }

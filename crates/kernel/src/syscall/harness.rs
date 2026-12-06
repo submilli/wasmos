@@ -170,6 +170,7 @@ impl SyscallHarness {
                 child_wq: WaitQueue::new(),
                 group_exit_status: None,
                 child_subreaper: false,
+                oom_score_adj: 0,
                 dyncall_counts: crate::dyncall_counts::DyncallCounts::default(),
                 cpu: crate::cputime::ProcessCpuTime::default(),
             },

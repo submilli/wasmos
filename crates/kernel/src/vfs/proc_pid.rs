@@ -11,6 +11,45 @@ use super::{FdInfo, ProcEntrySnapshot, ProcNode, ProcView, de, join_nul};
 /// The link `ns/pid` names: Linux's initial PID namespace, which every process of an OS shares.
 const PID_NAMESPACE: &str = "pid:[4026531836]";
 
+/// The range of `oom_score_adj`. On Linux the lowest exempts the process from the OOM killer.
+const OOM_SCORE_ADJ_MIN: i32 = -1000;
+const OOM_SCORE_ADJ_MAX: i32 = 1000;
+
+/// A `/proc/<pid>` file a write changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcTunable {
+    /// `oom_score_adj`: the process's [`ProcEntrySnapshot::oom_score_adj`].
+    OomScoreAdj,
+}
+
+/// The PID and file of `/proc/<pid>/<name>` when it is a file a write changes.
+pub(super) fn tunable(norm_path: &str) -> Option<(i32, ProcTunable)> {
+    let (pid, name) = norm_path.strip_prefix("/proc/")?.split_once('/')?;
+    let pid = pid.parse::<i32>().ok().filter(|&p| p > 0)?;
+    (name == "oom_score_adj").then_some((pid, ProcTunable::OomScoreAdj))
+}
+
+/// What a write to `oom_score_adj` sets: a decimal integer, blanks and a newline around it
+/// allowed, in `-1000..=1000`; else `EINVAL`.
+pub fn parse_oom_score_adj(data: &[u8]) -> Result<i32, Errno> {
+    let text = std::str::from_utf8(data).map_err(|_| Errno::Einval)?.trim();
+    let value = text.parse::<i32>().map_err(|_| Errno::Einval)?;
+    (OOM_SCORE_ADJ_MIN..=OOM_SCORE_ADJ_MAX).contains(&value).then_some(value).ok_or(Errno::Einval)
+}
+
+/// `oom_score`, Linux's formula: the share of memory the process holds in thousandths plus
+/// `oom_score_adj`, offset by 1000 and scaled by 2/3 into `0..=1333`. `-1000` gives 0.
+fn oom_score(p: &ProcEntrySnapshot, view: &ProcView) -> i64 {
+    if p.oom_score_adj <= OOM_SCORE_ADJ_MIN {
+        return 0;
+    }
+    let total = i64::try_from(view.mem_total_bytes >> 12).unwrap_or(i64::MAX).max(1);
+    let rss = i64::try_from(p.vm_rss_bytes >> 12).unwrap_or(0);
+    let share = rss.saturating_mul(1000).checked_div(total).unwrap_or(0);
+    let badness = share.saturating_add(i64::from(p.oom_score_adj)).saturating_add(1000);
+    (badness.saturating_mul(2) / 3).clamp(0, 1333)
+}
+
 
 /// `stat` of the process (`id` its PID) or of one of its threads (`id` the TID).
 fn stat(id: i32, state: char, p: &ProcEntrySnapshot) -> ProcNode {
@@ -125,8 +164,11 @@ pub(super) fn lookup(pid: i32, p: &ProcEntrySnapshot, parts: &[&str], view: &Pro
             de(6, DT_LNK, "exe"), de(7, DT_LNK, "cwd"), de(8, DT_DIR, "fd"),
             de(9, DT_REG, "environ"), de(10, DT_REG, "statm"), de(11, DT_REG, "cgroup"),
             de(12, DT_REG, "mountinfo"), de(13, DT_REG, "dyncall"), de(14, DT_DIR, "task"),
-            de(15, DT_DIR, "ns"), de(16, DT_DIR, "fdinfo"),
+            de(15, DT_DIR, "ns"), de(16, DT_DIR, "fdinfo"), de(17, DT_REG, "oom_score"),
+            de(18, DT_REG, "oom_score_adj"),
         ])),
+        [_, "oom_score"] => Ok(ProcNode::File(format!("{}\n", oom_score(p, view)).into_bytes())),
+        [_, "oom_score_adj"] => Ok(ProcNode::File(format!("{}\n", p.oom_score_adj).into_bytes())),
         [_, "cgroup"] => Ok(ProcNode::File(b"0::/\n".to_vec())),
         [_, "mountinfo"] => Ok(ProcNode::File(render_mountinfo(&view.mounts))),
         [_, "dyncall"] => Ok(ProcNode::File(p.dyncall.render().into_bytes())),

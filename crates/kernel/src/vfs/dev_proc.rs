@@ -17,6 +17,8 @@ use crate::dyncall_counts::DyncallCounts;
 #[path = "proc_pid.rs"]
 mod pid;
 
+pub use pid::{ProcTunable, parse_oom_score_adj};
+
 const DEFAULT_MTIME: i64 = 1_700_000_000;
 
 /// Character device kinds exposed under `/dev`.
@@ -92,6 +94,8 @@ pub struct ProcEntrySnapshot {
     pub cstime_ticks: u64,
     /// Clock ticks since boot at which the process was created.
     pub start_ticks: u64,
+    /// `/proc/<pid>/oom_score_adj`.
+    pub oom_score_adj: i32,
     /// Each thread's TID and `/proc` state letter (`/proc/<pid>/task`).
     pub tasks: Vec<(i32, char)>,
     /// PIDs of the live children (`/proc/<pid>/task/<tid>/children`).
@@ -120,7 +124,10 @@ pub struct ProcView {
     pub pids_max: u64,
     pub pids_current: u64,
     pub pids_max_events: u64,
-    pub uptime_secs: u64,
+    /// Clock ticks (1/100 s) since boot (`/proc/uptime`).
+    pub uptime_ticks: u64,
+    /// Wall-clock second the OS booted (`btime` in `/proc/stat`).
+    pub boot_time_secs: u64,
     pub procs: BTreeMap<i32, ProcEntrySnapshot>,
     /// The mount table (`mountinfo`, `/proc/mounts`).
     pub mounts: Arc<[MountEntry]>,
@@ -143,19 +150,32 @@ fn format_cpuinfo(vcpu_count: usize) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn format_proc_stat(vcpu_count: usize) -> Vec<u8> {
-    let nr = vcpu_count.max(1);
+/// Every vCPU counts the whole uptime as idle: `/proc/stat`'s idle ticks and `/proc/uptime`'s
+/// idle seconds are the same figure.
+fn idle_ticks(view: &ProcView) -> u64 {
+    view.uptime_ticks.saturating_mul(u64::try_from(view.vcpu_count.max(1)).unwrap_or(1))
+}
+
+fn format_proc_stat(view: &ProcView) -> Vec<u8> {
+    let nr = view.vcpu_count.max(1);
     let nr_u64 = u64::try_from(nr).unwrap_or(1);
     let user = 100_u64.saturating_mul(nr_u64);
     let sys = 50_u64.saturating_mul(nr_u64);
-    let idle = 10_000_u64.saturating_mul(nr_u64);
+    let (idle, cpu_idle) = (idle_ticks(view), view.uptime_ticks);
     let mut out = String::with_capacity(nr.saturating_mul(40).saturating_add(128));
     let _ = writeln!(out, "cpu  {user} 0 {sys} {idle} 0 0 0 0 0 0");
     for cpu in 0..nr {
-        let _ = writeln!(out, "cpu{cpu} 100 0 50 10000 0 0 0 0 0 0");
+        let _ = writeln!(out, "cpu{cpu} 100 0 50 {cpu_idle} 0 0 0 0 0 0");
     }
-    out.push_str("ctxt 250\nbtime 1700000000\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n");
+    let btime = view.boot_time_secs;
+    let _ = write!(out, "ctxt 250\nbtime {btime}\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n");
     out.into_bytes()
+}
+
+/// `/proc/uptime`: seconds since boot and idle seconds summed over the vCPUs, to 1/100 s.
+fn format_uptime(view: &ProcView) -> Vec<u8> {
+    let (up, idle) = (view.uptime_ticks, idle_ticks(view));
+    format!("{}.{:02} {}.{:02}\n", up / 100, up % 100, idle / 100, idle % 100).into_bytes()
 }
 
 fn de(ino: u64, dtype: u8, name: impl Into<String>) -> DirEntry {
@@ -327,10 +347,19 @@ impl ProcFs {
         }
     }
 
+    /// The process and the file of a `/proc` file that can be written (`docs/arch.md` §12.5).
+    #[must_use]
+    pub fn tunable(norm_path: &str) -> Option<(i32, ProcTunable)> {
+        pid::tunable(norm_path)
+    }
+
     pub fn stat(norm_path: &str, view: &ProcView) -> Result<KStat, Errno> {
         let ino = hash_ino(norm_path);
         match Self::lookup(norm_path, view)? {
-            ProcNode::File(b) => Ok(KStat::synthetic(ino, S_IFREG | 0o444, u64::try_from(b.len()).unwrap_or(0), 0, DEFAULT_MTIME)),
+            ProcNode::File(b) => {
+                let mode = if Self::tunable(norm_path).is_some() { 0o644 } else { 0o444 };
+                Ok(KStat::synthetic(ino, S_IFREG | mode, u64::try_from(b.len()).unwrap_or(0), 0, DEFAULT_MTIME))
+            }
             ProcNode::Dir(_) => Ok(KStat::synthetic(ino, S_IFDIR | 0o555, 0, 0, DEFAULT_MTIME)),
             ProcNode::Symlink(t) => Ok(KStat::synthetic(ino, S_IFLNK | 0o777, u64::try_from(t.len()).unwrap_or(0), 0, DEFAULT_MTIME)),
         }
@@ -409,7 +438,7 @@ impl ProcFs {
             "/proc/mounts" => Some(ProcNode::File(render_mounts(&view.mounts))),
             "/proc/filesystems" => file(b"nodev\trootfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tsysfs\nnodev\tcgroup2\n"),
             "/proc/version" => file(b"Linux version 6.12.0-submilli (wasmos@submilli) #1 SMP PREEMPT_DYNAMIC\n"),
-            "/proc/uptime" => Some(ProcNode::File(format!("{}.00 0.00\n", view.uptime_secs).into_bytes())),
+            "/proc/uptime" => Some(ProcNode::File(format_uptime(view))),
             "/proc/loadavg" => file(b"0.10 0.10 0.05 1/1 1\n"),
             "/proc/sys" => Some(ProcNode::Dir(vec![
                 de(17, DT_DIR, "."), de(1, DT_DIR, ".."), de(18, DT_DIR, "kernel"), de(24, DT_DIR, "net"),
@@ -432,7 +461,7 @@ impl ProcFs {
             "/proc/sys/kernel/pid_max" => file(b"32768\n"),
             "/proc/sys/kernel/ngroups_max" => file(b"65536\n"),
             "/proc/cpuinfo" => Some(ProcNode::File(format_cpuinfo(view.vcpu_count))),
-            "/proc/stat" => Some(ProcNode::File(format_proc_stat(view.vcpu_count))),
+            "/proc/stat" => Some(ProcNode::File(format_proc_stat(view))),
             "/proc/meminfo" => {
                 let total_kb = view.mem_total_bytes >> 10;
                 let used_kb = view.mem_used_bytes >> 10;

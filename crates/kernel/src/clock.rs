@@ -19,6 +19,12 @@ pub trait Clock: Send + Sync {
     /// Wall-clock duration since the Unix epoch (`1970-01-01T00:00:00Z`).
     fn realtime(&self) -> Duration;
 
+    /// Wall-clock time at which the OS booted (`btime` in `/proc/stat`): the realtime clock
+    /// less the time since boot.
+    fn boot_time(&self) -> Duration {
+        self.realtime().saturating_sub(self.monotonic_elapsed())
+    }
+
     /// Host `Instant` corresponding to "now" for scheduler sleep deadlines.
     fn now_instant(&self) -> Instant;
 
@@ -52,14 +58,16 @@ pub trait Clock: Send + Sync {
 /// Production host clock anchored at OS boot `Instant`.
 pub struct HostClock {
     boot_instant: Instant,
+    /// The wall clock read with `boot_instant`, so `btime` stays put while the host clock moves.
+    boot_wall: Duration,
 }
 
 impl HostClock {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            boot_instant: Instant::now(),
-        }
+        let boot_instant = Instant::now();
+        let boot_wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::from_secs(DEFAULT_EPOCH_SECS));
+        Self { boot_instant, boot_wall }
     }
 }
 
@@ -78,6 +86,10 @@ impl Clock for HostClock {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::from_secs(DEFAULT_EPOCH_SECS))
+    }
+
+    fn boot_time(&self) -> Duration {
+        self.boot_wall
     }
 
     fn now_instant(&self) -> Instant {

@@ -31,7 +31,7 @@ fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
 fn run_busybox_with_vcpus(host: &Arc<Host>, bb_arc: &Arc<[u8]>, vcpus: usize, script: &str) -> (i32, String) {
     let mut base = BaseImage::new();
     base.insert_file("/bin/busybox", 0o755, Arc::clone(bb_arc));
-    for applet in ["sh", "nproc", "cat", "grep", "echo", "head", "ls"] {
+    for applet in ["sh", "nproc", "cat", "grep", "echo", "head", "ls", "cut"] {
         base.insert_symlink(&format!("/bin/{applet}"), "/bin/busybox");
     }
     let os = WasmOs::with_host(Arc::clone(host), 64 << 20).with_vcpus(vcpus);
@@ -69,7 +69,7 @@ fn busybox_nproc_proc_and_cgroup_report_configured_vcpus() {
         "echo nproc_all=$(nproc --all)\n",
         "echo cpuinfo_cnt=$(grep -c '^processor' /proc/cpuinfo)\n",
         "echo stat_cnt=$(grep -c '^cpu[0-9]' /proc/stat)\n",
-        "echo \"stat_agg=$(head -n 1 /proc/stat)\"\n",
+        "echo \"stat_agg=$(head -n 1 /proc/stat | cut -d ' ' -f 1-5,7-)\"\n",
         "echo cpu_max=$(cat /sys/fs/cgroup/cpu.max)\n",
         "echo cpu_online=$(cat /sys/devices/system/cpu/online)\n",
         "echo self_cgroup=$(cat /proc/self/cgroup)\n",
@@ -89,13 +89,12 @@ fn busybox_nproc_proc_and_cgroup_report_configured_vcpus() {
         };
         let agg_user = u64::try_from(vcpus).unwrap_or(1).saturating_mul(100);
         let agg_sys = u64::try_from(vcpus).unwrap_or(1).saturating_mul(50);
-        let agg_idle = u64::try_from(vcpus).unwrap_or(1).saturating_mul(10_000);
         let expected = format!(
             "nproc={vcpus}\n\
              nproc_all={vcpus}\n\
              cpuinfo_cnt={vcpus}\n\
              stat_cnt={vcpus}\n\
-             stat_agg=cpu  {agg_user} 0 {agg_sys} {agg_idle} 0 0 0 0 0 0\n\
+             stat_agg=cpu  {agg_user} 0 {agg_sys} 0 0 0 0 0 0\n\
              cpu_max={quota} 100000\n\
              cpu_online={online}\n\
              self_cgroup=0::/\n\

@@ -198,8 +198,7 @@ fn pwrite64_inner(
         Err(e) => return SyscallOutcome::err(e),
     };
     ctx.kernel
-        .vfs
-        .write_at(&path, offset, &bytes, false)
+        .write_file_at(&path, offset, &bytes, false)
         .map(|(written, _)| i64::try_from(written).unwrap_or(0))
         .into()
 }

@@ -47,7 +47,8 @@ fn empty_proc_view() -> ProcView {
         pids_max: crate::state::DEFAULT_PIDS_MAX,
         pids_current: 1,
         pids_max_events: 0,
-        uptime_secs: 0,
+        uptime_ticks: 0,
+        boot_time_secs: 0,
         procs: BTreeMap::new(),
     }
 }
@@ -278,6 +279,7 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
             cutime_ticks: 0,
             cstime_ticks: 0,
             start_ticks: 4321,
+            oom_score_adj: 0,
             tasks: vec![(42, 'R'), (43, 'S')],
             children: vec![50, 51],
         },
@@ -294,7 +296,8 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
         pids_max: crate::state::DEFAULT_PIDS_MAX,
         pids_current: 1,
         pids_max_events: 0,
-        uptime_secs: 1234,
+        uptime_ticks: 123_456,
+        boot_time_secs: 0,
         procs,
     };
 
@@ -342,7 +345,7 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
         assert!(meminfo.contains("MemAvailable:      49152 kB\n"));
     }
     assert_eq!(vfs.read_at("/proc/meminfo", 0, 9, &view), Ok(b"MemTotal:".to_vec()));
-    assert_eq!(vfs.read_all("/proc/uptime", &view), Ok(b"1234.00 0.00\n".to_vec()));
+    assert_eq!(vfs.read_all("/proc/uptime", &view), Ok(b"1234.56 1234.56\n".to_vec()));
     assert_eq!(vfs.read_all("/proc/sys/net/ipv4/ip_local_port_range", &view), Ok(b"49152\t65530\n".to_vec()));
     // /proc/<pid>/stat field 22: when the process started, in clock ticks since boot
     let stat = vfs.read_all("/proc/42/stat", &view).map(|b| String::from_utf8_lossy(&b).into_owned());

@@ -28,6 +28,7 @@ fn view() -> ProcView {
         cutime_ticks: 0,
         cstime_ticks: 0,
         start_ticks: 99,
+        oom_score_adj: 0,
         tasks,
         children,
     };
@@ -46,7 +47,8 @@ fn view() -> ProcView {
         pids_max: crate::state::DEFAULT_PIDS_MAX,
         pids_current: 3,
         pids_max_events: 0,
-        uptime_secs: 5,
+        uptime_ticks: 500,
+        boot_time_secs: 0,
         procs,
     }
 }
@@ -89,4 +91,22 @@ fn self_is_a_relative_link_and_every_process_shares_one_pid_namespace() {
     let ns = vfs.readlink("/proc/7/ns/pid", &view);
     assert_eq!(ns, Ok("pid:[4026531836]".to_string()));
     assert_eq!(vfs.readlink("/proc/8/ns/pid", &view), ns);
+}
+
+#[test]
+fn oom_score_adj_is_the_one_file_under_a_pid_a_write_changes() {
+    use super::{ProcFs, ProcTunable};
+    let vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(4 << 20));
+    let mut view = view();
+    if let Some(p) = view.procs.get_mut(&8) {
+        p.oom_score_adj = -500;
+    }
+    assert_eq!(ProcFs::tunable("/proc/8/oom_score_adj"), Some((8, ProcTunable::OomScoreAdj)));
+    for other in ["/proc/8/oom_score", "/proc/self/oom_score_adj", "/proc/8/task/8/oom_score_adj", "/proc/0/oom_score_adj"] {
+        assert_eq!(ProcFs::tunable(other), None, "{other}");
+    }
+    assert_eq!(text(&vfs, "/proc/8/oom_score_adj", &view), "-500\n");
+    // 1 MiB of 64 MiB resident is 15 thousandths: (1000 + 15 - 500) * 2 / 3.
+    assert_eq!(text(&vfs, "/proc/8/oom_score", &view), "343\n");
+    assert_eq!(text(&vfs, "/proc/7/oom_score", &view), "676\n");
 }

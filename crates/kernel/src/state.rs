@@ -251,6 +251,9 @@ pub struct ProcessEntry {
     /// forked child included.
     pub dyncall_counts: DyncallCounts,
     pub cpu: ProcessCpuTime,
+    /// `/proc/<pid>/oom_score_adj`, `-1000..=1000`. A new process takes its parent's, a forked
+    /// or spawned child included, and `execve` keeps it, as on Linux.
+    pub oom_score_adj: i32,
 }
 
 impl ProcessEntry {

@@ -52,6 +52,7 @@ impl KernelState {
                     cutime_ticks: to_ticks(p.cpu.children_user_ns),
                     cstime_ticks: to_ticks(p.cpu.children_sys_ns),
                     start_ticks: to_ticks(p.cpu.started_ns),
+                    oom_score_adj: p.oom_score_adj,
                 },
             );
         }
@@ -73,7 +74,10 @@ impl KernelState {
             pids_max: self.pids_max,
             pids_current: self.task_count(),
             pids_max_events: self.pids_max_events,
-            uptime_secs: self.clock.monotonic_elapsed().as_secs(),
+            uptime_ticks: crate::cputime::duration_to_u64_ns(self.clock.monotonic_elapsed())
+                .checked_div(crate::cputime::NS_PER_CLOCK_TICK)
+                .unwrap_or(0),
+            boot_time_secs: self.clock.boot_time().as_secs(),
             procs,
         }
     }
@@ -168,6 +172,7 @@ fn zombie_snapshot(pid: i32, z: &ZombieChild) -> ProcEntrySnapshot {
         cutime_ticks: 0,
         cstime_ticks: 0,
         start_ticks: to_ticks(z.shown.started_ns),
+        oom_score_adj: 0,
         tasks: vec![(pid, 'Z')],
         children: Vec::new(),
     }

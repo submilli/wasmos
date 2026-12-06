@@ -85,7 +85,7 @@ fn write_file(ctx: &mut SyscallCtx<'_>, plan: &Plan, bytes: &[u8]) -> SyscallOut
     };
     let off = plan.dst_pos.map_or(off, super::Pos::at);
     if !ctx.kernel.vfs.is_bind_path(&path) {
-        return match ctx.kernel.vfs.write_at(&path, off, bytes, false) {
+        return match ctx.kernel.write_file_at(&path, off, bytes, false) {
             Ok((n, end)) => commit(ctx, plan, n, Some(end)),
             Err(e) => finish(ctx, Err(e)),
         };

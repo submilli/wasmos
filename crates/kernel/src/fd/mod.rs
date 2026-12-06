@@ -4,6 +4,9 @@ pub mod locks;
 pub mod ops;
 pub mod pipe;
 mod proc_view;
+mod proc_write;
+#[cfg(test)]
+mod proc_write_tests;
 mod retarget;
 
 use std::collections::BTreeMap;

@@ -64,7 +64,9 @@ pub use self::async_op::{
 };
 pub use self::base::{BaseEntry, BaseImage};
 pub use self::bind::BindTable;
-pub use self::dev_proc::{CharDevice, DevFs, FdInfo, ProcEntrySnapshot, ProcFs, ProcNode, ProcView};
+pub use self::dev_proc::{
+    CharDevice, DevFs, FdInfo, ProcEntrySnapshot, ProcFs, ProcNode, ProcTunable, ProcView, parse_oom_score_adj,
+};
 pub use self::devpts::{DevPts, pts_stat};
 pub use self::host_fs::{
     BindMount, HostEntryKind, HostFile, HostFs, HostMetadata, ResolvedBind, StdHostFs,
@@ -269,6 +271,9 @@ impl Vfs {
         truncate: bool,
         exclusive: bool,
     ) -> Result<(), Errno> {
+        if ProcFs::tunable(norm_path).is_some() {
+            return if exclusive { Err(Errno::Eexist) } else { Ok(()) };
+        }
         check_ro_synth_write(norm_path)?;
         if self.binds.matches(norm_path) {
             return self.binds.ensure_file(norm_path, truncate, exclusive);

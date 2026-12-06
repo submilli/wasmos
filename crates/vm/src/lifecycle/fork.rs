@@ -469,7 +469,7 @@ pub(crate) async fn clone_forked_process(
                     req.clear_child_tid,
                 );
                 k.threads.insert(child_pid, c_entry);
-                let started = k.clock.monotonic_elapsed();
+                let (started, oom_score_adj) = (k.clock.monotonic_elapsed(), k.processes.get(&parent_pid).map_or(0, |p| p.oom_score_adj));
                 k.processes.insert(
                     child_pid,
                     ProcessEntry {
@@ -507,6 +507,7 @@ pub(crate) async fn clone_forked_process(
                         child_subreaper: false,
                         dyncall_counts: wasmos_kernel::dyncall_counts::DyncallCounts::default(),
                         cpu: wasmos_kernel::cputime::ProcessCpuTime::started_at(started),
+                        oom_score_adj,
                     },
                 );
                 k.enqueue_runnable(child_pid);

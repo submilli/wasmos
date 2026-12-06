@@ -129,7 +129,8 @@ impl WasmOs {
             pids_max: self.pids_max,
             pids_current: 1,
             pids_max_events: 0,
-            uptime_secs: 0,
+            uptime_ticks: 0,
+            boot_time_secs: 0,
             procs: BTreeMap::new(),
         };
         let vfs_probe = Vfs::with_host_fs(

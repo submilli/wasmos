@@ -226,7 +226,8 @@ mod tests {
             pids_max: crate::state::DEFAULT_PIDS_MAX,
             pids_current: 1,
             pids_max_events: 0,
-            uptime_secs: 0,
+            uptime_ticks: 0,
+            boot_time_secs: 0,
             procs: BTreeMap::new(),
         }
     }
@@ -317,9 +318,10 @@ mod tests {
             h.kernel.vfs.read_all("/proc/stat", &view).unwrap_or_default(),
         )
         .unwrap_or_default();
-        assert!(stat.starts_with("cpu  400 0 200 40000 0 0 0 0 0 0\n"));
+        // Idle is the uptime on each vCPU: none yet on the harness's clock.
+        assert!(stat.starts_with("cpu  400 0 200 0 0 0 0 0 0 0\n"));
         for i in 0..4 {
-            assert!(stat.contains(&format!("cpu{i} 100 0 50 10000 0 0 0 0 0 0\n")));
+            assert!(stat.contains(&format!("cpu{i} 100 0 50 0 0 0 0 0 0 0\n")));
         }
         assert!(!stat.contains("cpu4 "));
 

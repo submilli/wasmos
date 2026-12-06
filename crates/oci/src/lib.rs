@@ -162,7 +162,8 @@ mod tests {
                 pids_max: wasmos_kernel::state::DEFAULT_PIDS_MAX,
                 pids_current: 1,
                 pids_max_events: 0,
-                uptime_secs: 0,
+                uptime_ticks: 0,
+                boot_time_secs: 0,
                 procs: BTreeMap::new(),
             };
             assert_eq!(

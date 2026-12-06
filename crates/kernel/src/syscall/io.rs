@@ -427,7 +427,7 @@ pub(super) fn write_single_step(
             Ok(b) => b,
             Err(e) => return (SyscallOutcome::err(e), already_sent),
         };
-        let res = ctx.kernel.vfs.write_at(&path, offset, &bytes, (status_flags & O_APPEND) != 0).map(|(_, new_off)| {
+        let res = ctx.kernel.write_file_at(&path, offset, &bytes, (status_flags & O_APPEND) != 0).map(|(_, new_off)| {
             if let Some(ofd) = ctx.kernel.open_files.get_mut(&ofd_id) {
                 if let OpenFileKind::VfsFile { offset: off_ref, .. } = &mut ofd.kind {
                     *off_ref = new_off;
