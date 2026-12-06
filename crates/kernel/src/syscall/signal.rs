@@ -87,8 +87,11 @@ pub fn sys_kill(ctx: &mut SyscallCtx<'_>, pid: i32, sig: i32) -> SyscallOutcome 
                 }
             }
         } else {
+            // A zombie stays in its process group until it is reaped, so a group whose
+            // members have all exited still exists: `kill(-pgid, 0)` succeeds on it.
             let pgid = pid.saturating_neg();
-            if !ctx.kernel.processes.values().any(|p| p.pgid == pgid) {
+            let live = ctx.kernel.processes.values().any(|p| p.pgid == pgid);
+            if !live && !ctx.kernel.zombies.values().any(|z| z.pgid == pgid) {
                 return Err(Errno::Esrch);
             }
             if sig_u8 != 0 {
