@@ -45,6 +45,8 @@ mod fdinfo_tests;
 #[cfg(test)]
 mod openat2_tests;
 #[cfg(test)]
+mod riscv_flags_tests;
+#[cfg(test)]
 mod fork_fb_tests;
 #[cfg(test)]
 mod fork_refusal_tests;

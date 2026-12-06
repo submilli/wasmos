@@ -721,6 +721,18 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 - **Without a poll**, in a program that neither exports `__submilli_signal_poll` nor loads a libc that does, no handler runs inside RV64 code. A call a signal interrupts then returns `-EINTR`, also where the handler has `SA_RESTART`.
 - `sigaltstack` compares the code's `sp` with the alternate stack, not the `__stack_pointer` of the WebAssembly code that called it ([10.4](#104-the-alternate-stack)).
 - `clone` without `CLONE_VM` forks, subject to [8.3](#83-when-fork-is-refused). The `ecall` returns the child's pid in the parent and 0 in the child, and like any other it changes no register but `a0` ([12.6](#126-fork-and-dynamic-code)).
+- **Open flags are riscv64's.** riscv64 takes its open flags from `asm-generic/fcntl.h`; this ABI takes aarch64's, which numbers four of them differently. An `ecall` of `openat`, `openat2` (the `flags` of `struct open_how`) or `fcntl` with `F_SETFL` passes riscv64's, and `fcntl` with `F_GETFL` returns riscv64's. The kernel translates them (`wasmos_abi::riscv64`):
+
+  | Flag | riscv64 | This ABI |
+  |---|---|---|
+  | `O_DIRECT` | `040000` | `0200000` |
+  | `O_LARGEFILE` | `0100000` | `0400000` |
+  | `O_DIRECTORY` | `0200000` | `040000` |
+  | `O_NOFOLLOW` | `0400000` | `0100000` |
+
+  Every other open flag has the same bit on both, `__O_TMPFILE` included, so `O_TMPFILE` (`__O_TMPFILE | O_DIRECTORY`) translates with `O_DIRECTORY`. Without the translation, the `O_LARGEFILE` musl adds to every open would be `O_NOFOLLOW`, and no path through a symlink would open. The `flags:` line of `/proc/<pid>/fdinfo/<fd>` is text and stays in this ABI's numbers.
+- **Everything else is the same.** Both architectures take the syscall table, the structures (`struct stat`, `statfs`, `flock`, `epoll_event`, `termios`, `stack_t`), the `fcntl` commands, the `mmap` and `PROT_*` flags, the signal numbers, `SA_*` flags, ioctl numbers and socket constants from `asm-generic`; aarch64's additions (`SA_RESTORER`, `PROT_BTI`, `PROT_MTE`) are bits riscv64 code does not pass. The exception is `struct sigaction`: riscv64's has no `sa_restorer`, but `rt_sigaction` from an `ecall` takes this ABI's ([10.5](#105-structures-and-constants)), as `linux.SYS__syscall` does. A translated executable converts it ([16.3](#163-system-calls)).
+- **A call out takes this ABI's numbers.** A WebAssembly function the code calls ([12.3](#123-jumps-below-dyn_base)), libc's `open` or `fcntl` among them, was compiled against this ABI's headers, and the bridge passes its arguments without knowing what they mean. Code that calls libc passes libc's constants.
 
 ### 12.5 What RV64 code sees
 
@@ -979,6 +991,7 @@ Differences a program can observe, beyond those of [section 5.4](#54-differences
 | `clone` with `CLONE_THREAD` | makes a thread ([16.8](#168-threads)). The flags must include `CLONE_VM`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` and the stack must not be null, or the call fails with `EINVAL`. Linux accepts a null stack. |
 | `rt_sigaction` | takes riscv64's `struct sigaction` (handler, flags, 8-byte mask; no restorer), which the module converts to and from the kernel's ([10.5](#105-structures-and-constants)). A pointer that is not readable or writable ends the process with `SIGSEGV` where Linux returns `EFAULT`. |
 | `rt_sigreturn` | takes no argument, as on Linux: the frame is the one at `sp` ([16.6](#166-signals)). |
+| `openat`, `openat2`, `fcntl` | take riscv64's open flags and return them from `F_GETFL`; the kernel translates the four that this ABI numbers differently ([12.4](#124-system-calls-from-rv64-code)). The `flags:` of `/proc/<pid>/fdinfo/<fd>` are this ABI's. |
 
 ### 16.4 Process start
 

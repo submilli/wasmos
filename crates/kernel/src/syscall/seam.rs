@@ -180,6 +180,9 @@ pub struct SyscallCtx<'a> {
     pub tid: i32,
     pub sp: u64,
     pub mem: &'a mut dyn GuestMem,
+    /// The call is an `ecall` of RV64 code in executable memory, so its open flags are
+    /// riscv64's (`docs/abi.md` §12.4, `riscv::open_flags_in`). False unless the caller sets it.
+    pub rv64_ecall: bool,
 }
 
 impl<'a> SyscallCtx<'a> {
@@ -192,7 +195,7 @@ impl<'a> SyscallCtx<'a> {
     ) -> Self {
         kernel.current_pid = pid;
         kernel.current_tid = tid;
-        Self { kernel, pid, tid, sp, mem }
+        Self { kernel, pid, tid, sp, mem, rv64_ecall: false }
     }
 
     pub fn read_struct<T: AbiStruct>(&self, addr: u64) -> Result<T, Errno> {

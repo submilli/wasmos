@@ -11,7 +11,7 @@ use crate::vfs::{FdInfo, ProcEntrySnapshot, ProcView};
 
 /// Open flags that only matter while opening: a description does not keep them (Linux's
 /// `f_flags` drops them too).
-const OPEN_ONLY_FLAGS: i32 = O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC;
+pub(crate) const OPEN_ONLY_FLAGS: i32 = O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC;
 
 impl KernelState {
     pub fn build_proc_view(&self) -> ProcView {

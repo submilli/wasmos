@@ -1,0 +1,16 @@
+O_LARGEFILE 0100000 O_DIRECTORY 0200000 O_NOFOLLOW 0400000 O_DIRECT 040000
+open through a symlink: read 5 "hello"
+open through a link in the path: read 5 "hello"
+open /proc/self/exe: ok
+O_DIRECTORY on a file: ENOTDIR
+O_DIRECTORY on a directory: ok
+O_DIRECTORY through a symlink: ok
+O_NOFOLLOW on a symlink: ELOOP
+O_NOFOLLOW on a file: ok
+O_DIRECT on a file: ok
+openat2 through a symlink: ok
+openat2 O_DIRECTORY on a file: ENOTDIR
+openat2 O_NOFOLLOW on a symlink: ELOOP
+F_GETFL: accmode 2 largefile 1 nofollow 0 nonblock 0
+F_SETFL O_NONBLOCK: 0
+F_GETFL: accmode 2 largefile 1 nofollow 0 nonblock 1

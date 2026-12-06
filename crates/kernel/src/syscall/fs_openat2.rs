@@ -91,6 +91,10 @@ pub fn sys_openat2(
     size: u64,
 ) -> SyscallOutcome {
     let checked = read_open_how(ctx, how_ptr, size).and_then(|[flags, mode, resolve]| {
+        // A value with bits above the low 32 is refused as it is.
+        let flags = i32::try_from(flags).map_or(flags, |f| {
+            u64::from(crate::syscall::riscv::open_flags_in(ctx, f).cast_unsigned())
+        });
         check_open_how(flags, mode, resolve).map(|(f, m)| (f, m, resolve))
     });
     match checked {

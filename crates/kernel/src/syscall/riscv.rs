@@ -1,5 +1,6 @@
 //! The two RISC-V syscalls a program that writes RV64 code uses: `riscv_hwprobe` (258) and
-//! `riscv_flush_icache` (259) (`docs/abi.md` §12.5, `docs/arch.md` §8.9).
+//! `riscv_flush_icache` (259) (`docs/abi.md` §12.5, `docs/arch.md` §8.9), and the open flags of
+//! calls from RISC-V code, which riscv64 numbers differently (§12.4, §16.3).
 //!
 //! Every vCPU runs the same interpreter, so every CPU reports the same values: the instruction
 //! set of `AT_HWCAP` (IMA, F, D, C and V), and no Z extension.
@@ -14,7 +15,7 @@ use wasmos_abi::linux::{
     RISCV_HWPROBE_KEY_ZICBOZ_BLOCK_SIZE, RISCV_HWPROBE_MISALIGNED_UNKNOWN,
     RISCV_HWPROBE_PAIR_BYTES,
 };
-use wasmos_abi::{Errno, SYS_RISCV_FLUSH_ICACHE_LOCAL};
+use wasmos_abi::{Errno, SYS_RISCV_FLUSH_ICACHE_LOCAL, riscv64};
 
 use super::seam::{SyscallCtx, SyscallOutcome};
 
@@ -121,6 +122,23 @@ pub fn sys_riscv_flush_icache(
     } else {
         SyscallOutcome::err(Errno::Einval)
     }
+}
+
+/// Whether the open flags of the call are riscv64's: it is an `ecall` of RV64 code in a
+/// WebAssembly process (`docs/abi.md` §12.4), or any call of a translated RISC-V executable
+/// (§16.3), whose module passes the program's flags on unchanged.
+fn riscv64_flags(ctx: &SyscallCtx<'_>) -> bool {
+    ctx.rv64_ecall || ctx.kernel.active_proc().is_ok_and(|p| p.fork_info.is_riscv_aot)
+}
+
+/// The open flags `openat`, `openat2` and `fcntl(F_SETFL)` were passed, in this ABI's numbers.
+pub(crate) fn open_flags_in(ctx: &SyscallCtx<'_>, flags: i32) -> i32 {
+    if riscv64_flags(ctx) { riscv64::open_flags_to_abi(flags) } else { flags }
+}
+
+/// The open flags `fcntl(F_GETFL)` returns, in the caller's numbers.
+pub(crate) fn open_flags_out(ctx: &SyscallCtx<'_>, flags: i32) -> i32 {
+    if riscv64_flags(ctx) { riscv64::open_flags_from_abi(flags) } else { flags }
 }
 
 #[cfg(test)]

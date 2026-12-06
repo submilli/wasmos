@@ -7,7 +7,7 @@ use std::sync::Arc;
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
     CLOSE_RANGE_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_SETFD, F_SETFL,
-    F_SETLK, F_SETLKW, FD_CLOEXEC, FIONBIO, FIONREAD, O_ACCMODE, O_APPEND, O_CLOEXEC, O_NONBLOCK,
+    F_SETLK, F_SETLKW, FD_CLOEXEC, FIONBIO, FIONREAD, O_APPEND, O_CLOEXEC, O_NONBLOCK,
     O_WRONLY, SIOCGIFADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFINDEX, SIOCGIFNETMASK, SIOCGIFTXQLEN,
 };
 use wasmos_abi::wire::{IfConf, IfReq};
@@ -101,15 +101,19 @@ pub fn sys_fcntl(ctx: &mut SyscallCtx<'_>, fd: i32, cmd: i32, arg: u64) -> Sysca
             .into(),
         F_GETFL => (|| -> Result<i64, Errno> {
             let ofd_id = ctx.kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
-            Ok(i64::from(
-                ctx.kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?.status_flags,
-            ))
+            let flags = ctx.kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?.status_flags;
+            Ok(i64::from(crate::syscall::riscv::open_flags_out(ctx, flags)))
         })()
         .into(),
         F_SETFL => (|| -> Result<i64, Errno> {
+            let arg_i32 = crate::syscall::riscv::open_flags_in(ctx, arg_i32);
             let ofd_id = ctx.kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
             let ofd = ctx.kernel.open_files.get_mut(&ofd_id).ok_or(Errno::Ebadf)?;
-            ofd.status_flags = (ofd.status_flags & O_ACCMODE) | (arg_i32 & (O_APPEND | O_NONBLOCK));
+            // The other flags stay as `open` set them, as on Linux, less those that only
+            // matter while opening.
+            let settable = O_APPEND | O_NONBLOCK;
+            let kept = ofd.status_flags & !settable & !crate::fd::OPEN_ONLY_FLAGS;
+            ofd.status_flags = kept | (arg_i32 & settable);
             Ok(0)
         })()
         .into(),

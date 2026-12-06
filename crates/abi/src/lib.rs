@@ -8,6 +8,7 @@ pub mod backtrace;
 pub mod errno;
 pub mod image;
 pub mod linux;
+pub mod riscv64;
 pub mod signal;
 pub mod spawn;
 pub mod syscalls;

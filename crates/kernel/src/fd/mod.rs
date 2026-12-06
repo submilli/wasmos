@@ -17,6 +17,7 @@ use crate::tty::WinSize;
 use crate::vfs::CharDevice;
 
 pub use locks::FileLockTable;
+pub(crate) use proc_view::OPEN_ONLY_FLAGS;
 pub use ops::{
     DirSnapshot, FdEntry, MAX_FD_TABLE_SIZE, OpenFileDesc, OpenFileKind, alloc_lowest_fd, alloc_lowest_fd_below,
 };

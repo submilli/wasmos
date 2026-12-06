@@ -59,7 +59,8 @@ pub(super) fn deliver(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, c
 /// One `ecall`: the number is in `a7`, the arguments in `a0` to `a5`, and the result goes to
 /// `a0` (`docs/abi.md` §12.4). It is the call `linux.SYS__syscall` makes, on the same path: it
 /// may block, which suspends the fiber, and it may end the thread or the process, which comes
-/// back as the error.
+/// back as the error. Only its open flags differ: they are riscv64's, which the kernel
+/// translates.
 ///
 /// Afterwards it does what libc's wrapper does: it runs the handlers if a signal is waiting,
 /// and makes the call again, with the same arguments, if it returned the restart code.
@@ -70,7 +71,7 @@ pub(super) fn ecall(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, cpu
     let nr = u32::try_from(cpu.x(A7)).unwrap_or(u32::MAX);
     let args = [0_u8, 1, 2, 3, 4, 5].map(|arg| cpu.x(A0.saturating_add(arg)));
     loop {
-        let ret = run_syscall(caller, cpu.x(SP), lookup_nr_handler(nr), &args)?;
+        let ret = run_syscall(caller, cpu.x(SP), true, lookup_nr_handler(nr), &args)?;
         if fork::unwinding(caller, os, task)? {
             return Ok(Exit::Unwinding(Pending::Fork));
         }

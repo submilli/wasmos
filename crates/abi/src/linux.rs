@@ -24,7 +24,7 @@ pub const O_NOATIME: i32 = 0o1_000_000;
 pub const O_SYNC: i32 = 0o4_010_000;
 pub const O_PATH: i32 = 0o10_000_000;
 /// `__O_TMPFILE | O_DIRECTORY`.
-pub const O_TMPFILE: i32 = 0o20_200_000;
+pub const O_TMPFILE: i32 = 0o20_040_000;
 
 // `openat2` (`linux/openat2.h`): `struct open_how { u64 flags; u64 mode; u64 resolve; }`.
 pub const OPEN_HOW_SIZE_VER0: u64 = 24;

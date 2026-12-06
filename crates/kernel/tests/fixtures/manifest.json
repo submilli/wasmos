@@ -425,6 +425,16 @@
       "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
     },
     {
+      "path": "rv64/openflags.elf",
+      "sha256": "a2d7d80c1d2b6d0bc177512b6fd386f57215aa876d1e637b58ccd47ae614104b",
+      "size": 29120,
+      "abi_major": 2,
+      "source": "rv64/openflags.c",
+      "expected": "rv64/openflags.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
       "path": "rv64/vector.elf",
       "sha256": "afe918c1f51abe9d1c341d7914bd781451fb33a31743ab06fa10964d76c48b7f",
       "size": 37640,

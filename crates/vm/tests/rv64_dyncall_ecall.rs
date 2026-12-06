@@ -298,3 +298,38 @@ fn a_loop_of_system_calls_or_calls_out_is_preempted_and_can_be_killed() {
         assert_eq!(decode_i64s(&out.stdout), [i64::from(SIGKILL)], "wait4 reports SIGKILL");
     }
 }
+
+/// An `ecall` passes riscv64's open flags, four of which this ABI numbers differently
+/// (`docs/abi.md` §12.4): musl's `O_LARGEFILE` is the ABI's `O_NOFOLLOW`. A WebAssembly program
+/// passes the ABI's.
+#[test]
+fn an_ecall_passes_riscv64_open_flags() {
+    use wasmos_abi::riscv64;
+    let mut code = Code::default();
+    let syscall = code.func(&syscall());
+
+    let mut guest = Guest::new(&code);
+    let (target, link) = (guest.p.data(b"/dev/null\0"), guest.p.data(b"/tmp/null\0"));
+    guest.p.sys("SYS_symlinkat", &[Arg::I64(target), Arg::I32(linux::AT_FDCWD), Arg::I64(link)]);
+    guest.p.drop_top();
+    let open = |flags: i32| syscall_args(nr::OPENAT, &[i64::from(linux::AT_FDCWD), link, i64::from(flags), 0]);
+    // A symlink: what musl's `open(path, O_RDONLY)` passes opens it, as descriptor 3.
+    guest.call(SYSCALL, &open(riscv64::O_LARGEFILE), syscall);
+    guest.call(SYSCALL, &syscall_args(nr::FCNTL, &[3, i64::from(linux::F_GETFL)]), syscall);
+    guest.call(SYSCALL, &open(riscv64::O_DIRECTORY), syscall);
+    guest.call(SYSCALL, &open(riscv64::O_NOFOLLOW), syscall);
+    let wasm_open = |flags: i32| [Arg::I32(linux::AT_FDCWD), Arg::I64(link), Arg::I32(flags), Arg::I32(0)];
+    let _ = guest.p.record_sys("SYS_openat", &wasm_open(riscv64::O_LARGEFILE));
+    let _ = guest.p.record_sys("SYS_openat", &wasm_open(linux::O_LARGEFILE));
+    let _ = guest.p.record_sys("SYS_fcntl", &[Arg::I32(4), Arg::I32(linux::F_GETFL), Arg::I64(0)]);
+
+    let out = run_wasm(&guest.finish(), &["/bin/test"], &[], b"");
+    assert_eq!(out.exit_code, 0, "crashes: {:#?}", out.crashes);
+    let got = decode_i64s(&out.stdout);
+    let [fd, flags, dir, nofollow, wasm_nofollow, wasm_fd, wasm_flags] = got[..] else { panic!("{got:?}") };
+    assert_eq!(fd, 3);
+    assert_eq!(flags, i64::from(riscv64::O_LARGEFILE), "F_GETFL in riscv64's numbers");
+    assert_eq!((dir, nofollow), (Errno::Enotdir.to_syscall_ret(), Errno::Eloop.to_syscall_ret()));
+    assert_eq!(wasm_nofollow, Errno::Eloop.to_syscall_ret());
+    assert_eq!((wasm_fd, wasm_flags), (4, i64::from(linux::O_LARGEFILE)));
+}

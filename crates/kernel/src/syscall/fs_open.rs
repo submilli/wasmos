@@ -72,6 +72,7 @@ pub fn sys_openat(
     flags: i32,
     mode: i32,
 ) -> SyscallOutcome {
+    let flags = crate::syscall::riscv::open_flags_in(ctx, flags);
     open_resolve(ctx, (dirfd, path_ptr, 0), flags, mode)
 }
 

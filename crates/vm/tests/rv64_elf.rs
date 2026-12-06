@@ -149,6 +149,14 @@ fn what_the_go_runtime_needs_from_the_kernel() {
     assert_eq!(actual, format!("{}status 0\n", expected("rv64/goruntime.expected")));
 }
 
+/// riscv64 numbers four open flags differently from the ABI (`docs/abi.md` section 16.3).
+#[test]
+fn open_flags_are_riscv64s() {
+    let os = os_with(None, &[("openflags", "rv64/openflags.elf")]);
+    let actual = run(&os, &["/bin/openflags"], &[]);
+    assert_eq!(actual, format!("{}status 0\n", expected("rv64/openflags.expected")));
+}
+
 #[test]
 fn a_wasm_shell_runs_and_pipes_riscv64_programs() {
     let os = os_with(None, &[("torture", "rv64/torture.elf"), ("process", "rv64/process.elf")]);
