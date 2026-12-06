@@ -339,6 +339,8 @@ mod tests {
         )
         .unwrap_or_default();
         assert!(mounts.contains("cgroup2 /sys/fs/cgroup cgroup2 ro"));
+        // `/proc/<pid>/mounts` is the same table, as `/proc/self/mounts` readers expect.
+        assert_eq!(h.kernel.vfs.read_all("/proc/1/mounts", &view), Ok(mounts.into_bytes()));
 
         // Opening `/sys/fs/cgroup/cpu.max` for write fails with `EROFS`, while read succeeds.
         let p = h.alloc_cstr("/sys/fs/cgroup/cpu.max");

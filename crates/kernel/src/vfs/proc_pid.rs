@@ -5,7 +5,7 @@
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{DT_DIR, DT_LNK, DT_REG};
 
-use super::super::mounts::render_mountinfo;
+use super::super::mounts::{render_mountinfo, render_mounts};
 use super::{FdInfo, ProcEntrySnapshot, ProcNode, ProcView, de, join_nul};
 
 /// The link `ns/pid` names: Linux's initial PID namespace, which every process of an OS shares.
@@ -165,13 +165,14 @@ pub(super) fn lookup(pid: i32, p: &ProcEntrySnapshot, parts: &[&str], view: &Pro
             de(9, DT_REG, "environ"), de(10, DT_REG, "statm"), de(11, DT_REG, "cgroup"),
             de(12, DT_REG, "mountinfo"), de(13, DT_REG, "dyncall"), de(14, DT_DIR, "task"),
             de(15, DT_DIR, "ns"), de(16, DT_DIR, "fdinfo"), de(17, DT_REG, "oom_score"),
-            de(18, DT_REG, "oom_score_adj"), de(19, DT_REG, "limits"),
+            de(18, DT_REG, "oom_score_adj"), de(19, DT_REG, "limits"), de(20, DT_REG, "mounts"),
         ])),
         [_, "limits"] => Ok(ProcNode::File(p.rlimits.render_proc_limits().into_bytes())),
         [_, "oom_score"] => Ok(ProcNode::File(format!("{}\n", oom_score(p, view)).into_bytes())),
         [_, "oom_score_adj"] => Ok(ProcNode::File(format!("{}\n", p.oom_score_adj).into_bytes())),
         [_, "cgroup"] => Ok(ProcNode::File(b"0::/\n".to_vec())),
         [_, "mountinfo"] => Ok(ProcNode::File(render_mountinfo(&view.mounts))),
+        [_, "mounts"] => Ok(ProcNode::File(render_mounts(&view.mounts))),
         [_, "dyncall"] => Ok(ProcNode::File(p.dyncall.render().into_bytes())),
         [_, "comm"] => Ok(ProcNode::File(format!("{}\n", p.comm).into_bytes())),
         [_, "cmdline"] => Ok(join_nul(&p.argv)),
