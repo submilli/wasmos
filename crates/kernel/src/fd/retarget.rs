@@ -32,6 +32,18 @@ impl KernelState {
         }
     }
 
+    /// `RENAME_EXCHANGE` of `a` and `b`: descriptions under one now name the same place under
+    /// the other.
+    pub fn swap_vfs_paths(&mut self, a: &str, b: &str) {
+        for ofd in self.open_files.values_mut() {
+            if let OpenFileKind::VfsFile { path, .. } = &mut ofd.kind {
+                if let Some(moved) = rebase_path(path, a, b).or_else(|| rebase_path(path, b, a)) {
+                    *path = moved;
+                }
+            }
+        }
+    }
+
     /// Paths of the bind-mounted files that are open, for a bind operation to keep them.
     #[must_use]
     pub fn open_bind_paths(&self) -> Arc<BTreeSet<String>> {

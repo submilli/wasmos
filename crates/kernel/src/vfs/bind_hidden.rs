@@ -22,6 +22,7 @@ use wasmos_abi::Errno;
 use super::Vfs;
 use super::bind::{BindTable, ResolvedBind};
 use super::host_fs::HostMetadata;
+use super::overlay::RenameMode;
 use super::path::{join_clean, rebase_path, split_parent};
 
 const HIDDEN_PREFIX: &str = ".wasmos-unlinked-";
@@ -34,6 +35,32 @@ pub(crate) struct HiddenNames {
     names: BTreeMap<String, (u64, u64)>,
     moves: Vec<(String, String)>,
     next: u64,
+}
+
+/// A name no guest path can have (normalized paths never hold `//`): where one side of an
+/// exchange waits in the journal while the other takes its place.
+const EXCHANGE_SCRATCH: &str = "//rename-exchange";
+
+impl HiddenNames {
+    /// Records that `old` (and the tree under it) is now `new`: hidden names follow, and the
+    /// move is journaled for open descriptions when `journal`.
+    fn note_move(&mut self, old: &str, new: &str, journal: bool) {
+        let renamed: Vec<(String, String)> = self
+            .names
+            .keys()
+            .filter_map(|n| rebase_path(n, old, new).map(|r| (n.clone(), r)))
+            .collect();
+        for (name, rebased) in renamed {
+            let id = self.names.remove(&name);
+            // A hidden file the guest renames is an ordinary file again.
+            if let Some(id) = id.filter(|_| name != old) {
+                self.names.insert(rebased, id);
+            }
+        }
+        if journal {
+            self.moves.push((old.to_string(), new.to_string()));
+        }
+    }
 }
 
 /// Whether `open` holds `path` or a path under it.
@@ -137,22 +164,73 @@ impl BindTable {
             return Err(e);
         }
         let mut h = self.hidden_names();
-        let renamed: Vec<(String, String)> = h
-            .names
-            .keys()
-            .filter_map(|n| rebase_path(n, old_norm, new_norm).map(|r| (n.clone(), r)))
-            .collect();
-        for (name, rebased) in renamed {
-            let id = h.names.remove(&name);
-            // A hidden file the guest renames is an ordinary file again.
-            if let Some(id) = id.filter(|_| name != old_norm) {
-                h.names.insert(rebased, id);
+        h.note_move(old_norm, new_norm, open_at_or_under(open, old_norm));
+        Ok(())
+    }
+
+    /// `renameat2(old_norm, new_norm, mode)`. [`RenameMode::Replace`] is
+    /// [`Self::rename_keeping_open`]; the other two never drop a file, so nothing is hidden,
+    /// and the host does the check and the move in one call (`HostFs::rename_with`), so they
+    /// are atomic on the host as well as under the namespace lock. A host that cannot do them
+    /// gives `EINVAL`, as a Linux filesystem without the flag does.
+    pub fn rename_with_mode(
+        &self,
+        old_norm: &str,
+        new_norm: &str,
+        mode: RenameMode,
+        open: &BTreeSet<String>,
+    ) -> Result<(), Errno> {
+        if mode == RenameMode::Replace {
+            return self.rename_keeping_open(old_norm, new_norm, open);
+        }
+        let _ns = self.ns_write_for_pair(old_norm, new_norm);
+        if self.is_mount_or_ancestor(old_norm) || self.is_mount_or_ancestor(new_norm) {
+            return Err(Errno::Eperm);
+        }
+        let b1 = self.renamable_inner(old_norm)?;
+        let b2 = self.renamable_inner(new_norm)?;
+        if b1.mount_idx != b2.mount_idx {
+            return Err(Errno::Exdev);
+        }
+        let old_meta = self.host_fs.symlink_metadata(&b1.host_path)?;
+        let new_meta = self.host_fs.symlink_metadata(&b2.host_path);
+        if mode == RenameMode::NoReplace {
+            if old_norm == new_norm || new_meta.is_ok() {
+                return Err(Errno::Eexist);
+            }
+        } else {
+            if new_meta?.same_file(old_meta) || old_norm == new_norm {
+                return Ok(());
+            }
+            if rebase_path(new_norm, old_norm, "/").is_some()
+                || rebase_path(old_norm, new_norm, "/").is_some()
+            {
+                return Err(Errno::Einval);
             }
         }
-        if open_at_or_under(open, old_norm) {
-            h.moves.push((old_norm.to_string(), new_norm.to_string()));
+        self.host_fs.rename_with(&b1.host_path, &b2.host_path, mode)?;
+        let journal = open_at_or_under(open, old_norm) || open_at_or_under(open, new_norm);
+        let mut h = self.hidden_names();
+        if mode == RenameMode::Exchange {
+            h.note_move(old_norm, EXCHANGE_SCRATCH, journal);
+            h.note_move(new_norm, old_norm, journal);
+            h.note_move(EXCHANGE_SCRATCH, new_norm, journal);
+        } else {
+            h.note_move(old_norm, new_norm, journal);
         }
         Ok(())
+    }
+
+    /// Resolves one side of a `renameat2` and checks it may be renamed.
+    fn renamable_inner(&self, norm: &str) -> Result<ResolvedBind, Errno> {
+        let b = self.resolve_nofollow_inner(norm)?.ok_or(Errno::Exdev)?;
+        if b.is_mount_root || b.synthetic_dir || self.is_mount_or_ancestor(&b.guest_path) {
+            return Err(Errno::Eperm);
+        }
+        if b.read_only {
+            return Err(Errno::Erofs);
+        }
+        Ok(b)
     }
 
     /// Renames the host file `host_path` (guest `guest`, metadata `meta`) to a fresh hidden name

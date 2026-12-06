@@ -12,6 +12,7 @@ pub use super::bind::{BindMount, ResolvedBind, resolve_in_bind};
 
 #[path = "host_fs_io.rs"]
 mod io;
+use super::overlay::RenameMode;
 use io::{
     classify_file_type, io_to_errno, metadata_to_host, read_all_file, read_at_file, write_at_file,
 };
@@ -92,6 +93,16 @@ pub trait HostFs: Send + Sync {
     fn mkdir(&self, path: &Path, mode: u32) -> Result<(), Errno>;
     fn unlink(&self, path: &Path, remove_dir: bool) -> Result<(), Errno>;
     fn rename(&self, from: &Path, to: &Path) -> Result<(), Errno>;
+    /// `rename` with `renameat2` semantics: [`RenameMode::NoReplace`] fails with `EEXIST` if
+    /// `to` exists and [`RenameMode::Exchange`] swaps the two, each in one host operation. A
+    /// backend that cannot do that atomically gives `EINVAL`, as Linux does for a filesystem
+    /// without the flag; it must not emulate it with separate steps.
+    fn rename_with(&self, from: &Path, to: &Path, mode: RenameMode) -> Result<(), Errno> {
+        match mode {
+            RenameMode::Replace => self.rename(from, to),
+            RenameMode::NoReplace | RenameMode::Exchange => Err(Errno::Einval),
+        }
+    }
     fn hard_link(&self, src: &Path, dst: &Path) -> Result<(), Errno>;
     fn symlink(&self, target: &str, link_path: &Path) -> Result<(), Errno>;
     fn readlink(&self, path: &Path) -> Result<PathBuf, Errno>;
@@ -190,6 +201,13 @@ impl HostFs for StdHostFs {
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), Errno> {
         fs::rename(from, to).map_err(io_to_errno)
+    }
+
+    fn rename_with(&self, from: &Path, to: &Path, mode: RenameMode) -> Result<(), Errno> {
+        match mode {
+            RenameMode::Replace => self.rename(from, to),
+            RenameMode::NoReplace | RenameMode::Exchange => io::rename_flags(from, to, mode),
+        }
     }
 
     fn hard_link(&self, src: &Path, dst: &Path) -> Result<(), Errno> {

@@ -8,7 +8,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use wasmos_abi::Errno;
 
-use super::{HostEntryKind, HostMetadata};
+use super::{HostEntryKind, HostMetadata, RenameMode};
 
 pub(super) fn classify_file_type(ft: fs::FileType) -> HostEntryKind {
     if ft.is_dir() {
@@ -176,4 +176,39 @@ pub(super) fn io_to_errno(err: std::io::Error) -> Errno {
         ErrorKind::NotADirectory => Errno::Enotdir,
         _ => Errno::Eio,
     }
+}
+
+/// `renameat2(from, to, RENAME_NOREPLACE | RENAME_EXCHANGE)` on the host: Linux `renameat2`,
+/// or `renameatx_np` with `RENAME_EXCL` / `RENAME_SWAP` on Apple systems. A host filesystem
+/// that does not support the flag answers `EINVAL`, as Linux does.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+pub(super) fn rename_flags(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    mode: RenameMode,
+) -> Result<(), Errno> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    let flags = match mode {
+        RenameMode::Replace => RenameFlags::empty(),
+        RenameMode::NoReplace => RenameFlags::NOREPLACE,
+        RenameMode::Exchange => RenameFlags::EXCHANGE,
+    };
+    renameat_with(CWD, from, CWD, to, flags).map_err(|e| {
+        let err = std::io::Error::from(e);
+        if err.kind() == std::io::ErrorKind::Unsupported {
+            Errno::Einval
+        } else {
+            io_to_errno(err)
+        }
+    })
+}
+
+/// No atomic `RENAME_NOREPLACE` / `RENAME_EXCHANGE` on this host: `EINVAL`.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+pub(super) fn rename_flags(
+    _from: &std::path::Path,
+    _to: &std::path::Path,
+    _mode: RenameMode,
+) -> Result<(), Errno> {
+    Err(Errno::Einval)
 }

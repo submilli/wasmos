@@ -12,12 +12,17 @@ mod open;
 mod getdents;
 #[path = "fs_stat.rs"]
 mod stat;
+#[path = "fs_rename.rs"]
+mod rename;
 #[cfg(test)]
 #[path = "fs_tests.rs"]
 mod tests;
 #[cfg(test)]
 #[path = "fs_open_rename_tests.rs"]
 mod open_rename_tests;
+#[cfg(test)]
+#[path = "fs_rename_tests.rs"]
+mod rename_tests;
 #[cfg(test)]
 #[path = "fs_bind_identity_tests.rs"]
 mod bind_identity_tests;
@@ -28,6 +33,7 @@ mod getdents_tests;
 pub use self::fifo::sys_mknodat;
 pub(super) use self::open::parse_proc_self_fd;
 pub use self::open::sys_openat;
+pub use self::rename::{sys_renameat, sys_renameat2};
 pub use self::getdents::sys_getdents64;
 pub use self::stat::{
     sys_fstat, sys_fsync, sys_newfstatat, sys_readlinkat, sys_statfs, sys_statx,
@@ -287,35 +293,6 @@ pub fn sys_linkat(
         |binds, o, n| binds.link_paths(o, n),
         |c, o, n| {
             c.kernel.vfs.link(o, n)?;
-            Ok(0)
-        },
-    )
-}
-
-pub fn sys_renameat(
-    ctx: &mut SyscallCtx<'_>,
-    olddirfd: i32,
-    old_ptr: u64,
-    newdirfd: i32,
-    new_ptr: u64,
-) -> SyscallOutcome {
-    let open = ctx.kernel.open_bind_paths();
-    dispatch_two_path_at(
-        ctx,
-        true,
-        |c| plan_at_initial(c, olddirfd, old_ptr, false).map(|(p, _)| p),
-        |c| plan_at_initial(c, newdirfd, new_ptr, false).map(|(p, _)| p),
-        move |binds, o, n| binds.rename_keeping_open(o, n, &open),
-        |c, o, n| {
-            let keep_target = o != n && c.kernel.vfs_path_is_open(n);
-            let renamed = c.kernel.vfs.rename_keeping_open(o, n, keep_target)?;
-            if let Some(hidden) = renamed.hidden {
-                c.kernel.retarget_vfs_paths(n, &hidden);
-            }
-            if renamed.moved {
-                c.kernel.retarget_vfs_paths(o, n);
-            }
-            c.kernel.gc_dropped_fifos();
             Ok(0)
         },
     )

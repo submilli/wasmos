@@ -18,7 +18,7 @@ use crate::clock::{Clock, HostClock};
 
 #[path = "overlay_rename.rs"]
 mod rename;
-pub use rename::Renamed;
+pub use rename::{RenameMode, Renamed};
 
 const DEFAULT_MTIME: i64 = 1_700_000_000;
 

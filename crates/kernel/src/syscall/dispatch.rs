@@ -73,7 +73,7 @@ const FS_IO_POLL_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::SYMLINKAT, |c, a| fs::sys_symlinkat(c, arg_u64(a, 0), arg_i32(a, 1), arg_u64(a, 2))),
     (nr::LINKAT, |c, a| fs::sys_linkat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 3), arg_i32(a, 4))),
     (nr::RENAMEAT, |c, a| fs::sys_renameat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 3))),
-    (nr::RENAMEAT2, |c, a| fs::sys_renameat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 3))),
+    (nr::RENAMEAT2, |c, a| fs::sys_renameat2(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 3), arg_i32(a, 4))),
     (nr::STATFS, |c, a| fs::sys_statfs(c, arg_u64(a, 1))),
     (nr::FSTATFS, |c, a| fs::sys_statfs(c, arg_u64(a, 1))),
     (nr::TRUNCATE, |c, a| fs::sys_truncate(c, arg_u64(a, 0), arg_u64(a, 1))),

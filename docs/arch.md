@@ -956,6 +956,12 @@ There is no init process. PID 1 is the command the OS was started with.
 - When pid 1 exits, every other process is killed and the OS ends.
 - Signals sent by the embedder are delivered to pid 1, or to the foreground process group for terminal signals.
 
+### 12.5 The filesystem namespace
+
+The namespace is the image's root on the overlay tmpfs, with `/proc`, `/sys`, `/dev`, `/dev/pts` and the host bind mounts over it (`crates/kernel/src/vfs/`). Every path is resolved by one walker: `Vfs::plan_walk_segments` for the overlay and the synthetic filesystems, `BindTable::walk_bind_inner` inside bind mounts, off the kernel lock.
+
+- `renameat2` checks its flags before either path, as Linux does. `RENAME_NOREPLACE` fails with `EEXIST` when the destination exists and `RENAME_EXCHANGE` swaps two existing names (`ENOENT` if either is missing, `EINVAL` if one lies under the other), with the trees under them and the open descriptions that name them. On the overlay the check and the move happen under the kernel lock. On a bind mount they happen under the mount's namespace lock and as one host call, Linux `renameat2` or Apple `renameatx_np` with `RENAME_EXCL` / `RENAME_SWAP`, so they are atomic against host processes too. `HostFs::rename_with` refuses with `EINVAL` where the host cannot do that, rather than emulating it in two steps. Names in `/proc`, `/sys`, `/dev` and `/dev/pts`, and mount points, cannot be renamed (`EPERM`); a rename between two filesystems is `EXDEV`.
+
 ## 13. The host daemon and multiple OSes
 
 ### 13.1 Sharing

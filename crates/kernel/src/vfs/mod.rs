@@ -67,7 +67,7 @@ pub use self::devpts::{DevPts, pts_stat};
 pub use self::host_fs::{
     BindMount, HostEntryKind, HostFile, HostFs, HostMetadata, ResolvedBind, StdHostFs,
 };
-pub use self::overlay::{OverlayTmpFs, Renamed};
+pub use self::overlay::{OverlayTmpFs, RenameMode, Renamed};
 pub use self::path::{MAX_SYMLINKS, join_clean, normalize_lexical, split_parent};
 pub use self::sysfs::{CPU_MAX_PERIOD_US, SysFs};
 use crate::budget::MemoryBudget;
