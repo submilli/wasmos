@@ -264,6 +264,75 @@ jobs:
           path: target/pcre2-report.json
           if-no-files-found: ignore
 
+  # Thread conformance (arch-plan.md M5-08): runs the pthread/TLS/sem parts of `libc-test`,
+  # a CPython 3.13.2 threading subset (`test_thread`, `test_threading`, `test_threading_local`,
+  # `test_threadsignals`, `test_queue`, `test_sched`, `test_threadedtempfile`, and
+  # `test_concurrent_futures` thread-pool tests), a C11 multi-threaded atomics stress suite
+  # (`atomics_stress.c`), and Rust's `std::thread` / `std::sync` suite (`rust_threads.rs`),
+  # all under 4 vCPUs on a release build.
+  thread-conformance:
+    name: Thread conformance (linux-x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: thread-conformance
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Build wasmos
+        run: cargo build --release -p wasmos-cli --bin wasmos
+
+      - name: Cache conformance OCI overlays
+        uses: actions/cache@v4
+        with:
+          path: target/conformance-cache
+          key: threads-overlays-${{ hashFiles('tests/conformance/suite-threads.json', 'tests/conformance/threads/run_compiled.py') }}
+
+      - name: Cache compiled guest toolchains and libraries
+        uses: actions/cache@v4
+        with:
+          path: target/threads-wasmos-cache
+          key: threads-compiled-${{ github.sha }}
+          restore-keys: threads-compiled-
+
+      - name: Run libc-test pthread and Python threading suites under 4 vCPUs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tests/conformance/runner.py \
+            --wasmos target/release/wasmos \
+            --suite tests/conformance/suite-threads.json \
+            --wasmos-cache-dir target/threads-wasmos-cache \
+            --strict-xpass \
+            --quiet-pass \
+            --json-report target/threads-report.json
+
+      - name: Compile and run C11 atomics stress and Rust thread suites under 4 vCPUs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tests/conformance/threads/run_compiled.py \
+            --wasmos target/release/wasmos \
+            --wasmos-cache-dir target/threads-wasmos-cache \
+            --cpus 4 \
+            --json-report target/threads-compiled-report.json
+
+      - name: Upload thread conformance reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: threads-conformance-reports
+          path: |
+            target/threads-report.json
+            target/threads-compiled-report.json
+          if-no-files-found: ignore
+
   # Leak gate (arch-plan.md M1-12): 100,000 sequential fork+exec cycles in one OS (alternating
   # static mmap-faulting and 2-module dylink.0 children), asserting flat host RSS after warm-up
   # and zero drift in Stores, instances, hostmem reservations, MemoryBudget, and kernel tables.
@@ -369,6 +438,7 @@ jobs:
             --test idle_and_deadlock \
             --test per_socket_wakeups \
             --test async_host_fs \
+            --test atomics_stress \
             --test thread_cancel_stress \
             --test concurrency_pipelines \
             --test concurrency_kill_exit_wait \

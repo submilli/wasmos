@@ -28,6 +28,12 @@ This directory holds the guest conformance runner, suite definitions, tracked kn
 
 4. **PCRE2 JIT suite (`suite-pcre2.json`)** — PCRE2 10.49 with its JIT, whose code is RV64 that the kernel interprets (plan issue M4-15), on a root of `musl`, `busybox` (with links for the applets the test scripts use), `pcre2` and `pcre2-tests`. One case per test of upstream's `RunTest`, each run with and without the JIT in 8-, 16- and 32-bit mode (`pcre2/runtest/*`), `RunGrepTest`, `pcre2_jit_test`, and `bench-smoke`: three reps of every case of `pcre2-bench`, which fails if the JIT and the interpreter find different matches. CI job `pcre2-jit`, on a release build. The benchmark itself is `tests/bench/pcre2_jit.py`, run by hand.
 
+5. **Thread conformance suite (`suite-threads.json` + `threads/run_compiled.py`)** — full multi-vCPU (`--cpus 4`) thread conformance (plan issue M5-08):
+   - All 25 pthread/TLS/semaphore cases from `libc-test` (`functional/pthread_*`, `functional/sem_init`, `functional/tls_*`, `regression/pthread*`, `regression/tls_*`) plus the core `atomics/*` and `threads/*` fixtures.
+   - 11 upstream CPython 3.13.2 threading test modules (`test_thread`, `test_threading`, `test_threading_local`, `test_threadsignals`, `test_queue`, `test_sched`, `test_threadedtempfile`, and `test_concurrent_futures` thread-pool/future/wait/shutdown suites), pulled from the digest-pinned upstream `Python-3.13.2.tgz` tarball and run through `threads/py_thread_runner.py` with stale-checked skips in `threads/py_thread_manifest.json`.
+   - `threads/run_compiled.py` compiles and runs `threads/atomics_stress.c` (high-contention C11 RMW/CAS, Treiber stack, Vyukov MPMC ring, SeqLock, ticket lock + 16-byte atomics, token ring, and `SIGUSR1` preemption) and `threads/rust_threads.rs` (15 `std::thread` / `std::sync` tests run under `--test-threads=4`) using the digest-pinned self-hosted `clang` and `rustc` ABI v2 overlays.
+   - Runs in CI under the `thread-conformance` job on a release build, alongside `crates/vm/tests/atomics_stress.rs` in `kernel` and `tsan`.
+
 ## Running locally
 
 Core offline suite:
@@ -82,5 +88,6 @@ In GitHub Actions, `.github/workflows/aarch64-reference.yml` runs this natively 
 - [`suite.json`](suite.json) — offline core + focused + postlink protocol suite.
 - [`suite-full.json`](suite-full.json) — full M0-17 suite extending `suite.json` with `musl`, `busybox`, `libc-test`, and `busybox-tests`.
 - [`suite-ctypes.json`](suite-ctypes.json) — CPython `test_ctypes` over `libffi`'s RV64 code, from packages only.
+- [`suite-threads.json`](suite-threads.json) — M5-08 multi-vCPU thread conformance (`libc-test` pthreads/TLS + CPython 3.13.2 threading subset), paired with [`threads/run_compiled.py`](threads/run_compiled.py) for the C11 atomics stress and Rust `std::thread`/`std::sync` suites.
 - [`known-failures.json`](known-failures.json) — tracked list of expected failures (`XFAIL`) with root cause and milestone reference.
 - [`gen-aarch64-reference.py`](gen-aarch64-reference.py) — generates/verifies canonical `aarch64-linux-musl` expectations.

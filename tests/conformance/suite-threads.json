@@ -1,0 +1,259 @@
+{
+  "schema_version": 1,
+  "name": "wasmos-conformance-threads",
+  "warmup_argvs": [
+    ["/usr/bin/python3.13", "-c", "import threading, queue, concurrent.futures, unittest"]
+  ],
+  "image_source": {
+    "kind": "fixture-rootfs",
+    "manifest": "crates/kernel/tests/fixtures/manifest.json",
+    "dirs": ["bin", "etc", "lib", "root", "tmp", "usr", "usr/bin", "usr/lib", "usr/share"],
+    "overlays": [
+      {
+        "name": "musl",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/musl@sha256:dc870dee55bbcc183497d4307f89ac1a0ecf2bde102f1605924f6b1972b85655"
+      },
+      {
+        "name": "zlib",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/zlib@sha256:c90de41666767e9814ff1d489a8fc0322da475985f429eb08abaa10a145e8465"
+      },
+      {
+        "name": "bzip2",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/bzip2@sha256:f95848047ab9232d2049d588befd6e3af3b172fa85b06839d43a61b765dad4b5"
+      },
+      {
+        "name": "xz",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/xz@sha256:0cf5f86738b638d1ced1becb7128e6cfcf0e6efc817e87ca62ba0480b03925ec"
+      },
+      {
+        "name": "sqlite",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/sqlite@sha256:353832b32a56074dc6ebba278b4346cd09073856b574ab33f6aaebff41635b52"
+      },
+      {
+        "name": "openssl",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/openssl@sha256:5b5c210c2771ade300aef131a053ec14363e07493a5a5deeba9a74278dabea90"
+      },
+      {
+        "name": "ncurses",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/ncurses@sha256:7fbc0727d8cd09c914976d743c9c6f691c072765ee2212ce642411219e63e8ba"
+      },
+      {
+        "name": "libffi",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/libffi@sha256:01d0062879c9ac488c5ea20f81490330c5c7eb0a08892f09373430dcee567af2"
+      },
+      {
+        "name": "python",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/python@sha256:f395b45b38eb4caac1aebacc9a92867663818fb53b9f5c9b4faad36183187c45"
+      },
+      {
+        "name": "python-ctypes-tests",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/python-ctypes-tests@sha256:59a98fc485f2281d6d20929672f00bf38f218242802d29ad5b044e09391ecc58"
+      },
+      {
+        "name": "libc-test",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/libc-test@sha256:5d9d6e277d22498ed86c8fe5f30483267511322819c07c009ca22ba7cbd1fb3c"
+      },
+      {
+        "name": "python-stdlib-tests",
+        "urls": [
+          "https://www.python.org/ftp/python/3.13.2/Python-3.13.2.tgz"
+        ],
+        "sha256": "sha256:b8d79530e3b7c96a5cb2d40d431ddb512af4a563e863728d8713039aa50203f9",
+        "strip_prefix": "Python-3.13.2/Lib/test",
+        "dest_prefix": "usr/lib/python3.13/test",
+        "include_prefixes": [
+          "lock_tests.py",
+          "test_thread.py",
+          "test_threading.py",
+          "test_threading_local.py",
+          "test_threadsignals.py",
+          "test_queue.py",
+          "test_sched.py",
+          "test_threadedtempfile.py",
+          "test_concurrent_futures"
+        ]
+      }
+    ],
+    "files": [
+      { "fixture": "atomics/atomics_basic.wasm", "dest": "/bin/atomics_basic", "mode": "755" },
+      { "fixture": "atomics/atomics_mt.wasm", "dest": "/bin/atomics_mt", "mode": "755" },
+      { "fixture": "threads/threads_lifecycle.wasm", "dest": "/bin/threads_lifecycle", "mode": "755" },
+      { "fixture": "threads/threads_sync.wasm", "dest": "/bin/threads_sync", "mode": "755" }
+    ],
+    "repo_files": [
+      {
+        "src": "tests/conformance/threads/py_thread_runner.py",
+        "dest": "/usr/share/python-thread-tests/run.py",
+        "mode": "755"
+      },
+      {
+        "src": "tests/conformance/threads/py_thread_manifest.json",
+        "dest": "/usr/share/python-thread-tests/manifest.json",
+        "mode": "644"
+      }
+    ]
+  },
+  "discover": [
+    {
+      "kind": "libc-test",
+      "categories": ["functional", "regression"],
+      "include": [
+        "functional/pthread_*",
+        "functional/sem_init",
+        "functional/tls_*",
+        "regression/pthread*",
+        "regression/tls_*"
+      ],
+      "cpus": 4,
+      "timeout": 45,
+      "memory": "256m"
+    }
+  ],
+  "tests": [
+    {
+      "id": "atomics/atomics_basic",
+      "cpus": 4,
+      "argv": ["/bin/atomics_basic"],
+      "expected_file": "crates/kernel/tests/fixtures/atomics/atomics_basic.expected"
+    },
+    {
+      "id": "atomics/atomics_mt",
+      "cpus": 4,
+      "argv": ["/bin/atomics_mt"],
+      "expected_file": "crates/kernel/tests/fixtures/atomics/atomics_mt.expected"
+    },
+    {
+      "id": "threads/threads_lifecycle",
+      "cpus": 4,
+      "argv": ["/bin/threads_lifecycle"],
+      "expected_file": "crates/kernel/tests/fixtures/threads/threads_lifecycle.expected"
+    },
+    {
+      "id": "threads/threads_sync",
+      "cpus": 4,
+      "argv": ["/bin/threads_sync"],
+      "expected_file": "crates/kernel/tests/fixtures/threads/threads_sync.expected"
+    },
+    {
+      "id": "python-threads/test_thread",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 180,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-thread-tests/run.py", "test.test_thread"]
+    },
+    {
+      "id": "python-threads/test_threading",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 240,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-thread-tests/run.py", "test.test_threading"]
+    },
+    {
+      "id": "python-threads/test_threading_local",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 180,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-thread-tests/run.py", "test.test_threading_local"]
+    },
+    {
+      "id": "python-threads/test_threadsignals",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 180,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-thread-tests/run.py", "test.test_threadsignals"]
+    },
+    {
+      "id": "python-threads/test_queue",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 180,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-thread-tests/run.py", "test.test_queue"]
+    },
+    {
+      "id": "python-threads/test_sched",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 180,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-thread-tests/run.py", "test.test_sched"]
+    },
+    {
+      "id": "python-threads/test_threadedtempfile",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 180,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-thread-tests/run.py", "test.test_threadedtempfile"]
+    },
+    {
+      "id": "python-threads/test_concurrent_futures_future",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 180,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-thread-tests/run.py", "test.test_concurrent_futures.test_future"]
+    },
+    {
+      "id": "python-threads/test_concurrent_futures_thread_pool",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 180,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-thread-tests/run.py", "test.test_concurrent_futures.test_thread_pool"]
+    },
+    {
+      "id": "python-threads/test_concurrent_futures_wait",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 180,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-thread-tests/run.py", "test.test_concurrent_futures.test_wait.ThreadPoolWaitTests"]
+    },
+    {
+      "id": "python-threads/test_concurrent_futures_shutdown",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 180,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-thread-tests/run.py", "test.test_concurrent_futures.test_shutdown.ThreadPoolShutdownTest"]
+    }
+  ]
+}

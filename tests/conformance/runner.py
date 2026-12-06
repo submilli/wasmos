@@ -76,6 +76,7 @@ def _merge_overlay_tar(
     *,
     strip_prefix: str = "",
     dest_prefix: str = "",
+    include_prefixes: list[str] | None = None,
 ) -> None:
     """Merge entries from a `.tar.gz` overlay into `entries` and capture suite manifests."""
     wanted_manifests = {
@@ -86,11 +87,13 @@ def _merge_overlay_tar(
     }
     clean_strip = _norm_tar_path(strip_prefix)
     clean_dest = _norm_tar_path(dest_prefix)
+    clean_includes = [_norm_tar_path(p) for p in (include_prefixes or []) if _norm_tar_path(p)]
     with tarfile.open(overlay_tgz, mode="r:gz") as tf:
         for member in tf.getmembers():
             norm = _norm_tar_path(member.name)
             if not norm:
                 continue
+            rel = norm
             if clean_strip:
                 if norm == clean_strip:
                     rel = ""
@@ -98,6 +101,12 @@ def _merge_overlay_tar(
                     rel = norm[len(clean_strip) + 1 :]
                 else:
                     continue
+            if clean_includes:
+                if not rel or not any(
+                    rel == inc or rel.startswith(inc + "/") for inc in clean_includes
+                ):
+                    continue
+            if clean_strip:
                 norm = f"{clean_dest}/{rel}".strip("/") if clean_dest else rel
                 if not norm:
                     continue
@@ -194,6 +203,7 @@ def build_pinned_fixture_rootfs(
                 extracted_json,
                 strip_prefix=str(ov_spec.get("strip_prefix", "")),
                 dest_prefix=str(ov_spec.get("dest_prefix", "")),
+                include_prefixes=ov_spec.get("include_prefixes"),
             )
 
     for item in sorted(image_cfg.get("files", []), key=lambda x: x["dest"]):
@@ -218,6 +228,11 @@ def build_pinned_fixture_rootfs(
         mode = int(str(text_item.get("mode", "644")), 8)
         add_bytes(text_item["dest"], text_item["content"].encode("utf-8"), mode)
 
+    for repo_item in sorted(image_cfg.get("repo_files", []), key=lambda x: x["dest"]):
+        src_path = (ROOT / repo_item["src"]).resolve()
+        mode = int(str(repo_item.get("mode", "644")), 8)
+        add_bytes(repo_item["dest"], src_path.read_bytes(), mode)
+
     for link in sorted(image_cfg.get("symlinks", []), key=lambda x: x["dest"]):
         add_symlink(link["dest"], link["target"])
 
@@ -230,6 +245,7 @@ def build_pinned_fixture_rootfs(
             extracted_json,
             strip_prefix=str(ov_spec.get("strip_prefix", "")),
             dest_prefix=str(ov_spec.get("dest_prefix", "")),
+            include_prefixes=ov_spec.get("include_prefixes"),
         )
 
     # If busybox-tests overlay is present, ensure /usr/share/busybox-tests/busybox points to /bin/busybox.
@@ -375,6 +391,7 @@ def expand_discovered_cases(
             if manifest is None:
                 continue
             allowed_cats = set(spec.get("categories", ["functional", "regression", "api"]))
+            include_globs = [str(p) for p in spec.get("include", [])]
             exclude_ids = set(spec.get("exclude", []))
             ref_expected_fail: set[str] = set()
             if "reference_file" in spec:
@@ -384,34 +401,38 @@ def expand_discovered_cases(
                     ref_expected_fail = set(ref_doc.get("aarch64_failures", []))
             timeout = float(spec.get("timeout", 20.0))
             memory = str(spec.get("memory", "256m"))
+            cpus = spec.get("cpus")
             for item in manifest.get("tests", []):
                 cat = str(item["category"])
                 raw_id = str(item["id"])
                 if cat not in allowed_cats or raw_id in exclude_ids:
                     continue
+                if include_globs and not any(fnmatch.fnmatch(raw_id, pat) for pat in include_globs):
+                    continue
                 if raw_id in ref_expected_fail:
                     continue
-                discovered.append(
-                    {
-                        "id": f"libc-test/{raw_id}",
-                        "argv": [
-                            "/usr/libexec/libc-test/common/runtest",
-                            "-t",
-                            str(max(1, int(timeout))),
-                            str(item["binary"]),
-                        ],
-                        "workdir": "/usr/libexec/libc-test",
-                        "env": [
-                            "PATH=/usr/bin:/bin",
-                            "HOME=/tmp",
-                            "LD_LIBRARY_PATH=/usr/libexec/libc-test/functional:/usr/libexec/libc-test/regression:/lib:/usr/lib",
-                        ],
-                        "memory": memory,
-                        "timeout": timeout,
-                        "check_mode": "exit_only",
-                        "expected_status": 0,
-                    }
-                )
+                case: dict = {
+                    "id": f"libc-test/{raw_id}",
+                    "argv": [
+                        "/usr/libexec/libc-test/common/runtest",
+                        "-t",
+                        str(max(1, int(timeout))),
+                        str(item["binary"]),
+                    ],
+                    "workdir": "/usr/libexec/libc-test",
+                    "env": [
+                        "PATH=/usr/bin:/bin",
+                        "HOME=/tmp",
+                        "LD_LIBRARY_PATH=/usr/libexec/libc-test/functional:/usr/libexec/libc-test/regression:/lib:/usr/lib",
+                    ],
+                    "memory": memory,
+                    "timeout": timeout,
+                    "check_mode": "exit_only",
+                    "expected_status": 0,
+                }
+                if cpus is not None:
+                    case["cpus"] = int(cpus)
+                discovered.append(case)
         elif kind == "busybox-tests":
             manifest = extracted_manifests.get("usr/share/busybox-tests/manifest.json")
             if manifest is None:
@@ -700,7 +721,7 @@ def load_suite(suite_path: pathlib.Path) -> dict:
         base_img = dict(base.get("image_source", {}))
         ov_img = raw["image_source"]
         for k, v in ov_img.items():
-            if k in ("dirs", "files", "text_files", "symlinks", "overlays") and isinstance(v, list):
+            if k in ("dirs", "files", "text_files", "repo_files", "symlinks", "overlays") and isinstance(v, list):
                 base_img[k] = list(base_img.get(k, [])) + v
             else:
                 base_img[k] = v
@@ -800,6 +821,12 @@ def main() -> int:
         help="Write a structured JSON report to this path.",
     )
     parser.add_argument(
+        "--wasmos-cache-dir",
+        type=pathlib.Path,
+        default=None,
+        help="Optional persistent Wasmtime compiled-module cache directory for guest runs.",
+    )
+    parser.add_argument(
         "--quiet-pass",
         action="store_true",
         help="Only print FAIL/XFAIL/XPASS lines (suppress individual PASS lines).",
@@ -842,7 +869,12 @@ def main() -> int:
         submilli_home = tmp_dir / "submilli"
         proc_env = dict(os.environ)
         proc_env["SUBMILLI_HOME"] = str(submilli_home)
-        proc_env.pop("WASMOS_CACHE_DIR", None)
+        if args.wasmos_cache_dir is not None:
+            cache_path = args.wasmos_cache_dir.resolve()
+            cache_path.mkdir(parents=True, exist_ok=True)
+            proc_env["WASMOS_CACHE_DIR"] = str(cache_path)
+        else:
+            proc_env.pop("WASMOS_CACHE_DIR", None)
         proc_env.pop("WASMOS_NO_CACHE", None)
 
         # Warm up compiled-module disk cache once per shared binary (e.g. /bin/busybox,

@@ -35,7 +35,7 @@ M0 is mostly toolchain and pipeline work in `T` and `P`. It can run in parallel 
 
 ## Status board
 
-Last updated: 2026-12-05. This is the only place status is recorded.
+Last updated: 2026-12-06. This is the only place status is recorded.
 
 | Status | Meaning |
 |---|---|
@@ -176,7 +176,7 @@ Last updated: 2026-12-05. This is the only place status is recorded.
 | M5-05 | Thread exit paths | S | Opus 5.5 | M2-03 | `done` |
 | M5-06 | CPU time | S | Opus 5.5 | M2-11 | `done` |
 | M5-07 | Thread limits | S | Opus 5.5 | M3-05 | `done` |
-| M5-08 | Thread conformance | M | Opus 5.5 | M5-02, M5-03 | `ready` |
+| M5-08 | Thread conformance | M | Opus 5.5 | M5-02, M5-03 | `done` |
 | M5-09 | Poll overhead | S | Opus 5.5 | M0-20 | `ready` |
 
 **M6 — Shared memory**
@@ -1427,6 +1427,12 @@ Repo: K · Depends: M3-05 · Model: Opus 5.5
 Repo: K, P · Depends: M5-02, M5-03 · Model: Opus 5.5
 - **Do:** Run the pthread parts of `libc-test`, an atomics stress test, Rust's thread tests and a Python threading subset.
 - **Done when:** they run in CI.
+- **Outcome (2026-12-06):** Implemented entirely in `K` using the already-published, digest-pinned ABI v2 OCI packages (`libc-test`, `python`, `python-ctypes-tests`, `clang`, `rustc`, `postlink`, `musl-dev`, `libcxx-dev`) and the digest-pinned upstream `Python-3.13.2.tgz` archive (no new package in `P` required):
+  - **Conformance runner (`tests/conformance/runner.py`):** added overlay `include_prefixes` filtering (to extract only the threading test modules from `Python-3.13.2.tgz`), `repo_files` copying, `libc-test` glob `include` + `cpus` configuration, and optional `--wasmos-cache-dir` for persistent Wasmtime compiled-module caching.
+  - **`libc-test` pthreads + CPython 3.13.2 threading (`tests/conformance/suite-threads.json`, `tests/conformance/threads/{py_thread_runner.py,py_thread_manifest.json}`):** runs all 25 `libc-test` pthread/TLS/semaphore cases (`24 passed, 1 xfail` on `pthread_cancel-points` for M6-06 `/dev/shm`), the 4 core `atomics/*` and `threads/*` fixtures, and 11 upstream CPython 3.13.2 threading modules (`test_thread`, `test_threading` [210 tests including `test_4_daemon_threads` and fork-from-threads], `test_threading_local` [24], `test_threadsignals` [6], `test_queue` [162], `test_sched` [11], `test_threadedtempfile`, and `test_concurrent_futures` `test_future`/`test_thread_pool`/`ThreadPoolWaitTests`/`ThreadPoolShutdownTest`, with only `test_hang_global_shutdown_lock` skipped for `ProcessPoolExecutor` / M6-08 in the stale-checked manifest) under `--cpus 4` (39 passed, 0 failed, 1 xfail, 0 xpass).
+  - **C11 atomics stress + Rust `std::thread`/`std::sync` (`tests/conformance/threads/{atomics_stress.c,rust_threads.rs,run_compiled.py}`):** compiles and runs inside WasmOS with self-hosted `clang` and `rustc --test` (mounted read-only at `/usr` over a minimal `musl`+`busybox` rootfs) under `--cpus 4`: `atomics_stress.c` exercises 8-thread multi-width RMW/CAS, a generation-tagged Treiber stack (24k nodes), a Vyukov bounded MPMC ring (48k items), a SeqLock with acquire/release fences (166k+ snapshots), a ticket spinlock + 16-byte `__int128` CAS contention, an `atomic_exchange` token ring, and concurrent `SIGUSR1` delivery mid-atomic-loop; `rust_threads.rs` runs 15 `std::thread`/`std::sync` tests under `--test-threads=4` (`Builder` name/stack_size, `ThreadId`/`is_finished`, `available_parallelism == 4`, nested `thread::scope` + `spawn_scoped`, `park`/`unpark`/`park_timeout`, `thread_local!` isolation + `Drop` destructors, `Mutex`, `RwLock`, `Condvar`, `Barrier`, `Once`/`OnceLock`/`LazyLock`, `mpsc` channels, `Arc`/`Weak`/`Atomic*`/`AtomicPtr`, and `Command` subprocess spawn from a worker thread; `wasm64-submilli-linux-musl` uses `panic = "abort"`, so unwind-only tests are omitted).
+  - **VM-level multi-vCPU atomics stress (`crates/vm/tests/atomics_stress.rs`):** 4 parallel processes × 6 threads × 2,000 iterations of Wasm `0xFE` atomic RMW/CAS/fence + 3-state futex mutex on 4 vCPUs with zero `MemoryBudget` / `hostmem` leaks; wired into both `kernel` and `tsan` CI jobs.
+  - **CI (`.github/workflows/ci.yml`):** added the `thread-conformance` job (release build on `ubuntu-latest`, caching overlays and compiled guest modules, running `suite-threads.json` and `run_compiled.py` with JSON report uploads) and added `--test atomics_stress` to `tsan`.
 
 ### M5-09 · Poll overhead `S`
 Repo: K, P · Depends: M0-20 · Model: Opus 5.5

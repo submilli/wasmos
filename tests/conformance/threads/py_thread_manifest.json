@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "skip": {
+    "test.test_concurrent_futures.test_thread_pool.ThreadPoolExecutorTest.test_hang_global_shutdown_lock": "creates a ProcessPoolExecutor requiring multiprocessing.synchronize (named POSIX semaphores / shared memory, tracked by M6-06 and M6-08)"
+  }
+}
