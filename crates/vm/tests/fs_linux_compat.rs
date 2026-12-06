@@ -1,6 +1,7 @@
 //! Filesystem syscalls end to end with hand-written programs, on the overlay and on a host bind
 //! mount, whose operations run off the kernel lock: `renameat2` flags (`docs/arch.md` §12.5) and
-//! `sendfile` / `copy_file_range`, and `/proc/self/fdinfo` against `/proc/self/mountinfo`.
+//! `sendfile` / `copy_file_range`, `/proc/self/fdinfo` against `/proc/self/mountinfo`, and
+//! `openat2`'s `RESOLVE_*` flags.
 
 #![allow(clippy::panic)]
 
@@ -188,5 +189,61 @@ fn fdinfo_of_an_open_proc_directory_names_the_proc_mount_in_mountinfo() {
     assert_eq!((f.get(4).copied(), f.get(7).copied()), (Some("/proc"), Some("proc")), "{line}");
     assert!(!line.contains("hidepid"), "{line}");
     assert!(text.lines().any(|l| l.contains(" /w rw - hostfs ")), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn open_how(p: &mut WasmProg, flags: i32, resolve: u64) -> i64 {
+    let mut raw = Vec::with_capacity(24);
+    raw.extend_from_slice(&u64::try_from(flags).unwrap_or(0).to_le_bytes());
+    raw.extend_from_slice(&0_u64.to_le_bytes());
+    raw.extend_from_slice(&resolve.to_le_bytes());
+    p.data(&raw)
+}
+
+#[test]
+fn openat2_keeps_a_walk_beneath_its_directory_on_a_bind_mount() {
+    let dir = std::env::temp_dir().join(format!("wasmos-e2e-openat2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(std::fs::create_dir_all(dir.join("w/actual")).is_ok());
+    assert!(std::fs::write(dir.join("w/actual/file"), b"payload").is_ok());
+    assert!(std::fs::write(dir.join("outside"), b"secret").is_ok());
+    #[cfg(unix)]
+    {
+        assert!(std::os::unix::fs::symlink("../outside", dir.join("w/escape")).is_ok());
+        assert!(std::os::unix::fs::symlink("actual", dir.join("w/alias")).is_ok());
+    }
+    let mut p = WasmProg::new().with_mem_pages(4);
+    let buf = p.scratch(64);
+    let beneath = linux::RESOLVE_BENEATH | linux::RESOLVE_NO_MAGICLINKS;
+    let how_b = open_how(&mut p, linux::O_RDONLY, beneath);
+    let how_ns = open_how(&mut p, linux::O_RDONLY, linux::RESOLVE_BENEATH | linux::RESOLVE_NO_SYMLINKS);
+    let how_probe = open_how(&mut p, linux::O_PATH | linux::O_DIRECTORY | linux::O_CLOEXEC, beneath);
+    let (w, file, escape, alias, abs, dot) =
+        (p.cstr("/w"), p.cstr("actual/file"), p.cstr("escape"), p.cstr("alias/file"), p.cstr("/w/actual/file"), p.cstr("."));
+    let at2 = |p: &mut WasmProg, dirfd: i32, path: i64, how: i64, size: i64| {
+        let _ = p.record_sys("SYS_openat2", &[Arg::I32(dirfd), Arg::I64(path), Arg::I64(how), Arg::I64(size)]);
+    };
+    let _ = p.record_sys("SYS_openat", &[Arg::I32(AT_FDCWD), Arg::I64(w), Arg::I32(linux::O_RDONLY | linux::O_DIRECTORY), Arg::I32(0)]);
+    at2(&mut p, 3, file, how_b, 24);
+    let _ = p.record_sys("SYS_read", &[Arg::I32(4), Arg::I64(buf), Arg::I64(64)]);
+    at2(&mut p, 3, escape, how_b, 24);
+    at2(&mut p, 3, alias, how_ns, 24);
+    at2(&mut p, 3, abs, how_b, 24);
+    at2(&mut p, AT_FDCWD, dot, how_probe, 24);
+    at2(&mut p, 3, file, how_b, 16);
+
+    let binds = vec![BindMount { guest_prefix: "/w".into(), host_root: dir.join("w"), read_only: false }];
+    let out = support::run_wasm_with_env(
+        &p.finish(),
+        BaseImage::new(),
+        binds,
+        NetworkConfig::default(),
+        vec!["/bin/test".to_string()],
+        Vec::new(),
+    );
+    assert_eq!(out.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let (exdev, eloop, einval) =
+        (Errno::Exdev.to_syscall_ret(), Errno::Eloop.to_syscall_ret(), Errno::Einval.to_syscall_ret());
+    assert_eq!(decode_i64s(&out.stdout), vec![3, 4, 7, exdev, eloop, exdev, 5, einval]);
     let _ = std::fs::remove_dir_all(&dir);
 }

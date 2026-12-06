@@ -15,6 +15,7 @@ use super::async_op::{BindPathPlan, BindWalkResult, HostFsResult, PathPlan, Path
 use super::bind::{BindTable, ResolvedBind};
 use super::dev_proc::{DevFs, ProcFs, ProcNode, ProcView};
 use super::path::{MAX_SYMLINKS, can_ascend_parent, join_clean};
+use super::resolve_scope::{absolute_root, parent_stays};
 use super::sysfs::SysFs;
 use crate::budget::BudgetGuard;
 
@@ -381,8 +382,14 @@ impl Vfs {
             if pseg.seg == "." {
                 continue;
             }
+            let scope = pseg.scope.as_deref();
             if pseg.seg == ".." {
-                cur = can_ascend_parent(&cur, pseg.ceiling.as_deref())?;
+                if parent_stays(scope, &cur)? {
+                    continue;
+                }
+                let parent = can_ascend_parent(&cur, pseg.ceiling.as_deref())?;
+                self.check_crossing_local(scope, &cur, &parent)?;
+                cur = parent;
                 if self.binds.matches(&cur) {
                     let rem = segs.get(idx.saturating_add(1)..).unwrap_or(&[]).to_vec();
                     return Ok(PathPlan::Bind(BindPathPlan {
@@ -395,6 +402,7 @@ impl Vfs {
                 continue;
             }
             let next = join_clean(&cur, &pseg.seg);
+            self.check_crossing_local(scope, &cur, &next)?;
             if self.binds.matches(&next) {
                 let (start_path, rem_idx) = if self.binds.matches(&cur) {
                     (cur, idx)
@@ -411,6 +419,7 @@ impl Vfs {
             }
             let should_follow = !is_last || follow_last;
             if should_follow {
+                self.check_follow_local(scope, &next, proc_view)?;
                 if let Some(link_target) = self.read_symlink_raw(&next, proc_view) {
                     symlinks = symlinks.saturating_add(1);
                     if symlinks > MAX_SYMLINKS {
@@ -421,7 +430,7 @@ impl Vfs {
                         if pseg.ceiling.as_deref().is_some_and(|c| c != "/") {
                             return Err(Errno::Eacces);
                         }
-                        ("/", link_target)
+                        (absolute_root(scope)?.unwrap_or("/"), link_target)
                     } else {
                         (cur.as_str(), link_target)
                     };
@@ -431,6 +440,7 @@ impl Vfs {
                         .map(|s| PathSeg {
                             seg: s.to_string(),
                             ceiling: pseg.ceiling.clone(),
+                            scope: pseg.scope.clone(),
                         })
                         .collect();
                     expanded.extend_from_slice(rest);

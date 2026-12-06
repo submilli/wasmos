@@ -303,11 +303,12 @@ impl ProcFs {
     /// Resolves `/proc` symlinks followed during path traversal (`/proc/self`, `exe`, `cwd`).
     #[must_use]
     pub fn traversal_symlink(norm_path: &str, view: &ProcView) -> Option<String> {
+        // Relative, as `readlink` gives them, so `RESOLVE_BENEATH` under `/proc` follows them.
         if norm_path == "/proc/self" {
-            return Some(format!("/proc/{}", view.current_pid));
+            return Some(view.current_pid.to_string());
         }
         if norm_path == "/proc/thread-self" {
-            return Some(format!("/proc/{}/task/{}", view.current_pid, view.current_tid));
+            return Some(format!("{}/task/{}", view.current_pid, view.current_tid));
         }
         let rest = norm_path.strip_prefix("/proc/")?;
         let mut comps = rest.split('/');

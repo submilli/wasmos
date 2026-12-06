@@ -89,6 +89,7 @@ const FS_IO_POLL_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::FCHOWNAT, |c, a| fs::sys_fchownat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i32(a, 3), arg_i32(a, 4))),
     (nr::FCHOWN, |c, a| fs::sys_fchown(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2))),
     (nr::OPENAT, |c, a| fs::sys_openat(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i32(a, 3))),
+    (nr::OPENAT2, |c, a| fs::sys_openat2(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
     (nr::CLOSE, |c, a| io::sys_close(c, arg_i32(a, 0))),
     (nr::PIPE2, |c, a| io::sys_pipe2(c, arg_u64(a, 0), arg_i32(a, 1))),
     (nr::GETDENTS64, |c, a| fs::sys_getdents64(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),

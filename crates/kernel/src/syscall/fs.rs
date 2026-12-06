@@ -14,6 +14,8 @@ mod getdents;
 mod stat;
 #[path = "fs_rename.rs"]
 mod rename;
+#[path = "fs_openat2.rs"]
+mod openat2;
 #[cfg(test)]
 #[path = "fs_tests.rs"]
 mod tests;
@@ -33,6 +35,7 @@ mod getdents_tests;
 pub use self::fifo::sys_mknodat;
 pub(super) use self::open::parse_proc_self_fd;
 pub use self::open::sys_openat;
+pub use self::openat2::sys_openat2;
 pub use self::rename::{sys_renameat, sys_renameat2};
 pub use self::getdents::sys_getdents64;
 pub use self::stat::{

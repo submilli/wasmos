@@ -11,7 +11,7 @@ use wasmos_abi::linux::{
 use super::fifo;
 use crate::fd::{FdEntry, MAX_FD_TABLE_SIZE, OpenFileKind};
 use crate::state::KernelState;
-use crate::syscall::fs_async::{AsyncFsStep, dispatch_path_at};
+use crate::syscall::fs_async::{AsyncFsStep, dispatch_path_at_resolve};
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
 use crate::vfs::{HostFsResult, ResolvedTarget, SysFs};
 
@@ -72,6 +72,16 @@ pub fn sys_openat(
     flags: i32,
     mode: i32,
 ) -> SyscallOutcome {
+    open_resolve(ctx, (dirfd, path_ptr, 0), flags, mode)
+}
+
+/// `openat`, and `openat2` with its `RESOLVE_*` flags in `resolve` (checked by the caller).
+pub(super) fn open_resolve(
+    ctx: &mut SyscallCtx<'_>,
+    (dirfd, path_ptr, resolve): (i32, u64, u64),
+    flags: i32,
+    mode: i32,
+) -> SyscallOutcome {
     if let Some(out) = fifo::resume_fifo_open(ctx, flags) {
         if out != SyscallOutcome::Block {
             ctx.kernel.clear_fs_async_tid(ctx.tid);
@@ -87,10 +97,9 @@ pub fn sys_openat(
         (flags & O_EXCL) != 0,
         (flags & O_NOFOLLOW) != 0,
     );
-    let step = dispatch_path_at(
+    let step = dispatch_path_at_resolve(
         ctx,
-        dirfd,
-        path_ptr,
+        (dirfd, path_ptr, resolve),
         !nofollow && !(creat && excl),
         move |binds, norm| binds.open_resolved(norm, flags),
         |_c, norm, _view| Ok(HostFsResult::Resolved(norm)),

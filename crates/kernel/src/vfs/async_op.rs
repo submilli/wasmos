@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use wasmos_abi::Errno;
 use wasmos_abi::wire::{DirEntry, Flock, KStat};
 
+pub use super::resolve_scope::PathSeg;
 use crate::budget::BudgetGuard;
 use crate::event::{NetWakeQueue, WaitQueue};
 
@@ -48,24 +49,6 @@ impl OpDoneSignal {
 impl Default for OpDoneSignal {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Single path traversal segment paired with an optional host-symlink sandbox ceiling
-/// (`Some("/mnt")` when expanded from a host symlink inside `/mnt`, enforcing `X-02`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PathSeg {
-    pub seg: String,
-    pub ceiling: Option<String>,
-}
-
-impl PathSeg {
-    #[must_use]
-    pub fn plain(seg: impl Into<String>) -> Self {
-        Self {
-            seg: seg.into(),
-            ceiling: None,
-        }
     }
 }
 

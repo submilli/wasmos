@@ -16,6 +16,7 @@ pub mod mounts;
 pub mod overlay;
 pub mod path;
 pub mod plan;
+pub mod resolve_scope;
 pub mod sysfs;
 
 #[cfg(test)]

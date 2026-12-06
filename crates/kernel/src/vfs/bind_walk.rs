@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use wasmos_abi::Errno;
 
@@ -16,6 +17,7 @@ use super::async_op::{BindPathPlan, BindWalkResult, PathSeg};
 use super::bind::{BindMount, BindTable, ResolvedBind};
 use super::host_fs::HostFs;
 use super::path::{MAX_SYMLINKS, can_ascend_parent, join_clean, tighten_ceiling};
+use super::resolve_scope::{ResolveScope, absolute_root, check_crossing, check_follow, parent_stays};
 
 enum BindPathStep {
     Cur,
@@ -140,17 +142,21 @@ pub(super) enum WalkOutcome {
     },
 }
 
+/// Puts the components of a host symlink's target in front of `segs`. An absolute target is
+/// refused (`EACCES`) unless `ceiling` is `None`: the walk then restarts at an `openat2` root.
 fn prepend_host_symlink(
     target: &Path,
-    ceiling: String,
+    ceiling: Option<String>,
+    scope: Option<&Arc<ResolveScope>>,
     segs: &mut VecDeque<PathSeg>,
 ) -> Result<(), Errno> {
-    if target.is_absolute() {
+    if target.is_absolute() && ceiling.is_some() {
         return Err(Errno::Eacces);
     }
     let mut expanded = Vec::new();
     for comp in target.components() {
         match comp {
+            Component::RootDir if ceiling.is_none() => {}
             Component::RootDir | Component::Prefix(_) => return Err(Errno::Eacces),
             Component::CurDir => expanded.push(".".to_string()),
             Component::ParentDir => expanded.push("..".to_string()),
@@ -161,10 +167,7 @@ fn prepend_host_symlink(
         }
     }
     for item in expanded.into_iter().rev() {
-        segs.push_front(PathSeg {
-            seg: item,
-            ceiling: Some(ceiling.clone()),
-        });
+        segs.push_front(PathSeg { seg: item, ceiling: ceiling.clone(), scope: scope.cloned() });
     }
     Ok(())
 }
@@ -217,13 +220,19 @@ impl BindTable {
             let is_last = segs.is_empty();
             let seg = pseg.seg;
             let seg_ceiling = pseg.ceiling;
+            let seg_scope = pseg.scope;
+            let scope = seg_scope.as_deref();
             if seg.is_empty() || seg == "." {
                 continue;
             }
             final_is_symlink = false;
             if seg == ".." {
+                if parent_stays(scope, &cur_guest)? {
+                    continue;
+                }
                 let parent_guest = can_ascend_parent(&cur_guest, seg_ceiling.as_deref())?;
                 if depth_in_mount == 0 {
+                    check_crossing(scope, true)?;
                     let tail: Vec<PathSeg> = segs.into_iter().collect();
                     return Ok(WalkOutcome::Escaped {
                         cur: parent_guest,
@@ -247,7 +256,7 @@ impl BindTable {
             match self.match_mount(&next_guest) {
                 None => {
                     let mut tail = Vec::with_capacity(segs.len().saturating_add(1));
-                    tail.push(PathSeg { seg, ceiling: seg_ceiling });
+                    tail.push(PathSeg { seg, ceiling: seg_ceiling, scope: seg_scope });
                     tail.extend(segs);
                     return Ok(WalkOutcome::Escaped {
                         cur: cur_guest,
@@ -257,6 +266,7 @@ impl BindTable {
                     });
                 }
                 Some((other_idx, other_bind, "")) if other_idx != mount_idx => {
+                    check_crossing(scope, true)?;
                     let other_root = self.host_fs.canonicalize(&other_bind.host_root)?;
                     let other_meta = self.host_fs.symlink_metadata(&other_root)?;
                     if (!is_last || must_be_dir) && !other_meta.is_dir() {
@@ -274,7 +284,7 @@ impl BindTable {
                 }
                 Some((other_idx, _, _)) if other_idx != mount_idx => {
                     let mut tail = Vec::with_capacity(segs.len().saturating_add(1));
-                    tail.push(PathSeg { seg, ceiling: seg_ceiling });
+                    tail.push(PathSeg { seg, ceiling: seg_ceiling, scope: seg_scope });
                     tail.extend(segs);
                     return Ok(WalkOutcome::Escaped {
                         cur: cur_guest,
@@ -294,12 +304,22 @@ impl BindTable {
                         if symlinks > MAX_SYMLINKS {
                             return Err(Errno::Eloop);
                         }
+                        check_follow(scope, false)?;
+                        let target = self.host_fs.readlink(&candidate)?;
+                        if target.is_absolute() {
+                            if let Some(root) = absolute_root(scope)? {
+                                // `RESOLVE_IN_ROOT`: the target names a path under the root.
+                                prepend_host_symlink(&target, None, seg_scope.as_ref(), &mut segs)?;
+                                return Ok(WalkOutcome::Escaped {
+                                    cur: root.to_string(),
+                                    remaining: segs.into_iter().collect(),
+                                    follow_last,
+                                    symlinks_used: symlinks,
+                                });
+                            }
+                        }
                         let link_ceiling = tighten_ceiling(seg_ceiling.as_deref(), &mount_prefix);
-                        prepend_host_symlink(
-                            &self.host_fs.readlink(&candidate)?,
-                            link_ceiling,
-                            &mut segs,
-                        )?;
+                        prepend_host_symlink(&target, Some(link_ceiling), seg_scope.as_ref(), &mut segs)?;
                     } else {
                         cur_host = candidate;
                         cur_guest = next_guest;

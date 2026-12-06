@@ -16,6 +16,24 @@ pub const O_NONBLOCK: i32 = 0o4_000;
 pub const O_DIRECTORY: i32 = 0o40_000;
 pub const O_NOFOLLOW: i32 = 0o100_000;
 pub const O_CLOEXEC: i32 = 0o2_000_000;
+pub const O_DSYNC: i32 = 0o10_000;
+pub const FASYNC: i32 = 0o20_000;
+pub const O_DIRECT: i32 = 0o200_000;
+pub const O_LARGEFILE: i32 = 0o400_000;
+pub const O_NOATIME: i32 = 0o1_000_000;
+pub const O_SYNC: i32 = 0o4_010_000;
+pub const O_PATH: i32 = 0o10_000_000;
+/// `__O_TMPFILE | O_DIRECTORY`.
+pub const O_TMPFILE: i32 = 0o20_200_000;
+
+// `openat2` (`linux/openat2.h`): `struct open_how { u64 flags; u64 mode; u64 resolve; }`.
+pub const OPEN_HOW_SIZE_VER0: u64 = 24;
+pub const RESOLVE_NO_XDEV: u64 = 0x01;
+pub const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+pub const RESOLVE_BENEATH: u64 = 0x08;
+pub const RESOLVE_IN_ROOT: u64 = 0x10;
+pub const RESOLVE_CACHED: u64 = 0x20;
 
 pub const FD_CLOEXEC: i32 = 1;
 pub const F_DUPFD: i32 = 0;

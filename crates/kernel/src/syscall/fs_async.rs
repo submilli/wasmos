@@ -203,9 +203,26 @@ pub fn plan_at_initial(
     path_ptr: u64,
     follow_last: bool,
 ) -> Result<(PathPlan, ProcView), Errno> {
+    plan_at_initial_resolve(ctx, dirfd, path_ptr, follow_last, 0)
+}
+
+/// [`plan_at_initial`] under `openat2`'s `RESOLVE_*` flags (`resolve`, 0 for none).
+fn plan_at_initial_resolve(
+    ctx: &SyscallCtx<'_>,
+    dirfd: i32,
+    path_ptr: u64,
+    follow_last: bool,
+    resolve: u64,
+) -> Result<(PathPlan, ProcView), Errno> {
     let raw_path = ctx.mem.read_cstr(path_ptr)?;
     if raw_path.is_empty() {
         return Err(Errno::Enoent);
+    }
+    if resolve != 0 {
+        let base_dir = resolve_dirfd_base(ctx.kernel, dirfd)?;
+        let view = ctx.kernel.build_proc_view();
+        let plan = ctx.kernel.vfs.plan_resolve_scoped(&base_dir, &raw_path, follow_last, &view, resolve)?;
+        return Ok((plan, view));
     }
     let base_dir = if raw_path.starts_with('/') {
         "/".to_string()
@@ -363,12 +380,28 @@ where
     B: Fn(&BindTable, String) -> Result<HostFsResult, Errno> + Clone + Send + 'static,
     L: FnOnce(&mut SyscallCtx<'_>, String, &ProcView) -> Result<HostFsResult, Errno>,
 {
+    dispatch_path_at_resolve(ctx, (dirfd, path_ptr, 0), follow_last, bind_fn, local_fn)
+}
+
+/// [`dispatch_path_at`] for `(dirfd, path_ptr, resolve)`, `resolve` being `openat2`'s
+/// `RESOLVE_*` flags. They are read on initial entry only: the walk carries them from there.
+pub fn dispatch_path_at_resolve<B, L>(
+    ctx: &mut SyscallCtx<'_>,
+    (dirfd, path_ptr, resolve): (i32, u64, u64),
+    follow_last: bool,
+    bind_fn: B,
+    local_fn: L,
+) -> AsyncFsStep<HostFsResult>
+where
+    B: Fn(&BindTable, String) -> Result<HostFsResult, Errno> + Clone + Send + 'static,
+    L: FnOnce(&mut SyscallCtx<'_>, String, &ProcView) -> Result<HostFsResult, Errno>,
+{
     let lf = match poll_or_resume_path(ctx, &bind_fn, Some(local_fn)) {
         Ok(Some(step)) => return step,
         Ok(None) => return AsyncFsStep::Ready(Err(Errno::Eio)),
         Err(lf) => lf,
     };
-    match plan_at_initial(ctx, dirfd, path_ptr, follow_last) {
+    match plan_at_initial_resolve(ctx, dirfd, path_ptr, follow_last, resolve) {
         Ok((plan, view)) => drive_path_plan(ctx, plan, view, bind_fn, lf),
         Err(e) => AsyncFsStep::Ready(Err(e)),
     }
