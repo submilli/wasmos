@@ -440,6 +440,8 @@ jobs:
             --test async_host_fs \
             --test atomics_stress \
             --test shared_aliasing_wasm \
+            --test shared_anon \
+            --test shared_anon_ops \
             --test thread_cancel_stress \
             --test concurrency_pipelines \
             --test concurrency_kill_exit_wait \

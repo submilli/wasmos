@@ -23,7 +23,7 @@
 
 use wasmos_abi::{Errno, PAGE_SIZE};
 
-use super::{AddressSpace, VmaProt, page_align_down};
+use super::{AddressSpace, SharedObjectRef, VmaBacking, VmaProt, page_align_down};
 use crate::mem::{GuestMem, PagePerm};
 
 impl From<VmaProt> for PagePerm {
@@ -45,11 +45,17 @@ pub const NULL_PAGE_PERM: PagePerm = PagePerm::NONE;
 
 /// What the address space says about the pages starting at one address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Span {
+enum Span<'a> {
     /// The null page.
     Null,
-    /// Covered by a VMA with this protection.
-    Mapped(VmaProt),
+    /// Covered by a private-page VMA with this protection.
+    MappedPrivate(VmaProt),
+    /// Covered by a shared-object VMA starting at `object_offset`.
+    MappedShared {
+        prot: VmaProt,
+        object: &'a SharedObjectRef,
+        object_offset: u64,
+    },
     /// Unmapped, but still being written back by a `munmap` in progress. Whoever is doing that
     /// owns the pages until it finishes.
     Unmapping,
@@ -77,12 +83,23 @@ impl AddressSpace {
     }
 
     /// The span starting at page-aligned `cur` and where it ends (at most `limit`).
-    fn span_at(&self, cur: u64, limit: u64) -> (Span, u64) {
+    fn span_at(&self, cur: u64, limit: u64) -> (Span<'_>, u64) {
         if cur < PAGE_SIZE {
             return (Span::Null, PAGE_SIZE.min(limit));
         }
         if let Some(vma) = self.vma_at(cur) {
-            return (Span::Mapped(vma.prot), vma.end().min(limit));
+            let end = vma.end().min(limit);
+            return match &vma.backing {
+                VmaBacking::SharedObject { object, offset } => (
+                    Span::MappedShared {
+                        prot: vma.prot,
+                        object,
+                        object_offset: offset.saturating_add(cur.saturating_sub(vma.start)),
+                    },
+                    end,
+                ),
+                _ => (Span::MappedPrivate(vma.prot), end),
+            };
         }
         if let Some((&start, &len)) = self.unmapping.range(..=cur).next_back() {
             let end = start.saturating_add(len);
@@ -128,7 +145,12 @@ impl AddressSpace {
                         mem.protect_pages(cur, len, self.null_page)
                     }
                 }
-                Span::Mapped(prot) => mem.protect_pages(cur, len, prot.into()),
+                Span::MappedPrivate(prot) => mem.protect_pages(cur, len, prot.into()),
+                Span::MappedShared {
+                    prot,
+                    object,
+                    object_offset,
+                } => mem.mirror_shared_pages(cur, len, object, object_offset, prot.into()),
                 Span::Free => mem.discard_pages(cur, len),
                 Span::Unmapping => Ok(()),
             };

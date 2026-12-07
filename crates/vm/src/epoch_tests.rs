@@ -62,6 +62,7 @@ fn make_minimal_os(host: Arc<Host>, slice_ticks: u64) -> Arc<Os> {
     );
     let kernel = KernelState {
         budget: Arc::clone(&budget),
+        shm: wasmos_kernel::mm::SharedObjectTable::new(Arc::new(crate::shm::HostSharedMemProvider)),
         vcpu_count: 1,
         pids_max: wasmos_kernel::state::DEFAULT_PIDS_MAX,
         pids_max_events: 0,

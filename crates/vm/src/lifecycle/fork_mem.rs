@@ -21,7 +21,7 @@
 
 use wasmos_abi::Errno;
 use wasmos_kernel::mem::{GuestMem, PagePerm};
-use wasmos_kernel::mm::{ForkCopyVma, ForkZeroVma};
+use wasmos_kernel::mm::{ForkCopyVma, ForkSharedObjectVma, ForkZeroVma};
 #[cfg(doc)]
 use wasmos_kernel::mm::AddressSpace;
 use wasmtime::{Memory, Store};
@@ -138,13 +138,16 @@ pub(super) fn copy_private_vmas(
 ///   non-`NONE`,
 /// - narrows non-`RW` copied VMAs to their exact `vma.prot` (preserving content for `PROT_NONE`),
 /// - commits fresh zero-filled pages directly at `vma.prot` for each `MADV_WIPEONFORK` VMA in
-///   `zero_vmas`.
+///   `zero_vmas`,
+/// - aliases each shared-object VMA in `shared_objects` at the same address and protection
+///   without copying (`docs/arch.md` §7.1, §11.4; `docs/arch-plan.md` M6-03).
 pub(super) fn finish_child_memory(
     child_store: &mut Store<StoreData>,
     child_mem: Memory,
     null_page: PagePerm,
     copy_vmas: &[ForkCopyVma],
     zero_vmas: &[ForkZeroVma],
+    shared_objects: &[ForkSharedObjectVma],
 ) -> VmResult<()> {
     let mut child = ProcMem::new(child_store, child_mem)?;
     let protect_failed = |_| GuestFault::oom("the host could not protect the forked child");
@@ -166,6 +169,12 @@ pub(super) fn finish_child_memory(
         child
             .protect_pages(vma.start, vma.len, perm)
             .map_err(protect_failed)?;
+    }
+    for vma in shared_objects {
+        let perm = PagePerm::from(vma.prot);
+        child
+            .map_shared_pages(vma.start, vma.len, &vma.object, vma.object_offset, perm)
+            .map_err(|_| GuestFault::oom("the host could not alias a shared mapping in the forked child"))?;
     }
     Ok(())
 }

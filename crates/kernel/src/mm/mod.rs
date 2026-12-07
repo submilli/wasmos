@@ -13,6 +13,7 @@ mod fork;
 mod mirror;
 mod mremap_madvise;
 mod ops;
+mod shm;
 mod tree;
 mod types;
 
@@ -36,6 +37,10 @@ pub use self::flush::{
 };
 pub use self::fork::{ForkCopyVma, ForkMmSnapshot, ForkSharedObjectVma, ForkZeroVma};
 pub use self::mirror::NULL_PAGE_PERM;
+pub use self::shm::{
+    InMemorySharedBacking, InMemorySharedProvider, SharedMemObject, SharedMemProvider,
+    SharedObjectBacking, SharedObjectError, SharedObjectRef, SharedObjectTable,
+};
 pub use self::types::{
     AddressSpaceMode, BrkPlan, InitialRegion, KernelVmaKind, MadvisePlan, MmapBackingReq,
     MmapPlan, MmapRequest, MprotectPlan, MremapPlan, MremapRequest, MunmapResult, PAGE_MASK,

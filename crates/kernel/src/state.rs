@@ -290,6 +290,8 @@ impl ProcessEntry {
 /// Engine-free OS kernel state (`docs/arch.md` §3.2, §4.3, §5.1).
 pub struct KernelState {
     pub budget: Arc<MemoryBudget>,
+    /// Per-OS shared-memory object factory and live-byte accounting (`docs/arch.md` §11.1).
+    pub shm: crate::mm::SharedObjectTable,
     pub vcpu_count: usize,
     pub pids_max: u64,
     pub pids_max_events: u64,

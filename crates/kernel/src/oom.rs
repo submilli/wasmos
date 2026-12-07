@@ -180,6 +180,16 @@ impl KernelState {
             }
         }
 
+        let shm_bytes = self.shm.live_bytes();
+        if shm_bytes > 0 {
+            consumers.push(OomConsumer {
+                pid: 0,
+                name: "shm".to_string(),
+                bytes: shm_bytes,
+            });
+            accounted = accounted.saturating_add(shm_bytes);
+        }
+
         let tmpfs_bytes = self.vfs.tmpfs_used_bytes();
         if tmpfs_bytes > 0 {
             consumers.push(OomConsumer {

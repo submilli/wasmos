@@ -16,6 +16,8 @@
 
 #[path = "mm_ops.rs"]
 mod mm_ops;
+#[path = "mm_shared.rs"]
+mod mm_shared;
 
 use wasmos_abi::linux::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, MAP_SHARED_VALIDATE,
@@ -284,10 +286,13 @@ pub fn sys_mmap(
         ctx.kernel.clear_fs_async_tid(ctx.tid);
         return SyscallOutcome::err(e);
     }
+    let is_shared_anon = (flags & MAP_ANONYMOUS) != 0
+        && matches!(flags & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE);
     match ctx.kernel.active_proc() {
         Ok(p) => {
             if p.mm.has_budget()
-                && VmaProt::from_linux_prot(prot).is_ok_and(VmaProt::is_committed)
+                && (is_shared_anon
+                    || VmaProt::from_linux_prot(prot).is_ok_and(VmaProt::is_committed))
                 && page_align_up(len).is_none_or(|l| l > ctx.kernel.budget.limit())
             {
                 ctx.kernel.clear_fs_async_tid(ctx.tid);
@@ -298,6 +303,9 @@ pub fn sys_mmap(
             ctx.kernel.clear_fs_async_tid(ctx.tid);
             return SyscallOutcome::err(e);
         }
+    }
+    if is_shared_anon {
+        return mm_shared::sys_mmap_shared_anon(ctx, addr, len, prot, flags);
     }
 
     let file_backing = if (flags & MAP_ANONYMOUS) == 0 {

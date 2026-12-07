@@ -18,6 +18,7 @@
 use wasmos_abi::{Errno, GuestAddr, PAGE_SIZE};
 use wasmos_hostmem::{Access, HostMemError, PageState, Reservation};
 use wasmos_kernel::mem::{GuestMem, PagePerm};
+use wasmos_kernel::mm::SharedObjectRef;
 use wasmtime::{AsContext, Caller, Memory, Store, StoreContextMut};
 
 use crate::error::KernelBug;
@@ -39,6 +40,11 @@ fn access_of(perm: PagePerm) -> Access {
 /// address is `EINVAL`, and anything else is `EFAULT`.
 fn errno_of(err: &HostMemError) -> Errno {
     match err {
+        HostMemError::Host { source, .. }
+            if source.kind() == std::io::ErrorKind::Unsupported =>
+        {
+            Errno::Enosys
+        }
         HostMemError::Host { .. } => Errno::Enomem,
         HostMemError::MisalignedAtomic { .. } => Errno::Einval,
         _ => Errno::Efault,
@@ -361,6 +367,70 @@ impl GuestMem for ProcMem<'_> {
         let pages = self.pages()?;
         let (start, len) = page_range(pages, addr, len, self.mem_len())?;
         discard(pages, start, len)
+    }
+
+    /// Maps `[object_offset, object_offset + len)` of `object` shared over `[addr, addr + len)`,
+    /// discarding any previous pages and invalidating the RV64 decode cache (`docs/arch.md` §11.1).
+    fn map_shared_pages(
+        &mut self,
+        addr: u64,
+        len: u64,
+        object: &SharedObjectRef,
+        object_offset: u64,
+        perm: PagePerm,
+    ) -> Result<(), Errno> {
+        self.store.data_mut().decode_cache_mut().invalidate(addr, len);
+        let pages = self.pages()?;
+        let (start, len) = page_range(pages, addr, len, self.mem_len())?;
+        let obj_off = usize::try_from(object_offset).map_err(|_| Errno::Einval)?;
+        let host_obj = crate::shm::host_shared_object(object)?;
+        discard(pages, start, len)?;
+        pages
+            .map_shared(start, len, host_obj, obj_off, access_of(perm))
+            .map_err(|e| errno_of(&e))?;
+        set_exec(pages, start, len, perm.exec && perm.read)
+    }
+
+    /// Ensures `[addr, addr + len)` maps `object` at `object_offset` with access `perm`,
+    /// reprotecting already-shared runs in place and mapping any reserved/private runs.
+    fn mirror_shared_pages(
+        &mut self,
+        addr: u64,
+        len: u64,
+        object: &SharedObjectRef,
+        object_offset: u64,
+        perm: PagePerm,
+    ) -> Result<(), Errno> {
+        self.store.data_mut().decode_cache_mut().invalidate(addr, len);
+        let pages = self.pages()?;
+        let (start, len) = page_range(pages, addr, len, self.mem_len())?;
+        let obj_off = usize::try_from(object_offset).map_err(|_| Errno::Einval)?;
+        let host_obj = crate::shm::host_shared_object(object)?;
+        let access = access_of(perm);
+        for_each_run(pages, start, len, |offset, run, state| {
+            let res = match state {
+                PageState::Shared(cur) if cur == access => Ok(()),
+                PageState::Shared(_) => pages.protect(offset, run, access),
+                PageState::Reserved => {
+                    let rel = offset.saturating_sub(start);
+                    pages.map_shared(offset, run, host_obj, obj_off.saturating_add(rel), access)
+                }
+                PageState::Committed(_) => {
+                    let rel = offset.saturating_sub(start);
+                    pages.decommit(offset, run).and_then(|()| {
+                        pages.map_shared(
+                            offset,
+                            run,
+                            host_obj,
+                            obj_off.saturating_add(rel),
+                            access,
+                        )
+                    })
+                }
+            };
+            res.map_err(|e| errno_of(&e))
+        })?;
+        set_exec(pages, start, len, perm.exec && perm.read)
     }
 
     fn flush_icache(&mut self) {

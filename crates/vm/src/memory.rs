@@ -250,8 +250,11 @@ pub(crate) fn protect_image(
 pub struct AddressSpaceStats {
     /// Bytes of host address space reserved for the process: its `TASK_SIZE`.
     pub reserved_bytes: u64,
-    /// Bytes of the reservation that are committed. Everything else is inaccessible.
+    /// Bytes of the reservation that are committed (private pages). Everything else is inaccessible
+    /// or mapped to a shared object ([`Self::shared_bytes`]).
     pub committed_bytes: u64,
+    /// Bytes of the reservation currently aliasing a shared memory object (`docs/arch.md` §11.1).
+    pub shared_bytes: u64,
     /// Granule of commit and protection: the 64 KiB guest page.
     pub page_bytes: u64,
     /// Bytes kept inaccessible on each side of the reservation.
@@ -268,6 +271,7 @@ impl Os {
         Some(AddressSpaceStats {
             reserved_bytes: bytes(reservation.size()),
             committed_bytes: bytes(reservation.committed_bytes()),
+            shared_bytes: bytes(reservation.shared_bytes()),
             page_bytes: bytes(reservation.page_size()),
             guard_bytes: bytes(reservation.guard_before().min(reservation.guard_after())),
         })

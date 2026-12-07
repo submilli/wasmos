@@ -147,6 +147,16 @@ impl AddressSpace {
             if sharing == VmaSharing::Shared && prot.contains_write() && !*file_writable {
                 return Err(Errno::Eacces);
             }
+        } else if let MmapBackingReq::SharedObject { object, offset } = &req.backing {
+            if sharing != VmaSharing::Shared || !is_page_aligned(*offset) {
+                return Err(Errno::Einval);
+            }
+            if offset
+                .checked_add(aligned_len)
+                .is_none_or(|e| e > object.size())
+            {
+                return Err(Errno::Einval);
+            }
         }
 
         let is_noreplace = (req.flags & MAP_FIXED_NOREPLACE) != 0;
@@ -237,6 +247,9 @@ impl AddressSpace {
                 file_writable,
                 may_have_dirty: plan.sharing == VmaSharing::Shared && plan.prot.contains_write(),
             },
+            MmapBackingReq::SharedObject { object, offset } => {
+                VmaBacking::SharedObject { object, offset }
+            }
         };
         self.insert_and_coalesce(Vma {
             start: plan.start,

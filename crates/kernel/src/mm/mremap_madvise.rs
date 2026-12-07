@@ -305,7 +305,11 @@ impl AddressSpace {
             return (plan.new_start, Vec::new());
         }
         let insert_new = |mm: &mut Self, vma: Vma| {
-            if plan.new_len > plan.old_len && !vma.prot.is_committed() && plan.old_committed {
+            if plan.new_len > plan.old_len
+                && vma.has_private_pages()
+                && !vma.prot.is_committed()
+                && plan.old_committed
+            {
                 let mid = plan.new_start.saturating_add(plan.old_len);
                 let (head, mut tail) = vma.split_at(mid);
                 tail.committed = false;
@@ -380,6 +384,16 @@ impl AddressSpace {
                     return Err(format!("File valid_len {valid_len} > vma.len {}", vma.len));
                 }
             }
+            if let VmaBacking::SharedObject { object, offset } = &vma.backing {
+                if vma.sharing != VmaSharing::Shared
+                    || !is_page_aligned(*offset)
+                    || offset
+                        .checked_add(vma.len)
+                        .is_none_or(|e| e > object.size())
+                {
+                    return Err(format!("invalid SharedObject VMA: {vma:?}"));
+                }
+            }
             if let Some(p) = prev {
                 if p.end() > vma.start {
                     return Err(format!("overlapping VMAs: {p:?} and {vma:?}"));
@@ -424,8 +438,8 @@ fn slice_backing_for_mremap(
     match backing {
         VmaBacking::Anonymous => VmaBacking::Anonymous,
         VmaBacking::Kernel(k) => VmaBacking::Kernel(*k),
-        VmaBacking::SharedObject { id, offset } => VmaBacking::SharedObject {
-            id: *id,
+        VmaBacking::SharedObject { object, offset } => VmaBacking::SharedObject {
+            object: object.clone(),
             offset: offset.saturating_add(rel_off),
         },
         VmaBacking::File {

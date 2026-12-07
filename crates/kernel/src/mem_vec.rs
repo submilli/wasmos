@@ -1,16 +1,19 @@
 //! In-memory (`VecGuestMem`) and slice-backed (`SliceGuestMem`) [`super::GuestMem`] implementations.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use wasmos_abi::{Errno, GuestAddr, PAGE_SHIFT, PAGE_SIZE};
 
 use super::{GuestMem, PagePerm};
+use crate::mm::{InMemorySharedBacking, SharedObjectBacking, SharedObjectRef, is_page_aligned};
 
 /// Pure-Rust byte-vector guest memory for Wasmtime-free kernel handler unit tests (`docs/arch.md` §5.2).
 pub struct VecGuestMem {
     data: Vec<u8>,
     max_bytes: u64,
     page_perms: BTreeMap<u64, PagePerm>,
+    shared_pages: BTreeMap<u64, (u64, Arc<dyn SharedObjectBacking>, u64)>,
 }
 
 impl VecGuestMem {
@@ -25,7 +28,14 @@ impl VecGuestMem {
             data: vec![0_u8; initial_bytes],
             max_bytes,
             page_perms: BTreeMap::new(),
+            shared_pages: BTreeMap::new(),
         }
+    }
+
+    /// Returns the shared object ID and object-offset mapped at 64 KiB guest `page_idx`, if any.
+    #[must_use]
+    pub fn shared_page(&self, page_idx: u64) -> Option<(u64, u64)> {
+        self.shared_pages.get(&page_idx).map(|(id, _, off)| (*id, *off))
     }
 
     #[must_use]
@@ -95,21 +105,99 @@ impl GuestMem for VecGuestMem {
     fn read_into(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
         let len_u64 = u64::try_from(dst.len()).map_err(|_| Errno::Efault)?;
         let end = self.check_access(addr, len_u64, false)?;
-        let s = usize::try_from(addr).map_err(|_| Errno::Efault)?;
-        let e = usize::try_from(end).map_err(|_| Errno::Efault)?;
-        let src = self.data.get(s..e).ok_or(Errno::Efault)?;
-        dst.copy_from_slice(src);
+        if self.shared_pages.is_empty() {
+            let s = usize::try_from(addr).map_err(|_| Errno::Efault)?;
+            let e = usize::try_from(end).map_err(|_| Errno::Efault)?;
+            let src = self.data.get(s..e).ok_or(Errno::Efault)?;
+            dst.copy_from_slice(src);
+            return Ok(());
+        }
+        let mut cur = addr;
+        let mut dst_off = 0_usize;
+        while cur < end {
+            let page = cur >> PAGE_SHIFT;
+            let in_page = cur & PAGE_SIZE.saturating_sub(1);
+            let step_u64 = (end.saturating_sub(cur)).min(PAGE_SIZE.saturating_sub(in_page));
+            let step = usize::try_from(step_u64).map_err(|_| Errno::Efault)?;
+            let chunk = dst
+                .get_mut(dst_off..dst_off.saturating_add(step))
+                .ok_or(Errno::Efault)?;
+            if let Some((_, backing, obj_off)) = self.shared_pages.get(&page) {
+                let backing = in_mem_backing(backing.as_ref())?;
+                backing.read_at(obj_off.saturating_add(in_page), chunk)?;
+            } else {
+                let s = usize::try_from(cur).map_err(|_| Errno::Efault)?;
+                let e = s.checked_add(step).ok_or(Errno::Efault)?;
+                let src = self.data.get(s..e).ok_or(Errno::Efault)?;
+                chunk.copy_from_slice(src);
+            }
+            cur = cur.saturating_add(step_u64);
+            dst_off = dst_off.saturating_add(step);
+        }
         Ok(())
     }
 
     fn write_bytes(&mut self, addr: u64, src: &[u8]) -> Result<(), Errno> {
         let len_u64 = u64::try_from(src.len()).map_err(|_| Errno::Efault)?;
         let end = self.check_access(addr, len_u64, true)?;
-        let s = usize::try_from(addr).map_err(|_| Errno::Efault)?;
-        let e = usize::try_from(end).map_err(|_| Errno::Efault)?;
-        let dst = self.data.get_mut(s..e).ok_or(Errno::Efault)?;
-        dst.copy_from_slice(src);
+        if self.shared_pages.is_empty() {
+            let s = usize::try_from(addr).map_err(|_| Errno::Efault)?;
+            let e = usize::try_from(end).map_err(|_| Errno::Efault)?;
+            let dst = self.data.get_mut(s..e).ok_or(Errno::Efault)?;
+            dst.copy_from_slice(src);
+            return Ok(());
+        }
+        let mut cur = addr;
+        let mut src_off = 0_usize;
+        while cur < end {
+            let page = cur >> PAGE_SHIFT;
+            let in_page = cur & PAGE_SIZE.saturating_sub(1);
+            let step_u64 = (end.saturating_sub(cur)).min(PAGE_SIZE.saturating_sub(in_page));
+            let step = usize::try_from(step_u64).map_err(|_| Errno::Efault)?;
+            let chunk = src
+                .get(src_off..src_off.saturating_add(step))
+                .ok_or(Errno::Efault)?;
+            if let Some((_, backing, obj_off)) = self.shared_pages.get(&page) {
+                let backing = in_mem_backing(backing.as_ref())?;
+                backing.write_at(obj_off.saturating_add(in_page), chunk)?;
+            } else {
+                let s = usize::try_from(cur).map_err(|_| Errno::Efault)?;
+                let e = s.checked_add(step).ok_or(Errno::Efault)?;
+                let dst = self.data.get_mut(s..e).ok_or(Errno::Efault)?;
+                dst.copy_from_slice(chunk);
+            }
+            cur = cur.saturating_add(step_u64);
+            src_off = src_off.saturating_add(step);
+        }
         Ok(())
+    }
+
+    fn atomic_cmpxchg_u32(
+        &mut self,
+        addr: u64,
+        expected: u32,
+        desired: u32,
+    ) -> Result<Result<u32, u32>, Errno> {
+        if (addr & 3) != 0 {
+            return Err(Errno::Einval);
+        }
+        let _ = self.check_access(addr, 4, true)?;
+        let page = addr >> PAGE_SHIFT;
+        if let Some((_, backing, obj_off)) = self.shared_pages.get(&page) {
+            let in_page = addr & PAGE_SIZE.saturating_sub(1);
+            return in_mem_backing(backing.as_ref())?.cmpxchg_u32(
+                obj_off.saturating_add(in_page),
+                expected,
+                desired,
+            );
+        }
+        let actual = self.read_u32(addr)?;
+        if actual == expected {
+            self.write_u32(addr, desired)?;
+            Ok(Ok(actual))
+        } else {
+            Ok(Err(actual))
+        }
     }
 
     fn grow_pages(&mut self, delta_pages: u64) -> Result<(), Errno> {
@@ -140,10 +228,81 @@ impl GuestMem for VecGuestMem {
         let end = page_range_end(addr, len, self.mem_len())?;
         zero_slice(&mut self.data, addr, end);
         for page in (addr >> PAGE_SHIFT)..(end >> PAGE_SHIFT) {
+            self.shared_pages.remove(&page);
             self.set_page_perm(page, PagePerm::NONE);
         }
         Ok(())
     }
+
+    fn map_shared_pages(
+        &mut self,
+        addr: u64,
+        len: u64,
+        object: &SharedObjectRef,
+        object_offset: u64,
+        perm: PagePerm,
+    ) -> Result<(), Errno> {
+        let end = page_range_end(addr, len, self.mem_len())?;
+        if !is_page_aligned(object_offset)
+            || object_offset.checked_add(len).is_none_or(|e| e > object.size())
+        {
+            return Err(Errno::Einval);
+        }
+        let _ = in_mem_backing(object.backing())?;
+        let backing = object.backing_arc();
+        for (idx, page) in ((addr >> PAGE_SHIFT)..(end >> PAGE_SHIFT)).enumerate() {
+            let rel = u64::try_from(idx)
+                .map_err(|_| Errno::Einval)?
+                .saturating_mul(PAGE_SIZE);
+            self.shared_pages.insert(
+                page,
+                (object.id(), Arc::clone(&backing), object_offset.saturating_add(rel)),
+            );
+            self.set_page_perm(page, perm);
+        }
+        Ok(())
+    }
+
+    fn mirror_shared_pages(
+        &mut self,
+        addr: u64,
+        len: u64,
+        object: &SharedObjectRef,
+        object_offset: u64,
+        perm: PagePerm,
+    ) -> Result<(), Errno> {
+        let end = page_range_end(addr, len, self.mem_len())?;
+        if !is_page_aligned(object_offset)
+            || object_offset.checked_add(len).is_none_or(|e| e > object.size())
+        {
+            return Err(Errno::Einval);
+        }
+        let _ = in_mem_backing(object.backing())?;
+        let backing = object.backing_arc();
+        for (idx, page) in ((addr >> PAGE_SHIFT)..(end >> PAGE_SHIFT)).enumerate() {
+            let rel = u64::try_from(idx)
+                .map_err(|_| Errno::Einval)?
+                .saturating_mul(PAGE_SIZE);
+            let want_off = object_offset.saturating_add(rel);
+            let already = self
+                .shared_pages
+                .get(&page)
+                .is_some_and(|(id, _, off)| *id == object.id() && *off == want_off);
+            if !already {
+                self.shared_pages
+                    .insert(page, (object.id(), Arc::clone(&backing), want_off));
+            }
+            self.set_page_perm(page, perm);
+        }
+        Ok(())
+    }
+}
+
+fn in_mem_backing(backing: &dyn SharedObjectBacking) -> Result<&InMemorySharedBacking, Errno> {
+    backing
+        .as_any()
+        .downcast_ref::<InMemorySharedBacking>()
+        .ok_or(Errno::Enosys)
 }
 
 /// Validates a page-aligned range against `mem_len` and returns its end.

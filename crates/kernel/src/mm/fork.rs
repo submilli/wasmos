@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{AddressSpace, VmaBacking, VmaProt};
+use super::{AddressSpace, SharedObjectRef, VmaBacking, VmaProt};
 
 /// One committed private-page VMA whose pages must be copied from parent to child on `fork`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,12 +42,12 @@ pub struct ForkZeroVma {
 
 /// One [`VmaBacking::SharedObject`] VMA to alias at the same address in the child without copying
 /// or charging private pages (`docs/arch.md` §7.1, §11.4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForkSharedObjectVma {
     pub start: u64,
     pub len: u64,
     pub prot: VmaProt,
-    pub object_id: u64,
+    pub object: SharedObjectRef,
     pub object_offset: u64,
 }
 
@@ -108,14 +108,14 @@ impl AddressSpace {
         let mut zero_vmas = Vec::new();
         let mut shared_objects = Vec::new();
         for vma in child_mm.vmas.values() {
-            match vma.backing {
-                VmaBacking::SharedObject { id, offset } => {
+            match &vma.backing {
+                VmaBacking::SharedObject { object, offset } => {
                     shared_objects.push(ForkSharedObjectVma {
                         start: vma.start,
                         len: vma.len,
                         prot: vma.prot,
-                        object_id: id,
-                        object_offset: offset,
+                        object: object.clone(),
+                        object_offset: *offset,
                     });
                 }
                 _ => {
@@ -208,6 +208,7 @@ mod tests {
 
         // SharedObject VMA (M6): never copied and never charged as private pages.
         let shm_addr = DYN_BASE.saturating_add(256 * P);
+        let shm_obj = SharedObjectRef::for_test(42, 6 * P);
         mm.insert_and_coalesce(Vma {
             start: shm_addr,
             len: 5 * P,
@@ -216,7 +217,7 @@ mod tests {
             sharing: VmaSharing::Shared,
             flags: VmaFlags::default(),
             backing: VmaBacking::SharedObject {
-                id: 42,
+                object: shm_obj.clone(),
                 offset: P,
             },
         });
@@ -249,7 +250,7 @@ mod tests {
                 start: shm_addr,
                 len: 5 * P,
                 prot: VmaProt::RW,
-                object_id: 42,
+                object: shm_obj,
                 object_offset: P,
             }]
         );

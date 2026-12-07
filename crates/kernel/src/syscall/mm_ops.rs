@@ -11,8 +11,8 @@ use super::super::seam::{SyscallBlockState, SyscallControl, SyscallCtx, SyscallO
 use crate::budget::{ChargeError, VMA_METADATA_BYTES};
 use crate::mem::{GuestMem, PagePerm};
 use crate::mm::{
-    MmChargeError, MremapPlan, MremapRequest, bytes_to_pages_checked, extract_munmap_bind_flushes,
-    next_msync_bind_chunk,
+    MmChargeError, MremapPlan, MremapRequest, VmaBacking, bytes_to_pages_checked,
+    extract_munmap_bind_flushes, next_msync_bind_chunk,
 };
 use crate::vfs::HostFsResult;
 
@@ -243,6 +243,12 @@ pub fn sys_mremap(
         },
         Err(e) => return SyscallOutcome::err(e),
     };
+
+    if let VmaBacking::SharedObject { object, offset } = &plan.new_vma.backing {
+        let obj = object.clone();
+        let obj_offset = *offset;
+        return super::mm_shared::sys_mremap_shared_object(ctx, pid, plan, charge, obj, obj_offset);
+    }
 
     let (old_start, old_end) = (plan.old_start, plan.old_start.saturating_add(plan.old_len));
     let (new_start, new_end) = (plan.new_start, plan.new_start.saturating_add(plan.new_len));

@@ -7,7 +7,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use wasmos_abi::Errno;
 use wasmos_abi::signal::StackT;
 use wasmos_kernel::budget::BudgetGuard;
 use wasmos_kernel::event::WaitQueue;
@@ -234,13 +233,6 @@ async fn build_fork_child(
     parent_mem: Memory,
     snap: &mut ParentForkSnapshot,
 ) -> VmResult<ChildForkHandles> {
-    if !snap.shared_objects.is_empty() {
-        return Err(GuestFault::invalid_binary(
-            Errno::Enosys,
-            "shared-object remap on fork is not yet implemented",
-        )
-        .into());
-    }
     snap.child_mm
         .charge_initial(&os.budget, true)
         .map_err(|err| mm_charge_to_vm_error(os, parent_pid, "fork", err))?;
@@ -266,7 +258,14 @@ async fn build_fork_child(
             page_overlaps_dso_data(&dso_ranges, page_idx)
         })?;
         finalize_dynamic_child_tls(&mut child_store, &child_dyn, &snap.dso_tls_bases).await?;
-        finish_child_memory(&mut child_store, child_mem, snap.child_mm.null_page(), &snap.copy_vmas, &snap.zero_vmas)?;
+        finish_child_memory(
+            &mut child_store,
+            child_mem,
+            snap.child_mm.null_page(),
+            &snap.copy_vmas,
+            &snap.zero_vmas,
+            &snap.shared_objects,
+        )?;
         let (child_entry_instance, child_fiber) = spawn_dynamic_entry_fiber(
             os,
             &mut child_store,
@@ -301,7 +300,14 @@ async fn build_fork_child(
         copy_private_vmas(&parent, &snap.copy_vmas, &mut child_store, child_mem, |page_idx| {
             page_idx < static_init_pages
         })?;
-        finish_child_memory(&mut child_store, child_mem, snap.child_mm.null_page(), &snap.copy_vmas, &snap.zero_vmas)?;
+        finish_child_memory(
+            &mut child_store,
+            child_mem,
+            snap.child_mm.null_page(),
+            &snap.copy_vmas,
+            &snap.zero_vmas,
+            &snap.shared_objects,
+        )?;
         if let Some(g) = child_kb_global {
             g.set(&mut child_store, kb_value)
                 .map_err(KernelBug::Engine)?;

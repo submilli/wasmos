@@ -42,6 +42,7 @@ pub mod run_queue;
 pub(crate) mod rv64;
 pub(crate) mod scheduler;
 pub(crate) mod session;
+pub(crate) mod shm;
 pub(crate) mod sig_handler_type;
 pub(crate) mod state;
 pub(crate) mod teardown;

@@ -250,8 +250,10 @@ impl AddressSpace {
         let released_pages = before_committed.saturating_sub(after_committed);
         let request_pages = if page_delta > 0 { new_committed } else { 0 };
 
-        let split_tail =
-            plan.new_len > plan.old_len && !plan.new_vma.prot.is_committed() && plan.old_committed;
+        let split_tail = plan.new_len > plan.old_len
+            && plan.new_vma.has_private_pages()
+            && !plan.new_vma.prot.is_committed()
+            && plan.old_committed;
         let new_vmas = if split_tail { 2 } else { 1 };
         let vma_delta = if let Some((us, ue)) = plan.shrink_unmap {
             self.predict_remove_vma_delta(us, ue)

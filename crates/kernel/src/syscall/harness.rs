@@ -76,6 +76,7 @@ impl SyscallHarness {
         let net_wakes = NetWakeQueue::new();
         let mut kernel = KernelState {
             budget: Arc::clone(&budget),
+            shm: crate::mm::SharedObjectTable::in_memory(),
             vcpu_count: 1,
             pids_max: crate::state::DEFAULT_PIDS_MAX,
             pids_max_events: 0,

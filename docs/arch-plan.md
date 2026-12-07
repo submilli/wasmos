@@ -185,14 +185,14 @@ Last updated: 2026-12-07. This is the only place status is recorded.
 |---|---|---|---|---|---|
 | M6-01 | `hostmem`: shared objects and aliasing | M | Fable 5.2 | M3-02 | `done` |
 | M6-02 | Race-tolerant guest memory access | M | Fable 5.2 | M3-02 | `done` |
-| M6-03 | Shared anonymous mappings | M | Opus 5.5 | M6-01, M3-06 | `ready` |
+| M6-03 | Shared anonymous mappings | M | Opus 5.5 | M6-01, M3-06 | `done` |
 | M6-04 | Inodes in the VFS | XL | Fable 5.2 | M1-03 | `ready` |
 | M6-05 | Mappable file content | M | Opus 5.5 | M6-04, M6-01 | `waiting` |
 | M6-06 | POSIX shm and memfd | M | Opus 5.5 | M6-05 | `waiting` |
-| M6-07 | Shared futex keys | S | Opus 5.5 | M6-03, M5-02 | `waiting` |
+| M6-07 | Shared futex keys | S | Opus 5.5 | M6-03, M5-02 | `ready` |
 | M6-08 | Shared-memory conformance | M | Opus 5.5 | M6-06, M6-07 | `waiting` |
 | M6-09 | Shared mappings of host files | M | Fable 5.2 | M6-05, M7-04 | `waiting` |
-| M6-10 | System V shared memory | M | Opus 5.5 | M6-03 | `waiting` |
+| M6-10 | System V shared memory | M | Opus 5.5 | M6-03 | `ready` |
 
 **M7 — The OS**
 
@@ -1467,6 +1467,11 @@ Repo: K · Depends: M3-02 · Model: Fable 5.2
 Repo: K · Depends: M6-01, M3-06 · Model: Opus 5.5
 - **Do:** `MAP_SHARED | MAP_ANONYMOUS`, kept shared across fork, charged to the object.
 - **Done when:** parent and child see each other's writes on two vCPUs.
+- **Outcome (2026-12-07):**
+  - **Engine-free shared-object model (`crates/kernel/src/mm/{shm.rs,types.rs,ops.rs,fork.rs,mirror.rs,mremap_madvise.rs,accounting.rs,mod.rs}`, `crates/kernel/src/{mem.rs,mem_vec.rs,state.rs,oom.rs}`):** added `SharedObjectBacking`, `SharedMemProvider`, `SharedMemObject`, `SharedObjectRef` (`Arc<SharedMemObject>`), and `SharedObjectTable` on `KernelState::shm` (with `InMemorySharedBacking` / `InMemorySharedProvider` for engine-free `VecGuestMem` tests). Each `SharedMemObject` owns one RAII `BudgetGuard` charged once at creation (and extended monotonically on growth, honoring I7 and I10) and updates an OS-wide `shm` live-bytes counter reported in `OomDiagnosis`. Replaced `VmaBacking::SharedObject { id, offset }` with `VmaBacking::SharedObject { object: SharedObjectRef, offset }`, wired `GuestMem::{map_shared_pages,mirror_shared_pages}` into `AddressSpace::mirror_range`, and kept `AddressSpace::committed_bytes()` strictly for private pages so shared objects are never double-charged per mapping or on `fork`.
+  - **Syscalls (`crates/kernel/src/syscall/{mm.rs,mm_ops.rs,mm_shared.rs}`):** routed `MAP_SHARED | MAP_ANONYMOUS` (and `MAP_SHARED_VALIDATE | MAP_ANONYMOUS`) through `sys_mmap_shared_anon` (charging VMA metadata/cap to `AddressSpace` and object bytes once to `SharedMemObject` before allocating the host object, including for `PROT_NONE`), and routed `SYS_mremap` on `SharedObject` VMAs through `sys_mremap_shared_object` so relocation (`MREMAP_MAYMOVE` / `MREMAP_FIXED`), monotonic growth, and shrink all preserve aliasing across processes without copying into private pages or shrinking the backing object.
+  - **VM & `fork` aliasing (`crates/vm/src/{shm.rs,guest_mem.rs,session.rs,memory.rs,lib.rs}`, `crates/vm/src/lifecycle/{fork.rs,fork_mem.rs}`):** added `HostSharedBacking` / `HostSharedMemProvider` wrapping `wasmos_hostmem::SharedObject`, implemented `ProcMem::{map_shared_pages,mirror_shared_pages}` (invalidating the RV64 decode cache and preserving `PageState::Shared` across `mprotect`), exposed `AddressSpaceStats::shared_bytes`, and wired `finish_child_memory` to alias every `ForkSharedObjectVma` in the child's reservation at the exact address and protection without copying.
+  - **Verification (`crates/kernel/src/syscall/mm_shared_tests.rs`, `crates/vm/tests/{shared_anon.rs,shared_anon_ops.rs,shared_anon_traps.rs}`, `.github/workflows/ci.yml`):** 5 engine-free kernel unit tests cover once-per-object accounting, partial/full `munmap`, `PROT_NONE` + `mprotect` + `MADV_DONTNEED`/`MADV_WIPEONFORK`/`MADV_DONTFORK`/`msync`, two-`VecGuestMem` fork aliasing, `mremap` move/grow/shrink, and `OomPolicy::{KillOs,Fail}` + VMA cap + `"shm"` in `OomDiagnosis`; end-to-end 2-vCPU VM tests verify 500-round shared-memory ping-pong + 50k parallel Wasm `i64.atomic.rmw.add` / `i32.atomic.rmw.cmpxchg` updates between parent and child on 2 vCPUs, once-charged 4 MiB shared mapping under a tight 15 MiB `KillOs` budget surviving parent `munmap`, `PROT_NONE` upgrade + `mremap(MREMAP_FIXED)` aliasing + `MADV_DONTFORK` + `execve` teardown, and child `PROT_READ` store `SIGSEGV` isolation. Added `--test shared_anon` and `--test shared_anon_ops` to the CI `tsan` job. `M6-07` and `M6-10` are now `ready`.
 
 ### M6-04 · Inodes in the VFS `XL`
 Repo: K · Depends: M1-03 · Model: Fable 5.2

@@ -17,6 +17,8 @@ mod vec_mem;
 
 use wasmos_abi::{ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, Errno, GuestAddr, PAGE_SIZE};
 
+use crate::mm::SharedObjectRef;
+
 pub use self::abi_struct::{AbiStruct, ByteArray};
 pub use self::vec_mem::{SliceGuestMem, VecGuestMem};
 pub use self::GuestMem as GuestMemory;
@@ -168,6 +170,36 @@ pub trait GuestMem {
     ///
     /// The range is page aligned and below [`Self::mem_len`], as for [`Self::protect_pages`].
     fn discard_pages(&mut self, addr: u64, len: u64) -> Result<(), Errno>;
+
+    /// Maps `[object_offset, object_offset + len)` of `object` shared over `[addr, addr + len)`
+    /// with access `perm`, replacing whatever the range previously held (`docs/arch.md` §11.1,
+    /// §11.2).
+    fn map_shared_pages(
+        &mut self,
+        addr: u64,
+        len: u64,
+        object: &SharedObjectRef,
+        object_offset: u64,
+        perm: PagePerm,
+    ) -> Result<(), Errno> {
+        let _ = (addr, len, object, object_offset, perm);
+        Err(Errno::Enosys)
+    }
+
+    /// Ensures `[addr, addr + len)` maps `object` at `object_offset` with access `perm`, keeping
+    /// already-mapped shared pages in place (changing protection only) and mapping any unbacked
+    /// pages (`AddressSpace::mirror_range`).
+    fn mirror_shared_pages(
+        &mut self,
+        addr: u64,
+        len: u64,
+        object: &SharedObjectRef,
+        object_offset: u64,
+        perm: PagePerm,
+    ) -> Result<(), Errno> {
+        let _ = (object, object_offset);
+        self.protect_pages(addr, len, perm)
+    }
 
     /// Forgets every instruction decoded from this memory, for `riscv_flush_icache`
     /// (`docs/arch.md` §8.8). The interpreter checks what it decoded against memory before it
