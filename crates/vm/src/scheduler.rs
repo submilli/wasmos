@@ -49,7 +49,7 @@ use crate::loader::spawn_image_into_new_store;
 use crate::os::{Os, WasmOs};
 use crate::process_vm::{ChargedFiber, PostStep, ProcessVm};
 use crate::run_queue::{OsShutdownGuard, VcpuTaskGuard, VcpuTracker};
-use crate::session::{SessionBootstrap, SessionInit, build_os, collect_run_output, register_pid1};
+use crate::session::{SessionBootstrap, SessionInit, build_os, collect_run_output, register_main};
 use crate::thread_ctx::{activate_thread_before_step, save_thread_after_step};
 
 fn check_preemptive_signal(
@@ -113,11 +113,11 @@ async fn step_process_vm(
             Ok(StepControl::Continue)
         }
         PostStep::Detached => Ok(StepControl::Continue),
-        PostStep::ProcessExited { pid1_exited } => {
-            if pid1_exited {
+        PostStep::ProcessExited { main_exited } => {
+            if main_exited {
                 os.sched.shutdown();
                 os.bump_epoch_for_shutdown();
-                Ok(StepControl::ExitPid1)
+                Ok(StepControl::ExitMain)
             } else {
                 Ok(StepControl::Continue)
             }
@@ -183,7 +183,7 @@ async fn run_process_vm_step(
         Err(VmError::OomKill(diag)) => {
             os.trigger_oom_kill(*diag);
             drop(proc_vm);
-            return Ok(PostStep::ProcessExited { pid1_exited: true });
+            return Ok(PostStep::ProcessExited { main_exited: true });
         }
         Err(VmError::Guest(fault)) => {
             let sig = fault.termination_signal();
@@ -230,13 +230,13 @@ async fn handle_post_step(
     };
     if os.sched.is_stopped() {
         drop(proc_vm);
-        return Ok(PostStep::ProcessExited { pid1_exited: true });
+        return Ok(PostStep::ProcessExited { main_exited: true });
     }
     if step_res.is_err() {
         if let Some(diag) = take_store_oom_kill(&mut proc_vm.store) {
             os.trigger_oom_kill(diag);
             drop(proc_vm);
-            return Ok(PostStep::ProcessExited { pid1_exited: true });
+            return Ok(PostStep::ProcessExited { main_exited: true });
         }
     }
 
@@ -282,7 +282,7 @@ async fn handle_post_step(
             spawn_new_process(os, pid, tid, req).await?;
             if os.sched.is_stopped() {
                 drop(proc_vm);
-                return Ok(PostStep::ProcessExited { pid1_exited: true });
+                return Ok(PostStep::ProcessExited { main_exited: true });
             }
             return Ok(PostStep::Keep(proc_vm));
         }
@@ -309,7 +309,7 @@ async fn handle_post_step(
             handle_dlfcn_request(os, &mut proc_vm, tid, df_req).await?;
             if os.sched.is_stopped() {
                 drop(proc_vm);
-                return Ok(PostStep::ProcessExited { pid1_exited: true });
+                return Ok(PostStep::ProcessExited { main_exited: true });
             }
             return Ok(PostStep::Keep(proc_vm));
         }
@@ -362,7 +362,7 @@ pub(crate) async fn vcpu_loop(os: Arc<Os>) -> Result<(), KernelBug> {
             last_pid_tid = Some((pid, tid));
             if matches!(
                 step_process_vm(&os, proc_vm, tid).await?,
-                StepControl::ExitPid1
+                StepControl::ExitMain
             ) {
                 return Ok(());
             }
@@ -497,7 +497,7 @@ impl WasmOs {
         validate_slice_ticks(self.slice_ticks)?;
         let _epoch_guard = self.host.enter_epoch_run();
 
-        let SessionBootstrap { os, root_fds } = build_os(self, &mut init);
+        let SessionBootstrap { os, root_fds } = build_os(self, &mut init)?;
         let tracker = Arc::clone(os.sched.tracker());
         let _shutdown_guard = OsShutdownGuard::new(&os, Arc::clone(&tracker));
         let (norm_exe, norm_cwd) = (
@@ -505,9 +505,9 @@ impl WasmOs {
             normalize_lexical(init.workdir),
         );
         let empty_preloaded = PreloadedDsoCache::new();
-        let prepared_pid1 = match spawn_image_into_new_store(
+        let prepared_main = match spawn_image_into_new_store(
             &os,
-            1,
+            os.main_pid(),
             &norm_exe,
             &norm_cwd,
             Arc::clone(&init.wasm_bytes),
@@ -527,7 +527,7 @@ impl WasmOs {
             }
             Err(e) => return Err(e.into()),
         };
-        register_pid1(&os, &init, root_fds, prepared_pid1)?;
+        register_main(&os, &init, root_fds, prepared_main)?;
 
         run_vcpu_loops(&os, &tracker).await?;
         crate::teardown::finish_os_teardown(&os, &tracker).await;

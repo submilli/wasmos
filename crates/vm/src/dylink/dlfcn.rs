@@ -315,9 +315,7 @@ async fn exec_dlsym(
                     }
                     ds.extra_table_slots.push((slot, dso_idx, export_key));
                     let fi = ds.compute_fork_info();
-                    if proc_vm.pid == 1 {
-                        os.set_pid1_fork_info(fi.clone());
-                    }
+                    os.note_fork_info(proc_vm.pid, &fi);
                     if let Some(p) = os.lock_kernel()?.processes.get_mut(&proc_vm.pid) {
                         p.fork_info = fi;
                     }

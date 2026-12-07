@@ -130,7 +130,7 @@ impl KernelState {
             .map(|&(tid, _, _)| tid)
     }
 
-    fn deliver_to_pid(
+    pub(super) fn deliver_to_pid(
         &mut self,
         pid: i32,
         sig: u8,
@@ -139,6 +139,9 @@ impl KernelState {
     ) -> Result<bool, Errno> {
         if sig == 0 || sig > 64 {
             return Err(Errno::Einval);
+        }
+        if self.is_builtin_init(pid) {
+            return self.deliver_to_builtin_init(sig);
         }
         if self
             .processes
@@ -345,7 +348,8 @@ impl KernelState {
         }
     }
 
-    /// Routes an embedder-originated signal (`docs/arch.md` §4.6, §12.4; M2-04).
+    /// Routes an embedder-originated signal (`docs/arch.md` §4.6, §12.4; M2-04): terminal
+    /// signals to the controlling TTY's foreground process group, all others to the main process.
     pub fn apply_embedder_signal(&mut self, sig: u8) -> bool {
         if sig == 0 || sig > 64 {
             return false;
@@ -368,11 +372,14 @@ impl KernelState {
             }
             return true;
         }
-        self.apply_embedder_signal_to_pid(1, sig)
+        self.apply_embedder_signal_to_pid(self.main_pid, sig)
     }
 
-    /// Delivers an embedder-originated signal directly to `pid` (sender PID 0).
+    /// Delivers an embedder-originated signal directly to `pid` (sender PID 0). One for the
+    /// built-in init comes from outside its namespace, so it goes to the main process whatever
+    /// it is, `SIGKILL` included, as killing init ends the run.
     pub fn apply_embedder_signal_to_pid(&mut self, pid: i32, sig: u8) -> bool {
+        let pid = if self.is_builtin_init(pid) { self.main_pid } else { pid };
         if sig == 0 || sig > 64 || !self.processes.contains_key(&pid) {
             return false;
         }

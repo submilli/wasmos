@@ -282,7 +282,7 @@ fn dies(funcs: &[(&[u8], &[u8], Vec<u8>)], body: &[u32], sig: u8) -> (Option<u64
     let out = run_wasm(&guest.finish(), &["/bin/test"], &[], b"");
     assert!(out.stdout.is_empty(), "the call returned");
     assert_eq!(out.exit_code, 128 + i32::from(sig), "crashes: {:#?}", out.crashes);
-    let crash = out.pid1_crash().unwrap_or_else(|| panic!("no crash report"));
+    let crash = out.main_crash().unwrap_or_else(|| panic!("no crash report"));
     assert_eq!(crash.signal, sig);
     (crash.fault_address, crash.reason.description().to_string())
 }

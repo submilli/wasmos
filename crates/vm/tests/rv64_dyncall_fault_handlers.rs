@@ -113,5 +113,5 @@ fn a_fault_the_thread_blocks_ends_the_process_as_without_a_handler() {
     let out = run_wasm(&guest.finish(), &["/bin/test"], &[], b"");
     assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV), "crashes: {:#?}", out.crashes);
     assert!(out.stdout.is_empty());
-    assert_eq!(out.pid1_crash().and_then(|c| c.fault_address), Some(8));
+    assert_eq!(out.main_crash().and_then(|c| c.fault_address), Some(8));
 }

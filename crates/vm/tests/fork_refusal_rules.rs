@@ -90,7 +90,7 @@ fn uninstrumented_binary_refuses_all_three_fork_entries_and_logs_module() {
         vec![enosys, 0, 0, enosys, 0, 0, enosys, 0, 0]
     );
     assert_eq!(
-        out.pid1_fork_info.as_ref().map(|i| i.class),
+        out.main_fork_info.as_ref().map(|i| i.class),
         Some(ForkClass::CannotFork)
     );
     assert_eq!(out.fork_refusals.len(), 3);

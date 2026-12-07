@@ -263,9 +263,9 @@ fn runtime_dlsym_assigning_table_slot_updates_live_process_fork_class() {
         .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
     assert_eq!(out.exit_code, 0);
     let post = out
-        .pid1_fork_info
+        .main_fork_info
         .as_ref()
-        .unwrap_or_else(|| panic!("expected pid1_fork_info"));
+        .unwrap_or_else(|| panic!("expected main_fork_info"));
     assert_eq!(post.class, ForkClass::ReachableNotInstrumented);
     assert_eq!(post.fork_from_table_modules(), vec!["/lib/libdyn.so"]);
 }
@@ -300,7 +300,7 @@ fn translated_riscv_and_committed_wasm_fixtures_inspect_accurately() {
         .unwrap_or_else(|e| panic!("inspect_image_executable rv64: {e:?}"));
     assert_eq!(rv_loaded, rv_info);
 
-    // Running rv64/process.elf confirms forks succeed without frame buffers and pid1_fork_info matches.
+    // Running rv64/process.elf confirms forks succeed without frame buffers and main_fork_info matches.
     let mut run_os = WasmOs::new(256 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
     run_os
         .register_multicall_binary(
@@ -319,9 +319,9 @@ fn translated_riscv_and_committed_wasm_fixtures_inspect_accurately() {
     assert_eq!(run_out.exit_code, 3);
     assert!(run_out.fork_refusals.is_empty());
     let pid1_rv = run_out
-        .pid1_fork_info
+        .main_fork_info
         .as_ref()
-        .unwrap_or_else(|| panic!("missing pid1_fork_info"));
+        .unwrap_or_else(|| panic!("missing main_fork_info"));
     assert!(pid1_rv.is_riscv_aot);
     assert_eq!(pid1_rv.class, ForkClass::NotReachableFromDynamic);
     assert_eq!(run_os.budget().used(), 0);

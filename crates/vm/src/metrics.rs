@@ -296,8 +296,9 @@ impl Os {
         self.metrics.parked_vcpus()
     }
 
-    /// Returns the OS run outcome once PID 1 has exited or deadlock has been detected, or `None`
-    /// while the OS is still running (`docs/arch.md` §4.8, §12.3; `docs/arch-plan.md` M2-09).
+    /// Returns the OS run outcome once the main process has exited or deadlock has been detected,
+    /// or `None` while the OS is still running (`docs/arch.md` §4.8, §12.3; `docs/arch-plan.md`
+    /// M2-09).
     #[must_use]
     pub fn outcome(&self) -> Option<OsOutcome> {
         self.sched.outcome()

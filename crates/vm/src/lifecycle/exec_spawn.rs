@@ -44,7 +44,7 @@ fn finish_exec_error(
 fn finish_exec_oom(os: &Os, diag: OomDiagnosis, old_proc_vm: Box<ProcessVm>) -> PostStep {
     os.trigger_oom_kill(diag);
     drop(old_proc_vm);
-    PostStep::ProcessExited { pid1_exited: true }
+    PostStep::ProcessExited { main_exited: true }
 }
 
 /// Replaces `old_proc_vm` with a brand-new [`ProcessVm`] owning a fresh `Store` (`SYS_execve`),
@@ -216,9 +216,7 @@ pub(crate) async fn exec_replace_process(
         p.wasm_budget = req.wasm_budget;
         p.is_dynamic = is_dynamic;
         p.loaded_dsos = new_loaded_dsos;
-        if pid == 1 {
-            os.set_pid1_fork_info(new_fork_info.clone());
-        }
+        os.note_fork_info(pid, &new_fork_info);
         p.fork_info = new_fork_info;
         p.mem_id = new_mem_id;
         p.mm = new_mm;

@@ -612,6 +612,8 @@ def run_case(
     ]
     if "cpus" in case:
         cmd.extend(["--cpus", str(case["cpus"])])
+    if case.get("init"):
+        cmd.append("--init")
     if workdir:
         cmd.extend(["-w", str(workdir)])
     for e in env_vars:

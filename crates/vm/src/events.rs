@@ -86,7 +86,8 @@ impl Os {
 
     /// Delivers a signal from the embedder through the kernel lock (`docs/arch.md` §4.6, §12.4):
     /// terminal signals (`SIGINT`, `SIGQUIT`, `SIGTSTP`, `SIGWINCH`) target the foreground process
-    /// group when a controlling TTY is enabled, and all other signals target PID 1.
+    /// group when a controlling TTY is enabled, and all other signals target the main process
+    /// (PID 1, or PID 2 under the built-in init).
     ///
     /// Returns `true` if at least one live process received the signal.
     pub fn send_signal(&self, sig: u8) -> Result<bool, KernelBug> {

@@ -88,7 +88,7 @@ pub(crate) async fn handle_dlopen_request(
         Err(VmError::OomKill(diag)) => {
             os.trigger_oom_kill(*diag);
             drop(proc_vm);
-            return Ok(PostStep::ProcessExited { pid1_exited: true });
+            return Ok(PostStep::ProcessExited { main_exited: true });
         }
         Err(VmError::Guest(fault)) => {
             write_dl_err(&mut proc_vm.store, mem, req.err_buf, req.err_cap, fault.message());
@@ -145,7 +145,7 @@ async fn load_discovered_dlopen(
                 proc_vm.dyn_state = Some(dyn_state);
                 os.trigger_oom_kill(*diag);
                 drop(proc_vm);
-                return Ok(PostStep::ProcessExited { pid1_exited: true });
+                return Ok(PostStep::ProcessExited { main_exited: true });
             }
             Err(VmError::Guest(fault)) => {
                 proc_vm.dyn_state = Some(dyn_state);
@@ -200,7 +200,7 @@ async fn load_discovered_dlopen(
             rollback_dlopen_batch(os, &mut proc_vm, dyn_state, prev, (region_base, alloc_bytes))?;
             os.trigger_oom_kill(*diag);
             drop(proc_vm);
-            Ok(PostStep::ProcessExited { pid1_exited: true })
+            Ok(PostStep::ProcessExited { main_exited: true })
         }
         Err(VmError::Guest(GuestFault::TrapSignal { signal, detail })) => {
             rollback_dlopen_batch(os, &mut proc_vm, dyn_state, prev, (region_base, alloc_bytes))?;
@@ -226,8 +226,8 @@ async fn load_discovered_dlopen(
                 commit_dlopen_batch(&mut proc_vm, tid, dyn_state, cur_tls_bases, &new_indices);
             proc_vm.sync_modules_to_os();
             let fork_info = proc_vm.dyn_state.as_ref().map(DynamicProcessVm::compute_fork_info);
-            if let Some(fi) = fork_info.as_ref().filter(|_| pid == 1) {
-                os.set_pid1_fork_info(fi.clone());
+            if let Some(fi) = fork_info.as_ref() {
+                os.note_fork_info(pid, fi);
             }
             if let Some(p) = os.lock_kernel()?.processes.get_mut(&pid) {
                 p.loaded_dsos = all_loaded;

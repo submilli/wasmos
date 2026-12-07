@@ -342,7 +342,7 @@ pub(crate) async fn spawn_cloned_thread(
         Err(VmError::OomKill(diag)) => {
             os.trigger_oom_kill(*diag);
             drop(proc_vm);
-            return Ok(PostStep::ProcessExited { pid1_exited: true });
+            return Ok(PostStep::ProcessExited { main_exited: true });
         }
         Err(VmError::Guest(fault)) => {
             fail_thread_clone(os, &mut proc_vm, parent_tid, &req, None, &fault)?;
@@ -376,7 +376,7 @@ pub(crate) async fn spawn_cloned_thread(
         Err(VmError::OomKill(diag)) => {
             os.trigger_oom_kill(*diag);
             drop(proc_vm);
-            return Ok(PostStep::ProcessExited { pid1_exited: true });
+            return Ok(PostStep::ProcessExited { main_exited: true });
         }
         Err(VmError::Guest(GuestFault::TrapSignal { signal, .. })) => {
             return finish_process(os, proc_vm, i32::from(signal)).await;

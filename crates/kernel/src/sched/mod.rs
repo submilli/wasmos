@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+mod init;
 mod job_control;
 mod reaper;
 mod signal;
@@ -18,6 +19,9 @@ pub mod timer;
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod hook_tests;
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod init_tests;
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod model_check;
@@ -30,6 +34,7 @@ mod tests;
 
 use std::time::Instant;
 
+pub use self::init::{BUILTIN_INIT_PATH, INIT_PID, MAIN_PID_UNDER_INIT};
 pub use self::timer::{TimerHeap, TimerKey};
 use crate::event::WaitQueue;
 use crate::state::{FutexKey, KernelState, ThreadEntry};

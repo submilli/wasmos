@@ -197,7 +197,7 @@ fn a_wild_store_is_a_segfault_with_riscv_frames() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "about to crash\n");
     assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV));
 
-    let crash = out.pid1_crash().unwrap_or_else(|| panic!("expected a crash report"));
+    let crash = out.main_crash().unwrap_or_else(|| panic!("expected a crash report"));
     assert_eq!(crash.signal, SIGSEGV);
     assert_eq!(crash.reason, CrashReason::MemoryOutOfBounds);
     assert_eq!(crash.fault_address, Some(0x3000_0000));

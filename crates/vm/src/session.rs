@@ -1,6 +1,6 @@
-//! Per-session [`Os`] bootstrap, PID 1 [`ProcessVm`] registration, host event draining, and
-//! output collection (`docs/arch.md` §3.2, §3.3, §4.2, §4.3; `docs/arch-plan.md` M1-08, M2-01,
-//! M2-02).
+//! Per-session [`Os`] bootstrap, the main process's [`ProcessVm`] registration (PID 1, or PID 2
+//! under the built-in init), host event draining, and output collection (`docs/arch.md` §3.2,
+//! §3.3, §4.2, §4.3, §12.4; `docs/arch-plan.md` M1-08, M2-01, M2-02).
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +16,7 @@ use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
 use wasmos_kernel::fork_policy::ForkRefusalLog;
 use wasmos_kernel::net::{NetSubsystem, NetworkConfig};
 use wasmos_kernel::rlimit::Rlimits;
-use wasmos_kernel::sched::{TimerHeap, VmSchedHook};
+use wasmos_kernel::sched::{INIT_PID, TimerHeap, VmSchedHook};
 use wasmos_kernel::signal::{SignalActions, SignalsV2};
 use wasmos_kernel::state::{
     FdEntry, FutexTable, KernelState, OpenFileKind, ProcRunState, ProcessEntry, ThreadEntry,
@@ -156,7 +156,10 @@ fn init_root_fds(kernel: &mut KernelState, interactive_tty: bool) -> BTreeMap<i3
     ])
 }
 
-pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionBootstrap {
+pub(crate) fn build_os(
+    wasm_os: &WasmOs,
+    init: &mut SessionInit<'_>,
+) -> Result<SessionBootstrap, KernelBug> {
     let input_rx = init.input_rx.take();
     let has_live_input = input_rx.is_some();
     let network = std::mem::take(&mut init.network);
@@ -210,6 +213,7 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
         current_pid: 1,
         current_tid: 1,
         next_pid: 2,
+        main_pid: 1,
         next_mem_id: 2,
         next_pipe_id: 1,
         next_ofd_id: 1,
@@ -235,6 +239,12 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
         crashes: CrashLog::new(),
         fork_refusals: ForkRefusalLog::new(),
     };
+    if wasm_os.init {
+        let argv: Vec<String> = init.argv.iter().map(|&a| a.to_string()).collect();
+        kernel
+            .install_builtin_init(&argv)
+            .map_err(|_| KernelBug::Invariant("built-in init installed into a non-empty kernel"))?;
+    }
     let root_fds = init_root_fds(&mut kernel, init.interactive_tty);
     let os = Arc::new(Os::new(
         kernel,
@@ -251,45 +261,49 @@ pub(crate) fn build_os(wasm_os: &WasmOs, init: &mut SessionInit<'_>) -> SessionB
     ));
     wasm_os.record_active_os(&os);
 
-    SessionBootstrap { os, root_fds }
+    Ok(SessionBootstrap { os, root_fds })
 }
 
-pub(crate) fn register_pid1(
+/// Registers the main process, `prepared`: PID 1, or PID 2 under the built-in init, a child of
+/// it. Either way it leads its own session and process group, which own the controlling TTY.
+pub(crate) fn register_main(
     os: &Arc<Os>,
     init: &SessionInit<'_>,
     root_fds: BTreeMap<i32, FdEntry>,
     prepared: PreparedProcessVm,
 ) -> Result<(), KernelBug> {
     let is_dynamic = prepared.spawned.dyn_state.is_some();
-    let pid1_loaded_dsos = prepared.loaded_dso_pairs();
-    let pid1_fork_info = prepared.spawned.fork_info.clone();
+    let main_loaded_dsos = prepared.loaded_dso_pairs();
+    let main_fork_info = prepared.spawned.fork_info.clone();
     let kb_addr = prepared.spawned.thread_ctx.kb_addr();
-    let (pid1_vm, pid1_mm) = prepared.into_process_vm(os, 1, init.module.clone());
-    os.set_pid1_fork_info(pid1_fork_info.clone());
+    let pid = os.main_pid();
+    let (main_vm, main_mm) = prepared.into_process_vm(os, pid, init.module.clone());
+    os.note_fork_info(pid, &main_fork_info);
 
     let displaced = {
         let mut kernel = os.lock_kernel()?;
-        let displaced = os.sched.insert_parked(pid1_vm);
+        let displaced = os.sched.insert_parked(main_vm);
         let pids_max = kernel.pids_max;
         let started = kernel.clock.monotonic_elapsed();
-        kernel.threads.insert(1, ThreadEntry::new(1, 1, kb_addr));
+        let ppid = if kernel.has_builtin_init() { INIT_PID } else { 0 };
+        kernel.threads.insert(pid, ThreadEntry::new(pid, pid, kb_addr));
         kernel.processes.insert(
-            1,
+            pid,
             ProcessEntry {
-                pid: 1,
-                ppid: 0,
-                pgid: 1,
-                sid: 1,
+                pid,
+                ppid,
+                pgid: pid,
+                sid: pid,
                 exe_path: normalize_lexical(init.exe_path),
                 argv: init.argv.iter().map(|&a| a.to_string()).collect(),
                 env: init.env.iter().map(|&e| e.to_string()).collect(),
                 wasm_bytes: Arc::clone(&init.wasm_bytes),
                 wasm_budget: init.wasm_budget.clone(),
                 is_dynamic,
-                loaded_dsos: pid1_loaded_dsos,
-                fork_info: pid1_fork_info,
+                loaded_dsos: main_loaded_dsos,
+                fork_info: main_fork_info,
                 mem_id: 1,
-                mm: pid1_mm,
+                mm: main_mm,
                 fds: root_fds,
                 rlimits: Rlimits::DEFAULT.with(RLIMIT_NPROC, (pids_max, pids_max)),
                 cwd: normalize_lexical(init.workdir),
@@ -299,7 +313,7 @@ pub(crate) fn register_pid1(
                 stopped: false,
                 stop_report: None,
                 continue_report: false,
-                threads: vec![1],
+                threads: vec![pid],
                 run_state: ProcRunState::Parked,
                 runnable_threads: VecDeque::new(),
                 child_wq: WaitQueue::new(),
@@ -310,7 +324,7 @@ pub(crate) fn register_pid1(
                 cpu: wasmos_kernel::cputime::ProcessCpuTime::started_at(started),
             },
         );
-        kernel.enqueue_runnable(1);
+        kernel.enqueue_runnable(pid);
         displaced
     };
     drop(displaced);
@@ -323,7 +337,7 @@ pub(crate) fn collect_run_output(os: &Os) -> Result<RunOutput, KernelBug> {
         let k = os.lock_kernel()?;
         let outcome = if let Some(recorded) = os.sched.outcome() {
             recorded
-        } else if let Some(z) = k.zombies.get(&1) {
+        } else if let Some(z) = k.zombies.get(&k.main_pid) {
             OsOutcome::from_wait_status(z.wait_status)
         } else {
             OsOutcome::Deadlocked
@@ -344,7 +358,8 @@ pub(crate) fn collect_run_output(os: &Os) -> Result<RunOutput, KernelBug> {
         stderr,
         crashes,
         fork_refusals,
-        pid1_fork_info: os.pid1_fork_info(),
+        main_pid: os.main_pid(),
+        main_fork_info: os.main_fork_info(),
         scheduler_metrics: os.scheduler_metrics(),
         oom_count: os.oom_count(),
     })

@@ -5,7 +5,7 @@
 //! - [`GuestFault`]: caused by guest code, an invalid guest binary, or guest resource exhaustion.
 //!   Inside a running OS, guest faults never escape the scheduler — they become a fatal signal or
 //!   an `Errno` for that process. They surface in [`KernelError::Guest`] only when compiling or
-//!   booting PID 1's initial image before the scheduler loop starts.
+//!   booting the main process's initial image before the scheduler loop starts.
 //! - [`KernelBug`]: broken kernel/VM invariant, host provider failure, or internal Wasmtime bug.
 //!   Ends the current OS run (`Faulted` in M7-02) without affecting other OSes.
 //!
@@ -37,12 +37,14 @@ pub const OOM_KILLED_EXIT_CODE: i32 = 137;
 /// Exit outcome of a guest [`crate::Os`] run (`docs/arch.md` §4.8, §6.4, §12.3; `docs/arch-plan.md`
 /// M2-09, M3-05).
 ///
-/// Nothing is reported as success (`Exited(0)`) unless PID 1 explicitly exited with status 0.
+/// The main process is the command: PID 1, or PID 2 under the built-in init
+/// ([`crate::WasmOs::with_init`]). Nothing is reported as success (`Exited(0)`) unless it
+/// explicitly exited with status 0.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OsOutcome {
-    /// PID 1 exited normally with the given exit status (`0..=255`).
+    /// The main process exited normally with the given exit status (`0..=255`).
     Exited(i32),
-    /// PID 1 was terminated by a fatal signal (`1..=64`).
+    /// The main process was terminated by a fatal signal (`1..=64`).
     Signaled(u8),
     /// No thread can ever run again: every live thread is blocked or stopped with no armed timer,
     /// no active host socket/FS waiter, and no live host event source (`docs/arch.md` §4.8).
@@ -52,7 +54,7 @@ pub enum OsOutcome {
 }
 
 impl OsOutcome {
-    /// Decodes a POSIX `wait_status` recorded for PID 1 into an [`OsOutcome`].
+    /// Decodes a POSIX `wait_status` recorded for the main process into an [`OsOutcome`].
     #[must_use]
     pub fn from_wait_status(wait_status: i32) -> Self {
         let sig = wait_status & 0x7f;
@@ -224,7 +226,7 @@ impl std::error::Error for KernelBug {}
 /// Top-level error returned by [`crate::WasmOs`] construction, compilation, or pre-boot validation.
 #[derive(Debug)]
 pub enum KernelError {
-    /// Guest-caused failure while validating, compiling, or booting PID 1's initial image.
+    /// Guest-caused failure while validating, compiling, or booting the main process's image.
     Guest(GuestFault),
     /// Kernel bug or host/engine failure (`Faulted`).
     Bug(KernelBug),
@@ -262,8 +264,8 @@ pub enum VmInputEvent {
     Input(Vec<u8>),
     Resize(WinSize),
     Eof,
-    /// Host/embedder signal routed to PID 1 (or the controlling TTY's foreground process group
-    /// for terminal signals `SIGINT`, `SIGQUIT`, `SIGTSTP`, `SIGWINCH`).
+    /// Host/embedder signal routed to the main process (or the controlling TTY's foreground
+    /// process group for terminal signals `SIGINT`, `SIGQUIT`, `SIGTSTP`, `SIGWINCH`).
     Signal(u8),
 }
 
@@ -296,8 +298,10 @@ pub struct RunOutput {
     pub crashes: Vec<CrashReport>,
     /// Structured fork refusal log recorded when `sys_fork` returned `-ENOSYS` (`docs/arch.md` §8.7).
     pub fork_refusals: Vec<ForkRefusalRecord>,
-    /// Final load-time fork classification of PID 1 (`docs/arch.md` §8.7; M3-08).
-    pub pid1_fork_info: Option<ProcessForkInfo>,
+    /// The main process: PID 1, or PID 2 under the built-in init.
+    pub main_pid: i32,
+    /// Final load-time fork classification of the main process (`docs/arch.md` §8.7; M3-08).
+    pub main_fork_info: Option<ProcessForkInfo>,
     /// Final per-OS scheduler and kernel-lock metrics snapshot (`docs/arch-plan.md` M2-11).
     pub scheduler_metrics: SchedulerMetrics,
     /// Number of times a memory charge hit the OS limit during this run (`docs/arch.md` §6.4).
@@ -305,9 +309,9 @@ pub struct RunOutput {
 }
 
 impl RunOutput {
-    /// Returns the crash report for PID 1, if PID 1 crashed during this run.
+    /// Returns the crash report for the main process, if it crashed during this run.
     #[must_use]
-    pub fn pid1_crash(&self) -> Option<&CrashReport> {
-        self.crashes.iter().rev().find(|r| r.pid == 1)
+    pub fn main_crash(&self) -> Option<&CrashReport> {
+        self.crashes.iter().rev().find(|r| r.pid == self.main_pid)
     }
 }

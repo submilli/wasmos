@@ -307,6 +307,9 @@ pub struct KernelState {
     pub current_pid: i32,
     pub current_tid: i32,
     pub next_pid: i32,
+    /// The process whose exit ends the run and whose status is its outcome: PID 1, or PID 2
+    /// under the built-in init (`sched/init.rs`).
+    pub main_pid: i32,
     pub next_mem_id: u64,
     pub next_pipe_id: u32,
     pub next_ofd_id: u64,

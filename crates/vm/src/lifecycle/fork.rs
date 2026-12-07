@@ -362,7 +362,7 @@ pub(crate) async fn clone_forked_process(
             Err(VmError::OomKill(diag)) => {
                 os.trigger_oom_kill(*diag);
                 drop(parent_vm);
-                return Ok(PostStep::ProcessExited { pid1_exited: true });
+                return Ok(PostStep::ProcessExited { main_exited: true });
             }
             Err(VmError::Guest(fault)) => {
                 return finish_process(os, parent_vm, i32::from(fault.termination_signal())).await;
@@ -391,7 +391,7 @@ pub(crate) async fn clone_forked_process(
             drop(parent_fiber);
             os.trigger_oom_kill(*diag);
             drop(parent_vm);
-            return Ok(PostStep::ProcessExited { pid1_exited: true });
+            return Ok(PostStep::ProcessExited { main_exited: true });
         }
         Err(VmError::Guest(fault)) => {
             parent_vm.update_thread_rewind(parent_tid, parent_fiber, snap.sp_i64);

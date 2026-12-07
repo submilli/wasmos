@@ -128,7 +128,7 @@ fn dwarf_crash_backtrace_demangles_inlines_and_survives_cwasm_disk_cache() {
         assert_eq!(host.cache_stats().map(|(h, _)| h), Some(expect_hits));
 
         let crash = out
-            .pid1_crash()
+            .main_crash()
             .unwrap_or_else(|| panic!("pass {pass}: expected PID 1 CrashReport"));
         assert_eq!(crash.pid, 1);
         assert_eq!(crash.tid, 1);
@@ -207,7 +207,7 @@ fn captures_crash_reports_for_sigabrt_tkill_sigill_sigfpe_sigbus_and_cross_dso()
     let out = run_async(os.run_command(&abrt_wasm, &["/bin/aborter"], &[], b""))
         .unwrap_or_else(|e| panic!("aborter: {e:?}"));
     assert_eq!(out.exit_code, 128 + i32::from(SIGABRT));
-    let crash = out.pid1_crash().unwrap_or_else(|| panic!("expected SIGABRT report"));
+    let crash = out.main_crash().unwrap_or_else(|| panic!("expected SIGABRT report"));
     assert_eq!(crash.signal, SIGABRT);
     assert_eq!(crash.reason, CrashReason::Signal);
     assert_eq!(
@@ -258,7 +258,7 @@ fn captures_crash_reports_for_sigabrt_tkill_sigill_sigfpe_sigbus_and_cross_dso()
         let r = run_async(os.run_command(&w, &["/bin/trapper"], &[], b""))
             .unwrap_or_else(|e| panic!("trapper: {e:?}"));
         assert_eq!(r.exit_code, 128 + i32::from(expected_sig));
-        let c = r.pid1_crash().unwrap_or_else(|| panic!("expected crash report"));
+        let c = r.main_crash().unwrap_or_else(|| panic!("expected crash report"));
         assert_eq!(c.signal, expected_sig);
         assert_eq!(c.reason, expected_reason);
         assert_eq!(c.frames.first().and_then(|f| f.func_name.as_deref()), Some("trap_entry"));
@@ -343,7 +343,7 @@ fn captures_crash_reports_for_sigabrt_tkill_sigill_sigfpe_sigbus_and_cross_dso()
         ))
         .unwrap_or_else(|e| panic!("dso run_vm: {e:?}"));
     assert_eq!(dso_out.exit_code, 128 + i32::from(SIGILL));
-    let dso_crash = dso_out.pid1_crash().unwrap_or_else(|| panic!("expected DSO crash report"));
+    let dso_crash = dso_out.main_crash().unwrap_or_else(|| panic!("expected DSO crash report"));
     assert_eq!(dso_crash.frames.len(), 2, "frames: {:#?}", dso_crash.frames);
     assert_eq!(
         dso_crash.frames.first().and_then(|f| f.module.as_deref()),
@@ -397,7 +397,7 @@ fn child_crash_under_busybox_records_crash_report_while_os_continues() {
 
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout, b"status=139\n");
-    assert!(out.pid1_crash().is_none(), "PID 1 exited cleanly");
+    assert!(out.main_crash().is_none(), "PID 1 exited cleanly");
     assert_eq!(out.crashes.len(), 1, "expected 1 child crash report: {:#?}", out.crashes);
     let child_crash = out.crashes.first().unwrap_or_else(|| panic!("missing child crash"));
     assert_ne!(child_crash.pid, 1);

@@ -171,7 +171,7 @@ impl ExitTeardownGuard {
             return;
         }
         self.completed = true;
-        if let Ok(PostStep::ProcessExited { pid1_exited: true }) =
+        if let Ok(PostStep::ProcessExited { main_exited: true }) =
             finish_kernel_process(&self.os, self.pid, self.wait_status)
         {
             self.os.sched.shutdown();

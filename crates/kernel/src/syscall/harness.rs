@@ -92,6 +92,7 @@ impl SyscallHarness {
             current_pid: 1,
             current_tid: 1,
             next_pid: 2,
+            main_pid: 1,
             next_mem_id: 2,
             next_pipe_id: 1,
             next_ofd_id: 1,

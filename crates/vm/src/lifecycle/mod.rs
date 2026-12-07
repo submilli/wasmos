@@ -113,22 +113,23 @@ pub(super) fn build_thread_entry(
 
 /// Removes `pid` from [`wasmos_kernel::state::KernelState`] and [`crate::run_queue::OsRunQueue`],
 /// closes descriptors, reparents children to the nearest subreaper or PID 1, records
-/// [`ZombieChild`], and wakes `wait4` after its [`ProcessVm`] has already been dropped.
+/// [`ZombieChild`], and wakes `wait4` after its [`ProcessVm`] has already been dropped. The main
+/// process (PID 1, or PID 2 under the built-in init) exiting ends the run with its status.
 pub(crate) fn finish_kernel_process(
     os: &Os,
     pid: i32,
     wait_status: i32,
 ) -> Result<PostStep, KernelBug> {
-    let is_pid1 = pid == 1;
-    let pid1_outcome = is_pid1.then(|| OsOutcome::from_wait_status(wait_status));
+    let is_main = pid == os.main_pid();
+    let main_outcome = is_main.then(|| OsOutcome::from_wait_status(wait_status));
     let stray_vm = {
         let mut k = os.lock_kernel()?;
         let _ = k.retire_process(pid, wait_status);
-        os.sched.finish_exited_process(pid, pid1_outcome)
+        os.sched.finish_exited_process(pid, main_outcome)
     };
     drop(stray_vm);
     Ok(PostStep::ProcessExited {
-        pid1_exited: is_pid1,
+        main_exited: is_main,
     })
 }
 

@@ -21,7 +21,6 @@ use wasmos_kernel::clock::Clock;
 use wasmos_kernel::crash::CrashFrame;
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::event::NetWakeQueue;
-use wasmos_kernel::fork_policy::ProcessForkInfo;
 use wasmos_kernel::net::SocketTaskRegistry;
 use wasmos_kernel::oom::{OomDiagnosis, OomPolicy};
 use wasmos_kernel::sched::ProcRunState;
@@ -33,6 +32,7 @@ use crate::epoch::{ActiveSliceState, HostYieldHook, slice_ticks_to_duration};
 use crate::error::{KernelBug, VmInputEvent};
 use crate::fault::VmResult;
 use crate::host::Host;
+use crate::inspect::MainProcess;
 use crate::metrics::{KernelLockGuard, SchedulerMetricsInner, acquire_kernel_lock};
 use crate::process_vm::ProcessVm;
 use crate::run_queue::{OsRunQueue, VmRunState};
@@ -66,7 +66,7 @@ pub struct Os {
     has_live_input: AtomicBool,
     bins: BTreeMap<String, (Module, TargetHeader)>,
     bin_bytes: BTreeMap<String, Arc<[u8]>>,
-    pub(crate) pid1_fork_info: Mutex<Option<ProcessForkInfo>>,
+    pub(crate) main: MainProcess,
     vm_handles: Mutex<OsVmHandles>,
     live_stores: AtomicUsize,
     next_store_id: AtomicU64,
@@ -94,6 +94,7 @@ impl Os {
         let host_socket_tasks = kernel.net.task_registry().clone();
         let live_in = input_rx.is_some();
         Self {
+            main: MainProcess::new(kernel.main_pid),
             kernel: Mutex::new(kernel),
             sched,
             metrics: SchedulerMetricsInner::default(),
@@ -113,7 +114,6 @@ impl Os {
             has_live_input: AtomicBool::new(live_in),
             bins,
             bin_bytes,
-            pid1_fork_info: Mutex::new(None),
             vm_handles: Mutex::new(OsVmHandles::default()),
             live_stores: AtomicUsize::new(0),
             next_store_id: AtomicU64::new(1),

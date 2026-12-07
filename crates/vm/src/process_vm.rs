@@ -165,8 +165,9 @@ pub(crate) enum PostStep {
     Keep(Box<ProcessVm>),
     /// [`ProcessVm`] was handed off to an off-vCPU teardown task (or parked awaiting old-VM flush).
     Detached,
-    /// The process terminated and its [`ProcessVm`] (and `Store`) has been dropped.
-    ProcessExited { pid1_exited: bool },
+    /// The process terminated and its [`ProcessVm`] (and `Store`) has been dropped. `main_exited`:
+    /// it was the main process, or the run ended otherwise (OOM kill, shutdown), so the run stops.
+    ProcessExited { main_exited: bool },
 }
 
 /// VM-side half of a guest process (`docs/arch.md` §1, §3.2, §3.3): owns the process's dedicated

@@ -205,10 +205,18 @@ impl fmt::Display for CrashReport {
 }
 
 /// Bounded per-OS collection of [`CrashReport`]s stored in [`crate::state::KernelState`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CrashLog {
     reports: Vec<CrashReport>,
     dropped: usize,
+    /// The main process ([`crate::state::KernelState::main_pid`]), whose crash is always kept.
+    main_pid: i32,
+}
+
+impl Default for CrashLog {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CrashLog {
@@ -217,20 +225,28 @@ impl CrashLog {
         Self {
             reports: Vec::new(),
             dropped: 0,
+            main_pid: 1,
         }
+    }
+
+    /// Makes `pid` the main process whose crash [`Self::push`] always keeps.
+    pub const fn set_main_pid(&mut self, pid: i32) {
+        self.main_pid = pid;
     }
 
     /// Appends `report` unless [`MAX_CRASH_REPORTS_PER_OS`] has been reached.
     ///
-    /// Always retains a PID 1 crash even if child crashes previously filled the buffer (evicting
-    /// the last non-PID-1 report if necessary) so the top-level failure is never lost.
+    /// Always retains a crash of the main process (PID 1, or PID 2 under the built-in init) even
+    /// if other crashes previously filled the buffer (evicting the last report of another
+    /// process if necessary) so the top-level failure is never lost.
     pub fn push(&mut self, report: CrashReport) {
         if self.reports.len() < MAX_CRASH_REPORTS_PER_OS {
             self.reports.push(report);
             return;
         }
-        if report.pid == 1 {
-            if let Some(pos) = self.reports.iter().rposition(|r| r.pid != 1) {
+        let main = self.main_pid;
+        if report.pid == main {
+            if let Some(pos) = self.reports.iter().rposition(|r| r.pid != main) {
                 self.reports.remove(pos);
                 self.reports.push(report);
                 self.dropped = self.dropped.saturating_add(1);
@@ -255,9 +271,10 @@ impl CrashLog {
         self.reports.is_empty()
     }
 
+    /// The last crash report of the main process.
     #[must_use]
-    pub fn pid1_crash(&self) -> Option<&CrashReport> {
-        self.reports.iter().rev().find(|r| r.pid == 1)
+    pub fn main_crash(&self) -> Option<&CrashReport> {
+        self.reports.iter().rev().find(|r| r.pid == self.main_pid)
     }
 }
 
@@ -319,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn crash_log_bounds_reports_and_preserves_pid1_crash() {
+    fn crash_log_bounds_reports_and_preserves_the_main_crash() {
         let mut log = CrashLog::new();
         for i in 0..MAX_CRASH_REPORTS_PER_OS.saturating_add(5) {
             let pid = i32::try_from(i.saturating_add(2)).unwrap_or(2);
@@ -327,11 +344,25 @@ mod tests {
         }
         assert_eq!(log.reports().len(), MAX_CRASH_REPORTS_PER_OS);
         assert_eq!(log.dropped(), 5);
-        assert!(log.pid1_crash().is_none());
+        assert!(log.main_crash().is_none());
 
         log.push(sample_report(1));
         assert_eq!(log.reports().len(), MAX_CRASH_REPORTS_PER_OS);
         assert_eq!(log.dropped(), 6);
-        assert_eq!(log.pid1_crash().map(|r| r.pid), Some(1));
+        assert_eq!(log.main_crash().map(|r| r.pid), Some(1));
+    }
+
+    #[test]
+    fn crash_log_preserves_the_crash_of_a_main_process_other_than_pid1() {
+        let mut log = CrashLog::new();
+        log.set_main_pid(2);
+        for _ in 0..MAX_CRASH_REPORTS_PER_OS {
+            log.push(sample_report(3));
+        }
+        log.push(sample_report(1));
+        assert!(log.main_crash().is_none(), "PID 1 is not the main process");
+        log.push(sample_report(2));
+        assert_eq!(log.reports().len(), MAX_CRASH_REPORTS_PER_OS);
+        assert_eq!(log.main_crash().map(|r| r.pid), Some(2));
     }
 }

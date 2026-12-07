@@ -9,7 +9,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use wasmos_kernel::dylink::{PreloadedDsoCache, has_dylink_section, parse_module_soname};
 use wasmos_kernel::fork_policy::{
@@ -24,20 +24,36 @@ use crate::os::{Os, WasmOs};
 use crate::rv64;
 use crate::session::{SessionBootstrap, SessionInit, build_os};
 
+/// The main process of an [`Os`]: the one whose exit ends the run (PID 1, or PID 2 under the
+/// built-in init), and its latest fork classification, reported in [`crate::RunOutput`].
+pub(crate) struct MainProcess {
+    pid: i32,
+    fork_info: Mutex<Option<ProcessForkInfo>>,
+}
+
+impl MainProcess {
+    pub(crate) const fn new(pid: i32) -> Self {
+        Self { pid, fork_info: Mutex::new(None) }
+    }
+}
+
 impl Os {
-    pub(crate) fn set_pid1_fork_info(&self, info: ProcessForkInfo) {
-        let mut slot = self
-            .pid1_fork_info
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *slot = Some(info);
+    /// The main process's pid (`KernelState::main_pid`).
+    #[must_use]
+    pub(crate) const fn main_pid(&self) -> i32 {
+        self.main.pid
     }
 
-    pub(crate) fn pid1_fork_info(&self) -> Option<ProcessForkInfo> {
-        self.pid1_fork_info
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    /// Records `info` as the main process's fork classification if `pid` is the main process.
+    pub(crate) fn note_fork_info(&self, pid: i32, info: &ProcessForkInfo) {
+        if pid == self.main.pid {
+            let mut slot = self.main.fork_info.lock().unwrap_or_else(PoisonError::into_inner);
+            *slot = Some(info.clone());
+        }
+    }
+
+    pub(crate) fn main_fork_info(&self) -> Option<ProcessForkInfo> {
+        self.main.fork_info.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Returns the load-time (and `dlopen`/`dlsym`-updated) [`ProcessForkInfo`] for live process
@@ -177,11 +193,11 @@ impl WasmOs {
             input_rx: None,
             output_tx: None,
         };
-        let SessionBootstrap { os, .. } = build_os(self, &mut init);
+        let SessionBootstrap { os, .. } = build_os(self, &mut init)?;
         let empty_preloaded = PreloadedDsoCache::new();
         let prepared = spawn_image_into_new_store(
             &os,
-            1,
+            os.main_pid(),
             &norm_exe,
             &norm_cwd,
             wasm_bytes,

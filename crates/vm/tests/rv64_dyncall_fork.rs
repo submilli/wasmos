@@ -254,7 +254,7 @@ fn a_frame_that_unwinds_is_counted_out_and_in_again() {
 /// the crash report says.
 fn dies_of_sigill(out: &RunOutput) -> String {
     assert_eq!(out.exit_code, 128 + i32::from(SIGILL), "crashes: {:#?}", out.crashes);
-    let crash = out.pid1_crash().unwrap_or_else(|| panic!("no crash report"));
+    let crash = out.main_crash().unwrap_or_else(|| panic!("no crash report"));
     assert_eq!(crash.signal, SIGILL);
     let what = crash.reason.description();
     assert!(what.starts_with("RV64 code: fork under RV64 code: "), "{what}");

@@ -39,7 +39,7 @@ fn dies(guest: Guest, sig: u8) -> Option<u64> {
     let out = run_wasm(&guest.finish(), &["/bin/test"], &[], b"");
     assert_eq!(decode_i64s(&out.stdout), [ALIVE], "the first call returns, the second does not");
     assert_eq!(out.exit_code, 128 + i32::from(sig), "crashes: {:#?}", out.crashes);
-    let crash = out.pid1_crash().unwrap_or_else(|| panic!("no crash report"));
+    let crash = out.main_crash().unwrap_or_else(|| panic!("no crash report"));
     assert_eq!(crash.signal, sig);
     assert!(crash.reason.description().starts_with("RV64 code: "), "{:?}", crash.reason);
     crash.fault_address
@@ -77,7 +77,7 @@ fn code_is_fetched_only_from_executable_pages() {
     let not_exec = out(RW);
     assert_eq!(not_exec.exit_code, 128 + i32::from(SIGSEGV));
     assert!(not_exec.stdout.is_empty());
-    assert_eq!(not_exec.pid1_crash().and_then(|c| c.fault_address), Some(CODE));
+    assert_eq!(not_exec.main_crash().and_then(|c| c.fault_address), Some(CODE));
     // The same code runs once the page is executable.
     assert_eq!(out(RX).exit_code, 0);
 

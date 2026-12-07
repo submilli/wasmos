@@ -15,7 +15,7 @@ use crate::loader::{instantiate_with_memory, spawn_image_into_new_store};
 use crate::memory::free_kernel_vma;
 use crate::os::WasmOs;
 use crate::process_vm::ThreadVm;
-use crate::session::{SessionInit, build_os, register_pid1};
+use crate::session::{SessionInit, build_os, register_main};
 
 fn run_async<F: Future>(fut: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
@@ -265,14 +265,14 @@ async fn boot_pid1(
     let argv = [exe_path];
     let mut init = SessionInit::batch(exe_path, Arc::clone(&wasm_bytes), module.clone(), hdr, &argv, &[], b"");
     init.base_image = base_image;
-    let boot = build_os(wasm_os, &mut init);
+    let boot = build_os(wasm_os, &mut init).unwrap_or_else(|e| panic!("build_os failed: {e:?}"));
     let prepared = spawn_image_into_new_store(
         &boot.os, 1, exe_path, "/", wasm_bytes, &module, hdr, &argv, &[], &PreloadedDsoCache::new(),
     )
     .await
     .unwrap_or_else(|e| panic!("spawn failed: {e:?}"));
-    register_pid1(&boot.os, &init, boot.root_fds, prepared)
-        .unwrap_or_else(|e| panic!("register_pid1 failed: {e:?}"));
+    register_main(&boot.os, &init, boot.root_fds, prepared)
+        .unwrap_or_else(|e| panic!("register_main failed: {e:?}"));
     let proc_vm = {
         let mut k = boot.os.lock_kernel().unwrap_or_else(|e| panic!("{e:?}"));
         boot.os

@@ -36,6 +36,7 @@ pub mod metrics;
 pub mod module_cache;
 pub mod os;
 pub(crate) mod os_instance;
+mod os_options;
 pub(crate) mod process_vm;
 pub mod run_queue;
 pub(crate) mod rv64;

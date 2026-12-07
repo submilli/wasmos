@@ -415,7 +415,7 @@ Each OS has a hard limit, `memory.max`. What happens at the limit is a policy:
 | `KillOs` (default) | The whole OS is terminated with outcome `OomKilled`. | Kubernetes' group kill; gVisor |
 | `Fail` | The request fails with `ENOMEM`. Nothing is killed. | Linux strict commit accounting |
 
-Why the whole OS: a WasmOS instance has no init. PID 1 is the workload itself, so nothing inside the OS would supervise or restart a process that was killed for memory. An OS that has lost an arbitrary process is harder to reason about than one that has ended, and the embedder already knows how to start a new one.
+Why the whole OS: a WasmOS instance has no supervisor. PID 1 is the workload itself, or with `--init` a built-in init that only reaps orphans and forwards signals ([12.4](#124-pid-1)), so nothing inside the OS would supervise or restart a process that was killed for memory. An OS that has lost an arbitrary process is harder to reason about than one that has ended, and the embedder already knows how to start a new one.
 
 How `KillOs` works:
 
@@ -934,16 +934,16 @@ handle.signal(Signal::TERM)?;             // also: resize, exec a new process, s
 let outcome = handle.wait().await;
 ```
 
-States: created → running → shutting down → ended. Shutdown sends `SIGTERM` to pid 1, waits a grace period, then kills every process. Dropping the OS releases every Store, mapping and budget charge.
+States: created → running → shutting down → ended. Shutdown sends `SIGTERM` to the main process ([12.4](#124-pid-1)), waits a grace period, then kills every process. Dropping the OS releases every Store, mapping and budget charge.
 
 ### 12.3 Outcomes
 
-An OS ends with exactly one outcome. Nothing is reported as success unless pid 1 exited with status 0.
+An OS ends with exactly one outcome, that of its main process: pid 1, or pid 2 under the built-in init ([12.4](#124-pid-1)). Nothing is reported as success unless the main process exited with status 0.
 
 | Outcome | Meaning | CLI exit code |
 |---|---|---|
-| `Exited(code)` | pid 1 exited | `code` |
-| `Signaled(sig)` | pid 1 was killed by a signal | `128 + sig` |
+| `Exited(code)` | the main process exited | `code` |
+| `Signaled(sig)` | the main process was killed by a signal | `128 + sig` |
 | `OomKilled` | the OS exceeded its memory limit; the outcome carries what crossed it and the largest consumers | 137 |
 | `Deadlocked` | no thread can ever run again | 125 |
 | `Faulted(reason)` | kernel bug or host failure inside this OS | 125 |
@@ -951,11 +951,13 @@ An OS ends with exactly one outcome. Nothing is reported as success unless pid 1
 
 ### 12.4 PID 1
 
-There is no init process. PID 1 is the command the OS was started with.
+By default there is no init process: PID 1 is the command the OS was started with. With the built-in init (`wasmos run --init`, `WasmOs::with_init`; `crates/kernel/src/sched/init.rs`), PID 1 is a process of the kernel's own and the command is PID 2, as with `docker run --init` and tini. Either way the command is the *main process* (`KernelState::main_pid`): its exit ends the OS, its status is the outcome ([12.3](#123-outcomes)), and its crash is the one the CLI reports.
 
 - Orphaned processes are re-parented to the nearest living ancestor that marked itself a child subreaper with `prctl(PR_SET_CHILD_SUBREAPER)`, or to pid 1 when there is none, as Linux's `find_new_reaper` does (`crates/kernel/src/sched/reaper.rs`). An ancestor that is already exiting is passed over. The mark belongs to the process, so all its threads share it; it survives `execve`, and a new process starts without it, a forked child included. The children of a process are its process's, not a thread's, so Linux's preference for another live thread of the exiting group has nothing to choose here. A zombie that changes parent is announced to the new one as if it had just exited (`SIGCHLD` with its pid and status, and a `wait4` wake-up), or reaped at once if that parent ignores `SIGCHLD` or set `SA_NOCLDWAIT`; a live child that changes parent is not announced. There are no PID namespaces, so the last resort is always pid 1.
-- When pid 1 exits, every other process is killed and the OS ends.
-- Signals sent by the embedder are delivered to pid 1, or to the foreground process group for terminal signals.
+- The built-in init has no image and no threads: it never runs, never execs and never exits. `/proc/1` shows it as `init`, with the command line `/sbin/init -- <command...>`; no file of that name need exist. The command boots as its child, PID 2, leading its own session and process group, which own the controlling terminal when there is one. Init ignores `SIGCHLD`, so whatever it adopts, live or already a zombie, is reaped as soon as it has exited: orphans do not pile up as zombies, as they do under a PID 1 that never calls `wait` (Node, Python). A subreaper still adopts before init does.
+- A signal a process sends to the built-in init (`kill(1, sig)`, or to its process group) is passed on to PID 2 with init as the sender, as tini does, except `SIGCHLD` and the signals tini leaves at their default (`SIGFPE`, `SIGILL`, `SIGSEGV`, `SIGBUS`, `SIGABRT`, `SIGTRAP`, `SIGSYS`, `SIGTTIN`, `SIGTTOU`), which Linux does not carry out for init. `SIGKILL` and `SIGSTOP` are dropped, as Linux drops them for init from inside its namespace. A PID 1 that is the command has no such immunity.
+- When the main process exits, every other process is killed and the OS ends.
+- Signals sent by the embedder are delivered to the main process, or to the foreground process group for terminal signals. One the embedder sends to the built-in init by pid comes from outside the OS, so it reaches the main process, `SIGKILL` included.
 
 ### 12.5 The filesystem namespace
 

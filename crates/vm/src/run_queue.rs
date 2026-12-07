@@ -186,7 +186,7 @@ impl OsRunQueue {
         (queued, max_q, g.running.len(), g.parked.len())
     }
 
-    /// Returns the recorded OS run outcome once PID 1 has exited, OOM-killed, or deadlocked.
+    /// Returns the run outcome once the main process has exited, OOM-killed, or deadlocked.
     #[must_use]
     pub(crate) fn outcome(&self) -> Option<OsOutcome> {
         self.lock_inner().outcome.clone()
@@ -357,19 +357,19 @@ impl OsRunQueue {
     }
 
     /// Cleans up [`VmRunState::Running`] tracking for `pid` when its process exits, stopping the
-    /// run queue and recording `pid1_outcome` when PID 1 exits.
+    /// run queue and recording `main_outcome` when the main process exits.
     #[must_use]
     pub(crate) fn finish_exited_process(
         &self,
         pid: i32,
-        pid1_outcome: Option<OsOutcome>,
+        main_outcome: Option<OsOutcome>,
     ) -> Option<Box<ProcessVm>> {
         let (stray, stop_all, wake_one) = {
             let mut g = self.lock_inner();
             g.running.remove(&pid);
             g.queued_order.retain(|&q| q != pid);
             let stray = g.queued.remove(&pid).or_else(|| g.parked.remove(&pid));
-            if let Some(outcome) = pid1_outcome {
+            if let Some(outcome) = main_outcome {
                 g.stopped = true;
                 if g.outcome.is_none() {
                     g.outcome = Some(outcome);

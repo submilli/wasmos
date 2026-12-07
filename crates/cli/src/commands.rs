@@ -155,6 +155,7 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
         .map_err(|e| e.to_string())?
         .with_oom_policy(oom_policy)
         .with_max_vmas(args.max_vmas)
+        .with_init(args.init)
         .with_vcpus(cpus);
     if let Some(short) = os.host_mapping_shortfall() {
         let _ = writeln!(
@@ -257,7 +258,7 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     let out = result.map_err(|e| e.to_string())?;
     match crash_log_mode {
         CrashLogMode::Pid1 => {
-            if let Some(crash) = out.pid1_crash() {
+            if let Some(crash) = out.main_crash() {
                 let _ = writeln!(io::stderr(), "{crash}");
             }
         }

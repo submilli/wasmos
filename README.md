@@ -18,3 +18,7 @@ irm https://github.com/submilli/wasmos/releases/latest/download/install.ps1 | ie
 wasmos pull wasmos
 wasmos run -it --rm wasmos /bin/bash
 ```
+
+Add `--init` when the command does not reap the processes it inherits (Node, Python): as with
+`docker run --init`, a built-in init runs as PID 1, reaps orphans and forwards signals, and the
+command runs as PID 2. Its exit status is still the run's.

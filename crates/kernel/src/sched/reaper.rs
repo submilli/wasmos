@@ -1,15 +1,14 @@
 //! Retiring an exited process: its children go to the nearest living ancestor marked
 //! `PR_SET_CHILD_SUBREAPER`, or to PID 1 when there is none, and it becomes a zombie of its
-//! parent (`docs/arch.md` §12.4; Linux `forget_original_parent` and `find_new_reaper`).
+//! parent (`docs/arch.md` §12.4; Linux `forget_original_parent` and `find_new_reaper`). The
+//! built-in init (`init.rs`) ignores `SIGCHLD`, so what it adopts is reaped at once.
 
 #![forbid(unsafe_code)]
 
+use super::init::INIT_PID;
 use super::job_control::cld_exit_code;
 use crate::cputime::exit_usage_for_proc;
 use crate::state::KernelState;
-
-/// The process orphans go to when no ancestor is a subreaper.
-const INIT_PID: i32 = 1;
 
 impl KernelState {
     /// Removes exited process `pid` from the kernel: marks its threads dead, drops its signal

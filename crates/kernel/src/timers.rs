@@ -298,7 +298,7 @@ impl KernelState {
             }
             TimerKey::TimerFd(tfd_id) => {
                 self.timer_objs.timerfds.contains_key(&tfd_id)
-                    && self.processes.values().any(|p| !p.stopped)
+                    && self.processes.values().any(|p| !p.stopped && !self.is_builtin_init(p.pid))
             }
         }
     }

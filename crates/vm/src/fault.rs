@@ -22,7 +22,7 @@ use crate::state::{StoreData, take_store_oom_kill};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StepControl {
     Continue,
-    ExitPid1,
+    ExitMain,
 }
 
 /// Internal VM result type before the scheduler boundary handles [`GuestFault`]s.

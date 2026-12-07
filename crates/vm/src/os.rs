@@ -45,6 +45,8 @@ pub struct WasmOs {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) host_fs: Arc<dyn HostFs>,
     pub(crate) host_net: Arc<dyn HostNetProvider>,
+    /// Whether PID 1 is the built-in init and the command PID 2 (`--init`; `os_options.rs`).
+    pub(crate) init: bool,
     active_os: Mutex<Option<Weak<Os>>>,
 }
 
@@ -101,6 +103,7 @@ impl WasmOs {
             clock: Arc::new(HostClock::new()),
             host_fs: Arc::new(StdHostFs),
             host_net: Arc::new(TokioHostNet),
+            init: false,
             active_os: Mutex::new(None),
         }
     }
@@ -195,34 +198,6 @@ impl WasmOs {
     pub fn active_os(&self) -> Option<Arc<Os>> {
         let slot = self.active_os.lock().unwrap_or_else(PoisonError::into_inner);
         slot.as_ref().and_then(Weak::upgrade)
-    }
-
-    /// Override the entropy provider (`getrandom`, `/dev/urandom`, `/dev/random`, `AT_RANDOM`).
-    #[must_use]
-    pub fn with_entropy(mut self, entropy: Arc<dyn Entropy>) -> Self {
-        self.entropy = entropy;
-        self
-    }
-
-    /// Override the clock provider used for guest clocks and sleep timers.
-    #[must_use]
-    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        self.clock = clock;
-        self
-    }
-
-    /// Override the host filesystem backend used for sandboxed bind mounts.
-    #[must_use]
-    pub fn with_host_fs(mut self, host_fs: Arc<dyn HostFs>) -> Self {
-        self.host_fs = host_fs;
-        self
-    }
-
-    /// Override the host network provider used for outbound/inbound host TCP and UDP sockets.
-    #[must_use]
-    pub fn with_host_net(mut self, host_net: Arc<dyn HostNetProvider>) -> Self {
-        self.host_net = host_net;
-        self
     }
 
     /// Override explicit per-process `wasmtime::Store` instance/table/memory caps

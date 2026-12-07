@@ -205,8 +205,8 @@ impl KernelState {
             self.flush_proc_signal_mask(pid, sig_bit(sig));
         }
         if sig == SIGCHLD && (act.handler == SIG_IGN || (act.flags & SA_NOCLDWAIT) != 0) {
-            let before = self.zombies.len();
-            self.zombies.retain(|&zpid, z| zpid == 1 || z.ppid != pid);
+            let (before, main) = (self.zombies.len(), self.main_pid);
+            self.zombies.retain(|&zpid, z| zpid == main || z.ppid != pid);
             if self.zombies.len() != before {
                 let _ = self.notify_wq(&child_wq, POLLIN);
             }
@@ -250,6 +250,7 @@ impl KernelState {
     }
 
     /// Records termination of `pid` together with its accumulated CPU time and peak RSS `usage`.
+    /// The main process always stays a zombie: its status is the run's outcome.
     pub fn record_child_exit_with_usage(
         &mut self,
         pid: i32,
@@ -258,7 +259,7 @@ impl KernelState {
         wait_status: i32,
         usage: ChildExitUsage,
     ) {
-        if pid == 1 || !self.reaps_children_on_exit(ppid) {
+        if pid == self.main_pid || !self.reaps_children_on_exit(ppid) {
             self.zombies.insert(
                 pid,
                 ZombieChild {
@@ -270,7 +271,7 @@ impl KernelState {
                 },
             );
         }
-        if pid != 1 {
+        if pid != self.main_pid {
             let (si_code, si_status) = cld_exit_code(wait_status);
             self.notify_parent_cld(ppid, pid, si_code, si_status, false);
         }

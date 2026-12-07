@@ -177,7 +177,7 @@ fn a_throw_that_nothing_above_rv64_code_catches_is_sigabrt() {
     let out = run_wasm(&guest.finish(), &["/bin/test"], &[], b"");
     assert_eq!(decode_i64s(&out.stdout), [2], "the first call returns, the second does not");
     assert_eq!(out.exit_code, 128 + i32::from(SIGABRT), "crashes: {:#?}", out.crashes);
-    let crash = out.pid1_crash().unwrap_or_else(|| panic!("no crash report"));
+    let crash = out.main_crash().unwrap_or_else(|| panic!("no crash report"));
     assert_eq!((crash.signal, crash.reason.description()), (SIGABRT, "uncaught exception"));
 }
 

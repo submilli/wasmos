@@ -229,6 +229,17 @@
       "expected_status": 125
     },
     {
+      "id": "busybox/builtin_init",
+      "init": true,
+      "argv": [
+        "/bin/sh",
+        "-c",
+        "echo $$ $PPID; read c < /proc/1/comm; echo $c; sh -c 'sleep 5 >/dev/null &'; kill -KILL 1; kill -USR1 1; sleep 5; echo survived"
+      ],
+      "expected_stdout": "2 1\ninit\n",
+      "expected_status": 138
+    },
+    {
       "id": "busybox/memory_cgroup_and_meminfo",
       "argv": [
         "/bin/sh",
