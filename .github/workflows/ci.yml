@@ -171,6 +171,43 @@ jobs:
             --image "$GO_IMAGE" \
             --cache-dir target/go-cache
 
+  # Node.js on V8 (arch-plan.md M4-17): pull the image, then `node` reads a file, starts a
+  # child process and makes an HTTP request over loopback. V8's JIT and builtins are RV64 code,
+  # so this runs the interpreter for dynamic code (arch.md §8.11) end to end.
+  nodejs:
+    name: Node.js package (linux-x86_64)
+    runs-on: ubuntu-latest
+    env:
+      NODE_IMAGE: ghcr.io/wasmos-pkgs/wasmos-node:v2-26.14.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nodejs
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Build wasmos
+        run: cargo build --release -p wasmos-cli --bin wasmos
+
+      - name: Cache compiled node
+        uses: actions/cache@v4
+        with:
+          path: target/node-cache
+          key: node-compiled-${{ github.sha }}
+          restore-keys: node-compiled-
+
+      - name: Pull and run Node.js
+        run: |
+          python3 tests/node/check.py \
+            --wasmos target/release/wasmos \
+            --image "$NODE_IMAGE" \
+            --cache-dir target/node-cache
+
   # Python `ctypes` on libffi's RV64 call stub and closures (arch-plan.md M4-14): CPython's
   # `test_ctypes` from the `python-ctypes-tests` package, one case per test module. Release
   # build: the interpreter is a 7 MB module, and every call through ctypes runs RV64 code.
