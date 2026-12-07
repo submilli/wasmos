@@ -328,7 +328,7 @@ There are two kinds of terminal, and both run the one line discipline in `crates
 
 - Each process has one linear memory: a `memory64`, unshared.
 - **Guest page size is 64 KiB.** It equals the Wasm page and is a multiple of every host page size in use (4, 16 and 64 KiB), which matters for [shared memory](#11-shared-memory).
-- **Address-space size (`TASK_SIZE`) is a Host setting**, 16 GiB by default (`--task-size`). It is reserved as virtual address space only. Today's limit of 512 MiB per process comes from a fixed reservation and goes away.
+- **Address-space size (`TASK_SIZE`) is a Host setting**, 256 GiB by default (`--task-size`), as on Linux riscv64 with Sv39 paging. It is reserved as virtual address space only; a larger one costs a little more per process created (its permission table is one byte per 64 KiB page). Today's limit of 512 MiB per process comes from a fixed reservation and goes away.
 - The kernel describes the address space as a tree of **VMAs**: start, length, protection, flags and backing (anonymous, file copy, shared object).
 - Layout:
 

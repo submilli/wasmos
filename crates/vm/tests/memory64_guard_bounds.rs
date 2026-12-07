@@ -1,4 +1,4 @@
-//! Tests for configurable `TASK_SIZE` (`16 GiB` default), immovable `memory64` reservation
+//! Tests for configurable `TASK_SIZE` (`256 GiB` default), immovable `memory64` reservation
 //! enforcement, and guard-zone index clamping in Cranelift (`docs/arch.md` §6.1, §15).
 
 #![allow(clippy::panic)]
@@ -79,14 +79,14 @@ fn assert_oob_trap<T: std::fmt::Debug>(res: wasmtime::Result<T>, ctx: &str) {
 }
 
 #[test]
-fn default_task_size_is_16_gib_and_exceeding_task_size_returns_enomem() {
-    assert_eq!(DEFAULT_TASK_SIZE, 16 << 30);
+fn default_task_size_is_256_gib_and_exceeding_task_size_returns_enomem() {
+    assert_eq!(DEFAULT_TASK_SIZE, 256 << 30);
 
     let default_host = Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}"));
-    assert_eq!(default_host.task_size(), 16 << 30);
+    assert_eq!(default_host.task_size(), 256 << 30);
 
     let default_os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    assert_eq!(default_os.task_size(), 16 << 30);
+    assert_eq!(default_os.task_size(), 256 << 30);
 
     for bad_task_size in [0_u64, 4096, 100_000] {
         let res = Host::with_task_size(None, DEFAULT_MODULE_CACHE_BYTES, bad_task_size);

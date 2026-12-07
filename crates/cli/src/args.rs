@@ -105,7 +105,7 @@ pub(crate) struct RunArgs {
     #[arg(long = "cpus", default_value = "1")]
     pub(crate) cpus: String,
     /// Per-process virtual address-space reservation (`TASK_SIZE`, e.g. `4g`, `16g`, `64g`).
-    #[arg(long = "task-size", default_value = "16g")]
+    #[arg(long = "task-size", default_value = "256g")]
     pub(crate) task_size: String,
     /// Most memory mappings (VMAs) the OS may hold at once; each is a host mapping (`vm.max_map_count`).
     #[arg(long = "max-vmas", default_value = "16384", value_parser = clap::value_parser!(u64).range(1..))]
@@ -427,7 +427,7 @@ mod tests {
                 assert!(r.interactive && r.tty && r.rm);
                 assert_eq!(r.memory, "256m");
                 assert_eq!(r.cpus, "1");
-                assert_eq!(r.task_size, "16g");
+                assert_eq!(r.task_size, "256g");
                 assert_eq!(r.max_vmas, 16_384);
                 assert_eq!(r.network, "none");
                 assert_eq!(r.command, vec!["/bin/sh", "-c", "echo hi"]);

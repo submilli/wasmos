@@ -135,7 +135,7 @@ fn compute_engine_config_hash(
 
 impl Host {
     /// Creates a [`Host`] with the default in-memory module cache budget, default `TASK_SIZE`
-    /// (`16 GiB`), and no on-disk cache.
+    /// (`256 GiB`), and no on-disk cache.
     pub fn new() -> Result<Self, KernelError> {
         Self::with_options(None, DEFAULT_MODULE_CACHE_BYTES)
     }

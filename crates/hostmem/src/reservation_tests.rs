@@ -112,11 +112,11 @@ fn a_new_reservation_has_nothing_accessible() {
 
 #[test]
 fn a_task_sized_reservation_costs_address_space_only() {
-    // 16 GiB, the default `TASK_SIZE`, with the guards the engine asks for.
-    let size = 16_usize << 30;
+    // 256 GiB, the default `TASK_SIZE`, with the guards the engine asks for.
+    let size = 256_usize << 30;
     let guard = 32 << 20;
     let spec = ReservationSpec { size, page_size: PAGE, guard_before: guard, guard_after: guard };
-    let r = Reservation::new(spec).unwrap_or_else(|e| panic!("reserve 16 GiB: {e}"));
+    let r = Reservation::new(spec).unwrap_or_else(|e| panic!("reserve 256 GiB: {e}"));
     assert_eq!(r.page_count(), size / PAGE);
     assert_eq!(r.committed_bytes(), 0);
     // The far end is usable, and its table entry is where the lookup expects it.
