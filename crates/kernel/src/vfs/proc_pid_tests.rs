@@ -131,3 +131,20 @@ fn limits_is_a_read_only_table_of_the_process_s_rlimits() {
     let core7 = text(&vfs, "/proc/7/limits", &view).lines().nth(5).map(str::to_string);
     assert_eq!(core7.as_deref(), Some("Max core file size        unlimited            unlimited            bytes     "));
 }
+
+#[test]
+fn stat_and_statm_count_pages_of_the_size_the_guest_is_told() {
+    let vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(4 << 20));
+    let mut view = view();
+    if let Some(p) = view.procs.get_mut(&8) {
+        p.vm_size_bytes = 3 << 20;
+        p.vm_rss_bytes = (1 << 20) + 1;
+    }
+    // 64 KiB pages (`AT_PAGESZ`): 1 MiB and a byte is 17 pages, 3 MiB is 48; vsize is in bytes.
+    let stat = text(&vfs, "/proc/8/stat", &view);
+    let fields: Vec<&str> = stat.split(' ').collect();
+    assert_eq!(fields.get(22..24), Some(["3145728", "17"].as_slice()));
+    assert_eq!(text(&vfs, "/proc/8/statm", &view), "48 17 0 1 0 17 0\n");
+    // status stays in kB.
+    assert!(text(&vfs, "/proc/8/status", &view).contains("VmRSS:\t    1024 kB\n"), "{}", text(&vfs, "/proc/8/status", &view));
+}

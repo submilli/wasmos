@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use wasmos_abi::Errno;
+use wasmos_abi::{Errno, PAGE_SIZE};
 use wasmos_abi::linux::{DT_DIR, DT_LNK, DT_REG};
 
 use super::super::mounts::{render_mountinfo, render_mounts};
@@ -51,10 +51,17 @@ fn oom_score(p: &ProcEntrySnapshot, view: &ProcView) -> i64 {
 }
 
 
+/// `bytes` in pages of the size the guest is told (`AT_PAGESZ`, `sysconf(_SC_PAGESIZE)`), the
+/// unit of `stat`'s and `statm`'s page counts: libuv multiplies `stat`'s by `getpagesize()` for
+/// Node's `process.memoryUsage().rss`, so counting 4 KiB pages made it 16 times too large.
+fn pages(bytes: u64) -> u64 {
+    bytes.div_ceil(PAGE_SIZE)
+}
+
 /// `stat` of the process (`id` its PID) or of one of its threads (`id` the TID).
 fn stat(id: i32, state: char, p: &ProcEntrySnapshot) -> ProcNode {
-    let vsize = p.vm_size_bytes.max(65_536);
-    let rss = p.vm_rss_bytes >> 12;
+    let vsize = p.vm_size_bytes.max(PAGE_SIZE);
+    let rss = pages(p.vm_rss_bytes);
     let threads = p.num_threads.max(1);
     ProcNode::File(
         format!(
@@ -178,8 +185,8 @@ pub(super) fn lookup(pid: i32, p: &ProcEntrySnapshot, parts: &[&str], view: &Pro
         [_, "cmdline"] => Ok(join_nul(&p.argv)),
         [_, "environ"] => Ok(join_nul(&p.env)),
         [_, "statm"] => {
-            let vsize_pages = (p.vm_size_bytes >> 12).max(1);
-            let rss_pages = p.vm_rss_bytes >> 12;
+            let vsize_pages = pages(p.vm_size_bytes).max(1);
+            let rss_pages = pages(p.vm_rss_bytes);
             Ok(ProcNode::File(format!("{vsize_pages} {rss_pages} 0 1 0 {rss_pages} 0\n").into_bytes()))
         }
         [_, "stat"] => Ok(stat(pid, p.state, p)),
