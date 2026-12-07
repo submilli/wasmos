@@ -57,23 +57,47 @@ impl Bus for GuestBus<'_> {
             .map_err(|_| self.refused_data(addr, bytes.len(), true))
     }
 
-    /// A read, a comparison and a write. That is one step for everything that can see this
-    /// memory: the threads of a process never run at the same time, and no other process maps
-    /// the same pages. Shared mappings need a real atomic here (`docs/arch-plan.md` M6-02).
+    /// Sequentially consistent 32-bit or 64-bit atomic compare-exchange through `hostmem`, safe
+    /// across shared mappings on multiple vCPUs (`docs/arch-plan.md` M6-02).
     fn compare_exchange(&mut self, addr: u64, old: &mut [u8], new: &[u8]) -> Result<bool, BusFault> {
+        if old.len() != new.len() {
+            return Err(BusFault { addr });
+        }
         let len = old.len();
         let refused = |bus: &Self| bus.refused_data(addr, len, true);
-        let size = u64::try_from(len).map_err(|_| BusFault { addr })?;
-        self.mem.check_access(addr, size, true).map_err(|_| refused(self))?;
-        let mut held = [0_u8; 8];
-        let held = held.get_mut(..len).ok_or(BusFault { addr })?;
-        self.mem.read_into(addr, held).map_err(|_| refused(self))?;
-        if held != old {
-            old.copy_from_slice(held);
-            return Ok(false);
+        match (old, new) {
+            ([o0, o1, o2, o3], &[n0, n1, n2, n3]) => {
+                let expected = u32::from_le_bytes([*o0, *o1, *o2, *o3]);
+                let desired = u32::from_le_bytes([n0, n1, n2, n3]);
+                match self
+                    .mem
+                    .atomic_cmpxchg_u32(addr, expected, desired)
+                    .map_err(|_| refused(self))?
+                {
+                    Ok(_) => Ok(true),
+                    Err(actual) => {
+                        [*o0, *o1, *o2, *o3] = actual.to_le_bytes();
+                        Ok(false)
+                    }
+                }
+            }
+            ([o0, o1, o2, o3, o4, o5, o6, o7], &[n0, n1, n2, n3, n4, n5, n6, n7]) => {
+                let expected = u64::from_le_bytes([*o0, *o1, *o2, *o3, *o4, *o5, *o6, *o7]);
+                let desired = u64::from_le_bytes([n0, n1, n2, n3, n4, n5, n6, n7]);
+                match self
+                    .mem
+                    .atomic_cmpxchg_u64(addr, expected, desired)
+                    .map_err(|_| refused(self))?
+                {
+                    Ok(_) => Ok(true),
+                    Err(actual) => {
+                        [*o0, *o1, *o2, *o3, *o4, *o5, *o6, *o7] = actual.to_le_bytes();
+                        Ok(false)
+                    }
+                }
+            }
+            _ => Err(BusFault { addr }),
         }
-        self.mem.write_bytes(addr, new).map_err(|_| refused(self))?;
-        Ok(true)
     }
 
     fn time(&mut self) -> u64 {

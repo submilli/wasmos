@@ -123,29 +123,64 @@ impl BindMmapTeardownPlan {
 
     /// [`Self::execute_with`] over a plain copy of the memory, every byte of which is readable.
     pub fn execute_on_slice(&self, mem_slice: &[u8]) {
-        self.execute_with(|start, end| mem_slice.get(start..end));
+        self.execute_with(
+            |start, end| start <= end && end <= mem_slice.len(),
+            |start, dst| {
+                let end = start.checked_add(dst.len())?;
+                dst.copy_from_slice(mem_slice.get(start..end)?);
+                Some(())
+            },
+        );
     }
 
-    /// Writes every span back to its file. `span_bytes(start, end)` returns the bytes of the
-    /// dead process's memory in `[start, end)`, or `None` if they cannot be read; such a span
-    /// is skipped. The caller, which owns that memory, decides what "can be read" means.
-    pub fn execute_with<'m>(&self, span_bytes: impl Fn(usize, usize) -> Option<&'m [u8]>) {
+    /// Writes every span back to its file in bounded (`<= 64 KiB`) scratch chunks without ever
+    /// forming a slice or reference into guest memory (`docs/arch.md` I6, §11.3).
+    ///
+    /// `can_read(start, end)` checks whether `[start, end)` of the dead process's memory is
+    /// readable; an unreadable span is skipped. `copy_chunk(start, dst)` copies `[start, start +
+    /// dst.len())` into `dst`.
+    pub fn execute_with(
+        &self,
+        can_read: impl Fn(usize, usize) -> bool,
+        copy_chunk: impl Fn(usize, &mut [u8]) -> Option<()>,
+    ) {
         // Wait for any older in-flight `munmap`/`msync`/`execve` writebacks BEFORE flushing
         // final spans so delayed earlier snapshots can never clobber newer `MAP_SHARED` bytes.
         for sig in &self.inflight_waits {
             sig.wait();
         }
-        if let Some(binds) = &self.binds {
-            for sp in &self.spans {
-                if let Some(bytes) = span_bytes(sp.mem_start, sp.mem_end) {
-                    let _ = binds.write_path_at(
-                        &sp.path,
-                        sp.file_off,
-                        bytes,
-                        false,
-                        self.budget_limit,
-                    );
+        let Some(binds) = &self.binds else {
+            return;
+        };
+        let chunk_cap = usize::try_from(ZERO_HEADROOM_SCRATCH_CAP).unwrap_or(65_536);
+        let max_len = self
+            .spans
+            .iter()
+            .map(|sp| sp.mem_end.saturating_sub(sp.mem_start))
+            .max()
+            .unwrap_or(0)
+            .min(chunk_cap);
+        if max_len == 0 {
+            return;
+        }
+        let mut scratch = vec![0_u8; max_len];
+        for sp in &self.spans {
+            if sp.mem_end <= sp.mem_start || !can_read(sp.mem_start, sp.mem_end) {
+                continue;
+            }
+            let mut cur = sp.mem_start;
+            let mut file_off = sp.file_off;
+            while cur < sp.mem_end {
+                let step = sp.mem_end.saturating_sub(cur).min(scratch.len());
+                let Some(buf) = scratch.get_mut(..step) else {
+                    break;
+                };
+                if copy_chunk(cur, buf).is_none() {
+                    break;
                 }
+                let _ = binds.write_path_at(&sp.path, file_off, buf, false, self.budget_limit);
+                cur = cur.saturating_add(step);
+                file_off = file_off.saturating_add(u64::try_from(step).unwrap_or(0));
             }
         }
     }

@@ -31,7 +31,7 @@
 //!    | Module | What needs `unsafe` |
 //!    |---|---|
 //!    | `sys` (and its `unix`/`windows` backends) | the host virtual-memory calls |
-//!    | `backing` | viewing the table's bytes as `&[AtomicU8]` |
+//!    | `backing` | viewing the table's bytes as `&[AtomicU8]`, plus race-tolerant atomic copies and word operations on the data range |
 //!    | `creator` (feature `wasmtime`) | the engine's `unsafe trait`s |
 //!
 //! 2. **Every `unsafe` block and `unsafe impl` carries a `// SAFETY:` comment**, and every
@@ -59,6 +59,7 @@
 mod access;
 #[allow(unsafe_code)]
 mod backing;
+mod copy;
 #[cfg(feature = "wasmtime")]
 #[allow(unsafe_code)]
 mod creator;

@@ -184,7 +184,7 @@ Last updated: 2026-12-07. This is the only place status is recorded.
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
 | M6-01 | `hostmem`: shared objects and aliasing | M | Fable 5.2 | M3-02 | `done` |
-| M6-02 | Race-tolerant guest memory access | M | Fable 5.2 | M3-02 | `ready` |
+| M6-02 | Race-tolerant guest memory access | M | Fable 5.2 | M3-02 | `done` |
 | M6-03 | Shared anonymous mappings | M | Opus 5.5 | M6-01, M3-06 | `ready` |
 | M6-04 | Inodes in the VFS | XL | Fable 5.2 | M1-03 | `ready` |
 | M6-05 | Mappable file content | M | Opus 5.5 | M6-04, M6-01 | `waiting` |
@@ -1458,6 +1458,10 @@ Repo: K · Depends: M3-02 · Model: Fable 5.2
 Repo: K · Depends: M3-02 · Model: Fable 5.2
 - **Do:** Implement `GuestMem` on `hostmem`'s raw copies and atomic word operations. Remove every use of Wasmtime's slice accessors on guest memory.
 - **Done when:** no reference into guest memory is formed anywhere.
+- **Outcome (2026-12-07):**
+  - **Race-tolerant copies & atomic word operations in `hostmem` (`crates/hostmem/src/{backing.rs,copy.rs,reservation.rs,error.rs,lib.rs}`, `crates/hostmem/src/sys/mod.rs`):** added `Reservation::{read_into,write_from,fetch_into,is_zero}` and sequentially consistent 32-/64-bit word atomics (`Reservation::{atomic_load_u32,atomic_store_u32,atomic_cmpxchg_u32,atomic_load_u64,atomic_store_u64,atomic_cmpxchg_u64}`, `HostMemError::MisalignedAtomic`), holding a per-reservation reader lock across the permission-table check and data access so concurrent `protect`/`decommit`/`unmap_shared` calls cannot remove page access mid-copy while concurrent data accesses proceed in parallel. `Backing` executes every copy and zero scan through `AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64` (single-copy atomic for aligned 2-, 4-, and 8-byte accesses, peeled 8-byte atomic chunks otherwise) without ever forming `&[u8]` or `&mut [u8]` over the data range.
+  - **Zero Wasmtime slice accessors & zero guest references (`crates/vm/src/{guest_mem.rs,teardown.rs}`, `crates/vm/src/lifecycle/fork_mem.rs`, `crates/vm/src/dyncall/bus.rs`, `crates/kernel/src/mm/flush.rs`, `crates/hostmem/tests/{wasmtime_creator.rs,shared_aliasing.rs}`, `crates/vm/tests/memory64_guard_bounds.rs`):** migrated `ProcMem` (`read_into`, `write_bytes`, `fetch_into`, `is_zero`, `atomic_load_u32`, `atomic_cmpxchg_u32`, `atomic_cmpxchg_u64`) and `GuestView` (`check_read`, `read_into`, `is_zero`, removing `GuestView::bytes`) directly onto `Reservation`, switched `ProcMem::new`/`GuestView::new` to raw `data_ptr`/`data_size` validation, updated `fork_mem.rs` and `BindMmapTeardownPlan::execute_with` to bounded chunked copies, upgraded `GuestBus::compare_exchange` to real 32-/64-bit atomic compare-exchange, and removed every remaining `Memory::{data,data_mut,read,write}` call across `src/` and `tests/`.
+  - **Verification & guards (`crates/hostmem/src/{backing_tests.rs,copy_tests.rs}`, `crates/vm/src/guest_mem_tests.rs`, `crates/vm/tests/{shared_aliasing_wasm.rs,architecture_guards_hostmem.rs}`):** unit and multi-threaded tests cover bounds/permission/alignment errors, read-only `cmpxchg` refusal without host faults, unaligned peeled copies, concurrent `protect`/`decommit` vs copies, 4-thread aliased `SharedObject` CAS + tear-free aligned copies, concurrent RV64A (`amoadd.w`/`amoadd.d`/`lr.w`+`sc.w`) `GuestBus` vs `ProcMem` across two `Store`s, and concurrent compiled Wasm `0xFE` atomics vs `Reservation` copies/atomics (verified clean under LLVM ThreadSanitizer). `architecture_guards_hostmem.rs` now bans Wasmtime slice accessors across the entire workspace (`guest_mem.rs` included) and forbids slice/reference-returning methods on `guest_mem.rs`.
 
 ### M6-03 · Shared anonymous mappings `M`
 Repo: K · Depends: M6-01, M3-06 · Model: Opus 5.5

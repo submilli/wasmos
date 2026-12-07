@@ -201,8 +201,22 @@ impl Drop for ExitTeardownGuard {
 /// happens if the host refused.
 fn write_back_shared_mappings(proc_vm: &ProcessVm, plan: &BindMmapTeardownPlan) {
     match GuestView::new(&proc_vm.store, proc_vm.memory) {
-        Some(view) => plan.execute_with(|start, end| view.bytes(start, end)),
-        None => plan.execute_with(|_, _| None),
+        Some(view) => plan.execute_with(
+            |start, end| {
+                let (Ok(s), Ok(len)) = (
+                    u64::try_from(start),
+                    end.checked_sub(start).ok_or(()).and_then(|n| u64::try_from(n).map_err(|_| ())),
+                ) else {
+                    return false;
+                };
+                view.check_read(s, len).is_ok()
+            },
+            |start, dst| {
+                let addr = u64::try_from(start).ok()?;
+                view.read_into(addr, dst).ok()
+            },
+        ),
+        None => plan.execute_with(|_, _| false, |_, _| None),
     }
 }
 

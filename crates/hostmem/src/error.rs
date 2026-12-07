@@ -42,6 +42,8 @@ pub enum HostMemError {
     NotCommitted { offset: usize },
     /// `unmap_shared` found a page that does not map a shared object (at byte `offset`).
     NotMapped { offset: usize },
+    /// An atomic word operation at `offset` is not aligned to the `align`-byte word size.
+    MisalignedAtomic { offset: usize, align: usize },
     /// `check_access` found a page without the required access. `offset` is the first byte of
     /// the checked range that lacks it.
     AccessDenied {
@@ -91,6 +93,9 @@ impl fmt::Display for HostMemError {
             }
             Self::NotMapped { offset } => {
                 write!(f, "page at offset {offset:#x} does not map a shared object")
+            }
+            Self::MisalignedAtomic { offset, align } => {
+                write!(f, "atomic access at offset {offset:#x} is not aligned to {align} bytes")
             }
             Self::AccessDenied {
                 offset,

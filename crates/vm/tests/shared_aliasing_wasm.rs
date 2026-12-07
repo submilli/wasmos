@@ -265,4 +265,116 @@ mod unix_tests {
         assert_eq!(creator.registry().live_count(), 0);
         assert_eq!(shm.mapped_bytes(), 0);
     }
+
+    /// M6-02: `hostmem`'s race-tolerant copies and atomic word operations on one process's
+    /// `Reservation` interoperate concurrently with compiled Wasm `0xFE` atomics and stores in a
+    /// second process's `Store` over the same `SharedObject`, with zero lost updates or word
+    /// tearing.
+    #[test]
+    fn hostmem_copies_and_atomics_interoperate_with_compiled_wasm_on_aliased_pages() {
+        const ITERS: u64 = 25_000;
+        let creator = Arc::new(HostMemoryCreator::kernel_managed());
+        let eng = engine(&creator);
+        let module = Module::new(&eng, build_wasm_module()).unwrap_or_else(|e| panic!("mod: {e:?}"));
+        let shm = Arc::new(SharedObject::new(PAGE).unwrap());
+        let barrier = Arc::new(Barrier::new(2));
+
+        // Worker 1: compiled Wasm in Store A mapped at `2 * PAGE`.
+        let wasm_worker = {
+            let (eng, module) = (eng.clone(), module.clone());
+            let (creator, shm, barrier) =
+                (Arc::clone(&creator), Arc::clone(&shm), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let (mut store, mem, inst) = spawn_proc(&eng, &module);
+                let res = creator.registry().lookup(mem.data_ptr(&store)).unwrap();
+                let base = (2 * PAGE) as i64;
+                res.map_shared(2 * PAGE, PAGE, &shm, 0, Access::ReadWrite).unwrap();
+                let add64 = inst
+                    .get_typed_func::<(i64, i64), ()>(&mut store, "atomic_add64_loop")
+                    .unwrap();
+                let cas32 = inst
+                    .get_typed_func::<(i64, i64), ()>(&mut store, "cas_inc32_loop")
+                    .unwrap();
+                let store64 = inst
+                    .get_typed_func::<(i64, i64), ()>(&mut store, "store64")
+                    .unwrap();
+                let fill = inst
+                    .get_typed_func::<(i64, i64, i64), ()>(&mut store, "fill")
+                    .unwrap();
+                barrier.wait();
+                add64.call(&mut store, (base + 64, ITERS as i64)).unwrap();
+                cas32.call(&mut store, (base + 128, ITERS as i64)).unwrap();
+                for i in 0..1_000_u64 {
+                    let pat = if i % 2 == 0 {
+                        0x1111_1111_1111_1111_u64.cast_signed()
+                    } else {
+                        0xEEEE_EEEE_EEEE_EEEE_u64.cast_signed()
+                    };
+                    store64.call(&mut store, (base + 192, pat)).unwrap();
+                    fill.call(&mut store, (base + 256, (i & 0xFF) as i64, 97)).unwrap();
+                }
+                barrier.wait();
+            })
+        };
+
+        // Worker 2: host-side `Reservation` copies & atomics in Store B mapped at `9 * PAGE`.
+        let host_worker = {
+            let (eng, module) = (eng.clone(), module.clone());
+            let (creator, shm, barrier) =
+                (Arc::clone(&creator), Arc::clone(&shm), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let (store, mem, _inst) = spawn_proc(&eng, &module);
+                let res = creator.registry().lookup(mem.data_ptr(&store)).unwrap();
+                let base = 9 * PAGE;
+                res.map_shared(base, PAGE, &shm, 0, Access::ReadWrite).unwrap();
+                let pat_a = 0x1111_1111_1111_1111_u64.to_le_bytes();
+                let pat_b = 0xEEEE_EEEE_EEEE_EEEE_u64.to_le_bytes();
+                let mut word = [0_u8; 8];
+                let mut blob = [0_u8; 97];
+                // Initialize `+192` before starting so every observed 8-byte load is one of the two patterns.
+                res.write_from(base + 192, &pat_a).unwrap();
+                barrier.wait();
+                for i in 0..ITERS {
+                    let mut cur64 = res.atomic_load_u64(base + 64).unwrap();
+                    loop {
+                        match res.atomic_cmpxchg_u64(base + 64, cur64, cur64 + 1).unwrap() {
+                            Ok(_) => break,
+                            Err(actual) => cur64 = actual,
+                        }
+                    }
+                    let mut cur32 = res.atomic_load_u32(base + 128).unwrap();
+                    loop {
+                        match res.atomic_cmpxchg_u32(base + 128, cur32, cur32 + 1).unwrap() {
+                            Ok(_) => break,
+                            Err(actual) => cur32 = actual,
+                        }
+                    }
+                    if i % 8 == 0 {
+                        let chosen = if (i / 8) % 2 == 0 { &pat_a } else { &pat_b };
+                        res.write_from(base + 192, chosen).unwrap();
+                        res.read_into(base + 192, &mut word).unwrap();
+                        assert!(
+                            word == pat_a || word == pat_b,
+                            "torn 8-byte aligned load against Wasm store64: {word:x?}"
+                        );
+                        res.read_into(base + 256, &mut blob).unwrap();
+                        let _ = res.is_zero(base + 256, 97).unwrap();
+                    }
+                }
+                barrier.wait();
+                let final64 = res.atomic_load_u64(base + 64).unwrap();
+                let final32 = res.atomic_load_u32(base + 128).unwrap();
+                drop(store);
+                (final64, final32)
+            })
+        };
+
+        wasm_worker.join().unwrap_or_else(|_| panic!("wasm_worker panicked"));
+        let (final64, final32) =
+            host_worker.join().unwrap_or_else(|_| panic!("host_worker panicked"));
+        assert_eq!(final64, 2 * ITERS, "hostmem <-> Wasm u64 atomics lost updates");
+        assert_eq!(final32, (2 * ITERS) as u32, "hostmem <-> Wasm u32 atomics lost updates");
+        assert_eq!(creator.registry().live_count(), 0);
+        assert_eq!(shm.mapped_bytes(), 0);
+    }
 }

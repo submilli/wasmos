@@ -1,28 +1,24 @@
 //! [`ProcMem`]: the kernel's view of one process memory, checked against its page protection
-//! (`docs/arch.md` §5.3, §6.2; `docs/arch-plan.md` M3-04).
+//! (`docs/arch.md` I6, §5.3, §6.2, §11.3; `docs/arch-plan.md` M3-04, M6-02).
 //!
 //! A process memory is a `hostmem` reservation in which only the pages the address space maps
 //! are accessible. Host code that touches any other page takes a fatal host fault, so **every**
-//! read and write of guest memory in this crate goes through this module, which asks the
-//! reservation's permission table first. An address the table does not grant is `EFAULT`.
+//! read, write, instruction fetch, zero check, and atomic word operation on guest memory in this
+//! crate goes through this module, which delegates directly to [`Reservation`]'s permission-checked,
+//! race-tolerant atomic copies and word operations. No `&[u8]` or `&mut [u8]` reference into guest
+//! memory is ever formed, and Wasmtime's slice accessors are never used (`docs/arch.md` I6).
 //!
 //! This is also the one place where the address space reaches the host: [`ProcMem`] implements
 //! [`GuestMem::protect_pages`] and [`GuestMem::discard_pages`] with the reservation's commit,
 //! protect and decommit. Both drop what the RV64 decode cache holds of the range, and
 //! [`GuestMem::flush_icache`] drops all of it (`docs/arch.md` §8.8).
-//!
-//! The bytes themselves are still copied through the engine's slice over the memory. The slice
-//! spans pages that cannot be touched; it is taken for one copy at a time and only ever indexed
-//! after the table has granted the range. `crates/vm/tests/architecture_guards_hostmem.rs` keeps
-//! the engine's accessors out of every other file. Copies that tolerate a concurrent writer,
-//! which shared memory needs, replace the slice in `docs/arch-plan.md` M6-02.
 
 #![forbid(unsafe_code)]
 
 use wasmos_abi::{Errno, GuestAddr, PAGE_SIZE};
 use wasmos_hostmem::{Access, HostMemError, PageState, Reservation};
 use wasmos_kernel::mem::{GuestMem, PagePerm};
-use wasmtime::{Caller, Memory, Store, StoreContextMut};
+use wasmtime::{AsContext, Caller, Memory, Store, StoreContextMut};
 
 use crate::error::KernelBug;
 use crate::fault::HostTrap;
@@ -39,11 +35,12 @@ fn access_of(perm: PagePerm) -> Access {
     }
 }
 
-/// A host refusal (out of memory, or out of host mappings) is `ENOMEM`; anything else is a
-/// range the reservation does not contain.
+/// A host refusal (out of memory, or out of host mappings) is `ENOMEM`, a misaligned atomic word
+/// address is `EINVAL`, and anything else is `EFAULT`.
 fn errno_of(err: &HostMemError) -> Errno {
     match err {
         HostMemError::Host { .. } => Errno::Enomem,
+        HostMemError::MisalignedAtomic { .. } => Errno::Einval,
         _ => Errno::Efault,
     }
 }
@@ -184,16 +181,29 @@ fn page_range(pages: &Reservation, addr: u64, len: u64, mem_len: u64) -> Result<
     Ok((start, len))
 }
 
-/// Whether `data`, the engine's slice over a memory, is the data range of `pages`. The table
-/// that is asked must be the one that guards the bytes.
-fn guards(pages: &Reservation, data: &[u8]) -> bool {
-    data.as_ptr().addr() == pages.base_addr() && data.len() <= pages.size()
+/// Validates `[addr, addr + len)` against `mem_len` and refuses non-empty ranges touching page 0
+/// (`wasmos_kernel::mm::NULL_PAGE_PERM`), returning `(offset, len, end)`.
+fn guest_range(addr: u64, len: u64, mem_len: u64) -> Result<(usize, usize, u64), Errno> {
+    let end = GuestAddr::new(addr).validate_range(len, mem_len)?;
+    if len > 0 && addr < PAGE_SIZE {
+        return Err(Errno::Efault);
+    }
+    let offset = usize::try_from(addr).map_err(|_| Errno::Efault)?;
+    let len = usize::try_from(len).map_err(|_| Errno::Efault)?;
+    Ok((offset, len, end))
+}
+
+/// Whether `mem` in `store` is backed by `pages`: the permission table that is asked must be the
+/// one that guards the bytes, checked by raw base address and size without forming a slice.
+fn guards(pages: &Reservation, store: impl AsContext, mem: Memory) -> bool {
+    let store = store.as_context();
+    mem.data_ptr(&store).addr() == pages.base_addr() && mem.data_size(&store) <= pages.size()
 }
 
 /// Read-write view of one process memory for kernel code: the [`GuestMem`] of a live process.
 ///
-/// It holds the `Store`, not a slice: each copy borrows the memory for just that copy, after
-/// the table has granted the range, so no slice outlives a change of protection.
+/// Every copy and atomic word operation goes directly through the underlying [`Reservation`]
+/// without ever forming a Rust slice or reference into guest memory (`docs/arch.md` I6, §11.3).
 pub(crate) struct ProcMem<'a> {
     store: StoreContextMut<'a, StoreData>,
     mem: Memory,
@@ -207,7 +217,7 @@ impl<'a> ProcMem<'a> {
     ) -> Result<Self, KernelBug> {
         let store = store.into();
         let pages = store.data().address_space().ok_or(NO_RESERVATION)?;
-        if !guards(pages, mem.data(&store)) {
+        if !guards(pages, &store, mem) {
             return Err(NO_RESERVATION);
         }
         Ok(Self { store, mem })
@@ -227,10 +237,8 @@ impl<'a> ProcMem<'a> {
 
     /// Whether every byte of `[addr, addr + len)` is zero. The range must be readable.
     pub(crate) fn is_zero(&self, addr: u64, len: u64) -> Result<bool, Errno> {
-        let len = usize::try_from(len).map_err(|_| Errno::Efault)?;
-        let (start, end) = self.checked_range(addr, len, false)?;
-        let bytes = self.mem.data(&self.store).get(start..end).ok_or(Errno::Efault)?;
-        Ok(bytes.iter().all(|&b| b == 0))
+        let (offset, len, _) = guest_range(addr, len, self.mem_len())?;
+        self.pages()?.is_zero(offset, len).map_err(|e| errno_of(&e))
     }
 
     /// Copies instruction bytes out of pages the guest may execute, for the RV64 interpreter
@@ -238,20 +246,28 @@ impl<'a> ProcMem<'a> {
     /// same lookup.
     pub(crate) fn fetch_into(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
         let len = u64::try_from(dst.len()).map_err(|_| Errno::Efault)?;
-        let end = self.check_exec(addr, len)?;
-        let start = usize::try_from(addr).map_err(|_| Errno::Efault)?;
-        let end = usize::try_from(end).map_err(|_| Errno::Efault)?;
-        let src = self.mem.data(&self.store).get(start..end).ok_or(Errno::Efault)?;
-        dst.copy_from_slice(src);
-        Ok(())
+        let _ = GuestAddr::new(addr).validate_range(len, self.mem_len())?;
+        let offset = usize::try_from(addr).map_err(|_| Errno::Efault)?;
+        self.pages()?
+            .fetch_into(offset, dst)
+            .map_err(|e| errno_of(&e))
     }
 
-    fn checked_range(&self, addr: u64, len: usize, write: bool) -> Result<(usize, usize), Errno> {
-        let len_u64 = u64::try_from(len).map_err(|_| Errno::Efault)?;
-        let end = self.check_access(addr, len_u64, write)?;
-        let start = usize::try_from(addr).map_err(|_| Errno::Efault)?;
-        let end = usize::try_from(end).map_err(|_| Errno::Efault)?;
-        Ok((start, end))
+    /// Atomic 8-byte-aligned 64-bit compare-exchange for RV64 dynamic code (`sc.d` / `amo*.d`;
+    /// `docs/arch-plan.md` M6-02).
+    pub(crate) fn atomic_cmpxchg_u64(
+        &mut self,
+        addr: u64,
+        expected: u64,
+        desired: u64,
+    ) -> Result<Result<u64, u64>, Errno> {
+        if (addr & 7) != 0 {
+            return Err(Errno::Einval);
+        }
+        let (offset, _, _) = guest_range(addr, 8, self.mem_len())?;
+        self.pages()?
+            .atomic_cmpxchg_u64(offset, expected, desired)
+            .map_err(|e| errno_of(&e))
     }
 }
 
@@ -261,14 +277,7 @@ impl GuestMem for ProcMem<'_> {
     }
 
     fn check_access(&self, addr: u64, len: u64, write: bool) -> Result<u64, Errno> {
-        let end = GuestAddr::new(addr).validate_range(len, self.mem_len())?;
-        // Page 0 is never mapped (`wasmos_kernel::mm::NULL_PAGE_PERM`): the kernel never
-        // follows a null pointer.
-        if len > 0 && addr < PAGE_SIZE {
-            return Err(Errno::Efault);
-        }
-        let offset = usize::try_from(addr).map_err(|_| Errno::Efault)?;
-        let len = usize::try_from(len).map_err(|_| Errno::Efault)?;
+        let (offset, len, end) = guest_range(addr, len, self.mem_len())?;
         let required = if write { Access::ReadWrite } else { Access::Read };
         self.pages()?
             .check_access(offset, len, required)
@@ -277,21 +286,44 @@ impl GuestMem for ProcMem<'_> {
     }
 
     fn read_into(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
-        let (start, end) = self.checked_range(addr, dst.len(), false)?;
-        let src = self.mem.data(&self.store).get(start..end).ok_or(Errno::Efault)?;
-        dst.copy_from_slice(src);
-        Ok(())
+        let len = u64::try_from(dst.len()).map_err(|_| Errno::Efault)?;
+        let (offset, _, _) = guest_range(addr, len, self.mem_len())?;
+        self.pages()?
+            .read_into(offset, dst)
+            .map_err(|e| errno_of(&e))
     }
 
     fn write_bytes(&mut self, addr: u64, src: &[u8]) -> Result<(), Errno> {
-        let (start, end) = self.checked_range(addr, src.len(), true)?;
-        let dst = self
-            .mem
-            .data_mut(&mut self.store)
-            .get_mut(start..end)
-            .ok_or(Errno::Efault)?;
-        dst.copy_from_slice(src);
-        Ok(())
+        let len = u64::try_from(src.len()).map_err(|_| Errno::Efault)?;
+        let (offset, _, _) = guest_range(addr, len, self.mem_len())?;
+        self.pages()?
+            .write_from(offset, src)
+            .map_err(|e| errno_of(&e))
+    }
+
+    fn atomic_load_u32(&self, addr: u64) -> Result<u32, Errno> {
+        if (addr & 3) != 0 {
+            return Err(Errno::Einval);
+        }
+        let (offset, _, _) = guest_range(addr, 4, self.mem_len())?;
+        self.pages()?
+            .atomic_load_u32(offset)
+            .map_err(|e| errno_of(&e))
+    }
+
+    fn atomic_cmpxchg_u32(
+        &mut self,
+        addr: u64,
+        expected: u32,
+        desired: u32,
+    ) -> Result<Result<u32, u32>, Errno> {
+        if (addr & 3) != 0 {
+            return Err(Errno::Einval);
+        }
+        let (offset, _, _) = guest_range(addr, 4, self.mem_len())?;
+        self.pages()?
+            .atomic_cmpxchg_u32(offset, expected, desired)
+            .map_err(|e| errno_of(&e))
     }
 
     /// The memory cannot grow while it is borrowed: memory syscalls ask the VM for
@@ -337,7 +369,8 @@ impl GuestMem for ProcMem<'_> {
 }
 
 /// Read-only view of one process memory, for code that holds its `Store` shared: the parent of
-/// a `fork`, and the writeback of a process that has ended.
+/// a `fork`, and the writeback of a process that has ended. Never hands out a slice or reference
+/// into guest memory (`docs/arch.md` I6, §11.3).
 pub(crate) struct GuestView<'a> {
     store: &'a Store<StoreData>,
     mem: Memory,
@@ -348,7 +381,7 @@ impl<'a> GuestView<'a> {
     /// The memory `mem` of the process that owns `store`, or `None` if it has no reservation.
     pub(crate) fn new(store: &'a Store<StoreData>, mem: Memory) -> Option<Self> {
         let pages = store.data().address_space()?;
-        guards(pages, mem.data(store)).then_some(Self { store, mem, pages })
+        guards(pages, store, mem).then_some(Self { store, mem, pages })
     }
 
     /// Bytes of guest linear memory in bounds for compiled code.
@@ -363,13 +396,27 @@ impl<'a> GuestView<'a> {
         self.pages
     }
 
-    /// The bytes of `[start, end)`, or `None` if any of them is on a page that cannot be read.
-    /// The slice is good until the next change of the pages' protection.
-    #[must_use]
-    pub(crate) fn bytes(&self, start: usize, end: usize) -> Option<&'a [u8]> {
-        let len = end.checked_sub(start)?;
-        self.pages.check_access(start, len, Access::Read).ok()?;
-        self.mem.data(self.store).get(start..end)
+    /// Checks that every byte of `[addr, addr + len)` is readable.
+    pub(crate) fn check_read(&self, addr: u64, len: u64) -> Result<(), Errno> {
+        let (offset, len, _) = guest_range(addr, len, self.len())?;
+        self.pages
+            .check_access(offset, len, Access::Read)
+            .map_err(|e| errno_of(&e))
+    }
+
+    /// Copies `[addr, addr + dst.len())` into `dst` without forming a slice into guest memory.
+    pub(crate) fn read_into(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
+        let len = u64::try_from(dst.len()).map_err(|_| Errno::Efault)?;
+        let (offset, _, _) = guest_range(addr, len, self.len())?;
+        self.pages
+            .read_into(offset, dst)
+            .map_err(|e| errno_of(&e))
+    }
+
+    /// Whether every byte of `[addr, addr + len)` is zero.
+    pub(crate) fn is_zero(&self, addr: u64, len: u64) -> Result<bool, Errno> {
+        let (offset, len, _) = guest_range(addr, len, self.len())?;
+        self.pages.is_zero(offset, len).map_err(|e| errno_of(&e))
     }
 
     /// Runs `f` with `[addr, addr + len)` readable, whatever access the pages have, and puts
@@ -392,3 +439,7 @@ impl<'a> GuestView<'a> {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+#[path = "guest_mem_tests.rs"]
+mod tests;

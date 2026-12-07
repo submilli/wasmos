@@ -155,6 +155,11 @@ fn hostmem_knows_no_kernel_and_takes_the_engine_only_as_an_optional_feature() {
         }
         if !rel.ends_with("/backing.rs") {
             assert!(!src.contains("from_raw_parts"), "{rel} must not build a slice from raw memory");
+        } else {
+            assert!(
+                !src.contains("from_raw_parts_mut") && src.matches("from_raw_parts(").count() == 1,
+                "backing.rs may form a slice only once, for the AtomicU8 permission table (never the data range)"
+            );
         }
     }
 }
@@ -299,9 +304,11 @@ fn ci_runs_hostmem_on_every_host_family_it_has_a_backend_for() {
     );
 }
 
-/// M3-04: a process memory has pages host code cannot touch, so guest memory is reached only
-/// through `guest_mem.rs`, which asks the permission table before every copy
-/// (`docs/arch.md` §5.3, §6.2).
+/// M3-04 & M6-02: a process memory has pages host code cannot touch and shared pages another
+/// vCPU may mutate concurrently, so guest memory is reached only through `guest_mem.rs` on top of
+/// `hostmem`'s permission-checked, race-tolerant atomic copies and word operations — never through
+/// Wasmtime's slice accessors, and never forming a reference into guest memory (`docs/arch.md`
+/// I6, §5.3, §6.2, §11.2, §11.3).
 #[test]
 fn guest_memory_is_touched_only_through_the_permission_checked_view() {
     let root = workspace_root();
@@ -311,54 +318,114 @@ fn guest_memory_is_touched_only_through_the_permission_checked_view() {
         "the engine must not commit process memories: the kernel maps every page"
     );
 
-    // The engine's accessors that read or write linear memory, or hand out a slice of it.
-    let accessors = [".data(", ".data_mut(", ".read(&", ".write(&mut", "data_and_store_mut"];
-    let mut vm_files = Vec::new();
-    collect_rs_files(&root.join("crates/vm/src"), &mut vm_files);
-    vm_files.sort();
-    for file in &vm_files {
+    // Every Wasmtime accessor that forms `&[u8]` or `&mut [u8]` over linear memory (`Memory::data`,
+    // `data_mut`, `data_and_store_mut`, `read`, `write`, `SharedMemory::*`) is banned everywhere in
+    // `crates/vm/src` (including `guest_mem.rs`!), `crates/hostmem`, and `crates/cwasm`.
+    let accessors = [
+        ".data(",
+        ".data_mut(",
+        ".read(&",
+        ".write(&mut",
+        "data_and_store_mut",
+        "SharedMemory::",
+    ];
+    let mut checked_files = Vec::new();
+    for dir in ["crates/vm/src", "crates/hostmem", "crates/cwasm"] {
+        collect_rs_files(&root.join(dir), &mut checked_files);
+    }
+    checked_files.sort();
+    for file in &checked_files {
         let rel = file.strip_prefix(&root).unwrap_or(file).to_string_lossy().replace('\\', "/");
-        if rel == "crates/vm/src/guest_mem.rs" {
-            continue;
-        }
-        for (idx, line) in read_text(file).lines().enumerate() {
-            let code = line.split("//").next().unwrap_or("");
+        // Strip line comments and collapse `newline + whitespace + '.'` so multiline method chains
+        // (`mem\n.data_mut(&mut store)`) are caught identically to single-line calls.
+        let stripped = read_text(file)
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or("").trim())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("\n.", ".");
+        assert!(
+            !stripped.contains("SliceGuestMem"),
+            "{rel}: `SliceGuestMem` is only for engine-free kernel unit tests, never real guest memory"
+        );
+        for (idx, code) in stripped.lines().enumerate() {
             for pat in accessors {
-                // `store.data()` and `caller.data()` return the `StoreData`, not memory.
-                let hit = code
-                    .match_indices(pat)
-                    .any(|(at, _)| !code.get(at.saturating_add(pat.len())..).is_some_and(|rest| rest.starts_with(')')));
+                // `store.data()` and `caller.data()` take zero arguments and return `&StoreData`.
+                let hit = code.match_indices(pat).any(|(at, _)| {
+                    !pat.starts_with(".data")
+                        || !code
+                            .get(at.saturating_add(pat.len())..)
+                            .is_some_and(|rest| rest.starts_with(')'))
+                });
                 assert!(
                     !hit,
-                    "{rel}:{}: `{pat}` touches guest memory without asking the permission table; use `ProcMem`",
+                    "{rel}:{}: `{pat}` forms a slice over guest memory (banned by M6-02 / I6); use `Reservation` / `ProcMem`",
                     idx.saturating_add(1)
                 );
             }
         }
     }
 
-    // `ProcMem` asks the table in the one function every copy goes through, never follows a
-    // pointer into the null page, and maps pages only by way of the reservation.
+    // Verify `crates/vm/tests` never calls `Memory::data`/`data_mut`/`read`/`write` either.
+    let mut vm_tests = Vec::new();
+    collect_rs_files(&root.join("crates/vm/tests"), &mut vm_tests);
+    vm_tests.sort();
+    for file in &vm_tests {
+        let rel = file.strip_prefix(&root).unwrap_or(file).to_string_lossy().replace('\\', "/");
+        if rel.contains("/tests/architecture_guards") {
+            continue;
+        }
+        let stripped = read_text(file)
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or("").trim())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("\n.", ".");
+        for pat in ["mem.data(", "memory.data(", "mem.data_mut(", "memory.data_mut(", "mem.read(", "memory.read(", "mem.write(", "memory.write(", "data_and_store_mut"] {
+            assert!(!stripped.contains(pat), "{rel}: `{pat}` uses a Wasmtime slice accessor on guest memory (M6-02)");
+        }
+    }
+
+    // `guest_mem.rs` never hands out a slice or reference into guest memory, refuses addresses in
+    // the null page, and delegates copies and atomics directly to `Reservation`.
     let guest_mem = read_text(&root.join("crates/vm/src/guest_mem.rs"));
-    let check = guest_mem
-        .find("fn check_access(")
-        .and_then(|at| guest_mem.get(at..))
-        .unwrap_or_else(|| panic!("ProcMem::check_access is missing"));
-    assert!(check.contains(".check_access(offset, len, required)"));
-    assert!(check.contains("addr < PAGE_SIZE"), "the kernel must refuse addresses in the null page");
-    for copy in ["fn read_into(", "fn write_bytes(", "pub(crate) fn is_zero(", "pub(crate) fn bytes("] {
-        let body = guest_mem
-            .find(copy)
-            .and_then(|at| guest_mem.get(at..))
-            .and_then(|rest| rest.split_once("\n    }\n").map(|(body, _)| body))
-            .unwrap_or_else(|| panic!("`{copy}` is missing from guest_mem.rs"));
-        let checked = body.find("checked_range(").or_else(|| body.find(".check_access("));
-        let touched = body.find(".data(").or_else(|| body.find(".data_mut("));
+    for forbidden_ret in ["-> &[u8]", "-> &mut [u8]", "-> &'a [u8]", "Option<&", "fn bytes("] {
         assert!(
-            matches!((checked, touched), (Some(c), Some(t)) if c < t),
-            "`{copy}` must ask the permission table before it touches the memory"
+            !guest_mem.contains(forbidden_ret),
+            "guest_mem.rs must never return a slice or reference into guest memory (`{forbidden_ret}`)"
         );
     }
+    let range_fn = guest_mem
+        .find("fn guest_range(")
+        .and_then(|at| guest_mem.get(at..))
+        .unwrap_or_else(|| panic!("guest_range is missing from guest_mem.rs"));
+    assert!(range_fn.contains("addr < PAGE_SIZE"), "the kernel must refuse addresses in the null page");
+    for (method, delegate) in [
+        ("fn read_into(", ".read_into(offset, dst)"),
+        ("fn write_bytes(", ".write_from(offset, src)"),
+        ("pub(crate) fn fetch_into(", ".fetch_into(offset, dst)"),
+        ("pub(crate) fn is_zero(", ".is_zero(offset, len)"),
+        ("fn atomic_load_u32(", ".atomic_load_u32(offset)"),
+        ("fn atomic_cmpxchg_u32(", ".atomic_cmpxchg_u32(offset, expected, desired)"),
+        ("pub(crate) fn atomic_cmpxchg_u64(", ".atomic_cmpxchg_u64(offset, expected, desired)"),
+    ] {
+        let body = guest_mem
+            .find(method)
+            .and_then(|at| guest_mem.get(at..))
+            .and_then(|rest| rest.split_once("\n    }\n").map(|(body, _)| body))
+            .unwrap_or_else(|| panic!("`{method}` is missing from guest_mem.rs"));
+        assert!(
+            body.contains(delegate),
+            "`{method}` in guest_mem.rs must delegate to `Reservation` (`{delegate}`)"
+        );
+    }
+
+    // `GuestBus::compare_exchange` uses real 32- and 64-bit atomic compare-exchange on `ProcMem`.
+    let bus_rs = read_text(&root.join("crates/vm/src/dyncall/bus.rs"));
+    assert!(
+        bus_rs.contains(".atomic_cmpxchg_u32(") && bus_rs.contains(".atomic_cmpxchg_u64("),
+        "dyncall GuestBus::compare_exchange must use ProcMem's real atomic compare-exchange (M6-02)"
+    );
 
     // The kernel crate reaches pages only through the two `GuestMem` operations, and the
     // syscalls that change the address space all mirror the change.

@@ -133,6 +133,16 @@ impl Mapping {
         unsafe { imp::map_shared(ptr, len, &file.handle, file_offset, access) }
     }
 
+    /// Validates an arbitrary byte range `[offset, offset + len)` inside this mapping and returns
+    /// its first byte, or `None` when `len == 0`.
+    pub(crate) fn byte_range(&self, offset: usize, len: usize) -> io::Result<Option<NonNull<u8>>> {
+        match offset.checked_add(len) {
+            Some(end) if end <= self.len => {}
+            _ => return Err(invalid("range is outside the mapping")),
+        }
+        Ok((len != 0).then(|| self.ptr_at(offset)))
+    }
+
     /// Validates a range and returns its first byte, or `None` when it is empty.
     fn sub_range(&self, offset: usize, len: usize) -> io::Result<Option<NonNull<u8>>> {
         let page = host_page_size();

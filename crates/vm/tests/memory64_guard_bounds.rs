@@ -264,13 +264,18 @@ fn guard_zone_clamping_shrinks_multi_field_struct_codegen_via_gvn_and_offset_fol
         mem_ty.build().unwrap_or_else(|e| panic!("build: {e:#}")),
     )
     .unwrap_or_else(|e| panic!("Memory::new: {e:#}"));
-    for i in 0_usize..16 {
-        let val = i64::try_from(i.saturating_add(1)).unwrap_or(0);
-        mem.write(&mut store, 0x100_usize.saturating_add(i.saturating_mul(8)), &val.to_le_bytes())
-            .unwrap_or_else(|e| panic!("mem.write: {e:#}"));
-    }
     let inst = Instance::new(&mut store, &fast_mod, &[Extern::Memory(mem)])
         .unwrap_or_else(|e| panic!("Instance::new: {e:#}"));
+    let store_off0 = inst
+        .get_typed_func::<(i64, i64), ()>(&mut store, "store_off0")
+        .unwrap_or_else(|e| panic!("store_off0: {e:#}"));
+    for i in 0_usize..16 {
+        let off = i64::try_from(0x100_usize.saturating_add(i.saturating_mul(8))).unwrap_or(0);
+        let val = i64::try_from(i.saturating_add(1)).unwrap_or(0);
+        store_off0
+            .call(&mut store, (off, val))
+            .unwrap_or_else(|e| panic!("store_off0: {e:#}"));
+    }
     let struct16_sum = inst
         .get_typed_func::<i64, i64>(&mut store, "struct16_sum")
         .unwrap_or_else(|e| panic!("struct16_sum: {e:#}"));

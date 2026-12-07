@@ -46,7 +46,7 @@ fn host_created_memories_come_from_the_creator() {
     assert_eq!(reservation.guard_before(), GUARD);
     assert_eq!(reservation.committed_bytes(), 2 * PAGE);
     assert_eq!(mem.data_size(&store), 2 * PAGE);
-    assert!(mem.data(&store).iter().all(|&b| b == 0));
+    assert_eq!(reservation.is_zero(0, 2 * PAGE).ok(), Some(true));
     assert_eq!(creator.registry().live_count(), 1);
     assert_eq!(creator.registry().reserved_bytes(), RESERVATION as u64);
 }
@@ -63,15 +63,21 @@ fn growing_commits_zeroed_pages_and_keeps_the_base() {
         .lookup(base)
         .unwrap_or_else(|| panic!("memory is not a reservation"));
 
-    mem.write(&mut store, PAGE - 4, &[1, 2, 3, 4])
+    reservation
+        .write_from(PAGE - 4, &[1, 2, 3, 4])
         .unwrap_or_else(|e| panic!("write: {e}"));
     assert_eq!(mem.grow(&mut store, 3).ok(), Some(1));
     assert_eq!(mem.data_ptr(&store), base, "a reservation never moves");
     assert_eq!(mem.data_size(&store), 4 * PAGE);
     assert_eq!(reservation.committed_bytes(), 4 * PAGE);
-    assert_eq!(mem.data(&store).get(PAGE - 4..PAGE), Some(&[1_u8, 2, 3, 4][..]));
-    assert!(mem.data(&store).get(PAGE..).is_some_and(|new| new.iter().all(|&b| b == 0)));
-    mem.write(&mut store, 4 * PAGE - 1, &[9])
+    let mut kept_bytes = [0_u8; 4];
+    reservation
+        .read_into(PAGE - 4, &mut kept_bytes)
+        .unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(kept_bytes, [1, 2, 3, 4]);
+    assert_eq!(reservation.is_zero(PAGE, 3 * PAGE).ok(), Some(true));
+    reservation
+        .write_from(4 * PAGE - 1, &[9])
         .unwrap_or_else(|e| panic!("write to the last byte: {e}"));
 
     for (offset, expected) in [
@@ -136,10 +142,19 @@ fn stores_on_other_threads_get_their_own_reservations() {
             std::thread::spawn(move || {
                 let mut store = Store::new(&engine, ());
                 let mem = memory(&mut store, 1);
-                mem.write(&mut store, 0, &[i]).unwrap_or_else(|e| panic!("write: {e}"));
+                let reservation = creator
+                    .registry()
+                    .lookup(mem.data_ptr(&store))
+                    .unwrap_or_else(|| panic!("memory is not a reservation"));
+                reservation
+                    .write_from(0, &[i])
+                    .unwrap_or_else(|e| panic!("write: {e}"));
                 assert_eq!(mem.grow(&mut store, 1).ok(), Some(1));
-                assert!(creator.registry().lookup(mem.data_ptr(&store)).is_some());
-                assert_eq!(mem.data(&store).first(), Some(&i));
+                let mut first = [0_u8; 1];
+                reservation
+                    .read_into(0, &mut first)
+                    .unwrap_or_else(|e| panic!("read: {e}"));
+                assert_eq!(first, [i]);
             })
         })
         .collect();

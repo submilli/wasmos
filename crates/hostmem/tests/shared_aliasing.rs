@@ -76,32 +76,32 @@ mod unix_tests {
         // Writes in A's shared mapping appear immediately in B's shared mapping, and vice versa.
         let msg_a = b"hello from process A across page boundary!";
         let cross_off = PAGE - 8;
-        mem_a
-            .write(&mut store_a, 2 * PAGE + cross_off, msg_a)
+        res_a
+            .write_from(2 * PAGE + cross_off, msg_a)
             .unwrap_or_else(|e| panic!("write shared A: {e}"));
         let mut seen_b = vec![0_u8; msg_a.len()];
-        mem_b
-            .read(&store_b, 5 * PAGE + cross_off, &mut seen_b)
+        res_b
+            .read_into(5 * PAGE + cross_off, &mut seen_b)
             .unwrap_or_else(|e| panic!("read shared B: {e}"));
         assert_eq!(seen_b, msg_a);
 
         let msg_b = b"reply from process B";
-        mem_b
-            .write(&mut store_b, 6 * PAGE + 256, msg_b)
+        res_b
+            .write_from(6 * PAGE + 256, msg_b)
             .unwrap_or_else(|e| panic!("write shared B: {e}"));
         let mut seen_a = vec![0_u8; msg_b.len()];
-        mem_a
-            .read(&store_a, 3 * PAGE + 256, &mut seen_a)
+        res_a
+            .read_into(3 * PAGE + 256, &mut seen_a)
             .unwrap_or_else(|e| panic!("read shared A: {e}"));
         assert_eq!(seen_a, msg_b);
 
         // Private pages never alias.
-        mem_a
-            .write(&mut store_a, PAGE + 16, &[0xAA, 0xBB, 0xCC, 0xDD])
+        res_a
+            .write_from(PAGE + 16, &[0xAA, 0xBB, 0xCC, 0xDD])
             .unwrap_or_else(|e| panic!("write priv A: {e}"));
         let mut priv_b = [0_u8; 4];
-        mem_b
-            .read(&store_b, PAGE + 16, &mut priv_b)
+        res_b
+            .read_into(PAGE + 16, &mut priv_b)
             .unwrap_or_else(|e| panic!("read priv B: {e}"));
         assert_eq!(priv_b, [0, 0, 0, 0]);
 
@@ -119,12 +119,12 @@ mod unix_tests {
         res_a
             .map_shared(4 * PAGE, PAGE, &shm, 2 * PAGE, Access::Read)
             .unwrap_or_else(|e| panic!("map_shared A tail: {e}"));
-        mem_b
-            .write(&mut store_b, 7 * PAGE + 4, &[1, 3, 5, 7])
+        res_b
+            .write_from(7 * PAGE + 4, &[1, 3, 5, 7])
             .unwrap_or_else(|e| panic!("write tail B: {e}"));
         let mut tail_a = [0_u8; 4];
-        mem_a
-            .read(&store_a, 4 * PAGE + 4, &mut tail_a)
+        res_a
+            .read_into(4 * PAGE + 4, &mut tail_a)
             .unwrap_or_else(|e| panic!("read tail A: {e}"));
         assert_eq!(tail_a, [1, 3, 5, 7]);
         assert!(res_a.check_access(4 * PAGE, PAGE, Access::ReadWrite).is_err());
@@ -137,8 +137,8 @@ mod unix_tests {
         assert_eq!(res_a.shared_bytes(), 0);
         assert_eq!(shm.mapped_bytes(), 3 * PAGE);
         let mut still_in_b = vec![0_u8; msg_a.len()];
-        mem_b
-            .read(&store_b, 5 * PAGE + cross_off, &mut still_in_b)
+        res_b
+            .read_into(5 * PAGE + cross_off, &mut still_in_b)
             .unwrap_or_else(|e| panic!("read B after A unmap: {e}"));
         assert_eq!(still_in_b, msg_a);
 

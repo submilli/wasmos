@@ -46,7 +46,10 @@ use wasmos_rv64::{Cpu, Event, Fault, run_cached};
 use wasmtime::{Caller, Func, FuncType, Store, Table, Val, ValType};
 
 use self::bridge::{SP, Scalar, Signature};
+#[cfg(not(test))]
 use self::bus::GuestBus;
+#[cfg(test)]
+pub(crate) use self::bus::GuestBus;
 use self::fork::Exit;
 use self::record::Pending;
 use crate::epoch::HostYieldOutcome;

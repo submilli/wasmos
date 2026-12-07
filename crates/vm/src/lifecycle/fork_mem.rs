@@ -75,15 +75,19 @@ fn copy_run(
     (addr, len): (u64, u64),
     may_be_touched_by_instantiation: &impl Fn(u64) -> bool,
 ) -> Result<(), Errno> {
+    let mut chunk = [0_u8; 4096];
+    let step = u64::try_from(chunk.len()).unwrap_or(4096);
     let mut page_addr = addr;
     let end = addr.saturating_add(len);
     while page_addr < end {
-        let start = usize::try_from(page_addr).map_err(|_| Errno::Efault)?;
-        let page_end = usize::try_from(page_addr.saturating_add(WASM_PAGE_SIZE))
-            .map_err(|_| Errno::Efault)?;
-        let src = parent.bytes(start, page_end).ok_or(Errno::Efault)?;
-        if src.iter().any(|&b| b != 0) {
-            child.write_bytes(page_addr, src)?;
+        if !parent.is_zero(page_addr, WASM_PAGE_SIZE)? {
+            let mut off = 0_u64;
+            while off < WASM_PAGE_SIZE {
+                let at = page_addr.saturating_add(off);
+                parent.read_into(at, &mut chunk)?;
+                child.write_bytes(at, &chunk)?;
+                off = off.saturating_add(step);
+            }
         } else if may_be_touched_by_instantiation(page_addr / WASM_PAGE_SIZE)
             && !child.is_zero(page_addr, WASM_PAGE_SIZE)?
         {

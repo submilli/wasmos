@@ -7,7 +7,7 @@
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::access::{
     Access, PERM_COMMITTED, PERM_EXEC, PERM_READ, PERM_SHARED, PERM_WRITE, PageState,
@@ -45,10 +45,12 @@ const OCCUPIED_BITS: u8 = PERM_COMMITTED | PERM_SHARED;
 pub struct Reservation {
     layout: Layout,
     backing: Backing,
-    /// Serialises `commit`, `protect`, `decommit`, `map_shared` and `unmap_shared`, so a table
-    /// update and its host call are atomic with respect to other writers, and records live
+    /// Serialises `commit`, `protect`, `decommit`, `map_shared`, `unmap_shared` and `set_exec`
+    /// (write lock) against each other and against race-tolerant data copies and atomic word
+    /// operations (read lock), so page access cannot be removed between a table check and a copy,
+    /// while concurrent copies and atomic operations proceed in parallel. Also records live
     /// shared-object intervals mapped inside this reservation.
-    writer: Mutex<SharedMap>,
+    writer: RwLock<SharedMap>,
     committed_pages: AtomicUsize,
     shared_pages: AtomicUsize,
     committed_high_water_pages: AtomicUsize,
@@ -89,7 +91,7 @@ impl Reservation {
         Ok(Self {
             layout,
             backing,
-            writer: Mutex::new(SharedMap::default()),
+            writer: RwLock::new(SharedMap::default()),
             committed_pages: AtomicUsize::new(0),
             shared_pages: AtomicUsize::new(0),
             committed_high_water_pages: AtomicUsize::new(0),
@@ -430,8 +432,20 @@ impl Reservation {
         })
     }
 
-    fn lock_writer(&self) -> MutexGuard<'_, SharedMap> {
-        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(crate) const fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub(crate) const fn backing(&self) -> &Backing {
+        &self.backing
+    }
+
+    pub(crate) fn lock_reader(&self) -> RwLockReadGuard<'_, SharedMap> {
+        self.writer.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_writer(&self) -> RwLockWriteGuard<'_, SharedMap> {
+        self.writer.write().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
