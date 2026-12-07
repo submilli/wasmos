@@ -37,7 +37,7 @@ pub fn sys_mknodat(
             S_IFIFO | S_IFSOCK => Err(Errno::Eopnotsupp),
             S_IFCHR | S_IFBLK => Err(Errno::Eperm),
             0 | S_IFREG => {
-                binds.ensure_file(&norm, false, true)?;
+                binds.ensure_file(&norm, eff_mode, false, true)?;
                 Ok(HostFsResult::OpenBind { norm_path: norm, is_dir: false, ino: 0, created: true })
             }
             _ => Err(Errno::Einval),

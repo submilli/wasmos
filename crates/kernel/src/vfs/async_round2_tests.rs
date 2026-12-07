@@ -99,14 +99,14 @@ impl HostFs for Round2MockFs {
 
     fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
         if self.symlinks.lock().ok().is_some_and(|s| s.contains_key(path)) {
-            return Ok(HostMetadata { kind: HostEntryKind::Symlink, len: 4, mtime_sec: 1, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0 });
+            return Ok(HostMetadata { kind: HostEntryKind::Symlink, len: 4, mtime_sec: 1, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755 });
         }
         if self.dirs.lock().ok().is_some_and(|d| d.contains(path)) {
             return Ok(HostMetadata {
                 kind: HostEntryKind::Dir,
                 len: 4096,
                 mtime_sec: 1,
-                mtime_nsec: 0, dev: 0, ino: 0, nlink: 0,
+                mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755,
             });
         }
         let files = self.files.lock().map_err(|_| Errno::Eio)?;
@@ -117,7 +117,7 @@ impl HostFs for Round2MockFs {
             kind: HostEntryKind::File,
             len: u64::try_from(data.len()).unwrap_or(0),
             mtime_sec: 1,
-            mtime_nsec: 0, dev: 0, ino: 0, nlink: 0,
+            mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755,
         })
     }
 
@@ -195,6 +195,11 @@ impl HostFs for Round2MockFs {
             d.insert(path.to_path_buf());
         }
         Ok(())
+    }
+
+    /// Keeps no modes: a `chmod` of something that exists succeeds and changes nothing.
+    fn set_mode(&self, path: &Path, _mode: u32) -> Result<(), Errno> {
+        self.symlink_metadata(path).map(drop)
     }
 
     fn unlink(&self, path: &Path, remove_dir: bool) -> Result<(), Errno> {

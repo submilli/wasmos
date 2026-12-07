@@ -12,6 +12,8 @@ pub use super::bind::{BindMount, ResolvedBind, resolve_in_bind};
 
 #[path = "host_fs_io.rs"]
 mod io;
+#[path = "host_fs_mode.rs"]
+mod mode;
 use super::overlay::RenameMode;
 use io::{
     classify_file_type, io_to_errno, metadata_to_host, read_all_file, read_at_file, write_at_file,
@@ -30,6 +32,7 @@ pub enum HostEntryKind {
 ///
 /// `dev`, `ino` and `nlink` are the host's identity of the entry; a backend that cannot tell
 /// leaves `ino` at 0, and the bind table then makes up an inode number from the guest path.
+/// `mode` is the host's permission bits (`st_mode & 0o7777`); the file type is `kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostMetadata {
     pub kind: HostEntryKind,
@@ -39,6 +42,7 @@ pub struct HostMetadata {
     pub dev: u64,
     pub ino: u64,
     pub nlink: u64,
+    pub mode: u32,
 }
 
 impl HostMetadata {
@@ -90,7 +94,23 @@ pub trait HostFs: Send + Sync {
         max_end: u64,
     ) -> Result<(usize, u64), Errno>;
     fn truncate(&self, path: &Path, length: u64) -> Result<(), Errno>;
+    /// Creates the directory `path` with exactly `mode`, whatever the host's umask.
     fn mkdir(&self, path: &Path, mode: u32) -> Result<(), Errno>;
+    /// Creates `path` as a new empty file with exactly `mode`, whatever the host's umask;
+    /// `EEXIST` if anything is there. The default, for backends that keep no modes, ignores
+    /// `mode`.
+    fn create_file(&self, path: &Path, _mode: u32) -> Result<(), Errno> {
+        if self.symlink_metadata(path).is_ok() {
+            return Err(Errno::Eexist);
+        }
+        self.create_empty(path)
+    }
+    /// Sets the permission bits of `path` to `mode` (`chmod`), refusing a final symlink
+    /// (`ELOOP`). The kernel has already cleared what the host must not get. The default, for
+    /// backends that keep no modes, refuses with `EPERM`.
+    fn set_mode(&self, _path: &Path, _mode: u32) -> Result<(), Errno> {
+        Err(Errno::Eperm)
+    }
     fn unlink(&self, path: &Path, remove_dir: bool) -> Result<(), Errno>;
     fn rename(&self, from: &Path, to: &Path) -> Result<(), Errno>;
     /// `rename` with `renameat2` semantics: [`RenameMode::NoReplace`] fails with `EEXIST` if
@@ -192,11 +212,22 @@ impl HostFs for StdHostFs {
 
     fn create_empty(&self, path: &Path) -> Result<(), Errno> {
         reject_final_symlink(path)?;
-        fs::write(path, b"").map_err(io_to_errno)
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        mode::overriding(path, 0o200, || opts.open(path)).map(drop)
     }
 
-    fn mkdir(&self, path: &Path, _mode: u32) -> Result<(), Errno> {
-        fs::create_dir(path).map_err(io_to_errno)
+    fn mkdir(&self, path: &Path, mode: u32) -> Result<(), Errno> {
+        mode::mkdir(path, mode)
+    }
+
+    fn create_file(&self, path: &Path, mode: u32) -> Result<(), Errno> {
+        mode::create_file(path, mode)
+    }
+
+    fn set_mode(&self, path: &Path, mode: u32) -> Result<(), Errno> {
+        reject_final_symlink(path)?;
+        mode::set_mode(path, mode)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), Errno> {
@@ -226,7 +257,7 @@ impl HostFs for StdHostFs {
 
     fn open_read(&self, path: &Path) -> Result<Option<Box<dyn HostFile>>, Errno> {
         reject_final_symlink(path)?;
-        let f = fs::File::open(path).map_err(io_to_errno)?;
+        let f = mode::overriding(path, 0o400, || fs::File::open(path))?;
         Ok(Some(Box::new(StdHostFile(f))))
     }
 
@@ -239,19 +270,19 @@ impl HostFs for StdHostFs {
         } else {
             opts.write(true);
         }
-        let f = opts.open(path).map_err(io_to_errno)?;
+        let f = mode::overriding(path, 0o200, || opts.open(path))?;
         Ok(Some(Box::new(StdHostFile(f))))
     }
 
     fn read_all(&self, path: &Path, max_bytes: u64) -> Result<Vec<u8>, Errno> {
         reject_final_symlink(path)?;
-        let mut f = fs::File::open(path).map_err(io_to_errno)?;
+        let mut f = mode::overriding(path, 0o400, || fs::File::open(path))?;
         read_all_file(&mut f, max_bytes)
     }
 
     fn read_at(&self, path: &Path, offset: u64, max_len: usize) -> Result<Vec<u8>, Errno> {
         reject_final_symlink(path)?;
-        let mut f = fs::File::open(path).map_err(io_to_errno)?;
+        let mut f = mode::overriding(path, 0o400, || fs::File::open(path))?;
         read_at_file(&mut f, offset, max_len)
     }
 
@@ -271,16 +302,16 @@ impl HostFs for StdHostFs {
         } else {
             opts.write(true);
         }
-        let mut f = opts.open(path).map_err(io_to_errno)?;
+        let mut f = mode::overriding(path, 0o200, || opts.open(path))?;
         write_at_file(&mut f, offset, data, append, max_end)
     }
 
     fn truncate(&self, path: &Path, length: u64) -> Result<(), Errno> {
         reject_final_symlink(path)?;
-        fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .and_then(|f| f.set_len(length))
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true);
+        mode::overriding(path, 0o200, || opts.open(path))?
+            .set_len(length)
             .map_err(io_to_errno)
     }
 
@@ -308,7 +339,7 @@ impl HostFs for StdHostFs {
     fn readdir(&self, path: &Path) -> Result<Vec<(String, HostEntryKind)>, Errno> {
         reject_final_symlink(path)?;
         let mut out = Vec::new();
-        for item in fs::read_dir(path).map_err(io_to_errno)?.flatten() {
+        for item in mode::overriding(path, 0o500, || fs::read_dir(path))?.flatten() {
             let name = item.file_name().to_string_lossy().into_owned();
             out.push((name, item.file_type().map_or(HostEntryKind::Other, classify_file_type)));
         }
@@ -325,7 +356,7 @@ impl HostFs for StdHostFs {
         entry_overhead: u64,
     ) -> Result<(Vec<(String, HostEntryKind)>, bool), Errno> {
         reject_final_symlink(path)?;
-        let rd = fs::read_dir(path).map_err(io_to_errno)?;
+        let rd = mode::overriding(path, 0o500, || fs::read_dir(path))?;
         if max_entries == 0 {
             return Ok((Vec::new(), false));
         }

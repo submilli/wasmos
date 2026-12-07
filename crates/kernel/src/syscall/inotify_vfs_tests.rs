@@ -108,7 +108,7 @@ fn watched_file(h: &mut SyscallHarness, dir: &str) {
     let fd = init(h);
     let fw = watch(h, fd, &path, IN_ALL_EVENTS);
     let p = h.alloc_cstr(&path);
-    assert_eq!(h.call(|c| sys_fchmodat(c, AT_FDCWD, p, 0o600)), SyscallOutcome::ok(0));
+    assert_eq!(h.call(|c| sys_fchmodat(c, AT_FDCWD, p, 0o600, 0)), SyscallOutcome::ok(0));
     assert_eq!(h.call(|c| sys_truncate(c, p, 3)), SyscallOutcome::ok(0));
     let r = open(h, &path, O_RDONLY);
     let buf = h.alloc(16);

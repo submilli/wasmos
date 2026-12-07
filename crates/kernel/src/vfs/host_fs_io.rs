@@ -58,6 +58,7 @@ pub(super) fn metadata_to_host(meta: &fs::Metadata) -> HostMetadata {
         dev,
         ino,
         nlink,
+        mode: super::mode::perm_bits(meta),
     }
 }
 

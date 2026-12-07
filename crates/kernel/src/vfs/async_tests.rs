@@ -96,7 +96,7 @@ impl HostFs for GateHostFs {
                 kind: HostEntryKind::Dir,
                 len: 0,
                 mtime_sec: 1_700_000_000,
-                mtime_nsec: 0, dev: 0, ino: 0, nlink: 0,
+                mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755,
             });
         }
         if let Some(len) = self
@@ -109,7 +109,7 @@ impl HostFs for GateHostFs {
                 kind: HostEntryKind::File,
                 len,
                 mtime_sec: 1_700_000_000,
-                mtime_nsec: 0, dev: 0, ino: 0, nlink: 0,
+                mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755,
             });
         }
         Err(Errno::Enoent)

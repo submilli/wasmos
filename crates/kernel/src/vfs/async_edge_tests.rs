@@ -103,7 +103,7 @@ impl HostFs for EdgeHostFs {
 
     fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
         self.stat_calls.fetch_add(1, Ordering::Relaxed);
-        let meta = |kind, len| HostMetadata { kind, len, mtime_sec: 1_700_000_000, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0 };
+        let meta = |kind, len| HostMetadata { kind, len, mtime_sec: 1_700_000_000, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755 };
         if self.links.lock().is_ok_and(|l| l.contains_key(path)) {
             return Ok(meta(HostEntryKind::Symlink, 0));
         }

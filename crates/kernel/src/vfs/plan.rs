@@ -12,7 +12,7 @@ use wasmos_abi::wire::{DirEntry, KStat};
 
 use super::Vfs;
 use super::async_op::{BindPathPlan, BindWalkResult, HostFsResult, PathPlan, PathSeg};
-use super::bind::{BindTable, ResolvedBind};
+use super::bind::{BindTable, ResolvedBind, host_mode};
 use super::dev_proc::{DevFs, ProcFs, ProcNode, ProcView};
 use super::path::{MAX_SYMLINKS, can_ascend_parent, join_clean};
 use super::resolve_scope::{absolute_root, parent_stays};
@@ -21,8 +21,9 @@ use crate::budget::BudgetGuard;
 
 impl BindTable {
     /// Executes a bind-mount `openat` on an already-resolved `norm` path, validating directory
-    /// and write/read-only invariants strictly before any `O_TRUNC` truncation.
-    pub fn open_resolved(&self, norm: String, flags: i32) -> Result<HostFsResult, Errno> {
+    /// and write/read-only invariants strictly before any `O_TRUNC` truncation. A file it
+    /// creates gets `mode`, already masked by the caller's umask.
+    pub fn open_resolved(&self, norm: String, flags: i32, mode: u32) -> Result<HostFsResult, Errno> {
         let creat = (flags & O_CREAT) != 0;
         let _ns_w = creat.then(|| self.ns_write_for(&norm));
         let _ns_r = (!creat).then(|| self.ns_read_for(&norm));
@@ -55,7 +56,7 @@ impl BindTable {
         {
             return Err(Errno::Eexist);
         }
-        let created = creat && !must_dir && self.ensure_file_inner(&norm, trunc && wants_write, excl)?;
+        let created = creat && !must_dir && self.ensure_file_inner(&norm, mode, trunc && wants_write, excl)?;
         let b = self.resolve_following_inner(&norm)?.ok_or(Errno::Enoent)?;
         let st = self.stat_inner(&b.guest_path, &b)?;
         let is_dir = (st.mode & S_IFMT) == S_IFDIR;
@@ -87,11 +88,12 @@ impl BindTable {
     pub(crate) fn ensure_file(
         &self,
         norm_path: &str,
+        mode: u32,
         truncate: bool,
         exclusive: bool,
     ) -> Result<(), Errno> {
         let _ns = self.ns_write_for(norm_path);
-        self.ensure_file_inner(norm_path, truncate, exclusive).map(|_| ())
+        self.ensure_file_inner(norm_path, mode, truncate, exclusive).map(|_| ())
     }
 
     pub fn write_path_at(
@@ -175,23 +177,6 @@ impl BindTable {
         self.truncate_inner(&b, length)
     }
 
-    pub fn chmod_path(&self, norm_path: &str, follow: bool) -> Result<(), Errno> {
-        let _ns = self.ns_read_for(norm_path);
-        let b = if follow {
-            self.resolve_following_inner(norm_path)?
-        } else {
-            self.resolve_nofollow_inner(norm_path)?
-        }
-        .ok_or(Errno::Enoent)?;
-        if b.read_only {
-            return Err(Errno::Erofs);
-        }
-        if b.synthetic_dir {
-            return Ok(());
-        }
-        self.host_fs.symlink_metadata(&b.host_path).map(|_| ())
-    }
-
     pub fn mkdir_path(&self, norm_path: &str, mode: u32) -> Result<(), Errno> {
         let _ns = self.ns_write_for(norm_path);
         let b = self.resolve_nofollow_inner(norm_path)?.ok_or(Errno::Enoent)?;
@@ -204,7 +189,7 @@ impl BindTable {
         if b.read_only {
             return Err(Errno::Erofs);
         }
-        self.host_fs.mkdir(&b.host_path, mode)
+        self.host_fs.mkdir(&b.host_path, host_mode(mode, true))
     }
 
     pub fn unlink_path(&self, norm_path: &str, remove_dir: bool) -> Result<(), Errno> {

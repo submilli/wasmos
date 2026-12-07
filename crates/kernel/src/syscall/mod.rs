@@ -48,6 +48,8 @@ mod inotify_tests;
 #[cfg(test)]
 mod inotify_vfs_tests;
 #[cfg(test)]
+mod fs_bind_mode_tests;
+#[cfg(test)]
 mod openat2_tests;
 #[cfg(test)]
 mod riscv_flags_tests;

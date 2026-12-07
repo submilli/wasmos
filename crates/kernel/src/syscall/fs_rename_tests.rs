@@ -189,6 +189,8 @@ impl HostFs for PlainRenameHost {
     }
     fn truncate(&self, p: &Path, len: u64) -> Result<(), Errno> { self.0.truncate(p, len) }
     fn mkdir(&self, p: &Path, mode: u32) -> Result<(), Errno> { self.0.mkdir(p, mode) }
+    fn create_file(&self, p: &Path, mode: u32) -> Result<(), Errno> { self.0.create_file(p, mode) }
+    fn set_mode(&self, p: &Path, mode: u32) -> Result<(), Errno> { self.0.set_mode(p, mode) }
     fn unlink(&self, p: &Path, dir: bool) -> Result<(), Errno> { self.0.unlink(p, dir) }
     fn rename(&self, from: &Path, to: &Path) -> Result<(), Errno> { self.0.rename(from, to) }
     fn hard_link(&self, s: &Path, d: &Path) -> Result<(), Errno> { self.0.hard_link(s, d) }

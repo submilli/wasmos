@@ -276,7 +276,7 @@ impl Vfs {
         }
         check_ro_synth_write(norm_path)?;
         if self.binds.matches(norm_path) {
-            return self.binds.ensure_file(norm_path, truncate, exclusive);
+            return self.binds.ensure_file(norm_path, mode, truncate, exclusive);
         }
         if self.is_dev_node(norm_path) {
             if exclusive {
@@ -425,7 +425,7 @@ impl Vfs {
     pub fn chmod(&mut self, norm_path: &str, new_mode: u32) -> Result<(), Errno> {
         check_ro_synth_write(norm_path)?;
         if self.binds.matches(norm_path) {
-            return self.binds.chmod_path(norm_path, true);
+            return self.binds.chmod_path(norm_path, new_mode, true);
         }
         if self.is_dev_node(norm_path) {
             return Ok(());
@@ -441,7 +441,7 @@ impl Vfs {
     ) -> Result<(), Errno> {
         check_ro_synth_write(norm_path)?;
         if self.binds.matches(norm_path) {
-            return self.binds.chmod_path(norm_path, false);
+            return self.binds.touch_path(norm_path, false);
         }
         if self.is_dev_node(norm_path) {
             return Ok(());

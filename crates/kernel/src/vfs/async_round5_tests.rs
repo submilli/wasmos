@@ -135,7 +135,7 @@ fn bind_post_plan_ops_enforce_nested_ro_and_proc_dev_boundaries() {
     };
     assert_eq!(binds.write_path_at("/mnt/work", 0, b"PWN", false, 1 << 20), Err(Errno::Erofs));
     assert_eq!(
-        binds.open_resolved("/mnt/work".to_string(), O_WRONLY | O_TRUNC).err(),
+        binds.open_resolved("/mnt/work".to_string(), O_WRONLY | O_TRUNC, 0o644).err(),
         Some(Errno::Erofs)
     );
     assert_eq!(binds.truncate_path("/mnt/work", 0), Err(Errno::Erofs));
@@ -379,6 +379,8 @@ impl HostFs for GatedOpenFs {
     }
     fn truncate(&self, p: &Path, l: u64) -> Result<(), Errno> { StdHostFs.truncate(p, l) }
     fn mkdir(&self, p: &Path, m: u32) -> Result<(), Errno> { StdHostFs.mkdir(p, m) }
+    fn create_file(&self, p: &Path, m: u32) -> Result<(), Errno> { StdHostFs.create_file(p, m) }
+    fn set_mode(&self, p: &Path, m: u32) -> Result<(), Errno> { StdHostFs.set_mode(p, m) }
     fn unlink(&self, p: &Path, r: bool) -> Result<(), Errno> { StdHostFs.unlink(p, r) }
     fn rename(&self, f: &Path, t: &Path) -> Result<(), Errno> { StdHostFs.rename(f, t) }
     fn hard_link(&self, s: &Path, d: &Path) -> Result<(), Errno> { StdHostFs.hard_link(s, d) }

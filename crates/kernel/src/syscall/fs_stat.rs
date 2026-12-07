@@ -240,7 +240,7 @@ pub fn sys_utimensat(
             }
         };
         if ctx.kernel.vfs.is_bind_path(&path) {
-            let out = dispatch_bind_unit(ctx, (ofd_id, &path.clone(), FsChange::Attrib), move |binds| binds.chmod_path(&path, false));
+            let out = dispatch_bind_unit(ctx, (ofd_id, &path.clone(), FsChange::Attrib), move |binds| binds.touch_path(&path, false));
             if out != SyscallOutcome::Block {
                 ctx.kernel.clear_fs_async_tid(ctx.tid);
             }
@@ -255,7 +255,7 @@ pub fn sys_utimensat(
         ctx,
         (dirfd, path_ptr, follow),
         FsChange::Attrib,
-        |binds, norm| binds.chmod_path(norm, false),
+        |binds, norm| binds.touch_path(norm, false),
         move |c, norm, _| {
             c.kernel.vfs.set_times(norm, new_atime, new_mtime)?;
             Ok(0)

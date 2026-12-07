@@ -40,7 +40,7 @@ fn mkdir_chdir_fchdir_getcwd_open_stat_and_getdents_roundtrip() {
     assert_eq!(h.call(|c| sys_fchdir(c, 3)), SyscallOutcome::err(Errno::Enotdir));
     assert_eq!(h.call(|c| sys_ftruncate(c, 3, 128)), SyscallOutcome::ok(0));
     assert_eq!(h.call(|c| sys_fchmod(c, 3, 0o755)), SyscallOutcome::ok(0));
-    assert_eq!(h.call(|c| sys_fchmodat(c, AT_FDCWD, note_p, 0o755)), SyscallOutcome::ok(0));
+    assert_eq!(h.call(|c| sys_fchmodat(c, AT_FDCWD, note_p, 0o755, 0)), SyscallOutcome::ok(0));
     assert_eq!(h.call(|c| sys_faccessat(c, AT_FDCWD, note_p, 1, 0)), SyscallOutcome::ok(0));
 
     let stat_buf = h.alloc(128);

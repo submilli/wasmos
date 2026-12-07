@@ -106,6 +106,10 @@ pub(super) fn open_resolve(
         }
         return out;
     }
+    let eff_mode = match ctx.kernel.active_proc() {
+        Ok(p) => u32::try_from(mode & 0o7777).unwrap_or(0o666) & !p.umask,
+        Err(e) => return SyscallOutcome::err(e),
+    };
     if let Err(e) = ctx.kernel.reserve_open_fd(ctx.tid) {
         return SyscallOutcome::err(e);
     }
@@ -119,7 +123,7 @@ pub(super) fn open_resolve(
         ctx,
         (dirfd, path_ptr, resolve),
         !nofollow && !(creat && excl),
-        move |binds, norm| binds.open_resolved(norm, flags),
+        move |binds, norm| binds.open_resolved(norm, flags, eff_mode),
         |_c, norm, _view| Ok(HostFsResult::Resolved(norm)),
     );
     let norm = match step {
@@ -173,8 +177,6 @@ pub(super) fn open_resolve(
                 return Err(Errno::Eexist);
             }
         } else if creat {
-            let umask = ctx.kernel.active_proc()?.umask;
-            let eff_mode = u32::try_from(mode & 0o7777).unwrap_or(0o666) & !umask;
             ctx.kernel.vfs.ensure_file(&norm, eff_mode, trunc && wants_write, excl)?;
         }
 

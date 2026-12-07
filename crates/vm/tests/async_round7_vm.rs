@@ -43,7 +43,7 @@ impl HostFs for FastMemFs {
                 kind: HostEntryKind::Dir,
                 len: 0,
                 mtime_sec: 1_700_000_000,
-                mtime_nsec: 0, dev: 0, ino: 0, nlink: 0,
+                mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755,
             });
         }
         let g = self.files.lock().map_err(|_| Errno::Eio)?;
@@ -52,7 +52,7 @@ impl HostFs for FastMemFs {
             kind: HostEntryKind::File,
             len: u64::try_from(data.len()).unwrap_or(0),
             mtime_sec: 1_700_000_000,
-            mtime_nsec: 0, dev: 0, ino: 0, nlink: 0,
+            mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755,
         })
     }
 

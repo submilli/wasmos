@@ -13,11 +13,18 @@ use wasmos_abi::wire::KStat;
 
 use super::bind_hidden::HiddenNames;
 pub use super::bind_walk::resolve_in_bind;
+pub use mode::host_mode;
 use super::dev_proc::{DevFs, ProcFs};
 use super::host_fs::{HostEntryKind, HostFs};
 use super::path::hash_ino;
 use super::sysfs::SysFs;
 use crate::budget::{BudgetGuard, MemoryBudget};
+
+#[cfg(test)]
+#[path = "mem_host_fs.rs"]
+pub(crate) mod mem_host_fs;
+#[path = "bind_mode.rs"]
+mod mode;
 
 /// Host bind mount (`-v /host:/guest[:ro]`).
 #[derive(Clone, Debug)]
@@ -208,9 +215,9 @@ impl BindTable {
         }
         let meta = self.host_fs.symlink_metadata(&b.host_path)?;
         let mode = match meta.kind {
-            HostEntryKind::Dir => S_IFDIR | 0o755,
+            HostEntryKind::Dir => S_IFDIR | (meta.mode & 0o7777),
             HostEntryKind::Symlink => S_IFLNK | 0o777,
-            HostEntryKind::File | HostEntryKind::Other => S_IFREG | 0o755,
+            HostEntryKind::File | HostEntryKind::Other => S_IFREG | (meta.mode & 0o7777),
         };
         let mut st = KStat::synthetic(hash_ino(norm_path), mode, meta.len, 0, meta.mtime_sec);
         st.atime_nsec = meta.mtime_nsec;
@@ -309,9 +316,12 @@ impl BindTable {
         Ok((data, guard))
     }
 
+    /// Opens `norm_path` with `O_CREAT`, creating it with `mode` (already masked by the
+    /// caller's umask) when it is missing: `Ok(true)` when this call created it.
     pub(crate) fn ensure_file_inner(
         &self,
         norm_path: &str,
+        mode: u32,
         truncate: bool,
         exclusive: bool,
     ) -> Result<bool, Errno> {
@@ -339,7 +349,16 @@ impl BindTable {
             Ok(_) if exclusive => Err(Errno::Eexist),
             Ok(_) if truncate => check_rw().and_then(|()| self.host_fs.create_empty(&b.host_path)).map(|()| false),
             Ok(_) => Ok(false),
-            Err(Errno::Enoent) => check_rw().and_then(|()| self.host_fs.create_empty(&b.host_path)).map(|()| true),
+            Err(Errno::Enoent) => {
+                check_rw()?;
+                match self.host_fs.create_file(&b.host_path, host_mode(mode, false)) {
+                    Ok(()) => Ok(true),
+                    // Another creator won the race: an ordinary open of what it made.
+                    Err(Errno::Eexist) if !exclusive && truncate => self.host_fs.create_empty(&b.host_path).map(|()| false),
+                    Err(Errno::Eexist) if !exclusive => Ok(false),
+                    Err(err) => Err(err),
+                }
+            }
             Err(err) => Err(err),
         }
     }

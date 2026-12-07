@@ -341,6 +341,7 @@ fn step_spawn_open(
         return SpawnActionStep::Ready(Err(Errno::Einval));
     };
     let flags = act.oflag;
+    let eff_mode = u32::try_from(mode & 0o7777).unwrap_or(0o666) & !umask;
     if let Some(poll) = poll_fifo_open(ctx) {
         return match poll {
             FifoOpenPoll::Ready(kind) => SpawnActionStep::Ready(finish_draft_open(
@@ -365,7 +366,7 @@ fn step_spawn_open(
         &draft.cwd,
         raw,
         !nofollow && !(creat && excl),
-        move |binds, norm| binds.open_resolved(norm, flags),
+        move |binds, norm| binds.open_resolved(norm, flags, eff_mode),
         |_c, norm, _view| Ok(HostFsResult::Resolved(norm)),
     );
     let norm = match step {
@@ -415,7 +416,6 @@ fn step_spawn_open(
             return SpawnActionStep::Ready(Err(Errno::Eexist));
         }
     } else if creat {
-        let eff_mode = u32::try_from(mode & 0o7777).unwrap_or(0o666) & !umask;
         if let Err(e) = ctx.kernel.vfs.ensure_file(&norm, eff_mode, trunc && wants_write, excl) {
             return SpawnActionStep::Ready(Err(e));
         }

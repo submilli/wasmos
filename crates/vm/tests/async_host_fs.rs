@@ -101,7 +101,7 @@ impl HostFs for AssertingHostFs {
         } else {
             return Err(Errno::Enoent);
         };
-        Ok(HostMetadata { kind, len, mtime_sec: 1_700_000_000, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0 })
+        Ok(HostMetadata { kind, len, mtime_sec: 1_700_000_000, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755 })
     }
 
     fn read_all(&self, path: &Path, _max: u64) -> Result<Vec<u8>, Errno> {

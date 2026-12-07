@@ -46,7 +46,7 @@ pub use self::stat::{
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
     AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, O_ACCMODE,
-    O_RDWR, O_WRONLY, S_IFDIR, S_IFMT,
+    O_RDWR, O_WRONLY, S_IFDIR, S_IFLNK, S_IFMT,
 };
 
 use self::stat::dispatch_stat_at;
@@ -384,6 +384,7 @@ pub fn sys_fallocate(ctx: &mut SyscallCtx<'_>, fd: i32, mode: i32, offset: i64, 
 }
 
 pub fn sys_fchmod(ctx: &mut SyscallCtx<'_>, fd: i32, mode: i32) -> SyscallOutcome {
+    let mode_u32 = u32::try_from(mode & 0o7777).unwrap_or(0o644);
     let out = (|| -> SyscallOutcome {
         let (ofd_id, path) = match lookup_fd_kind(ctx.kernel, ctx.tid, fd) {
             Ok((id, OpenFileKind::VfsFile { path, .. })) => (id, path),
@@ -391,9 +392,8 @@ pub fn sys_fchmod(ctx: &mut SyscallCtx<'_>, fd: i32, mode: i32) -> SyscallOutcom
             Err(e) => return SyscallOutcome::err(e),
         };
         if ctx.kernel.vfs.is_bind_path(&path) {
-            return dispatch_bind_unit(ctx, (ofd_id, &path.clone(), FsChange::Attrib), move |binds| binds.chmod_path(&path, true));
+            return dispatch_bind_unit(ctx, (ofd_id, &path.clone(), FsChange::Attrib), move |binds| binds.chmod_path(&path, mode_u32, true));
         }
-        let mode_u32 = u32::try_from(mode & 0o7777).unwrap_or(0o644);
         let res = ctx.kernel.vfs.chmod(&path, mode_u32);
         res.map(|()| ctx.kernel.fsn_changed(&path, FsChange::Attrib, None)).map(|()| 0).into()
     })();
@@ -403,19 +403,29 @@ pub fn sys_fchmod(ctx: &mut SyscallCtx<'_>, fd: i32, mode: i32) -> SyscallOutcom
     out
 }
 
+/// `fchmodat`, and `fchmodat2` with its `flags`: under `AT_SYMLINK_NOFOLLOW` a symlink is
+/// `EOPNOTSUPP` and anything else changes as without it, as on Linux.
 pub fn sys_fchmodat(
     ctx: &mut SyscallCtx<'_>,
     dirfd: i32,
     path_ptr: u64,
     mode: i32,
+    flags: i32,
 ) -> SyscallOutcome {
+    if (flags & !AT_SYMLINK_NOFOLLOW) != 0 {
+        return SyscallOutcome::err(Errno::Einval);
+    }
+    let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
     let mode_u32 = u32::try_from(mode & 0o7777).unwrap_or(0o644);
     dispatch_unit_path_op(
         ctx,
-        (dirfd, path_ptr, true),
+        (dirfd, path_ptr, follow),
         FsChange::Attrib,
-        |binds, norm| binds.chmod_path(norm, true),
-        |c, norm, _| {
+        move |binds, norm| binds.chmod_path(norm, mode_u32, follow),
+        move |c, norm, view| {
+            if !follow && c.kernel.vfs.stat(norm, view).is_ok_and(|st| (st.mode & S_IFMT) == S_IFLNK) {
+                return Err(Errno::Eopnotsupp);
+            }
             c.kernel.vfs.chmod(norm, mode_u32)?;
             Ok(0)
         },
