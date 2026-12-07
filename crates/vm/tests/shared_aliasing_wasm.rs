@@ -1,6 +1,10 @@
 //! Compiled Wasm execution across two process memories aliasing one [`SharedObject`], including
-//! scalar loads/stores, fault-safe bulk memory instructions, and parallel cross-Store atomic RMW
-//! increments (`docs/arch.md` §11.1, Appendix A `[S1]`; `docs/arch-plan.md` M6-01).
+//! scalar loads/stores, bulk memory instructions, and parallel cross-Store atomic RMW increments
+//! (`docs/arch.md` §11.1, Appendix A `[S1]`; `docs/arch-plan.md` M6-01).
+//!
+//! Hardware-faulting trap cases live in `shared_aliasing_traps.rs` so this suite runs cleanly
+//! under LLVM ThreadSanitizer (Wasmtime's `SIGSEGV` handler `siglongjmp`s without returning
+//! through `sigreturn`, which leaves TSan's per-thread signal counter non-zero).
 
 #![allow(
     clippy::panic,
@@ -15,7 +19,7 @@ mod unix_tests {
 
     use wasmos_hostmem::{Access, HostMemoryCreator, PageState, SharedObject};
     use wasmtime::{
-        Config, Engine, Extern, Instance, Memory, MemoryCreator, MemoryType, Module, Store, Trap,
+        Config, Engine, Extern, Instance, Memory, MemoryCreator, MemoryType, Module, Store,
     };
 
     const PAGE: usize = 65_536;
@@ -47,13 +51,6 @@ mod unix_tests {
         out
     }
 
-    /// Encodes a Wasm64 module importing `(memory "env" "memory" i64 PAGES)` and exporting:
-    /// - `load64(addr: i64) -> i64`
-    /// - `store64(addr: i64, val: i64)`
-    /// - `fill(dst: i64, byte: i64, len: i64)`
-    /// - `copy(dst: i64, src: i64, len: i64)`
-    /// - `atomic_add64_loop(addr: i64, iters: i64)`
-    /// - `cas_inc32_loop(addr: i64, iters: i64)`
     fn build_wasm_module() -> Vec<u8> {
         let mut wasm = b"\0asm\x01\0\0\0".to_vec();
         let types = vec![
@@ -72,78 +69,54 @@ mod unix_tests {
         section(&mut wasm, 2, &vector(&[import]));
 
         let funcs: Vec<(u8, &str, Vec<u8>, Vec<u8>)> = vec![
-            // load64(addr) -> i64.load
             (0, "load64", vec![0x00], vec![0x20, 0x00, 0x29, 0x03, 0x00]),
-            // store64(addr, val)
             (
                 1,
                 "store64",
                 vec![0x00],
                 vec![0x20, 0x00, 0x20, 0x01, 0x37, 0x03, 0x00],
             ),
-            // fill(dst, byte, len)
             (
                 2,
                 "fill",
                 vec![0x00],
                 vec![0x20, 0x00, 0x20, 0x01, 0xa7, 0x20, 0x02, 0xfc, 0x0b, 0x00],
             ),
-            // copy(dst, src, len)
             (
                 2,
                 "copy",
                 vec![0x00],
                 vec![0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfc, 0x0a, 0x00, 0x00],
             ),
-            // atomic_add64_loop(addr, iters):
-            //   block $exit { loop $lp {
-            //     br_if $exit (i64.eqz (local.get 1))
-            //     drop (i64.atomic.rmw.add (local.get 0) (i64.const 1))
-            //     local.set 1 (i64.sub (local.get 1) (i64.const 1))
-            //     br $lp
-            //   }}
             (
                 1,
                 "atomic_add64_loop",
                 vec![0x00],
                 vec![
-                    0x02, 0x40, // block
-                    0x03, 0x40, // loop
+                    0x02, 0x40, 0x03, 0x40, // block, loop
                     0x20, 0x01, 0x50, 0x0d, 0x01, // if iters == 0: br $exit
                     0x20, 0x00, 0x42, 0x01, 0xfe, 0x1f, 0x03, 0x00, 0x1a, // drop(atomic.rmw.add(1))
                     0x20, 0x01, 0x42, 0x01, 0x7d, 0x21, 0x01, // iters -= 1
                     0x0c, 0x00, // br $lp
-                    0x0b, 0x0b, // end loop, end block
+                    0x0b, 0x0b,
                 ],
             ),
-            // cas_inc32_loop(addr, iters) with local 2: i32 (`old`):
-            //   block $exit { loop $outer {
-            //     br_if $exit (i64.eqz (local.get 1))
-            //     loop $retry {
-            //       local.set 2 (i32.atomic.load (local.get 0))
-            //       br_if $retry (i32.ne (i32.atomic.rmw.cmpxchg (local.get 0) (local.get 2)
-            //                            (i32.add (local.get 2) (i32.const 1))) (local.get 2))
-            //     }
-            //     local.set 1 (i64.sub (local.get 1) (i64.const 1))
-            //     br $outer
-            //   }}
             (
                 1,
                 "cas_inc32_loop",
-                vec![0x01, 0x01, 0x7f], // 1 local of type i32 -> local 2
+                vec![0x01, 0x01, 0x7f],
                 vec![
-                    0x02, 0x40, // block $exit
-                    0x03, 0x40, // loop $outer
+                    0x02, 0x40, 0x03, 0x40, // block $exit, loop $outer
                     0x20, 0x01, 0x50, 0x0d, 0x01, // br_if $exit (i64.eqz iters)
                     0x03, 0x40, // loop $retry
                     0x20, 0x00, 0xfe, 0x10, 0x02, 0x00, 0x21, 0x02, // old = i32.atomic.load(addr)
                     0x20, 0x00, 0x20, 0x02, 0x20, 0x02, 0x41, 0x01, 0x6a, // addr, old, old + 1
                     0xfe, 0x48, 0x02, 0x00, // i32.atomic.rmw.cmpxchg
                     0x20, 0x02, 0x47, 0x0d, 0x00, // br_if $retry (got != old)
-                    0x0b, // end $retry
+                    0x0b,
                     0x20, 0x01, 0x42, 0x01, 0x7d, 0x21, 0x01, // iters -= 1
-                    0x0c, 0x00, // br $outer
-                    0x0b, 0x0b, // end $outer, end $exit
+                    0x0c, 0x00,
+                    0x0b, 0x0b,
                 ],
             ),
         ];
@@ -200,13 +173,8 @@ mod unix_tests {
         (store, mem, inst)
     }
 
-    fn assert_oob<T: std::fmt::Debug>(res: wasmtime::Result<T>) {
-        let err = res.expect_err("expected MemoryOutOfBounds trap");
-        assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::MemoryOutOfBounds), "{err:?}");
-    }
-
     #[test]
-    fn wasm_loads_stores_bulk_ops_and_traps_work_across_aliased_process_memories() {
+    fn wasm_loads_stores_and_bulk_ops_alias_across_two_process_memories() {
         let creator = Arc::new(HostMemoryCreator::kernel_managed());
         let eng = engine(&creator);
         let module = Module::new(&eng, build_wasm_module()).unwrap_or_else(|e| panic!("mod: {e:?}"));
@@ -228,14 +196,8 @@ mod unix_tests {
         let fill_a = inst_a.get_typed_func::<(i64, i64, i64), ()>(&mut store_a, "fill").unwrap();
 
         let load_b = inst_b.get_typed_func::<i64, i64>(&mut store_b, "load64").unwrap();
-        let store_b_fn = inst_b.get_typed_func::<(i64, i64), ()>(&mut store_b, "store64").unwrap();
-        let fill_b = inst_b.get_typed_func::<(i64, i64, i64), ()>(&mut store_b, "fill").unwrap();
         let copy_b = inst_b.get_typed_func::<(i64, i64, i64), ()>(&mut store_b, "copy").unwrap();
-        let add_b = inst_b
-            .get_typed_func::<(i64, i64), ()>(&mut store_b, "atomic_add64_loop")
-            .unwrap();
 
-        // Scalar store + bulk fill in Process A are seen at Process B's distinct guest address.
         let magic = 0x0102_0304_0506_0708_u64.cast_signed();
         store_a_fn.call(&mut store_a, ((2 * PAGE + 64) as i64, magic)).unwrap();
         assert_eq!(load_b.call(&mut store_b, (6 * PAGE + 64) as i64).unwrap(), magic);
@@ -245,27 +207,15 @@ mod unix_tests {
             load_b.call(&mut store_b, (7 * PAGE + 256) as i64).unwrap(),
             0x5A5A_5A5A_5A5A_5A5A_u64.cast_signed()
         );
-        // Bulk copy out of B's read-only shared page into B's private page succeeds.
         copy_b.call(&mut store_b, (PAGE as i64, (7 * PAGE) as i64, 512)).unwrap();
         assert_eq!(
             load_b.call(&mut store_b, (PAGE + 8) as i64).unwrap(),
             0x5A5A_5A5A_5A5A_5A5A_u64.cast_signed()
         );
 
-        // Writes (scalar, atomic, inlined copy, and host-call fill/copy) in B's read-only alias
-        // trap cleanly without altering the shared object or breaking either Store.
-        assert_oob(store_b_fn.call(&mut store_b, ((6 * PAGE + 64) as i64, 99)));
-        assert_oob(add_b.call(&mut store_b, ((6 * PAGE + 64) as i64, 1)));
-        assert_oob(fill_b.call(&mut store_b, ((6 * PAGE) as i64, 0xFF, 512)));
-        assert_oob(copy_b.call(&mut store_b, ((6 * PAGE) as i64, PAGE as i64, 32)));
-        assert_oob(copy_b.call(&mut store_b, ((6 * PAGE) as i64, PAGE as i64, 512)));
-        assert_eq!(load_a.call(&mut store_a, (2 * PAGE + 64) as i64).unwrap(), magic);
-
-        // Unmapping in B traps even on reads while A keeps full access.
+        // Unmapping in B leaves A's view intact.
         res_b.unmap_shared(6 * PAGE, 2 * PAGE).unwrap();
         assert_eq!(res_b.page_state(6 * PAGE).ok(), Some(PageState::Reserved));
-        assert_oob(load_b.call(&mut store_b, (6 * PAGE + 64) as i64));
-        assert_oob(copy_b.call(&mut store_b, (PAGE as i64, (6 * PAGE) as i64, 512)));
         assert_eq!(load_a.call(&mut store_a, (2 * PAGE + 64) as i64).unwrap(), magic);
     }
 

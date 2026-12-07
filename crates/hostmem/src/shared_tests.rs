@@ -95,9 +95,11 @@ fn new_validates_alignment_and_overflow_before_touching_the_host() {
 #[cfg(windows)]
 #[test]
 fn windows_reports_shared_objects_as_unsupported_after_spec_checks() {
-    let err = SharedObject::new(PAGE).expect_err("Windows does not support shared objects");
-    match err {
-        HostMemError::Host { op: "shm_create", source } => {
+    match SharedObject::new(PAGE) {
+        Err(HostMemError::Host {
+            op: "shm_create",
+            source,
+        }) => {
             assert_eq!(source.kind(), std::io::ErrorKind::Unsupported);
         }
         other => panic!("expected Host(Unsupported), got {other:?}"),

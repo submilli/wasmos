@@ -152,7 +152,13 @@ mod unix_tests {
 #[cfg(windows)]
 #[test]
 fn windows_shared_object_creation_is_unsupported() {
-    let err = wasmos_hostmem::SharedObject::new(65_536)
-        .expect_err("Windows does not support shared objects");
-    assert!(matches!(err, wasmos_hostmem::HostMemError::Host { .. }));
+    match wasmos_hostmem::SharedObject::new(65_536) {
+        Err(wasmos_hostmem::HostMemError::Host {
+            op: "shm_create",
+            source,
+        }) => {
+            assert_eq!(source.kind(), std::io::ErrorKind::Unsupported);
+        }
+        other => panic!("expected Host(Unsupported), got {other:?}"),
+    }
 }
