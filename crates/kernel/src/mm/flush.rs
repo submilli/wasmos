@@ -231,7 +231,11 @@ pub fn take_bind_shared_mmap_teardown(
             }
         } else if let Ok(bytes) = read_shared_bytes(mem, sp.start, ov_end.saturating_sub(sp.start))
         {
-            let _ = kernel.vfs.write_at(&sp.path, sp.file_off, &bytes, false);
+            if let Some(ino) = sp.ino {
+                let _ = kernel.vfs.write_inode_at(ino, sp.file_off, &bytes, false);
+            } else {
+                let _ = kernel.vfs.write_at(&sp.path, sp.file_off, &bytes, false);
+            }
         }
     }
     let (munmap_rem, inflight_waits) = kernel.fs_async.drain_munmap_teardown_for_pid(pid);
@@ -322,7 +326,11 @@ pub fn next_msync_bind_chunk(
             )));
         }
         let bytes = read_shared_bytes(mem, ov_start, ov_end.saturating_sub(ov_start))?;
-        kernel.vfs.write_at(&sp.path, sp.file_off, &bytes, false)?;
+        if let Some(ino) = sp.ino {
+            kernel.vfs.write_inode_at(ino, sp.file_off, &bytes, false)?;
+        } else {
+            kernel.vfs.write_at(&sp.path, sp.file_off, &bytes, false)?;
+        }
     }
     Ok(None)
 }
@@ -350,7 +358,11 @@ pub fn extract_munmap_bind_flushes(
             });
         } else {
             let bytes = read_shared_bytes(mem, sp.start, eff_end.saturating_sub(sp.start))?;
-            let _ = kernel.vfs.write_at(&sp.path, sp.file_off, &bytes, false);
+            if let Some(ino) = sp.ino {
+                let _ = kernel.vfs.write_inode_at(ino, sp.file_off, &bytes, false);
+            } else {
+                let _ = kernel.vfs.write_at(&sp.path, sp.file_off, &bytes, false);
+            }
         }
     }
     Ok(bind_flushes)

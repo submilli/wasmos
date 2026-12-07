@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use wasmos_abi::linux::{
     MADV_DONTNEED, MAP_FIXED, MAP_PRIVATE, MREMAP_DONTUNMAP, MREMAP_MAYMOVE, PROT_NONE, PROT_READ,
+    PROT_WRITE,
 };
 use wasmos_abi::{Errno, PAGE_SHIFT};
 

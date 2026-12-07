@@ -12,6 +12,9 @@ pub mod bind_walk;
 pub mod dev_proc;
 pub mod devpts;
 pub mod host_fs;
+pub mod inode;
+mod inode_ops;
+pub mod locks;
 pub mod mounts;
 pub mod overlay;
 pub mod path;
@@ -71,8 +74,12 @@ pub use self::devpts::{DevPts, pts_stat};
 pub use self::host_fs::{
     BindMount, HostEntryKind, HostFile, HostFs, HostMetadata, ResolvedBind, StdHostFs,
 };
+pub use self::inode::{
+    DentryId, DirCursor, DirCursorState, FileLockEntry, Ino, InodeLocks, ROOT_DENTRY, ROOT_INO,
+};
+pub use self::locks::{ExternalLockTable, VfsLockKey};
 pub use self::mounts::MountEntry;
-pub use self::overlay::{OverlayTmpFs, RenameMode, Renamed};
+pub use self::overlay::{OverlayOpen, OverlayTmpFs, RenameMode, Renamed};
 pub use self::path::{MAX_SYMLINKS, join_clean, normalize_lexical, split_parent};
 pub use self::sysfs::{CPU_MAX_PERIOD_US, SysFs};
 use crate::budget::MemoryBudget;
@@ -110,6 +117,7 @@ pub struct Vfs {
     binds: BindTable,
     pts: DevPts,
     mounts: Arc<[MountEntry]>,
+    pub(crate) external_locks: ExternalLockTable,
 }
 
 impl Vfs {
@@ -129,6 +137,7 @@ impl Vfs {
             binds: BindTable::new(host_fs, budget),
             pts: DevPts::default(),
             mounts: mounts::build_table(&[]),
+            external_locks: ExternalLockTable::default(),
         }
     }
 
@@ -158,7 +167,7 @@ impl Vfs {
 
     pub fn add_bind_mount(&mut self, guest_path: &str, host_root: PathBuf, read_only: bool) {
         let norm = normalize_lexical(guest_path);
-        self.overlay.ensure_dir_chain(&norm);
+        let _ = self.overlay.ensure_dir_chain(&norm);
         self.binds.add_mount(norm, host_root, read_only);
         self.refresh_mounts();
     }
@@ -170,7 +179,7 @@ impl Vfs {
         read_only: bool,
     ) {
         let norm = normalize_lexical(guest_path);
-        self.overlay.ensure_dir_chain(&norm);
+        let _ = self.overlay.ensure_dir_chain(&norm);
         self.binds.add_canonical_mount(norm, canonical_host_root, read_only);
         self.refresh_mounts();
     }
@@ -365,29 +374,8 @@ impl Vfs {
         self.overlay.unlink(norm_path, remove_dir)
     }
 
-    /// Moves an open regular VFS file to `/.unlinked/<ino>` until the last `fd` closes.
-    pub fn move_to_unlinked(&mut self, norm_path: &str) -> Result<String, Errno> {
-        if norm_path == "/"
-            || is_ro_synth_path(norm_path)
-            || norm_path.starts_with("/dev")
-            || self.binds.is_mount_or_ancestor(norm_path)
-        {
-            return Err(Errno::Eperm);
-        }
-        if self.binds.matches(norm_path) {
-            self.unlink(norm_path, false)?;
-            return Err(Errno::Exdev);
-        }
-        self.overlay.move_to_unlinked(norm_path)
-    }
-
-    /// Deletes a hidden `/.unlinked/<ino>` node once its last open file description closes.
-    pub fn purge_unlinked(&mut self, hidden_path: &str) {
-        self.overlay.purge_unlinked(hidden_path);
-    }
-
     pub fn rename(&mut self, old_norm: &str, new_norm: &str) -> Result<(), Errno> {
-        self.rename_keeping_open(old_norm, new_norm, false).map(|_| ())
+        self.rename_mode(old_norm, new_norm, RenameMode::Replace).map(|_| ())
     }
 
     pub fn symlink(&mut self, target: &str, link_norm: &str) -> Result<(), Errno> {

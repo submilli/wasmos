@@ -10,7 +10,7 @@ use wasmos_abi::linux::{
 
 use super::iovec::get_or_snapshot_iovs;
 use super::{lookup_ofd, sys_readv, sys_writev};
-use crate::fd::{FdOps, OpenFileKind};
+use crate::fd::{FdOps, OpenFileKind, VfsFileTarget};
 use crate::syscall::fs_async::{
     AsyncFsStep, acquire_ofd_pos, dispatch_bind_read_at, dispatch_bind_write_chunk,
     dispatch_bind_write_iov_append,
@@ -46,20 +46,22 @@ fn positioned_preadv(
     if (status_flags & O_ACCMODE) == O_WRONLY {
         return SyscallOutcome::err(Errno::Ebadf);
     }
-    let OpenFileKind::VfsFile { path, .. } = kind else {
+    let OpenFileKind::VfsFile { target, .. } = kind else {
         return SyscallOutcome::err(Errno::Espipe);
     };
-    let is_bind = ctx.kernel.vfs.is_bind_path(&path);
+    let bind_path = match &target {
+        VfsFileTarget::Path(path) if ctx.kernel.vfs.is_bind_path(path) => Some(path.clone()),
+        _ => None,
+    };
     if iovs.is_empty() {
-        if is_bind {
+        if let Some(path) = bind_path {
             return match dispatch_bind_read_at(ctx, ofd_id, path, offset, 0) {
                 AsyncFsStep::Blocked => SyscallOutcome::Block,
                 AsyncFsStep::Ready(Ok(_)) => SyscallOutcome::ok(0),
                 AsyncFsStep::Ready(Err(e)) => SyscallOutcome::err(e),
             };
         }
-        let view = ctx.kernel.build_proc_view();
-        return ctx.kernel.vfs.read_at(&path, offset, 0, &view).map(|_| 0).into();
+        return ctx.kernel.read_target_at(&target, offset, 0, status_flags).map(|_| 0).into();
     }
 
     let (mut idx, mut in_iov_off, mut total) = match ctx.block_state() {
@@ -81,7 +83,7 @@ fn positioned_preadv(
         let mut hit_eof = false;
         while in_iov_off < iov_len {
             let remaining = iov_len.saturating_sub(in_iov_off);
-            let (chunk, requested) = if is_bind {
+            let (chunk, requested) = if let Some(path) = bind_path.as_ref() {
                 match dispatch_bind_read_at(ctx, ofd_id, path.clone(), cur_off, remaining) {
                     AsyncFsStep::Blocked => {
                         ctx.set_block_state(SyscallBlockState::IovTransfer {
@@ -101,8 +103,7 @@ fn positioned_preadv(
                 .unwrap_or(usize::MAX)
                 .max(1);
                 let want = remaining.min(CHUNK_CAP).min(avail);
-                let view = ctx.kernel.build_proc_view();
-                match ctx.kernel.read_file_at(&path, cur_off, want, &view) {
+                match ctx.kernel.read_target_at(&target, cur_off, want, status_flags) {
                     Ok(b) => (b, want),
                     Err(e) => return short_or_err(total, e),
                 }
@@ -162,7 +163,7 @@ fn positioned_pwritev(
     if acc != O_WRONLY && acc != O_RDWR {
         return SyscallOutcome::err(Errno::Ebadf);
     }
-    let OpenFileKind::VfsFile { path, .. } = kind else {
+    let OpenFileKind::VfsFile { target, .. } = kind else {
         return SyscallOutcome::err(Errno::Espipe);
     };
     if update_ofd_offset {
@@ -170,16 +171,19 @@ fn positioned_pwritev(
             return out;
         }
     }
-    let is_bind = ctx.kernel.vfs.is_bind_path(&path);
+    let bind_path = match &target {
+        VfsFileTarget::Path(path) if ctx.kernel.vfs.is_bind_path(path) => Some(path.clone()),
+        _ => None,
+    };
     if iovs.is_empty() {
-        let end = if is_bind {
+        let end = if let Some(path) = bind_path {
             match dispatch_bind_write_chunk(ctx, ofd_id, path, offset, 0, 0, append) {
                 AsyncFsStep::Blocked => return SyscallOutcome::Block,
                 AsyncFsStep::Ready(Ok((_, end))) => end,
                 AsyncFsStep::Ready(Err(e)) => return SyscallOutcome::err(e),
             }
         } else {
-            match ctx.kernel.write_file_at(&path, offset, &[], append) {
+            match ctx.kernel.write_target_at(&target, offset, &[], append) {
                 Ok((_, end)) => end,
                 Err(e) => return SyscallOutcome::err(e),
             }
@@ -210,7 +214,7 @@ fn positioned_pwritev(
             in_iov_off = 0;
             continue;
         }
-        if append && is_bind {
+        if let Some(path) = bind_path.as_ref().filter(|_| append) {
             if total > 0 && !ctx.kernel.fs_async.has_pending(ctx.tid) {
                 if let Some(sig_out) = ctx.check_signals_for_wait(true) {
                     return if matches!(sig_out, SyscallOutcome::Done(_)) {
@@ -279,7 +283,7 @@ fn positioned_pwritev(
                 return short_or_err(total, Errno::Efault);
             };
             let rem_usize = iov_len.saturating_sub(in_iov_off);
-            let (written, next_end) = if is_bind {
+            let (written, next_end) = if let Some(path) = bind_path.as_ref() {
                 let rem_u64 = u64::try_from(rem_usize).unwrap_or(u64::MAX);
                 match dispatch_bind_write_chunk(ctx, ofd_id, path.clone(), cur_off, chunk_buf, rem_u64, append) {
                     AsyncFsStep::Blocked => {
@@ -299,7 +303,7 @@ fn positioned_pwritev(
                     Ok(b) => b,
                     Err(e) => return short_or_err(total, e),
                 };
-                match ctx.kernel.write_file_at(&path, cur_off, &bytes, append) {
+                match ctx.kernel.write_target_at(&target, cur_off, &bytes, append) {
                     Ok(v) => v,
                     Err(e) => return short_or_err(total, e),
                 }

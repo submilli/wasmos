@@ -1,0 +1,150 @@
+//! Direct inode- and dentry-addressed entry points on [`Vfs`] (`docs/arch.md` §11.5; M6-04).
+
+#![forbid(unsafe_code)]
+
+use wasmos_abi::Errno;
+use wasmos_abi::wire::KStat;
+
+use super::inode::{DentryId, DirCursorState, Ino};
+use super::overlay::OverlayOpen;
+use super::{Vfs, check_ro_synth_write, is_ro_synth_path};
+
+impl Vfs {
+    /// Whether `norm_path` lives on the root overlay/tmpfs rather than `/proc`, `/sys`, `/dev`
+    /// builtins, or a host bind mount.
+    #[must_use]
+    pub fn is_overlay_path(&self, norm_path: &str) -> bool {
+        !is_ro_synth_path(norm_path)
+            && !self.binds.matches(norm_path)
+            && !self.is_dev_node(norm_path)
+    }
+
+    pub fn open_overlay(
+        &mut self,
+        norm_path: &str,
+        flags: i32,
+        mode: u32,
+    ) -> Result<OverlayOpen, Errno> {
+        self.overlay.open_at(norm_path, flags, mode)
+    }
+
+    pub fn retain_open_inode(&mut self, ino: Ino, dentry: DentryId) {
+        self.overlay.retain_open(ino, dentry);
+    }
+
+    pub fn release_open_inode(&mut self, ino: Ino, dentry: DentryId) {
+        self.overlay.release_open(ino, dentry);
+    }
+
+    #[must_use]
+    pub fn inode_is_dir(&self, ino: Ino) -> bool {
+        self.overlay.inode_is_dir(ino)
+    }
+
+    #[must_use]
+    pub fn inode_summary(&self, ino: Ino) -> Option<(Ino, bool, u32)> {
+        self.overlay.inode_summary(ino)
+    }
+
+    #[must_use]
+    pub fn dentry_live_path(&self, dentry: DentryId) -> Option<String> {
+        self.overlay.dentry_live_path(dentry)
+    }
+
+    #[must_use]
+    pub fn dentry_display_path(&self, dentry: DentryId) -> String {
+        self.overlay.dentry_display_path(dentry)
+    }
+
+    #[must_use]
+    pub fn dentry_live_parent(&self, dentry: DentryId) -> Option<(Ino, String)> {
+        self.overlay.dentry_live_parent(dentry)
+    }
+
+    pub fn stat_inode(&self, ino: Ino) -> Result<KStat, Errno> {
+        self.overlay.stat_ino(ino)
+    }
+
+    pub fn read_inode_at(
+        &mut self,
+        ino: Ino,
+        offset: u64,
+        max_len: usize,
+        update_atime: bool,
+    ) -> Result<Vec<u8>, Errno> {
+        self.overlay.read_ino_at(ino, offset, max_len, update_atime)
+    }
+
+    pub fn write_inode_at(
+        &mut self,
+        ino: Ino,
+        offset: u64,
+        data: &[u8],
+        append: bool,
+    ) -> Result<(usize, u64), Errno> {
+        self.overlay.write_ino_at(ino, offset, data, append)
+    }
+
+    pub fn truncate_inode(&mut self, ino: Ino, length: u64) -> Result<(), Errno> {
+        if length > self.overlay.budget_limit() {
+            return Err(Errno::Enospc);
+        }
+        self.overlay.truncate_ino(ino, length)
+    }
+
+    pub fn allocate_inode(&mut self, ino: Ino, end: u64) -> Result<(), Errno> {
+        if end > self.overlay.budget_limit() {
+            return Err(Errno::Enospc);
+        }
+        self.overlay.allocate_ino(ino, end)
+    }
+
+    pub fn chmod_inode(&mut self, ino: Ino, new_mode: u32) -> Result<(), Errno> {
+        self.overlay.chmod_ino(ino, new_mode)
+    }
+
+    pub fn set_inode_times(
+        &mut self,
+        ino: Ino,
+        atime: Option<(i64, i64)>,
+        mtime: Option<(i64, i64)>,
+    ) -> Result<(), Errno> {
+        self.overlay.set_times_ino(ino, atime, mtime)
+    }
+
+    pub fn touch_path_atime(&mut self, norm_path: &str) {
+        if self.is_overlay_path(norm_path) {
+            self.overlay.touch_atime_path(norm_path);
+        }
+    }
+
+    pub fn read_dir_inode(
+        &mut self,
+        dir_ino: Ino,
+        state: &mut DirCursorState,
+        max_bytes: usize,
+        update_atime: bool,
+    ) -> Result<Vec<u8>, Errno> {
+        self.overlay.read_dir_cursor(dir_ino, state, max_bytes, update_atime)
+    }
+
+    pub fn seek_dir_inode(&self, dir_ino: Ino, state: &mut DirCursorState, target_off: u64) {
+        self.overlay.seek_dir_cursor(dir_ino, state, target_off);
+    }
+
+    /// Creates a hard link at `new_norm` pointing directly to overlay `ino` (used by
+    /// `linkat(fd, "", newdirfd, newpath, AT_EMPTY_PATH)` even after `fd`'s original path moved).
+    pub fn link_inode(&mut self, ino: Ino, new_norm: &str) -> Result<(), Errno> {
+        if new_norm == "/" || is_ro_synth_path(new_norm) || self.binds.is_mount_root(new_norm) {
+            return Err(Errno::Eperm);
+        }
+        check_ro_synth_write(new_norm)?;
+        if self.binds.matches(new_norm) {
+            return Err(Errno::Exdev);
+        }
+        if self.is_dev_node(new_norm) {
+            return Err(Errno::Eperm);
+        }
+        self.overlay.link_ino(ino, new_norm)
+    }
+}

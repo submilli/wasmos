@@ -4,28 +4,28 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "spawn_actions_open.rs"]
+mod open_act;
+
 use std::collections::BTreeMap;
 
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{
-    O_ACCMODE, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOCTTY, O_NOFOLLOW, O_RDWR, O_TRUNC, O_WRONLY,
-    S_IFDIR, S_IFLNK, S_IFMT,
-};
+use wasmos_abi::linux::{O_CLOEXEC, S_IFDIR, S_IFMT};
 use wasmos_abi::spawn::{
     POSIX_SPAWN_SETPGROUP, POSIX_SPAWN_SETSID, POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK,
     SPAWN_ACTION_CHDIR, SPAWN_ACTION_CLOSE, SPAWN_ACTION_DUP2, SPAWN_ACTION_FCHDIR,
-    SPAWN_ACTION_OPEN, SpawnAction,
+    SPAWN_ACTION_OPEN,
 };
 
-use super::fs::fifo::{FifoOpenPoll, begin_fifo_open, poll_fifo_open};
+use self::open_act::step_spawn_open;
 use super::fs_async::{AsyncFsStep, dispatch_bind_stat, dispatch_path_str};
 use super::process::spawn_exec::{read_exec_args, read_spawn_actions, read_spawn_args};
 use super::seam::{SyscallCtx, SyscallOutcome};
 use super::spawn_async::{CachedSpawnAttrs, PendingSpawnDraft, SnapSpawnAction};
-use crate::fd::{FdEntry, OpenFileKind};
+use crate::fd::{FdEntry, OpenFileKind, VfsFileTarget};
 use crate::signal::{KSigAction, SIGKILL, SIGSTOP, sig_bit};
 use crate::state::{KernelState, SpawnPgid, SpawnSid};
-use crate::vfs::{CharDevice, HostFsResult, ResolvedTarget, SysFs};
+use crate::vfs::HostFsResult;
 
 pub(super) fn build_initial_spawn_draft(
     ctx: &mut SyscallCtx<'_>,
@@ -172,7 +172,7 @@ fn draft_dup2(
     Ok(())
 }
 
-fn finish_draft_open(
+pub(super) fn finish_draft_open(
     kernel: &mut KernelState,
     fds: &mut BTreeMap<i32, FdEntry>,
     fd_limit: i32,
@@ -190,31 +190,6 @@ fn finish_draft_open(
         kernel.release_ofd(prev.ofd_id);
     }
     Ok(())
-}
-
-/// Opens character device `dev` for the child. A child in a new session (`POSIX_SPAWN_SETSID`)
-/// that opens a pty slave without `O_NOCTTY` gets it as its controlling terminal once it exists.
-fn open_draft_char_device(
-    kernel: &mut KernelState,
-    draft: &mut PendingSpawnDraft,
-    dev: CharDevice,
-    flags: i32,
-) -> Result<OpenFileKind, Errno> {
-    let Some(attrs) = draft.attrs.as_mut() else {
-        return Err(Errno::Eio);
-    };
-    let sid = match attrs.sid {
-        SpawnSid::Session(sid) => sid,
-        SpawnSid::New => 0,
-    };
-    let kind = kernel.open_char_device(dev, sid)?;
-    if let OpenFileKind::PtySlave(idx) = kind {
-        let free = kernel.ptys.get(idx).is_some_and(|p| p.term.session_sid == 0);
-        if free && attrs.sid == SpawnSid::New && attrs.ctty.is_none() && (flags & O_NOCTTY) == 0 {
-            attrs.ctty = Some(idx);
-        }
-    }
-    Ok(kind)
 }
 
 pub(super) fn step_spawn_action(
@@ -290,16 +265,29 @@ fn step_spawn_fchdir(
     draft: &mut PendingSpawnDraft,
     fd: i32,
 ) -> AsyncFsStep<()> {
-    let (ofd_id, path) = match draft
+    let (ofd_id, target) = match draft
         .fds
         .get(&fd)
         .and_then(|e| ctx.kernel.open_files.get(&e.ofd_id).map(|o| (e.ofd_id, o)))
     {
         Some((id, ofd)) => match &ofd.kind {
-            OpenFileKind::VfsFile { path, .. } => (id, path.clone()),
+            OpenFileKind::VfsFile { target, .. } => (id, target.clone()),
             _ => return AsyncFsStep::Ready(Err(Errno::Enotdir)),
         },
         None => return AsyncFsStep::Ready(Err(Errno::Ebadf)),
+    };
+    let path = match target {
+        VfsFileTarget::Inode { ino, dentry } => {
+            if !ctx.kernel.vfs.inode_is_dir(ino) {
+                return AsyncFsStep::Ready(Err(Errno::Enotdir));
+            }
+            let Some(live) = ctx.kernel.vfs.dentry_live_path(dentry) else {
+                return AsyncFsStep::Ready(Err(Errno::Enoent));
+            };
+            draft.cwd = live;
+            return AsyncFsStep::Ready(Ok(()));
+        }
+        VfsFileTarget::Path(path) => path,
     };
     let st = if ctx.kernel.vfs.is_bind_path(&path) {
         match dispatch_bind_stat(ctx, ofd_id, path.clone()) {
@@ -324,166 +312,4 @@ fn step_spawn_fchdir(
     }
     draft.cwd = path;
     AsyncFsStep::Ready(Ok(()))
-}
-
-fn step_spawn_open(
-    ctx: &mut SyscallCtx<'_>,
-    draft: &mut PendingSpawnDraft,
-    act: &SpawnAction,
-    raw: &str,
-    fd_limit: i32,
-    umask: u32,
-) -> SpawnActionStep {
-    if !(0..fd_limit).contains(&act.fd) {
-        return SpawnActionStep::Ready(Err(Errno::Ebadf));
-    }
-    let Ok(mode) = i32::try_from(act.mode) else {
-        return SpawnActionStep::Ready(Err(Errno::Einval));
-    };
-    let flags = act.oflag;
-    let eff_mode = u32::try_from(mode & 0o7777).unwrap_or(0o666) & !umask;
-    if let Some(poll) = poll_fifo_open(ctx) {
-        return match poll {
-            FifoOpenPoll::Ready(kind) => SpawnActionStep::Ready(finish_draft_open(
-                ctx.kernel,
-                &mut draft.fds,
-                fd_limit,
-                act.fd,
-                kind,
-                flags,
-            )),
-            FifoOpenPoll::Blocked => SpawnActionStep::Blocked,
-            FifoOpenPoll::Interrupted(out) => SpawnActionStep::Interrupted(out),
-        };
-    }
-    let (creat, excl, nofollow) = (
-        (flags & O_CREAT) != 0,
-        (flags & O_EXCL) != 0,
-        (flags & O_NOFOLLOW) != 0,
-    );
-    let step = dispatch_path_str(
-        ctx,
-        &draft.cwd,
-        raw,
-        !nofollow && !(creat && excl),
-        move |binds, norm| binds.open_resolved(norm, flags, eff_mode),
-        |_c, norm, _view| Ok(HostFsResult::Resolved(norm)),
-    );
-    let norm = match step {
-        AsyncFsStep::Blocked => return SpawnActionStep::Blocked,
-        AsyncFsStep::Ready(Err(e)) => return SpawnActionStep::Ready(Err(e)),
-        AsyncFsStep::Ready(Ok(HostFsResult::OpenBind { norm_path, created, .. })) => {
-            super::fs::report_open(ctx.kernel, &norm_path, created, flags, 0);
-            return SpawnActionStep::Ready(finish_draft_open(
-                ctx.kernel,
-                &mut draft.fds,
-                fd_limit,
-                act.fd,
-                OpenFileKind::VfsFile { path: norm_path, offset: 0, dir_index: 0, dir_snapshot: None },
-                flags,
-            ));
-        }
-        AsyncFsStep::Ready(Ok(HostFsResult::Resolved(n))) => n,
-        AsyncFsStep::Ready(Ok(_)) => return SpawnActionStep::Ready(Err(Errno::Eio)),
-    };
-
-    let view = ctx.kernel.build_proc_view();
-    let accmode = flags & O_ACCMODE;
-    let wants_write = accmode == O_WRONLY || accmode == O_RDWR;
-    let (trunc, must_dir) = ((flags & O_TRUNC) != 0, (flags & O_DIRECTORY) != 0);
-    if let Some(target_fd) = super::fs::parse_proc_self_fd(&norm, view.current_pid) {
-        let Some(ofd_id) = draft.fds.get(&target_fd).map(|e| e.ofd_id) else {
-            return SpawnActionStep::Ready(Err(Errno::Ebadf));
-        };
-        ctx.kernel.retain_ofd(ofd_id);
-        let prev = draft
-            .fds
-            .insert(act.fd, FdEntry { ofd_id, cloexec: (flags & O_CLOEXEC) != 0 });
-        if let Some(old) = prev {
-            ctx.kernel.release_ofd(old.ofd_id);
-        }
-        return SpawnActionStep::Ready(Ok(()));
-    }
-    if nofollow
-        && !(creat && excl)
-        && ctx.kernel.vfs.stat(&norm, &view).is_ok_and(|st| (st.mode & S_IFMT) == S_IFLNK)
-    {
-        return SpawnActionStep::Ready(Err(Errno::Eloop));
-    }
-    let created = creat && !must_dir && ctx.kernel.inotify.has_watches() && ctx.kernel.vfs.stat(&norm, &view).is_err();
-    if creat && must_dir {
-        if excl && ctx.kernel.vfs.stat(&norm, &view).is_ok() {
-            return SpawnActionStep::Ready(Err(Errno::Eexist));
-        }
-    } else if creat {
-        if let Err(e) = ctx.kernel.vfs.ensure_file(&norm, eff_mode, trunc && wants_write, excl) {
-            return SpawnActionStep::Ready(Err(e));
-        }
-    }
-    let lookup = match ctx.kernel.vfs.lookup(&norm, &view) {
-        Ok(v) => v,
-        Err(e) => return SpawnActionStep::Ready(Err(e)),
-    };
-    let kind = match lookup {
-        ResolvedTarget::Fifo(pipe_id) => {
-            if must_dir {
-                return SpawnActionStep::Ready(Err(Errno::Enotdir));
-            }
-            return match begin_fifo_open(ctx, pipe_id, flags) {
-                Ok(Some(k)) => SpawnActionStep::Ready(finish_draft_open(
-                    ctx.kernel,
-                    &mut draft.fds,
-                    fd_limit,
-                    act.fd,
-                    k,
-                    flags,
-                )),
-                Ok(None) => SpawnActionStep::Blocked,
-                Err(e) => SpawnActionStep::Ready(Err(e)),
-            };
-        }
-        ResolvedTarget::CharDev(dev) => {
-            if must_dir {
-                return SpawnActionStep::Ready(Err(Errno::Enotdir));
-            }
-            match open_draft_char_device(ctx.kernel, draft, dev, flags) {
-                Ok(kind) => kind,
-                Err(e) => return SpawnActionStep::Ready(Err(e)),
-            }
-        }
-        _ => {
-            let is_dir = match ctx.kernel.vfs.stat(&norm, &view) {
-                Ok(st) => (st.mode & S_IFMT) == S_IFDIR,
-                Err(e) => return SpawnActionStep::Ready(Err(e)),
-            };
-            if must_dir && !is_dir {
-                return SpawnActionStep::Ready(Err(Errno::Enotdir));
-            }
-            if is_dir && (wants_write || trunc) {
-                return SpawnActionStep::Ready(Err(Errno::Eisdir));
-            }
-            if (wants_write || trunc) && SysFs::is_sys_path(&norm) {
-                return SpawnActionStep::Ready(Err(Errno::Erofs));
-            }
-            if !creat
-                && trunc
-                && wants_write
-                && matches!(lookup, ResolvedTarget::VfsPath(_) | ResolvedTarget::HostBind { .. })
-            {
-                if let Err(e) = ctx.kernel.vfs.truncate_file(&norm, 0) {
-                    return SpawnActionStep::Ready(Err(e));
-                }
-            }
-            super::fs::report_open(ctx.kernel, &norm, created, flags, 0);
-            OpenFileKind::VfsFile { path: norm, offset: 0, dir_index: 0, dir_snapshot: None }
-        }
-    };
-    SpawnActionStep::Ready(finish_draft_open(
-        ctx.kernel,
-        &mut draft.fds,
-        fd_limit,
-        act.fd,
-        kind,
-        flags,
-    ))
 }

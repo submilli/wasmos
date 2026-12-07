@@ -4,10 +4,11 @@
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, UTIME_NOW, UTIME_OMIT};
+use wasmos_abi::wire::inotify::IN_ATTRIB;
 use wasmos_abi::wire::{KStat, StatFs, Timespec};
 
 use super::parse_proc_self_fd;
-use crate::fd::OpenFileKind;
+use crate::fd::{OpenFileKind, VfsFileTarget};
 use crate::inotify::hooks::FsChange;
 use crate::syscall::fs_async::{
     AsyncFsStep, dispatch_bind_stat, dispatch_bind_unit, dispatch_path_at,
@@ -21,7 +22,11 @@ pub fn dispatch_fstat(ctx: &mut SyscallCtx<'_>, fd: i32) -> AsyncFsStep<KStat> {
         Ok(v) => v,
         Err(e) => return AsyncFsStep::Ready(Err(e)),
     };
-    if let OpenFileKind::VfsFile { path, .. } = kind {
+    if let OpenFileKind::VfsFile {
+        target: VfsFileTarget::Path(path),
+        ..
+    } = kind
+    {
         if ctx.kernel.vfs.is_bind_path(&path) {
             return dispatch_bind_stat(ctx, ofd_id, path);
         }
@@ -75,7 +80,11 @@ pub fn sys_readlinkat(
         path_ptr,
         false,
         |binds, norm| binds.readlink_path(&norm).map(HostFsResult::ReadLink),
-        |c, norm, view| c.kernel.vfs.readlink(&norm, view).map(HostFsResult::ReadLink),
+        |c, norm, view| {
+            let target = c.kernel.vfs.readlink(&norm, view)?;
+            c.kernel.vfs.touch_path_atime(&norm);
+            Ok(HostFsResult::ReadLink(target))
+        },
     );
     let target = match step {
         AsyncFsStep::Blocked => return SyscallOutcome::Block,
@@ -228,8 +237,8 @@ pub fn sys_utimensat(
         }
     };
     if path_ptr == 0 || ctx.kernel.fs_async.pinned_ofd(ctx.tid).is_some() {
-        let (ofd_id, path) = match lookup_or_pinned_ofd(ctx.kernel, ctx.tid, dirfd) {
-            Ok((id, OpenFileKind::VfsFile { path, .. }, _)) => (id, path),
+        let (ofd_id, target) = match lookup_or_pinned_ofd(ctx.kernel, ctx.tid, dirfd) {
+            Ok((id, OpenFileKind::VfsFile { target, .. }, _)) => (id, target),
             Ok(_) => {
                 ctx.kernel.clear_fs_async_tid(ctx.tid);
                 return SyscallOutcome::ok(0);
@@ -239,16 +248,41 @@ pub fn sys_utimensat(
                 return SyscallOutcome::err(e);
             }
         };
-        if ctx.kernel.vfs.is_bind_path(&path) {
-            let out = dispatch_bind_unit(ctx, (ofd_id, &path.clone(), FsChange::Attrib), move |binds| binds.touch_path(&path, false));
-            if out != SyscallOutcome::Block {
+        return match target {
+            VfsFileTarget::Inode { ino, dentry } => {
                 ctx.kernel.clear_fs_async_tid(ctx.tid);
+                ctx.kernel
+                    .vfs
+                    .set_inode_times(ino, new_atime, new_mtime)
+                    .map(|()| {
+                        ctx.kernel.fsn_inode_event(ino, dentry, IN_ATTRIB);
+                        0
+                    })
+                    .into()
             }
-            return out;
-        }
-        ctx.kernel.clear_fs_async_tid(ctx.tid);
-        let res = ctx.kernel.vfs.set_times(&path, new_atime, new_mtime);
-        return res.map(|()| ctx.kernel.fsn_changed(&path, FsChange::Attrib, None)).map(|()| 0).into();
+            VfsFileTarget::Path(path) => {
+                if ctx.kernel.vfs.is_bind_path(&path) {
+                    let out = dispatch_bind_unit(
+                        ctx,
+                        (ofd_id, &path.clone(), FsChange::Attrib),
+                        move |binds| binds.touch_path(&path, false),
+                    );
+                    if out != SyscallOutcome::Block {
+                        ctx.kernel.clear_fs_async_tid(ctx.tid);
+                    }
+                    return out;
+                }
+                ctx.kernel.clear_fs_async_tid(ctx.tid);
+                ctx.kernel
+                    .vfs
+                    .set_times(&path, new_atime, new_mtime)
+                    .map(|()| {
+                        ctx.kernel.fsn_changed(&path, FsChange::Attrib, None);
+                        0
+                    })
+                    .into()
+            }
+        };
     }
     let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
     let out = dispatch_unit_path_op(

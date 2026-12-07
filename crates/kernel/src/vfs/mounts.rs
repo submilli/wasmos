@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::bind::BindMount;
 use super::path::hash_ino;
-use super::{DevFs, ProcFs, S_IFDIR, S_IFMT, SysFs, Vfs, pts_stat};
+use super::{DevFs, ProcFs, SysFs, Vfs, pts_stat};
 
 /// `/`, the overlay tmpfs.
 pub const ROOT_MOUNT_ID: u32 = 1;
@@ -142,7 +142,7 @@ impl Vfs {
         if DevFs::is_builtin(norm_path) {
             return DevFs::stat(norm_path).map_or(0, |st| st.ino);
         }
-        self.overlay.stat(norm_path).map_or(0, |st| st.ino)
+        self.overlay.lookup_ino(norm_path).unwrap_or(0)
     }
 
     /// The overlay inode `norm_path` names, without following a final symlink: its number,
@@ -153,8 +153,7 @@ impl Vfs {
         if self.binds.matches(norm_path) || self.is_dev_node(norm_path) || super::is_ro_synth_path(norm_path) {
             return None;
         }
-        let st = self.overlay.stat(norm_path).ok()?;
-        Some((st.ino, st.mode & S_IFMT == S_IFDIR, st.nlink))
+        self.overlay.lookup_ino(norm_path).and_then(|ino| self.overlay.inode_summary(ino))
     }
 
     pub(super) fn refresh_mounts(&mut self) {

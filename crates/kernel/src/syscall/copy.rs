@@ -13,13 +13,13 @@
 mod out;
 
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{O_ACCMODE, O_APPEND, O_RDWR, O_WRONLY, S_IFDIR, S_IFMT};
+use wasmos_abi::linux::{O_ACCMODE, O_APPEND, O_NOATIME, O_RDWR, O_WRONLY, S_IFDIR, S_IFMT};
 use wasmos_abi::wire::inotify::{IN_ACCESS, IN_MODIFY};
 
 use super::fs_async::{AsyncFsStep, acquire_ofd_pos, poll_pending_fs_op, run_host_fs_op};
 use super::seam::{SyscallCtx, SyscallOutcome};
 use crate::event::WaitQueue;
-use crate::fd::OpenFileKind;
+use crate::fd::{OpenFileKind, VfsFileTarget};
 use crate::state::KernelState;
 use crate::vfs::HostFsResult;
 
@@ -50,10 +50,10 @@ impl Side {
         matches!(self.flags & O_ACCMODE, O_WRONLY | O_RDWR)
     }
 
-    /// Path and offset of a file description.
-    fn file(&self) -> Option<(&str, u64)> {
+    /// Target and offset of a file description.
+    fn file(&self) -> Option<(&VfsFileTarget, u64)> {
         match &self.kind {
-            OpenFileKind::VfsFile { path, offset, .. } => Some((path, *offset)),
+            OpenFileKind::VfsFile { target, offset, .. } => Some((target, *offset)),
             _ => None,
         }
     }
@@ -87,7 +87,7 @@ impl Pos {
 /// A copy, as worked out afresh on each entry.
 struct Plan {
     src: Side,
-    src_path: String,
+    src_target: VfsFileTarget,
     src_pos: Pos,
     dst: Side,
     /// The destination's position when it is a file.
@@ -132,9 +132,19 @@ fn commit(ctx: &mut SyscallCtx<'_>, plan: &Plan, n: usize, dst_end: Option<u64>)
         Ok(n)
     })();
     if res.is_ok() && n > 0 {
-        // The overlay reports its own writes (`KernelState::write_file_at`).
-        let bind_dst = plan.dst.file().map(|(p, _)| p.to_string()).filter(|p| ctx.kernel.vfs.is_bind_path(p));
-        ctx.kernel.fsn_event(&plan.src_path, IN_ACCESS);
+        // The overlay reports its own writes (`KernelState::write_target_at`).
+        match &plan.src_target {
+            VfsFileTarget::Inode { ino, dentry } => {
+                ctx.kernel.fsn_inode_event(*ino, *dentry, IN_ACCESS);
+            }
+            VfsFileTarget::Path(path) => {
+                ctx.kernel.fsn_event(path, IN_ACCESS);
+            }
+        }
+        let bind_dst = match plan.dst.file() {
+            Some((VfsFileTarget::Path(p), _)) if ctx.kernel.vfs.is_bind_path(p) => Some(p.clone()),
+            _ => None,
+        };
         if let Some(dst) = bind_dst {
             ctx.kernel.fsn_event(&dst, IN_MODIFY);
         }
@@ -176,16 +186,21 @@ fn run(ctx: &mut SyscallCtx<'_>, plan: &Plan) -> SyscallOutcome {
             return out;
         }
     }
-    let src_bind = ctx.kernel.vfs.is_bind_path(&plan.src_path);
-    let dst_bind = plan.dst.file().filter(|(p, _)| ctx.kernel.vfs.is_bind_path(p)).map(|(p, _)| p.to_string());
+    let src_bind = match &plan.src_target {
+        VfsFileTarget::Path(p) if ctx.kernel.vfs.is_bind_path(p) => Some(p.clone()),
+        _ => None,
+    };
+    let dst_bind = match plan.dst.file() {
+        Some((VfsFileTarget::Path(p), _)) if ctx.kernel.vfs.is_bind_path(p) => Some(p.clone()),
+        _ => None,
+    };
     let avail = ctx.kernel.budget.limit().saturating_sub(ctx.kernel.budget.used());
     let want = plan.want.min(CHUNK).min(usize::try_from(avail).unwrap_or(usize::MAX).max(1));
     let src_off = plan.src_pos.at();
-    if src_bind {
+    if let Some(src_path) = src_bind {
         let Some(binds) = ctx.kernel.vfs.bind_snapshot() else {
             return finish(ctx, Err(Errno::Enoent));
         };
-        let src_path = plan.src_path.clone();
         let dst = dst_bind.zip(plan.dst_pos.map(Pos::at));
         let limit = ctx.kernel.vfs.budget_limit();
         let step = run_host_fs_op(ctx, move || {
@@ -210,19 +225,34 @@ fn run(ctx: &mut SyscallCtx<'_>, plan: &Plan) -> SyscallOutcome {
             AsyncFsStep::Ready(Err(e)) => finish(ctx, Err(source_error(plan, e))),
         };
     }
-    let view = ctx.kernel.build_proc_view();
-    match ctx.kernel.vfs.read_at(&plan.src_path, src_off, want, &view) {
+    let res = match &plan.src_target {
+        VfsFileTarget::Inode { ino, .. } => {
+            ctx.kernel
+                .vfs
+                .read_inode_at(*ino, src_off, want, (plan.src.flags & O_NOATIME) == 0)
+        }
+        VfsFileTarget::Path(path) => {
+            let view = ctx.kernel.build_proc_view();
+            ctx.kernel.vfs.read_at(path, src_off, want, &view)
+        }
+    };
+    match res {
         Ok(bytes) => out::write_out(ctx, plan, &bytes),
         Err(e) => finish(ctx, Err(source_error(plan, e))),
     }
 }
 
-fn is_overlay_dir(k: &KernelState, path: &str) -> bool {
-    if k.vfs.is_bind_path(path) {
-        return false;
+fn is_overlay_dir(k: &KernelState, target: &VfsFileTarget) -> bool {
+    match target {
+        VfsFileTarget::Inode { ino, .. } => k.vfs.inode_is_dir(*ino),
+        VfsFileTarget::Path(path) => {
+            if k.vfs.is_bind_path(path) {
+                return false;
+            }
+            let view = k.build_proc_view();
+            k.vfs.stat(path, &view).is_ok_and(|st| st.mode & S_IFMT == S_IFDIR)
+        }
     }
-    let view = k.build_proc_view();
-    k.vfs.stat(path, &view).is_ok_and(|st| st.mode & S_IFMT == S_IFDIR)
 }
 
 /// `sendfile(out_fd, in_fd, offset, count)`. The source must be a file (`EINVAL` otherwise, as
@@ -234,17 +264,17 @@ pub fn sys_sendfile(ctx: &mut SyscallCtx<'_>, out_fd: i32, in_fd: i32, offset_pt
         if !src.readable() || !dst.writable() {
             return Err(Errno::Ebadf);
         }
-        let (src_path, src_off) = src.file().map(|(p, o)| (p.to_string(), o)).ok_or(Errno::Einval)?;
+        let (src_target, src_off) = src.file().map(|(t, o)| (t.clone(), o)).ok_or(Errno::Einval)?;
         if dst.file().is_some() && dst.flags & O_APPEND != 0 {
             return Err(Errno::Einval);
         }
-        if is_overlay_dir(ctx.kernel, &src_path) {
+        if is_overlay_dir(ctx.kernel, &src_target) {
             return Err(Errno::Einval);
         }
         let src_pos = Pos::new(ctx, offset_ptr, src_off)?;
         let dst_pos = dst.file().map(|(_, o)| Pos::File(o));
         let want = usize::try_from(count.min(SENDFILE_MAX)).unwrap_or(CHUNK);
-        Ok(Plan { src, src_path, src_pos, dst, dst_pos, want, sendfile: true })
+        Ok(Plan { src, src_target, src_pos, dst, dst_pos, want, sendfile: true })
     })();
     match plan {
         Ok(p) => run(ctx, &p),
@@ -271,11 +301,11 @@ pub fn sys_copy_file_range(
             return Err(Errno::Einval);
         }
         let (src, dst) = (Side::lookup(ctx.kernel, fd_in)?, Side::lookup(ctx.kernel, fd_out)?);
-        let ((src_path, src_off), (dst_path, dst_off)) = match (src.file(), dst.file()) {
-            (Some((sp, so)), Some((dp, d_off))) => ((sp.to_string(), so), (dp.to_string(), d_off)),
+        let ((src_target, src_off), (dst_target, dst_off)) = match (src.file(), dst.file()) {
+            (Some((st, so)), Some((dt, d_off))) => ((st.clone(), so), (dt.clone(), d_off)),
             _ => return Err(Errno::Einval),
         };
-        if is_overlay_dir(ctx.kernel, &src_path) || is_overlay_dir(ctx.kernel, &dst_path) {
+        if is_overlay_dir(ctx.kernel, &src_target) || is_overlay_dir(ctx.kernel, &dst_target) {
             return Err(Errno::Eisdir);
         }
         if !src.readable() || !dst.writable() || dst.flags & O_APPEND != 0 {
@@ -285,11 +315,16 @@ pub fn sys_copy_file_range(
         let dst_pos = Pos::new(ctx, off_out_ptr, dst_off)?;
         let want = len.min(SENDFILE_MAX);
         let (a, b) = (src_pos.at(), dst_pos.at());
-        if src_path == dst_path && b < a.saturating_add(want) && a < b.saturating_add(want) {
+        let same_file = match (&src_target, &dst_target) {
+            (VfsFileTarget::Inode { ino: x, .. }, VfsFileTarget::Inode { ino: y, .. }) => x == y,
+            (VfsFileTarget::Path(x), VfsFileTarget::Path(y)) => x == y,
+            _ => false,
+        };
+        if same_file && b < a.saturating_add(want) && a < b.saturating_add(want) {
             return Err(Errno::Einval);
         }
         let want = usize::try_from(want).unwrap_or(CHUNK);
-        Ok(Plan { src, src_path, src_pos, dst, dst_pos: Some(dst_pos), want, sendfile: false })
+        Ok(Plan { src, src_target, src_pos, dst, dst_pos: Some(dst_pos), want, sendfile: false })
     })();
     match plan {
         Ok(p) => run(ctx, &p),

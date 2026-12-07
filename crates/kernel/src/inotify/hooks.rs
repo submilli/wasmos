@@ -7,15 +7,16 @@
 #![forbid(unsafe_code)]
 
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{EPOLLRDNORM, POLLIN};
+use wasmos_abi::linux::{EPOLLRDNORM, O_NOATIME, POLLIN};
 use wasmos_abi::wire::inotify::{
     IN_ACCESS, IN_ATTRIB, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_ISDIR, IN_MODIFY, IN_MOVE_SELF,
     IN_MOVED_FROM, IN_MOVED_TO,
 };
 
 use crate::event::WaitQueue;
+use crate::fd::VfsFileTarget;
 use crate::state::KernelState;
-use crate::vfs::{ProcView, split_parent};
+use crate::vfs::{DentryId, Ino, ProcView, split_parent};
 
 /// What a path operation did to the object at its path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +137,68 @@ impl KernelState {
         }
         let s = self.fsn_subject(path);
         self.fsn_deliver(&s, event, 0, To::Both);
+    }
+
+    /// `event` on overlay `ino` (opened via `dentry`), delivering to watches on `ino` itself and
+    /// to watches on `dentry`'s live parent directory if `dentry` is still linked.
+    pub fn fsn_inode_event(&mut self, ino: Ino, dentry: DentryId, event: u32) {
+        if !self.inotify.has_watches() {
+            return;
+        }
+        let Some((_, is_dir, _)) = self.vfs.inode_summary(ino) else {
+            return;
+        };
+        let mask = event | if is_dir { IN_ISDIR } else { 0 };
+        let mut woken = Vec::new();
+        if let Some((parent_ino, name)) = self.vfs.dentry_live_parent(dentry) {
+            woken.extend(
+                self.inotify
+                    .dispatch(("", Some(parent_ino)), (mask, 0, &name), &self.budget),
+            );
+        }
+        woken.extend(
+            self.inotify
+                .dispatch(("", Some(ino)), (mask, 0, ""), &self.budget),
+        );
+        self.fsn_wake(woken);
+    }
+
+    /// Reads overlay `ino` (opened via `dentry`) at `offset`, updating `atime` when `update_atime`
+    /// is set and reporting `IN_ACCESS` when a byte was read.
+    pub fn read_inode_at(
+        &mut self,
+        ino: Ino,
+        dentry: DentryId,
+        offset: u64,
+        max_len: usize,
+        update_atime: bool,
+    ) -> Result<Vec<u8>, Errno> {
+        let bytes = self.vfs.read_inode_at(ino, offset, max_len, update_atime)?;
+        if !bytes.is_empty() {
+            self.fsn_inode_event(ino, dentry, IN_ACCESS);
+        }
+        Ok(bytes)
+    }
+
+    /// Reads non-bind `target` at `offset`, updating `atime` on overlay inodes unless `O_NOATIME`
+    /// is set in `status_flags` and reporting `IN_ACCESS` when a byte was read.
+    pub fn read_target_at(
+        &mut self,
+        target: &VfsFileTarget,
+        offset: u64,
+        max_len: usize,
+        status_flags: i32,
+    ) -> Result<Vec<u8>, Errno> {
+        let update_atime = (status_flags & O_NOATIME) == 0;
+        match target {
+            VfsFileTarget::Inode { ino, dentry } => {
+                self.read_inode_at(*ino, *dentry, offset, max_len, update_atime)
+            }
+            VfsFileTarget::Path(path) => {
+                let view = self.build_proc_view();
+                self.read_file_at(path, offset, max_len, &view)
+            }
+        }
     }
 
     /// Reads the file at `path` (not on a bind mount) at `offset`, reporting `IN_ACCESS` when a

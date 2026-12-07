@@ -22,10 +22,17 @@ use crate::syscall::io::{
 use crate::syscall::{SyscallHarness, SyscallOutcome};
 
 fn open_vfs_fd(h: &mut SyscallHarness, fd: i32, path: &str, flags: i32) {
-    let ofd = h.kernel.alloc_ofd(
-        OpenFileKind::VfsFile { path: path.to_string(), offset: 0, dir_index: 0, dir_snapshot: None },
-        flags,
-    );
+    let kind = if h.kernel.vfs.is_overlay_path(path) {
+        match h.kernel.vfs.open_overlay(path, flags, 0o644) {
+            Ok(crate::vfs::OverlayOpen::Inode { ino, dentry, .. }) => {
+                OpenFileKind::vfs_inode(ino, dentry)
+            }
+            _ => OpenFileKind::vfs_path(path.to_string()),
+        }
+    } else {
+        OpenFileKind::vfs_path(path.to_string())
+    };
+    let ofd = h.kernel.alloc_ofd(kind, flags);
     if let Ok(p) = h.kernel.active_proc_mut() {
         p.fds.insert(fd, FdEntry { ofd_id: ofd, cloexec: false });
     }

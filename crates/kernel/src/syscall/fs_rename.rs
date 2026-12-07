@@ -74,19 +74,10 @@ pub fn sys_renameat2(
             move |k: &mut KernelState, o: &str, n: &str, dir| k.fsn_renamed((o, n), exchange, None, dir),
         ),
         move |c, o, n| {
-            let keep_target = o != n && c.kernel.vfs_path_is_open(n);
             let replaced = c.kernel.fsn_capture(n);
-            let renamed = c.kernel.vfs.rename_mode(o, n, mode, keep_target)?;
+            let renamed = c.kernel.vfs.rename_mode(o, n, mode)?;
             if renamed.moved {
                 c.kernel.fsn_renamed((o, n), exchange, replaced, false);
-            }
-            if let Some(hidden) = renamed.hidden {
-                c.kernel.retarget_vfs_paths(n, &hidden);
-            }
-            if renamed.moved && mode == RenameMode::Exchange {
-                c.kernel.swap_vfs_paths(o, n);
-            } else if renamed.moved {
-                c.kernel.retarget_vfs_paths(o, n);
             }
             c.kernel.gc_dropped_fifos();
             Ok(0)

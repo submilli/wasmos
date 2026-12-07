@@ -1,18 +1,44 @@
-//! Writes to the file an open `VfsFile` description names. A `/proc` file a write changes
-//! (`ProcFs::tunable`) sets state of the process it belongs to; any other path goes to the VFS.
-//! Every write path (`write`, `writev`, `pwrite*`, `sendfile`, `copy_file_range`)
-//! comes through here, so none of them knows about `/proc`.
+//! Writes to the file an open `VfsFile` description names. Overlay/tmpfs descriptions write
+//! directly to their [`crate::vfs::Ino`]; a `/proc` file a write changes (`ProcFs::tunable`) sets
+//! state of the process it belongs to; any other path goes to the VFS.
 
 use wasmos_abi::Errno;
 use wasmos_abi::wire::inotify::IN_MODIFY;
 
+use super::VfsFileTarget;
 use crate::state::KernelState;
 use crate::vfs::{ProcFs, ProcTunable, parse_oom_score_adj};
 
 impl KernelState {
+    /// Writes `data` at `offset` (at the end with `append`) to an open [`VfsFileTarget`].
+    pub fn write_target_at(
+        &mut self,
+        target: &VfsFileTarget,
+        offset: u64,
+        data: &[u8],
+        append: bool,
+    ) -> Result<(usize, u64), Errno> {
+        match target {
+            VfsFileTarget::Inode { ino, dentry } => {
+                let res = self.vfs.write_inode_at(*ino, offset, data, append);
+                if res.as_ref().is_ok_and(|&(n, _)| n > 0) {
+                    self.fsn_inode_event(*ino, *dentry, IN_MODIFY);
+                }
+                res
+            }
+            VfsFileTarget::Path(norm_path) => self.write_file_at(norm_path, offset, data, append),
+        }
+    }
+
     /// Writes `data` at `offset` (at the end with `append`) to the file at `norm_path`, and
     /// returns the bytes written and the offset after them.
-    pub fn write_file_at(&mut self, norm_path: &str, offset: u64, data: &[u8], append: bool) -> Result<(usize, u64), Errno> {
+    pub fn write_file_at(
+        &mut self,
+        norm_path: &str,
+        offset: u64,
+        data: &[u8],
+        append: bool,
+    ) -> Result<(usize, u64), Errno> {
         let Some((pid, tunable)) = ProcFs::tunable(norm_path) else {
             let res = self.vfs.write_at(norm_path, offset, data, append);
             if res.as_ref().is_ok_and(|&(n, _)| n > 0) {

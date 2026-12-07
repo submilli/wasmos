@@ -1,30 +1,34 @@
-//! Open descriptions of VFS files follow their file across `rename` and `unlink`.
+//! Open descriptions of host bind-mounted files follow silly-renames across `rename` and `unlink`.
 //!
-//! A [`OpenFileKind::VfsFile`] names its file by path, so whatever moves a file moves the
-//! descriptions that name it: `rename` of the file or of a directory above it, and `unlink` of
-//! an open file, which moves it to a hidden name (`/.unlinked/<ino>` on the overlay, a hidden
-//! name beside it on a bind mount; see `vfs::bind_hidden`) until its last description closes.
+//! Overlay/tmpfs open descriptions hold `(Ino, DentryId)` directly (`VfsFileTarget::Inode`) and
+//! never need path retargeting or hidden files (`docs/arch.md` §11.5; `docs/arch-plan.md` M6-04).
+//! Until `M7-04` moves host mounts onto capability handles, bind-mounted descriptions hold their
+//! guest path (`VfsFileTarget::Path`) and follow the moves recorded by `vfs::bind_hidden`.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::OpenFileKind;
+use super::{OpenFileKind, VfsFileTarget};
 use crate::state::KernelState;
 use crate::vfs::path::rebase_path;
 
 impl KernelState {
-    /// Whether an open file description names `path`.
+    /// Whether an open bind-mounted file description names `path`.
     #[must_use]
-    pub fn vfs_path_is_open(&self, path: &str) -> bool {
+    pub fn bind_path_is_open(&self, path: &str) -> bool {
         self.open_files.values().any(|o| {
-            o.ref_count > 0 && matches!(&o.kind, OpenFileKind::VfsFile { path: p, .. } if p == path)
+            o.ref_count > 0
+                && matches!(
+                    &o.kind,
+                    OpenFileKind::VfsFile { target: VfsFileTarget::Path(p), .. } if p == path
+                )
         })
     }
 
-    /// Points the descriptions that name `old`, or a path under it, at the same place under `new`.
-    pub fn retarget_vfs_paths(&mut self, old: &str, new: &str) {
+    /// Points bind-mounted descriptions that name `old`, or a path under it, at the same place under `new`.
+    pub fn retarget_bind_paths(&mut self, old: &str, new: &str) {
         for ofd in self.open_files.values_mut() {
-            if let OpenFileKind::VfsFile { path, .. } = &mut ofd.kind {
+            if let OpenFileKind::VfsFile { target: VfsFileTarget::Path(path), .. } = &mut ofd.kind {
                 if let Some(moved) = rebase_path(path, old, new) {
                     *path = moved;
                 }
@@ -40,18 +44,6 @@ impl KernelState {
         }
     }
 
-    /// `RENAME_EXCHANGE` of `a` and `b`: descriptions under one now name the same place under
-    /// the other.
-    pub fn swap_vfs_paths(&mut self, a: &str, b: &str) {
-        for ofd in self.open_files.values_mut() {
-            if let OpenFileKind::VfsFile { path, .. } = &mut ofd.kind {
-                if let Some(moved) = rebase_path(path, a, b).or_else(|| rebase_path(path, b, a)) {
-                    *path = moved;
-                }
-            }
-        }
-    }
-
     /// Paths of the bind-mounted files that are open, for a bind operation to keep them.
     #[must_use]
     pub fn open_bind_paths(&self) -> Arc<BTreeSet<String>> {
@@ -59,7 +51,9 @@ impl KernelState {
             return Arc::default();
         }
         let paths = self.open_files.values().filter_map(|o| match &o.kind {
-            OpenFileKind::VfsFile { path, .. } if o.ref_count > 0 && self.vfs.is_bind_path(path) => {
+            OpenFileKind::VfsFile { target: VfsFileTarget::Path(path), .. }
+                if o.ref_count > 0 && self.vfs.is_bind_path(path) =>
+            {
                 Some(path.clone())
             }
             _ => None,
@@ -71,20 +65,16 @@ impl KernelState {
     /// file hidden for descriptions that have closed since is removed.
     pub fn apply_bind_moves(&mut self) {
         for (old, new) in self.vfs.take_bind_moves() {
-            self.retarget_vfs_paths(&old, &new);
-            if self.vfs.is_bind_hidden(&new) && !self.vfs_path_is_open(&new) {
+            self.retarget_bind_paths(&old, &new);
+            if self.vfs.is_bind_hidden(&new) && !self.bind_path_is_open(&new) {
                 self.vfs.purge_bind_hidden(&new);
             }
         }
     }
 
-    /// The last description naming `path` has closed: a hidden file goes away.
-    pub(super) fn release_vfs_path(&mut self, path: &str) {
-        if path.starts_with("/.unlinked/") {
-            if !self.vfs_path_is_open(path) {
-                self.vfs.purge_unlinked(path);
-            }
-        } else if self.vfs.is_bind_hidden(path) && !self.vfs_path_is_open(path) {
+    /// The last description naming `path` has closed: a hidden bind-mounted file goes away.
+    pub(super) fn release_bind_path(&mut self, path: &str) {
+        if self.vfs.is_bind_hidden(path) && !self.bind_path_is_open(path) {
             self.vfs.purge_bind_hidden(path);
         }
     }

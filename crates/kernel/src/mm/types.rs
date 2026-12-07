@@ -174,6 +174,7 @@ pub enum VmaBacking {
     Anonymous,
     /// File-backed mapping (`MAP_PRIVATE` copy or `MAP_SHARED` VFS writeback).
     File {
+        ino: Option<u64>,
         path: String,
         offset: u64,
         /// Byte length covered by the original mapping for `MAP_SHARED` writeback clamping
@@ -275,8 +276,9 @@ impl Vma {
                     offset: offset.saturating_add(left_len),
                 },
             ),
-            VmaBacking::File { path, offset, valid_len, file_writable, may_have_dirty } => (
+            VmaBacking::File { ino, path, offset, valid_len, file_writable, may_have_dirty } => (
                 VmaBacking::File {
+                    ino,
                     path: path.clone(),
                     offset,
                     valid_len: valid_len.min(left_len),
@@ -284,6 +286,7 @@ impl Vma {
                     may_have_dirty,
                 },
                 VmaBacking::File {
+                    ino,
                     path,
                     offset: offset.saturating_add(left_len),
                     valid_len: valid_len.saturating_sub(left_len),
@@ -317,9 +320,9 @@ impl Vma {
                 VmaBacking::SharedObject { object: o2, offset: off2 },
             ) => o1.id() == o2.id() && off1.checked_add(self.len) == Some(*off2),
             (
-                VmaBacking::File { path: p1, offset: o1, valid_len: vl1, file_writable: w1, may_have_dirty: d1 },
-                VmaBacking::File { path: p2, offset: o2, file_writable: w2, may_have_dirty: d2, .. },
-            ) => p1 == p2 && w1 == w2 && d1 == d2 && *vl1 == self.len && o1.checked_add(self.len) == Some(*o2),
+                VmaBacking::File { ino: i1, path: p1, offset: o1, valid_len: vl1, file_writable: w1, may_have_dirty: d1 },
+                VmaBacking::File { ino: i2, path: p2, offset: o2, file_writable: w2, may_have_dirty: d2, .. },
+            ) => i1 == i2 && p1 == p2 && w1 == w2 && d1 == d2 && *vl1 == self.len && o1.checked_add(self.len) == Some(*o2),
             _ => false,
         }
     }
@@ -343,11 +346,12 @@ impl Vma {
         if self.sharing != VmaSharing::Shared {
             return None;
         }
-        if let VmaBacking::File { path, offset, valid_len, may_have_dirty: true, .. } = &self.backing {
+        if let VmaBacking::File { ino, path, offset, valid_len, may_have_dirty: true, .. } = &self.backing {
             if *valid_len > 0 {
                 return Some(SharedWritebackSpan {
                     start: self.start,
                     end: self.start.saturating_add(*valid_len),
+                    ino: *ino,
                     path: path.clone(),
                     file_off: *offset,
                 });
@@ -362,6 +366,7 @@ impl Vma {
 pub struct SharedWritebackSpan {
     pub start: u64,
     pub end: u64,
+    pub ino: Option<u64>,
     pub path: String,
     pub file_off: u64,
 }
@@ -388,6 +393,7 @@ pub enum BrkPlan {
 pub enum MmapBackingReq {
     Anonymous,
     File {
+        ino: Option<u64>,
         path: String,
         offset: u64,
         file_writable: bool,

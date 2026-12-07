@@ -37,7 +37,7 @@ fn read_path(h: &mut SyscallHarness, path: &str) -> Vec<u8> {
 fn fd_path(h: &SyscallHarness, fd: i32) -> String {
     let ofd = h.kernel.active_proc().ok().and_then(|p| p.fds.get(&fd)).map(|e| e.ofd_id);
     match ofd.and_then(|id| h.kernel.open_files.get(&id)).map(|o| &o.kind) {
-        Some(OpenFileKind::VfsFile { path, .. }) => path.clone(),
+        Some(kind @ OpenFileKind::VfsFile { .. }) => kind.proc_link(&h.kernel.vfs),
         other => panic!("fd {fd} is not a VFS file: {other:?}"),
     }
 }

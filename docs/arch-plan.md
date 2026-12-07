@@ -186,8 +186,8 @@ Last updated: 2026-12-07. This is the only place status is recorded.
 | M6-01 | `hostmem`: shared objects and aliasing | M | Fable 5.2 | M3-02 | `done` |
 | M6-02 | Race-tolerant guest memory access | M | Fable 5.2 | M3-02 | `done` |
 | M6-03 | Shared anonymous mappings | M | Opus 5.5 | M6-01, M3-06 | `done` |
-| M6-04 | Inodes in the VFS | XL | Fable 5.2 | M1-03 | `ready` |
-| M6-05 | Mappable file content | M | Opus 5.5 | M6-04, M6-01 | `waiting` |
+| M6-04 | Inodes in the VFS | XL | Fable 5.2 | M1-03 | `done` |
+| M6-05 | Mappable file content | M | Opus 5.5 | M6-04, M6-01 | `ready` |
 | M6-06 | POSIX shm and memfd | M | Opus 5.5 | M6-05 | `waiting` |
 | M6-07 | Shared futex keys | S | Opus 5.5 | M6-03, M5-02 | `ready` |
 | M6-08 | Shared-memory conformance | M | Opus 5.5 | M6-06, M6-07 | `waiting` |
@@ -201,7 +201,7 @@ Last updated: 2026-12-07. This is the only place status is recorded.
 | M7-01 | OS API | M | Fable 5.2 | M2-03 | `ready` |
 | M7-02 | Outcomes | S | Opus 5.5 | M7-01 | `waiting` |
 | M7-03 | Clock and entropy providers | S | Opus 5.5 | M7-01 | `waiting` |
-| M7-04 | `HostFs` on capability handles | L | Fable 5.2 | M6-04 | `waiting` |
+| M7-04 | `HostFs` on capability handles | L | Fable 5.2 | M6-04 | `ready` |
 | M7-05 | `HostNet` and policy | L | Fable 5.2 | M2-05 | `ready` |
 | M7-06 | Console | M | Opus 5.5 | M7-01 | `waiting` |
 | M7-07 | Limits and budget audit | L | Fable 5.2 | M3-05 | `ready` |
@@ -1489,6 +1489,10 @@ Repo: K · Depends: M6-01, M3-06 · Model: Opus 5.5
 Repo: K · Depends: M1-03 · Model: Fable 5.2
 - **Do:** In parts: an inode table and directory entries; open files hold inodes; unlink and rename on inodes, removing the hidden unlinked directory; name-based directory cursors; hard links; modification/access times from the clock; and move advisory record locks onto VFS inodes. (Directory-into-subdir `rename`, `/dev/full`, `/dev/zero` 1 MiB reads, `utimensat` `atime`/`ENOTDIR`, and POSIX `fcntl` record locks were fixed early; `busybox-suite/{dd,du,mv}`, `libc-test/functional/utime`, and `libc-test/functional/fcntl` already pass.)
 - **Done when:** a descriptor survives rename; `rm -r` of a large directory succeeds.
+- **Outcome (2026-12-07):**
+  - **Inode table, directory entries, hard links, and name-based cursors (`crates/kernel/src/vfs/{inode.rs,inode_ops.rs,overlay.rs,overlay_ino.rs,overlay_path.rs,overlay_dir.rs,overlay_rename.rs,mounts.rs,dev_proc.rs,mod.rs}`):** replaced `OverlayTmpFs`'s flat `paths: BTreeMap<String, u64>` table with `inodes: BTreeMap<Ino, Inode>` and `dentries: BTreeMap<DentryId, Dentry>`, storing per-directory `BTreeMap<String, DentryId>` children, directory `self_dentry` pointers (so `".."` reports the real parent `d_ino` and open descriptors reconstruct live paths or `" (deleted)"` `/proc/<pid>/fd` links in `O(depth)`), and `nlink` (`2 + subdirs` on directories, reference-counted on files/hard links). Implemented `O(1)` dentry/inode `unlink`, `rename`, and `RENAME_EXCHANGE` without any hidden `/.unlinked/` directory (reaping unlinked dentries and zero-`nlink` inodes once `open_refs == 0`), `link_ino` for `linkat(..., AT_EMPTY_PATH)`, and `O(1)` name-based `DirCursorState` directory streaming (`BTreeMap::range((Bound::Excluded(prev), Bound::Unbounded))` with bounded `telldir`/`seekdir` cookie recall).
+  - **Open files, `MAP_SHARED` writeback, `Clock` timestamps, and VFS-owned advisory locks (`crates/kernel/src/fd/{mod.rs,ops.rs,locks.rs,proc_view.rs,proc_write.rs,retarget.rs}`, `crates/kernel/src/vfs/locks.rs`, `crates/kernel/src/inotify/hooks.rs`, `crates/kernel/src/mm/{types.rs,ops.rs,mremap_madvise.rs,flush.rs}`, `crates/kernel/src/syscall/{mod.rs,seam.rs,fs.rs,fs_attr.rs,fs_open.rs,fs_rename.rs,fs_stat.rs,fs_getdents.rs,io.rs,io_vfs.rs,io_vec.rs,io_pvec.rs,ioctl.rs,copy.rs,copy_out.rs,mm.rs,mm_ops.rs,spawn_actions.rs,spawn_actions_open.rs,spawn_async.rs}`, `crates/vm/src/session.rs`):** changed `OpenFileKind::VfsFile` to hold `VfsFileTarget::Inode { ino, dentry }` and `DirStream::Cursor` for overlay descriptors (routing `read*`, `write*`, `fstat`, `lseek`, `getdents64`, `fchdir`, `ftruncate`, `fallocate`, `fchmod`, `futimens`, `mmap`, `sendfile`, `copy_file_range`, `inotify` events, and `/proc/self/fd/<n>` magic-link reopening directly by inode), persisted `ino: Option<u64>` on `VmaBacking::File` / `SharedWritebackSpan` so `MAP_SHARED` writeback survives `rename`/`unlink`, wired the OS `Clock` into `Vfs::set_clock` in `session.rs` (updating parent directory `mtime` on create/unlink/link/rename, file `mtime` on non-empty write/truncate, and file/dir/symlink `atime` on read/`getdents64`/`readlinkat`/`mmap`/`execve` honoring `O_NOATIME`), and moved POSIX advisory byte-range record locks (`fcntl` `F_GETLK`/`F_SETLK`/`F_SETLKW`) off `KernelState::file_locks` onto `Inode::locks` in `Vfs` (`VfsLockKey`).
+  - **Verification (`crates/kernel/src/syscall/vfs_inodes_tests.rs`, `crates/vm/tests/vfs_inodes.rs`):** engine-free kernel unit tests cover file & `dirfd` survival across file/ancestor `rename`, `RENAME_EXCHANGE`, replacement, and `unlink` (zero `/.unlinked/`, `/proc/self/fd/<n>` `" (deleted)"` + magic-link reopen), directory `st_nlink` + `".."` `d_ino` + `linkat(AT_EMPTY_PATH)` + `copy_file_range` hard-link overlap rejection, a 5,000-entry `rm -r` directory sweep with `budget.used() == 0` + `seekdir` after unlinking at the cookie, `FakeClock` `atime`/`mtime`/`O_NOATIME`, per-inode `fcntl` record locks across hard links surviving `rename`/`unlink` and waking `F_SETLKW` waiters, and `MAP_SHARED` writeback after `rename`; end-to-end VM tests verify BusyBox `rm -rf` of a 2,500-file multi-directory tree and shell descriptor survival across `mv` and `rm`, plus guest Wasm `FakeClock` timestamps, hard-link locks, and renamed `MAP_SHARED` writeback. `M6-05` and `M7-04` are now `ready`.
 
 ### M6-05 · Mappable file content `M`
 Repo: K · Depends: M6-04, M6-01 · Model: Opus 5.5

@@ -6,11 +6,11 @@
 use wasmos_abi::linux::{
     MADV_DONTNEED, MADV_NORMAL, MADV_POPULATE_WRITE, MADV_WIPEONFORK, MAP_FIXED_NOREPLACE,
     MAP_PRIVATE, MREMAP_DONTUNMAP, MREMAP_FIXED, MREMAP_MAYMOVE, MS_ASYNC, MS_SYNC, O_RDONLY,
-    O_RDWR, PROT_EXEC, PROT_NONE, PROT_READ,
+    O_RDWR, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 
 use super::*;
-use crate::fd::{FdEntry, alloc_lowest_fd};
+use crate::fd::{FdEntry, OpenFileKind, alloc_lowest_fd};
 use crate::mem::{GuestMem, PagePerm, SliceGuestMem};
 use crate::syscall::SyscallHarness;
 
@@ -164,7 +164,12 @@ fn map_shared_msync_mprotect_ro_and_exit_flush_writeback_to_vfs() {
     assert_eq!(h.kernel.vfs.ensure_file("/shared.dat", 0o644, true, false), Ok(()));
     assert_eq!(h.kernel.vfs.write_at("/shared.dat", 0, b"hello world!", false), Ok((12, 12)));
 
-    let kind = OpenFileKind::VfsFile { path: "/shared.dat".to_string(), offset: 0, dir_index: 0, dir_snapshot: None };
+    let Ok(crate::vfs::OverlayOpen::Inode { ino, dentry, .. }) =
+        h.kernel.vfs.open_overlay("/shared.dat", O_RDWR, 0)
+    else {
+        panic!("open_overlay /shared.dat");
+    };
+    let kind = OpenFileKind::vfs_inode(ino, dentry);
     let ofd_id = h.kernel.alloc_ofd(kind.clone(), O_RDWR);
     let ro_ofd_id = h.kernel.alloc_ofd(kind, O_RDONLY);
     let (file_fd, ro_fd) = if let Ok(p) = h.kernel.active_proc_mut() {
@@ -229,7 +234,12 @@ fn shared_file_writeback_does_not_depend_on_the_guests_protection() {
     let mut h = SyscallHarness::new();
     assert_eq!(h.kernel.vfs.ensure_file("/hidden.dat", 0o644, true, false), Ok(()));
     assert_eq!(h.kernel.vfs.write_at("/hidden.dat", 0, b"............", false), Ok((12, 12)));
-    let kind = OpenFileKind::VfsFile { path: "/hidden.dat".to_string(), offset: 0, dir_index: 0, dir_snapshot: None };
+    let Ok(crate::vfs::OverlayOpen::Inode { ino, dentry, .. }) =
+        h.kernel.vfs.open_overlay("/hidden.dat", O_RDWR, 0)
+    else {
+        panic!("open_overlay /hidden.dat");
+    };
+    let kind = OpenFileKind::vfs_inode(ino, dentry);
     let ofd_id = h.kernel.alloc_ofd(kind, O_RDWR);
     let fd = match h.kernel.active_proc_mut() {
         Ok(p) => {

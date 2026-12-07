@@ -72,15 +72,20 @@ fn overlay_hardlink_unlinked_while_open_keeps_remaining_link_and_shares_writes()
     assert_eq!(vfs.write_at("/tmp/open.txt", 0, b"v1", false), Ok((2, 2)));
     assert_eq!(vfs.link("/tmp/open.txt", "/tmp/keep.txt"), Ok(()));
 
-    let hidden = vfs.move_to_unlinked("/tmp/open.txt");
-    assert!(hidden.is_ok());
-    let hidden_path = hidden.unwrap_or_default();
+    let Ok(super::OverlayOpen::Inode { ino, dentry, .. }) =
+        vfs.open_overlay("/tmp/open.txt", wasmos_abi::linux::O_RDWR, 0)
+    else {
+        return;
+    };
+    vfs.retain_open_inode(ino, dentry);
+    assert_eq!(vfs.unlink("/tmp/open.txt", false), Ok(()));
+    assert_eq!(vfs.dentry_display_path(dentry), "/tmp/open.txt (deleted)");
 
     assert_eq!(vfs.stat("/tmp/keep.txt", &view).map(|s| s.nlink), Ok(1));
-    assert_eq!(vfs.write_at(&hidden_path, 0, b"v2", false), Ok((2, 2)));
+    assert_eq!(vfs.write_inode_at(ino, 0, b"v2", false), Ok((2, 2)));
     assert_eq!(vfs.read_all("/tmp/keep.txt", &view), Ok(b"v2".to_vec()));
 
-    vfs.purge_unlinked(&hidden_path);
+    vfs.release_open_inode(ino, dentry);
     assert_eq!(vfs.read_all("/tmp/keep.txt", &view), Ok(b"v2".to_vec()));
 }
 

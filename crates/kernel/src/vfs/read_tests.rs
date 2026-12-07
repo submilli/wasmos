@@ -286,12 +286,7 @@ fn sys_mmap_rejects_and_sys_read_caps_under_tight_budget() {
     h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), Arc::clone(&budget), host.clone());
     h.kernel.vfs.add_bind_mount("/mnt", PathBuf::from("/mock"), true);
 
-    let kind = OpenFileKind::VfsFile {
-        path: "/mnt/huge.bin".to_string(),
-        offset: 0,
-        dir_index: 0,
-        dir_snapshot: None,
-    };
+    let kind = OpenFileKind::vfs_path("/mnt/huge.bin".to_string());
     let ofd_id = h.kernel.alloc_ofd(kind, O_RDONLY);
     let fd = if let Ok(p) = h.kernel.active_proc_mut() {
         let fd = alloc_lowest_fd(&p.fds, 3).unwrap_or(3);

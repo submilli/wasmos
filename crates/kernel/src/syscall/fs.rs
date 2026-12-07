@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "fs_attr.rs"]
+mod attr;
 #[path = "fs_fifo.rs"]
 pub(super) mod fifo;
 #[path = "fs_open.rs"]
@@ -32,6 +34,9 @@ mod bind_identity_tests;
 #[path = "fs_getdents_tests.rs"]
 mod getdents_tests;
 
+pub use self::attr::{
+    sys_fallocate, sys_fchmod, sys_fchmodat, sys_fchown, sys_fchownat, sys_ftruncate, sys_truncate,
+};
 pub use self::fifo::sys_mknodat;
 pub(super) use self::open::{parse_proc_self_fd, report_open};
 pub use self::open::sys_openat;
@@ -45,17 +50,16 @@ pub use self::stat::{
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, O_ACCMODE,
-    O_RDWR, O_WRONLY, S_IFDIR, S_IFLNK, S_IFMT,
+    AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, S_IFDIR, S_IFMT,
 };
 
 use self::stat::dispatch_stat_at;
 use super::fs_async::{
-    AsyncFsStep, dispatch_bind_stat, dispatch_bind_unit, dispatch_path_at, dispatch_two_path_at,
+    AsyncFsStep, dispatch_bind_stat, dispatch_path_at, dispatch_two_path_at,
     dispatch_unit_path_op, lookup_or_pinned_ofd, plan_at_initial,
 };
 use super::seam::{SyscallCtx, SyscallOutcome};
-use crate::fd::OpenFileKind;
+use crate::fd::{OpenFileKind, VfsFileTarget};
 use crate::inotify::hooks::FsChange;
 use crate::state::KernelState;
 use crate::vfs::{BindPathPlan, BindTable, HostFsResult, PathPlan};
@@ -122,10 +126,22 @@ pub fn sys_chdir(ctx: &mut SyscallCtx<'_>, path_ptr: u64) -> SyscallOutcome {
 
 pub fn sys_fchdir(ctx: &mut SyscallCtx<'_>, fd: i32) -> SyscallOutcome {
     let out = (|| -> SyscallOutcome {
-        let (ofd_id, path) = match lookup_fd_kind(ctx.kernel, ctx.tid, fd) {
-            Ok((id, OpenFileKind::VfsFile { path, .. })) => (id, path),
+        let (ofd_id, target) = match lookup_fd_kind(ctx.kernel, ctx.tid, fd) {
+            Ok((id, OpenFileKind::VfsFile { target, .. })) => (id, target),
             Ok(_) => return SyscallOutcome::err(Errno::Enotdir),
             Err(e) => return SyscallOutcome::err(e),
+        };
+        let path = match target {
+            VfsFileTarget::Inode { ino, dentry } => {
+                if !ctx.kernel.vfs.inode_is_dir(ino) {
+                    return SyscallOutcome::err(Errno::Enotdir);
+                }
+                let Some(live) = ctx.kernel.vfs.dentry_live_path(dentry) else {
+                    return SyscallOutcome::err(Errno::Enoent);
+                };
+                return ctx.kernel.active_proc_mut().map(|p| { p.cwd = live; 0 }).into();
+            }
+            VfsFileTarget::Path(path) => path,
         };
         let st = if ctx.kernel.vfs.is_bind_path(&path) {
             match dispatch_bind_stat(ctx, ofd_id, path.clone()) {
@@ -202,16 +218,6 @@ pub fn sys_unlinkat(ctx: &mut SyscallCtx<'_>, dirfd: i32, path_ptr: u64, flags: 
         FsChange::Delete { dir: rmdir },
         move |binds, norm| binds.unlink_keeping_open(norm, rmdir, &open),
         |c, norm, _| {
-            if !rmdir && c.kernel.vfs_path_is_open(norm) {
-                match c.kernel.vfs.move_to_unlinked(norm) {
-                    Ok(hidden_path) => {
-                        c.kernel.retarget_vfs_paths(norm, &hidden_path);
-                        return Ok(0);
-                    }
-                    Err(Errno::Exdev | Errno::Einval) => return Ok(0),
-                    Err(e) => return Err(e),
-                }
-            }
             c.kernel.vfs.unlink(norm, rmdir)?;
             c.kernel.gc_dropped_fifos();
             Ok(0)
@@ -273,7 +279,10 @@ pub fn sys_linkat(
         (|c: &mut SyscallCtx<'_>| {
             if (flags & AT_EMPTY_PATH) != 0 && c.mem.read_cstr(old_ptr)?.is_empty() {
                 return match lookup_fd_kind(c.kernel, c.tid, olddirfd)? {
-                    (_, OpenFileKind::VfsFile { path, .. }) => {
+                    (_, OpenFileKind::VfsFile { target: VfsFileTarget::Inode { ino, .. }, .. }) => {
+                        Ok(PathPlan::Local(format!("inode:{ino}")))
+                    }
+                    (_, OpenFileKind::VfsFile { target: VfsFileTarget::Path(path), .. }) => {
                         if c.kernel.vfs.is_bind_path(&path) {
                             Ok(PathPlan::Bind(BindPathPlan {
                                 start_path: path,
@@ -292,161 +301,14 @@ pub fn sys_linkat(
         }, |c: &mut SyscallCtx<'_>| plan_at_initial(c, newdirfd, new_ptr, false).map(|(p, _)| p)),
         (|binds: &BindTable, o: &str, n: &str| binds.link_paths(o, n).map(|()| false), |k: &mut KernelState, o: &str, n: &str, _| k.fsn_linked(o, n)),
         |c, o, n| {
+            if let Some(ino) = o.strip_prefix("inode:").and_then(|s| s.parse::<u64>().ok()) {
+                c.kernel.vfs.link_inode(ino, n)?;
+                c.kernel.fsn_linked("", n);
+                return Ok(0);
+            }
             c.kernel.vfs.link(o, n)?;
             c.kernel.fsn_linked(o, n);
             Ok(0)
         },
     )
-}
-
-pub fn sys_truncate(ctx: &mut SyscallCtx<'_>, path_ptr: u64, len: u64) -> SyscallOutcome {
-    if len > ctx.kernel.vfs.budget_limit() {
-        return SyscallOutcome::err(Errno::Enospc);
-    }
-    dispatch_unit_path_op(
-        ctx,
-        (AT_FDCWD, path_ptr, true),
-        FsChange::Modify,
-        move |binds, norm| binds.truncate_path(norm, len),
-        |c, norm, _| {
-            c.kernel.vfs.truncate_file(norm, len)?;
-            Ok(0)
-        },
-    )
-}
-
-pub fn sys_ftruncate(ctx: &mut SyscallCtx<'_>, fd: i32, len: u64) -> SyscallOutcome {
-    let out = (|| -> SyscallOutcome {
-        let (ofd_id, kind, status_flags) = match lookup_or_pinned_ofd(ctx.kernel, ctx.tid, fd) {
-            Ok(v) => v,
-            Err(e) => return SyscallOutcome::err(e),
-        };
-        let acc = status_flags & O_ACCMODE;
-        if acc != O_WRONLY && acc != O_RDWR {
-            return SyscallOutcome::err(Errno::Einval);
-        }
-        let OpenFileKind::VfsFile { path, .. } = kind else {
-            return SyscallOutcome::err(Errno::Einval);
-        };
-        if len > ctx.kernel.vfs.budget_limit() {
-            return SyscallOutcome::err(Errno::Enospc);
-        }
-        if ctx.kernel.vfs.is_bind_path(&path) {
-            return dispatch_bind_unit(ctx, (ofd_id, &path.clone(), FsChange::Modify), move |binds| binds.truncate_path(&path, len));
-        }
-        let res = ctx.kernel.vfs.truncate_file(&path, len);
-        res.map(|()| ctx.kernel.fsn_changed(&path, FsChange::Modify, None)).map(|()| 0).into()
-    })();
-    if out != SyscallOutcome::Block {
-        ctx.kernel.clear_fs_async_tid(ctx.tid);
-    }
-    out
-}
-
-/// `fallocate(fd, mode, offset, len)`. Mode 0 and `FALLOC_FL_KEEP_SIZE` reserve the range,
-/// which here only means growing the file for mode 0; punching holes, zeroing and collapsing
-/// ranges are `EOPNOTSUPP`, which callers take to mean the filesystem lacks them.
-pub fn sys_fallocate(ctx: &mut SyscallCtx<'_>, fd: i32, mode: i32, offset: i64, len: i64) -> SyscallOutcome {
-    const FALLOC_FL_KEEP_SIZE: i32 = 1;
-    let res = (|| -> Result<i64, Errno> {
-        let (_, kind, status_flags) = lookup_or_pinned_ofd(ctx.kernel, ctx.tid, fd)?;
-        let acc = status_flags & O_ACCMODE;
-        if acc != O_WRONLY && acc != O_RDWR {
-            return Err(Errno::Ebadf);
-        }
-        let path = match kind {
-            OpenFileKind::VfsFile { path, .. } => path,
-            OpenFileKind::PipeRead(_) | OpenFileKind::PipeWrite(_) | OpenFileKind::PipeRdWr(_) => {
-                return Err(Errno::Espipe);
-            }
-            _ => return Err(Errno::Enodev),
-        };
-        if offset < 0 || len <= 0 {
-            return Err(Errno::Einval);
-        }
-        // A file's size is an `off_t`: an end past the largest one is too big.
-        let end = offset.checked_add(len).and_then(|end| u64::try_from(end).ok()).ok_or(Errno::Efbig)?;
-        if mode & !FALLOC_FL_KEEP_SIZE != 0 {
-            return Err(Errno::Eopnotsupp);
-        }
-        if end > ctx.kernel.vfs.budget_limit() {
-            return Err(Errno::Enospc);
-        }
-        if mode == 0 {
-            ctx.kernel.vfs.allocate_file(&path, end)?;
-            ctx.kernel.fsn_changed(&path, FsChange::Modify, None);
-        }
-        Ok(0)
-    })();
-    let out = res.into();
-    ctx.kernel.clear_fs_async_tid(ctx.tid);
-    out
-}
-
-pub fn sys_fchmod(ctx: &mut SyscallCtx<'_>, fd: i32, mode: i32) -> SyscallOutcome {
-    let mode_u32 = u32::try_from(mode & 0o7777).unwrap_or(0o644);
-    let out = (|| -> SyscallOutcome {
-        let (ofd_id, path) = match lookup_fd_kind(ctx.kernel, ctx.tid, fd) {
-            Ok((id, OpenFileKind::VfsFile { path, .. })) => (id, path),
-            Ok(_) => return SyscallOutcome::ok(0),
-            Err(e) => return SyscallOutcome::err(e),
-        };
-        if ctx.kernel.vfs.is_bind_path(&path) {
-            return dispatch_bind_unit(ctx, (ofd_id, &path.clone(), FsChange::Attrib), move |binds| binds.chmod_path(&path, mode_u32, true));
-        }
-        let res = ctx.kernel.vfs.chmod(&path, mode_u32);
-        res.map(|()| ctx.kernel.fsn_changed(&path, FsChange::Attrib, None)).map(|()| 0).into()
-    })();
-    if out != SyscallOutcome::Block {
-        ctx.kernel.clear_fs_async_tid(ctx.tid);
-    }
-    out
-}
-
-/// `fchmodat`, and `fchmodat2` with its `flags`: under `AT_SYMLINK_NOFOLLOW` a symlink is
-/// `EOPNOTSUPP` and anything else changes as without it, as on Linux.
-pub fn sys_fchmodat(
-    ctx: &mut SyscallCtx<'_>,
-    dirfd: i32,
-    path_ptr: u64,
-    mode: i32,
-    flags: i32,
-) -> SyscallOutcome {
-    if (flags & !AT_SYMLINK_NOFOLLOW) != 0 {
-        return SyscallOutcome::err(Errno::Einval);
-    }
-    let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
-    let mode_u32 = u32::try_from(mode & 0o7777).unwrap_or(0o644);
-    dispatch_unit_path_op(
-        ctx,
-        (dirfd, path_ptr, follow),
-        FsChange::Attrib,
-        move |binds, norm| binds.chmod_path(norm, mode_u32, follow),
-        move |c, norm, view| {
-            if !follow && c.kernel.vfs.stat(norm, view).is_ok_and(|st| (st.mode & S_IFMT) == S_IFLNK) {
-                return Err(Errno::Eopnotsupp);
-            }
-            c.kernel.vfs.chmod(norm, mode_u32)?;
-            Ok(0)
-        },
-    )
-}
-
-/// Owners are not kept (the guest is root), but a watch still sees `IN_ATTRIB`.
-pub fn sys_fchown(ctx: &mut SyscallCtx<'_>, fd: i32, _uid: i32, _gid: i32) -> SyscallOutcome {
-    if let Ok((_, OpenFileKind::VfsFile { path, .. })) = lookup_fd_kind(ctx.kernel, ctx.tid, fd) {
-        ctx.kernel.fsn_changed(&path, FsChange::Attrib, None);
-    }
-    SyscallOutcome::ok(0)
-}
-
-pub fn sys_fchownat(
-    _ctx: &SyscallCtx<'_>,
-    _dirfd: i32,
-    _path_ptr: u64,
-    _uid: i32,
-    _gid: i32,
-    _flags: i32,
-) -> SyscallOutcome {
-    SyscallOutcome::ok(0)
 }

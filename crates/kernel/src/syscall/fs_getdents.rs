@@ -1,29 +1,25 @@
-//! `getdents64`: a directory listing paged from a snapshot held by the open file description.
-//!
-//! The first call at position 0 lists the directory once and keeps the list on the
-//! description; later calls page from it until `lseek` to 0 rewinds it. A position then names
-//! the same entry however the directory changes in between, so a program that removes each
-//! entry as it reads it, as `rm -rf` does, sees every entry. Entries created after the listing
-//! are seen after a rewind, as POSIX allows. A bind-mounted directory too large for the memory
-//! budget is read from the host a page at a time instead, without that guarantee.
+//! `getdents64`: name-based `O(1)` directory cursor over overlay inodes (`docs/arch.md` §11.5;
+//! M6-04), plus snapshot/paged directory streaming for synthetic `/proc`/`/sys`/`/dev` and host
+//! bind mounts.
 
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
 
 use wasmos_abi::Errno;
+use wasmos_abi::linux::O_NOATIME;
 use wasmos_abi::wire::{DirEntry, encode_dirent64};
 
 use super::lookup_fd_kind;
 use crate::budget::BudgetGuard;
-use crate::fd::{DirSnapshot, OpenFileKind};
+use crate::fd::{DirSnapshot, DirStream, OpenFileKind, VfsFileTarget};
 use crate::syscall::fs_async::{AsyncFsStep, acquire_ofd_pos, run_host_fs_op_pinned};
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
-use crate::vfs::HostFsResult;
+use crate::vfs::{DirCursorState, HostFsResult};
 
 const MAX_GETDENTS_CHUNK: usize = 65_536;
 
-/// Where one `getdents64` call takes its entries from.
+/// Where one non-overlay `getdents64` call takes its entries from.
 enum Listing {
     /// The whole directory, kept on the description for the calls after this one.
     Whole(Arc<DirSnapshot>),
@@ -57,7 +53,7 @@ fn encode_dirent64_page(page: &[DirEntry], base_idx: usize, max_bytes: usize) ->
     (out, base_idx.saturating_add(local_idx))
 }
 
-/// Lists the directory afresh: whole when it fits, else the page at `start_idx` of a bind mount.
+/// Lists a non-overlay directory afresh: whole when it fits, else the page at `start_idx` of a bind mount.
 fn list(
     ctx: &mut SyscallCtx<'_>,
     ofd_id: u64,
@@ -88,7 +84,9 @@ fn list(
         AsyncFsStep::Ready(Ok(HostFsResult::ReadDirAll { entries, guard })) => {
             Ok(Listing::Whole(Arc::new(DirSnapshot::new(entries, Some(guard)))))
         }
-        AsyncFsStep::Ready(Ok(HostFsResult::ReadDir { entries, _guard: guard })) => Ok(Listing::Page { entries, _charge: guard }),
+        AsyncFsStep::Ready(Ok(HostFsResult::ReadDir { entries, _guard: guard })) => {
+            Ok(Listing::Page { entries, _charge: guard })
+        }
         AsyncFsStep::Ready(Ok(_)) => Err(SyscallOutcome::err(Errno::Eio)),
         AsyncFsStep::Ready(Err(e)) => Err(SyscallOutcome::err(e)),
     }
@@ -104,45 +102,91 @@ pub fn sys_getdents64(ctx: &mut SyscallCtx<'_>, fd: i32, dirp: u64, count: u64) 
         return out;
     }
     let out = (|| -> SyscallOutcome {
-        let Some((path, start_idx, held)) = ctx.kernel.open_files.get(&ofd_id).and_then(|o| match &o.kind {
-            OpenFileKind::VfsFile { path, dir_index, dir_snapshot, .. } => {
-                Some((path.clone(), *dir_index, dir_snapshot.clone()))
-            }
-            _ => None,
-        }) else {
+        let Some((target, dir_stream, status_flags)) =
+            ctx.kernel.open_files.get(&ofd_id).and_then(|o| match &o.kind {
+                OpenFileKind::VfsFile { target, dir, .. } => {
+                    Some((target.clone(), dir.clone(), o.status_flags))
+                }
+                _ => None,
+            })
+        else {
             return SyscallOutcome::err(Errno::Ebadf);
         };
         let max_bytes = usize::try_from(count).unwrap_or(usize::MAX).min(MAX_GETDENTS_CHUNK);
-        let listing = match held.filter(|_| start_idx != 0) {
-            Some(snapshot) => Listing::Whole(snapshot),
-            None => match list(ctx, ofd_id, &path, start_idx, max_bytes) {
-                Ok(listing) => listing,
-                Err(out) => return out,
-            },
-        };
-        let (encoded, next_idx) = match &listing {
-            Listing::Whole(snapshot) if start_idx >= snapshot.entries.len() => return SyscallOutcome::ok(0),
-            Listing::Page { entries, .. } if entries.is_empty() => return SyscallOutcome::ok(0),
-            Listing::Whole(snapshot) => encode_dirent64(&snapshot.entries, start_idx, max_bytes),
-            Listing::Page { entries, .. } => encode_dirent64_page(entries, start_idx, max_bytes),
-        };
-        if encoded.is_empty() {
-            return SyscallOutcome::err(Errno::Einval);
-        }
-        if let Err(e) = ctx.mem.copy_out(dirp, &encoded) {
-            return SyscallOutcome::err(e);
-        }
-        if let Some(ofd) = ctx.kernel.open_files.get_mut(&ofd_id) {
-            if let OpenFileKind::VfsFile { offset, dir_index, dir_snapshot, .. } = &mut ofd.kind {
-                *dir_index = next_idx;
-                *offset = u64::try_from(next_idx).unwrap_or(u64::MAX);
-                *dir_snapshot = match listing {
-                    Listing::Whole(snapshot) => Some(snapshot),
-                    Listing::Page { .. } => None,
+
+        match target {
+            VfsFileTarget::Inode { ino, .. } => {
+                let mut state = match dir_stream {
+                    DirStream::Cursor(s) => s,
+                    _ => DirCursorState::default(),
                 };
+                let update_atime = (status_flags & O_NOATIME) == 0;
+                let encoded =
+                    match ctx.kernel.vfs.read_dir_inode(ino, &mut state, max_bytes, update_atime) {
+                        Ok(b) => b,
+                        Err(e) => return SyscallOutcome::err(e),
+                    };
+                if !encoded.is_empty() {
+                    if let Err(e) = ctx.mem.copy_out(dirp, &encoded) {
+                        return SyscallOutcome::err(e);
+                    }
+                }
+                if let Some(ofd) = ctx.kernel.open_files.get_mut(&ofd_id) {
+                    if let OpenFileKind::VfsFile { offset, dir, .. } = &mut ofd.kind {
+                        *offset = state.pos;
+                        *dir = DirStream::Cursor(state);
+                    }
+                }
+                SyscallOutcome::ok(i64::try_from(encoded.len()).unwrap_or(0))
+            }
+            VfsFileTarget::Path(path) => {
+                let (start_idx, held) = match dir_stream {
+                    DirStream::Snapshot { index, held } => (index, held),
+                    _ => (0, None),
+                };
+                let listing = match held.filter(|_| start_idx != 0) {
+                    Some(snapshot) => Listing::Whole(snapshot),
+                    None => match list(ctx, ofd_id, &path, start_idx, max_bytes) {
+                        Ok(listing) => listing,
+                        Err(out) => return out,
+                    },
+                };
+                let (encoded, next_idx) = match &listing {
+                    Listing::Whole(snapshot) if start_idx >= snapshot.entries.len() => {
+                        return SyscallOutcome::ok(0);
+                    }
+                    Listing::Page { entries, .. } if entries.is_empty() => {
+                        return SyscallOutcome::ok(0);
+                    }
+                    Listing::Whole(snapshot) => {
+                        encode_dirent64(&snapshot.entries, start_idx, max_bytes)
+                    }
+                    Listing::Page { entries, .. } => {
+                        encode_dirent64_page(entries, start_idx, max_bytes)
+                    }
+                };
+                if encoded.is_empty() {
+                    return SyscallOutcome::err(Errno::Einval);
+                }
+                if let Err(e) = ctx.mem.copy_out(dirp, &encoded) {
+                    return SyscallOutcome::err(e);
+                }
+                if let Some(ofd) = ctx.kernel.open_files.get_mut(&ofd_id) {
+                    if let OpenFileKind::VfsFile { offset, dir, .. } = &mut ofd.kind {
+                        *offset = u64::try_from(next_idx).unwrap_or(u64::MAX);
+                        let held_next = match listing {
+                            Listing::Whole(snapshot) => Some(snapshot),
+                            Listing::Page { .. } => None,
+                        };
+                        *dir = DirStream::Snapshot {
+                            index: next_idx,
+                            held: held_next,
+                        };
+                    }
+                }
+                SyscallOutcome::ok(i64::try_from(encoded.len()).unwrap_or(0))
             }
         }
-        SyscallOutcome::ok(i64::try_from(encoded.len()).unwrap_or(0))
     })();
     if out != SyscallOutcome::Block {
         ctx.kernel.clear_fs_async_tid(ctx.tid);

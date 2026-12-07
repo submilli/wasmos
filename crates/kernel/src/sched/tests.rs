@@ -449,25 +449,27 @@ fn per_object_wait_queues_wake_only_target_waiter_across_pipes_sockets_wait4_fut
         Some(ThreadState::Blocked)
     );
 
-    let (ino_a, ino_b) = ((1_u64, 101_u64), (1_u64, 202_u64));
+    let (ino_a, ino_b) = (
+        crate::vfs::VfsLockKey::External((1_u64, 101_u64)),
+        crate::vfs::VfsLockKey::External((1_u64, 202_u64)),
+    );
     assert_eq!(
-        h.kernel.file_locks.set_lock(ino_a, 1, F_WRLCK, 0, u64::MAX),
+        h.kernel.vfs.set_lock(ino_a, 1, F_WRLCK, 0, u64::MAX),
         Ok(false)
     );
     assert_eq!(
-        h.kernel.file_locks.set_lock(ino_b, 1, F_WRLCK, 0, u64::MAX),
+        h.kernel.vfs.set_lock(ino_b, 1, F_WRLCK, 0, u64::MAX),
         Ok(false)
     );
     assert_eq!(
-        h.kernel.file_locks.set_lock(ino_a, 8, F_WRLCK, 0, u64::MAX),
+        h.kernel.vfs.set_lock(ino_a, 8, F_WRLCK, 0, u64::MAX),
         Err(Errno::Eagain)
     );
-    let wq_la = h.kernel.file_locks.wait_queue_for(ino_a);
-    let wq_lb = h.kernel.file_locks.wait_queue_for(ino_b);
+    let wq_la = h.kernel.vfs.lock_wait_queue(ino_a);
+    let wq_lb = h.kernel.vfs.lock_wait_queue(ino_b);
     h.kernel.block_thread(8, &[(wq_la, POLLIN)], None);
     h.kernel.block_thread(9, &[(wq_lb, POLLIN)], None);
-    assert!(h.kernel.file_locks.release_for_inode(ino_a, 1));
-    if let Some(wq) = h.kernel.file_locks.take_wake_queue(ino_a) {
+    if let Some(wq) = h.kernel.vfs.release_locks_for_key(ino_a, 1) {
         let _ = h.kernel.notify_wq(&wq, POLLIN);
     }
     assert_eq!(

@@ -15,7 +15,8 @@ use wasmos_abi::wire::{IfConf, IfReq};
 use crate::syscall::fs_async::{AsyncFsStep, dispatch_bind_stat, lookup_or_pinned_ofd};
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
 use crate::fd::{
-    FdEntry, FdOps, MAX_FD_TABLE_SIZE, OpenFileKind, PIPE_CAPACITY_BYTES, PipeChannel,
+    DirStream, FdEntry, FdOps, MAX_FD_TABLE_SIZE, OpenFileKind, PIPE_CAPACITY_BYTES, PipeChannel,
+    VfsFileTarget,
 };
 use crate::tty::pty_side;
 use crate::vfs::CharDevice;
@@ -216,8 +217,8 @@ pub fn sys_lseek(ctx: &mut SyscallCtx<'_>, fd: i32, off_u64: u64, whence: i32) -
     if let Err(out) = crate::syscall::fs_async::acquire_ofd_pos(ctx, ofd_id) {
         return out;
     }
-    let Some((path, cur_off)) = ctx.kernel.open_files.get(&ofd_id).and_then(|o| match &o.kind {
-        OpenFileKind::VfsFile { path, offset, .. } => Some((path.clone(), *offset)),
+    let Some((target, cur_off)) = ctx.kernel.open_files.get(&ofd_id).and_then(|o| match &o.kind {
+        OpenFileKind::VfsFile { target, offset, .. } => Some((target.clone(), *offset)),
         _ => None,
     }) else {
         ctx.kernel.clear_fs_async_tid(ctx.tid);
@@ -227,30 +228,52 @@ pub fn sys_lseek(ctx: &mut SyscallCtx<'_>, fd: i32, off_u64: u64, whence: i32) -
         let base_i64 = match whence {
             0 => 0_i64,
             1 => i64::try_from(cur_off).unwrap_or(0),
-            2 => {
-                if ctx.kernel.vfs.is_bind_path(&path) {
-                    match dispatch_bind_stat(ctx, ofd_id, path) {
+            2 => match &target {
+                VfsFileTarget::Inode { ino, .. } => ctx.kernel.vfs.stat_inode(*ino)?.size,
+                VfsFileTarget::Path(path) if ctx.kernel.vfs.is_bind_path(path) => {
+                    match dispatch_bind_stat(ctx, ofd_id, path.clone()) {
                         AsyncFsStep::Blocked => return Err(Errno::Eagain),
                         AsyncFsStep::Ready(Ok(st)) => st.size,
                         AsyncFsStep::Ready(Err(e)) => return Err(e),
                     }
-                } else {
-                    let view = ctx.kernel.build_proc_view();
-                    ctx.kernel.vfs.stat(&path, &view)?.size
                 }
-            }
+                VfsFileTarget::Path(path) => {
+                    let view = ctx.kernel.build_proc_view();
+                    ctx.kernel.vfs.stat(path, &view)?.size
+                }
+            },
             _ => return Err(Errno::Einval),
         };
         let next_i64 = base_i64.checked_add(off).filter(|&v| v >= 0).ok_or(Errno::Einval)?;
         let next_u64 = u64::try_from(next_i64).unwrap_or(0);
+        let seek_state = match &target {
+            VfsFileTarget::Inode { ino, .. } if ctx.kernel.vfs.inode_is_dir(*ino) => {
+                let mut st = ctx
+                    .kernel
+                    .open_files
+                    .get(&ofd_id)
+                    .and_then(|o| match &o.kind {
+                        OpenFileKind::VfsFile { dir: DirStream::Cursor(s), .. } => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                ctx.kernel.vfs.seek_dir_inode(*ino, &mut st, next_u64);
+                Some(st)
+            }
+            _ => None,
+        };
         if let Some(ofd) = ctx.kernel.open_files.get_mut(&ofd_id) {
-            if let OpenFileKind::VfsFile { offset, dir_index, dir_snapshot, .. } = &mut ofd.kind {
+            if let OpenFileKind::VfsFile { offset, dir, .. } = &mut ofd.kind {
                 *offset = next_u64;
-                // A directory's position is the index `getdents64` returned as `d_off`
-                // (`seekdir`); 0 rewinds it and lists the directory afresh.
-                *dir_index = usize::try_from(next_u64).unwrap_or(usize::MAX);
-                if next_u64 == 0 {
-                    *dir_snapshot = None;
+                if let Some(st) = seek_state {
+                    *dir = DirStream::Cursor(st);
+                } else {
+                    let idx = usize::try_from(next_u64).unwrap_or(usize::MAX);
+                    let held = match dir {
+                        DirStream::Snapshot { held, .. } if next_u64 != 0 => held.take(),
+                        _ => None,
+                    };
+                    *dir = DirStream::Snapshot { index: idx, held };
                 }
             }
         }

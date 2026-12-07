@@ -112,6 +112,7 @@ fn build_vfs(
         Arc::clone(&wasm_os.budget),
         Arc::clone(&wasm_os.host_fs),
     );
+    vfs.set_clock(Arc::clone(&wasm_os.clock));
     for b in binds {
         vfs.add_canonical_bind_mount(&b.guest_prefix, b.host_root, b.read_only);
     }
@@ -219,7 +220,6 @@ pub(crate) fn build_os(
         next_pipe_id: 1,
         next_ofd_id: 1,
         open_files: BTreeMap::new(),
-        file_locks: wasmos_kernel::fd::FileLockTable::default(),
         processes: BTreeMap::new(),
         threads: BTreeMap::new(),
         futex_queues: FutexTable::new(),

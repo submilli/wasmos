@@ -401,11 +401,11 @@ async fn fcntl_setlkw_seek_end_interrupts_on_signal_without_restat_and_execve_sn
         h.kernel.open_files.get(&ofd_id).map(|o| &o.kind),
         Some(OpenFileKind::VfsFile { .. })
     ));
-    let Some((inode_key, _)) = crate::fd::locks::resolve_ofd_inode_key(&h.kernel, ofd_id) else {
-        panic!("inode_key");
+    let Some((lock_key, _)) = crate::fd::locks::resolve_ofd_lock_key(&h.kernel, ofd_id) else {
+        panic!("lock_key");
     };
     assert_eq!(
-        h.kernel.file_locks.set_lock(inode_key, 99, F_WRLCK, 0, u64::MAX),
+        h.kernel.vfs.set_lock(lock_key, 99, F_WRLCK, 0, u64::MAX),
         Ok(false)
     );
 

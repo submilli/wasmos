@@ -102,7 +102,11 @@ fn init1_takes_nonblock_and_cloexec_only() {
     let st = h.alloc(128);
     assert_eq!(h.call(|c| sys_fstat(c, fd, st)), SyscallOutcome::ok(0));
     assert!(h.mem.read_struct::<KStat>(st).is_ok_and(|s| s.ino != 0));
-    let links = crate::fd::ops::proc_fd_links(&h.kernel.open_files, &h.kernel.active_proc().map(|p| p.fds.clone()).unwrap_or_default());
+    let links = crate::fd::ops::proc_fd_links(
+        &h.kernel.vfs,
+        &h.kernel.open_files,
+        &h.kernel.active_proc().map(|p| p.fds.clone()).unwrap_or_default(),
+    );
     assert!(links.contains(&(fd, "anon_inode:inotify".to_string())));
 }
 

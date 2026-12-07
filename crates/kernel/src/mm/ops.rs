@@ -237,10 +237,12 @@ impl AddressSpace {
         let vma_backing = match backing {
             MmapBackingReq::Anonymous => VmaBacking::Anonymous,
             MmapBackingReq::File {
+                ino,
                 path,
                 offset,
                 file_writable,
             } => VmaBacking::File {
+                ino,
                 path,
                 offset,
                 valid_len: plan.requested_len.min(plan.aligned_len),
@@ -420,6 +422,7 @@ impl AddressSpace {
                     out.push(SharedWritebackSpan {
                         start: ov_s,
                         end: ov_e,
+                        ino: span.ino,
                         path: span.path,
                         file_off: span.file_off.saturating_add(ov_s.saturating_sub(span.start)),
                     });

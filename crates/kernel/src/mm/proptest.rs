@@ -276,7 +276,7 @@ fn run_fuzz_session(mode: AddressSpaceMode, seed: u64, steps: usize) {
                 };
                 let backing = if is_file {
                     MmapBackingReq::File {
-                        path: format!("/f{}", rng.range(2)),
+                        ino: None, path: format!("/f{}", rng.range(2)),
                         offset: u64::try_from(rng.range(4))
                             .unwrap_or(0)
                             .saturating_mul(PAGE_SIZE),

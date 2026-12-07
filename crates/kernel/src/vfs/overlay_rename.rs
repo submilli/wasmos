@@ -1,19 +1,18 @@
-//! `rename` and `renameat2` on the overlay, and the [`Vfs`] entry points that route them.
+//! `rename` and `renameat2` on overlay directory entries and inodes, plus the [`Vfs`] entry
+//! points that route renames across filesystems (`docs/arch.md` §11.5, §12.5; `docs/arch-plan.md` M6-04).
 //!
-//! A rename that replaces a regular file someone has open keeps the replaced inode under
-//! `/.unlinked/<ino>`, as `unlink` of an open file does, so its descriptions keep reading and
-//! writing it rather than the file that took its name.
-//!
-//! `RENAME_NOREPLACE` and `RENAME_EXCHANGE` are decided and done under the kernel lock, so no
-//! other syscall sees the destination between the check and the move.
+//! Because open file descriptions hold `(Ino, DentryId)` directly, moving a file or an entire
+//! directory tree updates a single [`Dentry`] in `O(1)` without scanning `open_files`, and a
+//! replaced open file stays alive in the inode table until its last open description closes
+//! without any hidden `/.unlinked/` directory.
 
 #![forbid(unsafe_code)]
 
 use wasmos_abi::Errno;
 
-use super::super::path::rebase_path;
+use super::super::inode::{Ino, InodeKind, ROOT_INO};
 use super::super::{Vfs, is_ro_synth_path};
-use super::{OverlayTmpFs, VfsNode};
+use super::OverlayTmpFs;
 
 /// What `renameat2` does with an existing destination.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,112 +26,175 @@ pub enum RenameMode {
     Exchange,
 }
 
-/// Whether `path` lies strictly under `dir`.
-fn is_strictly_under(path: &str, dir: &str) -> bool {
-    path != dir && rebase_path(path, dir, "/").is_some()
-}
-
-/// What a `rename` did, for retargeting open descriptions.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Outcome of a `rename` or `renameat2`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Renamed {
-    /// Whether any name moved: `false` when old and new already named the same file.
+    /// Whether any name moved: `false` when old and new already named the same inode.
     pub moved: bool,
-    /// Where the replaced file was kept (`keep_target`), for descriptions of the new name.
-    pub hidden: Option<String>,
 }
 
 impl OverlayTmpFs {
-    pub fn rename(&mut self, old_norm: &str, new_norm: &str) -> Result<(), Errno> {
-        self.rename_keeping(old_norm, new_norm, false).map(|_| ())
+    /// Returns `true` if `candidate_dir` is `ancestor_dir` or lies beneath `ancestor_dir`.
+    fn dir_is_at_or_under(&self, mut candidate_dir: Ino, ancestor_dir: Ino) -> bool {
+        let max_hops = self.inodes.len().saturating_add(1);
+        for _ in 0..max_hops {
+            if candidate_dir == ancestor_dir {
+                return true;
+            }
+            if candidate_dir == ROOT_INO {
+                return false;
+            }
+            let Some(InodeKind::Dir { self_dentry, .. }) =
+                self.inodes.get(&candidate_dir).map(|n| &n.kind)
+            else {
+                return false;
+            };
+            let Some(d) = self.dentries.get(self_dentry) else {
+                return false;
+            };
+            if d.unlinked {
+                return false;
+            }
+            candidate_dir = d.parent;
+        }
+        false
     }
 
-    /// `rename(old_norm, new_norm)`; with `keep_target`, a regular file it replaces is kept
-    /// under `/.unlinked/<ino>` until [`OverlayTmpFs::purge_unlinked`].
-    pub fn rename_keeping(
-        &mut self,
-        old_norm: &str,
-        new_norm: &str,
-        keep_target: bool,
-    ) -> Result<Renamed, Errno> {
-        self.require_parent_dir(new_norm, Errno::Einval, Errno::Enoent)?;
-        let old_ino = *self.paths.get(old_norm).ok_or(Errno::Enoent)?;
-        if self.paths.get(new_norm) == Some(&old_ino) {
-            return Ok(Renamed::default());
-        }
-        let is_dir = matches!(self.inodes.get(&old_ino).map(|e| &e.node), Some(VfsNode::Dir { .. }));
-        if is_dir && new_norm.starts_with(&format!("{old_norm}/")) {
-            return Err(Errno::Einval);
-        }
-        self.paths.remove(old_norm);
-        let mut hidden = None;
-        if let Some(replaced_ino) = self.paths.insert(new_norm.to_string(), old_ino) {
-            let is_file = matches!(
-                self.inodes.get(&replaced_ino).map(|e| &e.node),
-                Some(VfsNode::File { .. })
-            );
-            if keep_target && is_file {
-                let kept = format!("/.unlinked/{replaced_ino}");
-                self.paths.insert(kept.clone(), replaced_ino);
-                hidden = Some(kept);
+    pub fn rename(&mut self, old_norm: &str, new_norm: &str) -> Result<Renamed, Errno> {
+        let (old_parent, old_name) =
+            self.resolve_parent_dir(old_norm, Errno::Eperm, Errno::Enotdir)?;
+        let (new_parent, new_name) =
+            self.resolve_parent_dir(new_norm, Errno::Einval, Errno::Enoent)?;
+
+        let old_d_id = match &self.inodes.get(&old_parent).ok_or(Errno::Enoent)?.kind {
+            InodeKind::Dir { entries, .. } => *entries.get(old_name).ok_or(Errno::Enoent)?,
+            _ => return Err(Errno::Enotdir),
+        };
+        let old_ino = self.dentries.get(&old_d_id).map(|d| d.ino).ok_or(Errno::Enoent)?;
+        let old_is_dir = self.inodes.get(&old_ino).ok_or(Errno::Enoent)?.is_dir();
+
+        let dst_d_id = match &self.inodes.get(&new_parent).ok_or(Errno::Enoent)?.kind {
+            InodeKind::Dir { entries, .. } => entries.get(new_name).copied(),
+            _ => return Err(Errno::Enotdir),
+        };
+        if let Some(d_id) = dst_d_id {
+            let dst_ino = self.dentries.get(&d_id).map(|d| d.ino).ok_or(Errno::Enoent)?;
+            if dst_ino == old_ino {
+                return Ok(Renamed { moved: false });
             }
-            self.dec_nlink(replaced_ino);
-        }
-        if is_dir {
-            let old_prefix = format!("{old_norm}/");
-            let child_keys: Vec<String> = self.paths.keys().filter(|k| k.starts_with(&old_prefix)).cloned().collect();
-            for k in child_keys {
-                if let Some(child_ino) = self.paths.remove(&k) {
-                    let suffix = k.strip_prefix(&old_prefix).unwrap_or("");
-                    if let Some(replaced) = self.paths.insert(format!("{new_norm}/{suffix}"), child_ino) {
-                        self.dec_nlink(replaced);
+            let dst_node = self.inodes.get(&dst_ino).ok_or(Errno::Enoent)?;
+            match (&dst_node.kind, old_is_dir) {
+                (InodeKind::Dir { entries, .. }, true) => {
+                    if !entries.is_empty() {
+                        return Err(Errno::Enotempty);
                     }
                 }
+                (InodeKind::Dir { .. }, false) => return Err(Errno::Eisdir),
+                (_, true) => return Err(Errno::Enotdir),
+                (_, false) => {}
             }
         }
-        Ok(Renamed { moved: true, hidden })
-    }
-
-    /// `renameat2(old_norm, new_norm, RENAME_EXCHANGE)`: the two names, and the trees under
-    /// them, trade places. Neither may lie under the other (`EINVAL`).
-    pub fn exchange(&mut self, old_norm: &str, new_norm: &str) -> Result<Renamed, Errno> {
-        let old_ino = *self.paths.get(old_norm).ok_or(Errno::Enoent)?;
-        let new_ino = *self.paths.get(new_norm).ok_or(Errno::Enoent)?;
-        if old_ino == new_ino {
-            return Ok(Renamed::default());
-        }
-        if is_strictly_under(new_norm, old_norm) || is_strictly_under(old_norm, new_norm) {
+        if old_is_dir && self.dir_is_at_or_under(new_parent, old_ino) {
             return Err(Errno::Einval);
         }
-        let moved: Vec<(String, String)> = self
-            .paths
-            .keys()
-            .filter_map(|k| {
-                rebase_path(k, old_norm, new_norm)
-                    .or_else(|| rebase_path(k, new_norm, old_norm))
-                    .map(|to| (k.clone(), to))
-            })
-            .collect();
-        let entries: Vec<(String, u64)> =
-            moved.into_iter().filter_map(|(k, to)| self.paths.remove(&k).map(|ino| (to, ino))).collect();
-        self.paths.extend(entries);
-        Ok(Renamed { moved: true, hidden: None })
+
+        let now = self.now();
+        let _ = self.detach_child_entry(old_parent, old_name);
+        if old_is_dir {
+            if let Some(op) = self.inodes.get_mut(&old_parent) {
+                op.nlink = op.nlink.saturating_sub(1);
+            }
+        }
+        if let Some(op) = self.inodes.get_mut(&old_parent) {
+            op.mtime = now;
+        }
+
+        if let Some(replaced_d) = self.detach_child_entry(new_parent, new_name) {
+            self.mark_dentry_unlinked(replaced_d);
+        }
+
+        if let Some(d) = self.dentries.get_mut(&old_d_id) {
+            d.parent = new_parent;
+            d.name = new_name.to_string();
+        }
+        if let Some(np) = self.inodes.get_mut(&new_parent) {
+            if let InodeKind::Dir { entries, .. } = &mut np.kind {
+                entries.insert(new_name.to_string(), old_d_id);
+            }
+            if old_is_dir {
+                np.nlink = np.nlink.saturating_add(1);
+            }
+            np.mtime = now;
+        }
+        Ok(Renamed { moved: true })
+    }
+
+    /// `renameat2(old_norm, new_norm, RENAME_EXCHANGE)`: swaps two existing directory entries and
+    /// their subtrees in `O(1)`. Neither may be an ancestor of the other (`EINVAL`).
+    pub fn exchange(&mut self, old_norm: &str, new_norm: &str) -> Result<Renamed, Errno> {
+        let (old_parent, old_name) =
+            self.resolve_parent_dir(old_norm, Errno::Eperm, Errno::Enotdir)?;
+        let (new_parent, new_name) =
+            self.resolve_parent_dir(new_norm, Errno::Eperm, Errno::Enotdir)?;
+
+        let old_d_id = match &self.inodes.get(&old_parent).ok_or(Errno::Enoent)?.kind {
+            InodeKind::Dir { entries, .. } => *entries.get(old_name).ok_or(Errno::Enoent)?,
+            _ => return Err(Errno::Enotdir),
+        };
+        let new_d_id = match &self.inodes.get(&new_parent).ok_or(Errno::Enoent)?.kind {
+            InodeKind::Dir { entries, .. } => *entries.get(new_name).ok_or(Errno::Enoent)?,
+            _ => return Err(Errno::Enotdir),
+        };
+        let old_ino = self.dentries.get(&old_d_id).map(|d| d.ino).ok_or(Errno::Enoent)?;
+        let new_ino = self.dentries.get(&new_d_id).map(|d| d.ino).ok_or(Errno::Enoent)?;
+        if old_ino == new_ino {
+            return Ok(Renamed { moved: false });
+        }
+        let old_is_dir = self.inodes.get(&old_ino).ok_or(Errno::Enoent)?.is_dir();
+        let new_is_dir = self.inodes.get(&new_ino).ok_or(Errno::Enoent)?.is_dir();
+        if (old_is_dir && self.dir_is_at_or_under(new_parent, old_ino))
+            || (new_is_dir && self.dir_is_at_or_under(old_parent, new_ino))
+        {
+            return Err(Errno::Einval);
+        }
+
+        let now = self.now();
+        if let Some(d) = self.dentries.get_mut(&old_d_id) {
+            d.parent = new_parent;
+            d.name = new_name.to_string();
+        }
+        if let Some(d) = self.dentries.get_mut(&new_d_id) {
+            d.parent = old_parent;
+            d.name = old_name.to_string();
+        }
+        if let Some(op) = self.inodes.get_mut(&old_parent) {
+            if let InodeKind::Dir { entries, .. } = &mut op.kind {
+                entries.insert(old_name.to_string(), new_d_id);
+            }
+            if old_is_dir && !new_is_dir {
+                op.nlink = op.nlink.saturating_sub(1);
+            } else if !old_is_dir && new_is_dir {
+                op.nlink = op.nlink.saturating_add(1);
+            }
+            op.mtime = now;
+        }
+        if let Some(np) = self.inodes.get_mut(&new_parent) {
+            if let InodeKind::Dir { entries, .. } = &mut np.kind {
+                entries.insert(new_name.to_string(), old_d_id);
+            }
+            if new_is_dir && !old_is_dir {
+                np.nlink = np.nlink.saturating_sub(1);
+            } else if !new_is_dir && old_is_dir {
+                np.nlink = np.nlink.saturating_add(1);
+            }
+            np.mtime = now;
+        }
+        Ok(Renamed { moved: true })
     }
 }
 
 impl Vfs {
-    /// `rename(old_norm, new_norm)` across the filesystems; `keep_target` keeps a replaced
-    /// overlay file for its open descriptions (see [`OverlayTmpFs::rename_keeping`]).
-    pub fn rename_keeping_open(
-        &mut self,
-        old_norm: &str,
-        new_norm: &str,
-        keep_target: bool,
-    ) -> Result<Renamed, Errno> {
-        self.rename_mode(old_norm, new_norm, RenameMode::Replace, keep_target)
-    }
-
-    /// `renameat2(old_norm, new_norm, mode)` across the filesystems. `keep_target` applies to
-    /// [`RenameMode::Replace`] only: the other modes never drop a file. `/proc`, `/sys`, `/dev`
+    /// `renameat2(old_norm, new_norm, mode)` across the filesystems. `/proc`, `/sys`, `/dev`
     /// nodes (`/dev/pts` included) and mount points cannot be renamed (`EPERM`); a rename between
     /// a bind mount and the overlay is `EXDEV`.
     pub fn rename_mode(
@@ -140,7 +202,6 @@ impl Vfs {
         old_norm: &str,
         new_norm: &str,
         mode: RenameMode,
-        keep_target: bool,
     ) -> Result<Renamed, Errno> {
         if old_norm == "/"
             || new_norm == "/"
@@ -152,13 +213,19 @@ impl Vfs {
             return Err(Errno::Eperm);
         }
         if old_norm == new_norm && mode == RenameMode::Replace {
-            return Ok(Renamed::default());
+            return if self.binds.matches(old_norm) {
+                self.binds.stat_path(old_norm).map(|_| Renamed { moved: false })
+            } else if self.is_dev_node(old_norm) {
+                Err(Errno::Eperm)
+            } else {
+                self.overlay.stat(old_norm).map(|_| Renamed { moved: false })
+            };
         }
         match (self.binds.matches(old_norm), self.binds.matches(new_norm)) {
             (true, true) => {
                 let open = std::collections::BTreeSet::new();
                 self.binds.rename_with_mode(old_norm, new_norm, mode, &open)?;
-                return Ok(Renamed { moved: old_norm != new_norm, hidden: None });
+                return Ok(Renamed { moved: old_norm != new_norm });
             }
             (true, false) | (false, true) => return Err(Errno::Exdev),
             (false, false) => {}
@@ -167,7 +234,7 @@ impl Vfs {
             return Err(Errno::Eperm);
         }
         match mode {
-            RenameMode::Replace => self.overlay.rename_keeping(old_norm, new_norm, keep_target),
+            RenameMode::Replace => self.overlay.rename(old_norm, new_norm),
             RenameMode::NoReplace => {
                 if !self.overlay.contains(old_norm) {
                     return Err(Errno::Enoent);
@@ -175,7 +242,7 @@ impl Vfs {
                 if self.overlay.contains(new_norm) {
                     return Err(Errno::Eexist);
                 }
-                self.overlay.rename_keeping(old_norm, new_norm, false)
+                self.overlay.rename(old_norm, new_norm)
             }
             RenameMode::Exchange => self.overlay.exchange(old_norm, new_norm),
         }

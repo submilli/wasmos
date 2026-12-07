@@ -98,7 +98,6 @@ impl SyscallHarness {
             next_pipe_id: 1,
             next_ofd_id: 1,
             open_files: BTreeMap::new(),
-            file_locks: crate::fd::FileLockTable::default(),
             processes: BTreeMap::new(),
             threads: BTreeMap::new(),
             futex_queues: FutexTable::new(),

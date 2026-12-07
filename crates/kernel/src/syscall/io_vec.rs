@@ -7,7 +7,7 @@ use wasmos_abi::linux::{O_ACCMODE, O_APPEND, O_RDWR, O_WRONLY};
 use wasmos_abi::wire::IoVec;
 
 use super::{lookup_ofd, sys_read, write_single_step};
-use crate::fd::OpenFileKind;
+use crate::fd::{OpenFileKind, VfsFileTarget};
 use crate::syscall::fs_async::{
     AsyncFsStep, acquire_ofd_pos, dispatch_bind_read_at, dispatch_bind_write_chunk,
 };
@@ -68,11 +68,15 @@ pub fn sys_pread64(
         if (status_flags & O_ACCMODE) == O_WRONLY {
             return SyscallOutcome::err(Errno::Ebadf);
         }
-        let OpenFileKind::VfsFile { path, .. } = kind else {
+        let OpenFileKind::VfsFile { target, .. } = kind else {
             return SyscallOutcome::err(Errno::Espipe);
         };
         let max_len = usize::try_from(count).unwrap_or(usize::MAX).min(1 << 20);
-        let chunk = if ctx.kernel.vfs.is_bind_path(&path) {
+        let bind_path = match &target {
+            VfsFileTarget::Path(path) if ctx.kernel.vfs.is_bind_path(path) => Some(path.clone()),
+            _ => None,
+        };
+        let chunk = if let Some(path) = bind_path {
             match dispatch_bind_read_at(ctx, ofd_id, path, offset, max_len) {
                 AsyncFsStep::Blocked => return SyscallOutcome::Block,
                 AsyncFsStep::Ready(Ok((b, _))) => b,
@@ -83,8 +87,7 @@ pub fn sys_pread64(
                 usize::try_from(ctx.kernel.budget.limit().saturating_sub(ctx.kernel.budget.used()))
                     .unwrap_or(usize::MAX)
                     .max(1);
-            let view = ctx.kernel.build_proc_view();
-            match ctx.kernel.read_file_at(&path, offset, max_len.min(avail), &view) {
+            match ctx.kernel.read_target_at(&target, offset, max_len.min(avail), status_flags) {
                 Ok(b) => b,
                 Err(e) => return SyscallOutcome::err(e),
             }
@@ -134,10 +137,14 @@ fn pwrite64_inner(
     if acc != O_WRONLY && acc != O_RDWR {
         return SyscallOutcome::err(Errno::Ebadf);
     }
-    let OpenFileKind::VfsFile { path, .. } = kind else {
+    let OpenFileKind::VfsFile { target, .. } = kind else {
         return SyscallOutcome::err(Errno::Espipe);
     };
-    if ctx.kernel.vfs.is_bind_path(&path) {
+    let bind_path = match &target {
+        VfsFileTarget::Path(path) if ctx.kernel.vfs.is_bind_path(path) => Some(path.clone()),
+        _ => None,
+    };
+    if let Some(path) = bind_path {
         let Ok(total) = usize::try_from(count) else {
             return SyscallOutcome::err(Errno::Efbig);
         };
@@ -198,7 +205,7 @@ fn pwrite64_inner(
         Err(e) => return SyscallOutcome::err(e),
     };
     ctx.kernel
-        .write_file_at(&path, offset, &bytes, false)
+        .write_target_at(&target, offset, &bytes, false)
         .map(|(written, _)| i64::try_from(written).unwrap_or(0))
         .into()
 }

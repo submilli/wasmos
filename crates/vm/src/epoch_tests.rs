@@ -84,7 +84,6 @@ fn make_minimal_os(host: Arc<Host>, slice_ticks: u64) -> Arc<Os> {
         next_pipe_id: 1,
         next_ofd_id: 1,
         open_files: BTreeMap::new(),
-        file_locks: wasmos_kernel::fd::FileLockTable::default(),
         processes: BTreeMap::new(),
         threads: BTreeMap::new(),
         futex_queues: wasmos_kernel::state::FutexTable::new(),

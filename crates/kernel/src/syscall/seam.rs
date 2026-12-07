@@ -75,9 +75,9 @@ pub enum SyscallBlockState {
         is_reader: bool,
         peer_counter: u64,
     },
-    /// Blocking `fcntl(F_SETLKW)` waiter with resolved inode key, lock type, and byte range.
+    /// Blocking `fcntl(F_SETLKW)` waiter with resolved VFS lock key, lock type, and byte range.
     LockWait {
-        key: (u64, u64),
+        key: crate::vfs::VfsLockKey,
         kind: i16,
         start: u64,
         end: u64,

@@ -72,11 +72,11 @@ pub(super) fn close(h: &mut SyscallHarness, fd: i32) {
     assert_eq!(h.call(|c| sys_close(c, fd)), SyscallOutcome::ok(0));
 }
 
-/// Path the description behind `fd` names.
+/// Path the description behind `fd` names in `/proc/<pid>/fd/<fd>`.
 fn fd_path(h: &SyscallHarness, fd: i32) -> String {
     let ofd = h.kernel.active_proc().ok().and_then(|p| p.fds.get(&fd)).map(|e| e.ofd_id);
     match ofd.and_then(|id| h.kernel.open_files.get(&id)).map(|o| &o.kind) {
-        Some(OpenFileKind::VfsFile { path, .. }) => path.clone(),
+        Some(kind @ OpenFileKind::VfsFile { .. }) => kind.proc_link(&h.kernel.vfs),
         other => panic!("fd {fd} is not a VFS file: {other:?}"),
     }
 }
@@ -132,16 +132,21 @@ fn overlay_rename_over_an_open_file_leaves_its_descriptor_on_the_old_file() {
 
     assert_eq!(rename(&mut h, "/src", "/target"), SyscallOutcome::ok(0));
     assert_eq!(pread(&mut h, target), b"old".to_vec());
-    assert_eq!(fstat(&mut h, target).map(|s| (s.ino, s.nlink)), old_ino.map(|i| (i, 0)));
+    assert_eq!(
+        fstat(&mut h, target).map(|s| (s.ino, s.nlink)),
+        old_ino.clone().map(|i| (i, 0))
+    );
     assert_eq!(pread(&mut h, src), b"newer".to_vec());
     let fresh = open(&mut h, "/target", O_RDONLY);
     assert_eq!(pread(&mut h, fresh), b"newer".to_vec());
 
-    let hidden = fd_path(&h, target);
-    assert!(hidden.starts_with("/.unlinked/"));
-    close(&mut h, target);
+    assert_eq!(fd_path(&h, target), "/target (deleted)");
     let view = h.kernel.build_proc_view();
-    assert_eq!(h.kernel.vfs.stat(&hidden, &view).map(|_| ()), Err(Errno::Enoent));
+    assert_eq!(h.kernel.vfs.stat("/.unlinked", &view).map(|_| ()), Err(Errno::Enoent));
+    close(&mut h, target);
+    if let Ok(ino) = old_ino {
+        assert_eq!(h.kernel.vfs.stat_inode(ino).map(|_| ()), Err(Errno::Enoent));
+    }
 }
 
 #[test]

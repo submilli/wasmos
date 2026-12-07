@@ -9,7 +9,7 @@ use wasmos_abi::linux::{EPOLLRDNORM, EPOLLWRNORM, O_NONBLOCK, POLLIN, POLLOUT};
 use super::super::fs_async::{AsyncFsStep, run_host_fs_op};
 use super::super::seam::{SyscallCtx, SyscallOutcome};
 use super::{Plan, commit, finish};
-use crate::fd::OpenFileKind;
+use crate::fd::{OpenFileKind, VfsFileTarget};
 use crate::signal::{SIGPIPE, user_siginfo};
 use crate::tty::pty_side;
 use crate::vfs::{CharDevice, HostFsResult};
@@ -80,16 +80,20 @@ fn write_pty(ctx: &mut SyscallCtx<'_>, plan: &Plan, idx: u32, master: bool, byte
 }
 
 fn write_file(ctx: &mut SyscallCtx<'_>, plan: &Plan, bytes: &[u8]) -> SyscallOutcome {
-    let Some((path, off)) = plan.dst.file().map(|(p, o)| (p.to_string(), o)) else {
+    let Some((target, off)) = plan.dst.file().map(|(t, o)| (t.clone(), o)) else {
         return finish(ctx, Err(Errno::Ebadf));
     };
     let off = plan.dst_pos.map_or(off, super::Pos::at);
-    if !ctx.kernel.vfs.is_bind_path(&path) {
-        return match ctx.kernel.write_file_at(&path, off, bytes, false) {
+    let bind_path = match &target {
+        VfsFileTarget::Path(path) if ctx.kernel.vfs.is_bind_path(path) => Some(path.clone()),
+        _ => None,
+    };
+    let Some(path) = bind_path else {
+        return match ctx.kernel.write_target_at(&target, off, bytes, false) {
             Ok((n, end)) => commit(ctx, plan, n, Some(end)),
             Err(e) => finish(ctx, Err(e)),
         };
-    }
+    };
     let Some(binds) = ctx.kernel.vfs.bind_snapshot() else {
         return finish(ctx, Err(Errno::Enoent));
     };

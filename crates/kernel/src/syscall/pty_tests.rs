@@ -117,7 +117,7 @@ fn ptmx_allocates_locked_pairs_from_one_and_pts_nodes_follow_them() {
 
     // `ttyname` compares the link target's `stat` with the descriptor's `fstat`.
     assert_eq!(fstat(&mut h, s).map(|st| st.ino), st.ok().map(|st| st.ino));
-    let link = h.kernel.active_proc().ok().and_then(|p| p.fds.get(&s).copied()).and_then(|e| h.kernel.open_files.get(&e.ofd_id)).map(|o| o.kind.proc_link());
+    let link = h.kernel.active_proc().ok().and_then(|p| p.fds.get(&s).copied()).and_then(|e| h.kernel.open_files.get(&e.ofd_id)).map(|o| o.kind.proc_link(&h.kernel.vfs));
     assert_eq!(link.as_deref(), Some("/dev/pts/1"));
     assert_eq!(fstat(&mut h, m).map(|st| (dev_major(st.rdev), dev_minor(st.rdev))), Some((5, 2)));
 

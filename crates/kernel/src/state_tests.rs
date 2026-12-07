@@ -19,6 +19,9 @@ use crate::vfs::BaseImage;
 
 pub(crate) fn test_kernel_state() -> KernelState {
     let budget = MemoryBudget::new(16 << 20);
+    let clock: Arc<dyn crate::clock::Clock> = Arc::new(crate::clock::HostClock::new());
+    let mut vfs = Vfs::from_base_image(&BaseImage::new(), Arc::clone(&budget));
+    vfs.set_clock(Arc::clone(&clock));
     let net_wakes = NetWakeQueue::new();
     KernelState {
         budget: Arc::clone(&budget),
@@ -28,8 +31,8 @@ pub(crate) fn test_kernel_state() -> KernelState {
         pids_max_events: 0,
         fiber_stack_bytes: 0,
         boot_instant: Instant::now(),
-        clock: Arc::new(crate::clock::HostClock::new()),
-        vfs: Vfs::from_base_image(&BaseImage::new(), Arc::clone(&budget)),
+        clock,
+        vfs,
         fs_async: FsAsyncQueue::new(net_wakes.clone()),
         tty: Tty::new(false, false),
         tty_wq: WaitQueue::new(),
@@ -44,7 +47,6 @@ pub(crate) fn test_kernel_state() -> KernelState {
         next_pipe_id: 1,
         next_ofd_id: 1,
         open_files: BTreeMap::new(),
-        file_locks: crate::fd::FileLockTable::default(),
         processes: BTreeMap::new(),
         threads: BTreeMap::new(),
         futex_queues: FutexTable::new(),

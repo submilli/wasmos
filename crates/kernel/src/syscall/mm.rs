@@ -21,20 +21,16 @@ mod mm_shared;
 
 use wasmos_abi::linux::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, MAP_SHARED_VALIDATE,
-    MAP_TYPE, O_ACCMODE, O_RDWR, O_WRONLY, PROT_WRITE,
+    MAP_TYPE,
 };
 use wasmos_abi::{Errno, PAGE_SIZE};
 
 pub use self::mm_ops::{sys_madvise, sys_mprotect, sys_mremap, sys_msync};
 pub(crate) use self::mm_ops::{back_new_mapping, ensure_flat_capacity, mm_charge_outcome};
-use self::mm_ops::mirror;
-use super::fs_async::{
-    AsyncFsStep, dispatch_bind_read_at_guarded, lookup_or_pinned_ofd, poll_pending_fs_op,
-    run_host_fs_op,
-};
+use self::mm_ops::{mirror, resolve_mmap_file_backing};
+use super::fs_async::{AsyncFsStep, poll_pending_fs_op, run_host_fs_op};
 use super::seam::{SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome};
 use crate::budget::VMA_METADATA_BYTES;
-use crate::fd::OpenFileKind;
 use crate::mem::PagePerm;
 pub use crate::mm::{
     BindMmapTeardownPlan, flush_shared_mmaps_range_mem, take_bind_shared_mmap_teardown,
@@ -309,61 +305,20 @@ pub fn sys_mmap(
     }
 
     let file_backing = if (flags & MAP_ANONYMOUS) == 0 {
-        let Ok(max_len) = usize::try_from(len) else {
-            ctx.kernel.clear_fs_async_tid(ctx.tid);
-            return SyscallOutcome::err(Errno::Enomem);
-        };
-        let (ofd_id, path, status_flags) = match lookup_or_pinned_ofd(ctx.kernel, ctx.tid, fd) {
-            Ok((id, OpenFileKind::VfsFile { path, .. }, sf)) => (id, path, sf),
-            Ok(_) => {
-                ctx.kernel.clear_fs_async_tid(ctx.tid);
-                return SyscallOutcome::err(Errno::Enodev);
-            }
-            Err(e) => {
-                ctx.kernel.clear_fs_async_tid(ctx.tid);
-                return SyscallOutcome::err(e);
-            }
-        };
-        let acc = status_flags & O_ACCMODE;
-        if acc == O_WRONLY
-            || ((flags & MAP_SHARED) != 0 && (prot & PROT_WRITE) != 0 && acc != O_RDWR)
-        {
-            ctx.kernel.clear_fs_async_tid(ctx.tid);
-            return SyscallOutcome::err(Errno::Eacces);
+        match resolve_mmap_file_backing(ctx, fd, len, prot, flags, offset) {
+            Ok(loaded) => Some(loaded),
+            Err(out) => return out,
         }
-        let (bytes, guard_opt) = if let Some(HostFsResult::ReadBytes { bytes, _guard, .. }) =
-            ctx.kernel.fs_async.take_stashed(ctx.tid)
-        {
-            (bytes, Some(_guard))
-        } else if ctx.kernel.vfs.is_bind_path(&path) {
-            match dispatch_bind_read_at_guarded(ctx, ofd_id, path.clone(), offset, max_len) {
-                AsyncFsStep::Blocked => return SyscallOutcome::Block,
-                AsyncFsStep::Ready(Ok((b, g))) => (b, Some(g)),
-                AsyncFsStep::Ready(Err(e)) => {
-                    ctx.kernel.clear_fs_async_tid(ctx.tid);
-                    return SyscallOutcome::err(if e == Errno::Eisdir { Errno::Eacces } else { e });
-                }
-            }
-        } else {
-            let view = ctx.kernel.build_proc_view();
-            match ctx.kernel.vfs.read_at(&path, offset, max_len, &view) {
-                Ok(b) => (b, None),
-                Err(e) => {
-                    ctx.kernel.clear_fs_async_tid(ctx.tid);
-                    return SyscallOutcome::err(if e == Errno::Eisdir { Errno::Eacces } else { e });
-                }
-            }
-        };
-        Some((ofd_id, path, acc == O_RDWR, bytes, guard_opt))
     } else {
         None
     };
 
     let backing_req = match &file_backing {
-        Some((_, path, file_writable, _, _)) => MmapBackingReq::File {
-            path: path.clone(),
+        Some(loaded) => MmapBackingReq::File {
+            ino: loaded.ino,
+            path: loaded.path.clone(),
             offset,
-            file_writable: *file_writable,
+            file_writable: loaded.file_writable,
         },
         None => MmapBackingReq::Anonymous,
     };
@@ -393,14 +348,14 @@ pub fn sys_mmap(
     let needed_end = plan.end();
     if let Err(out) = ensure_flat_capacity(ctx, needed_end) {
         if matches!(out, SyscallOutcome::Control(SyscallControl::GrowMemory { .. })) {
-            if let Some((ofd_id, _, _, bytes, guard_opt)) = file_backing {
-                ctx.kernel.pin_fs_ofd(ctx.tid, ofd_id);
-                if let Some(_guard) = guard_opt {
-                    let req_len = bytes.len();
+            if let Some(loaded) = file_backing {
+                ctx.kernel.pin_fs_ofd(ctx.tid, loaded.ofd_id);
+                if let Some(_guard) = loaded.guard_opt {
+                    let req_len = loaded.bytes.len();
                     ctx.kernel.fs_async.stash_result(
                         ctx.tid,
                         HostFsResult::ReadBytes {
-                            bytes,
+                            bytes: loaded.bytes,
                             requested: req_len,
                             _guard,
                         },
@@ -413,7 +368,7 @@ pub fn sys_mmap(
         return out;
     }
 
-    let content = file_backing.as_ref().map(|(_, _, _, bytes, _)| bytes.as_slice());
+    let content = file_backing.as_ref().map(|loaded| loaded.bytes.as_slice());
     let will_commit = plan.prot.is_committed() || content.is_some_and(|b| !b.is_empty());
     let resv = match ctx.kernel.active_proc() {
         Ok(p) => {

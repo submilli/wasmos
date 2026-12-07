@@ -421,6 +421,7 @@ fn file_backed_shared_vma_enforces_write_perm_and_msync_validation() {
         prot: PROT_READ,
         flags: MAP_SHARED,
         backing: MmapBackingReq::File {
+            ino: None,
             path: "/ro.bin".to_string(),
             offset: 0,
             file_writable: false,

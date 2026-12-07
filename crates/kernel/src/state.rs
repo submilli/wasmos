@@ -316,7 +316,6 @@ pub struct KernelState {
     pub next_pipe_id: u32,
     pub next_ofd_id: u64,
     pub open_files: BTreeMap<u64, OpenFileDesc>,
-    pub file_locks: crate::fd::FileLockTable,
     pub processes: BTreeMap<i32, ProcessEntry>,
     pub threads: BTreeMap<i32, ThreadEntry>,
     pub futex_queues: FutexTable,

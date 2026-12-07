@@ -4,17 +4,125 @@
 
 #![forbid(unsafe_code)]
 
+use wasmos_abi::linux::{MAP_SHARED, O_ACCMODE, O_NOATIME, O_RDWR, O_WRONLY, PROT_WRITE};
 use wasmos_abi::{Errno, PAGE_SHIFT};
 
-use super::super::fs_async::{AsyncFsStep, poll_pending_fs_op, run_host_fs_op};
+use super::super::fs_async::{
+    AsyncFsStep, dispatch_bind_read_at_guarded, lookup_or_pinned_ofd, poll_pending_fs_op,
+    run_host_fs_op,
+};
 use super::super::seam::{SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome};
-use crate::budget::{ChargeError, VMA_METADATA_BYTES};
+use crate::budget::{BudgetGuard, ChargeError, VMA_METADATA_BYTES};
+use crate::fd::{OpenFileKind, VfsFileTarget};
 use crate::mem::{GuestMem, PagePerm};
 use crate::mm::{
     MmChargeError, MremapPlan, MremapRequest, VmaBacking, bytes_to_pages_checked,
     extract_munmap_bind_flushes, next_msync_bind_chunk,
 };
 use crate::vfs::HostFsResult;
+
+pub(super) struct MmapFileLoaded {
+    pub ofd_id: u64,
+    pub ino: Option<u64>,
+    pub path: String,
+    pub file_writable: bool,
+    pub bytes: Vec<u8>,
+    pub guard_opt: Option<BudgetGuard>,
+}
+
+/// Resolves and reads the initial content of a file-backed `SYS_mmap` request.
+pub(super) fn resolve_mmap_file_backing(
+    ctx: &mut SyscallCtx<'_>,
+    fd: i32,
+    len: u64,
+    prot: i32,
+    flags: i32,
+    offset: u64,
+) -> Result<MmapFileLoaded, SyscallOutcome> {
+    let Ok(max_len) = usize::try_from(len) else {
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
+        return Err(SyscallOutcome::err(Errno::Enomem));
+    };
+    let (ofd_id, target, status_flags) = match lookup_or_pinned_ofd(ctx.kernel, ctx.tid, fd) {
+        Ok((id, OpenFileKind::VfsFile { target, .. }, sf)) => (id, target, sf),
+        Ok(_) => {
+            ctx.kernel.clear_fs_async_tid(ctx.tid);
+            return Err(SyscallOutcome::err(Errno::Enodev));
+        }
+        Err(e) => {
+            ctx.kernel.clear_fs_async_tid(ctx.tid);
+            return Err(SyscallOutcome::err(e));
+        }
+    };
+    let acc = status_flags & O_ACCMODE;
+    if acc == O_WRONLY || ((flags & MAP_SHARED) != 0 && (prot & PROT_WRITE) != 0 && acc != O_RDWR) {
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
+        return Err(SyscallOutcome::err(Errno::Eacces));
+    }
+    let stashed = ctx.kernel.fs_async.take_stashed(ctx.tid);
+    match target {
+        VfsFileTarget::Inode { ino, dentry } => {
+            let path = ctx.kernel.vfs.dentry_display_path(dentry);
+            let (bytes, guard_opt) =
+                if let Some(HostFsResult::ReadBytes { bytes, _guard, .. }) = stashed {
+                    (bytes, Some(_guard))
+                } else {
+                    let update_atime = (status_flags & O_NOATIME) == 0;
+                    match ctx.kernel.vfs.read_inode_at(ino, offset, max_len, update_atime) {
+                        Ok(b) => (b, None),
+                        Err(e) => {
+                            ctx.kernel.clear_fs_async_tid(ctx.tid);
+                            let err = if e == Errno::Eisdir { Errno::Eacces } else { e };
+                            return Err(SyscallOutcome::err(err));
+                        }
+                    }
+                };
+            Ok(MmapFileLoaded {
+                ofd_id,
+                ino: Some(ino),
+                path,
+                file_writable: acc == O_RDWR,
+                bytes,
+                guard_opt,
+            })
+        }
+        VfsFileTarget::Path(path) => {
+            let (bytes, guard_opt) =
+                if let Some(HostFsResult::ReadBytes { bytes, _guard, .. }) = stashed {
+                    (bytes, Some(_guard))
+                } else if ctx.kernel.vfs.is_bind_path(&path) {
+                    match dispatch_bind_read_at_guarded(ctx, ofd_id, path.clone(), offset, max_len)
+                    {
+                        AsyncFsStep::Blocked => return Err(SyscallOutcome::Block),
+                        AsyncFsStep::Ready(Ok((b, g))) => (b, Some(g)),
+                        AsyncFsStep::Ready(Err(e)) => {
+                            ctx.kernel.clear_fs_async_tid(ctx.tid);
+                            let err = if e == Errno::Eisdir { Errno::Eacces } else { e };
+                            return Err(SyscallOutcome::err(err));
+                        }
+                    }
+                } else {
+                    let view = ctx.kernel.build_proc_view();
+                    match ctx.kernel.vfs.read_at(&path, offset, max_len, &view) {
+                        Ok(b) => (b, None),
+                        Err(e) => {
+                            ctx.kernel.clear_fs_async_tid(ctx.tid);
+                            let err = if e == Errno::Eisdir { Errno::Eacces } else { e };
+                            return Err(SyscallOutcome::err(err));
+                        }
+                    }
+                };
+            Ok(MmapFileLoaded {
+                ofd_id,
+                ino: None,
+                path,
+                file_writable: acc == O_RDWR,
+                bytes,
+                guard_opt,
+            })
+        }
+    }
+}
 
 /// Translates an [`MmChargeError`] into either the caller's `ENOMEM`-equivalent outcome or
 /// [`SyscallControl::OomKill`] carrying an [`crate::oom::OomDiagnosis`].

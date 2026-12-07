@@ -22,10 +22,10 @@ use crate::state::KernelState;
 use crate::tty::WinSize;
 use crate::vfs::CharDevice;
 
-pub use locks::FileLockTable;
 pub(crate) use proc_view::OPEN_ONLY_FLAGS;
 pub use ops::{
-    DirSnapshot, FdEntry, MAX_FD_TABLE_SIZE, OpenFileDesc, OpenFileKind, alloc_lowest_fd, alloc_lowest_fd_below,
+    DirSnapshot, DirStream, FdEntry, MAX_FD_TABLE_SIZE, OpenFileDesc, OpenFileKind, VfsFileTarget,
+    alloc_lowest_fd, alloc_lowest_fd_below,
 };
 pub use pipe::{PIPE_CAPACITY_BYTES, PipeChannel, PipeRingBuf};
 
@@ -73,6 +73,13 @@ impl KernelState {
                 .get(tid)
                 .map_or_else(WaitQueue::new, |t| t.wq.clone()),
             OpenFileKind::Inotify(id) => self.inotify.get(*id).map_or_else(WaitQueue::new, |i| i.wq.clone()),
+            OpenFileKind::VfsFile {
+                target: VfsFileTarget::Inode { ino, dentry },
+                ..
+            } => {
+                self.vfs.retain_open_inode(*ino, *dentry);
+                WaitQueue::new()
+            }
             _ => WaitQueue::new(),
         };
         let id = self.next_ofd_id;
@@ -256,10 +263,21 @@ impl KernelState {
                 }
             }
             OpenFileKind::TimerFd(tfd_id) => self.close_timerfd(tfd_id),
-            OpenFileKind::VfsFile { path, .. } => {
-                self.fsn_event(&path, if wrote { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE });
-                self.release_vfs_path(&path);
-            }
+            OpenFileKind::VfsFile { target, .. } => match target {
+                VfsFileTarget::Inode { ino, dentry } => {
+                    self.fsn_inode_event(
+                        ino,
+                        dentry,
+                        if wrote { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE },
+                    );
+                    self.vfs.release_open_inode(ino, dentry);
+                    self.gc_dropped_fifos();
+                }
+                VfsFileTarget::Path(path) => {
+                    self.fsn_event(&path, if wrote { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE });
+                    self.release_bind_path(&path);
+                }
+            },
             OpenFileKind::Inotify(id) => {
                 if let Some(wq) = self.inotify.close(id) {
                     let _ = self.notify_wq(&wq, POLLERR | POLLHUP | POLLNVAL);

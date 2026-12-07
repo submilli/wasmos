@@ -443,12 +443,14 @@ fn slice_backing_for_mremap(
             offset: offset.saturating_add(rel_off),
         },
         VmaBacking::File {
+            ino,
             path,
             offset,
             file_writable,
             may_have_dirty,
             ..
         } => VmaBacking::File {
+            ino: *ino,
             path: path.clone(),
             offset: offset.saturating_add(rel_off),
             valid_len: new_req_size.min(new_aligned),

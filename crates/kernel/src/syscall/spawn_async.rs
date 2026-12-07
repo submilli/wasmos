@@ -155,6 +155,7 @@ fn resolve_exec_image_step(
             },
             |c, norm, view| {
                 if let Some(wasm_bytes) = c.kernel.bin_bytes.get(&norm).cloned() {
+                    c.kernel.vfs.touch_path_atime(&norm);
                     return Ok(HostFsResult::ReadShared {
                         norm_path: norm,
                         bytes: wasm_bytes,
@@ -162,6 +163,7 @@ fn resolve_exec_image_step(
                     });
                 }
                 let bytes = c.kernel.vfs.read_shared(&norm, view)?;
+                c.kernel.vfs.touch_path_atime(&norm);
                 Ok(HostFsResult::ReadShared {
                     norm_path: norm,
                     bytes,

@@ -14,9 +14,35 @@ use crate::budget::BudgetGuard;
 use crate::event::{EpollInstance, WaitQueue};
 use crate::state::KernelState;
 use crate::tty::pty::{PTY_HUNG_UP_EVENTS, PtyPair};
-use crate::vfs::{CharDevice, pts_stat};
+use crate::vfs::{CharDevice, DentryId, DirCursorState, Ino, Vfs, pts_stat};
 
 const SYNTHETIC_MTIME_SEC: i64 = 1_700_000_000;
+
+/// Target behind an open [`OpenFileKind::VfsFile`] description (`docs/arch.md` §11.5; M6-04).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VfsFileTarget {
+    /// An inode in the overlay/tmpfs inode table, opened via directory entry `dentry`.
+    Inode {
+        ino: Ino,
+        dentry: DentryId,
+    },
+    /// A synthetic (`/proc`, `/sys`, `/dev`) or host bind-mounted path.
+    Path(String),
+}
+
+/// Directory listing state held by an open [`OpenFileKind::VfsFile`] directory description.
+#[derive(Clone, Debug, Default)]
+pub enum DirStream {
+    #[default]
+    Fresh,
+    /// Name-based cursor over an overlay directory inode's `BTreeMap` entries.
+    Cursor(DirCursorState),
+    /// Snapshot/index cursor for synthetic (`/proc`, `/sys`, `/dev`) and bind-mount directories.
+    Snapshot {
+        index: usize,
+        held: Option<Arc<DirSnapshot>>,
+    },
+}
 
 /// Size of a process's file descriptor table: Linux's default `fs.nr_open`. No descriptor can be
 /// `>=` this, whatever `RLIMIT_NOFILE` says; each open descriptor is charged to the OS budget.
@@ -46,11 +72,9 @@ pub enum OpenFileKind {
     /// An `inotify_init1` instance (`inotify/`).
     Inotify(u64),
     VfsFile {
-        path: String,
+        target: VfsFileTarget,
         offset: u64,
-        dir_index: usize,
-        /// The listing `getdents64` pages from, taken at position 0 (`syscall/fs_getdents.rs`).
-        dir_snapshot: Option<Arc<DirSnapshot>>,
+        dir: DirStream,
     },
 }
 
@@ -70,12 +94,33 @@ impl DirSnapshot {
 }
 
 impl OpenFileKind {
-    /// Target of a `/proc/<pid>/fd/<n>` link to this description, in Linux's notation: the path
-    /// of a file, else `pipe:[id]`, `socket:[id]` or `anon_inode:[kind]`.
     #[must_use]
-    pub fn proc_link(&self) -> String {
+    pub const fn vfs_inode(ino: Ino, dentry: DentryId) -> Self {
+        Self::VfsFile {
+            target: VfsFileTarget::Inode { ino, dentry },
+            offset: 0,
+            dir: DirStream::Fresh,
+        }
+    }
+
+    #[must_use]
+    pub const fn vfs_path(path: String) -> Self {
+        Self::VfsFile {
+            target: VfsFileTarget::Path(path),
+            offset: 0,
+            dir: DirStream::Fresh,
+        }
+    }
+
+    /// Target of a `/proc/<pid>/fd/<n>` link to this description, in Linux's notation: the path
+    /// of a file (with `" (deleted)"` when unlinked), else `pipe:[id]`, `socket:[id]` or `anon_inode:[kind]`.
+    #[must_use]
+    pub fn proc_link(&self, vfs: &Vfs) -> String {
         match self {
-            Self::VfsFile { path, .. } => path.clone(),
+            Self::VfsFile { target: VfsFileTarget::Inode { dentry, .. }, .. } => {
+                vfs.dentry_display_path(*dentry)
+            }
+            Self::VfsFile { target: VfsFileTarget::Path(path), .. } => path.clone(),
             Self::Tty | Self::CharDev(CharDevice::Tty) => "/dev/pts/0".to_string(),
             Self::CharDev(CharDevice::Null) => "/dev/null".to_string(),
             Self::CharDev(CharDevice::Zero) => "/dev/zero".to_string(),
@@ -99,10 +144,11 @@ impl OpenFileKind {
 /// `/proc/<pid>/fd` of a process: each descriptor with the target of its link.
 #[must_use]
 pub fn proc_fd_links(
+    vfs: &Vfs,
     open_files: &BTreeMap<u64, OpenFileDesc>,
     fds: &BTreeMap<i32, FdEntry>,
 ) -> Vec<(i32, String)> {
-    let link = |e: &FdEntry| open_files.get(&e.ofd_id).map(|o| o.kind.proc_link());
+    let link = |e: &FdEntry| open_files.get(&e.ofd_id).map(|o| o.kind.proc_link(vfs));
     fds.iter()
         .map(|(&fd, e)| (fd, link(e).unwrap_or_else(|| format!("anon_inode:[{fd}]"))))
         .collect()
@@ -293,7 +339,10 @@ impl FdOps for OpenFileKind {
                 dev.rdev(),
                 SYNTHETIC_MTIME_SEC,
             )),
-            Self::VfsFile { path, .. } => {
+            Self::VfsFile { target: VfsFileTarget::Inode { ino, .. }, .. } => {
+                kernel.vfs.stat_inode(*ino)
+            }
+            Self::VfsFile { target: VfsFileTarget::Path(path), .. } => {
                 let view = kernel.build_proc_view();
                 kernel.vfs.stat(path, &view)
             }

@@ -342,7 +342,9 @@ impl ProcFs {
             // A descriptor's link leads to its file; pipes and sockets cannot be reopened by path.
             "fd" => {
                 let fd = comps.next()?.parse::<i32>().ok()?;
-                let target = p.fd_link(fd).filter(|t| t.starts_with('/'))?;
+                let target = p
+                    .fd_link(fd)
+                    .filter(|t| t.starts_with('/') && !t.ends_with(" (deleted)"))?;
                 comps.next().is_none().then(|| target.to_string())
             }
             _ => None,

@@ -75,6 +75,8 @@ mod thread_exit_tests;
 mod thread_limits_tests;
 #[cfg(test)]
 mod timers_tests;
+#[cfg(test)]
+mod vfs_inodes_tests;
 
 pub use self::dispatch::{SyscallHandler, lookup_import_handler, lookup_nr_handler, resolve_syscall};
 pub use self::harness::SyscallHarness;
@@ -82,7 +84,7 @@ pub use self::seam::{SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutco
 
 use wasmos_abi::Errno;
 
-use crate::fd::OpenFileKind;
+use crate::fd::{OpenFileKind, VfsFileTarget};
 use crate::state::KernelState;
 use crate::vfs::ProcView;
 
@@ -106,7 +108,7 @@ pub fn arg_i64(args: &[u64], idx: usize) -> i64 {
     i64::from_ne_bytes(arg_u64(args, idx).to_ne_bytes())
 }
 
-/// Resolves `dirfd` (`AT_FDCWD` or an open `VfsFile` directory/file descriptor) to its base path.
+/// Resolves `dirfd` (`AT_FDCWD` or an open `VfsFile` directory descriptor) to its live base path.
 pub fn resolve_dirfd_base(kernel: &KernelState, dirfd: i32) -> Result<String, Errno> {
     if dirfd == wasmos_abi::linux::AT_FDCWD {
         return Ok(kernel.active_proc()?.cwd.clone());
@@ -115,7 +117,19 @@ pub fn resolve_dirfd_base(kernel: &KernelState, dirfd: i32) -> Result<String, Er
     let entry = fds.get(&dirfd).ok_or(Errno::Ebadf)?;
     let ofd = kernel.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
     match &ofd.kind {
-        OpenFileKind::VfsFile { path, .. } => Ok(path.clone()),
+        OpenFileKind::VfsFile {
+            target: VfsFileTarget::Inode { ino, dentry },
+            ..
+        } => {
+            if !kernel.vfs.inode_is_dir(*ino) {
+                return Err(Errno::Enotdir);
+            }
+            kernel.vfs.dentry_live_path(*dentry).ok_or(Errno::Enoent)
+        }
+        OpenFileKind::VfsFile {
+            target: VfsFileTarget::Path(path),
+            ..
+        } => Ok(path.clone()),
         _ => Err(Errno::Enotdir),
     }
 }

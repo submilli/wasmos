@@ -151,7 +151,6 @@ fn bind_mount_blocks_host_symlink_escapes_and_root_removal() {
     // 5. Removing or renaming the mount root itself must be refused.
     assert!(vfs.unlink("/mnt", true).is_err(), "rmdir on mount root must fail");
     assert!(vfs.unlink("/mnt", false).is_err(), "unlink on mount root must fail");
-    assert!(vfs.move_to_unlinked("/mnt").is_err(), "move_to_unlinked on mount root must fail");
     assert!(vfs.rename("/mnt", "/mnt_moved").is_err(), "renaming mount root must fail");
     assert!(vfs.rename("/tmp", "/mnt").is_err(), "renaming onto mount root must fail");
     assert!(mount.exists(), "host mount root directory must still exist");

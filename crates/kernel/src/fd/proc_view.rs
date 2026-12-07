@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use wasmos_abi::linux::{O_CLOEXEC, O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC};
 
-use super::ops::{FdEntry, FdOps, OpenFileKind};
+use super::ops::{FdEntry, FdOps, OpenFileKind, VfsFileTarget};
 use crate::state::{KernelState, ProcessEntry, ThreadState, ZombieChild};
-use crate::vfs::mounts::{ANON_MOUNT_ID, PIPEFS_MOUNT_ID, SOCKFS_MOUNT_ID};
+use crate::vfs::mounts::{ANON_MOUNT_ID, PIPEFS_MOUNT_ID, ROOT_MOUNT_ID, SOCKFS_MOUNT_ID};
 use crate::vfs::{FdInfo, ProcEntrySnapshot, ProcView};
 
 /// Open flags that only matter while opening: a description does not keep them (Linux's
@@ -44,7 +44,7 @@ impl KernelState {
                     num_threads: p.threads.len().max(1),
                     tasks: p.threads.iter().map(|&tid| (tid, self.task_state(p, tid))).collect(),
                     children: self.children_of(pid),
-                    fds: super::ops::proc_fd_links(&self.open_files, &p.fds),
+                    fds: super::ops::proc_fd_links(&self.vfs, &self.open_files, &p.fds),
                     fdinfo: p.fds.iter().map(|(&fd, e)| self.fd_info(fd, *e)).collect(),
                     dyncall: p.dyncall_counts,
                     utime_ticks: to_ticks(u_ns),
@@ -92,11 +92,18 @@ impl KernelState {
         let cloexec = if e.cloexec { O_CLOEXEC } else { 0 };
         let flags = (ofd.status_flags & !OPEN_ONLY_FLAGS) | cloexec;
         let (pos, mnt_id, ino) = match &ofd.kind {
-            OpenFileKind::VfsFile { path, offset, .. } => {
-                (*offset, self.vfs.mount_id_of(path), self.vfs.ino_without_view(path, ofd.ino))
-            }
+            OpenFileKind::VfsFile {
+                target: VfsFileTarget::Inode { ino, .. },
+                offset,
+                ..
+            } => (*offset, ROOT_MOUNT_ID, *ino),
+            OpenFileKind::VfsFile {
+                target: VfsFileTarget::Path(path),
+                offset,
+                ..
+            } => (*offset, self.vfs.mount_id_of(path), self.vfs.ino_without_view(path, ofd.ino)),
             kind => {
-                let link = kind.proc_link();
+                let link = kind.proc_link(&self.vfs);
                 let mnt_id = if link.starts_with('/') {
                     self.vfs.mount_id_of(&link)
                 } else if link.starts_with("pipe:") {
