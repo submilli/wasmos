@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -18,6 +19,7 @@ use crate::args::{
     parse_task_size_bytes, resolve_cache_dir, resolve_crash_log_mode, resolve_image_ref,
     CrashLogMode, RunArgs, DEFAULT_BASE_IMAGE,
 };
+use crate::host_signals::spawn_signal_proxy;
 use crate::terminal::{query_host_winsize, RawTerminalGuard};
 
 pub(crate) fn ensure_env_base_image(store: &ImageStore) {
@@ -151,12 +153,14 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     let workdir = args.workdir.unwrap_or_else(|| oci_cfg.working_dir.clone());
 
     let cache_dir = resolve_cache_dir(args.cache_dir.as_deref(), args.no_cache);
-    let os = WasmOs::with_cache_and_task_size(mem_limit, task_size, cache_dir.as_deref())
-        .map_err(|e| e.to_string())?
-        .with_oom_policy(oom_policy)
-        .with_max_vmas(args.max_vmas)
-        .with_init(args.init)
-        .with_vcpus(cpus);
+    let os = Arc::new(
+        WasmOs::with_cache_and_task_size(mem_limit, task_size, cache_dir.as_deref())
+            .map_err(|e| e.to_string())?
+            .with_oom_policy(oom_policy)
+            .with_max_vmas(args.max_vmas)
+            .with_init(args.init)
+            .with_vcpus(cpus),
+    );
     if let Some(short) = os.host_mapping_shortfall() {
         let _ = writeln!(
             io::stderr(),
@@ -225,6 +229,7 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     } else {
         None
     };
+    let signal_proxy = spawn_signal_proxy(&os);
     drop(in_tx);
 
     let out_writer = tokio::spawn(async move {
@@ -251,6 +256,9 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     let result = os.run_vm(vm_cfg, Some(in_rx), Some(out_tx)).await;
     if let Some(h) = resize_handle {
         h.abort();
+    }
+    for task in signal_proxy {
+        task.abort();
     }
     let _ = out_writer.await;
     drop(raw_guard);

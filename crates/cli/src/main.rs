@@ -3,6 +3,7 @@
 
 mod args;
 mod commands;
+mod host_signals;
 mod inspect;
 mod terminal;
 
