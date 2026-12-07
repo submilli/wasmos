@@ -25,10 +25,23 @@ pub enum HostMemError {
         len: usize,
         size: usize,
     },
-    /// `commit` found a page that is already committed (at byte `offset`).
+    /// `[offset, offset + len)` overflows or does not lie inside the shared object.
+    ObjectOutOfRange {
+        offset: usize,
+        len: usize,
+        size: usize,
+    },
+    /// `SharedObject::grow` was asked to shrink a shared object (`docs/arch.md` I10, §11.4).
+    CannotShrink {
+        current: usize,
+        requested: usize,
+    },
+    /// `commit` or `map_shared` found a page that is already backed (at byte `offset`).
     AlreadyCommitted { offset: usize },
-    /// `protect` found a page that is not committed (at byte `offset`).
+    /// `protect` found a page that is not backed (at byte `offset`).
     NotCommitted { offset: usize },
+    /// `unmap_shared` found a page that does not map a shared object (at byte `offset`).
+    NotMapped { offset: usize },
     /// `check_access` found a page without the required access. `offset` is the first byte of
     /// the checked range that lacks it.
     AccessDenied {
@@ -62,11 +75,22 @@ impl fmt::Display for HostMemError {
                 f,
                 "range (offset {offset:#x}, len {len:#x}) is outside the {size:#x}-byte reservation"
             ),
+            Self::ObjectOutOfRange { offset, len, size } => write!(
+                f,
+                "range (offset {offset:#x}, len {len:#x}) is outside the {size:#x}-byte shared object"
+            ),
+            Self::CannotShrink { current, requested } => write!(
+                f,
+                "shared object cannot shrink from {current:#x} to {requested:#x} bytes"
+            ),
             Self::AlreadyCommitted { offset } => {
                 write!(f, "page at offset {offset:#x} is already committed")
             }
             Self::NotCommitted { offset } => {
                 write!(f, "page at offset {offset:#x} is not committed")
+            }
+            Self::NotMapped { offset } => {
+                write!(f, "page at offset {offset:#x} does not map a shared object")
             }
             Self::AccessDenied {
                 offset,

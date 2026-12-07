@@ -1,4 +1,5 @@
-//! Unix backend: `mmap`, `mprotect`, `munmap`.
+//! Unix backend: `mmap`, `mprotect`, `munmap`, and shared-object descriptors (`memfd_create` on
+//! Linux, an unlinked file in a private directory on macOS; `docs/arch.md` §11.6).
 //!
 //! A reservation is one private anonymous `PROT_NONE` mapping. Private anonymous pages are
 //! zero-filled on first touch, so committing is only a protection change. Decommitting maps
@@ -6,6 +7,9 @@
 //! content and the access on every Unix (`madvise(MADV_DONTNEED)` does not zero on macOS).
 
 use std::io;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::{self, NonNull};
 
 use crate::access::Access;
@@ -133,4 +137,151 @@ pub(super) unsafe fn release(ptr: NonNull<u8>, len: usize) {
     // SAFETY: the caller guarantees this is a whole live mapping owned by this crate.
     let rc = unsafe { libc::munmap(ptr.as_ptr().cast(), len) };
     debug_assert_eq!(rc, 0, "munmap of an owned reservation failed");
+}
+
+/// Platform descriptor backing a [`super::SharedFile`].
+#[derive(Debug)]
+pub(super) struct SharedHandle(OwnedFd);
+
+#[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
+pub(super) fn create_unlinked_shm_file_in(base: &std::path::Path) -> io::Result<OwnedFd> {
+    use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let mut attempt = 0_u32;
+    let dir_path = loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!(".wasmos-shm-{pid}-{seq}"));
+        match DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => break candidate,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 256 => {
+                attempt = attempt.saturating_add(1);
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    // Ensure owner `rwx` even under a restrictive process umask; group/other bits were already
+    // masked off atomically by `mkdir(..., 0o700)`.
+    if let Err(e) = fs::set_permissions(&dir_path, Permissions::from_mode(0o700)) {
+        let _ = fs::remove_dir(&dir_path);
+        return Err(e);
+    }
+    let file_path = dir_path.join("obj");
+    let opened = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&file_path);
+    let file = match opened {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_file(&file_path);
+            let _ = fs::remove_dir(&dir_path);
+            return Err(e);
+        }
+    };
+    if let Err(e) = fs::remove_file(&file_path) {
+        drop(file);
+        let _ = fs::remove_dir(&dir_path);
+        return Err(e);
+    }
+    fs::remove_dir(&dir_path)?;
+    Ok(OwnedFd::from(file))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn create_unlinked_shm_file() -> io::Result<OwnedFd> {
+    let primary = std::env::temp_dir();
+    match create_unlinked_shm_file_in(&primary) {
+        Ok(fd) => Ok(fd),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) && primary != std::path::Path::new("/tmp") =>
+        {
+            create_unlinked_shm_file_in(std::path::Path::new("/tmp"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn create_shm() -> io::Result<SharedHandle> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let name = c"wasmos-shm";
+        // SAFETY: `name` is a valid NUL-terminated C string; `memfd_create` reads only `name` and
+        // returns a fresh descriptor or `-1`.
+        let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw >= 0` is a freshly created descriptor owned solely by this caller.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        Ok(SharedHandle(fd))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        create_unlinked_shm_file().map(SharedHandle)
+    }
+}
+
+pub(super) fn grow_shm(handle: &SharedHandle, len: usize) -> io::Result<()> {
+    let off = libc::off_t::try_from(len).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "shared object size overflows off_t")
+    })?;
+    let raw = handle.0.as_raw_fd();
+    loop {
+        // SAFETY: `raw` is a valid open descriptor owned by `handle`; `ftruncate` only changes
+        // the backing object's size.
+        let rc = unsafe { libc::ftruncate(raw, off) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// # Safety
+///
+/// `[ptr, ptr + len)` must be a non-empty, host-page-aligned range inside a live region returned
+/// by [`reserve`], no host code may be reading or writing `[ptr, ptr + len)`, and `file_offset`
+/// must be host-page-aligned with `file_offset + len` at most the backing length of `handle`.
+pub(super) unsafe fn map_shared(
+    ptr: NonNull<u8>,
+    len: usize,
+    handle: &SharedHandle,
+    file_offset: usize,
+    access: Access,
+) -> io::Result<()> {
+    let off = libc::off_t::try_from(file_offset).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "shared object offset overflows off_t")
+    })?;
+    let addr = ptr.as_ptr().cast::<libc::c_void>();
+    let flags = libc::MAP_SHARED | libc::MAP_FIXED;
+    let raw = handle.0.as_raw_fd();
+    // SAFETY: the caller guarantees `[addr, addr + len)` lies inside a reservation owned by this
+    // crate with no concurrent host access, and `handle` backs at least `off + len` bytes and
+    // never shrinks, so `MAP_FIXED` replaces only this crate's own pages.
+    let got = unsafe { libc::mmap(addr, len, prot(access), flags, raw, off) };
+    if got == libc::MAP_FAILED {
+        Err(io::Error::last_os_error())
+    } else if got == addr {
+        Ok(())
+    } else {
+        Err(io::Error::other("mmap(MAP_SHARED | MAP_FIXED) returned a different address"))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn raw_shm_fd(handle: &SharedHandle) -> libc::c_int {
+    handle.0.as_raw_fd()
 }

@@ -99,3 +99,34 @@ pub(super) unsafe fn release(ptr: NonNull<u8>, _len: usize) {
     let ok = unsafe { VirtualFree(ptr.as_ptr().cast(), 0, MEM_RELEASE) };
     debug_assert_ne!(ok, 0, "VirtualFree(MEM_RELEASE) of an owned reservation failed");
 }
+
+#[derive(Debug)]
+pub(super) struct SharedHandle;
+
+fn shm_unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "shared memory objects are supported on Linux and macOS only",
+    )
+}
+
+pub(super) fn create_shm() -> io::Result<SharedHandle> {
+    Err(shm_unsupported())
+}
+
+pub(super) fn grow_shm(_handle: &SharedHandle, _len: usize) -> io::Result<()> {
+    Err(shm_unsupported())
+}
+
+/// # Safety
+///
+/// Same preconditions as the Unix backend; always fails with `Unsupported` on Windows.
+pub(super) unsafe fn map_shared(
+    _ptr: NonNull<u8>,
+    _len: usize,
+    _handle: &SharedHandle,
+    _file_offset: usize,
+    _access: Access,
+) -> io::Result<()> {
+    Err(shm_unsupported())
+}

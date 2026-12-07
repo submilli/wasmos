@@ -1,12 +1,15 @@
 //! `wasmos-hostmem`: the host mappings behind guest address spaces (`docs/arch.md` §6.2, §11.2).
 //!
 //! A [`Reservation`] is `TASK_SIZE` bytes of host address space with nothing accessible. The
-//! kernel makes guest pages usable with [`Reservation::commit`], changes their access with
-//! [`Reservation::protect`], and returns them to the host with [`Reservation::decommit`]. A
-//! per-page permission table records the result, and [`Reservation::check_access`] is the check
-//! host code makes before it copies to or from guest memory. The table also records which pages
-//! the guest may execute ([`Reservation::set_exec`], [`Reservation::check_exec`]); that bit is
-//! guest metadata, never host protection.
+//! kernel makes private guest pages usable with [`Reservation::commit`], aliases a
+//! [`SharedObject`] across reservations with [`Reservation::map_shared`] and
+//! [`Reservation::unmap_shared`], changes page access with [`Reservation::protect`], and returns
+//! pages to the host with [`Reservation::decommit`]. A [`SharedObject`] is backed by `memfd_create`
+//! on Linux and by an unlinked file in a private directory on macOS, and enforces the never-shrink
+//! rule (`docs/arch.md` I10, §11.4, §11.6). A per-page permission table records the result, and
+//! [`Reservation::check_access`] is the check host code makes before it copies to or from guest
+//! memory. The table also records which pages the guest may execute ([`Reservation::set_exec`],
+//! [`Reservation::check_exec`]); that bit is guest metadata, never host protection.
 //!
 //! The crate knows nothing about kernel policy: no VMAs, no accounting, no errno. It answers
 //! one question for every request, namely whether the range lies inside a reservation it
@@ -64,10 +67,13 @@ mod layout;
 mod limits;
 mod registry;
 mod reservation;
+mod shared;
 #[allow(unsafe_code)]
 mod sys;
 
-pub use access::{Access, PERM_COMMITTED, PERM_EXEC, PERM_READ, PERM_WRITE, PageState};
+pub use access::{
+    Access, PERM_COMMITTED, PERM_EXEC, PERM_READ, PERM_SHARED, PERM_WRITE, PageState,
+};
 #[cfg(feature = "wasmtime")]
 pub use creator::HostMemoryCreator;
 pub use error::HostMemError;
@@ -75,6 +81,7 @@ pub use layout::ReservationSpec;
 pub use limits::host_mapping_limit;
 pub use registry::ReservationRegistry;
 pub use reservation::Reservation;
+pub use shared::SharedObject;
 
 /// The host page size in bytes: the smallest granule a [`ReservationSpec`] may use.
 #[must_use]

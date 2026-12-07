@@ -8,7 +8,10 @@ pub const PERM_WRITE: u8 = 0b0000_0010;
 /// set without [`PERM_READ`]. It is guest metadata only: the host never maps a page of a linear
 /// memory executable, so no host protection backs it and [`Access`] does not include it.
 pub const PERM_EXEC: u8 = 0b0000_0100;
-/// Table bit: the page is committed (it holds content, even if it has no access).
+/// Table bit: the page aliases a [`crate::SharedObject`] (`docs/arch.md` §11.1). Mutually
+/// exclusive with [`PERM_COMMITTED`].
+pub const PERM_SHARED: u8 = 0b0100_0000;
+/// Table bit: the page is a private committed page (it holds content, even if it has no access).
 pub const PERM_COMMITTED: u8 = 0b1000_0000;
 
 /// Host access to a committed page.
@@ -61,8 +64,10 @@ impl Access {
 pub enum PageState {
     /// Address space only: no content, no access. Reads as zeros once committed.
     Reserved,
-    /// Committed with the given access. `Committed(Access::None)` keeps its content.
+    /// Private page committed with the given access. `Committed(Access::None)` keeps its content.
     Committed(Access),
+    /// Aliased page of a [`crate::SharedObject`] mapped with the given access.
+    Shared(Access),
 }
 
 impl PageState {
@@ -72,16 +77,19 @@ impl PageState {
         match self {
             Self::Reserved => 0,
             Self::Committed(access) => PERM_COMMITTED | access.bits(),
+            Self::Shared(access) => PERM_SHARED | access.bits(),
         }
     }
 
     /// Decodes a permission-table entry.
     #[must_use]
     pub const fn from_entry(entry: u8) -> Self {
-        if entry & PERM_COMMITTED == 0 {
-            Self::Reserved
-        } else {
+        if entry & PERM_SHARED != 0 {
+            Self::Shared(Access::from_bits(entry))
+        } else if entry & PERM_COMMITTED != 0 {
             Self::Committed(Access::from_bits(entry))
+        } else {
+            Self::Reserved
         }
     }
 
@@ -90,7 +98,7 @@ impl PageState {
     pub const fn access(self) -> Access {
         match self {
             Self::Reserved => Access::None,
-            Self::Committed(access) => access,
+            Self::Committed(access) | Self::Shared(access) => access,
         }
     }
 }
@@ -106,15 +114,21 @@ mod tests {
             PageState::Committed(Access::None),
             PageState::Committed(Access::Read),
             PageState::Committed(Access::ReadWrite),
+            PageState::Shared(Access::None),
+            PageState::Shared(Access::Read),
+            PageState::Shared(Access::ReadWrite),
         ] {
             assert_eq!(PageState::from_entry(state.to_entry()), state);
         }
         assert_eq!(PageState::Reserved.to_entry(), 0);
         assert_eq!(Access::ReadWrite.bits() & PERM_READ, PERM_READ);
         assert_eq!(Access::from_bits(PERM_COMMITTED), Access::None);
+        assert_eq!(Access::from_bits(PERM_SHARED), Access::None);
         // The execute bit is not host access: it decodes to the access beside it.
         let rx = PERM_COMMITTED | PERM_READ | PERM_EXEC;
         assert_eq!(PageState::from_entry(rx), PageState::Committed(Access::Read));
+        let srx = PERM_SHARED | PERM_READ | PERM_EXEC;
+        assert_eq!(PageState::from_entry(srx), PageState::Shared(Access::Read));
         assert_eq!(Access::ReadWrite.bits() & PERM_EXEC, 0);
     }
 
@@ -128,5 +142,6 @@ mod tests {
         assert!(Access::None.allows(Access::None));
         assert_eq!(PageState::Reserved.access(), Access::None);
         assert_eq!(PageState::Committed(Access::Read).access(), Access::Read);
+        assert_eq!(PageState::Shared(Access::ReadWrite).access(), Access::ReadWrite);
     }
 }

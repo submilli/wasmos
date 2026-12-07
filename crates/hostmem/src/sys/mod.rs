@@ -1,9 +1,10 @@
-//! The host virtual-memory primitives behind a [`Mapping`]: reserve, commit, protect, decommit
-//! and release. This module and its platform backends hold every host call the crate makes.
+//! The host virtual-memory primitives behind [`Mapping`] and [`SharedFile`]: reserve, commit,
+//! protect, decommit, shared-object aliasing, and release. This module and its platform backends
+//! hold every host call the crate makes.
 //!
-//! The backends expose `unsafe fn`s over raw pointers. [`Mapping`] is the safe wrapper: it owns
-//! one reserved region, and every method re-checks that the range it is given is host-page
-//! aligned and inside that region before it reaches a backend.
+//! The backends expose `unsafe fn`s over raw pointers. [`Mapping`] and [`SharedFile`] are the
+//! safe wrappers: each owns its host resource and re-checks alignment, bounds, and the
+//! never-shrink rule before reaching a backend.
 
 use std::io;
 use std::ptr::NonNull;
@@ -105,6 +106,33 @@ impl Mapping {
         unsafe { imp::decommit(ptr, len) }
     }
 
+    /// Maps `[file_offset, file_offset + len)` of `file` shared over `[offset, offset + len)` of
+    /// this region with `access`.
+    pub(crate) fn map_shared(
+        &self,
+        offset: usize,
+        len: usize,
+        file: &SharedFile,
+        file_offset: usize,
+        access: Access,
+    ) -> io::Result<()> {
+        let sub = self.sub_range(offset, len)?;
+        if !is_aligned(file_offset, host_page_size()) {
+            return Err(invalid("shared object offset is not host-page aligned"));
+        }
+        match file_offset.checked_add(len) {
+            Some(end) if end <= file.len() => {}
+            _ => return Err(invalid("range is outside the shared object")),
+        }
+        let Some(ptr) = sub else {
+            return Ok(());
+        };
+        // SAFETY: `sub_range` proved `[ptr, ptr + len)` is a non-empty, host-page-aligned range
+        // inside the region this `Mapping` reserved and owns; `file_offset` is host-page-aligned
+        // with `file_offset + len <= file.len()`; and `SharedFile` never shrinks.
+        unsafe { imp::map_shared(ptr, len, &file.handle, file_offset, access) }
+    }
+
     /// Validates a range and returns its first byte, or `None` when it is empty.
     fn sub_range(&self, offset: usize, len: usize) -> io::Result<Option<NonNull<u8>>> {
         let page = host_page_size();
@@ -126,6 +154,61 @@ impl Drop for Mapping {
         // keeps this `Mapping` alive.
         unsafe { imp::release(self.base, self.len) }
     }
+}
+
+/// One host shared-memory backing object (`memfd` on Linux, unlinked file in a private directory
+/// on macOS), closed on drop. Its byte length never decreases (`docs/arch.md` I10).
+#[derive(Debug)]
+pub(crate) struct SharedFile {
+    handle: imp::SharedHandle,
+    len: usize,
+}
+
+impl SharedFile {
+    /// Creates a zero-filled shared backing object of `len` bytes (`len` must be a multiple of
+    /// [`host_page_size`] that fits in `isize` and `i64`).
+    pub(crate) fn new(len: usize) -> io::Result<Self> {
+        check_shm_size(len)?;
+        let handle = imp::create_shm()?;
+        if len > 0 {
+            imp::grow_shm(&handle, len)?;
+        }
+        Ok(Self { handle, len })
+    }
+
+    /// Current backing size in bytes.
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Grows the backing object to `new_len` bytes, zero-filling `[self.len, new_len)`.
+    /// Refuses any `new_len < self.len` (`docs/arch.md` I10).
+    pub(crate) fn grow(&mut self, new_len: usize) -> io::Result<()> {
+        if new_len < self.len {
+            return Err(invalid("shared object backing must never shrink"));
+        }
+        check_shm_size(new_len)?;
+        if new_len > self.len {
+            imp::grow_shm(&self.handle, new_len)?;
+            self.len = new_len;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn raw_fd(&self) -> libc::c_int {
+        imp::raw_shm_fd(&self.handle)
+    }
+}
+
+fn check_shm_size(len: usize) -> io::Result<()> {
+    if !is_aligned(len, host_page_size()) {
+        return Err(invalid("shared object size is not a host-page multiple"));
+    }
+    if isize::try_from(len).is_err() || i64::try_from(len).is_err() {
+        return Err(invalid("shared object size overflows off_t"));
+    }
+    Ok(())
 }
 
 fn invalid(why: &'static str) -> io::Error {
@@ -260,5 +343,74 @@ mod tests {
         assert_eq!(host_access(m.ptr_at(page)), Access::None);
         assert_eq!(peek(m.ptr_at(0)), Some(0));
         assert_eq!(peek(m.ptr_at(page)), None);
+    }
+
+    #[test]
+    fn shared_file_checks_alignment_overflow_and_never_shrink() {
+        let page = host_page_size();
+        let over_isize = (usize::MAX / 2 + 1) & !(page - 1);
+        for bad in [1, page - 1, page + 1, over_isize, usize::MAX & !(page - 1)] {
+            assert_eq!(
+                SharedFile::new(bad).err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidInput),
+                "size {bad:#x}"
+            );
+        }
+        #[cfg(windows)]
+        assert_eq!(
+            SharedFile::new(page).err().map(|e| e.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+        #[cfg(unix)]
+        {
+            let mut shm = SharedFile::new(2 * page).unwrap_or_else(|e| panic!("shm: {e}"));
+            assert_eq!(shm.len(), 2 * page);
+            assert!(is_invalid_input(shm.grow(page)), "sys::SharedFile must refuse shrink");
+            assert!(is_invalid_input(shm.grow(0)), "sys::SharedFile must refuse shrink to 0");
+            assert!(is_invalid_input(shm.grow(2 * page + 1)));
+            assert!(is_invalid_input(shm.grow(over_isize)));
+            assert_eq!(shm.len(), 2 * page);
+            shm.grow(2 * page).unwrap_or_else(|e| panic!("grow same: {e}"));
+            shm.grow(3 * page).unwrap_or_else(|e| panic!("grow larger: {e}"));
+            assert_eq!(shm.len(), 3 * page);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlinked_shm_helper_leaves_no_entries_in_its_temp_root() {
+        let base = std::env::temp_dir().join(format!("wasmos-shm-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let fd = imp::create_unlinked_shm_file_in(&base).unwrap_or_else(|e| panic!("shm: {e}"));
+        let remaining = std::fs::read_dir(&base)
+            .unwrap_or_else(|e| panic!("read_dir: {e}"))
+            .count();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(remaining, 0, "private directory and file must be unlinked before return");
+        drop(fd);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn map_shared_checks_both_mapping_and_object_ranges() {
+        let page = host_page_size();
+        let m = reserve(4);
+        let shm = SharedFile::new(2 * page).unwrap_or_else(|e| panic!("shm: {e}"));
+        for (off, len, file_off) in [
+            (1, page, 0),
+            (0, page + 1, 0),
+            (4 * page, page, 0),
+            (0, page, 1),
+            (0, 3 * page, 0),
+            (0, 2 * page, page),
+            (0, page, usize::MAX & !(page - 1)),
+        ] {
+            assert!(
+                is_invalid_input(m.map_shared(off, len, &shm, file_off, Access::ReadWrite)),
+                "({off:#x}, {len:#x}, {file_off:#x})"
+            );
+        }
+        assert!(m.map_shared(0, 0, &shm, 2 * page, Access::ReadWrite).is_ok());
     }
 }

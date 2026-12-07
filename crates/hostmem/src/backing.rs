@@ -14,7 +14,7 @@ use std::slice;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::access::Access;
-use crate::sys::Mapping;
+use crate::sys::{Mapping, SharedFile};
 
 /// A reserved mapping whose first `table_bytes` bytes hold `table_len` permission entries.
 #[derive(Debug)]
@@ -110,6 +110,19 @@ impl Backing {
         self.mapping.decommit(offset, len)
     }
 
+    /// [`Mapping::map_shared`] for a range above the table.
+    pub(crate) fn map_shared(
+        &self,
+        offset: usize,
+        len: usize,
+        file: &SharedFile,
+        file_offset: usize,
+        access: Access,
+    ) -> io::Result<()> {
+        self.data_range(offset)?;
+        self.mapping.map_shared(offset, len, file, file_offset, access)
+    }
+
     /// Rejects a range that starts inside the permission table.
     fn data_range(&self, offset: usize) -> io::Result<()> {
         if offset < self.table_bytes {
@@ -190,6 +203,8 @@ mod tests {
         let page = host_page_size();
         let b = Backing::new(4 * page, 8, 2 * page).unwrap_or_else(|e| panic!("backing: {e}"));
         b.update(0..8, |_| 0x83);
+        #[cfg(unix)]
+        let shm = SharedFile::new(page).unwrap_or_else(|e| panic!("shm: {e}"));
         for offset in [0, page] {
             let kinds = [
                 b.commit(offset, page, Access::ReadWrite).err().map(|e| e.kind()),
@@ -198,6 +213,11 @@ mod tests {
                 b.decommit(offset, 4 * page).err().map(|e| e.kind()),
             ];
             assert_eq!(kinds, [Some(io::ErrorKind::InvalidInput); 4]);
+            #[cfg(unix)]
+            assert_eq!(
+                b.map_shared(offset, page, &shm, 0, Access::ReadWrite).err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidInput)
+            );
         }
         assert_eq!(host_access(b.ptr_at(0)), Access::ReadWrite);
         assert_eq!(host_access(b.ptr_at(page)), Access::ReadWrite);

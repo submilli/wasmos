@@ -382,3 +382,42 @@ fn guest_memory_is_touched_only_through_the_permission_checked_view() {
         );
     }
 }
+
+/// M6-01: shared objects enforce the never-shrink rule at both the public and `sys` layers, and
+/// unmapping inside a reservation replaces pages via `MAP_FIXED` rather than punching holes with
+/// `munmap` (`docs/arch.md` I10, §11.2, §11.4, §11.6).
+#[test]
+fn shared_objects_enforce_never_shrink_and_alias_without_punching_reservation_holes() {
+    let root = workspace_root();
+    let shared_rs = read_text(&root.join("crates/hostmem/src/shared.rs"));
+    assert!(
+        shared_rs.contains("if new_size < current {")
+            && shared_rs.contains("HostMemError::CannotShrink"),
+        "SharedObject::grow must enforce the never-shrink rule before any host call"
+    );
+
+    let sys_mod = read_text(&root.join("crates/hostmem/src/sys/mod.rs"));
+    assert!(
+        sys_mod.contains("if new_len < self.len {")
+            && sys_mod.contains("file_offset.checked_add(len)")
+            && sys_mod.contains("end <= file.len()"),
+        "sys::SharedFile and Mapping::map_shared must re-check never-shrink and object bounds"
+    );
+
+    let unix_rs = read_text(&root.join("crates/hostmem/src/sys/unix.rs"));
+    assert!(
+        unix_rs.contains("libc::memfd_create(") && unix_rs.contains("create_unlinked_shm_file_in("),
+        "Unix backend must use memfd_create on Linux and an unlinked private-dir file on macOS"
+    );
+    assert_eq!(
+        unix_rs.matches("libc::munmap(").count(),
+        1,
+        "only whole-reservation `release` may call `munmap`; sub-range unmaps must use `MAP_FIXED`"
+    );
+
+    let ci = read_text(&root.join(".github/workflows/ci.yml"));
+    assert!(
+        ci.contains("--test shared_aliasing_wasm"),
+        "TSan CI job must run `shared_aliasing_wasm`"
+    );
+}

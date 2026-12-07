@@ -97,8 +97,10 @@ fn set_access(pages: &Reservation, start: usize, len: usize, access: Access) -> 
         let res = match state {
             PageState::Reserved if access == Access::None => Ok(()),
             PageState::Reserved => pages.commit(offset, run, access),
-            PageState::Committed(current) if current == access => Ok(()),
-            PageState::Committed(_) => pages.protect(offset, run, access),
+            PageState::Committed(current) | PageState::Shared(current) if current == access => {
+                Ok(())
+            }
+            PageState::Committed(_) | PageState::Shared(_) => pages.protect(offset, run, access),
         };
         res.map_err(|e| errno_of(&e))
     })
@@ -132,7 +134,7 @@ fn discard(pages: &Reservation, start: usize, len: usize) -> Result<(), Errno> {
     let mut first: Option<usize> = None;
     let mut last_end = start;
     for_each_run(pages, start, eff_len, |offset, run, state| {
-        if matches!(state, PageState::Committed(_)) {
+        if matches!(state, PageState::Committed(_) | PageState::Shared(_)) {
             first.get_or_insert(offset);
             last_end = offset.saturating_add(run);
         }

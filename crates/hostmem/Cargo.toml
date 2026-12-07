@@ -23,6 +23,10 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 name = "wasmtime_creator"
 required-features = ["wasmtime"]
 
+[[test]]
+name = "shared_aliasing"
+required-features = ["wasmtime"]
+
 # `unsafe` is denied crate-wide and re-allowed module by module (see the policy in `src/lib.rs`).
 [lints.rust]
 unsafe_code = "deny"

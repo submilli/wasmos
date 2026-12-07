@@ -439,6 +439,7 @@ jobs:
             --test per_socket_wakeups \
             --test async_host_fs \
             --test atomics_stress \
+            --test shared_aliasing_wasm \
             --test thread_cancel_stress \
             --test concurrency_pipelines \
             --test concurrency_kill_exit_wait \

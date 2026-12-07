@@ -1,25 +1,32 @@
-//! [`Reservation`]: one address space the kernel owns, with nothing accessible until committed.
+//! [`Reservation`]: one address space the kernel owns, with nothing accessible until committed
+//! or mapped (`docs/arch.md` §6.2, §11.1, §11.2).
 //!
 //! This module contains no `unsafe`. It turns validated page ranges into [`Backing`] calls and
 //! keeps the permission table in step with them.
 
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use crate::access::{Access, PERM_COMMITTED, PERM_EXEC, PERM_READ, PERM_WRITE, PageState};
-use crate::error::HostMemError;
-use crate::layout::{Layout, ReservationSpec};
+use crate::access::{
+    Access, PERM_COMMITTED, PERM_EXEC, PERM_READ, PERM_SHARED, PERM_WRITE, PageState,
+};
 use crate::backing::Backing;
+use crate::error::HostMemError;
+use crate::layout::{Layout, ReservationSpec, is_aligned};
+use crate::shared::{SharedMap, SharedObject};
 use crate::sys::host_page_size;
 
 const ACCESS_BITS: u8 = PERM_READ | PERM_WRITE | PERM_EXEC;
+const OCCUPIED_BITS: u8 = PERM_COMMITTED | PERM_SHARED;
 
-/// A reserved range of host address space with per-page commit state and protection.
+/// A reserved range of host address space with per-page commit/shared state and protection.
 ///
 /// Offsets are in bytes from the start of the data range ([`Reservation::as_ptr`]). `commit`,
-/// `protect` and `decommit` take ranges aligned to [`Reservation::page_size`]; every range is
-/// checked against the reservation before the host is asked for anything.
+/// `protect`, `decommit`, `map_shared` and `unmap_shared` take ranges aligned to
+/// [`Reservation::page_size`]; every range is checked against the reservation before the host is
+/// asked for anything.
 ///
 /// # Invariant
 ///
@@ -31,18 +38,29 @@ const ACCESS_BITS: u8 = PERM_READ | PERM_WRITE | PERM_EXEC;
 ///
 /// # Contract for callers
 ///
-/// Removing access (`protect` to a lower level, `decommit`) is memory-safe in itself, but any
-/// host code that still touches the range afterwards takes a fatal host fault. Callers must
-/// consult [`Reservation::check_access`] before copying, and must not hold a reference or
-/// slice into the range across a call that removes access.
+/// Removing access (`protect` to a lower level, `decommit`, `unmap_shared`) is memory-safe in
+/// itself, but any host code that still touches the range afterwards takes a fatal host fault.
+/// Callers must consult [`Reservation::check_access`] before copying, and must not hold a
+/// reference or slice into the range across a call that removes access.
 pub struct Reservation {
     layout: Layout,
     backing: Backing,
-    /// Serialises `commit`, `protect` and `decommit`, so a table update and its host call are
-    /// atomic with respect to other writers.
-    writer: Mutex<()>,
+    /// Serialises `commit`, `protect`, `decommit`, `map_shared` and `unmap_shared`, so a table
+    /// update and its host call are atomic with respect to other writers, and records live
+    /// shared-object intervals mapped inside this reservation.
+    writer: Mutex<SharedMap>,
     committed_pages: AtomicUsize,
+    shared_pages: AtomicUsize,
     committed_high_water_pages: AtomicUsize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.writer
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear_all(self.layout.page_size);
+    }
 }
 
 impl fmt::Debug for Reservation {
@@ -52,6 +70,7 @@ impl fmt::Debug for Reservation {
             .field("size", &self.layout.size)
             .field("page_size", &self.layout.page_size)
             .field("committed_bytes", &self.committed_bytes())
+            .field("shared_bytes", &self.shared_bytes())
             .finish()
     }
 }
@@ -70,8 +89,9 @@ impl Reservation {
         Ok(Self {
             layout,
             backing,
-            writer: Mutex::new(()),
+            writer: Mutex::new(SharedMap::default()),
             committed_pages: AtomicUsize::new(0),
+            shared_pages: AtomicUsize::new(0),
             committed_high_water_pages: AtomicUsize::new(0),
         })
     }
@@ -94,7 +114,7 @@ impl Reservation {
         self.layout.size
     }
 
-    /// Granule of commit, protect, decommit and the permission table, in bytes.
+    /// Granule of commit, protect, decommit, shared mapping and the permission table, in bytes.
     #[must_use]
     pub const fn page_size(&self) -> usize {
         self.layout.page_size
@@ -118,21 +138,31 @@ impl Reservation {
         self.layout.guard_after
     }
 
-    /// Bytes currently committed, whatever their access.
+    /// Bytes of private pages currently committed, whatever their access (excludes
+    /// [`Self::shared_bytes`], which are owned by their [`SharedObject`]; `docs/arch.md` §6.3).
     #[must_use]
     pub fn committed_bytes(&self) -> usize {
         self.layout
             .offset_of(self.committed_pages.load(Ordering::Relaxed))
     }
 
-    /// Upper bound (in bytes) past the highest page ever committed in this reservation.
+    /// Bytes currently aliasing a [`SharedObject`], whatever their access.
+    #[must_use]
+    pub fn shared_bytes(&self) -> usize {
+        self.layout
+            .offset_of(self.shared_pages.load(Ordering::Relaxed))
+    }
+
+    /// Upper bound (in bytes) past the highest page ever committed or mapped in this reservation.
     ///
     /// Every page at or above this offset is guaranteed to be [`PageState::Reserved`], allowing
     /// scans over sparse `TASK_SIZE` reservations to stop early in O(1) when nothing above is
-    /// committed.
+    /// backed.
     #[must_use]
     pub fn committed_high_water(&self) -> usize {
-        if self.committed_pages.load(Ordering::Acquire) == 0 {
+        if self.committed_pages.load(Ordering::Acquire) == 0
+            && self.shared_pages.load(Ordering::Acquire) == 0
+        {
             return 0;
         }
         self.layout
@@ -142,11 +172,11 @@ impl Reservation {
     /// Commits the reserved pages of `[offset, offset + len)` with `access`. They read as zeros.
     ///
     /// Fails with [`HostMemError::AlreadyCommitted`], changing nothing, if any page in the
-    /// range is committed.
+    /// range is already committed or maps a [`SharedObject`].
     pub fn commit(&self, offset: usize, len: usize, access: Access) -> Result<(), HostMemError> {
         let pages = self.layout.page_range(offset, len)?;
         let _writer = self.lock_writer();
-        if let Some(page) = self.backing.find(pages.clone(), |e| e & PERM_COMMITTED != 0) {
+        if let Some(page) = self.backing.find(pages.clone(), |e| e & OCCUPIED_BITS != 0) {
             return Err(HostMemError::AlreadyCommitted {
                 offset: self.layout.offset_of(page),
             });
@@ -168,31 +198,113 @@ impl Reservation {
         Ok(())
     }
 
-    /// Changes the access of the committed pages of `[offset, offset + len)`, keeping content.
+    /// Maps `[object_offset, object_offset + len)` of `object` shared over `[offset, offset + len)`
+    /// of this reservation with `access` (`docs/arch.md` §11.1, §11.2, §11.4).
+    ///
+    /// `offset` and `len` must be multiples of [`Self::page_size`], `object_offset` must be a
+    /// multiple of [`crate::host_page_size`], `[object_offset, object_offset + len)` must lie
+    /// within [`SharedObject::size`], and every page in `[offset, offset + len)` must currently
+    /// be [`PageState::Reserved`].
+    pub fn map_shared(
+        &self,
+        offset: usize,
+        len: usize,
+        object: &SharedObject,
+        object_offset: usize,
+        access: Access,
+    ) -> Result<(), HostMemError> {
+        let pages = self.layout.page_range(offset, len)?;
+        let host_page = host_page_size();
+        if !is_aligned(object_offset, host_page) {
+            return Err(HostMemError::Unaligned {
+                offset: object_offset,
+                len,
+                page_size: host_page,
+            });
+        }
+        let mut shared_map = self.lock_writer();
+        let file = object.lock_file();
+        let obj_size = file.len();
+        match object_offset.checked_add(len) {
+            Some(end) if end <= obj_size => {}
+            _ => {
+                return Err(HostMemError::ObjectOutOfRange {
+                    offset: object_offset,
+                    len,
+                    size: obj_size,
+                });
+            }
+        }
+        if let Some(page) = self.backing.find(pages.clone(), |e| e & OCCUPIED_BITS != 0) {
+            return Err(HostMemError::AlreadyCommitted {
+                offset: self.layout.offset_of(page),
+            });
+        }
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let at = self.layout.mapping_offset(offset);
+        if let Err(source) = self.backing.map_shared(at, len, &file, object_offset, access) {
+            let _ = self.backing.decommit(at, len);
+            return Err(HostMemError::Host {
+                op: "map_shared",
+                source,
+            });
+        }
+        drop(file);
+        let entry = PageState::Shared(access).to_entry();
+        self.backing.update(pages.clone(), |_| entry);
+        shared_map.insert(pages.clone(), object.clone_inner(), self.layout.page_size);
+        self.committed_high_water_pages
+            .fetch_max(pages.end, Ordering::Release);
+        self.shared_pages.fetch_add(pages.len(), Ordering::Release);
+        Ok(())
+    }
+
+    /// Unmaps the shared-object pages of `[offset, offset + len)`, removing all access in this
+    /// reservation and returning those virtual pages to [`PageState::Reserved`] without altering
+    /// the underlying [`SharedObject`] or any other reservation's mapping of it.
+    ///
+    /// Fails with [`HostMemError::NotMapped`], changing nothing, if any page in the range does
+    /// not currently map a [`SharedObject`].
+    pub fn unmap_shared(&self, offset: usize, len: usize) -> Result<(), HostMemError> {
+        let pages = self.layout.page_range(offset, len)?;
+        let mut shared_map = self.lock_writer();
+        if let Some(page) = self.backing.find(pages.clone(), |e| e & PERM_SHARED == 0) {
+            return Err(HostMemError::NotMapped {
+                offset: self.layout.offset_of(page),
+            });
+        }
+        self.reset_pages(&mut shared_map, offset, len, pages, "unmap_shared")
+    }
+
+    /// Changes the access of the backed (private committed or shared) pages of
+    /// `[offset, offset + len)`, keeping content and shared aliases.
     ///
     /// The execute bit ([`Self::set_exec`]) is kept on pages that stay readable and cleared on
     /// pages that lose all access.
     ///
     /// Fails with [`HostMemError::NotCommitted`], changing nothing, if any page in the range is
-    /// not committed. If the host refuses the change, the table is left recording, per page,
-    /// the lower of the old and the requested access.
+    /// [`PageState::Reserved`]. If the host refuses the change, the table is left recording, per
+    /// page, the lower of the old and the requested access.
     pub fn protect(&self, offset: usize, len: usize, access: Access) -> Result<(), HostMemError> {
         let pages = self.layout.page_range(offset, len)?;
         let _writer = self.lock_writer();
-        if let Some(page) = self.backing.find(pages.clone(), |e| e & PERM_COMMITTED == 0) {
+        if let Some(page) = self.backing.find(pages.clone(), |e| e & OCCUPIED_BITS == 0) {
             return Err(HostMemError::NotCommitted {
                 offset: self.layout.offset_of(page),
             });
         }
         // Drop what the new level removes before the host does, then record what it adds once
-        // the host has granted it.
-        let keep = PERM_COMMITTED | access.bits();
+        // the host has granted it, preserving each page's private-vs-shared kind.
         let keep_exec = if access == Access::None { 0 } else { PERM_EXEC };
-        self.backing.update(pages.clone(), |e| e & (keep | keep_exec));
+        let keep = OCCUPIED_BITS | access.bits() | keep_exec;
+        self.backing.update(pages.clone(), |e| e & keep);
         self.backing
             .protect(self.layout.mapping_offset(offset), len, access)
             .map_err(host_err("protect"))?;
-        self.backing.update(pages, |e| keep | (e & keep_exec));
+        self.backing
+            .update(pages, |e| (e & (OCCUPIED_BITS | keep_exec)) | access.bits());
         Ok(())
     }
 
@@ -201,7 +313,7 @@ impl Reservation {
     /// interpreter reading the bytes, which [`Self::check_exec`] permits.
     ///
     /// Making pages executable fails with [`HostMemError::NotExecutable`], changing nothing, if
-    /// any of them is not committed readable. Clearing the bit accepts any page in range.
+    /// any of them is not backed readable. Clearing the bit accepts any page in range.
     pub fn set_exec(&self, offset: usize, len: usize, exec: bool) -> Result<(), HostMemError> {
         let pages = self.layout.page_range(offset, len)?;
         let _writer = self.lock_writer();
@@ -209,8 +321,10 @@ impl Reservation {
             self.backing.update(pages, |e| e & !PERM_EXEC);
             return Ok(());
         }
-        let readable = PERM_COMMITTED | PERM_READ;
-        if let Some(page) = self.backing.find(pages.clone(), |e| e & readable != readable) {
+        if let Some(page) = self
+            .backing
+            .find(pages.clone(), |e| (e & OCCUPIED_BITS == 0) || (e & PERM_READ == 0))
+        {
             return Err(HostMemError::NotExecutable {
                 offset: self.layout.offset_of(page),
             });
@@ -225,8 +339,11 @@ impl Reservation {
     /// On [`HostMemError::NotExecutable`], `offset` is the first byte of the range that is not.
     pub fn check_exec(&self, offset: usize, len: usize) -> Result<(), HostMemError> {
         let pages = self.layout.touched_pages(offset, len)?;
-        let need = PERM_COMMITTED | PERM_READ | PERM_EXEC;
-        match self.backing.find(pages, |e| e & need != need) {
+        let need = PERM_READ | PERM_EXEC;
+        match self
+            .backing
+            .find(pages, |e| (e & OCCUPIED_BITS == 0) || (e & need != need))
+        {
             None => Ok(()),
             Some(page) => Err(HostMemError::NotExecutable {
                 offset: offset.max(self.layout.offset_of(page)),
@@ -234,21 +351,40 @@ impl Reservation {
         }
     }
 
-    /// Discards the content of `[offset, offset + len)`, removes all access and returns the
-    /// pages to the host. Pages that are already reserved are left as they are.
+    /// Discards private content and detaches any shared mappings in `[offset, offset + len)`,
+    /// removing all access and returning the virtual pages to [`PageState::Reserved`]. Pages that
+    /// are already reserved are left as they are.
     ///
-    /// If the host refuses, the pages stay committed with no access, so a retry is possible and
+    /// If the host refuses, the pages stay backed with no access, so a retry is possible and
     /// stale content can never be seen through a later `commit`.
     pub fn decommit(&self, offset: usize, len: usize) -> Result<(), HostMemError> {
         let pages = self.layout.page_range(offset, len)?;
-        let _writer = self.lock_writer();
+        let mut shared_map = self.lock_writer();
+        self.reset_pages(&mut shared_map, offset, len, pages, "decommit")
+    }
+
+    fn reset_pages(
+        &self,
+        shared_map: &mut SharedMap,
+        offset: usize,
+        len: usize,
+        pages: Range<usize>,
+        op: &'static str,
+    ) -> Result<(), HostMemError> {
         let was_committed = self.backing.count(pages.clone(), |e| e & PERM_COMMITTED != 0);
+        let was_shared = self.backing.count(pages.clone(), |e| e & PERM_SHARED != 0);
         self.backing.update(pages.clone(), |e| e & !ACCESS_BITS);
         self.backing
             .decommit(self.layout.mapping_offset(offset), len)
-            .map_err(host_err("decommit"))?;
-        self.backing.update(pages, |_| 0);
-        self.committed_pages.fetch_sub(was_committed, Ordering::Release);
+            .map_err(host_err(op))?;
+        self.backing.update(pages.clone(), |_| 0);
+        if was_shared > 0 {
+            shared_map.remove(pages, self.layout.page_size);
+            self.shared_pages.fetch_sub(was_shared, Ordering::Release);
+        }
+        if was_committed > 0 {
+            self.committed_pages.fetch_sub(was_committed, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -294,7 +430,7 @@ impl Reservation {
         })
     }
 
-    fn lock_writer(&self) -> MutexGuard<'_, ()> {
+    fn lock_writer(&self) -> MutexGuard<'_, SharedMap> {
         self.writer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
