@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use wasmos_abi::Errno;
 use wasmos_abi::image::ImageFormat;
+use wasmos_abi::linux::{S_IFMT, S_IFREG};
 use wasmos_abi::spawn::{
     SPAWN_ACTION_CHDIR, SPAWN_ACTION_CLOSE, SPAWN_ACTION_DUP2, SPAWN_ACTION_FCHDIR,
     SPAWN_ACTION_OPEN, SpawnAction, SpawnArgs,
@@ -19,19 +20,26 @@ const MAX_SHEBANG_DEPTH: usize = 4;
 const MAX_SPAWN_ARGS_BYTES: u64 = 4096;
 const MAX_SPAWN_ACTIONS: u64 = 4096;
 
+/// The `PATH` `docker run` searches when the image's environment sets none.
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 /// Resolved executable image: `(normalized_path, final_argv, shared_wasm_bytes)`.
 pub type ResolvedExecutable = (String, Vec<String>, Arc<[u8]>);
 
 /// Resolves an executable or `#!` interpreter script in `Vfs` up to `MAX_SHEBANG_DEPTH`.
+///
+/// A program named without a `/` is looked up on the `PATH` in `env`, as `docker run` and
+/// `execvp` do; `argv` keeps the name as given. A `#!` interpreter is not looked up, as on
+/// Linux.
 pub fn resolve_executable_or_shebang(
     vfs: &Vfs,
     cwd: &str,
     raw_path: &str,
     orig_argv: &[String],
-    _env: &[String],
+    env: &[String],
     view: &ProcView,
 ) -> Result<ResolvedExecutable, Errno> {
-    let mut cur_path = raw_path.to_string();
+    let mut cur_path = search_path(vfs, cwd, raw_path, env, view)?;
     let mut cur_argv: Vec<String> = if orig_argv.is_empty() {
         vec![raw_path.to_string()]
     } else {
@@ -72,6 +80,39 @@ pub fn resolve_executable_or_shebang(
         return Err(Errno::Enoexec);
     }
     Err(Errno::Eloop)
+}
+
+/// The first `PATH` entry (from `env`, else [`DEFAULT_PATH`]) holding `name` as a regular file
+/// with an execute bit, or `name` itself when it has a `/`. An empty entry is the working
+/// directory, as for `execvp`. `ENOENT` when no entry has it.
+fn search_path(
+    vfs: &Vfs,
+    cwd: &str,
+    name: &str,
+    env: &[String],
+    view: &ProcView,
+) -> Result<String, Errno> {
+    if name.is_empty() || name.contains('/') {
+        return Ok(name.to_string());
+    }
+    let path = env.iter().find_map(|e| e.strip_prefix("PATH=")).unwrap_or(DEFAULT_PATH);
+    for dir in path.split(':') {
+        let candidate = if dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}/{name}", dir.trim_end_matches('/'))
+        };
+        let Ok(norm) = vfs.resolve_path(cwd, &candidate, true, view) else {
+            continue;
+        };
+        let Ok(st) = vfs.stat(&norm, view) else {
+            continue;
+        };
+        if st.mode & S_IFMT == S_IFREG && st.mode & 0o111 != 0 {
+            return Ok(candidate);
+        }
+    }
+    Err(Errno::Enoent)
 }
 
 /// Reads the `path`, `argv`, and `envp` arguments of `execve` and `SYS_spawn`,
@@ -165,9 +206,73 @@ pub(crate) fn read_spawn_actions(
 mod tests {
     use wasmos_abi::linux::O_CREAT;
 
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::budget::MemoryBudget;
     use crate::mem::{GuestMem, GuestMemExt};
     use crate::syscall::{SyscallControl, SyscallHarness};
+    use crate::vfs::BaseImage;
+
+    fn view() -> ProcView {
+        ProcView {
+            current_pid: 1,
+            current_tid: 1,
+            mounts: Default::default(),
+            vcpu_count: 1,
+            mem_total_bytes: 64 << 20,
+            mem_used_bytes: 0,
+            mem_oom_count: 0,
+            mem_oom_kill_count: 0,
+            pids_max: crate::state::DEFAULT_PIDS_MAX,
+            pids_current: 1,
+            pids_max_events: 0,
+            uptime_ticks: 0,
+            boot_time_secs: 0,
+            procs: BTreeMap::new(),
+        }
+    }
+
+    fn path_image() -> Vfs {
+        let wasm: Arc<[u8]> = Arc::from(b"\0asm\x01\0\0\0".as_slice());
+        let mut base = BaseImage::new();
+        base.insert_file("/bin/busybox", 0o755, Arc::clone(&wasm));
+        base.insert_symlink("/bin/ls", "/bin/busybox");
+        base.insert_file("/usr/bin/node", 0o755, Arc::clone(&wasm));
+        base.insert_file("/usr/local/bin/tool", 0o644, Arc::clone(&wasm));
+        base.insert_dir("/usr/bin/tool", 0o755);
+        base.insert_file("/opt/app/app.mjs", 0o755, b"#!/usr/bin/node\n".as_slice());
+        base.insert_symlink("/usr/local/bin/app", "/opt/app/app.mjs");
+        Vfs::from_base_image(&base, MemoryBudget::new(4 << 20))
+    }
+
+    fn resolve(vfs: &Vfs, prog: &str, env: &[&str]) -> Result<(String, Vec<String>), Errno> {
+        let env: Vec<String> = env.iter().map(|e| (*e).to_string()).collect();
+        resolve_executable_or_shebang(vfs, "/", prog, &[prog.to_string(), "-v".to_string()], &env, &view())
+            .map(|(exe, argv, _)| (exe, argv))
+    }
+
+    #[test]
+    fn a_bare_name_is_looked_up_on_path_as_docker_run_does() {
+        let vfs = path_image();
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        // No PATH in the environment: Docker's default.
+        assert_eq!(resolve(&vfs, "node", &[]), Ok(("/usr/bin/node".into(), argv(&["node", "-v"]))));
+        // A symlink to a binary, and one to a `#!` script, whose interpreter gets the script.
+        assert_eq!(resolve(&vfs, "ls", &[]), Ok(("/bin/busybox".into(), argv(&["ls", "-v"]))));
+        assert_eq!(
+            resolve(&vfs, "app", &["PATH=/usr/local/bin"]),
+            Ok(("/usr/bin/node".into(), argv(&["/usr/bin/node", "/opt/app/app.mjs", "-v"])))
+        );
+        // Not executable, or a directory: the search goes on to the next entry.
+        assert_eq!(resolve(&vfs, "tool", &["PATH=/usr/local/bin:/usr/bin"]), Err(Errno::Enoent));
+        // The environment's PATH replaces the default.
+        assert_eq!(resolve(&vfs, "node", &["HOME=/root", "PATH=/bin"]), Err(Errno::Enoent));
+        assert_eq!(resolve(&vfs, "missing", &[]), Err(Errno::Enoent));
+        // A name with a slash is a path, relative to the working directory.
+        assert_eq!(resolve(&vfs, "usr/bin/node", &["PATH="]).map(|r| r.0), Ok("/usr/bin/node".into()));
+        assert_eq!(resolve(&vfs, "bin/node", &[]), Err(Errno::Enoent));
+    }
 
     #[test]
     fn sys_spawn_resolves_shebang_and_applies_file_actions_without_mutating_parent() {
