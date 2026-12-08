@@ -2,12 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use wasmos_abi::Errno;
 use wasmos_abi::wire::KStat;
 
 use super::inode::{DentryId, DirCursorState, Ino};
 use super::overlay::{InodeSharedInfo, OverlayOpen};
-use super::{Vfs, check_ro_synth_write, is_ro_synth_path};
+use super::{Vfs, check_ro_synth_write, is_dev_shm_mount, is_ro_synth_path};
 use crate::mm::{SharedObjectError, SharedObjectRef, SharedObjectTable};
 
 impl Vfs {
@@ -27,6 +29,37 @@ impl Vfs {
         mode: u32,
     ) -> Result<OverlayOpen, Errno> {
         self.overlay.open_at(norm_path, flags, mode)
+    }
+
+    pub fn create_memfd(&mut self, name: &str, mode: u32, initial_seals: u32) -> (Ino, DentryId) {
+        self.overlay.create_memfd(name, mode, initial_seals)
+    }
+
+    #[must_use]
+    pub fn is_memfd_ino(&self, ino: Ino) -> bool {
+        self.overlay.is_memfd_ino(ino)
+    }
+
+    pub fn get_inode_seals(&self, ino: Ino) -> Result<u32, Errno> {
+        self.overlay.get_seals_ino(ino)
+    }
+
+    pub fn add_inode_seals(&mut self, ino: Ino, seals: u32) -> Result<(), Errno> {
+        self.overlay.add_seals_ino(ino, seals)
+    }
+
+    #[must_use]
+    pub fn inode_shared_object_id(&self, ino: Ino) -> Option<u64> {
+        self.overlay.shared_object_id_ino(ino)
+    }
+
+    pub fn read_inode_shared(&self, ino: Ino) -> Result<Arc<[u8]>, Errno> {
+        self.overlay.read_shared_ino(ino)
+    }
+
+    #[must_use]
+    pub fn inode_mount_id(&self, ino: Ino, dentry: DentryId) -> u32 {
+        self.overlay.inode_mount_id(ino, dentry)
     }
 
     pub fn retain_open_inode(&mut self, ino: Ino, dentry: DentryId) {
@@ -160,11 +193,15 @@ impl Vfs {
     /// Creates a hard link at `new_norm` pointing directly to overlay `ino` (used by
     /// `linkat(fd, "", newdirfd, newpath, AT_EMPTY_PATH)` even after `fd`'s original path moved).
     pub fn link_inode(&mut self, ino: Ino, new_norm: &str) -> Result<(), Errno> {
-        if new_norm == "/" || is_ro_synth_path(new_norm) || self.binds.is_mount_root(new_norm) {
+        if new_norm == "/"
+            || is_ro_synth_path(new_norm)
+            || is_dev_shm_mount(new_norm)
+            || self.binds.is_mount_root(new_norm)
+        {
             return Err(Errno::Eperm);
         }
         check_ro_synth_write(new_norm)?;
-        if self.binds.matches(new_norm) {
+        if self.binds.matches(new_norm) || self.overlay.is_memfd_ino(ino) {
             return Err(Errno::Exdev);
         }
         if self.is_dev_node(new_norm) {

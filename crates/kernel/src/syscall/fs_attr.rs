@@ -16,6 +16,9 @@ use crate::syscall::fs_async::{dispatch_bind_unit, dispatch_unit_path_op, lookup
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
 
 pub fn sys_truncate(ctx: &mut SyscallCtx<'_>, path_ptr: u64, len: u64) -> SyscallOutcome {
+    if i64::from_ne_bytes(len.to_ne_bytes()) < 0 {
+        return SyscallOutcome::err(Errno::Einval);
+    }
     if len > ctx.kernel.vfs.budget_limit() {
         return SyscallOutcome::err(Errno::Enospc);
     }
@@ -44,6 +47,9 @@ pub fn sys_ftruncate(ctx: &mut SyscallCtx<'_>, fd: i32, len: u64) -> SyscallOutc
         let OpenFileKind::VfsFile { target, .. } = kind else {
             return SyscallOutcome::err(Errno::Einval);
         };
+        if i64::from_ne_bytes(len.to_ne_bytes()) < 0 {
+            return SyscallOutcome::err(Errno::Einval);
+        }
         if len > ctx.kernel.vfs.budget_limit() {
             return SyscallOutcome::err(Errno::Enospc);
         }

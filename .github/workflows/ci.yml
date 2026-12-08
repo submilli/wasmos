@@ -480,6 +480,7 @@ jobs:
             --test shared_anon \
             --test shared_anon_ops \
             --test shared_file_tmpfs \
+            --test shm_and_memfd \
             --test thread_cancel_stress \
             --test concurrency_pipelines \
             --test concurrency_kill_exit_wait \

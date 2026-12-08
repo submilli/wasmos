@@ -17,6 +17,7 @@ pub mod fs_async;
 pub mod harness;
 pub mod inotify;
 pub mod io;
+pub mod memfd;
 pub mod mm;
 pub mod net;
 pub mod poll;
@@ -67,6 +68,8 @@ mod pty_tests;
 mod rlimit_tests;
 #[cfg(test)]
 mod kill_group_tests;
+#[cfg(test)]
+mod memfd_shm_tests;
 #[cfg(test)]
 mod signal_complete_tests;
 #[cfg(test)]

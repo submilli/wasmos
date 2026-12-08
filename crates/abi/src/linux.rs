@@ -2,6 +2,10 @@
 //!
 //! Single source of truth for constants shared across the kernel and toolchain.
 
+#[path = "linux_memfd.rs"]
+mod memfd;
+pub use self::memfd::*;
+
 // Open / fcntl flags (`asm-generic/fcntl.h`)
 pub const O_RDONLY: i32 = 0o0;
 pub const O_WRONLY: i32 = 0o1;

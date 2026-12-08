@@ -188,7 +188,7 @@ Last updated: 2026-12-08. This is the only place status is recorded.
 | M6-03 | Shared anonymous mappings | M | Opus 5.5 | M6-01, M3-06 | `done` |
 | M6-04 | Inodes in the VFS | XL | Fable 5.2 | M1-03 | `done` |
 | M6-05 | Mappable file content | M | Opus 5.5 | M6-04, M6-01 | `done` |
-| M6-06 | POSIX shm and memfd | M | Opus 5.5 | M6-05 | `ready` |
+| M6-06 | POSIX shm and memfd | M | Opus 5.5 | M6-05 | `done` |
 | M6-07 | Shared futex keys | S | Opus 5.5 | M6-03, M5-02 | `ready` |
 | M6-08 | Shared-memory conformance | M | Opus 5.5 | M6-06, M6-07 | `waiting` |
 | M6-09 | Shared mappings of host files | M | Fable 5.2 | M6-05, M7-04 | `waiting` |
@@ -1564,6 +1564,11 @@ Repo: K · Depends: M6-04, M6-01 · Model: Opus 5.5
 Repo: K, P · Depends: M6-05 · Model: Opus 5.5
 - **Do:** `/dev/shm`, `shm_open` and `shm_unlink`, `memfd_create`, `ftruncate` with logical shrink, `msync`. Remove `ac_cv_func_memfd_create=no` from `packages/python*` (`python`, `python3.12`, `python3.14`).
 - **Done when:** the POSIX shm tests of `libc-test` pass and Python's `os.memfd_create` works without `config.site` overrides.
+- **Outcome (2026-12-08):**
+  - **`/dev/shm` tmpfs mount (`crates/kernel/src/vfs/{overlay.rs,mounts.rs,mod.rs,overlay_rename.rs,inode_ops.rs}`, `crates/kernel/src/fd/proc_view.rs`):** seeded `/dev/shm` (`0o1777`) in `OverlayTmpFs`, added `DEVSHM_MOUNT_ID` (`/dev/shm` `tmpfs rw,nosuid,nodev`) and unlisted `MEMFD_MOUNT_ID` to the mount table and `/proc/<pid>/fdinfo`, allowed full file/dir/link/unlink/rename/FIFO/socket operations inside `/dev/shm/` (supporting musl `shm_open`, `shm_unlink`, `sem_open`, and `sem_unlink` directly on M6-05 shared-object tmpfs inodes) while protecting `/dev/shm` itself (`EPERM`) and enforcing `EXDEV` across the mount boundary.
+  - **`memfd_create` & file sealing (`crates/abi/src/{linux.rs,linux_memfd.rs}`, `crates/kernel/src/vfs/{inode.rs,overlay.rs,overlay_ino.rs,inode_ops.rs}`, `crates/kernel/src/syscall/{memfd.rs,dispatch.rs,ioctl.rs,fs_attr.rs,mm_shared.rs,spawn_async.rs}`):** added `MFD_*`, `F_ADD_SEALS`, `F_GET_SEALS`, and `F_SEAL_*` UAPI constants; implemented `SYS_memfd_create` (nr 279) as an anonymous unlinked `OverlayTmpFs` inode (`st_nlink == 1` in `fstat`, `/memfd:<name> (deleted)` in `/proc/<pid>/fd`, automatic reaping on last close) with full flag/name validation, `MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `MFD_NOEXEC_SEAL`, and `MFD_EXEC`; implemented `F_GET_SEALS` / `F_ADD_SEALS` with `F_SEAL_SEAL`, `F_SEAL_SHRINK`, `F_SEAL_GROW`, `F_SEAL_WRITE` (returning `EBUSY` while any writable `MAP_SHARED` VMA exists), `F_SEAL_FUTURE_WRITE`, and `F_SEAL_EXEC`; rejected negative `truncate`/`ftruncate` lengths with `EINVAL`; and supported `execve("/proc/self/fd/<n>")` for memfds (enforcing execute bits).
+  - **Packages (`wasmos-pkgs/packages` `98c6a47`):** removed `ac_cv_func_memfd_create=no` from `packages/python/build.py` (rev 5), `packages/python3.12/build.py` (rev 5), and `packages/python3.14/build.py` (rev 4) so Python detects and exposes `os.memfd_create` natively without `config.site` overrides.
+  - **Verification & Conformance (`crates/kernel/src/syscall/memfd_shm_tests.rs`, `crates/vm/tests/shm_and_memfd.rs`, `tests/conformance/known-failures.json`, `.github/workflows/ci.yml`):** engine-free kernel unit tests cover `/dev/shm` mount/fdinfo/`EXDEV`, `shm_open`/`shm_unlink` + `ftruncate` logical shrink (I10) + `msync` validation/no-op, `memfd_create` flags/reopen, and the full seal matrix; 2-vCPU VM tests verify 4 MiB `/dev/shm` cross-process atomic aliasing + `shm_unlink` + logical shrink under a 15 MiB `KillOs` budget and `memfd_create` cross-process aliasing + `EBUSY`/sealing with zero budget/hostmem leaks, wired into the CI `tsan` job. Cleared `libc-test/functional/pthread_cancel-points`, `libc-test/functional/sem_open`, and `libc-test/regression/sem_close-unmap` from `tests/conformance/known-failures.json`.
 
 ### M6-07 · Shared futex keys `S`
 Repo: K · Depends: M6-03, M5-02 · Model: Opus 5.5

@@ -13,8 +13,8 @@ use wasmos_abi::syscalls::{SYSCALL_SPECS, nr};
 
 use super::seam::{SyscallCtx, SyscallOutcome};
 use super::{
-    arg_i32, arg_i64, arg_u64, clone3, copy, fs, inotify, io, mm, net, poll, prctl, process, riscv,
-    signal, signal_ext, sync, time_sys, timerfd, timers,
+    arg_i32, arg_i64, arg_u64, clone3, copy, fs, inotify, io, memfd, mm, net, poll, prctl,
+    process, riscv, signal, signal_ext, sync, time_sys, timerfd, timers,
 };
 use crate::state::ForkRequest;
 
@@ -123,6 +123,7 @@ const FS_IO_POLL_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::TIMERFD_GETTIME, |c, a| timerfd::sys_timerfd_gettime(c, arg_i32(a, 0), arg_u64(a, 1))),
     (nr::UTIMENSAT, |c, a| fs::sys_utimensat(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_i32(a, 3))),
     (nr::STATX, |c, a| fs::sys_statx(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 4))),
+    (nr::MEMFD_CREATE, |c, a| memfd::sys_memfd_create(c, arg_u64(a, 0), u32::from_ne_bytes(arg_i32(a, 1).to_ne_bytes()))),
     (nr::CLOSE_RANGE, |c, a| io::sys_close_range(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2))),
 ];
 

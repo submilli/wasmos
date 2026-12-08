@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use wasmos_abi::linux::{O_ACCMODE, O_NOATIME, O_PATH, O_RDWR, O_WRONLY, PROT_WRITE};
+use wasmos_abi::linux::{
+    F_SEAL_FUTURE_WRITE, F_SEAL_WRITE, O_ACCMODE, O_NOATIME, O_PATH, O_RDWR, O_WRONLY, PROT_WRITE,
+};
 use wasmos_abi::{Errno, PAGE_SIZE};
 
 use super::mm_ops::{ensure_flat_capacity, mirror, mm_charge_outcome};
@@ -196,6 +198,12 @@ pub(super) fn sys_mmap_shared_tmpfs(
             return SyscallOutcome::err(e);
         }
     };
+    let write_sealed = (info.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0;
+    if write_sealed && (prot & PROT_WRITE) != 0 {
+        ctx.kernel.clear_fs_async_tid(ctx.tid);
+        return SyscallOutcome::err(Errno::Eperm);
+    }
+    let file_writable = file_writable && !write_sealed;
     let Some(file_pages) = page_align_up(info.logical_len) else {
         ctx.kernel.clear_fs_async_tid(ctx.tid);
         return SyscallOutcome::err(Errno::Enomem);

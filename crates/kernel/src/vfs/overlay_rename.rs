@@ -11,7 +11,7 @@
 use wasmos_abi::Errno;
 
 use super::super::inode::{Ino, InodeKind, ROOT_INO};
-use super::super::{Vfs, is_ro_synth_path};
+use super::super::{Vfs, is_dev_shm_mount, is_ro_synth_path, is_under_dev_shm};
 use super::OverlayTmpFs;
 
 /// What `renameat2` does with an existing destination.
@@ -215,7 +215,7 @@ impl Vfs {
         if old_norm == new_norm && mode == RenameMode::Replace {
             return if self.binds.matches(old_norm) {
                 self.binds.stat_path(old_norm).map(|_| Renamed { moved: false })
-            } else if self.is_dev_node(old_norm) {
+            } else if self.is_dev_node(old_norm) || is_dev_shm_mount(old_norm) {
                 Err(Errno::Eperm)
             } else {
                 self.overlay.stat(old_norm).map(|_| Renamed { moved: false })
@@ -230,8 +230,15 @@ impl Vfs {
             (true, false) | (false, true) => return Err(Errno::Exdev),
             (false, false) => {}
         }
-        if self.is_dev_node(old_norm) || self.is_dev_node(new_norm) {
+        if self.is_dev_node(old_norm)
+            || self.is_dev_node(new_norm)
+            || is_dev_shm_mount(old_norm)
+            || is_dev_shm_mount(new_norm)
+        {
             return Err(Errno::Eperm);
+        }
+        if is_under_dev_shm(old_norm) != is_under_dev_shm(new_norm) {
+            return Err(Errno::Exdev);
         }
         match mode {
             RenameMode::Replace => self.overlay.rename(old_norm, new_norm),

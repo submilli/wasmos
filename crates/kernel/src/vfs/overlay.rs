@@ -81,14 +81,15 @@ impl OverlayTmpFs {
                 mtime: ts,
                 kind: InodeKind::Dir { self_dentry: ROOT_DENTRY, entries: BTreeMap::new() },
                 locks: InodeLocks::default(),
+                seals: None,
             },
         );
         for (path, entry) in base.iter() {
             fs.seed_entry(path, entry);
         }
-        for dir in ["/", "/dev", "/dev/pts", "/proc", "/sys", "/tmp"] {
+        for dir in ["/", "/dev", "/dev/pts", "/dev/shm", "/proc", "/sys", "/tmp"] {
             if fs.lookup_dentry(dir).is_none() {
-                let mode = if dir == "/tmp" { 0o1777 } else { 0o755 };
+                let mode = if dir == "/tmp" || dir == "/dev/shm" { 0o1777 } else { 0o755 };
                 fs.seed_dir_with_mode(dir, mode, ts);
             }
         }
@@ -210,6 +211,7 @@ impl OverlayTmpFs {
                 mtime: ts,
                 kind: InodeKind::Dir { self_dentry: d_id, entries: BTreeMap::new() },
                 locks: InodeLocks::default(),
+                seals: None,
             },
         );
         if let Some(parent) = self.inodes.get_mut(&parent_ino) {
@@ -257,6 +259,7 @@ impl OverlayTmpFs {
                 mtime: ts,
                 kind,
                 locks: InodeLocks::default(),
+                seals: None,
             },
         );
         if let Some(parent) = self.inodes.get_mut(&parent_ino) {
@@ -406,6 +409,64 @@ impl OverlayTmpFs {
     pub fn inode_summary(&self, ino: Ino) -> Option<(Ino, bool, u32)> {
         let n = self.inodes.get(&ino)?;
         Some((n.ino, n.is_dir(), n.nlink))
+    }
+
+    /// Creates an anonymous, unlinked `memfd_create` inode and its `/memfd:<name>` dentry.
+    ///
+    /// Both `inode.nlink == 0` and `dentry.unlinked == true` so closing the last open file
+    /// description automatically reaps both and releases the budget charge.
+    pub fn create_memfd(&mut self, name: &str, mode: u32, initial_seals: u32) -> (Ino, DentryId) {
+        let now = self.now();
+        let (ino, d_id) = (self.alloc_ino(), self.alloc_dentry());
+        self.dentries.insert(
+            d_id,
+            Dentry {
+                parent: ROOT_INO,
+                name: format!("memfd:{name}"),
+                ino,
+                unlinked: true,
+                open_refs: 0,
+            },
+        );
+        self.inodes.insert(
+            ino,
+            Inode {
+                ino,
+                mode: mode & 0o7777,
+                uid: 0,
+                gid: 0,
+                nlink: 0,
+                open_refs: 0,
+                atime: now,
+                mtime: now,
+                kind: InodeKind::File {
+                    content: FileContent::Owned(crate::budget::BudgetedVec::new(Arc::clone(
+                        &self.budget,
+                    ))),
+                },
+                locks: InodeLocks::default(),
+                seals: Some(initial_seals),
+            },
+        );
+        (ino, d_id)
+    }
+
+    #[must_use]
+    pub fn is_memfd_ino(&self, ino: Ino) -> bool {
+        self.inodes.get(&ino).is_some_and(|n| n.seals.is_some())
+    }
+
+    #[must_use]
+    pub fn inode_mount_id(&self, ino: Ino, dentry: DentryId) -> u32 {
+        if self.is_memfd_ino(ino) {
+            return super::mounts::MEMFD_MOUNT_ID;
+        }
+        if let Some((path, _)) = self.reconstruct_dentry_path(dentry) {
+            if super::is_dev_shm_mount(&path) || super::is_under_dev_shm(&path) {
+                return super::mounts::DEVSHM_MOUNT_ID;
+            }
+        }
+        super::mounts::ROOT_MOUNT_ID
     }
 
     #[must_use]

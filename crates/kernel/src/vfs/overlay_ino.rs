@@ -4,6 +4,9 @@
 
 use std::sync::Arc;
 
+use wasmos_abi::linux::{
+    F_SEAL_EXEC, F_SEAL_FUTURE_WRITE, F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_WRITE,
+};
 use wasmos_abi::wire::KStat;
 use wasmos_abi::{Errno, PAGE_SIZE};
 
@@ -18,6 +21,7 @@ pub struct InodeSharedInfo {
     pub existing_backing_size: u64,
     pub existing_charged_bytes: u64,
     pub already_mapped: bool,
+    pub seals: u32,
 }
 
 fn map_stored_grow_err(err: Errno) -> Errno {
@@ -55,6 +59,7 @@ impl OverlayTmpFs {
     /// Inspects `ino` before planning a `MAP_SHARED` mapping (`docs/arch.md` §11.5; M6-05).
     pub fn shared_mapping_info_ino(&self, ino: Ino) -> Result<InodeSharedInfo, Errno> {
         let node = self.inodes.get(&ino).ok_or(Errno::Enoent)?;
+        let seals = node.seals.unwrap_or(0);
         match &node.kind {
             InodeKind::File { content } => Ok(match content {
                 FileContent::Shared(arc) => InodeSharedInfo {
@@ -62,21 +67,55 @@ impl OverlayTmpFs {
                     existing_backing_size: 0,
                     existing_charged_bytes: 0,
                     already_mapped: false,
+                    seals,
                 },
                 FileContent::Owned(bv) => InodeSharedInfo {
                     logical_len: u64::try_from(bv.len()).unwrap_or(u64::MAX),
                     existing_backing_size: 0,
                     existing_charged_bytes: bv.charged_bytes(),
                     already_mapped: false,
+                    seals,
                 },
                 FileContent::Mapped { object, logical_len } => InodeSharedInfo {
                     logical_len: *logical_len,
                     existing_backing_size: object.size(),
                     existing_charged_bytes: object.charged_bytes(),
                     already_mapped: true,
+                    seals,
                 },
             }),
             InodeKind::Dir { .. } => Err(Errno::Eacces),
+            _ => Err(Errno::Einval),
+        }
+    }
+
+    pub fn get_seals_ino(&self, ino: Ino) -> Result<u32, Errno> {
+        self.inodes.get(&ino).and_then(|n| n.seals).ok_or(Errno::Einval)
+    }
+
+    pub fn add_seals_ino(&mut self, ino: Ino, seals: u32) -> Result<(), Errno> {
+        let node = self.inodes.get_mut(&ino).ok_or(Errno::Enoent)?;
+        let cur = node.seals.as_mut().ok_or(Errno::Einval)?;
+        if (*cur & F_SEAL_SEAL) != 0 {
+            return Err(Errno::Eperm);
+        }
+        *cur |= seals;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn shared_object_id_ino(&self, ino: Ino) -> Option<u64> {
+        match &self.inodes.get(&ino)?.kind {
+            InodeKind::File { content: FileContent::Mapped { object, .. } } => Some(object.id()),
+            _ => None,
+        }
+    }
+
+    pub fn read_shared_ino(&self, ino: Ino) -> Result<Arc<[u8]>, Errno> {
+        let node = self.inodes.get(&ino).ok_or(Errno::Enoent)?;
+        match &node.kind {
+            InodeKind::File { content } => content.read_shared(),
+            InodeKind::Dir { .. } => Err(Errno::Eisdir),
             _ => Err(Errno::Einval),
         }
     }
@@ -184,12 +223,19 @@ impl OverlayTmpFs {
         let budget = Arc::clone(&self.budget);
         let now = self.now();
         let node = self.inodes.get_mut(&ino).ok_or(Errno::Enoent)?;
+        let seals = node.seals.unwrap_or(0);
+        if (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0 {
+            return Err(Errno::Eperm);
+        }
         let InodeKind::File { content } = &mut node.kind else {
             return Err(if node.is_dir() { Errno::Eisdir } else { Errno::Einval });
         };
         let cur_len_u64 = content.len_u64();
         let pos_u64 = if append { cur_len_u64 } else { offset };
         let end_u64 = pos_u64.checked_add(data_len_u64).ok_or(Errno::Efbig)?;
+        if !data.is_empty() && end_u64 > cur_len_u64 && (seals & F_SEAL_GROW) != 0 {
+            return Err(Errno::Eperm);
+        }
         if end_u64 > budget.limit() {
             return Err(Errno::Enospc);
         }
@@ -247,9 +293,17 @@ impl OverlayTmpFs {
         let budget = Arc::clone(&self.budget);
         let now = self.now();
         let node = self.inodes.get_mut(&ino).ok_or(Errno::Enoent)?;
+        let seals = node.seals.unwrap_or(0);
         let InodeKind::File { content } = &mut node.kind else {
             return Err(Errno::Eisdir);
         };
+        let old_len_check = content.len_u64();
+        if length < old_len_check && (seals & F_SEAL_SHRINK) != 0 {
+            return Err(Errno::Eperm);
+        }
+        if length > old_len_check && (seals & F_SEAL_GROW) != 0 {
+            return Err(Errno::Eperm);
+        }
         match content {
             FileContent::Mapped { object, logical_len } => {
                 let old_len = *logical_len;
@@ -306,6 +360,9 @@ impl OverlayTmpFs {
 
     pub fn chmod_ino(&mut self, ino: Ino, new_mode: u32) -> Result<(), Errno> {
         let node = self.inodes.get_mut(&ino).ok_or(Errno::Enoent)?;
+        if node.seals.is_some_and(|s| (s & F_SEAL_EXEC) != 0) {
+            return Err(Errno::Eperm);
+        }
         if !node.is_symlink() {
             node.mode = new_mode & 0o7777;
         }

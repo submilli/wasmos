@@ -28,8 +28,12 @@ pub const PIPEFS_MOUNT_ID: u32 = 7;
 pub const SOCKFS_MOUNT_ID: u32 = 8;
 /// `epoll`, `eventfd`, `signalfd`, `timerfd`, `inotify` (unlisted, as Linux's `anon_inodefs`).
 pub const ANON_MOUNT_ID: u32 = 9;
+/// `/dev/shm`, POSIX shared memory tmpfs.
+pub const DEVSHM_MOUNT_ID: u32 = 10;
+/// `memfd_create` anonymous tmpfs files (unlisted, as Linux's internal `shm_mnt`).
+pub const MEMFD_MOUNT_ID: u32 = 11;
 /// The first host bind mount's ID.
-pub const FIRST_BIND_ID: u32 = 10;
+pub const FIRST_BIND_ID: u32 = 12;
 
 /// One mounted filesystem.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,13 +48,14 @@ pub struct MountEntry {
     pub super_opts: &'static str,
 }
 
-const FIXED: [(u32, u32, &str, &str, &str, &str); 6] = [
+const FIXED: [(u32, u32, &str, &str, &str, &str); 7] = [
     (ROOT_MOUNT_ID, ROOT_MOUNT_ID, "/", "rootfs", "rw", "rw"),
     (PROC_MOUNT_ID, ROOT_MOUNT_ID, "/proc", "proc", "rw,nosuid,nodev,noexec", "rw"),
     (DEV_MOUNT_ID, ROOT_MOUNT_ID, "/dev", "devtmpfs", "rw", "rw"),
     (4, ROOT_MOUNT_ID, "/sys", "sysfs", "ro,nosuid,nodev,noexec", "ro"),
     (5, 4, "/sys/fs/cgroup", "cgroup2", "ro,nosuid,nodev,noexec", "ro"),
     (DEVPTS_MOUNT_ID, DEV_MOUNT_ID, "/dev/pts", "devpts", "rw,nosuid,noexec", "rw,gid=5,mode=620,ptmxmode=666"),
+    (DEVSHM_MOUNT_ID, DEV_MOUNT_ID, "/dev/shm", "tmpfs", "rw,nosuid,nodev", "rw"),
 ];
 
 /// Whether `path` is `point` or lies under it.

@@ -6,7 +6,7 @@ use wasmos_abi::linux::{O_CLOEXEC, O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC};
 
 use super::ops::{FdEntry, FdOps, OpenFileKind, VfsFileTarget};
 use crate::state::{KernelState, ProcessEntry, ThreadState, ZombieChild};
-use crate::vfs::mounts::{ANON_MOUNT_ID, PIPEFS_MOUNT_ID, ROOT_MOUNT_ID, SOCKFS_MOUNT_ID};
+use crate::vfs::mounts::{ANON_MOUNT_ID, PIPEFS_MOUNT_ID, SOCKFS_MOUNT_ID};
 use crate::vfs::{FdInfo, ProcEntrySnapshot, ProcView};
 
 /// Open flags that only matter while opening: a description does not keep them (Linux's
@@ -93,10 +93,10 @@ impl KernelState {
         let flags = (ofd.status_flags & !OPEN_ONLY_FLAGS) | cloexec;
         let (pos, mnt_id, ino) = match &ofd.kind {
             OpenFileKind::VfsFile {
-                target: VfsFileTarget::Inode { ino, .. },
+                target: VfsFileTarget::Inode { ino, dentry },
                 offset,
                 ..
-            } => (*offset, ROOT_MOUNT_ID, *ino),
+            } => (*offset, self.vfs.inode_mount_id(*ino, *dentry), *ino),
             OpenFileKind::VfsFile {
                 target: VfsFileTarget::Path(path),
                 offset,

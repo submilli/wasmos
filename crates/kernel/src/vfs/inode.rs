@@ -285,6 +285,8 @@ pub(crate) struct Inode {
     pub mtime: (i64, i64),
     pub kind: InodeKind,
     pub locks: InodeLocks,
+    /// File seal bitmask (`F_SEAL_*`) for `memfd_create` inodes; `None` for regular VFS inodes.
+    pub seals: Option<u32>,
 }
 
 impl Inode {
@@ -321,7 +323,9 @@ impl Inode {
             InodeKind::Fifo { .. } => (S_IFIFO | self.mode, 0),
         };
         let mut st = KStat::synthetic(self.ino, mode_bits, size, 0, self.mtime.0);
-        st.nlink = self.nlink;
+        // `memfd_create` inodes keep `nlink == 0` for automatic reaping on last close while
+        // reporting `st_nlink == 1` to `fstat`, matching Linux's unhashed `shmem` dentry.
+        st.nlink = if self.seals.is_some() { 1 } else { self.nlink };
         st.uid = self.uid;
         st.gid = self.gid;
         st.atime_sec = self.atime.0;

@@ -95,6 +95,18 @@ fn is_ro_synth_path(norm_path: &str) -> bool {
     ProcFs::is_proc_path(norm_path) || SysFs::is_sys_path(norm_path)
 }
 
+pub(super) fn is_dev_shm_mount(norm_path: &str) -> bool {
+    norm_path == "/dev/shm"
+}
+
+pub(super) fn is_under_dev_shm(norm_path: &str) -> bool {
+    norm_path.starts_with("/dev/shm/")
+}
+
+fn is_protected_dev_path(norm_path: &str) -> bool {
+    (norm_path == "/dev" || norm_path.starts_with("/dev/")) && !is_under_dev_shm(norm_path)
+}
+
 /// Resolved target of a VFS lookup.
 #[derive(Clone, Debug)]
 pub enum ResolvedTarget {
@@ -363,7 +375,7 @@ impl Vfs {
     pub fn unlink(&mut self, norm_path: &str, remove_dir: bool) -> Result<(), Errno> {
         if norm_path == "/"
             || is_ro_synth_path(norm_path)
-            || norm_path.starts_with("/dev")
+            || is_protected_dev_path(norm_path)
             || self.binds.is_mount_or_ancestor(norm_path)
         {
             return Err(Errno::Eperm);
@@ -404,8 +416,15 @@ impl Vfs {
             (true, false) | (false, true) => return Err(Errno::Exdev),
             (false, false) => {}
         }
-        if self.is_dev_node(old_norm) || self.is_dev_node(new_norm) {
+        if self.is_dev_node(old_norm)
+            || self.is_dev_node(new_norm)
+            || is_dev_shm_mount(old_norm)
+            || is_dev_shm_mount(new_norm)
+        {
             return Err(Errno::Eperm);
+        }
+        if is_under_dev_shm(old_norm) != is_under_dev_shm(new_norm) {
+            return Err(Errno::Exdev);
         }
         self.overlay.link(old_norm, new_norm)
     }
@@ -439,7 +458,7 @@ impl Vfs {
 
     pub fn create_unix_socket(&mut self, norm_path: &str, mode: u32) -> Result<(), Errno> {
         check_ro_synth_write(norm_path)?;
-        if norm_path.starts_with("/dev") {
+        if is_protected_dev_path(norm_path) {
             return Err(Errno::Eacces);
         }
         if self.binds.matches(norm_path) {
@@ -450,7 +469,7 @@ impl Vfs {
 
     pub fn create_fifo(&mut self, norm_path: &str, mode: u32, pipe_id: u32) -> Result<(), Errno> {
         check_ro_synth_write(norm_path)?;
-        if norm_path.starts_with("/dev") { return Err(Errno::Eacces); }
+        if is_protected_dev_path(norm_path) { return Err(Errno::Eacces); }
         if self.binds.matches(norm_path) { return Err(Errno::Eopnotsupp); }
         self.overlay.create_fifo(norm_path, mode, pipe_id)
     }

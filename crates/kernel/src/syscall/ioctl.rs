@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    CLOSE_RANGE_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_SETFD, F_SETFL,
-    F_SETLK, F_SETLKW, FD_CLOEXEC, FIONBIO, FIONREAD, O_APPEND, O_CLOEXEC, O_NONBLOCK,
-    O_WRONLY, SIOCGIFADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFINDEX, SIOCGIFNETMASK, SIOCGIFTXQLEN,
+    CLOSE_RANGE_CLOEXEC, F_ADD_SEALS, F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS, F_GETFD, F_GETFL,
+    F_GETLK, F_SETFD, F_SETFL, F_SETLK, F_SETLKW, FD_CLOEXEC, FIONBIO, FIONREAD, O_APPEND,
+    O_CLOEXEC, O_NONBLOCK, O_WRONLY, SIOCGIFADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFINDEX,
+    SIOCGIFNETMASK, SIOCGIFTXQLEN,
 };
 use wasmos_abi::wire::{IfConf, IfReq};
 
@@ -119,6 +120,8 @@ pub fn sys_fcntl(ctx: &mut SyscallCtx<'_>, fd: i32, cmd: i32, arg: u64) -> Sysca
         })()
         .into(),
         F_GETLK | F_SETLK | F_SETLKW => crate::fd::locks::fcntl_record_lock(ctx, fd, cmd, arg),
+        F_GET_SEALS => crate::syscall::memfd::fcntl_get_seals(ctx, fd),
+        F_ADD_SEALS => crate::syscall::memfd::fcntl_add_seals(ctx, fd, arg),
         _ => SyscallOutcome::ok(0),
     }
 }

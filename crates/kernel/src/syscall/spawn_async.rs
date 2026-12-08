@@ -154,6 +154,41 @@ fn resolve_exec_image_step(
                 })
             },
             |c, norm, view| {
+                if let Some(target_fd) = super::fs::parse_proc_self_fd(&norm, view.current_pid) {
+                    let ofd_id = c
+                        .kernel
+                        .active_proc()?
+                        .fds
+                        .get(&target_fd)
+                        .ok_or(Errno::Ebadf)?
+                        .ofd_id;
+                    let target = c
+                        .kernel
+                        .open_files
+                        .get(&ofd_id)
+                        .ok_or(Errno::Ebadf)?
+                        .kind
+                        .clone();
+                    if let crate::fd::OpenFileKind::VfsFile {
+                        target: crate::fd::VfsFileTarget::Inode { ino, dentry },
+                        ..
+                    } = target
+                    {
+                        let st = c.kernel.vfs.stat_inode(ino)?;
+                        if (st.mode & wasmos_abi::linux::S_IFMT) != wasmos_abi::linux::S_IFREG
+                            || (st.mode & 0o111) == 0
+                        {
+                            return Err(Errno::Eacces);
+                        }
+                        let bytes = c.kernel.vfs.read_inode_shared(ino)?;
+                        let display = c.kernel.vfs.dentry_display_path(dentry);
+                        return Ok(HostFsResult::ReadShared {
+                            norm_path: display,
+                            bytes,
+                            _guard: None,
+                        });
+                    }
+                }
                 if let Some(wasm_bytes) = c.kernel.bin_bytes.get(&norm).cloned() {
                     c.kernel.vfs.touch_path_atime(&norm);
                     return Ok(HostFsResult::ReadShared {
