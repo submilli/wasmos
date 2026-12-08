@@ -155,6 +155,11 @@ fn single_step_and_check(cpu: &mut Cpu, bus: &mut FuzzBus) -> bool {
             }
             true
         }
+        // Only `run_profiled`, which counts what it runs, reports a block as hot.
+        Event::Hot => {
+            check(false, "run must not report a hot block");
+            true
+        }
         Event::Fault(fault) => {
             check(cpu.pc() == before_cpu.pc(), "Fault must leave pc at faulting instruction");
             check(cpu.instret() == before_cpu.instret(), "Fault must not increment instret");

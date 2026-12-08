@@ -36,8 +36,10 @@ Dependency flow: `wasmos-abi` -> `wasmos-kernel` -> `{wasmos-vm, wasmos-oci}` ->
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --manifest-path crates/wpkg/Cargo.toml --all-targets -- -D warnings
+cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 cargo test --workspace --all-targets
 cargo test --manifest-path crates/wpkg/Cargo.toml --all-targets
+cargo test --manifest-path fuzz/Cargo.toml --lib
 python3 scripts/check-fixtures.py
 cargo build --workspace --bins
 python3 tests/conformance/runner.py --wasmos target/debug/wasmos
