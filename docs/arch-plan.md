@@ -158,7 +158,7 @@ Last updated: 2026-12-07. This is the only place status is recorded.
 | M4-18 | RISC-V executables, translated ahead of time | L | Fable 5.2 | M3-04 | `done` |
 | M4-19 | Signal handlers in RISC-V executables | M | Fable 5.2 | M4-18 | `done` |
 | M4-20 | Threads in RISC-V executables | M | Fable 5.2 | M4-18 | `done` |
-| M4-21 | RISC-V executables: benchmark | S | Opus 5.5 | M4-18 | `waiting` |
+| M4-21 | RISC-V executables: benchmark | S | Opus 5.5 | M4-18 | `done` |
 | M4-22 | RISC-V executables with 32 MiB of code or more | M | Fable 5.2 | M4-18 | `waiting` |
 | M4-23 | Dynamically linked RISC-V executables | L | Fable 5.2 | M4-18 | `waiting` |
 | M4-24 | RISC-V extensions beyond RV64GC | M | Opus 5.5 | M4-18 | `waiting` |
@@ -1336,6 +1336,43 @@ Repo: K · Depends: M4-18 · Model: Fable 5.2
 Repo: K · Depends: M4-18 · Model: Opus 5.5
 - **Do:** Record translation time, compile time, code size and run time for one compute-bound and one call-heavy program against the same source built for wasm64, on x86-64 and arm64. Also the time to create and join a thread: a RISC-V thread costs one `mmap`, one `madvise` and one `munmap` more than a wasm64 one (M4-20, SUB-2595), and that number decides whether the page is worth replacing (Linear SUB-2595, item 2).
 - **Done when:** the numbers are in the issue, with the two or three changes they suggest.
+- **Outcome:** done on 2026-12-08. The kernel is unchanged; this adds the benchmark and what it found.
+  - **Benchmark** (`tests/bench/rv64_exe.py`, `tests/bench/rv64/`): one C program built as a static riscv64 executable (Zig 0.16.0) and as a wasm64 module (toolchain 0.2.12), both `-O2 -ffp-contract=off` and committed, and natively by the host's `cc` for reference. Compute-bound: `sha256` (integer), `nbody` (doubles, `sqrt`), `matmul` (256 × 256 doubles). Call-heavy: `fib(38)` (direct recursion), `indirect` (160 M calls through a table of four pointers), `sort` (a heap sort of 1 Mi words calling its comparison through a pointer; in the program because Zig's libc has its own `qsort`). Each case times itself, so start-up is not in it, and prints a check value that is the same in every build. Compile cost comes from `cargo run -p wasmos-vm --example compile_time`: `wasmos_rv64_aot::translate` (decode, recovery, dataflow, the module's description), then the engine's compile with no cache, which for the executable includes lowering each function to Cranelift IR. Best of five rounds, the builds taking turns in each. Linux numbers from the `bench-rv64` workflow (run 48021178477, GitHub's shared runners); macOS on an M4 Pro that was also running other builds.
+
+    | | Linux x86-64 rv64 | wasm64 | Linux arm64 rv64 | wasm64 | macOS arm64 rv64 | wasm64 |
+    |---|---:|---:|---:|---:|---:|---:|
+    | code in the file (KiB) | 29 | 42 | 29 | 42 | 29 | 42 |
+    | translate (ms) | 2.5 | – | 2.4 | – | 1.7 | – |
+    | compile (ms) | 140 | 35 | 127 | 27 | 58 | 13 |
+    | CPU, whole process (ms) | 340 | 110 | 287 | 87 | 179 | 63 |
+    | peak memory, whole process (MiB) | 67 | 25 | 62 | 22 | 87 | 30 |
+    | compiled module (KiB) | 774 | 212 | 646 | 276 | 598 | 212 |
+    | `wasmos run`, cold cache (ms) | 155 | 52 | 139 | 48 | 108 | 22 |
+    | `wasmos run`, warm cache (ms) | 4 | 4 | 12 | 9 | 6 | 5 |
+
+    | Case, ms | x86-64 native | wasm64 | rv64 | rv64 ÷ wasm64 | arm64 native | wasm64 | rv64 | rv64 ÷ wasm64 | macOS native | wasm64 | rv64 | rv64 ÷ wasm64 |
+    |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+    | `sha256` | 208 | 356 | 703 | 1.98 | 357 | 391 | 629 | 1.61 | 158 | 209 | 396 | 1.90 |
+    | `nbody` | 285 | 383 | 974 | 2.54 | 341 | 559 | 1721 | 3.08 | 160 | 215 | 542 | 2.52 |
+    | `matmul` | 313 | 635 | 2299 | 3.62 | 259 | 581 | 2568 | 4.42 | 135 | 255 | 1075 | 4.22 |
+    | `fib` | 86 | 200 | 550 | 2.76 | 87 | 240 | 637 | 2.65 | 81 | 207 | 333 | 1.61 |
+    | `indirect` | 316 | 779 | 2081 | 2.67 | 283 | 934 | 2381 | 2.55 | 122 | 538 | 1463 | 2.72 |
+    | `sort` | 159 | 293 | 638 | 2.18 | 122 | 373 | 745 | 1.99 | 81 | 168 | 391 | 2.32 |
+    | 2,000 threads | 52 | 134 | 167 | 1.25 | 58 | 145 | 194 | 1.34 | 28 | 56 | 89 | 1.61 |
+
+  - **In short:** translated code runs at 1.6 to 4.4 times the time of the same program as wasm64, and 2 to 10 times native; getting it costs 4 to 5 times the compile time, about 3 times the memory and 2.3 to 3.7 times the compiled size of the wasm64 module, from less code going in. Translation proper is 2 ms; the compile is the cost. With the module in the disk cache, start-up is the same as for wasm64.
+  - **Where the time goes**, read from the compiled code on macOS arm64 (`compile_time FILE OUT` writes the module; `llvm-objdump -d` reads it, function names included when the executable has symbols):
+    - **Calls.** `fib` is 188 host instructions against 76 for wasm64. Around each call it stores the 7 registers it holds to the register file's globals and loads 6 back; the callee loads 7 at entry, dispatches on the entry address, and stores 7 before returning, and the caller compares the returned address with the one it expects. wasm64 passes the argument in a register.
+    - **Loops.** `main`, where the compute cases are inlined, is 7,072 instructions against 2,459, with 1,366 loads from the native stack (spill slots) against 234. Every floating-point operation is followed by an `fcmp` and an `fcsel` that make a NaN result the canonical one (93 in `main`, none in wasm64), and each access through a pointer that a loop advances tests it against the null page again (`cmp #0x10000`, `b.lo`) on every iteration. The bounds check and the epoch check are in both.
+    - **Large functions.** `printf_core` is 6.0 KB of RISC-V code and 137 KB of host code, 34,392 instructions of which 18,479 are loads and stores on the native stack; as wasm64 it is 6,061 instructions. This is where the compile time and the module's size go.
+    - **Threads.** A RISC-V thread costs 45 µs to create and join against 28 µs for wasm64 on macOS (84 against 67 µs on x86-64). The page its registers travel in (M4-20; `mmap`, `madvise`, `munmap`, SUB-2595) is 5 to 6 µs of that, measured alone. The rest is not attributed here.
+  - **The changes they suggest**, in the order of what they would save:
+    1. **Registers as parameters between translated functions.** A direct call to a known guest function passes the registers its callee may read as arguments and returns the ones it may write, from the dataflow the translator already has (`flow.rs`); the globals stay what an unknown target, an `ecall`, a signal poll and `fork` see. It removes most of the per-call traffic above, the larger part of `fib`, `indirect` and `sort`.
+    2. **Two per-access costs out of loops.** Make a NaN canonical only where its bits can be seen (a store, `fmv.x.*`, sign injection, `fclass`, a register written back to its global) rather than after every operation: an operation on any NaN gives a NaN, which is then made canonical where it is seen. And keep a register known not to be null across an addition of a small constant, also around a loop, so that a pointer tested once before a loop is not tested in it (arch §8.12 *Null pointers*). Both are absent from wasm64's loops and present in every iteration of `nbody` and `matmul`.
+    3. **Code size of large functions.** Most of a large function is spill code: the register file as SSA values lives across the whole function. Candidate: above a size bound, keep it in its globals between blocks, as the null-check rule already stores registers on the normal path above 256 tests, and measure compile time, module size and run time on the Go toolchain (M4-25) before choosing the bound.
+  - **Decided: the thread page stays** (SUB-2595, item 2). It is about an eighth of a thread's cost and a third of the gap to wasm64; removing it would make the VM layer know RISC-V modules.
+  - **Not about RISC-V, found on the way:** in wasm64 every call through a pointer goes through `__postlink_gate` (the dyncall gate, `abi.md` §12), which makes `indirect` 2.5 to 4.4 times native there; musl's `qsort` also calls `memcpy` for every swap. An executable with symbols compiles to about twice the size of the stripped one: the rest is `.wasmtime.dwarf` for backtraces (668 KiB for this program).
+  - **Workflow:** `.github/workflows/bench-rv64.yml` runs the script by hand on linux-x86_64 and linux-arm64 and puts the tables in the job summary. Shared runners are noisy, so the ratios, measured side by side in each round, are the numbers to compare.
 
 ### M4-22 · RISC-V executables with 32 MiB of code or more `M`
 Repo: K · Depends: M4-18 · Model: Fable 5.2
