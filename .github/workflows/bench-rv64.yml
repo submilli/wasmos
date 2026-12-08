@@ -1,0 +1,54 @@
+# The benchmark of arch-plan.md M4-21: a RISC-V executable against the same program built for
+# wasm64, and natively, on linux-x86_64 and linux-arm64. Run by hand; the tables go to the job
+# summary and the numbers to an artifact. Shared runners are noisy: read the ratios, which each
+# round measures side by side, more than the absolute times.
+name: RISC-V executables benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Rounds of each measurement (the best is kept)
+        default: "5"
+
+jobs:
+  bench:
+    name: Benchmark (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-rv64-${{ matrix.target }}
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Build wasmos and the compile timer
+        run: cargo build --release -p wasmos-cli --bin wasmos -p wasmos-vm --example compile_time
+
+      - name: Run the benchmark
+        run: |
+          python3 tests/bench/rv64_exe.py \
+            --wasmos target/release/wasmos \
+            --compile-time target/release/examples/compile_time \
+            --runs "${{ inputs.runs }}" \
+            --json bench-rv64-${{ matrix.target }}.json | tee -a "$GITHUB_STEP_SUMMARY"
+          nproc >> "$GITHUB_STEP_SUMMARY"
+          grep -m1 'model name' /proc/cpuinfo >> "$GITHUB_STEP_SUMMARY" || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-rv64-${{ matrix.target }}
+          path: bench-rv64-${{ matrix.target }}.json
