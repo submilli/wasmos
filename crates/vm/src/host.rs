@@ -304,8 +304,9 @@ impl Host {
         cfg.with_host_memory(memory_creator as Arc<dyn MemoryCreator>);
         // A table's contents are computed at compile time, not written by a startup function
         // that sets each element in turn, up to the largest table the kernel allows. A
-        // translated RISC-V executable has one slot per two bytes of code, so a few MiB of it
-        // is past Wasmtime's default limit, and its startup function took gigabytes to compile.
+        // translated RISC-V executable has one slot per sixteen bytes of code, so 16 MiB of it
+        // is past Wasmtime's default limit, and its startup function would take gigabytes to
+        // compile.
         cfg.precomputed_table_limit(wasmos_abi::DYN_BASE);
         cfg.gc_heap_reservation(ENGINE_GC_HEAP_RESERVATION);
         cfg.gc_heap_may_move(false);

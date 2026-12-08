@@ -9,6 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::decode::{self, Inst, Op};
 use crate::elf::Image;
 use crate::jumptable;
+use crate::Error;
+
+/// Most functions of an executable, enter-anywhere copies included. The engine's parser
+/// allows a module a million functions; the rest is room for the imports, of which there are
+/// fewer than system calls, and the module's own functions.
+pub const MAX_FUNCTIONS: usize = 1_000_000 - 4096;
 
 /// How many instructions before a `jr` are examined for a jump-table load.
 const JUMP_TABLE_WINDOW: usize = 16;
@@ -73,7 +79,8 @@ pub struct Block {
 }
 
 impl Program {
-    pub fn new(image: Image) -> Self {
+    pub fn new(image: Image) -> Result<Self, Error> {
+        let too_many = || Error::Unsupported("more functions than a module can have");
         let mut starts: BTreeMap<u64, Option<String>> = BTreeMap::new();
         for sym in &image.symbols {
             // Sorted so the preferred name for an address comes first.
@@ -97,6 +104,10 @@ impl Program {
             let mut window: Vec<(u64, Inst)> = Vec::new();
             while pc < range_end {
                 let Some(inst) = image.bytes_at(pc).and_then(decode::decode) else { break };
+                // Before anything is built per function: a file can be all function starts.
+                if starts.len() > MAX_FUNCTIONS {
+                    return Err(too_many());
+                }
                 let target = pc.wrapping_add(inst.imm as u64);
                 match inst.op {
                     Op::Jal if is_link(inst.rd) => {
@@ -141,6 +152,9 @@ impl Program {
             }
         }
 
+        if starts.len() > MAX_FUNCTIONS {
+            return Err(too_many());
+        }
         let mut functions = Vec::with_capacity(starts.len());
         let mut bounds = starts.iter().peekable();
         while let Some((&start, name)) = bounds.next() {
@@ -176,7 +190,10 @@ impl Program {
                 })
             })
             .collect();
-        program
+        if program.functions.len().saturating_add(program.twins.len()) > MAX_FUNCTIONS {
+            return Err(too_many());
+        }
+        Ok(program)
     }
 
     /// Records every value in the image's data that looks like a pointer into code: jump-table

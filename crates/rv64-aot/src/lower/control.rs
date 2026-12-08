@@ -4,7 +4,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value};
 use wasmtime_environ::WasmResult;
 
-use super::{Layout, Lower};
+use super::{indirect, Layout, Lower};
 use crate::decode::{Inst, Op, RegSet};
 use crate::flow::Flow;
 use crate::program::Term;
@@ -35,13 +35,6 @@ impl Lower<'_, '_, '_, '_> {
         let callee = self.direct_callee(target);
         let pc = self.iconst(target);
         self.cx.return_call(callee, &[pc])
-    }
-
-    fn table_index(&mut self, target: Value) -> Value {
-        let base = self.iconst(self.layout.text_base);
-        let offset = self.cx.builder.ins().isub(target, base);
-        let one = self.iconst(1);
-        self.cx.builder.ins().ushr(offset, one)
     }
 
     /// The target of a `jalr`: `(rs1 + imm) & !1`.
@@ -101,10 +94,7 @@ impl Lower<'_, '_, '_, '_> {
                 self.flush(dirty)?;
                 let results = match target {
                     Some(target) => self.cx.call(self.direct_callee(target), &[callee_pc])?,
-                    None => {
-                        let slot = self.table_index(callee_pc);
-                        self.cx.call_indirect(Layout::TABLE, self.layout.guest_type, slot, &[callee_pc])?
-                    }
+                    None => indirect::call_at(self.cx, self.layout, callee_pc)?,
                 };
                 // `None`: the call was lowered to a trap, which ended the block.
                 let Some(&resumed_at) = results.as_ref().and_then(|results| results.first()) else { return Ok(()) };
@@ -151,8 +141,7 @@ impl Lower<'_, '_, '_, '_> {
                 self.cx.builder.def_var(self.dispatch_pc, target);
                 self.cx.builder.ins().jump(self.dispatch, &[]);
                 self.cx.builder.switch_to_block(outside);
-                let slot = self.table_index(target);
-                self.cx.return_call_indirect(Layout::TABLE, self.layout.guest_type, slot, &[target])
+                indirect::jump_at(self.cx, self.layout, target)
             }
             Term::Ecall { next } => self.ecall(pc, next, dirty),
             Term::Trap => {

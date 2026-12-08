@@ -16,5 +16,8 @@ zig cc $FLAGS -static -o signals.elf signals.c
 zig cc $FLAGS -static -o threads.elf threads.c
 zig cc $FLAGS -static -o goruntime.elf goruntime.c
 zig cc $FLAGS -static -o openflags.elf openflags.c
+zig cc $FLAGS -static -o tables.elf tables.c
+# The same program with its `.far` section 64 MiB above the rest.
+zig cc $FLAGS -static -Wl,-T,tables-far.ld -o tablesfar.elf tables.c
 # With the vector extension, which the compiler also uses for loops of its own and in musl.
 zig cc $FLAGS -mcpu=baseline_rv64+v -static -o vector.elf vector.c

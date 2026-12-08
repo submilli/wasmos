@@ -24,6 +24,7 @@ use wasmos_abi::{TargetHeader, EXPORT_THREAD_START, SUBMILLI_MODULE, SUBMILLI_RV
 
 use crate::lower::{Layout, SignalLayout, SyscallImport, ThreadLayout};
 use crate::program::Program;
+use crate::tables::{self, Tables};
 
 /// The kernel's page size (`docs/abi.md` §3).
 pub const PAGE: u64 = 0x1_0000;
@@ -47,9 +48,9 @@ const SIGFAULT_IMPORT: &str = "SYS_sigfault";
 /// `linux.SYS_thread_clone`: makes a thread (`docs/abi.md` §7.1).
 const THREAD_CLONE_IMPORT: &str = "SYS_thread_clone";
 /// Defined functions before the first guest function: `_start`, `__rv64_enter`, the unknown
-/// target, the three that deliver signals (`lower::signal`) and the two that make and start a
-/// thread (`lower::thread`).
-pub const SYNTHETIC_FUNCS: u32 = 8;
+/// target, the three that deliver signals (`lower::signal`), the two that make and start a
+/// thread (`lower::thread`), and `__rv64_route` (`lower::indirect`).
+pub const SYNTHETIC_FUNCS: u32 = 9;
 /// Largest passive data segment; a longer run of file bytes is split.
 const MAX_DATA_SEGMENT: usize = 1 << 30;
 
@@ -149,12 +150,9 @@ fn syscall_imports(program: &Program) -> SyscallImports {
     }
 }
 
-pub fn build(program: &Program) -> Envelope {
+pub fn build(program: &Program, tables: &Tables) -> Envelope {
     let image = &program.image;
-    let (text_start, text_end) = image.text_span();
-    let text_base = text_start & !1;
-    let slot_of = |addr: u64| addr.saturating_sub(text_base) >> 1;
-    let slots = slot_of(text_end.saturating_add(1));
+    let (_, text_end) = image.text_span();
     // Above the image: a guard page, then the stack. `mem_end` is bounded by the loader, so
     // none of this can overflow.
     let stack_guard = image.mem_end.div_ceil(PAGE).saturating_mul(PAGE);
@@ -162,8 +160,8 @@ pub fn build(program: &Program) -> Envelope {
 
     let linux = syscall_imports(program);
     // Function indices: the `linux.*` imports, `submilli.__rv64_vector`, then `_start`, `__rv64_enter`, the unknown-target
-    // function, the signal functions, the thread functions, the guest functions and their
-    // twins.
+    // function, the signal functions, the thread functions, `__rv64_route`, the guest
+    // functions and their twins.
     let func_vector = linux.specs.len() as u32;
     let func_start = func_vector.saturating_add(1);
     let func_enter = func_start.saturating_add(1);
@@ -173,6 +171,7 @@ pub fn build(program: &Program) -> Envelope {
     let func_sigaction = func_start.saturating_add(5);
     let func_thread_clone = func_start.saturating_add(6);
     let func_thread_start = func_start.saturating_add(7);
+    let func_route = func_start.saturating_add(8);
     let first_guest = func_start.saturating_add(SYNTHETIC_FUNCS);
     let first_twin = first_guest.saturating_add(program.functions.len() as u32);
     let mut layout = Layout {
@@ -183,7 +182,8 @@ pub fn build(program: &Program) -> Envelope {
         first_guest_func: first_guest,
         first_twin_func: first_twin,
         guest_type: TYPE_GUEST,
-        text_base,
+        tables: tables.spans.clone(),
+        route_func: func_route,
         entry: image.entry,
         srcloc_bias: None,
         load_bias: image.bias,
@@ -199,8 +199,7 @@ pub fn build(program: &Program) -> Envelope {
             deliver_func: func_signal,
             return_func: func_sigreturn,
             action_func: func_sigaction,
-            // The slot after the last one of the code: no instruction is there.
-            return_addr: text_base.saturating_add(slots.saturating_mul(2)),
+            return_addr: tables.return_addr,
         },
         threads: ThreadLayout {
             thread_clone: linux.thread_clone,
@@ -250,19 +249,21 @@ pub fn build(program: &Program) -> Envelope {
     let mut functions = FunctionSection::new();
     functions.function(TYPE_START).function(TYPE_ENTER).function(TYPE_GUEST);
     functions.function(TYPE_GUEST).function(TYPE_GUEST).function(TYPE_GUEST);
-    functions.function(TYPE_GUEST).function(TYPE_ENTER);
+    functions.function(TYPE_GUEST).function(TYPE_ENTER).function(TYPE_GUEST);
     for _ in 0..guest_funcs {
         functions.function(TYPE_GUEST);
     }
 
-    let mut tables = TableSection::new();
-    tables.table(TableType {
-        element_type: RefType::FUNCREF,
-        table64: true,
-        minimum: slots.saturating_add(1),
-        maximum: Some(slots.saturating_add(1)),
-        shared: false,
-    });
+    let mut table_section = TableSection::new();
+    for span in &tables.spans {
+        table_section.table(TableType {
+            element_type: RefType::FUNCREF,
+            table64: true,
+            minimum: span.slots,
+            maximum: Some(span.slots),
+            shared: false,
+        });
+    }
 
     // The register file. Only `sp` starts non-zero.
     let mut globals = GlobalSection::new();
@@ -301,26 +302,23 @@ pub fn build(program: &Program) -> Envelope {
     exports.export("rv64.child_sp", ExportKind::Global, Layout::CHILD_SP);
     exports.export("rv64.vstate", ExportKind::Global, Layout::VSTATE);
 
-    // Slot `(pc - text_base) / 2` is the function containing `pc`. One segment per range of
-    // code; the slots between ranges stay null, so a jump there faults.
+    // What each slot holds is decided in `tables`. The slots between two pieces of code stay
+    // null, so a jump there faults.
     let mut elements = ElementSection::new();
-    for &(range_start, range_end) in &image.exec_ranges {
-        let mut funcs = vec![func_unknown; slot_of(range_end.saturating_add(1)).saturating_sub(slot_of(range_start)) as usize];
-        let covered = program.functions.iter().enumerate().filter(|(_, f)| f.start >= range_start && f.end <= range_end);
-        for (index, func) in covered {
-            let first = slot_of(func.start).saturating_sub(slot_of(range_start)) as usize;
-            let last = slot_of(func.end.saturating_add(1)).saturating_sub(slot_of(range_start)) as usize;
-            for slot in funcs.iter_mut().take(last).skip(first) {
-                *slot = first_guest.saturating_add(index as u32);
+    for (table, &span) in (0u32..).zip(&tables.spans) {
+        for (first, mut funcs) in tables::contents(span, &program.functions) {
+            for func in &mut funcs {
+                *func = first_guest.saturating_add(*func);
             }
+            let offset = ConstExpr::i64_const(first as i64);
+            elements.active(Some(table), &offset, Elements::Functions(Cow::Owned(funcs)));
         }
-        let offset = ConstExpr::i64_const(slot_of(range_start) as i64);
-        elements.active(Some(Layout::TABLE), &offset, Elements::Functions(Cow::Owned(funcs)));
     }
-
-    // A handler returns to `return_addr` as it returns to any address: through the table.
-    let offset = ConstExpr::i64_const(slots as i64);
-    elements.active(Some(Layout::TABLE), &offset, Elements::Functions(Cow::Owned(vec![func_sigreturn])));
+    // A handler returns to `return_addr` as it returns to any address: through its slot.
+    if let Some((table, slot)) = tables.slot_of(tables.return_addr) {
+        let offset = ConstExpr::i64_const(slot as i64);
+        elements.active(Some(table as u32), &offset, Elements::Functions(Cow::Owned(vec![func_sigreturn])));
+    }
 
     let mut code = CodeSection::new();
     let mut placeholder = Function::new([]);
@@ -354,6 +352,7 @@ pub fn build(program: &Program) -> Envelope {
     func_names.append(func_sigaction, "__rv64_sigaction");
     func_names.append(func_thread_clone, "__rv64_thread_clone");
     func_names.append(func_thread_start, "__rv64_thread_start");
+    func_names.append(func_route, "__rv64_route");
     for (func, index) in program.functions.iter().zip(first_guest..) {
         func_names.append(index, &func.name);
     }
@@ -368,7 +367,7 @@ pub fn build(program: &Program) -> Envelope {
         .section(&types)
         .section(&imports)
         .section(&functions)
-        .section(&tables)
+        .section(&table_section)
         .section(&globals)
         .section(&exports)
         .section(&elements)

@@ -4,7 +4,7 @@
 //! `crates/vm/tests/rv64_elf.rs`.
 
 // A failed step in a test should stop it with a message.
-#![allow(clippy::panic)]
+#![allow(clippy::panic, clippy::arithmetic_side_effects)]
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use wasmos_abi::{TargetHeader, EXPORT_THREAD_START, TARGET_SECTION_NAME};
 use wasmos_rv64_aot::{translate, Error, FINGERPRINT, TARGET_HEADER};
 use wasmtime_environ::wasmparser::{Parser, Payload, TypeRef, Validator, WasmFeatures};
 
-const FIXTURES: [&str; 6] = ["crash", "exceptions", "process", "signals", "threads", "torture"];
+const FIXTURES: [&str; 8] = ["crash", "exceptions", "process", "signals", "tables", "tablesfar", "threads", "torture"];
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -88,8 +88,8 @@ fn every_fixture_translates_to_a_valid_abi_v2_module_description() {
         for export in ["_start", "__stack_pointer", "__tls_base", "rv64.x1", "rv64.f0", "rv64.pc"] {
             assert!(shape.exports.contains(export), "{name}: no export {export}");
         }
-        // The entry glue and at least `_start`, `main` and something they call.
-        assert!(shape.functions > 8, "{name}: {} functions", shape.functions);
+        // The module's own nine and at least `_start`, `main` and something they call.
+        assert!(shape.functions > 12, "{name}: {} functions", shape.functions);
     }
 }
 
@@ -147,6 +147,62 @@ fn every_module_makes_and_starts_threads_itself() {
     assert!(shape.imports.iter().any(|(_, import)| import == "SYS_clone"));
 }
 
+/// The slots of each function table of a module.
+fn table_slots(wasm: &[u8]) -> Vec<u64> {
+    let mut slots = Vec::new();
+    for payload in Parser::new(0).parse_all(wasm) {
+        if let Payload::TableSection(reader) = payload.unwrap_or_else(|e| panic!("parse: {e}")) {
+            for table in reader {
+                let ty = table.unwrap_or_else(|e| panic!("table: {e}")).ty;
+                assert_eq!(ty.maximum, Some(ty.initial), "a table never grows");
+                slots.push(ty.initial);
+            }
+        }
+    }
+    slots
+}
+
+/// Bytes of code in an ELF file: its executable sections.
+fn code_bytes(elf: &[u8]) -> u64 {
+    use object::{Object, ObjectSection, SectionKind};
+    let file = object::File::parse(elf).unwrap_or_else(|e| panic!("parse: {e}"));
+    file.sections().filter(|section| section.kind() == SectionKind::Text).map(|section| section.size()).sum()
+}
+
+/// A process pays eight bytes for every table slot, in each of its threads
+/// (`docs/arch.md` section 8.12). There used to be a slot for every two bytes of code.
+#[test]
+fn a_table_has_a_slot_for_every_sixteen_bytes_of_code() {
+    for name in FIXTURES {
+        let elf = fixture(name);
+        let slots = table_slots(&translate(&elf).unwrap_or_else(|e| panic!("translate {name}: {e}")).envelope);
+        let code = code_bytes(&elf);
+        assert!(code > 1024, "{name}: {code} bytes of code");
+        let total: u64 = slots.iter().sum();
+        // A slot more at each end of the code, and one for the address a handler returns to.
+        let tables = slots.len() as u64;
+        assert!(total <= code / 16 + 3 * tables, "{name}: {total} slots for {code} bytes of code");
+        assert!(total * 7 < code / 2, "{name}: {total} slots, where there were {}", code / 2);
+        // Code in one place is one table; the far code of `tablesfar` has its own.
+        assert_eq!(slots.len(), if name == "tablesfar" { 2 } else { 1 }, "{name}: {slots:?}");
+    }
+}
+
+/// The code of `tablesfar` spans 64 MiB, which no table of two-byte slots could.
+#[test]
+fn code_may_span_more_than_32_mib() {
+    use object::{Object, ObjectSection, SectionKind};
+    let elf = fixture("tablesfar");
+    let file = object::File::parse(&*elf).unwrap_or_else(|e| panic!("parse: {e}"));
+    let text = || file.sections().filter(|section| section.kind() == SectionKind::Text);
+    let start = text().map(|section| section.address()).min().unwrap_or(0);
+    let end = text().map(|section| section.address() + section.size()).max().unwrap_or(0);
+    assert!(end - start > 32 << 20, "{start:#x}..{end:#x}");
+    // What the gap would cost in slots is not in either table.
+    let slots = table_slots(&translate(&elf).unwrap_or_else(|e| panic!("translate: {e}")).envelope);
+    assert!(slots.iter().sum::<u64>() < 4096, "{slots:?}");
+}
+
 #[test]
 fn translation_is_deterministic() {
     for name in FIXTURES {
@@ -168,6 +224,61 @@ fn files_that_are_not_riscv64_executables_are_told_apart() {
     let refused = translate(&dynamic).err().unwrap_or_else(|| panic!("a PT_INTERP file translated"));
     assert!(matches!(refused, Error::Unsupported(_)), "{refused}");
     assert!(refused.to_string().contains("dynamically linked"), "{refused}");
+}
+
+/// A static riscv64 `ET_EXEC` file made of one header, `loads` executable `PT_LOAD` segments
+/// that all name the whole file, 64 KiB apart from 64 KiB up, and then `code`.
+fn synthetic_elf(loads: u16, code: &[u8]) -> Vec<u8> {
+    let headers = 64 + 56 * usize::from(loads);
+    let len = (headers + code.len()) as u64;
+    let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
+    elf.resize(16, 0);
+    elf.extend(2_u16.to_le_bytes()); // ET_EXEC
+    elf.extend(243_u16.to_le_bytes()); // EM_RISCV
+    elf.extend(1_u32.to_le_bytes());
+    elf.extend((0x1_0000 + headers as u64).to_le_bytes()); // entry: the first byte of `code`
+    elf.extend(64_u64.to_le_bytes()); // e_phoff
+    elf.extend(0_u64.to_le_bytes()); // no section headers
+    elf.extend(0_u32.to_le_bytes());
+    elf.extend(64_u16.to_le_bytes());
+    elf.extend(56_u16.to_le_bytes());
+    elf.extend(loads.to_le_bytes());
+    elf.extend([0; 6]);
+    for index in 0..u64::from(loads) {
+        elf.extend(1_u32.to_le_bytes()); // PT_LOAD
+        elf.extend(5_u32.to_le_bytes()); // PF_R | PF_X
+        elf.extend(0_u64.to_le_bytes());
+        let vaddr = 0x1_0000 + index * len.next_multiple_of(0x1_0000);
+        elf.extend(vaddr.to_le_bytes());
+        elf.extend(vaddr.to_le_bytes());
+        elf.extend(len.to_le_bytes());
+        elf.extend(len.to_le_bytes());
+        elf.extend(0x1_0000_u64.to_le_bytes());
+    }
+    elf.extend(code);
+    elf
+}
+
+/// What the translator builds is sized by the code, and segments can name the same bytes of
+/// a file many times over. The code is held to the size of the file.
+#[test]
+fn a_file_cannot_have_more_code_than_bytes() {
+    let ret = 0x0000_8067_u32.to_le_bytes();
+    translate(&synthetic_elf(1, &ret)).unwrap_or_else(|e| panic!("one segment: {e}"));
+    let refused = translate(&synthetic_elf(3, &ret)).err().unwrap_or_else(|| panic!("three segments translated"));
+    assert_eq!(refused, Error::Unsupported("more code than the file has bytes"));
+}
+
+/// The engine allows a module a million functions. A file that is nothing but calls of the
+/// next instruction has one in every four bytes, and is refused before one is built.
+#[test]
+fn a_file_cannot_have_more_functions_than_a_module() {
+    let call_next = 0x0040_00ef_u32.to_le_bytes(); // jal ra, +4
+    let few: Vec<u8> = call_next.iter().copied().cycle().take(4 * 1000).collect();
+    translate(&synthetic_elf(1, &few)).unwrap_or_else(|e| panic!("a thousand functions: {e}"));
+    let many: Vec<u8> = call_next.iter().copied().cycle().take(4 << 20).collect();
+    let refused = translate(&synthetic_elf(1, &many)).err().unwrap_or_else(|| panic!("a million functions translated"));
+    assert_eq!(refused, Error::Unsupported("more functions than a module can have"));
 }
 
 /// The file comes from a guest filesystem. Whatever is in it, translating it returns.

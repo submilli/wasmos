@@ -149,6 +149,43 @@ fn what_the_go_runtime_needs_from_the_kernel() {
     assert_eq!(actual, format!("{}status 0\n", expected("rv64/goruntime.expected")));
 }
 
+/// Calls and jumps through pointers reach their functions when several functions share a
+/// slot of the function table, and an address inside a function reaches it when the slot
+/// holds the function after it (`docs/arch.md` section 8.12).
+#[test]
+fn functions_that_share_a_table_slot_are_told_apart() {
+    let os = os_with(None, &[("tables", "rv64/tables.elf")]);
+    let actual = run(&os, &["/bin/tables"], &[]);
+    assert_eq!(actual, format!("{}status 0\n", expected("rv64/tables.expected")));
+}
+
+/// The same program with part of its code 64 MiB above the rest: more than the 32 MiB an
+/// executable's code could span, and far enough apart for a table of its own.
+#[test]
+fn code_more_than_32_mib_apart_runs() {
+    let os = os_with(None, &[("tablesfar", "rv64/tablesfar.elf")]);
+    let actual = run(&os, &["/bin/tablesfar"], &[]);
+    assert_eq!(actual, format!("{}status 0\n", expected("rv64/tables.expected")));
+}
+
+/// A call of an address that no table has is a segfault, as on Linux, whether the module has
+/// one table or finds the table for an address first.
+#[test]
+fn a_call_of_an_address_in_no_table_is_a_segfault() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap_or_else(|e| panic!("create runtime: {e}"));
+    for rel in ["rv64/tables.elf", "rv64/tablesfar.elf"] {
+        let os = WasmOs::new(256 << 20).unwrap_or_else(|e| panic!("create OS: {e:?}"));
+        let out = runtime
+            .block_on(os.run_command(&read(rel), &["/bin/tables", "wild"], &[], b""))
+            .unwrap_or_else(|e| panic!("{rel}: {e:?}"));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "about to jump\n", "{rel}");
+        assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV), "{rel}");
+    }
+}
+
 /// riscv64 numbers four open flags differently from the ABI (`docs/abi.md` section 16.3).
 #[test]
 fn open_flags_are_riscv64s() {

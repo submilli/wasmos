@@ -3,7 +3,8 @@
 //! One guest function becomes one Cranelift function of type `(pc: i64) -> i64`:
 //!
 //! - The parameter is the guest address to start at. It is the function's own start for an
-//!   ordinary call; any other address inside the function enters through a dispatch block.
+//!   ordinary call; any other address inside the function enters through a dispatch block,
+//!   and one outside it is handed to a neighbour (`entry`).
 //! - The result is the guest address execution continues at after the function "returns".
 //!   The caller compares it with the return address it expected. When they differ (a
 //!   `longjmp`, a coroutine switch, a return to a frame that is no longer on the native stack)
@@ -16,10 +17,12 @@
 
 mod control;
 mod counter;
+mod entry;
 mod exits;
 mod fault;
 mod fp;
 mod glue;
+mod indirect;
 mod ops;
 mod signal;
 mod syscall;
@@ -27,15 +30,15 @@ mod thread;
 mod vector;
 
 pub use glue::{enter_function, start_function, unknown_function};
+pub use indirect::route_function;
 pub use signal::{deliver_function, sigaction_function, sigreturn_function};
 pub use thread::{thread_clone_function, thread_start_function, ThreadLayout};
 
 use std::collections::BTreeMap;
 
-use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{F64, I64};
 use cranelift_codegen::ir::{self, InstBuilder, Value};
-use cranelift_frontend::{Switch, Variable};
+use cranelift_frontend::Variable;
 use wasmos_abi::syscalls::WasmScalar;
 use wasmtime_environ::WasmResult;
 use wasmtime_internal_cranelift::ForeignCx;
@@ -44,6 +47,7 @@ use crate::decode::{fbit, xbit, Op, RegSet};
 use crate::elf::ProgramHeaders;
 use crate::flow::{self, Flow};
 use crate::program::{Block, Function, Program, Term};
+use crate::tables::TableSpan;
 
 /// A typed syscall import (`docs/abi.md` §5.1).
 #[derive(Clone, Copy, Debug)]
@@ -97,8 +101,10 @@ pub struct Layout {
     pub first_twin_func: u32,
     /// Type index of `(i64) -> i64`.
     pub guest_type: u32,
-    /// Address of table slot 0. Slot `(pc - text_base) / 2` holds the function containing `pc`.
-    pub text_base: u64,
+    /// The function tables, in address order (`crate::tables`).
+    pub tables: Vec<TableSpan>,
+    /// `__rv64_route(pc)`: continues in the function the tables hold for `pc`.
+    pub route_func: u32,
     pub entry: u64,
     /// The amount added to a link-time address (the ones the executable's DWARF uses) to get
     /// the source location recorded for it; `None` when that would not fit in 32 bits.
@@ -120,7 +126,6 @@ pub struct Layout {
 
 impl Layout {
     pub const MEMORY: u32 = 0;
-    pub const TABLE: u32 = 0;
     /// The imported `submilli.__kernel_block`: address of the running thread's kernel block.
     pub const KERNEL_BLOCK: u32 = 0;
     /// Globals 1..=31 are `x1`..`x31`, 32..=63 are `f0`..`f31`.
@@ -327,80 +332,6 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
         }
         let none = self.iconst(u64::MAX);
         self.cx.global_set(Layout::RESERVED_ADDR, none)
-    }
-
-    /// Entry: the function's start is the fast path; any other address goes through the
-    /// dispatch block, which also serves indirect jumps inside the function.
-    fn entry(&mut self, index: usize, blocks: &[Block], flow: &Flow) -> WasmResult<()> {
-        let Some(&pc) = self.cx.params().first() else {
-            self.cx.trap_unreachable();
-            return Ok(());
-        };
-        let Some(first) = self.ir_block(self.func.start) else {
-            self.cx.trap_unreachable();
-            return Ok(());
-        };
-        self.drop_reservation()?;
-        let start = self.iconst(self.func.start);
-        let at_start = self.cx.builder.ins().icmp(IntCC::Equal, pc, start);
-        let fast = self.cx.builder.create_block();
-        let slow = self.cx.builder.create_block();
-        self.cx.builder.set_cold_block(slow);
-        self.cx.builder.ins().brif(at_start, fast, &[], slow, &[]);
-
-        self.cx.builder.switch_to_block(fast);
-        self.reload(flow.live_in(0))?;
-        self.cx.builder.ins().jump(first, &[]);
-
-        self.cx.builder.switch_to_block(slow);
-        self.reload(flow.live_dispatch)?;
-        self.cx.builder.def_var(self.dispatch_pc, pc);
-        self.cx.builder.ins().jump(self.dispatch, &[]);
-
-        // One jump-table slot per two bytes of the function, so reaching a block from its
-        // address costs the same whatever the function's size.
-        let unknown = self.cx.builder.create_block();
-        self.cx.builder.set_cold_block(unknown);
-        self.cx.builder.switch_to_block(self.dispatch);
-        let target = self.cx.builder.use_var(self.dispatch_pc);
-        let start = self.iconst(self.func.start);
-        let offset = self.cx.builder.ins().isub(target, start);
-        let size = self.func.end.saturating_sub(self.func.start);
-        let size_value = self.iconst(size);
-        let inside = self.cx.builder.ins().icmp(IntCC::UnsignedLessThan, offset, size_value);
-        let lookup = self.cx.builder.create_block();
-        self.cx.builder.ins().brif(inside, lookup, &[], unknown, &[]);
-
-        // Only the start of a block is a target, so the cases are the blocks, not the bytes: a
-        // jump table with a slot per two bytes put an edge, and with it a stub of register
-        // moves, on every slot, and made the code several times the size of the guest's.
-        // `Switch` compares its way to sparse cases and keeps a jump table for dense runs.
-        self.cx.builder.switch_to_block(lookup);
-        let mut switch = Switch::new();
-        for block in blocks {
-            if let Some(ir_block) = self.ir_block(block.start) {
-                switch.set_entry(u128::from(block.start.saturating_sub(self.func.start)), ir_block);
-            }
-        }
-        switch.emit(self.cx.builder, offset, unknown);
-
-        // An address that starts no block. The register file is up to date on every path here
-        // (the entry has changed nothing, and an indirect jump stores before it dispatches),
-        // so the function's enter-anywhere copy can take over if it has one. Otherwise, and in
-        // that copy itself, the address is not an instruction this translator has seen: the
-        // point where an interpreter would have to take over.
-        self.cx.builder.switch_to_block(unknown);
-        let target = self.cx.builder.use_var(self.dispatch_pc);
-        match self.prog.twins.binary_search(&index) {
-            Ok(ordinal) if !self.twin => {
-                self.cx.return_call(self.layout.first_twin_func.saturating_add(ordinal as u32), &[target])
-            }
-            _ => {
-                self.cx.global_set(Layout::PC, target)?;
-                self.cx.trap_unreachable();
-                Ok(())
-            }
-        }
     }
 
     fn block(&mut self, index: usize, block: &Block, flow: &Flow) -> WasmResult<()> {

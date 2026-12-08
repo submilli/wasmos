@@ -9,6 +9,7 @@ use crate::elf::Image;
 use crate::envelope::{self, SYNTHETIC_FUNCS};
 use crate::lower::{self, Layout};
 use crate::program::Program;
+use crate::tables::Tables;
 use crate::Error;
 
 /// Identifies this translator's output. It changes whenever anything that decides the
@@ -44,6 +45,7 @@ impl ForeignFunctionSource for GuestCode {
             5 => lower::sigaction_function(cx, &self.layout),
             6 => lower::thread_clone_function(cx, &self.layout),
             7 => lower::thread_start_function(cx, &self.layout),
+            8 => lower::route_function(cx, &self.layout),
             n => {
                 let guest = n.saturating_sub(SYNTHETIC_FUNCS as usize);
                 match guest.checked_sub(self.program.functions.len()) {
@@ -82,8 +84,9 @@ impl ForeignFunctionSource for GuestCode {
 /// Translates a statically linked `linux/riscv64` executable. No native code is generated
 /// here: that happens when the engine compiles the result.
 pub fn translate(elf: &[u8]) -> Result<Translation, Error> {
-    let program = Program::new(Image::parse(elf)?);
-    let envelope = envelope::build(&program);
+    let program = Program::new(Image::parse(elf)?)?;
+    let tables = Tables::plan(&program.image.exec_ranges)?;
+    let envelope = envelope::build(&program, &tables);
     let code = GuestCode { program, layout: envelope.layout, segments: envelope.segments };
     Ok(Translation { envelope: envelope.wasm, code: Box::new(ForeignCode(Arc::new(code))) })
 }

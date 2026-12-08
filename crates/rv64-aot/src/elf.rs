@@ -18,12 +18,6 @@ pub const MIN_IMAGE_START: u64 = 0x1_0000;
 /// No loaded byte may sit at or above this. Far beyond any real executable; it keeps every
 /// later computation on addresses clear of overflow.
 pub const MAX_IMAGE_END: u64 = 1 << 40;
-/// Largest distance from the first to the last code byte: just under 32 MiB. The module's
-/// function table has one slot per two bytes of it and one more for the address a signal
-/// handler returns to, and the kernel allows a table fewer than `DYN_BASE` slots
-/// (`docs/abi.md` §12).
-pub const MAX_TEXT_SPAN: u64 = wasmos_abi::DYN_BASE.saturating_sub(3).saturating_mul(2);
-
 #[derive(Debug)]
 pub struct Segment {
     pub vaddr: u64,
@@ -112,6 +106,12 @@ impl Image {
         }
 
         let exec_ranges = exec_ranges(&file, &segments, bias)?;
+        // Segments may name the same bytes of the file at different addresses. Everything the
+        // translator builds is sized by the code, so the code is held to the file's size.
+        let code = exec_ranges.iter().map(|&(start, end)| end.saturating_sub(start)).fold(0, u64::saturating_add);
+        if code > bytes.len() as u64 {
+            return Err(Error::Unsupported("more code than the file has bytes"));
+        }
         let in_exec = |addr: u64| exec_ranges.iter().any(|&(s, e)| addr >= s && addr < e);
 
         let mut symbols = Vec::new();
@@ -228,11 +228,8 @@ fn exec_ranges(
             _ => merged.push((start, end)),
         }
     }
-    let (Some(first), Some(last)) = (merged.first(), merged.last()) else {
+    if merged.is_empty() {
         return Err(Error::Malformed("no executable code".into()));
-    };
-    if last.1.saturating_sub(first.0) > MAX_TEXT_SPAN {
-        return Err(Error::Unsupported("code spans 32 MiB or more"));
     }
     Ok(merged)
 }

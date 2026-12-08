@@ -10,7 +10,7 @@ use wasmos_abi::syscalls::WasmScalar;
 use wasmtime_environ::WasmResult;
 use wasmtime_internal_cranelift::ForeignCx;
 
-use super::{Layout, SyscallImport, UNWOUND};
+use super::{indirect, Layout, SyscallImport, UNWOUND};
 use crate::envelope::PAGE;
 
 /// Kernel block fields (`docs/abi.md` §6), in the types the code generator takes them in.
@@ -246,11 +246,7 @@ pub fn enter_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRe
     cx.builder.switch_to_block(leave);
     cx.return_(&[]);
     cx.builder.switch_to_block(step);
-    let base = cx.builder.ins().iconst(I64, layout.text_base as i64);
-    let offset = cx.builder.ins().isub(pc, base);
-    let one = cx.builder.ins().iconst(I64, 1);
-    let slot = cx.builder.ins().ushr(offset, one);
-    let results = cx.call_indirect(Layout::TABLE, layout.guest_type, slot, &[pc])?;
+    let results = indirect::call_at(cx, layout, pc)?;
     if let Some(&next) = results.as_ref().and_then(|results| results.first()) {
         cx.builder.def_var(pc_var, next);
         cx.builder.ins().jump(body, &[]);
@@ -259,7 +255,7 @@ pub fn enter_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRe
     Ok(())
 }
 
-/// The function every table slot outside a guest function points at.
+/// Receives control for an address in code that no function covers.
 pub fn unknown_function(cx: &mut ForeignCx<'_, '_, '_>) -> WasmResult<()> {
     if let Some(&pc) = cx.params().first() {
         cx.global_set(Layout::PC, pc)?;

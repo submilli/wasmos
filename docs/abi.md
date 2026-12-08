@@ -961,7 +961,9 @@ This section is the contract for such a program. It replaces sections 2 and 4 fo
 - **No `PT_INTERP`.** Static and static-PIE executables only. An `ET_DYN` image is loaded at 64 KiB; an `ET_EXEC` image where it was linked.
 - **RV64GCV** (IMAFDCV with `Zicsr` and `Zifencei`), LP64D. An instruction outside it traps with `SIGILL` when reached. Floating point rounds to nearest and sets no exception flags, and vectors are as in [12.5](#125-what-rv64-code-sees).
 - Every `PT_LOAD` segment lies at or above 64 KiB and below 1 TiB, and the entry point is in executable code.
-- From the first byte of code to the last is less than 32 MiB. The module's function table has one slot per two bytes of code and may not reach `DYN_BASE` slots.
+- The code has at most 995,904 functions, the limit of the engine less the module's own. A function with an indirect jump the translator cannot explain counts twice.
+- The code needs at most sixteen function tables ([16.2](#162-the-module)). One table stands for up to 256 MiB of code, so that is 4 GiB of code that lies together; code in separate places needs more tables the further apart they are.
+- The executable segments hold no more bytes than the file has: no part of the file is code at two addresses.
 
 An ELF file for any other machine is not an executable.
 
@@ -973,7 +975,7 @@ The translated module is an ordinary ABI v2 static image with the header `major 
 |---|---|
 | Imports | `submilli.memory`, `submilli.__kernel_block`, `submilli.__rv64_vector` ([16.9](#169-vectors)), and `linux.SYS_*` as below. Every module imports `SYS_mprotect`, `SYS_mmap`, `SYS_munmap`, `SYS_madvise`, `SYS__syscall`, `SYS_rt_sigaction`, `SYS_rt_sigreturn`, `SYS_sigdeliver`, `SYS_sigfault`, `SYS_thread_clone` and `SYS_clock_gettime` (for the counter CSRs, [12.5](#125-what-rv64-code-sees)), whatever the program calls. No dyncall gates, no `env` imports. |
 | Exports | `_start` and `__submilli_thread_start` ([16.8](#168-threads)); `__stack_pointer` (`sp`, `x2`) and `__tls_base` (`tp`, `x4`); the whole register file as mutable globals `rv64.x1`..`rv64.x31`, `rv64.f0`..`rv64.f31`, `rv64.fcsr`, `rv64.pc`, `rv64.reserved_addr`, `rv64.reserved_value`, `rv64.child_sp`, and `rv64.vstate` ([16.9](#169-vectors)). No `__submilli_signal_poll` ([16.6](#166-signals)). |
-| Table | one slot per two bytes of code, holding the function that contains that address, and one slot after them for the address a signal handler returns to |
+| Tables | one slot per sixteen bytes of code, and one slot after the last code for the address a signal handler returns to. A slot holds the first function that starts in its sixteen bytes, or the function that contains them if none does, and a function entered with an address of its neighbour in the same slot passes it on. One table stands for code that lies together: the empty slots between its pieces are at most 1 MiB of addresses, counted over all tables of the module. Code across a wider gap has a table of its own, and so has what one table cannot hold: a table has fewer than `DYN_BASE` slots, which is 256 MiB of code. A call of an address no table has traps as a call outside a table does (`SIGSEGV`). No table is exported. |
 | Data | passive segments only, copied in by `_start` |
 
 Guest addresses are linear-memory addresses, unchanged: a pointer in the program is the address the kernel sees.

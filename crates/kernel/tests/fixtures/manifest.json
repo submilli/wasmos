@@ -485,6 +485,26 @@
       "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
     },
     {
+      "path": "rv64/tables.elf",
+      "sha256": "954d6323234aca0855f34c8f7e161b6e28ea9412ba5b229a19a8674394b36d57",
+      "size": 28504,
+      "abi_major": 2,
+      "source": "rv64/tables.c",
+      "expected": "rv64/tables.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "rv64/tablesfar.elf",
+      "sha256": "b9968b114d20a033c00e513eb6331368ecd657d1a4498942befd17fde9f0b0dc",
+      "size": 29712,
+      "abi_major": 2,
+      "source": "rv64/tables.c",
+      "expected": "rv64/tables.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
       "path": "rv64/torture.elf",
       "sha256": "8320ee64a5e0547d3626190716cf26c62b66576ee1b419e41611a4165686138e",
       "size": 61064,
