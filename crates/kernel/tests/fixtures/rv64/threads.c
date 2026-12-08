@@ -2,12 +2,14 @@
 // `pthread_join`, a mutex and a condition variable, thread-local storage, the atomic
 // instructions between threads that preempt each other, a signal sent to one thread, `fork`
 // from a thread, and threads made with a raw `clone` the way the Go runtime makes them: no
-// `CLONE_SETTLS`, the new thread's arguments kept below the stack pointer it starts with.
+// `CLONE_SETTLS`, the new thread's arguments kept below the stack pointer it starts with, a
+// null stack, and a `fork` before the new thread has run.
 //
 // Only the main thread prints, so the output has one order.
 // See README.md for how the binary was built.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
@@ -15,6 +17,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -557,7 +560,123 @@ static void test_raw_clone(void) {
         refused += raw_thread(CLONE_VM | CLONE_THREAD, top, raw_child, &r2, 0, 0) == -EINVAL;
     }
     sayn("clone calls refused with EINVAL", refused);
-    sayn("a thread needs a stack", syscall(SYS_clone, GO_FLAGS, 0, 0, 0, 0) == -1 && errno == EINVAL);
+    // Linux gives such a thread a descriptor table of its own; the kernel has one per process.
+    sayn("a thread has to share descriptors", raw_thread(GO_FLAGS & ~CLONE_FILES, top, raw_child, &r2, 0, 0) == -EINVAL);
+}
+
+// --- a thread with a null stack starts on its creator's stack pointer ---
+
+// null_stack_thread(flags, done, sps) -> thread id or negative errno. The creator stores its
+// stack pointer at the `ecall` in sps[0], the new thread its own in sps[1], then sets *done
+// and exits. The two share one stack, so the new thread writes nothing to it.
+long null_stack_thread(unsigned long flags, atomic_int *done, uintptr_t *sps);
+__asm__(
+    ".text\n"
+    ".globl null_stack_thread\n"
+    ".type null_stack_thread, %function\n"
+    "null_stack_thread:\n"
+    "    mv t3, a1\n"
+    "    mv t4, a2\n"
+    "    sd sp, 0(t4)\n"
+    "    li a1, 0\n"
+    "    li a2, 0\n"
+    "    li a3, 0\n"
+    "    li a4, 0\n"
+    "    li a7, 220\n"
+    "    ecall\n"
+    "    beqz a0, 1f\n"
+    "    ret\n"
+    "1:\n"
+    "    sd sp, 8(t4)\n"
+    "    li t0, 1\n"
+    "    fence rw, w\n"
+    "    sw t0, 0(t3)\n"
+    "    mv a0, t3\n"
+    "    li a1, 1\n"
+    "    li a2, 1\n"
+    "    li a7, 98\n"
+    "    ecall\n"
+    "2:\n"
+    "    li a0, 0\n"
+    "    li a7, 93\n"
+    "    ecall\n"
+    "    j 2b\n");
+
+static void test_null_stack(void) {
+    static atomic_int done;
+    static uintptr_t sps[2];
+    long tid = null_stack_thread(GO_FLAGS, &done, sps);
+    while (tid > 0 && !atomic_load(&done)) syscall(SYS_futex, &done, FUTEX_WAIT, 0, 0, 0, 0);
+    sayn("a thread with a null stack started", tid > 0);
+    sayn("on its creator's stack pointer", sps[1] != 0 && sps[1] == sps[0]);
+}
+
+// --- fork between clone and the new thread's first step ---
+
+// The process's mapped size in pages, the first field of /proc/self/statm. Nothing here maps
+// memory: no stdio, no malloc.
+static long mapped_pages(void) {
+    static char buf[128];
+    int fd = open("/proc/self/statm", O_RDONLY);
+    long n = fd < 0 ? -1 : read(fd, buf, sizeof buf - 1);
+    if (fd >= 0) close(fd);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    return strtol(buf, 0, 10);
+}
+
+// The new thread runs before its creator does, and its first step unmaps the page its
+// registers came in. So the `fork` comes from a third thread that was already waiting to run
+// when `clone` returned. A `fork` from a thread leaves out the other threads' kernel regions,
+// so the child's size is compared with that of a child forked the same way before.
+static atomic_int forker_ready, forker_go;
+static long forker_base;
+static struct raw_result fork_raw;
+
+// The size of a child forked here, sent back through a pipe.
+static long child_pages(void) {
+    int fds[2], status;
+    long pages = -1;
+    if (pipe(fds)) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        long now = mapped_pages();
+        _exit(write(fds[1], &now, sizeof now) == sizeof now ? 0 : 1);
+    }
+    close(fds[1]);
+    while (read(fds[0], &pages, sizeof pages) == -1 && errno == EINTR) {}
+    close(fds[0]);
+    while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {}
+    return pages;
+}
+
+static void *forker(void *arg) {
+    int status = 0;
+    (void)arg;
+    forker_base = child_pages();
+    atomic_store(&forker_ready, 1);
+    while (!atomic_load(&forker_go)) {}
+    pid_t pid = fork();
+    if (pid == 0) {
+        long now = mapped_pages();
+        // 100: the new thread had already run, so there was nothing to leave behind.
+        _exit(fork_raw.tid != 0 ? 100 : forker_base > 0 && now == forker_base ? 0 : now > forker_base ? 1 : 2);
+    }
+    while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {}
+    return (void *)(long)(pid > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+}
+
+static void test_fork_before_start(void) {
+    pthread_t t;
+    void *status;
+    char *top = new_stack(256 << 10);
+    pthread_create(&t, 0, forker, 0);
+    while (!atomic_load(&forker_ready)) sched_yield();
+    atomic_store(&forker_go, 1);
+    long tid = raw_thread(GO_FLAGS, top, raw_child, &fork_raw, 0, 0);
+    while (tid > 0 && !atomic_load(&fork_raw.done)) syscall(SYS_futex, &fork_raw.done, FUTEX_WAIT, 0, 0, 0, 0);
+    pthread_join(t, &status);
+    sayn("a fork before a new thread ran: the child exited with", (long)status);
 }
 
 int main(void) {
@@ -573,6 +692,8 @@ int main(void) {
     test_fork();
     test_many();
     test_raw_clone();
+    test_null_stack();
+    test_fork_before_start();
     say("done\n");
     return 0;
 }

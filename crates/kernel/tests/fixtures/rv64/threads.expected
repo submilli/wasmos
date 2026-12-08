@@ -30,5 +30,8 @@ it shares memory 42
 CLONE_PARENT_SETTID stored the id 1
 CLONE_CHILD_CLEARTID cleared it at exit 1
 clone calls refused with EINVAL 6000
-a thread needs a stack 1
+a thread has to share descriptors 1
+a thread with a null stack started 1
+on its creator's stack pointer 1
+a fork before a new thread ran: the child exited with 0
 done

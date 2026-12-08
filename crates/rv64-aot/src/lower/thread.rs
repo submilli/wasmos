@@ -9,7 +9,8 @@
 //!   to continue at into it, and passes it to `SYS_thread_clone` as `boot`. The page is the
 //!   only memory that is certainly nobody else's: Linux writes nothing to the new stack, and a
 //!   caller may keep its own data right below the stack pointer it passes, as the Go runtime
-//!   does.
+//!   does. It is `MADV_DONTFORK`: a `fork` by another thread before the new one has run
+//!   leaves it out of the child, where no thread would ever unmap it.
 //! - **`__submilli_thread_start(boot)`** is what the kernel calls in the new instance. It loads
 //!   the register file from the page, unmaps it, and enters guest code.
 //!
@@ -33,6 +34,7 @@ pub struct ThreadLayout {
     pub thread_clone: Option<u32>,
     pub mmap: Option<SyscallImport>,
     pub munmap: Option<SyscallImport>,
+    pub madvise: Option<SyscallImport>,
     /// `__rv64_thread_clone`: `clone` for a new thread.
     pub clone_func: u32,
 }
@@ -42,6 +44,7 @@ const CLONE_SETTLS: i64 = 0x8_0000;
 
 const PROT_READ_WRITE: i64 = 3;
 const MAP_PRIVATE_ANONYMOUS: i64 = 0x22;
+const MADV_DONTFORK: i64 = 10;
 /// The lowest value of a failed system call, read as unsigned: `-4095`.
 const FIRST_ERROR: i64 = -4095;
 
@@ -66,7 +69,9 @@ fn reg_offset(base: u32, reg: u8) -> u32 {
 /// address after this one.
 pub fn thread_clone_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
     let threads = layout.threads;
-    let (Some(thread_clone), Some(mmap), Some(munmap)) = (threads.thread_clone, threads.mmap, threads.munmap) else {
+    let (Some(thread_clone), Some(mmap), Some(munmap), Some(madvise)) =
+        (threads.thread_clone, threads.mmap, threads.munmap, threads.madvise)
+    else {
         cx.trap_unreachable();
         return Ok(());
     };
@@ -87,8 +92,17 @@ pub fn thread_clone_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) ->
     cx.return_(&[boot]);
 
     cx.builder.switch_to_block(mapped);
+    // It cannot fail on a private anonymous mapping, and if it did the page would only be
+    // left behind in a child, as before.
+    let dontfork = cx.builder.ins().iconst(I64, MADV_DONTFORK);
+    if call_import(cx, madvise, &[boot, page, dontfork])?.is_none() {
+        return Ok(());
+    }
     let flags = cx.global_get(Layout::x_global(A0))?;
-    let stack = cx.global_get(Layout::x_global(11))?;
+    // A null stack is the creator's stack pointer, as on Linux. The kernel requires one.
+    let given_stack = cx.global_get(Layout::x_global(11))?;
+    let own_stack = cx.global_get(Layout::x_global(SP))?;
+    let stack = cx.builder.ins().select(given_stack, given_stack, own_stack);
     let ptid = cx.global_get(Layout::x_global(12))?;
     let tls = cx.global_get(Layout::x_global(13))?;
     let ctid = cx.global_get(Layout::x_global(14))?;

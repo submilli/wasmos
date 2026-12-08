@@ -82,6 +82,7 @@ struct SyscallImports {
     rt_sigaction: Option<SyscallImport>,
     mmap: Option<SyscallImport>,
     munmap: Option<SyscallImport>,
+    madvise: Option<SyscallImport>,
     thread_clone: Option<u32>,
 }
 
@@ -101,6 +102,7 @@ fn syscall_imports(program: &Program) -> SyscallImports {
         syscalls::nr::RT_SIGRETURN,
         syscalls::nr::MMAP,
         syscalls::nr::MUNMAP,
+        syscalls::nr::MADVISE,
     ];
     let mut numbers: Vec<u32> = sites.values().flatten().copied().chain(always).collect();
     numbers.sort_unstable();
@@ -142,6 +144,7 @@ fn syscall_imports(program: &Program) -> SyscallImports {
         rt_sigaction: imports.get(&syscalls::nr::RT_SIGACTION).copied(),
         mmap: imports.get(&syscalls::nr::MMAP).copied(),
         munmap: imports.get(&syscalls::nr::MUNMAP).copied(),
+        madvise: imports.get(&syscalls::nr::MADVISE).copied(),
         thread_clone,
     }
 }
@@ -203,6 +206,7 @@ pub fn build(program: &Program) -> Envelope {
             thread_clone: linux.thread_clone,
             mmap: linux.mmap,
             munmap: linux.munmap,
+            madvise: linux.madvise,
             clone_func: func_thread_clone,
         },
         vector_func: func_vector,

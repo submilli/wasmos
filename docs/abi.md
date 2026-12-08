@@ -971,7 +971,7 @@ The translated module is an ordinary ABI v2 static image with the header `major 
 
 | | |
 |---|---|
-| Imports | `submilli.memory`, `submilli.__kernel_block`, `submilli.__rv64_vector` ([16.9](#169-vectors)), and `linux.SYS_*` as below. Every module imports `SYS_mprotect`, `SYS_mmap`, `SYS_munmap`, `SYS__syscall`, `SYS_rt_sigaction`, `SYS_rt_sigreturn`, `SYS_sigdeliver`, `SYS_sigfault`, `SYS_thread_clone` and `SYS_clock_gettime` (for the counter CSRs, [12.5](#125-what-rv64-code-sees)), whatever the program calls. No dyncall gates, no `env` imports. |
+| Imports | `submilli.memory`, `submilli.__kernel_block`, `submilli.__rv64_vector` ([16.9](#169-vectors)), and `linux.SYS_*` as below. Every module imports `SYS_mprotect`, `SYS_mmap`, `SYS_munmap`, `SYS_madvise`, `SYS__syscall`, `SYS_rt_sigaction`, `SYS_rt_sigreturn`, `SYS_sigdeliver`, `SYS_sigfault`, `SYS_thread_clone` and `SYS_clock_gettime` (for the counter CSRs, [12.5](#125-what-rv64-code-sees)), whatever the program calls. No dyncall gates, no `env` imports. |
 | Exports | `_start` and `__submilli_thread_start` ([16.8](#168-threads)); `__stack_pointer` (`sp`, `x2`) and `__tls_base` (`tp`, `x4`); the whole register file as mutable globals `rv64.x1`..`rv64.x31`, `rv64.f0`..`rv64.f31`, `rv64.fcsr`, `rv64.pc`, `rv64.reserved_addr`, `rv64.reserved_value`, `rv64.child_sp`, and `rv64.vstate` ([16.9](#169-vectors)). No `__submilli_signal_poll` ([16.6](#166-signals)). |
 | Table | one slot per two bytes of code, holding the function that contains that address, and one slot after them for the address a signal handler returns to |
 | Data | passive segments only, copied in by `_start` |
@@ -992,7 +992,7 @@ Differences a program can observe, beyond those of [section 5.4](#54-differences
 |---|---|
 | `clone` with `CLONE_VM \| CLONE_VFORK` and without `CLONE_THREAD` | creates a process as `fork` does, and the child starts on the stack the call names. The child's memory is a copy: its stores are not seen by the parent, and the parent is not held until the child calls `execve` or `_exit`. musl's `posix_spawn`, `system` and `popen` are built on this call and report the child's failure through a pipe, so they behave as on Linux. |
 | `clone3` | as for a WebAssembly program ([5.4](#54-differences-from-linux)). A call that names a stack for the child fails with `ENOSYS`, so a C library that tries `clone3` first for its `vfork`-style call repeats it with `clone`. |
-| `clone` with `CLONE_THREAD` | makes a thread ([16.8](#168-threads)). The flags must include `CLONE_VM`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` and the stack must not be null, or the call fails with `EINVAL`. Linux accepts a null stack. |
+| `clone` with `CLONE_THREAD` | makes a thread ([16.8](#168-threads)). The flags must include `CLONE_VM`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND`, or the call fails with `EINVAL`. Linux requires only `CLONE_VM` and `CLONE_SIGHAND`, and gives a thread without `CLONE_FS` or `CLONE_FILES` a working directory or descriptor table of its own; the kernel has one of each per process. A null stack is the creator's stack pointer, as on Linux. |
 | `rt_sigaction` | takes riscv64's `struct sigaction` (handler, flags, 8-byte mask; no restorer), which the module converts to and from the kernel's ([10.5](#105-structures-and-constants)). A pointer that is not readable or writable ends the process with `SIGSEGV` where Linux returns `EFAULT`. |
 | `rt_sigreturn` | takes no argument, as on Linux: the frame is the one at `sp` ([16.6](#166-signals)). |
 | `openat`, `openat2`, `fcntl` | take riscv64's open flags and return them from `F_GETFL`; the kernel translates the four that this ABI numbers differently ([12.4](#124-system-calls-from-rv64-code)). The `flags:` of `/proc/<pid>/fdinfo/<fd>` are this ABI's. |
@@ -1073,14 +1073,14 @@ A program makes a thread as it does on Linux: `clone` with `CLONE_THREAD`. Its l
 **What the new thread starts with** is what Linux gives it: every register of the thread that called `clone`, integer and floating-point, except
 
 - `a0`, which is 0;
-- `sp`, which is the stack the call named;
+- `sp`, which is the stack the call named, or the creator's `sp` if that is null;
 - `tp`, which is the call's `tls` argument if `CLONE_SETTLS` is set. Without the flag the thread keeps its creator's `tp`, which is how the Go runtime makes a thread.
 
 It continues at the instruction after the `ecall`, with no vector state, as on Linux ([16.9](#169-vectors)). Nothing is written to the new stack: a caller may leave data below the stack pointer it passes and read it back in the new thread.
 
 **How.** Each thread runs its own instance of the module ([7.2](#72-per-thread-state)), so the register file of the new thread is a different set of globals and the registers travel through memory.
 
-1. The module maps one page with `SYS_mmap` and writes the registers into it:
+1. The module maps one page with `SYS_mmap`, marks it `MADV_DONTFORK` with `SYS_madvise`, and writes the registers into it. A `fork` by another thread before the new one has run leaves the page out of the child, where that thread does not exist.
 
    | Offset | Size | Field |
    |---:|---:|---|
@@ -1090,7 +1090,7 @@ It continues at the instruction after the `ecall`, with no vector state, as on L
    | 288 | 256 | `f0`..`f31` |
    | 544 | 8 | `fcsr` |
 
-2. It calls `SYS_thread_clone(flags, stack, ptid, page, ctid)` with the flags unchanged. The kernel stores the thread id for `CLONE_PARENT_SETTID` and `CLONE_CHILD_SETTID`, and for `CLONE_CHILD_CLEARTID` clears the word and wakes its waiters when the thread exits. If the call fails, the module unmaps the page and `clone` returns the error.
+2. It calls `SYS_thread_clone(flags, stack, ptid, page, ctid)` with the flags unchanged and the new thread's `sp` as the stack. The kernel stores the thread id for `CLONE_PARENT_SETTID` and `CLONE_CHILD_SETTID`, and for `CLONE_CHILD_CLEARTID` clears the word and wakes its waiters when the thread exits. If the call fails, the module unmaps the page and `clone` returns the error.
 3. In the new thread, `__submilli_thread_start(page)` loads the registers, unmaps the page with `SYS_munmap`, and enters guest code. `sp` is not loaded: the kernel has set it.
 
 A thread ends with `exit`, as on Linux. `fork` in a thread works as in the main thread ([16.5](#165-fork)).
@@ -1100,7 +1100,6 @@ A thread ends with `exit`, as on Linux. `fork` in a thread works as in the main 
 Differences from Linux:
 
 - `clone` can fail with `ENOMEM` when the page cannot be mapped.
-- If another thread calls `fork` after `clone` has returned and before the new thread first runs, the page stays mapped in the child process, where that thread does not exist.
 - An `lr` and `sc` with a function call or a loop between them never succeeds. Linux gives no guarantee for such a sequence; on most hardware it succeeds when nothing interferes.
 - Threads of one process do not run in parallel ([section 7](#7-threads)).
 

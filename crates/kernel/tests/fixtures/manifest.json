@@ -476,8 +476,8 @@
     },
     {
       "path": "rv64/threads.elf",
-      "sha256": "7f3457642518dd84862eb3ea5762da96604543b3e4dab831844cd94243ca7503",
-      "size": 23632,
+      "sha256": "b5369506d71813414ca3f549be1a9a0dfb6bdb71491f2d9137776b53a0da06c5",
+      "size": 26080,
       "abi_major": 2,
       "source": "rv64/threads.c",
       "expected": "rv64/threads.expected",
