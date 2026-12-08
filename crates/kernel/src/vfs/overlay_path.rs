@@ -15,7 +15,7 @@ use super::OverlayTmpFs;
 use super::super::inode::{
     Dentry, DentryId, FileContent, Ino, InodeKind, ROOT_DENTRY, ROOT_INO,
 };
-use super::super::path::{read_slice_at, split_parent};
+use super::super::path::split_parent;
 use crate::budget::BudgetedVec;
 
 /// Result of opening or creating a path on [`OverlayTmpFs`].
@@ -190,7 +190,7 @@ impl OverlayTmpFs {
                 InodeKind::File { content } => {
                     let _ = nofollow;
                     if trunc && wants_write {
-                        *content = FileContent::Owned(BudgetedVec::new(budget));
+                        content.truncate_to_zero(&budget)?;
                         node.mtime = now;
                     }
                     Ok(OverlayOpen::Inode { ino, dentry: d_id, created: false })
@@ -249,7 +249,7 @@ impl OverlayTmpFs {
     pub fn read_all(&self, norm_path: &str) -> Result<Vec<u8>, Errno> {
         let ino = self.lookup_ino(norm_path).ok_or(Errno::Enoent)?;
         match &self.inodes.get(&ino).ok_or(Errno::Enoent)?.kind {
-            InodeKind::File { content } => Ok(content.as_slice().to_vec()),
+            InodeKind::File { content } => content.read_all(),
             InodeKind::Dir { .. } => Err(Errno::Eisdir),
             _ => Err(Errno::Einval),
         }
@@ -258,8 +258,7 @@ impl OverlayTmpFs {
     pub fn read_shared(&self, norm_path: &str) -> Result<Arc<[u8]>, Errno> {
         let ino = self.lookup_ino(norm_path).ok_or(Errno::Enoent)?;
         match &self.inodes.get(&ino).ok_or(Errno::Enoent)?.kind {
-            InodeKind::File { content: FileContent::Shared(arc) } => Ok(Arc::clone(arc)),
-            InodeKind::File { content } => Ok(Arc::from(content.as_slice())),
+            InodeKind::File { content } => content.read_shared(),
             InodeKind::Dir { .. } => Err(Errno::Eisdir),
             _ => Err(Errno::Einval),
         }
@@ -268,7 +267,7 @@ impl OverlayTmpFs {
     pub fn read_at(&self, norm_path: &str, offset: u64, max_len: usize) -> Result<Vec<u8>, Errno> {
         let ino = self.lookup_ino(norm_path).ok_or(Errno::Enoent)?;
         match &self.inodes.get(&ino).ok_or(Errno::Enoent)?.kind {
-            InodeKind::File { content } => Ok(read_slice_at(content.as_slice(), offset, max_len)),
+            InodeKind::File { content } => content.read_range(offset, max_len),
             InodeKind::Dir { .. } => Err(Errno::Eisdir),
             _ => Err(Errno::Einval),
         }
@@ -292,7 +291,7 @@ impl OverlayTmpFs {
                 InodeKind::Dir { .. } => Err(Errno::Eisdir),
                 InodeKind::File { content } => {
                     if truncate {
-                        *content = FileContent::Owned(BudgetedVec::new(budget));
+                        content.truncate_to_zero(&budget)?;
                         node.mtime = now;
                     }
                     Ok(())

@@ -109,7 +109,7 @@ impl AddressSpace {
         let mut shared_objects = Vec::new();
         for vma in child_mm.vmas.values() {
             match &vma.backing {
-                VmaBacking::SharedObject { object, offset } => {
+                VmaBacking::SharedObject { object, offset, .. } => {
                     shared_objects.push(ForkSharedObjectVma {
                         start: vma.start,
                         len: vma.len,
@@ -219,6 +219,7 @@ mod tests {
             backing: VmaBacking::SharedObject {
                 object: shm_obj.clone(),
                 offset: P,
+                writable: true,
             },
         });
         assert_eq!(mm.check_invariants(), Ok(()));

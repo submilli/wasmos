@@ -6,10 +6,12 @@
 //! fresh `PROT_NONE` pages over the range with `MAP_FIXED`, which atomically drops the old
 //! content and the access on every Unix (`madvise(MADV_DONTNEED)` does not zero on macOS).
 
+use std::fs::File;
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::fd::FromRawFd;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::ptr::{self, NonNull};
 
 use crate::access::Access;
@@ -141,7 +143,7 @@ pub(super) unsafe fn release(ptr: NonNull<u8>, len: usize) {
 
 /// Platform descriptor backing a [`super::SharedFile`].
 #[derive(Debug)]
-pub(super) struct SharedHandle(OwnedFd);
+pub(super) struct SharedHandle(File);
 
 #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
 pub(super) fn create_unlinked_shm_file_in(base: &std::path::Path) -> io::Result<OwnedFd> {
@@ -223,11 +225,11 @@ pub(super) fn create_shm() -> io::Result<SharedHandle> {
         }
         // SAFETY: `raw >= 0` is a freshly created descriptor owned solely by this caller.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        Ok(SharedHandle(fd))
+        Ok(SharedHandle(File::from(fd)))
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        create_unlinked_shm_file().map(SharedHandle)
+        create_unlinked_shm_file().map(|fd| SharedHandle(File::from(fd)))
     }
 }
 
@@ -279,6 +281,20 @@ pub(super) unsafe fn map_shared(
     } else {
         Err(io::Error::other("mmap(MAP_SHARED | MAP_FIXED) returned a different address"))
     }
+}
+
+pub(super) fn read_shm(handle: &SharedHandle, offset: usize, dst: &mut [u8]) -> io::Result<()> {
+    let off = u64::try_from(offset).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "shared object offset overflows u64")
+    })?;
+    handle.0.read_exact_at(dst, off)
+}
+
+pub(super) fn write_shm(handle: &SharedHandle, offset: usize, src: &[u8]) -> io::Result<()> {
+    let off = u64::try_from(offset).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "shared object offset overflows u64")
+    })?;
+    handle.0.write_all_at(src, off)
 }
 
 #[cfg(test)]

@@ -147,9 +147,12 @@ impl AddressSpace {
             if sharing == VmaSharing::Shared && prot.contains_write() && !*file_writable {
                 return Err(Errno::Eacces);
             }
-        } else if let MmapBackingReq::SharedObject { object, offset } = &req.backing {
+        } else if let MmapBackingReq::SharedObject { object, offset, writable } = &req.backing {
             if sharing != VmaSharing::Shared || !is_page_aligned(*offset) {
                 return Err(Errno::Einval);
+            }
+            if prot.contains_write() && !*writable {
+                return Err(Errno::Eacces);
             }
             if offset
                 .checked_add(aligned_len)
@@ -249,8 +252,8 @@ impl AddressSpace {
                 file_writable,
                 may_have_dirty: plan.sharing == VmaSharing::Shared && plan.prot.contains_write(),
             },
-            MmapBackingReq::SharedObject { object, offset } => {
-                VmaBacking::SharedObject { object, offset }
+            MmapBackingReq::SharedObject { object, offset, writable } => {
+                VmaBacking::SharedObject { object, offset, writable }
             }
         };
         self.insert_and_coalesce(Vma {
@@ -335,12 +338,12 @@ impl AddressSpace {
                 return Err(Errno::Eacces);
             }
             if new_prot.contains_write() && vma.sharing == VmaSharing::Shared {
-                if let VmaBacking::File {
-                    file_writable: false,
-                    ..
-                } = vma.backing
-                {
-                    return Err(Errno::Eacces);
+                match vma.backing {
+                    VmaBacking::File { file_writable: false, .. }
+                    | VmaBacking::SharedObject { writable: false, .. } => {
+                        return Err(Errno::Eacces);
+                    }
+                    _ => {}
                 }
             }
             cur = vma.end().min(end);

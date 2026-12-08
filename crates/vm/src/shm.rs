@@ -48,6 +48,22 @@ impl SharedObjectBacking for HostSharedBacking {
         self.0.grow(len).map_err(|e| shm_errno(&e))
     }
 
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), Errno> {
+        let off = usize::try_from(offset).map_err(|_| Errno::Efault)?;
+        self.0.read_at(off, dst).map_err(|e| shm_errno(&e))
+    }
+
+    fn write_at(&self, offset: u64, src: &[u8]) -> Result<(), Errno> {
+        let off = usize::try_from(offset).map_err(|_| Errno::Efault)?;
+        self.0.write_at(off, src).map_err(|e| shm_errno(&e))
+    }
+
+    fn zero_range(&self, offset: u64, len: u64) -> Result<(), Errno> {
+        let off = usize::try_from(offset).map_err(|_| Errno::Efault)?;
+        let count = usize::try_from(len).map_err(|_| Errno::Efault)?;
+        self.0.zero_range(off, count).map_err(|e| shm_errno(&e))
+    }
+
     fn as_any(&self) -> &(dyn Any + Send + Sync) {
         self
     }

@@ -13,8 +13,10 @@ use wasmos_abi::linux::{
 };
 use wasmos_abi::wire::KStat;
 
+use super::path::read_slice_at;
 use crate::budget::{BudgetedVec, MemoryBudget};
 use crate::event::WaitQueue;
+use crate::mm::SharedObjectRef;
 
 /// Overlay/tmpfs inode identifier.
 pub type Ino = u64;
@@ -37,20 +39,76 @@ const MAX_TELL_CACHE: usize = 128;
 pub(crate) enum FileContent {
     Shared(Arc<[u8]>),
     Owned(BudgetedVec),
+    /// Promoted on the file's first `MAP_SHARED` mapping (`docs/arch.md` §11.5; M6-05).
+    /// `logical_len <= object.size()` always holds; `object` never shrinks (I10).
+    Mapped {
+        object: SharedObjectRef,
+        logical_len: u64,
+    },
 }
 
 impl FileContent {
     #[must_use]
-    pub(crate) fn as_slice(&self) -> &[u8] {
+    pub(crate) fn len_u64(&self) -> u64 {
         match self {
-            Self::Shared(arc) => arc,
-            Self::Owned(vec) => vec.as_slice(),
+            Self::Shared(arc) => u64::try_from(arc.len()).unwrap_or(u64::MAX),
+            Self::Owned(vec) => u64::try_from(vec.len()).unwrap_or(u64::MAX),
+            Self::Mapped { logical_len, .. } => *logical_len,
         }
     }
 
-    #[must_use]
-    pub(crate) fn len(&self) -> usize {
-        self.as_slice().len()
+    pub(crate) fn read_range(&self, offset: u64, max_len: usize) -> Result<Vec<u8>, Errno> {
+        match self {
+            Self::Shared(arc) => Ok(read_slice_at(arc, offset, max_len)),
+            Self::Owned(vec) => Ok(read_slice_at(vec.as_slice(), offset, max_len)),
+            Self::Mapped { object, logical_len } => {
+                if offset >= *logical_len || max_len == 0 {
+                    return Ok(Vec::new());
+                }
+                let avail = logical_len.saturating_sub(offset);
+                let take = usize::try_from(avail).unwrap_or(usize::MAX).min(max_len);
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(take).map_err(|_| Errno::Enomem)?;
+                buf.resize(take, 0);
+                object.read_at(offset, &mut buf)?;
+                Ok(buf)
+            }
+        }
+    }
+
+    pub(crate) fn read_all(&self) -> Result<Vec<u8>, Errno> {
+        match self {
+            Self::Shared(arc) => Ok(arc.to_vec()),
+            Self::Owned(vec) => Ok(vec.as_slice().to_vec()),
+            Self::Mapped { logical_len, .. } => {
+                let len = usize::try_from(*logical_len).map_err(|_| Errno::Enomem)?;
+                self.read_range(0, len)
+            }
+        }
+    }
+
+    pub(crate) fn read_shared(&self) -> Result<Arc<[u8]>, Errno> {
+        match self {
+            Self::Shared(arc) => Ok(Arc::clone(arc)),
+            Self::Owned(vec) => Ok(Arc::from(vec.as_slice())),
+            Self::Mapped { .. } => self.read_all().map(Arc::from),
+        }
+    }
+
+    pub(crate) fn truncate_to_zero(&mut self, budget: &Arc<MemoryBudget>) -> Result<(), Errno> {
+        match self {
+            Self::Shared(_) | Self::Owned(_) => {
+                *self = Self::Owned(BudgetedVec::new(Arc::clone(budget)));
+                Ok(())
+            }
+            Self::Mapped { object, logical_len } => {
+                if *logical_len > 0 {
+                    object.zero_range(0, *logical_len)?;
+                    *logical_len = 0;
+                }
+                Ok(())
+            }
+        }
     }
 
     pub(crate) fn make_owned(&mut self, budget: &Arc<MemoryBudget>) -> Result<&mut BudgetedVec, Errno> {
@@ -61,7 +119,7 @@ impl FileContent {
         }
         match self {
             Self::Owned(bv) => Ok(bv),
-            Self::Shared(_) => Err(Errno::Eio),
+            Self::Shared(_) | Self::Mapped { .. } => Err(Errno::Eio),
         }
     }
 }
@@ -255,9 +313,7 @@ impl Inode {
     pub(crate) fn to_kstat(&self) -> KStat {
         let (mode_bits, size) = match &self.kind {
             InodeKind::Dir { .. } => (S_IFDIR | self.mode, 4096_u64),
-            InodeKind::File { content } => {
-                (S_IFREG | self.mode, u64::try_from(content.len()).unwrap_or(0))
-            }
+            InodeKind::File { content } => (S_IFREG | self.mode, content.len_u64()),
             InodeKind::Symlink { target } => {
                 (S_IFLNK | 0o777, u64::try_from(target.len()).unwrap_or(0))
             }

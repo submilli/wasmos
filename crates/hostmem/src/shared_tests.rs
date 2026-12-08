@@ -299,3 +299,52 @@ fn map_and_unmap_shared_validate_every_range_and_page_state() {
     assert_eq!(r.shared_bytes(), PAGE);
     assert_table_matches_host(&r);
 }
+
+#[cfg(unix)]
+#[test]
+fn shared_object_read_write_zero_stay_coherent_with_mapped_reservations() {
+    let obj = shared_object(2 * PAGE);
+    let r = reserve(4);
+    ok(r.map_shared(PAGE, 2 * PAGE, &obj, 0, Access::ReadWrite));
+
+    // 1. Out-of-range checks refuse before touching the host.
+    let mut small = [0_u8; 8];
+    assert!(matches!(
+        obj.read_at(2 * PAGE, &mut small),
+        Err(HostMemError::ObjectOutOfRange { size, .. }) if size == 2 * PAGE
+    ));
+    assert!(matches!(
+        obj.write_at(2 * PAGE - 4, &[1_u8; 8]),
+        Err(HostMemError::ObjectOutOfRange { size, .. }) if size == 2 * PAGE
+    ));
+    assert!(matches!(
+        obj.zero_range(usize::MAX, 1),
+        Err(HostMemError::ObjectOutOfRange { size, .. }) if size == 2 * PAGE
+    ));
+    ok(obj.read_at(2 * PAGE, &mut []));
+    ok(obj.write_at(2 * PAGE, &[]));
+    ok(obj.zero_range(2 * PAGE, 0));
+
+    // 2. Write via SharedObject::write_at -> immediately visible through mapped Reservation.
+    let msg = b"hello from pread/pwrite page cache!";
+    ok(obj.write_at(13, msg));
+    let mut from_map = vec![0_u8; msg.len()];
+    ok(r.read_into(PAGE + 13, &mut from_map));
+    assert_eq!(from_map.as_slice(), msg);
+
+    // 3. Write through mapped Reservation -> immediately visible via SharedObject::read_at.
+    let mapped_msg = b"mutated via mmap alias across page boundary!";
+    ok(r.write_from(2 * PAGE - 10, mapped_msg));
+    let mut from_obj = vec![0_u8; mapped_msg.len()];
+    ok(obj.read_at(PAGE - 10, &mut from_obj));
+    assert_eq!(from_obj.as_slice(), mapped_msg);
+
+    // 4. zero_range spans >16 KiB chunk boundary and immediately zeroes the mapped alias.
+    ok(r.write_from(PAGE + 20_000, &[0xAB_u8; 16]));
+    ok(obj.zero_range(10, 24_000));
+    let mut after_zero = vec![0xFF_u8; 32];
+    ok(r.read_into(PAGE + 13, &mut after_zero));
+    assert!(after_zero.iter().all(|&b| b == 0));
+    ok(r.read_into(PAGE + 20_000, &mut after_zero[..16]));
+    assert!(after_zero[..16].iter().all(|&b| b == 0));
+}

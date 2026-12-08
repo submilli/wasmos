@@ -24,6 +24,7 @@ mod ino_ops;
 mod path_ops;
 #[path = "overlay_rename.rs"]
 mod rename;
+pub use ino_ops::InodeSharedInfo;
 pub use path_ops::OverlayOpen;
 pub use rename::{RenameMode, Renamed};
 

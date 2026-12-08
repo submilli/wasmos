@@ -384,7 +384,7 @@ impl AddressSpace {
                     return Err(format!("File valid_len {valid_len} > vma.len {}", vma.len));
                 }
             }
-            if let VmaBacking::SharedObject { object, offset } = &vma.backing {
+            if let VmaBacking::SharedObject { object, offset, .. } = &vma.backing {
                 if vma.sharing != VmaSharing::Shared
                     || !is_page_aligned(*offset)
                     || offset
@@ -438,9 +438,10 @@ fn slice_backing_for_mremap(
     match backing {
         VmaBacking::Anonymous => VmaBacking::Anonymous,
         VmaBacking::Kernel(k) => VmaBacking::Kernel(*k),
-        VmaBacking::SharedObject { object, offset } => VmaBacking::SharedObject {
+        VmaBacking::SharedObject { object, offset, writable } => VmaBacking::SharedObject {
             object: object.clone(),
             offset: offset.saturating_add(rel_off),
+            writable: *writable,
         },
         VmaBacking::File {
             ino,

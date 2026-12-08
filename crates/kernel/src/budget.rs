@@ -395,6 +395,19 @@ impl BudgetedVec {
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.buf
     }
+
+    /// Bytes currently charged against [`MemoryBudget`] by this vector.
+    #[must_use]
+    pub const fn charged_bytes(&self) -> u64 {
+        self.guard.bytes()
+    }
+
+    /// Drops the backing `Vec<u8>` while transferring its [`BudgetGuard`] lease intact.
+    #[must_use]
+    pub fn into_guard(self) -> BudgetGuard {
+        drop(self.buf);
+        self.guard
+    }
 }
 
 #[cfg(test)]

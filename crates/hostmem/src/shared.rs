@@ -142,6 +142,72 @@ impl SharedObject {
         Ok(())
     }
 
+    /// Reads `[offset, offset + dst.len())` directly from this shared object's backing pages,
+    /// staying coherent with every live [`crate::Reservation::map_shared`] alias.
+    pub fn read_at(&self, offset: usize, dst: &mut [u8]) -> Result<(), HostMemError> {
+        let file = self.lock_file();
+        let size = file.len();
+        if offset.checked_add(dst.len()).is_none_or(|end| end > size) {
+            return Err(HostMemError::ObjectOutOfRange {
+                offset,
+                len: dst.len(),
+                size,
+            });
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        file.read_at(offset, dst).map_err(|source| HostMemError::Host {
+            op: "shm_read",
+            source,
+        })
+    }
+
+    /// Writes `src` directly into `[offset, offset + src.len())` of this shared object's backing
+    /// pages, staying coherent with every live [`crate::Reservation::map_shared`] alias.
+    pub fn write_at(&self, offset: usize, src: &[u8]) -> Result<(), HostMemError> {
+        let file = self.lock_file();
+        let size = file.len();
+        if offset.checked_add(src.len()).is_none_or(|end| end > size) {
+            return Err(HostMemError::ObjectOutOfRange {
+                offset,
+                len: src.len(),
+                size,
+            });
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        file.write_at(offset, src).map_err(|source| HostMemError::Host {
+            op: "shm_write",
+            source,
+        })
+    }
+
+    /// Zeroes `[offset, offset + len)` in this shared object's backing pages without shrinking it
+    /// (used for logical truncation and sparse holes; `docs/arch.md` I10, §11.4).
+    pub fn zero_range(&self, offset: usize, len: usize) -> Result<(), HostMemError> {
+        const ZEROS: [u8; 16_384] = [0_u8; 16_384];
+        let file = self.lock_file();
+        let size = file.len();
+        if offset.checked_add(len).is_none_or(|end| end > size) {
+            return Err(HostMemError::ObjectOutOfRange { offset, len, size });
+        }
+        let mut cur = offset;
+        let mut rem = len;
+        while rem > 0 {
+            let step = rem.min(ZEROS.len());
+            let chunk = ZEROS.get(..step).unwrap_or(&[]);
+            file.write_at(cur, chunk).map_err(|source| HostMemError::Host {
+                op: "shm_zero",
+                source,
+            })?;
+            cur = cur.saturating_add(step);
+            rem = rem.saturating_sub(step);
+        }
+        Ok(())
+    }
+
     pub(crate) fn lock_file(&self) -> MutexGuard<'_, SharedFile> {
         self.inner.file.lock().unwrap_or_else(PoisonError::into_inner)
     }

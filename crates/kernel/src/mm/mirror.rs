@@ -90,7 +90,7 @@ impl AddressSpace {
         if let Some(vma) = self.vma_at(cur) {
             let end = vma.end().min(limit);
             return match &vma.backing {
-                VmaBacking::SharedObject { object, offset } => (
+                VmaBacking::SharedObject { object, offset, .. } => (
                     Span::MappedShared {
                         prot: vma.prot,
                         object,

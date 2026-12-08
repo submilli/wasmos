@@ -188,10 +188,13 @@ pub enum VmaBacking {
         may_have_dirty: bool,
     },
     /// Shared memory object backing (`MAP_SHARED | MAP_ANONYMOUS`, `shm`, mapped tmpfs files;
-    /// `docs/arch.md` §11.1, §11.4).
+    /// `docs/arch.md` §11.1, §11.4, §11.5).
     SharedObject {
         object: SharedObjectRef,
         offset: u64,
+        /// Whether the underlying mapping may be made writable (`true` for anonymous shared
+        /// objects and `O_RDWR` file descriptors; `false` for `O_RDONLY` `MAP_SHARED` files).
+        writable: bool,
     },
     /// Kernel-managed mapping (image, auxv, kernel block / frame buffer, dynamic-linker memory).
     Kernel(KernelVmaKind),
@@ -266,14 +269,16 @@ impl Vma {
         let (left_backing, right_backing) = match self.backing {
             VmaBacking::Anonymous => (VmaBacking::Anonymous, VmaBacking::Anonymous),
             VmaBacking::Kernel(k) => (VmaBacking::Kernel(k), VmaBacking::Kernel(k)),
-            VmaBacking::SharedObject { object, offset } => (
+            VmaBacking::SharedObject { object, offset, writable } => (
                 VmaBacking::SharedObject {
                     object: object.clone(),
                     offset,
+                    writable,
                 },
                 VmaBacking::SharedObject {
                     object,
                     offset: offset.saturating_add(left_len),
+                    writable,
                 },
             ),
             VmaBacking::File { ino, path, offset, valid_len, file_writable, may_have_dirty } => (
@@ -316,9 +321,9 @@ impl Vma {
             (VmaBacking::Anonymous, VmaBacking::Anonymous)
             | (VmaBacking::Kernel(KernelVmaKind::Image), VmaBacking::Kernel(KernelVmaKind::Image)) => true,
             (
-                VmaBacking::SharedObject { object: o1, offset: off1 },
-                VmaBacking::SharedObject { object: o2, offset: off2 },
-            ) => o1.id() == o2.id() && off1.checked_add(self.len) == Some(*off2),
+                VmaBacking::SharedObject { object: o1, offset: off1, writable: w1 },
+                VmaBacking::SharedObject { object: o2, offset: off2, writable: w2 },
+            ) => o1.id() == o2.id() && w1 == w2 && off1.checked_add(self.len) == Some(*off2),
             (
                 VmaBacking::File { ino: i1, path: p1, offset: o1, valid_len: vl1, file_writable: w1, may_have_dirty: d1 },
                 VmaBacking::File { ino: i2, path: p2, offset: o2, file_writable: w2, may_have_dirty: d2, .. },
@@ -401,6 +406,7 @@ pub enum MmapBackingReq {
     SharedObject {
         object: SharedObjectRef,
         offset: u64,
+        writable: bool,
     },
 }
 

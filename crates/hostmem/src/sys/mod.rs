@@ -205,6 +205,30 @@ impl SharedFile {
         Ok(())
     }
 
+    /// Reads `[offset, offset + dst.len())` directly from the backing object's page cache.
+    pub(crate) fn read_at(&self, offset: usize, dst: &mut [u8]) -> io::Result<()> {
+        match offset.checked_add(dst.len()) {
+            Some(end) if end <= self.len => {}
+            _ => return Err(invalid("read range is outside the shared object")),
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        imp::read_shm(&self.handle, offset, dst)
+    }
+
+    /// Writes `src` directly into `[offset, offset + src.len())` of the backing object's page cache.
+    pub(crate) fn write_at(&self, offset: usize, src: &[u8]) -> io::Result<()> {
+        match offset.checked_add(src.len()) {
+            Some(end) if end <= self.len => {}
+            _ => return Err(invalid("write range is outside the shared object")),
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        imp::write_shm(&self.handle, offset, src)
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn raw_fd(&self) -> libc::c_int {
         imp::raw_shm_fd(&self.handle)

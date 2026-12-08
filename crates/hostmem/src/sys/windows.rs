@@ -118,6 +118,14 @@ pub(super) fn grow_shm(_handle: &SharedHandle, _len: usize) -> io::Result<()> {
     Err(shm_unsupported())
 }
 
+pub(super) fn read_shm(_handle: &SharedHandle, _offset: usize, _dst: &mut [u8]) -> io::Result<()> {
+    Err(shm_unsupported())
+}
+
+pub(super) fn write_shm(_handle: &SharedHandle, _offset: usize, _src: &[u8]) -> io::Result<()> {
+    Err(shm_unsupported())
+}
+
 /// # Safety
 ///
 /// Same preconditions as the Unix backend; always fails with `Unsupported` on Windows.

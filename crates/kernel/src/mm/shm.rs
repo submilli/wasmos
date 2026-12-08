@@ -1,14 +1,17 @@
 //! Engine-free shared memory object model (`SharedMemObject`, `SharedObjectRef`,
 //! `SharedObjectTable`) and capability traits (`SharedObjectBacking`, `SharedMemProvider`)
-//! (`docs/arch.md` I7, I10, §6.3, §11.1, §11.4; `docs/arch-plan.md` M6-03).
+//! (`docs/arch.md` I7, I10, §6.3, §11.1, §11.4, §11.5; `docs/arch-plan.md` M6-03, M6-05).
 //!
 //! Each [`SharedMemObject`] owns one host backing object (created via [`SharedMemProvider`]) and
 //! one RAII [`BudgetGuard`] charged once at creation and extended monotonically on growth — never
-//! per mapping. VMAs hold [`SharedObjectRef`] (`Arc<SharedMemObject>`), so `fork`, VMA splitting,
-//! `munmap`, `execve`, and process exit maintain reference counts automatically and release the
-//! budget charge and host object as soon as the last reference drops.
+//! per mapping. VMAs and mapped tmpfs inodes hold [`SharedObjectRef`] (`Arc<SharedMemObject>`), so
+//! `fork`, VMA splitting, `munmap`, `unlink`, `execve`, and process exit maintain reference counts
+//! automatically and release the budget charge and host object as soon as the last reference drops.
 
 #![forbid(unsafe_code)]
+
+#[path = "shm_mem.rs"]
+mod shm_mem;
 
 use std::any::Any;
 use std::fmt;
@@ -17,11 +20,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use wasmos_abi::Errno;
 
+pub use self::shm_mem::{InMemorySharedBacking, InMemorySharedProvider};
 use super::{MmChargeError, is_page_aligned};
 use crate::budget::{BudgetGuard, MemoryBudget};
 
 /// Opaque host-backed shared memory object created by a [`SharedMemProvider`]
-/// (`docs/arch.md` §11.1, §11.2, §11.4).
+/// (`docs/arch.md` §11.1, §11.2, §11.4, §11.5).
 ///
 /// Implementations must enforce Invariant I10: [`Self::grow`] must never shrink the backing.
 pub trait SharedObjectBacking: Send + Sync + fmt::Debug {
@@ -30,6 +34,15 @@ pub trait SharedObjectBacking: Send + Sync + fmt::Debug {
 
     /// Monotonically grows the backing to `new_size` bytes (zero-filled). Refuses shrinking.
     fn grow(&self, new_size: u64) -> Result<(), Errno>;
+
+    /// Reads `[offset, offset + dst.len())` directly from the backing pages (coherent with aliases).
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), Errno>;
+
+    /// Writes `src` directly into `[offset, offset + src.len())` of the backing pages.
+    fn write_at(&self, offset: u64, src: &[u8]) -> Result<(), Errno>;
+
+    /// Zeroes `[offset, offset + len)` in the backing pages without shrinking it.
+    fn zero_range(&self, offset: u64, len: u64) -> Result<(), Errno>;
 
     /// Downcast hook allowing the VM layer (`ProcMem`) to recover `wasmos_hostmem::SharedObject`
     /// without `wasmos-kernel` depending on `wasmos-hostmem`.
@@ -40,106 +53,6 @@ pub trait SharedObjectBacking: Send + Sync + fmt::Debug {
 pub trait SharedMemProvider: Send + Sync {
     /// Creates a zero-filled shared backing object of `size` bytes.
     fn create(&self, size: u64) -> Result<Arc<dyn SharedObjectBacking>, Errno>;
-}
-
-/// Pure-Rust in-memory [`SharedObjectBacking`] for Wasmtime-free `wasmos-kernel` unit tests.
-#[derive(Debug)]
-pub struct InMemorySharedBacking {
-    data: Mutex<Vec<u8>>,
-}
-
-impl InMemorySharedBacking {
-    /// Creates a zero-filled in-memory backing of `size` bytes.
-    pub fn new(size: u64) -> Result<Self, Errno> {
-        if !is_page_aligned(size) {
-            return Err(Errno::Einval);
-        }
-        let len = usize::try_from(size).map_err(|_| Errno::Enomem)?;
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(len).map_err(|_| Errno::Enomem)?;
-        buf.resize(len, 0);
-        Ok(Self { data: Mutex::new(buf) })
-    }
-
-    /// Reads `[offset, offset + dst.len())` into `dst`, or returns `Errno::Efault` if out of range.
-    pub fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), Errno> {
-        let guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-        let start = usize::try_from(offset).map_err(|_| Errno::Efault)?;
-        let end = start.checked_add(dst.len()).ok_or(Errno::Efault)?;
-        let src = guard.get(start..end).ok_or(Errno::Efault)?;
-        dst.copy_from_slice(src);
-        Ok(())
-    }
-
-    /// Writes `src` into `[offset, offset + src.len())`, or returns `Errno::Efault` if out of range.
-    pub fn write_at(&self, offset: u64, src: &[u8]) -> Result<(), Errno> {
-        let mut guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-        let start = usize::try_from(offset).map_err(|_| Errno::Efault)?;
-        let end = start.checked_add(src.len()).ok_or(Errno::Efault)?;
-        let dst = guard.get_mut(start..end).ok_or(Errno::Efault)?;
-        dst.copy_from_slice(src);
-        Ok(())
-    }
-
-    /// Atomically (under the backing mutex) compares and exchanges a 4-byte little-endian word.
-    pub fn cmpxchg_u32(
-        &self,
-        offset: u64,
-        expected: u32,
-        desired: u32,
-    ) -> Result<Result<u32, u32>, Errno> {
-        let mut guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-        let start = usize::try_from(offset).map_err(|_| Errno::Efault)?;
-        let end = start.checked_add(4).ok_or(Errno::Efault)?;
-        let slot = guard.get_mut(start..end).ok_or(Errno::Efault)?;
-        let mut bytes = [0_u8; 4];
-        bytes.copy_from_slice(slot);
-        let actual = u32::from_le_bytes(bytes);
-        if actual == expected {
-            slot.copy_from_slice(&desired.to_le_bytes());
-            Ok(Ok(actual))
-        } else {
-            Ok(Err(actual))
-        }
-    }
-}
-
-impl SharedObjectBacking for InMemorySharedBacking {
-    fn size(&self) -> u64 {
-        let guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-        u64::try_from(guard.len()).unwrap_or(u64::MAX)
-    }
-
-    fn grow(&self, new_size: u64) -> Result<(), Errno> {
-        if !is_page_aligned(new_size) {
-            return Err(Errno::Einval);
-        }
-        let target = usize::try_from(new_size).map_err(|_| Errno::Enomem)?;
-        let mut guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-        if target < guard.len() {
-            return Err(Errno::Einval);
-        }
-        if target > guard.len() {
-            let add = target.saturating_sub(guard.len());
-            guard.try_reserve_exact(add).map_err(|_| Errno::Enomem)?;
-            guard.resize(target, 0);
-        }
-        Ok(())
-    }
-
-    fn as_any(&self) -> &(dyn Any + Send + Sync) {
-        self
-    }
-}
-
-/// Pure-Rust [`SharedMemProvider`] backed by [`InMemorySharedBacking`], used in engine-free tests.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct InMemorySharedProvider;
-
-impl SharedMemProvider for InMemorySharedProvider {
-    fn create(&self, size: u64) -> Result<Arc<dyn SharedObjectBacking>, Errno> {
-        Ok(Arc::new(InMemorySharedBacking::new(size)?))
-    }
 }
 
 /// Failure returned when creating or growing a [`SharedMemObject`].
@@ -157,7 +70,7 @@ struct SharedObjectAccounting {
     live_counter: Option<Arc<AtomicU64>>,
 }
 
-/// Kernel-owned shared memory object (`docs/arch.md` §11.1, §11.4).
+/// Kernel-owned shared memory object (`docs/arch.md` §11.1, §11.4, §11.5).
 ///
 /// Charged once to [`MemoryBudget`] at creation (and on monotonic growth), never per mapping.
 pub struct SharedMemObject {
@@ -222,8 +135,23 @@ impl SharedMemObject {
             .charged_size
     }
 
-    /// Monotonically grows this object to at least `new_size` bytes, charging the delta to
-    /// `budget` before asking the backing to grow (`docs/arch.md` I7, I10, §6.3, §11.4).
+    /// Reads `[offset, offset + dst.len())` directly from the underlying backing pages.
+    pub fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), Errno> {
+        self.backing.read_at(offset, dst)
+    }
+
+    /// Writes `src` directly into `[offset, offset + src.len())` of the underlying backing pages.
+    pub fn write_at(&self, offset: u64, src: &[u8]) -> Result<(), Errno> {
+        self.backing.write_at(offset, src)
+    }
+
+    /// Zeroes `[offset, offset + len)` in the underlying backing pages without shrinking it.
+    pub fn zero_range(&self, offset: u64, len: u64) -> Result<(), Errno> {
+        self.backing.zero_range(offset, len)
+    }
+
+    /// Monotonically grows this object to at least `new_size` bytes under the commit-accounting
+    /// `OomPolicy` (`mmap`/`mremap`; `docs/arch.md` I7, I10, §6.3, §6.4, §11.4).
     pub fn grow(
         &self,
         new_size: u64,
@@ -259,9 +187,44 @@ impl SharedMemObject {
         }
         Ok(())
     }
+
+    /// Monotonically grows this object to at least `new_size` bytes using stored-data reservation
+    /// (`MemoryBudget::try_reserve`, which never triggers `OomPolicy::KillOs`; `docs/arch.md` §6.4).
+    pub fn grow_stored(
+        &self,
+        new_size: u64,
+        budget: Option<&Arc<MemoryBudget>>,
+    ) -> Result<(), Errno> {
+        if !is_page_aligned(new_size) {
+            return Err(Errno::Einval);
+        }
+        let mut acc = self.accounting.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = self.backing.size();
+        if new_size <= current {
+            return Ok(());
+        }
+        let delta = new_size.saturating_sub(current);
+        let delta_guard = match (&acc.guard, budget) {
+            (Some(_), Some(b)) => Some(b.try_reserve(delta)?),
+            _ => None,
+        };
+        if let Err(e) = self.backing.grow(new_size) {
+            drop(delta_guard);
+            return Err(e);
+        }
+        if let (Some(existing), Some(added)) = (&mut acc.guard, delta_guard) {
+            existing.absorb(added);
+            acc.charged_size = acc.charged_size.saturating_add(delta);
+            if let Some(counter) = &acc.live_counter {
+                counter.fetch_add(delta, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Reference-counted handle to a [`SharedMemObject`] stored in [`super::VmaBacking::SharedObject`].
+/// Reference-counted handle to a [`SharedMemObject`] stored in [`super::VmaBacking::SharedObject`]
+/// and [`crate::vfs::inode::FileContent::Mapped`].
 ///
 /// Cloning is O(1); dropping the last handle automatically frees both the [`BudgetGuard`] and the
 /// host backing object.
@@ -316,13 +279,28 @@ impl SharedObjectRef {
         self.0.charged_bytes()
     }
 
-    /// Current strong reference count (number of live VMAs / handles referencing this object).
+    /// Current strong reference count (number of live VMAs / inodes referencing this object).
     #[must_use]
     pub fn ref_count(&self) -> usize {
         Arc::strong_count(&self.0)
     }
 
-    /// Monotonically grows the underlying shared object to at least `new_size` bytes.
+    /// Reads `[offset, offset + dst.len())` directly from the underlying backing pages.
+    pub fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), Errno> {
+        self.0.read_at(offset, dst)
+    }
+
+    /// Writes `src` directly into `[offset, offset + src.len())` of the underlying backing pages.
+    pub fn write_at(&self, offset: u64, src: &[u8]) -> Result<(), Errno> {
+        self.0.write_at(offset, src)
+    }
+
+    /// Zeroes `[offset, offset + len)` in the underlying backing pages without shrinking it.
+    pub fn zero_range(&self, offset: u64, len: u64) -> Result<(), Errno> {
+        self.0.zero_range(offset, len)
+    }
+
+    /// Monotonically grows the underlying shared object under commit accounting (`mmap`/`mremap`).
     pub fn grow(
         &self,
         new_size: u64,
@@ -332,13 +310,20 @@ impl SharedObjectRef {
         self.0.grow(new_size, budget, request_total_bytes)
     }
 
+    /// Monotonically grows the underlying shared object under stored-data reservation (`write`/`truncate`).
+    pub fn grow_stored(
+        &self,
+        new_size: u64,
+        budget: Option<&Arc<MemoryBudget>>,
+    ) -> Result<(), Errno> {
+        self.0.grow_stored(new_size, budget)
+    }
+
     /// Builds an uncharged in-memory [`SharedObjectRef`] for unit tests of [`super::AddressSpace`].
     #[cfg(test)]
     pub(crate) fn for_test(id: u64, size: u64) -> Self {
         let backing = Arc::new(
-            InMemorySharedBacking::new(size).unwrap_or_else(|_| InMemorySharedBacking {
-                data: Mutex::new(Vec::new()),
-            }),
+            InMemorySharedBacking::new(size).unwrap_or_else(|_| InMemorySharedBacking::empty()),
         );
         Self(Arc::new(SharedMemObject {
             id,
@@ -355,7 +340,7 @@ impl SharedObjectRef {
 /// Per-OS shared-object factory and live-byte counter owned by [`crate::state::KernelState`].
 ///
 /// Holds no strong references to created objects so objects reclaim immediately when their last
-/// VMA or descriptor drops.
+/// VMA or inode drops.
 pub struct SharedObjectTable {
     provider: Arc<dyn SharedMemProvider>,
     next_id: AtomicU64,
@@ -366,6 +351,16 @@ impl Default for SharedObjectTable {
     fn default() -> Self {
         Self::in_memory()
     }
+}
+
+/// Prepared host backing and delta budget lease for promoting a tmpfs file into a
+/// [`SharedMemObject`] without double-charging its existing [`crate::budget::BudgetedVec`]
+/// (`docs/arch.md` I7, §6.3, §11.5). Dropping without calling
+/// [`SharedObjectTable::finish_file_promotion`] releases the delta charge cleanly.
+pub struct PendingFilePromotion {
+    size: u64,
+    backing: Arc<dyn SharedObjectBacking>,
+    guard: BudgetGuard,
 }
 
 impl SharedObjectTable {
@@ -416,14 +411,82 @@ impl SharedObjectTable {
                 return Err(SharedObjectError::Host(e));
             }
         };
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (charged_size, live_counter) = if guard.is_some() {
-            self.live_bytes.fetch_add(size, Ordering::Release);
-            (size, Some(Arc::clone(&self.live_bytes)))
+        Ok(self.wrap_backing(size, backing, guard))
+    }
+
+    /// Phase 1 of tmpfs file promotion: charges only `size - existing_charged`, allocates the host
+    /// backing object, and copies `initial_bytes` into offset `0`. Any failure leaves the caller's
+    /// existing file content untouched.
+    pub fn prepare_file_promotion(
+        &self,
+        size: u64,
+        initial_bytes: &[u8],
+        existing_charged: u64,
+        budget: &Arc<MemoryBudget>,
+        commit_policy: bool,
+        request_total_bytes: u64,
+    ) -> Result<PendingFilePromotion, SharedObjectError> {
+        let init_len =
+            u64::try_from(initial_bytes.len()).map_err(|_| SharedObjectError::Host(Errno::Enomem))?;
+        if size == 0 || !is_page_aligned(size) || init_len > size {
+            return Err(SharedObjectError::Host(Errno::Einval));
+        }
+        let delta = size.saturating_sub(existing_charged);
+        let guard = if commit_policy {
+            budget
+                .try_charge_commit(delta, request_total_bytes.max(size))
+                .map_err(|ce| SharedObjectError::Charge(MmChargeError::Budget(ce)))?
         } else {
+            budget
+                .try_reserve(delta)
+                .map_err(SharedObjectError::Host)?
+        };
+        let backing = match self.provider.create(size) {
+            Ok(b) => b,
+            Err(e) => {
+                drop(guard);
+                return Err(SharedObjectError::Host(e));
+            }
+        };
+        if !initial_bytes.is_empty() {
+            if let Err(e) = backing.write_at(0, initial_bytes) {
+                drop(guard);
+                return Err(SharedObjectError::Host(e));
+            }
+        }
+        Ok(PendingFilePromotion { size, backing, guard })
+    }
+
+    /// Phase 2 (infallible) of tmpfs file promotion: absorbs the file's previous [`BudgetGuard`]
+    /// (if any) into `pending` and wraps the backing into a [`SharedObjectRef`].
+    #[must_use]
+    pub fn finish_file_promotion(
+        &self,
+        mut pending: PendingFilePromotion,
+        prev_guard: Option<BudgetGuard>,
+    ) -> SharedObjectRef {
+        if let Some(prev) = prev_guard {
+            pending.guard.absorb(prev);
+        }
+        self.wrap_backing(pending.size, pending.backing, Some(pending.guard))
+    }
+
+    fn wrap_backing(
+        &self,
+        size: u64,
+        backing: Arc<dyn SharedObjectBacking>,
+        guard: Option<BudgetGuard>,
+    ) -> SharedObjectRef {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (charged_size, live_counter) = if let Some(g) = &guard {
+            let charged = g.bytes();
+            self.live_bytes.fetch_add(charged, Ordering::Release);
+            (charged, Some(Arc::clone(&self.live_bytes)))
+        } else {
+            let _ = size;
             (0, None)
         };
-        Ok(SharedObjectRef(Arc::new(SharedMemObject {
+        SharedObjectRef(Arc::new(SharedMemObject {
             id,
             backing,
             accounting: Mutex::new(SharedObjectAccounting {
@@ -431,6 +494,6 @@ impl SharedObjectTable {
                 guard,
                 live_counter,
             }),
-        })))
+        }))
     }
 }

@@ -79,7 +79,7 @@ pub use self::inode::{
 };
 pub use self::locks::{ExternalLockTable, VfsLockKey};
 pub use self::mounts::MountEntry;
-pub use self::overlay::{OverlayOpen, OverlayTmpFs, RenameMode, Renamed};
+pub use self::overlay::{InodeSharedInfo, OverlayOpen, OverlayTmpFs, RenameMode, Renamed};
 pub use self::path::{MAX_SYMLINKS, join_clean, normalize_lexical, split_parent};
 pub use self::sysfs::{CPU_MAX_PERIOD_US, SysFs};
 use crate::budget::MemoryBudget;

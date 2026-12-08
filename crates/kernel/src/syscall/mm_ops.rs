@@ -352,7 +352,7 @@ pub fn sys_mremap(
         Err(e) => return SyscallOutcome::err(e),
     };
 
-    if let VmaBacking::SharedObject { object, offset } = &plan.new_vma.backing {
+    if let VmaBacking::SharedObject { object, offset, .. } = &plan.new_vma.backing {
         let obj = object.clone();
         let obj_offset = *offset;
         return super::mm_shared::sys_mremap_shared_object(ctx, pid, plan, charge, obj, obj_offset);

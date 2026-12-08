@@ -6,8 +6,9 @@ use wasmos_abi::Errno;
 use wasmos_abi::wire::KStat;
 
 use super::inode::{DentryId, DirCursorState, Ino};
-use super::overlay::OverlayOpen;
+use super::overlay::{InodeSharedInfo, OverlayOpen};
 use super::{Vfs, check_ro_synth_write, is_ro_synth_path};
+use crate::mm::{SharedObjectError, SharedObjectRef, SharedObjectTable};
 
 impl Vfs {
     /// Whether `norm_path` lives on the root overlay/tmpfs rather than `/proc`, `/sys`, `/dev`
@@ -63,6 +64,30 @@ impl Vfs {
 
     pub fn stat_inode(&self, ino: Ino) -> Result<KStat, Errno> {
         self.overlay.stat_ino(ino)
+    }
+
+    pub fn shared_mapping_info_inode(&self, ino: Ino) -> Result<InodeSharedInfo, Errno> {
+        self.overlay.shared_mapping_info_ino(ino)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_inode_shared_object(
+        &mut self,
+        ino: Ino,
+        min_backing_size: u64,
+        shm: &SharedObjectTable,
+        commit_policy: bool,
+        request_total_bytes: u64,
+        update_atime: bool,
+    ) -> Result<SharedObjectRef, SharedObjectError> {
+        self.overlay.ensure_shared_object_ino(
+            ino,
+            min_backing_size,
+            shm,
+            commit_policy,
+            request_total_bytes,
+            update_atime,
+        )
     }
 
     pub fn read_inode_at(

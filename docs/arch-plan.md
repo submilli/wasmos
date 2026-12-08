@@ -35,7 +35,7 @@ M0 is mostly toolchain and pipeline work in `T` and `P`. It can run in parallel 
 
 ## Status board
 
-Last updated: 2026-12-07. This is the only place status is recorded.
+Last updated: 2026-12-08. This is the only place status is recorded.
 
 | Status | Meaning |
 |---|---|
@@ -187,8 +187,8 @@ Last updated: 2026-12-07. This is the only place status is recorded.
 | M6-02 | Race-tolerant guest memory access | M | Fable 5.2 | M3-02 | `done` |
 | M6-03 | Shared anonymous mappings | M | Opus 5.5 | M6-01, M3-06 | `done` |
 | M6-04 | Inodes in the VFS | XL | Fable 5.2 | M1-03 | `done` |
-| M6-05 | Mappable file content | M | Opus 5.5 | M6-04, M6-01 | `ready` |
-| M6-06 | POSIX shm and memfd | M | Opus 5.5 | M6-05 | `waiting` |
+| M6-05 | Mappable file content | M | Opus 5.5 | M6-04, M6-01 | `done` |
+| M6-06 | POSIX shm and memfd | M | Opus 5.5 | M6-05 | `ready` |
 | M6-07 | Shared futex keys | S | Opus 5.5 | M6-03, M5-02 | `ready` |
 | M6-08 | Shared-memory conformance | M | Opus 5.5 | M6-06, M6-07 | `waiting` |
 | M6-09 | Shared mappings of host files | M | Fable 5.2 | M6-05, M7-04 | `waiting` |
@@ -1535,6 +1535,10 @@ Repo: K · Depends: M1-03 · Model: Fable 5.2
 Repo: K · Depends: M6-04, M6-01 · Model: Opus 5.5
 - **Do:** Turn a tmpfs file's content into a shared object on its first shared mapping. `read` and `write` use the same pages.
 - **Done when:** a write through the mapping is visible to `read`, and the reverse.
+- **Outcome (2026-12-08):**
+  - **Direct page-cache I/O on `hostmem::SharedObject` (`crates/hostmem/src/{shared.rs,sys/{mod.rs,unix.rs,windows.rs}}`, `crates/vm/src/shm.rs`):** wrapped the Unix shared descriptor as `std::fs::File` and added validated `SharedObject::{read_at,write_at,zero_range}` backed by `FileExt::{read_exact_at,write_all_at}` (`pread`/`pwrite` on `memfd` / unlinked private file, coherent with all live `MAP_SHARED` aliases without forming host slices or adding `unsafe`), forwarded through `SharedObjectBacking::{read_at,write_at,zero_range}` and `HostSharedBacking`.
+  - **Kernel shared-object promotion & tmpfs `FileContent::Mapped` (`crates/kernel/src/{budget.rs,mm/{shm.rs,shm_mem.rs,types.rs,ops.rs,mremap_madvise.rs,fork.rs,mirror.rs},vfs/{inode.rs,inode_ops.rs,overlay.rs,overlay_ino.rs,overlay_path.rs,mod.rs},syscall/{mm.rs,mm_ops.rs,mm_shared.rs}}`):** added `FileContent::Mapped { object: SharedObjectRef, logical_len: u64 }` in `OverlayTmpFs`, two-phase `SharedObjectTable::{prepare_file_promotion,finish_file_promotion}` + `BudgetedVec::into_guard` (transferring existing tmpfs budget without temporary double-charging), `SharedMemObject::grow_stored` (stored-data growth via `try_reserve` returning `ENOSPC` without triggering `KillOs`), and `writable: bool` on `VmaBacking::SharedObject` so `O_RDONLY` `MAP_SHARED` files still refuse `mprotect(PROT_WRITE)` with `EACCES`. Routed `MAP_SHARED` / `MAP_SHARED_VALIDATE` on overlay tmpfs inodes through `sys_mmap_shared_tmpfs` so `read*`, `write*`, `ftruncate` (logical shrink with tail zeroing, never shrinking the backing per I10), `fallocate`, `open(O_TRUNC)`, `mremap`, `fork`, hard links, and independent opens all operate on the same pages, while `msync` is a no-op and `MAP_PRIVATE` stays isolated.
+  - **Verification (`crates/hostmem/src/shared_tests.rs`, `crates/kernel/src/syscall/mm_file_shared_tests.rs`, `crates/vm/tests/shared_file_tmpfs.rs`, `.github/workflows/ci.yml`):** `hostmem` unit tests verify `read_at`/`write_at`/`zero_range` bounds and live coherence with `Reservation::map_shared`; engine-free kernel unit tests cover bidirectional `read`/`write`/hard-link/offset/past-EOF coherence, `MAP_PRIVATE` isolation, `ftruncate` logical shrink & `O_TRUNC` & sparse-hole zeroing, `O_RDONLY`/`O_PATH`/`O_WRONLY`/dir checks, `mremap`/rename/unlink, base-image CoW, zero double-charge promotion, `ENOSPC` without `KillOs`, and `OomPolicy::{KillOs,Fail}`; 2-vCPU end-to-end VM tests verify single-process coherence and cross-process `pwrite64`/`pread64` vs Wasm atomic load/store/RMW over a once-charged 4 MiB tmpfs file under a tight 15 MiB `KillOs` budget with zero budget/hostmem leaks, wired into the CI `tsan` job. `M6-06` is now `ready`.
 
 ### M6-06 · POSIX shm and memfd `M`
 Repo: K, P · Depends: M6-05 · Model: Opus 5.5
