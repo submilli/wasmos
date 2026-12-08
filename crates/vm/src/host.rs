@@ -40,6 +40,7 @@ pub use crate::host_config::{
 use crate::host_config::{max_wasm_stack_for_fiber, validate_host_config};
 use crate::linker::build_shared_linker;
 use crate::module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCache, ModuleCacheStats};
+use crate::rv64_tier::RegionModules;
 use crate::state::StoreData;
 
 const ENGINE_GC_HEAP_RESERVATION: u64 = 512 << 20;
@@ -93,6 +94,9 @@ pub struct Host {
     engine_config_hash: [u8; 32],
     linker: Linker<StoreData>,
     module_cache: ModuleCache,
+    /// Translated regions of generated RV64 code, by what they were translated from
+    /// (`docs/arch.md` §8.13).
+    region_modules: RegionModules,
     disk_cache: Option<DiskModuleCache>,
     ticker: EpochTicker,
 }
@@ -349,6 +353,7 @@ impl Host {
             engine_config_hash,
             linker,
             module_cache,
+            region_modules: RegionModules::default(),
             disk_cache,
             ticker,
         })
@@ -402,6 +407,10 @@ impl Host {
     #[must_use]
     pub(crate) fn worker_pool(&self) -> &Handle {
         &self.worker_handle
+    }
+
+    pub(crate) const fn region_modules(&self) -> &RegionModules {
+        &self.region_modules
     }
 
     /// Parses `submilli.target`, validates ABI v2 imports, and compiles (or retrieves from the

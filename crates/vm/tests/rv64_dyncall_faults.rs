@@ -12,7 +12,10 @@ use rv64_dyncall::asm::{addi, j_type, li};
 use rv64_dyncall::{
     A0, CODE, Code, EBREAK, Guest, RET, RW, RX, T0, V, add, jalr, ld, run_with_frames, sd,
 };
-use support::{Arg, PAGE_SIZE, TargetHeader, WasmProg, decode_i64s, linux, run_wasm};
+use support::{Arg, PAGE_SIZE, TargetHeader, WasmProg, decode_i64s, linux};
+
+// Every guest runs twice: interpreted, and translated (`docs/arch.md` §8.13).
+use rv64_dyncall::run_wasm;
 use wasmos_kernel::signal::{SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGTRAP};
 
 /// Marks how far a guest got: every guest here calls a function that returns this first. It

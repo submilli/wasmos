@@ -22,6 +22,7 @@ mod jumptable;
 mod loops;
 mod lower;
 mod program;
+pub mod region;
 mod tables;
 
 // The instruction set is defined once, for this translator and for the interpreter.

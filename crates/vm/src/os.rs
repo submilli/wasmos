@@ -23,7 +23,7 @@ use crate::host::Host;
 use crate::module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCacheStats};
 pub use crate::os_instance::Os;
 use crate::session::SessionInit;
-use crate::state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
+use crate::state::StoreResourceLimits;
 
 /// Default number of vCPU scheduling loops spawned per [`Os`] (`docs/arch.md` §4.1; M2-03).
 pub const DEFAULT_OS_VCPUS: usize = 1;
@@ -96,7 +96,7 @@ impl WasmOs {
             vcpus: DEFAULT_OS_VCPUS,
             pids_max: DEFAULT_PIDS_MAX,
             slice_ticks: DEFAULT_SLICE_TICKS,
-            store_limits: DEFAULT_PROCESS_STORE_LIMITS,
+            store_limits: StoreResourceLimits::from_env(),
             bins: BTreeMap::new(),
             bin_bytes: BTreeMap::new(),
             entropy: Arc::new(HostEntropy),

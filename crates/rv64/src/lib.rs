@@ -30,5 +30,5 @@ mod interp;
 pub mod vector;
 
 pub use bus::{Bus, BusFault};
-pub use cpu::Cpu;
-pub use interp::{run, run_cached, DecodeCache, Event, Fault};
+pub use cpu::{Cpu, HartLayout};
+pub use interp::{run, run_cached, run_profiled, DecodeCache, Event, Fault, Heat};

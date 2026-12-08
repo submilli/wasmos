@@ -27,6 +27,7 @@
 //! The cache is direct-mapped: the start of a block selects its slot, and a new block replaces
 //! whatever was there. Its size is bounded, and nothing has to be evicted.
 
+use super::heat::Heat;
 use super::{execute, fetch, Event, Fault};
 use crate::bus::Bus;
 use crate::cpu::Cpu;
@@ -200,12 +201,34 @@ pub fn run_cached<B: Bus + ?Sized>(
     cache: &mut DecodeCache,
     budget: u64,
 ) -> Event {
-    let event = run_blocks(cpu, bus, cache, budget);
+    let event = run_blocks(cpu, bus, cache, None, budget);
     cpu.drop_reservation();
     event
 }
 
-fn run_blocks<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, cache: &mut DecodeCache, budget: u64) -> Event {
+/// [`run_cached`] that also counts, in `heat`, the instructions each block runs, and returns
+/// [`Event::Hot`] instead of running a block that `heat` says is hot or translated. The caller
+/// answers through `heat` (a translation, a refusal, or more time) before it calls again: a
+/// block that stays hot is reported again, not run.
+pub fn run_profiled<B: Bus + ?Sized>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    cache: &mut DecodeCache,
+    heat: &mut Heat,
+    budget: u64,
+) -> Event {
+    let event = run_blocks(cpu, bus, cache, Some(heat), budget);
+    cpu.drop_reservation();
+    event
+}
+
+fn run_blocks<B: Bus + ?Sized>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    cache: &mut DecodeCache,
+    mut heat: Option<&mut Heat>,
+    budget: u64,
+) -> Event {
     let mut left = budget;
     loop {
         let pc = cpu.pc();
@@ -219,9 +242,21 @@ fn run_blocks<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, cache: &mut DecodeCac
             Ok(block) => block,
             Err(fault) => return Event::Fault(fault),
         };
+        // Not between an `lr` and its `sc`: returning drops the reservation, and a block that
+        // is translated is reported each time, so the `sc` would fail each time round.
+        if let Some(heat) = heat.as_deref_mut() {
+            if !cpu.has_reservation() && heat.arrive(pc, block.insts.len()) {
+                return Event::Hot;
+            }
+        }
         match run_block(cpu, bus, block, &mut left) {
             Ok(Exit::Left) => {}
-            Ok(Exit::FenceI) => cache.clear(),
+            Ok(Exit::FenceI) => {
+                cache.clear();
+                if let Some(heat) = heat.as_deref_mut() {
+                    heat.flush();
+                }
+            }
             Err(event) => return event,
         }
     }

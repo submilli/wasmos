@@ -10,7 +10,8 @@ use super::asm::addi;
 use super::{
     A0, A1, Code, RA, RET, RX, S0, SP, STACK_POINTER, T0, T1, add, fmv_d_x, fmv_x_d, jalr, ld, map, sd,
 };
-use crate::support::{Arg, WasmProg, decode_i64s, kernel_block, linux, push_sleb, push_uleb, run_wasm};
+use super::run_wasm;
+use crate::support::{Arg, WasmProg, decode_i64s, kernel_block, linux, push_sleb, push_uleb};
 
 pub const FLAGS: u32 = TargetHeader::FLAG_FORK_INSTRUMENTED
     | TargetHeader::FLAG_FORK_FROM_TABLE

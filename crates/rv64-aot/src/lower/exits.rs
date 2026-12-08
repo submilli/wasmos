@@ -18,6 +18,9 @@ use super::Lower;
 pub(super) struct Exits {
     ret: Option<ir::Block>,
     signal: Option<ir::Block>,
+    /// Of a region (`region`): returns a value to whoever called the first region, where
+    /// `ret` goes on to the next one.
+    stop: Option<ir::Block>,
 }
 
 impl Lower<'_, '_, '_, '_> {
@@ -50,6 +53,19 @@ impl Lower<'_, '_, '_, '_> {
         Ok(())
     }
 
+    /// In a region: returns `value` to the loop that runs regions, and ends the block.
+    pub(super) fn stop(&mut self, value: Value) {
+        let block = match self.exits.stop {
+            Some(block) => block,
+            None => {
+                let block = self.exit_block();
+                self.exits.stop = Some(block);
+                block
+            }
+        };
+        self.cx.builder.ins().jump(block, &[value.into()]);
+    }
+
     fn exit_block(&mut self) -> ir::Block {
         let block = self.cx.builder.create_block();
         self.cx.builder.set_cold_block(block);
@@ -63,7 +79,16 @@ impl Lower<'_, '_, '_, '_> {
         if let Some(block) = self.exits.ret {
             self.cx.builder.switch_to_block(block);
             if let Some(&pc) = self.cx.builder.block_params(block).first() {
-                self.cx.return_(&[pc]);
+                match self.hart {
+                    Some(_) => self.region_continue(pc)?,
+                    None => self.cx.return_(&[pc]),
+                }
+            }
+        }
+        if let Some(block) = self.exits.stop {
+            self.cx.builder.switch_to_block(block);
+            if let Some(&value) = self.cx.builder.block_params(block).first() {
+                self.region_return(value);
             }
         }
         if let Some(block) = self.exits.signal {

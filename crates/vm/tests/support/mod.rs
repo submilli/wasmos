@@ -414,7 +414,16 @@ pub fn decode_i64s(bytes: &[u8]) -> Vec<i64> {
 
 /// Runs `wasm` on a fresh `WasmOs` with a 128 MiB budget and asserts zero budget leak on drop.
 pub fn run_wasm(wasm: &[u8], argv: &[&str], env: &[&str], stdin: &[u8]) -> RunOutput {
+    run_wasm_in(WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")), wasm, argv, env, stdin)
+}
+
+/// [`run_wasm`] with `limits` on each process's Store.
+pub fn run_wasm_with_limits(wasm: &[u8], limits: wasmos_vm::StoreResourceLimits) -> RunOutput {
     let os = WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+    run_wasm_in(os.with_store_limits(limits), wasm, &["/bin/test"], &[], b"")
+}
+
+fn run_wasm_in(os: WasmOs, wasm: &[u8], argv: &[&str], env: &[&str], stdin: &[u8]) -> RunOutput {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

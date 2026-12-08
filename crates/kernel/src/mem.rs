@@ -201,10 +201,13 @@ pub trait GuestMem {
         self.protect_pages(addr, len, perm)
     }
 
-    /// Forgets every instruction decoded from this memory, for `riscv_flush_icache`
-    /// (`docs/arch.md` §8.8). The interpreter checks what it decoded against memory before it
-    /// uses it, so this frees memory and is never needed for the code to see a change.
-    fn flush_icache(&mut self) {}
+    /// The program says the code in `[start, end)` changed, or with `end <= start` that any
+    /// of it may have (`riscv_flush_icache`). The interpreter checks what it decoded against
+    /// memory before it uses it and needs no telling (`docs/arch.md` §8.8); code that was
+    /// translated is only looked at again after this (§8.13).
+    fn flush_icache(&mut self, start: u64, end: u64) {
+        let _ = (start, end);
+    }
 
     /// Returns `true` when `grow_pages` can grow memory directly while borrowed (e.g. `VecGuestMem`).
     ///

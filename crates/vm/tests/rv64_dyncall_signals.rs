@@ -11,10 +11,15 @@ mod support;
 
 use rv64_dyncall::asm::{ECALL, addi, b_type};
 use rv64_dyncall::{
-    A0, A1, A2, A3, A7, Code, Guest, RET, RX, SP, STACK_POINTER, T0, T1, V, add, ld, record_caught,
-    record_stack_pointer, throwing, try_catching, with_signal_poll,
+    A0, A1, A2, A3, A7, Code, Guest, INTERPRETED, RET, RX, SP, STACK_POINTER, T0, T1, TRANSLATED, V, add, ld,
+    record_caught, record_stack_pointer, throwing, try_catching, with_signal_poll,
 };
-use support::{Arg, Errno, TargetHeader, WasmProg, decode_i64s, linux, nr, push_sleb, push_uleb, run_wasm};
+use support::{
+    Arg, Errno, TargetHeader, WasmProg, decode_i64s, linux, nr, push_sleb, push_uleb, run_wasm_with_limits,
+};
+
+// Every guest runs twice: interpreted, and translated (`docs/arch.md` §8.13).
+use rv64_dyncall::run_wasm;
 use wasmos_abi::signal::{SA_RESTART, SIGUSR1, SIG_SETMASK};
 use wasmos_kernel::signal::SIGKILL;
 
@@ -195,16 +200,23 @@ fn an_interrupted_ecall_runs_the_handler_and_is_made_again_with_sa_restart() {
         record_at(&mut guest.p, flag);
         record_at(&mut guest.p, buf);
 
-        let out = run_wasm(&guest.finish(), &["/bin/test"], &[], b"");
-        assert_eq!(out.exit_code, 0, "crashes: {:#?}", out.crashes);
-        let got = decode_i64s(&out.stdout);
-        let [read, flag, text] = got[..] else { panic!("{got:?}") };
-        assert_eq!((read, flag), (want, 1), "flags {flags:#x}");
-        let text = text.to_le_bytes();
-        if flags == SA_RESTART {
-            assert_eq!(&text, b"handled!");
-        } else {
-            assert_eq!(text, [0; 8], "the interrupted read returned nothing");
+        let wasm = guest.finish();
+        for limits in [INTERPRETED, TRANSLATED] {
+            let out = run_wasm_with_limits(&wasm, limits);
+            assert_eq!(out.exit_code, 0, "crashes: {:#?}", out.crashes);
+            let got = decode_i64s(&out.stdout);
+            let [read, flag, text] = got[..] else { panic!("{got:?}") };
+            // Translated code has a preemption check where it is entered, and a time slice
+            // that ends there delivers the signal before the `ecall`. The pipe then has the
+            // handler's message, and the `read` returns it whatever the flags.
+            let early = limits == TRANSLATED && read == 8;
+            assert!(flag == 1 && (read == want || early), "flags {flags:#x}: read {read}, flag {flag}");
+            let text = text.to_le_bytes();
+            if flags == SA_RESTART || early {
+                assert_eq!(&text, b"handled!");
+            } else {
+                assert_eq!(text, [0; 8], "the interrupted read returned nothing");
+            }
         }
     }
 }

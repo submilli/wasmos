@@ -16,38 +16,15 @@ use wasmos_kernel::budget::{ChargeError, MemoryBudget};
 use wasmos_kernel::dylink::DylinkMetadata;
 use wasmos_kernel::fork_policy::{LoadedModuleForkInfo, ProcessForkInfo};
 use wasmos_kernel::oom::OomDiagnosis;
-use wasmos_rv64::DecodeCache;
+use wasmos_rv64::{DecodeCache, Heat};
+
+use crate::rv64_tier::Tier;
 use wasmtime::{
     Caller, Func, Global, Instance, Module, ResourceLimiter, Store, Table, Tag, TypedFunc,
 };
 
 use crate::os::Os;
-
-/// Explicit per-process `wasmtime::Store` count caps (`docs/arch.md` §3.7; `docs/arch-plan.md`
-/// M1-11), replacing Wasmtime's default 10,000 caps.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct StoreResourceLimits {
-    /// Maximum Wasm module instances allowed inside one process `Store` (concurrent static thread
-    /// instances or loaded `dylink.0` shared libraries).
-    pub instances: usize,
-    /// Maximum defined Wasm tables allowed inside one process `Store`.
-    pub tables: usize,
-    /// Maximum defined Wasm linear memories allowed inside one process `Store`.
-    pub memories: usize,
-}
-
-/// Default per-process `Store` limits (`docs/arch.md` §3.7).
-pub const DEFAULT_PROCESS_STORE_LIMITS: StoreResourceLimits = StoreResourceLimits {
-    instances: 1_024,
-    tables: 1_024,
-    memories: 1,
-};
-
-impl Default for StoreResourceLimits {
-    fn default() -> Self {
-        DEFAULT_PROCESS_STORE_LIMITS
-    }
-}
+pub use crate::store_limits::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 
 /// Bridges Wasmtime's synchronous [`ResourceLimiter`] into the per-OS [`MemoryBudget`] and
 /// enforces explicit per-process `Store` limits (`docs/arch.md` §3.7; `docs/arch-plan.md` M1-11).
@@ -65,6 +42,10 @@ pub(crate) struct StoreBudgetLimiter {
 }
 
 impl StoreBudgetLimiter {
+    pub(crate) const fn limits(&self) -> &StoreResourceLimits {
+        &self.limits
+    }
+
     pub(crate) fn new(
         store_id: u64,
         budget: Arc<MemoryBudget>,
@@ -209,12 +190,15 @@ impl ResourceLimiter for StoreBudgetLimiter {
         }
     }
 
+    /// With the translating tier, also one for each region and one for what the regions
+    /// share, which has their table (`docs/arch.md` §8.13).
     fn instances(&self) -> usize {
-        self.limits.instances
+        let tier = self.limits.regions.saturating_add(usize::from(self.limits.regions > 0));
+        self.limits.instances.saturating_add(tier)
     }
 
     fn tables(&self) -> usize {
-        self.limits.tables
+        self.limits.tables.saturating_add(usize::from(self.limits.regions > 0))
     }
 
     fn memories(&self) -> usize {
@@ -238,13 +222,18 @@ pub(crate) struct StoreData {
     /// RV64 code of this process, decoded (`docs/arch.md` §8.8). It is the process's, not a
     /// thread's: its threads share the code and never run at the same time.
     decode_cache: DecodeCache,
+    /// The regions of that code that were translated, and the counts that decide which are
+    /// (`docs/arch.md` §8.13).
+    tier: Tier,
 }
 
 impl StoreData {
     #[must_use]
     pub(crate) fn new(os: Arc<Os>, pid: i32, current_tid: i32, limiter: StoreBudgetLimiter) -> Self {
         os.note_store_created(limiter.store_id());
+        let tier = Tier::new(limiter.limits());
         Self {
+            tier,
             os,
             pid,
             current_tid,
@@ -266,6 +255,14 @@ impl StoreData {
 
     pub(crate) fn decode_cache_mut(&mut self) -> &mut DecodeCache {
         &mut self.decode_cache
+    }
+
+    pub(crate) const fn tier(&self) -> &Tier {
+        &self.tier
+    }
+
+    pub(crate) fn tier_mut(&mut self) -> &mut Tier {
+        &mut self.tier
     }
 
     #[must_use]
@@ -307,16 +304,28 @@ pub(crate) fn caller_task(caller: &Caller<'_, StoreData>) -> (Arc<Os>, i32, i32)
 
 /// Runs `f` with the decode cache of the caller's process, which `f` may use while it
 /// borrows the process memory through `caller` too: the cache is taken out of the `Store`
-/// meanwhile and put back afterwards, whatever `f` returns (`docs/arch.md` §8.8). Nothing
+/// meanwhile and put back afterwards, whatever `f` returns (`docs/arch.md` §8.8), and so are
+/// the counts of what ran (§8.13). Nothing
 /// `f` does may want the cache: `run_cached` calls back into nothing.
 pub(crate) fn with_decode_cache<R>(
     caller: &mut Caller<'_, StoreData>,
-    f: impl FnOnce(&mut Caller<'_, StoreData>, &mut DecodeCache) -> R,
+    f: impl FnOnce(&mut Caller<'_, StoreData>, &mut DecodeCache, &mut Heat) -> R,
 ) -> R {
     let mut cache = std::mem::take(caller.data_mut().decode_cache_mut());
-    let out = f(caller, &mut cache);
+    let mut heat = std::mem::replace(caller.data_mut().tier_mut().heat_mut(), Heat::new(0));
+    let out = f(caller, &mut cache, &mut heat);
     *caller.data_mut().decode_cache_mut() = cache;
+    *caller.data_mut().tier_mut().heat_mut() = heat;
     out
+}
+
+/// The translating tier of the caller's process (`docs/arch.md` §8.13), for `dyncall`.
+pub(crate) fn tier_of<'a>(caller: &'a Caller<'_, StoreData>) -> &'a Tier {
+    caller.data().tier()
+}
+
+pub(crate) fn tier_of_mut<'a>(caller: &'a mut Caller<'_, StoreData>) -> &'a mut Tier {
+    caller.data_mut().tier_mut()
 }
 
 impl Drop for StoreData {

@@ -24,6 +24,7 @@ mod fp;
 mod glue;
 mod indirect;
 mod ops;
+mod region;
 mod signal;
 mod syscall;
 mod thread;
@@ -31,6 +32,7 @@ mod vector;
 
 pub use glue::{enter_function, start_function, unknown_function};
 pub use indirect::route_function;
+pub use region::region_function;
 pub use signal::{deliver_function, sigaction_function, sigreturn_function};
 pub use thread::{thread_clone_function, thread_start_function, ThreadLayout};
 
@@ -172,7 +174,8 @@ impl Layout {
 
 pub(crate) struct Lower<'l, 'a, 'f, 'e> {
     cx: &'l mut ForeignCx<'a, 'f, 'e>,
-    prog: &'l Program,
+    /// The executable the function is part of; `None` for a region.
+    prog: Option<&'l Program>,
     layout: &'l Layout,
     func: &'l Function,
     xv: Vec<Variable>,
@@ -201,6 +204,8 @@ pub(crate) struct Lower<'l, 'a, 'f, 'e> {
     /// page (`fault`).
     checked: RegSet,
     exits: exits::Exits,
+    /// Set for a region of generated code: where its registers are (`region`).
+    hart: Option<region::Hart>,
 }
 
 /// Builds guest function `index`, or with `twin` its enter-anywhere copy.
@@ -231,7 +236,7 @@ pub fn guest_function(
     let polls = Vec::new();
     let has_sc = blocks.iter().flat_map(|block| &block.insts).any(|(_, inst)| matches!(inst.op, Op::Sc));
     let mut lower =
-        Lower { cx, prog, layout, func, xv, fv, tmp, dispatch_pc, dispatch, ir_blocks, twin, polls, has_sc, at: 0, dirty: 0, fault: None, checked: 0, exits: exits::Exits::default() };
+        Lower { cx, prog: Some(prog), layout, func, xv, fv, tmp, dispatch_pc, dispatch, ir_blocks, twin, polls, has_sc, at: 0, dirty: 0, fault: None, checked: 0, exits: exits::Exits::default(), hart: None };
     lower.entry(index, &blocks, &flow)?;
     for (i, block) in blocks.iter().enumerate() {
         lower.block(i, block, &flow)?;
@@ -287,13 +292,19 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
         for reg in 1..32u8 {
             if set & xbit(reg) != 0 {
                 let value = self.x(reg);
-                self.cx.global_set(Layout::x_global(reg), value)?;
+                match self.hart {
+                    Some(hart) => hart.store_x(self.cx, reg, value),
+                    None => self.cx.global_set(Layout::x_global(reg), value)?,
+                }
             }
         }
         for reg in 0..32u8 {
             if set & fbit(reg) != 0 {
                 let value = self.f(reg);
-                self.cx.global_set(Layout::f_global(reg), value)?;
+                match self.hart {
+                    Some(hart) => hart.store_f(self.cx, reg, value),
+                    None => self.cx.global_set(Layout::f_global(reg), value)?,
+                }
             }
         }
         Ok(())
@@ -303,13 +314,19 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
     fn reload(&mut self, set: RegSet) -> WasmResult<()> {
         for reg in 1..32u8 {
             if set & xbit(reg) != 0 {
-                let value = self.cx.global_get(Layout::x_global(reg))?;
+                let value = match self.hart {
+                    Some(hart) => hart.load_x(self.cx, reg),
+                    None => self.cx.global_get(Layout::x_global(reg))?,
+                };
                 self.set_x(reg, value);
             }
         }
         for reg in 0..32u8 {
             if set & fbit(reg) != 0 {
-                let value = self.cx.global_get(Layout::f_global(reg))?;
+                let value = match self.hart {
+                    Some(hart) => hart.load_f(self.cx, reg),
+                    None => self.cx.global_get(Layout::f_global(reg))?,
+                };
                 self.set_f(reg, value);
             }
         }
@@ -346,6 +363,7 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
             self.polls.push((poll, block.start, flow.dirty_in(index)));
             self.drop_reservation()?;
         }
+        self.region_tick(block.insts.len());
         let dirty = flow.dirty_at_end(index);
         self.dirty = flow.dirty_in(index);
         self.checked = 0;
@@ -361,7 +379,10 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
                 return self.terminator(pc, &inst, block.term, dirty, flow);
             }
             if let Some((base, imm)) = flow::fault_base(&inst) {
-                self.null_check(base, imm, flow.syncs_at(pc))?;
+                match self.hart {
+                    Some(_) => self.region_sync(pc)?,
+                    None => self.null_check(base, imm, flow.syncs_at(pc))?,
+                }
             }
             self.inst(pc, &inst)?;
             self.dirty |= inst.uses_defs().1;

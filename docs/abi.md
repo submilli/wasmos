@@ -742,7 +742,7 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 
 | Interface | Value |
 |---|---|
-| `riscv_flush_icache` (259) | must be called after writing code, as on Linux. Flags other than 0 and `SYS_RISCV_FLUSH_ICACHE_LOCAL` fail with `EINVAL`. The kernel does not depend on it: code runs as memory holds it when it runs, with or without the call, `fence.i` or a change of protection ([`arch.md` 8.8](arch.md#88-code-changes)). |
+| `riscv_flush_icache` (259) | must be called after writing code, as on Linux, with the range that was written; `end <= start` is every address. Flags other than 0 and `SYS_RISCV_FLUSH_ICACHE_LOCAL` fail with `EINVAL`. Code that has run for long is translated to native code, and a store over it is seen at the next call of this for its range, the next `fence.i`, or the next change of its mapping or protection. Until then the old code may run. Code that is still interpreted runs as memory holds it without any of them ([`arch.md` 8.8](arch.md#88-code-changes), [8.13](arch.md#813-generated-code-translated-when-hot)). |
 | `riscv_hwprobe` (258) | reports IMA, F, D, C and V, and no Z extension; see below |
 | `AT_HWCAP` | `0x20112D` |
 | `/proc/cpuinfo` | `isa : rv64imafdcv_zicsr_zifencei` for every CPU |
@@ -814,6 +814,10 @@ entries 4
 instructions 54
 callouts 1
 ecalls 1
+translated 0
+regions 0
+region_calls 0
+translate_us 0
 ```
 
 | Name | Counts |
@@ -822,6 +826,12 @@ ecalls 1
 | `instructions` | instructions the interpreter completed. A jump below `DYN_BASE` and an `ecall` are among them; an instruction that ended the process is not. |
 | `callouts` | jumps below `DYN_BASE` that called a function-table entry ([12.3](#123-jumps-below-dyn_base)). A call made again when a `fork` rewinds is not counted again. |
 | `ecalls` | `ecall`s ([12.4](#124-system-calls-from-rv64-code)) |
+| `translated` | the part of `instructions` that ran as translated code ([`arch.md` 8.13](arch.md#813-generated-code-translated-when-hot)) |
+| `regions` | pieces of the code that were translated for this process. One that was dropped because its code changed stays counted. |
+| `region_calls` | times the kernel started translated code. Translated code that goes on in other translated code is not one, so this is far below the calls the code makes. |
+| `translate_us` | microseconds spent translating, in the process's own time |
+
+- **`instructions` is the same number with the translating tier and without it:** an instruction counts once, however it ran. The one exception is translated code that a fault leaves in the middle of a block: the block counts whole. A reader that knows four names must skip the others; more may follow.
 
 - **A call is counted when it returns** to the WebAssembly code that made it, or leaves through a `fork`, an exception or the end of the process. A call that is still running, such as the one a program reads the file from, is not in the counts yet.
 - All threads of the process count together. A new process starts at zero, a forked child included; `execve` does not reset them.

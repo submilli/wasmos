@@ -138,6 +138,8 @@ fn explicit_per_store_limits_enforce_concurrent_cap_and_recover_after_thread_exi
         instances: 3,
         tables: 3,
         memories: 1,
+        regions: 0,
+        region_heat: 0,
     };
     let os = WasmOs::new(32 << 20)
         .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
@@ -328,6 +330,8 @@ fn sync_limiter_handles_on_fiber_mmap_growth_rejects_guest_grow_and_caps_dlopen_
             instances: 2, // PIE (1) + liba.so (2); dlopen(libb.so) would be 3 -> rejected cleanly
             tables: 2,
             memories: 1,
+            regions: 0,
+            region_heat: 0,
         });
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

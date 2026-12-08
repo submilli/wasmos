@@ -345,6 +345,7 @@ impl GuestMem for ProcMem<'_> {
     /// Drops what the decode cache holds of the range, too (`docs/arch.md` §8.8).
     fn protect_pages(&mut self, addr: u64, len: u64, perm: PagePerm) -> Result<(), Errno> {
         self.store.data_mut().decode_cache_mut().invalidate(addr, len);
+        self.store.data_mut().tier_mut().invalidate(addr, len);
         let pages = self.pages()?;
         let (start, len) = page_range(pages, addr, len, self.mem_len())?;
         set_access(pages, start, len, access_of(perm))?;
@@ -364,6 +365,7 @@ impl GuestMem for ProcMem<'_> {
     /// Drops what the decode cache holds of the range, too (`docs/arch.md` §8.8).
     fn discard_pages(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
         self.store.data_mut().decode_cache_mut().invalidate(addr, len);
+        self.store.data_mut().tier_mut().invalidate(addr, len);
         let pages = self.pages()?;
         let (start, len) = page_range(pages, addr, len, self.mem_len())?;
         discard(pages, start, len)
@@ -380,6 +382,7 @@ impl GuestMem for ProcMem<'_> {
         perm: PagePerm,
     ) -> Result<(), Errno> {
         self.store.data_mut().decode_cache_mut().invalidate(addr, len);
+        self.store.data_mut().tier_mut().invalidate(addr, len);
         let pages = self.pages()?;
         let (start, len) = page_range(pages, addr, len, self.mem_len())?;
         let obj_off = usize::try_from(object_offset).map_err(|_| Errno::Einval)?;
@@ -402,6 +405,7 @@ impl GuestMem for ProcMem<'_> {
         perm: PagePerm,
     ) -> Result<(), Errno> {
         self.store.data_mut().decode_cache_mut().invalidate(addr, len);
+        self.store.data_mut().tier_mut().invalidate(addr, len);
         let pages = self.pages()?;
         let (start, len) = page_range(pages, addr, len, self.mem_len())?;
         let obj_off = usize::try_from(object_offset).map_err(|_| Errno::Einval)?;
@@ -433,8 +437,9 @@ impl GuestMem for ProcMem<'_> {
         set_exec(pages, start, len, perm.exec && perm.read)
     }
 
-    fn flush_icache(&mut self) {
+    fn flush_icache(&mut self, start: u64, end: u64) {
         self.store.data_mut().decode_cache_mut().clear();
+        self.store.data_mut().tier_mut().flush(start, end);
     }
 }
 

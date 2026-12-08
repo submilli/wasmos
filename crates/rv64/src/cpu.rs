@@ -7,7 +7,11 @@ use crate::vector::Vregs;
 /// Addresses below `code_base` are not RISC-V code: a guest function pointer with such a
 /// value names something else (a WebAssembly table entry, `docs/arch.md` §8.2). The
 /// interpreter stops when control goes there instead of fetching from it.
+///
+/// The layout is fixed (`repr(C)`), because code translated from hot regions
+/// (`docs/arch.md` §8.13) reads and writes the registers in place: [`HartLayout`] says where.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct Cpu {
     x: [u64; 32],
     /// Float registers as raw bits; a single-precision value is NaN-boxed (`interp::float`).
@@ -21,6 +25,28 @@ pub struct Cpu {
     reservation: Option<Reservation>,
     /// The vector registers and CSRs.
     v: Vregs,
+}
+
+/// Where translated code finds a hart's registers, as byte offsets into [`Cpu`]. Register `n`
+/// of a file is 8 bytes at the file's offset plus `8 * n`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HartLayout {
+    pub x: usize,
+    pub f: usize,
+    /// 4 bytes.
+    pub fcsr: usize,
+    pub pc: usize,
+    pub instret: usize,
+}
+
+impl Cpu {
+    pub const LAYOUT: HartLayout = HartLayout {
+        x: core::mem::offset_of!(Cpu, x),
+        f: core::mem::offset_of!(Cpu, f),
+        fcsr: core::mem::offset_of!(Cpu, fcsr),
+        pc: core::mem::offset_of!(Cpu, pc),
+        instret: core::mem::offset_of!(Cpu, instret),
+    };
 }
 
 /// The bits of `fcsr` that exist: `fflags` (0..5) and `frm` (5..8).
@@ -110,6 +136,11 @@ impl Cpu {
     /// Removes the reservation and returns what it was.
     pub(crate) fn take_reservation(&mut self) -> Option<Reservation> {
         self.reservation.take()
+    }
+
+    /// Whether an `lr` made a reservation that is still there.
+    pub(crate) const fn has_reservation(&self) -> bool {
+        self.reservation.is_some()
     }
 
     /// Forgets the reservation, so that the next `sc` fails unless an `lr` comes first.

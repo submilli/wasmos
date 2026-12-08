@@ -9,22 +9,8 @@ mod rv64_dyncall;
 mod support;
 
 use rv64_dyncall::asm::{ECALL, addi};
-use rv64_dyncall::{A0, A7, Code, Guest, RET, bne, calling};
-use support::{Arg, WasmProg, linux, nr, run_wasm};
-
-/// Reads `/proc/self/dyncall` and writes it to stdout.
-fn dump_counts(p: &mut WasmProg, path: i64, buf: i64) {
-    let fd = p.local_i64();
-    p.sys("SYS_openat", &[Arg::I32(linux::AT_FDCWD), Arg::I64(path), Arg::I32(linux::O_RDONLY), Arg::I32(0)]);
-    p.local_set(fd);
-    let n = p.local_i64();
-    p.sys("SYS_read", &[Arg::WrapLocalI64(fd), Arg::I64(buf), Arg::I64(256)]);
-    p.local_set(n);
-    p.sys("SYS_write", &[Arg::I32(1), Arg::I64(buf), Arg::LocalI64(n)]);
-    p.drop_top();
-    p.sys("SYS_close", &[Arg::WrapLocalI64(fd)]);
-    p.drop_top();
-}
+use rv64_dyncall::{A0, A7, Code, Guest, RET, bne, calling, dump_counts};
+use support::{WasmProg, nr, run_wasm};
 
 #[test]
 fn proc_dyncall_counts_entries_instructions_callouts_and_ecalls() {
@@ -51,9 +37,15 @@ fn proc_dyncall_counts_entries_instructions_callouts_and_ecalls() {
 
     let out = run_wasm(&guest.p.finish(), &["/bin/test"], &[], b"");
     assert_eq!(out.exit_code, 0, "crashes: {:#?}", out.crashes);
+    // What ran as translated code depends on the tier's setting, and so do those lines.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let of_the_gate: Vec<&str> = stdout
+        .lines()
+        .filter(|line| ["entries", "instructions", "callouts", "ecalls"].iter().any(|name| line.starts_with(name)))
+        .collect();
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "entries 0\ninstructions 0\ncallouts 0\necalls 0\n\
-         entries 4\ninstructions 54\ncallouts 1\necalls 1\n"
+        of_the_gate,
+        ["entries 0", "instructions 0", "callouts 0", "ecalls 0", "entries 4", "instructions 54", "callouts 1", "ecalls 1"]
     );
+    assert_eq!(stdout.lines().count(), 16, "eight counts in each: {stdout}");
 }

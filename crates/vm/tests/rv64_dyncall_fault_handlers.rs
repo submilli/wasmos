@@ -10,7 +10,10 @@ mod rv64_dyncall;
 mod support;
 
 use rv64_dyncall::{A0, CODE, Code, Guest, RET, STACK_POINTER, ld, with_signal_poll};
-use support::{Arg, WasmProg, decode_i64s, push_sleb, push_uleb, run_wasm};
+use support::{Arg, WasmProg, decode_i64s, push_sleb, push_uleb};
+
+// Every guest runs twice: interpreted, and translated (`docs/arch.md` §8.13).
+use rv64_dyncall::run_wasm;
 use wasmos_abi::signal::{
     ILL_ILLOPC, MContext, SEGV_MAPERR, SIG_BLOCK, SIGILL, SIGSEGV, SigFrame, UContext,
 };

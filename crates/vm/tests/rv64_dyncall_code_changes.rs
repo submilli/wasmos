@@ -3,6 +3,10 @@
 //! and checks it against memory each time it enters a block, so neither the program that
 //! rewrites code nor the code itself has to flush anything; `fence.i` and
 //! `riscv_flush_icache` still work as on Linux.
+//!
+//! That is the interpreter, and these run on it alone. Code that was translated is looked at
+//! again only when the program says it changed, as on a RISC-V processor (§8.13;
+//! `rv64_tier.rs`).
 
 // A failed step in a test should stop it with a message; offsets are computed freely.
 #![allow(clippy::panic, clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -11,8 +15,8 @@ mod rv64_dyncall;
 mod support;
 
 use rv64_dyncall::asm::{addi, i_type, s_type};
-use rv64_dyncall::{A0, A1, A2, A7, CODE, Code, Guest, RET, T0, T1, V, jalr};
-use support::{Arg, PAGE_SIZE, WasmProg, decode_i64s, linux, run_wasm};
+use rv64_dyncall::{A0, A1, A2, A7, CODE, Code, Guest, INTERPRETED, RET, T0, T1, V, jalr};
+use support::{Arg, PAGE_SIZE, WasmProg, decode_i64s, linux, run_wasm_with_limits};
 
 const RWX: i32 = linux::PROT_READ | linux::PROT_WRITE | linux::PROT_EXEC;
 const ECALL: u32 = 0x0000_0073;
@@ -28,7 +32,7 @@ fn sw(rs2: u8, rs1: u8, offset: i32) -> u32 {
 
 /// Runs the guest and returns what its calls returned, in order.
 fn results(guest: Guest) -> Vec<i64> {
-    let out = run_wasm(&guest.finish(), &["/bin/test"], &[], b"");
+    let out = run_wasm_with_limits(&guest.finish(), INTERPRETED);
     assert_eq!(out.exit_code, 0, "crashes: {:#?}", out.crashes);
     decode_i64s(&out.stdout)
 }

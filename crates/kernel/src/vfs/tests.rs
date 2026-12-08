@@ -267,7 +267,7 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
             num_threads: 2,
             fds: vec![(0, "/dev/pts/0".into()), (1, "pipe:[3]".into()), (5, "/usr/bin/app".into())],
             fdinfo: Vec::new(),
-            dyncall: crate::dyncall_counts::DyncallCounts { entries: 3, instructions: 1000, callouts: 2, ecalls: 1 },
+            dyncall: crate::dyncall_counts::DyncallCounts { entries: 3, instructions: 1000, callouts: 2, ecalls: 1, ..Default::default() },
             utime_ticks: 0,
             stime_ticks: 0,
             cutime_ticks: 0,
@@ -349,7 +349,7 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
     // /proc/<pid>/dyncall: what the process did in RV64 code
     assert_eq!(
         vfs.read_all("/proc/42/dyncall", &view),
-        Ok(b"entries 3\ninstructions 1000\ncallouts 2\necalls 1\n".to_vec())
+        Ok(b"entries 3\ninstructions 1000\ncallouts 2\necalls 1\ntranslated 0\nregions 0\nregion_calls 0\ntranslate_us 0\n".to_vec())
     );
 }
 

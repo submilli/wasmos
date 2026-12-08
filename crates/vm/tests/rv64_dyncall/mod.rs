@@ -18,10 +18,57 @@ use tokio::sync::mpsc;
 use wasmos_abi::EXPORT_SIGNAL_POLL;
 use wasmos_kernel::state::ThreadState;
 
+use wasmos_vm::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
+
 use crate::support::{
     Arg, BaseImage, DYN_BASE, NetworkConfig, PAGE_SIZE, RunOutput, VmInputEvent, VmRunConfig, WasmOs,
-    WasmProg, WinSize, linux, push_uleb,
+    WasmProg, WinSize, linux, push_uleb, run_wasm_with_limits,
 };
+
+/// Limits under which RV64 code only ever runs on the interpreter.
+pub const INTERPRETED: StoreResourceLimits = StoreResourceLimits { regions: 0, ..DEFAULT_PROCESS_STORE_LIMITS };
+/// Limits under which every block of RV64 code is translated before it first runs
+/// (`docs/arch.md` §8.13).
+pub const TRANSLATED: StoreResourceLimits = StoreResourceLimits { region_heat: 0, ..DEFAULT_PROCESS_STORE_LIMITS };
+
+/// Runs `wasm` at `/bin/test` twice, with its RV64 code interpreted and with it translated,
+/// and returns what the second run did, which must be what the first did: the two run the
+/// same instructions.
+pub fn run_wasm(wasm: &[u8], argv: &[&str], env: &[&str], stdin: &[u8]) -> RunOutput {
+    assert!(argv == ["/bin/test"] && env.is_empty() && stdin.is_empty(), "only the plain run is done twice");
+    let (interpreted, translated) = run_both(wasm);
+    assert_eq!(interpreted.stdout, translated.stdout, "translated code wrote something else");
+    translated
+}
+
+/// [`run_wasm`] for a program that writes what a clock said: the two runs must write as much.
+pub fn run_wasm_reading_clocks(wasm: &[u8]) -> RunOutput {
+    let (interpreted, translated) = run_both(wasm);
+    assert_eq!(interpreted.stdout.len(), translated.stdout.len(), "translated code wrote more or less");
+    translated
+}
+
+fn run_both(wasm: &[u8]) -> (RunOutput, RunOutput) {
+    let interpreted = run_wasm_with_limits(wasm, INTERPRETED);
+    let translated = run_wasm_with_limits(wasm, TRANSLATED);
+    assert_eq!(interpreted.exit_code, translated.exit_code, "translated code ended differently");
+    (interpreted, translated)
+}
+
+/// Reads `/proc/self/dyncall` (`docs/abi.md` §12.7) and writes it to stdout. `path` is the
+/// name as a C string, `buf` 256 bytes to read into.
+pub fn dump_counts(p: &mut WasmProg, path: i64, buf: i64) {
+    let fd = p.local_i64();
+    p.sys("SYS_openat", &[Arg::I32(linux::AT_FDCWD), Arg::I64(path), Arg::I32(linux::O_RDONLY), Arg::I32(0)]);
+    p.local_set(fd);
+    let n = p.local_i64();
+    p.sys("SYS_read", &[Arg::WrapLocalI64(fd), Arg::I64(buf), Arg::I64(256)]);
+    p.local_set(n);
+    p.sys("SYS_write", &[Arg::I32(1), Arg::I64(buf), Arg::LocalI64(n)]);
+    p.drop_top();
+    p.sys("SYS_close", &[Arg::WrapLocalI64(fd)]);
+    p.drop_top();
+}
 
 pub const RA: u8 = 1;
 pub const SP: u8 = 2;

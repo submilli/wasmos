@@ -17,7 +17,10 @@ use rv64_dyncall::{
     A0, A1, A2, CODE, Code, FA0, Guest, RA, RET, S0, S11, SP, T0, T1, V, add, calling, fmv_d_x,
     fmv_x_d, jalr, sd, slli, sub, tail_call,
 };
-use support::{PAGE_SIZE, WasmProg, decode_i64s, push_uleb, run_wasm};
+use support::{PAGE_SIZE, WasmProg, decode_i64s, push_uleb};
+
+// Every guest runs twice: interpreted, and translated (`docs/arch.md` §8.13).
+use rv64_dyncall::run_wasm;
 use wasmos_kernel::signal::{SIGILL, SIGSEGV};
 
 const I32: u8 = 0x7f;

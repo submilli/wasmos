@@ -2,6 +2,7 @@
 
 mod atomic;
 mod cache;
+mod heat;
 pub(crate) mod float;
 mod int;
 
@@ -11,7 +12,8 @@ use crate::decode::{decode, Inst, Op};
 use crate::vector::{Scalars, VFault};
 use int::sext32;
 
-pub use cache::{run_cached, DecodeCache};
+pub use cache::{run_cached, run_profiled, DecodeCache};
+pub use heat::Heat;
 
 /// Why an instruction could not be executed. Nothing it would have changed has changed, and
 /// `Cpu::pc` is its address.
@@ -46,6 +48,9 @@ pub enum Event {
     /// the code returned to whoever entered it, or called something that is not RISC-V code.
     Outside { target: u64 },
     Fault(Fault),
+    /// Only from [`run_profiled`]: the block that starts at `Cpu::pc` has run long enough to
+    /// be worth translating, or has a translation ([`Heat`]). Nothing of it ran.
+    Hot,
 }
 
 /// Executes at most `budget` instructions, starting at `Cpu::pc`, and says why it stopped.

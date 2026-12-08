@@ -22,9 +22,12 @@ use rv64_dyncall::{
     record_stack_pointer, run_with_frames, sd, throwing, try_catching,
 };
 use support::{
-    Arg, BaseImage, DynMod, NetworkConfig, PAGE_SIZE, WasmProg, decode_i64s, kernel_block, linux, run_wasm,
+    Arg, BaseImage, DynMod, NetworkConfig, PAGE_SIZE, WasmProg, decode_i64s, kernel_block, linux,
     run_wasm_with_env,
 };
+
+// Every guest runs twice: interpreted, and translated (`docs/arch.md` §8.13).
+use rv64_dyncall::run_wasm;
 use wasmos_kernel::signal::SIGABRT;
 
 const I64: u8 = 0x7e;

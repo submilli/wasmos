@@ -21,7 +21,10 @@ use rv64_dyncall::forking::{
     parent_waits, prog, record, return_if_unwinding, set_state, state_is, store,
 };
 use rv64_dyncall::{A0, A1, A2, A3, A7, Code, RET, S0, SP, add, calling, ld, run_with_frames, sd};
-use support::{Arg, RunOutput, decode_i64s, kernel_block, nr, run_wasm};
+use support::{Arg, RunOutput, decode_i64s, kernel_block, nr};
+
+// Every guest runs twice: interpreted, and translated (`docs/arch.md` §8.13).
+use rv64_dyncall::run_wasm;
 use wasmos_abi::signal::SIGCHLD;
 use wasmos_kernel::signal::SIGILL;
 

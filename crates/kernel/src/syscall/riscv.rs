@@ -108,16 +108,17 @@ pub fn sys_riscv_hwprobe(
     res.into()
 }
 
-/// `SYS_riscv_flush_icache(start, end, flags)`: drops the process's decode cache, all of it,
-/// as Linux flushes the whole instruction cache whatever the range (`docs/arch.md` §8.8).
+/// `SYS_riscv_flush_icache(start, end, flags)`: tells the process's memory that the code in
+/// `[start, end)` changed. `end <= start` is every address, which is also what Linux flushes
+/// whatever the range (`docs/abi.md` §12.5, `docs/arch.md` §8.13).
 pub fn sys_riscv_flush_icache(
     ctx: &mut SyscallCtx<'_>,
-    _start: u64,
-    _end: u64,
+    start: u64,
+    end: u64,
     flags: u64,
 ) -> SyscallOutcome {
     if flags == 0 || flags == SYS_RISCV_FLUSH_ICACHE_LOCAL {
-        ctx.mem.flush_icache();
+        ctx.mem.flush_icache(start, end);
         SyscallOutcome::ok(0)
     } else {
         SyscallOutcome::err(Errno::Einval)

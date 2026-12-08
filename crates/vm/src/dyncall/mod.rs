@@ -35,6 +35,7 @@ mod callout;
 mod fork;
 mod record;
 mod signals;
+mod tier;
 mod trap;
 mod vector;
 
@@ -42,7 +43,7 @@ use wasmos_abi::{DYN_BASE, DYN_RETURN_SENTINEL};
 use wasmos_kernel::dyncall_counts::DyncallCounts;
 use wasmos_kernel::mem::GuestMem;
 use wasmos_kernel::signal::{SIGBUS, SIGILL, SIGSEGV, SIGTRAP};
-use wasmos_rv64::{Cpu, Event, Fault, run_cached};
+use wasmos_rv64::{Cpu, Event, Fault};
 use wasmtime::{Caller, Func, FuncType, Store, Table, Val, ValType};
 
 use self::bridge::{SP, Scalar, Signature};
@@ -58,7 +59,7 @@ use crate::guest_mem::ProcMem;
 use crate::linker::{host_yield_if_expired, lock_caller_kernel};
 use crate::os::Os;
 use crate::process_vm::MAX_HOST_TO_WASM_ENTRY_DEPTH;
-use crate::state::{StoreData, caller_task, with_decode_cache};
+use crate::state::{StoreData, caller_task, tier_of_mut};
 
 /// Instructions the interpreter runs before this file looks at the time slice again. Small
 /// enough that a slice ends on time, large enough that looking costs nothing.
@@ -172,7 +173,7 @@ fn stop(cpu: &Cpu, event: Event) -> HostTrap {
         Event::Ebreak => fault(SIGTRAP, None, format!("ebreak, pc {pc:#x}")),
         Event::Outside { target: 0 } => fault(SIGSEGV, Some(0), "jump to address 0".to_string()),
         // `interpret` deals with these; none of them ends the process.
-        Event::Outside { .. } | Event::Ecall | Event::Budget => {
+        Event::Outside { .. } | Event::Ecall | Event::Budget | Event::Hot => {
             HostTrap::KernelBug(format!("the interpreter's {event:?} is not a fault"))
         }
     }
@@ -234,30 +235,28 @@ fn interpret(
     }
     loop {
         let before = cpu.instret();
-        // With the process's decode cache (`docs/arch.md` §8.8).
-        let event = with_decode_cache(caller, |caller, cache| {
-            let mut bus = GuestBus::new(proc_mem(caller, os, pid)?, &*os.clock);
-            Ok::<_, HostTrap>(run_cached(&mut cpu, &mut bus, cache, budget))
-        })?;
+        let stopped = tier::run_code(caller, os, pid, &mut cpu, budget, counts)?;
         let executed = cpu.instret().wrapping_sub(before);
         counts.instructions = counts.instructions.saturating_add(executed);
         budget = budget.saturating_sub(executed);
-        // Nothing is borrowed from the process between two calls of `run`, so whatever is
-        // done here may suspend its fiber or enter WebAssembly.
-        let exit = match event {
-            Event::Budget => None,
-            Event::Outside { target } if target == DYN_RETURN_SENTINEL => return Ok(Some(cpu)),
-            Event::Outside { target } if target != 0 => {
+        let exit = match stopped {
+            // A region left for a signal: the handlers run as they do at the end of a budget.
+            tier::Stop::Poll => {
+                signals::deliver(caller, os, task, &cpu)?;
+                Some(Exit::Done)
+            }
+            tier::Stop::Event(Event::Budget) => None,
+            tier::Stop::Event(Event::Outside { target }) if target == DYN_RETURN_SENTINEL => return Ok(Some(cpu)),
+            tier::Stop::Event(Event::Outside { target }) if target != 0 => {
                 counts.callouts = counts.callouts.saturating_add(1);
                 Some(callout::call(caller, os, task, table, &mut cpu, target, None)?)
             }
-            Event::Ecall => {
+            tier::Stop::Event(Event::Ecall) => {
                 counts.ecalls = counts.ecalls.saturating_add(1);
                 Some(signals::ecall(caller, os, task, &mut cpu)?)
             }
-            // A handler may see the fault and change where the code goes on (§12.8).
-            Event::Fault(why) if trap::raise(caller, os, task, &mut cpu, why)? => Some(Exit::Done),
-            other => return Err(stop(&cpu, other).into()),
+            tier::Stop::Event(Event::Fault(why)) if trap::raise(caller, os, task, &mut cpu, why)? => Some(Exit::Done),
+            tier::Stop::Event(other) => return Err(stop(&cpu, other).into()),
         };
         if let Some(exit) = exit {
             if unwinds(caller, os, task, &cpu, exit)? {
@@ -355,6 +354,9 @@ fn call(
     // On every way out, a thread that unwinds included: it has no interpreter frame until it
     // comes back in. What the code did is added to its process here, under the lock this takes
     // anyway (`/proc/<pid>/dyncall`, `docs/abi.md` §12.7).
+    let tier = tier_of_mut(caller).take_counts();
+    counts.regions = tier.compiled.saturating_add(tier.shared);
+    counts.translate_us = tier.compile_micros;
     let _ = lock_caller_kernel(&os)?.leave_dyncall_frame(pid, tid, &counts);
 
     // The caller of an unwinding thread does not look at the result, which is zero.

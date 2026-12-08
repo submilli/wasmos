@@ -24,7 +24,7 @@ impl Lower<'_, '_, '_, '_> {
 
     /// Function index and argument for a direct transfer to `target`.
     fn direct_callee(&self, target: u64) -> u32 {
-        match self.prog.function_containing(target) {
+        match self.prog.and_then(|prog| prog.function_containing(target)) {
             Some(index) => self.layout.first_guest_func.saturating_add(index as u32),
             None => self.layout.unknown_func,
         }
@@ -32,6 +32,11 @@ impl Lower<'_, '_, '_, '_> {
 
     fn leave_to(&mut self, target: u64, dirty: RegSet) -> WasmResult<()> {
         self.flush(dirty)?;
+        if self.hart.is_some() {
+            let pc = self.iconst(target);
+            self.exit(pc);
+            return Ok(());
+        }
         let callee = self.direct_callee(target);
         let pc = self.iconst(target);
         self.cx.return_call(callee, &[pc])
@@ -48,6 +53,15 @@ impl Lower<'_, '_, '_, '_> {
 
     pub(super) fn terminator(&mut self, pc: u64, inst: &Inst, term: Term, dirty: RegSet, flow: &Flow) -> WasmResult<()> {
         let next = pc.wrapping_add(u64::from(inst.len));
+        if self.hart.is_some() {
+            match term {
+                Term::Call { .. } | Term::Ret | Term::IndirectJump { .. } => return self.region_jalr(pc, inst, dirty),
+                // A region ends before these (`region::translates`). Were one here, the
+                // interpreter would run it.
+                Term::Ecall { .. } | Term::Trap => return self.leave_to(pc, dirty),
+                Term::Fall { .. } | Term::Branch { .. } | Term::Jump { .. } => {}
+            }
+        }
         match term {
             Term::Fall { next } => self.goto(next, dirty),
             Term::Branch { taken, fall } => {

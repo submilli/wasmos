@@ -396,7 +396,7 @@ fn pair_target(prev: Option<(u64, Inst)>, inst: &Inst) -> Option<u64> {
 
 /// The way `inst` at `pc` ends a block; `Term::Fall` if it does not. `direct` is the
 /// destination of a `jalr` when it is known (see `pair_target`).
-fn classify(pc: u64, inst: &Inst, direct: Option<u64>) -> Term {
+pub(crate) fn classify(pc: u64, inst: &Inst, direct: Option<u64>) -> Term {
     let next = pc.saturating_add(u64::from(inst.len));
     let target = pc.wrapping_add(inst.imm as u64);
     match inst.op {

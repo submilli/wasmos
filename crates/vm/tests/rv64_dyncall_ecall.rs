@@ -11,7 +11,10 @@ mod support;
 
 use rv64_dyncall::asm::{ECALL, addi, j_type};
 use rv64_dyncall::{A0, A1, A7, Code, Guest, RA, RET, RX, SP, T1, V, add, calling, jalr};
-use support::{Arg, Errno, PAGE_SIZE, TargetHeader, WasmProg, decode_i64s, linux, nr, push_uleb, run_wasm};
+use support::{Arg, Errno, PAGE_SIZE, TargetHeader, WasmProg, decode_i64s, linux, nr, push_uleb};
+
+// Every guest runs twice: interpreted, and translated (`docs/arch.md` §8.13).
+use rv64_dyncall::run_wasm;
 use wasmos_abi::RESTART_SYSCALL;
 use wasmos_abi::signal::{SA_RESTART, SIGCHLD, SIGUSR1};
 use wasmos_kernel::signal::SIGKILL;
@@ -102,7 +105,7 @@ fn a_blocking_system_call_from_rv64_code_waits_and_returns() {
     for addr in [before, before + 8, after, after + 8] {
         record_at(&mut guest.p, addr);
     }
-    let out = run_wasm(&guest.finish(), &["/bin/test"], &[], b"");
+    let out = rv64_dyncall::run_wasm_reading_clocks(&guest.finish());
     assert_eq!(out.exit_code, 0, "crashes: {:#?}", out.crashes);
     let got = decode_i64s(&out.stdout);
     let [slept, s0, n0, s1, n1] = got[..] else { panic!("{got:?}") };

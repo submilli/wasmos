@@ -16,7 +16,10 @@ use rv64_dyncall::{
     A0, A1, A7, Code, FA0, FA1, FA7, FT0, FT1, Guest, RA, RET, RX, SP, T0, T1, V, add, bne,
     farith, fcvt_d_int, fcvt_d_s, fmv_d_x, fmv_x_d, ld, or, sd, slli,
 };
-use support::{decode_i64s, linux, run_wasm};
+use support::{decode_i64s, linux};
+
+// Every guest runs twice: interpreted, and translated (`docs/arch.md` §8.13).
+use rv64_dyncall::run_wasm;
 
 /// Runs the guest and returns what its calls returned, in order.
 fn results(guest: Guest) -> Vec<i64> {
@@ -215,7 +218,9 @@ fn the_code_reads_and_writes_the_memory_of_its_process() {
     guest.call("j_v", &[], rdtime);
     guest.call("j_v", &[], rdtime);
 
-    let got = results(guest);
+    let out = rv64_dyncall::run_wasm_reading_clocks(&guest.finish());
+    assert_eq!(out.exit_code, 0, "crashes: {:#?}", out.crashes);
+    let got = decode_i64s(&out.stdout);
     let [old, new, seven, t0, t1] = got[..] else { panic!("{got:?}") };
     assert_eq!((old, new, seven), (0x5a5a, 0x5a60, 7));
     assert!(t0 > 0 && t1 >= t0, "the time CSR went from {t0} to {t1}");

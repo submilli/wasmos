@@ -120,7 +120,7 @@ impl Node {
     }
 }
 
-fn node(block: &Block, index: &BTreeMap<u64, usize>) -> Node {
+fn node(block: &Block, index: &BTreeMap<u64, usize>, every_access: bool) -> Node {
     let ecall = matches!(block.term, Term::Ecall { .. });
     let mut steps = Vec::with_capacity(block.insts.len());
     let mut checked: RegSet = 0;
@@ -132,6 +132,7 @@ fn node(block: &Block, index: &BTreeMap<u64, usize>) -> Node {
             defs = 0;
         }
         let site = match fault_base(inst) {
+            Some(_) if every_access => true,
             Some((base, _)) if (NEVER_NULL | checked) & xbit(base) == 0 => {
                 checked |= xbit(base);
                 true
@@ -235,11 +236,26 @@ fn choose_syncs(nodes: &[Node], dirty_in: &[RegSet]) -> BTreeSet<u64> {
 }
 
 pub fn analyze(blocks: &[Block]) -> Flow {
+    analyze_with(blocks, false)
+}
+
+/// The analysis for a region of code a program generated (`crate::region`). There the register
+/// file is the interpreter's hart, and a fault has to leave it exactly as the interpreter
+/// would find it, so every load and store is a fault site and every site is a sync point.
+pub fn analyze_region(blocks: &[Block]) -> Flow {
+    analyze_with(blocks, true)
+}
+
+fn analyze_with(blocks: &[Block], every_access: bool) -> Flow {
     let index: BTreeMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
-    let nodes: Vec<Node> = blocks.iter().map(|block| node(block, &index)).collect();
+    let nodes: Vec<Node> = blocks.iter().map(|block| node(block, &index, every_access)).collect();
     let none = BTreeSet::new();
     let (unsynced_in, _) = dirty(&nodes, &none);
-    let syncs = choose_syncs(&nodes, &unsynced_in);
+    let syncs = if every_access {
+        nodes.iter().flat_map(|node| &node.steps).filter(|step| step.site).map(|step| step.pc).collect()
+    } else {
+        choose_syncs(&nodes, &unsynced_in)
+    };
     let (dirty_in, dirty_at_end) = dirty(&nodes, &syncs);
 
     // What each fault site stores, which it reads.

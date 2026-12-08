@@ -79,7 +79,7 @@ impl Lower<'_, '_, '_, '_> {
         // translator has seen: the point where an interpreter would have to take over.
         self.cx.builder.switch_to_block(unknown);
         let target = self.cx.builder.use_var(self.dispatch_pc);
-        match self.prog.twins.binary_search(&index) {
+        match self.prog.map_or(Err(0), |prog| prog.twins.binary_search(&index)) {
             Ok(ordinal) if !self.twin => {
                 self.cx.return_call(self.layout.first_twin_func.saturating_add(ordinal as u32), &[target])?;
             }
@@ -94,7 +94,10 @@ impl Lower<'_, '_, '_, '_> {
     /// the table slot of that address (`tables`). The enter-anywhere copy is in no table.
     /// Ends the block.
     fn hand_on(&mut self, index: usize, pc: Value) -> WasmResult<()> {
-        let handoffs = if self.twin { Vec::new() } else { tables::handoffs(&self.prog.functions, index) };
+        let handoffs = match self.prog {
+            Some(prog) if !self.twin => tables::handoffs(&prog.functions, index),
+            _ => Vec::new(),
+        };
         for Handoff { from, until, to } in handoffs {
             let offset = self.cx.builder.ins().iadd_imm_s(pc, (from as i64).wrapping_neg());
             let len = until.saturating_sub(from) as i64;

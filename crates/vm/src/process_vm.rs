@@ -8,14 +8,17 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
 
 use wasmos_kernel::budget::BudgetGuard;
 use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
 use wasmos_kernel::state::{KernelState, ProcessEntry, ThreadEntry};
 use wasmos_kernel::vfs::OpDoneSignal;
-use wasmtime::{Extern, Global, Instance, Memory, Module, Store};
+use wasmtime::{Caller, Extern, Global, Instance, Memory, Module, Store};
 
 use crate::backtrace::ProcessModuleEntry;
 use crate::epoch::{ActiveSliceState, IDLE_EPOCH_DEADLINE};
@@ -82,7 +85,8 @@ pub(crate) fn new_process_store(
     (store, store_id)
 }
 
-/// Sole Wasm module instantiation entry point into a `Store<StoreData>`, recording per-`Store`
+/// Sole Wasm module instantiation entry point into a `Store<StoreData>` (with
+/// [`instantiate_from_host`], its form for a host call), recording per-`Store`
 /// `Instance` accounting on [`Os`] (`docs/arch.md` §3.4, §3.7; `docs/arch-plan.md` M1-09).
 pub(crate) async fn instantiate_in_store(
     store: &mut Store<StoreData>,
@@ -95,6 +99,25 @@ pub(crate) async fn instantiate_in_store(
     let store_id = store.data().limiter().store_id();
     store.data().os().note_instance_created(store_id);
     Ok(instance)
+}
+
+/// [`instantiate_in_store`] from a host call on a task fiber, for a module whose instantiation
+/// cannot wait: it has no start function, and the limiter of a process Store is synchronous.
+/// `None` when the engine refuses the module (a limit of the Store, an import of the wrong
+/// type) or it would have waited after all.
+pub(crate) fn instantiate_from_host(
+    caller: &mut Caller<'_, StoreData>,
+    module: &Module,
+    imports: &[Extern],
+) -> Option<Instance> {
+    let polled = {
+        let instantiating = pin!(Instance::new_async(&mut *caller, module, imports));
+        instantiating.poll(&mut Context::from_waker(Waker::noop()))
+    };
+    let Poll::Ready(Ok(instance)) = polled else { return None };
+    let store_id = caller.data().limiter().store_id();
+    caller.data().os().note_instance_created(store_id);
+    Some(instance)
 }
 
 /// Reusable static thread `Instance` and its per-thread mutable globals (`docs/arch.md` §3.7,

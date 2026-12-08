@@ -164,6 +164,7 @@ Remaining host-to-Wasm entries after this architecture: dynamic-link stubs, and 
 - Thread instances are pooled and reused within a process, so a long-lived process that creates and destroys threads does not accumulate instances.
 - After fork, the parent re-enters its existing instance. Nothing is re-instantiated in the parent.
 - Libraries loaded with `dlopen` stay until exec or exit. `dlclose` does not unload.
+- A translated region of generated RV64 code ([8.13](#813-generated-code-translated-when-hot)) is an instance too, and a Store never gives one back. Regions have a limit of their own, 4,096 for a process, which is only ever spent; past it, code stays on the interpreter.
 
 ## 4. vCPUs and scheduling
 
@@ -645,23 +646,24 @@ The interpreter keeps code decoded between calls, in a **decode cache** (`run_ca
 - **One per process,** in its `Store`: blocks are found by guest address, the threads of a process share its code and never run at the same time, and a forked child starts with an empty cache. The cache is direct-mapped, 2,048 slots chosen by the start address, so it is bounded (at most about 1.4 MiB) and a new block replaces whatever was in its slot.
 - **Speed:** the same programs as before, in a release build on Apple silicon, through a gate and the kernel: a three-instruction loop runs at about 160 million instructions per second instead of 52, a call of a 64-byte loop of `lbu` at about 143 instead of 55 (`crates/vm/tests/rv64_dyncall_speed.rs`). The interpreter alone, on memory whose checks cost little: 243 and 222 instead of 84 and 83 (`cargo bench -p wasmos-rv64`).
 - Only the owning process can change its code, and its threads do not run in parallel, so no cross-thread coordination is needed.
+- **All of this is the interpreter.** Code that ran long enough to be translated ([8.13](#813-generated-code-translated-when-hot)) is native code, which is not compared with memory each time it runs. It is looked at again when the program says the code changed, which RISC-V requires of the program anyway.
 
 ### 8.9 What the guest sees
 
 | Interface | Value |
 |---|---|
-| `riscv_flush_icache` (259) | drops the decode cache ([8.8](#88-code-changes)); flags other than 0 and `LOCAL` return `EINVAL` |
+| `riscv_flush_icache` (259) | drops the decode cache ([8.8](#88-code-changes)) and has the translated code in the range compared with memory before it runs again ([8.13](#813-generated-code-translated-when-hot)); flags other than 0 and `LOCAL` return `EINVAL` |
 | `riscv_hwprobe` (258) | reports IMA plus F, D and C; nothing optional (details in [`abi.md`](abi.md) §12.5) |
 | `AT_HWCAP` | `0x20112D` (IMAFDCV) |
 | `/proc/cpuinfo` | `isa : rv64imafdcv_zicsr_zifencei` for every CPU |
 | `uname -m` | unchanged (`wasm64`) |
-| `/proc/<pid>/dyncall` | gate entries, instructions, calls out and `ecall`s of the process (`abi.md` §12.7). A gate call adds its counts when it leaves, under the kernel lock it takes then anyway, so counting costs the interpreter nothing more. |
+| `/proc/<pid>/dyncall` | gate entries, instructions, calls out and `ecall`s of the process, and what the translating tier did: instructions run as translated code, regions, calls of regions, time spent translating (`abi.md` §12.7). A gate call adds its counts when it leaves, under the kernel lock it takes then anyway, so counting costs the interpreter nothing more. |
 
 ### 8.10 Conformance and later work
 
 - `riscv-tests` (rv64ui, um, ua, uf, ud, uc), built against a user-mode environment, run on every change. The built binaries are committed. The floating-point ones are built without their comparisons of the exception flags and without the cases that set a rounding mode ([8.4](#84-the-interpreter)).
 - Differential testing of the interpreter against the translator, bit for bit, and of both against the Sail and Spike reference models (exception flags and rounding modes aside), and fuzzing of the decoder and executor, run in CI.
-- **A translating tier will be built, after M4-16 designs it** (decided with M4-15, whose PCRE2 benchmark is what it has to beat). Cold RV64 code always starts in the interpreter (skipping one-shot Sparkplug init functions, unused Ignition handlers, and cold deopt paths) with a low hotness threshold (e.g. 16–64 hits, or backward loop branches). While interpreting, a trace recorder captures multi-block hot traces / loop regions (capped at a few hundred instructions) so that register allocation stays in host hardware registers across the loop instead of spilling at every basic-block boundary. Two compilation targets are kept open for M4-16: (1) translating hot traces to Wasm modules (zero extra TCB, heavier per-module instantiation cost, heavier still for whole executables, which are now translated ahead of time without it, see [8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) or (2) translating hot traces directly to Cranelift IR via `cranelift-codegen` into a reusable `hostmem` code slab keyed by `pc -> CompiledTrace` (fast compile & invalidation, no Wasmtime Store module bloat, explicit bounds/epoch checks). In both designs, CPU state is explicit at trace exits so preemption, `ecall`, invalidation (`riscv_flush_icache`/`fence.i`/`mprotect`), and `fork` keep working through the same dispatcher. Nothing in M4 depends on it.
+- **The translating tier is [8.13](#813-generated-code-translated-when-hot).** Every test of dynamic code that has no clock in its output runs twice, interpreted and with every block translated before it first runs, and must write the same (`rv64_dyncall::run_wasm` in `crates/vm/tests`).
 
 Guest libraries that generate code (libffi, JITs) need an "emit RV64" build flavour, because their native riscv64 ports assume the whole program is RISC-V code.
 
@@ -689,7 +691,7 @@ A wasm64 build of V8 has two possible shapes:
 
 Either way JavaScript runs on an interpreter that is itself interpreted, in jitless mode and with the JIT. JavaScript engines with a portable interpreter avoid the problem entirely.
 
-**Decided on 2026-12-03:** the second shape, for Node.js. It is the one the translating tier will speed up, and it needs no second interpreter inside the guest. `--jitless` is a run-time flag, so the same build runs with the JIT or without. Measured, the JIT is 2 to 23 times faster, so it is the default (M4-17).
+**Decided on 2026-12-03:** the second shape, for Node.js. It is the one the translating tier speeds up ([8.13](#813-generated-code-translated-when-hot)), and it needs no second interpreter inside the guest. `--jitless` is a run-time flag, so the same build runs with the JIT or without. Measured, the JIT is 2 to 23 times faster, so it is the default (M4-17).
 
 Node also creates child processes through libuv, which forks and then execs on Linux. The package switches that path to `posix_spawn`, the one libuv has for macOS, which removes `fork` from Node and with it the question of forking under generated code; `node` is not linked with `--dyncall-may-fork`.
 
@@ -759,6 +761,83 @@ The price is in the register dataflow: a register that a loop has changed must h
 **Trust.** The executable comes from a guest filesystem. The translator runs in the host process and treats the file as hostile: it is `#![forbid(unsafe_code)]`, every size derived from the file is bounded, and a malformed file is `ENOEXEC`. The code it generates reaches memory only through the engine's checked accesses and the host only through the module's imports, so it can do nothing compiled WebAssembly cannot. The engine does not enforce that, though: the hook accepts any Cranelift IR. The translator is therefore part of the trusted computing base ([16](#16-security-model)), and the rule that keeps it safe is that every load and store it emits goes through the hook's bounds-checked address computation.
 
 **Not yet** (`arch-plan.md` M4-23 and M4-24): dynamically linked executables, and instructions beyond RV64GCV. A handler for a fault other than a null pointer does not run, as for WebAssembly ([3.5](#35-the-fault-boundary)). Neither changes the design above.
+
+### 8.13 Generated code, translated when hot
+
+The interpreter runs generated code at 140 to 250 million instructions a second, 40 to 240 times slower than the same code runs natively (M4-15, M4-17). Code it has spent long enough on is translated to native code by the translator of [8.12](#812-whole-risc-v-executables-translated-ahead-of-time) and the engine, and runs there from then on. Everything else stays on the interpreter: cold code, and the instructions the translation leaves out.
+
+```text
+gate ─► dyncall loop ─► interpreter ──(a block is hot)──► region ─► region ─► region
+              ▲               ▲                               │ table of regions
+              │               └── an address no region has ◄──┘
+              └── ecall, call out, return, signal poll, fault ◄┘
+```
+
+**What is translated: blocks the interpreter ran for many instructions.**
+
+- The interpreter counts, for each block it enters, the instructions of the block (`Heat`, `crates/rv64/src/interp/heat.rs`: 32,768 counters found by address, a new block taking the place of an old one). When a count reaches the limit, 100,000 instructions, `run_profiled` returns `Event::Hot` at that block, and the region around it is translated.
+- **Instructions, not calls,** because the cost is in instructions: compiling a region takes about 0.35 ms plus 9 µs for each of its instructions, and the interpreter runs one in about 6 ns. A region of 256 instructions costs what interpreting 400,000 does, and a long loop called once is worth more than a short function called a thousand times.
+- **The limit was measured,** on Node.js starting up (15 million instructions, most of them run once) and on four workloads after it (M4-16 in `arch-plan.md`). At 5,000 start-up takes twice as long, spent translating 340 regions; at 100,000 it translates 25 and takes what it takes without the tier, and the workloads are as fast as at any lower limit; at 500,000 they begin to slow down.
+- `StoreResourceLimits::region_heat` is the limit and `regions` how many regions a process may have. `WASMOS_RV64_TIER=off` in the kernel's environment turns the tier off, and `WASMOS_RV64_TIER=<n>` sets the limit; zero translates every block before it first runs, which is how the tests cover the tier.
+
+**A region** is found from the hot block (`region::discover`, `crates/rv64-aot/src/region.rs`): the blocks reached by falling through, by branches and by direct jumps, nearest first, until they hold 256 instructions.
+
+- A loop is inside one region, with its registers in machine registers all the way round.
+- A call is not followed: the callee is a region of its own when it is hot. The address the call returns to is followed, and the region can be entered there.
+- A `jalr` ends the region, and so does an instruction regions do not contain: `ecall`, `ebreak`, `fence.i`, the atomic, CSR and vector instructions, and anything illegal. The interpreter runs those.
+- Between an `lr` and its `sc` the interpreter does not report a block and does not leave for a region. Leaving drops the reservation ([8.4](#84-the-interpreter)), and a block that is translated is left for every time, so the `sc` would fail every time round.
+
+**A region is a module with one function, `(hart, pc) -> pc`.** The translator builds its body as Cranelift IR with the code of [8.12](#812-whole-risc-v-executables-translated-ahead-of-time) (`Lower`, with a hart in place of the register globals), the engine compiles it through the same hook ([15](#15-wasmtime-integration); the fork did not change), and it is instantiated in the process's Store with the process's memory.
+
+- **The hart is the interpreter's.** `wasmos_rv64::Cpu` has a fixed layout (`Cpu::LAYOUT`), and a region is called with the address of the thread's `Cpu` in the host. It loads the registers it reads when it is entered, keeps them in machine registers, and stores the ones it changed where it leaves. Nothing is converted between interpreted and translated code, and the instruction count goes on in the same field.
+- **Memory** is reached as compiled WebAssembly reaches it: through the process memory, bounds and page protection included.
+- **A region returns the address to go on at.** Two values that no address can be say something else: a signal poll was requested, and (from the function for an empty table slot, below) nothing ran.
+
+**Regions run one into the next.** Calling a function of an instance from the host costs about 200 ns, forty times a call inside compiled code, and generated code is all short pieces: a call, a return, a jump to a shared tail.
+
+- Each process has a table of 16,384 function references, with one slot for each hash of an address. A region that ends at an address makes a tail call to what the slot of that address holds.
+- A slot holds a region that can be entered at an address with that hash, or a function that returns the address it was given. A region checks the address it is called with and returns it when it has no entry there, so a slot never has to be right, only safe. Of two entries that share a slot the second is entered from the host.
+- What comes back to the host loop (`dyncall::tier::run_code`) is therefore an address no region has: the return to the gate, a call out to WebAssembly, an `ecall`, an instruction for the interpreter, or code that is not hot. The loop does with it what it did before there were regions.
+- With the table, a call of a 64-byte loop runs at 3.8 G instructions a second; through the host for each transfer it was 0.58 G; interpreted it is 0.14 G.
+
+**Faults are exact.** A handler for `SIGSEGV` sees the registers of the faulting instruction and may change them (`abi.md` §12.8; V8's WebAssembly trap handler relies on it).
+
+- Before each load and store a region stores the registers it changed and the instruction's address to the hart (`flow::analyze_region` makes every such instruction a point where the hart is whole).
+- When the access traps, the region is gone from the stack and the hart is what the interpreter would have at that instruction. The interpreter runs that one instruction and reports the fault as it always did.
+
+**Preemption and signals.** A region has the engine's preemption check at its entry and at every loop header. A thread that is preempted there stays inside the region; its hart is its own. When a signal poll is requested, the check branches to a block of the region that stores the hart and returns, and the host loop delivers the signal as it does between two runs of the interpreter ([8.6](#86-preemption-signals-and-blocking)).
+
+**Code changes: the RISC-V contract.** Translated code is not compared with memory each time it runs, as a decoded block is ([8.8](#88-code-changes)). It is looked at again when the program says its code changed, which a program for RISC-V must do, and V8, sljit and libffi do.
+
+| Event | What happens to a region with a byte in the range |
+|---|---|
+| `riscv_flush_icache(start, end, flags)` | it leaves the table, and before it next runs its bytes are compared with memory: the same, it goes back; changed, it is dropped and its blocks count from zero. `end <= start` is every address. |
+| `fence.i` | the same, for every region |
+| `mprotect`, `munmap`, `mmap` over it, `madvise(MADV_DONTNEED)` | dropped |
+
+- A program that stores over code that was translated and says nothing may run the old code. On the interpreter it runs the new code, which is more than RISC-V promises.
+- A thread that was preempted inside a region goes on in that region when it runs again, whatever another thread did to the code meanwhile, until it leaves the region.
+- A region that is dropped stays in the Store.
+
+**A Store never gives a module back,** so the regions of a process are a budget that is only spent: 4,096 ([3.7](#37-per-store-limits)). A process that generates code without end fills it, and its new code then runs on the interpreter. Releasing a module from a live Store needs a change to the fork (Linear SUB-2685).
+
+**Compiled once per host.** The host keeps the compiled module of each region under a hash of everything it was generated from: the translator's fingerprint, the hart's layout, the table's size, the region's head and the bytes of its code with their addresses. A forked child, or a second process running the same program at the same addresses, instantiates what the first compiled. Nothing is kept on disk yet.
+
+**The hart's address is the one thing here the engine does not check.** A region loads and stores at constant offsets inside the `Cpu` it is given, without a bounds check. That is safe because of who can call a region: its function is in the region's own instance and in the table of regions, which only regions import. No WebAssembly of the guest can name either, so the address always comes from `dyncall::tier::call`. Nothing may put a region's function where guest code can call it ([16](#16-security-model)).
+
+**Measured** in a release build on Apple silicon, Node.js 26.14 (`node` is V8 for wasm64, generating RV64 code, M4-17):
+
+| | Interpreter only | With the tier |
+|---|---|---|
+| Start-up to the first task | 395 ms | 420 ms, 26 regions |
+| `fib(27)` | 288 ms | 27 ms |
+| A loop of 10⁷ additions | 425 ms | 17 ms |
+| Sorting 200,000 numbers with a comparator | 5,860 ms | 530 ms |
+| 2,000 `JSON` round trips | 21 ms | 21 ms |
+
+What it does not speed up is what happens outside the code: entering it through a gate (about 210 ns) and calling out of it (about 190 ns). The sort makes 200,000 calls out; the `JSON` round trips are almost all calls out.
+
+**Not done:** a cheaper gate and call out; atomic, CSR and vector instructions in regions; a compiled-region cache on disk; compiling off the thread that runs the code; releasing regions (SUB-2685).
 
 ## 9. Threads
 
@@ -1113,13 +1192,13 @@ Rules:
 
 | Boundary | Protected by |
 |---|---|
-| guest code ↔ host | Wasmtime's sandbox; the RV64 interpreter's software checks; for a translated RISC-V executable, the same sandbox, given that the translator emits only checked memory accesses ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) |
+| guest code ↔ host | Wasmtime's sandbox; the RV64 interpreter's software checks; for a translated RISC-V executable, the same sandbox, given that the translator emits only checked memory accesses ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)); for a translated region of generated code, the same, given also that only the host calls a region and passes it the address of a hart ([8.13](#813-generated-code-translated-when-hot)) |
 | guest ↔ host resources (files, network, time, entropy) | capability traits; nothing ambient in the kernel |
 | process ↔ process in one OS | separate Stores and memories; kernel checks |
 | OS ↔ OS in one host process | separate kernel state, budgets and namespaces; the same sandbox |
 | tenant ↔ tenant | a host process each |
 
-**Trusted computing base:** Wasmtime plus our fork changes, `hostmem`, `vm`, `kernel`, `rv64`, `rv64-aot` and `caps`. Of these only the fork and `hostmem` contain `unsafe`. The on-disk compilation cache is part of it too: whoever can write that directory can run native code in the host process.
+**Trusted computing base:** Wasmtime plus our fork changes, `hostmem`, `vm`, `kernel`, `rv64`, `rv64-aot` and `caps`. Of these only the fork and `hostmem` contain `unsafe`. The code `rv64-aot` generates for a region is the one other place that touches host memory by address: the registers of the hart it is called with. The on-disk compilation cache is part of it too: whoever can write that directory can run native code in the host process.
 
 **What the kernel being host-side means.** A logic error in the kernel cannot corrupt host memory, but it can misuse whatever host authority the kernel holds. The design therefore keeps that authority narrow: the kernel crate holds none, and `caps` is the only code that opens host files or sockets.
 

@@ -153,7 +153,7 @@ Last updated: 2026-12-08. This is the only place status is recorded.
 | M4-13 | Differential testing and fuzzing | M | Opus 5.5 | M4-05 | `done` |
 | M4-14 | First consumer: libffi | L | Fable 5.2 | M4-10 | `done` |
 | M4-15 | Second consumer and benchmarks | M | Opus 5.5 | M4-14 | `done` |
-| M4-16 | Translating tier: design note | S | Fable 5.2 | M4-15 | `ready` |
+| M4-16 | Translating tier for generated code | L | Fable 5.2 | M4-15 | `done` |
 | M4-17 | Node.js on V8, as a package | XL | Fable 5.2 | M4-10 | `done` |
 | M4-18 | RISC-V executables, translated ahead of time | L | Fable 5.2 | M3-04 | `done` |
 | M4-19 | Signal handlers in RISC-V executables | M | Fable 5.2 | M4-18 | `done` |
@@ -1236,11 +1236,50 @@ Repo: P · Depends: M4-14 · Model: Opus 5.5
   - **Found, not fixed:** `wasmos run -i` with stdin from a pipe gives the guest nothing: `printf 'x\n' | wasmos run -i <root> /bin/busybox cat` prints nothing, and a `read` in `sh` gets an empty line. Without `-t`, fd 0 reads only the run's initial stdin, and host input goes to the TTY. Not about dynamic code; the benchmark and the suite do not use stdin. Linear SUB-2623.
   - **CI:** the `pcre2-jit` job runs `tests/conformance/suite-pcre2.json` (a root of `musl`, `busybox` with links for the applets the scripts use, `pcre2` and `pcre2-tests`) with the runner's new `pcre2-tests` discover kind: 33 cases, about 50 s with six jobs here. The suite pins `pcre2` and `pcre2-tests` r0 by digest, as published from `wasmos-packages` main; 33 of 33 pass against them.
 
-### M4-16 · Translating tier: design note `S`
+### M4-16 · Translating tier for generated code `L`
 Repo: K · Depends: M4-15 · Model: Fable 5.2
-- **Do:** Write the design for interpreter-guided hot-trace / superblock translation of *dynamic* code (low hotness threshold to skip cold Sparkplug/Ignition/deopt paths, multi-block loop trace recording to avoid per-block register spills, `pc -> CompiledTrace` cache and `riscv_flush_icache`/`fence.i`/`mprotect` invalidation). Compare compiling hot traces to Wasm modules vs. emitting Cranelift IR directly via `cranelift-codegen` into a `hostmem` code slab (compile latency, Store module bloat, TCB/bounds-check cost). The second option now has a starting point: M4-18 lowers RV64GC to Cranelift IR for whole executables (`wasmos-rv64-aot`, through the foreign-code hook of arch §15), compiled as a module and not into a code slab; say what of it a trace compiler can reuse. No implementation.
-- **Since M4-15:** decided on 2026-12-03: the translating tier will be built, after this note; the note picks how. M4-15 measured what it has to beat, with PCRE2's JIT as the workload (`tests/bench/pcre2_jit.py`): the interpreter runs real JIT code at 140–190 M instructions/s, 40–230 times slower than the same JIT's native code, and slower than PCRE2's own interpreter compiled to WebAssembly in six of eight scans. Entering RV64 code costs about 210 ns and a call out about 190 ns; once instructions are cheap these dominate pattern searches with many short matches, so the design has to make entry cheaper too, not only the code. `/proc/<pid>/dyncall` gives the counts to judge a design by.
-- **Done when:** the note picks the target architecture.
+- **Was:** a design note that picks between compiling hot traces to Wasm modules and emitting Cranelift IR into a code slab of our own. The answer came out as neither, and small enough to build with the note: Cranelift IR through the engine, as M4-18 does for whole executables. The design is arch §8.13; Linear SUB-2573.
+- **Decided:**
+  - **Regions, not traces.** From a hot block, the blocks reached by falling through, branches and direct jumps, up to 256 instructions. No recorder: the translator already lowers control flow, and a region needs no side exits to compensate for.
+  - **Through the engine, reusing `wasmos-rv64-aot`.** A region is a module with one function whose body the translator supplies as Cranelift IR (the hook of arch §15, unchanged). The engine brings code memory, the bounds and protection checks on guest memory, the epoch check and unwinding; a slab of our own would have needed each of them again, in `unsafe`. The lowering is M4-18's with one difference: the registers are a hart in host memory, the interpreter's own `Cpu`, so nothing is converted between the two.
+  - **The cap is a budget.** A Store never releases a module, so a process may translate 4,096 regions and no more; after that its code is interpreted. The fork change that would lift it is Linear SUB-2685, not needed yet: Node's start-up and four workloads used 80 regions.
+  - **Hot is counted in instructions, and the limit is high:** 100,000 instructions in one block. SUB-2573 proposed 16 to 64 entries; compiling costs about 9 µs an instruction against 6 ns to interpret one, so translation pays for itself only after some 1,500 runs of every instruction in the region.
+  - **Code changes follow RISC-V:** translated code is looked at again at `riscv_flush_icache` (for its range), `fence.i`, and a change of mapping or protection, not at every entry as the interpreter's blocks are.
+  - **Regions chain** through a table of function references, because a transfer through the host costs 200 ns.
+- **Measured** with `tests/bench/node_tier.mjs`, release build on Apple silicon, `node` 26.14 from `wasmos-node` (V8 for wasm64 with the RV64 JIT), `WASMOS_RV64_TIER=off` against the default:
+
+  | | Interpreter only | With the tier |
+  |---|---|---|
+  | Start-up to the first task | 395 ms | 420 ms, 26 regions, 36 ms translating |
+  | `fib(27)`, 42 M instructions | 288 ms | 27 ms |
+  | A loop of 10⁷ additions, 108 M | 425 ms | 17 ms |
+  | Sorting 200,000 numbers with a comparator, 696 M | 5,860 ms | 530 ms |
+  | 2,000 `JSON` round trips, 1.5 M | 21 ms | 21 ms |
+
+  - **The limit,** on the same run (start-up; regions and time translating in it; then the four workloads):
+
+    | Limit | Start-up | `fib` | Loop | Sort | `JSON` |
+    |---|---|---|---|---|---|
+    | off | 395 ms | 288 | 425 | 5,860 | 21 |
+    | 5,000 | 830 ms (338, 540 ms) | 25 | 21 | 555 | 19 |
+    | 20,000 | 570 ms (150, 220 ms) | 23 | 21 | 530 | 21 |
+    | 50,000 | 440 ms (62, 86 ms) | 24 | 17 | 515 | 19 |
+    | 100,000 | 410 ms (25, 36 ms) | 27 | 17 | 515 | 19 |
+    | 200,000 | 400 ms (8, 17 ms) | 28 | 16 | 600 | 18 |
+    | 500,000 | 400 ms (1, 2 ms) | 38 | 19 | 900 | 19 |
+
+  - **The pieces,** `crates/vm/tests/rv64_dyncall_speed.rs`: a three-instruction loop runs at 166 M instructions/s interpreted and is compiled to almost nothing; a call of a 64-byte loop of `lbu` runs at 140 M/s interpreted, 580 M/s translated with each transfer through the host, and 3.8 G/s with the table.
+  - **Compiling:** 234 regions of 35,515 instructions took 319 ms: 9 µs an instruction, 0.37 ms for a region of 20 or fewer, 2.1 ms for one of 200 or more. Finding a region is 4% of that and instantiating it 0.3%.
+- **Tested:** every `rv64_dyncall_*` guest runs interpreted and with every block translated, and must write the same (`rv64_dyncall::run_wasm`); `crates/vm/tests/rv64_tier.rs` has the limit, the chaining, the budget, the code changes and an `lr`/`sc` pair with a branch between them; `rv64_dyncall_code_changes.rs`, which is about code that changes with no flush, runs on the interpreter alone. A Node.js script that makes V8 deoptimize, throw through hot frames, compile regular expressions and take a WebAssembly memory trap in translated code prints the same with the tier off, at the default and at a limit of 2,000.
+- **Found on the way:**
+  - A block that is translated is left for each time it is reached, and leaving the interpreter drops an `lr`'s reservation: an `lr`/`sc` loop with a taken branch inside it never ended. The interpreter now reports nothing while a reservation is held.
+  - Translated code has a preemption check at its entry, so a pending signal can be delivered there, before the first instruction, where the interpreter delivers only at the end of a budget. Both are instruction boundaries; a test that relied on the second was changed.
+- **Left for later:**
+  1. **The gate and the call out** (210 and 190 ns) are now most of a call-heavy workload: the sort is 200,000 calls out, and M4-15's alternation scan is 12,363 entries.
+  2. **Start-up.** Node's is no faster: 15 M instructions spread thin. A compiled-region cache on disk would let the limit come down.
+  3. **PCRE2's benchmark** (`tests/bench/pcre2_jit.py`) has only been run on a machine busy with other work, so its times are not recorded here. Within each run, the JIT's time over that of PCRE2's interpreter compiled to WebAssembly was 0.6 to 9.2 without the tier (the JIT faster in one scan of eight) and 0.05 to 1.26 with it (faster in seven; `alternation`, 12,363 entries, is the eighth). `tiny-match` and `tiny-nomatch`, 1,000 entries each, are still 1.5 times slower with the JIT. Run it again on an idle machine, with the native reference. The suite (`suite-pcre2.json`) passes, 33 of 33, at the default limit and at zero.
+  4. Atomic, CSR and vector instructions in regions; compiling off the running thread; releasing regions (SUB-2685).
+- **Done when:** met. The architecture is picked, built and measured.
 
 ### M4-17 · Node.js on V8, as a package `XL`
 Repo: K, P · Depends: M4-10 · Model: Fable 5.2
@@ -1732,7 +1771,7 @@ Repo: K · Depends: M8-01 · Model: Opus 5.5
 |---|---|
 | Parallel threads within a process | arch Appendix B |
 | Copy-on-write fork | possible later because the kernel owns the mappings; not needed for correctness |
-| A translating tier for RV64 dynamic code | design note only (M4-16). Whole executables are translated ahead of time (M4-18) |
+| A translating tier for RV64 dynamic code | built (M4-16, arch §8.13). Whole executables are translated ahead of time (M4-18) |
 | Memory overcommit | decided by experience after M3 |
 | A process-level OOM killer | the default is to end the whole OS; killing one process only makes sense once an OS runs something that supervises its children |
 | Unloading libraries on `dlclose` | Wasmtime cannot free instances from a live Store |
