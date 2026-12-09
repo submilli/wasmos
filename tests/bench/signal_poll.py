@@ -219,8 +219,8 @@ def summarize(res: dict) -> dict[str, dict]:
     return {"keys": keys, "workloads": table}
 
 
-UNITS = {"ins": ("instructions (billions)", 1e9), "cyc": ("cycles (billions)", 1e9),
-         "cpu": ("CPU time (s)", 1.0), "wall": ("wall time (s)", 1.0)}
+UNITS = {"ins": ("instructions", "billions", 1e9), "cyc": ("cycles", "billions", 1e9),
+         "cpu": ("CPU time", "s", 1.0), "wall": ("wall time", "s", 1.0)}
 
 
 def report(result: dict) -> str:
@@ -228,8 +228,8 @@ def report(result: dict) -> str:
     keys, table = summary["keys"], summary["workloads"]
     lines = [f"Host: {result['host']}; counted with {result['counter']}; best of {result['runs']}", ""]
     for k in keys:
-        unit, scale = UNITS[k]
-        lines += [f"**{unit}**, start-up subtracted; overhead of `polled` relative to `unpolled`", "",
+        what, unit, scale = UNITS[k]
+        lines += [f"**{what} ({unit})**, start-up subtracted; overhead of `polled` relative to `unpolled`", "",
                   "| workload | unpolled | polled | overhead |", "|---|---:|---:|---:|"]
         for w, row in table.items():
             cell = row[k]

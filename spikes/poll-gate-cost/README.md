@@ -24,7 +24,8 @@ workloads and six Python workloads; "worst" is the worst single workload.
   they are not tabulated. Raw output is in `results/`.
 - The polls call an empty function when the flag is set; it never is. The gates end in `unreachable`
   for a dynamic target, since no RV64 bridge exists yet. Both measure the fast path only.
-- Not measured: Linux, x86-64, and binaries built by a real v2 toolchain. Plan issue M5-09 covers that.
+- Not measured: Linux, x86-64, and binaries built by a real v2 toolchain. Plan issue M5-09 measured
+  those with `tests/bench/signal_poll.py`; the figures are in `docs/abi.md` §10.2.
 
 ## How it works
 

@@ -501,6 +501,21 @@ Measured on 2026-11-28 (`spikes/poll-gate-cost`, macOS arm64, extra retired inst
 | compiled-in: flag in a global the module defines | +3.8% | +8.0% | +0.7% |
 | **engine safepoint (chosen)** | **−4.5%** | **+0.4%** | **+0.6%** |
 
+Re-measured on 2026-12-09 (M5-09; `tests/bench/signal_poll.py`, and the workflow `bench-signal-poll.yml` for Linux) on the released v2 packages. The same nine busybox and six Python workloads run with the packages as built, and again with `__submilli_signal_poll` renamed in every module so that the engine emits no poll blocks. Each figure is what the poll blocks cost: the mean over the workloads, with the worst single workload in brackets, start-up subtracted, best of 3 runs (2 on macOS).
+
+| Host | Counted | busybox | Python |
+|---|---|---|---|
+| macOS arm64 (Apple M4 Pro) | instructions | +1.7% (+3.0%, `awk`) | +0.6% (+1.1%) |
+| | CPU time | −0.1% (+2.7%) | −0.7% (+1.9%) |
+| Linux arm64 (GitHub `ubuntu-24.04-arm`, Neoverse N2) | instructions | +1.8% (+3.1%, `awk`) | +0.7% (+1.0%) |
+| | cycles | +1.9% (+4.2%) | +0.8% (+1.5%) |
+| | CPU time | +1.9% (+4.3%) | +0.9% (+1.5%) |
+| **Linux x86-64** (GitHub `ubuntu-latest`, AMD EPYC 9V74) | CPU time | **+3.5% (+18.4%, `wc`)** | **+7.9% (+12.2%)** |
+
+- The poll blocks are never entered in these runs. Their cost is in the code around them: a function with a block that calls out gets a different register allocation on its hot paths.
+- On arm64 that costs under 2% on average on both hosts. On x86-64 it costs more: Python's `loops`, `objects` and `containers` workloads run 11–12% slower, and busybox `wc` 18% slower. Run-to-run variation was under 1%, so this is not noise. The GitHub x86-64 runner has no hardware counters, so there are no instruction counts for it. Plan issue M5-10 follows this up.
+- The first measurement's −4.5% compared rewritten v1 binaries with and without an exported poll, which changed more than the poll blocks. These figures replace it.
+
 ### 10.3 Delivery
 
 `__submilli_signal_poll` takes no parameters and returns nothing. It may run handlers, and it may not return at all if a handler leaves through `siglongjmp`. It does this:
@@ -1208,5 +1223,5 @@ A statically linked executable keeps 64 KiB pages. `execve` gives the new image 
 
 Settled by measurement on 2026-11-28 (`spikes/poll-gate-cost`; extra instructions executed, on rewritten v1 binaries, macOS arm64):
 
-- **Loop polls use engine safepoints (M0-20); compiled-in polls (M0-10) and `SIGNAL_POLLS` are dropped.** Compiled-in polls cost +15.1% on busybox (+24.7% worst) and +1.5% on Python with the flag in memory, +6.6% at a fixed address, +6.0% in an imported global, and +3.8% in a defined global. Calling `__submilli_signal_poll` from the cold slow path of Wasmtime's epoch check leaves the fast path untouched (−4.5% average / +0.4% worst on busybox, +0.6% on Python) with no host frame under the handler. Jumping out of a handler back into the very function it interrupted remains limited to sites already covered by a `try_table` ([10.2](#102-polling-and-engine-safepoints)); lifting that limit would need compiler-emitted polls.
+- **Loop polls use engine safepoints (M0-20); compiled-in polls (M0-10) and `SIGNAL_POLLS` are dropped.** Compiled-in polls cost +15.1% on busybox (+24.7% worst) and +1.5% on Python with the flag in memory, +6.6% at a fixed address, +6.0% in an imported global, and +3.8% in a defined global. Calling `__submilli_signal_poll` from the cold slow path of Wasmtime's epoch check leaves the fast path untouched (−4.5% average / +0.4% worst on busybox, +0.6% on Python) with no host frame under the handler. Re-measured on the v2 packages in M5-09 ([10.2](#102-polling-and-engine-safepoints)): under 2% on arm64, but +3.5% on busybox and +7.9% on Python in CPU time on Linux x86-64 (M5-10). Jumping out of a handler back into the very function it interrupted remains limited to sites already covered by a `try_table` ([10.2](#102-polling-and-engine-safepoints)); lifting that limit would need compiler-emitted polls.
 - **The gate is accepted as specified.** It costs 1.2% on busybox on average, 9% on `sort`, where nearly all the work is comparison callbacks, and 2.2% on Python. If that ever matters, Wasmtime can inline the gates.

@@ -177,7 +177,8 @@ Last updated: 2026-12-09. This is the only place status is recorded.
 | M5-06 | CPU time | S | Opus 5.5 | M2-11 | `done` |
 | M5-07 | Thread limits | S | Opus 5.5 | M3-05 | `done` |
 | M5-08 | Thread conformance | M | Opus 5.5 | M5-02, M5-03 | `done` |
-| M5-09 | Poll overhead | S | Opus 5.5 | M0-20 | `ready` |
+| M5-09 | Poll overhead | S | Opus 5.5 | M0-20 | `done` |
+| M5-10 | Poll blocks on x86-64 | M | Fable 5.2 | M5-09 | `ready` |
 
 **M6 — Shared memory**
 
@@ -1577,6 +1578,18 @@ Repo: K, P · Depends: M5-02, M5-03 · Model: Opus 5.5
 Repo: K, P · Depends: M0-20 · Model: Opus 5.5
 - **Do:** Re-measure engine-safepoint signal polls (chosen in M0-20) on Linux x86-64 and arm64, on real workloads, once v2 packages are built. The first measurement was on macOS arm64 only, on rewritten binaries.
 - **Done when:** the numbers are recorded in `abi.md`.
+- **Outcome (2026-12-09):**
+  - `tests/bench/signal_poll.py` runs the workloads of M0-20 on the released v2 packages twice: as built, and with `__submilli_signal_poll` renamed at the same length in every module, so the engine emits no poll blocks. A signal sent to a loop that makes no syscalls is handled in the first image and never in the second. `bench-signal-poll.yml` runs it by hand on linux-x86_64 and linux-arm64 (run 48318410760).
+  - Figures in `abi.md` §10.2. On macOS and Linux arm64 the poll blocks add 1.7–1.8% instructions on busybox and 0.6–0.7% on Python, and time stays within 2% on average. On Linux x86-64 they add 3.5% CPU time on busybox (18.4% on `wc`) and 7.9% on Python (11–12% on three workloads). Run-to-run variation was under 1%. The runner has no hardware counters, so x86-64 has no instruction counts.
+  - The −4.5% of M0-20 compared rewritten v1 binaries that differed by more than the poll blocks. `abi.md` and `arch.md` now give both measurements. Risk 1 holds on x86-64, and M5-10 follows it up.
+
+### M5-10 · Poll blocks on x86-64 `M`
+Repo: K · Depends: M5-09 · Model: Fable 5.2
+- **Why:** on Linux x86-64 the engine-safepoint poll blocks of M0-20 cost 3.5% CPU time on busybox and 7.9% on Python, and up to 18% on single workloads. On arm64 they cost under 2% (M5-09, `abi.md` §10.2). The blocks are never entered, so the cost comes from what they make Cranelift do to the hot code around them. A call on the cold path is not enough to explain it: without a poll function the slow path already calls the `new_epoch` libcall. What the poll adds is a Wasm call, which becomes a `try_call` that clobbers every register inside a `try_table` region.
+- **Do:**
+  - Find what changes in the hot code on x86-64. Compile one module both ways (as built, and with the poll function renamed, as `tests/bench/signal_poll.py` does) and compare the machine code of the functions that slowed down: busybox `wc` and CPython's evaluation loop.
+  - Change the code the fork emits for the poll so that the hot path no longer pays for it. Keep the six properties of M0-20 and their tests, and keep the change to the fork small and generic.
+- **Done when:** `bench-signal-poll.yml` shows the poll blocks within 2% on average on linux-x86_64 and no worse than now on linux-arm64, and the figures in `abi.md` §10.2 are updated.
 
 ---
 
@@ -1792,7 +1805,7 @@ Repo: K · Depends: M8-01 · Model: Opus 5.5
 
 | # | Risk | Affects | Mitigation |
 |---|---|---|---|
-| 1 | Engine-safepoint cold blocks regress Cranelift register allocation on Linux x86-64 or arm64 | M5-09 | benchmarked on macOS arm64 in M0-20 (−4.5% / +0.6%); re-verify on Linux in M5-09 |
+| 1 | Engine-safepoint cold blocks regress Cranelift register allocation on Linux x86-64 or arm64 | M5-09, M5-10 | re-measured on v2 packages in M5-09: under 2% on arm64, but +3.5% (busybox) and +7.9% (Python) CPU time on Linux x86-64; M5-10 fixes the x86-64 code |
 | 2 | The dynamic-call gate slows indirect-call-heavy code | M0-12 | measured in M0-12; gates are small enough to inline later |
 | 3 | Enforced protection behaves differently on Linux | M3-03, M3-04 | the tests of M3-03 and M3-04 run on both hosts in CI |
 | 4 | The Wasmtime fork makes upgrades slow | all | keep the fork to the table in arch §15; one test per change; upgrade on a schedule |
