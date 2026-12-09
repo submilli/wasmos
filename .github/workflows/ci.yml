@@ -531,8 +531,12 @@ jobs:
       - name: Run kernel unit & model-check tests under ThreadSanitizer
         run: cargo -Zbuild-std test --target x86_64-unknown-linux-gnu -p wasmos-kernel --lib
 
+      # One test is skipped: it faults inside an atomic operation, which the sanitizer does in
+      # its own runtime under a lock that the fault handler's atomics then wait for.
       - name: Run hostmem tests under ThreadSanitizer
-        run: cargo -Zbuild-std test --target x86_64-unknown-linux-gnu -p wasmos-hostmem --features wasmtime --lib --tests
+        run: |
+          cargo -Zbuild-std test --target x86_64-unknown-linux-gnu -p wasmos-hostmem --features wasmtime --lib --tests -- \
+            --skip atomic_operations_past_the_end_of_the_file
 
       - name: Run multi-vCPU VM & concurrency suites under ThreadSanitizer
         run: |

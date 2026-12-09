@@ -93,7 +93,7 @@ fn a_mapping_past_the_end_of_the_file_reads_zeros_and_follows_the_file_when_it_g
     assert_eq!(read(&r, PAGE - 16, 32), [0_u8; 32], "a page past the end reads zeros");
     assert_eq!(r.is_zero(PAGE, 2 * PAGE).ok(), Some(true));
     r.write_from(2 * PAGE, b"lost").unwrap_or_else(|e| panic!("write past the end: {e}"));
-    assert_eq!(r.atomic_load_u32(2 * PAGE + 4).ok(), Some(0));
+    assert_eq!(read(&r, 2 * PAGE, 4), [0; 4]);
     assert_eq!(file.metadata().map(|m| m.len()).ok(), Some(100), "nothing past the end reaches the file");
 
     file.set_len(3 * PAGE as u64).unwrap_or_else(|e| panic!("grow: {e}"));
@@ -120,12 +120,28 @@ fn truncating_a_mapped_file_leaves_zeros_and_no_fault() {
     assert_eq!(read(&a, 2 * PAGE, 2), [0, 0], "the truncated tail reads zeros");
     assert_eq!(read(&b, 3 * PAGE, 2), [0, 0], "in a read-only mapping too");
     assert!(matches!(b.write_from(3 * PAGE, b"x"), Err(HostMemError::AccessDenied { .. })));
-    assert_eq!(a.atomic_cmpxchg_u64(2 * PAGE, 0, 9).ok(), Some(Ok(0)));
-    assert_eq!(a.atomic_load_u64(2 * PAGE).ok(), Some(0), "a store past the end is lost");
 
     file.set_len(0).unwrap_or_else(|e| panic!("truncate: {e}"));
     assert_eq!(read(&a, 0, 4), [0; 4]);
     assert_eq!(a.page_state(0).ok(), Some(PageState::Shared(Access::ReadWrite)), "the pages stay mapped");
+}
+
+/// The ThreadSanitizer job skips this test by name. The sanitizer does an instrumented atomic
+/// operation inside its runtime, holding a lock of the thread; the fault is taken there, and
+/// the first atomic the handler loads waits for that lock for ever. Without the sanitizer the
+/// operation is one instruction of ours.
+#[test]
+fn atomic_operations_past_the_end_of_the_file_read_zeros_and_store_nothing() {
+    let file = host_file(100);
+    let obj = object(&file);
+    let r = reservation(4);
+    r.map_shared(0, 3 * PAGE, &obj, 0, Access::ReadWrite).unwrap_or_else(|e| panic!("map: {e}"));
+    assert_eq!(r.atomic_load_u32(2 * PAGE + 4).ok(), Some(0));
+    assert_eq!(r.atomic_cmpxchg_u64(2 * PAGE, 0, 9).ok(), Some(Ok(0)));
+    assert_eq!(r.atomic_load_u64(2 * PAGE).ok(), Some(0), "a store past the end is lost");
+    assert!(r.atomic_store_u32(PAGE, 7).is_ok());
+    assert_eq!(r.atomic_cmpxchg_u32(PAGE, 0, 1).ok(), Some(Ok(0)));
+    assert_eq!(file.metadata().map(|m| m.len()).ok(), Some(100), "nothing past the end reaches the file");
 }
 
 #[test]
