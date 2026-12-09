@@ -1,0 +1,79 @@
+{
+  "kind": "fixture-rootfs",
+  "manifest": "crates/kernel/tests/fixtures/manifest.json",
+  "dirs": [
+    "bin",
+    "etc",
+    "lib",
+    "root",
+    "tmp",
+    "usr",
+    "usr/bin",
+    "usr/lib",
+    "usr/share"
+  ],
+  "overlays": [
+    {
+      "name": "musl",
+      "abi": 2,
+      "reference": "ghcr.io/wasmos-pkgs/musl@sha256:dc870dee55bbcc183497d4307f89ac1a0ecf2bde102f1605924f6b1972b85655"
+    },
+    {
+      "name": "zlib",
+      "abi": 2,
+      "reference": "ghcr.io/wasmos-pkgs/zlib@sha256:c90de41666767e9814ff1d489a8fc0322da475985f429eb08abaa10a145e8465"
+    },
+    {
+      "name": "bzip2",
+      "abi": 2,
+      "reference": "ghcr.io/wasmos-pkgs/bzip2@sha256:f95848047ab9232d2049d588befd6e3af3b172fa85b06839d43a61b765dad4b5"
+    },
+    {
+      "name": "xz",
+      "abi": 2,
+      "reference": "ghcr.io/wasmos-pkgs/xz@sha256:0cf5f86738b638d1ced1becb7128e6cfcf0e6efc817e87ca62ba0480b03925ec"
+    },
+    {
+      "name": "sqlite",
+      "abi": 2,
+      "reference": "ghcr.io/wasmos-pkgs/sqlite@sha256:353832b32a56074dc6ebba278b4346cd09073856b574ab33f6aaebff41635b52"
+    },
+    {
+      "name": "openssl",
+      "abi": 2,
+      "reference": "ghcr.io/wasmos-pkgs/openssl@sha256:5b5c210c2771ade300aef131a053ec14363e07493a5a5deeba9a74278dabea90"
+    },
+    {
+      "name": "ncurses",
+      "abi": 2,
+      "reference": "ghcr.io/wasmos-pkgs/ncurses@sha256:7fbc0727d8cd09c914976d743c9c6f691c072765ee2212ce642411219e63e8ba"
+    },
+    {
+      "name": "libffi",
+      "abi": 2,
+      "reference": "ghcr.io/wasmos-pkgs/libffi@sha256:b11181283786270a7edd2c2ee99aa697076117664d233857af784958978e0082"
+    },
+    {
+      "name": "python",
+      "abi": 2,
+      "reference": "ghcr.io/wasmos-pkgs/python@sha256:8925bb5ed872e244a91dc50e6f5d2af15152621dcf17d306da210f3944633e7a"
+    },
+    {
+      "name": "busybox",
+      "abi": 2,
+      "reference": "ghcr.io/wasmos-pkgs/busybox@sha256:c4ad5c5867c7ea35f36307232c212a6d401f023381a0b63dd6d2b42d4ffc5d1e"
+    }
+  ],
+  "repo_files": [
+    {
+      "src": "tests/bench/signal_poll/workload.py",
+      "dest": "root/workload.py"
+    }
+  ],
+  "symlinks": [
+    {
+      "dest": "bin/sh",
+      "target": "busybox"
+    }
+  ]
+}

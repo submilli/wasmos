@@ -1,0 +1,57 @@
+# The benchmark of arch-plan.md M5-09: what the engine-safepoint signal poll (docs/abi.md §10.2)
+# costs the released v2 packages, on linux-x86_64 and linux-arm64. Run by hand; the tables go to
+# the job summary and the numbers to an artifact. Instructions are counted with `perf` where the
+# runner allows it; otherwise read CPU time, and the overheads more than the absolute numbers.
+name: Signal poll benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Rounds of each measurement (the best is kept)
+        default: "3"
+
+jobs:
+  bench:
+    name: Benchmark (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-signal-poll-${{ matrix.target }}
+
+      - name: Install perf
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" || true
+          sudo sysctl -w kernel.perf_event_paranoid=1 || true
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Build wasmos
+        run: cargo build --release -p wasmos-cli --bin wasmos
+
+      - name: Run the benchmark
+        run: |
+          python3 tests/bench/signal_poll.py \
+            --wasmos target/release/wasmos \
+            --runs "${{ inputs.runs }}" \
+            --json bench-signal-poll-${{ matrix.target }}.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-signal-poll-${{ matrix.target }}
+          path: bench-signal-poll-${{ matrix.target }}.json
