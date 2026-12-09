@@ -20,7 +20,8 @@ use support::{
 };
 use tokio::sync::mpsc;
 use wasmos_abi::linux::{
-    RISCV_HWPROBE_BASE_BEHAVIOR_IMA, RISCV_HWPROBE_IMA_C, RISCV_HWPROBE_IMA_FD, RISCV_HWPROBE_IMA_V,
+    RISCV_HWPROBE_BASE_BEHAVIOR_IMA, RISCV_HWPROBE_EXT_ZBA, RISCV_HWPROBE_EXT_ZBB,
+    RISCV_HWPROBE_EXT_ZBS, RISCV_HWPROBE_IMA_C, RISCV_HWPROBE_IMA_FD, RISCV_HWPROBE_IMA_V,
     RISCV_HWPROBE_KEY_BASE_BEHAVIOR, RISCV_HWPROBE_KEY_IMA_EXT_0, RISCV_HWPROBE_KEY_TIME_CSR_FREQ,
     RISCV_HWPROBE_WHICH_CPUS,
 };
@@ -86,7 +87,12 @@ fn a_guest_sees_the_rv64_machine_of_the_abi() {
     let out = run_wasm(&p.finish(), &["/bin/test"], &[], b"");
     assert_eq!(out.exit_code, 0);
     let (records, cpuinfo) = out.stdout.split_at(out.stdout.len().min(15 * 8));
-    let ext = RISCV_HWPROBE_IMA_FD | RISCV_HWPROBE_IMA_C | RISCV_HWPROBE_IMA_V;
+    let ext = RISCV_HWPROBE_IMA_FD
+        | RISCV_HWPROBE_IMA_C
+        | RISCV_HWPROBE_IMA_V
+        | RISCV_HWPROBE_EXT_ZBA
+        | RISCV_HWPROBE_EXT_ZBB
+        | RISCV_HWPROBE_EXT_ZBS;
     let probed: Vec<i64> = [
         (RISCV_HWPROBE_KEY_BASE_BEHAVIOR, RISCV_HWPROBE_BASE_BEHAVIOR_IMA),
         (RISCV_HWPROBE_KEY_IMA_EXT_0, ext),
@@ -110,7 +116,7 @@ fn a_guest_sees_the_rv64_machine_of_the_abi() {
     let cpuinfo = String::from_utf8_lossy(cpuinfo);
     let isa: Vec<&str> = cpuinfo.lines().filter(|l| l.starts_with("isa")).collect();
     assert!(!isa.is_empty(), "no isa line in {cpuinfo}");
-    assert!(isa.iter().all(|l| *l == "isa\t\t: rv64imafdcv_zicsr_zifencei"), "{isa:?}");
+    assert!(isa.iter().all(|l| *l == "isa\t\t: rv64imafdcv_zicsr_zifencei_zba_zbb_zbs"), "{isa:?}");
 }
 
 /// PID 1 maps code, makes part of it writable, then forks; each stops on the TTY with its umask

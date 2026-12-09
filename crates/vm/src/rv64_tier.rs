@@ -37,8 +37,8 @@ use crate::state::StoreResourceLimits;
 pub(crate) const REGION_INSTS: usize = 256;
 
 /// Slots in a process's table of regions: a power of two. Two entries whose addresses share
-/// a slot cannot both be reached from other regions; the second is entered from the host.
-pub(crate) const TABLE_SLOTS: u32 = 1 << 14;
+/// a slot cannot both be reached from other regions at once; the active one claims the slot.
+pub(crate) const TABLE_SLOTS: u32 = 1 << 16;
 
 /// Most translated regions the host keeps for other processes to use.
 const KEPT_MODULES: usize = 16_384;
@@ -80,10 +80,13 @@ impl RegionModules {
 
 /// A translated region in this process.
 pub(crate) struct Region {
+    pub(crate) module: Module,
     pub(crate) func: Func,
     /// The bytes it was translated from: the address of each run of them.
     pub(crate) code: Vec<(u64, Box<[u8]>)>,
     pub(crate) entries: Vec<u64>,
+    /// Instruction addresses in lowering order (`srcloc == 2 + i`).
+    pub(crate) pcs: Box<[u64]>,
     /// Whether `code` is what memory held when the program last said its code changed. A
     /// region that is not fresh is in no slot of the table, and is compared with memory
     /// before it runs again.
@@ -231,23 +234,51 @@ impl Tier {
         self.regions.get(index)?.as_ref()
     }
 
+    /// Resolves a trapping `module` + `module_offset` (`srcloc`) back to its guest RV64 `pc`.
+    pub(crate) fn fault_pc(&self, module: &Module, offset: usize) -> Option<u64> {
+        let base = usize::try_from(region::SRCLOC_BASE).ok()?.saturating_add(1);
+        let index = offset.checked_sub(base)?;
+        self.regions
+            .iter()
+            .flatten()
+            .find(|region| Module::same(&region.module, module))
+            .and_then(|region| region.pcs.get(index).copied())
+    }
+
     /// Region `index` was compared with memory and is what memory holds. Returns the slots
-    /// of the table to set to its function: those of its entries that no region has.
+    /// of the table to set to its function: its primary `head` always, and any secondary
+    /// entries whose slot is free.
     pub(crate) fn link(&mut self, index: usize) -> Vec<u32> {
         let Some(Some(region)) = self.regions.get_mut(index) else { return Vec::new() };
         region.fresh = true;
         let owner = u32::try_from(index).map_or(0, |index| index.saturating_add(1));
+        if owner == 0 {
+            return Vec::new();
+        }
         let mut slots = Vec::new();
-        for &entry in &region.entries {
+        for (ord, &entry) in region.entries.iter().enumerate() {
             let slot = region::slot(entry, TABLE_SLOTS);
             if let Some(held) = self.owners.get_mut(usize::try_from(slot).unwrap_or(usize::MAX)) {
-                if *held == 0 && owner != 0 {
+                if (*held == 0 || ord == 0) && *held != owner {
                     *held = owner;
                     slots.push(slot);
                 }
             }
         }
         slots
+    }
+
+    /// Promotes `pc` (an entry of fresh region `index` that missed the table due to a slot
+    /// collision) into `REGIONS_TABLE` so future transitions stay in compiled code.
+    pub(crate) fn promote_entry(&mut self, index: usize, pc: u64) -> Option<u32> {
+        let owner = u32::try_from(index).ok()?.checked_add(1)?;
+        let slot = region::slot(pc, TABLE_SLOTS);
+        let held = self.owners.get_mut(usize::try_from(slot).ok()?)?;
+        if *held == owner {
+            return None;
+        }
+        *held = owner;
+        Some(slot)
     }
 
     /// Takes region `index` out of the table.

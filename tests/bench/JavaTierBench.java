@@ -33,6 +33,7 @@ import java.util.function.LongSupplier;
 
 public class JavaTierBench {
     private static final Path DYNCALL = Path.of("/proc/self/dyncall");
+    private static volatile long sink;
 
     private static Map<String, Long> readCounts() {
         Map<String, Long> out = new LinkedHashMap<>();
@@ -160,8 +161,42 @@ public class JavaTierBench {
         return out.get();
     }
 
+    private static double runBatchInJoinedThread(LongSupplier fn, int count) throws InterruptedException {
+        AtomicLong elapsedNs = new AtomicLong();
+        AtomicLong errFlag = new AtomicLong();
+        final Throwable[] failure = new Throwable[1];
+        Thread t = new Thread(() -> {
+            try {
+                long t0 = System.nanoTime();
+                long acc = 0;
+                for (int i = 0; i < count; i++) {
+                    acc ^= fn.getAsLong();
+                }
+                sink = acc;
+                elapsedNs.set(System.nanoTime() - t0);
+            } catch (Throwable ex) {
+                failure[0] = ex;
+                errFlag.set(1);
+            }
+        }, "bench-steady");
+        t.start();
+        t.join();
+        if (errFlag.get() != 0) {
+            throw new RuntimeException("steady phase failed", failure[0]);
+        }
+        return elapsedNs.get() / 1_000_000.0 / count;
+    }
+
     public static void main(String[] args) throws Exception {
-        String only = args.length > 0 ? args[0] : null;
+        boolean coldOnly = false;
+        String only = null;
+        for (String arg : args) {
+            if ("--cold-only".equals(arg)) {
+                coldOnly = true;
+            } else if (only == null) {
+                only = arg;
+            }
+        }
         long uptimeMs = ManagementFactory.getRuntimeMXBean().getUptime();
 
         runInJoinedThread(() -> 0L);
@@ -200,6 +235,34 @@ public class JavaTierBench {
                 name, ms, value, insts / 1e6, pct, regions, regionCalls, transUs / 1000.0, entries, callouts
             );
             before = after;
+        }
+
+        if (!coldOnly) {
+            final int warmup = 15;
+            final int steady = 5;
+            System.out.printf("steady-state (%d warmup, avg of %d):%n", warmup, steady);
+            for (Map.Entry<String, LongSupplier> entry : phases.entrySet()) {
+                String name = entry.getKey();
+                if (only != null && !name.startsWith(only)) {
+                    continue;
+                }
+                LongSupplier fn = entry.getValue();
+                runBatchInJoinedThread(fn, warmup);
+                Map<String, Long> sBefore = readCounts();
+                double avgMs = runBatchInJoinedThread(fn, steady);
+                Map<String, Long> sAfter = readCounts();
+                long insts = delta(sAfter, sBefore, "instructions") / steady;
+                long trans = delta(sAfter, sBefore, "translated") / steady;
+                long regions = delta(sAfter, sBefore, "regions");
+                long regionCalls = delta(sAfter, sBefore, "region_calls") / steady;
+                long transUs = delta(sAfter, sBefore, "translate_us");
+                long callouts = delta(sAfter, sBefore, "callouts") / steady;
+                double pct = insts > 0 ? (100.0 * trans / insts) : 0.0;
+                System.out.printf(
+                    "  %s: %.1f ms/iter, %.1f M instructions (%.1f%% translated), +%d regions, %d region calls/iter, %.1f ms translating, %d callouts/iter%n",
+                    name, avgMs, insts / 1e6, pct, regions, regionCalls, transUs / 1000.0, callouts
+                );
+            }
         }
     }
 }

@@ -120,7 +120,12 @@ impl Node {
     }
 }
 
-fn node(block: &Block, index: &BTreeMap<u64, usize>, every_access: bool) -> Node {
+fn node(
+    block: &Block,
+    index: &BTreeMap<u64, usize>,
+    local_edges: Option<(Option<usize>, &[usize])>,
+) -> Node {
+    let every_access = local_edges.is_some();
     let ecall = matches!(block.term, Term::Ecall { .. });
     let mut steps = Vec::with_capacity(block.insts.len());
     let mut checked: RegSet = 0;
@@ -157,6 +162,18 @@ fn node(block: &Block, index: &BTreeMap<u64, usize>, every_access: bool) -> Node
         }
         Term::IndirectJump { .. } => {
             node.indirect = true;
+            node.leaves = true;
+        }
+        Term::Call { target: None, .. } if local_edges.is_some() => {
+            if let Some((Some(head), _)) = local_edges {
+                node.succs.push(head);
+            }
+            node.leaves = true;
+        }
+        Term::Ret if local_edges.is_some() => {
+            if let Some((_, returns)) = local_edges {
+                node.succs.extend_from_slice(returns);
+            }
             node.leaves = true;
         }
         Term::Call { .. } | Term::Ret | Term::Trap => node.leaves = true,
@@ -236,19 +253,27 @@ fn choose_syncs(nodes: &[Node], dirty_in: &[RegSet]) -> BTreeSet<u64> {
 }
 
 pub fn analyze(blocks: &[Block]) -> Flow {
-    analyze_with(blocks, false)
+    analyze_with(blocks, None)
 }
 
 /// The analysis for a region of code a program generated (`crate::region`). There the register
 /// file is the interpreter's hart, and a fault has to leave it exactly as the interpreter
 /// would find it, so every load and store is a fault site and every site is a sync point.
-pub fn analyze_region(blocks: &[Block]) -> Flow {
-    analyze_with(blocks, true)
+pub fn analyze_region(blocks: &[Block], local_call: Option<u64>, local_returns: &[u64]) -> Flow {
+    analyze_with(blocks, Some((local_call, local_returns)))
 }
 
-fn analyze_with(blocks: &[Block], every_access: bool) -> Flow {
+fn analyze_with(blocks: &[Block], region_edges: Option<(Option<u64>, &[u64])>) -> Flow {
+    let every_access = region_edges.is_some();
     let index: BTreeMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
-    let nodes: Vec<Node> = blocks.iter().map(|block| node(block, &index, every_access)).collect();
+    let local_indices: Option<(Option<usize>, Vec<usize>)> = region_edges.map(|(call, returns)| {
+        (
+            call.and_then(|c| index.get(&c).copied()),
+            returns.iter().filter_map(|e| index.get(e).copied()).collect(),
+        )
+    });
+    let local_ref = local_indices.as_ref().map(|(call, rets)| (*call, rets.as_slice()));
+    let nodes: Vec<Node> = blocks.iter().map(|block| node(block, &index, local_ref)).collect();
     let none = BTreeSet::new();
     let (unsynced_in, _) = dirty(&nodes, &none);
     let syncs = if every_access {

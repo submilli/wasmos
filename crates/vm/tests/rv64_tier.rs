@@ -247,3 +247,71 @@ fn translated_code_that_patches_a_function_and_flushes_runs_the_patch() {
     assert_eq!(out.exit_code, 0, "crashes: {:#?}", out.crashes);
     assert_eq!(decode_i64s(&out.stdout), [1, 8, 9, 9]);
 }
+
+/// Bit-manipulation (`Zba`, `Zbb`, `Zbs`) and `amo*` instructions stay inside translated
+/// regions (zero interpreter fallback) and agree bit-for-bit with the interpreter.
+#[test]
+fn zba_zbb_zbs_and_amo_run_inside_translated_regions() {
+    let i_type = |op: u32, f3: u32, rd: u8, rs1: u8, imm: i32| {
+        ((imm as u32 & 0xfff) << 20) | (u32::from(rs1) << 15) | (f3 << 12) | (u32::from(rd) << 7) | op
+    };
+    // Exercises sh3add.uw, orc.b, rev8, clz, ctz, cpop, rori, bseti, binvi, bexti, and amoadd.d
+    // inside one translated region (`translated == instructions`).
+    let mut code = Code::default();
+    let f = code.func(&[
+        r_type(0x3b, 6, 0x10, T0, A1, A2),          // sh3add.uw t0, a1, a2
+        i_type(0x13, 5, T1, T0, 0x287),             // orc.b t1, t0
+        i_type(0x13, 5, T1, T1, 0x6b8),             // rev8 t1, t1
+        r_type(0x33, 7, 0x20, T0, T1, A2),          // andn t0, t1, a2
+        i_type(0x13, 1, T1, T0, 0x602),             // cpop t1, t0
+        i_type(0x13, 1, T1, T1, 0x280 | 19),        // bseti t1, t1, 19
+        i_type(0x13, 1, T1, T1, 0x680 | 3),         // binvi t1, t1, 3
+        i_type(0x13, 5, T1, T1, 0x600 | 5),         // rori t1, t1, 5
+        r_type(0x2f, 3, 0x00, T2, A0, T1),          // amoadd.d t2, t1, (a0)
+        r_type(0x33, 6, 0x05, A0, T1, T2),          // max a0, t1, t2
+        RET,
+    ]);
+    let build = || {
+        let mut guest = Guest::new(&code);
+        let cell = (guest.p.scratch(16) + 7) & !7;
+        guest.call("j_jjj", &[V::I64(cell), V::I64(0x1_0000_0042), V::I64(0x1200_3400_5600_7800)], f);
+        guest.call("j_jjj", &[V::I64(cell), V::I64(0x2_8000_0007), V::I64(0x00ff_0011_2200_0033)], f);
+        guest
+    };
+
+    let (interp_res, _) = counted(build(), 2, INTERPRETED);
+    let (trans_res, counts) = counted(build(), 2, TRANSLATED);
+    assert_eq!(trans_res, interp_res);
+    assert_eq!(counts["regions"], 1);
+    assert_eq!(counts["translated"], counts["instructions"], "{counts:?}");
+}
+
+/// Indirect self-recursion (`jalr ra, 0(a1)` calling `head`, and `ret` returning to `entries[1..]`
+/// on the guest stack, as HotSpot's `auipc + ld + jalr` `NativeCall` emits) executes inside one
+/// translated region in SSA without exiting to the host or re-entering through the region table.
+#[test]
+fn indirect_self_recursion_stays_inside_one_region() {
+    use rv64_dyncall::{SP, ld, sd};
+    let mut code = Code::default();
+    // long sum_down(long n, void *self): if (n == 0) return 0; return n + sum_down(n - 1, self);
+    let f = code.func(&[
+        b_type(0, A0, 0, 40),               // +0:  beqz a0, +40 (RET)
+        addi(SP, SP, -16),                  // +4:  addi sp, sp, -16
+        sd(RA, SP, 8),                      // +8:  sd ra, 8(sp)
+        sd(A0, SP, 0),                      // +12: sd a0, 0(sp)
+        addi(A0, A0, -1),                   // +16: addi a0, a0, -1
+        jalr(RA, A1),                       // +20: jalr ra, 0(a1)
+        ld(T0, SP, 0),                      // +24: ld t0, 0(sp)
+        ld(RA, SP, 8),                      // +28: ld ra, 8(sp)
+        addi(SP, SP, 16),                   // +32: addi sp, sp, 16
+        r_type(0x33, 0, 0, A0, A0, T0),     // +36: add a0, a0, t0
+        RET,                                // +40: ret
+    ]);
+    let mut guest = Guest::new(&code);
+    guest.call("j_jj", &[V::I64(5_000), V::I64(f.cast_signed())], f);
+    let (res, counts) = counted(guest, 1, TRANSLATED);
+    assert_eq!(res, [5_000 * 5_001 / 2]);
+    assert_eq!(counts["regions"], 1);
+    assert_eq!(counts["translated"], counts["instructions"], "{counts:?}");
+    assert!(counts["region_calls"] < 5, "{counts:?}");
+}

@@ -2,17 +2,19 @@
 //! `riscv_flush_icache` (259) (`docs/abi.md` §12.5, `docs/arch.md` §8.9), and the open flags of
 //! calls from RISC-V code, which riscv64 numbers differently (§12.4, §16.3).
 //!
-//! Every vCPU runs the same interpreter, so every CPU reports the same values: the instruction
-//! set of `AT_HWCAP` (IMA, F, D, C and V), and no Z extension.
+//! Every vCPU runs the same interpreter and translator, so every CPU reports the same values:
+//! IMA, F, D, C, V, Zba, Zbb and Zbs, with fast misaligned scalar accesses.
 
 #![forbid(unsafe_code)]
 
 use wasmos_abi::linux::{
-    RISCV_HWPROBE_BASE_BEHAVIOR_IMA, RISCV_HWPROBE_IMA_C, RISCV_HWPROBE_IMA_FD, RISCV_HWPROBE_IMA_V,
-    RISCV_HWPROBE_KEY_BASE_BEHAVIOR, RISCV_HWPROBE_KEY_HIGHEST_VIRT_ADDRESS, RISCV_HWPROBE_KEY_CPUPERF_0, RISCV_HWPROBE_KEY_IMA_EXT_0,
+    RISCV_HWPROBE_BASE_BEHAVIOR_IMA, RISCV_HWPROBE_EXT_ZBA, RISCV_HWPROBE_EXT_ZBB,
+    RISCV_HWPROBE_EXT_ZBS, RISCV_HWPROBE_IMA_C, RISCV_HWPROBE_IMA_FD, RISCV_HWPROBE_IMA_V,
+    RISCV_HWPROBE_KEY_BASE_BEHAVIOR, RISCV_HWPROBE_KEY_CPUPERF_0,
+    RISCV_HWPROBE_KEY_HIGHEST_VIRT_ADDRESS, RISCV_HWPROBE_KEY_IMA_EXT_0,
     RISCV_HWPROBE_KEY_MARCHID, RISCV_HWPROBE_KEY_MIMPID, RISCV_HWPROBE_KEY_MISALIGNED_SCALAR_PERF,
     RISCV_HWPROBE_KEY_MVENDORID, RISCV_HWPROBE_KEY_TIME_CSR_FREQ,
-    RISCV_HWPROBE_KEY_ZICBOZ_BLOCK_SIZE, RISCV_HWPROBE_MISALIGNED_UNKNOWN,
+    RISCV_HWPROBE_KEY_ZICBOZ_BLOCK_SIZE, RISCV_HWPROBE_MISALIGNED_FAST,
     RISCV_HWPROBE_PAIR_BYTES,
 };
 use wasmos_abi::{Errno, SYS_RISCV_FLUSH_ICACHE_LOCAL, riscv64};
@@ -31,9 +33,16 @@ fn probe(key: i64, highest_virt: Option<u64>) -> Option<u64> {
     match key {
         RISCV_HWPROBE_KEY_MVENDORID | RISCV_HWPROBE_KEY_MARCHID | RISCV_HWPROBE_KEY_MIMPID => Some(0),
         RISCV_HWPROBE_KEY_BASE_BEHAVIOR => Some(RISCV_HWPROBE_BASE_BEHAVIOR_IMA),
-        RISCV_HWPROBE_KEY_IMA_EXT_0 => Some(RISCV_HWPROBE_IMA_FD | RISCV_HWPROBE_IMA_C | RISCV_HWPROBE_IMA_V),
+        RISCV_HWPROBE_KEY_IMA_EXT_0 => Some(
+            RISCV_HWPROBE_IMA_FD
+                | RISCV_HWPROBE_IMA_C
+                | RISCV_HWPROBE_IMA_V
+                | RISCV_HWPROBE_EXT_ZBA
+                | RISCV_HWPROBE_EXT_ZBB
+                | RISCV_HWPROBE_EXT_ZBS,
+        ),
         RISCV_HWPROBE_KEY_CPUPERF_0 | RISCV_HWPROBE_KEY_MISALIGNED_SCALAR_PERF => {
-            Some(RISCV_HWPROBE_MISALIGNED_UNKNOWN)
+            Some(RISCV_HWPROBE_MISALIGNED_FAST)
         }
         // No Zicboz, so no block size.
         RISCV_HWPROBE_KEY_ZICBOZ_BLOCK_SIZE => Some(0),

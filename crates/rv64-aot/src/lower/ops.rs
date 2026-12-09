@@ -2,7 +2,7 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
-use cranelift_codegen::ir::{AtomicRmwOp, InstBuilder, Type, Value};
+use cranelift_codegen::ir::{AtomicRmwOp, InstBuilder, TrapCode, Type, Value};
 use wasmtime_environ::WasmResult;
 
 use crate::decode::COUNTER_CSRS;
@@ -10,11 +10,11 @@ use super::{Layout, Lower};
 use crate::decode::{Inst, Op};
 
 impl Lower<'_, '_, '_, '_> {
-    fn c32(&mut self, value: u32) -> Value {
+    pub(super) fn c32(&mut self, value: u32) -> Value {
         self.cx.builder.ins().iconst(I32, i64::from(value as i32))
     }
 
-    fn low32(&mut self, reg: u8) -> Value {
+    pub(super) fn low32(&mut self, reg: u8) -> Value {
         let value = self.x(reg);
         self.cx.builder.ins().ireduce(I32, value)
     }
@@ -65,6 +65,10 @@ impl Lower<'_, '_, '_, '_> {
                 let value = self.int_op32(inst.op, a, b);
                 self.set_x32(rd, value);
             }
+            AddUw | Sh1Add | Sh2Add | Sh3Add | Sh1AddUw | Sh2AddUw | Sh3AddUw | SlliUw | Andn | Orn | Xnor | Clz
+            | Clzw | Ctz | Ctzw | Cpop | Cpopw | Max | Maxu | Min | Minu | SextB | SextH | ZextH | Rol | Rolw
+            | Ror | Rori | Roriw | Rorw | OrcB | Rev8 | Bclr | Bclri | Bext | Bexti | Binv | Binvi | Bset
+            | Bseti => self.bitmanip(inst),
             Lb | Lh | Lw | Ld | Lbu | Lhu | Lwu => {
                 let size = match inst.op {
                     Lb | Lbu => 1,
@@ -276,6 +280,11 @@ impl Lower<'_, '_, '_, '_> {
                 };
                 let operand = self.x(inst.rs2);
                 let operand = narrow(self, operand);
+                if self.hart.is_some() {
+                    let align_mask = self.iconst(u64::from(size).saturating_sub(1));
+                    let misaligned = self.cx.builder.ins().band(guest_addr, align_mask);
+                    self.cx.builder.ins().trapnz(misaligned, TrapCode::HEAP_OUT_OF_BOUNDS);
+                }
                 let (addr, flags) = self.mem(inst.rs1, 0, size)?;
                 let old = self.cx.builder.ins().atomic_rmw(ty, flags, rmw, addr, operand);
                 let value = widen(self, old);

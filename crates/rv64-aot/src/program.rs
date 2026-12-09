@@ -416,7 +416,7 @@ fn materialized(prev: Option<(u64, Inst)>, inst: &Inst) -> Option<u64> {
 
 /// The destination of a `jalr` whose base register the previous instruction set with `auipc`:
 /// the `call` and `tail` pseudo-instructions of code linked without relaxation.
-fn pair_target(prev: Option<(u64, Inst)>, inst: &Inst) -> Option<u64> {
+pub(crate) fn pair_target(prev: Option<(u64, Inst)>, inst: &Inst) -> Option<u64> {
     if inst.op != Op::Jalr || !matches!(prev, Some((_, Inst { op: Op::Auipc, .. }))) {
         return None;
     }

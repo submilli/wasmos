@@ -56,6 +56,7 @@ pub(super) fn decode32(w: u32) -> Inst {
         },
         0x13 => {
             let shamt = i64::from((w >> 20) & 0x3f);
+            let top12 = w >> 20;
             match (f3, w >> 26) {
                 (0, _) => mk(Addi, imm_i),
                 (2, _) => mk(Slti, imm_i),
@@ -64,18 +65,42 @@ pub(super) fn decode32(w: u32) -> Inst {
                 (6, _) => mk(Ori, imm_i),
                 (7, _) => mk(Andi, imm_i),
                 (1, 0) => mk(Slli, shamt),
+                (1, 0x0a) => mk(Bseti, shamt),
+                (1, 0x12) => mk(Bclri, shamt),
+                (1, 0x1a) => mk(Binvi, shamt),
+                (1, 0x18) => match top12 {
+                    0x600 => mk(Clz, 0),
+                    0x601 => mk(Ctz, 0),
+                    0x602 => mk(Cpop, 0),
+                    0x604 => mk(SextB, 0),
+                    0x605 => mk(SextH, 0),
+                    _ => ill,
+                },
                 (5, 0) => mk(Srli, shamt),
                 (5, 0x10) => mk(Srai, shamt),
+                (5, 0x12) => mk(Bexti, shamt),
+                (5, 0x18) => mk(Rori, shamt),
+                (5, _) if top12 == 0x287 => mk(OrcB, 0),
+                (5, _) if top12 == 0x6b8 => mk(Rev8, 0),
                 _ => ill,
             }
         }
         0x1b => {
             let shamt = i64::from(rs2);
+            let shamt6 = i64::from((w >> 20) & 0x3f);
             match (f3, f7) {
                 (0, _) => mk(Addiw, imm_i),
                 (1, 0) => mk(Slliw, shamt),
+                (1, _) if (w >> 26) == 0x02 => mk(SlliUw, shamt6),
+                (1, 0x30) => match rs2 {
+                    0 => mk(Clzw, 0),
+                    1 => mk(Ctzw, 0),
+                    2 => mk(Cpopw, 0),
+                    _ => ill,
+                },
                 (5, 0) => mk(Srliw, shamt),
                 (5, 0x20) => mk(Sraiw, shamt),
+                (5, 0x30) => mk(Roriw, shamt),
                 _ => ill,
             }
         }
@@ -89,8 +114,24 @@ pub(super) fn decode32(w: u32) -> Inst {
                 (0, 5) => Srl,
                 (0, 6) => Or,
                 (0, 7) => And,
+                (0x05, 4) => Min,
+                (0x05, 5) => Minu,
+                (0x05, 6) => Max,
+                (0x05, 7) => Maxu,
+                (0x10, 2) => Sh1Add,
+                (0x10, 4) => Sh2Add,
+                (0x10, 6) => Sh3Add,
+                (0x14, 1) => Bset,
                 (0x20, 0) => Sub,
+                (0x20, 4) => Xnor,
                 (0x20, 5) => Sra,
+                (0x20, 6) => Orn,
+                (0x20, 7) => Andn,
+                (0x24, 1) => Bclr,
+                (0x24, 5) => Bext,
+                (0x30, 1) => Rol,
+                (0x30, 5) => Ror,
+                (0x34, 1) => Binv,
                 (1, 0) => Mul,
                 (1, 1) => Mulh,
                 (1, 2) => Mulhsu,
@@ -108,8 +149,15 @@ pub(super) fn decode32(w: u32) -> Inst {
                 (0, 0) => Addw,
                 (0, 1) => Sllw,
                 (0, 5) => Srlw,
+                (0x04, 0) => AddUw,
+                (0x04, 4) if rs2 == 0 => ZextH,
+                (0x10, 2) => Sh1AddUw,
+                (0x10, 4) => Sh2AddUw,
+                (0x10, 6) => Sh3AddUw,
                 (0x20, 0) => Subw,
                 (0x20, 5) => Sraw,
+                (0x30, 1) => Rolw,
+                (0x30, 5) => Rorw,
                 (1, 0) => Mulw,
                 (1, 4) => Divw,
                 (1, 5) => Divuw,

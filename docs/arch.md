@@ -673,9 +673,9 @@ The interpreter keeps code decoded between calls, in a **decode cache** (`run_ca
 | Interface | Value |
 |---|---|
 | `riscv_flush_icache` (259) | drops the decode cache ([8.8](#88-code-changes)) and has the translated code in the range compared with memory before it runs again ([8.13](#813-generated-code-translated-when-hot)); flags other than 0 and `LOCAL` return `EINVAL` |
-| `riscv_hwprobe` (258) | reports IMA plus F, D and C; nothing optional (details in [`abi.md`](abi.md) §12.5) |
+| `riscv_hwprobe` (258) | reports IMA plus F, D, C, V, Zba, Zbb and Zbs, and `MISALIGNED_FAST` (details in [`abi.md`](abi.md) §12.5) |
 | `AT_HWCAP` | `0x20112D` (IMAFDCV) |
-| `/proc/cpuinfo` | `isa : rv64imafdcv_zicsr_zifencei` for every CPU |
+| `/proc/cpuinfo` | `isa : rv64imafdcv_zicsr_zifencei_zba_zbb_zbs` for every CPU |
 | `uname -m` | unchanged (`wasm64`) |
 | `/proc/<pid>/dyncall` | gate entries, instructions, calls out and `ecall`s of the process, and what the translating tier did: instructions run as translated code, regions, calls of regions, time spent translating (`abi.md` §12.7). A gate call adds its counts when it leaves, under the kernel lock it takes then anyway, so counting costs the interpreter nothing more. |
 
@@ -857,19 +857,19 @@ gate ─► dyncall loop ─► interpreter ──(a block is hot)──► regi
 
 What it does not speed up is what happens outside the code: entering it through a gate (about 210 ns) and calling out of it (about 190 ns). The sort makes 200,000 calls out; the `JSON` round trips are almost all calls out.
 
-And on OpenJDK 25.0.5.1 (`libjvm.so`, `java`, `javac` and the JDK libraries compiled to `wasm64-submilli-linux-musl`; HotSpot Server's template interpreter and C1/C2 emit RV64GC code, while OpenJDK Zero interprets bytecodes in WebAssembly C++; `tests/bench/JavaTierBench.java`):
+And on OpenJDK 25.0.5.1 (`libjvm.so`, `java`, `javac` and the JDK libraries compiled to `wasm64-submilli-linux-musl`; HotSpot Server's template interpreter and C1/C2 emit RV64GC + `Zba`/`Zbb`/`Zbs` code, while OpenJDK Zero interprets bytecodes in WebAssembly C++; `tests/bench/JavaTierBench.java`):
 
-| | OpenJDK Zero (Wasm64 C++) | HotSpot `-Xint` | HotSpot Server (`tier=off`) | HotSpot Server (with the tier) |
-|---|---|---|---|---|
-| `java -version` (warm module cache) | 783 ms | 1,539 ms | 1,558 ms | 1,530 ms, 91 regions |
-| `fib(34)` | 9,912 ms | 3,414 ms | 2,681 ms | 117 ms (99% translated, 43 regions) |
-| A 64-bit arithmetic loop of 10⁷ iterations | 7,707 ms | 2,604 ms | 642 ms | 77 ms (99% translated, 18 regions) |
-| `Arrays.sort` on 200,000 `int`s × 3 | 13,410 ms | 2,966 ms | 2,293 ms | 649 ms (95% translated, 93 regions) |
-| Binary trees of depth 12 × 200 (allocation + G1GC) | 4,460 ms | 1,218 ms | 906 ms | 81 ms (98% translated, 10 regions) |
-| String/JSON scanning × 15,000 | 25,864 ms | 5,905 ms | 1,703 ms | 321 ms (94% translated, 54 regions) |
-| `javac JavaTierBench.java` | 39,536 ms | 16,760 ms | 25,254 ms | 23,409 ms |
+| | OpenJDK Zero (Wasm64 C++) | HotSpot `-Xint` | HotSpot Server (`tier=off`) | HotSpot Server (cold, with tier) | HotSpot Server (steady, with tier) |
+|---|---|---|---|---|---|
+| `java -version` (warm module cache) | 783 ms | 1,539 ms | 1,558 ms | 1,530 ms, 87 regions | — |
+| `fib(34)` | 9,912 ms | 3,414 ms | 2,681 ms | 85 ms (99% translated, 36 regions) | 69.0 ms/iter (100% translated, 15 region calls) |
+| A 64-bit arithmetic loop of 10⁷ iterations | 7,707 ms | 2,604 ms | 642 ms | 81 ms (98% translated, 20 regions) | 18.1 ms/iter (100% translated, ~1.0× native) |
+| `Arrays.sort` on 200,000 `int`s × 3 | 13,410 ms | 2,966 ms | 2,293 ms | 715 ms (94% translated, 105 regions) | 66.4 ms/iter (100% translated, ~3.0× native) |
+| Binary trees of depth 12 × 200 (allocation + G1GC) | 4,460 ms | 1,218 ms | 906 ms | 90 ms (98% translated, 8 regions) | 35.4 ms/iter (100% translated) |
+| String/JSON scanning × 15,000 | 25,864 ms | 5,905 ms | 1,703 ms | 316 ms (94% translated, 54 regions) | 34.6 ms/iter (99.9% translated) |
+| `javac JavaTierBench.java` | 39,536 ms | 16,760 ms | 25,254 ms | 23,409 ms | — |
 
-**Not done:** a cheaper gate and call out; atomic, CSR and vector instructions in regions; a compiled-region cache on disk; compiling off the thread that runs the code; releasing regions (SUB-2685).
+**Not done:** a cheaper gate and call out; `lr`/`sc`, CSR and vector instructions in regions; a compiled-region cache on disk; compiling off the thread that runs the code; releasing regions (SUB-2685).
 
 ### 8.14 Dynamically linked RISC-V executables
 

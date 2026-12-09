@@ -54,8 +54,8 @@ pub const AT_HWCAP_RV64GCV: u64 = 0x0020_112D;
 pub const SYS_RISCV_FLUSH_ICACHE_LOCAL: u64 = 1;
 
 /// The `isa` line of `/proc/cpuinfo`: the RV64 instruction set executable memory runs
-/// (`docs/abi.md` §12.5, `docs/arch.md` §8.9). The same set as [`AT_HWCAP_RV64GCV`].
-pub const RV64_ISA: &str = "rv64imafdcv_zicsr_zifencei";
+/// (`docs/abi.md` §12.5, `docs/arch.md` §8.9).
+pub const RV64_ISA: &str = "rv64imafdcv_zicsr_zifencei_zba_zbb_zbs";
 
 /// Runtime import/export names (`docs/abi.md` §2.4, §2.5).
 pub const SUBMILLI_MODULE: &str = "submilli";

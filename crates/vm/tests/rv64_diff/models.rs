@@ -227,7 +227,7 @@ impl ReferenceModels {
         fs::write(&elf_path, htif_elf(batch)).unwrap_or_else(|e| panic!("write elf: {e}"));
 
         let out = Command::new(&self.spike_bin)
-            .arg("--isa=rv64imafdcv_zicsr_zifencei_zicclsm")
+            .arg("--isa=rv64imafdcv_zicsr_zifencei_zba_zbb_zbs_zicclsm")
             .arg("--disable-dtb")
             .arg(format!("+signature={}", sig_path.display()))
             .arg("+signature-granularity=8")

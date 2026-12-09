@@ -1,4 +1,4 @@
-//! RV64GCV instruction decoder: RV64I, M, A, F, D, C, V, Zicsr, Zifencei.
+//! RV64GCVB instruction decoder: RV64I, M, A, F, D, C, V, Zba, Zbb, Zbs, Zicsr, Zifencei.
 //!
 //! This is the instruction set of the kernel, for code translated ahead of time and for code
 //! interpreted at run time alike. Whatever is not decoded here is [`Op::Illegal`] to both.
@@ -25,6 +25,12 @@ pub enum Op {
     Fence, FenceI, Ecall, Ebreak,
     Mul, Mulh, Mulhsu, Mulhu, Div, Divu, Rem, Remu,
     Mulw, Divw, Divuw, Remw, Remuw,
+    // Zba, Zbb, Zbs bit-manipulation.
+    AddUw, Sh1Add, Sh2Add, Sh3Add, Sh1AddUw, Sh2AddUw, Sh3AddUw, SlliUw,
+    Andn, Orn, Xnor, Clz, Clzw, Ctz, Ctzw, Cpop, Cpopw,
+    Max, Maxu, Min, Minu, SextB, SextH, ZextH,
+    Rol, Rolw, Ror, Rori, Roriw, Rorw, OrcB, Rev8,
+    Bclr, Bclri, Bext, Bexti, Binv, Binvi, Bset, Bseti,
     // A: `Inst::dbl` selects the 64-bit form.
     Lr, Sc, AmoSwap, AmoAdd, AmoXor, AmoAnd, AmoOr, AmoMin, AmoMax, AmoMinu, AmoMaxu,
     // F and D: `Inst::dbl` selects double precision.
@@ -161,12 +167,18 @@ impl Inst {
             Lui | Auipc | Jal | Csrrwi | Csrrsi | Csrrci => Shape::Rd,
             Jalr | Lb | Lh | Lw | Ld | Lbu | Lhu | Lwu
             | Addi | Slti | Sltiu | Xori | Ori | Andi | Slli | Srli | Srai
-            | Addiw | Slliw | Srliw | Sraiw | Lr | Csrrw | Csrrs | Csrrc => Shape::RdRs1,
+            | Addiw | Slliw | Srliw | Sraiw | SlliUw
+            | Clz | Clzw | Ctz | Ctzw | Cpop | Cpopw | SextB | SextH | ZextH
+            | Rori | Roriw | OrcB | Rev8 | Bclri | Bexti | Binvi | Bseti
+            | Lr | Csrrw | Csrrs | Csrrc => Shape::RdRs1,
             Beq | Bne | Blt | Bge | Bltu | Bgeu | Sb | Sh | Sw | Sd => Shape::Rs1Rs2,
             Add | Sub | Sll | Slt | Sltu | Xor | Srl | Sra | Or | And
             | Addw | Subw | Sllw | Srlw | Sraw
             | Mul | Mulh | Mulhsu | Mulhu | Div | Divu | Rem | Remu
             | Mulw | Divw | Divuw | Remw | Remuw
+            | AddUw | Sh1Add | Sh2Add | Sh3Add | Sh1AddUw | Sh2AddUw | Sh3AddUw
+            | Andn | Orn | Xnor | Max | Maxu | Min | Minu | Rol | Rolw | Ror | Rorw
+            | Bclr | Bext | Binv | Bset
             | Sc | AmoSwap | AmoAdd | AmoXor | AmoAnd | AmoOr
             | AmoMin | AmoMax | AmoMinu | AmoMaxu => Shape::RdRs1Rs2,
             Fl | FcvtFromInt | FmvFromInt => Shape::FrdRs1,

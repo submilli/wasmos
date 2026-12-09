@@ -32,11 +32,17 @@ fn read_pairs(h: &SyscallHarness, ptr: u64, n: usize) -> Vec<(i64, u64)> {
 }
 
 #[test]
-fn hwprobe_reports_ima_fd_c_and_nothing_optional() {
+fn hwprobe_reports_ima_fd_c_v_zba_zbb_zbs_and_fast_misaligned() {
     let mut h = SyscallHarness::new();
     let keys = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 4_000, -5];
     let ptr = write_keys(&mut h, &keys);
     let n = u64::try_from(keys.len()).unwrap_or(0);
+    let ext = RISCV_HWPROBE_IMA_FD
+        | RISCV_HWPROBE_IMA_C
+        | RISCV_HWPROBE_IMA_V
+        | RISCV_HWPROBE_EXT_ZBA
+        | RISCV_HWPROBE_EXT_ZBB
+        | RISCV_HWPROBE_EXT_ZBS;
     assert_eq!(h.call(|c| sys_riscv_hwprobe(c, ptr, n, 0, 0, 0)), SyscallOutcome::ok(0));
     assert_eq!(
         read_pairs(&h, ptr, keys.len()),
@@ -45,12 +51,12 @@ fn hwprobe_reports_ima_fd_c_and_nothing_optional() {
             (1, 0),                                  // marchid
             (2, 0),                                  // mimpid
             (3, RISCV_HWPROBE_BASE_BEHAVIOR_IMA),    // base behavior: IMA
-            (4, RISCV_HWPROBE_IMA_FD | RISCV_HWPROBE_IMA_C | RISCV_HWPROBE_IMA_V), // F, D, C and V; no Z*
-            (5, RISCV_HWPROBE_MISALIGNED_UNKNOWN),
+            (4, ext),                                // F, D, C, V, Zba, Zbb, Zbs
+            (5, RISCV_HWPROBE_MISALIGNED_FAST),
             (6, 0),                                  // no Zicboz
             (7, DEFAULT_TASK_SIZE - 1),
             (8, 1_000_000_000),                      // the time CSR counts nanoseconds
-            (9, RISCV_HWPROBE_MISALIGNED_UNKNOWN),
+            (9, RISCV_HWPROBE_MISALIGNED_FAST),
             (-1, 0),                                 // unknown keys
             (-1, 0),
             (-1, 0),
@@ -98,7 +104,12 @@ fn hwprobe_refuses_flags_and_unreadable_pairs() {
     let many = vec![RISCV_HWPROBE_KEY_IMA_EXT_0; 600];
     let ptr = write_keys(&mut h, &many);
     assert_eq!(h.call(|c| sys_riscv_hwprobe(c, ptr, 600, 0, 0, 0)), SyscallOutcome::ok(0));
-    let ext = RISCV_HWPROBE_IMA_FD | RISCV_HWPROBE_IMA_C | RISCV_HWPROBE_IMA_V;
+    let ext = RISCV_HWPROBE_IMA_FD
+        | RISCV_HWPROBE_IMA_C
+        | RISCV_HWPROBE_IMA_V
+        | RISCV_HWPROBE_EXT_ZBA
+        | RISCV_HWPROBE_EXT_ZBB
+        | RISCV_HWPROBE_EXT_ZBS;
     assert!(read_pairs(&h, ptr, 600).iter().all(|&p| p == (RISCV_HWPROBE_KEY_IMA_EXT_0, ext)));
 }
 

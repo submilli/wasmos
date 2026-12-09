@@ -81,3 +81,12 @@ pub(super) const fn remuw(a: u32, b: u32) -> u32 {
         None => a,
     }
 }
+
+/// `orc.b`: sets every bit of each non-zero byte to 1 and leaves zero bytes 0.
+pub(super) const fn orc_b(x: u64) -> u64 {
+    let m7f = 0x7f7f_7f7f_7f7f_7f7f_u64;
+    let m80 = 0x8080_8080_8080_8080_u64;
+    let hi = (((x & m7f).wrapping_add(m7f)) | x) & m80;
+    let lo = hi >> 7;
+    hi.wrapping_sub(lo) | hi
+}

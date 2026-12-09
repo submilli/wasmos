@@ -137,3 +137,52 @@ fn x0_reads_as_zero_and_ignores_writes() {
     assert_eq!(wasmos_rv64::run(&mut cpu, &mut ram, 2), wasmos_rv64::Event::Budget);
     assert_eq!((cpu.x(0), cpu.x(A0)), (0, 7));
 }
+
+#[test]
+fn bitmanip_zba_zbb_zbs() {
+    // Zba
+    check("add.uw", reg(0x3b, 0, 0x04), &[(0xffff_ffff_8000_0001, 0x10, 0x8000_0011)]);
+    check("sh1add", reg(0x33, 2, 0x10), &[(5, 100, 110)]);
+    check("sh2add", reg(0x33, 4, 0x10), &[(5, 100, 120)]);
+    check("sh3add", reg(0x33, 6, 0x10), &[(5, 100, 140)]);
+    check("sh1add.uw", reg(0x3b, 2, 0x10), &[(0x1_0000_0005, 100, 110)]);
+    check("sh2add.uw", reg(0x3b, 4, 0x10), &[(0x1_0000_0005, 100, 120)]);
+    check("sh3add.uw", reg(0x3b, 6, 0x10), &[(0x1_0000_0005, 100, 140)]);
+    check("slli.uw", imm(0x1b, 1, 0x080 | 35), &[(0xffff_ffff_0000_0003, 0, 3 << 35)]);
+
+    // Zbb
+    check("andn", reg(0x33, 7, 0x20), &[(0xff0f, 0x00ff, 0xff00)]);
+    check("orn", reg(0x33, 6, 0x20), &[(0x00f0, MAX ^ 0x0f00, 0x0ff0)]);
+    check("xnor", reg(0x33, 4, 0x20), &[(0xf0f0, 0xff00, !(0xf0f0 ^ 0xff00))]);
+    check("clz", imm(0x13, 1, 0x600), &[(0, 0, 64), (1, 0, 63), (MIN, 0, 0)]);
+    check("ctz", imm(0x13, 1, 0x601), &[(0, 0, 64), (8, 0, 3), (MIN, 0, 63)]);
+    check("cpop", imm(0x13, 1, 0x602), &[(0, 0, 0), (MAX, 0, 64), (0xf0f0, 0, 8)]);
+    check("clzw", imm(0x1b, 1, 0x600), &[(0x1_0000_0000, 0, 32), (0x8000_0000, 0, 0), (1, 0, 31)]);
+    check("ctzw", imm(0x1b, 1, 0x601), &[(0x1_0000_0000, 0, 32), (0x10, 0, 4)]);
+    check("cpopw", imm(0x1b, 1, 0x602), &[(0xffff_0000_000f, 0, 4)]);
+    check("min", reg(0x33, 4, 0x05), &[(MAX, 1, MAX), (5, 3, 3)]);
+    check("minu", reg(0x33, 5, 0x05), &[(MAX, 1, 1), (5, 3, 3)]);
+    check("max", reg(0x33, 6, 0x05), &[(MAX, 1, 1), (5, 3, 5)]);
+    check("maxu", reg(0x33, 7, 0x05), &[(MAX, 1, MAX), (5, 3, 5)]);
+    check("sext.b", imm(0x13, 1, 0x604), &[(0x180, 0, MAX ^ 0x7f), (0x17f, 0, 0x7f)]);
+    check("sext.h", imm(0x13, 1, 0x605), &[(0x1_8000, 0, MAX ^ 0x7fff), (0x1_7fff, 0, 0x7fff)]);
+    check("zext.h", r_type(0x3b, 4, 0x04, A0, A1, 0), &[(MAX, 0, 0xffff)]);
+    check("rol", reg(0x33, 1, 0x30), &[(MIN | 1, 1, 3)]);
+    check("ror", reg(0x33, 5, 0x30), &[(3, 1, MIN | 1)]);
+    check("rori", imm(0x13, 5, 0x600 | 4), &[(0x12, 0, (2_u64 << 60) | 1)]);
+    check("rolw", reg(0x3b, 1, 0x30), &[(0x4000_0001, 1, NEG32 | 0x8000_0002)]);
+    check("rorw", reg(0x3b, 5, 0x30), &[(1, 1, NEG32 | 0x8000_0000)]);
+    check("roriw", imm(0x1b, 5, 0x600 | 1), &[(1, 0, NEG32 | 0x8000_0000)]);
+    check("orc.b", imm(0x13, 5, 0x287), &[(0x8000_7f01_ff00_0100, 0, 0xff00_ffff_ff00_ff00)]);
+    check("rev8", imm(0x13, 5, 0x6b8), &[(0x0102_0304_0506_0708, 0, 0x0807_0605_0403_0201)]);
+
+    // Zbs
+    check("bset", reg(0x33, 1, 0x14), &[(0, 63, MIN)]);
+    check("bseti", imm(0x13, 1, 0x280 | 63), &[(0, 0, MIN)]);
+    check("bclr", reg(0x33, 1, 0x24), &[(MAX, 63, MAX ^ MIN)]);
+    check("bclri", imm(0x13, 1, 0x480 | 63), &[(MAX, 0, MAX ^ MIN)]);
+    check("binv", reg(0x33, 1, 0x34), &[(MIN, 63, 0), (0, 63, MIN)]);
+    check("binvi", imm(0x13, 1, 0x680 | 63), &[(MIN, 0, 0)]);
+    check("bext", reg(0x33, 5, 0x24), &[(MIN, 63, 1), (MIN, 62, 0)]);
+    check("bexti", imm(0x13, 5, 0x480 | 63), &[(MIN, 0, 1)]);
+}

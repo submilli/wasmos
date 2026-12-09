@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use wasmos_kernel::dyncall_counts::DyncallCounts;
 use wasmos_rv64::{Bus, Cpu, Event, run, run_cached, run_profiled};
 use wasmos_rv64_aot::region::{self, Target, POLL};
-use wasmtime::{Caller, CodeBuilder, Extern, Func, Module, Ref, Trap, Val};
+use wasmtime::{Caller, CodeBuilder, Extern, Func, Module, Ref, Trap, Val, WasmBacktrace};
 
 use super::{GuestBus, proc_mem};
 use crate::fault::HostTrap;
@@ -115,6 +115,15 @@ fn settle(caller: &mut Caller<'_, StoreData>) {
     }
 }
 
+/// Promotes `pc` of fresh region `index` into `REGIONS_TABLE` when entered from the host.
+fn promote(caller: &mut Caller<'_, StoreData>, index: usize, pc: u64, func: Func) {
+    let Some(slot) = tier_of_mut(caller).promote_entry(index, pc) else { return };
+    let Some(Links { table, .. }) = tier_of(caller).links() else { return };
+    if table.set(&mut *caller, u64::from(slot), Ref::Func(Some(func))).is_err() {
+        tier_of_mut(caller).give_up();
+    }
+}
+
 /// Puts region `index`, whose code is what memory holds, into the table.
 fn link(caller: &mut Caller<'_, StoreData>, index: usize, func: Func) {
     let slots = tier_of_mut(caller).link(index);
@@ -143,6 +152,7 @@ fn translate(caller: &mut Caller<'_, StoreData>, os: &Os, pid: i32, pc: u64) -> 
     };
     let key = key_of(&found, &code, &target);
     let entries = found.entries.clone();
+    let pcs = found.pcs.clone().into_boxed_slice();
     let kept = os.host.region_modules().get(&key);
     let shared = kept.is_some();
     let module = match kept {
@@ -164,7 +174,7 @@ fn translate(caller: &mut Caller<'_, StoreData>, os: &Os, pid: i32, pc: u64) -> 
 
     let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let tier = tier_of_mut(caller);
-    let index = tier.insert(Region { func, code, entries, fresh: true });
+    let index = tier.insert(Region { module, func, code, entries, pcs, fresh: true });
     let count = if shared { &mut tier.counts.shared } else { &mut tier.counts.compiled };
     *count = count.saturating_add(1);
     tier.counts.compile_micros = tier.counts.compile_micros.saturating_add(micros);
@@ -203,6 +213,7 @@ fn region_at(
     if let Some((index, region)) = tier_of(caller).find(pc) {
         let (func, fresh) = (region.func, region.fresh);
         if fresh {
+            promote(caller, index, pc, func);
             return Ok(Some(func));
         }
         if current(caller, os, pid, index)? {
@@ -249,7 +260,22 @@ fn call(
     counts.translated = counts.translated.saturating_add(cpu.instret().wrapping_sub(before));
     match outcome {
         Ok(()) => {}
-        Err(err) if err.downcast_ref::<Trap>() == Some(&Trap::MemoryOutOfBounds) => return Ok(Left::Fault),
+        Err(err)
+            if matches!(
+                err.downcast_ref::<Trap>(),
+                Some(Trap::MemoryOutOfBounds | Trap::HeapMisaligned)
+            ) =>
+        {
+            if let Some(fault_pc) = err
+                .downcast_ref::<WasmBacktrace>()
+                .and_then(|bt| bt.frames().first())
+                .and_then(|frame| Some((frame.module(), frame.module_offset()?)))
+                .and_then(|(module, offset)| tier_of(caller).fault_pc(module, offset))
+            {
+                cpu.set_pc(fault_pc);
+            }
+            return Ok(Left::Fault);
+        }
         Err(err) => return Err(err),
     }
     Ok(match out.first().and_then(Val::i64).map(i64::cast_unsigned) {

@@ -759,9 +759,9 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 | Interface | Value |
 |---|---|
 | `riscv_flush_icache` (259) | must be called after writing code, as on Linux, with the range that was written; `end <= start` is every address. Flags other than 0 and `SYS_RISCV_FLUSH_ICACHE_LOCAL` fail with `EINVAL`. Code that has run for long is translated to native code, and a store over it is seen at the next call of this for its range, the next `fence.i`, or the next change of its mapping or protection. Until then the old code may run. Code that is still interpreted runs as memory holds it without any of them ([`arch.md` 8.8](arch.md#88-code-changes), [8.13](arch.md#813-generated-code-translated-when-hot)). |
-| `riscv_hwprobe` (258) | reports IMA, F, D, C and V, and no Z extension; see below |
+| `riscv_hwprobe` (258) | reports IMA, F, D, C, V, Zba, Zbb and Zbs, with fast misaligned scalar accesses; see below |
 | `AT_HWCAP` | `0x20112D` |
-| `/proc/cpuinfo` | `isa : rv64imafdcv_zicsr_zifencei` for every CPU |
+| `/proc/cpuinfo` | `isa : rv64imafdcv_zicsr_zifencei_zba_zbb_zbs` for every CPU |
 | `uname -m` | `wasm64` |
 | `cycle`, `time`, `instret` (CSRs `0xc00`..`0xc02`) | each reads `CLOCK_MONOTONIC` in nanoseconds: there is no count of cycles or instructions. A write to one is an illegal instruction, as on hardware. The same holds in a RISC-V executable ([16](#16-risc-v-executables)), where the Go runtime's `cputicks` is `rdtime`. |
 
@@ -771,8 +771,8 @@ RV64 code leaves the interpreter by jumping to a value below `DYN_BASE` with `ja
 |---|---|
 | `MVENDORID`, `MARCHID`, `MIMPID` (0–2) | 0 |
 | `BASE_BEHAVIOR` (3) | `IMA` |
-| `IMA_EXT_0` (4) | `FD` \| `C` \| `V`: no Z extension |
-| `CPUPERF_0` (5), `MISALIGNED_SCALAR_PERF` (9) | `MISALIGNED_UNKNOWN` |
+| `IMA_EXT_0` (4) | `FD` \| `C` \| `V` \| `ZBA` \| `ZBB` \| `ZBS` |
+| `CPUPERF_0` (5), `MISALIGNED_SCALAR_PERF` (9) | `MISALIGNED_FAST` |
 | `ZICBOZ_BLOCK_SIZE` (6) | 0 |
 | `HIGHEST_VIRT_ADDRESS` (7) | `TASK_SIZE` − 1 |
 | `TIME_CSR_FREQ` (8) | 1,000,000,000: `time` counts nanoseconds |

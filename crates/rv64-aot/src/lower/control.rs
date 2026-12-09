@@ -55,7 +55,8 @@ impl Lower<'_, '_, '_, '_> {
         let next = pc.wrapping_add(u64::from(inst.len));
         if self.hart.is_some() {
             match term {
-                Term::Call { .. } | Term::Ret | Term::IndirectJump { .. } => return self.region_jalr(pc, inst, dirty),
+                Term::Ret => return self.region_jalr(pc, inst, true, dirty),
+                Term::Call { .. } | Term::IndirectJump { .. } => return self.region_jalr(pc, inst, false, dirty),
                 // A region ends before these (`region::translates`). Were one here, the
                 // interpreter would run it.
                 Term::Ecall { .. } | Term::Trap => return self.leave_to(pc, dirty),

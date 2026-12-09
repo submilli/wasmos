@@ -19,7 +19,8 @@
 //!   does when the interpreter stops for it.
 //!
 //! A load or store that faults traps, as in any compiled code. Before each one the region has
-//! stored the registers it changed and the address of the instruction, so the hart is what the
+//! stored the registers it changed since the last access, and the module's address map records
+//! the instruction's index in [`Region::pcs`], so on a trap the hart is restored to what the
 //! interpreter would have: the caller runs that one instruction on the interpreter, which
 //! reports the fault with everything a signal handler may look at.
 
@@ -36,7 +37,7 @@ use wasmtime_internal_cranelift::{ForeignCode, ForeignCx, ForeignFunctionSource}
 
 use crate::decode::{self, Inst, Op};
 use crate::lower;
-use crate::program::{classify, Block, Function, Term};
+use crate::program::{classify, pair_target, Block, Function, Term};
 
 /// What a region returns instead of an address when the engine's preemption check found a
 /// signal poll requested. The address to continue at is in the hart's `pc`.
@@ -44,6 +45,10 @@ use crate::program::{classify, Block, Function, Term};
 /// No address a region continues at is odd and this large: a branch target is even, and
 /// `jalr` clears the low bit of a target at or above the code base.
 pub const POLL: u64 = u64::MAX;
+
+/// Base source-location offset for a region's address map (`> envelope.len()` so Wasmtime's
+/// `offset - code_section_offset` never underflows). Instruction `i` uses `SRCLOC_BASE + 1 + i`.
+pub const SRCLOC_BASE: u32 = 0x1000;
 
 /// The name a region's function is exported under.
 pub const EXPORT: &str = "region";
@@ -62,7 +67,8 @@ pub const TABLE_IMPORT: (&str, &str) = ("submilli", "regions");
 /// The slot of the table of regions that stands for `pc`, in a table of `slots` (a power of
 /// two).
 pub const fn slot(pc: u64, slots: u32) -> u32 {
-    ((pc >> 1) & (slots as u64).saturating_sub(1)) as u32
+    let half = pc >> 1;
+    ((half ^ (half >> 16)) & (slots as u64).saturating_sub(1)) as u32
 }
 
 /// The export of the [`linkage`] module that is the table of regions.
@@ -109,20 +115,28 @@ const fn regions_table(slots: u32) -> TableType {
 pub struct Region {
     /// The address the region was found from, and its main entry.
     pub head: u64,
-    /// The addresses it can be entered at: `head`, and where each call it makes returns to.
+    /// The addresses it can be entered at from outside: `head`, and where each call it makes
+    /// returns to.
     pub entries: Vec<u64>,
+    /// `Some(head)` when calls in this region check `target == head` for direct SSA recursion.
+    pub local_call: Option<u64>,
+    /// Return addresses checked by in-region `ret` for direct SSA return (`entries[1..]` when
+    /// the region has 1..=4 call sites).
+    pub local_returns: Vec<u64>,
     /// The bytes its instructions were decoded from, as `[start, end)` ranges in address order.
     /// The translation is of these bytes and no others.
     pub spans: Vec<(u64, u64)>,
     /// How many instructions it has.
     pub insts: usize,
+    /// Instruction addresses in lowering order; source location `2 + i` names `pcs[i]`.
+    pub pcs: Vec<u64>,
     pub(crate) func: Function,
     pub(crate) blocks: Vec<Block>,
 }
 
 /// Whether a region can contain `op`. The others end a block before them, and the interpreter
 /// runs them: what needs the kernel (`ecall`), what stops (`ebreak`, an illegal instruction),
-/// what changes how code is run (`fence.i`), and the atomic, CSR and vector instructions, whose
+/// what changes how code is run (`fence.i`), and `lr`/`sc`, CSR and vector instructions, whose
 /// state the interpreter keeps in its own form.
 pub const fn translates(op: Op) -> bool {
     use Op::*;
@@ -134,15 +148,6 @@ pub const fn translates(op: Op) -> bool {
             | FenceI
             | Lr
             | Sc
-            | AmoSwap
-            | AmoAdd
-            | AmoXor
-            | AmoAnd
-            | AmoOr
-            | AmoMin
-            | AmoMax
-            | AmoMinu
-            | AmoMaxu
             | Csrrw
             | Csrrs
             | Csrrc
@@ -186,20 +191,24 @@ pub fn discover(head: u64, max_insts: usize, read: &mut dyn FnMut(u64, &mut [u8]
     let mut insts: BTreeMap<u64, Inst> = BTreeMap::new();
     let mut leaders = BTreeSet::from([head]);
     let mut returns = BTreeSet::new();
+    let mut intra_calls: Vec<(u64, u64)> = Vec::new();
     let mut work = VecDeque::from([head]);
     while let Some(start) = work.pop_front() {
         let mut pc = start;
         let mut ended = false;
+        let mut prev = None;
         while insts.len() < max_insts && !insts.contains_key(&pc) {
             let Some(inst) = fetch(read, pc) else { break };
+            let direct = pair_target(prev, &inst);
             insts.insert(pc, inst);
             let mut follow = |addr: u64| {
                 if leaders.insert(addr) {
                     work.push_back(addr);
                 }
             };
-            match classify(pc, &inst, None) {
+            match classify(pc, &inst, direct) {
                 Term::Fall { next } => {
+                    prev = (!leaders.contains(&next)).then_some((pc, inst));
                     pc = next;
                     continue;
                 }
@@ -208,7 +217,10 @@ pub fn discover(head: u64, max_insts: usize, read: &mut dyn FnMut(u64, &mut [u8]
                     follow(fall);
                 }
                 Term::Jump { target, .. } => follow(target),
-                Term::Call { ret, .. } => {
+                Term::Call { target, ret } => {
+                    if let Some(callee) = target {
+                        intra_calls.push((callee, ret));
+                    }
                     returns.insert(ret);
                     follow(ret);
                 }
@@ -223,20 +235,30 @@ pub fn discover(head: u64, max_insts: usize, read: &mut dyn FnMut(u64, &mut [u8]
         }
     }
 
+    for &(callee, _) in &intra_calls {
+        if insts.contains_key(&callee) {
+            leaders.insert(callee);
+        }
+    }
+
     let mut blocks: Vec<Block> = Vec::new();
     // Where the previous instruction continues, if it continues its block.
     let mut expected = None;
+    let mut prev = None;
     for (&pc, &inst) in &insts {
         if expected != Some(pc) || leaders.contains(&pc) {
+            prev = None;
             blocks.push(Block { start: pc, insts: Vec::new(), term: Term::Fall { next: pc }, loop_header: false });
         }
         let Some(block) = blocks.last_mut() else { continue };
         let next = pc.wrapping_add(u64::from(inst.len));
         // Nothing is called from a region. A direct call is a jump that also writes the link
-        // register, and every `jalr` leaves with the address it computed.
-        let term = match classify(pc, &inst, None) {
+        // register, and every `jalr` leaves with the address it computed (or stays in-region
+        // when the target is one of the region's own entries).
+        let term = match classify(pc, &inst, pair_target(prev, &inst)) {
             Term::Call { target: Some(target), .. } => Term::Jump { target, link: inst.rd },
-            Term::Call { target: None, .. } | Term::Ret | Term::IndirectJump { .. } => {
+            Term::Ret => Term::Ret,
+            Term::Call { target: None, .. } | Term::IndirectJump { .. } => {
                 Term::Call { target: None, ret: next }
             }
             other => other,
@@ -244,11 +266,32 @@ pub fn discover(head: u64, max_insts: usize, read: &mut dyn FnMut(u64, &mut [u8]
         block.insts.push((pc, inst));
         block.term = term;
         expected = matches!(term, Term::Fall { .. }).then_some(next);
+        prev = expected.map(|_| (pc, inst));
     }
 
-    // A cycle has an edge that goes back in address order, so a preemption check at the target
-    // of each such edge is one on every cycle.
     let starts: BTreeSet<u64> = blocks.iter().map(|block| block.start).collect();
+    if !starts.contains(&head) {
+        return None;
+    }
+    let entries: Vec<u64> =
+        std::iter::once(head).chain(returns.into_iter().filter(|ret| *ret != head && starts.contains(ret))).collect();
+    let fast_local = (2..=5).contains(&entries.len());
+    let local_call = fast_local.then_some(head);
+    let local_returns: Vec<u64> = if fast_local {
+        entries.get(1..).unwrap_or_default().to_vec()
+    } else {
+        let mut set = BTreeSet::new();
+        for (callee, ret) in intra_calls {
+            if starts.contains(&callee) && starts.contains(&ret) {
+                set.insert(ret);
+            }
+        }
+        set.into_iter().collect()
+    };
+
+    // A cycle has an edge that goes back in address order (including an in-region call to
+    // `head` or `ret` landing on a local return site at or before it), so a preemption check
+    // at each such target covers every cycle.
     let mut headers = BTreeSet::new();
     for block in &blocks {
         let Some(&(last, _)) = block.insts.last() else { continue };
@@ -260,6 +303,16 @@ pub fn discover(head: u64, max_insts: usize, read: &mut dyn FnMut(u64, &mut [u8]
         match block.term {
             Term::Branch { taken, .. } => back(taken),
             Term::Jump { target, .. } => back(target),
+            Term::Call { target: None, .. } => {
+                if let Some(callee) = local_call {
+                    back(callee);
+                }
+            }
+            Term::Ret => {
+                for &ret in &local_returns {
+                    back(ret);
+                }
+            }
             _ => {}
         }
     }
@@ -267,9 +320,6 @@ pub fn discover(head: u64, max_insts: usize, read: &mut dyn FnMut(u64, &mut [u8]
         block.loop_header = headers.contains(&block.start);
     }
 
-    if !starts.contains(&head) {
-        return None;
-    }
     let mut spans: Vec<(u64, u64)> = Vec::new();
     for block in &blocks {
         let end = block.insts.last().map_or(block.start, |&(pc, inst)| pc.wrapping_add(u64::from(inst.len)));
@@ -280,13 +330,15 @@ pub fn discover(head: u64, max_insts: usize, read: &mut dyn FnMut(u64, &mut [u8]
     }
     let start = spans.first().map_or(head, |span| span.0);
     let end = spans.last().map_or(head, |span| span.1);
-    let entries =
-        std::iter::once(head).chain(returns.into_iter().filter(|ret| *ret != head && starts.contains(ret))).collect();
+    let pcs = blocks.iter().flat_map(|b| b.insts.iter().map(|&(pc, _)| pc)).collect();
     Some(Region {
         head,
         entries,
+        local_call,
+        local_returns,
         spans,
         insts: insts.len(),
+        pcs,
         func: Function { start, end, name: format!("region_{head:x}") },
         blocks,
     })
@@ -328,6 +380,13 @@ impl ForeignFunctionSource for RegionCode {
     /// called it, which delivers the signal as it does for the interpreter.
     fn takes_signal_poll(&self, _index: DefinedFuncIndex) -> bool {
         true
+    }
+
+    fn srcloc_range(&self, _index: DefinedFuncIndex) -> Option<(u32, u32)> {
+        let end = SRCLOC_BASE
+            .saturating_add(1)
+            .saturating_add(u32::try_from(self.region.pcs.len()).unwrap_or(0));
+        Some((SRCLOC_BASE, end))
     }
 }
 

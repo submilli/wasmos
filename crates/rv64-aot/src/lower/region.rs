@@ -94,7 +94,7 @@ pub fn region_function(cx: &mut ForeignCx<'_, '_, '_>, region: &Region, target: 
         return Ok(());
     };
     let layout = Layout::detached();
-    let flow = flow::analyze_region(&region.blocks);
+    let flow = flow::analyze_region(&region.blocks, region.local_call, &region.local_returns);
 
     let xv = (0..32).map(|_| cx.builder.declare_var(I64)).collect();
     let fv = (0..32).map(|_| cx.builder.declare_var(F64)).collect();
@@ -138,6 +138,9 @@ pub fn region_function(cx: &mut ForeignCx<'_, '_, '_>, region: &Region, target: 
         checked: 0,
         exits: exits::Exits::default(),
         hart: Some(hart),
+        local_call: region.local_call,
+        local_returns: region.local_returns.clone(),
+        region_loc: crate::region::SRCLOC_BASE.saturating_add(1),
         bias: None,
     };
     lower.region_entry(region, &flow, pc)?;
@@ -202,21 +205,43 @@ impl Lower<'_, '_, '_, '_> {
         self.reload(flow.live_in(head_index))?;
         self.cx.builder.ins().jump(head_block, &[]);
 
-        self.cx.builder.switch_to_block(slow);
-        self.reload(flow.live_dispatch)?;
-        self.cx.builder.ins().jump(self.dispatch, &[]);
+        if region.entries.len() <= 1 {
+            self.cx.builder.switch_to_block(slow);
+            self.stop(pc);
+            return Ok(());
+        }
 
         let refused = self.cx.builder.create_block();
+        let in_func = self.cx.builder.create_block();
         self.cx.builder.set_cold_block(refused);
-        self.cx.builder.switch_to_block(self.dispatch);
+        self.cx.builder.set_cold_block(in_func);
+        self.cx.builder.switch_to_block(slow);
         let offset = self.cx.builder.ins().iadd_imm_s(pc, (self.func.start as i64).wrapping_neg());
+        let size = self.func.end.saturating_sub(self.func.start) as i64;
+        let inside = self.cx.builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, offset, size);
+        self.cx.builder.ins().brif(inside, in_func, &[], refused, &[]);
+
+        self.cx.builder.switch_to_block(in_func);
         let mut switch = Switch::new();
+        let mut trampolines = Vec::new();
         for &entry in &region.entries {
-            if let Some(block) = self.ir_block(entry) {
-                switch.set_entry(u128::from(entry.saturating_sub(self.func.start)), block);
+            if entry == region.head {
+                continue;
+            }
+            if let Some(&(entry_idx, block)) = self.ir_blocks.get(&entry) {
+                let tramp = self.cx.builder.create_block();
+                self.cx.builder.set_cold_block(tramp);
+                switch.set_entry(u128::from(entry.saturating_sub(self.func.start)), tramp);
+                trampolines.push((tramp, entry_idx, block));
             }
         }
         switch.emit(self.cx.builder, offset, refused);
+
+        for (tramp, entry_idx, block) in trampolines {
+            self.cx.builder.switch_to_block(tramp);
+            self.reload(flow.live_in(entry_idx))?;
+            self.cx.builder.ins().jump(block, &[]);
+        }
 
         // Not an entry of this region: the table of regions holds one function per slot, and
         // two addresses can share a slot. The address goes back as it came, nothing having run.
@@ -258,21 +283,21 @@ impl Lower<'_, '_, '_, '_> {
         self.cx.builder.def_var(hart.ticks, now);
     }
 
-    /// Before a load or store: makes the hart what the interpreter would have at this
-    /// instruction, so that it can take over if the access faults.
-    pub(super) fn region_sync(&mut self, pc: u64) -> WasmResult<()> {
-        let Some(hart) = self.hart else { return Ok(()) };
-        self.flush(self.dirty)?;
-        self.dirty = 0;
-        let at = self.iconst(pc);
-        hart.store(self.cx, at, hart.layout.pc);
+    /// Before a load or store: flushes any registers dirtied since the last sync so the hart
+    /// holds exact register state if the access faults (`pc` is recovered from the module's
+    /// address map via `srcloc`).
+    pub(super) fn region_sync(&mut self) -> WasmResult<()> {
+        if self.hart.is_some() && self.dirty != 0 {
+            self.flush(self.dirty)?;
+            self.dirty = 0;
+        }
         Ok(())
     }
 
     /// A `jalr`: leaves with the address it computed, after writing the link register. A
     /// target at or above the code base loses its low bit; one below it is a table index or
     /// the return sentinel and is used as computed (`docs/arch.md` §8.3).
-    pub(super) fn region_jalr(&mut self, pc: u64, inst: &Inst, dirty: RegSet) -> WasmResult<()> {
+    pub(super) fn region_jalr(&mut self, pc: u64, inst: &Inst, is_ret: bool, dirty: RegSet) -> WasmResult<()> {
         let Some(hart) = self.hart else { return Ok(()) };
         let base = self.x(inst.rs1);
         let sum = self.cx.builder.ins().iadd_imm_s(base, inst.imm);
@@ -282,6 +307,29 @@ impl Lower<'_, '_, '_, '_> {
         let target = self.cx.builder.ins().select(is_code, even, sum);
         let link = self.iconst(pc.wrapping_add(u64::from(inst.len)));
         self.set_x(inst.rd, link);
+        if !is_ret && crate::program::is_link(inst.rd) {
+            if let Some(head_pc) = self.local_call {
+                if let Some(block) = self.ir_block(head_pc) {
+                    let leave = self.cx.builder.create_block();
+                    let want = self.iconst(head_pc);
+                    let hit = self.cx.builder.ins().icmp(IntCC::Equal, target, want);
+                    self.cx.builder.ins().brif(hit, block, &[], leave, &[]);
+                    self.cx.builder.switch_to_block(leave);
+                }
+            }
+        } else if is_ret && !self.local_returns.is_empty() {
+            for i in 0..self.local_returns.len() {
+                if let Some(&ret_pc) = self.local_returns.get(i) {
+                    if let Some(block) = self.ir_block(ret_pc) {
+                        let next_check = self.cx.builder.create_block();
+                        let want = self.iconst(ret_pc);
+                        let hit = self.cx.builder.ins().icmp(IntCC::Equal, target, want);
+                        self.cx.builder.ins().brif(hit, block, &[], next_check, &[]);
+                        self.cx.builder.switch_to_block(next_check);
+                    }
+                }
+            }
+        }
         self.flush(dirty)?;
         self.exit(target);
         Ok(())
@@ -310,7 +358,9 @@ impl Lower<'_, '_, '_, '_> {
         let Some(hart) = self.hart else { return Ok(()) };
         self.region_count(hart);
         let half = self.cx.builder.ins().ushr_imm_u(pc, 1);
-        let masked = self.cx.builder.ins().band_imm_u(half, i64::from(hart.slot_mask));
+        let high = self.cx.builder.ins().ushr_imm_u(half, 16);
+        let mixed = self.cx.builder.ins().bxor(half, high);
+        let masked = self.cx.builder.ins().band_imm_u(mixed, i64::from(hart.slot_mask));
         let slot = self.cx.builder.ins().ireduce(I32, masked);
         self.cx.return_call_indirect(REGIONS_TABLE, REGION_TYPE, slot, &[hart.cpu, pc])
     }

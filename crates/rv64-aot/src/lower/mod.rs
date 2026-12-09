@@ -15,6 +15,7 @@
 //! Guest registers are SSA values inside a function and Wasm globals between functions; see
 //! `flow` for when they are written back and reloaded.
 
+mod bitmanip;
 mod control;
 mod counter;
 mod entry;
@@ -229,6 +230,12 @@ pub(crate) struct Lower<'l, 'a, 'f, 'e> {
     exits: exits::Exits,
     /// Set for a region of generated code: where its registers are (`region`).
     hart: Option<region::Hart>,
+    /// `Some(head)` when calls check `target == head` for direct SSA self-recursion.
+    local_call: Option<u64>,
+    /// Intra-region call-return addresses for fast in-region `ret` without leaving SSA.
+    local_returns: Vec<u64>,
+    /// Next 1-based source-location index for a region instruction (`2 + ordinal`).
+    region_loc: u32,
     /// In an object: the value of its bias global, read at the function's entry.
     bias: Option<Value>,
 }
@@ -261,7 +268,7 @@ pub fn guest_function(
     let polls = Vec::new();
     let has_sc = blocks.iter().flat_map(|block| &block.insts).any(|(_, inst)| matches!(inst.op, Op::Sc));
     let mut lower =
-        Lower { cx, prog: Some(prog), layout, func, xv, fv, tmp, dispatch_pc, dispatch, ir_blocks, twin, polls, has_sc, at: 0, dirty: 0, fault: None, checked: 0, exits: exits::Exits::default(), hart: None, bias: None };
+        Lower { cx, prog: Some(prog), layout, func, xv, fv, tmp, dispatch_pc, dispatch, ir_blocks, twin, polls, has_sc, at: 0, dirty: 0, fault: None, checked: 0, exits: exits::Exits::default(), hart: None, local_call: None, local_returns: Vec::new(), region_loc: 0, bias: None };
     lower.entry(index, &blocks, &flow)?;
     for (i, block) in blocks.iter().enumerate() {
         lower.block(i, block, &flow)?;
@@ -404,9 +411,12 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
         let mut insts = block.insts.iter().peekable();
         while let Some(&(pc, inst)) = insts.next() {
             self.at = pc;
-            // A twin reports no source locations: its function-level range in the debug
-            // address space is not the original function's.
-            if !self.twin {
+            let loc = self.region_loc;
+            if self.hart.is_some() {
+                self.region_loc = self.region_loc.saturating_add(1);
+            } else if !self.twin {
+                // A twin reports no source locations: its function-level range in the debug
+                // address space is not the original function's.
                 self.cx.set_srcloc(self.layout.srcloc(pc));
             }
             if insts.peek().is_none() && !matches!(block.term, Term::Fall { .. }) {
@@ -414,7 +424,10 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
             }
             if let Some((base, imm)) = flow::fault_base(&inst) {
                 match self.hart {
-                    Some(_) => self.region_sync(pc)?,
+                    Some(_) => {
+                        self.cx.set_srcloc(loc);
+                        self.region_sync()?;
+                    }
                     None => self.null_check(base, imm, flow.syncs_at(pc))?,
                 }
             }
