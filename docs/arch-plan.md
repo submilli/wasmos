@@ -189,8 +189,8 @@ Last updated: 2026-12-08. This is the only place status is recorded.
 | M6-04 | Inodes in the VFS | XL | Fable 5.2 | M1-03 | `done` |
 | M6-05 | Mappable file content | M | Opus 5.5 | M6-04, M6-01 | `done` |
 | M6-06 | POSIX shm and memfd | M | Opus 5.5 | M6-05 | `done` |
-| M6-07 | Shared futex keys | S | Opus 5.5 | M6-03, M5-02 | `ready` |
-| M6-08 | Shared-memory conformance | M | Opus 5.5 | M6-06, M6-07 | `waiting` |
+| M6-07 | Shared futex keys | S | Opus 5.5 | M6-03, M5-02 | `done` |
+| M6-08 | Shared-memory conformance | M | Opus 5.5 | M6-06, M6-07 | `ready` |
 | M6-09 | Shared mappings of host files | M | Fable 5.2 | M6-05, M7-04 | `waiting` |
 | M6-10 | System V shared memory | M | Opus 5.5 | M6-03 | `ready` |
 
@@ -1613,6 +1613,10 @@ Repo: K, P · Depends: M6-05 · Model: Opus 5.5
 Repo: K · Depends: M6-03, M5-02 · Model: Opus 5.5
 - **Do:** Key futexes in shared mappings by object and offset.
 - **Done when:** a process-shared mutex works between two processes.
+- **Outcome (2026-12-08):**
+  - **Typed `FutexKey` & VMA-based resolution (`crates/kernel/src/{sync.rs,sync_pi.rs,mm/mod.rs}`):** replaced the `(u64, u64)` tuple with `enum FutexKey { Private { mem_id, addr }, Shared { object_id, offset } }`. Added `AddressSpace::resolve_futex_key` / `KernelState::resolve_futex_key_for_proc` (returning `Private` whenever `FUTEX_PRIVATE_FLAG` is set or outside a `MAP_SHARED` `SharedObject` VMA, `EFAULT` on `PROT_NONE` shared VMAs, and `Shared { object_id, offset: vma.offset + (addr - vma.start) }` on readable shared-object VMAs) and reverse lookup `AddressSpace::find_shared_object_addr` / `KernelState::resolve_futex_key_to_addr` (for spurious-wakeup word checks across requeue/`mremap` and dead-owner PI cleanup).
+  - **Futex syscalls, robust-list / PI exit, and `clear_child_tid` (`crates/kernel/src/{sync_robust.rs,syscall/{sync.rs,futex_pi.rs}}`, `crates/vm/src/lifecycle/{mod.rs,exec_spawn.rs}`):** routed every `SYS_futex` op (`WAIT`/`WAKE`/`BITSET`/`REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/`LOCK_PI`/`LOCK_PI2`/`TRYLOCK_PI`/`UNLOCK_PI`/`WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`) through `resolve_futex_key_for_proc` with explicit guest `uaddr` parameters (rejecting aliased `key1 == key2` in `*_REQUEUE_PI` and avoiding spurious `EFAULT` on already-woken/acquired waiters); resolved shared keys in `walk_robust_list`, `exit_pi_state_list` (including waking stranded waiters cleanly when an exiting PI owner already unmapped the shared object), and `clear_child_tid`; cancelled dying sibling threads' futex waits before `exit_thread_futex_state` on `finish_process`/`exec_replace_process` so shared PI handoff never targets a dying sibling.
+  - **Verification (`crates/kernel/src/syscall/futex_shared_tests.rs`, `crates/vm/tests/shared_futex.rs`, `.github/workflows/ci.yml`):** 5 engine-free kernel unit tests cover cross-process `/dev/shm` matching across different addresses & VMA offsets, `FUTEX_PRIVATE_FLAG` isolation, `PROT_READ`/`PROT_NONE` permissions, cross-process `CMP_REQUEUE`/`WAKE_OP` + spurious wakeup after `mremap`, shared PI handoff/`*_REQUEUE_PI`/alias rejection, and cross-process robust-list & PI owner death (including unmapped owner); 3 end-to-end 2-vCPU VM tests verify a 3-state process-shared mutex on `/dev/shm` at different virtual addresses & offsets (`3,000` critical sections, zero overlap, real `FUTEX_WAIT`/`FUTEX_WAKE` wakes), a process-shared PI mutex + owner-death `FUTEX_OWNER_DIED` handoff after `mremap`, and `FUTEX_PRIVATE_FLAG` isolation + cross-process `FUTEX_CMP_REQUEUE` with zero budget/hostmem leaks, wired into the CI `tsan` job. `M6-08` is now `ready`.
 
 ### M6-08 · Shared-memory conformance `M`
 Repo: K, P · Depends: M6-06, M6-07 · Model: Opus 5.5

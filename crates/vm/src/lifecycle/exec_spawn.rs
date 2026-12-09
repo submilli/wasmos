@@ -115,6 +115,9 @@ pub(crate) async fn exec_replace_process(
                     .collect();
                 (p.mem_id, tasks)
             }) {
+                for &(tid, _) in &tasks {
+                    kernel.cleanup_thread_wait(tid);
+                }
                 for (tid, robust_head) in tasks {
                     kernel.exit_thread_futex_state(slice_mem, mem_id, tid, robust_head);
                 }

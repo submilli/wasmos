@@ -30,7 +30,7 @@ fn walk_robust_list_marks_owned_and_pending_futexes_dead_and_wakes_waiter() {
     assert_eq!(mem.write_u64(pending_node, head), Ok(()));
     assert_eq!(mem.write_u32(pending_node.saturating_add(futex_off), 2), Ok(()));
 
-    let key1 = (1_u64, node1.saturating_add(futex_off));
+    let key1 = FutexKey::private(1, node1.saturating_add(futex_off));
     k.block_thread_futex(1, key1, u32::MAX, None);
     assert_eq!(k.threads.get(&1).map(|t| t.state), Some(ThreadState::Blocked));
 
@@ -72,8 +72,8 @@ fn walk_robust_list_terminates_cleanly_on_cyclic_guest_list() {
 #[test]
 fn futex_table_fifo_bitset_remove_requeue_and_pi_handoff_preserve_order_and_clean_up() {
     let mut tbl = FutexTable::new();
-    let k1 = (1_u64, 0x1000);
-    let k2 = (1_u64, 0x2000);
+    let k1 = FutexKey::private(1, 0x1000);
+    let k2 = FutexKey::private(1, 0x2000);
 
     for tid in 10..=15 {
         let bitset = if tid % 2 == 0 { 0b01 } else { 0b10 };
@@ -105,7 +105,7 @@ fn futex_table_fifo_bitset_remove_requeue_and_pi_handoff_preserve_order_and_clea
     assert!(tbl.is_empty());
 
     // PI queue ownership and handoff chain `owner 1 -> waiter 2 -> waiter 3 -> empty`.
-    let k_pi = (1_u64, 0x3000);
+    let k_pi = FutexKey::private(1, 0x3000);
     tbl.enqueue_pi(k_pi, 1, 2);
     tbl.enqueue_pi(k_pi, 1, 3);
     assert_eq!(tbl.pi_owner(k_pi), Some(1));

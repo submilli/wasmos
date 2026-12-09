@@ -226,7 +226,7 @@ impl ReusableRig {
             k,
             vm,
             wq: WaitQueue::new(),
-            fkey: (2, 0x2_0100),
+            fkey: FutexKey::private(2, 0x2_0100),
             template_wasm: Arc::from(&b"\0asm\x01\0\0\0"[..]),
         }
     }

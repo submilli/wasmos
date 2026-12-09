@@ -12,7 +12,7 @@ mod fork_mem;
 pub(crate) mod threads;
 
 use wasmos_kernel::mem::GuestMemory;
-use wasmos_kernel::state::ThreadEntry;
+use wasmos_kernel::state::{FutexKey, ThreadEntry};
 use wasmos_kernel::syscall::mm::{BindMmapTeardownPlan, take_bind_shared_mmap_teardown};
 use wasmtime::{ExternType, Instance, Module, Mutability, Store, Val};
 
@@ -184,7 +184,10 @@ pub(crate) async fn finish_single_thread(
     let post_group_exit = with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
         let ctid = thread_entry.clear_child_tid;
         if ctid != 0 && slice_mem.write_u32(ctid, 0).is_ok() && (ctid & 3) == 0 {
-            let _ = kernel.futex_wake((mem_id, ctid), u32::MAX, 1);
+            let key = kernel
+                .resolve_futex_key_for_proc(pid, ctid, false)
+                .unwrap_or_else(|_| FutexKey::private(mem_id, ctid));
+            let _ = kernel.futex_wake(key, u32::MAX, 1);
         }
         let _ = kernel.retarget_process_signals_on_thread_exit(pid);
         kernel.processes.get(&pid).and_then(|p| p.group_exit_status)
@@ -219,6 +222,9 @@ pub(crate) async fn finish_process(
                     .collect();
                 (p.mem_id, tasks)
             }) {
+                for &(tid, _) in &tasks {
+                    kernel.cleanup_thread_wait(tid);
+                }
                 for (tid, robust_head) in tasks {
                     kernel.exit_thread_futex_state(slice_mem, mem_id, tid, robust_head);
                 }

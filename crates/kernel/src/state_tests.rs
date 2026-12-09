@@ -164,10 +164,13 @@ fn kernel_state_operates_without_engine() {
     }
 
     let _ = k.pop_next_runnable_step();
-    k.block_thread_futex(1, (1, 0x1000), u32::MAX, None);
+    k.block_thread_futex(1, FutexKey::private(1, 0x1000), u32::MAX, None);
     k.finish_process_step(1, 1);
-    assert_eq!(k.futex_requeue((1, 0x1000), (1, 0x2000), 1), 1);
-    assert_eq!(k.futex_wake((1, 0x2000), u32::MAX, 1), 1);
+    assert_eq!(
+        k.futex_requeue(FutexKey::private(1, 0x1000), FutexKey::private(1, 0x2000), 1),
+        1
+    );
+    assert_eq!(k.futex_wake(FutexKey::private(1, 0x2000), u32::MAX, 1), 1);
     assert!(k.is_thread_runnable(1));
     assert_eq!(k.build_proc_view().procs.get(&1).map(|p| p.comm.as_str()), Some("sh"));
 }

@@ -66,9 +66,11 @@ pub(super) fn read_futex_deadline(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn futex_wait(
     ctx: &mut SyscallCtx<'_>,
-    key: FutexKey,
+    uaddr: u64,
+    is_private: bool,
     cmd: u32,
     realtime: bool,
     val: u32,
@@ -91,10 +93,14 @@ fn futex_wait(
         }
         // Anything that wakes the thread (a signal for the process, which another thread may
         // take) also takes it off the futex queue, and a `FUTEX_WAKE` issued before it blocks
-        // again finds nobody. Compare against the expected word for `cur_key`: if it changed,
-        // return as a spurious wakeup rather than risking a lost wake.
+        // again finds nobody. Compare against the expected word for `cur_key`: if it changed
+        // (or `cur_key` is no longer mapped in this process), return as a spurious wakeup rather
+        // than risking a lost wake.
         if let Some(exp) = expected_val {
-            match ctx.mem.atomic_load_u32(cur_key.1) {
+            let Some(check_addr) = ctx.kernel.resolve_futex_key_to_addr(ctx.pid, cur_key, false) else {
+                return SyscallOutcome::ok(0);
+            };
+            match ctx.mem.atomic_load_u32(check_addr) {
                 Ok(cur) if cur != exp => return SyscallOutcome::ok(0),
                 Ok(_) => {}
                 Err(e) => return SyscallOutcome::err(e),
@@ -109,7 +115,10 @@ fn futex_wait(
         return ctx.block_on_futex(cur_key, bitset, deadline);
     }
 
-    let uaddr = key.1;
+    let key = match ctx.kernel.resolve_futex_key_for_proc(ctx.pid, uaddr, is_private) {
+        Ok(k) => k,
+        Err(e) => return SyscallOutcome::err(e),
+    };
     let bitset = if cmd == FUTEX_WAIT { u32::MAX } else { val3 };
     if bitset == 0 || !ctx.kernel.futex_queues.can_enqueue_wait(key, None) {
         return SyscallOutcome::err(Errno::Einval);
@@ -159,7 +168,7 @@ fn has_pi_or_requeue_pi_conflict(ctx: &SyscallCtx<'_>, key: FutexKey) -> bool {
 fn futex_wake_op(
     ctx: &mut SyscallCtx<'_>,
     key: FutexKey,
-    mem_id: u64,
+    is_private: bool,
     val_i32: i32,
     timeout_or_val2: u64,
     uaddr2: u64,
@@ -168,7 +177,7 @@ fn futex_wake_op(
     if (uaddr2 & 3) != 0 {
         return Err(Errno::Einval);
     }
-    let target_key: FutexKey = (mem_id, uaddr2);
+    let target_key = ctx.kernel.resolve_futex_key_for_proc(ctx.pid, uaddr2, is_private)?;
     if has_pi_or_requeue_pi_conflict(ctx, key) || has_pi_or_requeue_pi_conflict(ctx, target_key) {
         return Err(Errno::Einval);
     }
@@ -242,10 +251,9 @@ pub fn sys_futex(
     if (uaddr & 3) != 0 {
         return SyscallOutcome::err(Errno::Einval);
     }
-    let mem_id = match ctx.kernel.active_proc() {
-        Ok(p) => p.mem_id,
-        Err(e) => return SyscallOutcome::err(e),
-    };
+    if let Err(e) = ctx.kernel.active_proc() {
+        return SyscallOutcome::err(e);
+    }
     let op = u32::from_ne_bytes(op_i32.to_ne_bytes());
     let val = u32::from_ne_bytes(val_i32.to_ne_bytes());
     let val3 = u32::from_ne_bytes(val3_i32.to_ne_bytes());
@@ -260,13 +268,16 @@ pub fn sys_futex(
     {
         return SyscallOutcome::err(Errno::Enosys);
     }
-    let key: FutexKey = (mem_id, uaddr);
 
     match cmd {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
-            futex_wait(ctx, key, cmd, realtime, val, timeout_or_val2, val3)
+            futex_wait(ctx, uaddr, is_private, cmd, realtime, val, timeout_or_val2, val3)
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
+            let key = match ctx.kernel.resolve_futex_key_for_proc(ctx.pid, uaddr, is_private) {
+                Ok(k) => k,
+                Err(e) => return SyscallOutcome::err(e),
+            };
             let bitset = if cmd == FUTEX_WAKE { u32::MAX } else { val3 };
             if bitset == 0 || has_pi_or_requeue_pi_conflict(ctx, key) {
                 return SyscallOutcome::err(Errno::Einval);
@@ -282,7 +293,9 @@ pub fn sys_futex(
                 if (uaddr2 & 3) != 0 || val_i32 < 0 || val2_i32 < 0 {
                     return Err(Errno::Einval);
                 }
-                let target_key: FutexKey = (mem_id, uaddr2);
+                let key = ctx.kernel.resolve_futex_key_for_proc(ctx.pid, uaddr, is_private)?;
+                let target_key =
+                    ctx.kernel.resolve_futex_key_for_proc(ctx.pid, uaddr2, is_private)?;
                 if has_pi_or_requeue_pi_conflict(ctx, key)
                     || has_pi_or_requeue_pi_conflict(ctx, target_key)
                 {
@@ -311,33 +324,44 @@ pub fn sys_futex(
             res.into()
         }
         FUTEX_WAKE_OP => {
-            futex_wake_op(ctx, key, mem_id, val_i32, timeout_or_val2, uaddr2, val3).into()
+            let res = (|| -> Result<i64, Errno> {
+                let key = ctx.kernel.resolve_futex_key_for_proc(ctx.pid, uaddr, is_private)?;
+                futex_wake_op(ctx, key, is_private, val_i32, timeout_or_val2, uaddr2, val3)
+            })();
+            res.into()
         }
         FUTEX_LOCK_PI | FUTEX_LOCK_PI2 | FUTEX_TRYLOCK_PI => {
-            pi::futex_lock_pi(ctx, key, cmd, is_private, realtime, timeout_or_val2)
+            pi::futex_lock_pi(ctx, uaddr, cmd, is_private, realtime, timeout_or_val2)
         }
-        FUTEX_UNLOCK_PI => pi::futex_unlock_pi(ctx, key),
+        FUTEX_UNLOCK_PI => match ctx.kernel.resolve_futex_key_for_proc(ctx.pid, uaddr, is_private) {
+            Ok(key) => pi::futex_unlock_pi(ctx, key, uaddr),
+            Err(e) => SyscallOutcome::err(e),
+        },
         FUTEX_WAIT_REQUEUE_PI => pi::futex_wait_requeue_pi(
             ctx,
-            key,
-            mem_id,
+            uaddr,
             is_private,
             realtime,
             val,
             timeout_or_val2,
             uaddr2,
         ),
-        FUTEX_CMP_REQUEUE_PI => pi::futex_cmp_requeue_pi(
-            ctx,
-            key,
-            mem_id,
-            is_private,
-            val_i32,
-            timeout_or_val2,
-            uaddr2,
-            val3,
-        )
-        .into(),
+        FUTEX_CMP_REQUEUE_PI => {
+            let res = (|| -> Result<i64, Errno> {
+                let key = ctx.kernel.resolve_futex_key_for_proc(ctx.pid, uaddr, is_private)?;
+                pi::futex_cmp_requeue_pi(
+                    ctx,
+                    key,
+                    uaddr,
+                    is_private,
+                    val_i32,
+                    timeout_or_val2,
+                    uaddr2,
+                    val3,
+                )
+            })();
+            res.into()
+        }
         _ => SyscallOutcome::err(Errno::Enosys),
     }
 }
@@ -391,3 +415,6 @@ mod tests;
 #[cfg(test)]
 #[path = "futex_pi_tests.rs"]
 mod pi_tests;
+#[cfg(test)]
+#[path = "futex_shared_tests.rs"]
+mod shared_tests;

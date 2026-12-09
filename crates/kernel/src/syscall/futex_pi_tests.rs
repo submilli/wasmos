@@ -84,8 +84,8 @@ fn pi_futex_lock_trylock_unlock_fifo_handoff_and_error_checks() {
         h.step_fn(|c| sys_futex(c, lock, i32_op(FUTEX_LOCK_PI2), 0, 0, 0, 0)),
         SyscallOutcome::Block
     );
-    assert_eq!(h.kernel.futex_queues.pi_owner((1, lock)), Some(1));
-    assert_eq!(h.kernel.futex_queues.pi_waiter_count((1, lock)), 2);
+    assert_eq!(h.kernel.futex_queues.pi_owner(FutexKey::private(1, lock)), Some(1));
+    assert_eq!(h.kernel.futex_queues.pi_waiter_count(FutexKey::private(1, lock)), 2);
 
     // Mixing non-PI ops (`FUTEX_WAIT`, `FUTEX_WAKE`) onto an active PI futex returns `EINVAL`.
     switch_to(&mut h, 1, 1);
@@ -104,7 +104,7 @@ fn pi_futex_lock_trylock_unlock_fifo_handoff_and_error_checks() {
         SyscallOutcome::ok(0)
     );
     assert_eq!(h.mem.read_u32(lock), Ok(2 | FUTEX_WAITERS));
-    assert_eq!(h.kernel.futex_queues.pi_owner((1, lock)), Some(2));
+    assert_eq!(h.kernel.futex_queues.pi_owner(FutexKey::private(1, lock)), Some(2));
     assert!(h.kernel.is_thread_runnable(2));
     assert!(!h.kernel.is_thread_runnable(3));
 
@@ -120,7 +120,7 @@ fn pi_futex_lock_trylock_unlock_fifo_handoff_and_error_checks() {
         SyscallOutcome::ok(0)
     );
     assert_eq!(h.mem.read_u32(lock), Ok(3));
-    assert!(!h.kernel.futex_queues.has_pi_state((1, lock)));
+    assert!(!h.kernel.futex_queues.has_pi_state(FutexKey::private(1, lock)));
     assert!(h.kernel.is_thread_runnable(3));
 
     switch_to(&mut h, 1, 3);
@@ -172,7 +172,7 @@ fn pi_futex_timeout_cleans_up_waiter_and_allows_clean_owner_unlock() {
         h.call(|c| sys_futex(c, lock, i32_op(FUTEX_LOCK_PI), 0, ts_ptr, 0, 0)),
         SyscallOutcome::err(Errno::Etimedout)
     );
-    assert!(!h.kernel.futex_queues.has_pi_state((1, lock)));
+    assert!(!h.kernel.futex_queues.has_pi_state(FutexKey::private(1, lock)));
 
     // Monotonic timeout on `FUTEX_LOCK_PI2` blocks, sets `FUTEX_WAITERS`, then times out cleanly.
     assert_eq!(
@@ -186,12 +186,12 @@ fn pi_futex_timeout_cleans_up_waiter_and_allows_clean_owner_unlock() {
         SyscallOutcome::Block
     );
     assert_eq!(h.mem.read_u32(lock), Ok(1 | FUTEX_WAITERS));
-    assert!(h.kernel.futex_queues.has_pi_state((1, lock)));
+    assert!(h.kernel.futex_queues.has_pi_state(FutexKey::private(1, lock)));
 
     h.fake_clock.advance(Duration::from_millis(60));
     let now = h.kernel.clock.now_instant();
     assert_eq!(h.kernel.wake_expired_timers(now), 1);
-    assert!(!h.kernel.futex_queues.has_pi_state((1, lock)));
+    assert!(!h.kernel.futex_queues.has_pi_state(FutexKey::private(1, lock)));
     assert_eq!(
         h.step_fn(|c| sys_futex(c, lock, i32_op(FUTEX_LOCK_PI2), 0, ts_ptr, 0, 0)),
         SyscallOutcome::err(Errno::Etimedout)
@@ -239,7 +239,7 @@ fn pi_owner_death_handles_direct_exit_musl_userspace_swap_and_snatch_race() {
         h.mem.read_u32(lock1),
         Ok(3 | FUTEX_OWNER_DIED | FUTEX_WAITERS)
     );
-    assert_eq!(h.kernel.futex_queues.pi_owner((1, lock1)), Some(3));
+    assert_eq!(h.kernel.futex_queues.pi_owner(FutexKey::private(1, lock1)), Some(3));
     switch_to(&mut h, 1, 3);
     assert_eq!(
         h.step_fn(|c| sys_futex(c, lock1, i32_op(FUTEX_LOCK_PI), 0, 0, 0, 0)),
@@ -288,7 +288,7 @@ fn pi_owner_death_handles_direct_exit_musl_userspace_swap_and_snatch_race() {
         h.mem.read_u32(lock2),
         Ok(1 | FUTEX_OWNER_DIED | FUTEX_WAITERS)
     );
-    assert_eq!(h.kernel.futex_queues.pi_owner((1, lock2)), Some(1));
+    assert_eq!(h.kernel.futex_queues.pi_owner(FutexKey::private(1, lock2)), Some(1));
     assert!(!h.kernel.is_thread_runnable(4));
 
     // Now when snatching owner tid 1 unlocks, tid 4 acquires `lock2` cleanly!

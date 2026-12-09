@@ -22,8 +22,31 @@ pub use self::robust::{exit_pi_state_list, walk_robust_list};
 use crate::state::KernelState;
 use crate::syscall::seam::SyscallBlockState;
 
-/// Futex wait-queue key `(mem_id, guest_addr)`.
-pub type FutexKey = (u64, u64);
+/// Futex wait-queue key (`docs/arch.md` §9.4; `docs/arch-plan.md` M5-02, M6-07).
+///
+/// - [`FutexKey::Private`] keys process-private futexes (and any futex with `FUTEX_PRIVATE_FLAG`,
+///   or outside a `MAP_SHARED` [`crate::mm::VmaBacking::SharedObject`] mapping) by
+///   `(mem_id, guest_addr)`.
+/// - [`FutexKey::Shared`] keys non-private futexes inside a `MAP_SHARED` shared-object mapping by
+///   `(object_id, object_offset)` so processes mapping the same [`crate::mm::SharedMemObject`] at
+///   different virtual addresses or offsets meet on the same wait queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FutexKey {
+    Private { mem_id: u64, addr: u64 },
+    Shared { object_id: u64, offset: u64 },
+}
+
+impl FutexKey {
+    #[must_use]
+    pub const fn private(mem_id: u64, addr: u64) -> Self {
+        Self::Private { mem_id, addr }
+    }
+
+    #[must_use]
+    pub const fn shared(object_id: u64, offset: u64) -> Self {
+        Self::Shared { object_id, offset }
+    }
+}
 
 /// Sleeping thread entry inside a per-key non-PI futex wait queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,6 +258,36 @@ impl FutexTable {
 }
 
 impl KernelState {
+    /// Resolves a 4-byte-aligned guest address `addr` in process `pid` into a [`FutexKey`]
+    /// (`docs/arch.md` §9.4; `docs/arch-plan.md` M6-07).
+    pub fn resolve_futex_key_for_proc(
+        &self,
+        pid: i32,
+        addr: u64,
+        is_private: bool,
+    ) -> Result<FutexKey, wasmos_abi::Errno> {
+        let p = self.processes.get(&pid).ok_or(wasmos_abi::Errno::Esrch)?;
+        p.mm.resolve_futex_key(p.mem_id, addr, is_private)
+    }
+
+    /// Maps `key` back to a guest virtual address in process `pid` with read (or write when
+    /// `need_write` is `true`) permission, if currently mapped.
+    #[must_use]
+    pub fn resolve_futex_key_to_addr(
+        &self,
+        pid: i32,
+        key: FutexKey,
+        need_write: bool,
+    ) -> Option<u64> {
+        let p = self.processes.get(&pid)?;
+        match key {
+            FutexKey::Private { mem_id, addr } => (p.mem_id == mem_id).then_some(addr),
+            FutexKey::Shared { object_id, offset } => {
+                p.mm.find_shared_object_addr(object_id, offset, need_write)
+            }
+        }
+    }
+
     pub fn futex_wake(&mut self, key: FutexKey, bitset: u32, max_wake: u32) -> u32 {
         let woken_tids = self.futex_queues.pop_matching(key, bitset, max_wake);
         let woken_cnt = u32::try_from(woken_tids.len()).unwrap_or(u32::MAX);

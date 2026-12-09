@@ -35,6 +35,7 @@ fn validate_pi_owner_tid(
 fn try_or_block_lock_pi(
     ctx: &mut SyscallCtx<'_>,
     key: FutexKey,
+    uaddr: u64,
     is_private: bool,
     trylock_only: bool,
     deadline: Option<Instant>,
@@ -42,7 +43,6 @@ fn try_or_block_lock_pi(
     if ctx.kernel.futex_queues.has_non_pi_waiters(key) {
         return SyscallOutcome::err(Errno::Einval);
     }
-    let uaddr = key.1;
     if let Err(e) = ctx.mem.check_access(uaddr, 4, true) {
         return SyscallOutcome::err(e);
     }
@@ -117,7 +117,7 @@ fn try_or_block_lock_pi(
 
 pub(super) fn futex_lock_pi(
     ctx: &mut SyscallCtx<'_>,
-    key: FutexKey,
+    uaddr: u64,
     cmd: u32,
     is_private: bool,
     realtime: bool,
@@ -138,9 +138,16 @@ pub(super) fn futex_lock_pi(
         if deadline.is_some_and(|dl| ctx.kernel.clock.now_instant() >= dl) {
             return SyscallOutcome::err(Errno::Etimedout);
         }
-        return try_or_block_lock_pi(ctx, cur_key, is_private, false, deadline);
+        let Some(cur_addr) = ctx.kernel.resolve_futex_key_to_addr(ctx.pid, cur_key, true) else {
+            return SyscallOutcome::err(Errno::Efault);
+        };
+        return try_or_block_lock_pi(ctx, cur_key, cur_addr, is_private, false, deadline);
     }
 
+    let key = match ctx.kernel.resolve_futex_key_for_proc(ctx.pid, uaddr, is_private) {
+        Ok(k) => k,
+        Err(e) => return SyscallOutcome::err(e),
+    };
     let trylock_only = cmd == FUTEX_TRYLOCK_PI;
     let deadline = if trylock_only {
         None
@@ -150,14 +157,17 @@ pub(super) fn futex_lock_pi(
             Err(e) => return SyscallOutcome::err(e),
         }
     };
-    try_or_block_lock_pi(ctx, key, is_private, trylock_only, deadline)
+    try_or_block_lock_pi(ctx, key, uaddr, is_private, trylock_only, deadline)
 }
 
-pub(super) fn futex_unlock_pi(ctx: &mut SyscallCtx<'_>, key: FutexKey) -> SyscallOutcome {
+pub(super) fn futex_unlock_pi(
+    ctx: &mut SyscallCtx<'_>,
+    key: FutexKey,
+    uaddr: u64,
+) -> SyscallOutcome {
     if ctx.kernel.futex_queues.has_non_pi_waiters(key) {
         return SyscallOutcome::err(Errno::Einval);
     }
-    let uaddr = key.1;
     if let Err(e) = ctx.mem.check_access(uaddr, 4, true) {
         return SyscallOutcome::err(e);
     }
@@ -206,8 +216,7 @@ pub(super) fn futex_unlock_pi(ctx: &mut SyscallCtx<'_>, key: FutexKey) -> Syscal
 #[allow(clippy::too_many_arguments)]
 pub(super) fn futex_wait_requeue_pi(
     ctx: &mut SyscallCtx<'_>,
-    key1: FutexKey,
-    mem_id: u64,
+    uaddr1: u64,
     is_private: bool,
     realtime: bool,
     val: u32,
@@ -229,7 +238,10 @@ pub(super) fn futex_wait_requeue_pi(
             if deadline.is_some_and(|dl| ctx.kernel.clock.now_instant() >= dl) {
                 return SyscallOutcome::err(Errno::Etimedout);
             }
-            return try_or_block_lock_pi(ctx, pi_key, is_private, false, deadline);
+            let Some(pi_addr) = ctx.kernel.resolve_futex_key_to_addr(ctx.pid, pi_key, true) else {
+                return SyscallOutcome::err(Errno::Efault);
+            };
+            return try_or_block_lock_pi(ctx, pi_key, pi_addr, is_private, false, deadline);
         }
         SyscallBlockState::FutexWaiting {
             key: cur_key,
@@ -246,7 +258,10 @@ pub(super) fn futex_wait_requeue_pi(
             if deadline.is_some_and(|dl| ctx.kernel.clock.now_instant() >= dl) {
                 return SyscallOutcome::err(Errno::Etimedout);
             }
-            let key2: FutexKey = (mem_id, uaddr2);
+            let key2 = match ctx.kernel.resolve_futex_key_for_proc(ctx.pid, uaddr2, is_private) {
+                Ok(k) => k,
+                Err(e) => return SyscallOutcome::err(e),
+            };
             if !ctx
                 .kernel
                 .futex_queues
@@ -262,10 +277,20 @@ pub(super) fn futex_wait_requeue_pi(
         _ => {}
     }
 
-    if (uaddr2 & 3) != 0 || key1.1 == uaddr2 {
+    if (uaddr2 & 3) != 0 || uaddr1 == uaddr2 {
         return SyscallOutcome::err(Errno::Einval);
     }
-    let key2: FutexKey = (mem_id, uaddr2);
+    let key1 = match ctx.kernel.resolve_futex_key_for_proc(ctx.pid, uaddr1, is_private) {
+        Ok(k) => k,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    let key2 = match ctx.kernel.resolve_futex_key_for_proc(ctx.pid, uaddr2, is_private) {
+        Ok(k) => k,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    if key1 == key2 {
+        return SyscallOutcome::err(Errno::Einval);
+    }
     if !ctx.kernel.futex_queues.can_enqueue_wait(key1, Some(key2))
         || ctx.kernel.futex_queues.has_non_pi_waiters(key2)
     {
@@ -278,7 +303,7 @@ pub(super) fn futex_wait_requeue_pi(
         Ok(d) => d,
         Err(e) => return SyscallOutcome::err(e),
     };
-    let cur = match ctx.mem.atomic_load_u32(key1.1) {
+    let cur = match ctx.mem.atomic_load_u32(uaddr1) {
         Ok(v) => v,
         Err(e) => return SyscallOutcome::err(e),
     };
@@ -307,7 +332,7 @@ pub(super) fn futex_wait_requeue_pi(
 pub(super) fn futex_cmp_requeue_pi(
     ctx: &mut SyscallCtx<'_>,
     key1: FutexKey,
-    mem_id: u64,
+    uaddr1: u64,
     is_private: bool,
     val_i32: i32,
     timeout_or_val2: u64,
@@ -316,10 +341,13 @@ pub(super) fn futex_cmp_requeue_pi(
 ) -> Result<i64, Errno> {
     let val2_u32 = u32::try_from(timeout_or_val2 & 0xffff_ffff).unwrap_or(0);
     let val2_i32 = i32::from_ne_bytes(val2_u32.to_ne_bytes());
-    if val_i32 != 1 || val2_i32 < 0 || (uaddr2 & 3) != 0 || key1.1 == uaddr2 {
+    if val_i32 != 1 || val2_i32 < 0 || (uaddr2 & 3) != 0 || uaddr1 == uaddr2 {
         return Err(Errno::Einval);
     }
-    let key2: FutexKey = (mem_id, uaddr2);
+    let key2 = ctx.kernel.resolve_futex_key_for_proc(ctx.pid, uaddr2, is_private)?;
+    if key1 == key2 {
+        return Err(Errno::Einval);
+    }
     if ctx.kernel.futex_queues.has_pi_state(key1)
         || ctx.kernel.futex_queues.has_non_pi_waiters(key2)
     {
@@ -331,7 +359,7 @@ pub(super) fn futex_cmp_requeue_pi(
         return Err(Errno::Einval);
     }
     let _ = ctx.mem.check_access(uaddr2, 4, true)?;
-    if ctx.mem.atomic_load_u32(key1.1)? != val3 {
+    if ctx.mem.atomic_load_u32(uaddr1)? != val3 {
         return Err(Errno::Eagain);
     }
     let avail = ctx.kernel.futex_queues.key_waiter_count(key1);

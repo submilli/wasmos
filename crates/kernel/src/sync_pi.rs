@@ -185,6 +185,18 @@ impl FutexTable {
         }
     }
 
+    /// Removes `key`'s PI state, unlinks its owner, and returns all queued PI waiter TIDs in FIFO
+    /// order (used when an exiting owner already unmapped a shared PI futex).
+    pub fn take_pi_waiters_and_clear(&mut self, key: FutexKey) -> Vec<i32> {
+        let Some(ps) = self.pi_states.remove(&key) else {
+            return Vec::new();
+        };
+        if let Some(owner_tid) = ps.owner_tid {
+            self.unlink_owner_key(owner_tid, key);
+        }
+        ps.fifo.into_values().collect()
+    }
+
     /// Takes all PI futex keys currently owned by `tid` in `O(1)` (`exit_pi_state_list`).
     pub fn take_owner_pi_keys(&mut self, tid: i32) -> Vec<FutexKey> {
         self.owner_pi_keys

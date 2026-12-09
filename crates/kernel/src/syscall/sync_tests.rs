@@ -39,7 +39,7 @@ fn futex_wait_mismatch_wake_and_fake_clock_timeout() {
         move |k, mem| {
             // Waker updates word before waking; re-entry must NOT fail with EAGAIN.
             assert_eq!(mem.write_u32(uaddr, 99), Ok(()));
-            assert_eq!(k.futex_wake((1, uaddr), u32::MAX, 1), 1);
+            assert_eq!(k.futex_wake(FutexKey::private(1, uaddr), u32::MAX, 1), 1);
         },
     );
     assert_eq!(out, SyscallOutcome::ok(0));
@@ -177,7 +177,7 @@ fn futex_requeue_cmp_requeue_and_signed_wake_op_cover_edge_cases() {
         SyscallOutcome::ok(1)
     );
     assert!(h.kernel.is_thread_runnable(2));
-    assert_eq!(h.kernel.futex_queues.front_tid((1, uaddr2)), Some(3));
+    assert_eq!(h.kernel.futex_queues.front_tid(FutexKey::private(1, uaddr2)), Some(3));
 
     // Spurious wakeup of requeued tid 3 while `*uaddr2` is still `10` must re-block on `uaddr2`
     // rather than comparing `10` against `uaddr1`'s old expected value `42`!
@@ -187,7 +187,7 @@ fn futex_requeue_cmp_requeue_and_signed_wake_op_cover_edge_cases() {
         h.step_fn(|c| sys_futex(c, uaddr1, i32_op(FUTEX_WAIT), 42, 0, 0, 0)),
         SyscallOutcome::Block
     );
-    assert_eq!(h.kernel.futex_queues.front_tid((1, uaddr2)), Some(3));
+    assert_eq!(h.kernel.futex_queues.front_tid(FutexKey::private(1, uaddr2)), Some(3));
 
     // `FUTEX_WAKE_OP` with 12-bit signed `oparg = -1` (`0xfff`) and `cmparg = 10` (`FUTEX_OP_ADD` + `CMP_EQ`):
     // updates `*uaddr2` from `10 -> 9`, compares `old_s (10) == 10`, and wakes tid 3!
@@ -220,7 +220,7 @@ fn futex_requeue_cmp_requeue_and_signed_wake_op_cover_edge_cases() {
             | (3 << 12)
             | 0xffb,
     );
-    h.kernel.block_thread_futex(2, (1, uaddr2), u32::MAX, None);
+    h.kernel.block_thread_futex(2, FutexKey::private(1, uaddr2), u32::MAX, None);
     assert_eq!(
         h.call(|c| sys_futex(c, uaddr1, i32_op(FUTEX_WAKE_OP), 0, 1, uaddr2, shift_set)),
         SyscallOutcome::ok(1)
@@ -233,8 +233,8 @@ fn futex_requeue_cmp_requeue_and_signed_wake_op_cover_edge_cases() {
 fn indexed_futex_table_handles_hundreds_of_waiters_and_mid_queue_cancels_in_fifo_order() {
     let mut h = SyscallHarness::new();
     assert_eq!(h.grow_scratch(4), Ok(()));
-    let key_a = (1, h.alloc(16));
-    let key_b = (1, h.alloc(16));
+    let key_a = FutexKey::private(1, h.alloc(16));
+    let key_b = FutexKey::private(1, h.alloc(16));
     for tid in 10..210 {
         let kb = h.alloc(64);
         insert_test_proc_and_thread(&mut h.kernel, 1, tid, kb);

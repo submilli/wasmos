@@ -335,4 +335,75 @@ impl AddressSpace {
     pub const fn unmapping_ranges(&self) -> &BTreeMap<u64, u64> {
         &self.unmapping
     }
+
+    /// Resolves a 4-byte-aligned guest address `addr` into a [`crate::sync::FutexKey`]
+    /// (`docs/arch.md` §9.4; `docs/arch-plan.md` M6-07).
+    ///
+    /// - When `is_private` is `true` (`FUTEX_PRIVATE_FLAG`), always returns
+    ///   `FutexKey::Private { mem_id, addr }` — even inside a `MAP_SHARED` VMA.
+    /// - When `is_private` is `false` and `addr` lies in a readable `MAP_SHARED`
+    ///   [`VmaBacking::SharedObject`] VMA, returns `FutexKey::Shared { object_id, offset }`,
+    ///   where `offset = vma_offset + (addr - vma.start)`.
+    /// - When `is_private` is `false` and `addr` lies in a `PROT_NONE` `SharedObject` VMA,
+    ///   returns `Err(Errno::Efault)`.
+    /// - Otherwise, returns `FutexKey::Private { mem_id, addr }`.
+    pub fn resolve_futex_key(
+        &self,
+        mem_id: u64,
+        addr: u64,
+        is_private: bool,
+    ) -> Result<crate::sync::FutexKey, Errno> {
+        if is_private {
+            return Ok(crate::sync::FutexKey::private(mem_id, addr));
+        }
+        if let Some(vma) = self.vma_at(addr) {
+            if vma.sharing == VmaSharing::Shared {
+                if let VmaBacking::SharedObject { object, offset, .. } = &vma.backing {
+                    if !vma.prot.contains_read() {
+                        return Err(Errno::Efault);
+                    }
+                    let rel = addr.saturating_sub(vma.start);
+                    let obj_off = offset.checked_add(rel).ok_or(Errno::Efault)?;
+                    return Ok(crate::sync::FutexKey::shared(object.id(), obj_off));
+                }
+            }
+        }
+        Ok(crate::sync::FutexKey::private(mem_id, addr))
+    }
+
+    /// Finds a mapped virtual address covering `[obj_offset, obj_offset + 4)` of shared object
+    /// `object_id` with read (or write when `need_write` is `true`) permission.
+    #[must_use]
+    pub fn find_shared_object_addr(
+        &self,
+        object_id: u64,
+        obj_offset: u64,
+        need_write: bool,
+    ) -> Option<u64> {
+        let req_end = obj_offset.checked_add(4)?;
+        for vma in self.vmas.values() {
+            if vma.sharing != VmaSharing::Shared {
+                continue;
+            }
+            let has_perm = if need_write {
+                vma.prot.contains_write()
+            } else {
+                vma.prot.contains_read()
+            };
+            if !has_perm {
+                continue;
+            }
+            if let VmaBacking::SharedObject { object, offset, .. } = &vma.backing {
+                if object.id() != object_id {
+                    continue;
+                }
+                let vma_obj_end = offset.checked_add(vma.len)?;
+                if obj_offset >= *offset && req_end <= vma_obj_end {
+                    let delta = obj_offset.saturating_sub(*offset);
+                    return vma.start.checked_add(delta);
+                }
+            }
+        }
+        None
+    }
 }

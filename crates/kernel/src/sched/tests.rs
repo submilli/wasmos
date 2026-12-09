@@ -217,7 +217,7 @@ fn ordering_5_multi_wq_deadline_futex_and_dead_cleanup_leave_no_stale_waiters() 
     let base = h.fake_clock.now_instant();
     let dl1 = base.checked_add(Duration::from_millis(20)).unwrap_or(base);
     let dl2 = base.checked_add(Duration::from_millis(40)).unwrap_or(base);
-    let fkey = (2_u64, 0x2_0100_u64);
+    let fkey = crate::state::FutexKey::private(2, 0x2_0100);
 
     assert_eq!(h.kernel.pop_next_runnable_step(), Some((2, 2)));
     assert_eq!(h.kernel.pop_next_runnable_step(), Some((3, 3)));
@@ -436,7 +436,10 @@ fn per_object_wait_queues_wake_only_target_waiter_across_pipes_sockets_wait4_fut
     );
 
     // 4. Two futex keys & two file-lock inodes: waking key A / inode A leaves key B / inode B `Blocked`.
-    let (fk_a, fk_b) = ((1_u64, 0x9000_u64), (1_u64, 0x9004_u64));
+    let (fk_a, fk_b) = (
+        crate::state::FutexKey::private(1, 0x9000),
+        crate::state::FutexKey::private(1, 0x9004),
+    );
     h.kernel.block_thread_futex(8, fk_a, u32::MAX, None);
     h.kernel.block_thread_futex(9, fk_b, u32::MAX, None);
     assert_eq!(h.kernel.futex_wake(fk_a, u32::MAX, 1), 1);

@@ -11,14 +11,15 @@ use crate::state::KernelState;
 
 const MAX_CAS_RETRIES: usize = 32;
 
-/// Releases or transfers ownership of a PI futex at `key` whose owner `dead_tid` is exiting.
+/// Releases or transfers ownership of a PI futex at `key` (`uaddr` in the exiting owner's address
+/// space) whose owner `dead_tid` is exiting.
 pub(crate) fn release_dead_pi_futex(
     kernel: &mut KernelState,
     mem: &mut dyn GuestMemory,
     key: FutexKey,
+    uaddr: u64,
     dead_tid: i32,
 ) {
-    let uaddr = key.1;
     let dead_u32 = u32::from_ne_bytes(dead_tid.to_ne_bytes()) & FUTEX_TID_MASK;
 
     for _ in 0..MAX_CAS_RETRIES {
@@ -95,9 +96,18 @@ fn mark_robust_entry_dead(
     if (futex_addr & 3) != 0 {
         return;
     }
-    let key: FutexKey = (mem_id, futex_addr);
+    let private_key = FutexKey::private(mem_id, futex_addr);
+    let key = kernel
+        .threads
+        .get(&tid)
+        .and_then(|t| kernel.resolve_futex_key_for_proc(t.pid, futex_addr, false).ok())
+        .unwrap_or(private_key);
     if kernel.futex_queues.has_pi_state(key) {
-        release_dead_pi_futex(kernel, mem, key, tid);
+        release_dead_pi_futex(kernel, mem, key, futex_addr, tid);
+        return;
+    }
+    if key != private_key && kernel.futex_queues.has_pi_state(private_key) {
+        release_dead_pi_futex(kernel, mem, private_key, futex_addr, tid);
         return;
     }
 
@@ -111,7 +121,10 @@ fn mark_robust_entry_dead(
         let new_word = (word & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
         match mem.atomic_cmpxchg_u32(futex_addr, word, new_word) {
             Ok(Ok(_)) => {
-                let _ = kernel.futex_wake(key, u32::MAX, 1);
+                let woken = kernel.futex_wake(key, u32::MAX, 1);
+                if woken == 0 && key != private_key {
+                    let _ = kernel.futex_wake(private_key, u32::MAX, 1);
+                }
                 return;
             }
             Ok(Err(_)) => continue,
@@ -174,12 +187,32 @@ pub fn exit_pi_state_list(
     mem_id: u64,
     tid: i32,
 ) {
+    let pid = kernel.threads.get(&tid).map(|t| t.pid);
     let keys = kernel.futex_queues.take_owner_pi_keys(tid);
     for key in keys {
-        if key.0 == mem_id {
-            release_dead_pi_futex(kernel, mem, key, tid);
+        let uaddr_opt = match key {
+            FutexKey::Private { mem_id: key_mem_id, addr } => {
+                (key_mem_id == mem_id).then_some(addr)
+            }
+            FutexKey::Shared { object_id, offset } => pid.and_then(|p| {
+                kernel
+                    .processes
+                    .get(&p)
+                    .and_then(|proc| proc.mm.find_shared_object_addr(object_id, offset, true))
+            }),
+        };
+        if let Some(uaddr) = uaddr_opt {
+            release_dead_pi_futex(kernel, mem, key, uaddr, tid);
         } else {
-            kernel.futex_queues.clear_pi_state(key);
+            // Exiting owner no longer has this shared futex mapped writable: clear PI state and
+            // wake waiters (`acquired = false`) so they re-evaluate instead of hanging forever.
+            let waiters = kernel.futex_queues.take_pi_waiters_and_clear(key);
+            for waiter_tid in waiters {
+                if let Some(t) = kernel.threads.get_mut(&waiter_tid) {
+                    t.wait_futex_key = None;
+                }
+                let _ = kernel.wake_thread(waiter_tid);
+            }
         }
     }
 }
