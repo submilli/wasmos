@@ -18,11 +18,14 @@ use super::addr::GuestSockAddr;
 use super::SocketRecvOutcome;
 
 pub(super) const MAX_IN_STORE_DGRAMS: usize = 256;
+pub(super) const IN_STORE_STREAM_BUF_CAP: usize = 262_144;
 
 pub(super) struct HalfStream {
     buf: BudgetedVec,
     read_pos: usize,
-    ancillary_fds: VecDeque<Vec<u64>>,
+    total_read: u64,
+    total_written: u64,
+    ancillary_fds: VecDeque<(u64, Vec<u64>)>,
     shut_wr: bool,
     closed: bool,
 }
@@ -32,6 +35,8 @@ impl HalfStream {
         Self {
             buf: BudgetedVec::new(budget),
             read_pos: 0,
+            total_read: 0,
+            total_written: 0,
             ancillary_fds: VecDeque::new(),
             shut_wr: false,
             closed: false,
@@ -45,6 +50,11 @@ impl HalfStream {
     fn maybe_compact(&mut self, budget: &Arc<MemoryBudget>) {
         if self.read_pos > 0 && self.read_pos == self.buf.len() {
             self.buf = BudgetedVec::new(Arc::clone(budget));
+            self.read_pos = 0;
+        } else if self.read_pos >= IN_STORE_STREAM_BUF_CAP / 2 {
+            let tail_len = self.avail().len();
+            self.buf.as_mut_slice().copy_within(self.read_pos.., 0);
+            let _ = self.buf.try_resize_zeroed(tail_len);
             self.read_pos = 0;
         }
     }
@@ -181,7 +191,7 @@ impl InStoreEndpoint {
                 ev |= POLLHUP;
             }
         }
-        if !tx.shut_wr && !tx.closed {
+        if !tx.shut_wr && !tx.closed && tx.avail().len() < IN_STORE_STREAM_BUF_CAP {
             ev |= POLLOUT | EPOLLWRNORM;
         } else if tx.closed {
             ev |= POLLERR | POLLHUP;
@@ -194,42 +204,77 @@ impl InStoreEndpoint {
     }
 
     pub(super) fn try_read(&self, max_len: usize, peek: bool) -> Result<StreamReadOutcome, Errno> {
-        let mut guard = self.pair.lock().map_err(|_| Errno::Eio)?;
-        let budget = Arc::clone(&guard.budget);
-        let (rx, _) = guard.sides_mut(self.is_a);
-        let avail = rx.avail();
-        if !avail.is_empty() || !rx.ancillary_fds.is_empty() {
-            let take = avail.len().min(max_len);
-            let out = avail.get(..take).unwrap_or(&[]).to_vec();
-            let fds = if peek {
-                rx.ancillary_fds.front().cloned().unwrap_or_default()
+        let (out, wake_peer) = {
+            let mut guard = self.pair.lock().map_err(|_| Errno::Eio)?;
+            let budget = Arc::clone(&guard.budget);
+            let (rx, _) = guard.sides_mut(self.is_a);
+            let avail_len = rx.avail().len();
+            if avail_len > 0 || !rx.ancillary_fds.is_empty() {
+                let mut take = avail_len.min(max_len);
+                let mut fds = Vec::new();
+                if let Some(&(off, _)) = rx.ancillary_fds.front() {
+                    if off > rx.total_read {
+                        take = take.min(usize::try_from(off.saturating_sub(rx.total_read)).unwrap_or(usize::MAX));
+                    } else {
+                        if let Some(&(next_off, _)) = rx.ancillary_fds.get(1) {
+                            take = take.min(usize::try_from(next_off.saturating_sub(rx.total_read)).unwrap_or(usize::MAX));
+                        }
+                        fds = if peek {
+                            rx.ancillary_fds.front().map(|(_, l)| l.clone()).unwrap_or_default()
+                        } else {
+                            rx.ancillary_fds.pop_front().map(|(_, l)| l).unwrap_or_default()
+                        };
+                    }
+                }
+                let out = rx.avail().get(..take).unwrap_or(&[]).to_vec();
+                if !peek {
+                    rx.read_pos = rx.read_pos.saturating_add(take);
+                    rx.total_read = rx.total_read.saturating_add(u64::try_from(take).unwrap_or(0));
+                    rx.maybe_compact(&budget);
+                }
+                (Some((out, fds)), !peek && take > 0)
+            } else if rx.shut_wr || rx.closed {
+                (Some((Vec::new(), Vec::new())), false)
             } else {
-                rx.read_pos = rx.read_pos.saturating_add(take);
-                rx.maybe_compact(&budget);
-                rx.ancillary_fds.pop_front().unwrap_or_default()
-            };
-            return Ok(Some((out, fds)));
+                (None, false)
+            }
+        };
+        if wake_peer {
+            self.peer_wq.notify(POLLOUT | EPOLLWRNORM);
         }
-        if rx.shut_wr || rx.closed {
-            return Ok(Some((Vec::new(), Vec::new())));
-        }
-        Ok(None)
+        Ok(out)
     }
 
-    pub(super) fn write_bytes(&self, data: &[u8], rights_ofds: Vec<u64>) -> Result<usize, Errno> {
-        {
+    pub(super) fn write_bytes(&self, data: &[u8], rights_ofds: Vec<u64>) -> Result<Option<usize>, Errno> {
+        let written = {
             let mut guard = self.pair.lock().map_err(|_| Errno::Eio)?;
             let (_, tx) = guard.sides_mut(self.is_a);
             if tx.shut_wr || tx.closed {
                 return Err(Errno::Epipe);
             }
-            tx.buf.try_extend_from_slice(data).map_err(|_| Errno::Enobufs)?;
-            if !rights_ofds.is_empty() {
-                tx.ancillary_fds.push_back(rights_ofds);
+            if data.is_empty() {
+                if !rights_ofds.is_empty() {
+                    tx.ancillary_fds.push_back((tx.total_written, rights_ofds));
+                }
+                0
+            } else {
+                let free = IN_STORE_STREAM_BUF_CAP.saturating_sub(tx.avail().len());
+                if free == 0 {
+                    return Ok(None);
+                }
+                let take = data.len().min(free);
+                let chunk = data.get(..take).unwrap_or(&[]);
+                tx.buf.try_extend_from_slice(chunk).map_err(|_| Errno::Enobufs)?;
+                if !rights_ofds.is_empty() {
+                    tx.ancillary_fds.push_back((tx.total_written, rights_ofds));
+                }
+                tx.total_written =
+                    tx.total_written.saturating_add(u64::try_from(take).unwrap_or(0));
+                take
             }
-        }
+        };
         self.peer_wq.notify(POLLIN | EPOLLRDNORM);
-        Ok(data.len())
+        Ok(Some(written))
     }
 
     pub(super) fn shutdown(&self, how: i32) {
@@ -253,7 +298,7 @@ impl InStoreEndpoint {
             tx.closed = true;
             tx.shut_wr = true;
             rx.shut_wr = true;
-            while let Some(fds) = rx.ancillary_fds.pop_front() {
+            while let Some((_, fds)) = rx.ancillary_fds.pop_front() {
                 orphaned_ofds.extend(fds);
             }
         }
@@ -408,6 +453,8 @@ impl InStoreRegistry {
                 }
                 if sa.port() == 0 {
                     sa.set_port(self.alloc_ephemeral_port());
+                } else if self.inet_tcp_listeners.contains_key(&sa.port()) {
+                    return Err(Errno::Eaddrinuse);
                 }
                 Ok((Some(GuestSockAddr::Inet(sa)), None))
             }
@@ -429,16 +476,16 @@ impl InStoreRegistry {
         self.inet_udp_sockets.insert(port, q);
     }
 
-    pub(super) fn register_unix_listener(&mut self, addr: GuestSockAddr, sock_id: u64, reuse: bool) -> Result<(), Errno> {
-        if !reuse && self.unix_listeners.contains_key(&addr) {
+    pub(super) fn register_unix_listener(&mut self, addr: GuestSockAddr, sock_id: u64) -> Result<(), Errno> {
+        if self.unix_listeners.contains_key(&addr) {
             return Err(Errno::Eaddrinuse);
         }
         self.unix_listeners.insert(addr, sock_id);
         Ok(())
     }
 
-    pub(super) fn register_inet_listener(&mut self, port: u16, sock_id: u64, reuse: bool) -> Result<(), Errno> {
-        if !reuse && self.inet_tcp_listeners.contains_key(&port) {
+    pub(super) fn register_inet_listener(&mut self, port: u16, sock_id: u64) -> Result<(), Errno> {
+        if self.inet_tcp_listeners.contains_key(&port) {
             return Err(Errno::Eaddrinuse);
         }
         self.inet_tcp_listeners.insert(port, sock_id);

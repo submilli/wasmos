@@ -1,0 +1,266 @@
+{
+  "schema_version": 1,
+  "name": "wasmos-conformance-shm",
+  "warmup_argvs": [
+    ["/usr/bin/python3.13", "-c", "import _posixshmem, _multiprocessing, multiprocessing, multiprocessing.shared_memory, unittest"]
+  ],
+  "image_source": {
+    "kind": "fixture-rootfs",
+    "manifest": "crates/kernel/tests/fixtures/manifest.json",
+    "dirs": ["bin", "etc", "lib", "root", "tmp", "usr", "usr/bin", "usr/lib", "usr/share"],
+    "overlays": [
+      {
+        "name": "musl",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/musl@sha256:dc870dee55bbcc183497d4307f89ac1a0ecf2bde102f1605924f6b1972b85655"
+      },
+      {
+        "name": "zlib",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/zlib@sha256:c90de41666767e9814ff1d489a8fc0322da475985f429eb08abaa10a145e8465"
+      },
+      {
+        "name": "bzip2",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/bzip2@sha256:f95848047ab9232d2049d588befd6e3af3b172fa85b06839d43a61b765dad4b5"
+      },
+      {
+        "name": "xz",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/xz@sha256:0cf5f86738b638d1ced1becb7128e6cfcf0e6efc817e87ca62ba0480b03925ec"
+      },
+      {
+        "name": "sqlite",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/sqlite@sha256:353832b32a56074dc6ebba278b4346cd09073856b574ab33f6aaebff41635b52"
+      },
+      {
+        "name": "openssl",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/openssl@sha256:5b5c210c2771ade300aef131a053ec14363e07493a5a5deeba9a74278dabea90"
+      },
+      {
+        "name": "ncurses",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/ncurses@sha256:7fbc0727d8cd09c914976d743c9c6f691c072765ee2212ce642411219e63e8ba"
+      },
+      {
+        "name": "libffi",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/libffi@sha256:b11181283786270a7edd2c2ee99aa697076117664d233857af784958978e0082"
+      },
+      {
+        "name": "python",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/python@sha256:8925bb5ed872e244a91dc50e6f5d2af15152621dcf17d306da210f3944633e7a"
+      },
+      {
+        "name": "libc-test",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/libc-test@sha256:5d9d6e277d22498ed86c8fe5f30483267511322819c07c009ca22ba7cbd1fb3c"
+      },
+      {
+        "name": "python-stdlib-tests",
+        "urls": [
+          "https://www.python.org/ftp/python/3.13.2/Python-3.13.2.tgz"
+        ],
+        "sha256": "sha256:b8d79530e3b7c96a5cb2d40d431ddb512af4a563e863728d8713039aa50203f9",
+        "strip_prefix": "Python-3.13.2/Lib/test",
+        "dest_prefix": "usr/lib/python3.13/test",
+        "include_prefixes": [
+          "__init__.py",
+          "support",
+          "mp_fork_bomb.py",
+          "mp_preload.py",
+          "_test_multiprocessing.py",
+          "test_multiprocessing_fork",
+          "test_multiprocessing_forkserver",
+          "test_multiprocessing_spawn",
+          "test_multiprocessing_main_handling.py",
+          "test_concurrent_futures"
+        ]
+      }
+    ],
+    "text_files": [
+      {
+        "dest": "/etc/hosts",
+        "content": "127.0.0.1 localhost\n::1 localhost\n",
+        "mode": "644"
+      }
+    ],
+    "repo_files": [
+      {
+        "src": "tests/conformance/shm/py_shm_runner.py",
+        "dest": "/usr/share/python-shm-tests/run.py",
+        "mode": "755"
+      },
+      {
+        "src": "tests/conformance/shm/py_shm_manifest.json",
+        "dest": "/usr/share/python-shm-tests/manifest.json",
+        "mode": "644"
+      }
+    ]
+  },
+  "discover": [
+    {
+      "kind": "libc-test",
+      "categories": ["functional", "regression"],
+      "include": [
+        "functional/pthread_mutex_pi",
+        "functional/pthread_robust",
+        "functional/sem_init",
+        "functional/sem_open",
+        "regression/sem_close-unmap"
+      ],
+      "cpus": 4,
+      "timeout": 45,
+      "memory": "256m"
+    }
+  ],
+  "tests": [
+    {
+      "id": "python-shm/smoke_posixshmem_and_memfd",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 120,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": [
+        "/usr/bin/python3.13",
+        "-c",
+        "import os, _posixshmem, _multiprocessing; fd = os.memfd_create('t'); os.write(fd, b'hi'); os.close(fd); from multiprocessing import shared_memory; s = shared_memory.SharedMemory(create=True, size=4096); s.buf[:4] = b'test'; s2 = shared_memory.SharedMemory(name=s.name); assert bytes(s2.buf[:4]) == b'test'; s2.close(); s.close(); s.unlink(); print('ok')"
+      ]
+    },
+    {
+      "id": "python-shm/test_multiprocessing_fork_shared_memory",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 240,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-shm-tests/run.py", "test.test_multiprocessing_fork.test_processes.WithProcessesTestSharedMemory"]
+    },
+    {
+      "id": "python-shm/test_multiprocessing_spawn_shared_memory",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 240,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-shm-tests/run.py", "test.test_multiprocessing_spawn.test_processes.WithProcessesTestSharedMemory"]
+    },
+    {
+      "id": "python-shm/test_multiprocessing_forkserver_shared_memory",
+      "cpus": 4,
+      "memory": "1g",
+      "timeout": 240,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-shm-tests/run.py", "test.test_multiprocessing_forkserver.test_processes.WithProcessesTestSharedMemory"]
+    },
+    {
+      "id": "python-shm/test_multiprocessing_fork_processes",
+      "cpus": 4,
+      "memory": "2g",
+      "timeout": 300,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-shm-tests/run.py", "test.test_multiprocessing_fork.test_processes"]
+    },
+    {
+      "id": "python-shm/test_multiprocessing_fork_misc",
+      "cpus": 4,
+      "memory": "2g",
+      "timeout": 300,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-shm-tests/run.py", "test.test_multiprocessing_fork.test_misc"]
+    },
+    {
+      "id": "python-shm/test_multiprocessing_fork_threads",
+      "cpus": 4,
+      "memory": "2g",
+      "timeout": 300,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-shm-tests/run.py", "test.test_multiprocessing_fork.test_threads"]
+    },
+    {
+      "id": "python-shm/test_multiprocessing_fork_manager",
+      "cpus": 4,
+      "memory": "2g",
+      "timeout": 300,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-shm-tests/run.py", "test.test_multiprocessing_fork.test_manager"]
+    },
+    {
+      "id": "python-shm/test_multiprocessing_spawn_processes",
+      "cpus": 4,
+      "memory": "2g",
+      "timeout": 300,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-shm-tests/run.py", "test.test_multiprocessing_spawn.test_processes"]
+    },
+    {
+      "id": "python-shm/test_multiprocessing_spawn_misc",
+      "cpus": 4,
+      "memory": "2g",
+      "timeout": 300,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-shm-tests/run.py", "test.test_multiprocessing_spawn.test_misc"]
+    },
+    {
+      "id": "python-shm/test_multiprocessing_forkserver_processes",
+      "cpus": 4,
+      "memory": "2g",
+      "timeout": 300,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-shm-tests/run.py", "test.test_multiprocessing_forkserver.test_processes"]
+    },
+    {
+      "id": "python-shm/test_multiprocessing_forkserver_misc",
+      "cpus": 4,
+      "memory": "2g",
+      "timeout": 300,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-shm-tests/run.py", "test.test_multiprocessing_forkserver.test_misc"]
+    },
+    {
+      "id": "python-shm/test_multiprocessing_main_handling",
+      "cpus": 4,
+      "memory": "2g",
+      "timeout": 300,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-shm-tests/run.py", "test.test_multiprocessing_main_handling"]
+    },
+    {
+      "id": "python-shm/test_concurrent_futures_process_pool",
+      "cpus": 4,
+      "memory": "2g",
+      "timeout": 300,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/python3.13", "/usr/share/python-shm-tests/run.py", "test.test_concurrent_futures.test_process_pool"]
+    }
+  ]
+}

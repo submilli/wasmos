@@ -370,6 +370,76 @@ jobs:
             target/threads-compiled-report.json
           if-no-files-found: ignore
 
+  # Shared-memory conformance (arch-plan.md M6-08): runs process-shared mutex (normal,
+  # recursive, errorcheck, robust, PI, timedlock), condvar, unnamed & named POSIX semaphore,
+  # rwlock, barrier, and cross-exec `shm_open` offset-aliasing C tests (compiled both statically
+  # and dynamically inside WasmOS with self-hosted `clang`), `libc-test` shared/semaphore/PI/robust
+  # cases, and CPython 3.13.2 `multiprocessing` / `multiprocessing.shared_memory` /
+  # `concurrent.futures.ProcessPoolExecutor` suites across `fork`, `spawn`, and `forkserver`,
+  # all under 4 vCPUs on a release build.
+  shm-conformance:
+    name: Shared-memory conformance (linux-x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: shm-conformance
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Build wasmos
+        run: cargo build --release -p wasmos-cli --bin wasmos
+
+      - name: Cache conformance OCI overlays
+        uses: actions/cache@v4
+        with:
+          path: target/conformance-cache
+          key: shm-overlays-${{ hashFiles('tests/conformance/suite-shm.json', 'tests/conformance/shm/run_compiled.py') }}
+
+      - name: Cache compiled guest toolchains and libraries
+        uses: actions/cache@v4
+        with:
+          path: target/shm-wasmos-cache
+          key: shm-compiled-${{ github.sha }}
+          restore-keys: shm-compiled-
+
+      - name: Run libc-test shm and Python multiprocessing / shared_memory suites under 4 vCPUs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tests/conformance/runner.py \
+            --wasmos target/release/wasmos \
+            --suite tests/conformance/suite-shm.json \
+            --wasmos-cache-dir target/shm-wasmos-cache \
+            --strict-xpass \
+            --quiet-pass \
+            --json-report target/shm-report.json
+
+      - name: Compile and run process-shared synchronization C tests under 4 vCPUs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tests/conformance/shm/run_compiled.py \
+            --wasmos target/release/wasmos \
+            --wasmos-cache-dir target/shm-wasmos-cache \
+            --cpus 4 \
+            --json-report target/shm-compiled-report.json
+
+      - name: Upload shared-memory conformance reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shm-conformance-reports
+          path: |
+            target/shm-report.json
+            target/shm-compiled-report.json
+          if-no-files-found: ignore
+
   # Leak gate (arch-plan.md M1-12): 100,000 sequential fork+exec cycles in one OS (alternating
   # static mmap-faulting and 2-module dylink.0 children), asserting flat host RSS after warm-up
   # and zero drift in Stores, instances, hostmem reservations, MemoryBudget, and kernel tables.

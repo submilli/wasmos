@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "skip": {
+    "test.test_multiprocessing_fork.test_misc.MiscTestCase.test_large_pool": "spawns Pool(200) (~5-8 GiB without copy-on-write fork; arch-plan.md Not planned)",
+    "test.test_multiprocessing_spawn.test_misc.MiscTestCase.test_large_pool": "spawns Pool(200) (~5-8 GiB without copy-on-write fork; arch-plan.md Not planned)",
+    "test.test_multiprocessing_forkserver.test_misc.MiscTestCase.test_large_pool": "spawns Pool(200) (~5-8 GiB without copy-on-write fork; arch-plan.md Not planned)",
+    "test.test_multiprocessing_fork.test_processes.WithProcessesTestProcess.test_many_processes": "spawns 100 simultaneous Python children (~4 GiB without copy-on-write fork; spawn mode runs N=5)",
+    "test.test_multiprocessing_forkserver.test_processes.WithProcessesTestProcess.test_many_processes": "spawns 100 simultaneous Python children (~4 GiB without copy-on-write fork; spawn mode runs N=5)"
+  }
+}

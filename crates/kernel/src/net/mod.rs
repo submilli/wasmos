@@ -13,6 +13,8 @@ mod tasks;
 mod host_wake_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod regression_tests;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -232,7 +234,7 @@ impl NetSubsystem {
     }
 
     pub fn listen_socket(&mut self, sock_id: u64) -> Result<(), Errno> {
-        let (dom, bound_opt, reuse_addr, listener_wq) = {
+        let (dom, bound_opt, listener_wq) = {
             let s = self.sockets.get(&sock_id).ok_or(Errno::Ebadf)?;
             if !matches!(s.sock_type, SOCK_STREAM | SOCK_SEQPACKET) {
                 return Err(Errno::Eopnotsupp);
@@ -240,7 +242,7 @@ impl NetSubsystem {
             if matches!(s.state, SocketState::Listening(_)) {
                 return Ok(());
             }
-            (s.domain, s.bound_addr.clone(), s.reuse_addr, s.wq.clone())
+            (s.domain, s.bound_addr.clone(), s.wq.clone())
         };
 
         let bound = match bound_opt {
@@ -259,10 +261,10 @@ impl NetSubsystem {
         let mut tasks = Vec::new();
         match &bound {
             GuestSockAddr::UnixPath(_) | GuestSockAddr::UnixAbstract(_) => {
-                self.in_store.register_unix_listener(bound, sock_id, reuse_addr)?;
+                self.in_store.register_unix_listener(bound, sock_id)?;
             }
             GuestSockAddr::Inet(sa) => {
-                self.in_store.register_inet_listener(sa.port(), sock_id, reuse_addr)?;
+                self.in_store.register_inet_listener(sa.port(), sock_id)?;
                 for hb in self.config.tcp_host_binds(*sa) {
                     let q_clone = Arc::clone(&queue);
                     let push = move |stream, local, peer| {
@@ -376,7 +378,7 @@ impl NetSubsystem {
     pub fn try_send_socket(&mut self, sock_id: u64, data: &[u8], dest_opt: Option<GuestSockAddr>, rights_ofds: Vec<u64>) -> Result<Option<usize>, Errno> {
         let s = self.sockets.get_mut(&sock_id).ok_or(Errno::Ebadf)?;
         match &mut s.state {
-            SocketState::InStoreStream(ep) => Ok(Some(ep.write_bytes(data, rights_ofds)?)),
+            SocketState::InStoreStream(ep) => ep.write_bytes(data, rights_ofds),
             SocketState::HostTcp(ht) => ht.try_write(data),
             SocketState::Datagram(dg) => {
                 let mut env = DgramEnv { in_store: &mut self.in_store, budget: &self.budget, config: &self.config, host_net: self.host_net.as_ref(), tasks: &self.tasks };

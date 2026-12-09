@@ -52,7 +52,7 @@
       {
         "name": "python",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/python@sha256:f395b45b38eb4caac1aebacc9a92867663818fb53b9f5c9b4faad36183187c45"
+        "reference": "ghcr.io/wasmos-pkgs/python@sha256:8925bb5ed872e244a91dc50e6f5d2af15152621dcf17d306da210f3944633e7a"
       },
       {
         "name": "python-ctypes-tests",

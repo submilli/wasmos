@@ -35,7 +35,7 @@ M0 is mostly toolchain and pipeline work in `T` and `P`. It can run in parallel 
 
 ## Status board
 
-Last updated: 2026-12-08. This is the only place status is recorded.
+Last updated: 2026-12-09. This is the only place status is recorded.
 
 | Status | Meaning |
 |---|---|
@@ -190,7 +190,7 @@ Last updated: 2026-12-08. This is the only place status is recorded.
 | M6-05 | Mappable file content | M | Opus 5.5 | M6-04, M6-01 | `done` |
 | M6-06 | POSIX shm and memfd | M | Opus 5.5 | M6-05 | `done` |
 | M6-07 | Shared futex keys | S | Opus 5.5 | M6-03, M5-02 | `done` |
-| M6-08 | Shared-memory conformance | M | Opus 5.5 | M6-06, M6-07 | `ready` |
+| M6-08 | Shared-memory conformance | M | Opus 5.5 | M6-06, M6-07 | `done` |
 | M6-09 | Shared mappings of host files | M | Fable 5.2 | M6-05, M7-04 | `waiting` |
 | M6-10 | System V shared memory | M | Opus 5.5 | M6-03 | `ready` |
 
@@ -1653,6 +1653,11 @@ Repo: K · Depends: M6-03, M5-02 · Model: Opus 5.5
 Repo: K, P · Depends: M6-06, M6-07 · Model: Opus 5.5
 - **Do:** Process-shared mutex, condition variable and semaphore tests. Remove `py_cv_module__posixshmem=n/a` and `py_cv_module__multiprocessing=n/a` from `packages/python*` (`python`, `python3.12`, `python3.14`) and run `multiprocessing` / `multiprocessing.shared_memory` tests.
 - **Done when:** they run in CI.
+- **Outcome (2026-12-09):**
+  - **Packages (`wasmos-pkgs/packages` `22b3917`, published ABI v2):** removed `py_cv_module__posixshmem=n/a` and `py_cv_module__multiprocessing=n/a`, added `ac_cv_posix_semaphores_enabled=yes` and `ac_cv_broken_sem_getvalue=no` (cross-compilation otherwise defaulted to `HAVE_BROKEN_SEM_GETVALUE=1`), added `_posixshmem` and `_multiprocessing` to `required_exts`, and bumped revisions in `packages/python` (`3.13.2-r6`), `packages/python3.12` (`3.12.16-r6`), and `packages/python3.14` (`3.14.10-r5`). Verified all three Python builds under the kernel across `fork`, `spawn`, and `forkserver`.
+  - **Process-shared synchronization C tests (`tests/conformance/shm/{pshared_sync.c,run_compiled.py}`):** compiled both statically and dynamically inside WasmOS with self-hosted `clang` and run under 4 vCPUs, covering `PTHREAD_PROCESS_SHARED` mutexes (normal contention, recursive, errorcheck, `timedlock`, robust `_exit`/`SIGKILL` `EOWNERDEAD`/`ENOTRECOVERABLE`, priority-inheritance), condition variables (bounded producer/consumer, broadcast, `CLOCK_REALTIME` & `CLOCK_MONOTONIC` `timedwait`), unnamed (`sem_init(pshared=1)` over `memfd_create`) and named (`sem_open`/`sem_unlink` across `execv`) POSIX semaphores, process-shared rwlocks and barriers, and cross-`execv` `shm_open` offset-aliasing + `pread`/`pwrite` coherence.
+  - **Python `multiprocessing` / `multiprocessing.shared_memory` conformance & CI (`tests/conformance/suite-shm.json`, `tests/conformance/shm/{py_shm_runner.py,py_shm_manifest.json}`, `tests/conformance/suite-threads.json`, `tests/conformance/threads/py_thread_manifest.json`, `.github/workflows/ci.yml`):** pinned the published `python` `3.13.2-r6` digest (`sha256:8925bb5ed872e244...`) and added the `shm-conformance` CI job running 5 `libc-test` shared/semaphore/PI/robust cases, 14 CPython 3.13.2 `multiprocessing` / `multiprocessing.shared_memory` / `ProcessPoolExecutor` suites across `fork`, `spawn`, and `forkserver` (skipping only `test_large_pool` and `fork`/`forkserver` `test_many_processes`, which spawn 100–200 simultaneous children assuming copy-on-write fork), and `shm/run_compiled.py` under 4 vCPUs. Cleared the `test_hang_global_shutdown_lock` skip from `tests/conformance/threads/py_thread_manifest.json`.
+  - **Kernel socket defects uncovered and fixed (`crates/kernel/src/net/{in_store.rs,mod.rs,regression_tests.rs}`):** rejected duplicate `bind`/`listen` over an actively listening TCP/Unix socket even when `SO_REUSEADDR` is set (`WithProcessesTestListener.test_multiple_bind`), bounded `InStoreEndpoint` stream buffers to 256 KiB with compaction and `POLLOUT` wakeups (`TestIgnoreEINTR.test_ignore`), and tagged `SCM_RIGHTS` ancillary queues with stream byte offsets so preceding plain `recv()` calls (such as Python 3.14's forkserver HMAC handshake) do not steal or discard descriptors.
 
 ### M6-09 · Shared mappings of host files `M`
 Repo: K · Depends: M6-05, M7-04 · Model: Fable 5.2
