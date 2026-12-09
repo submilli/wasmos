@@ -26,6 +26,7 @@ pub(crate) fn test_kernel_state() -> KernelState {
     KernelState {
         budget: Arc::clone(&budget),
         shm: crate::mm::SharedObjectTable::in_memory(),
+        ipc: Default::default(),
         vcpu_count: 1,
         pids_max: crate::state::DEFAULT_PIDS_MAX,
         pids_max_events: 0,

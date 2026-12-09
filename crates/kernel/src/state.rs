@@ -292,6 +292,8 @@ pub struct KernelState {
     pub budget: Arc<MemoryBudget>,
     /// Per-OS shared-memory object factory and live-byte accounting (`docs/arch.md` §11.1).
     pub shm: crate::mm::SharedObjectTable,
+    /// System V shared memory segments, message queues and semaphore sets (`ipc/`).
+    pub ipc: crate::ipc::SysvIpc,
     pub vcpu_count: usize,
     pub pids_max: u64,
     pub pids_max_events: u64,

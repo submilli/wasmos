@@ -55,9 +55,34 @@
         "reference": "ghcr.io/wasmos-pkgs/python@sha256:8925bb5ed872e244a91dc50e6f5d2af15152621dcf17d306da210f3944633e7a"
       },
       {
+        "name": "perl",
+        "abi": 2,
+        "reference": "ghcr.io/wasmos-pkgs/perl@sha256:a5449edec9a61ddaea5bf9706af8073334d8aa1e8e4942738648705ac741bc2a"
+      },
+      {
         "name": "libc-test",
         "abi": 2,
         "reference": "ghcr.io/wasmos-pkgs/libc-test@sha256:5d9d6e277d22498ed86c8fe5f30483267511322819c07c009ca22ba7cbd1fb3c"
+      },
+      {
+        "name": "perl-ipc-tests",
+        "urls": [
+          "https://www.cpan.org/src/5.0/perl-5.40.1.tar.gz"
+        ],
+        "sha256": "sha256:02f8c45bb379ed0c3de7514fad48c714fd46be8f0b536bfd5320050165a1ee26",
+        "strip_prefix": "perl-5.40.1",
+        "dest_prefix": "usr/share/perl-ipc-tests",
+        "include_prefixes": [
+          "cpan/IPC-SysV/t/ipcsysv.t",
+          "cpan/IPC-SysV/t/msg.t",
+          "cpan/IPC-SysV/t/sem.t",
+          "cpan/IPC-SysV/t/shm.t",
+          "t/test.pl",
+          "t/io/msg.t",
+          "t/io/sem.t",
+          "t/io/semctl.t",
+          "t/io/shm.t"
+        ]
       },
       {
         "name": "python-stdlib-tests",
@@ -95,6 +120,11 @@
         "mode": "755"
       },
       {
+        "src": "tests/conformance/shm/perl_ipc_runner.pl",
+        "dest": "/usr/share/perl-ipc-tests/run.pl",
+        "mode": "755"
+      },
+      {
         "src": "tests/conformance/shm/py_shm_manifest.json",
         "dest": "/usr/share/python-shm-tests/manifest.json",
         "mode": "644"
@@ -106,6 +136,9 @@
       "kind": "libc-test",
       "categories": ["functional", "regression"],
       "include": [
+        "functional/ipc_msg",
+        "functional/ipc_sem",
+        "functional/ipc_shm",
         "functional/pthread_mutex_pi",
         "functional/pthread_robust",
         "functional/sem_init",
@@ -118,6 +151,86 @@
     }
   ],
   "tests": [
+    {
+      "id": "perl-ipc/ipcsysv",
+      "cpus": 4,
+      "memory": "256m",
+      "timeout": 60,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/perl", "/usr/share/perl-ipc-tests/run.pl", "/usr/share/perl-ipc-tests/cpan/IPC-SysV", "t/ipcsysv.t"]
+    },
+    {
+      "id": "perl-ipc/msg",
+      "cpus": 4,
+      "memory": "256m",
+      "timeout": 60,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/perl", "/usr/share/perl-ipc-tests/run.pl", "/usr/share/perl-ipc-tests/cpan/IPC-SysV", "t/msg.t"]
+    },
+    {
+      "id": "perl-ipc/sem",
+      "cpus": 4,
+      "memory": "256m",
+      "timeout": 60,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/perl", "/usr/share/perl-ipc-tests/run.pl", "/usr/share/perl-ipc-tests/cpan/IPC-SysV", "t/sem.t"]
+    },
+    {
+      "id": "perl-ipc/shm",
+      "cpus": 4,
+      "memory": "256m",
+      "timeout": 60,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/perl", "/usr/share/perl-ipc-tests/run.pl", "/usr/share/perl-ipc-tests/cpan/IPC-SysV", "t/shm.t"]
+    },
+    {
+      "id": "perl-ipc/io_msg",
+      "cpus": 4,
+      "memory": "256m",
+      "timeout": 60,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/perl", "/usr/share/perl-ipc-tests/run.pl", "/usr/share/perl-ipc-tests", "t/io/msg.t"]
+    },
+    {
+      "id": "perl-ipc/io_sem",
+      "cpus": 4,
+      "memory": "256m",
+      "timeout": 60,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/perl", "/usr/share/perl-ipc-tests/run.pl", "/usr/share/perl-ipc-tests", "t/io/sem.t"]
+    },
+    {
+      "id": "perl-ipc/io_semctl",
+      "cpus": 4,
+      "memory": "256m",
+      "timeout": 60,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/perl", "/usr/share/perl-ipc-tests/run.pl", "/usr/share/perl-ipc-tests", "t/io/semctl.t"]
+    },
+    {
+      "id": "perl-ipc/io_shm",
+      "cpus": 4,
+      "memory": "256m",
+      "timeout": 60,
+      "check_mode": "exit_only",
+      "expected_status": 0,
+      "env": ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"],
+      "argv": ["/usr/bin/perl", "/usr/share/perl-ipc-tests/run.pl", "/usr/share/perl-ipc-tests", "t/io/shm.t"]
+    },
     {
       "id": "python-shm/smoke_posixshmem_and_memfd",
       "cpus": 4,

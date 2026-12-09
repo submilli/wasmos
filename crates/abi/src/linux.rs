@@ -2,6 +2,9 @@
 //!
 //! Single source of truth for constants shared across the kernel and toolchain.
 
+#[path = "linux_ipc.rs"]
+mod ipc;
+pub use self::ipc::*;
 #[path = "linux_memfd.rs"]
 mod memfd;
 pub use self::memfd::*;

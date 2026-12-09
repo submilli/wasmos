@@ -82,6 +82,10 @@ pub enum SyscallBlockState {
         start: u64,
         end: u64,
     },
+    /// Blocked `semop` on set `semid`, waiting on `sem_num` for zero or an increase (abi §17.4).
+    SemWait { semid: i32, sem_num: u16, zero: bool, deadline: Option<Instant> },
+    /// Blocked `msgsnd` / `msgrcv` on message queue `msqid` (`docs/abi.md` §17.3).
+    MsgWait { msqid: i32 },
     /// Linear memory grown by the VM in response to [`SyscallControl::GrowMemory`].
     MemoryGrown { base_addr: u64, pages: u64 },
     /// VM memory growth failed (`ENOMEM`) in response to [`SyscallControl::GrowMemory`].

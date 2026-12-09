@@ -126,6 +126,8 @@ macro_rules! wire_structs {
     )+ };
 }
 
+#[path = "wire_ipc.rs"] mod ipc;
+pub use self::ipc::{IpcPerm, MsgInfo, MsqidDs, SemBuf, SemInfo, SemidDs, ShmInfo, ShmidDs, ShmLimits};
 pub const TMPFS_MAGIC: u64 = 0x0102_1994;
 pub const UNBLOCKABLE_SIG_MASK: u64 = (1_u64 << (SIGKILL - 1)) | (1_u64 << (SIGSTOP - 1));
 

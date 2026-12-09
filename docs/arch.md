@@ -403,7 +403,8 @@ The OS budget is charged for everything a guest can make the host hold (I7):
 | Charged | When |
 |---|---|
 | Private mappings with any access (anonymous, file copies, stack, heap, image) | when mapped or made accessible; released on `munmap`, when the host pages are returned. Pages set to `PROT_NONE` keep what they hold, as on Linux, so they stay charged until they are unmapped or dropped with `MADV_DONTNEED` |
-| Shared objects (`shm`, shared anonymous memory, mapped tmpfs files) | once, to the object, at creation or growth |
+| Shared objects (`shm`, shared anonymous memory, mapped tmpfs files, System V segments) | once, to the object, at creation or growth. A System V segment is charged as stored data: a budget that cannot take it fails `shmget` with `ENOMEM` and never ends the OS |
+| System V messages and semaphore sets | a message while it is queued, a set while it exists (`abi.md` 17.1) |
 | Shared mappings of host files | their VMA and nothing else: the pages are the host's page cache of a file the host owns, as a bind-mounted file's content is charged to no one ([11.5](#115-files)) |
 | tmpfs file content, pipe and socket buffers | as they grow; buffers are bounded per object |
 | Kernel objects (processes, threads, fds, inodes, VMAs, epoll entries, queued signals) | a fixed estimate per object |
@@ -1019,7 +1020,7 @@ A **shared object** is a kernel object backed by a host memory object. Sources:
 - `MAP_SHARED | MAP_ANONYMOUS`;
 - `MAP_SHARED` of a tmpfs file;
 - `MAP_SHARED` of a file on a host bind mount, where the host memory object is the file itself ([11.5](#115-files));
-- System V segments, if needed.
+- System V segments (`shmget`, `abi.md` 17.2). The IPC table holds the object until `IPC_RMID`, after which only the attachments, which are ordinary `MAP_SHARED` VMAs, keep it.
 
 Mapping an object into a process makes the host map the object's pages over a range of that process's linear memory. A second process mapping the same object gets the same physical pages at its own address. Two processes in two Stores, on two host threads, incrementing one aliased word with atomic instructions lose no updates **[S1]**.
 

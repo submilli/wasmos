@@ -193,7 +193,7 @@ Last updated: 2026-12-09. This is the only place status is recorded.
 | M6-07 | Shared futex keys | S | Opus 5.5 | M6-03, M5-02 | `done` |
 | M6-08 | Shared-memory conformance | M | Opus 5.5 | M6-06, M6-07 | `done` |
 | M6-09 | Shared mappings of host files | M | Fable 5.2 | M6-05 | `done` |
-| M6-10 | System V shared memory | M | Opus 5.5 | M6-03 | `ready` |
+| M6-10 | System V shared memory | M | Opus 5.5 | M6-03 | `done` |
 
 **M7 — The OS**
 
@@ -1688,6 +1688,13 @@ Repo: K · Depends: M6-05 · Model: Fable 5.2
 Repo: K, P · Depends: M6-03 · Model: Opus 5.5
 - **Do:** `shmget`, `shmat`, `shmdt`, `shmctl`, plus `msgget`/`msgctl` and `semget`/`semctl` if needed for conformance (`libc-test/functional/ipc_shm`, `ipc_msg`, `ipc_sem`). Remove `ext/IPC-SysV` from `--disable-mod` in `packages/perl/build.py`.
 - **Done when:** Perl's `IPC::SysV` and the `libc-test/functional/ipc_*` cases pass and leave `tests/conformance/known-failures.json`.
+- **Outcome (2026-12-09):**
+  - **All three facilities, not just shared memory.** `libc-test`'s `ipc_msg` and `ipc_sem` and Perl's `IPC::Msg` / `IPC::Semaphore` need them, so every System V call is implemented: `shmget`/`shmat`/`shmdt`/`shmctl`, `msgget`/`msgsnd`/`msgrcv`/`msgctl`, `semget`/`semop`/`semtimedop`/`semctl`, with Linux's identifiers (`seq * 32768 + index`), flags, limits and errors. The contract is `docs/abi.md` §17.
+  - **ABI (`crates/abi/src/{linux_ipc.rs,wire_ipc.rs}`):** constants and limits, and the asm-generic LP64 `ipc64_perm`, `shmid64_ds`, `msqid64_ds`, `semid64_ds`, `sembuf` and the `*_INFO` structures as wire codecs, with an offset test.
+  - **Kernel objects (`crates/kernel/src/ipc/{mod.rs,shm.rs,msg.rs,sem.rs}`):** one `SysvIpc` per OS in `KernelState`; a generic `IpcIds<T>` table does key lookup, `IPC_CREAT`/`IPC_EXCL`/`IPC_PRIVATE`, sequence numbers and permissions (recorded and reported; every process is root). A segment is a shared object made by `SharedObjectTable::create_stored` (`mm/shm_weak.rs`), charged as stored data so a full budget is `ENOMEM`, never an OOM kill; `IPC_RMID` turns the table's reference weak, so the segment lives exactly as long as its attachments, and `shm_nattch` is the count of VMAs holding it, as in Linux. Queued messages and semaphore sets are charged to the budget too.
+  - **Syscalls (`crates/kernel/src/syscall/{ipc.rs,ipc_shm.rs,ipc_msg.rs,ipc_sem.rs,mm_attach.rs}`):** `shmat` maps the existing object `MAP_SHARED` through the same plan/commit path as `mmap` (`mm_attach.rs`), with `SHMLBA` the 64 KiB kernel page, `SHM_RND`, `SHM_REMAP`, `SHM_RDONLY`, `SHM_EXEC`; a 4 KiB-page RISC-V process is noted through `small_pages`, and `shmdt` unmaps through `small_pages::sys_munmap`. Waits use the seam: new block states `SemWait` and `MsgWait` on a wait queue per object, `EIDRM` when the object is removed under a waiter, `EINTR` without restart, `semtimedop`'s timeout as a deadline. `GETNCNT`/`GETZCNT` count waiting threads by their block state. `SEM_UNDO` adjustments are kept per process and applied at exit (`KernelState::ipc_exit`, called from `retire_process`).
+  - **Packages (`wasmos-pkgs/packages` `f2d2ef0`):** `perl` `5.40.1-r4` without `ext/IPC-SysV` in `--disable-mod`.
+  - **Verification:** 6 object tests (`ipc/tests.rs`) and 7 two-process syscall tests (`syscall/{ipc_shm_tests.rs,ipc_msg_sem_tests.rs}`): a segment shared between processes and surviving its creator's exit and its own removal, placement, rounding and overlap of `shmat`, message selection, truncation and `MSG_COPY`, blocked senders and receivers woken across processes and by `EIDRM`, all-or-nothing `semop`, `GETNCNT`/`GETZCNT`, `semtimedop` timing out, `SEM_UNDO` at exit, and budget charges given back. In CI, `suite-shm.json` runs `libc-test/functional/ipc_{msg,sem,shm}` (removed from `known-failures.json`) and 8 Perl test files (`cpan/IPC-SysV/t/{ipcsysv,msg,sem,shm}.t`, `t/io/{msg,sem,semctl,shm}.t`, from the pinned 5.40.1 source) through `shm/perl_ipc_runner.pl`, which fails a file on any `not ok` or skip, so `ENOSYS` cannot pass as "no SysV IPC here"; against a kernel without this change 10 of the 11 fail. By hand: the three `libc-test` programs built for riscv64, statically and dynamically linked (on Alpine's riscv64 root), pass.
 
 ---
 

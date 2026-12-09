@@ -8,7 +8,7 @@ This is the contract between a compiled program and the WasmOS kernel. It is wri
 - **This document changes as the work finds problems.** A change that would make an already-built binary misbehave raises the minor or major version ([section 14](#14-versioning)).
 - **Marked "v2"** means the rule is new or different from version 1. [Appendix A](#appendix-a-changes-from-version-1) lists every such rule with the plan issue that implements it.
 
-Contents: [1 Data model](#1-target-and-data-model) · [2 Module format](#2-module-format) · [3 Address space](#3-address-space) · [4 Process start](#4-process-start) · [5 System calls](#5-system-calls) · [6 Kernel block](#6-the-kernel-block) · [7 Threads](#7-threads) · [8 Fork](#8-fork) · [9 Spawn](#9-spawn) · [10 Signals](#10-signals) · [11 Non-local jumps](#11-non-local-jumps-and-exceptions) · [12 Dynamic code](#12-dynamic-code) · [13 Dynamic linking](#13-dynamic-linking) · [14 Versioning](#14-versioning) · [15 Backtraces](#15-backtraces-and-symbolication) · [16 RISC-V executables](#16-risc-v-executables)
+Contents: [1 Data model](#1-target-and-data-model) · [2 Module format](#2-module-format) · [3 Address space](#3-address-space) · [4 Process start](#4-process-start) · [5 System calls](#5-system-calls) · [6 Kernel block](#6-the-kernel-block) · [7 Threads](#7-threads) · [8 Fork](#8-fork) · [9 Spawn](#9-spawn) · [10 Signals](#10-signals) · [11 Non-local jumps](#11-non-local-jumps-and-exceptions) · [12 Dynamic code](#12-dynamic-code) · [13 Dynamic linking](#13-dynamic-linking) · [14 Versioning](#14-versioning) · [15 Backtraces](#15-backtraces-and-symbolication) · [16 RISC-V executables](#16-risc-v-executables) · [17 System V IPC](#17-system-v-ipc)
 
 ---
 
@@ -1187,6 +1187,68 @@ A statically linked executable keeps 64 KiB pages. `execve` gives the new image 
 **Threads, `fork`, signals** are as in the rest of this section. A thread, a signal handler and a `fork` child see every object bound in the process, including ones opened after it started. Thread-local storage is the libc's own business: `tp` is a register.
 
 **The modules.** A translated executable with a `PT_INTERP`, or one that is a linker itself, additionally exports the table `rv64.directory`, the function `rv64.arrive` and the global `rv64.sigreturn`. An object's module imports the memory, the kernel block, the register file (the globals of [16.2](#162-the-module), from the module `rv64` under their names without the prefix), `rv64.sigreturn` and `rv64.directory`, and exports `rv64.arrive` and `rv64.bias`. It has no data segments and no `_start`. The names are fixed for the kernel's use (`wasmos_rv64_aot::link`); nothing else can import them.
+
+## 17. System V IPC
+
+Shared memory segments, message queues and semaphore sets, with Linux's calls, numbers, flags and errors. They are per OS: every process of the OS sees the same identifiers, and nothing outside it does. Every process runs as root, so the access mode of an object is recorded and reported but never refuses anything.
+
+### 17.1 Structures and identifiers
+
+The structures are the asm-generic LP64 ones, the same on wasm64 and riscv64 (`wasmos_abi::wire`):
+
+| Structure | Size | Fields (offset) |
+|---|---|---|
+| `struct ipc64_perm` | 48 | `key` (0), `uid` (4), `gid` (8), `cuid` (12), `cgid` (16), `mode` (20), 16-bit `seq` (24) |
+| `struct shmid64_ds` | 112 | `shm_perm` (0), `shm_segsz` (48), `shm_atime` (56), `shm_dtime` (64), `shm_ctime` (72), `shm_cpid` (80), `shm_lpid` (84), `shm_nattch` (88) |
+| `struct msqid64_ds` | 120 | `msg_perm` (0), `msg_stime` (48), `msg_rtime` (56), `msg_ctime` (64), `msg_cbytes` (72), `msg_qnum` (80), `msg_qbytes` (88), `msg_lspid` (96), `msg_lrpid` (100) |
+| `struct semid64_ds` | 88 | `sem_perm` (0), `sem_otime` (48), `sem_ctime` (56), `sem_nsems` (64) |
+| `struct sembuf` | 6 | `sem_num` (0), `sem_op` (2), `sem_flg` (4) |
+
+- An identifier is `seq * 32768 + index`, as in Linux. `seq` advances with every object made, so the identifier of a removed object does not name the next one in its slot.
+- A `*ctl` command may carry `IPC_64` (`0x100`); it is ignored. musl for wasm64 does not set it.
+- `semctl`'s fourth argument is the `union semun` as one 64-bit value: a pointer, or for `SETVAL` an `int` in its low 32 bits.
+- The time fields are seconds of `CLOCK_REALTIME`.
+
+Limits, reported by `IPC_INFO` and enforced:
+
+| Limit | Value | Limit | Value |
+|---|---|---|---|
+| `SHMMIN` .. `SHMMAX` | 1 .. 64 GiB | `MSGMAX` (one message) | 8192 |
+| `SHMMNI` (segments) | 4096 | `MSGMNB` (default `msg_qbytes`) | 16384 |
+| `SHMALL` (pages, 64 KiB) | 2^24 | `MSGMNI` (queues) | 32000 |
+| `SEMMSL` (per set) | 32000 | `SEMMNI` (sets) | 32000 |
+| `SEMOPM` (per `semop`) | 500 | `SEMVMX` (value) | 32767 |
+
+Besides these, a segment, a queued message and a semaphore set are charged to the OS's memory budget (`arch.md` 6.3) while they exist. A charge the budget cannot take fails the call with `ENOMEM`; it never ends the OS.
+
+### 17.2 Shared memory
+
+A segment is a shared object (`arch.md` 11.1) of its size rounded up to whole 64 KiB pages, zero-filled, made by `shmget`.
+
+- **`shmat`** maps the whole object `MAP_SHARED`, with `PROT_READ | PROT_WRITE`, `PROT_READ` under `SHM_RDONLY`, and `PROT_EXEC` added by `SHM_EXEC` (which, as for any mapping, needs an address at or above `DYN_BASE` to run code, [12](#12-dynamic-code)). A null address lets the kernel choose. Otherwise the address must be a multiple of `SHMLBA`, which is the kernel page, 64 KiB, not the 4096 of `<sys/shm.h>`; `SHM_RND` rounds it down. A mapping already there is an error (`EINVAL`) unless `SHM_REMAP` is given. A read-only attachment can never be made writable with `mprotect` (`EACCES`).
+- **An attachment is a mapping like any other.** `fork` gives the child the same pages, `execve` and exit take them away, and `mprotect`, `munmap`, `mremap` and process-shared futexes work on it as on `MAP_SHARED | MAP_ANONYMOUS` memory.
+- **`shmdt(addr)`** unmaps the attachment that starts at `addr`: the mappings of the segment at the offset of their distance from `addr`, up to the segment's size. `EINVAL` if there is none.
+- **`shm_nattch`** is the number of mappings of the segment, as in Linux: an attachment split in two by `mprotect` counts twice.
+- **`IPC_RMID`** frees the key at once (`shm_perm.key` reads `IPC_PRIVATE` and `shm_perm.mode` has `SHM_DEST`) and the segment when its last mapping goes. Until then `shmat` and `shmctl` still accept its identifier, as Linux does.
+- `SHM_LOCK` and `SHM_UNLOCK` only set and clear `SHM_LOCKED` in the mode: nothing is ever paged out. `SHM_HUGETLB` and `SHM_NORESERVE` are accepted and change nothing.
+- `shmctl` also takes `IPC_STAT`, `IPC_SET` (owner and the low nine mode bits), `IPC_INFO`, `SHM_INFO`, `SHM_STAT` and `SHM_STAT_ANY`.
+
+### 17.3 Message queues
+
+A message is `long mtype` (8 bytes, at least 1) followed by its text.
+
+- **`msgsnd`** waits while the queue's bytes plus the message's, or its message count plus one, would exceed `msg_qbytes`; with `IPC_NOWAIT` it fails with `EAGAIN`. `IPC_SET` may set `msg_qbytes` to any value.
+- **`msgrcv`** takes the first message (`msgtyp` 0), the first of type `msgtyp` (above 0), the first of any other type (above 0 with `MSG_EXCEPT`), or the first of the lowest type not above `-msgtyp` (below 0). A longer message than `msgsz` fails with `E2BIG` and stays queued, unless `MSG_NOERROR` truncates it. With nothing to take it waits, or fails with `ENOMSG` under `IPC_NOWAIT`. `MSG_COPY` (with `IPC_NOWAIT`) copies the message at position `msgtyp` and leaves it queued.
+- `msgctl` takes `IPC_STAT`, `IPC_SET`, `IPC_RMID`, `IPC_INFO`, `MSG_INFO`, `MSG_STAT` and `MSG_STAT_ANY`.
+
+### 17.4 Semaphores
+
+- **`semop` and `semtimedop`** apply all of their operations or none. One that cannot proceed waits until a value of the set changes and tries the whole list again; `IPC_NOWAIT` on the operation that would wait fails the call with `EAGAIN`, and so does the end of `semtimedop`'s relative timeout. A value past `SEMVMX` is `ERANGE`, a `sem_num` past the set `EFBIG`, more than `SEMOPM` operations `E2BIG`.
+- **`GETNCNT` and `GETZCNT`** count the threads waiting on that semaphore, for an increase or for zero: the operation a waiting call is stopped at, as in Linux.
+- **`SEM_UNDO`** adjustments belong to the process, are not inherited by `fork`, survive `execve`, and are applied when the process exits, each value kept within `0..=SEMVMX`. `SETVAL` and `SETALL` discard the adjustments of the semaphores they set.
+- `semctl` takes `GETVAL`, `GETPID`, `GETNCNT`, `GETZCNT`, `GETALL`, `SETVAL`, `SETALL`, `IPC_STAT`, `IPC_SET`, `IPC_RMID`, `IPC_INFO`, `SEM_INFO`, `SEM_STAT` and `SEM_STAT_ANY`.
+
+**Waiting.** A `msgsnd`, `msgrcv` or `semop` that waits is interrupted by a caught signal with `EINTR` and is not restarted, whatever `SA_RESTART` says, as on Linux. If its queue or set is removed meanwhile, it fails with `EIDRM`.
 
 ## Appendix A: Changes from version 1
 

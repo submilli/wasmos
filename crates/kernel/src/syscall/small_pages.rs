@@ -201,6 +201,13 @@ pub fn sys_mmap(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64, prot: i32, flags:
     }
 }
 
+/// A shared mapping made by a call other than `mmap` (`shmat`) at `[at, at + len)`.
+pub(super) fn note_shared(ctx: &mut SyscallCtx<'_>, at: u64, len: u64) {
+    if enabled(ctx) {
+        note_mapped(ctx, at, len);
+    }
+}
+
 /// A new mapping at `[at, at + len)`, placed by the kernel: its last kernel page is in use
 /// as far as the mapping goes.
 fn note_mapped(ctx: &mut SyscallCtx<'_>, at: u64, len: u64) {

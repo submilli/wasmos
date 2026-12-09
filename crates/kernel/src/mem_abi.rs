@@ -9,8 +9,9 @@ use wasmos_abi::signal::{MContext, SigFrame, SigInfo, StackT, UContext};
 use wasmos_abi::spawn::SpawnAction;
 use wasmos_abi::wire::{
     AbiDecode, AbiEncode, CMsgHdr, DlInfo, EpollEvent, Flock, ITimerSpec, ITimerVal, IfConf, IfReq,
-    IoVec, KSigAction, KStat, MMsgHdr, MsgHdr, PollFd, RUsage, Rlimit64, SigEvent, SockAddrIn,
-    SockAddrIn6, StatFs, SysInfo, Termios, Timespec, Timeval, Tms, UCred, UtsName, WinSize,
+    IoVec, KSigAction, KStat, MMsgHdr, MsgHdr, MsgInfo, MsqidDs, PollFd, RUsage, Rlimit64, SemBuf,
+    SemInfo, SemidDs, ShmInfo, ShmLimits, ShmidDs, SigEvent, SockAddrIn, SockAddrIn6, StatFs,
+    SysInfo, Termios, Timespec, Timeval, Tms, UCred, UtsName, WinSize,
 };
 
 /// Stack-allocated fixed-size byte buffer (`[u8; N]`) supporting `N > 32` without `Default`.
@@ -69,7 +70,8 @@ macro_rules! impl_abi_struct_wire {
 impl_abi_struct_wire!(
     KStat, StatFs, SysInfo, UtsName, Timespec, Timeval, ITimerVal, ITimerSpec, SigEvent, Tms,
     Rlimit64, RUsage, IoVec, PollFd, EpollEvent, Flock, DlInfo, KSigAction, Termios, WinSize,
-    MsgHdr, CMsgHdr, MMsgHdr, IfConf, IfReq, UCred, SockAddrIn, SockAddrIn6,
+    MsgHdr, CMsgHdr, MMsgHdr, IfConf, IfReq, UCred, SockAddrIn, SockAddrIn6, ShmidDs, MsqidDs,
+    SemidDs, SemBuf, ShmLimits, ShmInfo, MsgInfo, SemInfo,
 );
 
 macro_rules! impl_abi_struct_copy {

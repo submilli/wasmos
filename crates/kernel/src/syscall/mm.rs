@@ -14,6 +14,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "mm_attach.rs"]
+pub(super) mod mm_attach;
 #[path = "mm_ops.rs"]
 mod mm_ops;
 #[path = "mm_shared.rs"]

@@ -243,6 +243,7 @@ const ALL_NR_TABLES: &[&[(u32, SyscallHandler)]] = &[
     FS_IO_POLL_ENTRIES,
     TASK_SYNC_SIG_TIME_ENTRIES,
     NET_MM_ENTRIES,
+    super::ipc::IPC_ENTRIES,
 ];
 
 fn build_nr_table() -> Box<[SyscallHandler]> {

@@ -30,6 +30,7 @@ impl KernelState {
         self.sig2.forget_process(pid);
         self.forget_process_timers(pid);
         self.release_all_locks_for_pid(pid);
+        self.ipc_exit(pid);
         self.release_fd_table(proc_entry.fds);
         if proc_entry.sid == pid {
             self.pty_disassociate_session(pid, true);

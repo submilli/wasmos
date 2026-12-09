@@ -41,7 +41,7 @@ pub use self::mirror::NULL_PAGE_PERM;
 pub use self::small::{SMALL_PAGE_SIZE, SmallPages, small_pages_in};
 pub use self::shm::{
     InMemorySharedBacking, InMemorySharedProvider, SharedMemObject, SharedMemProvider,
-    SharedObjectBacking, SharedObjectError, SharedObjectRef, SharedObjectTable,
+    SharedObjectBacking, SharedObjectError, SharedObjectRef, SharedObjectTable, WeakSharedObjectRef,
 };
 pub use self::types::{
     AddressSpaceMode, BrkPlan, InitialRegion, KernelVmaKind, MadvisePlan, MmapBackingReq,

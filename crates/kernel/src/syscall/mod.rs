@@ -17,6 +17,10 @@ pub mod fs_async;
 pub mod harness;
 pub mod inotify;
 pub mod io;
+pub mod ipc;
+pub mod ipc_msg;
+pub mod ipc_sem;
+pub mod ipc_shm;
 pub mod memfd;
 pub mod mm;
 pub mod net;
@@ -69,6 +73,10 @@ mod pty_tests;
 mod rlimit_tests;
 #[cfg(test)]
 mod kill_group_tests;
+#[cfg(test)]
+mod ipc_msg_sem_tests;
+#[cfg(test)]
+mod ipc_shm_tests;
 #[cfg(test)]
 mod memfd_shm_tests;
 #[cfg(test)]

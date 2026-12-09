@@ -16,6 +16,8 @@ mod shm_backing;
 mod shm_host;
 #[path = "shm_mem.rs"]
 mod shm_mem;
+#[path = "shm_weak.rs"]
+mod shm_weak;
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +27,7 @@ use wasmos_abi::Errno;
 
 pub use self::shm_backing::{SharedMemProvider, SharedObjectBacking};
 pub use self::shm_mem::{InMemorySharedBacking, InMemorySharedProvider};
+pub use self::shm_weak::WeakSharedObjectRef;
 use super::{MmChargeError, is_page_aligned};
 use crate::budget::{BudgetGuard, MemoryBudget};
 

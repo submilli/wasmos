@@ -196,6 +196,7 @@ pub(crate) fn build_os(
     let mut kernel = KernelState {
         budget: Arc::clone(&wasm_os.budget),
         shm: wasmos_kernel::mm::SharedObjectTable::new(Arc::new(crate::shm::HostSharedMemProvider)),
+        ipc: Default::default(),
         vcpu_count: wasm_os.vcpus,
         pids_max: wasm_os.pids_max,
         pids_max_events: 0,
