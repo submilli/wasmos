@@ -417,10 +417,14 @@ fn materialized(prev: Option<(u64, Inst)>, inst: &Inst) -> Option<u64> {
 /// The destination of a `jalr` whose base register the previous instruction set with `auipc`:
 /// the `call` and `tail` pseudo-instructions of code linked without relaxation.
 pub(crate) fn pair_target(prev: Option<(u64, Inst)>, inst: &Inst) -> Option<u64> {
+    pair_target_above(prev, inst, 0)
+}
+
+pub(crate) fn pair_target_above(prev: Option<(u64, Inst)>, inst: &Inst, code_base: u64) -> Option<u64> {
     if inst.op != Op::Jalr || !matches!(prev, Some((_, Inst { op: Op::Auipc, .. }))) {
         return None;
     }
-    materialized(prev, inst).map(|target| target & !1)
+    materialized(prev, inst).filter(|&target| target >= code_base).map(|target| target & !1)
 }
 
 /// The way `inst` at `pc` ends a block; `Term::Fall` if it does not. `direct` is the

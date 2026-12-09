@@ -37,7 +37,7 @@ use wasmtime_internal_cranelift::{ForeignCode, ForeignCx, ForeignFunctionSource}
 
 use crate::decode::{self, Inst, Op};
 use crate::lower;
-use crate::program::{classify, pair_target, Block, Function, Term};
+use crate::program::{classify, pair_target_above, Block, Function, Term};
 
 /// What a region returns instead of an address when the engine's preemption check found a
 /// signal poll requested. The address to continue at is in the hart's `pc`.
@@ -199,7 +199,7 @@ pub fn discover(head: u64, max_insts: usize, read: &mut dyn FnMut(u64, &mut [u8]
         let mut prev = None;
         while insts.len() < max_insts && !insts.contains_key(&pc) {
             let Some(inst) = fetch(read, pc) else { break };
-            let direct = pair_target(prev, &inst);
+            let direct = pair_target_above(prev, &inst, wasmos_abi::DYN_BASE);
             insts.insert(pc, inst);
             let mut follow = |addr: u64| {
                 if leaders.insert(addr) {
@@ -255,7 +255,7 @@ pub fn discover(head: u64, max_insts: usize, read: &mut dyn FnMut(u64, &mut [u8]
         // Nothing is called from a region. A direct call is a jump that also writes the link
         // register, and every `jalr` leaves with the address it computed (or stays in-region
         // when the target is one of the region's own entries).
-        let term = match classify(pc, &inst, pair_target(prev, &inst)) {
+        let term = match classify(pc, &inst, pair_target_above(prev, &inst, wasmos_abi::DYN_BASE)) {
             Term::Call { target: Some(target), .. } => Term::Jump { target, link: inst.rd },
             Term::Ret => Term::Ret,
             Term::Call { target: None, .. } | Term::IndirectJump { .. } => {

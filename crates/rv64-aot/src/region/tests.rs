@@ -94,3 +94,13 @@ fn the_linkage_module_and_a_region_envelope_are_modules() {
     let target = Target { hart: wasmos_rv64::Cpu::LAYOUT, code_base: BASE, shared_memory: false, table_slots: 16 };
     assert!(translate(region, target).envelope.starts_with(b"\0asm"));
 }
+
+#[test]
+fn an_auipc_jalr_callout_below_dyn_base_is_not_folded_to_an_even_code_jump() {
+    // `auipc t0, -0x1000` at BASE (0x0100_0000) -> 0, then `jalr ra, 3(t0)` -> odd Wasm table
+    // index 3 (< DYN_BASE). Must remain `Term::Call { target: None }`, not `Term::Jump { target: 2 }`.
+    let auipc_t0 = ((-0x1000_i32 as u32) << 12) | (5 << 7) | 0x17;
+    let jalr_ra_3_t0 = (3_u32 << 20) | (5 << 15) | (1 << 7) | 0x67;
+    let region = found(&[auipc_t0, jalr_ra_3_t0, RET], BASE, 256).unwrap_or_else(|| panic!("no region"));
+    assert!(matches!(region.blocks[0].term, Term::Call { target: None, ret } if ret == BASE + 8));
+}
