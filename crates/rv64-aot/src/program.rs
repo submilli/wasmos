@@ -1,8 +1,9 @@
 //! Splits an image's code into functions and each function into basic blocks.
 //!
 //! A function here is what the original binary calls a function: the bytes from one function
-//! start up to the next. Starts come from the symbol table, the ELF entry point and every
-//! direct call target, so a stripped binary still splits where its own calls land.
+//! start up to the next. Starts come from the symbol tables, the ELF entry point, the file's
+//! unwind index and every direct call target, so a stripped binary still splits where its own
+//! calls land.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -92,12 +93,16 @@ impl Program {
         for &(start, _) in &image.exec_ranges {
             starts.entry(start).or_insert(None);
         }
+        for &start in &image.starts {
+            starts.entry(start).or_insert(None);
+        }
 
         // One linear sweep finds direct call targets (more function starts) and every direct
         // jump or branch target (candidate cross-function entry points).
         let mut direct_targets = BTreeSet::new();
         let mut table_targets = BTreeSet::new();
         let mut resolved_jumps = BTreeSet::new();
+        let mut guessed = BTreeSet::new();
         for &(range_start, range_end) in &image.exec_ranges {
             let mut pc = range_start;
             let mut prev: Option<(u64, Inst)> = None;
@@ -132,12 +137,12 @@ impl Program {
                         None => {}
                     },
                     // The address of code taken as a value (`la`, `lui`+`addi`): a function whose
-                    // address is passed around. Starting a function there is always sound; a
-                    // wrong guess only splits one function in two.
+                    // address is passed around. Or a number that only looks like one, which is
+                    // why it is a guess until the sweep has shown an instruction there.
                     Op::Addi => {
                         if let Some(value) = materialized(prev, &inst) {
                             if value & 1 == 0 && image.in_exec(value) {
-                                starts.entry(value).or_insert(None);
+                                guessed.insert(value);
                             }
                         }
                     }
@@ -152,6 +157,11 @@ impl Program {
             }
         }
 
+        // Starting a function where an instruction starts is always sound: a wrong guess only
+        // splits one function in two. One inside an instruction would cut that instruction off.
+        for start in instruction_starts(&image, &guessed) {
+            starts.entry(start).or_insert(None);
+        }
         if starts.len() > MAX_FUNCTIONS {
             return Err(too_many());
         }
@@ -206,6 +216,9 @@ impl Program {
                 out.insert(value);
             }
         };
+        // What the file's relocations put in its data: in a position-independent file the data
+        // itself may hold nothing until it is relocated (`elf::hints`).
+        self.image.code_pointers.iter().copied().for_each(&mut consider);
         for seg in &self.image.segments {
             // Code is not data; skipping it avoids reading instruction bits as pointers.
             let mut addr = seg.vaddr;
@@ -365,6 +378,22 @@ impl Program {
         }
         blocks
     }
+}
+
+/// Those of `addrs` at which the sweep of the code finds an instruction.
+fn instruction_starts(image: &Image, addrs: &BTreeSet<u64>) -> Vec<u64> {
+    let mut found = Vec::new();
+    for &(start, end) in image.exec_ranges.iter().filter(|_| !addrs.is_empty()) {
+        let mut pc = start;
+        while pc < end {
+            let Some(inst) = image.bytes_at(pc).and_then(decode::decode) else { break };
+            if addrs.contains(&pc) {
+                found.push(pc);
+            }
+            pc = pc.saturating_add(u64::from(inst.len));
+        }
+    }
+    found
 }
 
 const ILLEGAL: Inst =

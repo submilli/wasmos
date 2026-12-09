@@ -437,7 +437,9 @@ fn guest_memory_is_touched_only_through_the_permission_checked_view() {
     ]
     .concat();
     assert!(!mm.contains("zero_range("), "an unmapped page holds nothing: mappings are never zeroed by hand");
-    for handler in ["pub fn sys_brk(", "pub fn sys_munmap(", "pub fn sys_mmap(", "pub fn sys_mprotect(", "pub fn sys_madvise(", "pub fn sys_mremap("] {
+    // `sys_mmap` is `mmap_pages` for a caller that asks for whole pages.
+    assert!(mm.contains("    mmap_pages(ctx, addr, len, prot, flags, fd, offset, None)\n}"));
+    for handler in ["pub fn sys_brk(", "pub fn sys_munmap(", "pub(super) fn mmap_pages(", "pub fn sys_mprotect(", "pub fn sys_madvise(", "pub fn sys_mremap("] {
         let body = mm
             .find(handler)
             .and_then(|at| mm.get(at..))
@@ -447,6 +449,18 @@ fn guest_memory_is_touched_only_through_the_permission_checked_view() {
             ["mirror(ctx", "back_new_mapping(", "finish_munmap(ctx"].iter().any(|m| body.contains(m)),
             "`{handler}` must carry its change into page protection"
         );
+    }
+    // The layer that gives a process 4 KiB pages (`docs/arch.md` §6.6) changes the address
+    // space only by calling those handlers.
+    let small = read_text(&root.join("crates/kernel/src/syscall/small_pages.rs"));
+    assert!(!small.contains("plan_mmap(") && !small.contains("commit_m") && !small.contains(".munmap("));
+    for handler in ["sys_mmap", "sys_munmap", "sys_mprotect", "sys_madvise", "sys_mremap", "sys_msync"] {
+        let body = small
+            .find(&format!("pub fn {handler}("))
+            .and_then(|at| small.get(at..))
+            .and_then(|rest| rest.split_once("\n}\n").map(|(body, _)| body))
+            .unwrap_or_else(|| panic!("`{handler}` is missing from small_pages.rs"));
+        assert!(body.contains(&format!("mm::{handler}(ctx")), "`{handler}` must pass a plain process through");
     }
 }
 

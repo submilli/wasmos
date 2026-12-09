@@ -38,7 +38,7 @@ impl Lower<'_, '_, '_, '_> {
             return Ok(());
         }
         let callee = self.direct_callee(target);
-        let pc = self.iconst(target);
+        let pc = self.addr(target);
         self.cx.return_call(callee, &[pc])
     }
 
@@ -94,21 +94,21 @@ impl Lower<'_, '_, '_, '_> {
                 Ok(())
             }
             Term::Jump { target, link } => {
-                let ret = self.iconst(next);
+                let ret = self.addr(next);
                 self.set_x(link, ret);
                 self.goto(target, dirty)
             }
             Term::Call { target, ret } => {
                 let callee_pc = match target {
-                    Some(target) => self.iconst(target),
+                    Some(target) => self.addr(target),
                     None => self.jalr_target(inst),
                 };
-                let ret_value = self.iconst(ret);
+                let ret_value = self.addr(ret);
                 self.set_x(inst.rd, ret_value);
                 self.flush(dirty)?;
                 let results = match target {
                     Some(target) => self.cx.call(self.direct_callee(target), &[callee_pc])?,
-                    None => indirect::call_at(self.cx, self.layout, callee_pc)?,
+                    None => indirect::call_at(self.cx, self.layout, self.bias, callee_pc)?,
                 };
                 // `None`: the call was lowered to a trap, which ended the block.
                 let Some(&resumed_at) = results.as_ref().and_then(|results| results.first()) else { return Ok(()) };
@@ -117,7 +117,7 @@ impl Lower<'_, '_, '_, '_> {
                     self.exit(resumed_at);
                     return Ok(());
                 };
-                let expected = self.iconst(ret);
+                let expected = self.addr(ret);
                 let returned_here = self.cx.builder.ins().icmp(IntCC::Equal, resumed_at, expected);
                 let resume = self.cx.builder.create_block();
                 let elsewhere = self.cx.builder.create_block();
@@ -138,11 +138,11 @@ impl Lower<'_, '_, '_, '_> {
             }
             Term::IndirectJump { link } => {
                 let target = self.jalr_target(inst);
-                let ret = self.iconst(next);
+                let ret = self.addr(next);
                 self.set_x(link, ret);
                 // Inside this function it is a jump table or a computed goto; outside it is a
                 // tail call through a function pointer.
-                let start = self.iconst(self.func.start);
+                let start = self.addr(self.func.start);
                 let offset = self.cx.builder.ins().isub(target, start);
                 let size = self.iconst(self.func.end.saturating_sub(self.func.start));
                 let inside = self.cx.builder.ins().icmp(IntCC::UnsignedLessThan, offset, size);
@@ -155,12 +155,12 @@ impl Lower<'_, '_, '_, '_> {
                 self.cx.builder.def_var(self.dispatch_pc, target);
                 self.cx.builder.ins().jump(self.dispatch, &[]);
                 self.cx.builder.switch_to_block(outside);
-                indirect::jump_at(self.cx, self.layout, target)
+                indirect::jump_at(self.cx, self.layout, self.bias, target)
             }
             Term::Ecall { next } => self.ecall(pc, next, dirty),
             Term::Trap => {
                 self.flush(dirty)?;
-                let at = self.iconst(pc);
+                let at = self.addr(pc);
                 self.cx.global_set(Layout::PC, at)?;
                 self.cx.trap_unreachable();
                 Ok(())

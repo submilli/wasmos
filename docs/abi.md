@@ -960,7 +960,7 @@ struct submilli_backtrace_sym {
 
 ## 16. RISC-V executables
 
-The kernel also runs statically linked `linux/riscv64` ELF executables: programs built for Linux with an unmodified toolchain and libc. It translates the executable ahead of time into a module of this ABI and from then on treats it as one. Nothing is interpreted, and no part of the program is ever expressed as WebAssembly: the translator turns RISC-V instructions directly into the compiler's intermediate representation ([`arch.md` 8.12](arch.md#812-whole-risc-v-executables-translated-ahead-of-time)).
+The kernel also runs `linux/riscv64` ELF executables, statically or dynamically linked: programs built for Linux with an unmodified toolchain and libc. It translates the executable ahead of time into a module of this ABI and from then on treats it as one. Nothing is interpreted, and no part of the program is ever expressed as WebAssembly: the translator turns RISC-V instructions directly into the compiler's intermediate representation ([`arch.md` 8.12](arch.md#812-whole-risc-v-executables-translated-ahead-of-time)).
 
 This section is the contract for such a program. It replaces sections 2 and 4 for it; everything else applies through the translated module.
 
@@ -968,7 +968,7 @@ This section is the contract for such a program. It replaces sections 2 and 4 fo
 
 `execve`, `SYS_spawn` and a `#!` line accept a file that starts with the ELF magic, is `ELFCLASS64`, little-endian, `ET_EXEC` or `ET_DYN`, and has `e_machine = EM_RISCV` (243). Such a file needs no `submilli.target` section. It runs if all of these hold; otherwise the call fails with `ENOEXEC`:
 
-- **No `PT_INTERP`.** Static and static-PIE executables only. An `ET_DYN` image is loaded at 64 KiB; an `ET_EXEC` image where it was linked.
+- **Linking.** A static or static-PIE executable, or one that names a dynamic linker in `PT_INTERP` ([16.10](#1610-dynamically-linked-executables)). An `ET_DYN` image is loaded at 64 KiB; an `ET_EXEC` image where it was linked.
 - **RV64GCV** (IMAFDCV with `Zicsr` and `Zifencei`), LP64D. An instruction outside it traps with `SIGILL` when reached. Floating point rounds to nearest and sets no exception flags, and vectors are as in [12.5](#125-what-rv64-code-sees).
 - Every `PT_LOAD` segment lies at or above 64 KiB and below 1 TiB, and the entry point is in executable code.
 - The code has at most 995,904 functions, the limit of the engine less the module's own. A function with an indirect jump the translator cannot explain counts twice.
@@ -1014,7 +1014,7 @@ Differences a program can observe, beyond those of [section 5.4](#54-differences
 `_start` copies the image into memory, makes the page below the stack inaccessible, and jumps to the ELF entry point with `sp` at the argument block of [section 4](#4-process-start) and every other register zero.
 
 - The auxiliary vector also has `AT_PHDR` (3), `AT_PHENT` (4) and `AT_PHNUM` (5) when the program headers are part of a loaded segment. libc finds the thread-local storage template and the exception tables through them.
-- `AT_PAGESZ` is 65536. A libc that reads the page size at run time, as musl does on riscv64, works; one built for a fixed 4 KiB page does not.
+- `AT_PAGESZ` is 65536 for a statically linked executable. A libc that reads the page size at run time, as musl does on riscv64, works; one built for a fixed 4 KiB page does not. A dynamically linked executable is told 4096 ([16.10](#1610-dynamically-linked-executables)).
 - The main stack is 8 MiB, placed above the image. An overflow ends the process with `SIGSEGV`.
 - The null page (below 64 KiB) can be neither read nor written: a load from it faults too, unlike in a WebAssembly program (`arch.md` 6.2).
 
@@ -1131,6 +1131,46 @@ Differences from Linux:
 - Linux may discard the vector registers across a system call; here they keep their values.
 
 ---
+
+### 16.10 Dynamically linked executables
+
+An executable with a `PT_INTERP` is linked the way it is on Linux: by the dynamic linker it names. The kernel loads the executable and that one file. The linker then maps the libraries, relocates them, resolves their symbols and runs their constructors, with the same system calls it makes on Linux; `dlopen` is the linker's too. The executable, the linker and every library are the files a distribution ships. Alpine Linux's (musl) are test fixtures, and Debian's (glibc) run as well.
+
+What the kernel adds is the code. Each file's code is translated on its own, into a module that is compiled once and cached under the file's contents, and the modules of a process are bound into one program ([`arch.md` 8.14](arch.md#814-dynamically-linked-risc-v-executables)). None of that is visible to the program except as listed here.
+
+**Start.**
+
+- The file `PT_INTERP` names is read at `execve`. If it is missing the call fails as the open would (`ENOENT`), and if it is not something a linker can be (below) with `ENOEXEC`.
+- The linker is loaded in the `mmap` region, its segments where the file puts them from a base the kernel chooses. The executable is loaded as in [16.4](#164-process-start).
+- The process starts at the linker's entry point, with the stack and registers of 16.4. The auxiliary vector also has `AT_BASE` (7), the linker's base, and `AT_ENTRY` (9), the executable's entry point; `AT_PHDR`, `AT_PHENT` and `AT_PHNUM` describe the executable.
+- `AT_PAGESZ` is 4096.
+
+**An object** is what a linker maps: a shared library, the linker itself, or a position-independent executable given to a linker run as a command. Its code is bound when the linker maps it, by a private `mmap` of the file with `PROT_EXEC`. The file must be `ET_DYN` and meet [16.1](#161-what-is-accepted) apart from the entry point, which a library need not have, and it must have no relocations in its code (`DT_TEXTREL`, or `DF_TEXTREL` in `DT_FLAGS`): the code is translated from the file, not from memory. A file that does not qualify is mapped all the same, as data: a jump into it is a jump to an address without code (`SIGSEGV`).
+
+- Code is found by where the file is mapped: the file offset and address of the `mmap` say where the file's address 0 is. Mapping one file at two bases gives two copies of its code, as on Linux.
+- The file is read by the path it was opened with, when its code is mapped. A file replaced between its `open` and its `mmap` is bound as the new file.
+- Bytes written into a mapped file's code afterwards are not executed: the translation is of the file. Nor does a RISC-V executable run code it generates at run time: a jump to an address that no module has code for is `SIGSEGV` ([16.2](#162-the-module)).
+- `munmap` of a library's code does not unbind it. A jump to an address whose library was unmapped runs the library's code against whatever is mapped there now, where Linux raises `SIGSEGV`; mapping another file's code over the addresses replaces the binding.
+
+**A dynamic linker run as a command** (`/lib/ld-musl-riscv64.so.1 PROGRAM`, which is what `ldd` runs) is an executable like any other, and the program it maps is bound as an object. The kernel takes an `ET_DYN` executable without a `PT_INTERP` to be one if its dynamic section has a `DT_SONAME`; a static-PIE executable has none.
+
+**Pages are 4 KiB** for these processes: a distribution's files are linked for that, and segments of a library with different contents and protection meet inside one 64 KiB page of the kernel. The mapping calls therefore take addresses, lengths and file offsets that are multiples of 4 KiB. Memory is still mapped, protected and charged by the kernel's 64 KiB page, which shows in these ways:
+
+| Call | Difference from Linux |
+|---|---|
+| `mmap` without `MAP_FIXED` | returns a multiple of 64 KiB, and the mapping's last kernel page is charged whole |
+| `mmap` with `MAP_FIXED` | the kernel pages the range touches are mapped anew; what a neighbour in the same kernel page held is kept, and the page has the access of both. `MAP_FIXED_NOREPLACE` fails with `EEXIST` only if a 4 KiB page of the range is in use |
+| `MAP_SHARED` | a fixed address or a file offset that is not a multiple of 64 KiB is `EINVAL` |
+| `munmap` | a kernel page is freed when the last 4 KiB page of it is unmapped. Until then an unmapped part can still be read and written |
+| `mprotect` | on part of a kernel page it can add access and cannot remove it. A guard page narrower than 64 KiB does not guard; thread stacks that overflow by less than that are not caught |
+| `madvise` | applies to the kernel pages the range covers whole. `MADV_DONTNEED` also zeroes the rest of the range if it is private, anonymous and writable |
+| `mremap` | of a mapping that does not start on a multiple of 64 KiB, or to a fixed address that is not one: `ENOMEM`. Callers fall back to `mmap` and a copy |
+
+A statically linked executable keeps 64 KiB pages. `execve` gives the new image the pages of its own kind, and a `fork` child has its parent's.
+
+**Threads, `fork`, signals** are as in the rest of this section. A thread, a signal handler and a `fork` child see every object bound in the process, including ones opened after it started. Thread-local storage is the libc's own business: `tp` is a register.
+
+**The modules.** A translated executable with a `PT_INTERP`, or one that is a linker itself, additionally exports the table `rv64.directory`, the function `rv64.arrive` and the global `rv64.sigreturn`. An object's module imports the memory, the kernel block, the register file (the globals of [16.2](#162-the-module), from the module `rv64` under their names without the prefix), `rv64.sigreturn` and `rv64.directory`, and exports `rv64.arrive` and `rv64.bias`. It has no data segments and no `_start`. The names are fixed for the kernel's use (`wasmos_rv64_aot::link`); nothing else can import them.
 
 ## Appendix A: Changes from version 1
 

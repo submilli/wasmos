@@ -160,7 +160,7 @@ Last updated: 2026-12-08. This is the only place status is recorded.
 | M4-20 | Threads in RISC-V executables | M | Fable 5.2 | M4-18 | `done` |
 | M4-21 | RISC-V executables: benchmark | S | Opus 5.5 | M4-18 | `done` |
 | M4-22 | RISC-V executables with 32 MiB of code or more | M | Fable 5.2 | M4-18 | `done` |
-| M4-23 | Dynamically linked RISC-V executables | L | Fable 5.2 | M4-18 | `waiting` |
+| M4-23 | Dynamically linked RISC-V executables | L | Fable 5.2 | M4-18 | `done` |
 | M4-24 | RISC-V extensions beyond RV64GC | M | Opus 5.5 | M4-18 | `waiting` |
 | M4-25 | The Go toolchain as the first RISC-V package | M | Opus 5.5 | M4-19, M4-20 | `done` |
 | M4-26 | The vector extension (V) | L | Opus 5.5 | M4-10, M4-18 | `done` |
@@ -1334,7 +1334,7 @@ Repo: K · Depends: M3-04 · Model: Fable 5.2
   - **Found on the way:** the kernel's auxiliary vector has no `AT_PHDR`, which static musl needs for TLS and the exception tables, so `_start` adds it. musl's `posix_spawn` uses `clone(CLONE_VM | CLONE_VFORK)`, which the kernel refuses; the module turns it into a `fork` whose child starts on the given stack (`abi.md` §16.3, arch Appendix D question 12). `abi.md` §5.4 said `clone` through `SYS__syscall` fails with `ENOSYS`, but the kernel forks there, and `postlink` did not instrument callers of that import, so a WebAssembly module that forked this way ran on with the state *unwinding*. Decided: the kernel is right and the rule is that any call through `SYS__syscall` may fork. The ABI table now marks the import `is_process_fork` (`crates/abi/syscalls/generate.py`, `wasmos-abi` 2.0.2), which is what `postlink` reads; `postlink` also takes `syscall` as a fork-reaching name (toolchain 0.2.11, built against `abi-v2.0.2`). Translated RISC-V code already checked after every such call. Cost on WebAssembly: everything that can reach libc's `syscall()` is instrumented; in `lld`, 15,937 functions reach it by direct calls against 418 that reach `fork` today, mostly through `__cxa_guard_acquire`. SUB-2591 (constant numbers use the typed imports) brings that back down. Binaries have to be relinked with the new `postlink` to be correct here.
   - **Fixtures:** `crates/kernel/tests/fixtures/rv64/` (Zig 0.16.0, `build.sh`), recorded in `manifest.json`; `scripts/check-fixtures.py` and `fixtures_manifest.rs` accept `.elf`, and `scripts/rebuild-fixtures.py` leaves them alone.
   - **Hosts:** run locally on macOS arm64 only. In CI the workspace tests cover linux-x86_64 and darwin-arm64, and the `rv64-other-hosts` job runs the translator's and the end-to-end tests on linux-arm64 and windows-x86_64 (`.github/workflows/ci.yml`, pinned by `architecture_guards.rs`). The first CI run is the first time the lowering meets the x86-64 backend.
-  - **Left for later:** signal handlers (M4-19, since done), threads (M4-20, since done), a benchmark (M4-21), code of 32 MiB or more (M4-22, since done), dynamically linked executables (M4-23), and extensions beyond RV64GC (M4-24).
+  - **Left for later:** signal handlers (M4-19, since done), threads (M4-20, since done), a benchmark (M4-21), code of 32 MiB or more (M4-22, since done), dynamically linked executables (M4-23, since done), and extensions beyond RV64GC (M4-24).
 
 ### M4-19 · Signal handlers in RISC-V executables `M`
 Repo: K · Depends: M4-18 · Model: Fable 5.2
@@ -1442,6 +1442,37 @@ Repo: K · Depends: M4-18 · Model: Fable 5.2
 Repo: K · Depends: M4-18 · Model: Fable 5.2
 - **Do:** Decide arch Appendix D question 11 first: translate each shared object into its own module and bind them as the dynamic-link runtime binds WebAssembly libraries, or run the program's own `ld.so` over one address space of translated code. Then build it: `PT_INTERP`, relocations, `dlopen`, and a cache entry per object. Today a file with `PT_INTERP` is `ENOEXEC`.
 - **Done when:** a dynamically linked `linux/riscv64` program from a stock distribution image runs, with its libraries compiled once and shared between programs.
+- **Outcome:** done on 2026-12-09. Question 11 is decided: the program's own dynamic linker does the linking, over one address space of code that is translated a file at a time (arch §8.14, `abi.md` §16.10).
+  - **Why the program's `ld.so`.** Binding the libraries in the kernel would be a second dynamic linker that has to agree with each libc's own: musl's linker is its libc, and glibc's shares state with `libc.so.6` (thread-local storage, `dlopen`, IFUNCs, symbol versions). All of that is stores to memory and system calls, which worked already. What was missing is narrow: code for the bytes a linker maps, and 4 KiB pages.
+  - **What runs.** From Alpine Linux 3.22 for riscv64 (musl), unchanged: `busybox` and its shell with pipelines, `apk` (five libraries, OpenSSL among them), `ldd`. From Debian 13 for riscv64 (glibc 2.41), unchanged: `bash`, `dash`, coreutils, `sed`, `perl`, `dpkg`, `apt` (C++), `ldd`. In CI: Alpine's `/lib/ld-musl-riscv64.so.1` and `/bin/busybox` are fixtures as shipped (`fixtures/rv64/alpine/`), and a program of ours linked against them covers calls both ways, a library's data and thread-local storage, `longjmp` and a signal handler through a library, four threads of which one is the first to `dlopen`, `dlsym` and `dladdr`, `fork`, and `execl` of itself, as a position-independent executable and as one linked for a fixed address (`fixtures/rv64/dyn/`, `crates/vm/tests/rv64_dynamic.rs`). Debian was run by hand.
+  - **A module per file, compiled once.** The translator has a second mode (`translate_object`): a module with the file's code and none of its data, that imports the executable's register file and runs at whatever address it is mapped (`rv64.bias`). A table of the executable, the directory, has a slot per 64 KiB holding the module mapped there, and an indirect jump that leaves its module goes through it. The cache key is the file's SHA-256, the translator's fingerprint and the mode, so a library is one entry in memory and on disk whichever program maps it: the test runs `busybox` and then our program on one host and counts five compilations for the five files, with libc taken from the first program.
+  - **The kernel learns of code from `mmap`.** A private file mapping with `PROT_EXEC` ends in a control that has the VM bind the file's module at the address (`SyscallControl::MapCode`, `crates/vm/src/rv64_link.rs`). `dlopen` needed nothing more. The linker itself is the one file the kernel loads, in the pass that preloads a WebAssembly program's libraries.
+  - **4 KiB pages, emulated** (arch §6.6). Distribution binaries are linked for 4 KiB pages and a library's segments meet inside one 64 KiB kernel page, so these processes are told `AT_PAGESZ` 4096 and a layer in front of the mapping calls turns them into calls for whole kernel pages, keeping a neighbour's bytes across a fixed mapping. Protection is per kernel page: a 4 KiB guard page does not guard. Static executables keep 64 KiB.
+  - **Threads share one set of instances**, unlike in a static executable, where a thread is an instance: with a module per library that would be every table again per thread. The VM swaps the register file, 70 globals, when another thread of the process runs.
+  - **Measured** (macOS arm64, release build; the same source static and dynamic, best of 3):
+
+    | | cold | from the disk cache |
+    |---|---:|---:|
+    | Alpine `busybox echo` (program and libc) | 0.93 s | 0.07 s |
+    | Alpine `apk --version` (four more libraries, libc cached) | 2.2 s | 0.41 s |
+    | Debian `bash -c 'echo hi; ls / \| wc -l'` (three programs, glibc) | 3.6 s | 0.30 s |
+
+    | `tests/bench/rv64/bench.c` | static | dynamic |
+    |---|---:|---:|
+    | `sha256` | 373 ms | 339 ms |
+    | `nbody` | 503 ms | 552 ms |
+    | `matmul` | 1,120 ms | 1,076 ms |
+    | `fib` | 329 ms | 327 ms |
+    | `indirect` | 968 ms | 881 ms |
+    | `sort` | 289 ms | 280 ms |
+    | 2,000 threads | 83 ms | 101 ms |
+
+    The differences in the compute cases are within what they vary by. A call into a library costs 6.8 ns against 3.1 ns for a direct call in the same module, because a PLT stub is an indirect jump and it leaves the module; through a pointer it is 6.6 ns against 3.6 ns. A thread costs 51 µs against 41 µs.
+  - **A dynamic linker run as a command** works too (`ld.so PROGRAM`, `ldd`): an `ET_DYN` executable without `PT_INTERP` and with a `DT_SONAME` gets the directory and small pages, and the program it maps is bound as an object.
+  - **Functions in stripped libraries** are found from `.dynsym`, relative relocations (also `DT_RELR`), `DT_INIT`/`DT_FINI` and `.eh_frame_hdr` (`crates/rv64-aot/src/elf/hints.rs`).
+  - **A translator defect found by Debian's `bash`, older than this change:** a constant a program loads (`lui`+`addi`) that happens to be the address of code was taken for a function's start even in the middle of an instruction, and the function it cut in two ended in an illegal instruction (`SIGILL` in `waitchld`). A position-independent file is translated at 64 KiB, where small integers are addresses. Such a guess now counts only where the sweep of the code finds an instruction (`Program::new`; test in `crates/rv64-aot/tests/translate.rs`).
+  - **Left as differences from Linux** (`abi.md` §16.10): `munmap` does not unbind a library's code, so a jump into a library glibc unloaded runs stale code instead of faulting; guard pages narrower than 64 KiB; `mremap` of a mapping that does not start on a kernel page is `ENOMEM`; a file with `DT_TEXTREL` gets no code. Each mapping of code reads and hashes its file whole, a few milliseconds per `execve` for libc.
+  - **No engine change.** The modules are bound with imports, exports and tables the engine already has.
 
 ### M4-24 · RISC-V extensions beyond RV64GC `M`
 Repo: K · Depends: M4-18 · Model: Opus 5.5

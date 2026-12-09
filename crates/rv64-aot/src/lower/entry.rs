@@ -25,8 +25,11 @@ impl Lower<'_, '_, '_, '_> {
             self.cx.trap_unreachable();
             return Ok(());
         };
+        if let Some(global) = self.layout.bias_global {
+            self.bias = Some(self.cx.global_get(global)?);
+        }
         self.drop_reservation()?;
-        let start = self.iconst(self.func.start);
+        let start = self.addr(self.func.start);
         let at_start = self.cx.builder.ins().icmp(IntCC::Equal, pc, start);
         let fast = self.cx.builder.create_block();
         let slow = self.cx.builder.create_block();
@@ -62,7 +65,7 @@ impl Lower<'_, '_, '_, '_> {
         self.cx.builder.set_cold_block(unknown);
         self.cx.builder.switch_to_block(self.dispatch);
         let target = self.cx.builder.use_var(self.dispatch_pc);
-        let start = self.iconst(self.func.start);
+        let start = self.addr(self.func.start);
         let offset = self.cx.builder.ins().isub(target, start);
         let mut switch = Switch::new();
         for block in blocks {
@@ -99,8 +102,9 @@ impl Lower<'_, '_, '_, '_> {
             _ => Vec::new(),
         };
         for Handoff { from, until, to } in handoffs {
-            let offset = self.cx.builder.ins().iadd_imm_s(pc, (from as i64).wrapping_neg());
             let len = until.saturating_sub(from) as i64;
+            let from = self.addr(from);
+            let offset = self.cx.builder.ins().isub(pc, from);
             let theirs = self.cx.builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, offset, len);
             let hand = self.cx.builder.create_block();
             let rest = self.cx.builder.create_block();

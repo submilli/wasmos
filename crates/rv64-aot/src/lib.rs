@@ -1,6 +1,8 @@
-//! Ahead-of-time translation of statically linked `linux/riscv64` executables.
+//! Ahead-of-time translation of `linux/riscv64` executables and of the objects their dynamic
+//! linker maps.
 //!
-//! [`translate`] turns an ELF file into the two things the engine compiles a module from:
+//! [`translate`] and [`translate_object`] turn an ELF file into the two things the engine
+//! compiles a module from:
 //!
 //! - an **envelope**: a WebAssembly binary that describes the module (its imports, exports,
 //!   table, globals and data) and is an ordinary ABI v2 module in every respect except that its
@@ -22,14 +24,17 @@ mod jumptable;
 mod loops;
 mod lower;
 mod program;
+pub mod link;
 pub mod region;
 mod tables;
 
 // The instruction set is defined once, for this translator and for the interpreter.
 use wasmos_rv64::decode;
 
-pub use compile::{translate, Translation, FINGERPRINT};
+pub use compile::{translate, translate_object, Translation, FINGERPRINT};
+pub use elf::{object_layout, Kind, Load, ObjectLayout};
 pub use envelope::TARGET_HEADER;
+pub use tables::{DIRECTORY_BYTES, DIRECTORY_SHIFT};
 
 /// Why an executable was not translated.
 #[derive(Clone, Debug, PartialEq, Eq)]

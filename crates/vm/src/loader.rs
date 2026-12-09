@@ -27,6 +27,7 @@ use crate::memory::{
     bytes_to_pages, init_kernel_block_at, mm_charge_to_vm_error, protect_image, write_guest,
 };
 use crate::os::Os;
+use crate::rv64_link::{Rv64Link, load::Interp};
 use crate::process_vm::{
     ChargedFiber, ProcessVm, ProcessVmParts, ThreadVm, instantiate_in_store, new_process_store,
     reserve_fiber_stack,
@@ -80,6 +81,7 @@ pub(crate) struct SpawnedImage {
     pub(crate) mm: AddressSpace,
     pub(crate) fork_info: ProcessForkInfo,
     pub(crate) dyn_state: Option<DynamicProcessVm>,
+    pub(crate) rv64: Option<Rv64Link>,
 }
 
 /// Newly constructed `Store<StoreData>`, instantiated image, and `_start` fiber ready to become
@@ -123,6 +125,7 @@ impl PreparedProcessVm {
             thread_ctx,
             mm,
             dyn_state,
+            rv64,
             ..
         } = spawned;
         let mut proc_vm = Box::new(ProcessVm::new(
@@ -134,6 +137,7 @@ impl PreparedProcessVm {
                 module,
                 memory,
                 dyn_state,
+                rv64,
             },
         ));
         proc_vm.insert_thread(
@@ -201,6 +205,7 @@ pub(crate) fn write_initial_stack(
     env: &[&str],
     str_area_base: u64,
     str_area_cap: u64,
+    described: &[(u64, u64)],
 ) -> VmResult<u64> {
     let efault = || GuestFault::invalid_binary(Errno::Efault, "initial stack write out of bounds");
     let mut str_cursor = str_area_base;
@@ -257,7 +262,7 @@ pub(crate) fn write_initial_stack(
     words.push(0);
     words.extend_from_slice(&env_ptrs);
     words.push(0);
-    for (k, v) in [
+    let auxv = [
         (AT_PAGESZ, WASM_PAGE_SIZE),
         (AT_UID, 0),
         (AT_EUID, 0),
@@ -266,8 +271,10 @@ pub(crate) fn write_initial_stack(
         (AT_HWCAP, AT_HWCAP_RV64GCV),
         (AT_SECURE, 0),
         (AT_RANDOM, random_ptr),
-        (AT_NULL, 0),
-    ] {
+    ];
+    // What the loader knows about this image goes first, and replaces what is said of any.
+    let general = auxv.iter().filter(|(key, _)| !described.iter().any(|(given, _)| given == key));
+    for &(k, v) in described.iter().chain(general).chain(&[(AT_NULL, 0)]) {
         words.push(k);
         words.push(v);
     }
@@ -299,7 +306,7 @@ pub(crate) fn write_initial_stack(
 
 /// Resolves a single static-module import against the shared immutable `linker` and per-process
 /// handles (`docs/arch.md` §3.4; `docs/arch-plan.md` M1-07).
-fn resolve_static_import(
+pub(crate) fn resolve_static_import(
     linker: &Linker<StoreData>,
     store: &mut Store<StoreData>,
     imp: &wasmtime::ImportType<'_>,
@@ -395,6 +402,7 @@ pub(crate) async fn spawn_image_into_new_store(
         .await?
     } else {
         let is_riscv_aot = crate::rv64::is_image(&wasm_bytes);
+        let interp = Interp::read(os, lookup_pid, &wasm_bytes, preloaded_dsos).await?;
         let fork_info =
             ProcessForkInfo::static_module(exe_path.to_string(), target_header.flags, is_riscv_aot);
         let min_pages = find_imported_memory_min(module)?;
@@ -420,13 +428,14 @@ pub(crate) async fn spawn_image_into_new_store(
         if is_riscv_aot {
             initial_mm.forbid_null_page_reads();
         }
+        let interp = interp.map(|interp| interp.map(&mut initial_mm)).transpose()?;
         initial_mm
             .charge_initial(&os.budget, true)
             .map_err(|err| mm_charge_to_vm_error(os, lookup_pid, "exec", err))?;
         let mem = allocate_image_memory(&mut store, init_pages)?;
         load_static_image(
-            &*os.entropy,
-            os.linker(),
+            os,
+            interp,
             &mut store,
             module,
             mem,
@@ -453,8 +462,8 @@ pub(crate) async fn spawn_image_into_new_store(
 
 #[allow(clippy::too_many_arguments)]
 async fn load_static_image(
-    entropy: &dyn Entropy,
-    linker: &Linker<StoreData>,
+    os: &Os,
+    interp: Option<(u64, Interp)>,
     store: &mut Store<StoreData>,
     module: &Module,
     mem: Memory,
@@ -464,10 +473,11 @@ async fn load_static_image(
     argv: &[&str],
     env: &[&str],
 ) -> VmResult<SpawnedImage> {
-    let (instance, kb_global) = instantiate_with_memory(linker, &mut *store, module, mem).await?;
+    let (instance, kb_global) = instantiate_with_memory(os.linker(), &mut *store, module, mem).await?;
     let (tls_base, stack_pointer) = extract_process_globals(&mut *store, &instance)?;
+    let (rv64, described) = Interp::start(interp, os, &mut *store, mem, (instance, kb_global)).await?;
     let sp_val = write_initial_stack(
-        entropy, &mut *store, mem, &stack_pointer, argv, env, aux_page_base, aux_bytes,
+        &*os.entropy, &mut *store, mem, &stack_pointer, argv, env, aux_page_base, aux_bytes, &described,
     )?;
     let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
     stack_pointer.set(&mut *store, Val::I64(sp_i64)).map_err(KernelBug::Engine)?;
@@ -485,5 +495,6 @@ async fn load_static_image(
         mm,
         fork_info,
         dyn_state: None,
+        rv64,
     })
 }

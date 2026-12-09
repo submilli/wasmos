@@ -42,11 +42,21 @@ pub(crate) struct ModuleCacheKey {
 }
 
 impl ModuleCacheKey {
-    #[must_use]
+    #[cfg(test)]
     pub(crate) fn new(wasm_bytes: &[u8], engine_config_hash: [u8; 32]) -> Self {
+        Self::of(wasm_bytes, engine_config_hash, false)
+    }
+
+    /// The key of `wasm_bytes`; with `object`, of a RISC-V file compiled as what a dynamic
+    /// linker maps (`rv64::compile_object`), which is other code than the same file compiled
+    /// as an executable.
+    fn of(wasm_bytes: &[u8], engine_config_hash: [u8; 32], object: bool) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(wasm_bytes);
         rv64::mix_cache_key(&mut hasher, wasm_bytes);
+        if object {
+            hasher.update(b"\0object\0");
+        }
         let mut content_sha256 = [0_u8; 32];
         content_sha256.copy_from_slice(&hasher.finalize());
         Self {
@@ -245,7 +255,20 @@ impl ModuleCache {
         disk_cache: Option<&DiskModuleCache>,
         wasm_bytes: &[u8],
     ) -> VmResult<(Module, TargetHeader)> {
-        self.compile_or_get_inner(engine, engine_config_hash, disk_cache, wasm_bytes, None)
+        self.compile_or_get_inner(engine, engine_config_hash, disk_cache, wasm_bytes, None, false)
+    }
+
+    /// [`Self::compile_or_get`] for a `linux/riscv64` shared object or dynamic linker: one
+    /// entry per file, whichever programs map it (`docs/abi.md` §16.10).
+    pub(crate) fn compile_or_get_object(
+        &self,
+        engine: &Engine,
+        engine_config_hash: [u8; 32],
+        disk_cache: Option<&DiskModuleCache>,
+        elf: &[u8],
+    ) -> VmResult<Module> {
+        let found = self.compile_or_get_inner(engine, engine_config_hash, disk_cache, elf, None, true);
+        found.map(|(module, _)| module)
     }
 
     /// Zero-hash fast-path variant of [`Self::compile_or_get`] for shared `Arc<[u8]>` binaries.
@@ -264,6 +287,7 @@ impl ModuleCache {
             disk_cache,
             wasm_bytes.as_ref(),
             Some(wasm_bytes),
+            false,
         )
     }
 
@@ -274,6 +298,7 @@ impl ModuleCache {
         disk_cache: Option<&DiskModuleCache>,
         wasm_bytes: &[u8],
         wasm_arc: Option<&Arc<[u8]>>,
+        object: bool,
     ) -> VmResult<(Module, TargetHeader)> {
         let arc_id = wasm_arc.map(|arc| arc_cache_id(arc, engine_config_hash));
         if let (Some(id), Some(arc)) = (arc_id, wasm_arc) {
@@ -284,7 +309,7 @@ impl ModuleCache {
             }
         }
 
-        let key = ModuleCacheKey::new(wasm_bytes, engine_config_hash);
+        let key = ModuleCacheKey::of(wasm_bytes, engine_config_hash, object);
         {
             let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(hit) = cache.touch_and_get(key) {
@@ -309,6 +334,7 @@ impl ModuleCache {
             loaded
         } else {
             let fresh = match riscv {
+                true if object => rv64::compile_object(engine, wasm_bytes)?,
                 true => rv64::compile(engine, wasm_bytes)?,
                 false => Module::new(engine, wasm_bytes).map_err(classify_compile_error)?,
             };

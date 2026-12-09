@@ -39,6 +39,11 @@ pub const GAP_SLOTS: u64 = (1 << 20) >> SLOT_SHIFT;
 /// A module has at most this many tables. With [`GAP_SLOTS`] they bound the slots a file can
 /// ask for by its size: one per sixteen bytes of its code, and a fixed number more.
 pub const MAX_TABLES: usize = 16;
+/// A slot of the directory stands for `1 << DIRECTORY_SHIFT` bytes of the address space: the
+/// kernel's page, so that what a dynamic linker maps for one object and for the next never
+/// share a slot (`lower::indirect`, `docs/abi.md` §16.10).
+pub const DIRECTORY_SHIFT: u32 = 16;
+pub const DIRECTORY_BYTES: u64 = 1 << DIRECTORY_SHIFT;
 /// Most slots written by one element segment; the engine's parser allows ten million.
 const MAX_SEGMENT_SLOTS: usize = 1 << 22;
 

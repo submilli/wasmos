@@ -267,12 +267,7 @@ fn executables_the_translator_refuses_are_enoexec() {
     let mut wild_entry = good.clone();
     wild_entry.get_mut(24..32).unwrap_or(&mut []).fill(0xff);
     refused(&wild_entry, "entry point outside the image");
-    // A program header turned into `PT_INTERP`: a dynamically linked executable.
-    let phoff = good.get(32..40).and_then(|b| b.try_into().ok()).map_or(0, u64::from_le_bytes);
-    let mut dynamic = good.clone();
-    let p_type = usize::try_from(phoff).ok().and_then(|at| dynamic.get_mut(at..at.saturating_add(4)));
-    p_type.unwrap_or(&mut []).copy_from_slice(&3_u32.to_le_bytes());
-    refused(&dynamic, "dynamically linked");
+    // (A file with a `PT_INTERP` is not refused: `rv64_dynamic.rs` runs them.)
     // An x86-64 executable is not an image at all.
     let mut other_machine = good.clone();
     other_machine.get_mut(18..20).unwrap_or(&mut []).copy_from_slice(&62_u16.to_le_bytes());

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use wasmos_abi::syscalls::{lookup_by_import_name, LINUX_MODULE};
 use wasmos_abi::{TargetHeader, EXPORT_THREAD_START, TARGET_SECTION_NAME};
-use wasmos_rv64_aot::{translate, Error, FINGERPRINT, TARGET_HEADER};
+use wasmos_rv64_aot::{translate, translate_object, Error, FINGERPRINT, TARGET_HEADER};
 use wasmtime_environ::wasmparser::{Parser, Payload, TypeRef, Validator, WasmFeatures};
 
 const FIXTURES: [&str; 8] = ["crash", "exceptions", "process", "signals", "tables", "tablesfar", "threads", "torture"];
@@ -217,13 +217,9 @@ fn files_that_are_not_riscv64_executables_are_told_apart() {
     for bytes in [&b""[..], b"\0asm\x01\0\0\0", b"#!/bin/sh\n", b"\x7fELF"] {
         assert_eq!(translate(bytes).err(), Some(Error::NotRiscv64));
     }
-    let mut dynamic = fixture("crash");
-    let phoff = dynamic.get(32..40).and_then(|b| b.try_into().ok()).map_or(0, u64::from_le_bytes);
-    let p_type = usize::try_from(phoff).ok().and_then(|at| dynamic.get_mut(at..at.saturating_add(4)));
-    p_type.unwrap_or(&mut []).copy_from_slice(&3_u32.to_le_bytes());
-    let refused = translate(&dynamic).err().unwrap_or_else(|| panic!("a PT_INTERP file translated"));
+    // Only a file that can be loaded anywhere is an object for a dynamic linker to map.
+    let refused = translate_object(&fixture("crash")).err().unwrap_or_else(|| panic!("an `ET_EXEC` object"));
     assert!(matches!(refused, Error::Unsupported(_)), "{refused}");
-    assert!(refused.to_string().contains("dynamically linked"), "{refused}");
 }
 
 /// A static riscv64 `ET_EXEC` file made of one header, `loads` executable `PT_LOAD` segments
@@ -257,6 +253,35 @@ fn synthetic_elf(loads: u16, code: &[u8]) -> Vec<u8> {
     }
     elf.extend(code);
     elf
+}
+
+/// A static `ET_EXEC` file whose one segment is `code`, loaded at 0x10078.
+fn code_elf(code: &[u32]) -> Vec<u8> {
+    let mut elf = synthetic_elf(1, &code.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>());
+    // The segment starts after the headers instead of with them: offset, both addresses, both sizes.
+    let (headers, len) = (120_u64, 4 * code.len() as u64);
+    for (at, value) in [(72, headers), (80, 0x1_0000 + headers), (88, 0x1_0000 + headers), (96, len), (104, len)] {
+        elf.get_mut(at..at + 8).unwrap_or(&mut []).copy_from_slice(&value.to_le_bytes());
+    }
+    elf
+}
+
+/// A number a program loads may look like the address of code, and is then taken for a
+/// function's start (`la`). Not when it points into an instruction: the function it is in
+/// would end with half of one.
+#[test]
+fn a_constant_that_points_into_an_instruction_starts_no_function() {
+    const LUI_A0_0X10: u32 = 0x0001_0537;
+    let addi_a0 = |imm: u32| (imm << 20) | 0x0005_0513;
+    // 0x10078: lui; addi; li a1, 1; li a2, 2 (at 0x10084); ret (at 0x10088).
+    let program = |imm: u32| [LUI_A0_0X10, addi_a0(imm), 0x0010_0593, 0x0020_0613, 0x0000_8067];
+    let functions = |imm: u32| {
+        let translation = translate(&code_elf(&program(imm))).unwrap_or_else(|e| panic!("{imm:#x}: {e}"));
+        shape(&translation.envelope).functions
+    };
+    let alone = functions(0);
+    assert_eq!(functions(0x88), alone + 1, "the address of the `ret` starts a function");
+    assert_eq!(functions(0x86), alone, "the middle of `li a2, 2` does not");
 }
 
 /// What the translator builds is sized by the code, and segments can name the same bytes of

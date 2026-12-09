@@ -40,6 +40,7 @@ mod os_options;
 pub(crate) mod process_vm;
 pub mod run_queue;
 pub(crate) mod rv64;
+pub(crate) mod rv64_link;
 pub(crate) mod rv64_tier;
 mod store_limits;
 pub(crate) mod scheduler;

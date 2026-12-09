@@ -118,6 +118,10 @@ pub enum SyscallControl {
     DlClose { handle: i64 },
     /// `SYS_dladdr`: resolve an address to its DSO/symbol info in the VM.
     DlAddr { addr: u64, info_ptr: u64 },
+    /// A dynamic linker mapped part of a file with `PROT_EXEC`: the bytes at `offset` of the
+    /// file `path` are at `addr`. The VM binds the translated code of the file to where it is
+    /// loaded, and the call returns `result` (`docs/abi.md` §16.10).
+    MapCode { result: i64, addr: u64, offset: u64, path: String },
     /// Grow the active process's linear memory by `delta_pages` 64 KiB Wasm pages and re-enter.
     GrowMemory { delta_pages: u64 },
     /// `SYS_exit`: terminate only the calling thread with `code`.

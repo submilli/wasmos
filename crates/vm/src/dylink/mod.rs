@@ -25,6 +25,7 @@ use wasmtime::{
 };
 
 use self::batch::{BatchLinkConfig, DsoBatchItem, instantiate_and_link_dso_batch};
+pub(crate) use self::topo::read_file_off_lock;
 use self::topo::{DiscoveredDso, TopoRoot, collect_needed_topological};
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmResult, classify_resource_error};
@@ -254,6 +255,7 @@ async fn instantiate_dynamic_image(
         env,
         layout.aux_page_base,
         layout.aux_bytes,
+        &[],
     )?;
     let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
     stack_pointer
@@ -281,6 +283,7 @@ async fn instantiate_dynamic_image(
         mm,
         fork_info,
         dyn_state: Some(dyn_state),
+        rv64: None,
     })
 }
 

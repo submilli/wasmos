@@ -4,32 +4,22 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
-use wasmos_abi::signal::StackT;
 use wasmos_kernel::budget::BudgetGuard;
 use wasmos_kernel::event::WaitQueue;
-use wasmos_kernel::fd::FdEntry;
-use wasmos_kernel::fork_policy::ProcessForkInfo;
-use wasmos_kernel::mm::{
-    AddressSpace, ForkCopyVma, ForkSharedObjectVma, ForkZeroVma, KernelVmaKind,
-    VmaBacking,
-};
-use wasmos_kernel::signal::{SIGSEGV, SignalActions};
+use wasmos_kernel::signal::SIGSEGV;
 use wasmos_kernel::state::{ForkRequest, ProcRunState, ProcessEntry};
-use wasmtime::{Memory, Module, Store, Val};
+use wasmtime::{Memory, Store, Val};
 
+use super::fork_snapshot::{ParentForkSnapshot, snapshot_parent_for_fork};
 use super::fork_mem::{
     back_child_private_vmas, copy_private_vmas, finish_child_memory, parent_view,
 };
-use super::{
-    SavedGlobalVal, build_thread_entry, finish_process, restore_mutable_globals,
-    snapshot_mutable_globals,
-};
+use super::{build_thread_entry, finish_process, restore_mutable_globals};
 use crate::dylink::fork::{
-    ParentDynSnapshot, finalize_dynamic_child_tls, instantiate_dynamic_child_for_fork,
-    page_overlaps_dso_data, snapshot_parent_dyn_state,
+    finalize_dynamic_child_tls, instantiate_dynamic_child_for_fork, page_overlaps_dso_data,
 };
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmError, VmResult};
@@ -38,7 +28,7 @@ use crate::lifecycle::threads::{
 };
 use crate::loader::{extract_process_globals, instantiate_with_memory};
 use crate::memory::{
-    FORK_FRAME_BUF_BYTES, allocate_process_memory, bytes_to_pages, mm_charge_to_vm_error,
+    allocate_process_memory, bytes_to_pages, mm_charge_to_vm_error,
     set_rewind_result, write_guest,
 };
 use crate::os::Os;
@@ -46,152 +36,9 @@ use crate::process_vm::{
     ChargedFiber, PostStep, ProcessVm, ProcessVmParts, ThreadVm, new_process_store,
     reserve_fiber_stack,
 };
+use crate::rv64_link::Rv64Link;
 use crate::state::{DynamicProcessVm, StoreData};
 use crate::thread_ctx::{DynamicThreadContext, StaticThreadContext, ThreadContext};
-
-struct ParentForkSnapshot {
-    wasm_bytes: Arc<[u8]>,
-    wasm_budget: Option<wasmos_kernel::budget::SharedBudgetGuard>,
-    module: Module,
-    sp_i64: i64,
-    tls_i64: Option<i64>,
-    extra_globals: Vec<(String, SavedGlobalVal)>,
-    kb_addr: u64,
-    dso_tls_bases: Vec<i64>,
-    tls_vmas: Vec<(u64, u64)>,
-    entry_boot_ptr: Option<i64>,
-    frame_buf_addr: Option<u64>,
-    child_mm: AddressSpace,
-    copy_vmas: Vec<ForkCopyVma>,
-    zero_vmas: Vec<ForkZeroVma>,
-    shared_objects: Vec<ForkSharedObjectVma>,
-    fds: BTreeMap<i32, FdEntry>,
-    rlimits: wasmos_kernel::rlimit::Rlimits,
-    pgid: i32,
-    sid: i32,
-    cwd: String,
-    umask: u32,
-    sig_actions: SignalActions,
-    sig_blocked: u64,
-    alt_stack: Option<StackT>,
-    exe_path: String,
-    argv: Vec<String>,
-    env: Vec<String>,
-    is_dynamic: bool,
-    loaded_dsos: Vec<(String, String)>,
-    fork_info: ProcessForkInfo,
-    dyn_snap: Option<ParentDynSnapshot>,
-}
-
-fn snapshot_parent_for_fork(
-    os: &Os,
-    parent_vm: &mut ProcessVm,
-    calling_tid: i32,
-) -> Result<ParentForkSnapshot, KernelBug> {
-    let parent_pid = parent_vm.pid;
-    let (sp_i64, tls_i64, extra_globals, dso_tls_bases, entry_boot_ptr, is_dynamic) = {
-        let ProcessVm {
-            store,
-            module,
-            threads,
-            ..
-        } = parent_vm;
-        let tv = threads
-            .get(&calling_tid)
-            .ok_or(KernelBug::Invariant("missing calling thread VM on fork"))?;
-        match &tv.ctx {
-            ThreadContext::Static(sctx) => {
-                let sp = sctx.read_sp(store);
-                let tls = sctx.read_tls_base(store);
-                let extra = snapshot_mutable_globals(store, module, &sctx.instance);
-                (sp, Some(tls), extra, Vec::new(), tv.entry_boot_ptr, false)
-            }
-            ThreadContext::Dynamic(dctx) => (
-                dctx.saved_sp,
-                None,
-                Vec::new(),
-                dctx.dso_tls_bases.clone(),
-                tv.entry_boot_ptr,
-                true,
-            ),
-        }
-    };
-    let dyn_snap = if is_dynamic {
-        Some(snapshot_parent_dyn_state(parent_vm)?)
-    } else {
-        None
-    };
-
-    let k = os.lock_kernel()?;
-    let p = k
-        .processes
-        .get(&parent_pid)
-        .ok_or(KernelBug::Invariant("missing parent process on fork"))?;
-    let t = k
-        .threads
-        .get(&calling_tid)
-        .ok_or(KernelBug::Invariant("missing calling thread on fork"))?;
-
-    let calling_kb_addr = t.kb_addr;
-    let mut dead_sibling_regions = Vec::new();
-    for &sib_tid in &p.threads {
-        if sib_tid == calling_tid {
-            continue;
-        }
-        if let Some(sib) = k.threads.get(&sib_tid) {
-            if sib.kb_addr != 0 && sib.kb_addr != calling_kb_addr {
-                if let Some(kb_vma) = p.mm.vma_at(sib.kb_addr) {
-                    if kb_vma.backing == VmaBacking::Kernel(KernelVmaKind::KernelBlock)
-                        && (calling_kb_addr < kb_vma.start || calling_kb_addr >= kb_vma.end())
-                    {
-                        dead_sibling_regions.push((kb_vma.start, kb_vma.len));
-                    }
-                }
-            }
-            if let Some(fb_addr) = sib.frame_buf_addr {
-                dead_sibling_regions.push((fb_addr, FORK_FRAME_BUF_BYTES));
-            }
-            for &(vma_addr, vma_len) in &sib.tls_vmas {
-                dead_sibling_regions.push((vma_addr, vma_len));
-            }
-        }
-    }
-    let fork_mm = p.mm.clone_for_fork(&dead_sibling_regions);
-
-    Ok(ParentForkSnapshot {
-        wasm_bytes: Arc::clone(&p.wasm_bytes),
-        wasm_budget: p.wasm_budget.clone(),
-        module: parent_vm.module.clone(),
-        sp_i64,
-        tls_i64,
-        extra_globals,
-        kb_addr: calling_kb_addr,
-        dso_tls_bases,
-        tls_vmas: t.tls_vmas.clone(),
-        entry_boot_ptr,
-        frame_buf_addr: t.frame_buf_addr,
-        child_mm: fork_mm.child_mm,
-        copy_vmas: fork_mm.copy_vmas,
-        zero_vmas: fork_mm.zero_vmas,
-        shared_objects: fork_mm.shared_objects,
-        fds: p.fds.clone(),
-        rlimits: p.rlimits,
-        pgid: p.pgid,
-        sid: p.sid,
-        cwd: p.cwd.clone(),
-        umask: p.umask,
-        sig_actions: p.sig_actions.clone(),
-        sig_blocked: t.sig_blocked,
-        alt_stack: k.sig2.alt_stacks.get(&calling_tid).copied(),
-        exe_path: p.exe_path.clone(),
-        argv: p.argv.clone(),
-        env: p.env.clone(),
-        is_dynamic,
-        loaded_dsos: p.loaded_dsos.clone(),
-        fork_info: p.fork_info.clone(),
-        dyn_snap,
-    })
-}
 
 /// Spawns the parent's rewind fiber directly on `calling_tid`'s existing `entry_instance`
 /// without creating any Wasm `Instance` or touching `parent_vm.memory` (`docs/arch.md` §3.7).
@@ -223,6 +70,7 @@ struct ChildForkHandles {
     child_ctx: ThreadContext,
     child_tls_vmas: Vec<(u64, u64)>,
     child_dyn_state: Option<DynamicProcessVm>,
+    child_rv64: Option<Rv64Link>,
 }
 
 async fn build_fork_child(
@@ -288,6 +136,7 @@ async fn build_fork_child(
             }),
             child_tls_vmas: snap.tls_vmas.clone(),
             child_dyn_state: Some(child_dyn),
+            child_rv64: None,
         })
     } else {
         let tls_i64 = snap
@@ -320,6 +169,13 @@ async fn build_fork_child(
             .set(&mut child_store, Val::I64(tls_i64))
             .map_err(KernelBug::Engine)?;
         restore_mutable_globals(&mut child_store, &child_instance, &snap.extra_globals)?;
+        let child_rv64 = match &snap.rv64 {
+            Some(parent) => {
+                let exe = (child_instance, child_kb_global);
+                Some(Rv64Link::restore(parent, linker, &mut child_store, child_mem, exe.0, exe.1).await?)
+            }
+            None => None,
+        };
         let child_fiber = spawn_entry_fiber(
             os,
             &mut child_store,
@@ -343,6 +199,7 @@ async fn build_fork_child(
             }),
             child_tls_vmas: Vec::new(),
             child_dyn_state: None,
+            child_rv64,
         })
     }
 }
@@ -433,6 +290,7 @@ pub(crate) async fn clone_forked_process(
             module: child_module,
             memory: child.child_mem,
             dyn_state: child.child_dyn_state,
+            rv64: child.child_rv64,
         },
     ));
     child_vm.insert_thread(

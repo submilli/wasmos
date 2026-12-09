@@ -25,6 +25,25 @@ hand against the source; the first ends with the exit status. `signals.c` reads 
 the riscv64 `ucontext` and `threads.c` makes threads with RISC-V assembly, so neither has a
 native build on another architecture.
 
+## Dynamically linked programs
+
+`dyn/` and `alpine/` are for programs with a dynamic linker (`docs/abi.md` section 16.10,
+`docs/arch.md` section 8.14). `crates/vm/tests/rv64_dynamic.rs` and
+`crates/rv64-aot/tests/dynamic.rs` use them.
+
+| Binary | Source | What it covers |
+| --- | --- | --- |
+| `dyn/dynamic.elf` | `dyn/dynamic.c` | a position-independent program linked against `libgreet.so` and libc: calls into a library and back through pointers, with integer and floating-point arguments; a library's data and its thread-local storage; a symbol of the program a library refers to; `qsort` calling back from libc; a `longjmp` through a library's frame; a signal handler in a library; `dl_iterate_phdr`; four threads, one of which is the first to `dlopen` a library; `dlsym`, `dladdr`, a library that is not there; `fork`, with every library in the child; `execl` of itself; constructors and destructors in order |
+| `dyn/dynamicfixed.elf` | `dyn/dynamic.c` | the same program linked for a fixed address (`ET_EXEC`), with copy relocations for the library's data |
+| `dyn/libgreet.elf` | `dyn/libgreet.c` | the library both are linked against; installed as `libgreet.so` |
+| `dyn/plugin.elf` | `dyn/plugin.c` | the library they open, itself linked against `libgreet.so`; installed as `plugin.so` |
+| `alpine/ld-musl-riscv64.elf`, `alpine/busybox.elf` | | the dynamic linker and a program of Alpine Linux 3.22.0, as shipped (`alpine/README.md`) |
+
+Both programs print `dyn/dynamic.expected`, which was checked by hand against the source.
+The two shared objects are marked `"object": true` in `../manifest.json`: they are not
+programs, so the manifest test does not compile them as one. `dyn/build.sh` rebuilds the four
+binaries of `dyn/`, with the same Zig and as reproducibly as the ones above.
+
 ## Rebuilding
 
 `./build.sh` needs only Zig 0.16.0. All eleven binaries are stripped, and a rebuild with the same

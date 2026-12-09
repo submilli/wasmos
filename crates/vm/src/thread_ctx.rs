@@ -73,6 +73,7 @@ pub enum ThreadLinkMode {
 }
 
 /// Per-thread VM handles for a statically linked process (`docs/arch.md` §9.2).
+#[derive(Clone, Copy)]
 pub(crate) struct StaticThreadContext {
     /// Dedicated module `Instance` owned by this thread while alive.
     pub(crate) instance: Instance,
@@ -405,6 +406,10 @@ pub(crate) async fn activate_thread_before_step(
     tid: i32,
 ) -> VmResult<()> {
     if proc_vm.link_mode() == ThreadLinkMode::Static {
+        // The threads of a linked RISC-V process share one register file (`rv64_link`).
+        if let Some(linked) = proc_vm.rv64.as_mut() {
+            linked.activate(&mut proc_vm.store, tid)?;
+        }
         return Ok(());
     }
     ensure_thread_tls_allocated(os, proc_vm, tid).await?;

@@ -20,7 +20,7 @@ impl Lower<'_, '_, '_, '_> {
     /// Lowers the `ecall` at `pc`; execution continues at `next`.
     pub(super) fn ecall(&mut self, pc: u64, next: u64, dirty: RegSet) -> WasmResult<()> {
         self.flush(dirty)?;
-        let after = self.iconst(next);
+        let after = self.addr(next);
         self.cx.global_set(Layout::PC, after)?;
         let typed = self.layout.typed_ecalls.get(&pc).copied();
         let Some(result) = self.syscall(typed)? else { return Ok(()) };
@@ -58,7 +58,7 @@ impl Lower<'_, '_, '_, '_> {
         // the registers the call was made with. They are still in the register file, `a0`
         // included, and the `ecall` starts a block, so it can be entered again.
         self.cx.builder.switch_to_block(again);
-        let at = self.iconst(pc);
+        let at = self.addr(pc);
         self.leave_to_signal(at)?;
         self.cx.builder.switch_to_block(done);
         self.cx.global_set(Layout::x_global(10), result)?;

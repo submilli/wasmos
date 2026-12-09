@@ -293,6 +293,20 @@ fn build_frame(
     }
 }
 
+/// Reads the file `raw`, resolved from `base`, whole: from `preloaded_dsos` if the kernel read
+/// it ahead, and otherwise without holding the kernel lock while the host does.
+pub(crate) async fn read_file_off_lock(
+    os: &Os,
+    pid: i32,
+    base: &str,
+    raw: &str,
+    preloaded_dsos: &PreloadedDsoCache,
+) -> Result<Result<(String, Arc<[u8]>), Errno>, KernelBug> {
+    let view = os.lock_kernel()?.build_proc_view_for(pid);
+    let found = read_candidate_off_lock(os, pid, base, raw, &view, true, preloaded_dsos).await?;
+    Ok(found.map(|(path, bytes, _)| (path, bytes)))
+}
+
 pub(super) async fn collect_needed_topological(
     os: &Os,
     pid: i32,

@@ -176,7 +176,10 @@ pub fn deliver_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Wasm
     let uc = cx.builder.ins().iadd_imm_s(frame, i64::from(UC));
     cx.global_set(Layout::x_global(12), uc)?;
     cx.global_set(Layout::x_global(2), frame)?;
-    let ra = cx.builder.ins().iconst(I64, layout.signals.return_addr as i64);
+    let ra = match layout.signals.return_addr_global {
+        Some(global) => cx.global_get(global)?,
+        None => cx.builder.ins().iconst(I64, layout.signals.return_addr as i64),
+    };
     cx.global_set(Layout::x_global(1), ra)?;
     // An `sc` in the interrupted code must not pair with an `lr` from before the handler.
     let none = cx.builder.ins().iconst(I64, -1);
@@ -368,7 +371,7 @@ impl Lower<'_, '_, '_, '_> {
                 self.cx.set_srcloc(self.layout.srcloc(start));
             }
             self.flush(dirty)?;
-            let pc = self.iconst(start);
+            let pc = self.addr(start);
             self.leave_to_signal(pc)?;
         }
         Ok(())

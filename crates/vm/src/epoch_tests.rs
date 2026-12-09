@@ -403,7 +403,7 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
 
         let mut proc_vm = ProcessVm::new(
             Arc::clone(&os),
-            ProcessVmParts { pid: 1, store_id, store, module, memory: mem, dyn_state: None },
+            ProcessVmParts { pid: 1, store_id, store, module, memory: mem, dyn_state: None, rv64: None },
         );
 
         // Step 1: host loop runs for 1 full slice (`slice_ticks = 3`), then yields.

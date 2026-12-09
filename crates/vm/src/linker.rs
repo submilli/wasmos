@@ -257,6 +257,9 @@ fn apply_syscall_control(
         SyscallControl::DlAddr { addr, info_ptr } => {
             suspend_for_dlfcn(caller, os, (pid, tid), mem, PendingDlfcn::Addr { addr, info_ptr })
         }
+        SyscallControl::MapCode { result, addr, offset, path } => {
+            suspend_for_dlfcn(caller, os, (pid, tid), mem, PendingDlfcn::MapCode { result, addr, offset, path })
+        }
         SyscallControl::GrowMemory { .. } => Ok(Errno::Enomem.to_syscall_ret()),
         SyscallControl::Yield => {
             let _ = host_yield_now(caller)?;

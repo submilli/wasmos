@@ -14,6 +14,7 @@ mod mirror;
 mod mremap_madvise;
 mod ops;
 mod shm;
+mod small;
 mod tree;
 mod types;
 
@@ -37,6 +38,7 @@ pub use self::flush::{
 };
 pub use self::fork::{ForkCopyVma, ForkMmSnapshot, ForkSharedObjectVma, ForkZeroVma};
 pub use self::mirror::NULL_PAGE_PERM;
+pub use self::small::{SMALL_PAGE_SIZE, SmallPages, small_pages_in};
 pub use self::shm::{
     InMemorySharedBacking, InMemorySharedProvider, SharedMemObject, SharedMemProvider,
     SharedObjectBacking, SharedObjectError, SharedObjectRef, SharedObjectTable,
@@ -67,6 +69,8 @@ pub struct AddressSpace {
     /// Access to the null page: [`NULL_PAGE_PERM`], or none at all (see
     /// [`Self::forbid_null_page_reads`]). Never writable.
     pub(crate) null_page: PagePerm,
+    /// Set for a process with 4 KiB pages (`small`).
+    pub(crate) small: Option<SmallPages>,
 }
 
 impl Default for AddressSpace {
@@ -110,6 +114,7 @@ impl AddressSpace {
             accounting: None,
             peak_committed_bytes: initial_committed,
             null_page: NULL_PAGE_PERM,
+            small: None,
         }
     }
 
@@ -147,6 +152,7 @@ impl AddressSpace {
             accounting: None,
             peak_committed_bytes: 0,
             null_page: NULL_PAGE_PERM,
+            small: None,
         };
         for r in regions {
             if r.len == 0

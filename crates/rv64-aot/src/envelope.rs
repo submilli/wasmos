@@ -22,6 +22,8 @@ use wasm_encoder::{
 use wasmos_abi::syscalls::{self, SyscallSpec, WasmScalar};
 use wasmos_abi::{TargetHeader, EXPORT_THREAD_START, SUBMILLI_MODULE, SUBMILLI_RV64_VECTOR_IMPORT, TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL, TARGET_SECTION_NAME};
 
+use crate::elf::Kind;
+use crate::link;
 use crate::lower::{Layout, SignalLayout, SyscallImport, ThreadLayout};
 use crate::program::Program;
 use crate::tables::{self, Tables};
@@ -49,8 +51,28 @@ const SIGFAULT_IMPORT: &str = "SYS_sigfault";
 const THREAD_CLONE_IMPORT: &str = "SYS_thread_clone";
 /// Defined functions before the first guest function: `_start`, `__rv64_enter`, the unknown
 /// target, the three that deliver signals (`lower::signal`), the two that make and start a
-/// thread (`lower::thread`), and `__rv64_route` (`lower::indirect`).
-pub const SYNTHETIC_FUNCS: u32 = 9;
+/// thread (`lower::thread`), and `__rv64_route` and `__rv64_arrive` (`lower::indirect`).
+pub const SYNTHETIC_FUNCS: u32 = 10;
+
+/// What kind of module a file becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flavor {
+    /// A statically linked executable: the only code of its process.
+    Static,
+    /// An executable that names a dynamic linker.
+    Dynamic,
+    /// What a dynamic linker maps, the linker itself included.
+    Object,
+}
+
+fn register_type(index: u32) -> GlobalType {
+    let val_type = if link::is_float(index) { ValType::F64 } else { ValType::I64 };
+    GlobalType { val_type, mutable: true, shared: false }
+}
+
+/// The directory's type: it grows as the process maps code higher up.
+const DIRECTORY_TYPE: TableType =
+    TableType { element_type: RefType::FUNCREF, table64: true, minimum: 0, maximum: None, shared: false };
 /// Largest passive data segment; a longer run of file bytes is split.
 const MAX_DATA_SEGMENT: usize = 1 << 30;
 
@@ -152,6 +174,17 @@ fn syscall_imports(program: &Program) -> SyscallImports {
 
 pub fn build(program: &Program, tables: &Tables) -> Envelope {
     let image = &program.image;
+    let flavor = match image.kind {
+        Kind::Object => Flavor::Object,
+        Kind::Executable if image.interp.is_some() || image.linker => Flavor::Dynamic,
+        Kind::Executable => Flavor::Static,
+    };
+    let own_tables = tables.spans.len() as u32;
+    let (first_table, directory) = match flavor {
+        Flavor::Static => (0, None),
+        Flavor::Dynamic => (0, Some(own_tables)),
+        Flavor::Object => (1, Some(0)),
+    };
     let (_, text_end) = image.text_span();
     // Above the image: a guard page, then the stack. `mem_end` is bounded by the loader, so
     // none of this can overflow.
@@ -172,6 +205,7 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
     let func_thread_clone = func_start.saturating_add(6);
     let func_thread_start = func_start.saturating_add(7);
     let func_route = func_start.saturating_add(8);
+    let func_arrive = func_start.saturating_add(9);
     let first_guest = func_start.saturating_add(SYNTHETIC_FUNCS);
     let first_twin = first_guest.saturating_add(program.functions.len() as u32);
     let mut layout = Layout {
@@ -183,7 +217,11 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
         first_twin_func: first_twin,
         guest_type: TYPE_GUEST,
         tables: tables.spans.clone(),
+        first_table,
+        directory,
         route_func: func_route,
+        bias_global: (flavor == Flavor::Object).then_some(Layout::BIAS),
+        interp: image.interp.is_some(),
         entry: image.entry,
         srcloc_bias: None,
         load_bias: image.bias,
@@ -200,6 +238,7 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
             return_func: func_sigreturn,
             action_func: func_sigaction,
             return_addr: tables.return_addr,
+            return_addr_global: (flavor == Flavor::Object).then_some(Layout::SIGRETURN),
         },
         threads: ThreadLayout {
             thread_clone: linux.thread_clone,
@@ -220,13 +259,33 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
     imports.import(
         "submilli",
         "memory",
-        MemoryType { minimum: stack_top / PAGE, maximum: None, memory64: true, shared: false, page_size_log2: None },
+        // An object is mapped into a process that has its memory already.
+        MemoryType {
+            minimum: if flavor == Flavor::Object { 0 } else { stack_top / PAGE },
+            maximum: None,
+            memory64: true,
+            shared: false,
+            page_size_log2: None,
+        },
     );
     imports.import(
         "submilli",
         "__kernel_block",
         EntityType::Global(GlobalType { val_type: ValType::I64, mutable: true, shared: false }),
     );
+    if flavor == Flavor::Object {
+        // The register file is the executable's, and so are the directory and the address a
+        // handler returns to. The indices are the ones an executable's own globals have.
+        for index in Layout::FIRST_DEFINED_GLOBAL..Layout::GLOBAL_END {
+            imports.import(link::MODULE, &link::register_name(index), EntityType::Global(register_type(index)));
+        }
+        imports.import(
+            link::MODULE,
+            link::SIGRETURN,
+            EntityType::Global(GlobalType { val_type: ValType::I64, mutable: false, shared: false }),
+        );
+        imports.import(link::MODULE, link::DIRECTORY, EntityType::Table(DIRECTORY_TYPE));
+    }
     for spec in &linux.specs {
         let index = signatures.iter().position(|params| *params == spec.params).unwrap_or_else(|| {
             let params = spec.params.iter().map(|param| match param {
@@ -249,7 +308,7 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
     let mut functions = FunctionSection::new();
     functions.function(TYPE_START).function(TYPE_ENTER).function(TYPE_GUEST);
     functions.function(TYPE_GUEST).function(TYPE_GUEST).function(TYPE_GUEST);
-    functions.function(TYPE_GUEST).function(TYPE_ENTER).function(TYPE_GUEST);
+    functions.function(TYPE_GUEST).function(TYPE_ENTER).function(TYPE_GUEST).function(TYPE_GUEST);
     for _ in 0..guest_funcs {
         functions.function(TYPE_GUEST);
     }
@@ -264,12 +323,16 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
             shared: false,
         });
     }
+    if flavor == Flavor::Dynamic {
+        table_section.table(DIRECTORY_TYPE);
+    }
 
-    // The register file. Only `sp` starts non-zero.
+    // The register file. Only `sp` starts non-zero. An object has the executable's.
     let mut globals = GlobalSection::new();
-    for index in Layout::FIRST_DEFINED_GLOBAL..Layout::GLOBAL_END {
-        let float = (Layout::f_global(0)..=Layout::f_global(31)).contains(&index);
-        let init = if float {
+    let registers = if flavor == Flavor::Object { 0..0 } else { Layout::FIRST_DEFINED_GLOBAL..Layout::GLOBAL_END };
+    for index in registers {
+        let ty = register_type(index);
+        let init = if ty.val_type == ValType::F64 {
             ConstExpr::f64_const(0.0.into())
         } else if index == Layout::x_global(2) {
             ConstExpr::i64_const(stack_top as i64)
@@ -278,34 +341,51 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
         } else {
             ConstExpr::i64_const(0)
         };
-        let val_type = if float { ValType::F64 } else { ValType::I64 };
-        globals.global(GlobalType { val_type, mutable: true, shared: false }, &init);
+        globals.global(ty, &init);
+    }
+    match flavor {
+        Flavor::Static => {}
+        Flavor::Dynamic => {
+            let ty = GlobalType { val_type: ValType::I64, mutable: false, shared: false };
+            globals.global(ty, &ConstExpr::i64_const(tables.return_addr as i64));
+        }
+        Flavor::Object => {
+            let ty = GlobalType { val_type: ValType::I64, mutable: true, shared: false };
+            globals.global(ty, &ConstExpr::i64_const(0));
+        }
     }
 
     // The names the kernel looks for on a static image, plus the whole register file: `fork`
     // copies a process's exported mutable globals, and these are its registers.
     let mut exports = ExportSection::new();
-    exports.export("_start", ExportKind::Func, func_start);
-    exports.export(EXPORT_THREAD_START, ExportKind::Func, func_thread_start);
-    exports.export("__stack_pointer", ExportKind::Global, Layout::x_global(2));
-    exports.export("__tls_base", ExportKind::Global, Layout::x_global(4));
-    for reg in 1..32u8 {
-        exports.export(&format!("rv64.x{reg}"), ExportKind::Global, Layout::x_global(reg));
+    let linked = |name: &str| format!("{}.{name}", link::MODULE);
+    if flavor != Flavor::Object {
+        exports.export("_start", ExportKind::Func, func_start);
+        exports.export(EXPORT_THREAD_START, ExportKind::Func, func_thread_start);
+        exports.export("__stack_pointer", ExportKind::Global, Layout::x_global(2));
+        exports.export("__tls_base", ExportKind::Global, Layout::x_global(4));
+        for index in Layout::FIRST_DEFINED_GLOBAL..Layout::GLOBAL_END {
+            exports.export(&linked(&link::register_name(index)), ExportKind::Global, index);
+        }
     }
-    for reg in 0..32u8 {
-        exports.export(&format!("rv64.f{reg}"), ExportKind::Global, Layout::f_global(reg));
+    // What the modules of a dynamically linked process are bound to each other by.
+    match flavor {
+        Flavor::Static => {}
+        Flavor::Dynamic => {
+            exports.export(&linked(link::SIGRETURN), ExportKind::Global, Layout::SIGRETURN);
+            exports.export(&linked(link::DIRECTORY), ExportKind::Table, own_tables);
+            exports.export(&linked(link::ARRIVE), ExportKind::Func, func_arrive);
+        }
+        Flavor::Object => {
+            exports.export(&linked(link::BIAS), ExportKind::Global, Layout::BIAS);
+            exports.export(&linked(link::ARRIVE), ExportKind::Func, func_arrive);
+        }
     }
-    exports.export("rv64.fcsr", ExportKind::Global, Layout::FCSR);
-    exports.export("rv64.reserved_addr", ExportKind::Global, Layout::RESERVED_ADDR);
-    exports.export("rv64.reserved_value", ExportKind::Global, Layout::RESERVED_VALUE);
-    exports.export("rv64.pc", ExportKind::Global, Layout::PC);
-    exports.export("rv64.child_sp", ExportKind::Global, Layout::CHILD_SP);
-    exports.export("rv64.vstate", ExportKind::Global, Layout::VSTATE);
 
     // What each slot holds is decided in `tables`. The slots between two pieces of code stay
     // null, so a jump there faults.
     let mut elements = ElementSection::new();
-    for (table, &span) in (0u32..).zip(&tables.spans) {
+    for (table, &span) in (first_table..).zip(&tables.spans) {
         for (first, mut funcs) in tables::contents(span, &program.functions) {
             for func in &mut funcs {
                 *func = first_guest.saturating_add(*func);
@@ -314,8 +394,9 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
             elements.active(Some(table), &offset, Elements::Functions(Cow::Owned(funcs)));
         }
     }
-    // A handler returns to `return_addr` as it returns to any address: through its slot.
-    if let Some((table, slot)) = tables.slot_of(tables.return_addr) {
+    // A handler returns to `return_addr` as it returns to any address: through its slot. In
+    // a dynamically linked process that is the executable's, whichever module delivered.
+    if let Some((table, slot)) = tables.slot_of(tables.return_addr).filter(|_| flavor != Flavor::Object) {
         let offset = ConstExpr::i64_const(slot as i64);
         elements.active(Some(table as u32), &offset, Elements::Functions(Cow::Owned(vec![func_sigreturn])));
     }
@@ -327,9 +408,10 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
         code.function(&placeholder);
     }
 
+    // An object's bytes are put in memory by whoever maps the file.
     let mut data = DataSection::new();
     let mut segments = Vec::new();
-    for segment in &image.segments {
+    for segment in image.segments.iter().filter(|_| flavor != Flavor::Object) {
         let mut vaddr = segment.vaddr;
         for chunk in segment.data.chunks(MAX_DATA_SEGMENT) {
             data.passive(chunk.iter().copied());
@@ -353,6 +435,7 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
     func_names.append(func_thread_clone, "__rv64_thread_clone");
     func_names.append(func_thread_start, "__rv64_thread_start");
     func_names.append(func_route, "__rv64_route");
+    func_names.append(func_arrive, "__rv64_arrive");
     for (func, index) in program.functions.iter().zip(first_guest..) {
         func_names.append(index, &func.name);
     }

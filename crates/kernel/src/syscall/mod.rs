@@ -26,6 +26,7 @@ pub mod process;
 pub mod riscv;
 pub mod seam;
 pub mod signal;
+pub mod small_pages;
 pub mod signal_ext;
 mod spawn_actions;
 pub mod spawn_async;

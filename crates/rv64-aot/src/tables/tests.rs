@@ -208,7 +208,7 @@ fn every_address_of_every_function_reaches_it_and_no_other_address_reaches_any()
 fn fixture(name: &str) -> Program {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kernel/tests/fixtures/rv64").join(name);
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    Program::new(Image::parse(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"))).unwrap_or_else(|e| panic!("{name}: {e}"))
+    Program::new(Image::parse(&bytes, crate::elf::Kind::Executable).unwrap_or_else(|e| panic!("{name}: {e}"))).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 /// The address of `code` in the program's executable segments.

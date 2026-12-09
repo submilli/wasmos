@@ -13,6 +13,7 @@ Claims marked **[E*n*]** were checked by experiment and are listed in [Appendix 
 | Fork, exec and spawn | [7](#7-fork-exec-and-spawn) |
 | Dynamic code, RISC-V, fork under JIT frames | [8](#8-dynamic-code-rv64) |
 | `linux/riscv64` executables, translated ahead of time | [8.12](#812-whole-risc-v-executables-translated-ahead-of-time) |
+| Dynamically linked `linux/riscv64` executables | [8.14](#814-dynamically-linked-risc-v-executables) |
 | Threads, futex, atomics | [9](#9-threads) |
 | Signals | [10](#10-signals) |
 | Shared memory | [11](#11-shared-memory) |
@@ -164,6 +165,7 @@ Remaining host-to-Wasm entries after this architecture: dynamic-link stubs, and 
 - Thread instances are pooled and reused within a process, so a long-lived process that creates and destroys threads does not accumulate instances.
 - After fork, the parent re-enters its existing instance. Nothing is re-instantiated in the parent.
 - Libraries loaded with `dlopen` stay until exec or exit. `dlclose` does not unload.
+- So does the module of each file a RISC-V dynamic linker maps ([8.14](#814-dynamically-linked-risc-v-executables)): one instance and at least one table per file, out of the 1,024 of each that a process may hold.
 - A translated region of generated RV64 code ([8.13](#813-generated-code-translated-when-hot)) is an instance too, and a Store never gives one back. Regions have a limit of their own, 4,096 for a process, which is only ever spent; past it, code stays on the interpreter.
 
 ## 4. vCPUs and scheduling
@@ -256,7 +258,8 @@ crates/
              runtime, vCPU loops, the GuestMem implementation, RV64 glue
   rv64/      the RV64GCV decoder and the interpreter (8.4). Pure; no Wasmtime, no kernel,
              no dependencies.
-  rv64-aot/  ahead-of-time translator for linux/riscv64 executables (8.12). RISC-V to
+  rv64-aot/  ahead-of-time translator for linux/riscv64 executables (8.12) and the
+             objects their dynamic linker maps (8.14). RISC-V to
              Cranelift IR; depends on abi, rv64 (for the decoder) and the engine's
              compiler-side crates only.
   hostmem/   the only unsafe crate: address-space reservations, page protection,
@@ -328,7 +331,7 @@ There are two kinds of terminal, and both run the one line discipline in `crates
 ### 6.1 Address space
 
 - Each process has one linear memory: a `memory64`, unshared.
-- **Guest page size is 64 KiB.** It equals the Wasm page and is a multiple of every host page size in use (4, 16 and 64 KiB), which matters for [shared memory](#11-shared-memory).
+- **Guest page size is 64 KiB.** It equals the Wasm page and is a multiple of every host page size in use (4, 16 and 64 KiB), which matters for [shared memory](#11-shared-memory). The one kind of process that is told another size is a dynamically linked RISC-V program ([6.6](#66-4-kib-pages-for-programs-linked-for-them)).
 - **Address-space size (`TASK_SIZE`) is a Host setting**, 256 GiB by default (`--task-size`), as on Linux riscv64 with Sv39 paging. It is reserved as virtual address space only; a larger one costs a little more per process created (its permission table is one byte per 64 KiB page). Today's limit of 512 MiB per process comes from a fixed reservation and goes away.
 - The kernel describes the address space as a tree of **VMAs**: start, length, protection, flags and backing (anonymous, file copy, shared object).
 - Layout:
@@ -451,6 +454,22 @@ Two things are left out of the first design. A process-level OOM killer, which w
 - `RLIMIT_NOFILE` starts at 1024 soft and 524,288 hard, systemd's default: `select()` users stay within `FD_SETSIZE`, and programs that need more raise the soft limit (Node.js does at start-up, and each of its worker threads holds several descriptors). A descriptor table holds at most 1,048,576 entries, Linux's default `fs.nr_open`; a larger hard limit is `EPERM`. Each open descriptor is charged ([6.3](#63-what-is-charged)).
 - Per OS: `pids.max` (threads count), open file descriptions, mounts.
 - `/proc/meminfo` and `sysinfo` report the OS limit as total memory. Cgroup-style files (`memory.max`, `memory.current`, `memory.events`) are provided read-only for runtimes that size themselves from them.
+
+### 6.6 4 KiB pages for programs linked for them
+
+A `linux/riscv64` program from a distribution is linked for 4 KiB pages. Its dynamic linker maps each segment of a library at the 4 KiB boundary the file gives it, so the end of the code and the start of the data, with different contents and different protection, lie in one 64 KiB page of the kernel. Told that pages are 64 KiB, the linker either refuses the file or maps one segment over the other.
+
+So such a process ([8.14](#814-dynamically-linked-risc-v-executables)) is told `AT_PAGESZ` 4096, and its mapping calls accept any multiple of 4 KiB. Nothing below the system calls changes: VMAs, page protection, commit accounting and `fork` still work in 64 KiB pages.
+
+- **A layer in front of the handlers** (`syscall/small_pages.rs`) turns each call into calls for whole kernel pages. A process without small pages passes straight through.
+- **What is kept** is one 16-bit mask for each kernel page that is only partly in use (`mm/small.rs`): which of its sixteen 4 KiB pages have been mapped and not unmapped. A page in use whole has no entry.
+- **A mapping at a fixed address** replaces the kernel pages it touches. Where its first or last kernel page holds a neighbour (the previous segment of the same library), the neighbour's bytes are read before and written back after, and the page gets the access of both.
+- **Unmapping** frees a kernel page when its mask becomes empty.
+- **Protection** of part of a kernel page can only be widened: the page has the union of what its parts were given.
+
+**What this does not give.** Access is per kernel page, so a 4 KiB page that was unmapped or made `PROT_NONE` can still be read and written while a neighbour in the same kernel page is in use. The case that matters is a guard page: a thread stack's 4 KiB guard does not stop an overflow. A mapping also costs up to 60 KiB more than it asked for. Both are stated in [`abi.md` 16.10](abi.md#1610-dynamically-linked-executables), with the calls that are refused (`mremap` of a mapping not on a kernel page, a shared mapping not aligned to one).
+
+**Why not real 4 KiB pages.** The page size is the Wasm page size, the unit of the permission table and of every host mapping ([6.2](#62-page-protection)); on a host with 16 KiB or 64 KiB pages a 4 KiB protection change is not possible at all. The emulation is correct for what a dynamic linker does and for what `malloc` does, which is what these programs need from it.
 
 ## 7. Fork, exec and spawn
 
@@ -699,7 +718,7 @@ What the port changes in V8, and what it measured, is in arch-plan M4-17.
 
 ### 8.12 Whole RISC-V executables, translated ahead of time
 
-Sections 8.1 to 8.11 are about RISC-V code a WebAssembly program writes into its own memory at run time. A statically linked `linux/riscv64` *executable* is a different case: all of its code is known before it starts. The kernel translates it ahead of time, in the `wasmos-rv64-aot` crate, and runs the result as an ordinary process. The guest-visible contract is [`abi.md` section 16](abi.md#16-risc-v-executables).
+Sections 8.1 to 8.11 are about RISC-V code a WebAssembly program writes into its own memory at run time. A `linux/riscv64` *executable* is a different case: all of its code is known before it starts. This section is about one that is statically linked; one with shared libraries is made of several such translations ([8.14](#814-dynamically-linked-risc-v-executables)). The kernel translates it ahead of time, in the `wasmos-rv64-aot` crate, and runs the result as an ordinary process. The guest-visible contract is [`abi.md` section 16](abi.md#16-risc-v-executables).
 
 **No WebAssembly in the middle.** The translator reads RISC-V instructions, with the decoder it shares with the interpreter ([8.4](#84-the-interpreter)), and writes Cranelift IR, the register-based SSA form the engine's compiler consumes. Going through WebAssembly would force every function through a stack machine with structured control flow and then ask the compiler to undo it.
 
@@ -760,7 +779,7 @@ The price is in the register dataflow: a register that a loop has changed must h
 
 **Trust.** The executable comes from a guest filesystem. The translator runs in the host process and treats the file as hostile: it is `#![forbid(unsafe_code)]`, every size derived from the file is bounded, and a malformed file is `ENOEXEC`. The code it generates reaches memory only through the engine's checked accesses and the host only through the module's imports, so it can do nothing compiled WebAssembly cannot. The engine does not enforce that, though: the hook accepts any Cranelift IR. The translator is therefore part of the trusted computing base ([16](#16-security-model)), and the rule that keeps it safe is that every load and store it emits goes through the hook's bounds-checked address computation.
 
-**Not yet** (`arch-plan.md` M4-23 and M4-24): dynamically linked executables, and instructions beyond RV64GCV. A handler for a fault other than a null pointer does not run, as for WebAssembly ([3.5](#35-the-fault-boundary)). Neither changes the design above.
+**Not yet** (`arch-plan.md` M4-24): instructions beyond RV64GCV. Dynamically linked executables are [8.14](#814-dynamically-linked-risc-v-executables). A handler for a fault other than a null pointer does not run, as for WebAssembly ([3.5](#35-the-fault-boundary)). Neither changes the design above.
 
 ### 8.13 Generated code, translated when hot
 
@@ -839,6 +858,54 @@ What it does not speed up is what happens outside the code: entering it through 
 
 **Not done:** a cheaper gate and call out; atomic, CSR and vector instructions in regions; a compiled-region cache on disk; compiling off the thread that runs the code; releasing regions (SUB-2685).
 
+### 8.14 Dynamically linked RISC-V executables
+
+A program from a distribution is not statically linked. Its `PT_INTERP` names a dynamic linker, and its code is spread over files that are mapped when it starts or later: the linker, libc, the libraries it needs, the ones it opens. The guest-visible contract is [`abi.md` 16.10](abi.md#1610-dynamically-linked-executables).
+
+**The program's own linker links it** (Appendix D, question 11). The alternative was to bind each library the way the dynamic-link runtime binds WebAssembly libraries: the kernel reads `DT_NEEDED`, applies relocations and resolves symbols. That would be a second implementation of what `ld.so` does, and it would have to match each libc: musl's linker *is* its libc, glibc's shares private state with `libc.so.6`, and both own thread-local storage, `dlopen`, `dl_iterate_phdr`, symbol versions, IFUNCs and lazy binding. Everything the linker does is system calls and stores to memory, which already work. The one thing it cannot do here is make the bytes it maps executable. That part is the kernel's.
+
+**A module per file.** Each file is translated on its own ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) into a module of its own, cached under the SHA-256 of the file, the translator's fingerprint and whether it was translated as a program or as an object. A library is therefore compiled once per Host and shared by every program that maps it, in memory and on disk, and replacing one library invalidates one entry. There are three shapes of module:
+
+| | Memory contents | Registers | Tables |
+|---|---|---|---|
+| A static executable (8.12) | its own, as data segments | defines them | its own |
+| An executable with a `PT_INTERP` | its own | defines and exports them | its own, then the directory |
+| An object: a library, or the linker | none: the linker maps the file | imports the executable's | the directory, then its own |
+
+**Position.** An object is translated for one address (64 KiB) and runs wherever it is mapped. The difference is a mutable global of its module, `rv64.bias`, set when it is bound. Every address the code derives from its own position has the bias added: `auipc`, the return address of a call, the `pc` a system call or a fault reports. A function reads the global once, on entry, and only if it needs it. Calls and jumps inside the module stay what they were: direct, or through its own table by `(address - bias - base) / 16`.
+
+**One register file.** The executable's instance defines the register globals; every object's instance imports them, with the memory and the kernel block. A call from one module into another finds its arguments where the caller put them, and `fork`, signals and threads see one set of registers whichever module was running.
+
+**The directory** is how a jump finds code in another module. It is a table of the executable with one slot for each 64 KiB of the address space, holding the function `__rv64_arrive` of the module whose code is mapped there: `(pc) -> pc`, a tail call through that module's own table. An indirect call or jump first tests the address against its own module's code (inline, or in `__rv64_route` if the module has several tables), and only an address outside it goes through the directory. Address space is given out in whole kernel pages, so two files never share a slot. The executable's own code is in the directory too, for the calls back into it.
+
+- A call into a library is the program's PLT stub, which is an indirect jump: 6.8 ns against 3.1 ns for a direct call in the same module, and the same through a pointer (6.6 ns against 3.6 ns). A library calling back through a pointer pays it again.
+- The same program linked statically and dynamically runs at the same speed where it does not call libc in a loop (`arch-plan.md` M4-23).
+
+**Start.** The kernel reads the linker's file while it reads the executable (the pass that reads a WebAssembly program's libraries reads this one file). The VM maps it in the `mmap` region, binds its module, and sets `rv64.pc` to its entry point; the executable's `_start` continues there instead of at its own entry, and puts `AT_ENTRY` in the auxiliary vector beside the program headers it already describes. The VM adds `AT_BASE` and the page size.
+
+**Mapping code.** After that the kernel only sees `mmap`. A private mapping of a file with `PROT_EXEC`, in a process with small pages, ends in a control (`SyscallControl::MapCode`) that suspends the thread as a `dlopen` of a WebAssembly library does. The VM reads the file, works out from the mapping's address and file offset where the file's address 0 is, takes the module from the cache or compiles it, instantiates it over the executable's exports, sets its bias and fills its directory slots (`crates/vm/src/rv64_link.rs`). The call then returns what `mmap` returned. A `dlopen` is the same thing later; the kernel does not know the difference.
+
+- A file that is not a RISC-V object, or that the translator refuses, stays mapped as data.
+- A linker maps a file's code in more than one call. A module already bound at the same bias is not bound again.
+- Nothing is unbound at `munmap`. A binding ends when another file's code is bound over its addresses, or with the process. musl never unmaps a library; glibc does at `dlclose`, and a jump into the unmapped library then runs its old code on whatever is there now instead of faulting.
+- The file is read and hashed whole at each mapping of code. For libc that is a few milliseconds per `execve`. An identity for an open file that is cheaper than its hash would remove it.
+
+**Finding functions in a stripped library.** A translated function is entered at its start, so the translator has to know where functions start (8.12), and a distribution's libraries have no symbol table. An object's functions come from `.dynsym`, from the addends of its relative relocations (`R_RISCV_RELATIVE`, `R_RISCV_IRELATIVE`, and the packed `DT_RELR` form: the function pointers in its data), from `DT_INIT` and `DT_FINI`, and from the unwind index (`.eh_frame_hdr`), which has an entry for nearly every function (`elf/hints.rs`). An address that is none of these is still reached, through the per-function dispatch.
+
+Relocations in code (`DT_TEXTREL`) are refused for an object: the linker would rewrite instructions that have already been translated.
+
+**Threads share the instances.** For a static executable a thread is another instance of the module ([9.2](#92-thread-context)). Here that would be another instance of every module, with every table: half the size of all mapped code per thread, and a process may hold 1,024 tables. So a linked process has one set of instances and its threads are fibers over it. The register file is then shared too, and the VM swaps it: before a thread runs, if another thread of the process ran last, the 70 globals are saved for that one and loaded for this one (`Rv64Link::activate`). A process with one thread never swaps. A new thread starts with its stack pointer and kernel block and loads the rest from the page its creator filled, as in 8.12. Creating and joining a thread costs 51 µs against 41 µs for the static executable.
+
+**Fork.** The child's Store gets a new instance of the executable, and then each object bound in the parent is bound again at the same bias. Memory is copied as for any process ([7](#7-fork-exec-and-spawn)), so the linker's own state in the child is the parent's.
+
+**A linker run as a command.** `ld.so PROGRAM` and `ld.so --list PROGRAM`, which is `ldd`, start a process whose executable is the linker. It is recognised as one (`ET_DYN`, no `PT_INTERP`, a `DT_SONAME`) and gets the directory and small pages like an executable that names a linker; the program it maps is bound as an object.
+
+**Pages.** These processes are told pages are 4 KiB ([6.6](#66-4-kib-pages-for-programs-linked-for-them)).
+
+**Trust.** Every file a linker maps is as hostile as an executable, and goes through the same translator under the same rules (8.12). The exports the modules are bound by have names in the `rv64.` namespace, and only the kernel instantiates an object, over one executable's exports. An object's module cannot name another process's memory or registers.
+
+**Not done.** Unbinding at `munmap`. Guard pages below 64 KiB (6.6). glibc picks implementations by `riscv_hwprobe` and may choose vector ones, which run through the vector unit a call at a time (8.12 *Vectors*).
+
 ## 9. Threads
 
 ### 9.1 Model
@@ -855,8 +922,9 @@ A guest thread is a fiber inside its process's Store.
 |---|---|---|
 | Static | a fresh instance of the module, sharing the process memory, with its own stack-pointer and TLS globals | nothing; each fiber runs its own instance |
 | Dynamic (PIE plus shared libraries) | a fiber over the process's one set of library instances | swapping the stack pointer, kernel-block pointer and per-library TLS globals when the VM switches fibers |
+| RISC-V with a dynamic linker ([8.14](#814-dynamically-linked-risc-v-executables)) | a fiber over the process's one set of instances, the executable's and one per mapped file | swapping the register file, 70 globals, when another thread of the process runs |
 
-Both work because only one thread of a process runs at a time. Static thread instances are pooled.
+All three work because only one thread of a process runs at a time. Static thread instances are pooled.
 
 ### 9.3 Atomics
 
@@ -1269,7 +1337,7 @@ What is kept open:
 | 8 | How many host mappings a large OS creates, against `vm.max_map_count`. At most one per 64 KiB of its memory limit while accounting is by extent ([6.2](#62-page-protection)); a limit of its own is needed once `PROT_NONE` mappings are free | M3-05 |
 | 9 | Real demand for parallel threads within a process | product |
 | 10 | Closed on 2026-12-07: JavaScript is Node.js on V8, built for wasm64 with RV64 generated code on the kernel's interpreter (decided 2026-12-03), and `node` runs with the JIT by default, which is 2 to 23 times faster than `--jitless` ([8.11](#811-runtimes-whose-interpreter-is-generated-code-v8), arch-plan M4-17). The package's libuv spawns with `posix_spawn` | decided |
-| 11 | Dynamically linked `linux/riscv64` executables: translate each shared object to its own module and link them as the dynamic-link runtime does, or keep requiring static linking | M4-23 |
+| 11 | Closed on 2026-12-09: dynamically linked `linux/riscv64` executables run, and the program's own dynamic linker does the linking, over one address space of code translated a file at a time ([8.14](#814-dynamically-linked-risc-v-executables), arch-plan M4-23). Not the dynamic-link runtime: a libc and its linker are one thing, and what the linker does is ordinary memory and system calls | decided |
 | 12 | `vfork`-style `clone` in a RISC-V executable is a `fork` whose child starts on the given stack ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time), `abi.md` 16.3). Enough for musl's `posix_spawn`; whether anything depends on the child sharing memory with the parent is the same question as 3 | experience with real programs |
 
 Settled: loop-header signal polls use engine safepoints on the cold slow path of Wasmtime's epoch check (`arch-plan.md` issue M0-20; see [10.1](#101-delivery-runs-inside-wasm) and **[P1]**).

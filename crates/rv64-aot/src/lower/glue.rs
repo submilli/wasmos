@@ -27,6 +27,7 @@ const PROT_NONE: i64 = 0;
 const AT_PHDR: i64 = 3;
 const AT_PHENT: i64 = 4;
 const AT_PHNUM: i64 = 5;
+const AT_ENTRY: i64 = 9;
 
 /// `_start()`: the entry the kernel calls for a new process, and again after a `fork`.
 pub fn start_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, segments: &[(u64, u32)]) -> WasmResult<()> {
@@ -54,10 +55,21 @@ pub fn start_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, segments:
         let none = cx.builder.ins().iconst(I32, PROT_NONE);
         cx.call(mprotect.func, &[guard, len, none])?;
     }
+    let mut described = Vec::new();
     if let Some(phdr) = layout.phdr {
-        describe_image(cx, &[(AT_PHDR, phdr.addr), (AT_PHENT, phdr.entry_size), (AT_PHNUM, phdr.count)])?;
+        described.extend([(AT_PHDR, phdr.addr), (AT_PHENT, phdr.entry_size), (AT_PHNUM, phdr.count)]);
     }
-    let entry = cx.builder.ins().iconst(I64, layout.entry as i64);
+    // A dynamic linker runs first, from the address the kernel left in `rv64.pc`, and it
+    // jumps to the program's own entry point when it is done: it needs to be told where.
+    let entry = if layout.interp {
+        described.push((AT_ENTRY, layout.entry));
+        cx.global_get(Layout::PC)?
+    } else {
+        cx.builder.ins().iconst(I64, layout.entry as i64)
+    };
+    if !described.is_empty() {
+        describe_image(cx, &described)?;
+    }
     cx.return_call(layout.enter_func, &[entry])?;
     cx.builder.seal_all_blocks();
     Ok(())
@@ -246,7 +258,7 @@ pub fn enter_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRe
     cx.builder.switch_to_block(leave);
     cx.return_(&[]);
     cx.builder.switch_to_block(step);
-    let results = indirect::call_at(cx, layout, pc)?;
+    let results = indirect::call_at(cx, layout, None, pc)?;
     if let Some(&next) = results.as_ref().and_then(|results| results.first()) {
         cx.builder.def_var(pc_var, next);
         cx.builder.ins().jump(body, &[]);

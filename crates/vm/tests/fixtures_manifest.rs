@@ -115,6 +115,12 @@ fn every_committed_fixture_names_its_toolchain_digest_and_validates_as_abi_v2() 
             u64::try_from(bytes.len()).ok(),
             "{rel}: size mismatch with manifest.json"
         );
+        // A RISC-V shared object is no program: the kernel translates it when a dynamic
+        // linker maps it, which `rv64_dynamic.rs` has it do.
+        if entry.get("object").and_then(Value::as_bool) == Some(true) {
+            assert!(rel.ends_with(".elf"), "{rel}: only a RISC-V fixture can be an object");
+            continue;
+        }
         let (_, hdr) = os
             .compile(&bytes)
             .unwrap_or_else(|e| panic!("{rel}: failed ABI v2 validation: {e:?}"));

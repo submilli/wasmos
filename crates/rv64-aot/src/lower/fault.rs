@@ -61,7 +61,7 @@ impl Lower<'_, '_, '_, '_> {
         // stored registers describe the state the fault interrupted.
         self.cx.builder.switch_to_block(site);
         self.flush(self.dirty)?;
-        let pc = self.iconst(self.at);
+        let pc = self.addr(self.at);
         let fault = self.fault_block();
         self.cx.builder.ins().jump(fault, &[pc.into(), addr.into()]);
 

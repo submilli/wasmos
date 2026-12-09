@@ -14,7 +14,7 @@ use wasmos_abi::syscalls::{SYSCALL_SPECS, nr};
 use super::seam::{SyscallCtx, SyscallOutcome};
 use super::{
     arg_i32, arg_i64, arg_u64, clone3, copy, fs, inotify, io, memfd, mm, net, poll, prctl,
-    process, riscv, signal, signal_ext, sync, time_sys, timerfd, timers,
+    process, riscv, signal, signal_ext, small_pages, sync, time_sys, timerfd, timers,
 };
 use crate::state::ForkRequest;
 
@@ -231,12 +231,12 @@ const NET_MM_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::RECVMMSG, |c, a| net::sys_recvmmsg(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i32(a, 3))),
     (nr::SENDMMSG, |c, a| net::sys_sendmmsg(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i32(a, 3))),
     (nr::BRK, |c, a| mm::sys_brk(c, arg_u64(a, 0))),
-    (nr::MUNMAP, |c, a| mm::sys_munmap(c, arg_u64(a, 0), arg_u64(a, 1))),
-    (nr::MREMAP, |c, a| mm::sys_mremap(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_i32(a, 3), arg_u64(a, 4))),
-    (nr::MMAP, |c, a| mm::sys_mmap(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i32(a, 3), arg_i32(a, 4), arg_u64(a, 5))),
-    (nr::MPROTECT, |c, a| mm::sys_mprotect(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
-    (nr::MSYNC, |c, a| mm::sys_msync(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
-    (nr::MADVISE, |c, a| mm::sys_madvise(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::MUNMAP, |c, a| small_pages::sys_munmap(c, arg_u64(a, 0), arg_u64(a, 1))),
+    (nr::MREMAP, |c, a| small_pages::sys_mremap(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_i32(a, 3), arg_u64(a, 4))),
+    (nr::MMAP, |c, a| small_pages::sys_mmap(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_i32(a, 3), arg_i32(a, 4), arg_u64(a, 5))),
+    (nr::MPROTECT, |c, a| small_pages::sys_mprotect(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::MSYNC, |c, a| small_pages::sys_msync(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
+    (nr::MADVISE, |c, a| small_pages::sys_madvise(c, arg_u64(a, 0), arg_u64(a, 1), arg_i32(a, 2))),
 ];
 
 const ALL_NR_TABLES: &[&[(u32, SyscallHandler)]] = &[

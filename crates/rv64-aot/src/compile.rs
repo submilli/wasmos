@@ -5,7 +5,7 @@ use std::sync::Arc;
 use wasmtime_environ::{DefinedFuncIndex, EntityRef, WasmResult};
 use wasmtime_internal_cranelift::{ForeignCode, ForeignCx, ForeignFunctionSource};
 
-use crate::elf::Image;
+use crate::elf::{Image, Kind};
 use crate::envelope::{self, SYNTHETIC_FUNCS};
 use crate::lower::{self, Layout};
 use crate::program::Program;
@@ -34,18 +34,34 @@ struct GuestCode {
     segments: Vec<(u64, u32)>,
 }
 
+impl GuestCode {
+    /// One of the functions only an executable has: the entries the kernel calls and the
+    /// loop that keeps guest code running. In an object nothing calls them.
+    fn of_executable(
+        &self,
+        cx: &mut ForeignCx<'_, '_, '_>,
+        build: impl FnOnce(&mut ForeignCx<'_, '_, '_>) -> WasmResult<()>,
+    ) -> WasmResult<()> {
+        match self.program.image.kind {
+            Kind::Executable => build(cx),
+            Kind::Object => lower::unknown_function(cx),
+        }
+    }
+}
+
 impl ForeignFunctionSource for GuestCode {
     fn translate(&self, index: DefinedFuncIndex, cx: &mut ForeignCx<'_, '_, '_>) -> WasmResult<()> {
         match index.index() {
-            0 => lower::start_function(cx, &self.layout, &self.segments),
-            1 => lower::enter_function(cx, &self.layout),
+            0 => self.of_executable(cx, |cx| lower::start_function(cx, &self.layout, &self.segments)),
+            1 => self.of_executable(cx, |cx| lower::enter_function(cx, &self.layout)),
             2 => lower::unknown_function(cx),
             3 => lower::deliver_function(cx, &self.layout),
             4 => lower::sigreturn_function(cx, &self.layout),
             5 => lower::sigaction_function(cx, &self.layout),
             6 => lower::thread_clone_function(cx, &self.layout),
-            7 => lower::thread_start_function(cx, &self.layout),
+            7 => self.of_executable(cx, |cx| lower::thread_start_function(cx, &self.layout)),
             8 => lower::route_function(cx, &self.layout),
+            9 => lower::arrive_function(cx, &self.layout),
             n => {
                 let guest = n.saturating_sub(SYNTHETIC_FUNCS as usize);
                 match guest.checked_sub(self.program.functions.len()) {
@@ -81,10 +97,22 @@ impl ForeignFunctionSource for GuestCode {
     }
 }
 
-/// Translates a statically linked `linux/riscv64` executable. No native code is generated
-/// here: that happens when the engine compiles the result.
+/// Translates a `linux/riscv64` executable, statically linked or one that names a dynamic
+/// linker. No native code is generated here: that happens when the engine compiles the
+/// result.
 pub fn translate(elf: &[u8]) -> Result<Translation, Error> {
-    let program = Program::new(Image::parse(elf)?)?;
+    translate_as(elf, Kind::Executable)
+}
+
+/// Translates what a dynamic linker maps: a shared library, or the linker itself. The module
+/// has the file's code and none of its data, runs wherever the file is mapped, and uses the
+/// register file of the executable it is bound to (`docs/abi.md` §16.10).
+pub fn translate_object(elf: &[u8]) -> Result<Translation, Error> {
+    translate_as(elf, Kind::Object)
+}
+
+fn translate_as(elf: &[u8], kind: Kind) -> Result<Translation, Error> {
+    let program = Program::new(Image::parse(elf, kind)?)?;
     let tables = Tables::plan(&program.image.exec_ranges)?;
     let envelope = envelope::build(&program, &tables);
     let code = GuestCode { program, layout: envelope.layout, segments: envelope.segments };

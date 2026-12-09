@@ -193,6 +193,19 @@ async fn init_static_cloned_thread(
 ) -> VmResult<ClonedThreadVmInit> {
     let pid = proc_vm.pid;
     let mem = proc_vm.memory;
+    if let (Some(linked), Some(parent)) = (proc_vm.rv64.as_mut(), proc_vm.threads.values().next()) {
+        // Another fiber over the instances the process has: its registers are swapped in
+        // when it runs.
+        let ThreadContext::Static(shared) = &parent.ctx else {
+            return Err(KernelBug::Invariant("a linked RISC-V process with a dynamic thread").into());
+        };
+        let ctx = StaticThreadContext { kb_addr, ..*shared };
+        linked.prepare_thread(sp_i64.cast_unsigned(), kb_addr);
+        init_kernel_block_at(&mut proc_vm.store, mem, kb_addr)?;
+        let exe = linked.exe();
+        let child_fiber = spawn_entry_fiber(os, &mut proc_vm.store, pid, "thread_clone", &exe, Some(boot_ptr))?;
+        return Ok(ClonedThreadVmInit { tls_vmas: Vec::new(), child_fiber, ctx: ThreadContext::Static(ctx) });
+    }
     let pooled = match proc_vm.pop_pooled_thread_instance() {
         Some(reused) => reused,
         None => {

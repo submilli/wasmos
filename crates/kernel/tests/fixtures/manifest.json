@@ -13,6 +13,12 @@
       "status": "pipeline",
       "built_on": "2026-12-04",
       "notes": "Built via scripts/rebuild-fixtures.py."
+    },
+    "alpine-3.22.0-riscv64": {
+      "digest": "sha256:ae050812fadcde048e9553004d0d037b2b9c0ec6be09f303db95768a2e35551b",
+      "status": "manual",
+      "built_on": "2025-05-30",
+      "notes": "Files of Alpine Linux 3.22.0 for riscv64, as shipped (rv64/alpine/*.elf): not built here. The digest is that of alpine-minirootfs-3.22.0-riscv64.tar.gz from dl-cdn.alpinelinux.org/alpine/v3.22/releases/riscv64/, which rv64/alpine/README.md says how to take them from."
     }
   },
   "fixtures": [
@@ -513,6 +519,62 @@
       "expected": "rv64/torture.expected",
       "toolchain": "zig-0.16.0",
       "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "rv64/dyn/dynamic.elf",
+      "sha256": "883b2a41f36edf24f665392c3918d57cf7b4d775755ac0f3a6022d6a714b659f",
+      "size": 9160,
+      "abi_major": 2,
+      "source": "rv64/dyn/dynamic.c",
+      "expected": "rv64/dyn/dynamic.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "rv64/dyn/dynamicfixed.elf",
+      "sha256": "c92b16886d4ee8ee537596d391647be873a8d50711349b4349b54b77816632b2",
+      "size": 9080,
+      "abi_major": 2,
+      "source": "rv64/dyn/dynamic.c",
+      "expected": "rv64/dyn/dynamic.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "rv64/dyn/libgreet.elf",
+      "sha256": "e7ca68790a3f3306560bc1d88d2f3dbc9b41c58f77bf1734062e4446a46f1ad7",
+      "size": 5752,
+      "abi_major": 2,
+      "source": "rv64/dyn/libgreet.c",
+      "object": true,
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "rv64/dyn/plugin.elf",
+      "sha256": "0009447be3225a24b247c67c9a9f24d5e87d145148117666fa45779f322e305e",
+      "size": 3720,
+      "abi_major": 2,
+      "source": "rv64/dyn/plugin.c",
+      "object": true,
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "rv64/alpine/busybox.elf",
+      "sha256": "4567ce8a67afd045a9be46745236cf6fca0347f70871a2492c94c166eada856e",
+      "size": 829168,
+      "abi_major": 2,
+      "toolchain": "alpine-3.22.0-riscv64",
+      "toolchain_digest": "sha256:ae050812fadcde048e9553004d0d037b2b9c0ec6be09f303db95768a2e35551b"
+    },
+    {
+      "path": "rv64/alpine/ld-musl-riscv64.elf",
+      "sha256": "f65dfa1e845af4d8c57f5274a8abac7a8c150372b014fb413e44f4cc70050de1",
+      "size": 613008,
+      "abi_major": 2,
+      "toolchain": "alpine-3.22.0-riscv64",
+      "toolchain_digest": "sha256:ae050812fadcde048e9553004d0d037b2b9c0ec6be09f303db95768a2e35551b"
     }
   ]
 }

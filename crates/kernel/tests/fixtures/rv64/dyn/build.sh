@@ -1,0 +1,19 @@
+#!/bin/sh
+# Rebuilds the dynamically linked RISC-V fixtures in this directory. Needs Zig 0.16.0, as
+# ../build.sh does. The shared objects are named `.elf` here, which is what the fixture
+# checks take a RISC-V file to be called; the tests install them under their sonames.
+#
+# After a rebuild, update each binary's sha256 and size in ../../manifest.json.
+set -eu
+cd "$(dirname "$0")"
+FLAGS="-target riscv64-linux-musl -O2 -s -w -fno-sanitize=undefined"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+zig cc $FLAGS -shared -fPIC -Wl,-soname,libgreet.so -o "$work/libgreet.so" libgreet.c
+zig cc $FLAGS -shared -fPIC -Wl,-soname,plugin.so -o "$work/plugin.so" plugin.c "$work/libgreet.so"
+# Position-independent, as a distribution builds its programs.
+zig cc $FLAGS -fPIE -pie -rdynamic -o dynamic.elf dynamic.c "$work/libgreet.so"
+# And at the address the linker chose, with copy relocations for the library's data.
+zig cc $FLAGS -fno-pie -no-pie -rdynamic -o dynamicfixed.elf dynamic.c "$work/libgreet.so"
+cp "$work/libgreet.so" libgreet.elf
+cp "$work/plugin.so" plugin.elf

@@ -35,6 +35,14 @@ pub(crate) enum PendingDlfcn {
         addr: u64,
         info_ptr: u64,
     },
+    /// Not a `dl*` call but served the same way: the dynamic linker of a RISC-V process
+    /// mapped a file's code (`SyscallControl::MapCode`), and the call returns `result`.
+    MapCode {
+        result: i64,
+        addr: u64,
+        offset: u64,
+        path: String,
+    },
 }
 
 /// The handles a new `ProcessVm` registers for its process.

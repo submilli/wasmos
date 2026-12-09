@@ -39,7 +39,7 @@ impl Lower<'_, '_, '_, '_> {
                 self.set_x(rd, value);
             }
             Auipc => {
-                let value = self.iconst(pc.wrapping_add(imm as u64));
+                let value = self.addr(pc.wrapping_add(imm as u64));
                 self.set_x(rd, value);
             }
             Addi | Slti | Sltiu | Xori | Ori | Andi | Slli | Srli | Srai => {

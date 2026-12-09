@@ -30,6 +30,7 @@ pub(crate) use self::mm_ops::{back_new_mapping, ensure_flat_capacity, mm_charge_
 use self::mm_ops::{mirror, resolve_mmap_file_backing};
 use super::fs_async::{AsyncFsStep, lookup_or_pinned_ofd, poll_pending_fs_op, run_host_fs_op};
 use super::seam::{SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome};
+use super::small_pages::Around;
 use crate::budget::VMA_METADATA_BYTES;
 use crate::fd::{OpenFileKind, VfsFileTarget};
 use crate::mem::PagePerm;
@@ -38,7 +39,7 @@ pub use crate::mm::{
 };
 use crate::mm::{
     BrkPlan, MmapBackingReq, MmapRequest, VmaProt, extract_munmap_bind_flushes, is_page_aligned,
-    page_align_up, pop_munmap_bind_chunk,
+    page_align_down, page_align_up, pop_munmap_bind_chunk,
 };
 use crate::vfs::HostFsResult;
 
@@ -275,10 +276,28 @@ pub fn sys_mmap(
     fd: i32,
     offset: u64,
 ) -> SyscallOutcome {
+    mmap_pages(ctx, addr, len, prot, flags, fd, offset, None)
+}
+
+/// [`sys_mmap`], of whole kernel pages. With `around`, the caller's part is inside them.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mmap_pages(
+    ctx: &mut SyscallCtx<'_>,
+    addr: u64,
+    len: u64,
+    prot: i32,
+    flags: i32,
+    fd: i32,
+    offset: u64,
+    around: Option<&Around>,
+) -> SyscallOutcome {
     if ctx.block_state() == SyscallBlockState::MemoryGrowFailed {
         ctx.kernel.clear_fs_async_tid(ctx.tid);
         return SyscallOutcome::err(Errno::Enomem);
     }
+    // The file is read from the caller's offset; the mapping records the kernel page it is in.
+    let (file_len, read_offset) = (around.map_or(len, |a| a.file_len), offset);
+    let offset = around.map_or(offset, |a| page_align_down(offset.saturating_sub(a.head)));
     if let Err(e) = prevalidate_mmap_args(addr, len, prot, flags, offset) {
         ctx.kernel.clear_fs_async_tid(ctx.tid);
         return SyscallOutcome::err(e);
@@ -322,7 +341,7 @@ pub fn sys_mmap(
     }
 
     let file_backing = if (flags & MAP_ANONYMOUS) == 0 {
-        match resolve_mmap_file_backing(ctx, fd, len, prot, flags, offset) {
+        match resolve_mmap_file_backing(ctx, fd, file_len, prot, flags, read_offset) {
             Ok(loaded) => Some(loaded),
             Err(out) => return out,
         }
@@ -386,7 +405,8 @@ pub fn sys_mmap(
     }
 
     let content = file_backing.as_ref().map(|loaded| loaded.bytes.as_slice());
-    let will_commit = plan.prot.is_committed() || content.is_some_and(|b| !b.is_empty());
+    let kept = around.is_some_and(|a| !a.before.is_empty() || !a.after.is_empty());
+    let will_commit = plan.prot.is_committed() || content.is_some_and(|b| !b.is_empty()) || kept;
     let resv = match ctx.kernel.active_proc() {
         Ok(p) => {
             let new_committed = if will_commit { plan.aligned_len } else { 0 };
@@ -423,9 +443,11 @@ pub fn sys_mmap(
         }
     };
 
-    if let Err(e) =
-        back_new_mapping(ctx.mem, plan.start, plan.aligned_len, plan.prot.into(), content)
-    {
+    let backed = match around {
+        Some(around) => around.back(ctx.mem, &plan, content),
+        None => back_new_mapping(ctx.mem, plan.start, plan.aligned_len, plan.prot.into(), content),
+    };
+    if let Err(e) = backed {
         drop(resv);
         // The range holds nothing usable now. Whatever was mapped there is gone, as it is
         // when Linux fails a `MAP_FIXED` request after unmapping its target.

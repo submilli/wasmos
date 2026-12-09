@@ -22,6 +22,10 @@ use crate::dylink::{
 use crate::state::ExecRequest;
 use crate::vfs::HostFsResult;
 
+#[path = "dso_preload_interp.rs"]
+mod interp;
+pub use interp::INTERP_BASE;
+
 struct PreloadFrame {
     eff_origin: String,
     combined_rpaths: Vec<String>,
@@ -59,6 +63,9 @@ impl DsoPreloadState {
     /// Builds a `DT_NEEDED` preloader for a resolved `ExecRequest` (`None` if static or no deps).
     #[must_use]
     pub fn for_exec(cwd: &str, req: &ExecRequest) -> Option<Self> {
+        if let Some(interp) = wasmos_abi::image::elf_interp(&req.wasm_bytes) {
+            return Some(Self::for_interp(cwd, interp));
+        }
         if !has_dylink_section(&req.wasm_bytes) {
             return None;
         }

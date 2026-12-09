@@ -38,8 +38,20 @@ pub(crate) fn mix_cache_key(hasher: &mut Sha256, bytes: &[u8]) {
 
 /// Translates and compiles `elf`. An executable the translator refuses is `ENOEXEC`.
 pub(crate) fn compile(engine: &Engine, elf: &[u8]) -> VmResult<Module> {
-    let translation =
-        wasmos_rv64_aot::translate(elf).map_err(|e| GuestFault::enoexec(e.to_string()))?;
+    compile_translation(engine, wasmos_rv64_aot::translate(elf))
+}
+
+/// Translates and compiles `elf` as what a dynamic linker maps: a shared library, or the
+/// linker itself (`rv64_link`).
+pub(crate) fn compile_object(engine: &Engine, elf: &[u8]) -> VmResult<Module> {
+    compile_translation(engine, wasmos_rv64_aot::translate_object(elf))
+}
+
+fn compile_translation(
+    engine: &Engine,
+    translation: Result<wasmos_rv64_aot::Translation, wasmos_rv64_aot::Error>,
+) -> VmResult<Module> {
+    let translation = translation.map_err(|e| GuestFault::enoexec(e.to_string()))?;
     let mut builder = CodeBuilder::new(engine);
     builder
         .wasm_binary(&translation.envelope, None)

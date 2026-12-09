@@ -1,8 +1,14 @@
-//! Loads a static `linux/riscv64` ELF executable into the form the translator works on.
+//! Loads a `linux/riscv64` ELF file into the form the translator works on: an executable, or
+//! an object that a program's dynamic linker maps (a shared library, the linker itself).
 //!
 //! The file comes from a guest filesystem and is not trusted. Everything derived from it is
 //! bounded by its size: code is only what the file holds bytes for, and every address is
 //! checked against [`MAX_IMAGE_END`] before anything is sized from it.
+
+mod hints;
+mod layout;
+
+pub use layout::{object_layout, Load, ObjectLayout};
 
 use object::elf;
 use object::read::elf::{ElfFile64, FileHeader, ProgramHeader};
@@ -11,8 +17,21 @@ use object::{Endianness, Object, ObjectSection, ObjectSegment, ObjectSymbol, Sec
 use crate::Error;
 
 /// Load address given to a position-independent executable (`ET_DYN`). An `ET_EXEC` image keeps
-/// the addresses it was linked at.
+/// the addresses it was linked at. An object is translated as if it were loaded here too, and
+/// its code adds the difference to where it really is at run time (`lower::Layout::BIAS`).
 pub const PIE_LOAD_BIAS: u64 = 0x1_0000;
+/// Longest `PT_INTERP` path taken from a file: Linux's `PATH_MAX`.
+const MAX_INTERP_PATH: usize = 4096;
+
+/// What a file is translated as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A program: loaded where it was linked, and entered at its entry point.
+    Executable,
+    /// Something a dynamic linker maps, at an address chosen then: a shared library, or the
+    /// linker itself.
+    Object,
+}
 /// Nothing may be loaded below this: page 0 of a process is never mapped (`docs/abi.md` §3).
 pub const MIN_IMAGE_START: u64 = 0x1_0000;
 /// No loaded byte may sit at or above this. Far beyond any real executable; it keeps every
@@ -45,9 +64,20 @@ pub struct ProgramHeaders {
 
 #[derive(Debug)]
 pub struct Image {
+    pub kind: Kind,
+    /// The entry point. Zero for an object that has none.
     pub entry: u64,
     /// Added to every address in the file. Zero for `ET_EXEC`.
     pub bias: u64,
+    /// The dynamic linker an executable names in `PT_INTERP`: it is the one that runs first.
+    pub interp: Option<String>,
+    /// The executable is itself a dynamic linker, run as a command: it will map other files'
+    /// code as one that was named would.
+    pub linker: bool,
+    /// Addresses of code that the file's relocations store in its data, and function starts
+    /// its unwind index and dynamic section name (`hints`).
+    pub code_pointers: Vec<u64>,
+    pub starts: Vec<u64>,
     pub segments: Vec<Segment>,
     /// Address ranges that hold code, sorted and disjoint. Every byte in them is in the file.
     pub exec_ranges: Vec<(u64, u64)>,
@@ -73,21 +103,26 @@ fn image_end(start: u64, len: u64) -> Result<u64, Error> {
 }
 
 impl Image {
-    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+    pub fn parse(bytes: &[u8], kind: Kind) -> Result<Self, Error> {
         if wasmos_abi::image::ImageFormat::sniff(bytes) != Some(wasmos_abi::image::ImageFormat::Riscv64Elf) {
             return Err(Error::NotRiscv64);
         }
         let file = ElfFile64::<Endianness>::parse(bytes).map_err(malformed)?;
         let endian = file.endian();
         let header = file.elf_header();
-        let bias = match header.e_type(endian) {
-            elf::ET_EXEC => 0,
-            elf::ET_DYN => PIE_LOAD_BIAS,
+        let bias = match (header.e_type(endian), kind) {
+            (elf::ET_EXEC, Kind::Executable) => 0,
+            (elf::ET_DYN, _) => PIE_LOAD_BIAS,
+            (elf::ET_EXEC, Kind::Object) => {
+                return Err(Error::Unsupported("an object that is not position-independent (ET_EXEC)"))
+            }
             _ => return Err(Error::Unsupported("not an executable (ET_EXEC or ET_DYN)")),
         };
-        if file.elf_program_headers().iter().any(|ph| ph.p_type(endian) == elf::PT_INTERP) {
-            return Err(Error::Unsupported("dynamically linked executables (PT_INTERP)"));
-        }
+        // An object may name an interpreter too (`libc.so.6` does); whoever maps it is one.
+        let interp = match kind {
+            Kind::Executable => interp_path(&file, bytes)?,
+            Kind::Object => None,
+        };
 
         let mut segments = Vec::new();
         let mut mem_end = 0;
@@ -105,7 +140,12 @@ impl Image {
             return Err(Error::Malformed("no PT_LOAD segments".into()));
         }
 
-        let exec_ranges = exec_ranges(&file, &segments, bias)?;
+        let backed: Vec<(u64, u64)> = segments
+            .iter()
+            .filter(|s| s.exec)
+            .map(|s| (s.vaddr, s.vaddr.saturating_add(s.data.len() as u64)))
+            .collect();
+        let exec_ranges = exec_ranges(&file, &backed, bias)?;
         // Segments may name the same bytes of the file at different addresses. Everything the
         // translator builds is sized by the code, so the code is held to the file's size.
         let code = exec_ranges.iter().map(|&(start, end)| end.saturating_sub(start)).fold(0, u64::saturating_add);
@@ -115,7 +155,8 @@ impl Image {
         let in_exec = |addr: u64| exec_ranges.iter().any(|&(s, e)| addr >= s && addr < e);
 
         let mut symbols = Vec::new();
-        for sym in file.symbols() {
+        // A stripped library still has the symbols it exports.
+        for sym in file.symbols().chain(file.dynamic_symbols()) {
             let func = match sym.kind() {
                 SymbolKind::Text => true,
                 SymbolKind::Unknown | SymbolKind::Label => false,
@@ -158,10 +199,23 @@ impl Image {
         });
 
         let entry = header.e_entry(endian).wrapping_add(bias);
-        if !in_exec(entry) {
-            return Err(Error::Malformed("the entry point is not in executable code".into()));
+        let entry = match kind {
+            Kind::Executable if !in_exec(entry) => {
+                return Err(Error::Malformed("the entry point is not in executable code".into()));
+            }
+            // A library has none; the dynamic linker has one, and it is where a process starts.
+            Kind::Object if !in_exec(entry) => 0,
+            _ => entry,
+        };
+        let hints = hints::read(&file, &segments, bias);
+        let linker = is_linker(&file, bytes, kind);
+        if kind == Kind::Object && hints.text_relocations {
+            // The linker would rewrite code that has been translated already.
+            return Err(Error::Unsupported("an object with relocations in its code (DT_TEXTREL)"));
         }
-        Ok(Self { entry, bias, segments, exec_ranges, symbols, debug_sections, phdr, mem_end })
+        let keep = |addrs: Vec<u64>| addrs.into_iter().filter(|&addr| addr & 1 == 0 && in_exec(addr)).collect();
+        let (code_pointers, starts) = (keep(hints.code_pointers), keep(hints.starts));
+        Ok(Self { kind, entry, bias, interp, linker, code_pointers, starts, segments, exec_ranges, symbols, debug_sections, phdr, mem_end })
     }
 
     /// The loaded bytes at `addr` up to the end of their segment's file data.
@@ -184,18 +238,41 @@ impl Image {
     }
 }
 
+/// Whether `file`, taken as `kind`, is a dynamic linker run as a command: an executable that
+/// can be loaded anywhere, names no linker of its own, and is a shared object by name. A
+/// static position-independent executable has no such name.
+fn is_linker(file: &ElfFile64<'_, Endianness>, bytes: &[u8], kind: Kind) -> bool {
+    let endian = file.endian();
+    let named = file.elf_program_headers().iter().any(|ph| ph.p_type(endian) == elf::PT_INTERP);
+    kind == Kind::Executable
+        && file.elf_header().e_type(endian) == elf::ET_DYN
+        && !named
+        && hints::has_soname(file, bytes)
+}
+
+/// The path in `PT_INTERP`, if the file has one.
+fn interp_path(file: &ElfFile64<'_, Endianness>, bytes: &[u8]) -> Result<Option<String>, Error> {
+    let endian = file.endian();
+    let Some(ph) = file.elf_program_headers().iter().find(|ph| ph.p_type(endian) == elf::PT_INTERP) else {
+        return Ok(None);
+    };
+    let bad = || Error::Malformed("PT_INTERP is not a path in the file".into());
+    let path = ph.data(endian, bytes).map_err(|()| bad())?;
+    let path = path.split(|&byte| byte == 0).next().unwrap_or_default();
+    if path.is_empty() || path.len() > MAX_INTERP_PATH {
+        return Err(bad());
+    }
+    std::str::from_utf8(path).map(|path| Some(path.to_string())).map_err(|_| bad())
+}
+
 /// The address ranges that hold code: sorted, disjoint, and backed by file bytes throughout.
+/// `backed` is what the file provides bytes for in executable segments: code can be nowhere
+/// else.
 fn exec_ranges(
     file: &ElfFile64<'_, Endianness>,
-    segments: &[Segment],
+    backed: &[(u64, u64)],
     bias: u64,
 ) -> Result<Vec<(u64, u64)>, Error> {
-    // Bytes the file provides for executable segments. Code can be nowhere else.
-    let backed: Vec<(u64, u64)> = segments
-        .iter()
-        .filter(|s| s.exec)
-        .map(|s| (s.vaddr, s.vaddr.saturating_add(s.data.len() as u64)))
-        .collect();
     // Prefer section headers: a linker may put headers and read-only data in the executable
     // segment. A stripped file has none, and then the whole segment is taken as code.
     let mut ranges: Vec<(u64, u64)> = file
@@ -210,7 +287,7 @@ fn exec_ranges(
         })
         .collect();
     if ranges.is_empty() {
-        ranges.clone_from(&backed);
+        ranges = backed.to_vec();
     }
     // Keep only what a segment backs with file bytes.
     let mut clipped: Vec<(u64, u64)> = ranges

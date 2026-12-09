@@ -31,7 +31,7 @@ mod thread;
 mod vector;
 
 pub use glue::{enter_function, start_function, unknown_function};
-pub use indirect::route_function;
+pub use indirect::{arrive_function, route_function};
 pub use region::region_function;
 pub use signal::{deliver_function, sigaction_function, sigreturn_function};
 pub use thread::{thread_clone_function, thread_start_function, ThreadLayout};
@@ -83,6 +83,9 @@ pub struct SignalLayout {
     pub action_func: u32,
     /// The return address a handler is given. Its table slot holds `return_func`.
     pub return_addr: u64,
+    /// In an object: the imported global that holds the executable's `return_addr`. A handler
+    /// returns to one address whichever module delivered its signal.
+    pub return_addr_global: Option<u32>,
 }
 
 /// Where everything the generated code refers to sits in the module.
@@ -105,8 +108,21 @@ pub struct Layout {
     pub guest_type: u32,
     /// The function tables, in address order (`crate::tables`).
     pub tables: Vec<TableSpan>,
-    /// `__rv64_route(pc)`: continues in the function the tables hold for `pc`.
+    /// Table index of the first of them: an object imports the directory as table 0.
+    pub first_table: u32,
+    /// The directory of a dynamically linked process: for each 64 KiB of its address space,
+    /// `__rv64_arrive` of the module whose code is there (`indirect`). `None` in a statically
+    /// linked executable, which is all the code its process has.
+    pub directory: Option<u32>,
+    /// `__rv64_route(pc)`: continues in the function that contains `pc`, in this module or
+    /// another.
     pub route_func: u32,
+    /// The global that holds where the module's code is, less where it was translated for
+    /// (`Layout::BIAS`). `None` in an executable, which is loaded where it was translated for.
+    pub bias_global: Option<u32>,
+    /// The executable names a dynamic linker, and the process starts there, at the address
+    /// the kernel leaves in `rv64.pc`.
+    pub interp: bool,
     pub entry: u64,
     /// The amount added to a link-time address (the ones the executable's DWARF uses) to get
     /// the source location recorded for it; `None` when that would not fit in 32 bits.
@@ -139,9 +155,16 @@ impl Layout {
     /// Set to the address after an `ecall` before the host is called. The host may change it
     /// to redirect the guest (a cloned thread's first step).
     pub const PC: u32 = 67;
-    /// The module's own globals are `FIRST_DEFINED_GLOBAL..GLOBAL_END`.
+    /// The register file is globals `FIRST_DEFINED_GLOBAL..GLOBAL_END`: an executable's own,
+    /// which an object imports.
     pub const FIRST_DEFINED_GLOBAL: u32 = 1;
     pub const GLOBAL_END: u32 = 70;
+    /// In a dynamically linked process: the address a signal handler returns to. The
+    /// executable defines it and every object imports it.
+    pub const SIGRETURN: u32 = 70;
+    /// In an object: the address its code is loaded at, less the one it was translated for.
+    /// The kernel sets it before any of the object's code runs.
+    pub const BIAS: u32 = 71;
     /// The stack a `vfork`-style `clone` gave its child, from the call until the child takes it
     /// (see `syscall`). Zero otherwise.
     pub const CHILD_SP: u32 = 68;
@@ -206,6 +229,8 @@ pub(crate) struct Lower<'l, 'a, 'f, 'e> {
     exits: exits::Exits,
     /// Set for a region of generated code: where its registers are (`region`).
     hart: Option<region::Hart>,
+    /// In an object: the value of its bias global, read at the function's entry.
+    bias: Option<Value>,
 }
 
 /// Builds guest function `index`, or with `twin` its enter-anywhere copy.
@@ -236,7 +261,7 @@ pub fn guest_function(
     let polls = Vec::new();
     let has_sc = blocks.iter().flat_map(|block| &block.insts).any(|(_, inst)| matches!(inst.op, Op::Sc));
     let mut lower =
-        Lower { cx, prog: Some(prog), layout, func, xv, fv, tmp, dispatch_pc, dispatch, ir_blocks, twin, polls, has_sc, at: 0, dirty: 0, fault: None, checked: 0, exits: exits::Exits::default(), hart: None };
+        Lower { cx, prog: Some(prog), layout, func, xv, fv, tmp, dispatch_pc, dispatch, ir_blocks, twin, polls, has_sc, at: 0, dirty: 0, fault: None, checked: 0, exits: exits::Exits::default(), hart: None, bias: None };
     lower.entry(index, &blocks, &flow)?;
     for (i, block) in blocks.iter().enumerate() {
         lower.block(i, block, &flow)?;
@@ -251,6 +276,15 @@ pub fn guest_function(
 impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
     fn iconst(&mut self, value: u64) -> Value {
         self.cx.builder.ins().iconst(I64, value as i64)
+    }
+
+    /// The address in the process of `nominal`, an address of the code as it was translated.
+    /// The same thing in an executable; in an object, which is loaded anywhere, a sum.
+    fn addr(&mut self, nominal: u64) -> Value {
+        match self.bias {
+            Some(bias) => self.cx.builder.ins().iadd_imm_s(bias, nominal as i64),
+            None => self.iconst(nominal),
+        }
     }
 
     fn x(&mut self, reg: u8) -> Value {

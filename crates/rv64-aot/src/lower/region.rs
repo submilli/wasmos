@@ -58,7 +58,11 @@ impl Layout {
             first_twin_func: 0,
             guest_type: 0,
             tables: Vec::new(),
+            first_table: 0,
+            directory: None,
             route_func: 0,
+            bias_global: None,
+            interp: false,
             entry: 0,
             srcloc_bias: None,
             load_bias: 0,
@@ -75,6 +79,7 @@ impl Layout {
                 return_func: 0,
                 action_func: 0,
                 return_addr: 0,
+                return_addr_global: None,
             },
             threads: ThreadLayout { thread_clone: None, mmap: None, munmap: None, madvise: None, clone_func: 0 },
             vector_func: 0,
@@ -133,6 +138,7 @@ pub fn region_function(cx: &mut ForeignCx<'_, '_, '_>, region: &Region, target: 
         checked: 0,
         exits: exits::Exits::default(),
         hart: Some(hart),
+        bias: None,
     };
     lower.region_entry(region, &flow, pc)?;
     for (i, block) in region.blocks.iter().enumerate() {

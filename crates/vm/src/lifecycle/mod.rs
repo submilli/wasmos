@@ -9,6 +9,7 @@
 pub(crate) mod exec_spawn;
 pub(crate) mod fork;
 mod fork_mem;
+mod fork_snapshot;
 pub(crate) mod threads;
 
 use wasmos_kernel::mem::GuestMemory;

@@ -1,8 +1,8 @@
 //! Recognising an executable image by its first bytes.
 //!
 //! The kernel runs two kinds of executable file: a WebAssembly module built for this ABI, and
-//! a statically linked `linux/riscv64` ELF executable, which the VM layer translates ahead of
-//! time into a module of the same shape (`docs/abi.md` §16).
+//! a `linux/riscv64` ELF executable, which the VM layer translates ahead of time into a module
+//! of the same shape (`docs/abi.md` §16).
 
 /// The kind of an executable file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,9 +41,37 @@ impl ImageFormat {
     }
 }
 
+const PT_INTERP: u32 = 3;
+/// Most program headers looked at, and the longest path taken, from a file that may be anything.
+const MAX_PROGRAM_HEADERS: u16 = 256;
+const MAX_INTERP_PATH: usize = 4096;
+
+/// The dynamic linker a RISC-V ELF executable asks for (`PT_INTERP`), or `None` for a
+/// statically linked one, a file that is no such executable, or a path that is not text.
+#[must_use]
+pub fn elf_interp(bytes: &[u8]) -> Option<&str> {
+    if ImageFormat::sniff(bytes) != Some(ImageFormat::Riscv64Elf) {
+        return None;
+    }
+    let half = |at: usize| Some(u16::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
+    let word = |at: usize| Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
+    let long = |at: usize| usize::try_from(u64::from_le_bytes(*bytes.get(at..)?.first_chunk()?)).ok();
+    let (table, entry_size, count) = (long(32)?, usize::from(half(54)?), half(56)?);
+    (0..usize::from(count.min(MAX_PROGRAM_HEADERS))).find_map(|index| {
+        let header = table.checked_add(index.checked_mul(entry_size)?)?;
+        if word(header)? != PT_INTERP {
+            return None;
+        }
+        let (offset, size) = (long(header.checked_add(8)?)?, long(header.checked_add(32)?)?);
+        let path = bytes.get(offset..offset.checked_add(size.min(MAX_INTERP_PATH))?)?;
+        let path = path.split(|&byte| byte == 0).next()?;
+        core::str::from_utf8(path).ok().filter(|path| !path.is_empty())
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ImageFormat;
+    use super::{ImageFormat, elf_interp};
 
     fn elf(class: u8, data: u8, e_type: u16, machine: u16) -> Vec<u8> {
         let mut bytes = b"\x7fELF".to_vec();
@@ -69,5 +97,36 @@ mod tests {
         assert_eq!(ImageFormat::sniff(b""), None);
         // A header cut off before the machine field identifies nothing.
         assert_eq!(ImageFormat::sniff(elf(2, 1, 2, 243).get(..19).unwrap_or(&[])), None);
+    }
+
+    /// A RISC-V executable with one program header of type `p_type` that names `path`.
+    fn with_program_header(p_type: u32, path: &[u8]) -> Vec<u8> {
+        let mut bytes = elf(2, 1, 3, 243);
+        bytes.get_mut(32..40).unwrap_or(&mut []).copy_from_slice(&64_u64.to_le_bytes());
+        bytes.get_mut(54..56).unwrap_or(&mut []).copy_from_slice(&56_u16.to_le_bytes());
+        bytes.get_mut(56..58).unwrap_or(&mut []).copy_from_slice(&1_u16.to_le_bytes());
+        let mut header = [0_u8; 56];
+        header.get_mut(..4).unwrap_or(&mut []).copy_from_slice(&p_type.to_le_bytes());
+        header.get_mut(8..16).unwrap_or(&mut []).copy_from_slice(&120_u64.to_le_bytes());
+        header.get_mut(32..40).unwrap_or(&mut []).copy_from_slice(&(path.len() as u64).to_le_bytes());
+        bytes.extend(header);
+        bytes.extend(path);
+        bytes
+    }
+
+    #[test]
+    fn reads_the_dynamic_linker_an_executable_names() {
+        let path = b"/lib/ld-musl-riscv64.so.1\0";
+        assert_eq!(elf_interp(&with_program_header(3, path)), Some("/lib/ld-musl-riscv64.so.1"));
+        // A loadable segment is not a request for a linker, and neither is an empty path, a
+        // path that is not text, or one the file does not hold.
+        assert_eq!(elf_interp(&with_program_header(1, path)), None);
+        assert_eq!(elf_interp(&with_program_header(3, b"\0")), None);
+        assert_eq!(elf_interp(&with_program_header(3, b"\xff\xfe\0")), None);
+        let mut cut = with_program_header(3, path);
+        cut.truncate(121);
+        assert_eq!(elf_interp(&cut), None);
+        assert_eq!(elf_interp(&elf(2, 1, 3, 243)), None);
+        assert_eq!(elf_interp(b"\0asm\x01\0\0\0"), None);
     }
 }
