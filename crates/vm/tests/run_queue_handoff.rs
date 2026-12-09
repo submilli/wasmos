@@ -186,6 +186,9 @@ fn vm_states_parked_queued_and_running_reflect_handoff_fifo_queue_and_sigstop() 
     let wasm_os = Arc::new(
         WasmOs::new(64 << 20)
             .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
+            // No process here is to be preempted: a tick that ends PID 3's first slice before
+            // its `read` leaves it Queued, not Parked, at snapshot #1.
+            .with_slice_ticks(1_000)
             .with_entropy(Arc::clone(&probe) as Arc<dyn Entropy>),
     );
     probe.bind(&wasm_os);
