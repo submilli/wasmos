@@ -11,7 +11,7 @@ use wasmos_abi::linux::{DT_DIR, DT_LNK, DT_REG, DT_UNKNOWN};
 use wasmos_abi::wire::DirEntry;
 
 use super::bind::{BindTable, ResolvedBind};
-use super::host_fs::{HostEntryKind, HostFile};
+use super::host_fs::{HostEntryKind, HostFile, HostFileMapping};
 use super::path::{hash_ino, join_clean};
 use crate::budget::BudgetGuard;
 
@@ -305,6 +305,22 @@ impl BindTable {
             return Err(Errno::Eloop);
         }
         self.host_fs.open_read(&b.host_path)
+    }
+
+    /// Opens the regular file at `norm_path` for a shared mapping of the file itself
+    /// ([`super::host_fs::HostFs::open_mapping`]), for writing too if `writable` and the mount allows it.
+    /// `None` for what cannot be mapped that way; the caller then maps a copy.
+    pub fn open_mapping(
+        &self,
+        norm_path: &str,
+        writable: bool,
+    ) -> Result<Option<HostFileMapping>, Errno> {
+        let _ns = self.ns_read_for(norm_path);
+        let b = self.resolve_following_inner(norm_path)?.ok_or(Errno::Enoent)?;
+        if b.synthetic_dir || self.host_fs.symlink_metadata(&b.host_path)?.kind != HostEntryKind::File {
+            return Ok(None);
+        }
+        self.host_fs.open_mapping(&b.host_path, writable && !b.read_only)
     }
 
     pub(crate) fn open_write_validated(

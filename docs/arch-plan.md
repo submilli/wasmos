@@ -192,7 +192,7 @@ Last updated: 2026-12-09. This is the only place status is recorded.
 | M6-06 | POSIX shm and memfd | M | Opus 5.5 | M6-05 | `done` |
 | M6-07 | Shared futex keys | S | Opus 5.5 | M6-03, M5-02 | `done` |
 | M6-08 | Shared-memory conformance | M | Opus 5.5 | M6-06, M6-07 | `done` |
-| M6-09 | Shared mappings of host files | M | Fable 5.2 | M6-05, M7-04 | `waiting` |
+| M6-09 | Shared mappings of host files | M | Fable 5.2 | M6-05 | `done` |
 | M6-10 | System V shared memory | M | Opus 5.5 | M6-03 | `ready` |
 
 **M7 — The OS**
@@ -1673,9 +1673,16 @@ Repo: K, P · Depends: M6-06, M6-07 · Model: Opus 5.5
   - **Kernel socket defects uncovered and fixed (`crates/kernel/src/net/{in_store.rs,mod.rs,regression_tests.rs}`):** rejected duplicate `bind`/`listen` over an actively listening TCP/Unix socket even when `SO_REUSEADDR` is set (`WithProcessesTestListener.test_multiple_bind`), bounded `InStoreEndpoint` stream buffers to 256 KiB with compaction and `POLLOUT` wakeups (`TestIgnoreEINTR.test_ignore`), and tagged `SCM_RIGHTS` ancillary queues with stream byte offsets so preceding plain `recv()` calls (such as Python 3.14's forkserver HMAC handshake) do not steal or discard descriptors.
 
 ### M6-09 · Shared mappings of host files `M`
-Repo: K · Depends: M6-05, M7-04 · Model: Fable 5.2
+Repo: K · Depends: M6-05 · Model: Fable 5.2
 - **Do:** Map a host-mounted file directly, with the never-shrink rule applied to the mapping.
 - **Done when:** two processes share a mapping of a host file.
+- **Outcome (2026-12-09):**
+  - **Done without M7-04.** The entry depended on capability handles; it was built on today's path-based `HostFs` instead. The host file is opened by path when it is mapped (`HostFs::open_mapping`, `BindTable::open_mapping`), off the kernel lock like every other bind operation. That one call is what M7-04 has to replace with the descriptor's own handle; until then a mapping made after the path was renamed away maps what the path names then.
+  - **`hostmem` (`shared.rs`, `reservation.rs`, `heal.rs`, `sys/{mod.rs,fault.rs,fault_none.rs}`, `access.rs`, `creator.rs`):** `SharedObject::from_file` makes a shared object of a host file, whose pages are marked `PERM_FILE` in the permission table. The never-shrink rule cannot hold for a file the host owns, so a process-wide `SIGBUS` handler (`sys/fault.rs`, the one new module with `unsafe`) puts a page of zeros under a fault if the thread is inside one of the crate's data accesses and the address is a readable page of a host file in a registered mapping; anything else goes to the handler installed before. The reservation maps the file again when the access ends (`heal.rs`), so no repair stays and none can be accumulated. `Reservation::host_may_touch` answers the engine's `LinearMemory::is_accessible`: it touches the host-file pages of the range and says no if one was past the end, so `memory.copy`, `memory.fill` and `memory.init` trap there instead of faulting in host code.
+  - **Kernel (`vfs/{host_fs.rs,host_fs_map.rs,bind_readdir.rs,async_op.rs}`, `mm/{shm.rs,shm_backing.rs,shm_host.rs}`, `syscall/{mm.rs,mm_shared_host.rs}`):** `mmap(MAP_SHARED)` of a bind-mounted regular file records a `VmaBacking::SharedObject` like a mapped tmpfs file, so `fork`, `mremap`, `mprotect`, `munmap` and futex keys needed no change. There is one object per host file per OS, found by `(st_dev, st_ino)`; it is charged nothing but its VMAs; a file first mapped read-only and then through a writable descriptor gets the writable handle in the same object. The never-shrink rule is a refusal: `StdHostFs::truncate` and `create_empty` (`ftruncate`, `truncate`, `O_TRUNC`) answer `ETXTBSY` for a file mapped in this host process, under one lock with the opening for a mapping (`host_fs_map.rs`). Where the file cannot be mapped (a host other than Linux and macOS, a `HostFs` that is not the host's, a provider without `adopt_host_file`) the old copy with writeback is used unchanged; `MAP_PRIVATE` stays a copy.
+  - **Why refuse instead of letting the mappers fault:** on macOS a file that shrinks while one thread stores to a mapping of it and another faults on the part cut off leaves the process stuck in the kernel, unkillable (`docs/arch.md` Appendix A, F2). A guest could do that to the host with three threads. Another host process still can; that is outside what the kernel controls.
+  - **Wasmtime fork (`patches/wasmtime-49.0.6-submilli.patch`, +3 −1 in `src/runtime/vm/sys/unix/signals.rs`):** the engine registers its trap handler for `SIGBUS` on Linux as it does on macOS, so a guest that touches a page past the end of a mapped file takes a trap. The process then dies of `SIGSEGV`, where Linux raises `SIGBUS`.
+  - **Verification:** `crates/hostmem/src/host_file_tests.rs` (8 tests: aliasing across reservations and the file itself, reads and writes past the end, truncation under a mapping, a change of access, the answer to the engine, slot reuse over 5,000 reservations, and on Linux a file cut and regrown under three accessing threads); `crates/kernel/src/{vfs/host_fs_map_tests.rs,mm/shm_host_tests.rs,syscall/mm_shared_host_tests.rs}` (8 engine-free tests: the never-shrink registry, one uncharged object per file, the writable upgrade, read-only descriptors and mounts, the fallback to a copy); `crates/vm/tests/shared_file_host.rs` (3 end-to-end tests on 2 vCPUs, also in the ThreadSanitizer job: two processes, one forked and one with its own `open`, share a 4 MiB host file through `pwrite`/`pread`, stores and 40,000 atomic increments under an 11 MiB budget, and the host reads the result from the file with no `msync`; `ETXTBSY` while mapped and truncation once unmapped; the kernel copying zeros out of a page past the end; a load and a bulk copy past the end each ending only the process that did it). By hand, with the published `python` 3.13 package on a bind mount: `mmap.mmap` shared between a forked child and a separately started process, and SQLite in WAL mode (its `-shm` file is such a mapping) written by four processes on 4 vCPUs and then read by the host's `sqlite3`. Run on macOS arm64. The Linux-only paths (the fork change, the handler on Linux, the concurrent truncation test) were compiled for Linux and are first run by CI.
 
 ### M6-10 · System V IPC and shared memory `M`
 Repo: K, P · Depends: M6-03 · Model: Opus 5.5
@@ -1705,7 +1712,7 @@ Repo: K · Depends: M7-01 · Model: Opus 5.5
 
 ### M7-04 · `HostFs` on capability handles `L`
 Repo: K · Depends: M6-04 · Model: Fable 5.2
-- **Do:** Implement host mounts on directory capabilities with real file handles, as one filesystem behind the VFS trait.
+- **Do:** Implement host mounts on directory capabilities with real file handles, as one filesystem behind the VFS trait. That includes the file a shared mapping maps (M6-09), which is opened by path today (`HostFs::open_mapping`).
 - **Done when:** the kernel contains no path-string host access.
 
 ### M7-05 · `HostNet` and policy `L`

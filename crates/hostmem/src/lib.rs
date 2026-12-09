@@ -6,7 +6,10 @@
 //! [`Reservation::unmap_shared`], changes page access with [`Reservation::protect`], and returns
 //! pages to the host with [`Reservation::decommit`]. A [`SharedObject`] is backed by `memfd_create`
 //! on Linux and by an unlinked file in a private directory on macOS, and enforces the never-shrink
-//! rule (`docs/arch.md` I10, §11.4, §11.6). A per-page permission table records the result, and
+//! rule (`docs/arch.md` I10, §11.4, §11.6). One made of a host file ([`SharedObject::from_file`])
+//! is the exception: the host can shrink it, so a reservation that maps one has faults past the
+//! file's end repaired while its own data accesses take them (`docs/arch.md` §11.5). A per-page
+//! permission table records the result, and
 //! [`Reservation::check_access`] is the check host code makes before it copies to or from guest
 //! memory. The table also records which pages the guest may execute ([`Reservation::set_exec`],
 //! [`Reservation::check_exec`]); that bit is guest metadata, never host protection.
@@ -31,6 +34,7 @@
 //!    | Module | What needs `unsafe` |
 //!    |---|---|
 //!    | `sys` (and its `unix`/`windows` backends) | the host virtual-memory calls |
+//!    | `sys::fault` | the `SIGBUS` handler that repairs a fault on a page of a host file |
 //!    | `backing` | viewing the table's bytes as `&[AtomicU8]`, plus race-tolerant atomic copies and word operations on the data range |
 //!    | `creator` (feature `wasmtime`) | the engine's `unsafe trait`s |
 //!
@@ -64,6 +68,7 @@ mod copy;
 #[allow(unsafe_code)]
 mod creator;
 mod error;
+mod heal;
 mod layout;
 mod limits;
 mod registry;
@@ -73,7 +78,7 @@ mod shared;
 mod sys;
 
 pub use access::{
-    Access, PERM_COMMITTED, PERM_EXEC, PERM_READ, PERM_SHARED, PERM_WRITE, PageState,
+    Access, PERM_COMMITTED, PERM_EXEC, PERM_FILE, PERM_READ, PERM_SHARED, PERM_WRITE, PageState,
 };
 #[cfg(feature = "wasmtime")]
 pub use creator::HostMemoryCreator;

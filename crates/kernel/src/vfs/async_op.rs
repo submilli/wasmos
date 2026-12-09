@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use wasmos_abi::Errno;
 use wasmos_abi::wire::{DirEntry, Flock, KStat};
 
+use super::host_fs::HostFileMapping;
 pub use super::resolve_scope::PathSeg;
 use crate::budget::BudgetGuard;
 use crate::event::{NetWakeQueue, WaitQueue};
@@ -160,6 +161,8 @@ pub enum HostFsResult {
         created: bool,
     },
     Unit,
+    /// A host file opened to be mapped shared, or `None` if it has to be copied instead.
+    Mapping(Option<HostFileMapping>),
     /// A two-path bind operation finished on these paths; `is_dir` if it moved a directory.
     PairDone { old: String, new: String, is_dir: bool },
 }

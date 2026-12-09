@@ -16,7 +16,7 @@ use crate::layout::is_aligned;
 use crate::sys::{SharedFile, host_page_size};
 
 pub(crate) struct SharedObjectInner {
-    file: Mutex<SharedFile>,
+    pub(crate) file: Mutex<SharedFile>,
     size: AtomicUsize,
     mapped_bytes: AtomicUsize,
 }
@@ -91,6 +91,62 @@ impl SharedObject {
         })
     }
 
+    /// Makes a shared object of a host file the caller opened: mapping it aliases the file's
+    /// own pages, so every mapping of the file, in this process or another, sees the same bytes
+    /// (`docs/arch.md` §11.5).
+    ///
+    /// The never-shrink rule cannot hold for it, since the host can truncate the file. So
+    /// [`Self::size`] is not the file's length but the largest offset a mapping may have, any
+    /// range below it can be mapped, and a page past the file's end is one whose touch faults:
+    /// a data access of this crate reads zeros there and its writes are lost, and anything
+    /// else (guest code) takes the fault. [`Self::grow`], [`Self::read_at`], [`Self::write_at`]
+    /// and [`Self::zero_range`] are for objects of our own and refuse this one.
+    ///
+    /// Fails with an [`std::io::ErrorKind::Unsupported`] host error where host files cannot be
+    /// mapped.
+    pub fn from_file(file: std::fs::File) -> Result<Self, HostMemError> {
+        let file = SharedFile::external(file).map_err(|source| HostMemError::Host {
+            op: "shm_adopt",
+            source,
+        })?;
+        let size = file.len();
+        Ok(Self {
+            inner: Arc::new(SharedObjectInner {
+                file: Mutex::new(file),
+                size: AtomicUsize::new(size),
+                mapped_bytes: AtomicUsize::new(0),
+            }),
+        })
+    }
+
+    /// Gives a host-file object another open handle of the same file, one opened for writing
+    /// when the first was not. Mappings made so far keep the handle they were made with.
+    pub fn replace_file(&self, file: std::fs::File) -> Result<(), HostMemError> {
+        let mut current = self.inner.file.lock().unwrap_or_else(PoisonError::into_inner);
+        if !current.is_external() {
+            return Err(HostMemError::InvalidSpec("only a host file's handle is replaced"));
+        }
+        *current = SharedFile::external(file).map_err(|source| HostMemError::Host {
+            op: "shm_adopt",
+            source,
+        })?;
+        Ok(())
+    }
+
+    /// Whether this object is a host file ([`Self::from_file`]).
+    #[must_use]
+    pub fn is_host_file(&self) -> bool {
+        self.lock_file().is_external()
+    }
+
+    fn own(&self) -> Result<MutexGuard<'_, SharedFile>, HostMemError> {
+        let file = self.lock_file();
+        if file.is_external() {
+            return Err(HostMemError::InvalidSpec("a host file is read and resized through the host"));
+        }
+        Ok(file)
+    }
+
     /// Current backing size in bytes (always a multiple of [`crate::host_page_size`]).
     #[must_use]
     pub fn size(&self) -> usize {
@@ -122,7 +178,7 @@ impl SharedObject {
     /// [`Self::size`] (`docs/arch.md` I10). `new_size` must be a multiple of
     /// [`crate::host_page_size`]. Growing to the current size is a no-op.
     pub fn grow(&self, new_size: usize) -> Result<(), HostMemError> {
-        let mut file = self.lock_file();
+        let mut file = self.own()?;
         let current = file.len();
         if new_size < current {
             return Err(HostMemError::CannotShrink {
@@ -145,7 +201,7 @@ impl SharedObject {
     /// Reads `[offset, offset + dst.len())` directly from this shared object's backing pages,
     /// staying coherent with every live [`crate::Reservation::map_shared`] alias.
     pub fn read_at(&self, offset: usize, dst: &mut [u8]) -> Result<(), HostMemError> {
-        let file = self.lock_file();
+        let file = self.own()?;
         let size = file.len();
         if offset.checked_add(dst.len()).is_none_or(|end| end > size) {
             return Err(HostMemError::ObjectOutOfRange {
@@ -166,7 +222,7 @@ impl SharedObject {
     /// Writes `src` directly into `[offset, offset + src.len())` of this shared object's backing
     /// pages, staying coherent with every live [`crate::Reservation::map_shared`] alias.
     pub fn write_at(&self, offset: usize, src: &[u8]) -> Result<(), HostMemError> {
-        let file = self.lock_file();
+        let file = self.own()?;
         let size = file.len();
         if offset.checked_add(src.len()).is_none_or(|end| end > size) {
             return Err(HostMemError::ObjectOutOfRange {
@@ -188,7 +244,7 @@ impl SharedObject {
     /// (used for logical truncation and sparse holes; `docs/arch.md` I10, §11.4).
     pub fn zero_range(&self, offset: usize, len: usize) -> Result<(), HostMemError> {
         const ZEROS: [u8; 16_384] = [0_u8; 16_384];
-        let file = self.lock_file();
+        let file = self.own()?;
         let size = file.len();
         if offset.checked_add(len).is_none_or(|end| end > size) {
             return Err(HostMemError::ObjectOutOfRange { offset, len, size });
@@ -223,20 +279,33 @@ impl SharedObject {
 }
 
 /// Disjoint page-index intervals `[start_page, end_page)` of one [`crate::Reservation`] that
-/// currently map a [`SharedObject`]. Held under the reservation's writer lock.
+/// currently map a [`SharedObject`], each with the object and the object offset of its first
+/// page. Held under the reservation's writer lock.
 #[derive(Default)]
 pub(crate) struct SharedMap {
-    ranges: BTreeMap<usize, (usize, Arc<SharedObjectInner>)>,
+    ranges: BTreeMap<usize, (usize, Arc<SharedObjectInner>, usize)>,
 }
 
 impl SharedMap {
-    /// Records `pages` (known to be non-empty and disjoint from existing entries) as mapping `obj`.
-    pub(crate) fn insert(&mut self, pages: Range<usize>, obj: Arc<SharedObjectInner>, page_size: usize) {
+    /// Records `pages` (known to be non-empty and disjoint from existing entries) as mapping
+    /// `obj` from `object_offset` on.
+    pub(crate) fn insert(
+        &mut self,
+        pages: Range<usize>,
+        obj: Arc<SharedObjectInner>,
+        object_offset: usize,
+        page_size: usize,
+    ) {
         if pages.is_empty() {
             return;
         }
         obj.add_mapped_bytes(pages.len().saturating_mul(page_size));
-        self.ranges.insert(pages.start, (pages.end, obj));
+        self.ranges.insert(pages.start, (pages.end, obj, object_offset));
+    }
+
+    /// Every recorded interval: its pages, its object and the object offset of its first page.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (Range<usize>, &Arc<SharedObjectInner>, usize)> {
+        self.ranges.iter().map(|(&s, (e, obj, off))| (s..*e, obj, *off))
     }
 
     /// Removes any sub-ranges overlapping `pages`, splitting partially unmapped intervals and
@@ -246,7 +315,7 @@ impl SharedMap {
             return;
         }
         let mut keys = Vec::new();
-        if let Some((&s, &(e, _))) = self.ranges.range(..=pages.start).next_back() {
+        if let Some((&s, &(e, _, _))) = self.ranges.range(..=pages.start).next_back() {
             if e > pages.start {
                 keys.push(s);
             }
@@ -257,7 +326,7 @@ impl SharedMap {
             }
         }
         for s in keys {
-            let Some((e, obj)) = self.ranges.remove(&s) else {
+            let Some((e, obj, off)) = self.ranges.remove(&s) else {
                 continue;
             };
             let overlap_start = s.max(pages.start);
@@ -265,17 +334,18 @@ impl SharedMap {
             let removed_pages = overlap_end.saturating_sub(overlap_start);
             obj.sub_mapped_bytes(removed_pages.saturating_mul(page_size));
             if s < pages.start {
-                self.ranges.insert(s, (pages.start, Arc::clone(&obj)));
+                self.ranges.insert(s, (pages.start, Arc::clone(&obj), off));
             }
             if e > pages.end {
-                self.ranges.insert(pages.end, (e, obj));
+                let skipped = pages.end.saturating_sub(s).saturating_mul(page_size);
+                self.ranges.insert(pages.end, (e, obj, off.saturating_add(skipped)));
             }
         }
     }
 
     /// Releases every recorded mapping when the owning [`crate::Reservation`] is dropped.
     pub(crate) fn clear_all(&mut self, page_size: usize) {
-        for (s, (e, obj)) in std::mem::take(&mut self.ranges) {
+        for (s, (e, obj, _)) in std::mem::take(&mut self.ranges) {
             let count = e.saturating_sub(s);
             obj.sub_mapped_bytes(count.saturating_mul(page_size));
         }

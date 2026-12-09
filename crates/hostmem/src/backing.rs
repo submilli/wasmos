@@ -3,14 +3,12 @@
 //! §11.3; `docs/arch-plan.md` M6-02).
 //!
 //! The table is one byte per page, encoded as in [`crate::access`]. Entries are [`AtomicU8`] so
-//! a reader on one thread and a writer on another never form a data race.
-//!
-//! `Backing` owns the [`Mapping`] and refuses every operation on the data range — `commit`,
-//! `protect`, `decommit`, `map_shared`, raw copies, and atomic word operations — that would
-//! overlap the table or leave the mapping. No `&[u8]` or `&mut [u8]` slice is ever formed over
-//! the data range: every data byte or word is accessed through `AtomicU*` operations so
-//! concurrent mutations across aliased shared mappings are free of Rust data-race UB and
-//! single-copy atomic at aligned 2-, 4-, and 8-byte widths.
+//! a reader on one thread and a writer on another never form a data race. `Backing` owns the
+//! [`Mapping`] and refuses every operation on the data range (`commit`, `protect`, `decommit`,
+//! `map_shared`, raw copies, atomic word operations) that would overlap the table or leave the
+//! mapping. No `&[u8]` or `&mut [u8]` is ever formed over the data range: every byte or word
+//! goes through `AtomicU*`, so concurrent changes through aliased shared mappings are no data
+//! race and are atomic at aligned 2, 4 and 8 bytes.
 
 use std::io;
 use std::ops::Range;
@@ -20,7 +18,7 @@ use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::access::Access;
 use crate::layout::is_aligned;
-use crate::sys::{Mapping, SharedFile};
+use crate::sys::{FaultSlot, Mapping, SharedFile};
 
 const ALIGN_U16: usize = align_of::<AtomicU16>();
 const ALIGN_U32: usize = align_of::<AtomicU32>();
@@ -108,11 +106,7 @@ impl Backing {
         }
         let mapping = Mapping::reserve(total)?;
         mapping.commit(0, table_bytes, Access::ReadWrite)?;
-        Ok(Self {
-            mapping,
-            table_len,
-            table_bytes,
-        })
+        Ok(Self { mapping, table_len, table_bytes })
     }
 
     fn entries(&self) -> &[AtomicU8] {
@@ -157,6 +151,19 @@ impl Backing {
         for e in self.slice(pages) {
             e.store(f(e.load(Ordering::Relaxed)), Ordering::Relaxed);
         }
+    }
+
+    /// Has faults on this mapping's pages of host files repaired (`sys::fault`); the pages the
+    /// table describes start at `data_offset`.
+    pub(crate) fn watch_faults(&self, data_offset: usize, page_size: usize) -> io::Result<()> {
+        // SAFETY: `new` committed the table read-write, no operation reaches below
+        // `table_bytes` to take that away, and it is only ever read through `entries`.
+        unsafe { self.mapping.watch_faults(self.table_len, data_offset, page_size) }.map(|_| ())
+    }
+
+    /// The registration [`Self::watch_faults`] made, if any.
+    pub(crate) fn faults(&self) -> Option<&FaultSlot> {
+        self.mapping.faults()
     }
 
     /// Pointer to `offset` bytes into the mapping (clamped to its end).

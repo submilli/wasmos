@@ -1050,3 +1050,18 @@ index b335db1cca8c9000ecccd3c8e1244449be714aae..90a861bbbd5d39578eda2f11847406bf
              // This does technically affect compilation but modules with/without
              // trap information can be loaded into engines with the opposite
              // setting just fine (it's just a section in the compiled file and
+diff --git a/src/runtime/vm/sys/unix/signals.rs b/src/runtime/vm/sys/unix/signals.rs
+index 4f80189..5a6985d 100644
+--- a/src/runtime/vm/sys/unix/signals.rs
++++ b/src/runtime/vm/sys/unix/signals.rs
+@@ -83,7 +83,9 @@ fn foreach_handler(mut f: impl FnMut(*mut libc::sigaction, i32)) {
+ 
+     // Sometimes we need to handle SIGBUS too:
+     // - On Darwin, guard page accesses are raised as SIGBUS.
+-    if cfg!(target_vendor = "apple") || cfg!(target_os = "freebsd") {
++    // - On Linux, an embedder's linear memory may map a file, and an access past the end of
++    //   the file is raised as SIGBUS.
++    if cfg!(target_vendor = "apple") || cfg!(target_os = "freebsd") || cfg!(target_os = "linux") {
+         f(&raw mut PREV_SIGBUS, libc::SIGBUS);
+     }
+ 

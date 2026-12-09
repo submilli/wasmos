@@ -12,6 +12,8 @@ const UNSAFE_ALLOWED: &[&str] = &[
     "crates/cwasm/src/lib.rs",
     "crates/hostmem/src/backing.rs",
     "crates/hostmem/src/creator.rs",
+    "crates/hostmem/src/sys/fault.rs",
+    "crates/hostmem/src/sys/fault_none.rs",
     "crates/hostmem/src/sys/mod.rs",
     "crates/hostmem/src/sys/probe.rs",
     "crates/hostmem/src/sys/unix.rs",
@@ -265,11 +267,13 @@ fn bulk_memory_operations_are_fault_safe_and_active_data_is_refused() {
         "an inlined copy must be able to trap on a linear memory"
     );
 
-    // The answer comes from the permission table.
+    // The answer comes from the permission table, and for a page of a host file from the file.
     let creator = read_text(&root.join("crates/hostmem/src/creator.rs"));
+    let heal = read_text(&root.join("crates/hostmem/src/heal.rs"));
     assert!(
         creator.contains("fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {")
-            && creator.contains("self.reservation.check_access(offset, len, required).is_ok()"),
+            && creator.contains("self.reservation.host_may_touch(offset, len, required)")
+            && heal.matches("if self.check_access(offset, len, required).is_err() {").count() == 2,
         "FlatMemory must answer the engine from the reservation's permission table"
     );
 

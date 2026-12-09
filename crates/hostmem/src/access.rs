@@ -8,6 +8,10 @@ pub const PERM_WRITE: u8 = 0b0000_0010;
 /// set without [`PERM_READ`]. It is guest metadata only: the host never maps a page of a linear
 /// memory executable, so no host protection backs it and [`Access`] does not include it.
 pub const PERM_EXEC: u8 = 0b0000_0100;
+/// Table bit: the shared page maps a host file ([`crate::SharedObject::from_file`]), which can
+/// end before the page does (`docs/arch.md` §11.5). Only set with [`PERM_SHARED`]. Like
+/// [`PERM_EXEC`] it is no part of [`PageState`]: it says what a host fault on the page means.
+pub const PERM_FILE: u8 = 0b0010_0000;
 /// Table bit: the page aliases a [`crate::SharedObject`] (`docs/arch.md` §11.1). Mutually
 /// exclusive with [`PERM_COMMITTED`].
 pub const PERM_SHARED: u8 = 0b0100_0000;
@@ -129,6 +133,10 @@ mod tests {
         assert_eq!(PageState::from_entry(rx), PageState::Committed(Access::Read));
         let srx = PERM_SHARED | PERM_READ | PERM_EXEC;
         assert_eq!(PageState::from_entry(srx), PageState::Shared(Access::Read));
+        // Nor is the host-file bit: such a page is a shared page with its access.
+        let file = PERM_SHARED | PERM_FILE | PERM_READ | PERM_WRITE;
+        assert_eq!(PageState::from_entry(file), PageState::Shared(Access::ReadWrite));
+        assert_eq!(Access::ReadWrite.bits() & PERM_FILE, 0);
         assert_eq!(Access::ReadWrite.bits() & PERM_EXEC, 0);
     }
 

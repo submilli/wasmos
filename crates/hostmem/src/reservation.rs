@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::access::{
-    Access, PERM_COMMITTED, PERM_EXEC, PERM_READ, PERM_SHARED, PERM_WRITE, PageState,
+    Access, PERM_COMMITTED, PERM_EXEC, PERM_FILE, PERM_READ, PERM_SHARED, PERM_WRITE, PageState,
 };
 use crate::backing::Backing;
 use crate::error::HostMemError;
@@ -20,6 +20,8 @@ use crate::sys::host_page_size;
 
 const ACCESS_BITS: u8 = PERM_READ | PERM_WRITE | PERM_EXEC;
 const OCCUPIED_BITS: u8 = PERM_COMMITTED | PERM_SHARED;
+/// What a page is, which a change of its access keeps.
+const KIND_BITS: u8 = OCCUPIED_BITS | PERM_FILE;
 
 /// A reserved range of host address space with per-page commit/shared state and protection.
 ///
@@ -207,6 +209,11 @@ impl Reservation {
     /// multiple of [`crate::host_page_size`], `[object_offset, object_offset + len)` must lie
     /// within [`SharedObject::size`], and every page in `[offset, offset + len)` must currently
     /// be [`PageState::Reserved`].
+    ///
+    /// For a host file ([`SharedObject::from_file`]) the range may reach past the file's end,
+    /// now or later. From its first such mapping on, this reservation has the faults its own
+    /// data accesses take there repaired; the call fails with a host error where that is not
+    /// possible.
     pub fn map_shared(
         &self,
         offset: usize,
@@ -245,6 +252,14 @@ impl Reservation {
         if pages.is_empty() {
             return Ok(());
         }
+        let kind = if file.is_external() {
+            self.backing
+                .watch_faults(self.layout.data_offset, self.layout.page_size)
+                .map_err(host_err("watch_faults"))?;
+            PERM_FILE
+        } else {
+            0
+        };
         let at = self.layout.mapping_offset(offset);
         if let Err(source) = self.backing.map_shared(at, len, &file, object_offset, access) {
             let _ = self.backing.decommit(at, len);
@@ -254,9 +269,9 @@ impl Reservation {
             });
         }
         drop(file);
-        let entry = PageState::Shared(access).to_entry();
+        let entry = PageState::Shared(access).to_entry() | kind;
         self.backing.update(pages.clone(), |_| entry);
-        shared_map.insert(pages.clone(), object.clone_inner(), self.layout.page_size);
+        shared_map.insert(pages.clone(), object.clone_inner(), object_offset, self.layout.page_size);
         self.committed_high_water_pages
             .fetch_max(pages.end, Ordering::Release);
         self.shared_pages.fetch_add(pages.len(), Ordering::Release);
@@ -300,13 +315,13 @@ impl Reservation {
         // Drop what the new level removes before the host does, then record what it adds once
         // the host has granted it, preserving each page's private-vs-shared kind.
         let keep_exec = if access == Access::None { 0 } else { PERM_EXEC };
-        let keep = OCCUPIED_BITS | access.bits() | keep_exec;
+        let keep = KIND_BITS | access.bits() | keep_exec;
         self.backing.update(pages.clone(), |e| e & keep);
         self.backing
             .protect(self.layout.mapping_offset(offset), len, access)
             .map_err(host_err("protect"))?;
         self.backing
-            .update(pages, |e| (e & (OCCUPIED_BITS | keep_exec)) | access.bits());
+            .update(pages, |e| (e & (KIND_BITS | keep_exec)) | access.bits());
         Ok(())
     }
 
@@ -444,7 +459,7 @@ impl Reservation {
         self.writer.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_writer(&self) -> RwLockWriteGuard<'_, SharedMap> {
+    pub(crate) fn lock_writer(&self) -> RwLockWriteGuard<'_, SharedMap> {
         self.writer.write().unwrap_or_else(PoisonError::into_inner)
     }
 }

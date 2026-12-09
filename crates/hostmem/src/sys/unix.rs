@@ -233,6 +233,12 @@ pub(super) fn create_shm() -> io::Result<SharedHandle> {
     }
 }
 
+/// A host file opened by the caller, as the backing of a shared object.
+#[allow(clippy::unnecessary_wraps)]
+pub(super) fn adopt_file(file: File) -> io::Result<SharedHandle> {
+    Ok(SharedHandle(file))
+}
+
 pub(super) fn grow_shm(handle: &SharedHandle, len: usize) -> io::Result<()> {
     let off = libc::off_t::try_from(len).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidInput, "shared object size overflows off_t")

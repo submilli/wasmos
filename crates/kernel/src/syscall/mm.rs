@@ -18,6 +18,8 @@
 mod mm_ops;
 #[path = "mm_shared.rs"]
 mod mm_shared;
+#[path = "mm_shared_host.rs"]
+mod mm_shared_host;
 
 use wasmos_abi::linux::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, MAP_SHARED_VALIDATE,
@@ -28,11 +30,10 @@ use wasmos_abi::{Errno, PAGE_SIZE};
 pub use self::mm_ops::{sys_madvise, sys_mprotect, sys_mremap, sys_msync};
 pub(crate) use self::mm_ops::{back_new_mapping, ensure_flat_capacity, mm_charge_outcome};
 use self::mm_ops::{mirror, resolve_mmap_file_backing};
-use super::fs_async::{AsyncFsStep, lookup_or_pinned_ofd, poll_pending_fs_op, run_host_fs_op};
+use super::fs_async::{AsyncFsStep, poll_pending_fs_op, run_host_fs_op};
 use super::seam::{SyscallBlockState, SyscallControl, SyscallCtx, SyscallOutcome};
 use super::small_pages::Around;
 use crate::budget::VMA_METADATA_BYTES;
-use crate::fd::{OpenFileKind, VfsFileTarget};
 use crate::mem::PagePerm;
 pub use crate::mm::{
     BindMmapTeardownPlan, flush_shared_mmaps_range_mem, take_bind_shared_mmap_teardown,
@@ -305,19 +306,11 @@ pub(super) fn mmap_pages(
     let is_shared = matches!(flags & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE);
     let is_shared_anon = (flags & MAP_ANONYMOUS) != 0 && is_shared;
     if is_shared && (flags & MAP_ANONYMOUS) == 0 {
-        if let Ok((_, OpenFileKind::VfsFile { target: VfsFileTarget::Inode { ino, .. }, .. }, status_flags)) =
-            lookup_or_pinned_ofd(ctx.kernel, ctx.tid, fd)
+        // Never with `around`: a shared mapping is whole kernel pages in every process.
+        if let Some(out) =
+            mm_shared_host::sys_mmap_shared_file(ctx, addr, len, prot, flags, fd, offset)
         {
-            return mm_shared::sys_mmap_shared_tmpfs(
-                ctx,
-                addr,
-                len,
-                prot,
-                flags,
-                ino,
-                offset,
-                status_flags,
-            );
+            return out;
         }
     }
     match ctx.kernel.active_proc() {

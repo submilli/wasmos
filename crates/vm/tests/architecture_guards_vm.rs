@@ -191,6 +191,8 @@ fn wasmtime_patch_matches_arch_15_and_vm_uses_sync_limiter_and_thread_pool() {
         "src/runtime/vm/memory.rs",
         "src/runtime/vm/memory/shared_memory.rs",
         "src/runtime/vm/memory/shared_memory_disabled.rs",
+        // `SIGBUS` is a trap on Linux too: a page past the end of a mapped host file (§15).
+        "src/runtime/vm/sys/unix/signals.rs",
         "src/runtime/vm/traphandlers.rs",
     ];
     assert_eq!(

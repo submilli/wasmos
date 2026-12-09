@@ -8,10 +8,13 @@ use std::path::{Path, PathBuf};
 
 use wasmos_abi::Errno;
 
+pub use self::map::{HostFileId, HostFileMapping, MappedFile};
 pub use super::bind::{BindMount, ResolvedBind, resolve_in_bind};
 
 #[path = "host_fs_io.rs"]
 mod io;
+#[path = "host_fs_map.rs"]
+mod map;
 #[path = "host_fs_mode.rs"]
 mod mode;
 use super::overlay::RenameMode;
@@ -131,6 +134,15 @@ pub trait HostFs: Send + Sync {
     fn open_read(&self, _path: &Path) -> Result<Option<Box<dyn HostFile>>, Errno> {
         Ok(None)
     }
+    /// Opens the regular file at `path` so that a shared mapping can map the file itself,
+    /// for writing too if `writable`. From then until the returned
+    /// [`HostFileMapping::pin`] is dropped, [`Self::truncate`] and [`Self::create_empty`]
+    /// refuse to make the file shorter (`ETXTBSY`; `docs/arch.md` I10, §11.5). `None` where
+    /// that cannot be done (not a regular file, or a backend without host files), and the
+    /// mapping is then a copy of the file.
+    fn open_mapping(&self, _path: &Path, _writable: bool) -> Result<Option<HostFileMapping>, Errno> {
+        Ok(None)
+    }
     /// Opens `path` for writing so callers may drop namespace locks before blocking I/O.
     fn open_write(&self, _path: &Path, _append: bool) -> Result<Option<Box<dyn HostFile>>, Errno> {
         Ok(None)
@@ -213,8 +225,8 @@ impl HostFs for StdHostFs {
     fn create_empty(&self, path: &Path) -> Result<(), Errno> {
         reject_final_symlink(path)?;
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        mode::overriding(path, 0o200, || opts.open(path)).map(drop)
+        opts.write(true).create(true).truncate(false);
+        map::set_len(&mode::overriding(path, 0o200, || opts.open(path))?, 0)
     }
 
     fn mkdir(&self, path: &Path, mode: u32) -> Result<(), Errno> {
@@ -310,9 +322,11 @@ impl HostFs for StdHostFs {
         reject_final_symlink(path)?;
         let mut opts = fs::OpenOptions::new();
         opts.write(true);
-        mode::overriding(path, 0o200, || opts.open(path))?
-            .set_len(length)
-            .map_err(io_to_errno)
+        map::set_len(&mode::overriding(path, 0o200, || opts.open(path))?, length)
+    }
+
+    fn open_mapping(&self, path: &Path, writable: bool) -> Result<Option<HostFileMapping>, Errno> {
+        map::open(path, writable)
     }
 
     fn unlink(&self, path: &Path, remove_dir: bool) -> Result<(), Errno> {

@@ -75,7 +75,7 @@ Reviewers should be able to check a change against these.
 | I7 | **Everything a guest can make the host allocate is charged to the OS budget or bounded by a fixed limit.** |
 | I8 | **Host memory does not grow with the number of processes an OS has ever run.** Process exit and exec return everything. |
 | I9 | **`unsafe` exists only in the `hostmem` crate and in the Wasmtime fork.** |
-| I10 | **Host objects that back guest mappings never shrink while mapped.** A host fault in host code is fatal, so it must be unreachable. |
+| I10 | **Host objects that back guest mappings never shrink while mapped.** A host fault in host code is fatal, so it must be unreachable. A mapped host file is the one such object the kernel does not own: the kernel never makes it shorter, and `hostmem` survives the fault if something else does ([11.5](#115-files)). |
 | I11 | **The ABI has one source of truth**: the `abi` crate in this repository. |
 | I12 | **Time and entropy come from providers** chosen by the embedder, never from ambient host calls in the kernel. |
 
@@ -404,6 +404,7 @@ The OS budget is charged for everything a guest can make the host hold (I7):
 |---|---|
 | Private mappings with any access (anonymous, file copies, stack, heap, image) | when mapped or made accessible; released on `munmap`, when the host pages are returned. Pages set to `PROT_NONE` keep what they hold, as on Linux, so they stay charged until they are unmapped or dropped with `MADV_DONTNEED` |
 | Shared objects (`shm`, shared anonymous memory, mapped tmpfs files) | once, to the object, at creation or growth |
+| Shared mappings of host files | their VMA and nothing else: the pages are the host's page cache of a file the host owns, as a bind-mounted file's content is charged to no one ([11.5](#115-files)) |
 | tmpfs file content, pipe and socket buffers | as they grow; buffers are bounded per object |
 | Kernel objects (processes, threads, fds, inodes, VMAs, epoll entries, queued signals) | a fixed estimate per object |
 | Per-thread fiber stack and per-process VM overhead | a fixed estimate per thread and process |
@@ -1005,6 +1006,7 @@ A **shared object** is a kernel object backed by a host memory object. Sources:
 - `memfd_create`;
 - `MAP_SHARED | MAP_ANONYMOUS`;
 - `MAP_SHARED` of a tmpfs file;
+- `MAP_SHARED` of a file on a host bind mount, where the host memory object is the file itself ([11.5](#115-files));
 - System V segments, if needed.
 
 Mapping an object into a process makes the host map the object's pages over a range of that process's linear memory. A second process mapping the same object gets the same physical pages at its own address. Two processes in two Stores, on two host threads, incrementing one aliased word with atomic instructions lose no updates **[S1]**.
@@ -1017,11 +1019,12 @@ The one crate allowed `unsafe` (I9). It:
 
 - reserves each process's address space and commits, protects and returns pages;
 - maps and unmaps shared objects inside a reservation, after checking the range against its own registry;
-- provides race-tolerant copies and atomic word operations on guest memory.
+- provides race-tolerant copies and atomic word operations on guest memory;
+- keeps its own accesses alive on a page of a host file that the file no longer reaches ([11.5](#115-files)).
 
 Its surface is small, it has no knowledge of kernel policy, and every entry point validates that the range lies inside a live reservation it created.
 
-- `unsafe` is denied crate-wide and re-allowed module by module: the host calls, the view of the permission table, and the engine's memory-creator traits. Range arithmetic and the page-state logic are safe code. The rules are in the crate's top-level documentation and are checked by the architecture guards.
+- `unsafe` is denied crate-wide and re-allowed module by module: the host calls, the fault handler for pages of host files, the view of the permission table, and the engine's memory-creator traits. Range arithmetic and the page-state logic are safe code. The rules are in the crate's top-level documentation and are checked by the architecture guards.
 - The public API is safe. It takes offsets into a reservation, never pointers.
 - One thing the type system cannot express: taking access away from a range is memory-safe in itself, but host code that touches the range afterwards without checking the table takes a fatal host fault. This is why kernel code reaches guest memory only through `GuestMem` ([5.3](#53-guestmem)).
 - The engine glue is an optional feature of the crate, so the rest builds and is tested without Wasmtime.
@@ -1037,7 +1040,7 @@ Once two processes share pages and run on two vCPUs, guest memory can change dur
 
 | Rule | Reason |
 |---|---|
-| A host backing object never shrinks while it is mapped (I10). Guest-visible truncation is logical; the truncated tail reads as zeros. | Access beyond the end of a host object raises `SIGBUS`. Linux has no trap path for that, and inside host code it is fatal. |
+| A host backing object never shrinks while it is mapped (I10). For an object the kernel owns, guest-visible truncation is logical; the truncated tail reads as zeros. A mapped host file cannot be truncated logically, so making it shorter is refused ([11.5](#115-files)). | Access beyond the end of a host object raises `SIGBUS`. Inside host code that is fatal. |
 | Shared mappings are aligned to the host page size. Kernel-chosen addresses always are. A `MAP_FIXED` request that is not aligned fails. | Aliasing works on host pages; 16 KiB on Apple Silicon. |
 | An object is charged to the budget once, at creation or growth, not per mapping. | It is one set of pages. |
 | A shared mapping stays shared across `fork`. `exec` and exit unmap. | POSIX. |
@@ -1048,7 +1051,18 @@ Once two processes share pages and run on two vCPUs, guest memory can change dur
 - tmpfs files are inodes. A file's content becomes a shared object the first time it is mapped `MAP_SHARED`; `read` and `write` then operate on the same pages, so the mapping and file I/O stay coherent.
 - This requires the VFS to identify files by inode rather than by path. That change also fixes file descriptors that break on rename.
 - `msync` is a no-op for tmpfs.
-- Shared mappings of host-mounted files map the host file directly. They come after everything else here.
+- A shared mapping of a file on a host bind mount maps the host file itself. The kernel opens the file when it is mapped and records one shared object per host file, found by the host's `(st_dev, st_ino)`: every process of the OS that maps the file, through whichever name or descriptor, gets the same pages and the same futex keys, and so does everything else on the host that maps or reads the file. A descriptor opened read-only gets a mapping that cannot be made writable. `fork`, `mremap`, `mprotect` and `munmap` treat the mapping as they treat a mapped tmpfs file. `msync` is a no-op: the pages are the host's page cache, and the host writes them back.
+- The file is the host's, so the kernel does not own its length and cannot truncate it logically. The rule for it is:
+
+  | Case | What happens |
+  |---|---|
+  | A guest shrinks a file that is mapped in this host process (`ftruncate`, `truncate`, `open` with `O_TRUNC`) | refused with `ETXTBSY`. Growing it is allowed. The check and the truncation are under one lock with the opening for a mapping |
+  | A mapping reaches past the end of the file, which Linux allows | guest code that touches a page the file does not reach takes a fault, and its process ends as with any fault (`SIGSEGV`, where Linux raises `SIGBUS`). The engine's bulk copies ask `hostmem` first, which touches the pages and answers no, so they end the same way ([6.2](#62-page-protection)) |
+  | The kernel reads or writes such a page for a guest (a `write` from it, a `read` into it) | it reads zeros, and what it writes is lost: `hostmem` has a `SIGBUS` handler that puts a page of zeros under a fault of one of its own accesses and maps the file again when the access is over. The handler acts only on a thread that is inside such an access, at an address the permission table records as a page of a host file; anything else goes to the handler that was there before |
+  | Something outside this host process truncates the file | the same two rows. The kernel cannot prevent it |
+
+- A private mapping of a host file stays an eager copy. So does a shared one where the file cannot be mapped: on a host other than Linux and macOS, or behind a `HostFs` that is not the host's filesystem. The copy is written back on `msync`, `munmap` and exit, and does not hold the file's length.
+- Known limits. The file is opened by path, like every operation on a bind-mounted descriptor today, so a mapping made after the path was renamed away maps what the path names then; capability handles (M7-04) replace the path with the descriptor's own handle. On macOS, a file that shrinks while one thread stores to a mapping of it and another faults on the part cut off can leave the process stuck in the host kernel **[F2]**; refusing to shrink a mapped file is what keeps a guest from doing that, and it remains possible for another host process. A bulk copy that was told yes is not protected if another host process then cuts the file under it.
 
 ### 11.6 Platforms
 
@@ -1056,6 +1070,8 @@ Once two processes share pages and run on two vCPUs, guest memory can change dur
 |---|---|
 | Linux | `memfd_create` |
 | macOS | an unlinked file in a private directory, because POSIX shm objects cannot be resized after the first `ftruncate` |
+
+A host file is mapped directly on Linux and macOS ([11.5](#115-files)). On Linux a fault past the end of a mapped file reaches the engine as `SIGBUS`, which the fork makes a trap like `SIGSEGV` ([section 15](#15-wasmtime-integration)); on macOS the engine's Mach exception handler already covers it.
 
 ## 12. The OS
 
@@ -1241,6 +1257,7 @@ WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not
 | Growing memory and tables from a synchronous host function | removed; the address space no longer grows through Wasmtime |
 | Honouring the custom memory creator for host-created memories | added; `hostmem` owns the mappings, and commits nothing in a process memory ([6.2](#62-page-protection)) |
 | Fault-safe `memory.copy`, `memory.fill`, `memory.init`, in host calls and in inlined copies: `LinearMemory::is_accessible`, asked by the `memory_copy` and `memory_fill` builtins, which now return a trap flag; trapping loads and stores in the inline expansion | added; required for enforced page protection ([6.2](#62-page-protection)) |
+| Handling `SIGBUS` in compiled code on Linux as on macOS (one condition in the signal handler registration) | added; a guest that touches a page past the end of a mapped host file takes a trap, not the host process ([11.5](#115-files)) |
 | Calling `__submilli_signal_poll` from the cold slow path of the epoch check when requested on the Store | added; delivers handled signals into compute loops with zero fast-path overhead ([10.1](#101-delivery-runs-inside-wasm)) |
 | Compiling a module whose function bodies are supplied as Cranelift IR by the embedder instead of being translated from the code section: `CodeBuilder::compile_module_with_foreign_code` and the `ForeignFunctionSource` trait | added; how `linux/riscv64` executables are compiled ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)). The fork gains no knowledge of RISC-V |
 | Letting such a function answer a requested signal poll itself: `ForeignFunctionSource::takes_signal_poll`, `ForeignCx::entry_poll` and `ForeignCx::loop_header_with_poll`. The epoch check then branches to a block of the function instead of calling `__submilli_signal_poll` | added; how a signal reaches a RISC-V compute loop, whose registers only the function itself can store ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) |
@@ -1289,9 +1306,11 @@ Experiments E1–E9 are in `spikes/arch-exp` and were run on macOS arm64 (16 KiB
 | P1 | What do the v2 loop poll and the indirect-call gate cost? | `spikes/poll-gate-cost`, on existing binaries rewritten to add them; extra instructions executed. Poll with the flag in memory: busybox +15.1% (worst +24.7%), Python +1.5%. Flag at a fixed address: +6.6% (worst +12.2%). Flag in an imported Wasm global: +6.0% and +0.6%. Flag in a global the module defines: +3.8% and +0.7%. Engine safepoint (chosen in M0-20): busybox −4.5% (worst +0.4%), Python +0.6%; re-measured on v2 packages in M5-09 (`tests/bench/signal_poll.py`): instructions +1.8% and +0.7% on arm64, CPU time +3.5% (worst +18.4%) and +7.9% on Linux x86-64. Gate: +1.2% (worst +9.4%) and +2.2%. Time overhead was about two thirds of these, measured under load. |
 | P2 | What does a gate cost on one indirect call? | `postlink/0.1.0/tests/gate-cost.sh` in the toolchain repository: a loop of calls through a pointer to a function that adds one, under Wasmtime 49 on Apple silicon, counted per iteration. Without the gate 27.9 instructions and 4.3 cycles; with it 53.0 and 7.4. A gate whose table branch is a plain call and not a tail call costs the same: 54.0 and 7.0. |
 | P3 | What would `--dyncall-may-fork` cost real programs? | `postlink --dyncall-report` on BusyBox 1.37 (static), bash 5.3 and CPython 3.13, built from the packages recipes with the 0.1 compiler, the v2 libc and the M0-12 `postlink`. Instrumented functions without and with the flag: 335 and 1,075 of 1,867; 1,816 and 1,816 of 2,349; 5,615 and 5,618 of 6,431. Code section from the linker, without the flag, with it: 0.64, 0.70, 1.13 MB; 1.19, 2.15, 2.15 MB; 3.27, 6.79, 6.79 MB. |
+| F1 | Can host code survive a touch past the end of a mapped file? | macOS arm64: a `SIGBUS` handler that maps an anonymous page over the faulting page and returns lets the access go on; pages it did not touch follow the file when it grows again. `si_code` is not reliable there. `crates/hostmem/src/host_file_tests.rs` is the same in the product. |
+| F2 | Is a file that shrinks under a mapping safe on macOS? | No. Three threads, one cutting and regrowing the file with `ftruncate`, one storing to the mapping, one reading the part cut off (recovering from `SIGBUS` with `siglongjmp`): the process stops in the kernel within seconds and cannot be killed. Without stores, or with stores only to a part that is never cut and no reads of the part that is, it runs to the end; so does a file that only grows. macOS 26.4, APFS. |
 | S1 | Does host page aliasing work across Stores? | `spikes/shm-alias`, test T1: two Stores with private memories and one aliased object; atomic increments from two host threads lose no updates. |
 
-Not yet verified on Linux: E2 and E9 were run on macOS only. The source shows the same trap path for `SIGSEGV` on Linux, and that Linux has no handler for `SIGBUS` at all.
+Not yet verified on Linux: E2, E9, F1 and F2 were run on macOS only. The source shows the same trap path for `SIGSEGV` on Linux, and that upstream Linux has no handler for `SIGBUS` at all, which is why the fork adds one ([section 15](#15-wasmtime-integration)).
 
 ## Appendix B: Parallel threads are not part of this architecture
 

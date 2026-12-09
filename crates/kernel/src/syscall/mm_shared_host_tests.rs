@@ -1,0 +1,177 @@
+//! Engine-free tests of `mmap(MAP_SHARED)` on a bind-mounted file (`docs/arch.md` I10, §6.3,
+//! §11.5; `docs/arch-plan.md` M6-09), on a real temporary host directory.
+//!
+//! No engine means no host mapping, so the provider here hands out an in-memory object that
+//! holds what the file held when it was first mapped. That is enough for what the kernel
+//! decides: which path serves a mapping, one object per host file, what is charged, who may
+//! write, and that a mapped file does not shrink. The pages being the file's own is tested
+//! end to end in `crates/vm/tests/shared_file_host.rs`.
+
+#![allow(clippy::panic)]
+#![cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+
+use std::fs::File;
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use wasmos_abi::linux::{
+    AT_FDCWD, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PROT_READ,
+    PROT_WRITE,
+};
+use wasmos_abi::{Errno, PAGE_SIZE};
+
+use super::super::{sys_mmap, sys_mprotect, sys_munmap};
+use crate::budget::{DEFAULT_MAX_VMAS_PER_OS, VMA_METADATA_BYTES};
+use crate::mem::GuestMem;
+use crate::mm::{
+    InMemorySharedBacking, SharedMemProvider, SharedObjectBacking, SharedObjectTable, VmaBacking,
+};
+use crate::oom::OomPolicy;
+use crate::syscall::fs::{sys_ftruncate, sys_openat};
+use crate::syscall::harness::SyscallHarness;
+use crate::syscall::io::sys_pwrite64;
+use crate::syscall::seam::SyscallOutcome;
+
+const P: u64 = PAGE_SIZE;
+const RW: i32 = PROT_READ | PROT_WRITE;
+
+/// Stands in for the host: an object of 8 pages holding the file's bytes.
+struct Snapshot;
+
+impl SharedMemProvider for Snapshot {
+    fn create(&self, size: u64) -> Result<Arc<dyn SharedObjectBacking>, Errno> {
+        Ok(Arc::new(InMemorySharedBacking::new(size)?))
+    }
+
+    fn adopt_host_file(&self, mut file: File) -> Result<Arc<dyn SharedObjectBacking>, Errno> {
+        let backing = InMemorySharedBacking::new(8 * P)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|_| Errno::Eio)?;
+        backing.write_at(0, &bytes)?;
+        Ok(Arc::new(backing))
+    }
+}
+
+/// A harness with a fresh host directory at `/mnt` and, if `maps`, a host that maps files.
+fn harness(tag: &str, maps: bool) -> (SyscallHarness, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("wasmos-mmhost-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(std::fs::create_dir_all(&dir).is_ok());
+    let mut h =
+        SyscallHarness::with_budget_config(16 << 20, OomPolicy::KillOs, DEFAULT_MAX_VMAS_PER_OS, true);
+    h.kernel.vfs.add_bind_mount("/mnt", dir.clone(), false);
+    h.kernel.vfs.add_bind_mount("/ro", dir.clone(), true);
+    if maps {
+        h.kernel.shm = SharedObjectTable::new(Arc::new(Snapshot));
+    }
+    (h, dir)
+}
+
+fn open(h: &mut SyscallHarness, path: &str, flags: i32) -> SyscallOutcome {
+    let p = h.alloc_cstr(path);
+    h.call(|c| sys_openat(c, AT_FDCWD, p, flags, 0o644))
+}
+
+fn fd(out: SyscallOutcome) -> i32 {
+    match out {
+        SyscallOutcome::Done(n) if n >= 0 => i32::try_from(n).unwrap_or(-1),
+        other => panic!("expected a descriptor, got {other:?}"),
+    }
+}
+
+fn addr(out: SyscallOutcome) -> u64 {
+    match out {
+        SyscallOutcome::Done(n) if n >= 0 => u64::try_from(n).unwrap_or(0),
+        other => panic!("expected an address, got {other:?}"),
+    }
+}
+
+/// The id of the shared object mapped at `at`, and whether the mapping may be made writable.
+fn object_at(h: &SyscallHarness, at: u64) -> Option<(u64, bool)> {
+    let proc = h.kernel.active_proc().ok()?;
+    match &proc.mm.vma_at(at)?.backing {
+        VmaBacking::SharedObject { object, writable, .. } => Some((object.id(), *writable)),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_shared_mapping_of_a_bind_mounted_file_is_one_uncharged_object_that_holds_the_file() {
+    let (mut h, dir) = harness("one", true);
+    std::fs::write(dir.join("f"), b"host bytes").unwrap_or_else(|e| panic!("write: {e}"));
+    std::fs::hard_link(dir.join("f"), dir.join("g")).unwrap_or_else(|e| panic!("link: {e}"));
+    let rw = fd(open(&mut h, "/mnt/f", O_RDWR));
+    let ro = fd(open(&mut h, "/mnt/g", O_RDONLY));
+
+    let used = h.kernel.budget.used();
+    let a = addr(h.call(|c| sys_mmap(c, 0, 2 * P, RW, MAP_SHARED, rw, 0)));
+    let b = addr(h.call(|c| sys_mmap(c, 0, P, PROT_READ, MAP_SHARED, ro, 0)));
+    assert_eq!(h.mem.read_bytes(a, 10), Ok(b"host bytes".to_vec()));
+    let (first, second) = (object_at(&h, a), object_at(&h, b));
+    assert!(first.is_some_and(|(_, writable)| writable));
+    assert!(second.is_some_and(|(_, writable)| !writable), "a read-only descriptor stays read-only");
+    assert_eq!(first.map(|o| o.0), second.map(|o| o.0), "two names of one file map one object");
+    assert_eq!(h.kernel.shm.host_files_mapped(), 1);
+    assert_eq!(h.mem.write_bytes(a, b"HOST"), Ok(()));
+    assert_eq!(h.mem.read_bytes(b, 10), Ok(b"HOST bytes".to_vec()), "and so share their pages");
+    assert_eq!(
+        h.kernel.budget.used().saturating_sub(used),
+        2 * VMA_METADATA_BYTES,
+        "a mapping is charged its VMA; the pages are the host's"
+    );
+    assert_eq!(h.call(|c| sys_mprotect(c, b, P, RW)), SyscallOutcome::err(Errno::Eacces));
+    assert_eq!(h.call(|c| sys_mmap(c, 0, P, RW, MAP_SHARED, ro, 0)), SyscallOutcome::err(Errno::Eacces));
+
+    // Mapped, the file does not get shorter, by any name; it may grow.
+    assert_eq!(h.call(|c| sys_ftruncate(c, rw, 4)), SyscallOutcome::err(Errno::Etxtbsy));
+    assert_eq!(open(&mut h, "/mnt/g", O_WRONLY | O_TRUNC), SyscallOutcome::err(Errno::Etxtbsy));
+    assert_eq!(h.call(|c| sys_ftruncate(c, rw, 2 * P)), SyscallOutcome::ok(0));
+    assert_eq!(std::fs::metadata(dir.join("f")).map(|m| m.len()).ok(), Some(2 * P));
+
+    assert_eq!(h.call(|c| sys_munmap(c, a, 2 * P)), SyscallOutcome::ok(0));
+    assert_eq!(h.call(|c| sys_ftruncate(c, rw, 4)), SyscallOutcome::err(Errno::Etxtbsy), "one mapping is left");
+    assert_eq!(h.call(|c| sys_munmap(c, b, P)), SyscallOutcome::ok(0));
+    assert_eq!(h.kernel.shm.host_files_mapped(), 0);
+    assert_eq!(h.kernel.budget.used(), used);
+    assert_eq!(h.call(|c| sys_ftruncate(c, rw, 4)), SyscallOutcome::ok(0));
+    assert_eq!(std::fs::read(dir.join("f")).ok(), Some(b"host".to_vec()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_read_only_mount_maps_the_file_read_only() {
+    let (mut h, dir) = harness("ro", true);
+    std::fs::write(dir.join("f"), b"sealed").unwrap_or_else(|e| panic!("write: {e}"));
+    let ro = fd(open(&mut h, "/ro/f", O_RDONLY));
+    let a = addr(h.call(|c| sys_mmap(c, 0, P, PROT_READ, MAP_SHARED, ro, 0)));
+    assert_eq!(h.mem.read_bytes(a, 6), Ok(b"sealed".to_vec()));
+    assert!(object_at(&h, a).is_some_and(|(_, writable)| !writable));
+    assert_eq!(h.call(|c| sys_mprotect(c, a, P, RW)), SyscallOutcome::err(Errno::Eacces));
+    assert_eq!(open(&mut h, "/ro/f", O_RDWR), SyscallOutcome::err(Errno::Erofs));
+    // The mount being read-only does not let the file shrink under the mapping either.
+    let rw = fd(open(&mut h, "/mnt/f", O_RDWR));
+    assert_eq!(h.call(|c| sys_ftruncate(c, rw, 1)), SyscallOutcome::err(Errno::Etxtbsy));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_private_mapping_and_a_host_that_cannot_map_files_get_a_copy_as_before() {
+    for maps in [true, false] {
+        let (mut h, dir) = harness(if maps { "copy-private" } else { "copy-host" }, maps);
+        let rw = fd(open(&mut h, "/mnt/f", O_CREAT | O_RDWR));
+        let buf = h.alloc(16);
+        assert_eq!(h.mem.write_bytes(buf, b"file data"), Ok(()));
+        assert_eq!(h.call(|c| sys_pwrite64(c, rw, buf, 9, 0)), SyscallOutcome::ok(9));
+        let flags = if maps { MAP_PRIVATE } else { MAP_SHARED };
+        let a = addr(h.call(|c| sys_mmap(c, 0, P, RW, flags, rw, 0)));
+        assert_eq!(h.mem.read_bytes(a, 9), Ok(b"file data".to_vec()));
+        let is_copy = h.kernel.active_proc().ok().and_then(|p| p.mm.vma_at(a).map(|v| matches!(v.backing, VmaBacking::File { .. })));
+        assert_eq!(is_copy, Some(true), "maps = {maps}");
+        assert_eq!(h.kernel.shm.host_files_mapped(), 0);
+        // A copy does not hold the file: it can be cut while mapped, as it always could.
+        assert_eq!(h.call(|c| sys_ftruncate(c, rw, 4)), SyscallOutcome::ok(0));
+        assert_eq!(std::fs::read(dir.join("f")).ok(), Some(b"file".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

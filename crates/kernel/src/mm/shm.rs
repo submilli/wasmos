@@ -10,50 +10,23 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "shm_backing.rs"]
+mod shm_backing;
+#[path = "shm_host.rs"]
+mod shm_host;
 #[path = "shm_mem.rs"]
 mod shm_mem;
 
-use std::any::Any;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wasmos_abi::Errno;
 
+pub use self::shm_backing::{SharedMemProvider, SharedObjectBacking};
 pub use self::shm_mem::{InMemorySharedBacking, InMemorySharedProvider};
 use super::{MmChargeError, is_page_aligned};
 use crate::budget::{BudgetGuard, MemoryBudget};
-
-/// Opaque host-backed shared memory object created by a [`SharedMemProvider`]
-/// (`docs/arch.md` §11.1, §11.2, §11.4, §11.5).
-///
-/// Implementations must enforce Invariant I10: [`Self::grow`] must never shrink the backing.
-pub trait SharedObjectBacking: Send + Sync + fmt::Debug {
-    /// Current backing length in bytes (always a multiple of the guest/host page size).
-    fn size(&self) -> u64;
-
-    /// Monotonically grows the backing to `new_size` bytes (zero-filled). Refuses shrinking.
-    fn grow(&self, new_size: u64) -> Result<(), Errno>;
-
-    /// Reads `[offset, offset + dst.len())` directly from the backing pages (coherent with aliases).
-    fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), Errno>;
-
-    /// Writes `src` directly into `[offset, offset + src.len())` of the backing pages.
-    fn write_at(&self, offset: u64, src: &[u8]) -> Result<(), Errno>;
-
-    /// Zeroes `[offset, offset + len)` in the backing pages without shrinking it.
-    fn zero_range(&self, offset: u64, len: u64) -> Result<(), Errno>;
-
-    /// Downcast hook allowing the VM layer (`ProcMem`) to recover `wasmos_hostmem::SharedObject`
-    /// without `wasmos-kernel` depending on `wasmos-hostmem`.
-    fn as_any(&self) -> &(dyn Any + Send + Sync);
-}
-
-/// Capability trait creating host-backed [`SharedObjectBacking`]s (`docs/arch.md` I4, §11.1).
-pub trait SharedMemProvider: Send + Sync {
-    /// Creates a zero-filled shared backing object of `size` bytes.
-    fn create(&self, size: u64) -> Result<Arc<dyn SharedObjectBacking>, Errno>;
-}
 
 /// Failure returned when creating or growing a [`SharedMemObject`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,6 +318,7 @@ pub struct SharedObjectTable {
     provider: Arc<dyn SharedMemProvider>,
     next_id: AtomicU64,
     live_bytes: Arc<AtomicU64>,
+    host_files: shm_host::HostFiles,
 }
 
 impl Default for SharedObjectTable {
@@ -371,6 +345,7 @@ impl SharedObjectTable {
             provider,
             next_id: AtomicU64::new(1),
             live_bytes: Arc::new(AtomicU64::new(0)),
+            host_files: shm_host::HostFiles::default(),
         }
     }
 

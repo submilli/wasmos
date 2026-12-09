@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::any::Any;
+use std::fs::File;
 use std::io::ErrorKind;
 use std::sync::Arc;
 
@@ -64,6 +65,10 @@ impl SharedObjectBacking for HostSharedBacking {
         self.0.zero_range(off, count).map_err(|e| shm_errno(&e))
     }
 
+    fn replace_file(&self, file: File) -> Result<(), Errno> {
+        self.0.replace_file(file).map_err(|e| shm_errno(&e))
+    }
+
     fn as_any(&self) -> &(dyn Any + Send + Sync) {
         self
     }
@@ -78,6 +83,14 @@ impl SharedMemProvider for HostSharedMemProvider {
     fn create(&self, size: u64) -> Result<Arc<dyn SharedObjectBacking>, Errno> {
         let len = usize::try_from(size).map_err(|_| Errno::Enomem)?;
         let obj = SharedObject::new(len).map_err(|e| shm_errno(&e))?;
+        Ok(Arc::new(HostSharedBacking(obj)))
+    }
+
+    /// A host file is a [`SharedObject`] too: mapping it maps the file's own pages, and
+    /// `wasmos-hostmem` lets no data access of ours fault on a page past the file's end
+    /// (`docs/arch.md` §11.5). `ENOSYS` on a host where that cannot be done.
+    fn adopt_host_file(&self, file: File) -> Result<Arc<dyn SharedObjectBacking>, Errno> {
+        let obj = SharedObject::from_file(file).map_err(|e| shm_errno(&e))?;
         Ok(Arc::new(HostSharedBacking(obj)))
     }
 }

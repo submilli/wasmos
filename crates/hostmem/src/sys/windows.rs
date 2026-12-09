@@ -114,6 +114,10 @@ pub(super) fn create_shm() -> io::Result<SharedHandle> {
     Err(shm_unsupported())
 }
 
+pub(super) fn adopt_file(_file: std::fs::File) -> io::Result<SharedHandle> {
+    Err(shm_unsupported())
+}
+
 pub(super) fn grow_shm(_handle: &SharedHandle, _len: usize) -> io::Result<()> {
     Err(shm_unsupported())
 }

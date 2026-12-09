@@ -213,7 +213,8 @@ impl ReservedMemory {
 // - A page that becomes accessible reads as zeros until something is written to it, because
 //   `Reservation::commit` yields zero-filled pages.
 // - `is_accessible` never says yes for a byte the host would fault on: it is the permission
-//   table's answer, and the table records no more access than the host grants.
+//   table's answer, and the table records no more access than the host grants. A page of a
+//   host file is touched first, so that one past the end of its file gets a no.
 //
 // Under `CommitPolicy::Owner`, and under either policy once the holder of the reservation has
 // removed access through the registry, pages inside `[0, byte_size)` may be inaccessible. That
@@ -242,7 +243,7 @@ unsafe impl LinearMemory for ReservedMemory {
 
     fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {
         let required = if write { Access::ReadWrite } else { Access::Read };
-        self.reservation.check_access(offset, len, required).is_ok()
+        self.reservation.host_may_touch(offset, len, required)
     }
 }
 
