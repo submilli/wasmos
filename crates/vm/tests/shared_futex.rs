@@ -406,6 +406,10 @@ mod unix_tests {
     /// Two processes on 2 vCPUs (child relocated with `mremap(MREMAP_FIXED)`): proves
     /// `FUTEX_WAIT | FUTEX_PRIVATE_FLAG` is isolated from parent's shared `FUTEX_WAKE` (`-ETIMEDOUT`),
     /// and cross-process `FUTEX_CMP_REQUEUE` moves the child from `cond` (`+0`) to `mtx` (`+64`).
+    ///
+    /// The private wait is on a word of its own (`+16`), and that word's shared key is what the
+    /// parent wakes meanwhile: a wake of `cond` could take the child off the queue the requeue
+    /// is about to look in, and the parent would then retry the requeue for ever.
     #[test]
     fn process_shared_private_isolation_and_requeue_on_two_vcpus() {
         let mut p = WasmProg::new()
@@ -428,13 +432,15 @@ mod unix_tests {
             p.local_set(map);
             p.store_local_i64_at(slot_map, map);
             emit_i32_atomic_store_const(p, map, 0, 7);
+            emit_i32_atomic_store_const(p, map, 16, 7);
         });
 
         p.in_child(fork_res, |p| {
             let cmap = emit_mremap_shift(p, slot_map, 6);
             emit_i32_atomic_store_const(p, cmap, 8, 1);
             let r1 = p.local_i64();
-            emit_futex(p, cmap, linux::FUTEX_WAIT | linux::FUTEX_PRIVATE_FLAG, 7, Arg::I64(ts_buf), Arg::I64(0), 0);
+            let cprivate = emit_add_off(p, cmap, 16);
+            emit_futex(p, cprivate, linux::FUTEX_WAIT | linux::FUTEX_PRIVATE_FLAG, 7, Arg::I64(ts_buf), Arg::I64(0), 0);
             p.local_set(r1);
             p.local_get(cmap);
             p.local_get(r1);
@@ -449,13 +455,14 @@ mod unix_tests {
         p.load_i64_at(slot_map);
         p.local_set(pmap);
         let pmtx = emit_add_off(&mut p, pmap, 64);
+        let pprivate = emit_add_off(&mut p, pmap, 16);
 
         emit_spin_i32_ne(&mut p, pmap, 8, 1);
         let stray = p.local_i64();
         p.i64_const(0);
         p.local_set(stray);
         p.raw(&[0x03, 0x40]);
-        emit_futex(&mut p, pmap, linux::FUTEX_WAKE, 1, Arg::I64(0), Arg::I64(0), 0);
+        emit_futex(&mut p, pprivate, linux::FUTEX_WAKE, 1, Arg::I64(0), Arg::I64(0), 0);
         p.local_get(stray);
         p.raw(&[0x7c]);
         p.local_set(stray);
