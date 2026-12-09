@@ -538,6 +538,8 @@ jobs:
           cargo -Zbuild-std test --target x86_64-unknown-linux-gnu -p wasmos-hostmem --features wasmtime --lib --tests -- \
             --skip atomic_operations_past_the_end_of_the_file
 
+      # One test is skipped: its guest takes a memory fault, and the engine's signal handler
+      # allocates the trap's backtrace, which the sanitizer reports as a signal-unsafe call.
       - name: Run multi-vCPU VM & concurrency suites under ThreadSanitizer
         run: |
           cargo -Zbuild-std test --target x86_64-unknown-linux-gnu -p wasmos-vm --lib \
@@ -560,7 +562,8 @@ jobs:
             --test thread_cancel_stress \
             --test concurrency_pipelines \
             --test concurrency_kill_exit_wait \
-            --test concurrency_stress
+            --test concurrency_stress -- \
+            --skip touching_a_page_past_the_end_of_the_file
 
   kernel:
     name: Build, lint, test & conformance (${{ matrix.target }})
