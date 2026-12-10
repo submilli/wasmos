@@ -49,7 +49,7 @@ fn run_4vcpus(base: BaseImage, argv: &[&str], memory_max: u64) -> RunOutput {
     let (out, leak) = test_runtime().block_on(async {
         let handle = start_os(&host, cfg).await;
         let leak = LeakCheck::of(&handle);
-        (handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}")), leak)
+        (handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}")), leak)
     });
     assert_eq!(leak.budget.used(), 0, "MemoryBudget leaked");
     assert_eq!(host.live_address_spaces(), 0, "hostmem reservation leaked");

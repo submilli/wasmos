@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::Notify;
-use wasmos_kernel::oom::OomDiagnosis;
 use wasmos_kernel::sched::{ProcRunState, ThreadState, VmSchedHook};
 use wasmos_kernel::state::KernelState;
 
@@ -26,6 +25,9 @@ use crate::metrics::ParkedVcpuGuard;
 use crate::os::Os;
 use crate::process_vm::ProcessVm;
 pub(crate) use crate::teardown::{VcpuTaskGuard, VcpuTracker};
+
+#[path = "run_queue_outcome.rs"]
+mod outcome;
 
 /// Explicit scheduling state of a [`ProcessVm`] owned by an [`Os`] (`docs/arch.md` §4.2;
 /// `docs/arch-plan.md` M2-02).
@@ -186,24 +188,10 @@ impl OsRunQueue {
         (queued, max_q, g.running.len(), g.parked.len())
     }
 
-    /// Returns the run outcome once the main process has exited, OOM-killed, or deadlocked.
+    /// Returns the run outcome once the main process has exited or the OS was ended for it.
     #[must_use]
     pub(crate) fn outcome(&self) -> Option<OsOutcome> {
         self.lock_inner().outcome.clone()
-    }
-
-    /// Marks the OS terminated by `OomPolicy::KillOs`, recording `diag` as the outcome and waking
-    /// every vCPU and OS event task (`docs/arch.md` §6.4).
-    pub(crate) fn mark_oom_killed(&self, diag: OomDiagnosis) {
-        {
-            let mut g = self.lock_inner();
-            g.stopped = true;
-            if !matches!(g.outcome, Some(OsOutcome::OomKilled(_))) {
-                g.outcome = Some(OsOutcome::OomKilled(Box::new(diag)));
-            }
-            self.stopped.store(true, Ordering::Release);
-        }
-        self.wake_all_tasks();
     }
 
     #[must_use]
@@ -215,9 +203,7 @@ impl OsRunQueue {
         let mut g = self.lock_inner();
         if !g.stopped {
             g.stopped = true;
-            if g.outcome.is_none() {
-                g.outcome = Some(OsOutcome::Deadlocked);
-            }
+            g.record(OsOutcome::Deadlocked);
             self.stopped.store(true, Ordering::Release);
         }
     }
@@ -371,9 +357,7 @@ impl OsRunQueue {
             let stray = g.queued.remove(&pid).or_else(|| g.parked.remove(&pid));
             if let Some(outcome) = main_outcome {
                 g.stopped = true;
-                if g.outcome.is_none() {
-                    g.outcome = Some(outcome);
-                }
+                g.record(outcome);
                 self.stopped.store(true, Ordering::Release);
                 (stray, true, false)
             } else {

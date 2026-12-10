@@ -206,7 +206,7 @@ fn run_with_dyncall_depth_at_gate(
             }
             panic!("timed out waiting for guest at TTY gate");
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
         observer.join().unwrap_or_else(|_| panic!("observer panicked"));
         res
     });

@@ -272,7 +272,7 @@ fn engine_safepoint_interrupts_call_free_infinite_loop_static_and_imported() -> 
     let (out, budget) = run_async(async {
         let handle = host.create_os(cfg)?.start().await?;
         let budget = Arc::clone(handle.budget());
-        Ok::<_, KernelError>((handle.wait().await?, budget))
+        Ok::<_, KernelError>((handle.wait().await, budget))
     })
     .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
     assert_eq!(out.exit_code, 0);

@@ -41,6 +41,7 @@ mod unix_tests {
             let out = tokio::time::timeout(Duration::from_secs(30), handle.wait())
                 .await
                 .unwrap_or_else(|_| panic!("{name} timed out"))
+                .unless_faulted()
                 .unwrap_or_else(|e| panic!("wait({name}) failed: {e:?}"));
             (out, leak)
         })

@@ -1118,12 +1118,12 @@ let os = host.create_os(OsConfig {
 
 let handle = os.start().await?;           // boots the main process
 handle.send_signal(SIGTERM)?;             // also: resize, console input, stats, events
-let outcome = handle.wait().await?;
+let outcome = handle.wait().await.outcome;
 ```
 
-`create_os` checks the configuration and builds the kernel state: the filesystem, the budget, the console. Nothing runs yet and no host directory has been opened. `start` mounts the host directories, finds the command in the OS's own filesystem as `execve` would (a path, or a name on `PATH`; a script by its `#!` line), loads it as the main process and hands the OS to the Host's worker pool. A command that cannot be loaded is an error of `start`, and the OS is gone. An `Os` is used once: `start` consumes it. `os.run()` is `start` and `wait` in one call, and `os.inspect()` loads the command without running it and reports how it was built.
+`create_os` checks the configuration and builds the kernel state: the filesystem, the budget, the console. A configuration no OS can run with is `KernelError::InvalidConfig`, as is a `HostConfig` no Host can. Nothing runs yet and no host directory has been opened. `start` mounts the host directories, finds the command in the OS's own filesystem as `execve` would (a path, or a name on `PATH`; a script by its `#!` line), loads it as the main process and hands the OS to the Host's worker pool. A command that cannot be loaded is an error of `start`, and the OS is gone. An `Os` is used once: `start` consumes it. `os.run()` is `start` and `wait` in one call, and `os.inspect()` loads the command without running it and reports how it was built.
 
-The `OsHandle` is the embedder's end of a running OS. It gives everything the `Os` does (signals, console input, resize, the kernel state for inspection, `state()`), and other tasks hold the same `Os` through `handle.os()`. `wait` returns when the OS has ended, with its outcome. Dropping the handle, or the future of `wait`, kills the OS and returns only after its threads have stopped and every process's Store and mappings are gone. What is left is the kernel's own state (its tables, the files of its filesystem and what those charge), which goes with the last reference to the `Os`: when the handle held the only one, the budget is at zero when the drop returns.
+The `OsHandle` is the embedder's end of a running OS. It gives everything the `Os` does (signals, console input, resize, the kernel state for inspection, `state()`), and other tasks hold the same `Os` through `handle.os()`. `wait` returns when the OS has ended, with its outcome ([12.3](#123-outcomes)) and output; it cannot fail. `kill()` ends the OS at once: every process is killed and the outcome is `Shutdown`. Dropping the handle, or the future of `wait`, kills the OS and returns only after its threads have stopped and every process's Store and mappings are gone. What is left is the kernel's own state (its tables, the files of its filesystem and what those charge), which goes with the last reference to the `Os`: when the handle held the only one, the budget is at zero when the drop returns.
 
 States: created → running → shutting down → ended (`Os::state`). Shutdown sends `SIGTERM` to the main process ([12.4](#124-pid-1)), waits a grace period, then kills every process.
 
@@ -1139,6 +1139,8 @@ An OS ends with exactly one outcome, that of its main process: pid 1, or pid 2 u
 | `Deadlocked` | no thread can ever run again | 125 |
 | `Faulted(reason)` | kernel bug or host failure inside this OS | 125 |
 | `Shutdown` | the embedder stopped it | 143 |
+
+The type is `OsOutcome` (`crates/vm/src/error.rs`), the code is `OsOutcome::exit_code`, and `wasmos run` exits with it, saying on stderr why the OS ended when the code alone does not (`crates/cli/src/commands.rs`). The first outcome recorded is the OS's, so `kill` after the main process exited, or a deadlock found while it is being killed, changes nothing, with two exceptions. `OomKilled` replaces any other: a charge over the limit ends the OS however it was ending (§6.4). `Faulted` replaces everything, `OomKilled` too, because whatever the OS did after a kernel bug cannot be trusted: the run's output is kept as far as it got (`RunOutput::unless_faulted` is the output of a run that did not fault). A kernel bug while the main process is being loaded, before the OS runs, is an error of `start` instead (`KernelError::Bug`), like a command that cannot be found.
 
 ### 12.4 PID 1
 

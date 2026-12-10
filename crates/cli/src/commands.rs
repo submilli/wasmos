@@ -13,7 +13,7 @@ use wasmos_kernel::net::{NetworkConfig, NetworkMode, PortMapping};
 use wasmos_kernel::tty::WinSize;
 use wasmos_oci::{ImageStore, OciRuntimeConfig};
 use wasmos_vm::{
-    host_mapping_shortfall, Console, Host, KernelError, OsConfig, OsOutcome, VmInputEvent,
+    host_mapping_shortfall, Console, Host, OsConfig, OsOutcome, VmInputEvent,
     DEFAULT_MODULE_CACHE_BYTES,
 };
 
@@ -266,7 +266,7 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     let result = match os.start().await {
         Ok(handle) => {
             signals.attach(handle.os());
-            handle.wait().await.map_err(KernelError::from)
+            Ok(handle.wait().await)
         }
         Err(e) => Err(e),
     };
@@ -294,16 +294,27 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     for refusal in &out.fork_refusals {
         let _ = writeln!(io::stderr(), "{refusal}");
     }
-    match &out.outcome {
-        OsOutcome::Deadlocked => {
-            let _ = writeln!(io::stderr(), "wasmos: OS deadlocked");
-        }
-        OsOutcome::OomKilled(diag) => {
-            let _ = writeln!(io::stderr(), "wasmos: {diag}");
-        }
-        OsOutcome::Exited(_) | OsOutcome::Signaled(_) => {}
+    if let Some(note) = outcome_note(&out.outcome) {
+        let _ = writeln!(io::stderr(), "wasmos: {note}");
     }
-    Ok(u8::try_from(out.exit_code.clamp(0, 255)).unwrap_or(1))
+    Ok(exit_status(&out.outcome))
+}
+
+/// What `wasmos run` says on stderr about how the OS ended, when the command's own exit status
+/// does not tell it (`docs/arch.md` §12.3).
+pub(crate) fn outcome_note(outcome: &OsOutcome) -> Option<String> {
+    match outcome {
+        OsOutcome::Exited(_) | OsOutcome::Signaled(_) | OsOutcome::Shutdown => None,
+        OsOutcome::Deadlocked => Some("OS deadlocked".to_string()),
+        OsOutcome::OomKilled(diag) => Some(diag.to_string()),
+        OsOutcome::Faulted(reason) => Some(format!("OS faulted: {reason}")),
+    }
+}
+
+/// The exit status of `wasmos run` for an OS that ended with `outcome` (`docs/arch.md` §12.3).
+/// A host exit status is one byte; an outcome's code outside it is a failure of `wasmos`.
+pub(crate) fn exit_status(outcome: &OsOutcome) -> u8 {
+    u8::try_from(outcome.exit_code()).unwrap_or(1)
 }
 
 pub(crate) fn cmd_images(store: &ImageStore) -> Result<u8, String> {
@@ -363,3 +374,7 @@ pub(crate) fn cmd_tag(store: &ImageStore, src: &str, dst: &str) -> Result<u8, St
     store.tag(src, dst)?;
     Ok(0)
 }
+
+#[cfg(test)]
+#[path = "commands_tests.rs"]
+mod tests;

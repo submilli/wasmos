@@ -41,7 +41,7 @@ mod unix_tests {
             tokio::time::timeout(Duration::from_secs(30), async {
                 let handle = start_os(&host, cfg).await;
                 let budget = Arc::clone(handle.budget());
-                (handle.wait().await, budget)
+                (handle.wait().await.unless_faulted(), budget)
             })
             .await
             .unwrap_or_else(|_| panic!("{name} timed out"))

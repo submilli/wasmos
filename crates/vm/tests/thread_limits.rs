@@ -69,7 +69,7 @@ fn run_on_os(os: Os) -> RunOutput {
     test_runtime().block_on(async {
         let handle = os.start().await.unwrap_or_else(|e| panic!("start: {e:?}"));
         let leak = LeakCheck::of(&handle);
-        let out = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
+        let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
         assert_clean(&host, &leak);
         out
     })
@@ -404,7 +404,7 @@ fn host_fiber_stack_setting_is_validated_charged_and_released() {
     let zero_pids = OsConfig { memory_max: 16 << 20, pids_max: 0, ..OsConfig::default() };
     assert!(matches!(
         new_host().create_os(config_for(&tiny, "/bin/t", zero_pids)),
-        Err(KernelError::Guest(_))
+        Err(KernelError::InvalidConfig(_))
     ));
 
     // 1. Live budget inspection: default Host uses DEFAULT_FIBER_STACK_SIZE; explicit 2 MiB Host
@@ -459,7 +459,7 @@ fn host_fiber_stack_setting_is_validated_charged_and_released() {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         });
-        let out = handle.wait().await.unwrap_or_else(|e| panic!("{e:?}"));
+        let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(out.outcome, OsOutcome::Exited(0));
         (obs.await.unwrap_or_else(|e| panic!("obs: {e}")), leak)
     });

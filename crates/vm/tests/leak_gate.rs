@@ -381,7 +381,7 @@ fn run_leak_gate(
                 collected
             });
 
-            let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
+            let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
             let collected = observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
             (res, collected, budget)
         })

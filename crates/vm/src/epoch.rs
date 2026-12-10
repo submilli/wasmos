@@ -19,11 +19,10 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use wasmos_abi::Errno;
 use wasmos_kernel::signal::delivery::publish_pending_mem;
 use wasmtime::Engine;
 
-use crate::error::{GuestFault, KernelBug, KernelError};
+use crate::error::{KernelBug, KernelError};
 use crate::host::Host;
 use crate::memory::with_os_kernel_and_mem;
 use crate::os::Os;
@@ -75,11 +74,8 @@ pub fn slice_ticks_to_duration(slice_ticks: u64, tick_interval: Duration) -> Dur
 /// Validates a configured per-OS `slice_ticks` value (`1..=MAX_SLICE_TICKS`).
 pub(crate) fn validate_slice_ticks(slice_ticks: u64) -> Result<(), KernelError> {
     if slice_ticks == 0 || slice_ticks > MAX_SLICE_TICKS {
-        return Err(KernelError::Guest(GuestFault::invalid_binary(
-            Errno::Einval,
-            format!(
-                "OS slice length ({slice_ticks} ticks) must be within 1..={MAX_SLICE_TICKS}"
-            ),
+        return Err(KernelError::invalid_config(format!(
+            "OS slice length ({slice_ticks} ticks) must be within 1..={MAX_SLICE_TICKS}"
         )));
     }
     Ok(())

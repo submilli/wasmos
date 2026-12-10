@@ -220,7 +220,7 @@ fn static_fork_creates_one_new_store_zero_parent_instances_and_preserves_mutated
                 let _ = in_tx.send(VmInputEvent::Eof);
             });
 
-            let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
+            let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
             observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
             (res, budget)
         })
@@ -339,7 +339,7 @@ fn static_parent_survives_10050_sequential_forks_without_creating_parent_instanc
                 let _ = in_tx.send(VmInputEvent::Eof);
             });
 
-            let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
+            let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
             observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
             (res, budget)
         })

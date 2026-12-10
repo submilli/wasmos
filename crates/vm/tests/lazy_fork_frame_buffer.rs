@@ -413,7 +413,7 @@ fn process_start_and_thread_creation_map_no_frame_buffer_until_first_fork() {
             let _ = in_tx.send(VmInputEvent::Input(b"4\n".to_vec()));
             let _ = in_tx.send(VmInputEvent::Eof);
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait failed: {e:?}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait failed: {e:?}"));
         obs.await.unwrap_or_else(|e| panic!("observer join: {e}"));
         (res, budget)
     });

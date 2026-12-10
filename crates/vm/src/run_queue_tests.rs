@@ -250,7 +250,7 @@ fn embedder_sigstop_on_parked_timer_child_wakes_vcpus_into_deadlock_immediately(
                 }
                 assert!(matches!(os.send_signal_to_pid(2, SIGSTOP), Ok(true)));
             });
-            let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+            let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
             stopper.await.unwrap_or_else(|e| panic!("stopper: {e}"));
             res
         })
@@ -467,7 +467,7 @@ fn os_run_queue_maintains_partition_invariants_under_four_thread_contention() {
             let _ = in_tx.send(VmInputEvent::Input(b"abcdef\n".to_vec()));
             let _ = in_tx.send(VmInputEvent::Eof);
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         exerciser.await.unwrap_or_else(|e| panic!("exerciser: {e}"));
         (res, budget)
     });

@@ -200,7 +200,7 @@ Last updated: 2026-12-10. This is the only place status is recorded.
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
 | M7-01 | OS API | M | Fable 5.2 | M2-03 | `done` |
-| M7-02 | Outcomes | S | Opus 5.5 | M7-01 | `ready` |
+| M7-02 | Outcomes | S | Opus 5.5 | M7-01 | `done` |
 | M7-03 | Clock and entropy providers | S | Opus 5.5 | M7-01 | `ready` |
 | M7-04 | `HostFs` on capability handles | L | Fable 5.2 | M6-04 | `ready` |
 | M7-05 | `HostNet` and policy | L | Fable 5.2 | M2-05 | `ready` |
@@ -1724,6 +1724,14 @@ Repo: K · Depends: M2-03 · Model: Fable 5.2
 Repo: K · Depends: M7-01 · Model: Opus 5.5
 - **Do:** Implement the outcome type and the CLI exit-code mapping.
 - **Done when:** each outcome has a test.
+- **Outcome (2026-12-10):**
+  - **The type (`crates/vm/src/error.rs`; `docs/arch.md` §12.3):** `OsOutcome` has the six outcomes of the table: `Exited`, `Signaled`, `OomKilled`, `Deadlocked`, and new `Faulted(reason)` and `Shutdown`. `OsOutcome::exit_code` gives each its code, with the constants `FAULTED_EXIT_CODE` (125) and `SHUTDOWN_EXIT_CODE` (143) next to `DEADLOCK_EXIT_CODE` and `OOM_KILLED_EXIT_CODE`.
+  - **`wait` cannot fail.** `OsHandle::wait` returns `RunOutput`, not `Result<RunOutput, KernelBug>`: a kernel bug in a running OS (a vCPU task's error or panic, a poisoned kernel lock, the supervisor task's panic) is the outcome `Faulted`, with the output the run had produced up to it. `Faulted` replaces any other outcome; `RunOutput::unless_faulted` gives a caller that cannot use a faulted run's output the `Result` back. A kernel bug while the main process is loaded is still an error of `start`.
+  - **`Os::kill`** (`os_handle.rs`) ends the OS at once with `Shutdown`: the run queue stops, every vCPU is interrupted, and the teardown kills every process. An outcome already recorded stays, so a kill after the main process exited keeps its status, and an OS killed before it starts ends as soon as it does. This is the last step of M7-08's shutdown sequence, which adds the `SIGTERM` and the grace period before it. The rule for which outcome stays is one function now, `OsRunQueueInner::record` (`run_queue_outcome.rs`), where three places each had their own.
+  - **A bad configuration is `KernelError::InvalidConfig`**, not `GuestFault::InvalidBinary` with `EINVAL`: `OsConfig` (vCPUs, `pids_max`, the slice length) and `HostConfig` (workers, tick interval, `task_size`, fiber stack size).
+  - **CLI (`crates/cli/src/commands.rs`):** `wasmos run` exits with `exit_status(outcome)` and says on stderr why the OS ended when the code does not (`outcome_note`: deadlocked, the OOM diagnosis, the fault's reason). A faulted OS used to make `wasmos` print the error and exit 1; it now exits 125, as Docker does for a failure of the runtime.
+  - **Tests:** `crates/vm/tests/os_outcomes.rs` runs an OS to each outcome and checks its code and that the OS let go of everything: `Exited(7)` with its stdout, `Signaled(SIGTERM)` (143), `Deadlocked` (125), `OomKilled` with its diagnosis (137), `Faulted` from an entropy source that fails after the first draw, with the stdout written before the fault (125), and `Shutdown` (143) for a spinning main process, for a sleeping one with a spinning child, and for an OS killed before it started; a kill after the main process exited keeps `Exited`. `crates/cli/src/commands_tests.rs` checks the exit status and the note of each outcome. `vcpu_parallel_lifecycle.rs` checks its kernel bug as `Faulted`. The other tests call `wait().await.unless_faulted()` where they had a `Result`, so a fault still fails them; `run_os` panics on one.
+  - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace --all-targets` (1,178 passed, 0 failed, 4 ignored); `scripts/check-fixtures.py`; `tests/conformance/runner.py` (45 passed, 0 failed). `wpkg` and `fuzz` depend on neither changed crate.
 
 ### M7-03 · Clock and entropy providers `S`
 Repo: K · Depends: M7-01 · Model: Opus 5.5

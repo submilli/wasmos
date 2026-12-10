@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use support::{Arg, BaseImage, Errno, OsConfig, WasmProg, decode_i64s, run_os, wasm_config};
+use support::{Arg, BaseImage, OsConfig, WasmProg, decode_i64s, run_os, wasm_config};
 use wasmos_vm::{
     DEFAULT_EPOCH_TICK_INTERVAL, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_SLICE_TICKS,
-    DEFAULT_TASK_SIZE, GuestFault, Host, HostYieldHook, KernelError, MAX_SLICE_TICKS,
+    DEFAULT_TASK_SIZE, Host, HostYieldHook, KernelError, MAX_SLICE_TICKS,
     duration_to_slice_ticks,
 };
 
@@ -389,9 +389,7 @@ async fn invalid_tick_interval_and_slice_lengths_fail_with_einval() {
         2,
         Duration::ZERO,
     ) {
-        Err(KernelError::Guest(GuestFault::InvalidBinary { errno, .. })) => {
-            assert_eq!(errno, Errno::Einval);
-        }
+        Err(KernelError::InvalidConfig(_)) => {}
         Ok(_) => panic!("zero tick interval must fail with EINVAL"),
         Err(other) => panic!("unexpected error for zero tick interval: {other:?}"),
     }
@@ -410,9 +408,7 @@ async fn invalid_tick_interval_and_slice_lengths_fail_with_einval() {
             ..wasm_config(&probe, &["/bin/app"], &[], b"")
         };
         match host.create_os(cfg) {
-            Err(KernelError::Guest(GuestFault::InvalidBinary { errno, .. })) => {
-                assert_eq!(errno, Errno::Einval);
-            }
+            Err(KernelError::InvalidConfig(_)) => {}
             Ok(_) => panic!("expected EINVAL for invalid slice length {bad_slice}"),
             Err(other) => panic!("expected EINVAL for invalid slice length, got {other:?}"),
         }

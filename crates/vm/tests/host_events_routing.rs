@@ -112,7 +112,7 @@ fn console_resize_direct_embedder_signals_and_channel_signals_route_through_kern
             assert!(os.send_signal(SIGTERM).unwrap_or(false));
             drop(in_tx);
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
         (res, leak)
     });
@@ -158,7 +158,7 @@ fn console_resize_direct_embedder_signals_and_channel_signals_route_through_kern
             }
             let _ = sig_tx.send(VmInputEvent::Signal(SIGINT));
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
         (res, leak)
     });
@@ -244,7 +244,7 @@ fn out_of_lock_net_wake_queue_event_wakes_epoll_waiter_through_net_wake_task() {
             assert_eq!(os.vm_run_state(1), Some(VmRunState::Parked));
             efd_wq.notify(linux::POLLIN);
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
         (res, leak)
     });

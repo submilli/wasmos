@@ -93,12 +93,13 @@ impl LeakCheck {
     }
 }
 
-/// Creates an OS from `config` on `host`, runs it to its end, and asserts that nothing is left
-/// charged to its budget and that the OS itself is gone.
+/// Creates an OS from `config` on `host`, runs it to its end, and asserts that it did not fault,
+/// that nothing is left charged to its budget and that the OS itself is gone. The error is a
+/// failure to create or start it.
 pub async fn run_os(host: &Arc<Host>, config: OsConfig) -> Result<RunOutput, KernelError> {
     let handle = host.create_os(config)?.start().await?;
     let leak = LeakCheck::of(&handle);
-    let out = handle.wait().await?;
+    let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("OS faulted: {e}"));
     leak.assert_released();
     Ok(out)
 }

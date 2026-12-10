@@ -168,7 +168,7 @@ fn timer_task_rearms_earlier_deadlines_and_wakes_all_timeout_syscalls_in_order_w
                 }
             }
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
         (res, leak)
     });
@@ -295,6 +295,7 @@ fn stopped_process_timer_wakes_immediately_when_sigcont_resumes_through_timer_ta
         let res = tokio::time::timeout(Duration::from_secs(3), handle.wait())
             .await
             .unwrap_or_else(|_| panic!("OS run timed out"))
+            .unless_faulted()
             .unwrap_or_else(|e| panic!("wait: {e}"));
         tokio::time::timeout(Duration::from_secs(1), driver)
             .await

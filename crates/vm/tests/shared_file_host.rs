@@ -58,7 +58,7 @@ mod host_file_tests {
             tokio::time::timeout(Duration::from_secs(60), async {
                 let handle = start_os(&host, cfg).await;
                 let os_budget = Arc::clone(handle.budget());
-                (handle.wait().await, os_budget)
+                (handle.wait().await.unless_faulted(), os_budget)
             })
             .await
             .unwrap_or_else(|_| panic!("run timed out"))

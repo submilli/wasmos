@@ -154,7 +154,7 @@ fn explicit_per_store_limits_enforce_concurrent_cap_and_recover_after_thread_exi
     let (out, budget) = test_runtime().block_on(async {
         let handle = os.start().await.unwrap_or_else(|e| panic!("cap_test start: {e:?}"));
         let budget = Arc::clone(handle.budget());
-        let out = handle.wait().await.unwrap_or_else(|e| panic!("cap_test failed: {e:?}"));
+        let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("cap_test failed: {e:?}"));
         (out, budget)
     });
     assert_eq!(out.exit_code, 0);
@@ -346,7 +346,7 @@ fn sync_limiter_handles_on_fiber_mmap_growth_rejects_guest_grow_and_caps_dlopen_
         let os = new_host().create_os(cfg).unwrap_or_else(|e| panic!("create_os: {e:?}"));
         let handle = os.start().await.unwrap_or_else(|e| panic!("pie_cap start: {e:?}"));
         let budget = Arc::clone(handle.budget());
-        let out = handle.wait().await.unwrap_or_else(|e| panic!("pie_cap failed: {e:?}"));
+        let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("pie_cap failed: {e:?}"));
         (out, budget)
     });
     assert_eq!(out.exit_code, 0, "exceeding Store instance cap in dlopen must not crash the process");

@@ -391,7 +391,7 @@ async fn single_thread_os_in_host_fs_does_not_false_deadlock() {
         let handle = start_os(&single_worker_host(), cfg).await;
         host.os.bind(handle.os());
         let leak = LeakCheck::of(&handle);
-        (handle.wait().await, leak)
+        (handle.wait().await.unless_faulted(), leak)
     })
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for single-thread HostFs read"));
@@ -452,7 +452,7 @@ async fn sigkill_during_in_flight_host_fs_exits_promptly_and_leaks_zero_budget()
     let (out, budget) = tokio::time::timeout(Duration::from_secs(10), async {
         let handle = start_os(&single_worker_host(), cfg).await;
         let budget = Arc::clone(handle.budget());
-        (handle.wait().await, budget)
+        (handle.wait().await.unless_faulted(), budget)
     })
     .await
     .unwrap_or_else(|_| panic!("SIGKILL mid-HostFs must not hang waiting for stuck HostFs op"));

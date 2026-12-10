@@ -151,7 +151,7 @@ fn os_handle_reports_live_run_queue_depth_and_process_context_switches() {
         let handle = start_os(&new_host(), cfg).await;
         probe.os.bind(handle.os());
         let budget = Arc::clone(handle.budget());
-        let out = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         (out, budget)
     });
 
@@ -269,7 +269,7 @@ fn os_handle_records_kernel_lock_wait_and_hold_times_under_contention() {
             snap
         });
 
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         let snap = driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
         (snap, res, budget)
     });

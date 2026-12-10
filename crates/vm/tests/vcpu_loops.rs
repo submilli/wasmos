@@ -386,7 +386,7 @@ fn stores_execute_in_parallel_across_worker_threads_migrate_cleanly_and_drop_hos
         let handle = start_os(&host, cfg).await;
         probe.os.bind(handle.os());
         let budget = Arc::clone(handle.budget());
-        let out = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         assert_eq!(out.exit_code, 0);
         assert_eq!(budget.used(), 0);
 

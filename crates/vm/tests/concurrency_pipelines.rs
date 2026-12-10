@@ -360,6 +360,7 @@ fn run_pipeline_matrix(vcpus: usize, workers: usize) {
         let res = handle
             .wait()
             .await
+            .unless_faulted()
             .unwrap_or_else(|e| panic!("wait ({vcpus} vCPUs / {workers} workers): {e}"));
         let _ = stop_tx.send(());
         let (sw, rq) = sampler.await.unwrap_or((0, 0));
@@ -449,7 +450,7 @@ fn busybox_parallel_four_stage_shell_pipelines_on_four_vcpus() {
     let (out, leak) = test_runtime().block_on(async {
         let handle = start_os(&host, cfg).await;
         let leak = LeakCheck::of(&handle);
-        let out = handle.wait().await.unwrap_or_else(|e| panic!("busybox parallel pipelines: {e}"));
+        let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("busybox parallel pipelines: {e}"));
         (out, leak)
     });
 

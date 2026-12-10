@@ -82,7 +82,7 @@ fn run_with_fake_clock(
         let budget = Arc::clone(handle.budget());
         let os_drv = Arc::clone(handle.os());
         let driver = tokio::task::spawn_blocking(move || driver_fn(os_drv, clk));
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
         (res, budget)
     });

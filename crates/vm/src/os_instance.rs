@@ -25,7 +25,7 @@ use wasmos_kernel::state::KernelState;
 use wasmtime::{Engine, Linker, Module};
 
 use crate::epoch::{HostYieldHook, slice_ticks_to_duration};
-use crate::error::{KernelBug, VmInputEvent};
+use crate::error::{KernelBug, OsOutcome, VmInputEvent};
 use crate::fault::VmResult;
 use crate::host::Host;
 use crate::inspect::MainProcess;
@@ -281,9 +281,9 @@ impl Os {
         self.budget.oom_kill_count()
     }
 
-    /// Ends the OS with [`crate::OsOutcome::OomKilled`] and interrupts every running vCPU.
+    /// Ends the OS with [`OsOutcome::OomKilled`] and interrupts every running vCPU.
     pub(crate) fn trigger_oom_kill(&self, diag: OomDiagnosis) {
-        self.sched.mark_oom_killed(diag);
+        self.sched.end_with(OsOutcome::OomKilled(Box::new(diag)));
         self.bump_epoch_for_shutdown();
     }
 

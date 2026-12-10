@@ -45,7 +45,7 @@ mod unix_tests {
             tokio::time::timeout(Duration::from_secs(30), async {
                 let handle = start_os(&host, cfg).await;
                 let budget = Arc::clone(handle.budget());
-                (handle.wait().await, budget)
+                (handle.wait().await.unless_faulted(), budget)
             })
             .await
             .unwrap_or_else(|_| panic!("{name} timed out"))
@@ -480,7 +480,7 @@ mod unix_tests {
                     let _ = in_tx.send(VmInputEvent::Input(b"go\n".to_vec()));
                     let _ = in_tx.send(VmInputEvent::Eof);
                 });
-                let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+                let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
                 observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
                 (res, budget)
             })

@@ -53,7 +53,7 @@ fn run_busybox(init: bool, script: &str) -> RunOutput {
             .unwrap_or_else(|e| panic!("lock_kernel: {e}"));
         assert_eq!(has_init, init);
         let leak = LeakCheck::of(&handle);
-        (handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}")), leak)
+        (handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}")), leak)
     });
     assert_eq!(leak.budget.used(), 0, "OS memory budget leaked");
     out

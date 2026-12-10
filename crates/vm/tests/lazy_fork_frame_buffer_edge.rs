@@ -40,7 +40,7 @@ fn run_on_os(memory_max: u64, oom_policy: OomPolicy, wasm: &[u8], name: &str) ->
     test_runtime().block_on(async {
         let handle = start_os(&host, cfg).await;
         let budget = Arc::clone(handle.budget());
-        let out = handle.wait().await.unwrap_or_else(|e| panic!("run({name}) failed: {e:?}"));
+        let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("run({name}) failed: {e:?}"));
         (out, Ran { budget, host: Arc::clone(&host) })
     })
 }

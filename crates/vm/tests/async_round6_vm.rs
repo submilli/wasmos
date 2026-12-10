@@ -284,7 +284,7 @@ async fn sigkill_during_multichunk_munmap_persists_all_dirty_chunks_before_wait4
     let run_fut = tokio::spawn(async move {
         let handle = start_os(&host, cfg).await;
         let budget = Arc::clone(handle.budget());
-        let out = handle.wait().await;
+        let out = handle.wait().await.unless_faulted();
         (out, budget.used())
     });
     while !gate.entered.load(Ordering::Acquire) {
@@ -420,7 +420,7 @@ async fn sigkill_during_execve_old_vm_flush_waits_for_writeback_before_wait4_ret
     let run_fut = tokio::spawn(async move {
         let handle = start_os(&host, cfg).await;
         let budget = Arc::clone(handle.budget());
-        let out = handle.wait().await;
+        let out = handle.wait().await.unless_faulted();
         (out, budget.used())
     });
     while !gate.entered.load(Ordering::Acquire) {

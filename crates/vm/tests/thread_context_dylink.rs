@@ -256,7 +256,7 @@ fn dynamic_threads_isolate_sp_kb_tls_and_lazy_dlopen_dtv_without_vma_leak() {
     let (out, budget) = test_runtime().block_on(async {
         let handle = start_os(&new_host(), cfg).await;
         let budget = Arc::clone(handle.budget());
-        (handle.wait().await.unwrap_or_else(|e| panic!("{e:?}")), budget)
+        (handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("{e:?}")), budget)
     });
     assert_eq!(
         out.exit_code,

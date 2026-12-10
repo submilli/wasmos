@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use support::{Arg, BaseImage, Errno, OsConfig, WasmProg, decode_i64s, strs, wasm_config};
-use wasmos_vm::{GuestFault, Host, KernelError, MAX_OS_VCPUS};
+use wasmos_vm::{Host, KernelError, MAX_OS_VCPUS};
 
 fn fixture_bin(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -158,7 +158,7 @@ fn sched_affinity_multiword_mask_and_vcpu_upper_bound() {
     };
     let err = host.create_os(cfg_too_many);
     assert!(
-        matches!(err, Err(KernelError::Guest(GuestFault::InvalidBinary { errno: Errno::Einval, .. }))),
+        matches!(err, Err(KernelError::InvalidConfig(_))),
         "expected EINVAL for vcpus > MAX_OS_VCPUS, got: {err:?}"
     );
 }

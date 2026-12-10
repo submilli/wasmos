@@ -367,7 +367,7 @@ fn only_what_is_mapped_with_access_is_committed_and_munmap_returns_it() {
             let _ = in_tx.send(VmInputEvent::Input(b"n\n".to_vec()));
             let _ = in_tx.send(VmInputEvent::Eof);
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
         observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
         (res, budget)
     });

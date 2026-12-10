@@ -354,7 +354,7 @@ fn idle_vcpus_park_without_spinning_and_deadlock_when_host_input_closes() {
             );
             clk.advance(Duration::from_secs(10));
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
         (res, budget)
     });
@@ -391,7 +391,7 @@ fn idle_vcpus_park_without_spinning_and_deadlock_when_host_input_closes() {
             assert_eq!(os.outcome(), None, "live input channel must prevent premature deadlock");
             drop(tx);
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
         (res, budget)
     });

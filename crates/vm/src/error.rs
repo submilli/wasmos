@@ -7,7 +7,7 @@
 //!   an `Errno` for that process. They surface in [`KernelError::Guest`] only when compiling or
 //!   booting the main process's initial image, before the vCPUs start.
 //! - [`KernelBug`]: broken kernel/VM invariant, host provider failure, or internal Wasmtime bug.
-//!   Ends the current OS run (`Faulted` in M7-02) without affecting other OSes.
+//!   Ends the current OS run with [`OsOutcome::Faulted`] without affecting other OSes.
 //!
 //! Blanket `From<wasmtime::Error>` conversions are intentionally absent so every Wasmtime error
 //! must be explicitly classified at its call site.
@@ -32,8 +32,16 @@ pub const DEADLOCK_EXIT_CODE: i32 = 125;
 /// M3-05).
 pub const OOM_KILLED_EXIT_CODE: i32 = 137;
 
-/// Exit outcome of a guest [`crate::Os`] run (`docs/arch.md` §4.8, §6.4, §12.3; `docs/arch-plan.md`
-/// M2-09, M3-05).
+/// CLI exit code for [`OsOutcome::Faulted`] (`docs/arch.md` §12.3), Docker's code for a failure
+/// of the runtime rather than of the command.
+pub const FAULTED_EXIT_CODE: i32 = 125;
+
+/// CLI exit code for [`OsOutcome::Shutdown`] (`docs/arch.md` §12.3): `128 + SIGTERM`, what a
+/// container stopped by `docker stop` reports.
+pub const SHUTDOWN_EXIT_CODE: i32 = 143;
+
+/// How an [`crate::Os`] ended (`docs/arch.md` §4.8, §6.4, §12.3; `docs/arch-plan.md` M2-09,
+/// M3-05, M7-02). An OS ends with exactly one.
 ///
 /// The main process is the command: PID 1, or PID 2 under the built-in init
 /// ([`crate::OsConfig::init`]). Nothing is reported as success (`Exited(0)`) unless it
@@ -49,6 +57,12 @@ pub enum OsOutcome {
     Deadlocked,
     /// The OS exceeded its memory limit under `OomPolicy::KillOs` (`docs/arch.md` §6.4).
     OomKilled(Box<OomDiagnosis>),
+    /// A kernel bug or a host failure inside this OS ended it (`docs/arch.md` §3.5): the
+    /// [`KernelBug`], as text. It takes precedence over any other outcome, since whatever the
+    /// main process did after it cannot be trusted. Other OSes on the Host continue.
+    Faulted(String),
+    /// The embedder stopped the OS ([`crate::Os::kill`]) before it ended on its own.
+    Shutdown,
 }
 
 impl OsOutcome {
@@ -63,11 +77,19 @@ impl OsOutcome {
         }
     }
 
+    /// The outcome of an OS that `bug` ended.
+    #[must_use]
+    pub fn faulted(bug: &KernelBug) -> Self {
+        Self::Faulted(bug.to_string())
+    }
+
     /// Maps this OS outcome to the CLI exit code defined in `docs/arch.md` §12.3:
     /// - `Exited(code)` -> `code`
     /// - `Signaled(sig)` -> `128 + sig`
-    /// - `Deadlocked` -> [`DEADLOCK_EXIT_CODE`] (`125`)
     /// - `OomKilled(_)` -> [`OOM_KILLED_EXIT_CODE`] (`137`)
+    /// - `Deadlocked` -> [`DEADLOCK_EXIT_CODE`] (`125`)
+    /// - `Faulted(_)` -> [`FAULTED_EXIT_CODE`] (`125`)
+    /// - `Shutdown` -> [`SHUTDOWN_EXIT_CODE`] (`143`)
     #[must_use]
     pub fn exit_code(&self) -> i32 {
         match self {
@@ -75,6 +97,8 @@ impl OsOutcome {
             Self::Signaled(sig) => 128_i32.saturating_add(i32::from(*sig)),
             Self::Deadlocked => DEADLOCK_EXIT_CODE,
             Self::OomKilled(_) => OOM_KILLED_EXIT_CODE,
+            Self::Faulted(_) => FAULTED_EXIT_CODE,
+            Self::Shutdown => SHUTDOWN_EXIT_CODE,
         }
     }
 }
@@ -86,6 +110,8 @@ impl fmt::Display for OsOutcome {
             Self::Signaled(sig) => write!(f, "signaled({sig})"),
             Self::Deadlocked => write!(f, "deadlocked"),
             Self::OomKilled(diag) => write!(f, "oom-killed({diag})"),
+            Self::Faulted(reason) => write!(f, "faulted({reason})"),
+            Self::Shutdown => write!(f, "shutdown"),
         }
     }
 }
@@ -225,15 +251,27 @@ impl std::error::Error for KernelBug {}
 /// and [`crate::Os::start`].
 #[derive(Debug)]
 pub enum KernelError {
+    /// A [`crate::HostConfig`] or [`crate::OsConfig`] no Host or OS can run with: the
+    /// embedder's mistake, refused before anything runs (`EINVAL`).
+    InvalidConfig(String),
     /// Guest-caused failure while validating, compiling, or booting the main process's image.
     Guest(GuestFault),
-    /// Kernel bug or host/engine failure (`Faulted`).
+    /// Kernel bug or host/engine failure. Inside a running OS it is the outcome
+    /// [`OsOutcome::Faulted`] instead.
     Bug(KernelBug),
+}
+
+impl KernelError {
+    /// A configuration refused for the reason `detail`.
+    pub fn invalid_config(detail: impl Into<String>) -> Self {
+        Self::InvalidConfig(detail.into())
+    }
 }
 
 impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidConfig(detail) => write!(f, "invalid configuration: {detail}"),
             Self::Guest(g) => Display::fmt(g, f),
             Self::Bug(b) => Display::fmt(b, f),
         }
@@ -271,7 +309,7 @@ pub enum VmInputEvent {
 /// What a run of an [`crate::Os`] produced, returned by [`crate::OsHandle::wait`].
 #[derive(Debug)]
 pub struct RunOutput {
-    /// Distinct OS termination outcome (`Exited`, `Signaled`, or `Deadlocked`).
+    /// How the OS ended.
     pub outcome: OsOutcome,
     /// CLI-compatible exit code derived from [`Self::outcome`].
     pub exit_code: i32,
@@ -297,5 +335,14 @@ impl RunOutput {
     #[must_use]
     pub fn main_crash(&self) -> Option<&CrashReport> {
         self.crashes.iter().rev().find(|r| r.pid == self.main_pid)
+    }
+
+    /// This output, or the reason of the fault that ended the run if its outcome is
+    /// [`OsOutcome::Faulted`]: for a caller that has nothing to do with a faulted run's output.
+    pub fn unless_faulted(self) -> Result<Self, String> {
+        match self.outcome {
+            OsOutcome::Faulted(reason) => Err(reason),
+            _ => Ok(self),
+        }
     }
 }

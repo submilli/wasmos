@@ -274,7 +274,7 @@ fn failed_execve_returns_errno_and_leaves_caller_store_memory_fds_and_signals_in
             let _ = in_tx.send(VmInputEvent::Eof);
             log_bytes
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("{e:?}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("{e:?}"));
         let bytes = observer.await.unwrap_or_else(|e| panic!("{e}"));
         (res, bytes, budget)
     });

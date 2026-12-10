@@ -12,7 +12,7 @@ use support::{Arg, OsConfig, WasmProg, decode_i64s, new_host, run_os_blocking, w
 use wasm_builders::{WasmMod, op_mem};
 use wasmos_abi::linux::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use wasmos_abi::{DEFAULT_TASK_SIZE, Errno};
-use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, GuestFault, Host, KernelError};
+use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, Host, KernelError};
 use wasmtime::{Config, Engine, Extern, Instance, Memory, MemoryTypeBuilder, Module, Store, Trap};
 
 fn immovable_engine(reservation: u64, guard_size: u64) -> Engine {
@@ -94,13 +94,7 @@ fn default_task_size_is_256_gib_and_exceeding_task_size_returns_enomem() {
 
     for bad_task_size in [0_u64, 4096, 100_000] {
         let res = Host::with_task_size(None, DEFAULT_MODULE_CACHE_BYTES, bad_task_size);
-        assert!(matches!(
-            res,
-            Err(KernelError::Guest(GuestFault::InvalidBinary {
-                errno: Errno::Einval,
-                ..
-            }))
-        ));
+        assert!(matches!(res, Err(KernelError::InvalidConfig(_))));
     }
 
     // Configure a 4 MiB per-process `TASK_SIZE` with a 64 MiB OS budget: `mmap` asking for 8 MiB

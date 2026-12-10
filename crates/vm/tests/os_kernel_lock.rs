@@ -84,7 +84,7 @@ fn handlers_run_under_os_kernel_lock_and_drop_os_on_completion() {
         let handle = start_os(&new_host(), cfg).await;
         probe.os.bind(handle.os());
         let leak = LeakCheck::of(&handle);
-        let out = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         (out, leak)
     });
     assert_eq!(out.exit_code, 0);
@@ -190,7 +190,7 @@ fn kernel_lock_is_released_before_blocking_suspension() {
             }
         });
 
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         feeder.await.unwrap_or_else(|e| panic!("feeder join: {e}"));
         (res, leak)
     });
@@ -237,7 +237,7 @@ fn kernel_lock_is_not_held_while_guest_wasm_executes_and_external_signal_wakes()
             let mut guard = os.lock_kernel().unwrap_or_else(|e| panic!("lock_kernel: {e}"));
             guard.send_signal_to_pid(1, SIGKILL);
         });
-        let out = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         inspector.join().unwrap_or_else(|_| panic!("inspector thread panicked"));
         (out, leak)
     });

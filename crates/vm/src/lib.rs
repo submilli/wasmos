@@ -64,8 +64,8 @@ pub use epoch::{
     HostYieldOutcome, MAX_SLICE_TICKS, duration_to_slice_ticks, slice_ticks_to_duration,
 };
 pub use error::{
-    DEADLOCK_EXIT_CODE, GuestFault, KernelBug, KernelError, OOM_KILLED_EXIT_CODE, OsOutcome,
-    RunOutput, VmInputEvent,
+    DEADLOCK_EXIT_CODE, FAULTED_EXIT_CODE, GuestFault, KernelBug, KernelError,
+    OOM_KILLED_EXIT_CODE, OsOutcome, RunOutput, SHUTDOWN_EXIT_CODE, VmInputEvent,
 };
 pub use fault::trap_to_signal;
 pub use host::{

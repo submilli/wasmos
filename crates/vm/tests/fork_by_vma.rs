@@ -466,7 +466,7 @@ fn fork_by_vma_skips_dontfork_and_prot_none_and_copies_sparse_high_address() {
                 let _ = in_tx.send(VmInputEvent::Input(b"go\n".to_vec()));
                 let _ = in_tx.send(VmInputEvent::Eof);
             });
-            let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
+            let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
             observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
             (res, budget)
         })

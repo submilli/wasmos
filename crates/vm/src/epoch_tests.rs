@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, PAGE_SIZE};
+use wasmos_abi::{DEFAULT_TASK_SIZE, PAGE_SIZE};
 use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::sched::ProcRunState;
 use wasmos_kernel::signal::{KSigAction, SIGUSR1, SignalActions};
@@ -18,7 +18,7 @@ use super::{
     MAX_SLICE_TICKS, duration_to_slice_ticks, prepare_step, slice_ticks_to_duration,
     validate_slice_ticks,
 };
-use crate::error::{GuestFault, KernelError};
+use crate::error::KernelError;
 use crate::host::Host;
 use crate::linker::{host_slice_expired, host_yield_if_expired, host_yield_now};
 use crate::memory::{allocate_image_memory, init_kernel_block_at};
@@ -86,9 +86,7 @@ fn slice_duration_conversion_and_validation() {
     assert!(validate_slice_ticks(MAX_SLICE_TICKS).is_ok());
     for bad in [0, MAX_SLICE_TICKS.saturating_add(1)] {
         match validate_slice_ticks(bad) {
-            Err(KernelError::Guest(GuestFault::InvalidBinary { errno, .. })) => {
-                assert_eq!(errno, Errno::Einval);
-            }
+            Err(KernelError::InvalidConfig(_)) => {}
             other => panic!("expected EINVAL for slice_ticks={bad}, got {other:?}"),
         }
     }

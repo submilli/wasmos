@@ -15,7 +15,9 @@ use support::{
 };
 use tokio::sync::mpsc;
 use wasmos_kernel::entropy::Entropy;
-use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, GuestFault, Host, VmRunState};
+use wasmos_vm::{
+    DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, FAULTED_EXIT_CODE, Host, OsOutcome, VmRunState,
+};
 
 /// Succeeds on the first two `AT_RANDOM` draws (PID 1 + first child) and fails with `EIO` on the
 /// third draw so `spawn_new_process` raises `KernelBug::Host` while a sibling vCPU is spinning.
@@ -166,7 +168,7 @@ fn vcpu_overcommit_streams_pipe_and_hands_off_tty_and_timer_pollers_across_vcpus
             let _ = in_tx.send(VmInputEvent::Input(b"ok\n".to_vec()));
             let _ = in_tx.send(VmInputEvent::Eof);
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         sender.await.unwrap_or_else(|e| panic!("sender: {e}"));
         (res, leak)
     });
@@ -181,7 +183,7 @@ fn zero_workers_or_vcpus_fail_and_abort_or_kernel_bug_tears_down_all_vcpus_synch
     let bad_host = Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 0);
     assert!(matches!(
         bad_host,
-        Err(KernelError::Guest(GuestFault::InvalidBinary { errno: Errno::Einval, .. }))
+        Err(KernelError::InvalidConfig(_))
     ));
 
     let rt = test_runtime();
@@ -192,7 +194,7 @@ fn zero_workers_or_vcpus_fail_and_abort_or_kernel_bug_tears_down_all_vcpus_synch
     let zero_res = new_host().create_os(zero_vcpu_cfg);
     assert!(matches!(
         zero_res,
-        Err(KernelError::Guest(GuestFault::InvalidBinary { errno: Errno::Einval, .. }))
+        Err(KernelError::InvalidConfig(_))
     ));
 
     // Mid-flight cancellation on a 4-vCPU OS with 2 spinning VMs (`Running`), 1 `Parked` VM,
@@ -287,8 +289,12 @@ fn zero_workers_or_vcpus_fail_and_abort_or_kernel_bug_tears_down_all_vcpus_synch
     let (bug_res, bug_leak) = rt.block_on(async {
         let handle = start_os(&host, bug_cfg).await;
         let leak = LeakCheck::of(&handle);
-        (handle.wait().await.map_err(KernelError::from), leak)
+        (handle.wait().await, leak)
     });
-    assert!(matches!(bug_res, Err(KernelError::Bug(_))));
+    let OsOutcome::Faulted(reason) = &bug_res.outcome else {
+        panic!("a kernel bug must end the OS as Faulted, got {}", bug_res.outcome);
+    };
+    assert!(reason.starts_with("host failure"), "{reason}");
+    assert_eq!(bug_res.exit_code, FAULTED_EXIT_CODE);
     bug_leak.assert_released();
 }

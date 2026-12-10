@@ -100,7 +100,7 @@ fn run_base(base: BaseImage, argv0: &str, vcpus: usize) -> support::RunOutput {
     let (out, leak) = test_runtime().block_on(async {
         let handle = start_os(&new_host(), cfg).await;
         let leak = LeakCheck::of(&handle);
-        (handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}")), leak)
+        (handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}")), leak)
     });
     assert_eq!(leak.budget.used(), 0, "OS memory budget leaked");
     out

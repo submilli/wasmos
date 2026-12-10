@@ -244,7 +244,7 @@ fn no_safepoint_poll_runs_during_fork_unwind_or_rewind() -> TestResult {
     let (out, budget) = run_async(async {
         let handle = host.create_os(cfg)?.start().await?;
         let budget = Arc::clone(handle.budget());
-        Ok::<_, KernelError>((handle.wait().await?, budget))
+        Ok::<_, KernelError>((handle.wait().await, budget))
     })
     .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
     assert_eq!(

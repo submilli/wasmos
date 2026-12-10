@@ -376,7 +376,7 @@ fn multi_vcpu_multi_process_atomics_and_futex_mutex_stress() {
     let (out, leak) = test_runtime().block_on(async {
         let handle = start_os(&host, cfg).await;
         let leak = LeakCheck::of(&handle);
-        (handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}")), leak)
+        (handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}")), leak)
     });
 
     assert_eq!(out.exit_code, 0, "atomics stress parent exited non-zero");

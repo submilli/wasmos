@@ -387,7 +387,7 @@ fn child_crash_under_busybox_records_crash_report_while_os_continues() {
             .await
             .unwrap_or_else(|e| panic!("start: {e:?}"));
         let budget = Arc::clone(handle.budget());
-        (handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}")), budget)
+        (handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}")), budget)
     });
 
     assert_eq!(out.exit_code, 0);

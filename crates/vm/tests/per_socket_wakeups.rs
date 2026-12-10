@@ -171,7 +171,7 @@ fn idle_ppoll_and_epoll_on_connected_host_tcp_socket_use_zero_cpu_and_wake_on_da
             os
         });
 
-        let out = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         let os = driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
 
         assert_eq!(out.exit_code, 0);
@@ -285,7 +285,7 @@ fn ready_host_socket_wakes_only_its_own_waiting_process_across_two_vcpus() {
             os
         });
 
-        let out = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         let os = driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
 
         assert_eq!(out.exit_code, 0);

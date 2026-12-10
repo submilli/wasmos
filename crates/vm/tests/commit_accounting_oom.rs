@@ -34,7 +34,7 @@ fn run_on_os(os: Os) -> RunOutput {
     let (out, leak) = test_runtime().block_on(async {
         let handle = os.start().await.unwrap_or_else(|e| panic!("start: {e:?}"));
         let leak = LeakCheck::of(&handle);
-        (handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}")), leak)
+        (handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}")), leak)
     });
     assert_zero_after_run(&leak, &host);
     out

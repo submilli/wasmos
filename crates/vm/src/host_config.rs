@@ -7,10 +7,10 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Duration;
 
-use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, PAGE_SIZE};
+use wasmos_abi::{DEFAULT_TASK_SIZE, PAGE_SIZE};
 
 use crate::epoch::DEFAULT_EPOCH_TICK_INTERVAL;
-use crate::error::{GuestFault, KernelError};
+use crate::error::KernelError;
 use crate::module_cache::DEFAULT_MODULE_CACHE_BYTES;
 
 /// Default host fiber stack size per guest thread (`256 MiB`: a `128 MiB` Wasm stack;
@@ -86,36 +86,26 @@ impl Default for HostConfig<'_> {
 
 pub(crate) fn validate_host_config(config: &HostConfig<'_>) -> Result<(), KernelError> {
     if config.workers == 0 {
-        return Err(KernelError::Guest(GuestFault::invalid_binary(
-            Errno::Einval,
+        return Err(KernelError::invalid_config(
             "Host worker pool size (`workers`) must be at least 1",
-        )));
+        ));
     }
     if config.epoch_tick_interval.is_zero() {
-        return Err(KernelError::Guest(GuestFault::invalid_binary(
-            Errno::Einval,
-            "Host epoch tick interval must be non-zero",
-        )));
+        return Err(KernelError::invalid_config("Host epoch tick interval must be non-zero"));
     }
     if config.task_size < PAGE_SIZE || (config.task_size & PAGE_SIZE.saturating_sub(1)) != 0 {
-        return Err(KernelError::Guest(GuestFault::invalid_binary(
-            Errno::Einval,
-            format!(
-                "task_size ({} bytes) must be a non-zero multiple of {PAGE_SIZE}",
-                config.task_size
-            ),
+        return Err(KernelError::invalid_config(format!(
+            "task_size ({} bytes) must be a non-zero multiple of {PAGE_SIZE}",
+            config.task_size
         )));
     }
     let page_usize = usize::try_from(PAGE_SIZE).unwrap_or(65_536);
     if config.fiber_stack_size < MIN_FIBER_STACK_SIZE
         || (config.fiber_stack_size & page_usize.saturating_sub(1)) != 0
     {
-        return Err(KernelError::Guest(GuestFault::invalid_binary(
-            Errno::Einval,
-            format!(
-                "fiber_stack_size ({} bytes) must be at least {MIN_FIBER_STACK_SIZE} and a multiple of {PAGE_SIZE}",
-                config.fiber_stack_size
-            ),
+        return Err(KernelError::invalid_config(format!(
+            "fiber_stack_size ({} bytes) must be at least {MIN_FIBER_STACK_SIZE} and a multiple of {PAGE_SIZE}",
+            config.fiber_stack_size
         )));
     }
     Ok(())

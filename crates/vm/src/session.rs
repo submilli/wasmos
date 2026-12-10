@@ -264,27 +264,29 @@ pub(crate) fn register_main(
     Ok(())
 }
 
-pub(crate) fn collect_run_output(os: &Os) -> Result<RunOutput, KernelBug> {
+/// What a run of `os` produced, once its threads have stopped. `fault` is the kernel bug that
+/// ended it, if one did: the outcome is then [`OsOutcome::Faulted`], whatever else was recorded.
+pub(crate) fn collect_run_output(os: &Os, fault: Option<KernelBug>) -> RunOutput {
     os.sched.shutdown_all();
-    let (outcome, stdout, stderr, crashes, fork_refusals) = {
-        let k = os.lock_kernel()?;
-        let outcome = if let Some(recorded) = os.sched.outcome() {
-            recorded
-        } else if let Some(z) = k.zombies.get(&k.main_pid) {
-            OsOutcome::from_wait_status(z.wait_status)
-        } else {
-            OsOutcome::Deadlocked
-        };
-        (
-            outcome,
+    let mut fault = fault.map(|bug| OsOutcome::faulted(&bug));
+    let (recorded, stdout, stderr, crashes, fork_refusals) = match os.lock_kernel() {
+        Ok(k) => (
+            os.sched.outcome().or_else(|| {
+                k.zombies.get(&k.main_pid).map(|z| OsOutcome::from_wait_status(z.wait_status))
+            }),
             k.stdout_buf.as_slice().to_vec(),
             k.stderr_buf.as_slice().to_vec(),
             k.crashes.reports().to_vec(),
             k.fork_refusals.records().to_vec(),
-        )
+        ),
+        Err(bug) => {
+            fault = fault.or_else(|| Some(OsOutcome::faulted(&bug)));
+            (None, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        }
     };
+    let outcome = fault.or(recorded).unwrap_or(OsOutcome::Deadlocked);
     let exit_code = outcome.exit_code();
-    Ok(RunOutput {
+    RunOutput {
         outcome,
         exit_code,
         stdout,
@@ -295,5 +297,5 @@ pub(crate) fn collect_run_output(os: &Os) -> Result<RunOutput, KernelBug> {
         main_fork_info: os.main_fork_info(),
         scheduler_metrics: os.scheduler_metrics(),
         oom_count: os.oom_count(),
-    })
+    }
 }

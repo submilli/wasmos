@@ -316,7 +316,7 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
             );
             let _ = in_tx.send(VmInputEvent::Input(b"3\n".to_vec()));
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait failed: {e:?}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait failed: {e:?}"));
         obs.await.unwrap_or_else(|e| panic!("observer join: {e}"));
         (res, budget)
     });
@@ -429,7 +429,7 @@ fn exited_main_thread_instance_is_recycled_into_pool() {
             );
             let _ = in_tx.send(VmInputEvent::Input(b"x\n".to_vec()));
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait failed: {e:?}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait failed: {e:?}"));
         obs.await.unwrap_or_else(|e| panic!("observer join: {e}"));
         (res, budget)
     });

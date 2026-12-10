@@ -7,7 +7,7 @@
 //! let os = host.create_os(OsConfig { rootfs, argv, ..OsConfig::default() })?; // created
 //! let handle = os.start().await?;                                             // running
 //! handle.send_signal(SIGTERM)?;
-//! let output = handle.wait().await?;                                          // ended
+//! let output = handle.wait().await;                                           // ended
 //! ```
 
 #![forbid(unsafe_code)]
@@ -228,7 +228,7 @@ impl Os {
 
     /// Starts the OS and waits for it to end: [`Self::start`], then [`OsHandle::wait`].
     pub async fn run(self) -> Result<RunOutput, KernelError> {
-        Ok(self.start().await?.wait().await?)
+        Ok(self.start().await?.wait().await)
     }
 
     /// Loads and links the command (resolving `PATH`, `#!` scripts, `DT_NEEDED` libraries and

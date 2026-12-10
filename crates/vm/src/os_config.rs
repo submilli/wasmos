@@ -9,7 +9,6 @@
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
-use wasmos_abi::Errno;
 use wasmos_kernel::budget::DEFAULT_MAX_VMAS_PER_OS;
 use wasmos_kernel::clock::{Clock, HostClock};
 use wasmos_kernel::entropy::{Entropy, HostEntropy};
@@ -20,7 +19,7 @@ use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::{BaseImage, BindMount, HostFs, StdHostFs};
 
 use crate::epoch::{DEFAULT_SLICE_TICKS, validate_slice_ticks};
-use crate::error::{GuestFault, KernelError, VmInputEvent};
+use crate::error::{KernelError, VmInputEvent};
 use crate::state::StoreResourceLimits;
 
 /// Default number of vCPUs of an [`crate::Os`] (`docs/arch.md` §4.1).
@@ -145,16 +144,14 @@ impl OsConfig {
     /// Refuses a configuration no OS can run with (`EINVAL`).
     pub(crate) fn validate(&self) -> Result<(), KernelError> {
         if self.vcpus == 0 || self.vcpus > MAX_OS_VCPUS {
-            return Err(KernelError::Guest(GuestFault::invalid_binary(
-                Errno::Einval,
-                format!("OS vCPU count (`vcpus`) must be within 1..={MAX_OS_VCPUS}"),
+            return Err(KernelError::invalid_config(format!(
+                "OS vCPU count (`vcpus`) must be within 1..={MAX_OS_VCPUS}"
             )));
         }
         if self.pids_max == 0 {
-            return Err(KernelError::Guest(GuestFault::invalid_binary(
-                Errno::Einval,
+            return Err(KernelError::invalid_config(
                 "OS task limit (`pids_max`) must be at least 1",
-            )));
+            ));
         }
         validate_slice_ticks(self.slice_ticks)
     }

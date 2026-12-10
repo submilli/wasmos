@@ -89,7 +89,7 @@ fn run_concurrency_stress(duration: Duration) {
             let _ = in_tx.send(VmInputEvent::Eof);
             (base_rss, max_rss, latest)
         });
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("concurrency stress wait: {e}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("concurrency stress wait: {e}"));
         let (base_rss, max_rss, latest) = controller.await.unwrap_or((None, 0, None));
         (res, base_rss, max_rss, latest, leak)
     });

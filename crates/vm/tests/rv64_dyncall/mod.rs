@@ -409,7 +409,7 @@ pub fn run_with_frames(wasm: Vec<u8>, frames: u32) -> RunOutput {
             }
             panic!("the guest never waited for its terminal");
         });
-        let out = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
+        let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
         observer.join().unwrap_or_else(|_| panic!("observer panicked"));
         out
     });

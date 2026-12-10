@@ -257,7 +257,7 @@ fn vm_states_parked_queued_and_running_reflect_handoff_fifo_queue_and_sigstop() 
             let _ = in_tx.send(VmInputEvent::Eof);
         });
 
-        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
+        let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
         observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
         (res, leak)
     });
@@ -429,6 +429,7 @@ fn external_host_thread_wakeup_queues_parked_vm_and_wakes_idle_vcpu_via_run_queu
     waker.join().unwrap_or_else(|_| panic!("waker thread panicked"));
     let out = run
         .unwrap_or_else(|_| panic!("OS run timed out"))
+        .unless_faulted()
         .unwrap_or_else(|e| panic!("wait: {e:?}"));
 
     assert_eq!(out.exit_code, 0);
