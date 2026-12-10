@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Console, OsConfig, VmInputEvent, WasmProg, linux, new_host, run_os, start_os,
+    Arg, BaseImage, Console, OsConfig, VmInputEvent, WasmProg, linux, new_host, precompile, run_os, start_os,
     strs, test_runtime, wasm_config,
 };
 use tokio::sync::mpsc;
@@ -294,9 +294,12 @@ async fn multi_vcpu_circular_pipe_deadlock_and_stopped_timer_child_deadlock() {
 
     let (sleeper_wasm, waiter_wasm) = (sleeper.finish(), waiter.finish());
     let bins: [(&str, &[u8]); 2] = [("/bin/sleeper", &sleeper_wasm), ("/bin/waiter", &waiter_wasm)];
+    // Compiled before the clock starts: the limit is on the OS, not on the compiler.
+    let host = new_host();
+    precompile(&host, &[&sleeper_wasm, &waiter_wasm]);
     let out_t = tokio::time::timeout(
         Duration::from_secs(5),
-        run_os(&new_host(), bins_config(&bins, "/bin/waiter", 2)),
+        run_os(&host, bins_config(&bins, "/bin/waiter", 2)),
     )
     .await
     .unwrap_or_else(|_| panic!("stopped timer child hung instead of deadlocking"))

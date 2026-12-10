@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
 
 use support::{
-    Arg, BaseImage, BindMount, Console, Errno, OsConfig, WasmProg, linux, new_host, run_os, strs,
+    Arg, BaseImage, BindMount, Console, Errno, OsConfig, WasmProg, linux, new_host, precompile, run_os, strs,
 };
 
 struct Gate {
@@ -229,6 +229,8 @@ fn pid1_exit_awaits_orphan_map_shared_teardown_without_stalling_current_thread_e
         p1.drop_top();
         let pid1_wasm = p1.finish();
 
+        let host = new_host();
+        precompile(&host, &[&orphan_wasm, &pid1_wasm]);
         let mut rootfs = BaseImage::new();
         rootfs.insert_file("/bin/orphan", 0o755, orphan_wasm);
         rootfs.insert_file("/bin/pid1", 0o755, pid1_wasm);
@@ -261,7 +263,7 @@ fn pid1_exit_awaits_orphan_map_shared_teardown_without_stalling_current_thread_e
 
         let start = Instant::now();
         // `run_os` asserts that the OS is gone and nothing is left charged to its budget.
-        let out = run_os(&new_host(), cfg).await.unwrap_or_else(|e| panic!("run: {e}"));
+        let out = run_os(&host, cfg).await.unwrap_or_else(|e| panic!("run: {e}"));
         let elapsed = start.elapsed();
         let _ = unblocker.await;
 
@@ -352,6 +354,8 @@ async fn sigcont_cannot_wake_execve_replacement_before_old_vm_map_shared_flush_c
     d.drop_top();
     let driver_wasm = d.finish();
 
+    let host = new_host();
+    precompile(&host, &[&after_wasm, &before_wasm, &driver_wasm]);
     let mut rootfs = BaseImage::new();
     rootfs.insert_file("/bin/after", 0o755, after_wasm);
     rootfs.insert_file("/bin/before", 0o755, before_wasm);
@@ -375,7 +379,6 @@ async fn sigcont_cannot_wake_execve_replacement_before_old_vm_map_shared_flush_c
         ..OsConfig::default()
     };
 
-    let host = new_host();
     let run_fut = tokio::spawn(async move { run_os(&host, cfg).await });
     while !gate.entered.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(2)).await;

@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
 
 use support::{
-    Arg, BaseImage, BindMount, Console, Errno, OsConfig, WasmProg, linux, new_host, start_os, strs,
+    Arg, BaseImage, BindMount, Console, Errno, OsConfig, WasmProg, linux, new_host, precompile, start_os, strs,
 };
 
 struct Gate {
@@ -251,6 +251,8 @@ async fn sigkill_during_multichunk_munmap_persists_all_dirty_chunks_before_wait4
     d.write_stdout(rbuf, 16);
     let driver_wasm = d.finish();
 
+    let host = new_host();
+    precompile(&host, &[&child_wasm, &driver_wasm]);
     let mut rootfs = BaseImage::new();
     rootfs.insert_file("/bin/child", 0o755, child_wasm);
     rootfs.insert_file("/bin/driver", 0o755, driver_wasm);
@@ -279,7 +281,6 @@ async fn sigkill_during_multichunk_munmap_persists_all_dirty_chunks_before_wait4
         ..OsConfig::default()
     };
 
-    let host = new_host();
     let run_fut = tokio::spawn(async move {
         let handle = start_os(&host, cfg).await;
         let budget = Arc::clone(handle.budget());
@@ -385,6 +386,8 @@ async fn sigkill_during_execve_old_vm_flush_waits_for_writeback_before_wait4_ret
     d.write_stdout(rbuf, 8);
     let driver_wasm = d.finish();
 
+    let host = new_host();
+    precompile(&host, &[&after_wasm, &before_wasm, &driver_wasm]);
     let mut rootfs = BaseImage::new();
     rootfs.insert_file("/bin/after", 0o755, after_wasm);
     rootfs.insert_file("/bin/before", 0o755, before_wasm);
@@ -414,7 +417,6 @@ async fn sigkill_during_execve_old_vm_flush_waits_for_writeback_before_wait4_ret
         ..OsConfig::default()
     };
 
-    let host = new_host();
     let run_fut = tokio::spawn(async move {
         let handle = start_os(&host, cfg).await;
         let budget = Arc::clone(handle.budget());

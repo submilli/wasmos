@@ -56,6 +56,14 @@ pub fn wasm_config(wasm: &[u8], argv: &[&str], env: &[&str], stdin: &[u8]) -> Os
     }
 }
 
+/// Compiles `modules` into `host`'s cache, so that an OS on `host` loads them without compiling.
+/// For a test that times what its OS does: compiling can take long on a busy machine.
+pub fn precompile(host: &Host, modules: &[&[u8]]) {
+    for module in modules {
+        host.compile(module).unwrap_or_else(|e| panic!("precompile: {e:?}"));
+    }
+}
+
 /// Creates an OS from `config` on `host` and starts it.
 pub async fn start_os(host: &Arc<Host>, config: OsConfig) -> OsHandle {
     host.create_os(config)

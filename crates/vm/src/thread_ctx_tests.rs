@@ -267,7 +267,7 @@ async fn boot_pid1(
         ..OsConfig::default()
     };
     let os = host.create_os(config).unwrap_or_else(|e| panic!("create_os failed: {e:?}"));
-    let (handle, booted) = os.boot().await.unwrap_or_else(|e| panic!("boot failed: {e:?}"));
+    let (handle, booted, _epoch_run) = os.boot().await.unwrap_or_else(|e| panic!("boot failed: {e:?}"));
     assert!(booted);
     let proc_vm = {
         let mut k = handle.lock_kernel().unwrap_or_else(|e| panic!("{e:?}"));

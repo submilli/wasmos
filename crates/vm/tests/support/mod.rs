@@ -18,8 +18,8 @@ pub use dylink_enc::DynMod;
 pub use passive_data::passive_data;
 pub use os_slot::OsSlot;
 pub use run::{
-    new_host, run_os, run_os_blocking, run_wasm, run_wasm_with_env, run_wasm_with_limits,
-    start_os, strs, test_runtime, wasm_config, LeakCheck,
+    new_host, precompile, run_os, run_os_blocking, run_wasm, run_wasm_with_env,
+    run_wasm_with_limits, start_os, strs, test_runtime, wasm_config, LeakCheck,
 };
 pub use wasm_enc::{push_section, push_sleb, push_str, push_uleb};
 pub use wasmos_abi::linux;

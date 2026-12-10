@@ -23,6 +23,7 @@ use wasmos_kernel::state::FdEntry;
 use wasmos_kernel::syscall::process::resolve_executable_or_shebang;
 use wasmos_kernel::vfs::{ProcView, Vfs, normalize_lexical};
 
+use crate::epoch::EpochRunGuard;
 use crate::error::{GuestFault, KernelBug, KernelError, RunOutput};
 use crate::fault::VmError;
 use crate::host::Host;
@@ -58,6 +59,8 @@ struct Loaded {
     root_fds: BTreeMap<i32, FdEntry>,
     /// `None` when loading the image hit the memory limit: the OS is already ending.
     prepared: Option<PreparedProcessVm>,
+    /// Dropped after `handle`, whose teardown still needs the epoch to advance.
+    epoch_run: EpochRunGuard,
 }
 
 /// The command an OS runs when its `argv` is empty.
@@ -147,6 +150,9 @@ impl Os {
             .ok_or(KernelBug::Invariant("an OS boots once"))?;
         let (mut os, boot, resolved) = self.mount_and_resolve(boot).await?;
         let (module, target_header) = os.host.compile_cached_arc(&resolved.bytes)?;
+        // From here guest code can run (a start function, then the process): the Host's epoch
+        // ticks for this OS. Not earlier, so compiling does not keep the ticker awake.
+        let epoch_run = os.host.enter_epoch_run();
 
         let kernel = os.kernel_mut();
         kernel.boot_instant = kernel.clock.now_instant();
@@ -193,18 +199,19 @@ impl Os {
             }
             Err(e) => return Err(e.into()),
         };
-        Ok(Loaded { handle, main, root_fds, prepared })
+        Ok(Loaded { handle, main, root_fds, prepared, epoch_run })
     }
 
     /// Loads the main process and makes it runnable, without anything to run it. Returns
-    /// whether there is a main process: none when its image did not fit the memory limit.
-    pub(crate) async fn boot(self) -> Result<(OsHandle, bool), KernelError> {
-        let Loaded { handle, main, root_fds, prepared } = self.load_main().await?;
+    /// whether there is a main process (none when its image did not fit the memory limit) and
+    /// the guard that keeps the Host's epoch ticking for this OS.
+    pub(crate) async fn boot(self) -> Result<(OsHandle, bool, EpochRunGuard), KernelError> {
+        let Loaded { handle, main, root_fds, prepared, epoch_run } = self.load_main().await?;
         let booted = prepared.is_some();
         if let Some(prepared) = prepared {
             register_main(handle.os(), main, root_fds, prepared)?;
         }
-        Ok((handle, booted))
+        Ok((handle, booted, epoch_run))
     }
 
     /// Boots the main process and starts the vCPUs (`docs/arch.md` §12.2): finds the command in
@@ -214,8 +221,7 @@ impl Os {
     /// Fails if the command cannot be found, is not a valid executable, or cannot be loaded.
     /// An OS whose image does not fit its memory limit starts and ends at once as `OomKilled`.
     pub async fn start(self) -> Result<OsHandle, KernelError> {
-        let epoch_run = self.host.enter_epoch_run();
-        let (mut handle, booted) = self.boot().await?;
+        let (mut handle, booted, epoch_run) = self.boot().await?;
         handle.supervise(booted, epoch_run);
         Ok(handle)
     }

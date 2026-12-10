@@ -118,13 +118,17 @@ fn build_preemption_probe_mod(rounds: usize) -> Vec<u8> {
 }
 
 /// A 64 MiB OS that runs `/bin/<main>` (`main_wasm`) with `/bin/spinner` (`spinner`) beside it.
+/// The spinner is compiled here, into `host`'s cache, so that no run spends slices compiling it:
+/// these tests measure slices.
 fn spinner_config(
+    host: &Host,
     main: &str,
     main_wasm: &[u8],
     spinner: &[u8],
     vcpus: usize,
     slice_ticks: u64,
 ) -> OsConfig {
+    host.compile(spinner).unwrap_or_else(|e| panic!("compile spinner: {e:?}"));
     let exe = format!("/bin/{main}");
     let mut rootfs = BaseImage::new();
     rootfs.insert_file("/bin/spinner", 0o755, spinner.to_vec());
@@ -161,7 +165,7 @@ async fn tight_loop_cannot_hold_vcpu_beyond_one_slice() {
     let spinner = build_infinite_tight_loop_mod();
     let probe = build_preemption_probe_mod(5);
     let os = host
-        .create_os(spinner_config("probe", &probe, &spinner, 1, slice_ticks))
+        .create_os(spinner_config(&host, "probe", &probe, &spinner, 1, slice_ticks))
         .unwrap_or_else(|e| panic!("create_os: {e:?}"));
     assert_eq!(os.slice_ticks(), slice_ticks);
     assert_eq!(os.slice_duration(), Duration::from_millis(8));
@@ -239,8 +243,9 @@ async fn pid1_exit_interrupts_long_slice_spinner_on_sibling_vcpu_immediately() {
     let parent = p.finish();
 
     let spinner = build_infinite_tight_loop_mod();
+    let cfg = spinner_config(&host, "parent", &parent, &spinner, 2, 1_000);
     let t0 = Instant::now();
-    let out = run_os(&host, spinner_config("parent", &parent, &spinner, 2, 1_000))
+    let out = run_os(&host, cfg)
         .await
         .unwrap_or_else(|e| panic!("run parent failed: {e:?}"));
     let wall = t0.elapsed();
@@ -259,8 +264,9 @@ async fn configurable_slice_ticks_scales_tight_loop_slice_length() {
     let probe = build_preemption_probe_mod(4);
 
     // Run 1: 1-tick slices (5ms nominal each -> ~20ms total for 4 rounds).
+    let short_cfg = spinner_config(&host, "probe", &probe, &spinner, 1, 1);
     let ep_short_0 = host.current_epoch();
-    let short_out = run_os(&host, spinner_config("probe", &probe, &spinner, 1, 1))
+    let short_out = run_os(&host, short_cfg)
         .await
         .unwrap_or_else(|e| panic!("short run failed: {e:?}"));
     let ep_short_delta = host.current_epoch().saturating_sub(ep_short_0);
@@ -274,8 +280,9 @@ async fn configurable_slice_ticks_scales_tight_loop_slice_length() {
         .saturating_sub(short_vals.first().copied().unwrap_or(0));
 
     // Run 2: 6-tick slices (30ms nominal each -> ~120ms total for 4 rounds).
+    let long_cfg = spinner_config(&host, "probe", &probe, &spinner, 1, 6);
     let ep_long_0 = host.current_epoch();
-    let long_out = run_os(&host, spinner_config("probe", &probe, &spinner, 1, 6))
+    let long_out = run_os(&host, long_cfg)
         .await
         .unwrap_or_else(|e| panic!("long run failed: {e:?}"));
     let ep_long_delta = host.current_epoch().saturating_sub(ep_long_0);
@@ -318,10 +325,10 @@ async fn two_oses_share_one_host_ticker_with_independent_slices_and_yield_hook()
 
     let slice_of = |d: Duration| duration_to_slice_ticks(d, host.epoch_tick_interval());
     let os_a = host
-        .create_os(spinner_config("probe", &probe, &spinner, 1, slice_of(Duration::from_millis(5))))
+        .create_os(spinner_config(&host, "probe", &probe, &spinner, 1, slice_of(Duration::from_millis(5))))
         .unwrap_or_else(|e| panic!("create_os a: {e:?}"));
     let os_b = host
-        .create_os(spinner_config("probe", &probe, &spinner, 1, slice_of(Duration::from_millis(25))))
+        .create_os(spinner_config(&host, "probe", &probe, &spinner, 1, slice_of(Duration::from_millis(25))))
         .unwrap_or_else(|e| panic!("create_os b: {e:?}"));
     assert_eq!(os_a.slice_ticks(), 1);
     assert_eq!(os_b.slice_ticks(), 5);

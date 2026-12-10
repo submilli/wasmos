@@ -21,7 +21,7 @@ use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
 
 use support::{
     Arg, BaseImage, BindMount, Console, Errno, OsConfig, TargetHeader, WasmProg, WasmScalar, linux,
-    lookup_by_import_name, new_host, passive_data, push_section, push_sleb, push_str, push_uleb,
+    lookup_by_import_name, new_host, precompile, passive_data, push_section, push_sleb, push_str, push_uleb,
     run_os, strs,
 };
 
@@ -309,6 +309,8 @@ async fn single_vcpu_sibling_process_runs_while_peer_blocks_in_bind_dlopen() {
 
     let ticker = build_sleeping_ticker(b"TICK_DURING_DLOPEN\n", 15_000_000);
     let main_dyn = encode_dynamic_dlopen_spawner();
+    let host = new_host();
+    precompile(&host, &[&ticker, &main_dyn]);
     let mut rootfs = BaseImage::new();
     rootfs.insert_file("/bin/ticker", 0o755, ticker);
     rootfs.insert_file("/bin/main_dyn", 0o755, main_dyn);
@@ -330,7 +332,6 @@ async fn single_vcpu_sibling_process_runs_while_peer_blocks_in_bind_dlopen() {
         ..OsConfig::default()
     };
 
-    let host = new_host();
     let run_fut = tokio::spawn(async move { run_os(&host, cfg).await });
     let first_chunk = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
         .await
@@ -417,6 +418,8 @@ async fn single_vcpu_sibling_runs_during_exit_map_shared_flush_and_wait4_sees_fl
     c.write_stdout(rbuf, 8);
     let coord_wasm = c.finish();
 
+    let host = new_host();
+    precompile(&host, &[&writer_wasm, &ticker_wasm, &coord_wasm]);
     let mut rootfs = BaseImage::new();
     rootfs.insert_file("/bin/writer", 0o755, writer_wasm);
     rootfs.insert_file("/bin/ticker", 0o755, ticker_wasm);
@@ -439,7 +442,6 @@ async fn single_vcpu_sibling_runs_during_exit_map_shared_flush_and_wait4_sees_fl
         ..OsConfig::default()
     };
 
-    let host = new_host();
     let run_fut = tokio::spawn(async move { run_os(&host, cfg).await });
     let tick_msg = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
         .await
