@@ -4,7 +4,7 @@
 
 #![allow(clippy::panic)]
 
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use wasmos_abi::linux::{AT_FDCWD, AT_REMOVEDIR, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, RENAME_EXCHANGE};
 use wasmos_abi::wire::inotify::{
@@ -18,6 +18,7 @@ use super::inotify_tests::{Ev, close, events, init, mkdir, open, touch, watch};
 use super::io::{sys_pread64, sys_pwrite64};
 use super::{SyscallHarness, SyscallOutcome};
 use crate::mem::GuestMem;
+use crate::vfs::MemHostFs;
 
 fn e(wd: i32, mask: u32, cookie: u32, name: &str) -> Ev {
     (wd, mask, cookie, name.to_string())
@@ -50,14 +51,12 @@ fn moved_pair(evs: &[Ev]) -> u32 {
     from
 }
 
-/// A harness with a fresh host directory bind-mounted read-write at `/mnt`.
-fn bind_harness(tag: &str) -> (SyscallHarness, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("wasmos-inotify-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(std::fs::create_dir_all(&dir).is_ok());
+/// A harness with a fresh host filesystem whose root is bind-mounted read-write at `/mnt`.
+fn bind_harness() -> (SyscallHarness, Arc<MemHostFs>) {
+    let host = MemHostFs::new();
     let mut h = SyscallHarness::new();
-    h.kernel.vfs.add_bind_mount("/mnt", dir.clone(), false);
-    (h, dir)
+    h.kernel.vfs.add_bind_dir("/mnt", host.root(), false);
+    (h, host)
 }
 
 /// Creates, writes, closes, renames and deletes in watched directory `dir`, checking each step.
@@ -94,10 +93,10 @@ fn a_watched_overlay_directory_sees_its_children_come_and_go() {
 
 #[test]
 fn a_watched_bind_mounted_directory_sees_its_children_come_and_go() {
-    let (mut h, dir) = bind_harness("dir");
+    let (mut h, host) = bind_harness();
     mkdir(&mut h, "/mnt/w");
     directory_lifecycle(&mut h, "/mnt/w");
-    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(host.list("w"), Vec::<String>::new());
 }
 
 /// A watch on file `path` (in watched directory `dir`): attribute and content changes, a
@@ -145,10 +144,10 @@ fn a_watched_overlay_file_reports_changes_follows_a_rename_and_goes_with_its_del
 
 #[test]
 fn a_watched_bind_mounted_file_reports_changes_follows_a_rename_and_goes_with_its_deletion() {
-    let (mut h, dir) = bind_harness("file");
+    let (mut h, host) = bind_harness();
     mkdir(&mut h, "/mnt/w");
     watched_file(&mut h, "/mnt/w");
-    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(host.list("w"), Vec::<String>::new());
 }
 
 #[test]

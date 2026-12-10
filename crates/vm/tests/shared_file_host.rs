@@ -20,7 +20,7 @@ mod host_file_tests {
     use wasmos_vm::{OsOutcome, RunOutput};
 
     use super::support::{
-        Arg, BaseImage, BindMount, Errno, OsConfig, PAGE_SIZE, TargetHeader, WasmProg, decode_i64s,
+        Arg, BaseImage, Mount, Errno, OsConfig, PAGE_SIZE, TargetHeader, WasmProg, decode_i64s,
         linux, new_host, push_uleb, start_os, strs,
     };
 
@@ -43,7 +43,7 @@ mod host_file_tests {
         base.insert_file("/bin/test", 0o755, Arc::<[u8]>::from(wasm));
         let cfg = OsConfig {
             rootfs: base,
-            mounts: vec![BindMount { guest_prefix: "/host".into(), host_root: dir.to_path_buf(), read_only: false }],
+            mounts: vec![Mount::host_path("/host", dir.to_path_buf(), false)],
             argv: strs(&["/bin/test"]),
             memory_max: budget,
             vcpus: 2,

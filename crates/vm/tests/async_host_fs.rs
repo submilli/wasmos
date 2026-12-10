@@ -1,145 +1,73 @@
-//! End-to-end concurrency and non-blocking verification for off-thread `HostFs` bind-mount I/O
-//! (worker-thread isolation, intra-process/cross-process progress, idle wait, and `SIGKILL` budget).
+//! End-to-end scheduling of reads of a bind-mounted file, which run on the blocking pool: no host
+//! operation runs on a vCPU worker thread, a sibling thread and a sibling process keep running
+//! while one thread waits for a held read, a single-thread OS waiting for one is not taken for
+//! deadlocked, and `SIGKILL` of a process whose read is in flight ends it and leaks no budget.
 
 #![allow(clippy::panic)]
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 use wasmos_abi::DEFAULT_TASK_SIZE;
-use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
+use wasmos_kernel::vfs::{Gate, HostOp, HostProbe};
 use wasmos_vm::Host;
 
 use support::{
-    Arg, BaseImage, BindMount, Console, Errno, LeakCheck, OsConfig, OsSlot, VmInputEvent, WasmProg,
-    linux, push_sleb, push_uleb, run_os, start_os, strs,
+    Arg, BaseImage, Console, LeakCheck, Mount, OsConfig, OsSlot, VmInputEvent, WasmProg, linux,
+    push_sleb, push_uleb, run_os, start_os, strs,
 };
 
-struct Gate {
-    entered: AtomicBool,
-    released: Mutex<bool>,
-    cvar: Condvar,
+/// The file the guest reads, in the directory mounted at `/mnt`.
+const SLOW: &str = "slow.txt";
+
+/// A read of [`SLOW`] through its open handle.
+fn is_slow_read(op: HostOp, path: &str) -> bool {
+    matches!(op, HostOp::ReadAt { .. }) && path == SLOW
 }
 
-impl Gate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self { entered: AtomicBool::new(false), released: Mutex::new(false), cvar: Condvar::new() })
-    }
-
-    fn wait_and_mark(&self) {
-        self.entered.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.released.lock() {
-            while !*guard {
-                let Ok(next) = self.cvar.wait(guard) else { break };
-                guard = next;
-            }
-        }
-    }
-
-    fn release(&self) {
-        if let Ok(mut guard) = self.released.lock() {
-            *guard = true;
-            self.cvar.notify_all();
-        }
-    }
+/// A probed host directory with [`SLOW`] in it, and whether any operation on it ran on a vCPU
+/// worker thread.
+struct SlowHost {
+    probe: Arc<HostProbe>,
+    on_worker: Arc<AtomicBool>,
 }
 
-enum ReadMode {
-    Gate(Arc<Gate>),
-    Delay(Duration),
-}
-
-struct AssertingHostFs {
-    mode: ReadMode,
-    payload: Vec<u8>,
-    /// The OS whose kernel lock a read checks.
-    os: OsSlot,
-    saw_kernel_unlocked: AtomicBool,
-    read_calls: AtomicUsize,
-    finished_reads: AtomicUsize,
-}
-
-impl AssertingHostFs {
-    fn new(mode: ReadMode, payload: &[u8]) -> Arc<Self> {
-        Arc::new(Self {
-            mode,
-            payload: payload.to_vec(),
-            os: OsSlot::new(),
-            saw_kernel_unlocked: AtomicBool::new(false),
-            read_calls: AtomicUsize::new(0),
-            finished_reads: AtomicUsize::new(0),
-        })
-    }
-}
-
-fn assert_off_worker() {
-    assert!(!std::thread::current().name().is_some_and(|n| n.starts_with("wasmos-worker")));
-}
-
-impl HostFs for AssertingHostFs {
-    fn canonicalize(&self, path: &Path) -> Result<PathBuf, Errno> {
-        assert_off_worker();
-        Ok(path.to_path_buf())
-    }
-
-    fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
-        assert_off_worker();
-        let (kind, len) = if path == Path::new("/mock") {
-            (HostEntryKind::Dir, 0)
-        } else if path == Path::new("/mock/slow.txt") {
-            (HostEntryKind::File, u64::try_from(self.payload.len()).unwrap_or(0))
-        } else {
-            return Err(Errno::Enoent);
-        };
-        Ok(HostMetadata { kind, len, mtime_sec: 1_700_000_000, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755 })
-    }
-
-    fn read_all(&self, path: &Path, _max: u64) -> Result<Vec<u8>, Errno> {
-        assert_off_worker();
-        (path == Path::new("/mock/slow.txt")).then(|| self.payload.clone()).ok_or(Errno::Enoent)
-    }
-
-    fn read_at(&self, path: &Path, offset: u64, max_len: usize) -> Result<Vec<u8>, Errno> {
-        assert_off_worker();
-        if path != Path::new("/mock/slow.txt") {
-            return Err(Errno::Enoent);
-        }
-        self.read_calls.fetch_add(1, Ordering::Relaxed);
-        match &self.mode {
-            ReadMode::Gate(g) => g.wait_and_mark(),
-            ReadMode::Delay(d) => {
-                std::thread::sleep(*d);
-                if let Some(active) = self.os.get() {
-                    if !active.is_kernel_locked() {
-                        self.saw_kernel_unlocked.store(true, Ordering::Release);
-                    }
+impl SlowHost {
+    fn new(payload: &[u8]) -> Self {
+        let probe = HostProbe::new();
+        assert_eq!(probe.fs().write(SLOW, payload), Ok(()));
+        let on_worker = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&on_worker);
+        probe.before(
+            |_, _| true,
+            move |_, _| {
+                if std::thread::current().name().is_some_and(|n| n.starts_with("wasmos-worker")) {
+                    seen.store(true, Ordering::Release);
                 }
-            }
-        }
-        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(self.payload.len());
-        let end = start.saturating_add(max_len).min(self.payload.len());
-        let out = self.payload.get(start..end).unwrap_or(&[]).to_vec();
-        self.finished_reads.fetch_add(1, Ordering::Relaxed);
-        Ok(out)
+            },
+        );
+        Self { probe, on_worker }
     }
 
-    fn create_empty(&self, _: &Path) -> Result<(), Errno> { assert_off_worker(); Err(Errno::Erofs) }
-    fn write_at(&self, _: &Path, _: u64, _: &[u8], _: bool, _: u64) -> Result<(usize, u64), Errno> { assert_off_worker(); Err(Errno::Erofs) }
-    fn truncate(&self, _: &Path, _: u64) -> Result<(), Errno> { assert_off_worker(); Err(Errno::Erofs) }
-    fn mkdir(&self, _: &Path, _: u32) -> Result<(), Errno> { assert_off_worker(); Err(Errno::Erofs) }
-    fn unlink(&self, _: &Path, _: bool) -> Result<(), Errno> { assert_off_worker(); Err(Errno::Erofs) }
-    fn rename(&self, _: &Path, _: &Path) -> Result<(), Errno> { assert_off_worker(); Err(Errno::Erofs) }
-    fn hard_link(&self, _: &Path, _: &Path) -> Result<(), Errno> { assert_off_worker(); Err(Errno::Erofs) }
-    fn symlink(&self, _: &str, _: &Path) -> Result<(), Errno> { assert_off_worker(); Err(Errno::Erofs) }
-    fn readlink(&self, _: &Path) -> Result<PathBuf, Errno> { assert_off_worker(); Err(Errno::Einval) }
-    fn readdir(&self, _: &Path) -> Result<Vec<(String, HostEntryKind)>, Errno> {
-        assert_off_worker();
-        Ok(vec![("slow.txt".to_string(), HostEntryKind::File)])
+    /// Holds every read of [`SLOW`] until the gate is released.
+    fn hold_reads(&self) -> Arc<Gate> {
+        self.probe.hold(is_slow_read)
+    }
+
+    fn slow_reads(&self) -> usize {
+        self.probe.count(is_slow_read)
+    }
+
+    fn assert_off_workers(&self) {
+        assert!(
+            !self.on_worker.load(Ordering::Acquire),
+            "a host operation ran on a vCPU worker thread: {:?}",
+            self.probe.log()
+        );
     }
 }
 
@@ -151,7 +79,7 @@ fn spawn_gate_watcher(gate: Arc<Gate>, needle: u8) -> GateWatcher {
         let mut saw = false;
         let mut captured = Vec::new();
         while let Some(chunk) = rx.recv().await {
-            if !saw && gate.entered.load(Ordering::Acquire) && chunk.contains(&needle) {
+            if !saw && gate.entered() && chunk.contains(&needle) {
                 saw = true;
                 gate.release();
             }
@@ -198,20 +126,16 @@ fn build_slow_reader_wasm() -> Vec<u8> {
     p.finish()
 }
 
-/// A 1-vCPU, 32 MiB OS running `argv0` from `base` with `/mock` of `host_fs` bound at `/mnt`.
-fn base_cfg(base: BaseImage, argv0: &str, host_fs: Arc<dyn HostFs>, console: Console) -> OsConfig {
+/// A 1-vCPU, 32 MiB OS running `argv0` from `base` with the directory of `host` bound read-only
+/// at `/mnt`.
+fn base_cfg(base: BaseImage, argv0: &str, host: &SlowHost, console: Console) -> OsConfig {
     OsConfig {
         rootfs: base,
-        mounts: vec![BindMount {
-            guest_prefix: "/mnt".to_string(),
-            host_root: PathBuf::from("/mock"),
-            read_only: true,
-        }],
+        mounts: vec![Mount::dir("/mnt", host.probe.root(), true)],
         argv: strs(&[argv0]),
         env: strs(&["PATH=/bin"]),
         memory_max: 32 << 20,
         vcpus: 1,
-        host_fs,
         console,
         ..OsConfig::default()
     }
@@ -224,8 +148,8 @@ fn live_output(out_tx: mpsc::UnboundedSender<Vec<u8>>) -> Console {
 
 #[tokio::test]
 async fn same_process_sibling_thread_runs_while_thread_is_blocked_in_host_fs() {
-    let gate = Gate::new();
-    let host = AssertingHostFs::new(ReadMode::Gate(Arc::clone(&gate)), b"ASYNC_OK");
+    let host = SlowHost::new(b"ASYNC_OK");
+    let gate = host.hold_reads();
 
     let mut p = WasmProg::new().with_mem_pages(8);
     let path = p.cstr("/mnt/slow.txt");
@@ -293,30 +217,31 @@ async fn same_process_sibling_thread_runs_while_thread_is_blocked_in_host_fs() {
     base.insert_file("/bin/app", 0o755, p.finish());
 
     let (out_tx, watcher) = spawn_gate_watcher(Arc::clone(&gate), b'S');
-    let cfg = base_cfg(base, "/bin/app", host.clone(), live_output(out_tx));
+    let cfg = base_cfg(base, "/bin/app", &host, live_output(out_tx));
 
     let run = tokio::time::timeout(Duration::from_secs(10), run_os(&single_worker_host(), cfg))
         .await;
     gate.release();
     let out = run
-        .unwrap_or_else(|_| panic!("timed out: sibling thread stalled while thread 1 was in HostFs"))
+        .unwrap_or_else(|_| panic!("timed out: sibling thread stalled while thread 1 waited for a host read"))
         .unwrap_or_else(|e| panic!("run failed: {e:?}"));
     let (saw_sibling, captured) = watcher.await.unwrap_or((false, Vec::new()));
 
-    assert!(saw_sibling, "sibling thread must run and emit 'S' while thread 1 is parked in HostFs");
+    assert!(saw_sibling, "sibling thread must run and emit 'S' while thread 1 waits for a host read");
     assert_eq!(out.exit_code, 0);
     assert!(
         String::from_utf8_lossy(&captured).contains("ASYNC_OK"),
         "expected ASYNC_OK in live stdout, got {:?}",
         String::from_utf8_lossy(&captured)
     );
-    assert_eq!(host.read_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host.slow_reads(), 1);
+    host.assert_off_workers();
 }
 
 #[tokio::test]
 async fn sibling_process_runs_while_child_blocked_in_host_fs() {
-    let gate = Gate::new();
-    let host = AssertingHostFs::new(ReadMode::Gate(Arc::clone(&gate)), b"CHILD_OK");
+    let host = SlowHost::new(b"CHILD_OK");
+    let gate = host.hold_reads();
 
     let mut parent = WasmProg::new();
     let child_path = parent.cstr("/bin/child");
@@ -359,58 +284,76 @@ async fn sibling_process_runs_while_child_blocked_in_host_fs() {
     base.insert_file("/bin/child", 0o755, build_slow_reader_wasm());
 
     let (out_tx, watcher) = spawn_gate_watcher(Arc::clone(&gate), b'P');
-    let cfg = base_cfg(base, "/bin/parent", host.clone(), live_output(out_tx));
+    let cfg = base_cfg(base, "/bin/parent", &host, live_output(out_tx));
 
     let run = tokio::time::timeout(Duration::from_secs(10), run_os(&single_worker_host(), cfg))
         .await;
     gate.release();
     let out = run
-        .unwrap_or_else(|_| panic!("timed out: parent stalled while child was in HostFs"))
+        .unwrap_or_else(|_| panic!("timed out: parent stalled while child waited for a host read"))
         .unwrap_or_else(|e| panic!("run failed: {e:?}"));
     let (saw_parent, captured) = watcher.await.unwrap_or((false, Vec::new()));
 
-    assert!(saw_parent, "parent process must run syscalls while child is parked in HostFs");
+    assert!(saw_parent, "parent process must run syscalls while child waits for a host read");
     assert_eq!(out.exit_code, 0);
     assert!(
         String::from_utf8_lossy(&captured).contains("CHILD_OK"),
         "expected CHILD_OK in live stdout, got {:?}",
         String::from_utf8_lossy(&captured)
     );
-    assert_eq!(host.read_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host.slow_reads(), 1);
+    host.assert_off_workers();
 }
 
 #[tokio::test]
 async fn single_thread_os_in_host_fs_does_not_false_deadlock() {
-    let host = AssertingHostFs::new(ReadMode::Delay(Duration::from_millis(80)), b"ASYNC_OK");
+    let host = SlowHost::new(b"ASYNC_OK");
+    // The read takes 80 ms, and then looks at the kernel lock of the OS it is made for.
+    let os = Arc::new(OsSlot::new());
+    let saw_kernel_unlocked = Arc::new(AtomicBool::new(false));
+    let (slot, unlocked) = (Arc::clone(&os), Arc::clone(&saw_kernel_unlocked));
+    host.probe.before(is_slow_read, move |_, _| {
+        std::thread::sleep(Duration::from_millis(80));
+        if slot.get().is_some_and(|active| !active.is_kernel_locked()) {
+            unlocked.store(true, Ordering::Release);
+        }
+    });
     let mut base = BaseImage::new();
     base.insert_file("/bin/reader", 0o755, build_slow_reader_wasm());
 
-    let cfg = base_cfg(base, "/bin/reader", host.clone(), Console::default());
+    let cfg = base_cfg(base, "/bin/reader", &host, Console::default());
 
     let (out, leak) = tokio::time::timeout(Duration::from_secs(10), async {
         let handle = start_os(&single_worker_host(), cfg).await;
-        host.os.bind(handle.os());
+        os.bind(handle.os());
         let leak = LeakCheck::of(&handle);
         (handle.wait().await.unless_faulted(), leak)
     })
     .await
-    .unwrap_or_else(|_| panic!("timed out waiting for single-thread HostFs read"));
+    .unwrap_or_else(|_| panic!("timed out waiting for single-thread host read"));
     let out = out.unwrap_or_else(|e| panic!("wait failed: {e:?}"));
 
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout, b"ASYNC_OK");
-    assert_eq!(host.read_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host.slow_reads(), 1);
     assert!(
-        host.saw_kernel_unlocked.load(Ordering::Acquire),
-        "HostFs::read_at must observe Os::is_kernel_locked() == false"
+        saw_kernel_unlocked.load(Ordering::Acquire),
+        "a host read must observe Os::is_kernel_locked() == false"
     );
+    host.assert_off_workers();
     leak.assert_released();
 }
 
 #[tokio::test]
 async fn sigkill_during_in_flight_host_fs_exits_promptly_and_leaks_zero_budget() {
-    let gate = Gate::new();
-    let host = AssertingHostFs::new(ReadMode::Gate(Arc::clone(&gate)), b"NEVER_DELIVERED");
+    let host = SlowHost::new(b"NEVER_DELIVERED");
+    let gate = host.hold_reads();
+    // Counts the held read once it has been let through.
+    let let_through = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&let_through);
+    host.probe.before(is_slow_read, move |_, _| {
+        counter.fetch_add(1, Ordering::Release);
+    });
 
     let mut parent = WasmProg::new();
     let child_path = parent.cstr("/bin/child");
@@ -440,14 +383,14 @@ async fn sigkill_during_in_flight_host_fs_exits_promptly_and_leaks_zero_budget()
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
     let gate_watch = Arc::clone(&gate);
     let trigger = tokio::spawn(async move {
-        while !gate_watch.entered.load(Ordering::Acquire) {
+        while !gate_watch.entered() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         let _ = in_tx.send(VmInputEvent::Input(b"K\n".to_vec()));
     });
 
     let console = Console { tty: true, input: Some(in_rx), ..Console::default() };
-    let cfg = base_cfg(base, "/bin/parent", host.clone(), console);
+    let cfg = base_cfg(base, "/bin/parent", &host, console);
 
     let (out, budget) = tokio::time::timeout(Duration::from_secs(10), async {
         let handle = start_os(&single_worker_host(), cfg).await;
@@ -455,18 +398,21 @@ async fn sigkill_during_in_flight_host_fs_exits_promptly_and_leaks_zero_budget()
         (handle.wait().await.unless_faulted(), budget)
     })
     .await
-    .unwrap_or_else(|_| panic!("SIGKILL mid-HostFs must not hang waiting for stuck HostFs op"));
+    .unwrap_or_else(|_| panic!("SIGKILL during a host read must not wait for the read"));
     let out = out.unwrap_or_else(|e| panic!("wait failed: {e:?}"));
     let _ = trigger.await;
     assert_eq!(out.exit_code, 0);
 
-    // Release the detached blocking task after VM exit and confirm zero budget leak.
+    // The OS is gone and the read is still held: let it go on and confirm zero budget leak.
+    assert_eq!(let_through.load(Ordering::Acquire), 0);
     gate.release();
     for _ in 0..200 {
-        if host.finished_reads.load(Ordering::Acquire) >= 1 && budget.used() == 0 {
+        if let_through.load(Ordering::Acquire) >= 1 && budget.used() == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert_eq!(let_through.load(Ordering::Acquire), 1, "the held read never went on");
     assert_eq!(budget.used(), 0);
+    host.assert_off_workers();
 }

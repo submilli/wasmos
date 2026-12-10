@@ -244,6 +244,7 @@ impl AddressSpace {
                 path,
                 offset,
                 file_writable,
+                host,
             } => VmaBacking::File {
                 ino,
                 path,
@@ -251,6 +252,8 @@ impl AddressSpace {
                 valid_len: plan.requested_len.min(plan.aligned_len),
                 file_writable,
                 may_have_dirty: plan.sharing == VmaSharing::Shared && plan.prot.contains_write(),
+                // Only a mapping that can be written back holds its file open.
+                host: host.filter(|_| plan.sharing == VmaSharing::Shared && file_writable),
             },
             MmapBackingReq::SharedObject { object, offset, writable } => {
                 VmaBacking::SharedObject { object, offset, writable }
@@ -428,6 +431,7 @@ impl AddressSpace {
                         ino: span.ino,
                         path: span.path,
                         file_off: span.file_off.saturating_add(ov_s.saturating_sub(span.start)),
+                        host: span.host,
                     });
                 }
             }

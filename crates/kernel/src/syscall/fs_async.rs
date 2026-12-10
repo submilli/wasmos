@@ -14,6 +14,7 @@ pub use self::io_ops::{
     BIND_IO_CHUNK_CAP, dispatch_bind_read_at, dispatch_bind_read_at_guarded, dispatch_bind_stat,
     dispatch_bind_unit, dispatch_bind_write_chunk, dispatch_bind_write_iov_append,
 };
+pub(crate) use self::io_ops::write_bind;
 pub use self::two_path::dispatch_two_path_at;
 
 use std::sync::{Arc, Mutex};

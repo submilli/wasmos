@@ -17,7 +17,7 @@ fn link(h: &mut crate::syscall::SyscallHarness, old: &str, new: &str) -> Syscall
 
 #[test]
 fn bind_hard_link_shares_identity_and_counts_links() {
-    let (mut h, dir) = bind_harness("bind-identity");
+    let (mut h, host) = bind_harness();
     let fd = open(&mut h, "/mnt/temp", O_CREAT | O_EXCL | O_RDWR);
     assert_eq!(pwrite(&mut h, fd, b"lock", 0), SyscallOutcome::ok(4));
     let alone = fstat(&mut h, fd);
@@ -38,25 +38,24 @@ fn bind_hard_link_shares_identity_and_counts_links() {
     assert_eq!(by_fd, lstat(&mut h, "/mnt/target").map(|s| (s.dev, s.ino, s.nlink)));
     close(&mut h, fd);
     assert_eq!(lstat(&mut h, "/mnt/target").map(|s| s.nlink), Ok(1));
-    assert_eq!(std::fs::read(dir.join("target")).ok(), Some(b"lock".to_vec()));
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(host.read("target"), Some(b"lock".to_vec()));
+    assert_eq!(host.metadata("target").map(|m| m.nlink), Some(1));
 }
 
 #[test]
 fn bind_unlink_of_one_closed_link_drops_the_count() {
-    let (mut h, dir) = bind_harness("bind-nlink");
+    let (mut h, _host) = bind_harness();
     let fd = open(&mut h, "/mnt/a", O_CREAT | O_RDWR);
     close(&mut h, fd);
     assert_eq!(link(&mut h, "/mnt/a", "/mnt/b"), SyscallOutcome::ok(0));
     assert_eq!(lstat(&mut h, "/mnt/b").map(|s| s.nlink), Ok(2));
     assert_eq!(unlink(&mut h, "/mnt/a"), SyscallOutcome::ok(0));
     assert_eq!(lstat(&mut h, "/mnt/b").map(|s| s.nlink), Ok(1));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn bind_files_never_share_a_device_with_the_overlay_and_statx_agrees() {
-    let (mut h, dir) = bind_harness("bind-dev");
+    let (mut h, _host) = bind_harness();
     let fd = open(&mut h, "/mnt/f", O_CREAT | O_RDWR);
     let overlay = open(&mut h, "/f", O_CREAT | O_RDWR);
     let bind_st = fstat(&mut h, fd);
@@ -75,5 +74,4 @@ fn bind_files_never_share_a_device_with_the_overlay_and_statx_agrees() {
     let want_major = ((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff);
     let want_minor = ((dev >> 12) & 0xffff_ff00) | (dev & 0xff);
     assert_eq!((major, minor), (Ok(want_major), Ok(want_minor)));
-    let _ = std::fs::remove_dir_all(&dir);
 }

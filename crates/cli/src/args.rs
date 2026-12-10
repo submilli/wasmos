@@ -5,9 +5,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
-use wasmos_kernel::vfs::BindMount;
 use wasmos_oci::ImageStore;
-use wasmos_vm::{MAX_OS_VCPUS, OomPolicy, PAGE_SIZE};
+use wasmos_vm::{MAX_OS_VCPUS, Mount, OomPolicy, PAGE_SIZE};
 
 pub(crate) const DEFAULT_BASE_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos:v2";
 pub(crate) const DEFAULT_PYTHON_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos-python:v2-3.13";
@@ -240,7 +239,7 @@ pub(crate) fn parse_cpus(spec: &str) -> Result<usize, String> {
     Ok(count)
 }
 
-pub(crate) fn parse_bind_mount(spec: &str) -> Result<BindMount, String> {
+pub(crate) fn parse_bind_mount(spec: &str) -> Result<Mount, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     let (host_str, guest_str, read_only) = match parts.as_slice() {
         [h, g] => (*h, *g, false),
@@ -258,11 +257,7 @@ pub(crate) fn parse_bind_mount(spec: &str) -> Result<BindMount, String> {
             host_root.display()
         ));
     }
-    Ok(BindMount {
-        guest_prefix: guest_str.to_string(),
-        host_root,
-        read_only,
-    })
+    Ok(Mount::host_path(guest_str, host_root, read_only))
 }
 
 pub(crate) fn resolve_store_dir(explicit: Option<PathBuf>) -> PathBuf {

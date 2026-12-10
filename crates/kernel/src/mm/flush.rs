@@ -11,7 +11,7 @@ use super::{SharedWritebackSpan, page_align_down, page_align_up};
 use crate::budget::{BudgetGuard, MemoryBudget};
 use crate::mem::{GuestMem, PagePerm};
 use crate::state::KernelState;
-use crate::vfs::{BindTable, OpDoneSignal, PendingBindFlush};
+use crate::vfs::{BindTable, HostFileRef, OpDoneSignal, PendingBindFlush};
 
 const MMAP_FLUSH_CHUNK_CAP: u64 = 1 << 20;
 /// Bounded fallback scratch size (`64 KiB`, 1 Wasm page) when `MemoryBudget` has zero free headroom
@@ -66,6 +66,8 @@ pub struct BindMmapChunkFlush {
     pub binds: BindTable,
     pub budget_limit: u64,
     pub path: String,
+    /// The host file the mapping holds; without one the write goes by `path`.
+    pub host: Option<HostFileRef>,
     pub file_off: u64,
     pub bytes: Vec<u8>,
     pub _guard: Option<BudgetGuard>,
@@ -74,13 +76,9 @@ pub struct BindMmapChunkFlush {
 impl BindMmapChunkFlush {
     pub fn execute(self) -> Result<(), Errno> {
         let _keep = self._guard;
-        let res = self.binds.write_path_at(
-            &self.path,
-            self.file_off,
-            &self.bytes,
-            false,
-            self.budget_limit,
-        );
+        let file = self.host.as_ref().map(|h| &*h.0);
+        let at = (self.file_off, false);
+        let res = self.binds.write_held_or_path(file, &self.path, at, &self.bytes, self.budget_limit);
         drop(self.bytes);
         res.map(|_| ())
     }
@@ -89,6 +87,7 @@ impl BindMmapChunkFlush {
 /// Zero-copy span inside a dying/exec-replaced process's linear memory for off-lock writeback.
 pub struct BindMmapSpan {
     pub path: String,
+    pub host: Option<HostFileRef>,
     pub file_off: u64,
     pub mem_start: usize,
     pub mem_end: usize,
@@ -178,7 +177,8 @@ impl BindMmapTeardownPlan {
                 if copy_chunk(cur, buf).is_none() {
                     break;
                 }
-                let _ = binds.write_path_at(&sp.path, file_off, buf, false, self.budget_limit);
+                let file = sp.host.as_ref().map(|h| &*h.0);
+                let _ = binds.write_held_or_path(file, &sp.path, (file_off, false), buf, self.budget_limit);
                 cur = cur.saturating_add(step);
                 file_off = file_off.saturating_add(u64::try_from(step).unwrap_or(0));
             }
@@ -224,6 +224,7 @@ pub fn take_bind_shared_mmap_teardown(
                 expose_for_teardown(mem, sp.start, ov_end);
                 spans.push(BindMmapSpan {
                     path: sp.path,
+                    host: sp.host,
                     file_off: sp.file_off,
                     mem_start,
                     mem_end,
@@ -248,6 +249,7 @@ pub fn take_bind_shared_mmap_teardown(
             expose_for_teardown(mem, f.start, ov_end);
             spans.push(BindMmapSpan {
                 path: f.path,
+                host: f.host,
                 file_off: f.file_off,
                 mem_start,
                 mem_end,
@@ -318,6 +320,7 @@ pub fn next_msync_bind_chunk(
                     binds,
                     budget_limit: kernel.vfs.budget_limit(),
                     path: sp.path,
+                    host: sp.host,
                     file_off: sp.file_off,
                     bytes,
                     _guard,
@@ -354,6 +357,7 @@ pub fn extract_munmap_bind_flushes(
                 start: sp.start,
                 end: eff_end,
                 path: sp.path,
+                host: sp.host,
                 file_off: sp.file_off,
             });
         } else {
@@ -394,6 +398,7 @@ pub fn pop_munmap_bind_chunk(
                     start: rem_start,
                     end: eff_end,
                     path: f.path.clone(),
+                    host: f.host.clone(),
                     file_off: f.file_off.saturating_add(take),
                 },
             );
@@ -403,6 +408,7 @@ pub fn pop_munmap_bind_chunk(
             binds,
             budget_limit: kernel.vfs.budget_limit(),
             path: f.path,
+            host: f.host,
             file_off: f.file_off,
             bytes,
             _guard,

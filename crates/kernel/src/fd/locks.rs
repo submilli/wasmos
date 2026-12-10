@@ -48,7 +48,7 @@ pub fn compute_lock_range(
     }
 }
 
-/// Computes the [`VfsLockKey`] and current file offset of `ofd_id` without touching `HostFs`.
+/// Computes the [`VfsLockKey`] and current file offset of `ofd_id` without asking the host.
 pub(crate) fn resolve_ofd_lock_key(kernel: &KernelState, ofd_id: u64) -> Option<(VfsLockKey, u64)> {
     let ofd = kernel.open_files.get(&ofd_id)?;
     match &ofd.kind {

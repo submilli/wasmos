@@ -109,8 +109,9 @@ impl Os {
         }
     }
 
-    /// Adds the host mounts to the namespace and finds the command. Host mounts are host
-    /// filesystem access, so with any of them this runs on the blocking pool.
+    /// Opens the host mounts, adds them to the namespace and finds the command. Host mounts
+    /// are host filesystem access, so with any of them this runs on the blocking pool. A
+    /// mount whose host path cannot be opened is a configuration no OS runs with.
     async fn mount_and_resolve(
         mut self,
         mut boot: BootSpec,
@@ -127,17 +128,24 @@ impl Os {
         let (os, boot, resolved) = pool
             .spawn_blocking(move || {
                 let vfs = &mut self.kernel_mut().vfs;
+                let mut mounted = Ok(());
                 for mount in std::mem::take(&mut boot.mounts) {
-                    let host_root =
-                        boot.host_fs.canonicalize(&mount.host_root).unwrap_or(mount.host_root);
-                    vfs.add_canonical_bind_mount(&mount.guest_prefix, host_root, mount.read_only);
+                    match mount.open() {
+                        Ok((guest_path, root, read_only)) => {
+                            vfs.add_bind_mount(&guest_path, root, read_only);
+                        }
+                        Err(e) => {
+                            mounted = Err(e);
+                            break;
+                        }
+                    }
                 }
-                let resolved = resolve(vfs, &boot, &view, &budget);
+                let resolved = mounted.map(|()| resolve(vfs, &boot, &view, &budget));
                 (self, boot, resolved)
             })
             .await
             .map_err(|_| KernelBug::Invariant("blocking boot task panicked"))?;
-        let resolved = resolved.map_err(|errno| resolve_error(errno, &prog))?;
+        let resolved = resolved?.map_err(|errno| resolve_error(errno, &prog))?;
         Ok((os, boot, resolved))
     }
 

@@ -5,24 +5,25 @@
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    O_ACCMODE, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDWR, O_TRUNC, O_WRONLY, S_IFDIR,
-    S_IFLNK, S_IFMT,
+    O_ACCMODE, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_PATH, O_RDWR, O_TRUNC, O_WRONLY,
+    S_IFDIR, S_IFLNK, S_IFMT,
 };
-use wasmos_abi::wire::{DirEntry, KStat};
+use wasmos_abi::wire::KStat;
 
 use super::Vfs;
 use super::async_op::{BindPathPlan, BindWalkResult, HostFsResult, PathPlan, PathSeg};
-use super::bind::{BindTable, ResolvedBind, host_mode};
+use super::bind::{BindTable, ResolvedBind};
+use super::host_fs::{HostAccess, HostNode};
 use super::dev_proc::{DevFs, ProcFs, ProcNode, ProcView};
 use super::path::{MAX_SYMLINKS, can_ascend_parent, join_clean};
 use super::resolve_scope::{absolute_root, parent_stays};
 use super::sysfs::SysFs;
-use crate::budget::BudgetGuard;
 
 impl BindTable {
     /// Executes a bind-mount `openat` on an already-resolved `norm` path, validating directory
     /// and write/read-only invariants strictly before any `O_TRUNC` truncation. A file it
-    /// creates gets `mode`, already masked by the caller's umask.
+    /// creates gets `mode`, already masked by the caller's umask. The result carries the host
+    /// file or directory the new description holds.
     pub fn open_resolved(&self, norm: String, flags: i32, mode: u32) -> Result<HostFsResult, Errno> {
         let creat = (flags & O_CREAT) != 0;
         let _ns_w = creat.then(|| self.ns_write_for(&norm));
@@ -33,6 +34,11 @@ impl BindTable {
         let wants_write = accmode == O_WRONLY || accmode == O_RDWR;
         let trunc = (flags & O_TRUNC) != 0;
         let must_dir = (flags & O_DIRECTORY) != 0;
+        let path_only = (flags & O_PATH) != 0;
+        let access = HostAccess {
+            read: accmode != O_WRONLY || path_only,
+            write: wants_write && !path_only,
+        };
 
         if nofollow
             && !(creat && excl)
@@ -48,15 +54,17 @@ impl BindTable {
         if creat
             && must_dir
             && excl
-            && self.resolve_nofollow_inner(&norm)?.is_some_and(|nf| {
-                nf.is_mount_root
-                    || nf.synthetic_dir
-                    || self.host_fs.symlink_metadata(&nf.host_path).is_ok()
-            })
+            && self
+                .resolve_nofollow_inner(&norm)?
+                .is_some_and(|nf| nf.is_mount_root || nf.synthetic_dir || nf.metadata().is_ok())
         {
             return Err(Errno::Eexist);
         }
-        let created = creat && !must_dir && self.ensure_file_inner(&norm, mode, trunc && wants_write, excl)?;
+        let made = if creat && !must_dir {
+            self.ensure_file_inner(&norm, mode, trunc && wants_write, excl, access)?
+        } else {
+            None
+        };
         let b = self.resolve_following_inner(&norm)?.ok_or(Errno::Enoent)?;
         let st = self.stat_inner(&b.guest_path, &b)?;
         let is_dir = (st.mode & S_IFMT) == S_IFDIR;
@@ -69,77 +77,31 @@ impl BindTable {
         if (wants_write || trunc) && b.read_only {
             return Err(Errno::Erofs);
         }
+        let created = made.is_some();
+        let opened = match made {
+            Some(file) => Ok(Some(HostNode::File(file))),
+            None if b.synthetic_dir => Ok(None),
+            None if is_dir => b.open_dir().map(|dir| Some(HostNode::Dir(dir))),
+            None => b.open_file(access).map(|file| Some(HostNode::File(file))),
+        };
+        let node = match opened {
+            Ok(node) => node,
+            // An `O_PATH` description names the entry; it need not be able to read it.
+            Err(_) if path_only => None,
+            Err(e) => return Err(e),
+        };
         if !creat && trunc && wants_write {
-            self.truncate_inner(&b, 0)?;
+            match &node {
+                Some(HostNode::File(file)) => file.set_len(0)?,
+                _ => Self::truncate_inner(&b, 0)?,
+            }
         }
-        Ok(HostFsResult::OpenBind {
-            norm_path: b.guest_path,
-            is_dir,
-            ino: st.ino,
-            created,
-        })
+        Ok(HostFsResult::OpenBind { norm_path: b.guest_path, is_dir, ino: st.ino, created, node })
     }
 
     pub(crate) fn lookup_bind(&self, norm_path: &str) -> Result<Option<ResolvedBind>, Errno> {
         let _ns = self.ns_read_for(norm_path);
         self.resolve_following_inner(norm_path)
-    }
-
-    pub(crate) fn ensure_file(
-        &self,
-        norm_path: &str,
-        mode: u32,
-        truncate: bool,
-        exclusive: bool,
-    ) -> Result<(), Errno> {
-        let _ns = self.ns_write_for(norm_path);
-        self.ensure_file_inner(norm_path, mode, truncate, exclusive).map(|_| ())
-    }
-
-    pub fn write_path_at(
-        &self,
-        norm_path: &str,
-        offset: u64,
-        data: &[u8],
-        append: bool,
-        limit: u64,
-    ) -> Result<(usize, u64), Errno> {
-        let data_len = u64::try_from(data.len()).map_err(|_| Errno::Efbig)?;
-        let ns = self.ns_read_for(norm_path);
-        let b = self.resolve_following_inner(norm_path)?.ok_or(Errno::Enoent)?;
-        if let Some(mut file) = self.open_write_validated(&b, offset, data_len, append, limit)? {
-            drop(ns);
-            return self.write_file_at_striped(&b.host_path, &mut *file, offset, data, append, limit);
-        }
-        self.write_at_inner(&b, offset, data, append, limit)
-    }
-
-    pub fn read_path_at_budgeted(
-        &self,
-        norm_path: &str,
-        offset: u64,
-        max_len: usize,
-    ) -> Result<(Vec<u8>, BudgetGuard), Errno> {
-        let ns = self.ns_read_for(norm_path);
-        let b = self.resolve_following_inner(norm_path)?.ok_or(Errno::Enoent)?;
-        if let Some(mut file) = self.open_read_validated(&b)? {
-            drop(ns);
-            return self.read_at_file_budgeted(&mut *file, offset, max_len);
-        }
-        self.read_at_inner(&b, offset, max_len)
-    }
-
-    pub fn read_path_all_budgeted(
-        &self,
-        norm_path: &str,
-    ) -> Result<(Vec<u8>, BudgetGuard), Errno> {
-        let ns = self.ns_read_for(norm_path);
-        let b = self.resolve_following_inner(norm_path)?.ok_or(Errno::Enoent)?;
-        if let Some(mut file) = self.open_read_validated(&b)? {
-            drop(ns);
-            return self.read_all_file_budgeted(&mut *file);
-        }
-        self.read_all_inner(&b)
     }
 
     pub fn stat_path(&self, norm_path: &str) -> Result<KStat, Errno> {
@@ -148,93 +110,10 @@ impl BindTable {
         self.stat_inner(norm_path, &b)
     }
 
-    pub fn readdir_path(&self, norm_path: &str) -> Result<Vec<DirEntry>, Errno> {
-        let _ns = self.ns_read_for(norm_path);
-        let b = self.resolve_following_inner(norm_path)?.ok_or(Errno::Enoent)?;
-        self.readdir_budgeted_inner(&b.guest_path, &b).map(|(v, _)| v)
-    }
-
-    /// Lists a bind-mounted directory whole, charged to the memory budget for as long as the
-    /// caller keeps the guard: `ENOMEM` when it does not fit.
-    pub fn readdir_path_budgeted(&self, norm_path: &str) -> Result<(Vec<DirEntry>, BudgetGuard), Errno> {
-        let _ns = self.ns_read_for(norm_path);
-        let b = self.resolve_following_inner(norm_path)?.ok_or(Errno::Enoent)?;
-        if !b.synthetic_dir && !self.host_fs.symlink_metadata(&b.host_path)?.is_dir() {
-            return Err(Errno::Enotdir);
-        }
-        self.readdir_budgeted_inner(&b.guest_path, &b)
-    }
-
     pub fn readlink_path(&self, norm_path: &str) -> Result<String, Errno> {
         let _ns = self.ns_read_for(norm_path);
         let b = self.resolve_nofollow_inner(norm_path)?.ok_or(Errno::Enoent)?;
         self.readlink_inner(&b)
-    }
-
-    pub fn truncate_path(&self, norm_path: &str, length: u64) -> Result<(), Errno> {
-        let _ns = self.ns_read_for(norm_path);
-        let b = self.resolve_following_inner(norm_path)?.ok_or(Errno::Enoent)?;
-        self.truncate_inner(&b, length)
-    }
-
-    pub fn mkdir_path(&self, norm_path: &str, mode: u32) -> Result<(), Errno> {
-        let _ns = self.ns_write_for(norm_path);
-        let b = self.resolve_nofollow_inner(norm_path)?.ok_or(Errno::Enoent)?;
-        if b.is_mount_root || b.synthetic_dir {
-            return Err(Errno::Eexist);
-        }
-        if self.is_mount_or_ancestor(norm_path) && self.host_fs.symlink_metadata(&b.host_path).is_ok() {
-            return Err(Errno::Eexist);
-        }
-        if b.read_only {
-            return Err(Errno::Erofs);
-        }
-        self.host_fs.mkdir(&b.host_path, host_mode(mode, true))
-    }
-
-    pub fn unlink_path(&self, norm_path: &str, remove_dir: bool) -> Result<(), Errno> {
-        let _ns = self.ns_write_for(norm_path);
-        let b = self.unlink_target_inner(norm_path, remove_dir)?;
-        self.host_fs.unlink(&b.host_path, remove_dir)
-    }
-
-    pub fn symlink_path(&self, target: &str, link_norm: &str) -> Result<(), Errno> {
-        let _ns = self.ns_write_for(link_norm);
-        let b = self.resolve_nofollow_inner(link_norm)?.ok_or(Errno::Enoent)?;
-        if b.is_mount_root || b.synthetic_dir {
-            return Err(Errno::Eexist);
-        }
-        if b.read_only {
-            return Err(Errno::Erofs);
-        }
-        self.validate_symlink_target(target, &b)?;
-        self.host_fs.symlink(target, &b.host_path)
-    }
-
-    pub fn rename_paths(&self, old_norm: &str, new_norm: &str) -> Result<(), Errno> {
-        self.rename_keeping_open(old_norm, new_norm, &std::collections::BTreeSet::new())
-    }
-
-    pub fn link_paths(&self, old_norm: &str, new_norm: &str) -> Result<(), Errno> {
-        let _ns = self.ns_write_for_pair(old_norm, new_norm);
-        if self.is_mount_root(old_norm) || self.is_mount_root(new_norm) {
-            return Err(Errno::Eperm);
-        }
-        let b1 = self.resolve_nofollow_inner(old_norm)?.ok_or(Errno::Exdev)?;
-        let b2 = self.resolve_nofollow_inner(new_norm)?.ok_or(Errno::Exdev)?;
-        if b1.is_mount_root || b2.is_mount_root || b1.synthetic_dir || b2.synthetic_dir {
-            return Err(Errno::Eperm);
-        }
-        if b1.read_only || b2.read_only {
-            return Err(Errno::Erofs);
-        }
-        if b1.mount_idx != b2.mount_idx {
-            return Err(Errno::Exdev);
-        }
-        if self.host_fs.symlink_metadata(&b1.host_path)?.is_dir() {
-            return Err(Errno::Eperm);
-        }
-        self.host_fs.hard_link(&b1.host_path, &b2.host_path)
     }
 
     pub fn is_mount_root_pub(&self, norm_path: &str) -> bool {
@@ -326,7 +205,7 @@ impl Vfs {
         }
     }
 
-    /// Walks `(base_dir, raw_path)` purely in memory without calling `HostFs`.
+    /// Walks `(base_dir, raw_path)` purely in memory without calling the host.
     pub fn plan_resolve_path(
         &self,
         base_dir: &str,

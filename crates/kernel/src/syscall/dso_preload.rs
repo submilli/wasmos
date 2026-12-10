@@ -2,7 +2,7 @@
 //!
 //! Resolves and reads all bind-backed shared-object candidates via `SyscallOutcome::Block`
 //! BEFORE emitting `SyscallControl::{Spawn, Exec, Dlopen}`, ensuring `ProcessVm` is returned to
-//! `OsRunQueue` while `HostFs` runs so neither sibling threads nor 1-vCPU sibling processes stall.
+//! `OsRunQueue` while the host filesystem runs so neither sibling threads nor 1-vCPU sibling processes stall.
 
 #![forbid(unsafe_code)]
 

@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
-use wasmos_kernel::vfs::{BaseImage, BindMount};
+use wasmos_kernel::vfs::BaseImage;
+use wasmos_vm::Mount;
 use wasmos_vm::{Host, OsConfig};
 
 use wasm_builders::fixture_bin;
@@ -116,11 +117,7 @@ fn sha256sum_92mb_bind_mounted_file_in_64mb_os_is_fast_and_execve_rejects_oversi
 
     let cfg = OsConfig {
         rootfs: base,
-        mounts: vec![BindMount {
-            guest_prefix: "/mnt".to_string(),
-            host_root: mount,
-            read_only: true,
-        }],
+        mounts: vec![Mount::host_path("/mnt", mount, true)],
         argv: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
         env: vec!["PATH=/bin".to_string()],
         // 64 MiB OS memory limit, strictly smaller than the 92 MiB bind-mounted file.

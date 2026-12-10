@@ -281,6 +281,7 @@ fn run_fuzz_session(mode: AddressSpaceMode, seed: u64, steps: usize) {
                             .unwrap_or(0)
                             .saturating_mul(PAGE_SIZE),
                         file_writable,
+                        host: None,
                     }
                 } else {
                     MmapBackingReq::Anonymous

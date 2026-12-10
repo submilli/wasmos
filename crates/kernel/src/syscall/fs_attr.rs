@@ -14,6 +14,7 @@ use crate::fd::{OpenFileKind, VfsFileTarget};
 use crate::inotify::hooks::FsChange;
 use crate::syscall::fs_async::{dispatch_bind_unit, dispatch_unit_path_op, lookup_or_pinned_ofd};
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
+use crate::vfs::BindTable;
 
 pub fn sys_truncate(ctx: &mut SyscallCtx<'_>, path_ptr: u64, len: u64) -> SyscallOutcome {
     if i64::from_ne_bytes(len.to_ne_bytes()) < 0 {
@@ -65,10 +66,14 @@ pub fn sys_ftruncate(ctx: &mut SyscallCtx<'_>, fd: i32, len: u64) -> SyscallOutc
                 .into(),
             VfsFileTarget::Path(path) => {
                 if ctx.kernel.vfs.is_bind_path(&path) {
+                    let host = ctx.kernel.ofd_host_file(ofd_id);
                     return dispatch_bind_unit(
                         ctx,
                         (ofd_id, &path.clone(), FsChange::Modify),
-                        move |binds| binds.truncate_path(&path, len),
+                        move |binds| match &host {
+                            Some(file) => file.set_len(len),
+                            None => binds.truncate_path(&path, len),
+                        },
                     );
                 }
                 ctx.kernel
@@ -164,10 +169,15 @@ pub fn sys_fchmod(ctx: &mut SyscallCtx<'_>, fd: i32, mode: i32) -> SyscallOutcom
                 .into(),
             VfsFileTarget::Path(path) => {
                 if ctx.kernel.vfs.is_bind_path(&path) {
+                    let host = ctx.kernel.ofd_host(ofd_id);
                     return dispatch_bind_unit(
                         ctx,
                         (ofd_id, &path.clone(), FsChange::Attrib),
-                        move |binds| binds.chmod_path(&path, mode_u32, true),
+                        move |binds| match &host {
+                            Some(_) if binds.is_read_only(&path) => Err(Errno::Erofs),
+                            Some(node) => BindTable::chmod_node(node, mode_u32),
+                            None => binds.chmod_path(&path, mode_u32, true),
+                        },
                     );
                 }
                 ctx.kernel

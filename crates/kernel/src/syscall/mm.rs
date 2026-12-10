@@ -350,6 +350,7 @@ pub(super) fn mmap_pages(
             path: loaded.path.clone(),
             offset,
             file_writable: loaded.file_writable,
+            host: loaded.host.clone(),
         },
         None => MmapBackingReq::Anonymous,
     };

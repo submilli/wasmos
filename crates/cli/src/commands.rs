@@ -23,7 +23,7 @@ use crate::args::{
     CrashLogMode, RunArgs, DEFAULT_BASE_IMAGE,
 };
 use crate::host_signals::SignalProxy;
-use crate::terminal::{query_host_winsize, RawTerminalGuard};
+use crate::terminal::{query_host_winsize, raise_descriptor_limit, RawTerminalGuard};
 
 pub(crate) fn ensure_env_base_image(store: &ImageStore) {
     let Ok(raw_path) = env::var("WASMOS_BASE_IMAGE_TAR") else {
@@ -84,6 +84,9 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     let mut binds = Vec::with_capacity(args.volumes.len());
     for v in &args.volumes {
         binds.push(parse_bind_mount(v)?);
+    }
+    if !binds.is_empty() {
+        raise_descriptor_limit();
     }
 
     let net_mode = match args.network.as_str() {

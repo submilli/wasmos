@@ -1,20 +1,26 @@
 //! Layered POSIX Virtual Filesystem (`VFS`) routing cleanly across synthetic `/dev` (`DevFs`),
-//! `/proc` (`ProcFs`), `/sys` (`SysFs`), sandboxed host bind mounts (`HostFs`), and budgeted CoW `OverlayTmpFs`.
+//! `/proc` (`ProcFs`), `/sys` (`SysFs`), host bind mounts (`HostDir`, `HostFile`), and budgeted CoW `OverlayTmpFs`.
 
 #![forbid(unsafe_code)]
 
 pub mod async_op;
 pub mod base;
 pub mod bind;
-pub mod bind_hidden;
+pub mod bind_io;
+pub mod bind_names;
 pub mod bind_readdir;
 pub mod bind_walk;
 pub mod dev_proc;
 pub mod devpts;
 pub mod host_fs;
+pub mod host_hook;
+pub mod host_probe;
 pub mod inode;
 mod inode_ops;
 pub mod locks;
+pub mod mem_host_fs;
+mod mem_host_fs_map;
+mod mem_host_fs_ops;
 pub mod mounts;
 pub mod overlay;
 pub mod path;
@@ -51,7 +57,6 @@ mod read_tests;
 #[cfg(test)]
 mod tests;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use wasmos_abi::linux::{
@@ -67,13 +72,19 @@ pub use self::async_op::{
 };
 pub use self::base::{BaseEntry, BaseImage};
 pub use self::bind::BindTable;
+pub use self::bind_names::BindMove;
 pub use self::dev_proc::{
     CharDevice, DevFs, FdInfo, ProcEntrySnapshot, ProcFs, ProcNode, ProcTunable, ProcView, parse_oom_score_adj,
 };
 pub use self::devpts::{DevPts, pts_stat};
 pub use self::host_fs::{
-    BindMount, HostEntryKind, HostFile, HostFs, HostMetadata, ResolvedBind, StdHostFs,
+    BindMount, BindRoot, HostAccess, HostDir, HostEntryKind, HostFile, HostFileId,
+    HostFileMapping, HostFilePin, HostFileRef, HostMetadata, HostNode, ResolvedBind, is_entry_name,
 };
+pub use self::host_hook::{HostOp, hooked, hooked_at};
+pub use self::host_probe::{Gate, HostProbe};
+pub use self::mem_host_fs::MemHostFs;
+pub use self::mem_host_fs_map::MemMapper;
 pub use self::inode::{
     DentryId, DirCursor, DirCursorState, FileLockEntry, Ino, InodeLocks, ROOT_DENTRY, ROOT_INO,
 };
@@ -118,7 +129,6 @@ pub enum ResolvedTarget {
     ProcSymlink(String),
     HostBind {
         mount_idx: usize,
-        host_path: PathBuf,
         read_only: bool,
     },
 }
@@ -135,18 +145,9 @@ pub struct Vfs {
 impl Vfs {
     #[must_use]
     pub fn from_base_image(base: &BaseImage, budget: Arc<MemoryBudget>) -> Self {
-        Self::with_host_fs(base, budget, Arc::new(StdHostFs))
-    }
-
-    #[must_use]
-    pub fn with_host_fs(
-        base: &BaseImage,
-        budget: Arc<MemoryBudget>,
-        host_fs: Arc<dyn HostFs>,
-    ) -> Self {
         Self {
             overlay: OverlayTmpFs::from_base_image(base, Arc::clone(&budget)),
-            binds: BindTable::new(host_fs, budget),
+            binds: BindTable::new(budget),
             pts: DevPts::default(),
             mounts: mounts::build_table(&[]),
             external_locks: ExternalLockTable::default(),
@@ -177,23 +178,18 @@ impl Vfs {
         self.overlay.owned_bytes()
     }
 
-    pub fn add_bind_mount(&mut self, guest_path: &str, host_root: PathBuf, read_only: bool) {
+    /// Mounts what `root` holds at `guest_path`. The root is a capability the embedder
+    /// opened: the kernel reaches the host through it and nothing else.
+    pub fn add_bind_mount(&mut self, guest_path: &str, root: BindRoot, read_only: bool) {
         let norm = normalize_lexical(guest_path);
         let _ = self.overlay.ensure_dir_chain(&norm);
-        self.binds.add_mount(norm, host_root, read_only);
+        self.binds.add_mount(norm, root, read_only);
         self.refresh_mounts();
     }
 
-    pub fn add_canonical_bind_mount(
-        &mut self,
-        guest_path: &str,
-        canonical_host_root: PathBuf,
-        read_only: bool,
-    ) {
-        let norm = normalize_lexical(guest_path);
-        let _ = self.overlay.ensure_dir_chain(&norm);
-        self.binds.add_canonical_mount(norm, canonical_host_root, read_only);
-        self.refresh_mounts();
+    /// [`Self::add_bind_mount`] of a directory.
+    pub fn add_bind_dir(&mut self, guest_path: &str, dir: Arc<dyn HostDir>, read_only: bool) {
+        self.add_bind_mount(guest_path, BindRoot::Dir(dir), read_only);
     }
 
     pub fn lookup(&self, norm_path: &str, proc_view: &ProcView) -> Result<ResolvedTarget, Errno> {
@@ -212,11 +208,7 @@ impl Vfs {
             };
         }
         if let Some(b) = self.binds.lookup_bind(norm_path)? {
-            return Ok(ResolvedTarget::HostBind {
-                mount_idx: b.mount_idx,
-                host_path: b.host_path,
-                read_only: b.read_only,
-            });
+            return Ok(ResolvedTarget::HostBind { mount_idx: b.mount_idx, read_only: b.read_only });
         }
         if let Some(dev) = DevFs::char_device(norm_path) {
             return Ok(ResolvedTarget::CharDev(dev));

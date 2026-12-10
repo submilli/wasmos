@@ -12,6 +12,7 @@
 use wasmos_abi::Errno;
 
 use super::BindTable;
+use crate::vfs::host_fs::HostNode;
 
 const S_ISUID: u32 = 0o4000;
 const S_ISGID: u32 = 0o2000;
@@ -25,8 +26,8 @@ pub const fn host_mode(mode: u32, is_dir: bool) -> u32 {
 }
 
 impl BindTable {
-    /// `chmod`, `fchmod` and `fchmodat` on a bind path: sets the host file's permission bits
-    /// to [`host_mode`] of `mode`. A symlink named with `follow` false is `EOPNOTSUPP`, as
+    /// `chmod` and `fchmodat` on a bind path: sets the host file's permission bits to
+    /// [`host_mode`] of `mode`. A symlink named with `follow` false is `EOPNOTSUPP`, as
     /// Linux answers `fchmodat2(AT_SYMLINK_NOFOLLOW)`; a read-only bind is `EROFS` first. The
     /// directories made up above a mount point have no host file and keep their mode.
     pub fn chmod_path(&self, norm_path: &str, mode: u32, follow: bool) -> Result<(), Errno> {
@@ -43,11 +44,18 @@ impl BindTable {
         if b.synthetic_dir {
             return Ok(());
         }
-        let meta = self.host_fs.symlink_metadata(&b.host_path)?;
+        let meta = b.metadata()?;
         if meta.is_symlink() {
             return Err(Errno::Eopnotsupp);
         }
-        self.host_fs.set_mode(&b.host_path, host_mode(mode, meta.is_dir()))
+        let dir = b.dir.as_ref().ok_or(Errno::Enoent)?;
+        let bits = host_mode(mode, meta.is_dir());
+        if b.name.is_empty() { dir.set_mode(bits) } else { dir.set_mode_of(&b.name, bits) }
+    }
+
+    /// `fchmod`: [`Self::chmod_path`] on the host object a description holds.
+    pub fn chmod_node(node: &HostNode, mode: u32) -> Result<(), Errno> {
+        node.set_mode(host_mode(mode, matches!(node, HostNode::Dir(_))))
     }
 
     /// What `utimensat` does on a bind path: checks that it exists and may be written. Host
@@ -66,7 +74,7 @@ impl BindTable {
         if b.synthetic_dir {
             return Ok(());
         }
-        self.host_fs.symlink_metadata(&b.host_path).map(|_| ())
+        b.metadata().map(|_| ())
     }
 }
 

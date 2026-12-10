@@ -94,6 +94,8 @@ impl KernelState {
                 pos_owner: None,
                 pos_wq: WaitQueue::new(),
                 ino: 0,
+                host: None,
+                unlinked: false,
             },
         );
         id
@@ -275,7 +277,6 @@ impl KernelState {
                 }
                 VfsFileTarget::Path(path) => {
                     self.fsn_event(&path, if wrote { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE });
-                    self.release_bind_path(&path);
                 }
             },
             OpenFileKind::Inotify(id) => {

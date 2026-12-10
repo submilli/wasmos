@@ -79,14 +79,14 @@ fn removing_entries_while_listing_an_overlay_directory_sees_them_all() {
 
 #[test]
 fn removing_entries_while_listing_a_bind_mounted_directory_sees_them_all() {
-    let (mut h, host) = bind_harness("getdents-rm");
+    let (mut h, host) = bind_harness();
     let p = h.alloc_cstr("/mnt/d");
     assert_eq!(h.call(|c| sys_mkdirat(c, AT_FDCWD, p, 0o755)), SyscallOutcome::ok(0));
     create_files(&mut h, "/mnt/d");
     assert_eq!(remove_while_listing(&mut h, "/mnt/d"), FILES);
     assert_eq!(rmdir(&mut h, "/mnt/d"), SyscallOutcome::ok(0));
     assert_eq!(h.kernel.budget.used(), 0, "a closed listing keeps no charge");
-    let _ = std::fs::remove_dir_all(host);
+    assert_eq!(host.list(""), Vec::<String>::new());
 }
 
 #[test]

@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 wasmos-abi = { path = "../abi" }
-rustix = { version = "1.1", features = ["fs"] }
 tokio = { version = "1.52", features = ["rt", "sync", "time", "macros", "io-util", "net"] }
 
 [lints]

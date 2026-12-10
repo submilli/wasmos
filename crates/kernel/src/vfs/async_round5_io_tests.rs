@@ -4,9 +4,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::panic)]
 
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
@@ -17,9 +16,9 @@ use wasmos_abi::spawn::{SPAWN_ACTION_FCHDIR, SpawnAction, SpawnArgs};
 use wasmos_abi::wire::{Flock, IoVec, KStat};
 
 use super::async_round2_tests::{
-    Gate, Round2MockFs, add_sibling_thread, finish_tid, run_async_tid, step_tid,
+    add_sibling_thread, finish_tid, mount, round_host, run_async_tid, step_tid,
 };
-use super::{BaseImage, Vfs};
+use super::{BaseImage, Gate, HostProbe, Vfs};
 use crate::mem::{GuestMem, GuestMemExt};
 use crate::signal::{SIGCONT, SIGKILL, SIGSTOP};
 use crate::syscall::SyscallHarness;
@@ -32,20 +31,44 @@ use crate::syscall::mm::{sys_mmap, sys_msync, sys_munmap, take_bind_shared_mmap_
 use crate::syscall::seam::{SyscallControl, SyscallOutcome, begin_syscall};
 use crate::syscall::spawn_async::sys_spawn_async;
 
+/// Holds the host writes that start while the gate is armed.
+struct WriteGate {
+    gate: Arc<Gate>,
+    armed: Arc<AtomicBool>,
+}
+
+impl WriteGate {
+    fn arm(probe: &HostProbe) -> Self {
+        let armed = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&armed);
+        let gate = probe.hold(move |op, _| op.is_write() && flag.load(Ordering::Acquire));
+        Self { gate, armed }
+    }
+
+    /// Lets later writes through. A write already at the gate stays there until `release`.
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::Release);
+    }
+
+    fn entered(&self) -> bool {
+        self.gate.entered()
+    }
+
+    fn release(&self) {
+        self.gate.release();
+    }
+}
+
 #[tokio::test]
 async fn munmap_map_fixed_remunmap_race_does_not_free_second_unmapping_vma() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/m1.bin", &vec![0x11_u8; 65_536]);
-    mock.put_file("/host/m2.bin", &vec![0x22_u8; 65_536]);
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/m1.bin", &vec![0x11_u8; 65_536]), Ok(()));
+    assert_eq!(mock.fs().write("host/m2.bin", &vec![0x22_u8; 65_536]), Ok(()));
 
     let mut h = SyscallHarness::new();
     add_sibling_thread(&mut h, 2);
     assert!(h.mem.grow_pages(8).is_ok());
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, mock.clone());
-    h.kernel
-        .vfs
-        .add_bind_mount("/mnt", PathBuf::from("/host"), false);
+    mount(&mut h, &mock, "/mnt", "host", false);
 
     let p1 = h.alloc_cstr("/mnt/m1.bin");
     let p2 = h.alloc_cstr("/mnt/m2.bin");
@@ -82,19 +105,14 @@ async fn munmap_map_fixed_remunmap_race_does_not_free_second_unmapping_vma() {
     };
     assert!(base > 0);
 
-    let g1 = Gate::new();
-    if let Ok(mut wg) = mock.write_gate.lock() {
-        *wg = Some(Arc::clone(&g1));
-    }
+    let g1 = WriteGate::arm(&mock);
     begin_syscall(&mut h.kernel, 1);
     assert_eq!(step_tid(&mut h, 1, 1, |c| sys_munmap(c, base, 65_536)), SyscallOutcome::Block);
-    while !g1.entered.load(Ordering::Acquire) {
+    while !g1.entered() {
         tokio::task::yield_now().await;
     }
 
-    if let Ok(mut wg) = mock.write_gate.lock() {
-        *wg = None;
-    }
+    g1.disarm();
     assert_eq!(
         run_async_tid(&mut h, 1, 2, |c| {
             sys_mmap(c, base, 65_536, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd2_i32, 0)
@@ -103,13 +121,10 @@ async fn munmap_map_fixed_remunmap_race_does_not_free_second_unmapping_vma() {
         SyscallOutcome::Done(i64::try_from(base).unwrap_or(0))
     );
 
-    let g2 = Gate::new();
-    if let Ok(mut wg) = mock.write_gate.lock() {
-        *wg = Some(Arc::clone(&g2));
-    }
+    let g2 = WriteGate::arm(&mock);
     begin_syscall(&mut h.kernel, 2);
     assert_eq!(step_tid(&mut h, 1, 2, |c| sys_munmap(c, base, 65_536)), SyscallOutcome::Block);
-    while !g2.entered.load(Ordering::Acquire) {
+    while !g2.entered() {
         tokio::task::yield_now().await;
     }
 
@@ -132,17 +147,13 @@ async fn munmap_map_fixed_remunmap_race_does_not_free_second_unmapping_vma() {
 
 #[tokio::test]
 async fn pwrite64_and_pwritev_preserve_partial_progress_across_sigstop_sigcont() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/pw.bin", b"");
-    mock.put_file("/host/pv.bin", b"");
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/pw.bin", b""), Ok(()));
+    assert_eq!(mock.fs().write("host/pv.bin", b""), Ok(()));
 
     let mut h = SyscallHarness::new();
     assert!(h.mem.grow_pages(4).is_ok());
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, mock.clone());
-    h.kernel
-        .vfs
-        .add_bind_mount("/mnt", PathBuf::from("/host"), false);
+    mount(&mut h, &mock, "/mnt", "host", false);
 
     let p_pw = h.alloc_cstr("/mnt/pw.bin");
     let p_pv = h.alloc_cstr("/mnt/pv.bin");
@@ -188,7 +199,7 @@ async fn pwrite64_and_pwritev_preserve_partial_progress_across_sigstop_sigcont()
         finish_tid(&mut h, 1, 1, |c| sys_pwrite64(c, fd_pw_i, buf_ptr, 98_304, 0)).await,
         SyscallOutcome::ok(98_304)
     );
-    assert_eq!(mock.get_file("/host/pw.bin").as_deref(), Some(payload.as_slice()));
+    assert_eq!(mock.fs().read("host/pw.bin").as_deref(), Some(payload.as_slice()));
 
     let iov0 = IoVec { iov_base: buf_ptr, iov_len: 65_536 };
     let iov1 = IoVec { iov_base: buf_ptr.saturating_add(65_536), iov_len: 32_768 };
@@ -220,27 +231,23 @@ async fn pwrite64_and_pwritev_preserve_partial_progress_across_sigstop_sigcont()
         finish_tid(&mut h, 1, 1, |c| sys_pwritev(c, fd_pv_i, iov_arr, 2, 0)).await,
         SyscallOutcome::ok(98_304)
     );
-    assert_eq!(mock.get_file("/host/pv.bin").as_deref(), Some(payload.as_slice()));
+    assert_eq!(mock.fs().read("host/pv.bin").as_deref(), Some(payload.as_slice()));
 }
 
 #[tokio::test]
 async fn fd_ops_multi_fchdir_spawn_release_pinned_ofds_and_ftruncate_rejects_rdonly() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/f.txt", b"ABCDEF");
-    if let Ok(mut d) = mock.dirs.lock() {
-        d.insert(PathBuf::from("/host/d1"));
-        d.insert(PathBuf::from("/host/d2"));
-    }
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/f.txt", b"ABCDEF"), Ok(()));
+    assert_eq!(mock.fs().mkdir_all("host/d1"), Ok(()));
+    assert_eq!(mock.fs().mkdir_all("host/d2"), Ok(()));
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/noop", 0o755, b"\0asm\x01\0\0\0".to_vec());
 
     let mut h = SyscallHarness::new();
     let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&base, budget, mock.clone());
-    h.kernel
-        .vfs
-        .add_bind_mount("/mnt", PathBuf::from("/host"), false);
+    h.kernel.vfs = Vfs::from_base_image(&base, budget);
+    mount(&mut h, &mock, "/mnt", "host", false);
 
     let pf = h.alloc_cstr("/mnt/f.txt");
     let pd1 = h.alloc_cstr("/mnt/d1");
@@ -259,7 +266,7 @@ async fn fd_ops_multi_fchdir_spawn_release_pinned_ofds_and_ftruncate_rejects_rdo
         run_async_tid(&mut h, 1, 1, |c| sys_ftruncate(c, ro_i, 2)).await,
         SyscallOutcome::err(Errno::Einval)
     );
-    assert_eq!(mock.get_file("/host/f.txt").as_deref(), Some(b"ABCDEF".as_slice()));
+    assert_eq!(mock.fs().read("host/f.txt").as_deref(), Some(b"ABCDEF".as_slice()));
 
     assert_eq!(run_async_tid(&mut h, 1, 1, |c| sys_fstat(c, ro_i, st_buf)).await, SyscallOutcome::ok(0));
     assert_eq!(
@@ -315,16 +322,12 @@ async fn fd_ops_multi_fchdir_spawn_release_pinned_ofds_and_ftruncate_rejects_rdo
 #[tokio::test]
 async fn sigkill_during_multichunk_munmap_preserves_remaining_chunks_and_waits_inflight() {
     let total_len: u64 = 2 << 20;
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/big.bin", &vec![0_u8; usize::try_from(total_len).unwrap_or(0)]);
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/big.bin", &vec![0_u8; usize::try_from(total_len).unwrap_or(0)]), Ok(()));
 
     let mut h = SyscallHarness::new();
     assert!(h.mem.grow_pages(48).is_ok());
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, mock.clone());
-    h.kernel
-        .vfs
-        .add_bind_mount("/mnt", PathBuf::from("/host"), false);
+    mount(&mut h, &mock, "/mnt", "host", false);
 
     let p = h.alloc_cstr("/mnt/big.bin");
     let SyscallOutcome::Done(fd) =
@@ -346,17 +349,14 @@ async fn sigkill_during_multichunk_munmap_preserves_remaining_chunks_and_waits_i
     assert_eq!(h.mem.write_bytes(base, b"CHUNK1!!"), Ok(()));
     assert_eq!(h.mem.write_bytes(base.saturating_add(1 << 20), b"CHUNK2!!"), Ok(()));
 
-    let gate = Gate::new();
-    if let Ok(mut wg) = mock.write_gate.lock() {
-        *wg = Some(Arc::clone(&gate));
-    }
+    let gate = WriteGate::arm(&mock);
     begin_syscall(&mut h.kernel, 1);
     assert_eq!(step_tid(&mut h, 1, 1, |c| sys_munmap(c, base, total_len)), SyscallOutcome::Block);
-    while !gate.entered.load(Ordering::Acquire) {
+    while !gate.entered() {
         tokio::task::yield_now().await;
     }
 
-    // Deliver `SIGKILL` while chunk 1 is still blocked on `HostFs` and chunk 2 is un-popped.
+    // Deliver `SIGKILL` while chunk 1 is still blocked on the host and chunk 2 is un-popped.
     h.kernel.send_signal_to_pid(1, SIGKILL);
     assert_eq!(
         step_tid(&mut h, 1, 1, |c| sys_munmap(c, base, total_len)),
@@ -370,36 +370,29 @@ async fn sigkill_during_multichunk_munmap_preserves_remaining_chunks_and_waits_i
     assert_eq!(plan.spans.len(), 1);
     assert_eq!(plan.inflight_waits.len(), 1);
 
-    // Clear write_gate for chunk 2 while releasing chunk 1 concurrently from another task.
-    if let Ok(mut wg) = mock.write_gate.lock() {
-        *wg = None;
-    }
-    let gate_rel = Arc::clone(&gate);
+    // Let the write of chunk 2 through while chunk 1 is released from this task.
+    gate.disarm();
     let mem_copy = h.mem.as_slice().to_vec();
     let teardown_task = tokio::task::spawn_blocking(move || {
         plan.execute_on_slice(&mem_copy);
     });
     tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     assert!(!teardown_task.is_finished(), "teardown must wait for in-flight chunk 1");
-    gate_rel.release();
+    gate.release();
     assert!(teardown_task.await.is_ok());
 
-    let disk = mock.get_file("/host/big.bin").unwrap_or_default();
+    let disk = mock.fs().read("host/big.bin").unwrap_or_default();
     assert_eq!(disk.get(..8), Some(b"CHUNK1!!".as_slice()));
     assert_eq!(disk.get((1 << 20)..((1 << 20) + 8)), Some(b"CHUNK2!!".as_slice()));
 }
 
 #[tokio::test]
 async fn fcntl_setlkw_seek_end_clears_pinned_ofd_and_flock_snap_before_lock_wait() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/lock.txt", b"0123456789");
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/lock.txt", b"0123456789"), Ok(()));
 
     let mut h = SyscallHarness::new();
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, mock);
-    h.kernel
-        .vfs
-        .add_bind_mount("/mnt", PathBuf::from("/host"), false);
+    mount(&mut h, &mock, "/mnt", "host", false);
 
     let p = h.alloc_cstr("/mnt/lock.txt");
     let SyscallOutcome::Done(fd) =
@@ -437,17 +430,13 @@ async fn fcntl_setlkw_seek_end_clears_pinned_ofd_and_flock_snap_before_lock_wait
 
 #[tokio::test]
 async fn teardown_waits_for_inflight_msync_before_flushing_newer_map_shared_bytes() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/sync.bin", &vec![b'.'; 4096]);
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/sync.bin", &vec![b'.'; 4096]), Ok(()));
 
     let mut h = SyscallHarness::new();
     add_sibling_thread(&mut h, 2);
     assert!(h.mem.grow_pages(4).is_ok());
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, mock.clone());
-    h.kernel
-        .vfs
-        .add_bind_mount("/mnt", PathBuf::from("/host"), false);
+    mount(&mut h, &mock, "/mnt", "host", false);
 
     let p = h.alloc_cstr("/mnt/sync.bin");
     let SyscallOutcome::Done(fd) =
@@ -466,13 +455,10 @@ async fn teardown_waits_for_inflight_msync_before_flushing_newer_map_shared_byte
     let base = u64::try_from(base_i64).unwrap_or(0);
     assert_eq!(h.mem.write_bytes(base, b"OLD_DATA"), Ok(()));
 
-    let gate = Gate::new();
-    if let Ok(mut wg) = mock.write_gate.lock() {
-        *wg = Some(Arc::clone(&gate));
-    }
+    let gate = WriteGate::arm(&mock);
     begin_syscall(&mut h.kernel, 1);
     assert_eq!(step_tid(&mut h, 1, 1, |c| sys_msync(c, base, 4096, wasmos_abi::linux::MS_SYNC)), SyscallOutcome::Block);
-    while !gate.entered.load(Ordering::Acquire) {
+    while !gate.entered() {
         tokio::task::yield_now().await;
     }
 
@@ -482,9 +468,7 @@ async fn teardown_waits_for_inflight_msync_before_flushing_newer_map_shared_byte
         panic!("expected teardown plan");
     };
     assert_eq!(plan.inflight_waits.len(), 1);
-    if let Ok(mut wg) = mock.write_gate.lock() {
-        *wg = None;
-    }
+    gate.disarm();
     let mem_copy = h.mem.as_slice().to_vec();
     let teardown = tokio::task::spawn_blocking(move || plan.execute_on_slice(&mem_copy));
     tokio::time::sleep(std::time::Duration::from_millis(15)).await;
@@ -492,6 +476,6 @@ async fn teardown_waits_for_inflight_msync_before_flushing_newer_map_shared_byte
     gate.release();
     assert!(teardown.await.is_ok());
 
-    let disk = mock.get_file("/host/sync.bin").unwrap_or_default();
+    let disk = mock.fs().read("host/sync.bin").unwrap_or_default();
     assert_eq!(disk.get(..8), Some(b"NEW_DATA".as_slice()));
 }

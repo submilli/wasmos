@@ -307,7 +307,7 @@ impl Drop for ExecTeardownGuard {
 }
 
 /// Flushes and drops an `execve`-replaced `old_proc_vm` on Tokio's blocking pool, waking `wq`
-/// (`new_proc_vm`) once all prior `MAP_SHARED` writes have reached `HostFs`.
+/// (`new_proc_vm`) once all prior `MAP_SHARED` writes have reached the host's files.
 pub(crate) fn spawn_exec_old_vm_teardown(
     os: &Arc<Os>,
     old_proc_vm: Box<ProcessVm>,

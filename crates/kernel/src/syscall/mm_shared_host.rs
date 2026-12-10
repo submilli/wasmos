@@ -2,8 +2,9 @@
 //! bind-mounted file, which maps the host file itself (`docs/arch.md` I10, §11.5;
 //! `docs/arch-plan.md` M6-09).
 //!
-//! The host file is opened off the kernel lock, by path, like every other operation on a
-//! bind-mounted descriptor. What the kernel then records is a shared object as for a mapped
+//! What is mapped is the host file the descriptor holds: another handle of it, taken off the
+//! kernel lock ([`HostFile::mapping`](crate::vfs::HostFile::mapping)), so a mapping made after
+//! the file was renamed or unlinked maps that file still. What the kernel then records is a shared object as for a mapped
 //! tmpfs file, one per host file, so everything after `mmap` is the code that already exists.
 //! When the file cannot be mapped that way (a host without the means, a backend that is not
 //! the host's filesystem, something that is not a regular file) this returns `None` and the
@@ -24,7 +25,7 @@ use crate::budget::VMA_METADATA_BYTES;
 use crate::fd::{OpenFileKind, VfsFileTarget};
 use crate::mm::{MmapBackingReq, MmapRequest, page_align_up};
 use crate::vfs::HostFsResult;
-use crate::vfs::host_fs::HostFileMapping;
+use crate::vfs::host_fs::{HostAccess, HostFileMapping};
 
 /// Serves a shared mapping of the file behind `fd`, or returns `None` for the caller to map
 /// a copy of it.
@@ -75,8 +76,18 @@ fn host_file(
                 Some(step) => step,
                 None => {
                     let binds = ctx.kernel.vfs.bind_snapshot().ok_or(None)?;
+                    let held = ctx.kernel.ofd_host_file(ofd_id);
                     run_host_fs_op_pinned(ctx, Some(ofd_id), move || {
-                        binds.open_mapping(&path, writable).map(HostFsResult::Mapping)
+                        // The file the descriptor holds, not what its path names by now.
+                        let file = match held {
+                            Some(file) => file,
+                            None => {
+                                let writable = writable && !binds.is_read_only(&path);
+                                let access = HostAccess { read: true, write: writable };
+                                binds.open_path(&path, access)?
+                            }
+                        };
+                        file.mapping(writable).map(HostFsResult::Mapping)
                     })
                 }
             };

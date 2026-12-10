@@ -7,7 +7,7 @@
 
 mod support;
 
-use support::{Arg, BaseImage, BindMount, Errno, NetworkConfig, WasmProg, decode_i64s, linux};
+use support::{Arg, BaseImage, Mount, Errno, NetworkConfig, WasmProg, decode_i64s, linux};
 
 const AT_FDCWD: i32 = linux::AT_FDCWD;
 
@@ -64,7 +64,7 @@ fn renameat2_noreplace_and_exchange_on_the_overlay_and_a_bind_mount() {
     rename2(&mut p, y, z, linux::RENAME_NOREPLACE);
     rename2(&mut p, a, x, linux::RENAME_EXCHANGE);
 
-    let binds = vec![BindMount { guest_prefix: "/m".into(), host_root: dir.clone(), read_only: false }];
+    let binds = vec![Mount::host_path("/m", dir.clone(), false)];
     let out = support::run_wasm_with_env(
         &p.finish(),
         BaseImage::new(),
@@ -124,7 +124,7 @@ fn sendfile_and_copy_file_range_across_a_bind_mount_in_chunks() {
         &[Arg::WrapLocalI64(s), Arg::I64(0), Arg::WrapLocalI64(d), Arg::I64(0), Arg::I64(1), Arg::I32(1)],
     );
 
-    let binds = vec![BindMount { guest_prefix: "/m".into(), host_root: dir.clone(), read_only: false }];
+    let binds = vec![Mount::host_path("/m", dir.clone(), false)];
     let out = support::run_wasm_with_env(
         &p.finish(),
         BaseImage::new(),
@@ -166,7 +166,7 @@ fn fdinfo_of_an_open_proc_directory_names_the_proc_mount_in_mountinfo() {
     cat(&mut p, info, buf);
     cat(&mut p, mounts, buf);
 
-    let binds = vec![BindMount { guest_prefix: "/w".into(), host_root: dir.clone(), read_only: false }];
+    let binds = vec![Mount::host_path("/w", dir.clone(), false)];
     let out = support::run_wasm_with_env(
         &p.finish(),
         BaseImage::new(),
@@ -232,7 +232,7 @@ fn openat2_keeps_a_walk_beneath_its_directory_on_a_bind_mount() {
     at2(&mut p, AT_FDCWD, dot, how_probe, 24);
     at2(&mut p, 3, file, how_b, 16);
 
-    let binds = vec![BindMount { guest_prefix: "/w".into(), host_root: dir.join("w"), read_only: false }];
+    let binds = vec![Mount::host_path("/w", dir.join("w"), false)];
     let out = support::run_wasm_with_env(
         &p.finish(),
         BaseImage::new(),

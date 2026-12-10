@@ -72,12 +72,22 @@ fn list(
         return Err(SyscallOutcome::err(Errno::Enoent));
     };
     let path = path.to_string();
-    let step = run_host_fs_op_pinned(ctx, Some(ofd_id), move || match binds.readdir_path_budgeted(&path) {
-        Ok((entries, guard)) => Ok(HostFsResult::ReadDirAll { entries, guard }),
-        Err(Errno::Enomem) => binds
-            .readdir_page_budgeted(&path, start_idx, max_bytes)
+    // The directory the description holds is the one listed, wherever its name leads now.
+    let dir = ctx.kernel.ofd_host_dir(ofd_id);
+    let step = run_host_fs_op_pinned(ctx, Some(ofd_id), move || {
+        let whole = match &dir {
+            Some(dir) => binds.list_dir_budgeted(&path, Some(&**dir)),
+            None => binds.readdir_path_budgeted(&path),
+        };
+        match whole {
+            Ok((entries, guard)) => Ok(HostFsResult::ReadDirAll { entries, guard }),
+            Err(Errno::Enomem) => match &dir {
+                Some(dir) => binds.list_dir_page_budgeted(&path, Some(&**dir), start_idx, max_bytes),
+                None => binds.readdir_page_budgeted(&path, start_idx, max_bytes),
+            }
             .map(|(entries, guard)| HostFsResult::ReadDir { entries, _guard: guard }),
-        Err(e) => Err(e),
+            Err(e) => Err(e),
+        }
     });
     match step {
         AsyncFsStep::Blocked => Err(SyscallOutcome::Block),

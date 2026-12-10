@@ -1,14 +1,16 @@
 //! Regression tests for Round 5 VFS bind security, mount boundaries, ancestors, and `readdir`:
-//! - R5-H1: `symlinkat` escape containment (`EACCES`) + `BindTable` `ns_lock` TOCTOU serialization.
+//! - R5-H1: `symlinkat` escape containment (`EACCES`) + `BindTable` `ns_lock` TOCTOU serialization
+//!   of a path walk against a change of names.
 //! - R5-H2: Post-plan `BindTable` ops enforce nested `:ro` mounts (`EROFS`) & `/proc`/`/dev` (`EACCES`).
 //! - R5-M1: Missing intermediate nested-mount ancestors synthesize dirs, populate `readdir`, block `rmdir`.
 //! - R5-M5: `sys_getdents64` enforces `MemoryBudget` (`ENOMEM` at 0 free, paged streaming under tight cap).
+//! - R8: the `ns_lock` is per mount and is not held across a read of an open host file; a
+//!   0-byte `O_APPEND` write reports the end of the file; a listing page stops at the budget.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::panic)]
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -19,8 +21,8 @@ use wasmos_abi::linux::{
     S_IFMT, SEEK_CUR,
 };
 
-use super::async_round2_tests::{Gate, Round2MockFs, run_async_tid};
-use super::{BaseImage, HostEntryKind, HostFile, HostFs, HostMetadata, StdHostFs, Vfs};
+use super::async_round2_tests::{mount, round_host, run_async_tid};
+use super::{BaseImage, BindTable, HostAccess, HostDir, HostOp, HostProbe, MemHostFs, Vfs};
 use crate::budget::MemoryBudget;
 use crate::mem::GuestMem;
 use crate::syscall::SyscallHarness;
@@ -30,20 +32,19 @@ use crate::syscall::fs::{
 use crate::syscall::io::{sys_lseek, sys_write};
 use crate::syscall::seam::SyscallOutcome;
 
+/// The directory `path` of `probe`, probed, to mount.
+fn probed(probe: &Arc<HostProbe>, path: &str) -> Arc<dyn HostDir> {
+    probe.dir(path).unwrap_or_else(|e| panic!("no host directory {path}: {e:?}"))
+}
+
 #[tokio::test]
-async fn bind_toctou_symlink_swap_blocked_by_ns_lock_and_std_host_fs_nofollow() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/ok.txt", b"SAFE_DATA");
-    if let Ok(mut d) = mock.dirs.lock() {
-        d.insert(PathBuf::from("/host/sub"));
-    }
+async fn bind_toctou_symlink_swap_blocked_by_ns_lock_and_symlinks_never_followed_out() {
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/ok.txt", b"SAFE_DATA"), Ok(()));
+    assert_eq!(mock.fs().mkdir_all("host/sub"), Ok(()));
 
     let mut h = SyscallHarness::new();
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, Arc::clone(&mock) as _);
-    h.kernel
-        .vfs
-        .add_bind_mount("/mnt", PathBuf::from("/host"), false);
+    mount(&mut h, &mock, "/mnt", "host", false);
 
     let t_abs = h.alloc_cstr("/etc/passwd");
     let l_abs = h.alloc_cstr("/mnt/abs_sym");
@@ -64,6 +65,9 @@ async fn bind_toctou_symlink_swap_blocked_by_ns_lock_and_std_host_fs_nofollow() 
         run_async_tid(&mut h, 1, 1, |c| sys_symlinkat(c, t_rel_ok, AT_FDCWD, l_rel_ok)).await,
         SyscallOutcome::ok(0)
     );
+    assert_eq!(mock.fs().read_link("host/abs_sym").as_deref(), Some("/etc/passwd"));
+    assert_eq!(mock.fs().read_link("host/sub/rel_bad").as_deref(), Some("../../etc/passwd"));
+    assert_eq!(mock.fs().read_link("host/sub/rel_ok").as_deref(), Some("../ok.txt"));
     // Dereferencing escaping symlinks via `openat` or post-plan `BindTable` ops must fail `EACCES`!
     assert_eq!(
         run_async_tid(&mut h, 1, 1, |c| sys_openat(c, AT_FDCWD, l_abs, O_RDONLY, 0)).await,
@@ -74,18 +78,16 @@ async fn bind_toctou_symlink_swap_blocked_by_ns_lock_and_std_host_fs_nofollow() 
         SyscallOutcome::err(Errno::Eacces)
     );
 
-    // R5-H1 TOCTOU test: while `read_path_at_budgeted("/mnt/ok.txt")` is in flight inside `read_gate`,
-    // a racing namespace mutation (`unlink_path` / `rename_paths`) blocks on `ns_lock.write()`!
-    let gate = Gate::new();
-    if let Ok(mut rg) = mock.read_gate.lock() {
-        *rg = Some(Arc::clone(&gate));
-    }
+    // R5-H1 TOCTOU test: while `read_path_at_budgeted("/mnt/ok.txt")` is between walking the
+    // path and opening what the walk found, a racing namespace mutation (`unlink_path` /
+    // `rename_paths`) blocks on `ns_lock.write()`!
+    let gate = mock.hold(|op, path| matches!(op, HostOp::OpenFile(_)) && path == "host/ok.txt");
     let Some(binds) = h.kernel.vfs.bind_snapshot() else {
         panic!("expected bind snapshot");
     };
     let binds_r = binds.clone();
     let reader = std::thread::spawn(move || binds_r.read_path_at_budgeted("/mnt/ok.txt", 0, 16));
-    while !gate.entered.load(Ordering::Acquire) {
+    while !gate.entered() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let writer_done = Arc::new(AtomicBool::new(false));
@@ -99,37 +101,31 @@ async fn bind_toctou_symlink_swap_blocked_by_ns_lock_and_std_host_fs_nofollow() 
     std::thread::sleep(Duration::from_millis(15));
     assert!(
         !writer_done.load(Ordering::Acquire),
-        "namespace mutation must wait on ns_lock while read_path_at_budgeted is in flight"
+        "namespace mutation must wait on ns_lock while the walk of read_path_at_budgeted is in flight"
     );
+    assert!(mock.fs().exists("host/ok.txt"));
     gate.release();
+    // The reader opened the file the walk found; the unlink that waited takes only its name.
     let r_out = reader.join().ok().and_then(Result::ok).map(|(b, _)| b);
     assert_eq!(r_out.as_deref(), Some(b"SAFE_DATA".as_slice()));
     assert_eq!(writer.join().ok(), Some(Ok(())));
+    assert!(!mock.fs().exists("host/ok.txt"));
     assert_eq!(binds.write_path_at("/mnt/abs_sym", 0, b"X", false, 4096), Err(Errno::Eacces));
 }
 
 #[test]
 fn bind_post_plan_ops_enforce_nested_ro_and_proc_dev_boundaries() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/outer/ro/shadowed", b"OUTER_SHADOW");
-    mock.put_file("/host/inner/shadowed", b"INNER_RO");
-    mock.put_file("/host/root/proc/version", b"FAKE_HOST_PROC");
-    if let Ok(mut d) = mock.dirs.lock() {
-        d.insert(PathBuf::from("/host/outer"));
-        d.insert(PathBuf::from("/host/outer/ro"));
-        d.insert(PathBuf::from("/host/inner"));
-        d.insert(PathBuf::from("/host/root"));
-        d.insert(PathBuf::from("/host/root/proc"));
-    }
-    if let Ok(mut s) = mock.symlinks.lock() {
-        s.insert(PathBuf::from("/host/outer/work"), PathBuf::from("ro/shadowed"));
-        s.insert(PathBuf::from("/host/root/evil_proc"), PathBuf::from("proc/version"));
-        s.insert(PathBuf::from("/host/root/evil_dev"), PathBuf::from("dev/null"));
-    }
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/outer/ro/shadowed", b"OUTER_SHADOW"), Ok(()));
+    assert_eq!(mock.fs().write("host/inner/shadowed", b"INNER_RO"), Ok(()));
+    assert_eq!(mock.fs().write("host/root/proc/version", b"FAKE_HOST_PROC"), Ok(()));
+    assert_eq!(mock.fs().symlink("ro/shadowed", "host/outer/work"), Ok(()));
+    assert_eq!(mock.fs().symlink("proc/version", "host/root/evil_proc"), Ok(()));
+    assert_eq!(mock.fs().symlink("dev/null", "host/root/evil_dev"), Ok(()));
 
-    let mut vfs = Vfs::with_host_fs(&BaseImage::new(), MemoryBudget::new(4 << 20), mock.clone());
-    vfs.add_bind_mount("/mnt", PathBuf::from("/host/outer"), false);
-    vfs.add_bind_mount("/mnt/ro", PathBuf::from("/host/inner"), true);
+    let mut vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(4 << 20));
+    vfs.add_bind_dir("/mnt", probed(&mock, "host/outer"), false);
+    vfs.add_bind_dir("/mnt/ro", probed(&mock, "host/inner"), true);
     let Some(binds) = vfs.bind_snapshot() else {
         panic!("expected binds");
     };
@@ -139,37 +135,30 @@ fn bind_post_plan_ops_enforce_nested_ro_and_proc_dev_boundaries() {
         Some(Errno::Erofs)
     );
     assert_eq!(binds.truncate_path("/mnt/work", 0), Err(Errno::Erofs));
-    assert_eq!(mock.get_file("/host/outer/ro/shadowed").as_deref(), Some(b"OUTER_SHADOW".as_slice()));
-    assert_eq!(mock.get_file("/host/inner/shadowed").as_deref(), Some(b"INNER_RO".as_slice()));
+    assert_eq!(mock.fs().read("host/outer/ro/shadowed").as_deref(), Some(b"OUTER_SHADOW".as_slice()));
+    assert_eq!(mock.fs().read("host/inner/shadowed").as_deref(), Some(b"INNER_RO".as_slice()));
+    assert_eq!(mock.count(|op, _| op.is_write() || matches!(op, HostOp::SetLen(_))), 0);
 
-    let mut root_vfs = Vfs::with_host_fs(&BaseImage::new(), MemoryBudget::new(4 << 20), mock.clone());
-    root_vfs.add_bind_mount("/", PathBuf::from("/host/root"), false);
+    let mut root_vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(4 << 20));
+    root_vfs.add_bind_dir("/", probed(&mock, "host/root"), false);
     let Some(root_binds) = root_vfs.bind_snapshot() else {
         panic!("expected root binds");
     };
     assert_eq!(root_binds.write_path_at("/evil_proc", 0, b"X", false, 1 << 20), Err(Errno::Eacces));
     assert_eq!(root_binds.write_path_at("/evil_dev", 0, b"X", false, 1 << 20), Err(Errno::Eacces));
-    assert_eq!(mock.get_file("/host/root/proc/version").as_deref(), Some(b"FAKE_HOST_PROC".as_slice()));
+    assert_eq!(mock.fs().read("host/root/proc/version").as_deref(), Some(b"FAKE_HOST_PROC".as_slice()));
+    assert_eq!(mock.count(|op, _| op.is_write()), 0);
 }
 
 #[tokio::test]
 async fn missing_nested_mount_ancestors_synthesize_dirs_readdir_and_block_rmdir() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/inner/leaf.txt", b"NESTED_OK");
-    if let Ok(mut d) = mock.dirs.lock() {
-        d.insert(PathBuf::from("/host/outer"));
-        d.insert(PathBuf::from("/host/inner"));
-    }
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/inner/leaf.txt", b"NESTED_OK"), Ok(()));
+    assert_eq!(mock.fs().mkdir_all("host/outer"), Ok(()));
 
     let mut h = SyscallHarness::new();
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, mock);
-    h.kernel
-        .vfs
-        .add_bind_mount("/mnt", PathBuf::from("/host/outer"), false);
-    h.kernel
-        .vfs
-        .add_bind_mount("/mnt/a/b", PathBuf::from("/host/inner"), true);
+    mount(&mut h, &mock, "/mnt", "host/outer", false);
+    mount(&mut h, &mock, "/mnt/a/b", "host/inner", true);
 
     let view = h.kernel.build_proc_view();
     assert_eq!(h.kernel.vfs.stat("/mnt/a", &view).map(|s| s.mode & S_IFMT), Ok(S_IFDIR));
@@ -222,22 +211,21 @@ async fn missing_nested_mount_ancestors_synthesize_dirs_readdir_and_block_rmdir(
         panic!("open /mnt/a/b/leaf.txt");
     };
     assert!(leaf_fd >= 3);
+    assert!(!mock.fs().exists("host/outer/a"), "the made-up ancestor is not created on the host");
 }
 
 #[tokio::test]
 async fn bind_getdents64_enforces_memory_budget_and_streams_under_tight_cap() {
-    let dir = std::env::temp_dir().join(format!("wasmos-r5-readdir-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(std::fs::create_dir_all(&dir).is_ok());
+    let host = MemHostFs::new();
     for i in 0..60_u32 {
-        assert!(std::fs::write(dir.join(format!("entry_{i:03}.txt")), b"x").is_ok());
+        assert_eq!(host.write(&format!("entry_{i:03}.txt"), b"x"), Ok(()));
     }
 
     let tight_budget = MemoryBudget::new(512);
     let mut h = SyscallHarness::new();
     h.kernel.budget = Arc::clone(&tight_budget);
     h.kernel.vfs = Vfs::from_base_image(&BaseImage::new(), Arc::clone(&tight_budget));
-    h.kernel.vfs.add_bind_mount("/mnt", dir.clone(), true);
+    h.kernel.vfs.add_bind_dir("/mnt", host.root(), true);
 
     let p_mnt = h.alloc_cstr("/mnt");
     let SyscallOutcome::Done(fd) =
@@ -286,25 +274,19 @@ async fn bind_getdents64_enforces_memory_budget_and_streams_under_tight_cap() {
         }
     }
     assert_eq!(seen.len(), 62);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn per_mount_ns_lock_isolates_unrelated_mounts_and_self_rename_checks_exists_and_ro() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host1/slow.txt", b"SLOW_M1");
-    mock.put_file("/host2/other.txt", b"FAST_M2");
-    mock.put_file("/host_ro/fixed.txt", b"RO_DATA");
-    if let Ok(mut d) = mock.dirs.lock() {
-        d.insert(PathBuf::from("/host1"));
-        d.insert(PathBuf::from("/host2"));
-        d.insert(PathBuf::from("/host_ro"));
-    }
+    let mock = HostProbe::new();
+    assert_eq!(mock.fs().write("host1/slow.txt", b"SLOW_M1"), Ok(()));
+    assert_eq!(mock.fs().write("host2/other.txt", b"FAST_M2"), Ok(()));
+    assert_eq!(mock.fs().write("host_ro/fixed.txt", b"RO_DATA"), Ok(()));
 
-    let mut vfs = Vfs::with_host_fs(&BaseImage::new(), MemoryBudget::new(8 << 20), Arc::clone(&mock) as _);
-    vfs.add_bind_mount("/mnt1", PathBuf::from("/host1"), false);
-    vfs.add_bind_mount("/mnt2", PathBuf::from("/host2"), false);
-    vfs.add_bind_mount("/mnt_ro", PathBuf::from("/host_ro"), true);
+    let mut vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(8 << 20));
+    vfs.add_bind_dir("/mnt1", probed(&mock, "host1"), false);
+    vfs.add_bind_dir("/mnt2", probed(&mock, "host2"), false);
+    vfs.add_bind_dir("/mnt_ro", probed(&mock, "host_ro"), true);
     let Some(binds) = vfs.bind_snapshot() else {
         panic!("expected bind snapshot");
     };
@@ -314,14 +296,12 @@ fn per_mount_ns_lock_isolates_unrelated_mounts_and_self_rename_checks_exists_and
     assert_eq!(binds.rename_paths("/mnt_ro/fixed.txt", "/mnt_ro/fixed.txt"), Err(Errno::Erofs));
     assert_eq!(binds.rename_paths("/mnt1/slow.txt", "/mnt1/slow.txt"), Ok(()));
 
-    // Finding 4: slow read on `/mnt1` must NOT block mutations on unrelated `/mnt2`.
-    let gate = Gate::new();
-    if let Ok(mut rg) = mock.read_gate.lock() {
-        *rg = Some(Arc::clone(&gate));
-    }
+    // Finding 4: a slow host under `/mnt1`, held up while the walk has `/mnt1`'s `ns_lock`, must
+    // NOT block mutations on unrelated `/mnt2`.
+    let gate = mock.hold(|_, path| path == "host1/slow.txt");
     let binds_r = binds.clone();
     let reader = std::thread::spawn(move || binds_r.read_path_at_budgeted("/mnt1/slow.txt", 0, 16));
-    while !gate.entered.load(Ordering::Acquire) {
+    while !gate.entered() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let m2_done = Arc::new(AtomicBool::new(false));
@@ -334,121 +314,57 @@ fn per_mount_ns_lock_isolates_unrelated_mounts_and_self_rename_checks_exists_and
     });
     assert_eq!(writer_m2.join().ok(), Some(Ok(())));
     assert!(m2_done.load(Ordering::Acquire), "mutation on unrelated /mnt2 stalled behind /mnt1 read");
+    assert!(!mock.fs().exists("host2/other.txt"));
     gate.release();
-    assert!(reader.join().ok().and_then(Result::ok).is_some());
-}
-
-struct GatedHostFile {
-    inner: Box<dyn HostFile>,
-    gate: Arc<Gate>,
-}
-
-impl HostFile for GatedHostFile {
-    fn metadata(&self) -> Result<HostMetadata, Errno> { self.inner.metadata() }
-    fn read_all(&mut self, max_bytes: u64) -> Result<Vec<u8>, Errno> {
-        self.gate.wait_and_mark();
-        self.inner.read_all(max_bytes)
-    }
-    fn read_at(&mut self, offset: u64, max_len: usize) -> Result<Vec<u8>, Errno> {
-        self.gate.wait_and_mark();
-        self.inner.read_at(offset, max_len)
-    }
-    fn write_at(
-        &mut self,
-        offset: u64,
-        data: &[u8],
-        append: bool,
-        max_end: u64,
-    ) -> Result<(usize, u64), Errno> {
-        self.inner.write_at(offset, data, append, max_end)
-    }
-}
-
-struct GatedOpenFs {
-    gate: Arc<Gate>,
-}
-
-impl HostFs for GatedOpenFs {
-    fn canonicalize(&self, p: &Path) -> Result<PathBuf, Errno> { StdHostFs.canonicalize(p) }
-    fn symlink_metadata(&self, p: &Path) -> Result<HostMetadata, Errno> { StdHostFs.symlink_metadata(p) }
-    fn read_all(&self, p: &Path, m: u64) -> Result<Vec<u8>, Errno> { StdHostFs.read_all(p, m) }
-    fn read_at(&self, p: &Path, o: u64, m: usize) -> Result<Vec<u8>, Errno> { StdHostFs.read_at(p, o, m) }
-    fn create_empty(&self, p: &Path) -> Result<(), Errno> { StdHostFs.create_empty(p) }
-    fn write_at(&self, p: &Path, o: u64, d: &[u8], a: bool, m: u64) -> Result<(usize, u64), Errno> {
-        StdHostFs.write_at(p, o, d, a, m)
-    }
-    fn truncate(&self, p: &Path, l: u64) -> Result<(), Errno> { StdHostFs.truncate(p, l) }
-    fn mkdir(&self, p: &Path, m: u32) -> Result<(), Errno> { StdHostFs.mkdir(p, m) }
-    fn create_file(&self, p: &Path, m: u32) -> Result<(), Errno> { StdHostFs.create_file(p, m) }
-    fn set_mode(&self, p: &Path, m: u32) -> Result<(), Errno> { StdHostFs.set_mode(p, m) }
-    fn unlink(&self, p: &Path, r: bool) -> Result<(), Errno> { StdHostFs.unlink(p, r) }
-    fn rename(&self, f: &Path, t: &Path) -> Result<(), Errno> { StdHostFs.rename(f, t) }
-    fn hard_link(&self, s: &Path, d: &Path) -> Result<(), Errno> { StdHostFs.hard_link(s, d) }
-    fn symlink(&self, t: &str, l: &Path) -> Result<(), Errno> { StdHostFs.symlink(t, l) }
-    fn readlink(&self, p: &Path) -> Result<PathBuf, Errno> { StdHostFs.readlink(p) }
-    fn readdir(&self, p: &Path) -> Result<Vec<(String, HostEntryKind)>, Errno> { StdHostFs.readdir(p) }
-    fn open_read(&self, p: &Path) -> Result<Option<Box<dyn HostFile>>, Errno> {
-        Ok(StdHostFs
-            .open_read(p)?
-            .map(|inner| Box::new(GatedHostFile { inner, gate: Arc::clone(&self.gate) }) as Box<dyn HostFile>))
-    }
-    fn open_write(&self, p: &Path, a: bool) -> Result<Option<Box<dyn HostFile>>, Errno> {
-        StdHostFs.open_write(p, a)
-    }
+    let r_out = reader.join().ok().and_then(Result::ok).map(|(b, _)| b);
+    assert_eq!(r_out.as_deref(), Some(b"SLOW_M1".as_slice()));
 }
 
 #[test]
 fn same_mount_ns_lock_dropped_before_blocking_host_file_read() {
-    let dir = std::env::temp_dir().join(format!("wasmos-r8-nsdrop-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(std::fs::create_dir_all(&dir).is_ok());
-    assert!(std::fs::write(dir.join("slow.txt"), b"SLOW_DATA").is_ok());
-    assert!(std::fs::write(dir.join("other.txt"), b"OTHER").is_ok());
+    let mock = HostProbe::new();
+    assert_eq!(mock.fs().write("slow.txt", b"SLOW_DATA"), Ok(()));
+    assert_eq!(mock.fs().write("other.txt", b"OTHER"), Ok(()));
 
-    let gate = Gate::new();
-    let mut vfs = Vfs::with_host_fs(
-        &BaseImage::new(),
-        MemoryBudget::new(8 << 20),
-        Arc::new(GatedOpenFs { gate: Arc::clone(&gate) }),
-    );
-    vfs.add_bind_mount("/mnt", dir.clone(), false);
+    let gate = mock.hold(|op, _| op.is_read());
+    let mut vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(8 << 20));
+    vfs.add_bind_dir("/mnt", mock.root(), false);
     let Some(binds) = vfs.bind_snapshot() else {
         panic!("expected bind snapshot");
     };
     let binds_r = binds.clone();
     let reader = std::thread::spawn(move || binds_r.read_path_at_budgeted("/mnt/slow.txt", 0, 16));
-    while !gate.entered.load(Ordering::Acquire) {
+    while !gate.entered() {
         std::thread::sleep(Duration::from_millis(1));
     }
     // Same-mount mutation must NOT stall behind a blocked `HostFile::read_at`!
     assert_eq!(binds.unlink_path("/mnt/other.txt", false), Ok(()));
     assert_eq!(binds.mkdir_path("/mnt/sub", 0o755), Ok(()));
+    assert_eq!(mock.fs().list(""), ["slow.txt", "sub"]);
     gate.release();
     let r_out = reader.join().ok().and_then(Result::ok).map(|(b, _)| b);
     assert_eq!(r_out.as_deref(), Some(b"SLOW_DATA".as_slice()));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn zero_byte_append_write_preserves_eof_and_readdir_page_caps_byte_budget() {
-    let dir = std::env::temp_dir().join(format!("wasmos-r8-append-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(std::fs::create_dir_all(&dir).is_ok());
-    let log_path = dir.join("log.txt");
-    assert!(std::fs::write(&log_path, b"hello").is_ok());
-    for i in 0..4_u32 {
-        let long_name = format!("{}_{i:02}.txt", "a".repeat(96));
-        assert!(std::fs::write(dir.join(long_name), b"x").is_ok());
+    let host = MemHostFs::new();
+    assert_eq!(host.write("log.txt", b"hello"), Ok(()));
+    let long_names: Vec<String> =
+        (0..4_u32).map(|i| format!("{}_{i:02}.txt", "a".repeat(96))).collect();
+    for name in &long_names {
+        assert_eq!(host.write(name, b"x"), Ok(()));
     }
 
     // R8-M2 direct check: 0-byte O_APPEND write must report EOF (5), not 0.
-    assert_eq!(StdHostFs.write_at(&log_path, 0, &[], true, 1 << 20), Ok((0, 5)));
+    let Ok(log) = host.root().open_file("log.txt", HostAccess::WRITE) else {
+        panic!("open log.txt on the host");
+    };
+    assert_eq!(BindTable::write_file_at(&*log, 0, &[], true, 1 << 20), Ok((0, 5)));
 
     // R8-M2 syscall check: `write(fd, buf, 0)` on O_APPEND preserves `ofd.offset == 5`.
     let mut h = SyscallHarness::new();
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::from_base_image(&BaseImage::new(), budget);
-    h.kernel.vfs.add_bind_mount("/mnt", dir.clone(), false);
+    h.kernel.vfs.add_bind_dir("/mnt", host.root(), false);
     let p_log = h.alloc_cstr("/mnt/log.txt");
     let SyscallOutcome::Done(fd) =
         run_async_tid(&mut h, 1, 1, |c| sys_openat(c, AT_FDCWD, p_log, O_RDWR | O_APPEND, 0)).await
@@ -462,12 +378,29 @@ async fn zero_byte_append_write_preserves_eof_and_readdir_page_caps_byte_budget(
         run_async_tid(&mut h, 1, 1, |c| sys_lseek(c, fd_i, 0, i32::from(SEEK_CUR))).await,
         SyscallOutcome::ok(5)
     );
+    assert_eq!(host.read("log.txt").as_deref(), Some(b"hello".as_slice()));
 
-    // R8-L2 check: `StdHostFs::readdir_page` enforces `max_budget_bytes` before buffering huge pages.
-    let (page, truncated) = StdHostFs
-        .readdir_page(&dir, &BTreeSet::new(), 0, 64, 180, 32)
-        .unwrap_or_else(|e| panic!("readdir_page failed: {e:?}"));
-    assert!(truncated, "expected readdir_page to stop on byte budget");
-    assert!(page.len() <= 2, "expected small page under 180-byte budget, got {}", page.len());
-    let _ = std::fs::remove_dir_all(&dir);
+    // R8-L2 check: a listing page stops at the byte budget before buffering the directory.
+    // An entry costs its name and 32 bytes: one long name fits 180 bytes, two do not.
+    let tight = MemoryBudget::new(180);
+    let mut vfs = Vfs::from_base_image(&BaseImage::new(), Arc::clone(&tight));
+    vfs.add_bind_dir("/mnt", host.root(), true);
+    let Some(binds) = vfs.bind_snapshot() else {
+        panic!("expected bind snapshot");
+    };
+    // Index 2 is the first entry after `.` and `..`.
+    let (page, guard) = binds
+        .readdir_page_budgeted("/mnt", 2, 4096)
+        .unwrap_or_else(|e| panic!("readdir_page_budgeted failed: {e:?}"));
+    let names: Vec<&str> = page.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, long_names.iter().take(1).map(String::as_str).collect::<Vec<_>>());
+    assert!(guard.bytes() <= 180, "page charged {} bytes", guard.bytes());
+    drop(guard);
+    assert_eq!(tight.used(), 0);
+    // The page after it goes on from where the budget cut this one.
+    let next = binds.readdir_page_budgeted("/mnt", 3, 4096).map(|(page, _)| page).unwrap_or_default();
+    assert_eq!(next.first().map(|e| e.name.as_str()), long_names.get(1).map(String::as_str));
+    assert_eq!(next.len(), 1);
+    // The whole listing does not fit, and says so.
+    assert_eq!(binds.readdir_path_budgeted("/mnt").err(), Some(Errno::Enomem));
 }

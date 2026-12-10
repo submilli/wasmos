@@ -5,9 +5,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::panic)]
 
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
@@ -17,8 +15,10 @@ use wasmos_abi::linux::{
 use wasmos_abi::spawn::{SPAWN_ACTION_DUP2, SPAWN_ACTION_OPEN, SpawnAction, SpawnArgs};
 use wasmos_abi::wire::IoVec;
 
-use super::async_round2_tests::{Gate, Round2MockFs, add_sibling_thread, finish_tid, run_async_tid, step_tid};
-use super::{BaseImage, Vfs};
+use super::HostOp;
+use super::async_round2_tests::{
+    add_sibling_thread, finish_tid, mount, round_host, run_async_tid, step_tid,
+};
 use crate::fd::OpenFileKind;
 use crate::mem::{GuestMem, GuestMemExt};
 use crate::syscall::fs::{sys_mknodat, sys_openat};
@@ -86,23 +86,23 @@ fn sys_spawn_enforces_rlimit_nofile_and_opens_fifos() {
 
 #[test]
 fn openat_o_creat_o_directory_and_readonly_existing_and_growing_file_budget() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/ro/existing.txt", b"RO_DATA");
-    mock.put_file("/host/growing.bin", b"");
+    let mock = round_host();
+    assert_eq!(mock.fs().write("ro/existing.txt", b"RO_DATA"), Ok(()));
+    assert_eq!(mock.fs().write("host/growing.bin", b""), Ok(()));
 
     let mut h = SyscallHarness::new();
     let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), Arc::clone(&budget), mock.clone());
-    h.kernel.vfs.add_bind_mount("/rw", PathBuf::from("/host"), false);
-    h.kernel.vfs.add_bind_mount("/ro", PathBuf::from("/ro"), true);
+    mount(&mut h, &mock, "/rw", "host", false);
+    mount(&mut h, &mock, "/ro", "ro", true);
 
-    // O_CREAT | O_DIRECTORY on a missing path must NOT create a regular file on HostFs.
+    // O_CREAT | O_DIRECTORY on a missing path must NOT create a regular file on the host.
     let miss_dir = h.alloc_cstr("/rw/never_created");
     assert_eq!(
         h.call(|c| sys_openat(c, AT_FDCWD, miss_dir, O_CREAT | O_DIRECTORY | O_RDONLY, 0o644)),
         SyscallOutcome::err(Errno::Enoent)
     );
-    assert_eq!(mock.get_file("/host/never_created"), None);
+    assert!(!mock.fs().exists("host/never_created"));
+    assert_eq!(mock.count(|op, _| matches!(op, HostOp::CreateFile)), 0);
 
     // Read-only mount: O_CREAT | O_RDONLY on existing succeeds; O_CREAT | O_EXCL -> EEXIST; missing -> EROFS.
     let ro_exist = h.alloc_cstr("/ro/existing.txt");
@@ -120,24 +120,37 @@ fn openat_o_creat_o_directory_and_readonly_existing_and_growing_file_budget() {
         SyscallOutcome::err(Errno::Erofs)
     );
 
-    // Growing file during read_path_all_budgeted must pass reserved cap (0 first) and fail ENOMEM.
+    // A file that grows past the budget between its `metadata` and its `read_all` is read with
+    // the cap that was reserved (0 first) and fails ENOMEM.
     let over = usize::try_from(budget.limit().saturating_add(4096)).unwrap_or(usize::MAX);
-    mock.grow_on_read_all.store(over, Ordering::SeqCst);
+    mock.before(
+        |op, _| matches!(op, HostOp::ReadAll { .. }),
+        move |fs, path| {
+            let _ = fs.write(path, &vec![0x5A; over]);
+        },
+    );
     let binds = h.kernel.vfs.bind_snapshot().unwrap_or_else(|| panic!("binds"));
     assert_eq!(binds.read_path_all_budgeted("/rw/growing.bin").err(), Some(Errno::Enomem));
-    assert_eq!(mock.seen_max_bytes.lock().ok().and_then(|v| v.first().copied()), Some(0));
+    mock.reset();
+    let caps: Vec<u64> = mock
+        .log()
+        .into_iter()
+        .filter_map(|(op, path)| match op {
+            HostOp::ReadAll { max } if path == "host/growing.bin" => Some(max),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(caps, [0]);
 }
 
 #[tokio::test]
 async fn writev_pos_wq_snapshot_append_coalescing_mmap_pread_checks_and_panic_recovery() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/io.txt", b"");
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/io.txt", b""), Ok(()));
 
     let mut h = SyscallHarness::new();
     add_sibling_thread(&mut h, 2);
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, mock.clone());
-    h.kernel.vfs.add_bind_mount("/mnt", PathBuf::from("/host"), false);
+    mount(&mut h, &mock, "/mnt", "host", false);
 
     let p = h.alloc_cstr("/mnt/io.txt");
     let SyscallOutcome::Done(rw_i64) =
@@ -193,7 +206,7 @@ async fn writev_pos_wq_snapshot_append_coalescing_mmap_pread_checks_and_panic_re
         SyscallOutcome::err(Errno::Einval)
     );
 
-    // Multi-segment O_APPEND writev must coalesce into a single HostFs::write_at call!
+    // Multi-segment O_APPEND writev must coalesce into a single host write, an append!
     let s1 = h.alloc(8);
     let s2 = h.alloc(8);
     assert_eq!(h.mem.write_bytes(s1, b"ONE-"), Ok(()));
@@ -204,22 +217,26 @@ async fn writev_pos_wq_snapshot_append_coalescing_mmap_pread_checks_and_panic_re
         h.mem.write_struct(app_iov.saturating_add(16), &IoVec { iov_base: s2, iov_len: 3 }),
         Ok(())
     );
-    mock.write_calls.store(0, Ordering::SeqCst);
+    assert_eq!(mock.count(|op, _| op.is_write()), 0);
     assert_eq!(
         run_async_tid(&mut h, 1, 1, |c| sys_writev(c, wo_fd, app_iov, 2)).await,
         SyscallOutcome::ok(7)
     );
-    assert_eq!(mock.write_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(mock.get_file("/host/io.txt"), Some(b"ONE-TWO".to_vec()));
+    let writes: Vec<_> = mock.log().into_iter().filter(|(op, _)| op.is_write()).collect();
+    assert!(
+        matches!(
+            writes.as_slice(),
+            [(HostOp::WriteAt { len: 7, append: true, .. }, path)] if path == "host/io.txt"
+        ),
+        "{writes:?}"
+    );
+    assert_eq!(mock.fs().read("host/io.txt"), Some(b"ONE-TWO".to_vec()));
 
     // Block tid=2 on pos_wq (held by tid=1), mutate tid=2's iov_ptr, verify snapshot protects tid=2!
-    let gate = Gate::new();
-    if let Ok(mut g) = mock.write_gate.lock() {
-        *g = Some(Arc::clone(&gate));
-    }
+    let gate = mock.hold(|op, _| op.is_write());
     begin_syscall(&mut h.kernel, 1);
     assert_eq!(step_tid(&mut h, 1, 1, |c| sys_write(c, rw_fd, s1, 4)), SyscallOutcome::Block);
-    while !gate.entered.load(Ordering::Acquire) {
+    while !gate.entered() {
         tokio::task::yield_now().await;
     }
     let t2_iov = h.alloc(16);
@@ -234,14 +251,18 @@ async fn writev_pos_wq_snapshot_append_coalescing_mmap_pread_checks_and_panic_re
         Ok(())
     );
 
-    if let Ok(mut g) = mock.write_gate.lock() {
-        *g = None;
-    }
     gate.release();
     assert_eq!(finish_tid(&mut h, 1, 1, |c| sys_write(c, rw_fd, s1, 4)).await, SyscallOutcome::ok(4));
     assert_eq!(
         finish_tid(&mut h, 1, 2, |c| sys_writev(c, rw_fd, t2_iov, 1)).await,
         SyscallOutcome::ok(3)
+    );
+
+    // tid=2's write is the 3 bytes its iovec named when it was called, after tid=1's 4.
+    let last_write = mock.log().into_iter().rfind(|(op, _)| op.is_write());
+    assert_eq!(
+        last_write.map(|(op, _)| op),
+        Some(HostOp::WriteAt { offset: 4, len: 3, append: false })
     );
 
     // Verify PanicWakeGuard turns a panicking spawn_blocking closure into Err(Errno::Eio).

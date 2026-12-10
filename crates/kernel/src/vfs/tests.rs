@@ -1,38 +1,17 @@
+//! The VFS as a whole: host mounts that keep the guest inside the mounted directory, the
+//! memory budget on file sizes, copy-up from the base image, `/dev` and `/proc`, and the
+//! binary layouts of `stat`, `statx` and directory entries.
+
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use wasmos_abi::Errno;
 
 use super::{
-    BaseImage, CharDevice, DT_DIR, DT_REG, DirEntry, HostEntryKind, HostFs, HostMetadata, KStat,
-    ProcEntrySnapshot, ProcView, ResolvedTarget, S_IFCHR, S_IFMT, Vfs, encode_dirent64,
+    BaseImage, CharDevice, DT_DIR, DT_REG, DirEntry, HostAccess, HostOp, KStat, MemHostFs,
+    ProcEntrySnapshot, ProcView, ResolvedTarget, S_IFCHR, S_IFMT, Vfs, encode_dirent64, hooked,
 };
 use crate::budget::MemoryBudget;
-
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Option<Self> {
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "wasmos-vfs-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).ok()?;
-        Some(Self(dir))
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn empty_proc_view() -> ProcView {
     ProcView {
@@ -53,49 +32,53 @@ fn empty_proc_view() -> ProcView {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn bind_mount_blocks_host_symlink_escapes_and_root_removal() {
-    use std::os::unix::fs::symlink;
+    // The host has `mount/`, which is mounted, and `outside/` next to it, which is not.
+    let host = MemHostFs::new();
+    for (path, data) in [
+        ("outside/secret.txt", b"TOP_SECRET".as_slice()),
+        ("outside/subdir/nested.txt", b"NESTED_SECRET"),
+        ("mount/inside.txt", b"INSIDE_OK"),
+        ("mount/sub/child.txt", b"CHILD_OK"),
+    ] {
+        assert_eq!(host.write(path, data), Ok(()));
+    }
+    for (target, link) in [
+        // Out of the mount: relative, absolute, to a directory, dangling, chained, from a
+        // subdirectory, and out only to come back in by the mounted directory's host name.
+        ("../outside/secret.txt", "mount/rel_escape"),
+        ("/outside/secret.txt", "mount/abs_escape"),
+        ("../outside", "mount/dir_escape"),
+        ("/outside", "mount/abs_dir_escape"),
+        ("../outside/should_not_exist.txt", "mount/dangling_escape"),
+        ("chain_hop", "mount/chain_escape"),
+        ("../outside/secret.txt", "mount/chain_hop"),
+        ("../../outside/secret.txt", "mount/sub/deep_escape"),
+        ("../mount/inside.txt", "mount/out_and_back"),
+        ("loop_b", "mount/loop_a"),
+        ("loop_a", "mount/loop_b"),
+        // Inside the mount.
+        ("../inside.txt", "mount/sub/good_link"),
+        ("sub", "mount/good_dir_link"),
+    ] {
+        assert_eq!(host.symlink(target, link), Ok(()));
+    }
+    let outside_untouched = || {
+        host.read("outside/secret.txt").as_deref() == Some(b"TOP_SECRET".as_slice())
+            && host.list("outside") == ["secret.txt", "subdir"]
+            && host.list("outside/subdir") == ["nested.txt"]
+    };
 
-    let root = TempDirGuard::new("x02");
-    assert!(root.is_some(), "failed to create temp test dir");
-    let Some(root) = root else { return };
-    let outside = root.0.join("outside");
-    let outside_sub = outside.join("subdir");
-    let mount = root.0.join("mount");
-    let mount_sub = mount.join("sub");
-    assert!(fs::create_dir_all(&outside_sub).is_ok());
-    assert!(fs::create_dir_all(&mount_sub).is_ok());
-
-    let secret = outside.join("secret.txt");
-    let nested_secret = outside_sub.join("nested.txt");
-    let dangling_target = outside.join("should_not_exist.txt");
-    let inside = mount.join("inside.txt");
-    let child = mount_sub.join("child.txt");
-    assert!(fs::write(&secret, b"TOP_SECRET").is_ok());
-    assert!(fs::write(&nested_secret, b"NESTED_SECRET").is_ok());
-    assert!(fs::write(&inside, b"INSIDE_OK").is_ok());
-    assert!(fs::write(&child, b"CHILD_OK").is_ok());
-
-    // Escaping symlinks (relative, absolute, directory, dangling, chained, loop)
-    assert!(symlink("../outside/secret.txt", mount.join("rel_escape")).is_ok());
-    assert!(symlink(&secret, mount.join("abs_escape")).is_ok());
-    assert!(symlink("../outside", mount.join("dir_escape")).is_ok());
-    assert!(symlink(&outside, mount.join("abs_dir_escape")).is_ok());
-    assert!(symlink("../outside/should_not_exist.txt", mount.join("dangling_escape")).is_ok());
-    assert!(symlink("chain_hop", mount.join("chain_escape")).is_ok());
-    assert!(symlink("../outside/secret.txt", mount.join("chain_hop")).is_ok());
-    assert!(symlink("loop_b", mount.join("loop_a")).is_ok());
-    assert!(symlink("loop_a", mount.join("loop_b")).is_ok());
-
-    // Valid in-mount relative symlinks
-    assert!(symlink("../inside.txt", mount_sub.join("good_link")).is_ok());
-    assert!(symlink("sub", mount.join("good_dir_link")).is_ok());
-
-    let base = BaseImage::new();
+    // The guest has an `/outside/secret.txt` of its own, where the escaping targets would
+    // lead if they were walked as guest paths: a host symlink does not reach that either.
+    let mut base = BaseImage::new();
+    base.insert_file("/outside/secret.txt", 0o644, b"GUEST_FILE".as_slice());
     let mut vfs = Vfs::from_base_image(&base, MemoryBudget::new(64 << 20));
-    vfs.add_bind_mount("/mnt", mount.clone(), false);
+    let mount = host.dir("mount");
+    assert!(mount.is_ok(), "no host directory to mount: {mount:?}");
+    let Ok(mount) = mount else { return };
+    vfs.add_bind_dir("/mnt", mount, false);
     let view = empty_proc_view();
 
     // 1. Reading through any escaping symlink must fail.
@@ -106,87 +89,90 @@ fn bind_mount_blocks_host_symlink_escapes_and_root_removal() {
         "/mnt/abs_dir_escape/secret.txt",
         "/mnt/dir_escape/subdir/nested.txt",
         "/mnt/chain_escape",
+        "/mnt/sub/deep_escape",
+        "/mnt/out_and_back",
     ] {
-        let resolved_ok = vfs
-            .resolve_path("/", bad, true, &view)
-            .and_then(|p| vfs.read_all(&p, &view));
-        assert!(resolved_ok.is_err(), "expected escape read of {bad} to fail, got {resolved_ok:?}");
-        assert!(vfs.read_all(bad, &view).is_err(), "expected direct read_all({bad}) to fail");
-        assert!(vfs.read_at(bad, 0, 64, &view).is_err(), "expected direct read_at({bad}) to fail");
+        let resolved = vfs.resolve_path("/", bad, true, &view).and_then(|p| vfs.read_all(&p, &view));
+        assert_eq!(resolved, Err(Errno::Eacces), "read of {bad} after resolving it");
+        assert_eq!(vfs.read_all(bad, &view), Err(Errno::Eacces), "read_all({bad})");
+        assert_eq!(vfs.read_at(bad, 0, 64, &view), Err(Errno::Eacces), "read_at({bad})");
     }
 
-    // 2. Writing / creating / truncating through any escaping symlink must fail
-    //    and leave outside files completely untouched.
+    // 2. Writing, creating and truncating through any escaping symlink must fail and leave
+    //    what is outside untouched.
     for bad in [
         "/mnt/rel_escape",
         "/mnt/abs_escape",
         "/mnt/dir_escape/secret.txt",
         "/mnt/dir_escape/new_outside.txt",
+        "/mnt/abs_dir_escape/new_outside.txt",
         "/mnt/dangling_escape",
         "/mnt/chain_escape",
+        "/mnt/sub/deep_escape",
     ] {
-        assert!(vfs.ensure_file(bad, 0o644, true, false).is_err());
-        assert!(vfs.write_at(bad, 0, b"PWNED", false).is_err());
-        assert!(vfs.truncate_file(bad, 0).is_err());
+        assert_eq!(vfs.ensure_file(bad, 0o644, true, false), Err(Errno::Eacces), "create {bad}");
+        assert_eq!(vfs.write_at(bad, 0, b"PWNED", false), Err(Errno::Eacces), "write {bad}");
+        assert_eq!(vfs.truncate_file(bad, 0), Err(Errno::Eacces), "truncate {bad}");
     }
-    assert_eq!(fs::read(&secret).ok().as_deref(), Some(b"TOP_SECRET".as_slice()));
-    assert!(!dangling_target.exists(), "dangling escape created outside file");
-    assert!(!outside.join("new_outside.txt").exists(), "dir escape created outside file");
+    assert!(outside_untouched(), "a write got out of the mount");
 
-    // 3. Directory listing, mkdir, unlink, rename, stat, readlink through escaping dir symlinks must fail.
-    assert!(vfs.readdir("/mnt/dir_escape", &view).is_err());
-    assert!(vfs.readdir("/mnt/abs_dir_escape", &view).is_err());
-    assert!(vfs.mkdir("/mnt/dir_escape/newdir", 0o755).is_err());
-    assert!(!outside.join("newdir").exists());
-    assert!(vfs.unlink("/mnt/dir_escape/secret.txt", false).is_err());
-    assert!(secret.exists());
-    assert!(vfs.rename("/mnt/dir_escape/secret.txt", "/mnt/stolen.txt").is_err());
-    assert!(vfs.rename("/mnt/inside.txt", "/mnt/dir_escape/escaped.txt").is_err());
-    assert!(vfs.stat("/mnt/dir_escape/secret.txt", &view).is_err());
-    assert!(vfs.readlink("/mnt/dir_escape/secret.txt", &view).is_err());
+    // 3. Listing, mkdir, unlink, rename, stat and readlink through an escaping directory
+    //    symlink must fail.
+    assert_eq!(vfs.readdir("/mnt/dir_escape", &view).err(), Some(Errno::Eacces));
+    assert_eq!(vfs.readdir("/mnt/abs_dir_escape", &view).err(), Some(Errno::Eacces));
+    assert_eq!(vfs.mkdir("/mnt/dir_escape/newdir", 0o755), Err(Errno::Eacces));
+    assert_eq!(vfs.unlink("/mnt/dir_escape/secret.txt", false), Err(Errno::Eacces));
+    assert_eq!(vfs.rename("/mnt/dir_escape/secret.txt", "/mnt/stolen.txt"), Err(Errno::Eacces));
+    assert_eq!(vfs.rename("/mnt/inside.txt", "/mnt/dir_escape/escaped.txt"), Err(Errno::Eacces));
+    assert_eq!(vfs.link("/mnt/inside.txt", "/mnt/dir_escape/linked.txt"), Err(Errno::Eacces));
+    assert_eq!(vfs.symlink("x", "/mnt/dir_escape/sym"), Err(Errno::Eacces));
+    assert_eq!(vfs.stat("/mnt/dir_escape/secret.txt", &view).err(), Some(Errno::Eacces));
+    assert_eq!(vfs.readlink("/mnt/dir_escape/secret.txt", &view), Err(Errno::Eacces));
+    assert!(outside_untouched(), "a change of names got out of the mount");
+    assert!(!host.exists("mount/stolen.txt") && host.exists("mount/inside.txt"));
 
     // 4. Symlink loop returns ELOOP.
     assert_eq!(vfs.resolve_path("/", "/mnt/loop_a", true, &view), Err(Errno::Eloop));
+    assert_eq!(vfs.read_all("/mnt/loop_a", &view), Err(Errno::Eloop));
 
     // 5. Removing or renaming the mount root itself must be refused.
     assert!(vfs.unlink("/mnt", true).is_err(), "rmdir on mount root must fail");
     assert!(vfs.unlink("/mnt", false).is_err(), "unlink on mount root must fail");
     assert!(vfs.rename("/mnt", "/mnt_moved").is_err(), "renaming mount root must fail");
     assert!(vfs.rename("/tmp", "/mnt").is_err(), "renaming onto mount root must fail");
-    assert!(mount.exists(), "host mount root directory must still exist");
+    assert!(host.exists("mount/inside.txt"), "host mount root directory must still exist");
 
-    // 6. Valid in-mount reads, writes, internal symlinks, and escaping mount via guest `..` still work.
+    // 6. Reads, writes and symlinks inside the mount work, and `..` in a guest path leaves
+    //    the mount for the guest's own tree, never for the host directory above the mount.
     assert_eq!(vfs.resolve_path("/", "/mnt/sub/good_link", true, &view).as_deref(), Ok("/mnt/inside.txt"));
     assert_eq!(vfs.read_all("/mnt/sub/good_link", &view).ok().as_deref(), Some(b"INSIDE_OK".as_slice()));
     assert_eq!(vfs.read_all("/mnt/good_dir_link/child.txt", &view).ok().as_deref(), Some(b"CHILD_OK".as_slice()));
     assert_eq!(vfs.resolve_path("/mnt", "..", true, &view).as_deref(), Ok("/"));
+    let up = vfs.resolve_path("/mnt/sub", "../../outside/secret.txt", true, &view);
+    assert_eq!(up.as_deref(), Ok("/outside/secret.txt"));
+    assert_eq!(vfs.read_all("/outside/secret.txt", &view), Ok(b"GUEST_FILE".to_vec()));
     assert!(vfs.ensure_file("/mnt/created.txt", 0o644, false, true).is_ok());
     assert!(vfs.write_at("/mnt/created.txt", 0, b"HELLO", false).is_ok());
-    assert_eq!(fs::read(mount.join("created.txt")).ok().as_deref(), Some(b"HELLO".as_slice()));
+    assert_eq!(host.read("mount/created.txt").as_deref(), Some(b"HELLO".as_slice()));
 
-    // 7. Unlinking the escaping symlink itself inside `/mnt` succeeds without touching outside target.
+    // 7. Unlinking the escaping symlink itself removes the link and not what it points to.
     assert!(vfs.unlink("/mnt/rel_escape", false).is_ok());
-    assert!(!mount.join("rel_escape").exists());
-    assert_eq!(fs::read(&secret).ok().as_deref(), Some(b"TOP_SECRET".as_slice()));
+    assert!(!host.exists("mount/rel_escape"));
+    assert!(outside_untouched());
 }
 
 #[test]
 fn truncate_and_sparse_write_enforce_budget_before_allocating() {
-    let root = TempDirGuard::new("x03");
-    assert!(root.is_some(), "failed to create temp test dir");
-    let Some(root) = root else { return };
-    let mount = root.0.join("mount");
-    assert!(fs::create_dir_all(&mount).is_ok());
-
+    let host = MemHostFs::new();
     let budget = MemoryBudget::new(1 << 20); // 1 MiB budget
     let mut vfs = Vfs::from_base_image(&BaseImage::new(), Arc::clone(&budget));
-    vfs.add_bind_mount("/mnt", mount.clone(), false);
+    vfs.add_bind_dir("/mnt", host.root(), false);
 
     // 1. Bind-mount truncate and sparse write above the OS budget must be rejected outright.
     assert!(vfs.ensure_file("/mnt/bind.bin", 0o644, false, false).is_ok());
     assert_eq!(vfs.truncate_file("/mnt/bind.bin", 3_u64 << 30), Err(Errno::Enospc));
     assert_eq!(vfs.write_at("/mnt/bind.bin", 2_u64 << 20, b"x", false), Err(Errno::Enospc));
-    assert_eq!(fs::metadata(mount.join("bind.bin")).map(|m| m.len()).ok(), Some(0));
+    assert_eq!(host.metadata("bind.bin").map(|m| m.len), Some(0));
     assert_eq!(budget.used(), 0);
 
     // 2. Tmpfs truncate and sparse write above limit (including 3 GiB) must fail without allocating.
@@ -452,49 +438,37 @@ fn kstat_encode_statx_and_dirent64_binary_layouts() {
 }
 
 #[test]
-fn with_host_fs_supports_custom_host_backend() {
-    struct MockHostFs;
-    impl HostFs for MockHostFs {
-        fn canonicalize(&self, path: &Path) -> Result<PathBuf, Errno> {
-            Ok(path.to_path_buf())
-        }
-        fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
-            match path.to_str() {
-                Some("/mock") => Ok(HostMetadata { kind: HostEntryKind::Dir, len: 0, mtime_sec: 1_700_000_000, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755 }),
-                Some("/mock/hello.txt") => Ok(HostMetadata { kind: HostEntryKind::File, len: 5, mtime_sec: 1_700_000_000, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755 }),
-                _ => Err(Errno::Enoent),
-            }
-        }
-        fn read_all(&self, path: &Path, _max_bytes: u64) -> Result<Vec<u8>, Errno> {
-            (path == Path::new("/mock/hello.txt")).then(|| b"world".to_vec()).ok_or(Errno::Enoent)
-        }
-        fn read_at(&self, path: &Path, off: u64, max: usize) -> Result<Vec<u8>, Errno> {
-            let b = self.read_all(path, u64::MAX)?;
-            let s = usize::try_from(off).unwrap_or(b.len());
-            let a = b.get(s..).unwrap_or(&[]);
-            Ok(a.get(..a.len().min(max)).unwrap_or(&[]).to_vec())
-        }
-        fn create_empty(&self, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-        fn write_at(&self, _: &Path, _: u64, _: &[u8], _: bool, _: u64) -> Result<(usize, u64), Errno> {
-            Err(Errno::Erofs)
-        }
-        fn truncate(&self, _: &Path, _: u64) -> Result<(), Errno> { Err(Errno::Erofs) }
-        fn mkdir(&self, _: &Path, _: u32) -> Result<(), Errno> { Err(Errno::Erofs) }
-        fn unlink(&self, _: &Path, _: bool) -> Result<(), Errno> { Err(Errno::Erofs) }
-        fn rename(&self, _: &Path, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-        fn hard_link(&self, _: &Path, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-        fn symlink(&self, _: &str, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-        fn readlink(&self, _: &Path) -> Result<PathBuf, Errno> { Err(Errno::Einval) }
-        fn readdir(&self, path: &Path) -> Result<Vec<(String, HostEntryKind)>, Errno> {
-            (path == Path::new("/mock"))
-                .then(|| vec![("hello.txt".to_string(), HostEntryKind::File)])
-                .ok_or(Errno::Enoent)
-        }
-    }
+fn any_host_dir_implementation_can_be_mounted() {
+    let host = MemHostFs::new();
+    assert_eq!(host.write("hello.txt", b"world"), Ok(()));
+    assert_eq!(host.write("refused.txt", b"never read"), Ok(()));
+    // A directory of the embedder's own: it notes what it is asked and refuses one file.
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let notes = Arc::clone(&asked);
+    let backend = hooked(
+        host.root(),
+        Arc::new(move |op, path: &str| {
+            notes.lock().unwrap_or_else(PoisonError::into_inner).push((op, path.to_string()));
+            let refused = path == "refused.txt" && matches!(op, HostOp::OpenFile(_));
+            if refused { Err(Errno::Eio) } else { Ok(()) }
+        }),
+    );
 
-    let mut vfs = Vfs::with_host_fs(&BaseImage::new(), MemoryBudget::new(1 << 20), Arc::new(MockHostFs));
-    vfs.add_bind_mount("/host", PathBuf::from("/mock"), true);
+    let mut vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(1 << 20));
+    vfs.add_bind_dir("/host", backend, true);
     let view = empty_proc_view();
     assert_eq!(vfs.read_all("/host/hello.txt", &view), Ok(b"world".to_vec()));
     assert_eq!(vfs.read_at("/host/hello.txt", 2, 2, &view), Ok(b"rl".to_vec()));
+    // What the directory answers is what the guest gets.
+    assert_eq!(vfs.read_all("/host/refused.txt", &view), Err(Errno::Eio));
+    assert_eq!(vfs.write_at("/host/hello.txt", 0, b"x", false), Err(Errno::Erofs));
+
+    let asked = asked.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let on_hello = |op: HostOp| asked.contains(&(op, "hello.txt".to_string()));
+    assert!(on_hello(HostOp::OpenFile(HostAccess::READ)), "{asked:?}");
+    assert!(on_hello(HostOp::ReadAll { max: 5 }), "{asked:?}");
+    assert!(on_hello(HostOp::ReadAt { offset: 2, len: 2 }), "{asked:?}");
+    // A read-only mount asks the host for nothing that writes.
+    assert!(!on_hello(HostOp::OpenFile(HostAccess::WRITE)), "{asked:?}");
+    assert!(!asked.iter().any(|(op, _)| op.is_write()), "{asked:?}");
 }

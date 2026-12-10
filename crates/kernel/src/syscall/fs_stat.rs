@@ -262,10 +262,15 @@ pub fn sys_utimensat(
             }
             VfsFileTarget::Path(path) => {
                 if ctx.kernel.vfs.is_bind_path(&path) {
+                    let host = ctx.kernel.ofd_host(ofd_id);
                     let out = dispatch_bind_unit(
                         ctx,
                         (ofd_id, &path.clone(), FsChange::Attrib),
-                        move |binds| binds.touch_path(&path, false),
+                        move |binds| match &host {
+                            Some(_) if binds.is_read_only(&path) => Err(Errno::Erofs),
+                            Some(node) => node.metadata().map(|_| ()),
+                            None => binds.touch_path(&path, false),
+                        },
                     );
                     if out != SyscallOutcome::Block {
                         ctx.kernel.clear_fs_async_tid(ctx.tid);

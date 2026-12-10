@@ -449,6 +449,7 @@ fn slice_backing_for_mremap(
             offset,
             file_writable,
             may_have_dirty,
+            host,
             ..
         } => VmaBacking::File {
             ino: *ino,
@@ -457,6 +458,7 @@ fn slice_backing_for_mremap(
             valid_len: new_req_size.min(new_aligned),
             file_writable: *file_writable,
             may_have_dirty: *may_have_dirty,
+            host: host.clone(),
         },
     }
 }

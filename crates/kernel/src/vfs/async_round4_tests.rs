@@ -7,7 +7,6 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::panic)]
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use wasmos_abi::Errno;
@@ -16,7 +15,9 @@ use wasmos_abi::linux::{
     RTLD_NOW, S_IFIFO,
 };
 
-use super::async_round2_tests::{Round2MockFs, add_sibling_thread, finish_tid, run_async_tid, step_tid};
+use super::async_round2_tests::{
+    add_sibling_thread, finish_tid, mount, round_host, run_async_tid, step_tid,
+};
 use super::{BaseImage, Vfs};
 use crate::dylink::WASM_SYM_UNDEFINED;
 use crate::mem::GuestMem;
@@ -29,45 +30,26 @@ use crate::syscall::seam::{SyscallControl, SyscallOutcome, begin_syscall};
 
 #[tokio::test]
 async fn nested_bind_mount_host_symlink_cannot_escape_originating_mount_ceiling() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/outer/allowed.txt", b"ALLOWED");
-    mock.put_file("/host/inner/leaf.txt", b"LEAF");
-    if let Ok(mut d) = mock.dirs.lock() {
-        d.insert(PathBuf::from("/host/outer"));
-        d.insert(PathBuf::from("/host/outer/sub"));
-        d.insert(PathBuf::from("/host/inner"));
-    }
-    if let Ok(mut s) = mock.symlinks.lock() {
-        // R4-H1 exploit: starts in `/mnt`, enters `/mnt/sub`, then ascends TWICE (`..` -> `/mnt`, `..` -> `/`)!
-        s.insert(
-            PathBuf::from("/host/outer/evil"),
-            PathBuf::from("sub/../../etc/secret"),
-        );
-        // Valid bounce: starts in `/mnt`, enters `/mnt/sub`, ascends ONCE back to `/mnt/allowed.txt`.
-        s.insert(
-            PathBuf::from("/host/outer/ok_bounce"),
-            PathBuf::from("sub/../allowed.txt"),
-        );
-        // Tightening chain: outer `s1 -> sub/s2` where inner `s2 -> ../allowed.txt` tries to escape `/mnt/sub`!
-        s.insert(PathBuf::from("/host/outer/s1"), PathBuf::from("sub/s2"));
-        s.insert(
-            PathBuf::from("/host/inner/s2"),
-            PathBuf::from("../allowed.txt"),
-        );
-    }
+    let mock = round_host();
+    let fs = mock.fs();
+    assert_eq!(fs.write("host/outer/allowed.txt", b"ALLOWED"), Ok(()));
+    assert_eq!(fs.write("host/inner/leaf.txt", b"LEAF"), Ok(()));
+    assert_eq!(fs.mkdir_all("host/outer/sub"), Ok(()));
+    // R4-H1 exploit: starts in `/mnt`, enters `/mnt/sub`, then ascends TWICE (`..` -> `/mnt`, `..` -> `/`)!
+    assert_eq!(fs.symlink("sub/../../etc/secret", "host/outer/evil"), Ok(()));
+    // Valid bounce: starts in `/mnt`, enters `/mnt/sub`, ascends ONCE back to `/mnt/allowed.txt`.
+    assert_eq!(fs.symlink("sub/../allowed.txt", "host/outer/ok_bounce"), Ok(()));
+    // Tightening chain: outer `s1 -> sub/s2` where inner `s2 -> ../allowed.txt` tries to escape `/mnt/sub`!
+    assert_eq!(fs.symlink("sub/s2", "host/outer/s1"), Ok(()));
+    assert_eq!(fs.symlink("../allowed.txt", "host/inner/s2"), Ok(()));
 
     let mut base = BaseImage::new();
     base.insert_file("/etc/secret", 0o600, b"TOP_SECRET".to_vec());
 
     let mut h = SyscallHarness::new();
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&base, budget, mock);
-    h.kernel
-        .vfs
-        .add_bind_mount("/mnt", PathBuf::from("/host/outer"), true);
-    h.kernel
-        .vfs
-        .add_bind_mount("/mnt/sub", PathBuf::from("/host/inner"), true);
+    h.kernel.vfs = Vfs::from_base_image(&base, Arc::clone(&h.kernel.budget));
+    mount(&mut h, &mock, "/mnt", "host/outer", true);
+    mount(&mut h, &mock, "/mnt/sub", "host/inner", true);
 
     let view = h.kernel.build_proc_view();
     assert_eq!(
@@ -104,18 +86,15 @@ async fn nested_bind_mount_host_symlink_cannot_escape_originating_mount_ceiling(
 
 #[tokio::test]
 async fn multichunk_munmap_extracts_shared_mmaps_and_trims_on_racing_map_fixed() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/a.bin", &vec![0x11_u8; 131_072]);
-    mock.put_file("/host/b.bin", &vec![0x22_u8; 65_536]);
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/a.bin", &vec![0x11_u8; 131_072]), Ok(()));
+    assert_eq!(mock.fs().write("host/b.bin", &vec![0x22_u8; 65_536]), Ok(()));
 
     let mut h = SyscallHarness::new();
     add_sibling_thread(&mut h, 2);
     assert!(h.mem.grow_pages(8).is_ok());
     let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), Arc::clone(&budget), mock.clone());
-    h.kernel
-        .vfs
-        .add_bind_mount("/mnt", PathBuf::from("/host"), false);
+    mount(&mut h, &mock, "/mnt", "host", false);
 
     let pa = h.alloc_cstr("/mnt/a.bin");
     let pb = h.alloc_cstr("/mnt/b.bin");
@@ -204,7 +183,7 @@ async fn multichunk_munmap_extracts_shared_mmaps_and_trims_on_racing_map_fixed()
                 )
         });
     assert!(b_still_mapped, "racing MAP_FIXED SharedMmap must survive sibling munmap");
-    let a_bytes = mock.get_file("/host/a.bin").unwrap_or_default();
+    let a_bytes = mock.fs().read("host/a.bin").unwrap_or_default();
     assert_eq!(a_bytes.get(..65_536), Some(vec![0xAA_u8; 65_536].as_slice()));
     assert_eq!(a_bytes.get(65_536..131_072), Some(vec![0x11_u8; 65_536].as_slice()));
 }
@@ -294,16 +273,12 @@ fn minimal_dylink_so() -> Vec<u8> {
 
 #[tokio::test]
 async fn sys_dlopen_preloads_bind_dso_via_syscall_block_before_emitting_control() {
-    let mock = Round2MockFs::new();
+    let mock = round_host();
     let so_bytes = minimal_dylink_so();
-    mock.put_file("/host/libplug.so", &so_bytes);
+    assert_eq!(mock.fs().write("host/libplug.so", &so_bytes), Ok(()));
 
     let mut h = SyscallHarness::new();
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, mock);
-    h.kernel
-        .vfs
-        .add_bind_mount("/mnt", PathBuf::from("/host"), true);
+    mount(&mut h, &mock, "/mnt", "host", true);
     if let Some(p) = h.kernel.processes.get_mut(&1) {
         p.is_dynamic = true;
     }

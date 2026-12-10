@@ -425,6 +425,7 @@ fn file_backed_shared_vma_enforces_write_perm_and_msync_validation() {
             path: "/ro.bin".to_string(),
             offset: 0,
             file_writable: false,
+            host: None,
         },
     };
     let a = mm.mmap(ro_req).unwrap_or(0);

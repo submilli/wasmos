@@ -89,16 +89,16 @@ pub(super) fn step_spawn_open(
     let norm = match step {
         AsyncFsStep::Blocked => return SpawnActionStep::Blocked,
         AsyncFsStep::Ready(Err(e)) => return SpawnActionStep::Ready(Err(e)),
-        AsyncFsStep::Ready(Ok(HostFsResult::OpenBind { norm_path, created, .. })) => {
+        AsyncFsStep::Ready(Ok(HostFsResult::OpenBind { norm_path, created, ino, node, .. })) => {
             crate::syscall::fs::report_open(ctx.kernel, &norm_path, created, flags, 0);
-            return SpawnActionStep::Ready(finish_draft_open(
-                ctx.kernel,
-                &mut draft.fds,
-                fd_limit,
-                act.fd,
-                OpenFileKind::vfs_path(norm_path),
-                flags,
-            ));
+            let kind = OpenFileKind::vfs_path(norm_path);
+            let done = finish_draft_open(ctx.kernel, &mut draft.fds, fd_limit, act.fd, kind, flags);
+            let opened = draft.fds.get(&act.fd).map(|e| e.ofd_id).filter(|_| done.is_ok());
+            if let Some(ofd) = opened.and_then(|id| ctx.kernel.open_files.get_mut(&id)) {
+                ofd.ino = ino;
+                ofd.host = node;
+            }
+            return SpawnActionStep::Ready(done);
         }
         AsyncFsStep::Ready(Ok(HostFsResult::Resolved(n))) => n,
         AsyncFsStep::Ready(Ok(_)) => return SpawnActionStep::Ready(Err(Errno::Eio)),

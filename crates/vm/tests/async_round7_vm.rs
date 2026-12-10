@@ -5,152 +5,41 @@
 //! - Finding 2: 1-vCPU PID 1 `execve` with bind-backed `MAP_SHARED` flush must wake `new_proc_vm`
 //!   under `os.lock_kernel()` before decrementing `inflight_teardowns` so repeated runs never
 //!   abort early with `IdleDeadlock`.
+//!
+//! The host is a `HostProbe`, whose files cannot be mapped: a `MAP_SHARED` mapping of one is a
+//! copy whose dirty pages teardown writes back to the file, off the vCPU.
 
 #![allow(clippy::panic)]
 
 mod support;
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
+use wasmos_kernel::vfs::HostProbe;
 
-use support::{
-    Arg, BaseImage, BindMount, Errno, OsConfig, WasmProg, linux, new_host, run_os, strs,
-};
+use support::{Arg, BaseImage, Mount, OsConfig, WasmProg, linux, new_host, run_os, strs};
 
-struct FastMemFs {
-    files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
-}
-
-impl FastMemFs {
-    fn new(name: &str, init: Vec<u8>) -> Arc<Self> {
-        let mut files = BTreeMap::new();
-        files.insert(PathBuf::from(name), init);
-        Arc::new(Self { files: Mutex::new(files) })
-    }
-}
-
-impl HostFs for FastMemFs {
-    fn canonicalize(&self, path: &Path) -> Result<PathBuf, Errno> {
-        Ok(path.to_path_buf())
-    }
-
-    fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
-        if path == Path::new("/mock") {
-            return Ok(HostMetadata {
-                kind: HostEntryKind::Dir,
-                len: 0,
-                mtime_sec: 1_700_000_000,
-                mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755,
-            });
-        }
-        let g = self.files.lock().map_err(|_| Errno::Eio)?;
-        let data = g.get(path).ok_or(Errno::Enoent)?;
-        Ok(HostMetadata {
-            kind: HostEntryKind::File,
-            len: u64::try_from(data.len()).unwrap_or(0),
-            mtime_sec: 1_700_000_000,
-            mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755,
-        })
-    }
-
-    fn read_all(&self, path: &Path, _max: u64) -> Result<Vec<u8>, Errno> {
-        let g = self.files.lock().map_err(|_| Errno::Eio)?;
-        g.get(path).cloned().ok_or(Errno::Enoent)
-    }
-
-    fn read_at(&self, path: &Path, offset: u64, max_len: usize) -> Result<Vec<u8>, Errno> {
-        let g = self.files.lock().map_err(|_| Errno::Eio)?;
-        let data = g.get(path).ok_or(Errno::Enoent)?;
-        let s = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
-        let e = s.saturating_add(max_len).min(data.len());
-        Ok(data.get(s..e).unwrap_or(&[]).to_vec())
-    }
-
-    fn write_at(
-        &self,
-        path: &Path,
-        offset: u64,
-        data: &[u8],
-        _append: bool,
-        _limit: u64,
-    ) -> Result<(usize, u64), Errno> {
-        let mut g = self.files.lock().map_err(|_| Errno::Eio)?;
-        let entry = g.entry(path.to_path_buf()).or_default();
-        let off = usize::try_from(offset).map_err(|_| Errno::Efbig)?;
-        let end = off.checked_add(data.len()).ok_or(Errno::Efbig)?;
-        if entry.len() < end {
-            entry.resize(end, 0);
-        }
-        if let Some(dst) = entry.get_mut(off..end) {
-            dst.copy_from_slice(data);
-        }
-        Ok((data.len(), u64::try_from(end).unwrap_or(0)))
-    }
-
-    fn create_empty(&self, path: &Path) -> Result<(), Errno> {
-        let mut g = self.files.lock().map_err(|_| Errno::Eio)?;
-        g.insert(path.to_path_buf(), Vec::new());
-        Ok(())
-    }
-
-    fn truncate(&self, path: &Path, len: u64) -> Result<(), Errno> {
-        let mut g = self.files.lock().map_err(|_| Errno::Eio)?;
-        let entry = g.get_mut(path).ok_or(Errno::Enoent)?;
-        entry.resize(usize::try_from(len).unwrap_or(0), 0);
-        Ok(())
-    }
-
-    fn readdir(&self, _path: &Path) -> Result<Vec<(String, HostEntryKind)>, Errno> {
-        Ok(Vec::new())
-    }
-
-    fn readlink(&self, _path: &Path) -> Result<PathBuf, Errno> {
-        Err(Errno::Einval)
-    }
-
-    fn mkdir(&self, _path: &Path, _mode: u32) -> Result<(), Errno> {
-        Err(Errno::Erofs)
-    }
-
-    fn unlink(&self, _path: &Path, _remove_dir: bool) -> Result<(), Errno> {
-        Err(Errno::Erofs)
-    }
-
-    fn rename(&self, _from: &Path, _to: &Path) -> Result<(), Errno> {
-        Err(Errno::Erofs)
-    }
-
-    fn symlink(&self, _target: &str, _link: &Path) -> Result<(), Errno> {
-        Err(Errno::Erofs)
-    }
-
-    fn hard_link(&self, _from: &Path, _to: &Path) -> Result<(), Errno> {
-        Err(Errno::Erofs)
-    }
+/// A host directory holding `name`, 4096 bytes of `.`.
+fn host_with(name: &str) -> Arc<HostProbe> {
+    let probe = HostProbe::new();
+    probe.fs().write(name, &[b'.'; 4096]).unwrap_or_else(|e| panic!("host file {name}: {e:?}"));
+    probe
 }
 
 /// A 32 MiB OS with `vcpus` running `bins[0]` (each `(path, bytes)` installed executable), with
-/// `/mock` of `fs` bound read-write at `/mnt`.
-fn bind_cfg(bins: &[(&str, &[u8])], vcpus: usize, fs: Arc<dyn HostFs>) -> OsConfig {
+/// the root of `probe` bound read-write at `/mnt`.
+fn bind_cfg(bins: &[(&str, &[u8])], vcpus: usize, probe: &Arc<HostProbe>) -> OsConfig {
     let mut rootfs = BaseImage::new();
     for (path, bytes) in bins {
         rootfs.insert_file(path, 0o755, Arc::<[u8]>::from(*bytes));
     }
     OsConfig {
         rootfs,
-        mounts: vec![BindMount {
-            guest_prefix: "/mnt".to_string(),
-            host_root: PathBuf::from("/mock"),
-            read_only: false,
-        }],
+        mounts: vec![Mount::dir("/mnt", probe.root(), false)],
         argv: bins.first().map(|(path, _)| strs(&[path])).unwrap_or_default(),
         env: strs(&["PATH=/bin"]),
         memory_max: 32 << 20,
         vcpus,
-        host_fs: fs,
         ..OsConfig::default()
     }
 }
@@ -202,8 +91,9 @@ async fn single_vcpu_pid1_execve_bind_flush_never_hits_premature_idle_deadlock()
 
     let host = new_host();
     for iter in 0..16 {
-        let fs = FastMemFs::new("/mock/e.bin", vec![b'.'; 4096]);
-        let cfg = bind_cfg(&[("/bin/before", &before_wasm[..]), ("/bin/after", &after_wasm[..])], 1, fs);
+        let probe = host_with("e.bin");
+        let cfg =
+            bind_cfg(&[("/bin/before", &before_wasm[..]), ("/bin/after", &after_wasm[..])], 1, &probe);
         // `run_os` asserts that the OS is gone and nothing is left charged to its budget.
         let out = run_os(&host, cfg).await.unwrap_or_else(|e| panic!("iter {iter}: {e}"));
         assert_eq!(out.exit_code, 42, "iter {iter}: premature IdleDeadlock skipped /bin/after");
@@ -261,8 +151,9 @@ async fn multi_vcpu_child_exit_bind_flush_with_waiting_parent_never_hits_idle_de
 
     let host = new_host();
     for iter in 0..16 {
-        let fs = FastMemFs::new("/mock/x.bin", vec![b'.'; 4096]);
-        let cfg = bind_cfg(&[("/bin/parent", &parent_wasm[..]), ("/bin/child", &child_wasm[..])], 2, fs);
+        let probe = host_with("x.bin");
+        let cfg =
+            bind_cfg(&[("/bin/parent", &parent_wasm[..]), ("/bin/child", &child_wasm[..])], 2, &probe);
         // `run_os` asserts that the OS is gone and nothing is left charged to its budget.
         let out = run_os(&host, cfg).await.unwrap_or_else(|e| panic!("iter {iter}: {e}"));
         assert_eq!(out.exit_code, 7, "iter {iter}: premature IdleDeadlock killed waiting PID 1");

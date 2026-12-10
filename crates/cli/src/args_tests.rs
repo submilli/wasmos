@@ -38,9 +38,9 @@ fn parses_bind_mounts_and_formats_sizes() {
     let host_s = dir.to_string_lossy().into_owned();
 
     let rw = parse_bind_mount(&format!("{host_s}:/work"));
-    assert!(matches!(rw, Ok(bm) if bm.guest_prefix == "/work" && !bm.read_only));
+    assert!(matches!(rw, Ok(bm) if bm.guest_path == "/work" && !bm.read_only));
     let ro = parse_bind_mount(&format!("{host_s}:/mnt/ro:ro"));
-    assert!(matches!(ro, Ok(bm) if bm.guest_prefix == "/mnt/ro" && bm.read_only));
+    assert!(matches!(ro, Ok(bm) if bm.guest_path == "/mnt/ro" && bm.read_only));
 
     assert!(parse_bind_mount("/definitely_nonexistent_wasmos_dir_xyz:/work").is_err());
     assert!(parse_bind_mount("only_one_part").is_err());

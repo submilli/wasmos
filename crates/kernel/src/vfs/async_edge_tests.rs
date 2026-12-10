@@ -1,19 +1,18 @@
-//! Regression tests for edge cases in async off-thread `HostFs` resolution, OFD pinning,
-//! `MemoryBudget` retention, `F_SETLKW` `SEEK_END` interruption, and `execve` TOCTOU snapshots.
+//! Regression tests for edge cases of host mount operations that run off the kernel lock:
+//! path resolution out of and across mounts, OFD pinning, `MemoryBudget` retention,
+//! `F_SETLKW` `SEEK_END` interruption, and `execve` TOCTOU snapshots.
 
 #![allow(clippy::panic)]
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{AT_FDCWD, F_SETLKW, F_WRLCK, O_RDONLY, O_RDWR, SEEK_CUR, SEEK_END};
 use wasmos_abi::syscalls::nr;
 use wasmos_abi::wire::{Flock, KStat};
 
-use super::{BaseImage, HostEntryKind, HostFs, HostMetadata, Vfs};
+use super::async_round2_tests::mount;
+use super::{HostOp, HostProbe};
 use crate::fd::OpenFileKind;
 use crate::mem::{GuestMem, GuestMemExt};
 use crate::signal::{KSigAction, SIGUSR1};
@@ -25,144 +24,19 @@ use crate::syscall::seam::{
 use crate::syscall::spawn_async::sys_execve_async;
 use crate::syscall::SyscallHarness;
 
-struct Gate {
-    entered: AtomicBool,
-    released: Mutex<bool>,
-    cvar: Condvar,
-}
-
-impl Gate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            entered: AtomicBool::new(false),
-            released: Mutex::new(false),
-            cvar: Condvar::new(),
-        })
-    }
-
-    fn wait_and_mark(&self) {
-        self.entered.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.released.lock() {
-            while !*guard {
-                let Ok(next) = self.cvar.wait(guard) else {
-                    break;
-                };
-                guard = next;
-            }
-        }
-    }
-
-    fn release(&self) {
-        if let Ok(mut guard) = self.released.lock() {
-            *guard = true;
-            self.cvar.notify_all();
-        }
-    }
-}
-
-struct EdgeHostFs {
-    files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
-    dirs: Mutex<Vec<PathBuf>>,
-    links: Mutex<BTreeMap<PathBuf, PathBuf>>,
-    read_gate: Mutex<Option<Arc<Gate>>>,
-    read_all_gate: Mutex<Option<Arc<Gate>>>,
-    stat_calls: AtomicUsize,
-}
-
-impl EdgeHostFs {
-    fn new() -> Arc<Self> {
-        let mut files = BTreeMap::new();
-        files.insert(PathBuf::from("/mock1/hello.txt"), b"hello-async".to_vec());
-        files.insert(PathBuf::from("/mock1/other.txt"), b"other-bytes".to_vec());
-        files.insert(PathBuf::from("/mock1/app.wasm"), b"\0asm\x01\0\0\0".to_vec());
-        let mut links = BTreeMap::new();
-        links.insert(PathBuf::from("/mock1/a/b/up"), PathBuf::from("../.."));
-        links.insert(PathBuf::from("/mock1/host_loop"), PathBuf::from("../overlay_loop"));
-        Arc::new(Self {
-            files: Mutex::new(files),
-            dirs: Mutex::new(vec![
-                PathBuf::from("/mock1"),
-                PathBuf::from("/mock1/sub"),
-                PathBuf::from("/mock1/a"),
-                PathBuf::from("/mock1/a/b"),
-                PathBuf::from("/mock2"),
-                PathBuf::from("/mock2/sub"),
-            ]),
-            links: Mutex::new(links),
-            read_gate: Mutex::new(None),
-            read_all_gate: Mutex::new(None),
-            stat_calls: AtomicUsize::new(0),
-        })
-    }
-}
-
-impl HostFs for EdgeHostFs {
-    fn canonicalize(&self, path: &Path) -> Result<PathBuf, Errno> {
-        Ok(path.to_path_buf())
-    }
-
-    fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
-        self.stat_calls.fetch_add(1, Ordering::Relaxed);
-        let meta = |kind, len| HostMetadata { kind, len, mtime_sec: 1_700_000_000, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755 };
-        if self.links.lock().is_ok_and(|l| l.contains_key(path)) {
-            return Ok(meta(HostEntryKind::Symlink, 0));
-        }
-        if self.dirs.lock().is_ok_and(|d| d.iter().any(|p| p == path)) {
-            return Ok(meta(HostEntryKind::Dir, 0));
-        }
-        self.files
-            .lock()
-            .ok()
-            .and_then(|f| f.get(path).map(|v| meta(HostEntryKind::File, u64::try_from(v.len()).unwrap_or(0))))
-            .ok_or(Errno::Enoent)
-    }
-
-    fn read_all(&self, path: &Path, _max: u64) -> Result<Vec<u8>, Errno> {
-        if let Some(g) = self.read_all_gate.lock().ok().and_then(|g| g.clone()) {
-            g.wait_and_mark();
-        }
-        self.files
-            .lock()
-            .ok()
-            .and_then(|f| f.get(path).cloned())
-            .ok_or(Errno::Enoent)
-    }
-
-    fn read_at(&self, path: &Path, offset: u64, max_len: usize) -> Result<Vec<u8>, Errno> {
-        if let Some(g) = self.read_gate.lock().ok().and_then(|g| g.clone()) {
-            g.wait_and_mark();
-        }
-        let data = self
-            .files
-            .lock()
-            .ok()
-            .and_then(|f| f.get(path).cloned())
-            .ok_or(Errno::Enoent)?;
-        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
-        let end = start.saturating_add(max_len).min(data.len());
-        Ok(data.get(start..end).unwrap_or(&[]).to_vec())
-    }
-
-    fn create_empty(&self, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn write_at(&self, _: &Path, _: u64, _: &[u8], _: bool, _: u64) -> Result<(usize, u64), Errno> {
-        Err(Errno::Erofs)
-    }
-    fn truncate(&self, _: &Path, _: u64) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn mkdir(&self, _: &Path, _: u32) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn unlink(&self, _: &Path, _: bool) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn rename(&self, _: &Path, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn hard_link(&self, _: &Path, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn symlink(&self, _: &str, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn readlink(&self, path: &Path) -> Result<PathBuf, Errno> {
-        self.links
-            .lock()
-            .ok()
-            .and_then(|l| l.get(path).cloned())
-            .ok_or(Errno::Einval)
-    }
-    fn readdir(&self, _: &Path) -> Result<Vec<(String, HostEntryKind)>, Errno> {
-        Ok(Vec::new())
-    }
+/// A probed host filesystem with the two trees these tests mount, `mock1/` and `mock2/`.
+fn edge_host() -> Arc<HostProbe> {
+    let probe = HostProbe::new();
+    let fs = probe.fs();
+    assert_eq!(fs.write("mock1/hello.txt", b"hello-async"), Ok(()));
+    assert_eq!(fs.write("mock1/other.txt", b"other-bytes"), Ok(()));
+    assert_eq!(fs.write("mock1/app.wasm", b"\0asm\x01\0\0\0"), Ok(()));
+    assert_eq!(fs.mkdir_all("mock1/sub"), Ok(()));
+    assert_eq!(fs.mkdir_all("mock1/a/b"), Ok(()));
+    assert_eq!(fs.mkdir_all("mock2/sub"), Ok(()));
+    assert_eq!(fs.symlink("../..", "mock1/a/b/up"), Ok(()));
+    assert_eq!(fs.symlink("../overlay_loop", "mock1/host_loop"), Ok(()));
+    probe
 }
 
 async fn run_async(
@@ -189,11 +63,9 @@ async fn run_async(
 
 #[tokio::test]
 async fn pinned_ofd_survives_dup3_to_pipe_or_other_file_retains_budget_and_fault_preserves_offset() {
-    let host = EdgeHostFs::new();
+    let host = edge_host();
     let mut h = SyscallHarness::new();
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, host.clone());
-    h.kernel.vfs.add_bind_mount("/mnt", PathBuf::from("/mock1"), false);
+    mount(&mut h, &host, "/mnt", "mock1", false);
 
     let p1 = h.alloc_cstr("/mnt/hello.txt");
     let p2 = h.alloc_cstr("/mnt/other.txt");
@@ -218,12 +90,10 @@ async fn pinned_ofd_survives_dup3_to_pipe_or_other_file_retains_budget_and_fault
     );
     let pipe_r = h.mem.read_i32(pipe_fds).unwrap_or(-1);
 
-    // 1. Start gated read on `fd1`, swap `fd1` to `pipe_r` via `dup3` mid-flight, verify budget is
-    //    charged while queued in `FsAsyncQueue`, and verify `sys_read` finishes from pinned OFD!
-    let gate = Gate::new();
-    if let Ok(mut g) = host.read_gate.lock() {
-        *g = Some(Arc::clone(&gate));
-    }
+    // 1. Start gated read on `fd1`, swap `fd1` to `pipe_r` via `dup3` and give the host name to
+    //    another file mid-flight, verify budget is charged while queued in `FsAsyncQueue`, and
+    //    verify `sys_read` finishes from the pinned OFD and the file it holds!
+    let gate = host.hold(|op, _| op.is_read());
     let baseline_budget = h.kernel.budget.used();
     let rbuf = h.alloc(32);
     begin_syscall(&mut h.kernel, h.tid);
@@ -231,7 +101,7 @@ async fn pinned_ofd_survives_dup3_to_pipe_or_other_file_retains_budget_and_fault
         h.call(|c| run_handler_step(c, |ctx| sys_read(ctx, fd1, rbuf, 11))),
         SyscallOutcome::Block
     );
-    while !gate.entered.load(Ordering::Acquire) {
+    while !gate.entered() {
         tokio::task::yield_now().await;
     }
 
@@ -249,6 +119,10 @@ async fn pinned_ofd_survives_dup3_to_pipe_or_other_file_retains_budget_and_fault
             SyscallOutcome::ok(i64::from(fd1))
         );
     }
+
+    // The name the file was opened by goes to another file while the read is still held.
+    assert_eq!(host.fs().rename("mock1/hello.txt", "mock1/moved.txt"), Ok(()));
+    assert_eq!(host.fs().write("mock1/hello.txt", b"wrong-file!"), Ok(()));
 
     let notify = Arc::clone(h.kernel.fs_async.wake_queue().notify_handle());
     gate.release();
@@ -272,9 +146,12 @@ async fn pinned_ofd_survives_dup3_to_pipe_or_other_file_retains_budget_and_fault
     assert!(!h.kernel.fs_async.has_active_waiters(|_| true));
     assert_eq!(h.kernel.fs_async.pinned_ofd(h.tid), None);
     assert_eq!(h.kernel.budget.used(), baseline_budget);
-    if let Ok(mut g) = host.read_gate.lock() {
-        *g = None;
-    }
+    host.reset();
+    assert_eq!(
+        host.count(|op, path| matches!(op, HostOp::OpenFile(_)) && path == "mock1/hello.txt"),
+        1,
+        "the read is of the file the descriptor holds, not of a name opened again"
+    );
 
     // 2. Guest destination EFAULT on `fd2` must NOT advance `fd2`'s file offset.
     assert_eq!(
@@ -291,10 +168,8 @@ async fn pinned_ofd_survives_dup3_to_pipe_or_other_file_retains_budget_and_fault
 
 #[tokio::test]
 async fn bind_escapes_symlinks_missing_dotdot_two_path_escapes_and_mount_ancestor_eperm() {
-    let host = EdgeHostFs::new();
+    let host = edge_host();
     let mut h = SyscallHarness::new();
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, host);
     assert_eq!(h.kernel.vfs.mkdir("/parent", 0o755), Ok(()));
     assert_eq!(h.kernel.vfs.mkdir("/parent/mnt1", 0o755), Ok(()));
     assert_eq!(h.kernel.vfs.mkdir("/mnt2", 0o755), Ok(()));
@@ -307,12 +182,8 @@ async fn bind_escapes_symlinks_missing_dotdot_two_path_escapes_and_mount_ancesto
         h.kernel.vfs.symlink("/parent/mnt1/a/b/up/../../overlay_loop", "/overlay_loop"),
         Ok(())
     );
-    h.kernel
-        .vfs
-        .add_bind_mount("/parent/mnt1", PathBuf::from("/mock1"), false);
-    h.kernel
-        .vfs
-        .add_bind_mount("/mnt2", PathBuf::from("/mock2"), false);
+    mount(&mut h, &host, "/parent/mnt1", "mock1", false);
+    mount(&mut h, &host, "/mnt2", "mock2", false);
 
     let st_buf = h.alloc(128);
     // 1. Depth-shortening host symlink (`/parent/mnt1/a/b/up -> ../..`) + `..` escapes to `/parent`.
@@ -364,15 +235,21 @@ async fn bind_escapes_symlinks_missing_dotdot_two_path_escapes_and_mount_ancesto
         run_async(&mut h, |c| sys_renameat(c, AT_FDCWD, anc_old, AT_FDCWD, anc_new)).await,
         SyscallOutcome::err(Errno::Eperm)
     );
+
+    // The kernel resolved every `..` and every name outside a mount itself: the host was asked
+    // for names of the two mounted trees only.
+    assert!(host.calls() > 0);
+    assert_eq!(
+        host.count(|_, path| path.contains("overlay") || path.split('/').any(|name| name == "..")),
+        0
+    );
 }
 
 #[tokio::test]
 async fn fcntl_setlkw_seek_end_interrupts_on_signal_without_restat_and_execve_snapshots_argv() {
-    let host = EdgeHostFs::new();
+    let host = edge_host();
     let mut h = SyscallHarness::new();
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, host.clone());
-    h.kernel.vfs.add_bind_mount("/mnt", PathBuf::from("/mock1"), false);
+    mount(&mut h, &host, "/mnt", "mock1", false);
 
     // Install non-SA_RESTART caught handler for SIGUSR1.
     if let Ok(p) = h.kernel.active_proc_mut() {
@@ -419,7 +296,8 @@ async fn fcntl_setlkw_seek_end_interrupts_on_signal_without_restat_and_execve_sn
     };
     assert_eq!(h.mem.write_struct(fl_ptr, &fl), Ok(()));
 
-    let stats_before = host.stat_calls.load(Ordering::Relaxed);
+    let stats = |op, _: &str| matches!(op, HostOp::Metadata | HostOp::Lookup);
+    let stats_before = host.count(stats);
     begin_syscall(&mut h.kernel, h.tid);
     // Step 1: dispatches SEEK_END `stat` onto blocking pool -> Block.
     assert_eq!(
@@ -437,16 +315,18 @@ async fn fcntl_setlkw_seek_end_interrupts_on_signal_without_restat_and_execve_sn
         h.step_nr(nr::FCNTL, &[fd as u64, F_SETLKW as u64, fl_ptr]),
         SyscallOutcome::Block
     );
-    let stats_after_lock_wait = host.stat_calls.load(Ordering::Relaxed);
-    assert!(stats_after_lock_wait > stats_before);
+    // The size comes from the open file, in one call, and not from its name.
+    let stats_after_lock_wait = host.count(stats);
+    assert_eq!(stats_after_lock_wait, stats_before.saturating_add(1));
+    assert_eq!(host.log().last(), Some(&(HostOp::Metadata, "mock1/hello.txt".to_string())));
 
-    // Deliver SIGUSR1 -> must immediately return `-EINTR` with ZERO extra `HostFs::symlink_metadata` calls!
+    // Deliver SIGUSR1 -> must immediately return `-EINTR` with ZERO extra host stat calls!
     h.kernel.send_signal_to_tid(h.tid, SIGUSR1);
     assert_eq!(
         h.step_nr(nr::FCNTL, &[fd as u64, F_SETLKW as u64, fl_ptr]),
         SyscallOutcome::err(Errno::Eintr)
     );
-    assert_eq!(host.stat_calls.load(Ordering::Relaxed), stats_after_lock_wait);
+    assert_eq!(host.count(stats), stats_after_lock_wait);
     if let Some(t) = h.kernel.threads.get_mut(&h.tid) {
         t.sig_pending.clear();
     }
@@ -454,11 +334,8 @@ async fn fcntl_setlkw_seek_end_interrupts_on_signal_without_restat_and_execve_sn
         p.sig_pending.clear();
     }
 
-    // Now test `sys_execve_async` guest-memory TOCTOU snapshot while gated in `HostFs::read_all`.
-    let exec_gate = Gate::new();
-    if let Ok(mut g) = host.read_all_gate.lock() {
-        *g = Some(Arc::clone(&exec_gate));
-    }
+    // Now test `sys_execve_async` guest-memory TOCTOU snapshot while gated in `HostFile::read_all`.
+    let exec_gate = host.hold(|op, _| matches!(op, HostOp::ReadAll { .. }));
     let app_p = h.alloc_cstr("/mnt/app.wasm");
     let arg0_p = h.alloc_cstr("orig_arg");
     let argv_p = h.alloc(16);
@@ -470,10 +347,10 @@ async fn fcntl_setlkw_seek_end_interrupts_on_signal_without_restat_and_execve_sn
         h.call(|c| run_handler_step(c, |ctx| sys_execve_async(ctx, app_p, argv_p, 0))),
         SyscallOutcome::Block
     );
-    while !exec_gate.entered.load(Ordering::Acquire) {
+    while !exec_gate.entered() {
         tokio::task::yield_now().await;
     }
-    // Mutate guest `argv` memory while `execve` is blocked in `HostFs::read_all`.
+    // Mutate guest `argv` memory while `execve` is blocked in `HostFile::read_all`.
     assert_eq!(h.mem.put_cstr(arg0_p, "MUTATED!"), Ok(()));
     assert_eq!(h.mem.write_u64(argv_p, 0), Ok(()));
 

@@ -16,11 +16,12 @@ use wasmos_kernel::net::{HostNetProvider, NetworkConfig, TokioHostNet};
 use wasmos_kernel::oom::OomPolicy;
 use wasmos_kernel::state::DEFAULT_PIDS_MAX;
 use wasmos_kernel::tty::WinSize;
-use wasmos_kernel::vfs::{BaseImage, BindMount, HostFs, StdHostFs};
+use wasmos_kernel::vfs::BaseImage;
 
 use crate::epoch::{DEFAULT_SLICE_TICKS, validate_slice_ticks};
 use crate::error::{KernelError, VmInputEvent};
 use crate::host_caps::{HostClock, HostEntropy};
+use crate::host_fs::Mount;
 use crate::state::StoreResourceLimits;
 
 /// Default number of vCPUs of an [`crate::Os`] (`docs/arch.md` §4.1).
@@ -74,8 +75,9 @@ pub struct Console {
 pub struct OsConfig {
     /// The root filesystem the overlay starts from.
     pub rootfs: BaseImage,
-    /// Host directories and files bound into the namespace.
-    pub mounts: Vec<BindMount>,
+    /// Host directories and files bound into the namespace: by host path, opened when the
+    /// OS starts, or as directories that are already open (`docs/arch.md` §12.5).
+    pub mounts: Vec<Mount>,
     /// The command. `argv[0]` is found as `docker run` finds it (`docs/arch.md` §12.4); an empty
     /// `argv` runs `/bin/sh`.
     pub argv: Vec<String>,
@@ -105,8 +107,6 @@ pub struct OsConfig {
     pub net: NetworkConfig,
     /// Host sockets, for the destinations [`Self::net`] allows.
     pub host_net: Arc<dyn HostNetProvider>,
-    /// The host filesystem behind [`Self::mounts`].
-    pub host_fs: Arc<dyn HostFs>,
     /// Every time the guest sees: `clock_gettime`, sleeps and timeouts, timers, file times,
     /// `/proc/uptime` and `btime`, `rdtime` in RV64 code. [`HostClock`] by default;
     /// [`wasmos_kernel::clock::FakeClock`] runs an OS on time a test moves.
@@ -137,7 +137,6 @@ impl Default for OsConfig {
             store_limits: StoreResourceLimits::from_env(),
             net: NetworkConfig::default(),
             host_net: Arc::new(TokioHostNet),
-            host_fs: Arc::new(StdHostFs),
             clock: Arc::new(HostClock::new()),
             entropy: Arc::new(HostEntropy),
             console: Console::default(),

@@ -9,7 +9,8 @@ use tokio::sync::mpsc;
 use wasmos_abi::TargetHeader;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::fd::PipeRingBuf;
-use wasmos_kernel::vfs::{BaseImage, BindMount};
+use wasmos_kernel::vfs::BaseImage;
+use wasmos_vm::Mount;
 use wasmos_vm::{Console, Host, Os, OsConfig, VmInputEvent};
 
 use wasm_builders::{fixture_bin, run_async};
@@ -249,11 +250,7 @@ fn guest_cannot_escape_bind_mount_via_host_symlink_or_remove_mount_root() {
     ";
 
     let cfg = OsConfig {
-        mounts: vec![BindMount {
-            guest_prefix: "/mnt".to_string(),
-            host_root: mount.clone(),
-            read_only: false,
-        }],
+        mounts: vec![Mount::host_path("/mnt", mount.clone(), false)],
         ..os_config(base, &["/bin/sh", "-c", script], &["PATH=/bin"], 256 << 20)
     };
 

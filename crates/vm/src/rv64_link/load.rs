@@ -100,7 +100,13 @@ impl Interp {
             len: end.saturating_sub(start),
             prot: PROT_READ | PROT_WRITE,
             flags: MAP_PRIVATE,
-            backing: MmapBackingReq::File { ino: None, path: linker.path.clone(), offset: 0, file_writable: false },
+            backing: MmapBackingReq::File {
+                ino: None,
+                path: linker.path.clone(),
+                offset: 0,
+                file_writable: false,
+                host: None,
+            },
         };
         let at = mm.mmap(request).map_err(|_| not_loadable("does not fit the address space"))?;
         let base = at.wrapping_sub(start);

@@ -1,9 +1,9 @@
 //! Open descriptions follow their file across `rename` and `unlink`, on the overlay and on a
-//! host bind mount (a temporary directory behind `StdHostFs`).
+//! host bind mount (a `MemHostFs`), where a description holds the host file itself.
 
 #![allow(clippy::panic)]
 
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_CREAT, O_RDONLY, O_RDWR};
@@ -13,6 +13,7 @@ use super::*;
 use crate::mem::{GuestMem, GuestMemExt};
 use crate::syscall::SyscallHarness;
 use crate::syscall::io::{sys_close, sys_pread64, sys_pwrite64};
+use crate::vfs::MemHostFs;
 
 pub(super) fn fd_of(out: SyscallOutcome) -> i32 {
     match out {
@@ -75,28 +76,23 @@ pub(super) fn close(h: &mut SyscallHarness, fd: i32) {
 /// Path the description behind `fd` names in `/proc/<pid>/fd/<fd>`.
 fn fd_path(h: &SyscallHarness, fd: i32) -> String {
     let ofd = h.kernel.active_proc().ok().and_then(|p| p.fds.get(&fd)).map(|e| e.ofd_id);
-    match ofd.and_then(|id| h.kernel.open_files.get(&id)).map(|o| &o.kind) {
-        Some(kind @ OpenFileKind::VfsFile { .. }) => kind.proc_link(&h.kernel.vfs),
-        other => panic!("fd {fd} is not a VFS file: {other:?}"),
+    match ofd.and_then(|id| h.kernel.open_files.get(&id)) {
+        Some(o) if matches!(o.kind, OpenFileKind::VfsFile { .. }) => o.proc_link(&h.kernel.vfs),
+        other => panic!("fd {fd} is not a VFS file: {:?}", other.map(|o| &o.kind)),
     }
 }
 
-/// A harness with a fresh host directory bind-mounted read-write at `/mnt`.
-pub(super) fn bind_harness(tag: &str) -> (SyscallHarness, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("wasmos-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(std::fs::create_dir_all(&dir).is_ok());
+/// A harness with a fresh host filesystem whose root is bind-mounted read-write at `/mnt`.
+pub(super) fn bind_harness() -> (SyscallHarness, Arc<MemHostFs>) {
+    let host = MemHostFs::new();
     let mut h = SyscallHarness::new();
-    h.kernel.vfs.add_bind_mount("/mnt", dir.clone(), false);
-    (h, dir)
+    h.kernel.vfs.add_bind_dir("/mnt", host.root(), false);
+    (h, host)
 }
 
-pub(super) fn host_names(dir: &PathBuf) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
-        .unwrap_or_default();
-    names.sort();
-    names
+/// The names in the mounted directory, as the host sees them.
+pub(super) fn host_names(host: &MemHostFs) -> Vec<String> {
+    host.list("")
 }
 
 #[test]
@@ -151,7 +147,7 @@ fn overlay_rename_over_an_open_file_leaves_its_descriptor_on_the_old_file() {
 
 #[test]
 fn bind_open_file_follows_rename_and_writes_never_recreate_the_old_name() {
-    let (mut h, dir) = bind_harness("bind-rename");
+    let (mut h, host) = bind_harness();
     let fd = open(&mut h, "/mnt/a", O_CREAT | O_RDWR);
     assert_eq!(pwrite(&mut h, fd, b"hello", 0), SyscallOutcome::ok(5));
 
@@ -161,8 +157,8 @@ fn bind_open_file_follows_rename_and_writes_never_recreate_the_old_name() {
     assert_eq!(st.as_ref().map(|s| s.size), Ok(5));
     assert_eq!(st.map(|s| (s.dev, s.ino)), lstat(&mut h, "/mnt/b").map(|s| (s.dev, s.ino)));
     assert_eq!(pwrite(&mut h, fd, b" world", 5), SyscallOutcome::ok(6));
-    assert_eq!(host_names(&dir), vec!["b".to_string()]);
-    assert_eq!(std::fs::read(dir.join("b")).ok(), Some(b"hello world".to_vec()));
+    assert_eq!(host_names(&host), vec!["b".to_string()]);
+    assert_eq!(host.read("b"), Some(b"hello world".to_vec()));
 
     let sub = h.alloc_cstr("/mnt/sub");
     assert_eq!(h.call(|c| sys_mkdirat(c, AT_FDCWD, sub, 0o755)), SyscallOutcome::ok(0));
@@ -170,12 +166,16 @@ fn bind_open_file_follows_rename_and_writes_never_recreate_the_old_name() {
     assert_eq!(rename(&mut h, "/mnt/sub", "/mnt/sub2"), SyscallOutcome::ok(0));
     assert_eq!(fd_path(&h, fd), "/mnt/sub2/c");
     assert_eq!(pread(&mut h, fd), b"hello world".to_vec());
-    let _ = std::fs::remove_dir_all(&dir);
+    // A host process moves the file: the description still holds it.
+    assert_eq!(host.rename("sub2/c", "elsewhere"), Ok(()));
+    assert_eq!(pwrite(&mut h, fd, b"!", 11), SyscallOutcome::ok(1));
+    assert_eq!(host.read("elsewhere"), Some(b"hello world!".to_vec()));
+    assert!(!host.exists("sub2/c"), "the write did not make the old name again");
 }
 
 #[test]
-fn bind_rename_over_an_open_file_keeps_it_hidden_until_closed() {
-    let (mut h, dir) = bind_harness("bind-rename-over");
+fn bind_rename_over_an_open_file_leaves_its_descriptor_on_the_old_file() {
+    let (mut h, host) = bind_harness();
     let target = open(&mut h, "/mnt/target", O_CREAT | O_RDWR);
     assert_eq!(pwrite(&mut h, target, b"old", 0), SyscallOutcome::ok(3));
     let src = open(&mut h, "/mnt/src", O_CREAT | O_RDWR);
@@ -186,17 +186,21 @@ fn bind_rename_over_an_open_file_keeps_it_hidden_until_closed() {
     assert_eq!(fstat(&mut h, target).map(|s| s.nlink), Ok(0));
     assert_eq!(pread(&mut h, src), b"newer".to_vec());
     assert_eq!(fd_path(&h, src), "/mnt/target");
-    assert_eq!(std::fs::read(dir.join("target")).ok(), Some(b"newer".to_vec()));
-    assert_eq!(host_names(&dir).len(), 2);
+    assert_eq!(fd_path(&h, target), "/mnt/target (deleted)");
+    assert_eq!(host.read("target"), Some(b"newer".to_vec()));
+    // The old file has no name on the host, hidden or otherwise: only the description.
+    assert_eq!(host_names(&host), vec!["target".to_string()]);
+    assert_eq!(pwrite(&mut h, target, b"er", 3), SyscallOutcome::ok(2));
+    assert_eq!(pread(&mut h, target), b"older".to_vec());
+    assert_eq!(host.read("target"), Some(b"newer".to_vec()));
 
     close(&mut h, target);
-    assert_eq!(host_names(&dir), vec!["target".to_string()]);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(host_names(&host), vec!["target".to_string()]);
 }
 
 #[test]
-fn bind_unlink_of_an_open_file_keeps_it_usable_hidden_and_removes_it_on_close() {
-    let (mut h, dir) = bind_harness("bind-unlink");
+fn bind_unlink_of_an_open_file_keeps_it_usable_with_no_name_on_the_host() {
+    let (mut h, host) = bind_harness();
     let fd = open(&mut h, "/mnt/f", O_CREAT | O_RDWR);
     let dup = h.call(|c| crate::syscall::io::sys_dup(c, fd, 0, false));
     let dup = fd_of(dup);
@@ -207,7 +211,15 @@ fn bind_unlink_of_an_open_file_keeps_it_usable_hidden_and_removes_it_on_close() 
     assert_eq!(fstat(&mut h, fd).map(|s| (s.size, s.nlink)), Ok((4, 0)));
     assert_eq!(pwrite(&mut h, fd, b"more", 4), SyscallOutcome::ok(4));
     assert_eq!(pread(&mut h, dup), b"datamore".to_vec());
-    assert!(!dir.join("f").exists());
+    assert!(!host.exists("f"));
+    assert_eq!(host_names(&host), Vec::<String>::new());
+    assert_eq!(fd_path(&h, fd), "/mnt/f (deleted)");
+    // A new file of the same name is another file.
+    let again = open(&mut h, "/mnt/f", O_CREAT | O_RDWR);
+    assert_eq!(pwrite(&mut h, again, b"new", 0), SyscallOutcome::ok(3));
+    assert_eq!(fd_path(&h, again), "/mnt/f");
+    assert_eq!(pread(&mut h, dup), b"datamore".to_vec());
+    assert_eq!(host.read("f"), Some(b"new".to_vec()));
 
     let dirfd = open(&mut h, "/mnt", O_RDONLY | wasmos_abi::linux::O_DIRECTORY);
     let dents = h.alloc(1024);
@@ -217,11 +229,9 @@ fn bind_unlink_of_an_open_file_keeps_it_usable_hidden_and_removes_it_on_close() 
     };
     let raw = h.mem.read_bytes(dents, u64::try_from(n).unwrap_or(0)).unwrap_or_default();
     assert!(!String::from_utf8_lossy(&raw).contains("wasmos-unlinked"));
-    assert_eq!(host_names(&dir).len(), 1);
 
     close(&mut h, fd);
-    assert_eq!(host_names(&dir).len(), 1);
+    assert_eq!(pread(&mut h, dup), b"datamore".to_vec());
     close(&mut h, dup);
-    assert_eq!(host_names(&dir), Vec::<String>::new());
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(host_names(&host), vec!["f".to_string()]);
 }

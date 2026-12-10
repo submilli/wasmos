@@ -1,163 +1,59 @@
-//! End-to-end 1-vCPU VM regression tests for Round 4 (`R4-H3`):
-//! 1. Off-vCPU `SYS_dlopen` preloading: a sibling process continues executing on a 1-vCPU `Os`
-//!    while a dynamic process is blocked in `HostFs::read_all` loading a shared object.
-//! 2. Off-vCPU `MAP_SHARED` exit teardown: a sibling process continues executing on a 1-vCPU `Os`
-//!    while a dying process flushes dirty `MAP_SHARED` pages to `HostFs::write_at`, `OsRunQueue`
-//!    does not trigger false `IdleDeadlock` while `wait4` waits on the teardown, and `wait4`
-//!    observes the flushed host bytes immediately upon reaping.
+//! End-to-end 1-vCPU VM regression tests of host work a process waits for off its vCPU:
+//! 1. `SYS_dlopen` of a shared object on a bind mount: a sibling process keeps running on a
+//!    1-vCPU `Os` while a dynamic process waits for the host to read the object.
+//! 2. `MAP_SHARED` exit teardown: a sibling process keeps running on a 1-vCPU `Os` while a dying
+//!    process writes its dirty `MAP_SHARED` pages back to the host file, the run queue does not
+//!    report a false `IdleDeadlock` while `wait4` waits on the teardown, and what `wait4` reaps
+//!    has its bytes in the host file already.
 
 #![allow(clippy::panic)]
 
 mod support;
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
+use wasmos_kernel::vfs::{HostOp, HostProbe};
 
 use support::{
-    Arg, BaseImage, BindMount, Console, Errno, OsConfig, TargetHeader, WasmProg, WasmScalar, linux,
+    Arg, BaseImage, Console, Mount, OsConfig, TargetHeader, WasmProg, WasmScalar, linux,
     lookup_by_import_name, new_host, precompile, passive_data, push_section, push_sleb, push_str, push_uleb,
     run_os, strs,
 };
 
-struct Gate {
-    entered: AtomicBool,
-    released: Mutex<bool>,
-    cvar: Condvar,
+/// A probed host directory, and whether any operation on it ran on a vCPU worker thread.
+struct BindHost {
+    probe: Arc<HostProbe>,
+    on_worker: Arc<AtomicBool>,
 }
 
-impl Gate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            entered: AtomicBool::new(false),
-            released: Mutex::new(false),
-            cvar: Condvar::new(),
-        })
+impl BindHost {
+    /// A directory holding the file `name` with `data`.
+    fn with_file(name: &str, data: &[u8]) -> Self {
+        let probe = HostProbe::new();
+        assert_eq!(probe.fs().write(name, data), Ok(()));
+        let on_worker = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&on_worker);
+        probe.before(
+            |_, _| true,
+            move |_, _| {
+                if std::thread::current().name().is_some_and(|n| n.starts_with("wasmos-worker")) {
+                    seen.store(true, Ordering::Release);
+                }
+            },
+        );
+        Self { probe, on_worker }
     }
 
-    fn wait_and_mark(&self) {
-        self.entered.store(true, Ordering::Release);
-        if let Ok(mut g) = self.released.lock() {
-            while !*g {
-                let Ok(next) = self.cvar.wait(g) else {
-                    break;
-                };
-                g = next;
-            }
-        }
-    }
-
-    fn release(&self) {
-        if let Ok(mut g) = self.released.lock() {
-            *g = true;
-            self.cvar.notify_all();
-        }
-    }
-}
-
-struct GatedBindFs {
-    files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
-    read_all_gate: Option<(PathBuf, Arc<Gate>)>,
-    write_gate: Option<(PathBuf, Arc<Gate>)>,
-}
-
-impl GatedBindFs {
-    fn check_not_worker() {
-        let cur = std::thread::current();
+    fn assert_off_workers(&self) {
         assert!(
-            !cur.name().is_some_and(|n| n.starts_with("wasmos-worker")),
-            "HostFs invoked on async wasmos-worker thread"
+            !self.on_worker.load(Ordering::Acquire),
+            "a host operation ran on a vCPU worker thread: {:?}",
+            self.probe.log()
         );
     }
-}
-
-impl HostFs for GatedBindFs {
-    fn canonicalize(&self, path: &Path) -> Result<PathBuf, Errno> {
-        Self::check_not_worker();
-        Ok(path.to_path_buf())
-    }
-
-    fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
-        Self::check_not_worker();
-        if path == Path::new("/mock") {
-            return Ok(HostMetadata {
-                kind: HostEntryKind::Dir,
-                len: 0,
-                mtime_sec: 1_700_000_000,
-                mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755,
-            });
-        }
-        let g = self.files.lock().map_err(|_| Errno::Eio)?;
-        let data = g.get(path).ok_or(Errno::Enoent)?;
-        Ok(HostMetadata {
-            kind: HostEntryKind::File,
-            len: u64::try_from(data.len()).unwrap_or(0),
-            mtime_sec: 1_700_000_000,
-            mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755,
-        })
-    }
-
-    fn read_all(&self, path: &Path, _max: u64) -> Result<Vec<u8>, Errno> {
-        Self::check_not_worker();
-        if let Some((ref gated_p, ref gate)) = self.read_all_gate {
-            if path == gated_p.as_path() {
-                gate.wait_and_mark();
-            }
-        }
-        let g = self.files.lock().map_err(|_| Errno::Eio)?;
-        g.get(path).cloned().ok_or(Errno::Enoent)
-    }
-
-    fn read_at(&self, path: &Path, offset: u64, max_len: usize) -> Result<Vec<u8>, Errno> {
-        Self::check_not_worker();
-        let g = self.files.lock().map_err(|_| Errno::Eio)?;
-        let data = g.get(path).ok_or(Errno::Enoent)?;
-        let s = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
-        let e = s.saturating_add(max_len).min(data.len());
-        Ok(data.get(s..e).unwrap_or(&[]).to_vec())
-    }
-
-    fn write_at(
-        &self,
-        path: &Path,
-        offset: u64,
-        data: &[u8],
-        _append: bool,
-        _limit: u64,
-    ) -> Result<(usize, u64), Errno> {
-        Self::check_not_worker();
-        if let Some((ref gated_p, ref gate)) = self.write_gate {
-            if path == gated_p.as_path() {
-                gate.wait_and_mark();
-            }
-        }
-        let mut g = self.files.lock().map_err(|_| Errno::Eio)?;
-        let entry = g.entry(path.to_path_buf()).or_default();
-        let off = usize::try_from(offset).map_err(|_| Errno::Efbig)?;
-        let end = off.saturating_add(data.len());
-        if entry.len() < end {
-            entry.resize(end, 0);
-        }
-        if let Some(dst) = entry.get_mut(off..end) {
-            dst.copy_from_slice(data);
-        }
-        Ok((data.len(), u64::try_from(entry.len()).unwrap_or(0)))
-    }
-
-    fn create_empty(&self, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn truncate(&self, _: &Path, _: u64) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn mkdir(&self, _: &Path, _: u32) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn unlink(&self, _: &Path, _: bool) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn rename(&self, _: &Path, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn hard_link(&self, _: &Path, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn symlink(&self, _: &str, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn readlink(&self, _: &Path) -> Result<PathBuf, Errno> { Err(Errno::Einval) }
-    fn readdir(&self, _: &Path) -> Result<Vec<(String, HostEntryKind)>, Errno> { Ok(Vec::new()) }
 }
 
 fn build_sleeping_ticker(msg: &[u8], sleep_nsec: i64) -> Vec<u8> {
@@ -298,14 +194,10 @@ fn encode_dynamic_dlopen_spawner() -> Vec<u8> {
 
 #[tokio::test]
 async fn single_vcpu_sibling_process_runs_while_peer_blocks_in_bind_dlopen() {
-    let gate = Gate::new();
-    let mut files = BTreeMap::new();
-    files.insert(PathBuf::from("/mock/libplug.so"), encode_minimal_dylink_plugin());
-    let fs = Arc::new(GatedBindFs {
-        files: Mutex::new(files),
-        read_all_gate: Some((PathBuf::from("/mock/libplug.so"), Arc::clone(&gate))),
-        write_gate: None,
-    });
+    let fs = BindHost::with_file("libplug.so", &encode_minimal_dylink_plugin());
+    let gate = fs
+        .probe
+        .hold(|op, path| matches!(op, HostOp::ReadAll { .. }) && path == "libplug.so");
 
     let ticker = build_sleeping_ticker(b"TICK_DURING_DLOPEN\n", 15_000_000);
     let main_dyn = encode_dynamic_dlopen_spawner();
@@ -318,16 +210,11 @@ async fn single_vcpu_sibling_process_runs_while_peer_blocks_in_bind_dlopen() {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let cfg = OsConfig {
         rootfs,
-        mounts: vec![BindMount {
-            guest_prefix: "/mnt".to_string(),
-            host_root: PathBuf::from("/mock"),
-            read_only: true,
-        }],
+        mounts: vec![Mount::dir("/mnt", fs.probe.root(), true)],
         argv: strs(&["/bin/main_dyn"]),
         env: strs(&["PATH=/bin"]),
         memory_max: 64 << 20,
         vcpus: 1,
-        host_fs: fs,
         console: Console { output: Some(out_tx), ..Console::default() },
         ..OsConfig::default()
     };
@@ -338,7 +225,7 @@ async fn single_vcpu_sibling_process_runs_while_peer_blocks_in_bind_dlopen() {
         .unwrap_or_else(|_| panic!("1-vCPU sibling starved while peer blocked in bind dlopen!"))
         .unwrap_or_default();
     assert_eq!(first_chunk, b"TICK_DURING_DLOPEN\n");
-    assert!(gate.entered.load(Ordering::Acquire));
+    assert!(gate.entered());
 
     gate.release();
     let second_chunk = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
@@ -352,18 +239,13 @@ async fn single_vcpu_sibling_process_runs_while_peer_blocks_in_bind_dlopen() {
         .unwrap_or_else(|e| panic!("join: {e}"))
         .unwrap_or_else(|e| panic!("run: {e}"));
     assert_eq!(run_out.exit_code, 0);
+    fs.assert_off_workers();
 }
 
 #[tokio::test]
 async fn single_vcpu_sibling_runs_during_exit_map_shared_flush_and_wait4_sees_flushed_bytes() {
-    let gate = Gate::new();
-    let mut files = BTreeMap::new();
-    files.insert(PathBuf::from("/mock/shared.bin"), vec![b'.'; 4096]);
-    let fs = Arc::new(GatedBindFs {
-        files: Mutex::new(files),
-        read_all_gate: None,
-        write_gate: Some((PathBuf::from("/mock/shared.bin"), Arc::clone(&gate))),
-    });
+    let fs = BindHost::with_file("shared.bin", &[b'.'; 4096]);
+    let gate = fs.probe.hold(|op, path| op.is_write() && path == "shared.bin");
 
     // `/bin/writer`: opens `/mnt/shared.bin`, mmaps `MAP_SHARED`, writes 8-byte stamp, exits immediately.
     let mut w = WasmProg::new();
@@ -428,16 +310,11 @@ async fn single_vcpu_sibling_runs_during_exit_map_shared_flush_and_wait4_sees_fl
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let cfg = OsConfig {
         rootfs,
-        mounts: vec![BindMount {
-            guest_prefix: "/mnt".to_string(),
-            host_root: PathBuf::from("/mock"),
-            read_only: false,
-        }],
+        mounts: vec![Mount::dir("/mnt", fs.probe.root(), false)],
         argv: strs(&["/bin/coord"]),
         env: strs(&["PATH=/bin"]),
         memory_max: 64 << 20,
         vcpus: 1,
-        host_fs: fs,
         console: Console { output: Some(out_tx), ..Console::default() },
         ..OsConfig::default()
     };
@@ -448,7 +325,7 @@ async fn single_vcpu_sibling_runs_during_exit_map_shared_flush_and_wait4_sees_fl
         .unwrap_or_else(|_| panic!("1-vCPU sibling starved during exit MAP_SHARED flush!"))
         .unwrap_or_default();
     assert_eq!(tick_msg, b"TICK_DURING_EXIT\n");
-    assert!(gate.entered.load(Ordering::Acquire));
+    assert!(gate.entered());
 
     // Pause briefly while ONLY `coord` (`wait4`) and background exit teardown remain — verifies
     // `inflight_teardowns` prevents premature `IdleDeadlock`!
@@ -460,10 +337,13 @@ async fn single_vcpu_sibling_runs_during_exit_map_shared_flush_and_wait4_sees_fl
         .unwrap_or_else(|_| panic!("wait4 did not wake after exit MAP_SHARED flush"))
         .unwrap_or_default();
     assert_eq!(flushed_stamp, b"EXITFLSH");
+    let on_host = fs.probe.fs().read("shared.bin").unwrap_or_default();
+    assert_eq!(on_host.get(..8), Some(b"EXITFLSH".as_slice()));
 
     let run_out = run_fut
         .await
         .unwrap_or_else(|e| panic!("join: {e}"))
         .unwrap_or_else(|e| panic!("run: {e}"));
     assert_eq!(run_out.exit_code, 0);
+    fs.assert_off_workers();
 }

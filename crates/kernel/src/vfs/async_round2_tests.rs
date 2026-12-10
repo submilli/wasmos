@@ -5,10 +5,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::panic)]
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
@@ -16,7 +13,7 @@ use wasmos_abi::linux::{
     PROT_READ, PROT_WRITE,
 };
 
-use super::{BaseImage, HostEntryKind, HostFs, HostMetadata, Vfs};
+use super::HostProbe;
 use crate::mem::GuestMem;
 use crate::state::tests::insert_test_proc_and_thread;
 use crate::syscall::fs::{sys_openat, sys_unlinkat};
@@ -25,214 +22,19 @@ use crate::syscall::mm::{sys_mmap, sys_msync, sys_munmap};
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome, begin_syscall, run_handler_step};
 use crate::syscall::SyscallHarness;
 
-pub(super) struct Gate {
-    pub(super) entered: AtomicBool,
-    released: Mutex<bool>,
-    cvar: Condvar,
+/// A probed host filesystem with the directories `host/` and `ro/`, which the tests of
+/// these rounds mount.
+pub(super) fn round_host() -> Arc<HostProbe> {
+    let probe = HostProbe::new();
+    assert_eq!(probe.fs().mkdir_all("host"), Ok(()));
+    assert_eq!(probe.fs().mkdir_all("ro"), Ok(()));
+    probe
 }
 
-impl Gate {
-    pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            entered: AtomicBool::new(false),
-            released: Mutex::new(false),
-            cvar: Condvar::new(),
-        })
-    }
-
-    pub(super) fn wait_and_mark(&self) {
-        self.entered.store(true, Ordering::Release);
-        if let Ok(mut g) = self.released.lock() {
-            while !*g {
-                let Ok(next) = self.cvar.wait(g) else { break };
-                g = next;
-            }
-        }
-    }
-
-    pub(super) fn release(&self) {
-        if let Ok(mut g) = self.released.lock() {
-            *g = true;
-            self.cvar.notify_all();
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Round2MockFs {
-    pub(super) files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
-    pub(super) dirs: Mutex<BTreeSet<PathBuf>>,
-    pub(super) symlinks: Mutex<BTreeMap<PathBuf, PathBuf>>,
-    pub(super) read_gate: Mutex<Option<Arc<Gate>>>,
-    pub(super) write_gate: Mutex<Option<Arc<Gate>>>,
-    pub(super) write_calls: AtomicUsize,
-    pub(super) grow_on_read_all: AtomicUsize,
-    pub(super) seen_max_bytes: Mutex<Vec<u64>>,
-}
-
-impl Round2MockFs {
-    pub(super) fn new() -> Arc<Self> {
-        let fs = Arc::new(Self::default());
-        if let Ok(mut d) = fs.dirs.lock() {
-            d.insert(PathBuf::from("/"));
-            d.insert(PathBuf::from("/host"));
-            d.insert(PathBuf::from("/ro"));
-        }
-        fs
-    }
-
-    pub(super) fn put_file(&self, path: &str, data: &[u8]) {
-        if let Ok(mut f) = self.files.lock() {
-            f.insert(PathBuf::from(path), data.to_vec());
-        }
-    }
-
-    pub(super) fn get_file(&self, path: &str) -> Option<Vec<u8>> {
-        self.files.lock().ok()?.get(Path::new(path)).cloned()
-    }
-}
-
-impl HostFs for Round2MockFs {
-    fn canonicalize(&self, path: &Path) -> Result<PathBuf, Errno> {
-        Ok(path.to_path_buf())
-    }
-
-    fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
-        if self.symlinks.lock().ok().is_some_and(|s| s.contains_key(path)) {
-            return Ok(HostMetadata { kind: HostEntryKind::Symlink, len: 4, mtime_sec: 1, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755 });
-        }
-        if self.dirs.lock().ok().is_some_and(|d| d.contains(path)) {
-            return Ok(HostMetadata {
-                kind: HostEntryKind::Dir,
-                len: 4096,
-                mtime_sec: 1,
-                mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755,
-            });
-        }
-        let files = self.files.lock().map_err(|_| Errno::Eio)?;
-        let Some(data) = files.get(path) else {
-            return Err(Errno::Enoent);
-        };
-        Ok(HostMetadata {
-            kind: HostEntryKind::File,
-            len: u64::try_from(data.len()).unwrap_or(0),
-            mtime_sec: 1,
-            mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755,
-        })
-    }
-
-    fn read_all(&self, path: &Path, max_bytes: u64) -> Result<Vec<u8>, Errno> {
-        if let Ok(mut seen) = self.seen_max_bytes.lock() {
-            seen.push(max_bytes);
-        }
-        let grow = self.grow_on_read_all.swap(0, Ordering::SeqCst);
-        if grow > 0 {
-            if let Ok(mut files) = self.files.lock() {
-                files.insert(path.to_path_buf(), vec![0x5A; grow]);
-            }
-        }
-        let files = self.files.lock().map_err(|_| Errno::Eio)?;
-        let data = files.get(path).ok_or(Errno::Enoent)?;
-        if u64::try_from(data.len()).unwrap_or(u64::MAX) > max_bytes {
-            return Err(Errno::Enomem);
-        }
-        Ok(data.clone())
-    }
-
-    fn read_at(&self, path: &Path, offset: u64, max_len: usize) -> Result<Vec<u8>, Errno> {
-        if let Some(gate) = self.read_gate.lock().ok().and_then(|g| g.clone()) {
-            gate.wait_and_mark();
-        }
-        let files = self.files.lock().map_err(|_| Errno::Eio)?;
-        let data = files.get(path).ok_or(Errno::Enoent)?;
-        let start = usize::try_from(offset).unwrap_or(data.len()).min(data.len());
-        let end = start.saturating_add(max_len).min(data.len());
-        Ok(data.get(start..end).unwrap_or(&[]).to_vec())
-    }
-
-    fn write_at(
-        &self,
-        path: &Path,
-        offset: u64,
-        data: &[u8],
-        append: bool,
-        _limit: u64,
-    ) -> Result<(usize, u64), Errno> {
-        self.write_calls.fetch_add(1, Ordering::SeqCst);
-        let gate_opt = self.write_gate.lock().ok().and_then(|g| g.clone());
-        if let Some(gate) = gate_opt {
-            gate.wait_and_mark();
-        }
-        let mut files = self.files.lock().map_err(|_| Errno::Eio)?;
-        let entry = files.entry(path.to_path_buf()).or_default();
-        let pos = if append { entry.len() } else { usize::try_from(offset).unwrap_or(0) };
-        let needed = pos.saturating_add(data.len());
-        if entry.len() < needed {
-            entry.resize(needed, 0);
-        }
-        if let Some(dst) = entry.get_mut(pos..needed) {
-            dst.copy_from_slice(data);
-        }
-        Ok((data.len(), u64::try_from(entry.len()).unwrap_or(0)))
-    }
-
-    fn create_empty(&self, path: &Path) -> Result<(), Errno> {
-        if let Ok(mut files) = self.files.lock() {
-            files.insert(path.to_path_buf(), Vec::new());
-        }
-        Ok(())
-    }
-
-    fn truncate(&self, path: &Path, length: u64) -> Result<(), Errno> {
-        let mut files = self.files.lock().map_err(|_| Errno::Eio)?;
-        let entry = files.get_mut(path).ok_or(Errno::Enoent)?;
-        entry.resize(usize::try_from(length).unwrap_or(0), 0);
-        Ok(())
-    }
-
-    fn mkdir(&self, path: &Path, _mode: u32) -> Result<(), Errno> {
-        if let Ok(mut d) = self.dirs.lock() {
-            d.insert(path.to_path_buf());
-        }
-        Ok(())
-    }
-
-    /// Keeps no modes: a `chmod` of something that exists succeeds and changes nothing.
-    fn set_mode(&self, path: &Path, _mode: u32) -> Result<(), Errno> {
-        self.symlink_metadata(path).map(drop)
-    }
-
-    fn unlink(&self, path: &Path, remove_dir: bool) -> Result<(), Errno> {
-        if remove_dir {
-            let removed = self.dirs.lock().ok().is_some_and(|mut d| d.remove(path));
-            return removed.then_some(()).ok_or(Errno::Enoent);
-        }
-        let removed = self.files.lock().ok().is_some_and(|mut f| f.remove(path).is_some());
-        removed.then_some(()).ok_or(Errno::Enoent)
-    }
-
-    fn rename(&self, _from: &Path, _to: &Path) -> Result<(), Errno> {
-        Err(Errno::Exdev)
-    }
-
-    fn hard_link(&self, _src: &Path, _dst: &Path) -> Result<(), Errno> {
-        Err(Errno::Exdev)
-    }
-
-    fn symlink(&self, target: &str, link_path: &Path) -> Result<(), Errno> {
-        if let Ok(mut s) = self.symlinks.lock() {
-            s.insert(link_path.to_path_buf(), PathBuf::from(target));
-        }
-        Ok(())
-    }
-
-    fn readlink(&self, path: &Path) -> Result<PathBuf, Errno> {
-        self.symlinks.lock().ok().and_then(|s| s.get(path).cloned()).ok_or(Errno::Einval)
-    }
-
-    fn readdir(&self, _path: &Path) -> Result<Vec<(String, HostEntryKind)>, Errno> {
-        Ok(vec![("hello.txt".to_string(), HostEntryKind::File)])
-    }
+/// Mounts the directory `host_dir` of `probe` at `guest`.
+pub(super) fn mount(h: &mut SyscallHarness, probe: &Arc<HostProbe>, guest: &str, host_dir: &str, ro: bool) {
+    let dir = probe.dir(host_dir).unwrap_or_else(|e| panic!("no host directory {host_dir}: {e:?}"));
+    h.kernel.vfs.add_bind_dir(guest, dir, ro);
 }
 
 pub(super) fn add_sibling_thread(h: &mut SyscallHarness, tid: i32) {
@@ -285,14 +87,13 @@ pub(super) async fn run_async_tid(
 
 #[test]
 fn munmap_and_msync_flush_dirty_shared_pages_even_at_zero_budget_headroom() {
-    let mock = Round2MockFs::new();
+    let mock = round_host();
     let len = 131_072_u64;
-    mock.put_file("/host/shared.bin", &vec![0x11; 131_072]);
+    assert_eq!(mock.fs().write("host/shared.bin", &vec![0x11; 131_072]), Ok(()));
 
     let mut h = SyscallHarness::new();
     let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), Arc::clone(&budget), mock.clone());
-    h.kernel.vfs.add_bind_mount("/mnt", PathBuf::from("/host"), false);
+    mount(&mut h, &mock, "/mnt", "host", false);
 
     let p = h.alloc_cstr("/mnt/shared.bin");
     let SyscallOutcome::Done(fd_i64) = h.call(|c| sys_openat(c, AT_FDCWD, p, O_RDWR, 0)) else {
@@ -312,24 +113,22 @@ fn munmap_and_msync_flush_dirty_shared_pages_even_at_zero_budget_headroom() {
     assert_eq!(budget.used(), budget.limit());
 
     assert_eq!(h.call(|c| sys_msync(c, addr, len, MS_SYNC)), SyscallOutcome::ok(0));
-    assert_eq!(mock.get_file("/host/shared.bin"), Some(vec![0xAA; 131_072]));
+    assert_eq!(mock.fs().read("host/shared.bin"), Some(vec![0xAA; 131_072]));
 
     assert_eq!(h.mem.write_bytes(addr, &vec![0xBB; 131_072]), Ok(()));
     assert_eq!(h.call(|c| sys_munmap(c, addr, len)), SyscallOutcome::ok(0));
-    assert_eq!(mock.get_file("/host/shared.bin"), Some(vec![0xBB; 131_072]));
+    assert_eq!(mock.fs().read("host/shared.bin"), Some(vec![0xBB; 131_072]));
     drop(held);
 }
 
 #[tokio::test]
 async fn overlapping_partial_munmap_and_map_fixed_never_double_free_or_corrupt_vmas() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/vma.bin", &vec![0x22; 196_608]);
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/vma.bin", &vec![0x22; 196_608]), Ok(()));
 
     let mut h = SyscallHarness::new();
     add_sibling_thread(&mut h, 2);
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, mock.clone());
-    h.kernel.vfs.add_bind_mount("/mnt", PathBuf::from("/host"), false);
+    mount(&mut h, &mock, "/mnt", "host", false);
 
     let p = h.alloc_cstr("/mnt/vma.bin");
     let SyscallOutcome::Done(fd_i64) =
@@ -370,7 +169,7 @@ async fn overlapping_partial_munmap_and_map_fixed_never_double_free_or_corrupt_v
         run_async_tid(&mut h, 1, 1, |c| sys_munmap(c, m3, 196_608)).await,
         SyscallOutcome::ok(0)
     );
-    let disk = mock.get_file("/host/vma.bin").unwrap_or_default();
+    let disk = mock.fs().read("host/vma.bin").unwrap_or_default();
     assert_eq!(disk.get(..65_536), Some(vec![0x33; 65_536].as_slice()));
     assert_eq!(disk.get(65_536..131_072), Some(vec![0x22; 65_536].as_slice()));
     assert_eq!(disk.get(131_072..196_608), Some(vec![0x44; 65_536].as_slice()));
@@ -383,14 +182,11 @@ async fn overlapping_partial_munmap_and_map_fixed_never_double_free_or_corrupt_v
         panic!("mmap2");
     };
     let base = u64::try_from(base_i64).unwrap_or(0);
-    let gate = Gate::new();
-    if let Ok(mut g) = mock.write_gate.lock() {
-        *g = Some(Arc::clone(&gate));
-    }
+    let gate = mock.hold(|op, _| op.is_write());
 
     begin_syscall(&mut h.kernel, 1);
     assert_eq!(step_tid(&mut h, 1, 1, |c| sys_munmap(c, base, 131_072)), SyscallOutcome::Block);
-    while !gate.entered.load(Ordering::Acquire) {
+    while !gate.entered() {
         tokio::task::yield_now().await;
     }
 
@@ -406,10 +202,7 @@ async fn overlapping_partial_munmap_and_map_fixed_never_double_free_or_corrupt_v
         SyscallOutcome::ok(i64::try_from(base).unwrap_or(0))
     );
 
-    if let Ok(mut g) = mock.write_gate.lock() {
-        *g = None;
-    }
-    gate.release();
+    mock.reset();
     assert_eq!(
         finish_tid(&mut h, 1, 1, |c| sys_munmap(c, base, 131_072)).await,
         SyscallOutcome::ok(0)
@@ -427,16 +220,12 @@ async fn overlapping_partial_munmap_and_map_fixed_never_double_free_or_corrupt_v
 
 #[test]
 fn root_bind_mount_preserves_synthetic_proc_and_dev_mounts() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/hello.txt", b"ROOT_BIND_OK");
-    if let Ok(mut d) = mock.dirs.lock() {
-        d.insert(PathBuf::from("/host/sub"));
-    }
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/hello.txt", b"ROOT_BIND_OK"), Ok(()));
+    assert_eq!(mock.fs().mkdir_all("host/sub"), Ok(()));
 
     let mut h = SyscallHarness::new();
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, mock);
-    h.kernel.vfs.add_bind_mount("/", PathBuf::from("/host"), false);
+    mount(&mut h, &mock, "/", "host", false);
 
     let root_file = h.alloc_cstr("/hello.txt");
     let proc_stat = h.alloc_cstr("/proc/self/stat");

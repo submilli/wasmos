@@ -5,7 +5,8 @@ use std::sync::{Arc, Weak};
 
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::net::NetworkConfig;
-use wasmos_kernel::vfs::{BaseImage, BindMount};
+use wasmos_kernel::vfs::BaseImage;
+use wasmos_vm::Mount;
 use wasmos_vm::{Console, Host, KernelError, Os, OsConfig, OsHandle, RunOutput};
 
 /// A new [`Host`] with the default configuration and no disk cache.
@@ -129,7 +130,7 @@ pub fn run_wasm_with_limits(wasm: &[u8], limits: wasmos_vm::StoreResourceLimits)
 pub fn run_wasm_with_env(
     wasm: &[u8],
     mut base: BaseImage,
-    binds: Vec<BindMount>,
+    binds: Vec<Mount>,
     network: NetworkConfig,
     argv: Vec<String>,
     env: Vec<String>,

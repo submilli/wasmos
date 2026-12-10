@@ -1,10 +1,15 @@
-//! Time and entropy come from the OS's providers, never from the host directly
-//! (`docs/arch.md` I12, §5.4; `docs/arch-plan.md` M7-03).
+//! Time, entropy and host files reach the kernel as capabilities, never from the host directly
+//! (`docs/arch.md` I12, §5.4, §12.5; `docs/arch-plan.md` M7-03, M7-04).
 //!
 //! The kernel reads neither the host's clocks nor its random numbers: every handler gets them
 //! from `KernelState::clock` and `KernelState::entropy`, which the embedder chose. In the VM
 //! layer only the default providers and the host's own bookkeeping (lock and compile timings,
 //! the epoch ticker, the age of cache files) may; none of those reaches a guest.
+//!
+//! Nor does the kernel name a file of the host: a host mount is an open directory
+//! (`HostDir`) and a descriptor holds an open file (`HostFile`), both given to it. It has no
+//! host path type, opens nothing, and its one use of `std::fs` is the `File` a shared
+//! mapping maps, which it is handed and passes on.
 
 #![allow(clippy::panic)]
 
@@ -87,9 +92,30 @@ fn non_test_lines(src: &str) -> Vec<(usize, &str)> {
     out
 }
 
-/// Every read of the host's time or randomness in the non-test code under `dir`, as
+/// Host paths and ways to open one. `std::fs::File` itself is not among them: see
+/// [`names_host_files`].
+const HOST_FILE_ACCESS: [&str; 11] = [
+    "std::path",
+    "PathBuf",
+    "&Path",
+    "Path::new",
+    "OpenOptions",
+    "File::open",
+    "File::create",
+    "canonicalize",
+    "std::os::",
+    "std::env::",
+    "rustix::",
+];
+
+/// Whether a line of kernel code names a file of the host or opens one.
+fn names_host_files(line: &str) -> bool {
+    line.replace("std::fs::File", "").contains("std::fs") || HOST_FILE_ACCESS.iter().any(|p| line.contains(p))
+}
+
+/// Every line of the non-test code under `dir` that `matches`, as
 /// `(path relative to dir, line, text)`.
-fn host_reads_under(dir: &Path) -> Vec<(String, usize, String)> {
+fn lines_under(dir: &Path, matches: impl Fn(&str) -> bool) -> Vec<(String, usize, String)> {
     let mut files = Vec::new();
     collect_rs_files(dir, &mut files);
     let mut found = Vec::new();
@@ -100,12 +126,17 @@ fn host_reads_under(dir: &Path) -> Vec<(String, usize, String)> {
         }
         let src = fs::read_to_string(&file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
         for (line_no, line) in non_test_lines(&src) {
-            if HOST_READS.iter().any(|pat| line.contains(pat)) {
+            if matches(line) {
                 found.push((rel.clone(), line_no, line.to_string()));
             }
         }
     }
     found
+}
+
+/// Every read of the host's time or randomness in the non-test code under `dir`.
+fn host_reads_under(dir: &Path) -> Vec<(String, usize, String)> {
+    lines_under(dir, |line| HOST_READS.iter().any(|pat| line.contains(pat)))
 }
 
 #[test]
@@ -131,6 +162,34 @@ fn kernel_reads_no_host_time_or_entropy() {
         "the kernel reads time and entropy only through `Clock` and `Entropy` (I12):\n{}",
         violations.join("\n")
     );
+}
+
+#[test]
+fn kernel_names_no_host_file() {
+    let root = workspace_root();
+    let manifest = fs::read_to_string(root.join("crates/kernel/Cargo.toml"))
+        .unwrap_or_else(|e| panic!("read crates/kernel/Cargo.toml: {e}"));
+    for dep in ["rustix", "libc", "nix", "cap-std", "tempfile"] {
+        assert!(
+            !manifest.lines().any(|l| l.trim_start().starts_with(&format!("{dep} "))),
+            "crates/kernel/Cargo.toml must not depend on `{dep}`: host files come as `HostDir` \
+             and `HostFile` (`crates/vm/src/host_fs/` implements them)"
+        );
+    }
+    let violations: Vec<String> = lines_under(&root.join("crates/kernel/src"), names_host_files)
+        .into_iter()
+        .map(|(rel, n, line)| format!("crates/kernel/src/{rel}:{n}: {line}"))
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "the kernel reaches host files only through `HostDir` and `HostFile` (§12.5): no host \
+         path, no open by name:\n{}",
+        violations.join("\n")
+    );
+    // The rule is about what the kernel does, so the place that does it is not exempt.
+    assert!(names_host_files("let f = std::fs::read(path)?;"));
+    assert!(names_host_files("fn open(root: &Path) {}"));
+    assert!(!names_host_files("pub file: std::fs::File,"));
 }
 
 #[test]

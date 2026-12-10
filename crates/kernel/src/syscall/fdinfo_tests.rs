@@ -13,6 +13,7 @@ use super::fs::{sys_getdents64, sys_openat};
 use super::io::{sys_close, sys_lseek, sys_pipe2, sys_read};
 use super::{SyscallHarness, SyscallOutcome};
 use crate::mem::GuestMem;
+use crate::vfs::MemHostFs;
 
 fn open(h: &mut SyscallHarness, path: &str, flags: i32) -> Result<i32, SyscallOutcome> {
     let p = h.alloc_cstr(path);
@@ -108,13 +109,12 @@ fn fdinfo_shows_position_flags_and_mount_of_files_pipes_and_eventfds() {
 
 #[test]
 fn fdinfo_of_a_bind_mounted_file_names_the_bind_mount() {
-    let dir = std::env::temp_dir().join(format!("wasmos-fdinfo-bind-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(std::fs::create_dir_all(dir.join("sub")).is_ok());
-    assert!(std::fs::write(dir.join("sub/f"), b"x").is_ok());
+    let host = MemHostFs::new();
+    assert_eq!(host.write("sub/f", b"x"), Ok(()));
+    let sub = host.dir("sub").unwrap_or_else(|e| panic!("sub: {e:?}"));
     let mut h = SyscallHarness::new();
-    h.kernel.vfs.add_bind_mount("/w", dir.clone(), false);
-    h.kernel.vfs.add_bind_mount("/w/sub", dir.join("sub"), true);
+    h.kernel.vfs.add_bind_dir("/w", host.root(), false);
+    h.kernel.vfs.add_bind_dir("/w/sub", sub, true);
     let a = open(&mut h, "/w", O_RDONLY | O_DIRECTORY).unwrap_or(-1);
     let b = open(&mut h, "/w/sub/f", O_RDONLY).unwrap_or(-1);
     let (ia, ib) = (fdinfo(&mut h, a), fdinfo(&mut h, b));
@@ -123,15 +123,11 @@ fn fdinfo_of_a_bind_mounted_file_names_the_bind_mount() {
     assert_eq!((la.get(4).map(String::as_str), la.get(5).map(String::as_str)), (Some("/w"), Some("rw")));
     assert_eq!((lb.get(4).map(String::as_str), lb.get(5).map(String::as_str)), (Some("/w/sub"), Some("ro")));
     assert_eq!(lb.get(1).map(String::as_str), Some(ma), "the nested mount's parent");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let host_ino = std::fs::metadata(dir.join("sub/f")).map(|m| m.ino()).unwrap_or(0);
-        assert_eq!(field(&ib, "ino"), Some(host_ino.to_string().as_str()));
-    }
+    let host_ino = host.metadata("sub/f").map(|m| m.ino.to_string());
+    assert!(host_ino.is_some());
+    assert_eq!(field(&ib, "ino"), host_ino.as_deref(), "the host's inode number");
     let mounts = read_text(&mut h, "/proc/mounts").unwrap_or_default();
     assert!(mounts.contains("hostfs /w/sub hostfs ro 0 0"), "{mounts}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Names in the directory `path`, from `getdents64`.

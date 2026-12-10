@@ -6,7 +6,7 @@
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{EPOLLRDNORM, EPOLLWRNORM, O_NONBLOCK, POLLIN, POLLOUT};
 
-use super::super::fs_async::{AsyncFsStep, run_host_fs_op};
+use super::super::fs_async::{AsyncFsStep, run_host_fs_op, write_bind};
 use super::super::seam::{SyscallCtx, SyscallOutcome};
 use super::{Plan, commit, finish};
 use crate::fd::{OpenFileKind, VfsFileTarget};
@@ -99,8 +99,9 @@ fn write_file(ctx: &mut SyscallCtx<'_>, plan: &Plan, bytes: &[u8]) -> SyscallOut
     };
     let limit = ctx.kernel.vfs.budget_limit();
     let data = bytes.to_vec();
+    let file = ctx.kernel.ofd_host_file(plan.dst.ofd_id);
     match run_host_fs_op(ctx, move || {
-        let (written, new_end) = binds.write_path_at(&path, off, &data, false, limit)?;
+        let (written, new_end) = write_bind(&binds, file.as_deref(), &path, (off, false), &data, limit)?;
         Ok(HostFsResult::WriteDone { written, new_end })
     }) {
         AsyncFsStep::Blocked => SyscallOutcome::Block,

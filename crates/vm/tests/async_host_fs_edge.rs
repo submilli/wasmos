@@ -1,145 +1,73 @@
-//! End-to-end VM regression tests for off-thread PID-1 bind-mount boot and multi-threaded
-//! `dup3` FD replacement while a sibling fiber is parked in `HostFs::read_at`.
+//! End-to-end VM regression tests of host mounts under concurrency: booting PID 1 through a
+//! shebang from a bind mount with every host operation on the blocking pool, `dup3` over a
+//! descriptor by a sibling thread while a read of its host file is in flight, and concurrent
+//! `O_APPEND` writers on a real host directory.
 
 #![allow(clippy::panic)]
 
 mod support;
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::ThreadId;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 use wasmos_abi::DEFAULT_TASK_SIZE;
-use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
+use wasmos_kernel::vfs::{HostOp, HostProbe};
 use wasmos_vm::Host;
 
 use support::{
-    Arg, BaseImage, BindMount, Console, Errno, OsConfig, VmInputEvent, WasmProg, linux, push_sleb,
-    push_uleb, run_os, strs,
+    Arg, BaseImage, Console, Mount, OsConfig, VmInputEvent, WasmProg, linux, push_sleb, push_uleb,
+    run_os, strs,
 };
 
-struct Gate {
-    entered: AtomicBool,
-    released: Mutex<bool>,
-    cvar: Condvar,
+/// A probed host directory, and where its operations were seen to run: on a vCPU worker
+/// thread, or on the thread that made the probe (the test's, which drives the OS).
+struct EdgeHost {
+    probe: Arc<HostProbe>,
+    on_worker: Arc<AtomicBool>,
+    on_caller: Arc<AtomicBool>,
 }
 
-impl Gate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            entered: AtomicBool::new(false),
-            released: Mutex::new(false),
-            cvar: Condvar::new(),
-        })
+impl EdgeHost {
+    fn new() -> Self {
+        let probe = HostProbe::new();
+        let on_worker = Arc::new(AtomicBool::new(false));
+        let on_caller = Arc::new(AtomicBool::new(false));
+        let caller = std::thread::current().id();
+        let (worker, same) = (Arc::clone(&on_worker), Arc::clone(&on_caller));
+        probe.before(
+            |_, _| true,
+            move |_, _| {
+                let cur = std::thread::current();
+                if cur.name().is_some_and(|n| n.starts_with("wasmos-worker")) {
+                    worker.store(true, Ordering::Release);
+                }
+                if cur.id() == caller {
+                    same.store(true, Ordering::Release);
+                }
+            },
+        );
+        Self { probe, on_worker, on_caller }
     }
 
-    fn wait_and_mark(&self) {
-        self.entered.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.released.lock() {
-            while !*guard {
-                let Ok(next) = self.cvar.wait(guard) else {
-                    break;
-                };
-                guard = next;
-            }
-        }
+    fn put(&self, path: &str, data: &[u8], mode: u32) {
+        assert_eq!(self.probe.fs().write(path, data), Ok(()));
+        assert_eq!(self.probe.fs().set_mode(path, mode), Ok(()));
     }
 
-    fn release(&self) {
-        if let Ok(mut guard) = self.released.lock() {
-            *guard = true;
-            self.cvar.notify_all();
-        }
-    }
-}
-
-struct EdgeVmHostFs {
-    caller_thread: ThreadId,
-    boot_wasm: Vec<u8>,
-    gate: Option<Arc<Gate>>,
-    canon_calls: AtomicUsize,
-}
-
-impl EdgeVmHostFs {
-    fn check_thread(&self) {
-        let cur = std::thread::current();
+    /// Asserts that every host operation ran on the blocking pool.
+    fn assert_on_blocking_pool(&self) {
         assert!(
-            !cur.name().is_some_and(|n| n.starts_with("wasmos-worker")),
-            "HostFs invoked on async wasmos-worker thread"
+            !self.on_worker.load(Ordering::Acquire),
+            "a host operation ran on a vCPU worker thread: {:?}",
+            self.probe.log()
         );
-        assert_ne!(
-            cur.id(),
-            self.caller_thread,
-            "HostFs invoked synchronously on async caller thread instead of blocking pool"
+        assert!(
+            !self.on_caller.load(Ordering::Acquire),
+            "a host operation ran on the thread driving the OS, not on the blocking pool: {:?}",
+            self.probe.log()
         );
-    }
-}
-
-impl HostFs for EdgeVmHostFs {
-    fn canonicalize(&self, path: &Path) -> Result<PathBuf, Errno> {
-        self.check_thread();
-        self.canon_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(path.to_path_buf())
-    }
-
-    fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
-        self.check_thread();
-        let (kind, len) = if path == Path::new("/mock") {
-            (HostEntryKind::Dir, 0)
-        } else if path == Path::new("/mock/boot.sh") {
-            (HostEntryKind::File, 16)
-        } else if path == Path::new("/mock/boot_app") {
-            (HostEntryKind::File, u64::try_from(self.boot_wasm.len()).unwrap_or(0))
-        } else if path == Path::new("/mock/slow.txt") {
-            (HostEntryKind::File, 9)
-        } else {
-            return Err(Errno::Enoent);
-        };
-        Ok(HostMetadata { kind, len, mtime_sec: 1_700_000_000, mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755 })
-    }
-
-    fn read_all(&self, path: &Path, _max: u64) -> Result<Vec<u8>, Errno> {
-        self.check_thread();
-        if path == Path::new("/mock/boot.sh") {
-            return Ok(b"#!/mnt/boot_app\n".to_vec());
-        }
-        if path == Path::new("/mock/boot_app") {
-            return Ok(self.boot_wasm.clone());
-        }
-        Err(Errno::Enoent)
-    }
-
-    fn read_at(&self, path: &Path, offset: u64, max_len: usize) -> Result<Vec<u8>, Errno> {
-        self.check_thread();
-        if path != Path::new("/mock/slow.txt") {
-            return Err(Errno::Enoent);
-        }
-        if let Some(g) = &self.gate {
-            g.wait_and_mark();
-        }
-        let payload = b"PINNED_OK";
-        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(payload.len());
-        let end = start.saturating_add(max_len).min(payload.len());
-        Ok(payload.get(start..end).unwrap_or(&[]).to_vec())
-    }
-
-    fn create_empty(&self, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn write_at(&self, _: &Path, _: u64, _: &[u8], _: bool, _: u64) -> Result<(usize, u64), Errno> {
-        Err(Errno::Erofs)
-    }
-    fn truncate(&self, _: &Path, _: u64) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn mkdir(&self, _: &Path, _: u32) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn unlink(&self, _: &Path, _: bool) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn rename(&self, _: &Path, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn hard_link(&self, _: &Path, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn symlink(&self, _: &str, _: &Path) -> Result<(), Errno> { Err(Errno::Erofs) }
-    fn readlink(&self, _: &Path) -> Result<PathBuf, Errno> { Err(Errno::Einval) }
-    fn readdir(&self, _: &Path) -> Result<Vec<(String, HostEntryKind)>, Errno> {
-        self.check_thread();
-        Ok(Vec::new())
     }
 }
 
@@ -147,66 +75,58 @@ fn emit_i32(b: &mut Vec<u8>, v: i32) { b.push(0x41); push_sleb(b, i64::from(v));
 fn emit_i64(b: &mut Vec<u8>, v: i64) { b.push(0x42); push_sleb(b, v); }
 fn emit_call(b: &mut Vec<u8>, idx: u32) { b.push(0x10); push_uleb(b, u64::from(idx)); }
 
-/// A 32 MiB OS with `vcpus` running `argv0` from `base`, with `/mock` of `host_fs` at `/mnt`.
-fn make_cfg(
-    base: BaseImage,
-    argv0: &str,
-    vcpus: usize,
-    host_fs: Arc<dyn HostFs>,
-    console: Console,
-) -> OsConfig {
+/// A 32 MiB OS with `vcpus` running `argv0` from `base`, with the directory of `host` bound
+/// read-only at `/mnt`.
+fn make_cfg(base: BaseImage, argv0: &str, vcpus: usize, host: &EdgeHost, console: Console) -> OsConfig {
     OsConfig {
         rootfs: base,
-        mounts: vec![BindMount {
-            guest_prefix: "/mnt".to_string(),
-            host_root: PathBuf::from("/mock"),
-            read_only: true,
-        }],
+        mounts: vec![Mount::dir("/mnt", host.probe.root(), true)],
         argv: strs(&[argv0]),
         env: strs(&["PATH=/bin"]),
         memory_max: 32 << 20,
         vcpus,
-        host_fs,
         console,
         ..OsConfig::default()
     }
 }
 
 #[tokio::test]
-async fn boot_pid1_shebang_from_bind_mount_runs_canonicalize_and_read_off_caller_and_workers() {
+async fn boot_pid1_shebang_from_bind_mount_runs_host_lookups_and_reads_off_caller_and_workers() {
     let mut app = WasmProg::new();
     let msg = app.data(b"BOOT_BIND_OK");
     app.sys("SYS_write", &[Arg::I32(1), Arg::I64(msg), Arg::I64(12)]);
     app.drop_top();
 
-    let host_fs = Arc::new(EdgeVmHostFs {
-        caller_thread: std::thread::current().id(),
-        boot_wasm: app.finish(),
-        gate: None,
-        canon_calls: AtomicUsize::new(0),
-    });
+    let host_fs = EdgeHost::new();
+    host_fs.put("boot.sh", b"#!/mnt/boot_app\n", 0o755);
+    host_fs.put("boot_app", &app.finish(), 0o755);
     let host = Arc::new(
         Host::with_workers(None, 32 << 20, DEFAULT_TASK_SIZE, 2)
             .unwrap_or_else(|e| panic!("Host::with_workers failed: {e:?}")),
     );
-    let cfg = make_cfg(BaseImage::new(), "/mnt/boot.sh", 2, host_fs.clone(), Console::default());
+    let cfg = make_cfg(BaseImage::new(), "/mnt/boot.sh", 2, &host_fs, Console::default());
 
     // `run_os` asserts that the OS is gone and nothing is left charged to its budget.
     let out = run_os(&host, cfg).await.unwrap_or_else(|e| panic!("run failed: {e:?}"));
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout, b"BOOT_BIND_OK");
-    assert!(host_fs.canon_calls.load(Ordering::Relaxed) >= 1);
+    // The script and its interpreter were each found and loaded from the host.
+    for name in ["boot.sh", "boot_app"] {
+        let found = host_fs.probe.count(|op, path| matches!(op, HostOp::Lookup) && path == name);
+        let loaded =
+            host_fs.probe.count(|op, path| matches!(op, HostOp::ReadAll { .. }) && path == name);
+        assert!(found >= 1 && loaded >= 1, "{name}: {found} lookups, {loaded} reads");
+    }
+    host_fs.assert_on_blocking_pool();
 }
 
 #[tokio::test]
 async fn sibling_thread_dup3_to_pipe_during_host_fs_read_completes_without_deadlock() {
-    let gate = Gate::new();
-    let host_fs = Arc::new(EdgeVmHostFs {
-        caller_thread: std::thread::current().id(),
-        boot_wasm: Vec::new(),
-        gate: Some(Arc::clone(&gate)),
-        canon_calls: AtomicUsize::new(0),
-    });
+    let host_fs = EdgeHost::new();
+    host_fs.put("slow.txt", b"PINNED_OK", 0o755);
+    let gate = host_fs
+        .probe
+        .hold(|op, path| matches!(op, HostOp::ReadAt { .. }) && path == "slow.txt");
 
     let mut p = WasmProg::new().with_mem_pages(8);
     let path = p.cstr("/mnt/slow.txt");
@@ -305,7 +225,7 @@ async fn sibling_thread_dup3_to_pipe_during_host_fs_read_completes_without_deadl
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let gate_in = Arc::clone(&gate);
     let trig = tokio::spawn(async move {
-        while !gate_in.entered.load(Ordering::Acquire) {
+        while !gate_in.entered() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         let _ = in_tx.send(VmInputEvent::Input(b"G\n".to_vec()));
@@ -324,14 +244,14 @@ async fn sibling_thread_dup3_to_pipe_during_host_fs_read_completes_without_deadl
 
     let console =
         Console { tty: true, input: Some(in_rx), output: Some(out_tx), ..Console::default() };
-    let cfg = make_cfg(base, "/bin/app", 1, host_fs, console);
+    let cfg = make_cfg(base, "/bin/app", 1, &host_fs, console);
 
     // `run_os` asserts that the OS is gone and nothing is left charged to its budget.
     let res = tokio::time::timeout(Duration::from_secs(10), run_os(&host, cfg)).await;
     gate.release();
     let _ = trig.await;
     let out = res
-        .unwrap_or_else(|_| panic!("timed out: dup3 mid-HostFs read stalled thread 1"))
+        .unwrap_or_else(|_| panic!("timed out: dup3 during a host read stalled thread 1"))
         .unwrap_or_else(|e| panic!("run failed: {e:?}"));
     let live = watcher.await.unwrap_or_default();
     assert_eq!(out.exit_code, 0);
@@ -340,6 +260,7 @@ async fn sibling_thread_dup3_to_pipe_during_host_fs_read_completes_without_deadl
         "expected PINNED_OK after mid-flight dup3, got {:?}",
         String::from_utf8_lossy(&live)
     );
+    host_fs.assert_on_blocking_pool();
 }
 
 #[tokio::test]
@@ -446,8 +367,8 @@ async fn concurrent_o_append_processes_on_real_host_dir_preserve_all_writes_and_
     let cfg = OsConfig {
         rootfs: base,
         mounts: vec![
-            BindMount { guest_prefix: "/rw".into(), host_root: dir.clone(), read_only: false },
-            BindMount { guest_prefix: "/ro".into(), host_root: dir.clone(), read_only: true },
+            Mount::host_path("/rw", dir.clone(), false),
+            Mount::host_path("/ro", dir.clone(), true),
         ],
         argv: strs(&["/bin/parent"]),
         env: strs(&["PATH=/bin"]),

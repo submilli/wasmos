@@ -49,7 +49,7 @@ pub fn sys_inotify_init1(ctx: &mut SyscallCtx<'_>, flags: i32) -> SyscallOutcome
 /// What a path names, for a watch: `HostFsResult::OpenBind` carries the resolved path, whether
 /// it is a directory and its inode.
 fn watch_target(norm_path: String, mode: u32, ino: u64) -> HostFsResult {
-    HostFsResult::OpenBind { norm_path, is_dir: mode & S_IFMT == S_IFDIR, ino, created: false }
+    HostFsResult::OpenBind { norm_path, is_dir: mode & S_IFMT == S_IFDIR, ino, created: false, node: None }
 }
 
 /// `SYS_inotify_add_watch(fd, path, mask)`: the watch descriptor of the object `path` names,

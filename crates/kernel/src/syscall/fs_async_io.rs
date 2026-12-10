@@ -13,7 +13,7 @@ use super::{AsyncFsStep, poll_pending_fs_op, run_host_fs_op_pinned};
 use crate::budget::{BudgetGuard, MemoryBudget};
 use crate::inotify::hooks::FsChange;
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
-use crate::vfs::{BindTable, HostFsResult};
+use crate::vfs::{BindTable, HostFile, HostFsResult};
 
 pub const BIND_IO_CHUNK_CAP: u64 = 1 << 20;
 
@@ -34,6 +34,18 @@ fn reserve_io_chunk_budget(
             return Ok((take, guard));
         }
     }
+}
+
+/// Writes through the host file a description holds, or by path for one that holds none.
+pub(crate) fn write_bind(
+    binds: &BindTable,
+    file: Option<&dyn HostFile>,
+    path: &str,
+    (offset, append): (u64, bool),
+    bytes: &[u8],
+    limit: u64,
+) -> Result<(usize, u64), Errno> {
+    binds.write_held_or_path(file, path, (offset, append), bytes, limit)
 }
 
 /// Helper for budget-capped `read_at` on a bind-mounted `VfsFile` OFD, polling any already
@@ -102,10 +114,13 @@ pub fn dispatch_bind_read_at_guarded(
     let Some(binds) = ctx.kernel.vfs.bind_snapshot() else {
         return AsyncFsStep::Ready(Err(Errno::Enoent));
     };
+    let file = ctx.kernel.ofd_host_file(ofd_id);
     match run_host_fs_op_pinned(ctx, Some(ofd_id), move || {
-        binds
-            .read_path_at_budgeted(&path, offset, max_len)
-            .map(|(bytes, _guard)| HostFsResult::ReadBytes { bytes, requested: max_len, _guard })
+        match &file {
+            Some(file) => binds.read_file_at_budgeted(&**file, offset, max_len),
+            None => binds.read_path_at_budgeted(&path, offset, max_len),
+        }
+        .map(|(bytes, _guard)| HostFsResult::ReadBytes { bytes, requested: max_len, _guard })
     }) {
         AsyncFsStep::Blocked => AsyncFsStep::Blocked,
         AsyncFsStep::Ready(Ok(HostFsResult::ReadBytes { bytes, _guard, .. })) => {
@@ -164,9 +179,10 @@ fn bind_write_chunk(
         Err(e) => return AsyncFsStep::Ready(Err(e)),
     };
     let limit = ctx.kernel.vfs.budget_limit();
+    let file = ctx.kernel.ofd_host_file(ofd_id);
     match run_host_fs_op_pinned(ctx, Some(ofd_id), move || {
         let _budget_guard = guard;
-        let (written, new_end) = binds.write_path_at(&path, offset, &bytes, append, limit)?;
+        let (written, new_end) = write_bind(&binds, file.as_deref(), &path, (offset, append), &bytes, limit)?;
         drop(bytes);
         Ok(HostFsResult::WriteDone { written, new_end })
     }) {
@@ -286,9 +302,10 @@ fn bind_write_iov_append(
     }
     bytes.truncate(written_pos);
     let limit = ctx.kernel.vfs.budget_limit();
+    let file = ctx.kernel.ofd_host_file(ofd_id);
     match run_host_fs_op_pinned(ctx, Some(ofd_id), move || {
         let _budget_guard = guard;
-        let (written, new_end) = binds.write_path_at(&path, 0, &bytes, true, limit)?;
+        let (written, new_end) = write_bind(&binds, file.as_deref(), &path, (0, true), &bytes, limit)?;
         drop(bytes);
         Ok(HostFsResult::WriteDone { written, new_end })
     }) {
@@ -310,8 +327,13 @@ pub fn dispatch_bind_stat(
     let Some(binds) = ctx.kernel.vfs.bind_snapshot() else {
         return AsyncFsStep::Ready(Err(Errno::Enoent));
     };
+    let host = ctx.kernel.ofd_host(ofd_id);
     match run_host_fs_op_pinned(ctx, Some(ofd_id), move || {
-        binds.stat_path(&path).map(HostFsResult::Stat)
+        match &host {
+            Some(node) => node.metadata().map(|meta| BindTable::stat_of(&path, meta)),
+            None => binds.stat_path(&path),
+        }
+        .map(HostFsResult::Stat)
     }) {
         AsyncFsStep::Blocked => AsyncFsStep::Blocked,
         AsyncFsStep::Ready(Ok(HostFsResult::Stat(st))) => AsyncFsStep::Ready(Ok(st)),

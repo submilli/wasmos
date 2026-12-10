@@ -1,19 +1,19 @@
 //! Engine-free tests of `mmap(MAP_SHARED)` on a bind-mounted file (`docs/arch.md` I10, §6.3,
-//! §11.5; `docs/arch-plan.md` M6-09), on a real temporary host directory.
+//! §11.5; `docs/arch-plan.md` M6-09), on a `MemHostFs`.
 //!
-//! No engine means no host mapping, so the provider here hands out an in-memory object that
-//! holds what the file held when it was first mapped. That is enough for what the kernel
-//! decides: which path serves a mapping, one object per host file, what is charged, who may
-//! write, and that a mapped file does not shrink. The pages being the file's own is tested
-//! end to end in `crates/vm/tests/shared_file_host.rs`.
+//! No engine means no host mapping. The host filesystem here gives a mapping a temporary
+//! file that holds the mapped file's bytes, and the provider hands out an in-memory object
+//! with what that file holds. That is enough for what the kernel decides: which path serves
+//! a mapping, one object per host file, what is charged, who may write, and that a mapped
+//! file does not shrink. The pages being the file's own is tested end to end in
+//! `crates/vm/tests/shared_file_host.rs`.
 
 #![allow(clippy::panic)]
-#![cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 
 use std::fs::File;
 use std::io::Read;
-use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use wasmos_abi::linux::{
     AT_FDCWD, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PROT_READ,
@@ -32,6 +32,7 @@ use crate::syscall::fs::{sys_ftruncate, sys_openat};
 use crate::syscall::harness::SyscallHarness;
 use crate::syscall::io::sys_pwrite64;
 use crate::syscall::seam::SyscallOutcome;
+use crate::vfs::MemHostFs;
 
 const P: u64 = PAGE_SIZE;
 const RW: i32 = PROT_READ | PROT_WRITE;
@@ -53,19 +54,30 @@ impl SharedMemProvider for Snapshot {
     }
 }
 
-/// A harness with a fresh host directory at `/mnt` and, if `maps`, a host that maps files.
-fn harness(tag: &str, maps: bool) -> (SyscallHarness, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("wasmos-mmhost-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(std::fs::create_dir_all(&dir).is_ok());
+/// A host file holding `bytes`, open for reading and writing, with no name left behind.
+fn host_file_of(bytes: &[u8]) -> Result<File, Errno> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("wasmos-mmhost-{}-{n}", std::process::id()));
+    let made = std::fs::write(&path, bytes)
+        .and_then(|()| File::options().read(true).write(true).open(&path));
+    let _ = std::fs::remove_file(&path);
+    made.map_err(|_| Errno::Eio)
+}
+
+/// A harness with a fresh host filesystem at `/mnt` and, read-only, at `/ro`. If `maps`, the
+/// host maps files; if not, it has no file to give a mapping.
+fn harness(maps: bool) -> (SyscallHarness, Arc<MemHostFs>) {
+    let host = MemHostFs::new();
     let mut h =
         SyscallHarness::with_budget_config(16 << 20, OomPolicy::KillOs, DEFAULT_MAX_VMAS_PER_OS, true);
-    h.kernel.vfs.add_bind_mount("/mnt", dir.clone(), false);
-    h.kernel.vfs.add_bind_mount("/ro", dir.clone(), true);
+    h.kernel.vfs.add_bind_dir("/mnt", host.root(), false);
+    h.kernel.vfs.add_bind_dir("/ro", host.root(), true);
     if maps {
+        host.map_files_with(Arc::new(host_file_of));
         h.kernel.shm = SharedObjectTable::new(Arc::new(Snapshot));
     }
-    (h, dir)
+    (h, host)
 }
 
 fn open(h: &mut SyscallHarness, path: &str, flags: i32) -> SyscallOutcome {
@@ -98,9 +110,9 @@ fn object_at(h: &SyscallHarness, at: u64) -> Option<(u64, bool)> {
 
 #[test]
 fn a_shared_mapping_of_a_bind_mounted_file_is_one_uncharged_object_that_holds_the_file() {
-    let (mut h, dir) = harness("one", true);
-    std::fs::write(dir.join("f"), b"host bytes").unwrap_or_else(|e| panic!("write: {e}"));
-    std::fs::hard_link(dir.join("f"), dir.join("g")).unwrap_or_else(|e| panic!("link: {e}"));
+    let (mut h, host) = harness(true);
+    assert_eq!(host.write("f", b"host bytes"), Ok(()));
+    assert_eq!(host.hard_link("f", "g"), Ok(()));
     let rw = fd(open(&mut h, "/mnt/f", O_RDWR));
     let ro = fd(open(&mut h, "/mnt/g", O_RDONLY));
 
@@ -127,7 +139,7 @@ fn a_shared_mapping_of_a_bind_mounted_file_is_one_uncharged_object_that_holds_th
     assert_eq!(h.call(|c| sys_ftruncate(c, rw, 4)), SyscallOutcome::err(Errno::Etxtbsy));
     assert_eq!(open(&mut h, "/mnt/g", O_WRONLY | O_TRUNC), SyscallOutcome::err(Errno::Etxtbsy));
     assert_eq!(h.call(|c| sys_ftruncate(c, rw, 2 * P)), SyscallOutcome::ok(0));
-    assert_eq!(std::fs::metadata(dir.join("f")).map(|m| m.len()).ok(), Some(2 * P));
+    assert_eq!(host.metadata("f").map(|m| m.len), Some(2 * P));
 
     assert_eq!(h.call(|c| sys_munmap(c, a, 2 * P)), SyscallOutcome::ok(0));
     assert_eq!(h.call(|c| sys_ftruncate(c, rw, 4)), SyscallOutcome::err(Errno::Etxtbsy), "one mapping is left");
@@ -135,14 +147,13 @@ fn a_shared_mapping_of_a_bind_mounted_file_is_one_uncharged_object_that_holds_th
     assert_eq!(h.kernel.shm.host_files_mapped(), 0);
     assert_eq!(h.kernel.budget.used(), used);
     assert_eq!(h.call(|c| sys_ftruncate(c, rw, 4)), SyscallOutcome::ok(0));
-    assert_eq!(std::fs::read(dir.join("f")).ok(), Some(b"host".to_vec()));
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(host.read("f"), Some(b"host".to_vec()));
 }
 
 #[test]
 fn a_read_only_mount_maps_the_file_read_only() {
-    let (mut h, dir) = harness("ro", true);
-    std::fs::write(dir.join("f"), b"sealed").unwrap_or_else(|e| panic!("write: {e}"));
+    let (mut h, host) = harness(true);
+    assert_eq!(host.write("f", b"sealed"), Ok(()));
     let ro = fd(open(&mut h, "/ro/f", O_RDONLY));
     let a = addr(h.call(|c| sys_mmap(c, 0, P, PROT_READ, MAP_SHARED, ro, 0)));
     assert_eq!(h.mem.read_bytes(a, 6), Ok(b"sealed".to_vec()));
@@ -152,26 +163,32 @@ fn a_read_only_mount_maps_the_file_read_only() {
     // The mount being read-only does not let the file shrink under the mapping either.
     let rw = fd(open(&mut h, "/mnt/f", O_RDWR));
     assert_eq!(h.call(|c| sys_ftruncate(c, rw, 1)), SyscallOutcome::err(Errno::Etxtbsy));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_private_mapping_and_a_host_that_cannot_map_files_get_a_copy_as_before() {
-    for maps in [true, false] {
-        let (mut h, dir) = harness(if maps { "copy-private" } else { "copy-host" }, maps);
+    // A private mapping where files map; a shared one where the filesystem has no file to
+    // give a mapping, and one where it has and the OS cannot map a host file.
+    for (case, maps, adopts, flags) in [
+        ("private", true, true, MAP_PRIVATE),
+        ("no host file", false, false, MAP_SHARED),
+        ("no provider", true, false, MAP_SHARED),
+    ] {
+        let (mut h, host) = harness(maps);
+        if !adopts {
+            h.kernel.shm = SharedObjectTable::in_memory();
+        }
         let rw = fd(open(&mut h, "/mnt/f", O_CREAT | O_RDWR));
         let buf = h.alloc(16);
         assert_eq!(h.mem.write_bytes(buf, b"file data"), Ok(()));
         assert_eq!(h.call(|c| sys_pwrite64(c, rw, buf, 9, 0)), SyscallOutcome::ok(9));
-        let flags = if maps { MAP_PRIVATE } else { MAP_SHARED };
         let a = addr(h.call(|c| sys_mmap(c, 0, P, RW, flags, rw, 0)));
         assert_eq!(h.mem.read_bytes(a, 9), Ok(b"file data".to_vec()));
         let is_copy = h.kernel.active_proc().ok().and_then(|p| p.mm.vma_at(a).map(|v| matches!(v.backing, VmaBacking::File { .. })));
-        assert_eq!(is_copy, Some(true), "maps = {maps}");
-        assert_eq!(h.kernel.shm.host_files_mapped(), 0);
+        assert_eq!(is_copy, Some(true), "{case}");
+        assert_eq!(h.kernel.shm.host_files_mapped(), 0, "{case}");
         // A copy does not hold the file: it can be cut while mapped, as it always could.
-        assert_eq!(h.call(|c| sys_ftruncate(c, rw, 4)), SyscallOutcome::ok(0));
-        assert_eq!(std::fs::read(dir.join("f")).ok(), Some(b"file".to_vec()));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(h.call(|c| sys_ftruncate(c, rw, 4)), SyscallOutcome::ok(0), "{case}");
+        assert_eq!(host.read("f"), Some(b"file".to_vec()), "{case}");
     }
 }

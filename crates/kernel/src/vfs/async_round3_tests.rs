@@ -8,9 +8,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::panic)]
 
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
@@ -20,8 +18,10 @@ use wasmos_abi::linux::{
 use wasmos_abi::spawn::{SPAWN_ACTION_OPEN, SpawnAction, SpawnArgs};
 use wasmos_abi::wire::{Flock, IoVec, KStat};
 
-use super::async_round2_tests::{Gate, Round2MockFs, add_sibling_thread, finish_tid, run_async_tid, step_tid};
-use super::{BaseImage, Vfs};
+use super::HostOp;
+use super::async_round2_tests::{
+    add_sibling_thread, finish_tid, mount, round_host, run_async_tid, step_tid,
+};
 use crate::fd::FdEntry;
 use crate::mem::{GuestMem, GuestMemExt};
 use crate::sched::ThreadState;
@@ -37,19 +37,15 @@ use crate::syscall::SyscallHarness;
 
 #[tokio::test]
 async fn openat_never_truncates_on_enotdir_eisdir_or_emfile_and_reserves_fd_against_dup3() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/important.db", b"CRITICAL_PAYLOAD");
-    if let Ok(mut d) = mock.dirs.lock() {
-        d.insert(PathBuf::from("/host/subdir"));
-        d.insert(PathBuf::from("/ro/subdir"));
-    }
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/important.db", b"CRITICAL_PAYLOAD"), Ok(()));
+    assert_eq!(mock.fs().mkdir_all("host/subdir"), Ok(()));
+    assert_eq!(mock.fs().mkdir_all("ro/subdir"), Ok(()));
 
     let mut h = SyscallHarness::new();
     add_sibling_thread(&mut h, 2);
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, mock.clone());
-    h.kernel.vfs.add_bind_mount("/mnt", PathBuf::from("/host"), false);
-    h.kernel.vfs.add_bind_mount("/ro", PathBuf::from("/ro"), true);
+    mount(&mut h, &mock, "/mnt", "host", false);
+    mount(&mut h, &mock, "/ro", "ro", true);
 
     let db_p = h.alloc_cstr("/mnt/important.db");
     let rw_dir = h.alloc_cstr("/mnt/subdir");
@@ -63,7 +59,7 @@ async fn openat_never_truncates_on_enotdir_eisdir_or_emfile_and_reserves_fd_agai
         .await,
         SyscallOutcome::err(Errno::Enotdir)
     );
-    assert_eq!(mock.get_file("/host/important.db"), Some(b"CRITICAL_PAYLOAD".to_vec()));
+    assert_eq!(mock.fs().read("host/important.db"), Some(b"CRITICAL_PAYLOAD".to_vec()));
 
     // 2. O_RDONLY | O_TRUNC on directories returns EISDIR on both rw and ro mounts.
     assert_eq!(
@@ -83,7 +79,8 @@ async fn openat_never_truncates_on_enotdir_eisdir_or_emfile_and_reserves_fd_agai
         run_async_tid(&mut h, 1, 1, |c| sys_openat(c, AT_FDCWD, db_p, O_WRONLY | O_TRUNC, 0)).await,
         SyscallOutcome::err(Errno::Emfile)
     );
-    assert_eq!(mock.get_file("/host/important.db"), Some(b"CRITICAL_PAYLOAD".to_vec()));
+    assert_eq!(mock.fs().read("host/important.db"), Some(b"CRITICAL_PAYLOAD".to_vec()));
+    assert_eq!(mock.count(|op, _| matches!(op, HostOp::SetLen(_))), 0);
 
     // 4. Raise limit to 5: while tid=1 is mid-openat (reserving fd=3), sibling dup3(0, 3, 0) gets EBUSY and dup(0) gets 4!
     if let Ok(p) = h.kernel.active_proc_mut() {
@@ -98,15 +95,14 @@ async fn openat_never_truncates_on_enotdir_eisdir_or_emfile_and_reserves_fd_agai
 
 #[tokio::test]
 async fn tight_budget_async_reads_and_preadv_return_full_chunks_without_one_byte_clamping() {
-    let mock = Round2MockFs::new();
+    let mock = round_host();
     let payload: Vec<u8> = (0..196_608_u32).map(|i| u8::try_from(i & 0xFF).unwrap_or(0)).collect();
-    mock.put_file("/host/stream.bin", &payload);
+    assert_eq!(mock.fs().write("host/stream.bin", &payload), Ok(()));
 
     let mut h = SyscallHarness::new();
     assert!(h.mem.grow_pages(8).is_ok());
     let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), Arc::clone(&budget), mock);
-    h.kernel.vfs.add_bind_mount("/mnt", PathBuf::from("/host"), true);
+    mount(&mut h, &mock, "/mnt", "host", true);
 
     let p = h.alloc_cstr("/mnt/stream.bin");
     let SyscallOutcome::Done(fd_i64) =
@@ -162,14 +158,12 @@ async fn tight_budget_async_reads_and_preadv_return_full_chunks_without_one_byte
 
 #[tokio::test]
 async fn sigstop_during_inflight_fs_op_releases_ofd_pos_owner_before_stopping_child() {
-    let mock = Round2MockFs::new();
-    mock.put_file("/host/shared_ofd.txt", b"CHILD_PARENT");
+    let mock = round_host();
+    assert_eq!(mock.fs().write("host/shared_ofd.txt", b"CHILD_PARENT"), Ok(()));
 
     let mut h = SyscallHarness::new();
     insert_test_proc_and_thread(&mut h.kernel, 2, 20, SyscallHarness::KB_ADDR);
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, mock.clone());
-    h.kernel.vfs.add_bind_mount("/mnt", PathBuf::from("/host"), true);
+    mount(&mut h, &mock, "/mnt", "host", true);
 
     let p = h.alloc_cstr("/mnt/shared_ofd.txt");
     let SyscallOutcome::Done(fd_i64) =
@@ -186,31 +180,25 @@ async fn sigstop_during_inflight_fs_op_releases_ofd_pos_owner_before_stopping_ch
 
     let c_buf = h.alloc(16);
     let p_buf = h.alloc(16);
-    let gate = Gate::new();
-    if let Ok(mut g) = mock.read_gate.lock() {
-        *g = Some(Arc::clone(&gate));
-    }
+    let gate = mock.hold(|op, _| op.is_read());
 
-    // Child (pid=2, tid=20) enters read, acquires pos_owner, and blocks on HostFs.
+    // Child (pid=2, tid=20) enters read, acquires pos_owner, and blocks in the host read.
     begin_syscall(&mut h.kernel, 20);
     assert_eq!(step_tid(&mut h, 2, 20, |c| sys_read(c, fd, c_buf, 6)), SyscallOutcome::Block);
-    while !gate.entered.load(Ordering::Acquire) {
+    while !gate.entered() {
         tokio::task::yield_now().await;
     }
 
     // Parent (pid=1, tid=1) sends SIGSTOP to Child, then calls read() on the shared OFD!
     h.kernel.send_signal_to_pid(2, SIGSTOP);
-    // Even if Child steps before HostFs finishes, SIGSTOP is deferred while pos_owner/PendingFsOp is held.
+    // Even if Child steps before the host read finishes, SIGSTOP is deferred while pos_owner/PendingFsOp is held.
     assert_eq!(step_tid(&mut h, 2, 20, |c| sys_read(c, fd, c_buf, 6)), SyscallOutcome::Block);
     assert_eq!(h.kernel.processes.get(&2).map(|pr| pr.stopped), Some(false));
 
     begin_syscall(&mut h.kernel, 1);
     assert_eq!(step_tid(&mut h, 1, 1, |c| sys_read(c, fd, p_buf, 6)), SyscallOutcome::Block);
 
-    // Release HostFs gate: Child completes read, releases pos_owner (waking Parent!), and stops with Completed(6)!
-    if let Ok(mut g) = mock.read_gate.lock() {
-        *g = None;
-    }
+    // Release the gate: Child completes read, releases pos_owner (waking Parent!), and stops with Completed(6)!
     gate.release();
     let n = Arc::clone(h.kernel.fs_async.wake_queue().notify_handle());
     while !h.kernel.is_thread_runnable(20) {
@@ -238,25 +226,18 @@ async fn sigstop_during_inflight_fs_op_releases_ofd_pos_owner_before_stopping_ch
 
 #[tokio::test]
 async fn bind_symlinks_to_dev_proc_and_nested_mounts_escape_cleanly_and_snapshots_hold() {
-    let mock = Round2MockFs::new();
-    if let Ok(mut d) = mock.dirs.lock() {
-        d.insert(PathBuf::from("/host/etc"));
-        d.insert(PathBuf::from("/sub"));
-    }
-    mock.put_file("/sub/nested.txt", b"NESTED_OK");
-    mock.put_file("/host/bin.wasm", b"\0asm\x01\0\0\0");
-    if let Ok(mut s) = mock.symlinks.lock() {
-        s.insert(PathBuf::from("/host/dev_link"), PathBuf::from("dev"));
-        s.insert(PathBuf::from("/host/etc/mtab"), PathBuf::from("../proc/self/stat"));
-        s.insert(PathBuf::from("/host/to_sub"), PathBuf::from("sub_mnt/nested.txt"));
-        s.insert(PathBuf::from("/sub/bad_escape"), PathBuf::from("../outside"));
-    }
+    let mock = round_host();
+    let fs = mock.fs();
+    assert_eq!(fs.write("sub/nested.txt", b"NESTED_OK"), Ok(()));
+    assert_eq!(fs.write("host/bin.wasm", b"\0asm\x01\0\0\0"), Ok(()));
+    assert_eq!(fs.symlink("dev", "host/dev_link"), Ok(()));
+    assert_eq!(fs.symlink("../proc/self/stat", "host/etc/mtab"), Ok(()));
+    assert_eq!(fs.symlink("sub_mnt/nested.txt", "host/to_sub"), Ok(()));
+    assert_eq!(fs.symlink("../outside", "sub/bad_escape"), Ok(()));
 
     let mut h = SyscallHarness::new();
-    let budget = Arc::clone(&h.kernel.budget);
-    h.kernel.vfs = Vfs::with_host_fs(&BaseImage::new(), budget, mock.clone());
-    h.kernel.vfs.add_bind_mount("/", PathBuf::from("/host"), false);
-    h.kernel.vfs.add_bind_mount("/sub_mnt", PathBuf::from("/sub"), true);
+    mount(&mut h, &mock, "/", "host", false);
+    mount(&mut h, &mock, "/sub_mnt", "sub", true);
 
     let dev_link = h.alloc_cstr("/dev_link");
     let mtab = h.alloc_cstr("/etc/mtab");

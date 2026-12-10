@@ -7,6 +7,7 @@ use wasmos_abi::linux::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use wasmos_abi::{Errno, PAGE_SHIFT, PAGE_SIZE};
 
 use super::shm::SharedObjectRef;
+use crate::vfs::HostFileRef;
 
 /// Mask for the low 16 bits within a 64 KiB guest page (`PAGE_SIZE - 1`).
 pub const PAGE_MASK: u64 = PAGE_SIZE.saturating_sub(1);
@@ -186,6 +187,8 @@ pub enum VmaBacking {
         /// Whether this `MAP_SHARED` mapping has ever been writable and therefore requires
         /// writeback on `msync`, `munmap`, or process teardown.
         may_have_dirty: bool,
+        /// The host file a shared mapping is written back to: its descriptor's (§11.5).
+        host: Option<HostFileRef>,
     },
     /// Shared memory object backing (`MAP_SHARED | MAP_ANONYMOUS`, `shm`, mapped tmpfs files;
     /// `docs/arch.md` §11.1, §11.4, §11.5).
@@ -281,7 +284,7 @@ impl Vma {
                     writable,
                 },
             ),
-            VmaBacking::File { ino, path, offset, valid_len, file_writable, may_have_dirty } => (
+            VmaBacking::File { ino, path, offset, valid_len, file_writable, may_have_dirty, host } => (
                 VmaBacking::File {
                     ino,
                     path: path.clone(),
@@ -289,6 +292,7 @@ impl Vma {
                     valid_len: valid_len.min(left_len),
                     file_writable,
                     may_have_dirty,
+                    host: host.clone(),
                 },
                 VmaBacking::File {
                     ino,
@@ -297,6 +301,7 @@ impl Vma {
                     valid_len: valid_len.saturating_sub(left_len),
                     file_writable,
                     may_have_dirty,
+                    host,
                 },
             ),
         };
@@ -325,9 +330,9 @@ impl Vma {
                 VmaBacking::SharedObject { object: o2, offset: off2, writable: w2 },
             ) => o1.id() == o2.id() && w1 == w2 && off1.checked_add(self.len) == Some(*off2),
             (
-                VmaBacking::File { ino: i1, path: p1, offset: o1, valid_len: vl1, file_writable: w1, may_have_dirty: d1 },
-                VmaBacking::File { ino: i2, path: p2, offset: o2, file_writable: w2, may_have_dirty: d2, .. },
-            ) => i1 == i2 && p1 == p2 && w1 == w2 && d1 == d2 && *vl1 == self.len && o1.checked_add(self.len) == Some(*o2),
+                VmaBacking::File { ino: i1, path: p1, offset: o1, valid_len: vl1, file_writable: w1, may_have_dirty: d1, host: h1 },
+                VmaBacking::File { ino: i2, path: p2, offset: o2, file_writable: w2, may_have_dirty: d2, host: h2, .. },
+            ) => (i1, p1, h1, w1, d1) == (i2, p2, h2, w2, d2) && *vl1 == self.len && o1.checked_add(self.len) == Some(*o2),
             _ => false,
         }
     }
@@ -351,7 +356,7 @@ impl Vma {
         if self.sharing != VmaSharing::Shared {
             return None;
         }
-        if let VmaBacking::File { ino, path, offset, valid_len, may_have_dirty: true, .. } = &self.backing {
+        if let VmaBacking::File { ino, path, offset, valid_len, may_have_dirty: true, host, .. } = &self.backing {
             if *valid_len > 0 {
                 return Some(SharedWritebackSpan {
                     start: self.start,
@@ -359,6 +364,7 @@ impl Vma {
                     ino: *ino,
                     path: path.clone(),
                     file_off: *offset,
+                    host: host.clone(),
                 });
             }
         }
@@ -374,6 +380,7 @@ pub struct SharedWritebackSpan {
     pub ino: Option<u64>,
     pub path: String,
     pub file_off: u64,
+    pub host: Option<HostFileRef>,
 }
 
 /// Initial region descriptor supplied by static/dynamic image loaders (`loader.rs`, `dylink/`).
@@ -402,6 +409,7 @@ pub enum MmapBackingReq {
         path: String,
         offset: u64,
         file_writable: bool,
+        host: Option<HostFileRef>,
     },
     SharedObject {
         object: SharedObjectRef,

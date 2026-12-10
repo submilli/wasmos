@@ -2,188 +2,40 @@
 //! - Multi-chunk bind `MAP_SHARED` `munmap` interrupted by `SIGKILL` flushes ALL remaining dirty
 //!   chunks and awaits any in-flight chunk before waking `wait4` in the parent process.
 //! - `SIGKILL` delivered to a process whose `execve` old-VM `MAP_SHARED` teardown is still in
-//!   flight waits for the old-VM flush to reach `HostFs` before waking `wait4` in the parent.
+//!   flight waits for the old-VM flush to reach the host file before waking `wait4` in the parent.
+//!
+//! The host is a `HostProbe`, whose files cannot be mapped: a `MAP_SHARED` mapping of one is a
+//! copy whose dirty pages are written back to the file in chunks (`HostOp::WriteAt`), and the
+//! tests hold the write at offset 0.
 
 #![allow(clippy::panic)]
 
 mod support;
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
+use wasmos_kernel::vfs::{Gate, HostOp, HostProbe};
 
 use support::{
-    Arg, BaseImage, BindMount, Console, Errno, OsConfig, WasmProg, linux, new_host, precompile, start_os, strs,
+    Arg, BaseImage, Console, Mount, OsConfig, WasmProg, linux, new_host, precompile, start_os, strs,
 };
 
-struct Gate {
-    entered: AtomicBool,
-    released: Mutex<bool>,
-    cvar: Condvar,
-}
-
-impl Gate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            entered: AtomicBool::new(false),
-            released: Mutex::new(false),
-            cvar: Condvar::new(),
-        })
-    }
-
-    fn wait_and_mark(&self) {
-        self.entered.store(true, Ordering::Release);
-        if let Ok(mut g) = self.released.lock() {
-            while !*g {
-                let Ok(next) = self.cvar.wait(g) else {
-                    break;
-                };
-                g = next;
-            }
-        }
-    }
-
-    fn release(&self) {
-        if let Ok(mut g) = self.released.lock() {
-            *g = true;
-            self.cvar.notify_all();
-        }
-    }
-}
-
-struct Round6VmFs {
-    files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
-    write_gate: Mutex<Option<(PathBuf, u64, Arc<Gate>)>>,
-}
-
-impl Round6VmFs {
-    fn get_bytes(&self, p: &str) -> Option<Vec<u8>> {
-        self.files.lock().ok()?.get(Path::new(p)).cloned()
-    }
-}
-
-impl HostFs for Round6VmFs {
-    fn canonicalize(&self, path: &Path) -> Result<PathBuf, Errno> {
-        Ok(path.to_path_buf())
-    }
-
-    fn symlink_metadata(&self, path: &Path) -> Result<HostMetadata, Errno> {
-        if path == Path::new("/mock") {
-            return Ok(HostMetadata {
-                kind: HostEntryKind::Dir,
-                len: 0,
-                mtime_sec: 1_700_000_000,
-                mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755,
-            });
-        }
-        let g = self.files.lock().map_err(|_| Errno::Eio)?;
-        let data = g.get(path).ok_or(Errno::Enoent)?;
-        Ok(HostMetadata {
-            kind: HostEntryKind::File,
-            len: u64::try_from(data.len()).unwrap_or(0),
-            mtime_sec: 1_700_000_000,
-            mtime_nsec: 0, dev: 0, ino: 0, nlink: 0, mode: 0o755,
-        })
-    }
-
-    fn read_all(&self, path: &Path, _max: u64) -> Result<Vec<u8>, Errno> {
-        let g = self.files.lock().map_err(|_| Errno::Eio)?;
-        g.get(path).cloned().ok_or(Errno::Enoent)
-    }
-
-    fn read_at(&self, path: &Path, offset: u64, max_len: usize) -> Result<Vec<u8>, Errno> {
-        let g = self.files.lock().map_err(|_| Errno::Eio)?;
-        let data = g.get(path).ok_or(Errno::Enoent)?;
-        let s = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
-        let e = s.saturating_add(max_len).min(data.len());
-        Ok(data.get(s..e).unwrap_or(&[]).to_vec())
-    }
-
-    fn write_at(
-        &self,
-        path: &Path,
-        offset: u64,
-        data: &[u8],
-        _append: bool,
-        _limit: u64,
-    ) -> Result<(usize, u64), Errno> {
-        let gate_hit = self.write_gate.lock().ok().and_then(|g| {
-            let (gp, goff, gate) = g.as_ref()?;
-            (path == gp.as_path() && offset == *goff).then(|| Arc::clone(gate))
-        });
-        if let Some(gate) = gate_hit {
-            gate.wait_and_mark();
-        }
-        let mut g = self.files.lock().map_err(|_| Errno::Eio)?;
-        let entry = g.entry(path.to_path_buf()).or_default();
-        let off = usize::try_from(offset).map_err(|_| Errno::Efbig)?;
-        let end = off.checked_add(data.len()).ok_or(Errno::Efbig)?;
-        if entry.len() < end {
-            entry.resize(end, 0);
-        }
-        if let Some(dst) = entry.get_mut(off..end) {
-            dst.copy_from_slice(data);
-        }
-        Ok((data.len(), u64::try_from(end).unwrap_or(0)))
-    }
-
-    fn create_empty(&self, path: &Path) -> Result<(), Errno> {
-        let mut g = self.files.lock().map_err(|_| Errno::Eio)?;
-        g.insert(path.to_path_buf(), Vec::new());
-        Ok(())
-    }
-
-    fn truncate(&self, path: &Path, len: u64) -> Result<(), Errno> {
-        let mut g = self.files.lock().map_err(|_| Errno::Eio)?;
-        let entry = g.get_mut(path).ok_or(Errno::Enoent)?;
-        entry.resize(usize::try_from(len).unwrap_or(0), 0);
-        Ok(())
-    }
-
-    fn readdir(&self, _path: &Path) -> Result<Vec<(String, HostEntryKind)>, Errno> {
-        Ok(Vec::new())
-    }
-
-    fn readlink(&self, _path: &Path) -> Result<PathBuf, Errno> {
-        Err(Errno::Einval)
-    }
-
-    fn mkdir(&self, _path: &Path, _mode: u32) -> Result<(), Errno> {
-        Err(Errno::Erofs)
-    }
-
-    fn unlink(&self, _path: &Path, _remove_dir: bool) -> Result<(), Errno> {
-        Err(Errno::Erofs)
-    }
-
-    fn rename(&self, _from: &Path, _to: &Path) -> Result<(), Errno> {
-        Err(Errno::Erofs)
-    }
-
-    fn symlink(&self, _target: &str, _link: &Path) -> Result<(), Errno> {
-        Err(Errno::Erofs)
-    }
-
-    fn hard_link(&self, _from: &Path, _to: &Path) -> Result<(), Errno> {
-        Err(Errno::Erofs)
-    }
+/// A host directory holding `name` (`len` bytes of `.`), and a gate that holds every write to
+/// that file at offset 0.
+fn gated_host(name: &'static str, len: usize) -> (Arc<HostProbe>, Arc<Gate>) {
+    let probe = HostProbe::new();
+    probe.fs().write(name, &vec![b'.'; len]).unwrap_or_else(|e| panic!("host file {name}: {e:?}"));
+    let gate =
+        probe.hold(move |op, path| matches!(op, HostOp::WriteAt { offset: 0, .. }) && path == name);
+    (probe, gate)
 }
 
 #[tokio::test]
 async fn sigkill_during_multichunk_munmap_persists_all_dirty_chunks_before_wait4_returns() {
     let total_len: i64 = 2 << 20;
-    let gate = Gate::new();
-    let mut files = BTreeMap::new();
-    files.insert(PathBuf::from("/mock/big.bin"), vec![b'.'; usize::try_from(total_len).unwrap_or(0)]);
-    let fs = Arc::new(Round6VmFs {
-        files: Mutex::new(files),
-        write_gate: Mutex::new(Some((PathBuf::from("/mock/big.bin"), 0, Arc::clone(&gate)))),
-    });
+    let (probe, gate) = gated_host("big.bin", usize::try_from(total_len).unwrap_or(0));
 
     // `/bin/child`: mmaps `/mnt/big.bin` (2 MiB) `MAP_SHARED`, writes `CHUNK1!!` at 0 and
     // `CHUNK2!!` at 1 MiB, then calls `munmap(ptr, 2 MiB)`.
@@ -218,7 +70,7 @@ async fn sigkill_during_multichunk_munmap_persists_all_dirty_chunks_before_wait4
     let child_wasm = c.finish();
 
     // `/bin/driver`: spawns `/bin/child`, waits for 1 byte on stdin (host triggers once chunk 1
-    // enters `write_at`), sends `SIGKILL`, waits in `wait4`, then reads offset 0 and offset 1 MiB
+    // enters its host write), sends `SIGKILL`, waits in `wait4`, then reads offset 0 and offset 1 MiB
     // of `/mnt/big.bin` and prints all 16 bytes to stdout!
     let mut d = WasmProg::new();
     let c_exe = d.cstr("/bin/child");
@@ -261,16 +113,11 @@ async fn sigkill_during_multichunk_munmap_persists_all_dirty_chunks_before_wait4
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let cfg = OsConfig {
         rootfs,
-        mounts: vec![BindMount {
-            guest_prefix: "/mnt".to_string(),
-            host_root: PathBuf::from("/mock"),
-            read_only: false,
-        }],
+        mounts: vec![Mount::dir("/mnt", probe.root(), false)],
         argv: strs(&["/bin/driver"]),
         env: strs(&["PATH=/bin"]),
         memory_max: 64 << 20,
         vcpus: 2,
-        host_fs: Arc::clone(&fs) as _,
         console: Console {
             tty: true,
             raw: true,
@@ -287,7 +134,7 @@ async fn sigkill_during_multichunk_munmap_persists_all_dirty_chunks_before_wait4
         let out = handle.wait().await.unless_faulted();
         (out, budget.used())
     });
-    while !gate.entered.load(Ordering::Acquire) {
+    while !gate.entered() {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     let _ = in_tx.send(wasmos_vm::VmInputEvent::Input(b"K\n".to_vec()));
@@ -322,13 +169,7 @@ async fn sigkill_during_multichunk_munmap_persists_all_dirty_chunks_before_wait4
 
 #[tokio::test]
 async fn sigkill_during_execve_old_vm_flush_waits_for_writeback_before_wait4_returns() {
-    let gate = Gate::new();
-    let mut files = BTreeMap::new();
-    files.insert(PathBuf::from("/mock/exec_kill.bin"), vec![b'.'; 4096]);
-    let fs = Arc::new(Round6VmFs {
-        files: Mutex::new(files),
-        write_gate: Mutex::new(Some((PathBuf::from("/mock/exec_kill.bin"), 0, Arc::clone(&gate)))),
-    });
+    let (probe, gate) = gated_host("exec_kill.bin", 4096);
 
     let after_wasm = WasmProg::new().finish();
 
@@ -397,16 +238,11 @@ async fn sigkill_during_execve_old_vm_flush_waits_for_writeback_before_wait4_ret
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let cfg = OsConfig {
         rootfs,
-        mounts: vec![BindMount {
-            guest_prefix: "/mnt".to_string(),
-            host_root: PathBuf::from("/mock"),
-            read_only: false,
-        }],
+        mounts: vec![Mount::dir("/mnt", probe.root(), false)],
         argv: strs(&["/bin/driver"]),
         env: strs(&["PATH=/bin"]),
         memory_max: 64 << 20,
         vcpus: 2,
-        host_fs: Arc::clone(&fs) as _,
         console: Console {
             tty: true,
             raw: true,
@@ -423,7 +259,7 @@ async fn sigkill_during_execve_old_vm_flush_waits_for_writeback_before_wait4_ret
         let out = handle.wait().await.unless_faulted();
         (out, budget.used())
     });
-    while !gate.entered.load(Ordering::Acquire) {
+    while !gate.entered() {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     let _ = in_tx.send(wasmos_vm::VmInputEvent::Input(b"K\n".to_vec()));
@@ -449,7 +285,7 @@ async fn sigkill_during_execve_old_vm_flush_waits_for_writeback_before_wait4_ret
         .unwrap_or_default();
     assert_eq!(got, b"EXECKILL");
     assert_eq!(
-        fs.get_bytes("/mock/exec_kill.bin").and_then(|b| b.get(..8).map(<[u8]>::to_vec)),
+        probe.fs().read("exec_kill.bin").and_then(|b| b.get(..8).map(<[u8]>::to_vec)),
         Some(b"EXECKILL".to_vec())
     );
 

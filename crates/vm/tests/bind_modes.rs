@@ -10,7 +10,7 @@ mod support;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use support::{Arg, BaseImage, BindMount, NetworkConfig, WasmProg, decode_i64s, linux};
+use support::{Arg, BaseImage, Mount, NetworkConfig, WasmProg, decode_i64s, linux};
 
 const AT_FDCWD: i32 = linux::AT_FDCWD;
 
@@ -68,7 +68,7 @@ fn guest_modes_reach_the_host_and_stat_agrees_on_both_sides() {
     let _ = p.record_sys("SYS_newfstatat", &[Arg::I32(AT_FDCWD), Arg::I64(g), Arg::I64(st), Arg::I32(0)]);
     record_mode(&mut p, st);
 
-    let binds = vec![BindMount { guest_prefix: "/m".into(), host_root: dir.clone(), read_only: false }];
+    let binds = vec![Mount::host_path("/m", dir.clone(), false)];
     let out = support::run_wasm_with_env(
         &p.finish(),
         BaseImage::new(),

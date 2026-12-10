@@ -16,7 +16,7 @@ use wasmos_abi::Errno;
 use wasmos_abi::linux::{O_ACCMODE, O_APPEND, O_NOATIME, O_RDWR, O_WRONLY, S_IFDIR, S_IFMT};
 use wasmos_abi::wire::inotify::{IN_ACCESS, IN_MODIFY};
 
-use super::fs_async::{AsyncFsStep, acquire_ofd_pos, poll_pending_fs_op, run_host_fs_op};
+use super::fs_async::{AsyncFsStep, acquire_ofd_pos, poll_pending_fs_op, run_host_fs_op, write_bind};
 use super::seam::{SyscallCtx, SyscallOutcome};
 use crate::event::WaitQueue;
 use crate::fd::{OpenFileKind, VfsFileTarget};
@@ -203,15 +203,21 @@ fn run(ctx: &mut SyscallCtx<'_>, plan: &Plan) -> SyscallOutcome {
         };
         let dst = dst_bind.zip(plan.dst_pos.map(Pos::at));
         let limit = ctx.kernel.vfs.budget_limit();
+        let src_file = ctx.kernel.ofd_host_file(plan.src.ofd_id);
+        let dst_file = ctx.kernel.ofd_host_file(plan.dst.ofd_id);
         let step = run_host_fs_op(ctx, move || {
-            let (bytes, guard) = binds.read_path_at_budgeted(&src_path, src_off, want)?;
+            let (bytes, guard) = match &src_file {
+                Some(file) => binds.read_file_at_budgeted(&**file, src_off, want),
+                None => binds.read_path_at_budgeted(&src_path, src_off, want),
+            }?;
             let Some((dst_path, dst_off)) = dst else {
                 return Ok(HostFsResult::ReadBytes { bytes, requested: want, _guard: guard });
             };
             if bytes.is_empty() {
                 return Ok(HostFsResult::WriteDone { written: 0, new_end: dst_off });
             }
-            let (written, new_end) = binds.write_path_at(&dst_path, dst_off, &bytes, false, limit)?;
+            let (written, new_end) =
+                write_bind(&binds, dst_file.as_deref(), &dst_path, (dst_off, false), &bytes, limit)?;
             drop(guard);
             Ok(HostFsResult::WriteDone { written, new_end })
         });

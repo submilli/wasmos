@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use wasmos_abi::Errno;
 
-use super::{BaseImage, ProcView, Vfs};
+use super::{BaseImage, MemHostFs, ProcView, Vfs};
 use crate::budget::MemoryBudget;
 
 fn empty_proc_view() -> ProcView {
@@ -106,18 +106,23 @@ fn overlay_hardlink_error_cases() {
 
 #[test]
 fn bind_mount_hardlink_works_and_enforces_sandbox_boundaries() {
-    let dir = std::env::temp_dir().join(format!("wasmos-link-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(std::fs::create_dir_all(&dir).is_ok());
-    assert!(std::fs::write(dir.join("orig.txt"), b"host-data").is_ok());
+    let host = MemHostFs::new();
+    assert_eq!(host.write("orig.txt", b"host-data"), Ok(()));
 
     let mut vfs = Vfs::from_base_image(&BaseImage::new(), MemoryBudget::new(4 << 20));
-    vfs.add_bind_mount("/mnt", dir.clone(), false);
-    vfs.add_bind_mount("/ro", dir.clone(), true);
+    vfs.add_bind_dir("/mnt", host.root(), false);
+    vfs.add_bind_dir("/ro", host.root(), true);
     let view = empty_proc_view();
 
     assert_eq!(vfs.link("/mnt/orig.txt", "/mnt/hard.txt"), Ok(()));
     assert_eq!(vfs.read_all("/mnt/hard.txt", &view), Ok(b"host-data".to_vec()));
+    // The host made the link: one file with two names, which is what `stat` shows.
+    let on_host = |name: &str| host.metadata(name).map(|m| (m.ino, m.nlink));
+    assert_eq!(on_host("hard.txt"), on_host("orig.txt"));
+    assert_eq!(on_host("hard.txt").map(|(_, nlink)| nlink), Some(2));
+    let st_orig = vfs.stat("/mnt/orig.txt", &view).map(|s| (s.ino, s.nlink));
+    assert_eq!(vfs.stat("/mnt/hard.txt", &view).map(|s| (s.ino, s.nlink)), st_orig);
+    assert_eq!(st_orig.map(|(_, nlink)| nlink), Ok(2));
 
     // Cross-mount hardlinks must fail with EXDEV; read-only bind must fail with EROFS.
     assert_eq!(vfs.ensure_file("/tmp/ov.txt", 0o644, false, true), Ok(()));
@@ -125,8 +130,7 @@ fn bind_mount_hardlink_works_and_enforces_sandbox_boundaries() {
     assert_eq!(vfs.link("/mnt/orig.txt", "/tmp/cross.txt"), Err(Errno::Exdev));
     assert_eq!(vfs.link("/ro/orig.txt", "/ro/ro_hard.txt"), Err(Errno::Erofs));
     assert_eq!(vfs.link("/mnt/orig.txt", "/ro/cross_bind.txt"), Err(Errno::Erofs));
-
-    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(host.list(""), ["hard.txt", "orig.txt"], "a refused link leaves no name behind");
 }
 
 #[test]

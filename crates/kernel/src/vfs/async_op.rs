@@ -1,6 +1,6 @@
 //! Asynchronous host bind-mount operation queue (`FsAsyncQueue`) and result types (`HostFsResult`).
 //!
-//! Ensures host bind-mount I/O (`HostFs`) runs on Tokio's blocking thread pool outside the
+//! Ensures host bind-mount I/O (`HostDir`, `HostFile`) runs on Tokio's blocking thread pool outside the
 //! per-OS `Mutex<KernelState>` while keeping in-memory `OverlayTmpFs` / `ProcFs` / `DevFs`
 //! paths strictly synchronous.
 
@@ -12,12 +12,12 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use wasmos_abi::Errno;
 use wasmos_abi::wire::{DirEntry, Flock, KStat};
 
-use super::host_fs::HostFileMapping;
+use super::host_fs::{HostFileMapping, HostFileRef, HostNode};
 pub use super::resolve_scope::PathSeg;
 use crate::budget::BudgetGuard;
 use crate::event::{NetWakeQueue, WaitQueue};
 
-/// Lightweight one-shot completion barrier for an in-flight off-thread `HostFs` task,
+/// Lightweight one-shot completion barrier for an in-flight off-thread host filesystem task,
 /// allowing process teardown to await already-dispatched `munmap`/`execve` writebacks off-lock.
 #[derive(Clone, Debug)]
 pub struct OpDoneSignal(Arc<(Mutex<bool>, Condvar)>);
@@ -59,6 +59,7 @@ pub struct PendingBindFlush {
     pub start: u64,
     pub end: u64,
     pub path: String,
+    pub host: Option<HostFileRef>,
     pub file_off: u64,
 }
 
@@ -80,7 +81,7 @@ pub struct BindPathPlan {
 /// Outcome of pure-in-memory path resolution before touching any host bind mount.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PathPlan {
-    /// Completely resolved in memory (`OverlayTmpFs` / `ProcFs` / `DevFs`) — zero `HostFs` calls.
+    /// Completely resolved in memory (`OverlayTmpFs` / `ProcFs` / `DevFs`) — zero host filesystem calls.
     Local(String),
     /// Entered a host bind mount; continue traversal off-thread via [`super::BindTable::resolve_plan`].
     Bind(BindPathPlan),
@@ -159,6 +160,9 @@ pub enum HostFsResult {
         ino: u64,
         /// `O_CREAT` made the file, for inotify's `IN_CREATE`.
         created: bool,
+        /// The host file or directory the description holds; `None` for a directory made up
+        /// above a nested mount point, and for what only names an entry.
+        node: Option<HostNode>,
     },
     Unit,
     /// A host file opened to be mapped shared, or `None` if it has to be copied instead.
@@ -167,7 +171,7 @@ pub enum HostFsResult {
     PairDone { old: String, new: String, is_dir: bool },
 }
 
-/// Shared completion slot populated by the off-thread `HostFs` blocking task.
+/// Shared completion slot populated by the off-thread host filesystem blocking task.
 pub type HostFsResultSlot = Arc<Mutex<Option<Result<HostFsResult, Errno>>>>;
 
 /// Slot tracking one in-flight off-thread host-FS operation for a guest thread.
@@ -344,6 +348,7 @@ impl FsAsyncQueue {
                             start: f.start,
                             end: rs,
                             path: f.path.clone(),
+                            host: f.host.clone(),
                             file_off: f.file_off,
                         });
                     }
@@ -352,6 +357,7 @@ impl FsAsyncQueue {
                             start: re,
                             end: f.end,
                             path: f.path,
+                            host: f.host,
                             file_off: f.file_off.saturating_add(re.saturating_sub(f.start)),
                         });
                     }

@@ -14,6 +14,7 @@ use super::{SyscallHarness, SyscallOutcome};
 use crate::mem::GuestMem;
 use crate::syscall::fs::sys_openat;
 use crate::syscall::io::sys_pwrite64;
+use crate::vfs::MemHostFs;
 
 fn fd_of(out: SyscallOutcome) -> i32 {
     match out {
@@ -194,30 +195,27 @@ fn copy_file_range_refuses_what_linux_refuses() {
 
 #[test]
 fn both_calls_work_on_a_host_bind_mount_and_across_to_the_overlay() {
-    let dir = std::env::temp_dir().join(format!("wasmos-copy-bind-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(std::fs::create_dir_all(&dir).is_ok());
-    assert!(std::fs::write(dir.join("in"), b"from the host").is_ok());
+    let host = MemHostFs::new();
+    assert_eq!(host.write("in", b"from the host"), Ok(()));
     let mut h = SyscallHarness::new();
-    h.kernel.vfs.add_bind_mount("/mnt", dir.clone(), false);
+    h.kernel.vfs.add_bind_dir("/mnt", host.root(), false);
 
     let host_in = open(&mut h, "/mnt/in", O_RDONLY);
     let host_out = open(&mut h, "/mnt/out", O_CREAT | O_WRONLY);
     let ov = open(&mut h, "/ov", O_CREAT | O_RDWR);
     assert_eq!(h.call(|c| sys_copy_file_range(c, host_in, 0, host_out, 0, 100, 0)), SyscallOutcome::ok(13));
-    assert_eq!(std::fs::read(dir.join("out")).ok(), Some(b"from the host".to_vec()));
+    assert_eq!(host.read("out"), Some(b"from the host".to_vec()));
     assert_eq!(pos(&mut h, host_out), SyscallOutcome::ok(13));
     let off = off_slot(&mut h, 5);
     assert_eq!(h.call(|c| sys_copy_file_range(c, host_in, off, ov, 0, 100, 0)), SyscallOutcome::ok(8));
     assert_eq!(contents(&mut h, "/ov"), b"the host".to_vec());
     assert_eq!(h.call(|c| sys_lseek(c, ov, 0, 0)), SyscallOutcome::ok(0));
     assert_eq!(h.call(|c| sys_sendfile(c, host_out, ov, 0, 3)), SyscallOutcome::ok(3));
-    assert_eq!(std::fs::read(dir.join("out")).ok(), Some(b"from the hostthe".to_vec()));
+    assert_eq!(host.read("out"), Some(b"from the hostthe".to_vec()));
     let (r, w) = pipe(&mut h, 0);
     let off = off_slot(&mut h, 0);
     assert_eq!(h.call(|c| sys_sendfile(c, w, host_in, off, 4)), SyscallOutcome::ok(4));
     let buf = h.alloc(8);
     assert_eq!(h.call(|c| sys_read(c, r, buf, 8)), SyscallOutcome::ok(4));
     assert_eq!(h.mem.read_bytes(buf, 4), Ok(b"from".to_vec()));
-    let _ = std::fs::remove_dir_all(&dir);
 }

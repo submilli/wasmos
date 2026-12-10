@@ -22,11 +22,12 @@ use wasmos_kernel::state::{
     FdEntry, FutexTable, KernelState, OpenFileKind, ProcRunState, ProcessEntry, ThreadEntry,
 };
 use wasmos_kernel::tty::Tty;
-use wasmos_kernel::vfs::{BindMount, FsAsyncQueue, HostFs, Vfs};
+use wasmos_kernel::vfs::{FsAsyncQueue, Vfs};
 use wasmtime::Module;
 
 use crate::error::{KernelBug, OsOutcome, RunOutput};
 use crate::host::Host;
+use crate::host_fs::Mount;
 use crate::loader::PreparedProcessVm;
 use crate::os::Os;
 use crate::os_config::OsConfig;
@@ -39,8 +40,7 @@ pub(crate) struct BootSpec {
     pub(crate) argv: Vec<String>,
     pub(crate) env: Vec<String>,
     pub(crate) cwd: String,
-    pub(crate) mounts: Vec<BindMount>,
-    pub(crate) host_fs: Arc<dyn HostFs>,
+    pub(crate) mounts: Vec<Mount>,
     pub(crate) init: bool,
     pub(crate) tty: bool,
 }
@@ -75,7 +75,7 @@ fn build_vfs(config: &mut OsConfig, budget: &Arc<MemoryBudget>) -> Vfs {
         }
         base.insert_file("/etc/resolv.conf", 0o644, resolv.into_bytes());
     }
-    let mut vfs = Vfs::with_host_fs(&base, Arc::clone(budget), Arc::clone(&config.host_fs));
+    let mut vfs = Vfs::from_base_image(&base, Arc::clone(budget));
     vfs.set_clock(Arc::clone(&config.clock));
     vfs
 }
@@ -189,7 +189,6 @@ pub(crate) fn build_os(host: &Arc<Host>, mut config: OsConfig) -> Os {
             env: config.env,
             cwd: config.cwd,
             mounts: config.mounts,
-            host_fs: config.host_fs,
             init: config.init,
             tty: console.tty,
         },

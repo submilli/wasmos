@@ -1,44 +1,60 @@
-//! Sandboxed host bind-mount table (`BindTable`) with component-by-component symlink
-//! escape containment (`resolve_in_bind`), namespace `RwLock` serialization, and `MemoryBudget`.
+//! The host bind-mount table (`BindTable`): which guest paths are host mounts, what a walk
+//! into one resolves to ([`ResolvedBind`]), and namespace `RwLock` serialization.
+//!
+//! A mount is rooted at a capability the embedder opened ([`BindRoot`]); the kernel holds no
+//! host path (`docs/arch.md` §5.4). The walk is `bind_walk.rs`, file I/O `bind_io.rs`,
+//! listings `bind_readdir.rs`, and the operations on names `bind_names.rs`.
 
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{S_IFDIR, S_IFLNK, S_IFREG};
 use wasmos_abi::wire::KStat;
 
-use super::bind_hidden::HiddenNames;
-pub use super::bind_walk::resolve_in_bind;
+use super::bind_names::NameJournal;
 pub use mode::host_mode;
 use super::dev_proc::{DevFs, ProcFs};
-use super::host_fs::{HostEntryKind, HostFs};
+use super::host_fs::{HostAccess, HostDir, HostEntryKind, HostFile, HostMetadata};
 use super::path::hash_ino;
 use super::sysfs::SysFs;
-use crate::budget::{BudgetGuard, MemoryBudget};
+use crate::budget::MemoryBudget;
 
-#[cfg(test)]
-#[path = "mem_host_fs.rs"]
-pub(crate) mod mem_host_fs;
 #[path = "bind_mode.rs"]
 mod mode;
+
+/// What a host mount is rooted at.
+#[derive(Clone, Debug)]
+pub enum BindRoot {
+    /// A directory: the mount is the tree under it.
+    Dir(Arc<dyn HostDir>),
+    /// One file, by its name in the directory that holds it. The mount is that entry and
+    /// nothing else of the directory.
+    File { dir: Arc<dyn HostDir>, name: String },
+}
 
 /// Host bind mount (`-v /host:/guest[:ro]`).
 #[derive(Clone, Debug)]
 pub struct BindMount {
     pub guest_prefix: String,
-    pub host_root: PathBuf,
+    pub root: BindRoot,
     pub read_only: bool,
 }
 
-/// Validated bind-mount resolution strictly contained within `bind.host_root`.
+/// Where a guest path leads inside a bind mount: an entry of an open host directory.
 #[derive(Clone, Debug)]
 pub struct ResolvedBind {
     pub mount_idx: usize,
-    pub host_path: PathBuf,
+    /// The directory that holds the entry, or the mount's root directory itself when `name`
+    /// is empty. `None` where the host has no such directory: at and under a directory made
+    /// up above a nested mount point.
+    pub dir: Option<Arc<dyn HostDir>>,
+    /// The entry's name in `dir`. The entry may not exist.
+    pub name: String,
+    /// The entry itself, when it is a directory the walk went into.
+    pub opened: Option<Arc<dyn HostDir>>,
     pub guest_path: String,
     pub read_only: bool,
     pub is_mount_root: bool,
@@ -46,14 +62,48 @@ pub struct ResolvedBind {
     pub synthetic_dir: bool,
 }
 
+impl ResolvedBind {
+    /// The directory holding the entry and the entry's name, for an operation on the name.
+    /// `ENOENT` where the host has no such directory, `EPERM` for a mount's root directory.
+    pub fn entry(&self) -> Result<(&Arc<dyn HostDir>, &str), Errno> {
+        let dir = self.dir.as_ref().ok_or(Errno::Enoent)?;
+        if self.name.is_empty() {
+            return Err(Errno::Eperm);
+        }
+        Ok((dir, &self.name))
+    }
+
+    /// The entry's own metadata (`lstat`).
+    pub fn metadata(&self) -> Result<HostMetadata, Errno> {
+        let dir = self.dir.as_ref().ok_or(Errno::Enoent)?;
+        if self.name.is_empty() { dir.metadata() } else { dir.lookup(&self.name) }
+    }
+
+    /// Opens the entry as a directory.
+    pub fn open_dir(&self) -> Result<Arc<dyn HostDir>, Errno> {
+        if let Some(opened) = &self.opened {
+            return Ok(Arc::clone(opened));
+        }
+        let dir = self.dir.as_ref().ok_or(Errno::Enoent)?;
+        if self.name.is_empty() { Ok(Arc::clone(dir)) } else { dir.open_dir(&self.name) }
+    }
+
+    /// Opens the entry as a file.
+    pub fn open_file(&self, access: HostAccess) -> Result<Arc<dyn HostFile>, Errno> {
+        let dir = self.dir.as_ref().ok_or(Errno::Enoent)?;
+        if self.name.is_empty() {
+            return Err(Errno::Eisdir);
+        }
+        dir.open_file(&self.name, access)
+    }
+}
+
 #[derive(Clone)]
 pub struct BindTable {
-    pub(super) host_fs: Arc<dyn HostFs>,
     pub(super) budget: Arc<MemoryBudget>,
     pub(super) binds: Arc<[BindMount]>,
-    pub(super) append_locks: Arc<[Mutex<()>; 16]>,
     ns_locks: Arc<[RwLock<()>]>,
-    pub(super) hidden: Arc<Mutex<HiddenNames>>,
+    pub(super) journal: Arc<Mutex<NameJournal>>,
 }
 
 /// `st_dev` of the in-memory filesystems (`KStat::synthetic`).
@@ -73,15 +123,8 @@ fn prefix_overlaps(a: &str, b: &str) -> bool {
 }
 
 impl BindTable {
-    pub(crate) fn new(host_fs: Arc<dyn HostFs>, budget: Arc<MemoryBudget>) -> Self {
-        Self {
-            host_fs,
-            budget,
-            binds: Arc::from([]),
-            append_locks: Arc::new([(); 16].map(|()| Mutex::new(()))),
-            ns_locks: Arc::from([]),
-            hidden: Arc::default(),
-        }
+    pub(crate) fn new(budget: Arc<MemoryBudget>) -> Self {
+        Self { budget, binds: Arc::from([]), ns_locks: Arc::from([]), journal: Arc::default() }
     }
 
     fn related_mount_indices(&self, paths: &[&str]) -> Vec<usize> {
@@ -139,19 +182,9 @@ impl BindTable {
         &self.binds
     }
 
-    pub(crate) fn add_mount(&mut self, guest_prefix: String, host_root: PathBuf, read_only: bool) {
-        let host_root = self.host_fs.canonicalize(&host_root).unwrap_or(host_root);
-        self.add_canonical_mount(guest_prefix, host_root, read_only);
-    }
-
-    pub(crate) fn add_canonical_mount(
-        &mut self,
-        guest_prefix: String,
-        host_root: PathBuf,
-        read_only: bool,
-    ) {
+    pub(crate) fn add_mount(&mut self, guest_prefix: String, root: BindRoot, read_only: bool) {
         let mut list = self.binds.to_vec();
-        list.push(BindMount { guest_prefix, host_root, read_only });
+        list.push(BindMount { guest_prefix, root, read_only });
         list.sort_by_key(|a| Reverse(a.guest_prefix.len()));
         let locks: Vec<RwLock<()>> = (0..list.len()).map(|_| RwLock::new(())).collect();
         self.binds = Arc::from(list);
@@ -172,6 +205,12 @@ impl BindTable {
 
     pub(crate) fn is_strict_mount_ancestor(&self, norm_path: &str) -> bool {
         !self.is_mount_root(norm_path) && self.is_mount_or_ancestor(norm_path)
+    }
+
+    /// Whether `norm_path` is in a mount that is read-only.
+    #[must_use]
+    pub fn is_read_only(&self, norm_path: &str) -> bool {
+        self.match_mount(norm_path).is_some_and(|(_, bind, _)| bind.read_only)
     }
 
     pub(crate) fn matches(&self, norm_path: &str) -> bool {
@@ -209,11 +248,9 @@ impl BindTable {
         None
     }
 
-    pub(crate) fn stat_inner(&self, norm_path: &str, b: &ResolvedBind) -> Result<KStat, Errno> {
-        if b.synthetic_dir {
-            return Ok(KStat::synthetic(hash_ino(norm_path), S_IFDIR | 0o755, 0, 0, 0));
-        }
-        let meta = self.host_fs.symlink_metadata(&b.host_path)?;
+    /// What `stat` reports for a host entry with `meta`, named `norm_path` by the guest.
+    #[must_use]
+    pub fn stat_of(norm_path: &str, meta: HostMetadata) -> KStat {
         let mode = match meta.kind {
             HostEntryKind::Dir => S_IFDIR | (meta.mode & 0o7777),
             HostEntryKind::Symlink => S_IFLNK | 0o777,
@@ -227,201 +264,27 @@ impl BindTable {
             // host file never takes the `(st_dev, st_ino)` of an overlay inode.
             st.dev = guest_dev(meta.dev);
             st.ino = meta.ino;
-            let nlink = meta.nlink.saturating_sub(self.hidden_links(meta.dev, meta.ino));
-            st.nlink = u32::try_from(nlink).unwrap_or(u32::MAX);
+            st.nlink = u32::try_from(meta.nlink).unwrap_or(u32::MAX);
         }
-        Ok(st)
+        st
+    }
+
+    pub(crate) fn stat_inner(&self, norm_path: &str, b: &ResolvedBind) -> Result<KStat, Errno> {
+        if b.synthetic_dir {
+            return Ok(KStat::synthetic(hash_ino(norm_path), S_IFDIR | 0o755, 0, 0, 0));
+        }
+        Ok(Self::stat_of(norm_path, b.metadata()?))
     }
 
     pub(crate) fn readlink_inner(&self, b: &ResolvedBind) -> Result<String, Errno> {
         if b.is_mount_root || b.synthetic_dir {
             return Err(Errno::Einval);
         }
-        Ok(self.host_fs.readlink(&b.host_path)?.to_string_lossy().into_owned())
+        let (dir, name) = b.entry()?;
+        dir.readlink(name)
     }
 
-    pub(crate) fn read_all_inner(
-        &self,
-        b: &ResolvedBind,
-    ) -> Result<(Vec<u8>, BudgetGuard), Errno> {
-        if b.synthetic_dir {
-            return Err(Errno::Eisdir);
-        }
-        let mut prev_cap = None::<u64>;
-        for _ in 0..8 {
-            let meta = self.host_fs.symlink_metadata(&b.host_path)?;
-            if meta.is_dir() {
-                return Err(Errno::Eisdir);
-            }
-            if meta.is_symlink() {
-                return Err(Errno::Eloop);
-            }
-            let cap = match prev_cap {
-                None if matches!(meta.kind, HostEntryKind::Other) && meta.len == 0 => 65_536,
-                None => meta.len,
-                Some(prev) if meta.len > prev => meta.len,
-                Some(prev) => prev.saturating_mul(2).max(4096),
-            };
-            let mut guard = self.budget.try_reserve(cap)?;
-            match self.host_fs.read_all(&b.host_path, cap) {
-                Ok(data) => {
-                    let actual = u64::try_from(data.len()).map_err(|_| Errno::Enomem)?;
-                    if actual > guard.bytes() {
-                        let extra = self.budget.try_reserve(actual.saturating_sub(guard.bytes()))?;
-                        guard.absorb(extra);
-                    } else if guard.bytes() > actual {
-                        guard.release_partial(guard.bytes().saturating_sub(actual));
-                    }
-                    return Ok((data, guard));
-                }
-                Err(Errno::Enomem) => {
-                    drop(guard);
-                    prev_cap = Some(cap);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err(Errno::Enomem)
-    }
-
-    pub(crate) fn read_at_inner(
-        &self,
-        b: &ResolvedBind,
-        offset: u64,
-        max_len: usize,
-    ) -> Result<(Vec<u8>, BudgetGuard), Errno> {
-        if b.synthetic_dir {
-            return Err(Errno::Eisdir);
-        }
-        let meta = self.host_fs.symlink_metadata(&b.host_path)?;
-        if meta.is_dir() {
-            return Err(Errno::Eisdir);
-        }
-        if meta.is_symlink() {
-            return Err(Errno::Eloop);
-        }
-        let bounded = if matches!(meta.kind, HostEntryKind::File) {
-            let rem = meta.len.saturating_sub(offset);
-            usize::try_from(rem).unwrap_or(usize::MAX).min(max_len)
-        } else {
-            max_len
-        };
-        let reserve = u64::try_from(bounded).map_err(|_| Errno::Enomem)?;
-        let mut guard = self.budget.try_reserve(reserve)?;
-        let data = self.host_fs.read_at(&b.host_path, offset, bounded)?;
-        let actual = u64::try_from(data.len()).unwrap_or(reserve);
-        if guard.bytes() > actual {
-            guard.release_partial(guard.bytes().saturating_sub(actual));
-        }
-        Ok((data, guard))
-    }
-
-    /// Opens `norm_path` with `O_CREAT`, creating it with `mode` (already masked by the
-    /// caller's umask) when it is missing: `Ok(true)` when this call created it.
-    pub(crate) fn ensure_file_inner(
-        &self,
-        norm_path: &str,
-        mode: u32,
-        truncate: bool,
-        exclusive: bool,
-    ) -> Result<bool, Errno> {
-        if exclusive {
-            if let Some(nf) = self.resolve_nofollow_inner(norm_path)? {
-                if nf.is_mount_root
-                    || nf.synthetic_dir
-                    || self.host_fs.symlink_metadata(&nf.host_path).is_ok()
-                {
-                    return Err(Errno::Eexist);
-                }
-                if nf.read_only {
-                    return Err(Errno::Erofs);
-                }
-            }
-        }
-        let b = self.resolve_following_inner(norm_path)?.ok_or(Errno::Enoent)?;
-        if b.synthetic_dir {
-            return if exclusive { Err(Errno::Eexist) } else { Err(Errno::Eisdir) };
-        }
-        let check_rw = || (!b.read_only).then_some(()).ok_or(Errno::Erofs);
-        match self.host_fs.symlink_metadata(&b.host_path) {
-            Ok(meta) if meta.is_dir() => Err(Errno::Eisdir),
-            Ok(meta) if meta.is_symlink() => Err(Errno::Eloop),
-            Ok(_) if exclusive => Err(Errno::Eexist),
-            Ok(_) if truncate => check_rw().and_then(|()| self.host_fs.create_empty(&b.host_path)).map(|()| false),
-            Ok(_) => Ok(false),
-            Err(Errno::Enoent) => {
-                check_rw()?;
-                match self.host_fs.create_file(&b.host_path, host_mode(mode, false)) {
-                    Ok(()) => Ok(true),
-                    // Another creator won the race: an ordinary open of what it made.
-                    Err(Errno::Eexist) if !exclusive && truncate => self.host_fs.create_empty(&b.host_path).map(|()| false),
-                    Err(Errno::Eexist) if !exclusive => Ok(false),
-                    Err(err) => Err(err),
-                }
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    pub(crate) fn write_at_inner(
-        &self,
-        b: &ResolvedBind,
-        offset: u64,
-        data: &[u8],
-        append: bool,
-        limit: u64,
-    ) -> Result<(usize, u64), Errno> {
-        if b.synthetic_dir {
-            return Err(Errno::Eisdir);
-        }
-        if b.read_only {
-            return Err(Errno::Erofs);
-        }
-        let stripe = usize::try_from(hash_ino(&b.host_path.to_string_lossy())).unwrap_or(0) & 15;
-        let _append_guard = if append {
-            self.append_locks
-                .get(stripe)
-                .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner))
-        } else {
-            None
-        };
-        let data_len = u64::try_from(data.len()).map_err(|_| Errno::Efbig)?;
-        let cur_len = match self.host_fs.symlink_metadata(&b.host_path) {
-            Ok(meta) if meta.is_dir() => return Err(Errno::Eisdir),
-            Ok(meta) if meta.is_symlink() => return Err(Errno::Eloop),
-            Ok(meta) => meta.len,
-            Err(Errno::Enoent) => 0,
-            Err(err) => return Err(err),
-        };
-        let pos = if append { cur_len } else { offset };
-        if pos.checked_add(data_len).ok_or(Errno::Efbig)? > limit {
-            return Err(Errno::Enospc);
-        }
-        self.host_fs.write_at(&b.host_path, offset, data, append, limit)
-    }
-
-    pub(crate) fn truncate_inner(&self, b: &ResolvedBind, length: u64) -> Result<(), Errno> {
-        if b.synthetic_dir {
-            return Err(Errno::Eisdir);
-        }
-        if b.read_only {
-            return Err(Errno::Erofs);
-        }
-        let meta = self.host_fs.symlink_metadata(&b.host_path)?;
-        if meta.is_dir() {
-            return Err(Errno::Eisdir);
-        }
-        if meta.is_symlink() {
-            return Err(Errno::Eloop);
-        }
-        self.host_fs.truncate(&b.host_path, length)
-    }
-
-    pub(super) fn validate_symlink_target(
-        &self,
-        target: &str,
-        _b: &ResolvedBind,
-    ) -> Result<(), Errno> {
+    pub(super) fn validate_symlink_target(target: &str) -> Result<(), Errno> {
         if target.is_empty() {
             return Err(Errno::Enoent);
         }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, BindMount, Console, NetworkConfig, OsConfig, PAGE_SIZE, TargetHeader,
+    Arg, BaseImage, Mount, Console, NetworkConfig, OsConfig, PAGE_SIZE, TargetHeader,
     VmInputEvent, WasmProg, decode_i64s, linux, new_host, run_wasm, run_wasm_with_env, start_os,
     strs, test_runtime,
 };
@@ -243,11 +243,7 @@ fn a_shared_file_mapping_is_written_back_even_with_prot_none() {
             let _ = p.record_sys("SYS_munmap", &[Arg::LocalI64(m), pages(1)]);
         }
     }
-    let binds = vec![BindMount {
-        guest_prefix: "/mnt".to_string(),
-        host_root: root.clone(),
-        read_only: false,
-    }];
+    let binds = vec![Mount::host_path("/mnt", root.clone(), false)];
     let out = run_wasm_with_env(
         &p.finish(),
         BaseImage::new(),

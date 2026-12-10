@@ -14,7 +14,7 @@ use crate::budget::BudgetGuard;
 use crate::event::{EpollInstance, WaitQueue};
 use crate::state::KernelState;
 use crate::tty::pty::{PTY_HUNG_UP_EVENTS, PtyPair};
-use crate::vfs::{CharDevice, DentryId, DirCursorState, Ino, Vfs, pts_stat};
+use crate::vfs::{CharDevice, DentryId, DirCursorState, HostNode, Ino, Vfs, pts_stat};
 
 const SYNTHETIC_MTIME_SEC: i64 = 1_700_000_000;
 
@@ -148,7 +148,7 @@ pub fn proc_fd_links(
     open_files: &BTreeMap<u64, OpenFileDesc>,
     fds: &BTreeMap<i32, FdEntry>,
 ) -> Vec<(i32, String)> {
-    let link = |e: &FdEntry| open_files.get(&e.ofd_id).map(|o| o.kind.proc_link(vfs));
+    let link = |e: &FdEntry| open_files.get(&e.ofd_id).map(|o| o.proc_link(vfs));
     fds.iter()
         .map(|(&fd, e)| (fd, link(e).unwrap_or_else(|| format!("anon_inode:[{fd}]"))))
         .collect()
@@ -166,6 +166,24 @@ pub struct OpenFileDesc {
     /// The inode of a bind-mounted file when it was opened (0 if not known), so
     /// `/proc/<pid>/fdinfo` can name it without asking the host.
     pub ino: u64,
+    /// The host file or directory a description of a bind-mounted object holds: what its
+    /// reads, writes, `fstat` and mappings act on, whatever became of the name it was opened
+    /// by (`docs/arch.md` §12.5). `None` for everything else, and for the few bind-mounted
+    /// descriptions that only name a path (`O_PATH` of what the host will not open, a
+    /// directory made up above a nested mount point).
+    pub host: Option<HostNode>,
+    /// The name the bind-mounted object was opened by has been removed.
+    pub unlinked: bool,
+}
+
+impl OpenFileDesc {
+    /// [`OpenFileKind::proc_link`], with `" (deleted)"` for a bind-mounted file whose name
+    /// is gone.
+    #[must_use]
+    pub fn proc_link(&self, vfs: &Vfs) -> String {
+        let link = self.kind.proc_link(vfs);
+        if self.unlinked { format!("{link} (deleted)") } else { link }
+    }
 }
 
 /// Per-process file descriptor table slot.

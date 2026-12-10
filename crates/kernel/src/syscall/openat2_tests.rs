@@ -14,6 +14,7 @@ use super::fs::{sys_mkdirat, sys_openat, sys_openat2, sys_symlinkat};
 use super::io::{sys_close, sys_read, sys_write};
 use super::{SyscallHarness, SyscallOutcome};
 use crate::mem::GuestMem;
+use crate::vfs::MemHostFs;
 
 const B: u64 = RESOLVE_BENEATH;
 
@@ -189,26 +190,20 @@ fn no_xdev_refuses_to_cross_a_mount() {
 
 #[test]
 fn resolve_flags_hold_inside_and_between_host_bind_mounts() {
-    let dir = std::env::temp_dir().join(format!("wasmos-openat2-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let ok = std::fs::create_dir_all(dir.join("w/actual")).is_ok()
-        && std::fs::create_dir_all(dir.join("w/sub")).is_ok()
-        && std::fs::write(dir.join("w/actual/file"), "payload").is_ok()
-        && std::fs::write(dir.join("w/sub/s"), "nested").is_ok()
-        && std::fs::write(dir.join("outside"), "secret").is_ok();
-    assert!(ok);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink as ln;
-        let links = [
-            ("actual", "w/alias"), ("../actual", "w/actual/up"), ("../outside", "w/escape"),
-            ("/actual/file", "w/absolute"), ("../newout", "w/dangling"),
-        ];
-        assert!(links.iter().all(|(t, l)| ln(t, dir.join(l)).is_ok()));
-    }
+    let host = MemHostFs::new();
+    let files = [("w/actual/file", "payload"), ("w/sub/s", "nested"), ("outside", "secret")];
+    assert!(files.iter().all(|(path, text)| host.write(path, text.as_bytes()).is_ok()));
+    let links = [
+        ("actual", "w/alias"), ("../actual", "w/actual/up"), ("../outside", "w/escape"),
+        ("/actual/file", "w/absolute"), ("../newout", "w/dangling"),
+    ];
+    assert!(links.iter().all(|(target, link)| host.symlink(target, link).is_ok()));
+    let (Ok(w_dir), Ok(sub_dir)) = (host.dir("w"), host.dir("w/sub")) else {
+        panic!("the mounted directories exist");
+    };
     let mut h = SyscallHarness::new();
-    h.kernel.vfs.add_bind_mount("/w", dir.join("w"), false);
-    h.kernel.vfs.add_bind_mount("/w/sub", dir.join("w/sub"), true);
+    h.kernel.vfs.add_bind_dir("/w", w_dir, false);
+    h.kernel.vfs.add_bind_dir("/w/sub", sub_dir, true);
     let w = open(&mut h, "/w", O_RDONLY | O_DIRECTORY);
     for path in ["actual/file", "alias/file", "actual/up/file", "alias/../actual/file"] {
         assert_eq!(read_via(&mut h, w, path, B | RESOLVE_NO_MAGICLINKS).as_deref(), Ok("payload"), "{path}");
@@ -218,7 +213,7 @@ fn resolve_flags_hold_inside_and_between_host_bind_mounts() {
     }
     assert_eq!(openat2(&mut h, w, "dangling", O_CREAT | O_WRONLY, B), Err(Errno::Exdev));
     assert!(openat2(&mut h, w, "actual/new", O_CREAT | O_WRONLY, B).is_ok());
-    assert!(dir.join("w/actual/new").exists() && !dir.join("newout").exists());
+    assert!(host.exists("w/actual/new") && !host.exists("newout"));
 
     assert_eq!(read_via(&mut h, w, "absolute", RESOLVE_IN_ROOT).as_deref(), Ok("payload"));
     assert_eq!(read_via(&mut h, w, "../actual/file", RESOLVE_IN_ROOT).as_deref(), Ok("payload"));
@@ -232,5 +227,4 @@ fn resolve_flags_hold_inside_and_between_host_bind_mounts() {
     assert_eq!(read_via(&mut h, sub, "../actual/file", RESOLVE_NO_XDEV), Err(Errno::Exdev));
     assert_eq!(read_via(&mut h, sub, "../actual/file", B), Err(Errno::Exdev));
     assert_eq!(read_via(&mut h, sub, "s", B | RESOLVE_NO_XDEV).as_deref(), Ok("nested"));
-    let _ = std::fs::remove_dir_all(&dir);
 }

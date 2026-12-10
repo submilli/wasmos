@@ -190,11 +190,11 @@ pub(super) fn open_resolve(
             ctx.kernel.clear_fs_async_tid(ctx.tid);
             return SyscallOutcome::err(e);
         }
-        AsyncFsStep::Ready(Ok(HostFsResult::OpenBind { norm_path, ino, created, .. })) => {
+        AsyncFsStep::Ready(Ok(HostFsResult::OpenBind { norm_path, ino, created, node, .. })) => {
             let path = norm_path.clone();
             let out = finish_open_kind(ctx, OpenFileKind::vfs_path(norm_path), flags, cloexec);
             if let SyscallOutcome::Done(fd) = out {
-                ctx.kernel.note_open_ino(i32::try_from(fd).unwrap_or(-1), ino);
+                ctx.kernel.note_open_host(i32::try_from(fd).unwrap_or(-1), ino, node);
                 report_open(ctx.kernel, &path, created, flags, fd);
             }
             return out;

@@ -28,7 +28,8 @@ pub use wasmos_abi::{kernel_block, Errno, TargetHeader, DYN_BASE, PAGE_SIZE};
 pub use wasmos_kernel::entropy::DeterministicEntropy;
 pub use wasmos_kernel::net::{NetworkConfig, NetworkMode, PortMapping};
 pub use wasmos_kernel::tty::WinSize;
-pub use wasmos_kernel::vfs::{BaseImage, BindMount};
+pub use wasmos_kernel::vfs::BaseImage;
+pub use wasmos_vm::Mount;
 pub use wasmos_vm::{
     Console, Host, KernelError, Os, OsConfig, OsHandle, OsState, RunOutput, VmInputEvent,
 };

@@ -19,13 +19,15 @@ use crate::mm::{
     MmChargeError, MremapPlan, MremapRequest, VmaBacking, bytes_to_pages_checked,
     extract_munmap_bind_flushes, next_msync_bind_chunk,
 };
-use crate::vfs::HostFsResult;
+use crate::vfs::{HostFileRef, HostFsResult};
 
 pub(super) struct MmapFileLoaded {
     pub ofd_id: u64,
     pub ino: Option<u64>,
     pub path: String,
     pub file_writable: bool,
+    /// The host file the descriptor holds, for a file on a bind mount.
+    pub host: Option<HostFileRef>,
     pub bytes: Vec<u8>,
     pub guard_opt: Option<BudgetGuard>,
 }
@@ -82,6 +84,7 @@ pub(super) fn resolve_mmap_file_backing(
                 ino: Some(ino),
                 path,
                 file_writable: acc == O_RDWR,
+                host: None,
                 bytes,
                 guard_opt,
             })
@@ -117,6 +120,7 @@ pub(super) fn resolve_mmap_file_backing(
                 ino: None,
                 path,
                 file_writable: acc == O_RDWR,
+                host: ctx.kernel.ofd_host_file(ofd_id).map(HostFileRef),
                 bytes,
                 guard_opt,
             })

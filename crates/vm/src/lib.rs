@@ -25,6 +25,7 @@ pub mod fault;
 pub(crate) mod guest_mem;
 pub mod host;
 mod host_caps;
+pub mod host_fs;
 mod host_config;
 pub mod host_limits;
 pub mod inspect;
@@ -73,6 +74,7 @@ pub use host::{
     DEFAULT_FIBER_STACK_SIZE, Host, HostConfig, MIN_FIBER_STACK_SIZE, default_worker_count,
 };
 pub use host_caps::{HostClock, HostEntropy};
+pub use host_fs::{Mount, MountSource, open_mount};
 pub use host_limits::{
     HOST_MAPPINGS_RESERVED, MappingShortfall, host_mapping_shortfall, mapping_shortfall,
     mapping_shortfall_with_vma_cap,
