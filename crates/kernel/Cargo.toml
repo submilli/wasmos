@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 wasmos-abi = { path = "../abi" }
-tokio = { version = "1.52", features = ["rt", "sync", "time", "macros", "io-util", "net"] }
+tokio = { version = "1.52", features = ["rt", "sync", "time", "macros"] }
 
 [lints]
 workspace = true

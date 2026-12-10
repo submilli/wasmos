@@ -22,7 +22,7 @@ fn active_listener_rejects_duplicate_bind_even_with_reuseaddr() {
         Ok(())
     );
     assert!(net.bind_socket(s1, addr).is_ok());
-    assert_eq!(net.listen_socket(s1), Ok(()));
+    assert_eq!(net.listen_socket(s1, 16), Ok(()));
     let bound_res = net.getsockname(s1);
     assert!(bound_res.is_ok(), "getsockname failed: {bound_res:?}");
     let Ok((_, bound1)) = bound_res else { return };
@@ -38,7 +38,7 @@ fn active_listener_rejects_duplicate_bind_even_with_reuseaddr() {
 
     assert!(net.close_socket(s1).is_empty());
     assert!(net.bind_socket(s2, bound1).is_ok());
-    assert_eq!(net.listen_socket(s2), Ok(()));
+    assert_eq!(net.listen_socket(s2, 16), Ok(()));
 }
 
 #[test]

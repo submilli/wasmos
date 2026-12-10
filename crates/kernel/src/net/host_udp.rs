@@ -1,151 +1,91 @@
-//! Readiness-only host UDP socket (`fdnotifier` + direct `try_send_to`/`try_recv_from`)
-//! and unified [`DatagramSocket`] transport (in-Store loopback/Unix + optional host UDP).
+//! A UDP socket of the host behind a guest datagram socket: a [`HostUdpSocket`] the OS's
+//! [`HostNet`] bound, read and written without waiting, with a task that reports when a
+//! datagram has arrived.
+//!
+//! A socket the guest only sends from takes back datagrams only from sources the policy lets
+//! it send to; anything else is dropped as it is read, as a firewall that tracks nothing
+//! would. A socket bound where the embedder published a port, or where the policy let the
+//! guest bind, takes datagrams from anyone (`docs/arch.md` §12.6).
 
-use std::io;
+#![forbid(unsafe_code)]
+
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use tokio::io::Interest;
-use tokio::net::UdpSocket;
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{
-    AF_INET, AF_INET6, AF_UNIX, EPOLLRDNORM, EPOLLWRNORM, POLLIN, POLLOUT, POLLPRI,
-};
+use wasmos_abi::linux::{EPOLLRDNORM, POLLIN, POLLPRI};
 
-use crate::budget::MemoryBudget;
+use crate::budget::{BudgetGuard, MemoryBudget};
 use crate::event::WaitQueue;
 
-use super::SocketRecvOutcome;
-use super::addr::{
-    GuestSockAddr, NetworkConfig, NetworkMode, io_err_to_errno, normalize_dual_stack_target,
-};
-use super::provider::HostNetProvider;
-use super::in_store::{InStoreDgramQueue, InStoreRegistry};
+use super::host_net::{HostNet, HostUdpSocket};
+use super::host_notify::{HOST_SOCKET_CHARGE, spawn_udp_notifier};
 use super::tasks::{ARM_READ, NotifierArm, SocketTaskHandle, SocketTaskRegistry};
 
-fn try_io_udp_recv(
-    sock: &UdpSocket,
-    ctrl: &std::net::UdpSocket,
-    buf: &mut [u8],
-    peek: bool,
-) -> io::Result<(usize, SocketAddr)> {
-    let mut ran = false;
-    let res = sock.try_io(Interest::READABLE, || {
-        ran = true;
-        if peek {
-            ctrl.peek_from(buf)
-        } else {
-            ctrl.recv_from(buf)
-        }
-    });
-    if ran {
-        res
-    } else if peek {
-        ctrl.peek_from(buf)
-    } else {
-        ctrl.recv_from(buf)
+/// Most datagrams one call drops for their source before it lets go of the kernel lock.
+const MAX_DROPS_PER_CALL: usize = 64;
+
+/// The largest UDP payload.
+const MAX_DATAGRAM: usize = 65_536;
+
+/// What a host socket is made with: the capability, who owns its task, and what pays for it.
+pub(super) struct HostSockEnv<'a> {
+    pub(super) host_net: &'a dyn HostNet,
+    pub(super) tasks: &'a SocketTaskRegistry,
+    pub(super) budget: &'a Arc<MemoryBudget>,
+}
+
+impl HostSockEnv<'_> {
+    /// Charges one host socket to the OS, before the host is asked for it.
+    pub(super) fn charge(&self) -> Result<BudgetGuard, Errno> {
+        self.budget.try_reserve(HOST_SOCKET_CHARGE).map_err(|_| Errno::Enobufs)
     }
 }
 
-pub(super) struct HostUdpSocket {
-    sock: Arc<UdpSocket>,
-    ctrl: Arc<std::net::UdpSocket>,
-    local_addr: SocketAddr,
+pub(super) struct HostUdp {
+    sock: Arc<dyn HostUdpSocket>,
+    pub(super) local_addr: SocketAddr,
     arm: Arc<NotifierArm>,
+    /// Takes datagrams from any source.
+    open: bool,
     _read_task: SocketTaskHandle,
+    _charge: BudgetGuard,
 }
 
-impl HostUdpSocket {
+impl HostUdp {
     pub(super) fn bind_new(
-        provider: &dyn HostNetProvider,
+        env: &HostSockEnv<'_>,
         bind_addr: SocketAddr,
+        open: bool,
         wq: WaitQueue,
-        tasks: &SocketTaskRegistry,
     ) -> Result<Self, Errno> {
-        let std_sock = provider.bind_udp(bind_addr)?;
-        let local_addr = std_sock.local_addr().unwrap_or(bind_addr);
-        let ctrl = Arc::new(std_sock.try_clone().map_err(|e| io_err_to_errno(&e))?);
-        let sock = Arc::new(UdpSocket::from_std(std_sock).map_err(|e| io_err_to_errno(&e))?);
+        let charge = env.charge()?;
+        let sock = env.host_net.bind_udp(bind_addr)?;
+        let local_addr = sock.local_addr().unwrap_or(bind_addr);
         let arm = Arc::new(NotifierArm::new(0));
-
-        let s = Arc::clone(&sock);
-        let arm_task = Arc::clone(&arm);
-        let read_task = tasks
-            .spawn(async move {
-                loop {
-                    let arm_fut = arm_task.notify_handle().notified();
-                    tokio::pin!(arm_fut);
-                    arm_fut.as_mut().enable();
-
-                    if (arm_task.load() & ARM_READ) == 0 {
-                        arm_fut.await;
-                        continue;
-                    }
-                    if s.ready(Interest::READABLE | Interest::ERROR).await.is_err() {
-                        break;
-                    }
-                    arm_task.disarm(ARM_READ);
-                    wq.notify(POLLIN | EPOLLRDNORM);
-                }
-            })
-            .ok_or(Errno::Eio)?;
-
-        Ok(Self {
-            sock,
-            ctrl,
-            local_addr,
-            arm,
-            _read_task: read_task,
-        })
+        let read_task = spawn_udp_notifier(Arc::clone(&sock), Arc::clone(&arm), wq, env.tasks)?;
+        Ok(Self { sock, local_addr, arm, open, _read_task: read_task, _charge: charge })
     }
 
-    pub(super) fn bind_for_guest_port(
-        provider: &dyn HostNetProvider,
-        config: &NetworkConfig,
-        sa: &mut SocketAddr,
-        wq: &WaitQueue,
-        tasks: &SocketTaskRegistry,
-    ) -> Result<Option<Self>, Errno> {
-        let port = sa.port();
-        if config.mode == NetworkMode::Host {
-            let host_udp = Self::bind_new(provider, *sa, wq.clone(), tasks)?;
-            sa.set_port(host_udp.local_addr.port());
-            return Ok(Some(host_udp));
-        }
-        if config.mode == NetworkMode::Bridge {
-            let mut bound = None;
-            for pm in &config.published_ports {
-                if pm.udp && pm.guest_port == port {
-                    let host_bind = SocketAddr::new(pm.host_ip, pm.host_port);
-                    bound = Some(Self::bind_new(provider, host_bind, wq.clone(), tasks)?);
-                }
-            }
-            return Ok(bound);
-        }
-        Ok(None)
-    }
-
+    /// Sends `data` to `target`, from a socket bound to any free port if there is none yet.
     pub(super) fn send_or_lazy_bind(
         slot: &mut Option<Self>,
-        provider: &dyn HostNetProvider,
+        env: &HostSockEnv<'_>,
         data: &[u8],
         target: SocketAddr,
         wq: WaitQueue,
-        tasks: &SocketTaskRegistry,
     ) -> Result<Option<usize>, Errno> {
         if slot.is_none() {
-            let bind_family = match target {
-                SocketAddr::V6(_) => {
-                    SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
-                }
+            let any = match target {
+                SocketAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
                 SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
             };
-            *slot = Some(Self::bind_new(provider, bind_family, wq, tasks)?);
+            *slot = Some(Self::bind_new(env, any, false, wq)?);
         }
         let Some(hu) = slot.as_ref() else {
             return Err(Errno::Eio);
         };
-        match hu.try_send_to(data, target) {
+        match hu.sock.try_send_to(data, target) {
             Ok(n) => Ok(Some(n)),
             Err(Errno::Eagain) => Ok(None),
             Err(e) => Err(e),
@@ -159,281 +99,69 @@ impl HostUdpSocket {
     }
 
     pub(super) fn take_so_error(&self) -> i32 {
-        self.ctrl
-            .take_error()
-            .ok()
-            .flatten()
-            .map_or(0, |e| io_err_to_errno(&e) as i32)
+        self.sock.take_error().map_or(0, |e| e as i32)
     }
 
-    pub(super) fn has_readable_packet(&self) -> bool {
+    /// Takes a datagram this socket may not have off the head of the host's queue.
+    fn discard_head(&self) {
+        let mut sink = [0_u8; 1];
+        let _ = self.sock.try_recv_from(&mut sink, false);
+    }
+
+    /// Whether a datagram the guest may have is waiting, dropping the ones before it that it
+    /// may not.
+    pub(super) fn has_readable_packet(&self, admit: &dyn Fn(SocketAddr) -> bool) -> bool {
         let mut probe = [0_u8; 1];
-        match try_io_udp_recv(&self.sock, &self.ctrl, &mut probe, true) {
-            Ok(_) => true,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
-            Err(_) => true,
+        for _ in 0..MAX_DROPS_PER_CALL {
+            match self.sock.try_recv_from(&mut probe, true) {
+                Ok((_, src)) if self.open || admit(src) => return true,
+                Ok(_) => self.discard_head(),
+                Err(Errno::Eagain) => return false,
+                Err(_) => return true,
+            }
         }
+        self.arm.arm(ARM_READ);
+        false
     }
 
-    pub(super) fn readable_len(&self) -> usize {
+    pub(super) fn readable_len(&self, admit: &dyn Fn(SocketAddr) -> bool) -> usize {
+        if !self.has_readable_packet(admit) {
+            return 0;
+        }
         let mut buf = [0_u8; 8192];
-        self.ctrl.peek_from(&mut buf).map_or(0, |(n, _)| n)
+        self.sock.try_recv_from(&mut buf, true).map_or(0, |(n, _)| n)
     }
 
+    /// The next datagram the guest may have: its first `max_len` bytes, its source, and
+    /// whether it was longer. `admit` says whether a source may send to a socket that is not
+    /// open to all.
     pub(super) fn try_recv_from(
         &self,
         max_len: usize,
         peek: bool,
+        admit: &dyn Fn(SocketAddr) -> bool,
     ) -> Result<Option<(Vec<u8>, SocketAddr, bool)>, Errno> {
-        let mut buf = vec![0_u8; 65_536];
-        match try_io_udp_recv(&self.sock, &self.ctrl, &mut buf, peek) {
-            Ok((n, src)) => {
-                let truncated = n > max_len;
-                buf.truncate(n.min(max_len));
-                Ok(Some((buf, src, truncated)))
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                self.arm.arm(ARM_READ);
-                Ok(None)
-            }
-            Err(e) => Err(io_err_to_errno(&e)),
-        }
-    }
-
-    pub(super) fn try_send_to(&self, data: &[u8], dst: SocketAddr) -> Result<usize, Errno> {
-        self.sock
-            .try_send_to(data, dst)
-            .map_err(|e| io_err_to_errno(&e))
-    }
-}
-
-/// Borrowed subsystem environment passed into [`DatagramSocket`] operations.
-pub(super) struct DgramEnv<'a> {
-    pub(super) in_store: &'a mut InStoreRegistry,
-    pub(super) budget: &'a Arc<MemoryBudget>,
-    pub(super) config: &'a NetworkConfig,
-    pub(super) host_net: &'a dyn HostNetProvider,
-    pub(super) tasks: &'a SocketTaskRegistry,
-}
-
-/// Unified `SOCK_DGRAM` state combining in-Store `AF_UNIX`/loopback queue and optional host UDP.
-pub(super) struct DatagramSocket {
-    loopback_rx: Arc<Mutex<InStoreDgramQueue>>,
-    host_udp: Option<HostUdpSocket>,
-    peer: Option<GuestSockAddr>,
-}
-
-impl DatagramSocket {
-    pub(super) fn new(wq: WaitQueue) -> Self {
-        Self {
-            loopback_rx: InStoreDgramQueue::new_shared(wq),
-            host_udp: None,
-            peer: None,
-        }
-    }
-
-    pub(super) const fn has_host_udp(&self) -> bool {
-        self.host_udp.is_some()
-    }
-
-    pub(super) fn new_unix_pair(
-        id_a: u64,
-        id_b: u64,
-        wq_a: WaitQueue,
-        wq_b: WaitQueue,
-        in_store: &mut InStoreRegistry,
-    ) -> ((GuestSockAddr, Self), (GuestSockAddr, Self)) {
-        let addr_a = GuestSockAddr::UnixAbstract(format!("socketpair:{id_a}").into_bytes());
-        let addr_b = GuestSockAddr::UnixAbstract(format!("socketpair:{id_b}").into_bytes());
-        let qa = InStoreDgramQueue::new_shared(wq_a);
-        let qb = InStoreDgramQueue::new_shared(wq_b);
-        in_store.register_unix_dgram(addr_a.clone(), Arc::clone(&qa));
-        in_store.register_unix_dgram(addr_b.clone(), Arc::clone(&qb));
-        let da = Self {
-            loopback_rx: qa,
-            host_udp: None,
-            peer: Some(addr_b.clone()),
-        };
-        let db = Self {
-            loopback_rx: qb,
-            host_udp: None,
-            peer: Some(addr_a.clone()),
-        };
-        ((addr_a, da), (addr_b, db))
-    }
-
-    pub(super) fn bind(
-        &mut self,
-        dom: u16,
-        addr: GuestSockAddr,
-        wq: &WaitQueue,
-        env: &mut DgramEnv<'_>,
-    ) -> Result<(Option<GuestSockAddr>, Option<String>), Errno> {
-        match addr {
-            GuestSockAddr::UnixUnnamed => Ok((None, None)),
-            GuestSockAddr::Netlink { .. } => Err(Errno::Eafnosupport),
-            GuestSockAddr::UnixPath(ref p) => {
-                if dom != AF_UNIX {
-                    return Err(Errno::Einval);
+        let mut buf = vec![0_u8; MAX_DATAGRAM];
+        for _ in 0..MAX_DROPS_PER_CALL {
+            match self.sock.try_recv_from(&mut buf, peek) {
+                Ok((n, src)) if self.open || admit(src) => {
+                    let truncated = n > max_len;
+                    buf.truncate(n.min(max_len));
+                    return Ok(Some((buf, src, truncated)));
                 }
-                let vfs = p.clone();
-                env.in_store
-                    .register_unix_dgram(addr.clone(), Arc::clone(&self.loopback_rx));
-                Ok((Some(addr), Some(vfs)))
-            }
-            GuestSockAddr::UnixAbstract(_) => {
-                if dom != AF_UNIX {
-                    return Err(Errno::Einval);
+                // Dropped. A peek left it at the head, so it has to be taken off.
+                Ok(_) if peek => self.discard_head(),
+                Ok(_) => {}
+                Err(Errno::Eagain) => {
+                    self.arm.arm(ARM_READ);
+                    return Ok(None);
                 }
-                env.in_store.check_unix_abstract_free(&addr)?;
-                env.in_store
-                    .register_unix_dgram(addr.clone(), Arc::clone(&self.loopback_rx));
-                Ok((Some(addr), None))
-            }
-            GuestSockAddr::Inet(sa) => {
-                if !matches!(dom, AF_INET | AF_INET6) {
-                    return Err(Errno::Einval);
-                }
-                let bound = self.bind_inet(sa, wq, env)?;
-                Ok((Some(bound), None))
+                Err(e) => return Err(e),
             }
         }
-    }
-
-    fn bind_inet(
-        &mut self,
-        mut sa: SocketAddr,
-        wq: &WaitQueue,
-        env: &mut DgramEnv<'_>,
-    ) -> Result<GuestSockAddr, Errno> {
-        if sa.port() == 0 && env.config.mode != NetworkMode::Host {
-            sa.set_port(env.in_store.alloc_ephemeral_port());
-        }
-        if let Some(hu) =
-            HostUdpSocket::bind_for_guest_port(env.host_net, env.config, &mut sa, wq, env.tasks)?
-        {
-            self.host_udp = Some(hu);
-        }
-        if sa.port() == 0 {
-            sa.set_port(env.in_store.alloc_ephemeral_port());
-        }
-        env.in_store
-            .register_inet_udp(sa.port(), Arc::clone(&self.loopback_rx));
-        Ok(GuestSockAddr::Inet(sa))
-    }
-
-    pub(super) fn peer(&self) -> Option<&GuestSockAddr> {
-        self.peer.as_ref()
-    }
-
-    pub(super) fn set_peer(&mut self, peer: GuestSockAddr) {
-        self.peer = Some(peer);
-    }
-
-    pub(super) fn send(
-        &mut self,
-        (dom, ipv6_v6only, wq): (u16, bool, WaitQueue),
-        bound_addr: &mut Option<GuestSockAddr>,
-        data: &[u8],
-        dest_opt: Option<GuestSockAddr>,
-        rights_ofds: Vec<u64>,
-        env: &mut DgramEnv<'_>,
-    ) -> Result<Option<usize>, Errno> {
-        let target = dest_opt
-            .or_else(|| self.peer.clone())
-            .ok_or(Errno::Edestaddrreq)?;
-        if bound_addr.is_none() && matches!(dom, AF_INET | AF_INET6) {
-            let p = env.in_store.alloc_ephemeral_port();
-            let GuestSockAddr::Inet(unspec) = GuestSockAddr::unspecified_for_domain(dom, p) else {
-                return Err(Errno::Einval);
-            };
-            *bound_addr = Some(self.bind_inet(unspec, &wq, env)?);
-        }
-        let sender = bound_addr.clone().unwrap_or(GuestSockAddr::UnixUnnamed);
-
-        match target {
-            GuestSockAddr::UnixPath(_) | GuestSockAddr::UnixAbstract(_) => env
-                .in_store
-                .send_unix_dgram(env.budget, &target, sender, data, rights_ofds),
-            GuestSockAddr::Inet(raw_sa) => {
-                let sa = normalize_dual_stack_target(raw_sa, ipv6_v6only);
-                if env.config.routes_in_store_loopback(sa) {
-                    let _ = env
-                        .in_store
-                        .send_loopback_udp(env.budget, sa, sender, data)?;
-                    return Ok(Some(data.len()));
-                }
-                if !env.config.mode.allows_external() {
-                    return Err(Errno::Eacces);
-                }
-                HostUdpSocket::send_or_lazy_bind(
-                    &mut self.host_udp,
-                    env.host_net,
-                    data,
-                    sa,
-                    wq,
-                    env.tasks,
-                )
-            }
-            GuestSockAddr::UnixUnnamed | GuestSockAddr::Netlink { .. } => Err(Errno::Einval),
-        }
-    }
-
-    pub(super) fn try_recv(&self, max_len: usize, peek: bool) -> Result<SocketRecvOutcome, Errno> {
-        if let Some(pkt) = InStoreDgramQueue::try_recv(&self.loopback_rx, max_len, peek) {
-            return Ok(Some(pkt));
-        }
-        if let Some(hu) = &self.host_udp {
-            if let Some((bytes, src, truncated)) = hu.try_recv_from(max_len, peek)? {
-                return Ok(Some((
-                    bytes,
-                    Some(GuestSockAddr::Inet(src)),
-                    Vec::new(),
-                    truncated,
-                )));
-            }
-        }
+        // More may be waiting: the notifier finds the socket readable and wakes the reader
+        // again.
+        self.arm.arm(ARM_READ);
         Ok(None)
-    }
-
-    pub(super) fn arm_interest(&self, mask: u32) {
-        if let Some(hu) = &self.host_udp {
-            hu.arm_interest(mask);
-        }
-    }
-
-    pub(super) fn take_so_error(&self) -> i32 {
-        self.host_udp
-            .as_ref()
-            .map_or(0, HostUdpSocket::take_so_error)
-    }
-
-    pub(super) fn poll_events(&self) -> u32 {
-        let mut ev = POLLOUT | EPOLLWRNORM;
-        if InStoreDgramQueue::has_packets(&self.loopback_rx)
-            || self
-                .host_udp
-                .as_ref()
-                .is_some_and(HostUdpSocket::has_readable_packet)
-        {
-            ev |= POLLIN | EPOLLRDNORM;
-        }
-        ev
-    }
-
-    pub(super) fn readable_len(&self) -> usize {
-        let lo_len = InStoreDgramQueue::readable_len(&self.loopback_rx);
-        if lo_len > 0 {
-            lo_len
-        } else {
-            self.host_udp
-                .as_ref()
-                .map_or(0, HostUdpSocket::readable_len)
-        }
-    }
-
-    pub(super) fn close(mut self) -> Vec<u64> {
-        drop(self.host_udp.take());
-        InStoreDgramQueue::drain_orphaned_rights(&self.loopback_rx)
     }
 }

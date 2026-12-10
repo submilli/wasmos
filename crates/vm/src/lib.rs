@@ -26,6 +26,7 @@ pub(crate) mod guest_mem;
 pub mod host;
 mod host_caps;
 pub mod host_fs;
+pub mod host_net;
 mod host_config;
 pub mod host_limits;
 pub mod inspect;
@@ -75,6 +76,7 @@ pub use host::{
 };
 pub use host_caps::{HostClock, HostEntropy};
 pub use host_fs::{Mount, MountSource, open_mount};
+pub use host_net::TokioHostNet;
 pub use host_limits::{
     HOST_MAPPINGS_RESERVED, MappingShortfall, host_mapping_shortfall, mapping_shortfall,
     mapping_shortfall_with_vma_cap,
@@ -100,6 +102,10 @@ pub use wasmos_kernel::entropy::{DeterministicEntropy, Entropy};
 pub use wasmos_kernel::fork_policy::{
     ForkClass, ForkRefusalLog, ForkRefusalReason, ForkRefusalRecord, LoadedModuleForkInfo,
     MAX_FORK_REFUSALS_PER_OS, ProcessForkInfo,
+};
+pub use wasmos_kernel::net::{
+    HostNet, IpNet, NetDirection, NetNamespace, NetPolicy, NetProto, NetRule, NetTarget, NetworkConfig,
+    PortMapping,
 };
 pub use wasmos_kernel::oom::{OomConsumer, OomDiagnosis, OomPolicy};
 pub use wasmos_kernel::state::DEFAULT_PIDS_MAX;

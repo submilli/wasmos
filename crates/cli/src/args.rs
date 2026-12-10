@@ -73,9 +73,19 @@ pub(crate) struct RunArgs {
     /// Pull image policy (`missing`, `always`, `never`).
     #[arg(long = "pull", default_value = "missing")]
     pub(crate) pull_policy: String,
-    /// Network mode (`bridge`, `host`, `none`).
+    /// Network mode: `bridge` reaches everything outside this host, `none` nothing, `host`
+    /// shares the host's network.
     #[arg(long = "network", alias = "net", default_value = "bridge")]
     pub(crate) network: String,
+    /// Let the guest reach a destination the network mode does not:
+    /// `DEST[:PORT[-PORT]][/tcp|/udp]`, where `DEST` is an address, a block (`10.0.0.0/8`),
+    /// `host` (this host itself) or `any`.
+    #[arg(long = "net-allow", value_name = "DEST")]
+    pub(crate) net_allow: Vec<String>,
+    /// Keep the guest from a destination the network mode or `--net-allow` would let it
+    /// reach. Same form as `--net-allow`.
+    #[arg(long = "net-deny", value_name = "DEST")]
+    pub(crate) net_deny: Vec<String>,
     /// Publish a container's port(s) to the host (`-p [host_ip:]host_port:container_port[/tcp|udp]`).
     #[arg(short = 'p', long = "publish")]
     pub(crate) publish: Vec<String>,

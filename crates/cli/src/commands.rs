@@ -3,17 +3,15 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use wasmos_kernel::net::{NetworkConfig, NetworkMode, PortMapping};
 use wasmos_kernel::tty::WinSize;
 use wasmos_oci::{ImageStore, OciRuntimeConfig};
 use wasmos_vm::{
-    host_mapping_shortfall, Console, Host, OsConfig, OsOutcome, VmInputEvent,
+    host_mapping_shortfall, Console, Host, OsConfig, OsOutcome, TokioHostNet, VmInputEvent,
     DEFAULT_MODULE_CACHE_BYTES,
 };
 
@@ -23,6 +21,7 @@ use crate::args::{
     CrashLogMode, RunArgs, DEFAULT_BASE_IMAGE,
 };
 use crate::host_signals::SignalProxy;
+use crate::network::network_config;
 use crate::terminal::{query_host_winsize, raise_descriptor_limit, RawTerminalGuard};
 
 pub(crate) fn ensure_env_base_image(store: &ImageStore) {
@@ -89,52 +88,8 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
         raise_descriptor_limit();
     }
 
-    let net_mode = match args.network.as_str() {
-        "bridge" | "default" => NetworkMode::Bridge,
-        "host" => NetworkMode::Host,
-        "none" | "isolated" => NetworkMode::None,
-        other => {
-            return Err(format!(
-                "unsupported --network mode `{other}` (expected `bridge`, `host`, or `none`)"
-            ))
-        }
-    };
-    let mut published_ports = Vec::with_capacity(args.publish.len());
-    for p in &args.publish {
-        published_ports.push(PortMapping::parse(p)?);
-    }
-    let mut dns_servers = Vec::new();
-    for d in &args.dns {
-        let ip = d
-            .parse::<IpAddr>()
-            .map_err(|_| format!("invalid --dns IP `{d}`"))?;
-        dns_servers.push(ip);
-    }
-    if dns_servers.is_empty() && net_mode.allows_external() {
-        // Discover usable upstream DNS servers from host `/etc/resolv.conf`, plus public fallbacks.
-        if let Ok(text) = fs::read_to_string("/etc/resolv.conf") {
-            for line in text.lines() {
-                if let Some(rest) = line.trim().strip_prefix("nameserver") {
-                    if let Some(tok) = rest.split_whitespace().next() {
-                        if let Ok(ip) = tok.parse::<IpAddr>() {
-                            if !ip.is_loopback() || net_mode == NetworkMode::Host {
-                                dns_servers.push(ip);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if dns_servers.is_empty() {
-            dns_servers.push(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
-            dns_servers.push(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
-        }
-    }
-    let network = NetworkConfig {
-        mode: net_mode,
-        published_ports,
-        dns_servers,
-    };
+    let host_net = Arc::new(TokioHostNet::new());
+    let network = network_config(&args, host_net.as_ref())?;
 
     let (base_image, oci_cfg, _) = store.load(image_ref)?;
 
@@ -254,6 +209,7 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
             oom_policy,
             max_vmas: args.max_vmas,
             net: network,
+            host_net,
             console: Console {
                 tty: args.tty,
                 raw: raw_host_tty,

@@ -7,7 +7,7 @@ mod support;
 
 use support::{
     decode_i64s, linux, run_wasm, run_wasm_with_env, Arg, BaseImage, Errno, NetworkConfig,
-    NetworkMode, WasmProg,
+    WasmProg,
 };
 
 const SCM_RIGHTS: i32 = 1;
@@ -183,7 +183,7 @@ fn inet_loopback_tcp_lifecycle_sockopts_peek_shutdown_and_isolated_eacces() {
         p.write_stdout(addr, len);
     }
 
-    let net_cfg = NetworkConfig { mode: NetworkMode::Isolated, ..NetworkConfig::default() };
+    let net_cfg = NetworkConfig::default();
     let out = run_wasm_with_env(&p.finish(), BaseImage::new(), Vec::new(), net_cfg, vec!["/bin/test".to_string()], Vec::new());
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout.len(), 292);

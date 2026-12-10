@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use wasmos_kernel::budget::DEFAULT_MAX_VMAS_PER_OS;
 use wasmos_kernel::clock::Clock;
 use wasmos_kernel::entropy::Entropy;
-use wasmos_kernel::net::{HostNetProvider, NetworkConfig, TokioHostNet};
+use wasmos_kernel::net::{HostNet, NetworkConfig};
 use wasmos_kernel::oom::OomPolicy;
 use wasmos_kernel::state::DEFAULT_PIDS_MAX;
 use wasmos_kernel::tty::WinSize;
@@ -22,6 +22,7 @@ use crate::epoch::{DEFAULT_SLICE_TICKS, validate_slice_ticks};
 use crate::error::{KernelError, VmInputEvent};
 use crate::host_caps::{HostClock, HostEntropy};
 use crate::host_fs::Mount;
+use crate::host_net::TokioHostNet;
 use crate::state::StoreResourceLimits;
 
 /// Default number of vCPUs of an [`crate::Os`] (`docs/arch.md` §4.1).
@@ -61,8 +62,8 @@ pub struct Console {
 
 /// Configuration of one [`crate::Os`], passed to [`crate::Host::create_os`].
 ///
-/// `OsConfig::default()` is an OS with an empty root, one vCPU, 512 MiB, no host mounts, the
-/// host's clock and entropy, and a captured console; set the fields that differ:
+/// `OsConfig::default()` is an OS with an empty root, one vCPU, 512 MiB, no host mounts, no
+/// access to the host's network, the host's clock and entropy, and a captured console; set the fields that differ:
 ///
 /// ```ignore
 /// let os = host.create_os(OsConfig {
@@ -103,10 +104,13 @@ pub struct OsConfig {
     pub slice_ticks: u64,
     /// Limits on each process's `Store` (`docs/arch.md` §3.7).
     pub store_limits: StoreResourceLimits,
-    /// Network mode, published ports and DNS servers.
+    /// The network of the OS: what of the host's network it may reach (nothing, by default),
+    /// whose namespace its sockets are in, published ports and name servers
+    /// (`docs/arch.md` §12.6).
     pub net: NetworkConfig,
-    /// Host sockets, for the destinations [`Self::net`] allows.
-    pub host_net: Arc<dyn HostNetProvider>,
+    /// The sockets of the host, asked only for what the policy of [`Self::net`] allows.
+    /// [`TokioHostNet`] by default; `wasmos_kernel::net::MemHostNet` is a network in memory.
+    pub host_net: Arc<dyn HostNet>,
     /// Every time the guest sees: `clock_gettime`, sleeps and timeouts, timers, file times,
     /// `/proc/uptime` and `btime`, `rdtime` in RV64 code. [`HostClock`] by default;
     /// [`wasmos_kernel::clock::FakeClock`] runs an OS on time a test moves.
@@ -136,7 +140,7 @@ impl Default for OsConfig {
             slice_ticks: DEFAULT_SLICE_TICKS,
             store_limits: StoreResourceLimits::from_env(),
             net: NetworkConfig::default(),
-            host_net: Arc::new(TokioHostNet),
+            host_net: Arc::new(TokioHostNet::new()),
             clock: Arc::new(HostClock::new()),
             entropy: Arc::new(HostEntropy),
             console: Console::default(),

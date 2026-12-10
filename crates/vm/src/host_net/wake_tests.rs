@@ -1,5 +1,10 @@
-//! Engine-free async unit tests for M2-05 per-socket wakeups, zero-CPU idle host-socket
-//! polling, write-backpressure arming, and host socket task ownership on close and drop.
+//! The kernel's sockets on the real thing: per-socket wakeups, zero-CPU idle polling,
+//! write backpressure and task ownership (`docs/arch-plan.md` M2-05), with [`TokioHostNet`]
+//! behind a `NetSubsystem` and peers on the host's loopback.
+//!
+//! These were the kernel's own tests while it opened host sockets itself. What they guard is
+//! in two places now: the arming and the tasks in the kernel, and in this module the
+//! `try_io` that keeps Tokio's remembered readiness true to the socket.
 
 #![allow(clippy::panic)]
 
@@ -10,20 +15,24 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use wasmos_abi::Errno;
+use wasmos_abi::linux::{AF_INET, POLLIN, POLLOUT, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM};
+use wasmos_kernel::budget::MemoryBudget;
+use wasmos_kernel::net::{
+    ConnectTcpFuture, GuestSockAddr, HostNet, HostTcpListener, HostUdpSocket, NetNamespace, NetPolicy,
+    NetSubsystem, NetWakeQueue, NetworkConfig, SocketTaskRegistry,
+};
 
-use crate::budget::MemoryBudget;
+use super::TokioHostNet;
 
-use super::*;
+/// The host's own namespace with nothing refused: every socket is a host socket.
+fn host_network() -> NetworkConfig {
+    NetworkConfig { namespace: NetNamespace::Host, policy: NetPolicy::allow_all(), ..NetworkConfig::default() }
+}
 
 fn host_net_subsystem() -> (NetSubsystem, NetWakeQueue, SocketTaskRegistry) {
     let budget = MemoryBudget::new(16 << 20);
     let wakes = NetWakeQueue::new();
-    let cfg = NetworkConfig {
-        mode: NetworkMode::Host,
-        published_ports: Vec::new(),
-        dns_servers: Vec::new(),
-    };
-    let net = NetSubsystem::new(cfg, budget, wakes.clone());
+    let net = NetSubsystem::with_host_net(host_network(), budget, wakes.clone(), Arc::new(TokioHostNet::new()));
     let tasks = net.task_registry().clone();
     (net, wakes, tasks)
 }
@@ -294,19 +303,25 @@ async fn idle_host_udp_poll_after_recv_has_zero_spurious_wakes_and_stops_on_clos
     assert_eq!(net.active_host_socket_tasks(), 0);
 }
 
-struct HangingConnectNet;
+/// The host's network, but for connections, which never complete.
+#[derive(Default)]
+struct HangingConnectNet(TokioHostNet);
 
-impl HostNetProvider for HangingConnectNet {
-    fn connect_tcp(&self, _target: SocketAddr) -> Result<ConnectTcpFuture, Errno> {
+impl HostNet for HangingConnectNet {
+    fn connect_tcp(&self, _to: SocketAddr) -> Result<ConnectTcpFuture, Errno> {
         Ok(Box::pin(std::future::pending()))
     }
 
-    fn bind_tcp_listener(&self, bind_addr: SocketAddr) -> Result<std::net::TcpListener, Errno> {
-        TokioHostNet.bind_tcp_listener(bind_addr)
+    fn listen_tcp(&self, at: SocketAddr, backlog: u32) -> Result<Arc<dyn HostTcpListener>, Errno> {
+        self.0.listen_tcp(at, backlog)
     }
 
-    fn bind_udp(&self, bind_addr: SocketAddr) -> Result<std::net::UdpSocket, Errno> {
-        TokioHostNet.bind_udp(bind_addr)
+    fn bind_udp(&self, at: SocketAddr) -> Result<Arc<dyn HostUdpSocket>, Errno> {
+        self.0.bind_udp(at)
+    }
+
+    fn is_host_address(&self, ip: std::net::IpAddr) -> bool {
+        self.0.is_host_address(ip)
     }
 }
 
@@ -314,12 +329,8 @@ impl HostNetProvider for HangingConnectNet {
 async fn close_and_drop_stop_connecting_listening_connected_and_udp_tasks() {
     let budget = MemoryBudget::new(16 << 20);
     let wakes = NetWakeQueue::new();
-    let cfg = NetworkConfig {
-        mode: NetworkMode::Host,
-        published_ports: Vec::new(),
-        dns_servers: Vec::new(),
-    };
-    let mut net = NetSubsystem::with_host_net(cfg, budget, wakes, Arc::new(HangingConnectNet));
+    let mut net =
+        NetSubsystem::with_host_net(host_network(), budget, wakes, Arc::new(HangingConnectNet::default()));
     let tasks = net.task_registry().clone();
 
     // 1. Connecting TCP socket aborted on close.
@@ -351,7 +362,7 @@ async fn close_and_drop_stop_connecting_listening_connected_and_udp_tasks() {
         .unwrap_or_else(|e| panic!("{e:?}"));
     let ls_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_port));
     assert_eq!(net.bind_socket(ls_id, GuestSockAddr::Inet(ls_addr)), Ok(None));
-    assert_eq!(net.listen_socket(ls_id), Ok(()));
+    assert_eq!(net.listen_socket(ls_id, 16), Ok(()));
 
     let _host_client = tokio::net::TcpStream::connect(ls_addr)
         .await
@@ -434,10 +445,9 @@ async fn host_tcp_write_backpressure_arms_and_wakes_pollout_once() {
         let mut buf = vec![0_u8; 64 * 1024];
         let mut remaining = total_written;
         while remaining > 0 {
-            let n = peer
-                .read(&mut buf)
-                .await
-                .unwrap_or_else(|e| panic!("peer read: {e}"));
+            // A host TCP stream, spelled so the guest-memory guard (`.read(` on a memory) does
+            // not take it for one.
+            let n = AsyncReadExt::read(&mut peer, &mut buf).await.unwrap_or_else(|e| panic!("peer read: {e}"));
             if n == 0 {
                 break;
             }

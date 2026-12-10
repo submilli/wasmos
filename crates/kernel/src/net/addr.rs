@@ -1,7 +1,6 @@
-//! Network isolation configuration, `-p` port-publish specifications, Linux `sockaddr`
-//! and `sockopt` binary encoding/decoding, and OS `io::Error` -> [`Errno`] translation.
+//! The network configuration of an OS, `-p` port-publish specifications, and Linux `sockaddr`
+//! and `sockopt` binary encoding/decoding.
 
-use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use wasmos_abi::linux::{
@@ -15,27 +14,20 @@ use wasmos_abi::wire::{SockAddrIn, SockAddrIn6, UCred};
 
 use crate::vfs::normalize_lexical;
 
-/// Container network isolation mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NetworkMode {
-    /// Default for library embeds: in-Store `AF_UNIX` and `127.0.0.1` / `::1` loopback only;
-    /// external `AF_INET` / `AF_INET6` returns `EACCES`.
-    #[default]
-    Isolated,
-    /// CLI `--network none`: identical to `Isolated` (`AF_UNIX` + in-Store loopback only).
-    None,
-    /// CLI default `--network bridge`: in-Store `AF_UNIX` + loopback, outbound host TCP/UDP,
-    /// and explicit `-p host_port:guest_port` inbound port forwarding.
-    Bridge,
-    /// CLI `--network host`: guest `AF_INET`/`AF_INET6` sockets bind and connect directly on host.
-    Host,
-}
+use super::policy::NetPolicy;
 
-impl NetworkMode {
-    #[must_use]
-    pub const fn allows_external(self) -> bool {
-        matches!(self, Self::Bridge | Self::Host)
-    }
+/// Whose network a guest's `AF_INET` and `AF_INET6` sockets are on (`docs/arch.md` §12.6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetNamespace {
+    /// The OS has a network of its own. Loopback and the unspecified address are the OS's
+    /// and never leave it; a socket reaches the host only for a destination the policy
+    /// allows, and is reached from outside only through a published port.
+    #[default]
+    Own,
+    /// The guest's sockets are the host's (`wasmos run --network host`): `bind` takes an
+    /// address and port of the host and the host's loopback is the guest's. The policy is
+    /// still asked for every `connect`, datagram, `listen` and `bind`.
+    Host,
 }
 
 /// Published port rule (`-p [host_ip:]host_port:guest_port[/tcp|udp]`).
@@ -96,26 +88,43 @@ impl PortMapping {
     }
 }
 
-/// Per-VM networking configuration.
+/// The network of one OS: whose namespace its sockets are in, what of the host's network
+/// they may reach, and where the host listens for it.
+///
+/// The default is a network of the OS's own that reaches nothing of the host.
 #[derive(Clone, Debug, Default)]
 pub struct NetworkConfig {
-    pub mode: NetworkMode,
+    pub namespace: NetNamespace,
+    /// What the guest may reach, and in the host's namespace where it may listen.
+    pub policy: NetPolicy,
+    /// Host addresses that forward to a port of the guest. Each is a grant of its own: the
+    /// policy is not asked about them.
     pub published_ports: Vec<PortMapping>,
+    /// Name servers written to `/etc/resolv.conf`. They are destinations like any other, so
+    /// the policy has to allow them.
     pub dns_servers: Vec<IpAddr>,
 }
 
 impl NetworkConfig {
+    /// Whether a connection or datagram to `sa` ends inside the OS: in a namespace of its own
+    /// the loopback addresses do, and the unspecified address, which Linux takes for "this
+    /// machine".
     #[must_use]
-    pub(super) fn routes_in_store_loopback(&self, sa: SocketAddr) -> bool {
-        self.mode != NetworkMode::Host && is_loopback_inet(sa)
+    pub(super) fn stays_in_os(&self, sa: SocketAddr) -> bool {
+        self.namespace != NetNamespace::Host && is_own_inet(sa)
     }
 
+    /// The host addresses a guest listener at `sa` listens on, and whether the policy has to
+    /// allow each: in the host's namespace `sa` itself, which it does; in the OS's own the
+    /// addresses published for `sa`'s port.
     #[must_use]
-    pub(super) fn tcp_host_binds(&self, sa: SocketAddr) -> Vec<SocketAddr> {
+    pub(super) fn tcp_host_binds(&self, sa: SocketAddr) -> (Vec<SocketAddr>, bool) {
         let mut out = Vec::new();
-        if self.mode == NetworkMode::Host {
+        if self.namespace == NetNamespace::Host {
             out.push(sa);
-        } else if self.mode == NetworkMode::Bridge && !is_loopback_inet(sa) {
+            return (out, true);
+        }
+        if !sa.ip().to_canonical().is_loopback() {
             let guest_port = sa.port();
             for pm in &self.published_ports {
                 if !pm.udp && pm.guest_port == guest_port {
@@ -123,7 +132,7 @@ impl NetworkConfig {
                 }
             }
         }
-        out
+        (out, false)
     }
 }
 
@@ -373,52 +382,10 @@ pub(super) fn normalize_dual_stack_target(addr: SocketAddr, ipv6_v6only: bool) -
     addr
 }
 
+/// Whether `addr` is the machine a socket is on: loopback or unspecified, also as an
+/// IPv4-mapped IPv6 address.
 #[must_use]
-pub(super) fn is_loopback_inet(addr: SocketAddr) -> bool {
-    match addr.ip() {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    }
-}
-
-#[must_use]
-pub(super) fn io_err_to_errno(err: &io::Error) -> Errno {
-    if let Some(raw) = err.raw_os_error() {
-        match raw {
-            1 => return Errno::Eperm,
-            13 => return Errno::Eacces,
-            22 => return Errno::Einval,
-            32 => return Errno::Epipe,
-            35 | 11 => return Errno::Eagain,
-            36 | 115 => return Errno::Einprogress,
-            47 | 97 => return Errno::Eafnosupport,
-            48 | 98 => return Errno::Eaddrinuse,
-            49 | 99 => return Errno::Eaddrnotavail,
-            50 | 51 | 100 | 101 => return Errno::Enetunreach,
-            53 | 103 => return Errno::Econnaborted,
-            54 | 104 => return Errno::Econnreset,
-            56 | 106 => return Errno::Eisconn,
-            57 | 107 => return Errno::Enotconn,
-            60 | 110 => return Errno::Etimedout,
-            61 | 111 => return Errno::Econnrefused,
-            64 | 65 | 112 | 113 => return Errno::Ehostunreach,
-            _ => {}
-        }
-    }
-    match err.kind() {
-        io::ErrorKind::ConnectionRefused => Errno::Econnrefused,
-        io::ErrorKind::ConnectionReset => Errno::Econnreset,
-        io::ErrorKind::ConnectionAborted => Errno::Econnaborted,
-        io::ErrorKind::NotConnected => Errno::Enotconn,
-        io::ErrorKind::AddrInUse => Errno::Eaddrinuse,
-        io::ErrorKind::AddrNotAvailable => Errno::Eaddrnotavail,
-        io::ErrorKind::BrokenPipe => Errno::Epipe,
-        io::ErrorKind::TimedOut => Errno::Etimedout,
-        io::ErrorKind::WouldBlock => Errno::Eagain,
-        io::ErrorKind::PermissionDenied => Errno::Eacces,
-        io::ErrorKind::InvalidInput => Errno::Einval,
-        _ => Errno::Eio,
-    }
+pub(super) fn is_own_inet(addr: SocketAddr) -> bool {
+    let ip = addr.ip().to_canonical();
+    ip.is_loopback() || ip.is_unspecified()
 }

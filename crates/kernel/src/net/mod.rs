@@ -2,32 +2,47 @@
 //! `-p host:guest` port publishing, `eventfd`, and gVisor-style `WaitQueue` + O(1)
 //! `ready_list` `epoll` (`EPOLLET`, `EPOLLONESHOT`, and level-triggered).
 
+mod accept_queue;
 mod addr;
+mod connect;
+mod datagram;
+mod host_net;
+mod host_notify;
 mod host_tcp;
 mod host_udp;
 mod in_store;
+mod mem_host_net;
+mod mem_host_net_sock;
 mod netlink;
-mod provider;
+mod policy;
+mod policy_parse;
 mod tasks;
 #[cfg(test)]
-mod host_wake_tests;
+mod host_bounds_tests;
+#[cfg(test)]
+mod policy_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod regression_tests;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use tokio::net::TcpStream;
 use wasmos_abi::Errno;
 
-use crate::budget::MemoryBudget;
+use crate::budget::{BudgetGuard, MemoryBudget};
 
 pub(crate) use self::in_store::{EPHEMERAL_PORT_FIRST, EPHEMERAL_PORT_LAST};
-pub use self::addr::{GuestSockAddr, NetworkConfig, NetworkMode, PortMapping};
-pub use self::provider::{ConnectTcpFuture, HostNetProvider, TokioHostNet};
+pub use self::addr::{GuestSockAddr, NetNamespace, NetworkConfig, PortMapping};
+pub use self::host_net::{
+    AcceptedTcp, ConnectTcpFuture, HostFuture, HostInterest, HostNet, HostReady, HostTcpListener,
+    HostTcpStream, HostUdpSocket, NoHostNet,
+};
+pub use self::mem_host_net::{MemHostNet, MemNetOp, SentDatagram};
+pub use self::mem_host_net_sock::MemTcpPeer;
+pub use self::policy::{IpNet, NetDirection, NetPolicy, NetProto, NetRule, NetTarget};
 pub use self::tasks::SocketTaskRegistry;
 pub use crate::event::{
     EpollInstance, EpollReadyState, EpollReg, EventFdState, NetWakeQueue, WaitQueue,
@@ -43,24 +58,25 @@ pub use wasmos_abi::linux::{
     TCP_FASTOPEN_CONNECT, TCP_NODELAY,
 };
 
-use self::addr::{
-    apply_setsockopt_flags, decode_socket_open, encode_getsockopt_val, normalize_dual_stack_target,
-};
+use self::accept_queue::AcceptQueue;
+use self::addr::{apply_setsockopt_flags, decode_socket_open, encode_getsockopt_val};
+use self::datagram::{DatagramSocket, DgramEnv};
 use self::host_tcp::HostTcpSocket;
-use self::host_udp::{DatagramSocket, DgramEnv};
-use self::in_store::{InStoreEndpoint, InStorePendingAccept, InStoreRegistry};
+use self::in_store::{InStoreEndpoint, InStoreRegistry};
 use self::netlink::NetlinkSocket;
-use self::provider::spawn_host_tcp_listener;
 use self::tasks::SocketTaskHandle;
 
-enum PendingAccept {
-    InStore(InStorePendingAccept),
-    HostStream { stream: TcpStream, local: SocketAddr, peer: SocketAddr },
+struct ListenerState {
+    queue: Arc<AcceptQueue>,
+    /// The accept loops of the host listeners behind this socket, and what each is charged.
+    _tasks: Vec<SocketTaskHandle>,
+    _charges: Vec<BudgetGuard>,
 }
 
-struct ListenerState {
-    queue: Arc<Mutex<VecDeque<PendingAccept>>>,
-    _tasks: Vec<SocketTaskHandle>,
+impl Drop for ListenerState {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
 }
 
 enum SocketState {
@@ -108,7 +124,7 @@ pub struct NetSubsystem {
     pub config: NetworkConfig,
     budget: Arc<MemoryBudget>,
     wakes: NetWakeQueue,
-    host_net: Arc<dyn HostNetProvider>,
+    host_net: Arc<dyn HostNet>,
     tasks: SocketTaskRegistry,
     next_sock_id: u64,
     pub sockets: BTreeMap<u64, SocketEntry>,
@@ -126,13 +142,14 @@ impl Drop for NetSubsystem {
 }
 
 impl NetSubsystem {
+    /// A network with no host behind it: whatever the policy allows, nothing leaves the OS.
     #[must_use]
     pub fn new(config: NetworkConfig, budget: Arc<MemoryBudget>, wakes: NetWakeQueue) -> Self {
-        Self::with_host_net(config, budget, wakes, Arc::new(TokioHostNet))
+        Self::with_host_net(config, budget, wakes, Arc::new(NoHostNet))
     }
 
     #[must_use]
-    pub fn with_host_net(config: NetworkConfig, budget: Arc<MemoryBudget>, wakes: NetWakeQueue, host_net: Arc<dyn HostNetProvider>) -> Self {
+    pub fn with_host_net(config: NetworkConfig, budget: Arc<MemoryBudget>, wakes: NetWakeQueue, host_net: Arc<dyn HostNet>) -> Self {
         Self {
             config, budget, wakes, host_net, tasks: SocketTaskRegistry::new(), next_sock_id: 1,
             sockets: BTreeMap::new(), in_store: InStoreRegistry::new(), epolls: BTreeMap::new(),
@@ -145,6 +162,11 @@ impl NetSubsystem {
 
     #[must_use]
     pub fn active_host_socket_tasks(&self) -> usize { self.tasks.active_tasks() }
+
+    /// Whether the OS's policy lets an operation reach the host (`docs/arch.md` §12.6).
+    fn allows(&self, direction: NetDirection, proto: NetProto, addr: SocketAddr) -> bool {
+        self.config.policy.allows(direction, proto, addr, self.host_net.as_ref())
+    }
 
     fn new_wq(&self) -> WaitQueue { WaitQueue::with_wake_queue(self.wakes.clone()) }
 
@@ -233,148 +255,6 @@ impl NetSubsystem {
         Ok(vfs_path)
     }
 
-    pub fn listen_socket(&mut self, sock_id: u64) -> Result<(), Errno> {
-        let (dom, bound_opt, listener_wq) = {
-            let s = self.sockets.get(&sock_id).ok_or(Errno::Ebadf)?;
-            if !matches!(s.sock_type, SOCK_STREAM | SOCK_SEQPACKET) {
-                return Err(Errno::Eopnotsupp);
-            }
-            if matches!(s.state, SocketState::Listening(_)) {
-                return Ok(());
-            }
-            (s.domain, s.bound_addr.clone(), s.wq.clone())
-        };
-
-        let bound = match bound_opt {
-            Some(b) => b,
-            None if matches!(dom, AF_INET | AF_INET6) => {
-                let b = GuestSockAddr::Inet(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, self.in_store.alloc_ephemeral_port())));
-                if let Some(s) = self.sockets.get_mut(&sock_id) {
-                    s.bound_addr = Some(b.clone());
-                }
-                b
-            }
-            None => return Err(Errno::Einval),
-        };
-
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let mut tasks = Vec::new();
-        match &bound {
-            GuestSockAddr::UnixPath(_) | GuestSockAddr::UnixAbstract(_) => {
-                self.in_store.register_unix_listener(bound, sock_id)?;
-            }
-            GuestSockAddr::Inet(sa) => {
-                self.in_store.register_inet_listener(sa.port(), sock_id)?;
-                for hb in self.config.tcp_host_binds(*sa) {
-                    let q_clone = Arc::clone(&queue);
-                    let push = move |stream, local, peer| {
-                        if let Ok(mut q) = q_clone.lock() {
-                            q.push_back(PendingAccept::HostStream { stream, local, peer });
-                        }
-                    };
-                    tasks.push(spawn_host_tcp_listener(self.host_net.as_ref(), hb, listener_wq.clone(), &self.tasks, push)?);
-                }
-            }
-            GuestSockAddr::UnixUnnamed | GuestSockAddr::Netlink { .. } => return Err(Errno::Einval),
-        }
-        if let Some(s) = self.sockets.get_mut(&sock_id) {
-            s.state = SocketState::Listening(ListenerState { queue, _tasks: tasks });
-        }
-        Ok(())
-    }
-
-    pub fn try_accept(&mut self, listener_sock_id: u64, flags: i32) -> Result<Option<(u64, GuestSockAddr, bool, bool)>, Errno> {
-        let (nonblock, cloexec) = ((flags & SOCK_NONBLOCK) != 0, (flags & SOCK_CLOEXEC) != 0);
-        let (dom, sock_type, proto, popped) = {
-            let s = self.sockets.get(&listener_sock_id).ok_or(Errno::Ebadf)?;
-            let SocketState::Listening(ls) = &s.state else { return Err(Errno::Einval) };
-            (s.domain, s.sock_type, s.protocol, ls.queue.lock().ok().and_then(|mut q| q.pop_front()))
-        };
-        let Some(pending) = popped else { return Ok(None) };
-
-        let id = self.alloc_sock_id();
-        let (peer_addr, bound_addr, server_wq, state) = match pending {
-            PendingAccept::InStore(ins) => {
-                let (peer, local, wq, ep) = ins.into_accepted();
-                (peer, Some(local), wq, SocketState::InStoreStream(ep))
-            }
-            PendingAccept::HostStream { stream, local, peer } => {
-                let wq = self.new_wq();
-                let ht = HostTcpSocket::from_accepted(stream, local, peer, wq.clone(), &self.tasks)?;
-                (GuestSockAddr::Inet(peer), Some(GuestSockAddr::Inet(local)), wq, SocketState::HostTcp(ht))
-            }
-        };
-        self.sockets.insert(id, SocketEntry::new(id, dom, sock_type, proto, bound_addr, server_wq, state));
-        Ok(Some((id, peer_addr, nonblock, cloexec)))
-    }
-
-    fn complete_in_store_connect(&mut self, sock_id: u64, listener_id: u64, client_addr: GuestSockAddr, server_addr: GuestSockAddr, update_bound: bool, client_wq: WaitQueue) -> Result<bool, Errno> {
-        let ls_sock = self.sockets.get(&listener_id).ok_or(Errno::Econnrefused)?;
-        let SocketState::Listening(ls) = &ls_sock.state else { return Err(Errno::Econnrefused) };
-        let (queue, listener_wq) = (Arc::clone(&ls.queue), ls_sock.wq.clone());
-        let (ep_client, pending) = InStoreEndpoint::connect_to_listener(Arc::clone(&self.budget), client_addr.clone(), server_addr, client_wq, &listener_wq);
-        if let Ok(mut q) = queue.lock() {
-            q.push_back(PendingAccept::InStore(pending));
-        }
-        if let Some(s) = self.sockets.get_mut(&sock_id) {
-            if update_bound { s.bound_addr = Some(client_addr); }
-            s.state = SocketState::InStoreStream(ep_client);
-        }
-        Ok(true)
-    }
-
-    pub fn start_or_poll_connect(&mut self, sock_id: u64, target: &GuestSockAddr) -> Result<bool, Errno> {
-        let (dom, sock_type, ipv6_v6only, client_wq) = {
-            let s = self.sockets.get(&sock_id).ok_or(Errno::Ebadf)?;
-            match &s.state {
-                SocketState::InStoreStream(_) => return Err(Errno::Eisconn),
-                SocketState::HostTcp(ht) => return ht.poll_connect(),
-                SocketState::Listening(_) | SocketState::Netlink(_) => return Err(Errno::Einval),
-                SocketState::Datagram(_) | SocketState::Unconnected => {}
-            }
-            (s.domain, s.sock_type, s.ipv6_v6only, s.wq.clone())
-        };
-
-        if sock_type == SOCK_DGRAM {
-            let s = self.sockets.get_mut(&sock_id).ok_or(Errno::Ebadf)?;
-            if let SocketState::Datagram(dg) = &mut s.state {
-                dg.set_peer(target.clone());
-                return Ok(true);
-            }
-        }
-
-        match target {
-            GuestSockAddr::UnixPath(_) | GuestSockAddr::UnixAbstract(_) => {
-                if dom != AF_UNIX {
-                    return Err(Errno::Eafnosupport);
-                }
-                let listener_id = self.in_store.unix_listener(target).ok_or(Errno::Econnrefused)?;
-                let client_addr = self.sockets.get(&sock_id).and_then(|s| s.bound_addr.clone()).unwrap_or(GuestSockAddr::UnixUnnamed);
-                self.complete_in_store_connect(sock_id, listener_id, client_addr, target.clone(), false, client_wq)
-            }
-            GuestSockAddr::Inet(raw_sa) => {
-                if !matches!(dom, AF_INET | AF_INET6) {
-                    return Err(Errno::Eafnosupport);
-                }
-                let sa = normalize_dual_stack_target(*raw_sa, ipv6_v6only);
-                if self.config.routes_in_store_loopback(sa) {
-                    let listener_id = self.in_store.inet_listener(sa.port()).ok_or(Errno::Econnrefused)?;
-                    let client_sa = GuestSockAddr::Inet(SocketAddr::new(sa.ip(), self.in_store.alloc_ephemeral_port()));
-                    return self.complete_in_store_connect(sock_id, listener_id, client_sa, GuestSockAddr::Inet(sa), true, client_wq);
-                }
-                if !self.config.mode.allows_external() {
-                    return Err(Errno::Eacces);
-                }
-                let ht = HostTcpSocket::spawn_connect(self.host_net.as_ref(), sa, client_wq, &self.tasks)?;
-                if let Some(s) = self.sockets.get_mut(&sock_id) {
-                    s.state = SocketState::HostTcp(ht);
-                }
-                Ok(false)
-            }
-            GuestSockAddr::UnixUnnamed | GuestSockAddr::Netlink { .. } => Err(Errno::Einval),
-        }
-    }
-
     pub fn try_send_socket(&mut self, sock_id: u64, data: &[u8], dest_opt: Option<GuestSockAddr>, rights_ofds: Vec<u64>) -> Result<Option<usize>, Errno> {
         let s = self.sockets.get_mut(&sock_id).ok_or(Errno::Ebadf)?;
         match &mut s.state {
@@ -392,10 +272,11 @@ impl NetSubsystem {
     pub fn try_recv_socket(&mut self, sock_id: u64, max_len: usize, flags: i32) -> Result<SocketRecvOutcome, Errno> {
         let peek = (flags & MSG_PEEK) != 0;
         let s = self.sockets.get(&sock_id).ok_or(Errno::Ebadf)?;
+        let admit = |src| self.allows(NetDirection::Outbound, NetProto::Udp, src);
         match &s.state {
             SocketState::InStoreStream(ep) => Ok(ep.try_read(max_len, peek)?.map(|(b, fds)| (b, Some(ep.peer_addr().clone()), fds, false))),
             SocketState::HostTcp(ht) => Ok(ht.try_read(max_len, peek)?.map(|b| (b, None, Vec::new(), false))),
-            SocketState::Datagram(dg) => dg.try_recv(max_len, peek),
+            SocketState::Datagram(dg) => dg.try_recv(max_len, peek, &admit),
             SocketState::Netlink(nl) => nl.try_recv(max_len, peek),
             SocketState::Unconnected | SocketState::Listening(_) => Err(Errno::Enotconn),
         }
@@ -470,14 +351,15 @@ impl NetSubsystem {
     #[must_use]
     pub fn poll_socket(&self, sock_id: u64) -> u32 {
         let Some(s) = self.sockets.get(&sock_id) else { return POLLNVAL };
+        let admit = |src| self.allows(NetDirection::Outbound, NetProto::Udp, src);
         match &s.state {
             SocketState::Unconnected => POLLOUT | EPOLLWRNORM,
             SocketState::Listening(ls) => {
-                if ls.queue.lock().is_ok_and(|q| !q.is_empty()) { POLLIN | EPOLLRDNORM } else { 0 }
+                if ls.queue.is_empty() { 0 } else { POLLIN | EPOLLRDNORM }
             }
             SocketState::InStoreStream(ep) => ep.poll_events(),
             SocketState::HostTcp(ht) => ht.poll_events(),
-            SocketState::Datagram(dg) => dg.poll_events(),
+            SocketState::Datagram(dg) => dg.poll_events(&admit),
             SocketState::Netlink(nl) => nl.poll_events(),
         }
     }
@@ -485,10 +367,11 @@ impl NetSubsystem {
     #[must_use]
     pub fn readable_len(&self, sock_id: u64) -> usize {
         let Some(s) = self.sockets.get(&sock_id) else { return 0 };
+        let admit = |src| self.allows(NetDirection::Outbound, NetProto::Udp, src);
         match &s.state {
             SocketState::InStoreStream(ep) => ep.readable_len(),
             SocketState::HostTcp(ht) => ht.readable_len(),
-            SocketState::Datagram(dg) => dg.readable_len(),
+            SocketState::Datagram(dg) => dg.readable_len(&admit),
             _ => 0,
         }
     }

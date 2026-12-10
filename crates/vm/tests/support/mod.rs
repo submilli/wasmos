@@ -26,7 +26,7 @@ pub use wasmos_abi::linux;
 pub use wasmos_abi::syscalls::{lookup_by_import_name, nr, WasmScalar};
 pub use wasmos_abi::{kernel_block, Errno, TargetHeader, DYN_BASE, PAGE_SIZE};
 pub use wasmos_kernel::entropy::DeterministicEntropy;
-pub use wasmos_kernel::net::{NetworkConfig, NetworkMode, PortMapping};
+pub use wasmos_kernel::net::{NetNamespace, NetPolicy, NetworkConfig, PortMapping};
 pub use wasmos_kernel::tty::WinSize;
 pub use wasmos_kernel::vfs::BaseImage;
 pub use wasmos_vm::Mount;

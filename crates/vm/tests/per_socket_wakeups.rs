@@ -18,15 +18,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, LeakCheck, NetworkConfig, NetworkMode, OsConfig, WasmProg, linux, new_host, start_os,
+    Arg, BaseImage, LeakCheck, NetNamespace, NetPolicy, NetworkConfig, OsConfig, WasmProg, linux, new_host,
+    start_os,
     strs,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use wasmos_abi::Errno;
-use wasmos_kernel::net::{ConnectTcpFuture, HostNetProvider, TokioHostNet};
+use wasmos_kernel::net::{ConnectTcpFuture, HostNet, HostTcpListener, HostUdpSocket};
 use wasmos_kernel::sched::ThreadState;
-use wasmos_vm::VmRunState;
+use wasmos_vm::{TokioHostNet, VmRunState};
 
 fn encode_sockaddr_in(ip: [u8; 4], port: u16) -> [u8; 16] {
     let mut out = [0_u8; 16];
@@ -42,9 +43,9 @@ fn vm_cfg(base: BaseImage, argv: &[&str]) -> OsConfig {
         argv: strs(argv),
         memory_max: 64 << 20,
         net: NetworkConfig {
-            mode: NetworkMode::Host,
-            published_ports: Vec::new(),
-            dns_servers: Vec::new(),
+            namespace: NetNamespace::Host,
+            policy: NetPolicy::allow_all(),
+            ..NetworkConfig::default()
         },
         ..OsConfig::default()
     }
@@ -296,19 +297,25 @@ fn ready_host_socket_wakes_only_its_own_waiting_process_across_two_vcpus() {
     });
 }
 
-struct HangingConnectProvider;
+/// The host's network, but for connections, which never complete.
+#[derive(Default)]
+struct HangingConnectProvider(TokioHostNet);
 
-impl HostNetProvider for HangingConnectProvider {
-    fn connect_tcp(&self, _target: SocketAddr) -> Result<ConnectTcpFuture, Errno> {
+impl HostNet for HangingConnectProvider {
+    fn connect_tcp(&self, _to: SocketAddr) -> Result<ConnectTcpFuture, Errno> {
         Ok(Box::pin(std::future::pending()))
     }
 
-    fn bind_tcp_listener(&self, bind_addr: SocketAddr) -> Result<std::net::TcpListener, Errno> {
-        TokioHostNet.bind_tcp_listener(bind_addr)
+    fn listen_tcp(&self, at: SocketAddr, backlog: u32) -> Result<Arc<dyn HostTcpListener>, Errno> {
+        self.0.listen_tcp(at, backlog)
     }
 
-    fn bind_udp(&self, bind_addr: SocketAddr) -> Result<std::net::UdpSocket, Errno> {
-        TokioHostNet.bind_udp(bind_addr)
+    fn bind_udp(&self, at: SocketAddr) -> Result<Arc<dyn HostUdpSocket>, Errno> {
+        self.0.bind_udp(at)
+    }
+
+    fn is_host_address(&self, ip: std::net::IpAddr) -> bool {
+        self.0.is_host_address(ip)
     }
 }
 
@@ -359,7 +366,7 @@ fn host_socket_tasks_stop_immediately_when_os_is_dropped_mid_flight() {
         let mut base = BaseImage::new();
         base.insert_file("/bin/open_all", 0o755, p.finish());
         let cfg = OsConfig {
-            host_net: Arc::new(HangingConnectProvider),
+            host_net: Arc::new(HangingConnectProvider::default()),
             ..vm_cfg(base, &["/bin/open_all"])
         };
         let handle = start_os(&new_host(), cfg).await;
@@ -436,21 +443,26 @@ fn m2_05_no_global_network_wake_and_all_host_socket_tasks_are_owned() {
         }
     }
 
-    // 2. Zero detached `tokio::spawn` in production `crates/kernel/src/net/`.
-    for rel in [
-        "crates/kernel/src/net/mod.rs",
-        "crates/kernel/src/net/host_tcp.rs",
-        "crates/kernel/src/net/host_udp.rs",
-        "crates/kernel/src/net/provider.rs",
-        "crates/kernel/src/net/tasks.rs",
-    ] {
-        let src = fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+    // 2. Zero detached `tokio::spawn` in production `crates/kernel/src/net/`, and none at all
+    //    in the host's sockets (`crates/vm/src/host_net/`): the kernel owns every task that
+    //    waits on one.
+    let mut spawners = 0_usize;
+    for f in &files {
+        let rel = f.strip_prefix(&root).unwrap_or(f).to_string_lossy().replace('\\', "/");
+        let in_scope = rel.starts_with("crates/kernel/src/net/") || rel.starts_with("crates/vm/src/host_net/");
+        let name = rel.rsplit('/').next().unwrap_or(&rel);
+        if !in_scope || name.starts_with("tests") || name.ends_with("_tests.rs") {
+            continue;
+        }
+        let src = fs::read_to_string(f).unwrap_or_else(|e| panic!("read {rel}: {e}"));
         let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
         assert!(
-            !prod.contains("tokio::spawn("),
+            !prod.contains("tokio::spawn(") && !prod.contains("task::spawn("),
             "{rel} must spawn host socket tasks via `SocketTaskRegistry::spawn`, not detached `tokio::spawn` (M2-05)"
         );
+        spawners = spawners.saturating_add(1);
     }
+    assert!(spawners >= 10, "the guard looked at {spawners} files: has `net/` moved?");
 
     // 3. `NetSubsystem`, `HostTcpSocket`, and `SocketTaskHandle` implement `Drop`, and VM teardown
     //    aborts `host_socket_tasks`.

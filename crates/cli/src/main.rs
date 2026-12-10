@@ -5,6 +5,7 @@ mod args;
 mod commands;
 mod host_signals;
 mod inspect;
+mod network;
 mod terminal;
 
 use std::io::{self, Write};

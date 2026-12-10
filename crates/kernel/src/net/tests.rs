@@ -54,14 +54,8 @@ fn in_store_unix_socketpair_passes_scm_rights_and_loopback_tcp_works() {
     let _ = net.close_socket(b);
 
     // 2. In-Store 127.0.0.1 TCP bind + listen + connect + accept + send/recv (zero host sockets!)
-    let mut net_isolated = NetSubsystem::new(
-        NetworkConfig {
-            mode: NetworkMode::None,
-            ..NetworkConfig::default()
-        },
-        Arc::clone(&budget),
-        NetWakeQueue::new(),
-    );
+    let mut net_isolated =
+        NetSubsystem::new(NetworkConfig::default(), Arc::clone(&budget), NetWakeQueue::new());
     let (srv, _, _) = net_isolated
         .create_socket(i32::from(AF_INET), SOCK_STREAM, 0)
         .unwrap_or((0, false, false));
@@ -70,7 +64,7 @@ fn in_store_unix_socketpair_passes_scm_rights_and_loopback_tcp_works() {
         8080,
     )));
     assert_eq!(net_isolated.bind_socket(srv, lo_addr.clone()), Ok(None));
-    assert_eq!(net_isolated.listen_socket(srv), Ok(()));
+    assert_eq!(net_isolated.listen_socket(srv, 16), Ok(()));
 
     let (cli, _, _) = net_isolated
         .create_socket(i32::from(AF_INET), SOCK_STREAM, 0)
@@ -108,7 +102,7 @@ fn in_store_unix_socketpair_passes_scm_rights_and_loopback_tcp_works() {
         Some(b"GET / HTTP/1.0\r\n\r\n".to_vec())
     );
 
-    // External IP under NetworkMode::None returns EACCES immediately
+    // An address outside the OS, under the default policy, is refused at once
     let (ext, _, _) = net_isolated
         .create_socket(i32::from(AF_INET), SOCK_STREAM, 0)
         .unwrap_or((0, false, false));
@@ -295,7 +289,8 @@ fn drain_epoll_once(ep: &mut EpollInstance, live_events: u32) -> Vec<((i32, u64)
 fn wait_queue_and_epoll_multi_subscriber_unsubscribe_and_oneshot() {
     let budget = MemoryBudget::new(8 << 20);
     let mut net = NetSubsystem::new(NetworkConfig::default(), budget, NetWakeQueue::new());
-    assert_eq!(net.config.mode, NetworkMode::Isolated);
+    assert_eq!(net.config.namespace, NetNamespace::Own);
+    assert_eq!(net.config.policy, NetPolicy::deny_all());
 
     let efd_id = net.create_eventfd(0, false);
     let wq = net
@@ -412,50 +407,4 @@ fn wait_queue_and_epoll_multi_subscriber_unsubscribe_and_oneshot() {
     let batch_rearmed = drain_epoll_once(&mut ep_oneshot, POLLIN);
     assert_eq!(batch_rearmed, vec![(key, POLLIN, 0xcafe_babe)]);
     assert_eq!(ep_oneshot.regs.get(&key).map(|r| r.disabled), Some(true));
-}
-
-struct DenyHostNet;
-
-impl HostNetProvider for DenyHostNet {
-    fn connect_tcp(&self, _target: SocketAddr) -> Result<ConnectTcpFuture, Errno> {
-        Err(Errno::Eperm)
-    }
-
-    fn bind_tcp_listener(&self, _bind_addr: SocketAddr) -> Result<std::net::TcpListener, Errno> {
-        Err(Errno::Eperm)
-    }
-
-    fn bind_udp(&self, _bind_addr: SocketAddr) -> Result<std::net::UdpSocket, Errno> {
-        Err(Errno::Eperm)
-    }
-}
-
-#[test]
-fn custom_host_net_provider_intercepts_tcp_and_udp_creation() {
-    let budget = MemoryBudget::new(8 << 20);
-    let cfg = NetworkConfig {
-        mode: NetworkMode::Host,
-        published_ports: Vec::new(),
-        dns_servers: Vec::new(),
-    };
-    let mut net =
-        NetSubsystem::with_host_net(cfg, budget, NetWakeQueue::new(), Arc::new(DenyHostNet));
-
-    let (tcp_id, _, _) = net
-        .create_socket(i32::from(AF_INET), SOCK_STREAM, 0)
-        .unwrap_or((0, false, false));
-    let ext = GuestSockAddr::Inet(SocketAddr::V4(SocketAddrV4::new(
-        Ipv4Addr::new(1, 1, 1, 1),
-        443,
-    )));
-    assert_eq!(net.start_or_poll_connect(tcp_id, &ext), Err(Errno::Eperm));
-    assert_eq!(net.listen_socket(tcp_id), Err(Errno::Eperm));
-
-    let (udp_id, _, _) = net
-        .create_socket(i32::from(AF_INET), SOCK_DGRAM, 0)
-        .unwrap_or((0, false, false));
-    assert_eq!(
-        net.try_send_socket(udp_id, b"hi", Some(ext), Vec::new()),
-        Err(Errno::Eperm)
-    );
 }

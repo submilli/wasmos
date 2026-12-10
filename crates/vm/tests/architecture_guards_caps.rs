@@ -1,5 +1,6 @@
-//! Time, entropy and host files reach the kernel as capabilities, never from the host directly
-//! (`docs/arch.md` I12, §5.4, §12.5; `docs/arch-plan.md` M7-03, M7-04).
+//! Time, entropy, host files and host sockets reach the kernel as capabilities, never from the
+//! host directly (`docs/arch.md` I12, §5.4, §12.5, §12.6; `docs/arch-plan.md` M7-03, M7-04,
+//! M7-05).
 //!
 //! The kernel reads neither the host's clocks nor its random numbers: every handler gets them
 //! from `KernelState::clock` and `KernelState::entropy`, which the embedder chose. In the VM
@@ -10,6 +11,11 @@
 //! (`HostDir`) and a descriptor holds an open file (`HostFile`), both given to it. It has no
 //! host path type, opens nothing, and its one use of `std::fs` is the `File` a shared
 //! mapping maps, which it is handed and passes on.
+//!
+//! Nor does it open a socket of the host: a connection, a listener and a datagram socket are
+//! `HostTcpStream`, `HostTcpListener` and `HostUdpSocket`, which `HostNet` gives it after
+//! `NetPolicy` allowed the address. It names no socket type of `std` or Tokio, and its Tokio
+//! is built without them.
 
 #![allow(clippy::panic)]
 
@@ -20,12 +26,13 @@ use std::path::{Path, PathBuf};
 const HOST_READS: [&str; 5] = ["Instant::now", "SystemTime::now", ".elapsed()", "getrandom::", "OsRng"];
 
 /// `crates/vm/src` files that may read the host's time or randomness, and why.
-const VM_ALLOWED: [(&str, &str); 5] = [
+const VM_ALLOWED: [(&str, &str); 6] = [
     ("host_caps.rs", "the default providers, `HostClock` and `HostEntropy`"),
     ("metrics.rs", "how long the kernel lock was waited for and held"),
     ("epoch.rs", "the Host's epoch ticker, which ends time slices"),
     ("dyncall/tier.rs", "how long translating a hot region took"),
     ("disk_store.rs", "the age of files in the compiled-module cache"),
+    ("host_net/local.rs", "how long an answer about the host's own addresses is kept"),
 ];
 
 fn workspace_root() -> PathBuf {
@@ -113,6 +120,35 @@ fn names_host_files(line: &str) -> bool {
     line.replace("std::fs::File", "").contains("std::fs") || HOST_FILE_ACCESS.iter().any(|p| line.contains(p))
 }
 
+/// Socket types of `std` and Tokio, and what turns a name into an address.
+const HOST_SOCKET_TYPES: [&str; 9] = [
+    "TcpStream",
+    "TcpListener",
+    "TcpSocket",
+    "UdpSocket",
+    "UnixStream",
+    "UnixListener",
+    "UnixDatagram",
+    "ToSocketAddrs",
+    "lookup_host",
+];
+
+/// Whether `line` has `word` as a whole identifier: `HostTcpStream` does not have `TcpStream`.
+fn has_word(line: &str, word: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices(word).any(|(at, _)| {
+        let before = line.get(..at).and_then(|s| s.chars().next_back());
+        let after = line.get(at.saturating_add(word.len())..).and_then(|s| s.chars().next());
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+    })
+}
+
+/// Whether a line of kernel code names a socket of the host or a way to open one.
+fn names_host_sockets(line: &str) -> bool {
+    ["tokio::net", "socket2", "mio::"].iter().any(|p| line.contains(p))
+        || HOST_SOCKET_TYPES.iter().any(|w| has_word(line, w))
+}
+
 /// Every line of the non-test code under `dir` that `matches`, as
 /// `(path relative to dir, line, text)`.
 fn lines_under(dir: &Path, matches: impl Fn(&str) -> bool) -> Vec<(String, usize, String)> {
@@ -190,6 +226,42 @@ fn kernel_names_no_host_file() {
     assert!(names_host_files("let f = std::fs::read(path)?;"));
     assert!(names_host_files("fn open(root: &Path) {}"));
     assert!(!names_host_files("pub file: std::fs::File,"));
+}
+
+#[test]
+fn kernel_opens_no_host_socket() {
+    let root = workspace_root();
+    let manifest = fs::read_to_string(root.join("crates/kernel/Cargo.toml"))
+        .unwrap_or_else(|e| panic!("read crates/kernel/Cargo.toml: {e}"));
+    for dep in ["socket2", "mio", "hyper", "reqwest", "ureq"] {
+        assert!(
+            !manifest.lines().any(|l| l.trim_start().starts_with(&format!("{dep} "))),
+            "crates/kernel/Cargo.toml must not depend on `{dep}`: host sockets come from `HostNet`"
+        );
+    }
+    let tokio = manifest.lines().find(|l| l.trim_start().starts_with("tokio ")).unwrap_or("");
+    for feature in ["\"net\"", "\"full\"", "\"io-util\"", "\"process\"", "\"fs\""] {
+        assert!(
+            !tokio.contains(feature),
+            "the kernel's Tokio must not have the {feature} feature: it runs tasks and timers, \
+             and `crates/vm/src/host_net/` owns the sockets:\n{tokio}"
+        );
+    }
+    let violations: Vec<String> = lines_under(&root.join("crates/kernel/src"), names_host_sockets)
+        .into_iter()
+        .map(|(rel, n, line)| format!("crates/kernel/src/{rel}:{n}: {line}"))
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "the kernel reaches the host's network only through `HostNet`, after `NetPolicy` \
+         allowed the address (§12.6):\n{}",
+        violations.join("\n")
+    );
+    assert!(names_host_sockets("let s = std::net::TcpStream::connect(addr)?;"));
+    assert!(names_host_sockets("use tokio::net::UdpSocket;"));
+    assert!(names_host_sockets("for a in host.to_socket_addrs()? { let _: &dyn ToSocketAddrs; }"));
+    assert!(!names_host_sockets("stream: Arc<dyn HostTcpStream>,"));
+    assert!(!names_host_sockets("fn bind_udp(&self, at: SocketAddr) -> Result<Arc<dyn HostUdpSocket>, Errno>;"));
 }
 
 #[test]

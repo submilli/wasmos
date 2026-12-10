@@ -1,0 +1,301 @@
+//! The sockets of [`MemHostNet`](super::MemHostNet): a TCP connection as two byte queues, a
+//! listener as a queue of connections, a UDP socket as a queue of datagrams.
+
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use tokio::sync::Notify;
+use wasmos_abi::Errno;
+
+use super::host_net::{
+    AcceptedTcp, HostFuture, HostInterest, HostReady, HostTcpListener, HostTcpStream, HostUdpSocket,
+};
+use super::mem_host_net::MemHostNet;
+
+/// How much one direction of an in-memory connection holds before a write would block.
+pub(super) const MEM_STREAM_CAPACITY: usize = 65_536;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Counts the sockets of a [`MemHostNet`] that are open: one per handle the kernel holds.
+pub(super) struct Live(pub(super) Arc<AtomicUsize>);
+
+impl Live {
+    pub(super) fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Default)]
+struct Pipe {
+    bytes: VecDeque<u8>,
+    /// The writing end will send no more.
+    finished: bool,
+}
+
+/// Both directions of one connection. The guest's end reads `to_guest` and writes `to_peer`.
+#[derive(Default)]
+struct Wire {
+    to_guest: Mutex<Pipe>,
+    to_peer: Mutex<Pipe>,
+    changed: Notify,
+    nodelay: Mutex<bool>,
+}
+
+/// The guest's end of an in-memory TCP connection.
+pub(super) struct MemTcpStream {
+    wire: Arc<Wire>,
+    local: SocketAddr,
+    peer: SocketAddr,
+    _live: Live,
+}
+
+/// The far end of an in-memory TCP connection, held by the test.
+pub struct MemTcpPeer {
+    wire: Arc<Wire>,
+    /// The address the guest's end of the connection has.
+    pub guest_addr: SocketAddr,
+}
+
+pub(super) fn tcp_pair(local: SocketAddr, peer: SocketAddr, live: Live) -> (Arc<MemTcpStream>, MemTcpPeer) {
+    let wire = Arc::new(Wire::default());
+    let stream = Arc::new(MemTcpStream { wire: Arc::clone(&wire), local, peer, _live: live });
+    (stream, MemTcpPeer { wire, guest_addr: local })
+}
+
+impl Drop for MemTcpStream {
+    fn drop(&mut self) {
+        lock(&self.wire.to_peer).finished = true;
+        self.wire.changed.notify_waiters();
+    }
+}
+
+impl MemTcpPeer {
+    /// Sends `data` to the guest, whatever is already waiting there.
+    pub fn write(&self, data: &[u8]) {
+        lock(&self.wire.to_guest).bytes.extend(data);
+        self.wire.changed.notify_waiters();
+    }
+
+    /// Takes everything the guest has sent so far.
+    #[must_use]
+    pub fn read_all(&self) -> Vec<u8> {
+        let taken: Vec<u8> = lock(&self.wire.to_peer).bytes.drain(..).collect();
+        self.wire.changed.notify_waiters();
+        taken
+    }
+
+    /// Ends what this end sends: the guest reads the end of the stream.
+    pub fn finish(&self) {
+        lock(&self.wire.to_guest).finished = true;
+        self.wire.changed.notify_waiters();
+    }
+
+    /// Whether the guest closed its end, or shut down its sending side.
+    #[must_use]
+    pub fn guest_finished(&self) -> bool {
+        lock(&self.wire.to_peer).finished
+    }
+
+    /// Whether the guest's end has `TCP_NODELAY` set.
+    #[must_use]
+    pub fn nodelay(&self) -> bool {
+        *lock(&self.wire.nodelay)
+    }
+}
+
+impl MemTcpStream {
+    fn state(&self) -> HostReady {
+        let rx = lock(&self.wire.to_guest);
+        let tx = lock(&self.wire.to_peer);
+        HostReady {
+            readable: !rx.bytes.is_empty() || rx.finished,
+            read_closed: rx.finished,
+            writable: tx.bytes.len() < MEM_STREAM_CAPACITY,
+            write_closed: tx.finished,
+            error: false,
+        }
+    }
+}
+
+impl HostTcpStream for MemTcpStream {
+    fn local_addr(&self) -> Option<SocketAddr> {
+        Some(self.local)
+    }
+
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        Some(self.peer)
+    }
+
+    fn try_read(&self, buf: &mut [u8], peek: bool) -> Result<usize, Errno> {
+        let mut rx = lock(&self.wire.to_guest);
+        if rx.bytes.is_empty() {
+            return if rx.finished { Ok(0) } else { Err(Errno::Eagain) };
+        }
+        let n = buf.len().min(rx.bytes.len());
+        for (dst, src) in buf.iter_mut().zip(rx.bytes.iter()) {
+            *dst = *src;
+        }
+        if !peek {
+            rx.bytes.drain(..n);
+        }
+        Ok(n)
+    }
+
+    fn try_write(&self, data: &[u8]) -> Result<usize, Errno> {
+        let mut tx = lock(&self.wire.to_peer);
+        if tx.finished {
+            return Err(Errno::Epipe);
+        }
+        let room = MEM_STREAM_CAPACITY.saturating_sub(tx.bytes.len());
+        if room == 0 {
+            return Err(Errno::Eagain);
+        }
+        let n = room.min(data.len());
+        tx.bytes.extend(data.iter().take(n));
+        Ok(n)
+    }
+
+    fn shutdown(&self, read: bool, write: bool) -> Result<(), Errno> {
+        if read {
+            lock(&self.wire.to_guest).finished = true;
+        }
+        if write {
+            lock(&self.wire.to_peer).finished = true;
+        }
+        self.wire.changed.notify_waiters();
+        Ok(())
+    }
+
+    fn set_nodelay(&self, nodelay: bool) {
+        *lock(&self.wire.nodelay) = nodelay;
+    }
+
+    fn take_error(&self) -> Option<Errno> {
+        None
+    }
+
+    fn ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>> {
+        Box::pin(async move {
+            loop {
+                let changed = self.wire.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let now = self.state();
+                if (interest.read && now.readable) || (interest.write && (now.writable || now.write_closed)) {
+                    return Ok(now);
+                }
+                changed.await;
+            }
+        })
+    }
+}
+
+/// A listener the guest opened on an address of the in-memory host.
+pub(super) struct MemTcpListener {
+    pub(super) at: SocketAddr,
+    pub(super) pending: Mutex<VecDeque<(Arc<MemTcpStream>, SocketAddr)>>,
+    pub(super) arrived: Notify,
+    pub(super) net: MemHostNet,
+    pub(super) _live: Live,
+}
+
+impl Drop for MemTcpListener {
+    fn drop(&mut self) {
+        self.net.forget_listener(self.at);
+    }
+}
+
+impl HostTcpListener for MemTcpListener {
+    fn local_addr(&self) -> Option<SocketAddr> {
+        Some(self.at)
+    }
+
+    fn accept(&self) -> HostFuture<'_, Result<AcceptedTcp, Errno>> {
+        Box::pin(async move {
+            loop {
+                let arrived = self.arrived.notified();
+                tokio::pin!(arrived);
+                arrived.as_mut().enable();
+                if let Some((stream, peer)) = lock(&self.pending).pop_front() {
+                    let stream: Arc<dyn HostTcpStream> = stream;
+                    return Ok((stream, peer));
+                }
+                arrived.await;
+            }
+        })
+    }
+}
+
+/// A UDP socket the guest has on an address of the in-memory host.
+pub(super) struct MemUdpSocket {
+    pub(super) at: SocketAddr,
+    pub(super) received: Mutex<VecDeque<(SocketAddr, Vec<u8>)>>,
+    pub(super) arrived: Notify,
+    pub(super) net: MemHostNet,
+    pub(super) _live: Live,
+}
+
+impl Drop for MemUdpSocket {
+    fn drop(&mut self) {
+        self.net.forget_udp(self.at);
+    }
+}
+
+impl HostUdpSocket for MemUdpSocket {
+    fn local_addr(&self) -> Option<SocketAddr> {
+        Some(self.at)
+    }
+
+    fn try_recv_from(&self, buf: &mut [u8], peek: bool) -> Result<(usize, SocketAddr), Errno> {
+        let mut rx = lock(&self.received);
+        let Some((src, data)) = rx.front() else {
+            return Err(Errno::Eagain);
+        };
+        let (src, n) = (*src, buf.len().min(data.len()));
+        for (dst, byte) in buf.iter_mut().zip(data.iter()) {
+            *dst = *byte;
+        }
+        if !peek {
+            rx.pop_front();
+        }
+        Ok((n, src))
+    }
+
+    fn try_send_to(&self, data: &[u8], to: SocketAddr) -> Result<usize, Errno> {
+        self.net.record_datagram(self.at, to, data);
+        Ok(data.len())
+    }
+
+    fn take_error(&self) -> Option<Errno> {
+        None
+    }
+
+    fn ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>> {
+        Box::pin(async move {
+            loop {
+                let arrived = self.arrived.notified();
+                tokio::pin!(arrived);
+                arrived.as_mut().enable();
+                let readable = !lock(&self.received).is_empty();
+                if interest.write || (interest.read && readable) {
+                    return Ok(HostReady { readable, writable: true, ..HostReady::default() });
+                }
+                arrived.await;
+            }
+        })
+    }
+}

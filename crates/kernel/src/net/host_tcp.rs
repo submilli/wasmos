@@ -1,35 +1,31 @@
-//! Readiness-only host TCP socket (`fdnotifier` + direct non-blocking OS buffer I/O)
-//! and pluggable [`HostNetProvider`] trait (`TokioHostNet` default).
+//! A guest TCP socket that is a socket of the host: a [`HostTcpStream`] the OS's
+//! [`HostNet`] connected or accepted, read and written without waiting, with a task that
+//! reports its readiness.
 //!
-//! All background Tokio tasks (connect, readiness notifier, listener accept loop) are owned
-//! via [`SocketTaskHandle`] in the OS's [`SocketTaskRegistry`] and aborted on socket close
-//! or `Os`/`NetSubsystem` drop (`docs/arch-plan.md` M2-05).
+//! All background tasks (connect, readiness notifier) are owned via [`SocketTaskHandle`] in
+//! the OS's [`SocketTaskRegistry`] and aborted on socket close or `Os`/`NetSubsystem` drop
+//! (`docs/arch-plan.md` M2-05). The socket is charged to the OS's budget for as long as it
+//! exists (`host_notify::HOST_SOCKET_CHARGE`).
 
-use std::io;
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::net::TcpStream;
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
     EPOLLRDHUP, EPOLLRDNORM, EPOLLWRNORM, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, SHUT_RD,
     SHUT_RDWR, SHUT_WR,
 };
 
+use crate::budget::BudgetGuard;
 use crate::event::WaitQueue;
 
-use super::addr::io_err_to_errno;
-use super::provider::{
-    HostNetProvider, spawn_tcp_notifier, try_io_peek, try_io_read, try_io_write,
-};
+use super::host_net::{HostNet, HostTcpStream};
+use super::host_notify::spawn_tcp_notifier;
 use super::tasks::{ARM_READ, ARM_WRITE, NotifierArm, SocketTaskHandle, SocketTaskRegistry};
 
 struct HostTcpInner {
-    stream: Arc<TcpStream>,
-    /// Cloned non-blocking `std::net::TcpStream` handle for safe `peek()`, `shutdown()`,
-    /// `take_error()`, and `set_nodelay()` with zero `unsafe` code.
-    ctrl: std::net::TcpStream,
+    stream: Arc<dyn HostTcpStream>,
     local: SocketAddr,
     peer: SocketAddr,
     arm: Arc<NotifierArm>,
@@ -52,6 +48,7 @@ pub(super) struct HostTcpSocket {
     phase: Arc<Mutex<HostConnectPhase>>,
     so_error: Arc<Mutex<Option<Errno>>>,
     wq: WaitQueue,
+    _charge: BudgetGuard,
 }
 
 impl Drop for HostTcpSocket {
@@ -62,10 +59,11 @@ impl Drop for HostTcpSocket {
 
 impl HostTcpSocket {
     pub(super) fn spawn_connect(
-        provider: &dyn HostNetProvider,
+        provider: &dyn HostNet,
         target: SocketAddr,
         wq: WaitQueue,
         tasks: &SocketTaskRegistry,
+        charge: BudgetGuard,
     ) -> Result<Self, Errno> {
         let connect_fut = provider.connect_tcp(target)?;
         let phase = Arc::new(Mutex::new(HostConnectPhase::Connecting {
@@ -83,11 +81,11 @@ impl HostTcpSocket {
             .spawn(async move {
                 let res = connect_fut.await;
                 let (notify_bits, old_phase) = match res {
-                    Ok(tokio_stream) => {
-                        let local = tokio_stream.local_addr().unwrap_or_else(|_| {
+                    Ok(stream) => {
+                        let local = stream.local_addr().unwrap_or_else(|| {
                             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
                         });
-                        let peer = tokio_stream.peer_addr().unwrap_or(target);
+                        let peer = stream.peer_addr().unwrap_or(target);
                         let Ok(mut p) = phase_task.lock() else {
                             return;
                         };
@@ -96,7 +94,7 @@ impl HostTcpSocket {
                             _ => return,
                         };
                         match build_host_tcp_inner(
-                            tokio_stream,
+                            stream,
                             local,
                             peer,
                             wq_task.clone(),
@@ -147,21 +145,24 @@ impl HostTcpSocket {
             phase,
             so_error,
             wq,
+            _charge: charge,
         })
     }
 
     pub(super) fn from_accepted(
-        tokio_stream: TcpStream,
+        stream: Arc<dyn HostTcpStream>,
         local: SocketAddr,
         peer: SocketAddr,
         wq: WaitQueue,
         tasks: &SocketTaskRegistry,
+        charge: BudgetGuard,
     ) -> Result<Self, Errno> {
-        let inner = build_host_tcp_inner(tokio_stream, local, peer, wq.clone(), 0, tasks)?;
+        let inner = build_host_tcp_inner(stream, local, peer, wq.clone(), 0, tasks)?;
         Ok(Self {
             phase: Arc::new(Mutex::new(HostConnectPhase::Connected(inner))),
             so_error: Arc::new(Mutex::new(None)),
             wq,
+            _charge: charge,
         })
     }
 
@@ -247,7 +248,7 @@ impl HostTcpSocket {
             HostConnectPhase::Connected(inner) => {
                 let mut probe = [0_u8; 1];
                 let mut ev = inner.cached_ready.lock().map_or(POLLOUT, |c| *c);
-                match try_io_peek(&inner.stream, &inner.ctrl, &mut probe) {
+                match inner.stream.try_read(&mut probe, true) {
                     Ok(0) => {
                         inner.read_eof.store(true, Ordering::Release);
                         ev |= POLLIN | EPOLLRDHUP;
@@ -256,7 +257,7 @@ impl HostTcpSocket {
                         }
                     }
                     Ok(_) => ev |= POLLIN | EPOLLRDNORM,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    Err(Errno::Eagain) => {
                         ev &= !(POLLIN | EPOLLRDNORM);
                         if let Ok(mut c) = inner.cached_ready.lock() {
                             *c &= !(POLLIN | EPOLLRDNORM);
@@ -284,7 +285,7 @@ impl HostTcpSocket {
         };
         if let HostConnectPhase::Connected(inner) = &*p {
             let mut buf = [0_u8; 8192];
-            if let Ok(n) = inner.ctrl.peek(&mut buf) {
+            if let Ok(n) = inner.stream.try_read(&mut buf, true) {
                 return n;
             }
         }
@@ -299,15 +300,15 @@ impl HostTcpSocket {
         }
         if let Ok(p) = self.phase.lock() {
             if let HostConnectPhase::Connected(inner) = &*p {
-                if let Ok(Some(os_err)) = inner.ctrl.take_error() {
-                    return io_err_to_errno(&os_err) as i32;
+                if let Some(errno) = inner.stream.take_error() {
+                    return errno as i32;
                 }
             }
         }
         0
     }
 
-    /// Direct non-blocking read from the OS kernel socket buffer — zero intermediate copy.
+    /// Reads from the host socket's buffer without waiting, at most 64 KiB a call.
     pub(super) fn try_read(&self, max_len: usize, peek: bool) -> Result<Option<Vec<u8>>, Errno> {
         let p = self.phase.lock().map_err(|_| Errno::Eio)?;
         match &*p {
@@ -321,12 +322,7 @@ impl HostTcpSocket {
             }
             HostConnectPhase::Connected(inner) => {
                 let mut buf = vec![0_u8; max_len.min(65_536)];
-                let io_res = if peek {
-                    try_io_peek(&inner.stream, &inner.ctrl, &mut buf)
-                } else {
-                    try_io_read(&inner.stream, &inner.ctrl, &mut buf)
-                };
-                match io_res {
+                match inner.stream.try_read(&mut buf, peek) {
                     Ok(n) => {
                         buf.truncate(n);
                         if n == 0 {
@@ -337,20 +333,20 @@ impl HostTcpSocket {
                         }
                         Ok(Some(buf))
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    Err(Errno::Eagain) => {
                         if let Ok(mut c) = inner.cached_ready.lock() {
                             *c &= !(POLLIN | EPOLLRDNORM);
                         }
                         inner.arm.arm(ARM_READ);
                         Ok(None)
                     }
-                    Err(e) => Err(io_err_to_errno(&e)),
+                    Err(e) => Err(e),
                 }
             }
         }
     }
 
-    /// Direct non-blocking write to the OS kernel socket buffer — zero intermediate copy.
+    /// Writes to the host socket's buffer without waiting.
     pub(super) fn try_write(&self, data: &[u8]) -> Result<Option<usize>, Errno> {
         let p = self.phase.lock().map_err(|_| Errno::Eio)?;
         match &*p {
@@ -363,31 +359,31 @@ impl HostTcpSocket {
                 Err(*errno)
             }
             HostConnectPhase::Connected(inner) => {
-                match try_io_write(&inner.stream, &inner.ctrl, data) {
+                match inner.stream.try_write(data) {
                     Ok(n) => Ok(Some(n)),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    Err(Errno::Eagain) => {
                         if let Ok(mut c) = inner.cached_ready.lock() {
                             *c &= !(POLLOUT | EPOLLWRNORM);
                         }
                         inner.arm.arm(ARM_WRITE);
                         Ok(None)
                     }
-                    Err(e) => Err(io_err_to_errno(&e)),
+                    Err(e) => Err(e),
                 }
             }
         }
     }
 
     pub(super) fn shutdown(&self, how: i32) -> Result<(), Errno> {
-        let mode = match how {
-            SHUT_RD => Shutdown::Read,
-            SHUT_WR => Shutdown::Write,
-            SHUT_RDWR => Shutdown::Both,
+        let (read, write) = match how {
+            SHUT_RD => (true, false),
+            SHUT_WR => (false, true),
+            SHUT_RDWR => (true, true),
             _ => return Err(Errno::Einval),
         };
         let p = self.phase.lock().map_err(|_| Errno::Eio)?;
         if let HostConnectPhase::Connected(inner) = &*p {
-            inner.ctrl.shutdown(mode).map_err(|e| io_err_to_errno(&e))?;
+            inner.stream.shutdown(read, write)?;
             if matches!(how, SHUT_RD | SHUT_RDWR) {
                 inner.read_eof.store(true, Ordering::Release);
                 if let Ok(mut c) = inner.cached_ready.lock() {
@@ -403,7 +399,7 @@ impl HostTcpSocket {
     pub(super) fn set_nodelay(&self, nodelay: bool) {
         if let Ok(p) = self.phase.lock() {
             if let HostConnectPhase::Connected(inner) = &*p {
-                let _ = inner.ctrl.set_nodelay(nodelay);
+                inner.stream.set_nodelay(nodelay);
             }
         }
     }
@@ -419,17 +415,14 @@ impl HostTcpSocket {
 }
 
 fn build_host_tcp_inner(
-    tokio_stream: TcpStream,
+    stream: Arc<dyn HostTcpStream>,
     local: SocketAddr,
     peer: SocketAddr,
     wq: WaitQueue,
     initial_arm: u8,
     tasks: &SocketTaskRegistry,
 ) -> Result<HostTcpInner, Errno> {
-    let std_stream = tokio_stream.into_std().map_err(|e| io_err_to_errno(&e))?;
-    let _ = std_stream.set_nodelay(true);
-    let ctrl = std_stream.try_clone().map_err(|e| io_err_to_errno(&e))?;
-    let stream = Arc::new(TcpStream::from_std(std_stream).map_err(|e| io_err_to_errno(&e))?);
+    stream.set_nodelay(true);
 
     let arm = Arc::new(NotifierArm::new(initial_arm));
     let cached_ready = Arc::new(Mutex::new(POLLOUT | EPOLLWRNORM));
@@ -443,7 +436,6 @@ fn build_host_tcp_inner(
 
     Ok(HostTcpInner {
         stream,
-        ctrl,
         local,
         peer,
         arm,

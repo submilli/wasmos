@@ -155,9 +155,9 @@ pub fn sys_bind(ctx: &mut SyscallCtx<'_>, fd: i32, addr_ptr: u64, addrlen: i32) 
 }
 
 /// `SYS_listen` (`nr = 201`).
-pub fn sys_listen(ctx: &mut SyscallCtx<'_>, fd: i32, _backlog: i32) -> SyscallOutcome {
+pub fn sys_listen(ctx: &mut SyscallCtx<'_>, fd: i32, backlog: i32) -> SyscallOutcome {
     lookup_socket_fd(ctx.kernel, fd)
-        .and_then(|(sock_id, _)| ctx.kernel.net.listen_socket(sock_id))
+        .and_then(|(sock_id, _)| ctx.kernel.net.listen_socket(sock_id, backlog))
         .map(|()| 0)
         .into()
 }
