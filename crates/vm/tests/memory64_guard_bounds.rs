@@ -6,11 +6,13 @@
 mod support;
 mod wasm_builders;
 
-use support::{Arg, WasmOs as TestWasmOs, WasmProg, decode_i64s};
-use wasm_builders::{WasmMod, op_mem, run_async};
+use std::sync::Arc;
+
+use support::{Arg, OsConfig, WasmProg, decode_i64s, new_host, run_os_blocking, wasm_config};
+use wasm_builders::{WasmMod, op_mem};
 use wasmos_abi::linux::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use wasmos_abi::{DEFAULT_TASK_SIZE, Errno};
-use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, GuestFault, Host, KernelError, WasmOs};
+use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, GuestFault, Host, KernelError};
 use wasmtime::{Config, Engine, Extern, Instance, Memory, MemoryTypeBuilder, Module, Store, Trap};
 
 fn immovable_engine(reservation: u64, guard_size: u64) -> Engine {
@@ -85,7 +87,9 @@ fn default_task_size_is_256_gib_and_exceeding_task_size_returns_enomem() {
     let default_host = Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}"));
     assert_eq!(default_host.task_size(), 256 << 30);
 
-    let default_os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+    let default_os = new_host()
+        .create_os(OsConfig { memory_max: 64 << 20, ..OsConfig::default() })
+        .unwrap_or_else(|e| panic!("create_os: {e:?}"));
     assert_eq!(default_os.task_size(), 256 << 30);
 
     for bad_task_size in [0_u64, 4096, 100_000] {
@@ -101,9 +105,15 @@ fn default_task_size_is_256_gib_and_exceeding_task_size_returns_enomem() {
 
     // Configure a 4 MiB per-process `TASK_SIZE` with a 64 MiB OS budget: `mmap` asking for 8 MiB
     // must fail cleanly with `-ENOMEM` (never crashing the guest or host).
-    let small_ts_os = WasmOs::with_cache_and_task_size(64 << 20, 4 << 20, None)
-        .unwrap_or_else(|e| panic!("with_cache_and_task_size: {e:?}"));
+    let small_ts_host = Arc::new(
+        Host::with_task_size(None, DEFAULT_MODULE_CACHE_BYTES, 4 << 20)
+            .unwrap_or_else(|e| panic!("Host::with_task_size: {e:?}")),
+    );
+    let small_ts_os = small_ts_host
+        .create_os(OsConfig { memory_max: 64 << 20, ..OsConfig::default() })
+        .unwrap_or_else(|e| panic!("create_os: {e:?}"));
     assert_eq!(small_ts_os.task_size(), 4 << 20);
+    drop(small_ts_os);
 
     let mut p = WasmProg::new().with_kernel_block();
     let _ = p.record_sys(
@@ -118,12 +128,14 @@ fn default_task_size_is_256_gib_and_exceeding_task_size_returns_enomem() {
         ],
     );
     let wasm = p.finish();
-    let out = run_async(small_ts_os.run_command(&wasm, &["/bin/mmap-over-ts"], &[], b""))
-        .unwrap_or_else(|e| panic!("run_command: {e:?}"));
+    let cfg = OsConfig {
+        memory_max: 64 << 20,
+        ..wasm_config(&wasm, &["/bin/mmap-over-ts"], &[], b"")
+    };
+    let out = run_os_blocking(&small_ts_host, cfg).unwrap_or_else(|e| panic!("run: {e:?}"));
     assert_eq!(out.exit_code, 0);
     assert_eq!(decode_i64s(&out.stdout), vec![Errno::Enomem.to_syscall_ret()]);
 
-    let _ = TestWasmOs::new;
 }
 
 #[test]

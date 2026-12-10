@@ -1,6 +1,6 @@
 //! ELF64 builders wrapping a [`Batch`] of generated RV64GCV programs for:
 //! 1. Linux user-mode (`user_elf` at `0x1_0000`): run by `wasmos-rv64` (`run` and `run_cached`)
-//!    and translated ahead of time by `wasmos-rv64-aot` under `WasmOs`.
+//!    and translated ahead of time by `wasmos-rv64-aot` in a WasmOS `Os`.
 //! 2. Bare-metal HTIF (`htif_elf` at `0x8000_0000`): run by Sail (`sail_riscv_sim`) and Spike
 //!    (`riscv-isa-sim`), exporting `tohost`, `fromhost`, `begin_signature`, and `end_signature`.
 

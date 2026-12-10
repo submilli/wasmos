@@ -20,7 +20,7 @@ use std::error::Error;
 use std::time::Instant;
 
 use wasmos_abi::image::ImageFormat;
-use wasmos_vm::WasmOs;
+use wasmos_vm::Host;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = std::env::args().nth(1).ok_or("usage: compile_time FILE")?;
@@ -34,10 +34,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         0
     };
-    // A new OS has an empty module cache and, made this way, no disk cache.
-    let os = WasmOs::new(256 << 20).map_err(|e| format!("{e:?}"))?;
+    // A new Host has an empty module cache and, made this way, no disk cache.
+    let host = Host::new().map_err(|e| format!("{e:?}"))?;
     let start = Instant::now();
-    let (module, _) = os.compile(&bytes).map_err(|e| format!("{e:?}"))?;
+    let (module, _) = host.compile(&bytes).map_err(|e| format!("{e:?}"))?;
     let total_ns = start.elapsed().as_nanos();
     let compiled = module.serialize()?;
     if let Some(out) = std::env::args().nth(2) {

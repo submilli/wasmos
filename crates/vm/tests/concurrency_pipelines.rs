@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use support::{Arg, BaseImage, WasmOs, WasmProg, decode_i64s, linux};
+use support::{
+    Arg, BaseImage, LeakCheck, OsConfig, WasmProg, decode_i64s, linux, start_os, strs, test_runtime,
+};
 use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, Host, OsOutcome};
 
 const TASK_SIZE_1GIB: u64 = 1_u64 << 30;
@@ -314,12 +316,6 @@ fn run_pipeline_matrix(vcpus: usize, workers: usize) {
         )
         .unwrap_or_else(|e| panic!("Host::with_epoch_tick_interval: {e}")),
     );
-    let wasm_os = Arc::new(
-        WasmOs::with_host(Arc::clone(&host), 128 << 20)
-            .with_vcpus(vcpus)
-            .with_slice_ticks(1),
-    );
-
     let mut base = BaseImage::new();
     base.insert_file("/bin/sup", 0o755, build_pipeline_supervisor_wasm(PIPELINES));
     base.insert_file("/bin/xform", 0o755, build_xform_wasm());
@@ -333,35 +329,27 @@ fn run_pipeline_matrix(vcpus: usize, workers: usize) {
         base.insert_file(&format!("/bin/sink_{idx}"), 0o755, build_sink_wasm(tag));
     }
 
-    let cfg = support::VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/sup".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: support::WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: support::NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/sup"]),
+        memory_max: 128 << 20,
+        vcpus,
+        slice_ticks: 1,
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let obs_os = Arc::clone(&wasm_os);
-    let (out, max_switches, peak_rq) = rt.block_on(async {
+    let (out, max_switches, peak_rq, leak) = test_runtime().block_on(async {
+        let handle = start_os(&host, cfg).await;
+        let leak = LeakCheck::of(&handle);
+        let os = Arc::clone(handle.os());
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let sampler = tokio::spawn(async move {
             let mut switches = 0_u64;
             let mut rq = 0_usize;
             loop {
-                if let Some(os) = obs_os.active_os() {
-                    let m = os.scheduler_metrics();
-                    switches = switches.max(m.process_switches);
-                    rq = rq.max(m.run_queue_max_len);
-                }
+                let m = os.scheduler_metrics();
+                switches = switches.max(m.process_switches);
+                rq = rq.max(m.run_queue_max_len);
                 tokio::select! {
                     _ = &mut stop_rx => break,
                     () = tokio::time::sleep(Duration::from_millis(1)) => {}
@@ -369,13 +357,13 @@ fn run_pipeline_matrix(vcpus: usize, workers: usize) {
             }
             (switches, rq)
         });
-        let res = wasm_os
-            .run_vm(cfg, None, None)
+        let res = handle
+            .wait()
             .await
-            .unwrap_or_else(|e| panic!("run_vm ({vcpus} vCPUs / {workers} workers): {e:?}"));
+            .unwrap_or_else(|e| panic!("wait ({vcpus} vCPUs / {workers} workers): {e}"));
         let _ = stop_tx.send(());
         let (sw, rq) = sampler.await.unwrap_or((0, 0));
-        (res, sw, rq)
+        (res, sw, rq, leak)
     });
 
     assert_eq!(out.outcome, OsOutcome::Exited(0));
@@ -406,8 +394,7 @@ fn run_pipeline_matrix(vcpus: usize, workers: usize) {
         );
     }
 
-    assert!(wasm_os.active_os().is_none());
-    assert_eq!(wasm_os.budget().used(), 0);
+    leak.assert_released();
     assert_eq!(host.live_address_spaces(), 0);
 }
 
@@ -433,24 +420,14 @@ fn busybox_parallel_four_stage_shell_pipelines_on_four_vcpus() {
         )
         .unwrap_or_else(|e| panic!("Host: {e}")),
     );
-    let mut os = WasmOs::with_host(Arc::clone(&host), 128 << 20)
-        .with_vcpus(4)
-        .with_slice_ticks(1);
-
-    os.register_multicall_binary(
-        "/bin/busybox",
-        &[
-            "/bin/sh",
-            "/bin/seq",
-            "/bin/tr",
-            "/bin/sort",
-            "/bin/head",
-            "/bin/wc",
-            "/bin/cat",
-        ],
-        &busybox,
-    )
-    .unwrap_or_else(|e| panic!("register busybox: {e:?}"));
+    let busybox: Arc<[u8]> = Arc::from(busybox);
+    let mut rootfs = BaseImage::new();
+    for path in [
+        "/bin/busybox", "/bin/sh", "/bin/seq", "/bin/tr", "/bin/sort", "/bin/head", "/bin/wc",
+        "/bin/cat",
+    ] {
+        rootfs.insert_file(path, 0o755, Arc::clone(&busybox));
+    }
 
     let script = "\
         (seq 1 400 | tr '0-9' 'a-j' | sort -r | head -n 50 | wc -l > /tmp/p1) & \
@@ -460,18 +437,21 @@ fn busybox_parallel_four_stage_shell_pipelines_on_four_vcpus() {
         wait; \
         cat /tmp/p1 /tmp/p2 /tmp/p3 /tmp/p4";
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let out = rt
-        .block_on(os.run_registered(
-            "/bin/sh",
-            &["/bin/sh", "-c", script],
-            &["PATH=/bin"],
-            b"",
-        ))
-        .unwrap_or_else(|e| panic!("busybox parallel pipelines: {e:?}"));
+    let cfg = OsConfig {
+        rootfs,
+        argv: strs(&["/bin/sh", "-c", script]),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 128 << 20,
+        vcpus: 4,
+        slice_ticks: 1,
+        ..OsConfig::default()
+    };
+    let (out, leak) = test_runtime().block_on(async {
+        let handle = start_os(&host, cfg).await;
+        let leak = LeakCheck::of(&handle);
+        let out = handle.wait().await.unwrap_or_else(|e| panic!("busybox parallel pipelines: {e}"));
+        (out, leak)
+    });
 
     assert_eq!(out.outcome, OsOutcome::Exited(0));
     assert_eq!(out.exit_code, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
@@ -482,7 +462,7 @@ fn busybox_parallel_four_stage_shell_pipelines_on_four_vcpus() {
         .collect();
     // `seq 1 300` byte count: 9*2 ("1\n".."9\n") + 90*3 ("10\n".."99\n") + 201*4 ("100\n".."300\n") = 18 + 270 + 804 = 1092.
     assert_eq!(lines, vec!["50", "120", "75", "1092"]);
-    assert_eq!(os.budget().used(), 0);
+    assert_eq!(leak.budget.used(), 0);
     assert_eq!(host.live_address_spaces(), 0);
 }
 

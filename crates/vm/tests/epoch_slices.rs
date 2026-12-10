@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use support::{Arg, Errno, WasmOs, WasmProg, decode_i64s};
+use support::{Arg, BaseImage, Errno, OsConfig, WasmProg, decode_i64s, run_os, wasm_config};
 use wasmos_vm::{
     DEFAULT_EPOCH_TICK_INTERVAL, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_SLICE_TICKS,
     DEFAULT_TASK_SIZE, GuestFault, Host, HostYieldHook, KernelError, MAX_SLICE_TICKS,
+    duration_to_slice_ticks,
 };
 
 /// Zero-syscall, call-free infinite tight loop: `(loop (br 0))`.
@@ -116,6 +117,28 @@ fn build_preemption_probe_mod(rounds: usize) -> Vec<u8> {
     p.finish()
 }
 
+/// A 64 MiB OS that runs `/bin/<main>` (`main_wasm`) with `/bin/spinner` (`spinner`) beside it.
+fn spinner_config(
+    main: &str,
+    main_wasm: &[u8],
+    spinner: &[u8],
+    vcpus: usize,
+    slice_ticks: u64,
+) -> OsConfig {
+    let exe = format!("/bin/{main}");
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file("/bin/spinner", 0o755, spinner.to_vec());
+    rootfs.insert_file(&exe, 0o755, main_wasm.to_vec());
+    OsConfig {
+        rootfs,
+        argv: vec![exe],
+        memory_max: 64 << 20,
+        vcpus,
+        slice_ticks,
+        ..OsConfig::default()
+    }
+}
+
 fn make_host(tick_interval: Duration, workers: usize) -> Arc<Host> {
     Arc::new(
         Host::with_epoch_tick_interval(
@@ -135,20 +158,17 @@ async fn tight_loop_cannot_hold_vcpu_beyond_one_slice() {
     let slice_ticks = 2_u64; // 8ms nominal slice
     let host = make_host(tick, 2);
 
-    let mut os = WasmOs::with_host(Arc::clone(&host), 64 << 20)
-        .with_vcpus(1)
-        .with_slice_ticks(slice_ticks);
+    let spinner = build_infinite_tight_loop_mod();
+    let probe = build_preemption_probe_mod(5);
+    let os = host
+        .create_os(spinner_config("probe", &probe, &spinner, 1, slice_ticks))
+        .unwrap_or_else(|e| panic!("create_os: {e:?}"));
     assert_eq!(os.slice_ticks(), slice_ticks);
     assert_eq!(os.slice_duration(), Duration::from_millis(8));
 
-    let spinner = build_infinite_tight_loop_mod();
-    let probe = build_preemption_probe_mod(5);
-    os.register_binary("/bin/spinner", &spinner)
-        .unwrap_or_else(|e| panic!("register spinner: {e:?}"));
-
     let t0 = Instant::now();
     let out = os
-        .run_command(&probe, &["/bin/probe"], &[], b"")
+        .run()
         .await
         .unwrap_or_else(|e| panic!("run probe failed: {e:?}"));
     let wall = t0.elapsed();
@@ -193,12 +213,6 @@ async fn pid1_exit_interrupts_long_slice_spinner_on_sibling_vcpu_immediately() {
     // child that immediately occupies vCPU #2, yields briefly, then exits. `bump_epoch_for_shutdown`
     // must advance past the full slice so teardown finishes immediately rather than waiting 2s.
     let host = make_host(Duration::from_millis(2), 4);
-    let mut os = WasmOs::with_host(Arc::clone(&host), 64 << 20)
-        .with_vcpus(2)
-        .with_slice_ticks(1_000);
-    os.register_binary("/bin/spinner", &build_infinite_tight_loop_mod())
-        .unwrap_or_else(|e| panic!("register spinner: {e:?}"));
-
     let mut p = WasmProg::new().with_mem_pages(2);
     let child_exe = p.cstr("/bin/spinner");
     let child_argv = p.str_vec(&["/bin/spinner"]);
@@ -224,9 +238,9 @@ async fn pid1_exit_interrupts_long_slice_spinner_on_sibling_vcpu_immediately() {
     p.raw(&[0x1a]);
     let parent = p.finish();
 
+    let spinner = build_infinite_tight_loop_mod();
     let t0 = Instant::now();
-    let out = os
-        .run_command(&parent, &["/bin/parent"], &[], b"")
+    let out = run_os(&host, spinner_config("parent", &parent, &spinner, 2, 1_000))
         .await
         .unwrap_or_else(|e| panic!("run parent failed: {e:?}"));
     let wall = t0.elapsed();
@@ -245,15 +259,8 @@ async fn configurable_slice_ticks_scales_tight_loop_slice_length() {
     let probe = build_preemption_probe_mod(4);
 
     // Run 1: 1-tick slices (5ms nominal each -> ~20ms total for 4 rounds).
-    let mut short_os = WasmOs::with_host(Arc::clone(&host), 64 << 20)
-        .with_vcpus(1)
-        .with_slice_ticks(1);
-    short_os
-        .register_binary("/bin/spinner", &spinner)
-        .unwrap_or_else(|e| panic!("register spinner: {e:?}"));
     let ep_short_0 = host.current_epoch();
-    let short_out = short_os
-        .run_command(&probe, &["/bin/probe"], &[], b"")
+    let short_out = run_os(&host, spinner_config("probe", &probe, &spinner, 1, 1))
         .await
         .unwrap_or_else(|e| panic!("short run failed: {e:?}"));
     let ep_short_delta = host.current_epoch().saturating_sub(ep_short_0);
@@ -267,15 +274,8 @@ async fn configurable_slice_ticks_scales_tight_loop_slice_length() {
         .saturating_sub(short_vals.first().copied().unwrap_or(0));
 
     // Run 2: 6-tick slices (30ms nominal each -> ~120ms total for 4 rounds).
-    let mut long_os = WasmOs::with_host(Arc::clone(&host), 64 << 20)
-        .with_vcpus(1)
-        .with_slice_ticks(6);
-    long_os
-        .register_binary("/bin/spinner", &spinner)
-        .unwrap_or_else(|e| panic!("register spinner: {e:?}"));
     let ep_long_0 = host.current_epoch();
-    let long_out = long_os
-        .run_command(&probe, &["/bin/probe"], &[], b"")
+    let long_out = run_os(&host, spinner_config("probe", &probe, &spinner, 1, 6))
         .await
         .unwrap_or_else(|e| panic!("long run failed: {e:?}"));
     let ep_long_delta = host.current_epoch().saturating_sub(ep_long_0);
@@ -316,27 +316,23 @@ async fn two_oses_share_one_host_ticker_with_independent_slices_and_yield_hook()
     let spinner = build_infinite_tight_loop_mod();
     let probe = build_preemption_probe_mod(3);
 
-    let mut os_a = WasmOs::with_host(Arc::clone(&host), 64 << 20)
-        .with_vcpus(1)
-        .with_slice_duration(Duration::from_millis(5));
-    let mut os_b = WasmOs::with_host(Arc::clone(&host), 64 << 20)
-        .with_vcpus(1)
-        .with_slice_duration(Duration::from_millis(25));
+    let slice_of = |d: Duration| duration_to_slice_ticks(d, host.epoch_tick_interval());
+    let os_a = host
+        .create_os(spinner_config("probe", &probe, &spinner, 1, slice_of(Duration::from_millis(5))))
+        .unwrap_or_else(|e| panic!("create_os a: {e:?}"));
+    let os_b = host
+        .create_os(spinner_config("probe", &probe, &spinner, 1, slice_of(Duration::from_millis(25))))
+        .unwrap_or_else(|e| panic!("create_os b: {e:?}"));
     assert_eq!(os_a.slice_ticks(), 1);
     assert_eq!(os_b.slice_ticks(), 5);
     assert_eq!(os_a.slice_duration(), Duration::from_millis(5));
     assert_eq!(os_b.slice_duration(), Duration::from_millis(25));
 
-    os_a.register_binary("/bin/spinner", &spinner)
-        .unwrap_or_else(|e| panic!("register spinner a: {e:?}"));
-    os_b.register_binary("/bin/spinner", &spinner)
-        .unwrap_or_else(|e| panic!("register spinner b: {e:?}"));
-
     let mut host_hook = HostYieldHook::new(Arc::clone(&host), 2);
     let t0 = Instant::now();
     let (res_a, res_b, hook_yielded) = tokio::join!(
-        os_a.run_command(&probe, &["/bin/probe"], &[], b""),
-        os_b.run_command(&probe, &["/bin/probe"], &[], b""),
+        os_a.run(),
+        os_b.run(),
         async {
             let mut yielded = false;
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -396,17 +392,22 @@ async fn invalid_tick_interval_and_slice_lengths_fail_with_einval() {
     let host = make_host(Duration::from_millis(2), 2);
     let probe = build_infinite_tight_loop_mod();
 
-    for bad_os in [
-        WasmOs::with_host(Arc::clone(&host), 16 << 20).with_slice_ticks(0),
-        WasmOs::with_host(Arc::clone(&host), 16 << 20)
-            .with_slice_ticks(MAX_SLICE_TICKS.saturating_add(1)),
-        WasmOs::with_host(Arc::clone(&host), 16 << 20).with_slice_duration(Duration::ZERO),
+    for bad_slice in [
+        0,
+        MAX_SLICE_TICKS.saturating_add(1),
+        duration_to_slice_ticks(Duration::ZERO, host.epoch_tick_interval()),
     ] {
-        match bad_os.run_command(&probe, &["/bin/app"], &[], b"").await {
+        let cfg = OsConfig {
+            memory_max: 16 << 20,
+            slice_ticks: bad_slice,
+            ..wasm_config(&probe, &["/bin/app"], &[], b"")
+        };
+        match host.create_os(cfg) {
             Err(KernelError::Guest(GuestFault::InvalidBinary { errno, .. })) => {
                 assert_eq!(errno, Errno::Einval);
             }
-            other => panic!("expected EINVAL for invalid slice length, got {other:?}"),
+            Ok(_) => panic!("expected EINVAL for invalid slice length {bad_slice}"),
+            Err(other) => panic!("expected EINVAL for invalid slice length, got {other:?}"),
         }
     }
 }

@@ -1,5 +1,5 @@
 //! Docker-style CLI (`wasmos`) for pulling, inspecting, loading, and running
-//! `linux/wasm64` OCI container images on a `1 OS = 1 vCPU = 1 Store` async kernel.
+//! `linux/wasm64` OCI container images, each run as one OS on an in-process Host.
 
 mod args;
 mod commands;

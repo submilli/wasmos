@@ -6,9 +6,11 @@
 
 mod support;
 
+use std::sync::Arc;
+
 use support::{
-    decode_i64s, linux, push_sleb, push_uleb, run_wasm_with_env, BaseImage, DynMod, NetworkConfig,
-    VmRunConfig, WasmOs, WinSize,
+    decode_i64s, linux, new_host, push_sleb, push_uleb, run_wasm_with_env, start_os, strs,
+    test_runtime, BaseImage, DynMod, NetworkConfig, OsConfig,
 };
 
 struct Code(Vec<u8>);
@@ -244,22 +246,18 @@ fn dynamic_threads_isolate_sp_kb_tls_and_lazy_dlopen_dtv_without_vma_leak() {
     base.insert_file("/lib/libboot_tls.so", 0o755, build_boot_tls_so());
     base.insert_file("/opt/libplug_tls.so", 0o755, build_plug_tls_so());
 
-    let os = WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs: {e:?}"));
     base.insert_file("/bin/dyn_threads", 0o755, pie.encode());
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/dyn_threads".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/dyn_threads"]),
+        memory_max: 128 << 20,
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap_or_else(|e| panic!("{e}"));
-    let out = rt.block_on(os.run_vm(cfg, None, None)).unwrap_or_else(|e| panic!("{e:?}"));
+    let (out, budget) = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let budget = Arc::clone(handle.budget());
+        (handle.wait().await.unwrap_or_else(|e| panic!("{e:?}")), budget)
+    });
     assert_eq!(
         out.exit_code,
         0,
@@ -267,7 +265,7 @@ fn dynamic_threads_isolate_sp_kb_tls_and_lazy_dlopen_dtv_without_vma_leak() {
         String::from_utf8_lossy(&out.stderr),
         out.crashes
     );
-    assert_eq!(os.budget().used(), 0, "lazy DTV VMAs must be reclaimed on thread/process exit");
+    assert_eq!(budget.used(), 0, "lazy DTV VMAs must be reclaimed on thread/process exit");
 
     assert_eq!(
         decode_i64s(&out.stdout),

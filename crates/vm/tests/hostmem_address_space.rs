@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, NetworkConfig, PAGE_SIZE, TargetHeader, VmInputEvent, VmRunConfig, WasmOs,
-    WasmProg, WinSize, kernel_block, linux, push_uleb,
+    Arg, BaseImage, Console, Host, OsConfig, PAGE_SIZE, TargetHeader, VmInputEvent, WasmProg,
+    kernel_block, linux, new_host, push_uleb, run_os, start_os, strs, test_runtime, wasm_config,
 };
 use tokio::sync::mpsc;
-use wasmos_vm::{AddressSpaceStats, DEFAULT_TASK_SIZE, Os};
+use wasmos_vm::{AddressSpaceStats, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, Os};
 
 const INIT_PAGES: u64 = 16;
 const MMAP_PAGES: u64 = 64;
@@ -133,40 +133,28 @@ async fn wait_for_tty_stop(os: &Os, cond: impl Fn(&wasmos_kernel::state::KernelS
     }
 }
 
-fn run_scenario(wasm_os: Arc<WasmOs>, task_size: u64) {
-    assert_eq!(wasm_os.task_size(), task_size);
-    assert_eq!(wasm_os.host().live_address_spaces(), 0);
+fn run_scenario(host: Arc<Host>, task_size: u64) {
+    assert_eq!(host.task_size(), task_size);
+    assert_eq!(host.live_address_spaces(), 0);
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/parent", 0o755, build_parent_wasm());
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/parent".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/parent"]),
+        memory_max: 128 << 20,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let driver_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let (out, budget) = test_runtime().block_on(async {
+        let handle = start_os(&host, cfg).await;
+        assert_eq!(handle.task_size(), task_size);
+        let budget = Arc::clone(handle.budget());
+        let os = Arc::clone(handle.os());
         let observer = tokio::spawn(async move {
-            let os = loop {
-                if let Some(os) = driver_os.active_os() {
-                    break os;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            };
-            let host = Arc::clone(driver_os.host());
+            let host = Arc::clone(os.host());
 
             // Stage 1: PID 1 and its forked child are alive.
             wait_for_tty_stop(&os, |k| {
@@ -216,49 +204,41 @@ fn run_scenario(wasm_os: Arc<WasmOs>, task_size: u64) {
             let _ = in_tx.send(VmInputEvent::Eof);
         });
 
-        let res = wasm_os
-            .run_vm(cfg, Some(in_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
         observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
-        res
+        (res, budget)
     });
 
     assert_eq!(out.exit_code, 0);
-    assert_eq!(wasm_os.budget().used(), 0);
-    assert_eq!(wasm_os.host().live_address_spaces(), 0, "no reservation outlives its OS");
-    assert_eq!(wasm_os.host().committed_address_space_bytes(), 0);
+    assert_eq!(budget.used(), 0);
+    assert_eq!(host.live_address_spaces(), 0, "no reservation outlives its OS");
+    assert_eq!(host.committed_address_space_bytes(), 0);
 }
 
 #[test]
 fn every_process_memory_is_a_hostmem_reservation_of_the_default_task_size() {
-    let wasm_os = WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    run_scenario(Arc::new(wasm_os), DEFAULT_TASK_SIZE);
+    run_scenario(new_host(), DEFAULT_TASK_SIZE);
 }
 
 #[test]
 fn the_reservation_follows_a_configured_task_size() {
     let task_size = 1_u64 << 30;
-    let wasm_os = WasmOs::with_cache_and_task_size(128 << 20, task_size, None)
-        .unwrap_or_else(|e| panic!("WasmOs::with_cache_and_task_size: {e:?}"));
-    run_scenario(Arc::new(wasm_os), task_size);
+    let host = Host::with_task_size(None, DEFAULT_MODULE_CACHE_BYTES, task_size)
+        .unwrap_or_else(|e| panic!("Host::with_task_size: {e:?}"));
+    run_scenario(Arc::new(host), task_size);
 }
 
 #[test]
 fn many_short_lived_processes_leave_no_reservation_behind() {
-    let wasm_os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+    let host = new_host();
     let wasm = WasmProg::new().with_mem_pages(4).finish();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
+    let rt = test_runtime();
     for _ in 0..64 {
-        let out = rt
-            .block_on(wasm_os.run_command(&wasm, &["/bin/test"], &[], &[]))
-            .unwrap_or_else(|e| panic!("run_command: {e:?}"));
+        // Each run has a budget of its own, which `run_os` checks is back to 0.
+        let cfg = OsConfig { memory_max: 64 << 20, ..wasm_config(&wasm, &["/bin/test"], &[], &[]) };
+        let out = rt.block_on(run_os(&host, cfg)).unwrap_or_else(|e| panic!("run: {e:?}"));
         assert_eq!(out.exit_code, 0);
-        assert_eq!(wasm_os.host().live_address_spaces(), 0);
-        assert_eq!(wasm_os.host().committed_address_space_bytes(), 0);
+        assert_eq!(host.live_address_spaces(), 0);
+        assert_eq!(host.committed_address_space_bytes(), 0);
     }
-    assert_eq!(wasm_os.budget().used(), 0);
 }

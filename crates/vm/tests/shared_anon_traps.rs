@@ -8,12 +8,14 @@
 
 #[cfg(unix)]
 mod unix_tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use wasmos_vm::OsOutcome;
 
     use super::support::{
-        Arg, PAGE_SIZE, TargetHeader, WasmOs, WasmProg, decode_i64s, linux,
+        Arg, OsConfig, PAGE_SIZE, TargetHeader, WasmProg, decode_i64s, linux, new_host, start_os,
+        wasm_config,
     };
 
     const P: u64 = PAGE_SIZE;
@@ -105,28 +107,32 @@ mod unix_tests {
         p.record_local_i64(after);
         p.exit_group(0);
 
-        let os = WasmOs::new(32 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-            .with_vcpus(2);
+        let host = new_host();
+        let cfg = OsConfig {
+            memory_max: 32 << 20,
+            vcpus: 2,
+            ..wasm_config(&p.finish_raw(), &["/bin/shm_ro_trap"], &[], b"")
+        };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap_or_else(|e| panic!("rt: {e}"));
-        let out = rt.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(20),
-                os.run_command(&p.finish_raw(), &["/bin/shm_ro_trap"], &[], b""),
-            )
+        let (out, budget) = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                let handle = start_os(&host, cfg).await;
+                let budget = Arc::clone(handle.budget());
+                (handle.wait().await, budget)
+            })
             .await
             .unwrap_or_else(|_| panic!("shm_ro_trap timed out"))
-            .unwrap_or_else(|e| panic!("run_command failed: {e:?}"))
         });
+        let out = out.unwrap_or_else(|e| panic!("run failed: {e:?}"));
         assert_eq!(out.outcome, OsOutcome::Exited(0));
         assert_eq!(decode_i64s(&out.stdout), vec![SIGSEGV, PAT, PAT2]);
-        assert_eq!(os.budget().used(), 0);
-        assert_eq!(os.budget().vma_count(), 0);
-        assert_eq!(os.host().live_address_spaces(), 0);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.vma_count(), 0);
+        assert_eq!(host.live_address_spaces(), 0);
     }
 }
 

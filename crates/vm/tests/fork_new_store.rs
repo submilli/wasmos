@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, NetworkConfig, TargetHeader, VmInputEvent, VmRunConfig, WasmOs, WasmProg,
-    WinSize, decode_i64s, kernel_block, push_uleb,
+    Arg, BaseImage, Console, OsConfig, TargetHeader, VmInputEvent, WasmProg, decode_i64s,
+    kernel_block, new_host, push_uleb, run_os_blocking, start_os, strs, test_runtime,
 };
 use tokio::sync::mpsc;
 
@@ -132,42 +132,32 @@ fn static_fork_creates_one_new_store_zero_parent_instances_and_preserves_mutated
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/static_fork", 0o755, p.finish_raw());
-    let wasm_os = Arc::new(WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
+    let host = new_host();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/static_fork".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/static_fork"]),
+        memory_max: 128 << 20,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let driver_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let (out, budget) = test_runtime().block_on(async {
         tokio::time::timeout(Duration::from_secs(20), async {
+            let handle = start_os(&host, cfg).await;
+            let budget = Arc::clone(handle.budget());
+            let os = Arc::clone(handle.os());
             let observer = tokio::spawn(async move {
-                let (os, parent_store_id) = loop {
-                    if let Some(os) = driver_os.active_os() {
-                        let at_gate1 = {
-                            let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
-                            k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
-                        };
-                        if at_gate1 {
-                            assert_eq!(os.live_store_count(), 1);
-                            assert_eq!(os.process_instance_count(1), Some(1));
-                            assert_eq!(os.total_live_instances(), 1);
-                            let s1 = os.process_store_id(1).unwrap_or_else(|| panic!("missing PID 1 Store"));
-                            break (os, s1);
-                        }
+                let parent_store_id = loop {
+                    let at_gate1 = {
+                        let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                        k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                    };
+                    if at_gate1 {
+                        assert_eq!(os.live_store_count(), 1);
+                        assert_eq!(os.process_instance_count(1), Some(1));
+                        assert_eq!(os.total_live_instances(), 1);
+                        break os.process_store_id(1).unwrap_or_else(|| panic!("missing PID 1 Store"));
                     }
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 };
@@ -230,12 +220,9 @@ fn static_fork_creates_one_new_store_zero_parent_instances_and_preserves_mutated
                 let _ = in_tx.send(VmInputEvent::Eof);
             });
 
-            let res = wasm_os
-                .run_vm(cfg, Some(in_rx), None)
-                .await
-                .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+            let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
             observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
-            res
+            (res, budget)
         })
         .await
         .unwrap_or_else(|_| panic!("static_fork test timed out"))
@@ -248,7 +235,7 @@ fn static_fork_creates_one_new_store_zero_parent_instances_and_preserves_mutated
         vec![MUTATED_NONZERO, 0, MUTATED_NONZERO, 0],
         "both parent and child must observe pre-fork mutated and runtime-zeroed `.data` without clobbering"
     );
-    assert_eq!(wasm_os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -316,45 +303,35 @@ fn static_parent_survives_10050_sequential_forks_without_creating_parent_instanc
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/fork_10k", 0o755, p.finish_raw());
-    let wasm_os = Arc::new(WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/fork_10k".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/fork_10k"]),
+        memory_max: 64 << 20,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let driver_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let (out, budget) = test_runtime().block_on(async {
         tokio::time::timeout(Duration::from_secs(180), async {
+            let handle = start_os(&new_host(), cfg).await;
+            let budget = Arc::clone(handle.budget());
+            let os = Arc::clone(handle.os());
             let observer = tokio::spawn(async move {
                 loop {
-                    if let Some(os) = driver_os.active_os() {
-                        let done_loop = {
-                            let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
-                            k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
-                        };
-                        if done_loop {
-                            assert_eq!(os.live_store_count(), 1);
-                            assert_eq!(
-                                os.process_instance_count(1),
-                                Some(1),
-                                "parent Store must still hold exactly 1 Wasm Instance after 10,050 forks"
-                            );
-                            assert_eq!(os.total_live_instances(), 1);
-                            break;
-                        }
+                    let done_loop = {
+                        let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                        k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                    };
+                    if done_loop {
+                        assert_eq!(os.live_store_count(), 1);
+                        assert_eq!(
+                            os.process_instance_count(1),
+                            Some(1),
+                            "parent Store must still hold exactly 1 Wasm Instance after 10,050 forks"
+                        );
+                        assert_eq!(os.total_live_instances(), 1);
+                        break;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -362,12 +339,9 @@ fn static_parent_survives_10050_sequential_forks_without_creating_parent_instanc
                 let _ = in_tx.send(VmInputEvent::Eof);
             });
 
-            let res = wasm_os
-                .run_vm(cfg, Some(in_rx), None)
-                .await
-                .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+            let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
             observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
-            res
+            (res, budget)
         })
         .await
         .unwrap_or_else(|_| panic!("10,050 forks test timed out"))
@@ -376,7 +350,7 @@ fn static_parent_survives_10050_sequential_forks_without_creating_parent_instanc
     assert_eq!(out.exit_code, 0);
     let tail = out.stdout.get(out.stdout.len().saturating_sub(8)..).unwrap_or(&[]);
     assert_eq!(decode_i64s(tail), vec![TOTAL_FORKS]);
-    assert_eq!(wasm_os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -384,26 +358,13 @@ fn static_fork_preserves_exported_mutable_globals() {
     let wasm = include_bytes!("../../kernel/tests/fixtures/protocol/shifted_globals.wasm");
     let mut base = BaseImage::new();
     base.insert_file("/bin/shifted_globals", 0o755, wasm.as_slice());
-    let wasm_os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/shifted_globals".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/shifted_globals"]),
+        memory_max: 64 << 20,
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("rt: {e}"));
-    let out = rt
-        .block_on(wasm_os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+    let out = run_os_blocking(&new_host(), cfg).unwrap_or_else(|e| panic!("run: {e:?}"));
     assert_eq!(out.exit_code, 0);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout, "log= slots=103,106\nlog= slots=4345,106\n");

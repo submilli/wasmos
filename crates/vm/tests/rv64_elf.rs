@@ -8,13 +8,16 @@
 // A failed step in a test should stop it with a message.
 #![allow(clippy::panic)]
 
+mod support;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use support::{BaseImage, OsConfig, new_host, run_os_blocking, strs, wasm_config};
 use wasmos_abi::TargetHeader;
 use wasmos_abi::signal::SIGSEGV;
-use wasmos_vm::{CrashReason, Host, WasmOs};
+use wasmos_vm::{CrashReason, Host};
 
 const BUSYBOX: &str = "dyncall/busybox-v2.wasm";
 
@@ -32,36 +35,40 @@ fn expected(rel: &str) -> String {
     std::fs::read_to_string(fixture(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }
 
-/// An OS with the WebAssembly busybox as `/bin/sh` and `/bin/echo`, and each of `programs`
-/// (a name and a fixture) under `/bin`.
-fn os_with(host: Option<Arc<Host>>, programs: &[(&str, &str)]) -> WasmOs {
-    let mut os = match host {
-        Some(host) => WasmOs::with_host(host, 256 << 20),
-        None => WasmOs::new(256 << 20).unwrap_or_else(|e| panic!("create OS: {e:?}")),
-    };
-    os.register_multicall_binary("/bin/busybox", &["/bin/sh", "/bin/echo", "/bin/head"], &read(BUSYBOX))
-        .unwrap_or_else(|e| panic!("register busybox: {e:?}"));
-    for (name, rel) in programs {
-        os.register_binary(&format!("/bin/{name}"), &read(rel))
-            .unwrap_or_else(|e| panic!("register {name}: {e:?}"));
+/// A root with the WebAssembly busybox as `/bin/sh`, `/bin/echo` and `/bin/head`, and each of
+/// `programs` (a name and a fixture) under `/bin`.
+fn root_with(programs: &[(&str, &str)]) -> BaseImage {
+    let mut base = BaseImage::new();
+    let busybox: Arc<[u8]> = Arc::from(read(BUSYBOX));
+    for path in ["/bin/busybox", "/bin/sh", "/bin/echo", "/bin/head"] {
+        base.insert_file(path, 0o755, Arc::clone(&busybox));
     }
-    os
+    for (name, rel) in programs {
+        base.insert_file(&format!("/bin/{name}"), 0o755, read(rel));
+    }
+    base
 }
 
-/// Runs `argv` and returns its output followed by a `status N` line.
-fn run(os: &WasmOs, argv: &[&str], env: &[&str]) -> String {
-    // The kernel sleeps on a Tokio timer when every thread is blocked.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap_or_else(|e| panic!("create runtime: {e}"));
+/// Runs `argv` in an OS of 256 MiB with `rootfs` on `host` and returns its output followed by a
+/// `status N` line.
+fn run_on(host: &Arc<Host>, rootfs: BaseImage, argv: &[&str], env: &[&str]) -> String {
     let path = argv.first().copied().unwrap_or_default();
-    let out = runtime
-        .block_on(os.run_registered(path, argv, env, b""))
-        .unwrap_or_else(|e| panic!("{path} failed to run: {e:?}"));
+    let cfg = OsConfig {
+        rootfs,
+        argv: strs(argv),
+        env: strs(env),
+        memory_max: 256 << 20,
+        ..OsConfig::default()
+    };
+    let out = run_os_blocking(host, cfg).unwrap_or_else(|e| panic!("{path} failed to run: {e:?}"));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.is_empty(), "{path} wrote to stderr:\n{stderr}");
     format!("{}status {}\n", String::from_utf8_lossy(&out.stdout), out.exit_code)
+}
+
+/// [`run_on`] in a root with busybox and `programs` (see [`root_with`]) on a new host.
+fn run(programs: &[(&str, &str)], argv: &[&str], env: &[&str]) -> String {
+    run_on(&new_host(), root_with(programs), argv, env)
 }
 
 fn scratch_dir(name: &str) -> PathBuf {
@@ -75,8 +82,8 @@ fn scratch_dir(name: &str) -> PathBuf {
 #[test]
 fn a_riscv64_executable_compiles_to_an_abi_v2_module() {
     let elf = read("rv64/torture.elf");
-    let os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("create OS: {e:?}"));
-    let (module, header) = os.compile(&elf).unwrap_or_else(|e| panic!("compile: {e:?}"));
+    let host = new_host();
+    let (module, header) = host.compile(&elf).unwrap_or_else(|e| panic!("compile: {e:?}"));
     assert_eq!((header.major, header.minor, header.profile), (2, wasmos_abi::TARGET_ABI_MINOR, 0));
     // Any system call of a translated program can unwind for `fork`.
     assert_eq!(header.flags, TargetHeader::FLAG_FORK_INSTRUMENTED);
@@ -94,58 +101,52 @@ fn a_riscv64_executable_compiles_to_an_abi_v2_module() {
     }
 
     // The same bytes again are a cache hit, not a second translation.
-    let before = os.module_cache_stats();
-    os.compile(&elf).unwrap_or_else(|e| panic!("second compile: {e:?}"));
-    let after = os.module_cache_stats();
+    let before = host.module_cache_stats();
+    host.compile(&elf).unwrap_or_else(|e| panic!("second compile: {e:?}"));
+    let after = host.module_cache_stats();
     assert_eq!((after.hits, after.misses), (before.hits.saturating_add(1), before.misses));
 }
 
 #[test]
 fn arithmetic_control_flow_memory_and_tls_match_a_native_build() {
-    let os = os_with(None, &[("torture", "rv64/torture.elf")]);
-    let actual = run(&os, &["/bin/torture", "one", "two"], &["RV64_MODE=fixture"]);
+    let programs = [("torture", "rv64/torture.elf")];
+    let actual = run(&programs, &["/bin/torture", "one", "two"], &["RV64_MODE=fixture"]);
     assert_eq!(actual, format!("{}status 0\n", expected("rv64/torture.expected")));
 }
 
 #[test]
 fn cxx_exceptions_unwind_through_translated_frames() {
-    let os = os_with(None, &[("exceptions", "rv64/exceptions.elf")]);
-    let actual = run(&os, &["/bin/exceptions"], &[]);
+    let actual = run(&[("exceptions", "rv64/exceptions.elf")], &["/bin/exceptions"], &[]);
     assert_eq!(actual, format!("{}status 0\n", expected("rv64/exceptions.expected")));
 }
 
 #[test]
 fn fork_clone_spawn_exec_and_stack_overflow() {
-    let os = os_with(None, &[("process", "rv64/process.elf")]);
-    let actual = run(&os, &["/bin/process"], &["PATH=/bin"]);
+    let actual = run(&[("process", "rv64/process.elf")], &["/bin/process"], &["PATH=/bin"]);
     assert_eq!(actual, expected("rv64/process.expected"));
 }
 
 #[test]
 fn signal_handlers_run_as_they_do_on_linux() {
-    let os = os_with(None, &[("signals", "rv64/signals.elf")]);
-    let actual = run(&os, &["/bin/signals"], &[]);
+    let actual = run(&[("signals", "rv64/signals.elf")], &["/bin/signals"], &[]);
     assert_eq!(actual, format!("{}status 0\n", expected("rv64/signals.expected")));
 }
 
 #[test]
 fn threads_run_as_they_do_on_linux() {
-    let os = os_with(None, &[("threads", "rv64/threads.elf")]);
-    let actual = run(&os, &["/bin/threads"], &[]);
+    let actual = run(&[("threads", "rv64/threads.elf")], &["/bin/threads"], &[]);
     assert_eq!(actual, format!("{}status 0\n", expected("rv64/threads.expected")));
 }
 
 #[test]
 fn vector_instructions_run_on_the_vector_unit() {
-    let os = os_with(None, &[("vector", "rv64/vector.elf")]);
-    let actual = run(&os, &["/bin/vector"], &[]);
+    let actual = run(&[("vector", "rv64/vector.elf")], &["/bin/vector"], &[]);
     assert_eq!(actual, format!("{}status 0\n", expected("rv64/vector.expected")));
 }
 
 #[test]
 fn what_the_go_runtime_needs_from_the_kernel() {
-    let os = os_with(None, &[("goruntime", "rv64/goruntime.elf")]);
-    let actual = run(&os, &["/bin/goruntime"], &[]);
+    let actual = run(&[("goruntime", "rv64/goruntime.elf")], &["/bin/goruntime"], &[]);
     assert_eq!(actual, format!("{}status 0\n", expected("rv64/goruntime.expected")));
 }
 
@@ -154,8 +155,7 @@ fn what_the_go_runtime_needs_from_the_kernel() {
 /// holds the function after it (`docs/arch.md` section 8.12).
 #[test]
 fn functions_that_share_a_table_slot_are_told_apart() {
-    let os = os_with(None, &[("tables", "rv64/tables.elf")]);
-    let actual = run(&os, &["/bin/tables"], &[]);
+    let actual = run(&[("tables", "rv64/tables.elf")], &["/bin/tables"], &[]);
     assert_eq!(actual, format!("{}status 0\n", expected("rv64/tables.expected")));
 }
 
@@ -163,8 +163,7 @@ fn functions_that_share_a_table_slot_are_told_apart() {
 /// executable's code could span, and far enough apart for a table of its own.
 #[test]
 fn code_more_than_32_mib_apart_runs() {
-    let os = os_with(None, &[("tablesfar", "rv64/tablesfar.elf")]);
-    let actual = run(&os, &["/bin/tablesfar"], &[]);
+    let actual = run(&[("tablesfar", "rv64/tablesfar.elf")], &["/bin/tablesfar"], &[]);
     assert_eq!(actual, format!("{}status 0\n", expected("rv64/tables.expected")));
 }
 
@@ -172,15 +171,12 @@ fn code_more_than_32_mib_apart_runs() {
 /// one table or finds the table for an address first.
 #[test]
 fn a_call_of_an_address_in_no_table_is_a_segfault() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap_or_else(|e| panic!("create runtime: {e}"));
     for rel in ["rv64/tables.elf", "rv64/tablesfar.elf"] {
-        let os = WasmOs::new(256 << 20).unwrap_or_else(|e| panic!("create OS: {e:?}"));
-        let out = runtime
-            .block_on(os.run_command(&read(rel), &["/bin/tables", "wild"], &[], b""))
-            .unwrap_or_else(|e| panic!("{rel}: {e:?}"));
+        let cfg = OsConfig {
+            memory_max: 256 << 20,
+            ..wasm_config(&read(rel), &["/bin/tables", "wild"], &[], b"")
+        };
+        let out = run_os_blocking(&new_host(), cfg).unwrap_or_else(|e| panic!("{rel}: {e:?}"));
         assert_eq!(String::from_utf8_lossy(&out.stdout), "about to jump\n", "{rel}");
         assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV), "{rel}");
     }
@@ -189,16 +185,15 @@ fn a_call_of_an_address_in_no_table_is_a_segfault() {
 /// riscv64 numbers four open flags differently from the ABI (`docs/abi.md` section 16.3).
 #[test]
 fn open_flags_are_riscv64s() {
-    let os = os_with(None, &[("openflags", "rv64/openflags.elf")]);
-    let actual = run(&os, &["/bin/openflags"], &[]);
+    let actual = run(&[("openflags", "rv64/openflags.elf")], &["/bin/openflags"], &[]);
     assert_eq!(actual, format!("{}status 0\n", expected("rv64/openflags.expected")));
 }
 
 #[test]
 fn a_wasm_shell_runs_and_pipes_riscv64_programs() {
-    let os = os_with(None, &[("torture", "rv64/torture.elf"), ("process", "rv64/process.elf")]);
     let script = "torture a | head -n 1; process echo from the shell; echo \"exit $?\"";
-    let actual = run(&os, &["/bin/sh", "-c", script], &["PATH=/bin"]);
+    let programs = [("torture", "rv64/torture.elf"), ("process", "rv64/process.elf")];
+    let actual = run(&programs, &["/bin/sh", "-c", script], &["PATH=/bin"]);
     assert_eq!(actual, "tls 42 tls-ok 0\necho: from the shell\nexit 3\nstatus 0\n");
 }
 
@@ -212,25 +207,23 @@ fn compiled_code_is_served_from_the_disk_cache() {
         let host = Arc::new(
             Host::with_cache_dir(Some(&cache_dir)).unwrap_or_else(|e| panic!("pass {pass}: {e:?}")),
         );
-        let mut os = WasmOs::with_host(Arc::clone(&host), 256 << 20);
-        os.register_binary("/bin/exceptions", &read("rv64/exceptions.elf"))
-            .unwrap_or_else(|e| panic!("pass {pass}: register: {e:?}"));
+        let exceptions = read("rv64/exceptions.elf");
+        host.compile(&exceptions).unwrap_or_else(|e| panic!("pass {pass}: compile: {e:?}"));
         assert_eq!(host.cache_stats().map(|(hits, _)| hits), Some(expect_hits), "pass {pass}");
-        assert_eq!(run(&os, &["/bin/exceptions"], &[]), want, "pass {pass}");
+        let mut rootfs = BaseImage::new();
+        rootfs.insert_file("/bin/exceptions", 0o755, exceptions);
+        assert_eq!(run_on(&host, rootfs, &["/bin/exceptions"], &[]), want, "pass {pass}");
     }
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
 #[test]
 fn a_wild_store_is_a_segfault_with_riscv_frames() {
-    let os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("create OS: {e:?}"));
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap_or_else(|e| panic!("create runtime: {e}"));
-    let out = runtime
-        .block_on(os.run_command(&read("rv64/crash.elf"), &["/bin/crash"], &[], b""))
-        .unwrap_or_else(|e| panic!("run: {e:?}"));
+    let cfg = OsConfig {
+        memory_max: 64 << 20,
+        ..wasm_config(&read("rv64/crash.elf"), &["/bin/crash"], &[], b"")
+    };
+    let out = run_os_blocking(&new_host(), cfg).unwrap_or_else(|e| panic!("run: {e:?}"));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "about to crash\n");
     assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV));
 
@@ -249,10 +242,10 @@ fn a_wild_store_is_a_segfault_with_riscv_frames() {
 
 #[test]
 fn executables_the_translator_refuses_are_enoexec() {
-    let os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("create OS: {e:?}"));
+    let host = new_host();
     let good = read("rv64/crash.elf");
     let refused = |bytes: &[u8], why: &str| {
-        let err = match os.compile(bytes) {
+        let err = match host.compile(bytes) {
             Ok(_) => panic!("{why}: compiled"),
             Err(e) => format!("{e:?}"),
         };
@@ -273,5 +266,5 @@ fn executables_the_translator_refuses_are_enoexec() {
     other_machine.get_mut(18..20).unwrap_or(&mut []).copy_from_slice(&62_u16.to_le_bytes());
     refused(&other_machine, "another architecture");
 
-    os.compile(&good).unwrap_or_else(|e| panic!("the intact file: {e:?}"));
+    host.compile(&good).unwrap_or_else(|e| panic!("the intact file: {e:?}"));
 }

@@ -2,11 +2,11 @@
 
 mod wasm_builders;
 
+use std::sync::Arc;
+
 use wasmos_kernel::dylink::has_dylink_section;
-use wasmos_kernel::net::NetworkConfig;
-use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{VmRunConfig, WasmOs};
+use wasmos_vm::{Host, OsConfig};
 
 use wasm_builders::{
     passive_data, push_dylink0_section, push_section, push_sleb, push_str, push_target_v2_section,
@@ -230,32 +230,32 @@ fn executes_v2_dynamic_pie_shared_library_and_dlopen() {
     assert!(rt.is_ok());
     let Ok(rt) = rt else { return };
 
-    let os_res = WasmOs::new(256 << 20);
-    assert!(os_res.is_ok());
-    let Ok(os) = os_res else { return };
+    let host_res = Host::new();
+    assert!(host_res.is_ok());
+    let Ok(host) = host_res else { return };
+    let host = Arc::new(host);
 
     let mut base = BaseImage::new();
     base.insert_file("/usr/lib/libmathx.so", 0o755, mathx_so);
     base.insert_file("/opt/plugins/libplugin.so", 0o755, plugin_so);
     base.insert_file("/usr/bin/app_pie", 0o755, app_pie);
 
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
+    let cfg = OsConfig {
+        rootfs: base,
         argv: vec!["/usr/bin/app_pie".to_string()],
         env: vec![
             "PATH=/usr/bin:/bin".to_string(),
             "LD_LIBRARY_PATH=/opt/plugins".to_string(),
         ],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+        memory_max: 256 << 20,
+        ..OsConfig::default()
     };
 
-    let res = rt.block_on(os.run_vm(cfg, None, None));
+    let os_res = host.create_os(cfg);
+    assert!(os_res.is_ok());
+    let Ok(os) = os_res else { return };
+    let budget = Arc::clone(os.budget());
+    let res = rt.block_on(os.run());
     assert!(res.is_ok(), "dynamic app_pie failed: {res:?}");
     let Ok(out) = res else { return };
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -267,7 +267,7 @@ fn executes_v2_dynamic_pie_shared_library_and_dlopen() {
     );
     assert_eq!(stdout, "DYLINK_V2_OK\n");
     assert_eq!(
-        os.budget().used(),
+        budget.used(),
         0,
         "all dynamic DSO + table + Store memory released"
     );

@@ -5,10 +5,11 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use wasmos_oci::ImageStore;
-use wasmos_vm::{ImageFormat, LoadedModuleForkInfo, ProcessForkInfo, WasmOs};
+use wasmos_vm::{Host, ImageFormat, LoadedModuleForkInfo, OsConfig, ProcessForkInfo};
 
 use crate::args::resolve_image_ref;
 use crate::commands::ensure_env_base_image;
@@ -53,9 +54,10 @@ pub(crate) fn fork_info_to_json(executable: &str, info: &ProcessForkInfo) -> Val
     })
 }
 
-fn open_inspect_os() -> Result<WasmOs, String> {
-    WasmOs::with_default_cache(INSPECT_MEMORY_LIMIT_BYTES)
-        .or_else(|_| WasmOs::new(INSPECT_MEMORY_LIMIT_BYTES))
+fn open_inspect_host() -> Result<Arc<Host>, String> {
+    Host::with_default_cache()
+        .or_else(|_| Host::new())
+        .map(Arc::new)
         .map_err(|e| e.to_string())
 }
 
@@ -69,8 +71,7 @@ pub(crate) async fn inspect_value(
         if ImageFormat::sniff(&bytes).is_some() {
             let label = image.to_string();
             return tokio::task::spawn_blocking(move || -> Result<Value, String> {
-                let os = open_inspect_os()?;
-                let info = os
+                let info = open_inspect_host()?
                     .inspect_binary(&label, &bytes)
                     .map_err(|e| e.to_string())?;
                 Ok(fork_info_to_json(&label, &info))
@@ -98,19 +99,21 @@ pub(crate) async fn inspect_value(
         let workdir = runtime_cfg.working_dir.clone();
         let target_exe_cl = target_exe.clone();
         let inspect_res = tokio::task::spawn_blocking(move || -> Result<ProcessForkInfo, String> {
-            let os = open_inspect_os()?;
-            let env_refs: Vec<&str> = env_owned.iter().map(String::as_str).collect();
+            let os = open_inspect_host()?
+                .create_os(OsConfig {
+                    rootfs: base_image,
+                    argv: vec![target_exe_cl],
+                    env: env_owned,
+                    cwd: workdir,
+                    memory_max: INSPECT_MEMORY_LIMIT_BYTES,
+                    ..OsConfig::default()
+                })
+                .map_err(|e| e.to_string())?;
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
-            rt.block_on(os.inspect_image_executable(
-                base_image,
-                &target_exe_cl,
-                &env_refs,
-                &workdir,
-            ))
-            .map_err(|e| e.to_string())
+            rt.block_on(os.inspect()).map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| format!("inspect task failed: {e}"))?;
@@ -156,7 +159,7 @@ mod tests {
 
     #[test]
     fn inspect_formats_riscv_and_wasm_binaries_without_postlink_report() {
-        let os = WasmOs::new(256 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+        let os = Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}"));
 
         // Translated RISC-V executable: "fork not reachable from dynamic code", no postlink report.
         let rv_path = fixture_path("rv64/process.elf");

@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, DynMod, Errno, NetworkConfig, TargetHeader, VmInputEvent, VmRunConfig, WasmOs,
-    WasmProg, WinSize, decode_i64s, kernel_block, nr, push_sleb, push_uleb, run_wasm,
+    Arg, BaseImage, Console, DynMod, Errno, OsConfig, TargetHeader, VmInputEvent, WasmProg,
+    decode_i64s, kernel_block, new_host, nr, push_sleb, push_uleb, run_wasm, start_os, strs,
+    test_runtime,
 };
 use tokio::sync::mpsc;
 use wasmos_abi::signal::SIGCHLD;
@@ -174,26 +175,20 @@ fn run_with_dyncall_depth_at_gate(
     exe: &str,
     expected_class: ForkClass,
 ) -> support::RunOutput {
-    let os_factory = Arc::new(
-        WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")),
-    );
     let (in_tx, in_rx) = mpsc::unbounded_channel();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec![exe.to_string()],
-        env: vec!["LD_LIBRARY_PATH=/lib".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&[exe]),
+        env: strs(&["LD_LIBRARY_PATH=/lib"]),
+        memory_max: 64 << 20,
+        console: Console { tty: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
-    let obs_factory = Arc::clone(&os_factory);
-    let observer = std::thread::spawn(move || {
-        for _ in 0..400 {
-            if let Some(live) = obs_factory.active_os() {
+    let mut out = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let live = Arc::clone(handle.os());
+        let observer = std::thread::spawn(move || {
+            for _ in 0..400 {
                 if let Some(class) = live.process_fork_class(1) {
                     assert_eq!(class, expected_class);
                     let mut k = live.lock_kernel().unwrap_or_else(|e| panic!("lock: {e:?}"));
@@ -207,20 +202,14 @@ fn run_with_dyncall_depth_at_gate(
                         return;
                     }
                 }
+                std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("timed out waiting for guest at TTY gate");
+            panic!("timed out waiting for guest at TTY gate");
+        });
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
+        observer.join().unwrap_or_else(|_| panic!("observer panicked"));
+        res
     });
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("runtime: {e}"));
-    let mut out = rt
-        .block_on(os_factory.run_vm(cfg, Some(in_rx), None))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
-    observer.join().unwrap_or_else(|_| panic!("observer panicked"));
     // Strip the interactive TTY's echoed `g\n` gate trigger bytes before decoding guest i64s.
     if let Some(rest) = out
         .stdout

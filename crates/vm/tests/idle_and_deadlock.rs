@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, NetworkConfig, VmInputEvent, VmRunConfig, WasmOs, WasmProg, WinSize, linux,
+    Arg, BaseImage, Console, OsConfig, VmInputEvent, WasmProg, linux, new_host, run_os, start_os,
+    strs, test_runtime, wasm_config,
 };
 use tokio::sync::mpsc;
 use wasmos_kernel::clock::{Clock, FakeClock};
@@ -22,6 +23,15 @@ fn fixture_bin(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../kernel/tests/fixtures")
         .join(rel)
+}
+
+/// An OS of `vcpus` vCPUs and 32 MiB whose root holds `bins`, running `argv0`.
+fn bins_config(bins: &[(&str, &[u8])], argv0: &str, vcpus: usize) -> OsConfig {
+    let mut rootfs = BaseImage::new();
+    for (path, bytes) in bins {
+        rootfs.insert_file(path, 0o755, bytes.to_vec());
+    }
+    OsConfig { rootfs, argv: strs(&[argv0]), vcpus, memory_max: 32 << 20, ..OsConfig::default() }
 }
 
 fn timespec_bytes(secs: i64, nsecs: i64) -> [u8; 16] {
@@ -103,46 +113,25 @@ async fn stopped_child_without_wuntraced_deadlocks_and_wuntraced_recovers() {
     //    without `WUNTRACED`, no timers or host event sources -> must end as `Deadlocked` (125),
     //    NOT `Exited(0)`!
     for vcpus in [1, 3] {
-        let mut os = WasmOs::new(32 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs: {e}"))
-            .with_vcpus(vcpus);
-        let _ = os
-            .register_binary("/bin/child", &child)
-            .unwrap_or_else(|e| panic!("{e}"));
-        let _ = os
-            .register_binary("/bin/parent", &parent_deadlock)
-            .unwrap_or_else(|e| panic!("{e}"));
-
-        let out = os
-            .run_registered("/bin/parent", &["/bin/parent"], &[], &[])
+        let bins: [(&str, &[u8]); 2] = [("/bin/child", &child), ("/bin/parent", &parent_deadlock)];
+        // `run_os` asserts that the OS is gone and its budget is back to 0.
+        let out = run_os(&new_host(), bins_config(&bins, "/bin/parent", vcpus))
             .await
-            .unwrap_or_else(|e| panic!("run_registered: {e}"));
+            .unwrap_or_else(|e| panic!("run: {e}"));
         assert_eq!(out.outcome, OsOutcome::Deadlocked);
         assert_eq!(out.exit_code, DEADLOCK_EXIT_CODE);
         assert_ne!(out.exit_code, 0);
-        assert!(os.active_os().is_none());
-        assert_eq!(os.budget().used(), 0);
     }
 
     // 2. Positive control: parent calls `wait4(WUNTRACED)`, wakes on child stop, sends `SIGCONT`,
     //    reaps child exit, and ends cleanly with `OsOutcome::Exited(0)`.
     let parent_ok = build_parent_wait_stopped_child_wasm(linux::WUNTRACED, true);
-    let mut os_ok = WasmOs::new(32 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs: {e}"))
-        .with_vcpus(2);
-    let _ = os_ok
-        .register_binary("/bin/child", &child)
-        .unwrap_or_else(|e| panic!("{e}"));
-    let _ = os_ok
-        .register_binary("/bin/parent", &parent_ok)
-        .unwrap_or_else(|e| panic!("{e}"));
-    let out_ok = os_ok
-        .run_registered("/bin/parent", &["/bin/parent"], &[], &[])
+    let bins: [(&str, &[u8]); 2] = [("/bin/child", &child), ("/bin/parent", &parent_ok)];
+    let out_ok = run_os(&new_host(), bins_config(&bins, "/bin/parent", 2))
         .await
-        .unwrap_or_else(|e| panic!("run_registered: {e}"));
+        .unwrap_or_else(|e| panic!("run: {e}"));
     assert_eq!(out_ok.outcome, OsOutcome::Exited(0));
     assert_eq!(out_ok.exit_code, 0);
-    assert_eq!(os_ok.budget().used(), 0);
 }
 
 #[tokio::test]
@@ -154,46 +143,34 @@ async fn busybox_stopped_background_child_ends_as_deadlocked() {
     base.insert_symlink("/bin/sh", "/bin/busybox");
     base.insert_symlink("/bin/kill", "/bin/busybox");
 
-    let os = WasmOs::new(64 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs: {e}"))
-        .with_vcpus(2);
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec![
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            "(kill -STOP $$) & wait".to_string(),
-        ],
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/sh", "-c", "(kill -STOP $$) & wait"]),
+        env: strs(&["PATH=/bin"]),
+        vcpus: 2,
+        memory_max: 64 << 20,
+        ..OsConfig::default()
     };
-    let out = os
-        .run_vm(cfg, None, None)
-        .await
-        .unwrap_or_else(|e| panic!("run_vm: {e}"));
+    let out = run_os(&new_host(), cfg).await.unwrap_or_else(|e| panic!("run: {e}"));
     assert_eq!(out.outcome, OsOutcome::Deadlocked);
     assert_eq!(out.exit_code, DEADLOCK_EXIT_CODE);
-    assert_eq!(os.budget().used(), 0);
 }
 
 #[tokio::test]
 async fn self_stop_futex_pipe_and_unix_socketpair_deadlocks_are_detected() {
     // 1. PID 1 stops itself with `SIGSTOP`.
+    // Each run has a budget of its own, which `run_os` checks is back to 0.
+    let host = new_host();
+    let config = |wasm: &[u8], exe: &str| OsConfig {
+        memory_max: 32 << 20,
+        ..wasm_config(wasm, &[exe], &[], &[])
+    };
     let self_stop = build_self_stop_wasm();
-    let os = WasmOs::new(32 << 20).unwrap_or_else(|e| panic!("{e}"));
-    let out = os
-        .run_command(&self_stop, &["/bin/self_stop"], &[], &[])
+    let out = run_os(&host, config(&self_stop, "/bin/self_stop"))
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(out.outcome, OsOutcome::Deadlocked);
     assert_eq!(out.exit_code, DEADLOCK_EXIT_CODE);
-    assert_eq!(os.budget().used(), 0);
 
     // 2. Single-thread `FUTEX_WAIT` with no timeout and no waker.
     let mut futex_p = WasmProg::new().with_mem_pages(4);
@@ -210,13 +187,11 @@ async fn self_stop_futex_pipe_and_unix_socketpair_deadlocks_are_detected() {
         ],
     );
     futex_p.drop_top();
-    let out_f = os
-        .run_command(&futex_p.finish(), &["/bin/futex_dl"], &[], &[])
+    let out_f = run_os(&host, config(&futex_p.finish(), "/bin/futex_dl"))
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(out_f.outcome, OsOutcome::Deadlocked);
     assert_eq!(out_f.exit_code, DEADLOCK_EXIT_CODE);
-    assert_eq!(os.budget().used(), 0);
 
     // 3. Single-thread `AF_UNIX` `socketpair` read with no writer (must NOT be mistaken for a
     //    host network event source!).
@@ -239,13 +214,11 @@ async fn self_stop_futex_pipe_and_unix_socketpair_deadlocks_are_detected() {
     sock_p.local_set(fd0);
     sock_p.sys("SYS_read", &[Arg::LocalI32(fd0), Arg::I64(buf), Arg::I64(1)]);
     sock_p.drop_top();
-    let out_s = os
-        .run_command(&sock_p.finish(), &["/bin/unix_dl"], &[], &[])
+    let out_s = run_os(&host, config(&sock_p.finish(), "/bin/unix_dl"))
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(out_s.outcome, OsOutcome::Deadlocked);
     assert_eq!(out_s.exit_code, DEADLOCK_EXIT_CODE);
-    assert_eq!(os.budget().used(), 0);
 }
 
 #[tokio::test]
@@ -279,22 +252,14 @@ async fn multi_vcpu_circular_pipe_deadlock_and_stopped_timer_child_deadlock() {
     parent_p.sys("SYS_read", &[Arg::I32(5), Arg::I64(pbuf), Arg::I64(1)]);
     parent_p.drop_top();
 
-    let mut os = WasmOs::new(32 << 20)
-        .unwrap_or_else(|e| panic!("{e}"))
-        .with_vcpus(4);
-    let _ = os
-        .register_binary("/bin/c", &child_wasm)
-        .unwrap_or_else(|e| panic!("{e}"));
-    let _ = os
-        .register_binary("/bin/p", &parent_p.finish())
-        .unwrap_or_else(|e| panic!("{e}"));
-    let out = os
-        .run_registered("/bin/p", &["/bin/p"], &[], &[])
+    // `run_os` asserts that each OS's budget is back to 0.
+    let parent_wasm = parent_p.finish();
+    let bins: [(&str, &[u8]); 2] = [("/bin/c", &child_wasm), ("/bin/p", &parent_wasm)];
+    let out = run_os(&new_host(), bins_config(&bins, "/bin/p", 4))
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(out.outcome, OsOutcome::Deadlocked);
     assert_eq!(out.exit_code, DEADLOCK_EXIT_CODE);
-    assert_eq!(os.budget().used(), 0);
 
     // Stopped child holding a 1-hour timer: `earliest_deadline()` ignores stopped processes, so
     // the OS must detect `Deadlocked` immediately without waiting 1 hour!
@@ -327,25 +292,17 @@ async fn multi_vcpu_circular_pipe_deadlock_and_stopped_timer_child_deadlock() {
     );
     waiter.drop_top();
 
-    let mut os_t = WasmOs::new(32 << 20)
-        .unwrap_or_else(|e| panic!("{e}"))
-        .with_vcpus(2);
-    let _ = os_t
-        .register_binary("/bin/sleeper", &sleeper.finish())
-        .unwrap_or_else(|e| panic!("{e}"));
-    let _ = os_t
-        .register_binary("/bin/waiter", &waiter.finish())
-        .unwrap_or_else(|e| panic!("{e}"));
+    let (sleeper_wasm, waiter_wasm) = (sleeper.finish(), waiter.finish());
+    let bins: [(&str, &[u8]); 2] = [("/bin/sleeper", &sleeper_wasm), ("/bin/waiter", &waiter_wasm)];
     let out_t = tokio::time::timeout(
         Duration::from_secs(5),
-        os_t.run_registered("/bin/waiter", &["/bin/waiter"], &[], &[]),
+        run_os(&new_host(), bins_config(&bins, "/bin/waiter", 2)),
     )
     .await
     .unwrap_or_else(|_| panic!("stopped timer child hung instead of deadlocking"))
     .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(out_t.outcome, OsOutcome::Deadlocked);
     assert_eq!(out_t.exit_code, DEADLOCK_EXIT_CODE);
-    assert_eq!(os_t.budget().used(), 0);
 }
 
 #[test]
@@ -360,45 +317,23 @@ fn idle_vcpus_park_without_spinning_and_deadlock_when_host_input_closes() {
     sleeper.drop_top();
 
     let fake_clock = Arc::new(FakeClock::new(1_800_000_000));
-    let wasm_os = Arc::new(
-        WasmOs::new(32 << 20)
-            .unwrap_or_else(|e| panic!("{e}"))
-            .with_vcpus(4)
-            .with_clock(Arc::clone(&fake_clock) as Arc<dyn Clock>),
-    );
-    let mut base = BaseImage::new();
-    base.insert_file("/bin/sleeper", 0o755, sleeper.finish());
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/sleeper".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let sleeper_wasm = sleeper.finish();
+    let cfg = OsConfig {
+        clock: Arc::clone(&fake_clock) as Arc<dyn Clock>,
+        ..bins_config(&[("/bin/sleeper", &sleeper_wasm)], "/bin/sleeper", 4)
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("rt: {e}"));
-    let obs = Arc::clone(&wasm_os);
+    let host = new_host();
+    let rt = test_runtime();
     let clk = Arc::clone(&fake_clock);
-    let out = rt.block_on(async {
+    let (out, budget) = rt.block_on(async {
+        let handle = start_os(&host, cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let os = Arc::clone(handle.os());
         let driver = tokio::spawn(async move {
-            let os = loop {
-                if let Some(os) = obs.active_os() {
-                    if os.vm_run_state(1) == Some(VmRunState::Parked)
-                        && os.parked_vcpu_count() == 4
-                    {
-                        break os;
-                    }
-                }
+            while !(os.vm_run_state(1) == Some(VmRunState::Parked) && os.parked_vcpu_count() == 4) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
-            };
+            }
             let before = os.scheduler_metrics();
             assert_eq!(before.active_vcpus, 4);
             assert_eq!(before.parked_vcpus, 4);
@@ -416,16 +351,13 @@ fn idle_vcpus_park_without_spinning_and_deadlock_when_host_input_closes() {
             );
             clk.advance(Duration::from_secs(10));
         });
-        let res = wasm_os
-            .run_vm(cfg, None, None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
-        res
+        (res, budget)
     });
     assert_eq!(out.outcome, OsOutcome::Exited(9));
     assert_eq!(out.exit_code, 9);
-    assert_eq!(wasm_os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 
     // 2. Live host input channel keeps a futex-blocked OS parked while open; dropping the sender
     //    removes the last host event source and triggers `OsOutcome::Deadlocked` (125).
@@ -437,52 +369,30 @@ fn idle_vcpus_park_without_spinning_and_deadlock_when_host_input_closes() {
     );
     futex_p.drop_top();
 
-    let mut base2 = BaseImage::new();
-    base2.insert_file("/bin/futex_block", 0o755, futex_p.finish());
-    let wasm_os2 = Arc::new(
-        WasmOs::new(32 << 20)
-            .unwrap_or_else(|e| panic!("{e}"))
-            .with_vcpus(2),
-    );
+    let futex_wasm = futex_p.finish();
     let (tx, rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg2 = VmRunConfig {
-        base_image: base2,
-        binds: Vec::new(),
-        argv: vec!["/bin/futex_block".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg2 = OsConfig {
+        console: Console { input: Some(rx), ..Console::default() },
+        ..bins_config(&[("/bin/futex_block", &futex_wasm)], "/bin/futex_block", 2)
     };
 
-    let obs2 = Arc::clone(&wasm_os2);
-    let out2 = rt.block_on(async {
+    let (out2, budget2) = rt.block_on(async {
+        let handle = start_os(&host, cfg2).await;
+        let budget = Arc::clone(handle.budget());
+        let os = Arc::clone(handle.os());
         let driver = tokio::spawn(async move {
-            let os = loop {
-                if let Some(os) = obs2.active_os() {
-                    if os.vm_run_state(1) == Some(VmRunState::Parked)
-                        && os.parked_vcpu_count() == 2
-                    {
-                        break os;
-                    }
-                }
+            while !(os.vm_run_state(1) == Some(VmRunState::Parked) && os.parked_vcpu_count() == 2) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
-            };
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert_eq!(os.outcome(), None, "live input channel must prevent premature deadlock");
             drop(tx);
         });
-        let res = wasm_os2
-            .run_vm(cfg2, Some(rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
-        res
+        (res, budget)
     });
     assert_eq!(out2.outcome, OsOutcome::Deadlocked);
     assert_eq!(out2.exit_code, DEADLOCK_EXIT_CODE);
-    assert_eq!(wasm_os2.budget().used(), 0);
+    assert_eq!(budget2.used(), 0);
 }

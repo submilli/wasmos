@@ -9,8 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use support::{BaseImage, NetworkConfig, VmRunConfig, WasmOs, WinSize};
-use wasmos_vm::Host;
+use support::{BaseImage, OsConfig, new_host, run_os_blocking, strs};
 
 fn run_busybox(script: &str) -> (i32, String) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kernel/tests/fixtures/dyncall/busybox-v2.wasm");
@@ -21,25 +20,14 @@ fn run_busybox(script: &str) -> (i32, String) {
     for applet in ["sh", "cat", "echo", "sleep"] {
         base.insert_symlink(&format!("/bin/{applet}"), "/bin/busybox");
     }
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host: {e:?}")));
-    let os = WasmOs::with_host(host, 64 << 20);
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/sh", "-c", script]),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 64 << 20,
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("build tokio rt: {e}"));
-    let out = rt.block_on(os.run_vm(cfg, None, None)).unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+    let out = run_os_blocking(&new_host(), cfg).unwrap_or_else(|e| panic!("run: {e:?}"));
     (out.exit_code, String::from_utf8_lossy(&out.stdout).into_owned())
 }
 

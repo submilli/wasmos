@@ -8,12 +8,19 @@
 mod dylink_enc;
 mod fork_prog;
 mod passive_data;
+mod os_slot;
+mod run;
 mod wasm_enc;
 
 use std::sync::Arc;
 
 pub use dylink_enc::DynMod;
 pub use passive_data::passive_data;
+pub use os_slot::OsSlot;
+pub use run::{
+    new_host, run_os, run_os_blocking, run_wasm, run_wasm_with_env, run_wasm_with_limits,
+    start_os, strs, test_runtime, wasm_config, LeakCheck,
+};
 pub use wasm_enc::{push_section, push_sleb, push_str, push_uleb};
 pub use wasmos_abi::linux;
 pub use wasmos_abi::syscalls::{lookup_by_import_name, nr, WasmScalar};
@@ -22,7 +29,9 @@ pub use wasmos_kernel::entropy::DeterministicEntropy;
 pub use wasmos_kernel::net::{NetworkConfig, NetworkMode, PortMapping};
 pub use wasmos_kernel::tty::WinSize;
 pub use wasmos_kernel::vfs::{BaseImage, BindMount};
-pub use wasmos_vm::{KernelError, RunOutput, VmInputEvent, VmRunConfig, WasmOs};
+pub use wasmos_vm::{
+    Console, Host, KernelError, Os, OsConfig, OsHandle, OsState, RunOutput, VmInputEvent,
+};
 
 use wasm_enc::{encode_wasm_module, HelperFunc, ImportFunc};
 
@@ -410,62 +419,4 @@ pub fn decode_i64s(bytes: &[u8]) -> Vec<i64> {
         .copied()
         .map(i64::from_le_bytes)
         .collect()
-}
-
-/// Runs `wasm` on a fresh `WasmOs` with a 128 MiB budget and asserts zero budget leak on drop.
-pub fn run_wasm(wasm: &[u8], argv: &[&str], env: &[&str], stdin: &[u8]) -> RunOutput {
-    run_wasm_in(WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")), wasm, argv, env, stdin)
-}
-
-/// [`run_wasm`] with `limits` on each process's Store.
-pub fn run_wasm_with_limits(wasm: &[u8], limits: wasmos_vm::StoreResourceLimits) -> RunOutput {
-    let os = WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    run_wasm_in(os.with_store_limits(limits), wasm, &["/bin/test"], &[], b"")
-}
-
-fn run_wasm_in(os: WasmOs, wasm: &[u8], argv: &[&str], env: &[&str], stdin: &[u8]) -> RunOutput {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let out = rt
-        .block_on(os.run_command(wasm, argv, env, stdin))
-        .unwrap_or_else(|e| panic!("run_command failed: {e:?}"));
-    assert_eq!(os.budget().used(), 0, "OS memory budget leaked after run");
-    out
-}
-
-/// Runs `wasm` installed at `/bin/test` with a custom `BaseImage`, `binds`, and `NetworkConfig`.
-pub fn run_wasm_with_env(
-    wasm: &[u8],
-    mut base: BaseImage,
-    binds: Vec<BindMount>,
-    network: NetworkConfig,
-    argv: Vec<String>,
-    env: Vec<String>,
-) -> RunOutput {
-    let os = WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    let exe = argv.first().cloned().unwrap_or_else(|| "/bin/test".to_string());
-    base.insert_file(&exe, 0o755, Arc::<[u8]>::from(wasm));
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds,
-        argv,
-        env,
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network,
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let out = rt
-        .block_on(os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("run_vm failed: {e:?}"));
-    assert_eq!(os.budget().used(), 0, "OS memory budget leaked after run_vm");
-    out
 }

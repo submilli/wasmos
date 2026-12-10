@@ -10,10 +10,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
-use wasmos_kernel::net::NetworkConfig;
-use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::{BaseImage, BindMount};
-use wasmos_vm::{VmRunConfig, WasmOs};
+use wasmos_vm::{Host, OsConfig};
 
 use wasm_builders::fixture_bin;
 
@@ -93,13 +91,13 @@ fn sha256sum_92mb_bind_mounted_file_in_64mb_os_is_fast_and_execve_rejects_oversi
         return;
     };
 
-    // 64 MiB OS memory limit, strictly smaller than the 92 MiB bind-mounted file.
-    let os_res = WasmOs::new(64 << 20);
-    assert!(os_res.is_ok());
-    let Ok(os) = os_res else {
+    let host_res = Host::new();
+    assert!(host_res.is_ok());
+    let Ok(host) = host_res else {
         let _ = fs::remove_dir_all(&root);
         return;
     };
+    let host = Arc::new(host);
 
     let mut base = BaseImage::new();
     let bb_arc: Arc<[u8]> = Arc::from(bytes);
@@ -116,25 +114,29 @@ fn sha256sum_92mb_bind_mounted_file_in_64mb_os_is_fast_and_execve_rejects_oversi
         echo EXEC_REJECTED_OK\
     ";
 
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: vec![BindMount {
+    let cfg = OsConfig {
+        rootfs: base,
+        mounts: vec![BindMount {
             guest_prefix: "/mnt".to_string(),
             host_root: mount,
             read_only: true,
         }],
         argv: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
         env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+        // 64 MiB OS memory limit, strictly smaller than the 92 MiB bind-mounted file.
+        memory_max: 64 << 20,
+        ..OsConfig::default()
     };
+    let os_res = host.create_os(cfg);
+    assert!(os_res.is_ok(), "create_os: {:?}", os_res.as_ref().err());
+    let Ok(os) = os_res else {
+        let _ = fs::remove_dir_all(&root);
+        return;
+    };
+    let budget = Arc::clone(os.budget());
 
     let started = Instant::now();
-    let run_res = rt.block_on(os.run_vm(cfg, None, None));
+    let run_res = rt.block_on(os.run());
     let elapsed = started.elapsed();
 
     let _ = fs::remove_dir_all(&root);
@@ -162,7 +164,7 @@ fn sha256sum_92mb_bind_mounted_file_in_64mb_os_is_fast_and_execve_rejects_oversi
         "sha256sum of 92 MiB bind-mounted file took too long: {elapsed:?}"
     );
     assert_eq!(
-        os.budget().used(),
+        budget.used(),
         0,
         "all OS memory must be released after VM exit"
     );

@@ -20,8 +20,8 @@ mod host_file_tests {
     use wasmos_vm::{OsOutcome, RunOutput};
 
     use super::support::{
-        Arg, BaseImage, BindMount, Errno, NetworkConfig, PAGE_SIZE, TargetHeader, VmRunConfig,
-        WasmOs, WasmProg, WinSize, decode_i64s, linux, push_uleb,
+        Arg, BaseImage, BindMount, Errno, OsConfig, PAGE_SIZE, TargetHeader, WasmProg, decode_i64s,
+        linux, new_host, push_uleb, start_os, strs,
     };
 
     const P: u64 = PAGE_SIZE;
@@ -38,36 +38,36 @@ mod host_file_tests {
     /// Runs `wasm` as `/bin/test` on 2 vCPUs with `dir` mounted at `/host`, and checks that
     /// nothing of the run is left charged or reserved.
     fn run(wasm: &[u8], dir: &Path, budget: u64) -> RunOutput {
-        let os = WasmOs::new(budget).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")).with_vcpus(2);
+        let host = new_host();
         let mut base = BaseImage::new();
         base.insert_file("/bin/test", 0o755, Arc::<[u8]>::from(wasm));
-        let cfg = VmRunConfig {
-            base_image: base,
-            binds: vec![BindMount { guest_prefix: "/host".into(), host_root: dir.to_path_buf(), read_only: false }],
-            argv: vec!["/bin/test".to_string()],
-            env: Vec::new(),
-            workdir: "/".to_string(),
-            interactive_tty: false,
-            raw_host_tty: false,
-            initial_winsize: WinSize::default(),
-            initial_stdin: Vec::new(),
-            network: NetworkConfig::default(),
+        let cfg = OsConfig {
+            rootfs: base,
+            mounts: vec![BindMount { guest_prefix: "/host".into(), host_root: dir.to_path_buf(), read_only: false }],
+            argv: strs(&["/bin/test"]),
+            memory_max: budget,
+            vcpus: 2,
+            ..OsConfig::default()
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-        let out = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(60), os.run_vm(cfg, None, None))
-                .await
-                .unwrap_or_else(|_| panic!("run timed out"))
-                .unwrap_or_else(|e| panic!("run_vm failed: {e:?}"))
+        let (out, os_budget) = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                let handle = start_os(&host, cfg).await;
+                let os_budget = Arc::clone(handle.budget());
+                (handle.wait().await, os_budget)
+            })
+            .await
+            .unwrap_or_else(|_| panic!("run timed out"))
         });
-        assert_eq!(os.budget().used(), 0, "budget must return to 0 after the run");
-        assert_eq!(os.budget().vma_count(), 0, "no VMA may stay counted");
-        assert_eq!(os.host().live_address_spaces(), 0, "every reservation must be dropped");
-        assert_eq!(os.host().committed_address_space_bytes(), 0);
+        let out = out.unwrap_or_else(|e| panic!("run failed: {e:?}"));
+        assert_eq!(os_budget.used(), 0, "budget must return to 0 after the run");
+        assert_eq!(os_budget.vma_count(), 0, "no VMA may stay counted");
+        assert_eq!(host.live_address_spaces(), 0, "every reservation must be dropped");
+        assert_eq!(host.committed_address_space_bytes(), 0);
         out
     }
 

@@ -20,9 +20,9 @@ use tokio::sync::mpsc;
 use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
 
 use support::{
-    Arg, BaseImage, BindMount, Errno, NetworkConfig, TargetHeader, VmRunConfig, WasmOs, WasmProg,
-    WasmScalar, WinSize, linux, lookup_by_import_name, passive_data, push_section, push_sleb,
-    push_str, push_uleb,
+    Arg, BaseImage, BindMount, Console, Errno, OsConfig, TargetHeader, WasmProg, WasmScalar, linux,
+    lookup_by_import_name, new_host, passive_data, push_section, push_sleb, push_str, push_uleb,
+    run_os, strs,
 };
 
 struct Gate {
@@ -307,34 +307,31 @@ async fn single_vcpu_sibling_process_runs_while_peer_blocks_in_bind_dlopen() {
         write_gate: None,
     });
 
-    let mut os = WasmOs::new(64 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs: {e}"))
-        .with_vcpus(1)
-        .with_host_fs(fs);
     let ticker = build_sleeping_ticker(b"TICK_DURING_DLOPEN\n", 15_000_000);
     let main_dyn = encode_dynamic_dlopen_spawner();
-    let _ = os.register_binary("/bin/ticker", &ticker).unwrap_or_else(|e| panic!("{e}"));
-    let _ = os.register_binary("/bin/main_dyn", &main_dyn).unwrap_or_else(|e| panic!("{e}"));
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file("/bin/ticker", 0o755, ticker);
+    rootfs.insert_file("/bin/main_dyn", 0o755, main_dyn);
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-    let cfg = VmRunConfig {
-        base_image: BaseImage::new(),
-        binds: vec![BindMount {
+    let cfg = OsConfig {
+        rootfs,
+        mounts: vec![BindMount {
             guest_prefix: "/mnt".to_string(),
             host_root: PathBuf::from("/mock"),
             read_only: true,
         }],
-        argv: vec!["/bin/main_dyn".to_string()],
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+        argv: strs(&["/bin/main_dyn"]),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 64 << 20,
+        vcpus: 1,
+        host_fs: fs,
+        console: Console { output: Some(out_tx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let run_fut = tokio::spawn(async move { os.run_vm(cfg, None, Some(out_tx)).await });
+    let host = new_host();
+    let run_fut = tokio::spawn(async move { run_os(&host, cfg).await });
     let first_chunk = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
         .await
         .unwrap_or_else(|_| panic!("1-vCPU sibling starved while peer blocked in bind dlopen!"))
@@ -352,7 +349,7 @@ async fn single_vcpu_sibling_process_runs_while_peer_blocks_in_bind_dlopen() {
     let run_out = run_fut
         .await
         .unwrap_or_else(|e| panic!("join: {e}"))
-        .unwrap_or_else(|e| panic!("run_vm: {e}"));
+        .unwrap_or_else(|e| panic!("run: {e}"));
     assert_eq!(run_out.exit_code, 0);
 }
 
@@ -420,33 +417,30 @@ async fn single_vcpu_sibling_runs_during_exit_map_shared_flush_and_wait4_sees_fl
     c.write_stdout(rbuf, 8);
     let coord_wasm = c.finish();
 
-    let mut os = WasmOs::new(64 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs: {e}"))
-        .with_vcpus(1)
-        .with_host_fs(fs);
-    let _ = os.register_binary("/bin/writer", &writer_wasm).unwrap_or_else(|e| panic!("{e}"));
-    let _ = os.register_binary("/bin/ticker", &ticker_wasm).unwrap_or_else(|e| panic!("{e}"));
-    let _ = os.register_binary("/bin/coord", &coord_wasm).unwrap_or_else(|e| panic!("{e}"));
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file("/bin/writer", 0o755, writer_wasm);
+    rootfs.insert_file("/bin/ticker", 0o755, ticker_wasm);
+    rootfs.insert_file("/bin/coord", 0o755, coord_wasm);
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-    let cfg = VmRunConfig {
-        base_image: BaseImage::new(),
-        binds: vec![BindMount {
+    let cfg = OsConfig {
+        rootfs,
+        mounts: vec![BindMount {
             guest_prefix: "/mnt".to_string(),
             host_root: PathBuf::from("/mock"),
             read_only: false,
         }],
-        argv: vec!["/bin/coord".to_string()],
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+        argv: strs(&["/bin/coord"]),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 64 << 20,
+        vcpus: 1,
+        host_fs: fs,
+        console: Console { output: Some(out_tx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let run_fut = tokio::spawn(async move { os.run_vm(cfg, None, Some(out_tx)).await });
+    let host = new_host();
+    let run_fut = tokio::spawn(async move { run_os(&host, cfg).await });
     let tick_msg = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
         .await
         .unwrap_or_else(|_| panic!("1-vCPU sibling starved during exit MAP_SHARED flush!"))
@@ -468,6 +462,6 @@ async fn single_vcpu_sibling_runs_during_exit_map_shared_flush_and_wait4_sees_fl
     let run_out = run_fut
         .await
         .unwrap_or_else(|e| panic!("join: {e}"))
-        .unwrap_or_else(|e| panic!("run_vm: {e}"));
+        .unwrap_or_else(|e| panic!("run: {e}"));
     assert_eq!(run_out.exit_code, 0);
 }

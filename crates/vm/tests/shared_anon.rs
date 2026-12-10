@@ -14,43 +14,52 @@ mod unix_tests {
     use std::time::Duration;
 
     use tokio::sync::mpsc;
+    use wasmos_kernel::budget::MemoryBudget;
     use wasmos_vm::{OsOutcome, RunOutput};
 
     use super::support::{
-        Arg, BaseImage, NetworkConfig, PAGE_SIZE, TargetHeader, VmInputEvent, VmRunConfig,
-        WasmOs, WasmProg, WinSize, decode_i64s, linux, push_uleb,
+        Arg, BaseImage, Console, Host, OsConfig, PAGE_SIZE, TargetHeader, VmInputEvent, WasmProg,
+        decode_i64s, linux, new_host, push_uleb, start_os, strs, wasm_config,
     };
 
     const P: u64 = PAGE_SIZE;
     const RW: i32 = linux::PROT_READ | linux::PROT_WRITE;
     const SHARED_ANON: i32 = linux::MAP_SHARED | linux::MAP_ANONYMOUS;
 
-    fn run_multi_vcpu(os: &WasmOs, wasm: &[u8], name: &str) -> RunOutput {
+    /// What a run leaves behind to check once it has ended: its OS's budget and its Host.
+    struct Ran {
+        host: Arc<Host>,
+        budget: Arc<MemoryBudget>,
+    }
+
+    /// Runs `wasm` as `name` in an OS of `memory_max` bytes and `vcpus` vCPUs on a new Host.
+    fn run_multi_vcpu(memory_max: u64, vcpus: usize, wasm: &[u8], name: &str) -> (RunOutput, Ran) {
+        let host = new_host();
+        let cfg = OsConfig { memory_max, vcpus, ..wasm_config(wasm, &[name], &[], b"") };
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(os.vcpu_count().max(2))
+            .worker_threads(vcpus.max(2))
             .enable_all()
             .build()
             .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-        rt.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                os.run_command(wasm, &[name], &[], b""),
-            )
+        let (out, budget) = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let handle = start_os(&host, cfg).await;
+                let budget = Arc::clone(handle.budget());
+                (handle.wait().await, budget)
+            })
             .await
             .unwrap_or_else(|_| panic!("{name} timed out"))
-            .unwrap_or_else(|e| panic!("run_command({name}) failed: {e:?}"))
-        })
+        });
+        let out = out.unwrap_or_else(|e| panic!("run({name}) failed: {e:?}"));
+        (out, Ran { host, budget })
     }
 
-    fn assert_zero_after_run(os: &WasmOs) {
-        assert_eq!(os.budget().used(), 0, "budget must return to 0 after run");
-        assert_eq!(os.budget().vma_count(), 0, "vma_count must return to 0 after run");
-        assert_eq!(os.host().live_address_spaces(), 0, "all hostmem reservations must drop");
-        assert_eq!(
-            os.host().committed_address_space_bytes(),
-            0,
-            "committed hostmem bytes must be 0"
-        );
+    fn assert_zero_after_run(ran: &Ran) {
+        assert_eq!(ran.budget.used(), 0, "budget must return to 0 after run");
+        assert_eq!(ran.budget.vma_count(), 0, "vma_count must return to 0 after run");
+        assert_eq!(ran.host.live_address_spaces(), 0, "all hostmem reservations must drop");
+        let committed = ran.host.committed_address_space_bytes();
+        assert_eq!(committed, 0, "committed hostmem bytes must be 0");
     }
 
     fn emit_i32_atomic_load(p: &mut WasmProg, base: u32, off: u64) {
@@ -299,10 +308,7 @@ mod unix_tests {
         p.record_local_i64(p1_val);
         p.exit_group(0);
 
-        let os = WasmOs::new(32 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-            .with_vcpus(2);
-        let out = run_multi_vcpu(&os, &p.finish_raw(), "/bin/shared_anon_2vcpu");
+        let (out, ran) = run_multi_vcpu(32 << 20, 2, &p.finish_raw(), "/bin/shared_anon_2vcpu");
         assert_eq!(out.outcome, OsOutcome::Exited(0));
         // sum_{r=0..500} (r + 1000) = 500*499/2 + 500*1000 = 624_750
         let expected_acc = ROUNDS.saturating_mul(ROUNDS.saturating_sub(1)) / 2
@@ -311,7 +317,7 @@ mod unix_tests {
             decode_i64s(&out.stdout),
             vec![0, expected_acc, 2 * ITERS, 2 * ITERS, ROUNDS - 1 + 1000]
         );
-        assert_zero_after_run(&os);
+        assert_zero_after_run(&ran);
     }
 
     /// Verifies that a 4 MiB `MAP_SHARED | MAP_ANONYMOUS` object is charged once across `fork`
@@ -411,83 +417,72 @@ mod unix_tests {
         // charging 4 MiB twice (8 MiB + 8 MiB fibers = 16 MiB) would OOM-kill under KillOs!
         let mut base = BaseImage::new();
         base.insert_file("/bin/shm_once", 0o755, p.finish_raw());
-        let wasm_os = Arc::new(
-            WasmOs::new(15 << 20)
-                .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-                .with_vcpus(2),
-        );
+        let host = new_host();
         let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-        let cfg = VmRunConfig {
-            base_image: base,
-            binds: Vec::new(),
-            argv: vec!["/bin/shm_once".to_string()],
-            env: Vec::new(),
-            workdir: "/".to_string(),
-            interactive_tty: true,
-            raw_host_tty: true,
-            initial_winsize: WinSize::default(),
-            initial_stdin: Vec::new(),
-            network: NetworkConfig::default(),
+        let cfg = OsConfig {
+            rootfs: base,
+            argv: strs(&["/bin/shm_once"]),
+            memory_max: 15 << 20,
+            vcpus: 2,
+            console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+            ..OsConfig::default()
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap_or_else(|e| panic!("rt: {e}"));
-        let driver_os = Arc::clone(&wasm_os);
-        let out = rt.block_on(async {
+        let (out, budget) = rt.block_on(async {
             tokio::time::timeout(Duration::from_secs(20), async {
+                let handle = start_os(&host, cfg).await;
+                let budget = Arc::clone(handle.budget());
+                let os = Arc::clone(handle.os());
                 let observer = tokio::spawn(async move {
                     loop {
-                        if let Some(os) = driver_os.active_os() {
-                            let ready = {
-                                let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
-                                let cpid = k.processes.keys().copied().find(|&pid| pid != 1);
-                                let p_tty = k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq));
-                                let c_pipe = cpid.is_some_and(|cp| {
-                                    k.threads.get(&cp).is_some_and(|t| {
-                                        k.pipes.values().any(|pipe| t.is_waiting_on(&pipe.read_wq))
-                                    })
-                                });
-                                if p_tty && c_pipe {
-                                    cpid.and_then(|cp| {
-                                        Some((
-                                            cp,
-                                            k.shm.live_bytes(),
-                                            k.processes.get(&1)?.mm.committed_bytes(),
-                                            k.processes.get(&cp)?.mm.committed_bytes(),
-                                        ))
-                                    })
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some((cpid, shm_live, p_mm, c_mm)) = ready {
-                                assert_eq!(shm_live, SHM_SIZE, "shm must be charged once");
-                                let p_stats = os
-                                    .process_address_space(1)
-                                    .unwrap_or_else(|| panic!("parent stats"));
-                                let c_stats = os
-                                    .process_address_space(cpid)
-                                    .unwrap_or_else(|| panic!("child stats"));
-                                assert_eq!(p_stats.shared_bytes, SHM_SIZE);
-                                assert_eq!(c_stats.shared_bytes, SHM_SIZE);
-                                assert_eq!(p_stats.committed_bytes, p_mm);
-                                assert_eq!(c_stats.committed_bytes, c_mm);
-                                break;
+                        let ready = {
+                            let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                            let cpid = k.processes.keys().copied().find(|&pid| pid != 1);
+                            let p_tty = k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq));
+                            let c_pipe = cpid.is_some_and(|cp| {
+                                k.threads.get(&cp).is_some_and(|t| {
+                                    k.pipes.values().any(|pipe| t.is_waiting_on(&pipe.read_wq))
+                                })
+                            });
+                            if p_tty && c_pipe {
+                                cpid.and_then(|cp| {
+                                    Some((
+                                        cp,
+                                        k.shm.live_bytes(),
+                                        k.processes.get(&1)?.mm.committed_bytes(),
+                                        k.processes.get(&cp)?.mm.committed_bytes(),
+                                    ))
+                                })
+                            } else {
+                                None
                             }
+                        };
+                        if let Some((cpid, shm_live, p_mm, c_mm)) = ready {
+                            assert_eq!(shm_live, SHM_SIZE, "shm must be charged once");
+                            let p_stats = os
+                                .process_address_space(1)
+                                .unwrap_or_else(|| panic!("parent stats"));
+                            let c_stats = os
+                                .process_address_space(cpid)
+                                .unwrap_or_else(|| panic!("child stats"));
+                            assert_eq!(p_stats.shared_bytes, SHM_SIZE);
+                            assert_eq!(c_stats.shared_bytes, SHM_SIZE);
+                            assert_eq!(p_stats.committed_bytes, p_mm);
+                            assert_eq!(c_stats.committed_bytes, c_mm);
+                            break;
                         }
                         tokio::time::sleep(Duration::from_millis(2)).await;
                     }
                     let _ = in_tx.send(VmInputEvent::Input(b"go\n".to_vec()));
                     let _ = in_tx.send(VmInputEvent::Eof);
                 });
-                let res = wasm_os
-                    .run_vm(cfg, Some(in_rx), None)
-                    .await
-                    .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+                let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
                 observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
-                res
+                (res, budget)
             })
             .await
             .unwrap_or_else(|_| panic!("shared_anon_once test timed out"))
@@ -496,7 +491,7 @@ mod unix_tests {
         assert_eq!(out.outcome, OsOutcome::Exited(0));
         let tail = out.stdout.get(out.stdout.len().saturating_sub(8)..).unwrap_or(&[]);
         assert_eq!(decode_i64s(tail), vec![STAMP]);
-        assert_zero_after_run(&wasm_os);
+        assert_zero_after_run(&Ran { host, budget });
     }
 }
 

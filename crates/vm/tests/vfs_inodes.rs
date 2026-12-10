@@ -14,14 +14,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Errno, NetworkConfig, VmRunConfig, WasmOs, WasmProg, WinSize, decode_i64s,
-    linux,
+    Arg, BaseImage, Errno, OsConfig, RunOutput, WasmProg, decode_i64s, linux, strs, test_runtime,
 };
 use wasmos_abi::PAGE_SIZE;
 use wasmos_abi::wire::{Flock, KStat};
-use wasmos_kernel::clock::FakeClock;
+use wasmos_kernel::clock::{Clock, FakeClock};
 use wasmos_kernel::mem::AbiStruct;
 use wasmos_vm::Host;
+
+/// Runs an OS configured by `cfg` on a new Host to its end.
+fn run(cfg: OsConfig) -> RunOutput {
+    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host: {e:?}")));
+    let os = host.create_os(cfg).unwrap_or_else(|e| panic!("create_os: {e:?}"));
+    test_runtime().block_on(os.run()).unwrap_or_else(|e| panic!("run: {e:?}"))
+}
 
 fn busybox_bytes() -> Arc<[u8]> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -70,27 +76,13 @@ fn busybox_rm_rf_large_directory_and_open_fd_survives_mv_and_rm_without_hidden_d
         "echo RM_RF_OK\n",
     );
 
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host: {e:?}")));
-    let os = WasmOs::with_host(host, 64 << 20);
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("build tokio rt: {e}"));
-    let out = rt
-        .block_on(os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+    let out = run(OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/sh", "-c", script]),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 64 << 20,
+        ..OsConfig::default()
+    });
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -220,28 +212,13 @@ fn wasm_e2e_clock_timestamps_hardlink_locks_and_renamed_map_shared_writeback() {
     let wasm = p.finish();
     let mut base = BaseImage::new();
     base.insert_file("/bin/test", 0o755, wasm);
-    let os = WasmOs::new(32 << 20)
-        .unwrap_or_else(|e| panic!("build WasmOs: {e:?}"))
-        .with_clock(fake_clock);
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/test".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("build tokio rt: {e}"));
-    let out = rt
-        .block_on(os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+    let out = run(OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/test"]),
+        memory_max: 32 << 20,
+        clock: fake_clock as Arc<dyn Clock>,
+        ..OsConfig::default()
+    });
     assert_eq!(out.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let enoent = Errno::Enoent.to_syscall_ret();
     assert_eq!(

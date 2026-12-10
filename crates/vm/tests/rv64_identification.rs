@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, DYN_BASE, Errno, NetworkConfig, PAGE_SIZE, TargetHeader, VmInputEvent,
-    VmRunConfig, WasmOs, WasmProg, WinSize, decode_i64s, linux, run_wasm,
+    Arg, BaseImage, Console, DYN_BASE, Errno, OsConfig, PAGE_SIZE, TargetHeader, VmInputEvent,
+    WasmProg, decode_i64s, linux, new_host, run_wasm, start_os, strs, test_runtime,
 };
 use tokio::sync::mpsc;
 use wasmos_abi::linux::{
@@ -183,35 +183,22 @@ fn exec_pages(os: &Os, pid: i32, pages: u64) -> Vec<bool> {
 
 #[test]
 fn prot_exec_pages_are_executable_through_mprotect_and_fork() {
-    let wasm_os = Arc::new(WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
     let mut base = BaseImage::new();
     base.insert_file("/bin/exec", 0o755, build_exec_wasm());
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/exec".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/exec"]),
+        memory_max: 128 << 20,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let driver_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let rt = test_runtime();
+    let (out, budget) = rt.block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let os = Arc::clone(handle.os());
         let observer = tokio::spawn(async move {
-            let os = loop {
-                if let Some(os) = driver_os.active_os() {
-                    break os;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            };
             let pid = stopped_at(&os, 1).await;
             assert_eq!(exec_pages(&os, pid, 4), [true, true, true, false], "RX, RX, RWX, unmapped");
             assert_eq!(os.process_executable(pid, 0x2_0000, 8), Some(false), "the image");
@@ -225,13 +212,10 @@ fn prot_exec_pages_are_executable_through_mprotect_and_fork() {
             let _ = in_tx.send(VmInputEvent::Input(b"n\n".to_vec()));
             let _ = in_tx.send(VmInputEvent::Eof);
         });
-        let res = wasm_os
-            .run_vm(cfg, Some(in_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
         observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
-        res
+        (res, budget)
     });
     assert_eq!(out.exit_code, 0);
-    assert_eq!(wasm_os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }

@@ -12,10 +12,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use wasmos_abi::signal::{SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV};
-use wasmos_kernel::net::NetworkConfig;
-use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{CrashReason, Host, VmRunConfig, WasmOs};
+use wasmos_vm::{CrashReason, Host, KernelError, OsConfig, RunOutput};
 
 use dwarf::{
     DwarfSubprogramSpec, append_dwarf_v4_sections, find_defined_func_code_ranges, push_name_section,
@@ -24,6 +22,18 @@ use wasm_builders::{
     WasmMod, fixture_bin, op_call, op_i32, op_i64, push_dylink0_section, push_section, push_str,
     push_target_v2_section, push_uleb, run_async,
 };
+
+/// Runs `config` as an OS on `host` and waits for it to end.
+fn run_os(host: &Arc<Host>, config: OsConfig) -> Result<RunOutput, KernelError> {
+    run_async(host.create_os(config)?.run())
+}
+
+/// An OS with 64 MiB whose command is `wasm`, installed at `exe` in an otherwise empty root.
+fn command(wasm: &[u8], exe: &str) -> OsConfig {
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file(exe, 0o755, wasm.to_vec());
+    OsConfig { rootfs, argv: vec![exe.to_string()], memory_max: 64 << 20, ..OsConfig::default() }
+}
 
 fn build_dwarf_crasher_module() -> Vec<u8> {
     let mut m = WasmMod {
@@ -120,9 +130,8 @@ fn dwarf_crash_backtrace_demangles_inlines_and_survives_cwasm_disk_cache() {
             Host::with_cache_dir(Some(&cache_dir))
                 .unwrap_or_else(|e| panic!("pass {pass} Host: {e:?}")),
         );
-        let os = WasmOs::with_host(Arc::clone(&host), 64 << 20);
-        let out = run_async(os.run_command(&wasm, &["/bin/dwarf_crasher"], &[], b""))
-            .unwrap_or_else(|e| panic!("pass {pass} run_command: {e:?}"));
+        let out = run_os(&host, command(&wasm, "/bin/dwarf_crasher"))
+            .unwrap_or_else(|e| panic!("pass {pass} run: {e:?}"));
 
         assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV));
         assert_eq!(host.cache_stats().map(|(h, _)| h), Some(expect_hits));
@@ -175,7 +184,7 @@ fn dwarf_crash_backtrace_demangles_inlines_and_survives_cwasm_disk_cache() {
 
 #[test]
 fn captures_crash_reports_for_sigabrt_tkill_sigill_sigfpe_sigbus_and_cross_dso() {
-    let os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")));
 
     // 1. Self-raised SIGABRT via SYS_tkill (same path as musl `abort()`).
     let mut abrt = WasmMod {
@@ -204,7 +213,7 @@ fn captures_crash_reports_for_sigabrt_tkill_sigill_sigfpe_sigbus_and_cross_dso()
     let mut abrt_wasm = abrt.encode();
     push_name_section(&mut abrt_wasm, &[(1, "_start"), (2, "my_abort_helper")]);
 
-    let out = run_async(os.run_command(&abrt_wasm, &["/bin/aborter"], &[], b""))
+    let out = run_os(&host, command(&abrt_wasm, "/bin/aborter"))
         .unwrap_or_else(|e| panic!("aborter: {e:?}"));
     assert_eq!(out.exit_code, 128 + i32::from(SIGABRT));
     let crash = out.main_crash().unwrap_or_else(|| panic!("expected SIGABRT report"));
@@ -255,7 +264,7 @@ fn captures_crash_reports_for_sigabrt_tkill_sigill_sigfpe_sigbus_and_cross_dso()
         ];
         let mut w = m.encode();
         push_name_section(&mut w, &[(0, "trap_entry")]);
-        let r = run_async(os.run_command(&w, &["/bin/trapper"], &[], b""))
+        let r = run_os(&host, command(&w, "/bin/trapper"))
             .unwrap_or_else(|e| panic!("trapper: {e:?}"));
         assert_eq!(r.exit_code, 128 + i32::from(expected_sig));
         let c = r.main_crash().unwrap_or_else(|| panic!("expected crash report"));
@@ -324,24 +333,15 @@ fn captures_crash_reports_for_sigabrt_tkill_sigill_sigfpe_sigbus_and_cross_dso()
         .enable_all()
         .build()
         .unwrap_or_else(|e| panic!("rt: {e}"));
+    let dso_cfg = OsConfig {
+        rootfs: base,
+        argv: vec!["/bin/dso_app".into()],
+        memory_max: 64 << 20,
+        ..OsConfig::default()
+    };
     let dso_out = rt
-        .block_on(os.run_vm(
-            VmRunConfig {
-                base_image: base,
-                binds: Vec::new(),
-                argv: vec!["/bin/dso_app".into()],
-                env: Vec::new(),
-                workdir: "/".into(),
-                interactive_tty: false,
-                raw_host_tty: false,
-                initial_winsize: WinSize::default(),
-                initial_stdin: Vec::new(),
-                network: NetworkConfig::default(),
-            },
-            None,
-            None,
-        ))
-        .unwrap_or_else(|e| panic!("dso run_vm: {e:?}"));
+        .block_on(async { host.create_os(dso_cfg)?.run().await })
+        .unwrap_or_else(|e| panic!("dso run: {e:?}"));
     assert_eq!(dso_out.exit_code, 128 + i32::from(SIGILL));
     let dso_crash = dso_out.main_crash().unwrap_or_else(|| panic!("expected DSO crash report"));
     assert_eq!(dso_crash.frames.len(), 2, "frames: {:#?}", dso_crash.frames);
@@ -367,33 +367,28 @@ fn child_crash_under_busybox_records_crash_report_while_os_continues() {
     base.insert_file("/bin/sh", 0o755, busybox);
     base.insert_file("/bin/dwarf_crasher", 0o755, build_dwarf_crasher_module());
 
-    let os = WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")));
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: vec!["/bin/sh".into(), "-c".into(), "/bin/dwarf_crasher; echo status=$?".into()],
+        env: vec!["PATH=/bin".into()],
+        memory_max: 128 << 20,
+        ..OsConfig::default()
+    };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap_or_else(|e| panic!("rt: {e}"));
-    let out = rt
-        .block_on(os.run_vm(
-            VmRunConfig {
-                base_image: base,
-                binds: Vec::new(),
-                argv: vec![
-                    "/bin/sh".into(),
-                    "-c".into(),
-                    "/bin/dwarf_crasher; echo status=$?".into(),
-                ],
-                env: vec!["PATH=/bin".into()],
-                workdir: "/".into(),
-                interactive_tty: false,
-                raw_host_tty: false,
-                initial_winsize: WinSize::default(),
-                initial_stdin: Vec::new(),
-                network: NetworkConfig::default(),
-            },
-            None,
-            None,
-        ))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+    let (out, budget) = rt.block_on(async {
+        let handle = host
+            .create_os(cfg)
+            .unwrap_or_else(|e| panic!("create_os: {e:?}"))
+            .start()
+            .await
+            .unwrap_or_else(|e| panic!("start: {e:?}"));
+        let budget = Arc::clone(handle.budget());
+        (handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}")), budget)
+    });
 
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout, b"status=139\n");
@@ -412,5 +407,5 @@ fn child_crash_under_busybox_records_crash_report_while_os_continues() {
         child_crash.frames.first().and_then(|f| f.file.as_deref()),
         Some("src/boom.rs")
     );
-    assert_eq!(os.budget().used(), 0, "OS memory budget leaked");
+    assert_eq!(budget.used(), 0, "OS memory budget leaked");
 }

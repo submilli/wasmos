@@ -1,4 +1,4 @@
-//! Tracked off-vCPU task reclamation (`VcpuTracker`, `OsShutdownGuard`) and background
+//! Tracked off-vCPU task reclamation (`VcpuTracker`) and background
 //! `MAP_SHARED` host bind-mount teardown (`offload_process_exit_teardown`, `spawn_exec_old_vm_teardown`).
 //!
 //! Ensures slow host bind-mount writebacks on process exit or `execve` run on Tokio's blocking
@@ -69,7 +69,7 @@ impl VcpuTracker {
         }
     }
 
-    /// Synchronous fallback used only by [`OsShutdownGuard::drop`] on abnormal cancellation
+    /// Synchronous fallback used only by [`crate::OsHandle`]'s `Drop` on abnormal cancellation
     /// (normal exits await [`Self::wait_all_exited_async`] without blocking any thread).
     /// Bounded to 5 seconds so an externally stalled host writeback cannot hang `Drop` forever;
     /// any still-running background teardown task releases its `ProcessVm`/`Store` and `Arc<Os>`
@@ -119,30 +119,6 @@ pub(crate) async fn finish_os_teardown(os: &Os, tracker: &VcpuTracker) {
     os.bump_epoch_for_shutdown();
     tracker.wait_all_exited_async().await;
     os.host_socket_tasks().wait_all_stopped().await;
-}
-
-/// RAII session guard ensuring all `Parked`, `Queued`, worker-held, and background-teardown
-/// [`ProcessVm`]s are dropped on exit, error, or async cancellation so `StoreData -> Arc<Os>`
-/// cycles cannot leak.
-pub(crate) struct OsShutdownGuard<'a> {
-    os: &'a Os,
-    tracker: Arc<VcpuTracker>,
-}
-
-impl<'a> OsShutdownGuard<'a> {
-    #[must_use]
-    pub(crate) const fn new(os: &'a Os, tracker: Arc<VcpuTracker>) -> Self {
-        Self { os, tracker }
-    }
-}
-
-impl Drop for OsShutdownGuard<'_> {
-    fn drop(&mut self) {
-        self.os.sched.shutdown_all();
-        self.os.host_socket_tasks().abort_all();
-        self.os.bump_epoch_for_shutdown();
-        self.tracker.wait_all_exited();
-    }
 }
 
 struct ExitTeardownGuard {

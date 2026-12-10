@@ -9,7 +9,10 @@ mod support;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use support::{Arg, WasmOs, WasmProg, decode_i64s, linux, push_sleb, push_uleb};
+use support::{
+    Arg, OsConfig, WasmProg, decode_i64s, linux, new_host, push_sleb, push_uleb, run_os_blocking,
+    wasm_config,
+};
 
 const THREAD_FLAGS: u64 = linux::CLONE_VM
     | linux::CLONE_FS
@@ -96,18 +99,13 @@ fn load_u32_to_slot(p: &mut WasmProg, src_addr: i64, dst_slot: i64) {
 }
 
 fn run_2vcpu(wasm: &[u8]) -> support::RunOutput {
-    let os = WasmOs::new(128 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-        .with_vcpus(2);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let out = rt
-        .block_on(os.run_command(wasm, &["/bin/futex_pi_vm"], &[], b""))
-        .unwrap_or_else(|e| panic!("run_command: {e:?}"));
-    assert_eq!(os.budget().used(), 0, "OS memory budget leaked after run");
-    out
+    // `run_os_blocking` asserts that the OS memory budget is back to 0 after the run.
+    let cfg = OsConfig {
+        memory_max: 128 << 20,
+        vcpus: 2,
+        ..wasm_config(wasm, &["/bin/futex_pi_vm"], &[], b"")
+    };
+    run_os_blocking(&new_host(), cfg).unwrap_or_else(|e| panic!("run: {e:?}"))
 }
 
 #[test]

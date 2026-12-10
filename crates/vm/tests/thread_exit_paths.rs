@@ -11,8 +11,8 @@ mod support;
 use std::sync::Arc;
 
 use support::{
-    Arg, BaseImage, NetworkConfig, VmRunConfig, WasmOs, WasmProg, WinSize, decode_i64s, linux,
-    push_sleb, push_uleb,
+    Arg, BaseImage, OsConfig, WasmProg, decode_i64s, linux, push_sleb, push_uleb,
+    run_os_blocking, strs,
 };
 use wasmos_abi::signal::{SA_SIGINFO, SIGUSR1, SigFrame};
 use wasmos_abi::wire::KSigAction;
@@ -120,28 +120,16 @@ fn run_base_on_vcpus(base: BaseImage, argv0: &str, vcpus: usize) -> support::Run
     );
     // Six race children of five threads each live at once, and every thread is charged its
     // fiber stack (4 MiB): 128 MiB left the OOM killer to end PID 1 when all were up together.
-    let os = WasmOs::with_host(host, 256 << 20).with_vcpus(vcpus);
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec![argv0.to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&[argv0]),
+        memory_max: 256 << 20,
+        vcpus,
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let out = rt
-        .block_on(os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
-    assert_eq!(os.budget().used(), 0, "OS memory budget leaked");
-    assert_eq!(os.host().live_address_spaces(), 0, "hostmem reservation leaked");
+    // `run_os` also asserts that the OS let go of its whole memory budget.
+    let out = run_os_blocking(&host, cfg).unwrap_or_else(|e| panic!("run: {e:?}"));
+    assert_eq!(host.live_address_spaces(), 0, "hostmem reservation leaked");
     out
 }
 

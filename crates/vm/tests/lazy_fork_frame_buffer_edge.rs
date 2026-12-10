@@ -6,31 +6,43 @@
 
 mod support;
 
+use std::sync::Arc;
+
 use support::{
-    Arg, DYN_BASE, Errno, PAGE_SIZE, TargetHeader, WasmOs, WasmProg, WasmScalar, decode_i64s,
-    kernel_block, linux, lookup_by_import_name, passive_data, push_section, push_sleb, push_str,
-    push_uleb,
+    Arg, DYN_BASE, Errno, Host, OsConfig, PAGE_SIZE, TargetHeader, WasmProg, WasmScalar,
+    decode_i64s, kernel_block, linux, lookup_by_import_name, new_host, passive_data, push_section,
+    push_sleb, push_str, push_uleb, start_os, test_runtime, wasm_config,
 };
 use wasmos_abi::DEFAULT_FORK_FRAME_BUF_BYTES;
+use wasmos_kernel::budget::MemoryBudget;
 use wasmos_vm::{OomPolicy, OsOutcome, RunOutput};
 
 const RW: i32 = linux::PROT_READ | linux::PROT_WRITE;
 const ANON: i32 = linux::MAP_PRIVATE | linux::MAP_ANONYMOUS;
 
-fn assert_zero_after_run(os: &WasmOs) {
-    assert_eq!(os.budget().used(), 0, "budget must return to 0");
-    assert_eq!(os.budget().vma_count(), 0, "vma_count must return to 0");
-    assert_eq!(os.host().live_address_spaces(), 0, "reservations must drop");
-    assert_eq!(os.host().committed_address_space_bytes(), 0, "committed bytes must be 0");
+/// What a finished run leaves to check: the OS's own budget and the Host it ran on.
+struct Ran {
+    budget: Arc<MemoryBudget>,
+    host: Arc<Host>,
 }
 
-fn run_on_os(os: &WasmOs, wasm: &[u8], name: &str) -> RunOutput {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio rt: {e}"));
-    rt.block_on(os.run_command(wasm, &[name], &[], b""))
-        .unwrap_or_else(|e| panic!("run_command({name}) failed: {e:?}"))
+fn assert_zero_after_run(ran: &Ran) {
+    assert_eq!(ran.budget.used(), 0, "budget must return to 0");
+    assert_eq!(ran.budget.vma_count(), 0, "vma_count must return to 0");
+    assert_eq!(ran.host.live_address_spaces(), 0, "reservations must drop");
+    assert_eq!(ran.host.committed_address_space_bytes(), 0, "committed bytes must be 0");
+}
+
+/// Runs `wasm`, installed at `name`, on an OS of `memory_max` bytes with `oom_policy`.
+fn run_on_os(memory_max: u64, oom_policy: OomPolicy, wasm: &[u8], name: &str) -> (RunOutput, Ran) {
+    let host = new_host();
+    let cfg = OsConfig { memory_max, oom_policy, ..wasm_config(wasm, &[name], &[], b"") };
+    test_runtime().block_on(async {
+        let handle = start_os(&host, cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let out = handle.wait().await.unwrap_or_else(|e| panic!("run({name}) failed: {e:?}"));
+        (out, Ran { budget, host: Arc::clone(&host) })
+    })
 }
 
 fn emit_i32(b: &mut Vec<u8>, v: i32) {
@@ -132,8 +144,7 @@ fn second_fork_reuses_frame_buffer_and_first_fork_fb_oom_returns_enomem_without_
     p.drop_top();
     p.raw(&[0x0f, 0x0b]);
 
-    let os = WasmOs::new(12 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    let out = run_on_os(&os, &p.finish_raw(), "/bin/reuse_fb");
+    let (out, os) = run_on_os(12 << 20, OomPolicy::default(), &p.finish_raw(), "/bin/reuse_fb");
     assert_eq!(out.outcome, OsOutcome::Exited(0));
     let vals = decode_i64s(&out.stdout);
     let &[init_fb, fb1, len1, munmap_r, mprot_r, fb2, len2] = vals.as_slice() else {
@@ -213,10 +224,7 @@ fn second_fork_reuses_frame_buffer_and_first_fork_fb_oom_returns_enomem_without_
     oom.drop_top();
     oom.raw(&[0x0f, 0x0b]);
 
-    let tight_os = WasmOs::new(10 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-        .with_oom_policy(OomPolicy::Fail);
-    let oom_out = run_on_os(&tight_os, &oom.finish_raw(), "/bin/fb_oom");
+    let (oom_out, tight_os) = run_on_os(10 << 20, OomPolicy::Fail, &oom.finish_raw(), "/bin/fb_oom");
     assert_eq!(oom_out.outcome, OsOutcome::Exited(0));
     assert_eq!(
         decode_i64s(&oom_out.stdout),
@@ -360,8 +368,7 @@ fn dynamic_image_starts_without_frame_buffer_and_allocates_on_fork() {
     push_section(&mut wasm, 10, &code);
     let wasm = passive_data(&wasm);
 
-    let os = WasmOs::new(32 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    let out = run_on_os(&os, &wasm, "/usr/bin/dyn_lazy_fb");
+    let (out, os) = run_on_os(32 << 20, OomPolicy::default(), &wasm, "/usr/bin/dyn_lazy_fb");
     assert_eq!(out.outcome, OsOutcome::Exited(0));
     let vals = decode_i64s(&out.stdout);
     let &[s0, e0, t0, s1, len1] = vals.as_slice() else {

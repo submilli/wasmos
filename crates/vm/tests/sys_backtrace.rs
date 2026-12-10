@@ -11,7 +11,10 @@ use wasmos_abi::Errno;
 use wasmos_abi::backtrace::{
     BACKTRACE_SYM_FLAG_HAS_DWARF, BACKTRACE_SYM_FLAG_INLINED, BacktraceSym, WasmFramePc,
 };
-use wasmos_vm::WasmOs;
+use std::sync::Arc;
+
+use wasmos_kernel::vfs::BaseImage;
+use wasmos_vm::{Host, OsConfig};
 
 use dwarf::{
     DwarfSubprogramSpec, append_dwarf_v4_sections, find_defined_func_code_ranges, push_name_section,
@@ -166,8 +169,18 @@ fn guest_sys_backtrace_and_symbolize_capture_live_dwarf_frames() {
         ],
     );
 
-    let os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    let out = run_async(os.run_command(&wasm, &["/bin/bt_guest"], &[], b""))
+    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")));
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file("/bin/bt_guest", 0o755, wasm);
+    let os = host
+        .create_os(OsConfig {
+            rootfs,
+            argv: vec!["/bin/bt_guest".to_string()],
+            memory_max: 64 << 20,
+            ..OsConfig::default()
+        })
+        .unwrap_or_else(|e| panic!("create_os: {e:?}"));
+    let out = run_async(os.run())
         .unwrap_or_else(|e| panic!("bt_guest: {e:?}"));
     assert_eq!(out.exit_code, 0);
     assert!(out.crashes.is_empty());

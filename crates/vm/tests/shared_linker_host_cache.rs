@@ -8,12 +8,17 @@ mod wasm_builders;
 
 use std::sync::Arc;
 
-use support::{Arg, WasmOs, WasmProg, decode_i64s};
+use support::{Arg, OsConfig, WasmProg, decode_i64s, run_os, wasm_config};
 use wasm_builders::{WasmMod, op_call, op_i32, op_i64};
 use wasmos_abi::Errno;
 use wasmos_kernel::signal::SIGSEGV;
-use wasmos_vm::{GuestFault, Host, KernelError, Os};
+use wasmos_vm::{GuestFault, Host, KernelError, Os, OsHandle};
 use wasmtime::Module;
+
+/// An OS of 64 MiB whose command is `wasm`, installed at `name`.
+fn config(wasm: &[u8], name: &str) -> OsConfig {
+    OsConfig { memory_max: 64 << 20, ..wasm_config(wasm, &[name], &[], b"") }
+}
 
 fn build_tagged_echo_wasm(tag: i64) -> Vec<u8> {
     let mut p = WasmProg::new().with_kernel_block();
@@ -80,21 +85,27 @@ fn host_and_os_are_send_and_sync() {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Host>();
     assert_send_sync::<Os>();
-    assert_send_sync::<WasmOs>();
+    assert_send_sync::<OsHandle>();
 }
 
 #[test]
 fn two_oses_on_one_host_share_compiled_module_and_immutable_linker() {
     let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")));
-    let os1 = WasmOs::with_host(Arc::clone(&host), 64 << 20);
-    let os2 = WasmOs::with_host(Arc::clone(&host), 64 << 20);
-
     let wasm = build_tagged_echo_wasm(42);
+    let os1 = host
+        .create_os(config(&wasm, "/bin/echo42"))
+        .unwrap_or_else(|e| panic!("create os1: {e:?}"));
+    let os2 = host
+        .create_os(config(&wasm, "/bin/echo42"))
+        .unwrap_or_else(|e| panic!("create os2: {e:?}"));
+    assert!(Arc::ptr_eq(os1.host(), os2.host()), "both OSes run on the one Host");
 
     let (m1, h1) = os1
+        .host()
         .compile(&wasm)
         .unwrap_or_else(|e| panic!("os1.compile: {e:?}"));
     let (m2, h2) = os2
+        .host()
         .compile(&wasm)
         .unwrap_or_else(|e| panic!("os2.compile: {e:?}"));
     assert!(
@@ -115,12 +126,9 @@ fn two_oses_on_one_host_share_compiled_module_and_immutable_linker() {
         .build()
         .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
 
-    let out1 = rt
-        .block_on(os1.run_command(&wasm, &["/bin/echo42"], &[], b""))
-        .unwrap_or_else(|e| panic!("os1 run: {e:?}"));
-    let out2 = rt
-        .block_on(os2.run_command(&wasm, &["/bin/echo42"], &[], b""))
-        .unwrap_or_else(|e| panic!("os2 run: {e:?}"));
+    let (budget1, budget2) = (Arc::clone(os1.budget()), Arc::clone(os2.budget()));
+    let out1 = rt.block_on(os1.run()).unwrap_or_else(|e| panic!("os1 run: {e:?}"));
+    let out2 = rt.block_on(os2.run()).unwrap_or_else(|e| panic!("os2 run: {e:?}"));
 
     assert_eq!(out1.exit_code, 0);
     assert_eq!(out2.exit_code, 0);
@@ -133,8 +141,8 @@ fn two_oses_on_one_host_share_compiled_module_and_immutable_linker() {
         "subsequent runs across OSes must hit the Host module cache without recompiling"
     );
     assert_eq!(st_after_runs.hits, 3);
-    assert_eq!(os1.budget().used(), 0);
-    assert_eq!(os2.budget().used(), 0);
+    assert_eq!(budget1.used(), 0);
+    assert_eq!(budget2.used(), 0);
 }
 
 #[test]
@@ -203,36 +211,35 @@ fn host_module_cache_evicts_lru_entries_under_tight_byte_budget() {
     assert_eq!(st_final.misses, 4);
     assert!(st_final.evictions >= 2);
 
-    // Every module still executes cleanly through `WasmOs::with_host`.
-    let os = WasmOs::with_host(Arc::clone(&host), 64 << 20);
+    // Every module still executes cleanly in an OS on this Host (`run_os` also checks that each
+    // run gives back all of its OS's memory budget).
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
     for (wasm, expected_tag) in [(&wasm_a, 101_i64), (&wasm_b, 202), (&wasm_c, 303)] {
         let out = rt
-            .block_on(os.run_command(wasm, &["/bin/tag"], &[], b""))
+            .block_on(run_os(&host, config(wasm, "/bin/tag")))
             .unwrap_or_else(|e| panic!("run {expected_tag}: {e:?}"));
         assert_eq!(out.exit_code, 0);
         assert_eq!(decode_i64s(&out.stdout), vec![expected_tag, 1]);
     }
-    assert_eq!(os.budget().used(), 0);
 }
 
 #[test]
 fn explicit_static_imports_resolve_dyncall_imports_and_reject_unknown_imports() {
     let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")));
-    let os = WasmOs::with_host(Arc::clone(&host), 64 << 20);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
 
+    // `run_os` checks that each run gives back all of its OS's memory budget.
     // 1. Static module importing `submilli.dyncall_v` + `submilli.__kernel_block` runs cleanly
     //    when the import is not called.
     let safe_wasm = build_dyncall_static_wasm(false);
     let out_ok = rt
-        .block_on(os.run_command(&safe_wasm, &["/bin/dyncall_ok"], &[], b""))
+        .block_on(run_os(&host, config(&safe_wasm, "/bin/dyncall_ok")))
         .unwrap_or_else(|e| panic!("safe dyncall run: {e:?}"));
     assert_eq!(out_ok.exit_code, 0);
 
@@ -240,13 +247,17 @@ fn explicit_static_imports_resolve_dyncall_imports_and_reject_unknown_imports() 
     //    nothing is mapped at the target, so the process ends with SIGSEGV.
     let trap_wasm = build_dyncall_static_wasm(true);
     let out_trap = rt
-        .block_on(os.run_command(&trap_wasm, &["/bin/dyncall_trap"], &[], b""))
+        .block_on(run_os(&host, config(&trap_wasm, "/bin/dyncall_trap")))
         .unwrap_or_else(|e| panic!("trap dyncall run: {e:?}"));
     assert_eq!(out_trap.exit_code, 128 + i32::from(SIGSEGV));
 
     // 3. Static module with an unknown `env.missing_host_fn` import fails with ENOEXEC guest fault.
     let bad_wasm = build_unknown_import_static_wasm();
-    let err = rt.block_on(os.run_command(&bad_wasm, &["/bin/bad_imp"], &[], b""));
+    let bad_os = host
+        .create_os(config(&bad_wasm, "/bin/bad_imp"))
+        .unwrap_or_else(|e| panic!("create bad_imp OS: {e:?}"));
+    let bad_budget = Arc::clone(bad_os.budget());
+    let err = rt.block_on(bad_os.run());
     assert!(
         matches!(
             err,
@@ -257,7 +268,7 @@ fn explicit_static_imports_resolve_dyncall_imports_and_reject_unknown_imports() 
         ),
         "unknown static import must fail with ENOEXEC GuestFault, got {err:?}"
     );
-    assert_eq!(os.budget().used(), 0);
+    assert_eq!(bad_budget.used(), 0);
 }
 
 #[test]
@@ -272,31 +283,30 @@ fn concurrent_oses_share_immutable_linker_and_module_cache_across_threads() {
     writer.drop_top();
     let writer_wasm = Arc::new(writer.finish());
 
+    // `run_os` checks that each run gives back all of its OS's memory budget.
     let mut handles = Vec::new();
     for worker in 0..4_i64 {
         let host_c = Arc::clone(&host);
         let wasm_c = Arc::clone(&wasm);
         let writer_c = Arc::clone(&writer_wasm);
         handles.push(std::thread::spawn(move || {
-            let os = WasmOs::with_host(host_c, 64 << 20);
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap_or_else(|e| panic!("worker {worker} rt: {e}"));
             for _ in 0..5 {
                 let out1 = rt
-                    .block_on(os.run_command(&wasm_c, &["/bin/echo777"], &[], b""))
+                    .block_on(run_os(&host_c, config(&wasm_c, "/bin/echo777")))
                     .unwrap_or_else(|e| panic!("worker {worker} run1: {e:?}"));
                 assert_eq!(out1.exit_code, 0);
                 assert_eq!(decode_i64s(&out1.stdout), vec![777, 1]);
 
                 let out2 = rt
-                    .block_on(os.run_command(&writer_c, &["/bin/writer"], &[], b""))
+                    .block_on(run_os(&host_c, config(&writer_c, "/bin/writer")))
                     .unwrap_or_else(|e| panic!("worker {worker} run2: {e:?}"));
                 assert_eq!(out2.exit_code, 0);
                 assert_eq!(out2.stdout, b"CONCURRENT_OK\n");
             }
-            assert_eq!(os.budget().used(), 0);
         }));
     }
 

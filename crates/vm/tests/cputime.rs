@@ -8,16 +8,13 @@
 
 mod support;
 
-use std::sync::Arc;
-
 use support::{
-    Arg, BaseImage, Errno, NetworkConfig, VmRunConfig, WasmOs, WasmProg, WinSize, decode_i64s,
-    linux, push_sleb, push_uleb,
+    Arg, BaseImage, Errno, LeakCheck, OsConfig, WasmProg, decode_i64s, linux, new_host, push_sleb,
+    push_uleb, start_os, strs, test_runtime,
 };
 use wasmos_abi::signal::{SIGCONT, SIGSTOP};
 use wasmos_abi::wire::{RUsage, Timespec, Tms};
 use wasmos_kernel::cputime::make_thread_cpu_clock_id;
-use wasmos_vm::Host;
 
 const THREAD_FLAGS: u64 = linux::CLONE_VM
     | linux::CLONE_FS
@@ -93,28 +90,19 @@ fn ru_total_us(ru: &RUsage) -> u64 {
 }
 
 fn run_base(base: BaseImage, argv0: &str, vcpus: usize) -> support::RunOutput {
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")));
-    let os = WasmOs::with_host(host, 64 << 20).with_vcpus(vcpus);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio rt: {e}"));
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec![argv0.to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&[argv0]),
+        memory_max: 64 << 20,
+        vcpus,
+        ..OsConfig::default()
     };
-    let out = rt
-        .block_on(os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
-    assert_eq!(os.budget().used(), 0, "OS memory budget leaked");
+    let (out, leak) = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let leak = LeakCheck::of(&handle);
+        (handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}")), leak)
+    });
+    assert_eq!(leak.budget.used(), 0, "OS memory budget leaked");
     out
 }
 

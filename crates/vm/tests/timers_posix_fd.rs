@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, NetworkConfig, VmRunConfig, WasmOs, WasmProg, WinSize, decode_i64s, linux,
-    push_sleb, push_uleb,
+    Arg, BaseImage, Os, OsConfig, WasmProg, decode_i64s, linux, new_host, push_sleb, push_uleb,
+    start_os, strs, test_runtime,
 };
 use wasmos_abi::signal::{SI_TIMER, SIG_BLOCK, SIGRTMIN};
 use wasmos_abi::wire::{EpollEvent, ITimerSpec, SigEvent, Timespec};
@@ -48,43 +48,27 @@ fn run_with_fake_clock(
     base: BaseImage,
     argv0: &str,
     vcpus: usize,
-    driver_fn: impl FnOnce(Arc<WasmOs>, Arc<FakeClock>) + Send + 'static,
+    driver_fn: impl FnOnce(Arc<Os>, Arc<FakeClock>) + Send + 'static,
 ) -> support::RunOutput {
     let clk = Arc::new(FakeClock::default());
-    let wasm_os = Arc::new(
-        WasmOs::new(64 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-            .with_vcpus(vcpus)
-            .with_clock(Arc::clone(&clk) as Arc<dyn Clock>),
-    );
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec![argv0.to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&[argv0]),
+        memory_max: 64 << 20,
+        vcpus,
+        clock: Arc::clone(&clk) as Arc<dyn Clock>,
+        ..OsConfig::default()
     };
-    let os_drv = Arc::clone(&wasm_os);
-    let clk_drv = Arc::clone(&clk);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio rt: {e}"));
-    let out = rt.block_on(async {
-        let driver = tokio::task::spawn_blocking(move || driver_fn(os_drv, clk_drv));
-        let res = wasm_os
-            .run_vm(cfg, None, None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+    let (out, budget) = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let os_drv = Arc::clone(handle.os());
+        let driver = tokio::task::spawn_blocking(move || driver_fn(os_drv, clk));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
-        res
+        (res, budget)
     });
-    assert_eq!(wasm_os.budget().used(), 0, "OS memory budget leaked");
+    assert_eq!(budget.used(), 0, "OS memory budget leaked");
     out
 }
 
@@ -220,23 +204,19 @@ fn posix_timers_overrun_and_sigev_thread_id_with_fake_clock() {
     let mut base = BaseImage::new();
     base.insert_file("/bin/posix", 0o755, p.finish());
 
-    let out = run_with_fake_clock(base, "/bin/posix", 2, |wasm_os, clk| {
+    let out = run_with_fake_clock(base, "/bin/posix", 2, |os, clk| {
         for _ in 0..4_000 {
-            if let Some(os) = wasm_os.active_os() {
-                if os.lock_kernel().is_ok_and(|k| k.timers.len() >= 2) {
-                    break;
-                }
+            if os.lock_kernel().is_ok_and(|k| k.timers.len() >= 2) {
+                break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
         clk.advance(Duration::from_millis(50));
         for _ in 0..4_000 {
-            if let Some(os) = wasm_os.active_os() {
-                if os.lock_kernel().is_ok_and(|k| {
-                    k.threads.get(&1).is_some_and(|t| t.wait_deadline().is_some())
-                }) {
-                    break;
-                }
+            if os.lock_kernel().is_ok_and(|k| {
+                k.threads.get(&1).is_some_and(|t| t.wait_deadline().is_some())
+            }) {
+                break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -310,32 +290,28 @@ fn timerfd_blocking_read_epoll_periodic_and_dup_with_fake_clock() {
     let mut base = BaseImage::new();
     base.insert_file("/bin/tfd", 0o755, p.finish());
 
-    let out = run_with_fake_clock(base, "/bin/tfd", 1, |wasm_os, clk| {
+    let out = run_with_fake_clock(base, "/bin/tfd", 1, |os, clk| {
         for _ in 0..4_000 {
-            if let Some(os) = wasm_os.active_os() {
-                if os.lock_kernel().is_ok_and(|k| {
-                    k.timers.len() == 1
-                        && k.threads
-                            .get(&1)
-                            .is_some_and(|t| t.state == wasmos_kernel::sched::ThreadState::Blocked)
-                }) {
-                    break;
-                }
+            if os.lock_kernel().is_ok_and(|k| {
+                k.timers.len() == 1
+                    && k.threads
+                        .get(&1)
+                        .is_some_and(|t| t.state == wasmos_kernel::sched::ThreadState::Blocked)
+            }) {
+                break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
         clk.advance(Duration::from_millis(500));
         for _ in 0..4_000 {
-            if let Some(os) = wasm_os.active_os() {
-                if os.lock_kernel().is_ok_and(|k| {
-                    k.stdout_buf.len() >= 32
-                        && k.timers.len() == 1
-                        && k.threads
-                            .get(&1)
-                            .is_some_and(|t| t.state == wasmos_kernel::sched::ThreadState::Blocked)
-                }) {
-                    break;
-                }
+            if os.lock_kernel().is_ok_and(|k| {
+                k.stdout_buf.len() >= 32
+                    && k.timers.len() == 1
+                    && k.threads
+                        .get(&1)
+                        .is_some_and(|t| t.state == wasmos_kernel::sched::ThreadState::Blocked)
+            }) {
+                break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }

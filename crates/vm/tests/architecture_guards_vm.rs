@@ -414,7 +414,7 @@ fn os_owns_run_queue_vm_state_is_removed_and_scheduler_is_vcpu_loop() {
     }
 
     // 3. `scheduler.rs` expresses execution as `vcpu_loop(os: Arc<Os>)` over `os.sched.next`,
-    //    and `run_module_with_vfs` delegates directly to `vcpu_loop` without an inline loop.
+    //    and the supervisor of a run (`os_handle.rs`) delegates to it without a loop of its own.
     let sched_rs = fs::read_to_string(root.join("crates/vm/src/scheduler.rs"))
         .unwrap_or_else(|e| panic!("read scheduler.rs: {e}"));
     assert!(
@@ -422,12 +422,15 @@ fn os_owns_run_queue_vm_state_is_removed_and_scheduler_is_vcpu_loop() {
             && sched_rs.contains("os.sched.next(&os).await?"),
         "scheduler.rs must define `vcpu_loop(os: Arc<Os>)` over `os.sched.next(&os)` (M2-02)"
     );
-    let (_, run_body) = sched_rs
-        .split_once("pub(crate) async fn run_module_with_vfs(")
-        .unwrap_or_else(|| panic!("missing run_module_with_vfs in scheduler.rs"));
+    let handle_rs = fs::read_to_string(root.join("crates/vm/src/os_handle.rs"))
+        .unwrap_or_else(|e| panic!("read os_handle.rs: {e}"));
+    let (_, tail) = handle_rs
+        .split_once("async fn supervise(")
+        .unwrap_or_else(|| panic!("missing supervise in os_handle.rs"));
+    let body = tail.split_once("\n}\n").map_or(tail, |(body, _)| body);
     assert!(
-        run_body.contains("run_vcpu_loops(&os, &tracker).await?;") && !run_body.contains("loop {"),
-        "run_module_with_vfs must delegate scheduling to `run_vcpu_loops` with no inline loop (M2-02, M2-03)"
+        body.contains("run_vcpu_loops(&os, &tracker).await") && !body.contains("loop {"),
+        "the supervisor must delegate scheduling to `run_vcpu_loops` with no inline loop (M2-02, M2-03)"
     );
 }
 

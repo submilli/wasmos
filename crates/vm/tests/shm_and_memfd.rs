@@ -7,41 +7,51 @@
 
 #[cfg(unix)]
 mod unix_tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use wasmos_abi::wire::KStat;
     use wasmos_vm::{OsOutcome, RunOutput};
 
     use super::support::{
-        Arg, Errno, PAGE_SIZE, TargetHeader, WasmOs, WasmProg, decode_i64s, linux, push_uleb,
+        Arg, Errno, Host, LeakCheck, OsConfig, PAGE_SIZE, TargetHeader, WasmProg, decode_i64s,
+        linux, new_host, push_uleb, start_os, wasm_config,
     };
 
     const P: u64 = PAGE_SIZE;
     const RW: i32 = linux::PROT_READ | linux::PROT_WRITE;
 
-    fn run_multi_vcpu(os: &WasmOs, wasm: &[u8], name: &str) -> RunOutput {
+    /// Runs `wasm` as `name` on a new OS of `memory_max` bytes and 2 vCPUs on `host`; returns
+    /// its output and what the OS must have released.
+    fn run_multi_vcpu(
+        host: &Arc<Host>,
+        memory_max: u64,
+        wasm: &[u8],
+        name: &str,
+    ) -> (RunOutput, LeakCheck) {
+        let cfg = OsConfig { memory_max, vcpus: 2, ..wasm_config(wasm, &[name], &[], b"") };
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(os.vcpu_count().max(2))
+            .worker_threads(cfg.vcpus.max(2))
             .enable_all()
             .build()
             .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
         rt.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                os.run_command(wasm, &[name], &[], b""),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("{name} timed out"))
-            .unwrap_or_else(|e| panic!("run_command({name}) failed: {e:?}"))
+            let handle = start_os(host, cfg).await;
+            let leak = LeakCheck::of(&handle);
+            let out = tokio::time::timeout(Duration::from_secs(30), handle.wait())
+                .await
+                .unwrap_or_else(|_| panic!("{name} timed out"))
+                .unwrap_or_else(|e| panic!("wait({name}) failed: {e:?}"));
+            (out, leak)
         })
     }
 
-    fn assert_zero_after_run(os: &WasmOs) {
-        assert_eq!(os.budget().used(), 0, "budget must return to 0 after run");
-        assert_eq!(os.budget().vma_count(), 0, "vma_count must return to 0 after run");
-        assert_eq!(os.host().live_address_spaces(), 0, "all hostmem reservations must drop");
+    fn assert_zero_after_run(host: &Host, leak: &LeakCheck) {
+        assert_eq!(leak.budget.used(), 0, "budget must return to 0 after run");
+        assert_eq!(leak.budget.vma_count(), 0, "vma_count must return to 0 after run");
+        assert_eq!(host.live_address_spaces(), 0, "all hostmem reservations must drop");
         assert_eq!(
-            os.host().committed_address_space_bytes(),
+            host.committed_address_space_bytes(),
             0,
             "committed hostmem bytes must be 0"
         );
@@ -275,16 +285,14 @@ mod unix_tests {
         p.record_local_i64(sz); // [6]: 64
         p.exit_group(0);
 
-        let os = WasmOs::new(15 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-            .with_vcpus(2);
-        let out = run_multi_vcpu(&os, &p.finish_raw(), "/bin/m606_shm");
+        let host = new_host();
+        let (out, leak) = run_multi_vcpu(&host, 15 << 20, &p.finish_raw(), "/bin/m606_shm");
         assert_eq!(out.outcome, OsOutcome::Exited(0), "crashes: {:?}", out.crashes);
         assert_eq!(
             decode_i64s(&out.stdout),
             vec![Errno::Enoent.to_syscall_ret(), 0, 0, 0, 0, 2 * ITERS, 64]
         );
-        assert_zero_after_run(&os);
+        assert_zero_after_run(&host, &leak);
     }
 
     /// Two processes on 2 vCPUs sharing a `memfd_create` object across `fork`:
@@ -426,10 +434,8 @@ mod unix_tests {
         emit_i64_load_record(&mut p, ro_map, SUM_OFF); // [11]: 2 * ITERS
         p.exit_group(0);
 
-        let os = WasmOs::new(32 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-            .with_vcpus(2);
-        let out = run_multi_vcpu(&os, &p.finish_raw(), "/bin/m606_memfd");
+        let host = new_host();
+        let (out, leak) = run_multi_vcpu(&host, 32 << 20, &p.finish_raw(), "/bin/m606_memfd");
         assert_eq!(out.outcome, OsOutcome::Exited(0), "crashes: {:?}", out.crashes);
         assert_eq!(
             decode_i64s(&out.stdout),
@@ -448,7 +454,7 @@ mod unix_tests {
                 2 * ITERS,
             ]
         );
-        assert_zero_after_run(&os);
+        assert_zero_after_run(&host, &leak);
     }
 }
 

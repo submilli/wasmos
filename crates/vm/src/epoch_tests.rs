@@ -6,19 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Notify;
 use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, PAGE_SIZE};
-use wasmos_kernel::budget::{BudgetedVec, MemoryBudget};
-use wasmos_kernel::clock::HostClock;
-use wasmos_kernel::crash::CrashLog;
-use wasmos_kernel::entropy::HostEntropy;
-use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
-use wasmos_kernel::net::{NetSubsystem, NetworkConfig};
-use wasmos_kernel::sched::{ProcRunState, TimerHeap, VmSchedHook};
-use wasmos_kernel::signal::{KSigAction, SIGUSR1, SignalActions, SignalsV2};
-use wasmos_kernel::state::{KernelState, ProcessEntry, ThreadEntry};
-use wasmos_kernel::tty::Tty;
-use wasmos_kernel::vfs::{BaseImage, FsAsyncQueue, Vfs};
+use wasmos_kernel::event::WaitQueue;
+use wasmos_kernel::sched::ProcRunState;
+use wasmos_kernel::signal::{KSigAction, SIGUSR1, SignalActions};
+use wasmos_kernel::state::{ProcessEntry, ThreadEntry};
 use wasmtime::{Extern, FiberStep, Func, FuncType, Module};
 
 use super::{
@@ -32,8 +24,8 @@ use crate::linker::{host_slice_expired, host_yield_if_expired, host_yield_now};
 use crate::memory::{allocate_image_memory, init_kernel_block_at};
 use crate::module_cache::DEFAULT_MODULE_CACHE_BYTES;
 use crate::os::Os;
+use crate::os_config::OsConfig;
 use crate::process_vm::{ProcessVm, ProcessVmParts, instantiate_in_store, new_process_store};
-use crate::run_queue::OsRunQueue;
 use crate::state::DEFAULT_PROCESS_STORE_LIMITS;
 
 fn make_test_host(tick_interval: Duration) -> Arc<Host> {
@@ -44,79 +36,13 @@ fn make_test_host(tick_interval: Duration) -> Arc<Host> {
 }
 
 fn make_minimal_os(host: Arc<Host>, slice_ticks: u64) -> Arc<Os> {
-    let budget = MemoryBudget::new(32 << 20);
-    let clock: Arc<dyn wasmos_kernel::clock::Clock> = Arc::new(HostClock::new());
-    let entropy: Arc<dyn wasmos_kernel::entropy::Entropy> = Arc::new(HostEntropy);
-    let timer_notify = Arc::new(Notify::new());
-    let net_wakes = NetWakeQueue::new();
-    let sched = OsRunQueue::new(
-        Arc::clone(&timer_notify),
-        Arc::clone(net_wakes.notify_handle()),
-    );
-    let base = BaseImage::new();
-    let vfs = Vfs::from_base_image(&base, Arc::clone(&budget));
-    let net = NetSubsystem::new(
-        NetworkConfig::default(),
-        Arc::clone(&budget),
-        net_wakes.clone(),
-    );
-    let kernel = KernelState {
-        budget: Arc::clone(&budget),
-        shm: wasmos_kernel::mm::SharedObjectTable::new(Arc::new(crate::shm::HostSharedMemProvider)),
-        ipc: Default::default(),
-        vcpu_count: 1,
-        pids_max: wasmos_kernel::state::DEFAULT_PIDS_MAX,
-        pids_max_events: 0,
-        fiber_stack_bytes: 0,
-        boot_instant: clock.now_instant(),
-        clock,
-        vfs,
-        fs_async: FsAsyncQueue::new(net_wakes.clone()),
-        tty: Tty::new(false, false),
-        tty_wq: WaitQueue::new(),
-        ptys: Default::default(),
-        net,
-        bin_bytes: BTreeMap::new(),
-        current_pid: 1,
-        current_tid: 1,
-        next_pid: 2,
-        main_pid: 1,
-        next_mem_id: 2,
-        next_pipe_id: 1,
-        next_ofd_id: 1,
-        open_files: BTreeMap::new(),
-        processes: BTreeMap::new(),
-        threads: BTreeMap::new(),
-        futex_queues: wasmos_kernel::state::FutexTable::new(),
-        timers: TimerHeap::with_notify(Arc::clone(&timer_notify)),
-        timer_objs: Default::default(), inotify: Default::default(),
-        zombies: BTreeMap::new(),
-        pipes: BTreeMap::new(),
-        proc_run_queue: VecDeque::new(),
-        sched_hook: Some(Arc::clone(&sched) as Arc<dyn VmSchedHook>),
-        stdin_data: Vec::new(),
-        stdin_pos: 0,
-        stdout_buf: BudgetedVec::new(Arc::clone(&budget)),
-        stderr_buf: BudgetedVec::new(budget),
-        live_out_tx: None,
-        entropy,
-        sig2: SignalsV2::default(),
-        crashes: CrashLog::new(),
-        fork_refusals: wasmos_kernel::fork_policy::ForkRefusalLog::new(),
-    };
-    Arc::new(Os::new(
-        kernel,
-        sched,
-        host,
-        1,
+    let config = OsConfig {
+        memory_max: 32 << 20,
         slice_ticks,
-        DEFAULT_PROCESS_STORE_LIMITS,
-        net_wakes,
-        timer_notify,
-        None,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    ))
+        store_limits: DEFAULT_PROCESS_STORE_LIMITS,
+        ..OsConfig::default()
+    };
+    Arc::new(host.create_os(config).unwrap_or_else(|e| panic!("create_os: {e:?}")))
 }
 
 /// Minimal valid Wasm module importing `test.spin() -> ()` and exporting `run() -> ()`.

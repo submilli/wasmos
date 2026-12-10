@@ -2,7 +2,6 @@ use std::future::Future;
 use std::sync::Arc;
 
 use wasmos_abi::TargetHeader;
-use wasmos_kernel::dylink::PreloadedDsoCache;
 use wasmos_kernel::mem::GuestMemory;
 use wasmos_kernel::state::ThreadEntry;
 use wasmos_kernel::vfs::BaseImage;
@@ -11,11 +10,12 @@ use wasmtime::{Extern, Val};
 use super::*;
 use crate::guest_mem::ProcMem;
 use crate::lifecycle::finish_process;
-use crate::loader::{instantiate_with_memory, spawn_image_into_new_store};
+use crate::host::Host;
+use crate::loader::instantiate_with_memory;
 use crate::memory::free_kernel_vma;
-use crate::os::WasmOs;
+use crate::os_config::OsConfig;
+use crate::os_handle::OsHandle;
 use crate::process_vm::ThreadVm;
-use crate::session::{SessionInit, build_os, register_main};
 
 fn run_async<F: Future>(fut: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
@@ -252,36 +252,32 @@ fn build_tls_test_pie(needed: &[&str]) -> Arc<[u8]> {
     Arc::from(w)
 }
 
+/// Boots `wasm_bytes` as PID 1 of a new OS that nothing runs, and checks its VM out.
 async fn boot_pid1(
-    wasm_os: &WasmOs,
     exe_path: &str,
     wasm_bytes: Arc<[u8]>,
-    base_image: BaseImage,
-) -> (Arc<Os>, Box<ProcessVm>) {
-    let (module, hdr) = wasm_os
-        .host
-        .compile_cached_arc(&wasm_bytes)
-        .unwrap_or_else(|e| panic!("compile failed: {e:?}"));
-    let argv = [exe_path];
-    let mut init = SessionInit::batch(exe_path, Arc::clone(&wasm_bytes), module.clone(), hdr, &argv, &[], b"");
-    init.base_image = base_image;
-    let boot = build_os(wasm_os, &mut init).unwrap_or_else(|e| panic!("build_os failed: {e:?}"));
-    let prepared = spawn_image_into_new_store(
-        &boot.os, 1, exe_path, "/", wasm_bytes, &module, hdr, &argv, &[], &PreloadedDsoCache::new(),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("spawn failed: {e:?}"));
-    register_main(&boot.os, &init, boot.root_fds, prepared)
-        .unwrap_or_else(|e| panic!("register_main failed: {e:?}"));
+    mut rootfs: BaseImage,
+) -> (OsHandle, Box<ProcessVm>) {
+    rootfs.insert_file(exe_path, 0o755, wasm_bytes);
+    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host: {e:?}")));
+    let config = OsConfig {
+        rootfs,
+        argv: vec![exe_path.to_string()],
+        memory_max: 64 << 20,
+        ..OsConfig::default()
+    };
+    let os = host.create_os(config).unwrap_or_else(|e| panic!("create_os failed: {e:?}"));
+    let (handle, booted) = os.boot().await.unwrap_or_else(|e| panic!("boot failed: {e:?}"));
+    assert!(booted);
     let proc_vm = {
-        let mut k = boot.os.lock_kernel().unwrap_or_else(|e| panic!("{e:?}"));
-        boot.os
+        let mut k = handle.lock_kernel().unwrap_or_else(|e| panic!("{e:?}"));
+        handle
             .sched
             .try_pop_next(&mut k)
             .map(|(vm, _)| vm)
             .unwrap_or_else(|| panic!("pid 1 must be runnable"))
     };
-    (boot.os, proc_vm)
+    (handle, proc_vm)
 }
 
 #[test]
@@ -296,10 +292,9 @@ fn compute_tls_slab_bytes_handles_zero_standard_and_over_page_alignments() {
 #[test]
 fn static_thread_context_isolates_per_thread_globals_and_pools_exited_instances() {
     run_async(async {
-        let wasm_os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs: {e:?}"));
-        let (os, mut proc_vm) =
-            boot_pid1(&wasm_os, "/bin/static_ctx", build_minimal_static_wasm(), BaseImage::new())
-                .await;
+        let (handle, mut proc_vm) =
+            boot_pid1("/bin/static_ctx", build_minimal_static_wasm(), BaseImage::new()).await;
+        let os = Arc::clone(handle.os());
         assert_eq!(proc_vm.link_mode(), ThreadLinkMode::Static);
 
         let (mem, module) = (proc_vm.memory, proc_vm.module.clone());
@@ -346,18 +341,18 @@ fn static_thread_context_isolates_per_thread_globals_and_pools_exited_instances(
         assert!(proc_vm.pop_pooled_thread_instance().is_some());
 
         let _ = finish_process(&os, proc_vm, 0).await;
-        assert_eq!(wasm_os.budget().used(), 0);
+        assert_eq!(handle.budget().used(), 0);
     });
 }
 
 #[test]
 fn dynamic_thread_context_swaps_globals_and_lazily_grows_over_aligned_dtv() {
     run_async(async {
-        let wasm_os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs: {e:?}"));
         let mut base = BaseImage::new();
         base.insert_file("/lib/libtls.so", 0o755, build_tls_test_dso(64, 17, 0x55aa_1122_3344_7788));
-        let (os, mut proc_vm) =
-            boot_pid1(&wasm_os, "/bin/dyn_ctx", build_tls_test_pie(&["libtls.so"]), base).await;
+        let (handle, mut proc_vm) =
+            boot_pid1("/bin/dyn_ctx", build_tls_test_pie(&["libtls.so"]), base).await;
+        let os = Arc::clone(handle.os());
         assert_eq!(proc_vm.link_mode(), ThreadLinkMode::Dynamic);
 
         let (entry_inst, t1_sp, t1_kb, t1_tbase, dso_inst, got_tls_var) = {
@@ -464,6 +459,6 @@ fn dynamic_thread_context_swaps_globals_and_lazily_grows_over_aligned_dtv() {
             free_kernel_vma(&os, &mut proc_vm.store, mem, 1, addr, len).unwrap_or_else(|e| panic!("{e:?}"));
         }
         let _ = finish_process(&os, proc_vm, 0).await;
-        assert_eq!(wasm_os.budget().used(), 0);
+        assert_eq!(handle.budget().used(), 0);
     });
 }

@@ -8,44 +8,45 @@
 
 #[cfg(unix)]
 mod unix_tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use wasmos_abi::wire::KStat;
     use wasmos_vm::{OsOutcome, RunOutput};
 
     use super::support::{
-        Arg, Errno, PAGE_SIZE, TargetHeader, WasmOs, WasmProg, decode_i64s, linux, push_uleb,
+        Arg, Errno, OsConfig, PAGE_SIZE, TargetHeader, WasmProg, decode_i64s, linux, new_host,
+        push_uleb, start_os, wasm_config,
     };
 
     const P: u64 = PAGE_SIZE;
     const RW: i32 = linux::PROT_READ | linux::PROT_WRITE;
 
-    fn run_multi_vcpu(os: &WasmOs, wasm: &[u8], name: &str) -> RunOutput {
+    /// Runs `wasm` as `name` in an OS of `memory_max` bytes and `vcpus` vCPUs on a new Host,
+    /// then checks that nothing of the run is left charged or reserved.
+    fn run_multi_vcpu(memory_max: u64, vcpus: usize, wasm: &[u8], name: &str) -> RunOutput {
+        let host = new_host();
+        let cfg = OsConfig { memory_max, vcpus, ..wasm_config(wasm, &[name], &[], b"") };
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(os.vcpu_count().max(2))
+            .worker_threads(vcpus.max(2))
             .enable_all()
             .build()
             .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-        rt.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                os.run_command(wasm, &[name], &[], b""),
-            )
+        let (out, budget) = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let handle = start_os(&host, cfg).await;
+                let budget = Arc::clone(handle.budget());
+                (handle.wait().await, budget)
+            })
             .await
             .unwrap_or_else(|_| panic!("{name} timed out"))
-            .unwrap_or_else(|e| panic!("run_command({name}) failed: {e:?}"))
-        })
-    }
-
-    fn assert_zero_after_run(os: &WasmOs) {
-        assert_eq!(os.budget().used(), 0, "budget must return to 0 after run");
-        assert_eq!(os.budget().vma_count(), 0, "vma_count must return to 0 after run");
-        assert_eq!(os.host().live_address_spaces(), 0, "all hostmem reservations must drop");
-        assert_eq!(
-            os.host().committed_address_space_bytes(),
-            0,
-            "committed hostmem bytes must be 0"
-        );
+        });
+        let out = out.unwrap_or_else(|e| panic!("run({name}) failed: {e:?}"));
+        assert_eq!(budget.used(), 0, "budget must return to 0 after run");
+        assert_eq!(budget.vma_count(), 0, "vma_count must return to 0 after run");
+        assert_eq!(host.live_address_spaces(), 0, "all hostmem reservations must drop");
+        assert_eq!(host.committed_address_space_bytes(), 0, "committed hostmem bytes must be 0");
+        out
     }
 
     fn emit_i32_atomic_load(p: &mut WasmProg, base: u32, off: u64) {
@@ -288,8 +289,7 @@ mod unix_tests {
 
         p.exit_group(0);
 
-        let os = WasmOs::new(32 << 20).unwrap_or_else(|e| panic!("WasmOs: {e:?}"));
-        let out = run_multi_vcpu(&os, &p.finish_raw(), "/bin/m605_coherence");
+        let out = run_multi_vcpu(32 << 20, 1, &p.finish_raw(), "/bin/m605_coherence");
         assert_eq!(out.outcome, OsOutcome::Exited(0), "crashes: {:?}", out.crashes);
         assert_eq!(
             decode_i64s(&out.stdout),
@@ -309,7 +309,6 @@ mod unix_tests {
                 Errno::Eacces.to_syscall_ret(),
             ]
         );
-        assert_zero_after_run(&os);
     }
 
     /// M6-05 multi-vCPU cross-process test:
@@ -468,15 +467,11 @@ mod unix_tests {
         p.record_local_i64(sum);
         p.exit_group(0);
 
-        let os = WasmOs::new(15 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-            .with_vcpus(2);
-        let out = run_multi_vcpu(&os, &p.finish_raw(), "/bin/m605_2vcpu");
+        let out = run_multi_vcpu(15 << 20, 2, &p.finish_raw(), "/bin/m605_2vcpu");
         assert_eq!(out.outcome, OsOutcome::Exited(0), "crashes: {:?}", out.crashes);
         let expected_acc =
             ROUNDS.saturating_mul(ROUNDS.saturating_sub(1)) / 2 + ROUNDS.saturating_mul(500);
         assert_eq!(decode_i64s(&out.stdout), vec![0, expected_acc, 2 * ITERS]);
-        assert_zero_after_run(&os);
     }
 }
 

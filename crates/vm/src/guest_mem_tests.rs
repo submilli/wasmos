@@ -7,41 +7,31 @@
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use wasmos_abi::{Errno, PAGE_SIZE, TargetHeader};
+use wasmos_abi::{Errno, PAGE_SIZE};
 use wasmos_hostmem::Access;
 #[cfg(unix)]
 use wasmos_hostmem::SharedObject;
 use wasmos_kernel::mem::{GuestMem, PagePerm};
-use wasmtime::{Memory, Module, Store};
+use wasmtime::{Memory, Store};
 
 use super::{GuestView, ProcMem};
 #[cfg(unix)]
 use crate::dyncall::GuestBus;
 use crate::memory::allocate_process_memory;
-use crate::os::{Os, WasmOs};
+use crate::host::Host;
+use crate::module_cache::DEFAULT_MODULE_CACHE_BYTES;
+use crate::os::Os;
+use crate::os_config::OsConfig;
 use crate::process_vm::new_process_store;
-use crate::session::{SessionInit, build_os};
 use crate::state::StoreData;
 
 const PAGE: u64 = PAGE_SIZE;
 
 fn test_os() -> Arc<Os> {
-    let wasm_os = WasmOs::with_cache_and_task_size(64 << 20, 32 << 20, None)
-        .unwrap_or_else(|e| panic!("WasmOs: {e:?}"));
-    let wasm = Arc::<[u8]>::from(&b"\0asm\x01\0\0\0"[..]);
-    let module = Module::new(wasm_os.host.engine(), &*wasm)
-        .unwrap_or_else(|e| panic!("dummy module: {e:?}"));
-    let hdr = TargetHeader {
-        major: 2,
-        minor: 2,
-        profile: 0,
-        flags: TargetHeader::FLAG_FORK_INSTRUMENTED,
-    };
-    let argv = ["/init"];
-    let mut init = SessionInit::batch("/init", wasm, module, hdr, &argv, &[], b"");
-    build_os(&wasm_os, &mut init)
-        .unwrap_or_else(|e| panic!("build_os: {e:?}"))
-        .os
+    let host = Host::with_task_size(None, DEFAULT_MODULE_CACHE_BYTES, 32 << 20)
+        .unwrap_or_else(|e| panic!("Host: {e:?}"));
+    let config = OsConfig { memory_max: 64 << 20, ..OsConfig::default() };
+    Arc::new(Arc::new(host).create_os(config).unwrap_or_else(|e| panic!("create_os: {e:?}")))
 }
 
 fn proc_store_and_mem(os: &Arc<Os>, pid: i32) -> (Store<StoreData>, Memory) {

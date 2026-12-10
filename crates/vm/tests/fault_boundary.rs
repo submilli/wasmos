@@ -7,15 +7,15 @@
 
 #![allow(clippy::panic)]
 
+mod support;
 mod wasm_builders;
 
+use support::{new_host, run_os, run_os_blocking, strs, wasm_config};
 use wasmos_abi::signal::{SIG_BLOCK, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV};
 use wasmos_abi::wire::KSigAction;
 use wasmos_abi::{TargetHeader, kernel_block};
-use wasmos_kernel::net::NetworkConfig;
-use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{RunOutput, VmRunConfig, WasmOs};
+use wasmos_vm::{OsConfig, RunOutput};
 
 use wasm_builders::{DefinedFunc, WasmMod, fixture_bin, op_call, op_i32, op_i64, op_mem, run_async};
 
@@ -88,28 +88,15 @@ fn run_busybox_sh(mut base: BaseImage, script: &str) -> RunOutput {
     let busybox = std::fs::read(fixture_bin("dyncall/busybox-v2.wasm"))
         .unwrap_or_else(|e| panic!("read busybox-v2.wasm: {e}"));
     base.insert_file("/bin/sh", 0o755, busybox);
-    let os = WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
-        env: vec!["PATH=/bin".into()],
-        workdir: "/".into(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/sh", "-c", script]),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 128 << 20,
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let out = rt
-        .block_on(os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("run_vm failed: {e:?}"));
-    assert_eq!(os.budget().used(), 0, "OS memory budget leaked");
-    out
+    // `run_os` asserts that the OS memory budget did not leak.
+    run_os_blocking(&new_host(), cfg).unwrap_or_else(|e| panic!("run failed: {e:?}"))
 }
 
 #[test]
@@ -225,8 +212,9 @@ fn child_stack_overflow_reports_sigsegv_to_parent_and_os_continues() {
         ("__indirect_function_table", 0x01, 0),
     ];
 
-    let os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    let out = run_async(os.run_command(&m.encode(), &["/bin/fork_segv"], &[], b""))
+    let cfg = OsConfig { memory_max: 64 << 20, ..wasm_config(&m.encode(), &["/bin/fork_segv"], &[], b"") };
+    // `run_os` asserts that the OS memory budget returns to 0.
+    let out = run_async(run_os(&new_host(), cfg))
         .unwrap_or_else(|e| panic!("fork_segv failed: {e:?}"));
     assert_eq!(out.exit_code, 0);
     let wstatus = i32::from_le_bytes(
@@ -234,7 +222,6 @@ fn child_stack_overflow_reports_sigsegv_to_parent_and_os_continues() {
     );
     assert_eq!(wstatus & 0x7f, i32::from(SIGSEGV), "expected WTERMSIG == SIGSEGV, got {wstatus:#x}");
     assert_eq!(out.stdout.get(4..), Some(b"PARENT_ALIVE\n".as_slice()));
-    assert_eq!(os.budget().used(), 0);
 
     // Part B: Real BusyBox `/bin/sh` running both Wasm-call-stack overflow AND linear-stack
     // underflow children, reporting `$? = 139` (`128 + SIGSEGV`) for both and continuing!
@@ -337,17 +324,17 @@ fn every_arch_3_5_wasm_trap_maps_to_its_signal_in_one_continuing_os() {
 
 #[test]
 fn pid1_trap_and_multithreaded_child_trap_never_escape_scheduler() {
-    let os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-
+    let host = new_host();
     for (wasm, sig) in [
         (stack_overflow_wasm(), SIGSEGV),
         (build_trapper(vec![0x00], None, &[], Vec::new(), Vec::new(), Vec::new(), Vec::new()), SIGILL),
         (build_trapper(vec![0x08, 0x00], None, &[], Vec::new(), Vec::new(), vec![0], Vec::new()), SIGABRT),
     ] {
-        let out = run_async(os.run_command(&wasm, &["/bin/pid1_trap"], &[], b""))
+        let cfg = OsConfig { memory_max: 64 << 20, ..wasm_config(&wasm, &["/bin/pid1_trap"], &[], b"") };
+        // `run_os` asserts that each run's OS memory budget returns to 0.
+        let out = run_async(run_os(&host, cfg))
             .unwrap_or_else(|e| panic!("PID 1 trap escaped scheduler: {e:?}"));
         assert_eq!(out.exit_code, 128 + i32::from(sig));
-        assert_eq!(os.budget().used(), 0);
     }
 
     let mut mt = WasmMod {

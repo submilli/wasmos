@@ -6,8 +6,8 @@
 mod support;
 
 use support::{
-    Arg, Errno, TargetHeader, WasmOs, WasmProg, decode_i64s, kernel_block, linux, push_sleb,
-    push_uleb, run_wasm,
+    Arg, Errno, OsConfig, TargetHeader, WasmProg, decode_i64s, kernel_block, linux, new_host,
+    push_sleb, push_uleb, run_os_blocking, run_wasm, wasm_config,
 };
 use wasmos_abi::signal::StackT;
 
@@ -205,17 +205,14 @@ fn secondary_thread_fork_inherits_tls_and_sigaltstack_and_tight_budget_oom_keeps
     oom.record_local_i64(oom_res);
     let oom_wasm = oom.finish();
 
-    let tight_os = WasmOs::new(20 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-        .with_oom_policy(wasmos_vm::OomPolicy::Fail);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let oom_out = rt
-        .block_on(tight_os.run_command(&oom_wasm, &["/bin/oom_fork"], &[], b""))
+    // `run_os_blocking` also asserts that nothing is left charged to the OS's budget.
+    let tight = OsConfig {
+        memory_max: 20 << 20,
+        oom_policy: wasmos_vm::OomPolicy::Fail,
+        ..wasm_config(&oom_wasm, &["/bin/oom_fork"], &[], b"")
+    };
+    let oom_out = run_os_blocking(&new_host(), tight)
         .unwrap_or_else(|e| panic!("oom_fork failed: {e:?}"));
     assert_eq!(oom_out.exit_code, 0);
     assert_eq!(decode_i64s(&oom_out.stdout), vec![Errno::Enomem.to_syscall_ret()]);
-    assert_eq!(tight_os.budget().used(), 0);
 }

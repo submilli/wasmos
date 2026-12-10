@@ -1,6 +1,6 @@
 //! Differential testing of RV64GCV (`arch-plan.md` M4-13, `docs/arch.md` §8.10):
 //! - Compares `wasmos_rv64::run`, `wasmos_rv64::run_cached`, and `wasmos-rv64-aot` (translated
-//!   ahead of time and executed under `WasmOs`) bit for bit on generated multi-function
+//!   ahead of time and executed in a WasmOS `Os`) bit for bit on generated multi-function
 //!   RV64IMAFDCV programs across all CI release hosts.
 //! - Compares all three against the official Sail (`sail_riscv_sim`) and Spike (`riscv-isa-sim`)
 //!   reference models on the same generated programs (excluding FP accrued exception flags and
@@ -69,7 +69,7 @@ fn differential_harness_catches_one_bit_divergence() {
 }
 
 /// Runs generated RV64IMAFDCV batches through `wasmos_rv64::run`, `wasmos_rv64::run_cached`,
-/// `wasmos-rv64-aot` (`WasmOs`), Sail (`sail_riscv_sim`), and Spike (`spike`) and compares
+/// `wasmos-rv64-aot` (in a WasmOS `Os`), Sail (`sail_riscv_sim`), and Spike (`spike`) and compares
 /// every 64-bit signature word bit for bit across all five engines.
 #[test]
 #[ignore = "requires Sail (`sail_riscv_sim`) and Spike (`spike`); run in CI `rv64-models` job"]

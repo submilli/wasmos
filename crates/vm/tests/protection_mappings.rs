@@ -14,8 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, BindMount, NetworkConfig, PAGE_SIZE, TargetHeader, VmInputEvent, VmRunConfig,
-    WasmOs, WasmProg, WinSize, decode_i64s, linux, run_wasm, run_wasm_with_env,
+    Arg, BaseImage, BindMount, Console, NetworkConfig, OsConfig, PAGE_SIZE, TargetHeader,
+    VmInputEvent, WasmProg, decode_i64s, linux, new_host, run_wasm, run_wasm_with_env, start_os,
+    strs, test_runtime,
 };
 use tokio::sync::mpsc;
 use wasmos_abi::signal::SIGSEGV;
@@ -330,40 +331,28 @@ async fn committed_at_stage(os: &Os, stage: u32) -> (u64, u64) {
 
 #[test]
 fn only_what_is_mapped_with_access_is_committed_and_munmap_returns_it() {
-    let wasm_os = Arc::new(WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
+    let host = new_host();
     let mut base = BaseImage::new();
     base.insert_file("/bin/staged", 0o755, build_staged_wasm());
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/staged".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/staged"]),
+        memory_max: 128 << 20,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let driver_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let (out, budget) = test_runtime().block_on(async {
+        let handle = start_os(&host, cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let os = Arc::clone(handle.os());
+        let observer_host = Arc::clone(&host);
         let observer = tokio::spawn(async move {
-            let os = loop {
-                if let Some(os) = driver_os.active_os() {
-                    break os;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            };
             let (image, image_mapped) = committed_at_stage(&os, 1).await;
             // The null page is unmapped (`NULL_PAGE_PERM == PagePerm::NONE`, M3-10), so
             // committed host bytes equal mapped VMA bytes.
             assert_eq!(image, image_mapped);
-            assert_eq!(driver_os.host().committed_address_space_bytes(), image);
+            assert_eq!(observer_host.committed_address_space_bytes(), image);
             // Pages each later stage holds beyond the image.
             for (stage, extra) in [(2, 64), (3, 0), (4, 0), (5, 16), (6, 16), (7, 0), (8, 32), (9, 0)]
             {
@@ -378,14 +367,11 @@ fn only_what_is_mapped_with_access_is_committed_and_munmap_returns_it() {
             let _ = in_tx.send(VmInputEvent::Input(b"n\n".to_vec()));
             let _ = in_tx.send(VmInputEvent::Eof);
         });
-        let res = wasm_os
-            .run_vm(cfg, Some(in_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
         observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
-        res
+        (res, budget)
     });
     assert_eq!(out.exit_code, 0);
-    assert_eq!(wasm_os.host().committed_address_space_bytes(), 0);
-    assert_eq!(wasm_os.budget().used(), 0);
+    assert_eq!(host.committed_address_space_bytes(), 0);
+    assert_eq!(budget.used(), 0);
 }

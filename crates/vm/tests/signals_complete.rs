@@ -10,8 +10,8 @@ mod support;
 use std::sync::Arc;
 
 use support::{
-    Arg, BaseImage, Errno, NetworkConfig, VmRunConfig, WasmOs, WasmProg, WinSize, decode_i64s,
-    linux, push_sleb, push_uleb,
+    Arg, BaseImage, Errno, OsConfig, WasmProg, decode_i64s, linux, push_sleb, push_uleb,
+    run_os_blocking, strs,
 };
 use wasmos_abi::signal::{
     CLD_CONTINUED, CLD_STOPPED, SA_NOCLDWAIT, SI_QUEUE, SIG_BLOCK, SIGCHLD, SIGCONT, SIGINT,
@@ -56,27 +56,15 @@ fn run_base_on_4vcpus(base: BaseImage, argv0: &str) -> support::RunOutput {
         Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 4)
             .unwrap_or_else(|e| panic!("Host::with_workers: {e}")),
     );
-    let os = WasmOs::with_host(host, 128 << 20).with_vcpus(4);
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec![argv0.to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&[argv0]),
+        memory_max: 128 << 20,
+        vcpus: 4,
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let out = rt
-        .block_on(os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
-    assert_eq!(os.budget().used(), 0, "OS memory budget leaked after 4-vCPU run");
+    // `run_os` also asserts that the OS let go of its whole memory budget.
+    let out = run_os_blocking(&host, cfg).unwrap_or_else(|e| panic!("run: {e:?}"));
     out
 }
 

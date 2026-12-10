@@ -1,7 +1,8 @@
 //! End-to-end VM regression tests for Round 5:
 //! - R5-H4: PID 1 exit while orphan child's `MAP_SHARED` exit teardown is in flight yields
 //!   asynchronously (`finish_os_teardown`) without stalling a `current_thread` Tokio executor,
-//!   and waits for host writeback + `Store` drop (`os.budget().used() == 0`) before returning.
+//!   and waits for host writeback + `Store` drop (`budget.used() == 0`) before `OsHandle::wait`
+//!   returns.
 //! - R5-M2: `SIGSTOP` + `SIGCONT` delivered while `execve` old-VM `MAP_SHARED` writeback is in
 //!   flight cannot prematurely wake `new_proc_vm` before the flushed bytes reach `HostFs`.
 
@@ -19,7 +20,7 @@ use tokio::sync::mpsc;
 use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
 
 use support::{
-    Arg, BaseImage, BindMount, Errno, NetworkConfig, VmRunConfig, WasmOs, WasmProg, WinSize, linux,
+    Arg, BaseImage, BindMount, Console, Errno, OsConfig, WasmProg, linux, new_host, run_os, strs,
 };
 
 struct Gate {
@@ -228,31 +229,26 @@ fn pid1_exit_awaits_orphan_map_shared_teardown_without_stalling_current_thread_e
         p1.drop_top();
         let pid1_wasm = p1.finish();
 
-        let mut os = WasmOs::new(64 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs: {e}"))
-            .with_vcpus(1)
-            .with_host_fs(Arc::clone(&fs) as _);
-        let _ = os.register_binary("/bin/orphan", &orphan_wasm).unwrap_or_else(|e| panic!("{e}"));
-        let _ = os.register_binary("/bin/pid1", &pid1_wasm).unwrap_or_else(|e| panic!("{e}"));
+        let mut rootfs = BaseImage::new();
+        rootfs.insert_file("/bin/orphan", 0o755, orphan_wasm);
+        rootfs.insert_file("/bin/pid1", 0o755, pid1_wasm);
 
-        let cfg = VmRunConfig {
-            base_image: BaseImage::new(),
-            binds: vec![BindMount {
+        let cfg = OsConfig {
+            rootfs,
+            mounts: vec![BindMount {
                 guest_prefix: "/mnt".to_string(),
                 host_root: PathBuf::from("/mock"),
                 read_only: false,
             }],
-            argv: vec!["/bin/pid1".to_string()],
-            env: vec!["PATH=/bin".to_string()],
-            workdir: "/".to_string(),
-            interactive_tty: false,
-            raw_host_tty: false,
-            initial_winsize: WinSize::default(),
-            initial_stdin: Vec::new(),
-            network: NetworkConfig::default(),
+            argv: strs(&["/bin/pid1"]),
+            env: strs(&["PATH=/bin"]),
+            memory_max: 64 << 20,
+            vcpus: 1,
+            host_fs: Arc::clone(&fs) as _,
+            ..OsConfig::default()
         };
 
-        // Spawn an unblocker ON THE SAME `current_thread` executor! If `run_vm` blocked the
+        // Spawn an unblocker ON THE SAME `current_thread` executor! If the run blocked the
         // executor thread synchronously via `Condvar::wait_timeout`, this task could NEVER run!
         let gate_unblocker = Arc::clone(&gate);
         let unblocker = tokio::spawn(async move {
@@ -264,7 +260,8 @@ fn pid1_exit_awaits_orphan_map_shared_teardown_without_stalling_current_thread_e
         });
 
         let start = Instant::now();
-        let out = os.run_vm(cfg, None, None).await.unwrap_or_else(|e| panic!("run_vm: {e}"));
+        // `run_os` asserts that the OS is gone and nothing is left charged to its budget.
+        let out = run_os(&new_host(), cfg).await.unwrap_or_else(|e| panic!("run: {e}"));
         let elapsed = start.elapsed();
         let _ = unblocker.await;
 
@@ -276,9 +273,8 @@ fn pid1_exit_awaits_orphan_map_shared_teardown_without_stalling_current_thread_e
         assert_eq!(
             fs.get_bytes("/mock/orphan.bin").and_then(|b| b.get(..8).map( <[u8]>::to_vec )),
             Some(b"ORPHANOK".to_vec()),
-            "orphan MAP_SHARED writeback must finish before run_vm returns"
+            "orphan MAP_SHARED writeback must finish before OsHandle::wait returns"
         );
-        assert_eq!(os.budget().used(), 0);
     });
 }
 
@@ -356,34 +352,31 @@ async fn sigcont_cannot_wake_execve_replacement_before_old_vm_map_shared_flush_c
     d.drop_top();
     let driver_wasm = d.finish();
 
-    let mut os = WasmOs::new(64 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs: {e}"))
-        .with_vcpus(1)
-        .with_host_fs(fs);
-    let _ = os.register_binary("/bin/after", &after_wasm).unwrap_or_else(|e| panic!("{e}"));
-    let _ = os.register_binary("/bin/before", &before_wasm).unwrap_or_else(|e| panic!("{e}"));
-    let _ = os.register_binary("/bin/driver", &driver_wasm).unwrap_or_else(|e| panic!("{e}"));
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file("/bin/after", 0o755, after_wasm);
+    rootfs.insert_file("/bin/before", 0o755, before_wasm);
+    rootfs.insert_file("/bin/driver", 0o755, driver_wasm);
 
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-    let cfg = VmRunConfig {
-        base_image: BaseImage::new(),
-        binds: vec![BindMount {
+    let cfg = OsConfig {
+        rootfs,
+        mounts: vec![BindMount {
             guest_prefix: "/mnt".to_string(),
             host_root: PathBuf::from("/mock"),
             read_only: false,
         }],
-        argv: vec!["/bin/driver".to_string()],
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+        argv: strs(&["/bin/driver"]),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 64 << 20,
+        vcpus: 1,
+        host_fs: fs,
+        console: Console { input: Some(in_rx), output: Some(out_tx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let run_fut = tokio::spawn(async move { os.run_vm(cfg, Some(in_rx), Some(out_tx)).await });
+    let host = new_host();
+    let run_fut = tokio::spawn(async move { run_os(&host, cfg).await });
     while !gate.entered.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
@@ -409,6 +402,6 @@ async fn sigcont_cannot_wake_execve_replacement_before_old_vm_map_shared_flush_c
     let run_out = run_fut
         .await
         .unwrap_or_else(|e| panic!("join: {e}"))
-        .unwrap_or_else(|e| panic!("run_vm: {e}"));
+        .unwrap_or_else(|e| panic!("run: {e}"));
     assert_eq!(run_out.exit_code, 0);
 }

@@ -26,7 +26,7 @@ use crate::fault::{VmResult, classify_instantiation_error};
 use crate::host::Host;
 use crate::loader::PreparedProcessVm;
 use crate::memory::charge_to_vm_error;
-use crate::os::{Os, WasmOs};
+use crate::os::Os;
 use crate::rv64_link::Rv64Link;
 use crate::state::{DynamicProcessVm, LoadedDso, StoreBudgetLimiter, StoreData};
 use crate::thread_ctx::{
@@ -59,7 +59,6 @@ const _: fn() = || {
 
     assert_send_sync::<Host>();
     assert_send_sync::<Os>();
-    assert_send_sync::<WasmOs>();
     assert_send_sync::<WaitQueue>();
     assert_send_sync::<NetWakeQueue>();
 };

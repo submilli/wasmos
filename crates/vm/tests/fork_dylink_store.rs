@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    BaseImage, NetworkConfig, TargetHeader, VmInputEvent, VmRunConfig, WasmOs, WasmScalar, WinSize,
-    decode_i64s, kernel_block, linux, lookup_by_import_name, passive_data, push_section, push_sleb,
-    push_str, push_uleb, run_wasm_with_env,
+    BaseImage, Console, NetworkConfig, OsConfig, TargetHeader, VmInputEvent, WasmScalar,
+    decode_i64s, kernel_block, linux, lookup_by_import_name, new_host, passive_data, push_section,
+    push_sleb, push_str, push_uleb, run_wasm_with_env, start_os, strs, test_runtime,
 };
 use tokio::sync::mpsc;
 
@@ -309,36 +309,30 @@ fn dynamic_fork_creates_one_new_store_zero_parent_instances_and_preserves_relocs
     base.insert_file("/opt/plugins/libpost.so", 0o755, post_so.encode());
     base.insert_file("/usr/bin/dyn_fork", 0o755, pie.encode());
 
-    let wasm_os = Arc::new(WasmOs::new(256 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/usr/bin/dyn_fork".to_string()],
-        env: vec!["LD_LIBRARY_PATH=/opt/plugins".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/usr/bin/dyn_fork"]),
+        env: strs(&["LD_LIBRARY_PATH=/opt/plugins"]),
+        memory_max: 256 << 20,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap_or_else(|e| panic!("{e}"));
-    let driver_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let (out, budget) = test_runtime().block_on(async {
         tokio::time::timeout(Duration::from_secs(20), async {
+            let handle = start_os(&new_host(), cfg).await;
+            let budget = Arc::clone(handle.budget());
+            let os = Arc::clone(handle.os());
             let observer = tokio::spawn(async move {
-                let (os, s1) = loop {
-                    if let Some(os) = driver_os.active_os() {
-                        let g1 = {
-                            let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
-                            k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
-                        };
-                        if g1 {
-                            assert_eq!((os.live_store_count(), os.process_instance_count(1), os.total_live_instances()), (1, Some(4), 4));
-                            break (os.clone(), os.process_store_id(1).unwrap_or_else(|| panic!("missing PID 1 Store")));
-                        }
+                let s1 = loop {
+                    let g1 = {
+                        let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                        k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                    };
+                    if g1 {
+                        assert_eq!((os.live_store_count(), os.process_instance_count(1), os.total_live_instances()), (1, Some(4), 4));
+                        break os.process_store_id(1).unwrap_or_else(|| panic!("missing PID 1 Store"));
                     }
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 };
@@ -382,9 +376,9 @@ fn dynamic_fork_creates_one_new_store_zero_parent_instances_and_preserves_relocs
                 let _ = in_tx.send(VmInputEvent::Eof);
             });
 
-            let res = wasm_os.run_vm(cfg, Some(in_rx), None).await.unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+            let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
             observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
-            res
+            (res, budget)
         })
         .await
         .unwrap_or_else(|_| panic!("dynamic_fork test timed out"))
@@ -397,7 +391,7 @@ fn dynamic_fork_creates_one_new_store_zero_parent_instances_and_preserves_relocs
         vec![777, 0, 0, 421, 5432, 777, 0, 0],
         "child & parent must preserve relocated pointers, mutated/zeroed active `.data`, weak NULL GOT, and RTLD_LOCAL"
     );
-    assert_eq!(wasm_os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]

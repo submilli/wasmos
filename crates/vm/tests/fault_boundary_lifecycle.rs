@@ -10,17 +10,17 @@
 
 #![allow(clippy::panic)]
 
+mod support;
 mod wasm_builders;
 
 use std::sync::Arc;
 
+use support::{new_host, run_os, run_os_blocking, strs, wasm_config};
 use wasmos_abi::signal::SIGSEGV;
 use wasmos_abi::{Errno, TargetHeader, kernel_block};
 use wasmos_kernel::entropy::Entropy;
-use wasmos_kernel::net::NetworkConfig;
-use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{GuestFault, KernelBug, KernelError, RunOutput, VmRunConfig, WasmOs};
+use wasmos_vm::{GuestFault, KernelBug, KernelError, OsConfig, RunOutput};
 
 use wasm_builders::{
     WasmMod, fixture_bin, op_call, op_i32, op_i64, op_mem, push_dylink0_section, push_section,
@@ -31,28 +31,15 @@ fn run_busybox_sh(mut base: BaseImage, script: &str) -> RunOutput {
     let busybox = std::fs::read(fixture_bin("dyncall/busybox-v2.wasm"))
         .unwrap_or_else(|e| panic!("read busybox-v2.wasm: {e}"));
     base.insert_file("/bin/sh", 0o755, busybox);
-    let os = WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
-        env: vec!["PATH=/bin".into()],
-        workdir: "/".into(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/sh", "-c", script]),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 128 << 20,
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let out = rt
-        .block_on(os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("run_vm failed: {e:?}"));
-    assert_eq!(os.budget().used(), 0, "OS memory budget leaked");
-    out
+    // `run_os` asserts that the OS memory budget did not leak.
+    run_os_blocking(&new_host(), cfg).unwrap_or_else(|e| panic!("run failed: {e:?}"))
 }
 
 /// Encodes a minimal `dylink.0` module for testing dynamic-linker fault paths.
@@ -280,14 +267,16 @@ fn fork_under_tight_budget_rewinds_parent_with_enomem_and_host_bug_surfaces_clea
     ];
 
     // Budget fits PID 1's image + fork frame buffer + 4 MiB fiber stack (~5.7 MiB) once, not twice.
-    let tight_os = WasmOs::new(8_000_000)
-        .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-        .with_oom_policy(wasmos_vm::OomPolicy::Fail);
-    let oom_out = run_async(tight_os.run_command(&fork_oom.encode(), &["/bin/foom"], &[], b""))
+    let tight_cfg = OsConfig {
+        memory_max: 8_000_000,
+        oom_policy: wasmos_vm::OomPolicy::Fail,
+        ..wasm_config(&fork_oom.encode(), &["/bin/foom"], &[], b"")
+    };
+    // `run_os` asserts that the OS memory budget returns to 0.
+    let oom_out = run_async(run_os(&new_host(), tight_cfg))
         .unwrap_or_else(|e| panic!("fork OOM escaped scheduler: {e:?}"));
     assert_eq!(oom_out.exit_code, 0);
     assert_eq!(oom_out.stdout, b"FORK_OOM_OK\n");
-    assert_eq!(tight_os.budget().used(), 0);
 
     // 2. Host CSPRNG failure surfaces as `KernelError::Bug(KernelBug::Host(_))`, never masked.
     struct BrokenEntropy;
@@ -309,19 +298,24 @@ fn fork_under_tight_budget_rewinds_parent_with_enomem_and_host_bug_surfaces_clea
     ok.defined_funcs.push((ok_s, Vec::new(), vec![0x41, 0, 0x10, 0x00, 0x1a]));
     ok.exports = vec![("_start", 0x00, 1), ("__stack_pointer", 0x03, 0), ("__tls_base", 0x03, 1)];
 
-    let broken_os = WasmOs::new(64 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-        .with_entropy(Arc::new(BrokenEntropy));
-    let res = run_async(broken_os.run_command(&ok.encode(), &["/bin/app"], &[], b""));
+    let host = new_host();
+    let broken_os = host
+        .create_os(OsConfig {
+            memory_max: 64 << 20,
+            entropy: Arc::new(BrokenEntropy),
+            ..wasm_config(&ok.encode(), &["/bin/app"], &[], b"")
+        })
+        .unwrap_or_else(|e| panic!("create_os: {e:?}"));
+    let broken_budget = Arc::clone(broken_os.budget());
+    let res = run_async(broken_os.run());
     assert!(
         matches!(res, Err(KernelError::Bug(KernelBug::Host(_)))),
         "expected KernelError::Bug(KernelBug::Host(_)), got {res:?}"
     );
-    assert_eq!(broken_os.budget().used(), 0);
+    assert_eq!(broken_budget.used(), 0);
 
-    let good_os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
     assert!(matches!(
-        good_os.compile(b"not a wasm file"),
+        host.compile(b"not a wasm file"),
         Err(KernelError::Guest(GuestFault::InvalidBinary {
             errno: Errno::Enoexec,
             ..

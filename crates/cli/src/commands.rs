@@ -12,14 +12,17 @@ use tokio::sync::mpsc;
 use wasmos_kernel::net::{NetworkConfig, NetworkMode, PortMapping};
 use wasmos_kernel::tty::WinSize;
 use wasmos_oci::{ImageStore, OciRuntimeConfig};
-use wasmos_vm::{OsOutcome, VmInputEvent, VmRunConfig, WasmOs};
+use wasmos_vm::{
+    host_mapping_shortfall, Console, Host, KernelError, OsConfig, OsOutcome, VmInputEvent,
+    DEFAULT_MODULE_CACHE_BYTES,
+};
 
 use crate::args::{
     format_size, merge_env, parse_bind_mount, parse_cpus, parse_memory_bytes, parse_oom_policy,
     parse_task_size_bytes, resolve_cache_dir, resolve_crash_log_mode, resolve_image_ref,
     CrashLogMode, RunArgs, DEFAULT_BASE_IMAGE,
 };
-use crate::host_signals::spawn_signal_proxy;
+use crate::host_signals::SignalProxy;
 use crate::terminal::{query_host_winsize, RawTerminalGuard};
 
 pub(crate) fn ensure_env_base_image(store: &ImageStore) {
@@ -153,15 +156,11 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     let workdir = args.workdir.unwrap_or_else(|| oci_cfg.working_dir.clone());
 
     let cache_dir = resolve_cache_dir(args.cache_dir.as_deref(), args.no_cache);
-    let os = Arc::new(
-        WasmOs::with_cache_and_task_size(mem_limit, task_size, cache_dir.as_deref())
-            .map_err(|e| e.to_string())?
-            .with_oom_policy(oom_policy)
-            .with_max_vmas(args.max_vmas)
-            .with_init(args.init)
-            .with_vcpus(cpus),
+    let host = Arc::new(
+        Host::with_task_size(cache_dir.as_deref(), DEFAULT_MODULE_CACHE_BYTES, task_size)
+            .map_err(|e| e.to_string())?,
     );
-    if let Some(short) = os.host_mapping_shortfall() {
+    if let Some(short) = host_mapping_shortfall(mem_limit, args.max_vmas) {
         let _ = writeln!(
             io::stderr(),
             "wasmos: warning: the host allows {} mappings (vm.max_map_count), but an OS with this \
@@ -229,7 +228,6 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     } else {
         None
     };
-    let signal_proxy = spawn_signal_proxy(&os);
     drop(in_tx);
 
     let out_writer = tokio::spawn(async move {
@@ -240,26 +238,42 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
         }
     });
 
-    let vm_cfg = VmRunConfig {
-        base_image,
-        binds,
-        argv,
-        env,
-        workdir,
-        interactive_tty: args.tty,
-        raw_host_tty,
-        initial_winsize,
-        initial_stdin: Vec::new(),
-        network,
+    let os = host
+        .create_os(OsConfig {
+            rootfs: base_image,
+            mounts: binds,
+            argv,
+            env,
+            cwd: workdir,
+            init: args.init,
+            vcpus: cpus,
+            memory_max: mem_limit,
+            oom_policy,
+            max_vmas: args.max_vmas,
+            net: network,
+            console: Console {
+                tty: args.tty,
+                raw: raw_host_tty,
+                winsize: initial_winsize,
+                stdin: Vec::new(),
+                input: Some(in_rx),
+                output: Some(out_tx),
+            },
+            ..OsConfig::default()
+        })
+        .map_err(|e| e.to_string())?;
+    let signals = SignalProxy::spawn();
+    let result = match os.start().await {
+        Ok(handle) => {
+            signals.attach(handle.os());
+            handle.wait().await.map_err(KernelError::from)
+        }
+        Err(e) => Err(e),
     };
-
-    let result = os.run_vm(vm_cfg, Some(in_rx), Some(out_tx)).await;
     if let Some(h) = resize_handle {
         h.abort();
     }
-    for task in signal_proxy {
-        task.abort();
-    }
+    drop(signals);
     let _ = out_writer.await;
     drop(raw_guard);
 

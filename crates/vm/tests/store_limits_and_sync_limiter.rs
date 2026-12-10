@@ -5,10 +5,12 @@
 
 mod support;
 
+use std::sync::Arc;
+
 use support::{
-    Arg, BaseImage, Errno, NetworkConfig, TargetHeader, VmRunConfig, WasmOs, WasmProg, WinSize,
-    decode_i64s, linux, lookup_by_import_name, passive_data, push_section, push_sleb, push_str,
-    push_uleb, run_wasm,
+    Arg, BaseImage, Errno, OsConfig, TargetHeader, WasmProg, decode_i64s, linux,
+    lookup_by_import_name, new_host, passive_data, push_section, push_sleb, push_str, push_uleb,
+    run_wasm, strs, test_runtime, wasm_config,
 };
 use wasmos_abi::syscalls::WasmScalar;
 use wasmos_vm::StoreResourceLimits;
@@ -141,18 +143,20 @@ fn explicit_per_store_limits_enforce_concurrent_cap_and_recover_after_thread_exi
         regions: 0,
         region_heat: 0,
     };
-    let os = WasmOs::new(32 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-        .with_store_limits(limits);
+    let cfg = OsConfig {
+        memory_max: 32 << 20,
+        store_limits: limits,
+        ..wasm_config(&wasm, &["/bin/cap_test"], &[], b"")
+    };
+    let os = new_host().create_os(cfg).unwrap_or_else(|e| panic!("create_os: {e:?}"));
     assert_eq!(os.store_limits(), limits);
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio rt: {e}"));
-    let out = rt
-        .block_on(os.run_command(&wasm, &["/bin/cap_test"], &[], b""))
-        .unwrap_or_else(|e| panic!("cap_test failed: {e:?}"));
+    let (out, budget) = test_runtime().block_on(async {
+        let handle = os.start().await.unwrap_or_else(|e| panic!("cap_test start: {e:?}"));
+        let budget = Arc::clone(handle.budget());
+        let out = handle.wait().await.unwrap_or_else(|e| panic!("cap_test failed: {e:?}"));
+        (out, budget)
+    });
     assert_eq!(out.exit_code, 0);
     let &[t1, t2, t3_fail, t3_ok] = decode_i64s(&out.stdout).as_slice() else {
         panic!("expected 4 clone results, got {:?}", decode_i64s(&out.stdout));
@@ -160,7 +164,7 @@ fn explicit_per_store_limits_enforce_concurrent_cap_and_recover_after_thread_exi
     assert!(t1 > 1 && t2 > 1, "first two concurrent workers must succeed: {t1}, {t2}");
     assert_eq!(t3_fail, Errno::Enomem.to_syscall_ret(), "3rd concurrent worker must hit instance cap");
     assert!(t3_ok > 1, "retry after freeing slot 0 must succeed via pooled instance: {t3_ok}");
-    assert_eq!(os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 fn build_min_dso(name: &str, is_pie: bool, needed: &[&str], dlopen_path: Option<&str>) -> Vec<u8> {
@@ -324,39 +328,32 @@ fn sync_limiter_handles_on_fiber_mmap_growth_rejects_guest_grow_and_caps_dlopen_
     base.insert_file("/lib/liba.so", 0o755, liba);
     base.insert_file("/lib/libb.so", 0o755, libb);
 
-    let os = WasmOs::new(32 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-        .with_store_limits(StoreResourceLimits {
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/pie_cap"]),
+        env: strs(&["LD_LIBRARY_PATH=/lib"]),
+        memory_max: 32 << 20,
+        store_limits: StoreResourceLimits {
             instances: 2, // PIE (1) + liba.so (2); dlopen(libb.so) would be 3 -> rejected cleanly
             tables: 2,
             memories: 1,
             regions: 0,
             region_heat: 0,
-        });
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio rt: {e}"));
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/pie_cap".to_string()],
-        env: vec!["LD_LIBRARY_PATH=/lib".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+        },
+        ..OsConfig::default()
     };
-    let out = rt
-        .block_on(os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("pie_cap failed: {e:?}"));
+    let (out, budget) = test_runtime().block_on(async {
+        let os = new_host().create_os(cfg).unwrap_or_else(|e| panic!("create_os: {e:?}"));
+        let handle = os.start().await.unwrap_or_else(|e| panic!("pie_cap start: {e:?}"));
+        let budget = Arc::clone(handle.budget());
+        let out = handle.wait().await.unwrap_or_else(|e| panic!("pie_cap failed: {e:?}"));
+        (out, budget)
+    });
     assert_eq!(out.exit_code, 0, "exceeding Store instance cap in dlopen must not crash the process");
     assert_eq!(
         decode_i64s(&out.stdout),
         vec![0],
         "dlopen must return NULL (0) when per-Store instance limit is reached"
     );
-    assert_eq!(os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }

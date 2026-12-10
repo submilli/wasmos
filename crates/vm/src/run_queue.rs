@@ -25,7 +25,7 @@ use crate::error::{KernelBug, OsOutcome};
 use crate::metrics::ParkedVcpuGuard;
 use crate::os::Os;
 use crate::process_vm::ProcessVm;
-pub(crate) use crate::teardown::{OsShutdownGuard, VcpuTaskGuard, VcpuTracker};
+pub(crate) use crate::teardown::{VcpuTaskGuard, VcpuTracker};
 
 /// Explicit scheduling state of a [`ProcessVm`] owned by an [`Os`] (`docs/arch.md` §4.2;
 /// `docs/arch-plan.md` M2-02).

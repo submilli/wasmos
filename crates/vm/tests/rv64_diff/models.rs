@@ -1,5 +1,5 @@
 //! Execution drivers for `wasmos_rv64::run`, `wasmos_rv64::run_cached`, `wasmos-rv64-aot`
-//! under `WasmOs`, Sail (`sail_riscv_sim`), and Spike (`riscv-isa-sim`), plus bit-for-bit
+//! in a WasmOS `Os`, Sail (`sail_riscv_sim`), and Spike (`riscv-isa-sim`), plus bit-for-bit
 //! signature comparison.
 
 use std::env;
@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use wasmos_rv64::{run, run_cached, Bus, BusFault, Cpu, DecodeCache, Event};
-use wasmos_vm::{Host, WasmOs};
+use wasmos_kernel::vfs::BaseImage;
+use wasmos_vm::{Host, OsConfig};
 
 use super::elf::{htif_elf, BuiltImage};
 use super::gen::Batch;
@@ -142,17 +143,24 @@ pub fn interpret_image(img: &BuiltImage, cached: bool, budget: u64, expected_wor
     panic!("interpreter exceeded {max_slices} budget slices");
 }
 
-/// Translates `elf` via `wasmos-rv64-aot` and runs it under `WasmOs`.
+/// Translates `elf` via `wasmos-rv64-aot` and runs it as `/bin/diff` in an `Os` on `host`.
 pub fn run_translated(
     host: &Arc<Host>,
     runtime: &tokio::runtime::Runtime,
     elf: &[u8],
     expected_words: usize,
 ) -> Vec<u64> {
-    let os = WasmOs::with_host(Arc::clone(host), 128 << 20);
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file("/bin/diff", 0o755, Arc::<[u8]>::from(elf));
+    let config = OsConfig {
+        rootfs,
+        argv: vec!["/bin/diff".to_string()],
+        memory_max: 128 << 20,
+        ..OsConfig::default()
+    };
     let out = runtime
-        .block_on(os.run_command(elf, &["/bin/diff"], &[], b""))
-        .unwrap_or_else(|e| panic!("WasmOs run failed: {e:?}"));
+        .block_on(async { host.create_os(config)?.run().await })
+        .unwrap_or_else(|e| panic!("translated run failed: {e:?}"));
     assert!(
         out.stderr.is_empty(),
         "translated stderr:\n{}",

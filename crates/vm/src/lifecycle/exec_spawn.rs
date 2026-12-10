@@ -65,7 +65,7 @@ pub(crate) async fn exec_replace_process(
     let pid = old_proc_vm.pid;
 
     // 1. Construct the new VM completely while `old_proc_vm` remains intact.
-    let (new_module, new_header) = match os.resolve_compiled_module(&req.exe_path, &req.wasm_bytes) {
+    let (new_module, new_header) = match os.compile_cached_arc(&req.wasm_bytes) {
         Ok(v) => v,
         Err(VmError::Bug(bug)) => return Err(bug),
         Err(VmError::OomKill(diag)) => return Ok(finish_exec_oom(os, *diag, old_proc_vm)),
@@ -289,7 +289,7 @@ pub(crate) async fn spawn_new_process(
         ctty,
     } = req;
 
-    let (module, header) = match os.resolve_compiled_module(&image.exe_path, &image.wasm_bytes) {
+    let (module, header) = match os.compile_cached_arc(&image.wasm_bytes) {
         Ok(v) => v,
         Err(VmError::Bug(bug)) => {
             os.lock_kernel()?.release_fd_table(fds);

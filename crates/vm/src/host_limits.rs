@@ -11,8 +11,6 @@
 
 use wasmos_abi::PAGE_SIZE;
 
-use crate::os::WasmOs;
-
 /// Mappings the runtime itself needs beside guest pages: compiled code, fiber stacks, the
 /// allocator's arenas, and the table and guards of every reservation.
 pub const HOST_MAPPINGS_RESERVED: u64 = 4_096;
@@ -54,18 +52,13 @@ pub fn mapping_shortfall_with_vma_cap(
     })
 }
 
-impl WasmOs {
-    /// Returns how far the host's limit on mappings falls short of what this OS can need, or
-    /// `None` if it is enough or the host has no such limit. Running short is not fatal: the
-    /// guest request that would exceed the limit fails with `ENOMEM`.
-    #[must_use]
-    pub fn host_mapping_shortfall(&self) -> Option<MappingShortfall> {
-        mapping_shortfall_with_vma_cap(
-            wasmos_hostmem::host_mapping_limit()?,
-            self.budget().limit(),
-            self.budget().max_vmas(),
-        )
-    }
+/// Returns how far the host's limit on mappings falls short of what an OS limited to
+/// `memory_max` bytes and `max_vmas` VMAs can need, or `None` if it is enough or the host has no
+/// such limit. Running short is not fatal: the guest request that would exceed the limit fails
+/// with `ENOMEM`.
+#[must_use]
+pub fn host_mapping_shortfall(memory_max: u64, max_vmas: u64) -> Option<MappingShortfall> {
+    mapping_shortfall_with_vma_cap(wasmos_hostmem::host_mapping_limit()?, memory_max, max_vmas)
 }
 
 #[cfg(test)]

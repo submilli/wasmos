@@ -82,7 +82,7 @@ jobs:
         run: cargo test -p wasmos-vm --test rv64_elf --test rv64_riscv_tests --test rv64_fp_differential --test rv64_differential --test rv64_dyncall_calls --test rv64_dyncall_out --test rv64_dyncall_signals --test rv64_dyncall_fork --test rv64_dyncall_exceptions --test rv64_dyncall_code_changes
 
   # RV64GCV 5-way differential gate (arch-plan.md M4-13): compares `wasmos_rv64::run`,
-  # `wasmos_rv64::run_cached`, `wasmos-rv64-aot` (`WasmOs`), Sail (`sail_riscv_sim`), and Spike
+  # `wasmos_rv64::run_cached`, `wasmos-rv64-aot` (under an `Os`), Sail (`sail_riscv_sim`), and Spike
   # (`riscv-isa-sim`) bit for bit on generated RV64IMAFDCV programs.
   rv64-models:
     name: RV64 Sail & Spike differential (linux-x86_64)

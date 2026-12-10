@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use support::{BaseImage, NetworkConfig, RunOutput, VmRunConfig, WasmOs, WinSize};
+use support::{BaseImage, OsConfig, RunOutput, new_host, run_os_blocking, strs};
 use wasmos_vm::Host;
 
 const LINKER: &str = "/lib/ld-musl-riscv64.so.1";
@@ -47,38 +47,25 @@ fn root() -> BaseImage {
     base
 }
 
-fn run_in(os: &WasmOs, base: BaseImage, argv: &[&str]) -> RunOutput {
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: argv.iter().map(|arg| (*arg).to_string()).collect(),
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+/// Runs `argv` in an OS of 256 MiB on `host`; `run_os_blocking` asserts that the run left no
+/// memory charged.
+fn run_in(host: &Arc<Host>, base: BaseImage, argv: &[&str]) -> RunOutput {
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(argv),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 256 << 20,
+        ..OsConfig::default()
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("create runtime: {e}"));
-    let out = runtime.block_on(os.run_vm(cfg, None, None)).unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
-    assert_eq!(os.budget().used(), 0, "{argv:?} left memory charged");
-    out
+    run_os_blocking(host, cfg).unwrap_or_else(|e| panic!("{argv:?}: {e:?}"))
 }
 
 /// Runs `argv` and returns its output followed by a `status N` line.
-fn run(os: &WasmOs, argv: &[&str]) -> String {
-    let out = run_in(os, root(), argv);
+fn run(host: &Arc<Host>, argv: &[&str]) -> String {
+    let out = run_in(host, root(), argv);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.is_empty(), "{argv:?} wrote to stderr:\n{stderr}\ncrashes: {:#?}", out.crashes);
     format!("{}status {}\n", String::from_utf8_lossy(&out.stdout), out.exit_code)
-}
-
-fn os() -> WasmOs {
-    WasmOs::new(256 << 20).unwrap_or_else(|e| panic!("create OS: {e:?}"))
 }
 
 /// The program calls its library and is called back, shares data and thread-local storage
@@ -87,7 +74,7 @@ fn os() -> WasmOs {
 #[test]
 fn a_program_runs_with_the_libraries_its_dynamic_linker_maps() {
     let want = format!("{}status 0\n", expected("dyn/dynamic.expected"));
-    assert_eq!(run(&os(), &["/bin/dynamic"]), want);
+    assert_eq!(run(&new_host(), &["/bin/dynamic"]), want);
 }
 
 /// The same program linked for a fixed address: the linker maps only the libraries, and the
@@ -95,7 +82,7 @@ fn a_program_runs_with_the_libraries_its_dynamic_linker_maps() {
 #[test]
 fn an_executable_that_is_not_position_independent_is_linked_the_same_way() {
     let want = format!("{}status 0\n", expected("dyn/dynamic.expected"));
-    assert_eq!(run(&os(), &["/bin/dynamicfixed"]), want);
+    assert_eq!(run(&new_host(), &["/bin/dynamicfixed"]), want);
 }
 
 /// What M4-23 is done by: a dynamically linked program from a stock distribution image.
@@ -103,7 +90,7 @@ fn an_executable_that_is_not_position_independent_is_linked_the_same_way() {
 fn a_program_from_a_stock_distribution_image_runs() {
     let script = "echo $((6 * 7)); seq 1 100 | sort -rn | wc -l; echo shell | tr a-z A-Z; \
                   ls /usr/lib; cat /nonexistent 2>/dev/null; echo \"cat $?\"";
-    let actual = run(&os(), &["/bin/sh", "-c", script]);
+    let actual = run(&new_host(), &["/bin/sh", "-c", script]);
     assert_eq!(actual, "42\n100\nSHELL\nlibgreet.so\nplugin.so\ncat 1\nstatus 0\n");
 }
 
@@ -111,23 +98,22 @@ fn a_program_from_a_stock_distribution_image_runs() {
 #[test]
 fn a_library_is_compiled_once_and_shared_between_programs() {
     let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("create host: {e:?}")));
-    let os = WasmOs::with_host(Arc::clone(&host), 256 << 20);
-    assert_eq!(run(&os, &["/bin/echo", "one"]), "one\nstatus 0\n");
+    assert_eq!(run(&host, &["/bin/echo", "one"]), "one\nstatus 0\n");
     // The program and the dynamic linker, which is also its libc.
-    let first = os.module_cache_stats();
+    let first = host.module_cache_stats();
     assert_eq!((first.misses, first.hits), (2, 0), "{first:?}");
 
     // Another process of the same program compiles nothing.
-    assert_eq!(run(&os, &["/bin/echo", "two"]), "two\nstatus 0\n");
-    let second = os.module_cache_stats();
+    assert_eq!(run(&host, &["/bin/echo", "two"]), "two\nstatus 0\n");
+    let second = host.module_cache_stats();
     assert_eq!((second.misses, second.hits), (2, 2), "{second:?}");
 
     // Another program brings itself and its two libraries, and shares libc: three files
     // compiled, and the fourth taken from the first program. Its child that runs it again
     // compiles nothing either.
     let want = format!("{}status 0\n", expected("dyn/dynamic.expected"));
-    assert_eq!(run(&os, &["/bin/dynamic"]), want);
-    let third = os.module_cache_stats();
+    assert_eq!(run(&host, &["/bin/dynamic"]), want);
+    let third = host.module_cache_stats();
     assert_eq!(third.misses, 5, "{third:?}");
     assert!(third.hits > second.hits, "{third:?}");
 }
@@ -138,9 +124,9 @@ fn a_library_is_compiled_once_and_shared_between_programs() {
 fn a_dynamic_linker_runs_as_a_command() {
     let want = "libgreet: loaded\nprogram: constructors\nexec: dynamic with 7 shared, 20 + 22 = 42\n\
                 program: destructors\nlibgreet: unloaded\nstatus 9\n";
-    assert_eq!(run(&os(), &[LINKER, "/bin/dynamic", "child"]), want);
+    assert_eq!(run(&new_host(), &[LINKER, "/bin/dynamic", "child"]), want);
 
-    let listed = run(&os(), &[LINKER, "--list", "/bin/dynamic"]);
+    let listed = run(&new_host(), &[LINKER, "--list", "/bin/dynamic"]);
     assert!(listed.contains("libgreet.so => /usr/lib/libgreet.so"), "{listed}");
     assert!(listed.ends_with("status 0\n"), "{listed}");
 }
@@ -159,8 +145,7 @@ fn every_object_has_a_cache_entry_on_disk() {
         let host = Arc::new(
             Host::with_cache_dir(Some(&cache_dir)).unwrap_or_else(|e| panic!("pass {pass}: {e:?}")),
         );
-        let os = WasmOs::with_host(Arc::clone(&host), 256 << 20);
-        assert_eq!(run(&os, &["/bin/dynamic"]), want, "pass {pass}");
+        assert_eq!(run(&host, &["/bin/dynamic"]), want, "pass {pass}");
         // The program, the dynamic linker, the library and the plugin.
         assert_eq!(host.cache_stats().map(|(hits, _)| hits), Some(expect_hits), "pass {pass}");
     }
@@ -182,7 +167,7 @@ fn a_program_without_its_dynamic_linker_does_not_start() {
         }
         elf
     });
-    let out = run_in(&os(), base, &["/bin/sh", "-c", "/bin/dynamic; echo \"status $?\""]);
+    let out = run_in(&new_host(), base, &["/bin/sh", "-c", "/bin/dynamic; echo \"status $?\""]);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "status 127\n", "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stderr).contains("not found"), "{}", String::from_utf8_lossy(&out.stderr));
 }

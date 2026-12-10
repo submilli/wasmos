@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wasmos_abi::{kernel_block, EXPORT_SIGNAL_POLL};
-use wasmos_vm::WasmOs;
+use wasmos_kernel::vfs::BaseImage;
+use wasmos_vm::{Host, KernelError, OsConfig};
 use wasmtime::{Engine, FiberStep, FuncType, Global, Linker, Module, Store, Tag, TagType, ValType};
 
 use wasm_builders::{
@@ -98,7 +99,7 @@ fn build_v2_signal_poll_ops(
 }
 
 // M0-20 Test 2: A handler interrupts literal `for(;;){}` (`(loop (br 0))`) both when
-// `__submilli_signal_poll` is defined/exported (end-to-end under WasmOs) and when it is
+// `__submilli_signal_poll` is defined/exported (end-to-end in an `Os`) and when it is
 // imported (`env.__submilli_signal_poll` across linked modules).
 #[test]
 fn engine_safepoint_interrupts_call_free_infinite_loop_static_and_imported() -> TestResult {
@@ -259,12 +260,24 @@ fn engine_safepoint_interrupts_call_free_infinite_loop_static_and_imported() -> 
     ];
     m.data_segs = vec![(0x1_2400, b"ONE\nTWO\n".to_vec())];
 
-    let os = WasmOs::new(64 << 20).map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
-    let out = run_async(os.run_command(&m.encode(), &["/bin/spin_sig"], &[], b""))
-        .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file("/bin/spin_sig", 0o755, m.encode());
+    let cfg = OsConfig {
+        rootfs,
+        argv: vec!["/bin/spin_sig".to_string()],
+        memory_max: 64 << 20,
+        ..OsConfig::default()
+    };
+    let host = Arc::new(Host::new().map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?);
+    let (out, budget) = run_async(async {
+        let handle = host.create_os(cfg)?.start().await?;
+        let budget = Arc::clone(handle.budget());
+        Ok::<_, KernelError>((handle.wait().await?, budget))
+    })
+    .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout, b"ONE\nTWO\n");
-    assert_eq!(os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 
     // Part B: Imported `env.__submilli_signal_poll` interrupts `(loop (br 0))` in a separate module.
     let engine = safepoint_engine()?;

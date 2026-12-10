@@ -8,37 +8,35 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc};
 use wasmos_abi::TargetHeader;
-use wasmos_hostmem::Reservation;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::clock::Clock;
-use wasmos_kernel::crash::CrashFrame;
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::event::NetWakeQueue;
 use wasmos_kernel::net::SocketTaskRegistry;
 use wasmos_kernel::oom::{OomDiagnosis, OomPolicy};
 use wasmos_kernel::sched::ProcRunState;
 use wasmos_kernel::state::KernelState;
-use wasmtime::{Engine, Global, Linker, Memory, Module};
+use wasmtime::{Engine, Linker, Module};
 
-use crate::backtrace::ProcessModuleEntry;
-use crate::epoch::{ActiveSliceState, HostYieldHook, slice_ticks_to_duration};
+use crate::epoch::{HostYieldHook, slice_ticks_to_duration};
 use crate::error::{KernelBug, VmInputEvent};
 use crate::fault::VmResult;
 use crate::host::Host;
 use crate::inspect::MainProcess;
 use crate::metrics::{KernelLockGuard, SchedulerMetricsInner, acquire_kernel_lock};
+use crate::os_handle::OsState;
 use crate::process_vm::ProcessVm;
 use crate::run_queue::{OsRunQueue, VmRunState};
+use crate::session::BootSpec;
 use crate::state::{StoreData, StoreResourceLimits};
 pub(crate) use crate::vm_handles::PendingDlfcn;
-use crate::vm_handles::{OsVmHandles, ProcessVmHandles};
+use crate::vm_handles::OsVmHandles;
 
 /// One isolated guest operating-system instance (`docs/arch.md` §1, §3.2, §3.4, §4.2, §4.4, §12.1).
 ///
@@ -64,29 +62,44 @@ pub struct Os {
     timer_notify: Arc<Notify>,
     input_rx: Mutex<Option<mpsc::UnboundedReceiver<VmInputEvent>>>,
     has_live_input: AtomicBool,
-    bins: BTreeMap<String, (Module, TargetHeader)>,
-    bin_bytes: BTreeMap<String, Arc<[u8]>>,
     pub(crate) main: MainProcess,
     vm_handles: Mutex<OsVmHandles>,
     live_stores: AtomicUsize,
     next_store_id: AtomicU64,
+    /// What [`Os::start`] boots the main process from; taken when it does.
+    pub(crate) boot: Option<BootSpec>,
+    started: AtomicBool,
+    ended: AtomicBool,
+}
+
+/// What an [`Os`] is made of (`crate::session::build_os`).
+pub(crate) struct OsParts {
+    pub(crate) kernel: KernelState,
+    pub(crate) sched: Arc<OsRunQueue>,
+    pub(crate) host: Arc<Host>,
+    pub(crate) vcpus: usize,
+    pub(crate) slice_ticks: u64,
+    pub(crate) store_limits: StoreResourceLimits,
+    pub(crate) net_wakes: NetWakeQueue,
+    pub(crate) timer_notify: Arc<Notify>,
+    pub(crate) input_rx: Option<mpsc::UnboundedReceiver<VmInputEvent>>,
+    pub(crate) boot: BootSpec,
 }
 
 impl Os {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        kernel: KernelState,
-        sched: Arc<OsRunQueue>,
-        host: Arc<Host>,
-        vcpus: usize,
-        slice_ticks: u64,
-        store_limits: StoreResourceLimits,
-        net_wakes: NetWakeQueue,
-        timer_notify: Arc<Notify>,
-        input_rx: Option<mpsc::UnboundedReceiver<VmInputEvent>>,
-        bins: BTreeMap<String, (Module, TargetHeader)>,
-        bin_bytes: BTreeMap<String, Arc<[u8]>>,
-    ) -> Self {
+    pub(crate) fn new(parts: OsParts) -> Self {
+        let OsParts {
+            kernel,
+            sched,
+            host,
+            vcpus,
+            slice_ticks,
+            store_limits,
+            net_wakes,
+            timer_notify,
+            input_rx,
+            boot,
+        } = parts;
         let budget = Arc::clone(&kernel.budget);
         let pids_max = kernel.pids_max;
         let clock = Arc::clone(&kernel.clock);
@@ -112,12 +125,46 @@ impl Os {
             timer_notify,
             input_rx: Mutex::new(input_rx),
             has_live_input: AtomicBool::new(live_in),
-            bins,
-            bin_bytes,
             vm_handles: Mutex::new(OsVmHandles::default()),
             live_stores: AtomicUsize::new(0),
             next_store_id: AtomicU64::new(1),
+            boot: Some(boot),
+            started: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
         }
+    }
+
+    /// Where this OS is in its life (`docs/arch.md` §12.2).
+    #[must_use]
+    pub fn state(&self) -> OsState {
+        if self.ended.load(Ordering::Acquire) {
+            OsState::Ended
+        } else if !self.started.load(Ordering::Acquire) {
+            OsState::Created
+        } else if self.sched.is_stopped() {
+            OsState::ShuttingDown
+        } else {
+            OsState::Running
+        }
+    }
+
+    pub(crate) fn mark_started(&self) {
+        self.started.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn mark_ended(&self) {
+        self.ended.store(true, Ordering::Release);
+    }
+
+    /// The kernel state of an OS nothing else can reach yet: no lock to take.
+    pub(crate) fn kernel_mut(&mut self) -> &mut KernelState {
+        self.kernel.get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The [`Host`] this OS runs on.
+    #[must_use]
+    pub const fn host(&self) -> &Arc<Host> {
+        &self.host
     }
 
     /// Returns the configured vCPU count (`N`) for this [`Os`] (`docs/arch.md` §4.1, §4.2; M2-03).
@@ -434,11 +481,6 @@ impl Os {
         self.host.linker()
     }
 
-    #[must_use]
-    pub(crate) fn is_registered_bin(&self, exe_path: &str) -> bool {
-        self.bin_bytes.contains_key(exe_path)
-    }
-
     pub(crate) fn compile_cached_arc(
         &self,
         wasm_bytes: &Arc<[u8]>,
@@ -446,98 +488,7 @@ impl Os {
         self.host.compile_cached_arc(wasm_bytes)
     }
 
-    pub(crate) fn resolve_compiled_module(
-        &self,
-        exe_path: &str,
-        wasm_bytes: &Arc<[u8]>,
-    ) -> VmResult<(Module, TargetHeader)> {
-        if self
-            .bin_bytes
-            .get(exe_path)
-            .is_some_and(|registered| Arc::ptr_eq(registered, wasm_bytes))
-        {
-            if let Some(m) = self.bins.get(exe_path) {
-                return Ok(m.clone());
-            }
-        }
-        self.compile_cached_arc(wasm_bytes)
-    }
-
-    pub(crate) fn set_process_vm(&self, pid: i32, handles: ProcessVmHandles) {
-        self.lock_handles().set_process_vm(pid, handles);
-    }
-
-    /// The `hostmem` reservation backing `pid`'s linear memory (`docs/arch.md` §6.2).
-    #[must_use]
-    pub(crate) fn process_reservation(&self, pid: i32) -> Option<Arc<Reservation>> {
-        self.lock_handles().reservations.get(&pid)?.upgrade()
-    }
-
-    #[must_use]
-    pub(crate) fn process_slice_state(&self, pid: i32) -> Option<Arc<ActiveSliceState>> {
-        self.lock_handles().process_slices.get(&pid).cloned()
-    }
-
-    pub(crate) fn remove_process_vm(&self, pid: i32, store_id: u64) {
-        self.lock_handles().remove_process_vm(pid, store_id);
-    }
-
     pub(crate) fn lock_handles(&self) -> MutexGuard<'_, OsVmHandles> {
         self.vm_handles.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(crate) fn set_process_modules(&self, pid: i32, modules: Vec<ProcessModuleEntry>) {
-        self.lock_handles().set_process_modules(pid, modules);
-    }
-
-    #[must_use]
-    pub(crate) fn process_modules(&self, pid: i32) -> Vec<ProcessModuleEntry> {
-        self.lock_handles().process_modules(pid)
-    }
-
-    pub(crate) fn cache_backtrace_frames(&self, pid: i32, pairs: &[(u64, CrashFrame)]) {
-        self.lock_handles().cache_backtrace_frames(pid, pairs);
-    }
-
-    #[must_use]
-    pub(crate) fn lookup_backtrace_frame(&self, pid: i32, pc: u64) -> Option<CrashFrame> {
-        self.lock_handles().lookup_backtrace_frame(pid, pc)
-    }
-
-    #[must_use]
-    pub(crate) fn process_memory(&self, pid: i32) -> Option<Memory> {
-        self.lock_handles().memories.get(&pid).copied()
-    }
-
-    pub(crate) fn set_thread_stack_pointer(&self, tid: i32, sp: Global) {
-        self.lock_handles().stack_pointers.insert(tid, sp);
-    }
-
-    pub(crate) fn forget_thread(&self, tid: i32) {
-        let mut h = self.lock_handles();
-        h.stack_pointers.remove(&tid);
-        h.pending_dlfcn.remove(&tid);
-        h.dlfcn_results.remove(&tid);
-    }
-
-    #[must_use]
-    pub(crate) fn thread_stack_pointer(&self, tid: i32) -> Option<Global> {
-        self.lock_handles().stack_pointers.get(&tid).copied()
-    }
-
-    pub(crate) fn set_pending_dlfcn(&self, tid: i32, req: PendingDlfcn) {
-        self.lock_handles().pending_dlfcn.insert(tid, req);
-    }
-
-    pub(crate) fn take_pending_dlfcn(&self, tid: i32) -> Option<PendingDlfcn> {
-        self.lock_handles().pending_dlfcn.remove(&tid)
-    }
-
-    pub(crate) fn set_dlfcn_result(&self, tid: i32, res: i64) {
-        self.lock_handles().dlfcn_results.insert(tid, res);
-    }
-
-    pub(crate) fn take_dlfcn_result(&self, tid: i32) -> Option<i64> {
-        self.lock_handles().dlfcn_results.remove(&tid)
     }
 }

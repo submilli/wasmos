@@ -11,8 +11,8 @@ mod support;
 mod wasm_builders;
 
 use support::{
-    Arg, BaseImage, NetworkConfig, VmRunConfig, WasmOs, WasmProg, WinSize, decode_i64s, linux,
-    push_uleb,
+    Arg, BaseImage, NetworkConfig, OsConfig, WasmProg, decode_i64s, linux, new_host, push_uleb,
+    run_os_blocking, strs,
 };
 use wasm_builders::{push_dylink0_section, push_section, push_str, push_target_v2_section};
 
@@ -309,26 +309,14 @@ fn dynamic_process_spawns_surpass_single_store_10k_instance_limit_in_tight_budge
     base.insert_file("/bin/quad_pie", 0o755, quad_pie);
     base.insert_file("/bin/driver", 0o755, driver_wasm);
 
-    let os = WasmOs::new(32 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/driver".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/driver"]),
+        memory_max: 32 << 20,
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let out = rt
-        .block_on(os.run_vm(cfg, None, None))
+    // `run_os_blocking` also asserts that nothing is left charged to the OS budget.
+    let out = run_os_blocking(&new_host(), cfg)
         .unwrap_or_else(|e| panic!("2,600 x 4-instance dynamic spawns failed: {e:?}"));
     assert_eq!(out.exit_code, 0);
-    assert_eq!(os.budget().used(), 0);
 }

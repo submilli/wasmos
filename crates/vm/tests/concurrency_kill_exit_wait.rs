@@ -10,7 +10,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use support::{Arg, BaseImage, Errno, WasmOs, WasmProg, decode_i64s, linux, push_sleb, push_uleb};
+use support::{
+    Arg, BaseImage, Errno, LeakCheck, OsConfig, RunOutput, WasmProg, decode_i64s, linux, push_sleb,
+    push_uleb, start_os, strs, test_runtime,
+};
 use wasmos_abi::signal::{SIGCONT, SIGKILL, SIGSTOP, SIGTSTP};
 use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, Host, OsOutcome};
 
@@ -27,38 +30,34 @@ fn fixture_bin(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kernel/tests/fixtures").join(rel)
 }
 
-fn make_4vcpu_os(budget_bytes: u64) -> (Arc<Host>, WasmOs) {
+/// Runs `argv` from `base` on 4 vCPUs with 1-tick slices of a 1 ms epoch tick, then checks
+/// that the OS gave back its budget and its host memory.
+fn run_4vcpus(base: BaseImage, argv: &[&str], memory_max: u64) -> RunOutput {
     let host = Arc::new(
         Host::with_epoch_tick_interval(None, DEFAULT_MODULE_CACHE_BYTES, TASK_SIZE_1GIB, 4, Duration::from_millis(1))
             .unwrap_or_else(|e| panic!("Host: {e}")),
     );
-    (Arc::clone(&host), WasmOs::with_host(host, budget_bytes).with_vcpus(4).with_slice_ticks(1))
-}
-
-fn run_base_4vcpus(base: BaseImage, argv0: &str) -> support::RunOutput {
-    let (host, os) = make_4vcpu_os(192 << 20);
-    let cfg = support::VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec![argv0.to_string()],
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: support::WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: support::NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(argv),
+        env: strs(&["PATH=/bin"]),
+        memory_max,
+        vcpus: 4,
+        slice_ticks: 1,
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let out = rt
-        .block_on(os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
-    assert_eq!(os.budget().used(), 0, "MemoryBudget leaked");
+    let (out, leak) = test_runtime().block_on(async {
+        let handle = start_os(&host, cfg).await;
+        let leak = LeakCheck::of(&handle);
+        (handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}")), leak)
+    });
+    assert_eq!(leak.budget.used(), 0, "MemoryBudget leaked");
     assert_eq!(host.live_address_spaces(), 0, "hostmem reservation leaked");
     out
+}
+
+fn run_base_4vcpus(base: BaseImage, argv0: &str) -> RunOutput {
+    run_4vcpus(base, &[argv0], 192 << 20)
 }
 
 /// Pure-Wasm spin loop of `iters` iterations followed by `SYS_exit_group(exit_code)`.
@@ -459,11 +458,12 @@ fn parallel_multithreaded_atomics_and_locks_across_four_vcpus() {
     let busybox = fs::read(fixture_bin("dyncall/busybox-v2.wasm"))
         .unwrap_or_else(|e| panic!("read busybox-v2.wasm: {e}"));
 
-    let (host, mut os) = make_4vcpu_os(256 << 20);
-    os.register_multicall_binary("/bin/busybox", &["/bin/sh", "/bin/cat"], &busybox)
-        .unwrap_or_else(|e| panic!("register busybox: {e:?}"));
-    os.register_binary("/bin/atomics_mt", &atomics_mt)
-        .unwrap_or_else(|e| panic!("register atomics_mt: {e:?}"));
+    let busybox: Arc<[u8]> = Arc::from(busybox);
+    let mut base = BaseImage::new();
+    for path in ["/bin/busybox", "/bin/sh", "/bin/cat"] {
+        base.insert_file(path, 0o755, Arc::clone(&busybox));
+    }
+    base.insert_file("/bin/atomics_mt", 0o755, atomics_mt);
 
     // Launch 4 concurrent 5-thread `atomics_mt` processes (20 threads total contending across 4 vCPUs).
     let script = "\
@@ -474,18 +474,10 @@ fn parallel_multithreaded_atomics_and_locks_across_four_vcpus() {
         wait $p0 && wait $p1 && wait $p2 && wait $p3 && \
         cat /tmp/m0 /tmp/m1 /tmp/m2 /tmp/m3";
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let out = rt
-        .block_on(os.run_registered("/bin/sh", &["/bin/sh", "-c", script], &["PATH=/bin"], b""))
-        .unwrap_or_else(|e| panic!("parallel atomics_mt: {e:?}"));
+    let out = run_4vcpus(base, &["/bin/sh", "-c", script], 256 << 20);
 
     assert_eq!(out.outcome, OsOutcome::Exited(0));
     assert_eq!(out.exit_code, 0);
     let single = "fetch_add=20000\ncas=20000\nu128_hi=20000 u128_lo=20000\nmutex=20000\nspin=20000\n";
     assert_eq!(String::from_utf8_lossy(&out.stdout), single.repeat(4));
-    assert_eq!(os.budget().used(), 0);
-    assert_eq!(host.live_address_spaces(), 0);
 }

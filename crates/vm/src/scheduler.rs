@@ -21,20 +21,17 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use tokio::task::JoinSet;
-use wasmos_abi::Errno;
 use wasmos_kernel::crash::{CrashReason, CrashReport, signal_name};
-use wasmos_kernel::dylink::PreloadedDsoCache;
 use wasmos_kernel::signal::{
     DefaultSignalAction, SIG_DFL, SIGKILL, SIGSTOP, default_action, sig_bit,
 };
 use wasmos_kernel::state::KernelState;
-use wasmos_kernel::vfs::normalize_lexical;
 use wasmtime::FiberStep;
 
 use crate::crash::build_crash_report_from_error;
 use crate::dylink::dlfcn::{handle_dlfcn_request, handle_dlopen_request};
-use crate::epoch::{IDLE_EPOCH_DEADLINE, prepare_step, validate_slice_ticks};
-use crate::error::{GuestFault, KernelBug, KernelError, RunOutput};
+use crate::epoch::{IDLE_EPOCH_DEADLINE, prepare_step};
+use crate::error::KernelBug;
 use crate::fault::{
     StepControl, VmError, classify_wasm_exec_error, clear_pending_wasm_exception,
     take_if_kernel_bug,
@@ -45,11 +42,9 @@ use crate::lifecycle::threads::spawn_cloned_thread;
 use crate::lifecycle::{
     exec_replace_process, finish_process, finish_single_thread, spawn_new_process,
 };
-use crate::loader::spawn_image_into_new_store;
-use crate::os::{Os, WasmOs};
+use crate::os::Os;
 use crate::process_vm::{ChargedFiber, PostStep, ProcessVm};
-use crate::run_queue::{OsShutdownGuard, VcpuTaskGuard, VcpuTracker};
-use crate::session::{SessionBootstrap, SessionInit, build_os, collect_run_output, register_main};
+use crate::run_queue::{VcpuTaskGuard, VcpuTracker};
 use crate::thread_ctx::{activate_thread_before_step, save_thread_after_step};
 
 fn check_preemptive_signal(
@@ -431,7 +426,7 @@ const _: fn(Arc<Os>, Arc<VcpuTracker>) = |os, tracker| {
 /// Spawns the per-OS timer/host-event tasks plus `os.vcpu_count()` parallel [`vcpu_loop`] tasks
 /// onto [`crate::Host`]'s worker pool and awaits completion (`docs/arch.md` §4.1, §4.2, §4.6;
 /// `docs/arch-plan.md` M2-03, M2-04).
-async fn run_vcpu_loops(os: &Arc<Os>, tracker: &Arc<VcpuTracker>) -> Result<(), KernelBug> {
+pub(crate) async fn run_vcpu_loops(os: &Arc<Os>, tracker: &Arc<VcpuTracker>) -> Result<(), KernelBug> {
     let mut join_set = JoinSet::new();
     crate::events::spawn_os_event_tasks(os, tracker, &mut join_set);
     let handle = os.host.worker_pool();
@@ -472,66 +467,4 @@ async fn run_vcpu_loops(os: &Arc<Os>, tracker: &Arc<VcpuTracker>) -> Result<(), 
         }
     }
     Ok(())
-}
-
-impl WasmOs {
-    pub(crate) async fn run_module_with_vfs(
-        &self,
-        mut init: SessionInit<'_>,
-    ) -> Result<RunOutput, KernelError> {
-        if self.vcpus == 0 || self.vcpus > crate::os::MAX_OS_VCPUS {
-            return Err(KernelError::Guest(GuestFault::invalid_binary(
-                Errno::Einval,
-                format!(
-                    "OS vCPU count (`vcpus`) must be within 1..={}",
-                    crate::os::MAX_OS_VCPUS
-                ),
-            )));
-        }
-        if self.pids_max == 0 {
-            return Err(KernelError::Guest(GuestFault::invalid_binary(
-                Errno::Einval,
-                "OS task limit (`pids_max`) must be at least 1",
-            )));
-        }
-        validate_slice_ticks(self.slice_ticks)?;
-        let _epoch_guard = self.host.enter_epoch_run();
-
-        let SessionBootstrap { os, root_fds } = build_os(self, &mut init)?;
-        let tracker = Arc::clone(os.sched.tracker());
-        let _shutdown_guard = OsShutdownGuard::new(&os, Arc::clone(&tracker));
-        let (norm_exe, norm_cwd) = (
-            normalize_lexical(init.exe_path),
-            normalize_lexical(init.workdir),
-        );
-        let empty_preloaded = PreloadedDsoCache::new();
-        let prepared_main = match spawn_image_into_new_store(
-            &os,
-            os.main_pid(),
-            &norm_exe,
-            &norm_cwd,
-            Arc::clone(&init.wasm_bytes),
-            &init.module,
-            init.target_header,
-            init.argv,
-            init.env,
-            &empty_preloaded,
-        )
-        .await
-        {
-            Ok(p) => p,
-            Err(VmError::OomKill(diag)) => {
-                os.trigger_oom_kill(*diag);
-                crate::teardown::finish_os_teardown(&os, &tracker).await;
-                return Ok(collect_run_output(&os)?);
-            }
-            Err(e) => return Err(e.into()),
-        };
-        register_main(&os, &init, root_fds, prepared_main)?;
-
-        run_vcpu_loops(&os, &tracker).await?;
-        crate::teardown::finish_os_teardown(&os, &tracker).await;
-
-        Ok(collect_run_output(&os)?)
-    }
 }

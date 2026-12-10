@@ -5,10 +5,37 @@ mod wasm_builders;
 use std::fs;
 use std::sync::Arc;
 
+use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::entropy::{DeterministicEntropy, Entropy};
-use wasmos_vm::WasmOs;
+use wasmos_kernel::vfs::BaseImage;
+use wasmos_vm::{Host, KernelError, OsConfig, RunOutput};
 
 use wasm_builders::{op_call, op_i32, op_i64, op_mem, run_async, WasmMod};
+
+/// Runs `wasm`, installed at `exe`, as the command of a new OS with a 64 MiB limit on `host`,
+/// with `entropy` when given; returns what the run produced and the budget it ran under.
+fn run_exe(
+    host: &Arc<Host>,
+    wasm: &[u8],
+    exe: &str,
+    entropy: Option<Arc<dyn Entropy>>,
+) -> (Result<RunOutput, KernelError>, Arc<MemoryBudget>) {
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file(exe, 0o755, Arc::<[u8]>::from(wasm));
+    let mut cfg =
+        OsConfig { rootfs, argv: vec![exe.to_string()], memory_max: 64 << 20, ..OsConfig::default() };
+    if let Some(entropy) = entropy {
+        cfg.entropy = entropy;
+    }
+    let os = host.create_os(cfg).unwrap_or_else(|e| panic!("create_os({exe}): {e:?}"));
+    let budget = Arc::clone(os.budget());
+    (run_async(os.run()), budget)
+}
+
+/// A new Host with the default configuration and no disk cache.
+fn new_host() -> Arc<Host> {
+    Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")))
+}
 
 fn build_preemptive_thread_test_wasm() -> Vec<u8> {
     let mut m = WasmMod {
@@ -141,16 +168,12 @@ fn build_preemptive_thread_test_wasm() -> Vec<u8> {
 #[test]
 fn executes_preemptive_threads_futex_and_robust_list_in_one_store() {
     let wasm = build_preemptive_thread_test_wasm();
-    let os = WasmOs::new(64 << 20);
-    assert!(os.is_ok());
-    let Ok(os) = os else { return };
-
-    let res = run_async(os.run_command(&wasm, &["/bin/thread_test"], &[], b""));
+    let (res, budget) = run_exe(&new_host(), &wasm, "/bin/thread_test", None);
     assert!(res.is_ok(), "thread_test failed: {res:?}");
     let Ok(out) = res else { return };
     assert_eq!(out.exit_code, 0, "unexpected exit code: {}", out.exit_code);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "OK\n");
-    assert_eq!(os.budget().used(), 0, "all thread + Store memory released");
+    assert_eq!(budget.used(), 0, "all thread + Store memory released");
 }
 
 #[test]
@@ -165,19 +188,16 @@ fn persists_compiled_modules_in_on_disk_cache_across_instances() {
 
     // 1. Cold engine: compiles module and populates on-disk cache.
     {
-        let os = WasmOs::with_cache_dir(64 << 20, Some(&cache_dir));
-        assert!(
-            os.is_ok(),
-            "cold WasmOs::with_cache_dir failed: {:?}",
-            os.err()
-        );
-        let Ok(os) = os else { return };
-        let res = run_async(os.run_command(&wasm, &["/bin/thread_test"], &[], b""));
+        let host = Host::with_cache_dir(Some(&cache_dir));
+        assert!(host.is_ok(), "cold Host::with_cache_dir failed: {:?}", host.err());
+        let Ok(host) = host else { return };
+        let host = Arc::new(host);
+        let (res, _budget) = run_exe(&host, &wasm, "/bin/thread_test", None);
         assert!(res.is_ok(), "cold run failed: {res:?}");
         let Ok(out) = res else { return };
         assert_eq!(out.exit_code, 0);
         assert_eq!(String::from_utf8_lossy(&out.stdout), "OK\n");
-        let stats = os.cache_stats();
+        let stats = host.cache_stats();
         assert_eq!(
             stats,
             Some((0, 1)),
@@ -185,21 +205,18 @@ fn persists_compiled_modules_in_on_disk_cache_across_instances() {
         );
     }
 
-    // 2. Warm engine in a brand-new `WasmOs` instance: hits on-disk cache.
+    // 2. Warm engine in a brand-new `Host`: hits on-disk cache.
     {
-        let os = WasmOs::with_cache_dir(64 << 20, Some(&cache_dir));
-        assert!(
-            os.is_ok(),
-            "warm WasmOs::with_cache_dir failed: {:?}",
-            os.err()
-        );
-        let Ok(os) = os else { return };
-        let res = run_async(os.run_command(&wasm, &["/bin/thread_test"], &[], b""));
+        let host = Host::with_cache_dir(Some(&cache_dir));
+        assert!(host.is_ok(), "warm Host::with_cache_dir failed: {:?}", host.err());
+        let Ok(host) = host else { return };
+        let host = Arc::new(host);
+        let (res, _budget) = run_exe(&host, &wasm, "/bin/thread_test", None);
         assert!(res.is_ok(), "warm run failed: {res:?}");
         let Ok(out) = res else { return };
         assert_eq!(out.exit_code, 0);
         assert_eq!(String::from_utf8_lossy(&out.stdout), "OK\n");
-        let stats = os.cache_stats();
+        let stats = host.cache_stats();
         assert_eq!(
             stats,
             Some((1, 0)),
@@ -347,19 +364,14 @@ fn build_entropy_test_wasm() -> Vec<u8> {
 fn two_boots_return_different_entropy_bytes() {
     let wasm = build_entropy_test_wasm();
 
-    let os1 = WasmOs::new(64 << 20);
-    assert!(os1.is_ok());
-    let Ok(os1) = os1 else { return };
-    let res1 = run_async(os1.run_command(&wasm, &["/bin/entropy_test"], &[], b""));
+    let host1 = new_host();
+    let (res1, budget1) = run_exe(&host1, &wasm, "/bin/entropy_test", None);
     assert!(res1.is_ok(), "boot 1 failed: {res1:?}");
     let Ok(out1) = res1 else { return };
     assert_eq!(out1.exit_code, 0, "boot 1 exited {}", out1.exit_code);
     assert_eq!(out1.stdout.len(), 64, "expected 64 bytes of entropy output");
 
-    let os2 = WasmOs::new(64 << 20);
-    assert!(os2.is_ok());
-    let Ok(os2) = os2 else { return };
-    let res2 = run_async(os2.run_command(&wasm, &["/bin/entropy_test"], &[], b""));
+    let (res2, budget2) = run_exe(&new_host(), &wasm, "/bin/entropy_test", None);
     assert!(res2.is_ok(), "boot 2 failed: {res2:?}");
     let Ok(out2) = res2 else { return };
     assert_eq!(out2.exit_code, 0, "boot 2 exited {}", out2.exit_code);
@@ -386,9 +398,9 @@ fn two_boots_return_different_entropy_bytes() {
         "/dev/random must differ across boots"
     );
 
-    // Two consecutive boots on the same WasmOs instance must also differ.
-    let res3 = run_async(os1.run_command(&wasm, &["/bin/entropy_test"], &[], b""));
-    assert!(res3.is_ok(), "second boot on os1 failed: {res3:?}");
+    // Two consecutive boots on the same Host must also differ.
+    let (res3, budget3) = run_exe(&host1, &wasm, "/bin/entropy_test", None);
+    assert!(res3.is_ok(), "second boot on host1 failed: {res3:?}");
     let Ok(out3) = res3 else { return };
     assert_eq!(out3.exit_code, 0);
     assert_eq!(out3.stdout.len(), 64);
@@ -396,8 +408,9 @@ fn two_boots_return_different_entropy_bytes() {
     assert_ne!(out1.stdout.get(16..32), out3.stdout.get(16..32));
     assert_ne!(out1.stdout.get(32..48), out3.stdout.get(32..48));
     assert_ne!(out1.stdout.get(48..64), out3.stdout.get(48..64));
-    assert_eq!(os1.budget().used(), 0);
-    assert_eq!(os2.budget().used(), 0);
+    assert_eq!(budget1.used(), 0);
+    assert_eq!(budget2.used(), 0);
+    assert_eq!(budget3.used(), 0);
 }
 
 #[test]
@@ -422,11 +435,8 @@ fn deterministic_entropy_provider_pins_guest_randomness() {
         )
     );
 
-    let os1 =
-        WasmOs::new(64 << 20).map(|o| o.with_entropy(Arc::new(DeterministicEntropy::new(seed))));
-    assert!(os1.is_ok());
-    let Ok(os1) = os1 else { return };
-    let res1 = run_async(os1.run_command(&wasm, &["/bin/entropy_test"], &[], b""));
+    let seeded = || Some(Arc::new(DeterministicEntropy::new(seed)) as Arc<dyn Entropy>);
+    let (res1, budget1) = run_exe(&new_host(), &wasm, "/bin/entropy_test", seeded());
     assert!(res1.is_ok(), "deterministic boot 1 failed: {res1:?}");
     let Ok(out1) = res1 else { return };
     assert_eq!(out1.exit_code, 0, "boot 1 exited {}", out1.exit_code);
@@ -436,11 +446,7 @@ fn deterministic_entropy_provider_pins_guest_randomness() {
         "AT_RANDOM, getrandom, /dev/urandom, and /dev/random must consume the deterministic stream in order"
     );
 
-    let os2 =
-        WasmOs::new(64 << 20).map(|o| o.with_entropy(Arc::new(DeterministicEntropy::new(seed))));
-    assert!(os2.is_ok());
-    let Ok(os2) = os2 else { return };
-    let res2 = run_async(os2.run_command(&wasm, &["/bin/entropy_test"], &[], b""));
+    let (res2, budget2) = run_exe(&new_host(), &wasm, "/bin/entropy_test", seeded());
     assert!(res2.is_ok(), "deterministic boot 2 failed: {res2:?}");
     let Ok(out2) = res2 else { return };
     assert_eq!(out2.exit_code, 0);
@@ -448,6 +454,6 @@ fn deterministic_entropy_provider_pins_guest_randomness() {
         out2.stdout, out1.stdout,
         "two boots with the same deterministic seed must produce identical bytes"
     );
-    assert_eq!(os1.budget().used(), 0);
-    assert_eq!(os2.budget().used(), 0);
+    assert_eq!(budget1.used(), 0);
+    assert_eq!(budget2.used(), 0);
 }

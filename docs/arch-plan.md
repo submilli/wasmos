@@ -35,7 +35,7 @@ M0 is mostly toolchain and pipeline work in `T` and `P`. It can run in parallel 
 
 ## Status board
 
-Last updated: 2026-12-09. This is the only place status is recorded.
+Last updated: 2026-12-10. This is the only place status is recorded.
 
 | Status | Meaning |
 |---|---|
@@ -199,14 +199,14 @@ Last updated: 2026-12-09. This is the only place status is recorded.
 
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
-| M7-01 | OS API | M | Fable 5.2 | M2-03 | `ready` |
-| M7-02 | Outcomes | S | Opus 5.5 | M7-01 | `waiting` |
-| M7-03 | Clock and entropy providers | S | Opus 5.5 | M7-01 | `waiting` |
+| M7-01 | OS API | M | Fable 5.2 | M2-03 | `done` |
+| M7-02 | Outcomes | S | Opus 5.5 | M7-01 | `ready` |
+| M7-03 | Clock and entropy providers | S | Opus 5.5 | M7-01 | `ready` |
 | M7-04 | `HostFs` on capability handles | L | Fable 5.2 | M6-04 | `ready` |
 | M7-05 | `HostNet` and policy | L | Fable 5.2 | M2-05 | `ready` |
-| M7-06 | Console | M | Opus 5.5 | M7-01 | `waiting` |
+| M7-06 | Console | M | Opus 5.5 | M7-01 | `ready` |
 | M7-07 | Limits and budget audit | L | Fable 5.2 | M3-05 | `ready` |
-| M7-08 | Init and shutdown | S | Opus 5.5 | M7-01 | `waiting` |
+| M7-08 | Init and shutdown | S | Opus 5.5 | M7-01 | `ready` |
 | M7-09 | System information | S | Opus 5.5 | M3-05, M2-08 | `ready` |
 | M7-10 | Authority lint | S | Opus 5.5 | M7-04, M7-05 | `waiting` |
 
@@ -214,7 +214,7 @@ Last updated: 2026-12-09. This is the only place status is recorded.
 
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
-| M8-01 | The Host object | M | Opus 5.5 | M7-01 | `waiting` |
+| M8-01 | The Host object | M | Opus 5.5 | M7-01 | `ready` |
 | M8-02 | Multi-OS tests | M | Opus 5.5 | M8-01 | `waiting` |
 | M8-03 | Failure containment | M | Fable 5.2 | M8-01 | `waiting` |
 | M8-04 | Admission and host limits | M | Opus 5.5 | M8-01 | `waiting` |
@@ -1706,6 +1706,19 @@ Goal: arch §12.
 Repo: K · Depends: M2-03 · Model: Fable 5.2
 - **Do:** `OsConfig`, `Os`, `OsHandle` and the lifecycle states. Replace the fifteen-argument run function.
 - **Done when:** the CLI and the tests use only this API.
+- **Outcome (2026-12-10):**
+  - **The API (`crates/vm/src/{os.rs,os_config.rs,os_handle.rs}`; `docs/arch.md` §12.2):** `Host::create_os(OsConfig) -> Os` checks the configuration and builds the kernel state with no process in it; `Os::start().await -> OsHandle` mounts the host directories, finds the command, loads the main process and hands the OS to the Host's worker pool; `OsHandle::wait().await` returns what the run produced. `Os::run()` is the two in one call and `Os::inspect()` loads the command without running it (it replaces `inspect_image_executable`). `OsConfig` is one struct with public fields and a `Default`: `rootfs`, `mounts`, `argv`, `env`, `cwd`, `init`, `vcpus`, `memory_max`, `oom_policy`, `max_vmas`, `pids_max`, `slice_ticks`, `store_limits`, `net`, `host_net`, `host_fs`, `clock`, `entropy`, and `console` (`Console`: `tty`, `raw`, `winsize`, `stdin`, and the input and output channels). `OsState` is `Created`, `Running`, `ShuttingDown`, `Ended` (`Os::state`).
+  - **What is gone:** the `WasmOs` factory with its builder methods, `VmRunConfig`, `run_vm`, `run_command`, `run_registered`, `active_os`, `SessionInit` and `run_module_with_vfs` (the run function this issue names), `OsShutdownGuard`, and `os_options.rs`.
+  - **The binary registry is gone too** (`register_binary`, `register_multicall_binary`, `Os::bins`, `KernelState::bin_bytes`, and the lookup in `syscall/spawn_async.rs` and `linker.rs`). It was a second way to name an executable, next to the filesystem, that only tests used. An executable is a file in the rootfs; what registering bought, one compilation for many runs, is the Host's module cache.
+  - **Boot uses the OS's own filesystem.** The command used to be found in a throwaway copy of the VFS before the OS existed; `start` now resolves it in the namespace the OS runs in, after its mounts are in place, on the blocking pool when there are host mounts. The built-in init and the root descriptors are installed there too, and `boot_instant` is taken at `start`, so uptime counts from the start, not from `create_os`.
+  - **The run belongs to a supervisor task on the worker pool** (`os_handle.rs`), not to the future of whoever started it: it runs the vCPU loops, tears the OS down and leaves the output for `wait`. The handle owns that task. Dropping the handle or the future of `wait` kills the OS and returns only once its threads have stopped and every process's Store and mappings are released, which is what `OsShutdownGuard` did for a dropped `run_vm` future. Starting and waiting need no Tokio runtime of the caller's.
+  - **Where errors come from:** a configuration that cannot be (0 or too many vCPUs, `pids_max` 0, a slice out of range) is refused by `create_os`; a command that cannot be found or loaded by `start`; `wait` can only fail with a kernel bug.
+  - **CLI (`crates/cli/src/{commands.rs,host_signals.rs,inspect.rs}`):** `wasmos run` builds an `OsConfig` and calls `create_os`, `start`, `wait`. Host signals go to the OS through the handle (`SignalProxy`, attached after `start`); a signal that arrives while there is no OS ends the CLI with `128 + sig`, as the default action would. The warning about the host's mapping limit is the free function `host_mapping_shortfall`.
+  - **Tests:** all 119 targets in `crates/vm/tests` and the crate's unit tests use the API, through a few helpers in `tests/support/run.rs` (`wasm_config`, `run_os`, `start_os`, `LeakCheck`). `run_os` asserts after every run that the budget is at zero and the `Os` is gone, so most tests now check for leaks where before only some did. A test double the OS owns (an entropy source, a host filesystem) that looks at its OS gets it from `tests/support/os_slot.rs`, bound after `start`.
+  - **One check was lost:** `os_kernel_lock.rs` used to see that the kernel lock is free when the loader asks for `AT_RANDOM`. That call happens inside `start`, before a test can hold the OS, so it is recorded as not observed. The two handler observations (lock held) stand.
+  - **Found, not fixed:** `process_vms_sched_churn.rs::dynamic_process_spawns_surpass_single_store_10k_instance_limit_in_tight_budget` tests nothing, and did not before this change: every `SYS_spawn` in its loop returns `EINVAL`, and its error check is `i64.lt_u` against 0, which is never true.
+  - **Left to their own issues:** the outcome type and exit codes (M7-02; `wait` still returns `RunOutput`, and a bad configuration is still reported as `GuestFault::InvalidBinary`), the console streams (M7-06; `Console` carries today's unbounded channels), shutdown with a grace period (M7-08; the handle can signal or be dropped), `HostConfig` and the OS registry (M8-01).
+  - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings`, and the same for `crates/wpkg` and `fuzz`; `cargo test --workspace --all-targets` (1,162 passed, 0 failed, 4 ignored); the `wpkg` and `fuzz` tests; `scripts/check-fixtures.py`; `tests/conformance/runner.py` (45 passed, 0 failed).
 
 ### M7-02 · Outcomes `S`
 Repo: K · Depends: M7-01 · Model: Opus 5.5

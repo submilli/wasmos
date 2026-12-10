@@ -10,16 +10,14 @@ use wasmos_abi::linux::POLLIN;
 use wasmos_abi::signal::{SIGCONT, SIGSTOP};
 use wasmos_abi::wire::Timespec;
 use wasmos_kernel::event::WaitQueue;
-use wasmos_kernel::net::NetworkConfig;
 use wasmos_kernel::sched::ProcRunState;
-use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::BaseImage;
 
 use super::VmRunState;
-use crate::error::{OsOutcome, VmInputEvent, VmRunConfig};
+use crate::error::{OsOutcome, VmInputEvent};
 use crate::host::Host;
 use crate::module_cache::DEFAULT_MODULE_CACHE_BYTES;
-use crate::os::WasmOs;
+use crate::os_config::{Console, OsConfig};
 
 fn encode_uleb(out: &mut Vec<u8>, mut v: u64) {
     loop {
@@ -225,42 +223,34 @@ fn embedder_sigstop_on_parked_timer_child_wakes_vcpus_into_deadlock_immediately(
         Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, 1 << 30, 2)
             .unwrap_or_else(|e| panic!("{e}")),
     );
-    let wasm_os = Arc::new(WasmOs::with_host(host, 32 << 20).with_vcpus(2));
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
+    let cfg = OsConfig {
+        rootfs: base,
         argv: vec!["/bin/pid1".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+        memory_max: 32 << 20,
+        vcpus: 2,
+        ..OsConfig::default()
     };
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap_or_else(|e| panic!("{e}"));
-    let obs_os = Arc::clone(&wasm_os);
     let out = rt.block_on(async {
         tokio::time::timeout(Duration::from_secs(3), async {
+            let handle = host
+                .create_os(cfg)
+                .unwrap_or_else(|e| panic!("create_os: {e}"))
+                .start()
+                .await
+                .unwrap_or_else(|e| panic!("start: {e}"));
+            let os = Arc::clone(handle.os());
             let stopper = tokio::spawn(async move {
-                let os = loop {
-                    if let Some(os) = obs_os.active_os() {
-                        if os.parked_vcpu_count() == 2 && os.parked_vm_pids() == vec![1, 2] {
-                            break os;
-                        }
-                    }
+                while !(os.parked_vcpu_count() == 2 && os.parked_vm_pids() == vec![1, 2]) {
                     tokio::time::sleep(Duration::from_millis(2)).await;
-                };
+                }
                 assert!(matches!(os.send_signal_to_pid(2, SIGSTOP), Ok(true)));
             });
-            let res = wasm_os
-                .run_vm(cfg, None, None)
-                .await
-                .unwrap_or_else(|e| panic!("run_vm: {e}"));
+            let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
             stopper.await.unwrap_or_else(|e| panic!("stopper: {e}"));
             res
         })
@@ -333,36 +323,32 @@ fn os_run_queue_maintains_partition_invariants_under_four_thread_contention() {
         Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, 1 << 30, 2)
             .unwrap_or_else(|e| panic!("{e}")),
     );
-    let wasm_os = Arc::new(WasmOs::with_host(host, 64 << 20).with_vcpus(1));
     let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
+    let cfg = OsConfig {
+        rootfs: base,
         argv: vec!["/bin/pid1".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+        memory_max: 64 << 20,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap_or_else(|e| panic!("{e}"));
-    let obs_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let (out, budget) = rt.block_on(async {
+        let handle = host
+            .create_os(cfg)
+            .unwrap_or_else(|e| panic!("create_os: {e}"))
+            .start()
+            .await
+            .unwrap_or_else(|e| panic!("start: {e}"));
+        let os = Arc::clone(handle.os());
+        let budget = Arc::clone(handle.budget());
         let exerciser = tokio::task::spawn_blocking(move || {
-            let os = loop {
-                if let Some(os) = obs_os.active_os() {
-                    if os.parked_vcpu_count() == 1 && os.parked_vm_pids() == vec![1, 2, 3, 4] {
-                        break os;
-                    }
-                }
+            while !(os.parked_vcpu_count() == 1 && os.parked_vm_pids() == vec![1, 2, 3, 4]) {
                 std::thread::sleep(Duration::from_millis(2));
-            };
+            }
 
             // Detach PIDs 2, 3, 4 from `tty_wq` onto dedicated `WaitQueue`s so the parked vCPU
             // stays parked only when we release `notify`, while 4 OS threads contend directly on
@@ -481,15 +467,12 @@ fn os_run_queue_maintains_partition_invariants_under_four_thread_contention() {
             let _ = in_tx.send(VmInputEvent::Input(b"abcdef\n".to_vec()));
             let _ = in_tx.send(VmInputEvent::Eof);
         });
-        let res = wasm_os
-            .run_vm(cfg, Some(in_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
         exerciser.await.unwrap_or_else(|e| panic!("exerciser: {e}"));
-        res
+        (res, budget)
     });
     assert_eq!(out.exit_code, 0);
-    assert_eq!(wasm_os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[path = "run_queue_stop_tests.rs"]

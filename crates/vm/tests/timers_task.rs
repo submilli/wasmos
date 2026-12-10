@@ -9,7 +9,10 @@ mod support;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use support::{Arg, BaseImage, NetworkConfig, VmInputEvent, VmRunConfig, WasmOs, WasmProg, WinSize};
+use support::{
+    Arg, BaseImage, Console, LeakCheck, OsConfig, VmInputEvent, WasmProg, new_host, run_os,
+    start_os, strs, test_runtime,
+};
 use tokio::sync::mpsc;
 use wasmos_kernel::clock::{Clock, FakeClock};
 use wasmos_kernel::signal::{SIGCONT, SIGKILL, SIGSTOP};
@@ -124,46 +127,32 @@ fn timer_task_rearms_earlier_deadlines_and_wakes_all_timeout_syscalls_in_order_w
     base.insert_file("/bin/d", 0o755, build_futex_timeout_writer(20, b"D"));
 
     let fake_clock = Arc::new(FakeClock::new(1_800_000_000));
-    let wasm_os = Arc::new(
-        WasmOs::new(64 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs::new: {e}"))
-            .with_vcpus(2)
-            .with_clock(Arc::clone(&fake_clock) as Arc<dyn Clock>),
-    );
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/parent".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/parent"]),
+        memory_max: 64 << 20,
+        vcpus: 2,
+        clock: Arc::clone(&fake_clock) as Arc<dyn Clock>,
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("rt: {e}"));
-    let obs_os = Arc::clone(&wasm_os);
     let obs_clk = Arc::clone(&fake_clock);
     let t_start = Instant::now();
-    let out = rt.block_on(async {
+    let (out, leak) = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let leak = LeakCheck::of(&handle);
+        let os = Arc::clone(handle.os());
         let driver = tokio::spawn(async move {
-            let os = loop {
-                if let Some(os) = obs_os.active_os() {
-                    let armed = os
-                        .lock_kernel()
-                        .map(|k| k.timers.len() == 4)
-                        .unwrap_or(false);
-                    if armed && os.parked_vm_pids().len() == 5 {
-                        break os;
-                    }
+            loop {
+                let armed = os
+                    .lock_kernel()
+                    .map(|k| k.timers.len() == 4)
+                    .unwrap_or(false);
+                if armed && os.parked_vm_pids().len() == 5 {
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
-            };
+            }
 
             for (step_secs, expected_remaining) in [(10, 3_usize), (10, 2), (10, 1), (30, 0)] {
                 obs_clk.advance(Duration::from_secs(step_secs));
@@ -179,12 +168,9 @@ fn timer_task_rearms_earlier_deadlines_and_wakes_all_timeout_syscalls_in_order_w
                 }
             }
         });
-        let res = wasm_os
-            .run_vm(cfg, None, None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
-        res
+        (res, leak)
     });
 
     assert_eq!(out.exit_code, 0);
@@ -194,8 +180,7 @@ fn timer_task_rearms_earlier_deadlines_and_wakes_all_timeout_syscalls_in_order_w
         "60s of virtual timers under FakeClock must complete in milliseconds, took {:?}",
         t_start.elapsed()
     );
-    assert!(wasm_os.active_os().is_none());
-    assert_eq!(wasm_os.budget().used(), 0);
+    leak.assert_released();
 }
 
 #[test]
@@ -244,32 +229,20 @@ fn host_clock_timer_task_wakes_sleeper_while_vcpu_is_saturated_with_cpu_bound_sp
     base.insert_file("/bin/spin", 0o755, spinner_wasm);
     base.insert_file("/bin/sleep", 0o755, sleeper_wasm);
 
-    let wasm_os = WasmOs::new(64 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs::new: {e}"))
-        .with_vcpus(1);
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/parent".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/parent"]),
+        memory_max: 64 << 20,
+        vcpus: 1,
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("rt: {e}"));
-    let out = rt
-        .block_on(wasm_os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("run_vm: {e}"));
+    // `run_os` also asserts that the OS's budget is back to 0.
+    let out = test_runtime()
+        .block_on(run_os(&new_host(), cfg))
+        .unwrap_or_else(|e| panic!("run: {e}"));
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout, b"WAKE");
-    assert_eq!(wasm_os.budget().used(), 0);
 }
 
 #[test]
@@ -279,72 +252,58 @@ fn stopped_process_timer_wakes_immediately_when_sigcont_resumes_through_timer_ta
     base.insert_file("/bin/sleeper", 0o755, build_nanosleep_writer(30, 0, b"OK"));
 
     let fake_clock = Arc::new(FakeClock::new(1_800_000_000));
-    let wasm_os = Arc::new(
-        WasmOs::new(64 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs::new: {e}"))
-            .with_clock(Arc::clone(&fake_clock) as Arc<dyn Clock>),
-    );
     let (_in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/parent".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/parent"]),
+        memory_max: 64 << 20,
+        clock: Arc::clone(&fake_clock) as Arc<dyn Clock>,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("rt: {e}"));
-    let obs_os = Arc::clone(&wasm_os);
     let obs_clk = Arc::clone(&fake_clock);
-    let out = rt.block_on(async {
+    let (out, leak) = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let leak = LeakCheck::of(&handle);
+        let os = Arc::clone(handle.os());
         let driver = tokio::spawn(async move {
             let t0 = Instant::now();
-            let os = loop {
-                if let Some(os) = obs_os.active_os() {
-                    let (tlen, procs) = os
-                        .lock_kernel()
-                        .map(|k| (k.timers.len(), k.processes.keys().copied().collect::<Vec<_>>()))
-                        .unwrap_or((999, Vec::new()));
-                    if tlen == 1 && os.parked_vm_pids() == vec![1, 2] {
-                        break os;
-                    }
-                    assert!(
-                        t0.elapsed() < Duration::from_secs(2),
-                        "timed out waiting for sleeper: tlen={tlen}, procs={procs:?}, parked={:?}, queued={:?}, running={:?}",
-                        os.parked_vm_pids(),
-                        os.queued_vm_pids(),
-                        os.running_vm_pids()
-                    );
+            loop {
+                let (tlen, procs) = os
+                    .lock_kernel()
+                    .map(|k| (k.timers.len(), k.processes.keys().copied().collect::<Vec<_>>()))
+                    .unwrap_or((999, Vec::new()));
+                if tlen == 1 && os.parked_vm_pids() == vec![1, 2] {
+                    break;
                 }
+                assert!(
+                    t0.elapsed() < Duration::from_secs(2),
+                    "timed out waiting for sleeper: tlen={tlen}, procs={procs:?}, parked={:?}, queued={:?}, running={:?}",
+                    os.parked_vm_pids(),
+                    os.queued_vm_pids(),
+                    os.running_vm_pids()
+                );
                 tokio::time::sleep(Duration::from_millis(1)).await;
-            };
+            }
             assert!(os.send_signal_to_pid(2, SIGSTOP).unwrap_or(false));
             obs_clk.advance(Duration::from_secs(35));
             tokio::time::sleep(Duration::from_millis(10)).await;
             assert_eq!(os.vm_run_state(2), Some(VmRunState::Parked));
             assert!(os.send_signal_to_pid(2, SIGCONT).unwrap_or(false));
         });
-        let res = tokio::time::timeout(Duration::from_secs(3), wasm_os.run_vm(cfg, Some(in_rx), None))
+        let res = tokio::time::timeout(Duration::from_secs(3), handle.wait())
             .await
-            .unwrap_or_else(|_| panic!("run_vm timed out"))
-            .unwrap_or_else(|e| panic!("run_vm: {e}"));
+            .unwrap_or_else(|_| panic!("OS run timed out"))
+            .unwrap_or_else(|e| panic!("wait: {e}"));
         tokio::time::timeout(Duration::from_secs(1), driver)
             .await
-            .unwrap_or_else(|_| panic!("driver timed out after run_vm returned: {res:?}"))
+            .unwrap_or_else(|_| panic!("driver timed out after the OS ended: {res:?}"))
             .unwrap_or_else(|e| panic!("driver: {e}"));
-        res
+        (res, leak)
     });
 
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout, b"OK");
-    assert!(wasm_os.active_os().is_none());
-    assert_eq!(wasm_os.budget().used(), 0);
+    leak.assert_released();
 }

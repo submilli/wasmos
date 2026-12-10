@@ -39,7 +39,6 @@ pub(crate) fn test_kernel_state() -> KernelState {
         tty_wq: WaitQueue::new(),
         ptys: Default::default(),
         net: NetSubsystem::new(NetworkConfig::default(), Arc::clone(&budget), net_wakes),
-        bin_bytes: BTreeMap::new(),
         current_pid: 1,
         current_tid: 1,
         next_pid: 2,

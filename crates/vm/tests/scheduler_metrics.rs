@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, DeterministicEntropy, NetworkConfig, VmInputEvent, VmRunConfig, WasmOs,
-    WasmProg, WinSize, linux,
+    Arg, BaseImage, Console, DeterministicEntropy, OsConfig, OsSlot, VmInputEvent, WasmProg, linux,
+    new_host, run_os, start_os, strs, test_runtime, wasm_config,
 };
 use tokio::sync::mpsc;
 use wasmos_abi::Errno;
@@ -25,9 +25,10 @@ fn fixture_bin(rel: &str) -> PathBuf {
         .join(rel)
 }
 
+/// Entropy that takes a live `scheduler_metrics()` snapshot of its OS on every 24-byte request.
 struct MetricsProbeEntropy {
     inner: DeterministicEntropy,
-    wasm_os: Mutex<Option<Arc<WasmOs>>>,
+    os: OsSlot,
     snapshots: Mutex<Vec<SchedulerMetrics>>,
 }
 
@@ -35,15 +36,9 @@ impl MetricsProbeEntropy {
     fn new(seed: u64) -> Arc<Self> {
         Arc::new(Self {
             inner: DeterministicEntropy::new(seed),
-            wasm_os: Mutex::new(None),
+            os: OsSlot::new(),
             snapshots: Mutex::new(Vec::new()),
         })
-    }
-
-    fn bind(&self, wasm_os: &Arc<WasmOs>) {
-        if let Ok(mut g) = self.wasm_os.lock() {
-            *g = Some(Arc::clone(wasm_os));
-        }
     }
 
     fn snapshots(&self) -> Vec<SchedulerMetrics> {
@@ -57,12 +52,7 @@ impl MetricsProbeEntropy {
 impl Entropy for MetricsProbeEntropy {
     fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), Errno> {
         if dest.len() == 24 {
-            if let Some(os) = self
-                .wasm_os
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().and_then(|w| w.active_os()))
-            {
+            if let Some(os) = self.os.get() {
                 let snap = os.scheduler_metrics();
                 if let Ok(mut s) = self.snapshots.lock() {
                     s.push(snap);
@@ -144,23 +134,26 @@ fn os_handle_reports_live_run_queue_depth_and_process_context_switches() {
     p.drop_top();
 
     let probe = MetricsProbeEntropy::new(0x1122_3344);
-    let mut wasm_os = WasmOs::new(32 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs: {e}"))
-        .with_vcpus(1)
-        .with_entropy(Arc::clone(&probe) as Arc<dyn Entropy>);
-    let _ = wasm_os.register_binary("/bin/child_a", &child_a).unwrap_or_else(|e| panic!("{e}"));
-    let _ = wasm_os.register_binary("/bin/child_b", &child_b).unwrap_or_else(|e| panic!("{e}"));
-    let _ = wasm_os.register_binary("/bin/parent", &p.finish()).unwrap_or_else(|e| panic!("{e}"));
-    let wasm_os = Arc::new(wasm_os);
-    probe.bind(&wasm_os);
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file("/bin/child_a", 0o755, child_a);
+    rootfs.insert_file("/bin/child_b", 0o755, child_b);
+    rootfs.insert_file("/bin/parent", 0o755, p.finish());
+    let cfg = OsConfig {
+        rootfs,
+        argv: strs(&["/bin/parent"]),
+        memory_max: 32 << 20,
+        vcpus: 1,
+        entropy: Arc::clone(&probe) as Arc<dyn Entropy>,
+        ..OsConfig::default()
+    };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("rt: {e}"));
-    let out = rt
-        .block_on(wasm_os.run_registered("/bin/parent", &["/bin/parent"], &[], &[]))
-        .unwrap_or_else(|e| panic!("run_registered: {e}"));
+    let (out, budget) = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        probe.os.bind(handle.os());
+        let budget = Arc::clone(handle.budget());
+        let out = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        (out, budget)
+    });
 
     assert_eq!(out.outcome, OsOutcome::Exited(0));
     let snaps = probe.snapshots();
@@ -199,7 +192,7 @@ fn os_handle_reports_live_run_queue_depth_and_process_context_switches() {
     assert!(final_m.kernel_lock_acquisitions >= live.kernel_lock_acquisitions);
     assert!(final_m.kernel_lock_hold_total >= live.kernel_lock_hold_total);
     assert!(final_m.avg_kernel_lock_hold() > Duration::ZERO);
-    assert_eq!(wasm_os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -230,44 +223,32 @@ fn os_handle_records_kernel_lock_wait_and_hold_times_under_contention() {
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/contend", 0o755, app.finish());
-    let wasm_os = Arc::new(
-        WasmOs::new(32 << 20)
-            .unwrap_or_else(|e| panic!("{e}"))
-            .with_vcpus(1),
-    );
     let (tx, rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/contend".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/contend"]),
+        memory_max: 32 << 20,
+        vcpus: 1,
+        console: Console { tty: true, raw: true, input: Some(rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("rt: {e}"));
-    let obs = Arc::clone(&wasm_os);
+    let rt = test_runtime();
     let hold_dur = Duration::from_millis(12);
-    let (live_after_contention, out) = rt.block_on(async {
+    let (live_after_contention, out, budget) = rt.block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let os = Arc::clone(handle.os());
         let driver = tokio::spawn(async move {
-            let os = loop {
-                if let Some(os) = obs.active_os() {
-                    let on_tty = os
-                        .lock_kernel()
-                        .is_ok_and(|k| k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq)));
-                    if on_tty && os.vm_run_state(1) == Some(VmRunState::Parked) {
-                        break os;
-                    }
+            loop {
+                let on_tty = os
+                    .lock_kernel()
+                    .is_ok_and(|k| k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq)));
+                if on_tty && os.vm_run_state(1) == Some(VmRunState::Parked) {
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
-            };
+            }
 
             // Wake the guest and immediately hold `os.lock_kernel()` on a blocking thread for
             // `hold_dur` so the vCPU worker thread blocks waiting on the kernel mutex.
@@ -288,12 +269,9 @@ fn os_handle_records_kernel_lock_wait_and_hold_times_under_contention() {
             snap
         });
 
-        let res = wasm_os
-            .run_vm(cfg, Some(rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
         let snap = driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
-        (snap, res)
+        (snap, res, budget)
     });
 
     assert_eq!(out.outcome, OsOutcome::Exited(0));
@@ -316,20 +294,20 @@ fn os_handle_records_kernel_lock_wait_and_hold_times_under_contention() {
     assert!(m.kernel_lock_wait_max > Duration::ZERO);
     assert!(m.avg_contended_lock_wait() > Duration::ZERO);
     assert!(live_after_contention.kernel_lock_hold_max >= Duration::from_millis(10));
-    assert_eq!(wasm_os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[tokio::test]
 async fn multi_threaded_single_process_records_thread_switches_without_process_switches() {
     let bin = fs::read(fixture_bin("threads/threads_lifecycle.wasm"))
         .unwrap_or_else(|e| panic!("read threads_lifecycle.wasm: {e}"));
-    let os = WasmOs::new(64 << 20)
-        .unwrap_or_else(|e| panic!("{e}"))
-        .with_vcpus(1);
-    let out = os
-        .run_command(&bin, &["/bin/threads_lifecycle"], &[], &[])
-        .await
-        .unwrap_or_else(|e| panic!("run_command: {e}"));
+    let cfg = OsConfig {
+        memory_max: 64 << 20,
+        vcpus: 1,
+        ..wasm_config(&bin, &["/bin/threads_lifecycle"], &[], &[])
+    };
+    // `run_os` also asserts that the OS's memory budget is back to 0 once it has ended.
+    let out = run_os(&new_host(), cfg).await.unwrap_or_else(|e| panic!("run: {e}"));
     assert_eq!(out.outcome, OsOutcome::Exited(0));
 
     let m = out.scheduler_metrics;
@@ -344,5 +322,4 @@ async fn multi_threaded_single_process_records_thread_switches_without_process_s
     );
     assert!(m.kernel_lock_acquisitions > 0);
     assert!(m.kernel_lock_hold_total > Duration::ZERO);
-    assert_eq!(os.budget().used(), 0);
 }

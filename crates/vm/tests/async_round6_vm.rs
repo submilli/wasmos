@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
 
 use support::{
-    Arg, BaseImage, BindMount, Errno, NetworkConfig, VmRunConfig, WasmOs, WasmProg, WinSize, linux,
+    Arg, BaseImage, BindMount, Console, Errno, OsConfig, WasmProg, linux, new_host, start_os, strs,
 };
 
 struct Gate {
@@ -251,35 +251,40 @@ async fn sigkill_during_multichunk_munmap_persists_all_dirty_chunks_before_wait4
     d.write_stdout(rbuf, 16);
     let driver_wasm = d.finish();
 
-    let mut os = WasmOs::new(64 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs: {e}"))
-        .with_vcpus(2)
-        .with_host_fs(Arc::clone(&fs) as _);
-    let _ = os.register_binary("/bin/child", &child_wasm).unwrap_or_else(|e| panic!("{e}"));
-    let _ = os.register_binary("/bin/driver", &driver_wasm).unwrap_or_else(|e| panic!("{e}"));
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file("/bin/child", 0o755, child_wasm);
+    rootfs.insert_file("/bin/driver", 0o755, driver_wasm);
 
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-    let cfg = VmRunConfig {
-        base_image: BaseImage::new(),
-        binds: vec![BindMount {
+    let cfg = OsConfig {
+        rootfs,
+        mounts: vec![BindMount {
             guest_prefix: "/mnt".to_string(),
             host_root: PathBuf::from("/mock"),
             read_only: false,
         }],
-        argv: vec!["/bin/driver".to_string()],
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+        argv: strs(&["/bin/driver"]),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 64 << 20,
+        vcpus: 2,
+        host_fs: Arc::clone(&fs) as _,
+        console: Console {
+            tty: true,
+            raw: true,
+            input: Some(in_rx),
+            output: Some(out_tx),
+            ..Console::default()
+        },
+        ..OsConfig::default()
     };
 
+    let host = new_host();
     let run_fut = tokio::spawn(async move {
-        let out = os.run_vm(cfg, Some(in_rx), Some(out_tx)).await;
-        (out, os.budget().used())
+        let handle = start_os(&host, cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let out = handle.wait().await;
+        (out, budget.used())
     });
     while !gate.entered.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -309,7 +314,7 @@ async fn sigkill_during_multichunk_munmap_persists_all_dirty_chunks_before_wait4
     assert_eq!(got, b"CHUNK1!!CHUNK2!!");
 
     let (run_res, used_after) = run_fut.await.unwrap_or_else(|e| panic!("join: {e}"));
-    let run_out = run_res.unwrap_or_else(|e| panic!("run_vm: {e}"));
+    let run_out = run_res.unwrap_or_else(|e| panic!("wait: {e}"));
     assert_eq!(run_out.exit_code, 0);
     assert_eq!(used_after, 0);
 }
@@ -380,36 +385,41 @@ async fn sigkill_during_execve_old_vm_flush_waits_for_writeback_before_wait4_ret
     d.write_stdout(rbuf, 8);
     let driver_wasm = d.finish();
 
-    let mut os = WasmOs::new(64 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs: {e}"))
-        .with_vcpus(2)
-        .with_host_fs(Arc::clone(&fs) as _);
-    let _ = os.register_binary("/bin/after", &after_wasm).unwrap_or_else(|e| panic!("{e}"));
-    let _ = os.register_binary("/bin/before", &before_wasm).unwrap_or_else(|e| panic!("{e}"));
-    let _ = os.register_binary("/bin/driver", &driver_wasm).unwrap_or_else(|e| panic!("{e}"));
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file("/bin/after", 0o755, after_wasm);
+    rootfs.insert_file("/bin/before", 0o755, before_wasm);
+    rootfs.insert_file("/bin/driver", 0o755, driver_wasm);
 
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-    let cfg = VmRunConfig {
-        base_image: BaseImage::new(),
-        binds: vec![BindMount {
+    let cfg = OsConfig {
+        rootfs,
+        mounts: vec![BindMount {
             guest_prefix: "/mnt".to_string(),
             host_root: PathBuf::from("/mock"),
             read_only: false,
         }],
-        argv: vec!["/bin/driver".to_string()],
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+        argv: strs(&["/bin/driver"]),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 64 << 20,
+        vcpus: 2,
+        host_fs: Arc::clone(&fs) as _,
+        console: Console {
+            tty: true,
+            raw: true,
+            input: Some(in_rx),
+            output: Some(out_tx),
+            ..Console::default()
+        },
+        ..OsConfig::default()
     };
 
+    let host = new_host();
     let run_fut = tokio::spawn(async move {
-        let out = os.run_vm(cfg, Some(in_rx), Some(out_tx)).await;
-        (out, os.budget().used())
+        let handle = start_os(&host, cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let out = handle.wait().await;
+        (out, budget.used())
     });
     while !gate.entered.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -442,7 +452,7 @@ async fn sigkill_during_execve_old_vm_flush_waits_for_writeback_before_wait4_ret
     );
 
     let (run_res, used_after) = run_fut.await.unwrap_or_else(|e| panic!("join: {e}"));
-    let run_out = run_res.unwrap_or_else(|e| panic!("run_vm: {e}"));
+    let run_out = run_res.unwrap_or_else(|e| panic!("wait: {e}"));
     assert_eq!(run_out.exit_code, 0);
     assert_eq!(used_after, 0);
 }

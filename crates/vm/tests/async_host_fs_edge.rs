@@ -17,8 +17,8 @@ use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
 use wasmos_vm::Host;
 
 use support::{
-    Arg, BaseImage, BindMount, Errno, NetworkConfig, VmInputEvent, VmRunConfig, WasmOs, WasmProg,
-    WinSize, linux, push_sleb, push_uleb,
+    Arg, BaseImage, BindMount, Console, Errno, OsConfig, VmInputEvent, WasmProg, linux, push_sleb,
+    push_uleb, run_os, strs,
 };
 
 struct Gate {
@@ -147,22 +147,28 @@ fn emit_i32(b: &mut Vec<u8>, v: i32) { b.push(0x41); push_sleb(b, i64::from(v));
 fn emit_i64(b: &mut Vec<u8>, v: i64) { b.push(0x42); push_sleb(b, v); }
 fn emit_call(b: &mut Vec<u8>, idx: u32) { b.push(0x10); push_uleb(b, u64::from(idx)); }
 
-fn make_cfg(base: BaseImage, argv0: &str, interactive_tty: bool) -> VmRunConfig {
-    VmRunConfig {
-        base_image: base,
-        binds: vec![BindMount {
+/// A 32 MiB OS with `vcpus` running `argv0` from `base`, with `/mock` of `host_fs` at `/mnt`.
+fn make_cfg(
+    base: BaseImage,
+    argv0: &str,
+    vcpus: usize,
+    host_fs: Arc<dyn HostFs>,
+    console: Console,
+) -> OsConfig {
+    OsConfig {
+        rootfs: base,
+        mounts: vec![BindMount {
             guest_prefix: "/mnt".to_string(),
             host_root: PathBuf::from("/mock"),
             read_only: true,
         }],
-        argv: vec![argv0.to_string()],
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+        argv: strs(&[argv0]),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 32 << 20,
+        vcpus,
+        host_fs,
+        console,
+        ..OsConfig::default()
     }
 }
 
@@ -183,18 +189,13 @@ async fn boot_pid1_shebang_from_bind_mount_runs_canonicalize_and_read_off_caller
         Host::with_workers(None, 32 << 20, DEFAULT_TASK_SIZE, 2)
             .unwrap_or_else(|e| panic!("Host::with_workers failed: {e:?}")),
     );
-    let os = WasmOs::with_host(host, 32 << 20)
-        .with_vcpus(2)
-        .with_host_fs(host_fs.clone());
+    let cfg = make_cfg(BaseImage::new(), "/mnt/boot.sh", 2, host_fs.clone(), Console::default());
 
-    let out = os
-        .run_vm(make_cfg(BaseImage::new(), "/mnt/boot.sh", false), None, None)
-        .await
-        .unwrap_or_else(|e| panic!("run_vm failed: {e:?}"));
+    // `run_os` asserts that the OS is gone and nothing is left charged to its budget.
+    let out = run_os(&host, cfg).await.unwrap_or_else(|e| panic!("run failed: {e:?}"));
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout, b"BOOT_BIND_OK");
     assert!(host_fs.canon_calls.load(Ordering::Relaxed) >= 1);
-    assert_eq!(os.budget().used(), 0);
 }
 
 #[tokio::test]
@@ -300,10 +301,6 @@ async fn sibling_thread_dup3_to_pipe_during_host_fs_read_completes_without_deadl
         Host::with_workers(None, 32 << 20, DEFAULT_TASK_SIZE, 1)
             .unwrap_or_else(|e| panic!("Host::with_workers(1) failed: {e:?}")),
     );
-    let os = WasmOs::with_host(host, 32 << 20)
-        .with_vcpus(1)
-        .with_host_fs(host_fs);
-
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let gate_in = Arc::clone(&gate);
@@ -325,16 +322,17 @@ async fn sibling_thread_dup3_to_pipe_during_host_fs_read_completes_without_deadl
         out
     });
 
-    let res = tokio::time::timeout(
-        Duration::from_secs(10),
-        os.run_vm(make_cfg(base, "/bin/app", true), Some(in_rx), Some(out_tx)),
-    )
-    .await;
+    let console =
+        Console { tty: true, input: Some(in_rx), output: Some(out_tx), ..Console::default() };
+    let cfg = make_cfg(base, "/bin/app", 1, host_fs, console);
+
+    // `run_os` asserts that the OS is gone and nothing is left charged to its budget.
+    let res = tokio::time::timeout(Duration::from_secs(10), run_os(&host, cfg)).await;
     gate.release();
     let _ = trig.await;
     let out = res
         .unwrap_or_else(|_| panic!("timed out: dup3 mid-HostFs read stalled thread 1"))
-        .unwrap_or_else(|e| panic!("run_vm failed: {e:?}"));
+        .unwrap_or_else(|e| panic!("run failed: {e:?}"));
     let live = watcher.await.unwrap_or_default();
     assert_eq!(out.exit_code, 0);
     assert!(
@@ -342,7 +340,6 @@ async fn sibling_thread_dup3_to_pipe_during_host_fs_read_completes_without_deadl
         "expected PINNED_OK after mid-flight dup3, got {:?}",
         String::from_utf8_lossy(&live)
     );
-    assert_eq!(os.budget().used(), 0);
 }
 
 #[tokio::test]
@@ -446,28 +443,24 @@ async fn concurrent_o_append_processes_on_real_host_dir_preserve_all_writes_and_
         Host::with_workers(None, 32 << 20, DEFAULT_TASK_SIZE, 4)
             .unwrap_or_else(|e| panic!("Host::with_workers(4) failed: {e:?}")),
     );
-    let os = WasmOs::with_host(host, 32 << 20).with_vcpus(4);
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: vec![
+    let cfg = OsConfig {
+        rootfs: base,
+        mounts: vec![
             BindMount { guest_prefix: "/rw".into(), host_root: dir.clone(), read_only: false },
             BindMount { guest_prefix: "/ro".into(), host_root: dir.clone(), read_only: true },
         ],
-        argv: vec!["/bin/parent".into()],
-        env: vec!["PATH=/bin".into()],
-        workdir: "/".into(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+        argv: strs(&["/bin/parent"]),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 32 << 20,
+        vcpus: 4,
+        ..OsConfig::default()
     };
-    let out = os.run_vm(cfg, None, None).await.unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+    // `run_os` asserts that the OS is gone and nothing is left charged to its budget.
+    let out = run_os(&host, cfg).await.unwrap_or_else(|e| panic!("run: {e:?}"));
     let log_bytes = std::fs::read(dir.join("log.txt")).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(out.exit_code, 0, "expected -EROFS (-30) on ro openat(O_RDWR)");
     assert_eq!(log_bytes.len(), 4 * 64 * 8, "concurrent O_APPEND must preserve all 256 records");
     assert!(log_bytes.as_chunks::<8>().0.iter().all(|c| c == b"REC_LINE"));
-    assert_eq!(os.budget().used(), 0);
 }

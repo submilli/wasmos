@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Errno, KernelError, NetworkConfig, VmInputEvent, VmRunConfig, WasmOs, WasmProg,
-    WinSize, decode_i64s, linux,
+    Arg, BaseImage, Console, Errno, KernelError, LeakCheck, OsConfig, VmInputEvent, WasmProg,
+    decode_i64s, linux, new_host, start_os, strs, test_runtime, wasm_config,
 };
 use tokio::sync::mpsc;
 use wasmos_kernel::entropy::Entropy;
@@ -130,63 +130,50 @@ fn vcpu_overcommit_streams_pipe_and_hands_off_tty_and_timer_pollers_across_vcpus
         Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 2)
             .unwrap_or_else(|e| panic!("Host::with_workers: {e}")),
     );
-    let wasm_os = Arc::new(WasmOs::with_host(host, 64 << 20).with_vcpus(6));
-    assert_eq!(wasm_os.vcpu_count(), 6);
-
     let mut base = BaseImage::new();
     base.insert_file("/bin/pid1", 0o755, pid1_wasm);
     base.insert_file("/bin/reader", 0o755, reader_wasm);
     base.insert_file("/bin/writer", 0o755, writer_wasm);
     base.insert_file("/bin/sleeper", 0o755, sleeper_wasm);
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/pid1".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/pid1"]),
+        memory_max: 64 << 20,
+        vcpus: 6,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
+    let wasm_os = host.create_os(cfg).unwrap_or_else(|e| panic!("create_os: {e}"));
+    assert_eq!(wasm_os.vcpu_count(), 6);
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let obs_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let (out, leak) = test_runtime().block_on(async {
+        let handle = wasm_os.start().await.unwrap_or_else(|e| panic!("start: {e}"));
+        let leak = LeakCheck::of(&handle);
+        let os = Arc::clone(handle.os());
         let sender = tokio::spawn(async move {
             loop {
-                if let Some(os) = obs_os.active_os() {
-                    assert_eq!(os.vcpu_count(), 6);
-                    let children_done = {
-                        let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
-                        k.zombies.len() == 3
-                    };
-                    if children_done {
-                        break;
-                    }
+                assert_eq!(os.vcpu_count(), 6);
+                let children_done = {
+                    let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                    k.zombies.len() == 3
+                };
+                if children_done {
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
             let _ = in_tx.send(VmInputEvent::Input(b"ok\n".to_vec()));
             let _ = in_tx.send(VmInputEvent::Eof);
         });
-        let res = wasm_os
-            .run_vm(cfg, Some(in_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
         sender.await.unwrap_or_else(|e| panic!("sender: {e}"));
-        res
+        (res, leak)
     });
 
     assert_eq!(out.exit_code, 0);
     assert_eq!(decode_i64s(&out.stdout), vec![256 * 1024]);
-    assert!(wasm_os.active_os().is_none());
-    assert_eq!(wasm_os.budget().used(), 0);
+    leak.assert_released();
 }
 
 #[test]
@@ -197,16 +184,12 @@ fn zero_workers_or_vcpus_fail_and_abort_or_kernel_bug_tears_down_all_vcpus_synch
         Err(KernelError::Guest(GuestFault::InvalidBinary { errno: Errno::Einval, .. }))
     ));
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
+    let rt = test_runtime();
 
     let trivial = WasmProg::new().with_mem_pages(2).finish();
-    let zero_vcpu_os = WasmOs::new(32 << 20)
-        .unwrap_or_else(|e| panic!("{e}"))
-        .with_vcpus(0);
-    let zero_res = rt.block_on(zero_vcpu_os.run_command(&trivial, &["/bin/t"], &[], b""));
+    let zero_vcpu_cfg =
+        OsConfig { memory_max: 32 << 20, vcpus: 0, ..wasm_config(&trivial, &["/bin/t"], &[], b"") };
+    let zero_res = new_host().create_os(zero_vcpu_cfg);
     assert!(matches!(
         zero_res,
         Err(KernelError::Guest(GuestFault::InvalidBinary { errno: Errno::Einval, .. }))
@@ -235,46 +218,40 @@ fn zero_workers_or_vcpus_fail_and_abort_or_kernel_bug_tears_down_all_vcpus_synch
         Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 4)
             .unwrap_or_else(|e| panic!("{e}")),
     );
-    let wasm_os = Arc::new(WasmOs::with_host(Arc::clone(&host), 64 << 20).with_vcpus(4));
     let (_in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
     let mut base = BaseImage::new();
     base.insert_file("/bin/parent", 0o755, parent_wasm);
     base.insert_file("/bin/spinner", 0o755, spinner_wasm.clone());
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/parent".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/parent"]),
+        memory_max: 64 << 20,
+        vcpus: 4,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let run_os = Arc::clone(&wasm_os);
-    rt.block_on(async {
-        let task = tokio::spawn(async move { run_os.run_vm(cfg, Some(in_rx), None).await });
+    let leak = rt.block_on(async {
+        let handle = start_os(&host, cfg).await;
+        let leak = LeakCheck::of(&handle);
         loop {
-            if let Some(os) = wasm_os.active_os() {
-                if os.active_vcpu_count() == 4
-                    && os.vm_run_state(1) == Some(VmRunState::Parked)
-                    && os.running_vm_pids().len() == 2
-                {
-                    break;
-                }
+            if handle.active_vcpu_count() == 4
+                && handle.vm_run_state(1) == Some(VmRunState::Parked)
+                && handle.running_vm_pids().len() == 2
+            {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        task.abort();
-        let _ = task.await;
+        // Dropping the handle mid-run cancels the OS.
+        drop(handle);
+        leak
     });
     assert!(
-        wasm_os.active_os().is_none(),
-        "OsShutdownGuard + TrackedVcpuFuture must drop all worker-held Stores and Arc<Os> before abort returns"
+        leak.os.upgrade().is_none(),
+        "OsShutdownGuard + TrackedVcpuFuture must drop all worker-held Stores and Arc<Os> before the handle's drop returns"
     );
-    assert_eq!(wasm_os.budget().used(), 0);
+    leak.assert_released();
 
     // A `KernelBug` on 1 vCPU in a 4-vCPU OS shuts down the sibling vCPUs cleanly without hanging.
     let mut bug_trigger = WasmProg::new().with_mem_pages(4);
@@ -296,28 +273,22 @@ fn zero_workers_or_vcpus_fail_and_abort_or_kernel_bug_tears_down_all_vcpus_synch
     bug_trigger.drop_top();
     let bug_wasm = bug_trigger.finish();
 
-    let bug_os = WasmOs::with_host(host, 64 << 20)
-        .with_vcpus(4)
-        .with_entropy(Arc::new(FailingOnThirdCallEntropy {
-            calls: AtomicUsize::new(0),
-        }));
     let mut bug_base = BaseImage::new();
     bug_base.insert_file("/bin/bug", 0o755, bug_wasm);
     bug_base.insert_file("/bin/spinner", 0o755, spinner_wasm);
-    let bug_cfg = VmRunConfig {
-        base_image: bug_base,
-        binds: Vec::new(),
-        argv: vec!["/bin/bug".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let bug_cfg = OsConfig {
+        rootfs: bug_base,
+        argv: strs(&["/bin/bug"]),
+        memory_max: 64 << 20,
+        vcpus: 4,
+        entropy: Arc::new(FailingOnThirdCallEntropy { calls: AtomicUsize::new(0) }),
+        ..OsConfig::default()
     };
-    let bug_res = rt.block_on(bug_os.run_vm(bug_cfg, None, None));
+    let (bug_res, bug_leak) = rt.block_on(async {
+        let handle = start_os(&host, bug_cfg).await;
+        let leak = LeakCheck::of(&handle);
+        (handle.wait().await.map_err(KernelError::from), leak)
+    });
     assert!(matches!(bug_res, Err(KernelError::Bug(_))));
-    assert!(bug_os.active_os().is_none());
-    assert_eq!(bug_os.budget().used(), 0);
+    bug_leak.assert_released();
 }

@@ -62,14 +62,7 @@ pub(crate) fn finish_caller_return(
     Ok(finish_control_return(&mut kernel, pid, tid, &mut guest_mem, ret))
 }
 
-fn validate_exec_bytes(
-    os: &Os,
-    exe_path: &str,
-    wasm_bytes: &Arc<[u8]>,
-) -> Result<Result<(), Errno>, HostTrap> {
-    if os.is_registered_bin(exe_path) {
-        return Ok(Ok(()));
-    }
+fn validate_exec_bytes(os: &Os, wasm_bytes: &Arc<[u8]>) -> Result<Result<(), Errno>, HostTrap> {
     match os.compile_cached_arc(wasm_bytes) {
         Ok(_) => Ok(Ok(())),
         Err(VmError::Guest(fault)) => Ok(Err(fault.errno())),
@@ -185,7 +178,7 @@ fn apply_syscall_control(
             finish_caller_return(caller, os, pid, tid, mem, 0)
         }
         SyscallControl::Spawn(req) => {
-            if let Err(e) = validate_exec_bytes(os, &req.image.exe_path, &req.image.wasm_bytes)? {
+            if let Err(e) = validate_exec_bytes(os, &req.image.wasm_bytes)? {
                 {
                     let mut kernel = lock_caller_kernel(os)?;
                     kernel.release_fd_table(req.fds);

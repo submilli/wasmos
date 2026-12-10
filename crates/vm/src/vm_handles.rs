@@ -153,4 +153,78 @@ impl Os {
     pub(crate) fn process_table(&self, pid: i32) -> Option<Table> {
         self.lock_handles().tables.get(&pid).copied()
     }
+
+    pub(crate) fn set_process_vm(&self, pid: i32, handles: ProcessVmHandles) {
+        self.lock_handles().set_process_vm(pid, handles);
+    }
+
+    /// The `hostmem` reservation backing `pid`'s linear memory (`docs/arch.md` §6.2).
+    #[must_use]
+    pub(crate) fn process_reservation(&self, pid: i32) -> Option<Arc<Reservation>> {
+        self.lock_handles().reservations.get(&pid)?.upgrade()
+    }
+
+    #[must_use]
+    pub(crate) fn process_slice_state(&self, pid: i32) -> Option<Arc<ActiveSliceState>> {
+        self.lock_handles().process_slices.get(&pid).cloned()
+    }
+
+    pub(crate) fn remove_process_vm(&self, pid: i32, store_id: u64) {
+        self.lock_handles().remove_process_vm(pid, store_id);
+    }
+
+    pub(crate) fn set_process_modules(&self, pid: i32, modules: Vec<ProcessModuleEntry>) {
+        self.lock_handles().set_process_modules(pid, modules);
+    }
+
+    #[must_use]
+    pub(crate) fn process_modules(&self, pid: i32) -> Vec<ProcessModuleEntry> {
+        self.lock_handles().process_modules(pid)
+    }
+
+    pub(crate) fn cache_backtrace_frames(&self, pid: i32, pairs: &[(u64, CrashFrame)]) {
+        self.lock_handles().cache_backtrace_frames(pid, pairs);
+    }
+
+    #[must_use]
+    pub(crate) fn lookup_backtrace_frame(&self, pid: i32, pc: u64) -> Option<CrashFrame> {
+        self.lock_handles().lookup_backtrace_frame(pid, pc)
+    }
+
+    #[must_use]
+    pub(crate) fn process_memory(&self, pid: i32) -> Option<Memory> {
+        self.lock_handles().memories.get(&pid).copied()
+    }
+
+    pub(crate) fn set_thread_stack_pointer(&self, tid: i32, sp: Global) {
+        self.lock_handles().stack_pointers.insert(tid, sp);
+    }
+
+    pub(crate) fn forget_thread(&self, tid: i32) {
+        let mut h = self.lock_handles();
+        h.stack_pointers.remove(&tid);
+        h.pending_dlfcn.remove(&tid);
+        h.dlfcn_results.remove(&tid);
+    }
+
+    #[must_use]
+    pub(crate) fn thread_stack_pointer(&self, tid: i32) -> Option<Global> {
+        self.lock_handles().stack_pointers.get(&tid).copied()
+    }
+
+    pub(crate) fn set_pending_dlfcn(&self, tid: i32, req: PendingDlfcn) {
+        self.lock_handles().pending_dlfcn.insert(tid, req);
+    }
+
+    pub(crate) fn take_pending_dlfcn(&self, tid: i32) -> Option<PendingDlfcn> {
+        self.lock_handles().pending_dlfcn.remove(&tid)
+    }
+
+    pub(crate) fn set_dlfcn_result(&self, tid: i32, res: i64) {
+        self.lock_handles().dlfcn_results.insert(tid, res);
+    }
+
+    pub(crate) fn take_dlfcn_result(&self, tid: i32) -> Option<i64> {
+        self.lock_handles().dlfcn_results.remove(&tid)
+    }
 }

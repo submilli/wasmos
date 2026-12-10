@@ -307,7 +307,6 @@ pub struct KernelState {
     /// Pseudo-terminal pairs (`/dev/ptmx`, `/dev/pts/<n>`; `tty/pty.rs`).
     pub ptys: PtyTable,
     pub net: NetSubsystem,
-    pub bin_bytes: BTreeMap<String, Arc<[u8]>>,
     pub current_pid: i32,
     pub current_tid: i32,
     pub next_pid: i32,

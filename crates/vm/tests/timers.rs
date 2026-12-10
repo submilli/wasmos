@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use support::{
-    Arg, BaseImage, Errno, NetworkConfig, TargetHeader, VmRunConfig, WasmOs, WasmProg, WinSize,
-    decode_i64s, linux, push_sleb, push_uleb,
+    Arg, BaseImage, Errno, Os, OsConfig, TargetHeader, WasmProg, decode_i64s, linux, new_host,
+    push_sleb, push_uleb, run_os, start_os, strs, test_runtime,
 };
 use wasmos_abi::signal::{
     SA_SIGINFO, SI_KERNEL, SIG_BLOCK, SIGALRM, SIGPROF, SIGVTALRM, SigFrame,
@@ -34,19 +34,8 @@ fn sig_bit(sig: u8) -> u64 {
     1_u64.checked_shl(u32::from(sig.saturating_sub(1))).unwrap_or(0)
 }
 
-fn run_cfg(base: BaseImage, argv0: &str) -> VmRunConfig {
-    VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec![argv0.to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
-    }
+fn run_cfg(base: BaseImage, argv0: &str) -> OsConfig {
+    OsConfig { rootfs: base, argv: strs(&[argv0]), memory_max: 64 << 20, ..OsConfig::default() }
 }
 
 /// Adds `__submilli_signal_poll` that calls `SYS_sigdeliver`, logs `(count, signo, si_code)` at
@@ -76,45 +65,28 @@ fn add_recording_signal_poll(p: &mut WasmProg, log_base: i64) {
 }
 
 fn run_host_clock(base: BaseImage, argv0: &str) -> support::RunOutput {
-    let os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio rt: {e}"));
-    let out = rt
-        .block_on(os.run_vm(run_cfg(base, argv0), None, None))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
-    assert_eq!(os.budget().used(), 0, "OS memory budget leaked");
-    out
+    test_runtime()
+        .block_on(run_os(&new_host(), run_cfg(base, argv0)))
+        .unwrap_or_else(|e| panic!("run: {e:?}"))
 }
 
 fn run_with_fake_clock(
     base: BaseImage,
     argv0: &str,
-    driver_fn: impl FnOnce(Arc<WasmOs>, Arc<FakeClock>) + Send + 'static,
+    driver_fn: impl FnOnce(Arc<Os>, Arc<FakeClock>) + Send + 'static,
 ) -> support::RunOutput {
     let clk = Arc::new(FakeClock::default());
-    let wasm_os = Arc::new(
-        WasmOs::new(64 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-            .with_clock(Arc::clone(&clk) as Arc<dyn Clock>),
-    );
-    let os_drv = Arc::clone(&wasm_os);
-    let clk_drv = Arc::clone(&clk);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio rt: {e}"));
-    let out = rt.block_on(async {
-        let driver = tokio::task::spawn_blocking(move || driver_fn(os_drv, clk_drv));
-        let res = wasm_os
-            .run_vm(run_cfg(base, argv0), None, None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+    let cfg = OsConfig { clock: Arc::clone(&clk) as Arc<dyn Clock>, ..run_cfg(base, argv0) };
+    let (out, budget) = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let os_drv = Arc::clone(handle.os());
+        let driver = tokio::task::spawn_blocking(move || driver_fn(os_drv, clk));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
-        res
+        (res, budget)
     });
-    assert_eq!(wasm_os.budget().used(), 0, "OS memory budget leaked");
+    assert_eq!(budget.used(), 0, "OS memory budget leaked");
     out
 }
 
@@ -252,12 +224,10 @@ fn setitimer_periodic_virtual_prof_and_exec_vs_posix_lifecycle_with_fake_clock()
     base.insert_file("/bin/main", 0o755, main.finish());
     base.insert_file("/bin/after_exec", 0o755, after.finish());
 
-    let out = run_with_fake_clock(base, "/bin/main", |wasm_os, clk| {
+    let out = run_with_fake_clock(base, "/bin/main", |os, clk| {
         for _ in 0..4_000 {
-            if let Some(os) = wasm_os.active_os() {
-                if os.lock_kernel().is_ok_and(|k| k.timers.len() >= 3) {
-                    break;
-                }
+            if os.lock_kernel().is_ok_and(|k| k.timers.len() >= 3) {
+                break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -266,15 +236,13 @@ fn setitimer_periodic_virtual_prof_and_exec_vs_posix_lifecycle_with_fake_clock()
             std::thread::sleep(Duration::from_millis(10));
         }
         for _ in 0..4_000 {
-            if let Some(os) = wasm_os.active_os() {
-                if os.lock_kernel().is_ok_and(|k| {
-                    k.processes.get(&1).is_some_and(|p| p.exe_path == "/bin/after_exec")
-                        && k.threads
-                            .get(&1)
-                            .is_some_and(|t| t.state == wasmos_kernel::sched::ThreadState::Blocked)
-                }) {
-                    break;
-                }
+            if os.lock_kernel().is_ok_and(|k| {
+                k.processes.get(&1).is_some_and(|p| p.exe_path == "/bin/after_exec")
+                    && k.threads
+                        .get(&1)
+                        .is_some_and(|t| t.state == wasmos_kernel::sched::ThreadState::Blocked)
+            }) {
+                break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }

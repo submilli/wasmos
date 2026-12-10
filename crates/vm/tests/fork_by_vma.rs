@@ -17,10 +17,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Errno, NetworkConfig, PAGE_SIZE, TargetHeader, VmInputEvent, VmRunConfig,
-    WasmOs, WasmProg, WinSize, decode_i64s, kernel_block, linux, push_uleb,
+    Arg, BaseImage, Console, Errno, Host, Os, OsConfig, PAGE_SIZE, TargetHeader, VmInputEvent,
+    WasmProg, decode_i64s, kernel_block, linux, new_host, push_uleb, start_os, strs, test_runtime,
+    wasm_config,
 };
 use tokio::sync::mpsc;
+use wasmos_kernel::budget::MemoryBudget;
 use wasmos_vm::{OomPolicy, OsOutcome, RunOutput};
 
 const RW: i32 = linux::PROT_READ | linux::PROT_WRITE;
@@ -32,20 +34,26 @@ const PAT_WIPE_NONE: i64 = 0x4455_6677_8899_AABB;
 const PAT_SPARSE_HI: i64 = 0x55AA_55AA_1122_3344;
 const SPARSE_HI_ADDR: i64 = 0x1_0000_0000; // 4 GiB inside 16 GiB TASK_SIZE
 
-fn run_on_os(os: &WasmOs, wasm: &[u8], name: &str) -> RunOutput {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    rt.block_on(os.run_command(wasm, &[name], &[], b""))
-        .unwrap_or_else(|e| panic!("run_command({name}) failed: {e:?}"))
+/// An OS on a new Host whose command is `wasm` at `name`, configured further by `cfg`.
+fn create_os(wasm: &[u8], name: &str, cfg: impl FnOnce(OsConfig) -> OsConfig) -> Os {
+    new_host()
+        .create_os(cfg(wasm_config(wasm, &[name], &[], b"")))
+        .unwrap_or_else(|e| panic!("create_os({name}) failed: {e:?}"))
 }
 
-fn assert_zero_after_run(os: &WasmOs) {
-    assert_eq!(os.budget().used(), 0, "budget must return to 0 after run");
-    assert_eq!(os.budget().vma_count(), 0, "vma_count must return to 0 after run");
-    assert_eq!(os.host().live_address_spaces(), 0, "all hostmem reservations must drop");
-    assert_eq!(os.host().committed_address_space_bytes(), 0, "committed hostmem bytes must be 0");
+/// Runs `os` to its end; returns its output, its Host and its memory budget.
+fn run_on_os(os: Os) -> (RunOutput, Arc<Host>, Arc<MemoryBudget>) {
+    let host = Arc::clone(os.host());
+    let budget = Arc::clone(os.budget());
+    let out = test_runtime().block_on(os.run()).unwrap_or_else(|e| panic!("run failed: {e:?}"));
+    (out, host, budget)
+}
+
+fn assert_zero_after_run(host: &Host, budget: &MemoryBudget) {
+    assert_eq!(budget.used(), 0, "budget must return to 0 after run");
+    assert_eq!(budget.vma_count(), 0, "vma_count must return to 0 after run");
+    assert_eq!(host.live_address_spaces(), 0, "all hostmem reservations must drop");
+    assert_eq!(host.committed_address_space_bytes(), 0, "committed hostmem bytes must be 0");
 }
 
 fn emit_call(p: &mut WasmProg, fn_idx: u32) {
@@ -169,10 +177,12 @@ fn fork_enomem_rewinds_parent_and_recovers_after_munmap() {
         },
     );
 
-    let os = WasmOs::new(10 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-        .with_oom_policy(OomPolicy::Fail);
-    let out = run_on_os(&os, &wasm, "/bin/fork_oom_recover");
+    let os = create_os(&wasm, "/bin/fork_oom_recover", |c| OsConfig {
+        memory_max: 10 << 20,
+        oom_policy: OomPolicy::Fail,
+        ..c
+    });
+    let (out, host, budget) = run_on_os(os);
     assert_eq!(out.outcome, OsOutcome::Exited(0));
     assert_eq!(out.exit_code, 0);
     assert!(out.oom_count >= 1, "oom counter must record failed fork");
@@ -181,7 +191,7 @@ fn fork_enomem_rewinds_parent_and_recovers_after_munmap() {
         vec![Errno::Enomem.to_syscall_ret(), 1, 0, PAT_SENTINEL],
         "first fork must return -ENOMEM, second fork must succeed after munmap"
     );
-    assert_zero_after_run(&os);
+    assert_zero_after_run(&host, &budget);
 }
 
 #[test]
@@ -241,17 +251,19 @@ fn fork_hitting_vma_cap_under_default_kill_os_returns_enomem_and_continues() {
         },
     );
 
-    let os = WasmOs::new(12 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-        .with_max_vmas(18);
+    let os = create_os(&wasm, "/bin/fork_vma_cap", |c| OsConfig {
+        memory_max: 12 << 20,
+        max_vmas: 18,
+        ..c
+    });
     assert_eq!(os.oom_policy(), OomPolicy::KillOs);
-    let out = run_on_os(&os, &wasm, "/bin/fork_vma_cap");
+    let (out, host, budget) = run_on_os(os);
     assert_eq!(out.outcome, OsOutcome::Exited(0), "VMA cap on fork must not kill OS");
     assert_eq!(
         decode_i64s(&out.stdout),
         vec![Errno::Enomem.to_syscall_ret(), 1, 0, PAT_SENTINEL]
     );
-    assert_zero_after_run(&os);
+    assert_zero_after_run(&host, &budget);
 }
 
 #[test]
@@ -396,79 +408,67 @@ fn fork_by_vma_skips_dontfork_and_prot_none_and_copies_sparse_high_address() {
     // 9 MiB and OOM-kill.
     let mut base = BaseImage::new();
     base.insert_file("/bin/fork_vma_sel", 0o755, p.finish_raw());
-    let wasm_os = Arc::new(WasmOs::new(14 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
+    let host = new_host();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/fork_vma_sel".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/fork_vma_sel"]),
+        memory_max: 14 << 20,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("rt: {e}"));
-    let driver_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let (out, budget) = test_runtime().block_on(async {
         tokio::time::timeout(Duration::from_secs(20), async {
+            let handle = start_os(&host, cfg).await;
+            let budget = Arc::clone(handle.budget());
+            let os = Arc::clone(handle.os());
             let observer = tokio::spawn(async move {
                 loop {
-                    if let Some(os) = driver_os.active_os() {
-                        let ready = {
-                            let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
-                            let cpid = k.processes.keys().copied().find(|&pid| pid != 1);
-                            let p_tty = k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq));
-                            let c_pipe = cpid.is_some_and(|cp| {
-                                k.threads.get(&cp).is_some_and(|t| {
-                                    k.pipes.values().any(|pipe| t.is_waiting_on(&pipe.read_wq))
-                                })
-                            });
-                            if p_tty && c_pipe {
-                                cpid.and_then(|cp| {
-                                    Some((
-                                        cp,
-                                        k.processes.get(&1)?.mm.committed_bytes(),
-                                        k.processes.get(&cp)?.mm.committed_bytes(),
-                                    ))
-                                })
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some((cpid, p_mm, c_mm)) = ready {
-                            let p_host = os
-                                .process_address_space(1)
-                                .unwrap_or_else(|| panic!("parent reservation"));
-                            let c_host = os
-                                .process_address_space(cpid)
-                                .unwrap_or_else(|| panic!("child reservation"));
-                            assert_eq!(p_host.committed_bytes, p_mm);
-                            assert_eq!(c_host.committed_bytes, c_mm);
-                            assert_eq!(
-                                p_mm.saturating_sub(c_mm),
-                                41 * PAGE_SIZE,
-                                "child must drop MADV_DONTFORK (40p) + wipeonfork PROT_NONE (1p)"
-                            );
-                            break;
+                    let ready = {
+                        let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                        let cpid = k.processes.keys().copied().find(|&pid| pid != 1);
+                        let p_tty = k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq));
+                        let c_pipe = cpid.is_some_and(|cp| {
+                            k.threads.get(&cp).is_some_and(|t| {
+                                k.pipes.values().any(|pipe| t.is_waiting_on(&pipe.read_wq))
+                            })
+                        });
+                        if p_tty && c_pipe {
+                            cpid.and_then(|cp| {
+                                Some((
+                                    cp,
+                                    k.processes.get(&1)?.mm.committed_bytes(),
+                                    k.processes.get(&cp)?.mm.committed_bytes(),
+                                ))
+                            })
+                        } else {
+                            None
                         }
+                    };
+                    if let Some((cpid, p_mm, c_mm)) = ready {
+                        let p_host = os
+                            .process_address_space(1)
+                            .unwrap_or_else(|| panic!("parent reservation"));
+                        let c_host = os
+                            .process_address_space(cpid)
+                            .unwrap_or_else(|| panic!("child reservation"));
+                        assert_eq!(p_host.committed_bytes, p_mm);
+                        assert_eq!(c_host.committed_bytes, c_mm);
+                        assert_eq!(
+                            p_mm.saturating_sub(c_mm),
+                            41 * PAGE_SIZE,
+                            "child must drop MADV_DONTFORK (40p) + wipeonfork PROT_NONE (1p)"
+                        );
+                        break;
                     }
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
                 let _ = in_tx.send(VmInputEvent::Input(b"go\n".to_vec()));
                 let _ = in_tx.send(VmInputEvent::Eof);
             });
-            let res = wasm_os
-                .run_vm(cfg, Some(in_rx), None)
-                .await
-                .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+            let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
             observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
-            res
+            (res, budget)
         })
         .await
         .unwrap_or_else(|_| panic!("fork_by_vma test timed out"))
@@ -481,5 +481,5 @@ fn fork_by_vma_skips_dontfork_and_prot_none_and_copies_sparse_high_address() {
         decode_i64s(tail),
         vec![0, PAT_SPARSE_HI, efault, efault, 0, PAT_DONTFORK, PAT_WIPE_RW]
     );
-    assert_zero_after_run(&wasm_os);
+    assert_zero_after_run(&host, &budget);
 }

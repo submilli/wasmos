@@ -1,26 +1,33 @@
 #![allow(clippy::panic)]
 
+mod support;
 mod wasm_builders;
 
 use wasmos_abi::{Errno, AT_HWCAP_RV64GCV, DYN_BASE};
-use wasmos_kernel::net::NetworkConfig;
-use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{GuestFault, KernelError, VmRunConfig, WasmOs};
+use wasmos_vm::{GuestFault, Host, KernelError, OsConfig, RunOutput};
 
+use support::{new_host, run_os_blocking, strs, test_runtime, wasm_config};
 use wasm_builders::{
     push_dylink0_section, push_section, push_sleb, push_str, push_target_v2_section, push_uleb,
-    run_async, WasmMod,
+    WasmMod,
 };
 
-fn assert_enoexec(os: &WasmOs, wasm: &[u8]) {
+fn assert_enoexec(host: &Host, wasm: &[u8]) {
     assert!(matches!(
-        os.compile(wasm),
+        host.compile(wasm),
         Err(KernelError::Guest(GuestFault::InvalidBinary {
             errno: Errno::Enoexec,
             ..
         }))
     ));
+}
+
+/// Runs `wasm` installed at `argv0` in an OS with a `memory_max` limit; `run_os_blocking`
+/// asserts that the OS is gone and its budget is empty once it ends.
+fn run_in_os(wasm: &[u8], argv0: &str, memory_max: u64) -> Result<RunOutput, KernelError> {
+    let cfg = OsConfig { memory_max, ..wasm_config(wasm, &[argv0], &[], b"") };
+    run_os_blocking(&new_host(), cfg)
 }
 
 #[derive(Default)]
@@ -75,9 +82,7 @@ impl MinV2Mod<'_> {
 
 #[test]
 fn rejects_v1_header_legacy_imports_and_invalid_v2_modules() {
-    let os = WasmOs::new(64 << 20);
-    assert!(os.is_ok());
-    let Ok(os) = os else { return };
+    let host = new_host();
 
     // 1. ABI v1 target header is rejected with ENOEXEC.
     let mut v1_mod = b"\0asm\x01\0\0\0".to_vec();
@@ -88,7 +93,7 @@ fn rejects_v1_header_legacy_imports_and_invalid_v2_modules() {
     push_section(&mut v1_mod, 1, &[1, 0x60, 0, 0]);
     push_section(&mut v1_mod, 3, &[1, 0]);
     push_section(&mut v1_mod, 10, &[1, 2, 0, 0x0b]);
-    assert_enoexec(&os, &v1_mod);
+    assert_enoexec(&host, &v1_mod);
 
     // 2. Retired flag bit 1 (SIGNAL_POLLS) and unknown flag bit 4 are rejected.
     for bad_flag in [1_u32 << 1, 1_u32 << 4] {
@@ -96,7 +101,7 @@ fn rejects_v1_header_legacy_imports_and_invalid_v2_modules() {
             flags: bad_flag,
             ..MinV2Mod::default()
         };
-        assert_enoexec(&os, &bad.encode());
+        assert_enoexec(&host, &bad.encode());
     }
 
     // 3. Removed `submilli.yield` import is rejected.
@@ -104,7 +109,7 @@ fn rejects_v1_header_legacy_imports_and_invalid_v2_modules() {
         extra_funcs: &[("submilli", "yield", 0)],
         ..MinV2Mod::default()
     };
-    assert_enoexec(&os, &yield_mod.encode());
+    assert_enoexec(&host, &yield_mod.encode());
 
     // 4. Unknown `linux.SYS_vfork` import is rejected.
     let vfork_mod = MinV2Mod {
@@ -112,7 +117,7 @@ fn rejects_v1_header_legacy_imports_and_invalid_v2_modules() {
         types_extra: &[(&[], &[0x7e])],
         ..MinV2Mod::default()
     };
-    assert_enoexec(&os, &vfork_mod.encode());
+    assert_enoexec(&host, &vfork_mod.encode());
 
     // 5. Module defining its own memory (Section 5) is rejected.
     let mut own_mem_mod = b"\0asm\x01\0\0\0".to_vec();
@@ -121,7 +126,7 @@ fn rejects_v1_header_legacy_imports_and_invalid_v2_modules() {
     push_section(&mut own_mem_mod, 3, &[1, 0]);
     push_section(&mut own_mem_mod, 5, &[1, 0x04, 4]);
     push_section(&mut own_mem_mod, 10, &[1, 2, 0, 0x0b]);
-    assert_enoexec(&os, &own_mem_mod);
+    assert_enoexec(&host, &own_mem_mod);
 
     // 6. Module importing a shared memory is rejected (`0x07` = memory64 + max + shared).
     let mut shared_wasm = b"\0asm\x01\0\0\0".to_vec();
@@ -135,7 +140,7 @@ fn rejects_v1_header_legacy_imports_and_invalid_v2_modules() {
     push_section(&mut shared_wasm, 2, &imps);
     push_section(&mut shared_wasm, 3, &[1, 0]);
     push_section(&mut shared_wasm, 10, &[1, 2, 0, 0x0b]);
-    assert_enoexec(&os, &shared_wasm);
+    assert_enoexec(&host, &shared_wasm);
 
     // 7. A module with an active data segment is rejected, wherever the segment points, and
     //    never reaches the engine. The same bytes as a passive segment are accepted.
@@ -147,15 +152,15 @@ fn rejects_v1_header_legacy_imports_and_invalid_v2_modules() {
             keep_active_data: true,
             ..WasmMod::default()
         };
-        assert_enoexec(&os, &active.encode());
+        assert_enoexec(&host, &active.encode());
         active.keep_active_data = false;
-        assert!(os.compile(&active.encode()).is_ok(), "passive data at {addr:#x} must load");
+        assert!(host.compile(&active.encode()).is_ok(), "passive data at {addr:#x} must load");
     }
     let mut explicit_memory = b"\0asm\x01\0\0\0".to_vec();
     push_target_v2_section(&mut explicit_memory, 0);
     // `(data (memory 0) (i64.const 0) "x")`
     push_section(&mut explicit_memory, 11, &[1, 0x02, 0x00, 0x42, 0x00, 0x0b, 1, b'x']);
-    assert_enoexec(&os, &explicit_memory);
+    assert_enoexec(&host, &explicit_memory);
 
     // 8. Legacy `wali.SYS_getpid` cannot link.
     let wali_mod = MinV2Mod {
@@ -163,7 +168,7 @@ fn rejects_v1_header_legacy_imports_and_invalid_v2_modules() {
         types_extra: &[(&[], &[0x7e])],
         ..MinV2Mod::default()
     };
-    assert!(run_async(os.run_command(&wali_mod.encode(), &["/bin/wali"], &[], b"")).is_err());
+    assert!(run_in_os(&wali_mod.encode(), "/bin/wali", 64 << 20).is_err());
 }
 
 #[test]
@@ -201,15 +206,11 @@ fn wasm_atomics_validate_and_execute_on_unshared_memory() {
         ..MinV2Mod::default()
     }
     .encode();
-    let os = WasmOs::new(64 << 20);
-    assert!(os.is_ok());
-    let Ok(os) = os else { return };
-    let out = run_async(os.run_command(&wasm, &["/bin/atomics"], &[], b""));
+    let out = run_in_os(&wasm, "/bin/atomics", 64 << 20);
     assert!(out.is_ok(), "atomics module failed: {out:?}");
     let Ok(out) = out else { return };
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout, b"ATOMICS_OK\n");
-    assert_eq!(os.budget().used(), 0);
 }
 
 #[test]
@@ -250,22 +251,16 @@ fn guest_memory_grow_fails_while_kernel_mmap_succeeds() {
         ..MinV2Mod::default()
     }
     .encode();
-    let os = WasmOs::new(64 << 20);
-    assert!(os.is_ok());
-    let Ok(os) = os else { return };
-    let out = run_async(os.run_command(&wasm, &["/bin/memgrow"], &[], b""));
+    let out = run_in_os(&wasm, "/bin/memgrow", 64 << 20);
     assert!(out.is_ok(), "memgrow module failed: {out:?}");
     let Ok(out) = out else { return };
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout, b"GROW_DENIED_OK\n");
-    assert_eq!(os.budget().used(), 0);
 }
 
 #[test]
 fn function_table_is_capped_below_dyn_base() {
-    let os = WasmOs::new(256 << 20);
-    assert!(os.is_ok());
-    let Ok(os) = os else { return };
+    let host = new_host();
 
     // 1. Static module declaring table min == DYN_BASE is rejected at compile time.
     let oversized = MinV2Mod {
@@ -273,7 +268,7 @@ fn function_table_is_capped_below_dyn_base() {
         ..MinV2Mod::default()
     }
     .encode();
-    assert_enoexec(&os, &oversized);
+    assert_enoexec(&host, &oversized);
 
     // 2. Runtime `table.grow` past `DYN_BASE` returns -1, while growing within bounds succeeds.
     let mut body = Vec::new();
@@ -300,7 +295,10 @@ fn function_table_is_capped_below_dyn_base() {
         ..MinV2Mod::default()
     }
     .encode();
-    let out = run_async(os.run_command(&wasm, &["/bin/tablecap"], &[], b""));
+    let out = run_os_blocking(
+        &host,
+        OsConfig { memory_max: 256 << 20, ..wasm_config(&wasm, &["/bin/tablecap"], &[], b"") },
+    );
     assert!(out.is_ok(), "tablecap module failed: {out:?}");
     let Ok(out) = out else { return };
     assert_eq!(out.exit_code, 0);
@@ -330,25 +328,16 @@ fn function_table_is_capped_below_dyn_base() {
 
     let mut base = BaseImage::new();
     base.insert_file("/usr/bin/bigtab", 0o755, dyn_big);
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/usr/bin/bigtab".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/usr/bin/bigtab"]),
+        memory_max: 256 << 20,
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build();
-    assert!(rt.is_ok());
-    let Ok(rt) = rt else { return };
-    assert!(rt.block_on(os.run_vm(cfg, None, None)).is_err());
-    assert_eq!(os.budget().used(), 0);
+    let os = host.create_os(cfg).unwrap_or_else(|e| panic!("create_os: {e:?}"));
+    let budget = std::sync::Arc::clone(os.budget());
+    assert!(test_runtime().block_on(os.run()).is_err());
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -412,13 +401,9 @@ fn riscv_syscalls_and_at_hwcap_follow_abi_v2() {
         ..MinV2Mod::default()
     }
     .encode();
-    let os = WasmOs::new(64 << 20);
-    assert!(os.is_ok());
-    let Ok(os) = os else { return };
-    let out = run_async(os.run_command(&wasm, &["/bin/riscv"], &[], b""));
+    let out = run_in_os(&wasm, "/bin/riscv", 64 << 20);
     assert!(out.is_ok(), "riscv module failed: {out:?}");
     let Ok(out) = out else { return };
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout, b"RISCV_OK\n");
-    assert_eq!(os.budget().used(), 0);
 }

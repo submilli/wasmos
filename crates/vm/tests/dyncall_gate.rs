@@ -15,8 +15,10 @@
 #![allow(clippy::panic)]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use wasmos_vm::WasmOs;
+use wasmos_kernel::vfs::BaseImage;
+use wasmos_vm::{Host, OsConfig};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -28,14 +30,23 @@ fn fixture(name: &str) -> PathBuf {
 fn run(wasm_name: &str, argv: &[&str]) -> String {
     let wasm =
         std::fs::read(fixture(wasm_name)).unwrap_or_else(|e| panic!("read {wasm_name}: {e}"));
-    let os = WasmOs::new(256 << 20).unwrap_or_else(|e| panic!("create OS: {e:?}"));
+    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("create Host: {e:?}")));
+    let exe = argv.first().copied().unwrap_or("/bin/app");
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file(exe, 0o755, wasm);
+    let cfg = OsConfig {
+        rootfs,
+        argv: argv.iter().map(|a| (*a).to_string()).collect(),
+        memory_max: 256 << 20,
+        ..OsConfig::default()
+    };
     // The kernel sleeps on a Tokio timer when every thread is blocked.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .unwrap_or_else(|e| panic!("create runtime: {e}"));
     let out = runtime
-        .block_on(os.run_command(&wasm, argv, &[], b""))
+        .block_on(host.create_os(cfg).unwrap_or_else(|e| panic!("create OS: {e:?}")).run())
         .unwrap_or_else(|e| panic!("{wasm_name} failed to run: {e:?}"));
     format!(
         "{}status {}\n",

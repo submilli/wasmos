@@ -8,9 +8,11 @@
 #![allow(clippy::panic)]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use wasmos_abi::TargetHeader;
-use wasmos_vm::WasmOs;
+use wasmos_kernel::vfs::BaseImage;
+use wasmos_vm::{Host, OsConfig};
 
 fn fixture(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -31,8 +33,8 @@ fn imports_fork(wasm: &[u8]) -> bool {
 #[test]
 fn a_program_that_only_spawns_has_no_fork_instrumentation() {
     let wasm = read("spawn/spawn.wasm");
-    let os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("create OS: {e:?}"));
-    let (_, hdr) = os
+    let host = Host::new().unwrap_or_else(|e| panic!("create host: {e:?}"));
+    let (_, hdr) = host
         .compile(&wasm)
         .unwrap_or_else(|e| panic!("compile spawn.wasm: {e:?}"));
     assert_eq!(hdr.flags & TargetHeader::FLAG_FORK_INSTRUMENTED, 0);
@@ -46,15 +48,22 @@ fn posix_spawn_system_and_popen() {
     let expected = std::fs::read_to_string(fixture("spawn/spawn.expected"))
         .unwrap_or_else(|e| panic!("read spawn.expected: {e}"));
 
-    let mut os = WasmOs::new(256 << 20).unwrap_or_else(|e| panic!("create OS: {e:?}"));
-    os.register_multicall_binary(
-        "/bin/busybox",
-        &["/bin/sh", "/bin/echo", "/bin/pwd", "/bin/true"],
-        &busybox,
-    )
-    .unwrap_or_else(|e| panic!("register busybox: {e:?}"));
-    os.register_binary("/bin/spawn", &spawn)
-        .unwrap_or_else(|e| panic!("register spawn: {e:?}"));
+    let busybox = Arc::<[u8]>::from(busybox);
+    let mut rootfs = BaseImage::new();
+    for path in ["/bin/busybox", "/bin/sh", "/bin/echo", "/bin/pwd", "/bin/true"] {
+        rootfs.insert_file(path, 0o755, Arc::clone(&busybox));
+    }
+    rootfs.insert_file("/bin/spawn", 0o755, spawn);
+    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("create host: {e:?}")));
+    let os = host
+        .create_os(OsConfig {
+            rootfs,
+            argv: vec!["/bin/spawn".to_string()],
+            env: vec!["PATH=/bin".to_string()],
+            memory_max: 256 << 20,
+            ..OsConfig::default()
+        })
+        .unwrap_or_else(|e| panic!("create OS: {e:?}"));
 
     // The kernel sleeps on a Tokio timer when every thread is blocked.
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -62,7 +71,7 @@ fn posix_spawn_system_and_popen() {
         .build()
         .unwrap_or_else(|e| panic!("create runtime: {e}"));
     let out = runtime
-        .block_on(os.run_registered("/bin/spawn", &["/bin/spawn"], &["PATH=/bin"], b""))
+        .block_on(os.run())
         .unwrap_or_else(|e| panic!("spawn failed to run: {e:?}"));
     let actual = format!(
         "{}status {}\n",

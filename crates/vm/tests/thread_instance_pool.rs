@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, NetworkConfig, VmInputEvent, VmRunConfig, WasmOs, WasmProg, WinSize, linux,
-    push_sleb, push_uleb,
+    Arg, BaseImage, Console, OsConfig, VmInputEvent, WasmProg, linux, new_host, push_sleb,
+    push_uleb, start_os, strs, test_runtime,
 };
 use tokio::sync::mpsc;
 use wasmos_vm::DEFAULT_PROCESS_STORE_LIMITS;
@@ -59,21 +59,15 @@ fn emit_futex_wait_zero(p: &mut WasmProg, addr: i64, tmp_i32: u32) {
     p.raw(&[0x0c, 0x00, 0x0b, 0x0b]);
 }
 
-async fn wait_for_checkpoint(
-    wasm_os: &WasmOs,
-    tid: i32,
-    min_next_pid: i32,
-) -> Arc<wasmos_vm::Os> {
+async fn wait_for_checkpoint(os: &wasmos_vm::Os, tid: i32, min_next_pid: i32) {
     loop {
-        if let Some(os) = wasm_os.active_os() {
-            let ready = os.lock_kernel().is_ok_and(|k| {
-                k.next_pid >= min_next_pid
-                    && k.threads.len() == 1
-                    && k.threads.get(&tid).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
-            });
-            if ready {
-                return os;
-            }
+        let ready = os.lock_kernel().is_ok_and(|k| {
+            k.next_pid >= min_next_pid
+                && k.threads.len() == 1
+                && k.threads.get(&tid).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+        });
+        if ready {
+            return;
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
@@ -94,18 +88,18 @@ fn assert_exited_threads_left_no_pages(os: &wasmos_vm::Os) {
     assert_eq!(host.committed_bytes, mapped);
 }
 
-fn make_tty_cfg(base: BaseImage, exe: &str) -> VmRunConfig {
-    VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec![exe.to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+fn make_tty_cfg(
+    base: BaseImage,
+    exe: &str,
+    memory_max: u64,
+    input: mpsc::UnboundedReceiver<VmInputEvent>,
+) -> OsConfig {
+    OsConfig {
+        rootfs: base,
+        argv: strs(&[exe]),
+        memory_max,
+        console: Console { tty: true, raw: true, input: Some(input), ..Console::default() },
+        ..OsConfig::default()
     }
 }
 
@@ -288,16 +282,14 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/pool_test", 0o755, wasm);
-    let wasm_os = Arc::new(WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio rt: {e}"));
-    let obs_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let cfg = make_tty_cfg(base, "/bin/pool_test", 64 << 20, in_rx);
+    let (out, budget) = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let os = Arc::clone(handle.os());
         let obs = tokio::spawn(async move {
-            let os = wait_for_checkpoint(&obs_os, 1, 1_202).await;
+            wait_for_checkpoint(&os, 1, 1_202).await;
             assert_exited_threads_left_no_pages(&os);
             assert_eq!(
                 os.process_instance_count(1),
@@ -306,7 +298,7 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
             );
             let _ = in_tx.send(VmInputEvent::Input(b"1\n".to_vec()));
 
-            let os = wait_for_checkpoint(&obs_os, 1, 1_206).await;
+            wait_for_checkpoint(&os, 1, 1_206).await;
             assert_exited_threads_left_no_pages(&os);
             assert_eq!(
                 os.process_instance_count(1),
@@ -315,7 +307,7 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
             );
             let _ = in_tx.send(VmInputEvent::Input(b"2\n".to_vec()));
 
-            let os = wait_for_checkpoint(&obs_os, 1, 1_210).await;
+            wait_for_checkpoint(&os, 1, 1_210).await;
             assert_exited_threads_left_no_pages(&os);
             assert_eq!(
                 os.process_instance_count(1),
@@ -324,19 +316,16 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
             );
             let _ = in_tx.send(VmInputEvent::Input(b"3\n".to_vec()));
         });
-        let res = wasm_os
-            .run_vm(make_tty_cfg(base, "/bin/pool_test"), Some(in_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm failed: {e:?}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait failed: {e:?}"));
         obs.await.unwrap_or_else(|e| panic!("observer join: {e}"));
-        res
+        (res, budget)
     });
 
     assert_eq!(
         out.exit_code, 0,
         "all 1,200 sequential threads and both 4-thread waves must pass TLS & kernel-block checks"
     );
-    assert_eq!(wasm_os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -425,16 +414,14 @@ fn exited_main_thread_instance_is_recycled_into_pool() {
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/main_recycle", 0o755, wasm);
-    let wasm_os = Arc::new(WasmOs::new(32 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio rt: {e}"));
-    let obs_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let cfg = make_tty_cfg(base, "/bin/main_recycle", 32 << 20, in_rx);
+    let (out, budget) = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let os = Arc::clone(handle.os());
         let obs = tokio::spawn(async move {
-            let os = wait_for_checkpoint(&obs_os, 2, 4).await;
+            wait_for_checkpoint(&os, 2, 4).await;
             assert_eq!(
                 os.process_instance_count(1),
                 Some(2),
@@ -442,13 +429,10 @@ fn exited_main_thread_instance_is_recycled_into_pool() {
             );
             let _ = in_tx.send(VmInputEvent::Input(b"x\n".to_vec()));
         });
-        let res = wasm_os
-            .run_vm(make_tty_cfg(base, "/bin/main_recycle"), Some(in_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm failed: {e:?}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait failed: {e:?}"));
         obs.await.unwrap_or_else(|e| panic!("observer join: {e}"));
-        res
+        (res, budget)
     });
     assert_eq!(out.exit_code, 0);
-    assert_eq!(wasm_os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }

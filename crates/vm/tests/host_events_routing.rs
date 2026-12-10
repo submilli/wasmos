@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, NetworkConfig, VmInputEvent, VmRunConfig, WasmOs, WasmProg, WinSize,
-    decode_i64s, linux,
+    Arg, BaseImage, Console, LeakCheck, OsConfig, VmInputEvent, WasmProg, WinSize, decode_i64s,
+    linux, new_host, start_os, strs, test_runtime,
 };
 use tokio::sync::mpsc;
 use wasmos_kernel::clock::{Clock, FakeClock};
@@ -52,44 +52,33 @@ fn console_resize_direct_embedder_signals_and_channel_signals_route_through_kern
     base.insert_file("/bin/tty_app", 0o755, tty_app.finish());
 
     let fake_clock = Arc::new(FakeClock::new(1_800_000_000));
-    let wasm_os = Arc::new(
-        WasmOs::new(64 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs::new: {e}"))
-            .with_clock(Arc::clone(&fake_clock) as Arc<dyn Clock>),
-    );
+    let host = new_host();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/tty_app".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/tty_app"]),
+        memory_max: 64 << 20,
+        clock: Arc::clone(&fake_clock) as Arc<dyn Clock>,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("rt: {e}"));
-    let obs_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let rt = test_runtime();
+    let (out, leak) = rt.block_on(async {
+        let handle = start_os(&host, cfg).await;
+        let leak = LeakCheck::of(&handle);
+        let os = Arc::clone(handle.os());
         let driver = tokio::spawn(async move {
-            let os = loop {
-                if let Some(os) = obs_os.active_os() {
-                    let on_tty = os
-                        .lock_kernel()
-                        .map(|k| k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq)))
-                        .unwrap_or(false);
-                    if on_tty && os.vm_run_state(1) == Some(VmRunState::Parked) {
-                        break os;
-                    }
+            loop {
+                let on_tty = os
+                    .lock_kernel()
+                    .map(|k| k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq)))
+                    .unwrap_or(false);
+                if on_tty && os.vm_run_state(1) == Some(VmRunState::Parked) {
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
-            };
+            }
             // Route resize via `console_event_task` and console bytes via `Os::send_console_input`.
             let _ = in_tx.send(VmInputEvent::Resize(WinSize {
                 rows: 40,
@@ -123,12 +112,9 @@ fn console_resize_direct_embedder_signals_and_channel_signals_route_through_kern
             assert!(os.send_signal(SIGTERM).unwrap_or(false));
             drop(in_tx);
         });
-        let res = wasm_os
-            .run_vm(cfg, Some(in_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
-        res
+        (res, leak)
     });
 
     assert_eq!(out.exit_code, 128 + i32::from(SIGTERM));
@@ -140,8 +126,7 @@ fn console_resize_direct_embedder_signals_and_channel_signals_route_through_kern
         "expected stdout ending with {expected_tail:?}, got {:?}",
         out.stdout
     );
-    assert!(wasm_os.active_os().is_none());
-    assert_eq!(wasm_os.budget().used(), 0);
+    leak.assert_released();
 
     // `VmInputEvent::Signal(SIGINT)` delivered through `console_event_task` ends a blocked guest.
     let mut sig_prog = WasmProg::new().with_mem_pages(4);
@@ -150,48 +135,35 @@ fn console_resize_direct_embedder_signals_and_channel_signals_route_through_kern
     sig_prog.drop_top();
     let mut base2 = BaseImage::new();
     base2.insert_file("/bin/sig_sleep", 0o755, sig_prog.finish());
-    let wasm_os2 = Arc::new(
-        WasmOs::new(64 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs::new: {e}"))
-            .with_clock(Arc::clone(&fake_clock) as Arc<dyn Clock>),
-    );
     let (sig_tx, sig_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg2 = VmRunConfig {
-        base_image: base2,
-        binds: Vec::new(),
-        argv: vec!["/bin/sig_sleep".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg2 = OsConfig {
+        rootfs: base2,
+        argv: strs(&["/bin/sig_sleep"]),
+        memory_max: 64 << 20,
+        clock: Arc::clone(&fake_clock) as Arc<dyn Clock>,
+        console: Console { input: Some(sig_rx), ..Console::default() },
+        ..OsConfig::default()
     };
-    let obs2 = Arc::clone(&wasm_os2);
-    let out2 = rt.block_on(async {
+    let (out2, leak2) = rt.block_on(async {
+        let handle = start_os(&host, cfg2).await;
+        let leak = LeakCheck::of(&handle);
+        let os = Arc::clone(handle.os());
         let driver = tokio::spawn(async move {
             loop {
-                if let Some(os) = obs2.active_os() {
-                    let sleeping = os.lock_kernel().map(|k| k.timers.len() == 1).unwrap_or(false);
-                    if sleeping && os.vm_run_state(1) == Some(VmRunState::Parked) {
-                        break;
-                    }
+                let sleeping = os.lock_kernel().map(|k| k.timers.len() == 1).unwrap_or(false);
+                if sleeping && os.vm_run_state(1) == Some(VmRunState::Parked) {
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             let _ = sig_tx.send(VmInputEvent::Signal(SIGINT));
         });
-        let res = wasm_os2
-            .run_vm(cfg2, Some(sig_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
-        res
+        (res, leak)
     });
     assert_eq!(out2.exit_code, 128 + i32::from(SIGINT));
-    assert!(wasm_os2.active_os().is_none());
-    assert_eq!(wasm_os2.budget().used(), 0);
+    leak2.assert_released();
 }
 
 #[test]
@@ -233,40 +205,30 @@ fn out_of_lock_net_wake_queue_event_wakes_epoll_waiter_through_net_wake_task() {
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/efd_wait", 0o755, efd_app.finish());
-    let wasm_os = Arc::new(WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e}")));
     let (_keep_tx, keep_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/efd_wait".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/efd_wait"]),
+        memory_max: 64 << 20,
+        console: Console { input: Some(keep_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("rt: {e}"));
-    let obs = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let (out, leak) = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let leak = LeakCheck::of(&handle);
+        let os = Arc::clone(handle.os());
         let driver = tokio::spawn(async move {
-            let os = loop {
-                if let Some(os) = obs.active_os() {
-                    let waiting = os
-                        .lock_kernel()
-                        .map(|k| k.net.epolls.values().any(|ep| ep.wq.waiter_count() == 1))
-                        .unwrap_or(false);
-                    if waiting && os.vm_run_state(1) == Some(VmRunState::Parked) {
-                        break os;
-                    }
+            loop {
+                let waiting = os
+                    .lock_kernel()
+                    .map(|k| k.net.epolls.values().any(|ep| ep.wq.waiter_count() == 1))
+                    .unwrap_or(false);
+                if waiting && os.vm_run_state(1) == Some(VmRunState::Parked) {
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
-            };
+            }
             // Mark eventfd readable under lock WITHOUT waking waiters, unlock, then push
             // readiness out-of-lock via `WaitQueue::notify` -> `NetWakeQueue` -> `net_wake_task`.
             let efd_wq = {
@@ -282,18 +244,14 @@ fn out_of_lock_net_wake_queue_event_wakes_epoll_waiter_through_net_wake_task() {
             assert_eq!(os.vm_run_state(1), Some(VmRunState::Parked));
             efd_wq.notify(linux::POLLIN);
         });
-        let res = wasm_os
-            .run_vm(cfg, Some(keep_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
-        res
+        (res, leak)
     });
 
     assert_eq!(out.exit_code, 0);
     assert_eq!(decode_i64s(&out.stdout), vec![1, 0x1234]);
-    assert!(wasm_os.active_os().is_none());
-    assert_eq!(wasm_os.budget().used(), 0);
+    leak.assert_released();
 }
 
 #[test]

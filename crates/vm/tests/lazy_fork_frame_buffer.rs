@@ -17,11 +17,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, DYN_BASE, NetworkConfig, PAGE_SIZE, TargetHeader, VmInputEvent, VmRunConfig,
-    WasmOs, WasmProg, WinSize, kernel_block, linux, push_sleb, push_uleb,
+    Arg, BaseImage, Console, DYN_BASE, Host, Os, OsConfig, PAGE_SIZE, TargetHeader, VmInputEvent,
+    WasmProg, kernel_block, linux, new_host, push_sleb, push_uleb, start_os, strs, test_runtime,
 };
 use tokio::sync::mpsc;
 use wasmos_abi::DEFAULT_FORK_FRAME_BUF_BYTES;
+use wasmos_kernel::budget::MemoryBudget;
 use wasmos_vm::OsOutcome;
 
 const THREAD_CLONE_FLAGS: u64 = linux::CLONE_VM
@@ -32,11 +33,11 @@ const THREAD_CLONE_FLAGS: u64 = linux::CLONE_VM
     | linux::CLONE_CHILD_SETTID
     | linux::CLONE_CHILD_CLEARTID;
 
-fn assert_zero_after_run(os: &WasmOs) {
-    assert_eq!(os.budget().used(), 0, "budget must return to 0");
-    assert_eq!(os.budget().vma_count(), 0, "vma_count must return to 0");
-    assert_eq!(os.host().live_address_spaces(), 0, "reservations must drop");
-    assert_eq!(os.host().committed_address_space_bytes(), 0, "committed bytes must be 0");
+fn assert_zero_after_run(budget: &MemoryBudget, host: &Host) {
+    assert_eq!(budget.used(), 0, "budget must return to 0");
+    assert_eq!(budget.vma_count(), 0, "vma_count must return to 0");
+    assert_eq!(host.live_address_spaces(), 0, "reservations must drop");
+    assert_eq!(host.committed_address_space_bytes(), 0, "committed bytes must be 0");
 }
 
 fn emit_i32(b: &mut Vec<u8>, v: i32) {
@@ -91,31 +92,25 @@ fn emit_wait_zero(p: &mut WasmProg, addr: i64, tmp: u32) {
     p.raw(&[0x0c, 0x00, 0x0b, 0x0b]);
 }
 
-fn make_tty_cfg(base: BaseImage, exe: &str) -> VmRunConfig {
-    VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec![exe.to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+fn make_tty_cfg(
+    base: BaseImage,
+    exe: &str,
+    input: mpsc::UnboundedReceiver<VmInputEvent>,
+) -> OsConfig {
+    OsConfig {
+        rootfs: base,
+        argv: strs(&[exe]),
+        memory_max: 32 << 20,
+        console: Console { tty: true, raw: true, input: Some(input), ..Console::default() },
+        ..OsConfig::default()
     }
 }
 
-async fn wait_until<T>(
-    wasm_os: &WasmOs,
-    mut pred: impl FnMut(&wasmos_vm::Os) -> Option<T>,
-) -> T {
+async fn wait_until<T>(os: &Os, mut pred: impl FnMut(&Os) -> Option<T>) -> T {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if let Some(os) = wasm_os.active_os() {
-                if let Some(v) = pred(&os) {
-                    return v;
-                }
+            if let Some(v) = pred(os) {
+                return v;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -302,15 +297,13 @@ fn process_start_and_thread_creation_map_no_frame_buffer_until_first_fork() {
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/lazy_fb", 0o755, p.finish_raw());
-    let wasm_os = Arc::new(WasmOs::new(32 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
+    let host = new_host();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("rt: {e}"));
-    let obs_os = Arc::clone(&wasm_os);
 
-    let out = rt.block_on(async {
+    let (out, budget) = test_runtime().block_on(async {
+        let handle = start_os(&host, make_tty_cfg(base, "/bin/lazy_fb", in_rx)).await;
+        let budget = Arc::clone(handle.budget());
+        let obs_os = Arc::clone(handle.os());
         let obs = tokio::spawn(async move {
             // Checkpoint 1: main thread alone -> zero ForkFrameBuffer VMAs.
             let c1_mm = wait_until(&obs_os, |os| {
@@ -420,14 +413,11 @@ fn process_start_and_thread_creation_map_no_frame_buffer_until_first_fork() {
             let _ = in_tx.send(VmInputEvent::Input(b"4\n".to_vec()));
             let _ = in_tx.send(VmInputEvent::Eof);
         });
-        let res = wasm_os
-            .run_vm(make_tty_cfg(base, "/bin/lazy_fb"), Some(in_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm failed: {e:?}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait failed: {e:?}"));
         obs.await.unwrap_or_else(|e| panic!("observer join: {e}"));
-        res
+        (res, budget)
     });
 
     assert_eq!(out.outcome, OsOutcome::Exited(0), "exit_code={}", out.exit_code);
-    assert_zero_after_run(&wasm_os);
+    assert_zero_after_run(&budget, &host);
 }

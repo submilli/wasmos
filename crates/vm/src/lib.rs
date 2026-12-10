@@ -1,4 +1,4 @@
-//! `wasmos-vm`: `#![forbid(unsafe_code)]` Wasmtime execution layer (`Os`, `WasmOs`, static &
+//! `wasmos-vm`: `#![forbid(unsafe_code)]` Wasmtime execution layer (`Host`, `Os`, `OsHandle`, static &
 //! `dylink.0` loaders, cooperative fiber scheduler, fault boundary, and `SyscallCtx` seam adapter
 //! onto `wasmos-kernel`).
 //!
@@ -35,8 +35,9 @@ pub(crate) mod memory;
 pub mod metrics;
 pub mod module_cache;
 pub mod os;
+mod os_config;
+mod os_handle;
 pub(crate) mod os_instance;
-mod os_options;
 pub(crate) mod process_vm;
 pub mod run_queue;
 pub(crate) mod rv64;
@@ -64,20 +65,23 @@ pub use epoch::{
 };
 pub use error::{
     DEADLOCK_EXIT_CODE, GuestFault, KernelBug, KernelError, OOM_KILLED_EXIT_CODE, OsOutcome,
-    RunOutput, VmInputEvent, VmRunConfig,
+    RunOutput, VmInputEvent,
 };
 pub use fault::trap_to_signal;
 pub use host::{
     DEFAULT_FIBER_STACK_SIZE, Host, HostConfig, MIN_FIBER_STACK_SIZE, default_worker_count,
 };
 pub use host_limits::{
-    HOST_MAPPINGS_RESERVED, MappingShortfall, mapping_shortfall, mapping_shortfall_with_vma_cap,
+    HOST_MAPPINGS_RESERVED, MappingShortfall, host_mapping_shortfall, mapping_shortfall,
+    mapping_shortfall_with_vma_cap,
 };
 pub use loader::{extract_target_header, validate_v2_module};
 pub use memory::AddressSpaceStats;
 pub use metrics::{KernelLockGuard, SchedulerMetrics};
 pub use module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCacheStats};
-pub use os::{DEFAULT_OS_VCPUS, MAX_OS_VCPUS, Os, WasmOs};
+pub use os::Os;
+pub use os_config::{Console, DEFAULT_OS_MEMORY_MAX, DEFAULT_OS_VCPUS, MAX_OS_VCPUS, OsConfig};
+pub use os_handle::{OsHandle, OsState};
 pub use run_queue::VmRunState;
 pub use state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 pub use thread_ctx::ThreadLinkMode;

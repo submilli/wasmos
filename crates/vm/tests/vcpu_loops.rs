@@ -12,11 +12,17 @@ use std::thread::ThreadId;
 use std::time::Instant;
 
 use support::{
-    Arg, BaseImage, DeterministicEntropy, Errno, NetworkConfig, VmRunConfig, WasmOs, WasmProg,
-    WinSize, decode_i64s, push_sleb, push_uleb,
+    Arg, BaseImage, DeterministicEntropy, Errno, Os, OsConfig, OsSlot, RunOutput, WasmProg,
+    decode_i64s,
+    push_sleb, push_uleb, start_os, strs, test_runtime, wasm_config,
 };
 use wasmos_kernel::entropy::Entropy;
 use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, DEFAULT_OS_VCPUS, DEFAULT_TASK_SIZE, Host};
+
+/// Runs the OS `os` to its end on `rt`.
+fn run_to_end(rt: &tokio::runtime::Runtime, os: Os, what: &str) -> RunOutput {
+    rt.block_on(os.run()).unwrap_or_else(|e| panic!("{what}: {e}"))
+}
 
 /// Emits an unoptimizable `iters`-iteration 64-bit mixing loop returning a deterministic `u64`.
 fn add_mix_loop_helper(p: &mut WasmProg) -> u32 {
@@ -129,21 +135,19 @@ fn two_cpu_bound_processes_in_two_vcpu_os_finish_in_about_time_of_one() {
             .unwrap_or_else(|e| panic!("Host::with_workers: {e}")),
     );
     assert_eq!(host.worker_count(), 4);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
+    let rt = test_runtime();
+    let two_vcpus = |cfg: OsConfig| OsConfig { memory_max: 64 << 20, vcpus: 2, ..cfg };
 
     // 1. Calibrate loop count so a single CPU-bound guest takes ~240 ms on this host CPU.
     let cal_iters: u64 = 25_000_000;
     let cal_wasm = build_single_burner_mod(cal_iters, 7);
-    let warm_os = WasmOs::with_host(Arc::clone(&host), 64 << 20).with_vcpus(2);
+    let warm_os = host
+        .create_os(two_vcpus(wasm_config(&cal_wasm, &["/bin/cal"], &[], b"")))
+        .unwrap_or_else(|e| panic!("create_os: {e}"));
     assert_eq!(warm_os.vcpu_count(), 2);
-    let _ = warm_os.compile(&cal_wasm).unwrap_or_else(|e| panic!("{e}"));
+    let _ = host.compile(&cal_wasm).unwrap_or_else(|e| panic!("{e}"));
     let t0 = Instant::now();
-    let cal_out = rt
-        .block_on(warm_os.run_command(&cal_wasm, &["/bin/cal"], &[], b""))
-        .unwrap_or_else(|e| panic!("cal run: {e}"));
+    let cal_out = run_to_end(&rt, warm_os, "cal run");
     let cal_ms = t0.elapsed().as_secs_f64() * 1_000.0;
     assert_eq!(decode_i64s(&cal_out.stdout), vec![expected_mix(cal_iters, 7)]);
 
@@ -169,40 +173,32 @@ fn two_cpu_bound_processes_in_two_vcpu_os_finish_in_about_time_of_one() {
         let mut base = BaseImage::new();
         base.insert_file("/bin/dual", 0o755, dual_parent_wasm.clone());
         base.insert_file("/bin/child_burner", 0o755, child_wasm.clone());
-        let make_cfg = |b: BaseImage| VmRunConfig {
-            base_image: b,
-            binds: Vec::new(),
-            argv: vec!["/bin/dual".to_string()],
-            env: Vec::new(),
-            workdir: "/".to_string(),
-            interactive_tty: false,
-            raw_host_tty: false,
-            initial_winsize: WinSize::default(),
-            initial_stdin: Vec::new(),
-            network: NetworkConfig::default(),
+        let make_cfg = |b: BaseImage, vcpus: usize| OsConfig {
+            rootfs: b,
+            argv: strs(&["/bin/dual"]),
+            memory_max: 64 << 20,
+            vcpus,
+            ..OsConfig::default()
+        };
+        let create = |cfg: OsConfig| {
+            host.create_os(cfg).unwrap_or_else(|e| panic!("create_os: {e}"))
         };
 
-        let os_single = WasmOs::with_host(Arc::clone(&host), 64 << 20).with_vcpus(2);
+        let os_single = create(two_vcpus(wasm_config(&single_wasm, &["/bin/single"], &[], b"")));
         let ts = Instant::now();
-        let out_s = rt
-            .block_on(os_single.run_command(&single_wasm, &["/bin/single"], &[], b""))
-            .unwrap_or_else(|e| panic!("single: {e}"));
+        let out_s = run_to_end(&rt, os_single, "single");
         let d_single = ts.elapsed();
         assert_eq!(decode_i64s(&out_s.stdout), vec![exp_parent]);
 
-        let os_1vcpu = WasmOs::with_host(Arc::clone(&host), 64 << 20).with_vcpus(1);
+        let os_1vcpu = create(make_cfg(base.clone(), 1));
         assert_eq!(os_1vcpu.vcpu_count(), DEFAULT_OS_VCPUS);
         let t1 = Instant::now();
-        let out_1 = rt
-            .block_on(os_1vcpu.run_vm(make_cfg(base.clone()), None, None))
-            .unwrap_or_else(|e| panic!("1-vcpu dual: {e}"));
+        let out_1 = run_to_end(&rt, os_1vcpu, "1-vcpu dual");
         let d_1vcpu = t1.elapsed();
 
-        let os_2vcpu = WasmOs::with_host(Arc::clone(&host), 64 << 20).with_vcpus(2);
+        let os_2vcpu = create(make_cfg(base, 2));
         let t2 = Instant::now();
-        let out_2 = rt
-            .block_on(os_2vcpu.run_vm(make_cfg(base), None, None))
-            .unwrap_or_else(|e| panic!("2-vcpu dual: {e}"));
+        let out_2 = run_to_end(&rt, os_2vcpu, "2-vcpu dual");
         let d_2vcpu = t2.elapsed();
 
         let mut vals_1 = decode_i64s(&out_1.stdout);
@@ -241,7 +237,7 @@ struct WorkerMigrationStats {
 
 struct WorkerMigrationProbe {
     inner: DeterministicEntropy,
-    wasm_os: Mutex<Option<Arc<WasmOs>>>,
+    os: OsSlot,
     stats: Mutex<WorkerMigrationStats>,
 }
 
@@ -249,27 +245,16 @@ impl WorkerMigrationProbe {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: DeterministicEntropy::new(1234),
-            wasm_os: Mutex::new(None),
+            os: OsSlot::new(),
             stats: Mutex::new(WorkerMigrationStats::default()),
         })
-    }
-
-    fn bind(&self, wasm_os: &Arc<WasmOs>) {
-        if let Ok(mut g) = self.wasm_os.lock() {
-            *g = Some(Arc::clone(wasm_os));
-        }
     }
 }
 
 impl Entropy for WorkerMigrationProbe {
     fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), Errno> {
         if dest.len() == 24 {
-            let os_opt = self
-                .wasm_os
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().and_then(|w| w.active_os()));
-            if let Some(os) = os_opt {
+            if let Some(os) = self.os.get() {
                 let running = os.running_vm_pids();
                 let active = os.active_vcpu_count();
                 let tid = std::thread::current().id();
@@ -386,34 +371,24 @@ fn stores_execute_in_parallel_across_worker_threads_migrate_cleanly_and_drop_hos
                 .unwrap_or_else(|e| panic!("Host::with_workers: {e}")),
         );
         let probe = WorkerMigrationProbe::new();
-        let wasm_os = Arc::new(
-            WasmOs::with_host(Arc::clone(&host), 64 << 20)
-                .with_vcpus(2)
-                .with_entropy(Arc::clone(&probe) as Arc<dyn Entropy>),
-        );
-        probe.bind(&wasm_os);
 
         let mut base = BaseImage::new();
         base.insert_file("/bin/parent", 0o755, parent_wasm);
         base.insert_file("/bin/worker", 0o755, worker_wasm);
-        let cfg = VmRunConfig {
-            base_image: base,
-            binds: Vec::new(),
-            argv: vec!["/bin/parent".to_string()],
-            env: Vec::new(),
-            workdir: "/".to_string(),
-            interactive_tty: false,
-            raw_host_tty: false,
-            initial_winsize: WinSize::default(),
-            initial_stdin: Vec::new(),
-            network: NetworkConfig::default(),
+        let cfg = OsConfig {
+            rootfs: base,
+            argv: strs(&["/bin/parent"]),
+            memory_max: 64 << 20,
+            vcpus: 2,
+            entropy: Arc::clone(&probe) as Arc<dyn Entropy>,
+            ..OsConfig::default()
         };
-        let out = wasm_os
-            .run_vm(cfg, None, None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e}"));
+        let handle = start_os(&host, cfg).await;
+        probe.os.bind(handle.os());
+        let budget = Arc::clone(handle.budget());
+        let out = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
         assert_eq!(out.exit_code, 0);
-        assert_eq!(wasm_os.budget().used(), 0);
+        assert_eq!(budget.used(), 0);
 
         let st = probe.stats.lock().unwrap_or_else(|e| panic!("{e}"));
         let any_migrated = st.threads_by_pid.values().any(|set| set.len() >= 2);
@@ -424,7 +399,6 @@ fn stores_execute_in_parallel_across_worker_threads_migrate_cleanly_and_drop_hos
             any_migrated,
         );
         drop(st);
-        drop(wasm_os);
         drop(host);
         summary
     });

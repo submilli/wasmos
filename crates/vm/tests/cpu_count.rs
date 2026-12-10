@@ -10,9 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use support::{
-    Arg, BaseImage, Errno, NetworkConfig, VmRunConfig, WasmOs, WasmProg, WinSize, decode_i64s,
-};
+use support::{Arg, BaseImage, Errno, OsConfig, WasmProg, decode_i64s, strs, wasm_config};
 use wasmos_vm::{GuestFault, Host, KernelError, MAX_OS_VCPUS};
 
 fn fixture_bin(rel: &str) -> PathBuf {
@@ -34,26 +32,22 @@ fn run_busybox_with_vcpus(host: &Arc<Host>, bb_arc: &Arc<[u8]>, vcpus: usize, sc
     for applet in ["sh", "nproc", "cat", "grep", "echo", "head", "ls", "cut"] {
         base.insert_symlink(&format!("/bin/{applet}"), "/bin/busybox");
     }
-    let os = WasmOs::with_host(Arc::clone(host), 64 << 20).with_vcpus(vcpus);
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
-        env: vec!["PATH=/bin:/usr/bin".to_string(), "HOME=/root".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/sh", "-c", script]),
+        env: strs(&["PATH=/bin:/usr/bin", "HOME=/root"]),
+        memory_max: 64 << 20,
+        vcpus,
+        ..OsConfig::default()
     };
+    let os = host.create_os(cfg).unwrap_or_else(|e| panic!("create_os(vcpus={vcpus}): {e:?}"));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap_or_else(|e| panic!("build tokio rt: {e}"));
     let out = rt
-        .block_on(os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("run_vm(vcpus={vcpus}): {e:?}"));
+        .block_on(os.run())
+        .unwrap_or_else(|e| panic!("run(vcpus={vcpus}): {e:?}"));
     (out.exit_code, String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -140,10 +134,15 @@ fn sched_affinity_multiword_mask_and_vcpu_upper_bound() {
         .build()
         .unwrap_or_else(|e| panic!("build tokio rt: {e}"));
 
-    let os65 = WasmOs::with_host(Arc::clone(&host), 32 << 20).with_vcpus(65);
+    let cfg65 = OsConfig {
+        memory_max: 32 << 20,
+        vcpus: 65,
+        ..wasm_config(&wasm, &["/bin/aff65"], &[], b"")
+    };
+    let os65 = host.create_os(cfg65).unwrap_or_else(|e| panic!("create_os(65 vcpus): {e:?}"));
     let out = rt
-        .block_on(os65.run_command(&wasm, &["/bin/aff65"], &[], b""))
-        .unwrap_or_else(|e| panic!("run_command(65 vcpus): {e:?}"));
+        .block_on(os65.run())
+        .unwrap_or_else(|e| panic!("run(65 vcpus): {e:?}"));
     assert_eq!(out.exit_code, 0);
     let rets = decode_i64s(out.stdout.get(..40).unwrap_or(&[]));
     let einval = Errno::Einval.to_syscall_ret();
@@ -151,9 +150,13 @@ fn sched_affinity_multiword_mask_and_vcpu_upper_bound() {
     assert_eq!(read_u64_le(&out.stdout, 40), Some(u64::MAX));
     assert_eq!(read_u64_le(&out.stdout, 48), Some(1));
 
-    // Exceeding MAX_OS_VCPUS is rejected at OS startup with EINVAL.
-    let os_too_many = WasmOs::with_host(host, 16 << 20).with_vcpus(MAX_OS_VCPUS.saturating_add(1));
-    let err = rt.block_on(os_too_many.run_command(&wasm, &["/bin/aff_bad"], &[], b""));
+    // Exceeding MAX_OS_VCPUS is rejected with EINVAL when the OS is created.
+    let cfg_too_many = OsConfig {
+        memory_max: 16 << 20,
+        vcpus: MAX_OS_VCPUS.saturating_add(1),
+        ..wasm_config(&wasm, &["/bin/aff_bad"], &[], b"")
+    };
+    let err = host.create_os(cfg_too_many);
     assert!(
         matches!(err, Err(KernelError::Guest(GuestFault::InvalidBinary { errno: Errno::Einval, .. }))),
         "expected EINVAL for vcpus > MAX_OS_VCPUS, got: {err:?}"

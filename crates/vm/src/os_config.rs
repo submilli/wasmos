@@ -1,0 +1,161 @@
+//! [`OsConfig`]: everything the embedder decides about one OS before it exists
+//! (`docs/arch.md` §5.4, §12.1, §12.2; `docs/arch-plan.md` M7-01).
+//!
+//! An OS is configured once, by value. There are no setters on a created [`crate::Os`]: what
+//! [`crate::Host::create_os`] was given is what the OS runs with.
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use tokio::sync::mpsc;
+use wasmos_abi::Errno;
+use wasmos_kernel::budget::DEFAULT_MAX_VMAS_PER_OS;
+use wasmos_kernel::clock::{Clock, HostClock};
+use wasmos_kernel::entropy::{Entropy, HostEntropy};
+use wasmos_kernel::net::{HostNetProvider, NetworkConfig, TokioHostNet};
+use wasmos_kernel::oom::OomPolicy;
+use wasmos_kernel::state::DEFAULT_PIDS_MAX;
+use wasmos_kernel::tty::WinSize;
+use wasmos_kernel::vfs::{BaseImage, BindMount, HostFs, StdHostFs};
+
+use crate::epoch::{DEFAULT_SLICE_TICKS, validate_slice_ticks};
+use crate::error::{GuestFault, KernelError, VmInputEvent};
+use crate::state::StoreResourceLimits;
+
+/// Default number of vCPUs of an [`crate::Os`] (`docs/arch.md` §4.1).
+pub const DEFAULT_OS_VCPUS: usize = 1;
+
+/// Most vCPUs an [`crate::Os`] can have (Linux and musl's `CPU_SETSIZE`).
+pub const MAX_OS_VCPUS: usize = 1024;
+
+/// Default memory limit of an [`crate::Os`]: 512 MiB, the default of `wasmos run --memory`.
+pub const DEFAULT_OS_MEMORY_MAX: u64 = 512 << 20;
+
+/// The console of an OS: what file descriptors 0, 1 and 2 of the main process are, and how the
+/// embedder feeds and reads them (`docs/arch.md` §5.5).
+///
+/// By default the three are a pipe holding [`Self::stdin`] and two captures, which
+/// [`crate::RunOutput`] returns when the OS has ended.
+#[derive(Default)]
+pub struct Console {
+    /// Make the three descriptors one terminal with a line discipline, the controlling terminal
+    /// of the main process's session.
+    pub tty: bool,
+    /// The host terminal behind [`Self::tty`] is in raw mode, so the guest's line discipline does
+    /// the echoing and the signal keys.
+    pub raw: bool,
+    /// Window size of the terminal when the OS starts.
+    pub winsize: WinSize,
+    /// Input that is there from the start: the whole of standard input when there is no
+    /// [`Self::input`], and what a terminal has typed ahead otherwise.
+    pub stdin: Vec<u8>,
+    /// Input, resizes and signals while the OS runs. Closing the channel is end of input. An OS
+    /// with an open channel is never deadlocked: input may still come.
+    pub input: Option<mpsc::UnboundedReceiver<VmInputEvent>>,
+    /// Receives what the guest writes to the console as it is written, in place of the
+    /// captures.
+    pub output: Option<mpsc::UnboundedSender<Vec<u8>>>,
+}
+
+/// Configuration of one [`crate::Os`], passed to [`crate::Host::create_os`].
+///
+/// `OsConfig::default()` is an OS with an empty root, one vCPU, 512 MiB, no host mounts, the
+/// host's clock and entropy, and a captured console; set the fields that differ:
+///
+/// ```ignore
+/// let os = host.create_os(OsConfig {
+///     rootfs,
+///     argv: vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],
+///     memory_max: 256 << 20,
+///     ..OsConfig::default()
+/// })?;
+/// ```
+pub struct OsConfig {
+    /// The root filesystem the overlay starts from.
+    pub rootfs: BaseImage,
+    /// Host directories and files bound into the namespace.
+    pub mounts: Vec<BindMount>,
+    /// The command. `argv[0]` is found as `docker run` finds it (`docs/arch.md` §12.4); an empty
+    /// `argv` runs `/bin/sh`.
+    pub argv: Vec<String>,
+    /// Environment of the main process.
+    pub env: Vec<String>,
+    /// Working directory of the main process.
+    pub cwd: String,
+    /// Run the command under the built-in init, as `docker run --init` does with tini: PID 1 is
+    /// a process of the kernel's own and the command is PID 2 (`docs/arch.md` §12.4).
+    pub init: bool,
+    /// Number of vCPUs: how many processes run at the same instant (`1..=MAX_OS_VCPUS`).
+    pub vcpus: usize,
+    /// Memory limit in bytes (`docs/arch.md` §6.4).
+    pub memory_max: u64,
+    /// What happens when the OS reaches [`Self::memory_max`].
+    pub oom_policy: OomPolicy,
+    /// Most mappings (VMAs) the OS may hold at once; each is a host mapping (`docs/arch.md` §6.2).
+    pub max_vmas: u64,
+    /// Most tasks, processes and threads together (`pids.max`; at least 1).
+    pub pids_max: u64,
+    /// Length of a time slice in ticks of the Host's epoch ticker (`1..=MAX_SLICE_TICKS`;
+    /// `docs/arch.md` §4.5). [`crate::duration_to_slice_ticks`] converts a duration.
+    pub slice_ticks: u64,
+    /// Limits on each process's `Store` (`docs/arch.md` §3.7).
+    pub store_limits: StoreResourceLimits,
+    /// Network mode, published ports and DNS servers.
+    pub net: NetworkConfig,
+    /// Host sockets, for the destinations [`Self::net`] allows.
+    pub host_net: Arc<dyn HostNetProvider>,
+    /// The host filesystem behind [`Self::mounts`].
+    pub host_fs: Arc<dyn HostFs>,
+    /// Monotonic and wall time.
+    pub clock: Arc<dyn Clock>,
+    /// Random bytes (`getrandom`, `/dev/urandom`, `AT_RANDOM`).
+    pub entropy: Arc<dyn Entropy>,
+    /// Standard input, output and error of the main process.
+    pub console: Console,
+}
+
+impl Default for OsConfig {
+    fn default() -> Self {
+        Self {
+            rootfs: BaseImage::new(),
+            mounts: Vec::new(),
+            argv: Vec::new(),
+            env: Vec::new(),
+            cwd: "/".to_string(),
+            init: false,
+            vcpus: DEFAULT_OS_VCPUS,
+            memory_max: DEFAULT_OS_MEMORY_MAX,
+            oom_policy: OomPolicy::default(),
+            max_vmas: DEFAULT_MAX_VMAS_PER_OS,
+            pids_max: DEFAULT_PIDS_MAX,
+            slice_ticks: DEFAULT_SLICE_TICKS,
+            store_limits: StoreResourceLimits::from_env(),
+            net: NetworkConfig::default(),
+            host_net: Arc::new(TokioHostNet),
+            host_fs: Arc::new(StdHostFs),
+            clock: Arc::new(HostClock::new()),
+            entropy: Arc::new(HostEntropy),
+            console: Console::default(),
+        }
+    }
+}
+
+impl OsConfig {
+    /// Refuses a configuration no OS can run with (`EINVAL`).
+    pub(crate) fn validate(&self) -> Result<(), KernelError> {
+        if self.vcpus == 0 || self.vcpus > MAX_OS_VCPUS {
+            return Err(KernelError::Guest(GuestFault::invalid_binary(
+                Errno::Einval,
+                format!("OS vCPU count (`vcpus`) must be within 1..={MAX_OS_VCPUS}"),
+            )));
+        }
+        if self.pids_max == 0 {
+            return Err(KernelError::Guest(GuestFault::invalid_binary(
+                Errno::Einval,
+                "OS task limit (`pids_max`) must be at least 1",
+            )));
+        }
+        validate_slice_ticks(self.slice_ticks)
+    }
+}

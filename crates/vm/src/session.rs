@@ -1,126 +1,88 @@
-//! Per-session [`Os`] bootstrap, the main process's [`ProcessVm`] registration (PID 1, or PID 2
-//! under the built-in init), host event draining, and output collection (`docs/arch.md` §3.2,
-//! §3.3, §4.2, §4.3, §12.4; `docs/arch-plan.md` M1-08, M2-01, M2-02).
+//! Building an [`Os`] from its [`OsConfig`], registering the main process's `ProcessVm` (PID 1,
+//! or PID 2 under the built-in init), and collecting the output of a run (`docs/arch.md` §3.2,
+//! §3.3, §4.2, §4.3, §12.2, §12.4; `docs/arch-plan.md` M1-08, M2-01, M2-02, M7-01).
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 use wasmos_abi::TargetHeader;
 use wasmos_abi::linux::{O_RDWR, O_WRONLY, RLIMIT_NPROC};
-use wasmos_kernel::budget::BudgetedVec;
+use wasmos_kernel::budget::{BudgetedVec, MemoryBudget, SharedBudgetGuard};
 use wasmos_kernel::crash::CrashLog;
 use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
 use wasmos_kernel::fork_policy::ForkRefusalLog;
-use wasmos_kernel::net::{NetSubsystem, NetworkConfig};
+use wasmos_kernel::net::NetSubsystem;
 use wasmos_kernel::rlimit::Rlimits;
 use wasmos_kernel::sched::{INIT_PID, TimerHeap, VmSchedHook};
 use wasmos_kernel::signal::{SignalActions, SignalsV2};
 use wasmos_kernel::state::{
     FdEntry, FutexTable, KernelState, OpenFileKind, ProcRunState, ProcessEntry, ThreadEntry,
 };
-use wasmos_kernel::tty::{Tty, WinSize};
-use wasmos_kernel::vfs::{BaseImage, BindMount, FsAsyncQueue, Vfs, normalize_lexical};
+use wasmos_kernel::tty::Tty;
+use wasmos_kernel::vfs::{BindMount, FsAsyncQueue, HostFs, Vfs};
 use wasmtime::Module;
 
-use crate::error::{KernelBug, OsOutcome, RunOutput, VmInputEvent};
+use crate::error::{KernelBug, OsOutcome, RunOutput};
+use crate::host::Host;
 use crate::loader::PreparedProcessVm;
-use crate::os::{Os, WasmOs};
+use crate::os::Os;
+use crate::os_config::OsConfig;
+use crate::os_instance::OsParts;
 use crate::run_queue::OsRunQueue;
 
-pub(crate) struct SessionInit<'a> {
-    pub(crate) exe_path: &'a str,
+/// What [`Os::start`] still needs from the configuration once the kernel state exists
+/// (`crate::os`).
+pub(crate) struct BootSpec {
+    pub(crate) argv: Vec<String>,
+    pub(crate) env: Vec<String>,
+    pub(crate) cwd: String,
+    pub(crate) mounts: Vec<BindMount>,
+    pub(crate) host_fs: Arc<dyn HostFs>,
+    pub(crate) init: bool,
+    pub(crate) tty: bool,
+}
+
+/// The main process's executable, found and compiled: what its `ProcessVm` is loaded from and
+/// what its process entry records.
+pub(crate) struct MainImage {
+    /// Normalized path of the executable.
+    pub(crate) exe_path: String,
+    /// `argv` after `#!` resolution.
+    pub(crate) argv: Vec<String>,
+    pub(crate) env: Vec<String>,
+    /// Normalized working directory.
+    pub(crate) cwd: String,
     pub(crate) wasm_bytes: Arc<[u8]>,
-    pub(crate) wasm_budget: Option<wasmos_kernel::budget::SharedBudgetGuard>,
+    /// Charge for an executable read from a bind mount, which the overlay does not hold.
+    pub(crate) wasm_budget: Option<SharedBudgetGuard>,
     pub(crate) module: Module,
     pub(crate) target_header: TargetHeader,
-    pub(crate) base_image: BaseImage,
-    pub(crate) binds: Vec<BindMount>,
-    pub(crate) argv: &'a [&'a str],
-    pub(crate) env: &'a [&'a str],
-    pub(crate) workdir: &'a str,
-    pub(crate) interactive_tty: bool,
-    pub(crate) raw_host_tty: bool,
-    pub(crate) initial_winsize: WinSize,
-    pub(crate) stdin: &'a [u8],
-    pub(crate) network: NetworkConfig,
-    pub(crate) input_rx: Option<mpsc::UnboundedReceiver<VmInputEvent>>,
-    pub(crate) output_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
 }
 
-impl<'a> SessionInit<'a> {
-    pub(crate) fn batch(
-        exe_path: &'a str,
-        wasm_bytes: Arc<[u8]>,
-        module: Module,
-        target_header: TargetHeader,
-        argv: &'a [&'a str],
-        env: &'a [&'a str],
-        stdin: &'a [u8],
-    ) -> Self {
-        Self {
-            exe_path,
-            wasm_bytes,
-            wasm_budget: None,
-            module,
-            target_header,
-            base_image: BaseImage::new(),
-            binds: Vec::new(),
-            argv,
-            env,
-            workdir: "/",
-            interactive_tty: false,
-            raw_host_tty: false,
-            initial_winsize: WinSize::default(),
-            stdin,
-            network: NetworkConfig::default(),
-            input_rx: None,
-            output_tx: None,
-        }
-    }
-}
-
-pub(crate) struct SessionBootstrap {
-    pub(crate) os: Arc<Os>,
-    pub(crate) root_fds: BTreeMap<i32, FdEntry>,
-}
-
-fn build_vfs(
-    wasm_os: &WasmOs,
-    mut base: BaseImage,
-    binds: Vec<BindMount>,
-    net: &NetworkConfig,
-) -> Vfs {
-    for (p, bytes) in &wasm_os.bin_bytes {
-        base.insert_file(p, 0o755, Arc::clone(bytes));
-    }
-    if net.mode.allows_external() {
+fn build_vfs(config: &mut OsConfig, budget: &Arc<MemoryBudget>) -> Vfs {
+    let mut base = std::mem::take(&mut config.rootfs);
+    if config.net.mode.allows_external() {
         let mut resolv = String::from("# Generated by WasmOS\noptions timeout:2 attempts:2\n");
-        if net.dns_servers.is_empty() {
+        if config.net.dns_servers.is_empty() {
             resolv.push_str("nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
         } else {
-            for ns in &net.dns_servers {
+            for ns in &config.net.dns_servers {
                 resolv.push_str(&format!("nameserver {ns}\n"));
             }
         }
         base.insert_file("/etc/resolv.conf", 0o644, resolv.into_bytes());
     }
-    let mut vfs = Vfs::with_host_fs(
-        &base,
-        Arc::clone(&wasm_os.budget),
-        Arc::clone(&wasm_os.host_fs),
-    );
-    vfs.set_clock(Arc::clone(&wasm_os.clock));
-    for b in binds {
-        vfs.add_canonical_bind_mount(&b.guest_prefix, b.host_root, b.read_only);
-    }
+    let mut vfs = Vfs::with_host_fs(&base, Arc::clone(budget), Arc::clone(&config.host_fs));
+    vfs.set_clock(Arc::clone(&config.clock));
     vfs
 }
 
-fn init_root_fds(kernel: &mut KernelState, interactive_tty: bool) -> BTreeMap<i32, FdEntry> {
-    let [in_ofd, out_ofd, err_ofd] = if interactive_tty {
+/// Opens descriptors 0, 1 and 2 of the main process: the terminal, or a pipe and two captures.
+pub(crate) fn init_root_fds(kernel: &mut KernelState, tty: bool) -> BTreeMap<i32, FdEntry> {
+    let [in_ofd, out_ofd, err_ofd] = if tty {
         let tty_ofd = kernel.alloc_ofd(OpenFileKind::Tty, O_RDWR);
         kernel.retain_ofd(tty_ofd);
         kernel.retain_ofd(tty_ofd);
@@ -132,49 +94,22 @@ fn init_root_fds(kernel: &mut KernelState, interactive_tty: bool) -> BTreeMap<i3
             kernel.alloc_ofd(OpenFileKind::StderrCapture, O_WRONLY),
         ]
     };
-    BTreeMap::from([
-        (
-            0,
-            FdEntry {
-                ofd_id: in_ofd,
-                cloexec: false,
-            },
-        ),
-        (
-            1,
-            FdEntry {
-                ofd_id: out_ofd,
-                cloexec: false,
-            },
-        ),
-        (
-            2,
-            FdEntry {
-                ofd_id: err_ofd,
-                cloexec: false,
-            },
-        ),
-    ])
+    let entry = |ofd_id| FdEntry { ofd_id, cloexec: false };
+    BTreeMap::from([(0, entry(in_ofd)), (1, entry(out_ofd)), (2, entry(err_ofd))])
 }
 
-pub(crate) fn build_os(
-    wasm_os: &WasmOs,
-    init: &mut SessionInit<'_>,
-) -> Result<SessionBootstrap, KernelBug> {
-    let input_rx = init.input_rx.take();
-    let has_live_input = input_rx.is_some();
-    let network = std::mem::take(&mut init.network);
-    let vfs = build_vfs(
-        wasm_os,
-        std::mem::take(&mut init.base_image),
-        std::mem::take(&mut init.binds),
-        &network,
-    );
-    let mut tty = Tty::new(init.interactive_tty, init.raw_host_tty);
-    tty.winsize = init.initial_winsize;
-    if init.interactive_tty {
-        if !init.stdin.is_empty() {
-            let _ = tty.feed_input(init.stdin);
+/// Builds the kernel state of a new [`Os`] from a validated `config`: the namespace, the
+/// console, the budget and the run queue, with no process in it yet (`docs/arch.md` §12.2).
+pub(crate) fn build_os(host: &Arc<Host>, mut config: OsConfig) -> Os {
+    let budget = MemoryBudget::with_config(config.memory_max, config.oom_policy, config.max_vmas);
+    let vfs = build_vfs(&mut config, &budget);
+    let console = config.console;
+    let has_live_input = console.input.is_some();
+    let mut tty = Tty::new(console.tty, console.raw);
+    tty.winsize = console.winsize;
+    if console.tty {
+        if !console.stdin.is_empty() {
+            let _ = tty.feed_input(&console.stdin);
         }
         if !has_live_input {
             tty.host_eof = true;
@@ -188,31 +123,30 @@ pub(crate) fn build_os(
         Arc::clone(net_wakes.notify_handle()),
     );
     let net = NetSubsystem::with_host_net(
-        network,
-        Arc::clone(&wasm_os.budget),
+        config.net,
+        Arc::clone(&budget),
         net_wakes.clone(),
-        Arc::clone(&wasm_os.host_net),
+        config.host_net,
     );
-    let mut kernel = KernelState {
-        budget: Arc::clone(&wasm_os.budget),
+    let kernel = KernelState {
+        budget: Arc::clone(&budget),
         shm: wasmos_kernel::mm::SharedObjectTable::new(Arc::new(crate::shm::HostSharedMemProvider)),
         ipc: Default::default(),
-        vcpu_count: wasm_os.vcpus,
-        pids_max: wasm_os.pids_max,
+        vcpu_count: config.vcpus,
+        pids_max: config.pids_max,
         pids_max_events: 0,
         fiber_stack_bytes: u64::try_from(crate::host_config::fiber_stack_charge(
-            wasm_os.fiber_stack_size(),
+            host.fiber_stack_size(),
         ))
         .unwrap_or(u64::MAX),
-        boot_instant: wasm_os.clock.now_instant(),
-        clock: Arc::clone(&wasm_os.clock),
+        boot_instant: config.clock.now_instant(),
+        clock: config.clock,
         vfs,
         fs_async: FsAsyncQueue::new(net_wakes.clone()),
         tty,
         tty_wq: WaitQueue::new(),
         ptys: Default::default(),
         net,
-        bin_bytes: wasm_os.bin_bytes.clone(),
         current_pid: 1,
         current_tid: 1,
         next_pid: 2,
@@ -231,46 +165,43 @@ pub(crate) fn build_os(
         pipes: BTreeMap::new(),
         proc_run_queue: VecDeque::new(),
         sched_hook: Some(Arc::clone(&sched) as Arc<dyn VmSchedHook>),
-        stdin_data: init.stdin.to_vec(),
+        stdin_data: console.stdin,
         stdin_pos: 0,
-        stdout_buf: BudgetedVec::new(Arc::clone(&wasm_os.budget)),
-        stderr_buf: BudgetedVec::new(Arc::clone(&wasm_os.budget)),
-        live_out_tx: init.output_tx.take(),
-        entropy: Arc::clone(&wasm_os.entropy),
+        stdout_buf: BudgetedVec::new(Arc::clone(&budget)),
+        stderr_buf: BudgetedVec::new(Arc::clone(&budget)),
+        live_out_tx: console.output,
+        entropy: config.entropy,
         sig2: SignalsV2::default(),
         crashes: CrashLog::new(),
         fork_refusals: ForkRefusalLog::new(),
     };
-    if wasm_os.init {
-        let argv: Vec<String> = init.argv.iter().map(|&a| a.to_string()).collect();
-        kernel
-            .install_builtin_init(&argv)
-            .map_err(|_| KernelBug::Invariant("built-in init installed into a non-empty kernel"))?;
-    }
-    let root_fds = init_root_fds(&mut kernel, init.interactive_tty);
-    let os = Arc::new(Os::new(
+    Os::new(OsParts {
         kernel,
         sched,
-        Arc::clone(&wasm_os.host),
-        wasm_os.vcpus,
-        wasm_os.slice_ticks,
-        wasm_os.store_limits,
+        host: Arc::clone(host),
+        vcpus: config.vcpus,
+        slice_ticks: config.slice_ticks,
+        store_limits: config.store_limits,
         net_wakes,
         timer_notify,
-        input_rx,
-        wasm_os.bins.clone(),
-        wasm_os.bin_bytes.clone(),
-    ));
-    wasm_os.record_active_os(&os);
-
-    Ok(SessionBootstrap { os, root_fds })
+        input_rx: console.input,
+        boot: BootSpec {
+            argv: config.argv,
+            env: config.env,
+            cwd: config.cwd,
+            mounts: config.mounts,
+            host_fs: config.host_fs,
+            init: config.init,
+            tty: console.tty,
+        },
+    })
 }
 
 /// Registers the main process, `prepared`: PID 1, or PID 2 under the built-in init, a child of
 /// it. Either way it leads its own session and process group, which own the controlling TTY.
 pub(crate) fn register_main(
     os: &Arc<Os>,
-    init: &SessionInit<'_>,
+    main: MainImage,
     root_fds: BTreeMap<i32, FdEntry>,
     prepared: PreparedProcessVm,
 ) -> Result<(), KernelBug> {
@@ -279,7 +210,7 @@ pub(crate) fn register_main(
     let main_fork_info = prepared.spawned.fork_info.clone();
     let kb_addr = prepared.spawned.thread_ctx.kb_addr();
     let pid = os.main_pid();
-    let (main_vm, main_mm) = prepared.into_process_vm(os, pid, init.module.clone());
+    let (main_vm, main_mm) = prepared.into_process_vm(os, pid, main.module);
     os.note_fork_info(pid, &main_fork_info);
 
     let displaced = {
@@ -296,11 +227,11 @@ pub(crate) fn register_main(
                 ppid,
                 pgid: pid,
                 sid: pid,
-                exe_path: normalize_lexical(init.exe_path),
-                argv: init.argv.iter().map(|&a| a.to_string()).collect(),
-                env: init.env.iter().map(|&e| e.to_string()).collect(),
-                wasm_bytes: Arc::clone(&init.wasm_bytes),
-                wasm_budget: init.wasm_budget.clone(),
+                exe_path: main.exe_path,
+                argv: main.argv,
+                env: main.env,
+                wasm_bytes: main.wasm_bytes,
+                wasm_budget: main.wasm_budget,
                 is_dynamic,
                 loaded_dsos: main_loaded_dsos,
                 fork_info: main_fork_info,
@@ -308,7 +239,7 @@ pub(crate) fn register_main(
                 mm: main_mm,
                 fds: root_fds,
                 rlimits: Rlimits::DEFAULT.with(RLIMIT_NPROC, (pids_max, pids_max)),
-                cwd: normalize_lexical(init.workdir),
+                cwd: main.cwd,
                 umask: 0o022,
                 sig_actions: SignalActions::default(),
                 sig_pending: wasmos_kernel::signal::SigPending::default(),

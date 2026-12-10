@@ -8,12 +8,14 @@
 
 #[cfg(unix)]
 mod unix_tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use wasmos_vm::{OsOutcome, RunOutput};
 
     use super::support::{
-        Arg, Errno, PAGE_SIZE, TargetHeader, WasmOs, WasmProg, decode_i64s, linux, push_uleb,
+        Arg, Errno, OsConfig, PAGE_SIZE, TargetHeader, WasmProg, decode_i64s, linux, new_host,
+        push_uleb, start_os, wasm_config,
     };
 
     const P: u64 = PAGE_SIZE;
@@ -24,28 +26,32 @@ mod unix_tests {
         i32::from_ne_bytes(v.to_ne_bytes())
     }
 
-    fn run_multi_vcpu(os: &WasmOs, wasm: &[u8], name: &str) -> RunOutput {
+    /// Runs `wasm` as `name` in an OS of 32 MiB on 2 vCPUs on a new Host, then checks that
+    /// nothing of the run is left charged or reserved.
+    fn run_multi_vcpu(wasm: &[u8], name: &str) -> RunOutput {
+        let host = new_host();
+        let cfg =
+            OsConfig { memory_max: 32 << 20, vcpus: 2, ..wasm_config(wasm, &[name], &[], b"") };
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(os.vcpu_count().max(2))
+            .worker_threads(2)
             .enable_all()
             .build()
             .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-        rt.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                os.run_command(wasm, &[name], &[], b""),
-            )
+        let (out, budget) = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let handle = start_os(&host, cfg).await;
+                let budget = Arc::clone(handle.budget());
+                (handle.wait().await, budget)
+            })
             .await
             .unwrap_or_else(|_| panic!("{name} timed out"))
-            .unwrap_or_else(|e| panic!("run_command({name}) failed: {e:?}"))
-        })
-    }
-
-    fn assert_zero_after_run(os: &WasmOs) {
-        assert_eq!(os.budget().used(), 0, "budget must return to 0 after run");
-        assert_eq!(os.budget().vma_count(), 0, "vma_count must return to 0 after run");
-        assert_eq!(os.host().live_address_spaces(), 0, "all hostmem reservations must drop");
-        assert_eq!(os.host().committed_address_space_bytes(), 0, "committed hostmem bytes must be 0");
+        });
+        let out = out.unwrap_or_else(|e| panic!("run({name}) failed: {e:?}"));
+        assert_eq!(budget.used(), 0, "budget must return to 0 after run");
+        assert_eq!(budget.vma_count(), 0, "vma_count must return to 0 after run");
+        assert_eq!(host.live_address_spaces(), 0, "all hostmem reservations must drop");
+        assert_eq!(host.committed_address_space_bytes(), 0, "committed hostmem bytes must be 0");
+        out
     }
 
     fn emit_off(p: &mut WasmProg, off: u64) {
@@ -318,13 +324,11 @@ mod unix_tests {
         emit_i64_load_record(&mut p, pview, 24);
         p.exit_group(0);
 
-        let os = WasmOs::new(32 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")).with_vcpus(2);
-        let out = run_multi_vcpu(&os, &p.finish_raw(), "/bin/m607_mutex");
+        let out = run_multi_vcpu(&p.finish_raw(), "/bin/m607_mutex");
         assert_eq!(out.outcome, OsOutcome::Exited(0), "crashes: {:?}", out.crashes);
         let vals = decode_i64s(&out.stdout);
         assert_eq!(vals.get(..3), Some(&[0, 2 * ITERS, 0][..]));
         assert!(vals.get(3).copied().unwrap_or(0) > 0, "expected real FUTEX_WAKE wakes, got {vals:?}");
-        assert_zero_after_run(&os);
     }
 
     /// Two processes on 2 vCPUs sharing `MAP_SHARED | MAP_ANONYMOUS` (child relocated via
@@ -390,8 +394,7 @@ mod unix_tests {
         emit_i64_load_record(&mut p, pmap, 40);
         p.exit_group(0);
 
-        let os = WasmOs::new(32 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")).with_vcpus(2);
-        let out = run_multi_vcpu(&os, &p.finish_raw(), "/bin/m607_pi");
+        let out = run_multi_vcpu(&p.finish_raw(), "/bin/m607_pi");
         assert_eq!(out.outcome, OsOutcome::Exited(0), "crashes: {:?}", out.crashes);
         let vals = decode_i64s(&out.stdout);
         assert_eq!(vals.len(), 6);
@@ -400,7 +403,6 @@ mod unix_tests {
         assert_eq!(owner_word & linux::FUTEX_TID_MASK, 1);
         assert_eq!(vals.first().copied(), Some(0));
         assert_eq!(vals.get(2..6), Some(&[0, 0, 2 * ITERS, 0][..]));
-        assert_zero_after_run(&os);
     }
 
     /// Two processes on 2 vCPUs (child relocated with `mremap(MREMAP_FIXED)`): proves
@@ -487,11 +489,9 @@ mod unix_tests {
         emit_i64_load_record(&mut p, pmap, 72);
         p.exit_group(0);
 
-        let os = WasmOs::new(32 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")).with_vcpus(2);
-        let out = run_multi_vcpu(&os, &p.finish_raw(), "/bin/m607_requeue");
+        let out = run_multi_vcpu(&p.finish_raw(), "/bin/m607_requeue");
         assert_eq!(out.outcome, OsOutcome::Exited(0), "crashes: {:?}", out.crashes);
         assert_eq!(decode_i64s(&out.stdout), vec![0, 1, Errno::Etimedout.to_syscall_ret()]);
-        assert_zero_after_run(&os);
     }
 }
 

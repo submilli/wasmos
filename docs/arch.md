@@ -1116,12 +1116,16 @@ let os = host.create_os(OsConfig {
     clock, entropy, console,
 })?;
 
-let handle = os.start()?;                 // boots pid 1
-handle.signal(Signal::TERM)?;             // also: resize, exec a new process, stats, events
-let outcome = handle.wait().await;
+let handle = os.start().await?;           // boots the main process
+handle.send_signal(SIGTERM)?;             // also: resize, console input, stats, events
+let outcome = handle.wait().await?;
 ```
 
-States: created → running → shutting down → ended. Shutdown sends `SIGTERM` to the main process ([12.4](#124-pid-1)), waits a grace period, then kills every process. Dropping the OS releases every Store, mapping and budget charge.
+`create_os` checks the configuration and builds the kernel state: the filesystem, the budget, the console. Nothing runs yet and no host directory has been opened. `start` mounts the host directories, finds the command in the OS's own filesystem as `execve` would (a path, or a name on `PATH`; a script by its `#!` line), loads it as the main process and hands the OS to the Host's worker pool. A command that cannot be loaded is an error of `start`, and the OS is gone. An `Os` is used once: `start` consumes it. `os.run()` is `start` and `wait` in one call, and `os.inspect()` loads the command without running it and reports how it was built.
+
+The `OsHandle` is the embedder's end of a running OS. It gives everything the `Os` does (signals, console input, resize, the kernel state for inspection, `state()`), and other tasks hold the same `Os` through `handle.os()`. `wait` returns when the OS has ended, with its outcome. Dropping the handle, or the future of `wait`, kills the OS and returns only after its threads have stopped and every process's Store and mappings are gone. What is left is the kernel's own state (its tables, the files of its filesystem and what those charge), which goes with the last reference to the `Os`: when the handle held the only one, the budget is at zero when the drop returns.
+
+States: created → running → shutting down → ended (`Os::state`). Shutdown sends `SIGTERM` to the main process ([12.4](#124-pid-1)), waits a grace period, then kills every process.
 
 ### 12.3 Outcomes
 
@@ -1138,7 +1142,7 @@ An OS ends with exactly one outcome, that of its main process: pid 1, or pid 2 u
 
 ### 12.4 PID 1
 
-By default there is no init process: PID 1 is the command the OS was started with. With the built-in init (`wasmos run --init`, `WasmOs::with_init`; `crates/kernel/src/sched/init.rs`), PID 1 is a process of the kernel's own and the command is PID 2, as with `docker run --init` and tini. Either way the command is the *main process* (`KernelState::main_pid`): its exit ends the OS, its status is the outcome ([12.3](#123-outcomes)), and its crash is the one the CLI reports.
+By default there is no init process: PID 1 is the command the OS was started with. With the built-in init (`wasmos run --init`, `OsConfig::init`; `crates/kernel/src/sched/init.rs`), PID 1 is a process of the kernel's own and the command is PID 2, as with `docker run --init` and tini. Either way the command is the *main process* (`KernelState::main_pid`): its exit ends the OS, its status is the outcome ([12.3](#123-outcomes)), and its crash is the one the CLI reports.
 
 The command is found as `docker run` finds it (`resolve_executable_or_shebang`, `crates/kernel/src/syscall/spawn_exec.rs`): a name without a `/` is looked up on the `PATH` of its environment (the image's, with `-e` over it), or on Docker's default `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` when that sets none, and must be a regular file with an execute bit; `argv[0]` stays the name as given. A `#!` script runs its interpreter with the script's path, which is not looked up, as on Linux.
 

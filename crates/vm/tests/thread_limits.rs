@@ -14,13 +14,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Errno, NetworkConfig, TargetHeader, VmInputEvent, VmRunConfig, WasmOs,
-    WasmProg, WinSize, decode_i64s, kernel_block, linux, push_sleb, push_uleb,
+    Arg, BaseImage, Console, Errno, LeakCheck, OsConfig, TargetHeader, VmInputEvent, WasmProg,
+    decode_i64s, kernel_block, linux, new_host, push_sleb, push_uleb, start_os, strs,
+    test_runtime, wasm_config,
 };
 use tokio::sync::mpsc;
 use wasmos_vm::{
     DEFAULT_FIBER_STACK_SIZE, Host, KernelError, MIN_FIBER_STACK_SIZE, OOM_KILLED_EXIT_CODE,
-    OomPolicy, OsOutcome, RunOutput,
+    OomPolicy, Os, OsOutcome, RunOutput,
 };
 
 const THREAD_FLAGS: u64 = linux::CLONE_VM
@@ -50,19 +51,34 @@ fn emit_call(b: &mut Vec<u8>, idx: u32) {
     push_uleb(b, u64::from(idx));
 }
 
-fn run_on_os(os: &WasmOs, wasm: &[u8], name: &str) -> RunOutput {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio rt: {e}"));
-    rt.block_on(os.run_command(wasm, &[name], &[], b""))
-        .unwrap_or_else(|e| panic!("run_command({name}): {e:?}"))
+/// An OS on `host` configured by `config` whose command is `wasm` at `name`.
+fn create_os(host: &Arc<Host>, wasm: &[u8], name: &str, config: OsConfig) -> Os {
+    host.create_os(config_for(wasm, name, config))
+        .unwrap_or_else(|e| panic!("create_os({name}): {e:?}"))
 }
 
-fn assert_clean(os: &WasmOs) {
-    assert_eq!(os.budget().used(), 0, "memory budget must return to 0");
-    assert_eq!(os.budget().vma_count(), 0, "VMA count must return to 0");
-    assert_eq!(os.host().live_address_spaces(), 0, "hostmem reservations leaked");
+/// `config` with `wasm` installed at `name` as its command.
+fn config_for(wasm: &[u8], name: &str, config: OsConfig) -> OsConfig {
+    let installed = wasm_config(wasm, &[name], &[], b"");
+    OsConfig { rootfs: installed.rootfs, argv: installed.argv, ..config }
+}
+
+/// Runs `os` to its end and checks that it released everything ([`assert_clean`]).
+fn run_on_os(os: Os) -> RunOutput {
+    let host = Arc::clone(os.host());
+    test_runtime().block_on(async {
+        let handle = os.start().await.unwrap_or_else(|e| panic!("start: {e:?}"));
+        let leak = LeakCheck::of(&handle);
+        let out = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
+        assert_clean(&host, &leak);
+        out
+    })
+}
+
+fn assert_clean(host: &Host, leak: &LeakCheck) {
+    assert_eq!(leak.budget.used(), 0, "memory budget must return to 0");
+    assert_eq!(leak.budget.vma_count(), 0, "VMA count must return to 0");
+    assert_eq!(host.live_address_spaces(), 0, "hostmem reservations leaked");
 }
 
 fn emit_gate_worker(p: &mut WasmProg, gate: i64) {
@@ -245,12 +261,13 @@ fn thread_bomb_hits_pids_max_with_eagain_and_recovers_after_exits() {
     let host = Arc::new(
         Host::with_fiber_stack_size(512 << 10).unwrap_or_else(|e| panic!("Host: {e:?}")),
     );
-    let os = WasmOs::with_host(host, 64 << 20).with_pids_max(8).with_vcpus(2);
+    let wasm = build_thread_bomb_wasm(24, true, true);
+    let config = OsConfig { memory_max: 64 << 20, pids_max: 8, vcpus: 2, ..OsConfig::default() };
+    let os = create_os(&host, &wasm, "/bin/thread_bomb", config);
     assert_eq!(os.pids_max(), 8);
     assert_eq!(os.fiber_stack_size(), 512 << 10);
 
-    let wasm = build_thread_bomb_wasm(24, true, true);
-    let out = run_on_os(&os, &wasm, "/bin/thread_bomb");
+    let out = run_on_os(os);
     assert_eq!(out.outcome, OsOutcome::Exited(0));
     let vals = decode_i64s(&out.stdout);
     assert_eq!(vals.first().copied(), Some(7), "1 main + 7 workers == pids.max (8)");
@@ -259,7 +276,6 @@ fn thread_bomb_hits_pids_max_with_eagain_and_recovers_after_exits() {
     assert!(vals.get(3).copied().is_some_and(|tid| tid > 1), "recovery failed: {vals:?}");
     let cgroup_out = String::from_utf8(out.stderr).unwrap_or_default();
     assert_eq!(cgroup_out, "8\n1\nmax 1\n", "pids.max/current/events mismatch: {cgroup_out:?}");
-    assert_clean(&os);
 }
 
 #[test]
@@ -370,16 +386,13 @@ fn rlimit_nproc_enforced_on_fork_thread_clone_and_spawn_and_inherited() {
     p.drop_top();
     p.raw(&[0x0f]);
 
-    let os = WasmOs::new(64 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs: {e:?}"))
-        .with_pids_max(32);
-    let out = run_on_os(&os, &p.finish_raw(), "/bin/nproc_test");
+    let config = OsConfig { memory_max: 64 << 20, pids_max: 32, ..OsConfig::default() };
+    let out = run_on_os(create_os(&new_host(), &p.finish_raw(), "/bin/nproc_test", config));
     assert_eq!(out.outcome, OsOutcome::Exited(0));
     let vals = decode_i64s(&out.stdout);
     let eagain = Errno::Eagain.to_syscall_ret();
     assert_eq!(vals.get(..5), Some(&[eagain, eagain, eagain, eagain, eagain][..]), "{vals:?}");
     assert!(vals.get(5).copied().is_some_and(|tid| tid > 1), "{vals:?}");
-    assert_clean(&os);
 }
 
 #[test]
@@ -387,14 +400,10 @@ fn host_fiber_stack_setting_is_validated_charged_and_released() {
     assert!(Host::with_fiber_stack_size(0).is_err());
     assert!(Host::with_fiber_stack_size(MIN_FIBER_STACK_SIZE.saturating_sub(1)).is_err());
     assert!(Host::with_fiber_stack_size(MIN_FIBER_STACK_SIZE.saturating_add(4096)).is_err());
-    let zero_pids = WasmOs::new(16 << 20).unwrap_or_else(|e| panic!("{e:?}")).with_pids_max(0);
     let tiny = WasmProg::new().with_mem_pages(2).finish();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("rt: {e}"));
+    let zero_pids = OsConfig { memory_max: 16 << 20, pids_max: 0, ..OsConfig::default() };
     assert!(matches!(
-        rt.block_on(zero_pids.run_command(&tiny, &["/bin/t"], &[], b"")),
+        new_host().create_os(config_for(&tiny, "/bin/t", zero_pids)),
         Err(KernelError::Guest(_))
     ));
 
@@ -408,7 +417,6 @@ fn host_fiber_stack_setting_is_validated_charged_and_released() {
     let fiber_sz = 2 << 20;
     let host = Arc::new(Host::with_fiber_stack_size(fiber_sz).unwrap_or_else(|e| panic!("{e:?}")));
     assert_eq!(host.fiber_stack_size(), fiber_sz);
-    let wasm_os = Arc::new(WasmOs::with_host(Arc::clone(&host), 64 << 20));
     let mut p = WasmProg::new().with_mem_pages(8);
     let (gate, boots, stacks, tty_buf) = (p.scratch(8), p.scratch(4 * 32), p.scratch(4 * 4096), p.scratch(8));
     emit_gate_worker(&mut p, gate);
@@ -429,55 +437,51 @@ fn host_fiber_stack_setting_is_validated_charged_and_released() {
     let mut base = BaseImage::new();
     base.insert_file("/bin/fiber_obs", 0o755, p.finish());
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let obs_os = Arc::clone(&wasm_os);
-    let observed_peak = rt.block_on(async {
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/fiber_obs"]),
+        memory_max: 64 << 20,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
+    };
+    let (observed_peak, leak) = test_runtime().block_on(async {
+        let handle = start_os(&host, cfg).await;
+        let leak = LeakCheck::of(&handle);
+        let os = Arc::clone(handle.os());
         let obs = tokio::spawn(async move {
             loop {
-                if let Some(os) = obs_os.active_os() {
-                    if os.lock_kernel().ok().map_or(0, |k| k.threads.len()) == 4 {
-                        let used = os.budget().used();
-                        let _ = in_tx.send(VmInputEvent::Input(b"x\n".to_vec()));
-                        let _ = in_tx.send(VmInputEvent::Eof);
-                        return used;
-                    }
+                if os.lock_kernel().ok().map_or(0, |k| k.threads.len()) == 4 {
+                    let used = os.budget().used();
+                    let _ = in_tx.send(VmInputEvent::Input(b"x\n".to_vec()));
+                    let _ = in_tx.send(VmInputEvent::Eof);
+                    return used;
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         });
-        let cfg = VmRunConfig {
-            base_image: base,
-            binds: Vec::new(),
-            argv: vec!["/bin/fiber_obs".to_string()],
-            env: Vec::new(),
-            workdir: "/".to_string(),
-            interactive_tty: true,
-            raw_host_tty: true,
-            initial_winsize: WinSize::default(),
-            initial_stdin: Vec::new(),
-            network: NetworkConfig::default(),
-        };
-        let out = wasm_os.run_vm(cfg, Some(in_rx), None).await.unwrap_or_else(|e| panic!("{e:?}"));
+        let out = handle.wait().await.unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(out.outcome, OsOutcome::Exited(0));
-        obs.await.unwrap_or_else(|e| panic!("obs: {e}"))
+        (obs.await.unwrap_or_else(|e| panic!("obs: {e}")), leak)
     });
     let expected_min = u64::try_from(fiber_sz).unwrap_or(0).saturating_mul(4);
     assert!(observed_peak >= expected_min, "4 live fibers: {observed_peak} < {expected_min}");
-    assert_clean(&wasm_os);
+    assert_clean(&host, &leak);
 
     // 2. OomPolicy::Fail: fiber stack charge bounds thread bomb with -ENOMEM, rolls back ctid, and recovers.
-    let fail_os = WasmOs::with_host(Arc::clone(&host), 9 << 20).with_oom_policy(OomPolicy::Fail);
-    let out_fail = run_on_os(&fail_os, &build_thread_bomb_wasm(16, false, true), "/bin/fiber_fail");
+    let fail = OsConfig { memory_max: 9 << 20, oom_policy: OomPolicy::Fail, ..OsConfig::default() };
+    let fail_os = create_os(&host, &build_thread_bomb_wasm(16, false, true), "/bin/fiber_fail", fail);
+    let out_fail = run_on_os(fail_os);
     assert_eq!(out_fail.outcome, OsOutcome::Exited(0));
     let fvals = decode_i64s(&out_fail.stdout);
     assert!(fvals.first().copied().is_some_and(|n| (1..=3).contains(&n)), "count: {fvals:?}");
     assert_eq!(fvals.get(1).copied(), Some(Errno::Enomem.to_syscall_ret()));
     assert_eq!(fvals.get(2).copied(), Some(0), "failed ctid must be rolled back to 0");
     assert!(fvals.get(3).copied().is_some_and(|tid| tid > 1), "recovery failed: {fvals:?}");
-    assert_clean(&fail_os);
 
     // 3. Default OomPolicy::KillOs: exceeding memory.max on fiber stack charge triggers OomKilled.
-    let kill_os = WasmOs::with_host(host, 9 << 20);
-    let out_kill = run_on_os(&kill_os, &build_thread_bomb_wasm(16, false, false), "/bin/fiber_kill");
+    let kill = OsConfig { memory_max: 9 << 20, ..OsConfig::default() };
+    let kill_os = create_os(&host, &build_thread_bomb_wasm(16, false, false), "/bin/fiber_kill", kill);
+    let out_kill = run_on_os(kill_os);
     assert_eq!(out_kill.exit_code, OOM_KILLED_EXIT_CODE);
     match &out_kill.outcome {
         OsOutcome::OomKilled(diag) => {
@@ -486,5 +490,4 @@ fn host_fiber_stack_setting_is_validated_charged_and_released() {
         }
         other => panic!("expected OomKilled from thread_clone fiber charge, got {other:?}"),
     }
-    assert_clean(&kill_os);
 }

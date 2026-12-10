@@ -2,8 +2,8 @@
 //! (`arch-plan.md` M4-05, `docs/arch.md` §8.10 & §8.12).
 //!
 //! Runs the exact same committed ELF binaries that `crates/rv64/tests/riscv_tests.rs` interprets,
-//! translating each one into an ABI v2 module via `wasmos-rv64-aot` and executing it under
-//! `WasmOs`. Also verifies `crates/rv64/tests/riscv-tests/manifest.json` against disk.
+//! translating each one into an ABI v2 module via `wasmos-rv64-aot` and executing it as the
+//! command of an `Os`. Also verifies `crates/rv64/tests/riscv-tests/manifest.json` against disk.
 
 #![allow(clippy::panic)]
 
@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use wasmos_vm::{Host, WasmOs};
+use wasmos_kernel::vfs::BaseImage;
+use wasmos_vm::{Host, OsConfig, RunOutput};
 
 /// `rv64ui/fence_i` tests self-modifying code in `.data` followed by `fence.i` and a `jalr` into
 /// `.data`. Ahead-of-time translation compiles static `.text` only (dynamic self-modifying code
@@ -37,10 +38,27 @@ fn suite_binaries(suite: &str) -> Vec<PathBuf> {
     paths
 }
 
+/// Runs `bytes` as the command `name`, a path relative to `/` where it is installed, in an OS
+/// of 64 MiB on `host`.
+fn run_translated(
+    host: &Arc<Host>,
+    runtime: &tokio::runtime::Runtime,
+    bytes: &[u8],
+    name: &str,
+) -> Result<RunOutput, wasmos_vm::KernelError> {
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file(&format!("/{name}"), 0o755, bytes.to_vec());
+    let config = OsConfig {
+        rootfs,
+        argv: vec![name.to_string()],
+        memory_max: 64 << 20,
+        ..OsConfig::default()
+    };
+    runtime.block_on(async { host.create_os(config)?.run().await })
+}
+
 fn run_one(host: &Arc<Host>, runtime: &tokio::runtime::Runtime, bytes: &[u8], name: &str) -> i32 {
-    let os = WasmOs::with_host(Arc::clone(host), 64 << 20);
-    let out = runtime
-        .block_on(os.run_command(bytes, &[name], &[], b""))
+    let out = run_translated(host, runtime, bytes, name)
         .unwrap_or_else(|e| panic!("{name}: failed to run translated ELF: {e:?}"));
     assert!(
         out.stderr.is_empty(),
@@ -97,9 +115,7 @@ fn rv64ui_fence_i_translated_traps_cleanly_as_guest_fault() {
         .enable_time()
         .build()
         .unwrap_or_else(|e| panic!("create runtime: {e}"));
-    let os = WasmOs::with_host(host, 64 << 20);
-    let out = runtime
-        .block_on(os.run_command(&bytes, &["rv64ui/fence_i"], &[], b""))
+    let out = run_translated(&host, &runtime, &bytes, "rv64ui/fence_i")
         .unwrap_or_else(|e| panic!("fence_i failed at host layer: {e:?}"));
     assert!(out.exit_code > 128, "expected signal termination, got exit_code={}", out.exit_code);
 }

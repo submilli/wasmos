@@ -12,8 +12,8 @@ mod support;
 use std::sync::Arc;
 
 use support::{
-    Arg, BaseImage, NetworkConfig, VmRunConfig, WasmOs, WasmProg, WinSize, decode_i64s, linux,
-    push_sleb, push_uleb,
+    Arg, BaseImage, LeakCheck, OsConfig, WasmProg, decode_i64s, linux, push_sleb, push_uleb,
+    start_os, strs, test_runtime,
 };
 use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, Host};
 
@@ -366,29 +366,21 @@ fn multi_vcpu_multi_process_atomics_and_futex_mutex_stress() {
         Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 4)
             .unwrap_or_else(|e| panic!("Host::with_workers: {e}")),
     );
-    let os = WasmOs::with_host(host, 256 << 20).with_vcpus(4);
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/parent".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/parent"]),
+        memory_max: 256 << 20,
+        vcpus: 4,
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let out = rt
-        .block_on(os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+    let (out, leak) = test_runtime().block_on(async {
+        let handle = start_os(&host, cfg).await;
+        let leak = LeakCheck::of(&handle);
+        (handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}")), leak)
+    });
 
     assert_eq!(out.exit_code, 0, "atomics stress parent exited non-zero");
     assert_eq!(decode_i64s(&out.stdout), vec![0, 0, 0, 0], "all 4 worker processes must exit 0");
-    assert_eq!(os.budget().used(), 0, "OS memory budget leaked after atomics stress");
-    assert_eq!(os.host().live_address_spaces(), 0, "hostmem reservation leaked");
+    assert_eq!(leak.budget.used(), 0, "OS memory budget leaked after atomics stress");
+    assert_eq!(host.live_address_spaces(), 0, "hostmem reservation leaked");
 }

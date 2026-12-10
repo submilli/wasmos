@@ -21,8 +21,8 @@ use wasmos_kernel::state::ThreadState;
 use wasmos_vm::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 
 use crate::support::{
-    Arg, BaseImage, DYN_BASE, NetworkConfig, PAGE_SIZE, RunOutput, VmInputEvent, VmRunConfig, WasmOs,
-    WasmProg, WinSize, linux, push_uleb, run_wasm_with_limits,
+    Arg, BaseImage, Console, DYN_BASE, OsConfig, PAGE_SIZE, RunOutput, VmInputEvent, WasmProg, linux,
+    new_host, push_uleb, run_wasm_with_limits, start_os, strs, test_runtime,
 };
 
 /// Limits under which RV64 code only ever runs on the interpreter.
@@ -380,26 +380,21 @@ pub fn with_signal_poll(p: &mut WasmProg) {
 /// Runs `wasm`, which reads two bytes from its terminal first. While it waits, the kernel is
 /// told that its thread already has `frames` interpreter frames; then it gets its input.
 pub fn run_with_frames(wasm: Vec<u8>, frames: u32) -> RunOutput {
-    let wasm_os = Arc::new(WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
     let mut base = BaseImage::new();
     base.insert_file("/bin/test", 0o755, wasm);
     let (in_tx, in_rx) = mpsc::unbounded_channel();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/test".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/test"]),
+        memory_max: 64 << 20,
+        console: Console { tty: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
-    let observed = Arc::clone(&wasm_os);
-    let observer = std::thread::spawn(move || {
-        for _ in 0..2_000 {
-            if let Some(live) = observed.active_os() {
+    let mut out = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let live = Arc::clone(handle.os());
+        let observer = std::thread::spawn(move || {
+            for _ in 0..2_000 {
                 let mut k = live.lock_kernel().unwrap_or_else(|e| panic!("lock: {e:?}"));
                 if k.threads.get(&1).is_some_and(|t| t.state == ThreadState::Blocked) {
                     for _ in 0..frames {
@@ -409,19 +404,15 @@ pub fn run_with_frames(wasm: Vec<u8>, frames: u32) -> RunOutput {
                     let _ = in_tx.send(VmInputEvent::Input(b"g\n".to_vec()));
                     return;
                 }
+                drop(k);
+                std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("the guest never waited for its terminal");
+            panic!("the guest never waited for its terminal");
+        });
+        let out = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
+        observer.join().unwrap_or_else(|_| panic!("observer panicked"));
+        out
     });
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("runtime: {e}"));
-    let mut out = rt
-        .block_on(wasm_os.run_vm(cfg, Some(in_rx), None))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
-    observer.join().unwrap_or_else(|_| panic!("observer panicked"));
     // The terminal echoes the input before the guest writes anything.
     let echo = out.stdout.strip_prefix(b"g\r\n").or_else(|| out.stdout.strip_prefix(b"g\n"));
     if let Some(rest) = echo {

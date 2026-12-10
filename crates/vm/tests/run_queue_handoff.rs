@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, DeterministicEntropy, NetworkConfig, VmInputEvent, VmRunConfig, WasmOs,
-    WasmProg, WinSize,
+    Arg, BaseImage, Console, DeterministicEntropy, LeakCheck, OsConfig, OsSlot, VmInputEvent,
+    WasmProg, new_host, start_os, strs, test_runtime,
 };
 use tokio::sync::mpsc;
 use wasmos_abi::{Errno, linux};
@@ -29,9 +29,10 @@ type StateSnapshot = (
     Vec<i32>,
 );
 
+/// Snapshots the run states of its OS on each 24-byte `getrandom`.
 struct RunQueueProbeEntropy {
     inner: DeterministicEntropy,
-    wasm_os: Mutex<Option<Arc<WasmOs>>>,
+    os: OsSlot,
     snapshots: Mutex<Vec<StateSnapshot>>,
 }
 
@@ -39,15 +40,9 @@ impl RunQueueProbeEntropy {
     fn new(seed: u64) -> Arc<Self> {
         Arc::new(Self {
             inner: DeterministicEntropy::new(seed),
-            wasm_os: Mutex::new(None),
+            os: OsSlot::new(),
             snapshots: Mutex::new(Vec::new()),
         })
-    }
-
-    fn bind(&self, wasm_os: &Arc<WasmOs>) {
-        if let Ok(mut g) = self.wasm_os.lock() {
-            *g = Some(Arc::clone(wasm_os));
-        }
     }
 
     fn snapshots(&self) -> Vec<StateSnapshot> {
@@ -61,12 +56,7 @@ impl RunQueueProbeEntropy {
 impl Entropy for RunQueueProbeEntropy {
     fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), Errno> {
         if dest.len() == 24 {
-            if let Some(os) = self
-                .wasm_os
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().and_then(|w| w.active_os()))
-            {
+            if let Some(os) = self.os.get() {
                 let snap = (
                     os.vm_run_state(1),
                     os.vm_run_state(2),
@@ -183,45 +173,28 @@ fn vm_states_parked_queued_and_running_reflect_handoff_fifo_queue_and_sigstop() 
     base.insert_file("/bin/child_b", 0o755, child_b);
 
     let probe = RunQueueProbeEntropy::new(99);
-    let wasm_os = Arc::new(
-        WasmOs::new(64 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-            // No process here is to be preempted: a tick that ends PID 3's first slice before
-            // its `read` leaves it Queued, not Parked, at snapshot #1.
-            .with_slice_ticks(1_000)
-            .with_entropy(Arc::clone(&probe) as Arc<dyn Entropy>),
-    );
-    probe.bind(&wasm_os);
-
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/parent".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/parent"]),
+        memory_max: 64 << 20,
+        // No process here is to be preempted: a tick that ends PID 3's first slice before its
+        // `read` leaves it Queued, not Parked, at snapshot #1.
+        slice_ticks: 1_000,
+        entropy: Arc::clone(&probe) as Arc<dyn Entropy>,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let obs_wasm_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let (out, leak) = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        probe.os.bind(handle.os());
+        let leak = LeakCheck::of(&handle);
+        let os = Arc::clone(handle.os());
         let observer = tokio::spawn(async move {
-            let os = loop {
-                if let Some(os) = obs_wasm_os.active_os() {
-                    if os.parked_vm_pids() == vec![1, 2, 3] {
-                        break os;
-                    }
-                }
+            while os.parked_vm_pids() != vec![1, 2, 3] {
                 tokio::time::sleep(Duration::from_millis(2)).await;
-            };
+            }
 
             // All three VMs are parked; none is queued or running on the idle vCPU.
             assert_eq!(os.vm_run_state(1), Some(VmRunState::Parked));
@@ -284,12 +257,9 @@ fn vm_states_parked_queued_and_running_reflect_handoff_fifo_queue_and_sigstop() 
             let _ = in_tx.send(VmInputEvent::Eof);
         });
 
-        let res = wasm_os
-            .run_vm(cfg, Some(in_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
         observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
-        res
+        (res, leak)
     });
 
     assert_eq!(out.exit_code, 0);
@@ -315,8 +285,7 @@ fn vm_states_parked_queued_and_running_reflect_handoff_fifo_queue_and_sigstop() 
         ],
         "expected Parked=[2, 3] before pipe writes and FIFO Queued=[2, 3] after pipe writes while PID 1 is Running"
     );
-    assert!(wasm_os.active_os().is_none());
-    assert_eq!(wasm_os.budget().used(), 0);
+    leak.assert_released();
 }
 
 #[test]
@@ -345,39 +314,24 @@ fn aborting_vcpu_run_with_parked_and_queued_vms_drops_all_stores_and_os() {
     base.insert_file("/bin/parent", 0o755, parent_wasm);
     base.insert_file("/bin/blocker", 0o755, blocker);
 
-    let wasm_os = Arc::new(WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
     let (_in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/parent".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/parent"]),
+        memory_max: 64 << 20,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let run_os = Arc::clone(&wasm_os);
-    rt.block_on(async {
-        let task = tokio::spawn(async move { run_os.run_vm(cfg, Some(in_rx), None).await });
-
-        let os = loop {
-            if let Some(os) = wasm_os.active_os() {
-                if os.parked_vm_pids() == vec![1, 2, 3] {
-                    break os;
-                }
-            }
+    let leak = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let leak = LeakCheck::of(&handle);
+        let os = Arc::clone(handle.os());
+        while os.parked_vm_pids() != vec![1, 2, 3] {
             tokio::time::sleep(Duration::from_millis(2)).await;
-        };
+        }
         assert_eq!(os.live_store_count(), 3);
-        // Put PID 2 into `Queued` while PID 1 and PID 3 remain `Parked`, then abort the task!
+        // Put PID 2 into `Queued` while PID 1 and PID 3 remain `Parked`, then drop the handle!
         // Hold the kernel lock across the state assertion so the worker-pool `vcpu_loop` cannot
         // pop and re-park PID 2 between `enqueue_runnable(2)` and `vm_run_state(2)`.
         {
@@ -387,16 +341,16 @@ fn aborting_vcpu_run_with_parked_and_queued_vms_drops_all_stores_and_os() {
         }
         drop(os);
 
-        task.abort();
-        let _ = task.await;
+        drop(handle);
+        leak
     });
 
     assert!(
-        wasm_os.active_os().is_none(),
-        "OsShutdownGuard must drop all Parked and Queued ProcessVms on cancellation so Arc<Os> drops"
+        leak.os.upgrade().is_none(),
+        "dropping the OsHandle must drop all Parked and Queued ProcessVms so Arc<Os> drops"
     );
     assert_eq!(
-        wasm_os.budget().used(),
+        leak.budget.used(),
         0,
         "all Store memory reservations must return to zero on cancellation"
     );
@@ -418,76 +372,65 @@ fn external_host_thread_wakeup_queues_parked_vm_and_wakes_idle_vcpu_via_run_queu
     let mut base = BaseImage::new();
     base.insert_file("/bin/pipe_wait", 0o755, wasm);
 
-    let wasm_os = Arc::new(WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
     // Keep `_in_tx` alive and idle the entire test so neither `input_rx`, `net_wakes`, nor any
     // timer ever fires — only `OsRunQueue::notify` can wake the parked `vcpu_loop`!
     let (_in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/pipe_wait".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/pipe_wait"]),
+        memory_max: 64 << 20,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let thread_os = Arc::clone(&wasm_os);
-    let waker = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        let os = loop {
-            if let Some(os) = thread_os.active_os() {
+    let rt = test_runtime();
+    let (run, leak, waker) = rt.block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let leak = LeakCheck::of(&handle);
+        let os = Arc::clone(handle.os());
+        let waker = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
                 // PID 1 is also Parked for a moment at startup, before its first run, so wait
-                // until its thread is blocked in `read` on the pipe (checked under the kernel lock).
+                // until its thread is blocked in `read` on the pipe (checked under the kernel
+                // lock).
                 let blocked = os.lock_kernel().is_ok_and(|k| {
                     k.pipes.contains_key(&1)
                         && k.threads.get(&1).is_some_and(|t| t.state == ThreadState::Blocked)
                 });
                 if blocked && os.vm_run_state(1) == Some(VmRunState::Parked) {
-                    break os;
+                    break;
                 }
+                assert!(std::time::Instant::now() < deadline, "PID 1 never blocked in read");
+                std::thread::sleep(Duration::from_millis(1));
             }
-            assert!(std::time::Instant::now() < deadline, "PID 1 never blocked in read");
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        // Give `vcpu_loop` a moment to park inside `OsRunQueue::next`.
-        std::thread::sleep(Duration::from_millis(5));
-        assert_eq!(os.vm_run_state(1), Some(VmRunState::Parked));
+            // Give `vcpu_loop` a moment to park inside `OsRunQueue::next`.
+            std::thread::sleep(Duration::from_millis(5));
+            assert_eq!(os.vm_run_state(1), Some(VmRunState::Parked));
 
-        let mut k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
-        let read_wq = {
-            let pipe = k
-                .pipes
-                .get_mut(&1)
-                .unwrap_or_else(|| panic!("missing pipe 1"));
-            assert_eq!(pipe.buf.write(b"Z"), 1);
-            pipe.read_wq.clone()
-        };
-        assert_eq!(k.notify_wq(&read_wq, linux::POLLIN), 1);
-        assert_eq!(
-            os.vm_run_state(1),
-            Some(VmRunState::Queued),
-            "notify_wq under kernel lock must transition PID 1 Parked -> Queued immediately"
-        );
-    });
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    // Bounded, so a panicking waker (which leaves the read unsatisfied) fails instead of hanging.
-    let run = rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(120), wasm_os.run_vm(cfg, Some(in_rx), None)).await
+            let mut k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+            let read_wq = {
+                let pipe = k.pipes.get_mut(&1).unwrap_or_else(|| panic!("missing pipe 1"));
+                assert_eq!(pipe.buf.write(b"Z"), 1);
+                pipe.read_wq.clone()
+            };
+            assert_eq!(k.notify_wq(&read_wq, linux::POLLIN), 1);
+            assert_eq!(
+                os.vm_run_state(1),
+                Some(VmRunState::Queued),
+                "notify_wq under kernel lock must transition PID 1 Parked -> Queued immediately"
+            );
+        });
+        // Bounded, so a panicking waker (which leaves the read unsatisfied) fails instead of
+        // hanging.
+        let run = tokio::time::timeout(Duration::from_secs(120), handle.wait()).await;
+        (run, leak, waker)
     });
     waker.join().unwrap_or_else(|_| panic!("waker thread panicked"));
     let out = run
-        .unwrap_or_else(|_| panic!("run_vm timed out"))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+        .unwrap_or_else(|_| panic!("OS run timed out"))
+        .unwrap_or_else(|e| panic!("wait: {e:?}"));
 
     assert_eq!(out.exit_code, 0);
-    assert!(wasm_os.active_os().is_none());
-    assert_eq!(wasm_os.budget().used(), 0);
+    leak.assert_released();
 }

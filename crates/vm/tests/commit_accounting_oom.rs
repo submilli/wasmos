@@ -7,34 +7,49 @@
 
 mod support;
 
+use std::sync::Arc;
+
 use support::{
-    Arg, DYN_BASE, Errno, PAGE_SIZE, TargetHeader, WasmOs, WasmProg, decode_i64s, kernel_block,
-    linux, push_uleb,
+    Arg, DYN_BASE, Errno, Host, LeakCheck, Os, OsConfig, PAGE_SIZE, TargetHeader, WasmProg,
+    decode_i64s, kernel_block, linux, new_host, push_uleb, test_runtime, wasm_config,
 };
 use wasmos_vm::{DEFAULT_TASK_SIZE, OOM_KILLED_EXIT_CODE, OomPolicy, OsOutcome, RunOutput};
 
 const RW: i32 = linux::PROT_READ | linux::PROT_WRITE;
 const ANON: i32 = linux::MAP_PRIVATE | linux::MAP_ANONYMOUS;
 
-fn run_on_os(os: &WasmOs, wasm: &[u8], name: &str) -> RunOutput {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    rt.block_on(os.run_command(wasm, &[name], &[], b""))
-        .unwrap_or_else(|e| panic!("run_command({name}) failed: {e:?}"))
+/// The configuration of an OS with a `memory_max` limit whose command is `wasm` at `name`.
+fn config(wasm: &[u8], name: &str, memory_max: u64) -> OsConfig {
+    OsConfig { memory_max, ..wasm_config(wasm, &[name], &[], b"") }
 }
 
-fn assert_zero_after_run(os: &WasmOs) {
-    assert_eq!(os.budget().used(), 0, "budget must return to 0 after run");
-    assert_eq!(os.budget().vma_count(), 0, "vma_count must return to 0 after run");
+/// Creates an OS from `config` on a Host of its own.
+fn create_os(config: OsConfig) -> Os {
+    new_host().create_os(config).unwrap_or_else(|e| panic!("create_os: {e:?}"))
+}
+
+/// Runs `os` to its end, then checks that it gave back everything it held.
+fn run_on_os(os: Os) -> RunOutput {
+    let host = Arc::clone(os.host());
+    let (out, leak) = test_runtime().block_on(async {
+        let handle = os.start().await.unwrap_or_else(|e| panic!("start: {e:?}"));
+        let leak = LeakCheck::of(&handle);
+        (handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}")), leak)
+    });
+    assert_zero_after_run(&leak, &host);
+    out
+}
+
+fn assert_zero_after_run(leak: &LeakCheck, host: &Host) {
+    assert_eq!(leak.budget.used(), 0, "budget must return to 0 after run");
+    assert_eq!(leak.budget.vma_count(), 0, "vma_count must return to 0 after run");
     assert_eq!(
-        os.host().live_address_spaces(),
+        host.live_address_spaces(),
         0,
         "all hostmem reservations must be unmapped"
     );
     assert_eq!(
-        os.host().committed_address_space_bytes(),
+        host.committed_address_space_bytes(),
         0,
         "committed hostmem bytes must return to 0"
     );
@@ -43,9 +58,6 @@ fn assert_zero_after_run(os: &WasmOs) {
 #[test]
 fn kill_os_memory_hog_ends_as_oom_killed_with_diagnosis_and_returns_budget_to_zero() {
     let limit = 8 << 20; // 8 MiB (4 MiB fiber stack + ~4 MiB mmap headroom)
-    let os = WasmOs::new(limit).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    assert_eq!(os.oom_policy(), OomPolicy::KillOs);
-
     let mut p = WasmProg::new().with_mem_pages(4);
     let i = p.local_i64();
     p.i64_const(0);
@@ -73,7 +85,9 @@ fn kill_os_memory_hog_ends_as_oom_killed_with_diagnosis_and_returns_budget_to_ze
     p.local_set(i);
     p.raw(&[0x0c, 0x00, 0x0b, 0x0b]); // br 0 (continue) } }
 
-    let out = run_on_os(&os, &p.finish(), "/bin/memhog");
+    let os = create_os(config(&p.finish(), "/bin/memhog", limit));
+    assert_eq!(os.oom_policy(), OomPolicy::KillOs);
+    let out = run_on_os(os);
     assert_eq!(out.exit_code, OOM_KILLED_EXIT_CODE);
     assert!(out.oom_count >= 1, "oom_count should increment");
     match &out.outcome {
@@ -93,17 +107,11 @@ fn kill_os_memory_hog_ends_as_oom_killed_with_diagnosis_and_returns_budget_to_ze
         }
         other => panic!("expected OsOutcome::OomKilled, got {other:?}"),
     }
-    assert_zero_after_run(&os);
 }
 
 #[test]
 fn fail_policy_returns_enomem_exposes_oom_counter_in_cgroup_and_continues() {
     let limit = 8 << 20; // 8 MiB (4 MiB fiber stack + ~4 MiB mmap headroom)
-    let os = WasmOs::new(limit)
-        .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-        .with_oom_policy(OomPolicy::Fail);
-    assert_eq!(os.oom_policy(), OomPolicy::Fail);
-
     let mut p = WasmProg::new().with_mem_pages(4);
     let buf = p.scratch(2048);
     let p_max = p.cstr("/sys/fs/cgroup/memory.max");
@@ -198,7 +206,12 @@ fn fail_policy_returns_enomem_exposes_oom_counter_in_cgroup_and_continues() {
     }
     p.exit_group(0);
 
-    let out = run_on_os(&os, &p.finish_raw(), "/bin/fail_policy");
+    let os = create_os(OsConfig {
+        oom_policy: OomPolicy::Fail,
+        ..config(&p.finish_raw(), "/bin/fail_policy", limit)
+    });
+    assert_eq!(os.oom_policy(), OomPolicy::Fail);
+    let out = run_on_os(os);
     assert_eq!(out.outcome, OsOutcome::Exited(0));
     assert_eq!(out.exit_code, 0);
     assert!(out.oom_count >= 1);
@@ -209,14 +222,11 @@ fn fail_policy_returns_enomem_exposes_oom_counter_in_cgroup_and_continues() {
     assert!(txt.contains("oom_kill 0\n"), "memory.events should have oom_kill 0: {txt}");
     assert!(txt.contains("MemTotal:           8192 kB"), "meminfo MemTotal: {txt}");
     assert!(txt.contains("CommitLimit:        8192 kB"), "meminfo CommitLimit: {txt}");
-    assert_zero_after_run(&os);
 }
 
 #[test]
 fn oversize_request_free_prot_none_and_tmpfs_enospc_do_not_kill_os() {
     let limit = 8 << 20; // 8 MiB under default KillOs
-    let os = WasmOs::new(limit).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-
     let mut p = WasmProg::new().with_mem_pages(4);
     let path = p.cstr("/tmp/big");
     let chunk_buf = p.scratch(65_536);
@@ -279,7 +289,7 @@ fn oversize_request_free_prot_none_and_tmpfs_enospc_do_not_kill_os() {
     p.sys("SYS_close", &[Arg::LocalI32(fd)]);
     p.drop_top();
 
-    let out = run_on_os(&os, &p.finish(), "/bin/oversize_and_tmpfs");
+    let out = run_on_os(create_os(config(&p.finish(), "/bin/oversize_and_tmpfs", limit)));
     assert_eq!(out.outcome, OsOutcome::Exited(0));
     let rets = decode_i64s(&out.stdout);
     let dyn_base_i64 = i64::try_from(DYN_BASE).unwrap_or(0);
@@ -292,16 +302,10 @@ fn oversize_request_free_prot_none_and_tmpfs_enospc_do_not_kill_os() {
             Errno::Enospc.to_syscall_ret(),
         ]
     );
-    assert_zero_after_run(&os);
 }
 
 #[test]
 fn sparse_task_size_bound_and_vma_cap_return_enomem_without_killing_os() {
-    let os = WasmOs::new(8 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-        .with_max_vmas(12);
-    assert_eq!(os.max_vmas(), 12);
-
     let mut p = WasmProg::new().with_mem_pages(4);
     // Record memory.size (in 64 KiB Wasm pages) -> must equal DEFAULT_TASK_SIZE / PAGE_SIZE!
     let mem_pages = p.local_i64();
@@ -376,7 +380,9 @@ fn sparse_task_size_bound_and_vma_cap_return_enomem_without_killing_os() {
     );
     let _ = after_free;
 
-    let out = run_on_os(&os, &p.finish(), "/bin/vma_cap");
+    let os = create_os(OsConfig { max_vmas: 12, ..config(&p.finish(), "/bin/vma_cap", 8 << 20) });
+    assert_eq!(os.budget().max_vmas(), 12);
+    let out = run_on_os(os);
     assert_eq!(out.outcome, OsOutcome::Exited(0));
     let rets = decode_i64s(&out.stdout);
     let expected_pages = i64::try_from(DEFAULT_TASK_SIZE / PAGE_SIZE).unwrap_or(0);
@@ -386,14 +392,11 @@ fn sparse_task_size_bound_and_vma_cap_return_enomem_without_killing_os() {
     assert_eq!(rets.get(2).copied(), Some(Errno::Enomem.to_syscall_ret()), "VMA cap -> ENOMEM");
     assert_eq!(rets.get(3).copied(), Some(0));
     assert_eq!(rets.get(4).copied(), Some(dyn_base_i64), "VMA slot reused after munmap");
-    assert_zero_after_run(&os);
 }
 
 #[test]
 fn kill_os_ends_os_when_fork_crosses_limit_with_diagnosis() {
     let limit = 8 << 20; // 8 MiB under default KillOs (parent + 2 MiB mmap + 4 MiB fiber fits once)
-    let os = WasmOs::new(limit).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-
     let mut p = WasmProg::new()
         .with_mem_pages(4)
         .with_flags(TargetHeader::FLAG_FORK_INSTRUMENTED)
@@ -421,7 +424,7 @@ fn kill_os_ends_os_when_fork_crosses_limit_with_diagnosis() {
     p.raw(&[0x46, 0x04, 0x40, 0x0f, 0x0b]);
     p.exit_group(0);
 
-    let out = run_on_os(&os, &p.finish_raw(), "/bin/fork_oom");
+    let out = run_on_os(create_os(config(&p.finish_raw(), "/bin/fork_oom", limit)));
     assert_eq!(out.exit_code, OOM_KILLED_EXIT_CODE);
     match &out.outcome {
         OsOutcome::OomKilled(diag) => {
@@ -433,5 +436,4 @@ fn kill_os_ends_os_when_fork_crosses_limit_with_diagnosis() {
         }
         other => panic!("expected OomKilled from fork, got {other:?}"),
     }
-    assert_zero_after_run(&os);
 }

@@ -7,12 +7,13 @@
 mod support;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use support::{
-    BaseImage, DynMod, NetworkConfig, TargetHeader, VmRunConfig, WasmOs, WasmProg, WinSize,
-    push_sleb, push_uleb,
+    BaseImage, DynMod, Host, KernelError, OsConfig, TargetHeader, WasmProg, new_host, push_sleb,
+    push_uleb, run_os, strs,
 };
-use wasmos_vm::ForkClass;
+use wasmos_vm::{ForkClass, ProcessForkInfo};
 
 const FI: u32 = TargetHeader::FLAG_FORK_INSTRUMENTED;
 const DMF: u32 = TargetHeader::FLAG_DYNCALL_MAY_FORK;
@@ -23,6 +24,44 @@ fn fixture(rel: &str) -> Vec<u8> {
         .join("../kernel/tests/fixtures")
         .join(rel);
     std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// Inspects executables on one Host, each image in an OS of its own with `memory_max` bytes.
+struct Inspector {
+    host: Arc<Host>,
+    memory_max: u64,
+}
+
+impl Inspector {
+    fn new(memory_max: u64) -> Self {
+        Self { host: new_host(), memory_max }
+    }
+
+    fn inspect_binary(&self, label: &str, bytes: &[u8]) -> Result<ProcessForkInfo, KernelError> {
+        self.host.inspect_binary(label, bytes)
+    }
+
+    /// [`wasmos_vm::Os::inspect`] of `exe` in `base`; asserts that the OS let go of its memory.
+    async fn inspect_image_executable(
+        &self,
+        base: BaseImage,
+        exe: &str,
+        env: &[&str],
+        cwd: &str,
+    ) -> Result<ProcessForkInfo, KernelError> {
+        let os = self.host.create_os(OsConfig {
+            rootfs: base,
+            argv: strs(&[exe]),
+            env: strs(env),
+            cwd: cwd.to_string(),
+            memory_max: self.memory_max,
+            ..OsConfig::default()
+        })?;
+        let budget = Arc::clone(os.budget());
+        let info = os.inspect().await;
+        assert_eq!(budget.used(), 0, "inspecting {exe} leaked OS memory");
+        info
+    }
 }
 
 fn empty_static(flags: u32) -> Vec<u8> {
@@ -66,7 +105,7 @@ fn build_dylink_pair(
 
 #[test]
 fn static_binaries_classify_into_all_four_fork_classes_without_leaking_resources() {
-    let os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+    let os = Inspector::new(64 << 20);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -95,13 +134,12 @@ fn static_binaries_classify_into_all_four_fork_classes_without_leaking_resources
         assert_eq!(loaded, direct);
     }
 
-    assert_eq!(os.budget().used(), 0);
-    assert_eq!(os.host().live_address_spaces(), 0);
+    assert_eq!(os.host.live_address_spaces(), 0);
 }
 
 #[test]
 fn dynamic_load_combines_fork_from_table_with_dylink_assigned_table_slots() {
-    let os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+    let os = Inspector::new(64 << 20);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -178,8 +216,7 @@ fn dynamic_load_combines_fork_from_table_with_dylink_assigned_table_slots() {
     assert_eq!(info_partial_dmf.class, ForkClass::ReachableNotInstrumented);
     assert_eq!(info_partial_dmf.modules_without_dyncall_flag(), vec!["/lib/libsub.so"]);
 
-    assert_eq!(os.budget().used(), 0);
-    assert_eq!(os.host().live_address_spaces(), 0);
+    assert_eq!(os.host.live_address_spaces(), 0);
 }
 
 #[test]
@@ -225,7 +262,7 @@ fn runtime_dlsym_assigning_table_slot_updates_live_process_fork_class() {
     base.insert_file("/lib/libdyn.so", 0o755, lib.encode());
     base.insert_file("/bin/dlsym_app", 0o755, pie.encode());
 
-    let os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+    let os = Inspector::new(64 << 20);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -243,24 +280,14 @@ fn runtime_dlsym_assigning_table_slot_updates_live_process_fork_class() {
     assert_eq!(pre.class, ForkClass::NotReachableFromDynamic);
 
     // After `_start` calls `dlsym("target_fn")`, the slot is assigned -> ReachableNotInstrumented!
-    let out = rt
-        .block_on(os.run_vm(
-            VmRunConfig {
-                base_image: base,
-                binds: Vec::new(),
-                argv: vec!["/bin/dlsym_app".to_string()],
-                env: vec!["LD_LIBRARY_PATH=/lib".to_string()],
-                workdir: "/".to_string(),
-                interactive_tty: false,
-                raw_host_tty: false,
-                initial_winsize: WinSize::default(),
-                initial_stdin: Vec::new(),
-                network: NetworkConfig::default(),
-            },
-            None,
-            None,
-        ))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/dlsym_app"]),
+        env: strs(&["LD_LIBRARY_PATH=/lib"]),
+        memory_max: 64 << 20,
+        ..OsConfig::default()
+    };
+    let out = rt.block_on(run_os(&os.host, cfg)).unwrap_or_else(|e| panic!("run: {e:?}"));
     assert_eq!(out.exit_code, 0);
     let post = out
         .main_fork_info
@@ -272,7 +299,7 @@ fn runtime_dlsym_assigning_table_slot_updates_live_process_fork_class() {
 
 #[test]
 fn translated_riscv_and_committed_wasm_fixtures_inspect_accurately() {
-    let os = WasmOs::new(256 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
+    let os = Inspector::new(256 << 20);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -301,19 +328,23 @@ fn translated_riscv_and_committed_wasm_fixtures_inspect_accurately() {
     assert_eq!(rv_loaded, rv_info);
 
     // Running rv64/process.elf confirms forks succeed without frame buffers and main_fork_info matches.
-    let mut run_os = WasmOs::new(256 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"));
-    run_os
-        .register_multicall_binary(
-            "/bin/busybox",
-            &["/bin/sh", "/bin/echo", "/bin/head"],
-            &fixture("dyncall/busybox-v2.wasm"),
-        )
-        .unwrap_or_else(|e| panic!("register busybox: {e:?}"));
-    run_os
-        .register_binary("/bin/process", &rv64_elf)
-        .unwrap_or_else(|e| panic!("register process: {e:?}"));
+    let run_host = new_host();
+    let busybox: Arc<[u8]> = Arc::from(fixture("dyncall/busybox-v2.wasm"));
+    let mut run_base = BaseImage::new();
+    for path in ["/bin/busybox", "/bin/sh", "/bin/echo", "/bin/head"] {
+        run_base.insert_file(path, 0o755, Arc::clone(&busybox));
+    }
+    run_base.insert_file("/bin/process", 0o755, rv64_elf);
+    let run_cfg = OsConfig {
+        rootfs: run_base,
+        argv: strs(&["/bin/process"]),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 256 << 20,
+        ..OsConfig::default()
+    };
+    // `run_os` asserts that the OS memory budget returns to 0.
     let run_out = rt
-        .block_on(run_os.run_registered("/bin/process", &["/bin/process"], &["PATH=/bin"], b""))
+        .block_on(run_os(&run_host, run_cfg))
         .unwrap_or_else(|e| panic!("run rv64/process: {e:?}"));
     // `rv64/process.elf` ends by exec'ing itself with `echo after execv`, which exits 3.
     assert_eq!(run_out.exit_code, 3);
@@ -324,8 +355,7 @@ fn translated_riscv_and_committed_wasm_fixtures_inspect_accurately() {
         .unwrap_or_else(|| panic!("missing main_fork_info"));
     assert!(pid1_rv.is_riscv_aot);
     assert_eq!(pid1_rv.class, ForkClass::NotReachableFromDynamic);
-    assert_eq!(run_os.budget().used(), 0);
-    assert_eq!(run_os.host().live_address_spaces(), 0);
+    assert_eq!(run_host.live_address_spaces(), 0);
 
     // Committed Wasm fixtures: spawn.wasm cannot fork; busybox-v2.wasm is reachable, not instrumented.
     let spawn_info = os
@@ -338,6 +368,5 @@ fn translated_riscv_and_committed_wasm_fixtures_inspect_accurately() {
         .unwrap_or_else(|e| panic!("inspect busybox-v2.wasm: {e:?}"));
     assert_eq!(bb_info.class, ForkClass::ReachableNotInstrumented);
 
-    assert_eq!(os.budget().used(), 0);
-    assert_eq!(os.host().live_address_spaces(), 0);
+    assert_eq!(os.host.live_address_spaces(), 0);
 }

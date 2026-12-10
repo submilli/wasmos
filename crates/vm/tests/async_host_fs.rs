@@ -16,8 +16,8 @@ use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
 use wasmos_vm::Host;
 
 use support::{
-    Arg, BaseImage, BindMount, Errno, NetworkConfig, VmInputEvent, VmRunConfig, WasmOs, WasmProg,
-    WinSize, linux, push_sleb, push_uleb,
+    Arg, BaseImage, BindMount, Console, Errno, LeakCheck, OsConfig, OsSlot, VmInputEvent, WasmProg,
+    linux, push_sleb, push_uleb, run_os, start_os, strs,
 };
 
 struct Gate {
@@ -57,7 +57,8 @@ enum ReadMode {
 struct AssertingHostFs {
     mode: ReadMode,
     payload: Vec<u8>,
-    wasm_os: Mutex<Option<Arc<WasmOs>>>,
+    /// The OS whose kernel lock a read checks.
+    os: OsSlot,
     saw_kernel_unlocked: AtomicBool,
     read_calls: AtomicUsize,
     finished_reads: AtomicUsize,
@@ -68,17 +69,11 @@ impl AssertingHostFs {
         Arc::new(Self {
             mode,
             payload: payload.to_vec(),
-            wasm_os: Mutex::new(None),
+            os: OsSlot::new(),
             saw_kernel_unlocked: AtomicBool::new(false),
             read_calls: AtomicUsize::new(0),
             finished_reads: AtomicUsize::new(0),
         })
-    }
-
-    fn bind_wasm_os(&self, os: &Arc<WasmOs>) {
-        if let Ok(mut slot) = self.wasm_os.lock() {
-            *slot = Some(Arc::clone(os));
-        }
     }
 }
 
@@ -119,12 +114,7 @@ impl HostFs for AssertingHostFs {
             ReadMode::Gate(g) => g.wait_and_mark(),
             ReadMode::Delay(d) => {
                 std::thread::sleep(*d);
-                if let Some(active) = self
-                    .wasm_os
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().and_then(|w| w.active_os()))
-                {
+                if let Some(active) = self.os.get() {
                     if !active.is_kernel_locked() {
                         self.saw_kernel_unlocked.store(true, Ordering::Release);
                     }
@@ -172,14 +162,11 @@ fn spawn_gate_watcher(gate: Arc<Gate>, needle: u8) -> GateWatcher {
     (tx, handle)
 }
 
-fn single_worker_os(host_fs: Arc<dyn HostFs>) -> WasmOs {
-    let host = Arc::new(
+fn single_worker_host() -> Arc<Host> {
+    Arc::new(
         Host::with_workers(None, 32 << 20, DEFAULT_TASK_SIZE, 1)
             .unwrap_or_else(|e| panic!("Host::with_workers(1) failed: {e:?}")),
-    );
-    WasmOs::with_host(host, 32 << 20)
-        .with_vcpus(1)
-        .with_host_fs(host_fs)
+    )
 }
 
 fn emit_i32(b: &mut Vec<u8>, v: i32) { b.push(0x41); push_sleb(b, i64::from(v)); }
@@ -211,23 +198,28 @@ fn build_slow_reader_wasm() -> Vec<u8> {
     p.finish()
 }
 
-fn base_cfg(base: BaseImage, argv: Vec<&str>, interactive_tty: bool) -> VmRunConfig {
-    VmRunConfig {
-        base_image: base,
-        binds: vec![BindMount {
+/// A 1-vCPU, 32 MiB OS running `argv0` from `base` with `/mock` of `host_fs` bound at `/mnt`.
+fn base_cfg(base: BaseImage, argv0: &str, host_fs: Arc<dyn HostFs>, console: Console) -> OsConfig {
+    OsConfig {
+        rootfs: base,
+        mounts: vec![BindMount {
             guest_prefix: "/mnt".to_string(),
             host_root: PathBuf::from("/mock"),
             read_only: true,
         }],
-        argv: argv.into_iter().map(String::from).collect(),
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+        argv: strs(&[argv0]),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 32 << 20,
+        vcpus: 1,
+        host_fs,
+        console,
+        ..OsConfig::default()
     }
+}
+
+/// A console whose output goes to `out_tx` as it is written.
+fn live_output(out_tx: mpsc::UnboundedSender<Vec<u8>>) -> Console {
+    Console { output: Some(out_tx), ..Console::default() }
 }
 
 #[tokio::test]
@@ -300,18 +292,15 @@ async fn same_process_sibling_thread_runs_while_thread_is_blocked_in_host_fs() {
     let mut base = BaseImage::new();
     base.insert_file("/bin/app", 0o755, p.finish());
 
-    let os = single_worker_os(host.clone());
     let (out_tx, watcher) = spawn_gate_watcher(Arc::clone(&gate), b'S');
+    let cfg = base_cfg(base, "/bin/app", host.clone(), live_output(out_tx));
 
-    let run = tokio::time::timeout(
-        Duration::from_secs(10),
-        os.run_vm(base_cfg(base, vec!["/bin/app"], false), None, Some(out_tx)),
-    )
-    .await;
+    let run = tokio::time::timeout(Duration::from_secs(10), run_os(&single_worker_host(), cfg))
+        .await;
     gate.release();
     let out = run
         .unwrap_or_else(|_| panic!("timed out: sibling thread stalled while thread 1 was in HostFs"))
-        .unwrap_or_else(|e| panic!("run_vm failed: {e:?}"));
+        .unwrap_or_else(|e| panic!("run failed: {e:?}"));
     let (saw_sibling, captured) = watcher.await.unwrap_or((false, Vec::new()));
 
     assert!(saw_sibling, "sibling thread must run and emit 'S' while thread 1 is parked in HostFs");
@@ -369,18 +358,15 @@ async fn sibling_process_runs_while_child_blocked_in_host_fs() {
     base.insert_file("/bin/parent", 0o755, parent.finish());
     base.insert_file("/bin/child", 0o755, build_slow_reader_wasm());
 
-    let os = single_worker_os(host.clone());
     let (out_tx, watcher) = spawn_gate_watcher(Arc::clone(&gate), b'P');
+    let cfg = base_cfg(base, "/bin/parent", host.clone(), live_output(out_tx));
 
-    let run = tokio::time::timeout(
-        Duration::from_secs(10),
-        os.run_vm(base_cfg(base, vec!["/bin/parent"], false), None, Some(out_tx)),
-    )
-    .await;
+    let run = tokio::time::timeout(Duration::from_secs(10), run_os(&single_worker_host(), cfg))
+        .await;
     gate.release();
     let out = run
         .unwrap_or_else(|_| panic!("timed out: parent stalled while child was in HostFs"))
-        .unwrap_or_else(|e| panic!("run_vm failed: {e:?}"));
+        .unwrap_or_else(|e| panic!("run failed: {e:?}"));
     let (saw_parent, captured) = watcher.await.unwrap_or((false, Vec::new()));
 
     assert!(saw_parent, "parent process must run syscalls while child is parked in HostFs");
@@ -399,16 +385,17 @@ async fn single_thread_os_in_host_fs_does_not_false_deadlock() {
     let mut base = BaseImage::new();
     base.insert_file("/bin/reader", 0o755, build_slow_reader_wasm());
 
-    let os = Arc::new(single_worker_os(host.clone()));
-    host.bind_wasm_os(&os);
+    let cfg = base_cfg(base, "/bin/reader", host.clone(), Console::default());
 
-    let out = tokio::time::timeout(
-        Duration::from_secs(10),
-        os.run_vm(base_cfg(base, vec!["/bin/reader"], false), None, None),
-    )
+    let (out, leak) = tokio::time::timeout(Duration::from_secs(10), async {
+        let handle = start_os(&single_worker_host(), cfg).await;
+        host.os.bind(handle.os());
+        let leak = LeakCheck::of(&handle);
+        (handle.wait().await, leak)
+    })
     .await
-    .unwrap_or_else(|_| panic!("timed out waiting for single-thread HostFs read"))
-    .unwrap_or_else(|e| panic!("run_vm failed: {e:?}"));
+    .unwrap_or_else(|_| panic!("timed out waiting for single-thread HostFs read"));
+    let out = out.unwrap_or_else(|e| panic!("wait failed: {e:?}"));
 
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout, b"ASYNC_OK");
@@ -417,7 +404,7 @@ async fn single_thread_os_in_host_fs_does_not_false_deadlock() {
         host.saw_kernel_unlocked.load(Ordering::Acquire),
         "HostFs::read_at must observe Os::is_kernel_locked() == false"
     );
-    assert_eq!(os.budget().used(), 0);
+    leak.assert_released();
 }
 
 #[tokio::test]
@@ -450,8 +437,6 @@ async fn sigkill_during_in_flight_host_fs_exits_promptly_and_leaks_zero_budget()
     base.insert_file("/bin/parent", 0o755, parent.finish());
     base.insert_file("/bin/child", 0o755, build_slow_reader_wasm());
 
-    let os = single_worker_os(host.clone());
-
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
     let gate_watch = Arc::clone(&gate);
     let trigger = tokio::spawn(async move {
@@ -461,23 +446,27 @@ async fn sigkill_during_in_flight_host_fs_exits_promptly_and_leaks_zero_budget()
         let _ = in_tx.send(VmInputEvent::Input(b"K\n".to_vec()));
     });
 
-    let out = tokio::time::timeout(
-        Duration::from_secs(10),
-        os.run_vm(base_cfg(base, vec!["/bin/parent"], true), Some(in_rx), None),
-    )
+    let console = Console { tty: true, input: Some(in_rx), ..Console::default() };
+    let cfg = base_cfg(base, "/bin/parent", host.clone(), console);
+
+    let (out, budget) = tokio::time::timeout(Duration::from_secs(10), async {
+        let handle = start_os(&single_worker_host(), cfg).await;
+        let budget = Arc::clone(handle.budget());
+        (handle.wait().await, budget)
+    })
     .await
-    .unwrap_or_else(|_| panic!("SIGKILL mid-HostFs must not hang waiting for stuck HostFs op"))
-    .unwrap_or_else(|e| panic!("run_vm failed: {e:?}"));
+    .unwrap_or_else(|_| panic!("SIGKILL mid-HostFs must not hang waiting for stuck HostFs op"));
+    let out = out.unwrap_or_else(|e| panic!("wait failed: {e:?}"));
     let _ = trigger.await;
     assert_eq!(out.exit_code, 0);
 
     // Release the detached blocking task after VM exit and confirm zero budget leak.
     gate.release();
     for _ in 0..200 {
-        if host.finished_reads.load(Ordering::Acquire) >= 1 && os.budget().used() == 0 {
+        if host.finished_reads.load(Ordering::Acquire) >= 1 && budget.used() == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }

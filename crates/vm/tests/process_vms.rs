@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, NetworkConfig, TargetHeader, VmInputEvent, VmRunConfig, WasmOs, WasmProg,
-    WinSize, kernel_block, linux, push_uleb,
+    Arg, BaseImage, Console, NetworkConfig, OsConfig, TargetHeader, VmInputEvent, WasmProg,
+    kernel_block, linux, new_host, push_uleb, start_os, strs, test_runtime,
 };
 use tokio::sync::mpsc;
 
@@ -129,54 +129,44 @@ fn each_live_process_owns_distinct_store_and_exit_drops_it_immediately_while_zom
     base.insert_file("/bin/parent", 0o755, parent_wasm);
     base.insert_file("/bin/spawn_blocker", 0o755, spawn_blocker);
 
-    let wasm_os = Arc::new(WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/parent".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/parent"]),
+        memory_max: 128 << 20,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let driver_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let (out, budget) = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let os = Arc::clone(handle.os());
         let observer = tokio::spawn(async move {
-            let (os, s1, s2, s3, budget_3) = loop {
-                if let Some(os) = driver_os.active_os() {
-                    let ready = {
-                        let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
-                        k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
-                            && k.threads.get(&2).is_some_and(|t| {
-                                k.pipes.values().any(|p| t.is_waiting_on(&p.read_wq))
-                            })
-                            && k.threads.get(&3).is_some_and(|t| {
-                                k.pipes.values().any(|p| t.is_waiting_on(&p.read_wq))
-                            })
+            let (s1, s2, s3, budget_3) = loop {
+                let ready = {
+                    let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                    k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                        && k.threads.get(&2).is_some_and(|t| {
+                            k.pipes.values().any(|p| t.is_waiting_on(&p.read_wq))
+                        })
+                        && k.threads.get(&3).is_some_and(|t| {
+                            k.pipes.values().any(|p| t.is_waiting_on(&p.read_wq))
+                        })
+                };
+                if ready {
+                    assert_eq!(os.live_store_count(), 3);
+                    assert_eq!(os.process_vm_pids(), vec![1, 2, 3]);
+                    let (Some(s1), Some(s2), Some(s3)) = (
+                        os.process_store_id(1),
+                        os.process_store_id(2),
+                        os.process_store_id(3),
+                    ) else {
+                        panic!("expected distinct Store IDs for PIDs 1, 2, 3");
                     };
-                    if ready {
-                        assert_eq!(os.live_store_count(), 3);
-                        assert_eq!(os.process_vm_pids(), vec![1, 2, 3]);
-                        let (Some(s1), Some(s2), Some(s3)) = (
-                            os.process_store_id(1),
-                            os.process_store_id(2),
-                            os.process_store_id(3),
-                        ) else {
-                            panic!("expected distinct Store IDs for PIDs 1, 2, 3");
-                        };
-                        assert!(s1 != s2 && s2 != s3 && s1 != s3);
-                        let b3 = os.budget().used();
-                        break (os, s1, s2, s3, b3);
-                    }
+                    assert!(s1 != s2 && s2 != s3 && s1 != s3);
+                    let b3 = os.budget().used();
+                    break (s1, s2, s3, b3);
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             };
@@ -234,16 +224,13 @@ fn each_live_process_owns_distinct_store_and_exit_drops_it_immediately_while_zom
             let _ = in_tx.send(VmInputEvent::Eof);
         });
 
-        let res = wasm_os
-            .run_vm(cfg, Some(in_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
         observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
-        res
+        (res, budget)
     });
 
     assert_eq!(out.exit_code, 0);
-    assert_eq!(wasm_os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -283,41 +270,31 @@ fn execve_builds_new_store_and_drops_old_store_reclaiming_grown_memory() {
     base.insert_file("/bin/grow_before", 0o755, before_wasm);
     base.insert_file("/bin/tiny_after", 0o755, after_wasm);
 
-    let wasm_os = Arc::new(WasmOs::new(128 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/grow_before".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/grow_before"]),
+        memory_max: 128 << 20,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let driver_os = Arc::clone(&wasm_os);
-    let out = rt.block_on(async {
+    let (out, budget) = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let os = Arc::clone(handle.os());
         let observer = tokio::spawn(async move {
-            let (os, store_before, used_before) = loop {
-                if let Some(os) = driver_os.active_os() {
-                    let waiting = {
-                        let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
-                        k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
-                    };
-                    if waiting {
-                        assert_eq!(os.live_store_count(), 1);
-                        let sid = os.process_store_id(1).unwrap_or_else(|| panic!("missing PID 1 Store"));
-                        let used = os.budget().used();
-                        assert!(used >= (16 << 20), "expected >=16 MiB before execve, got {used}");
-                        break (os, sid, used);
-                    }
+            let (store_before, used_before) = loop {
+                let waiting = {
+                    let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                    k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                };
+                if waiting {
+                    assert_eq!(os.live_store_count(), 1);
+                    let sid = os.process_store_id(1).unwrap_or_else(|| panic!("missing PID 1 Store"));
+                    let used = os.budget().used();
+                    assert!(used >= (16 << 20), "expected >=16 MiB before execve, got {used}");
+                    break (sid, used);
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             };
@@ -350,16 +327,13 @@ fn execve_builds_new_store_and_drops_old_store_reclaiming_grown_memory() {
             let _ = in_tx.send(VmInputEvent::Eof);
         });
 
-        let res = wasm_os
-            .run_vm(cfg, Some(in_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
         observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
-        res
+        (res, budget)
     });
 
     assert_eq!(out.exit_code, 0);
-    assert_eq!(wasm_os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]

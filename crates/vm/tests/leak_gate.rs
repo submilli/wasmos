@@ -23,8 +23,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use support::{
-    Arg, BaseImage, DYN_BASE, DynMod, NetworkConfig, PAGE_SIZE, TargetHeader, VmInputEvent,
-    VmRunConfig, WasmOs, WasmProg, WinSize, kernel_block, linux, push_uleb,
+    Arg, BaseImage, Console, DYN_BASE, DynMod, OsConfig, PAGE_SIZE, TargetHeader, VmInputEvent,
+    WasmProg, kernel_block, linux, new_host, push_uleb, start_os, strs, test_runtime,
 };
 use tokio::sync::mpsc;
 use wasmos_hostmem::host_rss_bytes;
@@ -254,32 +254,30 @@ fn run_leak_gate(
     base.insert_file("/bin/leak_child_dyn", 0o755, dyn_pie);
     base.insert_file("/lib/libleak.so", 0o755, dyn_lib);
 
-    let wasm_os =
-        Arc::new(WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
+    let host = new_host();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/leak_driver".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/leak_driver"]),
+        memory_max: 64 << 20,
+        console: Console {
+            tty: true,
+            raw: true,
+            input: Some(in_rx),
+            output: Some(out_tx),
+            ..Console::default()
+        },
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let driver_os = Arc::clone(&wasm_os);
     let started = Instant::now();
 
-    let (out, samples) = rt.block_on(async {
+    let (out, samples, budget) = test_runtime().block_on(async {
         tokio::time::timeout(timeout, async {
+            let handle = start_os(&host, cfg).await;
+            let budget = Arc::clone(handle.budget());
+            let os = Arc::clone(handle.os());
             let observer = tokio::spawn(async move {
                 let mut collected = Vec::with_capacity(expected_checkpoints);
                 let mut seen_dots: usize = 0;
@@ -299,18 +297,16 @@ fn run_leak_gate(
                     );
 
                     // Wait until PID 1 is parked on `tty_wq`, ensuring child teardown completed.
-                    let os = loop {
-                        if let Some(os) = driver_os.active_os() {
-                            let parked = {
-                                let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
-                                k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
-                            };
-                            if parked {
-                                break os;
-                            }
+                    loop {
+                        let parked = {
+                            let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                            k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                        };
+                        if parked {
+                            break;
                         }
                         tokio::time::sleep(Duration::from_millis(1)).await;
-                    };
+                    }
 
                     assert_eq!(os.live_store_count(), 1, "leaked Store at checkpoint {seen_dots}");
                     assert_eq!(
@@ -324,7 +320,7 @@ fn run_leak_gate(
                         "leaked Wasm instances at checkpoint {seen_dots}"
                     );
                     assert_eq!(
-                        driver_os.host().live_address_spaces(),
+                        os.host().live_address_spaces(),
                         1,
                         "leaked hostmem reservations at checkpoint {seen_dots}"
                     );
@@ -362,7 +358,7 @@ fn run_leak_gate(
                         rss_bytes: host_rss_bytes(),
                         budget_used: os.budget().used(),
                         vma_count: os.budget().vma_count(),
-                        committed_bytes: driver_os.host().committed_address_space_bytes(),
+                        committed_bytes: os.host().committed_address_space_bytes(),
                         open_files,
                     };
                     eprintln!(
@@ -385,12 +381,9 @@ fn run_leak_gate(
                 collected
             });
 
-            let res = wasm_os
-                .run_vm(cfg, Some(in_rx), Some(out_tx))
-                .await
-                .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+            let res = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e:?}"));
             let collected = observer.await.unwrap_or_else(|e| panic!("observer: {e}"));
-            (res, collected)
+            (res, collected, budget)
         })
         .await
         .unwrap_or_else(|_| panic!("leak gate timed out after {timeout:?}"))
@@ -401,15 +394,15 @@ fn run_leak_gate(
         "driver exited with status {} (crashes: {:?})",
         out.exit_code, out.crashes
     );
-    assert_eq!(wasm_os.budget().used(), 0, "budget must return to 0 after OS exit");
-    assert_eq!(wasm_os.budget().vma_count(), 0, "vma_count must return to 0 after OS exit");
+    assert_eq!(budget.used(), 0, "budget must return to 0 after OS exit");
+    assert_eq!(budget.vma_count(), 0, "vma_count must return to 0 after OS exit");
     assert_eq!(
-        wasm_os.host().live_address_spaces(),
+        host.live_address_spaces(),
         0,
         "all hostmem reservations must be unmapped after OS exit"
     );
     assert_eq!(
-        wasm_os.host().committed_address_space_bytes(),
+        host.committed_address_space_bytes(),
         0,
         "committed hostmem bytes must return to 0 after OS exit"
     );

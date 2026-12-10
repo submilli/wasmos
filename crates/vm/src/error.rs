@@ -5,7 +5,7 @@
 //! - [`GuestFault`]: caused by guest code, an invalid guest binary, or guest resource exhaustion.
 //!   Inside a running OS, guest faults never escape the scheduler — they become a fatal signal or
 //!   an `Errno` for that process. They surface in [`KernelError::Guest`] only when compiling or
-//!   booting the main process's initial image before the scheduler loop starts.
+//!   booting the main process's initial image, before the vCPUs start.
 //! - [`KernelBug`]: broken kernel/VM invariant, host provider failure, or internal Wasmtime bug.
 //!   Ends the current OS run (`Faulted` in M7-02) without affecting other OSes.
 //!
@@ -19,11 +19,9 @@ use std::fmt;
 use wasmos_abi::Errno;
 use wasmos_kernel::crash::CrashReport;
 use wasmos_kernel::fork_policy::{ForkRefusalRecord, ProcessForkInfo};
-use wasmos_kernel::net::NetworkConfig;
 use wasmos_kernel::oom::OomDiagnosis;
 use wasmos_kernel::signal::SIGSEGV;
 use wasmos_kernel::tty::WinSize;
-use wasmos_kernel::vfs::{BaseImage, BindMount};
 
 use crate::metrics::SchedulerMetrics;
 
@@ -38,7 +36,7 @@ pub const OOM_KILLED_EXIT_CODE: i32 = 137;
 /// M2-09, M3-05).
 ///
 /// The main process is the command: PID 1, or PID 2 under the built-in init
-/// ([`crate::WasmOs::with_init`]). Nothing is reported as success (`Exited(0)`) unless it
+/// ([`crate::OsConfig::init`]). Nothing is reported as success (`Exited(0)`) unless it
 /// explicitly exited with status 0.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OsOutcome {
@@ -223,7 +221,8 @@ impl fmt::Display for KernelBug {
 
 impl std::error::Error for KernelBug {}
 
-/// Top-level error returned by [`crate::WasmOs`] construction, compilation, or pre-boot validation.
+/// Top-level error returned by [`crate::Host`] construction, compilation, [`crate::Host::create_os`]
+/// and [`crate::Os::start`].
 #[derive(Debug)]
 pub enum KernelError {
     /// Guest-caused failure while validating, compiling, or booting the main process's image.
@@ -269,22 +268,7 @@ pub enum VmInputEvent {
     Signal(u8),
 }
 
-/// Launch configuration for [`crate::WasmOs::run_vm`].
-#[derive(Clone)]
-pub struct VmRunConfig {
-    pub base_image: BaseImage,
-    pub binds: Vec<BindMount>,
-    pub argv: Vec<String>,
-    pub env: Vec<String>,
-    pub workdir: String,
-    pub interactive_tty: bool,
-    pub raw_host_tty: bool,
-    pub initial_winsize: WinSize,
-    pub initial_stdin: Vec<u8>,
-    pub network: NetworkConfig,
-}
-
-/// Result of running a command or VM session in [`crate::WasmOs`].
+/// What a run of an [`crate::Os`] produced, returned by [`crate::OsHandle::wait`].
 #[derive(Debug)]
 pub struct RunOutput {
     /// Distinct OS termination outcome (`Exited`, `Signaled`, or `Deadlocked`).

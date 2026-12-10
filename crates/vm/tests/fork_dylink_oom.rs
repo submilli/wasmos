@@ -5,10 +5,12 @@
 
 mod support;
 
+use std::sync::Arc;
+
 use support::{
-    BaseImage, Errno, NetworkConfig, TargetHeader, VmRunConfig, WasmOs, WasmScalar, WinSize,
-    decode_i64s, kernel_block, linux, lookup_by_import_name, passive_data, push_section, push_sleb,
-    push_str, push_uleb,
+    BaseImage, Errno, OsConfig, TargetHeader, WasmScalar, decode_i64s, kernel_block, linux,
+    lookup_by_import_name, new_host, passive_data, push_section, push_sleb, push_str, push_uleb,
+    strs, test_runtime,
 };
 use wasmos_vm::{OomPolicy, OsOutcome};
 
@@ -316,36 +318,28 @@ fn dynamic_fork_enomem_rewinds_parent_and_subsequent_fork_succeeds() {
     base.insert_file("/usr/lib/libstate.so", 0o755, lib.encode());
     base.insert_file("/usr/bin/dyn_oom_fork", 0o755, pie.encode());
 
-    let os = WasmOs::new(20 << 20)
-        .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-        .with_oom_policy(OomPolicy::Fail);
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/usr/bin/dyn_oom_fork".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("rt: {e}"));
-    let out = rt
-        .block_on(os.run_vm(cfg, None, None))
-        .unwrap_or_else(|e| panic!("run_vm: {e:?}"));
+    let host = new_host();
+    let os = host
+        .create_os(OsConfig {
+            rootfs: base,
+            argv: strs(&["/usr/bin/dyn_oom_fork"]),
+            memory_max: 20 << 20,
+            oom_policy: OomPolicy::Fail,
+            ..OsConfig::default()
+        })
+        .unwrap_or_else(|e| panic!("create_os: {e:?}"));
+    let budget = Arc::clone(os.budget());
+    let out = test_runtime()
+        .block_on(os.run())
+        .unwrap_or_else(|e| panic!("run: {e:?}"));
     assert_eq!(out.outcome, OsOutcome::Exited(0));
     assert_eq!(
         decode_i64s(&out.stdout),
         vec![Errno::Enomem.to_syscall_ret(), 1, 0, 777],
         "dynamic parent must rewind with -ENOMEM, preserve DSO state (777), and succeed after munmap"
     );
-    assert_eq!(os.budget().used(), 0);
-    assert_eq!(os.budget().vma_count(), 0);
-    assert_eq!(os.host().live_address_spaces(), 0);
-    assert_eq!(os.host().committed_address_space_bytes(), 0);
+    assert_eq!(budget.used(), 0);
+    assert_eq!(budget.vma_count(), 0);
+    assert_eq!(host.live_address_spaces(), 0);
+    assert_eq!(host.committed_address_space_bytes(), 0);
 }

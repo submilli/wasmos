@@ -4,7 +4,7 @@
 //! - Per-socket wakeups wake only the process waiting on the ready socket, leaving other parked
 //!   socket waiters untouched.
 //! - Host socket tasks (connect, TCP notifier, TCP listener, UDP notifier) are owned by the OS and
-//!   stopped immediately on `close()` and on `Os` drop/cancellation.
+//!   stopped immediately on `close()` and when the `OsHandle` is dropped mid-run.
 //! - Static guard ensuring no global network wake or detached host socket `tokio::spawn` remains.
 
 #![allow(clippy::panic)]
@@ -17,7 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use support::{Arg, BaseImage, NetworkConfig, NetworkMode, VmRunConfig, WasmOs, WasmProg, WinSize, linux};
+use support::{
+    Arg, BaseImage, LeakCheck, NetworkConfig, NetworkMode, OsConfig, WasmProg, linux, new_host, start_os,
+    strs,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use wasmos_abi::Errno;
@@ -33,22 +36,17 @@ fn encode_sockaddr_in(ip: [u8; 4], port: u16) -> [u8; 16] {
     out
 }
 
-fn vm_cfg(base: BaseImage, argv: Vec<String>) -> VmRunConfig {
-    VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv,
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig {
+fn vm_cfg(base: BaseImage, argv: &[&str]) -> OsConfig {
+    OsConfig {
+        rootfs: base,
+        argv: strs(argv),
+        memory_max: 64 << 20,
+        net: NetworkConfig {
             mode: NetworkMode::Host,
             published_ports: Vec::new(),
             dns_servers: Vec::new(),
         },
+        ..OsConfig::default()
     }
 }
 
@@ -155,19 +153,14 @@ fn idle_ppoll_and_epoll_on_connected_host_tcp_socket_use_zero_cpu_and_wake_on_da
 
         let mut base = BaseImage::new();
         base.insert_file("/bin/tcp_idle", 0o755, p.finish());
-        let wasm_os = Arc::new(WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("WasmOs: {e}")));
-        let obs = Arc::clone(&wasm_os);
+        let handle = start_os(&new_host(), vm_cfg(base, &["/bin/tcp_idle"])).await;
+        let leak = LeakCheck::of(&handle);
+        let os = Arc::clone(handle.os());
 
         let driver = tokio::spawn(async move {
             let (mut peer, _) = listener.accept().await.unwrap_or_else(|e| panic!("accept: {e}"));
             let mut sync = [0_u8; 1];
             peer.read_exact(&mut sync).await.unwrap_or_else(|e| panic!("sync0: {e}"));
-            let os = loop {
-                if let Some(os) = obs.active_os() {
-                    break os;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            };
             for (idx, msg) in [b"msg1", b"msg2", b"msg3"].into_iter().enumerate() {
                 assert_parked_and_zero_wakes(&os, 1, 1).await;
                 peer.write_all(msg).await.unwrap_or_else(|e| panic!("write: {e}"));
@@ -178,18 +171,14 @@ fn idle_ppoll_and_epoll_on_connected_host_tcp_socket_use_zero_cpu_and_wake_on_da
             os
         });
 
-        let out = wasm_os
-            .run_vm(vm_cfg(base, vec!["/bin/tcp_idle".to_string()]), None, None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e}"));
-        let os_handle = driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
+        let out = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let os = driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
 
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout, b"msg1msg2msg3");
-        assert_eq!(os_handle.active_host_socket_tasks(), 0);
-        drop(os_handle);
-        assert!(wasm_os.active_os().is_none());
-        assert_eq!(wasm_os.budget().used(), 0);
+        assert_eq!(os.active_host_socket_tasks(), 0);
+        drop(os);
+        leak.assert_released();
     });
 }
 
@@ -242,12 +231,10 @@ fn ready_host_socket_wakes_only_its_own_waiting_process_across_two_vcpus() {
         base.insert_file("/bin/parent", 0o755, parent.finish());
         base.insert_file("/bin/child", 0o755, build_tcp_echo_waiter(port, b'B'));
 
-        let wasm_os = Arc::new(
-            WasmOs::new(64 << 20)
-                .unwrap_or_else(|e| panic!("WasmOs: {e}"))
-                .with_vcpus(2),
-        );
-        let obs = Arc::clone(&wasm_os);
+        let cfg = OsConfig { vcpus: 2, ..vm_cfg(base, &["/bin/parent"]) };
+        let handle = start_os(&new_host(), cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let os = Arc::clone(handle.os());
 
         let driver = tokio::spawn(async move {
             let mut peer_a = None;
@@ -265,17 +252,12 @@ fn ready_host_socket_wakes_only_its_own_waiting_process_across_two_vcpus() {
             let mut peer_a = peer_a.unwrap_or_else(|| panic!("missing peer A"));
             let mut peer_b = peer_b.unwrap_or_else(|| panic!("missing peer B"));
 
-            let os = loop {
-                if let Some(os) = obs.active_os() {
-                    if os.vm_run_state(1) == Some(VmRunState::Parked)
-                        && os.vm_run_state(2) == Some(VmRunState::Parked)
-                        && os.active_host_socket_tasks() == 2
-                    {
-                        break os;
-                    }
-                }
+            while !(os.vm_run_state(1) == Some(VmRunState::Parked)
+                && os.vm_run_state(2) == Some(VmRunState::Parked)
+                && os.active_host_socket_tasks() == 2)
+            {
                 tokio::time::sleep(Duration::from_millis(2)).await;
-            };
+            }
 
             // Wake ONLY child (PID 2) via peer_b. PID 1 MUST remain Parked & Blocked!
             peer_b.write_all(b"chld").await.unwrap_or_else(|e| panic!("write B: {e}"));
@@ -303,17 +285,14 @@ fn ready_host_socket_wakes_only_its_own_waiting_process_across_two_vcpus() {
             os
         });
 
-        let out = wasm_os
-            .run_vm(vm_cfg(base, vec!["/bin/parent".to_string()]), None, None)
-            .await
-            .unwrap_or_else(|e| panic!("run_vm: {e}"));
-        let os_handle = driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
+        let out = handle.wait().await.unwrap_or_else(|e| panic!("wait: {e}"));
+        let os = driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
 
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout, b"chldprnt");
-        assert_eq!(os_handle.active_host_socket_tasks(), 0);
-        drop(os_handle);
-        assert_eq!(wasm_os.budget().used(), 0);
+        assert_eq!(os.active_host_socket_tasks(), 0);
+        drop(os);
+        assert_eq!(budget.used(), 0);
     });
 }
 
@@ -379,29 +358,24 @@ fn host_socket_tasks_stop_immediately_when_os_is_dropped_mid_flight() {
 
         let mut base = BaseImage::new();
         base.insert_file("/bin/open_all", 0o755, p.finish());
-        let wasm_os = Arc::new(
-            WasmOs::new(64 << 20)
-                .unwrap_or_else(|e| panic!("WasmOs: {e}"))
-                .with_host_net(Arc::new(HangingConnectProvider)),
-        );
-        let run_os = Arc::clone(&wasm_os);
-        let run_task = tokio::spawn(async move {
-            run_os.run_vm(vm_cfg(base, vec!["/bin/open_all".to_string()]), None, None).await
-        });
+        let cfg = OsConfig {
+            host_net: Arc::new(HangingConnectProvider),
+            ..vm_cfg(base, &["/bin/open_all"])
+        };
+        let handle = start_os(&new_host(), cfg).await;
+        let leak = LeakCheck::of(&handle);
 
         let task_reg = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if let Some(os) = wasm_os.active_os() {
-                    if os.vm_run_state(1) == Some(VmRunState::Parked)
-                        && os.active_host_socket_tasks() == 3
-                    {
-                        break os
-                            .lock_kernel()
-                            .unwrap_or_else(|e| panic!("lock: {e}"))
-                            .net
-                            .task_registry()
-                            .clone();
-                    }
+                if handle.vm_run_state(1) == Some(VmRunState::Parked)
+                    && handle.active_host_socket_tasks() == 3
+                {
+                    break handle
+                        .lock_kernel()
+                        .unwrap_or_else(|e| panic!("lock: {e}"))
+                        .net
+                        .task_registry()
+                        .clone();
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
@@ -409,17 +383,16 @@ fn host_socket_tasks_stop_immediately_when_os_is_dropped_mid_flight() {
         .await
         .unwrap_or_else(|_| panic!("guest never parked with 3 active host socket tasks"));
 
-        // Abort run_vm mid-flight -> drops OsShutdownGuard and Os without guest closing sockets.
-        run_task.abort();
-        let _ = run_task.await;
+        // Drop the `OsHandle` mid-flight -> ends and tears down the Os without the guest closing
+        // its sockets.
+        drop(handle);
         tokio::time::timeout(Duration::from_secs(3), task_reg.wait_all_stopped())
             .await
             .unwrap_or_else(|_| panic!("host socket tasks did not stop after Os drop"));
 
         assert_eq!(task_reg.active_tasks(), 0);
         assert!(task_reg.is_closed());
-        assert!(wasm_os.active_os().is_none());
-        assert_eq!(wasm_os.budget().used(), 0);
+        leak.assert_released();
 
         // Host TCP listener port must be released immediately after Os drop.
         let rebind = std::net::TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(

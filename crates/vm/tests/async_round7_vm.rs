@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use wasmos_kernel::vfs::{HostEntryKind, HostFs, HostMetadata};
 
 use support::{
-    Arg, BaseImage, BindMount, Errno, NetworkConfig, VmRunConfig, WasmOs, WasmProg, WinSize, linux,
+    Arg, BaseImage, BindMount, Errno, OsConfig, WasmProg, linux, new_host, run_os, strs,
 };
 
 struct FastMemFs {
@@ -132,6 +132,29 @@ impl HostFs for FastMemFs {
     }
 }
 
+/// A 32 MiB OS with `vcpus` running `bins[0]` (each `(path, bytes)` installed executable), with
+/// `/mock` of `fs` bound read-write at `/mnt`.
+fn bind_cfg(bins: &[(&str, &[u8])], vcpus: usize, fs: Arc<dyn HostFs>) -> OsConfig {
+    let mut rootfs = BaseImage::new();
+    for (path, bytes) in bins {
+        rootfs.insert_file(path, 0o755, Arc::<[u8]>::from(*bytes));
+    }
+    OsConfig {
+        rootfs,
+        mounts: vec![BindMount {
+            guest_prefix: "/mnt".to_string(),
+            host_root: PathBuf::from("/mock"),
+            read_only: false,
+        }],
+        argv: bins.first().map(|(path, _)| strs(&[path])).unwrap_or_default(),
+        env: strs(&["PATH=/bin"]),
+        memory_max: 32 << 20,
+        vcpus,
+        host_fs: fs,
+        ..OsConfig::default()
+    }
+}
+
 #[tokio::test]
 async fn single_vcpu_pid1_execve_bind_flush_never_hits_premature_idle_deadlock() {
     // `/bin/after` reads 8 bytes from `/mnt/e.bin`, writes them to stdout, and exits 42.
@@ -177,34 +200,14 @@ async fn single_vcpu_pid1_execve_bind_flush_never_hits_premature_idle_deadlock()
     b.drop_top();
     let before_wasm = b.finish();
 
+    let host = new_host();
     for iter in 0..16 {
         let fs = FastMemFs::new("/mock/e.bin", vec![b'.'; 4096]);
-        let mut os = WasmOs::new(32 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs: {e}"))
-            .with_vcpus(1)
-            .with_host_fs(fs);
-        let _ = os.register_binary("/bin/after", &after_wasm).unwrap_or_else(|e| panic!("{e}"));
-        let _ = os.register_binary("/bin/before", &before_wasm).unwrap_or_else(|e| panic!("{e}"));
-        let cfg = VmRunConfig {
-            base_image: BaseImage::new(),
-            binds: vec![BindMount {
-                guest_prefix: "/mnt".to_string(),
-                host_root: PathBuf::from("/mock"),
-                read_only: false,
-            }],
-            argv: vec!["/bin/before".to_string()],
-            env: vec!["PATH=/bin".to_string()],
-            workdir: "/".to_string(),
-            interactive_tty: false,
-            raw_host_tty: false,
-            initial_winsize: WinSize::default(),
-            initial_stdin: Vec::new(),
-            network: NetworkConfig::default(),
-        };
-        let out = os.run_vm(cfg, None, None).await.unwrap_or_else(|e| panic!("iter {iter}: {e}"));
+        let cfg = bind_cfg(&[("/bin/before", &before_wasm[..]), ("/bin/after", &after_wasm[..])], 1, fs);
+        // `run_os` asserts that the OS is gone and nothing is left charged to its budget.
+        let out = run_os(&host, cfg).await.unwrap_or_else(|e| panic!("iter {iter}: {e}"));
         assert_eq!(out.exit_code, 42, "iter {iter}: premature IdleDeadlock skipped /bin/after");
         assert_eq!(out.stdout, b"EXECSAFE", "iter {iter}: /bin/after read stale data");
-        assert_eq!(os.budget().used(), 0);
     }
 }
 
@@ -256,33 +259,13 @@ async fn multi_vcpu_child_exit_bind_flush_with_waiting_parent_never_hits_idle_de
     p.drop_top();
     let parent_wasm = p.finish();
 
+    let host = new_host();
     for iter in 0..16 {
         let fs = FastMemFs::new("/mock/x.bin", vec![b'.'; 4096]);
-        let mut os = WasmOs::new(32 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs: {e}"))
-            .with_vcpus(2)
-            .with_host_fs(fs);
-        let _ = os.register_binary("/bin/child", &child_wasm).unwrap_or_else(|e| panic!("{e}"));
-        let _ = os.register_binary("/bin/parent", &parent_wasm).unwrap_or_else(|e| panic!("{e}"));
-        let cfg = VmRunConfig {
-            base_image: BaseImage::new(),
-            binds: vec![BindMount {
-                guest_prefix: "/mnt".to_string(),
-                host_root: PathBuf::from("/mock"),
-                read_only: false,
-            }],
-            argv: vec!["/bin/parent".to_string()],
-            env: vec!["PATH=/bin".to_string()],
-            workdir: "/".to_string(),
-            interactive_tty: false,
-            raw_host_tty: false,
-            initial_winsize: WinSize::default(),
-            initial_stdin: Vec::new(),
-            network: NetworkConfig::default(),
-        };
-        let out = os.run_vm(cfg, None, None).await.unwrap_or_else(|e| panic!("iter {iter}: {e}"));
+        let cfg = bind_cfg(&[("/bin/parent", &parent_wasm[..]), ("/bin/child", &child_wasm[..])], 2, fs);
+        // `run_os` asserts that the OS is gone and nothing is left charged to its budget.
+        let out = run_os(&host, cfg).await.unwrap_or_else(|e| panic!("iter {iter}: {e}"));
         assert_eq!(out.exit_code, 7, "iter {iter}: premature IdleDeadlock killed waiting PID 1");
         assert_eq!(out.stdout, b"EXITSAFE");
-        assert_eq!(os.budget().used(), 0);
     }
 }

@@ -2,8 +2,11 @@
 
 mod wasm_builders;
 
+use std::sync::Arc;
+
 use wasmos_abi::{kernel_block, TargetHeader, EXPORT_SIGNAL_POLL};
-use wasmos_vm::WasmOs;
+use wasmos_kernel::vfs::BaseImage;
+use wasmos_vm::{Host, KernelError, OsConfig};
 use wasmtime::{Caller, Engine, FiberStep, Func, Linker, Memory, MemoryTypeBuilder, Module, Store};
 
 use wasm_builders::{
@@ -229,16 +232,28 @@ fn no_safepoint_poll_runs_during_fork_unwind_or_rewind() -> TestResult {
     ];
     m.data_segs = vec![(0x1_2600, b"FORK_SAFEPOINT_OK\n".to_vec())];
 
-    let os = WasmOs::new(64 << 20).map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
-    let out = run_async(os.run_command(&m.encode(), &["/bin/fork_sig"], &[], b""))
-        .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file("/bin/fork_sig", 0o755, m.encode());
+    let cfg = OsConfig {
+        rootfs,
+        argv: vec!["/bin/fork_sig".to_string()],
+        memory_max: 64 << 20,
+        ..OsConfig::default()
+    };
+    let host = Arc::new(Host::new().map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?);
+    let (out, budget) = run_async(async {
+        let handle = host.create_os(cfg)?.start().await?;
+        let budget = Arc::clone(handle.budget());
+        Ok::<_, KernelError>((handle.wait().await?, budget))
+    })
+    .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
     assert_eq!(
         out.exit_code, 0,
         "fork_sig failed with exit {}",
         out.exit_code
     );
     assert_eq!(out.stdout, b"FORK_SAFEPOINT_OK\n");
-    assert_eq!(os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
     Ok(())
 }
 

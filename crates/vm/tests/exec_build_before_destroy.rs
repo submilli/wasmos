@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Errno, NetworkConfig, VmInputEvent, VmRunConfig, WasmOs, WasmProg, WinSize,
-    decode_i64s, linux, push_section, push_sleb, push_str, push_uleb, run_wasm_with_env,
+    Arg, BaseImage, Console, Errno, NetworkConfig, OsConfig, VmInputEvent, WasmProg, decode_i64s,
+    linux, new_host, push_section, push_sleb, push_str, push_uleb, run_wasm_with_env, start_os,
+    strs, test_runtime,
 };
 use tokio::sync::mpsc;
 use wasmos_abi::ARG_SINGLE_MAX_BYTES;
@@ -210,35 +211,27 @@ fn failed_execve_returns_errno_and_leaves_caller_store_memory_fds_and_signals_in
     base.insert_file("/bin/trap_reloc", 0o755, encode_dylink(&["libtrapreloc.so"], &[(&[], &[])], &[], &[(0, &[0], &[], "_start")]));
     base.insert_file("/bin/huge_oom", 0o755, WasmProg::new().with_mem_pages(400).finish());
 
-    let wasm_os = Arc::new(WasmOs::new(16 << 20).unwrap_or_else(|e| panic!("WasmOs::new: {e:?}")));
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/caller".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: base,
+        argv: strs(&["/bin/caller"]),
+        memory_max: 16 << 20,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap_or_else(|e| panic!("{e}"));
-    let driver_os = Arc::clone(&wasm_os);
-    let (out, log_bytes) = rt.block_on(async {
+    let (out, log_bytes, budget) = test_runtime().block_on(async {
+        let handle = start_os(&new_host(), cfg).await;
+        let budget = Arc::clone(handle.budget());
+        let os = Arc::clone(handle.os());
         let observer = tokio::spawn(async move {
-            let (os, store_before) = loop {
-                if let Some(os) = driver_os.active_os() {
-                    let waiting = {
-                        let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
-                        k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
-                    };
-                    if waiting {
-                        assert_eq!(os.live_store_count(), 1);
-                        let sid = os.process_store_id(1).unwrap_or_else(|| panic!("missing PID 1"));
-                        break (os, sid);
-                    }
+            let store_before = loop {
+                let waiting = {
+                    let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
+                    k.threads.get(&1).is_some_and(|t| t.is_waiting_on(&k.tty_wq))
+                };
+                if waiting {
+                    assert_eq!(os.live_store_count(), 1);
+                    break os.process_store_id(1).unwrap_or_else(|| panic!("missing PID 1"));
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             };
@@ -281,13 +274,13 @@ fn failed_execve_returns_errno_and_leaves_caller_store_memory_fds_and_signals_in
             let _ = in_tx.send(VmInputEvent::Eof);
             log_bytes
         });
-        let res = wasm_os.run_vm(cfg, Some(in_rx), None).await.unwrap_or_else(|e| panic!("{e:?}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("{e:?}"));
         let bytes = observer.await.unwrap_or_else(|e| panic!("{e}"));
-        (res, bytes)
+        (res, bytes, budget)
     });
 
     assert_eq!(out.exit_code, 0);
-    assert_eq!(wasm_os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
     assert_eq!(
         decode_i64s(&log_bytes),
         vec![

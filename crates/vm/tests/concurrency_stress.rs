@@ -22,7 +22,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use support::{NetworkConfig, VmInputEvent, VmRunConfig, WasmOs, WinSize, decode_i64s};
+use support::{
+    Console, LeakCheck, OsConfig, OsState, VmInputEvent, WinSize, decode_i64s, start_os, strs,
+    test_runtime,
+};
 use tokio::sync::mpsc;
 use wasmos_hostmem::host_rss_bytes;
 use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, Host, OsOutcome};
@@ -41,42 +44,31 @@ fn run_concurrency_stress(duration: Duration) {
         )
         .unwrap_or_else(|e| panic!("Host: {e}")),
     );
-    let wasm_os = Arc::new(
-        WasmOs::with_host(Arc::clone(&host), 256 << 20)
-            .with_vcpus(4)
-            .with_slice_ticks(1),
-    );
-
     let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let cfg = VmRunConfig {
-        base_image: stress_progs::build_stress_base_image(),
-        binds: Vec::new(),
-        argv: vec!["/bin/sup".to_string()],
-        env: Vec::new(),
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let cfg = OsConfig {
+        rootfs: stress_progs::build_stress_base_image(),
+        argv: strs(&["/bin/sup"]),
+        memory_max: 256 << 20,
+        vcpus: 4,
+        slice_ticks: 1,
+        console: Console { tty: true, raw: true, input: Some(in_rx), ..Console::default() },
+        ..OsConfig::default()
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
-    let obs_os = Arc::clone(&wasm_os);
     let warmup = duration.checked_div(3).unwrap_or(Duration::from_millis(500));
     let t0 = Instant::now();
 
-    let (out, warmup_rss, peak_post_rss, last_metrics) = rt.block_on(async {
+    let (out, warmup_rss, peak_post_rss, last_metrics, leak) = test_runtime().block_on(async {
+        let handle = start_os(&host, cfg).await;
+        let leak = LeakCheck::of(&handle);
+        let os = Arc::clone(handle.os());
         let controller = tokio::spawn(async move {
             let mut base_rss: Option<u64> = None;
             let mut max_rss: u64 = 0;
             let mut latest = None;
             let mut cols: u16 = 80;
             while t0.elapsed() < duration {
-                if let Some(os) = obs_os.active_os() {
+                if os.state() != OsState::Ended {
                     latest = Some(os.scheduler_metrics());
                     if t0.elapsed() >= warmup {
                         if let Some(rss) = host_rss_bytes() {
@@ -97,12 +89,9 @@ fn run_concurrency_stress(duration: Duration) {
             let _ = in_tx.send(VmInputEvent::Eof);
             (base_rss, max_rss, latest)
         });
-        let res = wasm_os
-            .run_vm(cfg, Some(in_rx), None)
-            .await
-            .unwrap_or_else(|e| panic!("concurrency stress run_vm: {e:?}"));
+        let res = handle.wait().await.unwrap_or_else(|e| panic!("concurrency stress wait: {e}"));
         let (base_rss, max_rss, latest) = controller.await.unwrap_or((None, 0, None));
-        (res, base_rss, max_rss, latest)
+        (res, base_rss, max_rss, latest, leak)
     });
 
     assert_eq!(out.outcome, OsOutcome::Exited(0));
@@ -135,8 +124,7 @@ fn run_concurrency_stress(duration: Duration) {
         t0.elapsed()
     );
 
-    assert!(wasm_os.active_os().is_none());
-    assert_eq!(wasm_os.budget().used(), 0);
+    leak.assert_released();
     assert_eq!(host.live_address_spaces(), 0);
 }
 

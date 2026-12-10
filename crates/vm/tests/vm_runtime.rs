@@ -9,29 +9,54 @@ use tokio::sync::mpsc;
 use wasmos_abi::TargetHeader;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::fd::PipeRingBuf;
-use wasmos_kernel::net::NetworkConfig;
-use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::{BaseImage, BindMount};
-use wasmos_vm::{VmInputEvent, VmRunConfig, WasmOs};
+use wasmos_vm::{Console, Host, Os, OsConfig, VmInputEvent};
 
 use wasm_builders::{fixture_bin, run_async};
+
+/// An OS with a `memory_max`-byte limit, the root `rootfs` and the command `argv` with `env`.
+fn os_config(rootfs: BaseImage, argv: &[&str], env: &[&str], memory_max: u64) -> OsConfig {
+    let strs = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect();
+    OsConfig { rootfs, argv: strs(argv), env: strs(env), memory_max, ..OsConfig::default() }
+}
+
+/// A root holding only `bytes` at `path`, executable.
+fn root_with(path: &str, bytes: &[u8]) -> BaseImage {
+    let mut base = BaseImage::new();
+    base.insert_file(path, 0o755, Arc::<[u8]>::from(bytes));
+    base
+}
+
+/// A new Host, or `None` (after a failed assertion) when it cannot be made.
+fn new_host() -> Option<Arc<Host>> {
+    let host = Host::new();
+    assert!(host.is_ok(), "Host::new: {:?}", host.as_ref().err());
+    host.ok().map(Arc::new)
+}
+
+/// Creates an OS configured by `cfg` on `host`; returns it with the memory budget it runs under.
+fn create(host: &Arc<Host>, cfg: OsConfig) -> (Os, Arc<MemoryBudget>) {
+    let os = host.create_os(cfg).unwrap_or_else(|e| panic!("create_os: {e:?}"));
+    let budget = Arc::clone(os.budget());
+    (os, budget)
+}
 
 #[test]
 fn executes_non_forking_v2_program_with_zero_fork_instrumentation() {
     let bytes = fs::read(fixture_bin("signals/raise.wasm")).unwrap_or_default();
     assert!(!bytes.is_empty(), "signals/raise.wasm must exist");
 
-    let os = WasmOs::new(64 << 20);
-    assert!(os.is_ok());
-    let Ok(os) = os else { return };
+    let Some(host) = new_host() else { return };
 
-    let compiled = os.compile(&bytes);
+    let compiled = host.compile(&bytes);
     assert!(compiled.is_ok(), "compile failed: {:?}", compiled.err());
     let Ok((_mod, hdr)) = compiled else { return };
     assert_eq!(hdr.major, 2);
     assert_eq!(hdr.flags & TargetHeader::FLAG_FORK_INSTRUMENTED, 0);
 
-    let res = run_async(os.run_command(&bytes, &["/bin/raise"], &["PATH=/bin"], b""));
+    let cfg = os_config(root_with("/bin/raise", &bytes), &["/bin/raise"], &["PATH=/bin"], 64 << 20);
+    let (os, budget) = create(&host, cfg);
+    let res = run_async(os.run());
     assert!(res.is_ok(), "raise failed: {res:?}");
     let Ok(out) = res else { return };
     assert_eq!(out.exit_code, 0);
@@ -39,11 +64,7 @@ fn executes_non_forking_v2_program_with_zero_fork_instrumentation() {
         String::from_utf8_lossy(&out.stdout),
         "before\nhandler\ngot 10\n"
     );
-    assert_eq!(
-        os.budget().used(),
-        0,
-        "all OS memory released on Store drop"
-    );
+    assert_eq!(budget.used(), 0, "all OS memory released on Store drop");
 }
 
 #[test]
@@ -54,18 +75,18 @@ fn executes_v2_fork_fixture_with_fork_instrumentation_in_one_store() {
         "dyncall/fork_through_pointer.wasm must exist"
     );
 
-    let os = WasmOs::new(128 << 20);
-    assert!(os.is_ok());
-    let Ok(os) = os else { return };
+    let Some(host) = new_host() else { return };
 
-    let compiled = os.compile(&bytes);
+    let compiled = host.compile(&bytes);
     assert!(compiled.is_ok(), "compile failed: {:?}", compiled.err());
     let Ok((_mod, hdr)) = compiled else { return };
     assert_eq!(hdr.major, 2);
     assert_ne!(hdr.flags & TargetHeader::FLAG_FORK_INSTRUMENTED, 0);
 
-    let res =
-        run_async(os.run_command(&bytes, &["/bin/fork_through_pointer"], &["USER=root"], b""));
+    let exe = "/bin/fork_through_pointer";
+    let (os, budget) =
+        create(&host, os_config(root_with(exe, &bytes), &[exe], &["USER=root"], 128 << 20));
+    let res = run_async(os.run());
     assert!(res.is_ok(), "fork_through_pointer failed: {res:?}");
     let Ok(out) = res else { return };
     assert_eq!(out.exit_code, 0);
@@ -73,7 +94,7 @@ fn executes_v2_fork_fixture_with_fork_instrumentation_in_one_store() {
         String::from_utf8_lossy(&out.stdout),
         "child\nparent: child exited with 7\n"
     );
-    assert_eq!(os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -87,9 +108,7 @@ fn executes_busybox_vfs_shebang_and_concurrent_tty_pipeline_in_one_store() {
     assert!(rt.is_ok());
     let Ok(rt) = rt else { return };
 
-    let os_res = WasmOs::new(256 << 20);
-    assert!(os_res.is_ok());
-    let Ok(os) = os_res else { return };
+    let Some(host) = new_host() else { return };
 
     let mut base = BaseImage::new();
     let bb_arc: Arc<[u8]> = Arc::from(bytes);
@@ -123,24 +142,20 @@ fn executes_busybox_vfs_shebang_and_concurrent_tty_pipeline_in_one_store() {
     ));
     drop(in_tx);
 
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/sh".to_string()],
-        env: vec![
-            "PATH=/usr/bin:/bin".to_string(),
-            "HOME=/root".to_string(),
-            "TERM=xterm-256color".to_string(),
-        ],
-        workdir: "/root".to_string(),
-        interactive_tty: true,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+    let env = ["PATH=/usr/bin:/bin", "HOME=/root", "TERM=xterm-256color"];
+    let cfg = OsConfig {
+        cwd: "/root".to_string(),
+        console: Console {
+            tty: true,
+            input: Some(in_rx),
+            output: Some(out_tx),
+            ..Console::default()
+        },
+        ..os_config(base, &["/bin/sh"], &env, 256 << 20)
     };
 
-    let run_res = rt.block_on(os.run_vm(cfg, Some(in_rx), Some(out_tx)));
+    let (os, budget) = create(&host, cfg);
+    let run_res = rt.block_on(os.run());
     assert!(run_res.is_ok(), "interactive VM failed: {run_res:?}");
     if let Ok(out) = run_res {
         assert_eq!(out.exit_code, 0);
@@ -163,11 +178,7 @@ fn executes_busybox_vfs_shebang_and_concurrent_tty_pipeline_in_one_store() {
         text.contains("hello_vfs"),
         "missing VFS file output in:\n{text}"
     );
-    assert_eq!(
-        os.budget().used(),
-        0,
-        "all Store + VFS + slot memory released"
-    );
+    assert_eq!(budget.used(), 0, "all Store + VFS + slot memory released");
 }
 
 #[cfg(unix)]
@@ -214,9 +225,7 @@ fn guest_cannot_escape_bind_mount_via_host_symlink_or_remove_mount_root() {
         return;
     };
 
-    let os_res = WasmOs::new(256 << 20);
-    assert!(os_res.is_ok());
-    let Ok(os) = os_res else {
+    let Some(host) = new_host() else {
         let _ = fs::remove_dir_all(&root);
         return;
     };
@@ -239,24 +248,17 @@ fn guest_cannot_escape_bind_mount_via_host_symlink_or_remove_mount_root() {
         cat /mnt/sub/good_link && echo WRITTEN > /mnt/guest_out.txt && echo CONTAINED_OK\
     ";
 
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: vec![BindMount {
+    let cfg = OsConfig {
+        mounts: vec![BindMount {
             guest_prefix: "/mnt".to_string(),
             host_root: mount.clone(),
             read_only: false,
         }],
-        argv: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
+        ..os_config(base, &["/bin/sh", "-c", script], &["PATH=/bin"], 256 << 20)
     };
 
-    let run_res = rt.block_on(os.run_vm(cfg, None, None));
+    let (os, budget) = create(&host, cfg);
+    let run_res = rt.block_on(os.run());
     assert!(run_res.is_ok(), "mount containment VM failed: {run_res:?}");
     if let Ok(out) = run_res {
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -296,7 +298,7 @@ fn guest_cannot_escape_bind_mount_via_host_symlink_or_remove_mount_root() {
         fs::read(mount.join("guest_out.txt")).ok().as_deref(),
         Some(b"WRITTEN\n".as_slice())
     );
-    assert_eq!(os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -312,9 +314,7 @@ fn guest_truncate_3g_in_256m_os_fails_without_allocating() {
     assert!(rt.is_ok());
     let Ok(rt) = rt else { return };
 
-    let os_res = WasmOs::new(256 << 20);
-    assert!(os_res.is_ok());
-    let Ok(os) = os_res else { return };
+    let Some(host) = new_host() else { return };
 
     let mut base = BaseImage::new();
     let bb_arc: Arc<[u8]> = Arc::from(bytes);
@@ -323,25 +323,12 @@ fn guest_truncate_3g_in_256m_os_fails_without_allocating() {
         base.insert_symlink(&format!("/bin/{applet}"), "/bin/busybox");
     }
 
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec![
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            "if truncate -s 3G /tmp/huge.bin 2>/dev/null; then exit 1; fi; echo TRUNCATE_REJECTED"
-                .to_string(),
-        ],
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
-    };
+    let script =
+        "if truncate -s 3G /tmp/huge.bin 2>/dev/null; then exit 1; fi; echo TRUNCATE_REJECTED";
+    let cfg = os_config(base, &["/bin/sh", "-c", script], &["PATH=/bin"], 256 << 20);
 
-    let run_res = rt.block_on(os.run_vm(cfg, None, None));
+    let (os, budget) = create(&host, cfg);
+    let run_res = rt.block_on(os.run());
     assert!(run_res.is_ok(), "truncate test VM failed: {run_res:?}");
     if let Ok(out) = run_res {
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -349,7 +336,7 @@ fn guest_truncate_3g_in_256m_os_fails_without_allocating() {
         assert_eq!(out.exit_code, 0, "stdout={stdout}\nstderr={stderr}");
         assert!(stdout.contains("TRUNCATE_REJECTED"), "stdout={stdout}");
     }
-    assert_eq!(os.budget().used(), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -363,9 +350,7 @@ fn pipe_streams_300mb_in_128mb_os_with_bounded_budget() {
     assert!(rt.is_ok());
     let Ok(rt) = rt else { return };
 
-    let os_res = WasmOs::new(128 << 20);
-    assert!(os_res.is_ok());
-    let Ok(os) = os_res else { return };
+    let Some(host) = new_host() else { return };
 
     let mut base = BaseImage::new();
     let bb_arc: Arc<[u8]> = Arc::from(bytes);
@@ -375,24 +360,11 @@ fn pipe_streams_300mb_in_128mb_os_with_bounded_budget() {
     }
 
     // Stream 300 MiB (4800 * 64 KiB = 314,572,800 bytes) through one pipe in a 128 MiB OS.
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec![
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            "dd if=/dev/zero bs=65536 count=4800 2>/dev/null | wc -c".to_string(),
-        ],
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: false,
-        raw_host_tty: false,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
-    };
+    let script = "dd if=/dev/zero bs=65536 count=4800 2>/dev/null | wc -c";
+    let cfg = os_config(base, &["/bin/sh", "-c", script], &["PATH=/bin"], 128 << 20);
 
-    let run_res = rt.block_on(os.run_vm(cfg, None, None));
+    let (os, budget) = create(&host, cfg);
+    let run_res = rt.block_on(os.run());
     assert!(run_res.is_ok(), "300 MB pipe test failed: {run_res:?}");
     if let Ok(out) = run_res {
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -404,11 +376,7 @@ fn pipe_streams_300mb_in_128mb_os_with_bounded_budget() {
             "expected 300 MiB (314572800 bytes) through pipe; stdout={stdout}\nstderr={stderr}"
         );
     }
-    assert_eq!(
-        os.budget().used(),
-        0,
-        "all pipe and process memory must be released"
-    );
+    assert_eq!(budget.used(), 0, "all pipe and process memory must be released");
 }
 
 #[test]
@@ -451,29 +419,25 @@ fn interactive_tty_waits_for_live_input_channel_before_eof() {
     assert!(rt.is_ok());
     let Ok(rt) = rt else { return };
 
-    let os_res = WasmOs::new(128 << 20);
-    assert!(os_res.is_ok());
-    let Ok(os) = os_res else { return };
+    let Some(host) = new_host() else { return };
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/busybox", 0o755, bytes);
     base.insert_symlink("/bin/sh", "/bin/busybox");
 
-    let cfg = VmRunConfig {
-        base_image: base,
-        binds: Vec::new(),
-        argv: vec!["/bin/sh".to_string()],
-        env: vec!["PATH=/bin".to_string()],
-        workdir: "/".to_string(),
-        interactive_tty: true,
-        raw_host_tty: true,
-        initial_winsize: WinSize::default(),
-        initial_stdin: Vec::new(),
-        network: NetworkConfig::default(),
-    };
-
     let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let cfg = OsConfig {
+        console: Console {
+            tty: true,
+            raw: true,
+            input: Some(in_rx),
+            output: Some(out_tx),
+            ..Console::default()
+        },
+        ..os_config(base, &["/bin/sh"], &["PATH=/bin"], 128 << 20)
+    };
+    let (os, _budget) = create(&host, cfg);
 
     let run_res = rt.block_on(async move {
         let sender = tokio::spawn(async move {
@@ -484,7 +448,7 @@ fn interactive_tty_waits_for_live_input_channel_before_eof() {
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             let _ = in_tx.send(wasmos_vm::VmInputEvent::Input(b"exit\r".to_vec()));
         });
-        let res = os.run_vm(cfg, Some(in_rx), Some(out_tx)).await;
+        let res = os.run().await;
         let _ = sender.await;
         let mut live = Vec::new();
         while let Ok(chunk) = out_rx.try_recv() {

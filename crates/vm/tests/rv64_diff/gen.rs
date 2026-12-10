@@ -14,11 +14,11 @@ use super::state::{
 /// Which models a generated batch will be compared across.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelScope {
-    /// Compared across `run`, `run_cached`, `WasmOs` translator, Sail, AND Spike:
+    /// Compared across `run`, `run_cached`, the WasmOS translator, Sail, AND Spike:
     /// omits FP accrued exception flags (`fflags`) and non-RNE arithmetic rounding modes
     /// (`arch-plan.md` M4-03 / M4-13) and uses undisturbed RVV modes (`vta=0, vma=0`, `AVL <= VLMAX`).
     ReferenceModels,
-    /// Compared across `run`, `run_cached`, and `WasmOs` translator on all CI hosts:
+    /// Compared across `run`, `run_cached`, and the WasmOS translator on all CI hosts:
     /// additionally exercises `fcsr`/`frm`/`fflags` CSR bit manipulation, ignored non-RNE
     /// arithmetic rounding modes, RVV `vta`/`vma` flags, and `AVL > VLMAX`.
     WasmOsOnly,

@@ -12,7 +12,10 @@ mod rv64_fp;
 
 use rv64_fp::{cases, elf, operands, output_addr, output_len, program, DATA, TEXT};
 use wasmos_rv64::{run, Bus, BusFault, Cpu, Event};
-use wasmos_vm::WasmOs;
+use std::sync::Arc;
+
+use wasmos_kernel::vfs::BaseImage;
+use wasmos_vm::{Host, OsConfig};
 
 /// The image's memory, all of it readable, writable and executable.
 struct Ram {
@@ -94,14 +97,21 @@ fn interpret(code: &[u32], table: &[u8], records: usize) -> Vec<u8> {
 
 /// Translates the image and runs it under the kernel; returns its stdout.
 fn translate_and_run(image: &[u8]) -> Vec<u8> {
-    let mut os = WasmOs::new(256 << 20).unwrap_or_else(|e| panic!("create OS: {e:?}"));
-    os.register_binary("/bin/fp", image).unwrap_or_else(|e| panic!("register: {e:?}"));
+    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("create host: {e:?}")));
+    let mut rootfs = BaseImage::new();
+    rootfs.insert_file("/bin/fp", 0o755, image.to_vec());
+    let config = OsConfig {
+        rootfs,
+        argv: vec!["/bin/fp".to_string()],
+        memory_max: 256 << 20,
+        ..OsConfig::default()
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .unwrap_or_else(|e| panic!("create runtime: {e}"));
     let out = runtime
-        .block_on(os.run_registered("/bin/fp", &["/bin/fp"], &[], b""))
+        .block_on(async { host.create_os(config)?.run().await })
         .unwrap_or_else(|e| panic!("run: {e:?}"));
     assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.exit_code, 0, "the translated program failed");

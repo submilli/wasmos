@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use wasmos_vm::WasmOs;
+use wasmos_vm::Host;
 
 fn collect_binaries(dir: &Path, root: &Path, out: &mut BTreeSet<String>) {
     let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
@@ -76,7 +76,7 @@ fn every_committed_fixture_names_its_toolchain_digest_and_validates_as_abi_v2() 
         .unwrap_or_else(|| panic!("manifest.fixtures must be an array"));
     assert!(!entries.is_empty(), "manifest.fixtures must not be empty");
 
-    let os = WasmOs::new(64 << 20).unwrap_or_else(|e| panic!("create WasmOs: {e:?}"));
+    let host = Host::new().unwrap_or_else(|e| panic!("create Host: {e:?}"));
     let mut recorded = BTreeSet::new();
 
     for entry in entries {
@@ -121,7 +121,7 @@ fn every_committed_fixture_names_its_toolchain_digest_and_validates_as_abi_v2() 
             assert!(rel.ends_with(".elf"), "{rel}: only a RISC-V fixture can be an object");
             continue;
         }
-        let (_, hdr) = os
+        let (_, hdr) = host
             .compile(&bytes)
             .unwrap_or_else(|e| panic!("{rel}: failed ABI v2 validation: {e:?}"));
         assert_eq!(hdr.major, 2, "{rel}: expected ABI major 2");

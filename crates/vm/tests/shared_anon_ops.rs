@@ -6,13 +6,15 @@
 
 #[cfg(unix)]
 mod unix_tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use wasmos_kernel::budget::MemoryBudget;
     use wasmos_vm::OsOutcome;
 
     use super::support::{
-        Arg, BaseImage, Errno, NetworkConfig, PAGE_SIZE, TargetHeader, VmRunConfig, WasmOs,
-        WasmProg, WinSize, decode_i64s, linux, push_uleb,
+        Arg, BaseImage, Errno, Host, OsConfig, PAGE_SIZE, TargetHeader, WasmProg, decode_i64s,
+        linux, new_host, push_uleb, start_os, strs,
     };
 
     const P: u64 = PAGE_SIZE;
@@ -36,11 +38,11 @@ mod unix_tests {
         p.raw(&enc);
     }
 
-    fn assert_zero_after_run(os: &WasmOs) {
-        assert_eq!(os.budget().used(), 0);
-        assert_eq!(os.budget().vma_count(), 0);
-        assert_eq!(os.host().live_address_spaces(), 0);
-        assert_eq!(os.host().committed_address_space_bytes(), 0);
+    fn assert_zero_after_run(host: &Host, budget: &MemoryBudget) {
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.vma_count(), 0);
+        assert_eq!(host.live_address_spaces(), 0);
+        assert_eq!(host.committed_address_space_bytes(), 0);
     }
 
     #[test]
@@ -222,32 +224,29 @@ mod unix_tests {
         let mut base = BaseImage::new();
         base.insert_file("/bin/main", 0o755, p.finish_raw());
         base.insert_file("/bin/after", 0o755, after.finish_raw());
-        let os = WasmOs::new(32 << 20)
-            .unwrap_or_else(|e| panic!("WasmOs::new: {e:?}"))
-            .with_vcpus(2);
-        let cfg = VmRunConfig {
-            base_image: base,
-            binds: Vec::new(),
-            argv: vec!["/bin/main".to_string()],
-            env: Vec::new(),
-            workdir: "/".to_string(),
-            interactive_tty: false,
-            raw_host_tty: false,
-            initial_winsize: WinSize::default(),
-            initial_stdin: Vec::new(),
-            network: NetworkConfig::default(),
+        let host = new_host();
+        let cfg = OsConfig {
+            rootfs: base,
+            argv: strs(&["/bin/main"]),
+            memory_max: 32 << 20,
+            vcpus: 2,
+            ..OsConfig::default()
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap_or_else(|e| panic!("rt: {e}"));
-        let out = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(20), os.run_vm(cfg, None, None))
-                .await
-                .unwrap_or_else(|_| panic!("mprotect/mremap/execve test timed out"))
-                .unwrap_or_else(|e| panic!("run_vm failed: {e:?}"))
+        let (out, budget) = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                let handle = start_os(&host, cfg).await;
+                let budget = Arc::clone(handle.budget());
+                (handle.wait().await, budget)
+            })
+            .await
+            .unwrap_or_else(|_| panic!("mprotect/mremap/execve test timed out"))
         });
+        let out = out.unwrap_or_else(|e| panic!("run failed: {e:?}"));
         assert_eq!(out.outcome, OsOutcome::Exited(0));
         let efault = Errno::Efault.to_syscall_ret();
         assert_eq!(
@@ -262,7 +261,7 @@ mod unix_tests {
                 0,
             ]
         );
-        assert_zero_after_run(&os);
+        assert_zero_after_run(&host, &budget);
     }
 }
 
