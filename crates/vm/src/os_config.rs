@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 use wasmos_kernel::budget::DEFAULT_MAX_VMAS_PER_OS;
-use wasmos_kernel::clock::{Clock, HostClock};
-use wasmos_kernel::entropy::{Entropy, HostEntropy};
+use wasmos_kernel::clock::Clock;
+use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::net::{HostNetProvider, NetworkConfig, TokioHostNet};
 use wasmos_kernel::oom::OomPolicy;
 use wasmos_kernel::state::DEFAULT_PIDS_MAX;
@@ -20,6 +20,7 @@ use wasmos_kernel::vfs::{BaseImage, BindMount, HostFs, StdHostFs};
 
 use crate::epoch::{DEFAULT_SLICE_TICKS, validate_slice_ticks};
 use crate::error::{KernelError, VmInputEvent};
+use crate::host_caps::{HostClock, HostEntropy};
 use crate::state::StoreResourceLimits;
 
 /// Default number of vCPUs of an [`crate::Os`] (`docs/arch.md` §4.1).
@@ -106,9 +107,13 @@ pub struct OsConfig {
     pub host_net: Arc<dyn HostNetProvider>,
     /// The host filesystem behind [`Self::mounts`].
     pub host_fs: Arc<dyn HostFs>,
-    /// Monotonic and wall time.
+    /// Every time the guest sees: `clock_gettime`, sleeps and timeouts, timers, file times,
+    /// `/proc/uptime` and `btime`, `rdtime` in RV64 code. [`HostClock`] by default;
+    /// [`wasmos_kernel::clock::FakeClock`] runs an OS on time a test moves.
     pub clock: Arc<dyn Clock>,
-    /// Random bytes (`getrandom`, `/dev/urandom`, `AT_RANDOM`).
+    /// Every random byte the guest sees: `getrandom`, `/dev/urandom` and `/dev/random`,
+    /// `AT_RANDOM`. [`HostEntropy`] by default; [`wasmos_kernel::entropy::DeterministicEntropy`]
+    /// makes them a fixed stream.
     pub entropy: Arc<dyn Entropy>,
     /// Standard input, output and error of the main process.
     pub console: Console,

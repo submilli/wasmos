@@ -1,4 +1,4 @@
-//! Pluggable entropy providers for guest randomness (`getrandom`, `/dev/urandom`,
+//! The entropy provider of an OS (`getrandom`, `/dev/urandom`,
 //! `/dev/random`, and `AT_RANDOM`).
 
 use std::sync::Mutex;
@@ -7,25 +7,12 @@ use wasmos_abi::Errno;
 
 /// Source of random bytes for an OS instance.
 ///
-/// Production OS instances default to [`HostEntropy`], backed by the host
-/// CSPRNG. Tests can inject [`DeterministicEntropy`] (or any custom
-/// implementation) for reproducible runs.
+/// An OS defaults to the host's CSPRNG (`wasmos_vm::HostEntropy`); the kernel never reads
+/// host randomness itself (`docs/arch.md` I12). Tests can inject [`DeterministicEntropy`] (or any
+/// custom implementation) for reproducible runs.
 pub trait Entropy: Send + Sync {
     /// Fill `dest` completely with random bytes.
     fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), Errno>;
-}
-
-/// Host CSPRNG entropy provider backed by `getrandom`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct HostEntropy;
-
-impl Entropy for HostEntropy {
-    fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), Errno> {
-        if dest.is_empty() {
-            return Ok(());
-        }
-        getrandom::fill(dest).map_err(|_| Errno::Eio)
-    }
 }
 
 #[derive(Debug)]
@@ -83,18 +70,7 @@ impl Entropy for DeterministicEntropy {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeterministicEntropy, Entropy, HostEntropy};
-
-    #[test]
-    fn host_entropy_returns_different_bytes_across_calls() {
-        let provider = HostEntropy;
-        let mut a = [0_u8; 32];
-        let mut b = [0_u8; 32];
-        assert_eq!(provider.fill_bytes(&mut a), Ok(()));
-        assert_eq!(provider.fill_bytes(&mut b), Ok(()));
-        assert_ne!(a, b);
-        assert_eq!(provider.fill_bytes(&mut []), Ok(()));
-    }
+    use super::{DeterministicEntropy, Entropy};
 
     #[test]
     fn deterministic_entropy_is_reproducible_and_chunk_invariant() {

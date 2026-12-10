@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
 
 use wasmos_abi::linux::O_WRONLY;
 use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, kernel_block};
@@ -82,7 +81,6 @@ impl SyscallHarness {
             pids_max: crate::state::DEFAULT_PIDS_MAX,
             pids_max_events: 0,
             fiber_stack_bytes: 0,
-            boot_instant: Instant::now(),
             clock,
             vfs,
             fs_async: FsAsyncQueue::new(net_wakes.clone()),

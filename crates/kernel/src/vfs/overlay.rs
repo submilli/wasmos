@@ -14,7 +14,7 @@ use super::inode::{
 };
 use super::path::split_parent;
 use crate::budget::MemoryBudget;
-use crate::clock::{Clock, HostClock};
+use crate::clock::{Clock, FakeClock};
 
 #[path = "overlay_dir.rs"]
 mod dir;
@@ -49,7 +49,8 @@ impl OverlayTmpFs {
     pub fn from_base_image(base: &BaseImage, budget: Arc<MemoryBudget>) -> Self {
         let mut fs = Self {
             budget,
-            clock: Arc::new(HostClock::new()),
+            // Stopped until the OS gives the VFS its own clock (`Vfs::set_clock`).
+            clock: Arc::new(FakeClock::default()),
             inodes: BTreeMap::new(),
             dentries: BTreeMap::new(),
             locked_by_pid: BTreeMap::new(),

@@ -13,6 +13,7 @@ wasmos-rv64 = { path = "../rv64" }
 wasmos-rv64-aot = { path = "../rv64-aot" }
 wasmtime = { version = "49.0", default-features = false, features = ["cranelift", "runtime", "std", "async", "gc", "gc-drc", "parallel-compilation", "threads", "addr2line", "demangle"] }
 cpp_demangle = "0.5"
+getrandom = "0.4"
 rustc-demangle = "0.1"
 sha2 = "0.10"
 tokio = { version = "1.52", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "io-util", "net"] }

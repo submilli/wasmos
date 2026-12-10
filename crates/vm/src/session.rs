@@ -139,7 +139,6 @@ pub(crate) fn build_os(host: &Arc<Host>, mut config: OsConfig) -> Os {
             host.fiber_stack_size(),
         ))
         .unwrap_or(u64::MAX),
-        boot_instant: config.clock.now_instant(),
         clock: config.clock,
         vfs,
         fs_async: FsAsyncQueue::new(net_wakes.clone()),

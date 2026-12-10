@@ -6,7 +6,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 use wasmos_abi::linux::POLLIN;
 
@@ -19,7 +18,7 @@ use crate::vfs::BaseImage;
 
 pub(crate) fn test_kernel_state() -> KernelState {
     let budget = MemoryBudget::new(16 << 20);
-    let clock: Arc<dyn crate::clock::Clock> = Arc::new(crate::clock::HostClock::new());
+    let clock: Arc<dyn crate::clock::Clock> = Arc::new(crate::clock::FakeClock::default());
     let mut vfs = Vfs::from_base_image(&BaseImage::new(), Arc::clone(&budget));
     vfs.set_clock(Arc::clone(&clock));
     let net_wakes = NetWakeQueue::new();
@@ -31,7 +30,6 @@ pub(crate) fn test_kernel_state() -> KernelState {
         pids_max: crate::state::DEFAULT_PIDS_MAX,
         pids_max_events: 0,
         fiber_stack_bytes: 0,
-        boot_instant: Instant::now(),
         clock,
         vfs,
         fs_async: FsAsyncQueue::new(net_wakes.clone()),

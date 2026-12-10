@@ -24,6 +24,7 @@ pub(crate) mod events;
 pub mod fault;
 pub(crate) mod guest_mem;
 pub mod host;
+mod host_caps;
 mod host_config;
 pub mod host_limits;
 pub mod inspect;
@@ -71,6 +72,7 @@ pub use fault::trap_to_signal;
 pub use host::{
     DEFAULT_FIBER_STACK_SIZE, Host, HostConfig, MIN_FIBER_STACK_SIZE, default_worker_count,
 };
+pub use host_caps::{HostClock, HostEntropy};
 pub use host_limits::{
     HOST_MAPPINGS_RESERVED, MappingShortfall, host_mapping_shortfall, mapping_shortfall,
     mapping_shortfall_with_vma_cap,
@@ -88,9 +90,11 @@ pub use thread_ctx::ThreadLinkMode;
 pub use wasmos_abi::image::ImageFormat;
 pub use wasmos_abi::{DEFAULT_TASK_SIZE, PAGE_SIZE};
 pub use wasmos_kernel::budget::{ChargeError, DEFAULT_MAX_VMAS_PER_OS, VMA_METADATA_BYTES};
+pub use wasmos_kernel::clock::{Clock, FakeClock};
 pub use wasmos_kernel::crash::{
     CrashFrame, CrashFrameKind, CrashLog, CrashReason, CrashReport, MAX_CRASH_REPORTS_PER_OS,
 };
+pub use wasmos_kernel::entropy::{DeterministicEntropy, Entropy};
 pub use wasmos_kernel::fork_policy::{
     ForkClass, ForkRefusalLog, ForkRefusalReason, ForkRefusalRecord, LoadedModuleForkInfo,
     MAX_FORK_REFUSALS_PER_OS, ProcessForkInfo,

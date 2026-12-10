@@ -155,7 +155,6 @@ impl Os {
         let epoch_run = os.host.enter_epoch_run();
 
         let kernel = os.kernel_mut();
-        kernel.boot_instant = kernel.clock.now_instant();
         if boot.init {
             kernel
                 .install_builtin_init(&resolved.argv)

@@ -1,9 +1,9 @@
 //! The counter CSRs `cycle`, `time` and `instret`, read by `rdcycle`, `rdtime` and
 //! `rdinstret` (`docs/abi.md` §12.5).
 //!
-//! All three read the host's monotonic clock in nanoseconds: a translated program has no
-//! cycle or instruction count of its own, and the interpreter gives the same three the same
-//! value (`wasmos_rv64::interp`, through `Bus::time`). The Go runtime's `cputicks` is one `rdtime`.
+//! All three read the OS's monotonic clock (`clock_gettime`) in nanoseconds: a translated
+//! program has no cycle or instruction count of its own, and the interpreter gives the same
+//! three the same value (`wasmos_rv64::interp`, through `Bus::time`). The Go runtime's `cputicks` is one `rdtime`.
 
 use cranelift_codegen::ir::types::I64;
 use cranelift_codegen::ir::InstBuilder;

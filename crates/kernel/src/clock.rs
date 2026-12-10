@@ -1,11 +1,13 @@
-//! Capability-based time provider (`Clock` trait, `HostClock`, and deterministic `FakeClock`).
+//! The time provider of an OS (`Clock`) and the deterministic one tests use (`FakeClock`).
 //!
-//! Upholds `docs/arch.md` Invariant I12 ("Time and entropy come from providers chosen by the
-//! embedder, never from ambient host calls in the kernel") and SOLID Dependency Inversion.
+//! Upholds `docs/arch.md` I12: time comes from a provider the embedder chooses, never from an
+//! ambient host call in the kernel. The host's clock is `wasmos_vm::HostClock`; the only host
+//! time the kernel reads is the opaque `Instant` [`FakeClock`] anchors its deadlines to, which no
+//! guest sees.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
@@ -52,48 +54,6 @@ pub trait Clock: Send + Sync {
     /// when `Some`, the per-OS timer task awaits this handle instead of host wall-clock sleep.
     fn advance_notify(&self) -> Option<&Arc<Notify>> {
         None
-    }
-}
-
-/// Production host clock anchored at OS boot `Instant`.
-pub struct HostClock {
-    boot_instant: Instant,
-    /// The wall clock read with `boot_instant`, so `btime` stays put while the host clock moves.
-    boot_wall: Duration,
-}
-
-impl HostClock {
-    #[must_use]
-    pub fn new() -> Self {
-        let boot_instant = Instant::now();
-        let boot_wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::from_secs(DEFAULT_EPOCH_SECS));
-        Self { boot_instant, boot_wall }
-    }
-}
-
-impl Default for HostClock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Clock for HostClock {
-    fn monotonic_elapsed(&self) -> Duration {
-        self.boot_instant.elapsed()
-    }
-
-    fn realtime(&self) -> Duration {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::from_secs(DEFAULT_EPOCH_SECS))
-    }
-
-    fn boot_time(&self) -> Duration {
-        self.boot_wall
-    }
-
-    fn now_instant(&self) -> Instant {
-        Instant::now()
     }
 }
 

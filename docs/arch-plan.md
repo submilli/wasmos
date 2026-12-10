@@ -201,7 +201,7 @@ Last updated: 2026-12-10. This is the only place status is recorded.
 |---|---|---|---|---|---|
 | M7-01 | OS API | M | Fable 5.2 | M2-03 | `done` |
 | M7-02 | Outcomes | S | Opus 5.5 | M7-01 | `done` |
-| M7-03 | Clock and entropy providers | S | Opus 5.5 | M7-01 | `ready` |
+| M7-03 | Clock and entropy providers | S | Opus 5.5 | M7-01 | `done` |
 | M7-04 | `HostFs` on capability handles | L | Fable 5.2 | M6-04 | `ready` |
 | M7-05 | `HostNet` and policy | L | Fable 5.2 | M2-05 | `ready` |
 | M7-06 | Console | M | Opus 5.5 | M7-01 | `ready` |
@@ -1737,6 +1737,15 @@ Repo: K · Depends: M7-01 · Model: Opus 5.5
 Repo: K · Depends: M7-01 · Model: Opus 5.5
 - **Do:** Make both capabilities of the OS. Remove direct host clock calls from handlers.
 - **Done when:** a test OS runs with a fake clock and fixed entropy.
+- **Outcome (2026-12-10):**
+  - **What was already there:** M7-01 made `clock` and `entropy` fields of `OsConfig`, and every handler already read time and random bytes through `KernelState::clock` and `KernelState::entropy`. What was left were the places that did not.
+  - **The kernel reads no host time or randomness.** `HostClock` and `HostEntropy` moved from `wasmos-kernel` to `wasmos-vm` (`crates/vm/src/host_caps.rs`, exported as `wasmos_vm::{HostClock, HostEntropy}`), and the kernel lost its `getrandom` dependency. The kernel keeps the traits and the deterministic providers, `FakeClock` and `DeterministicEntropy`, which `wasmos_vm` now also exports with `Clock` and `Entropy`.
+  - **The overlay had a clock of its own.** `OverlayTmpFs` made a `HostClock` when it was built, and kept it unless `Vfs::set_clock` was called, which only an OS does. A VFS outside an OS (the kernel's unit tests, `wasmos-oci`'s) now has a stopped `FakeClock` instead.
+  - **`KernelState::boot_instant` is gone.** It was written at `create_os` and again at `start` and read nowhere: uptime, `btime` and every deadline come from the clock. So M7-01's "uptime counts from the start" is not what happens: a `HostClock` counts from when it was made, which `OsConfig::default()` does just before `create_os`. The difference is the time a command takes to compile, and it is now documented (`docs/arch.md` §5.4) rather than fixed.
+  - **Guard (`crates/vm/tests/architecture_guards_caps.rs`):** the kernel's non-test code contains no `Instant::now`, `SystemTime::now`, `.elapsed()`, `getrandom::` or `OsRng`, save the one `Instant` `FakeClock` anchors its deadlines to, and its manifest no `getrandom` or `rand`. In `crates/vm/src` only the providers and the host's own bookkeeping may (`metrics.rs`, `epoch.rs`, `dyncall/tier.rs`, `disk_store.rs`), each listed with its reason; the guard fails when one of them no longer needs it.
+  - **Test (`crates/vm/tests/os_clock_entropy.rs`):** BusyBox in an OS on a `FakeClock` 42 s after 2027-01-15 08:00:00 UTC and a `DeterministicEntropy`: `date`, `/proc/uptime`, `btime`, a new file's `mtime` are exactly the fake clock's, the bytes of `/dev/urandom` are a block of the seed's stream, two runs write the same bytes and another seed changes only the random ones.
+  - **Docs:** `docs/arch.md` §5.4 says what each provider feeds, where the defaults live and what a clock must do for the timer task; `AGENTS.md` says where time and random bytes come from.
+  - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings`, and the same for `crates/wpkg` and `fuzz`; `cargo test --workspace --all-targets` (1,183 passed, 0 failed, 4 ignored); the `wpkg` and `fuzz` tests; `scripts/check-fixtures.py`; `cargo build --workspace --bins`; `tests/conformance/runner.py` (45 passed, 0 failed).
 
 ### M7-04 · `HostFs` on capability handles `L`
 Repo: K · Depends: M6-04 · Model: Fable 5.2

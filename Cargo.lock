@@ -1346,7 +1346,6 @@ dependencies = [
 name = "wasmos-kernel"
 version = "0.2.12"
 dependencies = [
- "getrandom 0.4.3",
  "rustix",
  "tokio",
  "wasmos-abi",
@@ -1392,6 +1391,7 @@ version = "0.2.12"
 dependencies = [
  "cpp_demangle",
  "futures",
+ "getrandom 0.4.3",
  "rustc-demangle",
  "serde_json",
  "sha2",

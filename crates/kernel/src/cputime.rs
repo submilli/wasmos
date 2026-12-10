@@ -2,7 +2,7 @@
 //! and `getrusage(2)` (`docs/arch-plan.md` M5-06).
 //!
 //! Upholds Invariant I12: all elapsed execution intervals are derived from [`KernelState::clock`]
-//! (`HostClock` in production, `FakeClock` in deterministic tests), never from ambient host clock
+//! (`wasmos_vm::HostClock` by default, `FakeClock` in deterministic tests), never from ambient host clock
 //! calls. CPU clocks advance strictly while a thread is actively stepping on a vCPU and never
 //! while blocked, stopped, or queued.
 

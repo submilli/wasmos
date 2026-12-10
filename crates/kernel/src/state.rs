@@ -298,7 +298,6 @@ pub struct KernelState {
     pub pids_max: u64,
     pub pids_max_events: u64,
     pub fiber_stack_bytes: u64,
-    pub boot_instant: Instant,
     pub clock: Arc<dyn crate::clock::Clock>,
     pub vfs: Vfs,
     pub fs_async: FsAsyncQueue,
