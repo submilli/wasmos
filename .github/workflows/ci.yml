@@ -254,6 +254,60 @@ jobs:
           path: target/ctypes-report.json
           if-no-files-found: ignore
 
+  # Python end-to-end ecosystem & native extension verification (SUB-2571): installs pytest,
+  # requests, httpx, fastapi, uvicorn, pydantic (Rust PyO3 wheel) and cryptography via pip,
+  # exercises memfd/multiprocessing/shared_memory/sqlite3 WAL/live HTTP, and builds cffi
+  # (from PyPI sdist) and a C++17 dynamic-TLS native extension inside WasmOS with self-hosted clang.
+  python-ecosystem:
+    name: Python ecosystem & native extensions (linux-x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: python-ecosystem
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Build wasmos
+        run: cargo build --release -p wasmos-cli --bin wasmos
+
+      - name: Cache conformance OCI overlays
+        uses: actions/cache@v4
+        with:
+          path: target/conformance-cache
+          key: python-eco-overlays-${{ hashFiles('tests/python/check.py') }}
+
+      - name: Cache compiled guest toolchains and libraries
+        uses: actions/cache@v4
+        with:
+          path: target/python-wasmos-cache
+          key: python-eco-compiled-${{ github.sha }}
+          restore-keys: python-eco-compiled-
+
+      - name: Run Python ecosystem & native extension suite
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tests/python/check.py \
+            --wasmos target/release/wasmos \
+            --overlay-cache-dir target/conformance-cache \
+            --cache-dir target/python-wasmos-cache \
+            --cpus 4 \
+            --json-report target/python-ecosystem-report.json
+
+      - name: Upload Python ecosystem report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-ecosystem-report
+          path: target/python-ecosystem-report.json
+          if-no-files-found: ignore
+
   # PCRE2 with its JIT emitting RV64 code (arch-plan.md M4-15): upstream's RunTest (every test
   # with and without the JIT), RunGrepTest and pcre2_jit_test from the `pcre2-tests` package,
   # one case each, and a short run of pcre2-bench that checks the JIT finds what the
