@@ -14,11 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Console, Errno, LeakCheck, OsConfig, TargetHeader, VmInputEvent, WasmProg,
+    Arg, BaseImage, Console, Errno, LeakCheck, OsConfig, TargetHeader, WasmProg,
     decode_i64s, kernel_block, linux, new_host, push_sleb, push_uleb, start_os, strs,
     test_runtime, wasm_config,
 };
-use tokio::sync::mpsc;
 use wasmos_vm::{
     DEFAULT_FIBER_STACK_SIZE, Host, KernelError, MIN_FIBER_STACK_SIZE, OOM_KILLED_EXIT_CODE,
     OomPolicy, Os, OsOutcome, RunOutput,
@@ -436,7 +435,7 @@ fn host_fiber_stack_setting_is_validated_charged_and_released() {
     p.drop_top();
     let mut base = BaseImage::new();
     base.insert_file("/bin/fiber_obs", 0o755, p.finish());
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/fiber_obs"]),
@@ -452,8 +451,8 @@ fn host_fiber_stack_setting_is_validated_charged_and_released() {
             loop {
                 if os.lock_kernel().ok().map_or(0, |k| k.threads.len()) == 4 {
                     let used = os.budget().used();
-                    let _ = in_tx.send(VmInputEvent::Input(b"x\n".to_vec()));
-                    let _ = in_tx.send(VmInputEvent::Eof);
+                    let _ = in_tx.try_write(b"x\n");
+                    in_tx.close();
                     return used;
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;

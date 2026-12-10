@@ -11,13 +11,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use wasmos_abi::DEFAULT_TASK_SIZE;
 use wasmos_kernel::vfs::{HostOp, HostProbe};
 use wasmos_vm::Host;
 
 use support::{
-    Arg, BaseImage, Console, Mount, OsConfig, VmInputEvent, WasmProg, linux, push_sleb, push_uleb,
+    Arg, BaseImage, Console, Mount, OsConfig, WasmProg, linux, push_sleb, push_uleb,
     run_os, strs,
 };
 
@@ -221,14 +220,14 @@ async fn sibling_thread_dup3_to_pipe_during_host_fs_read_completes_without_deadl
         Host::with_workers(None, 32 << 20, DEFAULT_TASK_SIZE, 1)
             .unwrap_or_else(|e| panic!("Host::with_workers(1) failed: {e:?}")),
     );
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
+    let (out_tx, mut out_rx) = wasmos_vm::console_output();
     let gate_in = Arc::clone(&gate);
     let trig = tokio::spawn(async move {
         while !gate_in.entered() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let _ = in_tx.send(VmInputEvent::Input(b"G\n".to_vec()));
+        let _ = in_tx.try_write(b"G\n");
     });
     let gate_out = Arc::clone(&gate);
     let watcher = tokio::spawn(async move {
@@ -243,7 +242,7 @@ async fn sibling_thread_dup3_to_pipe_during_host_fs_read_completes_without_deadl
     });
 
     let console =
-        Console { tty: true, input: Some(in_rx), output: Some(out_tx), ..Console::default() };
+        Console { tty: true, input: Some(in_rx), stdout: Some(out_tx), ..Console::default() };
     let cfg = make_cfg(base, "/bin/app", 1, &host_fs, console);
 
     // `run_os` asserts that the OS is gone and nothing is left charged to its budget.

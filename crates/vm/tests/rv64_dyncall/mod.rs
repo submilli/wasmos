@@ -14,14 +14,13 @@ use std::time::Duration;
 
 use asm::{addi, b_type, i_type, op_fp, r_type, s_type};
 
-use tokio::sync::mpsc;
 use wasmos_abi::EXPORT_SIGNAL_POLL;
 use wasmos_kernel::state::ThreadState;
 
 use wasmos_vm::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 
 use crate::support::{
-    Arg, BaseImage, Console, DYN_BASE, OsConfig, PAGE_SIZE, RunOutput, VmInputEvent, WasmProg, linux,
+    Arg, BaseImage, Console, DYN_BASE, OsConfig, PAGE_SIZE, RunOutput, WasmProg, linux,
     new_host, push_uleb, run_wasm_with_limits, start_os, strs, test_runtime,
 };
 
@@ -382,7 +381,7 @@ pub fn with_signal_poll(p: &mut WasmProg) {
 pub fn run_with_frames(wasm: Vec<u8>, frames: u32) -> RunOutput {
     let mut base = BaseImage::new();
     base.insert_file("/bin/test", 0o755, wasm);
-    let (in_tx, in_rx) = mpsc::unbounded_channel();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/test"]),
@@ -401,7 +400,7 @@ pub fn run_with_frames(wasm: Vec<u8>, frames: u32) -> RunOutput {
                         let _ = k.enter_dyncall_frame(1);
                     }
                     drop(k);
-                    let _ = in_tx.send(VmInputEvent::Input(b"g\n".to_vec()));
+                    let _ = in_tx.try_write(b"g\n");
                     return;
                 }
                 drop(k);

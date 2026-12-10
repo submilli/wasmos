@@ -8,9 +8,9 @@
 
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
 use wasmos_kernel::budget::DEFAULT_MAX_VMAS_PER_OS;
 use wasmos_kernel::clock::Clock;
+use wasmos_kernel::console::{ConsoleInput, ConsoleOutput};
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::net::{HostNet, NetworkConfig};
 use wasmos_kernel::oom::OomPolicy;
@@ -19,7 +19,7 @@ use wasmos_kernel::tty::WinSize;
 use wasmos_kernel::vfs::BaseImage;
 
 use crate::epoch::{DEFAULT_SLICE_TICKS, validate_slice_ticks};
-use crate::error::{KernelError, VmInputEvent};
+use crate::error::KernelError;
 use crate::host_caps::{HostClock, HostEntropy};
 use crate::host_fs::Mount;
 use crate::host_net::TokioHostNet;
@@ -38,7 +38,20 @@ pub const DEFAULT_OS_MEMORY_MAX: u64 = 512 << 20;
 /// embedder feeds and reads them (`docs/arch.md` §5.5).
 ///
 /// By default the three are a pipe holding [`Self::stdin`] and two captures, which
-/// [`crate::RunOutput`] returns when the OS has ended.
+/// [`crate::RunOutput`] returns when the OS has ended. Each can be a bounded stream instead
+/// ([`console_input`](crate::console_input), [`console_output`](crate::console_output)): a guest that writes faster than the embedder reads
+/// waits, as on a pipe, and an embedder that writes faster than the guest reads waits too.
+/// Window size and host signals are not in the streams: they are events the embedder sends
+/// the OS ([`crate::Os::resize_console`], [`crate::Os::send_signal`]).
+///
+/// ```ignore
+/// let (stdin, input) = console_input();
+/// let (stdout, mut out) = console_output();
+/// let console = Console { input: Some(input), stdout: Some(stdout), ..Console::default() };
+/// // ... create and start the OS, then:
+/// stdin.write_all(b"hello\n").await?;
+/// while let Some(bytes) = out.recv().await { /* ... */ }
+/// ```
 #[derive(Default)]
 pub struct Console {
     /// Make the three descriptors one terminal with a line discipline, the controlling terminal
@@ -52,12 +65,17 @@ pub struct Console {
     /// Input that is there from the start: the whole of standard input when there is no
     /// [`Self::input`], and what a terminal has typed ahead otherwise.
     pub stdin: Vec<u8>,
-    /// Input, resizes and signals while the OS runs. Closing the channel is end of input. An OS
-    /// with an open channel is never deadlocked: input may still come.
-    pub input: Option<mpsc::UnboundedReceiver<VmInputEvent>>,
-    /// Receives what the guest writes to the console as it is written, in place of the
-    /// captures.
-    pub output: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// Input while the OS runs, after [`Self::stdin`]: the OS's end of a [`console_input`](crate::console_input),
+    /// whose [`ConsoleWriter`](crate::ConsoleWriter) the embedder keeps. Closing or dropping the writer is end of
+    /// input. An OS whose writer is still there is never deadlocked: input may still come.
+    pub input: Option<ConsoleInput>,
+    /// Standard output as it is written, in place of the capture: the OS's end of a
+    /// [`console_output`](crate::console_output), whose [`ConsoleReader`](crate::ConsoleReader) the embedder keeps. With [`Self::tty`] it is
+    /// the terminal's output, descriptors 1 and 2 alike, and the echo of its input.
+    pub stdout: Option<ConsoleOutput>,
+    /// Standard error as it is written, in place of the capture. A terminal has none of its
+    /// own: with [`Self::tty`] its reader only sees the end.
+    pub stderr: Option<ConsoleOutput>,
 }
 
 /// Configuration of one [`crate::Os`], passed to [`crate::Host::create_os`].

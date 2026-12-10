@@ -11,10 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Console, DeterministicEntropy, OsConfig, OsSlot, VmInputEvent, WasmProg, linux,
+    Arg, BaseImage, Console, DeterministicEntropy, OsConfig, OsSlot, WasmProg, linux,
     new_host, run_os, start_os, strs, test_runtime, wasm_config,
 };
-use tokio::sync::mpsc;
 use wasmos_abi::Errno;
 use wasmos_kernel::entropy::Entropy;
 use wasmos_vm::{OsOutcome, SchedulerMetrics, VmRunState};
@@ -223,7 +222,7 @@ fn os_handle_records_kernel_lock_wait_and_hold_times_under_contention() {
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/contend", 0o755, app.finish());
-    let (tx, rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (tx, rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/contend"]),

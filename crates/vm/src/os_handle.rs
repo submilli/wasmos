@@ -43,8 +43,9 @@ pub enum OsState {
 
 /// A started [`Os`] (`docs/arch.md` §12.2).
 ///
-/// It dereferences to the [`Os`], so signals, console input, resizes and statistics go through
-/// it (`handle.send_signal(SIGTERM)`), and [`Self::os`] gives other tasks their own reference.
+/// It dereferences to the [`Os`], so signals, resizes and statistics go through it
+/// (`handle.send_signal(SIGTERM)`); console input goes through the embedder's
+/// [`crate::ConsoleWriter`]. [`Self::os`] gives other tasks their own reference.
 /// [`Self::wait`] returns what the run produced.
 pub struct OsHandle {
     os: Arc<Os>,

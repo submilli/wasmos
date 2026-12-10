@@ -407,12 +407,15 @@ impl OsRunQueue {
                             .is_some_and(|t| t.state != ThreadState::Dead)
                     });
                     let has_running = self.running_count() > 0 || self.has_inflight_teardowns();
+                    // The console before the wake queue: its embedder's end queues the wake-up
+                    // for a change before anyone can see the change (`console/stream.rs`).
+                    let console_alive = k.console.keeps_alive();
                     let has_pending_net = os.net_wakes().has_pending();
                     if has_timers
                         || has_net_or_fs
                         || has_running
                         || has_pending_net
-                        || os.has_live_input()
+                        || console_alive
                     {
                         PopAttempt::Park
                     } else {

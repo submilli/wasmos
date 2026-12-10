@@ -10,10 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Console, Host, OsConfig, PAGE_SIZE, TargetHeader, VmInputEvent, WasmProg,
+    Arg, BaseImage, Console, Host, OsConfig, PAGE_SIZE, TargetHeader, WasmProg,
     kernel_block, linux, new_host, push_uleb, run_os, start_os, strs, test_runtime, wasm_config,
 };
-use tokio::sync::mpsc;
 use wasmos_vm::{AddressSpaceStats, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, Os};
 
 const INIT_PAGES: u64 = 16;
@@ -139,7 +138,7 @@ fn run_scenario(host: Arc<Host>, task_size: u64) {
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/parent", 0o755, build_parent_wasm());
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/parent"]),
@@ -179,7 +178,7 @@ fn run_scenario(host: Arc<Host>, task_size: u64) {
             assert_eq!(os.process_address_space(3), None);
 
             // Stage 2: PID 1 mapped and touched more memory. Only its reservation grew.
-            let _ = in_tx.send(VmInputEvent::Input(b"a\n".to_vec()));
+            let _ = in_tx.try_write(b"a\n");
             wait_for_tty_stop(&os, |_| stats(&os, 1).committed_bytes > parent.committed_bytes).await;
             let grown = stats(&os, 1);
             assert_task_sized(grown, task_size);
@@ -192,7 +191,7 @@ fn run_scenario(host: Arc<Host>, task_size: u64) {
             assert_eq!(host.live_address_spaces(), 2);
 
             // Stage 3: PID 2 exited and was reaped. Its reservation is gone with its `Store`.
-            let _ = in_tx.send(VmInputEvent::Input(b"b\n".to_vec()));
+            let _ = in_tx.try_write(b"b\n");
             wait_for_tty_stop(&os, |k| !k.processes.contains_key(&2) && !k.zombies.contains_key(&2))
                 .await;
             assert_eq!(os.process_address_space(2), None);
@@ -200,8 +199,8 @@ fn run_scenario(host: Arc<Host>, task_size: u64) {
             assert_eq!(host.committed_address_space_bytes(), grown.committed_bytes);
             assert_eq!(stats(&os, 1), grown);
 
-            let _ = in_tx.send(VmInputEvent::Input(b"c\n".to_vec()));
-            let _ = in_tx.send(VmInputEvent::Eof);
+            let _ = in_tx.try_write(b"c\n");
+            in_tx.close();
         });
 
         let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));

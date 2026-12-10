@@ -5,9 +5,8 @@
 //! (`docs/arch.md` §12.4). Without this the host's default action killed `wasmos` itself, so a
 //! guest never saw the `SIGTERM` that asks it to shut down, and its handlers never ran.
 //!
-//! The signal goes straight to the running OS, not through the console channel: that channel
-//! closing is what tells the OS no more input can come, which deadlock detection relies on.
-//! Before the OS is running (compiling and loading the command) or after it has ended, a
+//! The signal is an event that goes straight to the running OS, never waiting behind console
+//! input, which is a bounded stream (`crate::console`). Before the OS is running (compiling and loading the command) or after it has ended, a
 //! signal ends `wasmos` with `128 + signal`, as the host's default action did.
 //!
 //! A guest that ignores the signal keeps running, as under Docker; `SIGKILL` still ends

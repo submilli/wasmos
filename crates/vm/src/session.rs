@@ -10,7 +10,8 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 use wasmos_abi::TargetHeader;
 use wasmos_abi::linux::{O_RDWR, O_WRONLY, RLIMIT_NPROC};
-use wasmos_kernel::budget::{BudgetedVec, MemoryBudget, SharedBudgetGuard};
+use wasmos_kernel::budget::{MemoryBudget, SharedBudgetGuard};
+use wasmos_kernel::console::{ConsoleState, ConsoleStreams};
 use wasmos_kernel::crash::CrashLog;
 use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
 use wasmos_kernel::fork_policy::ForkRefusalLog;
@@ -22,10 +23,11 @@ use wasmos_kernel::state::{
     FdEntry, FutexTable, KernelState, OpenFileKind, ProcRunState, ProcessEntry, ThreadEntry,
 };
 use wasmos_kernel::tty::Tty;
+use wasmos_kernel::tty::pty::PTY_INPUT_CAP;
 use wasmos_kernel::vfs::{FsAsyncQueue, Vfs};
 use wasmtime::Module;
 
-use crate::error::{KernelBug, OsOutcome, RunOutput};
+use crate::error::{KernelBug, KernelError, OsOutcome, RunOutput};
 use crate::host::Host;
 use crate::host_fs::Mount;
 use crate::loader::PreparedProcessVm;
@@ -100,24 +102,44 @@ pub(crate) fn init_root_fds(kernel: &mut KernelState, tty: bool) -> BTreeMap<i32
 
 /// Builds the kernel state of a new [`Os`] from a validated `config`: the namespace, the
 /// console, the budget and the run queue, with no process in it yet (`docs/arch.md` §12.2).
-pub(crate) fn build_os(host: &Arc<Host>, mut config: OsConfig) -> Os {
+pub(crate) fn build_os(host: &Arc<Host>, mut config: OsConfig) -> Result<Os, KernelError> {
     let budget = MemoryBudget::with_config(config.memory_max, config.oom_policy, config.max_vmas);
     let vfs = build_vfs(&mut config, &budget);
     let console = config.console;
-    let has_live_input = console.input.is_some();
+    let tty_enabled = console.tty;
     let mut tty = Tty::new(console.tty, console.raw);
     tty.winsize = console.winsize;
+    let mut stdin = console.stdin;
     if console.tty {
-        if !console.stdin.is_empty() {
-            let _ = tty.feed_input(&console.stdin);
+        if !stdin.is_empty() {
+            let _ = tty.feed_input(&std::mem::take(&mut stdin));
         }
-        if !has_live_input {
+        if console.input.is_none() {
             tty.host_eof = true;
         }
+        // The line discipline holds what Linux's does; the rest waits in the input stream.
+        tty.input_limit = PTY_INPUT_CAP;
     }
 
     let timer_notify = Arc::new(Notify::new());
     let net_wakes = NetWakeQueue::new();
+    let tty_wq = WaitQueue::new();
+    let console = ConsoleState::new(
+        &budget,
+        ConsoleStreams {
+            stdin,
+            input: console.input,
+            stdout: console.stdout,
+            stderr: console.stderr,
+        },
+        &net_wakes,
+        console.tty.then_some(&tty_wq),
+    )
+    .map_err(|e| {
+        KernelError::invalid_config(format!(
+            "the console's streams do not fit in the OS memory limit (`memory_max`): {e:?}"
+        ))
+    })?;
     let sched = OsRunQueue::new(
         Arc::clone(&timer_notify),
         Arc::clone(net_wakes.notify_handle()),
@@ -143,7 +165,7 @@ pub(crate) fn build_os(host: &Arc<Host>, mut config: OsConfig) -> Os {
         vfs,
         fs_async: FsAsyncQueue::new(net_wakes.clone()),
         tty,
-        tty_wq: WaitQueue::new(),
+        tty_wq,
         ptys: Default::default(),
         net,
         current_pid: 1,
@@ -164,17 +186,13 @@ pub(crate) fn build_os(host: &Arc<Host>, mut config: OsConfig) -> Os {
         pipes: BTreeMap::new(),
         proc_run_queue: VecDeque::new(),
         sched_hook: Some(Arc::clone(&sched) as Arc<dyn VmSchedHook>),
-        stdin_data: console.stdin,
-        stdin_pos: 0,
-        stdout_buf: BudgetedVec::new(Arc::clone(&budget)),
-        stderr_buf: BudgetedVec::new(Arc::clone(&budget)),
-        live_out_tx: console.output,
+        console,
         entropy: config.entropy,
         sig2: SignalsV2::default(),
         crashes: CrashLog::new(),
         fork_refusals: ForkRefusalLog::new(),
     };
-    Os::new(OsParts {
+    Ok(Os::new(OsParts {
         kernel,
         sched,
         host: Arc::clone(host),
@@ -183,16 +201,15 @@ pub(crate) fn build_os(host: &Arc<Host>, mut config: OsConfig) -> Os {
         store_limits: config.store_limits,
         net_wakes,
         timer_notify,
-        input_rx: console.input,
         boot: BootSpec {
             argv: config.argv,
             env: config.env,
             cwd: config.cwd,
             mounts: config.mounts,
             init: config.init,
-            tty: console.tty,
+            tty: tty_enabled,
         },
-    })
+    }))
 }
 
 /// Registers the main process, `prepared`: PID 1, or PID 2 under the built-in init, a child of
@@ -268,15 +285,19 @@ pub(crate) fn collect_run_output(os: &Os, fault: Option<KernelBug>) -> RunOutput
     os.sched.shutdown_all();
     let mut fault = fault.map(|bug| OsOutcome::faulted(&bug));
     let (recorded, stdout, stderr, crashes, fork_refusals) = match os.lock_kernel() {
-        Ok(k) => (
+        Ok(mut k) => {
+            // Nothing runs any more: the embedder's readers get what is left, then the end.
+            k.console.close();
+            (
             os.sched.outcome().or_else(|| {
                 k.zombies.get(&k.main_pid).map(|z| OsOutcome::from_wait_status(z.wait_status))
             }),
-            k.stdout_buf.as_slice().to_vec(),
-            k.stderr_buf.as_slice().to_vec(),
+            k.console.captured_stdout().to_vec(),
+            k.console.captured_stderr().to_vec(),
             k.crashes.reports().to_vec(),
             k.fork_refusals.records().to_vec(),
-        ),
+        )
+        }
         Err(bug) => {
             fault = fault.or_else(|| Some(OsOutcome::faulted(&bug)));
             (None, Vec::new(), Vec::new(), Vec::new(), Vec::new())

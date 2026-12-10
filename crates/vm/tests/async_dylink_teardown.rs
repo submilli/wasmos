@@ -14,7 +14,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use wasmos_kernel::vfs::{HostOp, HostProbe};
 
 use support::{
@@ -207,7 +206,7 @@ async fn single_vcpu_sibling_process_runs_while_peer_blocks_in_bind_dlopen() {
     rootfs.insert_file("/bin/ticker", 0o755, ticker);
     rootfs.insert_file("/bin/main_dyn", 0o755, main_dyn);
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (out_tx, mut out_rx) = wasmos_vm::console_output();
     let cfg = OsConfig {
         rootfs,
         mounts: vec![Mount::dir("/mnt", fs.probe.root(), true)],
@@ -215,7 +214,7 @@ async fn single_vcpu_sibling_process_runs_while_peer_blocks_in_bind_dlopen() {
         env: strs(&["PATH=/bin"]),
         memory_max: 64 << 20,
         vcpus: 1,
-        console: Console { output: Some(out_tx), ..Console::default() },
+        console: Console { stdout: Some(out_tx), ..Console::default() },
         ..OsConfig::default()
     };
 
@@ -307,7 +306,7 @@ async fn single_vcpu_sibling_runs_during_exit_map_shared_flush_and_wait4_sees_fl
     rootfs.insert_file("/bin/ticker", 0o755, ticker_wasm);
     rootfs.insert_file("/bin/coord", 0o755, coord_wasm);
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (out_tx, mut out_rx) = wasmos_vm::console_output();
     let cfg = OsConfig {
         rootfs,
         mounts: vec![Mount::dir("/mnt", fs.probe.root(), false)],
@@ -315,7 +314,7 @@ async fn single_vcpu_sibling_runs_during_exit_map_shared_flush_and_wait4_sees_fl
         env: strs(&["PATH=/bin"]),
         memory_max: 64 << 20,
         vcpus: 1,
-        console: Console { output: Some(out_tx), ..Console::default() },
+        console: Console { stdout: Some(out_tx), ..Console::default() },
         ..OsConfig::default()
     };
 

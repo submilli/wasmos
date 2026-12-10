@@ -9,10 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Console, OsConfig, VmInputEvent, WasmProg, linux, new_host, push_sleb,
+    Arg, BaseImage, Console, OsConfig, WasmProg, linux, new_host, push_sleb,
     push_uleb, start_os, strs, test_runtime,
 };
-use tokio::sync::mpsc;
 use wasmos_vm::DEFAULT_PROCESS_STORE_LIMITS;
 
 const THREAD_CLONE_FLAGS: u64 = linux::CLONE_VM
@@ -92,7 +91,7 @@ fn make_tty_cfg(
     base: BaseImage,
     exe: &str,
     memory_max: u64,
-    input: mpsc::UnboundedReceiver<VmInputEvent>,
+    input: wasmos_vm::ConsoleInput,
 ) -> OsConfig {
     OsConfig {
         rootfs: base,
@@ -282,7 +281,7 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/pool_test", 0o755, wasm);
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = make_tty_cfg(base, "/bin/pool_test", 64 << 20, in_rx);
     let (out, budget) = test_runtime().block_on(async {
         let handle = start_os(&new_host(), cfg).await;
@@ -296,7 +295,7 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
                 Some(2),
                 "1,200 sequential static threads must reuse 1 pooled worker instance (total 2)"
             );
-            let _ = in_tx.send(VmInputEvent::Input(b"1\n".to_vec()));
+            let _ = in_tx.try_write(b"1\n");
 
             wait_for_checkpoint(&os, 1, 1_206).await;
             assert_exited_threads_left_no_pages(&os);
@@ -305,7 +304,7 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
                 Some(5),
                 "wave 1 (4 concurrent workers) must hold 1 main + 4 worker instances"
             );
-            let _ = in_tx.send(VmInputEvent::Input(b"2\n".to_vec()));
+            let _ = in_tx.try_write(b"2\n");
 
             wait_for_checkpoint(&os, 1, 1_210).await;
             assert_exited_threads_left_no_pages(&os);
@@ -314,7 +313,7 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
                 Some(5),
                 "wave 2 (4 concurrent workers) must reuse all 4 pooled instances"
             );
-            let _ = in_tx.send(VmInputEvent::Input(b"3\n".to_vec()));
+            let _ = in_tx.try_write(b"3\n");
         });
         let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait failed: {e:?}"));
         obs.await.unwrap_or_else(|e| panic!("observer join: {e}"));
@@ -414,7 +413,7 @@ fn exited_main_thread_instance_is_recycled_into_pool() {
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/main_recycle", 0o755, wasm);
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = make_tty_cfg(base, "/bin/main_recycle", 32 << 20, in_rx);
     let (out, budget) = test_runtime().block_on(async {
         let handle = start_os(&new_host(), cfg).await;
@@ -427,7 +426,7 @@ fn exited_main_thread_instance_is_recycled_into_pool() {
                 Some(2),
                 "worker B must reuse the exited main thread's pooled instance (total 2, not 3)"
             );
-            let _ = in_tx.send(VmInputEvent::Input(b"x\n".to_vec()));
+            let _ = in_tx.try_write(b"x\n");
         });
         let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait failed: {e:?}"));
         obs.await.unwrap_or_else(|e| panic!("observer join: {e}"));

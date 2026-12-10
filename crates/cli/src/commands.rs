@@ -2,17 +2,14 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
-use tokio::sync::mpsc;
 use wasmos_kernel::tty::WinSize;
 use wasmos_oci::{ImageStore, OciRuntimeConfig};
 use wasmos_vm::{
-    host_mapping_shortfall, Console, Host, OsConfig, OsOutcome, TokioHostNet, VmInputEvent,
-    DEFAULT_MODULE_CACHE_BYTES,
+    host_mapping_shortfall, Host, OsConfig, OsOutcome, TokioHostNet, DEFAULT_MODULE_CACHE_BYTES,
 };
 
 use crate::args::{
@@ -20,6 +17,7 @@ use crate::args::{
     parse_task_size_bytes, resolve_cache_dir, resolve_crash_log_mode, resolve_image_ref,
     CrashLogMode, RunArgs, DEFAULT_BASE_IMAGE,
 };
+use crate::console::HostConsole;
 use crate::host_signals::SignalProxy;
 use crate::network::network_config;
 use crate::terminal::{query_host_winsize, raise_descriptor_limit, RawTerminalGuard};
@@ -136,65 +134,8 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
         WinSize::default()
     };
 
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-
-    if args.interactive {
-        let tx_stdin = in_tx.clone();
-        std::thread::spawn(move || {
-            let mut stdin = io::stdin();
-            let mut buf = [0_u8; 1024];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) => {
-                        let _ = tx_stdin.send(VmInputEvent::Eof);
-                        break;
-                    }
-                    Ok(n) => {
-                        let chunk = buf.get(..n).unwrap_or(&[]).to_vec();
-                        if tx_stdin.send(VmInputEvent::Input(chunk)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => {
-                        let _ = tx_stdin.send(VmInputEvent::Eof);
-                        break;
-                    }
-                }
-            }
-        });
-    } else {
-        let _ = in_tx.send(VmInputEvent::Eof);
-    }
-
-    let resize_handle = if raw_host_tty {
-        let tx_resize = in_tx.clone();
-        Some(tokio::spawn(async move {
-            let mut prev = initial_winsize;
-            loop {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                let cur = query_host_winsize();
-                if cur != prev {
-                    prev = cur;
-                    if tx_resize.send(VmInputEvent::Resize(cur)).is_err() {
-                        break;
-                    }
-                }
-            }
-        }))
-    } else {
-        None
-    };
-    drop(in_tx);
-
-    let out_writer = tokio::spawn(async move {
-        let mut stdout = io::stdout();
-        while let Some(chunk) = out_rx.recv().await {
-            let _ = stdout.write_all(&chunk);
-            let _ = stdout.flush();
-        }
-    });
+    let (console, mut host_console) =
+        HostConsole::new(args.tty, args.interactive, raw_host_tty, initial_winsize);
 
     let os = host
         .create_os(OsConfig {
@@ -210,14 +151,7 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
             max_vmas: args.max_vmas,
             net: network,
             host_net,
-            console: Console {
-                tty: args.tty,
-                raw: raw_host_tty,
-                winsize: initial_winsize,
-                stdin: Vec::new(),
-                input: Some(in_rx),
-                output: Some(out_tx),
-            },
+            console,
             ..OsConfig::default()
         })
         .map_err(|e| e.to_string())?;
@@ -225,15 +159,13 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     let result = match os.start().await {
         Ok(handle) => {
             signals.attach(handle.os());
+            host_console.attach(handle.os());
             Ok(handle.wait().await)
         }
         Err(e) => Err(e),
     };
-    if let Some(h) = resize_handle {
-        h.abort();
-    }
     drop(signals);
-    let _ = out_writer.await;
+    host_console.finish().await;
     drop(raw_guard);
 
     let out = result.map_err(|e| e.to_string())?;

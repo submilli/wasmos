@@ -5,13 +5,12 @@ mod wasm_builders;
 use std::fs;
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
 use wasmos_abi::TargetHeader;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::fd::PipeRingBuf;
 use wasmos_kernel::vfs::BaseImage;
 use wasmos_vm::Mount;
-use wasmos_vm::{Console, Host, Os, OsConfig, VmInputEvent};
+use wasmos_vm::{Console, Host, Os, OsConfig};
 
 use wasm_builders::{fixture_bin, run_async};
 
@@ -125,22 +124,18 @@ fn executes_busybox_vfs_shebang_and_concurrent_tty_pipeline_in_one_store() {
         b"#!/bin/sh\necho greet_from_shebang:$1\n".as_slice(),
     );
 
-    let (in_tx, in_rx) = mpsc::unbounded_channel();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
+    let (out_tx, mut out_rx) = wasmos_vm::console_output();
 
     // Feed interactive commands over TTY — including `cat | grep MATCH` where
     // `bash` (PID 1), `cat` (PID 2), and `grep` (PID 3) are ALL alive & blocked simultaneously!
-    let _ = in_tx.send(VmInputEvent::Input(
-        b"mkdir -p /tmp/work && echo hello_vfs > /tmp/work/a.txt\r".to_vec(),
-    ));
-    let _ = in_tx.send(VmInputEvent::Input(b"/usr/bin/greet world\r".to_vec()));
-    let _ = in_tx.send(VmInputEvent::Input(b"cat | grep MATCH\r".to_vec()));
-    let _ = in_tx.send(VmInputEvent::Input(b"ignore this line\r".to_vec()));
-    let _ = in_tx.send(VmInputEvent::Input(b"line with MATCH inside\r".to_vec()));
-    let _ = in_tx.send(VmInputEvent::Input(vec![4])); // Ctrl-D EOF to `cat`!
-    let _ = in_tx.send(VmInputEvent::Input(
-        b"cat /tmp/work/a.txt && exit 0\r".to_vec(),
-    ));
+    let _ = in_tx.try_write(b"mkdir -p /tmp/work && echo hello_vfs > /tmp/work/a.txt\r");
+    let _ = in_tx.try_write(b"/usr/bin/greet world\r");
+    let _ = in_tx.try_write(b"cat | grep MATCH\r");
+    let _ = in_tx.try_write(b"ignore this line\r");
+    let _ = in_tx.try_write(b"line with MATCH inside\r");
+    let _ = in_tx.try_write(&[4]); // Ctrl-D EOF to `cat`!
+    let _ = in_tx.try_write(b"cat /tmp/work/a.txt && exit 0\r");
     drop(in_tx);
 
     let env = ["PATH=/usr/bin:/bin", "HOME=/root", "TERM=xterm-256color"];
@@ -149,7 +144,7 @@ fn executes_busybox_vfs_shebang_and_concurrent_tty_pipeline_in_one_store() {
         console: Console {
             tty: true,
             input: Some(in_rx),
-            output: Some(out_tx),
+            stdout: Some(out_tx),
             ..Console::default()
         },
         ..os_config(base, &["/bin/sh"], &env, 256 << 20)
@@ -163,7 +158,7 @@ fn executes_busybox_vfs_shebang_and_concurrent_tty_pipeline_in_one_store() {
     }
 
     let mut combined = Vec::new();
-    while let Ok(chunk) = out_rx.try_recv() {
+    while let Some(chunk) = out_rx.try_recv() {
         combined.extend_from_slice(&chunk);
     }
     let text = String::from_utf8_lossy(&combined);
@@ -422,14 +417,14 @@ fn interactive_tty_waits_for_live_input_channel_before_eof() {
     base.insert_file("/bin/busybox", 0o755, bytes);
     base.insert_symlink("/bin/sh", "/bin/busybox");
 
-    let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
+    let (out_tx, mut out_rx) = wasmos_vm::console_output();
     let cfg = OsConfig {
         console: Console {
             tty: true,
             raw: true,
             input: Some(in_rx),
-            output: Some(out_tx),
+            stdout: Some(out_tx),
             ..Console::default()
         },
         ..os_config(base, &["/bin/sh"], &["PATH=/bin"], 128 << 20)
@@ -439,16 +434,14 @@ fn interactive_tty_waits_for_live_input_channel_before_eof() {
     let run_res = rt.block_on(async move {
         let sender = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            let _ = in_tx.send(wasmos_vm::VmInputEvent::Input(
-                b"echo LIVE_TTY_OK\r".to_vec(),
-            ));
+            let _ = in_tx.try_write(b"echo LIVE_TTY_OK\r");
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            let _ = in_tx.send(wasmos_vm::VmInputEvent::Input(b"exit\r".to_vec()));
+            let _ = in_tx.try_write(b"exit\r");
         });
         let res = os.run().await;
         let _ = sender.await;
         let mut live = Vec::new();
-        while let Ok(chunk) = out_rx.try_recv() {
+        while let Some(chunk) = out_rx.try_recv() {
             live.extend_from_slice(&chunk);
         }
         (res, live)

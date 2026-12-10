@@ -294,13 +294,13 @@ impl From<KernelBug> for KernelError {
     }
 }
 
-/// Interactive input and embedder event sent from the host into a running [`crate::Os`]
-/// (`docs/arch.md` §4.6, §12.4; `docs/arch-plan.md` M2-04).
+/// An event the embedder sends a running [`crate::Os`] (`docs/arch.md` §4.6, §12.4;
+/// `docs/arch-plan.md` M2-04, M7-06). Console input is not one: it is a stream with
+/// back-pressure ([`crate::console_input`]), and these never wait behind it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VmInputEvent {
-    Input(Vec<u8>),
+    /// The terminal's new window size; `SIGWINCH` to its foreground group when it changed.
     Resize(WinSize),
-    Eof,
     /// Host/embedder signal routed to the main process (or the controlling TTY's foreground
     /// process group for terminal signals `SIGINT`, `SIGQUIT`, `SIGTSTP`, `SIGWINCH`).
     Signal(u8),
@@ -313,7 +313,10 @@ pub struct RunOutput {
     pub outcome: OsOutcome,
     /// CLI-compatible exit code derived from [`Self::outcome`].
     pub exit_code: i32,
+    /// Standard output, when the console captured it; empty when it was a stream
+    /// (`crate::Console::stdout`).
     pub stdout: Vec<u8>,
+    /// Standard error, when the console captured it; empty when it was a stream.
     pub stderr: Vec<u8>,
     /// Structured crash reports captured for any guest processes that trapped or died by a
     /// crash signal during this run (`SUB-2567`).

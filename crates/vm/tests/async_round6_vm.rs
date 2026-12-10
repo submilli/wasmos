@@ -15,7 +15,6 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use wasmos_kernel::vfs::{Gate, HostOp, HostProbe};
 
 use support::{
@@ -109,8 +108,8 @@ async fn sigkill_during_multichunk_munmap_persists_all_dirty_chunks_before_wait4
     rootfs.insert_file("/bin/child", 0o755, child_wasm);
     rootfs.insert_file("/bin/driver", 0o755, driver_wasm);
 
-    let (in_tx, in_rx) = mpsc::unbounded_channel();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
+    let (out_tx, mut out_rx) = wasmos_vm::console_output();
     let cfg = OsConfig {
         rootfs,
         mounts: vec![Mount::dir("/mnt", probe.root(), false)],
@@ -122,7 +121,7 @@ async fn sigkill_during_multichunk_munmap_persists_all_dirty_chunks_before_wait4
             tty: true,
             raw: true,
             input: Some(in_rx),
-            output: Some(out_tx),
+            stdout: Some(out_tx),
             ..Console::default()
         },
         ..OsConfig::default()
@@ -137,7 +136,7 @@ async fn sigkill_during_multichunk_munmap_persists_all_dirty_chunks_before_wait4
     while !gate.entered() {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    let _ = in_tx.send(wasmos_vm::VmInputEvent::Input(b"K\n".to_vec()));
+    let _ = in_tx.try_write(b"K\n");
     let mut seen = Vec::new();
     while !seen.windows(6).any(|w| w == b"KILLED") {
         let chunk = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
@@ -234,8 +233,8 @@ async fn sigkill_during_execve_old_vm_flush_waits_for_writeback_before_wait4_ret
     rootfs.insert_file("/bin/before", 0o755, before_wasm);
     rootfs.insert_file("/bin/driver", 0o755, driver_wasm);
 
-    let (in_tx, in_rx) = mpsc::unbounded_channel();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
+    let (out_tx, mut out_rx) = wasmos_vm::console_output();
     let cfg = OsConfig {
         rootfs,
         mounts: vec![Mount::dir("/mnt", probe.root(), false)],
@@ -247,7 +246,7 @@ async fn sigkill_during_execve_old_vm_flush_waits_for_writeback_before_wait4_ret
             tty: true,
             raw: true,
             input: Some(in_rx),
-            output: Some(out_tx),
+            stdout: Some(out_tx),
             ..Console::default()
         },
         ..OsConfig::default()
@@ -262,7 +261,7 @@ async fn sigkill_during_execve_old_vm_flush_waits_for_writeback_before_wait4_ret
     while !gate.entered() {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    let _ = in_tx.send(wasmos_vm::VmInputEvent::Input(b"K\n".to_vec()));
+    let _ = in_tx.try_write(b"K\n");
     let mut seen = Vec::new();
     while !seen.windows(6).any(|w| w == b"KILLED") {
         let chunk = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())

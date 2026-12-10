@@ -27,7 +27,7 @@ use super::tasks::{ARM_READ, ARM_WRITE, NotifierArm, SocketTaskHandle, SocketTas
 pub(super) const HOST_SOCKET_CHARGE: u64 = 4096;
 
 /// The directions of `mask` that `r` satisfies, and the poll bits to report for them.
-fn map_tcp_ready(mask: u8, r: HostReady) -> (u8, u32) {
+fn map_ready(mask: u8, r: HostReady) -> (u8, u32) {
     let mut disarm = 0_u8;
     let mut bits = 0_u32;
     if (mask & ARM_READ) != 0 && (r.readable || r.read_closed) {
@@ -82,7 +82,7 @@ pub(super) fn spawn_tcp_notifier(
                     () = arm_fut => continue,
                     res = stream.ready(interest) => {
                         let Ok(r) = res else { break };
-                        let (disarm, bits) = map_tcp_ready(mask, r);
+                        let (disarm, bits) = map_ready(mask, r);
                         arm.disarm(disarm);
                         if bits != 0 {
                             if let Ok(mut c) = cached.lock() {
@@ -110,15 +110,27 @@ pub(super) fn spawn_udp_notifier(
                 tokio::pin!(arm_fut);
                 arm_fut.as_mut().enable();
 
-                if (arm.load() & ARM_READ) == 0 {
+                let mask = arm.load();
+                let interest = HostInterest {
+                    read: (mask & ARM_READ) != 0,
+                    write: (mask & ARM_WRITE) != 0,
+                };
+                if !interest.read && !interest.write {
                     arm_fut.await;
                     continue;
                 }
-                if sock.ready(HostInterest::READ).await.is_err() {
-                    break;
+
+                tokio::select! {
+                    () = arm_fut => continue,
+                    res = sock.ready(interest) => {
+                        let Ok(r) = res else { break };
+                        let (disarm, bits) = map_ready(mask, r);
+                        arm.disarm(disarm);
+                        if bits != 0 {
+                            wq.notify(bits);
+                        }
+                    }
                 }
-                arm.disarm(ARM_READ);
-                wq.notify(POLLIN | EPOLLRDNORM);
             }
         })
         .ok_or(Errno::Eio)
@@ -158,20 +170,20 @@ mod tests {
     #[test]
     fn readiness_maps_only_to_the_armed_directions() {
         let readable = HostReady { readable: true, ..HostReady::default() };
-        assert_eq!(map_tcp_ready(ARM_READ, readable), (ARM_READ, POLLIN | EPOLLRDNORM));
+        assert_eq!(map_ready(ARM_READ, readable), (ARM_READ, POLLIN | EPOLLRDNORM));
         // Readiness nobody armed for reports nothing, and ends the wait that produced it.
-        assert_eq!(map_tcp_ready(ARM_WRITE, readable), (ARM_WRITE, 0));
+        assert_eq!(map_ready(ARM_WRITE, readable), (ARM_WRITE, 0));
 
         let closed = HostReady { read_closed: true, ..HostReady::default() };
-        assert_eq!(map_tcp_ready(ARM_READ, closed), (ARM_READ, POLLIN | EPOLLRDNORM | EPOLLRDHUP));
+        assert_eq!(map_ready(ARM_READ, closed), (ARM_READ, POLLIN | EPOLLRDNORM | EPOLLRDHUP));
 
         let both = HostReady { readable: true, writable: true, ..HostReady::default() };
         assert_eq!(
-            map_tcp_ready(ARM_READ | ARM_WRITE, both),
+            map_ready(ARM_READ | ARM_WRITE, both),
             (ARM_READ | ARM_WRITE, POLLIN | EPOLLRDNORM | POLLOUT | EPOLLWRNORM)
         );
 
         let failed = HostReady { error: true, ..HostReady::default() };
-        assert_eq!(map_tcp_ready(ARM_READ, failed), (ARM_READ, POLLERR | POLLHUP));
+        assert_eq!(map_ready(ARM_READ, failed), (ARM_READ, POLLERR | POLLHUP));
     }
 }

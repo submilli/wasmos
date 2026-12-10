@@ -14,7 +14,7 @@ use wasmos_kernel::sched::ProcRunState;
 use wasmos_kernel::vfs::BaseImage;
 
 use super::VmRunState;
-use crate::error::{OsOutcome, VmInputEvent};
+use crate::error::OsOutcome;
 use crate::host::Host;
 use crate::module_cache::DEFAULT_MODULE_CACHE_BYTES;
 use crate::os_config::{Console, OsConfig};
@@ -323,7 +323,7 @@ fn os_run_queue_maintains_partition_invariants_under_four_thread_contention() {
         Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, 1 << 30, 2)
             .unwrap_or_else(|e| panic!("{e}")),
     );
-    let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_kernel::console::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: vec!["/bin/pid1".to_string()],
@@ -464,8 +464,8 @@ fn os_run_queue_maintains_partition_invariants_under_four_thread_contention() {
                     let _ = os.sched.checkin_after_step(vm, ProcRunState::Parked);
                 }
             }
-            let _ = in_tx.send(VmInputEvent::Input(b"abcdef\n".to_vec()));
-            let _ = in_tx.send(VmInputEvent::Eof);
+            let _ = in_tx.try_write(b"abcdef\n");
+            in_tx.close();
         });
         let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         exerciser.await.unwrap_or_else(|e| panic!("exerciser: {e}"));

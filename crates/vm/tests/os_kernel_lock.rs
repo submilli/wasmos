@@ -10,10 +10,9 @@ use std::time::Duration;
 
 use support::{
     Arg, BaseImage, Console, DeterministicEntropy, LeakCheck, OsConfig, OsSlot, TargetHeader,
-    VmInputEvent, WasmProg, decode_i64s, kernel_block, linux, new_host, push_uleb, start_os, strs,
+    WasmProg, decode_i64s, kernel_block, linux, new_host, push_uleb, start_os, strs,
     test_runtime, wasm_config,
 };
-use tokio::sync::mpsc;
 use wasmos_abi::Errno;
 use wasmos_abi::signal::{SS_ONSTACK, StackT};
 use wasmos_kernel::entropy::Entropy;
@@ -115,8 +114,8 @@ fn kernel_lock_is_released_before_blocking_suspension() {
     let mut base = BaseImage::new();
     base.insert_file("/bin/block_tty", 0o755, Arc::<[u8]>::from(wasm));
 
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
+    let (out_tx, mut out_rx) = wasmos_vm::console_output();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/block_tty"]),
@@ -125,7 +124,7 @@ fn kernel_lock_is_released_before_blocking_suspension() {
             tty: true,
             raw: true,
             input: Some(in_rx),
-            output: Some(out_tx),
+            stdout: Some(out_tx),
             ..Console::default()
         },
         ..OsConfig::default()
@@ -181,8 +180,8 @@ fn kernel_lock_is_released_before_blocking_suspension() {
                                 .is_some_and(|t| t.is_waiting_on(&k.tty_wq))
                         };
                         assert!(still_blocked, "PID 1 must still be blocked on tty_wq");
-                        let _ = in_tx.send(VmInputEvent::Input(b"LOCK\n".to_vec()));
-                        let _ = in_tx.send(VmInputEvent::Eof);
+                        let _ = in_tx.try_write(b"LOCK\n");
+                        in_tx.close();
                         break;
                     }
                 }
@@ -196,7 +195,7 @@ fn kernel_lock_is_released_before_blocking_suspension() {
     });
 
     let mut streamed = Vec::new();
-    while let Ok(chunk) = out_rx.try_recv() {
+    while let Some(chunk) = out_rx.try_recv() {
         streamed.extend_from_slice(&chunk);
     }
     assert_eq!(out.exit_code, 0);

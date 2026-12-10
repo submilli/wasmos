@@ -13,13 +13,12 @@ use std::collections::BTreeMap;
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    EPOLLRDHUP, EPOLLRDNORM, O_ACCMODE, O_RDONLY, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT,
+    EPOLLRDHUP, O_ACCMODE, O_RDONLY, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT,
 };
 use wasmos_abi::wire::inotify::{IN_CLOSE_NOWRITE, IN_CLOSE_WRITE};
 
 use crate::event::WaitQueue;
 use crate::state::KernelState;
-use crate::tty::WinSize;
 use crate::vfs::CharDevice;
 
 pub(crate) use proc_view::OPEN_ONLY_FLAGS;
@@ -36,6 +35,9 @@ impl KernelState {
     pub fn alloc_ofd(&mut self, kind: OpenFileKind, status_flags: i32) -> u64 {
         let wq = match &kind {
             OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => self.tty_wq.clone(),
+            OpenFileKind::StdinPipe => self.console.stdin_wq.clone(),
+            OpenFileKind::StdoutCapture => self.console.stdout_wq.clone(),
+            OpenFileKind::StderrCapture => self.console.stderr_wq.clone(),
             OpenFileKind::PtyMaster(_) | OpenFileKind::PtySlave(_) => {
                 self.pty_attach(&kind).unwrap_or_default()
             }
@@ -333,61 +335,6 @@ impl KernelState {
                 self.pipes.remove(&pipe_id);
             }
         }
-    }
-
-    pub fn emit_live_output(
-        &mut self,
-        bytes: &[u8],
-        is_stderr: bool,
-        through_tty: bool,
-    ) -> Result<(), Errno> {
-        let formatted = if through_tty {
-            self.tty.format_output(bytes)
-        } else {
-            bytes.to_vec()
-        };
-        if let Some(tx) = &self.live_out_tx {
-            let _ = tx.send(formatted);
-        } else if is_stderr {
-            self.stderr_buf
-                .try_extend_from_slice(&formatted)
-                .map_err(|_| Errno::Enospc)?;
-        } else {
-            self.stdout_buf
-                .try_extend_from_slice(&formatted)
-                .map_err(|_| Errno::Enospc)?;
-        }
-        Ok(())
-    }
-
-    pub fn apply_tty_input(&mut self, bytes: &[u8]) {
-        let feed = self.tty.feed_input(bytes);
-        if !feed.echo_bytes.is_empty() {
-            if let Some(tx) = &self.live_out_tx {
-                let _ = tx.send(feed.echo_bytes);
-            } else {
-                let _ = self.stdout_buf.try_extend_from_slice(&feed.echo_bytes);
-            }
-        }
-        for (pgid, sig) in feed.pgid_signals {
-            self.send_signal_to_pgid(pgid, sig);
-        }
-        if self.tty.can_read_immediately() {
-            let wq = self.tty_wq.clone();
-            let _ = self.notify_wq(&wq, POLLIN | EPOLLRDNORM);
-        }
-    }
-
-    pub fn apply_tty_resize(&mut self, ws: WinSize) {
-        if let Some((pgid, sig)) = self.tty.set_winsize(ws) {
-            self.send_signal_to_pgid(pgid, sig);
-        }
-    }
-
-    pub fn apply_tty_eof(&mut self) {
-        self.tty.host_eof = true;
-        let wq = self.tty_wq.clone();
-        let _ = self.notify_wq(&wq, POLLIN | POLLHUP | EPOLLRDHUP);
     }
 }
 

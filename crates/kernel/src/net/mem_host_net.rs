@@ -45,6 +45,8 @@ struct Inner {
     listeners: BTreeMap<SocketAddr, Weak<MemTcpListener>>,
     udp: BTreeMap<SocketAddr, Weak<MemUdpSocket>>,
     sent: Vec<SentDatagram>,
+    /// Sends the host has no room for yet: each answers `EAGAIN`.
+    busy_sends: usize,
     next_port: u16,
 }
 
@@ -154,6 +156,20 @@ impl MemHostNet {
         if inner.udp.get(&at).is_some_and(|s| s.strong_count() == 0) {
             inner.udp.remove(&at);
         }
+    }
+
+    /// The next `n` datagrams the guest sends find the host without room (`EAGAIN`), as a
+    /// real socket can before its first writable event.
+    pub fn busy_udp_sends(&self, n: usize) {
+        self.lock().busy_sends = n;
+    }
+
+    /// Takes one of the sends [`Self::busy_udp_sends`] holds back, if any is left.
+    pub(super) fn take_busy_send(&self) -> bool {
+        let mut inner = self.lock();
+        let busy = inner.busy_sends > 0;
+        inner.busy_sends = inner.busy_sends.saturating_sub(1);
+        busy
     }
 
     pub(super) fn record_datagram(&self, from: SocketAddr, to: SocketAddr, data: &[u8]) {

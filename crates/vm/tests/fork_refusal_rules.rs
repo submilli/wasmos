@@ -10,11 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Console, DynMod, Errno, OsConfig, TargetHeader, VmInputEvent, WasmProg,
+    Arg, BaseImage, Console, DynMod, Errno, OsConfig, TargetHeader, WasmProg,
     decode_i64s, kernel_block, new_host, nr, push_sleb, push_uleb, run_wasm, start_os, strs,
     test_runtime,
 };
-use tokio::sync::mpsc;
 use wasmos_abi::signal::SIGCHLD;
 use wasmos_vm::{ForkClass, ForkRefusalReason};
 
@@ -175,7 +174,7 @@ fn run_with_dyncall_depth_at_gate(
     exe: &str,
     expected_class: ForkClass,
 ) -> support::RunOutput {
-    let (in_tx, in_rx) = mpsc::unbounded_channel();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&[exe]),
@@ -198,7 +197,7 @@ fn run_with_dyncall_depth_at_gate(
                     {
                         assert_eq!(k.enter_dyncall_frame(1), Ok(1));
                         drop(k);
-                        let _ = in_tx.send(VmInputEvent::Input(b"g\n".to_vec()));
+                        let _ = in_tx.try_write(b"g\n");
                         return;
                     }
                 }

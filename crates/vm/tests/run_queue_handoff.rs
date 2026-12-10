@@ -10,10 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Console, DeterministicEntropy, LeakCheck, OsConfig, OsSlot, VmInputEvent,
-    WasmProg, new_host, start_os, strs, test_runtime,
+    Arg, BaseImage, Console, DeterministicEntropy, LeakCheck, OsConfig, OsSlot, WasmProg, new_host, start_os, strs, test_runtime,
 };
-use tokio::sync::mpsc;
 use wasmos_abi::{Errno, linux};
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::sched::ThreadState;
@@ -173,7 +171,7 @@ fn vm_states_parked_queued_and_running_reflect_handoff_fifo_queue_and_sigstop() 
     base.insert_file("/bin/child_b", 0o755, child_b);
 
     let probe = RunQueueProbeEntropy::new(99);
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/parent"]),
@@ -253,8 +251,8 @@ fn vm_states_parked_queued_and_running_reflect_handoff_fifo_queue_and_sigstop() 
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
 
-            let _ = in_tx.send(VmInputEvent::Input(b"go\n".to_vec()));
-            let _ = in_tx.send(VmInputEvent::Eof);
+            let _ = in_tx.try_write(b"go\n");
+            in_tx.close();
         });
 
         let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
@@ -314,7 +312,7 @@ fn aborting_vcpu_run_with_parked_and_queued_vms_drops_all_stores_and_os() {
     base.insert_file("/bin/parent", 0o755, parent_wasm);
     base.insert_file("/bin/blocker", 0o755, blocker);
 
-    let (_in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (_in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/parent"]),
@@ -374,7 +372,7 @@ fn external_host_thread_wakeup_queues_parked_vm_and_wakes_idle_vcpu_via_run_queu
 
     // Keep `_in_tx` alive and idle the entire test so neither `input_rx`, `net_wakes`, nor any
     // timer ever fires — only `OsRunQueue::notify` can wake the parked `vcpu_loop`!
-    let (_in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (_in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/pipe_wait"]),

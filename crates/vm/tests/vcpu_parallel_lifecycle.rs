@@ -10,10 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Console, Errno, KernelError, LeakCheck, OsConfig, VmInputEvent, WasmProg,
+    Arg, BaseImage, Console, Errno, KernelError, LeakCheck, OsConfig, WasmProg,
     decode_i64s, linux, new_host, start_os, strs, test_runtime, wasm_config,
 };
-use tokio::sync::mpsc;
 use wasmos_kernel::entropy::Entropy;
 use wasmos_vm::{
     DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, FAULTED_EXIT_CODE, Host, OsOutcome, VmRunState,
@@ -137,7 +136,7 @@ fn vcpu_overcommit_streams_pipe_and_hands_off_tty_and_timer_pollers_across_vcpus
     base.insert_file("/bin/reader", 0o755, reader_wasm);
     base.insert_file("/bin/writer", 0o755, writer_wasm);
     base.insert_file("/bin/sleeper", 0o755, sleeper_wasm);
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/pid1"]),
@@ -165,8 +164,8 @@ fn vcpu_overcommit_streams_pipe_and_hands_off_tty_and_timer_pollers_across_vcpus
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            let _ = in_tx.send(VmInputEvent::Input(b"ok\n".to_vec()));
-            let _ = in_tx.send(VmInputEvent::Eof);
+            let _ = in_tx.try_write(b"ok\n");
+            in_tx.close();
         });
         let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         sender.await.unwrap_or_else(|e| panic!("sender: {e}"));
@@ -220,7 +219,7 @@ fn zero_workers_or_vcpus_fail_and_abort_or_kernel_bug_tears_down_all_vcpus_synch
         Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 4)
             .unwrap_or_else(|e| panic!("{e}")),
     );
-    let (_in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (_in_tx, in_rx) = wasmos_vm::console_input();
     let mut base = BaseImage::new();
     base.insert_file("/bin/parent", 0o755, parent_wasm);
     base.insert_file("/bin/spinner", 0o755, spinner_wasm.clone());

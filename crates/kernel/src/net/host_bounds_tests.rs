@@ -274,3 +274,18 @@ async fn a_host_socket_wakes_its_reader_only_when_it_is_armed_and_ready() {
     assert_eq!(f.net.active_host_socket_tasks(), 0);
     assert!(peer.guest_finished());
 }
+
+#[tokio::test]
+async fn a_datagram_the_host_has_no_room_for_yet_wakes_its_sender_when_it_has() {
+    let mut f = fixture(open_network(), 1 << 20);
+    let s = f.net.create_socket(i32::from(AF_INET), SOCK_DGRAM, 0).unwrap_or_else(|e| panic!("socket: {e:?}")).0;
+    let to = || Some(addr("93.184.216.34:53"));
+    f.mem.busy_udp_sends(1);
+    assert_eq!(f.net.try_send_socket(s, b"query", to(), Vec::new()), Ok(None));
+    assert!(f.mem.sent().is_empty());
+
+    // The sender sleeps on POLLOUT; the socket's task wakes it once the host has room.
+    settle("the wake-up for room", || f.net.drain_wakes().iter().any(|(_, ev)| (*ev & POLLOUT) != 0)).await;
+    assert_eq!(f.net.try_send_socket(s, b"query", to(), Vec::new()), Ok(Some(5)));
+    assert_eq!(f.mem.sent().len(), 1);
+}

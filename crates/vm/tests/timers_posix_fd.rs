@@ -305,7 +305,7 @@ fn timerfd_blocking_read_epoll_periodic_and_dup_with_fake_clock() {
         clk.advance(Duration::from_millis(500));
         for _ in 0..4_000 {
             if os.lock_kernel().is_ok_and(|k| {
-                k.stdout_buf.len() >= 32
+                k.console.captured_stdout().len() >= 32
                     && k.timers.len() == 1
                     && k.threads
                         .get(&1)

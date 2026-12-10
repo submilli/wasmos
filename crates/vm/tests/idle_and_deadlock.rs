@@ -11,10 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Console, OsConfig, VmInputEvent, WasmProg, linux, new_host, precompile, run_os, start_os,
+    Arg, BaseImage, Console, OsConfig, WasmProg, linux, new_host, precompile, run_os, start_os,
     strs, test_runtime, wasm_config,
 };
-use tokio::sync::mpsc;
 use wasmos_kernel::clock::{Clock, FakeClock};
 use wasmos_kernel::signal::{SIGCONT, SIGSTOP};
 use wasmos_vm::{DEADLOCK_EXIT_CODE, OsOutcome, VmRunState};
@@ -373,7 +372,7 @@ fn idle_vcpus_park_without_spinning_and_deadlock_when_host_input_closes() {
     futex_p.drop_top();
 
     let futex_wasm = futex_p.finish();
-    let (tx, rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (tx, rx) = wasmos_vm::console_input();
     let cfg2 = OsConfig {
         console: Console { input: Some(rx), ..Console::default() },
         ..bins_config(&[("/bin/futex_block", &futex_wasm)], "/bin/futex_block", 2)

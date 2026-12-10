@@ -26,7 +26,6 @@ use support::{
     Console, LeakCheck, OsConfig, OsState, VmInputEvent, WinSize, decode_i64s, start_os, strs,
     test_runtime,
 };
-use tokio::sync::mpsc;
 use wasmos_hostmem::host_rss_bytes;
 use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, Host, OsOutcome};
 
@@ -44,7 +43,7 @@ fn run_concurrency_stress(duration: Duration) {
         )
         .unwrap_or_else(|e| panic!("Host: {e}")),
     );
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: stress_progs::build_stress_base_image(),
         argv: strs(&["/bin/sup"]),
@@ -78,7 +77,7 @@ fn run_concurrency_stress(duration: Duration) {
                     }
                 }
                 cols = if cols == 80 { 100 } else { 80 };
-                let _ = in_tx.send(VmInputEvent::Resize(WinSize {
+                let _ = os.send_event(VmInputEvent::Resize(WinSize {
                     rows: 24,
                     cols,
                     xpixel: 0,
@@ -86,7 +85,7 @@ fn run_concurrency_stress(duration: Duration) {
                 }));
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let _ = in_tx.send(VmInputEvent::Eof);
+            in_tx.close();
             (base_rss, max_rss, latest)
         });
         let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("concurrency stress wait: {e}"));

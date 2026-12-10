@@ -1,6 +1,7 @@
-//! M2-04 host-event routing integration tests and architecture guards: console input/resize/EOF,
-//! direct `Os` embedder signals, `VmInputEvent::Signal`, out-of-lock `NetWakeQueue` readiness via
-//! `net_wake_task`, and vCPU decoupling guards (`docs/arch.md` §4.6, §12.4).
+//! M2-04 host-event routing integration tests and architecture guards: console input through
+//! its stream and the console input task, resizes and signals as `Os` events
+//! (`VmInputEvent::Resize`, `VmInputEvent::Signal`), out-of-lock `NetWakeQueue` readiness via
+//! `net_wake_task`, and vCPU decoupling guards (`docs/arch.md` §4.6, §12.4; M7-06).
 
 #![allow(clippy::panic)]
 
@@ -15,7 +16,6 @@ use support::{
     Arg, BaseImage, Console, LeakCheck, OsConfig, VmInputEvent, WasmProg, WinSize, decode_i64s,
     linux, new_host, start_os, strs, test_runtime,
 };
-use tokio::sync::mpsc;
 use wasmos_kernel::clock::{Clock, FakeClock};
 use wasmos_kernel::signal::{SIGINT, SIGTERM};
 use wasmos_vm::VmRunState;
@@ -34,7 +34,7 @@ fn console_resize_direct_embedder_signals_and_channel_signals_route_through_kern
     let ws_buf = tty_app.scratch(8);
     let ts_long = tty_app.data(&timespec_bytes(3600, 0));
 
-    // Block on TTY read (woken by `os.send_console_input`), query `TIOCGWINSZ`, write
+    // Block on TTY read (woken by input through the console's stream), query `TIOCGWINSZ`, write
     // `buf[0..3]` + `ws_buf[0..4]`, then sleep 1 hour until `os.send_signal(SIGTERM)`.
     tty_app.sys("SYS_read", &[Arg::I32(0), Arg::I64(buf), Arg::I64(3)]);
     tty_app.drop_top();
@@ -53,7 +53,7 @@ fn console_resize_direct_embedder_signals_and_channel_signals_route_through_kern
 
     let fake_clock = Arc::new(FakeClock::new(1_800_000_000));
     let host = new_host();
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/tty_app"]),
@@ -79,13 +79,14 @@ fn console_resize_direct_embedder_signals_and_channel_signals_route_through_kern
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            // Route resize via `console_event_task` and console bytes via `Os::send_console_input`.
-            let _ = in_tx.send(VmInputEvent::Resize(WinSize {
+            // A resize is an event of the OS; console bytes go through the input stream.
+            os.send_event(VmInputEvent::Resize(WinSize {
                 rows: 40,
                 cols: 120,
                 xpixel: 0,
                 ypixel: 0,
-            }));
+            }))
+            .unwrap_or_else(|e| panic!("resize: {e}"));
             loop {
                 let resized = os
                     .lock_kernel()
@@ -96,8 +97,7 @@ fn console_resize_direct_embedder_signals_and_channel_signals_route_through_kern
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            os.send_console_input(b"hi\n")
-                .unwrap_or_else(|e| panic!("send_console_input: {e}"));
+            assert_eq!(in_tx.try_write(b"hi\n"), Ok(3));
 
             loop {
                 let sleeping = os
@@ -128,14 +128,15 @@ fn console_resize_direct_embedder_signals_and_channel_signals_route_through_kern
     );
     leak.assert_released();
 
-    // `VmInputEvent::Signal(SIGINT)` delivered through `console_event_task` ends a blocked guest.
+    // `VmInputEvent::Signal(SIGINT)` sent as an event ends a blocked guest, whose input writer
+    // keeps it from being deadlocked meanwhile.
     let mut sig_prog = WasmProg::new().with_mem_pages(4);
     let ts_hr = sig_prog.data(&timespec_bytes(3600, 0));
     sig_prog.sys("SYS_nanosleep", &[Arg::I64(ts_hr), Arg::I64(0)]);
     sig_prog.drop_top();
     let mut base2 = BaseImage::new();
     base2.insert_file("/bin/sig_sleep", 0o755, sig_prog.finish());
-    let (sig_tx, sig_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (sig_tx, sig_rx) = wasmos_vm::console_input();
     let cfg2 = OsConfig {
         rootfs: base2,
         argv: strs(&["/bin/sig_sleep"]),
@@ -156,7 +157,8 @@ fn console_resize_direct_embedder_signals_and_channel_signals_route_through_kern
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            let _ = sig_tx.send(VmInputEvent::Signal(SIGINT));
+            os.send_event(VmInputEvent::Signal(SIGINT)).unwrap_or_else(|e| panic!("signal: {e}"));
+            drop(sig_tx);
         });
         let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
         driver.await.unwrap_or_else(|e| panic!("driver: {e}"));
@@ -205,7 +207,7 @@ fn out_of_lock_net_wake_queue_event_wakes_epoll_waiter_through_net_wake_task() {
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/efd_wait", 0o755, efd_app.finish());
-    let (_keep_tx, keep_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (_keep_tx, keep_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/efd_wait"]),
@@ -290,9 +292,9 @@ fn m2_04_timer_heap_and_host_event_tasks_are_decoupled_from_vcpu_loop() {
     for required in [
         "pub(crate) async fn timer_task(",
         "pub(crate) async fn net_wake_task(",
-        "pub(crate) async fn console_event_task(",
+        "pub(crate) async fn console_input_task(",
         "pub(crate) fn spawn_os_event_tasks(",
-        "pub fn send_console_input(",
+        "pub fn send_event(",
         "pub fn resize_console(",
         "pub fn send_signal(",
     ] {

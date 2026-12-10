@@ -11,13 +11,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use wasmos_abi::DEFAULT_TASK_SIZE;
 use wasmos_kernel::vfs::{Gate, HostOp, HostProbe};
 use wasmos_vm::Host;
 
 use support::{
-    Arg, BaseImage, Console, LeakCheck, Mount, OsConfig, OsSlot, VmInputEvent, WasmProg, linux,
+    Arg, BaseImage, Console, LeakCheck, Mount, OsConfig, OsSlot, WasmProg, linux,
     push_sleb, push_uleb, run_os, start_os, strs,
 };
 
@@ -71,10 +70,10 @@ impl SlowHost {
     }
 }
 
-type GateWatcher = (mpsc::UnboundedSender<Vec<u8>>, tokio::task::JoinHandle<(bool, Vec<u8>)>);
+type GateWatcher = (wasmos_vm::ConsoleOutput, tokio::task::JoinHandle<(bool, Vec<u8>)>);
 
 fn spawn_gate_watcher(gate: Arc<Gate>, needle: u8) -> GateWatcher {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx, mut rx) = wasmos_vm::console_output();
     let handle = tokio::spawn(async move {
         let mut saw = false;
         let mut captured = Vec::new();
@@ -142,8 +141,8 @@ fn base_cfg(base: BaseImage, argv0: &str, host: &SlowHost, console: Console) -> 
 }
 
 /// A console whose output goes to `out_tx` as it is written.
-fn live_output(out_tx: mpsc::UnboundedSender<Vec<u8>>) -> Console {
-    Console { output: Some(out_tx), ..Console::default() }
+fn live_output(out_tx: wasmos_vm::ConsoleOutput) -> Console {
+    Console { stdout: Some(out_tx), ..Console::default() }
 }
 
 #[tokio::test]
@@ -380,13 +379,13 @@ async fn sigkill_during_in_flight_host_fs_exits_promptly_and_leaks_zero_budget()
     base.insert_file("/bin/parent", 0o755, parent.finish());
     base.insert_file("/bin/child", 0o755, build_slow_reader_wasm());
 
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let gate_watch = Arc::clone(&gate);
     let trigger = tokio::spawn(async move {
         while !gate_watch.entered() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let _ = in_tx.send(VmInputEvent::Input(b"K\n".to_vec()));
+        let _ = in_tx.try_write(b"K\n");
     });
 
     let console = Console { tty: true, input: Some(in_rx), ..Console::default() };

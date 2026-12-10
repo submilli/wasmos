@@ -10,11 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    BaseImage, Console, NetworkConfig, OsConfig, TargetHeader, VmInputEvent, WasmScalar,
+    BaseImage, Console, NetworkConfig, OsConfig, TargetHeader, WasmScalar,
     decode_i64s, kernel_block, linux, lookup_by_import_name, new_host, passive_data, push_section,
     push_sleb, push_str, push_uleb, run_wasm_with_env, start_os, strs, test_runtime,
 };
-use tokio::sync::mpsc;
 
 struct DynFn {
     ty: u32,
@@ -309,7 +308,7 @@ fn dynamic_fork_creates_one_new_store_zero_parent_instances_and_preserves_relocs
     base.insert_file("/opt/plugins/libpost.so", 0o755, post_so.encode());
     base.insert_file("/usr/bin/dyn_fork", 0o755, pie.encode());
 
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/usr/bin/dyn_fork"]),
@@ -337,7 +336,7 @@ fn dynamic_fork_creates_one_new_store_zero_parent_instances_and_preserves_relocs
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 };
 
-                let _ = in_tx.send(VmInputEvent::Input(b"1\n".to_vec()));
+                let _ = in_tx.try_write(b"1\n");
                 let child_pid = loop {
                     let st = {
                         let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
@@ -360,7 +359,7 @@ fn dynamic_fork_creates_one_new_store_zero_parent_instances_and_preserves_relocs
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 };
 
-                let _ = in_tx.send(VmInputEvent::Input(b"2\n".to_vec()));
+                let _ = in_tx.try_write(b"2\n");
                 loop {
                     let ready = {
                         let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
@@ -372,8 +371,8 @@ fn dynamic_fork_creates_one_new_store_zero_parent_instances_and_preserves_relocs
                     }
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
-                let _ = in_tx.send(VmInputEvent::Input(b"3\n".to_vec()));
-                let _ = in_tx.send(VmInputEvent::Eof);
+                let _ = in_tx.try_write(b"3\n");
+                in_tx.close();
             });
 
             let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 use wasmos_abi::TargetHeader;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::clock::Clock;
@@ -25,7 +25,7 @@ use wasmos_kernel::state::KernelState;
 use wasmtime::{Engine, Linker, Module};
 
 use crate::epoch::{HostYieldHook, slice_ticks_to_duration};
-use crate::error::{KernelBug, OsOutcome, VmInputEvent};
+use crate::error::{KernelBug, OsOutcome};
 use crate::fault::VmResult;
 use crate::host::Host;
 use crate::inspect::MainProcess;
@@ -60,8 +60,6 @@ pub struct Os {
     net_wakes: NetWakeQueue,
     host_socket_tasks: SocketTaskRegistry,
     timer_notify: Arc<Notify>,
-    input_rx: Mutex<Option<mpsc::UnboundedReceiver<VmInputEvent>>>,
-    has_live_input: AtomicBool,
     pub(crate) main: MainProcess,
     vm_handles: Mutex<OsVmHandles>,
     live_stores: AtomicUsize,
@@ -82,7 +80,6 @@ pub(crate) struct OsParts {
     pub(crate) store_limits: StoreResourceLimits,
     pub(crate) net_wakes: NetWakeQueue,
     pub(crate) timer_notify: Arc<Notify>,
-    pub(crate) input_rx: Option<mpsc::UnboundedReceiver<VmInputEvent>>,
     pub(crate) boot: BootSpec,
 }
 
@@ -97,7 +94,6 @@ impl Os {
             store_limits,
             net_wakes,
             timer_notify,
-            input_rx,
             boot,
         } = parts;
         let budget = Arc::clone(&kernel.budget);
@@ -105,7 +101,6 @@ impl Os {
         let clock = Arc::clone(&kernel.clock);
         let entropy = Arc::clone(&kernel.entropy);
         let host_socket_tasks = kernel.net.task_registry().clone();
-        let live_in = input_rx.is_some();
         Self {
             main: MainProcess::new(kernel.main_pid),
             kernel: Mutex::new(kernel),
@@ -123,8 +118,6 @@ impl Os {
             net_wakes,
             host_socket_tasks,
             timer_notify,
-            input_rx: Mutex::new(input_rx),
-            has_live_input: AtomicBool::new(live_in),
             vm_handles: Mutex::new(OsVmHandles::default()),
             live_stores: AtomicUsize::new(0),
             next_store_id: AtomicU64::new(1),
@@ -420,22 +413,6 @@ impl Os {
     #[must_use]
     pub(crate) fn timer_notify(&self) -> &Arc<Notify> {
         &self.timer_notify
-    }
-
-    pub(crate) fn take_input_rx(&self) -> Option<mpsc::UnboundedReceiver<VmInputEvent>> {
-        self.input_rx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-    }
-
-    #[must_use]
-    pub(crate) fn has_live_input(&self) -> bool {
-        self.has_live_input.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn clear_live_input(&self) {
-        self.has_live_input.store(false, Ordering::Release);
     }
 
     pub(crate) fn note_store_created(&self, store_id: u64) {

@@ -65,16 +65,14 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
     }
 
     let chunk_opt: Option<Vec<u8>> = match kind {
-        OpenFileKind::StdinPipe => {
-            let k = &mut *ctx.kernel;
-            let avail = k.stdin_data.get(k.stdin_pos..).unwrap_or(&[]);
-            let take = avail.len().min(max_len);
-            let out = avail.get(..take).unwrap_or(&[]).to_vec();
-            k.stdin_pos = k.stdin_pos.saturating_add(take);
-            Some(out)
-        }
+        OpenFileKind::StdinPipe => ctx.kernel.console.read_stdin(max_len),
         OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => {
-            ctx.kernel.tty.try_read(max_len)
+            ctx.kernel.pump_console_input();
+            let chunk = ctx.kernel.tty.try_read(max_len);
+            if chunk.is_some() {
+                ctx.kernel.pump_console_input();
+            }
+            chunk
         }
         OpenFileKind::CharDev(CharDevice::Null) => Some(Vec::new()),
         OpenFileKind::CharDev(CharDevice::Zero | CharDevice::Full) => {
@@ -320,6 +318,15 @@ pub(super) fn write_single_step(
         return iodev::write_pty_step(ctx, idx, master, buf, count, nonblock, already_sent);
     }
 
+    if matches!(
+        kind,
+        OpenFileKind::StdoutCapture
+            | OpenFileKind::StderrCapture
+            | OpenFileKind::Tty
+            | OpenFileKind::CharDev(CharDevice::Tty)
+    ) {
+        return iodev::write_console_step(ctx, &kind, &ofd_wq, (buf, count), nonblock, already_sent);
+    }
     if matches!(kind, OpenFileKind::VfsFile { .. }) {
         return iovfs::write_vfs_file_step(ctx, ofd_id, status_flags, buf, count, already_sent);
     }
@@ -329,15 +336,6 @@ pub(super) fn write_single_step(
         Err(e) => return (SyscallOutcome::err(e), already_sent),
     };
     let res: Result<i64, Errno> = match kind {
-        OpenFileKind::StdoutCapture => {
-            ctx.kernel.emit_live_output(&bytes, false, false).map(|()| i64::try_from(bytes.len()).unwrap_or(0))
-        }
-        OpenFileKind::StderrCapture => {
-            ctx.kernel.emit_live_output(&bytes, true, false).map(|()| i64::try_from(bytes.len()).unwrap_or(0))
-        }
-        OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => {
-            ctx.kernel.emit_live_output(&bytes, false, true).map(|()| i64::try_from(bytes.len()).unwrap_or(0))
-        }
         OpenFileKind::CharDev(CharDevice::Null | CharDevice::Zero | CharDevice::Urandom) => {
             Ok(i64::try_from(bytes.len()).unwrap_or(0))
         }
@@ -354,7 +352,10 @@ pub(super) fn write_single_step(
             Ok(8)
         })(),
         OpenFileKind::VfsFile { .. }
-        | OpenFileKind::CharDev(CharDevice::CurrentTty | CharDevice::Ptmx | CharDevice::PtySlave(_))
+        | OpenFileKind::StdoutCapture
+        | OpenFileKind::StderrCapture
+        | OpenFileKind::Tty
+        | OpenFileKind::CharDev(CharDevice::Tty | CharDevice::CurrentTty | CharDevice::Ptmx | CharDevice::PtySlave(_))
         | OpenFileKind::PtyMaster(_)
         | OpenFileKind::PtySlave(_)
         | OpenFileKind::StdinPipe

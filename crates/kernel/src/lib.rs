@@ -5,6 +5,7 @@
 
 pub mod budget;
 pub mod clock;
+pub mod console;
 pub mod cputime;
 pub mod crash;
 pub mod dylink;

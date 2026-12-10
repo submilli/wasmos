@@ -42,6 +42,8 @@ pub mod timers;
 #[cfg(test)]
 mod clone_tests;
 #[cfg(test)]
+mod console_tests;
+#[cfg(test)]
 mod copy_tests;
 #[cfg(test)]
 mod cputime_tests;

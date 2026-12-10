@@ -20,7 +20,7 @@ use crate::event::WaitQueue;
 
 use super::host_net::{HostNet, HostUdpSocket};
 use super::host_notify::{HOST_SOCKET_CHARGE, spawn_udp_notifier};
-use super::tasks::{ARM_READ, NotifierArm, SocketTaskHandle, SocketTaskRegistry};
+use super::tasks::{ARM_READ, ARM_WRITE, NotifierArm, SocketTaskHandle, SocketTaskRegistry};
 
 /// Most datagrams one call drops for their source before it lets go of the kernel lock.
 const MAX_DROPS_PER_CALL: usize = 64;
@@ -87,7 +87,11 @@ impl HostUdp {
         };
         match hu.sock.try_send_to(data, target) {
             Ok(n) => Ok(Some(n)),
-            Err(Errno::Eagain) => Ok(None),
+            // The sender sleeps on `POLLOUT`: the notifier wakes it when the host has room.
+            Err(Errno::Eagain) => {
+                hu.arm.arm(ARM_WRITE);
+                Ok(None)
+            }
             Err(e) => Err(e),
         }
     }

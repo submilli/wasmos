@@ -173,6 +173,10 @@ impl NetSubsystem {
     #[must_use]
     pub fn drain_wakes(&self) -> Vec<(WaitQueue, u32)> { self.wakes.drain() }
 
+    /// Where wake-ups from outside the kernel lock wait to be delivered under it.
+    #[must_use]
+    pub fn wake_queue(&self) -> &NetWakeQueue { &self.wakes }
+
     #[must_use]
     pub fn socket_wq(&self, sock_id: u64) -> Option<WaitQueue> {
         self.sockets.get(&sock_id).map(|s| s.wq.clone())

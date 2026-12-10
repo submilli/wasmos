@@ -87,6 +87,10 @@ pub use metrics::{KernelLockGuard, SchedulerMetrics};
 pub use module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCacheStats};
 pub use os::Os;
 pub use os_config::{Console, DEFAULT_OS_MEMORY_MAX, DEFAULT_OS_VCPUS, MAX_OS_VCPUS, OsConfig};
+pub use wasmos_kernel::console::{
+    CONSOLE_STREAM_CAPACITY, ConsoleClosed, ConsoleInput, ConsoleOutput, ConsoleReader,
+    ConsoleWriter, console_input, console_output,
+};
 pub use os_handle::{OsHandle, OsState};
 pub use run_queue::VmRunState;
 pub use state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};

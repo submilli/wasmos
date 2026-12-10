@@ -212,9 +212,7 @@ impl KernelState {
             accounted = accounted.saturating_add(pipe_bytes);
         }
 
-        let io_buf_bytes = u64::try_from(self.stdout_buf.len())
-            .unwrap_or(0)
-            .saturating_add(u64::try_from(self.stderr_buf.len()).unwrap_or(0));
+        let io_buf_bytes = u64::try_from(self.console.captured_len()).unwrap_or(0);
         if io_buf_bytes > 0 {
             consumers.push(OomConsumer {
                 pid: 0,

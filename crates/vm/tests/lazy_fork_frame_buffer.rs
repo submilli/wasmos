@@ -17,10 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Console, DYN_BASE, Host, Os, OsConfig, PAGE_SIZE, TargetHeader, VmInputEvent,
-    WasmProg, kernel_block, linux, new_host, push_sleb, push_uleb, start_os, strs, test_runtime,
+    Arg, BaseImage, Console, DYN_BASE, Host, Os, OsConfig, PAGE_SIZE, TargetHeader, WasmProg, kernel_block, linux, new_host, push_sleb, push_uleb, start_os, strs, test_runtime,
 };
-use tokio::sync::mpsc;
 use wasmos_abi::DEFAULT_FORK_FRAME_BUF_BYTES;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_vm::OsOutcome;
@@ -95,7 +93,7 @@ fn emit_wait_zero(p: &mut WasmProg, addr: i64, tmp: u32) {
 fn make_tty_cfg(
     base: BaseImage,
     exe: &str,
-    input: mpsc::UnboundedReceiver<VmInputEvent>,
+    input: wasmos_vm::ConsoleInput,
 ) -> OsConfig {
     OsConfig {
         rootfs: base,
@@ -298,7 +296,7 @@ fn process_start_and_thread_creation_map_no_frame_buffer_until_first_fork() {
     let mut base = BaseImage::new();
     base.insert_file("/bin/lazy_fb", 0o755, p.finish_raw());
     let host = new_host();
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
 
     let (out, budget) = test_runtime().block_on(async {
         let handle = start_os(&host, make_tty_cfg(base, "/bin/lazy_fb", in_rx)).await;
@@ -319,7 +317,7 @@ fn process_start_and_thread_creation_map_no_frame_buffer_until_first_fork() {
                 Some(p1.mm.committed_bytes())
             })
             .await;
-            let _ = in_tx.send(VmInputEvent::Input(b"1\n".to_vec()));
+            let _ = in_tx.try_write(b"1\n");
 
             // Checkpoint 2: 5 live threads (1 main + 4 workers) -> still ZERO ForkFrameBuffer VMAs;
             // committed memory grew by exactly 4 * PAGE_SIZE (4 kernel blocks, no 512 KiB buffers).
@@ -343,7 +341,7 @@ fn process_start_and_thread_creation_map_no_frame_buffer_until_first_fork() {
                 Some(())
             })
             .await;
-            let _ = in_tx.send(VmInputEvent::Input(b"2\n".to_vec()));
+            let _ = in_tx.try_write(b"2\n");
 
             // Checkpoint 3: worker 0 forked -> parent has 1 ForkFrameBuffer VMA (only worker 0),
             // child has 1 ForkFrameBuffer VMA and 1 KernelBlock VMA (all 4 dead siblings dropped).
@@ -391,7 +389,7 @@ fn process_start_and_thread_creation_map_no_frame_buffer_until_first_fork() {
                 Some(())
             })
             .await;
-            let _ = in_tx.send(VmInputEvent::Input(b"3\n".to_vec()));
+            let _ = in_tx.try_write(b"3\n");
 
             // Checkpoint 4: all 4 workers exited -> worker 0's 512 KiB FB and all 4 worker KBs freed.
             wait_until(&obs_os, |os| {
@@ -410,8 +408,8 @@ fn process_start_and_thread_creation_map_no_frame_buffer_until_first_fork() {
                 Some(())
             })
             .await;
-            let _ = in_tx.send(VmInputEvent::Input(b"4\n".to_vec()));
-            let _ = in_tx.send(VmInputEvent::Eof);
+            let _ = in_tx.try_write(b"4\n");
+            in_tx.close();
         });
         let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait failed: {e:?}"));
         obs.await.unwrap_or_else(|e| panic!("observer join: {e}"));

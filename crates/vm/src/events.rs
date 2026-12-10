@@ -7,12 +7,14 @@
 //! - One [`net_wake_task`] per [`Os`] drains asynchronous socket and `FsAsyncQueue` readiness
 //!   notifications from [`wasmos_kernel::event::NetWakeQueue`] through [`Os::lock_kernel`] onto
 //!   per-object wait queues.
-//! - One [`console_event_task`] per [`Os`] (when a host input channel is attached) routes console
-//!   bytes, terminal resizes, EOF, and embedder signals through [`Os::lock_kernel`] onto wait
-//!   queues and signal delivery without occupying or waking any vCPU until work is queued.
-//! - Direct embedder methods on [`Os`] (`send_console_input`, `resize_console`,
-//!   `close_console_input`, `send_signal`, `send_signal_to_pid`, `send_event`) take
-//!   [`Os::lock_kernel`] briefly, update kernel state, wake wait queues, and release the lock.
+//! - One [`console_input_task`] per [`Os`] whose console is a terminal fed by a
+//!   [`crate::ConsoleWriter`] passes what the embedder writes through the line discipline under
+//!   [`Os::lock_kernel`] as it comes, without occupying or waking any vCPU until work is queued.
+//!   Console bytes are a bounded stream (`docs/arch-plan.md` M7-06); a console that is not a
+//!   terminal needs no task, as its readers take the bytes from the stream themselves.
+//! - Direct embedder methods on [`Os`] (`resize_console`, `send_signal`, `send_signal_to_pid`,
+//!   `send_event`) take [`Os::lock_kernel`] briefly, update kernel state, wake wait queues, and
+//!   release the lock. They are events: none of them waits behind console input.
 
 #![forbid(unsafe_code)]
 
@@ -21,7 +23,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use wasmos_kernel::sched::ThreadState;
 use wasmos_kernel::state::KernelState;
@@ -34,9 +36,7 @@ use crate::run_queue::{VcpuTaskGuard, VcpuTracker};
 /// Applies a single host/embedder [`VmInputEvent`] under the per-OS kernel lock.
 pub(crate) fn apply_host_event(kernel: &mut KernelState, ev: VmInputEvent) {
     match ev {
-        VmInputEvent::Input(bytes) => kernel.apply_tty_input(&bytes),
         VmInputEvent::Resize(ws) => kernel.apply_tty_resize(ws),
-        VmInputEvent::Eof => kernel.apply_tty_eof(),
         VmInputEvent::Signal(sig) => {
             let _ = kernel.apply_embedder_signal(sig);
         }
@@ -55,32 +55,11 @@ impl Os {
         Ok(())
     }
 
-    /// Feeds console input bytes through the controlling TTY line discipline under the kernel lock,
-    /// waking any waiters on `tty_wq` and delivering `ISIG` foreground signals (`docs/arch.md` §4.6).
-    pub fn send_console_input(&self, bytes: &[u8]) -> Result<(), KernelBug> {
-        {
-            let mut kernel = self.lock_kernel()?;
-            kernel.apply_tty_input(bytes);
-        }
-        self.sched.notify_if_idle();
-        Ok(())
-    }
-
     /// Updates the controlling TTY window size under the kernel lock and delivers `SIGWINCH` to
     /// the foreground process group if the dimensions changed (`docs/arch.md` §4.6).
     pub fn resize_console(&self, winsize: WinSize) -> Result<(), KernelBug> {
         let mut kernel = self.lock_kernel()?;
         kernel.apply_tty_resize(winsize);
-        Ok(())
-    }
-
-    /// Marks host console input EOF under the kernel lock and wakes any waiters on `tty_wq`.
-    pub fn close_console_input(&self) -> Result<(), KernelBug> {
-        {
-            let mut kernel = self.lock_kernel()?;
-            kernel.apply_tty_eof();
-        }
-        self.sched.notify_if_idle();
         Ok(())
     }
 
@@ -233,15 +212,14 @@ pub(crate) async fn net_wake_task(os: Arc<Os>) -> Result<(), KernelBug> {
     }
 }
 
-/// Per-OS console and embedder-channel routing task (`docs/arch.md` §4.6; M2-04): receives
-/// [`VmInputEvent`]s from the host channel, batches any immediately available events under one
-/// brief [`Os::lock_kernel`] critical section, and wakes wait queues or target processes.
-pub(crate) async fn console_event_task(
-    os: Arc<Os>,
-    mut rx: mpsc::UnboundedReceiver<VmInputEvent>,
-) -> Result<(), KernelBug> {
+/// Per-OS console input task (`docs/arch.md` §4.6, §5.5; M2-04, M7-06): when the console is a
+/// terminal fed by a [`crate::ConsoleWriter`], passes what the embedder writes through the line
+/// discipline under one brief [`Os::lock_kernel`] critical section as it comes, so `^C` reaches
+/// the foreground group whether or not anything reads, and gives it the end of input once the
+/// writer closes and its bytes are in. The terminal holds a bounded amount; a guest's read
+/// takes the rest in as it frees room.
+pub(crate) async fn console_input_task(os: Arc<Os>, input: Arc<Notify>) -> Result<(), KernelBug> {
     let shutdown = os.sched.shutdown_notify();
-
     loop {
         if os.sched.is_stopped() {
             return Ok(());
@@ -252,52 +230,20 @@ pub(crate) async fn console_event_task(
         if os.sched.is_stopped() {
             return Ok(());
         }
-
-        let first = tokio::select! {
+        let ended = {
+            let mut k = os.lock_kernel()?;
+            k.pump_console_input();
+            k.tty.host_eof
+        };
+        if ended {
+            os.sched.notify_all();
+            return Ok(());
+        }
+        os.sched.notify_if_idle();
+        tokio::select! {
             biased;
             () = shut => return Ok(()),
-            ev = rx.recv() => ev,
-        };
-
-        match first {
-            Some(ev) => {
-                let mut batch = vec![ev];
-                let mut disconnected = false;
-                loop {
-                    match rx.try_recv() {
-                        Ok(next) => batch.push(next),
-                        Err(mpsc::error::TryRecvError::Empty) => break,
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
-                        }
-                    }
-                }
-                {
-                    let mut k = os.lock_kernel()?;
-                    for event in batch {
-                        apply_host_event(&mut k, event);
-                    }
-                    if disconnected {
-                        apply_host_event(&mut k, VmInputEvent::Eof);
-                        os.clear_live_input();
-                    }
-                }
-                if disconnected {
-                    os.sched.notify_all();
-                    return Ok(());
-                }
-                os.sched.notify_if_idle();
-            }
-            None => {
-                {
-                    let mut k = os.lock_kernel()?;
-                    apply_host_event(&mut k, VmInputEvent::Eof);
-                    os.clear_live_input();
-                }
-                os.sched.notify_all();
-                return Ok(());
-            }
+            () = input.notified() => {}
         }
     }
 }
@@ -332,10 +278,10 @@ impl Future for TrackedEventFuture {
 
 fn assert_event_future_send<F: Future<Output = Result<(), KernelBug>> + Send + 'static>(_: &F) {}
 
-const _: fn(Arc<Os>, Arc<VcpuTracker>, mpsc::UnboundedReceiver<VmInputEvent>) = |os, tracker, rx| {
+const _: fn(Arc<Os>, Arc<VcpuTracker>, Arc<Notify>) = |os, tracker, input| {
     let tf = timer_task(Arc::clone(&os));
     let nf = net_wake_task(Arc::clone(&os));
-    let cf = console_event_task(os, rx);
+    let cf = console_input_task(os, input);
     assert_event_future_send(&tf);
     assert_event_future_send(&nf);
     assert_event_future_send(&cf);
@@ -346,7 +292,7 @@ const _: fn(Arc<Os>, Arc<VcpuTracker>, mpsc::UnboundedReceiver<VmInputEvent>) = 
     assert_event_future_send(&tracked);
 };
 
-/// Spawns the per-OS timer task, socket/async-FS wake task, and optional console event task onto
+/// Spawns the per-OS timer task, socket/async-FS wake task, and optional console input task onto
 /// [`crate::Host`]'s worker pool, tracked by `tracker` for deterministic reclamation on exit or
 /// cancellation.
 pub(crate) fn spawn_os_event_tasks(
@@ -369,10 +315,14 @@ pub(crate) fn spawn_os_event_tasks(
         },
         handle,
     );
-    if let Some(rx) = os.take_input_rx() {
+    let tty_input = os
+        .lock_kernel()
+        .ok()
+        .and_then(|k| k.tty.enabled.then(|| k.console.input_notify()).flatten());
+    if let Some(input) = tty_input {
         join_set.spawn_on(
             TrackedEventFuture {
-                inner: Some(Box::pin(console_event_task(Arc::clone(os), rx))),
+                inner: Some(Box::pin(console_input_task(Arc::clone(os), input))),
                 _tracker: tracker.enter(),
             },
             handle,

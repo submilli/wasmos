@@ -276,6 +276,9 @@ impl HostUdpSocket for MemUdpSocket {
     }
 
     fn try_send_to(&self, data: &[u8], to: SocketAddr) -> Result<usize, Errno> {
+        if self.net.take_busy_send() {
+            return Err(Errno::Eagain);
+        }
         self.net.record_datagram(self.at, to, data);
         Ok(data.len())
     }

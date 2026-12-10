@@ -17,7 +17,6 @@ mod support;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
 use wasmos_kernel::vfs::{Gate, HostProbe};
 
 use support::{
@@ -214,8 +213,8 @@ async fn sigcont_cannot_wake_execve_replacement_before_old_vm_map_shared_flush_c
     rootfs.insert_file("/bin/before", 0o755, before_wasm);
     rootfs.insert_file("/bin/driver", 0o755, driver_wasm);
 
-    let (in_tx, in_rx) = mpsc::unbounded_channel();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
+    let (out_tx, mut out_rx) = wasmos_vm::console_output();
     let cfg = OsConfig {
         rootfs,
         mounts: vec![Mount::dir("/mnt", probe.root(), false)],
@@ -223,7 +222,7 @@ async fn sigcont_cannot_wake_execve_replacement_before_old_vm_map_shared_flush_c
         env: strs(&["PATH=/bin"]),
         memory_max: 64 << 20,
         vcpus: 1,
-        console: Console { input: Some(in_rx), output: Some(out_tx), ..Console::default() },
+        console: Console { input: Some(in_rx), stdout: Some(out_tx), ..Console::default() },
         ..OsConfig::default()
     };
 
@@ -232,7 +231,7 @@ async fn sigcont_cannot_wake_execve_replacement_before_old_vm_map_shared_flush_c
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     // Tell driver to deliver `SIGSTOP` + `SIGCONT` to the `execve`-ing child while `gate` is CLOSED!
-    let _ = in_tx.send(wasmos_vm::VmInputEvent::Input(b"G".to_vec()));
+    let _ = in_tx.try_write(b"G");
     let first = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
         .await
         .unwrap_or_else(|_| panic!("driver did not send SIGCONT"))

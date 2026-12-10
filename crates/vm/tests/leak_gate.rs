@@ -23,10 +23,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use support::{
-    Arg, BaseImage, Console, DYN_BASE, DynMod, OsConfig, PAGE_SIZE, TargetHeader, VmInputEvent,
-    WasmProg, kernel_block, linux, new_host, push_uleb, start_os, strs, test_runtime,
+    Arg, BaseImage, Console, DYN_BASE, DynMod, OsConfig, PAGE_SIZE, TargetHeader, WasmProg, kernel_block, linux, new_host, push_uleb, start_os, strs, test_runtime,
 };
-use tokio::sync::mpsc;
 use wasmos_hostmem::host_rss_bytes;
 
 const STATIC_CHILD_EXIT: i32 = 42;
@@ -255,8 +253,8 @@ fn run_leak_gate(
     base.insert_file("/lib/libleak.so", 0o755, dyn_lib);
 
     let host = new_host();
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
+    let (out_tx, mut out_rx) = wasmos_vm::console_output();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/leak_driver"]),
@@ -265,7 +263,7 @@ fn run_leak_gate(
             tty: true,
             raw: true,
             input: Some(in_rx),
-            output: Some(out_tx),
+            stdout: Some(out_tx),
             ..Console::default()
         },
         ..OsConfig::default()
@@ -375,9 +373,9 @@ fn run_leak_gate(
                     );
                     collected.push(sample);
 
-                    let _ = in_tx.send(VmInputEvent::Input(b"k\n".to_vec()));
+                    let _ = in_tx.try_write(b"k\n");
                 }
-                let _ = in_tx.send(VmInputEvent::Eof);
+                in_tx.close();
                 collected
             });
 

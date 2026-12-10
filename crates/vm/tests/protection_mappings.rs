@@ -15,10 +15,9 @@ use std::time::Duration;
 
 use support::{
     Arg, BaseImage, Mount, Console, NetworkConfig, OsConfig, PAGE_SIZE, TargetHeader,
-    VmInputEvent, WasmProg, decode_i64s, linux, new_host, run_wasm, run_wasm_with_env, start_os,
+    WasmProg, decode_i64s, linux, new_host, run_wasm, run_wasm_with_env, start_os,
     strs, test_runtime,
 };
-use tokio::sync::mpsc;
 use wasmos_abi::signal::SIGSEGV;
 use wasmos_vm::Os;
 
@@ -330,7 +329,7 @@ fn only_what_is_mapped_with_access_is_committed_and_munmap_returns_it() {
     let host = new_host();
     let mut base = BaseImage::new();
     base.insert_file("/bin/staged", 0o755, build_staged_wasm());
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/staged"]),
@@ -352,7 +351,7 @@ fn only_what_is_mapped_with_access_is_committed_and_munmap_returns_it() {
             // Pages each later stage holds beyond the image.
             for (stage, extra) in [(2, 64), (3, 0), (4, 0), (5, 16), (6, 16), (7, 0), (8, 32), (9, 0)]
             {
-                let _ = in_tx.send(VmInputEvent::Input(b"n\n".to_vec()));
+                let _ = in_tx.try_write(b"n\n");
                 let (host, mapped) = committed_at_stage(&os, stage).await;
                 let extra_bytes = PAGE_SIZE.saturating_mul(extra);
                 assert_eq!(host, image.saturating_add(extra_bytes), "stage {stage}");
@@ -360,8 +359,8 @@ fn only_what_is_mapped_with_access_is_committed_and_munmap_returns_it() {
                 // keeps it charged until unmapped or dropped with MADV_DONTNEED (M3-05).
                 assert_eq!(mapped, image_mapped.saturating_add(extra_bytes), "stage {stage}");
             }
-            let _ = in_tx.send(VmInputEvent::Input(b"n\n".to_vec()));
-            let _ = in_tx.send(VmInputEvent::Eof);
+            let _ = in_tx.try_write(b"n\n");
+            in_tx.close();
         });
         let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
         observer.await.unwrap_or_else(|e| panic!("observer: {e}"));

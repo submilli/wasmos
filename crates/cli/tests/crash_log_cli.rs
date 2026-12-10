@@ -140,7 +140,8 @@ fn cli_crash_log_modes_print_demangled_traces_for_pid1_and_children() {
         String::from_utf8_lossy(&pid1_off.stderr)
     );
 
-    // 3. Default (`pid1`) with child crash: host stderr stays clean.
+    // 3. Default (`pid1`) with child crash: no crash report on host stderr. The guest's own
+    // standard error is the host's, so the shell's note about its child is there.
     let child_pid1 = run_cli(&[], &["/bin/sh", "-c", "/bin/crasher; echo ok"]);
     assert_eq!(child_pid1.status.code(), Some(0));
     assert!(
@@ -148,10 +149,10 @@ fn cli_crash_log_modes_print_demangled_traces_for_pid1_and_children() {
         "unexpected stdout: {}",
         String::from_utf8_lossy(&child_pid1.stdout)
     );
+    let err_child = String::from_utf8_lossy(&child_pid1.stderr);
     assert!(
-        child_pid1.stderr.is_empty(),
-        "expected no stderr for child crash in pid1 mode, got: {}",
-        String::from_utf8_lossy(&child_pid1.stderr)
+        !err_child.contains("crashed with") && !err_child.contains("cli_demo::boom"),
+        "expected no crash report for child crash in pid1 mode, got: {err_child}"
     );
 
     // 4. `--crash-log=all`: prints child crash trace to host stderr too.

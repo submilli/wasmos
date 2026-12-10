@@ -9,11 +9,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::sync::mpsc;
 use wasmos_abi::Errno;
 use wasmos_abi::wire::IoVec;
 
-use crate::budget::{BudgetedVec, MemoryBudget, SharedBudgetGuard};
+use crate::budget::{MemoryBudget, SharedBudgetGuard};
+use crate::console::ConsoleState;
 use crate::cputime::{ChildExitUsage, ProcessCpuTime, ThreadCpuTime};
 use crate::crash::CrashLog;
 use crate::dylink::{DlopenRequest, PreloadedDsoCache};
@@ -327,11 +327,8 @@ pub struct KernelState {
     pub pipes: BTreeMap<u32, PipeChannel>,
     pub proc_run_queue: VecDeque<i32>,
     pub sched_hook: Option<Arc<dyn VmSchedHook>>,
-    pub stdin_data: Vec<u8>,
-    pub stdin_pos: usize,
-    pub stdout_buf: BudgetedVec,
-    pub stderr_buf: BudgetedVec,
-    pub live_out_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// Standard input, output and error of the main process (`console/`).
+    pub console: ConsoleState,
     pub entropy: Arc<dyn Entropy>,
     pub sig2: SignalsV2,
     pub crashes: CrashLog,

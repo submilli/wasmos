@@ -15,10 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Console, OsConfig, TargetHeader, VmInputEvent, WasmProg, decode_i64s,
+    Arg, BaseImage, Console, OsConfig, TargetHeader, WasmProg, decode_i64s,
     kernel_block, new_host, push_uleb, run_os_blocking, start_os, strs, test_runtime,
 };
-use tokio::sync::mpsc;
 
 const INIT_NONZERO: i64 = 0x1122_3344_5566_7788;
 const MUTATED_NONZERO: i64 = -0x6655_4433_2211_0100;
@@ -133,7 +132,7 @@ fn static_fork_creates_one_new_store_zero_parent_instances_and_preserves_mutated
     let mut base = BaseImage::new();
     base.insert_file("/bin/static_fork", 0o755, p.finish_raw());
     let host = new_host();
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/static_fork"]),
@@ -162,7 +161,7 @@ fn static_fork_creates_one_new_store_zero_parent_instances_and_preserves_mutated
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 };
 
-                let _ = in_tx.send(VmInputEvent::Input(b"1\n".to_vec()));
+                let _ = in_tx.try_write(b"1\n");
                 let child_pid = loop {
                     let state = {
                         let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
@@ -194,7 +193,7 @@ fn static_fork_creates_one_new_store_zero_parent_instances_and_preserves_mutated
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 };
 
-                let _ = in_tx.send(VmInputEvent::Input(b"2\n".to_vec()));
+                let _ = in_tx.try_write(b"2\n");
                 loop {
                     let (zombie, parent_tty) = {
                         let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
@@ -216,8 +215,8 @@ fn static_fork_creates_one_new_store_zero_parent_instances_and_preserves_mutated
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
 
-                let _ = in_tx.send(VmInputEvent::Input(b"3\n".to_vec()));
-                let _ = in_tx.send(VmInputEvent::Eof);
+                let _ = in_tx.try_write(b"3\n");
+                in_tx.close();
             });
 
             let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
@@ -303,7 +302,7 @@ fn static_parent_survives_10050_sequential_forks_without_creating_parent_instanc
 
     let mut base = BaseImage::new();
     base.insert_file("/bin/fork_10k", 0o755, p.finish_raw());
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/fork_10k"]),
@@ -335,8 +334,8 @@ fn static_parent_survives_10050_sequential_forks_without_creating_parent_instanc
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                let _ = in_tx.send(VmInputEvent::Input(b"ok\n".to_vec()));
-                let _ = in_tx.send(VmInputEvent::Eof);
+                let _ = in_tx.try_write(b"ok\n");
+                in_tx.close();
             });
 
             let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));

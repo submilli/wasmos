@@ -12,10 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Console, NetworkConfig, OsConfig, TargetHeader, VmInputEvent, WasmProg,
+    Arg, BaseImage, Console, NetworkConfig, OsConfig, TargetHeader, WasmProg,
     kernel_block, linux, new_host, push_uleb, start_os, strs, test_runtime,
 };
-use tokio::sync::mpsc;
 
 fn build_pipe_blocker_wasm(read_fd: i32, pages: u64) -> Vec<u8> {
     let mut p = WasmProg::new().with_mem_pages(pages);
@@ -129,7 +128,7 @@ fn each_live_process_owns_distinct_store_and_exit_drops_it_immediately_while_zom
     base.insert_file("/bin/parent", 0o755, parent_wasm);
     base.insert_file("/bin/spawn_blocker", 0o755, spawn_blocker);
 
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/parent"]),
@@ -172,7 +171,7 @@ fn each_live_process_owns_distinct_store_and_exit_drops_it_immediately_while_zom
             };
             let _ = s2;
 
-            let _ = in_tx.send(VmInputEvent::Input(b"a\n".to_vec()));
+            let _ = in_tx.try_write(b"a\n");
             let budget_2 = loop {
                 let (pid2_zombie, pid1_waiting) = {
                     let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
@@ -197,7 +196,7 @@ fn each_live_process_owns_distinct_store_and_exit_drops_it_immediately_while_zom
                 tokio::time::sleep(Duration::from_millis(2)).await;
             };
 
-            let _ = in_tx.send(VmInputEvent::Input(b"b\n".to_vec()));
+            let _ = in_tx.try_write(b"b\n");
             loop {
                 let (pid3_zombie, pid1_waiting) = {
                     let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
@@ -220,8 +219,8 @@ fn each_live_process_owns_distinct_store_and_exit_drops_it_immediately_while_zom
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
 
-            let _ = in_tx.send(VmInputEvent::Input(b"c\n".to_vec()));
-            let _ = in_tx.send(VmInputEvent::Eof);
+            let _ = in_tx.try_write(b"c\n");
+            in_tx.close();
         });
 
         let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
@@ -270,7 +269,7 @@ fn execve_builds_new_store_and_drops_old_store_reclaiming_grown_memory() {
     base.insert_file("/bin/grow_before", 0o755, before_wasm);
     base.insert_file("/bin/tiny_after", 0o755, after_wasm);
 
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/grow_before"]),
@@ -299,7 +298,7 @@ fn execve_builds_new_store_and_drops_old_store_reclaiming_grown_memory() {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             };
 
-            let _ = in_tx.send(VmInputEvent::Input(b"x\n".to_vec()));
+            let _ = in_tx.try_write(b"x\n");
             loop {
                 let switched_and_waiting = {
                     let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
@@ -323,8 +322,8 @@ fn execve_builds_new_store_and_drops_old_store_reclaiming_grown_memory() {
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            let _ = in_tx.send(VmInputEvent::Input(b"y\n".to_vec()));
-            let _ = in_tx.send(VmInputEvent::Eof);
+            let _ = in_tx.try_write(b"y\n");
+            in_tx.close();
         });
 
         let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));

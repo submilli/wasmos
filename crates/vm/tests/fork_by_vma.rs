@@ -17,11 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Console, Errno, Host, Os, OsConfig, PAGE_SIZE, TargetHeader, VmInputEvent,
-    WasmProg, decode_i64s, kernel_block, linux, new_host, push_uleb, start_os, strs, test_runtime,
+    Arg, BaseImage, Console, Errno, Host, Os, OsConfig, PAGE_SIZE, TargetHeader, WasmProg, decode_i64s, kernel_block, linux, new_host, push_uleb, start_os, strs, test_runtime,
     wasm_config,
 };
-use tokio::sync::mpsc;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_vm::{OomPolicy, OsOutcome, RunOutput};
 
@@ -409,7 +407,7 @@ fn fork_by_vma_skips_dontfork_and_prot_none_and_copies_sparse_high_address() {
     let mut base = BaseImage::new();
     base.insert_file("/bin/fork_vma_sel", 0o755, p.finish_raw());
     let host = new_host();
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/fork_vma_sel"]),
@@ -463,8 +461,8 @@ fn fork_by_vma_skips_dontfork_and_prot_none_and_copies_sparse_high_address() {
                     }
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
-                let _ = in_tx.send(VmInputEvent::Input(b"go\n".to_vec()));
-                let _ = in_tx.send(VmInputEvent::Eof);
+                let _ = in_tx.try_write(b"go\n");
+                in_tx.close();
             });
             let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
             observer.await.unwrap_or_else(|e| panic!("observer: {e}"));

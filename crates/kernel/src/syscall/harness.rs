@@ -13,7 +13,7 @@ use wasmos_abi::{DEFAULT_TASK_SIZE, Errno, kernel_block};
 use super::seam::{
     SyscallCtx, SyscallOutcome, begin_syscall, run_handler_step, run_import_step, run_syscall_step,
 };
-use crate::budget::{BudgetedVec, DEFAULT_MAX_VMAS_PER_OS, MemoryBudget};
+use crate::budget::{DEFAULT_MAX_VMAS_PER_OS, MemoryBudget};
 use crate::clock::FakeClock;
 use crate::entropy::DeterministicEntropy;
 use crate::event::{NetWakeQueue, WaitQueue};
@@ -106,11 +106,7 @@ impl SyscallHarness {
             pipes: BTreeMap::new(),
             proc_run_queue: VecDeque::new(),
             sched_hook: None,
-            stdin_data: Vec::new(),
-            stdin_pos: 0,
-            stdout_buf: BudgetedVec::new(Arc::clone(&budget)),
-            stderr_buf: BudgetedVec::new(Arc::clone(&budget)),
-            live_out_tx: None,
+            console: crate::console::ConsoleState::captured(&budget, Vec::new()),
             entropy: Arc::new(DeterministicEntropy::new(7)),
             sig2: SignalsV2::default(),
             crashes: crate::crash::CrashLog::new(),

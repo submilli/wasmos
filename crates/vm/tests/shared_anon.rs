@@ -13,12 +13,11 @@ mod unix_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use tokio::sync::mpsc;
     use wasmos_kernel::budget::MemoryBudget;
     use wasmos_vm::{OsOutcome, RunOutput};
 
     use super::support::{
-        Arg, BaseImage, Console, Host, OsConfig, PAGE_SIZE, TargetHeader, VmInputEvent, WasmProg,
+        Arg, BaseImage, Console, Host, OsConfig, PAGE_SIZE, TargetHeader, WasmProg,
         decode_i64s, linux, new_host, push_uleb, start_os, strs, wasm_config,
     };
 
@@ -418,7 +417,7 @@ mod unix_tests {
         let mut base = BaseImage::new();
         base.insert_file("/bin/shm_once", 0o755, p.finish_raw());
         let host = new_host();
-        let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+        let (in_tx, in_rx) = wasmos_vm::console_input();
         let cfg = OsConfig {
             rootfs: base,
             argv: strs(&["/bin/shm_once"]),
@@ -477,8 +476,8 @@ mod unix_tests {
                         }
                         tokio::time::sleep(Duration::from_millis(2)).await;
                     }
-                    let _ = in_tx.send(VmInputEvent::Input(b"go\n".to_vec()));
-                    let _ = in_tx.send(VmInputEvent::Eof);
+                    let _ = in_tx.try_write(b"go\n");
+                    in_tx.close();
                 });
                 let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e}"));
                 observer.await.unwrap_or_else(|e| panic!("observer: {e}"));

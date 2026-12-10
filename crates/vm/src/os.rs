@@ -37,10 +37,11 @@ impl Host {
     /// Creates an [`Os`] on this Host from `config`: its namespace, console and budget, with no
     /// process in it yet (`docs/arch.md` §12.2). [`Os::start`] boots it.
     ///
-    /// Fails with `EINVAL` for a configuration no OS can run with.
+    /// Fails with `EINVAL` for a configuration no OS can run with, such as a memory limit too
+    /// small for the console's streams.
     pub fn create_os(self: &Arc<Self>, config: OsConfig) -> Result<Os, KernelError> {
         config.validate()?;
-        Ok(build_os(self, config))
+        build_os(self, config)
     }
 }
 

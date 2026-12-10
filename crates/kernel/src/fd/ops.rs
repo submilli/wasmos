@@ -227,7 +227,7 @@ impl FdOps for OpenFileKind {
     fn poll_events(&self, kernel: &KernelState) -> u32 {
         match self {
             Self::Tty | Self::CharDev(CharDevice::Tty) => {
-                let mut ev = POLLOUT | EPOLLWRNORM;
+                let mut ev = kernel.console.output_events(false);
                 if kernel.tty.can_read_immediately() {
                     ev |= POLLIN | EPOLLRDNORM;
                 }
@@ -272,8 +272,9 @@ impl FdOps for OpenFileKind {
                 }
                 ev
             }
-            Self::StdoutCapture | Self::StderrCapture => POLLOUT | EPOLLWRNORM,
-            Self::StdinPipe => POLLIN | EPOLLRDNORM,
+            Self::StdoutCapture => kernel.console.output_events(false),
+            Self::StderrCapture => kernel.console.output_events(true),
+            Self::StdinPipe => kernel.console.stdin_events(),
             Self::Socket(sock_id) => kernel.net.poll_socket(*sock_id),
             Self::EventFd(efd_id) => {
                 let mut ev = 0_u32;
@@ -424,7 +425,7 @@ impl FdOps for OpenFileKind {
                         .is_some_and(|dl| kernel.clock.now_instant() >= dl);
                 if ready { 8 } else { 0 }
             }),
-            Self::StdinPipe => Some(kernel.stdin_data.len().saturating_sub(kernel.stdin_pos)),
+            Self::StdinPipe => Some(kernel.console.stdin_readable()),
             Self::Inotify(id) => kernel.inotify.get(*id).map(crate::inotify::Instance::readable_bytes),
             _ => None,
         }

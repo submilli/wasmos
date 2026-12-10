@@ -11,11 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
-    Arg, BaseImage, Console, Errno, NetworkConfig, OsConfig, VmInputEvent, WasmProg, decode_i64s,
+    Arg, BaseImage, Console, Errno, NetworkConfig, OsConfig, WasmProg, decode_i64s,
     linux, new_host, push_section, push_sleb, push_str, push_uleb, run_wasm_with_env, start_os,
     strs, test_runtime,
 };
-use tokio::sync::mpsc;
 use wasmos_abi::ARG_SINGLE_MAX_BYTES;
 use wasmos_abi::signal::{SIG_BLOCK, SIG_SETMASK, SIGUSR1};
 use wasmos_abi::wire::KSigAction;
@@ -211,7 +210,7 @@ fn failed_execve_returns_errno_and_leaves_caller_store_memory_fds_and_signals_in
     base.insert_file("/bin/trap_reloc", 0o755, encode_dylink(&["libtrapreloc.so"], &[(&[], &[])], &[], &[(0, &[0], &[], "_start")]));
     base.insert_file("/bin/huge_oom", 0o755, WasmProg::new().with_mem_pages(400).finish());
 
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/caller"]),
@@ -235,7 +234,7 @@ fn failed_execve_returns_errno_and_leaves_caller_store_memory_fds_and_signals_in
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             };
-            let _ = in_tx.send(VmInputEvent::Input(b"a\n".to_vec()));
+            let _ = in_tx.try_write(b"a\n");
             loop {
                 let (waiting, log_len) = {
                     let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
@@ -250,7 +249,7 @@ fn failed_execve_returns_errno_and_leaves_caller_store_memory_fds_and_signals_in
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            let _ = in_tx.send(VmInputEvent::Input(b"b\n".to_vec()));
+            let _ = in_tx.try_write(b"b\n");
             let log_bytes = loop {
                 let maybe_log = {
                     let k = os.lock_kernel().unwrap_or_else(|e| panic!("{e}"));
@@ -270,8 +269,8 @@ fn failed_execve_returns_errno_and_leaves_caller_store_memory_fds_and_signals_in
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             };
-            let _ = in_tx.send(VmInputEvent::Input(b"c\n".to_vec()));
-            let _ = in_tx.send(VmInputEvent::Eof);
+            let _ = in_tx.try_write(b"c\n");
+            in_tx.close();
             log_bytes
         });
         let res = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("{e:?}"));

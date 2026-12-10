@@ -10,10 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use support::{
-    Arg, BaseImage, Console, LeakCheck, OsConfig, VmInputEvent, WasmProg, new_host, run_os,
+    Arg, BaseImage, Console, LeakCheck, OsConfig, WasmProg, new_host, run_os,
     start_os, strs, test_runtime,
 };
-use tokio::sync::mpsc;
 use wasmos_kernel::clock::{Clock, FakeClock};
 use wasmos_kernel::signal::{SIGCONT, SIGKILL, SIGSTOP};
 use wasmos_vm::VmRunState;
@@ -252,7 +251,7 @@ fn stopped_process_timer_wakes_immediately_when_sigcont_resumes_through_timer_ta
     base.insert_file("/bin/sleeper", 0o755, build_nanosleep_writer(30, 0, b"OK"));
 
     let fake_clock = Arc::new(FakeClock::new(1_800_000_000));
-    let (_in_tx, in_rx) = mpsc::unbounded_channel::<VmInputEvent>();
+    let (_in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(&["/bin/parent"]),

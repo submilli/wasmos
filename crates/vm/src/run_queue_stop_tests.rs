@@ -10,7 +10,6 @@ use wasmos_kernel::sched::ProcRunState;
 use wasmos_kernel::vfs::BaseImage;
 
 use super::{build_min_abi_v2_module, encode_sleb};
-use crate::error::VmInputEvent;
 use crate::host::Host;
 use crate::os_config::{Console, OsConfig};
 
@@ -33,7 +32,7 @@ fn checkin_after_shutdown_all_hands_the_vm_back_so_the_os_drops() {
     let mut base = BaseImage::new();
     base.insert_file("/bin/r", 0o755, wasm);
     let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("{e}")));
-    let (_in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel::<VmInputEvent>();
+    let (_in_tx, in_rx) = wasmos_kernel::console::console_input();
     let cfg = OsConfig {
         rootfs: base,
         argv: vec!["/bin/r".to_string()],

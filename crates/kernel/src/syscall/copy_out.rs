@@ -127,8 +127,12 @@ pub(super) fn write_out(ctx: &mut SyscallCtx<'_>, plan: &Plan, bytes: &[u8]) -> 
         OpenFileKind::StdoutCapture | OpenFileKind::StderrCapture | OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => {
             let is_err = matches!(plan.dst.kind, OpenFileKind::StderrCapture);
             let tty = matches!(plan.dst.kind, OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty));
-            match ctx.kernel.emit_live_output(bytes, is_err, tty) {
-                Ok(()) => commit(ctx, plan, len, None),
+            match ctx.kernel.console_write(is_err, tty, bytes) {
+                Ok(0) => {
+                    let wq = plan.dst.wq.clone();
+                    wait_or_eagain(ctx, plan, &wq)
+                }
+                Ok(n) => commit(ctx, plan, n, None),
                 Err(e) => finish(ctx, Err(e)),
             }
         }
