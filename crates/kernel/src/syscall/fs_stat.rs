@@ -184,6 +184,44 @@ pub fn sys_fsync(_ctx: &SyscallCtx<'_>, _fd: i32) -> SyscallOutcome {
     SyscallOutcome::ok(0)
 }
 
+fn check_advisory_file_fd(ctx: &SyscallCtx<'_>, fd: i32) -> Result<(), Errno> {
+    let proc = ctx.kernel.active_proc()?;
+    let entry = proc.fds.get(&fd).ok_or(Errno::Ebadf)?;
+    let ofd = ctx.kernel.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
+    match ofd.kind {
+        OpenFileKind::PipeRead(_) | OpenFileKind::PipeWrite(_) | OpenFileKind::PipeRdWr(_) | OpenFileKind::Socket(_) => {
+            Err(Errno::Espipe)
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn sys_sync_file_range(
+    ctx: &SyscallCtx<'_>,
+    fd: i32,
+    offset: i64,
+    nbytes: i64,
+    flags: u32,
+) -> SyscallOutcome {
+    if offset < 0 || nbytes < 0 || (flags & !0x7) != 0 {
+        return SyscallOutcome::err(Errno::Einval);
+    }
+    check_advisory_file_fd(ctx, fd).map(|()| 0).into()
+}
+
+pub fn sys_fadvise64(
+    ctx: &SyscallCtx<'_>,
+    fd: i32,
+    _offset: i64,
+    len: i64,
+    advice: i32,
+) -> SyscallOutcome {
+    if len < 0 || !(0..=5).contains(&advice) {
+        return SyscallOutcome::err(Errno::Einval);
+    }
+    check_advisory_file_fd(ctx, fd).map(|()| 0).into()
+}
+
 fn validate_utimens_nsec(nsec: i64) -> Result<(), Errno> {
     if nsec == UTIME_NOW || nsec == UTIME_OMIT || (0..1_000_000_000).contains(&nsec) {
         Ok(())

@@ -327,7 +327,9 @@ pub(super) struct InStoreRegistry {
     next_ephemeral_port: u16,
     unix_listeners: BTreeMap<GuestSockAddr, u64>,
     unix_dgrams: BTreeMap<GuestSockAddr, Arc<Mutex<InStoreDgramQueue>>>,
-    inet_tcp_listeners: BTreeMap<u16, u64>,
+    inet4_tcp_listeners: BTreeMap<u16, u64>,
+    /// IPv6 TCP listeners keyed by port: `(sock_id, ipv6_v6only)`.
+    inet6_tcp_listeners: BTreeMap<u16, (u64, bool)>,
     inet_udp_sockets: BTreeMap<u16, Arc<Mutex<InStoreDgramQueue>>>,
 }
 
@@ -337,7 +339,8 @@ impl InStoreRegistry {
             next_ephemeral_port: EPHEMERAL_PORT_FIRST,
             unix_listeners: BTreeMap::new(),
             unix_dgrams: BTreeMap::new(),
-            inet_tcp_listeners: BTreeMap::new(),
+            inet4_tcp_listeners: BTreeMap::new(),
+            inet6_tcp_listeners: BTreeMap::new(),
             inet_udp_sockets: BTreeMap::new(),
         }
     }
@@ -346,42 +349,50 @@ impl InStoreRegistry {
         for _ in 0..16_000 {
             let p = self.next_ephemeral_port;
             self.next_ephemeral_port = if p >= EPHEMERAL_PORT_LAST { EPHEMERAL_PORT_FIRST } else { p.saturating_add(1) };
-            if !self.inet_tcp_listeners.contains_key(&p) && !self.inet_udp_sockets.contains_key(&p) {
+            if !self.inet4_tcp_listeners.contains_key(&p)
+                && !self.inet6_tcp_listeners.contains_key(&p)
+                && !self.inet_udp_sockets.contains_key(&p)
+            {
                 return p;
             }
         }
         55_000
     }
 
+    fn tcp_port_conflicts(&self, port: u16, is_v6: bool, v6only: bool) -> bool {
+        if is_v6 {
+            self.inet6_tcp_listeners.contains_key(&port)
+                || (!v6only && self.inet4_tcp_listeners.contains_key(&port))
+        } else {
+            self.inet4_tcp_listeners.contains_key(&port)
+                || matches!(self.inet6_tcp_listeners.get(&port), Some(&(_, false)))
+        }
+    }
+
     pub(super) fn bind_stream_addr(
         &mut self,
         dom: u16,
+        ipv6_v6only: bool,
         addr: GuestSockAddr,
     ) -> Result<(Option<GuestSockAddr>, Option<String>), Errno> {
         match addr {
             GuestSockAddr::UnixUnnamed => Ok((None, None)),
             GuestSockAddr::Netlink { .. } => Err(Errno::Eafnosupport),
             GuestSockAddr::UnixPath(ref p) => {
-                if dom != AF_UNIX {
-                    return Err(Errno::Einval);
-                }
+                if dom != AF_UNIX { return Err(Errno::Einval); }
                 let vfs = p.clone();
                 Ok((Some(addr), Some(vfs)))
             }
             GuestSockAddr::UnixAbstract(_) => {
-                if dom != AF_UNIX {
-                    return Err(Errno::Einval);
-                }
+                if dom != AF_UNIX { return Err(Errno::Einval); }
                 self.check_unix_abstract_free(&addr)?;
                 Ok((Some(addr), None))
             }
             GuestSockAddr::Inet(mut sa) => {
-                if !matches!(dom, AF_INET | AF_INET6) {
-                    return Err(Errno::Einval);
-                }
+                if !matches!(dom, AF_INET | AF_INET6) { return Err(Errno::Einval); }
                 if sa.port() == 0 {
                     sa.set_port(self.alloc_ephemeral_port());
-                } else if self.inet_tcp_listeners.contains_key(&sa.port()) {
+                } else if self.tcp_port_conflicts(sa.port(), sa.is_ipv6(), dom == AF_INET6 && ipv6_v6only) {
                     return Err(Errno::Eaddrinuse);
                 }
                 Ok((Some(GuestSockAddr::Inet(sa)), None))
@@ -405,18 +416,19 @@ impl InStoreRegistry {
     }
 
     pub(super) fn register_unix_listener(&mut self, addr: GuestSockAddr, sock_id: u64) -> Result<(), Errno> {
-        if self.unix_listeners.contains_key(&addr) {
-            return Err(Errno::Eaddrinuse);
-        }
+        if self.unix_listeners.contains_key(&addr) { return Err(Errno::Eaddrinuse); }
         self.unix_listeners.insert(addr, sock_id);
         Ok(())
     }
 
-    pub(super) fn register_inet_listener(&mut self, port: u16, sock_id: u64) -> Result<(), Errno> {
-        if self.inet_tcp_listeners.contains_key(&port) {
-            return Err(Errno::Eaddrinuse);
+    pub(super) fn register_inet_listener(&mut self, sa: SocketAddr, v6only: bool, sock_id: u64) -> Result<(), Errno> {
+        let port = sa.port();
+        if self.tcp_port_conflicts(port, sa.is_ipv6(), v6only) { return Err(Errno::Eaddrinuse); }
+        if sa.is_ipv6() {
+            self.inet6_tcp_listeners.insert(port, (sock_id, v6only));
+        } else {
+            self.inet4_tcp_listeners.insert(port, sock_id);
         }
-        self.inet_tcp_listeners.insert(port, sock_id);
         Ok(())
     }
 
@@ -424,8 +436,15 @@ impl InStoreRegistry {
         self.unix_listeners.get(addr).copied()
     }
 
-    pub(super) fn inet_listener(&self, port: u16) -> Option<u64> {
-        self.inet_tcp_listeners.get(&port).copied()
+    pub(super) fn inet_listener(&self, sa: SocketAddr) -> Option<u64> {
+        let port = sa.port();
+        if sa.is_ipv6() {
+            self.inet6_tcp_listeners.get(&port).map(|&(id, _)| id)
+        } else {
+            self.inet4_tcp_listeners.get(&port).copied().or_else(|| {
+                self.inet6_tcp_listeners.get(&port).and_then(|&(id, v6only)| (!v6only).then_some(id))
+            })
+        }
     }
 
     pub(super) fn send_unix_dgram(&self, budget: &Arc<MemoryBudget>, target: &GuestSockAddr, sender: GuestSockAddr, data: &[u8], rights_ofds: Vec<u64>) -> Result<Option<usize>, Errno> {
@@ -455,8 +474,12 @@ impl InStoreRegistry {
             }
             GuestSockAddr::Inet(sa) => {
                 let p = sa.port();
-                if self.inet_tcp_listeners.get(&p) == Some(&sock_id) {
-                    self.inet_tcp_listeners.remove(&p);
+                if sa.is_ipv6() {
+                    if self.inet6_tcp_listeners.get(&p).map(|&(id, _)| id) == Some(sock_id) {
+                        self.inet6_tcp_listeners.remove(&p);
+                    }
+                } else if self.inet4_tcp_listeners.get(&p) == Some(&sock_id) {
+                    self.inet4_tcp_listeners.remove(&p);
                 }
                 if sock_type == SOCK_DGRAM {
                     self.inet_udp_sockets.remove(&p);

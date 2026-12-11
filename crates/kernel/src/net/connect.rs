@@ -51,7 +51,7 @@ impl NetSubsystem {
     }
 
     pub fn listen_socket(&mut self, sock_id: u64, backlog: i32) -> Result<(), Errno> {
-        let (dom, bound_opt, listener_wq) = {
+        let (dom, ipv6_v6only, bound_opt, listener_wq) = {
             let s = self.sockets.get(&sock_id).ok_or(Errno::Ebadf)?;
             if !matches!(s.sock_type, SOCK_STREAM | SOCK_SEQPACKET) {
                 return Err(Errno::Eopnotsupp);
@@ -60,7 +60,7 @@ impl NetSubsystem {
                 ls.queue.set_backlog(backlog);
                 return Ok(());
             }
-            (s.domain, s.bound_addr.clone(), s.wq.clone())
+            (s.domain, s.ipv6_v6only, s.bound_addr.clone(), s.wq.clone())
         };
 
         let bound = match bound_opt {
@@ -84,7 +84,8 @@ impl NetSubsystem {
                 self.in_store.register_unix_listener(bound, sock_id)?;
             }
             GuestSockAddr::Inet(sa) => {
-                let (host_binds, ask_policy) = self.config.tcp_host_binds(*sa);
+                let v6only = dom == AF_INET6 && ipv6_v6only;
+                let (host_binds, ask_policy) = self.config.tcp_host_binds(*sa, v6only);
                 for at in host_binds {
                     if ask_policy && !self.allows(NetDirection::Inbound, NetProto::Tcp, at) {
                         return Err(Errno::Eacces);
@@ -100,7 +101,7 @@ impl NetSubsystem {
                         &self.tasks,
                     )?);
                 }
-                self.in_store.register_inet_listener(sa.port(), sock_id)?;
+                self.in_store.register_inet_listener(*sa, v6only, sock_id)?;
             }
             GuestSockAddr::UnixUnnamed | GuestSockAddr::Netlink { .. } => return Err(Errno::Einval),
         }
@@ -244,7 +245,7 @@ impl NetSubsystem {
                 }
                 let sa = normalize_dual_stack_target(*raw_sa, ipv6_v6only);
                 if self.config.stays_in_os(sa) {
-                    let listener_id = self.in_store.inet_listener(sa.port()).ok_or(Errno::Econnrefused)?;
+                    let listener_id = self.in_store.inet_listener(sa).ok_or(Errno::Econnrefused)?;
                     let client_sa =
                         GuestSockAddr::Inet(SocketAddr::new(sa.ip(), self.in_store.alloc_ephemeral_port()));
                     let server_sa = GuestSockAddr::Inet(sa);

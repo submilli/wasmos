@@ -44,8 +44,8 @@ pub use self::openat2::sys_openat2;
 pub use self::rename::{sys_renameat, sys_renameat2};
 pub use self::getdents::sys_getdents64;
 pub use self::stat::{
-    sys_fstat, sys_fsync, sys_newfstatat, sys_readlinkat, sys_statfs, sys_statx,
-    sys_sync, sys_utimensat,
+    sys_fadvise64, sys_fstat, sys_fsync, sys_newfstatat, sys_readlinkat, sys_statfs, sys_statx,
+    sys_sync, sys_sync_file_range, sys_utimensat,
 };
 
 use wasmos_abi::Errno;

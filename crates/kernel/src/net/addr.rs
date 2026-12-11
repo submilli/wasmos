@@ -118,7 +118,7 @@ impl NetworkConfig {
     /// allow each: in the host's namespace `sa` itself, which it does; in the OS's own the
     /// addresses published for `sa`'s port.
     #[must_use]
-    pub(super) fn tcp_host_binds(&self, sa: SocketAddr) -> (Vec<SocketAddr>, bool) {
+    pub(super) fn tcp_host_binds(&self, sa: SocketAddr, ipv6_v6only: bool) -> (Vec<SocketAddr>, bool) {
         let mut out = Vec::new();
         if self.namespace == NetNamespace::Host {
             out.push(sa);
@@ -128,7 +128,14 @@ impl NetworkConfig {
             let guest_port = sa.port();
             for pm in &self.published_ports {
                 if !pm.udp && pm.guest_port == guest_port {
-                    out.push(SocketAddr::new(pm.host_ip, pm.host_port));
+                    let family_matches = match (sa.is_ipv6(), pm.host_ip.is_ipv6()) {
+                        (false, false) | (true, true) => true,
+                        (true, false) => !ipv6_v6only,
+                        (false, true) => false,
+                    };
+                    if family_matches {
+                        out.push(SocketAddr::new(pm.host_ip, pm.host_port));
+                    }
                 }
             }
         }

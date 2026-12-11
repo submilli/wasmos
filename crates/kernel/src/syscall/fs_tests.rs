@@ -270,3 +270,27 @@ fn fallocate_grows_a_file_and_refuses_what_it_cannot_do() {
     let wfd = h.mem.read_i32(pair.saturating_add(4)).unwrap_or(-1);
     assert_eq!(h.call(|c| sys_fallocate(c, wfd, 0, 0, 10)), SyscallOutcome::err(Errno::Espipe));
 }
+
+#[test]
+fn sync_file_range_and_fadvise64_validate_fd_and_arguments() {
+    let mut h = SyscallHarness::new();
+    let file_p = h.alloc_cstr("/advisory");
+    assert_eq!(h.call(|c| sys_openat(c, AT_FDCWD, file_p, O_CREAT | O_RDWR, 0o600)), SyscallOutcome::ok(3));
+
+    assert_eq!(h.call(|c| sys_sync_file_range(c, 3, 0, 4096, 2)), SyscallOutcome::ok(0));
+    assert_eq!(h.call(|c| sys_sync_file_range(c, 3, -1, 4096, 2)), SyscallOutcome::err(Errno::Einval));
+    assert_eq!(h.call(|c| sys_sync_file_range(c, 3, 0, -1, 2)), SyscallOutcome::err(Errno::Einval));
+    assert_eq!(h.call(|c| sys_sync_file_range(c, 3, 0, 4096, 0x10)), SyscallOutcome::err(Errno::Einval));
+    assert_eq!(h.call(|c| sys_sync_file_range(c, 99, 0, 4096, 2)), SyscallOutcome::err(Errno::Ebadf));
+
+    assert_eq!(h.call(|c| sys_fadvise64(c, 3, 0, 4096, 4)), SyscallOutcome::ok(0));
+    assert_eq!(h.call(|c| sys_fadvise64(c, 3, 0, -1, 0)), SyscallOutcome::err(Errno::Einval));
+    assert_eq!(h.call(|c| sys_fadvise64(c, 3, 0, 0, 99)), SyscallOutcome::err(Errno::Einval));
+    assert_eq!(h.call(|c| sys_fadvise64(c, 99, 0, 0, 0)), SyscallOutcome::err(Errno::Ebadf));
+
+    let pair = h.alloc(8);
+    assert_eq!(h.call(|c| crate::syscall::io::sys_pipe2(c, pair, 0)), SyscallOutcome::ok(0));
+    let wfd = h.mem.read_i32(pair.saturating_add(4)).unwrap_or(-1);
+    assert_eq!(h.call(|c| sys_sync_file_range(c, wfd, 0, 0, 2)), SyscallOutcome::err(Errno::Espipe));
+    assert_eq!(h.call(|c| sys_fadvise64(c, wfd, 0, 0, 0)), SyscallOutcome::err(Errno::Espipe));
+}

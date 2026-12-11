@@ -118,6 +118,8 @@ const FS_IO_POLL_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::SYNC, |c, _| fs::sys_sync(c)),
     (nr::FSYNC, |c, a| fs::sys_fsync(c, arg_i32(a, 0))),
     (nr::FDATASYNC, |c, a| fs::sys_fsync(c, arg_i32(a, 0))),
+    (nr::SYNC_FILE_RANGE, |c, a| fs::sys_sync_file_range(c, arg_i32(a, 0), arg_i64(a, 1), arg_i64(a, 2), u32::from_ne_bytes(arg_i32(a, 3).to_ne_bytes()))),
+    (nr::FADVISE64, |c, a| fs::sys_fadvise64(c, arg_i32(a, 0), arg_i64(a, 1), arg_i64(a, 2), arg_i32(a, 3))),
     (nr::TIMERFD_CREATE, |c, a| timerfd::sys_timerfd_create(c, arg_i32(a, 0), arg_i32(a, 1))),
     (nr::TIMERFD_SETTIME, |c, a| timerfd::sys_timerfd_settime(c, arg_i32(a, 0), arg_i32(a, 1), arg_u64(a, 2), arg_u64(a, 3))),
     (nr::TIMERFD_GETTIME, |c, a| timerfd::sys_timerfd_gettime(c, arg_i32(a, 0), arg_u64(a, 1))),

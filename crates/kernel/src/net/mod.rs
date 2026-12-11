@@ -259,7 +259,7 @@ impl NetSubsystem {
                 let mut env = DgramEnv { in_store: &mut self.in_store, budget: &self.budget, config: &self.config, host_net: self.host_net.as_ref(), tasks: &self.tasks };
                 dg.bind(s.domain, addr, &s.wq, &mut env)?
             }
-            _ => self.in_store.bind_stream_addr(s.domain, addr)?,
+            _ => self.in_store.bind_stream_addr(s.domain, s.ipv6_v6only, addr)?,
         };
         if bound.is_some() {
             s.bound_addr = bound;
