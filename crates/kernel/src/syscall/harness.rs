@@ -111,6 +111,7 @@ impl SyscallHarness {
             sig2: SignalsV2::default(),
             crashes: crate::crash::CrashLog::new(),
             fork_refusals: crate::fork_policy::ForkRefusalLog::new(),
+            uts: crate::uts::Uts::default(),
         };
 
         let in_ofd = stdio_ofd(&mut kernel, OpenFileKind::StdinPipe, 0);

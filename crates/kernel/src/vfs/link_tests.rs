@@ -2,7 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 
 use wasmos_abi::Errno;
 
@@ -10,22 +9,7 @@ use super::{BaseImage, MemHostFs, ProcView, Vfs};
 use crate::budget::MemoryBudget;
 
 fn empty_proc_view() -> ProcView {
-    ProcView {
-        current_pid: 1,
-        current_tid: 1,
-        mounts: Default::default(),
-        vcpu_count: 1,
-        procs: BTreeMap::new(),
-        uptime_ticks: 0,
-        boot_time_secs: 0,
-        mem_total_bytes: 4 << 20,
-        mem_used_bytes: 0,
-        mem_oom_count: 0,
-        mem_oom_kill_count: 0,
-        pids_max: crate::state::DEFAULT_PIDS_MAX,
-        pids_current: 1,
-        pids_max_events: 0,
-    }
+    ProcView::idle(1, 4 << 20, crate::state::DEFAULT_PIDS_MAX)
 }
 
 #[test]

@@ -1,6 +1,6 @@
-//! Isolated synthetic `/sys` (`SysFs`) filesystem exposing read-only cgroup v2 (`cpu.max`)
-//! and CPU topology (`/sys/devices/system/cpu`) consistent with the OS vCPU count
-//! (`docs/arch.md` §4.9; `docs/arch-plan.md` M2-08).
+//! Isolated synthetic `/sys` (`SysFs`) filesystem: the OS's cgroup (`cgroup.rs`) and the CPU
+//! topology (`/sys/devices/system/cpu`), both from the OS's configuration (`docs/arch.md` §4.9,
+//! §12.7; `docs/arch-plan.md` M2-08, M7-09).
 
 #![forbid(unsafe_code)]
 
@@ -8,38 +8,14 @@ use wasmos_abi::Errno;
 use wasmos_abi::linux::{DT_DIR, DT_REG, S_IFDIR, S_IFLNK, S_IFREG};
 use wasmos_abi::wire::{DirEntry, KStat};
 
+use super::cgroup;
 use super::dev_proc::{ProcNode, ProcView};
 use super::path::{hash_ino, read_slice_at};
 
 const DEFAULT_MTIME: i64 = 1_700_000_000;
 
-/// Standard Linux cgroup v2 `cpu.max` period in microseconds (100 ms).
-pub const CPU_MAX_PERIOD_US: u64 = 100_000;
-
 fn de(ino: u64, dtype: u8, name: impl Into<String>) -> DirEntry {
     DirEntry { ino, dtype, name: name.into() }
-}
-
-fn format_cpu_range(vcpu_count: usize) -> Vec<u8> {
-    let nr = vcpu_count.max(1);
-    if nr == 1 {
-        b"0\n".to_vec()
-    } else {
-        format!("0-{}\n", nr.saturating_sub(1)).into_bytes()
-    }
-}
-
-fn format_cpu_max(vcpu_count: usize) -> Vec<u8> {
-    let nr = u64::try_from(vcpu_count.max(1)).unwrap_or(1);
-    let quota = nr.saturating_mul(CPU_MAX_PERIOD_US);
-    format!("{quota} {CPU_MAX_PERIOD_US}\n").into_bytes()
-}
-
-fn format_memory_events(oom: u64, oom_kill: u64) -> Vec<u8> {
-    format!(
-        "low 0\nhigh 0\nmax {oom}\noom {oom}\noom_kill {oom_kill}\noom_group_kill {oom_kill}\n"
-    )
-    .into_bytes()
 }
 
 fn parse_cpu_dir_index(name: &str, nr_cpus: usize) -> Option<usize> {
@@ -48,7 +24,7 @@ fn parse_cpu_dir_index(name: &str, nr_cpus: usize) -> Option<usize> {
     (idx < nr_cpus && idx.to_string() == digits).then_some(idx)
 }
 
-/// Read-only synthetic `/sys` filesystem (`cgroup2` `cpu.max` and `/sys/devices/system/cpu`).
+/// Read-only synthetic `/sys` filesystem (`/sys/fs/cgroup` and `/sys/devices/system/cpu`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SysFs;
 
@@ -59,6 +35,9 @@ impl SysFs {
     }
 
     pub fn lookup(norm_path: &str, view: &ProcView) -> Result<ProcNode, Errno> {
+        if let Some(node) = cgroup::lookup(norm_path, view) {
+            return Ok(node);
+        }
         let nr = view.vcpu_count.max(1);
         match norm_path {
             "/sys" => Ok(ProcNode::Dir(vec![
@@ -72,39 +51,6 @@ impl SysFs {
                 de(hash_ino("/sys"), DT_DIR, ".."),
                 de(hash_ino("/sys/fs/cgroup"), DT_DIR, "cgroup"),
             ])),
-            "/sys/fs/cgroup" => Ok(ProcNode::Dir(vec![
-                de(hash_ino("/sys/fs/cgroup"), DT_DIR, "."),
-                de(hash_ino("/sys/fs"), DT_DIR, ".."),
-                de(hash_ino("/sys/fs/cgroup/cgroup.controllers"), DT_REG, "cgroup.controllers"),
-                de(hash_ino("/sys/fs/cgroup/cpu.max"), DT_REG, "cpu.max"),
-                de(hash_ino("/sys/fs/cgroup/memory.max"), DT_REG, "memory.max"),
-                de(hash_ino("/sys/fs/cgroup/memory.current"), DT_REG, "memory.current"),
-                de(hash_ino("/sys/fs/cgroup/memory.events"), DT_REG, "memory.events"),
-                de(hash_ino("/sys/fs/cgroup/pids.max"), DT_REG, "pids.max"),
-                de(hash_ino("/sys/fs/cgroup/pids.current"), DT_REG, "pids.current"),
-                de(hash_ino("/sys/fs/cgroup/pids.events"), DT_REG, "pids.events"),
-            ])),
-            "/sys/fs/cgroup/cgroup.controllers" => Ok(ProcNode::File(b"cpu memory pids\n".to_vec())),
-            "/sys/fs/cgroup/cpu.max" => Ok(ProcNode::File(format_cpu_max(nr))),
-            "/sys/fs/cgroup/memory.max" => {
-                Ok(ProcNode::File(format!("{}\n", view.mem_total_bytes).into_bytes()))
-            }
-            "/sys/fs/cgroup/memory.current" => {
-                Ok(ProcNode::File(format!("{}\n", view.mem_used_bytes).into_bytes()))
-            }
-            "/sys/fs/cgroup/memory.events" => Ok(ProcNode::File(format_memory_events(
-                view.mem_oom_count,
-                view.mem_oom_kill_count,
-            ))),
-            "/sys/fs/cgroup/pids.max" => {
-                Ok(ProcNode::File(format!("{}\n", view.pids_max).into_bytes()))
-            }
-            "/sys/fs/cgroup/pids.current" => {
-                Ok(ProcNode::File(format!("{}\n", view.pids_current).into_bytes()))
-            }
-            "/sys/fs/cgroup/pids.events" => {
-                Ok(ProcNode::File(format!("max {}\n", view.pids_max_events).into_bytes()))
-            }
             "/sys/devices" => Ok(ProcNode::Dir(vec![
                 de(hash_ino("/sys/devices"), DT_DIR, "."),
                 de(hash_ino("/sys"), DT_DIR, ".."),
@@ -131,7 +77,7 @@ impl SysFs {
             }
             "/sys/devices/system/cpu/online"
             | "/sys/devices/system/cpu/possible"
-            | "/sys/devices/system/cpu/present" => Ok(ProcNode::File(format_cpu_range(nr))),
+            | "/sys/devices/system/cpu/present" => Ok(ProcNode::File(cgroup::cpu_list(nr).into_bytes())),
             _ => {
                 let rest = norm_path
                     .strip_prefix("/sys/devices/system/cpu/")
@@ -207,29 +153,12 @@ impl SysFs {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
     use crate::budget::MemoryBudget;
     use crate::vfs::{BaseImage, Vfs};
 
     fn view_with_cpus(vcpu_count: usize) -> ProcView {
-        ProcView {
-            current_pid: 1,
-            current_tid: 1,
-            mounts: Default::default(),
-            vcpu_count,
-            mem_total_bytes: 64 << 20,
-            mem_used_bytes: 0,
-            mem_oom_count: 0,
-            mem_oom_kill_count: 0,
-            pids_max: crate::state::DEFAULT_PIDS_MAX,
-            pids_current: 1,
-            pids_max_events: 0,
-            uptime_ticks: 0,
-            boot_time_secs: 0,
-            procs: BTreeMap::new(),
-        }
+        ProcView::idle(vcpu_count, 64 << 20, crate::state::DEFAULT_PIDS_MAX)
     }
 
     #[test]
@@ -239,7 +168,7 @@ mod tests {
         assert_eq!(vfs.read_all("/sys/fs/cgroup/cpu.max", &v1), Ok(b"100000 100000\n".to_vec()));
         assert_eq!(
             vfs.read_all("/sys/fs/cgroup/cgroup.controllers", &v1),
-            Ok(b"cpu memory pids\n".to_vec())
+            Ok(b"cpuset cpu memory pids\n".to_vec())
         );
         assert_eq!(vfs.read_all("/sys/fs/cgroup/pids.max", &v1), Ok(b"4096\n".to_vec()));
         assert_eq!(vfs.read_all("/sys/fs/cgroup/pids.current", &v1), Ok(b"1\n".to_vec()));

@@ -92,22 +92,7 @@ fn resolve(
 impl Os {
     /// A `/proc` view of an OS with no process yet, for finding the main executable.
     fn boot_view(&self) -> ProcView {
-        ProcView {
-            current_pid: 1,
-            current_tid: 1,
-            mounts: Default::default(),
-            vcpu_count: self.vcpu_count().max(1),
-            mem_total_bytes: self.budget.limit(),
-            mem_used_bytes: 0,
-            mem_oom_count: 0,
-            mem_oom_kill_count: 0,
-            pids_max: self.pids_max(),
-            pids_current: 1,
-            pids_max_events: 0,
-            uptime_ticks: 0,
-            boot_time_secs: 0,
-            procs: BTreeMap::new(),
-        }
+        ProcView::idle(self.vcpu_count().max(1), self.budget.limit(), self.pids_max())
     }
 
     /// Opens the host mounts, adds them to the namespace and finds the command. Host mounts

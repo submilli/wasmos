@@ -2,6 +2,11 @@
 
 #![forbid(unsafe_code)]
 #![deny(clippy::await_holding_lock)]
+// No authority of the host: no host file, socket, process, environment, time or standard stream
+// but through the capabilities the embedder gives (`clippy.toml` beside `Cargo.toml` lists what
+// is banned; `docs/arch.md` §5.1). Tests may make a host file to map, or time themselves.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types, clippy::disallowed_macros))]
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_types, clippy::disallowed_macros))]
 
 pub mod budget;
 mod budgeted_vec;
@@ -31,4 +36,5 @@ pub mod sync;
 pub mod syscall;
 pub mod timers;
 pub mod tty;
+pub mod uts;
 pub mod vfs;

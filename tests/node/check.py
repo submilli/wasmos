@@ -4,7 +4,8 @@
 Pulls the image with `wasmos pull`, then runs `node --version` and `demo.mjs`, which reads a
 file from the host, starts a child process and makes an HTTP request over loopback with
 `fetch()` (whose HTTP parser is WebAssembly). Each step compares the output with what Linux
-prints.
+prints. Last, `limits.mjs` runs in an OS of 3 vCPUs and 2 GiB named `node-box`, and must see
+those, as Node in a container sees its cgroup's (`docs/arch-plan.md` M7-09).
 
     python3 tests/node/check.py --wasmos target/release/wasmos --image ghcr.io/wasmos-pkgs/wasmos-node:v2-26.14.0
 
@@ -32,6 +33,18 @@ DEMO_OUTPUT = (
     'http: 200 "hello GET /ping"\n'
 )
 
+# What Node reads from the OS's cgroup and `/proc` (libuv: `uv_available_parallelism`,
+# `uv_get_constrained_memory`, `uv_get_total_memory`), under `LIMITS`.
+LIMITS = ["--cpus", "3", "-m", "2g", "--hostname", "node-box"]
+LIMITS_OUTPUT = (
+    "availableParallelism 3\n"
+    "cpus 3\n"
+    "constrainedMemory 2147483648\n"
+    "totalmem 2147483648\n"
+    "hostname node-box\n"
+    "heap within the limit true\n"
+)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -52,15 +65,19 @@ def main() -> int:
     work = pathlib.Path(tempfile.mkdtemp(prefix="wasmos-node-"))
     try:
         shutil.copy(HERE / "demo.mjs", work / "demo.mjs")
+        shutil.copy(HERE / "limits.mjs", work / "limits.mjs")
         (work / "input.txt").write_text(INPUT, encoding="utf-8")
-        run = wasmos + ["run", "--rm", "--network", "none", "-m", args.memory, "-v", f"{work}:/work", "-w", "/work"]
+        common = ["-v", f"{work}:/work", "-w", "/work"]
         if args.cache_dir:
-            run += ["--cache-dir", str(args.cache_dir.resolve())]
-        run.append(args.image)
+            common += ["--cache-dir", str(args.cache_dir.resolve())]
+        common.append(args.image)
+        run = wasmos + ["run", "--rm", "--network", "none", "-m", args.memory] + common
+        limited = wasmos + ["run", "--rm", "--network", "none"] + LIMITS + common
 
         failed = 0
         failed += step("node --version", run + ["/usr/bin/node", "--version"], f"{NODE_VERSION}\n")
         failed += step("file, child process and HTTP", run + ["/usr/bin/node", "demo.mjs"], DEMO_OUTPUT)
+        failed += step("the configured limits", limited + ["/usr/bin/node", "limits.mjs"], LIMITS_OUTPUT)
         return 1 if failed else 0
     finally:
         shutil.rmtree(work, ignore_errors=True)

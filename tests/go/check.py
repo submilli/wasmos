@@ -3,7 +3,8 @@
 
 Pulls the package with `wasmos pull`, then runs `go version`, `gofmt` on a badly formatted
 file, and `go build` of `demo/` (goroutines and a child process), and finally runs the
-program it built. Each step compares the output with what Linux prints.
+program it built, in an OS of 3 vCPUs named `go-box`, whose CPU count and host name the Go
+runtime must see. Each step compares the output with what Linux prints.
 
     python3 tests/go/check.py --wasmos target/release/wasmos --image ghcr.io/wasmos-pkgs/go@sha256:...
 
@@ -30,7 +31,10 @@ PRETTY = 'package main\n\nfunc main() {\n\tprintln("x")\n}\n'
 DEMO_OUTPUT = (
     "goroutines [50000 99999 150000 200000]\n"
     'child process: "child ok\\n" <nil>\n'
+    "cpus 3 GOMAXPROCS 3 hostname go-box <nil>\n"
 )
+# The OS the built program runs in (`docs/arch-plan.md` M7-09).
+LIMITS = ["--cpus", "3", "--hostname", "go-box"]
 
 
 def main() -> int:
@@ -54,19 +58,21 @@ def main() -> int:
         shutil.copytree(HERE / "demo", work / "demo")
         (work / "ugly.go").write_text(UGLY, encoding="utf-8")
         (work / "tmp").mkdir()
-        run = wasmos + ["run", "--rm", "--network", "none", "-m", args.memory, "-v", f"{work}:/work", "-w", "/work"]
+        common = ["-m", args.memory, "-v", f"{work}:/work", "-w", "/work"]
         if args.cache_dir:
-            run += ["--cache-dir", str(args.cache_dir.resolve())]
+            common += ["--cache-dir", str(args.cache_dir.resolve())]
         for env in ("HOME=/work", "TMPDIR=/work/tmp", "GOCACHE=/work/gocache", "GOPATH=/work/gopath",
                     "GOTOOLCHAIN=local", "GOFLAGS=-mod=mod", "PATH=/usr/local/go/bin:/usr/bin:/bin"):
-            run += ["-e", env]
-        run.append(args.image)
+            common += ["-e", env]
+        common.append(args.image)
+        run = wasmos + ["run", "--rm", "--network", "none"] + common
+        limited = wasmos + ["run", "--rm", "--network", "none"] + LIMITS + common
 
         failed = 0
         failed += step("go version", run + ["/usr/bin/go", "version"], f"go version {GO_VERSION} linux/riscv64\n")
         failed += step("gofmt", run + ["/usr/bin/gofmt", "ugly.go"], PRETTY)
         failed += step("go build", run + ["/usr/bin/go", "-C", "demo", "build", "-o", "demo", "."], "")
-        failed += step("the built program", run + ["/work/demo/demo"], DEMO_OUTPUT)
+        failed += step("the built program", limited + ["/work/demo/demo"], DEMO_OUTPUT)
         return 1 if failed else 0
     finally:
         shutil.rmtree(work, ignore_errors=True)

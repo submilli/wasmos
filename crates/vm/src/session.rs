@@ -24,6 +24,7 @@ use wasmos_kernel::state::{
 };
 use wasmos_kernel::tty::Tty;
 use wasmos_kernel::tty::pty::PTY_INPUT_CAP;
+use wasmos_kernel::uts::Uts;
 use wasmos_kernel::vfs::{FsAsyncQueue, Vfs};
 use wasmtime::Module;
 
@@ -80,6 +81,11 @@ fn build_vfs(config: &mut OsConfig, budget: &Arc<MemoryBudget>) -> Vfs {
         }
         base.insert_file("/etc/resolv.conf", 0o644, resolv.into_bytes());
     }
+    // As `docker run` writes them: the name the OS was given, which loopback answers to.
+    let host = &config.hostname;
+    base.insert_file("/etc/hostname", 0o644, format!("{host}\n").into_bytes());
+    let hosts = format!("127.0.0.1\tlocalhost {host}\n::1\tlocalhost ip6-localhost ip6-loopback\n");
+    base.insert_file("/etc/hosts", 0o644, hosts.into_bytes());
     let mut vfs = Vfs::from_base_image(&base, Arc::clone(budget));
     vfs.set_clock(Arc::clone(&config.clock));
     vfs
@@ -198,6 +204,8 @@ pub(crate) fn build_os(host: &Arc<Host>, mut config: OsConfig) -> Result<Os, Ker
         sig2: SignalsV2::default(),
         crashes: CrashLog::new(),
         fork_refusals: ForkRefusalLog::new(),
+        // `OsConfig::validate` accepted the name.
+        uts: Uts::new(&config.hostname).unwrap_or_default(),
     };
     Ok(Os::new(OsParts {
         kernel,

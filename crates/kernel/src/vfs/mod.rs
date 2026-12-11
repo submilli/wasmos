@@ -10,6 +10,7 @@ pub mod bind_io;
 pub mod bind_names;
 pub mod bind_readdir;
 pub mod bind_walk;
+pub mod cgroup;
 pub mod dev_proc;
 pub mod devpts;
 pub mod host_fs;
@@ -25,6 +26,7 @@ pub mod mounts;
 pub mod overlay;
 pub mod path;
 pub mod plan;
+mod proc_sys;
 pub mod resolve_scope;
 pub mod sysfs;
 
@@ -92,7 +94,8 @@ pub use self::locks::{ExternalLockTable, VfsLockKey};
 pub use self::mounts::MountEntry;
 pub use self::overlay::{InodeSharedInfo, OverlayOpen, OverlayTmpFs, RenameMode, Renamed};
 pub use self::path::{MAX_SYMLINKS, join_clean, normalize_lexical, split_parent};
-pub use self::sysfs::{CPU_MAX_PERIOD_US, SysFs};
+pub use self::cgroup::CPU_MAX_PERIOD_US;
+pub use self::sysfs::SysFs;
 use crate::budget::MemoryBudget;
 use crate::clock::Clock;
 

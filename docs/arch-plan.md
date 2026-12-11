@@ -207,8 +207,8 @@ Last updated: 2026-12-11. This is the only place status is recorded.
 | M7-06 | Console | M | Opus 5.5 | M7-01 | `done` |
 | M7-07 | Limits and budget audit | L | Fable 5.2 | M3-05 | `done` |
 | M7-08 | Init and shutdown | S | Opus 5.5 | M7-01 | `done` |
-| M7-09 | System information | S | Opus 5.5 | M3-05, M2-08 | `ready` |
-| M7-10 | Authority lint | S | Opus 5.5 | M7-04, M7-05 | `ready` |
+| M7-09 | System information | S | Opus 5.5 | M3-05, M2-08 | `done` |
+| M7-10 | Authority lint | S | Opus 5.5 | M7-04, M7-05 | `done` |
 
 **M8 — Daemon and multi-OS**
 
@@ -1838,11 +1838,26 @@ Repo: K · Depends: M7-01 · Model: Opus 5.5
 Repo: K · Depends: M3-05, M2-08 · Model: Opus 5.5
 - **Do:** `/proc`, cgroup-style files and `uname` consistent with the configuration.
 - **Done when:** container-aware runtimes read the configured limits.
+- **Outcome (2026-12-11):**
+  - **Already there.** `/proc/meminfo`, `sysinfo`, `/proc/cpuinfo`, `/proc/stat`, `/sys/devices/system/cpu` and `sched_getaffinity` came from the vCPUs and the memory limit (M2-08, M3-05), and `/sys/fs/cgroup` had `cpu.max`, `memory.max`, `memory.current`, `memory.events` and the `pids.*` files; the main process's `RLIMIT_NPROC` is `pids_max`.
+  - **What runtimes missed.** libuv, under Node, reads `memory.max` *and* `memory.high`, and `cpu.max` *and* `cpu.weight`, and takes no limit when one is missing: `process.constrainedMemory()` was 0 in an OS of 2 GiB, so Node sized its heap from nothing (checked with a build of 2026-12-09). The JVM reads `/proc/cgroups` before anything else and gives up on container support without it. Now the cgroup has `cpu.weight`, `cpuset.cpus(.effective)`, `cpuset.mems(.effective)`, `memory.high`, `memory.low`, `memory.min`, `memory.swap.max`, `memory.swap.current`, `memory.stat`, `memory.oom.group` (the OOM policy: 1 for `KillOs`, 0 for `Fail`), `cgroup.procs`, `cgroup.threads`, `cgroup.type` and `cgroup.subtree_control`, `cgroup.controllers` adds `cpuset`, a limit of `u64::MAX` reads `max`, and `/proc/cgroups` exists (`crates/kernel/src/vfs/cgroup.rs`, split from `sysfs.rs`). `docs/arch.md` §12.7 has the table of what shows each part of the configuration and which runtime reads which file.
+  - **The host name.** `OsConfig::hostname` (`wasmos run --hostname`; `wasmos` by default, checked by `create_os` as RFC 1123 asks) is `uname`'s node name, `/proc/sys/kernel/hostname`, `/etc/hostname`, and a name of loopback in `/etc/hosts`, which `create_os` writes over the image's as `docker run` does; the conformance suites stop seeding `/etc/hosts`. `sethostname` and `setdomainname` were `ENOSYS`; they change this OS's names, `EINVAL` past 64 bytes (`crates/kernel/src/uts.rs`, `syscall/sysinfo.rs`). Every name `uname` gives comes from one place, which `/proc/version` and `/proc/sys/kernel/{ostype,osrelease,version,domainname}` also read: `/proc/version` ended `PREEMPT_DYNAMIC` where `uname -v` ended `PREEMPT_DYNAMIC wasmos`. `UtsName::wasmos_default` left the ABI crate.
+  - **Also.** `wasmos run --pids-limit` sets `pids_max`, which the CLI could not. `sysinfo`'s `procs` counts threads, as Linux's does. `/proc/sys/kernel/pid_max` is 4194304, not 32768: PIDs are never reused, so they passed it. `/proc/sys/kernel/threads-max` is `pids_max`. `/proc/sys` moved to `vfs/proc_sys.rs`, and the `ProcView`s that tests and boot built by hand field by field are `ProcView::idle`.
+  - **Not done.** `cpu.stat` and `memory.peak`: the kernel keeps no per-OS CPU total or peak. `/proc/stat` CPU times and `/proc/loadavg` stay fixed figures. A RISC-V process's `uname -m` is still `wasm64`.
+  - **Tests.** `crates/kernel/src/syscall/sysinfo_tests.rs` (4) runs an OS of 3 vCPUs, 96 MiB under `Fail`, 77 tasks and host name `edge-7` through the system calls: the names and `sethostname`'s errors, `sysinfo`, every cgroup file, and the reads libuv, Rust's `available_parallelism` / Go's `GOMAXPROCS` and the JVM make, step by step, each seeing the configuration; `uts.rs` has the name rules. `crates/vm/tests/system_info.rs` (2) runs BusyBox in such an OS (`uname -n`, `hostname`, `/etc/hostname`, `/etc/hosts`, `nproc`, the cgroup, `/proc/meminfo`, then `hostname renamed`), and refuses bad host names. The real runtimes are in CI: `tests/node/check.py` runs `limits.mjs` with `--cpus 3 -m 2g --hostname node-box` (`os.availableParallelism()` 3, `process.constrainedMemory()` 2 GiB, `os.totalmem()`, `os.hostname()`, and V8's heap limit below the constraint), and `tests/go/check.py` runs the program `go build` made with `--cpus 3 --hostname go-box` (`runtime.NumCPU()` and the default `GOMAXPROCS` 3, `os.Hostname()`). Both pass locally.
+  - **Verified:** clippy (workspace) clean; `cargo test --workspace --all-targets` 1286 passed; `check-fixtures.py` (56); conformance 45/45; `tests/node/check.py` and `tests/go/check.py` pass on a release build (macOS arm64). `wpkg` and `fuzz` depend on no changed crate.
 
 ### M7-10 · Authority lint `S`
 Repo: K · Depends: M7-04, M7-05 · Model: Opus 5.5
 - **Do:** Ban host file, network, process and environment access in the kernel crate by lint.
 - **Done when:** the lint is required in CI.
+- **Outcome (2026-12-11):**
+  - **The lint (`crates/kernel/clippy.toml`).** Clippy's `disallowed-types`, `disallowed-methods` and `disallowed-macros`, configured for the kernel crate alone: host paths and every `std::fs` way to open, list, look up, change or remove a file by name (`std::fs::File` itself stays, for the file a shared mapping is handed, but not its `set_len`, `metadata` or `set_permissions`); `std::net`'s sockets and name lookup and Unix sockets; `std::process` (`Command`, `exit`, `abort`, `id`); `std::env` (variables, arguments, directories); `Instant::now` and `SystemTime::now`; the host's standard streams (`std::io::stdin`/`stdout`/`stderr`, `println!`, `eprintln!`, `dbg!`). Each entry says what to use instead. Paths that exist only on Unix are `allow-invalid`, so clippy on Windows does not fail on them.
+  - **Required.** `crates/kernel/src/lib.rs` denies the three lints outside tests, so `cargo clippy` fails on a violation even without `-D warnings`, and CI's `cargo clippy --workspace --all-targets -- -D warnings` fails the build. Tests are exempt: some make a host file to map (`mm/shm_host_tests.rs`) or time themselves. The kernel's one exception is `FakeClock`'s anchor `Instant`, allowed where it is with its reason. `crates/vm/tests/architecture_guards_authority.rs` (3) keeps it so: the configuration must ban each listed path of the six kinds, `lib.rs` must deny the lints, no kernel file but `clock.rs` may allow them, and CI must run clippy over the workspace with `-D warnings` and no `CLIPPY_CONF_DIR`. That branch protection marks the job required is GitHub's setting, outside the repository.
+  - **Checked.** A probe module calling one banned thing of each kind (`File::open`, `fs::read`, `Path`, `TcpStream`, `UdpSocket`, `Command`, `env::var`, `env::args`, `SystemTime::now`, `io::stdout`, `println!`, `process::exit`) gave twelve errors; only the `FakeClock` anchor was found in the kernel as it was.
+  - **Kept.** The text guards of M7-03 to M7-05 (`architecture_guards_caps.rs`) stay: they see what a lint cannot, the kernel's dependencies, its Tokio's features, and names in code that is not compiled.
+  - **Docs:** `docs/arch.md` §5.1 (what the lint bans and how it is held in place), §16; `AGENTS.md`.
+  - **Verified:** with M7-09, the same runs.
 
 ---
 

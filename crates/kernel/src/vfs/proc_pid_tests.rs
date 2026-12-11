@@ -39,18 +39,10 @@ fn view() -> ProcView {
     ProcView {
         current_pid: 7,
         current_tid: 7,
-        mounts: Default::default(),
-        vcpu_count: 1,
-        mem_total_bytes: 64 << 20,
-        mem_used_bytes: 0,
-        mem_oom_count: 0,
-        mem_oom_kill_count: 0,
-        pids_max: crate::state::DEFAULT_PIDS_MAX,
         pids_current: 3,
-        pids_max_events: 0,
         uptime_ticks: 500,
-        boot_time_secs: 0,
         procs,
+        ..ProcView::idle(1, 64 << 20, crate::state::DEFAULT_PIDS_MAX)
     }
 }
 

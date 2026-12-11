@@ -272,7 +272,7 @@ crates/
 tests/conformance/
 ```
 
-`kernel` not depending on Wasmtime is enforced by Cargo. `kernel` not touching the host is enforced by a lint that bans `std::fs`, `std::net`, `std::process` and `std::env` there.
+`kernel` not depending on Wasmtime is enforced by Cargo. `kernel` not touching the host is enforced by clippy: `crates/kernel/clippy.toml` bans every way to reach the host's files by name (`std::path`, `std::fs` but the `File` a shared mapping is handed), its sockets (`std::net`'s sockets and name lookup, Unix sockets), its processes (`std::process`), its environment (`std::env`), its time (`Instant::now`, `SystemTime::now`) and its standard streams (`std::io::stdin`/`stdout`/`stderr`, `println!` and the rest). `crates/kernel/src/lib.rs` denies those lints outside tests and CI runs clippy with `-D warnings`, so a kernel that reaches the host does not pass CI; a test may make a host file to map or time itself. The one exception in the kernel's code says why where it is (`FakeClock`'s anchor), and `crates/vm/tests/architecture_guards_authority.rs` keeps the configuration, the denial and the CI step in place. What a lint cannot see, a dependency or a Tokio feature, the guards of [5.4](#54-host-capabilities) check.
 
 ### 5.2 A syscall
 
@@ -506,7 +506,7 @@ Two things are left out of the first design. A process-level OOM killer, which w
   `RLIMIT_AS` and `RLIMIT_DATA` start unlimited, as in a Linux container: the OS limit is on committed memory (`memory.max`), not on address space, and runtimes size their reservations by `RLIMIT_AS` (V8 reserves guard regions for WebAssembly memories only when it allows 16 GiB).
 - `RLIMIT_NOFILE` starts at 1024 soft and 524,288 hard, systemd's default: `select()` users stay within `FD_SETSIZE`, and programs that need more raise the soft limit (Node.js does at start-up, and each of its worker threads holds several descriptors). A descriptor table holds at most 1,048,576 entries, Linux's default `fs.nr_open`; a larger hard limit is `EPERM`. Each open descriptor is charged ([6.3](#63-what-is-charged)).
 - Per OS: `pids.max` (threads count). Open file descriptions, sockets, inodes and the other kernel objects have no count of their own: each is charged ([6.3](#63-what-is-charged)), so `memory.max` bounds them all.
-- `/proc/meminfo` and `sysinfo` report the OS limit as total memory. Cgroup-style files (`memory.max`, `memory.current`, `memory.events`) are provided read-only for runtimes that size themselves from them.
+- `/proc/meminfo` and `sysinfo` report the OS limit as total memory, and `/sys/fs/cgroup` shows the limits as a cgroup v2 for runtimes that size themselves from them ([12.7](#127-system-information)).
 
 ### 6.6 4 KiB pages for programs linked for them
 
@@ -1271,6 +1271,23 @@ An OS has sockets of two kinds. Those that end inside it (Unix sockets, loopback
   - On a Linux host with `net.ipv4.ip_nonlocal_bind` set, every address can be bound, so every address looks like the host's: `external()` then refuses everything. That is the safe side.
   - In the `Host` namespace a TCP `bind` only records the address; the host's refusal of it (`EADDRINUSE`) comes at `listen` or `connect`.
 
+### 12.7 System information
+
+What a guest can learn about the system it runs on is the OS's configuration, the same in every place it can look, so a runtime that sizes itself from its container (Go's `GOMAXPROCS`, Node's heap, the JVM, .NET) sizes itself from the OS.
+
+| Configuration | What shows it |
+|---|---|
+| `vcpus` | `sched_getaffinity` (`nproc`), `/proc/cpuinfo`, the `cpu` lines of `/proc/stat`, `/sys/devices/system/cpu/{online,possible,present}` and `cpuN`, and the cgroup's `cpu.max` (`vcpus × 100000 100000`) and `cpuset.cpus` |
+| `memory_max` | `MemTotal` and `CommitLimit` of `/proc/meminfo`, `totalram` of `sysinfo`, the cgroup's `memory.max` |
+| `oom_policy` | the cgroup's `memory.oom.group`: 1 for `KillOs`, which ends the OS as one group, 0 for `Fail` |
+| `pids_max` | the cgroup's `pids.max`, `/proc/sys/kernel/threads-max`, and the main process's `RLIMIT_NPROC` |
+| `hostname` | `uname`'s node name, `/proc/sys/kernel/hostname`, `/etc/hostname`, and a name of loopback in `/etc/hosts` |
+
+- **The cgroup** (`crates/kernel/src/vfs/cgroup.rs`). `/proc/self/cgroup` is `0::/` and `/proc/self/mountinfo` lists `cgroup2` at `/sys/fs/cgroup`, so the OS is the root of its own cgroup namespace, as a container is. Its files are read-only and it has no children. `cgroup.controllers` is `cpuset cpu memory pids`; `/proc/cgroups` lists the four on hierarchy 0, which is how the JVM tells cgroup v2 from v1. Beside the limits: `cpu.weight` is 100; `memory.high` is `max` (nothing is reclaimed or throttled before `memory.max`); `memory.low` and `memory.min` are 0; `memory.swap.max` and `memory.swap.current` are 0, since nothing is swapped; `memory.current` is what the OS has charged, `memory.stat` counts all of it as anonymous memory in use (`anon`, `active_anon`), so a runtime that subtracts `inactive_file` gets the same figure; `memory.events` and `pids.events` count the refusals at the limits; `cgroup.procs` and `cgroup.threads` list the processes and threads. A limit of `u64::MAX` reads `max`. Which runtime reads what: Go and Rust (`available_parallelism`) find the `cgroup2` mount in `mountinfo` and read `cpu.max`; libuv, under Node, builds `/sys/fs/cgroup/<path>` from `/proc/self/cgroup` and needs `cpu.max`, `cpu.weight`, `memory.max` and `memory.high` all present, or it takes no limit at all; the JVM reads `/proc/cgroups`, `memory.max`, `memory.swap.max`, `cpu.max`, `cpu.weight` and `cpuset.cpus`. `cpu.stat` and `memory.peak` are not there: the kernel keeps no per-OS CPU total or peak.
+- **Names** (`crates/kernel/src/uts.rs`). `uname` is `Linux`, release `6.12.0-submilli`, version `#1 SMP PREEMPT_DYNAMIC wasmos`, machine `wasm64` ([`abi.md`](abi.md)), the same in `/proc/version` and `/proc/sys/kernel/{ostype,osrelease,version}`. The node name is `OsConfig::hostname` (`wasmos run --hostname`; `wasmos` by default, 1 to 64 letters, digits, `-` and `.`, or `create_os` is `InvalidConfig`), and the domain name `(none)`. The OS is its own UTS namespace and every process is root, so `sethostname` and `setdomainname` succeed and change this OS's names only, `EINVAL` for a length above 64. `create_os` writes `/etc/hostname` and an `/etc/hosts` that maps `localhost` and the host name to loopback, over the image's, as `docker run` does.
+- **Other values**: `/proc/sys/kernel/pid_max` is 4194304, Linux's limit on 64-bit hosts (PIDs are not reused); `sysinfo`'s `procs` counts threads, as Linux's does.
+- **What is not the configuration.** A RISC-V process sees machine `wasm64` too: the machine is the OS's, not the process's. CPU times in `/proc/stat` and the load in `/proc/loadavg` are fixed figures, not measurements.
+
 ## 13. The host daemon and multiple OSes
 
 ### 13.1 Sharing
@@ -1394,7 +1411,7 @@ Rules:
 
 **Trusted computing base:** Wasmtime plus our fork changes, `hostmem`, `vm`, `kernel`, `rv64`, `rv64-aot` and `caps`. Of these only the fork and `hostmem` contain `unsafe`. The code `rv64-aot` generates for a region is the one other place that touches host memory by address: the registers of the hart it is called with. The on-disk compilation cache is part of it too: whoever can write that directory can run native code in the host process.
 
-**What the kernel being host-side means.** A logic error in the kernel cannot corrupt host memory, but it can misuse whatever host authority the kernel holds. The design therefore keeps that authority narrow: the kernel crate holds none, and `caps` is the only code that opens host files or sockets.
+**What the kernel being host-side means.** A logic error in the kernel cannot corrupt host memory, but it can misuse whatever host authority the kernel holds. The design therefore keeps that authority narrow: the kernel crate holds none, which its lint enforces ([5.1](#51-crates)), and `caps` is the only code that opens host files or sockets.
 
 ---
 

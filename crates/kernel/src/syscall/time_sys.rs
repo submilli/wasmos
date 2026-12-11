@@ -15,7 +15,7 @@ use wasmos_abi::linux::{
     CLOCK_REALTIME_COARSE, CLOCK_TAI, CLOCK_THREAD_CPUTIME_ID, GRND_INSECURE, GRND_NONBLOCK,
     GRND_RANDOM, RLIMIT_NOFILE, TIMER_ABSTIME,
 };
-use wasmos_abi::wire::{Rlimit64, SysInfo, Timespec, Timeval, UtsName};
+use wasmos_abi::wire::{Rlimit64, Timespec, Timeval};
 use wasmos_abi::Errno;
 
 use super::seam::{SyscallBlockState, SyscallCtx, SyscallOutcome};
@@ -48,23 +48,6 @@ fn sleep_until(
         return sig_out;
     }
     ctx.block_until_deadline(deadline)
-}
-
-pub fn sys_sysinfo(ctx: &mut SyscallCtx<'_>, info_ptr: u64) -> SyscallOutcome {
-    let info = {
-        let k = &*ctx.kernel;
-        let uptime = i64::try_from(k.clock.monotonic_elapsed().as_secs()).unwrap_or(0);
-        let total = k.budget.limit();
-        let free = total.saturating_sub(k.budget.used());
-        let procs = u16::try_from(k.processes.len()).unwrap_or(1);
-        SysInfo::new(uptime, total, free, procs)
-    };
-    ctx.write_struct(info_ptr, &info).map(|()| 0).into()
-}
-
-pub fn sys_uname(ctx: &mut SyscallCtx<'_>, buf_ptr: u64) -> SyscallOutcome {
-    let uts = UtsName::wasmos_default();
-    ctx.write_struct(buf_ptr, &uts).map(|()| 0).into()
 }
 
 pub fn sys_clock_gettime(ctx: &mut SyscallCtx<'_>, clk_id: i32, tp_ptr: u64) -> SyscallOutcome {
@@ -248,7 +231,7 @@ mod tests {
     use crate::syscall::seam::SyscallControl;
 
     #[test]
-    fn clocks_sysinfo_uname_times_rusage_and_rlimit_run_against_vec_guest_mem() {
+    fn clocks_times_rusage_and_rlimit_run_against_vec_guest_mem() {
         let mut h = SyscallHarness::new();
         h.fake_clock.advance(Duration::new(42, 250_000_000));
 
@@ -256,8 +239,6 @@ mod tests {
         let tp_mono = h.alloc(16);
         let res_buf = h.alloc(16);
         let tv_buf = h.alloc(16);
-        let info_buf = h.alloc(112);
-        let uts_buf = h.alloc(390);
         let tms_buf = h.alloc(32);
         let ru_buf = h.alloc(144);
         let rlim_buf = h.alloc(16);
@@ -283,19 +264,6 @@ mod tests {
             h.mem.read_struct::<Timeval>(tv_buf),
             Ok(Timeval { secs: 1_700_000_042, usecs: 250_000 })
         );
-
-        // Null-page / `PROT_NONE` pointers fail cleanly with `EFAULT`.
-        assert_eq!(h.call(|c| sys_uname(c, 0)), SyscallOutcome::err(Errno::Efault));
-        assert_eq!(h.call(|c| sys_sysinfo(c, 0x100)), SyscallOutcome::err(Errno::Efault));
-
-        assert_eq!(h.call(|c| sys_sysinfo(c, info_buf)), SyscallOutcome::ok(0));
-        assert_eq!(
-            h.mem.read_struct::<SysInfo>(info_buf).map(|i| (i.uptime, i.procs, i.totalram)),
-            Ok((42, 1, 32 << 20))
-        );
-
-        assert_eq!(h.call(|c| sys_uname(c, uts_buf)), SyscallOutcome::ok(0));
-        assert_eq!(h.mem.read_struct::<UtsName>(uts_buf), Ok(UtsName::wasmos_default()));
 
         // Advancing wall/monotonic clock while the thread is not running leaves CPU times at 0.
         assert_eq!(h.call(|c| sys_times(c, tms_buf)), SyscallOutcome::ok(104_225));

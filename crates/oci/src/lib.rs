@@ -71,7 +71,6 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
 
     use serde_json::json;
     use wasmos_kernel::budget::MemoryBudget;
@@ -150,22 +149,7 @@ mod tests {
         assert!(loaded.is_ok(), "load failed: {:?}", loaded.as_ref().err());
         if let Ok((base_img, _, _)) = loaded {
             let vfs = Vfs::from_base_image(&base_img, MemoryBudget::new(16 << 20));
-            let empty_view = ProcView {
-                current_pid: 1,
-                current_tid: 1,
-                mounts: Default::default(),
-                vcpu_count: 1,
-                mem_total_bytes: 16 << 20,
-                mem_used_bytes: 0,
-                mem_oom_count: 0,
-                mem_oom_kill_count: 0,
-                pids_max: wasmos_kernel::state::DEFAULT_PIDS_MAX,
-                pids_current: 1,
-                pids_max_events: 0,
-                uptime_ticks: 0,
-                boot_time_secs: 0,
-                procs: BTreeMap::new(),
-            };
+            let empty_view = ProcView::idle(1, 16 << 20, wasmos_kernel::state::DEFAULT_PIDS_MAX);
             assert_eq!(
                 vfs.read_all("/a.txt", &empty_view).ok().as_deref(),
                 Some(b"layer1\n".as_slice())

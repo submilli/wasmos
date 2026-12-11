@@ -106,13 +106,6 @@
         ]
       }
     ],
-    "text_files": [
-      {
-        "dest": "/etc/hosts",
-        "content": "127.0.0.1 localhost\n::1 localhost\n",
-        "mode": "644"
-      }
-    ],
     "repo_files": [
       {
         "src": "tests/conformance/shm/py_shm_runner.py",

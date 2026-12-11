@@ -14,22 +14,7 @@ use super::{
 use crate::budget::MemoryBudget;
 
 fn empty_proc_view() -> ProcView {
-    ProcView {
-        current_pid: 1,
-        current_tid: 1,
-        mounts: Default::default(),
-        vcpu_count: 1,
-        mem_total_bytes: 64 << 20,
-        mem_used_bytes: 0,
-        mem_oom_count: 0,
-        mem_oom_kill_count: 0,
-        pids_max: crate::state::DEFAULT_PIDS_MAX,
-        pids_current: 1,
-        pids_max_events: 0,
-        uptime_ticks: 0,
-        boot_time_secs: 0,
-        procs: BTreeMap::new(),
-    }
+    ProcView::idle(1, 64 << 20, crate::state::DEFAULT_PIDS_MAX)
 }
 
 #[test]
@@ -272,18 +257,10 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
     let view = ProcView {
         current_pid: 42,
         current_tid: 42,
-        mounts: Default::default(),
-        vcpu_count: 1,
-        mem_total_bytes: 64 << 20, // 65536 kB
-        mem_used_bytes: 16 << 20,  // 16384 kB -> 49152 kB free
-        mem_oom_count: 0,
-        mem_oom_kill_count: 0,
-        pids_max: crate::state::DEFAULT_PIDS_MAX,
-        pids_current: 1,
-        pids_max_events: 0,
+        mem_used_bytes: 16 << 20, // 16384 kB of 65536 kB -> 49152 kB free
         uptime_ticks: 123_456,
-        boot_time_secs: 0,
         procs,
+        ..ProcView::idle(1, 64 << 20, crate::state::DEFAULT_PIDS_MAX)
     };
 
     assert!(matches!(vfs.lookup("/dev/null", &view), Ok(ResolvedTarget::CharDev(CharDevice::Null))));

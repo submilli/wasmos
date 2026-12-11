@@ -457,7 +457,7 @@ mod tests {
         let dyn_mem: &mut dyn GuestMem = &mut m;
         assert_eq!(dyn_mem.write_struct(0x1_1000, &ts), Ok(()));
         assert_eq!(dyn_mem.read_struct::<Timespec>(0x1_1000), Ok(ts));
-        let uts = UtsName::wasmos_default();
+        let uts = crate::uts::Uts::default().utsname();
         assert_eq!(dyn_mem.write_struct(0x1_2000, &uts), Ok(()));
         assert_eq!(dyn_mem.read_struct::<UtsName>(0x1_2000), Ok(uts));
 

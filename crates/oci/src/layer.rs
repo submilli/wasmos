@@ -222,7 +222,6 @@ fn join_clean(dir: &str, seg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::io::Write;
 
     use wasmos_kernel::budget::MemoryBudget;
@@ -292,22 +291,7 @@ mod tests {
         assert!(base.apply_layer_bytes_auto(&l3_zst, "").is_ok());
 
         let vfs = Vfs::from_base_image(&base, MemoryBudget::new(4 << 20));
-        let view = ProcView {
-            current_pid: 1,
-            current_tid: 1,
-            mounts: Default::default(),
-            vcpu_count: 1,
-            mem_total_bytes: 64 << 20,
-            mem_used_bytes: 0,
-            mem_oom_count: 0,
-            mem_oom_kill_count: 0,
-            pids_max: wasmos_kernel::state::DEFAULT_PIDS_MAX,
-            pids_current: 1,
-            pids_max_events: 0,
-            uptime_ticks: 0,
-            boot_time_secs: 0,
-            procs: BTreeMap::new(),
-        };
+        let view = ProcView::idle(1, 64 << 20, wasmos_kernel::state::DEFAULT_PIDS_MAX);
 
         assert_eq!(
             vfs.read_all("/etc/keep.conf", &view),

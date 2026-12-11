@@ -16,6 +16,10 @@
 //! `HostTcpStream`, `HostTcpListener` and `HostUdpSocket`, which `HostNet` gives it after
 //! `NetPolicy` allowed the address. It names no socket type of `std` or Tokio, and its Tokio
 //! is built without them.
+//!
+//! The kernel's clippy lint bans the same calls (`architecture_guards_authority.rs`, M7-10);
+//! these guards also see what a lint cannot: dependencies, Tokio's features, and names in code
+//! that is never compiled.
 
 #![allow(clippy::panic)]
 

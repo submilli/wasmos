@@ -347,6 +347,8 @@ pub struct KernelState {
     pub sig2: SignalsV2,
     pub crashes: CrashLog,
     pub fork_refusals: ForkRefusalLog,
+    /// The host and domain name `uname` gives (`uts.rs`).
+    pub uts: crate::uts::Uts,
 }
 
 impl KernelState {

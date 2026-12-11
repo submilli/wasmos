@@ -16,6 +16,7 @@ use wasmos_kernel::net::{HostNet, NetworkConfig};
 use wasmos_kernel::oom::OomPolicy;
 use wasmos_kernel::state::DEFAULT_PIDS_MAX;
 use wasmos_kernel::tty::WinSize;
+use wasmos_kernel::uts;
 use wasmos_kernel::vfs::BaseImage;
 
 use crate::epoch::{DEFAULT_SLICE_TICKS, validate_slice_ticks};
@@ -117,6 +118,10 @@ pub struct OsConfig {
     pub max_vmas: u64,
     /// Most tasks, processes and threads together (`pids.max`; at least 1).
     pub pids_max: u64,
+    /// The host name: what `uname` and `hostname` give, `/etc/hostname`, and a name for
+    /// loopback in `/etc/hosts` (`docs/arch.md` §12.7). 1 to 64 letters, digits, `-` and `.`;
+    /// `wasmos` by default.
+    pub hostname: String,
     /// Length of a time slice in ticks of the Host's epoch ticker (`1..=MAX_SLICE_TICKS`;
     /// `docs/arch.md` §4.5). [`crate::duration_to_slice_ticks`] converts a duration.
     pub slice_ticks: u64,
@@ -155,6 +160,7 @@ impl Default for OsConfig {
             oom_policy: OomPolicy::default(),
             max_vmas: DEFAULT_MAX_VMAS_PER_OS,
             pids_max: DEFAULT_PIDS_MAX,
+            hostname: uts::DEFAULT_HOSTNAME.to_string(),
             slice_ticks: DEFAULT_SLICE_TICKS,
             store_limits: StoreResourceLimits::from_env(),
             net: NetworkConfig::default(),
@@ -177,6 +183,12 @@ impl OsConfig {
         if self.pids_max == 0 {
             return Err(KernelError::invalid_config(
                 "OS task limit (`pids_max`) must be at least 1",
+            ));
+        }
+        if !uts::valid_hostname(&self.hostname) {
+            return Err(KernelError::invalid_config(
+                "OS host name (`hostname`) must be 1 to 64 letters, digits, `-` and `.`, \
+                 beginning and ending with a letter or digit",
             ));
         }
         validate_slice_ticks(self.slice_ticks)

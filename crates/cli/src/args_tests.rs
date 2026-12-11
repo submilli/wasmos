@@ -93,6 +93,7 @@ fn merges_env_and_resolves_image_aliases_and_cli_args() {
             assert_eq!(r.cpus, "1");
             assert_eq!(r.task_size, "256g");
             assert_eq!(r.max_vmas, 16_384);
+            assert_eq!((r.pids_limit, r.hostname.as_str()), (4096, "wasmos"));
             assert!(!r.init, "no built-in init unless asked for");
             assert_eq!(r.network, "none");
             assert_eq!(r.command, vec!["/bin/sh", "-c", "echo hi"]);
@@ -110,6 +111,10 @@ fn merges_env_and_resolves_image_aliases_and_cli_args() {
         "64g",
         "--max-vmas",
         "65530",
+        "--pids-limit",
+        "77",
+        "--hostname",
+        "edge-7",
         "--cache-dir",
         "/tmp/custom-wasmos-cache",
         "wasmos",
@@ -121,6 +126,8 @@ fn merges_env_and_resolves_image_aliases_and_cli_args() {
             if r.cpus == "4"
                 && r.task_size == "64g"
                 && r.max_vmas == 65_530
+                && r.pids_limit == 77
+                && r.hostname == "edge-7"
                 && r.cache_dir == Some(PathBuf::from("/tmp/custom-wasmos-cache"))
                 && !r.no_cache
     ));

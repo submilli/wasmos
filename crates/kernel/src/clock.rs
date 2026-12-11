@@ -67,6 +67,10 @@ pub struct FakeClock {
 
 impl FakeClock {
     #[must_use]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the one `Instant` deadlines are counted from; no guest sees it (`clippy.toml`)"
+    )]
     pub fn new(real_base_secs: u64) -> Self {
         Self {
             anchor: Instant::now(),

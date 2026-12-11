@@ -361,19 +361,6 @@ impl UtsName {
             domainname,
         }
     }
-
-    #[must_use]
-    pub fn wasmos_default() -> Self {
-        const VER: &[u8] = b"#1 SMP PREEMPT_DYNAMIC wasmos";
-        Self::from_parts([
-            b"Linux",
-            b"wasmos",
-            b"6.12.0-submilli",
-            VER,
-            b"wasm64",
-            b"(none)",
-        ])
-    }
 }
 
 impl Timespec {
@@ -510,7 +497,7 @@ mod tests {
 
         assert_rt!(StatFs, 120, StatFs::tmpfs(1000, 750), 0: u64 => TMPFS_MAGIC, 24: u64 => 750, 64: u64 => 255);
         assert_rt!(SysInfo, 112, SysInfo::new(42, 64 << 20, 32 << 20, 3), 0: i64 => 42, 80: u16 => 3, 104: u32 => 1);
-        let raw_uts = assert_rt!(UtsName, 390, UtsName::wasmos_default());
+        let raw_uts = assert_rt!(UtsName, 390, UtsName::from_parts([b"Linux", b"h", b"r", b"v", b"wasm64", b"d"]));
         assert_eq!(raw_uts.get(0..6), Some(&b"Linux\0"[..]));
         assert_eq!(raw_uts.get(260..267), Some(&b"wasm64\0"[..]));
 

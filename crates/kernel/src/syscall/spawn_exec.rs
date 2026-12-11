@@ -206,8 +206,6 @@ pub(crate) fn read_spawn_actions(
 mod tests {
     use wasmos_abi::linux::O_CREAT;
 
-    use std::collections::BTreeMap;
-
     use super::*;
     use crate::budget::MemoryBudget;
     use crate::mem::{GuestMem, GuestMemExt};
@@ -215,22 +213,7 @@ mod tests {
     use crate::vfs::BaseImage;
 
     fn view() -> ProcView {
-        ProcView {
-            current_pid: 1,
-            current_tid: 1,
-            mounts: Default::default(),
-            vcpu_count: 1,
-            mem_total_bytes: 64 << 20,
-            mem_used_bytes: 0,
-            mem_oom_count: 0,
-            mem_oom_kill_count: 0,
-            pids_max: crate::state::DEFAULT_PIDS_MAX,
-            pids_current: 1,
-            pids_max_events: 0,
-            uptime_ticks: 0,
-            boot_time_secs: 0,
-            procs: BTreeMap::new(),
-        }
+        ProcView::idle(1, 64 << 20, crate::state::DEFAULT_PIDS_MAX)
     }
 
     fn path_image() -> Vfs {

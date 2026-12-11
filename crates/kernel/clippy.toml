@@ -1,0 +1,105 @@
+# The kernel holds no authority of the host (`docs/arch.md` §5.1, §5.4, §16;
+# `docs/arch-plan.md` M7-10). Everything it reaches outside the OS is a capability the embedder
+# gives it: files and directories (`HostDir`, `HostFile`), sockets (`HostNet`), time (`Clock`),
+# random bytes (`Entropy`) and the console (`Console`). It starts no host process and reads no
+# host environment.
+#
+# `src/lib.rs` denies these lints outside tests, so `cargo clippy` fails on any of them, and CI
+# runs clippy with `-D warnings` (`crates/vm/tests/architecture_guards_authority.rs` checks that
+# all of this stays in place). Tests may make a host file to map, or time themselves.
+#
+# `std::fs::File` itself is allowed: a shared mapping of a bind-mounted file maps the `File` the
+# embedder hands in (`HostFileMapping`), which the kernel passes on and never opens, resizes or
+# inspects.
+
+disallowed-types = [
+    # Host paths: a host directory is an open `HostDir`, and the kernel names nothing in it but
+    # one component at a time.
+    { path = "std::path::Path", reason = "no host paths in the kernel: a host directory is an open `HostDir`, named one component at a time" },
+    { path = "std::path::PathBuf", reason = "no host paths in the kernel: a host directory is an open `HostDir`, named one component at a time" },
+    { path = "std::fs::OpenOptions", reason = "the kernel opens no host file: `HostDir` opens it" },
+    { path = "std::fs::DirBuilder", reason = "the kernel makes no host directory: `HostDir::mkdir` does" },
+    { path = "std::fs::ReadDir", reason = "the kernel lists no host directory: `HostDir::read_dir` does" },
+    { path = "std::fs::DirEntry", reason = "the kernel lists no host directory: `HostDir::read_dir` does" },
+    # Host sockets: `HostNet` gives them, after `NetPolicy` allowed the address.
+    { path = "std::net::TcpStream", reason = "host connections come from `HostNet` (`HostTcpStream`)" },
+    { path = "std::net::TcpListener", reason = "host listeners come from `HostNet` (`HostTcpListener`)" },
+    { path = "std::net::UdpSocket", reason = "host datagram sockets come from `HostNet` (`HostUdpSocket`)" },
+    { path = "std::os::unix::net::UnixStream", reason = "the kernel opens no host socket", allow-invalid = true },
+    { path = "std::os::unix::net::UnixListener", reason = "the kernel opens no host socket", allow-invalid = true },
+    { path = "std::os::unix::net::UnixDatagram", reason = "the kernel opens no host socket", allow-invalid = true },
+    # Host processes.
+    { path = "std::process::Command", reason = "the kernel starts no host process" },
+    { path = "std::process::Child", reason = "the kernel starts no host process" },
+]
+
+disallowed-methods = [
+    # Host files, by name.
+    { path = "std::fs::File::open", reason = "the kernel opens no host file: `HostDir::open_file` and `create_file` do" },
+    { path = "std::fs::File::create", reason = "the kernel makes no host file: `HostDir::open_file` and `create_file` do" },
+    { path = "std::fs::File::create_new", reason = "the kernel makes no host file: `HostDir::open_file` and `create_file` do" },
+    { path = "std::fs::File::options", reason = "the kernel opens no host file: `HostDir::open_file` and `create_file` do" },
+    { path = "std::fs::read", reason = "the kernel reads no host file by name" },
+    { path = "std::fs::read_to_string", reason = "the kernel reads no host file by name" },
+    { path = "std::fs::write", reason = "the kernel writes no host file by name" },
+    { path = "std::fs::read_dir", reason = "the kernel lists no host directory: `HostDir::read_dir` does" },
+    { path = "std::fs::metadata", reason = "the kernel looks up no host path: `HostDir::lookup` does" },
+    { path = "std::fs::symlink_metadata", reason = "the kernel looks up no host path: `HostDir::lookup` does" },
+    { path = "std::fs::exists", reason = "the kernel looks up no host path" },
+    { path = "std::fs::canonicalize", reason = "the kernel resolves no host path: its walker resolves `..` and links itself" },
+    { path = "std::fs::read_link", reason = "the kernel reads no host link by name: `HostDir::readlink` does" },
+    { path = "std::fs::copy", reason = "the kernel copies no host file" },
+    { path = "std::fs::rename", reason = "the kernel renames no host file by name: `HostDir::rename` does" },
+    { path = "std::fs::hard_link", reason = "the kernel links no host file by name: `HostDir::hard_link` does" },
+    { path = "std::fs::remove_file", reason = "the kernel removes no host file by name: `HostDir::unlink` does" },
+    { path = "std::fs::remove_dir", reason = "the kernel removes no host directory by name: `HostDir::unlink` does" },
+    { path = "std::fs::remove_dir_all", reason = "the kernel removes no host directory by name" },
+    { path = "std::fs::create_dir", reason = "the kernel makes no host directory by name: `HostDir::mkdir` does" },
+    { path = "std::fs::create_dir_all", reason = "the kernel makes no host directory by name" },
+    { path = "std::fs::set_permissions", reason = "the kernel changes no host file by name" },
+    { path = "std::os::unix::fs::symlink", reason = "the kernel makes no host link by name: `HostDir::symlink` does", allow-invalid = true },
+    { path = "std::os::unix::fs::chown", reason = "the kernel changes no host file by name", allow-invalid = true },
+    # The `File` of a shared mapping is only passed on: a shrinking mapped file is a host fault,
+    # so it is resized only through `HostFile::set_len` (`crates/vm/src/host_fs/map.rs`).
+    { path = "std::fs::File::set_len", reason = "a host file is resized only through `HostFile::set_len`, which refuses while it is mapped" },
+    { path = "std::fs::File::metadata", reason = "a host file's attributes come from `HostFile::metadata`" },
+    { path = "std::fs::File::set_permissions", reason = "a host file is changed only through `HostFile`" },
+    { path = "std::fs::File::set_times", reason = "a host file is changed only through `HostFile`" },
+    # Host sockets and names.
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "the kernel looks up no name on the host: the guest's resolver asks the name servers of `/etc/resolv.conf`" },
+    # The host's standard streams: the OS's console is `Console`.
+    { path = "std::io::stdin", reason = "the guest's standard input is the OS's `Console`" },
+    { path = "std::io::stdout", reason = "the guest's standard output is the OS's `Console`" },
+    { path = "std::io::stderr", reason = "the guest's standard error is the OS's `Console`" },
+    # Host processes.
+    { path = "std::process::exit", reason = "the kernel never ends the host process: an OS ends with an outcome" },
+    { path = "std::process::abort", reason = "the kernel never ends the host process: an OS ends with an outcome" },
+    { path = "std::process::id", reason = "the kernel has no use for the host's process" },
+    # The host's environment.
+    { path = "std::env::var", reason = "the kernel reads no host environment: the guest's is `OsConfig::env`" },
+    { path = "std::env::var_os", reason = "the kernel reads no host environment: the guest's is `OsConfig::env`" },
+    { path = "std::env::vars", reason = "the kernel reads no host environment: the guest's is `OsConfig::env`" },
+    { path = "std::env::vars_os", reason = "the kernel reads no host environment: the guest's is `OsConfig::env`" },
+    { path = "std::env::set_var", reason = "the kernel changes no host environment" },
+    { path = "std::env::remove_var", reason = "the kernel changes no host environment" },
+    { path = "std::env::args", reason = "the kernel reads no host arguments: the guest's are `OsConfig::argv`" },
+    { path = "std::env::args_os", reason = "the kernel reads no host arguments: the guest's are `OsConfig::argv`" },
+    { path = "std::env::current_dir", reason = "the kernel has no host working directory" },
+    { path = "std::env::set_current_dir", reason = "the kernel has no host working directory" },
+    { path = "std::env::current_exe", reason = "the kernel names no host file" },
+    { path = "std::env::home_dir", reason = "the kernel names no host file" },
+    { path = "std::env::temp_dir", reason = "the kernel names no host file" },
+    # The host's time: every time a guest sees comes from `KernelState::clock` (§5.4).
+    { path = "std::time::Instant::now", reason = "time comes from `KernelState::clock`" },
+    { path = "std::time::Instant::elapsed", reason = "time comes from `KernelState::clock`" },
+    { path = "std::time::SystemTime::now", reason = "time comes from `KernelState::clock`" },
+    { path = "std::time::SystemTime::elapsed", reason = "time comes from `KernelState::clock`" },
+]
+
+disallowed-macros = [
+    { path = "std::println", reason = "the kernel writes nothing to the host's streams: the guest's are the OS's `Console`" },
+    { path = "std::print", reason = "the kernel writes nothing to the host's streams: the guest's are the OS's `Console`" },
+    { path = "std::eprintln", reason = "the kernel writes nothing to the host's streams: crashes go to `CrashLog`" },
+    { path = "std::eprint", reason = "the kernel writes nothing to the host's streams: crashes go to `CrashLog`" },
+    { path = "std::dbg", reason = "the kernel writes nothing to the host's streams" },
+]

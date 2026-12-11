@@ -13,6 +13,7 @@ use wasmos_abi::{Errno, RV64_ISA};
 use super::path::{hash_ino, read_slice_at};
 use super::mounts::{MountEntry, render_mounts};
 use crate::dyncall_counts::DyncallCounts;
+use crate::uts::Uts;
 
 #[path = "proc_pid.rs"]
 mod pid;
@@ -133,6 +134,36 @@ pub struct ProcView {
     pub procs: BTreeMap<i32, ProcEntrySnapshot>,
     /// The mount table (`mountinfo`, `/proc/mounts`).
     pub mounts: Arc<[MountEntry]>,
+    /// The host and domain name (`/proc/sys/kernel/hostname`).
+    pub uts: Uts,
+    /// The whole OS ends at its memory limit (`OomPolicy::KillOs`): `memory.oom.group`.
+    pub oom_group: bool,
+}
+
+impl ProcView {
+    /// The view of an OS that holds nothing yet: no process, no use, no mount but the fixed
+    /// ones, under these limits.
+    #[must_use]
+    pub fn idle(vcpu_count: usize, mem_total_bytes: u64, pids_max: u64) -> Self {
+        Self {
+            current_pid: 1,
+            current_tid: 1,
+            vcpu_count,
+            mem_total_bytes,
+            mem_used_bytes: 0,
+            mem_oom_count: 0,
+            mem_oom_kill_count: 0,
+            pids_max,
+            pids_current: 1,
+            pids_max_events: 0,
+            uptime_ticks: 0,
+            boot_time_secs: 0,
+            procs: BTreeMap::new(),
+            mounts: Arc::from(Vec::new()),
+            uts: Uts::default(),
+            oom_group: true,
+        }
+    }
 }
 
 /// One block per vCPU. The `isa` line is the RV64 instruction set executable memory runs
@@ -406,7 +437,7 @@ impl ProcFs {
                 de(3, DT_REG, "mounts"), de(4, DT_REG, "meminfo"), de(5, DT_REG, "cpuinfo"),
                 de(6, DT_REG, "uptime"), de(7, DT_REG, "version"), de(8, DT_REG, "stat"),
                 de(9, DT_REG, "filesystems"), de(10, DT_DIR, "net"), de(16, DT_REG, "loadavg"),
-                de(17, DT_DIR, "sys"), de(27, DT_LNK, "thread-self"),
+                de(17, DT_DIR, "sys"), de(27, DT_LNK, "thread-self"), de(36, DT_REG, "cgroups"),
             ];
             for &pid in view.procs.keys() {
                 let ino = u64::try_from(pid.max(1)).unwrap_or(100).saturating_add(1000);
@@ -441,29 +472,8 @@ impl ProcFs {
             "/proc/net/if_inet6" => file(b"00000000000000000000000000000001 01 80 10 80       lo\n"),
             "/proc/mounts" => Some(ProcNode::File(render_mounts(&view.mounts))),
             "/proc/filesystems" => file(b"nodev\trootfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tsysfs\nnodev\tcgroup2\n"),
-            "/proc/version" => file(b"Linux version 6.12.0-submilli (wasmos@submilli) #1 SMP PREEMPT_DYNAMIC\n"),
             "/proc/uptime" => Some(ProcNode::File(format_uptime(view))),
             "/proc/loadavg" => file(b"0.10 0.10 0.05 1/1 1\n"),
-            "/proc/sys" => Some(ProcNode::Dir(vec![
-                de(17, DT_DIR, "."), de(1, DT_DIR, ".."), de(28, DT_DIR, "fs"), de(18, DT_DIR, "kernel"), de(24, DT_DIR, "net"),
-            ])),
-            "/proc/sys/net" => Some(ProcNode::Dir(vec![de(24, DT_DIR, "."), de(17, DT_DIR, ".."), de(25, DT_DIR, "ipv4")])),
-            "/proc/sys/net/ipv4" => Some(ProcNode::Dir(vec![
-                de(25, DT_DIR, "."), de(24, DT_DIR, ".."), de(26, DT_REG, "ip_local_port_range"),
-            ])),
-            "/proc/sys/net/ipv4/ip_local_port_range" => Some(ProcNode::File(
-                format!("{}\t{}\n", crate::net::EPHEMERAL_PORT_FIRST, crate::net::EPHEMERAL_PORT_LAST).into_bytes(),
-            )),
-            "/proc/sys/kernel" => Some(ProcNode::Dir(vec![
-                de(18, DT_DIR, "."), de(17, DT_DIR, ".."), de(19, DT_REG, "osrelease"),
-                de(20, DT_REG, "ostype"), de(21, DT_REG, "hostname"), de(22, DT_REG, "pid_max"),
-                de(23, DT_REG, "ngroups_max"),
-            ])),
-            "/proc/sys/kernel/osrelease" => file(b"6.12.0-submilli\n"),
-            "/proc/sys/kernel/ostype" => file(b"Linux\n"),
-            "/proc/sys/kernel/hostname" => file(b"wasmos\n"),
-            "/proc/sys/kernel/pid_max" => file(b"32768\n"),
-            "/proc/sys/kernel/ngroups_max" => file(b"65536\n"),
             "/proc/cpuinfo" => Some(ProcNode::File(format_cpuinfo(view.vcpu_count))),
             "/proc/stat" => Some(ProcNode::File(format_proc_stat(view))),
             "/proc/meminfo" => {
@@ -475,7 +485,7 @@ impl ProcFs {
                 );
                 Some(ProcNode::File(txt.into_bytes()))
             }
-            _ => crate::inotify::proc_sys_node(norm_path),
+            _ => super::proc_sys::lookup(norm_path, view),
         }
     }
 }

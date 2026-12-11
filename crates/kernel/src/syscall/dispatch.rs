@@ -14,7 +14,7 @@ use wasmos_abi::syscalls::{SYSCALL_SPECS, nr};
 use super::seam::{SyscallCtx, SyscallOutcome};
 use super::{
     arg_i32, arg_i64, arg_u64, clone3, copy, fs, inotify, io, memfd, mm, net, poll, prctl,
-    process, riscv, signal, signal_ext, small_pages, sync, time_sys, timerfd, timers,
+    process, riscv, signal, signal_ext, small_pages, sync, sysinfo, time_sys, timerfd, timers,
 };
 use crate::state::ForkRequest;
 
@@ -185,7 +185,9 @@ const TASK_SYNC_SIG_TIME_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::SETSID, |c, _| process::sys_setsid(c)),
     (nr::GETGROUPS, sys_ok_zero),
     (nr::SETGROUPS, sys_ok_zero),
-    (nr::UNAME, |c, a| time_sys::sys_uname(c, arg_u64(a, 0))),
+    (nr::UNAME, |c, a| sysinfo::sys_uname(c, arg_u64(a, 0))),
+    (nr::SETHOSTNAME, |c, a| sysinfo::sys_sethostname(c, arg_u64(a, 0), arg_i32(a, 1))),
+    (nr::SETDOMAINNAME, |c, a| sysinfo::sys_setdomainname(c, arg_u64(a, 0), arg_i32(a, 1))),
     (nr::GETRLIMIT, |c, a| time_sys::sys_prlimit64(c, 0, arg_i32(a, 0), 0, arg_u64(a, 1))),
     (nr::SETRLIMIT, |c, a| time_sys::sys_prlimit64(c, 0, arg_i32(a, 0), arg_u64(a, 1), 0)),
     (nr::GETRUSAGE, |c, a| time_sys::sys_getrusage(c, arg_i32(a, 0), arg_u64(a, 1))),
@@ -200,7 +202,7 @@ const TASK_SYNC_SIG_TIME_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::GETGID, |c, _| process::sys_getugid(c)),
     (nr::GETEGID, |c, _| process::sys_getugid(c)),
     (nr::GETTID, |c, _| process::sys_gettid(c)),
-    (nr::SYSINFO, |c, a| time_sys::sys_sysinfo(c, arg_u64(a, 0))),
+    (nr::SYSINFO, |c, a| sysinfo::sys_sysinfo(c, arg_u64(a, 0))),
     (nr::CLONE, |c, a| process::sys_clone(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3), arg_u64(a, 4))),
     (nr::CLONE3, |c, a| clone3::sys_clone3(c, arg_u64(a, 0), arg_u64(a, 1))),
     (nr::EXECVE, |c, a| process::sys_execve(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2))),

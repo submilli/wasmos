@@ -3,7 +3,6 @@
 //! and `mmap` and `read` of an open host file keep to what the budget has left. Base-image
 //! files are handed out shared, not copied.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use wasmos_abi::Errno;
@@ -25,22 +24,7 @@ const HUGE_LEN: u64 = 4 << 20;
 const FAR: u64 = 2 << 20;
 
 fn empty_view() -> ProcView {
-    ProcView {
-        current_pid: 1,
-        current_tid: 1,
-        mounts: Default::default(),
-        vcpu_count: 1,
-        mem_total_bytes: 64 << 20,
-        mem_used_bytes: 0,
-        mem_oom_count: 0,
-        mem_oom_kill_count: 0,
-        pids_max: crate::state::DEFAULT_PIDS_MAX,
-        pids_current: 1,
-        pids_max_events: 0,
-        uptime_ticks: 0,
-        boot_time_secs: 0,
-        procs: BTreeMap::new(),
-    }
+    ProcView::idle(1, 64 << 20, crate::state::DEFAULT_PIDS_MAX)
 }
 
 /// A probed host directory with `huge.bin` ([`HUGE_LEN`] bytes of `0xAB`) and the 64-byte

@@ -80,6 +80,8 @@ impl KernelState {
                 .unwrap_or(0),
             boot_time_secs: self.clock.boot_time().as_secs(),
             procs,
+            uts: self.uts.clone(),
+            oom_group: matches!(self.budget.oom_policy(), crate::oom::OomPolicy::KillOs),
         }
     }
 

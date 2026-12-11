@@ -36,6 +36,7 @@ pub mod signal_ext;
 mod spawn_actions;
 pub mod spawn_async;
 pub mod sync;
+pub mod sysinfo;
 pub mod time_sys;
 pub mod timerfd;
 pub mod timers;
@@ -68,6 +69,8 @@ mod fork_fb_tests;
 mod fork_refusal_tests;
 #[cfg(test)]
 mod prctl_tests;
+#[cfg(test)]
+mod sysinfo_tests;
 #[cfg(test)]
 mod pty_session_tests;
 #[cfg(test)]

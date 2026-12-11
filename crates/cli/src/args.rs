@@ -119,6 +119,12 @@ pub(crate) struct RunArgs {
     /// Most memory mappings (VMAs) the OS may hold at once; each is a host mapping (`vm.max_map_count`).
     #[arg(long = "max-vmas", default_value = "16384", value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) max_vmas: u64,
+    /// Most tasks, processes and threads together, the OS may hold (`pids.max`).
+    #[arg(long = "pids-limit", default_value = "4096", value_parser = clap::value_parser!(u64).range(1..))]
+    pub(crate) pids_limit: u64,
+    /// Host name of the OS: `uname -n`, `/etc/hostname`, and a name of loopback in `/etc/hosts`.
+    #[arg(long = "hostname", default_value = "wasmos")]
+    pub(crate) hostname: String,
     /// Override on-disk compiled-module cache directory (defaults to `$WASMOS_CACHE_DIR` or `$SUBMILLI_HOME/wasmos/cache`, where `SUBMILLI_HOME` defaults to `~/.submilli`).
     #[arg(long = "cache-dir")]
     pub(crate) cache_dir: Option<PathBuf>,

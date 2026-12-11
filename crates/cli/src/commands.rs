@@ -149,6 +149,8 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
             memory_max: mem_limit,
             oom_policy,
             max_vmas: args.max_vmas,
+            pids_max: args.pids_limit,
+            hostname: args.hostname,
             net: network,
             host_net,
             console,
