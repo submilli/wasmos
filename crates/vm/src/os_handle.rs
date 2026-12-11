@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 use crate::epoch::EpochRunGuard;
 use crate::error::{KernelBug, OsOutcome, RunOutput};
 use crate::os::Os;
+use crate::os_shutdown::until_ended;
 use crate::run_queue::{VcpuTaskGuard, VcpuTracker};
 use crate::scheduler::run_vcpu_loops;
 use crate::session::collect_run_output;
@@ -34,8 +35,10 @@ pub enum OsState {
     Created,
     /// Started: the main process is booted and the vCPUs run.
     Running,
-    /// The run is over (the main process exited, the memory limit ended the OS, nothing can
-    /// run again, or the embedder dropped the [`OsHandle`]) and what is left is being torn down.
+    /// The embedder asked for a shutdown and the grace period runs ([`Os::shutdown`]), or the
+    /// run is over (the main process exited, the memory limit ended the OS, nothing can run
+    /// again, or the embedder killed it or dropped the [`OsHandle`]) and what is left is being
+    /// torn down.
     ShuttingDown,
     /// Every process, `Store` and task of the OS is gone.
     Ended,
@@ -99,7 +102,8 @@ impl Os {
     /// Ends the OS now (`docs/arch.md` §12.2, §12.3): every process is killed and the run ends
     /// with [`OsOutcome::Shutdown`], unless it has already ended with another outcome.
     /// [`OsHandle::wait`] returns once the OS is torn down. Killing an OS that has not started
-    /// yet makes it end as soon as it starts.
+    /// yet makes it end as soon as it starts. The last step of [`Os::shutdown`], and what cuts
+    /// its grace period short.
     pub fn kill(&self) {
         self.sched.end_with(OsOutcome::Shutdown);
         self.bump_epoch_for_shutdown();
@@ -146,7 +150,7 @@ impl Drop for OsHandle {
 /// One run of an OS: the vCPU loops and event tasks until they finish, then the teardown.
 async fn supervise(os: Arc<Os>, booted: bool, epoch_run: EpochRunGuard) -> RunOutput {
     let tracker = Arc::clone(os.sched.tracker());
-    let ran = if booted { run_vcpu_loops(&os, &tracker).await } else { Ok(()) };
+    let ran = if booted { until_ended(&os, run_vcpu_loops(&os, &tracker)).await } else { Ok(()) };
     finish_os_teardown(&os, &tracker).await;
     let out = collect_run_output(&os, ran.err());
     os.mark_ended();

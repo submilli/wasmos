@@ -31,6 +31,7 @@ use crate::host::Host;
 use crate::inspect::MainProcess;
 use crate::metrics::{KernelLockGuard, SchedulerMetricsInner, acquire_kernel_lock};
 use crate::os_handle::OsState;
+use crate::os_shutdown::ShutdownRequest;
 use crate::process_vm::ProcessVm;
 use crate::run_queue::{OsRunQueue, VmRunState};
 use crate::session::BootSpec;
@@ -68,6 +69,8 @@ pub struct Os {
     pub(crate) boot: Option<BootSpec>,
     started: AtomicBool,
     ended: AtomicBool,
+    /// The embedder's shutdown, once it asked for one (`crate::os_shutdown`).
+    pub(crate) shutdown: ShutdownRequest,
 }
 
 /// What an [`Os`] is made of (`crate::session::build_os`).
@@ -124,6 +127,7 @@ impl Os {
             boot: Some(boot),
             started: AtomicBool::new(false),
             ended: AtomicBool::new(false),
+            shutdown: ShutdownRequest::default(),
         }
     }
 
@@ -134,7 +138,7 @@ impl Os {
             OsState::Ended
         } else if !self.started.load(Ordering::Acquire) {
             OsState::Created
-        } else if self.sched.is_stopped() {
+        } else if self.sched.is_stopped() || self.shutdown.is_requested() {
             OsState::ShuttingDown
         } else {
             OsState::Running

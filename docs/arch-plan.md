@@ -206,7 +206,7 @@ Last updated: 2026-12-11. This is the only place status is recorded.
 | M7-05 | `HostNet` and policy | L | Fable 5.2 | M2-05 | `done` |
 | M7-06 | Console | M | Opus 5.5 | M7-01 | `done` |
 | M7-07 | Limits and budget audit | L | Fable 5.2 | M3-05 | `done` |
-| M7-08 | Init and shutdown | S | Opus 5.5 | M7-01 | `ready` |
+| M7-08 | Init and shutdown | S | Opus 5.5 | M7-01 | `done` |
 | M7-09 | System information | S | Opus 5.5 | M3-05, M2-08 | `ready` |
 | M7-10 | Authority lint | S | Opus 5.5 | M7-04, M7-05 | `ready` |
 
@@ -1826,6 +1826,13 @@ Repo: K · Depends: M3-05 · Model: Fable 5.2
 Repo: K · Depends: M7-01 · Model: Opus 5.5
 - **Do:** Re-parenting and reaping, pid 1 exit ending the OS, the shutdown sequence.
 - **Done when:** shutdown of an OS with a process that ignores `SIGTERM` completes after the grace period.
+- **Outcome (2026-12-11):**
+  - **Already there.** Re-parenting and reaping were built with the subreaper and the built-in init (`crates/kernel/src/sched/reaper.rs`, `init.rs`; `reaper_tests.rs`, `init_tests.rs`, `crates/vm/tests/subreaper.rs`, `builtin_init.rs`), and the main process's exit ending the OS with M7-01 and M7-02 (`PostStep::ProcessExited { main_exited }`, `os_outcomes.rs`). This issue added only the shutdown sequence.
+  - **The sequence (`crates/vm/src/os_shutdown.rs`; `docs/arch.md` §12.2).** `Os::shutdown(grace)` sends `SIGTERM` to the main process, under the built-in init PID 2, and returns; if the OS has not ended when `grace` has passed, it is killed as `Os::kill` kills it. `OsHandle::stop(grace)` is that and `wait`, as `docker stop -t` is; it is not called `shutdown` because the handle dereferences to the `Os`, and the two would shadow each other. The outcome is the main process's when it ends in time and `Shutdown` when it had to be killed. `Os::state` is `ShuttingDown` from the call on. A second call changes nothing, `kill` cuts the grace period short, and an OS that has not started, which has no process to signal, is killed.
+  - **The grace period belongs to the run's supervisor task**, which already waited for the vCPU loops and now waits for whichever ends first (`until_ended`, called from `supervise` in `os_handle.rs`). So no timer task outlives the OS, and whoever holds an `Os` can shut it down. It is host time (`tokio::time::sleep`), the embedder's bookkeeping, not the OS's clock, which can be a test's fake one; it reads no host clock, so `architecture_guards_caps.rs` is unchanged. `architecture_guards_vm.rs` now checks that the supervisor calls `run_vcpu_loops` rather than that it awaits it directly.
+  - **Not done.** `wasmos run` needs no shutdown of its own: the host's `SIGTERM` already reaches the guest's main process, as `docker run` proxies it, and a guest that ignores it is ended by the host's `SIGKILL`. The daemon of M8 is the first embedder that stops an OS on its own.
+  - **Tests (`crates/vm/tests/os_shutdown.rs`, 5).** A main process that ignores `SIGTERM` and sleeps, with a spinning child: still both there halfway through a 400 ms grace period, the OS shutting down; ended after it, as `Shutdown` (143), with everything released. A main process that takes the default action ends with `Signaled(SIGTERM)` long before an hour's grace period, and under the built-in init the signal reaches PID 2. A `kill` during the grace period ends it early, after a second `shutdown` with no grace changed nothing. An OS shut down before it starts ends as `Shutdown`. 20 runs in a row, all passing.
+  - **Verified:** clippy (workspace) clean; `cargo test --workspace --all-targets` 1276 passed; `check-fixtures.py` (56); conformance 45/45. `wpkg` and `fuzz` depend on no changed crate.
 
 ### M7-09 · System information `S`
 Repo: K · Depends: M3-05, M2-08 · Model: Opus 5.5

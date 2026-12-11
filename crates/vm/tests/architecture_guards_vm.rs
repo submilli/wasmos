@@ -414,7 +414,8 @@ fn os_owns_run_queue_vm_state_is_removed_and_scheduler_is_vcpu_loop() {
     }
 
     // 3. `scheduler.rs` expresses execution as `vcpu_loop(os: Arc<Os>)` over `os.sched.next`,
-    //    and the supervisor of a run (`os_handle.rs`) delegates to it without a loop of its own.
+    //    and the supervisor of a run (`os_handle.rs`) delegates to it without a loop of its own
+    //    (it runs the loops under the shutdown's grace period, `os_shutdown.rs`, M7-08).
     let sched_rs = fs::read_to_string(root.join("crates/vm/src/scheduler.rs"))
         .unwrap_or_else(|e| panic!("read scheduler.rs: {e}"));
     assert!(
@@ -429,7 +430,7 @@ fn os_owns_run_queue_vm_state_is_removed_and_scheduler_is_vcpu_loop() {
         .unwrap_or_else(|| panic!("missing supervise in os_handle.rs"));
     let body = tail.split_once("\n}\n").map_or(tail, |(body, _)| body);
     assert!(
-        body.contains("run_vcpu_loops(&os, &tracker).await") && !body.contains("loop {"),
+        body.contains("run_vcpu_loops(&os, &tracker)") && !body.contains("loop {"),
         "the supervisor must delegate scheduling to `run_vcpu_loops` with no inline loop (M2-02, M2-03)"
     );
 }

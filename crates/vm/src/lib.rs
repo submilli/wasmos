@@ -40,6 +40,7 @@ pub mod module_cache;
 pub mod os;
 mod os_config;
 mod os_handle;
+pub(crate) mod os_shutdown;
 pub(crate) mod os_instance;
 pub(crate) mod process_vm;
 pub mod run_queue;
