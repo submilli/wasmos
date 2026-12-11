@@ -98,6 +98,8 @@ impl OverlayTmpFs {
             return Err(Errno::Einval);
         }
 
+        // The entry takes its new name, and what a longer one costs, before anything moves.
+        self.rename_dentry(old_d_id, new_parent, new_name)?;
         let now = self.now();
         let _ = self.detach_child_entry(old_parent, old_name);
         if old_is_dir {
@@ -113,10 +115,6 @@ impl OverlayTmpFs {
             self.mark_dentry_unlinked(replaced_d);
         }
 
-        if let Some(d) = self.dentries.get_mut(&old_d_id) {
-            d.parent = new_parent;
-            d.name = new_name.to_string();
-        }
         if let Some(np) = self.inodes.get_mut(&new_parent) {
             if let InodeKind::Dir { entries, .. } = &mut np.kind {
                 entries.insert(new_name.to_string(), old_d_id);
@@ -159,13 +157,18 @@ impl OverlayTmpFs {
         }
 
         let now = self.now();
+        // The two entries swap names, and with them what each name is charged.
+        let old_charged = self.dentries.get(&old_d_id).map_or(0, |d| d.charged);
+        let new_charged = self.dentries.get(&new_d_id).map_or(0, |d| d.charged);
         if let Some(d) = self.dentries.get_mut(&old_d_id) {
             d.parent = new_parent;
             d.name = new_name.to_string();
+            d.charged = new_charged;
         }
         if let Some(d) = self.dentries.get_mut(&new_d_id) {
             d.parent = old_parent;
             d.name = old_name.to_string();
+            d.charged = old_charged;
         }
         if let Some(op) = self.inodes.get_mut(&old_parent) {
             if let InodeKind::Dir { entries, .. } = &mut op.kind {

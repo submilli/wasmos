@@ -23,6 +23,7 @@ pub mod ipc_sem;
 pub mod ipc_shm;
 pub mod memfd;
 pub mod mm;
+mod mm_limits;
 pub mod net;
 pub mod poll;
 pub mod prctl;

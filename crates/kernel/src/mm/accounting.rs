@@ -381,11 +381,11 @@ impl AddressSpace {
             .saturating_add(expected_vmas.saturating_mul(VMA_METADATA_BYTES));
         let excess_bytes = acc.bytes_guard.bytes().saturating_sub(expected_bytes);
         if excess_bytes > 0 {
-            acc.bytes_guard.release_partial(excess_bytes);
+            acc.bytes_guard.shrink(excess_bytes);
         }
         let excess_vmas = acc.vma_guard.count().saturating_sub(expected_vmas);
         if excess_vmas > 0 {
-            acc.vma_guard.release_partial(excess_vmas);
+            acc.vma_guard.shrink(excess_vmas);
         }
     }
 }

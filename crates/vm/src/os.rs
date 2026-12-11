@@ -169,7 +169,12 @@ impl Os {
                 .install_builtin_init(&resolved.argv)
                 .map_err(|_| KernelBug::Invariant("built-in init installed into a non-empty kernel"))?;
         }
-        let root_fds = init_root_fds(kernel, boot.tty);
+        // The main process's descriptors and kernel entries are charged like any other's
+        // (`docs/arch.md` §6.3): a memory limit that cannot hold them cannot load the process.
+        let no_room = |_| GuestFault::oom("the OS memory limit cannot hold the main process");
+        let root_fds = init_root_fds(kernel, boot.tty).map_err(no_room)?;
+        let charge = kernel.charge_process(&resolved.argv, &boot.env).map_err(no_room)?;
+        let thread_charge = kernel.charge_thread().map_err(no_room)?;
         let main_pid = kernel.main_pid;
         os.set_main_pid(main_pid);
 
@@ -180,6 +185,8 @@ impl Os {
             cwd: normalize_lexical(&boot.cwd),
             wasm_bytes: resolved.bytes,
             wasm_budget: resolved.budget,
+            charge,
+            thread_charge,
             module,
             target_header,
         };

@@ -202,6 +202,14 @@ fn run(ctx: &mut SyscallCtx<'_>, plan: &Plan) -> SyscallOutcome {
             return finish(ctx, Err(Errno::Enoent));
         };
         let dst = dst_bind.zip(plan.dst_pos.map(Pos::at));
+        // `RLIMIT_FSIZE`: a copy into a host file is a write to it.
+        let room = dst.as_ref().map_or(Ok(u64::MAX), |(_, at)| {
+            ctx.kernel.fsize_room(*at, u64::try_from(want).unwrap_or(u64::MAX))
+        });
+        let want = match room {
+            Ok(room) => want.min(usize::try_from(room).unwrap_or(usize::MAX)),
+            Err(e) => return finish(ctx, Err(e)),
+        };
         let limit = ctx.kernel.vfs.budget_limit();
         let src_file = ctx.kernel.ofd_host_file(plan.src.ofd_id);
         let dst_file = ctx.kernel.ofd_host_file(plan.dst.ofd_id);

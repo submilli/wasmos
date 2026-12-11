@@ -1,9 +1,10 @@
 //! The connections a listening socket holds until the guest accepts them.
 //!
-//! The queue is bounded for connections from the host, which a peer outside the OS makes: the
-//! accept loop of a host listener takes one only while the queue is shorter than the backlog
-//! the guest gave `listen` (`host_notify::spawn_accept_loop`). Connections from inside the OS
-//! are pushed as they are made.
+//! The queue is bounded by the backlog the guest gave `listen`, whoever connects. The accept
+//! loop of a host listener takes a connection from the host only while the queue is shorter
+//! than that (`host_notify::spawn_accept_loop`), so a peer outside the OS waits in the host's
+//! own queue. A `connect` from inside the OS finds the queue full and waits for room, or gets
+//! `EAGAIN` on a non-blocking socket ([`AcceptQueue::has_room`], [`AcceptQueue::wake_when_room`]).
 
 #![forbid(unsafe_code)]
 
@@ -13,8 +14,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::Notify;
+use wasmos_abi::linux::{EPOLLWRNORM, POLLOUT};
 
 use crate::budget::BudgetGuard;
+use crate::event::WaitQueue;
 
 use super::host_net::HostTcpStream;
 use super::in_store::InStorePendingAccept;
@@ -37,6 +40,17 @@ struct Pending {
     queue: VecDeque<PendingAccept>,
     /// The listener is gone: what arrives now is dropped.
     closed: bool,
+    /// Sockets inside the OS whose `connect` found the queue full, each once: they are woken
+    /// when there is room, or when the listener closes.
+    blocked: Vec<WaitQueue>,
+}
+
+impl Pending {
+    fn wake_blocked(&mut self) {
+        for wq in self.blocked.drain(..) {
+            wq.notify(POLLOUT | EPOLLWRNORM);
+        }
+    }
 }
 
 pub(super) struct AcceptQueue {
@@ -65,6 +79,27 @@ impl AcceptQueue {
     pub(super) fn set_backlog(&self, backlog: i32) {
         self.limit.store(limit_of(backlog), Ordering::Release);
         self.room.notify_waiters();
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner).wake_blocked();
+    }
+
+    /// Whether a connection from inside the OS may be queued now. `false` once the listener
+    /// has closed.
+    pub(super) fn has_room(&self) -> bool {
+        let guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        !guard.closed && guard.queue.len() < self.limit.load(Ordering::Acquire)
+    }
+
+    /// Whether the listener has closed.
+    pub(super) fn is_closed(&self) -> bool {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner).closed
+    }
+
+    /// Has `wq` notified once the queue has room or the listener is gone.
+    pub(super) fn wake_when_room(&self, wq: &WaitQueue) {
+        let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.blocked.iter().any(|w| w.same(wq)) {
+            guard.blocked.push(wq.clone());
+        }
     }
 
     /// The backlog a host listener is opened with.
@@ -98,13 +133,21 @@ impl AcceptQueue {
         let dropped = {
             let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             guard.closed = true;
+            guard.wake_blocked();
             std::mem::take(&mut guard.queue)
         };
         drop(dropped);
     }
 
     pub(super) fn pop(&self) -> Option<PendingAccept> {
-        let popped = self.pending.lock().unwrap_or_else(PoisonError::into_inner).queue.pop_front();
+        let popped = {
+            let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let popped = guard.queue.pop_front();
+            if popped.is_some() {
+                guard.wake_blocked();
+            }
+            popped
+        };
         if popped.is_some() {
             self.room.notify_waiters();
         }

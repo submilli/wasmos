@@ -411,5 +411,7 @@ fn memfd_sealing_full_matrix_and_active_mapping_ebusy() {
     assert_eq!(h.call(|c| sys_close(c, ro)), SyscallOutcome::ok(0));
     assert_eq!(h.call(|c| sys_close(c, mfd)), SyscallOutcome::ok(0));
     assert_eq!(h.kernel.shm.live_bytes(), 0);
-    assert_eq!(h.kernel.budget.used(), base_used);
+    // `/tmp/reg_no_seal` is still there, and so are its inode and name.
+    let left = h.kernel.vfs.tmpfs_metadata_bytes();
+    assert_eq!(h.kernel.budget.used(), base_used.saturating_add(left));
 }

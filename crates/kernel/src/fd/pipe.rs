@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use wasmos_abi::Errno;
 
-use crate::budget::{BudgetedVec, MemoryBudget};
+use crate::budget::{BudgetGuard, BudgetedVec, MemoryBudget};
+use crate::charge::PIPE_BYTES;
 use crate::event::WaitQueue;
 
 /// Default Linux pipe capacity (64 KiB).
@@ -121,11 +122,14 @@ pub struct PipeChannel {
     pub open_wq: WaitQueue,
     pub read_wq: WaitQueue,
     pub write_wq: WaitQueue,
+    /// The channel itself ([`PIPE_BYTES`]); the buffer carries its own charge.
+    _charge: BudgetGuard,
 }
 
 impl PipeChannel {
     pub fn new(budget: &Arc<MemoryBudget>, cap: usize) -> Result<Self, Errno> {
         Ok(Self {
+            _charge: budget.try_reserve(PIPE_BYTES)?,
             buf: PipeRingBuf::new(budget, cap)?,
             readers: 1,
             writers: 1,
@@ -141,6 +145,7 @@ impl PipeChannel {
     pub fn new_fifo(budget: &Arc<MemoryBudget>, cap: usize) -> Result<Self, Errno> {
         let io_wq = WaitQueue::new();
         Ok(Self {
+            _charge: budget.try_reserve(PIPE_BYTES)?,
             buf: PipeRingBuf::new(budget, cap)?,
             readers: 0,
             writers: 0,
@@ -167,7 +172,8 @@ mod tests {
         let chan_res = PipeChannel::new(&budget, 8);
         assert!(chan_res.is_ok());
         let Ok(mut chan) = chan_res else { return };
-        assert_eq!(budget.used(), 8);
+        // The buffer and the channel that holds it.
+        assert_eq!(budget.used(), 8 + PIPE_BYTES);
         assert_eq!(chan.buf.capacity(), 8);
         assert!(chan.buf.is_empty());
 

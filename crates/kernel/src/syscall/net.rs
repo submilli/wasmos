@@ -17,7 +17,7 @@ use wasmos_abi::linux::{
 use super::seam::{SyscallCtx, SyscallOutcome};
 use crate::fd::{FdEntry, OpenFileKind};
 use crate::mem::GuestMem;
-use crate::net::GuestSockAddr;
+use crate::net::{ConnectStep, GuestSockAddr};
 use crate::state::KernelState;
 
 /// Resolves `fd` in the active process to `(sock_id, is_nonblocking)`.
@@ -59,7 +59,7 @@ fn install_socket_fd(
     cloexec: bool,
 ) -> Result<(i32, u64), Errno> {
     let status = if nonblock { O_RDWR | O_NONBLOCK } else { O_RDWR };
-    let ofd_id = kernel.alloc_ofd(OpenFileKind::Socket(sock_id), status);
+    let ofd_id = kernel.alloc_ofd(OpenFileKind::Socket(sock_id), status)?;
     match kernel.alloc_proc_fd(0).and_then(|fd| {
         kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
         Ok(fd)
@@ -237,12 +237,12 @@ pub fn sys_connect(ctx: &mut SyscallCtx<'_>, fd: i32, addr_ptr: u64, addrlen: i3
         Err(e) => return SyscallOutcome::err(e),
     };
 
-    match ctx.kernel.net.start_or_poll_connect(sock_id, &target) {
-        Ok(true) => SyscallOutcome::ok(0),
-        Ok(false) => {
-            if nonblock {
-                return SyscallOutcome::err(Errno::Einprogress);
-            }
+    match ctx.kernel.net.connect_step(sock_id, &target) {
+        Ok(ConnectStep::Connected) => SyscallOutcome::ok(0),
+        // A full backlog inside the OS: `EAGAIN` as Linux's `AF_UNIX` gives, or wait for room.
+        Ok(ConnectStep::BacklogFull) if nonblock => SyscallOutcome::err(Errno::Eagain),
+        Ok(_) if nonblock => SyscallOutcome::err(Errno::Einprogress),
+        Ok(_) => {
             if let Some(sig_out) = ctx.check_signals_for_wait(true) {
                 return sig_out;
             }

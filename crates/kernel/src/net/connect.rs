@@ -16,6 +16,7 @@ use wasmos_abi::linux::{
 };
 
 use crate::budget::BudgetGuard;
+use crate::charge::SOCKET_BYTES;
 use crate::event::WaitQueue;
 
 use super::accept_queue::{AcceptQueue, PendingAccept};
@@ -27,10 +28,26 @@ use super::in_store::InStoreEndpoint;
 use super::policy::{NetDirection, NetProto};
 use super::{ListenerState, NetSubsystem, SocketEntry, SocketState};
 
+/// How far a `connect` got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectStep {
+    Connected,
+    /// A connection to the host is being made; the socket becomes writable when it is.
+    InProgress,
+    /// The listener inside the OS has as many connections waiting as its backlog allows. The
+    /// socket is notified when there is room, and `connect` is to be called again.
+    BacklogFull,
+}
+
 impl NetSubsystem {
     /// Charges one host socket to the OS, before the host is asked for it.
     fn charge_host_socket(&self) -> Result<BudgetGuard, Errno> {
         self.budget.try_reserve(HOST_SOCKET_CHARGE).map_err(|_| Errno::Enobufs)
+    }
+
+    /// Charges one socket's own state to the OS (`charge.rs`).
+    pub(super) fn charge_socket(&self) -> Result<BudgetGuard, Errno> {
+        self.budget.try_reserve(SOCKET_BYTES).map_err(|_| Errno::Enobufs)
     }
 
     pub fn listen_socket(&mut self, sock_id: u64, backlog: i32) -> Result<(), Errno> {
@@ -99,27 +116,34 @@ impl NetSubsystem {
         flags: i32,
     ) -> Result<Option<(u64, GuestSockAddr, bool, bool)>, Errno> {
         let (nonblock, cloexec) = ((flags & SOCK_NONBLOCK) != 0, (flags & SOCK_CLOEXEC) != 0);
-        let (dom, sock_type, proto, popped) = {
+        let (dom, sock_type, proto, queue) = {
             let s = self.sockets.get(&listener_sock_id).ok_or(Errno::Ebadf)?;
             let SocketState::Listening(ls) = &s.state else { return Err(Errno::Einval) };
-            (s.domain, s.sock_type, s.protocol, ls.queue.pop())
+            (s.domain, s.sock_type, s.protocol, Arc::clone(&ls.queue))
         };
-        let Some(pending) = popped else { return Ok(None) };
+        if queue.is_empty() {
+            return Ok(None);
+        }
+        // The new socket is charged before the connection leaves the queue: a refused `accept`
+        // loses no connection. One from inside the OS brought its charge with it.
+        let fresh = self.charge_socket()?;
+        let Some(pending) = queue.pop() else { return Ok(None) };
 
         let id = self.alloc_sock_id();
-        let (peer_addr, bound_addr, server_wq, state) = match pending {
-            PendingAccept::InStore(ins) => {
+        let (peer_addr, bound_addr, server_wq, state, charge) = match pending {
+            PendingAccept::InStore(mut ins) => {
+                let charge = ins.take_charge();
                 let (peer, local, wq, ep) = ins.into_accepted();
-                (peer, Some(local), wq, SocketState::InStoreStream(ep))
+                (peer, Some(local), wq, SocketState::InStoreStream(ep), charge)
             }
             PendingAccept::Host { stream, local, peer, charge } => {
                 let wq = self.new_wq();
                 let ht = HostTcpSocket::from_accepted(stream, local, peer, wq.clone(), &self.tasks, charge)?;
-                (GuestSockAddr::Inet(peer), Some(GuestSockAddr::Inet(local)), wq, SocketState::HostTcp(ht))
+                (GuestSockAddr::Inet(peer), Some(GuestSockAddr::Inet(local)), wq, SocketState::HostTcp(ht), fresh)
             }
         };
         self.sockets
-            .insert(id, SocketEntry::new(id, dom, sock_type, proto, bound_addr, server_wq, state));
+            .insert(id, SocketEntry::new(id, dom, sock_type, proto, bound_addr, server_wq, state, charge));
         Ok(Some((id, peer_addr, nonblock, cloexec)))
     }
 
@@ -131,16 +155,27 @@ impl NetSubsystem {
         server_addr: GuestSockAddr,
         update_bound: bool,
         client_wq: WaitQueue,
-    ) -> Result<bool, Errno> {
+    ) -> Result<ConnectStep, Errno> {
         let ls_sock = self.sockets.get(&listener_id).ok_or(Errno::Econnrefused)?;
         let SocketState::Listening(ls) = &ls_sock.state else { return Err(Errno::Econnrefused) };
         let (queue, listener_wq) = (Arc::clone(&ls.queue), ls_sock.wq.clone());
+        // The backlog bounds what a guest can queue on a listener nobody accepts from.
+        if !queue.has_room() {
+            if queue.is_closed() {
+                return Err(Errno::Econnrefused);
+            }
+            queue.wake_when_room(&client_wq);
+            return Ok(ConnectStep::BacklogFull);
+        }
+        // The socket the connection becomes at `accept`, charged while it waits.
+        let charge = self.charge_socket()?;
         let (ep_client, pending) = InStoreEndpoint::connect_to_listener(
             Arc::clone(&self.budget),
             client_addr.clone(),
             server_addr,
             client_wq,
             &listener_wq,
+            charge,
         );
         queue.push(PendingAccept::InStore(pending));
         if let Some(s) = self.sockets.get_mut(&sock_id) {
@@ -149,15 +184,26 @@ impl NetSubsystem {
             }
             s.state = SocketState::InStoreStream(ep_client);
         }
-        Ok(true)
+        Ok(ConnectStep::Connected)
     }
 
+    /// [`Self::connect_step`] for callers that do not wait: `Ok(true)` once connected,
+    /// `Ok(false)` while a connection to the host is made, `EAGAIN` for a full backlog.
     pub fn start_or_poll_connect(&mut self, sock_id: u64, target: &GuestSockAddr) -> Result<bool, Errno> {
+        match self.connect_step(sock_id, target)? {
+            ConnectStep::Connected => Ok(true),
+            ConnectStep::InProgress => Ok(false),
+            ConnectStep::BacklogFull => Err(Errno::Eagain),
+        }
+    }
+
+    pub fn connect_step(&mut self, sock_id: u64, target: &GuestSockAddr) -> Result<ConnectStep, Errno> {
+        let step = |connected: bool| if connected { ConnectStep::Connected } else { ConnectStep::InProgress };
         let (dom, sock_type, ipv6_v6only, client_wq) = {
             let s = self.sockets.get(&sock_id).ok_or(Errno::Ebadf)?;
             match &s.state {
                 SocketState::InStoreStream(_) => return Err(Errno::Eisconn),
-                SocketState::HostTcp(ht) => return ht.poll_connect(),
+                SocketState::HostTcp(ht) => return ht.poll_connect().map(step),
                 SocketState::Listening(_) | SocketState::Netlink(_) => return Err(Errno::Einval),
                 SocketState::Datagram(_) | SocketState::Unconnected => {}
             }
@@ -175,7 +221,7 @@ impl NetSubsystem {
                     tasks: &self.tasks,
                 };
                 dg.connect(target.clone(), ipv6_v6only, &env)?;
-                return Ok(true);
+                return Ok(ConnectStep::Connected);
             }
         }
 
@@ -212,7 +258,7 @@ impl NetSubsystem {
                 if let Some(s) = self.sockets.get_mut(&sock_id) {
                     s.state = SocketState::HostTcp(ht);
                 }
-                Ok(false)
+                Ok(ConnectStep::InProgress)
             }
             GuestSockAddr::UnixUnnamed | GuestSockAddr::Netlink { .. } => Err(Errno::Einval),
         }

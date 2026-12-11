@@ -28,14 +28,14 @@ fn in_store_unix_socketpair_passes_scm_rights_and_loopback_tcp_works() {
         sb.wq
             .subscribe(ep_id, (4, 99), POLLIN, Arc::clone(&ready_state));
     }
-    assert!(ready_state.lock().is_ok_and(|rs| rs.queue.is_empty()));
+    assert!(ready_state.lock().is_ok_and(|rs| rs.is_empty()));
 
     let sent = net.try_send_socket(a, b"ping", None, vec![777]);
     assert_eq!(sent, Ok(Some(4)));
     assert!(
         ready_state
             .lock()
-            .is_ok_and(|rs| rs.queue.front().copied() == Some((4, 99))),
+            .is_ok_and(|rs| rs.keys().first().copied() == Some((4, 99))),
         "WaitQueue should enqueue (fd, ofd_id) into EpollReadyState in O(1)"
     );
 
@@ -93,7 +93,7 @@ fn in_store_unix_socketpair_passes_scm_rights_and_loopback_tcp_works() {
     assert!(
         tcp_ready
             .lock()
-            .is_ok_and(|rs| rs.queue.front().copied() == Some((8, 200))),
+            .is_ok_and(|rs| rs.keys().first().copied() == Some((8, 200))),
         "Client send should notify accepted server socket's WaitQueue"
     );
     let got = net_isolated.try_recv_socket(peer_sock, 128, 0);
@@ -255,19 +255,11 @@ fn drain_epoll_once(ep: &mut EpollInstance, live_events: u32) -> Vec<((i32, u64)
         let Ok(mut rs) = ep.ready_state.lock() else {
             return Vec::new();
         };
-        let n = rs.queue.len();
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            if let Some(k) = rs.queue.pop_front() {
-                rs.queued_set.insert(k, false);
-                out.push(k);
-            }
-        }
-        out
+        rs.take_all()
     };
     let mut delivered = Vec::new();
     for key in batch {
-        if let Some(reg) = ep.regs.get_mut(&key) {
+        if let Some(reg) = ep.reg_mut(key) {
             if reg.disabled {
                 continue;
             }
@@ -329,29 +321,27 @@ fn wait_queue_and_epoll_multi_subscriber_unsubscribe_and_oneshot() {
         .get(&ep2_id)
         .is_some_and(EpollInstance::has_potentially_ready));
     assert_eq!(
-        rs1.lock().ok().map(|r| r.queue.iter().copied().collect::<Vec<_>>()),
+        rs1.lock().ok().map(|r| r.keys()),
         Some(vec![(3, 50)])
     );
     assert_eq!(
-        rs2.lock().ok().map(|r| r.queue.iter().copied().collect::<Vec<_>>()),
+        rs2.lock().ok().map(|r| r.keys()),
         Some(vec![(5, 50)])
     );
 
     // POLLHUP implicitly wakes subscribers even if they only registered POLLOUT.
     wq.notify(POLLHUP);
     assert_eq!(
-        rs1.lock().ok().map(|r| r.queue.iter().copied().collect::<Vec<_>>()),
+        rs1.lock().ok().map(|r| r.keys()),
         Some(vec![(3, 50), (4, 50)])
     );
 
     // Drain queues and unsubscribe ep1 keys (simulating close / EPOLL_CTL_DEL).
     if let Ok(mut r) = rs1.lock() {
-        r.queue.clear();
-        r.queued_set.clear();
+        let _ = r.take_all();
     }
     if let Ok(mut r) = rs2.lock() {
-        r.queue.clear();
-        r.queued_set.clear();
+        let _ = r.take_all();
     }
     wq.unsubscribe(ep1_id, (3, 50));
     wq.unsubscribe(ep1_id, (4, 50));
@@ -371,24 +361,22 @@ fn wait_queue_and_epoll_multi_subscriber_unsubscribe_and_oneshot() {
     let mut ep_oneshot = EpollInstance::new(99);
     let key = (6, 77);
     wq.subscribe(ep_oneshot.id, key, POLLIN, Arc::clone(&ep_oneshot.ready_state));
-    ep_oneshot.regs.insert(
-        key,
-        EpollReg {
-            events: POLLIN,
-            data: 0xcafe_babe,
-            edge_triggered: false,
-            oneshot: true,
-            disabled: false,
-            wait_queue: wq.clone(),
-        },
-    );
+    let reg = EpollReg {
+        events: POLLIN,
+        data: 0xcafe_babe,
+        edge_triggered: false,
+        oneshot: true,
+        disabled: false,
+        wait_queue: wq.clone(),
+    };
+    assert_eq!(ep_oneshot.set_reg(key, reg), Ok(()));
     ep_oneshot.enqueue_key(key);
     assert!(ep_oneshot.has_potentially_ready());
 
     // First poll delivers the ready event and disarms the registration.
     let batch1 = drain_epoll_once(&mut ep_oneshot, POLLIN);
     assert_eq!(batch1, vec![(key, POLLIN, 0xcafe_babe)]);
-    assert_eq!(ep_oneshot.regs.get(&key).map(|r| r.disabled), Some(true));
+    assert_eq!(ep_oneshot.regs().get(&key).map(|r| r.disabled), Some(true));
 
     // Subsequent WaitQueue notifications while disarmed do not emit events.
     wq.notify(POLLIN);
@@ -397,7 +385,7 @@ fn wait_queue_and_epoll_multi_subscriber_unsubscribe_and_oneshot() {
     assert!(!ep_oneshot.has_potentially_ready());
 
     // Rearming (`disabled = false` + `enqueue_key`) delivers the next event once more.
-    if let Some(reg) = ep_oneshot.regs.get_mut(&key) {
+    if let Some(reg) = ep_oneshot.reg_mut(key) {
         reg.disabled = false;
     }
     wq.subscribe(ep_oneshot.id, key, POLLIN, Arc::clone(&ep_oneshot.ready_state));
@@ -406,5 +394,5 @@ fn wait_queue_and_epoll_multi_subscriber_unsubscribe_and_oneshot() {
 
     let batch_rearmed = drain_epoll_once(&mut ep_oneshot, POLLIN);
     assert_eq!(batch_rearmed, vec![(key, POLLIN, 0xcafe_babe)]);
-    assert_eq!(ep_oneshot.regs.get(&key).map(|r| r.disabled), Some(true));
+    assert_eq!(ep_oneshot.regs().get(&key).map(|r| r.disabled), Some(true));
 }

@@ -17,7 +17,7 @@ use crate::budget::{DEFAULT_MAX_VMAS_PER_OS, MemoryBudget};
 use crate::clock::FakeClock;
 use crate::entropy::DeterministicEntropy;
 use crate::event::{NetWakeQueue, WaitQueue};
-use crate::fd::{FdEntry, OpenFileKind};
+use crate::fd::{FdEntry, OpenFileDesc, OpenFileKind};
 use crate::mem::{GuestMem, GuestMemExt, PagePerm, VecGuestMem};
 use crate::net::{NetSubsystem, NetworkConfig};
 use crate::oom::OomPolicy;
@@ -113,9 +113,9 @@ impl SyscallHarness {
             fork_refusals: crate::fork_policy::ForkRefusalLog::new(),
         };
 
-        let in_ofd = kernel.alloc_ofd(OpenFileKind::StdinPipe, 0);
-        let out_ofd = kernel.alloc_ofd(OpenFileKind::StdoutCapture, O_WRONLY);
-        let err_ofd = kernel.alloc_ofd(OpenFileKind::StderrCapture, O_WRONLY);
+        let in_ofd = stdio_ofd(&mut kernel, OpenFileKind::StdinPipe, 0);
+        let out_ofd = stdio_ofd(&mut kernel, OpenFileKind::StdoutCapture, O_WRONLY);
+        let err_ofd = stdio_ofd(&mut kernel, OpenFileKind::StderrCapture, O_WRONLY);
         let fds = BTreeMap::from([
             (0, FdEntry { ofd_id: in_ofd, cloexec: false }),
             (1, FdEntry { ofd_id: out_ofd, cloexec: false }),
@@ -141,7 +141,7 @@ impl SyscallHarness {
                 argv: vec!["/bin/test".to_string()],
                 env: vec!["PATH=/bin".to_string()],
                 wasm_bytes: Arc::from(&b"\0asm\x01\0\0\0"[..]),
-                wasm_budget: None,
+                wasm_budget: None, charge: None,
                 is_dynamic: false,
                 loaded_dsos: Vec::new(),
                 fork_info: crate::fork_policy::ProcessForkInfo::default_instrumented("/bin/test"),
@@ -327,6 +327,31 @@ impl SyscallHarness {
         }
         SyscallOutcome::Block
     }
+}
+
+/// Opens one of the harness's own three descriptions. Unlike [`KernelState::alloc_ofd`] it
+/// charges nothing, and neither do the harness's process and thread: a test starts from a
+/// budget that holds only what the test itself makes, whatever its size.
+fn stdio_ofd(kernel: &mut KernelState, kind: OpenFileKind, status_flags: i32) -> u64 {
+    let id = kernel.next_ofd_id;
+    kernel.next_ofd_id = kernel.next_ofd_id.saturating_add(1);
+    kernel.open_files.insert(
+        id,
+        OpenFileDesc {
+            kind,
+            status_flags,
+            ref_count: 1,
+            charge: kernel.budget.reservation(),
+            pins: 0,
+            wq: WaitQueue::new(),
+            pos_owner: None,
+            pos_wq: WaitQueue::new(),
+            ino: 0,
+            host: None,
+            unlinked: false,
+        },
+    );
+    id
 }
 
 #[cfg(test)]

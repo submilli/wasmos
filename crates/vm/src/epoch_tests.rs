@@ -242,6 +242,7 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
                     env: Vec::new(),
                     wasm_bytes: Arc::from(Vec::<u8>::new()),
                     wasm_budget: None,
+                    charge: None,
                     is_dynamic: false,
                     loaded_dsos: Vec::new(),
                     fork_info: wasmos_kernel::fork_policy::ProcessForkInfo::default_instrumented(

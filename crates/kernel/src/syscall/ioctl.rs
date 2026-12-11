@@ -48,7 +48,7 @@ fn sys_dup_inner(
             }
             (ofd_id, ctx.kernel.alloc_proc_fd(min_fd)?)
         };
-        ctx.kernel.retain_ofd(ofd_id);
+        ctx.kernel.retain_ofd(ofd_id)?;
         ctx.kernel.active_proc_mut()?.fds.insert(newfd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(newfd))
     })();
@@ -69,7 +69,7 @@ pub fn sys_dup3(ctx: &mut SyscallCtx<'_>, oldfd: i32, newfd: i32, flags: i32) ->
             return Err(Errno::Ebusy);
         }
         let ofd_id = ctx.kernel.active_proc()?.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
-        ctx.kernel.retain_ofd(ofd_id);
+        ctx.kernel.retain_ofd(ofd_id)?;
         if let Some(prev) = ctx.kernel.active_proc_mut()?.fds.remove(&newfd) {
             ctx.kernel.release_locks_on_fd_close(pid, prev.ofd_id);
             ctx.kernel.release_ofd(prev.ofd_id);
@@ -190,8 +190,16 @@ pub fn sys_pipe2(ctx: &mut SyscallCtx<'_>, fds_ptr: u64, flags: i32) -> SyscallO
         let pipe_id = ctx.kernel.next_pipe_id;
         ctx.kernel.next_pipe_id = ctx.kernel.next_pipe_id.saturating_add(1);
         ctx.kernel.pipes.insert(pipe_id, chan);
-        let r_ofd = ctx.kernel.alloc_ofd(OpenFileKind::PipeRead(pipe_id), nonblock);
-        let w_ofd = ctx.kernel.alloc_ofd(OpenFileKind::PipeWrite(pipe_id), O_WRONLY | nonblock);
+        // A refused description has closed its own end of the pipe; the other end goes with
+        // the description that holds it, or by hand if it has none yet.
+        let r_ofd = ctx
+            .kernel
+            .alloc_ofd(OpenFileKind::PipeRead(pipe_id), nonblock)
+            .inspect_err(|_| ctx.kernel.release_unowned_kind(&OpenFileKind::PipeWrite(pipe_id)))?;
+        let w_ofd = ctx
+            .kernel
+            .alloc_ofd(OpenFileKind::PipeWrite(pipe_id), O_WRONLY | nonblock)
+            .inspect_err(|_| ctx.kernel.release_ofd(r_ofd))?;
         let p = ctx.kernel.active_proc_mut()?;
         p.fds.insert(rfd, FdEntry { ofd_id: r_ofd, cloexec });
         p.fds.insert(wfd, FdEntry { ofd_id: w_ofd, cloexec });
@@ -423,7 +431,7 @@ mod tests {
         assert_eq!(h.call(|c| sys_ioctl(c, 1, TCGETS, term_ptr)), SyscallOutcome::err(Errno::Enotty));
 
         h.kernel.tty.enabled = true;
-        let tty_ofd = h.kernel.alloc_ofd(OpenFileKind::Tty, 0);
+        let tty_ofd = h.kernel.alloc_ofd(OpenFileKind::Tty, 0).unwrap_or_default();
         if let Ok(p) = h.kernel.active_proc_mut() {
             p.fds.insert(10, FdEntry { ofd_id: tty_ofd, cloexec: false });
             let _ = p.sig_actions.set(SIGWINCH, KSigAction { handler: 4, ..KSigAction::default() });
@@ -442,7 +450,7 @@ mod tests {
         let Ok((sid, _, _)) = h.kernel.net.create_socket(i32::from(AF_INET), SOCK_DGRAM, 0) else {
             panic!("create_socket failed");
         };
-        let sock_ofd = h.kernel.alloc_ofd(OpenFileKind::Socket(sid), 0);
+        let sock_ofd = h.kernel.alloc_ofd(OpenFileKind::Socket(sid), 0).unwrap_or_default();
         if let Ok(p) = h.kernel.active_proc_mut() {
             p.fds.insert(11, FdEntry { ofd_id: sock_ofd, cloexec: false });
         }

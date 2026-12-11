@@ -296,6 +296,9 @@ fn tmpfs_map_shared_budget_no_double_charge_enospc_and_oom_policy() {
     let base_used = h.kernel.budget.used();
     let base_vmas = h.kernel.budget.vma_count();
     let fd = open_file(&mut h, "/tmp/big.dat", O_CREAT | O_RDWR);
+    // The file's inode and name and its description are charged, whatever it holds.
+    let opened = h.kernel.budget.used();
+    assert!(opened > base_used);
     assert_eq!(h.call(|c| sys_ftruncate(c, fd, 600 << 10)), SyscallOutcome::ok(0));
     assert_eq!(h.kernel.vfs.tmpfs_used_bytes(), 600 << 10);
     assert_eq!(h.kernel.shm.live_bytes(), 0);
@@ -305,7 +308,7 @@ fn tmpfs_map_shared_budget_no_double_charge_enospc_and_oom_policy() {
     assert_eq!(h.kernel.shm.live_bytes(), 640 << 10);
     assert_eq!(
         h.kernel.budget.used(),
-        base_used.saturating_add(640 << 10).saturating_add(VMA_METADATA_BYTES)
+        opened.saturating_add(640 << 10).saturating_add(VMA_METADATA_BYTES)
     );
 
     // Mapping a second time and cloning for fork only add VMA metadata (0 extra object bytes).
@@ -313,7 +316,7 @@ fn tmpfs_map_shared_budget_no_double_charge_enospc_and_oom_policy() {
     assert_eq!(h.kernel.shm.live_bytes(), 640 << 10);
     assert_eq!(
         h.kernel.budget.used(),
-        base_used
+        opened
             .saturating_add(640 << 10)
             .saturating_add(2 * VMA_METADATA_BYTES)
     );

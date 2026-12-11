@@ -10,7 +10,9 @@ use crate::state::KernelState;
 use crate::vfs::{ProcFs, ProcTunable, parse_oom_score_adj};
 
 impl KernelState {
-    /// Writes `data` at `offset` (at the end with `append`) to an open [`VfsFileTarget`].
+    /// Writes `data` at `offset` (at the end with `append`) to an open [`VfsFileTarget`], for
+    /// the calling process: of a file of the overlay, only what its `RLIMIT_FSIZE` leaves
+    /// (`rlimit_enforce.rs`), so the count returned can be less than `data`.
     pub fn write_target_at(
         &mut self,
         target: &VfsFileTarget,
@@ -20,6 +22,9 @@ impl KernelState {
     ) -> Result<(usize, u64), Errno> {
         match target {
             VfsFileTarget::Inode { ino, dentry } => {
+                let pos = if append { self.vfs.inode_len(*ino).unwrap_or(offset) } else { offset };
+                let room = self.fsize_room(pos, u64::try_from(data.len()).unwrap_or(u64::MAX))?;
+                let data = data.get(..usize::try_from(room).unwrap_or(usize::MAX)).unwrap_or(data);
                 let res = self.vfs.write_inode_at(*ino, offset, data, append);
                 if res.as_ref().is_ok_and(|&(n, _)| n > 0) {
                     self.fsn_inode_event(*ino, *dentry, IN_MODIFY);

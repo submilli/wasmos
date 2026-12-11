@@ -180,16 +180,20 @@ impl SharedMemObject {
             return Ok(());
         }
         let delta = new_size.saturating_sub(current);
-        let delta_guard = match (&acc.guard, budget) {
-            (Some(_), Some(b)) => Some(b.try_reserve(delta)?),
-            _ => None,
+        let charged = match (&mut acc.guard, budget) {
+            (Some(guard), Some(_)) => {
+                guard.try_grow(delta)?;
+                true
+            }
+            _ => false,
         };
         if let Err(e) = self.backing.grow(new_size) {
-            drop(delta_guard);
+            if let (true, Some(guard)) = (charged, &mut acc.guard) {
+                guard.shrink(delta);
+            }
             return Err(e);
         }
-        if let (Some(existing), Some(added)) = (&mut acc.guard, delta_guard) {
-            existing.absorb(added);
+        if charged {
             acc.charged_size = acc.charged_size.saturating_add(delta);
             if let Some(counter) = &acc.live_counter {
                 counter.fetch_add(delta, Ordering::Release);

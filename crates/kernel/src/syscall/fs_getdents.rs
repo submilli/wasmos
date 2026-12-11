@@ -128,7 +128,12 @@ pub fn sys_getdents64(ctx: &mut SyscallCtx<'_>, fd: i32, dirp: u64, count: u64) 
             VfsFileTarget::Inode { ino, .. } => {
                 let mut state = match dir_stream {
                     DirStream::Cursor(s) => s,
-                    _ => DirCursorState::default(),
+                    // The first read makes the description a directory stream, which
+                    // remembers names: charged once, with the description.
+                    _ => match ctx.kernel.begin_dir_stream(ofd_id) {
+                        Ok(()) => DirCursorState::default(),
+                        Err(e) => return SyscallOutcome::err(e),
+                    },
                 };
                 let update_atime = (status_flags & O_NOATIME) == 0;
                 let encoded =

@@ -14,7 +14,8 @@ use wasmos_abi::linux::{
 use wasmos_abi::wire::KStat;
 
 use super::path::read_slice_at;
-use crate::budget::{BudgetedVec, MemoryBudget};
+use crate::budget::{BudgetGuard, BudgetedVec, MemoryBudget};
+use crate::charge::{DIR_STREAM_NAME_BYTES, FILE_LOCK_BYTES};
 use crate::event::WaitQueue;
 use crate::mm::SharedObjectRef;
 
@@ -144,10 +145,14 @@ impl FileLockEntry {
 }
 
 /// Per-inode POSIX advisory record lock list and optional waiter queue.
-#[derive(Clone, Debug, Default)]
+///
+/// A process can hold any number of locks on one file (every second byte, say), so each entry
+/// is charged to the OS ([`FILE_LOCK_BYTES`]); `ENOLCK` when the budget cannot hold one more.
+#[derive(Debug, Default)]
 pub struct InodeLocks {
     entries: Vec<FileLockEntry>,
     waiters: Option<WaitQueue>,
+    charge: Option<BudgetGuard>,
 }
 
 impl InodeLocks {
@@ -196,10 +201,17 @@ impl InodeLocks {
         }
     }
 
+    /// The entries as a charge.
+    fn cost(entries: usize) -> u64 {
+        u64::try_from(entries).unwrap_or(u64::MAX).saturating_mul(FILE_LOCK_BYTES)
+    }
+
     /// Applies `F_RDLCK`, `F_WRLCK`, or `F_UNLCK` for `(pid, [start, end))`.
-    /// Returns `Ok(true)` when any existing lock was released or downgraded.
+    /// Returns `Ok(true)` when any existing lock was released or downgraded. The list it
+    /// leaves is charged to `budget` first: on `ENOLCK` nothing changed.
     pub fn set_lock(
         &mut self,
+        budget: &Arc<MemoryBudget>,
         pid: i32,
         kind: i16,
         start: u64,
@@ -211,7 +223,7 @@ impl InodeLocks {
         let mut next = Vec::with_capacity(self.entries.len().saturating_add(2));
         let mut released_or_downgraded = false;
 
-        for e in self.entries.drain(..) {
+        for &e in &self.entries {
             if e.pid != pid || e.end <= start || end <= e.start {
                 next.push(e);
                 continue;
@@ -241,6 +253,10 @@ impl InodeLocks {
             }
             merged.push(cur);
         }
+        self.charge
+            .get_or_insert_with(|| budget.reservation())
+            .try_resize(Self::cost(merged.len()))
+            .map_err(|_| Errno::Enolck)?;
         self.entries = merged;
         Ok(released_or_downgraded)
     }
@@ -249,6 +265,9 @@ impl InodeLocks {
     pub fn release_pid(&mut self, pid: i32) -> bool {
         let before = self.entries.len();
         self.entries.retain(|e| e.pid != pid);
+        if let Some(charge) = &mut self.charge {
+            charge.shrink(Self::cost(before.saturating_sub(self.entries.len())));
+        }
         self.entries.len() != before
     }
 }
@@ -287,6 +306,9 @@ pub(crate) struct Inode {
     pub locks: InodeLocks,
     /// File seal bitmask (`F_SEAL_*`) for `memfd_create` inodes; `None` for regular VFS inodes.
     pub seals: Option<u32>,
+    /// What the inode is charged to the OS's budget and gives back when reaped; 0 for one
+    /// the image brought (`overlay_make.rs`).
+    pub charged: u32,
 }
 
 impl Inode {
@@ -345,6 +367,8 @@ pub(crate) struct Dentry {
     pub ino: Ino,
     pub unlinked: bool,
     pub open_refs: u32,
+    /// What the entry is charged, as [`Inode::charged`].
+    pub charged: u32,
 }
 
 /// Position of a name-based directory stream over an overlay directory inode.
@@ -370,6 +394,9 @@ pub struct DirCursorState {
     pub cursor: DirCursor,
     pub pos: u64,
     tell_cache: VecDeque<(u64, String)>,
+    /// What `tell_cache` holds, by [`Self::tell_cost`]: at most [`DIR_STREAM_NAME_BYTES`], so
+    /// that a stream costs no more than the [`crate::charge::DIR_STREAM_BYTES`] it is charged.
+    tell_bytes: usize,
 }
 
 impl DirCursorState {
@@ -377,15 +404,36 @@ impl DirCursorState {
         self.cursor = DirCursor::Dot;
         self.pos = 0;
         self.tell_cache.clear();
+        self.tell_bytes = 0;
+    }
+
+    /// What one remembered position takes: its name and the entry around it.
+    const fn tell_cost(name: &str) -> usize {
+        name.len().saturating_add(32)
     }
 
     pub fn record_child(&mut self, next_pos: u64, name: &str) {
         self.cursor = DirCursor::After(name.to_string());
         self.pos = next_pos;
-        if self.tell_cache.len() >= MAX_TELL_CACHE {
-            let _ = self.tell_cache.pop_front();
+        let cost = Self::tell_cost(name);
+        while self.tell_cache.len() >= MAX_TELL_CACHE
+            || (!self.tell_cache.is_empty()
+                && self.tell_bytes.saturating_add(cost) > DIR_STREAM_NAME_BYTES)
+        {
+            let Some((_, old)) = self.tell_cache.pop_front() else { break };
+            self.tell_bytes = self.tell_bytes.saturating_sub(Self::tell_cost(&old));
         }
-        self.tell_cache.push_back((next_pos, name.to_string()));
+        // A name the whole cache has no room for is not remembered: `seekdir` then counts.
+        if cost <= DIR_STREAM_NAME_BYTES {
+            self.tell_bytes = self.tell_bytes.saturating_add(cost);
+            self.tell_cache.push_back((next_pos, name.to_string()));
+        }
+    }
+
+    /// What the remembered positions take now.
+    #[must_use]
+    pub const fn tell_bytes(&self) -> usize {
+        self.tell_bytes
     }
 
     #[must_use]

@@ -34,12 +34,7 @@ impl BindTable {
             match file.read_all(cap) {
                 Ok(data) => {
                     let actual = u64::try_from(data.len()).map_err(|_| Errno::Enomem)?;
-                    if actual > guard.bytes() {
-                        let extra = self.budget.try_reserve(actual.saturating_sub(guard.bytes()))?;
-                        guard.absorb(extra);
-                    } else if guard.bytes() > actual {
-                        guard.release_partial(guard.bytes().saturating_sub(actual));
-                    }
+                    guard.try_resize(actual)?;
                     return Ok((data, guard));
                 }
                 Err(Errno::Enomem) => {
@@ -73,9 +68,7 @@ impl BindTable {
         let mut guard = self.budget.try_reserve(reserve)?;
         let data = file.read_at(offset, bounded)?;
         let actual = u64::try_from(data.len()).unwrap_or(reserve);
-        if guard.bytes() > actual {
-            guard.release_partial(guard.bytes().saturating_sub(actual));
-        }
+        guard.shrink(guard.bytes().saturating_sub(actual));
         Ok((data, guard))
     }
 

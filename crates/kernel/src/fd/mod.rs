@@ -1,5 +1,6 @@
 //! File descriptor table, open file descriptions, and budgeted pipes.
 
+mod by_number;
 pub mod locks;
 pub mod ops;
 pub mod pipe;
@@ -17,9 +18,10 @@ use wasmos_abi::linux::{
 };
 use wasmos_abi::wire::inotify::{IN_CLOSE_NOWRITE, IN_CLOSE_WRITE};
 
+use crate::charge::{DIR_STREAM_BYTES, FD_BYTES, OPEN_FILE_BYTES};
 use crate::event::WaitQueue;
 use crate::state::KernelState;
-use crate::vfs::CharDevice;
+use crate::vfs::{CharDevice, DirCursorState};
 
 pub(crate) use proc_view::OPEN_ONLY_FLAGS;
 pub use ops::{
@@ -29,10 +31,14 @@ pub use ops::{
 pub use pipe::{PIPE_CAPACITY_BYTES, PipeChannel, PipeRingBuf};
 
 #[allow(unused_imports)]
-pub use ops::{FdOps, fstat_fd, fstat_ofd, poll_fd_revents, poll_ofd_events};
+pub use by_number::{fstat_fd, fstat_ofd, poll_fd_revents, poll_ofd_events};
+pub use ops::FdOps;
 
 impl KernelState {
-    pub fn alloc_ofd(&mut self, kind: OpenFileKind, status_flags: i32) -> u64 {
+    /// Makes an open file description of `kind`, with one reference, charged to the OS
+    /// (`charge.rs`). On `ENOMEM` what `kind` names is closed as if the description had been
+    /// made and released, so the caller has nothing of it to undo.
+    pub fn alloc_ofd(&mut self, kind: OpenFileKind, status_flags: i32) -> Result<u64, Errno> {
         let wq = match &kind {
             OpenFileKind::Tty | OpenFileKind::CharDev(CharDevice::Tty) => self.tty_wq.clone(),
             OpenFileKind::StdinPipe => self.console.stdin_wq.clone(),
@@ -84,6 +90,14 @@ impl KernelState {
             }
             _ => WaitQueue::new(),
         };
+        let bytes = OPEN_FILE_BYTES.saturating_add(FD_BYTES).saturating_add(kind.held_bytes());
+        let charge = match self.budget.try_reserve(bytes) {
+            Ok(charge) => charge,
+            Err(e) => {
+                self.close_kind(kind, None);
+                return Err(e);
+            }
+        };
         let id = self.next_ofd_id;
         self.next_ofd_id = self.next_ofd_id.saturating_add(1);
         self.open_files.insert(
@@ -92,6 +106,8 @@ impl KernelState {
                 kind,
                 status_flags,
                 ref_count: 1,
+                charge,
+                pins: 0,
                 wq,
                 pos_owner: None,
                 pos_wq: WaitQueue::new(),
@@ -100,18 +116,37 @@ impl KernelState {
                 unlinked: false,
             },
         );
-        id
+        Ok(id)
     }
 
-    pub fn retain_ofd(&mut self, ofd_id: u64) {
+    /// One more reference to a description: a descriptor that names it, or one in flight
+    /// between processes. Each is charged [`FD_BYTES`]; on `ENOMEM` there is no new reference.
+    pub fn retain_ofd(&mut self, ofd_id: u64) -> Result<(), Errno> {
         if let Some(ofd) = self.open_files.get_mut(&ofd_id) {
+            ofd.charge.try_grow(FD_BYTES)?;
             ofd.ref_count = ofd.ref_count.saturating_add(1);
         }
+        Ok(())
+    }
+
+    /// Makes description `ofd_id`, an open directory, a directory stream: what it will
+    /// remember for `telldir` is charged with it, once ([`DIR_STREAM_BYTES`]).
+    pub fn begin_dir_stream(&mut self, ofd_id: u64) -> Result<(), Errno> {
+        let ofd = self.open_files.get_mut(&ofd_id).ok_or(Errno::Ebadf)?;
+        let OpenFileKind::VfsFile { dir, .. } = &mut ofd.kind else { return Err(Errno::Enotdir) };
+        if matches!(dir, DirStream::Fresh) {
+            ofd.charge.try_grow(DIR_STREAM_BYTES)?;
+            *dir = DirStream::Cursor(DirCursorState::default());
+        }
+        Ok(())
     }
 
     pub fn pin_fs_ofd(&mut self, tid: i32, ofd_id: u64) {
         if self.fs_async.insert_pinned_ofd(tid, ofd_id) {
-            self.retain_ofd(ofd_id);
+            if let Some(ofd) = self.open_files.get_mut(&ofd_id) {
+                ofd.ref_count = ofd.ref_count.saturating_add(1);
+                ofd.pins = ofd.pins.saturating_add(1);
+            }
         }
     }
 
@@ -178,7 +213,10 @@ impl KernelState {
             if let Some(wq) = wake_pos {
                 let _ = self.notify_wq(&wq, POLLIN);
             }
-            self.release_ofd(ofd_id);
+            if let Some(ofd) = self.open_files.get_mut(&ofd_id) {
+                ofd.pins = ofd.pins.saturating_sub(1);
+            }
+            self.drop_ofd_ref(ofd_id, false);
         }
     }
 
@@ -208,19 +246,41 @@ impl KernelState {
         }
     }
 
+    /// Takes a reference for every descriptor of `fds`, a copy of a table for a new process.
+    /// On `ENOMEM` none is held.
+    pub fn retain_fd_table(&mut self, fds: &BTreeMap<i32, FdEntry>) -> Result<(), Errno> {
+        for (idx, entry) in fds.values().enumerate() {
+            if let Err(e) = self.retain_ofd(entry.ofd_id) {
+                for held in fds.values().take(idx) {
+                    self.release_ofd(held.ofd_id);
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     pub fn release_fd_table(&mut self, fds: BTreeMap<i32, FdEntry>) {
         for entry in fds.into_values() {
             self.release_ofd(entry.ofd_id);
         }
     }
 
+    /// Drops one charged reference to a description, and closes it with the last.
     pub fn release_ofd(&mut self, ofd_id: u64) {
+        self.drop_ofd_ref(ofd_id, true);
+    }
+
+    fn drop_ofd_ref(&mut self, ofd_id: u64, charged: bool) {
         let mut closed_kind = None;
         if let Some(ofd) = self.open_files.get_mut(&ofd_id) {
             ofd.ref_count = ofd.ref_count.saturating_sub(1);
+            if charged {
+                ofd.charge.shrink(FD_BYTES);
+            }
             if ofd.ref_count == 0 {
-                closed_kind = Some((ofd.kind.clone(), ofd.status_flags & O_ACCMODE != O_RDONLY));
-                self.open_files.remove(&ofd_id);
+                let wrote = ofd.status_flags & O_ACCMODE != O_RDONLY;
+                closed_kind = self.open_files.remove(&ofd_id).map(|o| (o.kind, wrote));
             }
         }
         let Some((kind, wrote)) = closed_kind else {
@@ -229,18 +289,15 @@ impl KernelState {
         // As on Linux, an `epoll` entry lives as long as the open file description, not the
         // descriptor: closing a `dup` of it, or a `fork` child's copy, keeps the entry.
         for ep in self.net.epolls.values_mut() {
-            let keys: Vec<(i32, u64)> = ep
-                .regs
-                .keys()
-                .copied()
-                .filter(|&(_, reg_ofd)| reg_ofd == ofd_id)
-                .collect();
-            for k in keys {
-                if let Some(reg) = ep.regs.remove(&k) {
-                    reg.wait_queue.unsubscribe(ep.id, k);
-                }
-            }
+            ep.forget_ofd(ofd_id);
         }
+        self.close_kind(kind, Some(wrote));
+    }
+
+    /// Closes what a description of `kind` named, once nothing refers to it. `wrote` is
+    /// whether it was open for writing, for those who watch the file; `None` when the
+    /// description was never made.
+    fn close_kind(&mut self, kind: OpenFileKind, wrote: Option<bool>) {
         match kind {
             OpenFileKind::Socket(sock_id) => {
                 for orphan in self.net.close_socket(sock_id) {
@@ -250,9 +307,7 @@ impl KernelState {
             }
             OpenFileKind::Epoll(ep_id) => {
                 if let Some(ep) = self.net.epolls.remove(&ep_id) {
-                    for (&k, reg) in &ep.regs {
-                        reg.wait_queue.unsubscribe(ep_id, k);
-                    }
+                    ep.unsubscribe_all();
                     let _ = self.notify_wq(&ep.wq, POLLERR | POLLHUP | POLLNVAL);
                 }
             }
@@ -269,16 +324,17 @@ impl KernelState {
             OpenFileKind::TimerFd(tfd_id) => self.close_timerfd(tfd_id),
             OpenFileKind::VfsFile { target, .. } => match target {
                 VfsFileTarget::Inode { ino, dentry } => {
-                    self.fsn_inode_event(
-                        ino,
-                        dentry,
-                        if wrote { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE },
-                    );
+                    if let Some(wrote) = wrote {
+                        let mask = if wrote { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE };
+                        self.fsn_inode_event(ino, dentry, mask);
+                    }
                     self.vfs.release_open_inode(ino, dentry);
                     self.gc_dropped_fifos();
                 }
                 VfsFileTarget::Path(path) => {
-                    self.fsn_event(&path, if wrote { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE });
+                    if let Some(wrote) = wrote {
+                        self.fsn_event(&path, if wrote { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE });
+                    }
                 }
             },
             OpenFileKind::Inotify(id) => {
@@ -372,19 +428,19 @@ mod tests {
         insert_test_proc_and_thread(&mut k, 1, 1, 0x1_0000);
         assert_eq!(poll_ofd_events(&k, 999), POLLNVAL);
 
-        let tty_ofd = k.alloc_ofd(OpenFileKind::Tty, 0);
+        let tty_ofd = k.alloc_ofd(OpenFileKind::Tty, 0).unwrap_or_default();
         assert_eq!(poll_ofd_events(&k, tty_ofd), POLLOUT | EPOLLWRNORM);
         assert_eq!(fstat_ofd(&k, tty_ofd).map(|s| s.mode & S_IFMT), Ok(S_IFCHR));
 
         if let Ok((sock_id, _, _)) = k.net.create_socket(1, 1, 0) {
-            let sock_ofd = k.alloc_ofd(OpenFileKind::Socket(sock_id), 0);
+            let sock_ofd = k.alloc_ofd(OpenFileKind::Socket(sock_id), 0).unwrap_or_default();
             assert_eq!(fstat_ofd(&k, sock_ofd).map(|s| s.mode & S_IFMT), Ok(S_IFSOCK));
         }
 
         if let Ok(chan) = PipeChannel::new(&k.budget, 16) {
             k.pipes.insert(7, chan);
-            let r_ofd = k.alloc_ofd(OpenFileKind::PipeRead(7), 0);
-            let w_ofd = k.alloc_ofd(OpenFileKind::PipeWrite(7), 1);
+            let r_ofd = k.alloc_ofd(OpenFileKind::PipeRead(7), 0).unwrap_or_default();
+            let w_ofd = k.alloc_ofd(OpenFileKind::PipeWrite(7), 1).unwrap_or_default();
             if let Some(p) = k.processes.get_mut(&1) {
                 p.fds.insert(3, FdEntry { ofd_id: r_ofd, cloexec: false });
             }
@@ -399,7 +455,7 @@ mod tests {
                 i16::try_from(POLLIN | POLLHUP).unwrap_or(0)
             );
 
-            let w2 = k.alloc_ofd(OpenFileKind::PipeWrite(7), 1);
+            let w2 = k.alloc_ofd(OpenFileKind::PipeWrite(7), 1).unwrap_or_default();
             if let Some(pipe) = k.pipes.get_mut(&7) {
                 pipe.writers = 1;
             }

@@ -39,7 +39,7 @@ fn share_fd(h: &mut SyscallHarness, dst_pid: i32, fd: i32) {
         .and_then(|p| p.fds.get(&fd))
         .copied();
     if let Some(e) = entry {
-        h.kernel.retain_ofd(e.ofd_id);
+        assert_eq!(h.kernel.retain_ofd(e.ofd_id), Ok(()));
         if let Some(p) = h.kernel.processes.get_mut(&dst_pid) {
             p.fds.insert(fd, e);
         }

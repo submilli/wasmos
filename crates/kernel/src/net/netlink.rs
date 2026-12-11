@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
@@ -15,6 +15,8 @@ use wasmos_abi::linux::{
 
 use super::SocketRecvOutcome;
 use super::addr::GuestSockAddr;
+use crate::budget::{BudgetGuard, MemoryBudget};
+use crate::charge::NETLINK_MSG_BYTES;
 use crate::event::WaitQueue;
 
 const NLMSG_HDRLEN: usize = 16;
@@ -50,19 +52,34 @@ const IFA_LABEL: u16 = 3;
 const IFA_F_PERMANENT: u8 = 0x80;
 const RT_SCOPE_HOST: u8 = 254;
 
+/// Replies the guest has not read: a request is refused with `ENOBUFS` while this many bytes
+/// wait, so a guest that asks and never reads grows nothing.
+const NETLINK_RX_CAP: u64 = 65_536;
+
+/// The replies waiting to be read, and what they are charged.
+struct NetlinkRx {
+    queue: VecDeque<Vec<u8>>,
+    charge: BudgetGuard,
+}
+
+fn msg_cost(msg: &[u8]) -> u64 {
+    u64::try_from(msg.len()).unwrap_or(u64::MAX).saturating_add(NETLINK_MSG_BYTES)
+}
+
 pub(super) struct NetlinkSocket {
     port_id: u32,
     groups: u32,
-    rx_queue: Mutex<VecDeque<Vec<u8>>>,
+    rx_queue: Mutex<NetlinkRx>,
     wq: WaitQueue,
 }
 
 impl NetlinkSocket {
-    pub(super) fn new(protocol: i32, wq: WaitQueue) -> Result<Self, Errno> {
+    pub(super) fn new(protocol: i32, wq: WaitQueue, budget: &Arc<MemoryBudget>) -> Result<Self, Errno> {
         if protocol != NETLINK_ROUTE {
             return Err(Errno::Eprotonosupport);
         }
-        Ok(Self { port_id: 0, groups: 0, rx_queue: Mutex::new(VecDeque::new()), wq })
+        let rx = NetlinkRx { queue: VecDeque::new(), charge: budget.reservation() };
+        Ok(Self { port_id: 0, groups: 0, rx_queue: Mutex::new(rx), wq })
     }
 
     pub(super) fn bind(&mut self, sock_id: u64, addr: GuestSockAddr) -> Result<GuestSockAddr, Errno> {
@@ -77,6 +94,9 @@ impl NetlinkSocket {
     pub(super) fn send(&mut self, sock_id: u64, data: &[u8]) -> Result<usize, Errno> {
         if self.port_id == 0 {
             self.port_id = auto_port_id(sock_id);
+        }
+        if self.rx_queue.lock().is_ok_and(|rx| rx.charge.bytes() >= NETLINK_RX_CAP) {
+            return Err(Errno::Enobufs);
         }
         let mut replies = Vec::new();
         let mut off = 0_usize;
@@ -98,12 +118,20 @@ impl NetlinkSocket {
             off = off.saturating_add(step);
         }
         if !replies.is_empty() {
-            if let Ok(mut q) = self.rx_queue.lock() {
+            let mut refused = false;
+            if let Ok(mut rx) = self.rx_queue.lock() {
                 for msg in replies {
-                    q.push_back(msg);
+                    if rx.charge.try_grow(msg_cost(&msg)).is_err() {
+                        refused = true;
+                        break;
+                    }
+                    rx.queue.push_back(msg);
                 }
             }
             self.wq.notify(POLLIN | EPOLLRDNORM);
+            if refused {
+                return Err(Errno::Enobufs);
+            }
         }
         Ok(data.len())
     }
@@ -155,10 +183,13 @@ impl NetlinkSocket {
     }
 
     pub(super) fn try_recv(&self, max_len: usize, peek: bool) -> Result<SocketRecvOutcome, Errno> {
-        let mut q = self.rx_queue.lock().map_err(|_| Errno::Eio)?;
-        let Some(msg) = (if peek { q.front().cloned() } else { q.pop_front() }) else {
+        let mut rx = self.rx_queue.lock().map_err(|_| Errno::Eio)?;
+        let Some(msg) = (if peek { rx.queue.front().cloned() } else { rx.queue.pop_front() }) else {
             return Ok(None);
         };
+        if !peek {
+            rx.charge.shrink(msg_cost(&msg));
+        }
         let truncated = msg.len() > max_len;
         let bytes = msg.get(..msg.len().min(max_len)).unwrap_or(&[]).to_vec();
         let peer = GuestSockAddr::Netlink { pid: 0, groups: 0 };
@@ -168,7 +199,7 @@ impl NetlinkSocket {
     #[must_use]
     pub(super) fn poll_events(&self) -> u32 {
         let mut ev = POLLOUT | EPOLLWRNORM;
-        if self.rx_queue.lock().is_ok_and(|q| !q.is_empty()) {
+        if self.rx_queue.lock().is_ok_and(|rx| !rx.queue.is_empty()) {
             ev |= POLLIN | EPOLLRDNORM;
         }
         ev
@@ -282,7 +313,7 @@ mod tests {
 
     #[test]
     fn netlink_bind_getlink_and_getaddr_roundtrip() {
-        let mut nl = NetlinkSocket::new(NETLINK_ROUTE, WaitQueue::new()).unwrap_or_else(|_| unreachable_err());
+        let mut nl = NetlinkSocket::new(NETLINK_ROUTE, WaitQueue::new(), &MemoryBudget::new(1 << 20)).unwrap_or_else(|_| unreachable_err());
         let bound = nl.bind(7, GuestSockAddr::Netlink { pid: 0, groups: 0 });
         assert_eq!(bound, Ok(GuestSockAddr::Netlink { pid: 7, groups: 0 }));
         assert_eq!(nl.poll_events(), POLLOUT | EPOLLWRNORM);
@@ -319,8 +350,8 @@ mod tests {
 
     #[test]
     fn netlink_rejects_unsupported_protocol_and_reports_error_for_unknown_type() {
-        assert_eq!(NetlinkSocket::new(99, WaitQueue::new()).err(), Some(Errno::Eprotonosupport));
-        let mut nl = NetlinkSocket::new(NETLINK_ROUTE, WaitQueue::new()).unwrap_or_else(|_| unreachable_err());
+        assert_eq!(NetlinkSocket::new(99, WaitQueue::new(), &MemoryBudget::new(1 << 20)).err(), Some(Errno::Eprotonosupport));
+        let mut nl = NetlinkSocket::new(NETLINK_ROUTE, WaitQueue::new(), &MemoryBudget::new(1 << 20)).unwrap_or_else(|_| unreachable_err());
         let bad = req_msg(250, 1, 5, 0);
         assert_eq!(nl.send(3, &bad), Ok(bad.len()));
         let reply = nl.try_recv(4096, false).ok().flatten();
@@ -331,6 +362,8 @@ mod tests {
     }
 
     fn unreachable_err() -> NetlinkSocket {
-        NetlinkSocket { port_id: 0, groups: 0, rx_queue: Mutex::new(VecDeque::new()), wq: WaitQueue::new() }
+        let budget = MemoryBudget::new(1 << 20);
+        let rx = NetlinkRx { queue: VecDeque::new(), charge: budget.reservation() };
+        NetlinkSocket { port_id: 0, groups: 0, rx_queue: Mutex::new(rx), wq: WaitQueue::new() }
     }
 }

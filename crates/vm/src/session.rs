@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use tokio::sync::Notify;
-use wasmos_abi::TargetHeader;
+use wasmos_abi::{Errno, TargetHeader};
 use wasmos_abi::linux::{O_RDWR, O_WRONLY, RLIMIT_NPROC};
-use wasmos_kernel::budget::{MemoryBudget, SharedBudgetGuard};
+use wasmos_kernel::budget::{BudgetGuard, MemoryBudget, SharedBudgetGuard};
 use wasmos_kernel::console::{ConsoleState, ConsoleStreams};
 use wasmos_kernel::crash::CrashLog;
 use wasmos_kernel::event::{NetWakeQueue, WaitQueue};
@@ -60,6 +60,9 @@ pub(crate) struct MainImage {
     pub(crate) wasm_bytes: Arc<[u8]>,
     /// Charge for an executable read from a bind mount, which the overlay does not hold.
     pub(crate) wasm_budget: Option<SharedBudgetGuard>,
+    /// What the process's kernel entry, `argv` and `env` are charged, and its first thread's.
+    pub(crate) charge: SharedBudgetGuard,
+    pub(crate) thread_charge: BudgetGuard,
     pub(crate) module: Module,
     pub(crate) target_header: TargetHeader,
 }
@@ -83,21 +86,25 @@ fn build_vfs(config: &mut OsConfig, budget: &Arc<MemoryBudget>) -> Vfs {
 }
 
 /// Opens descriptors 0, 1 and 2 of the main process: the terminal, or a pipe and two captures.
-pub(crate) fn init_root_fds(kernel: &mut KernelState, tty: bool) -> BTreeMap<i32, FdEntry> {
+/// `ENOMEM` when the OS's memory limit cannot hold even these.
+pub(crate) fn init_root_fds(
+    kernel: &mut KernelState,
+    tty: bool,
+) -> Result<BTreeMap<i32, FdEntry>, Errno> {
     let [in_ofd, out_ofd, err_ofd] = if tty {
-        let tty_ofd = kernel.alloc_ofd(OpenFileKind::Tty, O_RDWR);
-        kernel.retain_ofd(tty_ofd);
-        kernel.retain_ofd(tty_ofd);
+        let tty_ofd = kernel.alloc_ofd(OpenFileKind::Tty, O_RDWR)?;
+        kernel.retain_ofd(tty_ofd)?;
+        kernel.retain_ofd(tty_ofd)?;
         [tty_ofd, tty_ofd, tty_ofd]
     } else {
         [
-            kernel.alloc_ofd(OpenFileKind::StdinPipe, 0),
-            kernel.alloc_ofd(OpenFileKind::StdoutCapture, O_WRONLY),
-            kernel.alloc_ofd(OpenFileKind::StderrCapture, O_WRONLY),
+            kernel.alloc_ofd(OpenFileKind::StdinPipe, 0)?,
+            kernel.alloc_ofd(OpenFileKind::StdoutCapture, O_WRONLY)?,
+            kernel.alloc_ofd(OpenFileKind::StderrCapture, O_WRONLY)?,
         ]
     };
     let entry = |ofd_id| FdEntry { ofd_id, cloexec: false };
-    BTreeMap::from([(0, entry(in_ofd)), (1, entry(out_ofd)), (2, entry(err_ofd))])
+    Ok(BTreeMap::from([(0, entry(in_ofd)), (1, entry(out_ofd)), (2, entry(err_ofd))]))
 }
 
 /// Builds the kernel state of a new [`Os`] from a validated `config`: the namespace, the
@@ -234,7 +241,9 @@ pub(crate) fn register_main(
         let pids_max = kernel.pids_max;
         let started = kernel.clock.monotonic_elapsed();
         let ppid = if kernel.has_builtin_init() { INIT_PID } else { 0 };
-        kernel.threads.insert(pid, ThreadEntry::new(pid, pid, kb_addr));
+        let mut thread = ThreadEntry::new(pid, pid, kb_addr);
+        thread.charge = Some(main.thread_charge);
+        kernel.threads.insert(pid, thread);
         kernel.processes.insert(
             pid,
             ProcessEntry {
@@ -247,6 +256,7 @@ pub(crate) fn register_main(
                 env: main.env,
                 wasm_bytes: main.wasm_bytes,
                 wasm_budget: main.wasm_budget,
+                charge: Some(main.charge),
                 is_dynamic,
                 loaded_dsos: main_loaded_dsos,
                 fork_info: main_fork_info,

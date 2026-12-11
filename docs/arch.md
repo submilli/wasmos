@@ -419,8 +419,31 @@ The OS budget is charged for everything a guest can make the host hold (I7):
 | System V messages and semaphore sets | a message while it is queued, a set while it exists (`abi.md` 17.1) |
 | Shared mappings of host files | their VMA and nothing else: the pages are the host's page cache of a file the host owns, as a bind-mounted file's content is charged to no one ([11.5](#115-files)) |
 | tmpfs file content, pipe and socket buffers | as they grow; buffers are bounded per object |
-| Kernel objects (processes, threads, fds, inodes, VMAs, epoll entries, queued signals) | a fixed estimate per object |
+| Kernel objects | a fixed estimate per object, from when it is made until it is gone (the table below) |
 | Per-thread fiber stack and per-process VM overhead | a fixed estimate per thread and process |
+
+**Kernel objects.** A guest can make the kernel hold any number of these, so each takes an estimate of the host memory behind it, rounded up, and whatever it holds beyond its own size by length (`crates/kernel/src/charge.rs`). The charge is a `BudgetGuard` the object owns: dropping the object gives the memory back, and no path has to remember to. A guard is resizable (`try_grow`, `shrink`, `try_resize`), so an object whose size changes holds one reservation and moves it, where earlier code took a new guard for every append.
+
+| Object | Charge | Refused with |
+|---|---|---|
+| Process | 8 KiB, plus its arguments and environment by length, from `fork`, `execve` or `posix_spawn` until it is reaped. `execve` charges the new image's before anything is loaded and gives back the old | `ENOMEM` |
+| Thread | 1 KiB for its kernel entry, admitted together with the check of `pids.max` and `RLIMIT_NPROC` | `ENOMEM` (`EAGAIN` for the limits) |
+| Open file description | 512 bytes, plus the path it was opened by | `ENOMEM` |
+| Descriptor | 64 bytes for each reference to a description: a slot in a descriptor table (`dup` and `fork` each add one) or a descriptor in flight in a `SCM_RIGHTS` message, which becomes the receiver's slot or is dropped with the socket | `ENOMEM` |
+| Directory stream | 16 KiB the first time a directory is listed, for the names it remembers to answer `telldir`: at most 128 of them and 8 KiB | `ENOMEM` |
+| Pipe, FIFO | 512 bytes beside the buffer | `ENOMEM` |
+| `eventfd`, `signalfd` | 256 bytes | `ENOMEM` |
+| `epoll` instance | 512 bytes, and 256 for each registration. Its ready list holds each registration at most once, so it needs no bound of its own | `ENOMEM` |
+| Socket | 1 KiB, for every kind; a connection waiting in an accept queue is already a socket. A host socket reserves 4 KiB more ([12.6](#126-the-network-namespace)) | `ENOBUFS` |
+| Netlink reply | its bytes plus 64, while queued | `ENOBUFS` |
+| Inode of the in-memory filesystem | 256 bytes, plus a symbolic link's target | `ENOSPC` |
+| Directory entry | 128 bytes plus twice its name (the entry and the directory's index both hold it). A rename pays for a longer name | `ENOSPC` |
+| Record lock | 64 bytes for each range held; unlocking the middle of a range makes two | `ENOLCK` |
+| Timer, queued signal, `inotify` instance and watch, System V object, VMA | a fixed estimate each, beside their code | as their call documents |
+
+Two things are not charged. What the image brought into the filesystem is the embedder's and exists before any guest runs; only inodes and entries the guest makes are charged, and removing an image's file gives back nothing. The reference a thread holds on a description across a host filesystem operation is one a thread, so it is bounded by the threads. The descriptors, process and thread the OS starts with are charged like any other, so an OS whose limit cannot hold them does not start.
+
+A refusal changes nothing: the object is not made, and what was made on the way to it (the pipe behind a description that did not fit, the file an `open` found) is released before the call returns. `crates/kernel/src/charge_*_tests.rs` has a test for each row that shows the charge, its release, and the refusal leaving the budget where it was.
 
 A `PROT_NONE` mapping that never had access holds no page and is free. This is commit accounting: memory is charged when the guest gains the ability to use it, not when it first touches it. Touch-time accounting would need the host to report page faults inside a linear memory, which it does not.
 
@@ -464,9 +487,25 @@ Two things are left out of the first design. A process-level OOM killer, which w
 
 ### 6.5 Other limits and what the guest sees
 
-- Per process: every resource limit (`crates/kernel/src/rlimit.rs`). All sixteen round-trip through `getrlimit`, `setrlimit` and `prlimit64`, a forked, cloned or spawned child takes its parent's and `execve` keeps them; any hard limit may be raised, since the guest is root. Three are enforced, with the usual errno: `RLIMIT_NOFILE`, `RLIMIT_NPROC` and `RLIMIT_SIGPENDING`. The others are only kept: `RLIMIT_CORE` has no core dumps to act on, and `RLIMIT_CPU`, `RLIMIT_FSIZE` and the rest are not enforced. `RLIMIT_STACK` reads 8 MiB soft and 16 MiB hard. `RLIMIT_AS` and `RLIMIT_DATA` are unlimited, as in a Linux container: the OS limit is on committed memory (`memory.max`), not on address space, and runtimes size their reservations by `RLIMIT_AS` (V8 reserves guard regions for WebAssembly memories only when it allows 16 GiB).
+- Per process: every resource limit (`crates/kernel/src/rlimit.rs`). All sixteen round-trip through `getrlimit`, `setrlimit` and `prlimit64`, a forked, cloned or spawned child takes its parent's and `execve` keeps them; any hard limit may be raised, since the guest is root. Seven are enforced:
+
+  | Limit | Where | At the limit |
+  |---|---|---|
+  | `RLIMIT_NOFILE` | descriptor allocation | `EMFILE` |
+  | `RLIMIT_NPROC` | `fork`, `clone`, `posix_spawn` | `EAGAIN` |
+  | `RLIMIT_SIGPENDING` | queued signals | `EAGAIN` |
+  | `RLIMIT_CPU` | when a thread leaves a vCPU, on the process's CPU time (`rlimit_enforce.rs`) | `SIGXCPU` at the soft limit and each second after it (the soft limit moves up a second, as Linux's does), `SIGKILL` at the hard limit |
+  | `RLIMIT_FSIZE` | every write to a regular file, of the overlay or bind-mounted (`write`, `pwrite`, the vector forms, `sendfile`, `copy_file_range`), and `truncate`, `ftruncate`, `fallocate` | a write that crosses the limit is cut at it; one that starts at or past it is `EFBIG` and `SIGXFSZ`, sent when the call returns |
+  | `RLIMIT_AS` | `mmap`, `mremap`, `brk`, on everything mapped, reservations included (`syscall/mm_limits.rs`) | `ENOMEM`; `brk` returns the old break |
+  | `RLIMIT_DATA` | the same calls, on private writable memory: the heap and anonymous or file-private mappings | `ENOMEM` |
+
+  A `MAP_FIXED` mapping is charged against `RLIMIT_AS` and `RLIMIT_DATA` for what it adds, not for what it replaces. An appending write to a bind-mounted file is measured from where the description last wrote, which is the end of the file unless something outside the OS grew it since.
+
+  The other nine are only kept, each for a reason. `RLIMIT_CORE`: there are no core dumps. `RLIMIT_RSS` and `RLIMIT_LOCKS`: Linux does not act on them either, and record locks are charged to the budget ([6.3](#63-what-is-charged)). `RLIMIT_MEMLOCK`, `RLIMIT_NICE` and `RLIMIT_RTPRIO`: every process is root, which they do not bind, and memory is never swapped. `RLIMIT_RTTIME`: there is no real-time scheduling class. `RLIMIT_MSGQUEUE`: there are no POSIX message queues. `RLIMIT_STACK` reads 8 MiB soft and 16 MiB hard and is not acted on: a thread's stack is laid out by the image or allocated by its creator, and does not grow on a fault.
+
+  `RLIMIT_AS` and `RLIMIT_DATA` start unlimited, as in a Linux container: the OS limit is on committed memory (`memory.max`), not on address space, and runtimes size their reservations by `RLIMIT_AS` (V8 reserves guard regions for WebAssembly memories only when it allows 16 GiB).
 - `RLIMIT_NOFILE` starts at 1024 soft and 524,288 hard, systemd's default: `select()` users stay within `FD_SETSIZE`, and programs that need more raise the soft limit (Node.js does at start-up, and each of its worker threads holds several descriptors). A descriptor table holds at most 1,048,576 entries, Linux's default `fs.nr_open`; a larger hard limit is `EPERM`. Each open descriptor is charged ([6.3](#63-what-is-charged)).
-- Per OS: `pids.max` (threads count), open file descriptions, mounts.
+- Per OS: `pids.max` (threads count). Open file descriptions, sockets, inodes and the other kernel objects have no count of their own: each is charged ([6.3](#63-what-is-charged)), so `memory.max` bounds them all.
 - `/proc/meminfo` and `sysinfo` report the OS limit as total memory. Cgroup-style files (`memory.max`, `memory.current`, `memory.events`) are provided read-only for runtimes that size themselves from them.
 
 ### 6.6 4 KiB pages for programs linked for them
@@ -1224,13 +1263,13 @@ An OS has sockets of two kinds. Those that end inside it (Unix sockets, loopback
   - Every host socket (a connection from the moment it is asked for, each host listener, each connection accepted but not yet taken by the guest, each UDP socket) reserves 4 KiB of the budget before the host is asked. A budget that cannot hold it is `ENOBUFS`, and the host is not asked. The reservation ends when the socket is closed; a listener's queue is released when the listener closes, not when its tasks have stopped.
   - The kernel takes a connection from a host listener only while the guest's accept queue is shorter than the backlog of `listen` (`backlog + 1` connections, at most 4097, as Linux counts; `net/accept_queue.rs`). The rest wait in the host's own queue, which was given the same backlog. A second `listen` changes the bound. A connection the budget cannot hold is closed, not queued.
   - The kernel buffers no socket data: a read or write goes to the host socket directly, in pieces of at most 64 KiB, and the host's socket buffers are the bound. `poll` looks at the socket with a one-byte `MSG_PEEK`, which takes nothing from it.
+  - **Inside the OS** the peer is another guest process, and the same holds. A listener of a Unix or loopback socket holds `backlog + 1` connections waiting to be accepted, counted as above. A `connect` to a full one waits until `accept` makes room or the listener closes (`ECONNREFUSED`), and a non-blocking one is `EAGAIN`, as Linux answers for a Unix socket; no connection is made and nothing is charged until there is room. A loopback UDP or Unix datagram socket queues at most 256 datagrams nobody has read. One more to a UDP socket is dropped, as UDP allows; a Unix socket loses nothing, so its sender waits, or gets `EAGAIN`. A netlink socket queues at most 64 KiB of replies; a request whose reply does not fit is `ENOBUFS`. Stream data between two sockets of the OS is charged as it is queued and bounded by the socket buffer.
   - Each host socket has one task that waits for the readiness the guest armed ([4.6](#46-timers-and-host-events)); the kernel owns it and it stops when the socket closes or the OS is dropped. `HostNet` spawns nothing.
 - **The CLI** (`crates/cli/src/network.rs`). `--network bridge` (the default) is the `Own` namespace with `external()`: the guest reaches the internet and the networks around the host, not the host. `--network none` is `Own` with nothing. `--network host` is the `Host` namespace with everything. `--net-allow DEST` and `--net-deny DEST` add rules before the mode's: every deny, then every allow. `DEST` is `ADDR[:PORT[-PORT]][/tcp|/udp]` with `ADDR` an address, a block (`10.0.0.0/8`, `2001:db8::/32`), `host` or `any`; an IPv6 destination with ports goes in brackets (`[2001:db8::1]:443`). So `--net-allow host:5432` lets a guest on the bridge reach a database of the host, by the host's own address (the guest's `127.0.0.1` is still its own), and `--network none --net-allow 10.1.2.3:443/tcp` gives one destination. `--dns` names servers and adds no rule. Without it the guest gets those of the host's resolvers that the policy lets it reach (a resolver on the host's loopback is not one outside `--network host`), or else public ones.
 - **Limits.**
   - A directed broadcast address of a subnet (`192.168.1.255`) is an ordinary address to the policy. The host refuses to send there from a socket without `SO_BROADCAST`, which no guest socket has on the host.
   - On a Linux host with `net.ipv4.ip_nonlocal_bind` set, every address can be bound, so every address looks like the host's: `external()` then refuses everything. That is the safe side.
   - In the `Host` namespace a TCP `bind` only records the address; the host's refusal of it (`EADDRINUSE`) comes at `listen` or `connect`.
-  - The queues of sockets inside the OS (an in-OS listener's accept queue, loopback datagrams) are bounded by their own rules, not these; M7-07 gives every kernel object a charge.
 
 ## 13. The host daemon and multiple OSes
 

@@ -82,7 +82,7 @@ pub(crate) fn insert_test_proc_and_thread(
             argv: vec!["/bin/sh".to_string()],
             env: Vec::new(),
             wasm_bytes: Arc::from(&b"\0asm\x01\0\0\0"[..]),
-            wasm_budget: None,
+            wasm_budget: None, charge: None,
             is_dynamic: false,
             loaded_dsos: Vec::new(),
             fork_info: crate::fork_policy::ProcessForkInfo::default_instrumented("/bin/sh"),
@@ -139,16 +139,21 @@ fn kernel_state_operates_without_engine() {
     if let Ok(chan) = PipeChannel::new(&k.budget, PIPE_CAPACITY_BYTES) {
         k.pipes.insert(1, chan);
         let (r_ofd, w_ofd) = (
-            k.alloc_ofd(OpenFileKind::PipeRead(1), 0),
-            k.alloc_ofd(OpenFileKind::PipeWrite(1), 1),
+            k.alloc_ofd(OpenFileKind::PipeRead(1), 0).unwrap_or_default(),
+            k.alloc_ofd(OpenFileKind::PipeWrite(1), 1).unwrap_or_default(),
         );
         let fds = BTreeMap::from([
             (3, FdEntry { ofd_id: r_ofd, cloexec: false }),
             (4, FdEntry { ofd_id: w_ofd, cloexec: false }),
         ]);
+        // The pipe's buffer and channel, its two descriptions, and the queued signal.
+        let descriptions = 2 * (crate::charge::OPEN_FILE_BYTES + crate::charge::FD_BYTES);
         assert_eq!(
             k.budget.used(),
-            (PIPE_CAPACITY_BYTES as u64).saturating_add(crate::signal::QUEUED_SIGNAL_BYTES)
+            (PIPE_CAPACITY_BYTES as u64)
+                .saturating_add(crate::charge::PIPE_BYTES)
+                .saturating_add(descriptions)
+                .saturating_add(crate::signal::QUEUED_SIGNAL_BYTES)
         );
         k.release_fd_table(fds);
         if let Some(p) = k.processes.get_mut(&1) {

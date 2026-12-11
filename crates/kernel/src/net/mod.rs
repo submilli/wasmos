@@ -11,6 +11,7 @@ mod host_notify;
 mod host_tcp;
 mod host_udp;
 mod in_store;
+mod in_store_dgram;
 mod mem_host_net;
 mod mem_host_net_sock;
 mod netlink;
@@ -36,6 +37,7 @@ use crate::budget::{BudgetGuard, MemoryBudget};
 
 pub(crate) use self::in_store::{EPHEMERAL_PORT_FIRST, EPHEMERAL_PORT_LAST};
 pub use self::addr::{GuestSockAddr, NetNamespace, NetworkConfig, PortMapping};
+pub use self::connect::ConnectStep;
 pub use self::host_net::{
     AcceptedTcp, ConnectTcpFuture, HostFuture, HostInterest, HostNet, HostReady, HostTcpListener,
     HostTcpStream, HostUdpSocket, NoHostNet,
@@ -99,11 +101,14 @@ pub struct SocketEntry {
     pub bound_addr: Option<GuestSockAddr>,
     pub wq: WaitQueue,
     state: SocketState,
+    /// What the socket is charged for existing (`charge.rs`), beside what it queues.
+    _charge: BudgetGuard,
 }
 
 impl SocketEntry {
-    fn new(id: u64, domain: u16, sock_type: i32, protocol: i32, bound_addr: Option<GuestSockAddr>, wq: WaitQueue, state: SocketState) -> Self {
-        Self { id, domain, sock_type, protocol, reuse_addr: true, ipv6_v6only: false, tcp_nodelay: true, bound_addr, wq, state }
+    #[allow(clippy::too_many_arguments)]
+    fn new(id: u64, domain: u16, sock_type: i32, protocol: i32, bound_addr: Option<GuestSockAddr>, wq: WaitQueue, state: SocketState, charge: BudgetGuard) -> Self {
+        Self { id, domain, sock_type, protocol, reuse_addr: true, ipv6_v6only: false, tcp_nodelay: true, bound_addr, wq, state, _charge: charge }
     }
 
     fn has_host_event_source(&self) -> bool {
@@ -207,27 +212,30 @@ impl NetSubsystem {
     pub fn create_epoll(&mut self) -> u64 {
         let id = self.next_epoll_id;
         self.next_epoll_id = self.next_epoll_id.saturating_add(1);
-        self.epolls.insert(id, EpollInstance::with_wq(id, self.new_wq()));
+        self.epolls.insert(id, EpollInstance::charged(id, self.new_wq(), &self.budget));
         id
     }
 
     pub fn create_socket(&mut self, domain: i32, raw_type: i32, protocol: i32) -> Result<(u64, bool, bool), Errno> {
         let (dom, base_type, nonblock, cloexec) = decode_socket_open(domain, raw_type, false)?;
+        let charge = self.charge_socket()?;
         let id = self.alloc_sock_id();
         let wq = self.new_wq();
         let state = match (dom, base_type) {
-            (AF_NETLINK, _) => SocketState::Netlink(NetlinkSocket::new(protocol, wq.clone())?),
+            (AF_NETLINK, _) => SocketState::Netlink(NetlinkSocket::new(protocol, wq.clone(), &self.budget)?),
             (_, SOCK_DGRAM) => SocketState::Datagram(DatagramSocket::new(wq.clone())),
             _ => SocketState::Unconnected,
         };
-        self.sockets.insert(id, SocketEntry::new(id, dom, base_type, protocol, None, wq, state));
+        self.sockets.insert(id, SocketEntry::new(id, dom, base_type, protocol, None, wq, state, charge));
         Ok((id, nonblock, cloexec))
     }
 
     pub fn create_socketpair(&mut self, domain: i32, raw_type: i32, protocol: i32) -> Result<(u64, u64, bool, bool), Errno> {
         let (_, base_type, nonblock, cloexec) = decode_socket_open(domain, raw_type, true)?;
         let (id_a, _, _) = self.create_socket(domain, base_type, protocol)?;
-        let (id_b, _, _) = self.create_socket(domain, base_type, protocol)?;
+        let (id_b, _, _) = self.create_socket(domain, base_type, protocol).inspect_err(|_| {
+            self.sockets.remove(&id_a);
+        })?;
         let wq_a = self.sockets.get(&id_a).map(|s| s.wq.clone()).ok_or(Errno::Eio)?;
         let wq_b = self.sockets.get(&id_b).map(|s| s.wq.clone()).ok_or(Errno::Eio)?;
         if base_type == SOCK_DGRAM {
@@ -261,6 +269,11 @@ impl NetSubsystem {
 
     pub fn try_send_socket(&mut self, sock_id: u64, data: &[u8], dest_opt: Option<GuestSockAddr>, rights_ofds: Vec<u64>) -> Result<Option<usize>, Errno> {
         let s = self.sockets.get_mut(&sock_id).ok_or(Errno::Ebadf)?;
+        // Descriptors travel only between `AF_UNIX` sockets. Elsewhere the control message is
+        // refused, as Linux refuses it, and the caller keeps its references.
+        if !rights_ofds.is_empty() && s.domain != AF_UNIX {
+            return Err(Errno::Einval);
+        }
         match &mut s.state {
             SocketState::InStoreStream(ep) => ep.write_bytes(data, rights_ofds),
             SocketState::HostTcp(ht) => ht.try_write(data),

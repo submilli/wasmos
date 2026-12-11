@@ -193,8 +193,8 @@ fn ptmx_and_slave_descriptors_are_ordinary_open_file_descriptions() {
         let fds = h.kernel.active_proc().map(|p| p.fds.clone()).unwrap_or_default();
         (fds.get(&m).map(|e| e.ofd_id).unwrap_or(0), fds.get(&s).map(|e| e.ofd_id).unwrap_or(0))
     };
-    h.kernel.retain_ofd(m_ofd);
-    h.kernel.retain_ofd(s_ofd);
+    assert_eq!(h.kernel.retain_ofd(m_ofd), Ok(()));
+    assert_eq!(h.kernel.retain_ofd(s_ofd), Ok(()));
     assert_eq!(h.call(|c| sys_close(c, m)), SyscallOutcome::ok(0));
     assert_eq!(h.call(|c| sys_close(c, s)), SyscallOutcome::ok(0));
     assert!(h.kernel.ptys.get(1).is_some_and(|p| !p.hung_up() && p.slave_refs == 1));

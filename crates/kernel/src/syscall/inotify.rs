@@ -38,7 +38,7 @@ pub fn sys_inotify_init1(ctx: &mut SyscallCtx<'_>, flags: i32) -> SyscallOutcome
         let fd = ctx.kernel.alloc_proc_fd(0)?;
         let id = ctx.kernel.inotify.create(&ctx.kernel.budget)?;
         let status = O_RDONLY | (flags & O_NONBLOCK);
-        let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::Inotify(id), status);
+        let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::Inotify(id), status)?;
         let cloexec = flags & IN_CLOEXEC != 0;
         ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(fd))

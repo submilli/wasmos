@@ -398,6 +398,7 @@ pub fn begin_syscall(kernel: &mut KernelState, tid: i32) {
     kernel.clear_spawn_draft(tid);
     if let Some(t) = kernel.threads.get_mut(&tid) {
         t.block_state = SyscallBlockState::Fresh;
+        t.fsize_refused = false;
         t.syscall_iovs = None;
     }
 }
@@ -461,6 +462,7 @@ fn run_handler_step_inner(
     match out {
         SyscallOutcome::Done(raw_ret) => {
             ctx.clear_block_state();
+            ctx.kernel.settle_fsize(ctx.tid, raw_ret);
             if let Some(post_sig) = ctx.check_default_signals() {
                 if post_sig == SyscallOutcome::Block {
                     ctx.set_block_state(SyscallBlockState::Completed(raw_ret));

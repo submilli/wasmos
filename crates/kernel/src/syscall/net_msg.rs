@@ -109,7 +109,11 @@ fn parse_scm_rights(ctx: &mut SyscallCtx<'_>, ctrl_ptr: u64, ctrllen: u32) -> Re
                     release_ofds(ctx.kernel, &rights_ofds);
                     return Err(Errno::Ebadf);
                 };
-                ctx.kernel.retain_ofd(ofd_id);
+                // A descriptor in flight is a reference like one in a table, and charged so.
+                if let Err(e) = ctx.kernel.retain_ofd(ofd_id) {
+                    release_ofds(ctx.kernel, &rights_ofds);
+                    return Err(e);
+                }
                 rights_ofds.push(ofd_id);
             }
         }
@@ -126,11 +130,13 @@ fn write_recv_scm_rights(
     rights_ofds: Vec<u64>,
     msg_flags_out: &mut i32,
 ) {
-    if (flags & MSG_PEEK) != 0 {
-        for &ofd_id in &rights_ofds {
-            ctx.kernel.retain_ofd(ofd_id);
-        }
-    }
+    // A peek leaves the message its references and takes new ones for the descriptors it
+    // installs; one the budget cannot hold is left out.
+    let rights_ofds: Vec<u64> = if (flags & MSG_PEEK) != 0 {
+        rights_ofds.into_iter().filter(|&ofd_id| ctx.kernel.retain_ofd(ofd_id).is_ok()).collect()
+    } else {
+        rights_ofds
+    };
     let cloexec = (flags & MSG_CMSG_CLOEXEC) != 0;
     if !rights_ofds.is_empty() && hdr.msg_control != 0 && hdr.msg_controllen >= 20 {
         let mut installed = Vec::with_capacity(rights_ofds.len());

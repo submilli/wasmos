@@ -386,6 +386,9 @@ pub fn sys_madvise(ctx: &mut SyscallCtx<'_>, addr: u64, len: u64, advice: i32) -
 /// `SYS_mremap`, for a mapping that starts on a kernel page: one the kernel placed. Any other
 /// is refused, and the caller allocates and copies as it does when the kernel cannot move one.
 pub fn sys_mremap(ctx: &mut SyscallCtx<'_>, old_addr: u64, old_size: u64, new_size: u64, flags: i32, new_addr: u64) -> SyscallOutcome {
+    if let Err(e) = super::mm_limits::may_remap(ctx, old_addr, old_size, new_size) {
+        return SyscallOutcome::err(e);
+    }
     if !enabled(ctx) {
         return mm::sys_mremap(ctx, old_addr, old_size, new_size, flags, new_addr);
     }

@@ -228,7 +228,7 @@ pub fn sys_eventfd2(ctx: &mut SyscallCtx<'_>, initval: i32, flags: i32) -> Sysca
         let status = if (flags & O_NONBLOCK) != 0 { O_RDWR | O_NONBLOCK } else { O_RDWR };
         let fd = ctx.kernel.alloc_proc_fd(0)?;
         let efd_id = ctx.kernel.net.create_eventfd(init_u32, (flags & EFD_SEMAPHORE) != 0);
-        let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::EventFd(efd_id), status);
+        let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::EventFd(efd_id), status)?;
         ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(fd))
     })();
@@ -243,7 +243,7 @@ pub fn sys_epoll_create1(ctx: &mut SyscallCtx<'_>, flags: i32) -> SyscallOutcome
         let cloexec = (flags & O_CLOEXEC) != 0;
         let fd = ctx.kernel.alloc_proc_fd(0)?;
         let ep_id = ctx.kernel.net.create_epoll();
-        let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::Epoll(ep_id), O_RDWR);
+        let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::Epoll(ep_id), O_RDWR)?;
         ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(fd))
     })();
@@ -279,8 +279,7 @@ pub fn sys_epoll_ctl(
         let key = (fd, target_ofd_id);
         if op == EPOLL_CTL_DEL {
             let ep = ctx.kernel.net.epolls.get_mut(&ep_id).ok_or(Errno::Ebadf)?;
-            let removed = ep.regs.remove(&key).ok_or(Errno::Enoent)?;
-            removed.wait_queue.unsubscribe(ep_id, key);
+            ep.remove_reg(key).ok_or(Errno::Enoent)?;
             return Ok(0);
         }
         if op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD {
@@ -290,10 +289,10 @@ pub fn sys_epoll_ctl(
         let interest_mask = ev.events & !(EPOLLET | EPOLLONESHOT);
         let ep_wq = {
             let ep = ctx.kernel.net.epolls.get_mut(&ep_id).ok_or(Errno::Ebadf)?;
-            if op == EPOLL_CTL_ADD && ep.regs.contains_key(&key) {
+            if op == EPOLL_CTL_ADD && ep.regs().contains_key(&key) {
                 return Err(Errno::Eexist);
             }
-            if op == EPOLL_CTL_MOD && !ep.regs.contains_key(&key) {
+            if op == EPOLL_CTL_MOD && !ep.regs().contains_key(&key) {
                 return Err(Errno::Enoent);
             }
             let reg = EpollReg {
@@ -304,14 +303,16 @@ pub fn sys_epoll_ctl(
                 disabled: false,
                 wait_queue: target_wq.clone(),
             };
+            let events = reg.events;
+            // Charged before anything refers to it: a refused registration left no trace.
+            ep.set_reg(key, reg)?;
             target_wq.subscribe_epoll(
                 ep_id,
                 key,
-                reg.events,
+                events,
                 Arc::clone(&ep.ready_state),
                 ep.wq.clone(),
             );
-            ep.regs.insert(key, reg);
             ep.enqueue_key(key);
             ep.wq.clone()
         };
@@ -377,16 +378,7 @@ pub fn sys_epoll_pwait(
             .map(|ep| (Arc::clone(&ep.ready_state), ep.wq.clone()))
             .ok_or(Errno::Ebadf)?;
         let batch_keys: Vec<(i32, u64)> = {
-            let mut rs = ready_state_arc.lock().map_err(|_| Errno::Eio)?;
-            let n = rs.queue.len();
-            let mut popped = Vec::with_capacity(n);
-            for _ in 0..n {
-                if let Some(k) = rs.queue.pop_front() {
-                    rs.queued_set.insert(k, false);
-                    popped.push(k);
-                }
-            }
-            popped
+            ready_state_arc.lock().map_err(|_| Errno::Eio)?.take_all()
         };
 
         let mut out_events = Vec::new();
@@ -401,7 +393,7 @@ pub fn sys_epoll_pwait(
             let live_ev = poll_ofd_events(ctx.kernel, key.1);
             let mut rearm_interest = None;
             if let Some(ep) = ctx.kernel.net.epolls.get_mut(&ep_id) {
-                if let Some(reg) = ep.regs.get_mut(&key) {
+                if let Some(reg) = ep.reg_mut(key) {
                     if reg.disabled {
                         continue;
                     }
@@ -432,10 +424,7 @@ pub fn sys_epoll_pwait(
         if !requeue_keys.is_empty() {
             if let Ok(mut rs) = ready_state_arc.lock() {
                 for k in requeue_keys {
-                    if !rs.queued_set.get(&k).copied().unwrap_or(false) {
-                        rs.queued_set.insert(k, true);
-                        rs.queue.push_back(k);
-                    }
+                    rs.push_unique(k);
                 }
             }
         }

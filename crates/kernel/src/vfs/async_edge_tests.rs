@@ -145,7 +145,10 @@ async fn pinned_ofd_survives_dup3_to_pipe_or_other_file_retains_budget_and_fault
     assert_eq!(h.mem.read_bytes(rbuf, 11), Ok(b"hello-async".to_vec()));
     assert!(!h.kernel.fs_async.has_active_waiters(|_| true));
     assert_eq!(h.kernel.fs_async.pinned_ofd(h.tid), None);
-    assert_eq!(h.kernel.budget.used(), baseline_budget);
+    // The read held the last reference to the description `fd1` named: it closed with the
+    // read, and what it was still charged went with it.
+    let closed = crate::charge::OPEN_FILE_BYTES + crate::charge::str_bytes("/mnt/hello.txt");
+    assert_eq!(h.kernel.budget.used(), baseline_budget.saturating_sub(closed));
     host.reset();
     assert_eq!(
         host.count(|op, path| matches!(op, HostOp::OpenFile(_)) && path == "mock1/hello.txt"),

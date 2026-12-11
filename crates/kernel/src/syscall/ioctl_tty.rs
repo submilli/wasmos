@@ -150,10 +150,10 @@ fn open_peer(ctx: &mut SyscallCtx<'_>, idx: u32, arg: u64) -> Result<i64, Errno>
     let flags = i32::try_from(arg & 0xffff_ffff).unwrap_or(0);
     let kind = ctx.kernel.pty_slave_kind(idx)?;
     let fd = ctx.kernel.alloc_proc_fd(0)?;
+    let ofd_id = ctx.kernel.alloc_ofd(kind.clone(), flags & (O_ACCMODE | O_NONBLOCK))?;
     if (flags & O_NOCTTY) == 0 {
         ctx.kernel.pty_open_acquires_ctty(&kind, ctx.pid);
     }
-    let ofd_id = ctx.kernel.alloc_ofd(kind, flags & (O_ACCMODE | O_NONBLOCK));
     let cloexec = (flags & O_CLOEXEC) != 0;
     ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
     Ok(i64::from(fd))

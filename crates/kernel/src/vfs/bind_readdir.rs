@@ -128,11 +128,10 @@ impl BindTable {
         dir: Option<&dyn HostDir>,
     ) -> Result<(Vec<DirEntry>, BudgetGuard), Errno> {
         let (prefix, exclude) = self.build_synthetic_prefix(norm_path);
-        let mut guard = self.budget.try_reserve(0)?;
+        let mut guard = self.budget.reservation();
         let mut out = Vec::new();
         for ent in prefix {
-            let g = self.budget.try_reserve(entry_cost(&ent.name))?;
-            guard.absorb(g);
+            guard.try_grow(entry_cost(&ent.name))?;
             out.push(ent);
         }
         let Some(dir) = dir else {
@@ -152,8 +151,7 @@ impl BindTable {
             return Err(Errno::Enomem);
         }
         for (name, kind) in items {
-            let g = self.budget.try_reserve(entry_cost(&name))?;
-            guard.absorb(g);
+            guard.try_grow(entry_cost(&name))?;
             out.push(DirEntry {
                 ino: hash_ino(&join_clean(norm_path, &name)),
                 dtype: kind_to_dtype(kind),
@@ -187,16 +185,13 @@ impl BindTable {
 
         let (prefix, exclude) = self.build_synthetic_prefix(norm_path);
         let synth_len = prefix.len();
-        let mut guard = self.budget.try_reserve(0)?;
+        let mut guard = self.budget.reservation();
         let mut out = Vec::new();
 
         if start_idx < synth_len {
             for ent in prefix.into_iter().skip(start_idx).take(want_entries) {
-                match self.budget.try_reserve(entry_cost(&ent.name)) {
-                    Ok(g) => {
-                        guard.absorb(g);
-                        out.push(ent);
-                    }
+                match guard.try_grow(entry_cost(&ent.name)) {
+                    Ok(()) => out.push(ent),
                     Err(e) if out.is_empty() => return Err(e),
                     Err(_) => return Ok((out, guard)),
                 }
@@ -213,9 +208,8 @@ impl BindTable {
             return Err(Errno::Enomem);
         }
         for (name, kind) in items {
-            match self.budget.try_reserve(entry_cost(&name)) {
-                Ok(g) => {
-                    guard.absorb(g);
+            match guard.try_grow(entry_cost(&name)) {
+                Ok(()) => {
                     out.push(DirEntry {
                         ino: hash_ino(&join_clean(norm_path, &name)),
                         dtype: kind_to_dtype(kind),

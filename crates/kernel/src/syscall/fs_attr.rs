@@ -20,6 +20,9 @@ pub fn sys_truncate(ctx: &mut SyscallCtx<'_>, path_ptr: u64, len: u64) -> Syscal
     if i64::from_ne_bytes(len.to_ne_bytes()) < 0 {
         return SyscallOutcome::err(Errno::Einval);
     }
+    if let Err(e) = ctx.kernel.fsize_check(len) {
+        return SyscallOutcome::err(e);
+    }
     if len > ctx.kernel.vfs.budget_limit() {
         return SyscallOutcome::err(Errno::Enospc);
     }
@@ -50,6 +53,9 @@ pub fn sys_ftruncate(ctx: &mut SyscallCtx<'_>, fd: i32, len: u64) -> SyscallOutc
         };
         if i64::from_ne_bytes(len.to_ne_bytes()) < 0 {
             return SyscallOutcome::err(Errno::Einval);
+        }
+        if let Err(e) = ctx.kernel.fsize_check(len) {
+            return SyscallOutcome::err(e);
         }
         if len > ctx.kernel.vfs.budget_limit() {
             return SyscallOutcome::err(Errno::Enospc);
@@ -126,6 +132,9 @@ pub fn sys_fallocate(
             .ok_or(Errno::Efbig)?;
         if mode & !FALLOC_FL_KEEP_SIZE != 0 {
             return Err(Errno::Eopnotsupp);
+        }
+        if mode == 0 {
+            ctx.kernel.fsize_check(end)?;
         }
         if end > ctx.kernel.vfs.budget_limit() {
             return Err(Errno::Enospc);

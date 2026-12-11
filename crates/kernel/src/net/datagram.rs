@@ -16,7 +16,8 @@ use super::SocketRecvOutcome;
 use super::addr::{GuestSockAddr, NetNamespace, NetworkConfig, normalize_dual_stack_target};
 use super::host_net::HostNet;
 use super::host_udp::{HostSockEnv, HostUdp};
-use super::in_store::{InStoreDgramQueue, InStoreRegistry};
+use super::in_store::InStoreRegistry;
+use super::in_store_dgram::InStoreDgramQueue;
 use super::policy::{NetDirection, NetProto};
 use super::tasks::SocketTaskRegistry;
 
@@ -238,6 +239,10 @@ impl DatagramSocket {
             *bound_addr = Some(self.autobind(dom, &wq, env)?);
         }
         let sender = bound_addr.clone().unwrap_or(GuestSockAddr::UnixUnnamed);
+        // Descriptors travel only to an `AF_UNIX` socket; the caller keeps its references.
+        if !rights_ofds.is_empty() && !matches!(route, Route::Unix) {
+            return Err(Errno::Einval);
+        }
 
         match route {
             Route::Unix => env

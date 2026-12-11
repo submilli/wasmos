@@ -309,17 +309,21 @@ pub(crate) async fn clone_forked_process(
 
     let commit_res = {
         let mut k = os.lock_kernel()?;
-        match k.check_task_limits(parent_pid) {
+        // Everything the child is charged, or nothing: its thread, its process entry with a
+        // copy of the arguments and environment, and one reference per inherited descriptor.
+        let admitted = k.admit_task(parent_pid).and_then(|thread| {
+            let process = k.charge_process(&snap.argv, &snap.env)?;
+            k.retain_fd_table(&snap.fds)?;
+            Ok((thread, process))
+        });
+        match admitted {
             Err(errno) => Err((errno, child_vm)),
-            Ok(()) => {
+            Ok((thread_charge, process_charge)) => {
                 let displaced = os.sched.insert_parked(child_vm);
-                for entry in snap.fds.values() {
-                    k.retain_ofd(entry.ofd_id);
-                }
                 if let Some(alt_stack) = snap.alt_stack {
                     k.sig2.alt_stacks.insert(child_pid, alt_stack);
                 }
-                let c_entry = build_thread_entry(
+                let mut c_entry = build_thread_entry(
                     child_pid,
                     child_pid,
                     kb_addr,
@@ -328,6 +332,7 @@ pub(crate) async fn clone_forked_process(
                     snap.sig_blocked,
                     req.clear_child_tid,
                 );
+                c_entry.charge = Some(thread_charge);
                 k.threads.insert(child_pid, c_entry);
                 let (started, oom_score_adj) = (k.clock.monotonic_elapsed(), k.processes.get(&parent_pid).map_or(0, |p| p.oom_score_adj));
                 k.processes.insert(
@@ -342,6 +347,7 @@ pub(crate) async fn clone_forked_process(
                         env: snap.env,
                         wasm_bytes: snap.wasm_bytes,
                         wasm_budget: snap.wasm_budget,
+                        charge: Some(process_charge),
                         is_dynamic: snap.is_dynamic,
                         loaded_dsos: snap.loaded_dsos,
                         fork_info: snap.fork_info,

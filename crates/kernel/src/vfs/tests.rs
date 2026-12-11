@@ -177,20 +177,24 @@ fn truncate_and_sparse_write_enforce_budget_before_allocating() {
 
     // 2. Tmpfs truncate and sparse write above limit (including 3 GiB) must fail without allocating.
     assert!(vfs.ensure_file("/tmp/sparse.bin", 0o644, false, false).is_ok());
+    // The file's inode and name are charged; `content` is what its bytes are.
+    let meta = vfs.tmpfs_metadata_bytes();
+    assert!(meta > 0);
+    let content = || budget.used().saturating_sub(meta);
     assert_eq!(vfs.truncate_file("/tmp/sparse.bin", 3_u64 << 30), Err(Errno::Enospc));
-    assert_eq!(budget.used(), 0);
+    assert_eq!(content(), 0);
     assert_eq!(vfs.write_at("/tmp/sparse.bin", 3_u64 << 30, b"x", false), Err(Errno::Enospc));
-    assert_eq!(budget.used(), 0);
+    assert_eq!(content(), 0);
 
     // 3. In-place tmpfs growth and shrink must charge only the delta and release on shrink.
     assert!(vfs.truncate_file("/tmp/sparse.bin", 600_000).is_ok());
-    assert_eq!(budget.used(), 600_000);
+    assert_eq!(content(), 600_000);
     assert!(vfs.truncate_file("/tmp/sparse.bin", 800_000).is_ok());
-    assert_eq!(budget.used(), 800_000);
+    assert_eq!(content(), 800_000);
     assert!(vfs.write_at("/tmp/sparse.bin", 900_000, b"tail", false).is_ok());
-    assert_eq!(budget.used(), 900_004);
+    assert_eq!(content(), 900_004);
     assert!(vfs.truncate_file("/tmp/sparse.bin", 100_000).is_ok());
-    assert_eq!(budget.used(), 100_000);
+    assert_eq!(content(), 100_000);
 }
 
 #[test]

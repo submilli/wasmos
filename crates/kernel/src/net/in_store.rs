@@ -15,9 +15,8 @@ use crate::budget::{BudgetGuard, BudgetedVec, MemoryBudget};
 use crate::event::WaitQueue;
 
 use super::addr::GuestSockAddr;
-use super::SocketRecvOutcome;
+use super::in_store_dgram::InStoreDgramQueue;
 
-pub(super) const MAX_IN_STORE_DGRAMS: usize = 256;
 pub(super) const IN_STORE_STREAM_BUF_CAP: usize = 262_144;
 
 pub(super) struct HalfStream {
@@ -85,9 +84,17 @@ pub(super) struct InStorePendingAccept {
     peer_addr: GuestSockAddr,
     client_wq: WaitQueue,
     server_wq: WaitQueue,
+    /// What the socket this becomes is charged, held from `connect` on.
+    charge: BudgetGuard,
 }
 
 impl InStorePendingAccept {
+    /// The charge of the socket this becomes.
+    pub(super) fn take_charge(&mut self) -> BudgetGuard {
+        let empty = BudgetGuard::zero(Arc::clone(self.charge.budget()));
+        std::mem::replace(&mut self.charge, empty)
+    }
+
     pub(super) fn into_accepted(self) -> (GuestSockAddr, GuestSockAddr, WaitQueue, InStoreEndpoint) {
         let ep = InStoreEndpoint {
             pair: self.peer_ep_pair,
@@ -149,6 +156,7 @@ impl InStoreEndpoint {
         server_addr: GuestSockAddr,
         client_wq: WaitQueue,
         listener_wq: &WaitQueue,
+        charge: BudgetGuard,
     ) -> (Self, InStorePendingAccept) {
         let server_wq = listener_wq.new_sibling();
         let (ep_client, _) = Self::new_pair(
@@ -164,6 +172,7 @@ impl InStoreEndpoint {
             peer_addr: client_addr,
             client_wq: client_wq.clone(),
             server_wq,
+            charge,
         };
         client_wq.notify(POLLOUT | EPOLLWRNORM);
         listener_wq.notify(POLLIN | EPOLLRDNORM);
@@ -307,87 +316,6 @@ impl InStoreEndpoint {
     }
 }
 
-pub(super) struct InStoreDatagram {
-    payload: Vec<u8>,
-    sender: GuestSockAddr,
-    rights_ofds: Vec<u64>,
-    _guard: BudgetGuard,
-}
-
-#[derive(Default)]
-pub(super) struct InStoreDgramQueue {
-    packets: VecDeque<InStoreDatagram>,
-    wq: WaitQueue,
-}
-
-impl InStoreDgramQueue {
-    pub(super) fn new_shared(wq: WaitQueue) -> Arc<Mutex<Self>> {
-        Arc::new(Mutex::new(Self { packets: VecDeque::new(), wq }))
-    }
-
-    pub(super) fn enqueue(
-        queue: &Arc<Mutex<Self>>,
-        budget: &Arc<MemoryBudget>,
-        data: &[u8],
-        sender: GuestSockAddr,
-        rights_ofds: Vec<u64>,
-        enforce_cap: bool,
-    ) -> Result<bool, Errno> {
-        let reserve_bytes = u64::try_from(data.len().saturating_add(64)).unwrap_or(u64::MAX);
-        let guard = budget.try_reserve(reserve_bytes).map_err(|_| Errno::Enobufs)?;
-        let dst_wq = {
-            let mut q = queue.lock().map_err(|_| Errno::Eio)?;
-            if enforce_cap && q.packets.len() >= MAX_IN_STORE_DGRAMS {
-                return Ok(false);
-            }
-            q.packets.push_back(InStoreDatagram {
-                payload: data.to_vec(),
-                sender,
-                rights_ofds,
-                _guard: guard,
-            });
-            q.wq.clone()
-        };
-        dst_wq.notify(POLLIN | EPOLLRDNORM);
-        Ok(true)
-    }
-
-    pub(super) fn try_recv(
-        queue: &Arc<Mutex<Self>>,
-        max_len: usize,
-        peek: bool,
-    ) -> SocketRecvOutcome {
-        let mut q = queue.lock().ok()?;
-        if peek {
-            let f = q.packets.front()?;
-            let out = f.payload.get(..f.payload.len().min(max_len)).unwrap_or(&[]).to_vec();
-            Some((out, Some(f.sender.clone()), f.rights_ofds.clone(), f.payload.len() > max_len))
-        } else {
-            let p = q.packets.pop_front()?;
-            let out = p.payload.get(..p.payload.len().min(max_len)).unwrap_or(&[]).to_vec();
-            Some((out, Some(p.sender), p.rights_ofds, p.payload.len() > max_len))
-        }
-    }
-
-    pub(super) fn has_packets(queue: &Arc<Mutex<Self>>) -> bool {
-        queue.lock().is_ok_and(|q| !q.packets.is_empty())
-    }
-
-    pub(super) fn readable_len(queue: &Arc<Mutex<Self>>) -> usize {
-        queue.lock().ok().and_then(|q| q.packets.front().map(|p| p.payload.len())).unwrap_or(0)
-    }
-
-    pub(super) fn drain_orphaned_rights(queue: &Arc<Mutex<Self>>) -> Vec<u64> {
-        let mut out = Vec::new();
-        if let Ok(mut q) = queue.lock() {
-            while let Some(pkt) = q.packets.pop_front() {
-                out.extend(pkt.rights_ofds);
-            }
-        }
-        out
-    }
-}
-
 /// First port `bind` to port 0 and `connect` hand out on the in-Store
 /// network, as `/proc/sys/net/ipv4/ip_local_port_range` reports.
 pub(crate) const EPHEMERAL_PORT_FIRST: u16 = 49_152;
@@ -502,7 +430,7 @@ impl InStoreRegistry {
 
     pub(super) fn send_unix_dgram(&self, budget: &Arc<MemoryBudget>, target: &GuestSockAddr, sender: GuestSockAddr, data: &[u8], rights_ofds: Vec<u64>) -> Result<Option<usize>, Errno> {
         let dst_q = self.unix_dgrams.get(target).ok_or(Errno::Econnrefused)?;
-        Ok(InStoreDgramQueue::enqueue(dst_q, budget, data, sender, rights_ofds, true)?.then_some(data.len()))
+        Ok(InStoreDgramQueue::enqueue(dst_q, budget, data, sender, rights_ofds)?.then_some(data.len()))
     }
 
     pub(super) fn send_loopback_udp(&self, budget: &Arc<MemoryBudget>, sa: SocketAddr, sender: GuestSockAddr, data: &[u8]) -> Result<bool, Errno> {
@@ -511,7 +439,8 @@ impl InStoreRegistry {
             GuestSockAddr::Inet(lsa) => GuestSockAddr::Inet(SocketAddr::new(sa.ip(), lsa.port())),
             other => other,
         };
-        InStoreDgramQueue::enqueue(dst_q, budget, data, local_loop, Vec::new(), false)
+        // A full queue drops the datagram, as a full receive buffer does.
+        InStoreDgramQueue::enqueue(dst_q, budget, data, local_loop, Vec::new())
     }
 
     pub(super) fn unbind(&mut self, sock_id: u64, sock_type: i32, bound: &GuestSockAddr) {

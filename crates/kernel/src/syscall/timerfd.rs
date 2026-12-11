@@ -49,7 +49,7 @@ pub fn sys_timerfd_create(ctx: &mut SyscallCtx<'_>, clockid: i32, flags: i32) ->
             .map_err(|_| Errno::Enomem)?;
         let tfd_id = ctx.kernel.timer_objs.alloc_timerfd(clock, budget);
         let status = O_RDWR | if (flags & TFD_NONBLOCK) != 0 { O_NONBLOCK } else { 0 };
-        let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::TimerFd(tfd_id), status);
+        let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::TimerFd(tfd_id), status)?;
         let cloexec = (flags & TFD_CLOEXEC) != 0;
         ctx.kernel
             .active_proc_mut()?

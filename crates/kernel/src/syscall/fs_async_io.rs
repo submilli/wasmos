@@ -22,7 +22,7 @@ fn reserve_io_chunk_budget(
     want: u64,
 ) -> Result<(u64, BudgetGuard), Errno> {
     if want == 0 {
-        return Ok((0, budget.try_reserve(0)?));
+        return Ok((0, budget.reservation()));
     }
     loop {
         let avail = budget.limit().saturating_sub(budget.used());
@@ -170,6 +170,12 @@ fn bind_write_chunk(
     if let Err(e) = ctx.mem.validate_range(buf, rem_count.min(1)) {
         return AsyncFsStep::Ready(Err(e));
     }
+    // `RLIMIT_FSIZE`, at the offset the write names. An appending description names where it
+    // last wrote, which is the end of the file unless something else grew it since.
+    let rem_count = match ctx.kernel.fsize_room(offset, rem_count) {
+        Ok(room) => room,
+        Err(e) => return AsyncFsStep::Ready(Err(e)),
+    };
     let (take_u64, guard) = match reserve_io_chunk_budget(&ctx.kernel.budget, rem_count) {
         Ok(pair) => pair,
         Err(e) => return AsyncFsStep::Ready(Err(e)),
@@ -264,6 +270,15 @@ fn bind_write_iov_append(
             return AsyncFsStep::Ready(Err(e));
         }
     }
+    // `RLIMIT_FSIZE`, from where this description last wrote, as in `bind_write_chunk`.
+    let at = match ctx.kernel.open_files.get(&ofd_id).map(|o| &o.kind) {
+        Some(crate::fd::OpenFileKind::VfsFile { offset, .. }) => *offset,
+        _ => 0,
+    };
+    let want_total = match ctx.kernel.fsize_room(at, want_total) {
+        Ok(room) => room,
+        Err(e) => return AsyncFsStep::Ready(Err(e)),
+    };
     let (take_budget, guard) = match reserve_io_chunk_budget(&ctx.kernel.budget, want_total) {
         Ok(pair) => pair,
         Err(e) => return AsyncFsStep::Ready(Err(e)),

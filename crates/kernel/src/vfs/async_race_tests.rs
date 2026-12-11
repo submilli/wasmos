@@ -278,7 +278,13 @@ async fn munmap_vma_race_msync_error_symlinkat_utimensat_escapes_and_exec_budget
         panic!("expected Exec control");
     };
     assert!(req.wasm_budget.is_some());
-    assert_eq!(h.kernel.budget.used(), base_b + u64::try_from(req.wasm_bytes.len()).unwrap_or(0));
+    // The request holds the image's bytes and what the process it becomes will be charged.
+    let entry = req.charge.as_ref().map_or(0, |g| g.0.bytes());
+    assert!(entry >= crate::charge::PROCESS_BYTES);
+    assert_eq!(
+        h.kernel.budget.used(),
+        base_b + u64::try_from(req.wasm_bytes.len()).unwrap_or(0) + entry
+    );
     drop(req);
     assert_eq!(h.kernel.budget.used(), base_b);
 }

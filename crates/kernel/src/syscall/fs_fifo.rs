@@ -107,7 +107,10 @@ fn finish_fifo_open(
         ctx.kernel.release_unowned_kind(&kind);
         return SyscallOutcome::err(Errno::Esrch);
     }
-    let ofd_id = ctx.kernel.alloc_ofd(kind, flags);
+    let ofd_id = match ctx.kernel.alloc_ofd(kind, flags) {
+        Ok(id) => id,
+        Err(e) => return SyscallOutcome::err(e),
+    };
     if let Ok(p) = ctx.kernel.active_proc_mut() {
         p.fds.insert(fd, FdEntry { ofd_id, cloexec });
     }

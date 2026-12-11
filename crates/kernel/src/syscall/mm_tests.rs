@@ -170,8 +170,8 @@ fn map_shared_msync_mprotect_ro_and_exit_flush_writeback_to_vfs() {
         panic!("open_overlay /shared.dat");
     };
     let kind = OpenFileKind::vfs_inode(ino, dentry);
-    let ofd_id = h.kernel.alloc_ofd(kind.clone(), O_RDWR);
-    let ro_ofd_id = h.kernel.alloc_ofd(kind, O_RDONLY);
+    let ofd_id = h.kernel.alloc_ofd(kind.clone(), O_RDWR).unwrap_or_default();
+    let ro_ofd_id = h.kernel.alloc_ofd(kind, O_RDONLY).unwrap_or_default();
     let (file_fd, ro_fd) = if let Ok(p) = h.kernel.active_proc_mut() {
         let fd = alloc_lowest_fd(&p.fds, 3).unwrap_or(3);
         p.fds.insert(fd, FdEntry { ofd_id, cloexec: false });
@@ -240,7 +240,7 @@ fn shared_file_writeback_does_not_depend_on_the_guests_protection() {
         panic!("open_overlay /hidden.dat");
     };
     let kind = OpenFileKind::vfs_inode(ino, dentry);
-    let ofd_id = h.kernel.alloc_ofd(kind, O_RDWR);
+    let ofd_id = h.kernel.alloc_ofd(kind, O_RDWR).unwrap_or_default();
     let fd = match h.kernel.active_proc_mut() {
         Ok(p) => {
             let fd = alloc_lowest_fd(&p.fds, 3).unwrap_or(3);

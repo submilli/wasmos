@@ -113,6 +113,10 @@ fn resolve_exec_image_step(
     env_vars: Vec<String>,
 ) -> AsyncFsStep<ExecRequest> {
     if raw_path == "/proc/self/exe" {
+        let charge = match ctx.kernel.charge_process(&argv, &env_vars) {
+            Ok(charge) => Some(charge),
+            Err(e) => return AsyncFsStep::Ready(Err(e)),
+        };
         return AsyncFsStep::Ready(ctx.kernel.active_proc().map(|p| ExecRequest {
             exe_path: p.exe_path.clone(),
             cwd: cwd.to_string(),
@@ -121,6 +125,7 @@ fn resolve_exec_image_step(
             argv,
             env: env_vars,
             preloaded_dsos: BTreeMap::new(),
+            charge,
         }));
     }
 
@@ -226,6 +231,10 @@ fn resolve_exec_image_step(
             if format == ImageFormat::Wasm && !bytes.starts_with(WASM_V1_HEADER) {
                 return AsyncFsStep::Ready(Err(Errno::Enoexec));
             }
+            let charge = match ctx.kernel.charge_process(&cur_argv, &env_vars) {
+                Ok(charge) => Some(charge),
+                Err(e) => return AsyncFsStep::Ready(Err(e)),
+            };
             return AsyncFsStep::Ready(Ok(ExecRequest {
                 exe_path: norm,
                 cwd: cwd.to_string(),
@@ -234,6 +243,7 @@ fn resolve_exec_image_step(
                 argv: cur_argv,
                 env: env_vars,
                 preloaded_dsos: BTreeMap::new(),
+                charge,
             }));
         }
         match parse_shebang_step(norm, &bytes, &cur_argv) {

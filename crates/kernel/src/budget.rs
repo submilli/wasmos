@@ -96,9 +96,8 @@ impl MemoryBudget {
         self.vma_count.fetch_sub(count, Ordering::Release);
     }
 
-    /// Reserve `bytes` for stored-data or bounded transient buffers (`tmpfs`, pipes, socket
-    /// buffers, bind-mount I/O chunks). Never triggers [`OomPolicy::KillOs`] (`docs/arch.md` §6.4).
-    pub fn try_reserve(self: &Arc<Self>, bytes: u64) -> Result<BudgetGuard, Errno> {
+    /// Adds `bytes` to what is used, unless that would pass the limit.
+    fn try_add(&self, bytes: u64) -> Result<(), Errno> {
         let mut current = self.used.load(Ordering::Relaxed);
         loop {
             let Some(next) = current.checked_add(bytes) else {
@@ -113,15 +112,28 @@ impl MemoryBudget {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => {
-                    return Ok(BudgetGuard {
-                        budget: Arc::clone(self),
-                        bytes,
-                    });
-                }
+                Ok(_) => return Ok(()),
                 Err(actual) => current = actual,
             }
         }
+    }
+
+    /// Reserve `bytes` for stored data, a bounded buffer or a kernel object (`tmpfs`, pipes,
+    /// socket buffers, bind-mount I/O chunks, descriptors, inodes). Never triggers
+    /// [`OomPolicy::KillOs`] (`docs/arch.md` §6.4): the caller has an error to return.
+    pub fn try_reserve(self: &Arc<Self>, bytes: u64) -> Result<BudgetGuard, Errno> {
+        self.try_add(bytes)?;
+        Ok(BudgetGuard {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+
+    /// A reservation that holds nothing yet, to grow with [`BudgetGuard::try_grow`] as what it
+    /// stands for grows.
+    #[must_use]
+    pub fn reservation(self: &Arc<Self>) -> BudgetGuard {
+        BudgetGuard::zero(Arc::clone(self))
     }
 
     /// Reserve `bytes` for a commit-accounted memory allocation (`mmap`, `brk`, `mprotect`,
@@ -209,23 +221,14 @@ impl MemoryBudget {
             }
         }
     }
-
-    /// Fallibly allocate a zeroed `Vec<u8>` charged against this OS's `MemoryBudget`.
-    pub fn alloc_zeroed_vec(self: &Arc<Self>, len: usize) -> Result<BudgetedVec, Errno> {
-        let bytes = u64::try_from(len).map_err(|_| Errno::Enomem)?;
-        let guard = self.try_reserve(bytes)?;
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(len).map_err(|_| Errno::Enomem)?;
-        buf.resize(len, 0);
-        Ok(BudgetedVec {
-            budget: Arc::clone(self),
-            buf,
-            guard,
-        })
-    }
 }
 
-/// RAII lease returning reserved bytes to [`MemoryBudget`] on drop.
+/// A reservation of part of a [`MemoryBudget`], given back when dropped.
+///
+/// It can be resized: what stands behind it (a buffer, a table, the descriptors that refer to
+/// one open file) grows with [`Self::try_grow`] before it takes more memory and shrinks with
+/// [`Self::shrink`] after it gave some back, so one object holds one reservation for its whole
+/// life, however often it changes size (`docs/arch.md` §6.3).
 #[derive(Debug)]
 pub struct BudgetGuard {
     budget: Arc<MemoryBudget>,
@@ -243,17 +246,43 @@ impl BudgetGuard {
         self.bytes
     }
 
-    pub(crate) fn absorb(&mut self, mut other: Self) {
-        self.bytes = self.bytes.saturating_add(other.bytes);
-        other.bytes = 0;
+    /// The budget this is a part of.
+    #[must_use]
+    pub const fn budget(&self) -> &Arc<MemoryBudget> {
+        &self.budget
     }
 
-    pub(crate) fn release_partial(&mut self, bytes: u64) {
+    /// Reserves `bytes` more. On `ENOMEM` nothing changed. Like [`MemoryBudget::try_reserve`]
+    /// this never ends the OS.
+    pub fn try_grow(&mut self, bytes: u64) -> Result<(), Errno> {
+        let total = self.bytes.checked_add(bytes).ok_or(Errno::Enomem)?;
+        self.budget.try_add(bytes)?;
+        self.bytes = total;
+        Ok(())
+    }
+
+    /// Gives `bytes` back, or all of it if it holds less.
+    pub fn shrink(&mut self, bytes: u64) {
         let actual = bytes.min(self.bytes);
         if actual > 0 {
             self.bytes = self.bytes.saturating_sub(actual);
             self.budget.release_raw(actual);
         }
+    }
+
+    /// Makes the reservation exactly `bytes`. On `ENOMEM` nothing changed.
+    pub fn try_resize(&mut self, bytes: u64) -> Result<(), Errno> {
+        if bytes > self.bytes {
+            self.try_grow(bytes.saturating_sub(self.bytes))
+        } else {
+            self.shrink(self.bytes.saturating_sub(bytes));
+            Ok(())
+        }
+    }
+
+    pub(crate) fn absorb(&mut self, mut other: Self) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        other.bytes = 0;
     }
 }
 
@@ -288,7 +317,7 @@ impl VmaCountGuard {
         other.count = 0;
     }
 
-    pub(crate) fn release_partial(&mut self, count: u64) {
+    pub(crate) fn shrink(&mut self, count: u64) {
         let actual = count.min(self.count);
         if actual > 0 {
             self.count = self.count.saturating_sub(actual);
@@ -317,161 +346,8 @@ impl PartialEq for SharedBudgetGuard {
 
 impl Eq for SharedBudgetGuard {}
 
-/// A heap byte buffer whose capacity is accounted against [`MemoryBudget`].
-#[derive(Debug)]
-pub struct BudgetedVec {
-    budget: Arc<MemoryBudget>,
-    buf: Vec<u8>,
-    guard: BudgetGuard,
-}
-
-impl BudgetedVec {
-    #[must_use]
-    pub fn new(budget: Arc<MemoryBudget>) -> Self {
-        let guard = BudgetGuard::zero(Arc::clone(&budget));
-        Self {
-            budget,
-            buf: Vec::new(),
-            guard,
-        }
-    }
-
-    pub fn try_extend_from_slice(&mut self, data: &[u8]) -> Result<(), Errno> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let add_bytes = u64::try_from(data.len()).map_err(|_| Errno::Enomem)?;
-        let add_guard = self.budget.try_reserve(add_bytes)?;
-        self.buf.try_reserve(data.len()).map_err(|_| Errno::Enomem)?;
-        self.buf.extend_from_slice(data);
-        self.guard.absorb(add_guard);
-        Ok(())
-    }
-
-    /// Resize the buffer to `new_len`, reserving budget before growing and
-    /// releasing budget immediately when shrinking.
-    pub fn try_resize_zeroed(&mut self, new_len: usize) -> Result<(), Errno> {
-        let cur_len = self.buf.len();
-        if new_len == cur_len {
-            return Ok(());
-        }
-        if new_len > cur_len {
-            let new_u64 = u64::try_from(new_len).map_err(|_| Errno::Enomem)?;
-            if new_u64 > self.budget.limit() {
-                return Err(Errno::Enomem);
-            }
-            let delta = new_len.saturating_sub(cur_len);
-            let delta_u64 = u64::try_from(delta).map_err(|_| Errno::Enomem)?;
-            let add_guard = self.budget.try_reserve(delta_u64)?;
-            self.buf.try_reserve_exact(delta).map_err(|_| Errno::Enomem)?;
-            self.buf.resize(new_len, 0);
-            self.guard.absorb(add_guard);
-        } else {
-            let shrink = cur_len.saturating_sub(new_len);
-            self.buf.truncate(new_len);
-            self.buf.shrink_to_fit();
-            let shrink_u64 = u64::try_from(shrink).unwrap_or(0);
-            self.guard.release_partial(shrink_u64);
-        }
-        Ok(())
-    }
-
-    #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.buf
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
-    #[must_use]
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.buf
-    }
-
-    /// Bytes currently charged against [`MemoryBudget`] by this vector.
-    #[must_use]
-    pub const fn charged_bytes(&self) -> u64 {
-        self.guard.bytes()
-    }
-
-    /// Drops the backing `Vec<u8>` while transferring its [`BudgetGuard`] lease intact.
-    #[must_use]
-    pub fn into_guard(self) -> BudgetGuard {
-        drop(self.buf);
-        self.guard
-    }
-}
+pub use crate::budgeted_vec::BudgetedVec;
 
 #[cfg(test)]
-mod tests {
-    use super::{ChargeError, MemoryBudget, OomPolicy};
-    use wasmos_abi::Errno;
-
-    #[test]
-    fn budget_enforces_limit_and_releases_on_drop() {
-        let budget = MemoryBudget::new(4096);
-        let first = budget.try_reserve(3072);
-        assert!(first.is_ok());
-        assert_eq!(budget.used(), 3072);
-
-        assert_eq!(budget.try_reserve(2048).err(), Some(Errno::Enomem));
-        assert_eq!(budget.try_reserve(u64::MAX).err(), Some(Errno::Enomem));
-
-        drop(first);
-        assert_eq!(budget.used(), 0);
-        assert!(budget.alloc_zeroed_vec(4096).is_ok());
-    }
-
-    #[test]
-    fn commit_charge_applies_oom_policy_counters_and_vma_cap() {
-        let kill_budget = MemoryBudget::with_config(4096, OomPolicy::KillOs, 3);
-        assert_eq!(
-            kill_budget.try_charge_commit(8192, 8192).err(),
-            Some(ChargeError::ExceedsLimit)
-        );
-        assert_eq!(kill_budget.oom_count(), 0);
-        assert_eq!(kill_budget.oom_kill_count(), 0);
-
-        let g1 = kill_budget.try_charge_commit(3072, 3072);
-        assert!(g1.is_ok());
-        assert_eq!(
-            kill_budget.try_charge_commit(2048, 2048).err(),
-            Some(ChargeError::KillOs {
-                requested: 2048,
-                used: 3072,
-                limit: 4096,
-            })
-        );
-        assert_eq!(kill_budget.oom_count(), 1);
-        assert_eq!(kill_budget.oom_kill_count(), 1);
-        drop(g1);
-        assert_eq!(kill_budget.used(), 0);
-
-        let fail_budget = MemoryBudget::with_config(4096, OomPolicy::Fail, 2);
-        let g2 = fail_budget.try_charge_commit(3072, 3072);
-        assert!(g2.is_ok());
-        assert_eq!(
-            fail_budget.try_charge_commit(2048, 2048).err(),
-            Some(ChargeError::FailedLimit)
-        );
-        assert_eq!(fail_budget.oom_count(), 1);
-        assert_eq!(fail_budget.oom_kill_count(), 0);
-
-        let v1 = fail_budget.try_reserve_vmas(2);
-        assert!(v1.is_ok());
-        assert_eq!(fail_budget.vma_count(), 2);
-        assert_eq!(fail_budget.try_reserve_vmas(1).err(), Some(Errno::Enomem));
-        drop(v1);
-        assert_eq!(fail_budget.vma_count(), 0);
-        drop(g2);
-        assert_eq!(fail_budget.used(), 0);
-    }
-}
+#[path = "budget_tests.rs"]
+mod tests;

@@ -4,6 +4,8 @@
 #![deny(clippy::await_holding_lock)]
 
 pub mod budget;
+mod budgeted_vec;
+pub mod charge;
 pub mod clock;
 pub mod console;
 pub mod cputime;
@@ -21,6 +23,7 @@ pub mod mm;
 pub mod net;
 pub mod oom;
 pub mod rlimit;
+mod rlimit_enforce;
 pub mod sched;
 pub mod signal;
 pub mod state;

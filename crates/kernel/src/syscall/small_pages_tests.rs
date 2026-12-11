@@ -47,7 +47,7 @@ fn library(h: &mut SyscallHarness) -> i32 {
     else {
         panic!("open /lib.so");
     };
-    let ofd_id = h.kernel.alloc_ofd(OpenFileKind::vfs_inode(ino, dentry), O_RDONLY);
+    let ofd_id = h.kernel.alloc_ofd(OpenFileKind::vfs_inode(ino, dentry), O_RDONLY).unwrap_or_default();
     match h.kernel.active_proc_mut() {
         Ok(p) => {
             let fd = alloc_lowest_fd(&p.fds, 3).unwrap_or(3);

@@ -144,7 +144,8 @@ fn open_file_and_dirfd_survive_renames_exchange_and_unlink_without_hidden_dir() 
     assert_eq!(h.call(|c| sys_close(c, reopened)), SyscallOutcome::ok(0));
     assert_eq!(h.call(|c| sys_close(c, dirfd)), SyscallOutcome::ok(0));
     assert_eq!(h.kernel.vfs.stat_inode(orig_ino), Err(Errno::Enoent));
-    assert_eq!(h.kernel.budget.used(), 0);
+    // Nothing is left but the directories the test made, which still exist.
+    assert_eq!(h.kernel.budget.used(), h.kernel.vfs.tmpfs_metadata_bytes());
 }
 
 #[test]
@@ -262,13 +263,16 @@ fn name_based_dir_cursor_handles_5000_entry_rm_r_with_zero_snapshot_budget_and_s
     // Rewind to 0 and perform a full `rm -r` sweep of the remaining 4,998 entries while asserting
     // `budget.used() == 0` throughout (zero snapshot allocation).
     assert_eq!(h.call(|c| sys_lseek(c, dirfd, 0, SEEK_SET.into())), SyscallOutcome::ok(0));
+    // What is charged besides the entries themselves: the open directory, a fixed amount.
+    let held = |h: &SyscallHarness| h.kernel.budget.used().saturating_sub(h.kernel.vfs.tmpfs_metadata_bytes());
+    let stream = held(&h);
     let mut unlinked = 2_usize;
     loop {
         let n = match h.call(|c| sys_getdents64(c, dirfd, dbuf, 2048)) {
             SyscallOutcome::Done(n) => u64::try_from(n).unwrap_or(0),
             other => panic!("getdents64 sweep: {other:?}"),
         };
-        assert_eq!(h.kernel.budget.used(), 0);
+        assert_eq!(held(&h), stream);
         if n == 0 {
             break;
         }

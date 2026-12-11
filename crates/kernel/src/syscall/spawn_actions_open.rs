@@ -141,7 +141,9 @@ pub(super) fn step_spawn_open(
         let Some(ofd_id) = draft.fds.get(&target_fd).map(|e| e.ofd_id) else {
             return SpawnActionStep::Ready(Err(Errno::Ebadf));
         };
-        ctx.kernel.retain_ofd(ofd_id);
+        if let Err(e) = ctx.kernel.retain_ofd(ofd_id) {
+            return SpawnActionStep::Ready(Err(e));
+        }
         let prev = draft
             .fds
             .insert(act.fd, FdEntry { ofd_id, cloexec: (flags & O_CLOEXEC) != 0 });

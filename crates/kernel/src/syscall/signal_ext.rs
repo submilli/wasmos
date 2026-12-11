@@ -207,7 +207,7 @@ pub fn sys_signalfd4(
             let fd = ctx.kernel.alloc_proc_fd(0)?;
             let sfd_id = ctx.kernel.sig2.alloc_signalfd(mask);
             let status = O_RDWR | if (flags & SFD_NONBLOCK) != 0 { O_NONBLOCK } else { 0 };
-            let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::SignalFd(sfd_id), status);
+            let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::SignalFd(sfd_id), status)?;
             let cloexec = (flags & SFD_CLOEXEC) != 0;
             ctx.kernel
                 .active_proc_mut()?

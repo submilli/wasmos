@@ -2,10 +2,18 @@
 //! `/proc/<pid>/limits` (`docs/arch.md` §12.5).
 //!
 //! Every resource round-trips and is inherited by a forked, cloned or spawned child and kept
-//! across `execve`, as on Linux. The kernel acts on three: `RLIMIT_NOFILE` (descriptor
-//! allocation), `RLIMIT_NPROC` (process and thread creation) and `RLIMIT_SIGPENDING` (queued
-//! signals). The others are only kept: `RLIMIT_CORE` has nothing to act on (there are no core
-//! dumps), and `RLIMIT_CPU`, `RLIMIT_FSIZE` and the rest are not enforced.
+//! across `execve`, as on Linux. The kernel acts on seven (`docs/arch.md` §6.5):
+//! `RLIMIT_NOFILE` (descriptor allocation), `RLIMIT_NPROC` (process and thread creation),
+//! `RLIMIT_SIGPENDING` (queued signals), `RLIMIT_CPU` and `RLIMIT_FSIZE`
+//! (`rlimit_enforce.rs`), `RLIMIT_AS` and `RLIMIT_DATA` (`syscall/mm_limits.rs`).
+//!
+//! The others are only kept, each for a reason. `RLIMIT_CORE`: there are no core dumps.
+//! `RLIMIT_RSS` and `RLIMIT_LOCKS`: Linux does not act on them either (record locks are
+//! charged to the OS's budget instead). `RLIMIT_MEMLOCK`, `RLIMIT_NICE` and `RLIMIT_RTPRIO`:
+//! every process is root, which they do not bind, and memory is never swapped.
+//! `RLIMIT_RTTIME`: there is no real-time scheduling class. `RLIMIT_MSGQUEUE`: there are no
+//! POSIX message queues. `RLIMIT_STACK`: a thread's stack is laid out by the image or
+//! allocated by its creator, and does not grow on a fault.
 
 #![forbid(unsafe_code)]
 
@@ -98,6 +106,12 @@ impl Rlimits {
     pub fn with(mut self, resource: i32, lim: (u64, u64)) -> Self {
         let _ = self.set(resource, lim);
         self
+    }
+
+    /// The soft limit of `resource`; no limit if it names none.
+    #[must_use]
+    pub fn soft(&self, resource: i32) -> u64 {
+        self.get(resource).map_or(RLIM_INFINITY, |(soft, _)| soft)
     }
 
     /// `RLIMIT_NOFILE`.

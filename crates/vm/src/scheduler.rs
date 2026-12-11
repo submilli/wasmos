@@ -244,6 +244,7 @@ async fn handle_post_step(
     let (group_exit, thread_exit, exec_req, dlopen_req, clone_req, fork_req, spawn_req) = {
         let mut k = os.lock_kernel()?;
         k.end_thread_cpu_slice(tid);
+        k.enforce_cpu_rlimit(pid);
         let g_exit = k.processes.get(&pid).and_then(|p| p.group_exit_status);
         let (t_exit, e_req, dl_req, c_req, f_req, s_req) = k.threads.get_mut(&tid).map_or(
             (None, None, None, None, None, None),

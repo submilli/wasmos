@@ -98,7 +98,12 @@ fn write_file(ctx: &mut SyscallCtx<'_>, plan: &Plan, bytes: &[u8]) -> SyscallOut
         return finish(ctx, Err(Errno::Enoent));
     };
     let limit = ctx.kernel.vfs.budget_limit();
-    let data = bytes.to_vec();
+    // `RLIMIT_FSIZE`: a copy into a host file is a write to it.
+    let room = match ctx.kernel.fsize_room(off, u64::try_from(bytes.len()).unwrap_or(u64::MAX)) {
+        Ok(room) => usize::try_from(room).unwrap_or(usize::MAX),
+        Err(e) => return finish(ctx, Err(e)),
+    };
+    let data = bytes.get(..room).unwrap_or(bytes).to_vec();
     let file = ctx.kernel.ofd_host_file(plan.dst.ofd_id);
     match run_host_fs_op(ctx, move || {
         let (written, new_end) = write_bind(&binds, file.as_deref(), &path, (off, false), &data, limit)?;

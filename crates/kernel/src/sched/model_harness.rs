@@ -257,7 +257,7 @@ impl ReusableRig {
             ProcessEntry {
                 pid, ppid, pgid: pid, sid: pid,
                 exe_path: String::new(), argv: Vec::new(), env: Vec::new(),
-                wasm_bytes: Arc::clone(&self.template_wasm), wasm_budget: None,
+                wasm_bytes: Arc::clone(&self.template_wasm), wasm_budget: None, charge: None,
                 is_dynamic: false, loaded_dsos: Vec::new(),
                 fork_info: crate::fork_policy::ProcessForkInfo::default_instrumented(""),
                 mem_id: u64::try_from(pid).unwrap_or(1),

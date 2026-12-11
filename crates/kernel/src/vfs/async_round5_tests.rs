@@ -24,6 +24,7 @@ use wasmos_abi::linux::{
 use super::async_round2_tests::{mount, round_host, run_async_tid};
 use super::{BaseImage, BindTable, HostAccess, HostDir, HostOp, HostProbe, MemHostFs, Vfs};
 use crate::budget::MemoryBudget;
+use crate::charge::{FD_BYTES, OPEN_FILE_BYTES, str_bytes};
 use crate::mem::GuestMem;
 use crate::syscall::SyscallHarness;
 use crate::syscall::fs::{
@@ -221,7 +222,9 @@ async fn bind_getdents64_enforces_memory_budget_and_streams_under_tight_cap() {
         assert_eq!(host.write(&format!("entry_{i:03}.txt"), b"x"), Ok(()));
     }
 
-    let tight_budget = MemoryBudget::new(512);
+    // Room for the open directory's description and 512 bytes more.
+    let dir = OPEN_FILE_BYTES + FD_BYTES + str_bytes("/mnt");
+    let tight_budget = MemoryBudget::new(dir + 512);
     let mut h = SyscallHarness::new();
     h.kernel.budget = Arc::clone(&tight_budget);
     h.kernel.vfs = Vfs::from_base_image(&BaseImage::new(), Arc::clone(&tight_budget));
@@ -251,7 +254,7 @@ async fn bind_getdents64_enforces_memory_budget_and_streams_under_tight_cap() {
         else {
             panic!("expected getdents64 page");
         };
-        assert_eq!(tight_budget.used(), 0);
+        assert_eq!(tight_budget.used(), dir, "a page read leaves nothing charged");
         if n == 0 {
             break;
         }

@@ -31,7 +31,7 @@ impl Vfs {
         self.overlay.open_at(norm_path, flags, mode)
     }
 
-    pub fn create_memfd(&mut self, name: &str, mode: u32, initial_seals: u32) -> (Ino, DentryId) {
+    pub fn create_memfd(&mut self, name: &str, mode: u32, initial_seals: u32) -> Result<(Ino, DentryId), Errno> {
         self.overlay.create_memfd(name, mode, initial_seals)
     }
 
@@ -97,6 +97,18 @@ impl Vfs {
 
     pub fn stat_inode(&self, ino: Ino) -> Result<KStat, Errno> {
         self.overlay.stat_ino(ino)
+    }
+
+    /// What the inodes and directory entries the guest made in the overlay are charged.
+    #[must_use]
+    pub fn tmpfs_metadata_bytes(&self) -> u64 {
+        self.overlay.metadata_charged_bytes()
+    }
+
+    /// The length of overlay file `ino`.
+    #[must_use]
+    pub fn inode_len(&self, ino: Ino) -> Option<u64> {
+        self.overlay.stat_ino(ino).ok().and_then(|st| u64::try_from(st.size).ok())
     }
 
     pub fn shared_mapping_info_inode(&self, ino: Ino) -> Result<InodeSharedInfo, Errno> {

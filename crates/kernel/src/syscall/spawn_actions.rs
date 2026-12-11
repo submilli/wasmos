@@ -117,9 +117,7 @@ pub(super) fn build_initial_spawn_draft(
             parent.cwd.clone(),
         )
     };
-    for entry in fds.values() {
-        ctx.kernel.retain_ofd(entry.ofd_id);
-    }
+    ctx.kernel.retain_fd_table(&fds)?;
     Ok(Box::new(PendingSpawnDraft {
         raw_path,
         argv,
@@ -164,7 +162,7 @@ fn draft_dup2(
         }
         return Ok(());
     }
-    kernel.retain_ofd(ofd_id);
+    kernel.retain_ofd(ofd_id)?;
     if let Some(prev) = fds.remove(&newfd) {
         kernel.release_ofd(prev.ofd_id);
     }
@@ -185,7 +183,7 @@ pub(super) fn finish_draft_open(
         return Err(Errno::Ebadf);
     }
     let cloexec = (flags & O_CLOEXEC) != 0;
-    let ofd_id = kernel.alloc_ofd(kind, flags);
+    let ofd_id = kernel.alloc_ofd(kind, flags)?;
     if let Some(prev) = fds.insert(target_fd, FdEntry { ofd_id, cloexec }) {
         kernel.release_ofd(prev.ofd_id);
     }

@@ -84,6 +84,7 @@ pub fn sys_brk(ctx: &mut SyscallCtx<'_>, requested: u64) -> SyscallOutcome {
                 let charge = len.saturating_add(VMA_METADATA_BYTES);
                 let cur_ok = SyscallOutcome::ok(i64::try_from(cur_brk).unwrap_or(0));
                 match ctx.kernel.active_proc() {
+                    Ok(_) if super::mm_limits::may_grow_heap(ctx, len).is_err() => return cur_ok,
                     Ok(p) => match p.mm.reserve_delta(1, charge, charge) {
                         Ok(r) => resv = Some(r),
                         Err(err) => return mm_charge_outcome(ctx, "brk", err, cur_ok),
@@ -301,7 +302,9 @@ pub(super) fn mmap_pages(
     // The file is read from the caller's offset; the mapping records the kernel page it is in.
     let (file_len, read_offset) = (around.map_or(len, |a| a.file_len), offset);
     let offset = around.map_or(offset, |a| page_align_down(offset.saturating_sub(a.head)));
-    if let Err(e) = prevalidate_mmap_args(addr, len, prot, flags, offset) {
+    let allowed = prevalidate_mmap_args(addr, len, prot, flags, offset)
+        .and_then(|()| super::mm_limits::may_map(ctx, addr, len, prot, flags));
+    if let Err(e) = allowed {
         ctx.kernel.clear_fs_async_tid(ctx.tid);
         return SyscallOutcome::err(e);
     }

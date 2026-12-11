@@ -402,21 +402,20 @@ pub(crate) async fn spawn_cloned_thread(
 
     let limit_err = {
         let mut k = os.lock_kernel()?;
-        match k.check_task_limits(pid) {
-            Ok(()) => {
+        match k.admit_task(pid) {
+            Ok(thread_charge) => {
                 let init_kb_addr = init.ctx.kb_addr();
-                k.threads.insert(
+                let mut thread = build_thread_entry(
                     req.child_tid,
-                    build_thread_entry(
-                        req.child_tid,
-                        pid,
-                        init_kb_addr,
-                        None,
-                        init.tls_vmas,
-                        parent_blocked,
-                        req.clear_child_tid,
-                    ),
+                    pid,
+                    init_kb_addr,
+                    None,
+                    init.tls_vmas,
+                    parent_blocked,
+                    req.clear_child_tid,
                 );
+                thread.charge = Some(thread_charge);
+                k.threads.insert(req.child_tid, thread);
                 if let Some(p) = k.processes.get_mut(&pid) {
                     p.threads.push(req.child_tid);
                 }

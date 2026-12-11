@@ -39,7 +39,7 @@ fn install(h: &mut SyscallHarness, streams: ConsoleStreams, tty: bool) {
         [OpenFileKind::StdinPipe, OpenFileKind::StdoutCapture, OpenFileKind::StderrCapture]
     };
     for (fd, kind) in (0..3).zip(kinds) {
-        let ofd = k.alloc_ofd(kind, O_RDWR);
+        let ofd = k.alloc_ofd(kind, O_RDWR).unwrap_or_default();
         if let Some(p) = k.processes.get_mut(&1) {
             p.fds.insert(fd, FdEntry { ofd_id: ofd, cloexec: false });
         }

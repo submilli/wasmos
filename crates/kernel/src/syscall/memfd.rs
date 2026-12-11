@@ -63,9 +63,9 @@ pub fn sys_memfd_create(ctx: &mut SyscallCtx<'_>, name_ptr: u64, flags: u32) -> 
         if noexec {
             initial_seals |= F_SEAL_EXEC;
         }
-        let (ino, dentry) = ctx.kernel.vfs.create_memfd(&name, mode, initial_seals);
+        let (ino, dentry) = ctx.kernel.vfs.create_memfd(&name, mode, initial_seals)?;
         let cloexec = (flags & MFD_CLOEXEC) != 0;
-        let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::vfs_inode(ino, dentry), O_RDWR);
+        let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::vfs_inode(ino, dentry), O_RDWR)?;
         ctx.kernel
             .active_proc_mut()?
             .fds

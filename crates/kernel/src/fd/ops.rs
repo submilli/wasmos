@@ -11,6 +11,7 @@ use wasmos_abi::linux::{
 use wasmos_abi::wire::{DirEntry, KStat};
 
 use crate::budget::BudgetGuard;
+use crate::charge;
 use crate::event::{EpollInstance, WaitQueue};
 use crate::state::KernelState;
 use crate::tty::pty::{PTY_HUNG_UP_EVENTS, PtyPair};
@@ -94,6 +95,19 @@ impl DirSnapshot {
 }
 
 impl OpenFileKind {
+    /// What a description of this kind is charged beyond [`crate::charge::OPEN_FILE_BYTES`]:
+    /// the object only it refers to, or the path it holds.
+    #[must_use]
+    pub fn held_bytes(&self) -> u64 {
+        match self {
+            Self::Epoll(_) => charge::EPOLL_BYTES,
+            Self::EventFd(_) => charge::EVENTFD_BYTES,
+            Self::SignalFd(_) => charge::SIGNALFD_BYTES,
+            Self::VfsFile { target: VfsFileTarget::Path(path), .. } => charge::str_bytes(path),
+            _ => 0,
+        }
+    }
+
     #[must_use]
     pub const fn vfs_inode(ino: Ino, dentry: DentryId) -> Self {
         Self::VfsFile {
@@ -155,11 +169,16 @@ pub fn proc_fd_links(
 }
 
 /// Kernel open file description entry.
-#[derive(Clone)]
 pub struct OpenFileDesc {
     pub kind: OpenFileKind,
     pub status_flags: i32,
     pub ref_count: u32,
+    /// What the description and every reference to it are charged (`charge.rs`): it grows by
+    /// [`crate::charge::FD_BYTES`] with each descriptor that names it and shrinks as they close.
+    pub charge: BudgetGuard,
+    /// References that are not charged: the one a thread holds across a host filesystem
+    /// operation, at most one a thread.
+    pub pins: u32,
     pub wq: WaitQueue,
     pub pos_owner: Option<i32>,
     pub pos_wq: WaitQueue,
@@ -430,55 +449,4 @@ impl FdOps for OpenFileKind {
             _ => None,
         }
     }
-}
-
-/// Computes current readiness mask (`POLL*` / `EPOLL*`) for `ofd_id`.
-#[allow(dead_code)]
-pub fn poll_ofd_events(kernel: &KernelState, ofd_id: u64) -> u32 {
-    kernel
-        .open_files
-        .get(&ofd_id)
-        .map_or(POLLNVAL, |ofd| ofd.kind.poll_events(kernel))
-}
-
-/// Computes `pollfd.revents` for `fd` on the active process without arming background notifiers.
-#[allow(dead_code)]
-pub fn poll_fd_revents(kernel: &KernelState, fd: i32, events: i16) -> i16 {
-    if fd < 0 {
-        return 0;
-    }
-    let Ok(p) = kernel.active_proc() else {
-        return i16::try_from(POLLNVAL).unwrap_or(0);
-    };
-    let Some(entry) = p.fds.get(&fd) else {
-        return i16::try_from(POLLNVAL).unwrap_or(0);
-    };
-    let req_u32 = u32::from(u16::from_ne_bytes(events.to_ne_bytes()));
-    let avail = poll_ofd_events(kernel, entry.ofd_id);
-    let masked = (avail & (req_u32 | POLLERR | POLLHUP | POLLNVAL)) & 0xffff;
-    u16::try_from(masked).map_or(0, |bits| i16::from_ne_bytes(bits.to_ne_bytes()))
-}
-
-/// Synthesizes or queries [`KStat`] metadata for open file description `ofd_id`.
-#[allow(dead_code)]
-pub fn fstat_ofd(kernel: &KernelState, ofd_id: u64) -> Result<KStat, Errno> {
-    let kind = kernel
-        .open_files
-        .get(&ofd_id)
-        .ok_or(Errno::Ebadf)?
-        .kind
-        .clone();
-    kind.fstat(kernel)
-}
-
-/// Synthesizes or queries [`KStat`] metadata for descriptor `fd` of the active process.
-#[allow(dead_code)]
-pub fn fstat_fd(kernel: &KernelState, fd: i32) -> Result<KStat, Errno> {
-    let ofd_id = kernel
-        .active_proc()?
-        .fds
-        .get(&fd)
-        .ok_or(Errno::Ebadf)?
-        .ofd_id;
-    fstat_ofd(kernel, ofd_id)
 }

@@ -215,7 +215,7 @@ fn sys_mmap_rejects_and_sys_read_caps_under_tight_budget() {
 
     // Under a tight remaining budget (128 bytes left), read/pread64 perform a valid short read
     // capped to the remaining budget rather than failing with ENOMEM.
-    let reserve_len = budget.limit().saturating_sub(128);
+    let reserve_len = budget.limit().saturating_sub(budget.used()).saturating_sub(128);
     let held = budget.try_reserve(reserve_len);
     assert!(held.is_ok());
     let b1 = h.alloc(256);

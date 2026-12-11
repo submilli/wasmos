@@ -40,7 +40,7 @@ fn dup_fd_into_proc(
         Some(f) => f,
         None => kernel.alloc_proc_fd(min_fd)?,
     };
-    kernel.retain_ofd(ofd_id);
+    kernel.retain_ofd(ofd_id)?;
     kernel.active_proc_mut()?.fds.insert(newfd, FdEntry { ofd_id, cloexec });
     Ok(i64::from(newfd))
 }
@@ -113,10 +113,13 @@ fn finish_open_kind(
                 .alloc_proc_fd(0)
                 .inspect_err(|_| ctx.kernel.release_unowned_kind(&kind))?,
         };
-        if (flags & O_NOCTTY) == 0 {
-            ctx.kernel.pty_open_acquires_ctty(&kind, ctx.pid);
+        let pty = matches!(kind, OpenFileKind::PtyMaster(_) | OpenFileKind::PtySlave(_))
+            .then(|| kind.clone())
+            .filter(|_| (flags & O_NOCTTY) == 0);
+        let ofd_id = ctx.kernel.alloc_ofd(kind, flags)?;
+        if let Some(pty) = pty {
+            ctx.kernel.pty_open_acquires_ctty(&pty, ctx.pid);
         }
-        let ofd_id = ctx.kernel.alloc_ofd(kind, flags);
         ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(fd))
     })()

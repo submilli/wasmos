@@ -150,13 +150,14 @@ pub(super) fn write_vfs_file_step(
         Ok(b) => b,
         Err(e) => return (SyscallOutcome::err(e), already_sent),
     };
-    let res = ctx.kernel.write_target_at(&target, offset, &bytes, append).map(|(_, new_off)| {
+    // The count can be short of `bytes`: the process's `RLIMIT_FSIZE` cut the write.
+    let res = ctx.kernel.write_target_at(&target, offset, &bytes, append).map(|(written, new_off)| {
         if let Some(ofd) = ctx.kernel.open_files.get_mut(&ofd_id) {
             if let OpenFileKind::VfsFile { offset: off_ref, .. } = &mut ofd.kind {
                 *off_ref = new_off;
             }
         }
-        i64::try_from(bytes.len()).unwrap_or(0)
+        i64::try_from(written).unwrap_or(0)
     });
     (res.into(), bytes.len())
 }

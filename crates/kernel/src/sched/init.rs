@@ -99,7 +99,7 @@ impl KernelState {
                 argv: argv.chain(cmd_argv.iter().cloned()).collect(),
                 env: Vec::new(),
                 wasm_bytes: Arc::from(Vec::new()),
-                wasm_budget: None,
+                wasm_budget: None, charge: None,
                 is_dynamic: false,
                 loaded_dsos: Vec::new(),
                 fork_info: ProcessForkInfo::default_instrumented(BUILTIN_INIT_PATH),

@@ -173,7 +173,7 @@ async fn sigstop_during_inflight_fs_op_releases_ofd_pos_owner_before_stopping_ch
     };
     let fd = i32::try_from(fd_i64).unwrap_or(-1);
     let ofd_id = h.kernel.processes.get(&1).and_then(|pr| pr.fds.get(&fd)).map(|e| e.ofd_id).unwrap_or(0);
-    h.kernel.retain_ofd(ofd_id);
+    assert_eq!(h.kernel.retain_ofd(ofd_id), Ok(()));
     if let Some(child) = h.kernel.processes.get_mut(&2) {
         child.fds.insert(fd, FdEntry { ofd_id, cloexec: false });
     }

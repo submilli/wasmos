@@ -173,17 +173,17 @@ pub(crate) async fn exec_replace_process(
             (p.threads.clone(), cloexec)
         };
         k.flush_process_active_cpu_slice(pid);
-        let (caller_sig_blocked, caller_sig_pending, caller_cpu_user_ns, caller_cpu_sys_ns) = k
-            .threads
-            .get_mut(&caller_tid)
-            .map_or_else(
-                || (0, wasmos_kernel::signal::SigPending::default(), 0, 0),
+        // The thread that called `execve` goes on as the new image's only one, with its charge.
+        let (caller_sig_blocked, caller_sig_pending, caller_cpu_user_ns, caller_cpu_sys_ns, charge) =
+            k.threads.get_mut(&caller_tid).map_or_else(
+                || (0, wasmos_kernel::signal::SigPending::default(), 0, 0, None),
                 |t| {
                     (
                         t.sig_blocked,
                         std::mem::take(&mut t.sig_pending),
                         t.cpu.user_ns,
                         t.cpu.sys_ns,
+                        t.charge.take(),
                     )
                 },
             );
@@ -201,6 +201,7 @@ pub(crate) async fn exec_replace_process(
         let mut main_thread =
             build_thread_entry(pid, pid, kb_addr, None, Vec::new(), caller_sig_blocked, 0);
         main_thread.sig_pending = caller_sig_pending;
+        main_thread.charge = charge;
         main_thread.cpu.user_ns = caller_cpu_user_ns;
         main_thread.cpu.sys_ns = caller_cpu_sys_ns;
         k.threads.insert(pid, main_thread);
@@ -217,6 +218,7 @@ pub(crate) async fn exec_replace_process(
         p.env = req.env;
         p.wasm_bytes = req.wasm_bytes;
         p.wasm_budget = req.wasm_budget;
+        p.charge = req.charge;
         p.is_dynamic = is_dynamic;
         p.loaded_dsos = new_loaded_dsos;
         os.note_fork_info(pid, &new_fork_info);
@@ -354,18 +356,18 @@ pub(crate) async fn spawn_new_process(
 
     let commit_res = {
         let mut k = os.lock_kernel()?;
-        match k.check_task_limits(parent_pid) {
+        match k.admit_task(parent_pid) {
             Err(errno) => {
                 k.release_fd_table(fds);
                 finish_spawn_caller(&mut k, parent_tid, errno.to_syscall_ret());
                 Err(child_vm)
             }
-            Ok(()) => {
+            Ok(thread_charge) => {
                 let displaced = os.sched.insert_parked(child_vm);
-                k.threads.insert(
-                    child,
-                    build_thread_entry(child, child, kb_addr, None, Vec::new(), sig_blocked, 0),
-                );
+                let mut thread =
+                    build_thread_entry(child, child, kb_addr, None, Vec::new(), sig_blocked, 0);
+                thread.charge = Some(thread_charge);
+                k.threads.insert(child, thread);
                 let (started, oom_score_adj) =
                     (k.clock.monotonic_elapsed(), k.processes.get(&parent_pid).map_or(0, |p| p.oom_score_adj));
                 k.processes.insert(
@@ -386,6 +388,7 @@ pub(crate) async fn spawn_new_process(
                         env: image.env,
                         wasm_bytes: image.wasm_bytes,
                         wasm_budget: image.wasm_budget,
+                        charge: image.charge,
                         is_dynamic,
                         loaded_dsos: child_loaded_dsos,
                         fork_info: child_fork_info,

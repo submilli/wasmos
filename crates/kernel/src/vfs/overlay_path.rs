@@ -11,9 +11,9 @@ use wasmos_abi::linux::{
 };
 use wasmos_abi::wire::KStat;
 
-use super::OverlayTmpFs;
+use super::{Made, OverlayTmpFs};
 use super::super::inode::{
-    Dentry, DentryId, FileContent, Ino, InodeKind, ROOT_DENTRY, ROOT_INO,
+    DentryId, FileContent, Ino, InodeKind, ROOT_DENTRY, ROOT_INO,
 };
 use super::super::path::split_parent;
 use crate::budget::BudgetedVec;
@@ -203,16 +203,9 @@ impl OverlayTmpFs {
         let (parent_ino, name) = self.resolve_parent_dir(norm_path, Errno::Einval, Errno::Enotdir)?;
         let now = self.now();
         let content = FileContent::Owned(BudgetedVec::new(Arc::clone(&self.budget)));
-        let (ino, dentry) = self.attach_new_leaf(
-            parent_ino,
-            name,
-            mode & 0o7777,
-            0,
-            0,
-            now,
-            InodeKind::File { content },
-            true,
-        );
+        let kind = InodeKind::File { content };
+        let (ino, dentry) =
+            self.attach_new_leaf(parent_ino, name, mode & 0o7777, 0, 0, now, kind, Made::ByGuest)?;
         Ok(OverlayOpen::Inode { ino, dentry, created: true })
     }
 
@@ -304,16 +297,8 @@ impl OverlayTmpFs {
         let (parent_ino, name) = self.resolve_parent_dir(norm_path, Errno::Einval, Errno::Enotdir)?;
         let now = self.now();
         let content = FileContent::Owned(BudgetedVec::new(Arc::clone(&self.budget)));
-        let _ = self.attach_new_leaf(
-            parent_ino,
-            name,
-            mode & 0o7777,
-            0,
-            0,
-            now,
-            InodeKind::File { content },
-            true,
-        );
+        let kind = InodeKind::File { content };
+        self.attach_new_leaf(parent_ino, name, mode & 0o7777, 0, 0, now, kind, Made::ByGuest)?;
         Ok(())
     }
 
@@ -339,7 +324,7 @@ impl OverlayTmpFs {
         }
         let (parent_ino, name) = self.resolve_parent_dir(norm_path, Errno::Eexist, Errno::Enotdir)?;
         let now = self.now();
-        let _ = self.attach_new_dir(parent_ino, name, mode & 0o7777, (0, 0), now, true);
+        self.attach_new_dir(parent_ino, name, mode & 0o7777, (0, 0), now, Made::ByGuest)?;
         Ok(())
     }
 
@@ -353,23 +338,16 @@ impl OverlayTmpFs {
         }
         let (parent_ino, name) = self.resolve_parent_dir(new_norm, Errno::Eexist, Errno::Enotdir)?;
         let now = self.now();
-        {
-            let target = self.inodes.get_mut(&ino).ok_or(Errno::Enoent)?;
+        let nlink = {
+            let target = self.inodes.get(&ino).ok_or(Errno::Enoent)?;
             if target.nlink == 0 {
                 return Err(Errno::Enoent);
             }
-            target.nlink = target.nlink.checked_add(1).ok_or(Errno::Emlink)?;
-        }
-        let d_id = self.alloc_dentry();
-        self.dentries.insert(
-            d_id,
-            Dentry { parent: parent_ino, name: name.to_string(), ino, unlinked: false, open_refs: 0 },
-        );
-        if let Some(parent) = self.inodes.get_mut(&parent_ino) {
-            if let InodeKind::Dir { entries, .. } = &mut parent.kind {
-                entries.insert(name.to_string(), d_id);
-            }
-            parent.mtime = now;
+            target.nlink.checked_add(1).ok_or(Errno::Emlink)?
+        };
+        self.attach_link(parent_ino, name, ino, now)?;
+        if let Some(target) = self.inodes.get_mut(&ino) {
+            target.nlink = nlink;
         }
         Ok(())
     }
@@ -417,16 +395,8 @@ impl OverlayTmpFs {
         }
         let (parent_ino, name) = self.resolve_parent_dir(link_norm, Errno::Einval, Errno::Enoent)?;
         let now = self.now();
-        let _ = self.attach_new_leaf(
-            parent_ino,
-            name,
-            0o777,
-            0,
-            0,
-            now,
-            InodeKind::Symlink { target: target.to_string() },
-            true,
-        );
+        let kind = InodeKind::Symlink { target: target.to_string() };
+        self.attach_new_leaf(parent_ino, name, 0o777, 0, 0, now, kind, Made::ByGuest)?;
         Ok(())
     }
 
@@ -441,16 +411,8 @@ impl OverlayTmpFs {
         }
         let (parent_ino, name) = self.resolve_parent_dir(norm_path, Errno::Einval, Errno::Enoent)?;
         let now = self.now();
-        let _ = self.attach_new_leaf(
-            parent_ino,
-            name,
-            mode & 0o7777,
-            0,
-            0,
-            now,
-            InodeKind::Fifo { pipe_id },
-            true,
-        );
+        let kind = InodeKind::Fifo { pipe_id };
+        self.attach_new_leaf(parent_ino, name, mode & 0o7777, 0, 0, now, kind, Made::ByGuest)?;
         Ok(())
     }
 
@@ -460,16 +422,8 @@ impl OverlayTmpFs {
         }
         let (parent_ino, name) = self.resolve_parent_dir(norm_path, Errno::Einval, Errno::Enoent)?;
         let now = self.now();
-        let _ = self.attach_new_leaf(
-            parent_ino,
-            name,
-            mode & 0o7777,
-            0,
-            0,
-            now,
-            InodeKind::Socket,
-            true,
-        );
+        let kind = InodeKind::Socket;
+        self.attach_new_leaf(parent_ino, name, mode & 0o7777, 0, 0, now, kind, Made::ByGuest)?;
         Ok(())
     }
 }

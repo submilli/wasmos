@@ -3,30 +3,18 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 use wasmos_abi::linux::{EPOLLRDNORM, POLLERR, POLLHUP, POLLIN, POLLNVAL};
 
+#[path = "event_epoll.rs"]
+mod epoll;
+pub use epoll::{EpollInstance, EpollReadyState, EpollReg};
+
 const MAX_EPOLL_WAKE_DEPTH: usize = 8;
-
-/// Shared ready-list queue inside an [`EpollInstance`] pushed to by [`WaitQueue::notify`].
-#[derive(Default)]
-pub struct EpollReadyState {
-    pub queue: VecDeque<(i32, u64)>,
-    pub queued_set: BTreeMap<(i32, u64), bool>,
-}
-
-impl EpollReadyState {
-    fn push_unique(&mut self, key: (i32, u64)) {
-        if !self.queued_set.get(&key).copied().unwrap_or(false) {
-            self.queued_set.insert(key, true);
-            self.queue.push_back(key);
-        }
-    }
-}
 
 /// Queue of asynchronous or in-store socket [`WaitQueue`] readiness notifications to be
 /// drained and dispatched to blocked threads under the per-OS kernel lock (`docs/arch.md` §4.3).
@@ -338,55 +326,6 @@ impl WaitQueue {
     }
 }
 
-/// Registration entry in an [`EpollInstance`].
-#[derive(Clone)]
-pub struct EpollReg {
-    pub events: u32,
-    pub data: u64,
-    pub edge_triggered: bool,
-    pub oneshot: bool,
-    pub disabled: bool,
-    pub wait_queue: WaitQueue,
-}
-
-/// Kernel `epoll` instance with gVisor-style O(1) `ready_state` queue and own [`WaitQueue`].
-pub struct EpollInstance {
-    pub id: u64,
-    pub regs: BTreeMap<(i32, u64), EpollReg>,
-    pub ready_state: Arc<Mutex<EpollReadyState>>,
-    pub wq: WaitQueue,
-}
-
-impl EpollInstance {
-    #[must_use]
-    pub fn new(id: u64) -> Self {
-        Self::with_wq(id, WaitQueue::new())
-    }
-
-    #[must_use]
-    pub fn with_wq(id: u64, wq: WaitQueue) -> Self {
-        Self {
-            id,
-            regs: BTreeMap::new(),
-            ready_state: Arc::new(Mutex::new(EpollReadyState::default())),
-            wq,
-        }
-    }
-
-    pub fn enqueue_key(&self, key: (i32, u64)) {
-        if let Ok(mut rs) = self.ready_state.lock() {
-            rs.push_unique(key);
-        }
-    }
-
-    #[must_use]
-    pub fn has_potentially_ready(&self) -> bool {
-        self.ready_state
-            .lock()
-            .is_ok_and(|rs| !rs.queue.is_empty())
-    }
-}
-
 /// Kernel `eventfd` file description.
 pub struct EventFdState {
     pub counter: u64,
@@ -415,14 +354,13 @@ mod tests {
         assert!(ep.wq.has_thread_waiter(20));
 
         assert_eq!(wq.notify_and_take_threads(POLLIN), vec![10, 20]);
-        assert_eq!(ep.ready_state.lock().map(|rs| rs.queue.len()).ok(), Some(1));
+        assert_eq!(ep.ready_state.lock().map(|rs| rs.len()).ok(), Some(1));
         assert_eq!(wq.waiter_count(), 0);
         assert_eq!(ep.wq.waiter_count(), 0);
 
         wq.unsubscribe(1, (5, 42));
         if let Ok(mut rs) = ep.ready_state.lock() {
-            rs.queue.clear();
-            rs.queued_set.clear();
+            let _ = rs.take_all();
         }
         wq.notify(POLLIN);
         assert!(!ep.has_potentially_ready());

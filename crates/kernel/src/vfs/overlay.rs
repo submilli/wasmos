@@ -1,7 +1,8 @@
 //! Per-OS Copy-on-Write (`MemoryBudget`) inode-and-dentry overlay filesystem (`OverlayTmpFs`).
 //!
 //! Directory traversal, listings, and name-based cursors live in `overlay_dir.rs`;
-//! `rename` and `RENAME_EXCHANGE` live in `overlay_rename.rs`.
+//! `rename` and `RENAME_EXCHANGE` live in `overlay_rename.rs`; making and reaping inodes and
+//! directory entries, and what the guest's are charged, in `overlay_make.rs`.
 
 #![forbid(unsafe_code)]
 
@@ -13,18 +14,21 @@ use super::inode::{
     Dentry, DentryId, FileContent, Ino, Inode, InodeKind, InodeLocks, ROOT_DENTRY, ROOT_INO,
 };
 use super::path::split_parent;
-use crate::budget::MemoryBudget;
+use crate::budget::{BudgetGuard, MemoryBudget};
 use crate::clock::{Clock, FakeClock};
 
 #[path = "overlay_dir.rs"]
 mod dir;
 #[path = "overlay_ino.rs"]
 mod ino_ops;
+#[path = "overlay_make.rs"]
+mod make;
 #[path = "overlay_path.rs"]
 mod path_ops;
 #[path = "overlay_rename.rs"]
 mod rename;
 pub use ino_ops::InodeSharedInfo;
+pub(super) use make::Made;
 pub use path_ops::OverlayOpen;
 pub use rename::{RenameMode, Renamed};
 
@@ -40,6 +44,8 @@ pub struct OverlayTmpFs {
     pub(super) dentries: BTreeMap<DentryId, Dentry>,
     pub(super) locked_by_pid: BTreeMap<i32, BTreeSet<Ino>>,
     pub(super) dropped_fifos: Vec<u32>,
+    /// What the inodes and directory entries the guest made are charged (`overlay_make.rs`).
+    pub(super) meta_charge: BudgetGuard,
     next_ino: Ino,
     next_dentry: DentryId,
 }
@@ -48,6 +54,7 @@ impl OverlayTmpFs {
     #[must_use]
     pub fn from_base_image(base: &BaseImage, budget: Arc<MemoryBudget>) -> Self {
         let mut fs = Self {
+            meta_charge: budget.reservation(),
             budget,
             // Stopped until the OS gives the VFS its own clock (`Vfs::set_clock`).
             clock: Arc::new(FakeClock::default()),
@@ -67,6 +74,7 @@ impl OverlayTmpFs {
                 ino: ROOT_INO,
                 unlinked: false,
                 open_refs: 0,
+                charged: 0,
             },
         );
         fs.inodes.insert(
@@ -83,6 +91,7 @@ impl OverlayTmpFs {
                 kind: InodeKind::Dir { self_dentry: ROOT_DENTRY, entries: BTreeMap::new() },
                 locks: InodeLocks::default(),
                 seals: None,
+                charged: 0,
             },
         );
         for (path, entry) in base.iter() {
@@ -125,7 +134,7 @@ impl OverlayTmpFs {
                     }
                 }
             }
-            let _ = self.attach_new_dir(parent_ino, name, *mode, (*uid, *gid), (*mtime, 0), false);
+            let _ = self.attach_new_dir(parent_ino, name, *mode, (*uid, *gid), (*mtime, 0), Made::Seeded);
             return;
         }
         let (ts, mode, uid, gid, kind) = match entry {
@@ -141,14 +150,14 @@ impl OverlayTmpFs {
             }
             BaseEntry::Dir { .. } => return,
         };
-        let _ = self.attach_new_leaf(parent_ino, name, mode, uid, gid, ts, kind, false);
+        let _ = self.attach_new_leaf(parent_ino, name, mode, uid, gid, ts, kind, Made::Seeded);
     }
 
     fn seed_dir_with_mode(&mut self, norm_path: &str, mode: u32, ts: (i64, i64)) {
         if let Some((parent_path, name)) = split_parent(norm_path) {
             let parent_ino = self.ensure_dir_chain(parent_path);
             if self.child_ino(parent_ino, name).is_none() {
-                let _ = self.attach_new_dir(parent_ino, name, mode, (0, 0), ts, false);
+                let _ = self.attach_new_dir(parent_ino, name, mode, (0, 0), ts, Made::Seeded);
             }
         }
     }
@@ -180,165 +189,6 @@ impl OverlayTmpFs {
         };
         let d_id = *entries.get(name)?;
         self.dentries.get(&d_id).map(|d| d.ino)
-    }
-
-    pub(super) fn attach_new_dir(
-        &mut self,
-        parent_ino: Ino,
-        name: &str,
-        mode: u32,
-        (uid, gid): (u32, u32),
-        ts: (i64, i64),
-        touch_parent: bool,
-    ) -> (Ino, DentryId) {
-        if let Some(old_d) = self.detach_child_entry(parent_ino, name) {
-            self.mark_dentry_unlinked(old_d);
-        }
-        let (ino, d_id) = (self.alloc_ino(), self.alloc_dentry());
-        self.dentries.insert(
-            d_id,
-            Dentry { parent: parent_ino, name: name.to_string(), ino, unlinked: false, open_refs: 0 },
-        );
-        self.inodes.insert(
-            ino,
-            Inode {
-                ino,
-                mode: mode & 0o7777,
-                uid,
-                gid,
-                nlink: 2,
-                open_refs: 0,
-                atime: ts,
-                mtime: ts,
-                kind: InodeKind::Dir { self_dentry: d_id, entries: BTreeMap::new() },
-                locks: InodeLocks::default(),
-                seals: None,
-            },
-        );
-        if let Some(parent) = self.inodes.get_mut(&parent_ino) {
-            if let InodeKind::Dir { entries, .. } = &mut parent.kind {
-                entries.insert(name.to_string(), d_id);
-            }
-            parent.nlink = parent.nlink.saturating_add(1);
-            if touch_parent {
-                parent.mtime = ts;
-            }
-        }
-        (ino, d_id)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn attach_new_leaf(
-        &mut self,
-        parent_ino: Ino,
-        name: &str,
-        mode: u32,
-        uid: u32,
-        gid: u32,
-        ts: (i64, i64),
-        kind: InodeKind,
-        touch_parent: bool,
-    ) -> (Ino, DentryId) {
-        if let Some(old_d) = self.detach_child_entry(parent_ino, name) {
-            self.mark_dentry_unlinked(old_d);
-        }
-        let (ino, d_id) = (self.alloc_ino(), self.alloc_dentry());
-        self.dentries.insert(
-            d_id,
-            Dentry { parent: parent_ino, name: name.to_string(), ino, unlinked: false, open_refs: 0 },
-        );
-        self.inodes.insert(
-            ino,
-            Inode {
-                ino,
-                mode: mode & 0o7777,
-                uid,
-                gid,
-                nlink: 1,
-                open_refs: 0,
-                atime: ts,
-                mtime: ts,
-                kind,
-                locks: InodeLocks::default(),
-                seals: None,
-            },
-        );
-        if let Some(parent) = self.inodes.get_mut(&parent_ino) {
-            if let InodeKind::Dir { entries, .. } = &mut parent.kind {
-                entries.insert(name.to_string(), d_id);
-            }
-            if touch_parent {
-                parent.mtime = ts;
-            }
-        }
-        (ino, d_id)
-    }
-
-    pub(super) fn detach_child_entry(&mut self, parent_ino: Ino, name: &str) -> Option<DentryId> {
-        let parent = self.inodes.get_mut(&parent_ino)?;
-        let InodeKind::Dir { entries, .. } = &mut parent.kind else { return None };
-        entries.remove(name)
-    }
-
-    /// Marks `d_id` unlinked, decrements its target inode's link count (or sets an unlinked
-    /// directory's `nlink` to `0` and decrements its parent's `nlink`), and reaps unreferenced objects.
-    pub(super) fn mark_dentry_unlinked(&mut self, d_id: DentryId) {
-        let Some((ino, parent_ino)) = self.dentries.get_mut(&d_id).map(|d| {
-            d.unlinked = true;
-            (d.ino, d.parent)
-        }) else {
-            return;
-        };
-        let was_dir = if let Some(inode) = self.inodes.get_mut(&ino) {
-            if inode.is_dir() {
-                inode.nlink = 0;
-                true
-            } else {
-                inode.nlink = inode.nlink.saturating_sub(1);
-                false
-            }
-        } else {
-            false
-        };
-        if was_dir {
-            if let Some(parent) = self.inodes.get_mut(&parent_ino) {
-                parent.nlink = parent.nlink.saturating_sub(1);
-            }
-        }
-        self.maybe_reap_dentry(d_id);
-        self.maybe_reap_inode(ino);
-    }
-
-    pub(super) fn maybe_reap_dentry(&mut self, d_id: DentryId) {
-        if d_id != ROOT_DENTRY
-            && self.dentries.get(&d_id).is_some_and(|d| d.unlinked && d.open_refs == 0)
-        {
-            self.dentries.remove(&d_id);
-        }
-    }
-
-    pub(super) fn maybe_reap_inode(&mut self, ino: Ino) {
-        if ino == ROOT_INO {
-            return;
-        }
-        let dead = self.inodes.get(&ino).is_some_and(|n| n.nlink == 0 && n.open_refs == 0);
-        if dead {
-            if let Some(removed) = self.inodes.remove(&ino) {
-                for pid in removed.locks.holder_pids() {
-                    if let Some(set) = self.locked_by_pid.get_mut(&pid) {
-                        set.remove(&ino);
-                        if set.is_empty() {
-                            self.locked_by_pid.remove(&pid);
-                        }
-                    }
-                }
-                if let InodeKind::Dir { self_dentry, .. } = removed.kind {
-                    self.maybe_reap_dentry(self_dentry);
-                } else if let InodeKind::Fifo { pipe_id } = removed.kind {
-                    self.dropped_fifos.push(pipe_id);
-                }
-            }
-        }
     }
 
     pub fn retain_open(&mut self, ino: Ino, dentry: DentryId) {
@@ -412,46 +262,6 @@ impl OverlayTmpFs {
         Some((n.ino, n.is_dir(), n.nlink))
     }
 
-    /// Creates an anonymous, unlinked `memfd_create` inode and its `/memfd:<name>` dentry.
-    ///
-    /// Both `inode.nlink == 0` and `dentry.unlinked == true` so closing the last open file
-    /// description automatically reaps both and releases the budget charge.
-    pub fn create_memfd(&mut self, name: &str, mode: u32, initial_seals: u32) -> (Ino, DentryId) {
-        let now = self.now();
-        let (ino, d_id) = (self.alloc_ino(), self.alloc_dentry());
-        self.dentries.insert(
-            d_id,
-            Dentry {
-                parent: ROOT_INO,
-                name: format!("memfd:{name}"),
-                ino,
-                unlinked: true,
-                open_refs: 0,
-            },
-        );
-        self.inodes.insert(
-            ino,
-            Inode {
-                ino,
-                mode: mode & 0o7777,
-                uid: 0,
-                gid: 0,
-                nlink: 0,
-                open_refs: 0,
-                atime: now,
-                mtime: now,
-                kind: InodeKind::File {
-                    content: FileContent::Owned(crate::budget::BudgetedVec::new(Arc::clone(
-                        &self.budget,
-                    ))),
-                },
-                locks: InodeLocks::default(),
-                seals: Some(initial_seals),
-            },
-        );
-        (ino, d_id)
-    }
-
     #[must_use]
     pub fn is_memfd_ino(&self, ino: Ino) -> bool {
         self.inodes.get(&ino).is_some_and(|n| n.seals.is_some())
@@ -488,8 +298,8 @@ impl OverlayTmpFs {
                     continue;
                 }
             }
-            let (new_ino, _) =
-                self.attach_new_dir(cur, seg, 0o755, (0, 0), (DEFAULT_MTIME, 0), false);
+            let made = self.attach_new_dir(cur, seg, 0o755, (0, 0), (DEFAULT_MTIME, 0), Made::Seeded);
+            let Ok((new_ino, _)) = made else { return cur };
             cur = new_ino;
         }
         cur

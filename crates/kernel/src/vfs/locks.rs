@@ -8,11 +8,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use wasmos_abi::Errno;
 
 use super::inode::{FileLockEntry, Ino, InodeLocks};
 use super::{OverlayTmpFs, Vfs};
+use crate::budget::MemoryBudget;
 use crate::event::WaitQueue;
 
 /// Identifies the lockable VFS object behind an open file description.
@@ -25,7 +27,7 @@ pub enum VfsLockKey {
 }
 
 /// Table of [`InodeLocks`] for non-overlay objects (`VfsLockKey::External`).
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct ExternalLockTable {
     by_key: BTreeMap<(u64, u64), InodeLocks>,
 }
@@ -45,17 +47,18 @@ impl ExternalLockTable {
 
     pub fn set_lock(
         &mut self,
+        budget: &Arc<MemoryBudget>,
         key: (u64, u64),
         pid: i32,
         kind: i16,
         start: u64,
         end: u64,
     ) -> Result<bool, Errno> {
-        let res = self.by_key.entry(key).or_default().set_lock(pid, kind, start, end)?;
+        let res = self.by_key.entry(key).or_default().set_lock(budget, pid, kind, start, end);
         if self.by_key.get(&key).is_some_and(|l| l.is_empty() && !l.has_waiters()) {
             self.by_key.remove(&key);
         }
-        Ok(res)
+        res
     }
 
     pub fn wait_queue_for(&mut self, key: (u64, u64)) -> WaitQueue {
@@ -115,7 +118,7 @@ impl OverlayTmpFs {
         end: u64,
     ) -> Result<bool, Errno> {
         let node = self.inodes.get_mut(&ino).ok_or(Errno::Ebadf)?;
-        let woke = node.locks.set_lock(pid, kind, start, end)?;
+        let woke = node.locks.set_lock(&self.budget, pid, kind, start, end)?;
         let still_holds = node.locks.has_pid(pid);
         if still_holds {
             self.locked_by_pid.entry(pid).or_default().insert(ino);
@@ -193,7 +196,9 @@ impl Vfs {
     ) -> Result<bool, Errno> {
         match key {
             VfsLockKey::Inode(ino) => self.overlay.set_inode_lock(ino, pid, kind, start, end),
-            VfsLockKey::External(ext) => self.external_locks.set_lock(ext, pid, kind, start, end),
+            VfsLockKey::External(ext) => {
+                self.external_locks.set_lock(&self.overlay.budget, ext, pid, kind, start, end)
+            }
         }
     }
 

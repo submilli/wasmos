@@ -12,7 +12,8 @@ use std::time::Instant;
 use wasmos_abi::Errno;
 use wasmos_abi::wire::IoVec;
 
-use crate::budget::{MemoryBudget, SharedBudgetGuard};
+use crate::budget::{BudgetGuard, MemoryBudget, SharedBudgetGuard};
+use crate::charge::{PROCESS_BYTES, THREAD_BYTES, strs_bytes};
 use crate::console::ConsoleState;
 use crate::cputime::{ChildExitUsage, ProcessCpuTime, ThreadCpuTime};
 use crate::crash::CrashLog;
@@ -75,6 +76,9 @@ pub struct ExecRequest {
     pub argv: Vec<String>,
     pub env: Vec<String>,
     pub preloaded_dsos: PreloadedDsoCache,
+    /// What the process this image becomes is charged for its kernel entry and for `argv` and
+    /// `env` ([`KernelState::charge_process`]), reserved while the request can still fail.
+    pub charge: Option<SharedBudgetGuard>,
 }
 
 /// A `SYS_spawn` whose checks have passed (`docs/abi.md` section 9).
@@ -142,6 +146,11 @@ pub struct ThreadEntry {
     pub(crate) wait_deadline: Option<Instant>,
     pub(crate) wait_futex_key: Option<FutexKey>,
     pub block_state: SyscallBlockState,
+    /// What the thread's kernel entry is charged ([`KernelState::admit_task`]); `None` for a
+    /// thread the kernel made itself.
+    pub charge: Option<BudgetGuard>,
+    /// The running system call met `RLIMIT_FSIZE` (`rlimit_enforce.rs`).
+    pub fsize_refused: bool,
     pub syscall_iovs: Option<Vec<IoVec>>,
     pub spawn_draft: Option<Box<crate::syscall::spawn_async::PendingSpawnDraft>>,
     pub dlopen_draft: Option<Box<crate::syscall::dso_preload::PendingDlopenDraft>>,
@@ -178,6 +187,8 @@ impl ThreadEntry {
             wait_deadline: None,
             wait_futex_key: None,
             block_state: SyscallBlockState::Fresh,
+            charge: None,
+            fsize_refused: false,
             syscall_iovs: None,
             spawn_draft: None,
             dlopen_draft: None,
@@ -222,6 +233,9 @@ pub struct ProcessEntry {
     pub env: Vec<String>,
     pub wasm_bytes: Arc<[u8]>,
     pub wasm_budget: Option<SharedBudgetGuard>,
+    /// What the process is charged for its kernel entry and for `argv` and `env`
+    /// ([`KernelState::charge_process`]); `None` for a process the kernel made itself.
+    pub charge: Option<SharedBudgetGuard>,
     pub is_dynamic: bool,
     pub loaded_dsos: Vec<(String, String)>,
     pub fork_info: ProcessForkInfo,
@@ -408,6 +422,26 @@ impl KernelState {
     #[must_use]
     pub fn task_count(&self) -> u64 {
         u64::try_from(self.threads.len().saturating_add(self.zombies.len())).unwrap_or(u64::MAX)
+    }
+
+    /// Charges a process's kernel entry and its argument and environment strings to the OS
+    /// (`charge.rs`), `ENOMEM` if the budget cannot hold them. The strings are bounded
+    /// (`ARG_MAX_BYTES`) but a guest can have `pids.max` processes hold that much each.
+    pub fn charge_process(&self, argv: &[String], env: &[String]) -> Result<SharedBudgetGuard, Errno> {
+        let bytes = PROCESS_BYTES.saturating_add(strs_bytes(argv)).saturating_add(strs_bytes(env));
+        Ok(SharedBudgetGuard(Arc::new(self.budget.try_reserve(bytes)?)))
+    }
+
+    /// [`Self::check_task_limits`], then the charge of the new thread's kernel entry: what
+    /// `fork`, `clone`, `SYS_spawn` and `SYS_thread_clone` ask before a task exists.
+    pub fn admit_task(&mut self, pid: i32) -> Result<BudgetGuard, Errno> {
+        self.check_task_limits(pid)?;
+        self.charge_thread()
+    }
+
+    /// Charges a thread's kernel entry to the OS, `ENOMEM` if the budget cannot hold it.
+    pub fn charge_thread(&self) -> Result<BudgetGuard, Errno> {
+        self.budget.try_reserve(THREAD_BYTES)
     }
 
     /// Enforces the per-OS `pids.max` ceiling and `pid`'s soft `RLIMIT_NPROC` before creating

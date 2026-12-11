@@ -11,6 +11,7 @@ use std::time::Duration;
 use wasmos_abi::Errno;
 
 use crate::budget::MemoryBudget;
+use crate::charge::SOCKET_BYTES;
 
 use super::host_notify::HOST_SOCKET_CHARGE;
 use super::*;
@@ -93,17 +94,17 @@ async fn every_host_socket_is_charged_until_it_is_closed() {
     // A connection is charged from the moment the host is asked for it.
     let tcp = stream_socket(&mut f.net);
     assert_eq!(f.net.start_or_poll_connect(tcp, &addr("93.184.216.34:443")), Ok(false));
-    assert_eq!(f.budget.used(), HOST_SOCKET_CHARGE);
+    assert_eq!(f.budget.used(), SOCKET_BYTES + HOST_SOCKET_CHARGE, "the socket and the host's");
 
     // A datagram socket is charged once it has a socket of the host, not before.
     let (udp, _, _) = f
         .net
         .create_socket(i32::from(AF_INET), SOCK_DGRAM, 0)
         .unwrap_or_else(|e| panic!("socket: {e:?}"));
-    assert_eq!(f.budget.used(), HOST_SOCKET_CHARGE);
+    assert_eq!(f.budget.used(), 2 * SOCKET_BYTES + HOST_SOCKET_CHARGE);
     assert_eq!(f.net.try_send_socket(udp, b"x", Some(addr("93.184.216.34:53")), Vec::new()), Ok(Some(1)));
     assert_eq!(f.net.try_send_socket(udp, b"y", Some(addr("93.184.216.34:53")), Vec::new()), Ok(Some(1)));
-    assert_eq!(f.budget.used(), HOST_SOCKET_CHARGE.saturating_mul(2));
+    assert_eq!(f.budget.used(), 2 * (SOCKET_BYTES + HOST_SOCKET_CHARGE));
     assert_eq!(f.mem.open_sockets(), 2);
 
     let tasks = f.net.task_registry().clone();
@@ -116,7 +117,8 @@ async fn every_host_socket_is_charged_until_it_is_closed() {
 
 #[tokio::test]
 async fn a_socket_the_budget_cannot_hold_is_not_asked_of_the_host() {
-    let mut f = fixture(open_network(), HOST_SOCKET_CHARGE.saturating_add(100));
+    // Room for three sockets of the guest and one of the host.
+    let mut f = fixture(open_network(), 3 * SOCKET_BYTES + HOST_SOCKET_CHARGE + 100);
     f.mem.serve_tcp(sa("93.184.216.34:443"));
     let first = stream_socket(&mut f.net);
     assert_eq!(f.net.start_or_poll_connect(first, &addr("93.184.216.34:443")), Ok(false));
@@ -135,7 +137,7 @@ async fn a_listeners_backlog_bounds_what_peers_make_the_kernel_hold() {
     let at = sa("0.0.0.0:18080");
     // `listen(fd, 2)` holds three connections, as on Linux.
     let listener = listen_on_80(&mut f.net, 2);
-    assert_eq!(f.budget.used(), HOST_SOCKET_CHARGE, "the host listener");
+    assert_eq!(f.budget.used(), SOCKET_BYTES + HOST_SOCKET_CHARGE, "the listener and the host's");
 
     let peers: Vec<MemTcpPeer> = (0..10_u16)
         .map(|i| {
@@ -147,14 +149,15 @@ async fn a_listeners_backlog_bounds_what_peers_make_the_kernel_hold() {
     // It takes no more however long the peers wait: the rest are the host's to hold.
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(f.mem.waiting_in_host(at), 7);
-    assert_eq!(f.budget.used(), HOST_SOCKET_CHARGE.saturating_mul(4), "the listener and three connections");
+    assert_eq!(f.budget.used(), SOCKET_BYTES + 4 * HOST_SOCKET_CHARGE, "the listener and three connections");
 
     // Each `accept` makes room for one more.
     let accepted = f.net.try_accept(listener, 0).unwrap_or_else(|e| panic!("accept: {e:?}"));
     let Some((conn, peer_addr, _, _)) = accepted else { panic!("a connection was waiting") };
     assert_eq!(peer_addr, addr("203.0.113.7:4000"));
     settle("the kernel to take one more", || f.mem.waiting_in_host(at) == 6).await;
-    assert_eq!(f.budget.used(), HOST_SOCKET_CHARGE.saturating_mul(5));
+    // The accepted connection is a socket of the guest now.
+    assert_eq!(f.budget.used(), 2 * SOCKET_BYTES + 5 * HOST_SOCKET_CHARGE);
 
     // The accepted socket is the peer's connection.
     let Some(first) = peers.first() else { panic!("ten peers") };
@@ -169,12 +172,12 @@ async fn a_listeners_backlog_bounds_what_peers_make_the_kernel_hold() {
     // A longer backlog on a second `listen` lets the rest in.
     assert_eq!(f.net.listen_socket(listener, 64), Ok(()));
     settle("the kernel to take the rest", || f.mem.waiting_in_host(at) == 0).await;
-    assert_eq!(f.budget.used(), HOST_SOCKET_CHARGE.saturating_mul(11));
+    assert_eq!(f.budget.used(), 2 * SOCKET_BYTES + 11 * HOST_SOCKET_CHARGE);
 
     // Closing the listener gives back what it held; closing the connection, the rest.
     let tasks = f.net.task_registry().clone();
     let _ = f.net.close_socket(listener);
-    assert_eq!(f.budget.used(), HOST_SOCKET_CHARGE, "only the accepted connection is left");
+    assert_eq!(f.budget.used(), SOCKET_BYTES + HOST_SOCKET_CHARGE, "only the accepted connection is left");
     let _ = f.net.close_socket(conn);
     assert_eq!(f.budget.used(), 0);
     tasks.wait_all_stopped().await;
@@ -184,8 +187,8 @@ async fn a_listeners_backlog_bounds_what_peers_make_the_kernel_hold() {
 
 #[tokio::test]
 async fn a_connection_the_budget_cannot_hold_is_closed_not_queued() {
-    // Room for the listener and one connection.
-    let mut f = fixture(published(), HOST_SOCKET_CHARGE.saturating_mul(2).saturating_add(100));
+    // Room for the listener and one connection, each a socket of the guest and one of the host.
+    let mut f = fixture(published(), 2 * (SOCKET_BYTES + HOST_SOCKET_CHARGE) + 100);
     let at = sa("0.0.0.0:18080");
     let listener = listen_on_80(&mut f.net, 16);
     let peers: Vec<MemTcpPeer> = (0..3_u16)
@@ -196,7 +199,7 @@ async fn a_connection_the_budget_cannot_hold_is_closed_not_queued() {
         .collect();
     settle("the kernel to look at all three", || f.mem.waiting_in_host(at) == 0).await;
     settle("the two it cannot hold to be closed", || peers.iter().filter(|p| p.guest_finished()).count() == 2).await;
-    assert_eq!(f.budget.used(), HOST_SOCKET_CHARGE.saturating_mul(2));
+    assert_eq!(f.budget.used(), SOCKET_BYTES + 2 * HOST_SOCKET_CHARGE);
     assert!(matches!(f.net.try_accept(listener, 0), Ok(Some(_))));
     assert_eq!(f.net.try_accept(listener, 0), Ok(None));
 }
