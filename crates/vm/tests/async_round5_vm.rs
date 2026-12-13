@@ -47,9 +47,12 @@ fn pid1_exit_awaits_orphan_map_shared_teardown_without_stalling_current_thread_e
     rt.block_on(async {
         let (probe, gate) = gated_host("orphan.bin");
 
-        // `/bin/orphan`: mmaps `/mnt/orphan.bin`, writes `ORPHANOK`, prints `READY` to stdout, exits.
+        // `/bin/orphan`: mmaps `/mnt/orphan.bin`, writes `ORPHANOK`, creates `/ready`, prints
+        // `READY` to stdout, exits. From `/ready` on the mapping is dirty, so the orphan's end,
+        // by exit or by kill, writes it back.
         let mut w = WasmProg::new();
         let p_sh = w.cstr("/mnt/orphan.bin");
+        let p_marker = w.cstr("/ready");
         let ready = w.cstr("READY");
         let fd_l = w.local_i64();
         let ptr_l = w.local_i64();
@@ -70,18 +73,36 @@ fn pid1_exit_awaits_orphan_map_shared_teardown_without_stalling_current_thread_e
         w.local_get(ptr_l);
         w.i64_const(i64::from_le_bytes(*b"ORPHANOK"));
         w.raw(&[0x37, 0x03, 0x00]); // i64.store
+        w.sys(
+            "SYS_openat",
+            &[Arg::I32(linux::AT_FDCWD), Arg::I64(p_marker), Arg::I32(linux::O_CREAT | linux::O_WRONLY), Arg::I32(0o644)],
+        );
+        w.drop_top();
         w.write_stdout(ready, 5);
         let orphan_wasm = w.finish();
 
-        // `/bin/pid1`: spawns `/bin/orphan`, sleeps 10ms so orphan enters gated exit teardown, then
-        // exits WITHOUT `wait4`!
+        // `/bin/pid1`: spawns `/bin/orphan`, waits for `/ready`, sleeps 10ms so orphan enters
+        // gated exit teardown, then exits WITHOUT `wait4`! A fixed sleep alone was not enough:
+        // on a slow host PID 1 could end the OS before the orphan had dirtied its mapping, so
+        // nothing was written back and the gate was never entered.
         let mut p1 = WasmProg::new();
         let o_exe = p1.cstr("/bin/orphan");
         let o_argv = p1.str_vec(&["/bin/orphan"]);
         let envp = p1.str_vec(&["PATH=/bin"]);
+        let marker = p1.cstr("/ready");
+        let poll_ts = p1.scratch(16);
         let ts = p1.scratch(16);
         p1.sys("SYS_spawn", &[Arg::I64(o_exe), Arg::I64(o_argv), Arg::I64(envp), Arg::I64(0)]);
         p1.drop_top();
+        p1.i64_const(poll_ts.saturating_add(8));
+        p1.i64_const(1_000_000);
+        p1.raw(&[0x37, 0x03, 0x00]);
+        p1.raw(&[0x02, 0x40, 0x03, 0x40]); // block, loop
+        p1.sys("SYS_faccessat", &[Arg::I32(linux::AT_FDCWD), Arg::I64(marker), Arg::I32(0), Arg::I32(0)]);
+        p1.raw(&[0x50, 0x0d, 0x01]); // i64.eqz, br_if 1: `/ready` exists
+        p1.sys("SYS_nanosleep", &[Arg::I64(poll_ts), Arg::I64(0)]);
+        p1.drop_top();
+        p1.raw(&[0x0c, 0x00, 0x0b, 0x0b]); // br 0, end, end
         p1.i64_const(ts);
         p1.i64_const(0);
         p1.raw(&[0x37, 0x03, 0x00]);
@@ -111,20 +132,25 @@ fn pid1_exit_awaits_orphan_map_shared_teardown_without_stalling_current_thread_e
         // Spawn an unblocker ON THE SAME `current_thread` executor! If the run blocked the
         // executor thread synchronously via `Condvar::wait_timeout`, this task could NEVER run!
         let gate_unblocker = Arc::clone(&gate);
+        // It gives up after a while, so a writeback that never comes fails the test, not hangs it.
         let unblocker = tokio::spawn(async move {
-            while !gate_unblocker.entered() {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !gate_unblocker.entered() && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
+            let entered = gate_unblocker.entered();
             tokio::time::sleep(Duration::from_millis(20)).await;
             gate_unblocker.release();
+            entered
         });
 
         let start = Instant::now();
         // `run_os` asserts that the OS is gone and nothing is left charged to its budget.
         let out = run_os(&host, cfg).await.unwrap_or_else(|e| panic!("run: {e}"));
         let elapsed = start.elapsed();
-        let _ = unblocker.await;
+        let entered = unblocker.await.unwrap_or_else(|e| panic!("unblocker: {e}"));
 
+        assert!(entered, "the orphan's MAP_SHARED writeback never reached the host");
         assert_eq!(out.exit_code, 0);
         assert!(
             elapsed < Duration::from_secs(2),
