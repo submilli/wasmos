@@ -3,7 +3,8 @@
 //!
 //! This is where the policy is asked about TCP (`docs/arch.md` §12.6): before a connection to
 //! an address outside the OS is started, and before a listener in the host's namespace takes
-//! an address of the host. Datagrams are asked about in `datagram.rs`.
+//! an address of the host. Datagrams are asked about in `datagram.rs`. An address on the
+//! OS's network is not asked about: being a member is the grant (`link.rs`).
 
 #![forbid(unsafe_code)]
 
@@ -251,9 +252,7 @@ impl NetSubsystem {
                     let server_sa = GuestSockAddr::Inet(sa);
                     return self.complete_in_store_connect(sock_id, listener_id, client_sa, server_sa, true, client_wq);
                 }
-                if !self.allows(NetDirection::Outbound, NetProto::Tcp, sa) {
-                    return Err(Errno::Eacces);
-                }
+                self.reach(NetProto::Tcp, sa)?;
                 let charge = self.charge_host_socket()?;
                 let ht = HostTcpSocket::spawn_connect(self.host_net.as_ref(), sa, client_wq, &self.tasks, charge)?;
                 if let Some(s) = self.sockets.get_mut(&sock_id) {

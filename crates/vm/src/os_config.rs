@@ -25,6 +25,7 @@ use crate::host_caps::{HostClock, HostEntropy};
 use crate::host_fs::Mount;
 use crate::host_net::TokioHostNet;
 use crate::state::StoreResourceLimits;
+use crate::vnet::Attachment;
 
 /// Default number of vCPUs of an [`crate::Os`] (`docs/arch.md` §4.1).
 pub const DEFAULT_OS_VCPUS: usize = 1;
@@ -133,7 +134,15 @@ pub struct OsConfig {
     pub net: NetworkConfig,
     /// The sockets of the host, asked only for what the policy of [`Self::net`] allows.
     /// [`TokioHostNet`] by default; `wasmos_kernel::net::MemHostNet` is a network in memory.
+    /// An OS on a [`Self::network`] does not use it: the network's gateway has the host's
+    /// sockets (`NetworkSpec::host_net`).
     pub host_net: Arc<dyn HostNet>,
+    /// The OS's place on a virtual network ([`crate::Host::create_network`]): a name other
+    /// members find it by and an address of the network's subnet, with the gateway as its
+    /// default route and name server (`docs/arch.md` §12.8). It reaches the other members
+    /// whatever [`Self::net`]'s policy says; that policy still decides what it reaches
+    /// beyond the network. `None` by default: an OS on no network.
+    pub network: Option<Attachment>,
     /// Every time the guest sees: `clock_gettime`, sleeps and timeouts, timers, file times,
     /// `/proc/uptime` and `btime`, `rdtime` in RV64 code. [`HostClock`] by default;
     /// [`wasmos_kernel::clock::FakeClock`] runs an OS on time a test moves.
@@ -165,6 +174,7 @@ impl Default for OsConfig {
             store_limits: StoreResourceLimits::from_env(),
             net: NetworkConfig::default(),
             host_net: Arc::new(TokioHostNet::new()),
+            network: None,
             clock: Arc::new(HostClock::new()),
             entropy: Arc::new(HostEntropy),
             console: Console::default(),
@@ -190,6 +200,9 @@ impl OsConfig {
                 "OS host name (`hostname`) must be 1 to 64 letters, digits, `-` and `.`, \
                  beginning and ending with a letter or digit",
             ));
+        }
+        if let Some(attachment) = &self.network {
+            attachment.validate(&self.net)?;
         }
         validate_slice_ticks(self.slice_ticks)
     }

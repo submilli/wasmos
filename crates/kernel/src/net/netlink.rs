@@ -1,7 +1,8 @@
 //! Minimal Linux `AF_NETLINK` (`NETLINK_ROUTE`) socket implementation.
 //!
 //! Serves `RTM_GETLINK`, `RTM_GETADDR`, and `RTM_GETROUTE` queries (used by musl `getifaddrs`,
-//! BusyBox `ip`, ZeroMQ `ip_resolver`, Go `net.Interfaces`, etc.) with `lo` (`127.0.0.1/8`, `::1/128`).
+//! BusyBox `ip`, ZeroMQ `ip_resolver`, Go `net.Interfaces`, etc.) with `lo` (`127.0.0.1/8`,
+//! `::1/128`) and, for an OS on a network, its link (`netlink_link.rs`).
 
 #![forbid(unsafe_code)]
 
@@ -15,6 +16,8 @@ use wasmos_abi::linux::{
 
 use super::SocketRecvOutcome;
 use super::addr::GuestSockAddr;
+use super::link::NetLink;
+use super::netlink_link;
 use crate::budget::{BudgetGuard, MemoryBudget};
 use crate::charge::NETLINK_MSG_BYTES;
 use crate::event::WaitQueue;
@@ -69,17 +72,24 @@ fn msg_cost(msg: &[u8]) -> u64 {
 pub(super) struct NetlinkSocket {
     port_id: u32,
     groups: u32,
+    /// The OS's link to a network, if it has one.
+    link: Option<NetLink>,
     rx_queue: Mutex<NetlinkRx>,
     wq: WaitQueue,
 }
 
 impl NetlinkSocket {
-    pub(super) fn new(protocol: i32, wq: WaitQueue, budget: &Arc<MemoryBudget>) -> Result<Self, Errno> {
+    pub(super) fn new(
+        protocol: i32,
+        wq: WaitQueue,
+        budget: &Arc<MemoryBudget>,
+        link: Option<NetLink>,
+    ) -> Result<Self, Errno> {
         if protocol != NETLINK_ROUTE {
             return Err(Errno::Eprotonosupport);
         }
         let rx = NetlinkRx { queue: VecDeque::new(), charge: budget.reservation() };
-        Ok(Self { port_id: 0, groups: 0, rx_queue: Mutex::new(rx), wq })
+        Ok(Self { port_id: 0, groups: 0, link, rx_queue: Mutex::new(rx), wq })
     }
 
     pub(super) fn bind(&mut self, sock_id: u64, addr: GuestSockAddr) -> Result<GuestSockAddr, Errno> {
@@ -150,6 +160,9 @@ impl NetlinkSocket {
         match msg_type {
             RTM_GETLINK => {
                 out.push(build_lo_newlink(reply_flags, seq, self.port_id));
+                if let Some(link) = &self.link {
+                    out.push(netlink_link::newlink(link, reply_flags, seq, self.port_id));
+                }
                 if is_dump {
                     out.push(build_done(seq, self.port_id));
                 }
@@ -159,6 +172,9 @@ impl NetlinkSocket {
                 let fam = u16::from(req_family);
                 if fam == AF_UNSPEC || fam == AF_INET {
                     out.push(build_lo_newaddr_v4(reply_flags, seq, self.port_id));
+                    if let Some(link) = &self.link {
+                        out.push(netlink_link::newaddr(link, reply_flags, seq, self.port_id));
+                    }
                 }
                 if fam == AF_UNSPEC || fam == AF_INET6 {
                     out.push(build_lo_newaddr_v6(reply_flags, seq, self.port_id));
@@ -168,6 +184,10 @@ impl NetlinkSocket {
                 }
             }
             RTM_GETROUTE => {
+                let fam = u16::from(payload.first().copied().unwrap_or(0));
+                if let (Some(link), true) = (&self.link, fam == AF_UNSPEC || fam == AF_INET) {
+                    out.extend(netlink_link::routes(link, NLM_F_MULTI, seq, self.port_id));
+                }
                 out.push(build_done(seq, self.port_id));
             }
             NLMSG_NOOP => {
@@ -226,7 +246,7 @@ fn read_u32(buf: &[u8], off: usize) -> u32 {
         .map_or(0, u32::from_le_bytes)
 }
 
-fn push_rtattr(dst: &mut Vec<u8>, rta_type: u16, payload: &[u8]) {
+pub(super) fn push_rtattr(dst: &mut Vec<u8>, rta_type: u16, payload: &[u8]) {
     let raw_len = 4_usize.saturating_add(payload.len());
     let len_u16 = u16::try_from(raw_len).unwrap_or(u16::MAX);
     dst.extend_from_slice(&len_u16.to_le_bytes());
@@ -236,7 +256,7 @@ fn push_rtattr(dst: &mut Vec<u8>, rta_type: u16, payload: &[u8]) {
     dst.resize(dst.len().saturating_add(pad), 0);
 }
 
-fn finish_nlmsg(msg_type: u16, flags: u16, seq: u32, pid: u32, body: &[u8]) -> Vec<u8> {
+pub(super) fn finish_nlmsg(msg_type: u16, flags: u16, seq: u32, pid: u32, body: &[u8]) -> Vec<u8> {
     let total = align4(NLMSG_HDRLEN.saturating_add(body.len()));
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&u32::try_from(total).unwrap_or(0).to_le_bytes());
@@ -313,7 +333,7 @@ mod tests {
 
     #[test]
     fn netlink_bind_getlink_and_getaddr_roundtrip() {
-        let mut nl = NetlinkSocket::new(NETLINK_ROUTE, WaitQueue::new(), &MemoryBudget::new(1 << 20)).unwrap_or_else(|_| unreachable_err());
+        let mut nl = NetlinkSocket::new(NETLINK_ROUTE, WaitQueue::new(), &MemoryBudget::new(1 << 20), None).unwrap_or_else(|_| unreachable_err());
         let bound = nl.bind(7, GuestSockAddr::Netlink { pid: 0, groups: 0 });
         assert_eq!(bound, Ok(GuestSockAddr::Netlink { pid: 7, groups: 0 }));
         assert_eq!(nl.poll_events(), POLLOUT | EPOLLWRNORM);
@@ -350,8 +370,8 @@ mod tests {
 
     #[test]
     fn netlink_rejects_unsupported_protocol_and_reports_error_for_unknown_type() {
-        assert_eq!(NetlinkSocket::new(99, WaitQueue::new(), &MemoryBudget::new(1 << 20)).err(), Some(Errno::Eprotonosupport));
-        let mut nl = NetlinkSocket::new(NETLINK_ROUTE, WaitQueue::new(), &MemoryBudget::new(1 << 20)).unwrap_or_else(|_| unreachable_err());
+        assert_eq!(NetlinkSocket::new(99, WaitQueue::new(), &MemoryBudget::new(1 << 20), None).err(), Some(Errno::Eprotonosupport));
+        let mut nl = NetlinkSocket::new(NETLINK_ROUTE, WaitQueue::new(), &MemoryBudget::new(1 << 20), None).unwrap_or_else(|_| unreachable_err());
         let bad = req_msg(250, 1, 5, 0);
         assert_eq!(nl.send(3, &bad), Ok(bad.len()));
         let reply = nl.try_recv(4096, false).ok().flatten();
@@ -364,6 +384,6 @@ mod tests {
     fn unreachable_err() -> NetlinkSocket {
         let budget = MemoryBudget::new(1 << 20);
         let rx = NetlinkRx { queue: VecDeque::new(), charge: budget.reservation() };
-        NetlinkSocket { port_id: 0, groups: 0, rx_queue: Mutex::new(rx), wq: WaitQueue::new() }
+        NetlinkSocket { port_id: 0, groups: 0, link: None, rx_queue: Mutex::new(rx), wq: WaitQueue::new() }
     }
 }

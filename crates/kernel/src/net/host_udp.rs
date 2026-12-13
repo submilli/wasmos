@@ -67,12 +67,13 @@ impl HostUdp {
         Ok(Self { sock, local_addr, arm, open, _read_task: read_task, _charge: charge })
     }
 
-    /// Sends `data` to `target`, from a socket bound to any free port if there is none yet.
+    /// Sends `data` to `target`. If there is no socket yet, it is bound at `from`, or to any
+    /// free port when the caller names no address.
     pub(super) fn send_or_lazy_bind(
         slot: &mut Option<Self>,
         env: &HostSockEnv<'_>,
         data: &[u8],
-        target: SocketAddr,
+        (from, target): (Option<SocketAddr>, SocketAddr),
         wq: WaitQueue,
     ) -> Result<Option<usize>, Errno> {
         if slot.is_none() {
@@ -80,7 +81,7 @@ impl HostUdp {
                 SocketAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
                 SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
             };
-            *slot = Some(Self::bind_new(env, any, false, wq)?);
+            *slot = Some(Self::bind_new(env, from.unwrap_or(any), false, wq)?);
         }
         let Some(hu) = slot.as_ref() else {
             return Err(Errno::Eio);

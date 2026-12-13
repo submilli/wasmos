@@ -26,6 +26,7 @@ pub mod mounts;
 pub mod overlay;
 pub mod path;
 pub mod plan;
+mod proc_net;
 mod proc_sys;
 pub mod resolve_scope;
 pub mod sysfs;

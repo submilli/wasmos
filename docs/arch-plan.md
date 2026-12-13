@@ -209,6 +209,7 @@ Last updated: 2026-12-11. This is the only place status is recorded.
 | M7-08 | Init and shutdown | S | Opus 5.5 | M7-01 | `done` |
 | M7-09 | System information | S | Opus 5.5 | M3-05, M2-08 | `done` |
 | M7-10 | Authority lint | S | Opus 5.5 | M7-04, M7-05 | `done` |
+| M7-11 | Virtual networks | L | Fable 5.2 | M7-05 | `done` |
 
 **M8 — Daemon and multi-OS**
 
@@ -1858,6 +1859,25 @@ Repo: K · Depends: M7-04, M7-05 · Model: Opus 5.5
   - **Kept.** The text guards of M7-03 to M7-05 (`architecture_guards_caps.rs`) stay: they see what a lint cannot, the kernel's dependencies, its Tokio's features, and names in code that is not compiled.
   - **Docs:** `docs/arch.md` §5.1 (what the lint bans and how it is held in place), §16; `AGENTS.md`.
   - **Verified:** with M7-09, the same runs.
+
+### M7-11 · Virtual networks `L`
+Repo: K · Depends: M7-05 · Model: Fable 5.2 · Linear: SUB-2565
+- **Do:** Let several OSes of one Host share a private network with one gateway, with no privilege of the host: names, TCP and UDP between members, a way out and a way in.
+- **Done when:** three OSes in one Host find each other by name and talk; nothing between members is asked of the host; `wasmos run --network bridge` runs on such a network.
+- **Outcome (2026-12-11):**
+  - **A switch of sockets, not packets (`crates/vm/src/vnet/`).** M7-05 already made every socket that leaves an OS a call to its `HostNet`. A network is a `HostNet` per member (`port.rs`) over one table (`switch.rs`): an address of the subnet is answered in memory, anything else by the gateway on the host's network behind it (`NetworkSpec::host_net`). No TUN device, no packet, no IP stack.
+  - **The kernel's part (`net/link.rs`, `NetworkConfig::link`).** An address, a prefix and a gateway. With one: the OS's own address stays inside it; the rest of the subnet is reached without asking the policy (`NetworkConfig::reach`); listeners and UDP sockets on every address are offered to `HostNet` at the OS's address (`tcp_host_binds`, `link_bind`); a UDP socket that sends is bound there at its own port (`HostUdp::send_or_lazy_bind`); an IPv6 destination is `ENETUNREACH`. The guest sees `eth0` with its address and two routes over netlink (`netlink_link.rs`), the interface `ioctl`s and `/proc/net` (`vfs/proc_net.rs`). The made-up `eth0` at `10.0.2.15` that every OS used to show in the `ioctl`s and `/proc/net` is gone: an OS on no network has `lo`.
+  - **Between members.** TCP is a pair of byte queues (`pipe.rs`), 256 KiB a direction, charged by length to the OS that reads; a listener holds at most its backlog and the next connection waits (`listener.rs`). UDP is a queue of 256 datagrams at the receiving socket (`udp.rs`). An address nobody has is refused on the network.
+  - **The gateway.** Outbound connections and datagrams go to the host's network and show the member's address. It is every member's name server (`dns.rs`): members' names and aliases (all members of a name), reverse names, and everything else relayed to the resolvers the member's own policy lets it reach.
+  - **Ingress (`ingress.rs`).** `Network::publish` listens at an address of the host and carries connections to the member that listens; `Network::dial` is the embedder's connection to a member.
+  - **Embedder API.** `Host::create_network(NetworkSpec)`, `OsConfig::network: Option<Attachment>` (name, aliases, an optional fixed address), `Network::{publish, dial, members, gateway, subnet}`.
+  - **CLI.** `--network bridge` is a network of one member; TCP `-p` is published by the network, UDP `-p` stays the OS's own. A port that is taken is now an error when the OS is created, not at the guest's `listen`.
+  - **Policy.** Two layers, the OS's and the gateway's. This change has the OS's egress (as before), the gateway's ingress (published addresses), and a gateway that lets out whatever the OS's policy did. Rules at the gateway are SUB-2704 (by address) and SUB-2557 (by name); inbound rules of an OS by peer are SUB-2705.
+  - **Found.** Busybox `wget` to a name with an IPv6 address failed on `bridge` on a host without IPv6 (it takes the first address and musl sorted IPv6 first, because a UDP `connect` to it succeeded). On an IPv4 network that `connect` is `ENETUNREACH`, the address sorts last, and the download works.
+  - **Left out.** `ping` (SUB-2703), IPv6 on the network, UDP publishing at the gateway, choosing a subnet from the CLI.
+  - **Tests.** `crates/kernel/src/net/link_tests.rs` (6, with `MemHostNet`), `net/link.rs` (2), `vfs/proc_net.rs` (2); `crates/vm/src/vnet/` (20: the switch driven through its ports, charges and refusals included); `crates/cli/src/network_tests.rs`; `crates/vm/tests/vnet.rs` (4: three OSes in one Host find and reach each other, datagrams, ingress over a real socket of this machine, the guest's view).
+  - **Docs:** `docs/arch.md` §12.8 (new), §12.6, §12.7, §13.1, §5.4; `AGENTS.md`.
+  - **Verified:** clippy (workspace, `wpkg`, `fuzz`) clean; `cargo test --workspace --all-targets` 1323 passed; `wpkg` and `fuzz` tests; `check-fixtures.py` (56); conformance 45/45; by hand, busybox under `wasmos run` on `bridge`: `ip addr`, `ip route`, `nslookup`, `wget` over HTTP and HTTPS, and `-p` reached from this machine (macOS arm64).
 
 ---
 

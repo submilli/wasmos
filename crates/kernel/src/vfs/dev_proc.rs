@@ -138,6 +138,8 @@ pub struct ProcView {
     pub uts: Uts,
     /// The whole OS ends at its memory limit (`OomPolicy::KillOs`): `memory.oom.group`.
     pub oom_group: bool,
+    /// The OS's link to a network (`/proc/net`).
+    pub link: Option<crate::net::NetLink>,
 }
 
 impl ProcView {
@@ -162,6 +164,7 @@ impl ProcView {
             mounts: Arc::from(Vec::new()),
             uts: Uts::default(),
             oom_group: true,
+            link: None,
         }
     }
 }
@@ -465,10 +468,10 @@ impl ProcFs {
                 de(12, DT_REG, "tcp"), de(13, DT_REG, "udp"), de(14, DT_REG, "route"),
                 de(15, DT_REG, "if_inet6"),
             ])),
-            "/proc/net/dev" => file(b"Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n  eth0:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n"),
+            "/proc/net/dev" => Some(ProcNode::File(super::proc_net::dev(view.link.as_ref()))),
             "/proc/net/tcp" => file(b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"),
             "/proc/net/udp" => file(b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"),
-            "/proc/net/route" => file(b"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\neth0\t00000000\t0202000A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"),
+            "/proc/net/route" => Some(ProcNode::File(super::proc_net::route(view.link.as_ref()))),
             "/proc/net/if_inet6" => file(b"00000000000000000000000000000001 01 80 10 80       lo\n"),
             "/proc/mounts" => Some(ProcNode::File(render_mounts(&view.mounts))),
             "/proc/filesystems" => file(b"nodev\trootfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tsysfs\nnodev\tcgroup2\n"),

@@ -38,6 +38,12 @@ impl DgramEnv<'_> {
     fn allows(&self, direction: NetDirection, addr: SocketAddr) -> bool {
         self.config.policy.allows(direction, NetProto::Udp, addr, self.host_net)
     }
+
+    /// Whether the guest may send to `addr`, outside the OS: on its network, which
+    /// membership grants, or where the policy lets it.
+    fn reach(&self, addr: SocketAddr) -> Result<(), Errno> {
+        self.config.reach(addr, || self.allows(NetDirection::Outbound, addr))
+    }
 }
 
 /// Where a datagram goes.
@@ -46,7 +52,7 @@ enum Route {
     Unix,
     /// To a socket of the OS by loopback.
     Own(SocketAddr),
-    /// Out through the host, which the policy allowed.
+    /// Out through the host: to where the policy allowed, or to the OS's network.
     Host(SocketAddr),
 }
 
@@ -98,7 +104,7 @@ impl DatagramSocket {
 
     pub(super) fn bind(
         &mut self,
-        dom: u16,
+        (dom, ipv6_v6only): (u16, bool),
         addr: GuestSockAddr,
         wq: &WaitQueue,
         env: &mut DgramEnv<'_>,
@@ -128,7 +134,7 @@ impl DatagramSocket {
                 if !matches!(dom, AF_INET | AF_INET6) {
                     return Err(Errno::Einval);
                 }
-                let bound = self.bind_inet(sa, wq, env)?;
+                let bound = self.bind_inet(sa, dom == AF_INET6 && ipv6_v6only, wq, env)?;
                 Ok((Some(bound), None))
             }
         }
@@ -136,10 +142,13 @@ impl DatagramSocket {
 
     /// `bind` to an address the guest chose. In the host's namespace that is an address of
     /// the host, which the policy has to allow; in the OS's own it is a port inside the OS,
-    /// and a host socket as well where the embedder published that port.
+    /// and a host socket as well where the embedder published that port or where the OS is
+    /// on a network. The socket on the network takes datagrams from the members and, from
+    /// outside, only from where the guest may send.
     fn bind_inet(
         &mut self,
         mut sa: SocketAddr,
+        ipv6_v6only: bool,
         wq: &WaitQueue,
         env: &mut DgramEnv<'_>,
     ) -> Result<GuestSockAddr, Errno> {
@@ -159,6 +168,9 @@ impl DatagramSocket {
                     let at = SocketAddr::new(pm.host_ip, pm.host_port);
                     self.host_udp = Some(HostUdp::bind_new(&env.host(), at, true, wq.clone())?);
                 }
+            }
+            if let (None, Some(at)) = (&self.host_udp, env.config.link_bind(sa, ipv6_v6only)) {
+                self.host_udp = Some(HostUdp::bind_new(&env.host(), at, false, wq.clone())?);
             }
         }
         env.in_store
@@ -199,8 +211,8 @@ impl DatagramSocket {
     ) -> Result<(), Errno> {
         if let GuestSockAddr::Inet(raw_sa) = &peer {
             let sa = normalize_dual_stack_target(*raw_sa, ipv6_v6only);
-            if !env.config.stays_in_os(sa) && !env.allows(NetDirection::Outbound, sa) {
-                return Err(Errno::Eacces);
+            if !env.config.stays_in_os(sa) {
+                env.reach(sa)?;
             }
         }
         self.peer = Some(peer);
@@ -227,10 +239,9 @@ impl DatagramSocket {
                 let sa = normalize_dual_stack_target(*raw_sa, ipv6_v6only);
                 if env.config.stays_in_os(sa) {
                     Route::Own(sa)
-                } else if env.allows(NetDirection::Outbound, sa) {
-                    Route::Host(sa)
                 } else {
-                    return Err(Errno::Eacces);
+                    env.reach(sa)?;
+                    Route::Host(sa)
                 }
             }
             GuestSockAddr::UnixUnnamed | GuestSockAddr::Netlink { .. } => return Err(Errno::Einval),
@@ -254,7 +265,14 @@ impl DatagramSocket {
                     .send_loopback_udp(env.budget, sa, sender, data)?;
                 Ok(Some(data.len()))
             }
-            Route::Host(sa) => HostUdp::send_or_lazy_bind(&mut self.host_udp, &env.host(), data, sa, wq),
+            Route::Host(sa) => {
+                // On a network the socket is known there by the OS's address and its own port.
+                let from = match (env.config.link(), &*bound_addr) {
+                    (Some(link), Some(GuestSockAddr::Inet(bound))) => Some(link.at(bound.port())),
+                    _ => None,
+                };
+                HostUdp::send_or_lazy_bind(&mut self.host_udp, &env.host(), data, (from, sa), wq)
+            }
         }
     }
 

@@ -87,7 +87,7 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     }
 
     let host_net = Arc::new(TokioHostNet::new());
-    let network = network_config(&args, host_net.as_ref())?;
+    let mut network = network_config(&args, host_net.as_ref())?;
 
     let (base_image, oci_cfg, _) = store.load(image_ref)?;
 
@@ -137,6 +137,7 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
     let (console, mut host_console) =
         HostConsole::new(args.tty, args.interactive, raw_host_tty, initial_winsize);
 
+    let attachment = network.attach(&host, host_net.clone(), &args.hostname)?;
     let os = host
         .create_os(OsConfig {
             rootfs: base_image,
@@ -151,8 +152,9 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
             max_vmas: args.max_vmas,
             pids_max: args.pids_limit,
             hostname: args.hostname,
-            net: network,
+            net: network.config,
             host_net,
+            network: attachment,
             console,
             ..OsConfig::default()
         })

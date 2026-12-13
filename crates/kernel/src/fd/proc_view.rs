@@ -82,6 +82,7 @@ impl KernelState {
             procs,
             uts: self.uts.clone(),
             oom_group: matches!(self.budget.oom_policy(), crate::oom::OomPolicy::KillOs),
+            link: self.net.config.link().copied(),
         }
     }
 

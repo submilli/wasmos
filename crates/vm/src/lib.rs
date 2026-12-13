@@ -57,6 +57,7 @@ pub(crate) mod teardown;
 pub mod thread_ctx;
 pub(crate) mod validate;
 pub(crate) mod vm_handles;
+pub mod vnet;
 
 pub use backtrace::demangle_symbol;
 pub use disk_cache::{
@@ -108,9 +109,10 @@ pub use wasmos_kernel::fork_policy::{
     ForkClass, ForkRefusalLog, ForkRefusalReason, ForkRefusalRecord, LoadedModuleForkInfo,
     MAX_FORK_REFUSALS_PER_OS, ProcessForkInfo,
 };
+pub use vnet::{Attachment, Connection, MemberInfo, Network, NetworkSpec};
 pub use wasmos_kernel::net::{
-    HostNet, IpNet, NetDirection, NetNamespace, NetPolicy, NetProto, NetRule, NetTarget, NetworkConfig,
-    PortMapping,
+    HostNet, IpNet, NetDirection, NetLink, NetNamespace, NetPolicy, NetProto, NetRule, NetTarget,
+    NetworkConfig, PortMapping,
 };
 pub use wasmos_kernel::oom::{OomConsumer, OomDiagnosis, OomPolicy};
 pub use wasmos_kernel::state::DEFAULT_PIDS_MAX;

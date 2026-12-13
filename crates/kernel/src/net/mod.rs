@@ -12,14 +12,18 @@ mod host_tcp;
 mod host_udp;
 mod in_store;
 mod in_store_dgram;
+mod link;
 mod mem_host_net;
 mod mem_host_net_sock;
 mod netlink;
+mod netlink_link;
 mod policy;
 mod policy_parse;
 mod tasks;
 #[cfg(test)]
 mod host_bounds_tests;
+#[cfg(test)]
+mod link_tests;
 #[cfg(test)]
 mod policy_tests;
 #[cfg(test)]
@@ -42,6 +46,7 @@ pub use self::host_net::{
     AcceptedTcp, ConnectTcpFuture, HostFuture, HostInterest, HostNet, HostReady, HostTcpListener,
     HostTcpStream, HostUdpSocket, NoHostNet,
 };
+pub use self::link::{LINK_INDEX, LINK_MTU, LINK_NAME, NetLink};
 pub use self::mem_host_net::{MemHostNet, MemNetOp, SentDatagram};
 pub use self::mem_host_net_sock::MemTcpPeer;
 pub use self::policy::{IpNet, NetDirection, NetPolicy, NetProto, NetRule, NetTarget};
@@ -173,6 +178,16 @@ impl NetSubsystem {
         self.config.policy.allows(direction, proto, addr, self.host_net.as_ref())
     }
 
+    /// Whether the guest may send to `addr`, outside the OS: a member of its network or the
+    /// gateway, which membership grants, or what the policy lets it reach.
+    fn reach(&self, proto: NetProto, addr: SocketAddr) -> Result<(), Errno> {
+        self.config.reach(addr, || self.allows(NetDirection::Outbound, proto, addr))
+    }
+
+    fn may_reach(&self, proto: NetProto, addr: SocketAddr) -> bool {
+        self.reach(proto, addr).is_ok()
+    }
+
     fn new_wq(&self) -> WaitQueue { WaitQueue::with_wake_queue(self.wakes.clone()) }
 
     #[must_use]
@@ -222,7 +237,7 @@ impl NetSubsystem {
         let id = self.alloc_sock_id();
         let wq = self.new_wq();
         let state = match (dom, base_type) {
-            (AF_NETLINK, _) => SocketState::Netlink(NetlinkSocket::new(protocol, wq.clone(), &self.budget)?),
+            (AF_NETLINK, _) => SocketState::Netlink(NetlinkSocket::new(protocol, wq.clone(), &self.budget, self.config.link().copied())?),
             (_, SOCK_DGRAM) => SocketState::Datagram(DatagramSocket::new(wq.clone())),
             _ => SocketState::Unconnected,
         };
@@ -257,7 +272,7 @@ impl NetSubsystem {
             SocketState::Netlink(nl) => (Some(nl.bind(sock_id, addr)?), None),
             SocketState::Datagram(dg) => {
                 let mut env = DgramEnv { in_store: &mut self.in_store, budget: &self.budget, config: &self.config, host_net: self.host_net.as_ref(), tasks: &self.tasks };
-                dg.bind(s.domain, addr, &s.wq, &mut env)?
+                dg.bind((s.domain, s.ipv6_v6only), addr, &s.wq, &mut env)?
             }
             _ => self.in_store.bind_stream_addr(s.domain, s.ipv6_v6only, addr)?,
         };
@@ -289,7 +304,7 @@ impl NetSubsystem {
     pub fn try_recv_socket(&mut self, sock_id: u64, max_len: usize, flags: i32) -> Result<SocketRecvOutcome, Errno> {
         let peek = (flags & MSG_PEEK) != 0;
         let s = self.sockets.get(&sock_id).ok_or(Errno::Ebadf)?;
-        let admit = |src| self.allows(NetDirection::Outbound, NetProto::Udp, src);
+        let admit = |src| self.may_reach(NetProto::Udp, src);
         match &s.state {
             SocketState::InStoreStream(ep) => Ok(ep.try_read(max_len, peek)?.map(|(b, fds)| (b, Some(ep.peer_addr().clone()), fds, false))),
             SocketState::HostTcp(ht) => Ok(ht.try_read(max_len, peek)?.map(|b| (b, None, Vec::new(), false))),
@@ -368,7 +383,7 @@ impl NetSubsystem {
     #[must_use]
     pub fn poll_socket(&self, sock_id: u64) -> u32 {
         let Some(s) = self.sockets.get(&sock_id) else { return POLLNVAL };
-        let admit = |src| self.allows(NetDirection::Outbound, NetProto::Udp, src);
+        let admit = |src| self.may_reach(NetProto::Udp, src);
         match &s.state {
             SocketState::Unconnected => POLLOUT | EPOLLWRNORM,
             SocketState::Listening(ls) => {
@@ -384,7 +399,7 @@ impl NetSubsystem {
     #[must_use]
     pub fn readable_len(&self, sock_id: u64) -> usize {
         let Some(s) = self.sockets.get(&sock_id) else { return 0 };
-        let admit = |src| self.allows(NetDirection::Outbound, NetProto::Udp, src);
+        let admit = |src| self.may_reach(NetProto::Udp, src);
         match &s.state {
             SocketState::InStoreStream(ep) => ep.readable_len(),
             SocketState::HostTcp(ht) => ht.readable_len(),

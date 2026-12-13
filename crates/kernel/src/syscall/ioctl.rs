@@ -19,6 +19,7 @@ use crate::fd::{
     DirStream, FdEntry, FdOps, MAX_FD_TABLE_SIZE, OpenFileKind, PIPE_CAPACITY_BYTES, PipeChannel,
     VfsFileTarget,
 };
+use crate::net::{LINK_INDEX, LINK_NAME, NetLink};
 use crate::tty::pty_side;
 use crate::vfs::CharDevice;
 
@@ -297,63 +298,59 @@ pub fn sys_lseek(ctx: &mut SyscallCtx<'_>, fd: i32, off_u64: u64, whence: i32) -
     res.into()
 }
 
-fn ioctl_socket(ctx: &mut SyscallCtx<'_>, req: u64, arg_ptr: u64) -> Result<i64, Errno> {
-    match req {
-        SIOCGIFCONF => {
-            let mut conf = ctx.read_struct::<IfConf>(arg_ptr)?;
-            let mut lo = IfReq::with_name(b"lo");
-            lo.set_ipv4([127, 0, 0, 1]);
-            let mut eth0 = IfReq::with_name(b"eth0");
-            eth0.set_ipv4([10, 0, 2, 15]);
-            let mut recs = Vec::with_capacity(IfReq::BYTES.saturating_mul(2));
-            recs.extend_from_slice(&lo.encode());
-            recs.extend_from_slice(&eth0.encode());
-            if conf.ifc_buf == 0 {
-                conf.ifc_len = i32::try_from(recs.len()).unwrap_or(80);
-                ctx.write_struct(arg_ptr, &conf)?;
-            } else {
-                let cap = usize::try_from(conf.ifc_len.max(0)).unwrap_or(0).min(recs.len());
-                let take = (cap / IfReq::BYTES).saturating_mul(IfReq::BYTES);
-                if let Some(slice) = recs.get(..take) {
-                    ctx.mem.copy_out(conf.ifc_buf, slice)?;
-                }
-                conf.ifc_len = i32::try_from(take).unwrap_or(0);
-                ctx.write_struct(arg_ptr, &conf)?;
-            }
-            Ok(0)
-        }
-        SIOCGIFFLAGS => {
-            let mut ifr = ctx.read_struct::<IfReq>(arg_ptr)?;
-            ifr.set_flags(if ifr.is_loopback() { 0x49 } else { 0x41 });
-            ctx.write_struct(arg_ptr, &ifr)?;
-            Ok(0)
-        }
-        SIOCGIFADDR | SIOCGIFNETMASK => {
-            let mut ifr = ctx.read_struct::<IfReq>(arg_ptr)?;
-            let ip = match (req == SIOCGIFNETMASK, ifr.is_loopback()) {
-                (false, true) => [127, 0, 0, 1],
-                (false, false) => [10, 0, 2, 15],
-                (true, true) => [255, 0, 0, 0],
-                (true, false) => [255, 255, 255, 0],
-            };
-            ifr.set_ipv4(ip);
-            ctx.write_struct(arg_ptr, &ifr)?;
-            Ok(0)
-        }
-        SIOCGIFINDEX => {
-            let mut ifr = ctx.read_struct::<IfReq>(arg_ptr)?;
-            ifr.set_ifindex(if ifr.is_loopback() { 1 } else { 2 });
-            ctx.write_struct(arg_ptr, &ifr)?;
-            Ok(0)
-        }
-        SIOCGIFTXQLEN => {
-            let mut ifr = ctx.read_struct::<IfReq>(arg_ptr)?;
-            ifr.set_qlen(1000);
-            ctx.write_struct(arg_ptr, &ifr)?;
-            Ok(0)
-        }
-        _ => Err(Errno::Enotty),
+/// The interface an `ifreq` names: `None` for loopback, the OS's link to a network for
+/// `eth0` when it has one, `ENODEV` for any other name.
+fn named_iface(ifr: &IfReq, link: Option<NetLink>) -> Result<Option<NetLink>, Errno> {
+    if ifr.is_loopback() {
+        return Ok(None);
     }
+    let name = ifr.ifr_name.split(|&b| b == 0).next().unwrap_or(&[]);
+    link.filter(|_| name == LINK_NAME.as_bytes()).map(Some).ok_or(Errno::Enodev)
+}
+
+/// The interface ioctls on a socket: loopback and, for an OS on a network, its link
+/// (`docs/arch.md` §12.6).
+fn ioctl_socket(ctx: &mut SyscallCtx<'_>, req: u64, arg_ptr: u64) -> Result<i64, Errno> {
+    let link = ctx.kernel.net.config.link().copied();
+    if req == SIOCGIFCONF {
+        let mut conf = ctx.read_struct::<IfConf>(arg_ptr)?;
+        let mut lo = IfReq::with_name(b"lo");
+        lo.set_ipv4([127, 0, 0, 1]);
+        let mut recs = lo.encode().to_vec();
+        if let Some(link) = link {
+            let mut eth = IfReq::with_name(LINK_NAME.as_bytes());
+            eth.set_ipv4(link.addr().octets());
+            recs.extend_from_slice(&eth.encode());
+        }
+        let take = if conf.ifc_buf == 0 {
+            recs.len()
+        } else {
+            let cap = usize::try_from(conf.ifc_len.max(0)).unwrap_or(0).min(recs.len());
+            let take = (cap / IfReq::BYTES).saturating_mul(IfReq::BYTES);
+            if let Some(slice) = recs.get(..take) {
+                ctx.mem.copy_out(conf.ifc_buf, slice)?;
+            }
+            take
+        };
+        conf.ifc_len = i32::try_from(take).unwrap_or(0);
+        ctx.write_struct(arg_ptr, &conf)?;
+        return Ok(0);
+    }
+    if !matches!(req, SIOCGIFFLAGS | SIOCGIFADDR | SIOCGIFNETMASK | SIOCGIFINDEX | SIOCGIFTXQLEN) {
+        return Err(Errno::Enotty);
+    }
+    let mut ifr = ctx.read_struct::<IfReq>(arg_ptr)?;
+    let iface = named_iface(&ifr, link)?;
+    match req {
+        // `IFF_UP | IFF_RUNNING` and `IFF_LOOPBACK`, or `IFF_BROADCAST | IFF_MULTICAST`.
+        SIOCGIFFLAGS => ifr.set_flags(if iface.is_some() { 0x1043 } else { 0x49 }),
+        SIOCGIFADDR => ifr.set_ipv4(iface.map_or([127, 0, 0, 1], |l| l.addr().octets())),
+        SIOCGIFNETMASK => ifr.set_ipv4(iface.map_or([255, 0, 0, 0], |l| l.netmask().octets())),
+        SIOCGIFINDEX => ifr.set_ifindex(iface.map_or(1, |_| i32::try_from(LINK_INDEX).unwrap_or(2))),
+        _ => ifr.set_qlen(1000),
+    }
+    ctx.write_struct(arg_ptr, &ifr)?;
+    Ok(0)
 }
 
 pub fn sys_ioctl(ctx: &mut SyscallCtx<'_>, fd: i32, req: u64, arg_ptr: u64) -> SyscallOutcome {
@@ -458,8 +455,19 @@ mod tests {
         let recs_ptr = h.alloc(128);
         assert_eq!(h.mem.write_struct(conf_ptr, &IfConf { ifc_len: 80, ifc_buf: recs_ptr }), Ok(()));
         assert_eq!(h.call(|c| sys_ioctl(c, 11, SIOCGIFCONF, conf_ptr)), SyscallOutcome::ok(0));
-        assert_eq!(h.mem.read_struct::<IfConf>(conf_ptr).map(|c| c.ifc_len), Ok(80));
+        assert_eq!(h.mem.read_struct::<IfConf>(conf_ptr).map(|c| c.ifc_len), Ok(40), "an OS on no network has `lo`");
         let ifr_ptr = h.alloc(64);
+        assert_eq!(h.mem.write_struct(ifr_ptr, &IfReq::with_name(LINK_NAME.as_bytes())), Ok(()));
+        assert_eq!(h.call(|c| sys_ioctl(c, 11, SIOCGIFADDR, ifr_ptr)), SyscallOutcome::err(Errno::Enodev));
+        // On a network it has its link as well.
+        h.kernel.net.config.link = NetLink::new([10, 42, 0, 4].into(), 24, [10, 42, 0, 1].into());
+        assert_eq!(h.mem.write_struct(conf_ptr, &IfConf { ifc_len: 80, ifc_buf: recs_ptr }), Ok(()));
+        assert_eq!(h.call(|c| sys_ioctl(c, 11, SIOCGIFCONF, conf_ptr)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_struct::<IfConf>(conf_ptr).map(|c| c.ifc_len), Ok(80));
+        assert_eq!(h.call(|c| sys_ioctl(c, 11, SIOCGIFADDR, ifr_ptr)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_bytes(ifr_ptr.saturating_add(20), 4), Ok(vec![10, 42, 0, 4]));
+        assert_eq!(h.call(|c| sys_ioctl(c, 11, SIOCGIFNETMASK, ifr_ptr)), SyscallOutcome::ok(0));
+        assert_eq!(h.mem.read_bytes(ifr_ptr.saturating_add(20), 4), Ok(vec![255, 255, 255, 0]));
         assert_eq!(h.mem.write_struct(ifr_ptr, &IfReq::with_name(b"lo")), Ok(()));
         assert_eq!(h.call(|c| sys_ioctl(c, 11, SIOCGIFADDR, ifr_ptr)), SyscallOutcome::ok(0));
         assert_eq!(h.mem.read_bytes(ifr_ptr.saturating_add(20), 4), Ok(vec![127, 0, 0, 1]));

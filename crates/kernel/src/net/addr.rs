@@ -14,6 +14,7 @@ use wasmos_abi::wire::{SockAddrIn, SockAddrIn6, UCred};
 
 use crate::vfs::normalize_lexical;
 
+use super::link::NetLink;
 use super::policy::NetPolicy;
 
 /// Whose network a guest's `AF_INET` and `AF_INET6` sockets are on (`docs/arch.md` §12.6).
@@ -101,22 +102,64 @@ pub struct NetworkConfig {
     /// policy is not asked about them.
     pub published_ports: Vec<PortMapping>,
     /// Name servers written to `/etc/resolv.conf`. They are destinations like any other, so
-    /// the policy has to allow them.
+    /// the policy has to allow them, unless they are on the OS's network.
     pub dns_servers: Vec<IpAddr>,
+    /// The OS's place on a virtual network, in a namespace of its own: its address there,
+    /// the subnet and the gateway. `None` is an OS on no network.
+    pub link: Option<NetLink>,
 }
 
 impl NetworkConfig {
+    /// The OS's link, which it has only in a namespace of its own.
+    #[must_use]
+    pub fn link(&self) -> Option<&NetLink> {
+        self.link.as_ref().filter(|_| self.namespace == NetNamespace::Own)
+    }
+
     /// Whether a connection or datagram to `sa` ends inside the OS: in a namespace of its own
-    /// the loopback addresses do, and the unspecified address, which Linux takes for "this
-    /// machine".
+    /// the loopback addresses do, the unspecified address, which Linux takes for "this
+    /// machine", and the OS's own address on its network.
     #[must_use]
     pub(super) fn stays_in_os(&self, sa: SocketAddr) -> bool {
-        self.namespace != NetNamespace::Host && is_own_inet(sa)
+        self.namespace != NetNamespace::Host
+            && (is_own_inet(sa) || self.link().is_some_and(|l| l.is_own(sa.ip())))
+    }
+
+    /// Whether `sa` is an address of the OS's network other than its own: another member,
+    /// the gateway, or nobody. Being a member is the grant to reach these; the policy is not
+    /// asked about them.
+    #[must_use]
+    pub(super) fn on_link(&self, sa: SocketAddr) -> bool {
+        self.link().is_some_and(|l| l.contains(sa.ip()) && !l.is_own(sa.ip()))
+    }
+
+    /// Whether a socket of the OS may send to `sa`, an address outside the OS. An address of
+    /// its network it may: being a member is the grant. A network is IPv4, so an OS on one has
+    /// no route to an IPv6 address (`ENETUNREACH`). Everything else is for the policy
+    /// (`EACCES`), which is asked only then.
+    pub(super) fn reach(&self, sa: SocketAddr, policy_allows: impl FnOnce() -> bool) -> Result<(), Errno> {
+        if self.on_link(sa) {
+            return Ok(());
+        }
+        if self.link().is_some() && sa.ip().to_canonical().is_ipv6() {
+            return Err(Errno::Enetunreach);
+        }
+        if policy_allows() { Ok(()) } else { Err(Errno::Eacces) }
+    }
+
+    /// Where on its network a guest socket bound to `sa` is reached: at the OS's address,
+    /// when `sa` is that address or every address of the machine. The network is IPv4, so
+    /// an IPv6 socket that takes no IPv4 traffic (`ipv6_v6only`) is not on it.
+    #[must_use]
+    pub(super) fn link_bind(&self, sa: SocketAddr, ipv6_v6only: bool) -> Option<SocketAddr> {
+        let link = self.link()?;
+        let any = sa.ip().to_canonical().is_unspecified() && !(sa.is_ipv6() && ipv6_v6only);
+        (any || link.is_own(sa.ip())).then(|| link.at(sa.port()))
     }
 
     /// The host addresses a guest listener at `sa` listens on, and whether the policy has to
     /// allow each: in the host's namespace `sa` itself, which it does; in the OS's own the
-    /// addresses published for `sa`'s port.
+    /// addresses published for `sa`'s port and its address on its network.
     #[must_use]
     pub(super) fn tcp_host_binds(&self, sa: SocketAddr, ipv6_v6only: bool) -> (Vec<SocketAddr>, bool) {
         let mut out = Vec::new();
@@ -139,6 +182,7 @@ impl NetworkConfig {
                 }
             }
         }
+        out.extend(self.link_bind(sa, ipv6_v6only));
         (out, false)
     }
 }

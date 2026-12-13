@@ -7,7 +7,10 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use wasmos_kernel::net::MemHostNet;
 use wasmos_vm::{NetDirection, NetNamespace, NetPolicy, NetProto};
 
-use super::{name_servers, namespace_and_policy, PUBLIC_DNS};
+use clap::Parser;
+
+use super::{name_servers, namespace_and_policy, network_config, RunNetwork, PUBLIC_DNS};
+use crate::args::{Cli, Commands};
 
 const HOST_LAN_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
 
@@ -93,4 +96,35 @@ fn name_servers_are_ones_the_guest_can_reach() {
 
     let (_, p) = policy("bridge", &[], &[]);
     assert!(name_servers(&["nine".to_string()], Vec::new(), &p, &host()).is_err());
+}
+
+fn run_network(flags: &[&str]) -> RunNetwork {
+    let argv = ["wasmos", "run"].iter().chain(flags).chain(&["image"]).copied();
+    let Ok(Cli { command: Commands::Run(args), .. }) = Cli::try_parse_from(argv) else {
+        panic!("{flags:?} is no `run` command");
+    };
+    network_config(&args, &host()).unwrap_or_else(|e| panic!("{flags:?}: {e}"))
+}
+
+#[test]
+fn bridge_is_a_network_of_one_member_and_the_other_modes_are_none() {
+    // The gateway has the resolvers and publishes the TCP ports; the OS keeps its policy
+    // and the UDP ports, and is told no name server but the gateway.
+    let net = run_network(&["--dns", "9.9.9.9", "-p", "8080:80", "-p", "127.0.0.1:5353:53/udp"]);
+    let Some(bridge) = &net.bridge else { panic!("`bridge` is the default") };
+    assert_eq!(bridge.dns, vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))]);
+    assert_eq!(bridge.publish.iter().map(|p| (p.host_port, p.guest_port, p.udp)).collect::<Vec<_>>(), [(8080, 80, false)]);
+    let own: Vec<_> = net.config.published_ports.iter().map(|p| (p.host_port, p.guest_port, p.udp)).collect();
+    assert_eq!(own, [(5353, 53, true)]);
+    assert_eq!(net.config.dns_servers, Vec::<IpAddr>::new());
+    assert_eq!(net.config.namespace, NetNamespace::Own);
+    assert!(net.config.policy.has_outbound());
+
+    // On no network everything is the OS's own, as before.
+    for mode in ["none", "host"] {
+        let net = run_network(&["--network", mode, "--dns", "9.9.9.9", "-p", "8080:80"]);
+        assert!(net.bridge.is_none(), "{mode}");
+        assert_eq!(net.config.published_ports.len(), 1, "{mode}");
+        assert_eq!(net.config.dns_servers, vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))], "{mode}");
+    }
 }
