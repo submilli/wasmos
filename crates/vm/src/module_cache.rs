@@ -6,8 +6,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
 use sha2::{Digest, Sha256};
 use wasmos_abi::TargetHeader;
@@ -18,11 +18,12 @@ use crate::fault::{VmResult, classify_compile_error};
 use crate::loader::{extract_target_header, validate_v2_module};
 use crate::rv64;
 
-/// Default in-memory compiled-module cache budget per [`crate::Host`] (1 GiB).
+/// Default in-memory compiled-module cache budget per [`crate::Host`] (2 GiB).
 ///
-/// Sized so self-hosted build toolchains (`clang-21` ~160 MiB + `lld` ~86 MiB +
-/// `cmake` ~42 MiB + `rustc`) stay resident without thrashing on every spawn.
-pub const DEFAULT_MODULE_CACHE_BYTES: usize = 1 << 30;
+/// Sized so self-hosted build toolchains (`rustc` ~542 MiB + `clang-21` ~414 MiB + `wasm-ld`
+/// ~232 MiB + `cargo` ~146 MiB + `clippy-driver` ~587 MiB) stay resident without thrashing
+/// and repeatedly tearing down massive native unwind tables on every spawn.
+pub const DEFAULT_MODULE_CACHE_BYTES: usize = 2 << 30;
 
 /// Snapshot of in-memory [`ModuleCache`] occupancy and hit/miss/eviction counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,6 +88,7 @@ struct ModuleCacheInner {
     entries: BTreeMap<ModuleCacheKey, CacheEntry>,
     lru: BTreeMap<u64, ModuleCacheKey>,
     arc_index: BTreeMap<ArcCacheId, (Weak<[u8]>, ModuleCacheKey)>,
+    in_flight: BTreeSet<ModuleCacheKey>,
     next_seq: u64,
     used_bytes: usize,
     max_bytes: usize,
@@ -101,6 +103,7 @@ impl ModuleCacheInner {
             entries: BTreeMap::new(),
             lru: BTreeMap::new(),
             arc_index: BTreeMap::new(),
+            in_flight: BTreeSet::new(),
             next_seq: 0,
             used_bytes: 0,
             max_bytes,
@@ -169,13 +172,15 @@ impl ModuleCacheInner {
         module: Module,
         header: TargetHeader,
         bytes: usize,
-    ) {
+    ) -> Vec<CacheEntry> {
+        let mut evicted = Vec::new();
         if let Some(prev) = self.entries.remove(&key) {
             self.lru.remove(&prev.last_used_seq);
             self.used_bytes = self.used_bytes.saturating_sub(prev.bytes);
+            evicted.push(prev);
         }
         if bytes > self.max_bytes {
-            return;
+            return evicted;
         }
         while self.used_bytes.saturating_add(bytes) > self.max_bytes {
             let Some((_, victim_key)) = self.lru.pop_first() else {
@@ -184,6 +189,7 @@ impl ModuleCacheInner {
             if let Some(victim) = self.entries.remove(&victim_key) {
                 self.used_bytes = self.used_bytes.saturating_sub(victim.bytes);
                 self.evictions = self.evictions.saturating_add(1);
+                evicted.push(victim);
             }
         }
         let seq = self.alloc_seq();
@@ -198,6 +204,7 @@ impl ModuleCacheInner {
         );
         self.lru.insert(seq, key);
         self.used_bytes = self.used_bytes.saturating_add(bytes);
+        evicted
     }
 
     fn stats(&self) -> ModuleCacheStats {
@@ -226,6 +233,28 @@ pub(crate) fn estimate_module_bytes(module: &Module, wasm_bytes_len: usize) -> u
 /// Thread-safe, byte-budgeted LRU cache of validated ABI v2 [`Module`]s.
 pub(crate) struct ModuleCache {
     inner: Mutex<ModuleCacheInner>,
+    in_flight_cv: Condvar,
+}
+
+struct InFlightGuard<'a> {
+    cache: &'a ModuleCache,
+    key: ModuleCacheKey,
+    active: bool,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut inner = self
+                .cache
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            inner.in_flight.remove(&self.key);
+            drop(inner);
+            self.cache.in_flight_cv.notify_all();
+        }
+    }
 }
 
 impl ModuleCache {
@@ -233,6 +262,7 @@ impl ModuleCache {
     pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
             inner: Mutex::new(ModuleCacheInner::new(max_bytes)),
+            in_flight_cv: Condvar::new(),
         }
     }
 
@@ -310,55 +340,93 @@ impl ModuleCache {
         }
 
         let key = ModuleCacheKey::of(wasm_bytes, engine_config_hash, object);
+        self.load_or_coalesce(key, arc_id, wasm_arc, || {
+            // A RISC-V executable is translated to a module with a fixed header (`rv64`).
+            let riscv = rv64::is_image(wasm_bytes);
+            let header = match riscv {
+                true => rv64::TARGET_HEADER,
+                false => extract_target_header(wasm_bytes)?,
+            };
+            let compiled = if let Some(loaded) =
+                disk_cache.and_then(|dc| dc.load(engine, key.content_sha256))
+            {
+                validate_v2_module(wasm_bytes, &loaded)?;
+                loaded
+            } else {
+                let fresh = match riscv {
+                    true if object => rv64::compile_object(engine, wasm_bytes)?,
+                    true => rv64::compile(engine, wasm_bytes)?,
+                    false => Module::new(engine, wasm_bytes).map_err(classify_compile_error)?,
+                };
+                validate_v2_module(wasm_bytes, &fresh)?;
+                if let Some(dc) = disk_cache {
+                    dc.record_miss();
+                    dc.store(key.content_sha256, &fresh);
+                }
+                fresh
+            };
+            let est_bytes = estimate_module_bytes(&compiled, wasm_bytes.len());
+            Ok((compiled, header, est_bytes))
+        })
+    }
+
+    /// Single-flight cache lookup and population: concurrent misses on the same `key` wait for
+    /// the first loader instead of deserializing/compiling duplicate copies of a large module
+    /// (and immediately dropping the duplicates). Evicted entries are dropped outside the lock.
+    fn load_or_coalesce<F>(
+        &self,
+        key: ModuleCacheKey,
+        arc_id: Option<ArcCacheId>,
+        wasm_arc: Option<&Arc<[u8]>>,
+        load_fn: F,
+    ) -> VmResult<(Module, TargetHeader)>
+    where
+        F: FnOnce() -> VmResult<(Module, TargetHeader, usize)>,
+    {
         {
             let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(hit) = cache.touch_and_get(key) {
-                cache.hits = cache.hits.saturating_add(1);
-                if let (Some(id), Some(arc)) = (arc_id, wasm_arc) {
-                    cache.record_arc(id, arc, key);
+            loop {
+                if let Some(hit) = cache.touch_and_get(key) {
+                    cache.hits = cache.hits.saturating_add(1);
+                    if let (Some(id), Some(arc)) = (arc_id, wasm_arc) {
+                        cache.record_arc(id, arc, key);
+                    }
+                    return Ok(hit);
                 }
-                return Ok(hit);
+                if cache.in_flight.contains(&key) {
+                    cache = self
+                        .in_flight_cv
+                        .wait(cache)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                }
+                cache.in_flight.insert(key);
+                break;
             }
         }
 
-        // A RISC-V executable is translated to a module with a fixed header (`rv64`).
-        let riscv = rv64::is_image(wasm_bytes);
-        let header = match riscv {
-            true => rv64::TARGET_HEADER,
-            false => extract_target_header(wasm_bytes)?,
+        let mut guard = InFlightGuard {
+            cache: self,
+            key,
+            active: true,
         };
-        let compiled = if let Some(loaded) =
-            disk_cache.and_then(|dc| dc.load(engine, key.content_sha256))
-        {
-            validate_v2_module(wasm_bytes, &loaded)?;
-            loaded
-        } else {
-            let fresh = match riscv {
-                true if object => rv64::compile_object(engine, wasm_bytes)?,
-                true => rv64::compile(engine, wasm_bytes)?,
-                false => Module::new(engine, wasm_bytes).map_err(classify_compile_error)?,
-            };
-            validate_v2_module(wasm_bytes, &fresh)?;
-            if let Some(dc) = disk_cache {
-                dc.record_miss();
-                dc.store(key.content_sha256, &fresh);
-            }
-            fresh
-        };
-        let est_bytes = estimate_module_bytes(&compiled, wasm_bytes.len());
+        let (compiled, header, est_bytes) = load_fn()?;
 
-        let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.misses = cache.misses.saturating_add(1);
-        if let Some(existing) = cache.touch_and_get(key) {
+        let evicted = {
+            let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.misses = cache.misses.saturating_add(1);
+            let evicted = cache.insert(key, compiled.clone(), header, est_bytes);
+            cache.in_flight.remove(&key);
+            guard.active = false;
             if let (Some(id), Some(arc)) = (arc_id, wasm_arc) {
                 cache.record_arc(id, arc, key);
             }
-            return Ok(existing);
-        }
-        cache.insert(key, compiled.clone(), header, est_bytes);
-        if let (Some(id), Some(arc)) = (arc_id, wasm_arc) {
-            cache.record_arc(id, arc, key);
-        }
+            evicted
+        };
+        self.in_flight_cv.notify_all();
+        // Drop evicted modules outside the mutex so native unwind deregistration never blocks
+        // concurrent cache lookups on other vCPUs.
+        drop(evicted);
         Ok((compiled, header))
     }
 
@@ -370,8 +438,11 @@ impl ModuleCache {
         header: TargetHeader,
         bytes: usize,
     ) {
-        let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.insert(key, module, header, bytes);
+        let evicted = {
+            let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.insert(key, module, header, bytes)
+        };
+        drop(evicted);
     }
 
     #[cfg(test)]
@@ -388,121 +459,6 @@ impl ModuleCache {
 }
 
 #[cfg(test)]
+#[path = "module_cache_tests.rs"]
 #[allow(clippy::panic)]
-mod tests {
-    use super::*;
-    use wasmtime::Config;
-
-    const TEST_HDR: TargetHeader = TargetHeader {
-        major: 2,
-        minor: 0,
-        profile: 0,
-        flags: 0,
-    };
-
-    fn test_engine_and_module() -> (Engine, Module) {
-        let mut cfg = Config::new();
-        cfg.wasm_memory64(true);
-        let engine = Engine::new(&cfg).unwrap_or_else(|e| panic!("engine: {e}"));
-        // Minimal valid Wasm module (magic + version only).
-        let module = Module::new(&engine, b"\0asm\x01\0\0\0")
-            .unwrap_or_else(|e| panic!("module: {e}"));
-        (engine, module)
-    }
-
-    #[test]
-    fn lru_evicts_least_recently_used_entry_within_byte_budget() {
-        let (_engine, module) = test_engine_and_module();
-        let cfg_hash = [0x11_u8; 32];
-        let k_a = ModuleCacheKey::new(b"mod-a", cfg_hash);
-        let k_b = ModuleCacheKey::new(b"mod-b", cfg_hash);
-        let k_c = ModuleCacheKey::new(b"mod-c", cfg_hash);
-
-        let cache = ModuleCache::new(100);
-        cache.insert_sized_for_test(k_a, module.clone(), TEST_HDR, 50);
-        cache.insert_sized_for_test(k_b, module.clone(), TEST_HDR, 50);
-        assert_eq!(cache.stats().entries, 2);
-        assert_eq!(cache.stats().used_bytes, 100);
-        assert_eq!(cache.stats().evictions, 0);
-
-        // Promote `k_a` so `k_b` becomes the least recently used entry.
-        assert!(cache.lookup_for_test(k_a).is_some());
-        cache.insert_sized_for_test(k_c, module, TEST_HDR, 50);
-
-        let st = cache.stats();
-        assert_eq!(st.entries, 2);
-        assert_eq!(st.used_bytes, 100);
-        assert_eq!(st.evictions, 1);
-        assert!(cache.lookup_for_test(k_a).is_some(), "MRU entry must stay cached");
-        assert!(cache.lookup_for_test(k_c).is_some(), "new entry must be cached");
-        assert!(cache.lookup_for_test(k_b).is_none(), "LRU entry must be evicted");
-    }
-
-    #[test]
-    fn oversized_entry_is_skipped_without_evicting_existing_entries() {
-        let (_engine, module) = test_engine_and_module();
-        let cfg_hash = [0x22_u8; 32];
-        let k_small = ModuleCacheKey::new(b"small", cfg_hash);
-        let k_huge = ModuleCacheKey::new(b"huge", cfg_hash);
-
-        let cache = ModuleCache::new(64);
-        cache.insert_sized_for_test(k_small, module.clone(), TEST_HDR, 32);
-        cache.insert_sized_for_test(k_huge, module, TEST_HDR, 128);
-
-        let st = cache.stats();
-        assert_eq!(st.entries, 1);
-        assert_eq!(st.used_bytes, 32);
-        assert_eq!(st.evictions, 0);
-        assert!(cache.lookup_for_test(k_small).is_some());
-        assert!(cache.lookup_for_test(k_huge).is_none());
-    }
-
-    #[test]
-    fn keys_isolate_distinct_engine_configurations() {
-        let (_engine, module) = test_engine_and_module();
-        let k1 = ModuleCacheKey::new(b"same-bytes", [0x01_u8; 32]);
-        let k2 = ModuleCacheKey::new(b"same-bytes", [0x02_u8; 32]);
-
-        let cache = ModuleCache::new(1024);
-        cache.insert_sized_for_test(k1, module, TEST_HDR, 64);
-
-        assert!(cache.lookup_for_test(k1).is_some());
-        assert!(
-            cache.lookup_for_test(k2).is_none(),
-            "different engine_config_hash must not hit cached entry"
-        );
-    }
-
-    #[test]
-    fn arc_fast_path_hits_without_rehashing_and_prunes_dropped_arcs() {
-        let (_engine, module) = test_engine_and_module();
-        let cfg_hash = [0x33_u8; 32];
-        let shared: Arc<[u8]> = Arc::from(b"arc-wasm-image".as_slice());
-        let key = ModuleCacheKey::new(&shared, cfg_hash);
-        let arc_id = arc_cache_id(&shared, cfg_hash);
-
-        let cache = ModuleCache::new(1024);
-        {
-            let mut inner = cache.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            inner.insert(key, module, TEST_HDR, 64);
-            inner.record_arc(arc_id, &shared, key);
-            assert!(inner.lookup_arc(arc_id, &shared).is_some());
-        }
-
-        // Different Arc with same bytes does not match `shared`'s pointer slot, and dropping
-        // `shared` invalidates its weak reference so stale pointers can never alias.
-        let other: Arc<[u8]> = Arc::from(b"arc-wasm-image".as_slice());
-        drop(shared);
-        {
-            let mut inner = cache.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            assert!(
-                inner.lookup_arc(arc_id, &other).is_none(),
-                "dropped Arc weak entry must not match a distinct Arc"
-            );
-            assert!(
-                !inner.arc_index.contains_key(&arc_id),
-                "stale weak entry must be pruned on mismatch"
-            );
-        }
-    }
-}
+mod tests;

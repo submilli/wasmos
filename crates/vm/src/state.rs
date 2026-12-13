@@ -360,6 +360,8 @@ pub(crate) struct LoadedDso {
     pub(crate) exported_funcs: BTreeMap<String, (Func, bool)>,
     pub(crate) exported_data: BTreeMap<String, (u64, bool, bool)>,
     pub(crate) func_slots: BTreeMap<String, u64>,
+    pub(crate) local_got_mem: BTreeMap<String, Global>,
+    pub(crate) local_got_func: BTreeMap<String, Global>,
 }
 
 pub(crate) struct DynamicProcessVm {
@@ -374,7 +376,7 @@ pub(crate) struct DynamicProcessVm {
     pub(crate) exe_dir: String,
     pub(crate) got_mem: BTreeMap<String, Global>,
     pub(crate) got_func: BTreeMap<String, Global>,
-    pub(crate) tls_got_relocs: Vec<(String, Global, usize, u64)>,
+    pub(crate) tls_got_relocs: Vec<(Option<usize>, String, Global, usize, u64)>,
     pub(crate) dladdr_strings: BTreeMap<String, u64>,
     pub(crate) extra_table_slots: Vec<(u64, usize, String)>,
 }

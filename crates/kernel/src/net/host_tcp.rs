@@ -322,6 +322,7 @@ impl HostTcpSocket {
             }
             HostConnectPhase::Connected(inner) => {
                 let mut buf = vec![0_u8; max_len.min(65_536)];
+                let buf_cap = buf.len();
                 match inner.stream.try_read(&mut buf, peek) {
                     Ok(n) => {
                         buf.truncate(n);
@@ -329,6 +330,35 @@ impl HostTcpSocket {
                             inner.read_eof.store(true, Ordering::Release);
                             if let Ok(mut c) = inner.cached_ready.lock() {
                                 *c |= POLLIN | EPOLLRDHUP;
+                            }
+                        } else if !peek {
+                            let mut probe = [0_u8; 1];
+                            match inner.stream.try_read(&mut probe, true) {
+                                Ok(0) => {
+                                    inner.read_eof.store(true, Ordering::Release);
+                                    if let Ok(mut c) = inner.cached_ready.lock() {
+                                        *c |= POLLIN | EPOLLRDHUP;
+                                    }
+                                    self.wq.notify(POLLIN | EPOLLRDHUP);
+                                }
+                                Ok(_) => {
+                                    if n < buf_cap {
+                                        self.wq.notify(POLLIN | EPOLLRDNORM);
+                                    }
+                                }
+                                Err(Errno::Eagain) => {
+                                    if let Ok(mut c) = inner.cached_ready.lock() {
+                                        *c &= !(POLLIN | EPOLLRDNORM);
+                                    }
+                                    inner.arm.arm(ARM_READ);
+                                }
+                                Err(_) => {
+                                    inner.read_eof.store(true, Ordering::Release);
+                                    if let Ok(mut c) = inner.cached_ready.lock() {
+                                        *c |= POLLIN | POLLERR | POLLHUP;
+                                    }
+                                    self.wq.notify(POLLIN | POLLERR | POLLHUP);
+                                }
                             }
                         }
                         Ok(Some(buf))

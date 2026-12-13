@@ -38,6 +38,8 @@ pub(super) struct DsoCloneSpec {
     pub(super) tls_align: u64,
     pub(super) exported_func_weak: BTreeMap<String, bool>,
     pub(super) func_slots: BTreeMap<String, u64>,
+    pub(super) local_got_mem_vals: Vec<(String, i64)>,
+    pub(super) local_got_func_vals: Vec<(String, i64)>,
 }
 
 /// Engine-handle-free snapshot of a parent process's [`crate::state::DynamicProcessVm`].
@@ -51,7 +53,7 @@ pub(crate) struct ParentDynSnapshot {
     pub(super) extra_table_slots: Vec<(u64, usize, String)>,
     pub(super) got_mem_vals: Vec<(String, i64)>,
     pub(super) got_func_vals: Vec<(String, i64)>,
-    pub(super) tls_reloc_specs: Vec<(String, usize, u64)>,
+    pub(super) tls_reloc_specs: Vec<(Option<usize>, String, usize, u64)>,
     pub(super) dso_specs: Vec<DsoCloneSpec>,
 }
 
@@ -116,36 +118,50 @@ pub(crate) fn snapshot_parent_dyn_state(
     let tls_reloc_specs = ds
         .tls_got_relocs
         .iter()
-        .map(|(k, _, idx, off)| (k.clone(), *idx, *off))
+        .map(|(owner, k, _, idx, off)| (*owner, k.clone(), *idx, *off))
         .collect();
     let dso_specs = ds
         .modules
         .iter()
-        .map(|m| DsoCloneSpec {
-            handle: m.handle,
-            path: m.path.clone(),
-            soname: m.soname.clone(),
-            wasm_bytes: Arc::clone(&m.wasm_bytes),
-            wasm_budget: m.wasm_budget.clone(),
-            module: m.module.clone(),
-            target_header: m.target_header,
-            dylink: m.dylink.clone(),
-            mem_base: m.mem_base,
-            mem_size: m.mem_size,
-            table_base: m.table_base,
-            table_size: m.table_size,
-            global_scope: m.global_scope,
-            ctors_ran: m.ctors_ran,
-            ctor_slot: m.ctor_slot,
-            deps: m.deps.clone(),
-            tls_size: m.tls_size,
-            tls_align: m.tls_align,
-            exported_func_weak: m
-                .exported_funcs
+        .map(|m| {
+            let local_got_mem_vals = m
+                .local_got_mem
                 .iter()
-                .map(|(name, &(_, is_weak))| (name.clone(), is_weak))
-                .collect(),
-            func_slots: m.func_slots.clone(),
+                .map(|(k, &g)| (k.clone(), g.get(&mut *parent_store).i64().unwrap_or(0)))
+                .collect();
+            let local_got_func_vals = m
+                .local_got_func
+                .iter()
+                .map(|(k, &g)| (k.clone(), g.get(&mut *parent_store).i64().unwrap_or(0)))
+                .collect();
+            DsoCloneSpec {
+                handle: m.handle,
+                path: m.path.clone(),
+                soname: m.soname.clone(),
+                wasm_bytes: Arc::clone(&m.wasm_bytes),
+                wasm_budget: m.wasm_budget.clone(),
+                module: m.module.clone(),
+                target_header: m.target_header,
+                dylink: m.dylink.clone(),
+                mem_base: m.mem_base,
+                mem_size: m.mem_size,
+                table_base: m.table_base,
+                table_size: m.table_size,
+                global_scope: m.global_scope,
+                ctors_ran: m.ctors_ran,
+                ctor_slot: m.ctor_slot,
+                deps: m.deps.clone(),
+                tls_size: m.tls_size,
+                tls_align: m.tls_align,
+                exported_func_weak: m
+                    .exported_funcs
+                    .iter()
+                    .map(|(name, &(_, is_weak))| (name.clone(), is_weak))
+                    .collect(),
+                func_slots: m.func_slots.clone(),
+                local_got_mem_vals,
+                local_got_func_vals,
+            }
         })
         .collect();
 
@@ -272,6 +288,8 @@ mod tests {
             tls_align: 16,
             exported_func_weak: exports.iter().map(|&(n, w)| (n.to_string(), w)).collect(),
             func_slots: BTreeMap::new(),
+            local_got_mem_vals: Vec::new(),
+            local_got_func_vals: Vec::new(),
         }
     }
 

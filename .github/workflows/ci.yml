@@ -308,6 +308,53 @@ jobs:
           path: target/python-ecosystem-report.json
           if-no-files-found: ignore
 
+  # Self-hosted Rust toolchain & crates.io ecosystem verification (SUB-2570): pulls
+  # `wasmos-rust:v2`, compiles and dlopen-loads custom proc-macro .so crates with dynamic TLS,
+  # builds and tests a real-world crates.io stack (serde, clap, thiserror, tokio, axum, mio,
+  # socket2, getrandom, rustix, cc), and runs clippy + rustfmt natively inside WasmOS.
+  rust-ecosystem:
+    name: Rust self-hosted toolchain & ecosystem (linux-x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-ecosystem
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Build wasmos
+        run: cargo build --release -p wasmos-cli --bin wasmos
+
+      - name: Cache compiled guest Rust toolchain
+        uses: actions/cache@v4
+        with:
+          path: target/rust-wasmos-cache
+          key: rust-eco-compiled-${{ github.sha }}
+          restore-keys: rust-eco-compiled-
+
+      - name: Run self-hosted Rust ecosystem & proc-macro suite
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tests/rust/check.py \
+            --wasmos target/release/wasmos \
+            --cache-dir target/rust-wasmos-cache \
+            --cpus 4 \
+            --json-report target/rust-ecosystem-report.json
+
+      - name: Upload Rust ecosystem report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-ecosystem-report
+          path: target/rust-ecosystem-report.json
+          if-no-files-found: ignore
+
   # PCRE2 with its JIT emitting RV64 code (arch-plan.md M4-15): upstream's RunTest (every test
   # with and without the JIT), RunGrepTest and pcre2_jit_test from the `pcre2-tests` package,
   # one case each, and a short run of pcre2-bench that checks the JIT finds what the

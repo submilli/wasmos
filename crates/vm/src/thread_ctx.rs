@@ -345,7 +345,7 @@ pub(crate) async fn swap_in_dynamic_thread_globals(
     let tls_relocs: Vec<(Global, i64)> = dyn_state
         .tls_got_relocs
         .iter()
-        .map(|&(_, g, idx, off)| {
+        .map(|&(_, _, g, idx, off)| {
             let base_i64 = dctx.dso_tls_bases.get(idx).copied().unwrap_or(0);
             let base_u64 = u64::from_ne_bytes(base_i64.to_ne_bytes());
             let val_u64 = base_u64.wrapping_add(off);

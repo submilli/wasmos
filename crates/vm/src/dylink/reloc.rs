@@ -299,38 +299,67 @@ pub(super) async fn patch_got_globals_and_apply_relocs(
     cur_thread_tls_bases: &[i64],
     start_idx: usize,
 ) -> VmResult<()> {
-    let got_mem_keys: Vec<(String, Global)> = dyn_state
-        .got_mem
-        .iter()
-        .map(|(k, &g)| (k.clone(), g))
-        .collect();
-    for (sym_name, got_g) in got_mem_keys {
-        patch_single_got_mem(
-            store,
-            dyn_state,
-            combined_order,
-            cur_thread_tls_bases,
-            sym_name,
-            got_g,
-        )
-        .await?;
+    let any_global_added = dyn_state
+        .modules
+        .get(start_idx..)
+        .is_some_and(|slice| slice.iter().any(|m| m.global_scope));
+    if any_global_added {
+        let global_order = dyn_state.global_order.clone();
+        let got_mem_keys: Vec<(String, Global)> = dyn_state
+            .got_mem
+            .iter()
+            .map(|(k, &g)| (k.clone(), g))
+            .collect();
+        for (sym_name, got_g) in got_mem_keys {
+            patch_single_got_mem(
+                store,
+                dyn_state,
+                &global_order,
+                cur_thread_tls_bases,
+                None,
+                sym_name,
+                got_g,
+            )
+            .await?;
+        }
+        let got_func_keys: Vec<(String, Global)> = dyn_state
+            .got_func
+            .iter()
+            .map(|(k, &g)| (k.clone(), g))
+            .collect();
+        patch_got_func_entries(store, dyn_state, &global_order, got_func_keys).await?;
     }
 
-    let got_func_keys: Vec<(String, Global)> = dyn_state
-        .got_func
-        .iter()
-        .map(|(k, &g)| (k.clone(), g))
-        .collect();
-    for (sym_name, got_g) in got_func_keys {
-        if let Some((def_idx, func)) = dyn_state.resolve_func_in_order(&sym_name, combined_order) {
-            let slot = ensure_func_table_slot(store, dyn_state, def_idx, &sym_name, func).await?;
-            got_g
-                .set(
-                    &mut *store,
-                    Val::I64(i64::from_ne_bytes(slot.to_ne_bytes())),
-                )
-                .map_err(KernelBug::Engine)?;
+    // Patch per-DSO local GOTs for newly loaded `RTLD_LOCAL` DSOs only, using `combined_order`
+    // (`global_order` + this batch's local `DT_NEEDED` subtree), without perturbing previously
+    // loaded `RTLD_LOCAL` libraries or the process-wide global GOT.
+    for owner_idx in start_idx..dyn_state.modules.len() {
+        let (local_mem, local_func) = match dyn_state.modules.get(owner_idx) {
+            Some(m) if !m.global_scope => (
+                m.local_got_mem
+                    .iter()
+                    .map(|(k, &g)| (k.clone(), g))
+                    .collect::<Vec<_>>(),
+                m.local_got_func
+                    .iter()
+                    .map(|(k, &g)| (k.clone(), g))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => continue,
+        };
+        for (sym_name, got_g) in local_mem {
+            patch_single_got_mem(
+                store,
+                dyn_state,
+                combined_order,
+                cur_thread_tls_bases,
+                Some(owner_idx),
+                sym_name,
+                got_g,
+            )
+            .await?;
         }
+        patch_got_func_entries(store, dyn_state, combined_order, local_func).await?;
     }
 
     for idx in start_idx..dyn_state.modules.len() {
@@ -349,16 +378,37 @@ pub(super) async fn patch_got_globals_and_apply_relocs(
     Ok(())
 }
 
+async fn patch_got_func_entries(
+    store: &mut Store<StoreData>,
+    dyn_state: &mut DynamicProcessVm,
+    search_order: &[usize],
+    entries: Vec<(String, Global)>,
+) -> VmResult<()> {
+    for (sym_name, got_g) in entries {
+        if let Some((def_idx, func)) = dyn_state.resolve_func_in_order(&sym_name, search_order) {
+            let slot = ensure_func_table_slot(store, dyn_state, def_idx, &sym_name, func).await?;
+            got_g
+                .set(
+                    &mut *store,
+                    Val::I64(i64::from_ne_bytes(slot.to_ne_bytes())),
+                )
+                .map_err(KernelBug::Engine)?;
+        }
+    }
+    Ok(())
+}
+
 async fn patch_single_got_mem(
     store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
-    combined_order: &[usize],
+    search_order: &[usize],
     cur_thread_tls_bases: &[i64],
+    owner_dso: Option<usize>,
     sym_name: String,
     got_g: Global,
 ) -> VmResult<()> {
     if let Some((def_idx, offset, is_tls)) =
-        dyn_state.resolve_data_in_order(&sym_name, combined_order)
+        dyn_state.resolve_data_in_order(&sym_name, search_order)
     {
         if is_tls {
             let tbase_i64 = cur_thread_tls_bases.get(def_idx).copied().unwrap_or(0);
@@ -373,11 +423,13 @@ async fn patch_single_got_mem(
             let already_tracked = dyn_state
                 .tls_got_relocs
                 .iter()
-                .any(|(_, _, i, o)| *i == def_idx && *o == offset);
+                .any(|(o, name, _, i, off)| {
+                    *o == owner_dso && name == &sym_name && *i == def_idx && *off == offset
+                });
             if !already_tracked {
                 dyn_state
                     .tls_got_relocs
-                    .push((sym_name, got_g, def_idx, offset));
+                    .push((owner_dso, sym_name, got_g, def_idx, offset));
             }
         } else if let Some(def_dso) = dyn_state.modules.get(def_idx) {
             let addr = def_dso.mem_base.wrapping_add(offset);
@@ -388,8 +440,7 @@ async fn patch_single_got_mem(
                 )
                 .map_err(KernelBug::Engine)?;
         }
-    } else if let Some((def_idx, func)) = dyn_state.resolve_func_in_order(&sym_name, combined_order)
-    {
+    } else if let Some((def_idx, func)) = dyn_state.resolve_func_in_order(&sym_name, search_order) {
         // Rarely, a C symbol imported as data (`GOT.mem`) is actually a function pointer.
         let slot = ensure_func_table_slot(store, dyn_state, def_idx, &sym_name, func).await?;
         got_g

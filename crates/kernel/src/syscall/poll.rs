@@ -405,7 +405,8 @@ pub fn sys_epoll_pwait(
                         } else if !reg.edge_triggered {
                             requeue_keys.push(key);
                         }
-                    } else {
+                    }
+                    if !reg.disabled {
                         rearm_interest = Some(reg.events);
                     }
                 }

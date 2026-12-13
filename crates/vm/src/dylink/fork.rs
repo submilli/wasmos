@@ -38,7 +38,7 @@ use crate::state::{DynamicProcessVm, LoadedDso, StoreData};
 struct ChildForkCtx<'a> {
     dso_specs: &'a [DsoCloneSpec],
     parent_got_func_keys: BTreeSet<String>,
-    deferred_got_funcs: Vec<(String, Vec<usize>)>,
+    deferred_got_funcs: Vec<(Option<usize>, String, Vec<usize>)>,
     child_mem: Memory,
     child_sp: Global,
     child_kb: Global,
@@ -132,9 +132,15 @@ pub(crate) async fn instantiate_dynamic_child_for_fork(
     }
 
     let mut child_tls_relocs = Vec::with_capacity(snap.tls_reloc_specs.len());
-    for (k, dso_idx, off) in snap.tls_reloc_specs {
-        if let Some(&cg) = child_got_mem.get(&k) {
-            child_tls_relocs.push((k, cg, dso_idx, off));
+    for (owner, k, dso_idx, off) in snap.tls_reloc_specs {
+        let got_g = match owner {
+            None => child_got_mem.get(&k).copied(),
+            Some(owner_idx) => child_modules
+                .get(owner_idx)
+                .and_then(|m| m.local_got_mem.get(&k).copied()),
+        };
+        if let Some(cg) = got_g {
+            child_tls_relocs.push((owner, k, cg, dso_idx, off));
         }
     }
 
@@ -223,6 +229,13 @@ async fn instantiate_forked_dso(
     )
     .map_err(classify_resource_error)?;
 
+    let use_local_got = !spec.global_scope
+        || !spec.local_got_mem_vals.is_empty()
+        || !spec.local_got_func_vals.is_empty();
+    let mut local_got_mem = clone_got_map(store, spec.local_got_mem_vals.clone())?;
+    let mut local_got_func = clone_got_map(store, spec.local_got_func_vals.clone())?;
+    let parent_local_func_keys: BTreeSet<String> = local_got_func.keys().cloned().collect();
+
     let module = spec.module.clone();
     let mut imports = Vec::with_capacity(module.imports().len());
     for imp in module.imports() {
@@ -230,6 +243,10 @@ async fn instantiate_forked_dso(
             linker,
             store,
             ctx,
+            &mut local_got_mem,
+            &mut local_got_func,
+            &parent_local_func_keys,
+            use_local_got,
             &imp,
             (dso_idx, mem_base_g, table_base_g),
         )?;
@@ -270,14 +287,21 @@ async fn instantiate_forked_dso(
         exported_funcs,
         exported_data,
         func_slots: spec.func_slots.clone(),
+        local_got_mem,
+        local_got_func,
     });
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_fork_import(
     linker: &Linker<StoreData>,
     store: &mut Store<StoreData>,
     ctx: &mut ChildForkCtx<'_>,
+    local_got_mem: &mut BTreeMap<String, Global>,
+    local_got_func: &mut BTreeMap<String, Global>,
+    parent_local_func_keys: &BTreeSet<String>,
+    use_local_got: bool,
     imp: &ImportType<'_>,
     (dso_idx, mem_base_g, table_base_g): (usize, Global, Global),
 ) -> VmResult<Extern> {
@@ -306,16 +330,22 @@ fn resolve_fork_import(
             } else if mod_name == "env" && sym_name == "__table_base" {
                 Ok(Extern::Global(table_base_g))
             } else if mod_name == "GOT.mem" {
+                let map = if use_local_got {
+                    local_got_mem
+                } else {
+                    &mut ctx.child_got_mem
+                };
                 Ok(Extern::Global(get_or_insert_got_global(
-                    store,
-                    &mut ctx.child_got_mem,
-                    sym_name,
+                    store, map, sym_name,
                 )?))
             } else if mod_name == "GOT.func" {
+                let map = if use_local_got {
+                    local_got_func
+                } else {
+                    &mut ctx.child_got_func
+                };
                 Ok(Extern::Global(get_or_insert_got_global(
-                    store,
-                    &mut ctx.child_got_func,
-                    sym_name,
+                    store, map, sym_name,
                 )?))
             } else {
                 let zv = match gty.content() {
@@ -355,12 +385,23 @@ fn resolve_fork_import(
                         }
                     }
                 }
-                if !ctx.parent_got_func_keys.contains(sym_name) {
+                let had_parent_key = if use_local_got {
+                    parent_local_func_keys.contains(sym_name)
+                } else {
+                    ctx.parent_got_func_keys.contains(sym_name)
+                };
+                if !had_parent_key {
+                    let owner = use_local_got.then_some(dso_idx);
                     ctx.deferred_got_funcs
-                        .push((sym_name.to_string(), search_order));
+                        .push((owner, sym_name.to_string(), search_order));
                 }
             }
-            let got_g = get_or_insert_got_global(store, &mut ctx.child_got_func, sym_name)?;
+            let map = if use_local_got {
+                local_got_func
+            } else {
+                &mut ctx.child_got_func
+            };
+            let got_g = get_or_insert_got_global(store, map, sym_name)?;
             let stub = make_got_func_trampoline(store, fty, got_g, ctx.child_table, sym_name);
             Ok(Extern::Func(stub))
         }
@@ -370,10 +411,17 @@ fn resolve_fork_import(
 async fn resolve_deferred_got_funcs(
     store: &mut Store<StoreData>,
     child_dyn: &mut DynamicProcessVm,
-    deferred: Vec<(String, Vec<usize>)>,
+    deferred: Vec<(Option<usize>, String, Vec<usize>)>,
 ) -> VmResult<()> {
-    for (sym_name, search_order) in deferred {
-        let Some(&got_g) = child_dyn.got_func.get(&sym_name) else {
+    for (owner, sym_name, search_order) in deferred {
+        let got_g = match owner {
+            None => child_dyn.got_func.get(&sym_name).copied(),
+            Some(owner_idx) => child_dyn
+                .modules
+                .get(owner_idx)
+                .and_then(|m| m.local_got_func.get(&sym_name).copied()),
+        };
+        let Some(got_g) = got_g else {
             continue;
         };
         if got_g.get(&mut *store).i64() != Some(0) {

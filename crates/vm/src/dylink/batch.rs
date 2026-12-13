@@ -224,12 +224,17 @@ async fn instantiate_batch_item(
     } else {
         BTreeSet::new()
     };
+    let mut local_got_mem = BTreeMap::new();
+    let mut local_got_func = BTreeMap::new();
     let mut imports = Vec::with_capacity(disc.module.imports().len());
     for imp in disc.module.imports() {
         let ext = resolve_dso_import(
             linker,
             store,
             dyn_state,
+            &mut local_got_mem,
+            &mut local_got_func,
+            global_scope,
             &imp,
             &DsoBaseGlobals {
                 mem: cfg.mem,
@@ -321,6 +326,8 @@ async fn instantiate_batch_item(
         exported_funcs,
         exported_data,
         func_slots: BTreeMap::new(),
+        local_got_mem,
+        local_got_func,
     });
     Ok((dso_idx, resolved_deps))
 }
@@ -334,10 +341,14 @@ struct DsoBaseGlobals<'a> {
     main_exports: &'a BTreeSet<&'a str>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_dso_import(
     linker: &Linker<StoreData>,
     store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
+    local_got_mem: &mut BTreeMap<String, Global>,
+    local_got_func: &mut BTreeMap<String, Global>,
+    global_scope: bool,
     imp: &ImportType<'_>,
     bases: &DsoBaseGlobals<'_>,
     batch_exported_names: &BTreeSet<String>,
@@ -357,13 +368,23 @@ fn resolve_dso_import(
             };
             Ok(Extern::Tag(tag))
         }
-        ExternType::Global(gty) => {
-            resolve_dso_global_import(store, dyn_state, mod_name, sym_name, gty, bases)
-        }
+        ExternType::Global(gty) => resolve_dso_global_import(
+            store,
+            dyn_state,
+            local_got_mem,
+            local_got_func,
+            global_scope,
+            mod_name,
+            sym_name,
+            gty,
+            bases,
+        ),
         ExternType::Func(fty) => resolve_dso_func_import(
             linker,
             store,
             dyn_state,
+            local_got_func,
+            global_scope,
             imp,
             fty,
             bases,
@@ -372,9 +393,13 @@ fn resolve_dso_import(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_dso_global_import(
     store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
+    local_got_mem: &mut BTreeMap<String, Global>,
+    local_got_func: &mut BTreeMap<String, Global>,
+    global_scope: bool,
     mod_name: &str,
     sym_name: &str,
     gty: GlobalType,
@@ -389,16 +414,22 @@ fn resolve_dso_global_import(
     } else if mod_name == "env" && sym_name == "__table_base" {
         Ok(Extern::Global(bases.table_base_g))
     } else if mod_name == "GOT.mem" {
+        let map = if global_scope {
+            &mut dyn_state.got_mem
+        } else {
+            local_got_mem
+        };
         Ok(Extern::Global(get_or_insert_got_global(
-            store,
-            &mut dyn_state.got_mem,
-            sym_name,
+            store, map, sym_name,
         )?))
     } else if mod_name == "GOT.func" {
+        let map = if global_scope {
+            &mut dyn_state.got_func
+        } else {
+            local_got_func
+        };
         Ok(Extern::Global(get_or_insert_got_global(
-            store,
-            &mut dyn_state.got_func,
-            sym_name,
+            store, map, sym_name,
         )?))
     } else {
         let zero_val = match gty.content() {
@@ -416,10 +447,13 @@ fn resolve_dso_global_import(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_dso_func_import(
     linker: &Linker<StoreData>,
     store: &mut Store<StoreData>,
     dyn_state: &mut DynamicProcessVm,
+    local_got_func: &mut BTreeMap<String, Global>,
+    global_scope: bool,
     imp: &ImportType<'_>,
     fty: FuncType,
     bases: &DsoBaseGlobals<'_>,
@@ -462,7 +496,12 @@ fn resolve_dso_func_import(
         }
     }
 
-    let got_g = get_or_insert_got_global(store, &mut dyn_state.got_func, sym_name)?;
+    let got_map = if global_scope {
+        &mut dyn_state.got_func
+    } else {
+        local_got_func
+    };
+    let got_g = get_or_insert_got_global(store, got_map, sym_name)?;
     let stub = make_got_func_trampoline(store, fty, got_g, dyn_state.indirect_table, sym_name);
     Ok(Extern::Func(stub))
 }
