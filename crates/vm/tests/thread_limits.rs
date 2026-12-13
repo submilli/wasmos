@@ -3,7 +3,7 @@
 //!   thread bomb cleanly in `-EAGAIN` and recovering once threads exit.
 //! - `RLIMIT_NPROC` enforced on `fork`, `SYS_thread_clone`, and `SYS_spawn`, and inherited by
 //!   children across `fork`.
-//! - Host-configurable fiber stack size (`Host::with_fiber_stack_size` / `HostConfig`), charged to
+//! - Host-configurable fiber stack size (`HostConfig::fiber_stack_size`), charged to
 //!   `MemoryBudget` per live fiber and released immediately on thread/process exit.
 
 #![allow(clippy::panic)]
@@ -19,8 +19,8 @@ use support::{
     test_runtime, wasm_config,
 };
 use wasmos_vm::{
-    DEFAULT_FIBER_STACK_SIZE, Host, KernelError, MIN_FIBER_STACK_SIZE, OOM_KILLED_EXIT_CODE,
-    OomPolicy, Os, OsOutcome, RunOutput,
+    DEFAULT_FIBER_STACK_SIZE, Host, HostConfig, KernelError, MIN_FIBER_STACK_SIZE,
+    OOM_KILLED_EXIT_CODE, OomPolicy, Os, OsOutcome, RunOutput,
 };
 
 const THREAD_FLAGS: u64 = linux::CLONE_VM
@@ -258,7 +258,10 @@ fn build_thread_bomb_wasm(max_attempts: i64, dump_cgroup: bool, do_recovery: boo
 #[test]
 fn thread_bomb_hits_pids_max_with_eagain_and_recovers_after_exits() {
     let host = Arc::new(
-        Host::with_fiber_stack_size(512 << 10).unwrap_or_else(|e| panic!("Host: {e:?}")),
+        Host::new(HostConfig {
+            fiber_stack_size: 512 << 10,
+            ..HostConfig::default()
+        }).unwrap_or_else(|e| panic!("Host: {e:?}")),
     );
     let wasm = build_thread_bomb_wasm(24, true, true);
     let config = OsConfig { memory_max: 64 << 20, pids_max: 8, vcpus: 2, ..OsConfig::default() };
@@ -396,9 +399,15 @@ fn rlimit_nproc_enforced_on_fork_thread_clone_and_spawn_and_inherited() {
 
 #[test]
 fn host_fiber_stack_setting_is_validated_charged_and_released() {
-    assert!(Host::with_fiber_stack_size(0).is_err());
-    assert!(Host::with_fiber_stack_size(MIN_FIBER_STACK_SIZE.saturating_sub(1)).is_err());
-    assert!(Host::with_fiber_stack_size(MIN_FIBER_STACK_SIZE.saturating_add(4096)).is_err());
+    assert!(Host::new(HostConfig { fiber_stack_size: 0, ..HostConfig::default() }).is_err());
+    assert!(Host::new(HostConfig {
+        fiber_stack_size: MIN_FIBER_STACK_SIZE.saturating_sub(1),
+        ..HostConfig::default()
+    }).is_err());
+    assert!(Host::new(HostConfig {
+        fiber_stack_size: MIN_FIBER_STACK_SIZE.saturating_add(4096),
+        ..HostConfig::default()
+    }).is_err());
     let tiny = WasmProg::new().with_mem_pages(2).finish();
     let zero_pids = OsConfig { memory_max: 16 << 20, pids_max: 0, ..OsConfig::default() };
     assert!(matches!(
@@ -408,13 +417,16 @@ fn host_fiber_stack_setting_is_validated_charged_and_released() {
 
     // 1. Live budget inspection: default Host uses DEFAULT_FIBER_STACK_SIZE; explicit 2 MiB Host
     //    charges >= 8 MiB for 4 live fibers and releases every byte once they exit.
-    let default_host = Host::new().unwrap_or_else(|e| panic!("{e:?}"));
+    let default_host = Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(default_host.fiber_stack_size(), DEFAULT_FIBER_STACK_SIZE);
     // The Wasm stack outlasts any C stack a runtime sizes its depth checks by (arch.md §9.5):
     // sixteen times Linux's 8 MiB `RLIMIT_STACK`.
     assert!(default_host.max_wasm_stack() >= 16 * (8 << 20));
     let fiber_sz = 2 << 20;
-    let host = Arc::new(Host::with_fiber_stack_size(fiber_sz).unwrap_or_else(|e| panic!("{e:?}")));
+    let host = Arc::new(Host::new(HostConfig {
+        fiber_stack_size: fiber_sz,
+        ..HostConfig::default()
+    }).unwrap_or_else(|e| panic!("{e:?}")));
     assert_eq!(host.fiber_stack_size(), fiber_sz);
     let mut p = WasmProg::new().with_mem_pages(8);
     let (gate, boots, stacks, tty_buf) = (p.scratch(8), p.scratch(4 * 32), p.scratch(4 * 4096), p.scratch(8));

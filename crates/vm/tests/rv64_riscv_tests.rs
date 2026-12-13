@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{Host, OsConfig, RunOutput};
+use wasmos_vm::{Host, HostConfig, OsConfig, RunOutput};
 
 /// `rv64ui/fence_i` tests self-modifying code in `.data` followed by `fence.i` and a `jalr` into
 /// `.data`. Ahead-of-time translation compiles static `.text` only (dynamic self-modifying code
@@ -77,7 +77,9 @@ fn run_suite(suite: &str, expected_count: usize) {
         paths.len()
     );
 
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("create Host: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("create Host: {e:?}")),
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -110,7 +112,9 @@ fn rv64ui_fence_i_translated_traps_cleanly_as_guest_fault() {
     // translation cannot run it, but it must fail as a clean guest signal without panicking.
     let bytes = fs::read(riscv_tests_dir().join("rv64ui/fence_i.elf"))
         .unwrap_or_else(|e| panic!("read fence_i.elf: {e}"));
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("create Host: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("create Host: {e:?}")),
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -164,7 +168,9 @@ fn translated_runner_reports_failing_test_number() {
     if let Some(slot) = bytes.get_mut(pos..pos.saturating_add(4)) {
         slot.copy_from_slice(&0x0070_0513_u32.to_le_bytes());
     }
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("create Host: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("create Host: {e:?}")),
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()

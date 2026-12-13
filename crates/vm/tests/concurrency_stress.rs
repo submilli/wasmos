@@ -27,20 +27,19 @@ use support::{
     test_runtime,
 };
 use wasmos_hostmem::host_rss_bytes;
-use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, Host, OsOutcome};
+use wasmos_vm::{Host, HostConfig, OsOutcome};
 
 const TASK_SIZE_1GIB: u64 = 1_u64 << 30;
 const MAX_POST_WARMUP_RSS_DRIFT_BYTES: u64 = 48 << 20;
 
 fn run_concurrency_stress(duration: Duration) {
     let host = Arc::new(
-        Host::with_epoch_tick_interval(
-            None,
-            DEFAULT_MODULE_CACHE_BYTES,
-            TASK_SIZE_1GIB,
-            4,
-            Duration::from_millis(1),
-        )
+        Host::new(HostConfig {
+            task_size: TASK_SIZE_1GIB,
+            workers: 4,
+            epoch_tick_interval: Duration::from_millis(1),
+            ..HostConfig::default()
+        })
         .unwrap_or_else(|e| panic!("Host: {e}")),
     );
     let (in_tx, in_rx) = wasmos_vm::console_input();

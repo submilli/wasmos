@@ -3,7 +3,7 @@
 //! `docs/arch-plan.md` M7-01).
 //!
 //! ```ignore
-//! let host = Arc::new(Host::new()?);
+//! let host = Arc::new(Host::new(HostConfig::default())?);
 //! let os = host.create_os(OsConfig { rootfs, argv, ..OsConfig::default() })?; // created
 //! let handle = os.start().await?;                                             // running
 //! handle.send_signal(SIGTERM)?;

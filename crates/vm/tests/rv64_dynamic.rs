@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use support::{BaseImage, OsConfig, RunOutput, new_host, run_os_blocking, strs};
-use wasmos_vm::Host;
+use wasmos_vm::{Host, HostConfig};
 
 const LINKER: &str = "/lib/ld-musl-riscv64.so.1";
 
@@ -97,7 +97,9 @@ fn a_program_from_a_stock_distribution_image_runs() {
 /// A library is translated and compiled once for a host, whichever program maps it.
 #[test]
 fn a_library_is_compiled_once_and_shared_between_programs() {
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("create host: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("create host: {e:?}")),
+    );
     assert_eq!(run(&host, &["/bin/echo", "one"]), "one\nstatus 0\n");
     // The program and the dynamic linker, which is also its libc.
     let first = host.module_cache_stats();
@@ -143,7 +145,10 @@ fn every_object_has_a_cache_entry_on_disk() {
     let want = format!("{}status 0\n", expected("dyn/dynamic.expected"));
     for (pass, expect_hits) in [(1_u8, 0_usize), (2, 4)] {
         let host = Arc::new(
-            Host::with_cache_dir(Some(&cache_dir)).unwrap_or_else(|e| panic!("pass {pass}: {e:?}")),
+            Host::new(HostConfig {
+                cache_dir: Some(&cache_dir),
+                ..HostConfig::default()
+            }).unwrap_or_else(|e| panic!("pass {pass}: {e:?}")),
         );
         assert_eq!(run(&host, &["/bin/dynamic"]), want, "pass {pass}");
         // The program, the dynamic linker, the library and the plugin.

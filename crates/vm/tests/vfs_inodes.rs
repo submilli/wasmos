@@ -20,11 +20,11 @@ use wasmos_abi::PAGE_SIZE;
 use wasmos_abi::wire::{Flock, KStat};
 use wasmos_kernel::clock::{Clock, FakeClock};
 use wasmos_kernel::mem::AbiStruct;
-use wasmos_vm::Host;
+use wasmos_vm::{Host, HostConfig};
 
 /// Runs an OS configured by `cfg` on a new Host to its end.
 fn run(cfg: OsConfig) -> RunOutput {
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host: {e:?}")));
+    let host = Arc::new(Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host: {e:?}")));
     let os = host.create_os(cfg).unwrap_or_else(|e| panic!("create_os: {e:?}"));
     test_runtime().block_on(os.run()).unwrap_or_else(|e| panic!("run: {e:?}"))
 }

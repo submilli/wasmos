@@ -17,10 +17,12 @@ use rv64_diff::gen::{Batch, ModelScope};
 use rv64_diff::models::{
     assert_signatures_match, diff_signatures, interpret_image, run_translated, ReferenceModels,
 };
-use wasmos_vm::Host;
+use wasmos_vm::{Host, HostConfig};
 
 fn host_and_runtime() -> (Arc<Host>, tokio::runtime::Runtime) {
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("create Host: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("create Host: {e:?}")),
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()

@@ -16,7 +16,7 @@ use support::{
 };
 use wasmos_abi::signal::{SA_SIGINFO, SIGUSR1, SigFrame};
 use wasmos_abi::wire::KSigAction;
-use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, Host};
+use wasmos_vm::{Host, HostConfig};
 
 const THREAD_FLAGS: u64 = linux::CLONE_VM
     | linux::CLONE_FS
@@ -115,8 +115,8 @@ fn emit_clone_mode(p: &mut WasmProg, boot: i64, mode: i32, stack_top: i64, ctid:
 
 fn run_base_on_vcpus(base: BaseImage, argv0: &str, vcpus: usize) -> support::RunOutput {
     let host = Arc::new(
-        Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, vcpus)
-            .unwrap_or_else(|e| panic!("Host::with_workers: {e}")),
+        Host::new(HostConfig { workers: vcpus, ..HostConfig::default() })
+            .unwrap_or_else(|e| panic!("Host::new: {e}")),
     );
     // Six race children of five threads each live at once, and every thread is charged its
     // fiber stack (4 MiB): 128 MiB left the OOM killer to end PID 1 when all were up together.

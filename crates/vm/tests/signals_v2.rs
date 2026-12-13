@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{Host, OsConfig};
+use wasmos_vm::{Host, HostConfig, OsConfig};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -28,7 +28,9 @@ fn check(name: &str) {
     let expected = std::fs::read_to_string(fixture(&format!("{name}.expected")))
         .unwrap_or_else(|e| panic!("read {name}.expected: {e}"));
 
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("create host: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("create host: {e:?}")),
+    );
     let path = format!("/bin/{name}");
     let mut rootfs = BaseImage::new();
     rootfs.insert_file(&path, 0o755, wasm);

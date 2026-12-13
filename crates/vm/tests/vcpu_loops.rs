@@ -17,7 +17,7 @@ use support::{
     push_sleb, push_uleb, start_os, strs, test_runtime, wasm_config,
 };
 use wasmos_kernel::entropy::Entropy;
-use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, DEFAULT_OS_VCPUS, DEFAULT_TASK_SIZE, Host};
+use wasmos_vm::{DEFAULT_OS_VCPUS, Host, HostConfig};
 
 /// Runs the OS `os` to its end on `rt`.
 fn run_to_end(rt: &tokio::runtime::Runtime, os: Os, what: &str) -> RunOutput {
@@ -131,8 +131,8 @@ fn build_dual_burner_mod(iters: u64, parent_seed: u64) -> Vec<u8> {
 #[test]
 fn two_cpu_bound_processes_in_two_vcpu_os_finish_in_about_time_of_one() {
     let host = Arc::new(
-        Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 4)
-            .unwrap_or_else(|e| panic!("Host::with_workers: {e}")),
+        Host::new(HostConfig { workers: 4, ..HostConfig::default() })
+            .unwrap_or_else(|e| panic!("Host::new: {e}")),
     );
     assert_eq!(host.worker_count(), 4);
     let rt = test_runtime();
@@ -367,8 +367,8 @@ fn stores_execute_in_parallel_across_worker_threads_migrate_cleanly_and_drop_hos
     // uses `shutdown_background()` and never panics inside a Tokio runtime!
     let (max_running, active_vcpus, distinct_threads, migrated) = rt.block_on(async {
         let host = Arc::new(
-            Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 2)
-                .unwrap_or_else(|e| panic!("Host::with_workers: {e}")),
+            Host::new(HostConfig { workers: 2, ..HostConfig::default() })
+                .unwrap_or_else(|e| panic!("Host::new: {e}")),
         );
         let probe = WorkerMigrationProbe::new();
 

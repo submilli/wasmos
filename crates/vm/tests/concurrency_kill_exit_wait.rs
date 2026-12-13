@@ -15,7 +15,7 @@ use support::{
     push_uleb, start_os, strs, test_runtime,
 };
 use wasmos_abi::signal::{SIGCONT, SIGKILL, SIGSTOP, SIGTSTP};
-use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, Host, OsOutcome};
+use wasmos_vm::{Host, HostConfig, OsOutcome};
 
 const TASK_SIZE_1GIB: u64 = 1_u64 << 30;
 const CHILD_EXIT_CODE: i32 = 42;
@@ -34,8 +34,13 @@ fn fixture_bin(rel: &str) -> PathBuf {
 /// that the OS gave back its budget and its host memory.
 fn run_4vcpus(base: BaseImage, argv: &[&str], memory_max: u64) -> RunOutput {
     let host = Arc::new(
-        Host::with_epoch_tick_interval(None, DEFAULT_MODULE_CACHE_BYTES, TASK_SIZE_1GIB, 4, Duration::from_millis(1))
-            .unwrap_or_else(|e| panic!("Host: {e}")),
+        Host::new(HostConfig {
+            task_size: TASK_SIZE_1GIB,
+            workers: 4,
+            epoch_tick_interval: Duration::from_millis(1),
+            ..HostConfig::default()
+        })
+        .unwrap_or_else(|e| panic!("Host: {e}")),
     );
     let cfg = OsConfig {
         rootfs: base,

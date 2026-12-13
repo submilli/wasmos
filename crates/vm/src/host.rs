@@ -13,25 +13,22 @@
 
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tokio::runtime::{Handle, Runtime};
-use wasmos_abi::{DEFAULT_TASK_SIZE, TargetHeader};
+use wasmos_abi::TargetHeader;
 use wasmos_hostmem::{HostMemoryCreator, ReservationRegistry};
 use wasmtime::{
     Config, Engine, Linker, MemoryCreator, Module, ModuleVersionStrategy, WasmBacktraceDetails,
 };
 
 use crate::backtrace::ENGINE_BACKTRACE_MAX_FRAMES;
-use crate::disk_cache::{
-    DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES, cache_module_version, resolve_disk_cache_dir,
-};
+use crate::disk_cache::{DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES, cache_module_version};
 use crate::disk_store::DiskModuleCache;
-use crate::epoch::{DEFAULT_EPOCH_TICK_INTERVAL, EpochRunGuard, EpochTicker};
+use crate::epoch::{EpochRunGuard, EpochTicker};
 use crate::error::{KernelBug, KernelError};
 use crate::fault::VmResult;
 pub use crate::host_config::{
@@ -39,7 +36,7 @@ pub use crate::host_config::{
 };
 use crate::host_config::{max_wasm_stack_for_fiber, validate_host_config};
 use crate::linker::build_shared_linker;
-use crate::module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCache, ModuleCacheStats};
+use crate::module_cache::{ModuleCache, ModuleCacheStats};
 use crate::rv64_tier::RegionModules;
 use crate::state::StoreData;
 
@@ -138,103 +135,19 @@ fn compute_engine_config_hash(
 }
 
 impl Host {
-    /// Creates a [`Host`] with the default in-memory module cache budget, default `TASK_SIZE`
-    /// (`256 GiB`), and no on-disk cache.
-    pub fn new() -> Result<Self, KernelError> {
-        Self::with_options(None, DEFAULT_MODULE_CACHE_BYTES)
-    }
-
-    /// Creates a [`Host`] using the default on-disk compiled-module cache resolved from
-    /// `WASMOS_NO_CACHE` / `WASMOS_CACHE_DIR` / `$SUBMILLI_HOME/wasmos/cache`
-    /// (`~/.submilli/wasmos/cache`).
-    pub fn with_default_cache() -> Result<Self, KernelError> {
-        let dir = resolve_disk_cache_dir(None, false);
-        Self::with_cache_dir(dir.as_deref())
-    }
-
-    /// Creates a [`Host`] optionally backed by an on-disk Wasmtime compilation cache.
-    pub fn with_cache_dir(cache_dir: Option<&Path>) -> Result<Self, KernelError> {
-        Self::with_options(cache_dir, DEFAULT_MODULE_CACHE_BYTES)
-    }
-
-    /// Creates a [`Host`] with an optional on-disk cache directory and explicit in-memory
-    /// compiled-module cache byte budget, using [`DEFAULT_TASK_SIZE`].
-    pub fn with_options(
-        cache_dir: Option<&Path>,
-        module_cache_bytes: usize,
-    ) -> Result<Self, KernelError> {
-        Self::with_task_size(cache_dir, module_cache_bytes, DEFAULT_TASK_SIZE)
-    }
-
-    /// Creates a [`Host`] with an optional on-disk cache directory, in-memory compiled-module
-    /// cache byte budget, and per-process virtual address-space reservation (`task_size_bytes`).
-    pub fn with_task_size(
-        cache_dir: Option<&Path>,
-        module_cache_bytes: usize,
-        task_size_bytes: u64,
-    ) -> Result<Self, KernelError> {
-        Self::with_workers(
-            cache_dir,
-            module_cache_bytes,
-            task_size_bytes,
-            default_worker_count(),
-        )
-    }
-
-    /// Creates a [`Host`] with an explicit multi-threaded worker-pool size (`workers`),
-    /// per-process `task_size_bytes`, in-memory `module_cache_bytes`, and optional on-disk cache.
-    pub fn with_workers(
-        cache_dir: Option<&Path>,
-        module_cache_bytes: usize,
-        task_size_bytes: u64,
-        workers: usize,
-    ) -> Result<Self, KernelError> {
-        Self::with_epoch_tick_interval(
-            cache_dir,
-            module_cache_bytes,
-            task_size_bytes,
-            workers,
-            DEFAULT_EPOCH_TICK_INTERVAL,
-        )
-    }
-
-    /// Creates a [`Host`] from an explicit [`HostConfig`].
-    pub fn from_config(config: HostConfig<'_>) -> Result<Self, KernelError> {
+    /// Creates a [`Host`] from `config` (`docs/arch.md` §12.2, §13.1): its engine, worker pool,
+    /// epoch ticker, module cache and, with [`HostConfig::cache_dir`], the on-disk compilation
+    /// cache. `Host::new(HostConfig::default())` is a Host with no disk cache.
+    ///
+    /// A configuration no Host can run with is [`KernelError::InvalidConfig`].
+    pub fn new(config: HostConfig<'_>) -> Result<Self, KernelError> {
         let version = cache_module_version();
         Self::build(config, &version, DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES)
     }
 
-    /// Creates a [`Host`] with an explicit per-thread host fiber stack size (`docs/arch.md` §9.5).
-    pub fn with_fiber_stack_size(fiber_stack_size: usize) -> Result<Self, KernelError> {
-        Self::from_config(HostConfig {
-            fiber_stack_size,
-            ..HostConfig::default()
-        })
-    }
-
-    /// Creates a [`Host`] with an explicit epoch-ticker interval (`tick_interval`), worker-pool
-    /// size (`workers`), per-process `task_size_bytes`, in-memory `module_cache_bytes`, and
-    /// optional on-disk cache (`docs/arch.md` §4.5, §13.1; `docs/arch-plan.md` M2-06).
-    pub fn with_epoch_tick_interval(
-        cache_dir: Option<&Path>,
-        module_cache_bytes: usize,
-        task_size_bytes: u64,
-        workers: usize,
-        tick_interval: Duration,
-    ) -> Result<Self, KernelError> {
-        Self::from_config(HostConfig {
-            cache_dir,
-            module_cache_bytes,
-            task_size: task_size_bytes,
-            workers,
-            epoch_tick_interval: tick_interval,
-            fiber_stack_size: DEFAULT_FIBER_STACK_SIZE,
-        })
-    }
-
     #[cfg(test)]
     pub(crate) fn build_for_test(
-        cache_dir: Option<&Path>,
+        cache_dir: Option<&std::path::Path>,
         module_cache_bytes: usize,
         task_size_bytes: u64,
         module_version: &str,

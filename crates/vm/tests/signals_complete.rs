@@ -18,7 +18,7 @@ use wasmos_abi::signal::{
     SIGKILL, SIGRTMIN, SIGSTOP, SigInfo,
 };
 use wasmos_abi::wire::KSigAction;
-use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, Host};
+use wasmos_vm::{Host, HostConfig};
 
 const THREAD_FLAGS: u64 = linux::CLONE_VM
     | linux::CLONE_FS
@@ -53,8 +53,8 @@ fn sig_bit(sig: u8) -> u64 {
 
 fn run_base_on_4vcpus(base: BaseImage, argv0: &str) -> support::RunOutput {
     let host = Arc::new(
-        Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 4)
-            .unwrap_or_else(|e| panic!("Host::with_workers: {e}")),
+        Host::new(HostConfig { workers: 4, ..HostConfig::default() })
+            .unwrap_or_else(|e| panic!("Host::new: {e}")),
     );
     let cfg = OsConfig {
         rootfs: base,

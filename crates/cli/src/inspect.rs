@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use wasmos_oci::ImageStore;
-use wasmos_vm::{Host, ImageFormat, LoadedModuleForkInfo, OsConfig, ProcessForkInfo};
+use wasmos_vm::{Host, HostConfig, ImageFormat, LoadedModuleForkInfo, OsConfig, ProcessForkInfo};
 
-use crate::args::resolve_image_ref;
+use crate::args::{resolve_cache_dir, resolve_image_ref};
 use crate::commands::ensure_env_base_image;
 
 const INSPECT_MEMORY_LIMIT_BYTES: u64 = 512 << 20;
@@ -55,8 +55,9 @@ pub(crate) fn fork_info_to_json(executable: &str, info: &ProcessForkInfo) -> Val
 }
 
 fn open_inspect_host() -> Result<Arc<Host>, String> {
-    Host::with_default_cache()
-        .or_else(|_| Host::new())
+    let cache_dir = resolve_cache_dir(None, false);
+    Host::new(HostConfig { cache_dir: cache_dir.as_deref(), ..HostConfig::default() })
+        .or_else(|_| Host::new(HostConfig::default()))
         .map(Arc::new)
         .map_err(|e| e.to_string())
 }
@@ -159,7 +160,7 @@ mod tests {
 
     #[test]
     fn inspect_formats_riscv_and_wasm_binaries_without_postlink_report() {
-        let os = Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}"));
+        let os = Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host::new: {e:?}"));
 
         // Translated RISC-V executable: "fork not reachable from dynamic code", no postlink report.
         let rv_path = fixture_path("rv64/process.elf");

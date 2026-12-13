@@ -12,7 +12,7 @@ use support::{Arg, OsConfig, WasmProg, decode_i64s, new_host, run_os_blocking, w
 use wasm_builders::{WasmMod, op_mem};
 use wasmos_abi::linux::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use wasmos_abi::{DEFAULT_TASK_SIZE, Errno};
-use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, Host, KernelError};
+use wasmos_vm::{Host, HostConfig, KernelError};
 use wasmtime::{Config, Engine, Extern, Instance, Memory, MemoryTypeBuilder, Module, Store, Trap};
 
 fn immovable_engine(reservation: u64, guard_size: u64) -> Engine {
@@ -84,7 +84,8 @@ fn assert_oob_trap<T: std::fmt::Debug>(res: wasmtime::Result<T>, ctx: &str) {
 fn default_task_size_is_256_gib_and_exceeding_task_size_returns_enomem() {
     assert_eq!(DEFAULT_TASK_SIZE, 256 << 30);
 
-    let default_host = Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}"));
+    let default_host =
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host::new: {e:?}"));
     assert_eq!(default_host.task_size(), 256 << 30);
 
     let default_os = new_host()
@@ -93,15 +94,15 @@ fn default_task_size_is_256_gib_and_exceeding_task_size_returns_enomem() {
     assert_eq!(default_os.task_size(), 256 << 30);
 
     for bad_task_size in [0_u64, 4096, 100_000] {
-        let res = Host::with_task_size(None, DEFAULT_MODULE_CACHE_BYTES, bad_task_size);
+        let res = Host::new(HostConfig { task_size: bad_task_size, ..HostConfig::default() });
         assert!(matches!(res, Err(KernelError::InvalidConfig(_))));
     }
 
     // Configure a 4 MiB per-process `TASK_SIZE` with a 64 MiB OS budget: `mmap` asking for 8 MiB
     // must fail cleanly with `-ENOMEM` (never crashing the guest or host).
     let small_ts_host = Arc::new(
-        Host::with_task_size(None, DEFAULT_MODULE_CACHE_BYTES, 4 << 20)
-            .unwrap_or_else(|e| panic!("Host::with_task_size: {e:?}")),
+        Host::new(HostConfig { task_size: 4 << 20, ..HostConfig::default() })
+            .unwrap_or_else(|e| panic!("Host::new: {e:?}")),
     );
     let small_ts_os = small_ts_host
         .create_os(OsConfig { memory_max: 64 << 20, ..OsConfig::default() })

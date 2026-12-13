@@ -7,11 +7,11 @@ use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::net::NetworkConfig;
 use wasmos_kernel::vfs::BaseImage;
 use wasmos_vm::Mount;
-use wasmos_vm::{Console, Host, KernelError, Os, OsConfig, OsHandle, RunOutput};
+use wasmos_vm::{Console, Host, HostConfig, KernelError, Os, OsConfig, OsHandle, RunOutput};
 
 /// A new [`Host`] with the default configuration and no disk cache.
 pub fn new_host() -> Arc<Host> {
-    Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")))
+    Arc::new(Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host::new: {e:?}")))
 }
 
 /// Owned strings from literals, for [`OsConfig::argv`] and [`OsConfig::env`].

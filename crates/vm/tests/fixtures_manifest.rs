@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use wasmos_vm::Host;
+use wasmos_vm::{Host, HostConfig};
 
 fn collect_binaries(dir: &Path, root: &Path, out: &mut BTreeSet<String>) {
     let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
@@ -76,7 +76,7 @@ fn every_committed_fixture_names_its_toolchain_digest_and_validates_as_abi_v2() 
         .unwrap_or_else(|| panic!("manifest.fixtures must be an array"));
     assert!(!entries.is_empty(), "manifest.fixtures must not be empty");
 
-    let host = Host::new().unwrap_or_else(|e| panic!("create Host: {e:?}"));
+    let host = Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("create Host: {e:?}"));
     let mut recorded = BTreeSet::new();
 
     for entry in entries {

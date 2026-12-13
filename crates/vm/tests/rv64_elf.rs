@@ -17,7 +17,7 @@ use std::time::SystemTime;
 use support::{BaseImage, OsConfig, new_host, run_os_blocking, strs, wasm_config};
 use wasmos_abi::TargetHeader;
 use wasmos_abi::signal::SIGSEGV;
-use wasmos_vm::{CrashReason, Host};
+use wasmos_vm::{CrashReason, Host, HostConfig};
 
 const BUSYBOX: &str = "dyncall/busybox-v2.wasm";
 
@@ -205,7 +205,10 @@ fn compiled_code_is_served_from_the_disk_cache() {
     // in memory: it maps the file and translates nothing.
     for (pass, expect_hits) in [(1_u8, 0_usize), (2, 1)] {
         let host = Arc::new(
-            Host::with_cache_dir(Some(&cache_dir)).unwrap_or_else(|e| panic!("pass {pass}: {e:?}")),
+            Host::new(HostConfig {
+                cache_dir: Some(&cache_dir),
+                ..HostConfig::default()
+            }).unwrap_or_else(|e| panic!("pass {pass}: {e:?}")),
         );
         let exceptions = read("rv64/exceptions.elf");
         host.compile(&exceptions).unwrap_or_else(|e| panic!("pass {pass}: compile: {e:?}"));

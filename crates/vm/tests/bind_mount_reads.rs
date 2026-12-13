@@ -12,7 +12,7 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 use wasmos_kernel::vfs::BaseImage;
 use wasmos_vm::Mount;
-use wasmos_vm::{Host, OsConfig};
+use wasmos_vm::{Host, HostConfig, OsConfig};
 
 use wasm_builders::fixture_bin;
 
@@ -92,7 +92,7 @@ fn sha256sum_92mb_bind_mounted_file_in_64mb_os_is_fast_and_execve_rejects_oversi
         return;
     };
 
-    let host_res = Host::new();
+    let host_res = Host::new(HostConfig::default());
     assert!(host_res.is_ok());
     let Ok(host) = host_res else {
         let _ = fs::remove_dir_all(&root);

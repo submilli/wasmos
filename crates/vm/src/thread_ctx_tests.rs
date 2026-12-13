@@ -10,7 +10,7 @@ use wasmtime::{Extern, Val};
 use super::*;
 use crate::guest_mem::ProcMem;
 use crate::lifecycle::finish_process;
-use crate::host::Host;
+use crate::host::{Host, HostConfig};
 use crate::loader::instantiate_with_memory;
 use crate::memory::free_kernel_vma;
 use crate::os_config::OsConfig;
@@ -259,7 +259,7 @@ async fn boot_pid1(
     mut rootfs: BaseImage,
 ) -> (OsHandle, Box<ProcessVm>) {
     rootfs.insert_file(exe_path, 0o755, wasm_bytes);
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host: {e:?}")));
+    let host = Arc::new(Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host: {e:?}")));
     let config = OsConfig {
         rootfs,
         argv: vec![exe_path.to_string()],

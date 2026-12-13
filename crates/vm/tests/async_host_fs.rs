@@ -11,9 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use wasmos_abi::DEFAULT_TASK_SIZE;
 use wasmos_kernel::vfs::{Gate, HostOp, HostProbe};
-use wasmos_vm::Host;
+use wasmos_vm::{Host, HostConfig};
 
 use support::{
     Arg, BaseImage, Console, LeakCheck, Mount, OsConfig, OsSlot, WasmProg, linux,
@@ -91,8 +90,8 @@ fn spawn_gate_watcher(gate: Arc<Gate>, needle: u8) -> GateWatcher {
 
 fn single_worker_host() -> Arc<Host> {
     Arc::new(
-        Host::with_workers(None, 32 << 20, DEFAULT_TASK_SIZE, 1)
-            .unwrap_or_else(|e| panic!("Host::with_workers(1) failed: {e:?}")),
+        Host::new(HostConfig { module_cache_bytes: 32 << 20, workers: 1, ..HostConfig::default() })
+            .unwrap_or_else(|e| panic!("Host::new failed: {e:?}")),
     )
 }
 

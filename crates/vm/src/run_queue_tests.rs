@@ -15,8 +15,7 @@ use wasmos_kernel::vfs::BaseImage;
 
 use super::VmRunState;
 use crate::error::OsOutcome;
-use crate::host::Host;
-use crate::module_cache::DEFAULT_MODULE_CACHE_BYTES;
+use crate::host::{Host, HostConfig};
 use crate::os_config::{Console, OsConfig};
 
 fn encode_uleb(out: &mut Vec<u8>, mut v: u64) {
@@ -220,7 +219,7 @@ fn embedder_sigstop_on_parked_timer_child_wakes_vcpus_into_deadlock_immediately(
     base.insert_file("/bin/pid1", 0o755, pid1_wasm);
     base.insert_file("/bin/child", 0o755, child_wasm);
     let host = Arc::new(
-        Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, 1 << 30, 2)
+        Host::new(HostConfig { task_size: 1 << 30, workers: 2, ..HostConfig::default() })
             .unwrap_or_else(|e| panic!("{e}")),
     );
     let cfg = OsConfig {
@@ -320,7 +319,7 @@ fn os_run_queue_maintains_partition_invariants_under_four_thread_contention() {
     base.insert_file("/bin/pid1", 0o755, pid1_wasm);
     base.insert_file("/bin/c", 0o755, child_wasm);
     let host = Arc::new(
-        Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, 1 << 30, 2)
+        Host::new(HostConfig { task_size: 1 << 30, workers: 2, ..HostConfig::default() })
             .unwrap_or_else(|e| panic!("{e}")),
     );
     let (in_tx, in_rx) = wasmos_kernel::console::console_input();

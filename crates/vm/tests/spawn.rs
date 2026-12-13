@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use wasmos_abi::TargetHeader;
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{Host, OsConfig};
+use wasmos_vm::{Host, HostConfig, OsConfig};
 
 fn fixture(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -33,7 +33,7 @@ fn imports_fork(wasm: &[u8]) -> bool {
 #[test]
 fn a_program_that_only_spawns_has_no_fork_instrumentation() {
     let wasm = read("spawn/spawn.wasm");
-    let host = Host::new().unwrap_or_else(|e| panic!("create host: {e:?}"));
+    let host = Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("create host: {e:?}"));
     let (_, hdr) = host
         .compile(&wasm)
         .unwrap_or_else(|e| panic!("compile spawn.wasm: {e:?}"));
@@ -54,7 +54,9 @@ fn posix_spawn_system_and_popen() {
         rootfs.insert_file(path, 0o755, Arc::clone(&busybox));
     }
     rootfs.insert_file("/bin/spawn", 0o755, spawn);
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("create host: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("create host: {e:?}")),
+    );
     let os = host
         .create_os(OsConfig {
             rootfs,

@@ -20,7 +20,7 @@ use std::error::Error;
 use std::time::Instant;
 
 use wasmos_abi::image::ImageFormat;
-use wasmos_vm::Host;
+use wasmos_vm::{Host, HostConfig};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = std::env::args().nth(1).ok_or("usage: compile_time FILE")?;
@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         0
     };
     // A new Host has an empty module cache and, made this way, no disk cache.
-    let host = Host::new().map_err(|e| format!("{e:?}"))?;
+    let host = Host::new(HostConfig::default()).map_err(|e| format!("{e:?}"))?;
     let start = Instant::now();
     let (module, _) = host.compile(&bytes).map_err(|e| format!("{e:?}"))?;
     let total_ns = start.elapsed().as_nanos();

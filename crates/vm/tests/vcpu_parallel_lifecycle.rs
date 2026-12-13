@@ -15,7 +15,7 @@ use support::{
 };
 use wasmos_kernel::entropy::Entropy;
 use wasmos_vm::{
-    DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, FAULTED_EXIT_CODE, Host, OsOutcome, VmRunState,
+    FAULTED_EXIT_CODE, Host, HostConfig, OsOutcome, VmRunState,
 };
 
 /// Succeeds on the first two `AT_RANDOM` draws (PID 1 + first child) and fails with `EIO` on the
@@ -128,8 +128,8 @@ fn vcpu_overcommit_streams_pipe_and_hands_off_tty_and_timer_pollers_across_vcpus
 
     // Overcommit: 6 vCPU loops multiplexed onto a 2-thread Host worker pool (`arch` §13.1).
     let host = Arc::new(
-        Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 2)
-            .unwrap_or_else(|e| panic!("Host::with_workers: {e}")),
+        Host::new(HostConfig { workers: 2, ..HostConfig::default() })
+            .unwrap_or_else(|e| panic!("Host::new: {e}")),
     );
     let mut base = BaseImage::new();
     base.insert_file("/bin/pid1", 0o755, pid1_wasm);
@@ -179,7 +179,7 @@ fn vcpu_overcommit_streams_pipe_and_hands_off_tty_and_timer_pollers_across_vcpus
 
 #[test]
 fn zero_workers_or_vcpus_fail_and_abort_or_kernel_bug_tears_down_all_vcpus_synchronously() {
-    let bad_host = Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 0);
+    let bad_host = Host::new(HostConfig { workers: 0, ..HostConfig::default() });
     assert!(matches!(
         bad_host,
         Err(KernelError::InvalidConfig(_))
@@ -216,7 +216,7 @@ fn zero_workers_or_vcpus_fail_and_abort_or_kernel_bug_tears_down_all_vcpus_synch
     let parent_wasm = parent.finish();
 
     let host = Arc::new(
-        Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 4)
+        Host::new(HostConfig { workers: 4, ..HostConfig::default() })
             .unwrap_or_else(|e| panic!("{e}")),
     );
     let (_in_tx, in_rx) = wasmos_vm::console_input();

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use wasmos_abi::{kernel_block, TargetHeader, EXPORT_SIGNAL_POLL};
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{Host, KernelError, OsConfig};
+use wasmos_vm::{Host, HostConfig, KernelError, OsConfig};
 use wasmtime::{Caller, Engine, FiberStep, Func, Linker, Memory, MemoryTypeBuilder, Module, Store};
 
 use wasm_builders::{
@@ -240,7 +240,9 @@ fn no_safepoint_poll_runs_during_fork_unwind_or_rewind() -> TestResult {
         memory_max: 64 << 20,
         ..OsConfig::default()
     };
-    let host = Arc::new(Host::new().map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?);
+    let host = Arc::new(
+        Host::new(HostConfig::default()).map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?,
+    );
     let (out, budget) = run_async(async {
         let handle = host.create_os(cfg)?.start().await?;
         let budget = Arc::clone(handle.budget());

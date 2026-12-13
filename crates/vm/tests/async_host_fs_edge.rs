@@ -11,9 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use wasmos_abi::DEFAULT_TASK_SIZE;
 use wasmos_kernel::vfs::{HostOp, HostProbe};
-use wasmos_vm::Host;
+use wasmos_vm::{Host, HostConfig};
 
 use support::{
     Arg, BaseImage, Console, Mount, OsConfig, WasmProg, linux, push_sleb, push_uleb,
@@ -100,8 +99,8 @@ async fn boot_pid1_shebang_from_bind_mount_runs_host_lookups_and_reads_off_calle
     host_fs.put("boot.sh", b"#!/mnt/boot_app\n", 0o755);
     host_fs.put("boot_app", &app.finish(), 0o755);
     let host = Arc::new(
-        Host::with_workers(None, 32 << 20, DEFAULT_TASK_SIZE, 2)
-            .unwrap_or_else(|e| panic!("Host::with_workers failed: {e:?}")),
+        Host::new(HostConfig { module_cache_bytes: 32 << 20, workers: 2, ..HostConfig::default() })
+            .unwrap_or_else(|e| panic!("Host::new failed: {e:?}")),
     );
     let cfg = make_cfg(BaseImage::new(), "/mnt/boot.sh", 2, &host_fs, Console::default());
 
@@ -217,8 +216,8 @@ async fn sibling_thread_dup3_to_pipe_during_host_fs_read_completes_without_deadl
     base.insert_file("/bin/app", 0o755, p.finish());
 
     let host = Arc::new(
-        Host::with_workers(None, 32 << 20, DEFAULT_TASK_SIZE, 1)
-            .unwrap_or_else(|e| panic!("Host::with_workers(1) failed: {e:?}")),
+        Host::new(HostConfig { module_cache_bytes: 32 << 20, workers: 1, ..HostConfig::default() })
+            .unwrap_or_else(|e| panic!("Host::new failed: {e:?}")),
     );
     let (in_tx, in_rx) = wasmos_vm::console_input();
     let (out_tx, mut out_rx) = wasmos_vm::console_output();
@@ -360,8 +359,8 @@ async fn concurrent_o_append_processes_on_real_host_dir_preserve_all_writes_and_
     base.insert_file("/bin/writer", 0o755, writer.finish());
 
     let host = Arc::new(
-        Host::with_workers(None, 32 << 20, DEFAULT_TASK_SIZE, 4)
-            .unwrap_or_else(|e| panic!("Host::with_workers(4) failed: {e:?}")),
+        Host::new(HostConfig { module_cache_bytes: 32 << 20, workers: 4, ..HostConfig::default() })
+            .unwrap_or_else(|e| panic!("Host::new failed: {e:?}")),
     );
     let cfg = OsConfig {
         rootfs: base,

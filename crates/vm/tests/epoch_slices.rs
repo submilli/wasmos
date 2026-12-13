@@ -13,9 +13,8 @@ use std::time::{Duration, Instant};
 
 use support::{Arg, BaseImage, OsConfig, WasmProg, decode_i64s, run_os, wasm_config};
 use wasmos_vm::{
-    DEFAULT_EPOCH_TICK_INTERVAL, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_SLICE_TICKS,
-    DEFAULT_TASK_SIZE, Host, HostYieldHook, KernelError, MAX_SLICE_TICKS,
-    duration_to_slice_ticks,
+    DEFAULT_EPOCH_TICK_INTERVAL, DEFAULT_SLICE_TICKS, Host, HostConfig, HostYieldHook, KernelError,
+    MAX_SLICE_TICKS, duration_to_slice_ticks,
 };
 
 /// Zero-syscall, call-free infinite tight loop: `(loop (br 0))`.
@@ -145,14 +144,12 @@ fn spinner_config(
 
 fn make_host(tick_interval: Duration, workers: usize) -> Arc<Host> {
     Arc::new(
-        Host::with_epoch_tick_interval(
-            None,
-            DEFAULT_MODULE_CACHE_BYTES,
-            DEFAULT_TASK_SIZE,
+        Host::new(HostConfig {
             workers,
-            tick_interval,
-        )
-        .unwrap_or_else(|e| panic!("Host::with_epoch_tick_interval failed: {e:?}")),
+            epoch_tick_interval: tick_interval,
+            ..HostConfig::default()
+        })
+        .unwrap_or_else(|e| panic!("Host::new failed: {e:?}")),
     )
 }
 
@@ -382,13 +379,11 @@ async fn invalid_tick_interval_and_slice_lengths_fail_with_einval() {
     assert_eq!(DEFAULT_EPOCH_TICK_INTERVAL, Duration::from_millis(2));
     assert_eq!(DEFAULT_SLICE_TICKS, 1);
 
-    match Host::with_epoch_tick_interval(
-        None,
-        DEFAULT_MODULE_CACHE_BYTES,
-        DEFAULT_TASK_SIZE,
-        2,
-        Duration::ZERO,
-    ) {
+    match Host::new(HostConfig {
+        workers: 2,
+        epoch_tick_interval: Duration::ZERO,
+        ..HostConfig::default()
+    }) {
         Err(KernelError::InvalidConfig(_)) => {}
         Ok(_) => panic!("zero tick interval must fail with EINVAL"),
         Err(other) => panic!("unexpected error for zero tick interval: {other:?}"),

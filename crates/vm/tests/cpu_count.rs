@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use support::{Arg, BaseImage, Errno, OsConfig, WasmProg, decode_i64s, strs, wasm_config};
-use wasmos_vm::{Host, KernelError, MAX_OS_VCPUS};
+use wasmos_vm::{Host, HostConfig, KernelError, MAX_OS_VCPUS};
 
 fn fixture_bin(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -56,7 +56,7 @@ fn busybox_nproc_proc_and_cgroup_report_configured_vcpus() {
     let bytes = fs::read(fixture_bin("dyncall/busybox-v2.wasm"))
         .unwrap_or_else(|e| panic!("read busybox-v2.wasm: {e}"));
     let bb_arc: Arc<[u8]> = Arc::from(bytes);
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host: {e:?}")));
+    let host = Arc::new(Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host: {e:?}")));
 
     let script = concat!(
         "echo nproc=$(nproc)\n",
@@ -102,7 +102,7 @@ fn busybox_nproc_proc_and_cgroup_report_configured_vcpus() {
 
 #[test]
 fn sched_affinity_multiword_mask_and_vcpu_upper_bound() {
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host: {e:?}")));
+    let host = Arc::new(Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host: {e:?}")));
 
     // Build a raw ABI v2 module that queries and sets affinity for a 65-vCPU OS.
     let mut p = WasmProg::new();

@@ -8,9 +8,7 @@ use std::sync::Arc;
 
 use wasmos_kernel::tty::WinSize;
 use wasmos_oci::{ImageStore, OciRuntimeConfig};
-use wasmos_vm::{
-    host_mapping_shortfall, Host, OsConfig, OsOutcome, TokioHostNet, DEFAULT_MODULE_CACHE_BYTES,
-};
+use wasmos_vm::{host_mapping_shortfall, Host, HostConfig, OsConfig, OsOutcome, TokioHostNet};
 
 use crate::args::{
     format_size, merge_env, parse_bind_mount, parse_cpus, parse_memory_bytes, parse_oom_policy,
@@ -113,8 +111,12 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
 
     let cache_dir = resolve_cache_dir(args.cache_dir.as_deref(), args.no_cache);
     let host = Arc::new(
-        Host::with_task_size(cache_dir.as_deref(), DEFAULT_MODULE_CACHE_BYTES, task_size)
-            .map_err(|e| e.to_string())?,
+        Host::new(HostConfig {
+            cache_dir: cache_dir.as_deref(),
+            task_size,
+            ..HostConfig::default()
+        })
+        .map_err(|e| e.to_string())?,
     );
     if let Some(short) = host_mapping_shortfall(mem_limit, args.max_vmas) {
         let _ = writeln!(

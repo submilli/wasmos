@@ -17,7 +17,7 @@ use std::time::Duration;
 use support::{
     Arg, BaseImage, LeakCheck, OsConfig, WasmProg, decode_i64s, linux, start_os, strs, test_runtime,
 };
-use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, Host, OsOutcome};
+use wasmos_vm::{Host, HostConfig, OsOutcome};
 
 const TASK_SIZE_1GIB: u64 = 1_u64 << 30;
 const BLOCK_LEN: usize = 4096;
@@ -307,14 +307,13 @@ fn run_pipeline_matrix(vcpus: usize, workers: usize) {
     let seeds: [u8; PIPELINES] = [0x13, 0x7B, 0xA5, 0xE2];
 
     let host = Arc::new(
-        Host::with_epoch_tick_interval(
-            None,
-            DEFAULT_MODULE_CACHE_BYTES,
-            TASK_SIZE_1GIB,
+        Host::new(HostConfig {
+            task_size: TASK_SIZE_1GIB,
             workers,
-            Duration::from_millis(1),
-        )
-        .unwrap_or_else(|e| panic!("Host::with_epoch_tick_interval: {e}")),
+            epoch_tick_interval: Duration::from_millis(1),
+            ..HostConfig::default()
+        })
+        .unwrap_or_else(|e| panic!("Host::new: {e}")),
     );
     let mut base = BaseImage::new();
     base.insert_file("/bin/sup", 0o755, build_pipeline_supervisor_wasm(PIPELINES));
@@ -412,13 +411,12 @@ fn busybox_parallel_four_stage_shell_pipelines_on_four_vcpus() {
     let busybox = fs::read(fixture_bin("dyncall/busybox-v2.wasm"))
         .unwrap_or_else(|e| panic!("read busybox-v2.wasm: {e}"));
     let host = Arc::new(
-        Host::with_epoch_tick_interval(
-            None,
-            DEFAULT_MODULE_CACHE_BYTES,
-            TASK_SIZE_1GIB,
-            4,
-            Duration::from_millis(1),
-        )
+        Host::new(HostConfig {
+            task_size: TASK_SIZE_1GIB,
+            workers: 4,
+            epoch_tick_interval: Duration::from_millis(1),
+            ..HostConfig::default()
+        })
         .unwrap_or_else(|e| panic!("Host: {e}")),
     );
     let busybox: Arc<[u8]> = Arc::from(busybox);

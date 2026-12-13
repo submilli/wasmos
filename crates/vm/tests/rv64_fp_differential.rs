@@ -15,7 +15,7 @@ use wasmos_rv64::{run, Bus, BusFault, Cpu, Event};
 use std::sync::Arc;
 
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{Host, OsConfig};
+use wasmos_vm::{Host, HostConfig, OsConfig};
 
 /// The image's memory, all of it readable, writable and executable.
 struct Ram {
@@ -97,7 +97,9 @@ fn interpret(code: &[u32], table: &[u8], records: usize) -> Vec<u8> {
 
 /// Translates the image and runs it under the kernel; returns its stdout.
 fn translate_and_run(image: &[u8]) -> Vec<u8> {
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("create host: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("create host: {e:?}")),
+    );
     let mut rootfs = BaseImage::new();
     rootfs.insert_file("/bin/fp", 0o755, image.to_vec());
     let config = OsConfig {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use wasmos_kernel::dylink::has_dylink_section;
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{Host, OsConfig};
+use wasmos_vm::{Host, HostConfig, OsConfig};
 
 use wasm_builders::{
     passive_data, push_dylink0_section, push_section, push_sleb, push_str, push_target_v2_section,
@@ -230,7 +230,7 @@ fn executes_v2_dynamic_pie_shared_library_and_dlopen() {
     assert!(rt.is_ok());
     let Ok(rt) = rt else { return };
 
-    let host_res = Host::new();
+    let host_res = Host::new(HostConfig::default());
     assert!(host_res.is_ok());
     let Ok(host) = host_res else { return };
     let host = Arc::new(host);

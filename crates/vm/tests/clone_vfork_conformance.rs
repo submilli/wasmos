@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use wasmos_abi::TargetHeader;
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{Host, OsConfig};
+use wasmos_vm::{Host, HostConfig, OsConfig};
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kernel/tests/fixtures")
@@ -26,7 +26,9 @@ fn clone_vfork_fixture_exercises_all_four_fork_imports_and_matches_expected() {
     let expected = fs::read_to_string(dir.join("fork_exec/clone_vfork.expected"))
         .unwrap_or_else(|e| panic!("read clone_vfork.expected: {e}"));
 
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host::new: {e:?}")),
+    );
     let (module, hdr) = host
         .compile(&wasm)
         .unwrap_or_else(|e| panic!("compile clone_vfork.wasm: {e:?}"));

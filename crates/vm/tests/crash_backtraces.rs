@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 use wasmos_abi::signal::{SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV};
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{CrashReason, Host, KernelError, OsConfig, RunOutput};
+use wasmos_vm::{CrashReason, Host, HostConfig, KernelError, OsConfig, RunOutput};
 
 use dwarf::{
     DwarfSubprogramSpec, append_dwarf_v4_sections, find_defined_func_code_ranges, push_name_section,
@@ -127,7 +127,7 @@ fn dwarf_crash_backtrace_demangles_inlines_and_survives_cwasm_disk_cache() {
     // Pass 2: Fresh Host hits zero-copy `.cwasm` mmap cache and still resolves DWARF.
     for (pass, expect_hits) in [(1_u8, 0_usize), (2_u8, 1_usize)] {
         let host = Arc::new(
-            Host::with_cache_dir(Some(&cache_dir))
+            Host::new(HostConfig { cache_dir: Some(&cache_dir), ..HostConfig::default() })
                 .unwrap_or_else(|e| panic!("pass {pass} Host: {e:?}")),
         );
         let out = run_os(&host, command(&wasm, "/bin/dwarf_crasher"))
@@ -184,7 +184,9 @@ fn dwarf_crash_backtrace_demangles_inlines_and_survives_cwasm_disk_cache() {
 
 #[test]
 fn captures_crash_reports_for_sigabrt_tkill_sigill_sigfpe_sigbus_and_cross_dso() {
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host::new: {e:?}")),
+    );
 
     // 1. Self-raised SIGABRT via SYS_tkill (same path as musl `abort()`).
     let mut abrt = WasmMod {
@@ -367,7 +369,9 @@ fn child_crash_under_busybox_records_crash_report_while_os_continues() {
     base.insert_file("/bin/sh", 0o755, busybox);
     base.insert_file("/bin/dwarf_crasher", 0o755, build_dwarf_crasher_module());
 
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host::new: {e:?}")),
+    );
     let cfg = OsConfig {
         rootfs: base,
         argv: vec!["/bin/sh".into(), "-c".into(), "/bin/dwarf_crasher; echo status=$?".into()],

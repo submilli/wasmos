@@ -15,7 +15,7 @@ use support::{
     Arg, BaseImage, LeakCheck, OsConfig, WasmProg, decode_i64s, linux, push_sleb, push_uleb,
     start_os, strs, test_runtime,
 };
-use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, Host};
+use wasmos_vm::{Host, HostConfig};
 
 const THREAD_FLAGS: u64 = linux::CLONE_VM
     | linux::CLONE_FS
@@ -363,8 +363,8 @@ fn multi_vcpu_multi_process_atomics_and_futex_mutex_stress() {
     base.insert_file("/bin/atomics_worker", 0o755, build_atomics_stress_binary(6, 2000));
 
     let host = Arc::new(
-        Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 4)
-            .unwrap_or_else(|e| panic!("Host::with_workers: {e}")),
+        Host::new(HostConfig { workers: 4, ..HostConfig::default() })
+            .unwrap_or_else(|e| panic!("Host::new: {e}")),
     );
     let cfg = OsConfig {
         rootfs: base,

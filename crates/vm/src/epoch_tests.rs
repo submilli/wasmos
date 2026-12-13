@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use wasmos_abi::{DEFAULT_TASK_SIZE, PAGE_SIZE};
+use wasmos_abi::PAGE_SIZE;
 use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::sched::ProcRunState;
 use wasmos_kernel::signal::{KSigAction, SIGUSR1, SignalActions};
@@ -19,10 +19,9 @@ use super::{
     validate_slice_ticks,
 };
 use crate::error::KernelError;
-use crate::host::Host;
+use crate::host::{Host, HostConfig};
 use crate::linker::{host_slice_expired, host_yield_if_expired, host_yield_now};
 use crate::memory::{allocate_image_memory, init_kernel_block_at};
-use crate::module_cache::DEFAULT_MODULE_CACHE_BYTES;
 use crate::os::Os;
 use crate::os_config::OsConfig;
 use crate::process_vm::{ProcessVm, ProcessVmParts, instantiate_in_store, new_process_store};
@@ -30,8 +29,12 @@ use crate::state::DEFAULT_PROCESS_STORE_LIMITS;
 
 fn make_test_host(tick_interval: Duration) -> Arc<Host> {
     Arc::new(
-        Host::with_epoch_tick_interval(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 2, tick_interval)
-            .unwrap_or_else(|e| panic!("Host::with_epoch_tick_interval failed: {e:?}")),
+        Host::new(HostConfig {
+            workers: 2,
+            epoch_tick_interval: tick_interval,
+            ..HostConfig::default()
+        })
+        .unwrap_or_else(|e| panic!("Host::new failed: {e:?}")),
     )
 }
 

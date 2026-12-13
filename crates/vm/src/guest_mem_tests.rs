@@ -18,8 +18,7 @@ use super::{GuestView, ProcMem};
 #[cfg(unix)]
 use crate::dyncall::GuestBus;
 use crate::memory::allocate_process_memory;
-use crate::host::Host;
-use crate::module_cache::DEFAULT_MODULE_CACHE_BYTES;
+use crate::host::{Host, HostConfig};
 use crate::os::Os;
 use crate::os_config::OsConfig;
 use crate::process_vm::new_process_store;
@@ -28,7 +27,7 @@ use crate::state::StoreData;
 const PAGE: u64 = PAGE_SIZE;
 
 fn test_os() -> Arc<Os> {
-    let host = Host::with_task_size(None, DEFAULT_MODULE_CACHE_BYTES, 32 << 20)
+    let host = Host::new(HostConfig { task_size: 32 << 20, ..HostConfig::default() })
         .unwrap_or_else(|e| panic!("Host: {e:?}"));
     let config = OsConfig { memory_max: 64 << 20, ..OsConfig::default() };
     Arc::new(Arc::new(host).create_os(config).unwrap_or_else(|e| panic!("create_os: {e:?}")))

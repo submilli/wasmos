@@ -19,7 +19,7 @@ use support::{
 };
 use wasmos_abi::signal::{SA_SIGINFO, SigFrame};
 use wasmos_abi::wire::{KSigAction, Timespec};
-use wasmos_vm::{DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, Host};
+use wasmos_vm::{Host, HostConfig};
 
 const SIGCANCEL: i32 = 33;
 
@@ -109,8 +109,8 @@ fn emit_wait_while_eq(p: &mut WasmProg, addr: i64, expected: i32) {
 
 fn run_base_on_4vcpus(base: BaseImage, argv0: &str) -> support::RunOutput {
     let host = Arc::new(
-        Host::with_workers(None, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, 4)
-            .unwrap_or_else(|e| panic!("Host::with_workers: {e}")),
+        Host::new(HostConfig { workers: 4, ..HostConfig::default() })
+            .unwrap_or_else(|e| panic!("Host::new: {e}")),
     );
     let cfg = OsConfig {
         rootfs: base,

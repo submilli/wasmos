@@ -10,7 +10,7 @@ use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::fd::PipeRingBuf;
 use wasmos_kernel::vfs::BaseImage;
 use wasmos_vm::Mount;
-use wasmos_vm::{Console, Host, Os, OsConfig};
+use wasmos_vm::{Console, Host, HostConfig, Os, OsConfig};
 
 use wasm_builders::{fixture_bin, run_async};
 
@@ -29,7 +29,7 @@ fn root_with(path: &str, bytes: &[u8]) -> BaseImage {
 
 /// A new Host, or `None` (after a failed assertion) when it cannot be made.
 fn new_host() -> Option<Arc<Host>> {
-    let host = Host::new();
+    let host = Host::new(HostConfig::default());
     assert!(host.is_ok(), "Host::new: {:?}", host.as_ref().err());
     host.ok().map(Arc::new)
 }

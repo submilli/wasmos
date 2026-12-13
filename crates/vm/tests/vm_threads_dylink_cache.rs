@@ -8,7 +8,7 @@ use std::sync::Arc;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::entropy::{DeterministicEntropy, Entropy};
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{Host, KernelError, OsConfig, RunOutput};
+use wasmos_vm::{Host, HostConfig, KernelError, OsConfig, RunOutput};
 
 use wasm_builders::{op_call, op_i32, op_i64, op_mem, run_async, WasmMod};
 
@@ -34,7 +34,7 @@ fn run_exe(
 
 /// A new Host with the default configuration and no disk cache.
 fn new_host() -> Arc<Host> {
-    Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")))
+    Arc::new(Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host::new: {e:?}")))
 }
 
 fn build_preemptive_thread_test_wasm() -> Vec<u8> {
@@ -188,8 +188,8 @@ fn persists_compiled_modules_in_on_disk_cache_across_instances() {
 
     // 1. Cold engine: compiles module and populates on-disk cache.
     {
-        let host = Host::with_cache_dir(Some(&cache_dir));
-        assert!(host.is_ok(), "cold Host::with_cache_dir failed: {:?}", host.err());
+        let host = Host::new(HostConfig { cache_dir: Some(&cache_dir), ..HostConfig::default() });
+        assert!(host.is_ok(), "cold Host::new failed: {:?}", host.err());
         let Ok(host) = host else { return };
         let host = Arc::new(host);
         let (res, _budget) = run_exe(&host, &wasm, "/bin/thread_test", None);
@@ -207,8 +207,8 @@ fn persists_compiled_modules_in_on_disk_cache_across_instances() {
 
     // 2. Warm engine in a brand-new `Host`: hits on-disk cache.
     {
-        let host = Host::with_cache_dir(Some(&cache_dir));
-        assert!(host.is_ok(), "warm Host::with_cache_dir failed: {:?}", host.err());
+        let host = Host::new(HostConfig { cache_dir: Some(&cache_dir), ..HostConfig::default() });
+        assert!(host.is_ok(), "warm Host::new failed: {:?}", host.err());
         let Ok(host) = host else { return };
         let host = Arc::new(host);
         let (res, _budget) = run_exe(&host, &wasm, "/bin/thread_test", None);

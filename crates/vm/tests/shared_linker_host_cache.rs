@@ -12,7 +12,7 @@ use support::{Arg, OsConfig, WasmProg, decode_i64s, run_os, wasm_config};
 use wasm_builders::{WasmMod, op_call, op_i32, op_i64};
 use wasmos_abi::Errno;
 use wasmos_kernel::signal::SIGSEGV;
-use wasmos_vm::{GuestFault, Host, KernelError, Os, OsHandle};
+use wasmos_vm::{GuestFault, Host, HostConfig, KernelError, Os, OsHandle};
 use wasmtime::Module;
 
 /// An OS of 64 MiB whose command is `wasm`, installed at `name`.
@@ -90,7 +90,9 @@ fn host_and_os_are_send_and_sync() {
 
 #[test]
 fn two_oses_on_one_host_share_compiled_module_and_immutable_linker() {
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host::new: {e:?}")),
+    );
     let wasm = build_tagged_echo_wasm(42);
     let os1 = host
         .create_os(config(&wasm, "/bin/echo42"))
@@ -152,7 +154,8 @@ fn host_module_cache_evicts_lru_entries_under_tight_byte_budget() {
     let wasm_c = build_tagged_echo_wasm(303);
 
     // Measure the exact compiled footprint of one module on this host architecture.
-    let probe = Host::new().unwrap_or_else(|e| panic!("probe Host::new: {e:?}"));
+    let probe =
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("probe Host::new: {e:?}"));
     let _ = probe
         .compile(&wasm_a)
         .unwrap_or_else(|e| panic!("probe compile: {e:?}"));
@@ -162,8 +165,8 @@ fn host_module_cache_evicts_lru_entries_under_tight_byte_budget() {
     // Size the Host module cache to fit exactly two modules.
     let budget_bytes = one_entry_bytes.saturating_mul(2);
     let host = Arc::new(
-        Host::with_options(None, budget_bytes)
-            .unwrap_or_else(|e| panic!("Host::with_options: {e:?}")),
+        Host::new(HostConfig { module_cache_bytes: budget_bytes, ..HostConfig::default() })
+            .unwrap_or_else(|e| panic!("Host::new: {e:?}")),
     );
 
     let (mod_a1, _) = host
@@ -228,7 +231,9 @@ fn host_module_cache_evicts_lru_entries_under_tight_byte_budget() {
 
 #[test]
 fn explicit_static_imports_resolve_dyncall_imports_and_reject_unknown_imports() {
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host::new: {e:?}")),
+    );
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -273,7 +278,9 @@ fn explicit_static_imports_resolve_dyncall_imports_and_reject_unknown_imports() 
 
 #[test]
 fn concurrent_oses_share_immutable_linker_and_module_cache_across_threads() {
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host::new: {e:?}")),
+    );
     let wasm = Arc::new(build_tagged_echo_wasm(777));
 
     // Also include a static module performing `SYS_write` so syscalls execute concurrently.

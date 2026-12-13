@@ -13,7 +13,7 @@ use support::{
     Arg, BaseImage, Console, Host, OsConfig, PAGE_SIZE, TargetHeader, WasmProg,
     kernel_block, linux, new_host, push_uleb, run_os, start_os, strs, test_runtime, wasm_config,
 };
-use wasmos_vm::{AddressSpaceStats, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, Os};
+use wasmos_vm::{AddressSpaceStats, DEFAULT_TASK_SIZE, HostConfig, Os};
 
 const INIT_PAGES: u64 = 16;
 const MMAP_PAGES: u64 = 64;
@@ -222,8 +222,8 @@ fn every_process_memory_is_a_hostmem_reservation_of_the_default_task_size() {
 #[test]
 fn the_reservation_follows_a_configured_task_size() {
     let task_size = 1_u64 << 30;
-    let host = Host::with_task_size(None, DEFAULT_MODULE_CACHE_BYTES, task_size)
-        .unwrap_or_else(|e| panic!("Host::with_task_size: {e:?}"));
+    let host = Host::new(HostConfig { task_size, ..HostConfig::default() })
+        .unwrap_or_else(|e| panic!("Host::new: {e:?}"));
     run_scenario(Arc::new(host), task_size);
 }
 

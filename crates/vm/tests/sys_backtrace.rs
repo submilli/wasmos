@@ -14,7 +14,7 @@ use wasmos_abi::backtrace::{
 use std::sync::Arc;
 
 use wasmos_kernel::vfs::BaseImage;
-use wasmos_vm::{Host, OsConfig};
+use wasmos_vm::{Host, HostConfig, OsConfig};
 
 use dwarf::{
     DwarfSubprogramSpec, append_dwarf_v4_sections, find_defined_func_code_ranges, push_name_section,
@@ -169,7 +169,9 @@ fn guest_sys_backtrace_and_symbolize_capture_live_dwarf_frames() {
         ],
     );
 
-    let host = Arc::new(Host::new().unwrap_or_else(|e| panic!("Host::new: {e:?}")));
+    let host = Arc::new(
+        Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host::new: {e:?}")),
+    );
     let mut rootfs = BaseImage::new();
     rootfs.insert_file("/bin/bt_guest", 0o755, wasm);
     let os = host
