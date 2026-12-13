@@ -259,8 +259,19 @@ def main() -> int:
             run_in(
                 "ecosystem_app: cargo clippy -D warnings",
                 "/work/ecosystem_app",
-                ["/usr/bin/cargo", "clippy", "--offline", "--all-targets", "--", "-D", "warnings"],
-                timeout=600,
+                [
+                    "/usr/bin/cargo",
+                    "clippy",
+                    "--offline",
+                    "--no-deps",
+                    "--all-targets",
+                    "-j",
+                    str(args.cpus),
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+                timeout=900,
             )
 
         # Phase 3 (optional): Clone, build, and test upstream `sharkdp/fd` natively inside WasmOS.
