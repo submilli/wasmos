@@ -5,6 +5,7 @@
 
 #![allow(dead_code, unused_imports, clippy::panic)]
 
+mod busybox;
 mod dylink_enc;
 mod fork_prog;
 mod passive_data;
@@ -14,6 +15,7 @@ mod wasm_enc;
 
 use std::sync::Arc;
 
+pub use busybox::{PATIENCE, Tenant, busybox, busybox_config, busybox_root};
 pub use dylink_enc::DynMod;
 pub use passive_data::passive_data;
 pub use os_slot::OsSlot;

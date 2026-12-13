@@ -6,31 +6,15 @@
 
 mod support;
 
-use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use support::{
-    BaseImage, Console, OsConfig, OsState, WasmProg, new_host, start_os, strs, test_runtime,
-    wasm_config,
+    Console, OsConfig, OsState, WasmProg, busybox, busybox_root, new_host, start_os, strs,
+    test_runtime, wasm_config,
 };
 use wasmos_vm::{OsInfo, console_input};
 
 const MEMORY_MAX: u64 = 64 << 20;
-
-fn busybox() -> Arc<[u8]> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../kernel/tests/fixtures/dyncall/busybox-v2.wasm");
-    Arc::from(fs::read(path).unwrap_or_else(|e| panic!("read busybox-v2.wasm: {e}")))
-}
-
-/// A root with busybox as `/bin/busybox` and `/bin/sh`.
-fn busybox_root(busybox: &Arc<[u8]>) -> BaseImage {
-    let mut root = BaseImage::new();
-    root.insert_file("/bin/busybox", 0o755, Arc::clone(busybox));
-    root.insert_symlink("/bin/sh", "/bin/busybox");
-    root
-}
 
 #[test]
 fn two_running_oses_share_one_compiled_busybox() {

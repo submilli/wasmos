@@ -1342,12 +1342,13 @@ One host process can run many OSes. Each costs its kernel state plus its process
 
 A Host is made from one `HostConfig` (`Host::new`): the address-space size, the workers, the epoch tick, the fiber stack size, the in-memory module cache's byte budget and the disk cache's directory. It keeps a registry of its OSes (`crates/vm/src/os_registry.rs`). `create_os` gives each `Os` an `OsId` that the Host never gives again, and the OS is listed (`Host::oses`, `Host::os_info`) with its state, vCPUs, memory limit and what its budget charges until the `Os` itself is dropped, after its kernel state is gone: an OS that has ended is listed while something still holds it, because it still holds memory. An entry does not keep its OS alive, and listing takes no kernel lock. Two OSes that run the same executable run one compiled copy of it ([3.4](#34-instantiation); `crates/vm/tests/host_registry.rs`).
 
-If the vCPUs of all OSes outnumber the workers, the worker pool multiplexes the vCPU loops, as a hypervisor overcommits physical CPUs.
+If the vCPUs of all OSes outnumber the workers, the worker pool multiplexes the vCPU loops, as a hypervisor overcommits physical CPUs. An OS that is killed, shut down or dropped while every worker is busy ends without holding up the others, and the Host is left with nothing of it (`crates/vm/tests/multi_os_teardown.rs`).
 
 ### 13.2 Isolation and trust
 
 - OSes in one host process share an address space. What separates them is Wasmtime's sandbox and the kernel's correctness. There is no hardware or process boundary between them, and Wasmtime's Spectre mitigations do not claim to cover mutually hostile tenants.
 - **One host process is one trust domain.** Run OSes for the same tenant together. For mutually untrusting tenants, run a host process per tenant.
+- Within one host process, each OS has its own filesystem, processes and PIDs, signals, host name, network namespace (the same port can be bound in every OS), memory budget and `pids.max`; one OS reaching its memory limit or task limit changes nothing for the others (`crates/vm/tests/multi_os_isolation.rs`).
 
 ### 13.3 Failure containment
 

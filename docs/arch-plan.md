@@ -216,7 +216,7 @@ Last updated: 2026-12-13. This is the only place status is recorded.
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
 | M8-01 | The Host object | M | Opus 5.5 | M7-01 | `done` |
-| M8-02 | Multi-OS tests | M | Opus 5.5 | M8-01 | `ready` |
+| M8-02 | Multi-OS tests | M | Opus 5.5 | M8-01 | `done` |
 | M8-03 | Failure containment | M | Fable 5.2 | M8-01 | `ready` |
 | M8-04 | Admission and host limits | M | Opus 5.5 | M8-01 | `ready` |
 | M8-05 | The `oci` crate | L | Opus 5.5 | M1-04 | `ready` |
@@ -1901,6 +1901,14 @@ Repo: K · Depends: M7-01 · Model: Opus 5.5
 Repo: K · Depends: M8-01 · Model: Opus 5.5
 - **Do:** Many OSes with several vCPUs each in one process: isolation of namespaces and budgets, teardown under load.
 - **Done when:** the tests run in CI.
+- **Outcome (2026-12-13):**
+  - **Where:** two test files in `crates/vm/tests/`, run by CI's `cargo test --workspace --all-targets`, and a shared helper, `support/busybox.rs`: the busybox fixture, a root that links its applets into `/bin`, and a `Tenant`, a started OS whose console input and standard output are streams the test holds. Each shell prints `ready` once it has set up what is its own and waits on its console, so the test checks every OS while all of them exist, then lets them go on. `host_registry.rs` uses the same helper instead of its own copy.
+  - **Namespaces (`multi_os_isolation.rs`):** four OSes of two to four vCPUs on one Host, each with its own host name and a file `/etc/tenant` in its root. Each writes `/tmp/mark`, starts its own number of sleepers, and runs a server on TCP port 7000 of its loopback that answers with its name: the same port in all four at once. The first OS then runs `kill -9 -1` and ends before the others go on. Each OS reports its host name and `uname -n`, PID 1 for its shell, its own `nproc`, only its own file in `/tmp` and its own `/etc/tenant`, its own count of sleepers (none in the first, the others' untouched), and its own server's answer. Busybox is compiled once for all four.
+  - **Budgets (`multi_os_isolation.rs`):** four OSes at once. One grows a shell variable past its 48 MiB limit and ends `OomKilled`; one has a `pids.max` of six, so its fifth sleeper's fork is refused; the other two start all eight sleepers. Each has a `MemoryBudget` of its own, no OS but the first counts an OOM, and every OS but the first exits 0 with the expected counts.
+  - **Teardown under load (`multi_os_teardown.rs`):** OSes of three vCPUs whose shells keep every vCPU in a loop, on a Host of four workers, so the pool multiplexes more vCPUs than it has. Of six, one is killed (`Shutdown`), one is shut down with a grace period (`SIGTERM` ends its shell: `Signaled(15)`) and one has its handle dropped, while all are busy. Each is released (no `Os` left, nothing charged to its budget), the registry lists only the other three, still running with all their vCPUs active, and those then answer their console and exit 0. A second test runs three waves of six such OSes, kills every third in each wave and lets the others answer, in reverse order of start: after each wave the Host has no OS and no address space left, and busybox was compiled once for all eighteen.
+  - **Found on the way:** a busybox process is charged about 5.5 MiB, its shell about 8.3 MiB, which M8-04's per-OS estimate can start from; busybox `sh` exits 2 when the fork of a `&` job is refused, so the test forks its sleepers in a subshell.
+  - **Left out:** the new files are not in the ThreadSanitizer job's list of multi-vCPU suites; they run there only if added.
+  - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings`, and the same for `crates/wpkg` and `fuzz`; `cargo test --workspace --all-targets` with the `wpkg` and `fuzz` tests (1,347 passed, 0 failed, 4 ignored); `scripts/check-fixtures.py` (56); `tests/conformance/runner.py` (45 passed, 0 failed). The four new tests take about 5 s per file here and passed 16 times out of 16, with the two files run at the same time.
 
 ### M8-03 · Failure containment `M`
 Repo: K · Depends: M8-01 · Model: Fable 5.2
