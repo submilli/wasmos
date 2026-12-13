@@ -331,7 +331,11 @@ impl HostTcpSocket {
                             if let Ok(mut c) = inner.cached_ready.lock() {
                                 *c |= POLLIN | EPOLLRDHUP;
                             }
-                        } else if !peek {
+                        } else if !peek
+                            && self
+                                .wq
+                                .has_epoll_interest(POLLIN | EPOLLRDNORM | EPOLLRDHUP | POLLPRI)
+                        {
                             let mut probe = [0_u8; 1];
                             match inner.stream.try_read(&mut probe, true) {
                                 Ok(0) => {

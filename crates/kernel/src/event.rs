@@ -182,6 +182,16 @@ impl WaitQueue {
             .map_or(0, |g| g.thread_waiters.len())
     }
 
+    /// Returns `true` if any `epoll` instance is subscribed to this [`WaitQueue`] with an
+    /// interest mask intersecting `mask`.
+    #[must_use]
+    pub fn has_epoll_interest(&self, mask: u32) -> bool {
+        self.shared
+            .inner
+            .lock()
+            .is_ok_and(|g| g.epoll_waiters.iter().any(|w| (w.mask & mask) != 0))
+    }
+
     /// Returns `true` if any direct thread waiter (or thread waiting on a subscribed `epoll`)
     /// satisfies `pred`, without scanning global thread tables.
     pub fn any_waiter(&self, pred: impl Fn(i32) -> bool) -> bool {
