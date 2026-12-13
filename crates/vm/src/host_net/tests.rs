@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{AF_INET, EPOLLRDHUP, POLLIN, SOCK_NONBLOCK, SOCK_STREAM};
 use wasmos_kernel::budget::MemoryBudget;
-use wasmos_kernel::event::EpollInstance;
+use wasmos_kernel::event::{EpollInstance, WaitQueue};
 use wasmos_kernel::net::{
     GuestSockAddr, HostInterest, HostNet, NetNamespace, NetPolicy, NetSubsystem, NetWakeQueue,
     NetworkConfig,
@@ -145,7 +145,7 @@ async fn host_tcp_short_read_rearms_read_interest_for_subsequent_peer_eof() {
     // Subscribe an epoll watcher (as Tokio/mio does with EPOLLET), arm read interest, receive a
     // short chunk (< buffer size), and drain it without calling `poll_socket` or issuing a
     // follow-up `WouldBlock` read.
-    let ep = EpollInstance::new(1);
+    let ep = EpollInstance::with_wq(1, WaitQueue::new());
     let sock_wq = net.socket_wq(sid).unwrap_or_else(|| panic!("socket_wq missing"));
     sock_wq.subscribe_epoll(1, (3, 1), POLLIN | EPOLLRDHUP, Arc::clone(&ep.ready_state), ep.wq.clone());
     net.arm_socket_interest(sid, POLLIN | EPOLLRDHUP);
