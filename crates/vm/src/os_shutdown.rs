@@ -75,7 +75,7 @@ impl Os {
             self.kill();
             return;
         }
-        if !self.shutdown.request(grace) {
+        if !self.life.shutdown.request(grace) {
             return;
         }
         // A main process that is gone needs no signal; a poisoned kernel lock is a fault the
@@ -105,7 +105,7 @@ pub(crate) async fn until_ended(
     tokio::select! {
         biased;
         ran = &mut loops => return ran,
-        () = os.shutdown.expired() => os.kill(),
+        () = os.life.shutdown.expired() => os.kill(),
     }
     loops.await
 }

@@ -1,5 +1,6 @@
 //! Host-level shared runtime (`Engine`, worker pool, immutable `Linker`, LRU `ModuleCache`,
-//! epoch ticker) (`docs/arch.md` §1, §3.2, §3.4, §4.2, §13.1; `docs/arch-plan.md` M1-07, M2-03).
+//! epoch ticker, OS registry) (`docs/arch.md` §1, §3.2, §3.4, §4.2, §13.1; `docs/arch-plan.md`
+//! M1-07, M2-03, M8-01).
 //!
 //! Upholds `docs/arch.md` §3.4 & §4.2:
 //! - One immutable [`Linker`] holding host syscall functions is constructed once at [`Host`]
@@ -37,6 +38,7 @@ pub use crate::host_config::{
 use crate::host_config::{max_wasm_stack_for_fiber, validate_host_config};
 use crate::linker::build_shared_linker;
 use crate::module_cache::{ModuleCache, ModuleCacheStats};
+use crate::os_registry::{OsId, OsInfo, OsRegistry};
 use crate::rv64_tier::RegionModules;
 use crate::state::StoreData;
 
@@ -75,11 +77,11 @@ pub(crate) fn is_in_host_worker() -> bool {
 }
 
 /// Process-wide host runtime shared across every [`crate::Os`] (`docs/arch.md` §1, §3.2, §3.4,
-/// §4.2).
+/// §4.2, §13.1).
 ///
 /// Owns the Wasmtime [`Engine`], the multi-threaded Tokio worker pool, the single immutable
 /// host-function [`Linker`], the byte-budgeted LRU [`ModuleCache`], the optional uncompressed
-/// `.cwasm` disk cache, and the epoch ticker thread.
+/// `.cwasm` disk cache, the epoch ticker thread, and the registry of its OSes ([`Self::oses`]).
 pub struct Host {
     engine: Engine,
     address_spaces: Arc<ReservationRegistry>,
@@ -96,6 +98,8 @@ pub struct Host {
     region_modules: RegionModules,
     disk_cache: Option<DiskModuleCache>,
     ticker: EpochTicker,
+    /// Every OS this Host made that still exists (`docs/arch.md` §13.1).
+    oses: Arc<OsRegistry>,
 }
 
 impl Drop for Host {
@@ -269,6 +273,7 @@ impl Host {
             region_modules: RegionModules::default(),
             disk_cache,
             ticker,
+            oses: Arc::default(),
         })
     }
 
@@ -324,6 +329,32 @@ impl Host {
 
     pub(crate) const fn region_modules(&self) -> &RegionModules {
         &self.region_modules
+    }
+
+    pub(crate) fn os_registry(&self) -> &Arc<OsRegistry> {
+        &self.oses
+    }
+
+    /// The OSes of this Host, by id: every [`crate::Os`] made by [`Self::create_os`] that has
+    /// not been dropped yet, whatever its state (`docs/arch.md` §13.1). An OS that has ended
+    /// stays listed while something holds it, because its kernel state still holds memory.
+    ///
+    /// [`Self::create_os`]: crate::Host::create_os
+    #[must_use]
+    pub fn oses(&self) -> Vec<OsInfo> {
+        self.oses.list()
+    }
+
+    /// The OS with the id `id`, while it exists ([`Self::oses`]).
+    #[must_use]
+    pub fn os_info(&self, id: OsId) -> Option<OsInfo> {
+        self.oses.get(id)
+    }
+
+    /// How many OSes this Host has ([`Self::oses`]).
+    #[must_use]
+    pub fn os_count(&self) -> usize {
+        self.oses.len()
     }
 
     /// Parses `submilli.target`, validates ABI v2 imports, and compiles (or retrieves from the

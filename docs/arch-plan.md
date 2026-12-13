@@ -35,7 +35,7 @@ M0 is mostly toolchain and pipeline work in `T` and `P`. It can run in parallel 
 
 ## Status board
 
-Last updated: 2026-12-11. This is the only place status is recorded.
+Last updated: 2026-12-13. This is the only place status is recorded.
 
 | Status | Meaning |
 |---|---|
@@ -215,17 +215,17 @@ Last updated: 2026-12-11. This is the only place status is recorded.
 
 | Id | Issue | Size | Model | Depends on | Status |
 |---|---|---|---|---|---|
-| M8-01 | The Host object | M | Opus 5.5 | M7-01 | `ready` |
-| M8-02 | Multi-OS tests | M | Opus 5.5 | M8-01 | `waiting` |
-| M8-03 | Failure containment | M | Fable 5.2 | M8-01 | `waiting` |
-| M8-04 | Admission and host limits | M | Opus 5.5 | M8-01 | `waiting` |
+| M8-01 | The Host object | M | Opus 5.5 | M7-01 | `done` |
+| M8-02 | Multi-OS tests | M | Opus 5.5 | M8-01 | `ready` |
+| M8-03 | Failure containment | M | Fable 5.2 | M8-01 | `ready` |
+| M8-04 | Admission and host limits | M | Opus 5.5 | M8-01 | `ready` |
 | M8-05 | The `oci` crate | L | Opus 5.5 | M1-04 | `ready` |
-| M8-06 | `wasmosd` | L | Fable 5.2 | M8-01 | `waiting` |
+| M8-06 | `wasmosd` | L | Fable 5.2 | M8-01 | `ready` |
 | M8-07 | CLI as a client | M | Opus 5.5 | M8-06 | `waiting` |
 | M8-08 | Observability | S | Opus 5.5 | M8-06 | `waiting` |
 | M8-09 | Daemon shutdown | S | Opus 5.5 | M8-06 | `waiting` |
 | M8-10 | Security document | S | Fable 5.2 | M8-03 | `waiting` |
-| M8-11 | Compilation cache in the daemon | S | Opus 5.5 | M8-01 | `waiting` |
+| M8-11 | Compilation cache in the daemon | S | Opus 5.5 | M8-01 | `ready` |
 
 ## Rules for every change
 
@@ -1889,6 +1889,13 @@ Goal: arch §13.
 Repo: K · Depends: M7-01 · Model: Opus 5.5
 - **Do:** Engine, epoch ticker, worker pool, module cache with a byte budget, OS registry.
 - **Done when:** two OSes share one compiled copy of busybox.
+- **Outcome (2026-12-13):**
+  - **What was there:** the engine, the epoch ticker, the worker pool and the module cache with its byte budget were already the Host's (M1-07, M2-03, M2-06); M7-01 left `HostConfig` and the OS registry to this issue.
+  - **`Host::new(HostConfig)` (`crates/vm/src/host.rs`):** the one way to make a Host, as `docs/arch.md` §12.2 already showed. The eight convenience constructors (`with_cache_dir`, `with_options`, `with_task_size`, `with_workers`, `with_epoch_tick_interval`, `with_fiber_stack_size`, `with_default_cache`, `from_config`) are gone, and every caller names the fields it sets. Its own commit, with no behaviour change.
+  - **The OS registry (`crates/vm/src/os_registry.rs`; `docs/arch.md` §13.1):** `create_os` gives each `Os` an `OsId` (`Os::id`) that the Host never gives again. The OS is listed (`Host::oses`, `Host::os_info`, `Host::os_count`) as an `OsInfo` (id, state, vCPUs, memory limit, what its budget charges) from `create_os` until the `Os` is dropped. Its entry is the `Os`'s last field, so it leaves after the kernel state and what that charged are gone: an ended OS that something still holds is listed. The entry keeps the lifecycle flags and the shutdown request that used to be fields of `Os`, so the registry reports the state without holding the OS or taking its kernel lock. A configuration `create_os` refuses takes no id. M8-04's admission check can go inside `OsRegistry::register`, under the lock that inserts the entry.
+  - **Tests:** `crates/vm/tests/host_registry.rs`. Two OSes on one Host run busybox `sh` at the same time, each blocked on its console. Both are listed as running with their own ids, and the module cache has compiled busybox once (`entries == misses == 1`, a hit for the second OS). Both OSes then finish, and the registry is empty. A second test follows an OS from created, through dropped before start, to ended but still held. The unit tests in `os_registry.rs` cover id order, no reuse, and removal.
+  - **Left to their own issues:** an `Arc<Os>` lookup by id. The daemon (M8-06) keeps the `OsHandle`s it owns. Admission (M8-04).
+  - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings`, and the same for `crates/wpkg` and `fuzz`; `cargo test --workspace --all-targets` (1,331 passed, 0 failed, 4 ignored); the `wpkg` and `fuzz` tests; `scripts/check-fixtures.py`; `tests/conformance/runner.py` (45 passed, 0 failed).
 
 ### M8-02 · Multi-OS tests `M`
 Repo: K · Depends: M8-01 · Model: Opus 5.5

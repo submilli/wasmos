@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -31,7 +31,7 @@ use crate::host::Host;
 use crate::inspect::MainProcess;
 use crate::metrics::{KernelLockGuard, SchedulerMetricsInner, acquire_kernel_lock};
 use crate::os_handle::OsState;
-use crate::os_shutdown::ShutdownRequest;
+use crate::os_registry::{OsId, Registration};
 use crate::process_vm::ProcessVm;
 use crate::run_queue::{OsRunQueue, VmRunState};
 use crate::session::BootSpec;
@@ -67,10 +67,9 @@ pub struct Os {
     next_store_id: AtomicU64,
     /// What [`Os::start`] boots the main process from; taken when it does.
     pub(crate) boot: Option<BootSpec>,
-    started: AtomicBool,
-    ended: AtomicBool,
-    /// The embedder's shutdown, once it asked for one (`crate::os_shutdown`).
-    pub(crate) shutdown: ShutdownRequest,
+    /// The OS's entry in the Host's registry: its id, lifecycle state and shutdown request.
+    /// Last, so the OS leaves the registry only after its kernel state is gone.
+    pub(crate) life: Registration,
 }
 
 /// What an [`Os`] is made of (`crate::session::build_os`).
@@ -104,6 +103,7 @@ impl Os {
         let clock = Arc::clone(&kernel.clock);
         let entropy = Arc::clone(&kernel.entropy);
         let host_socket_tasks = kernel.net.task_registry().clone();
+        let life = host.os_registry().register(vcpus, Arc::clone(&budget), Arc::clone(&sched));
         Self {
             main: MainProcess::new(kernel.main_pid),
             kernel: Mutex::new(kernel),
@@ -125,32 +125,28 @@ impl Os {
             live_stores: AtomicUsize::new(0),
             next_store_id: AtomicU64::new(1),
             boot: Some(boot),
-            started: AtomicBool::new(false),
-            ended: AtomicBool::new(false),
-            shutdown: ShutdownRequest::default(),
+            life,
         }
     }
 
     /// Where this OS is in its life (`docs/arch.md` §12.2).
     #[must_use]
     pub fn state(&self) -> OsState {
-        if self.ended.load(Ordering::Acquire) {
-            OsState::Ended
-        } else if !self.started.load(Ordering::Acquire) {
-            OsState::Created
-        } else if self.sched.is_stopped() || self.shutdown.is_requested() {
-            OsState::ShuttingDown
-        } else {
-            OsState::Running
-        }
+        self.life.state()
+    }
+
+    /// This OS's id on its Host (`docs/arch.md` §13.1; [`Host::oses`]).
+    #[must_use]
+    pub fn id(&self) -> OsId {
+        self.life.id()
     }
 
     pub(crate) fn mark_started(&self) {
-        self.started.store(true, Ordering::Release);
+        self.life.mark_started();
     }
 
     pub(crate) fn mark_ended(&self) {
-        self.ended.store(true, Ordering::Release);
+        self.life.mark_ended();
     }
 
     /// The kernel state of an OS nothing else can reach yet: no lock to take.

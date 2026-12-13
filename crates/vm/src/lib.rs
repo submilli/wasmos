@@ -40,6 +40,7 @@ pub mod module_cache;
 pub mod os;
 mod os_config;
 mod os_handle;
+mod os_registry;
 pub(crate) mod os_shutdown;
 pub(crate) mod os_instance;
 pub(crate) mod process_vm;
@@ -94,6 +95,7 @@ pub use wasmos_kernel::console::{
     ConsoleWriter, console_input, console_output,
 };
 pub use os_handle::{OsHandle, OsState};
+pub use os_registry::{OsId, OsInfo};
 pub use run_queue::VmRunState;
 pub use state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 pub use thread_ctx::ThreadLinkMode;
