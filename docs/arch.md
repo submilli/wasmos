@@ -132,7 +132,7 @@ Two kinds of failure must never be confused:
 | Kind | Examples | Result |
 |---|---|---|
 | **Guest fault** | a Wasm trap, a bad binary, an oversized argument list, a failed allocation | a signal or an errno for that process |
-| **Kernel bug or host failure** | a broken kernel invariant, Wasmtime returning an internal error | the OS ends with outcome `Faulted`; other OSes continue |
+| **Kernel bug or host failure** | a broken kernel invariant, a panic, Wasmtime returning an internal error | the OS ends with outcome `Faulted`; other OSes continue ([13.3](#133-failure-containment)) |
 
 A Wasm trap terminates the faulting process with a signal. The Wasm stack is gone after a trap, so a handler for that signal cannot run; the default action always applies.
 
@@ -149,13 +149,15 @@ A Wasm trap terminates the faulting process with a signal. The Wasm stack is gon
 
 A guest must not be able to overflow the host stack its fiber runs on (I1).
 
-Today each nested entry into Wasm from a host function resets the Wasm stack budget to a fresh 128 MiB, on the same 256 MiB fiber stack. Unbounded Wasm → host → Wasm recursion therefore runs off the end of the fiber stack and Wasmtime aborts the process **[E9]**. The kernel uses this same entry path today for the dynamic linker's host stubs and for signal handlers, so guest code can drive it.
+Upstream Wasmtime gives each nested entry into Wasm from a host function on a fiber a fresh Wasm stack budget, measured from where the entry is made. With a budget of 128 MiB on a 256 MiB fiber stack, Wasm → host → Wasm recursion three entries deep could run off the end of the fiber stack, and Wasmtime aborts the process for that **[E9]**. A dynamically linked guest could drive it: a call across libraries through a function slot that is resolved late is such an entry.
 
-The architecture requires:
+So, in the fork ([section 15](#15-wasmtime-integration)):
 
-- A nested entry into Wasm on a fiber **inherits** the stack limit of the outermost entry.
-- Host-to-Wasm nesting has a fixed depth cap. Exceeding it terminates the process with `SIGSEGV`.
-- Host frames between entries are small and bounded.
+- A nested entry into Wasm on a fiber **inherits** the stack limit of the outermost entry (`EntryStoreContext::enter_wasm`). All the Wasm frames on a fiber, however they are nested, share one budget, `max_wasm_stack`, which is half the fiber stack.
+- Host-to-Wasm nesting has a fixed depth cap, 128 (`MAX_HOST_TO_WASM_ENTRY_DEPTH`). Exceeding it terminates the process with `SIGSEGV`, as running out of the shared budget does.
+- The limit is an address on the fiber stack, so the host frames between entries come out of the same budget as the Wasm frames around them. The other half of the fiber stack is left for the host frames under the deepest Wasm frame: one host call, which no guest can nest.
+
+`crates/vm/tests/fault_boundary_lifecycle.rs` runs the recursion from a guest binary, with frames small enough to reach the depth cap and with frames deep enough to exhaust the budget first, and `crates/vm/tests/rv64_dyncall_out.rs` from RV64 code. Each ends its process with `SIGSEGV`.
 
 Remaining host-to-Wasm entries after this architecture: dynamic-link stubs, and the RV64 interpreter calling out to Wasm. Signal handlers no longer use one ([section 10](#10-signals)).
 
@@ -1188,10 +1190,10 @@ An OS ends with exactly one outcome, that of its main process: pid 1, or pid 2 u
 | `Signaled(sig)` | the main process was killed by a signal | `128 + sig` |
 | `OomKilled` | the OS exceeded its memory limit; the outcome carries what crossed it and the largest consumers | 137 |
 | `Deadlocked` | no thread can ever run again | 125 |
-| `Faulted(reason)` | kernel bug or host failure inside this OS | 125 |
+| `Faulted(reason)` | kernel bug, panic or host failure inside this OS ([13.3](#133-failure-containment)) | 125 |
 | `Shutdown` | the embedder stopped it | 143 |
 
-The type is `OsOutcome` (`crates/vm/src/error.rs`), the code is `OsOutcome::exit_code`, and `wasmos run` exits with it, saying on stderr why the OS ended when the code alone does not (`crates/cli/src/commands.rs`). The first outcome recorded is the OS's, so `kill` after the main process exited, or a deadlock found while it is being killed, changes nothing, with two exceptions. `OomKilled` replaces any other: a charge over the limit ends the OS however it was ending (§6.4). `Faulted` replaces everything, `OomKilled` too, because whatever the OS did after a kernel bug cannot be trusted: the run's output is kept as far as it got (`RunOutput::unless_faulted` is the output of a run that did not fault). A kernel bug while the main process is being loaded, before the OS runs, is an error of `start` instead (`KernelError::Bug`), like a command that cannot be found.
+The type is `OsOutcome` (`crates/vm/src/error.rs`), the code is `OsOutcome::exit_code`, and `wasmos run` exits with it, saying on stderr why the OS ended when the code alone does not (`crates/cli/src/commands.rs`). The first outcome recorded is the OS's, so `kill` after the main process exited, or a deadlock found while it is being killed, changes nothing, with two exceptions. `OomKilled` replaces any other: a charge over the limit ends the OS however it was ending (§6.4). `Faulted` replaces everything, `OomKilled` too, because whatever the OS did after a kernel bug cannot be trusted: the run's output is kept as far as it got, also when a panic left the kernel lock poisoned (`RunOutput::unless_faulted` is the output of a run that did not fault). A kernel bug or a panic while the main process is being loaded, before the OS runs, is an error of `start` instead (`KernelError::Bug`), like a command that cannot be found.
 
 ### 12.4 PID 1
 
@@ -1352,8 +1354,42 @@ If the vCPUs of all OSes outnumber the workers, the worker pool multiplexes the 
 
 ### 13.3 Failure containment
 
-- A panic or kernel bug inside one OS is caught at that OS's task boundary. The OS ends as `Faulted`; the others continue (I2).
-- Paths where Wasmtime aborts the process (fiber stack overflow, a fault at a non-Wasm address) are host-fatal. The invariants in sections [3.6](#36-bounded-host-stack) and [6.2](#62-page-protection) exist to make them unreachable.
+A failure inside one OS ends that OS as `Faulted` ([12.3](#123-outcomes)) and nothing else: not the host process (I1) and not another OS (I2). A kernel bug the code detects is returned as an error up to the OS's supervisor ([3.5](#35-the-fault-boundary)). A bug it does not detect is a panic, and a panic is caught.
+
+**Task boundaries.** Rust unwinds a panic to the task it happened in. Everything that runs for an OS runs in a task of that OS, behind the OS's `FaultLatch` (`crates/kernel/src/fault.rs`), which catches the panic, drops what the task held, records the panic as the OS's fault and ends the OS. The first panic recorded is the fault; its reason names the task and carries the panic's message, at most 1 KiB of it (`kernel panic in a vCPU: …`). The panic's location is what the host's panic hook printed.
+
+| Task | Where the panic stops |
+|---|---|
+| a vCPU loop, with every syscall handler and host function a guest calls on its fiber | `OsTask` (`crates/vm/src/os_task.rs`). The panic unwinds out of the host function, through the engine and off the fiber to the task's `poll`. The `Store` the vCPU had checked out is dropped there |
+| the timer, wake and console input tasks | `OsTask` |
+| the supervisor, which runs the teardown and collects the output | `OsTask`; `OsHandle::wait` then collects the output itself |
+| a host socket task of the kernel (a connection in progress, a readiness notifier, an accept loop) | `SocketTaskRegistry::spawn`. Nothing joins these: before, the panic ended the task unseen and left the guest waiting on its socket for good |
+| a host filesystem operation on the blocking pool | `run_host_fs_op_pinned`. The thread that asked is woken with `EIO` all the same |
+| the teardown of a process or of an exec's old image on the blocking pool | `teardown.rs`; the process is still finished as the task unwinds |
+| opening the mounts at boot, reading a library from a mount | awaited: the panic is the error of the caller's task |
+| `Host::create_os`, `Os::start`, `Os::inspect`, on the embedder's own task | an error of the call (`KernelBug::Panic`), not a panic of the caller |
+
+A new task is added to this table and to the list in `crates/vm/tests/architecture_guards_faults.rs`, which fails for a file that starts a task and is not on it.
+
+**Locks.** The kernel lock is the one lock a panic makes unusable: a panic while it is held poisons it, and every later `lock_kernel` of that OS is a kernel bug. Its guard therefore notes the fault as it is dropped by a panic, which ends the OS at once, also when the panic is on a thread that is none of the OS's tasks (an embedder's call into the OS) and every vCPU is idle. The teardown takes the poisoned lock anyway, to keep the output. Every lock that more than one OS uses (the module cache, the OS registry, the epoch ticker, the address-space registry, a virtual network's switch and pipes) ignores poisoning: a panic under one faults the OS it happened in, and the others go on using it. None of them is held across code that runs for a guest.
+
+**What it does not contain.** A panic is caught only where it unwinds. These end the host process, and every OS in it:
+
+| Host-fatal path | Why a guest cannot reach it |
+|---|---|
+| Stack overflow in host code on a fiber: Wasmtime aborts (`execution on async fiber has overflowed its stack`) | Every Wasm frame on a fiber is under one stack limit and the nesting is capped ([3.6](#36-bounded-host-stack)). Tested from a guest binary, which aborted the process before M8-03 (`fault_boundary_lifecycle.rs`) |
+| A fault in compiled code at an address in no linear memory of its Store: Wasmtime aborts, taking it for a code generator bug | Compiled code addresses memory only as base plus a bounded index, inside the reservation or its guard ([6.1](#61-address-space), `memory64_guard_bounds.rs`); a protected page is inside the reservation, so it is a trap ([6.2](#62-page-protection), `protection_faults.rs`). The one code that takes a host address is a translated region, which only the host calls ([8.13](#813-generated-code-translated-when-hot)) |
+| A fault in host code: the signal's default action | Host code reaches guest memory only through `ProcMem` and `GuestView`, which ask the permission table first ([5.3](#53-guestmem)), and the engine's bulk memory operations ask `is_accessible` ([section 15](#15-wasmtime-integration)). A mapped host file that another process truncates is healed by `hostmem` ([11.5](#115-files), `host_file_tests.rs`) |
+| A panic that cannot unwind: in a destructor while another panic unwinds, in an `extern "C"` function (the signal handlers of Wasmtime and of `hostmem`), or with `panic = "abort"` | The workspace lints deny `unwrap`, `expect`, `panic!`, indexing and unchecked arithmetic in all kernel and VM code, destructors included; the signal handlers are in the two crates that may contain `unsafe`; no profile sets `panic = "abort"` (`architecture_guards_faults.rs`) |
+| An allocation the host cannot satisfy: Rust aborts | What a guest can make the host allocate is charged to its OS's budget or bounded (I7) |
+| Stack overflow of a worker thread, outside any fiber | Kernel code off the fibers does not recurse on guest input: the path walker counts links, and wake-ups go through queues |
+| `Engine::unload_process_handlers`; a failure to make code executable again under guest debugging | Never called; the debugger is not built into the engine (`architecture_guards_faults.rs`) |
+| A failed `mach_msg` in Wasmtime's exception thread on macOS; a failed `sigaction` when the engine is made | Host kernel failures, not guest input. Development platforms and host start-up only |
+| Wasmtime's `pthread_atfork` handler on Linux | It aborts the child of a `fork` of the host process, which is not the host process; the kernel forks nothing |
+
+The first of these was reachable until this audit: the fork gave each nested entry a stack limit of its own. The others rest on the invariants named, which is why those are invariants.
+
+**Outside an OS.** The Host's own thread, the epoch ticker, runs no code of any OS. The tasks of a virtual network that carry connections in from the host ([12.8](#128-virtual-networks)) belong to the network: a panic in one ends that connection or that published address, the runtime catches it, and no OS faults.
 
 ### 13.4 Admission
 
@@ -1470,7 +1506,7 @@ Experiments E1–E9 are in `spikes/arch-exp` and were run on macOS arm64 (16 KiB
 | E5 | Can a Store with suspended fibers move between host threads? | A fiber suspended in a host import resumed on other threads. A compute loop preempted by epochs ran as 435 slices on 435 different threads and finished correctly. |
 | E6 | What does a Store per process cost, and is it reclaimed? | 39–47 µs to create a Store and memory, instantiate static busybox with 89 imports from a shared Linker, and drop. RSS flat over 20,000 iterations. In one Store: 11–18 KiB retained per instance. |
 | E7 | What is `Send`/`Sync`? | `Store<T: Send>` is `Send`; `Engine`, `Module` and `Linker<T>` are `Send + Sync`. |
-| E9 | Can Wasm → host → Wasm recursion overflow the host stack? | Yes. Wasmtime aborts the process: "execution on async fiber has overflowed its stack". Shown at the API level, not yet from a guest binary. |
+| E9 | Can Wasm → host → Wasm recursion overflow the host stack? | Yes. Wasmtime aborts the process: "execution on async fiber has overflowed its stack". Shown at the API level, and in M8-03 from a guest binary: a dynamically linked executable that recurses 200,000 frames between calls across libraries. Closed by the inherited stack limit ([3.6](#36-bounded-host-stack)). |
 | P1 | What do the v2 loop poll and the indirect-call gate cost? | `spikes/poll-gate-cost`, on existing binaries rewritten to add them; extra instructions executed. Poll with the flag in memory: busybox +15.1% (worst +24.7%), Python +1.5%. Flag at a fixed address: +6.6% (worst +12.2%). Flag in an imported Wasm global: +6.0% and +0.6%. Flag in a global the module defines: +3.8% and +0.7%. Engine safepoint (chosen in M0-20): busybox −4.5% (worst +0.4%), Python +0.6%; re-measured on v2 packages in M5-09 (`tests/bench/signal_poll.py`): instructions +1.8% and +0.7% on arm64, CPU time +3.5% (worst +18.4%) and +7.9% on Linux x86-64. Gate: +1.2% (worst +9.4%) and +2.2%. Time overhead was about two thirds of these, measured under load. |
 | P2 | What does a gate cost on one indirect call? | `postlink/0.1.0/tests/gate-cost.sh` in the toolchain repository: a loop of calls through a pointer to a function that adds one, under Wasmtime 49 on Apple silicon, counted per iteration. Without the gate 27.9 instructions and 4.3 cycles; with it 53.0 and 7.4. A gate whose table branch is a plain call and not a tail call costs the same: 54.0 and 7.0. |
 | P3 | What would `--dyncall-may-fork` cost real programs? | `postlink --dyncall-report` on BusyBox 1.37 (static), bash 5.3 and CPython 3.13, built from the packages recipes with the 0.1 compiler, the v2 libc and the M0-12 `postlink`. Instrumented functions without and with the flag: 335 and 1,075 of 1,867; 1,816 and 1,816 of 2,349; 5,615 and 5,618 of 6,431. Code section from the linker, without the flag, with it: 0.64, 0.70, 1.13 MB; 1.19, 2.15, 2.15 MB; 3.27, 6.79, 6.79 MB. |

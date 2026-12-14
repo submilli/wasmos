@@ -11,11 +11,8 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::future::Future;
 use std::ops::Deref;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use tokio::task::JoinHandle;
 
@@ -23,7 +20,8 @@ use crate::epoch::EpochRunGuard;
 use crate::error::{KernelBug, OsOutcome, RunOutput};
 use crate::os::Os;
 use crate::os_shutdown::until_ended;
-use crate::run_queue::{VcpuTaskGuard, VcpuTracker};
+use crate::os_task::{OsTask, join_bug};
+use crate::run_queue::VcpuTracker;
 use crate::scheduler::run_vcpu_loops;
 use crate::session::collect_run_output;
 use crate::teardown::finish_os_teardown;
@@ -52,7 +50,8 @@ pub enum OsState {
 /// [`Self::wait`] returns what the run produced.
 pub struct OsHandle {
     os: Arc<Os>,
-    run: Option<JoinHandle<RunOutput>>,
+    /// The supervisor task. Its output is `None` if it panicked (`docs/arch.md` §13.3).
+    run: Option<JoinHandle<Option<RunOutput>>>,
     /// Counts the supervisor task alone: the OS's own tracker is what that task waits on.
     supervisor: Arc<VcpuTracker>,
 }
@@ -67,10 +66,14 @@ impl OsHandle {
     /// process could not be loaded within the memory limit: the OS then only winds down.
     pub(crate) fn supervise(&mut self, booted: bool, epoch_run: EpochRunGuard) {
         self.os.mark_started();
-        let task = Supervisor {
-            inner: Some(Box::pin(supervise(Arc::clone(&self.os), booted, epoch_run))),
-            _tracker: self.supervisor.enter(),
-        };
+        // When the task ends, its future drops first (the vCPU and event tasks it owns, its
+        // `Arc<Os>` and the epoch-run guard), then the guard `Drop` waits for.
+        let task = OsTask::new(
+            "the supervisor",
+            self.os.fault(),
+            supervise(Arc::clone(&self.os), booted, epoch_run),
+            self.supervisor.enter(),
+        );
         self.run = Some(self.os.host.worker_pool().spawn(task));
     }
 
@@ -83,18 +86,20 @@ impl OsHandle {
 
     /// Waits until the OS has ended and returns its outcome and output (`docs/arch.md` §12.3).
     ///
-    /// A kernel bug or a host failure inside this OS is the outcome [`crate::OsOutcome::Faulted`].
+    /// A kernel bug, a panic or a host failure inside this OS is the outcome
+    /// [`crate::OsOutcome::Faulted`] (`docs/arch.md` §13.3): it ends this OS and no other.
     /// Dropping the returned future before it is ready ends the OS, as dropping the handle does.
     pub async fn wait(mut self) -> RunOutput {
         let bug = match self.run.as_mut() {
-            None => KernelBug::Invariant("waited for an OS that was never started"),
+            None => Some(KernelBug::Invariant("waited for an OS that was never started")),
             Some(run) => match run.await {
-                Ok(out) => return out,
-                Err(e) if e.is_panic() => KernelBug::Invariant("OS supervisor task panicked"),
-                Err(_) => KernelBug::Invariant("OS supervisor task cancelled"),
+                Ok(Some(out)) => return out,
+                // The supervisor panicked: the fault is recorded, and so is what the run left.
+                Ok(None) => None,
+                Err(e) => Some(join_bug("the supervisor", "OS supervisor task cancelled", e)),
             },
         };
-        collect_run_output(&self.os, Some(bug))
+        collect_run_output(&self.os, bug)
     }
 }
 
@@ -156,33 +161,4 @@ async fn supervise(os: Arc<Os>, booted: bool, epoch_run: EpochRunGuard) -> RunOu
     os.mark_ended();
     drop(epoch_run);
     out
-}
-
-/// The supervisor task's future.
-struct Supervisor {
-    // Field drop order is load-bearing (RFC 1857): `inner` drops FIRST (the vCPU and event
-    // tasks it owns, its `Arc<Os>` and the epoch-run guard), and `_tracker` drops LAST, which
-    // is what `OsHandle::drop` waits for.
-    inner: Option<Pin<Box<dyn Future<Output = RunOutput> + Send>>>,
-    _tracker: VcpuTaskGuard,
-}
-
-impl Future for Supervisor {
-    type Output = RunOutput;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let _worker_scope = crate::host::HostWorkerScope::enter();
-        let me = self.as_mut().get_mut();
-        let Some(fut) = me.inner.as_mut() else {
-            // Only a `JoinHandle` polls this future, and never after it is ready.
-            return Poll::Pending;
-        };
-        match fut.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(out) => {
-                me.inner = None;
-                Poll::Ready(out)
-            }
-        }
-    }
 }

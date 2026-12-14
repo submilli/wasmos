@@ -13,11 +13,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use wasmos_abi::Errno;
 use wasmos_kernel::budget::{MemoryBudget, SharedBudgetGuard};
 use wasmos_kernel::dylink::PreloadedDsoCache;
+use wasmos_kernel::fault::FaultLatch;
 use wasmos_kernel::fork_policy::ProcessForkInfo;
 use wasmos_kernel::state::FdEntry;
 use wasmos_kernel::syscall::process::resolve_executable_or_shebang;
@@ -30,6 +32,7 @@ use crate::host::Host;
 use crate::loader::{PreparedProcessVm, spawn_image_into_new_store};
 use crate::os_config::OsConfig;
 use crate::os_handle::OsHandle;
+use crate::os_task::join_bug;
 pub use crate::os_instance::Os;
 use crate::session::{BootSpec, MainImage, build_os, init_root_fds, register_main};
 
@@ -39,9 +42,33 @@ impl Host {
     ///
     /// Fails with `EINVAL` for a configuration no OS can run with, such as a memory limit too
     /// small for the console's streams.
+    ///
+    /// A panic while the OS is made is an error of this call (`docs/arch.md` §13.3), like one
+    /// while it boots is an error of [`Os::start`]: neither reaches the caller as a panic.
     pub fn create_os(self: &Arc<Self>, config: OsConfig) -> Result<Os, KernelError> {
         config.validate()?;
-        build_os(self, config)
+        let fault = FaultLatch::new();
+        match fault.run("create_os", || build_os(self, config)) {
+            Some(built) => built,
+            None => Err(caught(&fault)),
+        }
+    }
+}
+
+/// The error of a call that a panic ended: the fault `fault` caught.
+fn caught(fault: &FaultLatch) -> KernelError {
+    KernelBug::Panic(fault.reason().unwrap_or_default()).into()
+}
+
+/// Runs `step`, a part of booting an OS that runs on the caller's task, behind the OS's latch:
+/// a panic in it is the error of the call, and what the step held is dropped.
+async fn contained<T>(
+    fault: FaultLatch,
+    step: impl Future<Output = Result<T, KernelError>> + Send + 'static,
+) -> Result<T, KernelError> {
+    match fault.contain("the boot", step).await {
+        Some(done) => done,
+        None => Err(caught(&fault)),
     }
 }
 
@@ -130,7 +157,7 @@ impl Os {
                 (self, boot, resolved)
             })
             .await
-            .map_err(|_| KernelBug::Invariant("blocking boot task panicked"))?;
+            .map_err(|e| join_bug("the boot", "blocking boot task cancelled", e))?;
         let resolved = resolved?.map_err(|errno| resolve_error(errno, &prog))?;
         Ok((os, boot, resolved))
     }
@@ -221,7 +248,8 @@ impl Os {
     /// Fails if the command cannot be found, is not a valid executable, or cannot be loaded.
     /// An OS whose image does not fit its memory limit starts and ends at once as `OomKilled`.
     pub async fn start(self) -> Result<OsHandle, KernelError> {
-        let (mut handle, booted, epoch_run) = self.boot().await?;
+        let fault = self.fault().clone();
+        let (mut handle, booted, epoch_run) = contained(fault, self.boot()).await?;
         handle.supervise(booted, epoch_run);
         Ok(handle)
     }
@@ -236,7 +264,8 @@ impl Os {
     /// load-time [`ProcessForkInfo`] (`docs/arch.md` §8.7; `docs/arch-plan.md` M3-08). The OS is
     /// gone afterwards.
     pub async fn inspect(self) -> Result<ProcessForkInfo, KernelError> {
-        let loaded = self.load_main().await?;
+        let fault = self.fault().clone();
+        let loaded = contained(fault, self.load_main()).await?;
         match loaded.prepared {
             Some(prepared) => Ok(prepared.spawned.fork_info.clone()),
             None => {

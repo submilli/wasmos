@@ -352,6 +352,12 @@ pub struct KernelState {
 }
 
 impl KernelState {
+    /// Where a panic in one of this OS's tasks is recorded (`docs/arch.md` §13.3).
+    #[must_use]
+    pub fn fault(&self) -> &crate::fault::FaultLatch {
+        self.net.task_registry().fault()
+    }
+
     pub fn alloc_task_id(&mut self) -> i32 {
         let id = self.next_pid;
         self.next_pid = self.next_pid.saturating_add(1);

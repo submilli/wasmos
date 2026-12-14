@@ -265,7 +265,8 @@ async fn writev_pos_wq_snapshot_append_coalescing_mmap_pread_checks_and_panic_re
         Some(HostOp::WriteAt { offset: 4, len: 3, append: false })
     );
 
-    // Verify PanicWakeGuard turns a panicking spawn_blocking closure into Err(Errno::Eio).
+    // A panic in the blocking closure wakes the thread with `EIO` and is the OS's fault.
+    assert!(!h.kernel.fault().is_faulted());
     assert_eq!(
         run_async_tid(&mut h, 1, 1, |c| {
             match run_host_fs_op(c, || -> Result<_, Errno> { panic!("simulated host_fs panic") }) {
@@ -276,5 +277,9 @@ async fn writev_pos_wq_snapshot_append_coalescing_mmap_pread_checks_and_panic_re
         })
         .await,
         SyscallOutcome::err(Errno::Eio)
+    );
+    assert_eq!(
+        h.kernel.fault().reason().as_deref(),
+        Some("kernel panic in a host filesystem operation: simulated host_fs panic")
     );
 }

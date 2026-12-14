@@ -321,16 +321,24 @@ pub(crate) fn register_main(
     Ok(())
 }
 
-/// What a run of `os` produced, once its threads have stopped. `fault` is the kernel bug that
-/// ended it, if one did: the outcome is then [`OsOutcome::Faulted`], whatever else was recorded.
-pub(crate) fn collect_run_output(os: &Os, fault: Option<KernelBug>) -> RunOutput {
+/// What a run of `os` produced, once its threads have stopped. The outcome is
+/// [`OsOutcome::Faulted`], whatever else was recorded, if a panic was caught in one of the OS's
+/// tasks (`docs/arch.md` §13.3) or if `bug` is the kernel bug that ended the run. The panic comes
+/// first: a bug a task reported after it (a poisoned kernel lock) is only what the panic left.
+pub(crate) fn collect_run_output(os: &Os, bug: Option<KernelBug>) -> RunOutput {
     os.sched.shutdown_all();
-    let mut fault = fault.map(|bug| OsOutcome::faulted(&bug));
-    let (recorded, stdout, stderr, crashes, fork_refusals) = match os.lock_kernel() {
-        Ok(mut k) => {
-            // Nothing runs any more: the embedder's readers get what is left, then the end.
-            k.console.close();
-            (
+    let fault = os
+        .fault()
+        .reason()
+        .or_else(|| bug.map(|bug| bug.to_string()))
+        .map(OsOutcome::Faulted);
+    let (recorded, stdout, stderr, crashes, fork_refusals) = {
+        // Nothing runs any more, so a lock that a panic poisoned is taken all the same: the
+        // output is kept as far as it got.
+        let mut k = os.lock_kernel_at_end();
+        // The embedder's readers get what is left, then the end.
+        k.console.close();
+        (
             os.sched.outcome().or_else(|| {
                 k.zombies.get(&k.main_pid).map(|z| OsOutcome::from_wait_status(z.wait_status))
             }),
@@ -339,11 +347,6 @@ pub(crate) fn collect_run_output(os: &Os, fault: Option<KernelBug>) -> RunOutput
             k.crashes.reports().to_vec(),
             k.fork_refusals.records().to_vec(),
         )
-        }
-        Err(bug) => {
-            fault = fault.or_else(|| Some(OsOutcome::faulted(&bug)));
-            (None, Vec::new(), Vec::new(), Vec::new(), Vec::new())
-        }
     };
     let outcome = fault.or(recorded).unwrap_or(OsOutcome::Deadlocked);
     let exit_code = outcome.exit_code();

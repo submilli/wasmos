@@ -5,7 +5,9 @@
 //!   never kills the caller or crashes the OS.
 //! - `fork` under a tight OS memory budget rewinds the parent with `-ENOMEM` and keeps running.
 //! - Dynamic `GOT.func` unresolved calls, mistyped cross-DSO calls, and unbounded `GOT.func`
-//!   host-reentry recursion terminate the faulting process with `SIGSEGV`.
+//!   host-reentry recursion terminate the faulting process with `SIGSEGV`: at the nesting cap
+//!   when the frames are small, and at the Wasm stack limit the nested entries share when they
+//!   are not (`docs/arch.md` §3.6, §13.3; **[E9]** from a guest binary).
 //! - Genuine host/kernel failures (`BrokenEntropy`) surface as `KernelError::Bug(KernelBug::Host)`.
 
 #![allow(clippy::panic)]
@@ -208,6 +210,59 @@ fn bad_execve_returns_errno_and_dylink_runtime_faults_terminate_child_without_cr
         segv = 128 + i32::from(SIGSEGV),
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+/// A dynamic executable whose `pong` recurses `depth` frames deep and then calls `ping` in
+/// `libping.so`, which calls back to `pong` through a `GOT.func` trampoline: every round is a
+/// nested host-to-Wasm entry on the same fiber, with `depth` Wasm frames under it.
+fn deep_ping_pong(depth: i64) -> BaseImage {
+    let ping_so = encode_minimal_dylink(
+        &[],
+        &[(&[], &[])],
+        &[("env", "pong", 0)],
+        &[(0, &[0x10, 0x00, 0x41, 0, 0x1a], "ping")],
+    );
+    // pong: deep(depth)
+    let mut pong = vec![0x42];
+    push_sleb(&mut pong, depth);
+    pong.extend_from_slice(&[0x10, 0x02, 0x41, 0, 0x1a]);
+    // deep(n): if n == 0 { ping() } else { deep(n - 1) }, and something after the call so that
+    // it is not a tail call.
+    let deep: &[u8] = &[
+        0x20, 0x00, 0x50, 0x04, 0x40, 0x10, 0x00, 0x05, 0x20, 0x00, 0x42, 0x01, 0x7d, 0x10, 0x02,
+        0x0b, 0x41, 0, 0x1a,
+    ];
+    let pong_pie = encode_minimal_dylink(
+        &["libping.so"],
+        &[(&[], &[]), (&[0x7e], &[])],
+        &[("env", "ping", 0)],
+        &[(0, &pong, "pong"), (1, deep, "deep"), (0, &[0x10, 0x01], "_start")],
+    );
+    let mut base = BaseImage::new();
+    base.insert_file("/lib/libping.so", 0o755, ping_so);
+    base.insert_file("/bin/pong_pie", 0o755, pong_pie);
+    base
+}
+
+#[test]
+fn deep_recursion_across_nested_entries_ends_the_process_not_the_host() {
+    // 200,000 frames are a few megabytes: far below the Wasm stack limit of one entry, and
+    // with 128 entries nested (`MAX_HOST_TO_WASM_ENTRY_DEPTH`) far beyond the fiber stack. A
+    // nested entry that got a stack limit of its own would run off the end of the fiber, and
+    // the engine aborts the host process for that. They share the limit of the outermost
+    // entry, so the recursion ends where one entry's would: `SIGSEGV` for this process.
+    for depth in [200_000, 3_000_000] {
+        let cfg = OsConfig {
+            rootfs: deep_ping_pong(depth),
+            argv: strs(&["/bin/pong_pie"]),
+            memory_max: 256 << 20,
+            ..OsConfig::default()
+        };
+        let out = run_os_blocking(&new_host(), cfg).unwrap_or_else(|e| panic!("run failed: {e:?}"));
+        assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV), "depth {depth}: {}", out.outcome);
+        let crash = out.main_crash().unwrap_or_else(|| panic!("depth {depth}: no crash report"));
+        assert_eq!(crash.signal, SIGSEGV, "depth {depth}");
+    }
 }
 
 #[test]

@@ -19,6 +19,7 @@ pub mod dylink;
 pub mod dyncall_counts;
 pub mod entropy;
 pub mod event;
+pub mod fault;
 pub mod fd;
 pub mod fork_policy;
 pub mod inotify;

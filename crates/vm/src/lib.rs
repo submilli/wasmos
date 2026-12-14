@@ -41,6 +41,7 @@ pub mod os;
 mod os_config;
 mod os_handle;
 mod os_registry;
+mod os_task;
 pub(crate) mod os_shutdown;
 pub(crate) mod os_instance;
 pub(crate) mod process_vm;

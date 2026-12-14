@@ -20,6 +20,7 @@ use wasmtime::Module;
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmError, VmResult};
 use crate::os::Os;
+use crate::os_task::join_bug;
 
 pub(super) type PreloadedDso = (String, Arc<[u8]>, Option<SharedBudgetGuard>);
 
@@ -135,7 +136,9 @@ async fn read_candidate_off_lock(
                         }),
                     })
                     .await
-                    .map_err(|_| KernelBug::Invariant("blocking dylink host read task panicked"))?;
+                    .map_err(|e| {
+                        join_bug("a library read", "blocking dylink host read task cancelled", e)
+                    })?;
                 match joined {
                     Ok(BindCandidateStep::Loaded(norm, bytes, g)) => {
                         return Ok(Ok((norm, bytes, g)));

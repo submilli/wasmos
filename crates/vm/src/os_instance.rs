@@ -18,6 +18,7 @@ use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::clock::Clock;
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::event::NetWakeQueue;
+use wasmos_kernel::fault::FaultLatch;
 use wasmos_kernel::net::SocketTaskRegistry;
 use wasmos_kernel::oom::{OomDiagnosis, OomPolicy};
 use wasmos_kernel::sched::ProcRunState;
@@ -60,6 +61,8 @@ pub struct Os {
     pub(crate) entropy: Arc<dyn Entropy>,
     net_wakes: NetWakeQueue,
     host_socket_tasks: SocketTaskRegistry,
+    /// Where a panic in one of this OS's tasks is recorded; recording one ends the OS.
+    fault: FaultLatch,
     timer_notify: Arc<Notify>,
     pub(crate) main: MainProcess,
     vm_handles: Mutex<OsVmHandles>,
@@ -103,6 +106,14 @@ impl Os {
         let clock = Arc::clone(&kernel.clock);
         let entropy = Arc::clone(&kernel.entropy);
         let host_socket_tasks = kernel.net.task_registry().clone();
+        let fault = kernel.fault().clone();
+        // A fault ends the OS: every vCPU and event task is woken and finds the run queue
+        // stopped, and a vCPU that is in guest code leaves it at the next epoch check.
+        let (alarm_sched, alarm_host) = (Arc::clone(&sched), Arc::clone(&host));
+        fault.set_alarm(move || {
+            alarm_sched.shutdown();
+            alarm_host.bump_epoch(slice_ticks);
+        });
         let life = host.os_registry().register(vcpus, Arc::clone(&budget), Arc::clone(&sched));
         Self {
             main: MainProcess::new(kernel.main_pid),
@@ -120,6 +131,7 @@ impl Os {
             entropy,
             net_wakes,
             host_socket_tasks,
+            fault,
             timer_notify,
             vm_handles: Mutex::new(OsVmHandles::default()),
             live_stores: AtomicUsize::new(0),
@@ -240,8 +252,23 @@ impl Os {
     ///
     /// Callers must drop the returned [`KernelLockGuard`] before suspending a fiber, entering guest
     /// Wasm, or awaiting an async future (Invariant I5).
+    ///
+    /// A panic while the guard is held poisons the lock, and is the OS's fault at once
+    /// (`docs/arch.md` §13.3): the OS ends as `Faulted`, on whichever thread the panic was.
     pub fn lock_kernel(&self) -> Result<KernelLockGuard<'_>, KernelBug> {
-        acquire_kernel_lock(&self.kernel, &self.metrics)
+        acquire_kernel_lock(&self.kernel, &self.metrics, &self.fault)
+    }
+
+    /// The kernel state of an OS whose tasks have stopped, whether or not a panic poisoned the
+    /// lock: for what a run leaves behind (its output, its crash reports), which is kept as far
+    /// as it got even when the OS faulted.
+    pub(crate) fn lock_kernel_at_end(&self) -> MutexGuard<'_, KernelState> {
+        self.kernel.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Where a panic in one of this OS's tasks is recorded (`docs/arch.md` §13.3).
+    pub(crate) const fn fault(&self) -> &FaultLatch {
+        &self.fault
     }
 
     /// Returns `true` if the per-OS kernel lock is currently held.

@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
+use wasmos_kernel::fault::FaultLatch;
 use wasmos_kernel::state::KernelState;
 
 use crate::error::{KernelBug, OsOutcome};
@@ -199,6 +200,7 @@ pub struct KernelLockGuard<'a> {
     guard: MutexGuard<'a, KernelState>,
     acquired_at: Instant,
     metrics: &'a SchedulerMetricsInner,
+    fault: &'a FaultLatch,
 }
 
 impl Deref for KernelLockGuard<'_> {
@@ -219,6 +221,12 @@ impl Drop for KernelLockGuard<'_> {
     fn drop(&mut self) {
         let held_ns = duration_to_u64_ns(self.acquired_at.elapsed());
         self.metrics.record_lock_hold(held_ns);
+        // A panic is unwinding through the lock, which poisons it: no task of the OS can go
+        // on. The OS ends now, without waiting for one of them to find the poison, and also
+        // when the panic is on a thread that is none of its tasks (`docs/arch.md` §13.3).
+        if std::thread::panicking() {
+            self.fault.note_unwinding();
+        }
     }
 }
 
@@ -227,6 +235,7 @@ impl Drop for KernelLockGuard<'_> {
 pub(crate) fn acquire_kernel_lock<'a>(
     mutex: &'a Mutex<KernelState>,
     metrics: &'a SchedulerMetricsInner,
+    fault: &'a FaultLatch,
 ) -> Result<KernelLockGuard<'a>, KernelBug> {
     let (guard, acquired_at, wait_ns, contended) = match mutex.try_lock() {
         Ok(guard) => (guard, Instant::now(), 0, false),
@@ -248,6 +257,7 @@ pub(crate) fn acquire_kernel_lock<'a>(
         guard,
         acquired_at,
         metrics,
+        fault,
     })
 }
 

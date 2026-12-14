@@ -91,27 +91,6 @@ pub fn acquire_ofd_pos(ctx: &mut SyscallCtx<'_>, ofd_id: u64) -> Result<(), Sysc
     Ok(())
 }
 
-struct PanicWakeGuard {
-    slot: Arc<Mutex<Option<Result<HostFsResult, Errno>>>>,
-    wq: WaitQueue,
-    done: OpDoneSignal,
-    armed: bool,
-}
-
-impl Drop for PanicWakeGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            if let Ok(mut g) = self.slot.lock() {
-                if g.is_none() {
-                    *g = Some(Err(Errno::Eio));
-                }
-            }
-            self.done.signal();
-            self.wq.notify(POLLIN);
-        }
-    }
-}
-
 /// Polls an existing pending host-FS op for `ctx.tid`, or spawns `work` on Tokio's blocking pool
 /// (retaining `pin_ofd` if `Some` so concurrent `close`/`dup2` cannot invalidate or swap the OFD).
 pub fn run_host_fs_op_pinned(
@@ -155,19 +134,16 @@ pub fn run_host_fs_op_pinned(
             done: done.clone(),
         },
     );
+    // Off the kernel lock and off every vCPU, so nothing waits for this task's result but the
+    // thread that asked: a panic in `work` is the OS's fault (`docs/arch.md` §13.3), and the
+    // thread is woken with `EIO` all the same.
+    let fault = ctx.kernel.fault().clone();
     rt.spawn_blocking(move || {
-        let mut wake_guard = PanicWakeGuard {
-            slot: Arc::clone(&slot),
-            wq: wq.clone(),
-            done: done.clone(),
-            armed: true,
-        };
-        let res = work();
+        let res = fault.run("a host filesystem operation", work).unwrap_or(Err(Errno::Eio));
         if let Ok(mut g) = slot.lock() {
             *g = Some(res);
         }
         done.signal();
-        wake_guard.armed = false;
         wq.notify(POLLIN);
     });
     AsyncFsStep::Blocked

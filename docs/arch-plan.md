@@ -35,7 +35,7 @@ M0 is mostly toolchain and pipeline work in `T` and `P`. It can run in parallel 
 
 ## Status board
 
-Last updated: 2026-12-13. This is the only place status is recorded.
+Last updated: 2026-12-14. This is the only place status is recorded.
 
 | Status | Meaning |
 |---|---|
@@ -217,14 +217,14 @@ Last updated: 2026-12-13. This is the only place status is recorded.
 |---|---|---|---|---|---|
 | M8-01 | The Host object | M | Opus 5.5 | M7-01 | `done` |
 | M8-02 | Multi-OS tests | M | Opus 5.5 | M8-01 | `done` |
-| M8-03 | Failure containment | M | Fable 5.2 | M8-01 | `ready` |
+| M8-03 | Failure containment | M | Fable 5.2 | M8-01 | `done` |
 | M8-04 | Admission and host limits | M | Opus 5.5 | M8-01 | `ready` |
 | M8-05 | The `oci` crate | L | Opus 5.5 | M1-04 | `ready` |
 | M8-06 | `wasmosd` | L | Fable 5.2 | M8-01 | `ready` |
 | M8-07 | CLI as a client | M | Opus 5.5 | M8-06 | `waiting` |
 | M8-08 | Observability | S | Opus 5.5 | M8-06 | `waiting` |
 | M8-09 | Daemon shutdown | S | Opus 5.5 | M8-06 | `waiting` |
-| M8-10 | Security document | S | Fable 5.2 | M8-03 | `waiting` |
+| M8-10 | Security document | S | Fable 5.2 | M8-03 | `ready` |
 | M8-11 | Compilation cache in the daemon | S | Opus 5.5 | M8-01 | `ready` |
 
 ## Rules for every change
@@ -492,6 +492,7 @@ Repo: K · Depends: none · Model: Fable 5.2
 - **Do:** Replace the patch against one crate's tarball with a branch of the Wasmtime repository. Make nested Wasm entry on a fiber inherit the stack limit, and add a nesting depth cap (arch §3.6). Add the E9 recursion test. Name the on-disk compilation cache after the fork revision, so compiled code never outlives a fork change (arch §15).
 - **Also:** the toolchain's engine-safepoint test (`postlink/0.1.0/tests/safepoint`, from M0-22) rebuilds the patched engine itself: `tests/run-safepoint.sh` downloads the wasmos patch files at the commit postlink pins for `wasmos-abi` and applies them to Wasmtime from crates.io. Point that test at the fork instead, as a git dependency on a fork tag or commit in its `Cargo.toml`, and delete the script. The engine the toolchain tests on is then named directly, not chosen by the ABI pin.
 - **Done when:** unbounded Wasm → host → Wasm recursion ends in `SIGSEGV` for the process; CI builds from the fork; changing the fork revision invalidates the cache; the toolchain's safepoint test builds from the fork, and `run-safepoint.sh` is gone.
+- **Done already (M8-03, 2026-12-14):** a nested entry on a fiber inherits the stack limit, in the patch files as they are, and the recursion test runs from a guest binary (`crates/vm/tests/fault_boundary_lifecycle.rs`). The depth cap was there since M1. What is left here is the fork as a branch, the cache name, and the toolchain's test.
 
 ### M0-19 · Switch to v2 `S`
 Repo: K, T, P · Depends: M0-03 to M0-09, M0-11 to M0-15, M0-22 · Model: Opus 5.5
@@ -1914,6 +1915,15 @@ Repo: K · Depends: M8-01 · Model: Opus 5.5
 Repo: K · Depends: M8-01 · Model: Fable 5.2
 - **Do:** Catch panics at each OS's task boundary and end that OS as `Faulted`. Audit every path where Wasmtime aborts the process and show it is unreachable or tested.
 - **Done when:** an injected kernel panic in one OS leaves the others running.
+- **Outcome (2026-12-14):**
+  - **What was there:** a panic in a syscall already ended its OS, by way of the `JoinSet` of the vCPU tasks, as `Faulted("kernel invariant violated: vCPU worker task panicked")`: no message, and nothing that says which panic. A panic in a blocking host filesystem operation was swallowed (the caller got `EIO` and the OS went on to exit 0). A panic in a host socket task ended the task unseen and left the guest waiting on its socket for good, and so did a panic under the kernel lock on a thread that is none of the OS's tasks: the OS never ended.
+  - **`FaultLatch` (`crates/kernel/src/fault.rs`; `docs/arch.md` §13.3):** one per OS, made with the kernel state. It catches a panic (`run` for a closure, `contain` and `poll` for a future, `drop_for` for what a cancelled task held), records the first as the OS's fault and raises the OS's alarm, which the VM sets to stop the scheduler and interrupt every vCPU. The reason is `kernel panic in <task>: <message>`, the message cut at 1 KiB. A payload whose own destructor panics is dropped a bounded number of times and then leaked.
+  - **Every task behind it:** vCPU loops, the timer, wake and console tasks and the supervisor are `OsTask`s (`crates/vm/src/os_task.rs`), which replaces three wrapper futures that each tracked their guards by hand. Host socket tasks are wrapped in `SocketTaskRegistry::spawn`, blocking host filesystem operations and the two teardown tasks in `FaultLatch::run`; a blocking task that is awaited turns its `JoinError` into `KernelBug::Panic` with the message (`join_bug`). `Host::create_os`, `Os::start` and `Os::inspect` return a panic as `KernelError::Bug(KernelBug::Panic)` instead of panicking in the embedder's task.
+  - **The kernel lock:** its guard notes the fault when a panic drops it, so an OS whose lock is poisoned ends at once whichever thread panicked. The teardown reads the output through the poisoned lock, so a `Faulted` run keeps what it wrote. Every lock shared between OSes already ignored poisoning; checked one by one, listed in §13.3.
+  - **The audit, and what it found:** §13.3 lists each path that ends the host process, with why a guest cannot reach it and the test that shows it. One was reachable. The fork gave every nested entry into Wasm on a fiber a fresh 128 MiB stack budget, so a dynamically linked guest that recursed 200,000 frames between calls across libraries ran off the 256 MiB fiber stack well before the depth cap of 128, and Wasmtime aborted the process (`execution on async fiber has overflowed its stack`): E9, from a guest binary. `EntryStoreContext::enter_wasm` now keeps a limit that is already in force on the same stack (`patches/wasmtime-49.0.6-submilli.patch`, 14 lines), which is the stack-limit half of M0-18; the process gets `SIGSEGV`. `docs/arch.md` §3.6 described the inherited limit as built; now it is.
+  - **Tests:** `crates/vm/tests/failure_containment.rs`: four busybox OSes of three vCPUs on a Host of four workers, one of which panics in a syscall. It ends `Faulted` with the panic's message and its output; the other three are still listed as running with all their vCPUs, a fifth OS starts and exits 0 with busybox still compiled once, and the three then answer and exit 0, with no OS and no address space left on the Host. Five more: a panic in a syscall, in a blocking host operation, in a host socket task, under the kernel lock on another thread, and at boot. Five of the six fail without the change. `fault_boundary_lifecycle.rs` has the recursion that aborted the host. `crates/kernel/src/fault.rs` and `os_task.rs` have unit tests, and `crates/vm/tests/architecture_guards_faults.rs` fails for a file that starts a task and is not on its list of boundaries, for `panic = "abort"` in any profile, and for a use of the engine's debugger or of `unload_process_handlers`.
+  - **Left out:** the panic's location is in the host's standard error, from the default hook, not in the outcome: a hook is the embedder's to set. The tasks of a virtual network that carry connections in from the host are the network's, not an OS's; a panic there ends that connection and faults no OS. A panic in a destructor during another panic, in a signal handler, or a failed allocation still ends the host: §13.3 says what keeps a guest from causing one. The audit was run on macOS arm64; the Linux paths were read, not run.
+  - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings`, and the same for `crates/wpkg` and `fuzz`; `cargo test --workspace --all-targets` with the `wpkg` and `fuzz` tests (1,365 passed, 0 failed, 4 ignored); `scripts/check-fixtures.py` (56); `tests/conformance/runner.py` (45 passed, 0 failed); `scripts/apply-wasmtime-patch.py` accepts the vendored tree. The six containment tests take about 1.3 s together and passed 15 times out of 15.
 
 ### M8-04 · Admission and host limits `M`
 Repo: K · Depends: M8-01 · Model: Opus 5.5

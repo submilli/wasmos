@@ -247,7 +247,7 @@ index 89c5d49..f0b1034 100644
                  OnRelease::ReturnPending => Poll::Pending,
                  OnRelease::ReturnReady => Poll::Ready(Ok(me.fiber.take())),
 diff --git a/src/runtime/func.rs b/src/runtime/func.rs
-index 9fe6288..f1c636b 100644
+index 9fe6288..60905de 100644
 --- a/src/runtime/func.rs
 +++ b/src/runtime/func.rs
 @@ -1128,6 +1128,29 @@ impl Func {
@@ -280,7 +280,42 @@ index 9fe6288..f1c636b 100644
      /// Perform dynamic checks that the arguments given to us match
      /// the signature of this function and are appropriate to pass to this
      /// function.
-@@ -2189,6 +2212,30 @@ impl<T> Caller<'_, T> {
+@@ -1577,13 +1600,27 @@ impl EntryStoreContext {
+             // golly it'll get nigh-infinite stack in which case the limit is 0.
+             let wasm_stack_limit =
+                 stack_pointer.saturating_sub(store.engine().config().max_wasm_stack);
+-            let prev_stack = unsafe {
+-                mem::replace(
+-                    &mut *store.0.vm_store_context().stack_limit.get(),
+-                    wasm_stack_limit,
+-                )
+-            };
+-            stack_limit = Some(prev_stack);
++            // A nested entry on a fiber (`Func::call_on_fiber`) runs on the
++            // stack of the entry it is nested in, and a fiber's limit is its
++            // own (`FiberResumeState::stack_limit`). So a limit already in
++            // force that lies between the new one and the stack pointer is the
++            // outer entry's, on this stack, and it is kept: every entry nested
++            // on a fiber shares the `max_wasm_stack` of the outermost one.
++            // Giving each a fresh budget would let wasm -> host -> wasm
++            // recursion run off the end of the fiber stack, which aborts the
++            // process.
++            let current_limit = unsafe { *store.0.vm_store_context().stack_limit.get() };
++            if current_limit >= wasm_stack_limit && current_limit <= stack_pointer {
++                stack_limit = None;
++            } else {
++                let prev_stack = unsafe {
++                    mem::replace(
++                        &mut *store.0.vm_store_context().stack_limit.get(),
++                        wasm_stack_limit,
++                    )
++                };
++                stack_limit = Some(prev_stack);
++            }
+         }
+ 
+         unsafe {
+@@ -2189,6 +2226,30 @@ impl<T> Caller<'_, T> {
      pub fn fuel_async_yield_interval(&mut self, interval: Option<u64>) -> Result<()> {
          self.store.fuel_async_yield_interval(interval)
      }

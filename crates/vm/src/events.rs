@@ -19,9 +19,7 @@
 #![forbid(unsafe_code)]
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -31,6 +29,7 @@ use wasmos_kernel::tty::WinSize;
 
 use crate::error::{KernelBug, VmInputEvent};
 use crate::os::Os;
+use crate::os_task::OsTask;
 use crate::run_queue::{VcpuTaskGuard, VcpuTracker};
 
 /// Applies a single host/embedder [`VmInputEvent`] under the per-OS kernel lock.
@@ -248,48 +247,24 @@ pub(crate) async fn console_input_task(os: Arc<Os>, input: Arc<Notify>) -> Resul
     }
 }
 
-type BoxedEventFuture = Pin<Box<dyn Future<Output = Result<(), KernelBug>> + Send>>;
+/// An event task of an OS as a task of the worker pool: when it ends, its future drops first
+/// (releasing its `Arc<Os>`), then the guard that signals the [`VcpuTracker`].
+type EventTask = OsTask<Result<(), KernelBug>, VcpuTaskGuard>;
 
-struct TrackedEventFuture {
-    // Field drop order is load-bearing (RFC 1857): `inner` drops FIRST (releasing its `Arc<Os>`
-    // and any channel receiver), and `_tracker` drops LAST (signalling `VcpuTracker`).
-    inner: Option<BoxedEventFuture>,
-    _tracker: VcpuTaskGuard,
+fn event_task(
+    os: &Arc<Os>,
+    tracker: &Arc<VcpuTracker>,
+    name: &'static str,
+    future: impl Future<Output = Result<(), KernelBug>> + Send + 'static,
+) -> EventTask {
+    OsTask::new(name, os.fault(), future, tracker.enter())
 }
-
-impl Future for TrackedEventFuture {
-    type Output = Result<(), KernelBug>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let _worker_scope = crate::host::HostWorkerScope::enter();
-        let me = self.as_mut().get_mut();
-        let Some(fut) = me.inner.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
-        match fut.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(out) => {
-                me.inner = None;
-                Poll::Ready(out)
-            }
-        }
-    }
-}
-
-fn assert_event_future_send<F: Future<Output = Result<(), KernelBug>> + Send + 'static>(_: &F) {}
 
 const _: fn(Arc<Os>, Arc<VcpuTracker>, Arc<Notify>) = |os, tracker, input| {
-    let tf = timer_task(Arc::clone(&os));
-    let nf = net_wake_task(Arc::clone(&os));
-    let cf = console_input_task(os, input);
-    assert_event_future_send(&tf);
-    assert_event_future_send(&nf);
-    assert_event_future_send(&cf);
-    let tracked = TrackedEventFuture {
-        inner: Some(Box::pin(tf)),
-        _tracker: tracker.enter(),
-    };
-    assert_event_future_send(&tracked);
+    fn assert_send<F: Future + Send + 'static>(_: &F) {}
+    assert_send(&event_task(&os, &tracker, "the timer task", timer_task(Arc::clone(&os))));
+    assert_send(&net_wake_task(Arc::clone(&os)));
+    assert_send(&console_input_task(os, input));
 };
 
 /// Spawns the per-OS timer task, socket/async-FS wake task, and optional console input task onto
@@ -298,21 +273,15 @@ const _: fn(Arc<Os>, Arc<VcpuTracker>, Arc<Notify>) = |os, tracker, input| {
 pub(crate) fn spawn_os_event_tasks(
     os: &Arc<Os>,
     tracker: &Arc<VcpuTracker>,
-    join_set: &mut JoinSet<Result<(), KernelBug>>,
+    join_set: &mut JoinSet<Option<Result<(), KernelBug>>>,
 ) {
     let handle = os.host.worker_pool();
     join_set.spawn_on(
-        TrackedEventFuture {
-            inner: Some(Box::pin(timer_task(Arc::clone(os)))),
-            _tracker: tracker.enter(),
-        },
+        event_task(os, tracker, "the timer task", timer_task(Arc::clone(os))),
         handle,
     );
     join_set.spawn_on(
-        TrackedEventFuture {
-            inner: Some(Box::pin(net_wake_task(Arc::clone(os)))),
-            _tracker: tracker.enter(),
-        },
+        event_task(os, tracker, "the wake task", net_wake_task(Arc::clone(os))),
         handle,
     );
     let tty_input = os
@@ -320,12 +289,7 @@ pub(crate) fn spawn_os_event_tasks(
         .ok()
         .and_then(|k| k.tty.enabled.then(|| k.console.input_notify()).flatten());
     if let Some(input) = tty_input {
-        join_set.spawn_on(
-            TrackedEventFuture {
-                inner: Some(Box::pin(console_input_task(Arc::clone(os), input))),
-                _tracker: tracker.enter(),
-            },
-            handle,
-        );
+        let task = console_input_task(Arc::clone(os), input);
+        join_set.spawn_on(event_task(os, tracker, "the console input task", task), handle);
     }
 }

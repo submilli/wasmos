@@ -16,9 +16,7 @@
 #![forbid(unsafe_code)]
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use tokio::task::JoinSet;
 use wasmos_kernel::crash::{CrashReason, CrashReport, signal_name};
@@ -43,6 +41,7 @@ use crate::lifecycle::{
     exec_replace_process, finish_process, finish_single_thread, spawn_new_process,
 };
 use crate::os::Os;
+use crate::os_task::{OsTask, join_bug};
 use crate::process_vm::{ChargedFiber, PostStep, ProcessVm};
 use crate::run_queue::{VcpuTaskGuard, VcpuTracker};
 use crate::thread_ctx::{activate_thread_before_step, save_thread_after_step};
@@ -381,91 +380,49 @@ impl Drop for OsActiveVcpuGuard {
     }
 }
 
-type BoxedVcpuFuture = Pin<Box<dyn Future<Output = Result<(), KernelBug>> + Send>>;
+/// One vCPU of an OS as a task of the worker pool. Its guards drop in this order once the loop
+/// and any `ProcessVm` it had checked out are gone: the first decrements `active_vcpus` and
+/// releases the task's `Arc<Os>`, the second signals the [`VcpuTracker`].
+type VcpuTask = OsTask<Result<(), KernelBug>, (OsActiveVcpuGuard, VcpuTaskGuard)>;
 
-struct TrackedVcpuFuture {
-    // Field drop order is load-bearing (RFC 1857): `inner` drops FIRST (releasing any checked-out
-    // `ProcessVm` and its `Store`), `_os_vcpu` drops SECOND (decrementing `active_vcpus` and
-    // releasing this task's `Arc<Os>`), and `_tracker` drops LAST (signalling `VcpuTracker`).
-    inner: Option<BoxedVcpuFuture>,
-    _os_vcpu: OsActiveVcpuGuard,
-    _tracker: VcpuTaskGuard,
+fn vcpu_task(os: &Arc<Os>, tracker: &Arc<VcpuTracker>) -> VcpuTask {
+    os.note_vcpu_started();
+    let guards = (OsActiveVcpuGuard(Arc::clone(os)), tracker.enter());
+    OsTask::new("a vCPU", os.fault(), vcpu_loop(Arc::clone(os)), guards)
 }
-
-impl Future for TrackedVcpuFuture {
-    type Output = Result<(), KernelBug>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let _worker_scope = crate::host::HostWorkerScope::enter();
-        let me = self.as_mut().get_mut();
-        let Some(fut) = me.inner.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
-        match fut.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(out) => {
-                me.inner = None;
-                Poll::Ready(out)
-            }
-        }
-    }
-}
-
-fn assert_vcpu_future_send<F: Future<Output = Result<(), KernelBug>> + Send + 'static>(_: &F) {}
 
 const _: fn(Arc<Os>, Arc<VcpuTracker>) = |os, tracker| {
-    let fut = vcpu_loop(Arc::clone(&os));
-    assert_vcpu_future_send(&fut);
-    let tracked = TrackedVcpuFuture {
-        inner: Some(Box::pin(fut)),
-        _os_vcpu: OsActiveVcpuGuard(os),
-        _tracker: tracker.enter(),
-    };
-    assert_vcpu_future_send(&tracked);
+    fn assert_send<F: Future + Send + 'static>(_: &F) {}
+    assert_send(&vcpu_loop(Arc::clone(&os)));
+    assert_send(&vcpu_task(&os, &tracker));
 };
 
 /// Spawns the per-OS timer/host-event tasks plus `os.vcpu_count()` parallel [`vcpu_loop`] tasks
 /// onto [`crate::Host`]'s worker pool and awaits completion (`docs/arch.md` §4.1, §4.2, §4.6;
 /// `docs/arch-plan.md` M2-03, M2-04).
+///
+/// Each task is an [`OsTask`]: a panic in one is recorded as the OS's fault, which ends the OS,
+/// and the task's result here is `None` (`docs/arch.md` §13.3).
 pub(crate) async fn run_vcpu_loops(os: &Arc<Os>, tracker: &Arc<VcpuTracker>) -> Result<(), KernelBug> {
     let mut join_set = JoinSet::new();
     crate::events::spawn_os_event_tasks(os, tracker, &mut join_set);
     let handle = os.host.worker_pool();
     for _ in 0..os.vcpu_count() {
-        os.note_vcpu_started();
-        let tracker_guard = tracker.enter();
-        let task_os = Arc::clone(os);
-        let fut = TrackedVcpuFuture {
-            inner: Some(Box::pin(vcpu_loop(Arc::clone(&task_os)))),
-            _os_vcpu: OsActiveVcpuGuard(task_os),
-            _tracker: tracker_guard,
-        };
-        join_set.spawn_on(fut, handle);
+        join_set.spawn_on(vcpu_task(os, tracker), handle);
     }
 
     while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(Ok(())) => {}
-            Ok(Err(bug)) => {
-                os.sched.shutdown();
-                os.bump_epoch_for_shutdown();
-                join_set.abort_all();
-                while join_set.join_next().await.is_some() {}
-                return Err(bug);
-            }
-            Err(join_err) => {
-                os.sched.shutdown();
-                os.bump_epoch_for_shutdown();
-                join_set.abort_all();
-                while join_set.join_next().await.is_some() {}
-                let msg = if join_err.is_panic() {
-                    "vCPU worker task panicked"
-                } else {
-                    "vCPU worker task cancelled unexpectedly"
-                };
-                return Err(KernelBug::Invariant(msg));
-            }
-        }
+        let bug = match joined {
+            Ok(Some(Ok(()))) => continue,
+            Ok(Some(Err(bug))) => bug,
+            Ok(None) => KernelBug::Panic(os.fault().reason().unwrap_or_default()),
+            Err(err) => join_bug("a task of the OS", "a task of the OS was cancelled", err),
+        };
+        os.sched.shutdown();
+        os.bump_epoch_for_shutdown();
+        join_set.abort_all();
+        while join_set.join_next().await.is_some() {}
+        return Err(bug);
     }
     Ok(())
 }

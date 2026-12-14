@@ -234,11 +234,17 @@ pub(crate) fn offload_process_exit_teardown(
         os.sched.remove_running_for_teardown(pid);
     }
 
+    // Nothing awaits this task, so it is a boundary of its own (`docs/arch.md` §13.3): a panic
+    // in the writeback or in dropping the `Store` is the OS's fault, and the guard still
+    // finishes the process as it unwinds.
+    let fault = os.fault().clone();
     os.host.worker_pool().spawn_blocking(move || {
-        let mut guard = guard;
-        write_back_shared_mappings(&proc_vm, &plan);
-        drop(proc_vm);
-        guard.complete();
+        fault.run("a process teardown", move || {
+            let mut guard = guard;
+            write_back_shared_mappings(&proc_vm, &plan);
+            drop(proc_vm);
+            guard.complete();
+        });
     });
     Ok(PostStep::Detached)
 }
@@ -314,10 +320,13 @@ pub(crate) fn spawn_exec_old_vm_teardown(
     plan: BindMmapTeardownPlan,
     guard: ExecTeardownGuard,
 ) {
+    let fault = os.fault().clone();
     os.host.worker_pool().spawn_blocking(move || {
-        let mut guard = guard;
-        write_back_shared_mappings(&old_proc_vm, &plan);
-        drop(old_proc_vm);
-        guard.complete();
+        fault.run("an exec teardown", move || {
+            let mut guard = guard;
+            write_back_shared_mappings(&old_proc_vm, &plan);
+            drop(old_proc_vm);
+            guard.complete();
+        });
     });
 }

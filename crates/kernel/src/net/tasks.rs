@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
+use crate::fault::FaultLatch;
+
 /// Interest bit requesting host read/EOF readiness notification.
 pub(super) const ARM_READ: u8 = 1 << 0;
 /// Interest bit requesting host write readiness notification (only when send buffer was full).
@@ -78,6 +80,8 @@ struct TaskRegistryShared {
     inner: Mutex<TaskRegistryInner>,
     live: AtomicUsize,
     drained: Notify,
+    /// The boundary every task runs behind: a panic in one is the OS's fault.
+    fault: FaultLatch,
 }
 
 /// Per-OS owner of all active host socket Tokio tasks (`docs/arch-plan.md` M2-05).
@@ -122,6 +126,7 @@ impl SocketTaskRegistry {
                 }),
                 live: AtomicUsize::new(0),
                 drained: Notify::new(),
+                fault: FaultLatch::new(),
             }),
         }
     }
@@ -153,9 +158,12 @@ impl SocketTaskRegistry {
             registry: self.clone(),
             id,
         };
+        // A panic in the task would otherwise end it unseen, and leave the socket it served
+        // silent for good (`docs/arch.md` §13.3).
+        let contained = self.shared.fault.contain("a host socket task", fut);
         let join_handle = rt.spawn(async move {
             let _guard = guard;
-            fut.await;
+            contained.await;
         });
         let abort_handle = join_handle.abort_handle();
 
@@ -182,6 +190,13 @@ impl SocketTaskRegistry {
             abort_handle,
             disarmed: false,
         })
+    }
+
+    /// Where a panic in one of this OS's tasks is recorded (`docs/arch.md` §13.3). The OS has
+    /// one latch, and this registry is where it is made.
+    #[must_use]
+    pub fn fault(&self) -> &FaultLatch {
+        &self.shared.fault
     }
 
     pub(super) fn unregister(&self, id: u64) {

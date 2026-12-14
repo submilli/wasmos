@@ -6,8 +6,8 @@
 //!   Inside a running OS, guest faults never escape the scheduler — they become a fatal signal or
 //!   an `Errno` for that process. They surface in [`KernelError::Guest`] only when compiling or
 //!   booting the main process's initial image, before the vCPUs start.
-//! - [`KernelBug`]: broken kernel/VM invariant, host provider failure, or internal Wasmtime bug.
-//!   Ends the current OS run with [`OsOutcome::Faulted`] without affecting other OSes.
+//! - [`KernelBug`]: broken kernel/VM invariant, host provider failure, internal Wasmtime bug, or
+//!   a panic. Ends the current OS run with [`OsOutcome::Faulted`] without affecting other OSes.
 //!
 //! Blanket `From<wasmtime::Error>` conversions are intentionally absent so every Wasmtime error
 //! must be explicitly classified at its call site.
@@ -233,6 +233,9 @@ pub enum KernelBug {
     Host(String),
     /// Unexpected internal error or `WasmtimeBug` reported by Wasmtime.
     Engine(wasmtime::Error),
+    /// A panic, caught at the boundary of the task of the OS it happened in (`docs/arch.md`
+    /// §13.3): which task, and the panic's message.
+    Panic(String),
 }
 
 impl fmt::Display for KernelBug {
@@ -241,6 +244,7 @@ impl fmt::Display for KernelBug {
             Self::Invariant(msg) => write!(f, "kernel invariant violated: {msg}"),
             Self::Host(msg) => write!(f, "host failure: {msg}"),
             Self::Engine(e) => write!(f, "internal engine error: {e:#}"),
+            Self::Panic(reason) => f.write_str(reason),
         }
     }
 }
