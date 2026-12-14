@@ -63,6 +63,13 @@ pub struct Native {
 }
 
 impl Native {
+    /// Whether there is code of the program: without, compiled code runs all of it, and is
+    /// compiled as for a module that has no native code (`compile`).
+    #[must_use]
+    pub fn is_built(&self) -> bool {
+        self.compiled.is_some()
+    }
+
     /// Whether compiled code runs any of guest function `index`. One it runs nothing of
     /// needs no compiled body: no address of it is ever passed to that.
     #[must_use]

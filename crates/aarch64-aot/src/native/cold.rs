@@ -77,7 +77,7 @@ impl Emit<'_> {
             self.code.tbz(true, t1, 63, overflow);
         } else {
             self.code.emit(asm::lsr(t1, t1, 63));
-            self.code.cbz(true, true, t1, overflow);
+            self.jump_if_not_zero(t1, overflow);
         }
     }
 
@@ -94,7 +94,7 @@ impl Emit<'_> {
             self.code.tbz(false, t0, 63, at);
         } else {
             self.code.emit(asm::lsr(t0, t0, 63));
-            self.code.cbz(false, true, t0, at);
+            self.jump_if_zero(t0, at);
         }
         self.code.bind(back);
         self.later(Stub::Poll { at, back, pc });

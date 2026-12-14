@@ -128,3 +128,51 @@ fn code_that_was_changed_is_refused() {
     blob.words.pop();
     assert_eq!(refused(blob).map(|(_, why)| why), Some(Why::Table));
 }
+
+/// A static executable of one segment that is `code`, which starts at its first word.
+fn executable(code: &[u32]) -> Vec<u8> {
+    const AT: u64 = 0x40_0000;
+    const HEADERS: u64 = 64 + 56;
+    let size = HEADERS + 4 * code.len() as u64;
+    let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    // `ET_EXEC`, `EM_AARCH64`, version, entry, where the program headers and the sections are.
+    for half in [2_u16, 183] {
+        elf.extend(half.to_le_bytes());
+    }
+    elf.extend(1_u32.to_le_bytes());
+    for word in [AT + HEADERS, 64, 0] {
+        elf.extend(word.to_le_bytes());
+    }
+    elf.extend(0_u32.to_le_bytes());
+    // Sizes: this header, a program header and how many, a section header and how many.
+    for half in [64_u16, 56, 1, 64, 0, 0] {
+        elf.extend(half.to_le_bytes());
+    }
+    // `PT_LOAD`, readable and executable, the whole file.
+    for word in [1_u32, 5] {
+        elf.extend(word.to_le_bytes());
+    }
+    for word in [0, AT, AT, size, size, 0x1_0000] {
+        elf.extend(word.to_le_bytes());
+    }
+    elf.extend(code.iter().flat_map(|word| word.to_le_bytes()));
+    elf
+}
+
+/// A function may be longer than a conditional branch reaches, which is 1 MiB: the Go
+/// compiler has some. Everything in it that goes to the end of the function, where the
+/// ways out of it are, has to get there.
+#[test]
+fn a_function_longer_than_a_branch_reaches_is_built() {
+    const BODY: usize = 300_000;
+    // loop: bl leaf; add x1, x1, #1 ...; cbnz x0, loop; ret; leaf: ret
+    let back = (-(BODY as i32 + 1) as u32) & 0x7_ffff;
+    let mut code = vec![0x9400_0000 | (BODY as u32 + 3)];
+    code.extend(std::iter::repeat_n(0x9100_0421, BODY));
+    code.extend([0xb500_0000 | back << 5, 0xd65f_03c0, 0xd65f_03c0]);
+    let native = native_code(&executable(&code), HOST).unwrap_or_else(|e| panic!("translate: {e}"));
+    assert!(native.is_built(), "no code was built");
+    assert!(native.stats.blocks > 3 && native.stats.skipped == 0, "{:?}", native.stats);
+    assert!(native.blob.code as usize > BODY, "{} words of code", native.blob.code);
+    assert_eq!(verify(&native.blob, owned(&native), HOST), Ok(()));
+}

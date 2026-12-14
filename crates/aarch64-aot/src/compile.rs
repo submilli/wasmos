@@ -36,6 +36,9 @@ struct GuestCode {
     /// The guest's code as machine code, in a module that has it (`native`): built when the
     /// engine first asks for one of its functions, for the memory layout the engine has.
     native: OnceLock<Native>,
+    /// `layout` without the native code: what guest functions are compiled with when that
+    /// code could not be built.
+    plain: OnceLock<Layout>,
 }
 
 /// How a file is translated.
@@ -71,12 +74,29 @@ impl GuestCode {
 
     /// In a module with native code, the body of a guest function that compiled code runs
     /// nothing of: one instruction that traps, which the engine takes as it is. Nothing is
-    /// compiled for it. `None` for any other function.
+    /// compiled for it. `None` for any other function, which is then compiled. Asked for
+    /// every guest function and enter-anywhere copy before it is, so the code is built by
+    /// the time `guest_layout` is.
     fn unreached(&self, index: DefinedFuncIndex, cx: &ForeignMachineCx<'_>) -> WasmResult<Option<ForeignMachineCode>> {
-        let guest = index.index().checked_sub(SYNTHETIC_FUNCS as usize).filter(|&guest| guest < self.program.functions.len());
-        match (self.layout.native, guest) {
-            (Some(_), Some(guest)) if !self.native(cx)?.runs_compiled(guest) => crate::machine::unreached(cx).map(Some),
-            _ => Ok(None),
+        let (Some(_), Some(guest)) = (self.layout.native, index.index().checked_sub(SYNTHETIC_FUNCS as usize)) else {
+            return Ok(None);
+        };
+        let native = self.native(cx)?;
+        if guest < self.program.functions.len() && !native.runs_compiled(guest) {
+            return crate::machine::unreached(cx).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// What a guest function is compiled with. In a module with native code every transfer
+    /// between guest functions goes to that code. If none could be built for the program,
+    /// that would be a way round for every call, so the functions are compiled as in a
+    /// module without it, and call each other. The engine asks for a function's machine
+    /// code before it has it compiled (`machine_code`), so by then the code was built or not.
+    fn guest_layout(&self) -> &Layout {
+        match self.native.get() {
+            Some(native) if !native.is_built() => self.plain.get_or_init(|| Layout { native: None, ..self.layout.clone() }),
+            _ => &self.layout,
         }
     }
 
@@ -104,9 +124,9 @@ impl ForeignFunctionSource for GuestCode {
             n => {
                 let guest = n.saturating_sub(SYNTHETIC_FUNCS as usize);
                 match guest.checked_sub(self.program.functions.len()) {
-                    None => lower::guest_function(cx, &self.program, &self.layout, guest, false),
+                    None => lower::guest_function(cx, &self.program, self.guest_layout(), guest, false),
                     Some(ordinal) => match self.program.twins.get(ordinal) {
-                        Some(&twin) => lower::guest_function(cx, &self.program, &self.layout, twin, true),
+                        Some(&twin) => lower::guest_function(cx, &self.program, self.guest_layout(), twin, true),
                         None => match self.native_role(index) {
                             Some(Role::Callee(Callee::Compiled(Helper::Fallback))) => lower::fallback_function(cx, &self.layout),
                             Some(Role::Callee(Callee::Compiled(Helper::Poll))) => lower::poll_function(cx, &self.layout),
@@ -187,6 +207,6 @@ fn translate_as(elf: &[u8], kind: Kind, options: Options) -> Result<Translation,
     let program = Program::new(Image::parse(elf, kind)?)?;
     let tables = Tables::plan(&program.image.exec_ranges)?;
     let envelope = envelope::build(&program, &tables, options.native && kind == Kind::Executable);
-    let code = GuestCode { program, layout: envelope.layout, segments: envelope.segments, native: OnceLock::new() };
+    let code = GuestCode { program, layout: envelope.layout, segments: envelope.segments, native: OnceLock::new(), plain: OnceLock::new() };
     Ok(Translation { envelope: envelope.wasm, code: Box::new(ForeignCode(Arc::new(code))) })
 }

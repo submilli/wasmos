@@ -28,6 +28,11 @@ pub(crate) fn body(native: &Native, role: Role, first: u32, cx: &ForeignMachineC
     let (blob, alignment) = match role {
         // The code finds its table from the page it is in.
         Role::Callee(Callee::Code) => (&native.blob, Some(CODE_ALIGNMENT)),
+        // Without code of the program there is nothing to move the registers for.
+        Role::Enter if !native.is_built() => {
+            made = thunk::enter_compiled();
+            (&made, None)
+        }
         Role::Enter => {
             made = thunk::enter(&native.regs, &vm(cx)?, native.host).ok_or_else(too_large)?;
             (&made, None)

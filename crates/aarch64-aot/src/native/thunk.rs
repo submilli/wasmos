@@ -296,3 +296,12 @@ pub fn unreached() -> Blob {
     code.emit(asm::UDF);
     code.finish().unwrap_or_default()
 }
+
+/// What [`enter`] is for a program no code was built for: compiled code runs from the
+/// address, which is what `fallback` does.
+#[must_use]
+pub fn enter_compiled() -> Blob {
+    let mut code = Code::default();
+    code.tail(Callee::Compiled(Helper::Fallback));
+    code.finish().unwrap_or_default()
+}
