@@ -1,5 +1,5 @@
-// What the RV64->Cranelift translating tier and HotSpot C1/C2 do for OpenJDK on WasmOS
-// (docs/arch.md §8.13, SUB-2574 / SUB-2575).
+// What the dynamic-code->Cranelift translating tier and HotSpot C1/C2 do for OpenJDK on WasmOS
+// (docs/arch.md §8.13 / §8.16, SUB-2574 / SUB-2575 / SUB-2717).
 //
 // Compile once with `javac` (inside WasmOS or on the host), then run under a release build of
 // wasmos on an idle machine with the translating tier off and on, or with `-Xint`:
@@ -15,11 +15,11 @@
 //     done
 //
 // Each line is a phase: its wall time, checksum value, and from `/proc/self/dyncall`
-// (docs/abi.md §12.7) the RV64 instructions it ran, how many of them ran as translated native
+// (docs/abi.md §12.7) the dynamic-code instructions it ran, how many of them ran as translated native
 // Cranelift regions, the regions translated for it, and the translation time. A phase prefix as
 // the first argument runs only matching phases.
 //
-// Each phase runs on a dedicated joined Java thread so its RV64 `call_stub` frame returns to C++
+// Each phase runs on a dedicated joined Java thread so its `call_stub` frame returns to C++
 // before `/proc/self/dyncall` is read, flushing exact per-phase dynamic-call counters.
 
 import java.lang.management.ManagementFactory;

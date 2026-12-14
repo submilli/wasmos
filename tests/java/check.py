@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenJDK (HotSpot Server JIT on RV64->Cranelift tier) under the kernel (SUB-2575).
+"""OpenJDK (HotSpot Server JIT on AArch64->Cranelift tier) under the kernel (SUB-2575, SUB-2717).
 
 Pulls the image with `wasmos pull` (unless `--no-pull`), runs `java -version`, compiles `Demo.java`
 with `/usr/bin/javac` inside WasmOS (for a JDK image, or with `--compiler-image` when testing a JRE
