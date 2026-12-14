@@ -35,6 +35,7 @@ use crate::loader::PreparedProcessVm;
 use crate::os::Os;
 use crate::os_config::OsConfig;
 use crate::os_instance::OsParts;
+use crate::os_registry::Admission;
 use crate::run_queue::OsRunQueue;
 
 /// What [`Os::start`] still needs from the configuration once the kernel state exists
@@ -138,7 +139,11 @@ pub(crate) fn init_root_fds(
 
 /// Builds the kernel state of a new [`Os`] from a validated `config`: the namespace, the
 /// console, the budget and the run queue, with no process in it yet (`docs/arch.md` §12.2).
-pub(crate) fn build_os(host: &Arc<Host>, mut config: OsConfig) -> Result<Os, KernelError> {
+pub(crate) fn build_os(
+    host: &Arc<Host>,
+    mut config: OsConfig,
+    admission: Admission,
+) -> Result<Os, KernelError> {
     let budget = MemoryBudget::with_config(config.memory_max, config.oom_policy, config.max_vmas);
     let net_names = join_network(&mut config, &budget)?;
     let vfs = build_vfs(&mut config, &budget, &net_names);
@@ -235,6 +240,7 @@ pub(crate) fn build_os(host: &Arc<Host>, mut config: OsConfig) -> Result<Os, Ker
         kernel,
         sched,
         host: Arc::clone(host),
+        admission,
         vcpus: config.vcpus,
         slice_ticks: config.slice_ticks,
         store_limits: config.store_limits,

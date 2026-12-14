@@ -33,9 +33,11 @@ use crate::epoch::{EpochRunGuard, EpochTicker};
 use crate::error::{KernelBug, KernelError};
 use crate::fault::VmResult;
 pub use crate::host_config::{
-    DEFAULT_FIBER_STACK_SIZE, HostConfig, MIN_FIBER_STACK_SIZE, default_worker_count,
+    DEFAULT_FIBER_STACK_SIZE, DEFAULT_HOST_MEMORY_SHARE, HostConfig, MIN_FIBER_STACK_SIZE,
+    MemoryAdmission, default_worker_count,
 };
 use crate::host_config::{max_wasm_stack_for_fiber, validate_host_config};
+use crate::host_limits::HostLimits;
 use crate::linker::build_shared_linker;
 use crate::module_cache::{ModuleCache, ModuleCacheStats};
 use crate::os_registry::{OsId, OsInfo, OsRegistry};
@@ -98,8 +100,11 @@ pub struct Host {
     region_modules: RegionModules,
     disk_cache: Option<DiskModuleCache>,
     ticker: EpochTicker,
-    /// Every OS this Host made that still exists (`docs/arch.md` §13.1).
+    /// Every OS this Host made that still exists, and what they hold for admission
+    /// (`docs/arch.md` §13.1, §13.4).
     oses: Arc<OsRegistry>,
+    /// What the host allowed when this Host was made (`docs/arch.md` §13.4).
+    limits: HostLimits,
 }
 
 impl Drop for Host {
@@ -143,7 +148,11 @@ impl Host {
     /// epoch ticker, module cache and, with [`HostConfig::cache_dir`], the on-disk compilation
     /// cache. `Host::new(HostConfig::default())` is a Host with no disk cache.
     ///
-    /// A configuration no Host can run with is [`KernelError::InvalidConfig`].
+    /// It reads the host's limits first ([`Self::limits`]; `docs/arch.md` §13.4): a share of
+    /// the host's memory ([`HostConfig::memory_admission`]) is a number of bytes from then on.
+    ///
+    /// A configuration no Host can run with is [`KernelError::InvalidConfig`], as is a share of
+    /// the memory of a host that does not report it.
     pub fn new(config: HostConfig<'_>) -> Result<Self, KernelError> {
         let version = cache_module_version();
         Self::build(config, &version, DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES)
@@ -182,7 +191,9 @@ impl Host {
             workers,
             epoch_tick_interval: tick_interval,
             fiber_stack_size,
+            memory_admission,
         } = config;
+        let limits = HostLimits::probe(memory_admission)?;
 
         let spawned_threads = Arc::new(AtomicUsize::new(0));
         let worker_pool = tokio::runtime::Builder::new_multi_thread()
@@ -273,7 +284,8 @@ impl Host {
             region_modules: RegionModules::default(),
             disk_cache,
             ticker,
-            oses: Arc::default(),
+            oses: Arc::new(OsRegistry::new(limits.admission_capacity)),
+            limits,
         })
     }
 
@@ -355,6 +367,23 @@ impl Host {
     #[must_use]
     pub fn os_count(&self) -> usize {
         self.oses.len()
+    }
+
+    /// What the host allowed when this Host was made, and what the Host admits
+    /// (`docs/arch.md` §13.4). [`HostLimits::warnings`] are the ones that fall short.
+    #[must_use]
+    pub const fn limits(&self) -> &HostLimits {
+        &self.limits
+    }
+
+    /// What this Host's OSes hold for admission: the memory limit of each, plus
+    /// [`crate::OS_OVERHEAD`], the OSes [`Self::create_os`] is making included
+    /// (`docs/arch.md` §13.4). [`HostLimits::admission_capacity`] less this is what is left.
+    ///
+    /// [`Self::create_os`]: crate::Host::create_os
+    #[must_use]
+    pub fn admitted_memory(&self) -> u64 {
+        self.oses.admitted()
     }
 
     /// Parses `submilli.target`, validates ABI v2 imports, and compiles (or retrieves from the

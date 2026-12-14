@@ -32,7 +32,7 @@ use crate::host::Host;
 use crate::inspect::MainProcess;
 use crate::metrics::{KernelLockGuard, SchedulerMetricsInner, acquire_kernel_lock};
 use crate::os_handle::OsState;
-use crate::os_registry::{OsId, Registration};
+use crate::os_registry::{Admission, OsId, Registration};
 use crate::process_vm::ProcessVm;
 use crate::run_queue::{OsRunQueue, VmRunState};
 use crate::session::BootSpec;
@@ -80,6 +80,8 @@ pub(crate) struct OsParts {
     pub(crate) kernel: KernelState,
     pub(crate) sched: Arc<OsRunQueue>,
     pub(crate) host: Arc<Host>,
+    /// The OS's share of what the Host admits, which its registration takes over.
+    pub(crate) admission: Admission,
     pub(crate) vcpus: usize,
     pub(crate) slice_ticks: u64,
     pub(crate) store_limits: StoreResourceLimits,
@@ -94,6 +96,7 @@ impl Os {
             kernel,
             sched,
             host,
+            admission,
             vcpus,
             slice_ticks,
             store_limits,
@@ -114,7 +117,7 @@ impl Os {
             alarm_sched.shutdown();
             alarm_host.bump_epoch(slice_ticks);
         });
-        let life = host.os_registry().register(vcpus, Arc::clone(&budget), Arc::clone(&sched));
+        let life = host.os_registry().register(admission, vcpus, Arc::clone(&budget), Arc::clone(&sched));
         Self {
             main: MainProcess::new(kernel.main_pid),
             kernel: Mutex::new(kernel),

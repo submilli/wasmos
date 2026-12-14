@@ -1,10 +1,64 @@
-//! What the host allows one process in mappings.
+//! What the host allows one process: its mappings and its memory.
 //!
 //! Every run of guest pages with one protection is a mapping of its own on the host, and the
 //! host caps how many a process may have (`vm.max_map_count` on Linux, 65,530 by default). A
 //! commit, protect or decommit that would exceed the cap fails with `ENOMEM`, which the caller
 //! sees as [`crate::HostMemError::Host`]. This module only reports the cap, so an embedder can
 //! compare it with what it is about to allow its guests.
+
+/// How much memory the host has for this process, in bytes: its physical memory, or less where
+/// the process runs in a control group with a lower memory limit (cgroup v2 `memory.max` on
+/// Linux, of its own group or any group above it). `None` where the host does not report it.
+#[must_use]
+pub fn host_memory() -> Option<u64> {
+    let physical = crate::sys::physical_memory();
+    match (physical, cgroup_memory_limit()) {
+        (Some(physical), Some(group)) => Some(physical.min(group)),
+        (physical, group) => physical.or(group),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_memory_limit() -> Option<u64> {
+    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let group = parse_cgroup_v2_path(&own)?;
+    group_and_ancestors(group)
+        .filter_map(|dir| {
+            let path = format!("/sys/fs/cgroup{dir}/memory.max");
+            std::fs::read_to_string(path).ok()
+        })
+        .filter_map(|text| parse_memory_max(&text))
+        .min()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cgroup_memory_limit() -> Option<u64> {
+    None
+}
+
+/// The process's group in the cgroup v2 hierarchy, from `/proc/self/cgroup`: the path of the
+/// line `0::<path>`.
+#[cfg(any(test, target_os = "linux"))]
+fn parse_cgroup_v2_path(text: &str) -> Option<&str> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(str::trim_end)
+        .filter(|path| path.starts_with('/'))
+}
+
+/// `group` and each group above it, up to the root, as paths below `/sys/fs/cgroup` (`""` for
+/// the root itself).
+#[cfg(any(test, target_os = "linux"))]
+fn group_and_ancestors(group: &str) -> impl Iterator<Item = &str> {
+    let group = group.trim_end_matches('/');
+    std::iter::successors(Some(group), |dir| dir.rfind('/').map(|at| dir.get(..at).unwrap_or("")))
+}
+
+/// A `memory.max` file: a number of bytes, or `max` for no limit.
+#[cfg(any(test, target_os = "linux"))]
+fn parse_memory_max(text: &str) -> Option<u64> {
+    text.trim().parse().ok().filter(|&limit| limit > 0)
+}
 
 /// The number of mappings the host allows this process, or `None` where the host has no such
 /// limit or does not publish it.
@@ -42,6 +96,41 @@ mod tests {
         for bad in ["", "0", "-1", "many", "65530 1"] {
             assert_eq!(parse_limit(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_control_group_is_found_with_every_group_above_it() {
+        let own = "12:pids:/legacy\n0::/user.slice/user-1000.slice/session-2.scope\n";
+        let group = parse_cgroup_v2_path(own);
+        assert_eq!(group, Some("/user.slice/user-1000.slice/session-2.scope"));
+        let dirs: Vec<&str> = group.map(|g| group_and_ancestors(g).collect()).unwrap_or_default();
+        assert_eq!(
+            dirs,
+            [
+                "/user.slice/user-1000.slice/session-2.scope",
+                "/user.slice/user-1000.slice",
+                "/user.slice",
+                "",
+            ]
+        );
+        // A container's own namespace shows its group as the root.
+        let root: Vec<&str> = group_and_ancestors("/").collect();
+        assert_eq!(root, [""]);
+        assert_eq!(parse_cgroup_v2_path("1:memory:/docker/abc\n"), None, "cgroup v1 only");
+    }
+
+    #[test]
+    fn a_memory_limit_is_a_positive_number_or_none() {
+        assert_eq!(parse_memory_max("536870912\n"), Some(512 << 20));
+        assert_eq!(parse_memory_max("max\n"), None);
+        assert_eq!(parse_memory_max("0"), None);
+    }
+
+    #[test]
+    fn the_host_reports_its_memory() {
+        let memory = host_memory();
+        assert!(memory.is_some_and(|bytes| bytes >= 64 << 20), "{memory:?}");
+        assert!(memory <= crate::sys::physical_memory(), "never more than the machine has");
     }
 
     #[test]

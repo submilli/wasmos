@@ -23,6 +23,7 @@ use wasmos_kernel::oom::OomDiagnosis;
 use wasmos_kernel::signal::SIGSEGV;
 use wasmos_kernel::tty::WinSize;
 
+use crate::admission::Oversubscribed;
 use crate::metrics::SchedulerMetrics;
 
 /// CLI exit code for [`OsOutcome::Deadlocked`] (`docs/arch.md` §12.3; `docs/arch-plan.md` M2-09).
@@ -258,6 +259,10 @@ pub enum KernelError {
     /// A [`crate::HostConfig`] or [`crate::OsConfig`] no Host or OS can run with: the
     /// embedder's mistake, refused before anything runs (`EINVAL`).
     InvalidConfig(String),
+    /// [`crate::Host::create_os`] refused an OS because the memory limits of the Host's OSes
+    /// would add up to more than it admits (`docs/arch.md` §13.4): a valid configuration that
+    /// may fit once another OS has ended.
+    Oversubscribed(Oversubscribed),
     /// Guest-caused failure while validating, compiling, or booting the main process's image.
     Guest(GuestFault),
     /// Kernel bug or host/engine failure. Inside a running OS it is the outcome
@@ -276,6 +281,7 @@ impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidConfig(detail) => write!(f, "invalid configuration: {detail}"),
+            Self::Oversubscribed(refused) => Display::fmt(refused, f),
             Self::Guest(g) => Display::fmt(g, f),
             Self::Bug(b) => Display::fmt(b, f),
         }
@@ -285,6 +291,12 @@ impl fmt::Display for KernelError {
 use fmt::Display;
 
 impl std::error::Error for KernelError {}
+
+impl From<Oversubscribed> for KernelError {
+    fn from(value: Oversubscribed) -> Self {
+        Self::Oversubscribed(value)
+    }
+}
 
 impl From<GuestFault> for KernelError {
     fn from(value: GuestFault) -> Self {

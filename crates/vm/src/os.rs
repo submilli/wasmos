@@ -41,14 +41,18 @@ impl Host {
     /// process in it yet (`docs/arch.md` §12.2). [`Os::start`] boots it.
     ///
     /// Fails with `EINVAL` for a configuration no OS can run with, such as a memory limit too
-    /// small for the console's streams.
+    /// small for the console's streams, and with [`KernelError::Oversubscribed`] when the
+    /// memory limits of the Host's OSes, with this one, would add up to more than the Host
+    /// admits (`docs/arch.md` §13.4). The OS counts against that from here until it is
+    /// dropped; a refused one takes nothing, and no id.
     ///
     /// A panic while the OS is made is an error of this call (`docs/arch.md` §13.3), like one
     /// while it boots is an error of [`Os::start`]: neither reaches the caller as a panic.
     pub fn create_os(self: &Arc<Self>, config: OsConfig) -> Result<Os, KernelError> {
         config.validate()?;
+        let admission = self.os_registry().admit(config.memory_max)?;
         let fault = FaultLatch::new();
-        match fault.run("create_os", || build_os(self, config)) {
+        match fault.run("create_os", || build_os(self, config, admission)) {
             Some(built) => built,
             None => Err(caught(&fault)),
         }

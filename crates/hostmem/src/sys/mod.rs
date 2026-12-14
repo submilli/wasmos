@@ -48,6 +48,11 @@ pub(crate) fn rss_bytes() -> Option<u64> {
     imp::rss_bytes()
 }
 
+/// The host's physical memory in bytes, where the host reports it.
+pub(crate) fn physical_memory() -> Option<u64> {
+    imp::physical_memory()
+}
+
 /// One reserved region of host address space, released on drop.
 #[derive(Debug)]
 pub(crate) struct Mapping {

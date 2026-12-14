@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::await_holding_lock)]
 
+pub mod admission;
 pub mod backtrace;
 pub(crate) mod crash;
 pub mod disk_cache;
@@ -75,15 +76,17 @@ pub use error::{
     OOM_KILLED_EXIT_CODE, OsOutcome, RunOutput, SHUTDOWN_EXIT_CODE, VmInputEvent,
 };
 pub use fault::trap_to_signal;
+pub use admission::{OS_OVERHEAD, Oversubscribed, admission_cost};
 pub use host::{
-    DEFAULT_FIBER_STACK_SIZE, Host, HostConfig, MIN_FIBER_STACK_SIZE, default_worker_count,
+    DEFAULT_FIBER_STACK_SIZE, DEFAULT_HOST_MEMORY_SHARE, Host, HostConfig, MIN_FIBER_STACK_SIZE,
+    MemoryAdmission, default_worker_count,
 };
 pub use host_caps::{HostClock, HostEntropy};
 pub use host_fs::{Mount, MountSource, open_mount};
 pub use host_net::TokioHostNet;
 pub use host_limits::{
-    HOST_MAPPINGS_RESERVED, MappingShortfall, host_mapping_shortfall, mapping_shortfall,
-    mapping_shortfall_with_vma_cap,
+    HOST_MAPPINGS_RESERVED, HostLimitWarning, HostLimits, MappingShortfall, OPEN_FILES_WANTED,
+    host_mapping_shortfall, mapping_shortfall, mapping_shortfall_with_vma_cap,
 };
 pub use loader::{extract_target_header, validate_v2_module};
 pub use memory::AddressSpaceStats;

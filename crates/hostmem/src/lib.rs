@@ -84,7 +84,7 @@ pub use access::{
 pub use creator::HostMemoryCreator;
 pub use error::HostMemError;
 pub use layout::ReservationSpec;
-pub use limits::host_mapping_limit;
+pub use limits::{host_mapping_limit, host_memory};
 pub use registry::ReservationRegistry;
 pub use reservation::Reservation;
 pub use shared::SharedObject;

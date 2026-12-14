@@ -77,6 +77,14 @@ pub(super) fn rss_bytes() -> Option<u64> {
     None
 }
 
+/// The host's physical memory in bytes: its pages times the page size.
+pub(super) fn physical_memory() -> Option<u64> {
+    // SAFETY: `sysconf` has no preconditions.
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    let pages = u64::try_from(pages).ok().filter(|&n| n > 0)?;
+    pages.checked_mul(u64::try_from(page_size()).ok()?)
+}
+
 pub(super) fn reserve(len: usize) -> io::Result<NonNull<u8>> {
     // SAFETY: an anonymous mapping at a host-chosen address cannot affect existing memory.
     let ptr = unsafe { libc::mmap(ptr::null_mut(), len, libc::PROT_NONE, RESERVE_FLAGS, -1, 0) };

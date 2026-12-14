@@ -1,5 +1,5 @@
-//! Host configuration (`HostConfig`), default fiber stack size, and validation helpers
-//! (`docs/arch.md` §9.5, §12.2, §13.1; `docs/arch-plan.md` M5-07).
+//! Host configuration (`HostConfig`), default fiber stack size, admission, and validation
+//! helpers (`docs/arch.md` §9.5, §12.2, §13.1, §13.4; `docs/arch-plan.md` M5-07, M8-04).
 
 #![forbid(unsafe_code)]
 
@@ -60,6 +60,34 @@ pub fn default_worker_count() -> usize {
         .max(2)
 }
 
+/// Default share of the host's memory that the memory limits of a Host's OSes may add up to,
+/// in percent ([`MemoryAdmission::HostShare`]). The rest is the Host's own (compiled code, the
+/// module cache) and the machine's.
+pub const DEFAULT_HOST_MEMORY_SHARE: u32 = 80;
+
+/// What the memory limits of a Host's OSes may add up to (`docs/arch.md` §13.4).
+///
+/// Each OS counts as its memory limit (`OsConfig::memory_max`) plus [`crate::OS_OVERHEAD`],
+/// from [`crate::Host::create_os`] until the `Os` is dropped. An OS that would take the sum
+/// past what this allows is refused ([`crate::KernelError::Oversubscribed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryAdmission {
+    /// This many percent of the host's memory ([`wasmos_hostmem::host_memory`]: the
+    /// machine's, or the host process's control group's if that is less). Over 100
+    /// overcommits: the OSes' limits may then add up to more than the host has.
+    HostShare(u32),
+    /// This many bytes, whatever the host has.
+    Bytes(u64),
+    /// No check: any number of OSes of any memory limit.
+    Unlimited,
+}
+
+impl Default for MemoryAdmission {
+    fn default() -> Self {
+        Self::HostShare(DEFAULT_HOST_MEMORY_SHARE)
+    }
+}
+
 /// Configuration for constructing a [`crate::Host`] (`docs/arch.md` §9.5, §12.2, §13.1).
 #[derive(Clone, Debug)]
 pub struct HostConfig<'a> {
@@ -69,6 +97,9 @@ pub struct HostConfig<'a> {
     pub workers: usize,
     pub epoch_tick_interval: Duration,
     pub fiber_stack_size: usize,
+    /// What the memory limits of the Host's OSes may add up to (`docs/arch.md` §13.4):
+    /// [`DEFAULT_HOST_MEMORY_SHARE`] percent of the host's memory by default.
+    pub memory_admission: MemoryAdmission,
 }
 
 impl Default for HostConfig<'_> {
@@ -80,6 +111,7 @@ impl Default for HostConfig<'_> {
             workers: default_worker_count(),
             epoch_tick_interval: DEFAULT_EPOCH_TICK_INTERVAL,
             fiber_stack_size: DEFAULT_FIBER_STACK_SIZE,
+            memory_admission: MemoryAdmission::default(),
         }
     }
 }
@@ -108,5 +140,13 @@ pub(crate) fn validate_host_config(config: &HostConfig<'_>) -> Result<(), Kernel
             config.fiber_stack_size
         )));
     }
-    Ok(())
+    match config.memory_admission {
+        MemoryAdmission::HostShare(0) => Err(KernelError::invalid_config(
+            "Host memory share (`MemoryAdmission::HostShare`) must be at least 1 percent",
+        )),
+        MemoryAdmission::Bytes(0) => Err(KernelError::invalid_config(
+            "Host memory for OSes (`MemoryAdmission::Bytes`) must be at least 1 byte",
+        )),
+        _ => Ok(()),
+    }
 }
