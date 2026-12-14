@@ -62,6 +62,24 @@ impl GuestCode {
 }
 
 impl GuestCode {
+    /// The module's native code, built when the engine first asks for a function that
+    /// depends on it, for the memory layout the engine has.
+    fn native(&self, cx: &ForeignMachineCx<'_>) -> WasmResult<&Native> {
+        let host = crate::machine::host(cx)?;
+        Ok(self.native.get_or_init(|| native::build(&self.program, host)))
+    }
+
+    /// In a module with native code, the body of a guest function that compiled code runs
+    /// nothing of: one instruction that traps, which the engine takes as it is. Nothing is
+    /// compiled for it. `None` for any other function.
+    fn unreached(&self, index: DefinedFuncIndex, cx: &ForeignMachineCx<'_>) -> WasmResult<Option<ForeignMachineCode>> {
+        let guest = index.index().checked_sub(SYNTHETIC_FUNCS as usize).filter(|&guest| guest < self.program.functions.len());
+        match (self.layout.native, guest) {
+            (Some(_), Some(guest)) if !self.native(cx)?.runs_compiled(guest) => crate::machine::unreached(cx).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// What function `index` is to the module's native code, if it is one of that code's.
     fn native_role(&self, index: DefinedFuncIndex) -> Option<Role> {
         self.layout.native?;
@@ -113,12 +131,11 @@ impl ForeignFunctionSource for GuestCode {
 
     fn machine_code(&self, index: DefinedFuncIndex, cx: &ForeignMachineCx<'_>) -> WasmResult<Option<ForeignMachineCode>> {
         match self.native_role(index) {
-            Some(Role::Callee(Callee::Compiled(_))) | None => Ok(None),
+            Some(Role::Callee(Callee::Compiled(_))) => Ok(None),
+            None => self.unreached(index, cx),
             Some(role) => {
-                let host = crate::machine::host(cx)?;
-                let native = self.native.get_or_init(|| native::build(&self.program, host));
                 let first = index.as_u32().saturating_sub(Funcs::ordinal(role));
-                crate::machine::body(native, role, first, cx).map(Some)
+                crate::machine::body(self.native(cx)?, role, first, cx).map(Some)
             }
         }
     }

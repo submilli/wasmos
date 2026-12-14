@@ -10,6 +10,7 @@ use super::window::Windows;
 use super::{Host, Native, Stats};
 use crate::decode::{xbit, Reg, RegSet};
 use crate::program::{Block, Program, Term};
+use crate::tables::handoffs;
 
 /// An instruction or a block the code is not built from. Compiled code runs it.
 #[derive(Clone, Copy, Debug)]
@@ -249,8 +250,9 @@ impl<'a> Emit<'a> {
         (emit.f.near, emit.f.very_near) = (true, true);
         emit.shared();
         emit.table(&all);
-        let Self { canon, code, .. } = emit;
-        Some(Native { regs: canon, blob: code.finish().ok()?, host, stats })
+        let Self { canon, code, left, .. } = emit;
+        let left = left.iter().enumerate().filter(|(_, blocks)| !blocks.is_empty()).map(|(index, _)| index);
+        Some(Native { regs: canon, blob: code.finish().ok()?, host, stats, compiled: Some(compiled(program, left)) })
     }
 
     /// Builds every function into nothing, to learn which of its blocks compiled code runs
@@ -415,6 +417,18 @@ impl Func {
             skipped: Vec::new(),
         }
     }
+}
+
+/// The guest functions compiled code runs part of, given the ones that have a block the
+/// code left to it. A function with an enter-anywhere copy is one: an address that starts
+/// no block of it goes to that copy. And so is the function a table slot holds for the
+/// first bytes of another that is (`tables::handoffs`), which is how an address gets there.
+fn compiled(program: &Program, left: impl Iterator<Item = usize>) -> BTreeSet<usize> {
+    let mut compiled: BTreeSet<usize> = left.chain(program.twins.iter().copied()).collect();
+    let passes_on = |index: &usize| handoffs(&program.functions, *index).iter().any(|handoff| compiled.contains(&handoff.to));
+    let holders: Vec<usize> = (0..program.functions.len()).filter(passes_on).collect();
+    compiled.extend(holders);
+    compiled
 }
 
 /// The loops of a function that are worth registers of their own.

@@ -29,6 +29,8 @@ pub use buffer::{Blob, Callee, Helper, Trap};
 pub use funcs::{Funcs, Role};
 pub use plan::{Home, Loan, Regs};
 
+use std::collections::BTreeSet;
+
 use crate::elf::Kind;
 use crate::program::Program;
 
@@ -55,6 +57,18 @@ pub struct Native {
     pub blob: Blob,
     pub host: Host,
     pub stats: Stats,
+    /// The guest functions compiled code runs part of, by their place in the program.
+    /// `None`: nothing was built, and it runs all of them.
+    pub compiled: Option<BTreeSet<usize>>,
+}
+
+impl Native {
+    /// Whether compiled code runs any of guest function `index`. One it runs nothing of
+    /// needs no compiled body: no address of it is ever passed to that.
+    #[must_use]
+    pub fn runs_compiled(&self, index: usize) -> bool {
+        self.compiled.as_ref().is_none_or(|compiled| compiled.contains(&index))
+    }
 }
 
 /// How much of a program its code was built from.
@@ -125,7 +139,7 @@ const MAX_TEXT_WORDS: u64 = 1 << 26;
 /// nothing but the way to compiled code, which then runs everything.
 #[must_use]
 pub fn build(program: &Program, host: Host) -> Native {
-    built(program, host).unwrap_or_else(|| Native { regs: Regs::assign(&[0; 31]), blob: table::nothing(), host, stats: Stats::default() })
+    built(program, host).unwrap_or_else(|| Native { regs: Regs::assign(&[0; 31]), blob: table::nothing(), host, stats: Stats::default(), compiled: None })
 }
 
 fn built(program: &Program, host: Host) -> Option<Native> {

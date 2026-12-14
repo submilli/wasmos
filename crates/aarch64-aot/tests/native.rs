@@ -40,6 +40,9 @@ fn the_fixtures_become_code_that_is_accepted() {
         let stats = native.stats;
         assert!(stats.functions > 0, "{name}: nothing was built");
         assert!(stats.skipped * 100 < stats.blocks, "{name}: {stats:?}");
+        // And so compiled code has a part in few of its functions: the rest are not compiled.
+        let compiled = native.compiled.as_ref().map_or(usize::MAX, |compiled| compiled.len());
+        assert!(compiled * 3 < stats.functions as usize, "{name}: {compiled} of {} functions are compiled", stats.functions);
         assert_eq!(verify(&native.blob, owned(&native), HOST), Ok(()), "{name}");
         // Trap sites and calls are in the order of the code, which is how the engine
         // takes them, and each is an instruction.
@@ -59,14 +62,18 @@ fn the_code_of_a_file_is_always_the_same() {
     }
 }
 
-/// Another address space is other code, and one the code cannot be for is no code.
+/// Another address space is other code, and one the code cannot be for is no code: then
+/// compiled code runs every function, and every function is compiled.
 #[test]
 fn the_code_is_for_one_size_of_address_space() {
     let elf = fixture("torture");
     let build = |address_bits| native_code(&elf, Host { address_bits }).unwrap_or_else(|e| panic!("{address_bits}: {e}"));
     assert_ne!(build(36).blob, build(38).blob);
+    assert!(!(0..121).all(|function| build(38).runs_compiled(function)));
     for bits in [0, 16, 48, 64] {
-        assert_eq!(build(bits).stats.functions, 0, "{bits} bits");
+        let none = build(bits);
+        assert_eq!(none.stats.functions, 0, "{bits} bits");
+        assert!((0..121).all(|function| none.runs_compiled(function)), "{bits} bits");
     }
 }
 

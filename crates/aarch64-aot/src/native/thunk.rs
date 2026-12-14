@@ -287,3 +287,12 @@ pub fn helper(regs: &Regs, vm: &Vm, host: Host, helper: Helper) -> Option<Blob> 
     thunk.code.emit(asm::UDF);
     thunk.code.finish().ok()
 }
+
+/// A function body that only traps.
+#[must_use]
+pub fn unreached() -> Blob {
+    let mut code = Code::default();
+    code.trap(Trap::Unreachable);
+    code.emit(asm::UDF);
+    code.finish().unwrap_or_default()
+}

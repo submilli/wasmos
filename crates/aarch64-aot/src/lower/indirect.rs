@@ -155,7 +155,14 @@ fn to_native(cx: &mut ForeignCx<'_, '_, '_>, native: crate::native::Funcs) -> Wa
 
 /// What the native code calls for an address it has no code for, or code it leaves to the
 /// compiled function: what `__a64_route` is in a module without native code.
+///
+/// Most guest functions of such a module have no compiled body, only one that traps
+/// (`Native::runs_compiled`): an address that reaches one of those is no instruction the
+/// program can be entered at, and the saved address says which it was.
 pub fn fallback_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+    if let Some(&pc) = cx.params().first() {
+        cx.global_set(Layout::PC, pc)?;
+    }
     route(cx, layout)
 }
 

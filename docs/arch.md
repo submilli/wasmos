@@ -1105,7 +1105,7 @@ translated module ──br/blr/ret──► directory[pc >> 16] ──► anothe
 
 On an arm64 host the instructions of a `linux/aarch64` executable are instructions the processor runs. Section 8.15 lowers every one of them to Cranelift IR and compiles it again. That costs 1.4 to 4 times the same program as WebAssembly on scalar code, and a host call per Advanced SIMD instruction, 320 to 420 ns each (SUB-2734 has the measurement). This section is a second way to run the executable's code on such a host: machine code built from the guest's own instructions.
 
-**What does not change.** The result is the module of 8.15: the envelope, the imports, the tables, the register file of globals, signals, threads and `fork`. Every guest function is still compiled by Cranelift as well, and that code is what runs whatever the native code leaves. On an x86-64 host there is only that code. Both give the same results, and the same tests hold both to it.
+**What does not change.** The result is the module of 8.15: the envelope, the imports, the tables, the register file of globals, signals, threads and `fork`. Cranelift still compiles the guest functions the native code leaves part of to it, which are few (below), and on an x86-64 host all of them, as there is only that code there. Both give the same results, and the same tests hold both to it.
 
 **When it is used.** With `WASMOS_A64_NATIVE=1` in the kernel's environment, on an arm64 host with the atomic instructions of Armv8.1 (`a64_native` in `crates/vm/src/aarch64.rs`). It is off without that, because of what it changes for whoever debugs a guest (below). The answer is part of the key a compiled module is cached under. It is for executables: what a dynamic linker maps runs at an address chosen at run time, and this code is built for one address. A dynamically linked program therefore has its executable so and its libraries compiled.
 
@@ -1143,7 +1143,7 @@ Compiled code enters the code wherever one guest function reaches another: a cal
 
 - Any other write to it tests the value like an address and cuts it to the address space. A value that fails the test is a fault there, where compiled code would fault at the first access through it.
 - It may move by constants without a test for as long as their sum is under 4 KiB. Before a block ends it is tested again if it moved. The engine's guard after the memory, and the null page before the first address the test lets through, are longer than that plus any instruction's offset.
-- The entry thunk tests the value in the global, and goes to compiled code with one that fails. The thunks of the helpers test it after the helper.
+- The entry thunk tests the value in the global, and goes to `fallback` with one that fails: the process ends there, unless the function is one of the few that are compiled. The thunks of the helpers test it after the helper.
 
 A fault of the host below the memory is not a trap to the engine but the end of the process, which is why no access may be allowed there.
 
@@ -1163,6 +1163,16 @@ A fault of the host below the memory is not a trap to the engine but the end of 
 
 **What it leaves to compiled code.** A block is built or it is not (`Skip`): `brk`, `ic ivau`, a system register that is not one of the above, an instruction the encoder cannot move to other registers, a move of the stack pointer it cannot bound. A block that is not built is run by the compiled function, entered at that block; the rest of that function's activation is then compiled code, and its calls and its return enter the native code again. In the fixtures and the benchmark programs that is at most 0.3 percent of the blocks, and none in several. If the build of a program fails as a whole, or the verifier refuses it, the body is a single jump to `fallback` and the program runs as in 8.15.
 
+**What Cranelift still compiles.** The functions of the module that are not guest code, the four helpers, and the guest functions compiled code runs part of (`Native::runs_compiled`):
+
+- a function with a block that was not built;
+- a function with an enter-anywhere copy (8.15), and the copy: an address that starts no block of it is entered there;
+- the function a table slot holds for the first bytes of one of those, which passes the address on to it (`tables::handoffs`).
+
+That is 9 of the 2699 functions of the Go benchmark and 10 of the 106 of the C one. Every other guest function has a body of one instruction that traps, which the engine takes as it is (`machine::unreached`): the module keeps its functions and its tables, and nothing is compiled for them. `fallback` is the only way to a guest function's body, and it is called for a block that was not built, for an address the table has nothing for, for `brk` and for a stack pointer that is no address at the entry. The first is in a compiled function by the list above. An address the table has nothing for, and `brk`, end the process in a compiled function too (8.15), so the body that traps gives what compiled code would; `fallback` stores the address first, as compiled code does before it traps. Only the last differs: compiled code would run until the first access through the stack pointer, and here the process ends at the entry (`docs/abi.md` §18.13).
+
+The build of the code and the verifier run when the engine first asks for a guest function or one of the code's own, whichever comes first, and decide this for all of them.
+
 **Safety.** A body compiled by Cranelift cannot reach what a WebAssembly body could not, because the engine builds every access. This body gives that up. What stands in for it is a verifier (`native/verify.rs`, `verify/`) that reads the finished code before the engine gets it. It shares only the decoder with the emitter, and `architecture_guards_native.rs` keeps it so: a mistake in a template or an encoder is then not made twice. It walks the code once with what is known of the code's two registers at each instruction, joined where branches meet, and accepts:
 
 - an instruction that computes on registers, from the same list the emitter copies from, naming none of the host's registers;
@@ -1176,7 +1186,7 @@ It refuses everything else, a system call and a write to a system register among
 
 - A crash report names one function, the code, where compiled code gives a frame for each of the program's functions.
 - A stack pointer that is no address of the process is a fault where it is set, not where it is first used.
-- Compiling takes as long as without: every function is still compiled, since any block may be needed. The code's table is four bytes for every instruction from the first of the program's code to the last, whatever is between.
+- Compiling takes a tenth to a fifth of the processor time (below). The code's table is four bytes for every instruction from the first of the program's code to the last, whatever is between.
 
 **How it is known to be right.** `crates/vm/tests/aarch64_native.rs` asks for the code and runs the programs of 8.15 and the vectors, which on an arm64 host are then the processor's own answers through this code's sequences: one in sixteen in the workspace tests, all of them in CI on the arm64 host. A vector whose exclusive store failed is run again before it counts, since the processor may fail one for an interrupt between it and its load (`docs/abi.md` §18.13), and code that is wrong fails it every time. The emitter, the verifier, and the verifier's refusal of real code with one instruction changed are tested on every host (`crates/aarch64-aot/tests/native.rs`).
 
@@ -1209,6 +1219,17 @@ It refuses everything else, a system call and a write to a system register among
 | go-text | 30 | 12692 | 34 | 373× | 1.1× |
 
 "Native" is the same source built for the host and run by the processor, "compiled" is 8.15. Code that computes is within 1.1 to 2.3 times the processor. `threads` creates and joins threads one at a time, which is the kernel's work and not the program's code, so it is the same either way. `go-chan` stays at 3.9 times the processor, and system calls are not why: it measured the same when a system call still ran the rest of its function as compiled code. What it waits for is not known yet. The vectorised programs gain the most because 8.15 does not compile Advanced SIMD at all.
+
+Getting machine code, with `crates/vm/examples/compile_time.rs`, for the Go benchmark (1 MiB of code) and the C one (30 KiB):
+
+| | Go, compiled | Go, native | C, compiled | C, native |
+|---|---:|---:|---:|---:|
+| compile, elapsed (ms) | 494 | 243 | 53 | 11 |
+| processor time, whole process (ms) | 5150 | 540 | 190 | 40 |
+| peak memory, whole process (MiB) | 350 | 162 | 87 | 24 |
+| compiled module (KiB) | 17626 | 10309 | 639 | 384 |
+
+The native module of the Go benchmark is mostly the code and its table, 6 MiB of them.
 
 ## 9. Threads
 

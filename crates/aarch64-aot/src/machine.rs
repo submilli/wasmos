@@ -37,6 +37,19 @@ pub(crate) fn body(native: &Native, role: Role, first: u32, cx: &ForeignMachineC
             (&made, None)
         }
     };
+    machine_code(blob, alignment, first, cx)
+}
+
+/// The body of a guest function that nothing runs: compiled code has no part of it, and no
+/// address of it is passed there (`Native::runs_compiled`). If one is after all, the
+/// process ends as it does in compiled code at an address that is no instruction.
+pub(crate) fn unreached(cx: &ForeignMachineCx<'_>) -> WasmResult<ForeignMachineCode> {
+    machine_code(&thunk::unreached(), None, 0, cx)
+}
+
+/// `blob` as a function body; `first` is the first of the native code's functions, which
+/// are what it may call.
+fn machine_code(blob: &Blob, alignment: Option<u32>, first: u32, cx: &ForeignMachineCx<'_>) -> WasmResult<ForeignMachineCode> {
     let mut names = PrimaryMap::new();
     let mut name = |callee: Callee| {
         let index = first.saturating_add(Funcs::ordinal(Role::Callee(callee)));
