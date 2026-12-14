@@ -17,7 +17,8 @@ and the tier of regions (§8.16). Four programs, in `tests/bench/aarch64/` (see 
   instruction and a call cost interpreted, translated and native.
 
 On an arm64 host every AArch64 program is also run as machine code made of its own
-instructions (`WASMOS_A64_NATIVE=1`, §8.17): the columns "own code".
+instructions, which is what the kernel does there unless `WASMOS_A64_NATIVE=0` (§8.17):
+the columns "own code". The other columns of the translator are run with that.
 
 Native is the same ELF file where the host can run it (Linux on arm64) and the source built
 with `--cc` and `--go` elsewhere, which cannot run the generated-code program. Every number
@@ -119,7 +120,9 @@ class Bench:
                 best[case["case"]] = case
 
     def in_guest(self, column: str, binary: str, *args: str, tier: bool = True) -> None:
-        self.run(column, self.guest + [f"/bin/{binary}", *args], None if tier else {TIER_ENV: "off"})
+        # Compiled code, also where the host would run the executable's own instructions.
+        env = {OWN_ENV: "0"} if tier else {OWN_ENV: "0", TIER_ENV: "off"}
+        self.run(column, self.guest + [f"/bin/{binary}", *args], env)
 
     def in_guest_as_own_code(self, column: str, binary: str, *args: str) -> None:
         """The same with the executable's code built from its own instructions, on a host
@@ -284,7 +287,7 @@ def report(result: dict) -> str:
             [c, ms(get("native", c)), ms(get("a64", c)), ratio(get("a64", c), get("native", c))] for c in go_cases])
 
     if best.get("own"):
-        lines += ["**The executable's own instructions as its code** (`WASMOS_A64_NATIVE=1`, `docs/arch.md` §8.17), ms", ""]
+        lines += ["**The executable's own instructions as its code** (`docs/arch.md` §8.17; compiled is with `WASMOS_A64_NATIVE=0`), ms", ""]
         rows = [(f"{c}, not vectorised", "native-novec", "a64-novec", "own-novec", c) for c in c_cases]
         rows += [(c, "native", "a64", "own", c) for c in c_cases[:3] + extra + go_cases]
         lines += table(["case", "native", "compiled", "own code", "compiled / own code", "own code / native"], [

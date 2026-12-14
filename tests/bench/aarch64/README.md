@@ -20,6 +20,7 @@ and natively.
 Native code is the same ELF file on Linux arm64. Elsewhere the script builds the sources for
 the host, and the generated-code program has no native column.
 
-On an arm64 host the script also runs every AArch64 program with `WASMOS_A64_NATIVE=1`, as
-machine code made of the program's own instructions (`docs/arch.md` §8.17), and reports it
-beside the compiled code and the native run ("own code").
+On an arm64 host the kernel runs a statically linked AArch64 program as machine code made of
+the program's own instructions (`docs/arch.md` §8.17). The script reports that as "own code",
+beside the native run and the compiled code, which it gets with `WASMOS_A64_NATIVE=0`. The
+table "Getting machine code" is of what the host does by default: own code there.

@@ -45,7 +45,10 @@ struct GuestCode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     /// Also build an executable's code from its own instructions (`docs/arch.md` §8.17). A
-    /// module made so compiles only for an arm64 host.
+    /// module made so compiles only for an arm64 host. Only a statically linked executable
+    /// is made so: one that names a dynamic linker spends its time between its own code and
+    /// its libraries', which are compiled, and every call between the two would change the
+    /// place of every register.
     pub native: bool,
 }
 
@@ -206,7 +209,8 @@ pub fn native_code(elf: &[u8], host: native::Host) -> Result<Native, Error> {
 fn translate_as(elf: &[u8], kind: Kind, options: Options) -> Result<Translation, Error> {
     let program = Program::new(Image::parse(elf, kind)?)?;
     let tables = Tables::plan(&program.image.exec_ranges)?;
-    let envelope = envelope::build(&program, &tables, options.native && kind == Kind::Executable);
+    let native = options.native && kind == Kind::Executable && program.image.interp.is_none();
+    let envelope = envelope::build(&program, &tables, native);
     let code = GuestCode { program, layout: envelope.layout, segments: envelope.segments, native: OnceLock::new(), plain: OnceLock::new() };
     Ok(Translation { envelope: envelope.wasm, code: Box::new(ForeignCode(Arc::new(code))) })
 }

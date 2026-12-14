@@ -1107,7 +1107,7 @@ On an arm64 host the instructions of a `linux/aarch64` executable are instructio
 
 **What does not change.** The result is the module of 8.15: the envelope, the imports, the tables, the register file of globals, signals, threads and `fork`. Cranelift still compiles the guest functions the native code leaves part of to it, which are few (below), and on an x86-64 host all of them, as there is only that code there. Both give the same results, and the same tests hold both to it.
 
-**When it is used.** With `WASMOS_A64_NATIVE=1` in the kernel's environment, on an arm64 host with the atomic instructions of Armv8.1 (`a64_native` in `crates/vm/src/aarch64.rs`). It is off without that, because of what it changes for whoever debugs a guest (below). The answer is part of the key a compiled module is cached under. It is for executables: what a dynamic linker maps runs at an address chosen at run time, and this code is built for one address. A dynamically linked program therefore has its executable so and its libraries compiled.
+**When it is used.** On an arm64 host with the atomic instructions of Armv8.1, for every statically linked executable, unless the kernel's environment has `WASMOS_A64_NATIVE=0` (`a64_native` in `crates/vm/src/aarch64.rs`); with that, and on every other host, an executable is compiled code as in 8.15. The answer is part of the key a compiled module is cached under. It is for executables: what a dynamic linker maps runs at an address chosen at run time, and this code is built for one address. And it is for the statically linked ones (`Options::native` in `wasmos-aarch64-aot`): an executable that names a dynamic linker calls its libraries all the time, which are compiled code, and each such call goes through a thunk that moves every register of the thread. Alpine's BusyBox, made so, ran `gzip` in half the time of compiled code and `wc` and `sort` in four times as much, so such an executable is compiled until its libraries can be code of their own instructions too.
 
 **Where it lives.** In `wasmos-aarch64-aot` (`native/`, and `machine.rs` where it meets the engine). `wasmos-vm` passes the switch and knows nothing else. Two things are outside the crate:
 
@@ -1184,41 +1184,41 @@ It refuses everything else, a system call and a write to a system register among
 
 **What a guest can tell.**
 
-- A crash report names one function, the code, where compiled code gives a frame for each of the program's functions.
+- A crash report names one function, the code, where compiled code gives a frame for each of the program's functions: the code keeps no frame of the host's for a call, and nothing maps an address of it back to the guest's. `WASMOS_A64_NATIVE=0` gives the frames, for a crash that happens again.
 - A stack pointer that is no address of the process is a fault where it is set, not where it is first used.
 - Compiling takes a tenth to a fifth of the processor time (below). The code's table is four bytes for every instruction from the first of the program's code to the last, whatever is between.
 
-**How it is known to be right.** `crates/vm/tests/aarch64_native.rs` asks for the code and runs the programs of 8.15 and the vectors, which on an arm64 host are then the processor's own answers through this code's sequences: one in sixteen in the workspace tests, all of them in CI on the arm64 host. A vector whose exclusive store failed is run again before it counts, since the processor may fail one for an interrupt between it and its load (`docs/abi.md` §18.13), and code that is wrong fails it every time. The emitter, the verifier, and the verifier's refusal of real code with one instruction changed are tested on every host (`crates/aarch64-aot/tests/native.rs`).
+**How it is known to be right.** `crates/vm/tests/aarch64_native.rs` asks for the code and runs the programs of 8.15 and the vectors, which on an arm64 host are then the processor's own answers through this code's sequences: one in sixteen in the workspace tests, all of them in CI on the arm64 host. A vector whose exclusive store failed is run again before it counts, since the processor may fail one for an interrupt between it and its load (`docs/abi.md` §18.13), and code that is wrong fails it every time. The emitter, the verifier, and the verifier's refusal of real code with one instruction changed are tested on every host (`crates/aarch64-aot/tests/native.rs`). What the verifier does not read is tested for what it does. The thunks run on the executor, on every host: every register of a thread gets from the globals to where the code has it and back, the registers the engine's convention has a callee keep come back, the host's stack is where it was, and a stack pointer outside the process does not enter (`native/thunk_tests.rs`). And `records.elf` makes 25.6 million calls and returns, which a record left on the host's stack at any of them would not survive. What a chain of calls left by `longjmp` leaves there is not taken off, in this code or in compiled code: a program that does it some hundred thousand times runs out of the host's stack (SUB-2736).
 
 **Measured** on Apple silicon, release build, the benchmark of `tests/bench/aarch64_exe.py`, milliseconds:
 
 | case | native | compiled | own code | compiled / own code | own code / native |
 |---|---:|---:|---:|---:|---:|
-| sha256, not vectorised | 164 | 308 | 203 | 1.5× | 1.2× |
-| nbody, not vectorised | 177 | 562 | 189 | 3.0× | 1.1× |
-| matmul, not vectorised | 304 | 1826 | 688 | 2.7× | 2.3× |
-| fib, not vectorised | 87 | 327 | 96 | 3.4× | 1.1× |
-| indirect, not vectorised | 127 | 822 | 203 | 4.0× | 1.6× |
-| sort, not vectorised | 85 | 254 | 140 | 1.8× | 1.7× |
-| threads, not vectorised | 36 | 93 | 93 | 1.0× | 2.6× |
-| sha256 | 157 | 6955 | 195 | 35.7× | 1.2× |
-| nbody | 161 | 120557 | 171 | 706× | 1.1× |
-| matmul | 135 | 197854 | 219 | 904× | 1.6× |
-| simd-int | 12 | 4002 | 16 | 253× | 1.3× |
-| simd-bytes | 1.64 | 1593 | 2.43 | 654× | 1.5× |
-| simd-float | 2.19 | 3412 | 6.79 | 502× | 3.1× |
-| dispatch-goto | 57 | 187 | 173 | 1.1× | 3.0× |
-| dispatch-switch | 73 | 400 | 109 | 3.7× | 1.5× |
-| go-fib | 92 | 951 | 212 | 4.5× | 2.3× |
-| go-iface | 205 | 1912 | 564 | 3.4× | 2.8× |
-| go-sort | 97 | 365 | 164 | 2.2× | 1.7× |
-| go-trees | 35 | 638 | 64 | 10.0× | 1.8× |
-| go-map | 253 | 757 | 355 | 2.1× | 1.4× |
-| go-chan | 146 | 931 | 569 | 1.6× | 3.9× |
-| go-json | 53 | 583 | 86 | 6.8× | 1.6× |
-| go-text | 30 | 12692 | 34 | 373× | 1.1× |
+| sha256, not vectorised | 161 | 303 | 210 | 1.4× | 1.3× |
+| nbody, not vectorised | 177 | 570 | 193 | 3.0× | 1.1× |
+| matmul, not vectorised | 300 | 1907 | 709 | 2.7× | 2.4× |
+| fib, not vectorised | 83 | 326 | 91 | 3.6× | 1.1× |
+| indirect, not vectorised | 122 | 834 | 184 | 4.5× | 1.5× |
+| sort, not vectorised | 86 | 251 | 124 | 2.0× | 1.4× |
+| threads, not vectorised | 23 | 87 | 86 | 1.0× | 3.7× |
+| sha256 | 156 | 7885 | 197 | 40.1× | 1.3× |
+| nbody | 164 | 72527 | 168 | 433× | 1.0× |
+| matmul | 134 | 196498 | 223 | 882× | 1.7× |
+| simd-int | 12 | 3980 | 12 | 330× | 1.0× |
+| simd-bytes | 1.59 | 1624 | 2.32 | 701× | 1.5× |
+| simd-float | 2.12 | 2390 | 5.56 | 430× | 2.6× |
+| dispatch-goto | 55 | 166 | 137 | 1.2× | 2.5× |
+| dispatch-switch | 72 | 307 | 96 | 3.2× | 1.3× |
+| go-fib | 93 | 611 | 198 | 3.1× | 2.1× |
+| go-iface | 202 | 1679 | 493 | 3.4× | 2.4× |
+| go-sort | 96 | 356 | 152 | 2.3× | 1.6× |
+| go-trees | 31 | 653 | 64 | 10.1× | 2.1× |
+| go-map | 221 | 902 | 375 | 2.4× | 1.7× |
+| go-chan | 148 | 948 | 568 | 1.7× | 3.8× |
+| go-json | 51 | 581 | 91 | 6.4× | 1.8× |
+| go-text | 30 | 12901 | 34 | 379× | 1.2× |
 
-"Native" is the same source built for the host and run by the processor, "compiled" is 8.15. Code that computes is within 1.1 to 2.3 times the processor. `threads` creates and joins threads one at a time, which is the kernel's work and not the program's code, so it is the same either way. `go-chan` stays at 3.9 times the processor, and system calls are not why: it measured the same when a system call still ran the rest of its function as compiled code. What it waits for is not known yet. The vectorised programs gain the most because 8.15 does not compile Advanced SIMD at all.
+"Native" is the same source built for the host and run by the processor, "compiled" is 8.15. Code that computes is within 1.0 to 2.4 times the processor. `threads` creates and joins threads one at a time, which is the kernel's work and not the program's code, so it is the same either way. `go-chan` stays at 3.8 times the processor, and system calls are not why: it measured the same when a system call still ran the rest of its function as compiled code. What it waits for is not known yet. The vectorised programs gain the most because 8.15 does not compile Advanced SIMD at all.
 
 Getting machine code, with `crates/vm/examples/compile_time.rs`, for the Go benchmark (1 MiB of code) and the C one (30 KiB):
 

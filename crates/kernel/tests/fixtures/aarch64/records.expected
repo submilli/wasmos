@@ -1,0 +1,5 @@
+returned: 857600000
+through a pointer: 26000000
+left by longjmp: 1000
+left by a handler: 1000
+returned again: 2209

@@ -128,6 +128,13 @@ fn calls_through_pointers_reach_their_functions() {
     assert_eq!(run(&["tablesfar"], &["/bin/tablesfar"], &[]), format!("{}status 0\n", expected("tables")));
 }
 
+/// The record a function keeps on the host's stack is taken off when it returns: 25.6
+/// million calls, which would use the stack up if one stayed behind.
+#[test]
+fn calls_leave_nothing_on_the_host_stack() {
+    assert_eq!(run(&["records"], &["/bin/records"], &[]), passes("records"));
+}
+
 #[test]
 fn a_call_of_an_address_that_is_no_code_is_a_segfault() {
     for name in ["tables", "tablesfar"] {

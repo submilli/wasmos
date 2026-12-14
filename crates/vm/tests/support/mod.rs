@@ -441,3 +441,11 @@ pub fn decode_tty_i64s(bytes: &[u8]) -> Vec<i64> {
     }
     decode_i64s(&written)
 }
+
+/// Has `linux/aarch64` executables run as compiled code in this test process
+/// (`docs/arch.md` section 8.15), also on a host that runs their own instructions (section
+/// 8.17). To be called before the process makes its first host.
+pub fn a64_compiled() {
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| std::env::set_var(wasmos_vm::A64_NATIVE_ENV, "0"));
+}

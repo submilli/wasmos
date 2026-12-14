@@ -21,20 +21,24 @@ use crate::fault::{VmResult, classify_compile_error};
 /// module loaded from the disk cache needs no translation to know it.
 pub(crate) const TARGET_HEADER: TargetHeader = wasmos_aarch64_aot::TARGET_HEADER;
 
-/// The environment variable that says whether an executable's code is also built from
-/// its own instructions, on a host that can run them (`docs/arch.md` §8.17): `1` for yes.
+/// The environment variable that turns off building an executable's code from its own
+/// instructions (`docs/arch.md` §8.17): with `0`, every executable is compiled code
+/// (§8.15), as on a host that cannot run the instructions.
 pub const A64_NATIVE_ENV: &str = "WASMOS_A64_NATIVE";
 
-/// Whether executables are translated so in this process: [`A64_NATIVE_ENV`] asks for it,
-/// and the host is arm64 with the atomic instructions of Armv8.1, which such code uses
-/// where the guest does.
+/// Whether executables are translated so in this process: the host is arm64 with the
+/// atomic instructions of Armv8.1, which such code uses where the guest does, and
+/// [`A64_NATIVE_ENV`] does not say no. The translator makes only statically linked
+/// executables so (`wasmos_aarch64_aot::Options::native`).
 #[must_use]
 pub fn a64_native() -> bool {
     static NATIVE: OnceLock<bool> = OnceLock::new();
-    *NATIVE.get_or_init(|| {
-        let asked = std::env::var(A64_NATIVE_ENV).is_ok_and(|value| value.trim() == "1");
-        asked && host_runs_a64()
-    })
+    *NATIVE.get_or_init(|| !turned_off(std::env::var(A64_NATIVE_ENV).ok().as_deref()) && host_runs_a64())
+}
+
+/// Whether `value`, what [`A64_NATIVE_ENV`] is set to, says no.
+fn turned_off(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim() == "0")
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -91,7 +95,15 @@ mod tests {
         plain.update(b"\0wasmos-aarch64-aot\0");
         plain.update(wasmos_aarch64_aot::FINGERPRINT.as_bytes());
         assert_eq!(hasher.finalize() != plain.finalize(), a64_native());
-        // Nothing asks for it in a process that was not told to.
-        assert_eq!(a64_native(), std::env::var(super::A64_NATIVE_ENV).is_ok_and(|v| v.trim() == "1") && super::host_runs_a64());
+        // It is what runs where it can, unless the process was told not to.
+        let off = super::turned_off(std::env::var(super::A64_NATIVE_ENV).ok().as_deref());
+        assert_eq!(a64_native(), !off && super::host_runs_a64());
+    }
+
+    #[test]
+    fn only_a_zero_turns_native_code_off() {
+        for (value, off) in [(None, false), (Some("0"), true), (Some(" 0\n"), true), (Some("1"), false), (Some(""), false), (Some("no"), false)] {
+            assert_eq!(super::turned_off(value), off, "{value:?}");
+        }
     }
 }

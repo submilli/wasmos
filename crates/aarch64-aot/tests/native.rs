@@ -13,8 +13,8 @@ use wasmos_aarch64_aot::native::verify::{verify, Owned, Why};
 use wasmos_aarch64_aot::native::{Host, Native, Trap};
 use wasmos_aarch64_aot::native_code;
 
-const FIXTURES: [&str; 10] =
-    ["crash", "exceptions", "goruntime", "process", "signals", "simd", "tables", "tablesfar", "threads", "torture"];
+const FIXTURES: [&str; 11] =
+    ["crash", "exceptions", "goruntime", "process", "records", "signals", "simd", "tables", "tablesfar", "threads", "torture"];
 /// An address space of 256 GiB, as the kernel reserves for a process.
 const HOST: Host = Host { address_bits: 38 };
 
@@ -199,4 +199,20 @@ fn an_instruction_may_name_more_frame_registers_than_there_are_stand_ins() {
     assert!(native.regs.framed(u128::MAX).filter(|&(reg, _)| reg != 0).count() >= 3, "{:?}", native.regs.framed(u128::MAX).collect::<Vec<_>>());
     assert_eq!(native.stats.skipped, 0, "{:?}", native.stats);
     assert_eq!(verify(&native.blob, owned(&native), HOST), Ok(()));
+}
+
+/// Only a statically linked executable gets code of its own instructions. One that names a
+/// dynamic linker calls its libraries all the time, which are compiled code, and every such
+/// call would move every register: it is compiled code too.
+#[test]
+fn a_dynamically_linked_executable_is_compiled() {
+    use wasmos_aarch64_aot::{translate_with, Options};
+    let has_native = |name: &str| {
+        let translation = translate_with(&fixture(name), Options { native: true }).unwrap_or_else(|e| panic!("{name}: {e}"));
+        translation.envelope.windows(12).any(|bytes| bytes == b"__a64_native")
+    };
+    assert!(has_native("torture"));
+    assert!(has_native("process"), "a static executable that is loaded anywhere");
+    assert!(!has_native("dyn/dynamic"));
+    assert!(!has_native("alpine/busybox"));
 }

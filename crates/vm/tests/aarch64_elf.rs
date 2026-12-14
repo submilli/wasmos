@@ -4,6 +4,8 @@
 //! The fixtures under `fixtures/aarch64/` are ordinary static AArch64 programs built against
 //! stock musl. Nothing here translates or prepares them: each test hands the ELF file to the
 //! kernel the way it hands it a WebAssembly module. `fixtures/aarch64/build.sh` rebuilds them.
+//!
+//! The programs run as compiled code here, on every host.
 
 // A failed step in a test should stop it with a message.
 #![allow(clippy::panic)]
@@ -20,6 +22,13 @@ use wasmos_abi::signal::SIGSEGV;
 use wasmos_vm::{CrashReason, Host, HostConfig};
 
 const BUSYBOX: &str = "dyncall/busybox-v2.wasm";
+
+/// A host whose AArch64 executables are compiled code, which is what these tests are of:
+/// `aarch64_native.rs` runs the same programs as code made of their own instructions.
+fn host() -> Arc<Host> {
+    support::a64_compiled();
+    new_host()
+}
 
 fn fixture(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -68,7 +77,7 @@ fn run_on(host: &Arc<Host>, rootfs: BaseImage, argv: &[&str], env: &[&str]) -> S
 
 /// [`run_on`] in a root with busybox and `programs` (see [`root_with`]) on a new host.
 fn run(programs: &[(&str, &str)], argv: &[&str], env: &[&str]) -> String {
-    run_on(&new_host(), root_with(programs), argv, env)
+    run_on(&host(), root_with(programs), argv, env)
 }
 
 fn scratch_dir(name: &str) -> PathBuf {
@@ -82,7 +91,7 @@ fn scratch_dir(name: &str) -> PathBuf {
 #[test]
 fn an_aarch64_executable_compiles_to_an_abi_v2_module() {
     let elf = read("aarch64/torture.elf");
-    let host = new_host();
+    let host = host();
     let (module, header) = host.compile(&elf).unwrap_or_else(|e| panic!("compile: {e:?}"));
     assert_eq!((header.major, header.minor, header.profile), (2, wasmos_abi::TARGET_ABI_MINOR, 0));
     // Any system call of a translated program can unwind for `fork`.
@@ -161,6 +170,14 @@ fn functions_that_share_a_table_slot_are_told_apart() {
     assert_eq!(actual, format!("{}status 0\n", expected("aarch64/tables.expected")));
 }
 
+/// Millions of calls made and returned from, and chains of them left by `longjmp` and by a
+/// signal handler.
+#[test]
+fn chains_of_calls_are_made_and_left() {
+    let actual = run(&[("records", "aarch64/records.elf")], &["/bin/records"], &[]);
+    assert_eq!(actual, format!("{}status 0\n", expected("aarch64/records.expected")));
+}
+
 /// The same program with part of its code 64 MiB above the rest, far enough apart for a
 /// table of its own.
 #[test]
@@ -178,7 +195,7 @@ fn a_call_of_an_address_in_no_table_is_a_segfault() {
             memory_max: 256 << 20,
             ..wasm_config(&read(rel), &["/bin/tables", "wild"], &[], b"")
         };
-        let out = run_os_blocking(&new_host(), cfg).unwrap_or_else(|e| panic!("{rel}: {e:?}"));
+        let out = run_os_blocking(&host(), cfg).unwrap_or_else(|e| panic!("{rel}: {e:?}"));
         assert_eq!(String::from_utf8_lossy(&out.stdout), "about to jump\n", "{rel}");
         assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV), "{rel}");
     }
@@ -221,7 +238,7 @@ fn a_wild_store_is_a_segfault_with_aarch64_frames() {
         memory_max: 64 << 20,
         ..wasm_config(&read("aarch64/crash.elf"), &["/bin/crash"], &[], b"")
     };
-    let out = run_os_blocking(&new_host(), cfg).unwrap_or_else(|e| panic!("run: {e:?}"));
+    let out = run_os_blocking(&host(), cfg).unwrap_or_else(|e| panic!("run: {e:?}"));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "about to crash\n");
     assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV));
 
@@ -240,7 +257,7 @@ fn a_wild_store_is_a_segfault_with_aarch64_frames() {
 
 #[test]
 fn executables_the_translator_refuses_are_enoexec() {
-    let host = new_host();
+    let host = host();
     let good = read("aarch64/crash.elf");
     let refused = |bytes: &[u8], why: &str| {
         let err = match host.compile(bytes) {

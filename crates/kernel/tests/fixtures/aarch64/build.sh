@@ -16,6 +16,7 @@ zig cc $FLAGS -static -o signals.elf signals.c
 zig cc $FLAGS -static -o threads.elf threads.c
 zig cc $FLAGS -static -o goruntime.elf goruntime.c
 zig cc $FLAGS -static -o tables.elf tables.c
+zig cc $FLAGS -static -o records.elf records.c
 # The same program with its `.far` section 64 MiB above the rest.
 zig cc $FLAGS -static -Wl,-T,tables-far.ld -o tablesfar.elf tables.c
 # With the CRC32 instructions, which the baseline processor does not have.

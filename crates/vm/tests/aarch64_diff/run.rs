@@ -36,6 +36,8 @@ pub fn run_translated(host: &Arc<Host>, runtime: &tokio::runtime::Runtime, cases
     blocks.chunks(BLOCK).zip(cases).map(|(block, case)| state_of(block, &case.start)).collect()
 }
 
+/// A host and a runtime to run cases on. What the cases run as is what the process was
+/// told before this: compiled code (`compiled`), or what the host runs best.
 pub fn host_and_runtime() -> (Arc<Host>, tokio::runtime::Runtime) {
     let host = Arc::new(Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("create Host: {e:?}")));
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -81,4 +83,11 @@ pub fn compare_on_the_processor(cases: &[Case], how: &str) {
         differences.add(batch, &got);
     }
     differences.assert_none(how);
+}
+
+/// Has the cases run as compiled code (`docs/arch.md` section 8.15) on every host, also
+/// one that runs their own instructions. To be called before the first host is made.
+pub fn compiled() {
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| std::env::set_var(wasmos_vm::A64_NATIVE_ENV, "0"));
 }

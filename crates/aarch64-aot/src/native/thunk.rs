@@ -55,6 +55,10 @@ const SAVED: i16 = 10 * 8 + 8 * 8;
 const FRAME: u16 = slot::COUNT as u16 * 8 + SAVED as u16;
 const _: () = assert!(FRAME.is_multiple_of(16));
 
+#[cfg(test)]
+#[path = "thunk_tests.rs"]
+mod tests;
+
 struct Thunk<'a> {
     code: Code,
     regs: &'a Regs,
