@@ -3,7 +3,7 @@
 Tests:
   1. `cffi` built from sdist inside WasmOS with self-hosted `clang` + `libffi`:
      - ABI mode `dlopen(None)` calls into libc/libm
-     - RV64 `libffi` callback closures (`@ffi.callback` in `qsort`, including from worker threads)
+     - AArch64 `libffi` callback closures (`@ffi.callback` in `qsort`, including from worker threads)
      - API mode out-of-line C extension compilation (`ffi.compile()` -> `dlopen` -> call)
   2. `native_tls_ext` (C++17 extension built inside WasmOS with `clang++` + `setuptools`):
      - `dlopen` AFTER worker threads already exist (tests lazy post-`dlopen` DTV growth, M5-01)
@@ -22,7 +22,7 @@ import threading
 import cffi
 
 
-def test_cffi_abi_and_rv64_callbacks() -> None:
+def test_cffi_abi_and_aarch64_callbacks() -> None:
     ffi = cffi.FFI()
     ffi.cdef(
         """
@@ -42,7 +42,7 @@ def test_cffi_abi_and_rv64_callbacks() -> None:
     assert n == 9
     assert ffi.string(buf) == b"answer=42"
 
-    # Sort via RV64 libffi closure callback across 4 concurrent threads.
+    # Sort via AArch64 libffi closure callback across 4 concurrent threads.
     errors: list[str] = []
 
     def sort_worker(tid: int) -> None:

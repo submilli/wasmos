@@ -51,12 +51,12 @@
     {
       "name": "libffi",
       "abi": 2,
-      "reference": "ghcr.io/wasmos-pkgs/libffi@sha256:b11181283786270a7edd2c2ee99aa697076117664d233857af784958978e0082"
+      "reference": "ghcr.io/wasmos-pkgs/libffi@sha256:a78d7dfa061ded97321e205250b31d3981d1c4992c06a24f3302998e4d55ac17"
     },
     {
       "name": "python",
       "abi": 2,
-      "reference": "ghcr.io/wasmos-pkgs/python@sha256:8925bb5ed872e244a91dc50e6f5d2af15152621dcf17d306da210f3944633e7a"
+      "reference": "ghcr.io/wasmos-pkgs/python@sha256:70b7ab005dfae1ea3e197015e4e780beb0302d1cb69440710494e66cba0bf3c7"
     },
     {
       "name": "busybox",

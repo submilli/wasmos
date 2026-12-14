@@ -13,7 +13,7 @@ End-to-end verification of the Python 3.13 ecosystem under WasmOS (post-M5/M6):
   - `cryptography` (`Fernet`, `AESGCM`, `AES-CBC`, `HKDF`)
   - Live `fastapi` + `uvicorn` HTTP server on loopback tested by `requests` (`Session`, headers, JSON, streaming, error codes) and `httpx` (sync `Client` + concurrent `asyncio` `AsyncClient`)
 - **Native C & C++ extensions built from source inside WasmOS** (`test_native_ext.py`, `native_tls_ext/`):
-  - Builds `cffi` (`--no-binary cffi`) from PyPI sdist using self-hosted `clang` + `libffi`, exercising ABI mode (`ffi.dlopen(None)`), multi-threaded RV64 `libffi` callback closures (`@ffi.callback` in `qsort`), and API-mode out-of-line compilation (`ffi.compile()` -> `dlopen`)
+  - Builds `cffi` (`--no-binary cffi`) from PyPI sdist using self-hosted `clang` + `libffi`, exercising ABI mode (`ffi.dlopen(None)`), multi-threaded AArch64 `libffi` callback closures (`@ffi.callback` in `qsort`), and API-mode out-of-line compilation (`ffi.compile()` -> `dlopen`)
   - Builds `native_tls_ext` (C++17 with `std::vector`, 64-byte and 4096-byte aligned `thread_local` storage) via `setuptools` + self-hosted `clang++`, `dlopen`s it after 8 worker threads are already running (verifying M5-01 lazy post-`dlopen` DTV growth), and stress-tests TLS isolation and numeric compute across 4 vCPUs
 - **NumPy from sdist (`--with-numpy`, `test_numpy.py`)**:
   - Builds upstream `numpy` from PyPI sdist natively inside WasmOS using `meson-python` + `meson` + `ninja` + `cython` + self-hosted `clang`/`clang++` (`-Dallow-noblas=true`) and runs core array, `linalg`, `fft`, `random`, and 8-thread stress tests

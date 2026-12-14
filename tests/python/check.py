@@ -14,7 +14,7 @@ self-hosted ABI v2 toolchain/library overlays from `ghcr.io/wasmos-pkgs/*`, then
        exercised by `requests` and sync/async `httpx`.
   2. Native C & C++ extensions built from source inside WasmOS (`test_native_ext.py`):
      - Builds `cffi` from PyPI sdist (`--no-binary cffi`) with self-hosted `clang` + `libffi`
-       and tests ABI mode, multi-threaded RV64 `libffi` callback closures, and API-mode
+       and tests ABI mode, multi-threaded AArch64 `libffi` callback closures, and API-mode
        out-of-line `ffi.compile()` -> `dlopen`.
      - Builds `native_tls_ext` (C++17 + `std::vector` + 64B & 4096B aligned `thread_local`)
        with self-hosted `clang++` + `setuptools`, `dlopen`s it after 8 worker threads are
@@ -90,12 +90,12 @@ DEV_OVERLAYS = [
     {
         "name": "libffi",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/libffi@sha256:b11181283786270a7edd2c2ee99aa697076117664d233857af784958978e0082",
+        "reference": "ghcr.io/wasmos-pkgs/libffi@sha256:a78d7dfa061ded97321e205250b31d3981d1c4992c06a24f3302998e4d55ac17",
     },
     {
         "name": "python",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/python@sha256:8925bb5ed872e244a91dc50e6f5d2af15152621dcf17d306da210f3944633e7a",
+        "reference": "ghcr.io/wasmos-pkgs/python@sha256:70b7ab005dfae1ea3e197015e4e780beb0302d1cb69440710494e66cba0bf3c7",
     },
     {
         "name": "pip",

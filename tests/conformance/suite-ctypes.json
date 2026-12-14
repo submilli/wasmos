@@ -47,17 +47,17 @@
       {
         "name": "libffi",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/libffi@sha256:01d0062879c9ac488c5ea20f81490330c5c7eb0a08892f09373430dcee567af2"
+        "reference": "ghcr.io/wasmos-pkgs/libffi@sha256:a78d7dfa061ded97321e205250b31d3981d1c4992c06a24f3302998e4d55ac17"
       },
       {
         "name": "python",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/python@sha256:f395b45b38eb4caac1aebacc9a92867663818fb53b9f5c9b4faad36183187c45"
+        "reference": "ghcr.io/wasmos-pkgs/python@sha256:70b7ab005dfae1ea3e197015e4e780beb0302d1cb69440710494e66cba0bf3c7"
       },
       {
         "name": "python-ctypes-tests",
         "abi": 2,
-        "reference": "ghcr.io/wasmos-pkgs/python-ctypes-tests@sha256:59a98fc485f2281d6d20929672f00bf38f218242802d29ad5b044e09391ecc58"
+        "reference": "ghcr.io/wasmos-pkgs/python-ctypes-tests@sha256:665f211e102dddb37a0f938b7ed49870ffdbb07945930de445e5ccdacd0f58d1"
       }
     ]
   },
