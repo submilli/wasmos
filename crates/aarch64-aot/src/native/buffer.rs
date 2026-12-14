@@ -26,6 +26,8 @@ pub enum Helper {
     Poll,
     /// A fault at an address a handler may take.
     Fault,
+    /// A system call, for the `svc` at an address.
+    Syscall,
 }
 
 /// A function of the module that code calls by a relocation.

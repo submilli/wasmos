@@ -40,9 +40,9 @@ pub use fault::fault_function;
 pub use glue::{enter_function, poll_function, start_function, unknown_function};
 pub use indirect::{arrive_function, fallback_function, route_function};
 pub use region::region_function;
-pub use slow::on_executor;
 pub use signal::{deliver_function, sigreturn_function};
-pub use slow::state_function;
+pub use slow::{on_executor, state_function};
+pub use syscall::syscall_function;
 pub use thread::{thread_clone_function, thread_start_function, ThreadLayout};
 
 use std::collections::BTreeMap;

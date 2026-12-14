@@ -39,6 +39,8 @@ pub(super) enum Stub {
     CallMid { at: Label, back: Label },
     /// A jump from a function without a frame to code that needs one.
     JumpMid { at: Label },
+    /// The program goes on at the address in `t0`, which is not where this code does.
+    Away { at: Label },
 }
 
 /// The function being built.
@@ -340,9 +342,6 @@ impl<'a> Emit<'a> {
     }
 
     fn built(&mut self, block: &Block, following: Option<u64>) -> Result<(), Skip> {
-        if matches!(block.term, Term::Svc { .. }) {
-            return Err(Skip);
-        }
         self.at = block.start;
         if self.polls(block) {
             // It reads the engine's epoch.

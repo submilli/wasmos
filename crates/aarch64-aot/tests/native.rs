@@ -39,7 +39,7 @@ fn the_fixtures_become_code_that_is_accepted() {
         let native = built(name);
         let stats = native.stats;
         assert!(stats.functions > 0, "{name}: nothing was built");
-        assert!(stats.skipped * 10 < stats.blocks, "{name}: {stats:?}");
+        assert!(stats.skipped * 100 < stats.blocks, "{name}: {stats:?}");
         assert_eq!(verify(&native.blob, owned(&native), HOST), Ok(()), "{name}");
         // Trap sites and calls are in the order of the code, which is how the engine
         // takes them, and each is an instruction.

@@ -20,9 +20,9 @@
 
 use wasmos_aarch64::encode::asm;
 
-use super::buffer::Label;
+use super::buffer::{Helper, Label};
 use super::emit::{Emit, Skip, Stub, Target};
-use crate::decode::{Inst, Op, LR};
+use crate::decode::{Inst, Op, INST_BYTES, LR};
 use crate::program::Term;
 
 impl Emit<'_> {
@@ -44,9 +44,27 @@ impl Emit<'_> {
             }
             Term::Ret => self.ret(inst),
             Term::IndirectJump => self.indirect_jump(inst),
-            // The first asks the kernel, which compiled code does; the second is `block`'s.
-            Term::Svc { .. } | Term::Trap => Err(Skip),
+            Term::Svc { next } => {
+                self.svc(pc);
+                self.fall(next, following)
+            }
+            // `block`'s.
+            Term::Trap => Err(Skip),
         }
+    }
+
+    /// The `svc` at `pc`: the kernel is asked by a function compiled code has for it, which
+    /// says where the program goes on. That is after the instruction, unless a handler
+    /// runs first or the call was one that does not come back here.
+    fn svc(&mut self, pc: u64) {
+        let (t0, t1) = (self.regs.t0, self.regs.t1);
+        let at = self.code.label();
+        self.mov(t0, pc);
+        self.helper(Helper::Syscall);
+        self.mov(t1, pc.wrapping_add(INST_BYTES));
+        self.code.emit(asm::eor_reg(t1, t1, t0));
+        self.jump_if_not_zero(t1, at);
+        self.later(Stub::Away { at });
     }
 
     /// Goes on at `next`: nothing to do if that is the block that follows.

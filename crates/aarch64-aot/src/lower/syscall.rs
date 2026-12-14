@@ -2,16 +2,28 @@
 //! restart.
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{I32, I64};
+use std::collections::BTreeMap;
+
+use cranelift_codegen::ir::types::{I32, I64, I8X16};
 use cranelift_codegen::ir::{InstBuilder, Value};
 use wasmos_abi::syscalls::{nr, WasmScalar};
 use wasmos_abi::RESTART_SYSCALL;
 use wasmtime_environ::WasmResult;
+use wasmtime_internal_cranelift::ForeignCx;
 
 use super::glue::{kernel_block_load, KB_SIGNAL_PENDING, KB_STATE, STATE_UNWINDING};
 use super::thread::{wants_thread, CLONE_THREAD};
-use super::{Layout, Lower, SyscallImport, UNWOUND};
-use crate::decode::{xbit, RegSet};
+use super::{exits, flags, Layout, Lower, SyscallImport, UNWOUND};
+use crate::decode::{xbit, RegSet, INST_BYTES, SP};
+use crate::program::Function;
+
+/// Where an `svc` is: an address of the code as it was translated, or one that is only known
+/// as the code runs.
+#[derive(Clone, Copy)]
+enum Site {
+    Known(u64),
+    Given(Value),
+}
 
 const CLONE_VM: i64 = 0x100;
 const CLONE_VFORK: i64 = 0x4000;
@@ -21,9 +33,19 @@ impl Lower<'_, '_, '_, '_> {
     pub(super) fn svc(&mut self, pc: u64, next: u64, dirty: RegSet) -> WasmResult<()> {
         self.flush(dirty)?;
         let after = self.addr(next);
-        self.cx.global_set(Layout::PC, after)?;
         let typed = self.layout.typed_svcs.get(&pc).copied();
-        let Some(result) = self.syscall(typed)? else { return Ok(()) };
+        if self.system_call(Site::Known(pc), after, typed)? {
+            self.goto(next, xbit(0))?;
+        }
+        Ok(())
+    }
+
+    /// The system call of the `svc` at `site`, with every register it reads in the register
+    /// file. Where the program goes on at `after`, the result is in `x0` and this is `true`;
+    /// every other way the call can end has left the function.
+    fn system_call(&mut self, site: Site, after: Value, typed: Option<SyscallImport>) -> WasmResult<bool> {
+        self.cx.global_set(Layout::PC, after)?;
+        let Some(result) = self.syscall(typed)? else { return Ok(false) };
         self.drop_reservation()?;
         // The host redirects the guest by changing the saved address; it has then written the
         // register file itself, so nothing here may overwrite it.
@@ -40,7 +62,7 @@ impl Lower<'_, '_, '_, '_> {
         // What libc's syscall wrapper does for a WebAssembly program (`docs/abi.md` §5.5):
         // run the handler of a signal that is waiting, and repeat a call the kernel
         // interrupted for a handler that asked for that.
-        let Some(pending) = kernel_block_load(self.cx, I32, KB_SIGNAL_PENDING)? else { return Ok(()) };
+        let Some(pending) = kernel_block_load(self.cx, I32, KB_SIGNAL_PENDING)? else { return Ok(false) };
         let pending = self.cx.builder.ins().icmp_imm_u(IntCC::NotEqual, pending, 0);
         let restart_code = self.iconst(RESTART_SYSCALL as u64);
         let restart = self.cx.builder.ins().icmp(IntCC::Equal, result, restart_code);
@@ -58,7 +80,10 @@ impl Lower<'_, '_, '_, '_> {
         // the registers the call was made with. They are still in the register file, `x0`
         // included, and the `svc` starts a block, so it can be entered again.
         self.cx.builder.switch_to_block(again);
-        let at = self.addr(pc);
+        let at = match site {
+            Site::Known(pc) => self.addr(pc),
+            Site::Given(pc) => pc,
+        };
         self.leave_to_signal(at)?;
         self.cx.builder.switch_to_block(done);
         self.cx.global_set(Layout::x_global(0), result)?;
@@ -66,7 +91,7 @@ impl Lower<'_, '_, '_, '_> {
 
         self.cx.builder.switch_to_block(resume);
         self.set_x(0, result);
-        self.goto(next, xbit(0))
+        Ok(true)
     }
 
     /// Calls the kernel for the `svc` being lowered and returns the syscall's result. It
@@ -74,7 +99,7 @@ impl Lower<'_, '_, '_, '_> {
     fn syscall(&mut self, typed: Option<SyscallImport>) -> WasmResult<Option<Value>> {
         let Some(import) = typed else {
             let Some(result) = self.untyped_syscall()? else { return Ok(None) };
-            self.unwind_if_forking()?;
+            self.no_child()?;
             return Ok(Some(result));
         };
         // The number is the one straight-line code leaves in `x8`. The `svc` can also be
@@ -102,12 +127,20 @@ impl Lower<'_, '_, '_, '_> {
         }
         self.cx.builder.switch_to_block(by_number);
         if let Some(result) = self.untyped_syscall()? {
-            self.unwind_if_forking()?;
+            self.no_child()?;
             self.cx.builder.def_var(self.tmp, result);
             self.cx.builder.ins().jump(join, &[]);
         }
         self.cx.builder.switch_to_block(join);
         Ok(Some(self.cx.builder.use_var(self.tmp)))
+    }
+
+    /// After a call whose number is only known as it runs: leaves if it started a `fork`,
+    /// and otherwise no child is waiting for the stack a `clone` may have named.
+    fn no_child(&mut self) -> WasmResult<()> {
+        self.unwind_if_forking()?;
+        let zero = self.iconst(0);
+        self.cx.global_set(Layout::CHILD_SP, zero)
     }
 
     /// `fork` step 2 (`docs/abi.md` §8.1): the kernel asked for the stack to be unwound.
@@ -158,7 +191,7 @@ impl Lower<'_, '_, '_, '_> {
             self.cx.builder.ins().jump(join, &[]);
         }
         self.cx.builder.switch_to_block(process);
-        self.vfork_as_fork(&mut args)?;
+        self.vfork_as_fork(&mut args, None)?;
         if let Some(&result) = self.cx.call(import.func, &args)?.as_ref().and_then(|results| results.first()) {
             self.cx.builder.def_var(self.tmp, result);
             self.cx.builder.ins().jump(join, &[]);
@@ -188,11 +221,18 @@ impl Lower<'_, '_, '_, '_> {
     /// `system` and `popen` create their child this way and report its failure through a
     /// pipe, so they work unchanged. What differs from Linux is that the child's writes to
     /// memory are not seen by the parent, and the parent is not held until the child is done.
-    fn vfork_as_fork(&mut self, args: &mut [Value]) -> WasmResult<()> {
+    ///
+    /// `args` are `clone`'s. Where the number of the call is only known as it runs, `only`
+    /// says whether it is `clone`'s, and any other call is left as it is.
+    fn vfork_as_fork(&mut self, args: &mut [Value], only: Option<Value>) -> WasmResult<()> {
         let [flags, stack, ..] = args else { return Ok(()) };
         let kind = self.cx.builder.ins().iconst(I64, CLONE_VM | CLONE_VFORK | CLONE_THREAD);
         let kind = self.cx.builder.ins().band(*flags, kind);
         let vfork = self.cx.builder.ins().icmp_imm_u(IntCC::Equal, kind, CLONE_VM | CLONE_VFORK);
+        let vfork = match only {
+            Some(only) => self.cx.builder.ins().band(vfork, only),
+            None => vfork,
+        };
         let keep = self.cx.builder.ins().iconst(I64, !(CLONE_VM | CLONE_VFORK));
         let plain = self.cx.builder.ins().band(*flags, keep);
         let zero = self.cx.builder.ins().iconst(I64, 0);
@@ -241,6 +281,9 @@ impl Lower<'_, '_, '_, '_> {
         for reg in 0..6 {
             args.push(self.x(reg));
         }
+        if let Some(of_clone) = args.get_mut(1..) {
+            self.vfork_as_fork(of_clone, Some(is_clone))?;
+        }
         if let Some(&result) = self.cx.call(func, &args)?.as_ref().and_then(|results| results.first()) {
             self.cx.builder.def_var(self.tmp, result);
             self.cx.builder.ins().jump(join, &[]);
@@ -248,4 +291,64 @@ impl Lower<'_, '_, '_, '_> {
         self.cx.builder.switch_to_block(join);
         Ok(Some(self.cx.builder.use_var(self.tmp)))
     }
+}
+
+/// With native code: what that code calls for an `svc`, with the instruction's address and
+/// every register in the register file. What comes back is where the program goes on: after
+/// the instruction with the result in `x0`, or wherever an `svc` of compiled code leaves its
+/// function for (a handler, a `fork` being unwound, the instruction again).
+///
+/// The number is whatever `x8` holds, so this is one function for every `svc` of a program.
+pub fn syscall_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+    let Some(&pc) = cx.params().first() else {
+        cx.trap_unreachable();
+        return Ok(());
+    };
+    let func = Function { start: 0, end: 0, name: String::new() };
+    let xv = (0..=SP).map(|_| cx.builder.declare_var(I64)).collect();
+    let vv = (0..32).map(|_| cx.builder.declare_var(I8X16)).collect();
+    let flags = flags::Flags::new(cx.builder.declare_var(I64));
+    let tmp = cx.builder.declare_var(I64);
+    let dispatch_pc = cx.builder.declare_var(I64);
+    let dispatch = cx.builder.create_block();
+    let mut lower = Lower {
+        cx,
+        prog: None,
+        layout,
+        func: &func,
+        xv,
+        vv,
+        flags,
+        tmp,
+        dispatch_pc,
+        dispatch,
+        ir_blocks: BTreeMap::new(),
+        twin: false,
+        polls: Vec::new(),
+        // Whatever function the `svc` is in may have one.
+        has_store_exclusive: true,
+        at: 0,
+        dirty: 0,
+        sync: false,
+        fault: None,
+        checked: 0,
+        scalars: [None; 32],
+        exits: exits::Exits::default(),
+        bias: None,
+        hart: None,
+        local_call: None,
+        local_returns: Vec::new(),
+        region_loc: 0,
+    };
+    // The number and the six arguments.
+    lower.reload((0..=8).fold(0, |set, reg| set | xbit(reg)))?;
+    let size = lower.iconst(INST_BYTES);
+    let after = lower.cx.builder.ins().iadd(pc, size);
+    if lower.system_call(Site::Given(pc), after, None)? {
+        lower.flush(xbit(0))?;
+        lower.exit(after);
+    }
+    lower.fill_exits()?;
+    lower.cx.builder.seal_all_blocks();
+    Ok(())
 }

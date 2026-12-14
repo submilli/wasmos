@@ -1116,16 +1116,16 @@ On an arm64 host the instructions of a `linux/aarch64` executable are instructio
 
 Everything in `native/` and `encode/` turns bytes into bytes, and is built and tested on every host. Whether the code is used is decided from the engine's target (`machine::host`), which also has to keep a memory in one reservation the size of the address space, with a guard longer than any instruction's offset.
 
-**One body for the program.** All of the executable's code becomes one function of the module, a body of machine code that the engine did not compile. Seven more functions go with it:
+**One body for the program.** All of the executable's code becomes one function of the module, a body of machine code that the engine did not compile. Nine more functions go with it:
 
 | Function | Made by | What it is |
 |---|---|---|
 | the code | `native/emit.rs` | every guest function, with a calling convention of its own, and a table from guest addresses to it |
 | entry | `native/thunk.rs` | `(address) -> address`, like a compiled guest function: loads the registers from the globals, makes the frame, runs the code from the address, stores the registers |
-| three helpers' thunks | `native/thunk.rs` | what the code calls for something only compiled code does: stores the registers, calls the helper, loads them again |
-| three helpers | Cranelift (`lower/`) | run a block the code has not got (`fallback`), the engine's preemption check with the delivery of a signal (`poll`), and a fault at an address the code refused (`fault`) |
+| four helpers' thunks | `native/thunk.rs` | what the code calls for something only compiled code does: stores the registers, calls the helper, loads them again |
+| four helpers | Cranelift (`lower/`) | run a block the code has not got (`fallback`), the engine's preemption check with the delivery of a signal (`poll`), a fault at an address the code refused (`fault`), and a system call (`syscall`) |
 
-Compiled code enters the code wherever one guest function reaches another: a call, a return, a jump through a register. So a thread is in native code nearly always: it comes out for a system call, for the rest of the function that makes it.
+Compiled code enters the code wherever one guest function reaches another: a call, a return, a jump through a register. So a thread is in native code nearly always.
 
 **Registers.** The code has 28 host registers: all but `sp`, `x29`, `x30`, which are the host's stack, frame and link, and `x18`, which is the platform's on macOS. The plan is made once for a program from how often its code names each register (`weigh.rs`, `plan.rs`):
 
@@ -1159,7 +1159,9 @@ A fault of the host below the memory is not a trap to the engine but the end of 
 
 **Floating point.** The model of 8.15 is the processor's behaviour with `FPCR.DN` set and every other field at reset, which is how the vectors were recorded. Native code runs with exactly that `FPCR`: the thunks set it and put the host's back.
 
-**What it leaves to compiled code.** A block is built or it is not (`Skip`): a system call, `brk`, `ic ivau`, a system register that is not one of the above, an instruction the encoder cannot move to other registers, a move of the stack pointer it cannot bound. A block that is not built is run by the compiled function, entered at that block; the rest of that function's activation is then compiled code, and its calls and its return enter the native code again. In the fixtures and the benchmark programs that is 0.05 to 6 percent of the blocks. If the build of a program fails as a whole, or the verifier refuses it, the body is a single jump to `fallback` and the program runs as in 8.15.
+**A system call** is a call of the `syscall` helper with the address of the `svc`, which is one function for every `svc` of the program. It is the `svc` of 8.15 with the number read from `x8` as it runs: it asks the kernel and does what follows a call there, which is a `fork` being unwound, a handler that waits, a call to make again, `rt_sigreturn`, a new thread. It gives back where the program goes on. After the instruction, the code goes on there with the registers the helper's thunk loaded; anywhere else it leaves as for any address it did not expect. No guest function is compiled for the sake of its system calls.
+
+**What it leaves to compiled code.** A block is built or it is not (`Skip`): `brk`, `ic ivau`, a system register that is not one of the above, an instruction the encoder cannot move to other registers, a move of the stack pointer it cannot bound. A block that is not built is run by the compiled function, entered at that block; the rest of that function's activation is then compiled code, and its calls and its return enter the native code again. In the fixtures and the benchmark programs that is at most 0.3 percent of the blocks, and none in several. If the build of a program fails as a whole, or the verifier refuses it, the body is a single jump to `fallback` and the program runs as in 8.15.
 
 **Safety.** A body compiled by Cranelift cannot reach what a WebAssembly body could not, because the engine builds every access. This body gives that up. What stands in for it is a verifier (`native/verify.rs`, `verify/`) that reads the finished code before the engine gets it. It shares only the decoder with the emitter, and `architecture_guards_native.rs` keeps it so: a mistake in a template or an encoder is then not made twice. It walks the code once with what is known of the code's two registers at each instruction, joined where branches meet, and accepts:
 
@@ -1206,7 +1208,7 @@ It refuses everything else, a system call and a write to a system register among
 | go-json | 53 | 583 | 86 | 6.8× | 1.6× |
 | go-text | 30 | 12692 | 34 | 373× | 1.1× |
 
-"Native" is the same source built for the host and run by the processor, "compiled" is 8.15. Code that computes is within 1.1 to 2.3 times the processor. What stays further away is what leaves the code often: `threads` and `go-chan` make a system call or take a lock every few hundred instructions, and each system call runs the rest of its function as compiled code. The vectorised programs gain the most because 8.15 does not compile Advanced SIMD at all.
+"Native" is the same source built for the host and run by the processor, "compiled" is 8.15. Code that computes is within 1.1 to 2.3 times the processor. `threads` creates and joins threads one at a time, which is the kernel's work and not the program's code, so it is the same either way. `go-chan` stays at 3.9 times the processor, and system calls are not why: it measured the same when a system call still ran the rest of its function as compiled code. What it waits for is not known yet. The vectorised programs gain the most because 8.15 does not compile Advanced SIMD at all.
 
 ## 9. Threads
 

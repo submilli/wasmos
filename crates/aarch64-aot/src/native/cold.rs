@@ -103,6 +103,11 @@ impl Emit<'_> {
     pub(super) fn stub(&mut self, stub: Stub) {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
         match stub {
+            Stub::Away { at } => {
+                self.code.bind(at);
+                self.give_back();
+                self.code.b(self.f.exit);
+            }
             Stub::Poll { at, back, pc } => {
                 self.code.bind(at);
                 self.mov(t0, pc);

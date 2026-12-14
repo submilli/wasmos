@@ -18,16 +18,18 @@ pub enum Role {
     Callee(Callee),
 }
 
-const HELPERS: [Helper; 3] = [Helper::Fallback, Helper::Poll, Helper::Fault];
+const HELPERS: [Helper; 4] = [Helper::Fallback, Helper::Poll, Helper::Fault, Helper::Syscall];
 const ROLES: [Role; Funcs::COUNT as usize] = [
     Role::Enter,
     Role::Callee(Callee::Code),
     Role::Callee(Callee::Thunk(Helper::Fallback)),
     Role::Callee(Callee::Thunk(Helper::Poll)),
     Role::Callee(Callee::Thunk(Helper::Fault)),
+    Role::Callee(Callee::Thunk(Helper::Syscall)),
     Role::Callee(Callee::Compiled(Helper::Fallback)),
     Role::Callee(Callee::Compiled(Helper::Poll)),
     Role::Callee(Callee::Compiled(Helper::Fault)),
+    Role::Callee(Callee::Compiled(Helper::Syscall)),
 ];
 
 impl Funcs {
