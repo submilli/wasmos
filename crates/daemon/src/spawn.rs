@@ -18,6 +18,8 @@ pub struct SpawnConfig {
     pub store_dir: PathBuf,
     pub cache_dir: Option<PathBuf>,
     pub no_cache: bool,
+    /// Optional soft total-size limit for the on-disk compiled-module cache in bytes.
+    pub disk_cache_max_bytes: Option<u64>,
     pub idle_timeout: Option<Duration>,
     /// Optional explicit path to the `wasmos` binary (`None` uses `std::env::current_exe()`).
     pub wasmos_exe: Option<PathBuf>,
@@ -32,6 +34,7 @@ impl SpawnConfig {
             store_dir,
             cache_dir: None,
             no_cache: false,
+            disk_cache_max_bytes: None,
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             wasmos_exe: None,
             startup_timeout: Duration::from_secs(15),
@@ -71,6 +74,9 @@ pub fn spawn_daemon_serve_and_wait_ready(cfg: &SpawnConfig) -> Result<(), Daemon
         cmd.arg("--no-cache");
     } else if let Some(cd) = &cfg.cache_dir {
         cmd.arg("--cache-dir").arg(cd);
+    }
+    if let Some(max_bytes) = cfg.disk_cache_max_bytes {
+        cmd.arg("--cache-max-bytes").arg(max_bytes.to_string());
     }
     let idle_ms = cfg.idle_timeout.map_or(0_u128, |d| d.as_millis());
     cmd.arg("--idle-timeout-ms").arg(idle_ms.to_string());
@@ -129,6 +135,9 @@ pub(crate) fn invoke_daemon_start_helper(cfg: &SpawnConfig) -> Result<(), Daemon
         cmd.arg("--no-cache");
     } else if let Some(cd) = &cfg.cache_dir {
         cmd.arg("--cache-dir").arg(cd);
+    }
+    if let Some(max_bytes) = cfg.disk_cache_max_bytes {
+        cmd.arg("--cache-max-bytes").arg(max_bytes.to_string());
     }
     let idle_ms = cfg.idle_timeout.map_or(0_u128, |d| d.as_millis());
     cmd.arg("--idle-timeout-ms").arg(idle_ms.to_string());

@@ -13,10 +13,11 @@ use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 use wasmos_vm::{
-    DEFAULT_FIBER_STACK_SIZE, DEFAULT_MODULE_CACHE_BYTES, DEFAULT_TASK_SIZE, Host, HostConfig,
-    MemoryAdmission, default_worker_count,
+    DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES, DEFAULT_FIBER_STACK_SIZE, DEFAULT_MODULE_CACHE_BYTES,
+    DEFAULT_TASK_SIZE, Host, HostConfig, MemoryAdmission, default_worker_count,
 };
 
+use crate::cache::prepare_and_verify_daemon_cache_dir;
 use crate::console::AttachSession;
 use crate::error::{DaemonError, ErrorCode};
 use crate::lock::{DaemonLock, LockMetadata, LockOutcome};
@@ -42,6 +43,8 @@ pub struct DaemonConfig {
     pub paths: DaemonPaths,
     pub store_dir: PathBuf,
     pub cache_dir: Option<PathBuf>,
+    /// Soft total-size limit for the on-disk compiled-module cache in bytes (`docs/arch.md` §13.5).
+    pub disk_cache_max_bytes: u64,
     pub task_size: u64,
     pub workers: usize,
     pub module_cache_bytes: usize,
@@ -65,6 +68,7 @@ impl DaemonConfig {
             paths,
             store_dir,
             cache_dir,
+            disk_cache_max_bytes: DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES,
             task_size: DEFAULT_TASK_SIZE,
             workers: default_worker_count(),
             module_cache_bytes: DEFAULT_MODULE_CACHE_BYTES,
@@ -136,9 +140,17 @@ impl DaemonServer {
         let _ = fs::remove_file(&cfg.paths.socket);
         raise_nofile_limit();
 
+        // Validate and enforce daemon-owned compilation cache permissions before building `Host`
+        // (`docs/arch.md` §3.4, §13.5, §16; `docs/arch-plan.md` M8-11).
+        let canonical_cache_dir = match cfg.cache_dir.as_deref() {
+            Some(dir) => Some(prepare_and_verify_daemon_cache_dir(dir)?),
+            None => None,
+        };
+
         let host = Arc::new(
             Host::new(HostConfig {
-                cache_dir: cfg.cache_dir.as_deref(),
+                cache_dir: canonical_cache_dir.as_deref(),
+                disk_cache_max_bytes: cfg.disk_cache_max_bytes,
                 module_cache_bytes: cfg.module_cache_bytes,
                 task_size: cfg.task_size,
                 workers: cfg.workers,
@@ -159,7 +171,7 @@ impl DaemonServer {
         let state = DaemonState::new(
             Arc::clone(&host),
             cfg.store_dir.clone(),
-            cfg.cache_dir.clone(),
+            canonical_cache_dir,
             cfg.paths.runtime_dir.clone(),
         );
         let shutdown_notify = Arc::new(Notify::new());

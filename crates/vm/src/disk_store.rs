@@ -68,18 +68,21 @@ impl DiskModuleCache {
     ) -> Result<Self, KernelBug> {
         prepare_disk_cache_dir(cache_dir)?;
         let root_dir = cache_dir.join(CACHE_FORMAT_SUBDIR);
+        prepare_disk_cache_dir(&root_dir)?;
         let hash_prefix = hex_encode(engine_config_hash.get(..8).unwrap_or(&engine_config_hash));
         let namespace = format!("{}-{hash_prefix}", sanitize_namespace_component(module_version));
         let namespace_dir = root_dir.join(namespace);
         prepare_disk_cache_dir(&namespace_dir)?;
-        Ok(Self {
+        let cache = Self {
             root_dir,
             namespace_dir,
             max_bytes,
             hits: AtomicUsize::new(0),
             misses: AtomicUsize::new(0),
             tmp_seq: AtomicU64::new(0),
-        })
+        };
+        cache.prune_if_over_budget(Path::new(""));
+        Ok(cache)
     }
 
     #[must_use]
@@ -129,7 +132,7 @@ impl DiskModuleCache {
         let Some(parent) = final_path.parent() else {
             return;
         };
-        if fs::create_dir_all(parent).is_err() {
+        if prepare_disk_cache_dir(parent).is_err() {
             return;
         }
 

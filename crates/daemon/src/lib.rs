@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::await_holding_lock)]
 
+mod cache;
 pub mod client;
 pub mod console;
 pub mod error;

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use wasmos_abi::{DEFAULT_TASK_SIZE, PAGE_SIZE};
 
+use crate::disk_cache::DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES;
 use crate::epoch::DEFAULT_EPOCH_TICK_INTERVAL;
 use crate::error::KernelError;
 use crate::module_cache::DEFAULT_MODULE_CACHE_BYTES;
@@ -92,6 +93,9 @@ impl Default for MemoryAdmission {
 #[derive(Clone, Debug)]
 pub struct HostConfig<'a> {
     pub cache_dir: Option<&'a Path>,
+    /// Soft total-size limit for the on-disk compiled-module cache in bytes when `cache_dir` is
+    /// `Some` (`DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES` = 2 GiB by default; `docs/arch.md` §13.5).
+    pub disk_cache_max_bytes: u64,
     pub module_cache_bytes: usize,
     pub task_size: u64,
     pub workers: usize,
@@ -106,6 +110,7 @@ impl Default for HostConfig<'_> {
     fn default() -> Self {
         Self {
             cache_dir: None,
+            disk_cache_max_bytes: DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES,
             module_cache_bytes: DEFAULT_MODULE_CACHE_BYTES,
             task_size: DEFAULT_TASK_SIZE,
             workers: default_worker_count(),
@@ -117,6 +122,11 @@ impl Default for HostConfig<'_> {
 }
 
 pub(crate) fn validate_host_config(config: &HostConfig<'_>) -> Result<(), KernelError> {
+    if config.cache_dir.is_some() && config.disk_cache_max_bytes == 0 {
+        return Err(KernelError::invalid_config(
+            "Host disk cache limit (`disk_cache_max_bytes`) must be at least 1 byte when `cache_dir` is set",
+        ));
+    }
     if config.workers == 0 {
         return Err(KernelError::invalid_config(
             "Host worker pool size (`workers`) must be at least 1",

@@ -27,7 +27,7 @@ use wasmtime::{
 };
 
 use crate::backtrace::ENGINE_BACKTRACE_MAX_FRAMES;
-use crate::disk_cache::{DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES, cache_module_version};
+use crate::disk_cache::cache_module_version;
 use crate::disk_store::DiskModuleCache;
 use crate::epoch::{EpochRunGuard, EpochTicker};
 use crate::error::{KernelBug, KernelError};
@@ -155,7 +155,7 @@ impl Host {
     /// the memory of a host that does not report it.
     pub fn new(config: HostConfig<'_>) -> Result<Self, KernelError> {
         let version = cache_module_version();
-        Self::build(config, &version, DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES)
+        Self::build(config, &version)
     }
 
     #[cfg(test)]
@@ -169,23 +169,20 @@ impl Host {
         Self::build(
             HostConfig {
                 cache_dir,
+                disk_cache_max_bytes,
                 module_cache_bytes,
                 task_size: task_size_bytes,
                 ..HostConfig::default()
             },
             module_version,
-            disk_cache_max_bytes,
         )
     }
 
-    fn build(
-        config: HostConfig<'_>,
-        module_version: &str,
-        disk_cache_max_bytes: u64,
-    ) -> Result<Self, KernelError> {
+    fn build(config: HostConfig<'_>, module_version: &str) -> Result<Self, KernelError> {
         validate_host_config(&config)?;
         let HostConfig {
             cache_dir,
+            disk_cache_max_bytes,
             module_cache_bytes,
             task_size: task_size_bytes,
             workers,

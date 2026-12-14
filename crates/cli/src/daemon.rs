@@ -49,6 +49,9 @@ pub(crate) struct DaemonStartArgs {
     /// Disable on-disk compiled-module cache.
     #[arg(long)]
     pub(crate) no_cache: bool,
+    /// Soft total-size limit for the on-disk compiled-module cache (e.g. `2g`, `512m`).
+    #[arg(long)]
+    pub(crate) cache_max_bytes: Option<String>,
     /// Idle auto-exit timeout in milliseconds (`0` disables idle exit; default 15m).
     #[arg(long)]
     pub(crate) idle_timeout_ms: Option<u64>,
@@ -62,6 +65,9 @@ pub(crate) struct DaemonServeArgs {
     /// Disable on-disk compiled-module cache.
     #[arg(long)]
     pub(crate) no_cache: bool,
+    /// Soft total-size limit for the on-disk compiled-module cache (e.g. `2g`, `512m`).
+    #[arg(long)]
+    pub(crate) cache_max_bytes: Option<String>,
     /// Per-process virtual address-space reservation (`TASK_SIZE`, e.g. `4g`, `16g`, `256g`).
     #[arg(long, default_value = "256g")]
     pub(crate) task_size: String,
@@ -123,6 +129,9 @@ pub(crate) async fn cmd_daemon(
             let mut cfg = SpawnConfig::new(paths, store_dir.to_path_buf());
             cfg.cache_dir = start.cache_dir;
             cfg.no_cache = start.no_cache;
+            if let Some(limit) = &start.cache_max_bytes {
+                cfg.disk_cache_max_bytes = Some(parse_memory_bytes(limit)?);
+            }
             cfg.idle_timeout = parse_idle_timeout(start.idle_timeout_ms);
             tokio::task::spawn_blocking(move || spawn_daemon_serve_and_wait_ready(&cfg))
                 .await
@@ -134,6 +143,9 @@ pub(crate) async fn cmd_daemon(
             let paths = DaemonPaths::resolve(socket, store_dir);
             let mut cfg = DaemonConfig::new(paths, store_dir.to_path_buf());
             cfg.cache_dir = resolve_cache_dir(serve.cache_dir.as_deref(), serve.no_cache);
+            if let Some(limit) = &serve.cache_max_bytes {
+                cfg.disk_cache_max_bytes = parse_memory_bytes(limit)?;
+            }
             cfg.task_size = parse_task_size_bytes(&serve.task_size)?;
             if let Some(w) = serve.workers {
                 cfg.workers = w;
