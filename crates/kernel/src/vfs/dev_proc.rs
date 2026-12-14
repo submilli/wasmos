@@ -391,11 +391,23 @@ impl ProcFs {
         pid::tunable(norm_path)
     }
 
+    /// Whether `norm_path` is a writable `/proc/sys` knob (`proc_sys.rs`).
+    #[must_use]
+    pub fn is_sys_tunable(norm_path: &str) -> bool {
+        norm_path == super::proc_sys::KERNEL_ARCH_PATH
+    }
+
+    /// Whether `norm_path` is a writable `/proc` file (per-process or system-wide).
+    #[must_use]
+    pub fn is_writable(norm_path: &str) -> bool {
+        Self::tunable(norm_path).is_some() || Self::is_sys_tunable(norm_path)
+    }
+
     pub fn stat(norm_path: &str, view: &ProcView) -> Result<KStat, Errno> {
         let ino = hash_ino(norm_path);
         match Self::lookup(norm_path, view)? {
             ProcNode::File(b) => {
-                let mode = if Self::tunable(norm_path).is_some() { 0o644 } else { 0o444 };
+                let mode = if Self::is_writable(norm_path) { 0o644 } else { 0o444 };
                 Ok(KStat::synthetic(ino, S_IFREG | mode, u64::try_from(b.len()).unwrap_or(0), 0, DEFAULT_MTIME))
             }
             ProcNode::Dir(_) => Ok(KStat::synthetic(ino, S_IFDIR | 0o555, 0, 0, DEFAULT_MTIME)),

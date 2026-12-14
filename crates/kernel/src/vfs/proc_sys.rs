@@ -11,6 +11,9 @@ use super::cgroup;
 use super::dev_proc::{ProcNode, ProcView};
 use crate::uts;
 
+/// Writable OS-wide `uname -m` setting (`/proc/sys/kernel/arch`).
+pub const KERNEL_ARCH_PATH: &str = "/proc/sys/kernel/arch";
+
 /// Highest PID (`/proc/sys/kernel/pid_max`): Linux's `PID_MAX_LIMIT` on 64-bit hosts, the
 /// value a container sees on any host with more than 32 CPUs.
 pub const PID_MAX: u64 = 4_194_304;
@@ -37,11 +40,12 @@ pub fn lookup(norm_path: &str, view: &ProcView) -> Option<ProcNode> {
             format!("{}\t{}\n", crate::net::EPHEMERAL_PORT_FIRST, crate::net::EPHEMERAL_PORT_LAST).into_bytes(),
         ),
         "/proc/sys/kernel" => Some(ProcNode::Dir(vec![
-            de(18, DT_DIR, "."), de(17, DT_DIR, ".."), de(33, DT_REG, "domainname"),
-            de(21, DT_REG, "hostname"), de(23, DT_REG, "ngroups_max"), de(19, DT_REG, "osrelease"),
-            de(20, DT_REG, "ostype"), de(22, DT_REG, "pid_max"), de(34, DT_REG, "threads-max"),
-            de(35, DT_REG, "version"),
+            de(18, DT_DIR, "."), de(17, DT_DIR, ".."), de(36, DT_REG, "arch"),
+            de(33, DT_REG, "domainname"), de(21, DT_REG, "hostname"), de(23, DT_REG, "ngroups_max"),
+            de(19, DT_REG, "osrelease"), de(20, DT_REG, "ostype"), de(22, DT_REG, "pid_max"),
+            de(34, DT_REG, "threads-max"), de(35, DT_REG, "version"),
         ])),
+        KERNEL_ARCH_PATH => file(view.uts.machine_line()),
         "/proc/sys/kernel/osrelease" => file(format!("{}\n", uts::RELEASE).into_bytes()),
         "/proc/sys/kernel/ostype" => file(format!("{}\n", uts::SYSNAME).into_bytes()),
         "/proc/sys/kernel/version" => file(format!("{}\n", uts::VERSION).into_bytes()),

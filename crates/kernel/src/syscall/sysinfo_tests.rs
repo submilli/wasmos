@@ -4,7 +4,7 @@
 //! take.
 
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{AT_FDCWD, O_RDONLY};
+use wasmos_abi::linux::{AT_FDCWD, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
 use wasmos_abi::syscalls::nr;
 use wasmos_abi::wire::{SysInfo, UtsName};
 
@@ -216,4 +216,70 @@ fn the_cgroup_files_follow_the_configuration_and_use() {
     assert_eq!(slurp(&mut h, "/sys/fs/cgroup/memory.max").as_deref(), Some("max\n"));
     assert_eq!(slurp(&mut h, "/sys/fs/cgroup/pids.max").as_deref(), Some("max\n"));
     assert_eq!(libuv(&mut h).map(|(mem, _)| mem), Some(u64::MAX));
+}
+
+fn write_proc(h: &mut SyscallHarness, path: &str, text: &str) -> SyscallOutcome {
+    let p = h.alloc_cstr(path);
+    let flags = i32_arg(O_WRONLY | O_CREAT | O_TRUNC);
+    let fd = match h.step_nr(nr::OPENAT, &[i32_arg(AT_FDCWD), p, flags, 0o666]) {
+        SyscallOutcome::Done(fd) if fd >= 0 => u64::try_from(fd).unwrap_or(0),
+        other => return other,
+    };
+    let buf = h.alloc(64);
+    let _ = h.mem.write_bytes(buf, text.as_bytes());
+    let out = h.step_nr(nr::WRITE, &[fd, buf, u64::try_from(text.len()).unwrap_or(0)]);
+    let _ = h.step_nr(nr::CLOSE, &[fd]);
+    out
+}
+
+#[test]
+fn uname_machine_tracks_proc_sys_kernel_arch_and_wasmos_arch_env() {
+    let mut h = configured();
+    assert_eq!(slurp(&mut h, "/proc/sys/kernel/arch").as_deref(), Some("wasm64\n"));
+    assert_eq!(uname(&mut h).map(|u| u.machine), Some(UtsName::field_bytes(b"wasm64")));
+
+    // In-guest OS toggle via `/proc/sys/kernel/arch` accepts `arm64` and reports `aarch64`.
+    assert_eq!(write_proc(&mut h, "/proc/sys/kernel/arch", "arm64\n"), SyscallOutcome::ok(6));
+    assert_eq!(slurp(&mut h, "/proc/sys/kernel/arch").as_deref(), Some("aarch64\n"));
+    assert_eq!(uname(&mut h).map(|u| u.machine), Some(UtsName::field_bytes(b"aarch64")));
+
+    // Invalid value leaves the OS setting unchanged.
+    assert_eq!(write_proc(&mut h, "/proc/sys/kernel/arch", "x86_64\n"), SyscallOutcome::err(Errno::Einval));
+    assert_eq!(write_proc(&mut h, "/proc/sys/kernel/arch", "\n"), SyscallOutcome::err(Errno::Einval));
+    assert_eq!(slurp(&mut h, "/proc/sys/kernel/arch").as_deref(), Some("aarch64\n"));
+
+    // Split writes (as bash's `echo` flushes value then `\n`) succeed cleanly.
+    let p = h.alloc_cstr("/proc/sys/kernel/arch");
+    let flags = i32_arg(O_WRONLY | O_CREAT | O_TRUNC);
+    let open_res = h.step_nr(nr::OPENAT, &[i32_arg(AT_FDCWD), p, flags, 0o666]);
+    let fd = match open_res {
+        SyscallOutcome::Done(fd) if fd >= 0 => u64::try_from(fd).unwrap_or(0),
+        other => {
+            assert_eq!(other, SyscallOutcome::ok(0));
+            0
+        }
+    };
+    let b1 = h.alloc(16);
+    let _ = h.mem.write_bytes(b1, b"wasm64");
+    assert_eq!(h.step_nr(nr::WRITE, &[fd, b1, 6]), SyscallOutcome::ok(6));
+    let b2 = h.alloc(4);
+    let _ = h.mem.write_bytes(b2, b"\n");
+    assert_eq!(h.step_nr(nr::WRITE, &[fd, b2, 1]), SyscallOutcome::ok(1));
+    let _ = h.step_nr(nr::CLOSE, &[fd]);
+    assert_eq!(slurp(&mut h, "/proc/sys/kernel/arch").as_deref(), Some("wasm64\n"));
+    assert_eq!(write_proc(&mut h, "/proc/sys/kernel/arch", "arm64\n"), SyscallOutcome::ok(6));
+
+    // Per-process `WASMOS_ARCH` overrides the OS setting without changing `/proc/sys/kernel/arch`.
+    if let Some(p) = h.kernel.processes.get_mut(&1) {
+        p.env.push("WASMOS_ARCH=wasm64".to_string());
+    }
+    assert_eq!(uname(&mut h).map(|u| u.machine), Some(UtsName::field_bytes(b"wasm64")));
+    assert_eq!(slurp(&mut h, "/proc/sys/kernel/arch").as_deref(), Some("aarch64\n"));
+
+    // Reset OS setting to `wasm64`, and verify `WASMOS_ARCH=arm64` reports canonical `aarch64`.
+    assert_eq!(write_proc(&mut h, "/proc/sys/kernel/arch", "wasm64\n"), SyscallOutcome::ok(7));
+    if let Some(p) = h.kernel.processes.get_mut(&1) {
+        p.env.push("WASMOS_ARCH=arm64".to_string());
+    }
+    assert_eq!(uname(&mut h).map(|u| u.machine), Some(UtsName::field_bytes(b"aarch64")));
 }

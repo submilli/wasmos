@@ -288,7 +288,7 @@ impl Vfs {
         truncate: bool,
         exclusive: bool,
     ) -> Result<(), Errno> {
-        if ProcFs::tunable(norm_path).is_some() {
+        if ProcFs::is_writable(norm_path) {
             return if exclusive { Err(Errno::Eexist) } else { Ok(()) };
         }
         check_ro_synth_write(norm_path)?;

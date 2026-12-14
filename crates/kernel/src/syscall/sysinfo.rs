@@ -8,11 +8,16 @@ use wasmos_abi::Errno;
 use wasmos_abi::wire::SysInfo;
 
 use super::seam::{SyscallCtx, SyscallOutcome};
-use crate::uts::NAME_MAX;
+use crate::uts::{NAME_MAX, machine_from_env};
 
 /// `uname(buf)`.
 pub fn sys_uname(ctx: &mut SyscallCtx<'_>, buf_ptr: u64) -> SyscallOutcome {
-    let uts = ctx.kernel.uts.utsname();
+    let env_override = ctx
+        .kernel
+        .processes
+        .get(&ctx.pid)
+        .and_then(|p| machine_from_env(&p.env));
+    let uts = ctx.kernel.uts.utsname_for(env_override);
     ctx.write_struct(buf_ptr, &uts).map(|()| 0).into()
 }
 

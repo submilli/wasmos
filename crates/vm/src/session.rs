@@ -233,8 +233,8 @@ pub(crate) fn build_os(
         sig2: SignalsV2::default(),
         crashes: CrashLog::new(),
         fork_refusals: ForkRefusalLog::new(),
-        // `OsConfig::validate` accepted the name.
-        uts: Uts::new(&config.hostname).unwrap_or_default(),
+        // `OsConfig::validate` accepted the host name and machine.
+        uts: Uts::with_machine(&config.hostname, &config.machine).unwrap_or_default(),
     };
     Ok(Os::new(OsParts {
         kernel,

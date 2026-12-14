@@ -166,6 +166,8 @@ pub struct CreateSpec {
     pub max_vmas: u64,
     pub pids_max: u64,
     pub hostname: String,
+    #[serde(default = "default_machine")]
+    pub machine: String,
     pub net_mode: NetModeSpec,
     pub net_allow: Vec<String>,
     pub net_deny: Vec<String>,
@@ -176,6 +178,10 @@ pub struct CreateSpec {
     pub open_stdin: bool,
     pub winsize: WinSizeSpec,
     pub stdin: Vec<u8>,
+}
+
+fn default_machine() -> String {
+    wasmos_kernel::uts::MACHINE.to_string()
 }
 
 impl Default for CreateSpec {
@@ -196,6 +202,7 @@ impl Default for CreateSpec {
             max_vmas: DEFAULT_MAX_VMAS_PER_OS,
             pids_max: DEFAULT_PIDS_MAX,
             hostname: "wasmos".to_string(),
+            machine: wasmos_kernel::uts::MACHINE.to_string(),
             net_mode: NetModeSpec::None,
             net_allow: Vec::new(),
             net_deny: Vec::new(),

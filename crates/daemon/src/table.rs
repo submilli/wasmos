@@ -296,6 +296,7 @@ impl DaemonState {
                 max_vmas: spec.max_vmas,
                 pids_max: spec.pids_max,
                 hostname: spec.hostname.clone(),
+                machine: spec.machine,
                 net: net.config,
                 host_net: net.host_net,
                 network: net.attachment,

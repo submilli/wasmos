@@ -44,6 +44,17 @@ impl KernelState {
         data: &[u8],
         append: bool,
     ) -> Result<(usize, u64), Errno> {
+        if ProcFs::is_sys_tunable(norm_path) {
+            if data.is_empty() {
+                return Ok((0, offset));
+            }
+            // Shells like bash's `echo` flush the value and trailing newline in two `write` calls.
+            if offset == 0 || !data.iter().all(u8::is_ascii_whitespace) {
+                self.uts.set_machine_bytes(data)?;
+            }
+            let end = offset.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+            return Ok((data.len(), end));
+        }
         let Some((pid, tunable)) = ProcFs::tunable(norm_path) else {
             let res = self.vfs.write_at(norm_path, offset, data, append);
             if res.as_ref().is_ok_and(|&(n, _)| n > 0) {

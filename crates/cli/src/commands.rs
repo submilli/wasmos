@@ -151,6 +151,7 @@ pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, Str
             max_vmas: args.max_vmas,
             pids_max: args.pids_limit,
             hostname: args.hostname,
+            machine: args.arch,
             net: network.config,
             host_net,
             network: attachment,

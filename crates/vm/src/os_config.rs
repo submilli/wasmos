@@ -123,6 +123,10 @@ pub struct OsConfig {
     /// loopback in `/etc/hosts` (`docs/arch.md` §12.7). 1 to 64 letters, digits, `-` and `.`;
     /// `wasmos` by default.
     pub hostname: String,
+    /// Machine architecture reported by `uname -m` and `/proc/sys/kernel/arch`
+    /// (`docs/arch.md` §12.7). Accepts `wasm64` (default), `aarch64`, or `arm64` (normalized
+    /// to Linux's canonical `aarch64`).
+    pub machine: String,
     /// Length of a time slice in ticks of the Host's epoch ticker (`1..=MAX_SLICE_TICKS`;
     /// `docs/arch.md` §4.5). [`crate::duration_to_slice_ticks`] converts a duration.
     pub slice_ticks: u64,
@@ -170,6 +174,7 @@ impl Default for OsConfig {
             max_vmas: DEFAULT_MAX_VMAS_PER_OS,
             pids_max: DEFAULT_PIDS_MAX,
             hostname: uts::DEFAULT_HOSTNAME.to_string(),
+            machine: uts::MACHINE.to_string(),
             slice_ticks: DEFAULT_SLICE_TICKS,
             store_limits: StoreResourceLimits::from_env(),
             net: NetworkConfig::default(),
@@ -200,6 +205,12 @@ impl OsConfig {
                 "OS host name (`hostname`) must be 1 to 64 letters, digits, `-` and `.`, \
                  beginning and ending with a letter or digit",
             ));
+        }
+        if !uts::valid_machine(&self.machine) {
+            return Err(KernelError::invalid_config(format!(
+                "OS machine (`machine`) `{}` is unsupported (expected `wasm64`, `aarch64`, or `arm64`)",
+                self.machine
+            )));
         }
         if let Some(attachment) = &self.network {
             attachment.validate(&self.net)?;

@@ -127,6 +127,10 @@ pub(crate) struct RunArgs {
     /// Host name of the OS: `uname -n`, `/etc/hostname`, and a name of loopback in `/etc/hosts`.
     #[arg(long = "hostname", default_value = "wasmos")]
     pub(crate) hostname: String,
+    /// Machine architecture reported by `uname -m` (`wasm64` [default], `aarch64`, or `arm64`,
+    /// normalized to Linux's canonical `aarch64`).
+    #[arg(long = "arch", alias = "machine", default_value = "wasm64")]
+    pub(crate) arch: String,
     /// Override on-disk compiled-module cache directory (defaults to `$WASMOS_CACHE_DIR` or `$SUBMILLI_HOME/wasmos/cache`, where `SUBMILLI_HOME` defaults to `~/.submilli`).
     #[arg(long = "cache-dir")]
     pub(crate) cache_dir: Option<PathBuf>,
