@@ -208,6 +208,32 @@ fn cli_auto_mode_daemon_lifecycle_and_shared_virtual_network() {
     let wait_out = run_wasmos(&bin, &store_dir, &socket, &["wait", "bg-worker"]);
     assert!(wait_out.status.success());
     assert_eq!(String::from_utf8_lossy(&wait_out.stdout).trim(), "0");
+
+    let stats_out = run_wasmos(&bin, &store_dir, &socket, &["stats", "bg-worker", "--json"]);
+    assert!(stats_out.status.success(), "stderr={}", String::from_utf8_lossy(&stats_out.stderr));
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&stats_out.stdout).unwrap_or_else(|e| panic!("stats json: {e}"));
+    assert_eq!(
+        stats_json.get("name").and_then(serde_json::Value::as_str),
+        Some("bg-worker")
+    );
+    assert!(
+        stats_json
+            .get("scheduler")
+            .and_then(|s| s.get("context_switches"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            > 0
+    );
+
+    let events_out = run_wasmos(&bin, &store_dir, &socket, &["events", "bg-worker", "--json"]);
+    assert!(events_out.status.success(), "stderr={}", String::from_utf8_lossy(&events_out.stderr));
+    let events_text = String::from_utf8_lossy(&events_out.stdout);
+    assert!(events_text.contains("\"kind\": \"created\""));
+    assert!(events_text.contains("\"kind\": \"started\""));
+    assert!(events_text.contains("\"kind\": \"signal\""));
+    assert!(events_text.contains("\"kind\": \"ended\""));
+
     let rm_bg = run_wasmos(&bin, &store_dir, &socket, &["rm", "bg-worker"]);
     assert!(rm_bg.status.success());
 

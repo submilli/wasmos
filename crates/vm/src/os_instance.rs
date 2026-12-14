@@ -31,6 +31,7 @@ use crate::fault::VmResult;
 use crate::host::Host;
 use crate::inspect::MainProcess;
 use crate::metrics::{KernelLockGuard, SchedulerMetricsInner, acquire_kernel_lock};
+use crate::observability::{OsEventKind, OsEventLog};
 use crate::os_handle::OsState;
 use crate::os_registry::{Admission, OsId, Registration};
 use crate::process_vm::ProcessVm;
@@ -50,6 +51,7 @@ pub struct Os {
     kernel: Mutex<KernelState>,
     pub(crate) sched: Arc<OsRunQueue>,
     pub(crate) metrics: SchedulerMetricsInner,
+    pub(crate) events: OsEventLog,
     pub(crate) budget: Arc<MemoryBudget>,
     vcpus: usize,
     pids_max: u64,
@@ -118,11 +120,20 @@ impl Os {
             alarm_host.bump_epoch(slice_ticks);
         });
         let life = host.os_registry().register(admission, vcpus, Arc::clone(&budget), Arc::clone(&sched));
+        let events = OsEventLog::default();
+        events.push(
+            clock.monotonic_elapsed(),
+            OsEventKind::Created {
+                vcpus,
+                memory_limit: budget.limit(),
+            },
+        );
         Self {
             main: MainProcess::new(kernel.main_pid),
             kernel: Mutex::new(kernel),
             sched,
             metrics: SchedulerMetricsInner::default(),
+            events,
             budget,
             vcpus,
             pids_max,
@@ -158,10 +169,19 @@ impl Os {
 
     pub(crate) fn mark_started(&self) {
         self.life.mark_started();
+        self.record_event(OsEventKind::Started {
+            main_pid: self.main_pid(),
+        });
     }
 
     pub(crate) fn mark_ended(&self) {
+        let was_ended = self.state() == OsState::Ended;
         self.life.mark_ended();
+        if !was_ended {
+            self.record_event(OsEventKind::Ended {
+                outcome: self.outcome(),
+            });
+        }
     }
 
     /// The kernel state of an OS nothing else can reach yet: no lock to take.
@@ -306,6 +326,13 @@ impl Os {
 
     /// Ends the OS with [`OsOutcome::OomKilled`] and interrupts every running vCPU.
     pub(crate) fn trigger_oom_kill(&self, diag: OomDiagnosis) {
+        self.record_event(OsEventKind::Oom {
+            used: diag.used_bytes,
+            limit: diag.limit_bytes,
+            count: self.budget.oom_count(),
+            kill: true,
+            detail: Some(diag.to_string()),
+        });
         self.sched.end_with(OsOutcome::OomKilled(Box::new(diag)));
         self.bump_epoch_for_shutdown();
     }

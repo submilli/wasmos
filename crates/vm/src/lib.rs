@@ -43,6 +43,7 @@ pub mod loader;
 pub(crate) mod memory;
 pub mod metrics;
 pub mod module_cache;
+pub mod observability;
 pub mod os;
 mod os_config;
 mod os_handle;
@@ -97,6 +98,7 @@ pub use loader::{extract_target_header, validate_v2_module};
 pub use memory::AddressSpaceStats;
 pub use metrics::{KernelLockGuard, SchedulerMetrics};
 pub use module_cache::{DEFAULT_MODULE_CACHE_BYTES, ModuleCacheStats};
+pub use observability::{MAX_OS_EVENTS, OsEvent, OsEventKind, OsStats};
 pub use os::Os;
 pub use os_config::{Console, DEFAULT_OS_MEMORY_MAX, DEFAULT_OS_VCPUS, MAX_OS_VCPUS, OsConfig};
 pub use wasmos_kernel::console::{

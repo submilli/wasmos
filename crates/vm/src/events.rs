@@ -73,6 +73,12 @@ impl Os {
             let mut kernel = self.lock_kernel()?;
             kernel.apply_embedder_signal(sig)
         };
+        if delivered {
+            self.record_event(crate::observability::OsEventKind::Signal {
+                signal: sig,
+                pid: None,
+            });
+        }
         self.sched.notify_if_idle();
         Ok(delivered)
     }
@@ -84,6 +90,12 @@ impl Os {
             let mut kernel = self.lock_kernel()?;
             kernel.apply_embedder_signal_to_pid(pid, sig)
         };
+        if delivered {
+            self.record_event(crate::observability::OsEventKind::Signal {
+                signal: sig,
+                pid: Some(pid),
+            });
+        }
         self.sched.notify_if_idle();
         Ok(delivered)
     }

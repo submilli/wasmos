@@ -110,6 +110,7 @@ impl Os {
     /// yet makes it end as soon as it starts. The last step of [`Os::shutdown`], and what cuts
     /// its grace period short.
     pub fn kill(&self) {
+        self.record_event(crate::observability::OsEventKind::ShutdownRequested { grace: None });
         self.sched.end_with(OsOutcome::Shutdown);
         self.bump_epoch_for_shutdown();
     }

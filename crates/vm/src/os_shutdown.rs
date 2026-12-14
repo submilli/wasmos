@@ -78,6 +78,9 @@ impl Os {
         if !self.life.shutdown.request(grace) {
             return;
         }
+        self.record_event(crate::observability::OsEventKind::ShutdownRequested {
+            grace: Some(grace),
+        });
         // A main process that is gone needs no signal; a poisoned kernel lock is a fault the
         // run reports itself, so the OS is killed rather than left to its grace period.
         if self.send_signal(SIGTERM).is_err() {

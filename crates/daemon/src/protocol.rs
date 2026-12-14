@@ -13,6 +13,7 @@ use wasmos_vm::{
 };
 
 use crate::error::ErrorCode;
+use crate::observability::{OsEventInfo, OsStatsInfo};
 
 /// Wire protocol version exchanged in `Ping` / `DaemonInfo`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -359,6 +360,16 @@ pub enum Request {
     Wait {
         target: String,
     },
+    /// Point-in-time CPU, memory, OOM, and scheduler statistics for an OS (`docs/arch.md` §13.5).
+    Stats {
+        target: String,
+    },
+    /// Lifecycle, signal, and OOM events for an OS (`since_seq` filters to `seq > since_seq`).
+    Events {
+        target: String,
+        #[serde(default)]
+        since_seq: Option<u64>,
+    },
     /// Upgrades this socket connection to binary [`AttachFrame`] streaming after `Response::Attached`.
     Attach {
         target: String,
@@ -390,6 +401,12 @@ pub enum Response {
     },
     Waited {
         result: WaitResult,
+    },
+    Stats {
+        stats: Box<OsStatsInfo>,
+    },
+    Events {
+        events: Vec<OsEventInfo>,
     },
     Attached {
         id: u64,

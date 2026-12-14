@@ -11,6 +11,7 @@ mod host_signals;
 mod inspect;
 mod manage;
 mod network;
+mod observe;
 mod terminal;
 
 use std::io::{self, Write};
@@ -26,6 +27,7 @@ use crate::inspect::cmd_inspect;
 use crate::manage::{
     cmd_attach, cmd_kill, cmd_network, cmd_ps, cmd_rm, cmd_start, cmd_stop, cmd_wait,
 };
+use crate::observe::{cmd_events, cmd_stats};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -44,6 +46,8 @@ async fn main() -> ExitCode {
         Commands::Kill(args) => cmd_kill(&store_dir, socket.as_deref(), args).await,
         Commands::Rm(args) => cmd_rm(&store_dir, socket.as_deref(), args).await,
         Commands::Wait { targets } => cmd_wait(&store_dir, socket.as_deref(), &targets).await,
+        Commands::Stats(args) => cmd_stats(&store_dir, socket.as_deref(), args).await,
+        Commands::Events(args) => cmd_events(&store_dir, socket.as_deref(), args).await,
         Commands::Network(args) => cmd_network(&store_dir, socket.as_deref(), args).await,
         Commands::Images => cmd_images(&store),
         Commands::Load(args) => cmd_load(&store, &args.input),

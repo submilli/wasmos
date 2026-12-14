@@ -19,6 +19,7 @@ pub use crate::oom::{
 #[derive(Debug)]
 pub struct MemoryBudget {
     used: AtomicU64,
+    peak_used: AtomicU64,
     limit: u64,
     oom_policy: OomPolicy,
     oom_count: AtomicU64,
@@ -40,6 +41,7 @@ impl MemoryBudget {
     pub fn with_config(limit: u64, oom_policy: OomPolicy, max_vmas: u64) -> Arc<Self> {
         Arc::new(Self {
             used: AtomicU64::new(0),
+            peak_used: AtomicU64::new(0),
             limit,
             oom_policy,
             oom_count: AtomicU64::new(0),
@@ -57,6 +59,12 @@ impl MemoryBudget {
     #[must_use]
     pub fn used(&self) -> u64 {
         self.used.load(Ordering::Acquire)
+    }
+
+    /// Peak (high-water mark) bytes charged against this OS's memory budget.
+    #[must_use]
+    pub fn peak_used(&self) -> u64 {
+        self.peak_used.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -112,7 +120,10 @@ impl MemoryBudget {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.peak_used.fetch_max(next, Ordering::AcqRel);
+                    return Ok(());
+                }
                 Err(actual) => current = actual,
             }
         }
@@ -181,6 +192,7 @@ impl MemoryBudget {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
+                    self.peak_used.fetch_max(next, Ordering::AcqRel);
                     return Ok(BudgetGuard {
                         budget: Arc::clone(self),
                         bytes,

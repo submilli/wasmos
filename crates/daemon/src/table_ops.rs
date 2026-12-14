@@ -11,10 +11,11 @@ use wasmos_vm::{NetworkSpec, Os};
 
 use crate::console::{AttachSession, ConsoleBroker};
 use crate::error::{DaemonError, ErrorCode};
+use crate::observability::{OsEventInfo, OsStatsInfo, SchedulerStatsInfo};
 use crate::protocol::{
-    AttachExit, OsLifecycleState, OsSummary, OutcomeInfo, WaitResult, WinSizeSpec,
+    AttachExit, OomPolicySpec, OsLifecycleState, OsSummary, OutcomeInfo, WaitResult, WinSizeSpec,
 };
-use crate::table::{DaemonState, OsPhase, validate_os_name};
+use crate::table::{DaemonState, EndedRecord, OsPhase, validate_os_name};
 
 impl DaemonState {
     pub async fn stop(
@@ -43,7 +44,10 @@ impl DaemonState {
                 OsPhase::Running(os) => {
                     Action::StopRunning(Arc::clone(os), entry.done_rx.clone(), id_num)
                 }
-                OsPhase::Created(_) => {
+                OsPhase::Created(os) => {
+                    let final_stats = OsStatsInfo::from_vm(&os.stats(), entry.name.clone());
+                    let final_events: Vec<OsEventInfo> =
+                        os.events().iter().map(OsEventInfo::from).collect();
                     let res = Arc::new(WaitResult {
                         id: id_num,
                         exit_code: 143,
@@ -52,10 +56,16 @@ impl DaemonState {
                         crashes: Vec::new(),
                         main_crash: None,
                         fork_refusals: Vec::new(),
-                        oom_count: 0,
+                        oom_count: final_stats.oom_count,
                     });
-                    let old_os =
-                        std::mem::replace(&mut entry.phase, OsPhase::Ended(Arc::clone(&res)));
+                    let old_os = std::mem::replace(
+                        &mut entry.phase,
+                        OsPhase::Ended(Box::new(EndedRecord {
+                            wait: Arc::clone(&res),
+                            stats: Some(final_stats),
+                            events: final_events,
+                        })),
+                    );
                     let done_tx = entry.done_tx.clone();
                     let broker = Arc::clone(&entry.console);
                     let summary = self.summarize(entry);
@@ -203,6 +213,88 @@ impl DaemonState {
     pub fn list(&self) -> Vec<OsSummary> {
         let table = self.lock_oses();
         table.by_id.values().map(|e| self.summarize(e)).collect()
+    }
+
+    pub fn stats(&self, target: &str) -> Result<OsStatsInfo, DaemonError> {
+        let table = self.lock_oses();
+        let id_num = Self::resolve_id(&table, target)?;
+        let entry = table
+            .by_id
+            .get(&id_num)
+            .ok_or_else(|| DaemonError::remote(ErrorCode::NotFound, "OS not found"))?;
+        match &entry.phase {
+            OsPhase::Created(os) => Ok(OsStatsInfo::from_vm(&os.stats(), entry.name.clone())),
+            OsPhase::Running(os) => Ok(OsStatsInfo::from_vm(&os.stats(), entry.name.clone())),
+            OsPhase::Starting => Ok(OsStatsInfo {
+                id: id_num,
+                name: entry.name.clone(),
+                state: OsLifecycleState::Starting,
+                uptime_ns: 0,
+                vcpus: entry.vcpus,
+                cpu_time_ns: 0,
+                memory_used: 0,
+                memory_peak: 0,
+                memory_limit: entry.memory_max,
+                vma_count: 0,
+                max_vmas: 0,
+                oom_count: 0,
+                oom_kill_count: 0,
+                oom_policy: OomPolicySpec::KillOs,
+                live_stores: 0,
+                live_instances: 0,
+                active_host_socket_tasks: 0,
+                scheduler: SchedulerStatsInfo::default(),
+            }),
+            OsPhase::Ended(rec) => Ok(rec.stats.clone().unwrap_or(OsStatsInfo {
+                id: id_num,
+                name: entry.name.clone(),
+                state: OsLifecycleState::Ended,
+                uptime_ns: 0,
+                vcpus: entry.vcpus,
+                cpu_time_ns: 0,
+                memory_used: 0,
+                memory_peak: 0,
+                memory_limit: entry.memory_max,
+                vma_count: 0,
+                max_vmas: 0,
+                oom_count: rec.wait.oom_count,
+                oom_kill_count: 0,
+                oom_policy: OomPolicySpec::KillOs,
+                live_stores: 0,
+                live_instances: 0,
+                active_host_socket_tasks: 0,
+                scheduler: SchedulerStatsInfo::default(),
+            })),
+        }
+    }
+
+    pub fn events(
+        &self,
+        target: &str,
+        since_seq: Option<u64>,
+    ) -> Result<Vec<OsEventInfo>, DaemonError> {
+        let table = self.lock_oses();
+        let id_num = Self::resolve_id(&table, target)?;
+        let entry = table
+            .by_id
+            .get(&id_num)
+            .ok_or_else(|| DaemonError::remote(ErrorCode::NotFound, "OS not found"))?;
+        let all = match &entry.phase {
+            OsPhase::Created(os) => match since_seq {
+                Some(s) => os.events_since(s).iter().map(OsEventInfo::from).collect(),
+                None => os.events().iter().map(OsEventInfo::from).collect(),
+            },
+            OsPhase::Running(os) => match since_seq {
+                Some(s) => os.events_since(s).iter().map(OsEventInfo::from).collect(),
+                None => os.events().iter().map(OsEventInfo::from).collect(),
+            },
+            OsPhase::Starting => Vec::new(),
+            OsPhase::Ended(rec) => match since_seq {
+                Some(s) => rec.events.iter().filter(|e| e.seq > s).cloned().collect(),
+                None => rec.events.clone(),
+            },
+        };
+        Ok(all)
     }
 
     pub fn signal(&self, target: &str, sig: u8, pid: Option<i32>) -> Result<bool, DaemonError> {

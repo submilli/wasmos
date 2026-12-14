@@ -58,6 +58,10 @@ pub(crate) enum Commands {
         #[arg(required = true)]
         targets: Vec<String>,
     },
+    /// Show CPU, memory, OOM, and scheduler statistics for daemon OSes.
+    Stats(crate::observe::StatsArgs),
+    /// Show lifecycle, signal, and OOM events for a daemon OS.
+    Events(crate::observe::EventsArgs),
     /// Manage shared virtual networks on the background daemon (`create`, `rm`, `ls`).
     Network(NetworkArgs),
     /// List locally cached WasmOS OCI images.

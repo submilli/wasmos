@@ -14,17 +14,24 @@ use wasmos_vm::{Host, Network, Os, OsConfig, OsId, RunOutput};
 use crate::console::ConsoleBroker;
 use crate::error::{DaemonError, ErrorCode};
 use crate::net_cfg::prepare_network;
+use crate::observability::{OsEventInfo, OsStatsInfo};
 use crate::protocol::{
     AttachExit, CreateSpec, DaemonInfo, OsLifecycleState, OsSummary, OutcomeInfo, PROTOCOL_VERSION,
     WaitResult,
 };
 use crate::rootfs::prepare_rootfs_blocking;
 
+pub(crate) struct EndedRecord {
+    pub(crate) wait: Arc<WaitResult>,
+    pub(crate) stats: Option<OsStatsInfo>,
+    pub(crate) events: Vec<OsEventInfo>,
+}
+
 pub(crate) enum OsPhase {
     Created(Box<Os>),
     Starting,
     Running(Arc<Os>),
-    Ended(Arc<WaitResult>),
+    Ended(Box<EndedRecord>),
 }
 
 pub(crate) struct OsEntry {
@@ -206,11 +213,11 @@ impl DaemonState {
                 None,
                 None,
             ),
-            OsPhase::Ended(res) => (
+            OsPhase::Ended(rec) => (
                 OsLifecycleState::Ended,
                 0,
-                Some(res.exit_code),
-                Some(res.outcome.clone()),
+                Some(rec.wait.exit_code),
+                Some(rec.wait.outcome.clone()),
             ),
         };
         OsSummary {
@@ -388,7 +395,11 @@ impl DaemonState {
                             }
                         }
                     } else if let Some(entry) = table.by_id.get_mut(&id_num) {
-                        entry.phase = OsPhase::Ended(Arc::clone(&fail_res));
+                        entry.phase = OsPhase::Ended(Box::new(EndedRecord {
+                            wait: Arc::clone(&fail_res),
+                            stats: None,
+                            events: Vec::new(),
+                        }));
                     }
                 }
                 broker
@@ -404,21 +415,25 @@ impl DaemonState {
         };
 
         let os_arc = Arc::clone(handle.os());
-        let summary = {
+        let (summary, os_name) = {
             let mut table = self.lock_oses();
             let Some(entry) = table.by_id.get_mut(&id_num) else {
                 drop(os_arc);
                 drop(handle);
                 return Err(DaemonError::remote(ErrorCode::NotFound, "OS deleted during boot"));
             };
-            entry.phase = OsPhase::Running(os_arc);
-            self.summarize(entry)
+            entry.phase = OsPhase::Running(Arc::clone(&os_arc));
+            (self.summarize(entry), entry.name.clone())
         };
 
         let state = Arc::clone(self);
         tokio::spawn(async move {
             let out = handle.wait().await;
             let res = Arc::new(wait_result_from_output(id_num, &out));
+            let final_stats = OsStatsInfo::from_vm(&os_arc.stats(), os_name);
+            let final_events: Vec<OsEventInfo> =
+                os_arc.events().iter().map(OsEventInfo::from).collect();
+            drop(os_arc);
             // Drop `Arc<Os>` out of the table BEFORE waking waiters so `Host::admitted_memory()`
             // and `KernelState` are guaranteed reclaimed when `wait` returns.
             let dropped_os = {
@@ -432,7 +447,14 @@ impl DaemonState {
                     }
                     removed.map(|e| e.phase)
                 } else if let Some(entry) = table.by_id.get_mut(&id_num) {
-                    Some(std::mem::replace(&mut entry.phase, OsPhase::Ended(Arc::clone(&res))))
+                    Some(std::mem::replace(
+                        &mut entry.phase,
+                        OsPhase::Ended(Box::new(EndedRecord {
+                            wait: Arc::clone(&res),
+                            stats: Some(final_stats),
+                            events: final_events,
+                        })),
+                    ))
                 } else {
                     None
                 }

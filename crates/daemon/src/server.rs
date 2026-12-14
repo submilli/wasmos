@@ -385,6 +385,12 @@ async fn dispatch_request(state: &Arc<DaemonState>, req: Request) -> Response {
             .map(|delivered| Response::SignalsDelivered { delivered }),
         Request::Resize { target, winsize } => state.resize(&target, winsize).map(|()| Response::Ok),
         Request::Wait { target } => state.wait(&target).await.map(|result| Response::Waited { result }),
+        Request::Stats { target } => state
+            .stats(&target)
+            .map(|stats| Response::Stats { stats: Box::new(stats) }),
+        Request::Events { target, since_seq } => state
+            .events(&target, since_seq)
+            .map(|events| Response::Events { events }),
         Request::CreateNetwork { name } => state.create_network(name).map(|()| Response::Ok),
         Request::DeleteNetwork { name } => state.delete_network(&name).map(|()| Response::Ok),
         Request::ListNetworks => Ok(Response::Networks {

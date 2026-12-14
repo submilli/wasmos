@@ -222,7 +222,7 @@ Last updated: 2026-12-14. This is the only place status is recorded.
 | M8-05 | The `oci` crate | L | Opus 5.5 | M1-04 | `done` |
 | M8-06 | `wasmosd` | L | Fable 5.2 | M8-01 | `done` |
 | M8-07 | CLI as a client | M | Opus 5.5 | M8-06 | `done` |
-| M8-08 | Observability | S | Opus 5.5 | M8-06 | `ready` |
+| M8-08 | Observability | S | Opus 5.5 | M8-06 | `done` |
 | M8-09 | Daemon shutdown | S | Opus 5.5 | M8-06 | `ready` |
 | M8-10 | Security document | S | Fable 5.2 | M8-03 | `ready` |
 | M8-11 | Compilation cache in the daemon | S | Opus 5.5 | M8-01 | `ready` |
@@ -1979,6 +1979,10 @@ Repo: K · Depends: M8-06 · Model: Opus 5.5
 Repo: K · Depends: M8-06 · Model: Opus 5.5
 - **Do:** Per-OS metrics and events: CPU, memory, OOM, scheduler.
 - **Done when:** `stats` and `events` return them.
+- **Outcome (2026-12-14):**
+  - **Kernel & VM metrics (`crates/kernel/src/budget.rs`, `crates/vm/src/metrics.rs`, `observability.rs`, `scheduler.rs`):** added lock-free `MemoryBudget::peak_used()`, `VcpuStepGuard` cumulative per-OS `cpu_time` accounting in `SchedulerMetricsInner`, and `Os::stats()` returning a lock-free `OsStats` snapshot (id, state, uptime, vCPUs, CPU time, memory used/peak/limit, VMA count/cap, OOM count/kill count/policy, live `Store`/instance/socket-task counts, and full `SchedulerMetrics`). Added a bounded per-OS event ring buffer (`OsEventLog`, 256 entries) exposed via `Os::events()` / `Os::events_since(seq)` recording `Created`, `Started`, `Signal`, `Oom` (both `OomPolicy::KillOs` and `OomPolicy::Fail`), `ShutdownRequested`, and `Ended`.
+  - **Daemon API & CLI (`crates/daemon/src/observability.rs`, `protocol.rs`, `table.rs`, `table_ops.rs`, `server.rs`, `client.rs`; `crates/cli/src/observe.rs`):** added `Request::Stats` / `Response::Stats` (`OsStatsInfo`, `SchedulerStatsInfo`) and `Request::Events { target, since_seq }` / `Response::Events` (`OsEventInfo`, `OsEventKindInfo`), plus `Client::stats` / `Client::events` and `wasmos stats [target] [--json]` / `wasmos events <target> [--since <seq>] [--json]`. When an OS ends, `DaemonState` snapshots its final `OsStatsInfo` and `Vec<OsEventInfo>` into its `EndedRecord` tombstone before dropping `Arc<Os>`, so retained ended OSes still answer `stats` and `events` without holding kernel memory or admission capacity.
+  - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test -p wasmos-vm --lib observability`; `cargo test -p wasmos-daemon --all-targets` (10 passed, including `daemon_observability.rs`: live and post-exit CPU/memory/peak/scheduler stats, `Signal` + `Ended` events with `since_seq` filtering, and OOM-killed `oom_count`/`oom_kill_count`/`Oom` event); `cargo test -p wasmos-cli --all-targets` (26 passed, including `wasmos stats --json` and `wasmos events --json`); all 35 architecture guards; `tests/conformance/runner.py` (45/45).
 
 ### M8-09 · Daemon shutdown `S`
 Repo: K · Depends: M8-06 · Model: Opus 5.5

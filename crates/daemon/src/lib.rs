@@ -18,6 +18,7 @@ pub mod console;
 pub mod error;
 pub mod lock;
 mod net_cfg;
+pub mod observability;
 pub mod paths;
 pub mod protocol;
 mod rootfs;
@@ -32,6 +33,7 @@ pub use client::Client;
 pub use client::{AttachedReader, AttachedStream, AttachedWriter};
 pub use error::{DaemonError, ErrorCode};
 pub use lock::{DaemonLock, LockMetadata, LockOutcome, is_lock_held, read_lock_metadata};
+pub use observability::{OsEventInfo, OsEventKindInfo, OsStatsInfo, SchedulerStatsInfo};
 pub use paths::{DEFAULT_IDLE_TIMEOUT, DaemonPaths, ensure_private_dir};
 pub use protocol::{
     AttachExit, AttachFrame, CreateSpec, DaemonInfo, MountSpec, NetModeSpec, OomPolicySpec,

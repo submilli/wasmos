@@ -12,6 +12,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::error::{DaemonError, ErrorCode};
+use crate::observability::{OsEventInfo, OsStatsInfo};
 use crate::protocol::{
     AttachFrame, CreateSpec, DaemonInfo, OsSummary, PROTOCOL_VERSION, Request, Response,
     WaitResult, WinSizeSpec,
@@ -279,6 +280,39 @@ impl Client {
             Response::Waited { result } => Ok(result),
             other => Err(DaemonError::Protocol(format!(
                 "expected Waited, got {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn stats(&mut self, target: &str) -> Result<OsStatsInfo, DaemonError> {
+        match self
+            .round_trip(&Request::Stats {
+                target: target.to_string(),
+            })
+            .await?
+        {
+            Response::Stats { stats } => Ok(*stats),
+            other => Err(DaemonError::Protocol(format!(
+                "expected Stats, got {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn events(
+        &mut self,
+        target: &str,
+        since_seq: Option<u64>,
+    ) -> Result<Vec<OsEventInfo>, DaemonError> {
+        match self
+            .round_trip(&Request::Events {
+                target: target.to_string(),
+                since_seq,
+            })
+            .await?
+        {
+            Response::Events { events } => Ok(events),
+            other => Err(DaemonError::Protocol(format!(
+                "expected Events, got {other:?}"
             ))),
         }
     }

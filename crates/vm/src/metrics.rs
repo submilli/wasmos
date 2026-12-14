@@ -105,6 +105,7 @@ pub(crate) struct SchedulerMetricsInner {
     process_switches: AtomicU64,
     vcpu_parks: AtomicU64,
     parked_vcpus: AtomicUsize,
+    cpu_time_ns: AtomicU64,
 }
 
 const _: fn() = || {
@@ -147,6 +148,15 @@ impl SchedulerMetricsInner {
 
     pub(crate) fn note_vcpu_unparked(&self) {
         self.parked_vcpus.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn record_cpu_step(&self, elapsed_ns: u64) {
+        self.cpu_time_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub(crate) fn cpu_time(&self) -> Duration {
+        Duration::from_nanos(self.cpu_time_ns.load(Ordering::Relaxed))
     }
 
     #[must_use]
@@ -276,6 +286,28 @@ impl<'a> ParkedVcpuGuard<'a> {
 impl Drop for ParkedVcpuGuard<'_> {
     fn drop(&mut self) {
         self.metrics.note_vcpu_unparked();
+    }
+}
+
+/// RAII guard timing one vCPU step in [`crate::scheduler::vcpu_loop`] into [`Os::stats`].
+pub(crate) struct VcpuStepGuard<'a> {
+    metrics: &'a SchedulerMetricsInner,
+    started_at: Instant,
+}
+
+impl<'a> VcpuStepGuard<'a> {
+    pub(crate) fn enter(metrics: &'a SchedulerMetricsInner) -> Self {
+        Self {
+            metrics,
+            started_at: Instant::now(),
+        }
+    }
+}
+
+impl Drop for VcpuStepGuard<'_> {
+    fn drop(&mut self) {
+        self.metrics
+            .record_cpu_step(duration_to_u64_ns(self.started_at.elapsed()));
     }
 }
 

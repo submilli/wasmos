@@ -355,10 +355,11 @@ pub(crate) async fn vcpu_loop(os: Arc<Os>) -> Result<(), KernelBug> {
             let pid = proc_vm.pid;
             os.record_context_switch(last_pid_tid, pid, tid);
             last_pid_tid = Some((pid, tid));
-            if matches!(
-                step_process_vm(&os, proc_vm, tid).await?,
-                StepControl::ExitMain
-            ) {
+            let step_res = {
+                let _step_guard = crate::metrics::VcpuStepGuard::enter(os.metrics());
+                step_process_vm(&os, proc_vm, tid).await?
+            };
+            if matches!(step_res, StepControl::ExitMain) {
                 return Ok(());
             }
             tokio::task::yield_now().await;
