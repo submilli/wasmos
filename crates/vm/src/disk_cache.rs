@@ -24,17 +24,18 @@ pub const DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES: u64 = 2 << 30;
 /// Version string hashed into Wasmtime's on-disk compilation cache key and embedded in
 /// serialized module headers (`ELF_WASM_ENGINE`).
 ///
-/// Combines the `wasmos` crate version, `wasmos-abi` major.minor, and Wasmtime major version so
-/// upgrading `wasmos` (including vendored Cranelift/Wasmtime fork changes) or bumping the ABI
-/// automatically invalidates stale on-disk artifacts.
+/// Combines the `wasmos` crate version, `wasmos-abi` major.minor, Wasmtime major version, and the
+/// `patches/` fingerprint so upgrading `wasmos`, editing the vendored Cranelift/Wasmtime patches,
+/// or bumping the ABI automatically invalidates stale on-disk artifacts.
 #[must_use]
 pub fn cache_module_version() -> String {
     format!(
-        "wasmos-{}-abi-{}.{}-wt{}",
+        "wasmos-{}-abi-{}.{}-wt{}-p{}",
         env!("CARGO_PKG_VERSION"),
         TARGET_ABI_MAJOR,
         TARGET_ABI_MINOR,
         ModuleVersionStrategy::WasmtimeVersion.as_str(),
+        env!("WASMOS_ENGINE_PATCH_FINGERPRINT"),
     )
 }
 

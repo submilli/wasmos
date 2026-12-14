@@ -346,3 +346,110 @@ fn engine_safepoint_interrupts_call_free_infinite_loop_static_and_imported() -> 
     assert_eq!(caught_g.get(&mut store).i64(), Some(42));
     Ok(())
 }
+
+// Regression test: `__submilli_thread_start` must not invoke `__submilli_signal_poll` at its
+// function-entry epoch check (before libc stores the thread pointer into TLS), whether a signal
+// was already pending before the thread's first step or arrived while suspended at entry, while
+// loop headers inside `__submilli_thread_start` still preempt and poll signals normally.
+#[test]
+fn thread_start_entry_omits_signal_poll_until_body_runs() -> TestResult {
+    let mut m = WasmMod::default();
+    let ty_void = m.add_type(&[], &[]);
+    let ty_i64_void = m.add_type(&[0x7e], &[]);
+    // global 0 = tls_ready, global 1 = polled_before_tls, global 2 = polled_after_tls
+    m.globals = vec![(0x7f, true, 0), (0x7f, true, 0), (0x7f, true, 0)];
+
+    // Func 0: `__submilli_signal_poll` -> record whether `tls_ready` was initialized yet.
+    let mut poll_ops = Vec::new();
+    poll_ops.extend_from_slice(&[0x23, 0x00, 0x45, 0x04, 0x40]); // global.get 0; i32.eqz; if
+    op_i32(&mut poll_ops, 1);
+    poll_ops.extend_from_slice(&[0x24, 0x01, 0x05]); // global.set 1; else
+    op_i32(&mut poll_ops, 1);
+    poll_ops.extend_from_slice(&[0x24, 0x02, 0x0b]); // global.set 2; end
+
+    // Func 1: `__submilli_thread_start(i64)` -> set `tls_ready = 1`, then spin until polled.
+    let mut tstart_ops = Vec::new();
+    op_i32(&mut tstart_ops, 1);
+    tstart_ops.extend_from_slice(&[0x24, 0x00]); // global.set 0 (tls_ready = 1)
+    tstart_ops.extend_from_slice(&[0x03, 0x40, 0x23, 0x02, 0x45, 0x0d, 0x00, 0x0b]);
+
+    m.defined_funcs = vec![
+        (ty_void, Vec::new(), poll_ops),
+        (ty_i64_void, Vec::new(), tstart_ops),
+    ];
+    m.exports = vec![
+        (EXPORT_SIGNAL_POLL, 0x00, 0),
+        ("__submilli_thread_start", 0x00, 1),
+        ("tls_ready", 0x03, 0),
+        ("polled_before_tls", 0x03, 1),
+        ("polled_after_tls", 0x03, 2),
+    ];
+
+    let engine = safepoint_engine()?;
+    let module = Module::new(&engine, m.encode())?;
+    let linker = Linker::new(&engine);
+
+    // Case 1: Signal poll already requested before `__submilli_thread_start` first executes.
+    {
+        let mut store = Store::new(&engine, ());
+        let inst = run_async(linker.instantiate_async(&mut store, &module))?;
+        let tstart = inst.get_typed_func::<i64, ()>(&mut store, "__submilli_thread_start")?;
+        let tls_ready = inst
+            .get_global(&mut store, "tls_ready")
+            .ok_or_else(|| wasmtime::Error::msg("missing tls_ready"))?;
+        let before = inst
+            .get_global(&mut store, "polled_before_tls")
+            .ok_or_else(|| wasmtime::Error::msg("missing polled_before_tls"))?;
+        let after = inst
+            .get_global(&mut store, "polled_after_tls")
+            .ok_or_else(|| wasmtime::Error::msg("missing polled_after_tls"))?;
+
+        store.epoch_deadline_release_task_fiber(1);
+        store.set_epoch_deadline(1);
+        store.request_signal_poll();
+        let fid = store.spawn_task_fiber(tstart, 0)?;
+        step_fiber_until_global_eq(&engine, &mut store, fid, &tls_ready, 1)?;
+        assert_eq!(before.get(&mut store).i32(), Some(0));
+
+        store.request_signal_poll();
+        assert_eq!(run_async(store.step_task_fiber(fid))?, FiberStep::Completed);
+        assert_eq!(before.get(&mut store).i32(), Some(0));
+        assert_eq!(after.get(&mut store).i32(), Some(1));
+    }
+
+    // Case 2: Preempted at `__submilli_thread_start` entry before the body runs, then a signal
+    // arrives before resume (the exact `pthread_cancel` race).
+    {
+        let mut store = Store::new(&engine, ());
+        let inst = run_async(linker.instantiate_async(&mut store, &module))?;
+        let tstart = inst.get_typed_func::<i64, ()>(&mut store, "__submilli_thread_start")?;
+        let tls_ready = inst
+            .get_global(&mut store, "tls_ready")
+            .ok_or_else(|| wasmtime::Error::msg("missing tls_ready"))?;
+        let before = inst
+            .get_global(&mut store, "polled_before_tls")
+            .ok_or_else(|| wasmtime::Error::msg("missing polled_before_tls"))?;
+        let after = inst
+            .get_global(&mut store, "polled_after_tls")
+            .ok_or_else(|| wasmtime::Error::msg("missing polled_after_tls"))?;
+
+        store.epoch_deadline_release_task_fiber(1);
+        store.set_epoch_deadline(1);
+        engine.increment_epoch();
+        let fid = store.spawn_task_fiber(tstart, 0)?;
+        assert_eq!(run_async(store.step_task_fiber(fid))?, FiberStep::Suspended);
+        assert_eq!(tls_ready.get(&mut store).i32(), Some(0));
+        assert_eq!(before.get(&mut store).i32(), Some(0));
+
+        store.request_signal_poll();
+        step_fiber_until_global_eq(&engine, &mut store, fid, &tls_ready, 1)?;
+        assert_eq!(before.get(&mut store).i32(), Some(0));
+
+        store.request_signal_poll();
+        assert_eq!(run_async(store.step_task_fiber(fid))?, FiberStep::Completed);
+        assert_eq!(before.get(&mut store).i32(), Some(0));
+        assert_eq!(after.get(&mut store).i32(), Some(1));
+    }
+
+    Ok(())
+}

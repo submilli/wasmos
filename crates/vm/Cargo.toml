@@ -21,6 +21,9 @@ tokio = { version = "1.52", features = ["rt", "rt-multi-thread", "sync", "time",
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
 
+[build-dependencies]
+sha2 = "0.10"
+
 [dev-dependencies]
 futures = { version = "0.3", default-features = false, features = ["executor", "std"] }
 serde_json = "1.0"

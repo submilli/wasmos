@@ -559,7 +559,7 @@ index 0000000..67d764c
 +    }
 +}
 diff --git a/src/func_environ.rs b/src/func_environ.rs
-index 96a17cc..21673d6 100644
+index 96a17cc..6fbc368 100644
 --- a/src/func_environ.rs
 +++ b/src/func_environ.rs
 @@ -35,14 +35,14 @@ use wasmparser::{
@@ -585,7 +585,7 @@ index 96a17cc..21673d6 100644
  };
  use wasmtime_environ::{FUNCREF_INIT_BIT, FUNCREF_MASK};
  
-@@ -238,6 +238,19 @@ pub struct FuncEnvironment<'module_environment> {
+@@ -238,6 +238,25 @@ pub struct FuncEnvironment<'module_environment> {
      /// Module-relative byte offset of the current function body's start.
      func_body_offset: u64,
  
@@ -597,6 +597,12 @@ index 96a17cc..21673d6 100644
 +    /// defined/exported or imported, if present in this module.
 +    signal_poll_func: Option<FuncIndex>,
 +
++    /// Whether this function's entry epoch check must omit calling
++    /// `__submilli_signal_poll` (`__submilli_thread_start`, which runs before
++    /// libc stores the thread pointer in TLS, and `__wasm_init_tls`). Loop
++    /// headers inside the function still poll normally.
++    skip_entry_signal_poll: bool,
++
 +    /// Where an epoch check sends control when the Store requested a signal
 +    /// poll, in a function that answers the poll itself instead of having
 +    /// `__submilli_signal_poll` called for it (see `foreign`).
@@ -605,20 +611,25 @@ index 96a17cc..21673d6 100644
      /// Cached alias regions for alias analysis.
      pub(crate) alias_regions: AliasRegions<VMOffsets<u8>>,
  }
-@@ -267,6 +280,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -267,6 +286,11 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
  
          let isa = compiler.isa();
          let offsets = VMOffsets::new(isa.pointer_bytes(), &translation.module);
 +        let signal_poll_func = Self::find_signal_poll_func(translation, types);
++        let skip_entry_signal_poll = func_index.is_some_and(|cur| {
++            Self::is_exported_i64_to_void(translation, types, cur, "__submilli_thread_start")
++                || Self::is_exported_i64_to_void(translation, types, cur, "__wasm_init_tls")
++        });
          Self {
              key,
              isa,
-@@ -308,11 +322,56 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -308,11 +332,79 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
  
              branch_hints,
              func_body_offset,
 +            func_index,
 +            signal_poll_func,
++            skip_entry_signal_poll,
 +            signal_poll_block: None,
  
              alias_regions: AliasRegions::new(offsets),
@@ -667,10 +678,32 @@ index 96a17cc..21673d6 100644
 +        None
 +    }
 +
++    fn is_exported_i64_to_void(
++        translation: &ModuleTranslation<'_>,
++        types: &ModuleTypesBuilder,
++        cur: FuncIndex,
++        export_name: &str,
++    ) -> bool {
++        let Some(atom) = translation.module.strings.get_atom(export_name) else {
++            return false;
++        };
++        let Some(&EntityIndex::Function(fidx)) = translation.module.exports.get(&atom) else {
++            return false;
++        };
++        if fidx != cur {
++            return false;
++        }
++        let sig = translation.module.functions[fidx]
++            .signature
++            .unwrap_module_type_index();
++        let fty = types[sig].unwrap_func();
++        fty.params() == [WasmValType::I64] && fty.results().is_empty()
++    }
++
      /// Consume the branch hint for the instruction at module-relative `offset`
      /// (i.e. `builder.srcloc().bits()`), if any. The lazy decoder only moves
      /// forward, making this O(n) over a function body.
-@@ -477,6 +536,40 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -477,6 +569,40 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
          }
      }
  
@@ -711,7 +744,38 @@ index 96a17cc..21673d6 100644
      /// Build the `MemFlags` for accessing a passive element segment's runtime
      /// `ValRaw` storage: little-endian, tagged with the `ElementSegment` region.
      fn element_segment_memflags(&mut self, func: &mut Function) -> ir::MemFlagsData {
-@@ -867,10 +960,92 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -752,7 +878,12 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+         // straightline length of any function body.
+         let continuation_block = builder.create_block();
+         let cur_epoch_value = self.epoch_load_current(builder);
+-        self.epoch_check_full(builder, cur_epoch_value, continuation_block);
++        self.epoch_check_full(
++            builder,
++            cur_epoch_value,
++            continuation_block,
++            !self.skip_entry_signal_poll,
++        );
+     }
+ 
+     fn hook_malloc_exit(&mut self, builder: &mut FunctionBuilder, retvals: &[ir::Value]) {
+@@ -821,7 +952,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+         // cached deadline. However the real deadline may have been
+         // updated (within another yield) during some function that we
+         // called in the meantime, so reload the cache and check again.
+-        self.epoch_check_full(builder, cur_epoch_value, continuation_block);
++        self.epoch_check_full(builder, cur_epoch_value, continuation_block, true);
+     }
+ 
+     fn epoch_check_cached(
+@@ -852,6 +983,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+         builder: &mut FunctionBuilder,
+         cur_epoch_value: ir::Value,
+         continuation_block: ir::Block,
++        allow_signal_poll: bool,
+     ) {
+         // We keep the deadline cached in a register to speed the checks
+         // in the common case (between epoch ticks) but we want to do a
+@@ -867,10 +999,94 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
  
          let new_epoch = self.builtin_functions.new_epoch(builder.func);
          let vmctx = self.vmctx_val(&mut builder.cursor());
@@ -739,7 +803,9 @@ index 96a17cc..21673d6 100644
 +            return;
 +        }
 +
-+        if let (Some(cur_func), Some(poll_func_idx)) = (self.func_index, self.signal_poll_func) {
++        if let (true, Some(cur_func), Some(poll_func_idx)) =
++            (allow_signal_poll, self.func_index, self.signal_poll_func)
++        {
 +            if cur_func != poll_func_idx {
 +                let poll_block = builder.create_block();
 +                builder.set_cold_block(poll_block);
@@ -807,7 +873,7 @@ index 96a17cc..21673d6 100644
          builder.def_var(self.epoch_deadline_var, new_deadline);
          builder.ins().jump(continuation_block, &[]);
          builder.seal_block(continuation_block);
-@@ -3733,9 +3908,9 @@ impl FuncEnvironment<'_> {
+@@ -3733,9 +3949,9 @@ impl FuncEnvironment<'_> {
          } = op
          {
              if bytes <= INLINE_COPY_MAX_BYTES {
@@ -820,7 +886,7 @@ index 96a17cc..21673d6 100644
                  return Ok(());
              }
          }
-@@ -4644,33 +4819,26 @@ impl FuncEnvironment<'_> {
+@@ -4644,33 +4860,26 @@ impl FuncEnvironment<'_> {
      /// greedily with the widest convenient access (`i8x16` down to `i8`). Every
      /// chunk is loaded before any is stored, so overlapping ranges keep `memmove`
      /// semantics. The caller has already bounds-checked the range.
