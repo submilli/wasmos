@@ -5,12 +5,16 @@ use std::sync::Arc;
 use wasmos_kernel::vfs::BaseImage;
 use wasmos_vm::{Host, HostConfig, OsConfig};
 
-use super::cases::{Case, Differences};
+use wasmos_aarch64::decode::{decode_word, Op};
+
+use super::cases::{difference, Case, Differences};
 use super::image::{executable, state_of, BLOCK, PAGE, WINDOW_AT};
 use super::stategen::{State, WINDOW};
 
 /// Tests in one executable.
 const BATCH: usize = 2048;
+/// How often a vector whose exclusive store failed is run again.
+const AGAIN: usize = 3;
 
 /// Runs the cases as one translated program and returns the state each left.
 pub fn run_translated(host: &Arc<Host>, runtime: &tokio::runtime::Runtime, cases: &[Case]) -> Vec<State> {
@@ -47,6 +51,34 @@ pub fn compare(cases: &[Case], how: &str) {
     let mut differences = Differences::default();
     for batch in cases.chunks(BATCH) {
         differences.add(batch, &run_translated(&host, &runtime, batch));
+    }
+    differences.assert_none(how);
+}
+
+/// The same for code whose exclusive stores are the host processor's own (`docs/arch.md`
+/// §8.17). There a store may fail for what is outside the program, an interrupt between
+/// its load and it: a program tries again, and a vector, which runs once, shows it as a
+/// difference. So a vector with an exclusive store that differs is run again. Code that is
+/// wrong differs every time.
+pub fn compare_on_the_processor(cases: &[Case], how: &str) {
+    let (host, runtime) = host_and_runtime();
+    let stores = |case: &Case| case.words.iter().any(|&word| matches!(decode_word(word).op, Op::Stxr | Op::Stxp));
+    let mut differences = Differences::default();
+    for batch in cases.chunks(BATCH) {
+        let mut got = run_translated(&host, &runtime, batch);
+        for _ in 0..AGAIN {
+            let again: Vec<usize> = (0..batch.len())
+                .filter(|&at| stores(&batch[at]) && difference(&got[at], &batch[at].want).is_some())
+                .collect();
+            if again.is_empty() {
+                break;
+            }
+            let cases: Vec<Case> = again.iter().map(|&at| batch[at].clone()).collect();
+            for (at, state) in again.into_iter().zip(run_translated(&host, &runtime, &cases)) {
+                got[at] = state;
+            }
+        }
+        differences.add(batch, &got);
     }
     differences.assert_none(how);
 }

@@ -10,6 +10,7 @@ use super::stategen::{self, State, WINDOW};
 /// Failures shown for each operation of each file.
 const SHOWN: usize = 4;
 
+#[derive(Clone)]
 pub struct Case {
     pub file: String,
     pub index: u32,

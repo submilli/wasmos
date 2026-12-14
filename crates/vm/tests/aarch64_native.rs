@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Once};
 
 use aarch64_diff::cases::cases;
-use aarch64_diff::run::compare;
+use aarch64_diff::run::compare_on_the_processor;
 use support::{BaseImage, OsConfig, new_host, run_os_blocking, strs, wasm_config};
 use wasmos_abi::signal::SIGSEGV;
 use wasmos_vm::{A64_NATIVE_ENV, CrashReason, Host, a64_native};
@@ -170,7 +170,7 @@ fn native_code_matches_the_processor() {
     ask();
     let cases = cases(16, 0);
     assert!(cases.len() > 8000, "{} vectors", cases.len());
-    compare(&cases, HOW);
+    compare_on_the_processor(&cases, HOW);
 }
 
 /// Every vector. `A64_DIFF_PART=n/m` runs the `n`th of `m` parts.
@@ -185,5 +185,5 @@ fn every_vector_matches_the_processor_in_native_code() {
         .unwrap_or((0, 1));
     assert!(part < parts, "A64_DIFF_PART={part}/{parts}");
     let len = all.len().div_ceil(parts);
-    compare(all.chunks(len).nth(part).unwrap_or_default(), HOW);
+    compare_on_the_processor(all.chunks(len).nth(part).unwrap_or_default(), HOW);
 }

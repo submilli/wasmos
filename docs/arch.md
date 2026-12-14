@@ -1178,7 +1178,7 @@ It refuses everything else, a system call and a write to a system register among
 - A stack pointer that is no address of the process is a fault where it is set, not where it is first used.
 - Compiling takes as long as without: every function is still compiled, since any block may be needed. The code's table is four bytes for every instruction from the first of the program's code to the last, whatever is between.
 
-**How it is known to be right.** `crates/vm/tests/aarch64_native.rs` asks for the code and runs the programs of 8.15 and the vectors, which on an arm64 host are then the processor's own answers through this code's sequences: one in sixteen in the workspace tests, all of them in CI on the arm64 host. The emitter, the verifier, and the verifier's refusal of real code with one instruction changed are tested on every host (`crates/aarch64-aot/tests/native.rs`).
+**How it is known to be right.** `crates/vm/tests/aarch64_native.rs` asks for the code and runs the programs of 8.15 and the vectors, which on an arm64 host are then the processor's own answers through this code's sequences: one in sixteen in the workspace tests, all of them in CI on the arm64 host. A vector whose exclusive store failed is run again before it counts, since the processor may fail one for an interrupt between it and its load (`docs/abi.md` §18.13), and code that is wrong fails it every time. The emitter, the verifier, and the verifier's refusal of real code with one instruction changed are tested on every host (`crates/aarch64-aot/tests/native.rs`).
 
 **Measured** on Apple silicon, release build, the benchmark of `tests/bench/aarch64_exe.py`, milliseconds:
 
