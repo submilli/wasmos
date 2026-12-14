@@ -112,6 +112,7 @@ fn cli_crash_log_modes_print_demangled_traces_for_pid1_and_children() {
             .arg("--store-dir")
             .arg(&store_dir)
             .arg("run")
+            .arg("--rm")
             .arg("--no-cache")
             .arg("--network")
             .arg("none")

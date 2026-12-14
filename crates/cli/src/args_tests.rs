@@ -176,3 +176,126 @@ fn merges_env_and_resolves_image_aliases_and_cli_args() {
             if image == "wasmos:v2" && exe.as_deref() == Some("/bin/busybox")
     ));
 }
+
+#[test]
+fn resolves_daemon_mode_routing_and_management_subcommands() {
+    use crate::client::resolve_run_target;
+    use crate::manage::parse_signal_spec;
+
+    let parse_run = |argv: &[&str]| match Cli::try_parse_from(argv) {
+        Ok(Cli {
+            command: Commands::Run(r),
+            ..
+        }) => *r,
+        _ => panic!("expected Run subcommand for {argv:?}"),
+    };
+
+    // Under default `--daemon=auto`, ephemeral foreground `--rm` runs in-process.
+    let eph = parse_run(&["wasmos", "run", "--rm", "wasmos", "/bin/true"]);
+    assert_eq!(resolve_run_target(&eph), Ok(RunTarget::InProcess));
+
+    // `--daemon=yes` always routes to the daemon, even with `--rm`.
+    let forced = parse_run(&[
+        "wasmos",
+        "run",
+        "--daemon=yes",
+        "--rm",
+        "wasmos",
+        "/bin/true",
+    ]);
+    assert_eq!(resolve_run_target(&forced), Ok(RunTarget::Daemon));
+
+    // `--no-daemon` and `--daemon=no` force in-process and reject `-d` or named networks.
+    let no_daemon = parse_run(&["wasmos", "run", "--no-daemon", "wasmos", "/bin/true"]);
+    assert_eq!(resolve_run_target(&no_daemon), Ok(RunTarget::InProcess));
+    let no_daemon_d = parse_run(&["wasmos", "run", "--no-daemon", "-d", "wasmos", "/bin/true"]);
+    assert!(resolve_run_target(&no_daemon_d).is_err());
+    let no_daemon_net = parse_run(&[
+        "wasmos",
+        "run",
+        "--daemon=no",
+        "--rm",
+        "--network",
+        "appnet",
+        "wasmos",
+        "/bin/true",
+    ]);
+    assert!(resolve_run_target(&no_daemon_net).is_err());
+
+    // `--daemon` and `--no-daemon` conflict.
+    assert!(
+        Cli::try_parse_from(["wasmos", "run", "--daemon=yes", "--no-daemon", "wasmos"]).is_err()
+    );
+
+    // `--network-alias` is rejected on built-in network modes.
+    let bad_alias = parse_run(&[
+        "wasmos",
+        "run",
+        "--rm",
+        "--network",
+        "bridge",
+        "--network-alias",
+        "web",
+        "wasmos",
+    ]);
+    assert!(resolve_run_target(&bad_alias).is_err());
+
+    #[cfg(unix)]
+    {
+        // Under `auto`, retained (no `--rm`), `-d`, and named virtual networks use the daemon.
+        let retained = parse_run(&["wasmos", "run", "wasmos", "/bin/true"]);
+        assert_eq!(resolve_run_target(&retained), Ok(RunTarget::Daemon));
+        let detached = parse_run(&["wasmos", "run", "-d", "--rm", "wasmos", "/bin/true"]);
+        assert_eq!(resolve_run_target(&detached), Ok(RunTarget::Daemon));
+        let vnet = parse_run(&[
+            "wasmos",
+            "run",
+            "--rm",
+            "--network",
+            "appnet",
+            "--network-alias",
+            "api",
+            "wasmos",
+            "/bin/true",
+        ]);
+        assert_eq!(resolve_run_target(&vnet), Ok(RunTarget::Daemon));
+    }
+
+    // Global `--socket` works before and after subcommands.
+    let ps = Cli::try_parse_from(["wasmos", "ps", "-a", "--json", "--socket", "/tmp/w.sock"]);
+    assert!(matches!(
+        ps,
+        Ok(Cli {
+            socket: Some(ref s),
+            command: Commands::Ps(ref a),
+            ..
+        }) if s == Path::new("/tmp/w.sock") && a.all && a.json
+    ));
+    let net_create = Cli::try_parse_from([
+        "wasmos",
+        "--socket",
+        "/tmp/w.sock",
+        "network",
+        "create",
+        "appnet",
+    ]);
+    assert!(matches!(
+        net_create,
+        Ok(Cli {
+            socket: Some(ref s),
+            command: Commands::Network(NetworkArgs {
+                action: NetworkAction::Create { ref name }
+            }),
+            ..
+        }) if s == Path::new("/tmp/w.sock") && name == "appnet"
+    ));
+
+    // Signal specs.
+    assert_eq!(parse_signal_spec("KILL"), Ok(9));
+    assert_eq!(parse_signal_spec("SIGTERM"), Ok(15));
+    assert_eq!(parse_signal_spec("usr1"), Ok(10));
+    assert_eq!(parse_signal_spec("15"), Ok(15));
+    assert!(parse_signal_spec("0").is_err());
+    assert!(parse_signal_spec("65").is_err());
+    assert!(parse_signal_spec("BOGUS").is_err());
+}

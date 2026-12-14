@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use wasmos_oci::ImageStore;
 use wasmos_vm::{MAX_OS_VCPUS, Mount, OomPolicy, PAGE_SIZE};
 
@@ -21,6 +21,9 @@ pub(crate) struct Cli {
     /// Override OCI image store directory (defaults to `$WASMOS_HOME` or `~/.wasmos`).
     #[arg(long, global = true)]
     pub(crate) store_dir: Option<PathBuf>,
+    /// Override daemon Unix control socket path (defaults to `$WASMOS_SOCKET` or `<store-dir>/wasmosd.sock`).
+    #[arg(long, global = true)]
+    pub(crate) socket: Option<PathBuf>,
     #[command(subcommand)]
     pub(crate) command: Commands,
 }
@@ -34,6 +37,29 @@ pub(crate) enum Commands {
     },
     /// Run a command in a new WasmOS container (`wasmos run -it ghcr.io/submilli/wasm-os:latest`).
     Run(Box<RunArgs>),
+    /// List OSes managed by the background daemon.
+    Ps(PsArgs),
+    /// Attach local standard input, output, and error streams to a running daemon OS.
+    Attach(AttachArgs),
+    /// Start a created OS on the background daemon.
+    Start {
+        /// OS ID or name.
+        target: String,
+    },
+    /// Stop one or more running daemon OSes cleanly.
+    Stop(StopArgs),
+    /// Send a signal to one or more running daemon OSes.
+    Kill(KillArgs),
+    /// Remove one or more daemon OS entries.
+    Rm(RmArgs),
+    /// Block until one or more daemon OSes stop, then print their exit codes.
+    Wait {
+        /// OS IDs or names.
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    /// Manage shared virtual networks on the background daemon (`create`, `rm`, `ls`).
+    Network(NetworkArgs),
     /// List locally cached WasmOS OCI images.
     Images,
     /// Load an OCI or `docker save` image archive (`wasmos load -i image.tar`).
@@ -57,6 +83,101 @@ pub(crate) enum Commands {
     Daemon(crate::daemon::DaemonArgs),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum DaemonMode {
+    /// Ephemeral foreground `run --rm` runs in-process; `-d`, retained OSes, and named virtual
+    /// networks use the on-demand daemon.
+    #[default]
+    Auto,
+    /// Always run via the on-demand background daemon.
+    Yes,
+    /// Always run in-process (do not connect to or start the daemon).
+    No,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunTarget {
+    InProcess,
+    Daemon,
+}
+
+#[derive(Args)]
+pub(crate) struct PsArgs {
+    /// Show all OSes (including ended ones; default shows only active OSes).
+    #[arg(short = 'a', long = "all")]
+    pub(crate) all: bool,
+    /// Output OS list as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct AttachArgs {
+    /// OS ID or name.
+    pub(crate) target: String,
+    /// Do not replay buffered output collected while unattached.
+    #[arg(long = "no-replay")]
+    pub(crate) no_replay: bool,
+    /// Do not attach host standard input.
+    #[arg(long = "no-stdin")]
+    pub(crate) no_stdin: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct StopArgs {
+    /// Seconds to wait before forcefully killing the OS (`0` kills immediately).
+    #[arg(short = 't', long = "time", default_value = "10")]
+    pub(crate) time: u64,
+    /// OS IDs or names.
+    #[arg(required = true)]
+    pub(crate) targets: Vec<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct KillArgs {
+    /// Signal name or number to send (e.g. `KILL`, `TERM`, `HUP`, `INT`, `USR1`, `15`).
+    #[arg(short = 's', long = "signal", default_value = "KILL")]
+    pub(crate) signal: String,
+    /// Optional guest PID inside the OS to target.
+    #[arg(long = "pid")]
+    pub(crate) pid: Option<i32>,
+    /// OS IDs or names.
+    #[arg(required = true)]
+    pub(crate) targets: Vec<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct RmArgs {
+    /// Force removal of a running OS (kills it first).
+    #[arg(short = 'f', long = "force")]
+    pub(crate) force: bool,
+    /// OS IDs or names.
+    #[arg(required = true)]
+    pub(crate) targets: Vec<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct NetworkArgs {
+    #[command(subcommand)]
+    pub(crate) action: NetworkAction,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum NetworkAction {
+    /// Create a named virtual network on the daemon.
+    Create { name: String },
+    /// Remove a named virtual network from the daemon.
+    #[command(alias = "remove")]
+    Rm { name: String },
+    /// List named virtual networks on the daemon.
+    #[command(alias = "list")]
+    Ls {
+        /// Output network list as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct RunArgs {
@@ -66,19 +187,31 @@ pub(crate) struct RunArgs {
     /// Allocate a pseudo-TTY.
     #[arg(short = 't', long = "tty")]
     pub(crate) tty: bool,
-    /// Automatically remove container CoW state when it exits (accepted for Docker CLI parity).
+    /// Run container in the background on the daemon and print its OS ID.
+    #[arg(short = 'd', long = "detach")]
+    pub(crate) detach: bool,
+    /// Execution mode (`auto`: ephemeral `--rm` runs in-process while `-d`, retained OSes, and
+    /// named networks use the on-demand daemon; `yes`: always daemon; `no`: always in-process).
+    #[arg(long = "daemon", value_enum, conflicts_with = "no_daemon")]
+    pub(crate) daemon: Option<DaemonMode>,
+    /// Shorthand for `--daemon=no` (always run in-process).
+    #[arg(long = "no-daemon")]
+    pub(crate) no_daemon: bool,
+    /// Automatically remove container when it exits.
     #[arg(long = "rm")]
     pub(crate) rm: bool,
-    /// Assign a name to the container (accepted for Docker CLI parity).
+    /// Assign a name to the container.
     #[arg(long = "name")]
     pub(crate) name: Option<String>,
     /// Pull image policy (`missing`, `always`, `never`).
     #[arg(long = "pull", default_value = "missing")]
     pub(crate) pull_policy: String,
-    /// Network mode: `bridge` reaches everything outside this host, `none` nothing, `host`
-    /// shares the host's network.
+    /// Network mode: `bridge`, `none`, `host`, or the name of a daemon virtual network.
     #[arg(long = "network", alias = "net", default_value = "bridge")]
     pub(crate) network: String,
+    /// Add network-scoped alias for this OS on a named virtual network.
+    #[arg(long = "network-alias", value_name = "ALIAS")]
+    pub(crate) network_alias: Vec<String>,
     /// Let the guest reach a destination the network mode does not:
     /// `DEST[:PORT[-PORT]][/tcp|/udp]`, where `DEST` is an address, a block (`10.0.0.0/8`),
     /// `host` (this host itself) or `any`.
@@ -261,7 +394,7 @@ pub(crate) fn parse_cpus(spec: &str) -> Result<usize, String> {
     Ok(count)
 }
 
-pub(crate) fn parse_bind_mount(spec: &str) -> Result<Mount, String> {
+pub(crate) fn parse_volume_spec(spec: &str) -> Result<(PathBuf, String, bool), String> {
     let parts: Vec<&str> = spec.split(':').collect();
     let (host_str, guest_str, read_only) = match parts.as_slice() {
         [h, g] => (*h, *g, false),
@@ -279,7 +412,12 @@ pub(crate) fn parse_bind_mount(spec: &str) -> Result<Mount, String> {
             host_root.display()
         ));
     }
-    Ok(Mount::host_path(guest_str, host_root, read_only))
+    Ok((host_root, guest_str.to_string(), read_only))
+}
+
+pub(crate) fn parse_bind_mount(spec: &str) -> Result<Mount, String> {
+    let (host_root, guest_path, read_only) = parse_volume_spec(spec)?;
+    Ok(Mount::host_path(guest_path, host_root, read_only))
 }
 
 pub(crate) fn resolve_store_dir(explicit: Option<PathBuf>) -> PathBuf {

@@ -1,45 +1,77 @@
-//! Host terminal raw-mode RAII guard and window-size queries.
+//! Host terminal raw-mode RAII guard, emergency restoration, and window-size queries.
+
+#![forbid(unsafe_code)]
 
 #[cfg(unix)]
 use std::io;
+#[cfg(unix)]
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 #[cfg(unix)]
 use rustix::termios::{isatty, tcgetattr, tcgetwinsize, tcsetattr, OptionalActions, Termios};
 use wasmos_kernel::tty::WinSize;
 
+#[cfg(unix)]
+static SAVED_TERMIOS: OnceLock<Mutex<Option<Termios>>> = OnceLock::new();
+
+#[cfg(unix)]
+fn saved_termios_slot() -> &'static Mutex<Option<Termios>> {
+    SAVED_TERMIOS.get_or_init(|| Mutex::new(None))
+}
+
+/// Restores the host terminal to its saved `Termios` state if raw mode is currently active.
+/// Safe to call idempotently from both [`RawTerminalGuard::drop`] and signal-exit paths before
+/// `std::process::exit`.
+#[cfg(unix)]
+pub(crate) fn restore_host_terminal() {
+    let saved = saved_termios_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(orig) = saved {
+        let _ = tcsetattr(io::stdin(), OptionalActions::Now, &orig);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn restore_host_terminal() {}
+
 /// RAII guard restoring host terminal `Termios` on drop.
 #[cfg(unix)]
 pub(crate) struct RawTerminalGuard {
-    orig: Option<Termios>,
+    active: bool,
 }
 
 #[cfg(unix)]
 impl RawTerminalGuard {
     pub(crate) fn enter_if_tty(enable: bool) -> Self {
         if !enable || !isatty(io::stdin()) {
-            return Self { orig: None };
+            return Self { active: false };
         }
         let Ok(orig) = tcgetattr(io::stdin()) else {
-            return Self { orig: None };
+            return Self { active: false };
         };
         let mut raw = orig.clone();
         raw.make_raw();
         if tcsetattr(io::stdin(), OptionalActions::Now, &raw).is_err() {
-            return Self { orig: None };
+            return Self { active: false };
         }
-        Self { orig: Some(orig) }
+        *saved_termios_slot()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(orig);
+        Self { active: true }
     }
 
     pub(crate) const fn is_raw(&self) -> bool {
-        self.orig.is_some()
+        self.active
     }
 }
 
 #[cfg(unix)]
 impl Drop for RawTerminalGuard {
     fn drop(&mut self) {
-        if let Some(orig) = &self.orig {
-            let _ = tcsetattr(io::stdin(), OptionalActions::Now, orig);
+        if self.active {
+            restore_host_terminal();
         }
     }
 }

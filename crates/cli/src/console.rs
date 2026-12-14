@@ -98,8 +98,21 @@ impl HostConsole {
         let os = Arc::downgrade(os);
         let mut prev = self.winsize;
         self.resize = Some(tokio::spawn(async move {
+            #[cfg(unix)]
+            let mut winch =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
             loop {
+                #[cfg(unix)]
+                if let Some(sig) = winch.as_mut() {
+                    if sig.recv().await.is_none() {
+                        return;
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                #[cfg(not(unix))]
                 tokio::time::sleep(Duration::from_millis(250)).await;
+
                 let cur = query_host_winsize();
                 if cur != prev {
                     prev = cur;

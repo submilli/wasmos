@@ -36,9 +36,6 @@ pub(crate) enum DaemonAction {
 
 #[derive(Args)]
 pub(crate) struct DaemonSocketArgs {
-    /// Override Unix control socket path (defaults to `$WASMOS_SOCKET` or `<store-dir>/wasmosd.sock`).
-    #[arg(long)]
-    pub(crate) socket: Option<PathBuf>,
     /// Output daemon info as JSON (`daemon status --json`).
     #[arg(long)]
     pub(crate) json: bool,
@@ -46,9 +43,6 @@ pub(crate) struct DaemonSocketArgs {
 
 #[derive(Args)]
 pub(crate) struct DaemonStartArgs {
-    /// Override Unix control socket path.
-    #[arg(long)]
-    pub(crate) socket: Option<PathBuf>,
     /// Override on-disk compiled-module cache directory.
     #[arg(long)]
     pub(crate) cache_dir: Option<PathBuf>,
@@ -62,9 +56,6 @@ pub(crate) struct DaemonStartArgs {
 
 #[derive(Args)]
 pub(crate) struct DaemonServeArgs {
-    /// Override Unix control socket path.
-    #[arg(long)]
-    pub(crate) socket: Option<PathBuf>,
     /// Override on-disk compiled-module cache directory.
     #[arg(long)]
     pub(crate) cache_dir: Option<PathBuf>,
@@ -118,10 +109,14 @@ pub(crate) fn parse_memory_admission(spec: &str) -> Result<MemoryAdmission, Stri
     Ok(MemoryAdmission::Bytes(bytes))
 }
 
-pub(crate) async fn cmd_daemon(store_dir: &Path, args: DaemonArgs) -> Result<u8, String> {
+pub(crate) async fn cmd_daemon(
+    store_dir: &Path,
+    socket: Option<&Path>,
+    args: DaemonArgs,
+) -> Result<u8, String> {
     match args.action {
         DaemonAction::Start(start) => {
-            let paths = DaemonPaths::resolve(start.socket.as_deref(), store_dir);
+            let paths = DaemonPaths::resolve(socket, store_dir);
             if Client::connect(&paths.socket).await.is_ok() {
                 return Ok(0);
             }
@@ -136,7 +131,7 @@ pub(crate) async fn cmd_daemon(store_dir: &Path, args: DaemonArgs) -> Result<u8,
             Ok(0)
         }
         DaemonAction::Serve(serve) => {
-            let paths = DaemonPaths::resolve(serve.socket.as_deref(), store_dir);
+            let paths = DaemonPaths::resolve(socket, store_dir);
             let mut cfg = DaemonConfig::new(paths, store_dir.to_path_buf());
             cfg.cache_dir = resolve_cache_dir(serve.cache_dir.as_deref(), serve.no_cache);
             cfg.task_size = parse_task_size_bytes(&serve.task_size)?;
@@ -153,7 +148,7 @@ pub(crate) async fn cmd_daemon(store_dir: &Path, args: DaemonArgs) -> Result<u8,
             Ok(0)
         }
         DaemonAction::Status(sock) => {
-            let paths = DaemonPaths::resolve(sock.socket.as_deref(), store_dir);
+            let paths = DaemonPaths::resolve(socket, store_dir);
             match Client::connect(&paths.socket).await {
                 Ok(client) => {
                     let info = client.daemon_info();
@@ -183,8 +178,8 @@ pub(crate) async fn cmd_daemon(store_dir: &Path, args: DaemonArgs) -> Result<u8,
                 }
             }
         }
-        DaemonAction::Stop(sock) => {
-            let paths = DaemonPaths::resolve(sock.socket.as_deref(), store_dir);
+        DaemonAction::Stop(_sock) => {
+            let paths = DaemonPaths::resolve(socket, store_dir);
             let Ok(mut client) = Client::connect(&paths.socket).await else {
                 return Ok(0);
             };

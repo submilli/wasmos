@@ -17,15 +17,41 @@
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use wasmos_vm::Os;
 #[cfg(unix)]
 use wasmos_vm::VmInputEvent;
 
+#[cfg(unix)]
+use crate::terminal::restore_host_terminal;
+
+/// Destination for proxied host signals: either an in-process [`Os`] or an attached daemon stream.
+#[derive(Default)]
+enum SignalTarget {
+    #[default]
+    Unattached,
+    InProcess(Weak<Os>),
+    Daemon(mpsc::UnboundedSender<u8>),
+}
+
+impl SignalTarget {
+    #[cfg(unix)]
+    fn deliver(&self, sig: u8) -> bool {
+        match self {
+            Self::Unattached => false,
+            Self::InProcess(weak) => weak
+                .upgrade()
+                .is_some_and(|os| os.send_event(VmInputEvent::Signal(sig)).is_ok()),
+            Self::Daemon(tx) => tx.send(sig).is_ok(),
+        }
+    }
+}
+
 /// The tasks that forward host signals, and the OS they forward to once it runs. Dropping it
 /// stops the forwarding.
 pub(crate) struct SignalProxy {
-    os: Arc<Mutex<Weak<Os>>>,
+    target: Arc<Mutex<SignalTarget>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -44,37 +70,48 @@ impl SignalProxy {
             (SignalKind::user_defined1(), SIGUSR1),
             (SignalKind::user_defined2(), SIGUSR2),
         ];
-        let os = Arc::new(Mutex::new(Weak::new()));
+        let target = Arc::new(Mutex::new(SignalTarget::Unattached));
         let mut tasks = Vec::new();
         for (kind, sig) in proxied {
             let Ok(mut stream) = signal(kind) else {
                 continue;
             };
-            let os = Arc::clone(&os);
+            let target = Arc::clone(&target);
             tasks.push(tokio::spawn(async move {
                 while stream.recv().await.is_some() {
-                    let running: Option<Arc<Os>> =
-                        os.lock().unwrap_or_else(PoisonError::into_inner).upgrade();
-                    let delivered = running
-                        .is_some_and(|os| os.send_event(VmInputEvent::Signal(sig)).is_ok());
+                    let delivered = target
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .deliver(sig);
                     if !delivered {
+                        restore_host_terminal();
                         std::process::exit(128_i32.saturating_add(i32::from(sig)));
                     }
                 }
             }));
         }
-        Self { os, tasks }
+        Self { target, tasks }
     }
 
     /// Host signals are not proxied on this platform.
     #[cfg(not(unix))]
     pub(crate) fn spawn() -> Self {
-        Self { os: Arc::new(Mutex::new(Weak::new())), tasks: Vec::new() }
+        Self {
+            target: Arc::new(Mutex::new(SignalTarget::Unattached)),
+            tasks: Vec::new(),
+        }
     }
 
-    /// Makes `os` the OS signals go to, for as long as it exists.
+    /// Makes `os` the in-process OS signals go to, for as long as it exists.
     pub(crate) fn attach(&self, os: &Arc<Os>) {
-        *self.os.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(os);
+        *self.target.lock().unwrap_or_else(PoisonError::into_inner) =
+            SignalTarget::InProcess(Arc::downgrade(os));
+    }
+
+    /// Forwards host signals over `tx` to a daemon-hosted OS's attached stream.
+    #[cfg(unix)]
+    pub(crate) fn attach_channel(&self, tx: mpsc::UnboundedSender<u8>) {
+        *self.target.lock().unwrap_or_else(PoisonError::into_inner) = SignalTarget::Daemon(tx);
     }
 }
 

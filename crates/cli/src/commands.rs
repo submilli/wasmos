@@ -13,8 +13,9 @@ use wasmos_vm::{host_mapping_shortfall, Host, HostConfig, OsConfig, OsOutcome, T
 use crate::args::{
     format_size, merge_env, parse_bind_mount, parse_cpus, parse_memory_bytes, parse_oom_policy,
     parse_task_size_bytes, resolve_cache_dir, resolve_crash_log_mode, resolve_image_ref,
-    CrashLogMode, RunArgs, DEFAULT_BASE_IMAGE,
+    CrashLogMode, RunArgs, RunTarget, DEFAULT_BASE_IMAGE,
 };
+use crate::client::{resolve_run_target, run_via_daemon};
 use crate::console::HostConsole;
 use crate::host_signals::SignalProxy;
 use crate::network::network_config;
@@ -45,7 +46,15 @@ pub(crate) fn cmd_pull(store: &ImageStore, image: &str) -> Result<u8, String> {
     Ok(0)
 }
 
-pub(crate) async fn cmd_run(store: &ImageStore, args: RunArgs) -> Result<u8, String> {
+pub(crate) async fn cmd_run(
+    store: &ImageStore,
+    store_dir: &Path,
+    socket: Option<&Path>,
+    args: RunArgs,
+) -> Result<u8, String> {
+    if resolve_run_target(&args)? == RunTarget::Daemon {
+        return run_via_daemon(store, store_dir, socket, args).await;
+    }
     let _ = (args.rm, &args.name);
 
     ensure_env_base_image(store);
