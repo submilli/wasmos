@@ -19,6 +19,7 @@ Claims marked **[E*n*]** were checked by experiment and are listed in [Appendix 
 | Shared memory | [11](#11-shared-memory) |
 | The OS | [12](#12-the-os) |
 | Daemon and multiple OSes | [13](#13-the-host-daemon-and-multiple-oses) |
+| Images: store, pulls, limits | [13.6](#136-the-image-store) |
 | ABI v2 | [14](#14-abi-v2) |
 
 ---
@@ -268,7 +269,8 @@ crates/
              shared mappings, race-tolerant copies
   caps/      host capability implementations: files, network, clock, entropy, console
              (clock, entropy and files are in vm today: host_caps.rs, host_fs/)
-  oci/       image store and registry client
+  oci/       image store and registry client: layer unpacking, archives, HTTP (13.6).
+             The only crate with HTTP, tar or compression dependencies.
   daemon/    wasmosd
   cli/
 tests/conformance/
@@ -1337,7 +1339,7 @@ net.publish("127.0.0.1:8080".parse()?, "app", 80)?;               // the way in
 | `Engine` and compiled modules | kernel state and lock |
 | epoch ticker | memory budget and limits |
 | worker pool | run queue and vCPU loops |
-| image store | filesystem, network namespace, console |
+| image store ([13.6](#136-the-image-store)) | filesystem, network namespace, console |
 | virtual networks, by the OSes on them ([12.8](#128-virtual-networks)) | |
 
 One host process can run many OSes. Each costs its kernel state plus its process VMs; an idle OS uses no host thread.
@@ -1414,6 +1416,15 @@ The Host refuses to create an OS when the sum of all memory limits, plus a per-O
 | wait, stats, events | outcome, resource usage, lifecycle and OOM events |
 
 The CLI is a client of the daemon, and can also embed a Host in-process for one-shot runs.
+
+### 13.6 The image store
+
+Images are `wasmos-oci`'s (`crates/oci`). The kernel knows only what an image unpacks to, a `BaseImage` (`crates/kernel/src/vfs/base.rs`): it has no HTTP, TLS, archive or compression crate in its dependency tree, which `crates/vm/tests/architecture_guards.rs` checks against the resolved tree. The store is an OCI image layout on disk: content-addressed blobs (`blobs/sha256/`), a file per tag naming its manifest (`refs/`), files being written (`ingest/`) and the locks of blobs being downloaded (`locks/`). It is shared by every OS of a host (§13.1), and an image is untrusted input, from a registry or from an archive.
+
+- **Size caps** (`ImageLimits`, `crates/oci/src/limits.rs`). A manifest, index, configuration or token answer is read up to 8 MiB. An image has at most 128 layers, a layer blob is at most 2 GiB and an image's layers 4 GiB together. A layer's size is taken from its descriptor and checked, with the sum, before any layer is requested; a descriptor without a size is refused, and a body that is longer or shorter than its descriptor says is not stored. What an image unpacks to, every byte of its layers' decompressed tar streams, is at most 4 GiB, in at most 1,000,000 entries with paths and link targets of at most 4,096 bytes. The decompressed stream is cut off at what is left of that, so a gzip bomb, or a GNU long name or PAX header of any size (which the tar reader holds whole), stops there. A file is refused from its header before anything is allocated for it, and its buffer is reserved fallibly. An archive that is loaded holds at most 4,096 files, each at most the size of a layer and all together the size of an image.
+- **Streaming** (`layer.rs`, `archive.rs`, `pull.rs`). Nothing holds a layer or an archive whole. A layer is downloaded straight to a staged file, hashed as it is written; it is unpacked from its blob through the decompressor and the tar reader into the `BaseImage`, its digest checked as it is read, and an image whose layer does not match its digest does not load. A `docker save` or `oci-archive` tarball is read once: each of its files goes to a staged file, and only those an image refers to become blobs (in an OCI layout, a blob's name must be its digest). A rootfs archive is imported in two passes over a staged gzip layer, the second checking it and computing its `diff_id`.
+- **Concurrent pulls** (`ingest.rs`). Pulls and loads into one store may run at once, from threads or processes. Every file is written under a name of its own in `ingest/`, flushed to disk and renamed into place, so a blob or a tag is seen whole or not at all, and a staged file that is not committed is removed. A layer is downloaded under a lock of its own (`File::lock` on `locks/<digest>`, which excludes other processes and other threads alike): whoever takes it first downloads the layer, and the others find it in the store and download nothing. One pull downloads three layers at a time (`ImageLimits::parallel_downloads`); the first failure stops the others from starting another.
+- **Timeouts** (`Timeouts`, `crates/oci/src/transport.rs`). `UreqTransport` gives a registry 30 s to resolve and connect, 60 s to answer a request with its headers, 60 s between two reads or writes once a body is under way (a body that stalls fails, one that keeps arriving does not), and an hour for one request with its whole response. The tests run them against a server on the loopback that never answers, stalls a body, or sends one slowly.
 
 ## 14. ABI v2
 

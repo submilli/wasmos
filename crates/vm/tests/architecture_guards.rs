@@ -256,13 +256,12 @@ fn resolved_dependency_graph_enforces_crate_boundaries() {
         .get("wasmos-kernel")
         .unwrap_or_else(|| panic!("missing workspace member wasmos-kernel"));
     let kernel_deps = transitive_deps(kernel_id, &deps_by_id, &name_by_id);
+    // No engine, and no HTTP, TLS, archive or compression crate: images are `wasmos-oci`'s (M8-05).
+    let not_in_kernel = ["ureq", "reqwest", "hyper", "http", "rustls", "native-tls", "tar", "flate2", "miniz_oxide",
+        "zstd", "zstd-sys", "xz2", "bzip2", "lz4_flex", "brotli", "wasmos-vm", "wasmos-oci", "wasmos-hostmem"];
     for dep in &kernel_deps {
         assert!(
-            !dep.starts_with("wasmtime")
-                && !matches!(
-                    dep.as_str(),
-                    "ureq" | "flate2" | "zstd" | "tar" | "wasmos-vm" | "wasmos-oci" | "wasmos-hostmem"
-                ),
+            !dep.starts_with("wasmtime") && !not_in_kernel.contains(&dep.as_str()),
             "wasmos-kernel must not transitively depend on `{dep}` (tree: {kernel_deps:?})"
         );
     }

@@ -28,13 +28,10 @@ pub(crate) fn ensure_env_base_image(store: &ImageStore) {
     if !path.is_file() {
         return;
     }
-    if let Ok(bytes) = fs::read(&path) {
-        if store.load_oci_or_docker_archive(&bytes).is_err() {
-            let _ = store.import_rootfs_archive(
-                DEFAULT_BASE_IMAGE,
-                &bytes,
-                OciRuntimeConfig::default(),
-            );
+    let loaded = fs::File::open(&path).map(|file| store.load_oci_or_docker_archive(file));
+    if !matches!(loaded, Ok(Ok(_))) {
+        if let Ok(file) = fs::File::open(&path) {
+            let _ = store.import_rootfs_archive(DEFAULT_BASE_IMAGE, file, OciRuntimeConfig::default());
         }
     }
 }
@@ -247,8 +244,8 @@ pub(crate) fn cmd_images(store: &ImageStore) -> Result<u8, String> {
 }
 
 pub(crate) fn cmd_load(store: &ImageStore, input: &Path) -> Result<u8, String> {
-    let bytes = fs::read(input).map_err(|e| format!("read {}: {e}", input.display()))?;
-    let loaded = store.load_oci_or_docker_archive(&bytes)?;
+    let file = fs::File::open(input).map_err(|e| format!("read {}: {e}", input.display()))?;
+    let loaded = store.load_oci_or_docker_archive(file)?;
     for item in loaded {
         println!("Loaded image: {item}");
     }
@@ -262,13 +259,13 @@ pub(crate) fn cmd_import(
     workdir: String,
     cmd: String,
 ) -> Result<u8, String> {
-    let bytes = fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    let archive = fs::File::open(file).map_err(|e| format!("read {}: {e}", file.display()))?;
     let cfg = OciRuntimeConfig {
         working_dir: workdir,
         cmd: vec![cmd],
         ..OciRuntimeConfig::default()
     };
-    let info = store.import_rootfs_archive(reference, &bytes, cfg)?;
+    let info = store.import_rootfs_archive(reference, archive, cfg)?;
     println!("{}", info.manifest_digest);
     Ok(0)
 }

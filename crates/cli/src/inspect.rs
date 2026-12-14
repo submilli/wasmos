@@ -304,7 +304,7 @@ mod tests {
             ..wasmos_oci::OciRuntimeConfig::default()
         };
         store
-            .import_rootfs_archive("local/rv64-test:latest", &tar, cfg)
+            .import_rootfs_archive("local/rv64-test:latest", tar.as_slice(), cfg)
             .unwrap_or_else(|e| panic!("import rootfs: {e}"));
         let oci_val = inspect_value(&store, "local/rv64-test:latest", Some("/bin/torture"))
             .await

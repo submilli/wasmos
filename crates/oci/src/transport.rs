@@ -4,8 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Cursor, Read};
 use std::sync::{Mutex, PoisonError};
-
-pub const MAX_DOCUMENT_BYTES: u64 = 8 << 20;
+use std::time::Duration;
 
 /// Outgoing HTTP GET request issued by [`crate::RegistryClient`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +59,33 @@ pub trait RegistryTransport: Send + Sync {
     fn get(&self, req: &HttpRequest) -> Result<HttpResponse, String>;
 }
 
+/// How long [`UreqTransport`] waits on a registry (`docs/arch.md` §13.6). A registry that
+/// does not answer, or stops sending, fails the pull instead of holding it for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timeouts {
+    /// Resolving the registry's name, and connecting to it. Default 30 s.
+    pub connect: Duration,
+    /// Sending a request and receiving the response's headers. Default 60 s.
+    pub response: Duration,
+    /// One read or write while a request or response is under way, a TLS handshake's
+    /// included: a body that stalls fails after this, one that keeps arriving does not.
+    /// Default 60 s.
+    pub idle: Duration,
+    /// One request with its whole response, the body of a layer included. Default 1 h.
+    pub exchange: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(30),
+            response: Duration::from_secs(60),
+            idle: Duration::from_secs(60),
+            exchange: Duration::from_secs(3600),
+        }
+    }
+}
+
 /// Production HTTP/HTTPS transport backed by `ureq`.
 pub struct UreqTransport {
     agent: ureq::Agent,
@@ -72,10 +98,23 @@ impl Default for UreqTransport {
 }
 
 impl UreqTransport {
+    /// A transport with the default [`Timeouts`].
     #[must_use]
     pub fn new() -> Self {
+        Self::with_timeouts(Timeouts::default())
+    }
+
+    #[must_use]
+    pub fn with_timeouts(timeouts: Timeouts) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .timeout_resolve(Some(timeouts.connect))
+            .timeout_connect(Some(timeouts.connect))
+            .timeout_send_request(Some(timeouts.response))
+            .timeout_recv_response(Some(timeouts.response))
+            .timeout_per_read(Some(timeouts.idle))
+            .timeout_per_write(Some(timeouts.idle))
+            .timeout_per_call(Some(timeouts.exchange))
             .build()
             .into();
         Self { agent }
@@ -153,12 +192,7 @@ impl MockTransport {
         guard.routes.entry(url.into()).or_default().push_back(reply);
     }
 
-    pub fn add_ok(
-        &self,
-        url: impl Into<String>,
-        content_type: impl Into<String>,
-        body: Vec<u8>,
-    ) {
+    pub fn add_ok(&self, url: impl Into<String>, content_type: impl Into<String>, body: Vec<u8>) {
         self.add_response(
             url,
             MockReply {
@@ -218,13 +252,20 @@ impl RegistryTransport for MockTransport {
 }
 
 #[cfg(test)]
+#[path = "transport_tests.rs"]
+mod timeout_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{HttpRequest, HttpResponse, MockTransport, RegistryTransport};
 
     #[test]
     fn mock_transport_queues_replies_and_enforces_body_bounds() {
         let mock = MockTransport::new();
-        mock.add_unauthorized("https://reg.example/v2/app/manifests/v1", "Basic realm=\"x\"");
+        mock.add_unauthorized(
+            "https://reg.example/v2/app/manifests/v1",
+            "Basic realm=\"x\"",
+        );
         mock.add_ok(
             "https://reg.example/v2/app/manifests/v1",
             "application/json",

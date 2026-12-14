@@ -1,30 +1,48 @@
-//! Content-addressed OCI Image Layout v1.1 store (`oci-layout`, `blobs/sha256`, `refs`).
+//! Content-addressed OCI Image Layout v1.1 store (`oci-layout`, `blobs/sha256`, `refs`;
+//! `docs/arch.md` §13.6). Every file gets into it through `ingest.rs`, so pulls and loads
+//! into one store may run at once, from threads or processes. Pulling is `pull.rs`, loading
+//! and importing archives `archive.rs`.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use wasmos_kernel::vfs::BaseImage;
 
-use crate::config::{
-    build_oci_manifest_bytes, select_wasm64_manifest, OciRuntimeConfig, StoredImageInfo,
-    INDEX_TYPES, OCI_LAYER_GZIP_MEDIA_TYPE, OCI_LAYER_TAR_MEDIA_TYPE,
-};
-use crate::layer::{extract_tar_files_map, normalize_rootfs_archive_to_targz, BaseImageLayerExt};
+use crate::config::{OciRuntimeConfig, StoredImageInfo};
+use crate::ingest::{read_bounded, write_atomic, HashingReader, Staged};
+use crate::layer::BaseImageLayerExt;
+use crate::limits::ImageLimits;
 use crate::reference::ImageReference;
-use crate::registry::RegistryClient;
-use crate::transport::{RegistryTransport, UreqTransport};
-use crate::{parse_sha256_hex, sha256_hex, verify_digest};
+use crate::{parse_sha256_hex, verify_digest};
 
 /// Content-addressed OCI Image Layout v1.1 store.
 pub struct ImageStore {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) limits: ImageLimits,
+}
+
+/// A layer of a manifest, as the store reads it.
+pub(crate) struct LayerDesc {
+    pub(crate) digest: String,
+    pub(crate) media_type: String,
+    pub(crate) size: Option<u64>,
 }
 
 impl ImageStore {
+    /// A store at `root` with the default [`ImageLimits`].
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self::with_limits(root, ImageLimits::default())
+    }
+
+    #[must_use]
+    pub fn with_limits(root: impl Into<PathBuf>, limits: ImageLimits) -> Self {
+        Self {
+            root: root.into(),
+            limits,
+        }
     }
 
     #[must_use]
@@ -32,19 +50,27 @@ impl ImageStore {
         &self.root
     }
 
-    fn ensure_layout(&self) -> Result<(), String> {
+    #[must_use]
+    pub fn limits(&self) -> &ImageLimits {
+        &self.limits
+    }
+
+    pub(crate) fn ensure_layout(&self) -> Result<(), String> {
         let blobs = self.root.join("blobs/sha256");
         fs::create_dir_all(&blobs)
             .map_err(|e| format!("create OCI blobs dir {}: {e}", blobs.display()))?;
         let layout_file = self.root.join("oci-layout");
         if !layout_file.exists() {
-            fs::write(&layout_file, br#"{"imageLayoutVersion":"1.0.0"}"#)
-                .map_err(|e| format!("write oci-layout: {e}"))?;
+            write_atomic(
+                &self.root,
+                &layout_file,
+                br#"{"imageLayoutVersion":"1.0.0"}"#,
+            )?;
         }
         Ok(())
     }
 
-    fn blob_path(&self, digest: &str) -> Result<PathBuf, String> {
+    pub(crate) fn blob_path(&self, digest: &str) -> Result<PathBuf, String> {
         let hex = parse_sha256_hex(digest)?;
         Ok(self.root.join("blobs/sha256").join(hex))
     }
@@ -57,26 +83,49 @@ impl ImageStore {
             .join(reference.tag.replace(':', "_"))
     }
 
-    fn write_blob(&self, bytes: &[u8]) -> Result<String, String> {
-        self.ensure_layout()?;
-        let hex = sha256_hex(bytes);
-        let digest = format!("sha256:{hex}");
-        let dst = self.root.join("blobs/sha256").join(&hex);
-        if !dst.exists() {
-            let tmp = dst.with_extension("tmp");
-            fs::write(&tmp, bytes).map_err(|e| format!("write blob {digest}: {e}"))?;
-            fs::rename(&tmp, &dst).map_err(|e| format!("commit blob {digest}: {e}"))?;
+    /// Stores `bytes` as a blob and returns its digest.
+    pub(crate) fn write_blob(&self, bytes: &[u8]) -> Result<String, String> {
+        let digest = format!("sha256:{}", crate::sha256_hex(bytes));
+        let dst = self.blob_path(&digest)?;
+        if !dst.is_file() {
+            write_atomic(&self.root, &dst, bytes)?;
         }
         Ok(digest)
     }
 
-    fn write_ref(&self, reference: &ImageReference, manifest_digest: &str) -> Result<(), String> {
+    /// Commits a staged file as the blob of its own digest, which it returns.
+    pub(crate) fn commit_blob(&self, staged: Staged) -> Result<String, String> {
+        let digest = staged.digest();
+        staged.commit(&self.blob_path(&digest)?)?;
+        Ok(digest)
+    }
+
+    pub(crate) fn read_document(&self, digest: &str, what: &str) -> Result<Vec<u8>, String> {
+        let bytes = read_bounded(
+            &self.blob_path(digest)?,
+            self.limits.max_document_bytes,
+            what,
+        )?;
+        verify_digest(&bytes, digest)?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn write_ref(
+        &self,
+        reference: &ImageReference,
+        manifest_digest: &str,
+    ) -> Result<(), String> {
         let _ = parse_sha256_hex(manifest_digest)?;
-        let p = self.ref_path(reference);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create ref dir: {e}"))?;
-        }
-        fs::write(&p, format!("{manifest_digest}\n")).map_err(|e| format!("write ref: {e}"))
+        write_atomic(
+            &self.root,
+            &self.ref_path(reference),
+            format!("{manifest_digest}\n").as_bytes(),
+        )
+    }
+
+    fn read_ref(&self, reference: &ImageReference) -> Option<String> {
+        let bytes = read_bounded(&self.ref_path(reference), 256, "reference").ok()?;
+        Some(String::from_utf8_lossy(&bytes).trim().to_string())
     }
 
     #[must_use]
@@ -87,258 +136,26 @@ impl ImageStore {
     pub fn tag(&self, src_ref: &str, dst_ref: &str) -> Result<(), String> {
         let src = ImageReference::parse(src_ref)?;
         let dst = ImageReference::parse(dst_ref)?;
-        let digest = fs::read_to_string(self.ref_path(&src))
-            .map_err(|_| format!("source image not found: {}", src.display()))?;
-        self.write_ref(&dst, digest.trim())
-    }
-
-    /// Imports a raw rootfs `.tar`, `.tar.gz`, or `.tar.zst` into the OCI store as a 1-layer `linux/wasm64` image.
-    pub fn import_rootfs_archive(
-        &self,
-        image_ref: &str,
-        archive_bytes: &[u8],
-        runtime_cfg: OciRuntimeConfig,
-    ) -> Result<StoredImageInfo, String> {
-        let parsed_ref = ImageReference::parse(image_ref)?;
-        let (uncompressed_tar, gz_layer) = normalize_rootfs_archive_to_targz(archive_bytes)?;
-
-        let diff_id = format!("sha256:{}", sha256_hex(&uncompressed_tar));
-        let layer_digest = self.write_blob(&gz_layer)?;
-        let layer_size = u64::try_from(gz_layer.len()).unwrap_or(0);
-
-        let config_val = runtime_cfg.to_oci_config_value(&[diff_id]);
-        let config_bytes = serde_json::to_vec_pretty(&config_val).map_err(|e| e.to_string())?;
-        let config_digest = self.write_blob(&config_bytes)?;
-
-        let layers = [json!({
-            "mediaType": OCI_LAYER_GZIP_MEDIA_TYPE,
-            "digest": layer_digest,
-            "size": layer_size,
-        })];
-        let manifest_bytes = build_oci_manifest_bytes(&config_digest, config_bytes.len(), &layers)?;
-        let manifest_digest = self.write_blob(&manifest_bytes)?;
-        self.write_ref(&parsed_ref, &manifest_digest)?;
-
-        Ok(StoredImageInfo {
-            reference: parsed_ref,
-            manifest_digest,
-            config_digest,
-            total_layer_bytes: layer_size,
-            layer_count: 1,
-            config: runtime_cfg,
-        })
-    }
-
-    /// Loads a `docker save` / `docker load` or `oci-archive` tarball into the OCI store.
-    pub fn load_oci_or_docker_archive(&self, archive_bytes: &[u8]) -> Result<Vec<String>, String> {
-        self.ensure_layout()?;
-        let files = extract_tar_files_map(archive_bytes)?;
-        let mut loaded = Vec::new();
-
-        if let Some(index_bytes) = files.get("index.json").cloned() {
-            for (k, v) in &files {
-                if k.starts_with("blobs/sha256/") {
-                    let _ = self.write_blob(v)?;
-                }
-            }
-            let index: Value = serde_json::from_slice(&index_bytes).map_err(|e| e.to_string())?;
-            if let Some(manifests) = index.get("manifests").and_then(Value::as_array) {
-                for m in manifests {
-                    let Some(digest) = m.get("digest").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let ref_str = m
-                        .get("annotations")
-                        .and_then(|a| {
-                            a.get("io.containerd.image.name")
-                                .or_else(|| a.get("org.opencontainers.image.ref.name"))
-                        })
-                        .and_then(Value::as_str);
-                    if let Some(parsed) = ref_str.and_then(|r| ImageReference::parse(r).ok()) {
-                        self.write_ref(&parsed, digest)?;
-                        loaded.push(parsed.display());
-                    }
-                }
-            }
-        }
-
-        if let Some(docker_manifest_bytes) = files.get("manifest.json") {
-            let arr: Value =
-                serde_json::from_slice(docker_manifest_bytes).map_err(|e| e.to_string())?;
-            if let Some(items) = arr.as_array() {
-                for item in items {
-                    let Some(cfg_path) = item.get("Config").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let cfg_clean = cfg_path.trim_start_matches("./").trim_start_matches('/');
-                    let cfg_bytes = files
-                        .get(cfg_clean)
-                        .ok_or_else(|| format!("archive missing config `{cfg_clean}`"))?;
-                    let config_digest = self.write_blob(cfg_bytes)?;
-
-                    let mut layer_descs = Vec::new();
-                    if let Some(layers) = item.get("Layers").and_then(Value::as_array) {
-                        for l in layers {
-                            let Some(lp) = l.as_str() else { continue };
-                            let lp_clean = lp.trim_start_matches("./").trim_start_matches('/');
-                            let lbytes = files
-                                .get(lp_clean)
-                                .ok_or_else(|| format!("archive missing layer `{lp_clean}`"))?;
-                            let ldigest = self.write_blob(lbytes)?;
-                            let media = if matches!(lbytes.get(..2), Some([0x1f, 0x8b])) {
-                                OCI_LAYER_GZIP_MEDIA_TYPE
-                            } else {
-                                OCI_LAYER_TAR_MEDIA_TYPE
-                            };
-                            layer_descs.push(json!({
-                                "mediaType": media,
-                                "digest": ldigest,
-                                "size": lbytes.len(),
-                            }));
-                        }
-                    }
-
-                    let m_bytes =
-                        build_oci_manifest_bytes(&config_digest, cfg_bytes.len(), &layer_descs)?;
-                    let m_digest = self.write_blob(&m_bytes)?;
-
-                    if let Some(tags) = item.get("RepoTags").and_then(Value::as_array) {
-                        for parsed in tags
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .filter_map(|t| ImageReference::parse(t).ok())
-                        {
-                            self.write_ref(&parsed, &m_digest)?;
-                            let disp = parsed.display();
-                            if !loaded.contains(&disp) {
-                                loaded.push(disp);
-                            }
-                        }
-                    }
-                    if loaded.is_empty() {
-                        loaded.push(m_digest);
-                    }
-                }
-            }
-        }
-
-        if loaded.is_empty() {
-            return Err(
-                "archive contains neither OCI `index.json` nor Docker `manifest.json`".to_string(),
-            );
-        }
-        Ok(loaded)
-    }
-
-    /// Pulls a `linux/wasm64` OCI or Docker v2 image using the default [`UreqTransport`].
-    pub fn pull(
-        &self,
-        image_ref: &str,
-        progress: &mut dyn FnMut(&str),
-    ) -> Result<StoredImageInfo, String> {
-        let transport = UreqTransport::new();
-        self.pull_with_transport(image_ref, &transport, progress)
-    }
-
-    /// Pulls a `linux/wasm64` OCI or Docker v2 image over `transport`,
-    /// verifying SHA-256 digests on every manifest, config, and layer blob.
-    pub fn pull_with_transport(
-        &self,
-        image_ref: &str,
-        transport: &dyn RegistryTransport,
-        progress: &mut dyn FnMut(&str),
-    ) -> Result<StoredImageInfo, String> {
-        self.ensure_layout()?;
-        let parsed = ImageReference::parse(image_ref)?;
-        let mut client = RegistryClient::new(&parsed, transport);
-
-        progress(&format!("Pulling {} ...", parsed.display()));
-        let (media_type, body) = client.fetch_manifest(&parsed.tag)?;
-        if parsed.tag.starts_with("sha256:") {
-            verify_digest(&body, &parsed.tag)?;
-        }
-
-        let body_json: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-        let (manifest_digest, manifest_bytes, manifest_doc) =
-            if INDEX_TYPES.contains(&media_type.as_str())
-                || body_json.get("manifests").and_then(Value::as_array).is_some()
-            {
-                let wasm64_digest = select_wasm64_manifest(&body_json).ok_or_else(|| {
-                    format!("`{}` manifest index has no `linux/wasm64` image", parsed.display())
-                })?;
-                let (_, sub_bytes) = client.fetch_manifest(&wasm64_digest)?;
-                verify_digest(&sub_bytes, &wasm64_digest)?;
-                let sub_doc: Value = serde_json::from_slice(&sub_bytes).map_err(|e| e.to_string())?;
-                (wasm64_digest, sub_bytes, sub_doc)
-            } else {
-                (format!("sha256:{}", sha256_hex(&body)), body, body_json)
-            };
-
-        let config_digest = manifest_doc
-            .get("config")
-            .and_then(|c| c.get("digest"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| "manifest missing `config.digest`".to_string())?
-            .to_string();
-
-        let config_bytes = client.fetch_document(&format!("blobs/{config_digest}"), "*/*")?;
-        verify_digest(&config_bytes, &config_digest)?;
-        let config_doc: Value = serde_json::from_slice(&config_bytes).map_err(|e| e.to_string())?;
-        let runtime_cfg = OciRuntimeConfig::from_oci_config_json(&config_doc);
-        runtime_cfg.ensure_wasm64_platform(&parsed.display())?;
-
-        let layers_arr = manifest_doc
-            .get("layers")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "manifest missing `layers` array".to_string())?;
-
-        let mut total_layer_bytes = 0_u64;
-        for (idx, layer) in layers_arr.iter().enumerate() {
-            let l_digest = layer
-                .get("digest")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "layer missing `digest`".to_string())?;
-            let l_size = layer.get("size").and_then(Value::as_u64).unwrap_or(0);
-            total_layer_bytes = total_layer_bytes.saturating_add(l_size);
-
-            let dst = self.blob_path(l_digest)?;
-            let short = parse_sha256_hex(l_digest)?.get(..12).unwrap_or(l_digest);
-            let step = idx.saturating_add(1);
-            let count = layers_arr.len();
-            if dst.is_file() {
-                progress(&format!("  [{step}/{count}] {short}: Already exists"));
-                continue;
-            }
-            progress(&format!("  [{step}/{count}] {short}: Downloading..."));
-            client.download_blob_verified(l_digest, &dst)?;
-        }
-
-        let _ = self.write_blob(&config_bytes)?;
-        let _ = self.write_blob(&manifest_bytes)?;
-        self.write_ref(&parsed, &manifest_digest)?;
-        progress(&format!("Digest: {manifest_digest}"));
-
-        Ok(StoredImageInfo {
-            reference: parsed,
-            manifest_digest,
-            config_digest,
-            total_layer_bytes,
-            layer_count: layers_arr.len(),
-            config: runtime_cfg,
-        })
+        let digest = self
+            .read_ref(&src)
+            .ok_or_else(|| format!("source image not found: {}", src.display()))?;
+        self.write_ref(&dst, &digest)
     }
 
     /// Loads and unpacks all OCI layers in order into a [`BaseImage`] + [`OciRuntimeConfig`].
-    pub fn load(&self, image_or_path: &str) -> Result<(BaseImage, OciRuntimeConfig, Value), String> {
+    /// Each layer is streamed from its blob, its digest checked as it is read; a path to a
+    /// file is a rootfs archive, unpacked the same way.
+    pub fn load(
+        &self,
+        image_or_path: &str,
+    ) -> Result<(BaseImage, OciRuntimeConfig, Value), String> {
+        let mut budget = self.limits.unpack_budget();
         let direct = Path::new(image_or_path);
         if direct.is_file() {
-            let bytes = fs::read(direct).map_err(|e| e.to_string())?;
+            let file = File::open(direct).map_err(|e| format!("open {image_or_path}: {e}"))?;
             let cfg = OciRuntimeConfig::default();
-            let mut base = BaseImage::new();
-            base.env.clone_from(&cfg.env);
-            base.cmd.clone_from(&cfg.cmd);
-            base.workdir.clone_from(&cfg.working_dir);
-            base.apply_layer_bytes_auto(&bytes, "")?;
+            let mut base = base_image_for(&cfg);
+            base.apply_layer(BufReader::new(file), "", &mut budget)?;
             let val = cfg.to_oci_config_value(&[]);
             return Ok((base, cfg, val));
         }
@@ -347,51 +164,67 @@ impl ImageStore {
         let manifest_digest = if parsed.tag.starts_with("sha256:") {
             parsed.tag.clone()
         } else {
-            fs::read_to_string(self.ref_path(&parsed))
-                .map_err(|_| format!("image not found locally: `{}`", parsed.display()))?
-                .trim()
-                .to_string()
+            self.read_ref(&parsed)
+                .ok_or_else(|| format!("image not found locally: `{}`", parsed.display()))?
         };
-
-        let manifest_bytes = fs::read(self.blob_path(&manifest_digest)?)
-            .map_err(|e| format!("read manifest {manifest_digest}: {e}"))?;
-        verify_digest(&manifest_bytes, &manifest_digest)?;
-        let manifest_doc: Value =
-            serde_json::from_slice(&manifest_bytes).map_err(|e| e.to_string())?;
-
-        let config_digest = manifest_doc
-            .get("config")
-            .and_then(|c| c.get("digest"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| "manifest missing config.digest".to_string())?;
-        let config_bytes = fs::read(self.blob_path(config_digest)?)
-            .map_err(|e| format!("read config {config_digest}: {e}"))?;
-        verify_digest(&config_bytes, config_digest)?;
-        let config_doc: Value = serde_json::from_slice(&config_bytes).map_err(|e| e.to_string())?;
+        let manifest_doc = self.read_json(&manifest_digest, "manifest")?;
+        let config_digest = config_digest(&manifest_doc)?;
+        let config_doc = self.read_json(&config_digest, "image config")?;
         let runtime_cfg = OciRuntimeConfig::from_oci_config_json(&config_doc);
         runtime_cfg.ensure_wasm64_platform(&parsed.display())?;
 
-        let mut base = BaseImage::new();
-        base.env.clone_from(&runtime_cfg.env);
-        base.entrypoint.clone_from(&runtime_cfg.entrypoint);
-        base.cmd.clone_from(&runtime_cfg.cmd);
-        base.workdir.clone_from(&runtime_cfg.working_dir);
+        let mut base = base_image_for(&runtime_cfg);
+        for layer in self.manifest_layers(&manifest_doc)? {
+            let path = self.blob_path(&layer.digest)?;
+            let file =
+                File::open(&path).map_err(|e| format!("read layer {}: {e}", layer.digest))?;
+            let mut hashing = HashingReader::new(file);
+            base.apply_layer(BufReader::new(&mut hashing), &layer.media_type, &mut budget)
+                .map_err(|e| format!("layer {}: {e}", layer.digest))?;
+            hashing
+                .finish(&layer.digest)
+                .map_err(|e| format!("layer {}: {e}", layer.digest))?;
+        }
+        Ok((base, runtime_cfg, config_doc))
+    }
 
-        if let Some(layers) = manifest_doc.get("layers").and_then(Value::as_array) {
-            for layer in layers {
-                let l_digest = layer
+    fn read_json(&self, digest: &str, what: &str) -> Result<Value, String> {
+        let bytes = self.read_document(digest, what)?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("{what} {digest}: {e}"))
+    }
+
+    /// The layers a manifest lists, at most [`ImageLimits::max_layers`] of them.
+    pub(crate) fn manifest_layers(&self, manifest: &Value) -> Result<Vec<LayerDesc>, String> {
+        let layers = manifest
+            .get("layers")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "manifest missing `layers` array".to_string())?;
+        if layers.len() > self.limits.max_layers {
+            return Err(format!(
+                "image has {} layers, more than {} (ImageLimits::max_layers)",
+                layers.len(),
+                self.limits.max_layers
+            ));
+        }
+        layers
+            .iter()
+            .map(|layer| {
+                let digest = layer
                     .get("digest")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| "layer missing digest".to_string())?;
-                let media_type = layer.get("mediaType").and_then(Value::as_str).unwrap_or("");
-                let layer_bytes = fs::read(self.blob_path(l_digest)?)
-                    .map_err(|e| format!("read layer {l_digest}: {e}"))?;
-                verify_digest(&layer_bytes, l_digest)?;
-                base.apply_layer_bytes_auto(&layer_bytes, media_type)?;
-            }
-        }
-
-        Ok((base, runtime_cfg, config_doc))
+                    .ok_or_else(|| "layer missing `digest`".to_string())?;
+                parse_sha256_hex(digest)?;
+                Ok(LayerDesc {
+                    digest: digest.to_string(),
+                    media_type: layer
+                        .get("mediaType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    size: layer.get("size").and_then(Value::as_u64),
+                })
+            })
+            .collect()
     }
 
     pub fn list(&self) -> Result<Vec<StoredImageInfo>, String> {
@@ -409,12 +242,14 @@ impl ImageStore {
                     stack.push(p);
                     continue;
                 }
-                let Ok(rel) = p.strip_prefix(&refs_root) else { continue };
+                let Ok(rel) = p.strip_prefix(&refs_root) else {
+                    continue;
+                };
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
                 let Some(reference) = ImageReference::from_refs_rel_path(&rel_str) else {
                     continue;
                 };
-                if let Some(info) = self.read_stored_ref(&p, reference) {
+                if let Some(info) = self.read_stored_ref(reference) {
                     out.push(info);
                 }
             }
@@ -423,10 +258,9 @@ impl ImageStore {
         Ok(out)
     }
 
-    fn read_stored_ref(&self, ref_file: &Path, reference: ImageReference) -> Option<StoredImageInfo> {
-        let m_digest = fs::read_to_string(ref_file).ok()?.trim().to_string();
-        let m_bytes = fs::read(self.blob_path(&m_digest).ok()?).ok()?;
-        let m_doc = serde_json::from_slice::<Value>(&m_bytes).ok()?;
+    fn read_stored_ref(&self, reference: ImageReference) -> Option<StoredImageInfo> {
+        let m_digest = self.read_ref(&reference)?;
+        let m_doc = self.read_json(&m_digest, "manifest").ok()?;
         let c_digest = m_doc
             .get("config")
             .and_then(|c| c.get("digest"))
@@ -434,36 +268,50 @@ impl ImageStore {
             .unwrap_or("")
             .to_string();
         let c_doc = self
-            .blob_path(&c_digest)
-            .ok()
-            .and_then(|cp| fs::read(cp).ok())
-            .and_then(|cb| serde_json::from_slice::<Value>(&cb).ok())
+            .read_json(&c_digest, "image config")
             .unwrap_or(Value::Null);
-        let runtime_cfg = OciRuntimeConfig::from_oci_config_json(&c_doc);
-        let layers_arr = m_doc
+        let layers = m_doc
             .get("layers")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let mut total_bytes = 0_u64;
-        for l in &layers_arr {
-            let sz = l.get("size").and_then(Value::as_u64).unwrap_or_else(|| {
+        let total_layer_bytes = layers.iter().fold(0_u64, |total, l| {
+            let size = l.get("size").and_then(Value::as_u64).unwrap_or_else(|| {
                 l.get("digest")
                     .and_then(Value::as_str)
                     .and_then(|d| self.blob_path(d).ok())
                     .and_then(|lp| fs::metadata(lp).ok())
                     .map_or(0, |meta| meta.len())
             });
-            total_bytes = total_bytes.saturating_add(sz);
-        }
+            total.saturating_add(size)
+        });
         Some(StoredImageInfo {
             reference,
             manifest_digest: m_digest,
             config_digest: c_digest,
-            total_layer_bytes: total_bytes,
-            layer_count: layers_arr.len(),
-            config: runtime_cfg,
+            total_layer_bytes,
+            layer_count: layers.len(),
+            config: OciRuntimeConfig::from_oci_config_json(&c_doc),
         })
     }
 }
 
+/// The digest of a manifest's image configuration.
+pub(crate) fn config_digest(manifest: &Value) -> Result<String, String> {
+    let digest = manifest
+        .get("config")
+        .and_then(|c| c.get("digest"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "manifest missing `config.digest`".to_string())?;
+    parse_sha256_hex(digest)?;
+    Ok(digest.to_string())
+}
+
+fn base_image_for(cfg: &OciRuntimeConfig) -> BaseImage {
+    let mut base = BaseImage::new();
+    base.env.clone_from(&cfg.env);
+    base.entrypoint.clone_from(&cfg.entrypoint);
+    base.cmd.clone_from(&cfg.cmd);
+    base.workdir.clone_from(&cfg.working_dir);
+    base
+}
