@@ -185,7 +185,7 @@ pub(crate) async fn cmd_daemon(
             };
             client.shutdown_daemon().await.map_err(|e| e.to_string())?;
             let deadline = Instant::now()
-                .checked_add(Duration::from_secs(10))
+                .checked_add(Duration::from_secs(15))
                 .unwrap_or_else(Instant::now);
             while is_lock_held(&paths.lock) && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(20)).await;

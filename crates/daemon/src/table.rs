@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{Notify, watch};
@@ -63,6 +63,7 @@ pub struct DaemonState {
     oses: Mutex<OsTable>,
     networks: Mutex<BTreeMap<String, Network>>,
     active_connections: AtomicUsize,
+    shutting_down: AtomicBool,
     pub(crate) activity_notify: Notify,
 }
 
@@ -132,8 +133,19 @@ impl DaemonState {
             oses: Mutex::new(OsTable::default()),
             networks: Mutex::new(BTreeMap::new()),
             active_connections: AtomicUsize::new(0),
+            shutting_down: AtomicBool::new(false),
             activity_notify: Notify::new(),
         })
+    }
+
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.activity_notify.notify_waiters();
     }
 
     #[must_use]
@@ -254,6 +266,12 @@ impl DaemonState {
     }
 
     pub async fn create(&self, spec: CreateSpec) -> Result<OsSummary, DaemonError> {
+        if self.is_shutting_down() {
+            return Err(DaemonError::remote(
+                ErrorCode::Conflict,
+                "daemon is shutting down",
+            ));
+        }
         if let Some(name) = &spec.name {
             validate_os_name(name)?;
             if self.lock_oses().by_name.contains_key(name) {
@@ -316,6 +334,13 @@ impl DaemonState {
         let (done_tx, done_rx) = watch::channel(None);
         let summary = {
             let mut table = self.lock_oses();
+            if self.is_shutting_down() {
+                drop(os);
+                return Err(DaemonError::remote(
+                    ErrorCode::Conflict,
+                    "daemon is shutting down",
+                ));
+            }
             if let Some(name) = &spec.name {
                 if table.by_name.contains_key(name) {
                     return Err(DaemonError::remote(
@@ -349,6 +374,12 @@ impl DaemonState {
     pub async fn start(self: &Arc<Self>, target: &str) -> Result<OsSummary, DaemonError> {
         let (id_num, os, broker, done_tx, rm) = {
             let mut table = self.lock_oses();
+            if self.is_shutting_down() {
+                return Err(DaemonError::remote(
+                    ErrorCode::Conflict,
+                    "daemon is shutting down",
+                ));
+            }
             let id_num = Self::resolve_id(&table, target)?;
             let Some(entry) = table.by_id.get_mut(&id_num) else {
                 return Err(DaemonError::remote(ErrorCode::NotFound, "OS disappeared"));

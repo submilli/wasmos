@@ -223,7 +223,7 @@ Last updated: 2026-12-14. This is the only place status is recorded.
 | M8-06 | `wasmosd` | L | Fable 5.2 | M8-01 | `done` |
 | M8-07 | CLI as a client | M | Opus 5.5 | M8-06 | `done` |
 | M8-08 | Observability | S | Opus 5.5 | M8-06 | `done` |
-| M8-09 | Daemon shutdown | S | Opus 5.5 | M8-06 | `ready` |
+| M8-09 | Daemon shutdown | S | Opus 5.5 | M8-06 | `done` |
 | M8-10 | Security document | S | Fable 5.2 | M8-03 | `ready` |
 | M8-11 | Compilation cache in the daemon | S | Opus 5.5 | M8-01 | `ready` |
 
@@ -1988,6 +1988,10 @@ Repo: K · Depends: M8-06 · Model: Opus 5.5
 Repo: K · Depends: M8-06 · Model: Opus 5.5
 - **Do:** Stop every OS in order on daemon shutdown.
 - **Done when:** a daemon stop leaves no host resource behind.
+- **Outcome (2026-12-14):**
+  - **Ordered teardown & shutdown gate (`crates/daemon/src/shutdown.rs`, `table.rs`, `table_ops.rs`; `docs/arch.md` §13.5):** added `DaemonState::begin_shutdown` / `is_shutting_down` so `create`, `start`, and `create_network` are rejected with `Conflict("daemon is shutting down")` as soon as shutdown starts. `DaemonState::shutdown_all` stops every OS in reverse creation order (newest first): drops unstarted `Created` OSes and notifies their console/waiters immediately, delivers `SIGTERM` (`Os::shutdown(grace)`) to all running OSes in reverse creation order so they share a single `grace` window instead of multiplying it by N, drains any in-flight `Starting` OSes so none can slip through, removes all OS entries and tombstones, and clears all named virtual networks (aborting published host TCP ingress listeners).
+  - **Lock ordering & second signal (`crates/daemon/src/server.rs`, `crates/cli/src/daemon.rs`):** `DaemonServer::serve` now stops accepting new clients and unlinks `wasmosd.sock` first, runs `shutdown_all` to completion while still holding `wasmosd.lock`, escalates immediately to `DaemonState::kill_all_now()` if a second `SIGTERM`/`SIGINT` arrives mid-grace, and releases `wasmosd.lock` only after every OS, published host port, and `Host` memory admission slot is gone. `wasmos daemon stop` therefore returns only once no host resource remains.
+  - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test -p wasmos-daemon --all-targets` (12 passed, including `crates/daemon/tests/daemon_shutdown.rs`: graceful `SIGTERM` bind-mount flush, stubborn OS killed after shared grace window, unstarted OS cleanup, published host TCP port immediately re-bindable after shutdown, socket unlinked and `flock` released, reverse creation order `[os3, os2, os1]`, `Host::oses().is_empty()` and `Host::admitted_memory() == 0`, and post-shutdown `create`/`create_network` refusal); `cargo test -p wasmos-cli --all-targets` (26 passed); all 35 architecture guards.
 
 ### M8-10 · Security sections in `arch.md` `S`
 Repo: K · Depends: M8-03 · Model: Fable 5.2

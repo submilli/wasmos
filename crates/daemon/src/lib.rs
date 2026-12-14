@@ -23,6 +23,7 @@ pub mod paths;
 pub mod protocol;
 mod rootfs;
 pub mod server;
+mod shutdown;
 pub mod spawn;
 pub mod table;
 mod table_ops;

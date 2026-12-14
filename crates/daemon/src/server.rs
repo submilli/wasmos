@@ -171,13 +171,26 @@ impl DaemonServer {
         let exit_reason =
             accept_loop(&listener, &state, &shutdown_notify, cfg.idle_timeout).await;
 
-        // Stop accepting and unlink `wasmosd.sock` BEFORE releasing `wasmosd.lock` so a racing
-        // client never sees a stale socket without a live listener or a locked spawner without a socket.
+        // Stop accepting new clients and unlink `wasmosd.sock` first, then run ordered OS &
+        // network teardown while still holding `wasmosd.lock`. Only release `wasmosd.lock` once
+        // every OS, published port, and Host admission slot is gone (`docs/arch-plan.md` M8-09).
+        state.begin_shutdown();
         drop(listener);
         let _ = fs::remove_file(&cfg.paths.socket);
-        lock.unlock();
 
-        state.shutdown_all(cfg.shutdown_grace).await;
+        let shutdown_fut = state.shutdown_all(cfg.shutdown_grace);
+        tokio::pin!(shutdown_fut);
+        let second_sig = wait_host_termination_signal();
+        tokio::pin!(second_sig);
+        tokio::select! {
+            _ = &mut shutdown_fut => {}
+            () = &mut second_sig => {
+                state.kill_all_now();
+                let _ = shutdown_fut.await;
+            }
+        }
+
+        lock.unlock();
         Ok(exit_reason)
     }
 
@@ -224,6 +237,9 @@ async fn accept_loop(
         let shut = shutdown_notify.notified();
         tokio::pin!(shut);
         shut.as_mut().enable();
+        if state.is_shutting_down() {
+            return ServerExit::ShutdownRequested;
+        }
 
         let act = state.activity_notify().notified();
         tokio::pin!(act);
@@ -287,6 +303,7 @@ async fn handle_connection(
                 }
             }
             Request::ShutdownDaemon => {
+                state.begin_shutdown();
                 let _ = write_json_frame(&mut stream, &Response::Ok).await;
                 shutdown_notify.notify_waiters();
                 return;

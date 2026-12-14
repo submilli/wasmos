@@ -379,6 +379,12 @@ impl DaemonState {
     }
 
     pub fn create_network(&self, name: String) -> Result<(), DaemonError> {
+        if self.is_shutting_down() {
+            return Err(DaemonError::remote(
+                ErrorCode::Conflict,
+                "daemon is shutting down",
+            ));
+        }
         validate_os_name(&name)?;
         let mut nets = self.lock_networks();
         if nets.contains_key(&name) {
@@ -420,20 +426,5 @@ impl DaemonState {
     #[must_use]
     pub fn list_networks(&self) -> Vec<String> {
         self.lock_networks().keys().cloned().collect()
-    }
-
-    /// Stops and removes every OS on daemon shutdown.
-    pub async fn shutdown_all(&self, grace: Duration) {
-        let ids: Vec<String> = self
-            .lock_oses()
-            .by_id
-            .keys()
-            .map(ToString::to_string)
-            .collect();
-        for id in &ids {
-            let _ = self.stop(id, Some(grace)).await;
-            let _ = self.delete(id, true).await;
-        }
-        self.lock_networks().clear();
     }
 }
