@@ -423,3 +423,21 @@ pub fn decode_i64s(bytes: &[u8]) -> Vec<i64> {
         .map(i64::from_le_bytes)
         .collect()
 }
+
+/// [`decode_i64s`] of what programs wrote to a console that is a raw terminal
+/// (`Console { tty: true, raw: true, .. }`). Its line discipline writes each `\n` as `\r\n`
+/// (`ONLCR`), in a binary record too: a value with a byte `0x0a` in it comes out one byte
+/// longer and moves everything after it. Every `\n` of the output follows a `\r` the terminal
+/// added, so taking those out gives back exactly what was written.
+#[must_use]
+pub fn decode_tty_i64s(bytes: &[u8]) -> Vec<i64> {
+    let mut written = Vec::with_capacity(bytes.len());
+    let mut rest = bytes.iter().copied().peekable();
+    while let Some(byte) = rest.next() {
+        if byte == b'\r' && rest.peek() == Some(&b'\n') {
+            continue;
+        }
+        written.push(byte);
+    }
+    decode_i64s(&written)
+}

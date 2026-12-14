@@ -23,8 +23,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use support::{
-    Console, LeakCheck, OsConfig, OsState, VmInputEvent, WinSize, decode_i64s, start_os, strs,
-    test_runtime,
+    Console, LeakCheck, OsConfig, OsState, VmInputEvent, WinSize, decode_i64s, decode_tty_i64s,
+    start_os, strs, test_runtime,
 };
 use wasmos_hostmem::host_rss_bytes;
 use wasmos_vm::{Host, HostConfig, OsOutcome};
@@ -96,7 +96,8 @@ fn run_concurrency_stress(duration: Duration) {
     assert_eq!(out.exit_code, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
     assert!(out.crashes.is_empty(), "unexpected crashes: {:?}", out.crashes);
 
-    let vals = decode_i64s(&out.stdout);
+    // The console is a raw terminal, and a count can have a newline byte in it.
+    let vals = decode_tty_i64s(&out.stdout);
     assert_eq!(vals.len(), 8, "expected 4 worker summary pairs, got {vals:?}");
     let mut summary: Vec<(i64, i64)> = vals
         .as_chunks::<2>()
@@ -140,6 +141,22 @@ fn multi_vcpu_concurrency_stress_fixed_duration() {
         .filter(|&n| n > 0)
         .unwrap_or(20);
     run_concurrency_stress(Duration::from_secs(secs));
+}
+
+/// A worker's count is whatever it got to. One count in about 250 has a byte `0x0a` in it,
+/// which the terminal writes as two bytes, and every record after it then read as another.
+#[test]
+fn a_count_with_a_newline_byte_is_read_back_from_the_terminal() {
+    let records = [0_i64, 0x0a0d_000a, 3, 0x0a, 1, 7, 2, 0x0a00];
+    let mut terminal = Vec::new();
+    for byte in records.iter().flat_map(|value| value.to_le_bytes()) {
+        if byte == b'\n' {
+            terminal.push(b'\r');
+        }
+        terminal.push(byte);
+    }
+    assert_eq!(decode_tty_i64s(&terminal), records);
+    assert_ne!(decode_i64s(&terminal), records);
 }
 
 #[test]
