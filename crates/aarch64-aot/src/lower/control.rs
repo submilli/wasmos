@@ -24,6 +24,9 @@ impl Lower<'_, '_, '_, '_> {
 
     /// Function index for a direct transfer to `target`.
     fn direct_callee(&self, target: u64) -> u32 {
+        if let Some(native) = self.layout.native {
+            return native.enter();
+        }
         match self.prog.and_then(|prog| prog.function_containing(target)) {
             Some(index) => self.layout.first_guest_func.saturating_add(index as u32),
             None => self.layout.unknown_func,

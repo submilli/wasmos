@@ -1,0 +1,265 @@
+//! How a block ends.
+//!
+//! The code has a calling convention of its own. A guest `bl` is the host's `bl` and a
+//! guest `ret` the host's `ret`, so the processor predicts returns as it does for the
+//! program run natively. What a function gives back is two registers:
+//!
+//! - `t0`: the guest address execution goes on at;
+//! - `t1`: zero only if that is the address the caller put in the guest's link register.
+//!
+//! A caller that gets a `t1` that is not zero does not go on: it returns the same `t0` to
+//! its own caller, and so on down to the engine's loop, which enters the code again at that
+//! address (`longjmp`, a goroutine switch). A function knows what its caller expects because
+//! it was in the link register when it was entered: a function that calls keeps that on the
+//! host stack beside the host's return address (it has a **frame**), and one that neither
+//! calls nor writes the link register still has it there.
+//!
+//! So code is of two kinds, and every transfer between them keeps what each relies on: code
+//! with a frame has its record on top of the host stack, code without one has the host's
+//! return address in `x30`.
+
+use wasmos_aarch64::encode::asm;
+
+use super::buffer::Label;
+use super::emit::{Emit, Skip, Stub, Target};
+use crate::decode::{Inst, Op, LR};
+use crate::program::Term;
+
+impl Emit<'_> {
+    pub(super) fn terminator(&mut self, pc: u64, inst: &Inst, term: Term, following: Option<u64>) -> Result<(), Skip> {
+        self.at = pc;
+        match term {
+            Term::Fall { next } => self.fall(next, following),
+            Term::Jump { target } => {
+                self.goto(target);
+                Ok(())
+            }
+            Term::Branch { taken, fall } => {
+                self.branch(inst, taken)?;
+                self.fall(fall, following)
+            }
+            Term::Call { target, ret } => {
+                self.call(inst, target, ret)?;
+                self.fall(ret, following)
+            }
+            Term::Ret => self.ret(inst),
+            Term::IndirectJump => self.indirect_jump(inst),
+            // The first asks the kernel, which compiled code does; the second is `block`'s.
+            Term::Svc { .. } | Term::Trap => Err(Skip),
+        }
+    }
+
+    /// Goes on at `next`: nothing to do if that is the block that follows.
+    pub(super) fn fall(&mut self, next: u64, following: Option<u64>) -> Result<(), Skip> {
+        if following == Some(next) {
+            self.cross(next);
+        } else {
+            self.goto(next);
+        }
+        Ok(())
+    }
+
+    /// Continues at the constant address `target`, in this function or not.
+    pub(super) fn goto(&mut self, target: u64) {
+        let (t0, t1) = (self.regs.t0, self.regs.t1);
+        match (self.target(target), self.f.framed) {
+            (Target::Local(body), _) if self.region_of(target) == self.f.region => self.code.b(body),
+            // Into another region, or out of this one.
+            (Target::Local(body), _) => {
+                self.give_back();
+                self.code.b(self.outer_label(target).unwrap_or(body));
+            }
+            // Code with a frame goes on in this one's: the record says what is true of
+            // whoever returns.
+            (Target::Other { body, framed: true, .. }, true) | (Target::Other { body, framed: false, .. }, false) => {
+                self.give_back();
+                self.code.b(body);
+            }
+            // A tail call, if the link register is what it was on entry. Otherwise what is
+            // jumped to returns here first, and this function's own return says the rest.
+            (Target::Other { body, framed: false, .. }, true) => {
+                let at = self.code.label();
+                self.code.emit(asm::ldr(t1, asm::SP, 8));
+                let link = self.regs.link();
+                self.code.emit(asm::eor_reg(t1, t1, link));
+                self.jump_if_not_zero(t1, at);
+                self.code.emit(asm::ldp(asm::Index::Post, 30, t1, asm::SP, 16));
+                self.give_back();
+                self.code.b(body);
+                self.later(Stub::Nested { at, to: Some(body) });
+            }
+            (Target::Other { entry: Some(entry), .. }, false) => {
+                self.give_back();
+                self.code.b(entry);
+            }
+            (Target::Other { body, .. }, false) => {
+                self.push_record();
+                self.give_back();
+                self.code.b(body);
+            }
+            (Target::Nowhere, _) => {
+                self.mov(t0, target);
+                self.give_back();
+                self.code.b(self.f.leave);
+            }
+        }
+    }
+
+    /// The conditional branch `inst`, to `taken`.
+    fn branch(&mut self, inst: &Inst, taken: u64) -> Result<(), Skip> {
+        let to = match self.target(taken) {
+            Target::Local(body) if self.region_of(taken) == self.f.region => body,
+            _ => {
+                let at = self.code.label();
+                self.later(Stub::Goto { at, target: taken });
+                at
+            }
+        };
+        let t0 = self.regs.t0;
+        // The long form: the condition turned round, over a jump.
+        let past = self.code.label();
+        match inst.op {
+            // `al` and `nv` always hold.
+            Op::Bcond if inst.cond & 0xe == 0xe => self.code.b(to),
+            Op::Bcond if self.f.near => self.code.b_cond(inst.cond, to),
+            Op::Bcond => {
+                self.code.b_cond(inst.cond ^ 1, past);
+                self.code.b(to);
+            }
+            Op::Cbz | Op::Cbnz => {
+                let nonzero = inst.op == Op::Cbnz;
+                let reg = self.read(inst.rd, t0);
+                if self.f.near {
+                    self.code.cbz(nonzero, inst.sf, reg, to);
+                } else {
+                    self.code.cbz(!nonzero, inst.sf, reg, past);
+                    self.code.b(to);
+                }
+            }
+            Op::Tbz | Op::Tbnz => {
+                let nonzero = inst.op == Op::Tbnz;
+                let reg = self.read(inst.rd, t0);
+                if self.f.very_near {
+                    self.code.tbz(nonzero, reg, inst.amount, to);
+                } else {
+                    self.code.tbz(!nonzero, reg, inst.amount, past);
+                    self.code.b(to);
+                }
+            }
+            _ => return Err(Skip),
+        }
+        self.code.bind(past);
+        Ok(())
+    }
+
+    /// `bl` and `blr`. What follows is the block at `ret`, which is where the callee's
+    /// `ret` comes back to when it returns where it was called from.
+    fn call(&mut self, inst: &Inst, target: Option<u64>, ret: u64) -> Result<(), Skip> {
+        let (t0, t1) = (self.regs.t0, self.regs.t1);
+        if !self.f.framed {
+            return Err(Skip);
+        }
+        match target {
+            Some(target) => {
+                self.set(LR, ret, t0);
+                let to = match self.target(target) {
+                    Target::Other { entry: Some(entry), .. } => entry,
+                    // Its own start: the first block's label is past the prologue.
+                    Target::Local(_) if target == self.f.start => self.f.entry,
+                    _ => {
+                        self.mov(t0, target);
+                        self.shared.call_out
+                    }
+                };
+                self.give_back();
+                self.code.bl(to);
+                self.borrow();
+            }
+            None => {
+                let (range, entry, mid, back) = (self.code.label(), self.code.label(), self.code.label(), self.code.label());
+                // The address first: it may be in the link register.
+                let callee = self.read(inst.rn, t0);
+                self.sub_const(t0, callee, self.base, t1);
+                self.set(LR, ret, t1);
+                self.lookup(range, entry).ok_or(Skip)?;
+                self.jump_if_bit0(mid);
+                self.code.emit(asm::add_reg(t0, t1, t0));
+                self.give_back();
+                self.code.emit(asm::blr(t0));
+                self.borrow();
+                self.code.bind(back);
+                self.later(Stub::CallMiss { range, entry, back });
+                self.later(Stub::CallMid { at: mid, back });
+            }
+        }
+        self.jump_if_not_zero(t1, self.f.exit);
+        Ok(())
+    }
+
+    /// `tbnz t0, #0`, wherever `to` is in the function.
+    fn jump_if_bit0(&mut self, to: Label) {
+        let t0 = self.regs.t0;
+        if self.f.very_near {
+            self.code.tbz(true, t0, 0, to);
+        } else {
+            let past = self.code.label();
+            self.code.tbz(false, t0, 0, past);
+            self.code.b(to);
+            self.code.bind(past);
+        }
+    }
+
+    /// `ret`: the address without its low bits, as compiled code returns it
+    /// (`lower::control`), and whether it is what the caller expects.
+    fn ret(&mut self, inst: &Inst) -> Result<(), Skip> {
+        let (t0, t1) = (self.regs.t0, self.regs.t1);
+        let to = self.read(inst.rn, t0);
+        self.code.emit(asm::and_imm(t0, to, !3).ok_or(Skip)?);
+        if self.f.framed {
+            self.code.emit(asm::ldp(asm::Index::Post, 30, t1, asm::SP, 16));
+        } else {
+            // Without a frame the link register is still what the caller put there.
+            let link = self.regs.link();
+            self.code.emit(asm::mov_reg(t1, link));
+        }
+        self.code.emit(asm::eor_reg(t1, t1, t0));
+        self.give_back();
+        self.code.emit(asm::RET);
+        Ok(())
+    }
+
+    /// `br`: a jump table, a computed `goto`, or a tail call through a pointer.
+    fn indirect_jump(&mut self, inst: &Inst) -> Result<(), Skip> {
+        let (t0, t1) = (self.regs.t0, self.regs.t1);
+        let (range, entry, mid) = (self.code.label(), self.code.label(), self.code.label());
+        let to = self.read(inst.rn, t0);
+        self.sub_const(t0, to, self.base, t1);
+        self.lookup(range, entry).ok_or(Skip)?;
+        self.later(Stub::JumpMiss { range, entry });
+        self.jump_if_bit0(mid);
+        self.code.emit(asm::add_reg(t0, t1, t0));
+        if self.f.framed {
+            // Where a function starts, or code without a frame: a tail call, as in `goto`.
+            let at = self.code.label();
+            self.code.emit(asm::ldr(t1, asm::SP, 8));
+            let link = self.regs.link();
+            self.code.emit(asm::eor_reg(t1, t1, link));
+            self.jump_if_not_zero(t1, at);
+            self.code.emit(asm::ldp(asm::Index::Post, 30, t1, asm::SP, 16));
+            self.give_back();
+            self.code.emit(asm::br(t0));
+            self.later(Stub::Nested { at, to: None });
+            // Code with a frame: this one's.
+            self.code.bind(mid);
+            self.code.emit(asm::add_reg(t0, t1, t0));
+            self.code.emit(asm::sub_imm(t0, t0, 1, false));
+            self.give_back();
+            self.code.emit(asm::br(t0));
+        } else {
+            self.give_back();
+            self.code.emit(asm::br(t0));
+            self.later(Stub::JumpMid { at: mid });
+        }
+        Ok(())
+    }
+}

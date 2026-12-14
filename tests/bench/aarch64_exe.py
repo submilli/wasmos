@@ -16,6 +16,9 @@ and the tier of regions (§8.16). Four programs, in `tests/bench/aarch64/` (see 
 - `jit.c`: generated code. What a region costs to translate and to publish, and what an
   instruction and a call cost interpreted, translated and native.
 
+On an arm64 host every AArch64 program is also run as machine code made of its own
+instructions (`WASMOS_A64_NATIVE=1`, §8.17): the columns "own code".
+
 Native is the same ELF file where the host can run it (Linux on arm64) and the source built
 with `--cc` and `--go` elsewhere, which cannot run the generated-code program. Every number
 is the best of `--runs`, except the vectorised build's `compute` under the translator, which
@@ -52,6 +55,11 @@ CALLS = {"fib": 126491971, "indirect": 160000000, "go-fib": 126491971, "go-iface
 # Counts for the generated-code program with the tier off: the interpreter is slower.
 INTERPRETED = {"steady": "20000000", "branches": "1000000"}
 TIER_ENV = "WASMOS_RV64_TIER"
+OWN_ENV = "WASMOS_A64_NATIVE"
+
+
+def host_is_arm64() -> bool:
+    return platform.machine() in ("aarch64", "arm64")
 
 
 def same_elf_runs() -> bool:
@@ -113,6 +121,12 @@ class Bench:
     def in_guest(self, column: str, binary: str, *args: str, tier: bool = True) -> None:
         self.run(column, self.guest + [f"/bin/{binary}", *args], None if tier else {TIER_ENV: "off"})
 
+    def in_guest_as_own_code(self, column: str, binary: str, *args: str) -> None:
+        """The same with the executable's code built from its own instructions, on a host
+        that runs them."""
+        if host_is_arm64():
+            self.run(column, self.guest + [f"/bin/{binary}", *args], {OWN_ENV: "1"})
+
 
 def native_commands(work: Path, cc: str | None, go: str | None, go_elf: Path | None) -> dict[str, list[str]]:
     """How to run each program on the processor: the ELF file itself, or a build of its source."""
@@ -152,12 +166,15 @@ def measure(bench: Bench, native: dict[str, list[str]], runs: int, has_go: bool)
     binaries = ["bench.elf", "bench-novec.elf", "extra.elf", "jit.elf", "bench.wasm", "bench-novec.wasm"]
     for binary in binaries + ["gobench"] * has_go:
         run_measured(bench.guest + [f"/bin/{binary}"])
+        bench.in_guest_as_own_code("warm", binary)
     bench.in_guest("a64", "bench.elf", "compute")
     for _ in range(runs):
         for mode in ("compute", "calls", "threads"):
             bench.in_guest("wasm64", "bench.wasm", mode)
             bench.in_guest("wasm64-novec", "bench-novec.wasm", mode)
             bench.in_guest("a64-novec", "bench-novec.elf", mode)
+            bench.in_guest_as_own_code("own-novec", "bench-novec.elf", mode)
+            bench.in_guest_as_own_code("own", "bench.elf", mode)
             if mode != "compute":
                 bench.in_guest("a64", "bench.elf", mode)
             for column, name in (("native", "bench"), ("native-novec", "bench-novec")):
@@ -165,10 +182,12 @@ def measure(bench: Bench, native: dict[str, list[str]], runs: int, has_go: bool)
                     bench.run(column, native[name] + [mode])
         for mode in ("simd", "dispatch"):
             bench.in_guest("a64", "extra.elf", mode)
+            bench.in_guest_as_own_code("own", "extra.elf", mode)
             if "extra" in native:
                 bench.run("native", native["extra"] + [mode])
         for mode in ("calls", "runtime", "library") if has_go else ():
             bench.in_guest("a64", "gobench", mode)
+            bench.in_guest_as_own_code("own", "gobench", mode)
             if "gobench" in native:
                 bench.run("native", native["gobench"] + [mode], {"GOMAXPROCS": "1"})
         bench.in_guest("tier", "jit.elf", "publish")
@@ -263,6 +282,14 @@ def report(result: dict) -> str:
         lines += ["**Go**, ms; native on one processor, which is what a guest has", ""]
         lines += table(["case", "native", "aarch64", "aarch64 / native"], [
             [c, ms(get("native", c)), ms(get("a64", c)), ratio(get("a64", c), get("native", c))] for c in go_cases])
+
+    if best.get("own"):
+        lines += ["**The executable's own instructions as its code** (`WASMOS_A64_NATIVE=1`, `docs/arch.md` §8.17), ms", ""]
+        rows = [(f"{c}, not vectorised", "native-novec", "a64-novec", "own-novec", c) for c in c_cases]
+        rows += [(c, "native", "a64", "own", c) for c in c_cases[:3] + extra + go_cases]
+        lines += table(["case", "native", "compiled", "own code", "compiled / own code", "own code / native"], [
+            [label, ms(get(native, c)), ms(get(compiled, c)), ms(get(own, c)), ratio(get(compiled, c), get(own, c)),
+             ratio(get(own, c), get(native, c))] for label, native, compiled, own, c in rows])
 
     lines += ["**Generated code: a region**, µs each, by the instructions of the loop it was made from", ""]
     sizes = sorted(int(c.split("-")[1]) for c in best.get("tier", {}) if c.startswith("publish-"))

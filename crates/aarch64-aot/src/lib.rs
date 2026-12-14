@@ -23,6 +23,8 @@ mod flow;
 mod jumptable;
 mod loops;
 mod lower;
+mod machine;
+pub mod native;
 mod program;
 pub mod link;
 pub mod region;
@@ -31,7 +33,7 @@ mod tables;
 // The instruction set is defined once, for this translator and for the reference executor.
 use wasmos_aarch64::decode;
 
-pub use compile::{translate, translate_object, Translation, FINGERPRINT};
+pub use compile::{native_code, translate, translate_object, translate_with, Options, Translation, FINGERPRINT};
 pub use elf::{object_layout, Kind, Load, ObjectLayout};
 pub use envelope::TARGET_HEADER;
 pub use tables::{DIRECTORY_BYTES, DIRECTORY_SHIFT};

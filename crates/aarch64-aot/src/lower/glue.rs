@@ -255,6 +255,16 @@ pub fn enter_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRe
     cx.builder.switch_to_block(leave);
     cx.return_(&[]);
     cx.builder.switch_to_block(step);
+    // Native code checks for preemption and signals where it can go round without end,
+    // and coming back here is one such way that it does not see.
+    let pc = match layout.native {
+        Some(native) => {
+            let polled = cx.call(native.compiled(crate::native::Helper::Poll), &[pc])?;
+            let Some(&pc) = polled.as_ref().and_then(|results| results.first()) else { return Ok(()) };
+            pc
+        }
+        None => pc,
+    };
     let results = indirect::call_at(cx, layout, None, pc)?;
     if let Some(&next) = results.as_ref().and_then(|results| results.first()) {
         cx.builder.def_var(pc_var, next);
@@ -270,5 +280,24 @@ pub fn unknown_function(cx: &mut ForeignCx<'_, '_, '_>) -> WasmResult<()> {
         cx.global_set(Layout::PC, pc)?;
     }
     cx.trap_unreachable();
+    Ok(())
+}
+
+/// With native code: what that code calls where compiled code has the engine's preemption
+/// check, with the address it is at. The check is this function's own, at its entry, and
+/// what it finds is a signal to deliver (`signal`): then the address that comes back is the
+/// handler's.
+pub fn poll_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+    let Some(&pc) = cx.params().first() else {
+        cx.trap_unreachable();
+        return Ok(());
+    };
+    cx.return_(&[pc]);
+    if let Some(poll) = cx.entry_poll() {
+        cx.builder.set_cold_block(poll);
+        cx.builder.switch_to_block(poll);
+        cx.return_call(layout.signals.deliver_func, &[pc])?;
+    }
+    cx.builder.seal_all_blocks();
     Ok(())
 }

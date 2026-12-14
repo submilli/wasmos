@@ -14,6 +14,8 @@
 //! - [`simd`] is the Advanced SIMD unit. Translated code executes the SIMD instructions it
 //!   does not compile itself with it too, so the two ways of running them cannot differ.
 //! - [`fp`] is the floating-point model both follow.
+//! - [`encode`] writes instruction words, for code that is built from a program's own
+//!   instructions (`docs/arch.md` §8.17), and checks each against the decoder.
 //!
 //! No dependencies, and nothing here knows about the engine or the kernel.
 
@@ -22,6 +24,7 @@
 mod bus;
 mod cpu;
 pub mod decode;
+pub mod encode;
 pub mod fp;
 mod interp;
 pub mod simd;

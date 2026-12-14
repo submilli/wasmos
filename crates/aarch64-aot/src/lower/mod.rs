@@ -36,8 +36,9 @@ mod syscall;
 mod system;
 mod thread;
 
-pub use glue::{enter_function, start_function, unknown_function};
-pub use indirect::{arrive_function, route_function};
+pub use fault::fault_function;
+pub use glue::{enter_function, poll_function, start_function, unknown_function};
+pub use indirect::{arrive_function, fallback_function, route_function};
 pub use region::region_function;
 pub use slow::on_executor;
 pub use signal::{deliver_function, sigreturn_function};
@@ -149,6 +150,9 @@ pub struct Layout {
     /// `__a64_state() -> address`: maps the page the registers of such an instruction travel
     /// in (`slow`).
     pub state_func: u32,
+    /// The functions of the module's native code (`crate::native`), if it has that: every
+    /// transfer between functions then goes there, and compiled code runs what it leaves.
+    pub native: Option<crate::native::Funcs>,
 }
 
 impl Layout {

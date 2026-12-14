@@ -1,0 +1,147 @@
+//! Machine code for an arm64 host, built from the guest's own instructions
+//! (`docs/arch.md` §8.17).
+//!
+//! The guest's code becomes one body of machine code for the whole module, with a calling
+//! convention of its own: a guest register is in a host register or in the frame
+//! ([`Regs`]), a call is the host's `bl` and a return its `ret`. Nothing in it knows the
+//! engine. What does is in [`thunk`]: the function the engine calls to enter the code, and
+//! the ones the code calls to reach what was compiled by Cranelift.
+//!
+//! Everything here turns bytes into bytes, on any host.
+
+mod branch;
+mod buffer;
+mod cold;
+mod emit;
+mod funcs;
+mod inst;
+mod lend;
+mod memory;
+mod plan;
+mod table;
+pub mod thunk;
+mod value;
+pub mod verify;
+mod weigh;
+mod window;
+
+pub use buffer::{Blob, Callee, Helper, Trap};
+pub use funcs::{Funcs, Role};
+pub use plan::{Home, Loan, Regs};
+
+use crate::elf::Kind;
+use crate::program::Program;
+
+/// What the code is built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Host {
+    /// log2 of the bytes of a process's address space, which is the engine's reservation
+    /// for a linear memory.
+    pub address_bits: u32,
+}
+
+impl Host {
+    /// The addresses of an address space, as a mask.
+    #[must_use]
+    pub fn space(self) -> u64 {
+        1_u64.checked_shl(self.address_bits).map_or(u64::MAX, |size| size.wrapping_sub(1))
+    }
+}
+
+/// The guest's code as machine code, and where its registers are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Native {
+    pub regs: Regs,
+    pub blob: Blob,
+    pub host: Host,
+    pub stats: Stats,
+}
+
+/// How much of a program its code was built from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub functions: u32,
+    /// Functions that keep a record on the host stack.
+    pub framed: u32,
+    pub blocks: u32,
+    /// Blocks left to compiled code.
+    pub skipped: u32,
+    /// Loops that have registers in other places than the program has them.
+    pub borrowing: u32,
+}
+
+/// The null page: no address in it is ever mapped (`docs/abi.md` §18.6).
+pub const NULL_PAGE: u64 = wasmos_abi::PAGE_SIZE;
+/// The same in units of 4 KiB, which is what an instruction adds and subtracts it in.
+/// What the code starts at a multiple of: the largest page a host has, so that the code
+/// knows where its own pages may end (`window`), and its table is found by a page address.
+pub(crate) const CODE_ALIGNMENT: u32 = 1 << 16;
+pub(crate) const NULL_PAGES: u16 = (NULL_PAGE >> 12) as u16;
+
+/// The frame: 8-byte slots below the host's frame pointer, which the function that enters
+/// the code sets up and every function of the code shares.
+pub mod slot {
+    use super::plan::IN_FRAME;
+
+    /// The engine's context of the instance.
+    pub const VMCTX: u8 = 0;
+    /// Where the engine's epoch counter is.
+    pub const EPOCH: u8 = 1;
+    /// The epoch at which the code asks to be preempted.
+    pub const DEADLINE: u8 = 2;
+    /// The lowest the host stack may go.
+    pub const LIMIT: u8 = 3;
+    /// The guest's `TPIDR_EL0`, `FPCR` and `FPSR`.
+    pub const TPIDR: u8 = 4;
+    pub const FPCR: u8 = 5;
+    pub const FPSR: u8 = 6;
+    /// What a thunk was called with, and what it returns.
+    pub const ARG: u8 = 7;
+    /// The address of a fault.
+    pub const ADDR: u8 = 8;
+    /// The value of [`Regs::mem`](super::Regs).
+    pub const MEM: u8 = 9;
+    /// The host's `FPCR`, to put back.
+    pub const HOST_FPCR: u8 = 10;
+    /// The first of the guest registers that live in the frame.
+    pub const GUEST: u8 = 11;
+    /// As many again for the registers that lend theirs to a function (`Regs::lend`), and
+    /// one to keep the frame a multiple of sixteen bytes.
+    pub const COUNT: u8 = GUEST + IN_FRAME * 2 + 1;
+
+    /// The offset of a slot from the frame pointer.
+    #[must_use]
+    pub const fn offset(slot: u8) -> i16 {
+        (slot as i16).saturating_add(1).saturating_mul(-8)
+    }
+
+    const _: () = assert!(offset(COUNT - 1) >= -256);
+}
+
+/// The most text a module's table is made for: 256 MiB.
+const MAX_TEXT_WORDS: u64 = 1 << 26;
+
+/// Builds the code for `program`. For a program it cannot be built for, the code is
+/// nothing but the way to compiled code, which then runs everything.
+#[must_use]
+pub fn build(program: &Program, host: Host) -> Native {
+    built(program, host).unwrap_or_else(|| Native { regs: Regs::assign(&[0; 31]), blob: table::nothing(), host, stats: Stats::default() })
+}
+
+fn built(program: &Program, host: Host) -> Option<Native> {
+    if program.image.kind != Kind::Executable || !(32..=47).contains(&host.address_bits) {
+        return None;
+    }
+    let (start, end) = program.image.text_span();
+    // A table entry for every instruction from the page the text starts in.
+    let base = start & !0xfff;
+    let words = end.checked_sub(base)? / 4;
+    if words == 0 || words > MAX_TEXT_WORDS || end >= 1 << host.address_bits {
+        return None;
+    }
+    let native = emit::Emit::run(program, host, base, words)?;
+    // What is not accepted does not run: compiled code does.
+    let owned = verify::Owned { mem: native.regs.mem, stack: native.regs.stack(), t0: native.regs.t0, t1: native.regs.t1 };
+    verify::verify(&native.blob, owned, host).ok()?;
+    Some(native)
+}

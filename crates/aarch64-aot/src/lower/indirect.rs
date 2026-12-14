@@ -58,6 +58,9 @@ pub(super) fn call_at(
     bias: Option<Value>,
     pc: Value,
 ) -> WasmResult<Option<ForeignRets>> {
+    if let Some(native) = layout.native {
+        return cx.call(native.enter(), &[pc]);
+    }
     match (layout.tables.as_slice(), layout.directory) {
         (&[span], None) => {
             let slot = slot(cx, span, bias, pc);
@@ -90,6 +93,9 @@ pub(super) fn call_at(
 
 /// The tail-call form of [`call_at`]. Ends the block.
 pub(super) fn jump_at(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, bias: Option<Value>, pc: Value) -> WasmResult<()> {
+    if let Some(native) = layout.native {
+        return cx.return_call(native.enter(), &[pc]);
+    }
     match (layout.tables.as_slice(), layout.directory) {
         (&[span], None) => {
             let slot = slot(cx, span, bias, pc);
@@ -130,6 +136,30 @@ fn own_tables(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, bias: Option<Valu
 /// the directory holds for the module's code, and what a module with more than one table
 /// and no directory calls where one with a single table uses the table directly.
 pub fn arrive_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+    match layout.native {
+        Some(native) => to_native(cx, native),
+        None => arrive(cx, layout),
+    }
+}
+
+/// With native code: the address is looked up there first, and comes back to
+/// [`fallback_function`] if that code has nothing for it.
+fn to_native(cx: &mut ForeignCx<'_, '_, '_>, native: crate::native::Funcs) -> WasmResult<()> {
+    match cx.params().first() {
+        Some(&pc) => cx.return_call(native.enter(), &[pc])?,
+        None => cx.trap_unreachable(),
+    }
+    cx.builder.seal_all_blocks();
+    Ok(())
+}
+
+/// What the native code calls for an address it has no code for, or code it leaves to the
+/// compiled function: what `__a64_route` is in a module without native code.
+pub fn fallback_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+    route(cx, layout)
+}
+
+fn arrive(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
     let Some(&pc) = cx.params().first() else {
         cx.trap_unreachable();
         return Ok(());
@@ -154,8 +184,15 @@ pub fn arrive_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmR
 /// or, through the directory, another module's. An address the directory has no module for
 /// traps, as a call of an empty table slot does.
 pub fn route_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+    match layout.native {
+        Some(native) => to_native(cx, native),
+        None => route(cx, layout),
+    }
+}
+
+fn route(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
     let Some(directory) = layout.directory else {
-        return arrive_function(cx, layout);
+        return arrive(cx, layout);
     };
     let Some(&pc) = cx.params().first() else {
         cx.trap_unreachable();

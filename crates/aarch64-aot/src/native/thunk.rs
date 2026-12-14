@@ -1,0 +1,289 @@
+//! Between the engine and the guest's code.
+//!
+//! The guest's code keeps the thread's registers in host registers, and compiled code keeps
+//! them in the module's globals. A thunk is where they change places:
+//!
+//! - [`enter`] is a function of the module like any other, `(address) -> address`: it
+//!   loads the registers, runs the guest's code from the address, and stores them.
+//! - [`helper`] is what the guest's code calls for something only compiled code does. It
+//!   stores the registers, calls the function, and loads them again: whatever the function
+//!   did to the thread (a system call, a signal's frame) is what the code goes on with.
+//!
+//! [`enter`] also makes the frame the guest's code runs in (`slot`), and both keep the
+//! host's frame pointer on it, so that the engine walks the stack past the guest's code.
+//! While the guest's code runs, `FPCR` holds what the model of floating point assumes
+//! (`wasmos_aarch64::fp`): default NaNs and nothing else.
+
+use wasmos_aarch64::decode::sysreg::SysReg;
+use wasmos_aarch64::encode::{asm, mov_imm};
+
+use super::buffer::{Blob, Callee, Code, Helper, Label, Trap};
+use super::plan::{Home, Regs};
+use super::{slot, Host, NULL_PAGES};
+use crate::decode::SP;
+use crate::lower::Layout;
+
+/// Where the engine keeps what the thunks use: offsets in bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vm {
+    /// From the context to each global of the register file, by its index in the module.
+    pub globals: Vec<u32>,
+    /// From the context to the address of the memory's definition, and from there to the
+    /// address of its bytes.
+    pub memory: u32,
+    pub memory_base: u32,
+    /// From the context to the address of the store's part, and to that of the epoch.
+    pub store: u32,
+    pub epoch: u32,
+    /// In the store's part.
+    pub deadline: u32,
+    pub stack_limit: u32,
+}
+
+/// `FPCR.DN`.
+const DEFAULT_NAN: u16 = 1 << (25 - 16);
+/// The engine's convention: the context, the caller's, the arguments; one result.
+const VMCTX: u8 = 2;
+const CALLER: u8 = 3;
+const ARG: u8 = 4;
+const ARG2: u8 = 5;
+const RESULT: u8 = 2;
+/// Free on entry in that convention.
+const SCRATCH: [u8; 3] = [9, 10, 11];
+/// The registers a callee keeps: `x19`..`x28` and the low halves of `v8`..`v15`.
+const SAVED: i16 = 10 * 8 + 8 * 8;
+const FRAME: u16 = slot::COUNT as u16 * 8 + SAVED as u16;
+const _: () = assert!(FRAME.is_multiple_of(16));
+
+struct Thunk<'a> {
+    code: Code,
+    regs: &'a Regs,
+    vm: &'a Vm,
+    /// The addresses of an address space, as a mask, and how many bits they have.
+    space: u64,
+    bits: u8,
+}
+
+impl<'a> Thunk<'a> {
+    fn new(regs: &'a Regs, vm: &'a Vm, host: Host) -> Self {
+        Self { code: Code::default(), regs, vm, space: host.space(), bits: host.address_bits as u8 }
+    }
+}
+
+impl Thunk<'_> {
+    /// `rt` = the 64 bits at `base + offset`. `base` may be `rt`.
+    fn load(&mut self, rt: u8, base: u8, offset: u32) -> Option<()> {
+        self.code.emit(asm::ldr(rt, base, small(offset)?));
+        Some(())
+    }
+
+    fn slot_load(&mut self, rt: u8, slot: u8) {
+        self.code.emit(asm::ldur(rt, 29, slot::offset(slot)));
+    }
+
+    fn slot_store(&mut self, rt: u8, slot: u8) {
+        self.code.emit(asm::stur(rt, 29, slot::offset(slot)));
+    }
+
+    /// `x30` = the address of the register file's first global, which the others are
+    /// counted from.
+    fn globals(&mut self) -> Option<u32> {
+        let first = *self.vm.globals.get(Layout::FIRST_DEFINED_GLOBAL as usize)?;
+        self.slot_load(30, slot::VMCTX);
+        self.code.emit_all(mov_imm(self.regs.t0, u64::from(first)).as_slice());
+        self.code.emit(asm::add_reg(30, 30, self.regs.t0));
+        Some(first)
+    }
+
+    /// The offset of global `index` from the first, for an access of `bytes`.
+    fn global(&self, first: u32, index: u32, bytes: u32) -> Option<u16> {
+        let offset = self.vm.globals.get(index as usize)?.checked_sub(first)?;
+        (offset.is_multiple_of(bytes)).then_some(small(offset)?)
+    }
+
+    /// The thread's registers, from the globals to where the guest's code has them.
+    /// Uses `x30`. With `tested`, a stack pointer that is no address of the process goes
+    /// there; without, it was tested before.
+    fn load_registers(&mut self, tested: Option<Label>) -> Option<()> {
+        let (t0, mem) = (self.regs.t0, self.regs.mem);
+        // What the engine wants the code to stop at may have moved.
+        self.slot_load(t0, slot::VMCTX);
+        self.load(t0, t0, self.vm.store)?;
+        self.load(t0, t0, self.vm.deadline)?;
+        self.slot_store(t0, slot::DEADLINE);
+        let first = self.globals()?;
+        self.code.emit(asm::ldr(t0, 30, self.global(first, Layout::NZCV, 8)?));
+        self.code.emit(asm::msr(SysReg::NZCV, t0));
+        for (global, slot) in [(Layout::FPCR, slot::FPCR), (Layout::FPSR, slot::FPSR), (Layout::TPIDR, slot::TPIDR)] {
+            self.code.emit(asm::ldr(t0, 30, self.global(first, global, 8)?));
+            self.slot_store(t0, slot);
+        }
+        self.code.emit(asm::movz(t0, DEFAULT_NAN, 1));
+        self.code.emit(asm::msr(SysReg::FPCR, t0));
+        for reg in 0..32_u8 {
+            self.code.emit(asm::ldr_q(reg, 30, self.global(first, Layout::v_global(reg), 16)?));
+        }
+        self.slot_load(mem, slot::MEM);
+        for reg in (0..31).chain([SP]) {
+            let offset = self.global(first, Layout::x_global(reg), 8)?;
+            match self.regs.home(reg) {
+                Home::Reg(host) => self.code.emit(asm::ldr(host, 30, offset)),
+                Home::Frame(n) => {
+                    self.code.emit(asm::ldr(t0, 30, offset));
+                    self.slot_store(t0, slot::GUEST.checked_add(n)?);
+                }
+                // As the code keeps it (`value`): the address of the memory and its
+                // null page, plus the stack pointer less the null page, cut to the size
+                // of the address space.
+                Home::Stack(host) => {
+                    self.code.emit(asm::ldr(t0, 30, offset));
+                    self.code.emit(asm::sub_imm(t0, t0, NULL_PAGES, true));
+                    if let Some(tested) = tested {
+                        self.code.emit(asm::lsr(self.regs.t1, t0, self.bits));
+                        self.code.cbz(true, true, self.regs.t1, tested);
+                    }
+                    self.code.emit(asm::and_imm(host, t0, self.space)?);
+                    self.code.emit(asm::add_reg(host, mem, host));
+                    self.code.emit(asm::add_imm(host, host, NULL_PAGES, true));
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// The other way. Uses `x30` and the code's two registers.
+    fn store_registers(&mut self) -> Option<()> {
+        let t0 = self.regs.t0;
+        let first = self.globals()?;
+        self.code.emit(asm::mrs(t0, SysReg::NZCV));
+        self.code.emit(asm::str(t0, 30, self.global(first, Layout::NZCV, 8)?));
+        for (global, slot) in [(Layout::FPCR, slot::FPCR), (Layout::FPSR, slot::FPSR), (Layout::TPIDR, slot::TPIDR)] {
+            self.slot_load(t0, slot);
+            self.code.emit(asm::str(t0, 30, self.global(first, global, 8)?));
+        }
+        for reg in 0..32_u8 {
+            self.code.emit(asm::str_q(reg, 30, self.global(first, Layout::v_global(reg), 16)?));
+        }
+        for reg in (0..31).chain([SP]) {
+            let offset = self.global(first, Layout::x_global(reg), 8)?;
+            match self.regs.home(reg) {
+                Home::Reg(host) => self.code.emit(asm::str(host, 30, offset)),
+                Home::Frame(n) => {
+                    self.slot_load(t0, slot::GUEST.checked_add(n)?);
+                    self.code.emit(asm::str(t0, 30, offset));
+                }
+                Home::Stack(host) => {
+                    self.code.emit(asm::sub_reg(t0, host, self.regs.mem));
+                    self.code.emit(asm::str(t0, 30, offset));
+                }
+            }
+        }
+        // The host's own code runs next.
+        self.slot_load(t0, slot::HOST_FPCR);
+        self.code.emit(asm::msr(SysReg::FPCR, t0));
+        Some(())
+    }
+
+    /// The registers the engine's convention has a callee keep, to or from the bottom of
+    /// the frame.
+    fn callee_saved(&mut self, save: bool) {
+        for pair in 0..5_u8 {
+            let (first, offset) = (pair.saturating_mul(2).saturating_add(19), i16::from(pair).saturating_mul(16));
+            let pair = if save { asm::stp } else { asm::ldp };
+            self.code.emit(pair(asm::Index::Offset, first, first.saturating_add(1), asm::SP, offset));
+        }
+        for pair in 0..4_u8 {
+            let (first, offset) = (pair.saturating_mul(2).saturating_add(8), i16::from(pair).saturating_mul(16).saturating_add(80));
+            let pair = if save { asm::stp_d } else { asm::ldp_d };
+            self.code.emit(pair(asm::Index::Offset, first, first.saturating_add(1), asm::SP, offset));
+        }
+    }
+}
+
+/// An offset an instruction holds.
+fn small(offset: u32) -> Option<u16> {
+    u16::try_from(offset).ok().filter(|&offset| offset < 0x7ff8)
+}
+
+/// The function that runs the guest's code from an address until it returns one.
+#[must_use]
+pub fn enter(regs: &Regs, vm: &Vm, host: Host) -> Option<Blob> {
+    let mut thunk = Thunk::new(regs, vm, host);
+    let [limit, store, other] = SCRATCH;
+    let (overflow, compiled) = (thunk.code.label(), thunk.code.label());
+    // The guest's code has the stack pointer as an address of the memory. With one that
+    // is none, compiled code runs instead, which has it as a number.
+    let stack = *vm.globals.get(Layout::x_global(SP) as usize)?;
+    thunk.code.emit_all(mov_imm(other, u64::from(stack)).as_slice());
+    thunk.code.emit(asm::add_reg(other, VMCTX, other));
+    thunk.load(other, other, 0)?;
+    thunk.code.emit(asm::sub_imm(other, other, NULL_PAGES, true));
+    thunk.code.emit(asm::lsr(other, other, thunk.bits));
+    thunk.code.cbz(true, true, other, compiled);
+    thunk.code.emit(asm::stp(asm::Index::Pre, 29, 30, asm::SP, -16));
+    thunk.code.emit(asm::add_imm(29, asm::SP, 0, false));
+    thunk.code.emit(asm::sub_imm(asm::SP, asm::SP, FRAME, false));
+    thunk.load(store, VMCTX, vm.store)?;
+    thunk.load(limit, store, vm.stack_limit)?;
+    thunk.code.emit(asm::sub_ext(other, asm::SP, limit, 3, 0));
+    thunk.code.tbz(true, other, 63, overflow);
+    thunk.callee_saved(true);
+    thunk.slot_store(VMCTX, slot::VMCTX);
+    thunk.slot_store(limit, slot::LIMIT);
+    thunk.slot_store(ARG, slot::ARG);
+    thunk.load(other, VMCTX, vm.epoch)?;
+    thunk.slot_store(other, slot::EPOCH);
+    // The memory never moves, so where it is can be kept.
+    thunk.load(other, VMCTX, vm.memory)?;
+    thunk.load(other, other, vm.memory_base)?;
+    thunk.slot_store(other, slot::MEM);
+    thunk.code.emit(asm::mrs(other, SysReg::FPCR));
+    thunk.slot_store(other, slot::HOST_FPCR);
+
+    thunk.load_registers(None)?;
+    thunk.slot_load(regs.t0, slot::ARG);
+    thunk.code.call(Callee::Code);
+    thunk.slot_store(regs.t0, slot::ARG);
+    thunk.store_registers()?;
+
+    thunk.slot_load(RESULT, slot::ARG);
+    thunk.callee_saved(false);
+    thunk.code.emit(asm::add_imm(asm::SP, 29, 0, false));
+    thunk.code.emit(asm::ldp(asm::Index::Post, 29, 30, asm::SP, 16));
+    thunk.code.emit(asm::RET);
+    thunk.code.bind(overflow);
+    thunk.code.trap(Trap::Stack);
+    thunk.code.emit(asm::UDF);
+    thunk.code.bind(compiled);
+    thunk.code.tail(Callee::Compiled(Helper::Fallback));
+    thunk.code.finish().ok()
+}
+
+/// The function the guest's code calls for `helper`: the argument in the first of the
+/// code's registers, and the result. A fault's address is in its slot.
+#[must_use]
+pub fn helper(regs: &Regs, vm: &Vm, host: Host, helper: Helper) -> Option<Blob> {
+    let mut thunk = Thunk::new(regs, vm, host);
+    thunk.code.emit(asm::stp(asm::Index::Pre, 30, asm::ZR, asm::SP, -16));
+    thunk.slot_store(regs.t0, slot::ARG);
+    thunk.store_registers()?;
+    thunk.slot_load(VMCTX, slot::VMCTX);
+    thunk.code.emit(asm::mov_reg(CALLER, VMCTX));
+    thunk.slot_load(ARG, slot::ARG);
+    if helper == Helper::Fault {
+        thunk.slot_load(ARG2, slot::ADDR);
+    }
+    thunk.code.call(Callee::Compiled(helper));
+    thunk.slot_store(RESULT, slot::ARG);
+    // The function may have changed the stack pointer, as a signal's frame does. To
+    // where no address is, nothing a program does: the process ends there.
+    let lost = thunk.code.label();
+    thunk.load_registers(Some(lost))?;
+    thunk.slot_load(regs.t0, slot::ARG);
+    thunk.code.emit(asm::ldp(asm::Index::Post, 30, regs.t1, asm::SP, 16));
+    thunk.code.emit(asm::RET);
+    thunk.code.bind(lost);
+    thunk.code.trap(Trap::Unreachable);
+    thunk.code.emit(asm::UDF);
+    thunk.code.finish().ok()
+}

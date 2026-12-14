@@ -1,0 +1,195 @@
+//! An instruction that is not the end of a block.
+//!
+//! Most are copied: with the registers they name renamed to where those live, and with a
+//! load before and a store after for one that lives in the frame. The match on the
+//! operation has no wildcard arm, so a new instruction is not copied until someone says here
+//! that the host executes it as the model does.
+
+use wasmos_aarch64::decode::sysreg::{self, SysReg, FPCR_MASK, FPSR_MASK};
+use wasmos_aarch64::encode::{self, asm, Field};
+
+use super::buffer::Trap;
+use super::emit::{Emit, Skip, DRIFT};
+use super::slot;
+use crate::decode::{xbit, Inst, Mode, Op, Reg, SP, ZR};
+
+impl Emit<'_> {
+    pub(super) fn inst(&mut self, pc: u64, inst: &Inst) -> Result<(), Skip> {
+        use Op::*;
+        self.at = pc;
+        let (_, defs) = inst.uses_defs();
+        let held = self.held;
+        let result = match inst.op {
+            // The stack pointer moved by a constant, as every function does.
+            Add | Sub if inst.sf && inst.rd == SP && inst.rn == SP && inst.mode == Mode::Imm && small(inst.imm) => {
+                self.stack_moved(if inst.op == Sub { inst.imm.wrapping_neg() } else { inst.imm })
+            }
+            // Registers and flags only, computed by the host as the model computes them:
+            // the model is the processor's with `FPCR` as the code runs with it.
+            Add | Adds | Sub | Subs | Adc | Adcs | Sbc | Sbcs => self.copy(inst),
+            And | Ands | Orr | Eor | Bic | Bics | Orn | Eon => self.copy(inst),
+            MovImm | Movk | Sbfm | Bfm | Ubfm | Extr => self.copy(inst),
+            Lslv | Lsrv | Asrv | Rorv | Udiv | Sdiv => self.copy(inst),
+            Madd | Msub | Smaddl | Smsubl | Umaddl | Umsubl | Smulh | Umulh => self.copy(inst),
+            Rbit | Rev16 | Rev32 | Rev | Clz | Cls => self.copy(inst),
+            Csel | Csinc | Csinv | Csneg | Ccmn | Ccmp | Crc32 | Crc32c => self.copy(inst),
+            Fmov | Fabs | Fneg | Fsqrt | Fcvt | Frint => self.copy(inst),
+            Fadd | Fsub | Fmul | Fdiv | Fnmul | Fmax | Fmin | Fmaxnm | Fminnm => self.copy(inst),
+            Fmadd | Fmsub | Fnmadd | Fnmsub | Fcmp | Fccmp | Fcsel | FmovImm => self.copy(inst),
+            Scvtf | Ucvtf | Fcvts | Fcvtu | FmovToInt | FmovFromInt => self.copy(inst),
+            SimdV | SimdFromX | SimdToX | Clrex => self.copy(inst),
+            // An address of the program, which is a constant in an executable.
+            Adr => self.constant(inst.rd, pc.wrapping_add(inst.imm as u64)),
+            Adrp => self.constant(inst.rd, (pc & !0xfff).wrapping_add(inst.imm as u64)),
+            // The hints are among these, and the host would act on some of them.
+            Nop => Ok(()),
+            // Some are kept in the frame.
+            Mrs | Msr if self.spoils(false) || self.spoils(true) => Err(Skip),
+            Mrs | Msr => {
+                self.held = None;
+                self.system(inst)
+            }
+            DcZva => {
+                self.held = None;
+                self.zero_block(pc, inst)
+            }
+            Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV => self.access(pc, inst),
+            Ldxr | Stxr | Ldxp | Stxp => self.exclusive(pc, inst),
+            Cas | Casp => self.access(pc, inst),
+            Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin => self.access(pc, inst),
+            SimdLoad | SimdStore => self.access(pc, inst),
+            // The host is told that code changed.
+            IcIvau => Err(Skip),
+            // These end a block.
+            B | Bl | Bcond | Cbz | Cbnz | Tbz | Tbnz | Br | Blr | Ret | Svc | Brk | Illegal => Err(Skip),
+        };
+        // A register that was written is no longer the address that was tested, nor the
+        // one `t0` has the host address of: unless the access itself said how it moved.
+        self.checked &= !tested(defs);
+        if self.held == held && held.is_some_and(|(held, _)| defs & held.regs() != 0) {
+            self.held = None;
+        }
+        result
+    }
+
+    /// The instruction itself, on the host registers its guest registers are in.
+    fn copy(&mut self, inst: &Inst) -> Result<(), Skip> {
+        let (uses, defs) = inst.uses_defs();
+        if self.regs.untouched(uses | defs) {
+            self.code.emit(inst.word);
+            return Ok(());
+        }
+        self.renamed(inst, None, &[self.regs.t0, self.regs.t1], false)
+    }
+
+    /// `inst` with every general register it names renamed to where that lives. One that
+    /// lives in the frame is loaded into a register of the code's own before and stored
+    /// after: one of `free`. `fixed` is a field that takes the register given whatever it
+    /// names.
+    /// With `faults`, the instruction is a trap site.
+    pub(super) fn renamed(&mut self, inst: &Inst, fixed: Option<(Field, u8)>, free: &[u8], faults: bool) -> Result<(), Skip> {
+        let (uses, defs) = inst.uses_defs();
+        let mut stand_ins: Vec<(Reg, u8)> = Vec::new();
+        let mut free = free.iter().copied();
+        for (field, _) in encode::general_fields(inst) {
+            let reg = field.of(inst);
+            let fixed = fixed.is_some_and(|(fixed, _)| fixed == field);
+            if !fixed && self.regs.host(reg).is_none() && stand_ins.iter().all(|&(other, _)| other != reg) {
+                stand_ins.push((reg, free.next().ok_or(Skip)?));
+            }
+        }
+        if stand_ins.iter().any(|&(_, host)| host == self.regs.t0) {
+            self.held = None;
+        }
+        let regs = &self.regs;
+        let host = |field: Field, reg: Reg| match fixed {
+            Some((fixed, host)) if fixed == field => host,
+            _ => {
+                let stand_in = stand_ins.iter().find(|&&(other, _)| other == reg).map(|&(_, host)| host);
+                stand_in.or(regs.host(reg)).unwrap_or(u8::MAX)
+            }
+        };
+        let word = encode::rewrite(inst, &host).ok_or(Skip)?;
+        for &(reg, host) in &stand_ins {
+            if uses & xbit(reg) != 0 {
+                self.read(reg, host);
+            }
+        }
+        if faults {
+            self.code.trap(Trap::Memory);
+        }
+        self.code.emit(word);
+        for &(reg, host) in &stand_ins {
+            if defs & xbit(reg) != 0 {
+                self.written(reg, host);
+            }
+        }
+        Ok(())
+    }
+
+    /// Guest register `reg` = `value`.
+    fn constant(&mut self, reg: Reg, value: u64) -> Result<(), Skip> {
+        if self.regs.host(reg).is_none() {
+            self.held = None;
+        }
+        self.set(reg, value, self.regs.t0);
+        Ok(())
+    }
+
+    /// `mrs` and `msr`. The flags are the host's; the thread's other registers are in the
+    /// frame, and change nothing about how the host computes (`docs/abi.md` §18.9).
+    fn system(&mut self, inst: &Inst) -> Result<(), Skip> {
+        let (t0, t1) = (self.regs.t0, self.regs.t1);
+        let home = match inst.imm {
+            SysReg::NZCV => return self.copy(inst),
+            SysReg::FPCR => Some((slot::FPCR, FPCR_MASK)),
+            SysReg::FPSR => Some((slot::FPSR, FPSR_MASK)),
+            SysReg::TPIDR_EL0 => Some((slot::TPIDR, u64::MAX)),
+            _ => None,
+        };
+        match (inst.op, home) {
+            (Op::Msr, Some((slot, mask))) => {
+                let value = self.read(inst.rd, t0);
+                let kept = match asm::and_imm(t0, value, mask) {
+                    _ if mask == u64::MAX => value,
+                    Some(and) => {
+                        self.code.emit(and);
+                        t0
+                    }
+                    None => {
+                        self.mov(t1, mask);
+                        self.code.emit(asm::and_reg(t0, value, t1));
+                        t0
+                    }
+                };
+                self.code.emit(asm::stur(kept, 29, slot::offset(slot)));
+                Ok(())
+            }
+            (Op::Mrs, Some((slot, _))) => {
+                if inst.rd != ZR {
+                    let place = self.place(inst.rd, t0);
+                    self.code.emit(asm::ldur(place, 29, slot::offset(slot)));
+                    self.written(inst.rd, t0);
+                }
+                Ok(())
+            }
+            // The clock is the kernel's to read.
+            (Op::Mrs, None) if !sysreg::is_counter(inst.imm) => {
+                let value = sysreg::constant(inst.imm).ok_or(Skip)?;
+                self.set(inst.rd, value, t0);
+                Ok(())
+            }
+            _ => Err(Skip),
+        }
+    }
+}
+
+/// The bits of `Emit::checked` for the general registers of `set`.
+pub(super) fn tested(set: crate::decode::RegSet) -> u64 {
+    (set as u64 & 0x7fff_ffff) | u64::from(set & xbit(SP) != 0) << 31
+}
+
+/// Whether `imm` is a constant the stack pointer is moved by without a test.
+fn small(imm: i64) -> bool {
+    (0..=i64::from(DRIFT)).contains(&imm)
+}

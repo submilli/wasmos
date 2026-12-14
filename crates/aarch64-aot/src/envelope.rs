@@ -25,6 +25,7 @@ use wasmos_abi::{TargetHeader, EXPORT_THREAD_START, SUBMILLI_MODULE, SUBMILLI_A6
 use crate::elf::Kind;
 use crate::link;
 use crate::lower::{Layout, SignalLayout, SyscallImport, ThreadLayout};
+use crate::native::{Funcs, Helper};
 use crate::program::Program;
 use crate::tables::{self, Tables};
 
@@ -172,7 +173,8 @@ fn syscall_imports(program: &Program) -> SyscallImports {
     }
 }
 
-pub fn build(program: &Program, tables: &Tables) -> Envelope {
+/// `native`: the module also gets the functions of its native code (`crate::native`).
+pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     let image = &program.image;
     let flavor = match image.kind {
         Kind::Object => Flavor::Object,
@@ -207,6 +209,7 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
     let func_state = func_start.saturating_add(9);
     let first_guest = func_start.saturating_add(SYNTHETIC_FUNCS);
     let first_twin = first_guest.saturating_add(program.functions.len() as u32);
+    let native = native.then(|| Funcs { first: first_twin.saturating_add(program.twins.len() as u32) });
     let mut layout = Layout {
         typed_svcs: linux.typed_svcs,
         fallback_func: linux.fallback_func,
@@ -246,6 +249,7 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
         },
         exec_func: func_exec,
         state_func: func_state,
+        native,
     };
 
     let mut types = TypeSection::new();
@@ -310,6 +314,14 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
     functions.function(TYPE_ENTER).function(TYPE_GUEST).function(TYPE_GUEST).function(TYPE_STATE);
     for _ in 0..guest_funcs {
         functions.function(TYPE_GUEST);
+    }
+    let native_funcs = if native.is_some() { Funcs::COUNT } else { 0 };
+    if let Some(funcs) = native {
+        // `(pc, address) -> pc`, for the one that takes a fault: the type after `exec_type`.
+        types.ty().function([ValType::I64, ValType::I64], [ValType::I64]);
+        for func in funcs.first..funcs.first.saturating_add(Funcs::COUNT) {
+            functions.function(if func == funcs.compiled(Helper::Fault) { exec_type.saturating_add(1) } else { TYPE_GUEST });
+        }
     }
 
     let mut table_section = TableSection::new();
@@ -404,7 +416,7 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
     let mut code = CodeSection::new();
     let mut placeholder = Function::new([]);
     placeholder.instruction(&Instruction::Unreachable).instruction(&Instruction::End);
-    for _ in 0..guest_funcs.saturating_add(SYNTHETIC_FUNCS as usize) {
+    for _ in 0..guest_funcs.saturating_add(SYNTHETIC_FUNCS.saturating_add(native_funcs) as usize) {
         code.function(&placeholder);
     }
 
@@ -442,6 +454,9 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
     for (func, index) in program.twins.iter().filter_map(|&twin| program.functions.get(twin)).zip(first_twin..) {
         func_names.append(index, &format!("{}$any", func.name));
     }
+    for (func, ordinal) in native.iter().flat_map(|funcs| funcs.first..).zip(0..Funcs::COUNT) {
+        func_names.append(func, &format!("__a64_native{ordinal}"));
+    }
     let mut names = NameSection::new();
     names.functions(&func_names);
 
@@ -468,7 +483,7 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
         // Every instruction's location has to fit in 32 bits, below the ones set aside for
         // functions that have no address in the executable, or none is recorded.
         let highest = text_end.saturating_sub(image.bias).saturating_add(*base);
-        let reserved = (program.twins.len() as u64).saturating_add(u64::from(SYNTHETIC_FUNCS)).saturating_add(1);
+        let reserved = (program.twins.len() as u64).saturating_add(u64::from(SYNTHETIC_FUNCS)).saturating_add(u64::from(native_funcs)).saturating_add(1);
         highest < u64::from(u32::MAX).saturating_sub(reserved)
     });
     Envelope { wasm, layout, segments }

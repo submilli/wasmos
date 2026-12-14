@@ -1,13 +1,14 @@
 //! ELF in; a module description and a source of its function bodies out.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use wasmtime_environ::{DefinedFuncIndex, EntityRef, WasmResult};
-use wasmtime_internal_cranelift::{ForeignCode, ForeignCx, ForeignFunctionSource};
+use wasmtime_internal_cranelift::{ForeignCode, ForeignCx, ForeignFunctionSource, ForeignMachineCode, ForeignMachineCx};
 
 use crate::elf::{Image, Kind};
 use crate::envelope::{self, SYNTHETIC_FUNCS};
 use crate::lower::{self, Layout};
+use crate::native::{self, Callee, Funcs, Helper, Native, Role};
 use crate::program::Program;
 use crate::tables::Tables;
 use crate::Error;
@@ -32,6 +33,17 @@ struct GuestCode {
     program: Program,
     layout: Layout,
     segments: Vec<(u64, u32)>,
+    /// The guest's code as machine code, in a module that has it (`native`): built when the
+    /// engine first asks for one of its functions, for the memory layout the engine has.
+    native: OnceLock<Native>,
+}
+
+/// How a file is translated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Also build an executable's code from its own instructions (`docs/arch.md` §8.17). A
+    /// module made so compiles only for an arm64 host.
+    pub native: bool,
 }
 
 impl GuestCode {
@@ -46,6 +58,15 @@ impl GuestCode {
             Kind::Executable => build(cx),
             Kind::Object => lower::unknown_function(cx),
         }
+    }
+}
+
+impl GuestCode {
+    /// What function `index` is to the module's native code, if it is one of that code's.
+    fn native_role(&self, index: DefinedFuncIndex) -> Option<Role> {
+        self.layout.native?;
+        let guest = self.program.functions.len().saturating_add(self.program.twins.len());
+        Funcs::role(index.index().checked_sub(SYNTHETIC_FUNCS as usize)?.checked_sub(guest)?)
     }
 }
 
@@ -68,7 +89,12 @@ impl ForeignFunctionSource for GuestCode {
                     None => lower::guest_function(cx, &self.program, &self.layout, guest, false),
                     Some(ordinal) => match self.program.twins.get(ordinal) {
                         Some(&twin) => lower::guest_function(cx, &self.program, &self.layout, twin, true),
-                        None => lower::unknown_function(cx),
+                        None => match self.native_role(index) {
+                            Some(Role::Callee(Callee::Compiled(Helper::Fallback))) => lower::fallback_function(cx, &self.layout),
+                            Some(Role::Callee(Callee::Compiled(Helper::Poll))) => lower::poll_function(cx, &self.layout),
+                            Some(Role::Callee(Callee::Compiled(Helper::Fault))) => lower::fault_function(cx, &self.layout),
+                            _ => lower::unknown_function(cx),
+                        },
                     },
                 }
             }
@@ -78,7 +104,22 @@ impl ForeignFunctionSource for GuestCode {
     /// Guest code delivers signals itself (`lower::signal`): a handler is entered by changing
     /// the registers, which only the function that holds them can do.
     fn takes_signal_poll(&self, index: DefinedFuncIndex) -> bool {
-        index.index() >= SYNTHETIC_FUNCS as usize
+        match self.native_role(index) {
+            Some(role) => role == Role::Callee(Callee::Compiled(Helper::Poll)),
+            None => index.index() >= SYNTHETIC_FUNCS as usize,
+        }
+    }
+
+    fn machine_code(&self, index: DefinedFuncIndex, cx: &ForeignMachineCx<'_>) -> WasmResult<Option<ForeignMachineCode>> {
+        match self.native_role(index) {
+            Some(Role::Callee(Callee::Compiled(_))) | None => Ok(None),
+            Some(role) => {
+                let host = crate::machine::host(cx)?;
+                let native = self.native.get_or_init(|| native::build(&self.program, host));
+                let first = index.as_u32().saturating_sub(Funcs::ordinal(role));
+                crate::machine::body(native, role, first, cx).map(Some)
+            }
+        }
     }
 
     fn srcloc_range(&self, index: DefinedFuncIndex) -> Option<(u32, u32)> {
@@ -101,20 +142,33 @@ impl ForeignFunctionSource for GuestCode {
 /// linker. No native code is generated here: that happens when the engine compiles the
 /// result.
 pub fn translate(elf: &[u8]) -> Result<Translation, Error> {
-    translate_as(elf, Kind::Executable)
+    translate_as(elf, Kind::Executable, Options::default())
+}
+
+/// [`translate`], with `options`.
+pub fn translate_with(elf: &[u8], options: Options) -> Result<Translation, Error> {
+    translate_as(elf, Kind::Executable, options)
 }
 
 /// Translates what a dynamic linker maps: a shared library, or the linker itself. The module
 /// has the file's code and none of its data, runs wherever the file is mapped, and uses the
 /// register file of the executable it is bound to (`docs/abi.md` §18.10).
 pub fn translate_object(elf: &[u8]) -> Result<Translation, Error> {
-    translate_as(elf, Kind::Object)
+    translate_as(elf, Kind::Object, Options::default())
 }
 
-fn translate_as(elf: &[u8], kind: Kind) -> Result<Translation, Error> {
+/// The machine code [`translate_with`] has the engine take for the executable `elf` on
+/// `host`, when it is asked for the code built from the guest's own instructions. No engine
+/// is needed for it, and no arm64 host: it is bytes.
+pub fn native_code(elf: &[u8], host: native::Host) -> Result<Native, Error> {
+    let program = Program::new(Image::parse(elf, Kind::Executable)?)?;
+    Ok(native::build(&program, host))
+}
+
+fn translate_as(elf: &[u8], kind: Kind, options: Options) -> Result<Translation, Error> {
     let program = Program::new(Image::parse(elf, kind)?)?;
     let tables = Tables::plan(&program.image.exec_ranges)?;
-    let envelope = envelope::build(&program, &tables);
-    let code = GuestCode { program, layout: envelope.layout, segments: envelope.segments };
+    let envelope = envelope::build(&program, &tables, options.native && kind == Kind::Executable);
+    let code = GuestCode { program, layout: envelope.layout, segments: envelope.segments, native: OnceLock::new() };
     Ok(Translation { envelope: envelope.wasm, code: Box::new(ForeignCode(Arc::new(code))) })
 }

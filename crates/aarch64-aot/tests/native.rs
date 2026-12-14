@@ -1,0 +1,123 @@
+//! The machine code built from an executable's own instructions (`docs/arch.md` section
+//! 8.17), without an engine and on any host: the code is bytes, and so is what reads it.
+//!
+//! Running it is tested where there is an engine and an arm64 host to run it:
+//! `crates/vm/tests/aarch64_native.rs`.
+
+// A failed step in a test should stop it with a message.
+#![allow(clippy::panic, clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
+use std::path::PathBuf;
+
+use wasmos_aarch64_aot::native::verify::{verify, Owned, Why};
+use wasmos_aarch64_aot::native::{Host, Native, Trap};
+use wasmos_aarch64_aot::native_code;
+
+const FIXTURES: [&str; 10] =
+    ["crash", "exceptions", "goruntime", "process", "signals", "simd", "tables", "tablesfar", "threads", "torture"];
+/// An address space of 256 GiB, as the kernel reserves for a process.
+const HOST: Host = Host { address_bits: 38 };
+
+fn fixture(name: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kernel/tests/fixtures/aarch64").join(format!("{name}.elf"));
+    std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+fn built(name: &str) -> Native {
+    native_code(&fixture(name), HOST).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn owned(native: &Native) -> Owned {
+    Owned { mem: native.regs.mem, stack: native.regs.stack(), t0: native.regs.t0, t1: native.regs.t1 }
+}
+
+/// What is built for each fixture is code of nearly all of its blocks, and code the
+/// verifier accepts: what it refuses is not there, and compiled code runs in its place.
+#[test]
+fn the_fixtures_become_code_that_is_accepted() {
+    for name in FIXTURES {
+        let native = built(name);
+        let stats = native.stats;
+        assert!(stats.functions > 0, "{name}: nothing was built");
+        assert!(stats.skipped * 10 < stats.blocks, "{name}: {stats:?}");
+        assert_eq!(verify(&native.blob, owned(&native), HOST), Ok(()), "{name}");
+        // Trap sites and calls are in the order of the code, which is how the engine
+        // takes them, and each is an instruction.
+        let code = native.blob.code * 4;
+        assert!(native.blob.traps.windows(2).all(|pair| pair[0].0 < pair[1].0), "{name}");
+        assert!(native.blob.calls.windows(2).all(|pair| pair[0].0 < pair[1].0), "{name}");
+        assert!(native.blob.traps.iter().all(|&(at, _)| at < code && at % 4 == 0), "{name}");
+        assert!(native.blob.calls.iter().all(|&(at, _)| at < code && at % 4 == 0), "{name}");
+    }
+}
+
+/// The same file gives the same code: it is part of a module that is cached by the file.
+#[test]
+fn the_code_of_a_file_is_always_the_same() {
+    for name in ["torture", "threads"] {
+        assert_eq!(built(name), built(name), "{name}");
+    }
+}
+
+/// Another address space is other code, and one the code cannot be for is no code.
+#[test]
+fn the_code_is_for_one_size_of_address_space() {
+    let elf = fixture("torture");
+    let build = |address_bits| native_code(&elf, Host { address_bits }).unwrap_or_else(|e| panic!("{address_bits}: {e}"));
+    assert_ne!(build(36).blob, build(38).blob);
+    for bits in [0, 16, 48, 64] {
+        assert_eq!(build(bits).stats.functions, 0, "{bits} bits");
+    }
+}
+
+/// A file the translator refuses has no code of this kind either.
+#[test]
+fn a_file_that_is_no_aarch64_executable_is_refused() {
+    let mut elf = fixture("crash");
+    assert!(native_code(&elf[..elf.len() / 2], HOST).is_err());
+    elf[18..20].copy_from_slice(&62_u16.to_le_bytes());
+    assert!(native_code(&elf, HOST).is_err());
+}
+
+/// The verifier is what stands between a mistake of the emitter's and the host. Real code
+/// with one thing changed, as such a mistake would change it, is refused where it was.
+#[test]
+fn code_that_was_changed_is_refused() {
+    let native = built("torture");
+    let owned = owned(&native);
+    let refused = |blob| verify(&blob, owned, HOST).err().map(|refused| (refused.at, refused.why));
+    // A guest register neither the code nor the host has a use for.
+    let guest = (0..18).find(|reg| ![owned.mem, owned.stack, owned.t0, owned.t1].contains(reg)).unwrap_or_default();
+    let sites: Vec<u32> = native.blob.traps.iter().filter(|&&(_, trap)| trap == Trap::Memory).map(|&(at, _)| at / 4).collect();
+    assert!(sites.len() > 1000, "{} accesses", sites.len());
+
+    for &site in sites.iter().step_by(sites.len() / 200) {
+        let word = native.blob.words[site as usize];
+        // The access goes through the guest's register as it is.
+        let mut raw = native.blob.clone();
+        raw.words[site as usize] = word & !(31 << 5) | u32::from(guest) << 5;
+        assert_eq!(refused(raw), Some((site, Why::Access)), "word {site}: {word:#010x}");
+        // A fault there is not known to the engine.
+        let mut silent = native.blob.clone();
+        silent.traps.retain(|&(at, _)| at != site * 4);
+        assert_eq!(refused(silent), Some((site, Why::TrapSite)), "word {site}: {word:#010x}");
+        // Something else is there: a system call, and a write to the frame pointer.
+        for (other, why) in [(0xd400_0001_u32, Why::Instruction), (0x9100_43fd, Why::Register)] {
+            let mut blob = native.blob.clone();
+            blob.words[site as usize] = other;
+            blob.traps.retain(|&(at, _)| at != site * 4);
+            assert_eq!(refused(blob), Some((site, why)), "word {site}: {other:#010x}");
+        }
+    }
+
+    // An entry of the table that leads out of the code.
+    let table = native.blob.code as usize;
+    let entry = native.blob.words[table..].iter().position(|&entry| entry != 0).unwrap_or_else(|| panic!("an empty table"));
+    let mut blob = native.blob.clone();
+    blob.words[table + entry] = 0x7fff_fff0;
+    assert_eq!(refused(blob), Some(((table + entry) as u32, Why::Table)));
+    // A table that is cut short.
+    let mut blob = native.blob.clone();
+    blob.words.pop();
+    assert_eq!(refused(blob).map(|(_, why)| why), Some(Why::Table));
+}

@@ -1,0 +1,437 @@
+//! The module's code, function by function.
+
+use std::collections::{BTreeSet, VecDeque};
+
+
+use super::buffer::{Code, Label};
+use super::plan::{Loan, Regs};
+use super::weigh::{needs_frame, total, weigh, Weight};
+use super::window::Windows;
+use super::{Host, Native, Stats};
+use crate::decode::{xbit, Reg, RegSet};
+use crate::program::{Block, Program, Term};
+
+/// An instruction or a block the code is not built from. Compiled code runs it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Skip;
+
+/// Code of a function that is out of its way: where a test that almost never holds goes.
+pub(super) enum Stub {
+    /// The engine asks for the processor, or a signal waits: at the start of the block at `pc`.
+    Poll { at: Label, back: Label, pc: u64 },
+    /// An access by the instruction at `pc` whose base address, in host register `guest`,
+    /// is none of the process's; the access adds `offset` to it.
+    Fault { at: Label, pc: u64, guest: u8, offset: i64 },
+    /// A branch to `target`, which is not in the function.
+    Goto { at: Label, target: u64 },
+    /// A jump out of a function with a frame that turned out not to be a tail call: `to` is
+    /// called instead. With `register`, it is the address in `t0`.
+    Nested { at: Label, to: Option<Label> },
+    /// An address that has no code here was called: `range` with the address less the
+    /// table's first in `t0`, `entry` with the address of its table entry in `t1`.
+    CallMiss { range: Label, entry: Label, back: Label },
+    /// The same for a jump.
+    JumpMiss { range: Label, entry: Label },
+    /// The stack pointer was moved to where no address of the process is, by the
+    /// instruction at `pc` or one shortly before it.
+    Left { at: Label, pc: u64 },
+    /// A call of code that needs a frame put under it.
+    CallMid { at: Label, back: Label },
+    /// A jump from a function without a frame to code that needs one.
+    JumpMid { at: Label },
+}
+
+/// The function being built.
+pub(super) struct Func {
+    pub index: usize,
+    pub start: u64,
+    pub end: u64,
+    /// Whether it keeps a record on the host stack: the host's return address and the guest
+    /// address its caller expects it to return to.
+    pub framed: bool,
+    /// Where a call enters it.
+    pub entry: Label,
+    /// Returns `t0` to the caller.
+    pub exit: Label,
+    /// Runs compiled code at `t0` and returns what it returns.
+    pub leave: Label,
+    pub fault: Label,
+    pub overflow: Label,
+    /// Its loops that have registers in places of their own.
+    pub regions: Vec<Region>,
+    /// The one whose code is being built, if it is one's.
+    pub region: Option<usize>,
+    /// With the region each is built for.
+    pub stubs: VecDeque<(Option<usize>, Stub)>,
+    /// Whether a conditional branch reaches anywhere in the function, and a bit test.
+    pub near: bool,
+    pub very_near: bool,
+    /// Whether anything jumped to `fault`.
+    pub faults: bool,
+    pub windows: Windows,
+    /// Whether the block being built has an access to memory of this code's own in one.
+    pub spoiled: bool,
+    /// The blocks left to compiled code.
+    pub skipped: Vec<u64>,
+}
+
+/// Blocks that have guest registers in other places than the program has them: a loop
+/// that stays in this code (`weigh::Loop`), with what it uses most in host registers.
+/// Whatever comes into it takes those registers, and whatever leaves gives them back
+/// (`lend`).
+#[derive(Clone)]
+pub(super) struct Region {
+    pub from: u64,
+    pub to: u64,
+    pub regs: Regs,
+    pub loans: Vec<Loan>,
+}
+
+/// Places every function uses.
+#[derive(Clone, Copy)]
+pub(super) struct Shared {
+    pub table: Label,
+    /// Puts a frame under code that needs one, then jumps to it.
+    pub mid: Label,
+    /// Calls compiled code at `t0`, as a function of this code would be called.
+    pub call_out: Label,
+    /// Runs compiled code at `t0`, which does not return.
+    pub trap: Label,
+}
+
+pub(super) struct Emit<'a> {
+    pub program: &'a Program,
+    /// Where the registers are in the function being built.
+    pub regs: Regs,
+    /// Where the program has them: between functions, and in everything outside this code.
+    pub canon: Regs,
+    /// For each function, its regions.
+    lent: Vec<Vec<Region>>,
+    pub host: Host,
+    pub code: Code,
+    /// The address the table's first entry stands for, and log2 of its entries.
+    pub base: u64,
+    pub bits: u32,
+    /// The label of the block that starts at each instruction from `base`.
+    pub blocks: Vec<Option<Label>>,
+    /// The same for whoever comes from outside the block's function: another label where
+    /// the function borrows registers.
+    pub outer: Vec<Option<Label>>,
+    /// Where a call enters each function.
+    pub entries: Vec<Label>,
+    pub framed: Vec<bool>,
+    /// The blocks of each function that compiled code runs, as `measure` found them.
+    left: Vec<BTreeSet<u64>>,
+    /// Words of each function's code, when every branch is the long form.
+    sizes: Vec<u32>,
+    pub shared: Shared,
+    pub f: Func,
+    /// Guest registers whose value was tested as a base address since the block began.
+    pub checked: u64,
+    /// The address of the instruction being built from.
+    pub at: u64,
+    /// How far the stack pointer may be outside the address space: what was added to it
+    /// and taken from it since it was last known to be inside (`Emit::stack_moved`).
+    pub drift: u32,
+    /// The guest address whose host address `t0` holds, from the last access, and how far
+    /// its base register has moved from it since (`memory`).
+    pub held: Option<(Held, i64)>,
+}
+
+/// A guest address, by the registers an access makes it of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Held {
+    /// The value of a register.
+    Base(Reg),
+    /// `rn` plus `rm`, extended and shifted as an access says.
+    Indexed { rn: Reg, rm: Reg, extend: u8, amount: u8 },
+}
+
+impl Held {
+    /// The registers it is no longer the same address without.
+    pub fn regs(self) -> RegSet {
+        match self {
+            Self::Base(reg) => xbit(reg),
+            Self::Indexed { rn, rm, .. } => xbit(rn) | xbit(rm),
+        }
+    }
+}
+
+/// The most the stack pointer is moved without a test that it is still in the address
+/// space: the largest constant an instruction adds.
+pub(super) const DRIFT: u32 = 4095;
+/// How often `measure` builds a function at most: once more after each time it finds more
+/// blocks to leave, which it does once.
+const ROUNDS: usize = 4;
+
+/// What an address is to the function being built.
+pub(super) enum Target {
+    /// A block of this function.
+    Local(Label),
+    /// A block of another: `entry` if it is where that function starts.
+    Other { body: Label, framed: bool, entry: Option<Label> },
+    /// No block starts there.
+    Nowhere,
+}
+
+impl<'a> Emit<'a> {
+    pub fn run(program: &'a Program, host: Host, base: u64, words: u64) -> Option<Native> {
+        let all: Vec<Vec<Block>> = (0..program.functions.len()).map(|index| program.blocks(index, false)).collect();
+        let weights: Vec<_> = all.iter().map(|function| weigh(function)).collect();
+        let canon = Regs::assign(&total(&weights));
+        let lent: Vec<Vec<Region>> = weights.iter().zip(&all).map(|(weight, function)| regions(&canon, weight, function)).collect();
+        let mut code = Code::default();
+        let shared = Shared { table: code.label(), mid: code.label(), call_out: code.label(), trap: code.label() };
+        let bits = words.next_power_of_two().trailing_zeros();
+        let mut blocks = vec![None; words as usize];
+        let mut outer = blocks.clone();
+        let mut entries = Vec::with_capacity(all.len());
+        for (function, regions) in all.iter().zip(&lent) {
+            entries.push(code.label());
+            for block in function {
+                let index = block.start.checked_sub(base)? / 4;
+                let inner = code.label();
+                let own = regions.iter().any(|region| region.from <= block.start && block.start <= region.to);
+                *blocks.get_mut(index as usize)? = Some(inner);
+                *outer.get_mut(index as usize)? = Some(if own { code.label() } else { inner });
+            }
+        }
+        let none = code.label();
+        let f = Func::new(&mut code, 0, 0, 0, false, none);
+        let framed = all.iter().map(|function| needs_frame(function)).collect();
+        let sizes = vec![u32::MAX; all.len()];
+        let regs = canon.clone();
+        let mut emit = Self {
+            program,
+            regs,
+            canon,
+            lent,
+            host,
+            code,
+            base,
+            bits,
+            blocks,
+            outer,
+            entries,
+            framed,
+            left: vec![BTreeSet::new(); all.len()],
+            sizes,
+            shared,
+            f,
+            checked: 0,
+            at: 0,
+            drift: 0,
+            held: None,
+        };
+        emit.measure(&all);
+        emit.regs = emit.canon.clone();
+        let none = emit.code.label();
+        emit.f = Func::new(&mut emit.code, 0, 0, 0, false, none);
+        (emit.f.near, emit.f.very_near) = (true, true);
+        emit.preamble()?;
+        let mut stats = Stats { functions: all.len() as u32, ..Stats::default() };
+        for (index, function) in all.iter().enumerate() {
+            let skipped = emit.function(index, function);
+            // What `measure` found does not change: a block is left now if it was then.
+            if !emit.left.get(index)?.iter().eq(&emit.f.skipped) || (skipped != 0 && !emit.f.framed) {
+                return None;
+            }
+            stats.framed = stats.framed.saturating_add(u32::from(emit.f.framed));
+            stats.borrowing = stats.borrowing.saturating_add(emit.f.regions.len() as u32);
+            stats.blocks = stats.blocks.saturating_add(function.len() as u32);
+            stats.skipped = stats.skipped.saturating_add(skipped);
+        }
+        let none = emit.code.label();
+        emit.enter(None);
+        emit.f = Func::new(&mut emit.code, 0, 0, 0, false, none);
+        (emit.f.near, emit.f.very_near) = (true, true);
+        emit.shared();
+        emit.table(&all);
+        let Self { canon, code, .. } = emit;
+        Some(Native { regs: canon, blob: code.finish().ok()?, host, stats })
+    }
+
+    /// Builds every function into nothing, to learn which of its blocks compiled code runs
+    /// (a function that has one needs a frame, and a block of a window that has one is
+    /// another: `Windows::together`), and how long it is.
+    fn measure(&mut self, all: &[Vec<Block>]) {
+        let real = std::mem::take(&mut self.code);
+        for (index, function) in all.iter().enumerate() {
+            for _ in 0..ROUNDS {
+                self.code = Code::default();
+                self.function(index, function);
+                if let Some(size) = self.sizes.get_mut(index) {
+                    *size = self.code.here();
+                }
+                let mut left: BTreeSet<u64> = self.f.skipped.iter().copied().collect();
+                let found = left.len();
+                self.f.windows.together(&mut left);
+                let framed = self.framed.get(index).copied().unwrap_or(true);
+                let settled = left.len() == found && (framed || left.is_empty());
+                if let Some(framed) = self.framed.get_mut(index) {
+                    *framed |= !left.is_empty();
+                }
+                if let Some(was) = self.left.get_mut(index) {
+                    *was = left;
+                }
+                if settled {
+                    break;
+                }
+            }
+        }
+        self.code = real;
+    }
+
+    /// Builds function `index`. Says how many blocks of it were left to compiled code.
+    fn function(&mut self, index: usize, blocks: &[Block]) -> u32 {
+        let Some(func) = self.program.functions.get(index) else { return 0 };
+        let framed = self.framed.get(index).copied().unwrap_or(true);
+        let entry = self.entries.get(index).copied().unwrap_or(self.f.entry);
+        self.f = Func::new(&mut self.code, index, func.start, func.end, framed, entry);
+        self.f.regions = self.lent.get(index).cloned().unwrap_or_default();
+        self.enter(None);
+        // Twice the measured size: what a jump to another function takes depends on
+        // whether that one has a frame, which was not yet known for all of them then.
+        let bytes = u64::from(self.sizes.get(index).copied().unwrap_or(u32::MAX)).saturating_mul(8);
+        self.f.near = bytes < 1 << 20;
+        self.f.very_near = bytes < 1 << 15;
+        self.f.windows = Windows::of(blocks);
+        self.code.bind(entry);
+        if framed {
+            self.push_record();
+        }
+        let mut skipped = 0_u32;
+        for (n, block) in blocks.iter().enumerate() {
+            let region = self.region_of(block.start);
+            self.enter(region);
+            if n == 0 {
+                // What calls the function comes into its first block here.
+                self.borrow();
+            }
+            if let Some(label) = self.block_label(block.start) {
+                self.code.bind(label);
+            }
+            self.checked = 0;
+            self.held = None;
+            self.drift = 0;
+            let following = blocks.get(n.saturating_add(1)).map(|next| next.start);
+            let mark = (self.code.mark(), self.f.stubs.len(), self.f.faults);
+            let left = self.left.get(index).is_some_and(|left| left.contains(&block.start));
+            if left || self.block(block, following).is_err() {
+                self.code.rollback(mark.0);
+                self.f.stubs.truncate(mark.1);
+                self.f.faults = mark.2;
+                skipped = skipped.saturating_add(1);
+                self.f.skipped.push(block.start);
+                self.enter(region);
+                self.mov(self.regs.t0, block.start);
+                self.give_back();
+                self.code.b(self.f.leave);
+            }
+        }
+        self.cold(blocks);
+        skipped
+    }
+
+    fn block(&mut self, block: &Block, following: Option<u64>) -> Result<(), Skip> {
+        self.f.spoiled = false;
+        self.built(block, following)?;
+        if self.f.spoiled { Err(Skip) } else { Ok(()) }
+    }
+
+    fn built(&mut self, block: &Block, following: Option<u64>) -> Result<(), Skip> {
+        if matches!(block.term, Term::Svc { .. }) {
+            return Err(Skip);
+        }
+        self.at = block.start;
+        if self.polls(block) {
+            // It reads the engine's epoch.
+            if self.spoils(false) {
+                return Err(Skip);
+            }
+            self.poll(block.start);
+        }
+        let (body, last) = match block.term {
+            Term::Fall { .. } => (block.insts.as_slice(), None),
+            _ => match block.insts.split_last() {
+                Some((last, body)) => (body, Some(last)),
+                None => return Err(Skip),
+            },
+        };
+        for (pc, inst) in body {
+            self.inst(*pc, inst)?;
+        }
+        self.stack_settled();
+        match (block.term, last) {
+            (Term::Fall { next }, _) => self.fall(next, following),
+            // Compiled code ends the process there, as it does for an address that is no
+            // instruction: nothing comes back, so there is no frame to keep.
+            (Term::Trap, Some((pc, _))) => {
+                self.mov(self.regs.t0, *pc);
+                self.give_back();
+                self.code.b(self.shared.trap);
+                Ok(())
+            }
+            (term, Some((pc, inst))) => self.terminator(*pc, inst, term, following),
+            _ => Err(Skip),
+        }
+    }
+
+    /// Whether the block is on every path that can go round without end: it is the target
+    /// of a branch back, or ends by going back or by going where only the program knows.
+    fn polls(&self, block: &Block) -> bool {
+        let at = block.insts.last().map_or(block.start, |&(pc, _)| pc);
+        let leaves_back = |target: u64| target <= at && !(target >= self.f.start && target < self.f.end);
+        block.loop_header
+            || match block.term {
+                Term::IndirectJump | Term::Call { target: None, .. } => true,
+                Term::Call { target: Some(target), .. } => target <= at,
+                Term::Jump { target } => leaves_back(target),
+                Term::Branch { taken, .. } => leaves_back(taken),
+                Term::Fall { .. } | Term::Ret | Term::Svc { .. } | Term::Trap => false,
+            }
+    }
+}
+
+impl Func {
+    fn new(code: &mut Code, index: usize, start: u64, end: u64, framed: bool, entry: Label) -> Self {
+        Self {
+            index,
+            start,
+            end,
+            framed,
+            entry,
+            exit: code.label(),
+            leave: code.label(),
+            fault: code.label(),
+            overflow: code.label(),
+            regions: Vec::new(),
+            region: None,
+            stubs: VecDeque::new(),
+            near: false,
+            very_near: false,
+            faults: false,
+            windows: Windows::default(),
+            spoiled: false,
+            skipped: Vec::new(),
+        }
+    }
+}
+
+/// The loops of a function that are worth registers of their own.
+fn regions(canon: &Regs, weight: &Weight, function: &[Block]) -> Vec<Region> {
+    let windows = Windows::of(function);
+    let mut regions = Vec::new();
+    for found in &weight.loops {
+        // Registers change places by way of the frame, which nothing between an exclusive
+        // load and its store may touch: such a window is inside the loop or outside it.
+        if windows.straddle(|block| found.from <= block && block <= found.to) {
+            continue;
+        }
+        let (regs, loans) = canon.lend(&found.uses, found.crossing);
+        if !loans.is_empty() {
+            regions.push(Region { from: found.from, to: found.to, regs, loans });
+        }
+    }
+    regions
+}

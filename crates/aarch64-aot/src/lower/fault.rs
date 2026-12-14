@@ -25,6 +25,7 @@ use cranelift_codegen::ir::{self, InstBuilder};
 use wasmos_abi::signal::SIGSEGV;
 use wasmos_abi::PAGE_SIZE;
 use wasmtime_environ::WasmResult;
+use wasmtime_internal_cranelift::ForeignCx;
 
 use super::{Layout, Lower};
 use crate::decode::{xbit, Reg};
@@ -127,4 +128,46 @@ impl Lower<'_, '_, '_, '_> {
         self.cx.trap_unreachable();
         Ok(())
     }
+}
+
+/// With native code: what that code calls for an access whose base address is not one of
+/// the process's, `(pc, address)`. The registers are in the register file, as at a fault
+/// in compiled code, and what happens is the same: the handler's address comes back, or
+/// the access is made and ends the process.
+pub fn fault_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+    let (pc, addr) = match *cx.params() {
+        [pc, addr] => (pc, addr),
+        _ => {
+            cx.trap_unreachable();
+            return Ok(());
+        }
+    };
+    let deliver = cx.builder.create_block();
+    let unhandled = cx.builder.create_block();
+    let handled = match layout.signals.sigfault {
+        Some(sigfault) => {
+            let signo = cx.builder.ins().iconst(I32, i64::from(SIGSEGV));
+            let code = cx.builder.ins().iconst(I32, SEGV_MAPERR);
+            cx.call(sigfault, &[signo, code, addr])?.and_then(|results| results.first().copied())
+        }
+        None => None,
+    };
+    match handled {
+        Some(handled) => {
+            let handled = cx.builder.ins().icmp_imm_u(IntCC::Equal, handled, 1);
+            cx.builder.ins().brif(handled, deliver, &[], unhandled, &[]);
+        }
+        None => {
+            cx.builder.ins().jump(unhandled, &[]);
+        }
+    }
+    cx.builder.switch_to_block(deliver);
+    cx.return_call(layout.signals.deliver_func, &[pc])?;
+    cx.builder.switch_to_block(unhandled);
+    if let Some((address, flags)) = cx.heap_addr(Layout::MEMORY, addr, 0, 1) {
+        cx.builder.ins().load(I8, flags, address, 0);
+    }
+    cx.trap_unreachable();
+    cx.builder.seal_all_blocks();
+    Ok(())
 }

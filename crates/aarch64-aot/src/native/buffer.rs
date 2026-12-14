@@ -1,0 +1,244 @@
+//! The code being built: words, places in it, and what refers to a place.
+
+use wasmos_aarch64::encode::asm;
+
+/// A place in the code, which need not be known yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Label(u32);
+
+/// What traps at a trap site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trap {
+    /// An access to linear memory that faults.
+    Memory,
+    /// The host stack is used up.
+    Stack,
+    /// Code that is never reached.
+    Unreachable,
+}
+
+/// What the code asks of the functions compiled by Cranelift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Helper {
+    /// Runs compiled code at an address, until it returns one.
+    Fallback,
+    /// The engine's preemption check, and a signal's delivery.
+    Poll,
+    /// A fault at an address a handler may take.
+    Fault,
+}
+
+/// A function of the module that code calls by a relocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Callee {
+    /// The thunk that calls a helper: what the guest's code calls.
+    Thunk(Helper),
+    /// The helper itself, with the engine's calling convention: what its thunk calls.
+    Compiled(Helper),
+    /// The guest's code.
+    Code,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    /// `b`, `bl`: 26 bits of words.
+    Jump,
+    /// `b.cond`, `cbz`: 19 bits.
+    Branch,
+    /// `tbz`: 14 bits.
+    Test,
+    /// `adrp`: the page of the place, from the page of the instruction.
+    Page,
+    /// `add ..., #imm`: the place's offset in its page.
+    PageOffset,
+    /// A 32-bit word that holds the place's distance from the word itself, plus `flag`.
+    Distance { flag: u32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Fixup {
+    at: u32,
+    label: Label,
+    kind: Kind,
+}
+
+/// How much of a [`Code`] there was at some point, to go back to.
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    words: usize,
+    fixups: usize,
+    traps: usize,
+    calls: usize,
+}
+
+/// A branch that does not reach its target, or a place that was never given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unresolved;
+
+#[derive(Default)]
+pub struct Code {
+    words: Vec<u32>,
+    /// Word index of each label, `u32::MAX` until it is bound.
+    bound: Vec<u32>,
+    fixups: Vec<Fixup>,
+    traps: Vec<(u32, Trap)>,
+    calls: Vec<(u32, Callee)>,
+    /// Where what is not instructions starts.
+    data: Option<u32>,
+}
+
+/// Finished code. Offsets are in bytes from its start, which is the start of a page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Blob {
+    pub words: Vec<u32>,
+    /// How many of the words are instructions: the first ones. The rest is the table.
+    pub code: u32,
+    pub traps: Vec<(u32, Trap)>,
+    /// `bl` and `b` instructions whose target is another function of the module.
+    pub calls: Vec<(u32, Callee)>,
+}
+
+impl Code {
+    pub fn label(&mut self) -> Label {
+        let label = Label(self.bound.len() as u32);
+        self.bound.push(u32::MAX);
+        label
+    }
+
+    /// The next word's index.
+    pub fn here(&self) -> u32 {
+        self.words.len() as u32
+    }
+
+    pub fn bind(&mut self, label: Label) {
+        let here = self.here();
+        if let Some(slot) = self.bound.get_mut(label.0 as usize) {
+            *slot = here;
+        }
+    }
+
+    pub fn emit(&mut self, word: u32) {
+        self.words.push(word);
+    }
+
+    pub fn emit_all(&mut self, words: &[u32]) {
+        self.words.extend_from_slice(words);
+    }
+
+    fn refer(&mut self, label: Label, kind: Kind, word: u32) {
+        self.fixups.push(Fixup { at: self.here(), label, kind });
+        self.words.push(word);
+    }
+
+    pub fn b(&mut self, label: Label) {
+        self.refer(label, Kind::Jump, asm::b(0));
+    }
+
+    pub fn bl(&mut self, label: Label) {
+        self.refer(label, Kind::Jump, asm::bl(0));
+    }
+
+    pub fn b_cond(&mut self, cond: u8, label: Label) {
+        self.refer(label, Kind::Branch, asm::b_cond(cond, 0));
+    }
+
+    pub fn cbz(&mut self, nonzero: bool, sf: bool, rt: u8, label: Label) {
+        self.refer(label, Kind::Branch, asm::cbz(nonzero, sf, rt, 0));
+    }
+
+    pub fn tbz(&mut self, nonzero: bool, rt: u8, bit: u8, label: Label) {
+        self.refer(label, Kind::Test, asm::tbz(nonzero, rt, bit, 0));
+    }
+
+    /// `rd` = the address of `label`.
+    pub fn address(&mut self, rd: u8, label: Label) {
+        self.refer(label, Kind::Page, asm::adrp(rd, 0));
+        self.refer(label, Kind::PageOffset, asm::add_imm(rd, rd, 0, false));
+    }
+
+    /// A data word: how many bytes `label` is from the word itself, plus `flag`.
+    pub fn distance(&mut self, label: Label, flag: u32) {
+        self.refer(label, Kind::Distance { flag }, 0);
+    }
+
+    /// `bl` to a function of the module.
+    pub fn call(&mut self, callee: Callee) {
+        self.calls.push((self.here(), callee));
+        self.words.push(asm::bl(0));
+    }
+
+    /// `b` to a function of the module.
+    pub fn tail(&mut self, callee: Callee) {
+        self.calls.push((self.here(), callee));
+        self.words.push(asm::b(0));
+    }
+
+    /// The next word emitted is a trap site.
+    pub fn trap(&mut self, trap: Trap) {
+        self.traps.push((self.here(), trap));
+    }
+
+    pub fn mark(&self) -> Mark {
+        Mark { words: self.words.len(), fixups: self.fixups.len(), traps: self.traps.len(), calls: self.calls.len() }
+    }
+
+    /// Drops everything emitted since `mark`. Labels made since then stay, unbound unless
+    /// they were bound before it.
+    pub fn rollback(&mut self, mark: Mark) {
+        self.words.truncate(mark.words);
+        self.fixups.truncate(mark.fixups);
+        self.traps.truncate(mark.traps);
+        self.calls.truncate(mark.calls);
+        let end = mark.words as u32;
+        for place in &mut self.bound {
+            if *place != u32::MAX && *place > end {
+                *place = u32::MAX;
+            }
+        }
+    }
+
+    fn place(&self, label: Label) -> Result<i64, Unresolved> {
+        match self.bound.get(label.0 as usize) {
+            Some(&at) if at != u32::MAX => Ok(i64::from(at)),
+            _ => Err(Unresolved),
+        }
+    }
+
+    /// Writes every reference and gives the code.
+    /// What follows is no instructions.
+    pub fn data(&mut self) {
+        self.data = self.data.or(Some(self.here()));
+    }
+
+    pub fn finish(mut self) -> Result<Blob, Unresolved> {
+        let fits = |value: i64, bits: u32| {
+            let limit = 1_i64 << bits.saturating_sub(1);
+            (value >= limit.wrapping_neg() && value < limit).then_some(value as i32).ok_or(Unresolved)
+        };
+        for fixup in std::mem::take(&mut self.fixups) {
+            let target = self.place(fixup.label)?;
+            let at = i64::from(fixup.at);
+            let words = target.wrapping_sub(at);
+            let Some(word) = self.words.get(fixup.at as usize).copied() else { return Err(Unresolved) };
+            let patched = match fixup.kind {
+                Kind::Jump => word | (asm::b(fits(words, 26)?) & 0x03ff_ffff),
+                Kind::Branch => word | (asm::b_cond(0, fits(words, 19)?) & 0x00ff_ffe0),
+                Kind::Test => word | (asm::tbz(false, 0, 0, fits(words, 14)?) & 0x0007_ffe0),
+                // 1024 words to a page.
+                Kind::Page => word | (asm::adrp(0, fits((target >> 10).wrapping_sub(at >> 10), 21)?) & 0x60ff_ffe0),
+                Kind::PageOffset => word | (asm::add_imm(0, 0, ((target & 1023) << 2) as u16, false) & 0x003f_fc00),
+                Kind::Distance { flag } => (fits(words.wrapping_mul(4), 32)? as u32) | flag,
+            };
+            if let Some(slot) = self.words.get_mut(fixup.at as usize) {
+                *slot = patched;
+            }
+        }
+        let code = self.data.unwrap_or(self.words.len() as u32);
+        Ok(Blob { words: self.words, code, traps: bytes(self.traps), calls: bytes(self.calls) })
+    }
+}
+
+/// Word indices as byte offsets.
+fn bytes<T>(list: Vec<(u32, T)>) -> Vec<(u32, T)> {
+    list.into_iter().map(|(at, what)| (at.wrapping_mul(4), what)).collect()
+}

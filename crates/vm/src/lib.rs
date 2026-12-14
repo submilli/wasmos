@@ -68,6 +68,7 @@ pub(crate) mod validate;
 pub(crate) mod vm_handles;
 pub mod vnet;
 
+pub use aarch64::{A64_NATIVE_ENV, a64_native};
 pub use backtrace::demangle_symbol;
 pub use disk_cache::{
     DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES, cache_module_version, default_disk_cache_dir,

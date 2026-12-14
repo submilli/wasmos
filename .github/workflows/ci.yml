@@ -94,6 +94,15 @@ jobs:
       - name: Compare translated AArch64 code with every vector recorded on a processor
         run: cargo test -p wasmos-vm --test aarch64_differential every_vector_matches_the_processor_in_translated_code -- --ignored
 
+      # On an arm64 host an executable's code can be machine code made of its own instructions
+      # (`docs/arch.md` section 8.17). The tests ask for it; on the other host they run compiled code.
+      - name: Run AArch64 executables as native code
+        run: cargo test -p wasmos-vm --test aarch64_native
+
+      - name: Compare native AArch64 code with every vector recorded on a processor
+        if: matrix.target == 'linux-arm64'
+        run: cargo test -p wasmos-vm --test aarch64_native every_vector_matches_the_processor_in_native_code -- --ignored
+
   # Every instruction vector recorded on an AArch64 processor (`crates/aarch64/tests/vectors/`),
   # run as translated code on linux-x86_64, and as code a program generates, on the interpreter
   # and in regions. The job above runs the translated code on the other hosts; the workspace

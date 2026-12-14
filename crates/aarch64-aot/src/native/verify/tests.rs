@@ -1,0 +1,251 @@
+//! Small pieces of code, each right but for one thing.
+#![allow(clippy::panic, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+
+use wasmos_aarch64::encode::asm;
+
+use super::{verify, Owned, Why};
+use crate::native::buffer::{Blob, Trap};
+use crate::native::{slot, Host};
+
+const OWNED: Owned = Owned { mem: 23, stack: 22, t0: 26, t1: 28 };
+const HOST: Host = Host { address_bits: 38 };
+const SPACE: u64 = (1 << 38) - 1;
+const MEM: u8 = OWNED.mem;
+const STACK: u8 = OWNED.stack;
+const T0: u8 = OWNED.t0;
+const T1: u8 = OWNED.t1;
+
+/// What `verify` says of `words` followed by `table`, with a trap at each word of `traps`.
+fn read(words: &[u32], traps: &[(usize, Trap)], table: &[u32]) -> Result<(), (u32, Why)> {
+    let blob = Blob {
+        words: words.iter().chain(table).copied().collect(),
+        code: words.len() as u32,
+        traps: traps.iter().map(|&(at, trap)| (at as u32 * 4, trap)).collect(),
+        calls: Vec::new(),
+    };
+    verify(&blob, OWNED, HOST).map_err(|refused| (refused.at, refused.why))
+}
+
+fn why(words: &[u32], traps: &[(usize, Trap)]) -> Option<Why> {
+    read(words, traps, &[]).err().map(|(_, why)| why)
+}
+
+fn and(rd: u8, rn: u8, mask: u64) -> u32 {
+    asm::and_imm(rd, rn, mask).unwrap_or(asm::UDF)
+}
+
+/// `x2 = [x1 + 8]`, as the code reads the memory.
+fn load() -> Vec<u32> {
+    vec![and(T0, 1, SPACE), asm::add_reg(T0, MEM, T0), asm::ldr(2, T0, 8), asm::RET]
+}
+
+#[test]
+fn an_access_goes_through_an_address_of_the_memory() {
+    let site = [(2, Trap::Memory)];
+    assert_eq!(why(&load(), &site), None);
+    // Through the guest's register itself.
+    let mut raw = load();
+    raw[2] = asm::ldr(2, 1, 8);
+    assert_eq!(why(&raw, &site), Some(Why::Access));
+    // Not cut to the address space: the two instructions are then not what makes an
+    // address, and the second is one that names the memory's base.
+    let mut wide = load();
+    wide[0] = and(T0, 1, (1 << 40) - 1);
+    assert_eq!(why(&wide, &site), Some(Why::Register));
+    // Something else added to it.
+    let mut other = load();
+    other[1] = asm::add_reg(T0, 3, T0);
+    assert_eq!(why(&other, &site), Some(Why::Access));
+    // The address changed before it is used.
+    let mut moved = load();
+    moved.insert(2, asm::add_imm(T0, T0, 8, false));
+    assert_eq!(why(&moved, &[(3, Trap::Memory)]), Some(Why::Access));
+    // An index register beside it.
+    let mut indexed = load();
+    indexed[2] = 0xf862_6800 | u32::from(T0) << 5 | 2;
+    assert_eq!(why(&indexed, &site), Some(Why::Access));
+    // Written back to.
+    let mut back = load();
+    back[2] = asm::ldp(asm::Index::Post, 2, 3, T0, 16);
+    assert_eq!(why(&back, &site), Some(Why::Access));
+    // A fault there would not be a trap.
+    assert_eq!(why(&load(), &[]), Some(Why::TrapSite));
+    // A second access through the same address is as good as the first.
+    let mut twice = load();
+    twice.insert(3, asm::stur(4, T0, -8));
+    assert_eq!(why(&twice, &[(2, Trap::Memory), (3, Trap::Memory)]), None);
+}
+
+#[test]
+fn what_a_branch_brings_is_what_all_of_them_bring() {
+    let site = [(3, Trap::Memory)];
+    // A branch over the two instructions that make the address.
+    let jumped = [asm::b(3), and(T0, 1, SPACE), asm::add_reg(T0, MEM, T0), asm::ldr(2, T0, 0), asm::RET];
+    assert_eq!(why(&jumped, &site), Some(Why::Access));
+    // A branch back to the access, from where the register is anything.
+    let back = [and(T0, 1, SPACE), asm::add_reg(T0, MEM, T0), asm::add_imm(2, 2, 1, false), asm::ldr(2, T0, 0), asm::b_cond(1, -1), asm::RET];
+    assert_eq!(why(&back, &site), Some(Why::Access));
+    // Into the middle of the two, which are then not read as one.
+    let middle = [asm::b_cond(0, 2), and(T0, 1, SPACE), asm::add_reg(T0, MEM, T0), asm::ldr(2, T0, 0), asm::RET];
+    assert_eq!(why(&middle, &site), Some(Why::Register));
+    // Out of the code.
+    assert_eq!(why(&[asm::b(5), asm::RET], &[]), Some(Why::Branch));
+    assert_eq!(why(&[asm::b(-1), asm::RET], &[]), Some(Why::Branch));
+    // Off the end of it.
+    assert_eq!(why(&[asm::add_imm(1, 1, 1, false)], &[]), Some(Why::Branch));
+}
+
+#[test]
+fn the_hosts_registers_are_the_hosts() {
+    let ends = |word: u32| why(&[word, asm::RET], &[]);
+    assert_eq!(ends(asm::add_imm(1, 2, 3, false)), None);
+    for host in [MEM, 29, 18, 30] {
+        assert_eq!(ends(asm::add_imm(host, 2, 3, false)), Some(Why::Register), "x{host} written");
+        assert_eq!(ends(asm::add_reg(1, 2, host)), Some(Why::Register), "x{host} read");
+    }
+    assert_eq!(ends(asm::add_imm(asm::SP, asm::SP, 16, false)), Some(Why::Register));
+    assert_eq!(ends(asm::ldr(1, asm::SP, 0)), Some(Why::Register));
+    // The record of a function, and nothing else of the host's stack.
+    let record = [asm::stp(asm::Index::Pre, 30, 3, asm::SP, -16), asm::ldp(asm::Index::Post, 30, T1, asm::SP, 16), asm::RET];
+    assert_eq!(why(&record, &[]), None);
+    assert_eq!(ends(asm::stp(asm::Index::Pre, 30, 3, asm::SP, -32)), Some(Why::Register));
+    assert_eq!(ends(asm::ldp(asm::Index::Post, 30, 3, asm::SP, 16)), Some(Why::Register));
+    // A return is by the link register.
+    assert_eq!(why(&[0xd65f_0000 | 5 << 5], &[]), Some(Why::Indirect));
+}
+
+#[test]
+fn only_the_listed_instructions() {
+    let ends = |word: u32| why(&[word, asm::RET], &[]);
+    // svc, brk, a hint, msr tpidr_el0, mrs fpcr, dc zva.
+    for word in [0xd400_0001, 0xd420_0000, 0xd503_201f, 0xd51b_d040, 0xd53b_4400, 0xd50b_7421_u32] {
+        assert_eq!(ends(word), Some(Why::Instruction), "{word:#x}");
+    }
+    assert_eq!(ends(asm::UDF), Some(Why::Instruction));
+    assert_eq!(why(&[asm::UDF], &[(0, Trap::Unreachable)]), None);
+    // The flags are the guest's.
+    assert_eq!(ends(0xd53b_4200), None);
+    assert_eq!(ends(0xd51b_4200), None);
+    // An address of the code in a guest register.
+    assert_eq!(ends(asm::adrp(3, 0)), Some(Why::Instruction));
+}
+
+#[test]
+fn the_frame_has_slots_of_the_guests_and_of_the_engines() {
+    let ends = |word: u32| why(&[word, asm::RET], &[]);
+    assert_eq!(ends(asm::stur(3, 29, slot::offset(slot::GUEST))), None);
+    assert_eq!(ends(asm::ldur(3, 29, slot::offset(slot::COUNT - 1))), None);
+    assert_eq!(ends(asm::ldur(T1, 29, slot::offset(slot::LIMIT))), None);
+    for engines in [slot::VMCTX, slot::EPOCH, slot::DEADLINE, slot::LIMIT, slot::MEM, slot::HOST_FPCR] {
+        assert_eq!(ends(asm::stur(3, 29, slot::offset(engines))), Some(Why::Frame), "slot {engines} written");
+        assert_eq!(ends(asm::ldur(3, 29, slot::offset(engines))), Some(Why::Frame), "slot {engines} read");
+    }
+    assert_eq!(ends(asm::ldur(3, 29, slot::offset(slot::COUNT))), Some(Why::Frame));
+    assert_eq!(ends(asm::ldur(3, 29, 8)), Some(Why::Frame));
+    // The epoch is read through its slot, and only so.
+    let epoch = [asm::ldur(T0, 29, slot::offset(slot::EPOCH)), asm::ldr(T0, T0, 0), asm::RET];
+    assert_eq!(why(&epoch, &[]), None);
+    assert_eq!(why(&[epoch[0], asm::ldr(T0, T0, 8), asm::RET], &[]), Some(Why::Frame));
+    assert_eq!(why(&[epoch[1], asm::RET], &[]), Some(Why::Access));
+}
+
+/// The stack pointer moved down, and the test of it before the code goes on.
+fn moved(by: u16) -> Vec<u32> {
+    vec![
+        asm::sub_imm(STACK, STACK, by, false),
+        asm::ldr(1, STACK, 16),
+        asm::sub_reg(T1, STACK, MEM),
+        asm::sub_imm(T1, T1, 0x10, true),
+        asm::lsr(T1, T1, 38),
+        asm::cbz(true, true, T1, 2),
+        asm::RET,
+        asm::UDF,
+    ]
+}
+
+#[test]
+fn the_stack_pointer_stays_an_address_of_the_memory() {
+    let sites = [(1, Trap::Memory), (7, Trap::Unreachable)];
+    assert_eq!(why(&moved(48), &sites), None);
+    // Returned without the test.
+    assert_eq!(why(&[asm::sub_imm(STACK, STACK, 48, false), asm::RET], &[]), Some(Why::Stack));
+    // The test of something else.
+    let mut other = moved(48);
+    other[2] = asm::sub_reg(T1, 3, MEM);
+    assert!(why(&other, &sites).is_some());
+    // Moved further than the pages around the memory are sure to reach.
+    let mut far = moved(4000);
+    far.insert(0, asm::sub_imm(STACK, STACK, 4000, false));
+    assert_eq!(why(&far, &[(2, Trap::Memory), (8, Trap::Unreachable)]), Some(Why::Stack));
+    assert_eq!(why(&[asm::sub_imm(STACK, STACK, 16, true), asm::RET], &[]), Some(Why::Stack));
+    // Set from a register: cut to the address space, or not at all.
+    let set = [
+        asm::sub_imm(STACK, 9, 0x10, true),
+        and(STACK, STACK, SPACE),
+        asm::add_reg(STACK, MEM, STACK),
+        asm::add_imm(STACK, STACK, 0x10, true),
+        asm::RET,
+    ];
+    assert_eq!(why(&set, &[]), None);
+    for skipped in 1..4 {
+        let mut short = set.to_vec();
+        short.remove(skipped);
+        assert!(why(&short, &[]).is_some(), "without step {skipped}");
+    }
+    assert_eq!(why(&[asm::mov_reg(STACK, 9), asm::RET], &[]), Some(Why::Register));
+}
+
+/// The start of the code as `table` makes it: an address in `t0`, less the first, is looked
+/// up in a table of four entries and jumped to.
+fn dispatch(entries: [u32; 4]) -> (Vec<u32>, Vec<u32>) {
+    let mut words = vec![
+        and(T0, T0, 3 << 2),
+        asm::adrp(T1, 0),
+        asm::add_imm(T1, T1, 0, false),
+        asm::add_reg(T1, T1, T0),
+        0xb980_0000 | u32::from(T1) << 5 | u32::from(T0),
+        asm::cbz(false, true, T0, 3),
+        asm::add_reg(T0, T1, T0),
+        asm::br(T0),
+        asm::RET,
+        asm::add_imm(1, 1, 1, false),
+        asm::RET,
+    ];
+    let table = words.len() as u16 * 4;
+    words[2] = asm::add_imm(T1, T1, table, false);
+    (words, entries.to_vec())
+}
+
+/// The entry of the table at `index` for the word `to` of [`dispatch`]'s code.
+fn entry(index: i32, to: i32) -> u32 {
+    ((to - (11 + index)) * 4) as u32
+}
+
+#[test]
+fn a_jump_through_a_register_is_through_the_table() {
+    let (words, table) = dispatch([entry(0, 9), 0, entry(2, 8), 0]);
+    assert_eq!(read(&words, &[], &table), Ok(()));
+    // An entry that leads past the code, and one into a word.
+    assert_eq!(read(&words, &[], &[entry(0, 12), 0, 0, 0]), Err((11, Why::Table)));
+    assert_eq!(read(&words, &[], &[0, entry(1, 9) | 2, 0, 0]), Err((12, Why::Table)));
+    assert_eq!(read(&words, &[], &[entry(0, 9), 0, 0]), Err((11, Why::Table)));
+    // The index is not cut to the table.
+    let mut wide = words.clone();
+    wide[0] = and(T0, T0, 7 << 2);
+    assert_eq!(read(&wide, &[], &table).map_err(|(_, why)| why), Err(Why::Access));
+    // Another table.
+    let mut elsewhere = words.clone();
+    elsewhere[2] = asm::add_imm(T1, T1, 8, false);
+    assert_eq!(read(&elsewhere, &[], &table).map_err(|(_, why)| why), Err(Why::Access));
+    // The address is the guest's.
+    let mut guests = words.clone();
+    guests[6] = asm::add_reg(T0, 5, T0);
+    assert_eq!(read(&guests, &[], &table), Err((7, Why::Indirect)));
+    assert_eq!(why(&[asm::br(5)], &[]), Some(Why::Indirect));
+    assert_eq!(why(&[asm::blr(T0), asm::RET], &[]), Some(Why::Indirect));
+    // An entry of the table says where code is, so what is there is read as code that
+    // anything may have come before.
+    let (mut relies, _) = dispatch([0; 4]);
+    relies[9] = asm::ldr(2, T0, 0);
+    assert_eq!(read(&relies, &[(9, Trap::Memory)], &[entry(0, 9), 0, 0, 0]), Err((9, Why::Access)));
+}

@@ -1101,6 +1101,113 @@ translated module ──br/blr/ret──► directory[pc >> 16] ──► anothe
 - *The dyncall tests* (`crates/vm/tests/a64_dyncall_*.rs`, `a64_tier.rs`) run each guest on the interpreter and translated and compare what it wrote: calls with every kind of argument, calls out, system calls, signals in a loop, fault handlers that read and change the registers, `fork` under AArch64 frames, and code that changes with and without `ic ivau`.
 - *A translated program that generates code* (`crates/vm/tests/aarch64_generated.rs`, `fixtures/aarch64/dyn/jit.c`): calls into generated code and back, a loop that is translated and then changed in place, a system call, a fault repaired from the registers, a signal in a loop, a second thread, a `fork` child, and pages that stop being executable.
 
+### 8.17 AArch64 code reused on arm64 hosts
+
+On an arm64 host the instructions of a `linux/aarch64` executable are instructions the processor runs. Section 8.15 lowers every one of them to Cranelift IR and compiles it again. That costs 1.4 to 4 times the same program as WebAssembly on scalar code, and a host call per Advanced SIMD instruction, 320 to 420 ns each (SUB-2734 has the measurement). This section is a second way to run the executable's code on such a host: machine code built from the guest's own instructions.
+
+**What does not change.** The result is the module of 8.15: the envelope, the imports, the tables, the register file of globals, signals, threads and `fork`. Every guest function is still compiled by Cranelift as well, and that code is what runs whatever the native code leaves. On an x86-64 host there is only that code. Both give the same results, and the same tests hold both to it.
+
+**When it is used.** With `WASMOS_A64_NATIVE=1` in the kernel's environment, on an arm64 host with the atomic instructions of Armv8.1 (`a64_native` in `crates/vm/src/aarch64.rs`). It is off without that, because of what it changes for whoever debugs a guest (below). The answer is part of the key a compiled module is cached under. It is for executables: what a dynamic linker maps runs at an address chosen at run time, and this code is built for one address. A dynamically linked program therefore has its executable so and its libraries compiled.
+
+**Where it lives.** In `wasmos-aarch64-aot` (`native/`, and `machine.rs` where it meets the engine). `wasmos-vm` passes the switch and knows nothing else. Two things are outside the crate:
+
+- The engine's hook, `ForeignFunctionSource::machine_code`: a function body as a finished buffer of machine code with its trap sites and relocations, beside `translate`. It has no instruction set in it ([15](#15-wasmtime-integration)).
+- Rewriting the register fields of an instruction word, and the instructions the code's own sequences are made of, are `wasmos-aarch64`'s (`encode/`), next to the decoder and checked against it: a rewritten word decodes to the original instruction with its registers mapped.
+
+Everything in `native/` and `encode/` turns bytes into bytes, and is built and tested on every host. Whether the code is used is decided from the engine's target (`machine::host`), which also has to keep a memory in one reservation the size of the address space, with a guard longer than any instruction's offset.
+
+**One body for the program.** All of the executable's code becomes one function of the module, a body of machine code that the engine did not compile. Seven more functions go with it:
+
+| Function | Made by | What it is |
+|---|---|---|
+| the code | `native/emit.rs` | every guest function, with a calling convention of its own, and a table from guest addresses to it |
+| entry | `native/thunk.rs` | `(address) -> address`, like a compiled guest function: loads the registers from the globals, makes the frame, runs the code from the address, stores the registers |
+| three helpers' thunks | `native/thunk.rs` | what the code calls for something only compiled code does: stores the registers, calls the helper, loads them again |
+| three helpers | Cranelift (`lower/`) | run a block the code has not got (`fallback`), the engine's preemption check with the delivery of a signal (`poll`), and a fault at an address the code refused (`fault`) |
+
+Compiled code enters the code wherever one guest function reaches another: a call, a return, a jump through a register. So a thread is in native code nearly always: it comes out for a system call, for the rest of the function that makes it.
+
+**Registers.** The code has 28 host registers: all but `sp`, `x29`, `x30`, which are the host's stack, frame and link, and `x18`, which is the platform's on macOS. The plan is made once for a program from how often its code names each register (`weigh.rs`, `plan.rs`):
+
+- 24 guest registers are in host registers, in the one of the same number wherever that is free, so most instructions are copied unchanged. The guest's link register is always one of them.
+- The guest's stack pointer is in a host register as a host address (below).
+- One register holds the address of the memory and two are the code's own, to compute in.
+- The seven guest registers used least are in the frame the entry thunk makes. An instruction that names one is rewritten onto a register of the code's, loaded before it and stored after.
+- `v0` to `v31` and the flags are the host's. `TPIDR_EL0`, `FPCR` and `FPSR` are the guest's values in the frame, and the host's own are untouched.
+
+**Loops that borrow.** A loop that neither calls nor makes a system call, and uses a register of the frame more than it would cost to move it, has that register in a host register for as long as it runs, in place of the one the loop uses least (`Regs::lend`, `lend.rs`). The two change places on every way into the loop and out of it, and nowhere else is the plan different.
+
+**Memory.** An access is the guest's own instruction at the end of a short sequence. The guest address is tested without touching the flags: it must be above the null page and inside the address space, or the code goes to the `fault` helper with it. Then it is cut to the address space, added to the memory's address, and the access is made at the result with the instruction's offset. Only such a result is ever used as an address. An access in a page the process has not mapped, or may not use so, faults at an instruction the engine knows as a trap site, and is the trap it is in compiled code. Two things keep the sequence short: an address register that was tested in a block is not tested again in it, and the next access at a small distance from the last uses the host address that was computed for it.
+
+**The stack pointer** is kept as a host address, so an access through it is one instruction, and so is a function's `sub sp, sp, #n`. What keeps it an address of the memory:
+
+- Any other write to it tests the value like an address and cuts it to the address space. A value that fails the test is a fault there, where compiled code would fault at the first access through it.
+- It may move by constants without a test for as long as their sum is under 4 KiB. Before a block ends it is tested again if it moved. The engine's guard after the memory, and the null page before the first address the test lets through, are longer than that plus any instruction's offset.
+- The entry thunk tests the value in the global, and goes to compiled code with one that fails. The thunks of the helpers test it after the helper.
+
+A fault of the host below the memory is not a trap to the engine but the end of the process, which is why no access may be allowed there.
+
+**Calls.** A guest `bl` is the host's `bl`, and a guest `ret` the host's `ret`, so returns are predicted as in the program run natively. A function gives back two registers: the guest address to go on at, and zero if that is the address its caller put in the guest's link register. A caller that gets something else does not go on but gives the same address to its own caller, down to the entry thunk: that is `longjmp`, a goroutine switch, and a block the code has not got. A function that calls keeps what its caller expects on the host stack beside the host's return address, and its entry checks the engine's stack limit.
+
+**The table** has an entry for every instruction of the program's code: where the code for the block that starts there is, or nothing. A jump or call through a register, and the entry thunk, find their way through it, with the index cut to its size. A miss goes to the `fallback` helper.
+
+**Exclusive loads and stores** are the host's, and the host's reservation is not the one compiled code keeps for the same instructions. A window is every place in a function where a load's reservation may be held and a store may still come for it, found from the function's blocks (`window.rs`). A call, a system call and a jump out of the function end it.
+
+- The blocks of a window are built together or left to compiled code together. A store that never found its load's reservation would fail every time, and a program that tries again would not end. An exclusive instruction whose other half is not in the function is left to compiled code for the same reason.
+- The code adds no access to memory in a window: no register of the frame, no preemption check, no borrowed register changing places. A block that would need one is left, and its window with it.
+- A store a few instructions after its load is not put over the end of a page of the code. The host's kernel brings in a page of code when it first runs, and the processor has no reservation after that.
+
+**Floating point.** The model of 8.15 is the processor's behaviour with `FPCR.DN` set and every other field at reset, which is how the vectors were recorded. Native code runs with exactly that `FPCR`: the thunks set it and put the host's back.
+
+**What it leaves to compiled code.** A block is built or it is not (`Skip`): a system call, `brk`, `ic ivau`, a system register that is not one of the above, an instruction the encoder cannot move to other registers, a move of the stack pointer it cannot bound. A block that is not built is run by the compiled function, entered at that block; the rest of that function's activation is then compiled code, and its calls and its return enter the native code again. In the fixtures and the benchmark programs that is 0.05 to 6 percent of the blocks. If the build of a program fails as a whole, or the verifier refuses it, the body is a single jump to `fallback` and the program runs as in 8.15.
+
+**Safety.** A body compiled by Cranelift cannot reach what a WebAssembly body could not, because the engine builds every access. This body gives that up. What stands in for it is a verifier (`native/verify.rs`, `verify/`) that reads the finished code before the engine gets it. It shares only the decoder with the emitter, and `architecture_guards_native.rs` keeps it so: a mistake in a template or an encoder is then not made twice. It walks the code once with what is known of the code's two registers at each instruction, joined where branches meet, and accepts:
+
+- an instruction that computes on registers, from the same list the emitter copies from, naming none of the host's registers;
+- the code's own sequences, whole: the two instructions that make a host address, the test and the write of the stack pointer, the look-up in the table, the reads of the frame's slots that are the engine's;
+- an access only through a host address made so, or through the stack pointer, without write-back, at a trap site;
+- a branch only to an instruction of the code, a jump through a register only with an address from the table, a return only by the link register; and a table whose every entry leads to an instruction.
+
+It refuses everything else, a system call and a write to a system register among it. What it does not prove: that the records on the host stack are popped as they were pushed, and that the thunks are right, which are a few fixed sequences that do not depend on the program.
+
+**What a guest can tell.**
+
+- A crash report names one function, the code, where compiled code gives a frame for each of the program's functions.
+- A stack pointer that is no address of the process is a fault where it is set, not where it is first used.
+- Compiling takes as long as without: every function is still compiled, since any block may be needed. The code's table is four bytes for every instruction from the first of the program's code to the last, whatever is between.
+
+**How it is known to be right.** `crates/vm/tests/aarch64_native.rs` asks for the code and runs the programs of 8.15 and the vectors, which on an arm64 host are then the processor's own answers through this code's sequences: one in sixteen in the workspace tests, all of them in CI on the arm64 host. The emitter, the verifier, and the verifier's refusal of real code with one instruction changed are tested on every host (`crates/aarch64-aot/tests/native.rs`).
+
+**Measured** on Apple silicon, release build, the benchmark of `tests/bench/aarch64_exe.py`, milliseconds:
+
+| case | native | compiled | own code | compiled / own code | own code / native |
+|---|---:|---:|---:|---:|---:|
+| sha256, not vectorised | 164 | 308 | 203 | 1.5× | 1.2× |
+| nbody, not vectorised | 177 | 562 | 189 | 3.0× | 1.1× |
+| matmul, not vectorised | 304 | 1826 | 688 | 2.7× | 2.3× |
+| fib, not vectorised | 87 | 327 | 96 | 3.4× | 1.1× |
+| indirect, not vectorised | 127 | 822 | 203 | 4.0× | 1.6× |
+| sort, not vectorised | 85 | 254 | 140 | 1.8× | 1.7× |
+| threads, not vectorised | 36 | 93 | 93 | 1.0× | 2.6× |
+| sha256 | 157 | 6955 | 195 | 35.7× | 1.2× |
+| nbody | 161 | 120557 | 171 | 706× | 1.1× |
+| matmul | 135 | 197854 | 219 | 904× | 1.6× |
+| simd-int | 12 | 4002 | 16 | 253× | 1.3× |
+| simd-bytes | 1.64 | 1593 | 2.43 | 654× | 1.5× |
+| simd-float | 2.19 | 3412 | 6.79 | 502× | 3.1× |
+| dispatch-goto | 57 | 187 | 173 | 1.1× | 3.0× |
+| dispatch-switch | 73 | 400 | 109 | 3.7× | 1.5× |
+| go-fib | 92 | 951 | 212 | 4.5× | 2.3× |
+| go-iface | 205 | 1912 | 564 | 3.4× | 2.8× |
+| go-sort | 97 | 365 | 164 | 2.2× | 1.7× |
+| go-trees | 35 | 638 | 64 | 10.0× | 1.8× |
+| go-map | 253 | 757 | 355 | 2.1× | 1.4× |
+| go-chan | 146 | 931 | 569 | 1.6× | 3.9× |
+| go-json | 53 | 583 | 86 | 6.8× | 1.6× |
+| go-text | 30 | 12692 | 34 | 373× | 1.1× |
+
+"Native" is the same source built for the host and run by the processor, "compiled" is 8.15. Code that computes is within 1.1 to 2.3 times the processor. What stays further away is what leaves the code often: `threads` and `go-chan` make a system call or take a lock every few hundred instructions, and each system call runs the rest of its function as compiled code. The vectorised programs gain the most because 8.15 does not compile Advanced SIMD at all.
+
 ## 9. Threads
 
 ### 9.1 Model
@@ -1613,6 +1720,7 @@ WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not
 | Calling `__submilli_signal_poll` from the cold slow path of the epoch check when requested on the Store | added; delivers handled signals into compute loops with zero fast-path overhead ([10.1](#101-delivery-runs-inside-wasm)) |
 | Compiling a module whose function bodies are supplied as Cranelift IR by the embedder instead of being translated from the code section: `CodeBuilder::compile_module_with_foreign_code` and the `ForeignFunctionSource` trait | added; how `linux/riscv64` and `linux/aarch64` executables are compiled ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time), [8.15](#815-aarch64-executables)). The fork gains no knowledge of either instruction set |
 | Letting such a function answer a requested signal poll itself: `ForeignFunctionSource::takes_signal_poll`, `ForeignCx::entry_poll` and `ForeignCx::loop_header_with_poll`. The epoch check then branches to a block of the function instead of calling `__submilli_signal_poll` | added; how a signal reaches a RISC-V compute loop, whose registers only the function itself can store ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) |
+| Letting the embedder supply a function's body as finished machine code: `ForeignFunctionSource::machine_code`, which is asked before `translate` and gets a `ForeignMachineCx` (the target, the engine's settings, where the VM context keeps globals, memories and limits, and a name for each function of the module to call). The body is a buffer with its trap sites and relocations and may ask for an alignment; the engine takes it as it takes its own compiled code | added; how the code of a `linux/aarch64` executable is reused on an arm64 host ([8.17](#817-aarch64-code-reused-on-arm64-hosts)). The fork knows no instruction set here either: what is in the buffer, and that it is safe, is the embedder's to say, and `wasmos-aarch64-aot` has a verifier for it |
 | Lifting the size up to which a table's contents are computed at compile time: `Config::precomputed_table_limit` (Wasmtime's default stays 1 Mi elements) | added; a translated executable's table had one slot per two bytes of code (sixteen now), and above the default its start function set each slot in turn and took gigabytes to compile ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) |
 | Guard-zone index clamping (`index > memory_reservation` → `memory_reservation`) before `+ offset` on immovable `memory64` heaps, paired with `minimum <= memory_reservation` enforcement | added; deduplicates `memory64` bounds/Spectre checks across struct fields via GVN and folds `+ offset` into `[reg + #imm]` while keeping OOB accesses inside the `PROT_NONE` guard region |
 

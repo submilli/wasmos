@@ -1,0 +1,175 @@
+//! What goes after a function's blocks, and the tests that lead there.
+
+use wasmos_aarch64::encode::asm;
+
+use super::buffer::{Callee, Helper, Trap};
+use super::emit::{Emit, Stub};
+use super::slot;
+use crate::program::Block;
+
+impl Emit<'_> {
+    /// What goes after a function's blocks: its stubs and the ways out of it.
+    pub(super) fn cold(&mut self, blocks: &[Block]) {
+        while let Some((region, stub)) = self.f.stubs.pop_front() {
+            self.enter(region);
+            self.stub(stub);
+        }
+        self.enter(None);
+        let (t0, t1) = (self.regs.t0, self.regs.t1);
+        if self.f.faults {
+            // `t0` is the address; `t1` the instruction's.
+            self.code.bind(self.f.fault);
+            self.code.emit(asm::stur(t0, 29, slot::offset(slot::ADDR)));
+            self.code.emit(asm::mov_reg(t0, t1));
+            self.helper(Helper::Fault);
+            self.code.b(self.f.exit);
+        }
+        self.code.bind(self.f.leave);
+        self.helper(Helper::Fallback);
+        self.code.bind(self.f.exit);
+        if self.f.framed {
+            self.code.emit(asm::ldp(asm::Index::Post, 30, t1, asm::SP, 16));
+            self.code.emit(asm::eor_reg(t1, t1, t0));
+        } else {
+            // Whether this is where the caller expects is not known here: say it is not.
+            self.code.emit(asm::movz(t1, 1, 0));
+        }
+        self.code.emit(asm::RET);
+        self.code.bind(self.f.overflow);
+        self.code.trap(Trap::Stack);
+        self.code.emit(asm::UDF);
+        // Where a block of a region is entered from outside it.
+        for block in blocks {
+            let region = self.region_of(block.start);
+            if let (Some(_), Some(outer), Some(inner)) = (region, self.outer_label(block.start), self.block_label(block.start)) {
+                self.enter(region);
+                self.code.bind(outer);
+                self.borrow();
+                self.code.b(inner);
+            }
+        }
+        self.enter(None);
+    }
+
+    /// Calls a function of the module. In a function without a frame the link register
+    /// holds the way back, and is kept.
+    pub(super) fn helper(&mut self, helper: Helper) {
+        self.give_back();
+        if self.f.framed {
+            self.code.call(Callee::Thunk(helper));
+        } else {
+            self.code.emit(asm::stp(asm::Index::Pre, 30, asm::ZR, asm::SP, -16));
+            self.code.call(Callee::Thunk(helper));
+            self.code.emit(asm::ldp(asm::Index::Post, 30, self.regs.t1, asm::SP, 16));
+        }
+        self.borrow();
+    }
+
+    /// Puts the record of a function with a frame on the host stack, and traps if the stack
+    /// is used up. Uses `t1`.
+    pub(super) fn push_record(&mut self) {
+        let (t1, overflow) = (self.regs.t1, self.f.overflow);
+        let link = self.regs.link();
+        self.code.emit(asm::stp(asm::Index::Pre, 30, link, asm::SP, -16));
+        self.code.emit(asm::ldur(t1, 29, slot::offset(slot::LIMIT)));
+        self.code.emit(asm::sub_ext(t1, asm::SP, t1, 3, 0));
+        if self.f.very_near {
+            self.code.tbz(true, t1, 63, overflow);
+        } else {
+            self.code.emit(asm::lsr(t1, t1, 63));
+            self.code.cbz(true, true, t1, overflow);
+        }
+    }
+
+    /// The engine's preemption check, at the start of the block at `pc`.
+    pub(super) fn poll(&mut self, pc: u64) {
+        let (t0, t1) = (self.regs.t0, self.regs.t1);
+        let (at, back) = (self.code.label(), self.code.label());
+        self.code.emit(asm::ldur(t0, 29, slot::offset(slot::EPOCH)));
+        self.code.emit(asm::ldr(t0, t0, 0));
+        self.code.emit(asm::ldur(t1, 29, slot::offset(slot::DEADLINE)));
+        self.code.emit(asm::sub_reg(t0, t0, t1));
+        // Not negative: the deadline has come.
+        if self.f.very_near {
+            self.code.tbz(false, t0, 63, at);
+        } else {
+            self.code.emit(asm::lsr(t0, t0, 63));
+            self.code.cbz(false, true, t0, at);
+        }
+        self.code.bind(back);
+        self.later(Stub::Poll { at, back, pc });
+    }
+
+    pub(super) fn stub(&mut self, stub: Stub) {
+        let (t0, t1) = (self.regs.t0, self.regs.t1);
+        match stub {
+            Stub::Poll { at, back, pc } => {
+                self.code.bind(at);
+                self.mov(t0, pc);
+                self.helper(Helper::Poll);
+                // Back with the same address: nothing was delivered, go on.
+                self.mov(t1, pc);
+                self.code.emit(asm::eor_reg(t1, t1, t0));
+                self.jump_if_zero(t1, back);
+                self.give_back();
+                self.code.b(self.f.exit);
+            }
+            Stub::Fault { at, pc, guest, offset } => {
+                self.code.bind(at);
+                // The address the access would have been at, as a fault reports it.
+                if offset < 0 {
+                    self.sub_const(t0, guest, offset.unsigned_abs(), t1);
+                } else {
+                    self.add_const(t0, guest, offset.unsigned_abs(), t1);
+                }
+                self.mov(t1, pc);
+                self.give_back();
+                self.code.b(self.f.fault);
+            }
+            Stub::Goto { at, target } => {
+                self.code.bind(at);
+                self.goto(target);
+            }
+            Stub::Nested { at, to } => {
+                self.code.bind(at);
+                self.give_back();
+                match to {
+                    Some(to) => self.code.bl(to),
+                    None => self.code.emit(asm::blr(t0)),
+                }
+                self.code.b(self.f.exit);
+            }
+            Stub::CallMiss { range, entry, back } => {
+                self.missed(range, entry);
+                self.give_back();
+                self.code.bl(self.shared.call_out);
+                self.borrow();
+                self.code.b(back);
+            }
+            Stub::JumpMiss { range, entry } => {
+                self.missed(range, entry);
+                self.give_back();
+                self.code.b(self.f.leave);
+            }
+            Stub::Left { at, pc } => {
+                self.code.bind(at);
+                self.code.emit(asm::sub_reg(t0, self.regs.stack(), self.regs.mem));
+                self.mov(t1, pc);
+                self.give_back();
+                self.code.b(self.f.fault);
+            }
+            Stub::CallMid { at, back } => {
+                self.code.bind(at);
+                self.give_back();
+                self.code.bl(self.shared.mid);
+                self.borrow();
+                self.code.b(back);
+            }
+            Stub::JumpMid { at } => {
+                self.code.bind(at);
+                self.give_back();
+                self.code.b(self.shared.mid);
+            }
+        }
+    }
+}

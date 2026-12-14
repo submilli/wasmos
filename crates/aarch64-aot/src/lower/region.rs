@@ -82,6 +82,7 @@ impl Layout {
             threads: ThreadLayout { thread_clone: None, mmap: None, munmap: None, madvise: None, clone_func: 0 },
             exec_func: 0,
             state_func: 0,
+            native: None,
         }
     }
 }

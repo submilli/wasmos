@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use wasmos_abi::image::ImageFormat;
 use wasmos_abi::TargetHeader;
 use wasmtime::{Engine, Module, Val};
@@ -245,11 +245,7 @@ impl ElfArch {
 pub(crate) fn mix_cache_key(hasher: &mut Sha256, bytes: &[u8]) {
     match ElfArch::of(bytes) {
         Some(ElfArch::Riscv64) => rv64::mix_cache_key(hasher, bytes),
-        Some(ElfArch::Aarch64) => {
-            let (tag, fingerprint) = aarch64::CACHE_KEY;
-            hasher.update(tag);
-            hasher.update(fingerprint.as_bytes());
-        }
+        Some(ElfArch::Aarch64) => aarch64::mix_cache_key(hasher),
         None => {}
     }
 }

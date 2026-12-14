@@ -12,5 +12,7 @@ pub mod format;
 #[allow(dead_code)]
 pub mod image;
 #[allow(dead_code)]
+pub mod run;
+#[allow(dead_code)]
 #[path = "../../../aarch64/tests/native_vectors/stategen.rs"]
 pub mod stategen;
