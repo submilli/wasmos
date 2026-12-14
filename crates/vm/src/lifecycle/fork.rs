@@ -36,7 +36,7 @@ use crate::process_vm::{
     ChargedFiber, PostStep, ProcessVm, ProcessVmParts, ThreadVm, new_process_store,
     reserve_fiber_stack,
 };
-use crate::rv64_link::Rv64Link;
+use crate::elf_link::ElfLink;
 use crate::state::{DynamicProcessVm, StoreData};
 use crate::thread_ctx::{DynamicThreadContext, StaticThreadContext, ThreadContext};
 
@@ -70,7 +70,7 @@ struct ChildForkHandles {
     child_ctx: ThreadContext,
     child_tls_vmas: Vec<(u64, u64)>,
     child_dyn_state: Option<DynamicProcessVm>,
-    child_rv64: Option<Rv64Link>,
+    child_elf: Option<ElfLink>,
 }
 
 async fn build_fork_child(
@@ -136,7 +136,7 @@ async fn build_fork_child(
             }),
             child_tls_vmas: snap.tls_vmas.clone(),
             child_dyn_state: Some(child_dyn),
-            child_rv64: None,
+            child_elf: None,
         })
     } else {
         let tls_i64 = snap
@@ -169,10 +169,10 @@ async fn build_fork_child(
             .set(&mut child_store, Val::I64(tls_i64))
             .map_err(KernelBug::Engine)?;
         restore_mutable_globals(&mut child_store, &child_instance, &snap.extra_globals)?;
-        let child_rv64 = match &snap.rv64 {
+        let child_elf = match &snap.elf {
             Some(parent) => {
                 let exe = (child_instance, child_kb_global);
-                Some(Rv64Link::restore(parent, linker, &mut child_store, child_mem, exe.0, exe.1).await?)
+                Some(ElfLink::restore(parent, linker, &mut child_store, child_mem, exe.0, exe.1).await?)
             }
             None => None,
         };
@@ -199,7 +199,7 @@ async fn build_fork_child(
             }),
             child_tls_vmas: Vec::new(),
             child_dyn_state: None,
-            child_rv64,
+            child_elf,
         })
     }
 }
@@ -290,7 +290,7 @@ pub(crate) async fn clone_forked_process(
             module: child_module,
             memory: child.child_mem,
             dyn_state: child.child_dyn_state,
-            rv64: child.child_rv64,
+            elf: child.child_elf,
         },
     ));
     child_vm.insert_thread(

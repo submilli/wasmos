@@ -16,7 +16,7 @@ use wasmtime::{Engine, Module};
 use crate::disk_store::DiskModuleCache;
 use crate::fault::{VmResult, classify_compile_error};
 use crate::loader::{extract_target_header, validate_v2_module};
-use crate::rv64;
+use crate::elf_image::{self, ElfArch};
 
 /// Default in-memory compiled-module cache budget per [`crate::Host`] (2 GiB).
 ///
@@ -48,13 +48,13 @@ impl ModuleCacheKey {
         Self::of(wasm_bytes, engine_config_hash, false)
     }
 
-    /// The key of `wasm_bytes`; with `object`, of a RISC-V file compiled as what a dynamic
-    /// linker maps (`rv64::compile_object`), which is other code than the same file compiled
+    /// The key of `wasm_bytes`; with `object`, of an ELF file compiled as what a dynamic
+    /// linker maps (`ElfArch::compile`), which is other code than the same file compiled
     /// as an executable.
     fn of(wasm_bytes: &[u8], engine_config_hash: [u8; 32], object: bool) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(wasm_bytes);
-        rv64::mix_cache_key(&mut hasher, wasm_bytes);
+        elf_image::mix_cache_key(&mut hasher, wasm_bytes);
         if object {
             hasher.update(b"\0object\0");
         }
@@ -341,11 +341,11 @@ impl ModuleCache {
 
         let key = ModuleCacheKey::of(wasm_bytes, engine_config_hash, object);
         self.load_or_coalesce(key, arc_id, wasm_arc, || {
-            // A RISC-V executable is translated to a module with a fixed header (`rv64`).
-            let riscv = rv64::is_image(wasm_bytes);
-            let header = match riscv {
-                true => rv64::TARGET_HEADER,
-                false => extract_target_header(wasm_bytes)?,
+            // An ELF executable is translated to a module with a fixed header (`elf_image`).
+            let elf = ElfArch::of(wasm_bytes);
+            let header = match elf {
+                Some(arch) => arch.target_header(),
+                None => extract_target_header(wasm_bytes)?,
             };
             let compiled = if let Some(loaded) =
                 disk_cache.and_then(|dc| dc.load(engine, key.content_sha256))
@@ -353,10 +353,9 @@ impl ModuleCache {
                 validate_v2_module(wasm_bytes, &loaded)?;
                 loaded
             } else {
-                let fresh = match riscv {
-                    true if object => rv64::compile_object(engine, wasm_bytes)?,
-                    true => rv64::compile(engine, wasm_bytes)?,
-                    false => Module::new(engine, wasm_bytes).map_err(classify_compile_error)?,
+                let fresh = match elf {
+                    Some(arch) => arch.compile(engine, wasm_bytes, object)?,
+                    None => Module::new(engine, wasm_bytes).map_err(classify_compile_error)?,
                 };
                 validate_v2_module(wasm_bytes, &fresh)?;
                 if let Some(dc) = disk_cache {

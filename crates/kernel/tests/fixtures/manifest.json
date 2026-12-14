@@ -6,7 +6,7 @@
       "digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489",
       "status": "manual",
       "built_on": "2026-12-02",
-      "notes": "linux/riscv64 ELF fixtures (rv64/*.elf), built by rv64/build.sh with Zig 0.16.0 (bundled clang, lld and musl). The digest is that of the official zig-aarch64-macos-0.16.0.tar.xz. scripts/rebuild-fixtures.py leaves these alone."
+      "notes": "linux/riscv64 and linux/aarch64 ELF fixtures (rv64/*.elf, aarch64/*.elf), built by rv64/build.sh and aarch64/build.sh with Zig 0.16.0 (bundled clang, lld and musl). The digest is that of the official zig-aarch64-macos-0.16.0.tar.xz. scripts/rebuild-fixtures.py leaves these alone."
     },
     "toolchain-0.2.14": {
       "digest": "sha256:bdc0eeab193621a1e3a3b2337c0b1518261aa79c1ab26c278e76b47bb7eecd97",
@@ -19,6 +19,12 @@
       "status": "manual",
       "built_on": "2025-05-30",
       "notes": "Files of Alpine Linux 3.22.0 for riscv64, as shipped (rv64/alpine/*.elf): not built here. The digest is that of alpine-minirootfs-3.22.0-riscv64.tar.gz from dl-cdn.alpinelinux.org/alpine/v3.22/releases/riscv64/, which rv64/alpine/README.md says how to take them from."
+    },
+    "alpine-3.22.0-aarch64": {
+      "digest": "sha256:74eaa1f80aceb35a69f26a7772cd22848a51921323a32b2ae057b2a4c8188fd5",
+      "status": "manual",
+      "built_on": "2025-05-30",
+      "notes": "Files of Alpine Linux 3.22.0 for aarch64, as shipped (aarch64/alpine/*.elf): not built here. The digest is that of alpine-minirootfs-3.22.0-aarch64.tar.gz from dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/, which aarch64/alpine/README.md says how to take them from."
     }
   },
   "fixtures": [
@@ -575,6 +581,161 @@
       "abi_major": 2,
       "toolchain": "alpine-3.22.0-riscv64",
       "toolchain_digest": "sha256:ae050812fadcde048e9553004d0d037b2b9c0ec6be09f303db95768a2e35551b"
+    },
+    {
+      "path": "aarch64/crash.elf",
+      "sha256": "19b9a90f8dc39a0cf86cf760ecb9b2c60f8c9e82f7b22238fb9ef160a92924ac",
+      "size": 6600,
+      "abi_major": 2,
+      "source": "aarch64/crash.c",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "aarch64/exceptions.elf",
+      "sha256": "31118f801d6035ff498e3e19688e8be6dd7e2026e105b8e1d24a5df08d3ab023",
+      "size": 213408,
+      "abi_major": 2,
+      "source": "aarch64/exceptions.cpp",
+      "expected": "aarch64/exceptions.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "aarch64/goruntime.elf",
+      "sha256": "444149729dc6372fe16905b7845e4c1c23c1659020903d312f71deff8cef8136",
+      "size": 46824,
+      "abi_major": 2,
+      "source": "aarch64/goruntime.c",
+      "expected": "aarch64/goruntime.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "aarch64/simd.elf",
+      "sha256": "b5a127ad303924e792e7896ee2a255558eeede3711b1f6846a8543ae17d5ed83",
+      "size": 68736,
+      "abi_major": 2,
+      "source": "aarch64/simd.c",
+      "expected": "aarch64/simd.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "aarch64/process.elf",
+      "sha256": "24737bdc47d3bc96cf3eb67d293aee3a58cdf4cc3cf7f4260252e184cd589b00",
+      "size": 47192,
+      "abi_major": 2,
+      "source": "aarch64/process.c",
+      "expected": "aarch64/process.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "aarch64/signals.elf",
+      "sha256": "d6d62043c462de7dae47e5e8223d78c1f984e6997f9dd2ed8ec318a3dec3bd2c",
+      "size": 19888,
+      "abi_major": 2,
+      "source": "aarch64/signals.c",
+      "expected": "aarch64/signals.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "aarch64/threads.elf",
+      "sha256": "ce25c146dbe5898a73afeff5b9bca52b88703b07a2aa6841ffe6c1f38e2dc47e",
+      "size": 31864,
+      "abi_major": 2,
+      "source": "aarch64/threads.c",
+      "expected": "aarch64/threads.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "aarch64/tables.elf",
+      "sha256": "0d4a5cc0125569febc283937eb1ccf4de6dbad81a3f4ce8bd741ac1ee9ced4ae",
+      "size": 29176,
+      "abi_major": 2,
+      "source": "aarch64/tables.c",
+      "expected": "aarch64/tables.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "aarch64/tablesfar.elf",
+      "sha256": "6473e1a4ddcffca6588b6f5e5c4445c42bb03806b58c6a723f02dcca298a0472",
+      "size": 66520,
+      "abi_major": 2,
+      "source": "aarch64/tables.c",
+      "expected": "aarch64/tables.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "aarch64/torture.elf",
+      "sha256": "a5c4a9696aa75efeb3d44f9712b21c0851b601bdbeab9e517ef6ce71dc77ab4b",
+      "size": 60928,
+      "abi_major": 2,
+      "source": "aarch64/torture.c",
+      "expected": "aarch64/torture.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "aarch64/dyn/dynamic.elf",
+      "sha256": "d7d565f2d5422236ec1a83f84e09a74f08c1f624590ec8e7fe1aa8ba2694afb6",
+      "size": 8728,
+      "abi_major": 2,
+      "source": "aarch64/dyn/dynamic.c",
+      "expected": "aarch64/dyn/dynamic.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "aarch64/dyn/dynamicfixed.elf",
+      "sha256": "9b3fff7a325df272d6df5b09e5519c713028b2194128c81b142d919118e89570",
+      "size": 8632,
+      "abi_major": 2,
+      "source": "aarch64/dyn/dynamic.c",
+      "expected": "aarch64/dyn/dynamic.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "aarch64/dyn/libgreet.elf",
+      "sha256": "c75560807575ac828b490429c058263f92ea84204f55581f92881e0d69b6df19",
+      "size": 5216,
+      "abi_major": 2,
+      "source": "aarch64/dyn/libgreet.c",
+      "object": true,
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "aarch64/dyn/plugin.elf",
+      "sha256": "ab55840107db1ab55cb47f8a36b709fc21788b2b63c772fdfd6e1d1a23eebcdd",
+      "size": 3408,
+      "abi_major": 2,
+      "source": "aarch64/dyn/plugin.c",
+      "object": true,
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
+      "path": "aarch64/alpine/busybox.elf",
+      "sha256": "c879bc3e4a24d40158b2d4640f3c0fa75b1637551a44a45ec85e4b453e0ccd31",
+      "size": 919304,
+      "abi_major": 2,
+      "toolchain": "alpine-3.22.0-aarch64",
+      "toolchain_digest": "sha256:74eaa1f80aceb35a69f26a7772cd22848a51921323a32b2ae057b2a4c8188fd5"
+    },
+    {
+      "path": "aarch64/alpine/ld-musl-aarch64.elf",
+      "sha256": "da9c2d18642cf67ade0947b88b6859385c085fdbc6a022f5a8b518d7677e55df",
+      "size": 723480,
+      "abi_major": 2,
+      "toolchain": "alpine-3.22.0-aarch64",
+      "toolchain_digest": "sha256:74eaa1f80aceb35a69f26a7772cd22848a51921323a32b2ae057b2a4c8188fd5"
     }
   ]
 }

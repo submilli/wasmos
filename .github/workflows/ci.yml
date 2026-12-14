@@ -45,12 +45,13 @@ jobs:
       - name: Run hostmem tests
         run: cargo test -p wasmos-hostmem --features wasmtime
 
-  # The `kernel` job below runs the workspace tests, the `linux/riscv64` ones among them, on
-  # linux-x86_64 and darwin-arm64. These are the other two hosts a release is built for. Each
-  # compiles translated RISC-V code with a different backend or calling convention, so the
-  # translator's tests and the end-to-end tests run there too.
+  # The `kernel` job below runs the workspace tests, the `linux/riscv64` and `linux/aarch64`
+  # ones among them, on linux-x86_64 and darwin-arm64. These are the other two hosts a release
+  # is built for. Each compiles translated code with a different backend or calling
+  # convention, so the translators' tests and the end-to-end tests run there too, and
+  # translated AArch64 code is compared with every vector recorded on a processor.
   rv64-other-hosts:
-    name: RISC-V executables (${{ matrix.target }})
+    name: RISC-V and AArch64 executables (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -80,6 +81,39 @@ jobs:
 
       - name: Run RISC-V executables and dynamic code under the kernel
         run: cargo test -p wasmos-vm --test rv64_elf --test rv64_riscv_tests --test rv64_fp_differential --test rv64_differential --test rv64_dyncall_calls --test rv64_dyncall_out --test rv64_dyncall_signals --test rv64_dyncall_fork --test rv64_dyncall_exceptions --test rv64_dyncall_code_changes
+
+      - name: Test the AArch64 decoder, executor and translator
+        run: cargo test -p wasmos-aarch64 -p wasmos-aarch64-aot
+
+      - name: Run AArch64 executables under the kernel
+        run: cargo test -p wasmos-vm --test aarch64_elf --test aarch64_dynamic --test aarch64_differential
+
+      - name: Compare translated AArch64 code with every vector recorded on a processor
+        run: cargo test -p wasmos-vm --test aarch64_differential every_vector_matches_the_processor_in_translated_code -- --ignored
+
+  # Every instruction vector recorded on an AArch64 processor (`crates/aarch64/tests/vectors/`),
+  # run as translated code on linux-x86_64. The job above does the same on the other hosts; the
+  # workspace tests run one vector in sixteen.
+  aarch64-vectors:
+    name: AArch64 translated code against recorded hardware (linux-x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-vectors-linux-x86_64
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Replay every vector through the executor
+        run: cargo test -p wasmos-aarch64
+
+      - name: Compare translated AArch64 code with every vector
+        run: cargo test -p wasmos-vm --test aarch64_differential every_vector_matches_the_processor_in_translated_code -- --ignored
 
   # RV64GCV 5-way differential gate (arch-plan.md M4-13): compares `wasmos_rv64::run`,
   # `wasmos_rv64::run_cached`, `wasmos-rv64-aot` (under an `Os`), Sail (`sail_riscv_sim`), and Spike

@@ -1,0 +1,15 @@
+counter: frequency set 1, in order 1, keeps the clock's time 1
+load: addr 0x8 code 1
+store: addr 0x100 code 1
+registers: addr 0x18 x19 0x1234 x20 0x5678 pc at the load, fault_address the same
+many sites: 10922560
+many sites: fault after 318, addr 0
+repeated: 100
+no handler: signaled 1, signal 11
+sigpanic: addr 0x20, entered with x30 at the load, x28 0x60, sp 16 lower, the old x30 pushed; SIGSEGV blocked 0
+after the leading nop: 42, from the start: 42
+epoll after a child exits: 1 event, data 7
+fallocate: 0, size 5000
+fallocate keep size: 0, size 5000
+fallocate inside: 0, size 5000
+fallocate on a pipe: -1, ESPIPE

@@ -57,6 +57,8 @@ pub struct LoadedModuleForkInfo {
     pub flags: u32,
     /// `true` when this module was translated ahead of time from a `linux/riscv64` ELF executable.
     pub is_riscv_aot: bool,
+    /// `true` when it was translated ahead of time from a `linux/aarch64` ELF executable.
+    pub is_aarch64_aot: bool,
     /// Exported function symbols in this module to which the dynamic linker assigned indirect
     /// function-table slots (`GOT.func`, function-valued `GOT.mem`, or `dlsym`).
     pub dylink_table_slots: Vec<String>,
@@ -127,6 +129,7 @@ pub struct ProcessForkInfo {
     pub class: ForkClass,
     pub is_dynamic: bool,
     pub is_riscv_aot: bool,
+    pub is_aarch64_aot: bool,
     pub any_fork_instrumented: bool,
     pub all_dyncall_may_fork: bool,
     pub any_fork_from_table: bool,
@@ -137,9 +140,9 @@ impl ProcessForkInfo {
     /// Combines loaded modules' header flags and dynamic-linker table slots into a process class.
     #[must_use]
     pub fn from_modules(modules: Vec<LoadedModuleForkInfo>, is_dynamic: bool) -> Self {
-        let is_riscv_aot = !is_dynamic
-            && modules.len() == 1
-            && modules.first().is_some_and(|m| m.is_riscv_aot);
+        let only = modules.first().filter(|_| !is_dynamic && modules.len() == 1);
+        let is_riscv_aot = only.is_some_and(|m| m.is_riscv_aot);
+        let is_aarch64_aot = only.is_some_and(|m| m.is_aarch64_aot);
         let any_fork_instrumented = modules.iter().any(LoadedModuleForkInfo::fork_instrumented);
         let all_dyncall_may_fork =
             !modules.is_empty() && modules.iter().all(LoadedModuleForkInfo::dyncall_may_fork);
@@ -159,6 +162,7 @@ impl ProcessForkInfo {
             class,
             is_dynamic,
             is_riscv_aot,
+            is_aarch64_aot,
             any_fork_instrumented,
             all_dyncall_may_fork,
             any_fork_from_table,
@@ -175,10 +179,29 @@ impl ProcessForkInfo {
                 soname: None,
                 flags,
                 is_riscv_aot,
+                is_aarch64_aot: false,
                 dylink_table_slots: Vec::new(),
             }],
             false,
         )
+    }
+
+    /// The same process with its module marked as translated from a `linux/aarch64`
+    /// executable, if `yes`.
+    #[must_use]
+    pub fn translated_from_aarch64(mut self, yes: bool) -> Self {
+        self.is_aarch64_aot = yes;
+        if let Some(module) = self.modules.first_mut() {
+            module.is_aarch64_aot = yes;
+        }
+        self
+    }
+
+    /// Whether the process runs an ELF executable translated ahead of time: its registers
+    /// are its module's globals, so a `fork` saves no frames (`docs/abi.md` §16.5, §18.5).
+    #[must_use]
+    pub const fn is_translated(&self) -> bool {
+        self.is_riscv_aot || self.is_aarch64_aot
     }
 
     /// Default fork-instrumented static process info for engine-free kernel unit tests.
@@ -404,6 +427,11 @@ mod tests {
         assert_eq!(rv64.class, ForkClass::NotReachableFromDynamic);
         assert_eq!(rv64.class.as_str(), "fork not reachable from dynamic code");
 
+        let a64 = ProcessForkInfo::static_module("/bin/a64_app".into(), FI, false).translated_from_aarch64(true);
+        assert!(a64.is_aarch64_aot && a64.is_translated() && rv64.is_translated());
+        assert!(a64.modules.first().is_some_and(|m| m.is_aarch64_aot));
+        assert!(!ProcessForkInfo::static_module("/bin/app".into(), FI, false).is_translated());
+
         let reach_uninst = ProcessForkInfo::static_module("/bin/busybox".into(), FI | FFT, false);
         assert_eq!(reach_uninst.class, ForkClass::ReachableNotInstrumented);
         assert_eq!(reach_uninst.class.as_str(), "reachable, not instrumented");
@@ -417,25 +445,26 @@ mod tests {
         assert!(reach_inst.modules_without_dyncall_flag().is_empty());
     }
 
+    /// The program (`/bin/...`) or a library with `flags` and, for `slot`, one table slot the
+    /// dynamic linker gave a function of it.
+    fn module(path: &str, flags: u32, slot: Option<&str>) -> LoadedModuleForkInfo {
+        LoadedModuleForkInfo {
+            path: path.into(),
+            soname: path.strip_prefix("/lib/").map(Into::into),
+            flags,
+            is_riscv_aot: false,
+            is_aarch64_aot: false,
+            dylink_table_slots: slot.map(Into::into).into_iter().collect(),
+        }
+    }
+
     #[test]
     fn dynamic_linker_table_slots_combine_with_fork_from_table_and_dyncall_flags() {
         // Non-forking library getting a table slot does not promote the process to reachable.
         let benign = ProcessForkInfo::from_modules(
             vec![
-                LoadedModuleForkInfo {
-                    path: "/bin/app".into(),
-                    soname: None,
-                    flags: FI,
-                    is_riscv_aot: false,
-                    dylink_table_slots: Vec::new(),
-                },
-                LoadedModuleForkInfo {
-                    path: "/lib/libmath.so".into(),
-                    soname: Some("libmath.so".into()),
-                    flags: 0,
-                    is_riscv_aot: false,
-                    dylink_table_slots: vec!["sin".into()],
-                },
+                module("/bin/app", FI, None),
+                module("/lib/libmath.so", 0, Some("sin")),
             ],
             true,
         );
@@ -446,20 +475,8 @@ mod tests {
         // table slot promotes the process to reachable.
         let promoted = ProcessForkInfo::from_modules(
             vec![
-                LoadedModuleForkInfo {
-                    path: "/bin/app".into(),
-                    soname: None,
-                    flags: FI | DMF,
-                    is_riscv_aot: false,
-                    dylink_table_slots: Vec::new(),
-                },
-                LoadedModuleForkInfo {
-                    path: "/lib/libc.so".into(),
-                    soname: Some("libc.so".into()),
-                    flags: FI,
-                    is_riscv_aot: false,
-                    dylink_table_slots: vec!["fork".into()],
-                },
+                module("/bin/app", FI | DMF, None),
+                module("/lib/libc.so", FI, Some("fork")),
             ],
             true,
         );
@@ -470,20 +487,8 @@ mod tests {
         // Once every loaded module carries `DYNCALL_MAY_FORK`, it becomes `ReachableInstrumented`.
         let all_dmf = ProcessForkInfo::from_modules(
             vec![
-                LoadedModuleForkInfo {
-                    path: "/bin/app".into(),
-                    soname: None,
-                    flags: FI | DMF,
-                    is_riscv_aot: false,
-                    dylink_table_slots: Vec::new(),
-                },
-                LoadedModuleForkInfo {
-                    path: "/lib/libc.so".into(),
-                    soname: Some("libc.so".into()),
-                    flags: FI | DMF,
-                    is_riscv_aot: false,
-                    dylink_table_slots: vec!["fork".into()],
-                },
+                module("/bin/app", FI | DMF, None),
+                module("/lib/libc.so", FI | DMF, Some("fork")),
             ],
             true,
         );

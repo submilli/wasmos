@@ -1,4 +1,4 @@
-//! Loading for a dynamically linked `linux/riscv64` process: the one file the kernel loads
+//! Loading for a dynamically linked `linux/riscv64` or `linux/aarch64` process: the one file the kernel loads
 //! for it, its dynamic linker, and the code of each file that linker maps.
 
 #![forbid(unsafe_code)]
@@ -10,11 +10,11 @@ use wasmos_kernel::dylink::PreloadedDsoCache;
 use wasmos_kernel::mem::{GuestMem, PagePerm};
 use wasmos_kernel::mm::{AddressSpace, MmapBackingReq, MmapRequest, SMALL_PAGE_SIZE, small_pages_in};
 use wasmos_kernel::syscall::dso_preload::INTERP_BASE;
-use wasmos_rv64_aot::{Kind, ObjectLayout, link, object_layout};
 use wasmtime::{Global, Instance, Memory, Store};
 
-use super::{BoundObject, Rv64Link};
+use super::{BoundObject, ElfLink};
 use crate::dylink::read_file_off_lock;
+use crate::elf_image::{ElfArch, ElfLayout};
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmError, VmResult};
 use crate::guest_mem::ProcMem;
@@ -27,7 +27,7 @@ use crate::state::StoreData;
 struct Linker {
     path: String,
     bytes: Arc<[u8]>,
-    layout: ObjectLayout,
+    layout: ElfLayout,
 }
 
 /// What a new image of a dynamically linked executable is started with.
@@ -35,6 +35,7 @@ pub(crate) struct Interp {
     /// The linker the executable names. `None` if the executable is a dynamic linker itself,
     /// run as a command: it is loaded like any executable, and maps the program it is given.
     linker: Option<Linker>,
+    arch: ElfArch,
     /// Where the executable's own code is.
     exe_code: Vec<(u64, u64)>,
 }
@@ -52,7 +53,7 @@ fn not_loadable(what: &str) -> VmError {
 }
 
 /// The code ranges of `layout` for a file whose address 0 is loaded at `base`.
-fn code_at(layout: &ObjectLayout, base: u64) -> Vec<(u64, u64)> {
+fn code_at(layout: &ElfLayout, base: u64) -> Vec<(u64, u64)> {
     let bias = layout.bias(base);
     layout.code.iter().map(|&(start, end)| (start.wrapping_add(bias), end.wrapping_add(bias))).collect()
 }
@@ -63,17 +64,16 @@ impl Interp {
     pub(crate) async fn read(
         os: &Os,
         pid: i32,
+        arch: Option<ElfArch>,
         exe: &[u8],
         preloaded: &PreloadedDsoCache,
     ) -> VmResult<Option<Self>> {
-        if !crate::rv64::is_image(exe) {
-            return Ok(None);
-        }
+        let Some(arch) = arch else { return Ok(None) };
         // An executable whose layout cannot be read has been refused already.
-        let Ok(exe_layout) = object_layout(exe, Kind::Executable) else { return Ok(None) };
+        let Ok(exe_layout) = arch.layout(exe, false) else { return Ok(None) };
         let exe_code = code_at(&exe_layout, exe_layout.base);
         let Some(path) = exe_layout.interp.as_deref() else {
-            return Ok(exe_layout.linker.then_some(Self { linker: None, exe_code }));
+            return Ok(exe_layout.linker.then_some(Self { linker: None, arch, exe_code }));
         };
         let (path, bytes) = match read_file_off_lock(os, pid, INTERP_BASE, path, preloaded).await? {
             Ok(found) => found,
@@ -81,8 +81,12 @@ impl Interp {
                 return Err(GuestFault::invalid_binary(errno, format!("dynamic linker `{path}`")).into());
             }
         };
-        let layout = object_layout(&bytes, Kind::Object).map_err(|e| GuestFault::enoexec(e.to_string()))?;
-        Ok(Some(Self { linker: Some(Linker { path, bytes, layout }), exe_code }))
+        // A linker for another instruction set is no linker for this program.
+        let layout = match ElfArch::of(&bytes) == Some(arch) {
+            true => arch.layout(&bytes, true).map_err(GuestFault::enoexec)?,
+            false => return Err(GuestFault::enoexec(format!("dynamic linker `{path}` is not {arch:?} code")).into()),
+        };
+        Ok(Some(Self { linker: Some(Linker { path, bytes, layout }), arch, exe_code }))
     }
 
     /// Gives `mm`, a new image's address space, the 4 KiB pages its program was linked for,
@@ -140,16 +144,16 @@ impl Interp {
         store: &mut Store<StoreData>,
         memory: Memory,
         (exe, kernel_block): (Instance, Option<Global>),
-    ) -> VmResult<(Option<Rv64Link>, Vec<(u64, u64)>)> {
+    ) -> VmResult<(Option<ElfLink>, Vec<(u64, u64)>)> {
         let Some((base, interp)) = interp else { return Ok((None, Vec::new())) };
-        let mut linked = Rv64Link::new(store, exe, kernel_block, interp.exe_code)?;
+        let mut linked = ElfLink::new(store, interp.arch, exe, kernel_block, interp.exe_code)?;
         let mut described = vec![(AT_PAGESZ, SMALL_PAGE_SIZE)];
         if let Some(linker) = interp.linker {
             linker.write(store, memory, base)?;
             let module = os.host.compile_object_cached(&linker.bytes)?;
             let (bias, code) = (linker.layout.bias(base), code_at(&linker.layout, base));
             linked.bind(os.linker(), store, memory, BoundObject { path: linker.path, module, bias, code }).await?;
-            linked.set_register(store, link::PC, base.wrapping_add(linker.layout.entry))?;
+            linked.set_pc(store, base.wrapping_add(linker.layout.entry))?;
             described.push((AT_BASE, base));
         }
         Ok((Some(linked), described))
@@ -176,8 +180,8 @@ impl Linker {
 }
 
 /// The process's dynamic linker has mapped the bytes at `offset` of the file `path` at
-/// `addr`, as code (`SyscallControl::MapCode`). If the file is a RISC-V object, its
-/// translated code is bound to where the file is loaded.
+/// `addr`, as code (`SyscallControl::MapCode`). If the file is an object of the process's
+/// instruction set, its translated code is bound to where the file is loaded.
 ///
 /// A file that cannot be read or translated is left as the linker mapped it, without code:
 /// a call into it ends the process with `SIGSEGV`, which is what the linker's caller sees of
@@ -189,20 +193,21 @@ pub(crate) async fn map_code(
     offset: u64,
     path: &str,
 ) -> Result<(), KernelBug> {
-    if proc_vm.rv64.is_none() {
-        return Ok(());
-    }
+    let Some(arch) = proc_vm.elf.as_ref().map(ElfLink::arch) else { return Ok(()) };
     let pid = proc_vm.pid;
     let Ok((path, bytes)) = read_file_off_lock(os, pid, INTERP_BASE, path, &PreloadedDsoCache::new()).await? else {
         return Ok(());
     };
-    let Ok(layout) = object_layout(&bytes, Kind::Object) else { return Ok(()) };
+    if ElfArch::of(&bytes) != Some(arch) {
+        return Ok(());
+    }
+    let Ok(layout) = arch.layout(&bytes, true) else { return Ok(()) };
     let Some(base) = layout.load_base(addr, offset) else { return Ok(()) };
     let bound = async {
         let module = os.host.compile_object_cached(&bytes)?;
         let bias = layout.bias(base);
-        let ProcessVm { store, memory, rv64, .. } = proc_vm;
-        let Some(linked) = rv64.as_mut() else { return Ok(()) };
+        let ProcessVm { store, memory, elf, .. } = proc_vm;
+        let Some(linked) = elf.as_mut() else { return Ok(()) };
         if linked.has(&module, bias) {
             return Ok(());
         }

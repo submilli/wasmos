@@ -1310,6 +1310,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmos-aarch64"
+version = "0.2.12"
+
+[[package]]
+name = "wasmos-aarch64-aot"
+version = "0.2.12"
+dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "object",
+ "sha2",
+ "wasm-encoder",
+ "wasmos-aarch64",
+ "wasmos-abi",
+ "wasmtime-environ",
+ "wasmtime-internal-cranelift",
+]
+
+[[package]]
 name = "wasmos-abi"
 version = "2.2.0"
 
@@ -1396,6 +1415,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "wasmos-aarch64",
+ "wasmos-aarch64-aot",
  "wasmos-abi",
  "wasmos-cwasm",
  "wasmos-hostmem",

@@ -113,6 +113,7 @@ fn dyncall_frames_refuse_without_flag_logging_missing_module_and_allow_when_all_
                     soname: None,
                     flags: FI | DMF,
                     is_riscv_aot: false,
+                    is_aarch64_aot: false,
                     dylink_table_slots: Vec::new(),
                 },
                 LoadedModuleForkInfo {
@@ -120,6 +121,7 @@ fn dyncall_frames_refuse_without_flag_logging_missing_module_and_allow_when_all_
                     soname: Some("libplugin.so".into()),
                     flags: FI | FFT,
                     is_riscv_aot: false,
+                    is_aarch64_aot: false,
                     dylink_table_slots: vec!["do_fork".into()],
                 },
             ],
@@ -152,6 +154,7 @@ fn dyncall_frames_refuse_without_flag_logging_missing_module_and_allow_when_all_
                     soname: None,
                     flags: FI | DMF,
                     is_riscv_aot: false,
+                    is_aarch64_aot: false,
                     dylink_table_slots: Vec::new(),
                 },
                 LoadedModuleForkInfo {
@@ -159,6 +162,7 @@ fn dyncall_frames_refuse_without_flag_logging_missing_module_and_allow_when_all_
                     soname: Some("libplugin.so".into()),
                     flags: FI | FFT | DMF,
                     is_riscv_aot: false,
+                    is_aarch64_aot: false,
                     dylink_table_slots: vec!["do_fork".into()],
                 },
             ],

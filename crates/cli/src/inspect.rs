@@ -19,6 +19,8 @@ const INSPECT_MEMORY_LIMIT_BYTES: u64 = 512 << 20;
 fn format_label(info: &ProcessForkInfo) -> &'static str {
     if info.is_riscv_aot {
         "riscv64-elf"
+    } else if info.is_aarch64_aot {
+        "aarch64-elf"
     } else if info.is_dynamic {
         "wasm-dynamic"
     } else {
@@ -34,6 +36,7 @@ fn module_to_json(m: &LoadedModuleForkInfo) -> Value {
     }
     obj.insert("flags".to_string(), json!(m.flag_names()));
     obj.insert("is_riscv_aot".to_string(), json!(m.is_riscv_aot));
+    obj.insert("is_aarch64_aot".to_string(), json!(m.is_aarch64_aot));
     obj.insert("fork_from_table".to_string(), json!(m.fork_from_table()));
     obj.insert("dylink_table_slots".to_string(), json!(m.dylink_table_slots));
     Value::Object(obj)
@@ -47,6 +50,7 @@ pub(crate) fn fork_info_to_json(executable: &str, info: &ProcessForkInfo) -> Val
         "class": info.class.as_str(),
         "is_dynamic": info.is_dynamic,
         "is_riscv_aot": info.is_riscv_aot,
+        "is_aarch64_aot": info.is_aarch64_aot,
         "any_fork_instrumented": info.any_fork_instrumented,
         "all_dyncall_may_fork": info.all_dyncall_may_fork,
         "any_fork_from_table": info.any_fork_from_table,

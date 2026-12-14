@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::await_holding_lock)]
 
+mod aarch64;
 pub mod admission;
 pub mod backtrace;
 pub(crate) mod crash;
@@ -19,6 +20,8 @@ pub mod disk_cache;
 pub(crate) mod disk_store;
 pub(crate) mod dylink;
 pub(crate) mod dyncall;
+mod elf_image;
+pub(crate) mod elf_link;
 pub mod epoch;
 pub mod error;
 pub(crate) mod events;
@@ -48,7 +51,6 @@ pub(crate) mod os_instance;
 pub(crate) mod process_vm;
 pub mod run_queue;
 pub(crate) mod rv64;
-pub(crate) mod rv64_link;
 pub(crate) mod rv64_tier;
 mod store_limits;
 pub(crate) mod scheduler;

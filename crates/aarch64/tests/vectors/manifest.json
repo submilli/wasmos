@@ -1,0 +1,73 @@
+{
+  "format": 1,
+  "generator": "crates/aarch64/tests/native/gen.py",
+  "state_generator_checksum": "38e697e6e1532b75",
+  "files": [
+    {
+      "path": "base_atomic.a64v",
+      "size": 229812,
+      "sha256": "cac87edb70f6f27b66be8bc4dbcf9e1578c1f1a5612d2eb8b57d8028a3fce987",
+      "tests": 8800
+    },
+    {
+      "path": "base_fp.a64v",
+      "size": 356078,
+      "sha256": "f5922372c39c33e9b83d6cb08078cc8cbdf14c9ce9cd5b3673d14bd83e90e1f3",
+      "tests": 24915
+    },
+    {
+      "path": "base_fpconv.a64v",
+      "size": 178959,
+      "sha256": "39ff81ea07124fa663e32a6c7e50f73571bb536ad1d00dc791c32c6f9de00ffa",
+      "tests": 14616
+    },
+    {
+      "path": "base_int.a64v",
+      "size": 349400,
+      "sha256": "8e17d370a0461b91c7547a60f8e7084346dda2e2ca34080e71860d7e1628e16e",
+      "tests": 32061
+    },
+    {
+      "path": "base_mem.a64v",
+      "size": 371347,
+      "sha256": "4bb03da74aedca8293bdf93ea7335e8953889f66da76a85a2b2fac752ae465a1",
+      "tests": 15700
+    },
+    {
+      "path": "simd_fp.a64v",
+      "size": 739449,
+      "sha256": "afe1dec7eac64c9c41b7687ab31d82e49d3354ad22862557eb8f190983c5fb8f",
+      "tests": 27050
+    },
+    {
+      "path": "simd_int.a64v",
+      "size": 699913,
+      "sha256": "8a8778fcaedb6545e9831e0a4c4e78d22c5f159e1cea67767f28b126494f6c29",
+      "tests": 22350
+    },
+    {
+      "path": "simd_mem.a64v",
+      "size": 197325,
+      "sha256": "60337fd7fb31c073d1503827eb7e93a5197f523dc33d0e2b3b1a84d941c3dadc",
+      "tests": 4400
+    },
+    {
+      "path": "simd_move.a64v",
+      "size": 168047,
+      "sha256": "85cb14065426168810b17984e2f6975954376457cc7c816b587f5fd13b780b23",
+      "tests": 7550
+    },
+    {
+      "path": "simd_refused.a64w",
+      "size": 177288,
+      "sha256": "3dd81e1fcc10dbc97b41034b0e37ec62a9ca3621c173060781ae45601b5c0a56",
+      "tests": 44322
+    },
+    {
+      "path": "simd_shift.a64v",
+      "size": 313476,
+      "sha256": "5034edca8501290cf1160dc1587faee1eb7a2d6d63cc4736aaa0059c2638b8e2",
+      "tests": 12000
+    }
+  ]
+}

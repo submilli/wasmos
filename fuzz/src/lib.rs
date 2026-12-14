@@ -5,14 +5,21 @@
 //! - [`fuzz_run_vs_cached`]: step-by-step equivalence between `wasmos_rv64::run` and
 //!   `wasmos_rv64::run_cached` across arbitrary bytes, external code/permission mutations,
 //!   direct-mapped cache collisions, and structured self-modifying RV64IMAFDCV programs.
+//!
+//! And for `wasmos-aarch64` (`docs/arch.md` §8.15), in [`a64`]:
+//! - [`fuzz_a64_decode`]: every word decodes, and the decoder and the SIMD unit agree.
+//! - [`fuzz_a64_execute`]: what an instruction changes is what the decoder says it writes, a
+//!   fault changes nothing, and `step` is `run` of one instruction.
 
 #![forbid(unsafe_code)]
 
+mod a64;
 mod bus;
 mod cached;
 mod decode;
 mod execute;
 
+pub use a64::{fuzz_a64_decode, fuzz_a64_execute};
 pub use cached::fuzz_run_vs_cached;
 pub use decode::fuzz_decode;
 pub use execute::fuzz_execute;
@@ -22,7 +29,7 @@ pub use execute::fuzz_execute;
 #[inline]
 pub(crate) fn check(ok: bool, msg: &str) {
     if !ok {
-        eprintln!("wasmos-rv64 fuzz invariant failed: {msg}");
+        eprintln!("fuzz invariant failed: {msg}");
         std::process::abort();
     }
 }
@@ -101,7 +108,7 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{fuzz_decode, fuzz_execute, fuzz_run_vs_cached, Cursor};
+    use super::{fuzz_a64_decode, fuzz_a64_execute, fuzz_decode, fuzz_execute, fuzz_run_vs_cached, Cursor};
 
     fn make_input(seed: u64, len: usize) -> Vec<u8> {
         let seed_bytes = seed.to_le_bytes();
@@ -142,6 +149,18 @@ mod tests {
         for i in 0_u64..1_500 {
             let len = usize::try_from(16_u64.wrapping_add((i.wrapping_mul(71)) & 511)).unwrap_or(128);
             fuzz_run_vs_cached(&make_input(0xcac4_e000_u64.wrapping_add(i), len));
+        }
+    }
+
+    #[test]
+    fn a64_decode_and_execute_hold_their_invariants_on_random_streams() {
+        fuzz_a64_decode(&[]);
+        fuzz_a64_decode(&[0x1f, 0x20, 0x03, 0xd5]);
+        fuzz_a64_execute(&[]);
+        for i in 0_u64..3_000 {
+            let len = usize::try_from(16_u64.wrapping_add((i.wrapping_mul(61)) & 511)).unwrap_or(128);
+            fuzz_a64_decode(&make_input(0xa64d_ec0d_u64.wrapping_add(i), len));
+            fuzz_a64_execute(&make_input(0xa64e_8ec0_u64.wrapping_add(i), len));
         }
     }
 }

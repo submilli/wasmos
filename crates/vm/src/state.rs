@@ -497,6 +497,7 @@ impl DynamicProcessVm {
                 soname: (!m.soname.is_empty()).then(|| m.soname.clone()),
                 flags: m.target_header.flags,
                 is_riscv_aot: false,
+                is_aarch64_aot: false,
                 dylink_table_slots: m.func_slots.keys().cloned().collect(),
             })
             .collect();

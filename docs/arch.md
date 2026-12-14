@@ -265,6 +265,11 @@ crates/
              objects their dynamic linker maps (8.14). RISC-V to
              Cranelift IR; depends on abi, rv64 (for the decoder) and the engine's
              compiler-side crates only.
+  aarch64/   the A64 decoder, the Advanced SIMD unit and the reference executor (8.15).
+             Pure; no Wasmtime, no kernel, no dependencies.
+  aarch64-aot/  ahead-of-time translator for linux/aarch64 executables and the objects
+             their dynamic linker maps (8.15). Depends on abi, aarch64 and the engine's
+             compiler-side crates only.
   hostmem/   the only unsafe crate: address-space reservations, page protection,
              shared mappings, race-tolerant copies
   caps/      host capability implementations: files, network, clock, entropy, console
@@ -975,6 +980,57 @@ Relocations in code (`DT_TEXTREL`) are refused for an object: the linker would r
 
 **Not done.** Unbinding at `munmap`. Guard pages below 64 KiB (6.6). glibc picks implementations by `riscv_hwprobe` and may choose vector ones, which run through the vector unit a call at a time (8.12 *Vectors*).
 
+### 8.15 AArch64 executables
+
+A `linux/aarch64` executable runs the way a `linux/riscv64` one does: translated ahead of time into Cranelift IR ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)), a module per file, linked by the program's own dynamic linker ([8.14](#814-dynamically-linked-risc-v-executables)). The guest-visible contract is [`abi.md` section 18](abi.md#18-aarch64-executables). This section says what is shared with the RISC-V path, what is a second copy, and where AArch64 made a different choice.
+
+**Two crates per instruction set, one loader.**
+
+| | RISC-V | AArch64 |
+|---|---|---|
+| The instruction set: decoder and reference executor, no dependencies | `wasmos-rv64` | `wasmos-aarch64` |
+| The translator: ELF to envelope and Cranelift IR | `wasmos-rv64-aot` | `wasmos-aarch64-aot` |
+| Loading, caching, binding the modules of a process | `crates/vm/src/elf_image.rs`, `elf_link.rs` | the same code |
+
+- The translators are separate because nearly all of a translator is the instruction set: the lowering, the register file, the signal frame, the system call convention. What the two have in common in shape (the envelope, the function tables, the dataflow over registers, the dispatch on an address) is the same design written for another register set, and is kept in step by the tests both have, not by a shared crate. The RISC-V path is expected to go; a third instruction set would be the time to factor.
+- The VM knows a translator through two values. `ElfArch` (`elf_image.rs`) is chosen from `e_machine` and gives the target header, the cache key, the compile function and the layout of a file. `LinkAbi` describes the register file a process's modules share: the module name (`rv64`, `a64`), the globals with their types (`i64`, `f64`, `v128`), and which are the stack pointer, the program counter and the reservation. `ElfLink` binds, forks and swaps register files through it and has no instruction set in it.
+- A process has one instruction set, the executable's. A linker or a library for another is not bound.
+- The engine's hook is unchanged: the fork knows of neither instruction set ([15](#15-wasmtime-integration)).
+
+**The register file.** `x0`..`x30`, `sp`, the flags, `FPCR`, `FPSR` and `TPIDR_EL0` are `i64` globals, and `v0`..`v31` are `v128` globals. Within a function they are SSA values, loaded when first used and stored where another function or the kernel can see them, by the same liveness analysis as for RISC-V (`flow.rs`), over a register set of 128 bits: the general registers, `sp`, the flags as one member, and the vector registers. Register 31 is `sp` or the zero register by instruction; the decoder resolves it, so nothing after it has to know.
+
+**Flags are computed when read.** Most instructions that set NZCV are followed by one that sets them again, or by a single conditional branch. The lowering keeps what the flags were computed from (`FlagSrc`: the operands of an addition or subtraction, a logical result, a floating-point comparison) and turns a condition on them into one comparison of those operands. The four bits are materialised only where they leave the block: at a call, a system call, a signal, `mrs nzcv`, or a block with several predecessors that reads them. A `cmp` and `b.lt` is one compare and one branch in the generated code.
+
+**Instructions are four bytes**, always, at addresses that are multiples of four. A function table slot is sixteen bytes, four instructions, and an address that is not a multiple of four starts nothing. There is no second copy of a function for entry in the middle of an instruction, which RISC-V's compressed instructions need.
+
+**Floating point is compiled; most of Advanced SIMD is not, yet.** Scalar floating-point instructions, and loads, stores and moves of SIMD registers (which is what `memcpy` and a function prologue are made of), are Cranelift instructions. Every other SIMD instruction, and CRC32, is one call of the host function `submilli.__a64_exec`, which executes the instruction word with `wasmos_aarch64::step`:
+
+- The module stores the vector registers the instruction reads into a page of the thread's memory, calls, and loads the ones it writes. Which those are comes from the decoder (`simd::operands`), so the call moves two or three registers, not thirty-two.
+- The reason is correctness first. Advanced SIMD is several hundred instructions with saturation, rounding, narrowing and polynomial arithmetic. One implementation, `crates/aarch64/src/simd/`, is checked against a processor (below), and translated code runs that same implementation, so the two ways of running an instruction cannot differ.
+- The cost is a host call per instruction, a few tens of nanoseconds. For code that is not a SIMD loop that is invisible; for a codec it is not. The way out is to lower the common instructions (`add`, `and`, `cmeq`, `tbl`, the moves between vector and general registers) to Cranelift's vector instructions one by one, each checked against the same vectors, and that needs no change of contract.
+- `Lower::inst` (`lower/ops.rs`) and `interp::execute` match on `decode::Op` without a wildcard arm, as for RISC-V. An instruction is in both or in neither.
+
+**The floating-point model is fixed** (`crates/aarch64/src/fp.rs`, `abi.md` 18.9): round to nearest, a default NaN for every arithmetic NaN, no exception flags. It is what Cranelift's instructions give on every host after one canonicalising select, so a result does not depend on whether the host is x86-64 or arm64. Rounding modes other than nearest and the half-precision conversions go to the executor.
+
+**Atomics.** An exclusive load records address and value in two globals, and the exclusive store is a compare-and-swap against the value, valid only if nothing could have run in between; the reservation is dropped at every call, loop header, system call and signal. The LSE instructions are Cranelift's atomic read-modify-write and compare-and-swap. `abi.md` 18.2 has what a program can observe.
+
+**Signals, threads, fork** are the RISC-V design with arm64's structures: the module writes Linux's `rt_sigframe` below the kernel's frame and loads every register from it on return; a new thread's registers travel in a page; `fork` unwinds to `_start` between two functions, where the whole state is globals and memory. The kernel's `struct sigaction` and open flags are arm64's already, so the two conversions the RISC-V module and kernel make are absent.
+
+**No code generated at run time.** A WebAssembly program that writes RISC-V code is served by the interpreter and the tier of [8.13](#813-generated-code-translated-when-hot). An AArch64 program that generates code (a JIT) has nothing equivalent yet: the executor in `wasmos-aarch64` is written to be that interpreter (it is resumable, returns an `Event`, and reaches memory only through a `Bus`), and binding it to a process is separate work. Until then a jump to an address without translated code is `SIGSEGV`.
+
+**How it is known to be right.** Three things execute AArch64 instructions: a processor, the executor, and translated code. They are held to one answer.
+
+- *Vectors recorded on a processor.* `crates/aarch64/tests/native/` runs instruction words on an arm64 machine, each once from a state derived from a seed, and records what changed: about 170,000 words over every instruction class, with operands chosen for the edges (saturation limits, NaNs, shift counts at the width). The vectors are committed (`tests/vectors/`), so no test needs the processor.
+- *The executor replays every vector* on every host (`tests/native_vectors/`), and checks on the way that whatever changed is in the def set `Inst::uses_defs` gives and that the result does not depend on a register outside the use set. The liveness analysis of the translator depends on exactly those two properties.
+- *Translated code runs the same vectors* (`crates/vm/tests/aarch64_differential.rs`): the words are put into an executable, a function per test, translated, run in an `Os`, and the state each leaves is compared with the processor's. One vector in sixteen runs with the workspace tests and all of them in CI, on every host a release is built for.
+- *What the processor refuses.* `legality.py` runs words the decoder rejects and words it accepts on the processor and compares; the refused ones are a committed list the decoder is tested against.
+- *Fuzzing* (`fuzz/src/a64.rs`): the decoder and the SIMD unit agree on which words are whose and which registers they touch; an instruction changes nothing outside its def set; a fault changes nothing at all; and `step` is `run` of one instruction.
+- *Programs.* The fixtures of the RISC-V path, built for `aarch64-linux-musl` (`crates/kernel/tests/fixtures/aarch64/`), with the same expected output: C and C++ with exceptions, processes, signals, threads, a Go-like runtime's use of them, dynamic linking with `dlopen`, and Alpine's dynamic linker and BusyBox as shipped.
+
+**Jump tables.** A `switch` is a load from a table and a `br`, and the translator reads the table to learn the targets (`jumptable.rs`), as for RISC-V. On AArch64 the entries are offsets, counted in instructions, from a label in the code that the compiler takes the address of with `adr`. An address of code taken as a value normally starts a function; this one must not, or the function is cut in two at the label and the jump leaves it. So the label is recognised from the `add` that scales the entry, even when the table itself cannot be read because the compiler kept its address on the stack (GCC does, in large functions). In that case the jump stays unexplained, its function gets the enter-anywhere copy, and so does a function after it that starts only at a guessed address.
+
+**Size.** The limits are those of 8.12: 995,904 functions and sixteen tables of 256 MiB of code each. The measure taken is Alpine Linux's Node.js 22 for aarch64, as shipped: a 51.6 MB stripped executable linked against seventeen shared libraries. Finding its 63,154 functions and planning its two tables takes under a second; compiling it and its libraries takes 25 seconds on a fourteen-core machine the first time, and a start from the cache 1.4 seconds. It runs with `--jitless`, V8's interpreter: scripts, `crypto`, `zlib`, files, timers, ICU and child processes work. A table slot costs eight bytes per thread for sixteen bytes of code, as before, which is 12.6 MB for this program.
+
 ## 9. Threads
 
 ### 9.1 Model
@@ -1479,7 +1535,7 @@ WasmOS uses a fork of Wasmtime, kept as a branch of the upstream repository, not
 | Fault-safe `memory.copy`, `memory.fill`, `memory.init`, in host calls and in inlined copies: `LinearMemory::is_accessible`, asked by the `memory_copy` and `memory_fill` builtins, which now return a trap flag; trapping loads and stores in the inline expansion | added; required for enforced page protection ([6.2](#62-page-protection)) |
 | Handling `SIGBUS` in compiled code on Linux as on macOS (one condition in the signal handler registration) | added; a guest that touches a page past the end of a mapped host file takes a trap, not the host process ([11.5](#115-files)) |
 | Calling `__submilli_signal_poll` from the cold slow path of the epoch check when requested on the Store | added; delivers handled signals into compute loops with zero fast-path overhead ([10.1](#101-delivery-runs-inside-wasm)) |
-| Compiling a module whose function bodies are supplied as Cranelift IR by the embedder instead of being translated from the code section: `CodeBuilder::compile_module_with_foreign_code` and the `ForeignFunctionSource` trait | added; how `linux/riscv64` executables are compiled ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)). The fork gains no knowledge of RISC-V |
+| Compiling a module whose function bodies are supplied as Cranelift IR by the embedder instead of being translated from the code section: `CodeBuilder::compile_module_with_foreign_code` and the `ForeignFunctionSource` trait | added; how `linux/riscv64` and `linux/aarch64` executables are compiled ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time), [8.15](#815-aarch64-executables)). The fork gains no knowledge of either instruction set |
 | Letting such a function answer a requested signal poll itself: `ForeignFunctionSource::takes_signal_poll`, `ForeignCx::entry_poll` and `ForeignCx::loop_header_with_poll`. The epoch check then branches to a block of the function instead of calling `__submilli_signal_poll` | added; how a signal reaches a RISC-V compute loop, whose registers only the function itself can store ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) |
 | Lifting the size up to which a table's contents are computed at compile time: `Config::precomputed_table_limit` (Wasmtime's default stays 1 Mi elements) | added; a translated executable's table had one slot per two bytes of code (sixteen now), and above the default its start function set each slot in turn and took gigabytes to compile ([8.12](#812-whole-risc-v-executables-translated-ahead-of-time)) |
 | Guard-zone index clamping (`index > memory_reservation` → `memory_reservation`) before `+ offset` on immovable `memory64` heaps, paired with `minimum <= memory_reservation` enforcement | added; deduplicates `memory64` bounds/Spectre checks across struct fields via GVN and folds `+ offset` into `[reg + #imm]` while keeping OOB accesses inside the `PROT_NONE` guard region |
@@ -1503,7 +1559,7 @@ Rules:
 | OS ↔ OS in one host process | separate kernel state, budgets and namespaces; the same sandbox |
 | tenant ↔ tenant | a host process each |
 
-**Trusted computing base:** Wasmtime plus our fork changes, `hostmem`, `vm`, `kernel`, `rv64`, `rv64-aot` and `caps`. Of these only the fork and `hostmem` contain `unsafe`. The code `rv64-aot` generates for a region is the one other place that touches host memory by address: the registers of the hart it is called with. The on-disk compilation cache is part of it too: whoever can write that directory can run native code in the host process.
+**Trusted computing base:** Wasmtime plus our fork changes, `hostmem`, `vm`, `kernel`, `rv64`, `rv64-aot`, `aarch64`, `aarch64-aot` and `caps`. Of these only the fork and `hostmem` contain `unsafe`. The code `rv64-aot` generates for a region is the one other place that touches host memory by address: the registers of the hart it is called with. The on-disk compilation cache is part of it too: whoever can write that directory can run native code in the host process.
 
 **What the kernel being host-side means.** A logic error in the kernel cannot corrupt host memory, but it can misuse whatever host authority the kernel holds. The design therefore keeps that authority narrow: the kernel crate holds none, which its lint enforces ([5.1](#51-crates)), and `caps` is the only code that opens host files or sockets.
 

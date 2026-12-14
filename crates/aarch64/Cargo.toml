@@ -1,0 +1,11 @@
+[package]
+name = "wasmos-aarch64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AArch64 instruction decoder and reference executor for the WasmOS kernel"
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -193,7 +193,7 @@ async fn init_static_cloned_thread(
 ) -> VmResult<ClonedThreadVmInit> {
     let pid = proc_vm.pid;
     let mem = proc_vm.memory;
-    if let (Some(linked), Some(parent)) = (proc_vm.rv64.as_mut(), proc_vm.threads.values().next()) {
+    if let (Some(linked), Some(parent)) = (proc_vm.elf.as_mut(), proc_vm.threads.values().next()) {
         // Another fiber over the instances the process has: its registers are swapped in
         // when it runs.
         let ThreadContext::Static(shared) = &parent.ctx else {

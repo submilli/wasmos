@@ -22,7 +22,7 @@ use crate::error::KernelBug;
 use crate::memory::FORK_FRAME_BUF_BYTES;
 use crate::os::Os;
 use crate::process_vm::ProcessVm;
-use crate::rv64_link::{Rv64Link, Rv64LinkSnapshot};
+use crate::elf_link::{ElfLink, ElfLinkSnapshot};
 use crate::thread_ctx::ThreadContext;
 
 /// What a `fork` takes from the parent under the kernel lock, to build the child from.
@@ -58,7 +58,7 @@ pub(super) struct ParentForkSnapshot {
     pub(super) loaded_dsos: Vec<(String, String)>,
     pub(super) fork_info: ProcessForkInfo,
     pub(super) dyn_snap: Option<ParentDynSnapshot>,
-    pub(super) rv64: Option<Rv64LinkSnapshot>,
+    pub(super) elf: Option<ElfLinkSnapshot>,
 }
 
 pub(super) fn snapshot_parent_for_fork(
@@ -99,7 +99,7 @@ pub(super) fn snapshot_parent_for_fork(
     } else {
         None
     };
-    let rv64 = parent_vm.rv64.as_ref().map(Rv64Link::snapshot);
+    let elf = parent_vm.elf.as_ref().map(ElfLink::snapshot);
 
     let k = os.lock_kernel()?;
     let p = k
@@ -169,6 +169,6 @@ pub(super) fn snapshot_parent_for_fork(
         loaded_dsos: p.loaded_dsos.clone(),
         fork_info: p.fork_info.clone(),
         dyn_snap,
-        rv64,
+        elf,
     })
 }

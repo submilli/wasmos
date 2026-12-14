@@ -68,6 +68,9 @@ pub(crate) enum HostTrap {
     /// RV64 code under the interpreter did what ends its process with `sig` (`docs/abi.md`
     /// §12.3). `what` says it, with the `pc`; `addr` is the address of a refused access.
     Rv64Fault { sig: u8, addr: Option<u64>, what: String },
+    /// The same of an instruction of a translated AArch64 executable that the reference
+    /// executor ran for it (`docs/abi.md` §18.9).
+    A64Fault { sig: u8, addr: Option<u64>, what: String },
     /// Broken kernel/VM invariant inside a host callback (`missing active memory`, `suspend_fiber`
     /// invoked outside a task fiber).
     KernelBug(String),
@@ -79,6 +82,7 @@ impl fmt::Display for HostTrap {
             Self::ControlUnwind => f.write_str("planned guest fiber control unwind"),
             Self::FaultSignal(sig) => write!(f, "guest host-stub fault signal {sig}"),
             Self::Rv64Fault { what, .. } => write!(f, "RV64 code: {what}"),
+            Self::A64Fault { what, .. } => write!(f, "AArch64 code: {what}"),
             Self::KernelBug(msg) => write!(f, "kernel bug in host import: {msg}"),
         }
     }
@@ -153,7 +157,9 @@ pub(crate) fn classify_wasm_exec_error(
     let err = take_if_kernel_bug(err)?;
     if let Some(ht) = err.downcast_ref::<HostTrap>() {
         return match ht {
-            HostTrap::FaultSignal(sig) | HostTrap::Rv64Fault { sig, .. } => Ok(*sig),
+            HostTrap::FaultSignal(sig)
+            | HostTrap::Rv64Fault { sig, .. }
+            | HostTrap::A64Fault { sig, .. } => Ok(*sig),
             HostTrap::ControlUnwind => Err(KernelBug::Invariant(
                 "unexpected ControlUnwind without thread/process exit or exec state",
             )),
@@ -219,7 +225,9 @@ pub(crate) fn classify_instantiation_error(
     };
     if let Some(ht) = err.downcast_ref::<HostTrap>() {
         return match ht {
-            HostTrap::FaultSignal(sig) | HostTrap::Rv64Fault { sig, .. } => {
+            HostTrap::FaultSignal(sig)
+            | HostTrap::Rv64Fault { sig, .. }
+            | HostTrap::A64Fault { sig, .. } => {
                 VmError::Guest(GuestFault::trap(*sig, err.to_string()))
             }
             HostTrap::ControlUnwind => VmError::Guest(GuestFault::enoexec(err.to_string())),

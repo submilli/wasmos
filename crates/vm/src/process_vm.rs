@@ -27,7 +27,7 @@ use crate::host::Host;
 use crate::loader::PreparedProcessVm;
 use crate::memory::charge_to_vm_error;
 use crate::os::Os;
-use crate::rv64_link::Rv64Link;
+use crate::elf_link::ElfLink;
 use crate::state::{DynamicProcessVm, LoadedDso, StoreBudgetLimiter, StoreData};
 use crate::thread_ctx::{
     DynamicThreadContext, StaticThreadContext, ThreadContext, ThreadLinkMode,
@@ -180,7 +180,7 @@ pub(crate) struct ProcessVmParts {
     pub(crate) module: Module,
     pub(crate) memory: Memory,
     pub(crate) dyn_state: Option<DynamicProcessVm>,
-    pub(crate) rv64: Option<Rv64Link>,
+    pub(crate) elf: Option<ElfLink>,
 }
 
 /// Outcome of stepping a checked-out [`ProcessVm`] on a vCPU (`docs/arch.md` §4.2).
@@ -207,8 +207,8 @@ pub(crate) struct ProcessVm {
     pub(crate) slice_state: Arc<ActiveSliceState>,
     pub(crate) dyn_state: Option<DynamicProcessVm>,
     /// Set for a dynamically linked `linux/riscv64` process: what makes its modules one
-    /// program, and its threads share one set of instances (`rv64_link`).
-    pub(crate) rv64: Option<Rv64Link>,
+    /// program, and its threads share one set of instances (`elf_link`).
+    pub(crate) elf: Option<ElfLink>,
     pub(crate) threads: BTreeMap<i32, ThreadVm>,
     free_thread_instances: Vec<PooledThreadInstance>,
     exec_teardown_barrier: Option<(WaitQueue, Arc<AtomicBool>, OpDoneSignal)>,
@@ -217,10 +217,10 @@ pub(crate) struct ProcessVm {
 fn collect_process_modules(
     main_module: &Module,
     dyn_state: Option<&DynamicProcessVm>,
-    rv64: Option<&Rv64Link>,
+    elf: Option<&ElfLink>,
 ) -> Vec<ProcessModuleEntry> {
     let mut out = Vec::new();
-    for (object, id) in rv64.map_or(&[][..], Rv64Link::objects).iter().zip(1_u16..) {
+    for (object, id) in elf.map_or(&[][..], ElfLink::objects).iter().zip(1_u16..) {
         out.push(ProcessModuleEntry { id, path: object.path.clone(), module: object.module.clone() });
     }
     if let Some(ds) = dyn_state {
@@ -261,7 +261,7 @@ impl ProcessVm {
         parts.store.data_mut().set_active_task(parts.pid, parts.pid);
         let slice_state = Arc::new(ActiveSliceState::new());
         let modules =
-            collect_process_modules(&parts.module, parts.dyn_state.as_ref(), parts.rv64.as_ref());
+            collect_process_modules(&parts.module, parts.dyn_state.as_ref(), parts.elf.as_ref());
         let reservation = os
             .host
             .address_spaces()
@@ -287,7 +287,7 @@ impl ProcessVm {
             memory: parts.memory,
             slice_state,
             dyn_state: parts.dyn_state,
-            rv64: parts.rv64,
+            elf: parts.elf,
             threads: BTreeMap::new(),
             free_thread_instances: Vec::new(),
             exec_teardown_barrier: None,
@@ -305,7 +305,7 @@ impl ProcessVm {
 
     pub(crate) fn sync_modules_to_os(&self) {
         let modules =
-            collect_process_modules(&self.module, self.dyn_state.as_ref(), self.rv64.as_ref());
+            collect_process_modules(&self.module, self.dyn_state.as_ref(), self.elf.as_ref());
         self.os.set_process_modules(self.pid, modules);
     }
 
@@ -339,7 +339,7 @@ impl ProcessVm {
 
     pub(crate) fn push_pooled_thread_instance(&mut self, pooled: PooledThreadInstance) {
         // The threads of a linked RISC-V process share their instances: there is none to reuse.
-        if self.rv64.is_none() {
+        if self.elf.is_none() {
             self.free_thread_instances.push(pooled);
         }
     }
@@ -357,7 +357,7 @@ impl ProcessVm {
         if let Some(sp) = thread_vm.ctx.active_sp_global(self.dyn_state.as_ref()) {
             self.os.set_thread_stack_pointer(tid, sp);
         }
-        if let Some(linked) = self.rv64.as_mut() {
+        if let Some(linked) = self.elf.as_mut() {
             linked.adopt_thread(tid);
         }
         self.threads.insert(tid, thread_vm);
@@ -379,7 +379,7 @@ impl ProcessVm {
                 self.store.abort_task_fiber(fiber.id());
                 drop(fiber);
             }
-            if let Some(linked) = self.rv64.as_mut() {
+            if let Some(linked) = self.elf.as_mut() {
                 linked.forget_thread(&mut self.store, tid);
             } else if let ThreadContext::Static(sctx) = tv.ctx {
                 self.free_thread_instances.push(sctx.into_pooled());

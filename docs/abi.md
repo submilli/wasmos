@@ -8,7 +8,7 @@ This is the contract between a compiled program and the WasmOS kernel. It is wri
 - **This document changes as the work finds problems.** A change that would make an already-built binary misbehave raises the minor or major version ([section 14](#14-versioning)).
 - **Marked "v2"** means the rule is new or different from version 1. [Appendix A](#appendix-a-changes-from-version-1) lists every such rule with the plan issue that implements it.
 
-Contents: [1 Data model](#1-target-and-data-model) · [2 Module format](#2-module-format) · [3 Address space](#3-address-space) · [4 Process start](#4-process-start) · [5 System calls](#5-system-calls) · [6 Kernel block](#6-the-kernel-block) · [7 Threads](#7-threads) · [8 Fork](#8-fork) · [9 Spawn](#9-spawn) · [10 Signals](#10-signals) · [11 Non-local jumps](#11-non-local-jumps-and-exceptions) · [12 Dynamic code](#12-dynamic-code) · [13 Dynamic linking](#13-dynamic-linking) · [14 Versioning](#14-versioning) · [15 Backtraces](#15-backtraces-and-symbolication) · [16 RISC-V executables](#16-risc-v-executables) · [17 System V IPC](#17-system-v-ipc)
+Contents: [1 Data model](#1-target-and-data-model) · [2 Module format](#2-module-format) · [3 Address space](#3-address-space) · [4 Process start](#4-process-start) · [5 System calls](#5-system-calls) · [6 Kernel block](#6-the-kernel-block) · [7 Threads](#7-threads) · [8 Fork](#8-fork) · [9 Spawn](#9-spawn) · [10 Signals](#10-signals) · [11 Non-local jumps](#11-non-local-jumps-and-exceptions) · [12 Dynamic code](#12-dynamic-code) · [13 Dynamic linking](#13-dynamic-linking) · [14 Versioning](#14-versioning) · [15 Backtraces](#15-backtraces-and-symbolication) · [16 RISC-V executables](#16-risc-v-executables) · [17 System V IPC](#17-system-v-ipc) · [18 AArch64 executables](#18-aarch64-executables)
 
 ---
 
@@ -112,6 +112,7 @@ Exec fails with `ENOEXEC` when the section is missing or malformed, the major ve
 | `linux` | `SYS_<name>` | function, result `i64` | a system call ([section 5](#5-system-calls)). **v2:** the module was `wali`. |
 | `submilli` | `dyncall_<sig>` | function | a call into RV64 code ([section 12](#12-dynamic-code)). Added by `postlink`. **v2.** |
 | `submilli` | `__rv64_vector` | `(func (param i64 i32 i64 i64 i64) (result i64))` | a vector instruction of a translated RISC-V executable ([16.9](#169-vectors)). Only such a module imports it. **v2.** |
+| `submilli` | `__a64_exec` | `(func (param i64 i32 i64 i64) (result i64))` | a SIMD or CRC32 instruction of a translated AArch64 executable ([18.9](#189-floating-point-and-advanced-simd)). Only such a module imports it. **v2.** |
 | `env`, `GOT.mem`, `GOT.func` | various | various | dynamic linking ([section 13](#13-dynamic-linking)) |
 
 **v2:** the import `submilli.yield` no longer exists. A thread gives up the processor with `sched_yield` and is preempted otherwise.
@@ -490,7 +491,7 @@ When the kernel resumes a thread whose `state` is *running* and that has an unbl
 - The entry checks of `__submilli_thread_start` and `__wasm_init_tls` do not call `__submilli_signal_poll`, so a newly created thread can finish storing its thread pointer in TLS before any handler runs; loop headers inside `__submilli_thread_start` still poll normally.
 - In a position-independent module other than libc, `__submilli_signal_poll` is the import `env.__submilli_signal_poll` (`() -> ()`). `postlink` appends that import when the module lacks it, and the kernel's dynamic linker binds it directly to libc's exported Wasm function so no host frame sits under a handler.
 - RV64 code has no Wasm safepoints. The kernel calls `__submilli_signal_poll` on its behalf when an `ecall` returns and when a time slice ends, if `signal_pending` is set ([12.4](#124-system-calls-from-rv64-code)). The poll is the one the module that called the code exports, or libc's in a dynamically linked process; a program without one runs no handler inside RV64 code.
-- A translated RISC-V executable ([section 16](#16-risc-v-executables)) has no `__submilli_signal_poll`. Its generated code is polled at the same two kinds of place and delivers the signal itself ([16.6](#166-signals)).
+- A translated RISC-V or AArch64 executable ([section 16](#16-risc-v-executables), [section 18](#18-aarch64-executables)) has no `__submilli_signal_poll`. Its generated code is polled at the same two kinds of place and delivers the signal itself ([16.6](#166-signals)).
 - **Known limit:** a handler that jumps back into the very function it interrupted is caught only where the compiler already expected a jump, because a loop with no calls is not inside any `try_table`.
 
 Measured on 2026-11-28 (`spikes/poll-gate-cost`, macOS arm64, extra retired instructions relative to an unpolled binary across nine busybox and six Python workloads):
@@ -1250,6 +1251,155 @@ A message is `long mtype` (8 bytes, at least 1) followed by its text.
 - `semctl` takes `GETVAL`, `GETPID`, `GETNCNT`, `GETZCNT`, `GETALL`, `SETVAL`, `SETALL`, `IPC_STAT`, `IPC_SET`, `IPC_RMID`, `IPC_INFO`, `SEM_INFO`, `SEM_STAT` and `SEM_STAT_ANY`.
 
 **Waiting.** A `msgsnd`, `msgrcv` or `semop` that waits is interrupted by a caught signal with `EINTR` and is not restarted, whatever `SA_RESTART` says, as on Linux. If its queue or set is removed meanwhile, it fails with `EIDRM`.
+
+## 18. AArch64 executables
+
+The kernel runs `linux/aarch64` ELF executables the way it runs `linux/riscv64` ones ([section 16](#16-risc-v-executables)): statically or dynamically linked programs built for Linux with an unmodified toolchain and libc, translated ahead of time into a module of this ABI. Nothing is interpreted, with one exception that a program cannot see ([18.9](#189-floating-point-and-advanced-simd)), and no part of the program is ever expressed as WebAssembly. The design is in [`arch.md` 8.15](arch.md#815-aarch64-executables).
+
+This section is the contract for such a program. It replaces sections 2 and 4 for it. Section 16 is its model: each subsection below says what is the same as its counterpart there and what differs.
+
+### 18.1 What is accepted
+
+`execve`, `SYS_spawn` and a `#!` line accept a file that starts with the ELF magic, is `ELFCLASS64`, little-endian, `ET_EXEC` or `ET_DYN`, and has `e_machine = EM_AARCH64` (183). It needs no `submilli.target` section. The conditions of [16.1](#161-what-is-accepted) on linking, segments, the number of functions (at most 995,904), tables and code size hold unchanged; a file that does not meet them is `ENOEXEC`.
+
+**The instruction set is ARMv8.0-A, A64 only**, with floating point, Advanced SIMD, CRC32 and the LSE atomics (ARMv8.1). `AT_HWCAP` says so, and so do the feature registers ([18.4](#184-process-start)).
+
+- An instruction outside it traps with `SIGILL` when reached: SVE and SME, half-precision arithmetic, the cryptographic extensions, `sqrdmlah`, dot products, pointer-authenticated loads and branches (`ldraa`, `braa`, `retaa`), RCPC and everything later.
+- The instructions of the hint space do nothing, as on a processor without their extension: pointer authentication (`paciasp`, `autiasp`, `xpaclri`), branch target identification (`bti`), `yield`, `wfe`, `wfi`. A program built with `-mbranch-protection` runs; its return addresses are not signed.
+- `brk`, `udf` and every other undefined word end the process with `SIGILL`. Linux raises `SIGTRAP` for a `brk`.
+- AArch32 does not exist: there is no `ET_EXEC` for `EM_ARM` and no way to enter it.
+
+### 18.2 The module
+
+As [16.2](#162-the-module), with the header `major 2, minor 2, profile 0, flags FORK_INSTRUMENTED`.
+
+| | |
+|---|---|
+| Imports | `submilli.memory`, `submilli.__kernel_block`, `submilli.__a64_exec` ([18.9](#189-floating-point-and-advanced-simd)), and `linux.SYS_*`. Every module imports `SYS_mprotect`, `SYS_mmap`, `SYS_munmap`, `SYS_madvise`, `SYS__syscall`, `SYS_rt_sigreturn`, `SYS_sigdeliver`, `SYS_sigfault`, `SYS_thread_clone` and `SYS_clock_gettime` (for the counter, [18.4](#184-process-start)), whatever the program calls. |
+| Exports | `_start` and `__submilli_thread_start`; `__stack_pointer` (`sp`) and `__tls_base` (`TPIDR_EL0`); the whole register file as mutable globals: `a64.x0`..`a64.x30`, `a64.sp`, `a64.nzcv` (the flags in bits 31..28), `a64.fpcr`, `a64.fpsr`, `a64.tpidr`, `a64.pc`, `a64.reserved_addr`, `a64.reserved_value`, `a64.reserved_value2`, `a64.child_sp`, `a64.vstate`, all `i64`, and `a64.v0`..`a64.v31`, which are `v128`. No `__submilli_signal_poll`. |
+| Tables | as in 16.2: one slot per sixteen bytes of code, which is four instructions |
+| Data | passive segments only, copied in by `_start` |
+
+Guest addresses are linear-memory addresses, unchanged.
+
+**Atomic instructions.** The exclusive loads and stores (`ldxr`, `stxr`, their byte, halfword, pair and acquire/release forms), `cas`, `casp`, `swp` and the `ld<op>` instructions are each one atomic operation of the host, and a thread is preempted only between two instructions.
+
+- An exclusive load records its address and the value it read. The exclusive store succeeds if its address is that one and the memory still holds that value, compared and written in one step.
+- The reservation belongs to its thread. It ends at the next exclusive store, at `clrex`, and wherever another thread could have run in between: a system call, a signal handler, a function call, the start of a loop iteration.
+- An access of these instructions at an address that is not a multiple of its size raises `SIGBUS`. Hardware allows some of them.
+- A pair of 64-bit registers (`ldxp`, `stxp`, `casp` of X registers) is read and written as two words. It is atomic for the threads of the process, which run one at a time, and not for another process that shares the memory.
+
+Differences from Linux: an exclusive load and store with a function call or a loop between them never succeeds, and a store between them by the thread itself that puts the same value back is not noticed.
+
+### 18.3 System calls
+
+AArch64 Linux uses the generic syscall numbers and the structure layouts this ABI is built on ([section 1](#1-target-and-data-model)), so `svc #0` is one import call with the number in `x8`, `x0`..`x5` as arguments and the result in `x0`. The immediate of the `svc` is not looked at.
+
+The rules of [16.3](#163-system-calls) on typed imports and `linux.SYS__syscall` hold with `x8` for `a7`. So do its differences for `clone` and `clone3`. Two rows of its table do not apply: `rt_sigaction` takes the kernel's own `struct sigaction`, and the open flags are the kernel's own, so neither is converted. `rt_sigreturn` takes no argument.
+
+### 18.4 Process start
+
+As [16.4](#164-process-start): `_start` copies the image into memory and jumps to the ELF entry point with `sp` at the argument block and every other register zero. The stack, the null page and the page size (65536 for a static executable, 4096 for a dynamically linked one) are as there.
+
+- `AT_HWCAP` (16) is `0x183`: `HWCAP_FP`, `HWCAP_ASIMD`, `HWCAP_CRC32` and `HWCAP_ATOMICS`. There is no `AT_HWCAP2`.
+- `mrs` reads `NZCV`, `FPCR`, `FPSR` and `TPIDR_EL0`, which `msr` writes; `TPIDRRO_EL0` (zero); `CTR_EL0` and `DCZID_EL0` (cache lines and the block of `dc zva` are 64 bytes); `MIDR_EL1`, `MPIDR_EL1`, `REVIDR_EL1` and the feature registers `ID_AA64*_EL1`, which Linux emulates for user code and which say what `AT_HWCAP` says. Any other system register is `SIGILL`.
+- `CNTVCT_EL0` and `CNTPCT_EL0` read `CLOCK_MONOTONIC` in nanoseconds, and `CNTFRQ_EL0` is 1,000,000,000.
+- `dc zva` zeroes its block. The other cache and barrier instructions (`dc cvau`, `ic ivau`, `dmb`, `dsb`, `isb`) do nothing: there is no cache to keep, and code a program writes is not run ([18.10](#1810-dynamically-linked-executables)).
+
+### 18.5 Fork
+
+As [16.5](#165-fork). Generated code checks the state after every `svc` that may have created a process, the address to continue at is in `a64.pc`, and the entry puts `fork_result` in `x0`. `fork` works inside a signal handler.
+
+### 18.6 Signals
+
+The translated module takes signals at the places of [16.6](#166-signals) and delivers them itself. What the program sees is what Linux does on arm64.
+
+**Delivery.** The module calls `SYS_sigdeliver(sp)`, and the kernel writes its frame ([10.5](#105-structures-and-constants)). Below it the module writes a frame record of 16 bytes (the interrupted `x29` and `x30`, as Linux does, for unwinders) and Linux's arm64 `struct rt_sigframe`, 4688 bytes:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 128 | `siginfo_t` |
+| 128 | 8 | `uc_flags`: 0 |
+| 136 | 8 | `uc_link`: null |
+| 144 | 24 | `uc_stack`: the alternate stack |
+| 168 | 128 | `uc_sigmask`: the mask to return to in the first 8 bytes, then zeros |
+| 304 | 8 | `fault_address`: for `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE` and `SIGTRAP` the `si_addr` of the `siginfo`; zero for any other signal, where Linux leaves the address of the last fault |
+| 312 | 248 | `regs`: `x0`..`x30` |
+| 560 | 8 | `sp` |
+| 568 | 8 | `pc` |
+| 576 | 8 | `pstate`: the flags in bits 31..28 |
+| 592 | 8 | the header of `struct fpsimd_context`: `FPSIMD_MAGIC` (`0x46508001`) and the size 528 |
+| 600 | 8 | `fpsr`, `fpcr`, four bytes each |
+| 608 | 512 | `v0`..`v31` |
+| 1120 | 8 | a header of zeros, which ends the records |
+
+The handler runs with `x0` the signal number, `x1` the `siginfo`, `x2` the `ucontext`, `sp` the frame, `x29` the frame record, and `x30` an address that is not code. All three arguments are passed whether or not the handler was installed with `SA_SIGINFO`. `SA_RESTORER` is accepted and the restorer is not used: a handler returns to the module's address.
+
+**Return.** A handler that returns jumps to that address, and the module does what `rt_sigreturn` does; a handler may also issue `rt_sigreturn` itself. The frame is the one at `sp`. The signal mask comes from `uc_sigmask`, and every general register, `sp`, `pc` and the flags are loaded from the frame. The floating-point registers, `FPSR` and `FPCR` are loaded if the record at 592 still has its magic, and keep their values otherwise. A handler that changes its `ucontext` changes where and with what the interrupted code continues.
+
+**Restart**, **no nesting on the native stack** and **a null pointer** are as in 16.6: a restarted call is made again with `pc` at the `svc` and `x0` the first argument; and a load, store, exclusive or atomic access whose address is in the null page raises `SIGSEGV` with `SEGV_MAPERR`, and a handler runs with `pc` at the faulting instruction and every register as before it. That holds for the loads and stores of SIMD registers too.
+
+Differences from Linux:
+
+- Any other signal caused by a fault takes its default action, so a handler for `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE` or `SIGTRAP` runs only for a null pointer.
+- A handler for a null pointer has to leave for somewhere code can be entered: the start of a function (the Go runtime's `sigpanic`), a `siglongjmp`, a return address. Returning to the faulting instruction, or to the one after it, ends the process: the instruction is in the middle of translated code.
+- Two frames go on the stack, 5104 bytes together. `MINSIGSTKSZ` is 5120 on arm64, so an alternate stack of the minimum size holds them.
+- `rt_sigreturn` does not apply a `uc_stack` that the handler changed, and ignores records of the frame other than `fpsimd_context`.
+- `pstate` has the flags and nothing else; the bits a handler sets there besides the flags are dropped.
+
+### 18.7 Backtraces
+
+As [16.7](#167-backtraces): one frame per function of the executable, named from the ELF symbol table (`sub_<address>` in a stripped file), with the source file and line of the instruction if the file has DWARF.
+
+### 18.8 Threads
+
+As [16.8](#168-threads): `clone` with `CLONE_THREAD` becomes `SYS_thread_clone`, and the new thread starts with every register of its creator, general, SIMD and status, except
+
+- `x0`, which is 0;
+- `sp`, which is the stack the call named (`x1`), or the creator's `sp` if that is null;
+- `TPIDR_EL0`, which is the call's `tls` argument (`x3`) if `CLONE_SETTLS` is set.
+
+The arguments are in Linux's order for arm64: flags, stack, parent tid, tls, child tid. The registers travel in a page laid out so:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 8 | the address to continue at |
+| 8 | 24 | zero ([16.8](#168-threads)) |
+| 32 | 248 | `x0`..`x30`: `x`*n* at 32 + 8·*n*, with `x0` zero |
+| 288 | 32 | `NZCV`, `FPCR`, `FPSR`, `TPIDR_EL0`, eight bytes each |
+| 320 | 512 | `v0`..`v31` |
+
+`__submilli_thread_start(page)` loads them, unmaps the page and enters guest code; `sp` is the kernel's to set. The differences from Linux of 16.8 hold.
+
+### 18.9 Floating point and Advanced SIMD
+
+`v0`..`v31` are globals of 128 bits. The scalar floating-point instructions, and loads, stores and moves of SIMD registers, are compiled.
+
+**Every other Advanced SIMD instruction, and the CRC32 instructions, are executed by the kernel**, one at a time, on the same executor the translator is tested against: `submilli.__a64_exec(state, word, x1, x2) -> i64`.
+
+- `state` is the address of a page of the thread's memory, 16 bytes per register. The module stores the registers the instruction reads there before the call and loads the ones it writes after it. The page holds nothing between two instructions. The first such instruction of a thread maps it with `SYS_mmap`; `a64.vstate` holds its address. If it cannot be mapped the process ends.
+- `word` is the instruction, and `x1` and `x2` the general registers it reads (`Rn` and `Rm`; zero where it reads none). The result is the general register it writes, or the base register after a load or store with writeback.
+- A load or store goes through the process memory and its permissions. One that faults raises `SIGSEGV`, and no register and no memory has changed.
+
+**The floating-point model** is one a result does not depend on the host for:
+
+- Arithmetic rounds to nearest, ties to even, whatever `FPCR` says. The instructions that name their rounding (`frintp`, `fcvtzs` and the like) use it.
+- An arithmetic result that is a NaN is the default NaN (`0x7fc00000`, `0x7ff8000000000000`), as with `FPCR.DN` set. Moves, loads, stores, selects, `fabs` and `fneg` keep a NaN's bits.
+- No flag is set in `FPSR`, the saturation flag `QC` included, and no exception traps. `FPCR` and `FPSR` are registers a program can write and read back.
+- Denormals are computed, never flushed.
+
+Differences from Linux: `fesetround` has no effect, a NaN's payload is not propagated through arithmetic, `fetestexcept` reports nothing, and a saturating SIMD instruction leaves `QC` clear.
+
+### 18.10 Dynamically linked executables
+
+As [16.10](#1610-dynamically-linked-executables), all of it: the program's own dynamic linker links it (`/lib/ld-musl-aarch64.so.1` in Alpine's files, which are test fixtures), each file's code is a module of its own that is compiled once and cached under the file's contents, pages are 4 KiB with the differences listed there, and a linker run as a command is an executable. The modules are bound under the names of 16.10 with `a64` for `rv64`.
+
+- A process has one instruction set. `execve` of a file whose `PT_INTERP` names a file for another machine fails with `ENOEXEC`, and a file of another machine that a linker maps with `PROT_EXEC` is mapped and not bound: a jump into it is `SIGSEGV`.
+- An AArch64 executable does not run code it generates at run time. A jump to an address that no module has code for is `SIGSEGV`.
+
+### 18.11 What a program is told about the machine
+
+`AT_HWCAP` and the feature registers describe the instruction set above. `uname` and `/proc/cpuinfo` are the OS's ([`arch.md` 12.7](arch.md#127-system-information)) and do not depend on the executable that asks.
 
 ## Appendix A: Changes from version 1
 

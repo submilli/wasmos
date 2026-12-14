@@ -1,0 +1,359 @@
+-- integer arithmetic
+vaddq_u8(A8, B8) = 0080040854ffffff212c2c008000fe00
+vsubq_u16(A16, B16) = 000001ff2710f3f10001fffe00000000
+vaddq_u64(A64, B64) = ffffffffffffffff0000000000000000
+vsubq_u32(A32, B32) = ffffffd0cc7d64640000000000000000
+vmulq_u8(A8, B8) = ff00c40fe4721010102020ff7f000100
+vmulq_u16(A16, B16) = 000001008c005c920000ffff00010000
+vmulq_u32(A32, B32) = fffffe00fbff53850000000100000000
+vmlaq_u16(A16, B16, A16) = 400001ff284061640000fffe80008000
+vmlsq_u32(A32, B32, A32) = 000001f00b5c79907ffffffe80000000
+vnegq_s32(SA32) = 00000010f8a432eb8000000180000000
+vnegq_s64(SA64) = fedcba98765432118000000000000000
+vabsq_s8(SA8) = 7f4006035655100f106438017f800100
+vabsq_s16(SA16) = 400000ff63c004d2000000017fff8000
+vmaxq_s8(SA8, SB8) = 7f400a05aa550f0f116464017f80ff00
+vminq_u16(A16, B16) = 400000ff753004d2000000017fff8000
+vmaxq_u32(A32, B32) = fffffff03ade68b17fffffff80000000
+vminq_s32(SA32, SB32) = fffffff0075bcd157fffffff80000000
+vabdq_u8(A8, B8) = 0200f0020055e1e1016464fe7e000000
+vabdq_s16(SA16, SB16) = 000001ffd8f00c0f0001000200000000
+vabaq_u8(A8, B8, IDX) = ff7e013e15f7f8f8fe0c0df07f00f00f
+vhaddq_u8(A8, B8) = 80408204aa7f7f7f109696804080ff00
+vrhaddq_u8(A8, B8) = 80408204aa808080119696804080ff00
+vhsubq_s16(SA16, SB16) = 000000ff9388f9f80000ffff00000000
+vadd_u8(vget_low_u8(A8), vget_high_u8(B8)) = 8fa4d206292a0ef0
+vmul_u16(vget_low_u16(A16), vget_high_u16(B16)) = 000001008ad08000
+vandq_u8(A8, B8) = 01400a01aa000000104040010180ff00
+vorrq_u16(A16, B16) = 4000fffffd7014f3ffffffff7fff8000
+veorq_u32(A32, B32) = ffffffd03d85a5a40000000000000000
+vbicq_u64(A64, B64) = 0123456789abcdef0000000000000000
+vornq_u8(A8, B8) = 81fffffbff55f00ffe77db01ffffffff
+vmvnq_u16(A16) = bfffff0063bffb2dffff000080007fff
+-- floating-point arithmetic
+vaddq_f32(FA, FB) = 00000000bf8000003fe0000040000000
+vsubq_f32(FA, FC) = c020000040600000c0c7f7cfd01502f9
+vmulq_f32(FC, FD) = bfa00000bfe00000bb830a0c50df8476
+vdivq_f32(FA, FB) = 7fc0000080000000bf10000040400000
+vdivq_f32(FC, FD) = c0a00000c0e00000c579f0004f46aea1
+vsqrtq_f32(vabsq_f32(FC)) = 3fca62c23fef77513ffff7cf47c35000
+vnegq_f32(FA) = 000000008000000040100000bfc00000
+vabdq_f32(FA, FC) = 402000004060000040c7f7cf501502f9
+vfmaq_f32(FA, FC, FD) = bfa00000bfe00000c010418550df8476
+vfmsq_f32(FA, FC, FD) = 3fa000003fe00000c00fbe7bd0df8475
+vaddq_f64(DA, DB) = c0013333333333334012000000000000
+vsubq_f64(DA, DC) = 41efffffffc80000fe37e43c8800759c
+vmulq_f64(DC, DB) = c1b9999999a666677e51eb2d66005835
+vdivq_f64(DA, DB) = c0368000000000003fe0000000000000
+vsqrtq_f64(vabsq_f64(DC)) = 40f00000000400005f138d352e5096af
+vfmaq_f64(DA, DB, DB) = c001eb851eb851ec4025000000000000
+vmaxq_f32(FA, FB) = 0000000000000000408000003fc00000
+vminq_f32(FA, FB) = 80000000bf800000c01000003f000000
+vmaxq_f32(FC, FN) = 402000007f800000407fef9e7fc00000
+vminq_f32(FC, FN) = ff800000c06000003f8000007fc00000
+vmaxnmq_f32(FC, FN) = 402000007f800000407fef9e501502f9
+vminnmq_f32(FC, FN) = ff800000c06000003f800000501502f9
+vmaxq_f64(DA, DB) = 3fb999999999999a4008000000000000
+vaddq_f32(FC, FN) = ff8000007f800000409ff7cf7fc00000
+vrndnq_f32(FC) = 40000000c080000040800000501502f9
+vrndnq_f32(FD) = 80000000000000008000000040400000
+vrndmq_f32(FD) = bf80000000000000bf80000040400000
+vrndpq_f32(FD) = 800000003f8000008000000040400000
+vrndq_f32(FC) = 40000000c040000040400000501502f9
+vrndaq_f32(FC) = 40400000c080000040800000501502f9
+vrndaq_f32(FD) = bf8000003f8000008000000040400000
+vrndiq_f32(FC) = 40000000c080000040800000501502f9
+vrndxq_f32(FD) = 80000000000000008000000040400000
+vrndnq_f64(DC) = c1f00000000000007e37e43c8800759c
+vrecpeq_f32(FC) = 3ecc8000be9200003e8000002edb8000
+vrsqrteq_f32(vabsq_f32(FC)) = 3f2180003f0880003f00000037278000
+vrecpsq_f32(FC, FD) = 405000004070000040004185d0df8475
+vrsqrtsq_f32(FC, FD) = 40080000401800003fc04185d05f8475
+vrecpeq_f64(DB) = 40240000000000003fd5500000000000
+vrecpeq_u32(A32) = 80000000ffffffffffffffffff800000
+vrsqrteq_u32(A32) = 80000000ffffffffb5000000b4800000
+-- reductions
+vaddvq_u8(A8) = f7
+vaddvq_s16(SA16) = e20f
+vaddvq_u32(A32) = 075bcd04
+vaddvq_u64(A64) = 8123456789abcdef
+vaddlvq_u8(A8) = 06f7
+vaddlvq_s16(SA16) = ffffe20f
+vaddlvq_u32(A32) = 00000002075bcd04
+vmaxvq_u8(A8) = ff
+vminvq_s8(SA8) = 80
+vminvq_s16(SA16) = 8000
+vmaxvq_s32(SA32) = 7fffffff
+vminvq_u32(A32) = 075bcd15
+vaddvq_f32(FC) = 501502f9
+vaddvq_f64(DA) = bfe8000000000000
+vmaxvq_f32(FC) = 501502f9
+vminvq_f32(FC) = c0600000
+vmaxnmvq_f32(FN) = 7f800000
+vminvq_f32(FN) = 7fc00000
+vpaddd_u64(A64) = 8123456789abcdef
+vpaddq_u32(A32, B32) = 3ade68d1ffffffff075bcd05ffffffff
+vpaddq_f32(FA, FC) = bf800000501502f900000000bf400000
+vpmaxq_u8(A8, B8) = 7f0aaaf0c8ff80ff81faaaf064c880ff
+vpminq_s16(SA16, SB16) = ff0010e1ffff800000ff9c40ffff8000
+vpaddlq_u8(A8) = 00c100fd00ff00ff007400c900ff00ff
+vpaddlq_s32(SA32) = 00000000075bcd05ffffffffffffffff
+vpadalq_s16(SA32, SA16) = 000040ef075b6e277ffffffe7fffffff
+-- compares and selects
+vceqq_u8(A8, B8) = 00ff0000ff0000000000000000ffffff
+vcgtq_s8(SA8, SB8) = 0000000000ff00ff00ff00ffff000000
+vcgtq_u8(A8, B8) = ff00ff000000ff000000ff00ff000000
+vcgeq_u16(A16, B16) = ffff0000ffff00000000ffffffffffff
+vcltq_s32(SA32, SB32) = ffffffffffffffff0000000000000000
+vcleq_u32(A32, B32) = 00000000ffffffffffffffffffffffff
+vcgtq_u64(A64, B64) = 00000000000000000000000000000000
+vcgeq_s64(SA64, SB64) = ffffffffffffffffffffffffffffffff
+vceqzq_u8(A8) = 000000000000000000000000000000ff
+vcltzq_s16(SA16) = 00000000ffff00000000ffff0000ffff
+vcgtzq_s32(SA32) = 00000000ffffffffffffffff00000000
+vclezq_s8(SA8) = ff00ff00ff00ff000000ff0000ffffff
+vtstq_u8(A8, B8) = ffffffffff000000ffffffffffffff00
+vceqq_f32(FA, FB) = ffffffff000000000000000000000000
+vcgtq_f32(FA, FB) = 00000000ffffffff00000000ffffffff
+vcgeq_f32(FC, FN) = ffffffff00000000ffffffff00000000
+vceqq_f32(FN, FN) = ffffffffffffffffffffffff00000000
+vcltq_f32(FC, FN) = 00000000ffffffff0000000000000000
+vcagtq_f32(FA, FB) = 000000000000000000000000ffffffff
+vcltzq_f32(FA) = 0000000000000000ffffffff00000000
+vceqzq_f32(FA) = ffffffffffffffff0000000000000000
+vcgtq_f64(DA, DB) = 00000000000000000000000000000000
+vbslq_u8(vcgtq_u8(A8, B8), A8, B8) = 8140fa05aaaaf0f011c8c8ff7f80ff00
+vbslq_u16(A16, B16, vmvnq_u16(B16)) = ffff0000168febcc00000001ffffffff
+vbslq_f32(vcgtq_f32(FA, FB), FA, FB) = 0000000000000000408000003fc00000
+vbslq_f64(vcgtq_f64(DA, DB), DA, DB) = 3fb999999999999a4008000000000000
+-- table lookups and permutations
+vqtbl1q_u8(A8, IDX) = ff807f00000f101000000000ff004081
+vqtbx1q_u8(B8, A8, IDX) = ff807f05aa0f101011c864ffff004081
+vqtbl2q_u8(two, IDX) = ff807f00000f101000007f00ff004081
+vqtbx2q_u8(B8, two, IDX) = ff807f05aa0f101011c87f00ff004081
+vqtbl4q_u8(four, IDX) = ff807f007e0f1010000f7f00ff004081
+vtbl1_u8(vget_low_u8(A8), vget_low_u8(IDX)) = 00000000ff000000
+vzip1q_u8(A8, B8) = 1110c86464c8ff01017f8080ffff0000
+vzip2q_u16(A16, B16) = 40004000ff0000ff75309c4010e104d2
+vuzp1q_u32(A32, B32) = 3ade68b180000000075bcd1580000000
+vuzp2q_u8(A8, B8) = 7f0aaa0f116401ff81faaaf010c87fff
+vtrn1q_u16(A16, B16) = ff0000ff10e104d20001ffff80008000
+vtrn2q_u32(A32, B32) = 00000020fffffff07fffffff7fffffff
+vzip1q_u64(A64, B64) = 80000000000000008000000000000000
+vextq_u8(A8, B8, 5) = ff0180ff008140fa03aa55f00f1064c8
+vextq_u32(A32, B32, 3) = 3ade68b17fffffff80000000fffffff0
+vrev64q_u8(A8) = 0ff055aa03fa408100ff807f01c86410
+vrev32q_u16(A16) = 00ff400004d29c40ffff000080007fff
+vrev16q_u8(A8) = 408103fa55aa0ff0641001c8807f00ff
+vcombine_u8(vget_high_u8(A8), vget_low_u8(B8)) = 11c864ff0180ff008140fa03aa55f00f
+vdupq_n_u16((uint16_t)scalar32) = beefbeefbeefbeefbeefbeefbeefbeef
+vdupq_n_u64(scalar64) = 00112233445566770011223344556677
+vdupq_laneq_u32(A32, 2) = 075bcd15075bcd15075bcd15075bcd15
+vdupq_laneq_u8(A8, 13) = fafafafafafafafafafafafafafafafa
+vgetq_lane_u16(A16, 5) = 9c40
+vgetq_lane_s8(SA8, 2) = 80
+(int64_t)vgetq_lane_s8(SA8, 2) = ffffffffffffff80
+(int64_t)vgetq_lane_s32(SA32, 3) = fffffffffffffff0
+vgetq_lane_u64(A64, 1) = 0123456789abcdef
+vgetq_lane_f32(FC, 1) = 407fef9e
+vsetq_lane_u8((uint8_t)scalar32, A8, 7) = 8140fa03aa55f00fef64c8017f80ff00
+vsetq_lane_u32(scalar32, A32, 1) = fffffff0075bcd15deadbeef80000000
+vsetq_lane_u64(scalar64, A64, 1) = 00112233445566778000000000000000
+vsetq_lane_f64(f64c[1], DA, 0) = c002000000000000c1f0000000080000
+vcopyq_laneq_u32(A32, 1, B32, 2) = fffffff0075bcd153ade68b180000000
+vcopyq_laneq_u8(A8, 15, B8, 0) = 0040fa03aa55f00f1064c8017f80ff00
+-- shifts
+vshlq_n_u8(A8, 3) = 0800d01850a8807880204008f800f800
+vshrq_n_u8(A8, 3) = 10081f00150a1e01020c19000f101f00
+vshrq_n_s16(SA16, 5) = 02000007fce200260000ffff03fffc00
+vshlq_n_u64(A64, 33) = 13579bde000000000000000000000000
+vshrq_n_s64(SA64, 63) = 0000000000000000ffffffffffffffff
+vshrq_n_u32(A32, 31) = 00000001000000000000000000000001
+vrshrq_n_u32(A32, 7) = 02000000000eb79a0100000001000000
+vrshrq_n_s8(SA8, 1) = c120fd02d52bf8080832e40140c00000
+vsraq_n_u16(A16, B16, 4) = 440010efa39305e00fffffff87fe8800
+vrsraq_n_s32(SA32, SB32, 9) = fffffff007793c49803fffff7fc00000
+vsliq_n_u32(A32, B32, 12) = 00020ff0e68b1d15ffffffff00000000
+vsriq_n_u8(A8, B8, 3) = 8f48e100b555e11e0279cc1f6090ff00
+vshlq_u8(A8, vld1q_s8(sh8)) = 0004a00050000000043200008000fe00
+vshlq_s8(SA8, vld1q_s8(sh8)) = 0004a0005000ff00043200008000fe00
+vshlq_s16(SA16, vld1q_s16(sh16)) = 00000000ffff026900008000fffe8000
+vshlq_u32(A32, vld1q_s32(sh32)) = 00000000800000000fffffff00000000
+vshlq_s64(SA64, vld1q_s64(sh64)) = 00000000000000000000000000000000
+vrshlq_s32(SA32, vld1q_s32(sh32)) = 00000000800000001000000000000000
+vrshlq_u16(A16, vld1q_s16(sh16)) = 000000000001026900008000fffe8000
+vqshlq_s8(SA8, vld1q_s8(sh8)) = 8004a0008000ff000432807f7f80fe00
+vqshlq_u16(A16, vld1q_s16(sh16)) = ffff0000000102690000fffffffe8000
+vqrshlq_s32(SA32, vld1q_s32(sh32)) = 000000007fffffff1000000080000000
+vqshlq_n_u16(A16, 5) = ffff1fe0ffff9a400000ffffffffffff
+vqshlq_n_s32(SA32, 4) = ffffff0075bcd1507fffffff80000000
+vqshluq_n_s16(SA16, 3) = ffff07f80000269000000000ffff0000
+vshld_n_u64(scalar64, 9) = 22446688aaccee00
+vshrd_n_s64((int64_t)u64a[0], 17) = ffffc00000000000
+-- widening and narrowing
+vmovl_u8(vget_low_u8(A8)) = 0010006400c80001007f008000ff0000
+vmovl_s8(vget_low_s8(SA8)) = 00100064ffc80001007fff80ffff0000
+vmovl_high_s16(SA16) = 00004000000000ffffff9c40000004d2
+vmovl_u32(vget_low_u32(A32)) = 000000007fffffff0000000080000000
+vshll_n_u8(vget_low_u8(A8), 8) = 10006400c80001007f008000ff000000
+vshll_n_s16(vget_low_s16(SA16), 3) = 00000000fffffff80003fff8fffc0000
+vmull_u8(vget_low_u8(A8), vget_low_u8(B8)) = 01104e204e2000ff007f4000fe010000
+vmull_s16(vget_low_s16(SA16), vget_low_s16(SB16)) = 00000000ffffffff3fff000140000000
+vmull_high_u32(A32, B32) = 0000001ffffffe0001b13114fbff5385
+vmull_high_s8(SA8, SB8) = c0ff1000ffc4000f1ce4e372ff10ff10
+vmlal_u8(A16, vget_low_u8(A8), vget_low_u8(B8)) = 41104f1fea6005d1007f3fff7e008000
+vmlsl_s16(SA32, vget_low_s16(SA16), vget_low_s16(SB16)) = fffffff0075bcd164000fffe40000000
+vaddl_u8(vget_low_u8(A8), vget_low_u8(B8)) = 0021012c012c01000080010001fe0000
+vaddl_high_s16(SA16, SB16) = 00008000ffffffff00001170000015b3
+vsubl_u32(vget_low_u32(A32), vget_low_u32(B32)) = 00000000000000000000000000000000
+vaddw_u8(A16, vget_low_u8(A8)) = 401001639d0804d3007f007f80fe8000
+vsubw_s16(SA32, vget_low_s16(SA16)) = fffffff0075bcd167fff800080008000
+vabdl_u8(vget_low_u8(A8), vget_low_u8(B8)) = 00010064006400fe007e000000000000
+vabal_s16(SA32, vget_low_s16(SA16), vget_low_s16(SB16)) = fffffff1075bcd177fffffff80000000
+vmull_p8(vreinterpret_p8_u8(vget_low_u8(A8)), vreinterpret_p8_u8(vget_high_u8(B8))) = 07f0190007d000053366550005050000
+vmovn_u16(A16) = 00ff40d200ffff00
+vmovn_u64(A64) = 89abcdef00000000
+vmovn_high_u32(vmovn_u32(B32), A32) = fff0cd15ffff0000002068b1ffff0000
+vqmovn_s16(SA16) = 7f7f807f00ff7f80
+vqmovn_u32(A32) = ffffffffffffffff
+vqmovn_s64(SA64) = 7fffffff80000000
+vqmovun_s16(SA16) = ffff00ff0000ff00
+vshrn_n_u16(A16, 4) = 000fc44d00ffff00
+vrshrn_n_u32(A32, 9) = 0000ade700000000
+vqshrn_n_s16(SA16, 3) = 7f1f807f00ff7f80
+vqshrn_n_u32(A32, 10) = ffffffffffffffff
+vqrshrn_n_s32(SA32, 12) = 000075bd7fff8000
+vqshrun_n_s16(SA16, 2) = ff3f00ff0000ff00
+vqrshrun_n_s32(SA32, 5) = 0000ffffffff0000
+vaddhn_u16(A16, B16) = 80ff1115ff00ff00
+vraddhn_u32(A32, B32) = 0000423a00000000
+vsubhn_u16(A16, B16) = 000127f300ff0000
+vrsubhn_u32(A32, B32) = 0000cc7d00000000
+-- saturating arithmetic
+vqaddq_u8(A8, B8) = ff80ff08ffffffff21ffffff80ffff00
+vqaddq_s8(SA8, SB8) = 007f040880ffffff212c2c007f80fe00
+vqsubq_u16(A16, B16) = 00000000271000000000fffe00000000
+vqsubq_s16(SA16, SB16) = 000001ff8000f3f10001fffe00000000
+vqaddq_s32(SA32, SB32) = 00000010423a35c67fffffff80000000
+vqsubq_u32(A32, B32) = ffffffd0000000000000000000000000
+vqaddq_u64(A64, B64) = ffffffffffffffffffffffffffffffff
+vqaddq_s64(SA64, SB64) = ffffffffffffffff8000000000000000
+vqsubq_s64(SA64, SB64) = 02468acf13579bdf0000000000000000
+vqdmulhq_s16(SA16, SB16) = 2000fffea4ad00a20000ffff7ffe7fff
+vqrdmulhq_s16(SA16, SB16) = 2000fffea4ad00a3000000007ffe7fff
+vqdmulhq_s32(SA32, SB32) = ffffffff036262297ffffffe7fffffff
+vqrdmulhq_s32(SA32, SB32) = 000000000362622a7ffffffe7fffffff
+vqdmull_s16(vget_low_s16(SA16), vget_low_s16(SB16)) = 00000000fffffffe7ffe00027fffffff
+vqdmlal_s16(SA32, vget_low_s16(SA16), vget_low_s16(SB16)) = fffffff0075bcd137fffffffffffffff
+vqabsq_s8(SA8) = 7f4006035655100f106438017f7f0100
+vqabsq_s32(SA32) = 00000010075bcd157fffffff7fffffff
+vqnegq_s16(SA16) = c000ff0163c0fb2e0000000180017fff
+vqnegq_s64(SA64) = fedcba98765432117fffffffffffffff
+vuqaddq_s8(SA8, B8) = 007f0408547fff7f217f2c7f7f007f00
+vsqaddq_u8(A8, SB8) = ff80ff085400ff00212cff008000fe00
+vqaddb_s8((int8_t)u8a[3], (int8_t)u8b[3]) = 7f
+vqsubh_u16(u16a[3], u16b[3]) = 0000
+vqadds_s32((int32_t)u32a[1], (int32_t)u32b[1]) = 7fffffff
+vqdmulhs_s32((int32_t)u32a[0], (int32_t)u32b[0]) = 7fffffff
+-- conversions
+vcvtq_f32_s32(SA32) = c18000004ceb79a34f000000cf000000
+vcvtq_f32_u32(A32) = 4f8000004ceb79a34f0000004f000000
+vcvtq_f64_s64(SA64) = 43723456789abcdfc3e0000000000000
+vcvtq_f64_u64(B64) = 43efdb97530eca8643e0000000000000
+vcvtq_s32_f32(FA) = 0000000000000000fffffffe00000001
+vcvtq_s32_f32(FC) = 00000002fffffffd000000037fffffff
+vcvtq_s32_f32(FD) = 00000000000000000000000000000003
+vcvtq_s32_f32(FN) = 800000007fffffff0000000100000000
+vcvtq_u32_f32(FC) = 000000020000000000000003ffffffff
+vcvtq_u32_f32(FN) = 00000000ffffffff0000000100000000
+vcvtnq_s32_f32(FC) = 00000002fffffffc000000047fffffff
+vcvtnq_s32_f32(FD) = 00000000000000000000000000000003
+vcvtaq_s32_f32(FC) = 00000003fffffffc000000047fffffff
+vcvtaq_s32_f32(FD) = ffffffff000000010000000000000003
+vcvtmq_s32_f32(FD) = ffffffff00000000ffffffff00000003
+vcvtpq_s32_f32(FD) = 00000000000000010000000000000003
+vcvtpq_u32_f32(FD) = 00000000000000010000000000000003
+vcvtq_s64_f64(DA) = fffffffffffffffe0000000000000001
+vcvtq_s64_f64(DC) = ffffffff000000007fffffffffffffff
+vcvtq_u64_f64(DC) = 0000000000000000ffffffffffffffff
+vcvtnq_s64_f64(DC) = ffffffff000000007fffffffffffffff
+vcvtq_n_f32_s32(SA32, 8) = bd80000048eb79a34b000000cb000000
+vcvtq_n_f32_u32(A32, 31) = 400000003d6b79a33f8000003f800000
+vcvtq_n_s32_f32(FC, 8) = 00000280fffffc80000003ff7fffffff
+vcvtq_n_u32_f32(FD, 4) = 00000000000000080000000000000030
+vcvt_f64_f32(vget_low_f32(FC)) = 400ffdf3c00000004202a05f20000000
+vcvt_high_f64_f32(FC) = 4004000000000000c00c000000000000
+vcvt_f32_f64(DC) = cf8000007f800000
+vcvt_f32_f64(DB) = 3dcccccd40400000
+vcvt_f16_f32(FC) = 4100c30043ff7c00
+vcvt_f16_f32(FD) = b800380094194200
+vcvt_f32_f16(vcvt_f16_f32(FD)) = bf0000003f000000ba83200040400000
+vcvts_s32_f32(f32c[1]) = 00000003
+vcvtd_u64_f64(f64b[0]) = 0000000000000003
+vcvtd_f64_s64((int64_t)u64b[1]) = c3723456789abcdf
+-- bit counts
+vcntq_u8(A8) = 02010602040404040103030107010800
+vcntq_u8(B8) = 07010202040404040203030801010800
+vrbitq_u8(A8) = 81025fc055aa0ff008261380fe01ff00
+vclzq_u8(A8) = 00010006000100040301000701000008
+vclzq_u16(A16) = 00010008000000050010000000010000
+vclzq_s32(SA32) = 00000000000000050000000100000000
+vclsq_s8(SA8) = 00000405000003030200010600000707
+vclsq_s32(SA32) = 0000001b000000040000000000000000
+vaddlvq_u8(vcntq_u8(vreinterpretq_u8_u64(A64))) = 0021
+-- loads and stores
+vld1q_u8(mem8 + 1) = 736c655e575049423b342d261f18110a
+vld1q_u16(mem16 + 3) = 272b23421f591b701787139e0fb50bcc
+vld1_u8(mem8 + 5) = 575049423b342d26
+vld1_u64(u64a + 1) = 0123456789abcdef
+vld1q_dup_u16(mem16 + 7) = 1b701b701b701b701b701b701b701b70
+vld1q_dup_u8(mem8 + 9) = 42424242424242424242424242424242
+vld1q_dup_f32(memf + 3) = be800000be800000be800000be800000
+vld1q_lane_u32(u32b + 2, A32, 1) = fffffff0075bcd153ade68b180000000
+vld1q_lane_u8(mem8 + 11, A8, 14) = 8150fa03aa55f00f1064c8017f80ff00
+vld2q_u8(mem8 + 2) = eadccec0b2a496887a6c5e5042342618e3d5c7b9ab9d8f81736557493b2d1f11
+vld2q_u16(mem16 + 1) = 3ea136cf2efd272b1f5917870fb507e33ab832e62b1423421b70139e0bcc03fa
+vld2q_f32(memf + 1) = 3f8000003f00000000000000bf0000003f4000003e800000be800000bf400000
+vld3q_u8(mem8 + 3) = 614c37220df8e3ceb9a48f7a65503b265a45301b06f1dcc7b29d88735e49341f533e2914ffead5c0ab96816c57422d18
+vld3q_u16(mem16) = 5a004e45428a36cf2b141f59139e07e356174a5c3ea132e6272b1b700fb503fa522e46733ab82efd234217870bcc0011
+vld4q_u8(mem8 + 4) = d8bca084684c3014f8dcc0a4886c5034d1b5997d6145290df1d5b99d8165492dcaae92765a3e2206eaceb2967a5e4226c3a78b6f53371bffe3c7ab8f73573b1f
+vld4q_u32((const uint32_t *)(const void *)mem16) = 7948755f5a0056173ab836cf1b70178771766d8d522e4e4532e62efd139e0fb569a465bb4a5c46732b14272b0bcc07e361d25de9428a3ea123421f5903fa0011
+vld2q_dup_u8(mem8 + 20) = 969696969696969696969696969696968f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f
+vld2_u8(mem8 + 30) = 3e30221406f8eadc37291b0dfff1e3d5
+vst1q_u8, vst1q_lane_u8, vst1_u8, vst2q_u8 = eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee64ea15dcc1cebcc055b2f2a47f969088837ac96c1f5e4a50ba42ad341e261118eeee7f400a05aaaa0ff0ee0fee8140fa03aa55f00f1064c8017f80ff00ee
+vst3q_u8 = eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee5a5361453e4c3029371b142206ff0df1eaf8dcd5e3c7c0ceb2abb99d96a488818f736c7a5e5765494250342d3b1f1826eeeeeeeeee
+vst4q_u8 = eeeeeeeeeeeeeeeeeec3cad1d8a7aeb5bc8b9299a06f767d84535a6168373e454c1b222930ff060d14e3eaf1f8c7ced5dcabb2b9c08f969da4737a8188575e656c3b4249501f262d34eeeeeeeeeeeeee
+vst2q_u16, vst1q_lane_u16, vst1q_u16 = eeee4000ff00753010e1ffff00017fff80009c40eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3ea13ab836cf32e62efd2b14272b23421f591b701787139e0fb50bcc07e303faeeeeeeee
+vst2q_f32, vst1q_lane_f32 = 40200000000000000000000000000000000000003f800000000000003f000000be80000000000000bf800000bf000000bec00000000000000000000000000000
+-- crc32
+crc32 dabea5c4, crc32c fbbcde9c, as one bit at a time gives: 1
+-- loops
+sum of bytes 126372
+dot product of words 3191742027
+a*x+y 2f5a386f4f87baa4
+square roots 22857fc3b74e252d
+largest and smallest 2134009405 -2143360627
+bytes equal to the first 5
+sum of absolute differences 84972
+clamped f4ebeebaf0ccd1fb
+selected 3c4770bd7fc76713
+bits set 32220
+reversed 0c2d6e9316e86b39
+widening products cf6c4e331ca80e18
+scaled doubles 8bf38cf29f8c78ef, sum -12069.750
+floats to ints f89787d0370b6627
+ints to floats b1b23faaa5fdf2d9
+shifted and multiplied 661b6842cb6a251f
+saturating sums c3aa675031973c61
+averages 2455f518ca665a47
+narrowed c9fcfeb0a93cd3a3
+widened 15ec3ee82f13bfe3
+libc bf77826c173442cb, strlen 70, memchr 1, memcmp 0
+-- processes, signals and threads
+a handler interrupted the loop: 1
+the vector registers survived it: 1
+fork: the parent kept its vector registers: 1
+fork: the child had them too: 1
+two threads took turns in a vector loop: 1
+each kept its vector registers: 1
+done

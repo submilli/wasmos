@@ -50,6 +50,10 @@ pub const ARG_SINGLE_MAX_BYTES: usize = 128 << 10;
 /// `AT_HWCAP` value advertising RV64IMAFDCV (`docs/abi.md` §4, §12.5).
 pub const AT_HWCAP_RV64GCV: u64 = 0x0020_112D;
 
+/// `AT_HWCAP` of a translated `linux/aarch64` executable: `FP`, `ASIMD`, `CRC32` and
+/// `ATOMICS` (`docs/abi.md` §18.4).
+pub const AT_HWCAP_AARCH64: u64 = 0x183;
+
 /// `SYS_riscv_flush_icache` local-hart flag (`docs/abi.md` §12.5).
 pub const SYS_RISCV_FLUSH_ICACHE_LOCAL: u64 = 1;
 
@@ -64,6 +68,9 @@ pub const SUBMILLI_KERNEL_BLOCK_IMPORT: &str = "__kernel_block";
 pub const SUBMILLI_DYNCALL_PREFIX: &str = "dyncall_";
 /// The vector unit of a translated RISC-V executable (`docs/abi.md` §16.9).
 pub const SUBMILLI_RV64_VECTOR_IMPORT: &str = "__rv64_vector";
+/// Runs one instruction of a translated AArch64 executable on the reference executor
+/// (`docs/abi.md` §18.9).
+pub const SUBMILLI_A64_EXEC_IMPORT: &str = "__a64_exec";
 
 pub const EXPORT_START: &str = "_start";
 pub const EXPORT_THREAD_START: &str = "__submilli_thread_start";

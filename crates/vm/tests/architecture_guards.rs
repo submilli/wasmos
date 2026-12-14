@@ -190,12 +190,12 @@ fn resolved_dependency_graph_enforces_crate_boundaries() {
             let compiler_side = BTreeSet::from(["wasmtime-environ", "wasmtime-internal-cranelift"]);
             let allowed = match name {
                 "wasmos-vm" | "wasmos-cwasm" | "wasmos-hostmem" => !direct_wasmtime.is_empty(),
-                "wasmos-rv64-aot" => direct_wasmtime == compiler_side,
+                "wasmos-rv64-aot" | "wasmos-aarch64-aot" => direct_wasmtime == compiler_side,
                 _ => direct_wasmtime.is_empty(),
             };
             assert!(
                 allowed,
-                "only `wasmos-vm`, `wasmos-cwasm` and `wasmos-hostmem` may directly depend on `wasmtime*`, and `wasmos-rv64-aot` on {compiler_side:?} (found {direct_wasmtime:?} on `{name}`)"
+                "only `wasmos-vm`, `wasmos-cwasm` and `wasmos-hostmem` may directly depend on `wasmtime*`, and the translators on {compiler_side:?} (found {direct_wasmtime:?} on `{name}`)"
             );
         }
     }
@@ -242,15 +242,12 @@ fn resolved_dependency_graph_enforces_crate_boundaries() {
         "wasmos-abi must have zero dependencies, found: {abi_deps:?}"
     );
 
-    // The instruction set, shared by the translator and the interpreter: nothing under it.
-    let rv64_core_id = id_by_workspace_name
-        .get("wasmos-rv64")
-        .unwrap_or_else(|| panic!("missing workspace member wasmos-rv64"));
-    let rv64_core_deps = transitive_deps(rv64_core_id, &deps_by_id, &name_by_id);
-    assert!(
-        rv64_core_deps.is_empty(),
-        "wasmos-rv64 must have zero dependencies, found: {rv64_core_deps:?}"
-    );
+    // An instruction set, shared by its translator and its interpreter: nothing under it.
+    for core in ["wasmos-rv64", "wasmos-aarch64"] {
+        let id = id_by_workspace_name.get(core).unwrap_or_else(|| panic!("missing workspace member {core}"));
+        let deps = transitive_deps(id, &deps_by_id, &name_by_id);
+        assert!(deps.is_empty(), "{core} must have zero dependencies, found: {deps:?}");
+    }
 
     let kernel_id = id_by_workspace_name
         .get("wasmos-kernel")
@@ -266,14 +263,14 @@ fn resolved_dependency_graph_enforces_crate_boundaries() {
         );
     }
 
-    let rv64_id = id_by_workspace_name
-        .get("wasmos-rv64-aot")
-        .unwrap_or_else(|| panic!("missing workspace member wasmos-rv64-aot"));
-    for dep in &transitive_deps(rv64_id, &deps_by_id, &name_by_id) {
-        assert!(
-            dep != "wasmtime" && (!dep.starts_with("wasmos-") || dep == "wasmos-abi" || dep == "wasmos-rv64"),
-            "wasmos-rv64-aot must depend on no workspace crate but wasmos-abi and wasmos-rv64, and not on the engine's runtime (found `{dep}`)"
-        );
+    for (aot, core) in [("wasmos-rv64-aot", "wasmos-rv64"), ("wasmos-aarch64-aot", "wasmos-aarch64")] {
+        let id = id_by_workspace_name.get(aot).unwrap_or_else(|| panic!("missing workspace member {aot}"));
+        for dep in &transitive_deps(id, &deps_by_id, &name_by_id) {
+            assert!(
+                dep != "wasmtime" && (!dep.starts_with("wasmos-") || dep == "wasmos-abi" || dep == core),
+                "{aot} must depend on no workspace crate but wasmos-abi and {core}, and not on the engine's runtime (found `{dep}`)"
+            );
+        }
     }
 
     let oci_id = id_by_workspace_name
@@ -307,8 +304,9 @@ fn ci_workflow_runs_workspace_and_wpkg_all_targets_tests() {
     );
     // The workspace tests cover linux-x86_64 and darwin-arm64. Translated RISC-V code is
     // compiled differently on every host, so the other release hosts run its tests too.
-    for needed in ["ubuntu-24.04-arm", "windows-latest", "cargo test -p wasmos-rv64 -p wasmos-rv64-aot", "cargo test -p wasmos-vm --test rv64_elf", "--test rv64_riscv_tests"] {
-        assert!(ci_yml.contains(needed), "CI must run the RISC-V executable tests on every release host (`{needed}`)");
+    for needed in ["ubuntu-24.04-arm", "windows-latest", "cargo test -p wasmos-rv64 -p wasmos-rv64-aot", "cargo test -p wasmos-vm --test rv64_elf", "--test rv64_riscv_tests",
+        "cargo test -p wasmos-aarch64 -p wasmos-aarch64-aot", "cargo test -p wasmos-vm --test aarch64_elf --test aarch64_dynamic"] {
+        assert!(ci_yml.contains(needed), "CI must run the translated executables' tests on every release host (`{needed}`)");
     }
 }
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Verify that every committed binary test fixture is recorded in manifest.json
 with its SHA-256, toolchain digest, and valid ABI v2 `submilli.target` header
-(for a `linux/riscv64` `.elf` fixture: a RISC-V executable header).
+(for a `linux/riscv64` or `linux/aarch64` `.elf` fixture: an executable header of that
+machine).
 """
 
 from __future__ import annotations
@@ -71,16 +72,25 @@ def parse_target_header_v2(data: bytes) -> tuple[int, int, int, int]:
     raise ValueError("missing submilli.target custom section")
 
 
-def check_riscv64_elf(data: bytes) -> None:
-    """A `.elf` fixture is a `linux/riscv64` executable, which the kernel translates into an
-    ABI v2 module itself (docs/abi.md section 16): it carries no target header to check."""
+# `e_machine` of the `.elf` fixtures under each directory.
+ELF_MACHINES = {"rv64": (243, "EM_RISCV"), "aarch64": (183, "EM_AARCH64")}
+
+
+def check_elf(rel: str, data: bytes) -> None:
+    """A `.elf` fixture is a `linux/riscv64` or `linux/aarch64` executable, which the kernel
+    translates into an ABI v2 module itself (docs/abi.md sections 16 and 18): it carries no
+    target header to check. Its machine is the one its directory is for."""
+    top = rel.split("/", 1)[0]
+    if top not in ELF_MACHINES:
+        raise ValueError(f"an ELF fixture outside {sorted(ELF_MACHINES)}")
+    wanted, name = ELF_MACHINES[top]
     if data[:4] != b"\x7fELF":
         raise ValueError("not an ELF file")
     if len(data) < 20 or data[4] != 2 or data[5] != 1:
         raise ValueError("not a 64-bit little-endian ELF file")
     e_type, machine = struct.unpack_from("<HH", data, 16)
-    if machine != 243:
-        raise ValueError(f"e_machine {machine} is not EM_RISCV (243)")
+    if machine != wanted:
+        raise ValueError(f"e_machine {machine} is not {name} ({wanted})")
     if e_type not in (2, 3):
         raise ValueError(f"e_type {e_type} is not an executable")
 
@@ -160,7 +170,7 @@ def main() -> int:
             errors.append(f"{rel}: abi_major must be 2, got {entry.get('abi_major')!r}")
         try:
             if rel.endswith(".elf"):
-                check_riscv64_elf(data)
+                check_elf(rel, data)
             else:
                 parse_target_header_v2(data)
         except ValueError as exc:

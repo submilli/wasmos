@@ -1,8 +1,8 @@
 //! Recognising an executable image by its first bytes.
 //!
 //! The kernel runs two kinds of executable file: a WebAssembly module built for this ABI, and
-//! a `linux/riscv64` ELF executable, which the VM layer translates ahead of time into a module
-//! of the same shape (`docs/abi.md` §16).
+//! a `linux/riscv64` or `linux/aarch64` ELF executable, which the VM layer translates ahead of
+//! time into a module of the same shape (`docs/abi.md` §16 and §18).
 
 /// The kind of an executable file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +11,8 @@ pub enum ImageFormat {
     Wasm,
     /// A 64-bit little-endian RISC-V ELF executable (`ET_EXEC` or `ET_DYN`).
     Riscv64Elf,
+    /// A 64-bit little-endian AArch64 ELF executable (`ET_EXEC` or `ET_DYN`).
+    Aarch64Elf,
 }
 
 const ELF_MAGIC: &[u8] = b"\x7fELF";
@@ -19,6 +21,7 @@ const ELFDATA2LSB: u8 = 1;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_RISCV: u16 = 243;
+const EM_AARCH64: u16 = 183;
 
 impl ImageFormat {
     /// The format `bytes` starts like, or `None` for anything else (a script, another
@@ -32,12 +35,21 @@ impl ImageFormat {
             return Some(Self::Wasm);
         }
         let half = |at: usize| Some(u16::from_le_bytes([*bytes.get(at)?, *bytes.get(at.checked_add(1)?)?]));
-        let riscv64 = bytes.starts_with(ELF_MAGIC)
+        let executable = bytes.starts_with(ELF_MAGIC)
             && bytes.get(4) == Some(&ELFCLASS64)
             && bytes.get(5) == Some(&ELFDATA2LSB)
-            && matches!(half(16), Some(ET_EXEC | ET_DYN))
-            && half(18) == Some(EM_RISCV);
-        riscv64.then_some(Self::Riscv64Elf)
+            && matches!(half(16), Some(ET_EXEC | ET_DYN));
+        match half(18).filter(|_| executable)? {
+            EM_RISCV => Some(Self::Riscv64Elf),
+            EM_AARCH64 => Some(Self::Aarch64Elf),
+            _ => None,
+        }
+    }
+
+    /// Whether the file is an ELF executable, which is translated before it runs.
+    #[must_use]
+    pub const fn is_elf(self) -> bool {
+        matches!(self, Self::Riscv64Elf | Self::Aarch64Elf)
     }
 }
 
@@ -46,11 +58,11 @@ const PT_INTERP: u32 = 3;
 const MAX_PROGRAM_HEADERS: u16 = 256;
 const MAX_INTERP_PATH: usize = 4096;
 
-/// The dynamic linker a RISC-V ELF executable asks for (`PT_INTERP`), or `None` for a
+/// The dynamic linker an ELF executable asks for (`PT_INTERP`), or `None` for a
 /// statically linked one, a file that is no such executable, or a path that is not text.
 #[must_use]
 pub fn elf_interp(bytes: &[u8]) -> Option<&str> {
-    if ImageFormat::sniff(bytes) != Some(ImageFormat::Riscv64Elf) {
+    if !ImageFormat::sniff(bytes)?.is_elf() {
         return None;
     }
     let half = |at: usize| Some(u16::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
@@ -84,13 +96,15 @@ mod tests {
     }
 
     #[test]
-    fn recognises_wasm_and_riscv64_executables_only() {
+    fn recognises_wasm_riscv64_and_aarch64_executables_only() {
         assert_eq!(ImageFormat::sniff(b"\0asm\x01\0\0\0"), Some(ImageFormat::Wasm));
         assert_eq!(ImageFormat::sniff(&elf(2, 1, 2, 243)), Some(ImageFormat::Riscv64Elf));
         assert_eq!(ImageFormat::sniff(&elf(2, 1, 3, 243)), Some(ImageFormat::Riscv64Elf));
-        // x86-64 and arm64 executables, a 32-bit RISC-V one, a big-endian one, a relocatable
-        // object and a core file are not executables this kernel runs.
-        for other in [elf(2, 1, 2, 62), elf(2, 1, 2, 183), elf(1, 1, 2, 243), elf(2, 2, 2, 243), elf(2, 1, 1, 243), elf(2, 1, 4, 243)] {
+        assert_eq!(ImageFormat::sniff(&elf(2, 1, 2, 183)), Some(ImageFormat::Aarch64Elf));
+        assert_eq!(ImageFormat::sniff(&elf(2, 1, 3, 183)), Some(ImageFormat::Aarch64Elf));
+        // An x86-64 executable, 32-bit ones, a big-endian one, a relocatable object and a
+        // core file are not executables this kernel runs.
+        for other in [elf(2, 1, 2, 62), elf(1, 1, 2, 183), elf(2, 2, 2, 183), elf(1, 1, 2, 243), elf(2, 2, 2, 243), elf(2, 1, 1, 243), elf(2, 1, 4, 243)] {
             assert_eq!(ImageFormat::sniff(&other), None);
         }
         assert_eq!(ImageFormat::sniff(b"#!/bin/sh\n"), None);
@@ -127,6 +141,9 @@ mod tests {
         cut.truncate(121);
         assert_eq!(elf_interp(&cut), None);
         assert_eq!(elf_interp(&elf(2, 1, 3, 243)), None);
+        let mut arm = with_program_header(3, b"/lib/ld-musl-aarch64.so.1\0");
+        arm.get_mut(18..20).unwrap_or(&mut []).copy_from_slice(&183_u16.to_le_bytes());
+        assert_eq!(elf_interp(&arm), Some("/lib/ld-musl-aarch64.so.1"));
         assert_eq!(elf_interp(b"\0asm\x01\0\0\0"), None);
     }
 }

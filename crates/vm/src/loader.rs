@@ -8,8 +8,9 @@ use wasmos_abi::linux::{
     AT_EGID, AT_EUID, AT_GID, AT_HWCAP, AT_NULL, AT_PAGESZ, AT_RANDOM, AT_SECURE, AT_UID,
 };
 use wasmos_abi::{
-    ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, AT_HWCAP_RV64GCV, Errno, SUBMILLI_KERNEL_BLOCK_IMPORT,
-    SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE, SUBMILLI_RV64_VECTOR_IMPORT, TargetHeader,
+    ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, AT_HWCAP_AARCH64, AT_HWCAP_RV64GCV, Errno, SUBMILLI_A64_EXEC_IMPORT,
+    SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE,
+    SUBMILLI_RV64_VECTOR_IMPORT, TargetHeader,
 };
 use wasmos_kernel::dylink::{PreloadedDsoCache, has_dylink_section};
 use wasmos_kernel::entropy::Entropy;
@@ -27,7 +28,8 @@ use crate::memory::{
     bytes_to_pages, init_kernel_block_at, mm_charge_to_vm_error, protect_image, write_guest,
 };
 use crate::os::Os;
-use crate::rv64_link::{Rv64Link, load::Interp};
+use crate::elf_image::ElfArch;
+use crate::elf_link::{ElfLink, load::Interp};
 use crate::process_vm::{
     ChargedFiber, ProcessVm, ProcessVmParts, ThreadVm, instantiate_in_store, new_process_store,
     reserve_fiber_stack,
@@ -81,7 +83,7 @@ pub(crate) struct SpawnedImage {
     pub(crate) mm: AddressSpace,
     pub(crate) fork_info: ProcessForkInfo,
     pub(crate) dyn_state: Option<DynamicProcessVm>,
-    pub(crate) rv64: Option<Rv64Link>,
+    pub(crate) elf: Option<ElfLink>,
 }
 
 /// Newly constructed `Store<StoreData>`, instantiated image, and `_start` fiber ready to become
@@ -125,7 +127,7 @@ impl PreparedProcessVm {
             thread_ctx,
             mm,
             dyn_state,
-            rv64,
+            elf,
             ..
         } = spawned;
         let mut proc_vm = Box::new(ProcessVm::new(
@@ -137,7 +139,7 @@ impl PreparedProcessVm {
                 module,
                 memory,
                 dyn_state,
-                rv64,
+                elf,
             },
         ));
         proc_vm.insert_thread(
@@ -244,11 +246,7 @@ pub(crate) fn write_initial_stack(
 
     let random_ptr = align_up_pow2(str_cursor, 16);
     if random_ptr.saturating_add(16) > str_area_end {
-        return Err(GuestFault::invalid_binary(
-            Errno::E2big,
-            "argv/env strings exceed initial stack reserve",
-        )
-        .into());
+        return Err(GuestFault::invalid_binary(Errno::E2big, "argv/env strings exceed initial stack reserve").into());
     }
     let mut rand_seed = [0_u8; 16];
     entropy
@@ -262,17 +260,12 @@ pub(crate) fn write_initial_stack(
     words.push(0);
     words.extend_from_slice(&env_ptrs);
     words.push(0);
+    #[rustfmt::skip]
     let auxv = [
-        (AT_PAGESZ, WASM_PAGE_SIZE),
-        (AT_UID, 0),
-        (AT_EUID, 0),
-        (AT_GID, 0),
-        (AT_EGID, 0),
-        (AT_HWCAP, AT_HWCAP_RV64GCV),
-        (AT_SECURE, 0),
-        (AT_RANDOM, random_ptr),
+        (AT_PAGESZ, WASM_PAGE_SIZE), (AT_UID, 0), (AT_EUID, 0), (AT_GID, 0), (AT_EGID, 0),
+        (AT_HWCAP, AT_HWCAP_RV64GCV), (AT_SECURE, 0), (AT_RANDOM, random_ptr),
     ];
-    // What the loader knows about this image goes first, and replaces what is said of any.
+    // What the loader knows about this image (an AArch64 executable's `AT_HWCAP`) goes first, and replaces what is said of any.
     let general = auxv.iter().filter(|(key, _)| !described.iter().any(|(given, _)| given == key));
     for &(k, v) in described.iter().chain(general).chain(&[(AT_NULL, 0)]) {
         words.push(k);
@@ -285,9 +278,7 @@ pub(crate) fn write_initial_stack(
     let sp_aligned = sp_high
         .checked_sub(vec_bytes_len)
         .map(|v| v & !15_u64)
-        .ok_or_else(|| {
-            GuestFault::invalid_binary(Errno::E2big, "argv/env pointer vector exceeds initial stack")
-        })?;
+        .ok_or_else(|| GuestFault::invalid_binary(Errno::E2big, "argv/env pointer vector exceeds initial stack"))?;
     if sp_high >= WASM_PAGE_SIZE && sp_aligned < WASM_PAGE_SIZE {
         return Err(GuestFault::invalid_binary(
             Errno::E2big,
@@ -345,6 +336,9 @@ pub(crate) fn resolve_static_import(
         ExternType::Func(_) if mod_name == SUBMILLI_MODULE && sym_name == SUBMILLI_RV64_VECTOR_IMPORT => {
             Ok(Extern::Func(crate::dyncall::bind_vector(&mut *store)))
         }
+        ExternType::Func(_) if mod_name == SUBMILLI_MODULE && sym_name == SUBMILLI_A64_EXEC_IMPORT => {
+            Ok(Extern::Func(crate::dyncall::bind_a64_exec(&mut *store)))
+        }
         _ => match linker
             .try_get_by_import(&mut *store, imp)
             .map_err(classify_resource_error)?
@@ -401,10 +395,11 @@ pub(crate) async fn spawn_image_into_new_store(
         )
         .await?
     } else {
-        let is_riscv_aot = crate::rv64::is_image(&wasm_bytes);
-        let interp = Interp::read(os, lookup_pid, &wasm_bytes, preloaded_dsos).await?;
-        let fork_info =
-            ProcessForkInfo::static_module(exe_path.to_string(), target_header.flags, is_riscv_aot);
+        let arch = ElfArch::of(&wasm_bytes);
+        let interp = Interp::read(os, lookup_pid, arch, &wasm_bytes, preloaded_dsos).await?;
+        let riscv = arch == Some(ElfArch::Riscv64);
+        let fork_info = ProcessForkInfo::static_module(exe_path.to_string(), target_header.flags, riscv)
+            .translated_from_aarch64(arch == Some(ElfArch::Aarch64));
         let min_pages = find_imported_memory_min(module)?;
         let kb_pages = 1_u64;
         let init_pages = min_pages.saturating_add(aux_pages).saturating_add(kb_pages);
@@ -425,7 +420,7 @@ pub(crate) async fn spawn_image_into_new_store(
             brk_start,
             os.task_size(),
         );
-        if is_riscv_aot {
+        if arch.is_some() {
             initial_mm.forbid_null_page_reads();
         }
         let interp = interp.map(|interp| interp.map(&mut initial_mm)).transpose()?;
@@ -475,7 +470,10 @@ async fn load_static_image(
 ) -> VmResult<SpawnedImage> {
     let (instance, kb_global) = instantiate_with_memory(os.linker(), &mut *store, module, mem).await?;
     let (tls_base, stack_pointer) = extract_process_globals(&mut *store, &instance)?;
-    let (rv64, described) = Interp::start(interp, os, &mut *store, mem, (instance, kb_global)).await?;
+    let (elf, mut described) = Interp::start(interp, os, &mut *store, mem, (instance, kb_global)).await?;
+    if fork_info.is_aarch64_aot {
+        described.push((AT_HWCAP, AT_HWCAP_AARCH64));
+    }
     let sp_val = write_initial_stack(
         &*os.entropy, &mut *store, mem, &stack_pointer, argv, env, aux_page_base, aux_bytes, &described,
     )?;
@@ -495,6 +493,6 @@ async fn load_static_image(
         mm,
         fork_info,
         dyn_state: None,
-        rv64,
+        elf,
     })
 }

@@ -375,7 +375,7 @@ pub(crate) async fn handle_dlfcn_request(
         PendingDlfcn::Close { handle } => exec_dlclose(proc_vm, handle),
         PendingDlfcn::Addr { addr, info_ptr } => exec_dladdr(os, proc_vm, addr, info_ptr).await?,
         PendingDlfcn::MapCode { result, addr, offset, path } => {
-            crate::rv64_link::load::map_code(os, proc_vm, addr, offset, &path).await?;
+            crate::elf_link::load::map_code(os, proc_vm, addr, offset, &path).await?;
             result
         }
     };

@@ -406,8 +406,8 @@ pub(crate) async fn activate_thread_before_step(
     tid: i32,
 ) -> VmResult<()> {
     if proc_vm.link_mode() == ThreadLinkMode::Static {
-        // The threads of a linked RISC-V process share one register file (`rv64_link`).
-        if let Some(linked) = proc_vm.rv64.as_mut() {
+        // The threads of a linked RISC-V process share one register file (`elf_link`).
+        if let Some(linked) = proc_vm.elf.as_mut() {
             linked.activate(&mut proc_vm.store, tid)?;
         }
         return Ok(());

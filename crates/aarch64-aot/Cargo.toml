@@ -1,0 +1,22 @@
+[package]
+name = "wasmos-aarch64-aot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ahead-of-time translation of linux/aarch64 executables to Cranelift IR for the WasmOS engine"
+
+[dependencies]
+wasmos-abi = { path = "../abi" }
+wasmos-aarch64 = { path = "../aarch64" }
+wasmtime-internal-cranelift = { version = "=49.0.6" }
+wasmtime-environ = { version = "=49.0.6" }
+cranelift-codegen = { version = "=0.136.6", default-features = false, features = ["std", "host-arch"] }
+cranelift-frontend = "=0.136.6"
+wasm-encoder = "0.258.3"
+object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
+
+[build-dependencies]
+sha2 = "0.10"
+
+[lints]
+workspace = true

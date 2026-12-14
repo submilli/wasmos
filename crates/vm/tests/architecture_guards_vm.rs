@@ -218,8 +218,8 @@ fn wasmtime_patch_matches_arch_15_and_vm_uses_sync_limiter_and_thread_pool() {
         vec!["src/bounds_checks.rs", "src/compiler.rs", "src/foreign.rs", "src/func_environ.rs", "src/lib.rs"]
     );
     assert!(
-        !cl_patch.to_ascii_lowercase().contains("risc") && !cl_patch.contains("rv64"),
-        "the foreign-code hook must stay generic: RISC-V knowledge belongs in `wasmos-rv64-aot`"
+        !["risc", "rv64", "aarch64", "arm64", "a64"].iter().any(|arch| cl_patch.to_ascii_lowercase().contains(arch)),
+        "the foreign-code hook must stay generic: what code is translated from belongs in `wasmos-rv64-aot` and `wasmos-aarch64-aot`"
     );
 
     // 2. `wasmos-vm` uses synchronous `ResourceLimiter` (no `ResourceLimiterAsync`, no

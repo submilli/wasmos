@@ -283,7 +283,7 @@ async fn instantiate_dynamic_image(
         mm,
         fork_info,
         dyn_state: Some(dyn_state),
-        rv64: None,
+        elf: None,
     })
 }
 

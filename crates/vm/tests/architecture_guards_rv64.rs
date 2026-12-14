@@ -52,6 +52,8 @@ fn fuzz_crate_stays_safe_linted_and_within_loc_cap() {
         "name = \"decode\"",
         "name = \"execute\"",
         "name = \"run_vs_cached\"",
+        "name = \"a64_decode\"",
+        "name = \"a64_execute\"",
     ] {
         assert!(
             manifest.contains(required),
@@ -59,7 +61,7 @@ fn fuzz_crate_stays_safe_linted_and_within_loc_cap() {
         );
     }
 
-    // `fuzz/` must only depend on `wasmos-rv64` and `libfuzzer-sys`, never `wasmtime` or `wasmos-vm`.
+    // `fuzz/` must only depend on `wasmos-rv64`, `wasmos-aarch64` and `libfuzzer-sys`, never `wasmtime` or `wasmos-vm`.
     for forbidden in ["wasmtime", "wasmos-vm", "wasmos-kernel", "wasmos-hostmem"] {
         assert!(
             !manifest.contains(forbidden),
@@ -132,7 +134,7 @@ fn ci_wires_rv64_differential_models_and_fuzzing_gates() {
     );
 
     let fuzz_script = read_text(&root.join("scripts/run-fuzz.py"));
-    for target in ["\"decode\"", "\"execute\"", "\"run_vs_cached\""] {
+    for target in ["\"decode\"", "\"execute\"", "\"run_vs_cached\"", "\"a64_decode\"", "\"a64_execute\""] {
         assert!(
             fuzz_script.contains(target),
             "scripts/run-fuzz.py must run fuzz target {target}"

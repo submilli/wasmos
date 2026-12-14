@@ -29,6 +29,7 @@
 
 #![forbid(unsafe_code)]
 
+mod a64_exec;
 mod bridge;
 mod bus;
 mod callout;
@@ -118,6 +119,7 @@ fn signature_of(ty: &FuncType) -> Option<Signature> {
 ///
 /// `table` is the function table RV64 code called through this import calls out to. A module
 /// that imports its table is bound with it; `None` is the table the calling module exports.
+pub(crate) use self::a64_exec::bind as bind_a64_exec;
 pub(crate) use self::vector::bind as bind_vector;
 
 pub(crate) fn bind(store: &mut Store<StoreData>, ty: FuncType, table: Option<Table>) -> Func {

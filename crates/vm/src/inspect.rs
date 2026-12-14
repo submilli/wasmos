@@ -18,7 +18,7 @@ use wasmos_kernel::fork_policy::{
 use crate::error::KernelError;
 use crate::host::Host;
 use crate::os::Os;
-use crate::rv64;
+use crate::elf_image::ElfArch;
 
 /// The main process of an [`Os`]: the one whose exit ends the run (PID 1, or PID 2 under the
 /// built-in init), and its latest fork classification, reported in [`crate::RunOutput`].
@@ -91,13 +91,13 @@ impl Host {
         bytes: &[u8],
     ) -> Result<ProcessForkInfo, KernelError> {
         let (_module, header) = self.compile(bytes)?;
-        let is_riscv_aot = rv64::is_image(bytes);
-        if is_riscv_aot {
-            return Ok(ProcessForkInfo::static_module(
+        if let Some(arch) = ElfArch::of(bytes) {
+            let info = ProcessForkInfo::static_module(
                 path_label.to_string(),
                 header.flags,
-                true,
-            ));
+                arch == ElfArch::Riscv64,
+            );
+            return Ok(info.translated_from_aarch64(arch == ElfArch::Aarch64));
         }
         if has_dylink_section(bytes) {
             return Ok(ProcessForkInfo::from_modules(
@@ -106,6 +106,7 @@ impl Host {
                     soname: parse_module_soname(bytes),
                     flags: header.flags,
                     is_riscv_aot: false,
+                    is_aarch64_aot: false,
                     dylink_table_slots: Vec::new(),
                 }],
                 true,
