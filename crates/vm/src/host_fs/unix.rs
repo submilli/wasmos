@@ -258,8 +258,21 @@ impl HostDir for OsDir {
     }
 
     fn unlink(&self, name: &str, remove_dir: bool) -> Result<(), Errno> {
+        let name = entry(name)?;
         let flags = if remove_dir { AtFlags::REMOVEDIR } else { AtFlags::empty() };
-        rustix::fs::unlinkat(&self.fd, entry(name)?, flags).map_err(errno)
+        match rustix::fs::unlinkat(&self.fd, name, flags) {
+            Ok(()) => Ok(()),
+            // On BSD/macOS, `unlinkat` without `AT_REMOVEDIR` returns `EPERM` on a directory;
+            // Linux returns `EISDIR` (which callers like Bun's recursive `fs.rm` rely on).
+            Err(HostErrno::PERM)
+                if !remove_dir
+                    && rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory) =>
+            {
+                Err(Errno::Eisdir)
+            }
+            Err(err) => Err(errno(err)),
+        }
     }
 
     fn rename(

@@ -267,3 +267,13 @@ fn the_fallback_by_path_looks_before_it_acts() {
     assert_eq!(dir.unlink("g", false), Ok(()));
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn unlink_of_a_directory_without_removedir_is_eisdir() {
+    let d = tmp("unlink-dir");
+    let dir = root(&d);
+    assert_eq!(dir.mkdir("sub", 0o755), Ok(()));
+    assert_eq!(dir.unlink("sub", false), Err(Errno::Eisdir));
+    assert_eq!(dir.unlink("sub", true), Ok(()));
+    let _ = fs::remove_dir_all(&d);
+}
