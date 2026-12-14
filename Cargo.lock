@@ -1339,7 +1339,9 @@ dependencies = [
  "clap",
  "rustix",
  "serde_json",
+ "tar",
  "tokio",
+ "wasmos-daemon",
  "wasmos-kernel",
  "wasmos-oci",
  "wasmos-vm",
@@ -1350,6 +1352,22 @@ name = "wasmos-cwasm"
 version = "0.2.12"
 dependencies = [
  "wasmtime",
+]
+
+[[package]]
+name = "wasmos-daemon"
+version = "0.2.12"
+dependencies = [
+ "base64 0.22.1",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tar",
+ "tokio",
+ "wasmos-abi",
+ "wasmos-kernel",
+ "wasmos-oci",
+ "wasmos-vm",
 ]
 
 [[package]]

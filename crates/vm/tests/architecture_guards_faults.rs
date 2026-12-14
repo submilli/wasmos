@@ -198,7 +198,7 @@ fn the_engine_is_never_asked_to_do_what_aborts_the_process() {
     // `Engine::unload_process_handlers` aborts when another handler was installed after
     // Wasmtime's, and guest debugging aborts when code cannot be made executable again
     // (`docs/arch.md` §13.3). Neither is used.
-    for krate in ["vm", "hostmem", "cwasm", "rv64-aot", "aarch64-aot", "cli"] {
+    for krate in ["vm", "hostmem", "cwasm", "rv64-aot", "aarch64-aot", "daemon", "cli"] {
         for (rel, src) in sources(krate) {
             assert!(
                 !code_has(&src, &["unload_process_handlers", "guest_debug("]),

@@ -53,6 +53,8 @@ pub(crate) enum Commands {
         #[arg(long = "exe")]
         exe: Option<String>,
     },
+    /// Manage the on-demand multi-OS background daemon (`start`, `serve`, `status`, `stop`).
+    Daemon(crate::daemon::DaemonArgs),
 }
 
 #[derive(Args)]

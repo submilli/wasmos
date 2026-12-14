@@ -1460,18 +1460,21 @@ The Host refuses to create an OS when the sum of all memory limits, plus a per-O
 
 ### 13.5 The daemon
 
-`wasmosd` owns one Host and exposes a control API over a Unix socket:
+The daemon (`crates/daemon`, exposed as `wasmos daemon {start, serve, status, stop}` in the single `wasmos` binary so no second engine binary is shipped) owns one `Host`, the shared OCI `ImageStore`, and named virtual networks, and exposes a control API over a Unix domain socket (`wasmosd.sock`, `0600` inside a `0700` runtime directory):
 
 | Verb | Effect |
 |---|---|
-| create, delete | make or remove an OS from an image and a configuration |
-| start, stop | boot pid 1; shut down |
-| exec | start an additional process inside a running OS |
-| attach | connect console streams |
+| create, delete | make or remove an OS from an image (or seeded files) and a configuration; bind mounts overlapping the compilation cache or runtime directory are refused |
+| start, stop | boot pid 1; shut down with an optional grace period (or immediate kill) |
+| exec | start an additional process inside a running OS (tracked in Linear SUB-2723) |
+| attach | upgrade a connection to binary-framed full-duplex console streams (`Stdin`, `Stdout`, `Stderr`, `StdinEof`, `Resize`, `Signal`, `Exit`) |
 | signal, resize | deliver to the OS |
-| wait, stats, events | outcome, resource usage, lifecycle and OOM events |
+| wait, stats, events | outcome (multi-waiter safe), resource usage, lifecycle and OOM events (`stats` and `events` in `arch-plan.md` M8-08) |
 
-The CLI is a client of the daemon, and can also embed a Host in-process for one-shot runs.
+- **On-demand lifecycle.** No host service manager (`systemd`, `launchd`) is required. `Client::connect_or_start` connects when a daemon is listening and otherwise spawns `wasmos daemon start`, which launches `wasmos daemon serve` in its own session (`setsid`) behind a non-blocking exclusive advisory `flock` on `wasmosd.lock` (`0600`) and exits once `serve` signals readiness on a pipe (re-parenting the daemon to host PID 1 with no zombies). Concurrent auto-starters that lose the `flock` race exit `0` and connect to the winner; a stale `wasmosd.sock` left by `SIGKILL` is unlinked only after acquiring `flock`. When zero OS records, zero named virtual networks, and zero client connections remain for the idle timeout (15 minutes by default, configurable or disabled), the daemon unlinks `wasmosd.sock` under `wasmosd.lock` and exits cleanly.
+- **Console and reclamation.** Each OS created on the daemon gets a lock-free `ConsoleBroker` (`crates/daemon/src/console.rs`): attaching before `start` loses no boot output and applies end-to-end 64 KiB back-pressure while attached; while unattached, output drains into a bounded 64 KiB ring buffer so a detached OS never blocks on full stdout/stderr; closing the attach socket detaches without stopping the OS or closing guest stdin. When an OS ends, the daemon drops its `Arc<Os>` immediately — returning `KernelState` and its `Host` memory admission slot — while retaining a lightweight outcome/crash tombstone until `delete` (or removing it at once when `rm: true`).
+
+The CLI is a client of the daemon, and also embeds a `Host` in-process for ephemeral one-shot runs (`wasmos run --rm`, `--no-daemon`).
 
 ### 13.6 The image store
 
@@ -1625,7 +1628,7 @@ What is kept open:
 | 1 | Closed on 2026-12-02: no software floating point. RISC-V code has WebAssembly's model with canonical NaNs ([8.4](#84-the-interpreter)), so there is no SoftFloat port to audit. Revisited in Linear SUB-2594 | decided |
 | 2 | Is an overcommit valve (`commit_ratio`) needed in practice? | experience after M3 |
 | 3 | Is a borrowed-address-space `vfork` worth adding for programs that call `fork` then `exec` directly? | measurement after M3 |
-| 4 | Daemon control protocol: our own, or compatible with an existing container-runtime interface? | M8 |
+| 4 | Closed on 2026-12-14: our own protocol over a Unix domain socket (`crates/daemon`, [13.5](#135-the-daemon), `arch-plan.md` M8-06): length-prefixed JSON control frames and binary-framed `attach` streams, carrying WasmOS outcomes, admission errors, network policies and virtual networks directly with no HTTP/gRPC runtime | decided |
 | 5 | The on-disk compilation cache in a daemon: who owns the directory, whether OSes share it, and how it is evicted | M8-11 |
 | 6 | Enforced protection and stack-overflow behaviour on Linux (x86-64 and arm64): the tests of M3-03 and M3-04 run on both in CI | M3 |
 | 7 | Whether to advertise optional RISC-V extensions (Zba, Zbb) once a consumer benefits | M4 |

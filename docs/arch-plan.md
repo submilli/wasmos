@@ -220,10 +220,10 @@ Last updated: 2026-12-14. This is the only place status is recorded.
 | M8-03 | Failure containment | M | Fable 5.2 | M8-01 | `done` |
 | M8-04 | Admission and host limits | M | Opus 5.5 | M8-01 | `done` |
 | M8-05 | The `oci` crate | L | Opus 5.5 | M1-04 | `done` |
-| M8-06 | `wasmosd` | L | Fable 5.2 | M8-01 | `ready` |
-| M8-07 | CLI as a client | M | Opus 5.5 | M8-06 | `waiting` |
-| M8-08 | Observability | S | Opus 5.5 | M8-06 | `waiting` |
-| M8-09 | Daemon shutdown | S | Opus 5.5 | M8-06 | `waiting` |
+| M8-06 | `wasmosd` | L | Fable 5.2 | M8-01 | `done` |
+| M8-07 | CLI as a client | M | Opus 5.5 | M8-06 | `ready` |
+| M8-08 | Observability | S | Opus 5.5 | M8-06 | `ready` |
+| M8-09 | Daemon shutdown | S | Opus 5.5 | M8-06 | `ready` |
 | M8-10 | Security document | S | Fable 5.2 | M8-03 | `ready` |
 | M8-11 | Compilation cache in the daemon | S | Opus 5.5 | M8-01 | `ready` |
 
@@ -1958,10 +1958,16 @@ Repo: K · Depends: M1-04 · Model: Opus 5.5
 Repo: K · Depends: M8-01 · Model: Fable 5.2
 - **Do:** The daemon and its control API (arch §13.5) over a Unix socket.
 - **Done when:** an OS can be created, attached to, signalled and waited on from another process.
+- **Outcome (2026-12-14):**
+  - **Single binary, dedicated crate (`crates/daemon`, `crates/cli/src/daemon.rs`; `docs/arch.md` §5.1, §13.5):** `wasmos-daemon` holds the Unix domain socket server (`DaemonServer`), the OS/network table (`DaemonState`), the console broker (`ConsoleBroker`), the protocol and wire codecs (`protocol.rs`, `wire.rs`), the lockfile (`lock.rs`) and the async client (`Client`, `AttachedStream`), with `#![forbid(unsafe_code)]`, `#![deny(clippy::await_holding_lock)]` and no direct `wasmtime` dependency. Rather than shipping a second ~30 MiB engine binary, the `wasmos` binary exposes `wasmos daemon {start, serve, status, stop}`, so on-demand startup invokes `std::env::current_exe()` with guaranteed protocol parity.
+  - **On-demand lifecycle (`lock.rs`, `paths.rs`, `spawn.rs`, `server.rs`):** no OS service manager is required. `DaemonServer::serve` creates the runtime directory `0700`, acquires a non-blocking exclusive advisory `flock` on `wasmosd.lock` (`0600`, automatically released by the host kernel even on `SIGKILL`), unlinks any stale `wasmosd.sock`, binds `UnixListener` (`0600`), logs `HostLimits::warnings()`, and signals readiness over an inherited stdout pipe before redirecting stdout to `/dev/null` in its own session (`setsid`). `Client::connect_or_start` invokes `wasmos daemon start`, which exits as soon as `serve` signals `"ready"` or `"locked"`, re-parenting the background daemon to host PID 1 (zero zombies) and letting losing concurrent spawners converge on the single lock holder. When zero OS entries, zero named virtual networks, and zero client connections exist for `idle_timeout` (15 minutes by default; `--idle-timeout-ms 0` disables), the server unlinks `wasmosd.sock` before releasing `wasmosd.lock` and exits cleanly.
+  - **Protocol & OS/console lifecycle (`protocol.rs`, `wire.rs`, `console.rs`, `table.rs`, `table_ops.rs`, `rootfs.rs`, `net_cfg.rs`):** closes Appendix D question 4 in favour of our own lightweight framed protocol over UDS: length-prefixed JSON control frames (`ping`, `create`, `start`, `stop`, `delete`, `get`, `list`, `signal`, `resize`, `wait`, `create_network`, `delete_network`, `list_networks`, `shutdown_daemon`, capped at 32 MiB) plus a binary-framed full-duplex stream upgrade for `attach` (`[tag: u8, len: u32be, payload]` for `Stdin`, `Stdout`, `Stderr`, `StdinEof`, `Resize`, `Signal`, `Exit`). `ConsoleBroker` supports `create -> attach -> start` with zero lost boot bytes and 64 KiB kernel back-pressure while attached, drains output into a bounded 64 KiB ring buffer while unattached so detached OSes never block on full stdout/stderr, and detaches on socket close without stopping the OS or closing guest stdin. When an OS finishes, the daemon drops its `Arc<Os>` before waking `wait` subscribers — freeing `KernelState` and its `Host` memory admission slot immediately — while keeping a lightweight `WaitResult` tombstone until `delete` (or auto-removal when `rm: true`). Bind mounts overlapping the daemon's compilation cache or runtime socket directory are refused at `create`.
+  - **Split out:** embedder-initiated `Os::exec` / `wasmos exec` into a running OS is tracked separately in Linear `SUB-2723`. Per-OS `stats`/`events` and ordered daemon shutdown remain `M8-08` and `M8-09`.
+  - **Verification:** `crates/daemon` unit tests (5: JSON/binary framing, oversized header rejection, `flock` contention/release, 64 KiB ring eviction, single-attacher conflict/re-attach); `crates/daemon/tests/{daemon_control,daemon_vnet}.rs` (4: `create -> attach -> start`, separate stdout/stderr, stdin, detach/re-attach, concurrent `wait`ers, `SIGUSR1` exit, immediate admission release before `delete`, cache-mount rejection, admission `Oversubscribed`, graceful `stop` timeout + `rm: true`, 512 KiB fast-writer back-pressure with zero lost bytes, and two OSes communicating by name/alias over a shared daemon virtual network); `crates/cli/tests/daemon_multiprocess.rs` (2: 6-way concurrent cross-process `connect_or_start` `flock` race with stale socket cleanup, `wasmos daemon status --json`, cross-process TTY `create`/`attach`/`resize`/`stty size`/`SIGTERM`/`wait`/`delete`/`daemon stop`, and automatic idle exit). `M8-07`, `M8-08`, and `M8-09` are now `ready`.
 
 ### M8-07 · CLI as a client `M`
 Repo: K · Depends: M8-06 · Model: Opus 5.5
-- **Do:** The CLI talks to the daemon and can also run in-process. Remove build-machine paths. Handle host signals and restore the terminal.
+- **Do:** The CLI talks to the daemon and can also run in-process (`--daemon=auto|yes|no` / `--no-daemon`; under `auto`, ephemeral foreground `wasmos run --rm` runs in-process while `-d`, retained containers, and shared virtual networks use the on-demand daemon). Remove build-machine paths. Handle host signals and restore the terminal.
 - **Done when:** the installed binary works outside the source tree.
 
 ### M8-08 · Observability `S`

@@ -4,6 +4,7 @@
 mod args;
 mod commands;
 mod console;
+mod daemon;
 mod host_signals;
 mod inspect;
 mod network;
@@ -17,6 +18,7 @@ use wasmos_oci::ImageStore;
 
 use crate::args::{resolve_store_dir, Cli, Commands};
 use crate::commands::{cmd_images, cmd_import, cmd_load, cmd_pull, cmd_run, cmd_tag};
+use crate::daemon::cmd_daemon;
 use crate::inspect::cmd_inspect;
 
 #[tokio::main]
@@ -38,6 +40,7 @@ async fn main() -> ExitCode {
             target_image,
         } => cmd_tag(&store, &source_image, &target_image),
         Commands::Inspect { image, exe } => cmd_inspect(&store, &image, exe.as_deref()).await,
+        Commands::Daemon(args) => cmd_daemon(&store_dir, args).await,
     };
 
     match res {
