@@ -114,7 +114,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_join_error_names_the_panic_or_the_cancellation() {
-        let panicked = tokio::spawn(async { panic!("boom") }).await;
+        async fn boom() {
+            panic!("boom");
+        }
+        let panicked = tokio::spawn(boom()).await;
         let Err(err) = panicked else { panic!("the task panicked") };
         let bug = join_bug("a blocking task", "cancelled", err);
         assert_eq!(bug.to_string(), "kernel panic in a blocking task: boom");
