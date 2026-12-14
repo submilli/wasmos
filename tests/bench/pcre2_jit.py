@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""PCRE2's JIT on the kernel's RV64 interpreter, against PCRE2's interpreter and native code.
+"""PCRE2's JIT on the kernel's AArch64 interpreter and hot-region tier, against PCRE2's interpreter and native code.
 
-The benchmark behind arch-plan M4-15. `pcre2-bench`, from the `pcre2-tests` package, runs
-under wasmos on the root of `tests/conformance/suite-pcre2.json`: the library is WebAssembly,
-and its JIT emits RV64 code that the kernel interprets (`docs/abi.md` §12). The same
-`bench.c`, taken from that package, is then built natively against the same PCRE2 release and
-run on this machine, JIT and all, for reference.
+The benchmark behind arch-plan M4-15 (migrated to AArch64 in SUB-2714). `pcre2-bench`, from
+the `pcre2-tests` package, runs under wasmos on the root of `tests/conformance/suite-pcre2.json`:
+the library is WebAssembly, and its JIT emits AArch64 code that the kernel runs on its
+interpreter and hot-region tier (`docs/abi.md` §12.9). The same `bench.c`, taken from that
+package, is then built natively against the same PCRE2 release and run on this machine, JIT
+and all, for reference.
 
 Each program runs `--runs` times; a case's time is the lowest of those runs. Under wasmos the
-benchmark also reads `/proc/self/dyncall` (abi §12.7), so the table can give the RV64
-instructions each case ran and the rate the interpreter ran them at, once the cost of
-entering the code, measured by `gate-entry`, is taken out.
+benchmark also reads `/proc/self/dyncall` (abi §12.7), so the table can give the AArch64
+instructions each case ran, the share executed on the hot-region tier (`translated`), and the
+rate they ran at once the cost of entering the code, measured by `gate-entry`, is taken out.
 
     python3 tests/bench/pcre2_jit.py --wasmos target/release/wasmos \\
         [--overlay pcre2=<tar.gz> --overlay pcre2-tests=<tar.gz>] [--no-native] [--json out.json]
@@ -117,26 +118,31 @@ def ms(ns: float) -> str:
 
 def report(guest: dict, native: dict | None) -> str:
     out = []
-    entry = guest.get(("gate-entry", "rv64"))
+    gate_mode = "aarch64" if ("gate-entry", "aarch64") in guest else "rv64"
+    isa = "AArch64" if gate_mode == "aarch64" else "RV64"
+    entry = guest.get(("gate-entry", gate_mode))
     entry_ns = float(entry["ns"]) / float(entry["calls"]) if entry else 0.0
-    out.append("Gate primitives (wasmos, RV64 code the benchmark writes itself):\n")
-    out.append("| Case | Per | Time | RV64 instructions |")
-    out.append("|---|---|---:|---:|")
+    out.append(f"Gate primitives (wasmos, {isa} code the benchmark writes itself):\n")
+    out.append(f"| Case | Per | Time | {isa} instructions | Translated |")
+    out.append("|---|---|---:|---:|---:|")
     for name, per in (("gate-entry", "call"), ("gate-loop", "call"), ("gate-callout", "call out")):
-        row = guest.get((name, "rv64"))
+        row = guest.get((name, gate_mode))
         if row is None:
             continue
         calls = float(row["calls"])
         n = float(row["callouts"]) if name == "gate-callout" else calls
-        out.append(f"| {name} | {per} | {float(row['ns']) / n:,.1f} ns | {float(row['instructions']) / n:,.0f} |")
-    loop = guest.get(("gate-loop", "rv64"))
+        instr = float(row["instructions"])
+        trans = float(row.get("translated", 0))
+        pct = f"{trans / instr * 100:.0f}%" if instr > 0 else "–"
+        out.append(f"| {name} | {per} | {float(row['ns']) / n:,.1f} ns | {instr / n:,.0f} | {pct} |")
+    loop = guest.get(("gate-loop", gate_mode))
     if loop:
         rate = float(loop["instructions"]) / (float(loop["ns"]) - entry_ns) * 1e3
-        out.append(f"\nInterpreter on a two-instruction loop: {rate:,.0f} M instructions/s.\n")
+        out.append(f"\n{isa} tier on a two-instruction loop: {rate:,.0f} M instructions/s.\n")
 
     cases = [c for (c, m) in guest if m == "jit"]
-    head = "| Case | wasmos JIT ms | wasmos interp ms | JIT ÷ interp | RV64 instr | entries | M instr/s |"
-    sep = "|---|---:|---:|---:|---:|---:|---:|"
+    head = f"| Case | wasmos JIT ms | wasmos interp ms | JIT ÷ interp | {isa} instr | tier % | entries | M instr/s |"
+    sep = "|---|---:|---:|---:|---:|---:|---:|---:|"
     if native:
         head += " native JIT ms | native interp ms | wasmos JIT ÷ native JIT |"
         sep += "---:|---:|---:|"
@@ -146,11 +152,13 @@ def report(guest: dict, native: dict | None) -> str:
         jit_ns = float(jit["ns"])
         interp_ns = float(interp["ns"]) if interp else float("nan")
         instr = float(jit.get("instructions", 0))
+        trans = float(jit.get("translated", 0))
+        pct = f"{trans / instr * 100:.0f}%" if instr > 0 else "–"
         entries = float(jit.get("entries", 0))
         busy = jit_ns - entries * entry_ns
         rate = f"{instr / busy * 1e3:,.0f}" if instr > 0 and busy > 0 else "–"
         line = (f"| {case} | {ms(jit_ns)} | {ms(interp_ns)} | {jit_ns / interp_ns:.2f} | {instr:,.0f} | "
-                f"{entries:,.0f} | {rate} |")
+                f"{pct} | {entries:,.0f} | {rate} |")
         if native:
             nj, ni = native.get((case, "jit")), native.get((case, "interp"))
             nj_ns = float(nj["ns"]) if nj else float("nan")
