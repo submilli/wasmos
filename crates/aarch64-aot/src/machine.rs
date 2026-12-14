@@ -4,13 +4,13 @@
 //! which trap each trap site is, and which function each call is to. `native` itself knows
 //! none of it.
 
-use cranelift_codegen::ir::{self, TrapCode};
+use cranelift_codegen::ir;
 use wasmtime_environ::{DefinedFuncIndex, EntityRef, GlobalIndex, Inlining, MemoryIndex, PrimaryMap, PtrSize, WasmError, WasmResult};
-use wasmtime_internal_cranelift::{ForeignMachineCode, ForeignMachineCx, TRAP_UNREACHABLE};
+use wasmtime_internal_cranelift::{ForeignMachineCode, ForeignMachineCx};
 
 use crate::lower::Layout;
 use crate::native::thunk::{self, Vm};
-use crate::native::{Blob, Callee, Funcs, Host, Native, Role, Trap, CODE_ALIGNMENT};
+use crate::native::{Blob, Callee, Funcs, Host, Native, Role, CODE_ALIGNMENT};
 
 /// What an access reaches past the address its base register holds, in either direction:
 /// the largest offset an instruction has. The engine's guard is to be longer.
@@ -90,29 +90,29 @@ fn vm(cx: &ForeignMachineCx<'_>) -> WasmResult<Vm> {
     })
 }
 
-fn trap_code(trap: Trap) -> TrapCode {
-    match trap {
-        Trap::Memory => TrapCode::HEAP_OUT_OF_BOUNDS,
-        Trap::Stack => TrapCode::STACK_OVERFLOW,
-        Trap::Unreachable => TRAP_UNREACHABLE,
-    }
-}
-
 type Buffer = cranelift_codegen::MachBufferFinalized<cranelift_codegen::Final>;
 
 /// `blob` as the engine takes a function body.
 #[cfg(target_arch = "aarch64")]
 fn finish(blob: &Blob, name: &mut dyn FnMut(Callee) -> ir::UserExternalNameRef) -> WasmResult<Buffer> {
     use cranelift_codegen::binemit::Reloc;
+    use cranelift_codegen::ir::TrapCode;
     use cranelift_codegen::isa::aarch64::inst::Inst;
     use cranelift_codegen::{MachBuffer, VCodeConstants};
+    use wasmtime_internal_cranelift::TRAP_UNREACHABLE;
+
+    use crate::native::Trap;
 
     let mut buffer = MachBuffer::<Inst>::new();
     let (mut traps, mut calls) = (blob.traps.iter().peekable(), blob.calls.iter().peekable());
     let mut named: Vec<(Callee, ir::UserExternalNameRef)> = Vec::new();
     for (&word, at) in blob.words.iter().zip((0_u32..).step_by(4)) {
         if let Some(&(_, trap)) = traps.next_if(|&&(offset, _)| offset == at) {
-            buffer.add_trap(trap_code(trap));
+            buffer.add_trap(match trap {
+                Trap::Memory => TrapCode::HEAP_OUT_OF_BOUNDS,
+                Trap::Stack => TrapCode::STACK_OVERFLOW,
+                Trap::Unreachable => TRAP_UNREACHABLE,
+            });
         }
         if let Some(&(_, callee)) = calls.next_if(|&&(offset, _)| offset == at) {
             let known = named.iter().find(|&&(other, _)| other == callee).map(|&(_, name)| name);
