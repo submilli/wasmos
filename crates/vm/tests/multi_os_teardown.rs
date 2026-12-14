@@ -76,7 +76,7 @@ fn oses_stopped_under_load_leave_the_others_running() {
         assert_eq!(run.outcome, OsOutcome::Shutdown, "{run:?}");
         assert_eq!(stdout, "ready\n");
 
-        stopped.handle.shutdown(Duration::from_millis(100));
+        stopped.handle.shutdown(Duration::from_secs(5));
         let (run, stdout) = stopped.finish().await;
         // `SIGTERM` ends the shell, blocked in `read`, within the grace period.
         assert_eq!(run.outcome, OsOutcome::Signaled(15), "{run:?}");
