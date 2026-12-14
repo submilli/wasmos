@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""AArch64 executables against native code and against the same program built for wasm64.
+
+The measurement of SUB-2734, phase 1: what `linux/aarch64` programs cost under the kernel's
+translator (`docs/arch.md` §8.15) and what the code they generate costs on the interpreter
+and the tier of regions (§8.16). Four programs, in `tests/bench/aarch64/` (see its README):
+
+- `../rv64/bench.c`, the program of `rv64_exe.py`, built twice for AArch64 and for wasm64:
+  as a compiler builds it, which vectorises its loops, and without vectorisation, where
+  native, wasm64 and AArch64 run the same scalar code. Two ratios come out of that build:
+  wasm64 over native is what the sandbox costs any code the engine runs, and AArch64 over
+  wasm64 is what translation adds.
+- `extra.c`: Advanced SIMD written as such, and an interpreter's dispatch.
+- `gobench/`: a Go program, built here with `--go` (the workflow does; it is 2.5 MB). The
+  kernel gives a guest one processor, so the native run has `GOMAXPROCS=1`.
+- `jit.c`: generated code. What a region costs to translate and to publish, and what an
+  instruction and a call cost interpreted, translated and native.
+
+Native is the same ELF file where the host can run it (Linux on arm64) and the source built
+with `--cc` and `--go` elsewhere, which cannot run the generated-code program. Every number
+is the best of `--runs`, except the vectorised build's `compute` under the translator, which
+takes minutes and runs once.
+
+    cargo build --release -p wasmos-cli -p wasmos-vm --example compile_time
+    python3 tests/bench/aarch64_exe.py --wasmos target/release/wasmos \\
+        --compile-time target/release/examples/compile_time [--go go] [--runs 3] [--json out.json]
+
+Use release builds and an idle machine.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shlex
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path
+
+from rv64_exe import elf_code_bytes, fields, run_measured, wasm_code_bytes
+
+ROOT = Path(__file__).resolve().parents[2]
+BENCH = ROOT / "tests/bench/aarch64"
+RV64 = ROOT / "tests/bench/rv64"
+LOADER = ROOT / "crates/kernel/tests/fixtures/aarch64/alpine/ld-musl-aarch64.elf"
+NOVEC = ["-fno-vectorize", "-fno-slp-vectorize"]
+# The calls `fib(38)` makes, and the iterations of `indirect` (`bench.c`).
+CALLS = {"fib": 126491971, "indirect": 160000000, "go-fib": 126491971, "go-iface": 160000000}
+# Counts for the generated-code program with the tier off: the interpreter is slower.
+INTERPRETED = {"steady": "20000000", "branches": "1000000"}
+TIER_ENV = "WASMOS_RV64_TIER"
+
+
+def same_elf_runs() -> bool:
+    return platform.system() == "Linux" and platform.machine() in ("aarch64", "arm64")
+
+
+class Bench:
+    """Runs every program in every way and keeps the best time of each case."""
+
+    def __init__(self, wasmos: str, work: Path, go_elf: Path | None):
+        self.work = work
+        self.best: dict[str, dict[str, dict]] = {}
+        root = work / "root"
+        (root / "bin").mkdir(parents=True)
+        (root / "lib").mkdir()
+        files = {"bench.elf": BENCH, "bench-novec.elf": BENCH, "extra.elf": BENCH, "jit.elf": BENCH,
+                 "bench.wasm": RV64, "bench-novec.wasm": BENCH}
+        for name, where in files.items():
+            self.install(where / name, root / "bin" / name)
+        if go_elf:
+            self.install(go_elf, root / "bin/gobench")
+        self.install(LOADER, root / "lib/ld-musl-aarch64.so.1")
+        (root / "lib/libc.musl-aarch64.so.1").symlink_to("ld-musl-aarch64.so.1")
+        image = work / "root.tar"
+        with tarfile.open(image, "w") as tar:
+            tar.add(root / "bin", arcname="bin")
+            tar.add(root / "lib", arcname="lib")
+        self.guest = [wasmos, "run", "--rm", "--store-dir", str(work / "store"), "--cache-dir", str(work / "cache"),
+                      "--network", "none", str(image)]
+        self.root = root
+
+    @staticmethod
+    def install(src: Path, dst: Path) -> None:
+        dst.write_bytes(src.read_bytes())
+        dst.chmod(0o755)
+
+    def run(self, column: str, argv: list[str], env: dict[str, str] | None = None) -> None:
+        env = env or {}
+        saved = {key: os.environ.get(key) for key in env}
+        os.environ.update(env)
+        try:
+            out = run_measured(argv)[0]
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    del os.environ[key]
+                else:
+                    os.environ[key] = value
+        best = self.best.setdefault(column, {})
+        for row in map(fields, out.splitlines()):
+            if "case" not in row:
+                continue
+            case = {k: (v if k == "case" else int(v)) for k, v in row.items()}
+            # A region's cost is what the kernel counted, not the time the case took.
+            key = "translate_us" if case["case"].startswith(("publish", "republish")) else "ns"
+            if case["case"] not in best or case[key] < best[case["case"]][key]:
+                best[case["case"]] = case
+
+    def in_guest(self, column: str, binary: str, *args: str, tier: bool = True) -> None:
+        self.run(column, self.guest + [f"/bin/{binary}", *args], None if tier else {TIER_ENV: "off"})
+
+
+def native_commands(work: Path, cc: str | None, go: str | None, go_elf: Path | None) -> dict[str, list[str]]:
+    """How to run each program on the processor: the ELF file itself, or a build of its source."""
+    if same_elf_runs():
+        cmds = {name: [str(BENCH / f"{name}.elf")] for name in ("bench", "bench-novec", "extra")}
+        loader = work / "ld-musl-aarch64.so.1"
+        Bench.install(LOADER, loader)
+        cmds["jit"] = [str(loader), str(BENCH / "jit.elf")]
+        if go_elf:
+            cmds["gobench"] = [str(go_elf)]
+        return cmds
+    cmds = {}
+    if cc:
+        flags = shlex.split(cc) + ["-O2", "-ffp-contract=off", "-w"]
+        for name, src, extra in (("bench", RV64 / "bench.c", []), ("bench-novec", RV64 / "bench.c", NOVEC),
+                                 ("extra", BENCH / "extra.c", [])):
+            exe = work / f"native-{name}"
+            subprocess.run(flags + extra + ["-o", str(exe), str(src), "-lpthread"], check=True)
+            cmds[name] = [str(exe)]
+    if go:
+        exe = work / "native-gobench"
+        subprocess.run([go, "build", "-trimpath", "-o", str(exe), "."], cwd=BENCH / "gobench", check=True)
+        cmds["gobench"] = [str(exe)]
+    return cmds
+
+
+def build_go(go: str, work: Path) -> Path:
+    out = work / "gobench.elf"
+    env = {**os.environ, "GOOS": "linux", "GOARCH": "arm64", "CGO_ENABLED": "0"}
+    subprocess.run([go, "build", "-trimpath", "-ldflags=-s -w", "-o", str(out), "."], cwd=BENCH / "gobench",
+                   env=env, check=True)
+    return out
+
+
+def measure(bench: Bench, native: dict[str, list[str]], runs: int, has_go: bool) -> None:
+    # Fill the disk cache first: with no mode a program prints its usage and exits.
+    binaries = ["bench.elf", "bench-novec.elf", "extra.elf", "jit.elf", "bench.wasm", "bench-novec.wasm"]
+    for binary in binaries + ["gobench"] * has_go:
+        run_measured(bench.guest + [f"/bin/{binary}"])
+    bench.in_guest("a64", "bench.elf", "compute")
+    for _ in range(runs):
+        for mode in ("compute", "calls", "threads"):
+            bench.in_guest("wasm64", "bench.wasm", mode)
+            bench.in_guest("wasm64-novec", "bench-novec.wasm", mode)
+            bench.in_guest("a64-novec", "bench-novec.elf", mode)
+            if mode != "compute":
+                bench.in_guest("a64", "bench.elf", mode)
+            for column, name in (("native", "bench"), ("native-novec", "bench-novec")):
+                if name in native:
+                    bench.run(column, native[name] + [mode])
+        for mode in ("simd", "dispatch"):
+            bench.in_guest("a64", "extra.elf", mode)
+            if "extra" in native:
+                bench.run("native", native["extra"] + [mode])
+        for mode in ("calls", "runtime", "library") if has_go else ():
+            bench.in_guest("a64", "gobench", mode)
+            if "gobench" in native:
+                bench.run("native", native["gobench"] + [mode], {"GOMAXPROCS": "1"})
+        bench.in_guest("tier", "jit.elf", "publish")
+        for mode in ("steady", "branches"):
+            bench.in_guest("tier", "jit.elf", mode)
+            bench.in_guest("interp", "jit.elf", mode, INTERPRETED[mode], tier=False)
+            if "jit" in native:
+                bench.run("native", native["jit"] + [mode])
+
+
+def compile_costs(tool: str, files: dict[str, Path], runs: int) -> dict[str, dict[str, float]]:
+    costs = {}
+    for name, path in files.items():
+        rows = []
+        for _ in range(runs):
+            out, _, cpu, rss = run_measured([tool, str(path)])
+            line = next(l for l in out.splitlines() if l.startswith("analyse_ns="))
+            rows.append({**{k: float(v) for k, v in fields(line).items()}, "cpu_s": cpu, "rss": rss})
+        data = path.read_bytes()
+        costs[name] = {
+            "code_kib": (wasm_code_bytes(data) if name.endswith(".wasm") else elf_code_bytes(data)) / 1024,
+            "analyse_ms": min(r["analyse_ns"] for r in rows) / 1e6,
+            "compile_ms": min(r["compile_ns"] for r in rows) / 1e6,
+            "process_cpu_ms": min(r["cpu_s"] for r in rows) * 1e3,
+            "peak_rss_mib": max(r["rss"] for r in rows) / 2**20,
+            "compiled_kib": rows[0]["compiled_bytes"] / 1024,
+        }
+    return costs
+
+
+def ms(case: dict | None) -> str:
+    if not case:
+        return "-"
+    return f"{case['ns'] / 1e6:.0f}" if case["ns"] >= 1e7 else f"{case['ns'] / 1e6:.2f}"
+
+
+def ratio(a: dict | None, b: dict | None, per: bool = False) -> str:
+    """`a` over `b`: of the times, or with `per` of the time per unit, where the counts differ."""
+    if not a or not b:
+        return "-"
+    value = (a["ns"] / a["n"]) / (b["ns"] / b["n"]) if per else a["ns"] / b["ns"]
+    return f"{value:.1f}×" if value < 100 else f"{value:.0f}×"
+
+
+def each(case: dict | None) -> str:
+    return f"{case['ns'] / case['n']:.2f}" if case else "-"
+
+
+def table(head: list[str], rows: list[list[str]]) -> list[str]:
+    lines = ["| " + " | ".join(head) + " |", "|---|" + "---:|" * (len(head) - 1)]
+    return lines + ["| " + " | ".join(row) + " |" for row in rows] + [""]
+
+
+def report(result: dict) -> str:
+    best = result["cases"]
+    get = lambda column, case: best.get(column, {}).get(case)  # noqa: E731
+    c_cases = ["sha256", "nbody", "matmul", "fib", "indirect", "sort", "threads"]
+    lines = [f"Host: {result['host']}; native is {result['native']}", ""]
+
+    lines += ["**The C program as a compiler builds it** (`-O2`, loops vectorised), ms", ""]
+    lines += table(["case", "native", "wasm64", "aarch64", "wasm64 / native", "aarch64 / native"], [
+        [c, ms(get("native", c)), ms(get("wasm64", c)), ms(get("a64", c)), ratio(get("wasm64", c), get("native", c)),
+         ratio(get("a64", c), get("native", c))] for c in c_cases])
+
+    lines += ["**The same without vectorisation**, where all three run the same scalar code, ms", ""]
+    lines += table(
+        ["case", "native", "wasm64", "aarch64", "sandbox: wasm64 / native", "translation: aarch64 / wasm64",
+         "aarch64 / native"],
+        [[c, ms(get("native-novec", c)), ms(get("wasm64-novec", c)), ms(get("a64-novec", c)),
+          ratio(get("wasm64-novec", c), get("native-novec", c)), ratio(get("a64-novec", c), get("wasm64-novec", c)),
+          ratio(get("a64-novec", c), get("native-novec", c))] for c in c_cases])
+
+    def per_call(column: str, case: str) -> str:
+        got = get(column, case)
+        return f"{got['ns'] / CALLS[case]:.2f}" if got else "-"
+    lines += ["**One call**, ns", ""]
+    lines += table(["case", "native", "wasm64", "aarch64"], [
+        ["`fib`, direct", per_call("native-novec", "fib"), per_call("wasm64-novec", "fib"), per_call("a64-novec", "fib")],
+        ["`indirect`, through a pointer", per_call("native-novec", "indirect"), per_call("wasm64-novec", "indirect"),
+         per_call("a64-novec", "indirect")],
+        ["Go, direct", per_call("native", "go-fib"), "-", per_call("a64", "go-fib")],
+        ["Go, through an interface", per_call("native", "go-iface"), "-", per_call("a64", "go-iface")]])
+
+    extra = ["simd-int", "simd-bytes", "simd-float", "dispatch-goto", "dispatch-switch"]
+    lines += ["**Advanced SIMD and an interpreter's dispatch**: ms, and ns for one SIMD instruction or dispatch", ""]
+    lines += table(["case", "native", "aarch64", "aarch64 / native", "one, native", "one, aarch64"], [
+        [c, ms(get("native", c)), ms(get("a64", c)), ratio(get("a64", c), get("native", c)), each(get("native", c)),
+         each(get("a64", c))] for c in extra])
+
+    go_cases = [c for c in best.get("a64", {}) if c.startswith("go-")]
+    if go_cases:
+        lines += ["**Go**, ms; native on one processor, which is what a guest has", ""]
+        lines += table(["case", "native", "aarch64", "aarch64 / native"], [
+            [c, ms(get("native", c)), ms(get("a64", c)), ratio(get("a64", c), get("native", c))] for c in go_cases])
+
+    lines += ["**Generated code: a region**, µs each, by the instructions of the loop it was made from", ""]
+    sizes = sorted(int(c.split("-")[1]) for c in best.get("tier", {}) if c.startswith("publish-"))
+
+    def region(kind: str, size: int) -> str:
+        got = get("tier", f"{kind}-{size}")
+        return f"{got['translate_us'] / got['regions']:.0f}" if got and got["regions"] else "-"
+    lines += table(["loop", "translated, compiled and published", "published, already compiled"],
+                   [[str(size), region("publish", size), region("republish", size)] for size in sizes])
+
+    lines += ["**Generated code: one instruction, one call**, ns", ""]
+    names = {"steady": "an instruction of a loop", "call-bl": "`bl` and `ret`", "call-blr": "`blr` and `ret`",
+             "call-blr-far": "`blr` and `ret`, far", "jump-br": "`br`"}
+    lines += table(["", "interpreted", "translated", "native", "interpreted / translated", "translated / native"], [
+        [label, each(get("interp", c)), each(get("tier", c)), each(get("native", c)),
+         ratio(get("interp", c), get("tier", c), per=True), ratio(get("tier", c), get("native", c), per=True)]
+        for c, label in names.items()])
+
+    comp = result["compile"]
+    lines += ["**Getting machine code**", ""]
+    rows = [("code in the input (KiB)", "code_kib", ".0f"), ("analyse (ms)", "analyse_ms", ".1f"),
+            ("compile (ms)", "compile_ms", ".1f"), ("CPU of both, whole process (ms)", "process_cpu_ms", ".0f"),
+            ("peak memory, whole process (MiB)", "peak_rss_mib", ".0f"), ("compiled module (KiB)", "compiled_kib", ".0f")]
+    lines += table([""] + list(comp), [[label] + [format(comp[f][key], fmt) for f in comp] for label, key, fmt in rows])
+    return "\n".join(lines)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--wasmos", required=True)
+    parser.add_argument("--compile-time", required=True, help="the compile_time example of wasmos-vm")
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--cc", default="cc", help="builds the native C programs where the ELF files cannot run")
+    parser.add_argument("--go", help="the `go` command: builds the Go program, which is left out without it")
+    parser.add_argument("--json")
+    args = parser.parse_args()
+
+    result: dict = {"host": f"{platform.system()} {platform.machine()}", "runs": args.runs,
+                    "native": "the same ELF files" if same_elf_runs() else f"the sources built with `{args.cc}`"}
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        go_elf = build_go(args.go, work) if args.go else None
+        files = {"bench.elf": BENCH / "bench.elf", "bench-novec.elf": BENCH / "bench-novec.elf",
+                 "bench.wasm": RV64 / "bench.wasm", "bench-novec.wasm": BENCH / "bench-novec.wasm"}
+        if go_elf:
+            files["gobench"] = go_elf
+        result["compile"] = compile_costs(args.compile_time, files, args.runs)
+        bench = Bench(os.path.abspath(args.wasmos), work, go_elf)
+        measure(bench, native_commands(work, args.cc, args.go, go_elf), args.runs, bool(go_elf))
+        result["cases"] = bench.best
+    print(report(result))
+    if args.json:
+        Path(args.json).write_text(json.dumps(result, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()

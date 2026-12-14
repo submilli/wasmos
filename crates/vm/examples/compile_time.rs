@@ -5,9 +5,9 @@
 //! cargo run --release -p wasmos-vm --example compile_time -- FILE [OUT]
 //! ```
 //!
-//! `FILE` is a `linux/riscv64` executable or a WebAssembly module. Prints one line:
-//! `analyse_ns=... compile_ns=... compiled_bytes=...`. For an executable `analyse_ns` is
-//! `wasmos_rv64_aot::translate`: decoding, function and block recovery, the register dataflow
+//! `FILE` is a `linux/riscv64` or `linux/aarch64` executable or a WebAssembly module. Prints
+//! one line: `analyse_ns=... compile_ns=... compiled_bytes=...`. For an executable `analyse_ns`
+//! is its translator's `translate`: decoding, function and block recovery, the register dataflow
 //! and the module's description. The translator lowers each function to Cranelift IR only
 //! when the engine asks for it, so that part is in `compile_ns`, with the engine's own work.
 //! For a module `analyse_ns` is 0. No cache is used, in memory or on disk, and
@@ -25,15 +25,14 @@ use wasmos_vm::{Host, HostConfig};
 fn main() -> Result<(), Box<dyn Error>> {
     let path = std::env::args().nth(1).ok_or("usage: compile_time FILE")?;
     let bytes = std::fs::read(&path)?;
-    let analyse_ns = if ImageFormat::sniff(&bytes) == Some(ImageFormat::Riscv64Elf) {
-        let start = Instant::now();
-        let translation = wasmos_rv64_aot::translate(&bytes).map_err(|e| e.to_string())?;
-        let elapsed = start.elapsed().as_nanos();
-        drop(translation);
-        elapsed
-    } else {
-        0
-    };
+    let format = ImageFormat::sniff(&bytes);
+    let start = Instant::now();
+    match format {
+        Some(ImageFormat::Riscv64Elf) => drop(wasmos_rv64_aot::translate(&bytes).map_err(|e| e.to_string())?),
+        Some(ImageFormat::Aarch64Elf) => drop(wasmos_aarch64_aot::translate(&bytes).map_err(|e| e.to_string())?),
+        _ => {}
+    }
+    let analyse_ns = if format.is_some_and(ImageFormat::is_elf) { start.elapsed().as_nanos() } else { 0 };
     // A new Host has an empty module cache and, made this way, no disk cache.
     let host = Host::new(HostConfig::default()).map_err(|e| format!("{e:?}"))?;
     let start = Instant::now();

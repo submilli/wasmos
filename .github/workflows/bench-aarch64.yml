@@ -1,0 +1,53 @@
+# The measurement of SUB-2734: `linux/aarch64` executables and the code they generate, against
+# the same files run by the processor and against wasm64, on linux-arm64. Run by hand; the
+# tables go to the job summary and the numbers to an artifact. Shared runners are noisy: read
+# the ratios, which each round measures side by side, more than the absolute times.
+name: AArch64 executables benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Rounds of each measurement (the best is kept)
+        default: "3"
+
+jobs:
+  bench:
+    name: Benchmark (linux-arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tests/bench/aarch64/gobench/go.mod
+          cache: false
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-aarch64-linux-arm64
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Build wasmos and the compile timer
+        run: cargo build --release -p wasmos-cli --bin wasmos -p wasmos-vm --example compile_time
+
+      - name: Run the benchmark
+        run: |
+          python3 tests/bench/aarch64_exe.py \
+            --wasmos target/release/wasmos \
+            --compile-time target/release/examples/compile_time \
+            --go go \
+            --runs "${{ inputs.runs }}" \
+            --json bench-aarch64-linux-arm64.json | tee -a "$GITHUB_STEP_SUMMARY"
+          nproc >> "$GITHUB_STEP_SUMMARY"
+          grep -m1 -E 'model name|CPU part' /proc/cpuinfo >> "$GITHUB_STEP_SUMMARY" || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-aarch64-linux-arm64
+          path: bench-aarch64-linux-arm64.json
