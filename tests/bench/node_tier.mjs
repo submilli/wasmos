@@ -8,12 +8,12 @@
 //         /usr/bin/node /bench/node_tier.mjs
 //     done
 //
-// Each line is a phase: its time, and from `/proc/self/dyncall` (abi §12.7) the RV64
+// Each line is a phase: its time, and from `/proc/self/dyncall` (abi §12.7) the dynamic-code
 // instructions it ran, how many of them as translated code, the regions translated for it
 // and the time that took. A phase name as the first argument runs only that phase.
 //
 // Each phase runs in its own macrotask and the counts are read in the next, because
-// /proc/self/dyncall counts a call into RV64 code only once it has returned.
+// /proc/self/dyncall counts a call into dynamic code only once it has returned.
 import { readFileSync } from 'node:fs';
 
 const counts = () => {

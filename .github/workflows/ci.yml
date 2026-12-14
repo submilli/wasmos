@@ -190,7 +190,7 @@ jobs:
     name: Go toolchain package (linux-x86_64)
     runs-on: ubuntu-latest
     env:
-      GO_IMAGE: ghcr.io/wasmos-pkgs/go:v2-1.27.4-r0
+      GO_IMAGE: ghcr.io/wasmos-pkgs/go:v2-1.27.4-r1
     steps:
       - uses: actions/checkout@v4
 
@@ -221,9 +221,9 @@ jobs:
             --image "$GO_IMAGE" \
             --cache-dir target/go-cache
 
-  # Node.js on V8 (arch-plan.md M4-17): pull the image, then `node` reads a file, starts a
-  # child process and makes an HTTP request over loopback. V8's JIT and builtins are RV64 code,
-  # so this runs the interpreter for dynamic code (arch.md §8.11) end to end.
+  # Node.js on V8 (arch-plan.md M4-17, SUB-2715): pull the image, then `node` reads a file,
+  # starts a child process and makes an HTTP request over loopback. V8's JIT and builtins are
+  # AArch64 code, so this runs the interpreter and tier for dynamic code (arch.md §8.16) end to end.
   nodejs:
     name: Node.js package (linux-x86_64)
     runs-on: ubuntu-latest

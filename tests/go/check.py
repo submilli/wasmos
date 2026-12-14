@@ -69,7 +69,7 @@ def main() -> int:
         limited = wasmos + ["run", "--rm", "--network", "none"] + LIMITS + common
 
         failed = 0
-        failed += step("go version", run + ["/usr/bin/go", "version"], f"go version {GO_VERSION} linux/riscv64\n")
+        failed += step("go version", run + ["/usr/bin/go", "version"], f"go version {GO_VERSION} linux/arm64\n")
         failed += step("gofmt", run + ["/usr/bin/gofmt", "ugly.go"], PRETTY)
         failed += step("go build", run + ["/usr/bin/go", "-C", "demo", "build", "-o", "demo", "."], "")
         failed += step("the built program", limited + ["/work/demo/demo"], DEMO_OUTPUT)
