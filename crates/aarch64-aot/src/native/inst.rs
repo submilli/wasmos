@@ -86,17 +86,30 @@ impl Emit<'_> {
     /// lives in the frame is loaded into a register of the code's own before and stored
     /// after: one of `free`. `fixed` is a field that takes the register given whatever it
     /// names.
-    /// With `faults`, the instruction is a trap site.
+    /// With `faults`, the instruction is a trap site. Without, a register that is only
+    /// written may stand where one that is only read does, when `free` has no more.
     pub(super) fn renamed(&mut self, inst: &Inst, fixed: Option<(Field, u8)>, free: &[u8], faults: bool) -> Result<(), Skip> {
         let (uses, defs) = inst.uses_defs();
-        let mut stand_ins: Vec<(Reg, u8)> = Vec::new();
-        let mut free = free.iter().copied();
+        let mut framed: Vec<Reg> = Vec::new();
         for (field, _) in encode::general_fields(inst) {
             let reg = field.of(inst);
             let fixed = fixed.is_some_and(|(fixed, _)| fixed == field);
-            if !fixed && self.regs.host(reg).is_none() && stand_ins.iter().all(|&(other, _)| other != reg) {
-                stand_ins.push((reg, free.next().ok_or(Skip)?));
+            if !fixed && self.regs.host(reg).is_none() && !framed.contains(&reg) {
+                framed.push(reg);
             }
+        }
+        // What is read first: each of those needs a register to itself.
+        framed.sort_by_key(|&reg| uses & xbit(reg) == 0);
+        let mut stand_ins: Vec<(Reg, u8)> = Vec::new();
+        let mut free = free.iter().copied();
+        for reg in framed {
+            let read_only = stand_ins.iter().find(|&&(other, _)| defs & xbit(other) == 0).map(|&(_, host)| host);
+            let host = match free.next() {
+                Some(host) => host,
+                None if !faults && uses & xbit(reg) == 0 => read_only.ok_or(Skip)?,
+                None => return Err(Skip),
+            };
+            stand_ins.push((reg, host));
         }
         if stand_ins.iter().any(|&(_, host)| host == self.regs.t0) {
             self.held = None;

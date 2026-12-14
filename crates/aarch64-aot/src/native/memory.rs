@@ -104,7 +104,12 @@ impl Emit<'_> {
         }
         match stack {
             Some(stack) => self.renamed(&plain, Some((Field::Rn, stack)), &[t0, t1], true)?,
-            None => self.renamed(&plain, Some((Field::Rn, t0)), &[t1], true)?,
+            // One register is left to stand in for what lives in the frame, and a pair may
+            // name two of those.
+            None => match self.renamed(&plain, Some((Field::Rn, t0)), &[t1], true) {
+                Ok(()) => {}
+                Err(Skip) => self.halves(&plain)?,
+            },
         }
         // A load into a register of the address: what `t0` holds is no longer that.
         if key.is_some_and(|key| plain.uses_defs().1 & key.regs() != 0) {
@@ -139,6 +144,20 @@ impl Emit<'_> {
         };
         if based && stack.is_none() {
             self.checked |= tested(xbit(inst.rn));
+        }
+        Ok(())
+    }
+
+    /// The pair `plain` at the host address in `t0`, as two accesses: what is done with a
+    /// pair of registers that both live in the frame. The one that loads the base register
+    /// is the last, so that a fault leaves the instruction as it was to run again; a fault
+    /// in the second leaves the first made, as the processor may.
+    fn halves(&mut self, plain: &Inst) -> Result<(), Skip> {
+        let (t0, t1) = (self.regs.t0, self.regs.t1);
+        let [low, high] = encode::halves(plain).ok_or(Skip)?;
+        let loads_base = plain.op != Op::Stp && low.rd == plain.rn;
+        for half in if loads_base { [high, low] } else { [low, high] } {
+            self.renamed(&half, Some((Field::Rn, t0)), &[t1], true)?;
         }
         Ok(())
     }

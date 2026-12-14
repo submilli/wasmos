@@ -1,7 +1,7 @@
 //! The encoder against the decoder and the executor.
 
 use super::asm::{self, Index};
-use super::{access, logical_imm, mov_imm, rewrite, shifted, Field};
+use super::{access, halves, logical_imm, mov_imm, rewrite, shifted, Field};
 use crate::decode::{decode_word, Inst, Mode, Op, Reg, SP, ZR};
 use crate::{step, Bus, BusFault, Cpu};
 
@@ -234,3 +234,29 @@ fn an_access_keeps_what_it_moves() {
     }
     assert!(seen > 20_000, "{seen}");
 }
+
+/// The halves of a pair are the same registers at the same base, one element apart.
+#[test]
+fn a_pair_is_two_accesses() {
+    // ldp x21, x22, [x3, #40]; ldp w1, w2, [x0, #-8]; ldpsw x4, x5, [sp, #16]; stp x23, x24, [x25]
+    let cases = [
+        (0xa942_d875_u32, Op::Ldr, 8, true),
+        (0x297f_0801, Op::Ldr, 4, false),
+        (0x6942_17e4, Op::Ldrs, 4, true),
+        (0xa900_6337, Op::Str, 8, true),
+    ];
+    for (word, op, bytes, sf) in cases {
+        let split = access(&decode_word(word)).and_then(|(plain, ..)| halves(&plain).map(|halves| (plain, halves)));
+        assert!(split.is_some(), "{word:#x}");
+        let Some((plain, [low, high])) = split else { continue };
+        for (half, reg, offset) in [(low, plain.rd, plain.imm), (high, plain.ra, plain.imm + bytes)] {
+            assert_eq!((half.op, half.rd, half.rn, half.imm, half.mode), (op, reg, plain.rn, offset, Mode::Imm), "{word:#x}");
+            assert_eq!((half.sf, 1 << half.size), (sf, bytes), "{word:#x}");
+        }
+    }
+    // Nothing else is a pair of general registers, and an offset may be out of a single one's reach.
+    assert!(halves(&decode_word(0xf940_0020)).is_none());
+    // ldp x1, x1, [x1, #-512]
+    assert_eq!(access(&decode_word(0xa960_0421)).map(|(far, ..)| halves(&far)), Some(None));
+}
+

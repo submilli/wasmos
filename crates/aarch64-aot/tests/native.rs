@@ -176,3 +176,27 @@ fn a_function_longer_than_a_branch_reaches_is_built() {
     assert!(native.blob.code as usize > BODY, "{} words of code", native.blob.code);
     assert_eq!(verify(&native.blob, owned(&native), HOST), Ok(()));
 }
+
+/// Seven guest registers live in the frame, and the code has two registers of its own to
+/// stand in for them, one where the other holds an address. An instruction that names
+/// more of them than that is built all the same: a pair as two accesses, and a register
+/// that is only written where one that is only read was. Here every pair and every three
+/// of x1..x30 are named, so whichever live in the frame, the ones among them are.
+#[test]
+fn an_instruction_may_name_more_frame_registers_than_there_are_stand_ins() {
+    let mut code = Vec::new();
+    for first in 1..=30_u32 {
+        for second in first + 1..=30 {
+            // ldp xfirst, xsecond, [x0]; stp xfirst, xsecond, [x0, #16]
+            code.extend([0xa940_0000 | second << 10 | first, 0xa901_0000 | second << 10 | first]);
+            // lslv xfirst, xsecond, xthird
+            code.extend((second + 1..=30).map(|third| 0x9ac0_2000 | third << 16 | second << 5 | first));
+        }
+    }
+    code.push(0xd65f_03c0);
+    let native = native_code(&executable(&code), HOST).unwrap_or_else(|e| panic!("translate: {e}"));
+    assert!(native.is_built(), "no code was built");
+    assert!(native.regs.framed(u128::MAX).filter(|&(reg, _)| reg != 0).count() >= 3, "{:?}", native.regs.framed(u128::MAX).collect::<Vec<_>>());
+    assert_eq!(native.stats.skipped, 0, "{:?}", native.stats);
+    assert_eq!(verify(&native.blob, owned(&native), HOST), Ok(()));
+}

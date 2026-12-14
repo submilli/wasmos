@@ -98,6 +98,23 @@ pub fn access(inst: &Inst) -> Option<(Inst, After, bool)> {
     (decoded == expected).then_some((decoded, after, computed))
 }
 
+/// The two accesses a pair makes, as single ones, the one at the lower address first:
+/// `plain` is what [`access`] gave for an `ldp`, an `ldpsw` or an `stp`. `None` for
+/// anything else, and where no single access has the offset.
+#[must_use]
+pub fn halves(plain: &Inst) -> Option<[Inst; 2]> {
+    let op = match plain.op {
+        Op::Ldp => Op::Ldr,
+        Op::Ldpsw => Op::Ldrs,
+        Op::Stp => Op::Str,
+        _ => return None,
+    };
+    let rn = if plain.rn > 30 { 31 } else { plain.rn };
+    let half = |rt: Reg, offset: i64| single(op, plain.size, plain.sf, rt, rn, offset).map(decode_word);
+    let second = plain.imm.checked_add(1_i64.checked_shl(u32::from(plain.size))?)?;
+    Some([half(plain.rd, plain.imm)?, half(plain.ra, second)?])
+}
+
 /// `plain`, an access [`access`] gave, at `by` more than its constant. `None` if no
 /// instruction of its form has that offset.
 #[must_use]
