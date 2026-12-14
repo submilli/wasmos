@@ -30,7 +30,7 @@ use crate::syscall::SyscallHarness;
 use crate::syscall::fs::{
     sys_getdents64, sys_mkdirat, sys_openat, sys_symlinkat, sys_unlinkat,
 };
-use crate::syscall::io::{sys_lseek, sys_write};
+use crate::syscall::io::{sys_lseek, sys_read, sys_write};
 use crate::syscall::seam::SyscallOutcome;
 
 /// The directory `path` of `probe`, probed, to mount.
@@ -69,10 +69,11 @@ async fn bind_toctou_symlink_swap_blocked_by_ns_lock_and_symlinks_never_followed
     assert_eq!(mock.fs().read_link("host/abs_sym").as_deref(), Some("/etc/passwd"));
     assert_eq!(mock.fs().read_link("host/sub/rel_bad").as_deref(), Some("../../etc/passwd"));
     assert_eq!(mock.fs().read_link("host/sub/rel_ok").as_deref(), Some("../ok.txt"));
-    // Dereferencing escaping symlinks via `openat` or post-plan `BindTable` ops must fail `EACCES`!
+    // An absolute host symlink resolves as a guest path (`/etc/passwd` does not exist -> `ENOENT`),
+    // while a relative escape above the mount root fails `EACCES`.
     assert_eq!(
         run_async_tid(&mut h, 1, 1, |c| sys_openat(c, AT_FDCWD, l_abs, O_RDONLY, 0)).await,
-        SyscallOutcome::err(Errno::Eacces)
+        SyscallOutcome::err(Errno::Enoent)
     );
     assert_eq!(
         run_async_tid(&mut h, 1, 1, |c| sys_openat(c, AT_FDCWD, l_rel_bad, O_RDONLY, 0)).await,
@@ -406,4 +407,75 @@ async fn zero_byte_append_write_preserves_eof_and_readdir_page_caps_byte_budget(
     assert_eq!(next.len(), 1);
     // The whole listing does not fit, and says so.
     assert_eq!(binds.readdir_path_budgeted("/mnt").err(), Some(Errno::Enomem));
+}
+
+#[tokio::test]
+async fn absolute_host_symlink_resolves_as_guest_path_across_mounts_and_overlay() {
+    let mock = round_host();
+    let fs = mock.fs();
+    assert_eq!(fs.write("work/f", b"hi\n"), Ok(()));
+    assert_eq!(fs.write("other/g", b"from_other"), Ok(()));
+    assert_eq!(fs.write("outside/secret", b"HOST_SECRET"), Ok(()));
+    assert_eq!(fs.symlink("/work/f", "work/abs_same"), Ok(()));
+    assert_eq!(fs.symlink("/other/g", "work/abs_other"), Ok(()));
+    assert_eq!(fs.symlink("/etc/guest.txt", "work/abs_overlay"), Ok(()));
+    assert_eq!(fs.symlink("/proc/self/comm", "work/abs_proc"), Ok(()));
+    assert_eq!(fs.symlink("/outside/secret", "work/abs_outside"), Ok(()));
+    assert_eq!(fs.symlink("/", "work/abs_root"), Ok(()));
+    assert_eq!(fs.symlink("../outside/secret", "work/rel_escape"), Ok(()));
+
+    let mut base = BaseImage::new();
+    base.insert_file("/etc/guest.txt", 0o644, b"from_overlay".as_slice());
+
+    let mut h = SyscallHarness::new();
+    h.kernel.vfs = Vfs::from_base_image(&base, Arc::clone(&h.kernel.budget));
+    mount(&mut h, &mock, "/work", "work", false);
+    mount(&mut h, &mock, "/other", "other", true);
+
+    let buf = h.alloc(64);
+    for (path, want) in [
+        ("/work/abs_same", b"hi\n".as_slice()),
+        ("/work/abs_other", b"from_other".as_slice()),
+        ("/work/abs_overlay", b"from_overlay".as_slice()),
+        ("/work/abs_root/work/f", b"hi\n".as_slice()),
+    ] {
+        let p = h.alloc_cstr(path);
+        let SyscallOutcome::Done(fd) =
+            run_async_tid(&mut h, 1, 1, |c| sys_openat(c, AT_FDCWD, p, O_RDONLY, 0)).await
+        else {
+            panic!("expected openat({path}) to succeed");
+        };
+        let fd_i = i32::try_from(fd).unwrap_or(-1);
+        let SyscallOutcome::Done(n) =
+            run_async_tid(&mut h, 1, 1, |c| sys_read(c, fd_i, buf, 64)).await
+        else {
+            panic!("expected read({path}) to succeed");
+        };
+        assert_eq!(h.mem.read_bytes(buf, u64::try_from(n).unwrap_or(0)), Ok(want.to_vec()), "{path}");
+    }
+
+    // Into `/proc`.
+    let p_proc = h.alloc_cstr("/work/abs_proc");
+    let SyscallOutcome::Done(pfd) =
+        run_async_tid(&mut h, 1, 1, |c| sys_openat(c, AT_FDCWD, p_proc, O_RDONLY, 0)).await
+    else {
+        panic!("expected openat(/work/abs_proc) to succeed");
+    };
+    assert!(matches!(
+        run_async_tid(&mut h, 1, 1, |c| sys_read(c, i32::try_from(pfd).unwrap_or(-1), buf, 64)).await,
+        SyscallOutcome::Done(n) if n > 0
+    ));
+
+    // Host `outside/secret` does not exist in guest namespace -> ENOENT, never host bytes.
+    let p_out = h.alloc_cstr("/work/abs_outside");
+    assert_eq!(
+        run_async_tid(&mut h, 1, 1, |c| sys_openat(c, AT_FDCWD, p_out, O_RDONLY, 0)).await,
+        SyscallOutcome::err(Errno::Enoent)
+    );
+    // Relative climb above mount root stays EACCES.
+    let p_rel = h.alloc_cstr("/work/rel_escape");
+    assert_eq!(
+        run_async_tid(&mut h, 1, 1, |c| sys_openat(c, AT_FDCWD, p_rel, O_RDONLY, 0)).await,
+        SyscallOutcome::err(Errno::Eacces)
+    );
 }

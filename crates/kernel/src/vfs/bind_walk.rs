@@ -31,17 +31,13 @@ pub(super) enum WalkOutcome {
     },
 }
 
-/// Puts the components of a host symlink's target in front of `segs`. An absolute target is
-/// refused (`EACCES`) unless `ceiling` is `None`: the walk then restarts at an `openat2` root.
+/// Puts the components of a host symlink's target in front of `segs`.
 fn prepend_host_symlink(
     target: &str,
     ceiling: Option<String>,
     scope: Option<&Arc<ResolveScope>>,
     segs: &mut VecDeque<PathSeg>,
-) -> Result<(), Errno> {
-    if target.starts_with('/') && ceiling.is_some() {
-        return Err(Errno::Eacces);
-    }
+) {
     for part in target.rsplit('/').filter(|s| !s.is_empty()) {
         segs.push_front(PathSeg {
             seg: part.to_string(),
@@ -49,7 +45,6 @@ fn prepend_host_symlink(
             scope: scope.cloned(),
         });
     }
-    Ok(())
 }
 
 /// The walk left the mount at `cur`, with `first` and then `segs` still to go.
@@ -270,14 +265,15 @@ impl BindTable {
                     check_follow(scope, false)?;
                     let target = dir.readlink(&seg)?;
                     if target.starts_with('/') {
-                        if let Some(root) = absolute_root(scope)? {
-                            // `RESOLVE_IN_ROOT`: the target names a path under the root.
-                            prepend_host_symlink(&target, None, seg_scope.as_ref(), &mut segs)?;
-                            return Ok(escaped(root.to_string(), None, segs, follow_last, symlinks));
-                        }
+                        let root = absolute_root(scope)?.unwrap_or("/");
+                        let same_mount =
+                            self.match_mount(root).is_some_and(|(idx, _, _)| idx == cur.mount_idx);
+                        check_crossing(scope, !same_mount)?;
+                        prepend_host_symlink(&target, None, seg_scope.as_ref(), &mut segs);
+                        return Ok(escaped(root.to_string(), None, segs, follow_last, symlinks));
                     }
                     let link_ceiling = tighten_ceiling(seg_ceiling.as_deref(), &cur.prefix);
-                    prepend_host_symlink(&target, Some(link_ceiling), seg_scope.as_ref(), &mut segs)?;
+                    prepend_host_symlink(&target, Some(link_ceiling), seg_scope.as_ref(), &mut segs);
                 }
                 Ok(_) if enter => return Err(Errno::Enotdir),
                 Ok(_) => {

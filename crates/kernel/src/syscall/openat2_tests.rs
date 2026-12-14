@@ -216,6 +216,8 @@ fn resolve_flags_hold_inside_and_between_host_bind_mounts() {
     assert!(host.exists("w/actual/new") && !host.exists("newout"));
 
     assert_eq!(read_via(&mut h, w, "absolute", RESOLVE_IN_ROOT).as_deref(), Ok("payload"));
+    assert_eq!(read_via(&mut h, w, "absolute", RESOLVE_IN_ROOT | RESOLVE_NO_XDEV).as_deref(), Ok("payload"));
+    assert_eq!(read_via(&mut h, w, "absolute", RESOLVE_NO_XDEV), Err(Errno::Exdev));
     assert_eq!(read_via(&mut h, w, "../actual/file", RESOLVE_IN_ROOT).as_deref(), Ok("payload"));
     assert_eq!(read_via(&mut h, w, "alias/file", B | RESOLVE_NO_SYMLINKS), Err(Errno::Eloop));
     assert_eq!(read_via(&mut h, w, "actual/file", B | RESOLVE_NO_SYMLINKS).as_deref(), Ok("payload"));

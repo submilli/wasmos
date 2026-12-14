@@ -30,17 +30,22 @@ fn bind_mount_blocks_host_symlink_escapes_and_root_removal() {
         assert_eq!(host.write(path, data), Ok(()));
     }
     for (target, link) in [
-        // Out of the mount: relative, absolute, to a directory, dangling, chained, from a
+        // Out of the mount: relative, to a directory, dangling, chained, from a
         // subdirectory, and out only to come back in by the mounted directory's host name.
         ("../outside/secret.txt", "mount/rel_escape"),
-        ("/outside/secret.txt", "mount/abs_escape"),
         ("../outside", "mount/dir_escape"),
-        ("/outside", "mount/abs_dir_escape"),
         ("../outside/should_not_exist.txt", "mount/dangling_escape"),
         ("chain_hop", "mount/chain_escape"),
         ("../outside/secret.txt", "mount/chain_hop"),
         ("../../outside/secret.txt", "mount/sub/deep_escape"),
         ("../mount/inside.txt", "mount/out_and_back"),
+        // Absolute targets: resolved as guest paths from `/`, never reaching host `outside/`.
+        ("/outside/secret.txt", "mount/abs_escape"),
+        ("/outside", "mount/abs_dir_escape"),
+        ("/mnt/inside.txt", "mount/abs_in_mount"),
+        ("../abs_in_mount", "mount/sub/rel_to_abs"),
+        ("/mnt/abs_loop_b", "mount/abs_loop_a"),
+        ("/mnt/abs_loop_a", "mount/abs_loop_b"),
         ("loop_b", "mount/loop_a"),
         ("loop_a", "mount/loop_b"),
         // Inside the mount.
@@ -55,8 +60,9 @@ fn bind_mount_blocks_host_symlink_escapes_and_root_removal() {
             && host.list("outside/subdir") == ["nested.txt"]
     };
 
-    // The guest has an `/outside/secret.txt` of its own, where the escaping targets would
-    // lead if they were walked as guest paths: a host symlink does not reach that either.
+    // The guest has an `/outside/secret.txt` of its own: relative escapes must fail `EACCES`
+    // and never reach it, while absolute host symlinks resolve as guest paths to it (never
+    // to the host's `outside/secret.txt`).
     let mut base = BaseImage::new();
     base.insert_file("/outside/secret.txt", 0o644, b"GUEST_FILE".as_slice());
     let mut vfs = Vfs::from_base_image(&base, MemoryBudget::new(64 << 20));
@@ -66,12 +72,10 @@ fn bind_mount_blocks_host_symlink_escapes_and_root_removal() {
     vfs.add_bind_dir("/mnt", mount, false);
     let view = empty_proc_view();
 
-    // 1. Reading through any escaping symlink must fail.
+    // 1. Reading through any relative escaping symlink must fail.
     for bad in [
         "/mnt/rel_escape",
-        "/mnt/abs_escape",
         "/mnt/dir_escape/secret.txt",
-        "/mnt/abs_dir_escape/secret.txt",
         "/mnt/dir_escape/subdir/nested.txt",
         "/mnt/chain_escape",
         "/mnt/sub/deep_escape",
@@ -82,6 +86,20 @@ fn bind_mount_blocks_host_symlink_escapes_and_root_removal() {
         assert_eq!(vfs.read_all(bad, &view), Err(Errno::Eacces), "read_all({bad})");
         assert_eq!(vfs.read_at(bad, 0, 64, &view), Err(Errno::Eacces), "read_at({bad})");
     }
+
+    // 1b. Absolute host symlinks resolve as guest paths (overlay or bind mount), never host.
+    for (link, want_path, want_data) in [
+        ("/mnt/abs_escape", "/outside/secret.txt", b"GUEST_FILE".as_slice()),
+        ("/mnt/abs_dir_escape/secret.txt", "/outside/secret.txt", b"GUEST_FILE".as_slice()),
+        ("/mnt/abs_in_mount", "/mnt/inside.txt", b"INSIDE_OK".as_slice()),
+        ("/mnt/sub/rel_to_abs", "/mnt/inside.txt", b"INSIDE_OK".as_slice()),
+    ] {
+        let resolved = vfs.resolve_path("/", link, true, &view);
+        assert_eq!(resolved.as_deref(), Ok(want_path), "resolve({link})");
+        assert_eq!(vfs.read_all(want_path, &view).ok().as_deref(), Some(want_data));
+    }
+    assert_eq!(vfs.resolve_path("/", "/mnt/abs_loop_a", true, &view), Err(Errno::Eloop));
+    assert!(outside_untouched());
 
     // 2. Writing, creating and truncating through any escaping symlink must fail and leave
     //    what is outside untouched.
