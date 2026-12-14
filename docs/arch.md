@@ -169,7 +169,7 @@ Remaining host-to-Wasm entries after this architecture: dynamic-link stubs, and 
 - After fork, the parent re-enters its existing instance. Nothing is re-instantiated in the parent.
 - Libraries loaded with `dlopen` stay until exec or exit. `dlclose` does not unload.
 - So does the module of each file a RISC-V dynamic linker maps ([8.14](#814-dynamically-linked-risc-v-executables)): one instance and at least one table per file, out of the 1,024 of each that a process may hold.
-- A translated region of generated RV64 code ([8.13](#813-generated-code-translated-when-hot)) is an instance too, and a Store never gives one back. Regions have a limit of their own, 4,096 for a process, which is only ever spent; past it, code stays on the interpreter.
+- A translated region of generated code ([8.13](#813-generated-code-translated-when-hot), [8.16](#816-generated-aarch64-code)) is an instance too, and a Store never gives one back. Regions have a limit of their own, 4,096 for a process, which is only ever spent; past it, code stays on the interpreter.
 
 ## 4. vCPUs and scheduling
 
@@ -265,11 +265,13 @@ crates/
              objects their dynamic linker maps (8.14). RISC-V to
              Cranelift IR; depends on abi, rv64 (for the decoder) and the engine's
              compiler-side crates only.
-  aarch64/   the A64 decoder, the Advanced SIMD unit and the reference executor (8.15).
-             Pure; no Wasmtime, no kernel, no dependencies.
+  aarch64/   the A64 decoder, the Advanced SIMD unit and the executor (8.15), which is also
+             the interpreter of generated AArch64 code, with its decode cache and heat
+             counters (8.16). Pure; no Wasmtime, no kernel, no dependencies.
   aarch64-aot/  ahead-of-time translator for linux/aarch64 executables and the objects
-             their dynamic linker maps (8.15). Depends on abi, aarch64 and the engine's
-             compiler-side crates only.
+             their dynamic linker maps (8.15), and of hot regions of generated AArch64
+             code (8.16). Depends on abi, aarch64 and the engine's compiler-side crates
+             only.
   hostmem/   the only unsafe crate: address-space reservations, page protection,
              shared mappings, race-tolerant copies
   caps/      host capability implementations: files, network, clock, entropy, console
@@ -580,6 +582,8 @@ This is the common process-creation path for language runtimes, and it works und
 ### 8.1 Model
 
 Wasm modules cannot be modified at run time, but Linux programs emit machine code: libffi closures, JIT compilers, PCRE2, `tcc -run`. WasmOS defines one machine-code ISA for memory mapped `PROT_EXEC`: **RV64GCV** (riscv64, LP64D, little-endian). A memory-safe interpreter in the host executes it against the process's linear memory.
+
+A process can ask for **AArch64** instead, and everything in this section then has its counterpart for that instruction set ([8.16](#816-generated-aarch64-code)). RV64 is what a process generates unless it says otherwise, and the sections up to 8.14 describe it.
 
 - No host executable pages are created. The Wasm sandbox boundary is unchanged.
 - riscv64 Linux uses the same generic syscall numbers and struct layouts the kernel already implements, so `ecall` maps straight onto the syscall dispatcher.
@@ -1016,7 +1020,7 @@ A `linux/aarch64` executable runs the way a `linux/riscv64` one does: translated
 
 **Signals, threads, fork** are the RISC-V design with arm64's structures: the module writes Linux's `rt_sigframe` below the kernel's frame and loads every register from it on return; a new thread's registers travel in a page; `fork` unwinds to `_start` between two functions, where the whole state is globals and memory. The kernel's `struct sigaction` and open flags are arm64's already, so the two conversions the RISC-V module and kernel make are absent.
 
-**No code generated at run time.** A WebAssembly program that writes RISC-V code is served by the interpreter and the tier of [8.13](#813-generated-code-translated-when-hot). An AArch64 program that generates code (a JIT) has nothing equivalent yet: the executor in `wasmos-aarch64` is written to be that interpreter (it is resumable, returns an `Event`, and reaches memory only through a `Bus`), and binding it to a process is separate work. Until then a jump to an address without translated code is `SIGSEGV`.
+**Code generated at run time** is not translated ahead of time, since it does not exist then. A dynamically linked AArch64 process runs it on the interpreter and the tier of regions that a WebAssembly program's generated AArch64 code runs on, entered through the code directory ([8.16](#816-generated-aarch64-code)). A statically linked one has no directory, and a jump to an address without translated code is `SIGSEGV` there, as before.
 
 **How it is known to be right.** Three things execute AArch64 instructions: a processor, the executor, and translated code. They are held to one answer.
 
@@ -1025,11 +1029,77 @@ A `linux/aarch64` executable runs the way a `linux/riscv64` one does: translated
 - *Translated code runs the same vectors* (`crates/vm/tests/aarch64_differential.rs`): the words are put into an executable, a function per test, translated, run in an `Os`, and the state each leaves is compared with the processor's. One vector in sixteen runs with the workspace tests and all of them in CI, on every host a release is built for.
 - *What the processor refuses.* `legality.py` runs words the decoder rejects and words it accepts on the processor and compares; the refused ones are a committed list the decoder is tested against.
 - *Fuzzing* (`fuzz/src/a64.rs`): the decoder and the SIMD unit agree on which words are whose and which registers they touch; an instruction changes nothing outside its def set; a fault changes nothing at all; and `step` is `run` of one instruction.
+- *Generated code runs the same vectors too,* on the interpreter with its decode cache and as translated regions ([8.16](#816-generated-aarch64-code)).
 - *Programs.* The fixtures of the RISC-V path, built for `aarch64-linux-musl` (`crates/kernel/tests/fixtures/aarch64/`), with the same expected output: C and C++ with exceptions, processes, signals, threads, a Go-like runtime's use of them, dynamic linking with `dlopen`, and Alpine's dynamic linker and BusyBox as shipped.
 
 **Jump tables.** A `switch` is a load from a table and a `br`, and the translator reads the table to learn the targets (`jumptable.rs`), as for RISC-V. On AArch64 the entries are offsets, counted in instructions, from a label in the code that the compiler takes the address of with `adr`. An address of code taken as a value normally starts a function; this one must not, or the function is cut in two at the label and the jump leaves it. So the label is recognised from the `add` that scales the entry, even when the table itself cannot be read because the compiler kept its address on the stack (GCC does, in large functions). In that case the jump stays unexplained, its function gets the enter-anywhere copy, and so does a function after it that starts only at a guessed address.
 
 **Size.** The limits are those of 8.12: 995,904 functions and sixteen tables of 256 MiB of code each. The measure taken is Alpine Linux's Node.js 22 for aarch64, as shipped: a 51.6 MB stripped executable linked against seventeen shared libraries. Finding its 63,154 functions and planning its two tables takes under a second; compiling it and its libraries takes 25 seconds on a fourteen-core machine the first time, and a start from the cache 1.4 seconds. It runs with `--jitless`, V8's interpreter: scripts, `crypto`, `zlib`, files, timers, ICU and child processes work. A table slot costs eight bytes per thread for sixteen bytes of code, as before, which is 12.6 MB for this program.
+
+### 8.16 Generated AArch64 code
+
+Sections 8.1 to 8.13 are about RV64 code a process writes into executable memory. A process can generate AArch64 code instead, and it runs the same way: interpreted, safe by construction, translated when hot. The guest-visible contract is [`abi.md` 12.9](abi.md#129-aarch64-code). This section says what is the same code as for RV64, what is a second copy, and what is new: generated code in a process that is itself translated AArch64.
+
+**Why a second instruction set.** The programs that generate code have an AArch64 back end that is used everywhere and tested by everyone: V8, HotSpot, PCRE2, libffi. Their RISC-V back ends are younger and some features do not exist there. And a translated `linux/aarch64` executable ([8.15](#815-aarch64-executables)) that generates code generates AArch64. One instruction set for both cases is the plan: RV64 stays until the programs that use it have moved.
+
+**Which instruction set a process generates** is a property of its address space (`AddressSpace::code_arch`, `CodeArch` in `crates/kernel/src/mm/types.rs`): RV64 at start, AArch64 after `prctl(PR_SET_DYNCODE_ARCH, EM_AARCH64)`. A child of `fork` has its parent's, and `execve` starts again with RV64. A gate ([8.2](#82-function-pointers-and-the-gate)) reads it under the kernel lock it takes anyway and sends the call to the interpreter of that instruction set (`dyncall/gate.rs`). It is one value for the process, not one per mapping, because what generates code in a process is one code generator; nothing in the design of the gate keeps it from becoming a property of a range later.
+
+**What is shared and what is copied.**
+
+| | RV64 | AArch64 |
+|---|---|---|
+| Interpreter, decode cache, heat counters | `wasmos-rv64` `interp/` | `wasmos-aarch64` `interp/` (`cache.rs`, `heat.rs`) |
+| Region discovery and lowering | `wasmos-rv64-aot` `region.rs`, `lower/region.rs` | `wasmos-aarch64-aot`, the same files |
+| The table of regions of a process, compiling, the cache of compiled regions | `crates/vm/src/rv64_tier.rs`: `Tier<I: Isa>` | the same code, `Tier<A64>` (`aarch64_tier.rs`) |
+| The gate, the thread, time slices, calls below the code's stack | `dyncall/` | the same code |
+| Bridge, calls out, system calls, signals, faults, fork record, the loop | `dyncall/` | `dyncall/a64/`, a file for each |
+
+- The executor of 8.15 is the interpreter. It was written resumable, returns an `Event` and reaches memory only through a `Bus`; what was added is the decode cache and the heat counters, which are the RV64 ones for four-byte instructions.
+- `Tier` is generic over an `Isa`: the heat table, how a pc maps to a slot of the table of regions, and how the code says it changed. Everything else in it, the regions, their owners, the modules, the limits and the counts, has no instruction set in it. A process has a tier for each instruction set (`dyn_code.rs`, `DynCode`), each with its own table of regions, an instance of the same linkage module. The Store's allowance of instances counts the regions once ([3.7](#37-per-store-limits)): a process generates one instruction set, and one that filled both tables would find its later regions refused and that code left on the interpreter. A compiled region is cached under a key that says which translator made it.
+- The files in `dyncall/a64/` are the RV64 ones with another register file and calling convention. They are kept apart, not made generic, for the reason the translators are (8.15): nearly every line names a register, and the RV64 copies are to be deleted.
+
+**The bridge** is the procedure call standard of the architecture as Linux uses it (AAPCS64): integers in `x0` to `x7`, floats in `v0` to `v7`, the rest in 8-byte stack slots, the result in `x0` or `v0`, and the return address in `x30`, which holds the sentinel ([8.3](#83-calling-convention-across-the-boundary)). A float never travels in a general register, which RV64's convention lets it. A branch to an address below `DYN_BASE` calls that function-table entry ([8.5](#85-calls-out-and-syscalls)); `svc #0` is a system call with the number in `x8` and arm64 Linux's own structures, which are the kernel's, so nothing is converted.
+
+**Code changes.** The decode cache checks a block against memory each time it enters one, as in [8.8](#88-code-changes), so the interpreter always runs what memory holds. A block ends at `b`, `bl`, `br`, `blr`, `ret`, `svc`, `brk`, `ic ivau` and an illegal instruction, and after a store that may reach its own bytes. Translated regions are not compared with memory each time. The architecture requires a program to execute `ic ivau` for each cache line of code it changed, and that is the signal: the interpreter executes `ic ivau` (no region contains one), notes the line in the heat table (`Heat::flush`), and the tier drops the regions with a byte in a noted line before it calls any region again (`Tier::take_unlink`). `CTR_EL0` says a line is 64 bytes. `mprotect`, `munmap` and `madvise` drop what was decoded and translated from their range, as for RV64 (`DynCode::invalidate`).
+
+**Regions.** A hot block is the head of a region, found and lowered as in [8.13](#813-generated-code-translated-when-hot): a function `(hart, pc) -> pc` over the `Cpu` the interpreter runs on (`Cpu::LAYOUT`), which goes on in the next region through the table of regions.
+
+- A region does not contain what the interpreter has to see or what translated executables run on the reference executor: `svc`, `brk`, `ic ivau`, the exclusive loads and stores, the counters, CRC32, Advanced SIMD other than loads, stores and moves, and the rare floating-point conversions (`region::translates`, `lower::on_executor`). A block ends before one, and the interpreter runs it.
+- A `bl` is a jump that writes `x30`; a `blr`, a `br` and a `ret` leave with the address in their register, unless the region tests for it: its own head for a `blr`, and the addresses its calls return to for a `ret`.
+- A region returns the address to continue at. The value 2⁶⁴ − 1 means that the address is in the hart instead and the time slice is over; it is no instruction's address, so a `br` there says the same and the interpreter then reports the misaligned address.
+- **Faults are exact.** Every load and store in a region is preceded by a point where the hart holds what the interpreter would have at that instruction, and carries a source location that names it. When the access traps, the VM finds the instruction from the trap's location (`Tier::fault_pc`) and runs that one instruction on the interpreter, which reports the fault as it always does. A store of a pair, or an unaligned one, that crosses into a page it may not write can have written its first part before it traps; the interpreter then faults on the whole instruction. Linux on a processor can do the same.
+
+**Faults go to a handler with every general register,** as [`abi.md` 12.9](abi.md#129-aarch64-code) says: the registers are written in a block below the code's `sp`, arm64 Linux's `struct user_pt_regs`, the kernel names it in the signal frame (`FaultContext::arch`, `MContext::a64_regs`), and the code goes on from what the handler left there. That is the contract the trap handlers of V8 and HotSpot are written against.
+
+**Fork under AArch64 frames** is [8.7](#87-fork-under-interpreter-frames) with a record of the AArch64 hart: 40 words and the 32 SIMD registers. A record starts with a word that says which interpreter wrote it, and a gate that is entered while its thread rewinds takes the instruction set from that word, not from the address space.
+
+**Generated code in a translated AArch64 process.** A dynamically linked `linux/aarch64` process (8.15) is a set of translated modules that share a register file of globals and a code directory: a table with one slot per 64 KiB of the address space, which holds the entry of the module whose code is there. A jump to an address the jumping module does not have goes through the directory.
+
+```text
+translated module ──br/blr/ret──► directory[pc >> 16] ──► another module's entry
+                                          │
+                                          └─► enter (host): globals → hart, interpreter and regions,
+                                               until the code goes to an address a module has,
+                                               hart → globals, return that address
+```
+
+- **The directory covers generated code.** When pages become executable (`ProcMem::protect_pages`), every directory slot of the range that holds no module's entry gets one host function, the same for all of them (`elf_dyn.rs`). A module's code keeps its slots, and takes a slot over when its file is mapped there (`ElfLink::fill`). So translated code needs nothing new to reach generated code: it is a jump to another module. A `fork` child gets the slots its parent had.
+- **The host function** (`dyncall/a64/elf.rs`) is a guest function like a module's: `(pc) -> pc`. It loads the registers from the globals into a hart, runs the code at `pc` on the interpreter and the tier, and when the code goes to an address a module has code for, stores the registers and returns that address. Its caller continues there, as after any call that came back somewhere else. A call from generated code into translated code therefore leaves no host frame behind, and the return into generated code is one more entry.
+- **The interpreter never runs a module's code.** Its bus refuses to fetch an instruction from a slot that is not generated code's (`GuestBus::fetching_from`), so the interpreter stops in front of translated code, the decode cache holds none of it, and no region is found in it. A fetch that is refused at an address a module has is how "the code went to translated code" is seen; one refused anywhere else is a fault.
+- **Signals and faults use the executable's own signal frames.** The executable exports its `__a64_signal` (`a64.signal`), which writes arm64 Linux's `rt_sigframe` with the registers in the globals and returns the handler's address. For a signal that is waiting when a time slice ends or a system call returns, and for a fault of the generated code (which the host queues with `KernelState::queue_fault`), the host stores the hart to the globals, calls that function, and loads the hart again: it is now at the handler. The handler is translated code, so the host function returns its address, and `rt_sigreturn` later loads every register from the frame and continues at its `pc`, which leads back into generated code. A handler sees and may change every register, the SIMD ones included.
+- **System calls.** An `svc` of generated code is the kernel's call. `clone` and `rt_sigreturn`, which a translated module does around its own frames, are `ENOSYS` from generated code; the programs in question make them from their translated code.
+- **`ic ivau` in translated code** told the host nothing before, since translated code does not change. It is now one call of `submilli.__a64_exec`, which drops the regions with a byte in that line (`DynCode::line_changed`): a code generator is translated code, and its cache flush is this instruction.
+- **Limits.** A slot of the directory is a module's or generated code's, not both: generated code in the same 64 KiB as a module's code is not reached. The kernel gives every mapping whole 64 KiB pages ([6.6](#66-4-kib-pages-for-programs-linked-for-them)), so this takes a fixed mapping into a module's own pages. A file of another instruction set that a linker maps executable is not bound (8.15) and is now run as what its pages hold, which ends in `SIGILL`. A statically linked executable has no directory and no generated code. RISC-V executables ([8.14](#814-dynamically-linked-risc-v-executables)) are unchanged.
+- **Threads** share the modules and swap the register file when another thread runs (`ElfLink::activate`). While generated code runs, the registers of its thread are in the hart, and the globals are written before anything reads them: a module's code, the signal function, another thread's swap.
+
+**Safety** is that of 8.13. The interpreter reaches memory through the permission table. A region reaches the process memory as compiled WebAssembly does and the hart without a check, and its function is in no table guest code can call: the table of regions belongs to a module only the host instantiates, and the directory holds the host function, never a region.
+
+**How it is known to be right.** Five things now execute AArch64 instructions: a processor, the executor, the executor with its decode cache, regions, and translated executables. They are held to one answer.
+
+- *Generated code runs the processor's vectors* (`crates/vm/tests/a64_differential.rs`): the words of 8.15's vectors are code a WebAssembly program generates and calls through a gate, once on the interpreter and once with every block translated before it first runs, and the state each leaves is compared with the processor's. One vector in sixty-four runs with the workspace tests; all of them pass.
+- *The three ways the executor runs code agree* (`fuzz/src/a64_cached.rs`, `crates/aarch64/tests/interp_cache.rs`): `run`, `run_cached` and `run_profiled` return the same events and leave the same registers and memory, with the same loads and stores in the same order, on generated programs that rewrite themselves, with the code and its protection changed between calls.
+- *The dyncall tests* (`crates/vm/tests/a64_dyncall_*.rs`, `a64_tier.rs`) run each guest on the interpreter and translated and compare what it wrote: calls with every kind of argument, calls out, system calls, signals in a loop, fault handlers that read and change the registers, `fork` under AArch64 frames, and code that changes with and without `ic ivau`.
+- *A translated program that generates code* (`crates/vm/tests/aarch64_generated.rs`, `fixtures/aarch64/dyn/jit.c`): calls into generated code and back, a loop that is translated and then changed in place, a system call, a fault repaired from the registers, a signal in a loop, a second thread, a `fork` child, and pages that stop being executable.
 
 ## 9. Threads
 

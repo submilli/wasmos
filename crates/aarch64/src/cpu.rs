@@ -8,7 +8,11 @@ use crate::simd::Vregs;
 ///
 /// Addresses below `code_base` are not AArch64 code: the executor stops when control goes
 /// there instead of fetching from it.
+///
+/// The layout is fixed (`repr(C)`), because code translated from hot regions
+/// (`docs/arch.md` §8.16) reads and writes the registers in place: [`HartLayout`] says where.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct Cpu {
     x: [u64; 31],
     sp: u64,
@@ -26,6 +30,25 @@ pub struct Cpu {
     reservation: Option<Reservation>,
 }
 
+/// Where translated code finds a thread's registers, as byte offsets into [`Cpu`]. General
+/// register `n` is 8 bytes at `x + 8 * n`, and SIMD register `n` is 16 little-endian bytes at
+/// `v + 16 * n`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HartLayout {
+    pub x: usize,
+    pub sp: usize,
+    pub pc: usize,
+    /// 4 bytes: the flags in bits 31..28.
+    pub nzcv: usize,
+    /// 4 bytes.
+    pub fpcr: usize,
+    /// 4 bytes.
+    pub fpsr: usize,
+    pub tpidr: usize,
+    pub v: usize,
+    pub instret: usize,
+}
+
 /// The address an exclusive load read, how many bytes of each register, and what it read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Reservation {
@@ -36,6 +59,18 @@ pub(crate) struct Reservation {
 }
 
 impl Cpu {
+    pub const LAYOUT: HartLayout = HartLayout {
+        x: core::mem::offset_of!(Cpu, x),
+        sp: core::mem::offset_of!(Cpu, sp),
+        pc: core::mem::offset_of!(Cpu, pc),
+        nzcv: core::mem::offset_of!(Cpu, nzcv),
+        fpcr: core::mem::offset_of!(Cpu, fpcr),
+        fpsr: core::mem::offset_of!(Cpu, fpsr),
+        tpidr: core::mem::offset_of!(Cpu, tpidr),
+        v: core::mem::offset_of!(Cpu, v),
+        instret: core::mem::offset_of!(Cpu, instret),
+    };
+
     /// A thread with every register zero. Pass 0 as `code_base` when every address is code.
     #[must_use]
     pub const fn new(code_base: u64) -> Self {
@@ -161,6 +196,11 @@ impl Cpu {
     /// Removes the reservation and returns what it was.
     pub(crate) const fn take_reservation(&mut self) -> Option<Reservation> {
         self.reservation.take()
+    }
+
+    /// Whether an exclusive load made a reservation that is still there.
+    pub(crate) const fn has_reservation(&self) -> bool {
+        self.reservation.is_some()
     }
 
     /// Forgets the reservation, so that the next exclusive store fails unless an exclusive

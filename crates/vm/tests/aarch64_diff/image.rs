@@ -179,10 +179,10 @@ fn segment(elf: &mut Vec<u8>, flags: u32, offset: u64, vaddr: u64, file_size: u6
     }
 }
 
-/// The executable for `tests`: each the state it starts from and its words.
-pub fn executable(tests: &[(State, Vec<u32>)]) -> Vec<u8> {
-    let mut asm = Asm { words: Vec::new() };
-    let (load, save, emit) = (load(&mut asm), save(&mut asm), emit(&mut asm));
+/// A function for each of `tests`, and the functions that call [`CHUNK`] of them each, which
+/// are returned. They run on the blocks from x16 on.
+fn chunks(asm: &mut Asm, tests: &[(State, Vec<u32>)]) -> Vec<u64> {
+    let (load, save) = (load(asm), save(asm));
     let mut functions = Vec::new();
     for (_, words) in tests {
         functions.push(asm.here());
@@ -201,6 +201,38 @@ pub fn executable(tests: &[(State, Vec<u32>)]) -> Vec<u8> {
         }
         asm.put(0xd65f_03a0); // ret x29
     }
+    chunks
+}
+
+/// The blocks `tests` start from, one after another.
+fn blocks(tests: &[(State, Vec<u32>)]) -> Vec<u8> {
+    tests.iter().flat_map(|(state, _)| block(state)).collect()
+}
+
+/// The same tests as code a program generates: words that run at any address, the offset
+/// among them of a function that runs every test on the blocks its argument points to, and
+/// those blocks as the tests start from them. The caller maps the page of test memory.
+pub fn generated(tests: &[(State, Vec<u32>)]) -> (Vec<u32>, u64, Vec<u8>) {
+    let mut asm = Asm { words: Vec::new() };
+    let chunks = chunks(&mut asm, tests);
+    let entry = asm.here() - CODE_ADDR;
+    asm.put(0xa9bf_7bfd); // stp x29, x30, [sp, #-16]!
+    asm.put(0xaa00_03f0); // mov x16, x0
+    asm.constant(17, 1 << 25);
+    asm.put(0xd51b_4400 | 17); // msr fpcr, x17
+    for chunk in chunks {
+        asm.call(chunk);
+    }
+    asm.put(0xa8c1_7bfd); // ldp x29, x30, [sp], #16
+    asm.put(RET);
+    (asm.words, entry, blocks(tests))
+}
+
+/// The executable for `tests`: each the state it starts from and its words.
+pub fn executable(tests: &[(State, Vec<u32>)]) -> Vec<u8> {
+    let mut asm = Asm { words: Vec::new() };
+    let chunks = chunks(&mut asm, tests);
+    let emit = emit(&mut asm);
 
     let entry = asm.here();
     // Default NaN and round to nearest, the floating-point model of the vectors.
@@ -248,8 +280,6 @@ pub fn executable(tests: &[(State, Vec<u32>)]) -> Vec<u8> {
     elf.resize(ALIGN as usize, 0);
     elf.extend(asm.words.iter().flat_map(|word| word.to_le_bytes()));
     elf.resize(data_offset as usize, 0);
-    for (state, _) in tests {
-        elf.extend(block(state));
-    }
+    elf.extend(blocks(tests));
     elf
 }

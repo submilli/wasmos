@@ -46,7 +46,11 @@ use plan::Op;
 
 /// The registers `v0`..`v31`, each 128 bits. Bit 0 of a register is bit 0 of its lowest
 /// element; `d<n>`, `s<n>`, `h<n>` and `b<n>` are its low bits.
+///
+/// Nothing but the registers, in order (`repr(transparent)`): translated regions read and
+/// write them in place (`Cpu::LAYOUT`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct Vregs([u128; 32]);
 
 impl Default for Vregs {

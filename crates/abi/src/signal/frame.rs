@@ -45,6 +45,10 @@ pub struct MContext {
     /// `__reserved[0]`: for a fault of RV64 code, the address of its 256-byte register block,
     /// riscv64 Linux's `__gregs` (`pc`, then `x1`..`x31`), which the handler may edit; else 0.
     pub rv64_regs: u64,
+    /// `__reserved[1]`: for a fault of AArch64 code, the address of its 272-byte register
+    /// block, arm64 Linux's `struct user_pt_regs` (`x0`..`x30`, `sp`, `pc`, `pstate`), which
+    /// the handler may edit; else 0.
+    pub a64_regs: u64,
 }
 
 impl MContext {
@@ -52,6 +56,7 @@ impl MContext {
     pub const PC_OFFSET: usize = 8;
     pub const FAULT_ADDRESS_OFFSET: usize = 16;
     pub const RV64_REGS_OFFSET: usize = 24;
+    pub const A64_REGS_OFFSET: usize = 32;
 
     #[must_use]
     pub fn encode(self) -> [u8; Self::BYTES] {
@@ -60,6 +65,7 @@ impl MContext {
         write_u64_le(&mut out, Self::PC_OFFSET, self.pc);
         write_u64_le(&mut out, Self::FAULT_ADDRESS_OFFSET, self.fault_address);
         write_u64_le(&mut out, Self::RV64_REGS_OFFSET, self.rv64_regs);
+        write_u64_le(&mut out, Self::A64_REGS_OFFSET, self.a64_regs);
         out
     }
 
@@ -72,6 +78,7 @@ impl MContext {
             pc: read_u64_le(bytes, Self::PC_OFFSET)?,
             fault_address: read_u64_le(bytes, Self::FAULT_ADDRESS_OFFSET)?,
             rv64_regs: read_u64_le(bytes, Self::RV64_REGS_OFFSET)?,
+            a64_regs: read_u64_le(bytes, Self::A64_REGS_OFFSET)?,
         })
     }
 }
@@ -206,7 +213,7 @@ mod tests {
                 uc_link: 0,
                 uc_stack: StackT { ss_sp: 0x0100_0000, ss_flags: SS_ONSTACK, ss_size: 8192 },
                 uc_sigmask: 0x0000_0000_0000_0202,
-                uc_mcontext: MContext { sp: 0x0003_ff00, pc: 0x0100_0010, fault_address: 8, rv64_regs: 0x3_fe00 },
+                uc_mcontext: MContext { sp: 0x0003_ff00, pc: 0x0100_0010, fault_address: 8, rv64_regs: 0x3_fe00, a64_regs: 0x3_fd00 },
             },
         };
 

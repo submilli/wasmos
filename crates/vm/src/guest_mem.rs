@@ -344,12 +344,17 @@ impl GuestMem for ProcMem<'_> {
 
     /// Drops what the decode cache holds of the range, too (`docs/arch.md` §8.8).
     fn protect_pages(&mut self, addr: u64, len: u64, perm: PagePerm) -> Result<(), Errno> {
-        self.store.data_mut().decode_cache_mut().invalidate(addr, len);
-        self.store.data_mut().tier_mut().invalidate(addr, len);
+        self.store.data_mut().code_mut().invalidate(addr, len);
         let pages = self.pages()?;
-        let (start, len) = page_range(pages, addr, len, self.mem_len())?;
-        set_access(pages, start, len, access_of(perm))?;
-        set_exec(pages, start, len, perm.exec && perm.read)
+        let (start, pages_len) = page_range(pages, addr, len, self.mem_len())?;
+        set_access(pages, start, pages_len, access_of(perm))?;
+        set_exec(pages, start, pages_len, perm.exec && perm.read)?;
+        // In a translated AArch64 process, a jump to these pages now runs what they hold
+        // (`docs/arch.md` §8.16).
+        if perm.exec && perm.read {
+            crate::elf_dyn::cover(&mut self.store, addr, len);
+        }
+        Ok(())
     }
 
     fn check_exec(&self, addr: u64, len: u64) -> Result<u64, Errno> {
@@ -364,8 +369,7 @@ impl GuestMem for ProcMem<'_> {
 
     /// Drops what the decode cache holds of the range, too (`docs/arch.md` §8.8).
     fn discard_pages(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
-        self.store.data_mut().decode_cache_mut().invalidate(addr, len);
-        self.store.data_mut().tier_mut().invalidate(addr, len);
+        self.store.data_mut().code_mut().invalidate(addr, len);
         let pages = self.pages()?;
         let (start, len) = page_range(pages, addr, len, self.mem_len())?;
         discard(pages, start, len)
@@ -381,8 +385,7 @@ impl GuestMem for ProcMem<'_> {
         object_offset: u64,
         perm: PagePerm,
     ) -> Result<(), Errno> {
-        self.store.data_mut().decode_cache_mut().invalidate(addr, len);
-        self.store.data_mut().tier_mut().invalidate(addr, len);
+        self.store.data_mut().code_mut().invalidate(addr, len);
         let pages = self.pages()?;
         let (start, len) = page_range(pages, addr, len, self.mem_len())?;
         let obj_off = usize::try_from(object_offset).map_err(|_| Errno::Einval)?;
@@ -404,8 +407,7 @@ impl GuestMem for ProcMem<'_> {
         object_offset: u64,
         perm: PagePerm,
     ) -> Result<(), Errno> {
-        self.store.data_mut().decode_cache_mut().invalidate(addr, len);
-        self.store.data_mut().tier_mut().invalidate(addr, len);
+        self.store.data_mut().code_mut().invalidate(addr, len);
         let pages = self.pages()?;
         let (start, len) = page_range(pages, addr, len, self.mem_len())?;
         let obj_off = usize::try_from(object_offset).map_err(|_| Errno::Einval)?;
@@ -438,8 +440,7 @@ impl GuestMem for ProcMem<'_> {
     }
 
     fn flush_icache(&mut self, start: u64, end: u64) {
-        self.store.data_mut().decode_cache_mut().clear();
-        self.store.data_mut().tier_mut().flush(start, end);
+        self.store.data_mut().code_mut().flush(start, end);
     }
 }
 

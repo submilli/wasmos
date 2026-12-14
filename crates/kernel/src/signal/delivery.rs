@@ -13,6 +13,7 @@ use super::{
     dequeue_from_pair, disabled_alt_stack, sig_bit,
 };
 use crate::mem::{GuestMem, GuestMemExt};
+use crate::mm::CodeArch;
 use crate::state::KernelState;
 
 const UNBLOCKABLE: u64 = sig_bit(SIGKILL) | sig_bit(SIGSTOP);
@@ -140,7 +141,10 @@ pub fn sys_sigdeliver_mem(
         (None, None, Some(p)) => p.sig_pending.dequeue_unmasked(not_ours),
         (None, None, None) => None,
     };
-    let (pc, rv64_regs) = faulted.map_or((0, 0), |(_, _, f)| (f.pc, f.regs));
+    let (pc, rv64_regs, a64_regs) = faulted.map_or((0, 0, 0), |(_, _, f)| match f.arch {
+        CodeArch::Rv64 => (f.pc, f.regs, 0),
+        CodeArch::Aarch64 => (f.pc, 0, f.regs),
+    });
     let Some((sig, info)) = found else {
         if let Some(saved) = kernel.sig2.suspend_saved.remove(&tid) {
             if let Some(t) = kernel.threads.get_mut(&tid) {
@@ -177,7 +181,7 @@ pub fn sys_sigdeliver_mem(
             uc_link: 0,
             uc_stack,
             uc_sigmask: saved_mask,
-            uc_mcontext: MContext { sp, pc, fault_address: info.si_addr, rv64_regs },
+            uc_mcontext: MContext { sp, pc, fault_address: info.si_addr, rv64_regs, a64_regs },
         },
     };
     if mem.write_struct(frame_addr, &frame).is_err() {

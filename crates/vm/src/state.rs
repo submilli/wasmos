@@ -16,9 +16,8 @@ use wasmos_kernel::budget::{ChargeError, MemoryBudget};
 use wasmos_kernel::dylink::DylinkMetadata;
 use wasmos_kernel::fork_policy::{LoadedModuleForkInfo, ProcessForkInfo};
 use wasmos_kernel::oom::OomDiagnosis;
-use wasmos_rv64::{DecodeCache, Heat};
 
-use crate::rv64_tier::Tier;
+use crate::dyn_code::DynCode;
 use wasmtime::{
     Caller, Func, Global, Instance, Module, ResourceLimiter, Store, Table, Tag, TypedFunc,
 };
@@ -191,14 +190,16 @@ impl ResourceLimiter for StoreBudgetLimiter {
     }
 
     /// With the translating tier, also one for each region and one for what the regions
-    /// share, which has their table (`docs/arch.md` §8.13).
+    /// share, which has their table (`docs/arch.md` §8.13). The tier of each instruction set
+    /// has its own table (§8.16); the regions are counted once, since a process generates
+    /// code of one.
     fn instances(&self) -> usize {
-        let tier = self.limits.regions.saturating_add(usize::from(self.limits.regions > 0));
+        let tier = self.limits.regions.saturating_add(usize::from(self.limits.regions > 0).saturating_mul(2));
         self.limits.instances.saturating_add(tier)
     }
 
     fn tables(&self) -> usize {
-        self.limits.tables.saturating_add(usize::from(self.limits.regions > 0))
+        self.limits.tables.saturating_add(usize::from(self.limits.regions > 0).saturating_mul(2))
     }
 
     fn memories(&self) -> usize {
@@ -219,27 +220,23 @@ pub(crate) struct StoreData {
     /// table every kernel access to that memory is checked against (`docs/arch.md` §6.2). It is
     /// dropped with the `Store`, like the memory itself.
     address_space: Option<Arc<Reservation>>,
-    /// RV64 code of this process, decoded (`docs/arch.md` §8.8). It is the process's, not a
-    /// thread's: its threads share the code and never run at the same time.
-    decode_cache: DecodeCache,
-    /// The regions of that code that were translated, and the counts that decide which are
-    /// (`docs/arch.md` §8.13).
-    tier: Tier,
+    /// What is kept of the code the process generated: decoded instructions and translated
+    /// regions (`docs/arch.md` §8.8, §8.13).
+    code: DynCode,
 }
 
 impl StoreData {
     #[must_use]
     pub(crate) fn new(os: Arc<Os>, pid: i32, current_tid: i32, limiter: StoreBudgetLimiter) -> Self {
         os.note_store_created(limiter.store_id());
-        let tier = Tier::new(limiter.limits());
+        let code = DynCode::new(limiter.limits());
         Self {
-            tier,
+            code,
             os,
             pid,
             current_tid,
             limiter,
             address_space: None,
-            decode_cache: DecodeCache::new(),
         }
     }
 
@@ -253,16 +250,12 @@ impl StoreData {
         self.address_space = Some(reservation);
     }
 
-    pub(crate) fn decode_cache_mut(&mut self) -> &mut DecodeCache {
-        &mut self.decode_cache
+    pub(crate) const fn code(&self) -> &DynCode {
+        &self.code
     }
 
-    pub(crate) const fn tier(&self) -> &Tier {
-        &self.tier
-    }
-
-    pub(crate) fn tier_mut(&mut self) -> &mut Tier {
-        &mut self.tier
+    pub(crate) fn code_mut(&mut self) -> &mut DynCode {
+        &mut self.code
     }
 
     #[must_use]
@@ -300,32 +293,6 @@ impl StoreData {
 pub(crate) fn caller_task(caller: &Caller<'_, StoreData>) -> (Arc<Os>, i32, i32) {
     let data = caller.data();
     (Arc::clone(data.os()), data.pid(), data.current_tid())
-}
-
-/// Runs `f` with the decode cache of the caller's process, which `f` may use while it
-/// borrows the process memory through `caller` too: the cache is taken out of the `Store`
-/// meanwhile and put back afterwards, whatever `f` returns (`docs/arch.md` §8.8), and so are
-/// the counts of what ran (§8.13). Nothing
-/// `f` does may want the cache: `run_cached` calls back into nothing.
-pub(crate) fn with_decode_cache<R>(
-    caller: &mut Caller<'_, StoreData>,
-    f: impl FnOnce(&mut Caller<'_, StoreData>, &mut DecodeCache, &mut Heat) -> R,
-) -> R {
-    let mut cache = std::mem::take(caller.data_mut().decode_cache_mut());
-    let mut heat = std::mem::replace(caller.data_mut().tier_mut().heat_mut(), Heat::new(0));
-    let out = f(caller, &mut cache, &mut heat);
-    *caller.data_mut().decode_cache_mut() = cache;
-    *caller.data_mut().tier_mut().heat_mut() = heat;
-    out
-}
-
-/// The translating tier of the caller's process (`docs/arch.md` §8.13), for `dyncall`.
-pub(crate) fn tier_of<'a>(caller: &'a Caller<'_, StoreData>) -> &'a Tier {
-    caller.data().tier()
-}
-
-pub(crate) fn tier_of_mut<'a>(caller: &'a mut Caller<'_, StoreData>) -> &'a mut Tier {
-    caller.data_mut().tier_mut()
 }
 
 impl Drop for StoreData {

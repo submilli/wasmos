@@ -49,6 +49,18 @@ pub fn fault_base(inst: &Inst) -> Option<Reg> {
     }
 }
 
+/// Whether `inst` reads or writes memory: what can fault in a region of generated code
+/// (`crate::region`), where every one of them is a sync point.
+pub fn accesses(inst: &Inst) -> bool {
+    use Op::*;
+    matches!(
+        inst.op,
+        Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV | Ldxr | Stxr | Ldxp | Stxp | Cas | Casp
+            | Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin | DcZva | SimdLoad
+            | SimdStore
+    )
+}
+
 pub struct Flow {
     /// Registers to store when a signal poll leaves from the start of block `i`.
     dirty_in: Vec<RegSet>,
@@ -125,7 +137,8 @@ impl Node {
     }
 }
 
-fn node(block: &Block, index: &BTreeMap<u64, usize>) -> Node {
+fn node(block: &Block, index: &BTreeMap<u64, usize>, local_edges: Option<(Option<usize>, &[usize])>) -> Node {
+    let every_access = local_edges.is_some();
     let ecall = matches!(block.term, Term::Svc { .. });
     let mut steps = Vec::with_capacity(block.insts.len());
     let mut checked: RegSet = 0;
@@ -137,6 +150,7 @@ fn node(block: &Block, index: &BTreeMap<u64, usize>) -> Node {
             defs = 0;
         }
         let site = match fault_base(inst) {
+            _ if every_access => accesses(inst),
             Some(base) if (NEVER_NULL | checked) & xbit(base) == 0 => {
                 checked |= xbit(base);
                 true
@@ -159,8 +173,24 @@ fn node(block: &Block, index: &BTreeMap<u64, usize>) -> Node {
             edge(taken);
             edge(fall);
         }
+        // In a region a `br` leaves, and nothing dispatches on an address.
+        Term::IndirectJump if local_edges.is_some() => node.leaves = true,
         Term::IndirectJump => {
             node.indirect = true;
+            node.leaves = true;
+        }
+        // In a region a `blr` to the region's head and a `ret` to where one of its calls
+        // returns stay in it (`lower::region`).
+        Term::Call { target: None, .. } if local_edges.is_some() => {
+            if let Some((Some(head), _)) = local_edges {
+                node.succs.push(head);
+            }
+            node.leaves = true;
+        }
+        Term::Ret if local_edges.is_some() => {
+            if let Some((_, returns)) = local_edges {
+                node.succs.extend_from_slice(returns);
+            }
             node.leaves = true;
         }
         Term::Call { .. } | Term::Ret | Term::Trap => node.leaves = true,
@@ -240,11 +270,30 @@ fn choose_syncs(nodes: &[Node], dirty_in: &[RegSet]) -> BTreeSet<u64> {
 }
 
 pub fn analyze(blocks: &[Block]) -> Flow {
+    analyze_with(blocks, None)
+}
+
+/// The analysis for a region of code a program generated (`crate::region`). There the register
+/// file is the interpreter's hart, and a fault has to leave it exactly as the interpreter
+/// would find it, so every load and store is a fault site and every site is a sync point.
+pub fn analyze_region(blocks: &[Block], local_call: Option<u64>, local_returns: &[u64]) -> Flow {
+    analyze_with(blocks, Some((local_call, local_returns)))
+}
+
+fn analyze_with(blocks: &[Block], region_edges: Option<(Option<u64>, &[u64])>) -> Flow {
     let index: BTreeMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
-    let nodes: Vec<Node> = blocks.iter().map(|block| node(block, &index)).collect();
+    let local_indices: Option<(Option<usize>, Vec<usize>)> = region_edges.map(|(call, returns)| {
+        (call.and_then(|c| index.get(&c).copied()), returns.iter().filter_map(|e| index.get(e).copied()).collect())
+    });
+    let local_ref = local_indices.as_ref().map(|(call, rets)| (*call, rets.as_slice()));
+    let nodes: Vec<Node> = blocks.iter().map(|block| node(block, &index, local_ref)).collect();
     let none = BTreeSet::new();
     let (unsynced_in, _) = dirty(&nodes, &none);
-    let syncs = choose_syncs(&nodes, &unsynced_in);
+    let syncs = if region_edges.is_some() {
+        nodes.iter().flat_map(|node| &node.steps).filter(|step| step.site).map(|step| step.pc).collect()
+    } else {
+        choose_syncs(&nodes, &unsynced_in)
+    };
     let (dirty_in, dirty_at_end) = dirty(&nodes, &syncs);
 
     // What each fault site stores, which it reads.

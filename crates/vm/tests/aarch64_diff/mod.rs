@@ -5,8 +5,11 @@
 //! the same state from it.
 
 #[allow(dead_code)]
+pub mod cases;
+#[allow(dead_code)]
 #[path = "../../../aarch64/tests/native_vectors/format.rs"]
 pub mod format;
+#[allow(dead_code)]
 pub mod image;
 #[allow(dead_code)]
 #[path = "../../../aarch64/tests/native_vectors/stategen.rs"]

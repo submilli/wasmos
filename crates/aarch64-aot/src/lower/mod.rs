@@ -29,6 +29,7 @@ mod indirect;
 mod int;
 mod mem;
 mod ops;
+mod region;
 mod signal;
 mod slow;
 mod syscall;
@@ -37,6 +38,8 @@ mod thread;
 
 pub use glue::{enter_function, start_function, unknown_function};
 pub use indirect::{arrive_function, route_function};
+pub use region::region_function;
+pub use slow::on_executor;
 pub use signal::{deliver_function, sigreturn_function};
 pub use slow::state_function;
 pub use thread::{thread_clone_function, thread_start_function, ThreadLayout};
@@ -213,7 +216,8 @@ impl Layout {
 
 pub(crate) struct Lower<'l, 'a, 'f, 'e> {
     cx: &'l mut ForeignCx<'a, 'f, 'e>,
-    prog: &'l Program,
+    /// The executable or object the function is of; `None` for a region of generated code.
+    prog: Option<&'l Program>,
     layout: &'l Layout,
     func: &'l Function,
     /// `x0`..`x30`, one unused, and the stack pointer: indexed by [`Reg`].
@@ -250,6 +254,15 @@ pub(crate) struct Lower<'l, 'a, 'f, 'e> {
     exits: exits::Exits,
     /// In an object: the value of its bias global, read at the function's entry.
     bias: Option<Value>,
+    /// In a region of generated code: the hart its registers are in (`region`).
+    hart: Option<region::Hart>,
+    /// In a region: the address a `blr` tests for and jumps to inside it, and the ones a
+    /// `ret` does (`crate::region::Region`).
+    local_call: Option<u64>,
+    local_returns: Vec<u64>,
+    /// In a region: the source location of the next instruction, which names it in the
+    /// region's address map.
+    region_loc: u32,
 }
 
 /// Builds guest function `index`, or with `twin` its enter-anywhere copy.
@@ -282,7 +295,7 @@ pub fn guest_function(
         blocks.iter().flat_map(|block| &block.insts).any(|(_, inst)| matches!(inst.op, Op::Stxr | Op::Stxp));
     let mut lower = Lower {
         cx,
-        prog,
+        prog: Some(prog),
         layout,
         func,
         xv,
@@ -303,6 +316,10 @@ pub fn guest_function(
         scalars: [None; 32],
         exits: exits::Exits::default(),
         bias: None,
+        hart: None,
+        local_call: None,
+        local_returns: Vec::new(),
+        region_loc: 0,
     };
     lower.entry(index, &blocks, &flow)?;
     for (i, block) in blocks.iter().enumerate() {
@@ -362,6 +379,10 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
     /// Stores the registers in `set` to the register file. Changes nothing the lowering
     /// knows, so it may be done on a cold path.
     fn flush(&mut self, set: RegSet) -> WasmResult<()> {
+        if let Some(hart) = self.hart {
+            self.region_flush(hart, set);
+            return Ok(());
+        }
         for reg in (0..=SP).filter(|&reg| set & xbit(reg) != 0) {
             let value = self.x(reg);
             self.cx.global_set(Layout::x_global(reg), value)?;
@@ -379,6 +400,10 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
 
     /// Loads the registers in `set` from the register file.
     fn reload(&mut self, set: RegSet) -> WasmResult<()> {
+        if let Some(hart) = self.hart {
+            self.region_reload(hart, set);
+            return Ok(());
+        }
         for reg in (0..=SP).filter(|&reg| set & xbit(reg) != 0) {
             let value = self.cx.global_get(Layout::x_global(reg))?;
             self.set_x(reg, value);
@@ -425,6 +450,7 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
             self.polls.push((poll, block.start, flow.dirty_in(index)));
             self.drop_reservation()?;
         }
+        self.region_tick(block.insts.len());
         let dirty = flow.dirty_at_end(index);
         self.dirty = flow.dirty_in(index);
         self.checked = 0;
@@ -433,7 +459,10 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
         let mut insts = block.insts.iter().peekable();
         while let Some(&(pc, inst)) = insts.next() {
             self.at = pc;
-            if !self.twin {
+            let loc = self.region_loc;
+            if self.hart.is_some() {
+                self.region_loc = loc.saturating_add(1);
+            } else if !self.twin {
                 // A twin reports no source locations: its function-level range in the debug
                 // address space is not the original function's.
                 self.cx.set_srcloc(self.layout.srcloc(pc));
@@ -443,6 +472,12 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
                 return self.terminator(pc, &inst, block.term, dirty, flow);
             }
             self.sync = flow.syncs_at(pc);
+            if self.hart.is_some() && flow::accesses(&inst) {
+                // What a fault here is traced back to the instruction by, and the registers
+                // the interpreter needs to run it again (`region`).
+                self.cx.set_srcloc(loc);
+                self.region_sync();
+            }
             self.inst(pc, &inst)?;
             self.dirty |= inst.uses_defs().1;
         }

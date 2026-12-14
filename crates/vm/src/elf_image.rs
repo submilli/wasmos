@@ -63,6 +63,9 @@ pub(crate) struct LinkAbi {
     pub(crate) directory: &'static str,
     pub(crate) arrive: &'static str,
     pub(crate) bias: &'static str,
+    /// The executable's function that delivers a signal, where what runs the code a process
+    /// generates needs one (`elf_dyn`).
+    pub(crate) signal: Option<&'static str>,
     /// The globals of the register file, by index. Global 0 is the kernel block pointer.
     pub(crate) registers: core::ops::Range<u32>,
     pub(crate) register_name: fn(u32) -> String,
@@ -81,6 +84,7 @@ static RISCV64: LinkAbi = {
         directory: link::DIRECTORY,
         arrive: link::ARRIVE,
         bias: link::BIAS,
+        signal: None,
         registers: link::REGISTERS,
         register_name: link::register_name,
         register_kind: |global| if link::is_float(global) { RegisterKind::F64 } else { RegisterKind::I64 },
@@ -98,6 +102,7 @@ static AARCH64: LinkAbi = {
         directory: link::DIRECTORY,
         arrive: link::ARRIVE,
         bias: link::BIAS,
+        signal: Some(link::SIGNAL),
         registers: link::REGISTERS,
         register_name: link::register_name,
         register_kind: |global| if link::is_vector(global) { RegisterKind::V128 } else { RegisterKind::I64 },

@@ -1,5 +1,5 @@
-//! What a process holds of the translating tier for generated RV64 code (`docs/arch.md`
-//! §8.13): the regions that were translated, by the addresses they can be entered at, and the
+//! What a process holds of the translating tier for generated code (`docs/arch.md` §8.13),
+//! RV64 here and AArch64 with `crate::aarch64_tier` (§8.16): the regions that were translated, by the addresses they can be entered at, and the
 //! counts of what the interpreter ran, which decide what is translated next.
 //!
 //! The loop that runs the regions is `dyncall::tier`. This file is the state, which the
@@ -26,7 +26,6 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
-use wasmos_rv64::Heat;
 use wasmos_rv64_aot::region;
 use wasmtime::{Engine, Func, Module, Table};
 
@@ -42,6 +41,54 @@ pub(crate) const TABLE_SLOTS: u32 = 1 << 16;
 
 /// Most translated regions the host keeps for other processes to use.
 const KEPT_MODULES: usize = 16_384;
+
+/// What the tier's state needs of an instruction set: where its interpreter counts, and how
+/// its regions are named in the table.
+pub(crate) trait Isa {
+    /// The interpreter's counts of what it ran.
+    type Heat;
+    /// One less than the source location of a region's first instruction.
+    const SRCLOC_BASE: u32;
+
+    fn heat(threshold: u32) -> Self::Heat;
+    /// The slot of the table of regions that stands for `pc`.
+    fn slot(pc: u64) -> u32;
+    fn translated(heat: &mut Self::Heat, pc: u64);
+    fn cool(heat: &mut Self::Heat, pc: u64);
+    fn clear(heat: &mut Self::Heat);
+    /// The code the program told the interpreter has changed since this was last asked, as
+    /// `[start, end)`, or with `end <= start` any of it. `seen` is the tier's to keep between
+    /// two calls.
+    fn flushed(heat: &mut Self::Heat, seen: &mut u64) -> Option<(u64, u64)>;
+}
+
+/// RV64 code. Its interpreter counts each `fence.i`, which names no range.
+pub(crate) struct Rv64;
+
+impl Isa for Rv64 {
+    type Heat = wasmos_rv64::Heat;
+    const SRCLOC_BASE: u32 = region::SRCLOC_BASE;
+
+    fn heat(threshold: u32) -> Self::Heat {
+        wasmos_rv64::Heat::new(threshold)
+    }
+    fn slot(pc: u64) -> u32 {
+        region::slot(pc, TABLE_SLOTS)
+    }
+    fn translated(heat: &mut Self::Heat, pc: u64) {
+        heat.translated(pc);
+    }
+    fn cool(heat: &mut Self::Heat, pc: u64) {
+        heat.cool(pc);
+    }
+    fn clear(heat: &mut Self::Heat) {
+        heat.clear();
+    }
+    fn flushed(heat: &mut Self::Heat, seen: &mut u64) -> Option<(u64, u64)> {
+        let now = heat.generation();
+        (std::mem::replace(seen, now) != now).then_some((0, 0))
+    }
+}
 
 /// Compiled regions, shared by every process of the host: one that runs the same code at the
 /// same addresses (a `fork` child, another `node`) instantiates the module instead of
@@ -134,9 +181,9 @@ pub(crate) struct TierCounts {
     pub(crate) compile_micros: u64,
 }
 
-pub(crate) struct Tier {
-    heat: Heat,
-    /// The generation of `heat` this has acted on: the interpreter raises it at a `fence.i`.
+pub(crate) struct Tier<I: Isa = Rv64> {
+    heat: I::Heat,
+    /// What [`Isa::flushed`] keeps between two calls.
     seen: u64,
     /// Most regions this process may translate; never refunded.
     limit: usize,
@@ -158,10 +205,10 @@ pub(crate) struct Tier {
     taken: TierCounts,
 }
 
-impl Tier {
+impl<I: Isa> Tier<I> {
     pub(crate) fn new(limits: &StoreResourceLimits) -> Self {
         Self {
-            heat: Heat::new(limits.region_heat),
+            heat: I::heat(limits.region_heat),
             seen: 0,
             limit: limits.regions,
             made: 0,
@@ -206,10 +253,10 @@ impl Tier {
         self.limit = 0;
         self.regions.clear();
         self.by_entry.clear();
-        self.heat.clear();
+        I::clear(&mut self.heat);
     }
 
-    pub(crate) fn heat_mut(&mut self) -> &mut Heat {
+    pub(crate) fn heat_mut(&mut self) -> &mut I::Heat {
         &mut self.heat
     }
 
@@ -234,9 +281,9 @@ impl Tier {
         self.regions.get(index)?.as_ref()
     }
 
-    /// Resolves a trapping `module` + `module_offset` (`srcloc`) back to its guest RV64 `pc`.
+    /// Resolves a trapping `module` + `module_offset` (`srcloc`) back to its guest `pc`.
     pub(crate) fn fault_pc(&self, module: &Module, offset: usize) -> Option<u64> {
-        let base = usize::try_from(region::SRCLOC_BASE).ok()?.saturating_add(1);
+        let base = usize::try_from(I::SRCLOC_BASE).ok()?.saturating_add(1);
         let index = offset.checked_sub(base)?;
         self.regions
             .iter()
@@ -257,7 +304,7 @@ impl Tier {
         }
         let mut slots = Vec::new();
         for (ord, &entry) in region.entries.iter().enumerate() {
-            let slot = region::slot(entry, TABLE_SLOTS);
+            let slot = I::slot(entry);
             if let Some(held) = self.owners.get_mut(usize::try_from(slot).unwrap_or(usize::MAX)) {
                 if (*held == 0 || ord == 0) && *held != owner {
                     *held = owner;
@@ -272,7 +319,7 @@ impl Tier {
     /// collision) into `REGIONS_TABLE` so future transitions stay in compiled code.
     pub(crate) fn promote_entry(&mut self, index: usize, pc: u64) -> Option<u32> {
         let owner = u32::try_from(index).ok()?.checked_add(1)?;
-        let slot = region::slot(pc, TABLE_SLOTS);
+        let slot = I::slot(pc);
         let held = self.owners.get_mut(usize::try_from(slot).ok()?)?;
         if *held == owner {
             return None;
@@ -286,7 +333,7 @@ impl Tier {
         let Some(Some(region)) = self.regions.get(index) else { return };
         let owner = u32::try_from(index).map_or(0, |index| index.saturating_add(1));
         for &entry in &region.entries {
-            let slot = region::slot(entry, TABLE_SLOTS);
+            let slot = I::slot(entry);
             if let Some(held) = self.owners.get_mut(usize::try_from(slot).unwrap_or(usize::MAX)) {
                 if *held == owner && owner != 0 {
                     *held = 0;
@@ -296,12 +343,11 @@ impl Tier {
         }
     }
 
-    /// The slots to give back to the miss function now, if any. The interpreter's `fence.i`
-    /// is acted on here: it could only count it.
+    /// The slots to give back to the miss function now, if any. What the interpreter was told
+    /// about changed code (`fence.i`, `ic ivau`) is acted on here: it could only note it.
     pub(crate) fn take_unlink(&mut self) -> Option<Unlink> {
-        if self.heat.generation() != self.seen {
-            self.seen = self.heat.generation();
-            self.flush(0, 0);
+        if let Some((start, end)) = I::flushed(&mut self.heat, &mut self.seen) {
+            self.flush(start, end);
         }
         if !self.unlink_all && self.unlink.is_empty() {
             return None;
@@ -323,7 +369,7 @@ impl Tier {
         }
         for &entry in &region.entries {
             self.by_entry.entry(entry).or_insert(index);
-            self.heat.translated(entry);
+            I::translated(&mut self.heat, entry);
         }
         self.regions.push(Some(region));
         self.made = self.made.saturating_add(1);
@@ -338,7 +384,7 @@ impl Tier {
         for entry in region.entries {
             if self.by_entry.get(&entry) == Some(&index) {
                 self.by_entry.remove(&entry);
-                self.heat.cool(entry);
+                I::cool(&mut self.heat, entry);
             }
         }
         self.counts.dropped = self.counts.dropped.saturating_add(1);

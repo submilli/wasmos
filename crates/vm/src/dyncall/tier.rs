@@ -28,7 +28,8 @@ use crate::fault::HostTrap;
 use crate::os::Os;
 use crate::rv64_tier::{Links, REGION_INSTS, Region, TABLE_SLOTS};
 use crate::process_vm::instantiate_from_host;
-use crate::state::{StoreData, tier_of, tier_of_mut, with_decode_cache};
+use crate::dyn_code::{tier_of, tier_of_mut, with_decode_cache};
+use crate::state::StoreData;
 
 /// Why [`run_code`] returned.
 pub(super) enum Stop {

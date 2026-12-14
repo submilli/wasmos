@@ -305,7 +305,8 @@ fn ci_workflow_runs_workspace_and_wpkg_all_targets_tests() {
     // The workspace tests cover linux-x86_64 and darwin-arm64. Translated RISC-V code is
     // compiled differently on every host, so the other release hosts run its tests too.
     for needed in ["ubuntu-24.04-arm", "windows-latest", "cargo test -p wasmos-rv64 -p wasmos-rv64-aot", "cargo test -p wasmos-vm --test rv64_elf", "--test rv64_riscv_tests",
-        "cargo test -p wasmos-aarch64 -p wasmos-aarch64-aot", "cargo test -p wasmos-vm --test aarch64_elf --test aarch64_dynamic"] {
+        "cargo test -p wasmos-aarch64 -p wasmos-aarch64-aot", "cargo test -p wasmos-vm --test aarch64_elf --test aarch64_dynamic",
+        "--test a64_dyncall_calls", "--test a64_tier", "--test a64_differential", "--test aarch64_generated"] {
         assert!(ci_yml.contains(needed), "CI must run the translated executables' tests on every release host (`{needed}`)");
     }
 }
@@ -408,34 +409,36 @@ fn os_object_owns_kernel_lock_and_store_data_is_minimal_and_vm_private() {
     );
 
     // 3. `StoreData` must contain ONLY `(os, pid, current_tid, limiter)` (`docs/arch.md` §3.2),
-    //    and what belongs to the process memory: its reservation, its decoded RV64 code and
-    //    the regions of that code that were translated.
-    let state_rs = fs::read_to_string(root.join("crates/vm/src/state.rs"))
-        .unwrap_or_else(|e| panic!("read crates/vm/src/state.rs: {e}"));
-    let (_, after_hdr) = state_rs
-        .split_once("pub(crate) struct StoreData {")
-        .unwrap_or_else(|| panic!("missing `pub(crate) struct StoreData` in crates/vm/src/state.rs"));
-    let (body, _) = after_hdr
-        .split_once('}')
-        .unwrap_or_else(|| panic!("unterminated `struct StoreData`"));
-    let field_names: Vec<&str> = body
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("//"))
-        .map(|l| {
-            let before_colon = l.split(':').next().unwrap_or("").trim();
-            before_colon.rsplit_once(' ').map_or(before_colon, |(_, n)| n)
-        })
-        .collect();
+    //    and what belongs to the process memory: its reservation, and in `DynCode` the code
+    //    the process generated, decoded and translated, for each instruction set.
+    let fields_of = |file: &str, header: &str| -> Vec<String> {
+        let text = fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("read {file}: {e}"));
+        let (_, after_hdr) = text.split_once(header).unwrap_or_else(|| panic!("missing `{header}` in {file}"));
+        let (body, _) = after_hdr.split_once("\n}").unwrap_or_else(|| panic!("unterminated `{header}`"));
+        body.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .map(|l| {
+                let before_colon = l.split(':').next().unwrap_or("").trim();
+                before_colon.rsplit_once(' ').map_or(before_colon, |(_, n)| n).to_string()
+            })
+            .collect()
+    };
     assert_eq!(
-        field_names,
-        vec!["os", "pid", "current_tid", "limiter", "address_space", "decode_cache", "tier"],
-        "StoreData is `(os, pid, current_tid, limiter)` plus the reservation behind the process memory, whose permission table every kernel access asks (M3-04), the RV64 decode cache of that memory (M4-12) and the translated regions of its code, which are instances of this Store (M4-16): no kernel state"
+        fields_of("crates/vm/src/state.rs", "pub(crate) struct StoreData {"),
+        ["os", "pid", "current_tid", "limiter", "address_space", "code"],
+        "StoreData is `(os, pid, current_tid, limiter)` plus the reservation behind the process memory, whose permission table every kernel access asks (M3-04), and the code in that memory that the process generated (`DynCode`): no kernel state"
+    );
+    assert_eq!(
+        fields_of("crates/vm/src/dyn_code.rs", "pub(crate) struct DynCode {"),
+        ["rv64_cache", "rv64_tier", "a64_cache", "a64_tier", "elf"],
+        "DynCode is, for RV64 and for AArch64 code, the decode cache of the process memory (M4-12) and the translated regions of its code, which are instances of the process's Store (M4-16), and what a translated AArch64 process enters generated code through (`docs/arch.md` §8.16): no kernel state"
     );
 
     // 4. Legacy `StoreState` and `data_and_store_mut` must not exist anywhere, and nothing
     //    outside `wasmos-vm`'s store/caller glue may read `Store::data` or `Caller::data`.
     let allowed_store_data_readers: BTreeSet<&str> = BTreeSet::from([
+        "crates/vm/src/dyn_code.rs",
         "crates/vm/src/guest_mem.rs",
         "crates/vm/src/linker.rs",
         "crates/vm/src/memory.rs",

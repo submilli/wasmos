@@ -190,6 +190,7 @@ pub fn fuzz_a64_execute(data: &[u8]) {
                 }
             }
             Event::Brk => check(cpu == before && machine == memory, "a brk changed something"),
+            Event::Hot => check(false, "run reported a hot block"),
             Event::Fault(fault) => {
                 check(cpu.pc() == before.pc() && cpu.instret() == before.instret(), "a fault moved the thread");
                 check(members(&cpu) == members(&before), "a faulting instruction changed a register");

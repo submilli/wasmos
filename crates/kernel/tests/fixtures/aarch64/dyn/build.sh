@@ -15,5 +15,7 @@ zig cc $FLAGS -shared -fPIC -Wl,-soname,plugin.so -o "$work/plugin.so" plugin.c 
 zig cc $FLAGS -fPIE -pie -rdynamic -o dynamic.elf dynamic.c "$work/libgreet.so"
 # And at the address the linker chose, with copy relocations for the library's data.
 zig cc $FLAGS -fno-pie -no-pie -rdynamic -o dynamicfixed.elf dynamic.c "$work/libgreet.so"
+# A program that generates code and runs it (`docs/arch.md` section 8.16).
+zig cc $FLAGS -fPIE -pie -dynamic -o jit.elf jit.c
 cp "$work/libgreet.so" libgreet.elf
 cp "$work/plugin.so" plugin.elf

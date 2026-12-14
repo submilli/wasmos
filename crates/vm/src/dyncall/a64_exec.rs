@@ -8,12 +8,17 @@
 //! the executor of `wasmos_aarch64`, over the process memory with its permissions, and
 //! returns what it wrote to the general register its `Rd` field names.
 //!
+//! `ic ivau` is the one instruction that is not executed: translated code passes the address
+//! in its register as `x1`, and what the host translated from code the process generated in
+//! that cache line is dropped (`docs/arch.md` §8.16).
+//!
 //! Only the SIMD registers the decoder says the instruction reads are taken from the page,
 //! and only the ones it writes are put back, which is what the caller stored and loads.
 
 #![forbid(unsafe_code)]
 
-use wasmos_aarch64::decode::{decode_word, vbit, xbit};
+use wasmos_aarch64::decode::sysreg::ICACHE_LINE;
+use wasmos_aarch64::decode::{Op, decode_word, vbit, xbit};
 use wasmos_aarch64::{Cpu, Event, Fault};
 use wasmos_kernel::mem::GuestMem;
 use wasmos_kernel::signal::{SIGILL, SIGSEGV};
@@ -21,6 +26,7 @@ use wasmtime::{Caller, Func, Store};
 
 use super::bus::GuestBus;
 use super::proc_mem;
+use crate::dyn_code::with_code;
 use crate::fault::HostTrap;
 use crate::state::{StoreData, caller_task};
 
@@ -38,6 +44,11 @@ fn exec(mut caller: Caller<'_, StoreData>, state: i64, word: i32, x1: i64, x2: i
     let state = state.cast_unsigned();
     let word = word.cast_unsigned();
     let inst = decode_word(word);
+    if inst.op == Op::IcIvau {
+        let line = x1.cast_unsigned() & !(ICACHE_LINE.wrapping_sub(1));
+        with_code(&mut caller, |code| code.line_changed(line, line.saturating_add(ICACHE_LINE)));
+        return Ok(0);
+    }
     let (uses, defs) = inst.uses_defs();
     let slot = |reg: u8| state.wrapping_add(u64::from(reg).wrapping_mul(16));
     let refused = |verb: &str| fault(SIGSEGV, Some(state), format!("SIMD registers at {state:#x}: {verb} refused"));

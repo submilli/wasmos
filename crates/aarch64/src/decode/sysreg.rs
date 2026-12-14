@@ -31,6 +31,9 @@ impl SysReg {
 /// reservation granule are 4, in words). `IDC` and `DIC` are clear, so a program that writes code
 /// says so with `ic ivau`, which is how translated regions learn of it.
 pub const CTR_VALUE: u64 = 0x0000_0000_8444_c004;
+/// Bytes one `ic ivau` says have changed: the instruction cache line of [`CTR_VALUE`].
+pub const ICACHE_LINE: u64 = 64;
+const _: () = assert!(ICACHE_LINE == 4 << (CTR_VALUE & 0xf));
 /// `DCZID_EL0`: `dc zva` is allowed and zeroes 64 bytes (16 words).
 pub const DCZID_VALUE: u64 = 4;
 /// Bytes one `dc zva` zeroes.

@@ -24,6 +24,8 @@ pub(crate) mod load;
 
 use std::collections::BTreeMap;
 
+use crate::dyn_code::{elf_of, with_code};
+use crate::elf_dyn::ElfDynamic;
 use crate::elf_image::{DIRECTORY_SHIFT, ElfArch, LinkAbi, RegisterKind};
 use wasmtime::{Func, Global, Instance, Linker, Memory, Module, Ref, Store, Table, Val};
 
@@ -52,6 +54,8 @@ pub(crate) struct ElfLinkSnapshot {
     arch: ElfArch,
     exe_code: Vec<(u64, u64)>,
     objects: Vec<BoundObject>,
+    /// The slots of the directory where the process may have code it generated (`elf_dyn`).
+    generated: Vec<u64>,
 }
 
 pub(crate) struct ElfLink {
@@ -118,9 +122,23 @@ impl ElfLink {
             starting: None,
             spare_vstate: Vec::new(),
         };
+        linked.runs_generated_code(store);
         let arrive = linked.arrive_of(store, exe)?;
         linked.fill(store, &linked.exe_code.clone(), Some(arrive))?;
         Ok(linked)
+    }
+
+    /// Gives the process what runs code it generates at run time, where the instruction set
+    /// has it: executable pages that are no module's code then run what they hold
+    /// (`docs/arch.md` §8.16).
+    fn runs_generated_code(&self, store: &mut Store<StoreData>) {
+        let signal = self.abi.signal.and_then(|name| self.exe.get_func(&mut *store, &self.export_name(name)));
+        if let Some(signal) = signal {
+            let enter = crate::dyncall::bind_a64_elf(store);
+            let registers = self.registers.clone().into();
+            let elf = ElfDynamic::new(self.directory, enter, signal, registers);
+            with_code(store, |code| code.set_elf(elf));
+        }
     }
 
     fn export_name(&self, name: &str) -> String {
@@ -150,6 +168,7 @@ impl ElfLink {
             for slot in first..=last {
                 self.directory.set(&mut *store, slot, Ref::Func(entry)).map_err(classify_resource_error)?;
             }
+            crate::elf_dyn::release(store, first, last);
         }
         Ok(())
     }
@@ -201,8 +220,14 @@ impl ElfLink {
         Ok(())
     }
 
-    pub(crate) fn snapshot(&self) -> ElfLinkSnapshot {
-        ElfLinkSnapshot { arch: self.arch, exe_code: self.exe_code.clone(), objects: self.objects.clone() }
+    pub(crate) fn snapshot(&self, store: &Store<StoreData>) -> ElfLinkSnapshot {
+        let generated = elf_of(store).map(|elf| elf.slots().iter().copied().collect());
+        ElfLinkSnapshot {
+            arch: self.arch,
+            exe_code: self.exe_code.clone(),
+            objects: self.objects.clone(),
+            generated: generated.unwrap_or_default(),
+        }
     }
 
     /// The parent's bindings, made again over `exe`, the child's instance of the executable.
@@ -218,6 +243,7 @@ impl ElfLink {
         for object in &snapshot.objects {
             linked.bind(linker, store, memory, object.clone()).await?;
         }
+        crate::elf_dyn::cover_slots(store, snapshot.generated.iter().copied());
         Ok(linked)
     }
 

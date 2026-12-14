@@ -8,6 +8,9 @@
 //! - [`run`] executes. It is a resumable state machine: it executes instructions on a
 //!   [`Cpu`] against a [`Bus`] until something its caller has to deal with happens, returns
 //!   that [`Event`], and can be called again. It never calls back into anything.
+//!   [`run_cached`] is the same with a [`DecodeCache`], and [`run_profiled`] also counts in a
+//!   [`Heat`] where the time goes, for the tier that translates hot code
+//!   (`docs/arch.md` §8.16).
 //! - [`simd`] is the Advanced SIMD unit. Translated code executes the SIMD instructions it
 //!   does not compile itself with it too, so the two ways of running them cannot differ.
 //! - [`fp`] is the floating-point model both follow.
@@ -24,5 +27,5 @@ mod interp;
 pub mod simd;
 
 pub use bus::{Bus, BusFault};
-pub use cpu::Cpu;
-pub use interp::{run, step, Event, Fault};
+pub use cpu::{Cpu, HartLayout};
+pub use interp::{run, run_cached, run_profiled, step, DecodeCache, Event, Fault, Heat};

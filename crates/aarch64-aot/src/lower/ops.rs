@@ -37,9 +37,9 @@ impl Lower<'_, '_, '_, '_> {
             Rbit | Rev16 | Rev32 | Rev | Clz | Cls => self.one_source(inst),
             Csel | Csinc | Csinv | Csneg => self.conditional_select(inst),
             Ccmn | Ccmp => self.conditional_compare(inst),
-            // Translated code does not change, and a thread is alone between two instructions:
-            // nothing to order or flush.
-            Nop | IcIvau => {}
+            // A thread is alone between two instructions: nothing to order.
+            Nop => {}
+            IcIvau => self.invalidate_line(inst)?,
             Clrex => self.drop_reservation()?,
             Mrs | Msr => self.system_register(inst)?,
             DcZva => self.zero_block(inst)?,

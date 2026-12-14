@@ -116,6 +116,14 @@ pub const RLIMIT_RTTIME: i32 = 15;
 // `prctl(2)` options (`linux/prctl.h`)
 pub const PR_SET_CHILD_SUBREAPER: i32 = 36;
 pub const PR_GET_CHILD_SUBREAPER: i32 = 37;
+/// WasmOS only (`docs/abi.md` §12.9): which instruction set the code is that the process
+/// writes into executable memory. `arg2` is an ELF machine number, [`EM_RISCV`] or
+/// [`EM_AARCH64`].
+pub const PR_SET_DYNCODE_ARCH: i32 = 0x534d_4c01;
+/// Returns the machine number [`PR_SET_DYNCODE_ARCH`] last set, or [`EM_RISCV`].
+pub const PR_GET_DYNCODE_ARCH: i32 = 0x534d_4c02;
+pub const EM_AARCH64: u64 = 183;
+pub const EM_RISCV: u64 = 243;
 
 // `clone(2)` flags (`linux/sched.h`)
 pub const CLONE_VM: u64 = 0x0000_0100;

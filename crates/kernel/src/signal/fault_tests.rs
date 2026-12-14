@@ -48,6 +48,20 @@ fn a_fault_frame_carries_the_pc_the_address_and_the_register_block() {
 }
 
 #[test]
+fn a_fault_of_aarch64_code_names_its_registers_in_their_own_field() {
+    use crate::mm::CodeArch;
+    use crate::signal::FaultContext;
+
+    let mut k = kernel_with_handlers(&[SIGSEGV]);
+    let mut mem = VecGuestMem::new(0x5_0000);
+    let context = FaultContext { sig: SIGSEGV, pc: PC, regs: REGS, arch: CodeArch::Aarch64 };
+    assert!(k.raise_code_fault(1, 1, context, ADDR));
+    let mcontext = deliver(&mut k, &mut mem).uc.uc_mcontext;
+    assert_eq!((mcontext.pc, mcontext.fault_address), (PC, ADDR));
+    assert_eq!((mcontext.rv64_regs, mcontext.a64_regs), (0, REGS));
+}
+
+#[test]
 fn a_fault_goes_before_a_lower_numbered_signal_which_gets_no_context() {
     let mut k = kernel_with_handlers(&[SIGUSR1, SIGSEGV]);
     let mut mem = VecGuestMem::new(0x5_0000);

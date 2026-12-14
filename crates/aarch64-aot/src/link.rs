@@ -12,6 +12,10 @@ pub const MODULE: &str = "a64";
 pub const DIRECTORY: &str = "directory";
 /// `(pc) -> pc`: continues in the module's function that contains `pc`.
 pub const ARRIVE: &str = "arrive";
+/// `(pc) -> pc`, of the executable: starts the handler of a signal that is waiting, with the
+/// registers and `pc` in its frame, and returns the handler's address; `pc` if none is. What
+/// runs code the process generated calls it for that code (`docs/arch.md` §8.16).
+pub const SIGNAL: &str = "signal";
 /// The address a signal handler returns to.
 pub const SIGRETURN: &str = "sigreturn";
 /// Where an object is loaded, less the address it was translated for.
@@ -26,6 +30,23 @@ pub const PC: u32 = Layout::PC;
 pub const VSTATE: u32 = Layout::VSTATE;
 /// The address of a reservation, which is -1 when there is none.
 pub const RESERVED_ADDR: u32 = Layout::RESERVED_ADDR;
+/// The condition flags, as `NZCV` has them, and the other registers of a thread.
+pub const NZCV: u32 = Layout::NZCV;
+pub const FPCR: u32 = Layout::FPCR;
+pub const FPSR: u32 = Layout::FPSR;
+pub const TPIDR: u32 = Layout::TPIDR;
+
+/// The global of general register `x<reg>`, for `reg` below 31.
+#[must_use]
+pub const fn x(reg: u8) -> u32 {
+    Layout::x_global(reg)
+}
+
+/// The global of SIMD register `v<reg>`.
+#[must_use]
+pub const fn v(reg: u8) -> u32 {
+    Layout::v_global(reg)
+}
 
 /// The name of register-file global `index`, without the `a64.` prefix.
 #[must_use]

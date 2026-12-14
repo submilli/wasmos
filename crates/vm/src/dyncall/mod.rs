@@ -26,14 +26,20 @@
 //! goes back to the caller of the code ([`callout`]), the frame is no longer counted
 //! ([`call`]), and the hart is dropped. The same holds for a signal handler that leaves
 //! through `siglongjmp` ([`signals`]).
+//!
+//! A process says with `prctl` which instruction set the code it generates is in
+//! (`docs/abi.md` §12.9). The gate import itself is [`gate`], which hands a call into AArch64
+//! code to [`a64`]: this file and its neighbours again, for that instruction set.
 
 #![forbid(unsafe_code)]
 
+mod a64;
 mod a64_exec;
 mod bridge;
 mod bus;
 mod callout;
 mod fork;
+mod gate;
 mod record;
 mod signals;
 mod tier;
@@ -45,7 +51,12 @@ use wasmos_kernel::dyncall_counts::DyncallCounts;
 use wasmos_kernel::mem::GuestMem;
 use wasmos_kernel::signal::{SIGBUS, SIGILL, SIGSEGV, SIGTRAP};
 use wasmos_rv64::{Cpu, Event, Fault};
-use wasmtime::{Caller, Func, FuncType, Store, Table, Val, ValType};
+use wasmtime::{Caller, FuncType, Table, Val, ValType};
+
+pub(crate) use self::a64::bind_elf as bind_a64_elf;
+pub(crate) use self::a64_exec::bind as bind_a64_exec;
+pub(crate) use self::gate::bind;
+pub(crate) use self::vector::bind as bind_vector;
 
 use self::bridge::{SP, Scalar, Signature};
 #[cfg(not(test))]
@@ -57,10 +68,9 @@ use self::record::Pending;
 use crate::epoch::HostYieldOutcome;
 use crate::fault::HostTrap;
 use crate::guest_mem::ProcMem;
-use crate::linker::{host_yield_if_expired, lock_caller_kernel};
+use crate::linker::host_yield_if_expired;
 use crate::os::Os;
-use crate::process_vm::MAX_HOST_TO_WASM_ENTRY_DEPTH;
-use crate::state::{StoreData, caller_task, tier_of_mut};
+use crate::state::StoreData;
 
 /// Instructions the interpreter runs before this file looks at the time slice again. Small
 /// enough that a slice ends on time, large enough that looking costs nothing.
@@ -101,36 +111,6 @@ fn scalars(ty: &FuncType) -> Option<(Vec<Scalar>, Option<Scalar>)> {
         (Some(_), Some(_)) => return None,
     };
     Some((params, result))
-}
-
-/// The signature a gate import of type `ty` bridges: its parameters without the target, which
-/// is the last one, and its result. `None` if the bridge cannot carry it.
-fn signature_of(ty: &FuncType) -> Option<Signature> {
-    let (mut params, result) = scalars(ty)?;
-    if params.pop()? != Scalar::I64 {
-        return None;
-    }
-    Some(Signature::new(&params, result))
-}
-
-/// The function a `submilli.dyncall_<sig>` import of type `ty` resolves to. The type decides
-/// the bridge, not the name. An import whose type has no bridge ends the process with
-/// `SIGILL` when called; `postlink` writes no such import.
-///
-/// `table` is the function table RV64 code called through this import calls out to. A module
-/// that imports its table is bound with it; `None` is the table the calling module exports.
-pub(crate) use self::a64_exec::bind as bind_a64_exec;
-pub(crate) use self::vector::bind as bind_vector;
-
-pub(crate) fn bind(store: &mut Store<StoreData>, ty: FuncType, table: Option<Table>) -> Func {
-    match signature_of(&ty) {
-        Some(sig) => Func::new(store, ty, move |mut caller, args, results| {
-            call(&mut caller, &sig, table, args, results)
-        }),
-        None => Func::new(store, ty, |_caller, _args, _results| {
-            Err(HostTrap::FaultSignal(SIGILL).into())
-        }),
-    }
 }
 
 /// The bits of a WebAssembly value, in the low end of a `u64`.
@@ -320,91 +300,11 @@ fn enter(
     interpret(caller, os, task, table, cpu, None, counts)
 }
 
-/// One call through a gate: `args` are the callee's arguments followed by the target.
-fn call(
-    caller: &mut Caller<'_, StoreData>,
-    sig: &Signature,
-    table: Option<Table>,
-    args: &[Val],
-    results: &mut [Val],
-) -> wasmtime::Result<()> {
-    let (os, pid, tid) = caller_task(caller);
-    let Some((target, args)) = args.split_last() else {
-        return Err(HostTrap::KernelBug("a gate import was called without a target".to_string()).into());
-    };
-    if pid <= 0 || args.len() != sig.param_count() {
-        return Err(HostTrap::FaultSignal(SIGILL).into());
-    }
-    let args: Vec<u64> = args.iter().map(bits_of).collect();
-
-    // The kernel knows how many interpreter frames a thread has: `fork` asks (`docs/arch.md`
-    // §8.7), and their number is bounded like every nesting of host frames (§3.6).
-    let (depth, kb) = {
-        let mut kernel = lock_caller_kernel(&os)?;
-        let depth = kernel
-            .enter_dyncall_frame(tid)
-            .map_err(|e| HostTrap::KernelBug(format!("dynamic call on unknown thread {tid}: {e:?}")))?;
-        (depth, kernel.threads.get(&tid).map_or(0, |thread| thread.kb_addr))
-    };
-    let task = Task { pid, tid, kb };
-    let mut counts = DyncallCounts::default();
-    let outcome = if usize::try_from(depth).is_ok_and(|d| d <= MAX_HOST_TO_WASM_ENTRY_DEPTH) {
-        enter(caller, &os, task, sig, table, &args, bits_of(target), &mut counts)
-    } else {
-        Err(fault(SIGSEGV, None, format!("{depth} nested calls into RV64 code")).into())
-    };
-    // On every way out, a thread that unwinds included: it has no interpreter frame until it
-    // comes back in. What the code did is added to its process here, under the lock this takes
-    // anyway (`/proc/<pid>/dyncall`, `docs/abi.md` §12.7).
-    let tier = tier_of_mut(caller).take_counts();
-    counts.regions = tier.compiled.saturating_add(tier.shared);
-    counts.translate_us = tier.compile_micros;
-    let _ = lock_caller_kernel(&os)?.leave_dyncall_frame(pid, tid, &counts);
-
-    // The caller of an unwinding thread does not look at the result, which is zero.
-    let cpu = outcome?;
-    if let (Some(slot), Some(scalar)) = (results.first_mut(), sig.result()) {
-        let bits = cpu.as_ref().and_then(|cpu| sig.leave(cpu)).unwrap_or(0);
-        *slot = val_of(scalar, bits);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use wasmtime::Engine;
 
     use super::*;
-
-    fn bridged(params: &[ValType], results: &[ValType]) -> Option<Signature> {
-        let ty = FuncType::new(&Engine::default(), params.iter().cloned(), results.iter().cloned());
-        signature_of(&ty)
-    }
-
-    #[test]
-    fn a_gate_import_bridges_its_type_without_the_target() {
-        use ValType::{F32, F64, I32, I64};
-        assert_eq!(bridged(&[I64], &[]), Some(Signature::new(&[], None)));
-        assert_eq!(
-            bridged(&[I64, I64, I32, I64], &[I32]),
-            Some(Signature::new(&[Scalar::I64, Scalar::I64, Scalar::I32], Some(Scalar::I32)))
-        );
-        assert_eq!(
-            bridged(&[F32, F64, I64], &[F64]),
-            Some(Signature::new(&[Scalar::F32, Scalar::F64], Some(Scalar::F64)))
-        );
-    }
-
-    #[test]
-    fn a_type_the_bridge_cannot_carry_has_no_signature() {
-        use ValType::{I32, I64, V128};
-        assert_eq!(bridged(&[], &[]), None, "no target");
-        assert_eq!(bridged(&[I64, I32], &[]), None, "the target is not an i64");
-        assert_eq!(bridged(&[V128, I64], &[]), None);
-        assert_eq!(bridged(&[ValType::EXTERNREF, I64], &[]), None);
-        assert_eq!(bridged(&[I64], &[V128]), None);
-        assert_eq!(bridged(&[I64], &[I64, I64]), None, "two results");
-    }
 
     #[test]
     fn each_way_of_stopping_has_its_signal() {

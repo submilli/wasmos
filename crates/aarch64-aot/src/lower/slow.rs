@@ -16,7 +16,7 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64, I8X16};
 use cranelift_codegen::ir::{InstBuilder, Value};
-use wasmtime_environ::WasmResult;
+use wasmtime_environ::{WasmError, WasmResult};
 use wasmtime_internal_cranelift::ForeignCx;
 
 use super::glue::call_import;
@@ -59,6 +59,14 @@ pub fn state_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRe
     Ok(())
 }
 
+/// Whether translated code runs `inst` on the reference executor ([`Lower::execute`]). A
+/// region of generated code has no executor to call and does not contain such an
+/// instruction: the interpreter runs it (`crate::region::translates`).
+pub fn on_executor(inst: &Inst) -> bool {
+    matches!(inst.op, Op::Crc32 | Op::Crc32c | Op::SimdV | Op::SimdFromX | Op::SimdToX | Op::SimdLoad | Op::SimdStore)
+        || super::fp::rare(inst)
+}
+
 impl Lower<'_, '_, '_, '_> {
     /// The address of the thread's page for SIMD registers, mapped on first use.
     fn state(&mut self) -> WasmResult<Value> {
@@ -80,8 +88,28 @@ impl Lower<'_, '_, '_, '_> {
         Ok(state)
     }
 
+    /// `ic ivau`: the code in the cache line at the register's address changed. Translated
+    /// code does not change, but what the process generated and the host translated from that
+    /// line does (`docs/arch.md` §8.16), so the host is told, with the same call and no page
+    /// of SIMD registers.
+    pub(super) fn invalidate_line(&mut self, inst: &Inst) -> WasmResult<()> {
+        if self.hart.is_some() {
+            return Err(WasmError::Unsupported("ic ivau in a region of generated code".to_string()));
+        }
+        let addr = self.x(inst.rd);
+        let zero = self.iconst(0);
+        let word = self.cx.builder.ins().iconst(I32, i64::from(inst.word as i32));
+        if self.cx.call(self.layout.exec_func, &[zero, word, addr, zero])?.is_none() {
+            self.after_trap();
+        }
+        Ok(())
+    }
+
     /// Runs `inst` on the reference executor.
     pub(super) fn execute(&mut self, inst: &Inst) -> WasmResult<()> {
+        if self.hart.is_some() {
+            return Err(WasmError::Unsupported(format!("{:?} in a region of generated code", inst.op)));
+        }
         let (uses, defs) = inst.uses_defs();
         let base = flow::fault_base(inst);
         if let Some(base) = base {

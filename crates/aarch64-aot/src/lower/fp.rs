@@ -23,6 +23,18 @@ fn lanes() -> MemFlagsData {
     MemFlagsData::new().with_endianness(Endianness::Little)
 }
 
+/// Whether the reference executor runs the scalar floating-point instruction `inst`: half
+/// precision, fixed point and rounding to nearest with ties away are rare.
+pub(super) fn rare(inst: &Inst) -> bool {
+    match inst.op {
+        Op::Fcvt => inst.size == 1 || inst.flags == 1,
+        Op::Frint => Rounding::of(inst.flags) == Rounding::Away,
+        Op::Scvtf | Op::Ucvtf => inst.amount != 0,
+        Op::Fcvts | Op::Fcvtu => inst.amount != 0 || Rounding::of(inst.flags) == Rounding::Away,
+        _ => false,
+    }
+}
+
 impl Lower<'_, '_, '_, '_> {
     /// The low bits of SIMD register `reg` as a scalar of type `ty`, `F32` or `F64`.
     pub(super) fn scalar(&mut self, reg: u8, ty: Type) -> Value {
@@ -117,16 +129,7 @@ impl Lower<'_, '_, '_, '_> {
     pub(super) fn float(&mut self, inst: &Inst) -> WasmResult<()> {
         let ty = if inst.size == 2 { F32 } else { F64 };
         let int = if inst.sf { I64 } else { I32 };
-        // Half precision, fixed point and rounding to nearest with ties away are rare: the
-        // reference executor runs them.
-        let rare = match inst.op {
-            Op::Fcvt => inst.size == 1 || inst.flags == 1,
-            Op::Frint => Rounding::of(inst.flags) == Rounding::Away,
-            Op::Scvtf | Op::Ucvtf => inst.amount != 0,
-            Op::Fcvts | Op::Fcvtu => inst.amount != 0 || Rounding::of(inst.flags) == Rounding::Away,
-            _ => false,
-        };
-        if rare {
+        if rare(inst) {
             return self.execute(inst);
         }
         let value = match inst.op {

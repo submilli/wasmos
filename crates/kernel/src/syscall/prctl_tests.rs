@@ -64,3 +64,27 @@ fn other_options_keep_succeeding_without_effect() {
     }
     assert_eq!(get(&mut h), Some(0));
 }
+
+#[test]
+fn the_instruction_set_of_generated_code_is_rv64_until_set() {
+    use wasmos_abi::linux::{EM_AARCH64, EM_RISCV, PR_GET_DYNCODE_ARCH, PR_SET_DYNCODE_ARCH};
+
+    use crate::mm::CodeArch;
+
+    let mut h = SyscallHarness::new();
+    let machine = |value: u64| SyscallOutcome::ok(i64::try_from(value).unwrap_or(0));
+    assert_eq!(prctl(&mut h, PR_GET_DYNCODE_ARCH, 0), machine(EM_RISCV));
+    assert_eq!(prctl(&mut h, PR_SET_DYNCODE_ARCH, EM_AARCH64), SyscallOutcome::ok(0));
+    assert_eq!(prctl(&mut h, PR_GET_DYNCODE_ARCH, 0), machine(EM_AARCH64));
+    assert_eq!(h.kernel.processes.get(&1).map(|p| p.mm.code_arch()), Some(CodeArch::Aarch64));
+    // A `fork` child has what its parent had.
+    let child = h.kernel.processes.get(&1).map(|p| p.mm.clone_for_fork(&[]).child_mm.code_arch());
+    assert_eq!(child, Some(CodeArch::Aarch64));
+    // Any other machine is refused and changes nothing.
+    for other in [0, 62, u64::MAX] {
+        assert_eq!(prctl(&mut h, PR_SET_DYNCODE_ARCH, other), SyscallOutcome::err(Errno::Einval));
+    }
+    assert_eq!(prctl(&mut h, PR_GET_DYNCODE_ARCH, 0), machine(EM_AARCH64));
+    assert_eq!(prctl(&mut h, PR_SET_DYNCODE_ARCH, EM_RISCV), SyscallOutcome::ok(0));
+    assert_eq!(prctl(&mut h, PR_GET_DYNCODE_ARCH, 0), machine(EM_RISCV));
+}

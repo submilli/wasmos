@@ -88,12 +88,16 @@ jobs:
       - name: Run AArch64 executables under the kernel
         run: cargo test -p wasmos-vm --test aarch64_elf --test aarch64_dynamic --test aarch64_differential
 
+      - name: Run generated AArch64 code under the kernel
+        run: cargo test -p wasmos-vm --test a64_dyncall_calls --test a64_dyncall_faults --test a64_dyncall_signals --test a64_tier --test a64_differential --test aarch64_generated
+
       - name: Compare translated AArch64 code with every vector recorded on a processor
         run: cargo test -p wasmos-vm --test aarch64_differential every_vector_matches_the_processor_in_translated_code -- --ignored
 
   # Every instruction vector recorded on an AArch64 processor (`crates/aarch64/tests/vectors/`),
-  # run as translated code on linux-x86_64. The job above does the same on the other hosts; the
-  # workspace tests run one vector in sixteen.
+  # run as translated code on linux-x86_64, and as code a program generates, on the interpreter
+  # and in regions. The job above runs the translated code on the other hosts; the workspace
+  # tests run one vector in sixteen and one in sixty-four.
   aarch64-vectors:
     name: AArch64 translated code against recorded hardware (linux-x86_64)
     runs-on: ubuntu-latest
@@ -114,6 +118,9 @@ jobs:
 
       - name: Compare translated AArch64 code with every vector
         run: cargo test -p wasmos-vm --test aarch64_differential every_vector_matches_the_processor_in_translated_code -- --ignored
+
+      - name: Compare generated AArch64 code, interpreted and in regions, with every vector
+        run: cargo test -p wasmos-vm --test a64_differential every_vector_matches_the_processor_in_generated_code -- --ignored
 
   # RV64GCV 5-way differential gate (arch-plan.md M4-13): compares `wasmos_rv64::run`,
   # `wasmos_rv64::run_cached`, `wasmos-rv64-aot` (under an `Os`), Sail (`sail_riscv_sim`), and Spike

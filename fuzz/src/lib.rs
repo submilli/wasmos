@@ -10,16 +10,21 @@
 //! - [`fuzz_a64_decode`]: every word decodes, and the decoder and the SIMD unit agree.
 //! - [`fuzz_a64_execute`]: what an instruction changes is what the decoder says it writes, a
 //!   fault changes nothing, and `step` is `run` of one instruction.
+//! - [`fuzz_a64_run_vs_cached`] ([`a64_cached`]): `run`, `run_cached` and `run_profiled` do
+//!   the same, on generated programs that rewrite themselves, with the code and its
+//!   protection changed from outside (`docs/arch.md` §8.16).
 
 #![forbid(unsafe_code)]
 
 mod a64;
+mod a64_cached;
 mod bus;
 mod cached;
 mod decode;
 mod execute;
 
 pub use a64::{fuzz_a64_decode, fuzz_a64_execute};
+pub use a64_cached::fuzz_a64_run_vs_cached;
 pub use cached::fuzz_run_vs_cached;
 pub use decode::fuzz_decode;
 pub use execute::fuzz_execute;
@@ -108,7 +113,10 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{fuzz_a64_decode, fuzz_a64_execute, fuzz_decode, fuzz_execute, fuzz_run_vs_cached, Cursor};
+    use super::{
+        fuzz_a64_decode, fuzz_a64_execute, fuzz_a64_run_vs_cached, fuzz_decode, fuzz_execute, fuzz_run_vs_cached,
+        Cursor,
+    };
 
     fn make_input(seed: u64, len: usize) -> Vec<u8> {
         let seed_bytes = seed.to_le_bytes();
@@ -149,6 +157,15 @@ mod tests {
         for i in 0_u64..1_500 {
             let len = usize::try_from(16_u64.wrapping_add((i.wrapping_mul(71)) & 511)).unwrap_or(128);
             fuzz_run_vs_cached(&make_input(0xcac4_e000_u64.wrapping_add(i), len));
+        }
+    }
+
+    #[test]
+    fn a64_run_cached_and_run_profiled_match_run_on_self_modifying_programs() {
+        fuzz_a64_run_vs_cached(&[]);
+        for i in 0_u64..4_000 {
+            let len = usize::try_from(16_u64.wrapping_add((i.wrapping_mul(71)) & 1023)).unwrap_or(128);
+            fuzz_a64_run_vs_cached(&make_input(0xa64c_ac4e_u64.wrapping_add(i), len));
         }
     }
 

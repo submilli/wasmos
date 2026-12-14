@@ -31,7 +31,7 @@ use crate::state::StoreData;
 const TABLE_EXPORT: &str = "__indirect_function_table";
 
 /// The function in slot `index` of the caller's function table, if the slot holds one.
-fn table_entry(caller: &mut Caller<'_, StoreData>, table: Option<Table>, index: u64) -> Option<Func> {
+pub(super) fn table_entry(caller: &mut Caller<'_, StoreData>, table: Option<Table>, index: u64) -> Option<Func> {
     let table = table.or_else(|| match caller.get_export(TABLE_EXPORT) {
         Some(Extern::Table(table)) => Some(table),
         _ => None,
@@ -45,10 +45,10 @@ fn table_entry(caller: &mut Caller<'_, StoreData>, table: Option<Table>, index: 
 /// The `__stack_pointer` of a thread while a function runs below RV64 code. WebAssembly code
 /// and RV64 code share one C stack: the callee's frames go below the code's own, and the
 /// caller of the RV64 code gets its `__stack_pointer` back unchanged.
-struct Below {
+pub(super) struct Below {
     global: Global,
     /// What the WebAssembly caller of the RV64 code left in the global.
-    callers: u64,
+    pub(super) callers: u64,
 }
 
 impl Below {
@@ -58,7 +58,7 @@ impl Below {
     }
 
     /// Moves `__stack_pointer` to `sp` rounded down to 16, for code whose stack pointer is `sp`.
-    fn enter(caller: &mut Caller<'_, StoreData>, os: &Os, tid: i32, sp: u64) -> wasmtime::Result<Self> {
+    pub(super) fn enter(caller: &mut Caller<'_, StoreData>, os: &Os, tid: i32, sp: u64) -> wasmtime::Result<Self> {
         let global = Self::global(os, tid)?;
         let callers = global.get(&mut *caller).i64().map(i64::cast_unsigned);
         let callers =
@@ -70,12 +70,12 @@ impl Below {
     /// The same for a call that is made again while its thread rewinds. Nothing touches
     /// `__stack_pointer` between a `fork` and its return: it is what it was at the call of
     /// `fork`, far below `sp`, and stays so. `callers` comes from the saved hart.
-    fn again(os: &Os, tid: i32, callers: u64) -> wasmtime::Result<Self> {
+    pub(super) fn again(os: &Os, tid: i32, callers: u64) -> wasmtime::Result<Self> {
         Ok(Self { global: Self::global(os, tid)?, callers })
     }
 
     /// Gives the caller of the RV64 code its `__stack_pointer` back.
-    fn leave(self, caller: &mut Caller<'_, StoreData>) -> wasmtime::Result<()> {
+    pub(super) fn leave(self, caller: &mut Caller<'_, StoreData>) -> wasmtime::Result<()> {
         self.global.set(&mut *caller, Val::I64(self.callers.cast_signed()))
     }
 }

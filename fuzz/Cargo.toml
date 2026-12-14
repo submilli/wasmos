@@ -50,6 +50,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "a64_run_vs_cached"
+path = "fuzz_targets/a64_run_vs_cached.rs"
+test = false
+doc = false
+bench = false
+
 [dependencies]
 libfuzzer-sys = "0.4"
 wasmos-aarch64 = { path = "../crates/aarch64" }

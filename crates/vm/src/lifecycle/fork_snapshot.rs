@@ -22,7 +22,7 @@ use crate::error::KernelBug;
 use crate::memory::FORK_FRAME_BUF_BYTES;
 use crate::os::Os;
 use crate::process_vm::ProcessVm;
-use crate::elf_link::{ElfLink, ElfLinkSnapshot};
+use crate::elf_link::ElfLinkSnapshot;
 use crate::thread_ctx::ThreadContext;
 
 /// What a `fork` takes from the parent under the kernel lock, to build the child from.
@@ -99,7 +99,7 @@ pub(super) fn snapshot_parent_for_fork(
     } else {
         None
     };
-    let elf = parent_vm.elf.as_ref().map(ElfLink::snapshot);
+    let elf = parent_vm.elf.as_ref().map(|linked| linked.snapshot(&parent_vm.store));
 
     let k = os.lock_kernel()?;
     let p = k

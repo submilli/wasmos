@@ -702,6 +702,16 @@
       "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
     },
     {
+      "path": "aarch64/dyn/jit.elf",
+      "sha256": "42372d391de29dff3ecc3f420d63b79ffd584b27e0773f44ab49644d0d09feae",
+      "size": 7808,
+      "abi_major": 2,
+      "source": "aarch64/dyn/jit.c",
+      "expected": "aarch64/dyn/jit.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
       "path": "aarch64/dyn/libgreet.elf",
       "sha256": "c75560807575ac828b490429c058263f92ea84204f55581f92881e0d69b6df19",
       "size": 5216,

@@ -1,0 +1,15 @@
+add: 42
+apply: 41
+apply to generated: 7
+sum: 4500001500000
+count: 3000000
+translated: yes, and again once changed: yes
+fadd: 3.75
+getpid: same
+load: 77 after 1 fault, pc exact, address 0, x0 123
+tick: 1
+thread: 1000
+child: 42
+not executable: fault at the code
+executable again: 2
+unmapped: fault at the code

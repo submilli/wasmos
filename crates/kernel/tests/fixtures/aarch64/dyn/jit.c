@@ -1,0 +1,163 @@
+// A program that generates AArch64 code at run time and runs it: what `docs/arch.md` section
+// 8.16 says of generated code in a translated process, exercised. Dynamically linked, as the
+// programs that do this are (a JavaScript engine, a regular-expression compiler).
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+enum { RET = 0xd65f03c0 };
+
+static uint32_t *code;
+static const size_t CODE_BYTES = 1 << 16;
+
+// Writes `words` at `at` and tells the processor, as a code generator does.
+static void *emit(uint32_t *at, const uint32_t *words, size_t count) {
+    memcpy(at, words, count * 4);
+    __builtin___clear_cache((char *)at, (char *)(at + count));
+    return at;
+}
+#define EMIT(at, ...) emit((at), (const uint32_t[]){__VA_ARGS__}, sizeof((const uint32_t[]){__VA_ARGS__}) / 4)
+
+static long twice(long x) { return 2 * x; }
+
+static volatile long faults;
+static volatile unsigned long fault_pc, fault_addr, fault_x0;
+static long landing = 77;
+
+// A load through a null pointer in generated code: the handler sees the registers of that
+// instruction, and points the register at something that can be read.
+static void on_fault(int sig, siginfo_t *info, void *context) {
+    ucontext_t *uc = context;
+    (void)sig;
+    faults++;
+    fault_pc = uc->uc_mcontext.pc;
+    fault_addr = (unsigned long)info->si_addr;
+    fault_x0 = uc->uc_mcontext.regs[0];
+    uc->uc_mcontext.regs[1] = (unsigned long)&landing;
+}
+
+static sigjmp_buf gone;
+static void on_gone(int sig, siginfo_t *info, void *context) {
+    (void)sig, (void)context;
+    fault_addr = (unsigned long)info->si_addr;
+    siglongjmp(gone, 1);
+}
+
+static volatile long ticked;
+static void on_tick(int sig) { (void)sig, ticked = 1; }
+
+// How many regions of generated code the host has translated for this process, which is what
+// it does with code that runs for long (`/proc/<pid>/dyncall`, `docs/abi.md` section 12.7).
+static long regions(void) {
+    char text[512];
+    long count = -1;
+    FILE *file = fopen("/proc/self/dyncall", "r");
+    if (!file) return -1;
+    while (fgets(text, sizeof text, file)) {
+        if (sscanf(text, "regions %ld", &count) == 1) break;
+    }
+    fclose(file);
+    return count;
+}
+
+static void *in_thread(void *arg) {
+    long (*sum)(long) = (long (*)(long))arg;
+    return (void *)sum(1000);
+}
+
+int main(void) {
+    code = mmap(NULL, CODE_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (code == MAP_FAILED) { perror("mmap"); return 1; }
+
+    // add x0, x0, x1
+    long (*add)(long, long) = EMIT(code, 0x8b010000, RET);
+    printf("add: %ld\n", add(40, 2));
+
+    // Calls the function in x1 and adds one to what it returns.
+    long (*apply)(long, long (*)(long)) =
+        EMIT(code + 16, 0xa9bf7bfd /* stp x29, x30, [sp, #-16]! */, 0xd63f0020 /* blr x1 */,
+             0x91000400 /* add x0, x0, #1 */, 0xa8c17bfd /* ldp x29, x30, [sp], #16 */, RET);
+    printf("apply: %ld\n", apply(20, twice));
+    // And a generated function called by a generated function.
+    long (*inc)(long) = EMIT(code + 24, 0x91000400 /* add x0, x0, #1 */, RET);
+    printf("apply to generated: %ld\n", apply(5, inc));
+
+    // The sum of 1..n, in a loop that runs long enough to be translated.
+    uint32_t *loop = code + 32;
+    long (*sum)(long) = EMIT(loop, 0xd2800001 /* mov x1, #0 */, 0x8b000021 /* add x1, x1, x0 */,
+                             0xf1000400 /* subs x0, x0, #1 */, 0x54ffffc1 /* b.ne -8 */,
+                             0xaa0103e0 /* mov x0, x1 */, RET);
+    printf("sum: %ld\n", sum(3000000));
+    long first = regions();
+    // The same loop with one instruction changed in place: it counts instead.
+    EMIT(loop + 1, 0x91000421 /* add x1, x1, #1 */);
+    printf("count: %ld\n", sum(3000000));
+    printf("translated: %s, and again once changed: %s\n", first > 0 ? "yes" : "no", regions() > first ? "yes" : "no");
+
+    // Floating point and SIMD registers are the thread's own.
+    double (*fadd)(double, double) = EMIT(code + 48, 0x1e612800 /* fadd d0, d0, d1 */, RET);
+    printf("fadd: %.2f\n", fadd(1.25, 2.5));
+
+    // A system call of the generated code's own.
+    long (*pid)(void) = EMIT(code + 56, 0xd2801588 /* mov x8, #172 */, 0xd4000001 /* svc #0 */, RET);
+    printf("getpid: %s\n", pid() == getpid() ? "same" : "different");
+
+    // A fault, with a handler that repairs it.
+    struct sigaction sa = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO};
+    sigaction(SIGSEGV, &sa, NULL);
+    uint32_t *loads = code + 64;
+    long (*load)(long, long *) = EMIT(loads, 0xf9400020 /* ldr x0, [x1] */, RET);
+    long loaded = load(123, NULL);
+    printf("load: %ld after %ld fault, pc %s, address %lu, x0 %lu\n", loaded, (long)faults,
+           fault_pc == (unsigned long)loads ? "exact" : "wrong", fault_addr, fault_x0);
+
+    // A signal while generated code runs: the loop ends when the handler has run.
+    signal(SIGALRM, on_tick);
+    long (*wait_for)(volatile long *) =
+        EMIT(code + 72, 0xf9400001 /* ldr x1, [x0] */, 0xb4ffffe1 /* cbz x1, -4 */, 0xaa0103e0 /* mov x0, x1 */, RET);
+    struct itimerval once = {.it_value = {.tv_usec = 20000}};
+    setitimer(ITIMER_REAL, &once, NULL);
+    printf("tick: %ld\n", wait_for(&ticked));
+
+    // Another thread runs the generated code with registers of its own.
+    pthread_t thread;
+    void *result;
+    pthread_create(&thread, NULL, in_thread, sum);
+    pthread_join(thread, &result);
+    printf("thread: %ld\n", (long)result);
+
+    // A child has the code its parent generated.
+    pid_t child = fork();
+    if (child == 0) _exit((int)add(30, 12));
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("child: %d\n", WEXITSTATUS(status));
+
+    // Pages that may not be executed any more: a jump there is a fault at that address.
+    sa.sa_sigaction = on_gone;
+    sigaction(SIGSEGV, &sa, NULL);
+    mprotect(code, CODE_BYTES, PROT_READ | PROT_WRITE);
+    if (sigsetjmp(gone, 1) == 0) {
+        printf("not executable: %ld\n", add(1, 1));
+    } else {
+        printf("not executable: fault %s\n", fault_addr == (unsigned long)code ? "at the code" : "elsewhere");
+    }
+    mprotect(code, CODE_BYTES, PROT_READ | PROT_EXEC);
+    printf("executable again: %ld\n", add(1, 1));
+    munmap(code, CODE_BYTES);
+    if (sigsetjmp(gone, 1) == 0) {
+        printf("unmapped: %ld\n", add(1, 1));
+    } else {
+        printf("unmapped: fault %s\n", fault_addr == (unsigned long)code ? "at the code" : "elsewhere");
+    }
+    return 0;
+}

@@ -37,7 +37,7 @@ pub(super) fn poll_func(caller: &mut Caller<'_, StoreData>, os: &Os, pid: i32) -
 
 /// Whether the kernel block of the thread says a handler is waiting, as libc reads it after a
 /// system call (`docs/abi.md` §5.5).
-fn signal_pending(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task) -> wasmtime::Result<bool> {
+pub(super) fn signal_pending(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task) -> wasmtime::Result<bool> {
     let Some(flag) = task.kb.checked_add(kernel_block::SIGNAL_PENDING_OFFSET).filter(|_| task.kb != 0) else {
         return Ok(false);
     };

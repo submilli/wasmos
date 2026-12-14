@@ -24,7 +24,7 @@ impl Lower<'_, '_, '_, '_> {
 
     /// Function index for a direct transfer to `target`.
     fn direct_callee(&self, target: u64) -> u32 {
-        match self.prog.function_containing(target) {
+        match self.prog.and_then(|prog| prog.function_containing(target)) {
             Some(index) => self.layout.first_guest_func.saturating_add(index as u32),
             None => self.layout.unknown_func,
         }
@@ -32,6 +32,12 @@ impl Lower<'_, '_, '_, '_> {
 
     fn leave_to(&mut self, target: u64, dirty: RegSet) -> WasmResult<()> {
         self.flush(dirty)?;
+        if self.hart.is_some() {
+            // A region goes on wherever the table of regions says (`region`).
+            let pc = self.iconst(target);
+            self.exit(pc);
+            return Ok(());
+        }
         let callee = self.direct_callee(target);
         let pc = self.addr(target);
         self.cx.return_call(callee, &[pc])
@@ -56,6 +62,22 @@ impl Lower<'_, '_, '_, '_> {
     }
 
     pub(super) fn terminator(&mut self, pc: u64, inst: &Inst, term: Term, dirty: RegSet, flow: &Flow) -> WasmResult<()> {
+        if self.hart.is_some() {
+            match term {
+                Term::Ret | Term::IndirectJump | Term::Call { target: None, .. } => {
+                    return self.region_leave(pc, inst, term, dirty);
+                }
+                // A region ends before these (`region::translates`, `region::term`). Were
+                // one here, the interpreter would run it.
+                Term::Svc { .. } | Term::Trap | Term::Call { target: Some(_), .. } => return self.leave_to(pc, dirty),
+                // A `bl`: a jump that also writes the link register.
+                Term::Jump { .. } if inst.op == Op::Bl => {
+                    let link = self.iconst(pc.wrapping_add(crate::decode::INST_BYTES));
+                    self.set_x(LR, link);
+                }
+                Term::Fall { .. } | Term::Branch { .. } | Term::Jump { .. } => {}
+            }
+        }
         match term {
             Term::Fall { next } => self.goto(next, dirty),
             Term::Branch { taken, fall } => {

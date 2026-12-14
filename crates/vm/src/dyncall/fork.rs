@@ -69,7 +69,7 @@ fn out_of_step(what: &str) -> wasmtime::Error {
 
 /// The frame buffer of the thread as the kernel allocated it, and the address of
 /// `frame_buf_top` in the kernel block.
-fn frame_buffer(os: &Os, task: Task) -> wasmtime::Result<(u64, u64, u64)> {
+pub(super) fn frame_buffer(os: &Os, task: Task) -> wasmtime::Result<(u64, u64, u64)> {
     let start = lock_caller_kernel(os)?.threads.get(&task.tid).and_then(|thread| thread.frame_buf_addr);
     let top_addr = task.kb.checked_add(kernel_block::FRAME_BUF_TOP_OFFSET).filter(|_| task.kb != 0);
     match (start, top_addr) {

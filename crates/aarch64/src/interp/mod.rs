@@ -1,7 +1,9 @@
 //! The executor: fetch, decode, execute, until an event.
 
 mod atomic;
+mod cache;
 mod float;
+mod heat;
 pub(crate) mod int;
 mod mem;
 
@@ -12,6 +14,8 @@ use crate::decode::{decode_word, Inst, Mode, Op, INST_BYTES, LR, ZR};
 use crate::simd::{self, SimdFault};
 use int::{holds, width};
 
+pub use cache::{run_cached, run_profiled, DecodeCache};
+pub use heat::Heat;
 pub use int::{CRC32C_POLY, CRC32_POLY};
 
 /// Why an instruction could not be executed. Nothing it would have changed has changed, and
@@ -47,6 +51,9 @@ pub enum Event {
     /// Control went to `target`, an address below `Cpu::code_base`, which is now `Cpu::pc`:
     /// the code returned to whoever entered it, or called something that is not AArch64 code.
     Outside { target: u64 },
+    /// Only from [`run_profiled`]: the block at `Cpu::pc` has run for long enough that its
+    /// caller should decide what to do with it, or has a translation. Nothing of it has run.
+    Hot,
     Fault(Fault),
 }
 

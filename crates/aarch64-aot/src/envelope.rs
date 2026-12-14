@@ -372,6 +372,7 @@ pub fn build(program: &Program, tables: &Tables) -> Envelope {
         Flavor::Static => {}
         Flavor::Dynamic => {
             exports.export(&linked(link::SIGRETURN), ExportKind::Global, Layout::SIGRETURN);
+            exports.export(&linked(link::SIGNAL), ExportKind::Func, func_signal);
             exports.export(&linked(link::DIRECTORY), ExportKind::Table, own_tables);
             exports.export(&linked(link::ARRIVE), ExportKind::Func, func_arrive);
         }

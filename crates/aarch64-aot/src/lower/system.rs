@@ -48,7 +48,10 @@ impl Lower<'_, '_, '_, '_> {
                 }
                 (_, Some((global, mask))) => {
                     let kept = if mask == u64::MAX { value } else { self.cx.builder.ins().band_imm_s(value, mask as i64) };
-                    self.cx.global_set(global, kept)?;
+                    match self.hart {
+                        Some(hart) => hart.set_thread_register(self.cx, global, kept),
+                        None => self.cx.global_set(global, kept)?,
+                    }
                 }
                 // The decoder lets no other register through.
                 _ => {
@@ -60,7 +63,10 @@ impl Lower<'_, '_, '_, '_> {
         }
         let value = match (inst.imm, global) {
             (SysReg::NZCV, _) => self.flags_value(),
-            (_, Some((global, _))) => self.cx.global_get(global)?,
+            (_, Some((global, _))) => match self.hart {
+                Some(hart) => hart.thread_register(self.cx, global),
+                None => self.cx.global_get(global)?,
+            },
             (register, _) if sysreg::is_counter(register) => self.counter()?,
             (register, _) => match sysreg::constant(register) {
                 Some(value) => self.iconst(value),

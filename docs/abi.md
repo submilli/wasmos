@@ -250,7 +250,7 @@ These have no syscall number and cannot be reached through `syscall(nr, …)` or
 | `renameat2` (276) | `RENAME_NOREPLACE` and `RENAME_EXCHANGE` are Linux's (`docs/arch.md` §12.5). `RENAME_WHITEOUT` is `EINVAL`, as on a Linux filesystem without whiteouts, rather than the `EPERM` an unprivileged caller gets. On a host bind mount whose host cannot do the flag in one operation (anything but Linux `renameat2` or Apple `renameatx_np`) both flags are `EINVAL`, as on a Linux filesystem without them. |
 | `read` (63) of `/proc/<pid>/fdinfo/<fd>`, `/proc/<pid>/mountinfo` | Linux's format (`docs/arch.md` §12.5): `pos`, `flags` in octal with a leading 0, `mnt_id`, `ino`, `eventfd-count` for an eventfd, and an `inotify wd:… ino:… sdev:… mask:… ignored_mask:0` line per watch for an inotify instance (`sdev` is the mount ID; no file handle); no other type-specific lines. `flags` are the description's status flags plus `O_CLOEXEC`, without the `O_LARGEFILE` a 64-bit Linux adds. `mnt_id` is the mount's ID in `mountinfo`, which lists `/`, `/proc`, `/dev`, `/sys`, `/sys/fs/cgroup`, `/dev/pts` and each host bind mount (type `hostfs`). |
 | `inotify_init1` (26), `inotify_add_watch` (27), `inotify_rm_watch` (28) | Linux's (`docs/arch.md` §12.5), with events from what guests do through the kernel only: changes host processes make behind a bind mount produce none. Limits count the whole OS. |
-| `prctl` (167) | `PR_SET_CHILD_SUBREAPER` and `PR_GET_CHILD_SUBREAPER` are Linux's (`docs/arch.md` §12.4). Every other option returns 0 and does nothing. |
+| `prctl` (167) | `PR_SET_CHILD_SUBREAPER` and `PR_GET_CHILD_SUBREAPER` are Linux's (`docs/arch.md` §12.4). `PR_SET_DYNCODE_ARCH` and `PR_GET_DYNCODE_ARCH` are wasmos options ([12.9](#129-aarch64-code)). Every other option returns 0 and does nothing. |
 | `riscv_hwprobe` (258), `riscv_flush_icache` (259) | present, with riscv64's numbers ([12.5](#125-what-rv64-code-sees)). **v2.** |
 
 ### 5.5 The restart code
@@ -581,7 +581,7 @@ typedef struct {                    /* 64 bytes */
     unsigned long sp;              /*  0: the sp passed to SYS_sigdeliver */
     unsigned long pc;              /*  8: a fault of RV64 code: its pc; otherwise 0 */
     unsigned long fault_address;   /* 16: si_addr of a fault; otherwise 0 */
-    unsigned long __reserved[5];   /* 24: [0] is rv64_regs, the rest 0 */
+    unsigned long __reserved[5];   /* 24: [0] is rv64_regs, [1] is a64_regs, the rest 0 */
 } mcontext_t;
 
 typedef struct __ucontext {         /* 232 bytes */
@@ -601,6 +601,7 @@ typedef struct __ucontext {         /* 232 bytes */
 | restart code | −512 |
 
 - **`pc`, `fault_address` and `__reserved[0]`** have a meaning only in the frame of a fault of RV64 code ([12.8](#128-faults-in-rv64-code)): the address of the faulting instruction, the address the fault is for (as `si_addr`), and `rv64_regs`, the address of a 256-byte block `uint64_t gregs[32]` in riscv64 Linux's `__gregs` order: `gregs[0]` is `pc`, `gregs[i]` is `x<i>` for `i` from 1 to 31. In every other frame they are 0, except that `fault_address` is the `si_addr` of a fault `SYS_sigfault` raised ([5.3](#53-imports-that-are-not-linux-syscalls)).
+- **`__reserved[1]`** (`a64_regs`) is the same for a fault of AArch64 code ([12.9](#129-aarch64-code)): the address of a 272-byte block, arm64 Linux's `struct user_pt_regs`. `rv64_regs` is 0 in that frame, and `a64_regs` is 0 in every other.
 
 `struct sigaction` as passed to `rt_sigaction` is Linux's generic one: handler, flags, restorer, 8-byte mask. The restorer is ignored.
 
@@ -632,6 +633,8 @@ typedef struct __ucontext {         /* 232 bytes */
 ## 12. Dynamic code
 
 **v2.** Memory mapped with `PROT_EXEC` holds **RV64GC** machine code: riscv64, little-endian, the LP64D calling convention. The kernel executes it with an interpreter against the process's linear memory. The supported instruction set is RV64IMAFDC with Zicsr restricted to the floating-point registers, and Zifencei. Any other instruction is `SIGILL`.
+
+A process may say that the code it generates is **AArch64** instead ([12.9](#129-aarch64-code)). Sections 12.1 to 12.8 are written for RV64 code; 12.9 says what differs.
 
 ### 12.1 The gate
 
@@ -874,6 +877,64 @@ translate_us 0
 - A fault the poll did not deliver ends the process as without a handler.
 - `ebreak`, a jump to address 0, a call of an empty table slot and a call below `DYN_BASE` through a gate take their default action, as before.
 - `/proc/<pid>/dyncall` does not count the faulting instruction ([12.7](#127-counts)).
+
+### 12.9 AArch64 code
+
+**v2.** A process chooses the instruction set of the code it generates:
+
+| Call | Does |
+|---|---|
+| `prctl(PR_SET_DYNCODE_ARCH, machine)` | `PR_SET_DYNCODE_ARCH` is `0x534d4c01`. `machine` is an ELF machine number: `EM_AARCH64` (183) or `EM_RISCV` (243). Anything else is `EINVAL`. Returns 0. |
+| `prctl(PR_GET_DYNCODE_ARCH)` | `0x534d4c02`. Returns the machine number. |
+
+- It is one value for the whole process, all its threads included. It starts as `EM_RISCV`, a child of `fork` has its parent's, and `execve` and `posix_spawn` start the new program with `EM_RISCV`.
+- A program sets it once, before the first call through a gate to an address at or above `DYN_BASE`. Changing it while such a call is running does not change that call; the next one uses the new value.
+- Linux has no such option: there the machine is the machine. The numbers are outside the range Linux assigns.
+
+With `EM_AARCH64`, memory mapped with `PROT_EXEC` holds **A64** code, little-endian: the base instructions, floating point and Advanced SIMD, the LSE atomics and CRC32, as [18.1](#181-what-is-accepted) lists for an executable. Sections 12.1 to 12.8 apply with these differences.
+
+**The gate** ([12.1](#121-the-gate)) is the same gate: the instruction set is not in the function pointer or the module. A target that is not a multiple of four is `SIGBUS` at the first instruction.
+
+**The bridge convention** ([12.2](#122-the-bridge-convention)) for scalars is the procedure call standard of the architecture (AAPCS64) as Linux uses it:
+
+| | Register or place |
+|---|---|
+| Integer parameters, in order | `x0` to `x7` |
+| Floating-point parameters, in order | `v0` to `v7`, the value in the low bits and zero above |
+| A parameter that finds no register of its kind | an 8-byte slot on the stack, in parameter order, the first at `sp` |
+| Result | `x0`, or the low bits of `v0` |
+| Return address | `x30`, which holds 1 (`DYN_RETURN_SENTINEL`) on entry from a gate |
+| `sp` on entry | a multiple of 16, at the first stack parameter if there is one |
+
+- A float does not travel in a general register when the eight of its kind are used, as it does on RV64: it goes on the stack.
+- A 32-bit value is passed with zero above it, and only its low 32 bits are read where the kernel reads one (a result, an argument of a call out). Code that needs it sign-extended extends it.
+- Every register the convention does not name is zero on entry from a gate. `x19` to `x28` and the low halves of `v8` to `v15` are not saved for the code: the WebAssembly caller keeps nothing in them.
+- The kernel pushes no frame of its own. The code returns with `ret` to the address in `x30`, or by a `br` to it.
+
+**Branches below `DYN_BASE`** ([12.3](#123-jumps-below-dyn_base)) are `b`, `bl`, `br`, `blr` and `ret` to such an address. The function-table entry with that index is called with the arguments its own type says, taken from the places above, its result goes to `x0` or `v0`, and the code goes on at the address in `x30`. So `blr` is a call, and `br` with the caller's `x30` still in place is a tail call. Address 1 returns to the gate. Address 0 and an empty entry end the process with `SIGSEGV`; `brk` ends it with `SIGTRAP`.
+
+**System calls** ([12.4](#124-system-calls-from-rv64-code)) are `svc #0`: the number in `x8`, the arguments in `x0` to `x5`, the result in `x0`. The numbers are those of this ABI, which are arm64 Linux's, and so are the structures: nothing is converted, which the flags of `open` and `struct sigaction` are for RV64 code. Signal handlers run at the same points as for RV64 code.
+
+**What the code sees** ([12.5](#125-what-rv64-code-sees)): `CTR_EL0` says a cache line is 64 bytes for instructions and for data. `ic ivau` has to be executed for every line of code that was written since the code in it last ran, as the architecture requires; `mprotect` of the range has the same effect. Code that is changed without either may run as it was before. `dc zva` zeroes 64 bytes. `cntvct_el0` and `cntfrq_el0` are a monotonic counter and its frequency. `tpidr_el0` is a register of the code's own and zero on entry from a gate. The feature registers that can be read are those of [18.11](#1811-what-a-program-is-told-about-the-machine).
+
+**Fork** ([12.6](#126-fork-and-dynamic-code)) works under AArch64 frames as under RV64 ones, with the same `--dyncall-may-fork` and the same limits. A frame of the interpreter takes more of the frame buffer than an RV64 one, 832 bytes for its registers: the thirty-two SIMD registers are 128 bits each.
+
+**Counts** ([12.7](#127-counts)) are the same file and names; `ecalls` counts `svc`s.
+
+**Faults** ([12.8](#128-faults-in-rv64-code)):
+
+| Fault | Signal | `si_code` | `si_addr` |
+|---|---|---|---|
+| a load or store of memory the code may not use that way, a fetch from memory that is not executable | `SIGSEGV` | `SEGV_MAPERR` (1) or `SEGV_ACCERR` (2) | the address the instruction was refused at |
+| an exclusive or atomic access at a misaligned address, a branch to an address that is not a multiple of four | `SIGBUS` | `BUS_ADRALN` (1) | that address |
+| an instruction outside the supported set | `SIGILL` | `ILL_ILLOPC` (1) | the instruction's address |
+
+- **The register block** is 272 bytes below the code's `sp`, aligned to 16: arm64 Linux's `struct user_pt_regs`, `uint64_t regs[31]` for `x0` to `x30`, then `sp`, `pc` and `pstate`. `pstate` has the condition flags in bits 31 to 28 and zero elsewhere. The SIMD registers are not in it and are not changed.
+- In the signal frame `uc_mcontext.pc` is the address of the faulting instruction, `fault_address` is `si_addr`, and `__reserved[1]` (`a64_regs`) is the address of the block ([10.5](#105-structures-and-constants)).
+- When the handler returns, `x0` to `x30`, `sp`, `pc` and the flags are loaded from the block and the code goes on there. A handler that changed nothing makes the instruction fault again. One that set `pc` elsewhere continues there; a value below `DYN_BASE` is a branch there.
+- Everything else is as in 12.8: which handler takes a fault, what ends the process, `siglongjmp` out of the handler.
+
+A translated `linux/aarch64` executable generates code under other rules, those of its own machine ([18.12](#1812-code-generated-at-run-time)).
 
 ---
 
@@ -1394,12 +1455,26 @@ Differences from Linux: `fesetround` has no effect, a NaN's payload is not propa
 
 As [16.10](#1610-dynamically-linked-executables), all of it: the program's own dynamic linker links it (`/lib/ld-musl-aarch64.so.1` in Alpine's files, which are test fixtures), each file's code is a module of its own that is compiled once and cached under the file's contents, pages are 4 KiB with the differences listed there, and a linker run as a command is an executable. The modules are bound under the names of 16.10 with `a64` for `rv64`.
 
-- A process has one instruction set. `execve` of a file whose `PT_INTERP` names a file for another machine fails with `ENOEXEC`, and a file of another machine that a linker maps with `PROT_EXEC` is mapped and not bound: a jump into it is `SIGSEGV`.
-- An AArch64 executable does not run code it generates at run time. A jump to an address that no module has code for is `SIGSEGV`.
+- A process has one instruction set. `execve` of a file whose `PT_INTERP` names a file for another machine fails with `ENOEXEC`, and a file of another machine that a linker maps with `PROT_EXEC` is mapped and not bound: a jump into it runs what its pages hold as AArch64 code ([18.12](#1812-code-generated-at-run-time)), which is `SIGILL` at the first word that is no instruction.
+- A dynamically linked AArch64 executable runs code it generates at run time ([18.12](#1812-code-generated-at-run-time)).
 
 ### 18.11 What a program is told about the machine
 
 `AT_HWCAP` and the feature registers describe the instruction set above. `uname` and `/proc/cpuinfo` are the OS's ([`arch.md` 12.7](arch.md#127-system-information)) and do not depend on the executable that asks.
+
+### 18.12 Code generated at run time
+
+A dynamically linked AArch64 program may write AArch64 instructions into memory it mapped with `PROT_EXEC` and jump to them, as on Linux. Nothing has to be declared: the process is an AArch64 process, `PR_SET_DYNCODE_ARCH` ([12.9](#129-aarch64-code)) is neither needed nor looked at, and there are no gates and no bridge. Generated code and the program's own code share one register file and one stack and call each other with `bl`, `blr`, `br` and `ret`.
+
+- **Which addresses.** Any page the process has mapped executable that is not the code of a file the dynamic linker mapped. Where both are in one 64 KiB of the address space, the generated code there is not reached and a jump to it is `SIGSEGV`; a mapping the kernel places is never in the same 64 KiB as another, so this needs `MAP_FIXED` into a library.
+- **Instructions** are the set of [18.1](#181-what-is-accepted); another word is `SIGILL`. Exclusive loads and stores, the LSE atomics and Advanced SIMD work as in the program's own code.
+- **The instruction cache.** `ic ivau` has to be executed for every 64-byte line of generated code that was changed since it last ran, as the architecture requires and as `__clear_cache` does. `mprotect` of the range has the same effect. Code changed without either may run as it was.
+- **System calls.** `svc #0` from generated code is a system call like any other, with two exceptions: `clone`, `clone3` and `rt_sigreturn` return `ENOSYS`. A program makes those from its own code, which is where libc has them.
+- **Signals.** A signal that arrives while generated code runs is delivered with the frame of [18.6](#186-signals): the handler's `ucontext_t` has every register of the interrupted code, the SIMD registers included, with `pc` in the generated code, and returning from the handler continues from the frame as the handler left it.
+- **Faults** of generated code are the signals of [12.9](#129-aarch64-code)'s table, with the same frame: `uc_mcontext.regs`, `sp`, `pc` and `pstate` are those of the faulting instruction, exactly, and `fault_address` is `si_addr`. A handler that changes `pc` continues there; one that leaves through `siglongjmp` continues in the program. There is no separate register block. `brk` is `SIGTRAP` with `TRAP_BRKPT`.
+- **Threads and `fork`.** Every thread may run generated code. `fork` is called from the program's own code, and the child has the generated code and can run it.
+- **`/proc/<pid>/dyncall`** ([12.7](#127-counts)) counts what generated code did: `entries` is the times control went from the program's code into generated code, a return into it included.
+- A statically linked executable does not run generated code: a jump to an address it has no code for is `SIGSEGV`.
 
 ## Appendix A: Changes from version 1
 

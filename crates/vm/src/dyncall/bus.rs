@@ -3,10 +3,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use wasmos_kernel::clock::Clock;
 use wasmos_kernel::mem::GuestMem;
 use wasmos_rv64::{Bus, BusFault};
 
+use crate::elf_image::DIRECTORY_SHIFT;
 use crate::guest_mem::ProcMem;
 
 /// [`ProcMem`] as the interpreter's [`Bus`]: a fetch needs an executable page, a load a
@@ -17,11 +21,31 @@ use crate::guest_mem::ProcMem;
 pub(crate) struct GuestBus<'a> {
     mem: ProcMem<'a>,
     clock: &'a dyn Clock,
+    /// Where AArch64 code may be fetched from, if not from every executable page: the slots
+    /// of a translated process's directory that hold no module's code (`crate::elf_dyn`).
+    code: Option<Arc<BTreeSet<u64>>>,
 }
 
 impl<'a> GuestBus<'a> {
     pub(crate) fn new(mem: ProcMem<'a>, clock: &'a dyn Clock) -> Self {
-        Self { mem, clock }
+        Self { mem, clock, code: None }
+    }
+
+    /// The same bus, which fetches AArch64 code only from the directory slots `code`, if it
+    /// is given any: an instruction anywhere else is refused, as on a page that is not
+    /// executable, so the interpreter stops in front of a module's code.
+    pub(crate) fn fetching_from(mut self, code: Option<Arc<BTreeSet<u64>>>) -> Self {
+        self.code = code;
+        self
+    }
+
+    /// The first byte of `[addr, addr + len)` that is outside the slots code is fetched from.
+    fn outside(&self, addr: u64, len: usize) -> Option<u64> {
+        let slots = self.code.as_ref()?;
+        let last = addr.saturating_add(u64::try_from(len).unwrap_or(u64::MAX).saturating_sub(1));
+        (addr >> DIRECTORY_SHIFT..=last >> DIRECTORY_SHIFT)
+            .find(|slot| !slots.contains(slot))
+            .map(|slot| addr.max(slot << DIRECTORY_SHIFT))
     }
 
     /// The fault of an access to `[addr, addr + len)` that was refused: the first of its
@@ -96,6 +120,9 @@ impl GuestBus<'_> {
 /// executable (`a64_exec`).
 impl wasmos_aarch64::Bus for GuestBus<'_> {
     fn fetch(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), wasmos_aarch64::BusFault> {
+        if let Some(addr) = self.outside(addr, buf.len()) {
+            return Err(wasmos_aarch64::BusFault { addr });
+        }
         self.fetch_bytes(addr, buf).map_err(|fault| wasmos_aarch64::BusFault { addr: fault.addr })
     }
 

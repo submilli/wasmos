@@ -25,6 +25,7 @@ mod loops;
 mod lower;
 mod program;
 pub mod link;
+pub mod region;
 mod tables;
 
 // The instruction set is defined once, for this translator and for the reference executor.
