@@ -83,15 +83,15 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "wasmos-aarch64"
-version = "0.2.12"
+version = "0.2.13"
 
 [[package]]
 name = "wasmos-rv64"
-version = "0.2.12"
+version = "0.2.13"
 
 [[package]]
 name = "wasmos-rv64-fuzz"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "libfuzzer-sys",
  "wasmos-aarch64",
