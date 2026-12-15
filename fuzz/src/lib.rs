@@ -1,12 +1,4 @@
-//! Fuzz harnesses for `wasmos-rv64` (`docs/arch-plan.md` M4-13):
-//! - [`fuzz_decode`]: instruction and RVV sub-decoder structural & framing invariants.
-//! - [`fuzz_execute`]: single-step and multi-step `wasmos_rv64::run` architectural & fault
-//!   invariants over arbitrary registers, vector state, and bus permission boundaries.
-//! - [`fuzz_run_vs_cached`]: step-by-step equivalence between `wasmos_rv64::run` and
-//!   `wasmos_rv64::run_cached` across arbitrary bytes, external code/permission mutations,
-//!   direct-mapped cache collisions, and structured self-modifying RV64IMAFDCV programs.
-//!
-//! And for `wasmos-aarch64` (`docs/arch.md` §8.15), in [`a64`]:
+//! Fuzz harnesses for `wasmos-aarch64` (`docs/arch.md` §8.15), in [`a64`]:
 //! - [`fuzz_a64_decode`]: every word decodes, and the decoder and the SIMD unit agree.
 //! - [`fuzz_a64_execute`]: what an instruction changes is what the decoder says it writes, a
 //!   fault changes nothing, and `step` is `run` of one instruction.
@@ -18,16 +10,9 @@
 
 mod a64;
 mod a64_cached;
-mod bus;
-mod cached;
-mod decode;
-mod execute;
 
 pub use a64::{fuzz_a64_decode, fuzz_a64_execute};
 pub use a64_cached::fuzz_a64_run_vs_cached;
-pub use cached::fuzz_run_vs_cached;
-pub use decode::fuzz_decode;
-pub use execute::fuzz_execute;
 
 /// Aborts immediately with `msg` if `ok` is false so both `libFuzzer` and `cargo test` fail
 /// cleanly without relying on `panic!` or `unwrap`.
@@ -113,10 +98,7 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{
-        fuzz_a64_decode, fuzz_a64_execute, fuzz_a64_run_vs_cached, fuzz_decode, fuzz_execute, fuzz_run_vs_cached,
-        Cursor,
-    };
+    use super::{fuzz_a64_decode, fuzz_a64_execute, fuzz_a64_run_vs_cached, Cursor};
 
     fn make_input(seed: u64, len: usize) -> Vec<u8> {
         let seed_bytes = seed.to_le_bytes();
@@ -124,40 +106,6 @@ mod tests {
         let mut out = vec![0_u8; len];
         cur.fill(&mut out);
         out
-    }
-
-    #[test]
-    fn decode_handles_edge_encodings_and_random_streams() {
-        fuzz_decode(&[]);
-        fuzz_decode(&[0]);
-        fuzz_decode(&[0xff, 0xff]);
-        fuzz_decode(&[0xff, 0xff, 0xff]);
-        fuzz_decode(&[0x00, 0x00, 0x00, 0x00, 0x73, 0x00, 0x10, 0x00]);
-        for i in 0_u64..1_500 {
-            let len = usize::try_from((i.wrapping_mul(37)) & 255).unwrap_or(64);
-            fuzz_decode(&make_input(0xd3c0_de00_u64.wrapping_add(i), len));
-        }
-    }
-
-    #[test]
-    fn execute_preserves_hart_and_fault_invariants() {
-        fuzz_execute(&[]);
-        fuzz_execute(&[0x73, 0x00, 0x00, 0x00]);
-        fuzz_execute(&[0x73, 0x00, 0x10, 0x00]);
-        for i in 0_u64..1_000 {
-            let len = usize::try_from(32_u64.wrapping_add((i.wrapping_mul(53)) & 511)).unwrap_or(128);
-            fuzz_execute(&make_input(0xe8ec_0000_u64.wrapping_add(i), len));
-        }
-    }
-
-    #[test]
-    fn run_cached_matches_run_across_raw_and_self_modifying_inputs() {
-        fuzz_run_vs_cached(&[]);
-        fuzz_run_vs_cached(&[0x01, 0x00, 0x82, 0x80]);
-        for i in 0_u64..1_500 {
-            let len = usize::try_from(16_u64.wrapping_add((i.wrapping_mul(71)) & 511)).unwrap_or(128);
-            fuzz_run_vs_cached(&make_input(0xcac4_e000_u64.wrapping_add(i), len));
-        }
     }
 
     #[test]

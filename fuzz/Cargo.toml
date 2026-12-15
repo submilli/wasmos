@@ -6,7 +6,7 @@ version = "0.2.13"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
-description = "Fuzz targets for the wasmos-rv64 and wasmos-aarch64 decoders and executors"
+description = "Fuzz targets for the wasmos-aarch64 decoder and executor"
 
 [package.metadata]
 cargo-fuzz = true
@@ -14,27 +14,6 @@ cargo-fuzz = true
 [lib]
 name = "wasmos_rv64_fuzz"
 path = "src/lib.rs"
-
-[[bin]]
-name = "decode"
-path = "fuzz_targets/decode.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "execute"
-path = "fuzz_targets/execute.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "run_vs_cached"
-path = "fuzz_targets/run_vs_cached.rs"
-test = false
-doc = false
-bench = false
 
 [[bin]]
 name = "a64_decode"
@@ -60,7 +39,6 @@ bench = false
 [dependencies]
 libfuzzer-sys = "0.4"
 wasmos-aarch64 = { path = "../crates/aarch64" }
-wasmos-rv64 = { path = "../crates/rv64" }
 
 [lints.rust]
 unsafe_code = "forbid"

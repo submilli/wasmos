@@ -1,16 +1,12 @@
-//! What the tests of `fork` under RV64 code share (`rv64_dyncall_fork.rs`): the pieces of a
-//! program written as `postlink --dyncall-may-fork` leaves one (`docs/abi.md` §8.1). Every
-//! function between `_start` and the fork returns when it finds the thread unwinding, and
-//! when it is entered rewinding it makes the call it was in again, with only the target of a
-//! gate call right.
+//! What the tests of `fork` under generated AArch64 code share (`a64_dyncall_fork.rs`): the
+//! pieces of a program written as `postlink --dyncall-may-fork` leaves one (`docs/abi.md`
+//! §8.1). Every function between `_start` and the fork returns when it finds the thread
+//! unwinding, and when it is entered rewinding it makes the call it was in again, with only
+//! the target of a gate call right.
 
 use wasmos_abi::TargetHeader;
 
-use super::asm::addi;
-use super::{
-    A0, A1, Code, RA, RET, RX, S0, SP, STACK_POINTER, T0, T1, add, fmv_d_x, fmv_x_d, jalr, ld, map, sd,
-};
-use super::run_wasm;
+use super::{Code, RX, STACK_POINTER, map, run_wasm};
 use crate::support::{Arg, WasmProg, decode_i64s, kernel_block, linux, push_sleb, push_uleb};
 
 pub const FLAGS: u32 = TargetHeader::FLAG_FORK_INSTRUMENTED
@@ -21,14 +17,6 @@ pub const I64: u8 = 0x7e;
 pub const RUNNING: u32 = kernel_block::STATE_RUNNING;
 pub const UNWINDING: u32 = kernel_block::STATE_UNWINDING;
 pub const REWINDING: u32 = kernel_block::STATE_REWINDING;
-
-// Registers the shared helpers do not name: a callee-saved one of each kind, and temporaries.
-pub const S1: u8 = 9;
-pub const T2: u8 = 7;
-pub const T3: u8 = 28;
-pub const T4: u8 = 29;
-pub const A4: u8 = 14;
-pub const FS0: u8 = 8;
 
 /// What a rewinding caller passes where an argument was: the kernel must not look at it.
 pub const GARBAGE: i64 = 0xbad0;
@@ -154,39 +142,6 @@ pub fn forks(p: &mut WasmProg, cells: &Cells, unwinding: &[u8]) -> u64 {
     ]
     .concat();
     p.add_table_func(&[], &[I64], &[(1, I64)], body)
-}
-
-/// `long f(long x, long *out)`, in RV64 code: it does `fork`, which leaves the result of a
-/// `fork` in `a0`, stores that at `out`, and returns `3 * x + 3`. The sum is of `x` from its
-/// stack frame, `x + 1` from a callee-saved register and `x + 2` from a callee-saved float
-/// register, so it is right only if the hart and its stack are what they were.
-pub fn around(fork: &[u32]) -> Vec<u32> {
-    let mut words = vec![
-        addi(SP, SP, -32),
-        sd(RA, SP, 24),
-        sd(A0, SP, 8),
-        addi(S0, A0, 1),
-        add(S1, A1, 0),
-        addi(T1, A0, 2),
-        fmv_d_x(FS0, T1),
-    ];
-    words.extend_from_slice(fork);
-    words.extend([
-        sd(A0, S1, 0),
-        ld(T1, SP, 8),
-        add(T1, T1, S0),
-        fmv_x_d(T2, FS0),
-        add(A0, T1, T2),
-        ld(RA, SP, 24),
-        addi(SP, SP, 32),
-        RET,
-    ]);
-    words
-}
-
-/// A call of table entry `index` that returns to the next instruction.
-pub fn call_entry(index: u64) -> [u32; 2] {
-    [addi(T0, 0, index as i32), jalr(RA, T0)]
 }
 
 /// The start of `_start`: what it does when it is entered for the first time, and not when it

@@ -8,7 +8,6 @@ pub mod backtrace;
 pub mod errno;
 pub mod image;
 pub mod linux;
-pub mod riscv64;
 pub mod signal;
 pub mod spawn;
 pub mod syscalls;
@@ -20,11 +19,11 @@ pub use errno::Errno;
 pub const PAGE_SIZE: u64 = 65_536;
 pub const PAGE_SHIFT: u32 = 16;
 
-/// Boundary between Wasm function-table indices (`< DYN_BASE`) and RV64 `PROT_EXEC`
+/// Boundary between Wasm function-table indices (`< DYN_BASE`) and AArch64 `PROT_EXEC`
 /// machine-code addresses (`>= DYN_BASE`, `docs/abi.md` §1, §12).
 pub const DYN_BASE: u64 = 0x0100_0000;
 
-/// Reserved table slot 1: `SIG_IGN` and the RV64 dynamic-call return sentinel (`docs/abi.md` §1, §12.2).
+/// Reserved table slot 1: `SIG_IGN` and the AArch64 dynamic-call return sentinel (`docs/abi.md` §1, §12.2).
 pub const DYN_RETURN_SENTINEL: u64 = 1;
 
 /// First callable function-table index (`docs/abi.md` §1, §2.2).
@@ -34,8 +33,7 @@ pub const TABLE_BASE: u64 = 2;
 /// a restartable `SA_RESTART` syscall (`docs/abi.md` §5.5, §10.5).
 pub const RESTART_SYSCALL: i64 = -512;
 
-/// Default address-space size per process (256 GiB, as Linux gives a process on riscv64 with
-/// Sv39 paging; `docs/abi.md` §3).
+/// Default address-space size per process (256 GiB; `docs/abi.md` §3).
 pub const DEFAULT_TASK_SIZE: u64 = 256 << 30;
 
 /// Minimum per-thread `fork` unwind frame buffer size (512 KiB, `docs/abi.md` §8.1).
@@ -47,27 +45,15 @@ pub const ARG_MAX_BYTES: usize = 2 << 20;
 /// Maximum length of a single `execve` argument or environment string (128 KiB, `docs/abi.md` §4).
 pub const ARG_SINGLE_MAX_BYTES: usize = 128 << 10;
 
-/// `AT_HWCAP` value advertising RV64IMAFDCV (`docs/abi.md` §4, §12.5).
-pub const AT_HWCAP_RV64GCV: u64 = 0x0020_112D;
-
-/// `AT_HWCAP` of a translated `linux/aarch64` executable: `FP`, `ASIMD`, `CRC32` and
+/// `AT_HWCAP` of an AArch64 executable or dynamic-code guest: `FP`, `ASIMD`, `CRC32` and
 /// `ATOMICS` (`docs/abi.md` §18.4).
 pub const AT_HWCAP_AARCH64: u64 = 0x183;
-
-/// `SYS_riscv_flush_icache` local-hart flag (`docs/abi.md` §12.5).
-pub const SYS_RISCV_FLUSH_ICACHE_LOCAL: u64 = 1;
-
-/// The `isa` line of `/proc/cpuinfo`: the RV64 instruction set executable memory runs
-/// (`docs/abi.md` §12.5, `docs/arch.md` §8.9).
-pub const RV64_ISA: &str = "rv64imafdcv_zicsr_zifencei_zba_zbb_zbs";
 
 /// Runtime import/export names (`docs/abi.md` §2.4, §2.5).
 pub const SUBMILLI_MODULE: &str = "submilli";
 pub const SUBMILLI_MEMORY_IMPORT: &str = "memory";
 pub const SUBMILLI_KERNEL_BLOCK_IMPORT: &str = "__kernel_block";
 pub const SUBMILLI_DYNCALL_PREFIX: &str = "dyncall_";
-/// The vector unit of a translated RISC-V executable (`docs/abi.md` §16.9).
-pub const SUBMILLI_RV64_VECTOR_IMPORT: &str = "__rv64_vector";
 /// Runs one instruction of a translated AArch64 executable on the reference executor
 /// (`docs/abi.md` §18.9).
 pub const SUBMILLI_A64_EXEC_IMPORT: &str = "__a64_exec";

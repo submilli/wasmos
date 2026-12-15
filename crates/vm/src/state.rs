@@ -3,7 +3,7 @@
 //!
 //! [`StoreData`] holds **only** the [`Os`] handle, active `pid`, `current_tid`, the
 //! [`StoreBudgetLimiter`], the reservation behind the process memory, and the decode cache of
-//! the RV64 code in it — zero kernel state or process/thread tables live inside a `Store`.
+//! the generated AArch64 code in it — zero kernel state or process/thread tables live inside a `Store`.
 
 #![forbid(unsafe_code)]
 
@@ -190,16 +190,14 @@ impl ResourceLimiter for StoreBudgetLimiter {
     }
 
     /// With the translating tier, also one for each region and one for what the regions
-    /// share, which has their table (`docs/arch.md` §8.13). The tier of each instruction set
-    /// has its own table (§8.16); the regions are counted once, since a process generates
-    /// code of one.
+    /// share, which has their table (`docs/arch.md` §8.16).
     fn instances(&self) -> usize {
-        let tier = self.limits.regions.saturating_add(usize::from(self.limits.regions > 0).saturating_mul(2));
+        let tier = self.limits.regions.saturating_add(usize::from(self.limits.regions > 0));
         self.limits.instances.saturating_add(tier)
     }
 
     fn tables(&self) -> usize {
-        self.limits.tables.saturating_add(usize::from(self.limits.regions > 0).saturating_mul(2))
+        self.limits.tables.saturating_add(usize::from(self.limits.regions > 0))
     }
 
     fn memories(&self) -> usize {
@@ -463,7 +461,6 @@ impl DynamicProcessVm {
                 path: m.path.clone(),
                 soname: (!m.soname.is_empty()).then(|| m.soname.clone()),
                 flags: m.target_header.flags,
-                is_riscv_aot: false,
                 is_aarch64_aot: false,
                 dylink_table_slots: m.func_slots.keys().cloned().collect(),
             })

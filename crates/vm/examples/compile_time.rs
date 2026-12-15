@@ -1,11 +1,10 @@
-//! Times what turns a program into machine code, for the benchmark of `docs/arch-plan.md`
-//! M4-21 (`tests/bench/rv64_exe.py`).
+//! Times what turns a program into machine code.
 //!
 //! ```text
 //! cargo run --release -p wasmos-vm --example compile_time -- FILE [OUT]
 //! ```
 //!
-//! `FILE` is a `linux/riscv64` or `linux/aarch64` executable or a WebAssembly module. Prints
+//! `FILE` is a `linux/aarch64` executable or a WebAssembly module. Prints
 //! one line: `analyse_ns=... compile_ns=... compiled_bytes=...`. For an executable `analyse_ns`
 //! is its translator's `translate`: decoding, function and block recovery, the register dataflow
 //! and the module's description. The translator lowers each function to Cranelift IR only
@@ -27,10 +26,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let bytes = std::fs::read(&path)?;
     let format = ImageFormat::sniff(&bytes);
     let start = Instant::now();
-    match format {
-        Some(ImageFormat::Riscv64Elf) => drop(wasmos_rv64_aot::translate(&bytes).map_err(|e| e.to_string())?),
-        Some(ImageFormat::Aarch64Elf) => drop(wasmos_aarch64_aot::translate(&bytes).map_err(|e| e.to_string())?),
-        _ => {}
+    if let Some(ImageFormat::Aarch64Elf) = format {
+        drop(wasmos_aarch64_aot::translate(&bytes).map_err(|e| e.to_string())?);
     }
     let analyse_ns = if format.is_some_and(ImageFormat::is_elf) { start.elapsed().as_nanos() } else { 0 };
     // A new Host has an empty module cache and, made this way, no disk cache.

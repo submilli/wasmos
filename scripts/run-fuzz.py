@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Build and run the coverage-guided `libFuzzer` targets of `wasmos-rv64` (`arch-plan.md`
-M4-13) and `wasmos-aarch64` (`docs/arch.md` section 8.15).
+"""Build and run the coverage-guided `libFuzzer` targets of `wasmos-aarch64`
+(`docs/arch.md` section 8.15).
 
 Compiles `fuzz/Cargo.toml` on nightly Rust with LLVM SanitizerCoverage + AddressSanitizer
-and runs each target (`decode`, `execute`, `run_vs_cached`, `a64_decode`, `a64_execute`) for
-`--seconds` per target.
+and runs each target (`a64_decode`, `a64_execute`) for `--seconds` per target.
 """
 
 from __future__ import annotations
@@ -18,7 +17,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FUZZ_MANIFEST = ROOT / "fuzz" / "Cargo.toml"
-TARGETS = ("decode", "execute", "run_vs_cached", "a64_decode", "a64_execute")
+TARGETS = ("a64_decode", "a64_execute")
 
 SANCOV_RUSTFLAGS = " ".join(
     [
@@ -95,7 +94,7 @@ def main() -> int:
     subprocess.run(build_cmd, cwd=ROOT, env=env, check=True)
 
     bin_dir = ROOT / "fuzz" / "target" / triple / "release"
-    with tempfile.TemporaryDirectory(prefix="wasmos-rv64-fuzz-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="wasmos-a64-fuzz-") as tmp:
         tmp_root = pathlib.Path(tmp)
         for target in args.targets:
             corpus_dir = tmp_root / f"corpus-{target}"

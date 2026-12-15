@@ -61,11 +61,6 @@ pub(super) fn encode(cpu: &Cpu, pending: Pending) -> Vec<u8> {
     bytes
 }
 
-/// Whether `word`, the first of the [`BYTES`] on top of a frame buffer, starts a record.
-pub(super) const fn is_tag(word: u64) -> bool {
-    word & !0xff == MAGIC && matches!(word & 0xff, KIND_CALL | KIND_FORK)
-}
-
 /// The hart and what it was waiting for, from the bytes [`encode`] wrote. `None` if they are
 /// not a record.
 pub(super) fn decode(bytes: &[u8]) -> Option<(Cpu, Pending)> {
@@ -124,7 +119,6 @@ mod tests {
             let bytes = encode(&cpu, pending);
             assert_eq!(bytes.len(), BYTES);
             assert_eq!(bytes.len() % 16, 0, "the top of the frame buffer stays aligned");
-            assert!(is_tag(u64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8]))));
             assert_eq!(decode(&bytes), Some((cpu.clone(), pending)));
         }
     }
@@ -139,10 +133,7 @@ mod tests {
             let mut bad = good.clone();
             bad[at] = value;
             assert_eq!(decode(&bad), None, "byte {at} = {value}");
-            assert!(!is_tag(u64::from_le_bytes(bad[..8].try_into().unwrap_or([0; 8]))));
         }
-        // The record of RV64 code is not one of AArch64 code.
-        assert!(!is_tag(u64::from_le_bytes(*b"\0rv64rec") | 1));
     }
 
     #[test]

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Verify that every committed binary test fixture is recorded in manifest.json
 with its SHA-256, toolchain digest, and valid ABI v2 `submilli.target` header
-(for a `linux/riscv64` or `linux/aarch64` `.elf` fixture: an executable header of that
-machine).
+(for a `linux/aarch64` `.elf` fixture: an executable header of that machine).
 """
 
 from __future__ import annotations
@@ -73,13 +72,13 @@ def parse_target_header_v2(data: bytes) -> tuple[int, int, int, int]:
 
 
 # `e_machine` of the `.elf` fixtures under each directory.
-ELF_MACHINES = {"rv64": (243, "EM_RISCV"), "aarch64": (183, "EM_AARCH64")}
+ELF_MACHINES = {"aarch64": (183, "EM_AARCH64")}
 
 
 def check_elf(rel: str, data: bytes) -> None:
-    """A `.elf` fixture is a `linux/riscv64` or `linux/aarch64` executable, which the kernel
-    translates into an ABI v2 module itself (docs/abi.md sections 16 and 18): it carries no
-    target header to check. Its machine is the one its directory is for."""
+    """A `.elf` fixture is a `linux/aarch64` executable, which the kernel translates into an
+    ABI v2 module itself (docs/abi.md section 18): it carries no target header to check. Its
+    machine is the one its directory is for."""
     top = rel.split("/", 1)[0]
     if top not in ELF_MACHINES:
         raise ValueError(f"an ELF fixture outside {sorted(ELF_MACHINES)}")

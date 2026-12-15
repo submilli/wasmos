@@ -83,11 +83,11 @@ impl Signature {
     }
 
     /// The types of the parameters, in order.
-    pub(super) fn params(&self) -> impl Iterator<Item = Scalar> + '_ {
+    pub(in crate::dyncall) fn params(&self) -> impl Iterator<Item = Scalar> + '_ {
         self.params.iter().map(|&(scalar, _)| scalar)
     }
 
-    pub(super) const fn result(&self) -> Option<Scalar> {
+    pub(in crate::dyncall) const fn result(&self) -> Option<Scalar> {
         self.result
     }
 

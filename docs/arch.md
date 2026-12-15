@@ -577,16 +577,16 @@ This is the common process-creation path for language runtimes, and it works und
 
 `vfork` is defined as `fork`. A borrowed-address-space `vfork` is an open optimisation ([Appendix D](#appendix-d-open-questions)).
 
-## 8. Dynamic code (RV64)
+## 8. Dynamic code
 
 ### 8.1 Model
 
-Wasm modules cannot be modified at run time, but Linux programs emit machine code: libffi closures, JIT compilers, PCRE2, `tcc -run`. WasmOS defines one machine-code ISA for memory mapped `PROT_EXEC`: **RV64GCV** (riscv64, LP64D, little-endian). A memory-safe interpreter in the host executes it against the process's linear memory.
+Wasm modules cannot be modified at run time, but Linux programs emit machine code: libffi closures, JIT compilers, PCRE2, `tcc -run`. WasmOS defines one machine-code ISA for memory mapped `PROT_EXEC`: **AArch64 (A64)**, little-endian (see [8.16](#816-generated-aarch64-code)). A memory-safe interpreter and hot-region translating tier in the host execute it against the process's linear memory.
 
-A process can ask for **AArch64** instead, and everything in this section then has its counterpart for that instruction set ([8.16](#816-generated-aarch64-code)). RV64 is what a process generates unless it says otherwise, and the sections up to 8.14 describe it.
+*(Historical note: WasmOS originally also supported RV64GCV dynamic code and `linux/riscv64` AOT translation via `wasmos-rv64` and `wasmos-rv64-aot`; RV64 support was removed in favour of AArch64 in SUB-2718. Sections 8.1–8.14 retain their numbering for reference alongside the AArch64 sections 8.15–8.17.)*
 
-- No host executable pages are created. The Wasm sandbox boundary is unchanged.
-- riscv64 Linux uses the same generic syscall numbers and struct layouts the kernel already implements, so `ecall` maps straight onto the syscall dispatcher.
+- No host executable pages are created for interpreted/Cranelift-compiled code. The Wasm sandbox boundary is unchanged.
+- AArch64 Linux uses the same generic syscall numbers and struct layouts the kernel already implements, so `svc` maps straight onto the syscall dispatcher.
 
 ### 8.2 Function pointers and the gate
 
@@ -782,9 +782,11 @@ Node also creates child processes through libuv, which forks and then execs on L
 
 What the port changes in V8, and what it measured, is in arch-plan M4-17.
 
-### 8.12 Whole RISC-V executables, translated ahead of time
+### 8.12 Whole ELF executables, translated ahead of time
 
-Sections 8.1 to 8.11 are about RISC-V code a WebAssembly program writes into its own memory at run time. A `linux/riscv64` *executable* is a different case: all of its code is known before it starts. This section is about one that is statically linked; one with shared libraries is made of several such translations ([8.14](#814-dynamically-linked-risc-v-executables)). The kernel translates it ahead of time, in the `wasmos-rv64-aot` crate, and runs the result as an ordinary process. The guest-visible contract is [`abi.md` section 16](abi.md#16-risc-v-executables).
+*(Note: `wasmos-rv64-aot` has been removed; the architecture described here is implemented for `linux/aarch64` by `wasmos-aarch64-aot` — see [8.15](#815-aarch64-executables) and [`abi.md` section 18](abi.md#18-aarch64-executables).)*
+
+Sections 8.1 to 8.11 are about machine code a WebAssembly program writes into its own memory at run time. A `linux/aarch64` *executable* is a different case: all of its code is known before it starts. This section is about one that is statically linked; one with shared libraries is made of several such translations ([8.14](#814-dynamically-linked-risc-v-executables)). The kernel translates it ahead of time and runs the result as an ordinary process.
 
 **No WebAssembly in the middle.** The translator reads RISC-V instructions, with the decoder it shares with the interpreter ([8.4](#84-the-interpreter)), and writes Cranelift IR, the register-based SSA form the engine's compiler consumes. Going through WebAssembly would force every function through a stack machine with structured control flow and then ask the compiler to undo it.
 

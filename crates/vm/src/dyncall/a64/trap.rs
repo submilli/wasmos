@@ -17,7 +17,6 @@ use wasmos_aarch64::decode::SP;
 use wasmos_aarch64::{Cpu, Fault};
 use wasmos_abi::PAGE_SIZE;
 use wasmos_kernel::mem::GuestMem;
-use wasmos_kernel::mm::CodeArch;
 use wasmos_kernel::signal::{FaultContext, SIGBUS, SIGILL, SIGSEGV};
 use wasmtime::Caller;
 
@@ -89,7 +88,7 @@ pub(super) fn raise(
         return Ok(false);
     }
     let (sig, addr) = signal_of(fault, cpu.pc());
-    let context = FaultContext { sig, pc: cpu.pc(), regs: block, arch: CodeArch::Aarch64 };
+    let context = FaultContext { sig, pc: cpu.pc(), regs: block };
     if !lock_caller_kernel(os)?.raise_code_fault(task.pid, task.tid, context, addr) {
         return Ok(false);
     }

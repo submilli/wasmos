@@ -3,7 +3,7 @@
 mod support;
 mod wasm_builders;
 
-use wasmos_abi::{Errno, AT_HWCAP_RV64GCV, DYN_BASE};
+use wasmos_abi::{DYN_BASE, Errno};
 use wasmos_kernel::vfs::BaseImage;
 use wasmos_vm::{GuestFault, Host, KernelError, OsConfig, RunOutput};
 
@@ -338,72 +338,4 @@ fn function_table_is_capped_below_dyn_base() {
     let budget = std::sync::Arc::clone(os.budget());
     assert!(test_runtime().block_on(os.run()).is_err());
     assert_eq!(budget.used(), 0);
-}
-
-#[test]
-fn riscv_syscalls_and_at_hwcap_follow_abi_v2() {
-    let mut body = Vec::new();
-    body.extend_from_slice(&[0x23, 0x00, 0x22, 0x00]);
-    body.extend_from_slice(&[
-        0x29, 3, 0, 0x42, 2, 0x7c, 0x42, 8, 0x7e, 0x20, 0x00, 0x7c, 0x21, 0x00,
-    ]);
-    body.extend_from_slice(&[
-        0x02, 0x40, 0x03, 0x40, 0x20, 0x00, 0x29, 3, 0, 0x50, 0x0d, 0x01,
-    ]);
-    body.extend_from_slice(&[
-        0x20, 0x00, 0x42, 8, 0x7c, 0x21, 0x00, 0x0c, 0x00, 0x0b, 0x0b, 0x20, 0x00, 0x42, 8, 0x7c,
-        0x21, 0x00,
-    ]);
-    body.extend_from_slice(&[
-        0x02, 0x40, 0x03, 0x40, 0x20, 0x00, 0x29, 3, 0, 0x50, 0x04, 0x40, 0x41, 10, 0x10, 1, 0x1a,
-        0x0b,
-    ]);
-    body.extend_from_slice(&[
-        0x20, 0x00, 0x29, 3, 0, 0x42, 16, 0x51, 0x04, 0x40, 0x20, 0x00, 0x29, 3, 8, 0x21, 0x01,
-        0x0c, 0x02, 0x0b,
-    ]);
-    body.extend_from_slice(&[
-        0x20, 0x00, 0x42, 16, 0x7c, 0x21, 0x00, 0x0c, 0x00, 0x0b, 0x0b, 0x20, 0x01, 0x42,
-    ]);
-    push_sleb(&mut body, i64::try_from(AT_HWCAP_RV64GCV).unwrap_or(0));
-    body.extend_from_slice(&[0x52, 0x04, 0x40, 0x41, 11, 0x10, 1, 0x1a, 0x0b]);
-    body.extend_from_slice(&[0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x41, 0, 0x10, 2, 0x42]);
-    push_sleb(&mut body, 0); // `riscv_hwprobe` with no pairs
-    body.extend_from_slice(&[0x52, 0x04, 0x40, 0x41, 12, 0x10, 1, 0x1a, 0x0b]);
-    body.extend_from_slice(&[
-        0x42, 0, 0x42, 0, 0x42, 0, 0x10, 3, 0x42, 0, 0x52, 0x04, 0x40, 0x41, 13, 0x10, 1, 0x1a,
-        0x0b,
-    ]);
-    body.extend_from_slice(&[
-        0x42, 0, 0x42, 0, 0x42, 1, 0x10, 3, 0x42, 0, 0x52, 0x04, 0x40, 0x41, 14, 0x10, 1, 0x1a,
-        0x0b,
-    ]);
-    body.extend_from_slice(&[0x42, 0, 0x42, 0, 0x42, 2, 0x10, 3, 0x42]);
-    push_sleb(&mut body, Errno::Einval.to_syscall_ret());
-    body.extend_from_slice(&[
-        0x52, 0x04, 0x40, 0x41, 15, 0x10, 1, 0x1a, 0x0b, 0x41, 1, 0x42,
-    ]);
-    push_sleb(&mut body, 0x1_2000);
-    body.extend_from_slice(&[0x42, 9, 0x10, 0, 0x1a, 0x41, 0, 0x10, 1, 0x1a]);
-
-    let wasm = MinV2Mod {
-        extra_funcs: &[
-            ("linux", "SYS_riscv_hwprobe", 3),
-            ("linux", "SYS_riscv_flush_icache", 4),
-        ],
-        start_locals: &[(2, 0x7e)],
-        start_body: &body,
-        data_segs: &[(0x1_2000, b"RISCV_OK\n")],
-        types_extra: &[
-            (&[0x7e, 0x7e, 0x7e, 0x7e, 0x7f], &[0x7e]),
-            (&[0x7e, 0x7e, 0x7e], &[0x7e]),
-        ],
-        ..MinV2Mod::default()
-    }
-    .encode();
-    let out = run_in_os(&wasm, "/bin/riscv", 64 << 20);
-    assert!(out.is_ok(), "riscv module failed: {out:?}");
-    let Ok(out) = out else { return };
-    assert_eq!(out.exit_code, 0);
-    assert_eq!(out.stdout, b"RISCV_OK\n");
 }

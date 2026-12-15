@@ -1,49 +1,30 @@
-//! What the dynamic-call tests share: RV64 functions written out as instruction words, and a
-//! guest that maps them executable and calls them through `submilli.dyncall_<sig>` imports,
-//! as a gate would (`docs/abi.md` §12.1).
+//! What the dynamic-call tests share: guest helpers that map generated code executable,
+//! call it through `submilli.dyncall_<sig>` imports, poll signals, and compare interpreted
+//! vs translated runs (`docs/abi.md` §12.1, §12.9).
 
 // Each test binary uses its own part of this.
 #![allow(dead_code)]
 
-#[path = "../rv64_fp/asm.rs"]
-pub mod asm;
-pub mod forking;
-
-use std::sync::Arc;
-use std::time::Duration;
-
-use asm::{addi, b_type, i_type, op_fp, r_type, s_type};
-
 use wasmos_abi::EXPORT_SIGNAL_POLL;
-use wasmos_kernel::state::ThreadState;
-
 use wasmos_vm::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 
 use crate::support::{
-    Arg, BaseImage, Console, DYN_BASE, OsConfig, PAGE_SIZE, RunOutput, WasmProg, linux,
-    new_host, push_uleb, run_wasm_with_limits, start_os, strs, test_runtime,
+    Arg, DYN_BASE, PAGE_SIZE, RunOutput, WasmProg, linux, push_uleb, run_wasm_with_limits,
 };
 
-/// Limits under which RV64 code only ever runs on the interpreter.
+/// Limits under which generated code only ever runs on the interpreter.
 pub const INTERPRETED: StoreResourceLimits = StoreResourceLimits { regions: 0, ..DEFAULT_PROCESS_STORE_LIMITS };
-/// Limits under which every block of RV64 code is translated before it first runs
-/// (`docs/arch.md` §8.13).
+/// Limits under which every block of generated code is translated before it first runs
+/// (`docs/arch.md` §8.16).
 pub const TRANSLATED: StoreResourceLimits = StoreResourceLimits { region_heat: 0, ..DEFAULT_PROCESS_STORE_LIMITS };
 
-/// Runs `wasm` at `/bin/test` twice, with its RV64 code interpreted and with it translated,
+/// Runs `wasm` at `/bin/test` twice, with its generated code interpreted and with it translated,
 /// and returns what the second run did, which must be what the first did: the two run the
 /// same instructions.
 pub fn run_wasm(wasm: &[u8], argv: &[&str], env: &[&str], stdin: &[u8]) -> RunOutput {
     assert!(argv == ["/bin/test"] && env.is_empty() && stdin.is_empty(), "only the plain run is done twice");
     let (interpreted, translated) = run_both(wasm);
     assert_eq!(interpreted.stdout, translated.stdout, "translated code wrote something else");
-    translated
-}
-
-/// [`run_wasm`] for a program that writes what a clock said: the two runs must write as much.
-pub fn run_wasm_reading_clocks(wasm: &[u8]) -> RunOutput {
-    let (interpreted, translated) = run_both(wasm);
-    assert_eq!(interpreted.stdout.len(), translated.stdout.len(), "translated code wrote more or less");
     translated
 }
 
@@ -69,109 +50,13 @@ pub fn dump_counts(p: &mut WasmProg, path: i64, buf: i64) {
     p.drop_top();
 }
 
-pub const RA: u8 = 1;
-pub const SP: u8 = 2;
-pub const T0: u8 = 5;
-pub const T1: u8 = 6;
-pub const S0: u8 = 8;
-pub const A0: u8 = 10;
-pub const A1: u8 = 11;
-pub const A2: u8 = 12;
-pub const A3: u8 = 13;
-pub const A7: u8 = 17;
-pub const S11: u8 = 27;
-/// Float registers: two temporaries, and the first and the last argument register.
-pub const FT0: u8 = 0;
-pub const FT1: u8 = 1;
-pub const FA0: u8 = 10;
-pub const FA1: u8 = 11;
-pub const FA7: u8 = 17;
-
 /// Where a guest's code is: the first mapping the kernel places is at `DYN_BASE`.
 pub const CODE: u64 = DYN_BASE;
 
 pub const RW: i32 = linux::PROT_READ | linux::PROT_WRITE;
 pub const RX: i32 = linux::PROT_READ | linux::PROT_EXEC;
 
-/// `ret`: `jalr x0, 0(ra)`.
-pub const RET: u32 = 0x0000_8067;
-pub const EBREAK: u32 = 0x0010_0073;
-
-pub fn jalr(rd: u8, rs1: u8) -> u32 {
-    i_type(0x67, 0, rd, rs1, 0)
-}
-
-pub fn add(rd: u8, rs1: u8, rs2: u8) -> u32 {
-    r_type(0x33, 0, 0, rd, rs1, rs2)
-}
-
-pub fn sub(rd: u8, rs1: u8, rs2: u8) -> u32 {
-    r_type(0x33, 0, 0x20, rd, rs1, rs2)
-}
-
-pub fn or(rd: u8, rs1: u8, rs2: u8) -> u32 {
-    r_type(0x33, 6, 0, rd, rs1, rs2)
-}
-
-pub fn slli(rd: u8, rs1: u8, shift: i32) -> u32 {
-    i_type(0x13, 1, rd, rs1, shift)
-}
-
-pub fn ld(rd: u8, rs1: u8, offset: i32) -> u32 {
-    i_type(0x03, 3, rd, rs1, offset)
-}
-
-pub fn sd(rs2: u8, rs1: u8, offset: i32) -> u32 {
-    s_type(0x23, 3, rs1, rs2, offset)
-}
-
-pub fn bne(rs1: u8, rs2: u8, offset: i32) -> u32 {
-    b_type(1, rs1, rs2, offset)
-}
-
-/// `fadd` (`funct5` 0), `fsub` (1) or `fmul` (2) in single (`fmt` 0) or double (1) precision.
-pub fn farith(funct5: u32, fmt: u32, rd: u8, rs1: u8, rs2: u8) -> u32 {
-    op_fp(funct5, fmt, 0, rd, rs1, rs2)
-}
-
-/// `fcvt.d.w` (`long` false) or `fcvt.d.l`: an integer register to a double.
-pub fn fcvt_d_int(rd: u8, rs1: u8, long: bool) -> u32 {
-    op_fp(0x1a, 1, 0, rd, rs1, if long { 2 } else { 0 })
-}
-
-/// `fcvt.d.s`: a single to a double.
-pub fn fcvt_d_s(rd: u8, rs1: u8) -> u32 {
-    op_fp(0x08, 1, 0, rd, rs1, 0)
-}
-
-/// `fmv.x.d`: the bits of a float register.
-pub fn fmv_x_d(rd: u8, rs1: u8) -> u32 {
-    op_fp(0x1c, 1, 0, rd, rs1, 0)
-}
-
-/// `fmv.d.x`: bits into a float register.
-pub fn fmv_d_x(rd: u8, rs1: u8) -> u32 {
-    op_fp(0x1e, 1, 0, rd, rs1, 0)
-}
-
-/// A tail call of function-table entry `index`: `ra` stays what the caller left in it, so
-/// the entry returns to the caller of this code.
-pub fn tail_call(index: u64) -> [u32; 2] {
-    [addi(T0, 0, index as i32), jalr(0, T0)]
-}
-
-/// A function with a frame that runs `before`, calls function-table entry `index`, runs
-/// `after` and returns. The frame is `frame` bytes, with `ra` saved at its top.
-pub fn calling(index: u64, frame: i32, before: &[u32], after: &[u32]) -> Vec<u32> {
-    let mut words = vec![addi(SP, SP, -frame), sd(RA, SP, frame - 8)];
-    words.extend_from_slice(before);
-    words.extend([addi(T0, 0, index as i32), jalr(RA, T0)]);
-    words.extend_from_slice(after);
-    words.extend([ld(RA, SP, frame - 8), addi(SP, SP, frame), RET]);
-    words
-}
-
-/// RV64 functions, one after another from [`CODE`].
+/// Generated functions, one after another from [`CODE`].
 #[derive(Default)]
 pub struct Code {
     words: Vec<u32>,
@@ -265,56 +150,6 @@ pub fn call(p: &mut WasmProg, sig: &str, args: &[V], target: u64) {
     p.record_local_i64(loc);
 }
 
-/// A program that has its RV64 code mapped at [`CODE`] and calls into it.
-pub struct Guest {
-    pub p: WasmProg,
-}
-
-impl Guest {
-    /// The code is written to a writable mapping, which is then made executable and flushed,
-    /// as a code generator does on Linux.
-    pub fn new(code: &Code) -> Self {
-        Self::from_prog(WasmProg::new(), code)
-    }
-
-    /// [`Self::new`] in a program that already has something: the functions of its table,
-    /// whose indices the code was written with.
-    pub fn from_prog(p: WasmProg, code: &Code) -> Self {
-        let mut guest = Self::in_prog(p, code, RX);
-        guest.p.sys("SYS_riscv_flush_icache", &[Arg::U64(CODE), Arg::U64(CODE + PAGE_SIZE), Arg::I64(0)]);
-        guest.p.drop_top();
-        guest
-    }
-
-    /// The code in a mapping that ends up with the protection `prot`.
-    pub fn with_prot(code: &Code, prot: i32) -> Self {
-        Self::in_prog(WasmProg::new(), code, prot)
-    }
-
-    fn in_prog(p: WasmProg, code: &Code, prot: i32) -> Self {
-        let mut guest = Self { p };
-        map(&mut guest.p, code, prot | linux::PROT_WRITE);
-        if prot & linux::PROT_WRITE == 0 {
-            guest.protect(prot);
-        }
-        guest
-    }
-
-    pub fn protect(&mut self, prot: i32) {
-        self.p.sys("SYS_mprotect", &[Arg::U64(CODE), Arg::U64(PAGE_SIZE), Arg::I32(prot)]);
-        self.p.drop_top();
-    }
-
-    /// [`call`] in this guest.
-    pub fn call(&mut self, sig: &str, args: &[V], target: u64) {
-        call(&mut self.p, sig, args, target);
-    }
-
-    pub fn finish(self) -> Vec<u8> {
-        self.p.finish()
-    }
-}
-
 /// The global a program with a kernel block has its `__stack_pointer` in.
 pub const STACK_POINTER: u8 = 1;
 
@@ -374,48 +209,4 @@ pub fn with_signal_poll(p: &mut WasmProg) {
     call(&mut b, sigreturn);
     b.extend_from_slice(&[0x1a, 0x0c, 0x00, 0x0b]);
     let _ = p.add_exported_func(EXPORT_SIGNAL_POLL, &[], &[], &[(2, 0x7e)], b);
-}
-
-/// Runs `wasm`, which reads two bytes from its terminal first. While it waits, the kernel is
-/// told that its thread already has `frames` interpreter frames; then it gets its input.
-pub fn run_with_frames(wasm: Vec<u8>, frames: u32) -> RunOutput {
-    let mut base = BaseImage::new();
-    base.insert_file("/bin/test", 0o755, wasm);
-    let (in_tx, in_rx) = wasmos_vm::console_input();
-    let cfg = OsConfig {
-        rootfs: base,
-        argv: strs(&["/bin/test"]),
-        memory_max: 64 << 20,
-        console: Console { tty: true, input: Some(in_rx), ..Console::default() },
-        ..OsConfig::default()
-    };
-    let mut out = test_runtime().block_on(async {
-        let handle = start_os(&new_host(), cfg).await;
-        let live = Arc::clone(handle.os());
-        let observer = std::thread::spawn(move || {
-            for _ in 0..2_000 {
-                let mut k = live.lock_kernel().unwrap_or_else(|e| panic!("lock: {e:?}"));
-                if k.threads.get(&1).is_some_and(|t| t.state == ThreadState::Blocked) {
-                    for _ in 0..frames {
-                        let _ = k.enter_dyncall_frame(1);
-                    }
-                    drop(k);
-                    let _ = in_tx.try_write(b"g\n");
-                    return;
-                }
-                drop(k);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            panic!("the guest never waited for its terminal");
-        });
-        let out = handle.wait().await.unless_faulted().unwrap_or_else(|e| panic!("wait: {e:?}"));
-        observer.join().unwrap_or_else(|_| panic!("observer panicked"));
-        out
-    });
-    // The terminal echoes the input before the guest writes anything.
-    let echo = out.stdout.strip_prefix(b"g\r\n").or_else(|| out.stdout.strip_prefix(b"g\n"));
-    if let Some(rest) = echo {
-        out.stdout = rest.to_vec();
-    }
-    out
 }

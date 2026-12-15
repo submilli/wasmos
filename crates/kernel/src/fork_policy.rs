@@ -55,8 +55,6 @@ pub struct LoadedModuleForkInfo {
     pub soname: Option<String>,
     /// Raw `TargetHeader::flags` bitmask (`docs/abi.md` §2.3).
     pub flags: u32,
-    /// `true` when this module was translated ahead of time from a `linux/riscv64` ELF executable.
-    pub is_riscv_aot: bool,
     /// `true` when it was translated ahead of time from a `linux/aarch64` ELF executable.
     pub is_aarch64_aot: bool,
     /// Exported function symbols in this module to which the dynamic linker assigned indirect
@@ -128,7 +126,6 @@ impl LoadedModuleForkInfo {
 pub struct ProcessForkInfo {
     pub class: ForkClass,
     pub is_dynamic: bool,
-    pub is_riscv_aot: bool,
     pub is_aarch64_aot: bool,
     pub any_fork_instrumented: bool,
     pub all_dyncall_may_fork: bool,
@@ -141,7 +138,6 @@ impl ProcessForkInfo {
     #[must_use]
     pub fn from_modules(modules: Vec<LoadedModuleForkInfo>, is_dynamic: bool) -> Self {
         let only = modules.first().filter(|_| !is_dynamic && modules.len() == 1);
-        let is_riscv_aot = only.is_some_and(|m| m.is_riscv_aot);
         let is_aarch64_aot = only.is_some_and(|m| m.is_aarch64_aot);
         let any_fork_instrumented = modules.iter().any(LoadedModuleForkInfo::fork_instrumented);
         let all_dyncall_may_fork =
@@ -161,7 +157,6 @@ impl ProcessForkInfo {
         Self {
             class,
             is_dynamic,
-            is_riscv_aot,
             is_aarch64_aot,
             any_fork_instrumented,
             all_dyncall_may_fork,
@@ -170,15 +165,14 @@ impl ProcessForkInfo {
         }
     }
 
-    /// Constructs [`Self`] for a statically linked Wasm or translated RISC-V executable.
+    /// Constructs [`Self`] for a statically linked Wasm or translated AArch64 executable.
     #[must_use]
-    pub fn static_module(path: String, flags: u32, is_riscv_aot: bool) -> Self {
+    pub fn static_module(path: String, flags: u32) -> Self {
         Self::from_modules(
             vec![LoadedModuleForkInfo {
                 path,
                 soname: None,
                 flags,
-                is_riscv_aot,
                 is_aarch64_aot: false,
                 dylink_table_slots: Vec::new(),
             }],
@@ -198,16 +192,16 @@ impl ProcessForkInfo {
     }
 
     /// Whether the process runs an ELF executable translated ahead of time: its registers
-    /// are its module's globals, so a `fork` saves no frames (`docs/abi.md` §16.5, §18.5).
+    /// are its module's globals, so a `fork` saves no frames (`docs/abi.md` §18.5).
     #[must_use]
     pub const fn is_translated(&self) -> bool {
-        self.is_riscv_aot || self.is_aarch64_aot
+        self.is_aarch64_aot
     }
 
     /// Default fork-instrumented static process info for engine-free kernel unit tests.
     #[must_use]
     pub fn default_instrumented(path: impl Into<String>) -> Self {
-        Self::static_module(path.into(), TargetHeader::FLAG_FORK_INSTRUMENTED, false)
+        Self::static_module(path.into(), TargetHeader::FLAG_FORK_INSTRUMENTED)
     }
 
     /// Display names of all loaded modules lacking `DYNCALL_MAY_FORK`.
@@ -412,34 +406,30 @@ mod tests {
     const FFT: u32 = TargetHeader::FLAG_FORK_FROM_TABLE;
 
     #[test]
-    fn static_and_riscv_aot_modules_classify_per_arch_8_7() {
-        let cannot = ProcessForkInfo::static_module("/bin/true".into(), 0, false);
+    fn static_and_aarch64_aot_modules_classify_per_arch_8_7() {
+        let cannot = ProcessForkInfo::static_module("/bin/true".into(), 0);
         assert_eq!(cannot.class, ForkClass::CannotFork);
         assert_eq!(cannot.class.as_str(), "cannot fork");
         assert!(!cannot.any_fork_instrumented);
 
-        let not_reach = ProcessForkInfo::static_module("/bin/forker".into(), FI, false);
+        let not_reach = ProcessForkInfo::static_module("/bin/forker".into(), FI);
         assert_eq!(not_reach.class, ForkClass::NotReachableFromDynamic);
         assert_eq!(not_reach.class.as_str(), "fork not reachable from dynamic code");
 
-        let rv64 = ProcessForkInfo::static_module("/bin/rv64_app".into(), FI, true);
-        assert!(rv64.is_riscv_aot);
-        assert_eq!(rv64.class, ForkClass::NotReachableFromDynamic);
-        assert_eq!(rv64.class.as_str(), "fork not reachable from dynamic code");
-
-        let a64 = ProcessForkInfo::static_module("/bin/a64_app".into(), FI, false).translated_from_aarch64(true);
-        assert!(a64.is_aarch64_aot && a64.is_translated() && rv64.is_translated());
+        let a64 = ProcessForkInfo::static_module("/bin/a64_app".into(), FI).translated_from_aarch64(true);
+        assert!(a64.is_aarch64_aot && a64.is_translated());
+        assert_eq!(a64.class, ForkClass::NotReachableFromDynamic);
         assert!(a64.modules.first().is_some_and(|m| m.is_aarch64_aot));
-        assert!(!ProcessForkInfo::static_module("/bin/app".into(), FI, false).is_translated());
+        assert!(!ProcessForkInfo::static_module("/bin/app".into(), FI).is_translated());
 
-        let reach_uninst = ProcessForkInfo::static_module("/bin/busybox".into(), FI | FFT, false);
+        let reach_uninst = ProcessForkInfo::static_module("/bin/busybox".into(), FI | FFT);
         assert_eq!(reach_uninst.class, ForkClass::ReachableNotInstrumented);
         assert_eq!(reach_uninst.class.as_str(), "reachable, not instrumented");
         assert_eq!(reach_uninst.modules_without_dyncall_flag(), vec!["/bin/busybox"]);
         assert_eq!(reach_uninst.fork_from_table_modules(), vec!["/bin/busybox"]);
 
         let reach_inst =
-            ProcessForkInfo::static_module("/bin/python".into(), FI | FFT | DMF, false);
+            ProcessForkInfo::static_module("/bin/python".into(), FI | FFT | DMF);
         assert_eq!(reach_inst.class, ForkClass::ReachableInstrumented);
         assert_eq!(reach_inst.class.as_str(), "reachable, instrumented");
         assert!(reach_inst.modules_without_dyncall_flag().is_empty());
@@ -452,7 +442,6 @@ mod tests {
             path: path.into(),
             soname: path.strip_prefix("/lib/").map(Into::into),
             flags,
-            is_riscv_aot: false,
             is_aarch64_aot: false,
             dylink_table_slots: slot.map(Into::into).into_iter().collect(),
         }

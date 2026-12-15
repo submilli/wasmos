@@ -8,7 +8,6 @@
 #![forbid(unsafe_code)]
 
 mod accounting;
-mod code_arch;
 mod flush;
 mod fork;
 mod mirror;
@@ -29,7 +28,6 @@ use std::collections::BTreeMap;
 use wasmos_abi::{DEFAULT_TASK_SIZE, DYN_BASE, Errno, PAGE_SIZE};
 
 pub use self::accounting::{MmChargeError, MmReservation};
-pub use self::code_arch::CodeArch;
 use self::accounting::MmAccounting;
 use crate::mem::PagePerm;
 
@@ -73,9 +71,6 @@ pub struct AddressSpace {
     pub(crate) null_page: PagePerm,
     /// Set for a process with 4 KiB pages (`small`).
     pub(crate) small: Option<SmallPages>,
-    /// The instruction set of the code the process writes into executable memory
-    /// ([`Self::code_arch`]).
-    pub(crate) code_arch: CodeArch,
 }
 
 impl Default for AddressSpace {
@@ -120,7 +115,6 @@ impl AddressSpace {
             peak_committed_bytes: initial_committed,
             null_page: NULL_PAGE_PERM,
             small: None,
-            code_arch: CodeArch::default(),
         }
     }
 
@@ -159,7 +153,6 @@ impl AddressSpace {
             peak_committed_bytes: 0,
             null_page: NULL_PAGE_PERM,
             small: None,
-            code_arch: CodeArch::default(),
         };
         for r in regions {
             if r.len == 0

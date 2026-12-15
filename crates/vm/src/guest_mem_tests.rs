@@ -123,31 +123,8 @@ fn proc_mem_and_guest_view_enforce_null_page_permissions_exec_and_atomics() {
 }
 
 #[cfg(unix)]
-fn rv_r(op: u32, f3: u32, f7: u32, rd: u8, rs1: u8, rs2: u8) -> u32 {
-    (f7 << 25) | (u32::from(rs2) << 20) | (u32::from(rs1) << 15) | (f3 << 12) | (u32::from(rd) << 7) | op
-}
-
-#[cfg(unix)]
-fn rv_i(op: u32, f3: u32, rd: u8, rs1: u8, imm: i32) -> u32 {
-    (((imm as u32) & 0xfff) << 20) | (u32::from(rs1) << 15) | (f3 << 12) | (u32::from(rd) << 7) | op
-}
-
-#[cfg(unix)]
-fn rv_b(f3: u32, rs1: u8, rs2: u8, off: i32) -> u32 {
-    let imm = off as u32;
-    ((imm >> 12 & 1) << 31)
-        | ((imm >> 5 & 0x3f) << 25)
-        | (u32::from(rs2) << 20)
-        | (u32::from(rs1) << 15)
-        | (f3 << 12)
-        | ((imm >> 1 & 0xf) << 8)
-        | ((imm >> 11 & 1) << 7)
-        | 0x63
-}
-
-#[cfg(unix)]
 #[test]
-fn rv64_guest_bus_atomics_and_proc_mem_race_cleanly_across_two_aliased_stores() {
+fn a64_guest_bus_atomics_and_proc_mem_race_cleanly_across_two_aliased_stores() {
     let os = test_os();
     let (mut store_a, mem_a) = proc_store_and_mem(&os, 21);
     let (mut store_b, mem_b) = proc_store_and_mem(&os, 22);
@@ -172,26 +149,26 @@ fn rv64_guest_bus_atomics_and_proc_mem_race_cleanly_across_two_aliased_stores() 
         .map_shared(usize::try_from(shm_b).unwrap_or(0), page_usize, &shm, 0, Access::ReadWrite)
         .unwrap_or_else(|e| panic!("map_shared B: {e}"));
 
-    // Build an RV64A program in Store A's executable page `code_addr` that loops `a2` times:
-    //   0x00: amoadd.w x0, t1, (a0)     ; +1 to shared u32 at shm+0
-    //   0x04: amoadd.d x0, t1, (a1)     ; +1 to shared u64 at shm+8
-    //   0x08: lr.w     t0, (a3)         ; LR/SC +1 to shared u32 at shm+16
-    //   0x0c: addi     t0, t0, 1
-    //   0x10: sc.w     t2, t0, (a3)
-    //   0x14: bne      t2, x0, -12      ; retry LR/SC on contention
-    //   0x18: addi     a2, a2, -1
-    //   0x1c: bne      a2, x0, -28
-    //   0x20: ecall
+    // Build an AArch64 program in Store A's executable page `code_addr` that loops `x12` times:
+    //   0x00: ldadd w6, wzr, [x10]     ; +1 to shared u32 at shm+0
+    //   0x04: ldadd x6, xzr, [x11]     ; +1 to shared u64 at shm+8
+    //   0x08: ldxr  w5, [x13]          ; LDXR/STXR +1 to shared u32 at shm+16
+    //   0x0c: add   w5, w5, #1
+    //   0x10: stxr  w7, w5, [x13]
+    //   0x14: cbnz  w7, -12            ; retry LDXR/STXR on contention
+    //   0x18: subs  x12, x12, #1
+    //   0x1c: b.ne  -28
+    //   0x20: svc   #0
     let prog: [u32; 9] = [
-        rv_r(0x2f, 2, 0x00 << 2, 0, 10, 6),
-        rv_r(0x2f, 3, 0x00 << 2, 0, 11, 6),
-        rv_r(0x2f, 2, 0x02 << 2, 5, 13, 0),
-        rv_i(0x13, 0, 5, 5, 1),
-        rv_r(0x2f, 2, 0x03 << 2, 7, 13, 5),
-        rv_b(1, 7, 0, -12),
-        rv_i(0x13, 0, 12, 12, -1),
-        rv_b(1, 12, 0, -28),
-        0x0000_0073,
+        0xb826_015f,
+        0xf826_017f,
+        0x885f_7da5,
+        0x1100_04a5,
+        0x8807_7da5,
+        0x35ff_ffa7,
+        0xf100_058c,
+        0x54ff_ff21,
+        0xd400_0001,
     ];
     let mut prog_bytes = Vec::with_capacity(prog.len() * 4);
     for w in prog {
@@ -213,16 +190,16 @@ fn rv64_guest_bus_atomics_and_proc_mem_race_cleanly_across_two_aliased_stores() 
         s.spawn(move || {
             let pm_a = ProcMem::new(&mut store_a, mem_a).unwrap_or_else(|e| panic!("pm_a: {e}"));
             let mut bus = GuestBus::new(pm_a, &*os_a.clock);
-            let mut cpu = wasmos_rv64::Cpu::new(code_addr);
+            let mut cpu = wasmos_aarch64::Cpu::new(code_addr);
             cpu.set_pc(code_addr);
-            cpu.set_x(6, 1); // t1 = 1
-            cpu.set_x(10, shm_a); // a0 = &u32 counter 1
-            cpu.set_x(11, shm_a + 8); // a1 = &u64 counter
-            cpu.set_x(12, iters); // a2 = loop count
-            cpu.set_x(13, shm_a + 16); // a3 = &u32 LR/SC counter
+            cpu.set_x(6, 1); // x6 = 1
+            cpu.set_x(10, shm_a); // x10 = &u32 counter 1
+            cpu.set_x(11, shm_a + 8); // x11 = &u64 counter
+            cpu.set_x(12, iters); // x12 = loop count
+            cpu.set_x(13, shm_a + 16); // x13 = &u32 LDXR/STXR counter
             bar_a.wait();
-            let ev = wasmos_rv64::run(&mut cpu, &mut bus, 1_000_000);
-            assert_eq!(ev, wasmos_rv64::Event::Ecall);
+            let ev = wasmos_aarch64::run(&mut cpu, &mut bus, 1_000_000);
+            assert_eq!(ev, wasmos_aarch64::Event::Svc);
         });
 
         let bar_b = Arc::clone(&barrier);

@@ -17,9 +17,7 @@ use crate::commands::ensure_env_base_image;
 const INSPECT_MEMORY_LIMIT_BYTES: u64 = 512 << 20;
 
 fn format_label(info: &ProcessForkInfo) -> &'static str {
-    if info.is_riscv_aot {
-        "riscv64-elf"
-    } else if info.is_aarch64_aot {
+    if info.is_aarch64_aot {
         "aarch64-elf"
     } else if info.is_dynamic {
         "wasm-dynamic"
@@ -35,7 +33,6 @@ fn module_to_json(m: &LoadedModuleForkInfo) -> Value {
         obj.insert("soname".to_string(), json!(soname));
     }
     obj.insert("flags".to_string(), json!(m.flag_names()));
-    obj.insert("is_riscv_aot".to_string(), json!(m.is_riscv_aot));
     obj.insert("is_aarch64_aot".to_string(), json!(m.is_aarch64_aot));
     obj.insert("fork_from_table".to_string(), json!(m.fork_from_table()));
     obj.insert("dylink_table_slots".to_string(), json!(m.dylink_table_slots));
@@ -49,7 +46,6 @@ pub(crate) fn fork_info_to_json(executable: &str, info: &ProcessForkInfo) -> Val
         "format": format_label(info),
         "class": info.class.as_str(),
         "is_dynamic": info.is_dynamic,
-        "is_riscv_aot": info.is_riscv_aot,
         "is_aarch64_aot": info.is_aarch64_aot,
         "any_fork_instrumented": info.any_fork_instrumented,
         "all_dyncall_may_fork": info.all_dyncall_may_fork,
@@ -163,25 +159,25 @@ mod tests {
     }
 
     #[test]
-    fn inspect_formats_riscv_and_wasm_binaries_without_postlink_report() {
+    fn inspect_formats_aarch64_and_wasm_binaries_without_postlink_report() {
         let os = Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host::new: {e:?}"));
 
-        // Translated RISC-V executable: "fork not reachable from dynamic code", no postlink report.
-        let rv_path = fixture_path("rv64/process.elf");
-        let rv_bytes = fs::read(&rv_path).unwrap_or_else(|e| panic!("read rv64: {e}"));
-        let rv_info = os
-            .inspect_binary("/bin/process", &rv_bytes)
-            .unwrap_or_else(|e| panic!("inspect rv64: {e:?}"));
-        assert_eq!(rv_info.class, ForkClass::NotReachableFromDynamic);
-        let rv_doc = fork_info_to_json("/bin/process", &rv_info);
-        assert_eq!(rv_doc.get("format"), Some(&json!("riscv64-elf")));
+        // Translated AArch64 executable: "fork not reachable from dynamic code", no postlink report.
+        let a64_path = fixture_path("aarch64/process.elf");
+        let a64_bytes = fs::read(&a64_path).unwrap_or_else(|e| panic!("read aarch64: {e}"));
+        let a64_info = os
+            .inspect_binary("/bin/process", &a64_bytes)
+            .unwrap_or_else(|e| panic!("inspect aarch64: {e:?}"));
+        assert_eq!(a64_info.class, ForkClass::NotReachableFromDynamic);
+        let a64_doc = fork_info_to_json("/bin/process", &a64_info);
+        assert_eq!(a64_doc.get("format"), Some(&json!("aarch64-elf")));
         assert_eq!(
-            rv_doc.get("class"),
+            a64_doc.get("class"),
             Some(&json!("fork not reachable from dynamic code"))
         );
-        assert_eq!(rv_doc.get("is_riscv_aot"), Some(&json!(true)));
+        assert_eq!(a64_doc.get("is_aarch64_aot"), Some(&json!(true)));
         assert_eq!(
-            rv_doc
+            a64_doc
                 .get("modules")
                 .and_then(Value::as_array)
                 .and_then(|arr| arr.first())
@@ -276,17 +272,17 @@ mod tests {
         let _ = fs::remove_dir_all(&store_dir);
         let store = ImageStore::new(store_dir.clone());
 
-        let rv_path = fixture_path("rv64/torture.elf");
-        let rv_str = rv_path.to_string_lossy();
-        let rv_val = inspect_value(&store, &rv_str, None)
+        let a64_path = fixture_path("aarch64/torture.elf");
+        let a64_str = a64_path.to_string_lossy();
+        let a64_val = inspect_value(&store, &a64_str, None)
             .await
-            .unwrap_or_else(|e| panic!("inspect rv64 standalone: {e}"));
-        assert_eq!(rv_val.get("format"), Some(&json!("riscv64-elf")));
+            .unwrap_or_else(|e| panic!("inspect aarch64 standalone: {e}"));
+        assert_eq!(a64_val.get("format"), Some(&json!("aarch64-elf")));
         assert_eq!(
-            rv_val.get("class"),
+            a64_val.get("class"),
             Some(&json!("fork not reachable from dynamic code"))
         );
-        assert_eq!(cmd_inspect(&store, &rv_str, None).await, Ok(0));
+        assert_eq!(cmd_inspect(&store, &a64_str, None).await, Ok(0));
 
         let bb_path = fixture_path("dyncall/busybox-v2.wasm");
         let bb_str = bb_path.to_string_lossy();
@@ -299,18 +295,18 @@ mod tests {
             Some(&json!("reachable, not instrumented"))
         );
 
-        // Import a rootfs archive with the RISC-V ELF and inspect it via OCI image + --exe.
-        let rv_bytes = fs::read(&rv_path).unwrap_or_else(|e| panic!("read rv64: {e}"));
-        let tar = build_single_file_tar("bin/torture", 0o755, &rv_bytes);
+        // Import a rootfs archive with the AArch64 ELF and inspect it via OCI image + --exe.
+        let a64_bytes = fs::read(&a64_path).unwrap_or_else(|e| panic!("read aarch64: {e}"));
+        let tar = build_single_file_tar("bin/torture", 0o755, &a64_bytes);
         let cfg = wasmos_oci::OciRuntimeConfig {
             working_dir: "/".to_string(),
             cmd: vec!["/bin/torture".to_string()],
             ..wasmos_oci::OciRuntimeConfig::default()
         };
         store
-            .import_rootfs_archive("local/rv64-test:latest", tar.as_slice(), cfg)
+            .import_rootfs_archive("local/a64-test:latest", tar.as_slice(), cfg)
             .unwrap_or_else(|e| panic!("import rootfs: {e}"));
-        let oci_val = inspect_value(&store, "local/rv64-test:latest", Some("/bin/torture"))
+        let oci_val = inspect_value(&store, "local/a64-test:latest", Some("/bin/torture"))
             .await
             .unwrap_or_else(|e| panic!("inspect OCI image: {e}"));
         assert_eq!(
@@ -319,7 +315,7 @@ mod tests {
         );
         assert_eq!(
             oci_val.get("fork").and_then(|f| f.get("format")),
-            Some(&json!("riscv64-elf"))
+            Some(&json!("aarch64-elf"))
         );
 
         let _ = fs::remove_dir_all(&store_dir);

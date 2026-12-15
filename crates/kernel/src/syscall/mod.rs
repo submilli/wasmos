@@ -28,7 +28,6 @@ pub mod net;
 pub mod poll;
 pub mod prctl;
 pub mod process;
-pub mod riscv;
 pub mod seam;
 pub mod signal;
 pub mod small_pages;
@@ -61,8 +60,6 @@ mod inotify_vfs_tests;
 mod fs_bind_mode_tests;
 #[cfg(test)]
 mod openat2_tests;
-#[cfg(test)]
-mod riscv_flags_tests;
 #[cfg(test)]
 mod fork_fb_tests;
 #[cfg(test)]

@@ -41,7 +41,7 @@ use crate::host_limits::HostLimits;
 use crate::linker::build_shared_linker;
 use crate::module_cache::{ModuleCache, ModuleCacheStats};
 use crate::os_registry::{OsId, OsInfo, OsRegistry};
-use crate::rv64_tier::RegionModules;
+use crate::tier::RegionModules;
 use crate::state::StoreData;
 
 const ENGINE_GC_HEAP_RESERVATION: u64 = 512 << 20;

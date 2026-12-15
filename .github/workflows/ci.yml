@@ -45,13 +45,13 @@ jobs:
       - name: Run hostmem tests
         run: cargo test -p wasmos-hostmem --features wasmtime
 
-  # The `kernel` job below runs the workspace tests, the `linux/riscv64` and `linux/aarch64`
-  # ones among them, on linux-x86_64 and darwin-arm64. These are the other two hosts a release
-  # is built for. Each compiles translated code with a different backend or calling
-  # convention, so the translators' tests and the end-to-end tests run there too, and
-  # translated AArch64 code is compared with every vector recorded on a processor.
-  rv64-other-hosts:
-    name: RISC-V and AArch64 executables (${{ matrix.target }})
+  # The `kernel` job below runs the workspace tests, the `linux/aarch64` ones among them, on
+  # linux-x86_64 and darwin-arm64. These are the other two hosts a release is built for. Each
+  # compiles translated code with a different backend or calling convention, so the
+  # translator's tests and the end-to-end tests run there too, and translated AArch64 code is
+  # compared with every vector recorded on a processor.
+  aarch64-other-hosts:
+    name: AArch64 executables (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -70,17 +70,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: rv64-${{ matrix.target }}
+          key: aarch64-${{ matrix.target }}
 
       - name: Vendor and patch Wasmtime
         shell: bash
         run: ${{ matrix.python }} scripts/apply-wasmtime-patch.py
-
-      - name: Test the RISC-V decoder, interpreter and translator
-        run: cargo test -p wasmos-rv64 -p wasmos-rv64-aot
-
-      - name: Run RISC-V executables and dynamic code under the kernel
-        run: cargo test -p wasmos-vm --test rv64_elf --test rv64_riscv_tests --test rv64_fp_differential --test rv64_differential --test rv64_dyncall_calls --test rv64_dyncall_out --test rv64_dyncall_signals --test rv64_dyncall_fork --test rv64_dyncall_exceptions --test rv64_dyncall_code_changes
 
       - name: Test the AArch64 decoder, executor and translator
         run: cargo test -p wasmos-aarch64 -p wasmos-aarch64-aot
@@ -139,44 +133,11 @@ jobs:
       - name: Compare generated AArch64 code, interpreted and in regions, with every vector
         run: cargo test -p wasmos-vm --test a64_differential every_vector_matches_the_processor_in_generated_code -- --ignored
 
-  # RV64GCV 5-way differential gate (arch-plan.md M4-13): compares `wasmos_rv64::run`,
-  # `wasmos_rv64::run_cached`, `wasmos-rv64-aot` (under an `Os`), Sail (`sail_riscv_sim`), and Spike
-  # (`riscv-isa-sim`) bit for bit on generated RV64IMAFDCV programs.
-  rv64-models:
-    name: RV64 Sail & Spike differential (linux-x86_64)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: rv64-models-linux-x86_64
-
-      - name: Cache Sail and Spike reference models
-        uses: actions/cache@v4
-        with:
-          path: target/rv64-models
-          key: rv64-ref-models-${{ hashFiles('scripts/setup-rv64-models.py') }}
-
-      - name: Install Sail and Spike reference models
-        run: python3 scripts/setup-rv64-models.py --install-dir target/rv64-models
-
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
-
-      - name: Run 5-way RV64GCV differential suite against Sail and Spike
-        env:
-          SAIL_RISCV_SIM: ${{ github.workspace }}/target/rv64-models/sail-riscv/bin/sail_riscv_sim
-          SPIKE: ${{ github.workspace }}/target/rv64-models/spike/bin/spike
-        run: cargo test --release -p wasmos-vm --test rv64_differential generated_programs_match_sail_and_spike -- --ignored --nocapture
-
-  # RV64 decoder, executor, and decode-cache fuzzing gate (arch-plan.md M4-13): builds the
-  # `fuzz/` targets with LLVM SanitizerCoverage + AddressSanitizer on nightly Rust and fuzzes
-  # `decode`, `execute`, and `run_vs_cached` (including self-modifying RV64IMAFDCV code).
-  rv64-fuzz:
-    name: RV64 decoder & interpreter fuzzing (linux-x86_64)
+  # AArch64 decoder and executor fuzzing gate: builds the `fuzz/` targets with LLVM
+  # SanitizerCoverage + AddressSanitizer on nightly Rust and fuzzes `a64_decode` and
+  # `a64_execute`.
+  a64-fuzz:
+    name: AArch64 decoder & executor fuzzing (linux-x86_64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -186,7 +147,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
-          key: rv64-fuzz-linux-x86_64
+          key: a64-fuzz-linux-x86_64
 
       - name: Run coverage-guided libFuzzer targets with AddressSanitizer
         run: python3 scripts/run-fuzz.py --seconds 20
@@ -266,11 +227,11 @@ jobs:
             --image "$NODE_IMAGE" \
             --cache-dir target/node-cache
 
-  # Python `ctypes` on libffi's RV64 call stub and closures (arch-plan.md M4-14): CPython's
+  # Python `ctypes` on libffi's AArch64 call stub and closures (SUB-2713): CPython's
   # `test_ctypes` from the `python-ctypes-tests` package, one case per test module. Release
-  # build: the interpreter is a 7 MB module, and every call through ctypes runs RV64 code.
+  # build: the interpreter is a 7 MB module, and every call through ctypes runs AArch64 code.
   python-ctypes:
-    name: Python ctypes over RV64 dynamic code (linux-x86_64)
+    name: Python ctypes over AArch64 dynamic code (linux-x86_64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -413,12 +374,12 @@ jobs:
           path: target/rust-ecosystem-report.json
           if-no-files-found: ignore
 
-  # PCRE2 with its JIT emitting RV64 code (arch-plan.md M4-15): upstream's RunTest (every test
+  # PCRE2 with its JIT emitting AArch64 code (SUB-2714): upstream's RunTest (every test
   # with and without the JIT), RunGrepTest and pcre2_jit_test from the `pcre2-tests` package,
   # one case each, and a short run of pcre2-bench that checks the JIT finds what the
   # interpreter finds. Release build: the JIT's code runs in the interpreter.
   pcre2-jit:
-    name: PCRE2 JIT over RV64 dynamic code (linux-x86_64)
+    name: PCRE2 JIT over AArch64 dynamic code (linux-x86_64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

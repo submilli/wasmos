@@ -1,14 +1,14 @@
-//! The memory RV64 code runs against: the process memory, through its permission table
-//! (`docs/arch.md` §8.4).
+//! The memory AArch64 code runs against: the process memory, through its permission table
+//! (`docs/arch.md` §8.15, §8.16).
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use wasmos_aarch64::{Bus, BusFault};
 use wasmos_kernel::clock::Clock;
 use wasmos_kernel::mem::GuestMem;
-use wasmos_rv64::{Bus, BusFault};
 
 use crate::elf_image::DIRECTORY_SHIFT;
 use crate::guest_mem::ProcMem;
@@ -60,30 +60,6 @@ impl<'a> GuestBus<'a> {
     fn refused_data(&self, addr: u64, len: usize, write: bool) -> BusFault {
         self.refused(addr, len, |mem, byte| mem.check_access(byte, 1, write).is_ok())
     }
-}
-
-impl GuestBus<'_> {
-    fn fetch_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
-        self.mem
-            .fetch_into(addr, buf)
-            .map_err(|_| self.refused(addr, buf.len(), |mem, byte| mem.check_exec(byte, 1).is_ok()))
-    }
-
-    fn load_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
-        self.mem
-            .read_into(addr, buf)
-            .map_err(|_| self.refused_data(addr, buf.len(), false))
-    }
-
-    fn store_bytes(&mut self, addr: u64, bytes: &[u8]) -> Result<(), BusFault> {
-        self.mem
-            .write_bytes(addr, bytes)
-            .map_err(|_| self.refused_data(addr, bytes.len(), true))
-    }
-
-    fn nanos(&self) -> u64 {
-        u64::try_from(self.clock.monotonic_elapsed().as_nanos()).unwrap_or(u64::MAX)
-    }
 
     /// A compare-exchange of one or two bytes, as one of the aligned 32-bit word they are in:
     /// its other bytes are put back as they were found.
@@ -114,56 +90,10 @@ impl GuestBus<'_> {
             }
         }
     }
-}
-
-/// The same memory for AArch64 code: what the reference executor runs for a translated
-/// executable (`a64_exec`).
-impl wasmos_aarch64::Bus for GuestBus<'_> {
-    fn fetch(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), wasmos_aarch64::BusFault> {
-        if let Some(addr) = self.outside(addr, buf.len()) {
-            return Err(wasmos_aarch64::BusFault { addr });
-        }
-        self.fetch_bytes(addr, buf).map_err(|fault| wasmos_aarch64::BusFault { addr: fault.addr })
-    }
-
-    fn load(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), wasmos_aarch64::BusFault> {
-        self.load_bytes(addr, buf).map_err(|fault| wasmos_aarch64::BusFault { addr: fault.addr })
-    }
-
-    fn store(&mut self, addr: u64, bytes: &[u8]) -> Result<(), wasmos_aarch64::BusFault> {
-        self.store_bytes(addr, bytes).map_err(|fault| wasmos_aarch64::BusFault { addr: fault.addr })
-    }
-
-    fn compare_exchange(&mut self, addr: u64, old: &mut [u8], new: &[u8]) -> Result<bool, wasmos_aarch64::BusFault> {
-        let narrow = old.len() == new.len() && matches!(old.len(), 1 | 2);
-        let done = if narrow { self.exchange_narrow(addr, old, new) } else { Bus::compare_exchange(self, addr, old, new) };
-        done.map_err(|fault| wasmos_aarch64::BusFault { addr: fault.addr })
-    }
-
-    fn time(&mut self) -> u64 {
-        self.nanos()
-    }
-}
-
-impl Bus for GuestBus<'_> {
-    fn fetch(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
-        self.fetch_bytes(addr, buf)
-    }
-
-    fn load(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
-        self.load_bytes(addr, buf)
-    }
-
-    fn store(&mut self, addr: u64, bytes: &[u8]) -> Result<(), BusFault> {
-        self.store_bytes(addr, bytes)
-    }
 
     /// Sequentially consistent 32-bit or 64-bit atomic compare-exchange through `hostmem`, safe
     /// across shared mappings on multiple vCPUs (`docs/arch-plan.md` M6-02).
-    fn compare_exchange(&mut self, addr: u64, old: &mut [u8], new: &[u8]) -> Result<bool, BusFault> {
-        if old.len() != new.len() {
-            return Err(BusFault { addr });
-        }
+    fn exchange_wide(&mut self, addr: u64, old: &mut [u8], new: &[u8]) -> Result<bool, BusFault> {
         let len = old.len();
         let refused = |bus: &Self| bus.refused_data(addr, len, true);
         match (old, new) {
@@ -200,8 +130,38 @@ impl Bus for GuestBus<'_> {
             _ => Err(BusFault { addr }),
         }
     }
+}
+
+impl Bus for GuestBus<'_> {
+    fn fetch(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
+        if let Some(addr) = self.outside(addr, buf.len()) {
+            return Err(BusFault { addr });
+        }
+        self.mem
+            .fetch_into(addr, buf)
+            .map_err(|_| self.refused(addr, buf.len(), |mem, byte| mem.check_exec(byte, 1).is_ok()))
+    }
+
+    fn load(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
+        self.mem.read_into(addr, buf).map_err(|_| self.refused_data(addr, buf.len(), false))
+    }
+
+    fn store(&mut self, addr: u64, bytes: &[u8]) -> Result<(), BusFault> {
+        self.mem.write_bytes(addr, bytes).map_err(|_| self.refused_data(addr, bytes.len(), true))
+    }
+
+    fn compare_exchange(&mut self, addr: u64, old: &mut [u8], new: &[u8]) -> Result<bool, BusFault> {
+        if old.len() != new.len() {
+            return Err(BusFault { addr });
+        }
+        if matches!(old.len(), 1 | 2) {
+            self.exchange_narrow(addr, old, new)
+        } else {
+            self.exchange_wide(addr, old, new)
+        }
+    }
 
     fn time(&mut self) -> u64 {
-        self.nanos()
+        u64::try_from(self.clock.monotonic_elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 }

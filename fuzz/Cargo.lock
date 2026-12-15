@@ -86,14 +86,9 @@ name = "wasmos-aarch64"
 version = "0.2.13"
 
 [[package]]
-name = "wasmos-rv64"
-version = "0.2.13"
-
-[[package]]
 name = "wasmos-rv64-fuzz"
 version = "0.2.13"
 dependencies = [
  "libfuzzer-sys",
  "wasmos-aarch64",
- "wasmos-rv64",
 ]

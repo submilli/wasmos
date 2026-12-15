@@ -36,7 +36,6 @@ use wasmtime::{Caller, Table};
 
 pub(super) use self::bridge::Signature;
 pub(crate) use self::elf::bind as bind_elf;
-pub(super) use self::fork::resumes;
 use super::fork::{Exit, rewinding};
 use super::record::Pending;
 use super::{EXIT_COST, SLICE_BUDGET, Task, proc_mem};

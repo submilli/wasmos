@@ -9,7 +9,7 @@ use wasmos_kernel::mem::GuestMem;
 use wasmos_kernel::signal::SIGILL;
 use wasmtime::Caller;
 
-use super::super::fork::{frame_buffer, rewinding};
+use super::super::fork::frame_buffer;
 use super::super::record::Pending;
 use super::super::{Task, proc_mem};
 use super::{fault, record};
@@ -43,26 +43,6 @@ pub(super) fn save(
     mem.write_bytes(top, &record::encode(cpu, pending))
         .and_then(|()| mem.write_u64(top_addr, new_top))
         .map_err(|_| out_of_step("the frame buffer cannot be written"))
-}
-
-/// Whether the thread is rewinding into a frame of this interpreter: it is on its way back in
-/// after a `fork`, and what is on top of its frame buffer is a record of AArch64 code. A gate
-/// asks before it decides whose code it goes on with: the frame is of the instruction set its
-/// process generated when it unwound.
-pub(in crate::dyncall) fn resumes(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task) -> wasmtime::Result<bool> {
-    if !rewinding(caller, os, task)? {
-        return Ok(false);
-    }
-    let Ok((start, end, top_addr)) = frame_buffer(os, task) else { return Ok(false) };
-    let mem = proc_mem(caller, os, task.pid)?;
-    let tag = mem
-        .read_u64(top_addr)
-        .ok()
-        .filter(|&top| top <= end)
-        .and_then(|top| top.checked_sub(RECORD_BYTES))
-        .filter(|&at| at >= start)
-        .and_then(|at| mem.read_u64(at).ok());
-    Ok(tag.is_some_and(record::is_tag))
 }
 
 /// Pops the record a rewinding thread finds on top of its frame buffer: the hart of the

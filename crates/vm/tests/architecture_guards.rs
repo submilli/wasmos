@@ -190,7 +190,7 @@ fn resolved_dependency_graph_enforces_crate_boundaries() {
             let compiler_side = BTreeSet::from(["wasmtime-environ", "wasmtime-internal-cranelift"]);
             let allowed = match name {
                 "wasmos-vm" | "wasmos-cwasm" | "wasmos-hostmem" => !direct_wasmtime.is_empty(),
-                "wasmos-rv64-aot" | "wasmos-aarch64-aot" => direct_wasmtime == compiler_side,
+                "wasmos-aarch64-aot" => direct_wasmtime == compiler_side,
                 _ => direct_wasmtime.is_empty(),
             };
             assert!(
@@ -243,11 +243,10 @@ fn resolved_dependency_graph_enforces_crate_boundaries() {
     );
 
     // An instruction set, shared by its translator and its interpreter: nothing under it.
-    for core in ["wasmos-rv64", "wasmos-aarch64"] {
-        let id = id_by_workspace_name.get(core).unwrap_or_else(|| panic!("missing workspace member {core}"));
-        let deps = transitive_deps(id, &deps_by_id, &name_by_id);
-        assert!(deps.is_empty(), "{core} must have zero dependencies, found: {deps:?}");
-    }
+    let core = "wasmos-aarch64";
+    let id = id_by_workspace_name.get(core).unwrap_or_else(|| panic!("missing workspace member {core}"));
+    let deps = transitive_deps(id, &deps_by_id, &name_by_id);
+    assert!(deps.is_empty(), "{core} must have zero dependencies, found: {deps:?}");
 
     let kernel_id = id_by_workspace_name
         .get("wasmos-kernel")
@@ -263,14 +262,13 @@ fn resolved_dependency_graph_enforces_crate_boundaries() {
         );
     }
 
-    for (aot, core) in [("wasmos-rv64-aot", "wasmos-rv64"), ("wasmos-aarch64-aot", "wasmos-aarch64")] {
-        let id = id_by_workspace_name.get(aot).unwrap_or_else(|| panic!("missing workspace member {aot}"));
-        for dep in &transitive_deps(id, &deps_by_id, &name_by_id) {
-            assert!(
-                dep != "wasmtime" && (!dep.starts_with("wasmos-") || dep == "wasmos-abi" || dep == core),
-                "{aot} must depend on no workspace crate but wasmos-abi and {core}, and not on the engine's runtime (found `{dep}`)"
-            );
-        }
+    let (aot, core) = ("wasmos-aarch64-aot", "wasmos-aarch64");
+    let id = id_by_workspace_name.get(aot).unwrap_or_else(|| panic!("missing workspace member {aot}"));
+    for dep in &transitive_deps(id, &deps_by_id, &name_by_id) {
+        assert!(
+            dep != "wasmtime" && (!dep.starts_with("wasmos-") || dep == "wasmos-abi" || dep == core),
+            "{aot} must depend on no workspace crate but wasmos-abi and {core}, and not on the engine's runtime (found `{dep}`)"
+        );
     }
 
     let oci_id = id_by_workspace_name
@@ -302,11 +300,18 @@ fn ci_workflow_runs_workspace_and_wpkg_all_targets_tests() {
         ci_yml.contains("cargo test --manifest-path crates/wpkg/Cargo.toml --all-targets"),
         "CI must run `cargo test --manifest-path crates/wpkg/Cargo.toml --all-targets`"
     );
-    // The workspace tests cover linux-x86_64 and darwin-arm64. Translated RISC-V code is
+    // The workspace tests cover linux-x86_64 and darwin-arm64. Translated AArch64 code is
     // compiled differently on every host, so the other release hosts run its tests too.
-    for needed in ["ubuntu-24.04-arm", "windows-latest", "cargo test -p wasmos-rv64 -p wasmos-rv64-aot", "cargo test -p wasmos-vm --test rv64_elf", "--test rv64_riscv_tests",
-        "cargo test -p wasmos-aarch64 -p wasmos-aarch64-aot", "cargo test -p wasmos-vm --test aarch64_elf --test aarch64_dynamic",
-        "--test a64_dyncall_calls", "--test a64_tier", "--test a64_differential", "--test aarch64_generated"] {
+    for needed in [
+        "ubuntu-24.04-arm",
+        "windows-latest",
+        "cargo test -p wasmos-aarch64 -p wasmos-aarch64-aot",
+        "cargo test -p wasmos-vm --test aarch64_elf --test aarch64_dynamic",
+        "--test a64_dyncall_calls",
+        "--test a64_tier",
+        "--test a64_differential",
+        "--test aarch64_generated",
+    ] {
         assert!(ci_yml.contains(needed), "CI must run the translated executables' tests on every release host (`{needed}`)");
     }
 }
@@ -431,8 +436,8 @@ fn os_object_owns_kernel_lock_and_store_data_is_minimal_and_vm_private() {
     );
     assert_eq!(
         fields_of("crates/vm/src/dyn_code.rs", "pub(crate) struct DynCode {"),
-        ["rv64_cache", "rv64_tier", "a64_cache", "a64_tier", "elf"],
-        "DynCode is, for RV64 and for AArch64 code, the decode cache of the process memory (M4-12) and the translated regions of its code, which are instances of the process's Store (M4-16), and what a translated AArch64 process enters generated code through (`docs/arch.md` §8.16): no kernel state"
+        ["a64_cache", "a64_tier", "elf"],
+        "DynCode is, for AArch64 code, the decode cache of the process memory (M4-12) and the translated regions of its code, which are instances of the process's Store (M4-16), and what a translated AArch64 process enters generated code through (`docs/arch.md` §8.16): no kernel state"
     );
 
     // 4. Legacy `StoreState` and `data_and_store_mut` must not exist anywhere, and nothing

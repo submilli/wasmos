@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use wasmos_abi::linux::{DT_CHR, DT_DIR, DT_LNK, DT_REG, S_IFCHR, S_IFDIR, S_IFLNK, S_IFREG};
 use wasmos_abi::wire::{DirEntry, KStat};
-use wasmos_abi::{Errno, RV64_ISA};
+use wasmos_abi::Errno;
 
 use super::path::{hash_ino, read_slice_at};
 use super::mounts::{MountEntry, render_mounts};
@@ -169,18 +169,17 @@ impl ProcView {
     }
 }
 
-/// One block per vCPU. The `isa` line is the RV64 instruction set executable memory runs
-/// (`docs/arch.md` §8.9), as Linux on riscv64 prints it.
+/// One block per vCPU.
 fn format_cpuinfo(vcpu_count: usize) -> Vec<u8> {
     let nr = vcpu_count.max(1);
-    let mut out = String::with_capacity(nr.saturating_mul(144));
+    let mut out = String::with_capacity(nr.saturating_mul(128));
     for cpu in 0..nr {
         if cpu > 0 {
             out.push('\n');
         }
         let _ = write!(
             out,
-            "processor\t: {cpu}\nBogoMIPS\t: 2000.00\nFeatures\t: memory64 bulk-memory exnref simd128 tail-call\nCPU architecture: wasm64\nisa\t\t: {RV64_ISA}\n"
+            "processor\t: {cpu}\nBogoMIPS\t: 2000.00\nFeatures\t: memory64 bulk-memory exnref simd128 tail-call\nCPU architecture: wasm64\n"
         );
     }
     out.into_bytes()

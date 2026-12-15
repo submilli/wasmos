@@ -9,12 +9,12 @@
 #![allow(dead_code)]
 
 pub mod asm;
-#[path = "../rv64_dyncall/mod.rs"]
+pub mod forking;
 pub mod shared;
 
 #[allow(unused_imports)]
 pub use shared::{
-    CODE, Code, INTERPRETED, RW, RX, STACK_POINTER, TRANSLATED, V, call, dump_counts, forking, map,
+    CODE, Code, INTERPRETED, RW, RX, STACK_POINTER, TRANSLATED, V, call, dump_counts, map,
     record_stack_pointer, run_wasm, with_signal_poll,
 };
 use wasmos_abi::linux::{EM_AARCH64, PR_SET_DYNCODE_ARCH};

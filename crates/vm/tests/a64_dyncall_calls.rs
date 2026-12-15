@@ -14,11 +14,11 @@ use a64_dyncall::asm::{
     movz, mul, scvtf_d, str, sub, tail_call,
 };
 use a64_dyncall::{Code, Guest, V, generates_aarch64};
-use support::{Arg, Errno, WasmProg, decode_i64s, linux, nr, run_wasm_with_limits};
+use support::{Arg, Errno, WasmProg, decode_i64s, nr, run_wasm_with_limits};
 
 // Every guest runs twice: interpreted, and translated (`docs/arch.md` §8.13).
 use a64_dyncall::run_wasm;
-use wasmos_abi::linux::{EM_AARCH64, EM_RISCV, PR_GET_DYNCODE_ARCH, PR_SET_DYNCODE_ARCH};
+use wasmos_abi::linux::{EM_AARCH64, PR_GET_DYNCODE_ARCH, PR_SET_DYNCODE_ARCH};
 use wasmos_kernel::signal::SIGSEGV;
 
 const I32: u8 = 0x7f;
@@ -258,10 +258,9 @@ fn an_svc_is_a_system_call_with_the_number_in_x8() {
     assert_eq!(decode_i64s(values), [9 + 1, Errno::Enosys.to_syscall_ret()]);
 }
 
-/// The instruction set is the process's: RV64 until it says otherwise, kept by a child, and
-/// what it says is what a gate runs.
+/// The dynamic-code instruction set is AArch64; setting another architecture returns `EINVAL`.
 #[test]
-fn the_instruction_set_is_rv64_until_the_process_says_aarch64() {
+fn the_instruction_set_is_aarch64_and_rejects_other_arches() {
     let mut p = WasmProg::new();
     let get = [Arg::I32(PR_GET_DYNCODE_ARCH), Arg::I64(0), Arg::I64(0), Arg::I64(0), Arg::I64(0)];
     let _ = p.record_sys("SYS_prctl", &get);
@@ -270,24 +269,17 @@ fn the_instruction_set_is_rv64_until_the_process_says_aarch64() {
     let _ = p.record_sys("SYS_prctl", &get);
     let out = run_wasm_with_limits(&p.finish(), a64_dyncall::INTERPRETED);
     assert_eq!(out.exit_code, 0, "crashes: {:#?}", out.crashes);
-    let (rv64, aarch64) = (EM_RISCV.cast_signed(), EM_AARCH64.cast_signed());
-    assert_eq!(decode_i64s(&out.stdout), [rv64, Errno::Einval.to_syscall_ret(), aarch64]);
+    let aarch64 = EM_AARCH64.cast_signed();
+    assert_eq!(decode_i64s(&out.stdout), [aarch64, Errno::Einval.to_syscall_ret(), aarch64]);
 
-    // The same words are a different function in each instruction set. As RV64 code they are
-    // `addi a0, a0, 1; ret`; as AArch64 code the first is not an instruction.
+    // Non-AArch64 instruction words fail when run as AArch64 code.
     let words = [0x0015_0513, 0x0000_8067];
     let mut code = Code::default();
     let f = code.func(&words);
-    let mut rv64 = WasmProg::new();
-    a64_dyncall::map(&mut rv64, &code, a64_dyncall::RX | linux::PROT_WRITE);
-    a64_dyncall::call(&mut rv64, "j_j", &[V::I64(41)], f);
-    let out = run_wasm(&rv64.finish(), &["/bin/test"], &[], b"");
-    assert_eq!((out.exit_code, decode_i64s(&out.stdout)), (0, vec![42]));
-
     let mut guest = Guest::new(&code);
     guest.call("j_j", &[V::I64(41)], f);
     let out = run_wasm(&guest.finish(), &["/bin/test"], &[], b"");
-    assert_ne!(out.exit_code, 0, "RV64 words ran as AArch64 code");
+    assert_ne!(out.exit_code, 0, "invalid words ran as AArch64 code");
     assert!(out.stdout.is_empty());
 }
 

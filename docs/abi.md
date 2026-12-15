@@ -632,9 +632,9 @@ typedef struct __ucontext {         /* 232 bytes */
 
 ## 12. Dynamic code
 
-**v2.** Memory mapped with `PROT_EXEC` holds **RV64GC** machine code: riscv64, little-endian, the LP64D calling convention. The kernel executes it with an interpreter against the process's linear memory. The supported instruction set is RV64IMAFDC with Zicsr restricted to the floating-point registers, and Zifencei. Any other instruction is `SIGILL`.
+**v2.** Memory mapped with `PROT_EXEC` holds **AArch64 (A64)** machine code, little-endian, using the AAPCS64 calling convention ([12.9](#129-aarch64-code)). The kernel executes it with a memory-safe interpreter and hot-region tier against the process's linear memory.
 
-A process may say that the code it generates is **AArch64** instead ([12.9](#129-aarch64-code)). Sections 12.1 to 12.8 are written for RV64 code; 12.9 says what differs.
+*(Historical note: WasmOS originally supported RV64GC dynamic code as well; RV64 support was removed in SUB-2718. Sections 12.1–12.8 retain the general gate/fork/counts specification; section 12.9 specifies the AArch64 contract.)*
 
 ### 12.1 The gate
 
@@ -880,15 +880,13 @@ translate_us 0
 
 ### 12.9 AArch64 code
 
-**v2.** A process chooses the instruction set of the code it generates:
+**v2.** AArch64 (`EM_AARCH64`, 183) is the sole dynamic-code instruction set:
 
 | Call | Does |
 |---|---|
-| `prctl(PR_SET_DYNCODE_ARCH, machine)` | `PR_SET_DYNCODE_ARCH` is `0x534d4c01`. `machine` is an ELF machine number: `EM_AARCH64` (183) or `EM_RISCV` (243). Anything else is `EINVAL`. Returns 0. |
-| `prctl(PR_GET_DYNCODE_ARCH)` | `0x534d4c02`. Returns the machine number. |
+| `prctl(PR_SET_DYNCODE_ARCH, machine)` | `PR_SET_DYNCODE_ARCH` is `0x534d4c01`. Accepts `EM_AARCH64` (183) and returns 0; anything else returns `EINVAL`. |
+| `prctl(PR_GET_DYNCODE_ARCH)` | `0x534d4c02`. Always returns `EM_AARCH64` (183). |
 
-- It is one value for the whole process, all its threads included. It starts as `EM_RISCV`, a child of `fork` has its parent's, and `execve` and `posix_spawn` start the new program with `EM_RISCV`.
-- A program sets it once, before the first call through a gate to an address at or above `DYN_BASE`. Changing it while such a call is running does not change that call; the next one uses the new value.
 - Linux has no such option: there the machine is the machine. The numbers are outside the range Linux assigns.
 
 With `EM_AARCH64`, memory mapped with `PROT_EXEC` holds **A64** code, little-endian: the base instructions, floating point and Advanced SIMD, the LSE atomics and CRC32, as [18.1](#181-what-is-accepted) lists for an executable. Sections 12.1 to 12.8 apply with these differences.
@@ -1037,9 +1035,9 @@ struct submilli_backtrace_sym {
 
 ---
 
-## 16. RISC-V executables
+## 16. RISC-V executables (removed)
 
-The kernel also runs `linux/riscv64` ELF executables, statically or dynamically linked: programs built for Linux with an unmodified toolchain and libc. It translates the executable ahead of time into a module of this ABI and from then on treats it as one. Nothing is interpreted, and no part of the program is ever expressed as WebAssembly: the translator turns RISC-V instructions directly into the compiler's intermediate representation ([`arch.md` 8.12](arch.md#812-whole-risc-v-executables-translated-ahead-of-time)).
+*(Removed in SUB-2718: `linux/riscv64` ELF execution is no longer supported; `execve` / `SYS_spawn` reject `EM_RISCV` binaries with `ENOEXEC`. See [section 18](#18-aarch64-executables) for the supported `linux/aarch64` ELF contract. The remainder of this section is kept for historical reference and shared ELF linking layout details referenced by section 18.)*
 
 This section is the contract for such a program. It replaces sections 2 and 4 for it; everything else applies through the translated module.
 

@@ -99,7 +99,6 @@ impl AddressSpace {
             peak_committed_bytes: 0,
             null_page: self.null_page,
             small: self.small.clone(),
-            code_arch: self.code_arch,
         };
         for &(addr, len) in dead_sibling_regions {
             child_mm.free_kernel_region(addr, len);

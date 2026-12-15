@@ -163,7 +163,7 @@ fn svc(
         return Ok(());
     }
     let args = [0_u8, 1, 2, 3, 4, 5].map(|arg| cpu.x(X0.saturating_add(arg)));
-    let ret = run_syscall(caller, cpu.x(SP), false, lookup_nr_handler(number), &args)?;
+    let ret = run_syscall(caller, cpu.x(SP), lookup_nr_handler(number), &args)?;
     if fork::unwinding(caller, os, task)? {
         let what = "an `svc` of generated code forked, which only translated code can".to_string();
         return Err(fault(SIGILL, None, what).into());

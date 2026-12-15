@@ -1,8 +1,8 @@
-//! What a process holds of the translating tier for generated code (`docs/arch.md` §8.13),
-//! RV64 here and AArch64 with `crate::aarch64_tier` (§8.16): the regions that were translated, by the addresses they can be entered at, and the
+//! What a process holds of the translating tier for generated code (`docs/arch.md` §8.16):
+//! the regions that were translated, by the addresses they can be entered at, and the
 //! counts of what the interpreter ran, which decide what is translated next.
 //!
-//! The loop that runs the regions is `dyncall::tier`. This file is the state, which the
+//! The loop that runs the regions is `dyncall::a64::tier`. This file is the state, which the
 //! memory layer also reaches: a range that is unmapped or changes its protection takes the
 //! regions in it away (`ProcMem::protect_pages`, `discard_pages`).
 //!
@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
-use wasmos_rv64_aot::region;
+use wasmos_aarch64_aot::region;
 use wasmtime::{Engine, Func, Module, Table};
 
 use crate::state::StoreResourceLimits;
@@ -60,34 +60,6 @@ pub(crate) trait Isa {
     /// `[start, end)`, or with `end <= start` any of it. `seen` is the tier's to keep between
     /// two calls.
     fn flushed(heat: &mut Self::Heat, seen: &mut u64) -> Option<(u64, u64)>;
-}
-
-/// RV64 code. Its interpreter counts each `fence.i`, which names no range.
-pub(crate) struct Rv64;
-
-impl Isa for Rv64 {
-    type Heat = wasmos_rv64::Heat;
-    const SRCLOC_BASE: u32 = region::SRCLOC_BASE;
-
-    fn heat(threshold: u32) -> Self::Heat {
-        wasmos_rv64::Heat::new(threshold)
-    }
-    fn slot(pc: u64) -> u32 {
-        region::slot(pc, TABLE_SLOTS)
-    }
-    fn translated(heat: &mut Self::Heat, pc: u64) {
-        heat.translated(pc);
-    }
-    fn cool(heat: &mut Self::Heat, pc: u64) {
-        heat.cool(pc);
-    }
-    fn clear(heat: &mut Self::Heat) {
-        heat.clear();
-    }
-    fn flushed(heat: &mut Self::Heat, seen: &mut u64) -> Option<(u64, u64)> {
-        let now = heat.generation();
-        (std::mem::replace(seen, now) != now).then_some((0, 0))
-    }
 }
 
 /// Compiled regions, shared by every process of the host: one that runs the same code at the
@@ -181,7 +153,7 @@ pub(crate) struct TierCounts {
     pub(crate) compile_micros: u64,
 }
 
-pub(crate) struct Tier<I: Isa = Rv64> {
+pub(crate) struct Tier<I: Isa> {
     heat: I::Heat,
     /// What [`Isa::flushed`] keeps between two calls.
     seen: u64,
@@ -411,7 +383,7 @@ impl<I: Isa> Tier<I> {
     }
 
     /// The program said the code in `[start, end)` changed, or with `end <= start` that any
-    /// of it may have (`riscv_flush_icache`, `fence.i`). Every region with a byte there
+    /// of it may have (`ic ivau`). Every region with a byte there
     /// leaves the table and is compared with memory before it next runs.
     pub(crate) fn flush(&mut self, start: u64, end: u64) {
         if end > start {

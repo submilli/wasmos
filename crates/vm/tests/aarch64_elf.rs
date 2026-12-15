@@ -201,14 +201,13 @@ fn a_call_of_an_address_in_no_table_is_a_segfault() {
     }
 }
 
-/// A WebAssembly shell, AArch64 programs and a RISC-V program in one pipeline: a process has
-/// the instruction set of its executable, and an OS any of them.
+/// A WebAssembly shell and AArch64 programs in one pipeline.
 #[test]
 fn a_wasm_shell_runs_and_pipes_aarch64_programs() {
-    let script = "torture a | head -n 1; process echo from the shell; echo \"exit $?\"; rv a | head -n 1";
-    let programs = [("torture", "aarch64/torture.elf"), ("process", "aarch64/process.elf"), ("rv", "rv64/torture.elf")];
+    let script = "torture a | head -n 1; process echo from the shell; echo \"exit $?\"";
+    let programs = [("torture", "aarch64/torture.elf"), ("process", "aarch64/process.elf")];
     let actual = run(&programs, &["/bin/sh", "-c", script], &["PATH=/bin"]);
-    assert_eq!(actual, "tls 42 tls-ok 0\necho: from the shell\nexit 3\ntls 42 tls-ok 0\nstatus 0\n");
+    assert_eq!(actual, "tls 42 tls-ok 0\necho: from the shell\nexit 3\nstatus 0\n");
 }
 
 #[test]

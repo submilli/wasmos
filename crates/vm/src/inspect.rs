@@ -1,8 +1,8 @@
-//! Load-time and live process fork-class inspection (`docs/arch.md` §8.7, §8.12; M3-08).
+//! Load-time and live process fork-class inspection (`docs/arch.md` §8.7, §8.15; M3-08).
 //!
 //! Computes a process's [`ForkClass`] by combining every loaded module's `TargetHeader` flags
 //! with the indirect-function-table slots assigned by the dynamic linker — before `_start` runs.
-//! Translated `linux/riscv64` ELF executables carry `FORK_INSTRUMENTED` only and classify as
+//! Translated `linux/aarch64` ELF executables carry `FORK_INSTRUMENTED` only and classify as
 //! [`ForkClass::NotReachableFromDynamic`] (`"fork not reachable from dynamic code"`) without
 //! expecting a `postlink` report.
 
@@ -81,7 +81,7 @@ impl Os {
 
 impl Host {
     /// Inspects a single standalone executable (static Wasm, PIE/DSO Wasm, or statically linked
-    /// `linux/riscv64` ELF) without executing it (`docs/arch.md` §8.7, §8.12; M3-08).
+    /// `linux/aarch64` ELF) without executing it (`docs/arch.md` §8.7, §8.15; M3-08).
     ///
     /// For a dynamically linked program inside a root filesystem, prefer [`Os::inspect`], which
     /// includes its `DT_NEEDED` libraries and the dynamic linker's table slots in the class.
@@ -92,11 +92,7 @@ impl Host {
     ) -> Result<ProcessForkInfo, KernelError> {
         let (_module, header) = self.compile(bytes)?;
         if let Some(arch) = ElfArch::of(bytes) {
-            let info = ProcessForkInfo::static_module(
-                path_label.to_string(),
-                header.flags,
-                arch == ElfArch::Riscv64,
-            );
+            let info = ProcessForkInfo::static_module(path_label.to_string(), header.flags);
             return Ok(info.translated_from_aarch64(arch == ElfArch::Aarch64));
         }
         if has_dylink_section(bytes) {
@@ -105,17 +101,12 @@ impl Host {
                     path: path_label.to_string(),
                     soname: parse_module_soname(bytes),
                     flags: header.flags,
-                    is_riscv_aot: false,
                     is_aarch64_aot: false,
                     dylink_table_slots: Vec::new(),
                 }],
                 true,
             ));
         }
-        Ok(ProcessForkInfo::static_module(
-            path_label.to_string(),
-            header.flags,
-            false,
-        ))
+        Ok(ProcessForkInfo::static_module(path_label.to_string(), header.flags))
     }
 }

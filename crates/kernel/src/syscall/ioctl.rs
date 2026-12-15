@@ -105,11 +105,10 @@ pub fn sys_fcntl(ctx: &mut SyscallCtx<'_>, fd: i32, cmd: i32, arg: u64) -> Sysca
         F_GETFL => (|| -> Result<i64, Errno> {
             let ofd_id = ctx.kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
             let flags = ctx.kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?.status_flags;
-            Ok(i64::from(crate::syscall::riscv::open_flags_out(ctx, flags)))
+            Ok(i64::from(flags))
         })()
         .into(),
         F_SETFL => (|| -> Result<i64, Errno> {
-            let arg_i32 = crate::syscall::riscv::open_flags_in(ctx, arg_i32);
             let ofd_id = ctx.kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
             let ofd = ctx.kernel.open_files.get_mut(&ofd_id).ok_or(Errno::Ebadf)?;
             // The other flags stay as `open` set them, as on Linux, less those that only

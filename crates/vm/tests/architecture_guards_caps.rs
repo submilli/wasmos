@@ -30,12 +30,11 @@ use std::path::{Path, PathBuf};
 const HOST_READS: [&str; 5] = ["Instant::now", "SystemTime::now", ".elapsed()", "getrandom::", "OsRng"];
 
 /// `crates/vm/src` files that may read the host's time or randomness, and why.
-const VM_ALLOWED: [(&str, &str); 7] = [
+const VM_ALLOWED: [(&str, &str); 6] = [
     ("host_caps.rs", "the default providers, `HostClock` and `HostEntropy`"),
     ("metrics.rs", "how long the kernel lock was waited for and held"),
     ("epoch.rs", "the Host's epoch ticker, which ends time slices"),
     ("dyncall/a64/tier.rs", "how long translating a hot region took"),
-    ("dyncall/tier.rs", "how long translating a hot region took"),
     ("disk_store.rs", "the age of files in the compiled-module cache"),
     ("host_net/local.rs", "how long an answer about the host's own addresses is kept"),
 ];

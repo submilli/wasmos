@@ -1403,25 +1403,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wasmos-rv64"
-version = "0.2.13"
-
-[[package]]
-name = "wasmos-rv64-aot"
-version = "0.2.13"
-dependencies = [
- "cranelift-codegen",
- "cranelift-frontend",
- "object",
- "sha2",
- "wasm-encoder",
- "wasmos-abi",
- "wasmos-rv64",
- "wasmtime-environ",
- "wasmtime-internal-cranelift",
-]
-
-[[package]]
 name = "wasmos-vm"
 version = "0.2.13"
 dependencies = [
@@ -1439,8 +1420,6 @@ dependencies = [
  "wasmos-cwasm",
  "wasmos-hostmem",
  "wasmos-kernel",
- "wasmos-rv64",
- "wasmos-rv64-aot",
  "wasmtime",
 ]
 

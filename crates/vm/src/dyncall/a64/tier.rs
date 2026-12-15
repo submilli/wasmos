@@ -33,7 +33,7 @@ use wasmtime::{Caller, CodeBuilder, Extern, Func, Module, Ref, Trap, Val, WasmBa
 use super::super::{GuestBus, proc_mem};
 use crate::fault::HostTrap;
 use crate::os::Os;
-use crate::rv64_tier::{Links, REGION_INSTS, Region, TABLE_SLOTS};
+use crate::tier::{Links, REGION_INSTS, Region, TABLE_SLOTS};
 use crate::process_vm::instantiate_from_host;
 use crate::dyn_code::{a64_tier_of as tier_of, a64_tier_of_mut as tier_of_mut, elf_of, with_a64_cache};
 use crate::state::StoreData;

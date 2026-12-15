@@ -36,7 +36,7 @@ pub(crate) fn sigdeliver(
     pid: i32,
     args: &[u64],
 ) -> wasmtime::Result<i64> {
-    let frame = run_syscall(caller, 0, false, lookup_import_handler("SYS_sigdeliver", None), args)?;
+    let frame = run_syscall(caller, 0, lookup_import_handler("SYS_sigdeliver", None), args)?;
     if let Some(addr) = u64::try_from(frame).ok().filter(|&addr| addr != 0) {
         match_handler_type(caller, os, pid, addr)?;
     }

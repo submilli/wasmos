@@ -1,10 +1,10 @@
 //! The ELF executables the VM runs: which translator a file goes to, and what the rest of
-//! the VM needs to know of it without knowing which (`docs/arch.md` §8.12, §8.15).
+//! the VM needs to know of it without knowing which (`docs/arch.md` §8.15).
 //!
-//! A `linux/riscv64` file is translated by `wasmos-rv64-aot` and a `linux/aarch64` one by
-//! `wasmos-aarch64-aot`. The two produce modules of the same shape: an ABI v2 module whose
+//! A `linux/aarch64` file is translated by `wasmos-aarch64-aot` into an ABI v2 module whose
 //! globals are the program's registers, bound to the other modules of its process by names
-//! (`elf_link`). What differs is here: the translator, the names and the registers.
+//! (`elf_link`). What is specific to the ISA lives here: the translator, the names and the
+//! registers.
 
 #![forbid(unsafe_code)]
 
@@ -13,17 +13,15 @@ use wasmos_abi::image::ImageFormat;
 use wasmos_abi::TargetHeader;
 use wasmtime::{Engine, Module, Val};
 
+use crate::aarch64;
 use crate::fault::VmResult;
-use crate::{aarch64, rv64};
 
-/// The slots of the code directory are the same size whichever translator made the modules.
-pub(crate) const DIRECTORY_SHIFT: u32 = wasmos_rv64_aot::DIRECTORY_SHIFT;
-const _: () = assert!(wasmos_aarch64_aot::DIRECTORY_SHIFT == DIRECTORY_SHIFT);
+/// The slots of the code directory.
+pub(crate) const DIRECTORY_SHIFT: u32 = wasmos_aarch64_aot::DIRECTORY_SHIFT;
 
 /// The instruction set of a translated executable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ElfArch {
-    Riscv64,
     Aarch64,
 }
 
@@ -31,7 +29,6 @@ pub(crate) enum ElfArch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RegisterKind {
     I64,
-    F64,
     V128,
 }
 
@@ -40,7 +37,6 @@ impl RegisterKind {
     pub(crate) fn val(self, bits: u128) -> Val {
         match self {
             Self::I64 => Val::I64(bits as i64),
-            Self::F64 => Val::F64(bits as u64),
             Self::V128 => Val::V128(bits.into()),
         }
     }
@@ -48,7 +44,6 @@ impl RegisterKind {
     pub(crate) fn bits(value: &Val) -> u128 {
         match value {
             Val::I64(value) => u128::from(value.cast_unsigned()),
-            Val::F64(bits) => u128::from(*bits),
             Val::V128(value) => value.as_u128(),
             _ => 0,
         }
@@ -56,7 +51,7 @@ impl RegisterKind {
 }
 
 /// The names the modules of a dynamically linked process are bound to each other by, and
-/// the globals of its register file (`docs/abi.md` §16.10, §18.10).
+/// the globals of its register file (`docs/abi.md` §18.10).
 pub(crate) struct LinkAbi {
     /// The import module of an object, and with a `.` the prefix of the export names.
     pub(crate) module: &'static str,
@@ -76,24 +71,6 @@ pub(crate) struct LinkAbi {
     pub(crate) vstate: u32,
     pub(crate) reserved_addr: u32,
 }
-
-static RISCV64: LinkAbi = {
-    use wasmos_rv64_aot::link;
-    LinkAbi {
-        module: link::MODULE,
-        directory: link::DIRECTORY,
-        arrive: link::ARRIVE,
-        bias: link::BIAS,
-        signal: None,
-        registers: link::REGISTERS,
-        register_name: link::register_name,
-        register_kind: |global| if link::is_float(global) { RegisterKind::F64 } else { RegisterKind::I64 },
-        sp: link::SP,
-        pc: link::PC,
-        vstate: link::VSTATE,
-        reserved_addr: link::RESERVED_ADDR,
-    }
-};
 
 static AARCH64: LinkAbi = {
     use wasmos_aarch64_aot::link;
@@ -197,7 +174,6 @@ impl ElfArch {
     /// The instruction set of `bytes`, if it is an executable the VM translates.
     pub(crate) fn of(bytes: &[u8]) -> Option<Self> {
         match ImageFormat::sniff(bytes)? {
-            ImageFormat::Riscv64Elf => Some(Self::Riscv64),
             ImageFormat::Aarch64Elf => Some(Self::Aarch64),
             ImageFormat::Wasm => None,
         }
@@ -206,7 +182,6 @@ impl ElfArch {
     /// The target header of every module its translator makes.
     pub(crate) const fn target_header(self) -> TargetHeader {
         match self {
-            Self::Riscv64 => rv64::TARGET_HEADER,
             Self::Aarch64 => aarch64::TARGET_HEADER,
         }
     }
@@ -214,10 +189,8 @@ impl ElfArch {
     /// Translates and compiles `elf`: as an executable, or with `object` as what a dynamic
     /// linker maps.
     pub(crate) fn compile(self, engine: &Engine, elf: &[u8], object: bool) -> VmResult<Module> {
-        match (self, object) {
-            (Self::Riscv64, true) => rv64::compile_object(engine, elf),
-            (Self::Riscv64, false) => rv64::compile(engine, elf),
-            (Self::Aarch64, _) => aarch64::compile(engine, elf, object),
+        match self {
+            Self::Aarch64 => aarch64::compile(engine, elf, object),
         }
     }
 
@@ -225,14 +198,12 @@ impl ElfArch {
     /// The error says why its translator refuses the file.
     pub(crate) fn layout(self, elf: &[u8], object: bool) -> Result<ElfLayout, String> {
         match self {
-            Self::Riscv64 => layout_of!(wasmos_rv64_aot, elf, object),
             Self::Aarch64 => layout_of!(wasmos_aarch64_aot, elf, object),
         }
     }
 
     pub(crate) fn link(self) -> &'static LinkAbi {
         match self {
-            Self::Riscv64 => &RISCV64,
             Self::Aarch64 => &AARCH64,
         }
     }
@@ -244,7 +215,6 @@ impl ElfArch {
 /// key is unchanged.
 pub(crate) fn mix_cache_key(hasher: &mut Sha256, bytes: &[u8]) {
     match ElfArch::of(bytes) {
-        Some(ElfArch::Riscv64) => rv64::mix_cache_key(hasher, bytes),
         Some(ElfArch::Aarch64) => aarch64::mix_cache_key(hasher),
         None => {}
     }
@@ -274,11 +244,10 @@ mod tests {
 
     #[test]
     fn each_translator_is_in_the_cache_key_of_its_executables_only() {
-        let (riscv, arm) = (elf(243), elf(183));
-        assert_eq!(ElfArch::of(&riscv), Some(ElfArch::Riscv64));
+        let (other, arm) = (elf(243), elf(183));
+        assert_eq!(ElfArch::of(&other), None);
         assert_eq!(ElfArch::of(&arm), Some(ElfArch::Aarch64));
         assert_ne!(key(&arm), Sha256::digest(&arm).to_vec());
-        assert_ne!(key(&riscv), Sha256::digest(&riscv).to_vec());
 
         // A WebAssembly module keeps the key it always had, so existing caches stay valid.
         let wasm = b"\0asm\x01\0\0\0";

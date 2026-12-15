@@ -23,7 +23,7 @@
 
 use wasmos_abi::{Errno, PAGE_SIZE};
 
-use super::{AddressSpace, CodeArch, SharedObjectRef, VmaBacking, VmaProt, page_align_down};
+use super::{AddressSpace, SharedObjectRef, VmaBacking, VmaProt, page_align_down};
 use crate::mem::{GuestMem, PagePerm};
 
 impl From<VmaProt> for PagePerm {
@@ -80,19 +80,6 @@ impl AddressSpace {
     /// Call it before the address space is charged ([`Self::charge_initial`]) and mirrored.
     pub fn forbid_null_page_reads(&mut self) {
         self.null_page = PagePerm::NONE;
-    }
-
-    /// The instruction set of the code a WebAssembly program writes into executable memory
-    /// and calls through a gate (`docs/abi.md` §12.9): RV64 until the program says otherwise
-    /// (`prctl(PR_SET_DYNCODE_ARCH)`). A `fork` child inherits it; an `exec` builds a new
-    /// address space and starts again from RV64.
-    #[must_use]
-    pub const fn code_arch(&self) -> CodeArch {
-        self.code_arch
-    }
-
-    pub const fn set_code_arch(&mut self, arch: CodeArch) {
-        self.code_arch = arch;
     }
 
     /// The span starting at page-aligned `cur` and where it ends (at most `limit`).

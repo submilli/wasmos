@@ -116,14 +116,12 @@ pub const RLIMIT_RTTIME: i32 = 15;
 // `prctl(2)` options (`linux/prctl.h`)
 pub const PR_SET_CHILD_SUBREAPER: i32 = 36;
 pub const PR_GET_CHILD_SUBREAPER: i32 = 37;
-/// WasmOS only (`docs/abi.md` §12.9): which instruction set the code is that the process
-/// writes into executable memory. `arg2` is an ELF machine number, [`EM_RISCV`] or
-/// [`EM_AARCH64`].
+/// WasmOS only (`docs/abi.md` §12): which instruction set the code is that the process
+/// writes into executable memory. `arg2` must be [`EM_AARCH64`].
 pub const PR_SET_DYNCODE_ARCH: i32 = 0x534d_4c01;
-/// Returns the machine number [`PR_SET_DYNCODE_ARCH`] last set, or [`EM_RISCV`].
+/// Returns [`EM_AARCH64`].
 pub const PR_GET_DYNCODE_ARCH: i32 = 0x534d_4c02;
 pub const EM_AARCH64: u64 = 183;
-pub const EM_RISCV: u64 = 243;
 
 // `clone(2)` flags (`linux/sched.h`)
 pub const CLONE_VM: u64 = 0x0000_0100;
@@ -202,29 +200,6 @@ pub const AT_EGID: u64 = 14;
 pub const AT_HWCAP: u64 = 16;
 pub const AT_SECURE: u64 = 23;
 pub const AT_RANDOM: u64 = 25;
-
-// `riscv_hwprobe(2)` keys and values (`asm/hwprobe.h`). A pair is `{ __s64 key; __u64 value; }`.
-pub const RISCV_HWPROBE_PAIR_BYTES: u64 = 16;
-pub const RISCV_HWPROBE_KEY_MVENDORID: i64 = 0;
-pub const RISCV_HWPROBE_KEY_MARCHID: i64 = 1;
-pub const RISCV_HWPROBE_KEY_MIMPID: i64 = 2;
-pub const RISCV_HWPROBE_KEY_BASE_BEHAVIOR: i64 = 3;
-pub const RISCV_HWPROBE_BASE_BEHAVIOR_IMA: u64 = 1 << 0;
-pub const RISCV_HWPROBE_KEY_IMA_EXT_0: i64 = 4;
-pub const RISCV_HWPROBE_IMA_FD: u64 = 1 << 0;
-pub const RISCV_HWPROBE_IMA_C: u64 = 1 << 1;
-pub const RISCV_HWPROBE_IMA_V: u64 = 1 << 2;
-pub const RISCV_HWPROBE_EXT_ZBA: u64 = 1 << 3;
-pub const RISCV_HWPROBE_EXT_ZBB: u64 = 1 << 4;
-pub const RISCV_HWPROBE_EXT_ZBS: u64 = 1 << 5;
-pub const RISCV_HWPROBE_KEY_CPUPERF_0: i64 = 5;
-pub const RISCV_HWPROBE_MISALIGNED_UNKNOWN: u64 = 0;
-pub const RISCV_HWPROBE_MISALIGNED_FAST: u64 = 3;
-pub const RISCV_HWPROBE_KEY_ZICBOZ_BLOCK_SIZE: i64 = 6;
-pub const RISCV_HWPROBE_KEY_HIGHEST_VIRT_ADDRESS: i64 = 7;
-pub const RISCV_HWPROBE_KEY_TIME_CSR_FREQ: i64 = 8;
-pub const RISCV_HWPROBE_KEY_MISALIGNED_SCALAR_PERF: i64 = 9;
-pub const RISCV_HWPROBE_WHICH_CPUS: u32 = 1 << 0;
 
 // `getrandom(2)` flags (`linux/random.h`)
 pub const GRND_NONBLOCK: u32 = 0x0001;

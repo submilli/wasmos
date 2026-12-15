@@ -88,7 +88,7 @@ pub(crate) fn host_slice_expired(caller: &Caller<'_, StoreData>) -> bool {
 }
 
 /// Cooperative yield hook for long-running in-fiber host code (`docs/arch.md` §4.5, §8.6; M2-06):
-/// the RV64 interpreter calls it each time its instruction budget runs out (`dyncall`).
+/// the AArch64 interpreter calls it each time its instruction budget runs out (`dyncall`).
 pub(crate) fn host_yield_if_expired(
     caller: &mut Caller<'_, StoreData>,
 ) -> wasmtime::Result<HostYieldOutcome> {
@@ -339,11 +339,9 @@ fn thread_sp(caller: &mut Caller<'_, StoreData>) -> u64 {
 
 /// Executes any syscall via `docs/arch.md` §4.4 & §5.2 (`Done` / `Block` / `Control`). `sp` is
 /// the caller's stack pointer for the one call that asks where its stack is, and 0 otherwise.
-/// `rv64_ecall` says the call is an `ecall` of RV64 code (`docs/abi.md` §12.4).
 pub(crate) fn run_syscall(
     caller: &mut Caller<'_, StoreData>,
     sp: u64,
-    rv64_ecall: bool,
     handler: SyscallHandler,
     call_args: &[u64],
 ) -> wasmtime::Result<i64> {
@@ -365,7 +363,7 @@ pub(crate) fn run_syscall(
         let outcome = {
             let mut guest_mem = ProcMem::for_caller(caller, mem)?;
             let mut kernel = lock_caller_kernel(&os)?;
-            let mut ctx = SyscallCtx { rv64_ecall, ..SyscallCtx::new(&mut kernel, pid, tid, sp, &mut guest_mem) };
+            let mut ctx = SyscallCtx::new(&mut kernel, pid, tid, sp, &mut guest_mem);
             run_handler_step(&mut ctx, |c| handler(c, call_args))
         };
 
@@ -447,7 +445,7 @@ fn register_syscalls(linker: &mut Linker<StoreData>) -> Result<(), KernelBug> {
                     let ret = match dispatch {
                         SyscallDispatchKind::Static(h) => {
                             let sp = if static_needs_sp { thread_sp(&mut caller) } else { 0 };
-                            run_syscall(&mut caller, sp, false, h, &raw)?
+                            run_syscall(&mut caller, sp, h, &raw)?
                         }
                         SyscallDispatchKind::SigDeliver => {
                             let (os, pid, _) = caller_task(&caller);
@@ -456,7 +454,7 @@ fn register_syscalls(linker: &mut Linker<StoreData>) -> Result<(), KernelBug> {
                         SyscallDispatchKind::Fallback => {
                             let dyn_nr = u32::try_from(raw.first().copied().unwrap_or(u64::MAX)).unwrap_or(u32::MAX);
                             let sp = if dyn_nr == nr::SIGALTSTACK { thread_sp(&mut caller) } else { 0 };
-                            run_syscall(&mut caller, sp, false, lookup_nr_handler(dyn_nr), raw.get(1..).unwrap_or(&[]))?
+                            run_syscall(&mut caller, sp, lookup_nr_handler(dyn_nr), raw.get(1..).unwrap_or(&[]))?
                         }
                         SyscallDispatchKind::Backtrace => {
                             let task = caller_task(&caller);

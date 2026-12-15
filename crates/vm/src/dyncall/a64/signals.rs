@@ -49,7 +49,7 @@ pub(super) fn svc(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, cpu: 
     let nr = u32::try_from(cpu.x(X8)).unwrap_or(u32::MAX);
     let args = [0_u8, 1, 2, 3, 4, 5].map(|arg| cpu.x(X0.saturating_add(arg)));
     loop {
-        let ret = run_syscall(caller, cpu.x(SP), false, lookup_nr_handler(nr), &args)?;
+        let ret = run_syscall(caller, cpu.x(SP), lookup_nr_handler(nr), &args)?;
         if fork::unwinding(caller, os, task)? {
             return Ok(Exit::Unwinding(Pending::Fork));
         }

@@ -124,7 +124,7 @@ fn static_binaries_classify_into_all_four_fork_classes_without_leaking_resources
         assert_eq!(direct.class, expected);
         assert_eq!(direct.class.as_str(), label);
         assert!(!direct.is_dynamic);
-        assert!(!direct.is_riscv_aot);
+        assert!(!direct.is_aarch64_aot);
 
         let mut base = BaseImage::new();
         base.insert_file("/bin/prog", 0o755, wasm);
@@ -298,43 +298,43 @@ fn runtime_dlsym_assigning_table_slot_updates_live_process_fork_class() {
 }
 
 #[test]
-fn translated_riscv_and_committed_wasm_fixtures_inspect_accurately() {
+fn translated_aarch64_and_committed_wasm_fixtures_inspect_accurately() {
     let os = Inspector::new(256 << 20);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap_or_else(|e| panic!("runtime: {e}"));
 
-    // Translated RISC-V executable: FORK_INSTRUMENTED only, no gates, no frame buffer,
+    // Translated AArch64 executable: FORK_INSTRUMENTED only, no gates, no frame buffer,
     // class is "fork not reachable from dynamic code".
-    let rv64_elf = fixture("rv64/process.elf");
-    let rv_info = os
-        .inspect_binary("/bin/rv64_process", &rv64_elf)
-        .unwrap_or_else(|e| panic!("inspect rv64/process.elf: {e:?}"));
-    assert!(rv_info.is_riscv_aot);
-    assert!(!rv_info.is_dynamic);
-    assert_eq!(rv_info.class, ForkClass::NotReachableFromDynamic);
-    assert_eq!(rv_info.class.as_str(), "fork not reachable from dynamic code");
+    let a64_elf = fixture("aarch64/process.elf");
+    let a64_info = os
+        .inspect_binary("/bin/a64_process", &a64_elf)
+        .unwrap_or_else(|e| panic!("inspect aarch64/process.elf: {e:?}"));
+    assert!(a64_info.is_aarch64_aot);
+    assert!(!a64_info.is_dynamic);
+    assert_eq!(a64_info.class, ForkClass::NotReachableFromDynamic);
+    assert_eq!(a64_info.class.as_str(), "fork not reachable from dynamic code");
     assert_eq!(
-        rv_info.modules.first().map(|m| m.flags),
+        a64_info.modules.first().map(|m| m.flags),
         Some(TargetHeader::FLAG_FORK_INSTRUMENTED)
     );
 
-    let mut rv_base = BaseImage::new();
-    rv_base.insert_file("/bin/rv64_process", 0o755, rv64_elf.clone());
-    let rv_loaded = rt
-        .block_on(os.inspect_image_executable(rv_base, "/bin/rv64_process", &[], "/"))
-        .unwrap_or_else(|e| panic!("inspect_image_executable rv64: {e:?}"));
-    assert_eq!(rv_loaded, rv_info);
+    let mut a64_base = BaseImage::new();
+    a64_base.insert_file("/bin/a64_process", 0o755, a64_elf.clone());
+    let a64_loaded = rt
+        .block_on(os.inspect_image_executable(a64_base, "/bin/a64_process", &[], "/"))
+        .unwrap_or_else(|e| panic!("inspect_image_executable aarch64: {e:?}"));
+    assert_eq!(a64_loaded, a64_info);
 
-    // Running rv64/process.elf confirms forks succeed without frame buffers and main_fork_info matches.
+    // Running aarch64/process.elf confirms forks succeed without frame buffers and main_fork_info matches.
     let run_host = new_host();
     let busybox: Arc<[u8]> = Arc::from(fixture("dyncall/busybox-v2.wasm"));
     let mut run_base = BaseImage::new();
     for path in ["/bin/busybox", "/bin/sh", "/bin/echo", "/bin/head"] {
         run_base.insert_file(path, 0o755, Arc::clone(&busybox));
     }
-    run_base.insert_file("/bin/process", 0o755, rv64_elf);
+    run_base.insert_file("/bin/process", 0o755, a64_elf);
     let run_cfg = OsConfig {
         rootfs: run_base,
         argv: strs(&["/bin/process"]),
@@ -345,16 +345,16 @@ fn translated_riscv_and_committed_wasm_fixtures_inspect_accurately() {
     // `run_os` asserts that the OS memory budget returns to 0.
     let run_out = rt
         .block_on(run_os(&run_host, run_cfg))
-        .unwrap_or_else(|e| panic!("run rv64/process: {e:?}"));
-    // `rv64/process.elf` ends by exec'ing itself with `echo after execv`, which exits 3.
+        .unwrap_or_else(|e| panic!("run aarch64/process: {e:?}"));
+    // `aarch64/process.elf` ends by exec'ing itself with `echo after execv`, which exits 3.
     assert_eq!(run_out.exit_code, 3);
     assert!(run_out.fork_refusals.is_empty());
-    let pid1_rv = run_out
+    let pid1_a64 = run_out
         .main_fork_info
         .as_ref()
         .unwrap_or_else(|| panic!("missing main_fork_info"));
-    assert!(pid1_rv.is_riscv_aot);
-    assert_eq!(pid1_rv.class, ForkClass::NotReachableFromDynamic);
+    assert!(pid1_a64.is_aarch64_aot);
+    assert_eq!(pid1_a64.class, ForkClass::NotReachableFromDynamic);
     assert_eq!(run_host.live_address_spaces(), 0);
 
     // Committed Wasm fixtures: spawn.wasm cannot fork; busybox-v2.wasm is reachable, not instrumented.

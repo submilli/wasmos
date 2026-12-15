@@ -64,7 +64,7 @@ fn assert_state_running_and_no_fb(h: &SyscallHarness) {
 fn uninstrumented_process_refuses_all_fork_entries_and_logs_modules() {
     let mut h = SyscallHarness::new();
     if let Some(p) = h.kernel.processes.get_mut(&1) {
-        p.fork_info = ProcessForkInfo::static_module("/bin/no_fork".into(), 0, false);
+        p.fork_info = ProcessForkInfo::static_module("/bin/no_fork".into(), 0);
     }
 
     for (entry, out) in call_all_fork_entries(&mut h) {
@@ -112,7 +112,6 @@ fn dyncall_frames_refuse_without_flag_logging_missing_module_and_allow_when_all_
                     path: "/bin/pie_app".into(),
                     soname: None,
                     flags: FI | DMF,
-                    is_riscv_aot: false,
                     is_aarch64_aot: false,
                     dylink_table_slots: Vec::new(),
                 },
@@ -120,7 +119,6 @@ fn dyncall_frames_refuse_without_flag_logging_missing_module_and_allow_when_all_
                     path: "/lib/libplugin.so".into(),
                     soname: Some("libplugin.so".into()),
                     flags: FI | FFT,
-                    is_riscv_aot: false,
                     is_aarch64_aot: false,
                     dylink_table_slots: vec!["do_fork".into()],
                 },
@@ -153,7 +151,6 @@ fn dyncall_frames_refuse_without_flag_logging_missing_module_and_allow_when_all_
                     path: "/bin/pie_app".into(),
                     soname: None,
                     flags: FI | DMF,
-                    is_riscv_aot: false,
                     is_aarch64_aot: false,
                     dylink_table_slots: Vec::new(),
                 },
@@ -161,7 +158,6 @@ fn dyncall_frames_refuse_without_flag_logging_missing_module_and_allow_when_all_
                     path: "/lib/libplugin.so".into(),
                     soname: Some("libplugin.so".into()),
                     flags: FI | FFT | DMF,
-                    is_riscv_aot: false,
                     is_aarch64_aot: false,
                     dylink_table_slots: vec!["do_fork".into()],
                 },
@@ -185,7 +181,7 @@ fn dyncall_frames_refuse_without_flag_logging_missing_module_and_allow_when_all_
 fn translated_riscv_executable_forks_without_allocating_frame_buffer() {
     let mut h = SyscallHarness::new();
     if let Some(p) = h.kernel.processes.get_mut(&1) {
-        p.fork_info = ProcessForkInfo::static_module("/bin/rv64_app".into(), FI, true);
+        p.fork_info = ProcessForkInfo::static_module("/bin/a64_app".into(), FI).translated_from_aarch64(true);
     }
     for (entry, out) in call_all_fork_entries(&mut h) {
         assert!(

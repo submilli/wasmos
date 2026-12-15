@@ -208,17 +208,9 @@ fn translated_code_the_program_rewrites_and_invalidates_runs_as_it_is_now() {
     guest.call("v_j", &[V::I64(f.cast_signed())], flush);
     guest.call("j_v", &[], f);
 
-    // The kernel's call for it: a range, and no range, which is every address.
-    poke(&mut guest.p, f, movz(0, 3, 0));
-    sys(&mut guest.p, "SYS_riscv_flush_icache", &[Arg::U64(f), Arg::U64(f + 4), Arg::I64(0)]);
-    guest.call("j_v", &[], f);
-    poke(&mut guest.p, f, movz(0, 4, 0));
-    sys(&mut guest.p, "SYS_riscv_flush_icache", &[Arg::U64(0), Arg::U64(0), Arg::I64(0)]);
-    guest.call("j_v", &[], f);
-
     // Made writable, rewritten and made executable again, as a code generator does under W^X.
     sys(&mut guest.p, "SYS_mprotect", &[Arg::U64(CODE), Arg::U64(PAGE_SIZE), Arg::I32(linux::PROT_READ | linux::PROT_WRITE)]);
-    poke(&mut guest.p, f, movz(0, 5, 0));
+    poke(&mut guest.p, f, movz(0, 3, 0));
     sys(&mut guest.p, "SYS_mprotect", &[Arg::U64(CODE), Arg::U64(PAGE_SIZE), Arg::I32(linux::PROT_READ | linux::PROT_EXEC)]);
     guest.call("j_v", &[], f);
 
@@ -227,13 +219,13 @@ fn translated_code_the_program_rewrites_and_invalidates_runs_as_it_is_now() {
     let flags = linux::MAP_PRIVATE | linux::MAP_ANONYMOUS | linux::MAP_FIXED;
     let args = [Arg::U64(CODE), Arg::U64(PAGE_SIZE), Arg::I32(RWX), Arg::I32(flags), Arg::I32(-1), Arg::I64(0)];
     sys(&mut guest.p, "SYS_mmap", &args);
-    poke(&mut guest.p, f, movz(0, 6, 0));
+    poke(&mut guest.p, f, movz(0, 4, 0));
     poke(&mut guest.p, f + 4, RET);
     guest.call("j_v", &[], f);
 
     let out = run_wasm(&guest.finish(), &["/bin/test"], &[], b"");
     assert_eq!(out.exit_code, 0, "crashes: {:#?}", out.crashes);
-    assert_eq!(decode_i64s(&out.stdout), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(decode_i64s(&out.stdout), [1, 2, 3, 4]);
 }
 
 /// The same from inside, as a code generator patches a call site: translated code stores
