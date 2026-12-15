@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 
 use super::buffer::{Code, Label};
+use super::polls;
 use super::plan::{Loan, Regs};
 use super::weigh::{needs_frame, total, weigh, Weight};
 use super::window::Windows;
@@ -127,6 +128,8 @@ pub(super) struct Emit<'a> {
     left: Vec<BTreeSet<u64>>,
     /// Words of each function's code, when every branch is the long form.
     sizes: Vec<u32>,
+    /// Where the functions start whose first block has the preemption check (`polls`).
+    polled: BTreeSet<u64>,
     pub shared: Shared,
     pub f: Func,
     /// Guest registers whose value was tested as a base address since the block began.
@@ -203,6 +206,7 @@ impl<'a> Emit<'a> {
         let f = Func::new(&mut code, 0, 0, 0, false, none);
         let framed = all.iter().map(|function| needs_frame(function)).collect();
         let sizes = vec![u32::MAX; all.len()];
+        let polled = polls::polled(program, &all);
         let regs = canon.clone();
         let mut emit = Self {
             program,
@@ -219,6 +223,7 @@ impl<'a> Emit<'a> {
             framed,
             left: vec![BTreeSet::new(); all.len()],
             sizes,
+            polled,
             shared,
             f,
             checked: 0,
@@ -345,7 +350,7 @@ impl<'a> Emit<'a> {
 
     fn built(&mut self, block: &Block, following: Option<u64>) -> Result<(), Skip> {
         self.at = block.start;
-        if self.polls(block) {
+        if polls::polls(block, (self.f.start, self.f.end), &self.polled) {
             // It reads the engine's epoch.
             if self.spoils(false) {
                 return Err(Skip);
@@ -376,21 +381,6 @@ impl<'a> Emit<'a> {
             (term, Some((pc, inst))) => self.terminator(*pc, inst, term, following),
             _ => Err(Skip),
         }
-    }
-
-    /// Whether the block is on every path that can go round without end: it is the target
-    /// of a branch back, or ends by going back or by going where only the program knows.
-    fn polls(&self, block: &Block) -> bool {
-        let at = block.insts.last().map_or(block.start, |&(pc, _)| pc);
-        let leaves_back = |target: u64| target <= at && !(target >= self.f.start && target < self.f.end);
-        block.loop_header
-            || match block.term {
-                Term::IndirectJump | Term::Call { target: None, .. } => true,
-                Term::Call { target: Some(target), .. } => target <= at,
-                Term::Jump { target } => leaves_back(target),
-                Term::Branch { taken, .. } => leaves_back(taken),
-                Term::Fall { .. } | Term::Ret | Term::Svc { .. } | Term::Trap => false,
-            }
     }
 }
 

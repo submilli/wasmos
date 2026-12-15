@@ -4,7 +4,9 @@
 //! them in the module's globals. A thunk is where they change places:
 //!
 //! - [`enter`] is a function of the module like any other, `(address) -> address`: it
-//!   loads the registers, runs the guest's code from the address, and stores them.
+//!   loads the registers, runs the guest's code from the address, and stores them. When
+//!   the code gives back an address to go on at (a goroutine switch, `longjmp`), it runs
+//!   the code from there itself, until the engine's deadline comes (`Thunk::go_on`).
 //! - [`helper`] is what the guest's code calls for something only compiled code does. It
 //!   stores the registers, calls the function, and loads them again: whatever the function
 //!   did to the thread (a system call, a signal's frame) is what the code goes on with.
@@ -21,7 +23,7 @@ use super::buffer::{Blob, Callee, Code, Helper, Label, Trap};
 use super::plan::{Home, Regs};
 use super::{slot, Host, NULL_PAGES};
 use crate::decode::SP;
-use crate::lower::Layout;
+use crate::lower::{Layout, UNWOUND};
 
 /// Where the engine keeps what the thunks use: offsets in bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,6 +190,34 @@ impl Thunk<'_> {
         Some(())
     }
 
+    /// After the code returned the address in `t0` that the program goes on at: goes on
+    /// there at `again`, the call of the code, with the registers where they are. That is
+    /// what the loop of `__a64_enter` would do, with a store and a load of every register
+    /// and two writes of `FPCR` in between (a goroutine switch comes back here every time):
+    /// it asks for the preemption check, and then calls this function with the address. So
+    /// this returns to it only for what it does more than that: a deadline that has come,
+    /// and `UNWOUND`, which ends it. Touches no flag, which are the guest's.
+    fn go_on(&mut self, again: Label) -> Option<()> {
+        let (t0, t1) = (self.regs.t0, self.regs.t1);
+        let out = self.code.label();
+        self.code.emit(asm::sub_imm(30, t0, u16::try_from(UNWOUND).ok()?, false));
+        self.code.cbz(false, true, 30, out);
+        // The check of the code's own (`Emit::poll`), with the deadline as `load_registers`
+        // reads it.
+        self.slot_load(t1, slot::VMCTX);
+        self.load(t1, t1, self.vm.store)?;
+        self.load(t1, t1, self.vm.deadline)?;
+        self.slot_store(t1, slot::DEADLINE);
+        self.slot_load(30, slot::EPOCH);
+        self.code.emit(asm::ldr(30, 30, 0));
+        self.code.emit(asm::sub_reg(30, 30, t1));
+        // Not negative: the deadline has come.
+        self.code.tbz(false, 30, 63, out);
+        self.code.b(again);
+        self.code.bind(out);
+        Some(())
+    }
+
     /// The registers the engine's convention has a callee keep, to or from the bottom of
     /// the frame.
     fn callee_saved(&mut self, save: bool) {
@@ -246,7 +276,10 @@ pub fn enter(regs: &Regs, vm: &Vm, host: Host) -> Option<Blob> {
 
     thunk.load_registers(None)?;
     thunk.slot_load(regs.t0, slot::ARG);
+    let again = thunk.code.label();
+    thunk.code.bind(again);
     thunk.code.call(Callee::Code);
+    thunk.go_on(again)?;
     thunk.slot_store(regs.t0, slot::ARG);
     thunk.store_registers()?;
 

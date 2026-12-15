@@ -258,25 +258,66 @@ fn entering_loads_the_registers_and_leaving_stores_them() {
     cpu.set_x(2, VMCTX);
     cpu.set_x(4, 0x40_1000);
     let frame = STACK - 16;
+    let mut calls = 0;
     let end = run(&blob, &mut cpu, &mut memory, |callee, cpu, memory| {
         assert_eq!(callee, Callee::Code);
-        assert_eq!((cpu.x(29), cpu.x(regs.t0)), (frame, 0x40_1000));
         assert_eq!(cpu.x(SP), frame - u64::from(FRAME));
-        before.assert_in_code(&regs, frame, cpu, memory);
-        // The guest's code ran, and returns an address.
-        after.to_code(&regs, frame, cpu, memory);
-        cpu.set_x(regs.t0, 0x40_2000);
+        calls += 1;
+        if calls == 1 {
+            assert_eq!((cpu.x(29), cpu.x(regs.t0)), (frame, 0x40_1000));
+            before.assert_in_code(&regs, frame, cpu, memory);
+            // The guest's code ran, and returns an address. The deadline has not come, so
+            // the thunk goes on there in the code, with the registers where they are.
+            after.to_code(&regs, frame, cpu, memory);
+            cpu.set_x(regs.t0, 0x40_2000);
+        } else {
+            assert_eq!((cpu.x(29), cpu.x(regs.t0)), (frame, 0x40_2000));
+            after.assert_in_code(&regs, frame, cpu, memory);
+            // Now it has: the loop of `__a64_enter` takes the next address.
+            memory.write(EPOCH, DEADLINE);
+            cpu.set_x(regs.t0, 0x40_3000);
+        }
         true
     });
-    assert_eq!(end, End::Returned);
+    assert_eq!((end, calls), (End::Returned, 2));
     after.assert_in_globals(&vm, &memory);
-    assert_eq!((cpu.x(2), cpu.x(SP), cpu.x(29), cpu.fpcr()), (0x40_2000, STACK, 0xaaaa_0000 + 29, HOST_FPCR));
+    assert_eq!((cpu.x(2), cpu.x(SP), cpu.x(29), cpu.fpcr()), (0x40_3000, STACK, 0xaaaa_0000 + 29, HOST_FPCR));
     for reg in 19..=28 {
         assert_eq!(cpu.x(reg), 0xaaaa_0000 + u64::from(reg), "x{reg}");
     }
     for reg in 8..=15 {
         assert_eq!(cpu.vregs().get(reg) as u64, 0xbbbb_0000 + u64::from(reg), "d{reg}");
     }
+}
+
+/// Between two runs of the code the thunk reads the deadline again, as the engine may have
+/// moved it, and the `fork` unwind ends the loop whatever the deadline.
+#[test]
+fn going_on_reads_the_deadline_again_and_unwound_ends_it() {
+    let (regs, vm) = (regs(), vm());
+    let blob = enter(&regs, &vm, HOST).unwrap_or_else(|| panic!("no thunk"));
+    let (mut cpu, mut memory) = (host(), engine(&vm));
+    let thread = Thread(3);
+    thread.to_globals(&vm, &mut memory);
+    cpu.set_x(2, VMCTX);
+    cpu.set_x(4, 0x40_1000);
+    let frame = STACK - 16;
+    let mut calls = 0;
+    let end = run(&blob, &mut cpu, &mut memory, |_, cpu, memory| {
+        calls += 1;
+        if calls == 1 {
+            memory.write(STORE + u64::from(vm.deadline), DEADLINE + 5);
+            cpu.set_x(regs.t0, 0x40_2000);
+        } else {
+            assert_eq!(cpu.x(regs.t0), 0x40_2000);
+            assert_eq!(memory.read(slot_at(frame, slot::DEADLINE)), DEADLINE + 5);
+            cpu.set_x(regs.t0, crate::lower::UNWOUND);
+        }
+        true
+    });
+    assert_eq!((end, calls), (End::Returned, 2));
+    thread.assert_in_globals(&vm, &memory);
+    assert_eq!((cpu.x(2), cpu.x(SP), cpu.fpcr()), (crate::lower::UNWOUND, STACK, HOST_FPCR));
 }
 
 #[test]

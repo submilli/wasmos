@@ -18,6 +18,7 @@ mod inst;
 mod lend;
 mod memory;
 mod plan;
+mod polls;
 mod table;
 pub mod thunk;
 mod value;
