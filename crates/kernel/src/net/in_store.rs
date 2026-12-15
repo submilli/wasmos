@@ -27,19 +27,26 @@ pub(super) struct HalfStream {
     ancillary_fds: VecDeque<(u64, Vec<u64>)>,
     shut_wr: bool,
     closed: bool,
+    reset: bool,
+    pending_error: Option<Errno>,
 }
 
 impl HalfStream {
     fn new(budget: Arc<MemoryBudget>) -> Self {
         Self {
-            buf: BudgetedVec::new(budget),
-            read_pos: 0,
-            total_read: 0,
-            total_written: 0,
-            ancillary_fds: VecDeque::new(),
-            shut_wr: false,
-            closed: false,
+            buf: BudgetedVec::new(budget), read_pos: 0, total_read: 0, total_written: 0,
+            ancillary_fds: VecDeque::new(), shut_wr: false, closed: false, reset: false, pending_error: None,
         }
+    }
+
+    fn clear(&mut self, budget: &Arc<MemoryBudget>) -> Vec<u64> {
+        self.buf = BudgetedVec::new(Arc::clone(budget));
+        self.read_pos = 0;
+        let mut orphaned = Vec::new();
+        while let Some((_, fds)) = self.ancillary_fds.pop_front() {
+            orphaned.extend(fds);
+        }
+        orphaned
     }
 
     fn avail(&self) -> &[u8] {
@@ -205,7 +212,16 @@ impl InStoreEndpoint {
         } else if tx.closed {
             ev |= POLLERR | POLLHUP;
         }
+        if rx.reset {
+            ev |= POLLIN | EPOLLRDHUP | POLLHUP | POLLOUT | EPOLLWRNORM;
+            if rx.pending_error.is_some() { ev |= POLLERR; }
+        }
         ev
+    }
+
+    pub(super) fn take_so_error(&self) -> i32 {
+        let Ok(mut guard) = self.pair.lock() else { return 0 };
+        guard.sides_mut(self.is_a).0.pending_error.take().map_or(0, |e| e as i32)
     }
 
     pub(super) fn readable_len(&self) -> usize {
@@ -242,6 +258,8 @@ impl InStoreEndpoint {
                     rx.maybe_compact(&budget);
                 }
                 (Some((out, fds)), !peek && take > 0)
+            } else if let Some(err) = if peek { rx.pending_error } else { rx.pending_error.take() } {
+                return Err(err);
             } else if rx.shut_wr || rx.closed {
                 (Some((Vec::new(), Vec::new())), false)
             } else {
@@ -300,15 +318,22 @@ impl InStoreEndpoint {
         self.peer_wq.notify(POLLIN | EPOLLRDHUP | POLLHUP);
     }
 
-    pub(super) fn close_endpoint(&self) -> Vec<u64> {
+    pub(super) fn close_endpoint(&self, linger_zero: bool) -> Vec<u64> {
         let mut orphaned_ofds = Vec::new();
         if let Ok(mut guard) = self.pair.lock() {
+            let budget = Arc::clone(&guard.budget);
+            let is_tcp = matches!(self.local_addr, GuestSockAddr::Inet(_));
             let (rx, tx) = guard.sides_mut(self.is_a);
+            let has_unread = !rx.avail().is_empty() || !rx.ancillary_fds.is_empty();
+            let reset = has_unread || (is_tcp && linger_zero);
             tx.closed = true;
             tx.shut_wr = true;
             rx.shut_wr = true;
-            while let Some((_, fds)) = rx.ancillary_fds.pop_front() {
-                orphaned_ofds.extend(fds);
+            orphaned_ofds.extend(rx.clear(&budget));
+            if reset {
+                tx.reset = true;
+                tx.pending_error = Some(Errno::Econnreset);
+                if is_tcp { orphaned_ofds.extend(tx.clear(&budget)); }
             }
         }
         self.peer_wq.notify(POLLIN | EPOLLRDNORM | EPOLLRDHUP | POLLHUP | POLLERR);

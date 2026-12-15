@@ -55,6 +55,7 @@ struct Wire {
     to_peer: Mutex<Pipe>,
     changed: Notify,
     nodelay: Mutex<bool>,
+    linger_zero: AtomicBool,
 }
 
 /// The guest's end of an in-memory TCP connection.
@@ -116,6 +117,12 @@ impl MemTcpPeer {
     #[must_use]
     pub fn nodelay(&self) -> bool {
         *lock(&self.wire.nodelay)
+    }
+
+    /// Whether the guest's end has `SO_LINGER` with zero timeout set.
+    #[must_use]
+    pub fn linger_zero(&self) -> bool {
+        self.wire.linger_zero.load(Ordering::Acquire)
     }
 }
 
@@ -184,6 +191,10 @@ impl HostTcpStream for MemTcpStream {
 
     fn set_nodelay(&self, nodelay: bool) {
         *lock(&self.wire.nodelay) = nodelay;
+    }
+
+    fn set_linger_zero(&self, abort: bool) {
+        self.wire.linger_zero.store(abort, Ordering::Release);
     }
 
     fn take_error(&self) -> Option<Errno> {

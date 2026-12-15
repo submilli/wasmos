@@ -132,6 +132,9 @@ pub trait HostTcpStream: Send + Sync {
 
     fn set_nodelay(&self, nodelay: bool);
 
+    /// Whether closing the socket aborts the connection (`SO_LINGER` with `l_onoff = 1, l_linger = 0`).
+    fn set_linger_zero(&self, abort: bool);
+
     /// The socket's pending error, cleared by reading it (`SO_ERROR`).
     fn take_error(&self) -> Option<Errno>;
 

@@ -47,6 +47,7 @@ enum HostConnectPhase {
 pub(super) struct HostTcpSocket {
     phase: Arc<Mutex<HostConnectPhase>>,
     so_error: Arc<Mutex<Option<Errno>>>,
+    linger_zero: Arc<AtomicBool>,
     wq: WaitQueue,
     _charge: BudgetGuard,
 }
@@ -64,6 +65,7 @@ impl HostTcpSocket {
         wq: WaitQueue,
         tasks: &SocketTaskRegistry,
         charge: BudgetGuard,
+        linger_zero: bool,
     ) -> Result<Self, Errno> {
         let connect_fut = provider.connect_tcp(target)?;
         let phase = Arc::new(Mutex::new(HostConnectPhase::Connecting {
@@ -71,8 +73,10 @@ impl HostTcpSocket {
             pending_arm: 0,
         }));
         let so_error = Arc::new(Mutex::new(None));
+        let linger_zero = Arc::new(AtomicBool::new(linger_zero));
         let phase_task = Arc::clone(&phase);
         let err_task = Arc::clone(&so_error);
+        let linger_task = Arc::clone(&linger_zero);
         let wq_task = wq.clone();
         let tasks_clone = tasks.clone();
 
@@ -93,6 +97,9 @@ impl HostTcpSocket {
                             HostConnectPhase::Connecting { pending_arm, .. } => *pending_arm,
                             _ => return,
                         };
+                        if linger_task.load(Ordering::Acquire) {
+                            stream.set_linger_zero(true);
+                        }
                         match build_host_tcp_inner(
                             stream,
                             local,
@@ -144,6 +151,7 @@ impl HostTcpSocket {
         Ok(Self {
             phase,
             so_error,
+            linger_zero,
             wq,
             _charge: charge,
         })
@@ -161,6 +169,7 @@ impl HostTcpSocket {
         Ok(Self {
             phase: Arc::new(Mutex::new(HostConnectPhase::Connected(inner))),
             so_error: Arc::new(Mutex::new(None)),
+            linger_zero: Arc::new(AtomicBool::new(false)),
             wq,
             _charge: charge,
         })
@@ -434,6 +443,15 @@ impl HostTcpSocket {
         if let Ok(p) = self.phase.lock() {
             if let HostConnectPhase::Connected(inner) = &*p {
                 inner.stream.set_nodelay(nodelay);
+            }
+        }
+    }
+
+    pub(super) fn set_linger_zero(&self, abort: bool) {
+        self.linger_zero.store(abort, Ordering::Release);
+        if let Ok(p) = self.phase.lock() {
+            if let HostConnectPhase::Connected(inner) = &*p {
+                inner.stream.set_linger_zero(abort);
             }
         }
     }

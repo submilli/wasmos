@@ -108,6 +108,15 @@ impl HostTcpStream for TokioTcpStream {
         let _ = self.ctrl.set_nodelay(nodelay);
     }
 
+    fn set_linger_zero(&self, abort: bool) {
+        #[cfg(unix)]
+        let _ = rustix::net::sockopt::set_socket_linger(&self.ctrl, abort.then_some(Duration::ZERO));
+        #[cfg(not(unix))]
+        if abort {
+            let _ = self.stream.set_zero_linger();
+        }
+    }
+
     fn take_error(&self) -> Option<Errno> {
         self.ctrl.take_error().ok().flatten().map(|e| io_errno(&e))
     }

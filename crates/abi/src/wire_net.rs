@@ -266,6 +266,37 @@ impl AbiDecode<40> for IfReq {
     }
 }
 
+/// Linux `struct linger` (8 bytes, `SO_LINGER`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Linger {
+    pub l_onoff: i32,
+    pub l_linger: i32,
+}
+
+impl Linger {
+    pub const BYTES: usize = 8;
+
+    #[must_use]
+    pub fn encode(&self) -> [u8; Self::BYTES] { <Self as AbiEncode<8>>::encode(self) }
+
+    pub fn decode(raw: &[u8]) -> Result<Self, Errno> { <Self as AbiDecode<8>>::decode_slice(raw) }
+}
+
+impl AbiEncode<8> for Linger {
+    fn encode(&self) -> [u8; 8] {
+        let mut out = [0_u8; 8];
+        put_slice(&mut out, 0, &self.l_onoff.to_le_bytes());
+        put_slice(&mut out, 4, &self.l_linger.to_le_bytes());
+        out
+    }
+}
+
+impl AbiDecode<8> for Linger {
+    fn decode(raw: &[u8; 8]) -> Result<Self, Errno> {
+        Ok(Self { l_onoff: i32::from_le_bytes(get_arr(raw, 0)?), l_linger: i32::from_le_bytes(get_arr(raw, 4)?) })
+    }
+}
+
 /// Linux `struct ucred` (12 bytes, `SO_PEERCRED`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UCred {
@@ -451,6 +482,9 @@ mod tests {
         let raw_ir = ir.encode();
         assert_eq!(IfReq::decode(&raw_ir), Ok(ir));
         assert_eq!(raw_ir.get(20..24), Some(&[127, 0, 0, 1][..]));
+
+        let lg = Linger { l_onoff: 1, l_linger: 5 };
+        assert_eq!(Linger::decode(&lg.encode()), Ok(lg));
 
         let uc = UCred { pid: 9, uid: 0, gid: 0 };
         assert_eq!(UCred::decode(&uc.encode()), Ok(uc));

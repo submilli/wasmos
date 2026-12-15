@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{SO_ERROR, SOL_SOCKET};
+use wasmos_abi::linux::{SO_ERROR, SO_LINGER, SOL_SOCKET};
+use wasmos_abi::wire::Linger;
 
 use super::addr::{apply_setsockopt_flags, encode_getsockopt_val};
 use super::{NetSubsystem, SocketState};
@@ -21,6 +22,14 @@ impl NetSubsystem {
                 _ => Ok(()),
             };
         }
+        if (level, optname) == (SOL_SOCKET, SO_LINGER) {
+            let l = Linger::decode(optval).map_err(|_| Errno::Einval)?;
+            s.linger = Linger { l_onoff: i32::from(l.l_onoff != 0), l_linger: l.l_linger };
+            if let SocketState::HostTcp(ht) = &s.state {
+                ht.set_linger_zero(s.linger_zero());
+            }
+            return Ok(());
+        }
         let flags = (&mut s.tcp_nodelay, &mut s.ipv6_v6only, &mut s.reuse_addr);
         if let Some(nodelay) = apply_setsockopt_flags(level, optname, optval, flags)? {
             if let SocketState::HostTcp(ht) = &s.state { ht.set_nodelay(nodelay); }
@@ -35,12 +44,16 @@ impl NetSubsystem {
         let s = self.sockets.get(&sock_id).ok_or(Errno::Ebadf)?;
         if (level, optname) == (SOL_SOCKET, SO_ERROR) {
             let err = match &s.state {
+                SocketState::InStoreStream(ep) => ep.take_so_error(),
                 SocketState::HostTcp(ht) => ht.take_so_error(),
                 SocketState::Datagram(dg) => dg.take_so_error(),
                 SocketState::Echo(e) => e.take_so_error(),
                 _ => 0,
             };
             return Ok(err.to_le_bytes().to_vec());
+        }
+        if (level, optname) == (SOL_SOCKET, SO_LINGER) {
+            return Ok(s.linger.encode().to_vec());
         }
         if let Some(v) = s.ip.get(level, optname) {
             return Ok(v.to_le_bytes().to_vec());

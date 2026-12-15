@@ -202,7 +202,7 @@ impl NetSubsystem {
 
     pub fn connect_step(&mut self, sock_id: u64, target: &GuestSockAddr) -> Result<ConnectStep, Errno> {
         let step = |connected: bool| if connected { ConnectStep::Connected } else { ConnectStep::InProgress };
-        let (dom, sock_type, ipv6_v6only, client_wq) = {
+        let (dom, sock_type, ipv6_v6only, linger_zero, client_wq) = {
             let s = self.sockets.get(&sock_id).ok_or(Errno::Ebadf)?;
             match &s.state {
                 SocketState::InStoreStream(_) => return Err(Errno::Eisconn),
@@ -210,7 +210,7 @@ impl NetSubsystem {
                 SocketState::Listening(_) | SocketState::Netlink(_) => return Err(Errno::Einval),
                 SocketState::Datagram(_) | SocketState::Echo(_) | SocketState::Unconnected => {}
             }
-            (s.domain, s.sock_type, s.ipv6_v6only, s.wq.clone())
+            (s.domain, s.sock_type, s.ipv6_v6only, s.linger_zero(), s.wq.clone())
         };
 
         if let Some(SocketEntry { state: SocketState::Echo(e), .. }) = self.sockets.get_mut(&sock_id) {
@@ -266,7 +266,14 @@ impl NetSubsystem {
                 }
                 self.reach(NetProto::Tcp, sa)?;
                 let charge = self.charge_host_socket()?;
-                let ht = HostTcpSocket::spawn_connect(self.host_net.as_ref(), sa, client_wq, &self.tasks, charge)?;
+                let ht = HostTcpSocket::spawn_connect(
+                    self.host_net.as_ref(),
+                    sa,
+                    client_wq,
+                    &self.tasks,
+                    charge,
+                    linger_zero,
+                )?;
                 if let Some(s) = self.sockets.get_mut(&sock_id) {
                     s.state = SocketState::HostTcp(ht);
                 }

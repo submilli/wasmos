@@ -41,12 +41,15 @@ mod policy_tests;
 mod tests;
 #[cfg(test)]
 mod regression_tests;
+#[cfg(test)]
+mod reset_tests;
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 
 use wasmos_abi::Errno;
+use wasmos_abi::wire::Linger;
 
 use crate::budget::{BudgetGuard, MemoryBudget};
 
@@ -74,7 +77,7 @@ pub use wasmos_abi::linux::{
     IPPROTO_TCP, IPPROTO_UDP, IPV6_V6ONLY, MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK,
     MSG_TRUNC, MSG_WAITALL, NETLINK_ROUTE, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLPRI,
     SHUT_RD, SHUT_RDWR, SHUT_WR, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET,
-    SOCK_STREAM, SOL_SOCKET, SO_ACCEPTCONN, SO_DOMAIN, SO_ERROR, SO_KEEPALIVE, SO_PEERCRED,
+    SOCK_STREAM, SOL_SOCKET, SO_ACCEPTCONN, SO_DOMAIN, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_PEERCRED,
     SO_PROTOCOL, SO_RCVBUF, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE, TCP_FASTOPEN,
     TCP_FASTOPEN_CONNECT, TCP_NODELAY,
 };
@@ -121,6 +124,7 @@ pub struct SocketEntry {
     pub reuse_addr: bool,
     pub ipv6_v6only: bool,
     pub tcp_nodelay: bool,
+    pub linger: Linger,
     pub bound_addr: Option<GuestSockAddr>,
     pub wq: WaitQueue,
     ip: IpOpts,
@@ -132,7 +136,11 @@ pub struct SocketEntry {
 impl SocketEntry {
     #[allow(clippy::too_many_arguments)]
     fn new(id: u64, domain: u16, sock_type: i32, protocol: i32, bound_addr: Option<GuestSockAddr>, wq: WaitQueue, state: SocketState, charge: BudgetGuard) -> Self {
-        Self { id, domain, sock_type, protocol, reuse_addr: true, ipv6_v6only: false, tcp_nodelay: true, bound_addr, wq, ip: IpOpts::default(), state, _charge: charge }
+        Self { id, domain, sock_type, protocol, reuse_addr: true, ipv6_v6only: false, tcp_nodelay: true, linger: Linger::default(), bound_addr, wq, ip: IpOpts::default(), state, _charge: charge }
+    }
+
+    pub(super) const fn linger_zero(&self) -> bool {
+        self.linger.l_onoff != 0 && self.linger.l_linger == 0
     }
 
     fn has_host_event_source(&self) -> bool {
@@ -462,9 +470,10 @@ impl NetSubsystem {
         if let (Some(bound), false) = (&s.bound_addr, matches!(s.state, SocketState::Echo(_))) {
             self.in_store.unbind(sock_id, s.sock_type, bound);
         }
+        let linger_zero = s.linger_zero();
         s.wq.notify(POLLIN | POLLOUT | POLLERR | POLLHUP | POLLNVAL);
         match s.state {
-            SocketState::InStoreStream(ep) => orphaned.extend(ep.close_endpoint()),
+            SocketState::InStoreStream(ep) => orphaned.extend(ep.close_endpoint(linger_zero)),
             SocketState::HostTcp(ht) => ht.close(),
             SocketState::Listening(ls) => drop(ls),
             SocketState::Datagram(dg) => orphaned.extend(dg.close()),

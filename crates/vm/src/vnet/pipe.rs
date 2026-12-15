@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
@@ -44,6 +45,8 @@ struct Half {
     /// The reader's budget had no room for the last write. It is taken up again when the
     /// reader has read.
     starved: bool,
+    /// Pending error (`ECONNRESET`) reported once to `try_read` or `take_error`.
+    pending_error: Option<Errno>,
 }
 
 impl Half {
@@ -55,6 +58,7 @@ impl Half {
             abandoned: false,
             discard: false,
             starved: false,
+            pending_error: None,
         }
     }
 
@@ -91,6 +95,9 @@ impl Half {
             return Ok(0);
         }
         if self.bytes.is_empty() {
+            if let Some(err) = if peek { self.pending_error } else { self.pending_error.take() } {
+                return Err(err);
+            }
             return if self.finished { Ok(0) } else { Err(Errno::Eagain) };
         }
         let (front, back) = self.bytes.as_slices();
@@ -114,9 +121,20 @@ impl Half {
         Ok(n)
     }
 
-    /// The reader is gone, and what it had not read with it.
-    fn abandon(&mut self) {
+    /// The reader is gone, and what it had not read with it. Returns whether any unread
+    /// bytes were discarded.
+    fn abandon(&mut self) -> bool {
+        let had_unread = !self.bytes.is_empty();
         self.abandoned = true;
+        self.bytes = VecDeque::new();
+        self.charge.shrink(u64::MAX);
+        had_unread
+    }
+
+    /// The writer aborted the connection: discard unread bytes and record `ECONNRESET`.
+    fn reset(&mut self) {
+        self.finished = true;
+        self.pending_error = Some(Errno::Econnreset);
         self.bytes = VecDeque::new();
         self.charge.shrink(u64::MAX);
     }
@@ -134,6 +152,7 @@ pub(super) struct PipeEnd {
     is_a: bool,
     local: SocketAddr,
     peer: SocketAddr,
+    linger_zero: AtomicBool,
 }
 
 /// A connection between `a` and `b`, each an address and the budget of whoever reads there.
@@ -146,8 +165,8 @@ pub(super) fn pipe(
         b_to_a: Mutex::new(Half::new(a.1)),
         changed: Notify::new(),
     });
-    let end_a = PipeEnd { wire: Arc::clone(&wire), is_a: true, local: a.0, peer: b.0 };
-    let end_b = PipeEnd { wire, is_a: false, local: b.0, peer: a.0 };
+    let end_a = PipeEnd { wire: Arc::clone(&wire), is_a: true, local: a.0, peer: b.0, linger_zero: AtomicBool::new(false) };
+    let end_b = PipeEnd { wire, is_a: false, local: b.0, peer: a.0, linger_zero: AtomicBool::new(false) };
     (end_a, end_b)
 }
 
@@ -165,10 +184,11 @@ impl PipeEnd {
     /// The two directions are locked one after the other, never together: the other end
     /// takes them in the opposite order.
     fn state(&self) -> HostReady {
-        let (readable, read_closed) = {
+        let (readable, read_closed, error) = {
             let rx = lock(self.rx());
             let ended = rx.finished || rx.discard;
-            (!rx.bytes.is_empty() || ended, ended)
+            let error = rx.pending_error.is_some();
+            (!rx.bytes.is_empty() || ended || error, ended, error)
         };
         let tx = lock(self.tx());
         let write_closed = tx.finished || tx.abandoned;
@@ -177,7 +197,7 @@ impl PipeEnd {
             read_closed,
             writable: !write_closed && !tx.starved && (tx.discard || tx.bytes.len() < PIPE_CAPACITY),
             write_closed,
-            error: false,
+            error,
         }
     }
 }
@@ -199,8 +219,15 @@ impl PipeEnd {
 
 impl Drop for PipeEnd {
     fn drop(&mut self) {
-        lock(self.tx()).finished = true;
-        lock(self.rx()).abandon();
+        let has_unread = lock(self.rx()).abandon();
+        let reset = has_unread || self.linger_zero.load(Ordering::Acquire);
+        {
+            let mut tx = lock(self.tx());
+            tx.finished = true;
+            if reset {
+                tx.reset();
+            }
+        }
         self.wire.changed.notify_waiters();
     }
 }
@@ -246,8 +273,12 @@ impl HostTcpStream for PipeEnd {
 
     fn set_nodelay(&self, _nodelay: bool) {}
 
+    fn set_linger_zero(&self, abort: bool) {
+        self.linger_zero.store(abort, Ordering::Release);
+    }
+
     fn take_error(&self) -> Option<Errno> {
-        None
+        lock(self.rx()).pending_error.take()
     }
 
     fn ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>> {
@@ -257,7 +288,10 @@ impl HostTcpStream for PipeEnd {
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 let now = self.state();
-                if (interest.read && now.readable) || (interest.write && (now.writable || now.write_closed)) {
+                if now.error
+                    || (interest.read && now.readable)
+                    || (interest.write && (now.writable || now.write_closed))
+                {
                     return Ok(now);
                 }
                 changed.await;

@@ -168,6 +168,10 @@ impl HostTcpStream for NatStream {
         self.inner.set_nodelay(nodelay);
     }
 
+    fn set_linger_zero(&self, abort: bool) {
+        self.inner.set_linger_zero(abort);
+    }
+
     fn take_error(&self) -> Option<Errno> {
         self.inner.take_error()
     }
