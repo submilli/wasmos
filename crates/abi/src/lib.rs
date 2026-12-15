@@ -57,6 +57,9 @@ pub const SUBMILLI_DYNCALL_PREFIX: &str = "dyncall_";
 /// Runs one instruction of a translated AArch64 executable on the reference executor
 /// (`docs/abi.md` §18.9).
 pub const SUBMILLI_A64_EXEC_IMPORT: &str = "__a64_exec";
+/// Steps translated AArch64 code from a mid-block address on the reference executor until a
+/// block start or a signal (`docs/abi.md` §18.6).
+pub const SUBMILLI_A64_RESUME_IMPORT: &str = "__a64_resume";
 
 pub const EXPORT_START: &str = "_start";
 pub const EXPORT_THREAD_START: &str = "__submilli_thread_start";

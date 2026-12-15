@@ -180,6 +180,25 @@ fn what_the_go_runtime_needs_from_the_kernel() {
     assert_eq!(actual, format!("{}status 0\n", expected("aarch64/goruntime.expected")));
 }
 
+#[test]
+fn fault_handler_can_skip_faulting_instructions() {
+    let actual = run(&[("goruntime", "aarch64/goruntime.elf")], &["/bin/goruntime", "skip"], &[]);
+    assert_eq!(
+        actual,
+        "about to skip\nskipped: 2 faults at 0x28 and 0x30, pc and registers right 2, returned 0x777\nstatus 0\n"
+    );
+}
+
+#[test]
+fn fault_handler_can_fix_and_retry_faulting_instructions() {
+    let actual = run(&[("goruntime", "aarch64/goruntime.elf")], &["/bin/goruntime", "retry"], &[]);
+    assert_eq!(
+        actual,
+        "retried: 2 faults at 0x10 and 0x18, pc and registers right 2, returned 0x5533, stored 0x5533\n\
+         resethand: ran 1, signaled 1, signal 11\nstatus 0\n"
+    );
+}
+
 /// Calls and jumps through pointers reach their functions when several functions share a
 /// slot of the function table, and an address inside a function reaches it when the slot
 /// holds the function after it (`docs/arch.md` section 8.12).

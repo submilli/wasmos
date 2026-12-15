@@ -22,6 +22,7 @@ mod callout;
 mod elf;
 mod fork;
 mod record;
+mod resume;
 mod signals;
 mod tier;
 mod trap;
@@ -36,6 +37,7 @@ use wasmtime::{Caller, Table};
 
 pub(super) use self::bridge::Signature;
 pub(crate) use self::elf::bind as bind_elf;
+pub(crate) use self::resume::bind as bind_resume;
 use super::fork::{Exit, rewinding};
 use super::record::Pending;
 use super::{EXIT_COST, SLICE_BUDGET, Task, proc_mem};

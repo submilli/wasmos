@@ -45,11 +45,15 @@ pub(crate) fn body(native: &Native, role: Role, first: u32, cx: &ForeignMachineC
     machine_code(blob, alignment, first, cx)
 }
 
-/// The body of a guest function that nothing runs: compiled code has no part of it, and no
-/// address of it is passed there (`Native::runs_compiled`). If one is after all, the
-/// process ends as it does in compiled code at an address that is no instruction.
-pub(crate) fn unreached(cx: &ForeignMachineCx<'_>) -> WasmResult<ForeignMachineCode> {
-    machine_code(&thunk::unreached(), None, 0, cx)
+/// The body of a guest function that compiled code runs nothing of (`Native::runs_compiled`):
+/// a single tail call to `__a64_resume`. Native code handles every block start of the
+/// function, so fallback reaches this slot only for a mid-block address (for example, a
+/// fault handler returning to the faulting instruction or the one after it).
+pub(crate) fn resume_stub(resume: DefinedFuncIndex, cx: &ForeignMachineCx<'_>) -> WasmResult<ForeignMachineCode> {
+    let mut names = PrimaryMap::new();
+    let target = names.push(cx.func_name(resume));
+    let buffer = finish(&thunk::tail_stub(), &mut |_| target)?;
+    Ok(ForeignMachineCode { buffer, names, alignment: None })
 }
 
 /// `blob` as a function body; `first` is the first of the native code's functions, which

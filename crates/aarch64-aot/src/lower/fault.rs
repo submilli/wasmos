@@ -81,10 +81,9 @@ impl Lower<'_, '_, '_, '_> {
     }
 
     /// Fills in the fault block, if any site uses it. The register file is up to date on
-    /// every path to it. A handler is expected to leave the frame for somewhere else (the Go
-    /// runtime's `sigpanic`, a `siglongjmp`): the faulting instruction is usually inside a
-    /// block, where guest code cannot be entered, so returning to it ends the process
-    /// (`docs/abi.md` §18.6).
+    /// every path to it. A handler may redirect `pc` anywhere, advance past the faulting
+    /// instruction, or return to it: an address inside a block is stepped by
+    /// [`resume_function`] until a block start (`docs/abi.md` §18.6).
     pub(super) fn fault_exit(&mut self) -> WasmResult<()> {
         let (Some(block), Some(sigfault)) = (self.fault, self.layout.signals.sigfault) else {
             return Ok(());
@@ -261,6 +260,35 @@ pub fn trap_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRes
     }
     cx.builder.switch_to_block(ill_block);
     cx.trap_unreachable();
+    cx.builder.seal_all_blocks();
+    Ok(())
+}
+
+/// `__a64_resume(pc) -> pc`: steps translated code starting at a mid-block address `pc` on
+/// the reference executor (`submilli.__a64_resume`) until it reaches a block start or raises
+/// a signal for a handler (`docs/abi.md` §18.6).
+///
+/// The host import returns a 4-byte-aligned address to continue at, or a value with bit 0
+/// set after writing the interrupted `pc` to `Layout::PC` and queuing a signal, in which
+/// case this function delivers the signal through `__a64_signal`.
+pub fn resume_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+    let Some(&pc) = cx.params().first() else {
+        cx.trap_unreachable();
+        return Ok(());
+    };
+    let Some(resumed) = cx.call(layout.resume_import, &[pc])?.and_then(|results| results.first().copied()) else {
+        return Ok(());
+    };
+    let deliver_flag = cx.builder.ins().band_imm_s(resumed, 1);
+    let deliver = cx.builder.create_block();
+    let cont = cx.builder.create_block();
+    cx.builder.set_cold_block(deliver);
+    cx.builder.ins().brif(deliver_flag, deliver, &[], cont, &[]);
+    cx.builder.switch_to_block(deliver);
+    let at = cx.global_get(Layout::PC)?;
+    cx.return_call(layout.signals.deliver_func, &[at])?;
+    cx.builder.switch_to_block(cont);
+    cx.return_(&[resumed]);
     cx.builder.seal_all_blocks();
     Ok(())
 }

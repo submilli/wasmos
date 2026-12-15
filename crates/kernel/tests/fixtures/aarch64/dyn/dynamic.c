@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 extern int greet_shared;
@@ -22,6 +23,7 @@ int greet_describe(char *, size_t);
 void greet_jump(jmp_buf, int);
 int greet_handle(int);
 int greet_signals(void);
+long greet_fault_resume(void);
 
 static const char *name = "dynamic";
 const char *program_name(void) { return name; }
@@ -55,6 +57,23 @@ static void *worker(void *arg) {
     return (void *)(long)greet_calls();
 }
 
+static long dyn_retry_buf[4];
+static volatile int dyn_faults;
+static void on_dyn_segv(int sig, siginfo_t *info, void *ctx) {
+    ucontext_t *uc = ctx;
+    int n = dyn_faults++;
+    (void)sig;
+    if (n == 0 && (unsigned long)info->si_addr == 16) {
+        // Retry the faulting load inside libgreet.so with a valid base register.
+        uc->uc_mcontext.regs[9] = (unsigned long)dyn_retry_buf;
+    } else if (n == 1 && (unsigned long)info->si_addr == 32) {
+        // Skip the faulting store inside libgreet.so.
+        uc->uc_mcontext.pc += 4;
+    } else {
+        _exit(3);
+    }
+}
+
 static int child(void) {
     char text[64];
     greet_describe(text, sizeof text);
@@ -62,9 +81,22 @@ static int child(void) {
     return 9;
 }
 
+static int fault_resume(void) {
+    dyn_retry_buf[2] = 0x200;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_dyn_segv;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, 0);
+    long got = greet_fault_resume();
+    printf("libgreet fault resume: faults %d, returned %#lx\n", dyn_faults, got);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "child")) return child();
+    if (argc > 1 && !strcmp(argv[1], "fault")) return fault_resume();
 
     // Calls into the library and back, integer and floating-point arguments.
     long bias = 5;

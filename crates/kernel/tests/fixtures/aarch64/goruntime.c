@@ -7,9 +7,9 @@
 // an epoll registration that outlives a forked child (`os/exec` reads its pipes through
 // epoll), and `fallocate` (Go's linker).
 //
-// With the argument `skip` it does one thing the Go runtime does not: its `SIGSEGV` handler
-// returns, to the instruction after the one that faulted. A translated program cannot be
-// entered there, so under the kernel that ends the process (`docs/abi.md` section 18.6).
+// With the argument `skip` its `SIGSEGV` handler returns to the instruction after the one
+// that faulted; with `retry` it fixes the faulting register and returns to the faulting
+// instruction itself (`docs/abi.md` section 18.6).
 //
 // See README.md for how the binary was built.
 #define _GNU_SOURCE
@@ -213,6 +213,87 @@ static void test_skip(void) {
            skip_addrs[1], skip_pcs_right, got);
 }
 
+// For `retry`: a load and a store through a null pointer in the middle of a block. The
+// handler fixes `x9` to point at `retry_buf` and returns with `pc` unchanged so the faulting
+// instruction runs again. Condition flags (`eq`) set before the first fault must survive.
+long retry_faults(void);
+__asm__(".text\n"
+        ".globl retry_faults\n"
+        ".type retry_faults, %function\n"
+        "retry_faults:\n"
+        "  mov x9, #0\n"
+        "  mov x11, #0x33\n"
+        "  cmp x11, #0x33\n"
+        "  ldr x10, [x9, #16]\n"
+        "  csel x12, x10, xzr, eq\n"
+        "  mov x9, #0\n"
+        "  add x10, x12, x11\n"
+        "  str x10, [x9, #24]\n"
+        "  mov x0, x10\n"
+        "  ret\n"
+        ".size retry_faults, .-retry_faults\n");
+
+static long retry_buf[4];
+static volatile unsigned long retried, retry_pcs_right, retry_addrs[2];
+
+static void on_segv_retry(int sig, siginfo_t *info, void *ctx) {
+    ucontext_t *uc = ctx;
+    unsigned long n = retried++;
+    (void)sig;
+    if (n >= 2) _exit(3);
+    retry_addrs[n] = (unsigned long)info->si_addr;
+    unsigned long want_pc = (unsigned long)retry_faults + (n == 0 ? 12 : 28);
+    unsigned long regs_ok = uc->uc_mcontext.pc == want_pc && uc->uc_mcontext.regs[9] == 0
+                            && (n == 0 ? uc->uc_mcontext.regs[11] == 0x33 : uc->uc_mcontext.regs[10] == 0x5533);
+    retry_pcs_right += regs_ok;
+    uc->uc_mcontext.regs[9] = (unsigned long)retry_buf;
+}
+
+static int resethand_pipe[2];
+static void on_segv_resethand(int sig, siginfo_t *info, void *ctx) {
+    (void)sig;
+    (void)info;
+    (void)ctx;
+    char b = 'R';
+    write(resethand_pipe[1], &b, 1);
+}
+
+static void test_retry(void) {
+    retry_buf[2] = 0x5500;
+    retry_buf[3] = 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_segv_retry;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, 0);
+    long got = retry_faults();
+    printf("retried: %lu faults at %#lx and %#lx, pc and registers right %lu, returned %#lx, stored %#lx\n", retried,
+           retry_addrs[0], retry_addrs[1], retry_pcs_right, got, (unsigned long)retry_buf[3]);
+
+    // Returning to the faulting instruction without fixing it under SA_RESETHAND runs the
+    // handler once and then ends the process with SIGSEGV.
+    pipe(resethand_pipe);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(resethand_pipe[0]);
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = on_segv_resethand;
+        sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+        sigaction(SIGSEGV, &sa, 0);
+        retry_faults();
+        _exit(0);
+    }
+    close(resethand_pipe[1]);
+    char mark = 0;
+    ssize_t n = read(resethand_pipe[0], &mark, 1);
+    close(resethand_pipe[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    printf("resethand: ran %d, signaled %d, signal %d\n", n == 1 && mark == 'R', WIFSIGNALED(status),
+           WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+}
+
 // More than 256 accesses, each through a pointer just loaded, with many values live across
 // them: the translator stores registers on the normal path in a function like this
 // (`flow::choose_syncs`). The last pointer is null.
@@ -361,6 +442,10 @@ int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "skip")) {
         test_skip();
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "retry")) {
+        test_retry();
         return 0;
     }
     test_counters();

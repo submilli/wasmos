@@ -6,7 +6,7 @@ use wasmtime_environ::{DefinedFuncIndex, EntityRef, WasmResult};
 use wasmtime_internal_cranelift::{ForeignCode, ForeignCx, ForeignFunctionSource, ForeignMachineCode, ForeignMachineCx};
 
 use crate::elf::{Image, Kind};
-use crate::envelope::{self, SYNTHETIC_FUNCS};
+use crate::envelope::{self, RESUME_DEFINED_FUNC, SYNTHETIC_FUNCS};
 use crate::lower::{self, Layout};
 use crate::native::{self, Callee, Funcs, Helper, Native, Role};
 use crate::program::Program;
@@ -76,17 +76,18 @@ impl GuestCode {
     }
 
     /// In a module with native code, the body of a guest function that compiled code runs
-    /// nothing of: one instruction that traps, which the engine takes as it is. Nothing is
-    /// compiled for it. `None` for any other function, which is then compiled. Asked for
-    /// every guest function and enter-anywhere copy before it is, so the code is built by
-    /// the time `guest_layout` is.
+    /// nothing of: a single tail call to `__a64_resume`, which steps mid-block addresses on
+    /// the reference executor (`docs/abi.md` §18.6). Nothing is compiled for the function
+    /// itself. `None` for any other function, which is then compiled. Asked for every guest
+    /// function and enter-anywhere copy before it is, so the code is built by the time
+    /// `guest_layout` is.
     fn unreached(&self, index: DefinedFuncIndex, cx: &ForeignMachineCx<'_>) -> WasmResult<Option<ForeignMachineCode>> {
         let (Some(_), Some(guest)) = (self.layout.native, index.index().checked_sub(SYNTHETIC_FUNCS as usize)) else {
             return Ok(None);
         };
         let native = self.native(cx)?;
         if guest < self.program.functions.len() && !native.runs_compiled(guest) {
-            return crate::machine::unreached(cx).map(Some);
+            return crate::machine::resume_stub(DefinedFuncIndex::from_u32(RESUME_DEFINED_FUNC), cx).map(Some);
         }
         Ok(None)
     }
@@ -124,6 +125,7 @@ impl ForeignFunctionSource for GuestCode {
             7 => lower::route_function(cx, &self.layout),
             8 => lower::arrive_function(cx, &self.layout),
             9 => lower::state_function(cx, &self.layout),
+            10 => lower::resume_function(cx, &self.layout),
             n => {
                 let guest = n.saturating_sub(SYNTHETIC_FUNCS as usize);
                 match guest.checked_sub(self.program.functions.len()) {

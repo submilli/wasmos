@@ -78,15 +78,18 @@ impl Lower<'_, '_, '_, '_> {
         // An address inside the function that starts no block. The register file is up to
         // date on every path here (the entry has changed nothing, and an indirect jump stores
         // before it dispatches), so the function's enter-anywhere copy can take over if it
-        // has one. Otherwise, and in that copy itself, the address is not an instruction this
-        // translator has seen: the point where an interpreter would have to take over.
+        // has one. Otherwise, `__a64_resume` steps the code on the reference executor until
+        // it reaches a block start (or a fault/signal), covering fault handlers that return
+        // to the faulting instruction or the one after it (`docs/abi.md` §18.6).
         self.cx.builder.switch_to_block(unknown);
         let target = self.cx.builder.use_var(self.dispatch_pc);
         match self.prog.map_or(Err(0), |prog| prog.twins.binary_search(&index)) {
             Ok(ordinal) if !self.twin => {
                 self.cx.return_call(self.layout.first_twin_func.saturating_add(ordinal as u32), &[target])?;
             }
-            _ => self.nowhere(target)?,
+            _ => {
+                self.cx.return_call(self.layout.resume_func, &[target])?;
+            }
         }
 
         self.cx.builder.switch_to_block(outside);

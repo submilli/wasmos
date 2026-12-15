@@ -325,12 +325,12 @@ pub fn helper(regs: &Regs, vm: &Vm, host: Host, helper: Helper) -> Option<Blob> 
     thunk.code.finish().ok()
 }
 
-/// A function body that only traps.
+/// A single tail call to the target the relocation resolves to (`machine::resume_stub`,
+/// [`enter_compiled`]).
 #[must_use]
-pub fn unreached() -> Blob {
+pub fn tail_stub() -> Blob {
     let mut code = Code::default();
-    code.trap(Trap::Unreachable);
-    code.emit(asm::UDF);
+    code.tail(Callee::Compiled(Helper::Fallback));
     code.finish().unwrap_or_default()
 }
 
@@ -338,7 +338,5 @@ pub fn unreached() -> Blob {
 /// address, which is what `fallback` does.
 #[must_use]
 pub fn enter_compiled() -> Blob {
-    let mut code = Code::default();
-    code.tail(Callee::Compiled(Helper::Fallback));
-    code.finish().unwrap_or_default()
+    tail_stub()
 }

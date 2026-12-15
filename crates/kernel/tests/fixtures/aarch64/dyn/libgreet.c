@@ -43,3 +43,17 @@ int greet_handle(int sig) {
     return sigaction(sig, &action, 0);
 }
 int greet_signals(void) { return signals; }
+
+// Faults twice inside the shared library: a load to retry (fixing x9) and a store to skip.
+long greet_fault_resume(void);
+__asm__(".text\n"
+        ".globl greet_fault_resume\n"
+        ".type greet_fault_resume, %function\n"
+        "greet_fault_resume:\n"
+        "  mov x9, #0\n"
+        "  ldr x10, [x9, #16]\n"
+        "  mov x9, #0\n"
+        "  str x10, [x9, #32]\n"
+        "  add x0, x10, #1\n"
+        "  ret\n"
+        ".size greet_fault_resume, .-greet_fault_resume\n");

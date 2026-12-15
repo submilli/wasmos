@@ -138,6 +138,23 @@ fn what_the_go_runtime_needs() {
     assert_eq!(run(&["goruntime"], &["/bin/goruntime"], &[]), passes("goruntime"));
 }
 
+#[test]
+fn fault_handler_can_skip_faulting_instructions() {
+    assert_eq!(
+        run(&["goruntime"], &["/bin/goruntime", "skip"], &[]),
+        "about to skip\nskipped: 2 faults at 0x28 and 0x30, pc and registers right 2, returned 0x777\nstatus 0\n"
+    );
+}
+
+#[test]
+fn fault_handler_can_fix_and_retry_faulting_instructions() {
+    assert_eq!(
+        run(&["goruntime"], &["/bin/goruntime", "retry"], &[]),
+        "retried: 2 faults at 0x10 and 0x18, pc and registers right 2, returned 0x5533, stored 0x5533\n\
+         resethand: ran 1, signaled 1, signal 11\nstatus 0\n"
+    );
+}
+
 /// Calls and jumps through pointers go through the code's own table, which has an entry
 /// for every instruction; `tablesfar` has 64 MiB between two parts of its code.
 #[test]

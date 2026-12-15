@@ -176,3 +176,12 @@ fn a_program_without_its_dynamic_linker_does_not_start() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "status 127\n", "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stderr).contains("not found"), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// A `SIGSEGV` handler in a dynamically linked program can retry and skip faulting
+/// instructions inside a shared library (`docs/abi.md` §18.6).
+#[test]
+fn fault_handler_can_retry_and_skip_in_a_shared_library() {
+    let want = "libgreet: loaded\nprogram: constructors\nlibgreet fault resume: faults 2, returned 0x201\n\
+                program: destructors\nlibgreet: unloaded\nstatus 0\n";
+    assert_eq!(run(&new_host(), &["/bin/dynamic", "fault"]), want);
+}

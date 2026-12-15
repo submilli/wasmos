@@ -20,7 +20,11 @@ use wasm_encoder::{
     TableType, TypeSection, ValType,
 };
 use wasmos_abi::syscalls::{self, SyscallSpec, WasmScalar};
-use wasmos_abi::{TargetHeader, EXPORT_THREAD_START, SUBMILLI_MODULE, SUBMILLI_A64_EXEC_IMPORT, TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL, TARGET_SECTION_NAME};
+use wasmos_abi::{
+    TargetHeader, EXPORT_THREAD_START, SUBMILLI_A64_EXEC_IMPORT, SUBMILLI_A64_RESUME_IMPORT,
+    SUBMILLI_MODULE, TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL,
+    TARGET_SECTION_NAME,
+};
 
 use crate::elf::Kind;
 use crate::link;
@@ -52,11 +56,13 @@ const SIGDELIVER_IMPORT: &str = "SYS_sigdeliver";
 const SIGFAULT_IMPORT: &str = "SYS_sigfault";
 /// `linux.SYS_thread_clone`: makes a thread (`docs/abi.md` §7.1).
 const THREAD_CLONE_IMPORT: &str = "SYS_thread_clone";
+/// Defined index of `__a64_resume` among the module's defined functions (`compile`).
+pub const RESUME_DEFINED_FUNC: u32 = 10;
 /// Defined functions before the first guest function: `_start`, `__a64_enter`, the unknown
 /// target, the two that deliver signals (`lower::signal`), the two that make and start a
-/// thread (`lower::thread`), `__a64_route` and `__a64_arrive` (`lower::indirect`), and
-/// `__a64_state` (`lower::slow`).
-pub const SYNTHETIC_FUNCS: u32 = 10;
+/// thread (`lower::thread`), `__a64_route` and `__a64_arrive` (`lower::indirect`),
+/// `__a64_state` (`lower::slow`), and `__a64_resume` (`lower::fault`).
+pub const SYNTHETIC_FUNCS: u32 = 11;
 
 /// What kind of module a file becomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,10 +200,11 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     let stack_top = stack_guard.saturating_add(PAGE).saturating_add(STACK_BYTES);
 
     let linux = syscall_imports(program);
-    // Function indices: the `linux.*` imports, `submilli.__a64_exec`, then the functions
-    // `compile` lists, in its order, the guest functions and their twins.
+    // Function indices: `linux.*` imports, `submilli.__a64_exec`, `submilli.__a64_resume`,
+    // then the synthetic functions, guest functions, twins, and native functions.
     let func_exec = linux.specs.len() as u32;
-    let func_start = func_exec.saturating_add(1);
+    let func_resume_import = func_exec.saturating_add(1);
+    let func_start = func_resume_import.saturating_add(1);
     let func_enter = func_start.saturating_add(1);
     let func_unknown = func_start.saturating_add(2);
     let func_signal = func_start.saturating_add(3);
@@ -207,6 +214,7 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     let func_route = func_start.saturating_add(7);
     let func_arrive = func_start.saturating_add(8);
     let func_state = func_start.saturating_add(9);
+    let func_resume = func_start.saturating_add(RESUME_DEFINED_FUNC);
     let first_guest = func_start.saturating_add(SYNTHETIC_FUNCS);
     let first_twin = first_guest.saturating_add(program.functions.len() as u32);
     let native = native.then(|| Funcs { first: first_twin.saturating_add(program.twins.len() as u32) });
@@ -248,6 +256,8 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
             clone_func: func_thread_clone,
         },
         exec_func: func_exec,
+        resume_import: func_resume_import,
+        resume_func: func_resume,
         state_func: func_state,
         native,
     };
@@ -302,16 +312,17 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
         let ty = FIRST_SYSCALL_TYPE.saturating_add(index as u32);
         imports.import(syscalls::LINUX_MODULE, spec.import_name, EntityType::Function(ty));
     }
-    // `(state, word, x1, x2) -> result` (`lower::slow`).
+    // `(state, word, x1, x2) -> result` (`lower::slow`) and `(pc) -> next_pc` (`lower::fault`).
     let exec_type = FIRST_SYSCALL_TYPE.saturating_add(signatures.len() as u32);
     types.ty().function([ValType::I64, ValType::I32, ValType::I64, ValType::I64], [ValType::I64]);
     imports.import(SUBMILLI_MODULE, SUBMILLI_A64_EXEC_IMPORT, EntityType::Function(exec_type));
+    imports.import(SUBMILLI_MODULE, SUBMILLI_A64_RESUME_IMPORT, EntityType::Function(TYPE_GUEST));
 
     let guest_funcs = program.functions.len().saturating_add(program.twins.len());
     let mut functions = FunctionSection::new();
     functions.function(TYPE_START).function(TYPE_ENTER).function(TYPE_GUEST);
     functions.function(TYPE_GUEST).function(TYPE_GUEST).function(TYPE_GUEST);
-    functions.function(TYPE_ENTER).function(TYPE_GUEST).function(TYPE_GUEST).function(TYPE_STATE);
+    functions.function(TYPE_ENTER).function(TYPE_GUEST).function(TYPE_GUEST).function(TYPE_STATE).function(TYPE_GUEST);
     for _ in 0..guest_funcs {
         functions.function(TYPE_GUEST);
     }
@@ -438,6 +449,7 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
         func_names.append(func, spec.import_name);
     }
     func_names.append(func_exec, SUBMILLI_A64_EXEC_IMPORT);
+    func_names.append(func_resume_import, SUBMILLI_A64_RESUME_IMPORT);
     func_names.append(func_start, "__a64_start");
     func_names.append(func_enter, "__a64_enter");
     func_names.append(func_unknown, "__a64_unknown_target");
@@ -448,6 +460,7 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     func_names.append(func_route, "__a64_route");
     func_names.append(func_arrive, "__a64_arrive");
     func_names.append(func_state, "__a64_state");
+    func_names.append(func_resume, "__a64_resume");
     for (func, index) in program.functions.iter().zip(first_guest..) {
         func_names.append(index, &func.name);
     }

@@ -432,8 +432,8 @@
     },
     {
       "path": "aarch64/goruntime.elf",
-      "sha256": "444149729dc6372fe16905b7845e4c1c23c1659020903d312f71deff8cef8136",
-      "size": 46824,
+      "sha256": "2d2f342e6cf8ab440b9f2c5d168d63bb35bfe0922af65d4ae2e1e6108ae853e3",
+      "size": 48200,
       "abi_major": 2,
       "source": "aarch64/goruntime.c",
       "expected": "aarch64/goruntime.expected",
@@ -532,8 +532,8 @@
     },
     {
       "path": "aarch64/dyn/dynamic.elf",
-      "sha256": "d7d565f2d5422236ec1a83f84e09a74f08c1f624590ec8e7fe1aa8ba2694afb6",
-      "size": 8728,
+      "sha256": "55e74d2908016fcace791683296a1cbfa80189e54a2eea382e4e4227d261976a",
+      "size": 9256,
       "abi_major": 2,
       "source": "aarch64/dyn/dynamic.c",
       "expected": "aarch64/dyn/dynamic.expected",
@@ -542,8 +542,8 @@
     },
     {
       "path": "aarch64/dyn/dynamicfixed.elf",
-      "sha256": "9b3fff7a325df272d6df5b09e5519c713028b2194128c81b142d919118e89570",
-      "size": 8632,
+      "sha256": "df0a5bf92e0c14528a24925f34481bdb66636fa125c393b63cd176092aa1dce4",
+      "size": 9160,
       "abi_major": 2,
       "source": "aarch64/dyn/dynamic.c",
       "expected": "aarch64/dyn/dynamic.expected",
@@ -562,8 +562,8 @@
     },
     {
       "path": "aarch64/dyn/libgreet.elf",
-      "sha256": "c75560807575ac828b490429c058263f92ea84204f55581f92881e0d69b6df19",
-      "size": 5216,
+      "sha256": "1db6e529439c386383b7d309367c169419ec5baca0b45d906dc34d4868b2df18",
+      "size": 5296,
       "abi_major": 2,
       "source": "aarch64/dyn/libgreet.c",
       "object": true,

@@ -16,6 +16,7 @@ mod signals;
 use wasmtime::{Caller, FuncType, Val, ValType};
 
 pub(crate) use self::a64::bind_elf as bind_a64_elf;
+pub(crate) use self::a64::bind_resume as bind_a64_resume;
 pub(crate) use self::a64_exec::bind as bind_a64_exec;
 pub(crate) use self::gate::bind;
 

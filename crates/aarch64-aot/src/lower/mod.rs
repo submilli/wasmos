@@ -36,7 +36,7 @@ mod syscall;
 mod system;
 mod thread;
 
-pub use fault::{fault_function, trap_function};
+pub use fault::{fault_function, resume_function, trap_function};
 pub use glue::{enter_function, poll_function, start_function, unknown_function};
 pub use indirect::{arrive_function, fallback_function, route_function};
 pub use region::region_function;
@@ -144,11 +144,13 @@ pub struct Layout {
     pub clock_gettime: Option<SyscallImport>,
     pub signals: SignalLayout,
     pub threads: ThreadLayout,
-    /// Imported `submilli.__a64_exec`: runs one instruction on the reference executor
-    /// (`slow`).
+    /// Imported `submilli.__a64_exec`: runs one instruction on the reference executor (`slow`).
     pub exec_func: u32,
-    /// `__a64_state() -> address`: maps the page the registers of such an instruction travel
-    /// in (`slow`).
+    /// Imported `submilli.__a64_resume`: steps from a mid-block address (`fault`).
+    pub resume_import: u32,
+    /// `__a64_resume(pc) -> pc`: steps mid-block code and delivers any queued signal (`fault`).
+    pub resume_func: u32,
+    /// `__a64_state() -> address`: maps the page SIMD registers travel in (`slow`).
     pub state_func: u32,
     /// The functions of the module's native code (`crate::native`), if it has that: every
     /// transfer between functions then goes there, and compiled code runs what it leaves.
