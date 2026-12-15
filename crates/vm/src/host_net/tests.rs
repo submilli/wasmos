@@ -209,3 +209,45 @@ async fn host_tcp_short_read_rearms_read_interest_for_subsequent_peer_eof() {
     let _ = net.close_socket(sid);
     tasks.wait_all_stopped().await;
 }
+
+/// An echo of loopback through the host's own echo socket, for IPv6 (`v6`) or IPv4. A host
+/// that does not let this process send echo (Linux's `net.ipv4.ping_group_range`) says so,
+/// and there is nothing to show.
+async fn echo_loopback(v6: bool) {
+    let net = TokioHostNet::new();
+    let sock = match net.open_echo(v6) {
+        Ok(sock) => sock,
+        Err(errno @ (Errno::Eacces | Errno::Eperm | Errno::Eafnosupport)) => {
+            eprintln!("skipped: this host gives this process no echo socket ({errno:?})");
+            return;
+        }
+        Err(errno) => panic!("open_echo: {errno:?}"),
+    };
+    let to = if v6 { IpAddr::V6(Ipv6Addr::LOCALHOST) } else { IpAddr::V4(Ipv4Addr::LOCALHOST) };
+    for seq in [7_u16, 8] {
+        assert_eq!(sock.try_send_echo(to, seq, b"wasmos ping"), Ok(11));
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut buf = [0_u8; 64];
+                match sock.try_recv_echo(&mut buf, false) {
+                    Ok(reply) => return (reply, buf),
+                    Err(Errno::Eagain) => {
+                        let ready = sock.ready(HostInterest::READ).await;
+                        assert!(ready.is_ok(), "ready: {ready:?}");
+                    }
+                    Err(errno) => panic!("try_recv_echo: {errno:?}"),
+                }
+            }
+        })
+        .await;
+        let Ok((reply, buf)) = reply else { panic!("no echo reply from {to}") };
+        assert_eq!((reply.from, reply.seq, buf.get(..reply.len)), (to, seq, Some(&b"wasmos ping"[..])));
+    }
+    assert_eq!(sock.try_send_echo(IpAddr::V4(Ipv4Addr::LOCALHOST), 1, b"").err().filter(|_| v6), v6.then_some(Errno::Eafnosupport));
+}
+
+#[tokio::test]
+async fn the_hosts_echo_socket_pings_loopback() {
+    echo_loopback(false).await;
+    echo_loopback(true).await;
+}

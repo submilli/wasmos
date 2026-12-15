@@ -19,7 +19,7 @@ use crate::budget::{BudgetGuard, MemoryBudget};
 use crate::event::WaitQueue;
 
 use super::host_net::{HostNet, HostUdpSocket};
-use super::host_notify::{HOST_SOCKET_CHARGE, spawn_udp_notifier};
+use super::host_notify::{HOST_SOCKET_CHARGE, spawn_dgram_notifier};
 use super::tasks::{ARM_READ, ARM_WRITE, NotifierArm, SocketTaskHandle, SocketTaskRegistry};
 
 /// Most datagrams one call drops for their source before it lets go of the kernel lock.
@@ -63,7 +63,7 @@ impl HostUdp {
         let sock = env.host_net.bind_udp(bind_addr)?;
         let local_addr = sock.local_addr().unwrap_or(bind_addr);
         let arm = Arc::new(NotifierArm::new(0));
-        let read_task = spawn_udp_notifier(Arc::clone(&sock), Arc::clone(&arm), wq, env.tasks)?;
+        let read_task = spawn_dgram_notifier(Arc::clone(&sock), Arc::clone(&arm), wq, env.tasks)?;
         Ok(Self { sock, local_addr, arm, open, _read_task: read_task, _charge: charge })
     }
 

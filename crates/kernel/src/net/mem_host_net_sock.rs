@@ -1,10 +1,11 @@
 //! The sockets of [`MemHostNet`](super::MemHostNet): a TCP connection as two byte queues, a
-//! listener as a queue of connections, a UDP socket as a queue of datagrams.
+//! listener as a queue of connections, a UDP socket as a queue of datagrams, an echo socket
+//! as a queue of replies.
 
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -12,7 +13,8 @@ use tokio::sync::Notify;
 use wasmos_abi::Errno;
 
 use super::host_net::{
-    AcceptedTcp, HostFuture, HostInterest, HostReady, HostTcpListener, HostTcpStream, HostUdpSocket,
+    AcceptedTcp, EchoReply, HostEchoSocket, HostFuture, HostInterest, HostReady, HostTcpListener, HostTcpStream,
+    HostUdpSocket,
 };
 use super::mem_host_net::MemHostNet;
 
@@ -294,6 +296,68 @@ impl HostUdpSocket for MemUdpSocket {
                 tokio::pin!(arrived);
                 arrived.as_mut().enable();
                 let readable = !lock(&self.received).is_empty();
+                if interest.write || (interest.read && readable) {
+                    return Ok(HostReady { readable, writable: true, ..HostReady::default() });
+                }
+                arrived.await;
+            }
+        })
+    }
+}
+
+/// An echo socket of the in-memory host. A request to an address that answers echo
+/// ([`MemHostNet::answer_echo`]) is answered at once.
+pub(super) struct MemEchoSocket {
+    replies: Mutex<VecDeque<(IpAddr, u16, Vec<u8>)>>,
+    arrived: Notify,
+    net: MemHostNet,
+    _live: Live,
+}
+
+impl MemEchoSocket {
+    pub(super) fn new(net: MemHostNet, live: Live) -> Self {
+        Self { replies: Mutex::new(VecDeque::new()), arrived: Notify::new(), net, _live: live }
+    }
+}
+
+impl HostEchoSocket for MemEchoSocket {
+    fn try_send_echo(&self, to: IpAddr, seq: u16, payload: &[u8]) -> Result<usize, Errno> {
+        if self.net.take_busy_send() {
+            return Err(Errno::Eagain);
+        }
+        if self.net.record_echo(to) {
+            lock(&self.replies).push_back((to, seq, payload.to_vec()));
+            self.arrived.notify_waiters();
+        }
+        Ok(payload.len())
+    }
+
+    fn try_recv_echo(&self, buf: &mut [u8], peek: bool) -> Result<EchoReply, Errno> {
+        let mut replies = lock(&self.replies);
+        let Some((from, seq, payload)) = replies.front() else {
+            return Err(Errno::Eagain);
+        };
+        let reply = EchoReply { from: *from, seq: *seq, len: buf.len().min(payload.len()) };
+        for (dst, byte) in buf.iter_mut().zip(payload.iter()) {
+            *dst = *byte;
+        }
+        if !peek {
+            replies.pop_front();
+        }
+        Ok(reply)
+    }
+
+    fn take_error(&self) -> Option<Errno> {
+        None
+    }
+
+    fn ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>> {
+        Box::pin(async move {
+            loop {
+                let arrived = self.arrived.notified();
+                tokio::pin!(arrived);
+                arrived.as_mut().enable();
+                let readable = !lock(&self.replies).is_empty();
                 if interest.write || (interest.read && readable) {
                     return Ok(HostReady { readable, writable: true, ..HostReady::default() });
                 }

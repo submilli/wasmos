@@ -3,16 +3,18 @@
 //!
 //! `wasmos-kernel` opens no socket. It decides from the OS's `NetPolicy` whether a
 //! destination may be reached at all, and asks its `HostNet` for the socket only then. This
-//! module is the host's answer: non-blocking sockets on the Host's Tokio runtime, read and
-//! written in place, with readiness reported through Tokio's reactor. It also answers the one
-//! question about the network only the host can: whether an address is the host's own
-//! (`local.rs`).
+//! module is the host's answer: non-blocking sockets on the Host's Tokio runtime (TCP, UDP and
+//! ICMP echo, `echo.rs`), read and written in place, with readiness reported through Tokio's
+//! reactor. It also answers the one question about the network only the host can: whether an
+//! address is the host's own (`local.rs`).
 //!
 //! Nothing here decides what a guest may reach. An embedder that wants to see or change
 //! what leaves an OS wraps this in a `HostNet` of its own.
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+mod echo;
 mod errno;
 mod local;
 mod tcp;
@@ -23,7 +25,7 @@ use std::sync::Arc;
 
 use tokio::net::{TcpSocket, TcpStream};
 use wasmos_abi::Errno;
-use wasmos_kernel::net::{ConnectTcpFuture, HostNet, HostTcpListener, HostTcpStream, HostUdpSocket};
+use wasmos_kernel::net::{ConnectTcpFuture, HostEchoSocket, HostNet, HostTcpListener, HostTcpStream, HostUdpSocket};
 
 use self::errno::io_errno;
 use self::local::HostAddrs;
@@ -79,6 +81,17 @@ impl HostNet for TokioHostNet {
         in_runtime()?;
         let socket = std::net::UdpSocket::bind(at).map_err(|e| io_errno(&e))?;
         Ok(Arc::new(TokioUdpSocket::new(socket)?))
+    }
+
+    #[cfg(unix)]
+    fn open_echo(&self, ipv6: bool) -> Result<Arc<dyn HostEchoSocket>, Errno> {
+        in_runtime()?;
+        Ok(Arc::new(echo::TokioEchoSocket::open(ipv6)?))
+    }
+
+    #[cfg(not(unix))]
+    fn open_echo(&self, _ipv6: bool) -> Result<Arc<dyn HostEchoSocket>, Errno> {
+        Err(Errno::Eopnotsupp)
     }
 
     fn is_host_address(&self, ip: IpAddr) -> bool {

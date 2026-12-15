@@ -1,8 +1,9 @@
 //! A member's port on a virtual network: the [`HostNet`] its kernel is given.
 //!
 //! The kernel asks it for every socket that leaves the OS. An address of the subnet is
-//! answered by the switch; anything else is the gateway's business, which asks the host's
-//! network behind it and reports the member's own address in place of the host's.
+//! answered by the switch, echo (`ping`) included; anything else is the gateway's business,
+//! which asks the host's network behind it and reports the member's own address in place of
+//! the host's.
 
 #![forbid(unsafe_code)]
 
@@ -12,9 +13,11 @@ use std::sync::Arc;
 use wasmos_abi::Errno;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::net::{
-    ConnectTcpFuture, HostFuture, HostInterest, HostNet, HostReady, HostTcpListener, HostTcpStream, HostUdpSocket,
+    ConnectTcpFuture, HostEchoSocket, HostFuture, HostInterest, HostNet, HostReady, HostTcpListener, HostTcpStream,
+    HostUdpSocket,
 };
 
+use super::echo::VEchoSocket;
 use super::listener::VListener;
 use super::switch::Switch;
 use super::udp::VUdpSocket;
@@ -109,6 +112,13 @@ impl HostNet for Port {
                 Ok(Arc::new(PublishedUdp { inner, switch: Arc::clone(&self.switch) }))
             }
         }
+    }
+
+    fn open_echo(&self, ipv6: bool) -> Result<Arc<dyn HostEchoSocket>, Errno> {
+        if ipv6 {
+            return Err(Errno::Enetunreach);
+        }
+        Ok(Arc::new(VEchoSocket::new(Arc::clone(&self.switch), &self.budget)))
     }
 
     fn is_host_address(&self, ip: IpAddr) -> bool {

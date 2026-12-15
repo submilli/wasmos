@@ -217,8 +217,8 @@ pub(crate) struct RunArgs {
     #[arg(long = "network-alias", value_name = "ALIAS")]
     pub(crate) network_alias: Vec<String>,
     /// Let the guest reach a destination the network mode does not:
-    /// `DEST[:PORT[-PORT]][/tcp|/udp]`, where `DEST` is an address, a block (`10.0.0.0/8`),
-    /// `host` (this host itself) or `any`.
+    /// `DEST[:PORT[-PORT]][/tcp|/udp|/icmp]`, where `DEST` is an address, a block
+    /// (`10.0.0.0/8`), `host` (this host itself) or `any`; `/icmp` is `ping`, without ports.
     #[arg(long = "net-allow", value_name = "DEST")]
     pub(crate) net_allow: Vec<String>,
     /// Keep the guest from a destination the network mode or `--net-allow` would let it

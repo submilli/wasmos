@@ -6,10 +6,12 @@ mod accept_queue;
 mod addr;
 mod connect;
 mod datagram;
+mod echo;
 mod host_net;
 mod host_notify;
 mod host_tcp;
 mod host_udp;
+mod icmp;
 mod in_store;
 mod in_store_dgram;
 mod link;
@@ -20,6 +22,8 @@ mod netlink_link;
 mod policy;
 mod policy_parse;
 mod tasks;
+#[cfg(test)]
+mod echo_tests;
 #[cfg(test)]
 mod host_bounds_tests;
 #[cfg(test)]
@@ -43,9 +47,10 @@ pub(crate) use self::in_store::{EPHEMERAL_PORT_FIRST, EPHEMERAL_PORT_LAST};
 pub use self::addr::{GuestSockAddr, NetNamespace, NetworkConfig, PortMapping};
 pub use self::connect::ConnectStep;
 pub use self::host_net::{
-    AcceptedTcp, ConnectTcpFuture, HostFuture, HostInterest, HostNet, HostReady, HostTcpListener,
-    HostTcpStream, HostUdpSocket, NoHostNet,
+    AcceptedTcp, ConnectTcpFuture, EchoReply, HostEchoSocket, HostFuture, HostInterest, HostNet, HostReady,
+    HostTcpListener, HostTcpStream, HostUdpSocket, NoHostNet,
 };
+pub use self::icmp::{ECHO_HEADER, Echo, EchoKind, MAX_ECHO_MESSAGE, checksum as icmp_checksum, strip_ipv4_header};
 pub use self::link::{LINK_INDEX, LINK_MTU, LINK_NAME, NetLink};
 pub use self::mem_host_net::{MemHostNet, MemNetOp, SentDatagram};
 pub use self::mem_host_net_sock::MemTcpPeer;
@@ -68,6 +73,8 @@ pub use wasmos_abi::linux::{
 use self::accept_queue::AcceptQueue;
 use self::addr::{apply_setsockopt_flags, decode_socket_open, encode_getsockopt_val};
 use self::datagram::{DatagramSocket, DgramEnv};
+use self::echo::{EchoEnv, EchoSocket, echo_kind};
+use self::host_udp::HostSockEnv;
 use self::host_tcp::HostTcpSocket;
 use self::in_store::{InStoreEndpoint, InStoreRegistry};
 use self::netlink::NetlinkSocket;
@@ -92,6 +99,7 @@ enum SocketState {
     InStoreStream(InStoreEndpoint),
     HostTcp(HostTcpSocket),
     Datagram(DatagramSocket),
+    Echo(EchoSocket),
     Netlink(NetlinkSocket),
 }
 
@@ -121,6 +129,7 @@ impl SocketEntry {
             SocketState::HostTcp(_) => true,
             SocketState::Listening(ls) => !ls._tasks.is_empty(),
             SocketState::Datagram(dg) => dg.has_host_udp(),
+            SocketState::Echo(e) => e.has_host_socket(),
             SocketState::Unconnected | SocketState::InStoreStream(_) | SocketState::Netlink(_) => false,
         }
     }
@@ -190,6 +199,9 @@ impl NetSubsystem {
 
     fn new_wq(&self) -> WaitQueue { WaitQueue::with_wake_queue(self.wakes.clone()) }
 
+    /// The OS's address on its network, if it is on one.
+    fn own_v4(&self) -> Option<Ipv4Addr> { self.config.link().map(NetLink::addr) }
+
     #[must_use]
     pub fn drain_wakes(&self) -> Vec<(WaitQueue, u32)> { self.wakes.drain() }
 
@@ -233,10 +245,12 @@ impl NetSubsystem {
 
     pub fn create_socket(&mut self, domain: i32, raw_type: i32, protocol: i32) -> Result<(u64, bool, bool), Errno> {
         let (dom, base_type, nonblock, cloexec) = decode_socket_open(domain, raw_type, false)?;
+        let echo = echo_kind(dom, base_type, protocol)?;
         let charge = self.charge_socket()?;
         let id = self.alloc_sock_id();
         let wq = self.new_wq();
         let state = match (dom, base_type) {
+            _ if echo.is_some() => SocketState::Echo(EchoSocket::new(id, dom == AF_INET6, echo == Some(true))),
             (AF_NETLINK, _) => SocketState::Netlink(NetlinkSocket::new(protocol, wq.clone(), &self.budget, self.config.link().copied())?),
             (_, SOCK_DGRAM) => SocketState::Datagram(DatagramSocket::new(wq.clone())),
             _ => SocketState::Unconnected,
@@ -270,6 +284,7 @@ impl NetSubsystem {
         let s = self.sockets.get_mut(&sock_id).ok_or(Errno::Ebadf)?;
         let (bound, vfs_path) = match &mut s.state {
             SocketState::Netlink(nl) => (Some(nl.bind(sock_id, addr)?), None),
+            SocketState::Echo(e) => (Some(e.bind(&addr, &self.config)?), None),
             SocketState::Datagram(dg) => {
                 let mut env = DgramEnv { in_store: &mut self.in_store, budget: &self.budget, config: &self.config, host_net: self.host_net.as_ref(), tasks: &self.tasks };
                 dg.bind((s.domain, s.ipv6_v6only), addr, &s.wq, &mut env)?
@@ -296,6 +311,11 @@ impl NetSubsystem {
                 let mut env = DgramEnv { in_store: &mut self.in_store, budget: &self.budget, config: &self.config, host_net: self.host_net.as_ref(), tasks: &self.tasks };
                 dg.send((s.domain, s.ipv6_v6only, s.wq.clone()), &mut s.bound_addr, data, dest_opt, rights_ofds, &mut env)
             }
+            SocketState::Echo(e) => {
+                let host = HostSockEnv { host_net: self.host_net.as_ref(), tasks: &self.tasks, budget: &self.budget };
+                let env = EchoEnv { host, config: &self.config };
+                e.send(data, dest_opt.as_ref(), &mut s.bound_addr, &s.wq, &env)
+            }
             SocketState::Netlink(nl) => Ok(Some(nl.send(sock_id, data)?)),
             SocketState::Unconnected | SocketState::Listening(_) => Err(Errno::Enotconn),
         }
@@ -309,6 +329,7 @@ impl NetSubsystem {
             SocketState::InStoreStream(ep) => Ok(ep.try_read(max_len, peek)?.map(|(b, fds)| (b, Some(ep.peer_addr().clone()), fds, false))),
             SocketState::HostTcp(ht) => Ok(ht.try_read(max_len, peek)?.map(|b| (b, None, Vec::new(), false))),
             SocketState::Datagram(dg) => dg.try_recv(max_len, peek, &admit),
+            SocketState::Echo(e) => e.try_recv(max_len, peek, self.own_v4()),
             SocketState::Netlink(nl) => nl.try_recv(max_len, peek),
             SocketState::Unconnected | SocketState::Listening(_) => Err(Errno::Enotconn),
         }
@@ -342,6 +363,7 @@ impl NetSubsystem {
             SocketState::InStoreStream(ep) => Ok((s.domain, ep.peer_addr().clone())),
             SocketState::HostTcp(ht) => Ok((s.domain, GuestSockAddr::Inet(ht.peer_addr()?))),
             SocketState::Datagram(dg) => dg.peer().cloned().map(|p| (s.domain, p)).ok_or(Errno::Enotconn),
+            SocketState::Echo(e) => e.peer().map(|ip| (s.domain, GuestSockAddr::Inet(SocketAddr::new(ip, 0)))).ok_or(Errno::Enotconn),
             _ => Err(Errno::Enotconn),
         }
     }
@@ -361,6 +383,7 @@ impl NetSubsystem {
             let err = match &s.state {
                 SocketState::HostTcp(ht) => ht.take_so_error(),
                 SocketState::Datagram(dg) => dg.take_so_error(),
+                SocketState::Echo(e) => e.take_so_error(),
                 _ => 0,
             };
             return Ok(err.to_le_bytes().to_vec());
@@ -375,6 +398,7 @@ impl NetSubsystem {
             match &s.state {
                 SocketState::HostTcp(ht) => ht.arm_interest(mask),
                 SocketState::Datagram(dg) => dg.arm_interest(mask),
+                SocketState::Echo(e) => e.arm_interest(mask),
                 _ => {}
             }
         }
@@ -392,6 +416,7 @@ impl NetSubsystem {
             SocketState::InStoreStream(ep) => ep.poll_events(),
             SocketState::HostTcp(ht) => ht.poll_events(),
             SocketState::Datagram(dg) => dg.poll_events(&admit),
+            SocketState::Echo(e) => e.poll_events(),
             SocketState::Netlink(nl) => nl.poll_events(),
         }
     }
@@ -404,6 +429,7 @@ impl NetSubsystem {
             SocketState::InStoreStream(ep) => ep.readable_len(),
             SocketState::HostTcp(ht) => ht.readable_len(),
             SocketState::Datagram(dg) => dg.readable_len(&admit),
+            SocketState::Echo(e) => e.readable_len(self.own_v4()),
             _ => 0,
         }
     }
@@ -411,7 +437,8 @@ impl NetSubsystem {
     pub fn close_socket(&mut self, sock_id: u64) -> Vec<u64> {
         let mut orphaned = Vec::new();
         let Some(s) = self.sockets.remove(&sock_id) else { return orphaned };
-        if let Some(bound) = &s.bound_addr {
+        // An echo socket's port is its identifier, not a port of the OS's.
+        if let (Some(bound), false) = (&s.bound_addr, matches!(s.state, SocketState::Echo(_))) {
             self.in_store.unbind(sock_id, s.sock_type, bound);
         }
         s.wq.notify(POLLIN | POLLOUT | POLLERR | POLLHUP | POLLNVAL);
@@ -420,7 +447,7 @@ impl NetSubsystem {
             SocketState::HostTcp(ht) => ht.close(),
             SocketState::Listening(ls) => drop(ls),
             SocketState::Datagram(dg) => orphaned.extend(dg.close()),
-            SocketState::Unconnected | SocketState::Netlink(_) => {}
+            SocketState::Unconnected | SocketState::Echo(_) | SocketState::Netlink(_) => {}
         }
         orphaned
     }

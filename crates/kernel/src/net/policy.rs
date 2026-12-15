@@ -30,6 +30,9 @@ pub enum NetDirection {
 pub enum NetProto {
     Tcp,
     Udp,
+    /// ICMP echo (`ping`), over IPv4 or IPv6. It has no ports: a rule about some ports only
+    /// is not about it.
+    Icmp,
 }
 
 /// A block of addresses: an address and how many of its leading bits count.
@@ -123,7 +126,7 @@ pub struct NetRule {
     /// Whether an operation the rule matches is allowed or refused.
     pub allow: bool,
     pub direction: NetDirection,
-    /// The protocol the rule is about; `None` is both.
+    /// The protocol the rule is about; `None` is every one.
     pub proto: Option<NetProto>,
     pub target: NetTarget,
     /// The ports the rule is about, first and last.
@@ -131,13 +134,13 @@ pub struct NetRule {
 }
 
 impl NetRule {
-    /// Allows outbound traffic of both protocols to every port of `target`.
+    /// Allows outbound traffic of every protocol to every port of `target`.
     #[must_use]
     pub const fn allow(target: NetTarget) -> Self {
         Self { allow: true, direction: NetDirection::Outbound, proto: None, target, ports: (0, u16::MAX) }
     }
 
-    /// Refuses outbound traffic of both protocols to every port of `target`.
+    /// Refuses outbound traffic of every protocol to every port of `target`.
     #[must_use]
     pub const fn deny(target: NetTarget) -> Self {
         Self { allow: false, ..Self::allow(target) }
@@ -162,9 +165,12 @@ impl NetRule {
     }
 
     fn is_about(&self, direction: NetDirection, proto: NetProto, port: u16) -> bool {
-        self.direction == direction
-            && self.proto.is_none_or(|p| p == proto)
-            && (self.ports.0..=self.ports.1).contains(&port)
+        let ports = if proto == NetProto::Icmp {
+            self.ports == (0, u16::MAX)
+        } else {
+            (self.ports.0..=self.ports.1).contains(&port)
+        };
+        self.direction == direction && self.proto.is_none_or(|p| p == proto) && ports
     }
 }
 
@@ -242,7 +248,7 @@ impl NetPolicy {
     }
 
     /// Whether the operation may go ahead: `addr` is the destination of an outbound one and
-    /// the host address asked for by an inbound one. `host` is asked whether the address is
+    /// the host address asked for by an inbound one; the port of an ICMP one is not looked at. `host` is asked whether the address is
     /// the host's own only if a [`NetTarget::Host`] rule is reached, and once.
     #[must_use]
     pub fn allows(&self, direction: NetDirection, proto: NetProto, addr: SocketAddr, host: &dyn HostNet) -> bool {

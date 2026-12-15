@@ -21,7 +21,7 @@ use support::{
     test_runtime, wasm_config,
 };
 use wasmos_kernel::entropy::Entropy;
-use wasmos_kernel::net::{ConnectTcpFuture, HostNet, HostTcpListener, HostUdpSocket};
+use wasmos_kernel::net::{ConnectTcpFuture, HostEchoSocket, HostNet, HostTcpListener, HostUdpSocket};
 use wasmos_kernel::vfs::{HostOp, HostProbe};
 use wasmos_vm::{
     FAULTED_EXIT_CODE, Host, HostConfig, KernelBug, OsHandle, OsOutcome, TokioHostNet, VmRunState,
@@ -217,6 +217,10 @@ impl HostNet for PanickingConnect {
 
     fn bind_udp(&self, at: SocketAddr) -> Result<Arc<dyn HostUdpSocket>, Errno> {
         self.0.bind_udp(at)
+    }
+
+    fn open_echo(&self, ipv6: bool) -> Result<Arc<dyn HostEchoSocket>, Errno> {
+        self.0.open_echo(ipv6)
     }
 
     fn is_host_address(&self, ip: std::net::IpAddr) -> bool {

@@ -342,9 +342,11 @@ pub const SHUT_RDWR: i32 = 2;
 
 pub const SOL_SOCKET: i32 = 1;
 pub const IPPROTO_IP: i32 = 0;
+pub const IPPROTO_ICMP: i32 = 1;
 pub const IPPROTO_TCP: i32 = 6;
 pub const IPPROTO_UDP: i32 = 17;
 pub const IPPROTO_IPV6: i32 = 41;
+pub const IPPROTO_ICMPV6: i32 = 58;
 
 pub const SO_REUSEADDR: i32 = 2;
 pub const SO_TYPE: i32 = 3;

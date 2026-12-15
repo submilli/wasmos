@@ -25,7 +25,7 @@ use support::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use wasmos_abi::Errno;
-use wasmos_kernel::net::{ConnectTcpFuture, HostNet, HostTcpListener, HostUdpSocket};
+use wasmos_kernel::net::{ConnectTcpFuture, HostEchoSocket, HostNet, HostTcpListener, HostUdpSocket};
 use wasmos_kernel::sched::ThreadState;
 use wasmos_vm::{TokioHostNet, VmRunState};
 
@@ -312,6 +312,10 @@ impl HostNet for HangingConnectProvider {
 
     fn bind_udp(&self, at: SocketAddr) -> Result<Arc<dyn HostUdpSocket>, Errno> {
         self.0.bind_udp(at)
+    }
+
+    fn open_echo(&self, ipv6: bool) -> Result<Arc<dyn HostEchoSocket>, Errno> {
+        self.0.open_echo(ipv6)
     }
 
     fn is_host_address(&self, ip: std::net::IpAddr) -> bool {

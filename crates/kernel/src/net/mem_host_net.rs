@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::sync::Notify;
 use wasmos_abi::Errno;
 
-use super::host_net::{ConnectTcpFuture, HostNet, HostTcpListener, HostTcpStream, HostUdpSocket};
-use super::mem_host_net_sock::{Live, MemTcpListener, MemTcpPeer, MemUdpSocket, tcp_pair};
+use super::host_net::{ConnectTcpFuture, HostEchoSocket, HostNet, HostTcpListener, HostTcpStream, HostUdpSocket};
+use super::mem_host_net_sock::{Live, MemEchoSocket, MemTcpListener, MemTcpPeer, MemUdpSocket, tcp_pair};
 
 /// One thing the kernel asked of a [`MemHostNet`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +26,10 @@ pub enum MemNetOp {
     Listen(SocketAddr),
     BindUdp(SocketAddr),
     SendTo(SocketAddr),
+    /// An echo socket opened, for IPv6 (`true`) or IPv4.
+    OpenEcho(bool),
+    /// An echo request sent.
+    Echo(IpAddr),
     IsHostAddress(IpAddr),
 }
 
@@ -48,6 +52,10 @@ struct Inner {
     /// Sends the host has no room for yet: each answers `EAGAIN`.
     busy_sends: usize,
     next_port: u16,
+    /// The addresses that answer echo requests.
+    echo_answers: BTreeSet<IpAddr>,
+    /// What opening an echo socket fails with, if it does.
+    echo_refused: Option<Errno>,
 }
 
 /// An in-memory host network. Clones are the same network.
@@ -116,6 +124,24 @@ impl MemHostNet {
         sock.received.lock().unwrap_or_else(PoisonError::into_inner).push_back((from, data.to_vec()));
         sock.arrived.notify_waiters();
         true
+    }
+
+    /// Makes `ip` answer every echo request sent to it.
+    pub fn answer_echo(&self, ip: IpAddr) {
+        self.lock().echo_answers.insert(ip);
+    }
+
+    /// Makes opening an echo socket fail with `errno`, as a host that does not let the
+    /// process send echo requests does (`EACCES`).
+    pub fn refuse_echo(&self, errno: Errno) {
+        self.lock().echo_refused = Some(errno);
+    }
+
+    /// Records an echo request to `to` and whether `to` answers it.
+    pub(super) fn record_echo(&self, to: IpAddr) -> bool {
+        let mut inner = self.lock();
+        inner.ops.push(MemNetOp::Echo(to));
+        inner.echo_answers.contains(&to)
     }
 
     /// Every datagram the guest sent.
@@ -241,6 +267,15 @@ impl HostNet for MemHostNet {
         });
         inner.udp.insert(at, Arc::downgrade(&sock));
         Ok(sock)
+    }
+
+    fn open_echo(&self, ipv6: bool) -> Result<Arc<dyn HostEchoSocket>, Errno> {
+        let mut inner = self.lock();
+        inner.ops.push(MemNetOp::OpenEcho(ipv6));
+        if let Some(errno) = inner.echo_refused {
+            return Err(errno);
+        }
+        Ok(Arc::new(MemEchoSocket::new(self.clone(), Live::new(&self.live))))
     }
 
     fn is_host_address(&self, ip: IpAddr) -> bool {

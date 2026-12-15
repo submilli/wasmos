@@ -18,7 +18,7 @@ use wasmos_abi::Errno;
 use wasmos_abi::linux::{AF_INET, POLLIN, POLLOUT, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM};
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::net::{
-    ConnectTcpFuture, GuestSockAddr, HostNet, HostTcpListener, HostUdpSocket, NetNamespace, NetPolicy,
+    ConnectTcpFuture, GuestSockAddr, HostEchoSocket, HostNet, HostTcpListener, HostUdpSocket, NetNamespace, NetPolicy,
     NetSubsystem, NetWakeQueue, NetworkConfig, SocketTaskRegistry,
 };
 
@@ -318,6 +318,10 @@ impl HostNet for HangingConnectNet {
 
     fn bind_udp(&self, at: SocketAddr) -> Result<Arc<dyn HostUdpSocket>, Errno> {
         self.0.bind_udp(at)
+    }
+
+    fn open_echo(&self, ipv6: bool) -> Result<Arc<dyn HostEchoSocket>, Errno> {
+        self.0.open_echo(ipv6)
     }
 
     fn is_host_address(&self, ip: std::net::IpAddr) -> bool {

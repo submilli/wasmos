@@ -25,6 +25,7 @@ use super::addr::{GuestSockAddr, normalize_dual_stack_target};
 use super::datagram::DgramEnv;
 use super::host_notify::{HOST_SOCKET_CHARGE, spawn_accept_loop};
 use super::host_tcp::HostTcpSocket;
+use super::host_udp::HostSockEnv;
 use super::in_store::InStoreEndpoint;
 use super::policy::{NetDirection, NetProto};
 use super::{ListenerState, NetSubsystem, SocketEntry, SocketState};
@@ -207,10 +208,16 @@ impl NetSubsystem {
                 SocketState::InStoreStream(_) => return Err(Errno::Eisconn),
                 SocketState::HostTcp(ht) => return ht.poll_connect().map(step),
                 SocketState::Listening(_) | SocketState::Netlink(_) => return Err(Errno::Einval),
-                SocketState::Datagram(_) | SocketState::Unconnected => {}
+                SocketState::Datagram(_) | SocketState::Echo(_) | SocketState::Unconnected => {}
             }
             (s.domain, s.sock_type, s.ipv6_v6only, s.wq.clone())
         };
+
+        if let Some(SocketEntry { state: SocketState::Echo(e), .. }) = self.sockets.get_mut(&sock_id) {
+            let env = HostSockEnv { host_net: self.host_net.as_ref(), tasks: &self.tasks, budget: &self.budget };
+            e.connect(target, &self.config, &env)?;
+            return Ok(ConnectStep::Connected);
+        }
 
         if sock_type == SOCK_DGRAM {
             let s = self.sockets.get_mut(&sock_id).ok_or(Errno::Ebadf)?;

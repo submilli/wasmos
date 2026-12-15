@@ -1,5 +1,5 @@
 //! The tasks that wait on host sockets for the kernel: readiness of a connected TCP socket and
-//! of a UDP socket, and a listener's accept loop.
+//! of a datagram socket (UDP or ICMP echo), and a listener's accept loop.
 //!
 //! Each is owned by the OS's [`SocketTaskRegistry`] and ends when its [`SocketTaskHandle`] is
 //! dropped. A notifier waits only while a direction is armed ([`NotifierArm`]), so a socket
@@ -19,7 +19,9 @@ use crate::budget::MemoryBudget;
 use crate::event::WaitQueue;
 
 use super::accept_queue::{AcceptQueue, PendingAccept};
-use super::host_net::{HostInterest, HostReady, HostTcpListener, HostTcpStream, HostUdpSocket};
+use super::host_net::{
+    HostEchoSocket, HostFuture, HostInterest, HostReady, HostTcpListener, HostTcpStream, HostUdpSocket,
+};
 use super::tasks::{ARM_READ, ARM_WRITE, NotifierArm, SocketTaskHandle, SocketTaskRegistry};
 
 /// What every host socket an OS holds is charged to its memory budget: the kernel's own
@@ -97,8 +99,25 @@ pub(super) fn spawn_tcp_notifier(
         .ok_or(Errno::Eio)
 }
 
-pub(super) fn spawn_udp_notifier(
-    sock: Arc<dyn HostUdpSocket>,
+/// A host datagram socket a notifier waits on.
+pub(super) trait DgramReady: Send + Sync {
+    fn wait_ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>>;
+}
+
+impl DgramReady for dyn HostUdpSocket {
+    fn wait_ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>> {
+        self.ready(interest)
+    }
+}
+
+impl DgramReady for dyn HostEchoSocket {
+    fn wait_ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>> {
+        self.ready(interest)
+    }
+}
+
+pub(super) fn spawn_dgram_notifier<S: DgramReady + ?Sized + 'static>(
+    sock: Arc<S>,
     arm: Arc<NotifierArm>,
     wq: WaitQueue,
     tasks: &SocketTaskRegistry,
@@ -122,7 +141,7 @@ pub(super) fn spawn_udp_notifier(
 
                 tokio::select! {
                     () = arm_fut => continue,
-                    res = sock.ready(interest) => {
+                    res = sock.wait_ready(interest) => {
                         let Ok(r) = res else { break };
                         let (disarm, bits) = map_ready(mask, r);
                         arm.disarm(disarm);

@@ -4,6 +4,7 @@
 #![allow(clippy::panic)]
 
 mod dgram;
+mod echo;
 mod stream;
 
 use std::fmt::Debug;

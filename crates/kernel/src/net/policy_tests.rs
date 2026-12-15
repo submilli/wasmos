@@ -207,6 +207,29 @@ fn rules_are_read_in_order_by_block_port_protocol_and_direction() {
 }
 
 #[test]
+fn echo_is_a_protocol_of_its_own_without_ports() {
+    let mem = host();
+    let net = |text: &str| NetTarget::Net(IpNet::parse(text).unwrap_or_else(|e| panic!("{e}")));
+    let policy = NetPolicy::new(vec![
+        NetRule::deny(net("10.0.0.9")).proto(NetProto::Icmp),
+        NetRule::allow(net("10.0.0.0/8")).ports(0, 1023),
+        NetRule::allow(net("10.0.0.0/8")).proto(NetProto::Udp),
+        NetRule::allow(net("192.168.0.0/16")),
+    ]);
+    let ping = |target: &str| policy.allows(NetDirection::Outbound, NetProto::Icmp, sa(target), &mem);
+    assert!(!ping("10.0.0.9:0"), "a rule about echo decides it");
+    assert!(!ping("10.0.0.10:0"), "a rule about some ports, or about UDP, is not about echo");
+    assert!(ping("192.168.7.7:0"), "a rule about every protocol is about echo too");
+    assert!(ping("192.168.7.7:4242"), "the port of an echo is not looked at");
+    assert!(NetPolicy::external().allows(NetDirection::Outbound, NetProto::Icmp, sa("8.8.8.8:0"), &mem));
+    assert!(!NetPolicy::external().allows(NetDirection::Outbound, NetProto::Icmp, sa("192.168.1.20:0"), &mem));
+    assert!(!NetPolicy::deny_all().allows(NetDirection::Outbound, NetProto::Icmp, sa("8.8.8.8:0"), &mem));
+
+    assert_eq!(NetRule::parse("10.0.0.0/8/icmp", true), Ok(NetRule::allow(net("10.0.0.0/8")).proto(NetProto::Icmp)));
+    assert!(NetRule::parse("10.0.0.1:7/icmp", true).is_err(), "echo has no ports");
+}
+
+#[test]
 fn rules_and_blocks_parse() {
     let rule = |spec: &str| NetRule::parse(spec, true).unwrap_or_else(|e| panic!("{e}"));
     let block = |text: &str| NetTarget::Net(IpNet::parse(text).unwrap_or_else(|e| panic!("{e}")));

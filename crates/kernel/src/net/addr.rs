@@ -352,10 +352,11 @@ pub(super) fn decode_socket_open(
     let nonblock = (raw_type & SOCK_NONBLOCK) != 0;
     let cloexec = (raw_type & SOCK_CLOEXEC) != 0;
     let base_type = raw_type & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
-    let valid_type = if dom == AF_NETLINK {
-        matches!(base_type, SOCK_RAW | SOCK_DGRAM)
-    } else {
-        matches!(base_type, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET)
+    // A raw Internet socket is ICMP echo or nothing (`echo.rs`).
+    let valid_type = match dom {
+        AF_NETLINK => matches!(base_type, SOCK_RAW | SOCK_DGRAM),
+        AF_INET | AF_INET6 => matches!(base_type, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET | SOCK_RAW),
+        _ => matches!(base_type, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET),
     };
     if !valid_type {
         return Err(Errno::Eprotonosupport);

@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 mod dns;
+mod echo;
 mod ingress;
 mod listener;
 mod pipe;

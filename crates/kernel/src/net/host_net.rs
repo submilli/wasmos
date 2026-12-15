@@ -3,9 +3,10 @@
 //!
 //! The kernel opens no socket of the host. An OS is given a [`HostNet`] by its embedder, and a
 //! guest socket that leaves the OS holds what that returns: a [`HostTcpStream`], a
-//! [`HostTcpListener`] or a [`HostUdpSocket`]. Whether a destination may be asked for at all is
-//! the kernel's decision, taken from the OS's [`NetPolicy`](super::NetPolicy) before any call
-//! here; a `HostNet` is only ever asked for what the policy allowed.
+//! [`HostTcpListener`], a [`HostUdpSocket`] or a [`HostEchoSocket`]. Whether a destination
+//! may be asked for at all is the kernel's decision, taken from the OS's
+//! [`NetPolicy`](super::NetPolicy) before any call here; a `HostNet` is only ever asked for
+//! what the policy allowed.
 //!
 //! Nothing here blocks. Reads and writes return [`Errno::Eagain`] when they would wait, and a
 //! task the kernel owns ([`SocketTaskRegistry`](super::SocketTaskRegistry)) awaits `ready` or
@@ -73,6 +74,10 @@ pub trait HostNet: Send + Sync {
     /// Binds a UDP socket at `at`; port 0 is any free port.
     fn bind_udp(&self, at: SocketAddr) -> Result<Arc<dyn HostUdpSocket>, Errno>;
 
+    /// Opens an ICMP echo socket for IPv6 destinations (`ipv6`) or IPv4 ones. A host that
+    /// does not let this process send echo requests answers `EACCES`.
+    fn open_echo(&self, ipv6: bool) -> Result<Arc<dyn HostEchoSocket>, Errno>;
+
     /// Whether `ip` is an address of this host itself: one a connection to would end at the
     /// host, whatever interface it was assigned to. Loopback and the unspecified address the
     /// kernel knows without asking. Only the host can tell, and its answer changes as
@@ -137,6 +142,35 @@ pub trait HostUdpSocket: Send + Sync {
     fn ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>>;
 }
 
+/// An echo reply a [`HostEchoSocket`] took: who sent it, the sequence number of the request it
+/// answers, and how many bytes of its payload were copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EchoReply {
+    pub from: IpAddr,
+    pub seq: u16,
+    pub len: usize,
+}
+
+/// An ICMP echo socket of the host: it sends echo requests and takes back the replies to them,
+/// and nothing else. Which identifier the requests carry is the socket's business, so a
+/// reply comes with its sequence number only; the kernel puts the guest's identifier back.
+pub trait HostEchoSocket: Send + Sync {
+    /// Sends an echo request with `seq` and `payload` to `to` without waiting, and returns the
+    /// length of the payload; [`Errno::Eagain`] when the socket takes none now.
+    fn try_send_echo(&self, to: IpAddr, seq: u16, payload: &[u8]) -> Result<usize, Errno>;
+
+    /// Takes the next reply to a request of this socket, its payload into `buf`, without
+    /// waiting; [`Errno::Eagain`] when there is none. What does not fit in `buf` is lost. With
+    /// `peek` the reply stays.
+    fn try_recv_echo(&self, buf: &mut [u8], peek: bool) -> Result<EchoReply, Errno>;
+
+    /// The socket's pending error, cleared by reading it (`SO_ERROR`).
+    fn take_error(&self) -> Option<Errno>;
+
+    /// Resolves when the socket is ready in a direction of `interest`, or has failed.
+    fn ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>>;
+}
+
 /// No host network: every operation fails with `ENETDOWN`. What an OS has when its embedder
 /// gave it none, and what the kernel's own tests run on when they are not about sockets of
 /// the host.
@@ -153,6 +187,10 @@ impl HostNet for NoHostNet {
     }
 
     fn bind_udp(&self, _at: SocketAddr) -> Result<Arc<dyn HostUdpSocket>, Errno> {
+        Err(Errno::Enetdown)
+    }
+
+    fn open_echo(&self, _ipv6: bool) -> Result<Arc<dyn HostEchoSocket>, Errno> {
         Err(Errno::Enetdown)
     }
 

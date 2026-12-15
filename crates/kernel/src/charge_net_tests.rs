@@ -1,11 +1,12 @@
 //! What sockets cost and what bounds the queues between sockets inside the OS
 //! (`docs/arch.md` §6.3, §12.6; `docs/arch-plan.md` M7-07): sockets, connections waiting to
-//! be accepted, the backlog of an in-OS listener, loopback datagrams and netlink replies.
+//! be accepted, the backlog of an in-OS listener, loopback datagrams, echo replies inside the
+//! OS and netlink replies.
 
 #![allow(clippy::panic)]
 
 use wasmos_abi::linux::{
-    AF_INET, AF_NETLINK, AF_UNIX, NETLINK_ROUTE, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM,
+    AF_INET, AF_NETLINK, AF_UNIX, IPPROTO_ICMP, NETLINK_ROUTE, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM,
 };
 use wasmos_abi::syscalls::nr;
 use wasmos_abi::Errno;
@@ -256,4 +257,36 @@ fn netlink_replies_nobody_reads_are_charged_and_bounded() {
     assert_eq!(h.step_nr(nr::SENDTO, &send), SyscallOutcome::ok(20));
     close(&mut h, nl);
     assert_eq!(held(&h), 0);
+}
+
+#[test]
+fn echo_replies_inside_the_os_are_charged_until_read() {
+    let mut h = SyscallHarness::new();
+    let ping = socket(&mut h, AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, IPPROTO_ICMP);
+    assert_eq!(held(&h), SOCK);
+
+    // An echo request with 100 bytes of payload, to loopback.
+    let (req, addr, buf) = (h.alloc(108), h.alloc(16), h.alloc(256));
+    let mut msg = vec![8_u8, 0, 0, 0, 0, 1, 0, 1];
+    msg.extend_from_slice(&[7; 100]);
+    assert_eq!(h.mem.write_bytes(req, &msg), Ok(()));
+    assert_eq!(h.mem.write_bytes(addr, &loopback(0)), Ok(()));
+    let send = [arg(ping), req, 108, 0, addr, 16];
+    assert_eq!(h.step_nr(nr::SENDTO, &send), SyscallOutcome::ok(108));
+    assert_eq!(held(&h), SOCK + 100 + 64, "the reply waiting is its payload and its bookkeeping");
+    assert_eq!(h.step_nr(nr::RECVFROM, &[arg(ping), buf, 256, 0, 0, 0]), SyscallOutcome::ok(108));
+    assert_eq!(held(&h), SOCK, "read, it is charged no more");
+
+    // A reply the budget cannot hold is `ENOBUFS`, and leaves nothing behind.
+    let free = h.kernel.budget.limit().saturating_sub(h.kernel.budget.used());
+    let fill = h.kernel.budget.try_reserve(free.saturating_sub(100));
+    assert!(fill.is_ok());
+    let before = h.kernel.budget.used();
+    assert_eq!(h.step_nr(nr::SENDTO, &send), SyscallOutcome::err(Errno::Enobufs));
+    assert_eq!(h.kernel.budget.used(), before);
+    drop(fill);
+
+    assert_eq!(h.step_nr(nr::SENDTO, &send), SyscallOutcome::ok(108));
+    close(&mut h, ping);
+    assert_eq!(held(&h), 0, "closing the socket drops the replies it never read");
 }

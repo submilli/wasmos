@@ -106,6 +106,12 @@ impl Switch {
         lock(&self.table).members.remove(&addr);
     }
 
+    /// Whether an echo to `addr` is answered on the network: the gateway's address or a
+    /// member's.
+    pub(super) fn answers_echo(&self, addr: Ipv4Addr) -> bool {
+        addr == self.subnet.gateway() || lock(&self.table).members.contains_key(&addr)
+    }
+
     /// A port for a socket of the member at `addr` that asked for none.
     pub(super) fn ephemeral(&self, addr: Ipv4Addr) -> u16 {
         let mut table = lock(&self.table);

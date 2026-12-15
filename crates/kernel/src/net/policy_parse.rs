@@ -1,12 +1,12 @@
 //! The text form of a [`NetRule`]'s destination, as `wasmos run --net-allow` takes it.
 //!
 //! ```text
-//! DEST[:PORT[-PORT]][/tcp|/udp]
+//! DEST[:PORT[-PORT]][/tcp|/udp|/icmp]
 //! ```
 //!
 //! `DEST` is `any`, `host` (this host itself), an address or a block: `10.0.0.5`,
 //! `10.0.0.0/8`, `2001:db8::/32`. An IPv6 destination with ports is written in brackets,
-//! `[2001:db8::1]:443`.
+//! `[2001:db8::1]:443`. `/icmp` is echo (`ping`), which has no ports.
 
 #![forbid(unsafe_code)]
 
@@ -81,6 +81,8 @@ impl NetRule {
             (r, Some(NetProto::Tcp))
         } else if let Some(r) = spec.strip_suffix("/udp") {
             (r, Some(NetProto::Udp))
+        } else if let Some(r) = spec.strip_suffix("/icmp") {
+            (r, Some(NetProto::Icmp))
         } else {
             (spec, None)
         };
@@ -89,6 +91,9 @@ impl NetRule {
         let target = parse_target(dest).map_err(fail)?;
         let mut rule = if allow { Self::allow(target) } else { Self::deny(target) };
         if let Some(ports) = ports {
+            if proto == Some(NetProto::Icmp) {
+                return Err(fail("ICMP has no ports".to_string()));
+            }
             let (first, last) = parse_ports(ports).map_err(fail)?;
             rule = rule.ports(first, last);
         }
