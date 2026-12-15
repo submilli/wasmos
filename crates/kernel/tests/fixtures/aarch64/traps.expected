@@ -1,0 +1,16 @@
+unhandled brk: sig 5
+unhandled builtin_trap: sig 5
+unhandled udf: sig 4
+blocked brk: sig 5
+ignored brk: sig 5
+blocked udf: sig 4
+ignored udf: sig 4
+resethand handler ran
+resethand brk: sig 5
+brk longjmp: r 5, sig 5, signo 5, code 1, addr ok 1, pc ok 1, regs ok 1, blocked 0
+udf longjmp: r 4, sig 4, signo 4, code 1, addr ok 1, pc ok 1, regs ok 1, blocked 0
+undef word longjmp: r 4, sig 4, code 1, addr ok 1, pc ok 1
+brk redirect: r 100, sig 5, code 1, addr ok 1, pc ok 1, arg 42, blocked 0
+udf redirect: r 100, sig 4, code 1, addr ok 1, pc ok 1, arg 99, blocked 0
+brk skip: v 77, sig 5, code 1, addr ok 1, pc ok 1
+udf skip: v 88, sig 4, code 1, addr ok 1, pc ok 1

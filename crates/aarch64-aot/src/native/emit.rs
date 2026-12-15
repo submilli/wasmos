@@ -9,7 +9,7 @@ use super::plan::{Loan, Regs};
 use super::weigh::{needs_frame, total, weigh, Weight};
 use super::window::Windows;
 use super::{Host, Native, Stats};
-use crate::decode::{xbit, Reg, RegSet};
+use crate::decode::{xbit, Op, Reg, RegSet};
 use crate::program::{Block, Program, Term};
 use crate::tables::handoffs;
 
@@ -60,6 +60,7 @@ pub(super) struct Func {
     /// Runs compiled code at `t0` and returns what it returns.
     pub leave: Label,
     pub fault: Label,
+    pub trap: Label,
     pub overflow: Label,
     /// Its loops that have registers in places of their own.
     pub regions: Vec<Region>,
@@ -70,8 +71,9 @@ pub(super) struct Func {
     /// Whether a conditional branch reaches anywhere in the function, and a bit test.
     pub near: bool,
     pub very_near: bool,
-    /// Whether anything jumped to `fault`.
+    /// Whether anything jumped to `fault` or `trap`.
     pub faults: bool,
+    pub traps: bool,
     pub windows: Windows,
     /// Whether the block being built has an access to memory of this code's own in one.
     pub spoiled: bool,
@@ -99,8 +101,6 @@ pub(super) struct Shared {
     pub mid: Label,
     /// Calls compiled code at `t0`, as a function of this code would be called.
     pub call_out: Label,
-    /// Runs compiled code at `t0`, which does not return.
-    pub trap: Label,
 }
 
 pub(super) struct Emit<'a> {
@@ -187,7 +187,7 @@ impl<'a> Emit<'a> {
         let canon = Regs::assign(&total(&weights));
         let lent: Vec<Vec<Region>> = weights.iter().zip(&all).map(|(weight, function)| regions(&canon, weight, function)).collect();
         let mut code = Code::default();
-        let shared = Shared { table: code.label(), mid: code.label(), call_out: code.label(), trap: code.label() };
+        let shared = Shared { table: code.label(), mid: code.label(), call_out: code.label() };
         let bits = words.next_power_of_two().trailing_zeros();
         let mut blocks = vec![None; words as usize];
         let mut outer = blocks.clone();
@@ -324,12 +324,13 @@ impl<'a> Emit<'a> {
             self.held = None;
             self.drift = 0;
             let following = blocks.get(n.saturating_add(1)).map(|next| next.start);
-            let mark = (self.code.mark(), self.f.stubs.len(), self.f.faults);
+            let mark = (self.code.mark(), self.f.stubs.len(), self.f.faults, self.f.traps);
             let left = self.left.get(index).is_some_and(|left| left.contains(&block.start));
             if left || self.block(block, following).is_err() {
                 self.code.rollback(mark.0);
                 self.f.stubs.truncate(mark.1);
                 self.f.faults = mark.2;
+                self.f.traps = mark.3;
                 skipped = skipped.saturating_add(1);
                 self.f.skipped.push(block.start);
                 self.enter(region);
@@ -370,12 +371,12 @@ impl<'a> Emit<'a> {
         self.stack_settled();
         match (block.term, last) {
             (Term::Fall { next }, _) => self.fall(next, following),
-            // Compiled code ends the process there, as it does for an address that is no
-            // instruction: nothing comes back, so there is no frame to keep.
-            (Term::Trap, Some((pc, _))) => {
-                self.mov(self.regs.t0, *pc);
+            (Term::Trap, Some((pc, inst))) => {
+                self.f.traps = true;
+                self.mov(self.regs.t0, if inst.op == Op::Brk { u64::from(inst.word) } else { 0 });
+                self.mov(self.regs.t1, *pc);
                 self.give_back();
-                self.code.b(self.shared.trap);
+                self.code.b(self.f.trap);
                 Ok(())
             }
             (term, Some((pc, inst))) => self.terminator(*pc, inst, term, following),
@@ -395,6 +396,7 @@ impl Func {
             exit: code.label(),
             leave: code.label(),
             fault: code.label(),
+            trap: code.label(),
             overflow: code.label(),
             regions: Vec::new(),
             region: None,
@@ -402,6 +404,7 @@ impl Func {
             near: false,
             very_near: false,
             faults: false,
+            traps: false,
             windows: Windows::default(),
             spoiled: false,
             skipped: Vec::new(),

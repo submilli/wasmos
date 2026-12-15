@@ -4,7 +4,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Value};
 use wasmtime_environ::WasmResult;
 
-use super::{indirect, Layout, Lower};
+use super::{indirect, Lower};
 use crate::decode::{Inst, Op, RegSet, LR};
 use crate::flow::Flow;
 use crate::program::Term;
@@ -166,13 +166,7 @@ impl Lower<'_, '_, '_, '_> {
                 indirect::jump_at(self.cx, self.layout, self.bias, target)
             }
             Term::Svc { next } => self.svc(pc, next, dirty),
-            Term::Trap => {
-                self.flush(dirty)?;
-                let at = self.addr(pc);
-                self.cx.global_set(Layout::PC, at)?;
-                self.cx.trap_unreachable();
-                Ok(())
-            }
+            Term::Trap => self.trap_fault(pc, inst, dirty),
         }
     }
 }

@@ -3,10 +3,10 @@
 #![allow(clippy::panic)]
 
 use wasmos_abi::PAGE_SIZE;
-use wasmos_abi::signal::{BUS_ADRALN, ILL_ILLOPC, SEGV_ACCERR, SEGV_MAPERR, SigFrame};
+use wasmos_abi::signal::{BUS_ADRALN, ILL_ILLOPC, SEGV_ACCERR, SEGV_MAPERR, SigFrame, TRAP_BRKPT};
 
 use super::delivery::sys_sigdeliver_mem;
-use super::{FaultContext, KSigAction, SA_SIGINFO, SIGBUS, SIGILL, SIGSEGV, SIGUSR1, sig_bit};
+use super::{FaultContext, KSigAction, SA_SIGINFO, SIGBUS, SIGILL, SIGSEGV, SIGTRAP, SIGUSR1, sig_bit};
 use crate::mem::{GuestMemExt, VecGuestMem};
 use crate::state::KernelState;
 use crate::state::tests::{insert_test_proc_and_thread, test_kernel_state};
@@ -107,4 +107,5 @@ fn each_fault_has_its_si_code() {
     assert_eq!(k.fault_code(1, SIGSEGV, ADDR.saturating_mul(0x100)), SEGV_MAPERR, "past every mapping");
     assert_eq!(k.fault_code(1, SIGBUS, PAGE_SIZE), BUS_ADRALN);
     assert_eq!(k.fault_code(1, SIGILL, PC), ILL_ILLOPC);
+    assert_eq!(k.fault_code(1, SIGTRAP, PC), TRAP_BRKPT);
 }

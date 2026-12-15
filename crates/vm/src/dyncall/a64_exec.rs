@@ -21,7 +21,7 @@ use wasmos_aarch64::decode::sysreg::ICACHE_LINE;
 use wasmos_aarch64::decode::{Op, decode_word, vbit, xbit};
 use wasmos_aarch64::{Cpu, Event, Fault};
 use wasmos_kernel::mem::GuestMem;
-use wasmos_kernel::signal::{SIGILL, SIGSEGV};
+use wasmos_kernel::signal::{SIGILL, SIGSEGV, SIGTRAP};
 use wasmtime::{Caller, Func, Store};
 
 use super::bus::GuestBus;
@@ -71,6 +71,7 @@ fn exec(mut caller: Caller<'_, StoreData>, state: i64, word: i32, x1: i64, x2: i
     wasmos_aarch64::step(&mut cpu, &mut bus, word).map_err(|event| match event {
         Event::Fault(Fault::Load { addr }) => fault(SIGSEGV, Some(addr), format!("load at {addr:#x} refused")),
         Event::Fault(Fault::Store { addr }) => fault(SIGSEGV, Some(addr), format!("store at {addr:#x} refused")),
+        Event::Brk => fault(SIGTRAP, None, format!("brk #{}, pc {:#x}", inst.imm, x1.cast_unsigned())),
         _ => fault(SIGILL, None, format!("illegal instruction {word:#010x}")),
     })?;
     let mut mem = proc_mem(&mut caller, &os, pid)?;

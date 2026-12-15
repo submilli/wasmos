@@ -18,7 +18,7 @@ use std::time::SystemTime;
 
 use support::{BaseImage, OsConfig, new_host, run_os_blocking, strs, wasm_config};
 use wasmos_abi::TargetHeader;
-use wasmos_abi::signal::SIGSEGV;
+use wasmos_abi::signal::{SIGILL, SIGSEGV, SIGTRAP};
 use wasmos_vm::{CrashReason, Host, HostConfig};
 
 const BUSYBOX: &str = "dyncall/busybox-v2.wasm";
@@ -139,6 +139,25 @@ fn fork_clone_spawn_exec_and_stack_overflow() {
 fn signal_handlers_run_as_they_do_on_linux() {
     let actual = run(&[("signals", "aarch64/signals.elf")], &["/bin/signals"], &[]);
     assert_eq!(actual, format!("{}status 0\n", expected("aarch64/signals.expected")));
+}
+
+#[test]
+fn brk_and_udf_raise_sigtrap_and_sigill_with_and_without_handlers() {
+    let actual = run(&[("traps", "aarch64/traps.elf")], &["/bin/traps"], &[]);
+    assert_eq!(actual, format!("{}status 0\n", expected("aarch64/traps.expected")));
+
+    let elf = read("aarch64/traps.elf");
+    for (arg, sig, line) in [("brk", SIGTRAP, "about to brk\n"), ("udf", SIGILL, "about to udf\n")] {
+        let cfg = OsConfig {
+            memory_max: 64 << 20,
+            ..wasm_config(&elf, &["/bin/traps", arg], &[], b"")
+        };
+        let out = run_os_blocking(&host(), cfg).unwrap_or_else(|e| panic!("{arg}: {e:?}"));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), line, "{arg}");
+        assert_eq!(out.exit_code, 128 + i32::from(sig), "{arg}");
+        let crash = out.main_crash().unwrap_or_else(|| panic!("{arg}: expected crash report"));
+        assert_eq!(crash.signal, sig, "{arg}");
+    }
 }
 
 #[test]

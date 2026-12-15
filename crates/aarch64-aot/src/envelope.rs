@@ -317,10 +317,10 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     }
     let native_funcs = if native.is_some() { Funcs::COUNT } else { 0 };
     if let Some(funcs) = native {
-        // `(pc, address) -> pc`, for the one that takes a fault: the type after `exec_type`.
+        // `(pc, extra) -> pc`, for fault and trap helpers: the type after `exec_type`.
         types.ty().function([ValType::I64, ValType::I64], [ValType::I64]);
         for func in funcs.first..funcs.first.saturating_add(Funcs::COUNT) {
-            functions.function(if func == funcs.compiled(Helper::Fault) { exec_type.saturating_add(1) } else { TYPE_GUEST });
+            functions.function(if [funcs.compiled(Helper::Fault), funcs.compiled(Helper::Trap)].contains(&func) { exec_type.saturating_add(1) } else { TYPE_GUEST });
         }
     }
 

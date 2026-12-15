@@ -307,7 +307,7 @@ pub fn helper(regs: &Regs, vm: &Vm, host: Host, helper: Helper) -> Option<Blob> 
     thunk.slot_load(VMCTX, slot::VMCTX);
     thunk.code.emit(asm::mov_reg(CALLER, VMCTX));
     thunk.slot_load(ARG, slot::ARG);
-    if helper == Helper::Fault {
+    if matches!(helper, Helper::Fault | Helper::Trap) {
         thunk.slot_load(ARG2, slot::ADDR);
     }
     thunk.code.call(Callee::Compiled(helper));

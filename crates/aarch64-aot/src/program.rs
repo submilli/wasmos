@@ -308,7 +308,8 @@ impl Program {
 
     /// Decodes function `index` into basic blocks, sorted by address. With `every_instruction`,
     /// each instruction is a block of its own, so the function can be entered at any of them.
-    /// An `svc` always starts a block: it is where a restarted system call re-enters.
+    /// An `svc`, `brk` or illegal instruction always starts a block: a restarted system call or
+    /// a handler that returns without advancing `pc` (e.g. `SA_RESETHAND`) re-enters there.
     pub fn blocks(&self, index: usize, every_instruction: bool) -> Vec<Block> {
         self.split(index, every_instruction, true)
     }
@@ -329,7 +330,7 @@ impl Program {
         let mut loop_headers = BTreeSet::new();
         for &(pc, inst) in &insts {
             let next = pc.saturating_add(decode::INST_BYTES);
-            if at_svcs && inst.op == Op::Svc {
+            if at_svcs && matches!(inst.op, Op::Svc | Op::Brk | Op::Illegal) {
                 leaders.insert(pc);
             }
             match classify(pc, &inst) {

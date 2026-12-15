@@ -36,7 +36,7 @@ mod syscall;
 mod system;
 mod thread;
 
-pub use fault::fault_function;
+pub use fault::{fault_function, trap_function};
 pub use glue::{enter_function, poll_function, start_function, unknown_function};
 pub use indirect::{arrive_function, fallback_function, route_function};
 pub use region::region_function;

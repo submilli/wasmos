@@ -42,9 +42,6 @@ use crate::os::Os;
 use crate::process_vm::MAX_HOST_TO_WASM_ENTRY_DEPTH;
 use crate::state::{StoreData, caller_task};
 
-/// `si_code` of a `brk`: `TRAP_BRKPT`.
-const TRAP_BRKPT: i32 = 1;
-
 /// The function the directory of a process holds for generated code.
 pub(crate) fn bind(store: &mut Store<StoreData>) -> Func {
     let ty = FuncType::new(store.engine(), [ValType::I64], [ValType::I64]);
@@ -135,7 +132,7 @@ fn raise(
     };
     let queued = {
         let mut kernel = lock_caller_kernel(os)?;
-        let code = if sig == SIGTRAP { TRAP_BRKPT } else { kernel.fault_code(task.pid, sig, addr) };
+        let code = kernel.fault_code(task.pid, sig, addr);
         kernel.queue_fault(task.pid, task.tid, sig, code, addr)
     };
     if !queued {

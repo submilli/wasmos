@@ -13,8 +13,8 @@ use wasmos_aarch64_aot::native::verify::{verify, Owned, Why};
 use wasmos_aarch64_aot::native::{Host, Native, Trap};
 use wasmos_aarch64_aot::native_code;
 
-const FIXTURES: [&str; 11] =
-    ["crash", "exceptions", "goruntime", "process", "records", "signals", "simd", "tables", "tablesfar", "threads", "torture"];
+const FIXTURES: [&str; 12] =
+    ["crash", "exceptions", "goruntime", "process", "records", "signals", "simd", "tables", "tablesfar", "threads", "torture", "traps"];
 /// An address space of 256 GiB, as the kernel reserves for a process.
 const HOST: Host = Host { address_bits: 38 };
 

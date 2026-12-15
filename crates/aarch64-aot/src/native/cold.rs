@@ -24,6 +24,14 @@ impl Emit<'_> {
             self.helper(Helper::Fault);
             self.code.b(self.f.exit);
         }
+        if self.f.traps {
+            // `t0` is the `brk` word (or 0 for an illegal instruction); `t1` is `pc`.
+            self.code.bind(self.f.trap);
+            self.code.emit(asm::stur(t0, 29, slot::offset(slot::ADDR)));
+            self.code.emit(asm::mov_reg(t0, t1));
+            self.helper(Helper::Trap);
+            self.code.b(self.f.exit);
+        }
         self.code.bind(self.f.leave);
         self.helper(Helper::Fallback);
         self.code.bind(self.f.exit);

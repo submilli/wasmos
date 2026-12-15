@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use wasmos_abi::signal::{BUS_ADRALN, ILL_ILLOPC, SEGV_ACCERR, SEGV_MAPERR};
+use wasmos_abi::signal::{BUS_ADRALN, ILL_ILLOPC, SEGV_ACCERR, SEGV_MAPERR, TRAP_BRKPT};
 
 use super::{SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, sig_bit};
 use crate::state::KernelState;
@@ -48,6 +48,7 @@ impl KernelState {
     pub fn fault_code(&self, pid: i32, sig: u8, addr: u64) -> i32 {
         match sig {
             SIGILL => ILL_ILLOPC,
+            SIGTRAP => TRAP_BRKPT,
             SIGBUS => BUS_ADRALN,
             _ if self.processes.get(&pid).is_some_and(|p| p.mm.vma_at(addr).is_some()) => SEGV_ACCERR,
             _ => SEGV_MAPERR,

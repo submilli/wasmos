@@ -55,11 +55,6 @@ impl Emit<'_> {
         self.code.emit(asm::ldp(asm::Index::Post, 30, t1, asm::SP, 16));
         self.code.emit(asm::eor_reg(t1, t1, self.regs.t0));
         self.code.emit(asm::RET);
-
-        self.code.bind(self.shared.trap);
-        self.code.call(Callee::Thunk(Helper::Fallback));
-        self.code.trap(Trap::Unreachable);
-        self.code.emit(asm::UDF);
     }
 
     /// From an address less the table's first, in `t0`, to its entry: leaves the entry in

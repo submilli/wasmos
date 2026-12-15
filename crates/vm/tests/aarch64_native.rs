@@ -18,7 +18,7 @@ use std::sync::{Arc, Once};
 use aarch64_diff::cases::cases;
 use aarch64_diff::run::compare_on_the_processor;
 use support::{BaseImage, OsConfig, new_host, run_os_blocking, strs, wasm_config};
-use wasmos_abi::signal::SIGSEGV;
+use wasmos_abi::signal::{SIGILL, SIGSEGV, SIGTRAP};
 use wasmos_vm::{A64_NATIVE_ENV, CrashReason, Host, a64_native};
 
 const HOW: &str = "in native code";
@@ -101,6 +101,24 @@ fn fork_clone_spawn_exec_and_stack_overflow() {
 #[test]
 fn signal_handlers_run() {
     assert_eq!(run(&["signals"], &["/bin/signals"], &[]), passes("signals"));
+}
+
+#[test]
+fn brk_and_udf_raise_sigtrap_and_sigill() {
+    assert_eq!(run(&["traps"], &["/bin/traps"], &[]), passes("traps"));
+
+    let elf = read("aarch64/traps.elf");
+    for (arg, sig, line) in [("brk", SIGTRAP, "about to brk\n"), ("udf", SIGILL, "about to udf\n")] {
+        let cfg = OsConfig {
+            memory_max: 64 << 20,
+            ..wasm_config(&elf, &["/bin/traps", arg], &[], b"")
+        };
+        let out = run_os_blocking(&host(), cfg).unwrap_or_else(|e| panic!("{arg}: {e:?}"));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), line, "{arg}");
+        assert_eq!(out.exit_code, 128 + i32::from(sig), "{arg}");
+        let crash = out.main_crash().unwrap_or_else(|| panic!("{arg}: expected crash report"));
+        assert_eq!(crash.signal, sig, "{arg}");
+    }
 }
 
 /// Exclusive loads and stores are the host's, between threads that run at the same time.

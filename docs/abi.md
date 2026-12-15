@@ -1325,7 +1325,7 @@ This section is the contract for such a program. It replaces sections 2 and 4 fo
 
 - An instruction outside it traps with `SIGILL` when reached: SVE and SME, half-precision arithmetic, the cryptographic extensions, `sqrdmlah`, dot products, pointer-authenticated loads and branches (`ldraa`, `braa`, `retaa`), RCPC and everything later.
 - The instructions of the hint space do nothing, as on a processor without their extension: pointer authentication (`paciasp`, `autiasp`, `xpaclri`), branch target identification (`bti`), `yield`, `wfe`, `wfi`. A program built with `-mbranch-protection` runs; its return addresses are not signed.
-- `brk`, `udf` and every other undefined word end the process with `SIGILL`. Linux raises `SIGTRAP` for a `brk`.
+- `brk` raises `SIGTRAP` with `si_code` `TRAP_BRKPT`, and `udf` and every other undefined word raise `SIGILL` with `si_code` `ILL_ILLOPC`, with `si_addr` and `pc` at the instruction; a handler runs if one is installed and not blocked ([18.6](#186-signals)).
 - AArch32 does not exist: there is no `ET_EXEC` for `EM_ARM` and no way to enter it.
 
 ### 18.2 The module
@@ -1398,9 +1398,11 @@ The handler runs with `x0` the signal number, `x1` the `siginfo`, `x2` the `ucon
 
 **Restart**, **no nesting on the native stack** and **a null pointer** are as in 16.6: a restarted call is made again with `pc` at the `svc` and `x0` the first argument; and a load, store, exclusive or atomic access whose address is in the null page raises `SIGSEGV` with `SEGV_MAPERR`, and a handler runs with `pc` at the faulting instruction and every register as before it. That holds for the loads and stores of SIMD registers too.
 
+**`brk` and illegal instructions.** `brk` raises `SIGTRAP` with `si_code` `TRAP_BRKPT`, and `udf` and every other undefined word raise `SIGILL` with `si_code` `ILL_ILLOPC`, both with `si_addr`, `fault_address` and `pc` at the trapping instruction and every register as before it. If a handler is installed and not blocked it runs; leaving through `siglongjmp`, redirecting `pc` to a function start, advancing `pc` past the instruction, or returning to it (for example with `SA_RESETHAND`) all continue as on Linux. Without a handler, or when blocked or ignored, the process ends with `SIGTRAP` or `SIGILL`.
+
 Differences from Linux:
 
-- Any other signal caused by a fault takes its default action, so a handler for `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE` or `SIGTRAP` runs only for a null pointer.
+- Any other signal caused by a fault (an access outside the null page, a misaligned atomic, a stack overflow) takes its default action, so a handler for a fault runs only for a null pointer, `brk`, or an illegal instruction.
 - A handler for a null pointer has to leave for somewhere code can be entered: the start of a function (the Go runtime's `sigpanic`), a `siglongjmp`, a return address. Returning to the faulting instruction, or to the one after it, ends the process: the instruction is in the middle of translated code.
 - Two frames go on the stack, 5104 bytes together. `MINSIGSTKSZ` is 5120 on arm64, so an alternate stack of the minimum size holds them.
 - `rt_sigreturn` does not apply a `uc_stack` that the handler changed, and ignores records of the frame other than `fpsimd_context`.

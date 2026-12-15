@@ -82,8 +82,9 @@ pub const CLD_TRAPPED: i32 = 4;
 pub const CLD_STOPPED: i32 = 5;
 pub const CLD_CONTINUED: i32 = 6;
 
-/// `si_code` of a fault the kernel raises (`docs/abi.md` §12.8).
+/// `si_code` of a fault the kernel raises (`docs/abi.md` §12.8, §18.6).
 pub const ILL_ILLOPC: i32 = 1;
+pub const TRAP_BRKPT: i32 = 1;
 pub const BUS_ADRALN: i32 = 1;
 pub const SEGV_MAPERR: i32 = 1;
 pub const SEGV_ACCERR: i32 = 2;

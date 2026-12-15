@@ -26,6 +26,8 @@ pub enum Helper {
     Poll,
     /// A fault at an address a handler may take.
     Fault,
+    /// `brk` or an illegal instruction, for a handler or fatal `SIGTRAP`/`SIGILL`.
+    Trap,
     /// A system call, for the `svc` at an address.
     Syscall,
 }
