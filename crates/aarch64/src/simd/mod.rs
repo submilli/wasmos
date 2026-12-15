@@ -3,9 +3,9 @@
 //!
 //! One implementation serves both ways of running AArch64 code. The executor calls
 //! [`execute`] for every SIMD instruction; translated code calls it, through an import, for
-//! the ones it does not compile itself (`docs/abi.md` §18.9). The decoder asks [`operands`]
-//! which registers an instruction touches, and takes an instruction it does not know there
-//! to be illegal.
+//! the ones it does not compile itself (`docs/abi.md` §18.9), which are the ones [`form`]
+//! does not describe. The decoder asks [`operands`] which registers an instruction touches,
+//! and takes an instruction it does not know there to be illegal.
 //!
 //! Both go through one decoder (`decode`), so they cannot disagree about what an instruction
 //! is. It tells the encoding groups apart and each group's module (`same`, `diff`, `misc`,
@@ -27,6 +27,10 @@ mod diff;
 mod elem;
 mod element;
 mod estimate;
+mod form;
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing, reason = "a second reading of each form, written plainly")]
+mod form_tests;
 mod fpvec;
 mod imm;
 mod int;
@@ -42,6 +46,7 @@ mod shift;
 mod tests;
 
 use crate::bus::{Bus, BusFault};
+pub use form::{form, Compiled, Form, Lane, Transfer};
 use plan::Op;
 
 /// The registers `v0`..`v31`, each 128 bits. Bit 0 of a register is bit 0 of its lowest

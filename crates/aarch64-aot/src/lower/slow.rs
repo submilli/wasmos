@@ -1,9 +1,9 @@
 //! Instructions the reference executor runs (`docs/abi.md` §18.9).
 //!
-//! Advanced SIMD is a few hundred instructions, and a handful of scalar ones are rare
-//! enough not to be worth code of their own here (CRC32, half precision, fixed point,
-//! rounding with ties away). Translated code executes them on the executor the interpreter
-//! is: it calls the imported `submilli.__a64_exec` with the instruction, and the two ways of
+//! Advanced SIMD is a few hundred instructions, of which translated code compiles the ones
+//! programs run most (`simd`), and a handful of scalar ones are rare enough not to be worth
+//! code of their own here (CRC32, half precision, fixed point, rounding with ties away).
+//! Translated code executes the rest on the executor the interpreter is: it calls the imported `submilli.__a64_exec` with the instruction, and the two ways of
 //! running a program cannot differ.
 //!
 //! The SIMD registers such an instruction reads travel in a page of the thread's memory, at
@@ -63,8 +63,14 @@ pub fn state_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRe
 /// region of generated code has no executor to call and does not contain such an
 /// instruction: the interpreter runs it (`crate::region::translates`).
 pub fn on_executor(inst: &Inst) -> bool {
-    matches!(inst.op, Op::Crc32 | Op::Crc32c | Op::SimdV | Op::SimdFromX | Op::SimdToX | Op::SimdLoad | Op::SimdStore)
-        || super::fp::rare(inst)
+    match inst.op {
+        Op::Crc32 | Op::Crc32c => true,
+        // What `Lower::simd` does not compile.
+        Op::SimdV | Op::SimdFromX | Op::SimdToX | Op::SimdLoad | Op::SimdStore => {
+            wasmos_aarch64::simd::form(inst.word).is_none()
+        }
+        _ => super::fp::rare(inst),
+    }
 }
 
 impl Lower<'_, '_, '_, '_> {

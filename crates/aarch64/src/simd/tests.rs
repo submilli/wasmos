@@ -2,7 +2,7 @@ use super::*;
 use crate::bus::BusFault;
 
 /// Memory of 256 bytes at address 0x1000.
-struct Ram([u8; 256]);
+pub(super) struct Ram(pub(super) [u8; 256]);
 
 impl Ram {
     fn range(&mut self, addr: u64, len: usize) -> Result<&mut [u8], BusFault> {
@@ -223,10 +223,10 @@ fn floating_point_follows_the_model() {
 }
 
 /// A generator of words and register contents: splitmix64.
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);

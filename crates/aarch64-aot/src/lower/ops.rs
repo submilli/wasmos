@@ -49,8 +49,10 @@ impl Lower<'_, '_, '_, '_> {
             Fmov | Fabs | Fneg | Fsqrt | Fcvt | Frint | Fadd | Fsub | Fmul | Fdiv | Fnmul | Fmax | Fmin | Fmaxnm
             | Fminnm | Fmadd | Fmsub | Fnmadd | Fnmsub | Fcmp | Fccmp | Fcsel | FmovImm | Scvtf | Ucvtf | Fcvts
             | Fcvtu | FmovToInt | FmovFromInt => self.float(inst)?,
-            // What the reference executor runs (`slow`).
-            Crc32 | Crc32c | SimdV | SimdFromX | SimdToX | SimdLoad | SimdStore => self.execute(inst)?,
+            // Advanced SIMD that has a form of its own (`simd`), and on the reference executor
+            // what has not (`slow`).
+            SimdV | SimdFromX | SimdToX | SimdLoad | SimdStore => self.simd(inst)?,
+            Crc32 | Crc32c => self.execute(inst)?,
             // These end a block and are lowered as its terminator (`control`).
             B | Bl | Bcond | Cbz | Cbnz | Tbz | Tbnz | Br | Blr | Ret | Svc | Brk | Illegal => {}
         }

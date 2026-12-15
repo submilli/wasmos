@@ -5,6 +5,7 @@
 
 mod a64;
 mod a64_exec;
+pub(crate) mod a64_profile;
 mod bridge;
 mod bus;
 mod callout;

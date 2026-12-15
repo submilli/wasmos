@@ -119,6 +119,7 @@ pub(crate) async fn finish_os_teardown(os: &Os, tracker: &VcpuTracker) {
     os.bump_epoch_for_shutdown();
     tracker.wait_all_exited_async().await;
     os.host_socket_tasks().wait_all_stopped().await;
+    crate::dyncall::a64_profile::write();
 }
 
 struct ExitTeardownGuard {
@@ -243,6 +244,7 @@ pub(crate) fn offload_process_exit_teardown(
             let mut guard = guard;
             write_back_shared_mappings(&proc_vm, &plan);
             drop(proc_vm);
+            crate::dyncall::a64_profile::write();
             guard.complete();
         });
     });

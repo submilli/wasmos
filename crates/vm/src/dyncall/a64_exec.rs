@@ -43,6 +43,7 @@ fn exec(mut caller: Caller<'_, StoreData>, state: i64, word: i32, x1: i64, x2: i
     let (os, pid, _) = caller_task(&caller);
     let state = state.cast_unsigned();
     let word = word.cast_unsigned();
+    super::a64_profile::record(word);
     let inst = decode_word(word);
     if inst.op == Op::IcIvau {
         let line = x1.cast_unsigned() & !(ICACHE_LINE.wrapping_sub(1));

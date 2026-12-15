@@ -1433,13 +1433,13 @@ The arguments are in Linux's order for arm64: flags, stack, parent tid, tls, chi
 
 ### 18.9 Floating point and Advanced SIMD
 
-`v0`..`v31` are globals of 128 bits. The scalar floating-point instructions, and loads, stores and moves of SIMD registers, are compiled.
+`v0`..`v31` are globals of 128 bits. The scalar floating-point instructions, and loads, stores and moves of SIMD registers, are compiled. So are the Advanced SIMD instructions programs run most: integer lane arithmetic, comparisons and bitwise selects, shifts and shift-inserts by an immediate, integer pairwise operations and reductions, widening and narrowing moves, permutations, table lookups, moves between vector and general registers, constants, and loads and stores of whole lanes that are not interleaved (`ld1`, `st1`, `ld1r` to `ld4r`). `wasmos_aarch64::simd::form` is the list.
 
 **Every other Advanced SIMD instruction, and the CRC32 instructions, are executed by the kernel**, one at a time, on the same executor the translator is tested against: `submilli.__a64_exec(state, word, x1, x2) -> i64`.
 
 - `state` is the address of a page of the thread's memory, 16 bytes per register. The module stores the registers the instruction reads there before the call and loads the ones it writes after it. The page holds nothing between two instructions. The first such instruction of a thread maps it with `SYS_mmap`; `a64.vstate` holds its address. If it cannot be mapped the process ends.
 - `word` is the instruction, and `x1` and `x2` the general registers it reads (`Rn` and `Rm`; zero where it reads none). The result is the general register it writes, or the base register after a load or store with writeback.
-- A load or store goes through the process memory and its permissions. One that faults raises `SIGSEGV`, and no register and no memory has changed.
+- A load or store goes through the process memory and its permissions. One that faults raises `SIGSEGV`, and no register and no memory has changed. A compiled load or store of SIMD registers faults as any other access of translated code ([18.6](#186-signals)): no register has changed, and a store of several registers that crosses into a page it may not write can have written what is before that page, as on a processor.
 
 **The floating-point model** is one a result does not depend on the host for:
 
