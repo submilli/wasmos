@@ -13,3 +13,6 @@ child: 42
 not executable: fault at the code
 executable again: 2
 unmapped: fault at the code
+libgreet: loaded
+after a library's code: add 42, apply the library 42, labs 42, twice 41, child 42
+libgreet: unloaded

@@ -9,7 +9,7 @@ use wasmos_abi::linux::{
 };
 use wasmos_abi::{
     ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, AT_HWCAP_AARCH64, Errno, SUBMILLI_A64_EXEC_IMPORT,
-    SUBMILLI_A64_RESUME_IMPORT, SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MEMORY_IMPORT,
+    SUBMILLI_A64_GENERATED_IMPORT, SUBMILLI_A64_RESUME_IMPORT, SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MEMORY_IMPORT,
     SUBMILLI_MODULE, TargetHeader,
 };
 use wasmos_kernel::dylink::{PreloadedDsoCache, has_dylink_section};
@@ -338,6 +338,11 @@ pub(crate) fn resolve_static_import(
         }
         ExternType::Func(_) if mod_name == SUBMILLI_MODULE && sym_name == SUBMILLI_A64_RESUME_IMPORT => {
             Ok(Extern::Func(crate::dyncall::bind_a64_resume(&mut *store)))
+        }
+        // What the directory holds for generated code (`elf_dyn`), for an address a module's
+        // tables do not have.
+        ExternType::Func(_) if mod_name == SUBMILLI_MODULE && sym_name == SUBMILLI_A64_GENERATED_IMPORT => {
+            Ok(Extern::Func(crate::dyncall::bind_a64_elf(&mut *store)))
         }
         _ => match linker
             .try_get_by_import(&mut *store, imp)

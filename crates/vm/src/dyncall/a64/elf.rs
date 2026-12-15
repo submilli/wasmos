@@ -176,11 +176,11 @@ fn svc(
     Ok(())
 }
 
-/// Whether a module has code for `addr`: its slot of the directory holds a function, and
-/// not the one for generated code.
+/// Whether a module has code for `addr`: the address is in a module's code, and its slot of
+/// the directory holds a function, which is that module's entry.
 fn translated(caller: &mut Caller<'_, StoreData>, elf: &ElfDynamic, addr: u64) -> bool {
-    let generated = elf_of(&*caller).is_some_and(|now| now.holds(addr));
-    !generated && matches!(elf.directory.get(&mut *caller, addr >> DIRECTORY_SHIFT), Some(Ref::Func(Some(_))))
+    let module = elf_of(&*caller).is_some_and(|now| now.code().in_module(addr));
+    module && matches!(elf.directory.get(&mut *caller, addr >> DIRECTORY_SHIFT), Some(Ref::Func(Some(_))))
 }
 
 /// Runs the generated code at `pc` until it goes to translated code, and returns where.
@@ -196,6 +196,12 @@ fn run(
     let mut cpu = Cpu::new(0);
     load(caller, &elf.registers, &mut cpu)?;
     cpu.set_pc(pc);
+    if translated(caller, elf, pc) {
+        // A module's code that the module in its slot of the directory does not have: another
+        // module's, in the same 64 KiB. Going back there would come here again, so it is a
+        // jump to no code, as it was before generated code could share a slot.
+        raise(caller, os, task, elf, &mut cpu, Event::Fault(Fault::Fetch { addr: pc }))?;
+    }
     let mut budget = SLICE_BUDGET;
     loop {
         let before = cpu.instret();
@@ -237,7 +243,9 @@ fn run(
 fn enter(caller: &mut Caller<'_, StoreData>, pc: u64) -> wasmtime::Result<u64> {
     let (os, pid, tid) = caller_task(caller);
     let Some(elf) = elf_of(&*caller).cloned() else {
-        return Err(lost("the process has none").into());
+        // A statically linked executable asked for an address it has no code for: it runs no
+        // generated code (`docs/abi.md` §18.12), so this is a jump to no code.
+        return Err(fault(SIGSEGV, Some(pc), format!("no code at {pc:#x}")).into());
     };
     let (depth, kb) = {
         let mut kernel = lock_caller_kernel(&os)?;

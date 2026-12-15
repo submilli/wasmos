@@ -2,11 +2,14 @@
 // 8.16 says of generated code in a translated process, exercised. Dynamically linked, as the
 // programs that do this are (a JavaScript engine, a regular-expression compiler).
 #define _GNU_SOURCE
+#include <dlfcn.h>
+#include <link.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/time.h>
@@ -67,6 +70,62 @@ static long regions(void) {
     }
     fclose(file);
     return count;
+}
+
+// The end of the code that the address `inside` is in, from the program headers of the file
+// it belongs to.
+static uintptr_t code_end;
+static int find_code(struct dl_phdr_info *info, size_t size, void *inside) {
+    (void)size;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        uintptr_t start = info->dlpi_addr + ph->p_vaddr, end = start + ph->p_memsz;
+        if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X) && (uintptr_t)inside >= start && (uintptr_t)inside < end) {
+            code_end = end;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// A page of generated code right after the code of the file that `inside` is in: in the same
+// 64 KiB as that code, where only `MAP_FIXED` puts it. Null if the 64 KiB has no room.
+static uint32_t *after_code_of(void *inside) {
+    code_end = 0;
+    dl_iterate_phdr(find_code, inside);
+    uintptr_t page = (code_end + 4095) & ~(uintptr_t)4095;
+    if (code_end == 0 || page + 4096 > ((code_end + 0xffff) & ~(uintptr_t)0xffff)) return NULL;
+    void *at = mmap((void *)page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    return at == MAP_FAILED ? NULL : at;
+}
+
+// What `libgreet.so` calls back.
+const char *program_name(void) { return "jit"; }
+
+// Generated code after a library's code, where `inside` is: called, calling a function of the
+// library itself, which returns into the same 64 KiB, one of the C library and one of the
+// program, and in a `fork` child.
+static void after_code(const char *what, void *inside) {
+    uint32_t *tail = inside ? after_code_of(inside) : NULL;
+    if (!tail) {
+        printf("%s: no room\n", what);
+        return;
+    }
+    long (*add)(long, long) = EMIT(tail, 0x8b010000 /* add x0, x0, x1 */, RET);
+    long (*apply)(long, long (*)(long)) =
+        EMIT(tail + 16, 0xa9bf7bfd /* stp x29, x30, [sp, #-16]! */, 0xd63f0020 /* blr x1 */,
+             0x91000400 /* add x0, x0, #1 */, 0xa8c17bfd /* ldp x29, x30, [sp], #16 */, RET);
+    // The same, with two arguments and the function in x2.
+    long (*apply2)(long, long, void *) =
+        EMIT(tail + 32, 0xa9bf7bfd /* stp x29, x30, [sp, #-16]! */, 0xd63f0040 /* blr x2 */,
+             0x91000400 /* add x0, x0, #1 */, 0xa8c17bfd /* ldp x29, x30, [sp], #16 */, RET);
+    printf("%s: add %ld, apply the library %ld, labs %ld, twice %ld", what, add(40, 2), apply2(40, 1, inside),
+           apply(-41, labs), apply(20, twice));
+    pid_t child = fork();
+    if (child == 0) _exit((int)add(30, 12));
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf(", child %d\n", WEXITSTATUS(status));
 }
 
 static void *in_thread(void *arg) {
@@ -159,5 +218,11 @@ int main(void) {
     } else {
         printf("unmapped: fault %s\n", fault_addr == (unsigned long)code ? "at the code" : "elsewhere");
     }
+
+    // Code in the 64 KiB of a module's code, after it. Not the C library's: data follows its
+    // code. Nor the program's: its code is below `DYN_BASE`, where nothing can be mapped
+    // executable.
+    void *greet = dlopen("libgreet.so", RTLD_NOW);
+    after_code("after a library's code", greet ? dlsym(greet, "greet_add") : NULL);
     return 0;
 }

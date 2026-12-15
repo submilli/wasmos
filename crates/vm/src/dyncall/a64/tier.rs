@@ -62,7 +62,7 @@ enum Left {
 /// instructions only from where generated code may be (`crate::elf_dyn`), so neither the
 /// interpreter nor a region ever runs a module's code.
 fn bus<'a>(caller: &'a mut Caller<'_, StoreData>, os: &'a Os, pid: i32) -> Result<GuestBus<'a>, HostTrap> {
-    let code = elf_of(&*caller).map(|elf| Arc::clone(elf.slots()));
+    let code = elf_of(&*caller).map(|elf| Arc::clone(elf.code()));
     Ok(GuestBus::new(proc_mem(caller, os, pid)?, &*os.clock).fetching_from(code))
 }
 

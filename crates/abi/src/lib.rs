@@ -60,6 +60,9 @@ pub const SUBMILLI_A64_EXEC_IMPORT: &str = "__a64_exec";
 /// Steps translated AArch64 code from a mid-block address on the reference executor until a
 /// block start or a signal (`docs/abi.md` §18.6).
 pub const SUBMILLI_A64_RESUME_IMPORT: &str = "__a64_resume";
+/// Runs code a translated AArch64 process generated, from an address a module was asked for
+/// and has no code at (`docs/abi.md` §18.12).
+pub const SUBMILLI_A64_GENERATED_IMPORT: &str = "__a64_generated";
 
 pub const EXPORT_START: &str = "_start";
 pub const EXPORT_THREAD_START: &str = "__submilli_thread_start";

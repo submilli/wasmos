@@ -23,6 +23,7 @@ fn run(argv: &[&str]) -> String {
     base.insert_file("/lib/ld-musl-aarch64.so.1", 0o755, read("alpine/ld-musl-aarch64.elf"));
     base.insert_symlink("/lib/libc.musl-aarch64.so.1", "ld-musl-aarch64.so.1");
     base.insert_file("/bin/jit", 0o755, read("dyn/jit.elf"));
+    base.insert_file("/usr/lib/libgreet.so", 0o755, read("dyn/libgreet.elf"));
     let cfg = OsConfig {
         rootfs: base,
         argv: strs(argv),

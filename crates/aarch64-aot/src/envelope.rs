@@ -21,8 +21,8 @@ use wasm_encoder::{
 };
 use wasmos_abi::syscalls::{self, SyscallSpec, WasmScalar};
 use wasmos_abi::{
-    TargetHeader, EXPORT_THREAD_START, SUBMILLI_A64_EXEC_IMPORT, SUBMILLI_A64_RESUME_IMPORT,
-    SUBMILLI_MODULE, TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL,
+    TargetHeader, EXPORT_THREAD_START, SUBMILLI_A64_EXEC_IMPORT, SUBMILLI_A64_GENERATED_IMPORT,
+    SUBMILLI_A64_RESUME_IMPORT, SUBMILLI_MODULE, TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL,
     TARGET_SECTION_NAME,
 };
 
@@ -201,10 +201,12 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
 
     let linux = syscall_imports(program);
     // Function indices: `linux.*` imports, `submilli.__a64_exec`, `submilli.__a64_resume`,
-    // then the synthetic functions, guest functions, twins, and native functions.
+    // `submilli.__a64_generated`, then the synthetic functions, guest functions, twins, and
+    // native functions.
     let func_exec = linux.specs.len() as u32;
     let func_resume_import = func_exec.saturating_add(1);
-    let func_start = func_resume_import.saturating_add(1);
+    let func_generated_import = func_resume_import.saturating_add(1);
+    let func_start = func_generated_import.saturating_add(1);
     let func_enter = func_start.saturating_add(1);
     let func_unknown = func_start.saturating_add(2);
     let func_signal = func_start.saturating_add(3);
@@ -257,6 +259,7 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
         },
         exec_func: func_exec,
         resume_import: func_resume_import,
+        generated_import: func_generated_import,
         resume_func: func_resume,
         state_func: func_state,
         native,
@@ -317,6 +320,7 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     types.ty().function([ValType::I64, ValType::I32, ValType::I64, ValType::I64], [ValType::I64]);
     imports.import(SUBMILLI_MODULE, SUBMILLI_A64_EXEC_IMPORT, EntityType::Function(exec_type));
     imports.import(SUBMILLI_MODULE, SUBMILLI_A64_RESUME_IMPORT, EntityType::Function(TYPE_GUEST));
+    imports.import(SUBMILLI_MODULE, SUBMILLI_A64_GENERATED_IMPORT, EntityType::Function(TYPE_GUEST));
 
     let guest_funcs = program.functions.len().saturating_add(program.twins.len());
     let mut functions = FunctionSection::new();
@@ -450,6 +454,7 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     }
     func_names.append(func_exec, SUBMILLI_A64_EXEC_IMPORT);
     func_names.append(func_resume_import, SUBMILLI_A64_RESUME_IMPORT);
+    func_names.append(func_generated_import, SUBMILLI_A64_GENERATED_IMPORT);
     func_names.append(func_start, "__a64_start");
     func_names.append(func_enter, "__a64_enter");
     func_names.append(func_unknown, "__a64_unknown_target");

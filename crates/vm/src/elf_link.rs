@@ -54,7 +54,7 @@ pub(crate) struct ElfLinkSnapshot {
     arch: ElfArch,
     exe_code: Vec<(u64, u64)>,
     objects: Vec<BoundObject>,
-    /// The slots of the directory where the process may have code it generated (`elf_dyn`).
+    /// The slots of the directory that pages were made executable in (`elf_dyn`).
     generated: Vec<u64>,
 }
 
@@ -125,6 +125,7 @@ impl ElfLink {
         linked.runs_generated_code(store);
         let arrive = linked.arrive_of(store, exe)?;
         linked.fill(store, &linked.exe_code.clone(), Some(arrive))?;
+        linked.publish_code(store);
         Ok(linked)
     }
 
@@ -154,7 +155,8 @@ impl ElfLink {
         Ok(instance.get_func(store, &name).ok_or_else(|| not_linkable(&name))?)
     }
 
-    /// Points the directory's slots for `code` at `entry`, or at nothing.
+    /// Points the directory's slots for `code` at `entry`, or at nothing. A slot left with
+    /// nothing runs generated code again if executable pages were made there (`elf_dyn`).
     fn fill(&self, store: &mut Store<StoreData>, code: &[(u64, u64)], entry: Option<Func>) -> VmResult<()> {
         for &(start, end) in code.iter().filter(|(start, end)| start < end) {
             let (first, last) = (start >> DIRECTORY_SHIFT, end.saturating_sub(1) >> DIRECTORY_SHIFT);
@@ -168,9 +170,19 @@ impl ElfLink {
             for slot in first..=last {
                 self.directory.set(&mut *store, slot, Ref::Func(entry)).map_err(classify_resource_error)?;
             }
-            crate::elf_dyn::release(store, first, last);
+            if entry.is_none() {
+                crate::elf_dyn::refill(store, first, last);
+            }
         }
         Ok(())
+    }
+
+    /// Tells the process where its modules' code is now, which is as far as their tables
+    /// reach: generated code is never run there, and anywhere else in their slots it may be
+    /// (`elf_dyn`).
+    fn publish_code(&self, store: &mut Store<StoreData>) {
+        let objects = self.objects.iter().flat_map(|object| object.code.iter().copied());
+        crate::elf_dyn::set_modules(store, self.exe_code.iter().copied().chain(objects));
     }
 
     /// Whether `module` is bound with `bias` already: a linker maps a file's code in more
@@ -217,11 +229,12 @@ impl ElfLink {
         }
         self.fill(store, &object.code, Some(arrive))?;
         self.objects.push(object);
+        self.publish_code(store);
         Ok(())
     }
 
     pub(crate) fn snapshot(&self, store: &Store<StoreData>) -> ElfLinkSnapshot {
-        let generated = elf_of(store).map(|elf| elf.slots().iter().copied().collect());
+        let generated = elf_of(store).map(|elf| elf.code().slots().collect());
         ElfLinkSnapshot {
             arch: self.arch,
             exe_code: self.exe_code.clone(),

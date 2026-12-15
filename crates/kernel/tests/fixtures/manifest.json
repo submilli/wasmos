@@ -552,8 +552,8 @@
     },
     {
       "path": "aarch64/dyn/jit.elf",
-      "sha256": "42372d391de29dff3ecc3f420d63b79ffd584b27e0773f44ab49644d0d09feae",
-      "size": 7808,
+      "sha256": "3bc66b169028b87651be469e8096bcd03bf30586a04b5ad011614f0c17a74f94",
+      "size": 9136,
       "abi_major": 2,
       "source": "aarch64/dyn/jit.c",
       "expected": "aarch64/dyn/jit.expected",

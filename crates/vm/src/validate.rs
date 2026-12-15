@@ -5,8 +5,8 @@
 
 use wasmos_abi::syscalls::{LINUX_MODULE, WasmScalar, lookup_by_import_name};
 use wasmos_abi::{
-    DYN_BASE, Errno, SUBMILLI_A64_EXEC_IMPORT, SUBMILLI_A64_RESUME_IMPORT, SUBMILLI_DYNCALL_PREFIX,
-    SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE, TARGET_SECTION_NAME,
+    DYN_BASE, Errno, SUBMILLI_A64_EXEC_IMPORT, SUBMILLI_A64_GENERATED_IMPORT, SUBMILLI_A64_RESUME_IMPORT,
+    SUBMILLI_DYNCALL_PREFIX, SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE, TARGET_SECTION_NAME,
     TargetHeader,
 };
 use wasmtime::{ExternType, Module, Mutability, ValType};
@@ -112,7 +112,7 @@ pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), GuestFault
             ExternType::Func(fty) => {
                 if mod_name == SUBMILLI_MODULE {
                     let unit = sym_name == SUBMILLI_A64_EXEC_IMPORT
-                        || (sym_name == SUBMILLI_A64_RESUME_IMPORT
+                        || ((sym_name == SUBMILLI_A64_RESUME_IMPORT || sym_name == SUBMILLI_A64_GENERATED_IMPORT)
                             && fty.params().len() == 1
                             && matches!(fty.params().next(), Some(ValType::I64))
                             && fty.results().len() == 1

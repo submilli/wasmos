@@ -13,6 +13,12 @@
 //! directory, and `__a64_arrive` of the module that has it, which is that module's table
 //! lookup. An address inside the caller's own table takes the one step it always did.
 //!
+//! A slot of the directory stands for 64 KiB, and a module's code need not fill them: a
+//! program can map pages of its own into the rest and write code there (`docs/abi.md`
+//! §18.12). So `__a64_arrive` asked for an address that none of its tables has passes it on
+//! to `submilli.__a64_generated`, the host function that runs generated code, which decides
+//! by the address whether there is any.
+//!
 //! [`SLOT_BYTES`]: crate::tables::SLOT_BYTES
 //! [`DIRECTORY_BYTES`]: crate::tables::DIRECTORY_BYTES
 
@@ -132,9 +138,10 @@ fn own_tables(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, bias: Option<Valu
     Ok(())
 }
 
-/// `__a64_arrive(pc)`: continues in the function this module's tables hold for `pc`. What
-/// the directory holds for the module's code, and what a module with more than one table
-/// and no directory calls where one with a single table uses the table directly.
+/// `__a64_arrive(pc)`: continues in the function this module's tables hold for `pc`, or in
+/// generated code for an address outside them. What the directory holds for the module's
+/// code, and what a module with more than one table and no directory calls where one with a
+/// single table uses the table directly.
 pub fn arrive_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
     match layout.native {
         Some(native) => to_native(cx, native),
@@ -171,18 +178,12 @@ fn arrive(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
         cx.trap_unreachable();
         return Ok(());
     };
-    let Some((&last, before)) = layout.tables.split_last() else {
-        cx.trap_unreachable();
-        return Ok(());
-    };
     let bias = bias(cx, layout)?;
-    own_tables(cx, layout, bias, pc, before.len())?;
-    // The last table takes every other address, without a test: one between the tables or
-    // outside them all is outside this one too, and traps as an address outside the table
-    // of a module with a single table does.
-    let slot = slot(cx, last, bias, pc);
-    let table = layout.first_table.saturating_add(before.len() as u32);
-    cx.return_call_indirect(table, layout.guest_type, slot, &[pc])?;
+    own_tables(cx, layout, bias, pc, layout.tables.len())?;
+    // No table has the address. The directory sent it here because it is in the same 64 KiB
+    // as this module's code; the host runs what is there if that is generated code, and
+    // raises the fault a jump to no code is if it is not.
+    cx.return_call(layout.generated_import, &[pc])?;
     cx.builder.seal_all_blocks();
     Ok(())
 }

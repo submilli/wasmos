@@ -151,6 +151,9 @@ pub struct Layout {
     pub exec_func: u32,
     /// Imported `submilli.__a64_resume`: steps from a mid-block address (`fault`).
     pub resume_import: u32,
+    /// Imported `submilli.__a64_generated`: runs generated code at an address no table of the
+    /// module has (`indirect`).
+    pub generated_import: u32,
     /// `__a64_resume(pc) -> pc`: steps mid-block code and delivers any queued signal (`fault`).
     pub resume_func: u32,
     /// `__a64_state() -> address`: maps the page SIMD registers travel in (`slow`).
