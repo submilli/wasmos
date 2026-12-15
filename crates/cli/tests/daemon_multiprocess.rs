@@ -178,8 +178,9 @@ async fn cross_process_on_demand_autostart_flock_race_attach_resize_signal_and_w
                 "-c".into(),
                 "trap 'echo sigterm-caught; exit 0' TERM; \
                  echo tty-ready; \
-                 read cmd; \
-                 if [ \"$cmd\" = \"size\" ]; then stty size; fi; \
+                 while :; do \
+                   if read cmd && [ \"$cmd\" = \"size\" ]; then stty size; break; fi; \
+                 done; \
                  echo size-done; \
                  while :; do usleep 20000; done"
                     .into(),
@@ -211,13 +212,17 @@ async fn cross_process_on_demand_autostart_flock_race_attach_resize_signal_and_w
         .unwrap_or_else(|e| panic!("start: {e}"));
 
     let mut out = String::new();
+    let frame_timeout = Duration::from_secs(30);
     while !out.contains("tty-ready") {
-        if let Some(AttachFrame::Stdout(b)) = attached
-            .next_frame()
+        let frame = tokio::time::timeout(frame_timeout, attached.next_frame())
             .await
-            .unwrap_or_else(|e| panic!("frame: {e}"))
-        {
-            out.push_str(&String::from_utf8_lossy(&b));
+            .unwrap_or_else(|_| panic!("timed out waiting for tty-ready; out={out:?}"))
+            .unwrap_or_else(|e| panic!("frame: {e}"));
+        match frame {
+            Some(AttachFrame::Stdout(b)) => out.push_str(&String::from_utf8_lossy(&b)),
+            Some(AttachFrame::Exit(ex)) => panic!("exited before tty-ready: {ex:?}; out={out:?}"),
+            None => panic!("EOF before tty-ready; out={out:?}"),
+            _ => {}
         }
     }
 
@@ -236,15 +241,19 @@ async fn cross_process_on_demand_autostart_flock_race_attach_resize_signal_and_w
         .await
         .unwrap_or_else(|e| panic!("stdin: {e}"));
 
-    while !out.contains("48 132") || !out.contains("size-done") {
-        if let Some(AttachFrame::Stdout(b)) = attached
-            .next_frame()
+    while !out.contains("size-done") {
+        let frame = tokio::time::timeout(frame_timeout, attached.next_frame())
             .await
-            .unwrap_or_else(|e| panic!("frame: {e}"))
-        {
-            out.push_str(&String::from_utf8_lossy(&b));
+            .unwrap_or_else(|_| panic!("timed out waiting for size-done; out={out:?}"))
+            .unwrap_or_else(|e| panic!("frame: {e}"));
+        match frame {
+            Some(AttachFrame::Stdout(b)) => out.push_str(&String::from_utf8_lossy(&b)),
+            Some(AttachFrame::Exit(ex)) => panic!("exited before size-done: {ex:?}; out={out:?}"),
+            None => panic!("EOF before size-done; out={out:?}"),
+            _ => {}
         }
     }
+    assert!(out.contains("48 132"), "expected resized winsize 48 132 in out={out:?}");
 
     // Wait on the OS from `waiter` while sending `SIGTERM` (15) from `ctrl`.
     let wait_task = tokio::spawn(async move {
@@ -258,18 +267,19 @@ async fn cross_process_on_demand_autostart_flock_race_attach_resize_signal_and_w
         .unwrap_or_else(|e| panic!("signal SIGTERM: {e}"));
 
     let mut exit_seen = false;
-    while let Some(frame) = attached
-        .next_frame()
-        .await
-        .unwrap_or_else(|e| panic!("frame: {e}"))
-    {
+    loop {
+        let frame = tokio::time::timeout(frame_timeout, attached.next_frame())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for SIGTERM exit; out={out:?}"))
+            .unwrap_or_else(|e| panic!("frame: {e}"));
         match frame {
-            AttachFrame::Stdout(b) => out.push_str(&String::from_utf8_lossy(&b)),
-            AttachFrame::Exit(ex) => {
+            Some(AttachFrame::Stdout(b)) => out.push_str(&String::from_utf8_lossy(&b)),
+            Some(AttachFrame::Exit(ex)) => {
                 assert_eq!(ex.exit_code, 0);
                 exit_seen = true;
                 break;
             }
+            None => break,
             _ => {}
         }
     }

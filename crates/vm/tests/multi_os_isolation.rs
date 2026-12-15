@@ -117,9 +117,11 @@ fn budget_script(hog: bool) -> String {
         "echo ready\n\
          read go\n\
          x=$(yes 0123456789abcdef | head -c {len})\n\
+         wait\n\
          (n=0; while [ $n -lt {SLEEPERS} ]; do sleep 600 & n=$((n+1)); echo $n > /tmp/n; done)\n\
          rc=$?\n\
          kill -9 -1\n\
+         wait\n\
          read n < /tmp/n\n\
          echo \"len=${{#x}} started=$n rc=$rc\"\n"
     )

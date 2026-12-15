@@ -56,15 +56,6 @@ pub(super) fn open_icmp(v6: bool) -> Result<(UdpSocket, std::net::UdpSocket), Er
     Ok((sock, ctrl))
 }
 
-/// Gives the host socket `ctrl` of the family of `v6` the time to live `ttl`.
-pub(super) fn set_ttl(ctrl: &std::net::UdpSocket, v6: bool, ttl: u8) -> Result<(), Errno> {
-    if v6 {
-        rustix::net::sockopt::set_ipv6_unicast_hops(ctrl, Some(ttl)).map_err(|e| io_errno(&io::Error::from(e)))
-    } else {
-        ctrl.set_ttl(u32::from(ttl)).map_err(|e| io_errno(&e))
-    }
-}
-
 pub(super) struct TokioEchoSocket {
     sock: UdpSocket,
     /// A second handle of the socket, for `send_to`, `peek_from`, `recv_from` and
@@ -179,7 +170,7 @@ impl HostEchoSocket for TokioEchoSocket {
     }
 
     fn set_ttl(&self, ttl: u8) -> Result<(), Errno> {
-        set_ttl(&self.ctrl, self.v6, ttl)
+        super::udp::set_ttl(&self.ctrl, self.v6, ttl)
     }
 
     fn try_recv_error(&self) -> Result<IcmpError, Errno> {

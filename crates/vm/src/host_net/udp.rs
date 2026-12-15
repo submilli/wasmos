@@ -16,6 +16,26 @@ use wasmos_kernel::net::{HostFuture, HostInterest, HostReady, HostUdpSocket, Icm
 use super::errno::io_errno;
 use super::icmp_err::{ErrorWatch, hides};
 
+/// Gives the host socket `ctrl` of the family of `v6` the time to live `ttl`.
+pub(super) fn set_ttl(ctrl: &std::net::UdpSocket, v6: bool, ttl: u8) -> Result<(), Errno> {
+    if v6 {
+        set_v6_hops(ctrl, ttl)
+    } else {
+        ctrl.set_ttl(u32::from(ttl)).map_err(|e| io_errno(&e))
+    }
+}
+
+#[cfg(unix)]
+fn set_v6_hops(ctrl: &std::net::UdpSocket, ttl: u8) -> Result<(), Errno> {
+    rustix::net::sockopt::set_ipv6_unicast_hops(ctrl, Some(ttl))
+        .map_err(|e| io_errno(&io::Error::from(e)))
+}
+
+#[cfg(not(unix))]
+fn set_v6_hops(_ctrl: &std::net::UdpSocket, _ttl: u8) -> Result<(), Errno> {
+    Err(Errno::Eopnotsupp)
+}
+
 pub(super) struct TokioUdpSocket {
     sock: UdpSocket,
     /// A second handle of the socket, for `peek_from` and `take_error`.
@@ -81,7 +101,7 @@ impl HostUdpSocket for TokioUdpSocket {
     }
 
     fn set_ttl(&self, ttl: u8) -> Result<(), Errno> {
-        super::echo::set_ttl(&self.ctrl, self.v6(), ttl)
+        set_ttl(&self.ctrl, self.v6(), ttl)
     }
 
     fn watch_errors(&self) -> Result<(), Errno> {
