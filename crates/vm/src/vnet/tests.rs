@@ -5,6 +5,7 @@
 
 mod dgram;
 mod echo;
+mod icmp;
 mod stream;
 
 use std::fmt::Debug;

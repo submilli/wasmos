@@ -3,36 +3,50 @@
 
 #![forbid(unsafe_code)]
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{AF_INET, AF_INET6, AF_UNIX, EPOLLRDNORM, EPOLLWRNORM, POLLIN, POLLOUT};
+use wasmos_abi::linux::{AF_INET, AF_INET6, AF_UNIX, EPOLLRDNORM, EPOLLWRNORM, POLLERR, POLLIN, POLLOUT};
 
 use crate::budget::MemoryBudget;
 use crate::event::WaitQueue;
 
 use super::SocketRecvOutcome;
 use super::addr::{GuestSockAddr, NetNamespace, NetworkConfig, normalize_dual_stack_target};
-use super::host_net::HostNet;
+use super::err_queue::ErrQueue;
+use super::host_net::{HostNet, IcmpError};
 use super::host_udp::{HostSockEnv, HostUdp};
+use super::ip_opts::IpOpts;
 use super::in_store::InStoreRegistry;
 use super::in_store_dgram::InStoreDgramQueue;
 use super::policy::{NetDirection, NetProto};
 use super::tasks::SocketTaskRegistry;
 
-/// Borrowed subsystem environment passed into [`DatagramSocket`] operations.
+/// Borrowed subsystem environment passed into [`DatagramSocket`] operations: the socket's IP
+/// options, and whether the OS has raw ICMP sockets, which read every ICMP error. A send to a
+/// port of the OS nobody has leaves the error it causes in `unreachable`.
 pub(super) struct DgramEnv<'a> {
     pub(super) in_store: &'a mut InStoreRegistry,
     pub(super) budget: &'a Arc<MemoryBudget>,
     pub(super) config: &'a NetworkConfig,
     pub(super) host_net: &'a dyn HostNet,
     pub(super) tasks: &'a SocketTaskRegistry,
+    pub(super) raw_wq: &'a WaitQueue,
+    pub(super) ip: IpOpts,
+    pub(super) raws: bool,
+    pub(super) unreachable: Option<IcmpError>,
 }
 
 impl DgramEnv<'_> {
     fn host(&self) -> HostSockEnv<'_> {
-        HostSockEnv { host_net: self.host_net, tasks: self.tasks, budget: self.budget }
+        HostSockEnv { host_net: self.host_net, tasks: self.tasks, budget: self.budget, raw_wq: self.raw_wq }
+    }
+
+    /// What a host socket of the family of `v6` is given: its time to live, and whether it
+    /// keeps its ICMP errors, which a connected socket is told of as well.
+    fn host_opts(&self, v6: bool, connected: bool) -> (u8, bool) {
+        (self.ip.ttl(v6), self.ip.wants_errors() || self.raws || connected)
     }
 
     fn allows(&self, direction: NetDirection, addr: SocketAddr) -> bool {
@@ -61,14 +75,16 @@ pub(super) struct DatagramSocket {
     loopback_rx: Arc<Mutex<InStoreDgramQueue>>,
     host_udp: Option<HostUdp>,
     peer: Option<GuestSockAddr>,
+    errors: ErrQueue,
 }
 
 impl DatagramSocket {
-    pub(super) fn new(wq: WaitQueue) -> Self {
+    pub(super) fn new(wq: WaitQueue, budget: &Arc<MemoryBudget>) -> Self {
         Self {
             loopback_rx: InStoreDgramQueue::new_shared(wq),
             host_udp: None,
             peer: None,
+            errors: ErrQueue::new(budget),
         }
     }
 
@@ -76,12 +92,31 @@ impl DatagramSocket {
         self.host_udp.is_some()
     }
 
+    pub(super) const fn host_udp(&self) -> Option<&HostUdp> {
+        self.host_udp.as_ref()
+    }
+
+    pub(super) const fn errors(&self) -> &ErrQueue {
+        &self.errors
+    }
+
+    /// Gives the host socket, if there is one, the time to live and the watch of `ip`.
+    pub(super) fn sync_host(&mut self, ip: &IpOpts, raws: bool) -> Result<(), Errno> {
+        match &mut self.host_udp {
+            Some(hu) => {
+                let v6 = hu.local_addr.is_ipv6();
+                hu.sync(ip.ttl(v6), ip.wants_errors() || raws || self.peer.is_some())
+            }
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn new_unix_pair(
-        id_a: u64,
-        id_b: u64,
+        (id_a, id_b): (u64, u64),
         wq_a: WaitQueue,
         wq_b: WaitQueue,
         in_store: &mut InStoreRegistry,
+        budget: &Arc<MemoryBudget>,
     ) -> ((GuestSockAddr, Self), (GuestSockAddr, Self)) {
         let addr_a = GuestSockAddr::UnixAbstract(format!("socketpair:{id_a}").into_bytes());
         let addr_b = GuestSockAddr::UnixAbstract(format!("socketpair:{id_b}").into_bytes());
@@ -93,11 +128,13 @@ impl DatagramSocket {
             loopback_rx: qa,
             host_udp: None,
             peer: Some(addr_b.clone()),
+            errors: ErrQueue::new(budget),
         };
         let db = Self {
             loopback_rx: qb,
             host_udp: None,
             peer: Some(addr_a.clone()),
+            errors: ErrQueue::new(budget),
         };
         ((addr_a, da), (addr_b, db))
     }
@@ -173,6 +210,7 @@ impl DatagramSocket {
                 self.host_udp = Some(HostUdp::bind_new(&env.host(), at, false, wq.clone())?);
             }
         }
+        self.sync_host(&env.ip, env.raws)?;
         env.in_store
             .register_inet_udp(sa.port(), Arc::clone(&self.loopback_rx));
         Ok(GuestSockAddr::Inet(sa))
@@ -189,6 +227,7 @@ impl DatagramSocket {
             let hu = HostUdp::bind_new(&env.host(), sa, false, wq.clone())?;
             sa.set_port(hu.local_addr.port());
             self.host_udp = Some(hu);
+            self.sync_host(&env.ip, env.raws)?;
         } else {
             sa.set_port(env.in_store.alloc_ephemeral_port());
         }
@@ -231,6 +270,10 @@ impl DatagramSocket {
         let target = dest_opt
             .or_else(|| self.peer.clone())
             .ok_or(Errno::Edestaddrreq)?;
+        // An error that came back for an earlier datagram fails this send, as on Linux.
+        if let Some(errno) = self.errors.take_pending() {
+            return Err(errno);
+        }
         // Where the datagram goes is settled, and the policy asked, before the socket is
         // given an address: a refused destination costs the host nothing.
         let route = match &target {
@@ -260,9 +303,15 @@ impl DatagramSocket {
                 .in_store
                 .send_unix_dgram(env.budget, &target, sender, data, rights_ofds),
             Route::Own(sa) => {
-                let _ = env
-                    .in_store
-                    .send_loopback_udp(env.budget, sa, sender, data)?;
+                if !env.in_store.send_loopback_udp(env.budget, sa, sender, data)? {
+                    // Nobody has the port: the OS says so, as Linux does even to itself.
+                    let from = match sa.ip() {
+                        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                        ip => ip,
+                    };
+                    env.unreachable = Some(IcmpError::port_unreachable(from, sa, data));
+                }
                 Ok(Some(data.len()))
             }
             Route::Host(sa) => {
@@ -271,7 +320,8 @@ impl DatagramSocket {
                     (Some(link), Some(GuestSockAddr::Inet(bound))) => Some(link.at(bound.port())),
                     _ => None,
                 };
-                HostUdp::send_or_lazy_bind(&mut self.host_udp, &env.host(), data, (from, sa), wq)
+                let opts = env.host_opts(sa.is_ipv6(), self.peer.is_some());
+                HostUdp::send_or_lazy_bind(&mut self.host_udp, &env.host(), data, (from, sa), wq, opts)
             }
         }
     }
@@ -282,6 +332,9 @@ impl DatagramSocket {
         peek: bool,
         admit: &dyn Fn(SocketAddr) -> bool,
     ) -> Result<SocketRecvOutcome, Errno> {
+        if let Some(errno) = self.errors.take_pending() {
+            return Err(errno);
+        }
         if let Some(pkt) = InStoreDgramQueue::try_recv(&self.loopback_rx, max_len, peek) {
             return Ok(Some(pkt));
         }
@@ -305,11 +358,17 @@ impl DatagramSocket {
     }
 
     pub(super) fn take_so_error(&self) -> i32 {
-        self.host_udp.as_ref().map_or(0, HostUdp::take_so_error)
+        match self.errors.take_pending() {
+            Some(errno) => errno as i32,
+            None => self.host_udp.as_ref().map_or(0, HostUdp::take_so_error),
+        }
     }
 
     pub(super) fn poll_events(&self, admit: &dyn Fn(SocketAddr) -> bool) -> u32 {
         let mut ev = POLLOUT | EPOLLWRNORM;
+        if self.errors.any() {
+            ev |= POLLERR;
+        }
         if InStoreDgramQueue::has_packets(&self.loopback_rx)
             || self.host_udp.as_ref().is_some_and(|hu| hu.has_readable_packet(admit))
         {

@@ -34,18 +34,44 @@ pub type ConnectTcpFuture = HostFuture<'static, Result<Arc<dyn HostTcpStream>, E
 /// A connection a host listener accepted, and the address of its peer.
 pub type AcceptedTcp = (Arc<dyn HostTcpStream>, SocketAddr);
 
-/// The directions of a host socket a wait is for.
+/// The directions of a host socket a wait is for. `error` is a datagram socket's: an ICMP
+/// error waits to be taken (`try_recv_error`), whatever else it holds. A socket reports a
+/// failure as `HostReady::error` whatever the interest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostInterest {
     pub read: bool,
     pub write: bool,
+    pub error: bool,
 }
 
 impl HostInterest {
-    pub const READ: Self = Self { read: true, write: false };
-    pub const WRITE: Self = Self { read: false, write: true };
-    pub const BOTH: Self = Self { read: true, write: true };
+    pub const READ: Self = Self { read: true, write: false, error: false };
+    pub const WRITE: Self = Self { read: false, write: true, error: false };
+    pub const BOTH: Self = Self { read: true, write: true, error: false };
+    pub const ERROR: Self = Self { read: false, write: false, error: true };
 }
+
+/// An ICMP error that came back about a datagram a host socket sent (`docs/arch.md` §12.6):
+/// a router that did not pass it on, or the destination that did not take it. `kind` and
+/// `code` are those of the message, ICMPv6 ones when the datagram was IPv6, and `info` the
+/// word after its checksum (the next hop's MTU of "fragmentation needed").
+///
+/// What the error says of the datagram it is about: where it was going (port 0 for an echo
+/// request), an echo request's sequence number (0 for UDP), and as much of its payload, behind
+/// the UDP or echo header, as the error quotes and [`MAX_QUOTED`] keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcmpError {
+    pub from: IpAddr,
+    pub kind: u8,
+    pub code: u8,
+    pub info: u32,
+    pub to: SocketAddr,
+    pub seq: u16,
+    pub payload: Vec<u8>,
+}
+
+/// The most of a datagram's payload an [`IcmpError`] keeps.
+pub const MAX_QUOTED: usize = 512;
 
 /// What a host socket is ready for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -138,6 +164,20 @@ pub trait HostUdpSocket: Send + Sync {
     /// The socket's pending error, cleared by reading it (`SO_ERROR`).
     fn take_error(&self) -> Option<Errno>;
 
+    /// The time to live, or IPv6 hop limit, of what the socket sends from now on.
+    fn set_ttl(&self, ttl: u8) -> Result<(), Errno>;
+
+    /// From now on, keeps the ICMP errors about what the socket sends for
+    /// [`try_recv_error`](Self::try_recv_error), and reports them nowhere else: not as the
+    /// socket's pending error, nor as the failure of a later send or read. Until then they are
+    /// what the host makes of them.
+    fn watch_errors(&self) -> Result<(), Errno>;
+
+    /// Takes the next ICMP error about what the socket sent, of those kept since
+    /// [`watch_errors`](Self::watch_errors), without waiting; [`Errno::Eagain`] when there is
+    /// none. It is ready for `HostInterest::error` while one waits.
+    fn try_recv_error(&self) -> Result<IcmpError, Errno>;
+
     /// Resolves when the socket is ready in a direction of `interest`, or has failed.
     fn ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>>;
 }
@@ -152,7 +192,7 @@ pub struct EchoReply {
 }
 
 /// An ICMP echo socket of the host: it sends echo requests and takes back the replies to them,
-/// and nothing else. Which identifier the requests carry is the socket's business, so a
+/// and the errors about them, and nothing else. Which identifier the requests carry is the socket's business, so a
 /// reply comes with its sequence number only; the kernel puts the guest's identifier back.
 pub trait HostEchoSocket: Send + Sync {
     /// Sends an echo request with `seq` and `payload` to `to` without waiting, and returns the
@@ -166,6 +206,15 @@ pub trait HostEchoSocket: Send + Sync {
 
     /// The socket's pending error, cleared by reading it (`SO_ERROR`).
     fn take_error(&self) -> Option<Errno>;
+
+    /// The time to live, or IPv6 hop limit, of the requests the socket sends from now on.
+    fn set_ttl(&self, ttl: u8) -> Result<(), Errno>;
+
+    /// Takes the next ICMP error about a request of this socket without waiting;
+    /// [`Errno::Eagain`] when there is none. An echo socket keeps its errors from the start,
+    /// as a UDP socket does after `watch_errors`, and is ready for `HostInterest::error` while
+    /// one waits.
+    fn try_recv_error(&self) -> Result<IcmpError, Errno>;
 
     /// Resolves when the socket is ready in a direction of `interest`, or has failed.
     fn ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>>;

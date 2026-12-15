@@ -14,10 +14,11 @@ use wasmos_abi::Errno;
 use wasmos_kernel::budget::MemoryBudget;
 use wasmos_kernel::net::{
     ConnectTcpFuture, HostEchoSocket, HostFuture, HostInterest, HostNet, HostReady, HostTcpListener, HostTcpStream,
-    HostUdpSocket,
+    HostUdpSocket, IcmpError,
 };
 
 use super::echo::VEchoSocket;
+use super::icmp;
 use super::listener::VListener;
 use super::switch::Switch;
 use super::udp::VUdpSocket;
@@ -104,7 +105,7 @@ impl HostNet for Port {
         match self.switch.subnet().inside(at.ip()) {
             Some(own) if own == self.addr => {
                 let core = self.switch.add_udp(SocketAddrV4::new(own, at.port()), &self.budget)?;
-                Ok(Arc::new(VUdpSocket::new(core, Arc::clone(&self.switch), Arc::clone(&self.dns))))
+                Ok(Arc::new(VUdpSocket::new(core, Arc::clone(&self.switch), Arc::clone(&self.dns), &self.budget)))
             }
             Some(_) => Err(Errno::Eaddrnotavail),
             None => {
@@ -210,6 +211,18 @@ impl HostUdpSocket for PublishedUdp {
 
     fn take_error(&self) -> Option<Errno> {
         self.inner.take_error()
+    }
+
+    fn set_ttl(&self, ttl: u8) -> Result<(), Errno> {
+        self.inner.set_ttl(ttl)
+    }
+
+    fn watch_errors(&self) -> Result<(), Errno> {
+        self.inner.watch_errors()
+    }
+
+    fn try_recv_error(&self) -> Result<IcmpError, Errno> {
+        icmp::from_outside(self.switch.subnet(), || self.inner.try_recv_error())
     }
 
     fn ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>> {

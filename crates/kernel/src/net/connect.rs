@@ -214,12 +214,13 @@ impl NetSubsystem {
         };
 
         if let Some(SocketEntry { state: SocketState::Echo(e), .. }) = self.sockets.get_mut(&sock_id) {
-            let env = HostSockEnv { host_net: self.host_net.as_ref(), tasks: &self.tasks, budget: &self.budget };
+            let env = HostSockEnv { host_net: self.host_net.as_ref(), tasks: &self.tasks, budget: &self.budget, raw_wq: &self.raw_wq };
             e.connect(target, &self.config, &env)?;
             return Ok(ConnectStep::Connected);
         }
 
         if sock_type == SOCK_DGRAM {
+            let raws = self.raw_icmp > 0;
             let s = self.sockets.get_mut(&sock_id).ok_or(Errno::Ebadf)?;
             if let SocketState::Datagram(dg) = &mut s.state {
                 let env = DgramEnv {
@@ -228,6 +229,10 @@ impl NetSubsystem {
                     config: &self.config,
                     host_net: self.host_net.as_ref(),
                     tasks: &self.tasks,
+                    raw_wq: &self.raw_wq,
+                    ip: s.ip,
+                    raws,
+                    unreachable: None,
                 };
                 dg.connect(target.clone(), ipv6_v6only, &env)?;
                 return Ok(ConnectStep::Connected);

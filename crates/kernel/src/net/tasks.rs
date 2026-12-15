@@ -25,6 +25,8 @@ use crate::fault::FaultLatch;
 pub(super) const ARM_READ: u8 = 1 << 0;
 /// Interest bit requesting host write readiness notification (only when send buffer was full).
 pub(super) const ARM_WRITE: u8 = 1 << 1;
+/// Interest bit requesting notification of an ICMP error a host datagram socket kept.
+pub(super) const ARM_ERROR: u8 = 1 << 2;
 
 /// Lock-free demand-driven interest mask shared between a host socket and its notifier task.
 #[derive(Default)]

@@ -23,6 +23,7 @@
 
 mod dns;
 mod echo;
+mod icmp;
 mod ingress;
 mod listener;
 mod pipe;

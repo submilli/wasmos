@@ -8,6 +8,9 @@ pub use self::ipc::*;
 #[path = "linux_memfd.rs"]
 mod memfd;
 pub use self::memfd::*;
+#[path = "linux_ip.rs"]
+mod ip;
+pub use self::ip::*;
 
 // Open / fcntl flags (`asm-generic/fcntl.h`)
 pub const O_RDONLY: i32 = 0o0;
@@ -341,12 +344,6 @@ pub const SHUT_WR: i32 = 1;
 pub const SHUT_RDWR: i32 = 2;
 
 pub const SOL_SOCKET: i32 = 1;
-pub const IPPROTO_IP: i32 = 0;
-pub const IPPROTO_ICMP: i32 = 1;
-pub const IPPROTO_TCP: i32 = 6;
-pub const IPPROTO_UDP: i32 = 17;
-pub const IPPROTO_IPV6: i32 = 41;
-pub const IPPROTO_ICMPV6: i32 = 58;
 
 pub const SO_REUSEADDR: i32 = 2;
 pub const SO_TYPE: i32 = 3;
@@ -363,13 +360,13 @@ pub const SO_DOMAIN: i32 = 39;
 pub const TCP_NODELAY: i32 = 1;
 pub const TCP_FASTOPEN: i32 = 23;
 pub const TCP_FASTOPEN_CONNECT: i32 = 30;
-pub const IPV6_V6ONLY: i32 = 26;
 
 pub const MSG_PEEK: i32 = 0x0002;
 pub const MSG_CTRUNC: i32 = 0x0008;
 pub const MSG_TRUNC: i32 = 0x0020;
 pub const MSG_DONTWAIT: i32 = 0x0040;
 pub const MSG_WAITALL: i32 = 0x0100;
+pub const MSG_ERRQUEUE: i32 = 0x2000;
 pub const MSG_NOSIGNAL: i32 = 0x4000;
 pub const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
 

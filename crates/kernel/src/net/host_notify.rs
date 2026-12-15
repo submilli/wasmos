@@ -22,7 +22,7 @@ use super::accept_queue::{AcceptQueue, PendingAccept};
 use super::host_net::{
     HostEchoSocket, HostFuture, HostInterest, HostReady, HostTcpListener, HostTcpStream, HostUdpSocket,
 };
-use super::tasks::{ARM_READ, ARM_WRITE, NotifierArm, SocketTaskHandle, SocketTaskRegistry};
+use super::tasks::{ARM_ERROR, ARM_READ, ARM_WRITE, NotifierArm, SocketTaskHandle, SocketTaskRegistry};
 
 /// What every host socket an OS holds is charged to its memory budget: the kernel's own
 /// state for it and the task that waits on it. The socket's buffers are the host kernel's.
@@ -74,6 +74,7 @@ pub(super) fn spawn_tcp_notifier(
                 let interest = HostInterest {
                     read: (mask & ARM_READ) != 0,
                     write: (mask & ARM_WRITE) != 0,
+                    error: false,
                 };
                 if !interest.read && !interest.write {
                     arm_fut.await;
@@ -116,10 +117,26 @@ impl DgramReady for dyn HostEchoSocket {
     }
 }
 
+/// What a datagram socket's readiness reports: as [`map_ready`], but an error is an ICMP error
+/// the socket kept, `POLLERR` alone, and ends the wait for every direction.
+fn map_dgram_ready(mask: u8, r: HostReady) -> (u8, u32) {
+    let (disarm, bits) = map_ready(mask, HostReady { error: false, ..r });
+    if r.error { (mask, (bits & !(POLLHUP | POLLERR)) | POLLERR) } else { (disarm, bits) }
+}
+
+/// Who else a datagram socket's readiness wakes: the raw ICMP sockets of the OS, which read
+/// what the socket's errors (and an echo socket's replies) are. `forward` are the poll bits
+/// that wake them.
+pub(super) struct AlsoWake {
+    pub(super) wq: WaitQueue,
+    pub(super) forward: u32,
+}
+
 pub(super) fn spawn_dgram_notifier<S: DgramReady + ?Sized + 'static>(
     sock: Arc<S>,
     arm: Arc<NotifierArm>,
     wq: WaitQueue,
+    also: Option<AlsoWake>,
     tasks: &SocketTaskRegistry,
 ) -> Result<SocketTaskHandle, Errno> {
     tasks
@@ -133,8 +150,9 @@ pub(super) fn spawn_dgram_notifier<S: DgramReady + ?Sized + 'static>(
                 let interest = HostInterest {
                     read: (mask & ARM_READ) != 0,
                     write: (mask & ARM_WRITE) != 0,
+                    error: (mask & ARM_ERROR) != 0,
                 };
-                if !interest.read && !interest.write {
+                if !interest.read && !interest.write && !interest.error {
                     arm_fut.await;
                     continue;
                 }
@@ -143,10 +161,13 @@ pub(super) fn spawn_dgram_notifier<S: DgramReady + ?Sized + 'static>(
                     () = arm_fut => continue,
                     res = sock.wait_ready(interest) => {
                         let Ok(r) = res else { break };
-                        let (disarm, bits) = map_ready(mask, r);
+                        let (disarm, bits) = map_dgram_ready(mask, r);
                         arm.disarm(disarm);
                         if bits != 0 {
                             wq.notify(bits);
+                        }
+                        if let Some(also) = also.as_ref().filter(|a| (bits & a.forward) != 0) {
+                            also.wq.notify(POLLIN | EPOLLRDNORM);
                         }
                     }
                 }
@@ -204,5 +225,16 @@ mod tests {
 
         let failed = HostReady { error: true, ..HostReady::default() };
         assert_eq!(map_ready(ARM_READ, failed), (ARM_READ, POLLERR | POLLHUP));
+    }
+
+    #[test]
+    fn a_datagram_sockets_error_is_pollerr_and_ends_every_wait() {
+        let kept = HostReady { error: true, ..HostReady::default() };
+        assert_eq!(map_dgram_ready(ARM_ERROR, kept), (ARM_ERROR, POLLERR));
+        assert_eq!(map_dgram_ready(ARM_READ | ARM_ERROR, kept), (ARM_READ | ARM_ERROR, POLLERR));
+        let both = HostReady { readable: true, error: true, ..HostReady::default() };
+        assert_eq!(map_dgram_ready(ARM_READ, both), (ARM_READ, POLLIN | EPOLLRDNORM | POLLERR));
+        let readable = HostReady { readable: true, ..HostReady::default() };
+        assert_eq!(map_dgram_ready(ARM_ERROR, readable), (ARM_ERROR, 0));
     }
 }

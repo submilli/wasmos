@@ -16,6 +16,7 @@
 #[cfg(unix)]
 mod echo;
 mod errno;
+mod icmp_err;
 mod local;
 mod tcp;
 mod udp;
@@ -99,6 +100,8 @@ impl HostNet for TokioHostNet {
     }
 }
 
+#[cfg(all(test, unix))]
+mod icmp_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

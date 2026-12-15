@@ -5,10 +5,13 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "net_errqueue.rs"]
+mod errqueue;
+
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
     AF_INET, EPOLLRDHUP, EPOLLRDNORM, EPOLLWRNORM, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT,
-    MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, POLLIN, POLLOUT, SCM_RIGHTS, SOL_SOCKET,
+    MSG_ERRQUEUE, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, POLLIN, POLLOUT, SCM_RIGHTS, SOL_SOCKET,
 };
 use wasmos_abi::wire::{CMsgHdr, IoVec, MMsgHdr, MsgHdr};
 
@@ -363,6 +366,9 @@ pub fn sys_recvmsg(ctx: &mut SyscallCtx<'_>, fd: i32, msg_ptr: u64, flags: i32) 
         Ok(v) => v,
         Err(e) => return SyscallOutcome::err(e),
     };
+    if (flags & MSG_ERRQUEUE) != 0 {
+        return errqueue::recv_errqueue(ctx, fd, msg_ptr, &hdr, &iovs, flags);
+    }
 
     let (sock_id, sock_nb, sock_family) = match lookup_sock_and_family(ctx.kernel, fd) {
         Ok(v) => v,

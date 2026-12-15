@@ -13,12 +13,16 @@
 //! - **Replies** are read as Linux gives them: the ICMP message, behind an IPv4 header on a raw
 //!   IPv4 socket, from the address that answered, at port 0.
 //! - **Where a request goes.** An echo to the OS itself (loopback, the unspecified address,
-//!   its address on a network) is answered here, from a queue of at most
-//!   [`MAX_LOCAL_REPLIES`], each charged to the OS. Any other destination is outside the OS: one
-//!   on its network, which membership grants, or one the policy allows for
+//!   its address on a network) is answered by the OS ([`Sent::Here`]). Any other destination is
+//!   outside the OS: one on its network, which membership grants, or one the policy allows for
 //!   [`NetProto::Icmp`], asked before anything else and refused with `EACCES`. The host's
 //!   [`HostEchoSocket`] is opened when the first request leaves, charged as every host socket
 //!   is, and the host's socket buffers bound the replies it holds.
+//! - **What a socket queues** is ICMP messages the OS received: its own replies from the OS,
+//!   and on a raw socket every ICMP message of its family the OS received, as on Linux: replies
+//!   to other sockets and errors about what any socket sent (`icmp_route.rs`). The queue holds
+//!   at most [`MAX_LOCAL_REPLIES`], each charged to the OS.
+//! - **Errors** about a datagram socket's requests are kept as Linux keeps them (`err_queue.rs`).
 
 #![forbid(unsafe_code)]
 
@@ -28,21 +32,23 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    AF_INET, AF_INET6, EPOLLRDNORM, EPOLLWRNORM, IPPROTO_ICMP, IPPROTO_ICMPV6, POLLIN, POLLOUT, SOCK_DGRAM,
-    SOCK_RAW,
+    AF_INET, AF_INET6, EPOLLRDNORM, EPOLLWRNORM, IPPROTO_ICMP, IPPROTO_ICMPV6, POLLERR, POLLIN, POLLOUT,
+    SOCK_DGRAM, SOCK_RAW,
 };
 
-use crate::budget::BudgetGuard;
+use crate::budget::{BudgetGuard, MemoryBudget};
 use crate::event::WaitQueue;
 
 use super::SocketRecvOutcome;
 use super::addr::{GuestSockAddr, NetNamespace, NetworkConfig};
+use super::err_queue::ErrQueue;
 use super::host_net::HostEchoSocket;
 use super::host_notify::spawn_dgram_notifier;
 use super::host_udp::HostSockEnv;
 use super::icmp::{ECHO_HEADER, Echo, EchoKind, MAX_ECHO_MESSAGE, with_ipv4_header};
+use super::ip_opts::{DEFAULT_TTL, IpOpts};
 use super::policy::{NetDirection, NetProto};
-use super::tasks::{ARM_READ, ARM_WRITE, NotifierArm, SocketTaskHandle};
+use super::tasks::{ARM_ERROR, ARM_READ, ARM_WRITE, NotifierArm, SocketTaskHandle};
 
 /// Most replies from inside the OS a socket holds unread; one more is lost.
 pub(super) const MAX_LOCAL_REPLIES: usize = 64;
@@ -71,18 +77,34 @@ pub(super) fn echo_kind(domain: u16, base_type: i32, protocol: i32) -> Result<Op
     }
 }
 
-/// What an echo socket is served with: the host's sockets and the OS's network.
+/// What an echo socket is served with: the host's sockets, the OS's network, and the
+/// socket's IP options.
 pub(super) struct EchoEnv<'a> {
     pub(super) host: HostSockEnv<'a>,
     pub(super) config: &'a NetworkConfig,
+    pub(super) ip: IpOpts,
 }
 
-/// A reply the OS gave itself.
-struct LocalReply {
+/// An echo request the OS answers itself: the reply, which the subsystem delivers to the
+/// socket and to the OS's raw sockets.
+pub(super) struct LocalEcho {
+    pub(super) from: IpAddr,
+    pub(super) ident: u16,
+    pub(super) seq: u16,
+    pub(super) payload: Vec<u8>,
+}
+
+/// What became of a request: sent out, or not yet for want of room (`None`), or answered by
+/// the OS.
+pub(super) enum Sent {
+    Out(Option<usize>),
+    Here(usize, LocalEcho),
+}
+
+/// An ICMP message queued for the guest, without the IP header a raw IPv4 socket reads.
+struct Inbound {
     from: IpAddr,
-    ident: u16,
-    seq: u16,
-    payload: Vec<u8>,
+    msg: Vec<u8>,
     _charge: BudgetGuard,
 }
 
@@ -90,6 +112,8 @@ struct LocalReply {
 struct HostEcho {
     sock: Arc<dyn HostEchoSocket>,
     arm: Arc<NotifierArm>,
+    /// The time to live the host socket was given.
+    ttl: u8,
     _task: SocketTaskHandle,
     _charge: BudgetGuard,
 }
@@ -104,7 +128,8 @@ pub(super) struct EchoSocket {
     /// The identifier of the last request a raw socket sent outside the OS.
     last_ident: u16,
     peer: Option<IpAddr>,
-    local: Mutex<VecDeque<LocalReply>>,
+    inbox: Mutex<VecDeque<Inbound>>,
+    errors: ErrQueue,
     host: Option<HostEcho>,
 }
 
@@ -113,7 +138,7 @@ fn unspecified(v6: bool) -> IpAddr {
 }
 
 impl EchoSocket {
-    pub(super) fn new(id: u64, v6: bool, raw: bool) -> Self {
+    pub(super) fn new(id: u64, v6: bool, raw: bool, budget: &Arc<MemoryBudget>) -> Self {
         let span = u64::from(u16::MAX).saturating_sub(AUTO_IDENT_FIRST);
         let auto = id.checked_rem(span).unwrap_or(0).saturating_add(AUTO_IDENT_FIRST);
         Self {
@@ -123,17 +148,47 @@ impl EchoSocket {
             ident: None,
             last_ident: 0,
             peer: None,
-            local: Mutex::new(VecDeque::new()),
+            inbox: Mutex::new(VecDeque::new()),
+            errors: ErrQueue::new(budget),
             host: None,
         }
     }
 
-    fn local(&self) -> MutexGuard<'_, VecDeque<LocalReply>> {
-        self.local.lock().unwrap_or_else(PoisonError::into_inner)
+    fn inbox(&self) -> MutexGuard<'_, VecDeque<Inbound>> {
+        self.inbox.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) const fn has_host_socket(&self) -> bool {
         self.host.is_some()
+    }
+
+    pub(super) const fn is_raw(&self) -> bool {
+        self.raw
+    }
+
+    pub(super) const fn is_v6(&self) -> bool {
+        self.v6
+    }
+
+    pub(super) const fn errors(&self) -> &ErrQueue {
+        &self.errors
+    }
+
+    pub(super) fn host_sock(&self) -> Option<&Arc<dyn HostEchoSocket>> {
+        self.host.as_ref().map(|h| &h.sock)
+    }
+
+    /// Gives the host socket, if there is one, the time to live of `ip`.
+    pub(super) fn apply_ip(&mut self, ip: &IpOpts) -> Result<(), Errno> {
+        let ttl = ip.ttl(self.v6);
+        match &mut self.host {
+            Some(host) if host.ttl != ttl => {
+                host.sock.set_ttl(ttl)?;
+                host.ttl = ttl;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The address of a request or `bind`, of the socket's own family. An IPv4-mapped
@@ -185,7 +240,7 @@ impl EchoSocket {
         self.peer
     }
 
-    /// Sends one echo request: `Ok(None)` when the host has no room for it now.
+    /// Sends one echo request.
     pub(super) fn send(
         &mut self,
         data: &[u8],
@@ -193,7 +248,10 @@ impl EchoSocket {
         bound: &mut Option<GuestSockAddr>,
         wq: &WaitQueue,
         env: &EchoEnv<'_>,
-    ) -> Result<Option<usize>, Errno> {
+    ) -> Result<Sent, Errno> {
+        if let Some(errno) = self.errors.take_pending() {
+            return Err(errno);
+        }
         let to = match dest {
             Some(addr) => self.inet(addr)?,
             None => self.peer.ok_or(Errno::Edestaddrreq)?,
@@ -217,76 +275,85 @@ impl EchoSocket {
             ident
         };
         if stays {
-            self.answer_locally(to, ident, request.seq, request.payload, wq, env)?;
-            return Ok(Some(data.len()));
+            // Linux answers an echo to "this machine" from loopback.
+            let from = match to {
+                IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                other => other,
+            };
+            let reply = LocalEcho { from, ident, seq: request.seq, payload: request.payload.to_vec() };
+            return Ok(Sent::Here(data.len(), reply));
         }
-        let host = self.host_socket(wq, &env.host)?;
+        let host = self.host_socket(wq, env)?;
         match host.sock.try_send_echo(to, request.seq, request.payload) {
             Ok(_) => {
                 self.last_ident = ident;
-                Ok(Some(data.len()))
+                Ok(Sent::Out(Some(data.len())))
             }
             // The sender sleeps on `POLLOUT`: the notifier wakes it when the host has room.
             Err(Errno::Eagain) => {
                 host.arm.arm(ARM_WRITE);
-                Ok(None)
+                Ok(Sent::Out(None))
             }
             Err(e) => Err(e),
         }
     }
 
-    /// Queues the OS's own reply. One the queue has no room for is lost, as a full receive
-    /// buffer loses it; one the budget has no room for is `ENOBUFS`.
-    fn answer_locally(&self, to: IpAddr, ident: u16, seq: u16, payload: &[u8], wq: &WaitQueue, env: &EchoEnv<'_>) -> Result<(), Errno> {
-        // Linux answers an echo to "this machine" from loopback.
-        let from = match to {
-            IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-            other => other,
-        };
-        let cost = u64::try_from(payload.len().saturating_add(LOCAL_REPLY_OVERHEAD)).unwrap_or(u64::MAX);
-        let mut local = self.local();
-        if local.len() >= MAX_LOCAL_REPLIES {
+    /// Queues an ICMP message from `from` for the guest, charged to `budget` until it is read.
+    /// One the queue has no room for is lost, as a full receive buffer loses it; one the budget
+    /// has no room for is `ENOBUFS`.
+    pub(super) fn deliver(&self, from: IpAddr, msg: Vec<u8>, budget: &Arc<MemoryBudget>) -> Result<(), Errno> {
+        let cost = u64::try_from(msg.len().saturating_add(LOCAL_REPLY_OVERHEAD)).unwrap_or(u64::MAX);
+        let mut inbox = self.inbox();
+        if inbox.len() >= MAX_LOCAL_REPLIES {
             return Ok(());
         }
-        let charge = env.host.budget.try_reserve(cost).map_err(|_| Errno::Enobufs)?;
-        local.push_back(LocalReply { from, ident, seq, payload: payload.to_vec(), _charge: charge });
-        drop(local);
-        wq.notify(POLLIN | EPOLLRDNORM);
+        let charge = budget.try_reserve(cost).map_err(|_| Errno::Enobufs)?;
+        inbox.push_back(Inbound { from, msg, _charge: charge });
         Ok(())
     }
 
-    /// The host's echo socket, opened the first time a request leaves the OS.
-    fn host_socket(&mut self, wq: &WaitQueue, env: &HostSockEnv<'_>) -> Result<&HostEcho, Errno> {
+    /// The host's echo socket, opened the first time a request leaves the OS with the time to
+    /// live of the socket's options. Its replies and errors wake the OS's raw sockets.
+    fn host_socket(&mut self, wq: &WaitQueue, env: &EchoEnv<'_>) -> Result<&HostEcho, Errno> {
         if self.host.is_none() {
-            let charge = env.charge()?;
-            let sock = env.host_net.open_echo(self.v6)?;
+            let host = &env.host;
+            let charge = host.charge()?;
+            let sock = host.host_net.open_echo(self.v6)?;
+            let ttl = env.ip.ttl(self.v6);
+            if ttl != DEFAULT_TTL {
+                sock.set_ttl(ttl)?;
+            }
             let arm = Arc::new(NotifierArm::new(0));
-            let task = spawn_dgram_notifier(Arc::clone(&sock), Arc::clone(&arm), wq.clone(), env.tasks)?;
-            self.host = Some(HostEcho { sock, arm, _task: task, _charge: charge });
+            let also = if self.raw { None } else { host.also_wake(POLLIN | POLLERR) };
+            let task = spawn_dgram_notifier(Arc::clone(&sock), Arc::clone(&arm), wq.clone(), also, host.tasks)?;
+            self.host = Some(HostEcho { sock, arm, ttl, _task: task, _charge: charge });
         }
         self.host.as_ref().ok_or(Errno::Eio)
     }
 
-    /// The next reply, as the guest reads it. `own` is the OS's address on its network, the
-    /// destination a raw IPv4 socket's header shows for a reply from outside.
+    /// The next message, as the guest reads it. `own` is the OS's address on its network, the
+    /// destination a raw IPv4 socket's header shows for a message from outside.
     pub(super) fn try_recv(&self, max_len: usize, peek: bool, own: Option<Ipv4Addr>) -> Result<SocketRecvOutcome, Errno> {
-        let mut local = self.local();
-        if let Some(reply) = local.front() {
-            let (msg, from) = (self.message(reply.from, reply.ident, reply.seq, &reply.payload, own), reply.from);
+        if let Some(errno) = self.errors.take_pending() {
+            return Err(errno);
+        }
+        let mut inbox = self.inbox();
+        if let Some(head) = inbox.front() {
+            let (msg, from) = (self.framed(head.from, head.msg.clone(), own), head.from);
             if !peek {
-                local.pop_front();
+                inbox.pop_front();
             }
             return Ok(Some(cut(msg, reply_source(from), max_len)));
         }
-        drop(local);
+        drop(inbox);
         let Some(host) = &self.host else { return Ok(None) };
         let mut buf = vec![0_u8; MAX_PAYLOAD];
         match host.sock.try_recv_echo(&mut buf, peek) {
             Ok(reply) => {
                 buf.truncate(reply.len);
-                let msg = self.message(reply.from, self.host_ident(), reply.seq, &buf, own);
-                Ok(Some(cut(msg, reply_source(reply.from), max_len)))
+                let msg = self.reply(self.host_ident(), reply.seq, &buf);
+                Ok(Some(cut(self.framed(reply.from, msg, own), reply_source(reply.from), max_len)))
             }
             Err(Errno::Eagain) => {
                 host.arm.arm(ARM_READ);
@@ -296,13 +363,29 @@ impl EchoSocket {
         }
     }
 
-    /// The identifier replies from outside the OS come back with.
-    fn host_ident(&self) -> u16 {
+    /// Takes the next reply of the host socket, for the OS's raw sockets to read as well:
+    /// who sent it, its sequence number and its payload.
+    pub(super) fn take_host_reply(&self) -> Option<(IpAddr, u16, Vec<u8>)> {
+        let host = self.host.as_ref()?;
+        let mut buf = vec![0_u8; MAX_PAYLOAD];
+        let reply = host.sock.try_recv_echo(&mut buf, false).ok()?;
+        buf.truncate(reply.len);
+        Some((reply.from, reply.seq, buf))
+    }
+
+    /// The identifier requests outside the OS went with, which their replies and errors come
+    /// back with.
+    pub(super) fn host_ident(&self) -> u16 {
         if self.raw { self.last_ident } else { self.ident.unwrap_or(self.auto_ident) }
     }
 
-    fn message(&self, from: IpAddr, ident: u16, seq: u16, payload: &[u8], own: Option<Ipv4Addr>) -> Vec<u8> {
-        let msg = Echo { kind: EchoKind::reply(self.v6), ident, seq, payload }.encode();
+    /// An echo reply of the socket's family.
+    pub(super) fn reply(&self, ident: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+        Echo { kind: EchoKind::reply(self.v6), ident, seq, payload }.encode()
+    }
+
+    /// `msg` as the socket reads it: behind an IPv4 header on a raw IPv4 socket.
+    fn framed(&self, from: IpAddr, msg: Vec<u8>, own: Option<Ipv4Addr>) -> Vec<u8> {
         match from {
             IpAddr::V4(src) if self.raw => {
                 let dst = if src.is_loopback() { src } else { own.unwrap_or(Ipv4Addr::UNSPECIFIED) };
@@ -313,9 +396,12 @@ impl EchoSocket {
     }
 
     pub(super) fn poll_events(&self) -> u32 {
-        let waiting = !self.local().is_empty()
+        let waiting = !self.inbox().is_empty()
             || self.host.as_ref().is_some_and(|h| h.sock.try_recv_echo(&mut [0_u8; 1], true) != Err(Errno::Eagain));
-        let ev = POLLOUT | EPOLLWRNORM;
+        let mut ev = POLLOUT | EPOLLWRNORM;
+        if self.errors.any() {
+            ev |= POLLERR;
+        }
         if waiting { ev | POLLIN | EPOLLRDNORM } else { ev }
     }
 
@@ -332,11 +418,23 @@ impl EchoSocket {
             if (mask & (POLLIN | EPOLLRDNORM)) != 0 || mask == 0 {
                 host.arm.arm(ARM_READ);
             }
+            host.arm.arm(ARM_ERROR);
+        }
+    }
+
+    /// Has the notifier report the next reply or error of the host socket, which a raw socket
+    /// of the OS waits for.
+    pub(super) fn arm_for_raw(&self) {
+        if let Some(host) = &self.host {
+            host.arm.arm(ARM_READ | ARM_ERROR);
         }
     }
 
     pub(super) fn take_so_error(&self) -> i32 {
-        self.host.as_ref().and_then(|h| h.sock.take_error()).map_or(0, |e| e as i32)
+        match self.errors.take_pending() {
+            Some(errno) => errno as i32,
+            None => self.host.as_ref().and_then(|h| h.sock.take_error()).map_or(0, |e| e as i32),
+        }
     }
 }
 

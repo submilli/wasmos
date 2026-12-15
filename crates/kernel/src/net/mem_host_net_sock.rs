@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
@@ -14,7 +14,7 @@ use wasmos_abi::Errno;
 
 use super::host_net::{
     AcceptedTcp, EchoReply, HostEchoSocket, HostFuture, HostInterest, HostReady, HostTcpListener, HostTcpStream,
-    HostUdpSocket,
+    HostUdpSocket, IcmpError,
 };
 use super::mem_host_net::MemHostNet;
 
@@ -248,7 +248,44 @@ pub(super) struct MemUdpSocket {
     pub(super) received: Mutex<VecDeque<(SocketAddr, Vec<u8>)>>,
     pub(super) arrived: Notify,
     pub(super) net: MemHostNet,
+    pub(super) icmp: MemIcmp,
     pub(super) _live: Live,
+}
+
+/// What a socket of the in-memory host keeps of ICMP: its time to live and its errors.
+pub(super) struct MemIcmp {
+    ttl: AtomicU8,
+    watching: AtomicBool,
+    errors: Mutex<VecDeque<IcmpError>>,
+}
+
+impl MemIcmp {
+    pub(super) fn new(watching: bool) -> Self {
+        Self { ttl: AtomicU8::new(64), watching: AtomicBool::new(watching), errors: Mutex::new(VecDeque::new()) }
+    }
+
+    fn ttl(&self) -> u8 {
+        self.ttl.load(Ordering::Acquire)
+    }
+
+    /// Keeps `err`, if the socket keeps errors. Whether it did.
+    fn keep(&self, err: Option<IcmpError>) -> bool {
+        match err {
+            Some(err) if self.watching.load(Ordering::Acquire) => {
+                lock(&self.errors).push_back(err);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn take(&self) -> Result<IcmpError, Errno> {
+        lock(&self.errors).pop_front().ok_or(Errno::Eagain)
+    }
+
+    fn waiting(&self) -> bool {
+        !lock(&self.errors).is_empty()
+    }
 }
 
 impl Drop for MemUdpSocket {
@@ -282,11 +319,28 @@ impl HostUdpSocket for MemUdpSocket {
             return Err(Errno::Eagain);
         }
         self.net.record_datagram(self.at, to, data);
+        if self.icmp.keep(self.net.error_for(to, self.icmp.ttl(), None, data)) {
+            self.arrived.notify_waiters();
+        }
         Ok(data.len())
     }
 
     fn take_error(&self) -> Option<Errno> {
         None
+    }
+
+    fn set_ttl(&self, ttl: u8) -> Result<(), Errno> {
+        self.icmp.ttl.store(ttl, Ordering::Release);
+        Ok(())
+    }
+
+    fn watch_errors(&self) -> Result<(), Errno> {
+        self.icmp.watching.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn try_recv_error(&self) -> Result<IcmpError, Errno> {
+        self.icmp.take()
     }
 
     fn ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>> {
@@ -296,8 +350,9 @@ impl HostUdpSocket for MemUdpSocket {
                 tokio::pin!(arrived);
                 arrived.as_mut().enable();
                 let readable = !lock(&self.received).is_empty();
-                if interest.write || (interest.read && readable) {
-                    return Ok(HostReady { readable, writable: true, ..HostReady::default() });
+                let error = self.icmp.waiting();
+                if interest.write || (interest.read && readable) || (interest.error && error) {
+                    return Ok(HostReady { readable, writable: true, error, ..HostReady::default() });
                 }
                 arrived.await;
             }
@@ -311,12 +366,13 @@ pub(super) struct MemEchoSocket {
     replies: Mutex<VecDeque<(IpAddr, u16, Vec<u8>)>>,
     arrived: Notify,
     net: MemHostNet,
+    icmp: MemIcmp,
     _live: Live,
 }
 
 impl MemEchoSocket {
     pub(super) fn new(net: MemHostNet, live: Live) -> Self {
-        Self { replies: Mutex::new(VecDeque::new()), arrived: Notify::new(), net, _live: live }
+        Self { replies: Mutex::new(VecDeque::new()), arrived: Notify::new(), net, icmp: MemIcmp::new(true), _live: live }
     }
 }
 
@@ -325,11 +381,23 @@ impl HostEchoSocket for MemEchoSocket {
         if self.net.take_busy_send() {
             return Err(Errno::Eagain);
         }
-        if self.net.record_echo(to) {
+        let answers = self.net.record_echo(to);
+        if self.icmp.keep(self.net.error_for(SocketAddr::new(to, 0), self.icmp.ttl(), Some(seq), payload)) {
+            self.arrived.notify_waiters();
+        } else if answers {
             lock(&self.replies).push_back((to, seq, payload.to_vec()));
             self.arrived.notify_waiters();
         }
         Ok(payload.len())
+    }
+
+    fn set_ttl(&self, ttl: u8) -> Result<(), Errno> {
+        self.icmp.ttl.store(ttl, Ordering::Release);
+        Ok(())
+    }
+
+    fn try_recv_error(&self) -> Result<IcmpError, Errno> {
+        self.icmp.take()
     }
 
     fn try_recv_echo(&self, buf: &mut [u8], peek: bool) -> Result<EchoReply, Errno> {
@@ -358,8 +426,9 @@ impl HostEchoSocket for MemEchoSocket {
                 tokio::pin!(arrived);
                 arrived.as_mut().enable();
                 let readable = !lock(&self.replies).is_empty();
-                if interest.write || (interest.read && readable) {
-                    return Ok(HostReady { readable, writable: true, ..HostReady::default() });
+                let error = self.icmp.waiting();
+                if interest.write || (interest.read && readable) || (interest.error && error) {
+                    return Ok(HostReady { readable, writable: true, error, ..HostReady::default() });
                 }
                 arrived.await;
             }

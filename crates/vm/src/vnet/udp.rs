@@ -3,7 +3,8 @@
 //! It is three things behind one [`HostUdpSocket`]: a queue the switch fills with what
 //! other members send to its address, the gateway's name server at port 53, and, for
 //! destinations outside the subnet, a socket of the host bound when the first datagram
-//! leaves. A datagram for an address of the subnet never reaches the host.
+//! leaves. A datagram for an address of the subnet never reaches the host. What a router
+//! would say of them is `icmp.rs`.
 
 #![forbid(unsafe_code)]
 
@@ -14,9 +15,10 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use wasmos_abi::Errno;
 use wasmos_kernel::budget::{BudgetGuard, MemoryBudget};
-use wasmos_kernel::net::{HostFuture, HostInterest, HostReady, HostUdpSocket};
+use wasmos_kernel::net::{HostFuture, HostInterest, HostReady, HostUdpSocket, IcmpError};
 
 use super::dns::{self, Answer};
+use super::icmp::{self, Hops};
 use super::pipe::{bytes_u64, lock};
 use super::port::MemberDns;
 use super::switch::Switch;
@@ -126,6 +128,7 @@ pub(super) struct VUdpSocket {
     switch: Arc<Switch>,
     dns: Arc<MemberDns>,
     outside: Mutex<OutsideSockets>,
+    hops: Hops,
 }
 
 impl Drop for VUdpSocket {
@@ -142,8 +145,16 @@ async fn outside_ready(sock: Option<&Arc<dyn HostUdpSocket>>, interest: HostInte
 }
 
 impl VUdpSocket {
-    pub(super) fn new(core: Arc<UdpCore>, switch: Arc<Switch>, dns: Arc<MemberDns>) -> Self {
-        Self { core, switch, dns, outside: Mutex::new(OutsideSockets::default()) }
+    pub(super) fn new(core: Arc<UdpCore>, switch: Arc<Switch>, dns: Arc<MemberDns>, budget: &Arc<MemoryBudget>) -> Self {
+        let hops = Hops::new(budget, false);
+        Self { core, switch, dns, outside: Mutex::new(OutsideSockets::default()), hops }
+    }
+
+    /// Keeps the error `err` if the kernel asked for errors, and wakes whoever waits for it.
+    fn said(&self, err: IcmpError) {
+        if self.hops.keep(err) {
+            self.core.changed.notify_waiters();
+        }
     }
 
     fn gateway_dns(&self) -> SocketAddr {
@@ -164,6 +175,13 @@ impl VUdpSocket {
             Slot::RelayV6 => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
         };
         let sock = self.switch.outside().bind_udp(any)?;
+        if slot == Slot::Guest {
+            self.hops.new_outside();
+            if self.hops.watching() {
+                // A host that cannot keep them brings no errors back; the datagrams still go.
+                let _ = sock.watch_errors();
+            }
+        }
         if let Some(place) = lock(&self.outside).slots.get_mut(slot as usize) {
             *place = Some(Arc::clone(&sock));
         }
@@ -269,12 +287,14 @@ impl HostUdpSocket for VUdpSocket {
         }
         let to = SocketAddr::new(to.ip().to_canonical(), to.port());
         if let Some(member) = self.switch.subnet().inside(to.ip()) {
-            if member == self.switch.subnet().gateway() {
-                if to.port() == DNS_PORT {
-                    self.name_query(data);
-                }
-            } else if let Some(peer) = self.switch.udp_socket(member, to.port()) {
+            let gateway = member == self.switch.subnet().gateway();
+            if gateway && to.port() == DNS_PORT {
+                self.name_query(data);
+            } else if let Some(peer) = self.switch.udp_socket(member, to.port()).filter(|_| !gateway) {
                 peer.deliver(data, SocketAddr::V4(self.core.at));
+            } else if self.switch.answers_echo(member) {
+                // A port nobody has: the gateway or the member says so, as its kernel would.
+                self.said(IcmpError::port_unreachable(IpAddr::V4(member), to, data));
             }
             // What nobody on the network takes is lost there. It does not leave it.
             return Ok(data.len());
@@ -282,7 +302,14 @@ impl HostUdpSocket for VUdpSocket {
         if !to.is_ipv4() {
             return Err(Errno::Enetunreach);
         }
-        let sent = self.outside(Slot::Guest)?.try_send_to(data, to);
+        let gateway = IpAddr::V4(self.switch.subnet().gateway());
+        if self.hops.dies_at_gateway(|| IcmpError::time_exceeded(gateway, to, 0, data)) {
+            self.core.changed.notify_waiters();
+            return Ok(data.len());
+        }
+        let sock = self.outside(Slot::Guest)?;
+        self.hops.leave(|ttl| sock.set_ttl(ttl))?;
+        let sent = sock.try_send_to(data, to);
         if sent == Err(Errno::Eagain) {
             lock(&self.outside).blocked = Some(Slot::Guest);
         }
@@ -291,6 +318,27 @@ impl HostUdpSocket for VUdpSocket {
 
     fn take_error(&self) -> Option<Errno> {
         self.slot(Slot::Guest)?.take_error()
+    }
+
+    fn set_ttl(&self, ttl: u8) -> Result<(), Errno> {
+        self.hops.set_ttl(ttl);
+        Ok(())
+    }
+
+    fn watch_errors(&self) -> Result<(), Errno> {
+        self.hops.watch();
+        if let Some(sock) = self.slot(Slot::Guest) {
+            let _ = sock.watch_errors();
+        }
+        Ok(())
+    }
+
+    fn try_recv_error(&self) -> Result<IcmpError, Errno> {
+        if let Some(err) = self.hops.take() {
+            return Ok(err);
+        }
+        let sock = self.slot(Slot::Guest).ok_or(Errno::Eagain)?;
+        icmp::from_outside(self.switch.subnet(), || sock.try_recv_error())
     }
 
     fn ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>> {
@@ -306,8 +354,9 @@ impl HostUdpSocket for VUdpSocket {
                 };
                 // A send waits only for the host socket that had no room.
                 let writable = blocked.is_none();
-                if (interest.read && queued) || (interest.write && writable) {
-                    return Ok(HostReady { readable: queued, writable, ..HostReady::default() });
+                let error = interest.error && self.hops.any();
+                if (interest.read && queued) || (interest.write && writable) || error {
+                    return Ok(HostReady { readable: queued, writable, error, ..HostReady::default() });
                 }
                 let [guest, relay_v4, relay_v6] = &socks;
                 let full = blocked.and_then(|slot| socks.get(slot as usize)).and_then(Option::as_ref);
@@ -319,6 +368,12 @@ impl HostUdpSocket for VUdpSocket {
                     ok = outside_ready(relay_v6.as_ref(), read), if interest.read => Some((Slot::RelayV6, ok, true)),
                     ok = outside_ready(full, HostInterest::WRITE), if interest.write => {
                         Some((blocked.unwrap_or(Slot::Guest), ok, false))
+                    }
+                    ok = outside_ready(guest.as_ref(), HostInterest::ERROR), if interest.error => {
+                        if ok {
+                            return Ok(HostReady { readable: queued, writable, error: true, ..HostReady::default() });
+                        }
+                        Some((Slot::Guest, false, true))
                     }
                 };
                 match woke {

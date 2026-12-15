@@ -5,19 +5,21 @@
 //! address of the subnet nobody has gets nothing back. Replies wait in a queue of at most
 //! [`QUEUE_REPLIES`] and [`QUEUE_BYTES`], charged to the member that sent the requests. An echo beyond the subnet
 //! goes out from a socket of the host the gateway opens when the first one leaves, and a
-//! reply there that claims a source inside the subnet is dropped.
+//! reply there that claims a source inside the subnet is dropped. Its time to live and the
+//! errors it brings back are `icmp.rs`.
 
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 use wasmos_abi::Errno;
 use wasmos_kernel::budget::{BudgetGuard, MemoryBudget};
-use wasmos_kernel::net::{EchoReply, HostEchoSocket, HostFuture, HostInterest, HostReady};
+use wasmos_kernel::net::{EchoReply, HostEchoSocket, HostFuture, HostInterest, HostReady, IcmpError};
 
+use super::icmp::{self, Hops};
 use super::pipe::{bytes_u64, lock};
 use super::switch::Switch;
 
@@ -46,11 +48,13 @@ pub(super) struct VEchoSocket {
     rx: Mutex<Rx>,
     changed: Notify,
     outside: Mutex<Outside>,
+    /// The kernel reads every error of an echo socket: they are kept from the start.
+    hops: Hops,
 }
 
 async fn outside_ready(sock: Option<&Arc<dyn HostEchoSocket>>, interest: HostInterest) -> Result<HostReady, Errno> {
     match sock {
-        Some(sock) if interest.read || interest.write => sock.ready(interest).await,
+        Some(sock) if interest.read || interest.write || interest.error => sock.ready(interest).await,
         _ => std::future::pending().await,
     }
 }
@@ -58,7 +62,8 @@ async fn outside_ready(sock: Option<&Arc<dyn HostEchoSocket>>, interest: HostInt
 impl VEchoSocket {
     pub(super) fn new(switch: Arc<Switch>, budget: &Arc<MemoryBudget>) -> Self {
         let rx = Rx { queue: VecDeque::new(), charge: budget.reservation() };
-        Self { switch, rx: Mutex::new(rx), changed: Notify::new(), outside: Mutex::new(Outside::default()) }
+        let hops = Hops::new(budget, true);
+        Self { switch, rx: Mutex::new(rx), changed: Notify::new(), outside: Mutex::new(Outside::default()), hops }
     }
 
     /// Queues the reply of `from`. One the queue or the member's budget has no room for is
@@ -99,6 +104,7 @@ impl VEchoSocket {
             return Ok(sock);
         }
         let sock = self.switch.outside().open_echo(false)?;
+        self.hops.new_outside();
         lock(&self.outside).sock = Some(Arc::clone(&sock));
         // Whoever waits on this socket now waits on the host's as well.
         self.changed.notify_waiters();
@@ -129,7 +135,14 @@ impl HostEchoSocket for VEchoSocket {
             }
             return Ok(payload.len());
         }
-        let sent = self.outside()?.try_send_echo(to.to_canonical(), seq, payload);
+        let (to, gateway) = (to.to_canonical(), IpAddr::V4(self.switch.subnet().gateway()));
+        if self.hops.dies_at_gateway(|| IcmpError::time_exceeded(gateway, SocketAddr::new(to, 0), seq, payload)) {
+            self.changed.notify_waiters();
+            return Ok(payload.len());
+        }
+        let sock = self.outside()?;
+        self.hops.leave(|ttl| sock.set_ttl(ttl))?;
+        let sent = sock.try_send_echo(to, seq, payload);
         if sent == Err(Errno::Eagain) {
             lock(&self.outside).blocked = true;
         }
@@ -147,6 +160,19 @@ impl HostEchoSocket for VEchoSocket {
         lock(&self.outside).sock.as_ref()?.take_error()
     }
 
+    fn set_ttl(&self, ttl: u8) -> Result<(), Errno> {
+        self.hops.set_ttl(ttl);
+        Ok(())
+    }
+
+    fn try_recv_error(&self) -> Result<IcmpError, Errno> {
+        if let Some(err) = self.hops.take() {
+            return Ok(err);
+        }
+        let sock = lock(&self.outside).sock.clone().ok_or(Errno::Eagain)?;
+        icmp::from_outside(self.switch.subnet(), || sock.try_recv_error())
+    }
+
     fn ready(&self, interest: HostInterest) -> HostFuture<'_, Result<HostReady, Errno>> {
         Box::pin(async move {
             loop {
@@ -158,11 +184,12 @@ impl HostEchoSocket for VEchoSocket {
                     let outside = lock(&self.outside);
                     (outside.sock.clone(), outside.blocked)
                 };
-                if (interest.read && queued) || (interest.write && !blocked) {
-                    return Ok(HostReady { readable: queued, writable: !blocked, ..HostReady::default() });
+                let error = interest.error && self.hops.any();
+                if (interest.read && queued) || (interest.write && !blocked) || error {
+                    return Ok(HostReady { readable: queued, writable: !blocked, error, ..HostReady::default() });
                 }
                 // A send waits only while the host's socket had no room.
-                let wait = HostInterest { read: interest.read, write: interest.write && blocked };
+                let wait = HostInterest { write: interest.write && blocked, ..interest };
                 tokio::select! {
                     () = &mut changed => {}
                     res = outside_ready(sock.as_ref(), wait) => match res {

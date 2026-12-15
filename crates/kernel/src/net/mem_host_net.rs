@@ -5,6 +5,11 @@
 //! ([`MemHostNet::connect_to_guest`]) and sends it datagrams. It also records everything the
 //! kernel asked of it ([`MemHostNet::ops`]), so a test about the policy can show that a
 //! refused destination was never asked for, not only that the guest got an error.
+//!
+//! A destination can have a path of routers ([`MemHostNet::route_through`]): what is sent
+//! to it with too few hops to live comes back as Time Exceeded from the router where it ran
+//! out, and a UDP datagram that gets there with no socket to take it as Port Unreachable,
+//! for a socket that keeps its errors.
 
 #![forbid(unsafe_code)]
 
@@ -16,8 +21,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::sync::Notify;
 use wasmos_abi::Errno;
 
-use super::host_net::{ConnectTcpFuture, HostEchoSocket, HostNet, HostTcpListener, HostTcpStream, HostUdpSocket};
-use super::mem_host_net_sock::{Live, MemEchoSocket, MemTcpListener, MemTcpPeer, MemUdpSocket, tcp_pair};
+use super::host_net::{ConnectTcpFuture, HostEchoSocket, HostNet, HostTcpListener, HostTcpStream, HostUdpSocket, IcmpError};
+use super::mem_host_net_sock::{Live, MemEchoSocket, MemIcmp, MemTcpListener, MemTcpPeer, MemUdpSocket, tcp_pair};
 
 /// One thing the kernel asked of a [`MemHostNet`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +61,8 @@ struct Inner {
     echo_answers: BTreeSet<IpAddr>,
     /// What opening an echo socket fails with, if it does.
     echo_refused: Option<Errno>,
+    /// The routers on the way to a destination.
+    routes: BTreeMap<IpAddr, Vec<IpAddr>>,
 }
 
 /// An in-memory host network. Clones are the same network.
@@ -135,6 +142,24 @@ impl MemHostNet {
     /// process send echo requests does (`EACCES`).
     pub fn refuse_echo(&self, errno: Errno) {
         self.lock().echo_refused = Some(errno);
+    }
+
+    /// Puts the routers `hops` on the way to `to`, nearest first.
+    pub fn route_through(&self, to: IpAddr, hops: &[IpAddr]) {
+        self.lock().routes.insert(to, hops.to_vec());
+    }
+
+    /// The error that comes back for a datagram to `to` sent with `ttl` hops to live: Time
+    /// Exceeded from the router where it ran out; for UDP (`seq` `None`) to a routed
+    /// destination where no socket has the port, Port Unreachable.
+    pub(super) fn error_for(&self, to: SocketAddr, ttl: u8, seq: Option<u16>, payload: &[u8]) -> Option<IcmpError> {
+        let inner = self.lock();
+        let hops = inner.routes.get(&to.ip())?;
+        if let Some(router) = hops.get(usize::from(ttl).saturating_sub(1)).filter(|_| ttl > 0) {
+            return Some(IcmpError::time_exceeded(*router, to, seq.unwrap_or(0), payload));
+        }
+        let taken = inner.udp.get(&to).is_some_and(|s| s.strong_count() > 0);
+        (seq.is_none() && !taken).then(|| IcmpError::port_unreachable(to.ip(), to, payload))
     }
 
     /// Records an echo request to `to` and whether `to` answers it.
@@ -263,6 +288,7 @@ impl HostNet for MemHostNet {
             received: Mutex::new(VecDeque::new()),
             arrived: Notify::new(),
             net: self.clone(),
+            icmp: MemIcmp::new(false),
             _live: Live::new(&self.live),
         });
         inner.udp.insert(at, Arc::downgrade(&sock));
