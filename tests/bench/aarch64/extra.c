@@ -1,4 +1,4 @@
-// Cases of the AArch64 benchmark that `../rv64/bench.c` does not have
+// Cases of the AArch64 benchmark that `bench.c` does not have
 // (`tests/bench/aarch64_exe.py`): Advanced SIMD written as such, and indirect branches.
 //
 //     extra simd | dispatch

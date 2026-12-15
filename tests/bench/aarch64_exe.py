@@ -5,7 +5,7 @@ The measurement of SUB-2734, phase 1: what `linux/aarch64` programs cost under t
 translator (`docs/arch.md` §8.15) and what the code they generate costs on the interpreter
 and the tier of regions (§8.16). Four programs, in `tests/bench/aarch64/` (see its README):
 
-- `../rv64/bench.c`, the program of `rv64_exe.py`, built twice for AArch64 and for wasm64:
+- `aarch64/bench.c`, built twice for AArch64 and for wasm64:
   as a compiler builds it, which vectorises its loops, and without vectorisation, where
   native, wasm64 and AArch64 run the same scalar code. Two ratios come out of that build:
   wasm64 over native is what the sandbox costs any code the engine runs, and AArch64 over
@@ -39,16 +39,16 @@ import json
 import os
 import platform
 import shlex
+import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
-
-from rv64_exe import elf_code_bytes, fields, run_measured, wasm_code_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 BENCH = ROOT / "tests/bench/aarch64"
-RV64 = ROOT / "tests/bench/rv64"
 LOADER = ROOT / "crates/kernel/tests/fixtures/aarch64/alpine/ld-musl-aarch64.elf"
 NOVEC = ["-fno-vectorize", "-fno-slp-vectorize"]
 # The calls `fib(38)` makes, and the iterations of `indirect` (`bench.c`).
@@ -57,6 +57,62 @@ CALLS = {"fib": 126491971, "indirect": 160000000, "go-fib": 126491971, "go-iface
 INTERPRETED = {"steady": "20000000", "branches": "1000000"}
 TIER_ENV = "WASMOS_RV64_TIER"
 OWN_ENV = "WASMOS_A64_NATIVE"
+
+
+def elf_code_bytes(data: bytes) -> int:
+    """Bytes in the executable sections of a 64-bit little-endian ELF file."""
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+    total = 0
+    for i in range(shnum):
+        base = shoff + i * shentsize
+        flags, = struct.unpack_from("<Q", data, base + 8)
+        size, = struct.unpack_from("<Q", data, base + 32)
+        sh_type, = struct.unpack_from("<I", data, base + 4)
+        if flags & 0x4 and sh_type != 8:  # SHF_EXECINSTR, not SHT_NOBITS
+            total += size
+    return total
+
+
+def wasm_code_bytes(data: bytes) -> int:
+    """Bytes of the code section of a WebAssembly module."""
+    pos = 8
+    while pos < len(data):
+        section = data[pos]
+        pos += 1
+        size = shift = 0
+        while True:
+            byte = data[pos]
+            pos += 1
+            size |= (byte & 0x7F) << shift
+            shift += 7
+            if not byte & 0x80:
+                break
+        if section == 10:
+            return size
+        pos += size
+    return 0
+
+
+def run_measured(argv: list[str]) -> tuple[str, float, float, int]:
+    """Runs `argv`; returns its output (stderr included), wall seconds, CPU seconds and peak
+    RSS in bytes. Exit status 2 is the program's usage message, which a start-up run asks for."""
+    start = time.perf_counter()
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert proc.stdout is not None
+    out = proc.stdout.read()
+    _, status, usage = os.wait4(proc.pid, 0)
+    wall = time.perf_counter() - start
+    code = os.waitstatus_to_exitcode(status)
+    if code not in (0, 2):
+        sys.exit(f"{' '.join(argv)} failed ({code}):\n{out.decode()}")
+    # ru_maxrss is bytes on macOS and KiB on Linux.
+    rss = usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
+    return out.decode(), wall, usage.ru_utime + usage.ru_stime, rss
+
+
+def fields(line: str) -> dict[str, str]:
+    return dict(item.split("=", 1) for item in line.split() if "=" in item)
 
 
 def host_is_arm64() -> bool:
@@ -77,7 +133,7 @@ class Bench:
         (root / "bin").mkdir(parents=True)
         (root / "lib").mkdir()
         files = {"bench.elf": BENCH, "bench-novec.elf": BENCH, "extra.elf": BENCH, "jit.elf": BENCH,
-                 "bench.wasm": RV64, "bench-novec.wasm": BENCH}
+                 "bench.wasm": BENCH, "bench-novec.wasm": BENCH}
         for name, where in files.items():
             self.install(where / name, root / "bin" / name)
         if go_elf:
@@ -144,7 +200,7 @@ def native_commands(work: Path, cc: str | None, go: str | None, go_elf: Path | N
     cmds = {}
     if cc:
         flags = shlex.split(cc) + ["-O2", "-ffp-contract=off", "-w"]
-        for name, src, extra in (("bench", RV64 / "bench.c", []), ("bench-novec", RV64 / "bench.c", NOVEC),
+        for name, src, extra in (("bench", BENCH / "bench.c", []), ("bench-novec", BENCH / "bench.c", NOVEC),
                                  ("extra", BENCH / "extra.c", [])):
             exe = work / f"native-{name}"
             subprocess.run(flags + extra + ["-o", str(exe), str(src), "-lpthread"], check=True)
@@ -336,7 +392,7 @@ def main() -> None:
         work = Path(tmp)
         go_elf = build_go(args.go, work) if args.go else None
         files = {"bench.elf": BENCH / "bench.elf", "bench-novec.elf": BENCH / "bench-novec.elf",
-                 "bench.wasm": RV64 / "bench.wasm", "bench-novec.wasm": BENCH / "bench-novec.wasm"}
+                 "bench.wasm": BENCH / "bench.wasm", "bench-novec.wasm": BENCH / "bench-novec.wasm"}
         if go_elf:
             files["gobench"] = go_elf
         result["compile"] = compile_costs(args.compile_time, files, args.runs)
