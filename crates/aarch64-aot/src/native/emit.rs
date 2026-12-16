@@ -43,6 +43,9 @@ pub(super) enum Stub {
     JumpMid { at: Label },
     /// The program goes on at the address in `t0`, which is not where this code does.
     Away { at: Label },
+    /// A record found the host stack used up, on the way to `pc`: the code starts again
+    /// there, with none of its records (`Shared::reset`).
+    Overflow { at: Label, pc: u64 },
 }
 
 /// The function being built.
@@ -61,7 +64,6 @@ pub(super) struct Func {
     pub leave: Label,
     pub fault: Label,
     pub trap: Label,
-    pub overflow: Label,
     /// Its loops that have registers in places of their own.
     pub regions: Vec<Region>,
     /// The one whose code is being built, if it is one's.
@@ -101,6 +103,11 @@ pub(super) struct Shared {
     pub mid: Label,
     /// Calls compiled code at `t0`, as a function of this code would be called.
     pub call_out: Label,
+    /// Drops every record on the host stack and returns to the function that entered the
+    /// code, which goes on at the address in `t0` (`slot::RETURN`). A program that leaves
+    /// calls without returning from them (`longjmp`, a handler's `siglongjmp`, a `catch`)
+    /// leaves their records behind, and this is where they go.
+    pub reset: Label,
 }
 
 pub(super) struct Emit<'a> {
@@ -187,7 +194,7 @@ impl<'a> Emit<'a> {
         let canon = Regs::assign(&total(&weights));
         let lent: Vec<Vec<Region>> = weights.iter().zip(&all).map(|(weight, function)| regions(&canon, weight, function)).collect();
         let mut code = Code::default();
-        let shared = Shared { table: code.label(), mid: code.label(), call_out: code.label() };
+        let shared = Shared { table: code.label(), mid: code.label(), call_out: code.label(), reset: code.label() };
         let bits = words.next_power_of_two().trailing_zeros();
         let mut blocks = vec![None; words as usize];
         let mut outer = blocks.clone();
@@ -307,7 +314,9 @@ impl<'a> Emit<'a> {
         self.f.windows = Windows::of(blocks);
         self.code.bind(entry);
         if framed {
-            self.push_record();
+            let full = self.code.label();
+            self.push_record(full);
+            self.later(Stub::Overflow { at: full, pc: func.start });
         }
         let mut skipped = 0_u32;
         for (n, block) in blocks.iter().enumerate() {
@@ -397,7 +406,6 @@ impl Func {
             leave: code.label(),
             fault: code.label(),
             trap: code.label(),
-            overflow: code.label(),
             regions: Vec::new(),
             region: None,
             stubs: VecDeque::new(),

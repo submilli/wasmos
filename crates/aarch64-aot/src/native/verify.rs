@@ -8,7 +8,8 @@
 //! - **Registers.** The address of the memory, the frame pointer and the platform's
 //!   register are never written. The host's stack pointer and link register appear only
 //!   in the instructions that keep a function's record (`branch`), so the link register
-//!   holds an address of this code at every instruction.
+//!   holds an address of this code at every instruction, and in the way back to the
+//!   function that entered the code, which puts both where that function left them.
 //! - **Memory.** An access goes through a register that the instructions before it, on
 //!   every way to it, left an address of the memory in: the first of the code's own
 //!   registers after it was cut to the address space and added to the memory's address,

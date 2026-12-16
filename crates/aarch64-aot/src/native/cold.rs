@@ -2,7 +2,7 @@
 
 use wasmos_aarch64::encode::asm;
 
-use super::buffer::{Callee, Helper, Trap};
+use super::buffer::{Callee, Helper, Label};
 use super::emit::{Emit, Stub};
 use super::slot;
 use crate::program::Block;
@@ -43,9 +43,6 @@ impl Emit<'_> {
             self.code.emit(asm::movz(t1, 1, 0));
         }
         self.code.emit(asm::RET);
-        self.code.bind(self.f.overflow);
-        self.code.trap(Trap::Stack);
-        self.code.emit(asm::UDF);
         // Where a block of a region is entered from outside it.
         for block in blocks {
             let region = self.region_of(block.start);
@@ -73,10 +70,10 @@ impl Emit<'_> {
         self.borrow();
     }
 
-    /// Puts the record of a function with a frame on the host stack, and traps if the stack
-    /// is used up. Uses `t1`.
-    pub(super) fn push_record(&mut self) {
-        let (t1, overflow) = (self.regs.t1, self.f.overflow);
+    /// Puts the record of a function with a frame on the host stack, and goes to `overflow`
+    /// if that took the stack below the code's limit. Uses `t1`.
+    pub(super) fn push_record(&mut self, overflow: Label) {
+        let t1 = self.regs.t1;
         let link = self.regs.link();
         self.code.emit(asm::stp(asm::Index::Pre, 30, link, asm::SP, -16));
         self.code.emit(asm::ldur(t1, 29, slot::offset(slot::LIMIT)));
@@ -182,6 +179,12 @@ impl Emit<'_> {
                 self.code.bind(at);
                 self.give_back();
                 self.code.b(self.shared.mid);
+            }
+            Stub::Overflow { at, pc } => {
+                self.code.bind(at);
+                self.give_back();
+                self.mov(t0, pc);
+                self.code.b(self.shared.reset);
             }
         }
     }

@@ -78,6 +78,10 @@ fn templates_decode_as_what_they_are() {
     assert_eq!((i.op, i.rd, i.amount, i.imm), (Op::Tbz, 16, 63, 28));
     let i = dec(asm::tbz(true, 16, 0, -7));
     assert_eq!((i.op, i.rd, i.amount, i.imm), (Op::Tbnz, 16, 0, -28));
+    let i = dec(asm::adr(16, -13));
+    assert_eq!((i.op, i.rd, i.imm), (Op::Adr, 16, -13));
+    let i = dec(asm::adr(30, 0xf_ffff));
+    assert_eq!((i.op, i.rd, i.imm), (Op::Adr, 30, 0xf_ffff));
     let i = dec(asm::adrp(16, -3));
     assert_eq!((i.op, i.rd, i.imm), (Op::Adrp, 16, -3 * 4096));
     let i = dec(asm::adrp(16, 0x12345));

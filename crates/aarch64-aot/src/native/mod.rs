@@ -111,7 +111,7 @@ pub mod slot {
     pub const EPOCH: u8 = 1;
     /// The epoch at which the code asks to be preempted.
     pub const DEADLINE: u8 = 2;
-    /// The lowest the host stack may go.
+    /// The lowest the code's records may take the host stack (`thunk::enter`).
     pub const LIMIT: u8 = 3;
     /// The guest's `TPIDR_EL0`, `FPCR` and `FPSR`.
     pub const TPIDR: u8 = 4;
@@ -125,11 +125,20 @@ pub mod slot {
     pub const MEM: u8 = 9;
     /// The host's `FPCR`, to put back.
     pub const HOST_FPCR: u8 = 10;
+    /// Where the code returns to in the function that entered it, which goes on at the
+    /// address the code gives back (`thunk::go_on`).
+    pub const RETURN: u8 = 11;
     /// The first of the guest registers that live in the frame.
-    pub const GUEST: u8 = 11;
-    /// As many again for the registers that lend theirs to a function (`Regs::lend`), and
-    /// one to keep the frame a multiple of sixteen bytes.
-    pub const COUNT: u8 = GUEST + IN_FRAME * 2 + 1;
+    pub const GUEST: u8 = 12;
+    /// As many again for the registers that lend theirs to a function (`Regs::lend`).
+    pub const COUNT: u8 = GUEST + IN_FRAME * 2;
+    /// The bytes of the registers the engine's convention has a callee keep, which the
+    /// function that enters the code keeps below the slots: `x19`..`x28` and the low halves
+    /// of `v8`..`v15`.
+    pub const SAVED: u16 = 10 * 8 + 8 * 8;
+    /// How far below the frame pointer the host stack is while the code runs with no record
+    /// on it: the slots, and the registers kept.
+    pub const FRAME: u16 = COUNT as u16 * 8 + SAVED;
 
     /// The offset of a slot from the frame pointer.
     #[must_use]
@@ -138,6 +147,7 @@ pub mod slot {
     }
 
     const _: () = assert!(offset(COUNT - 1) >= -256);
+    const _: () = assert!(FRAME.is_multiple_of(16));
 }
 
 /// The most text a module's table is made for: 256 MiB.

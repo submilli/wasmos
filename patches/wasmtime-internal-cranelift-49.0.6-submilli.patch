@@ -292,10 +292,10 @@ index 980a498..f2a80c5 100644
          if isa.flags().unwind_info() {
 diff --git a/src/foreign.rs b/src/foreign.rs
 new file mode 100644
-index 0000000..843d862
+index 0000000..92e256a
 --- /dev/null
 +++ b/src/foreign.rs
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,401 @@
 +//! submilli: function bodies supplied as Cranelift IR by a non-Wasm frontend.
 +//!
 +//! A module compiled this way is still a Wasm module to everything outside
@@ -317,6 +317,7 @@ index 0000000..843d862
 +use crate::Reachability;
 +use crate::bounds_checks::{BoundsCheck, bounds_check_and_compute_addr};
 +use crate::func_environ::FuncEnvironment;
++use crate::translate::VmctxLoadChain;
 +use crate::trap::TranslateTrap;
 +use cranelift_codegen::ir::{self, InstBuilder, MemFlagsData, Value};
 +use cranelift_codegen::isa::TargetIsa;
@@ -660,6 +661,21 @@ index 0000000..843d862
 +    /// block.
 +    pub fn trap_unreachable(&mut self) {
 +        self.env.trap(self.builder, crate::TRAP_UNREACHABLE);
++    }
++
++    /// The engine's stack limit, which the function's prologue checks: the
++    /// stack pointer must stay above it. `None` when the prologue does not
++    /// check it there.
++    pub fn stack_limit(&mut self) -> Option<Value> {
++        self.builder.func.stack_limit?;
++        // The same loads as the prologue's (`compile_foreign_function`).
++        let func = &mut *self.builder.func;
++        let store_ctx = self.env.alias_regions.vmctx().store_context().to_deferred_load(func);
++        let limit = self.env.alias_regions.vm_store_context().stack_limit().to_deferred_load(func);
++        let chain = VmctxLoadChain::new([store_ctx, limit].into());
++        let mut pos = self.builder.cursor();
++        let vmctx = self.env.vmctx_val(&mut pos);
++        Some(chain.emit(&mut pos, vmctx))
 +    }
 +
 +    /// Returns `values` from the function. Terminates the current block.

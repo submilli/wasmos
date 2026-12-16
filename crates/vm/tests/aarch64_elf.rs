@@ -216,6 +216,18 @@ fn chains_of_calls_are_made_and_left() {
     assert_eq!(actual, format!("{}status 0\n", expected("aarch64/records.expected")));
 }
 
+/// Frames left by `longjmp` and by a handler's `siglongjmp` stay on the host stack until it is
+/// nearly used up, and then go all at once: a thread with a small stack fills it many times
+/// over here, and goes on each time (SUB-2736).
+#[test]
+fn chains_left_many_times_do_not_use_up_a_small_host_stack() {
+    support::a64_compiled();
+    let config = HostConfig { fiber_stack_size: 1 << 20, ..HostConfig::default() };
+    let host = Arc::new(Host::new(config).unwrap_or_else(|e| panic!("Host::new: {e:?}")));
+    let actual = run_on(&host, root_with(&[("records", "aarch64/records.elf")]), &["/bin/records"], &[]);
+    assert_eq!(actual, format!("{}status 0\n", expected("aarch64/records.expected")));
+}
+
 /// The same program with part of its code 64 MiB above the rest, far enough apart for a
 /// table of its own.
 #[test]

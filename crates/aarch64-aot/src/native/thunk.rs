@@ -6,7 +6,9 @@
 //! - [`enter`] is a function of the module like any other, `(address) -> address`: it
 //!   loads the registers, runs the guest's code from the address, and stores them. When
 //!   the code gives back an address to go on at (a goroutine switch, `longjmp`), it runs
-//!   the code from there itself, until the engine's deadline comes (`Thunk::go_on`).
+//!   the code from there itself, until the engine's deadline comes (`Thunk::go_on`). The
+//!   code also comes back there when its records have used up the host stack it was given:
+//!   it drops them all and goes on from here (`slot::RETURN`).
 //! - [`helper`] is what the guest's code calls for something only compiled code does. It
 //!   stores the registers, calls the function, and loads them again: whatever the function
 //!   did to the thread (a system call, a signal's frame) is what the code goes on with.
@@ -52,10 +54,14 @@ const ARG2: u8 = 5;
 const RESULT: u8 = 2;
 /// Free on entry in that convention.
 const SCRATCH: [u8; 3] = [9, 10, 11];
-/// The registers a callee keeps: `x19`..`x28` and the low halves of `v8`..`v15`.
-const SAVED: i16 = 10 * 8 + 8 * 8;
-const FRAME: u16 = slot::COUNT as u16 * 8 + SAVED as u16;
-const _: () = assert!(FRAME.is_multiple_of(16));
+const FRAME: u16 = slot::FRAME;
+/// What the code's records leave of the host stack above the engine's limit, for what the
+/// code calls: a helper, and the compiled code it runs, which may enter the code again.
+const RESERVE: u32 = 64 << 10;
+/// The least of the host stack the code's records get. With less the stack is used up. With
+/// as much, the code makes progress every time it drops its records and starts again here,
+/// which it does when they reach their limit.
+const HEADROOM: u32 = 16 << 10;
 
 #[cfg(test)]
 #[path = "thunk_tests.rs"]
@@ -239,6 +245,11 @@ fn small(offset: u32) -> Option<u16> {
     u16::try_from(offset).ok().filter(|&offset| offset < 0x7ff8)
 }
 
+/// `bytes` as an immediate shifted by twelve.
+fn pages(bytes: u32) -> Option<u16> {
+    u16::try_from(bytes >> 12).ok().filter(|&pages| pages < 0x1000 && bytes.trailing_zeros() >= 12)
+}
+
 /// The function that runs the guest's code from an address until it returns one.
 #[must_use]
 pub fn enter(regs: &Regs, vm: &Vm, host: Host) -> Option<Blob> {
@@ -260,11 +271,23 @@ pub fn enter(regs: &Regs, vm: &Vm, host: Host) -> Option<Blob> {
     thunk.load(store, VMCTX, vm.store)?;
     thunk.load(limit, store, vm.stack_limit)?;
     thunk.code.emit(asm::sub_ext(other, asm::SP, limit, 3, 0));
+    thunk.code.emit(asm::sub_imm(other, other, pages(HEADROOM)?, true));
     thunk.code.tbz(true, other, 63, overflow);
+    // The code's records go down to `RESERVE` above the engine's limit, or to `HEADROOM`
+    // below here if that is higher: when a helper called deep in the stack enters the code.
+    let reserved = thunk.code.label();
+    thunk.code.emit(asm::sub_imm(other, other, pages(RESERVE)?, true));
+    thunk.code.emit(asm::add_imm(limit, limit, pages(RESERVE)?, true));
+    thunk.code.tbz(false, other, 63, reserved);
+    thunk.code.emit(asm::sub_imm(limit, asm::SP, pages(HEADROOM)?, true));
+    thunk.code.bind(reserved);
     thunk.callee_saved(true);
     thunk.slot_store(VMCTX, slot::VMCTX);
     thunk.slot_store(limit, slot::LIMIT);
     thunk.slot_store(ARG, slot::ARG);
+    let back = thunk.code.label();
+    thunk.code.near(other, back);
+    thunk.slot_store(other, slot::RETURN);
     thunk.load(other, VMCTX, vm.epoch)?;
     thunk.slot_store(other, slot::EPOCH);
     // The memory never moves, so where it is can be kept.
@@ -279,6 +302,7 @@ pub fn enter(regs: &Regs, vm: &Vm, host: Host) -> Option<Blob> {
     let again = thunk.code.label();
     thunk.code.bind(again);
     thunk.code.call(Callee::Code);
+    thunk.code.bind(back);
     thunk.go_on(again)?;
     thunk.slot_store(regs.t0, slot::ARG);
     thunk.store_registers()?;

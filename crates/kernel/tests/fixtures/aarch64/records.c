@@ -5,8 +5,10 @@
 // runs, and takes it off when it returns. Nothing checks that when the code is built. Here
 // 25.6 million calls are made and returned from, directly and through a pointer: a record
 // that stayed behind at any of them would use up the host's stack long before the end.
-// Chains are also left by `longjmp` and by a signal handler's `siglongjmp`, only a thousand
-// times each: what those leave on the host's stack is not taken off (SUB-2736).
+// Chains are also left by `longjmp` and by a signal handler's `siglongjmp`, a thousand times
+// each. What those leave on the host's stack stays there until the stack is nearly used up,
+// and then goes all at once: a host whose threads have a small stack fills it many times
+// over here (SUB-2736).
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>

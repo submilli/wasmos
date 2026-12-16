@@ -111,9 +111,11 @@ impl Emit<'_> {
                 self.code.b(entry);
             }
             (Target::Other { body, .. }, false) => {
-                self.push_record();
+                let full = self.code.label();
+                self.push_record(full);
                 self.give_back();
                 self.code.b(body);
+                self.later(Stub::Overflow { at: full, pc: target });
             }
             (Target::Nowhere, _) => {
                 self.mov(t0, target);

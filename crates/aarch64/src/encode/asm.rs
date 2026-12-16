@@ -239,6 +239,12 @@ pub const fn tbz(nonzero: bool, rt: u8, bit: u8, words: i32) -> u32 {
         | r(rt)
 }
 
+/// `adr rd` to the byte `bytes` from this instruction.
+#[must_use]
+pub const fn adr(rd: u8, bytes: i32) -> u32 {
+    0x1000_0000 | field(bytes as u32, 29, 2) | field((bytes >> 2) as u32, 5, 19) | r(rd)
+}
+
 /// `adrp rd` to the page `pages` pages from this instruction's.
 #[must_use]
 pub const fn adrp(rd: u8, pages: i32) -> u32 {

@@ -51,6 +51,8 @@ enum Kind {
     Branch,
     /// `tbz`: 14 bits.
     Test,
+    /// `adr`: 21 bits of bytes.
+    Near,
     /// `adrp`: the page of the place, from the page of the instruction.
     Page,
     /// `add ..., #imm`: the place's offset in its page.
@@ -160,6 +162,11 @@ impl Code {
         self.refer(label, Kind::PageOffset, asm::add_imm(rd, rd, 0, false));
     }
 
+    /// `rd` = the address of `label`, which is near: in code that need not start a page.
+    pub fn near(&mut self, rd: u8, label: Label) {
+        self.refer(label, Kind::Near, asm::adr(rd, 0));
+    }
+
     /// A data word: how many bytes `label` is from the word itself, plus `flag`.
     pub fn distance(&mut self, label: Label, flag: u32) {
         self.refer(label, Kind::Distance { flag }, 0);
@@ -228,6 +235,7 @@ impl Code {
                 Kind::Jump => word | (asm::b(fits(words, 26)?) & 0x03ff_ffff),
                 Kind::Branch => word | (asm::b_cond(0, fits(words, 19)?) & 0x00ff_ffe0),
                 Kind::Test => word | (asm::tbz(false, 0, 0, fits(words, 14)?) & 0x0007_ffe0),
+                Kind::Near => word | (asm::adr(0, fits(words.wrapping_mul(4), 21)?) & 0x60ff_ffe0),
                 // 1024 words to a page.
                 Kind::Page => word | (asm::adrp(0, fits((target >> 10).wrapping_sub(at >> 10), 21)?) & 0x60ff_ffe0),
                 Kind::PageOffset => word | (asm::add_imm(0, 0, ((target & 1023) << 2) as u16, false) & 0x003f_fc00),

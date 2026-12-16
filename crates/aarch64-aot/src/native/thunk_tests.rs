@@ -9,9 +9,10 @@
 
 use std::collections::HashMap;
 
+use wasmos_aarch64::encode::asm;
 use wasmos_aarch64::{step, Bus, BusFault, Cpu};
 
-use super::{enter, helper, Vm, DEFAULT_NAN, FRAME};
+use super::{enter, helper, Vm, DEFAULT_NAN, FRAME, HEADROOM, RESERVE};
 use crate::decode::{Reg, SP};
 use crate::lower::Layout;
 use crate::native::buffer::{Blob, Callee, Helper, Trap};
@@ -318,6 +319,87 @@ fn going_on_reads_the_deadline_again_and_unwound_ends_it() {
     assert_eq!((end, calls), (End::Returned, 2));
     thread.assert_in_globals(&vm, &memory);
     assert_eq!((cpu.x(2), cpu.x(SP), cpu.fpcr()), (crate::lower::UNWOUND, STACK, HOST_FPCR));
+}
+
+/// Where the code's call of nothing but the thunk returns to.
+fn after_the_call(blob: &Blob) -> u64 {
+    let (at, _) = blob.calls.iter().find(|&&(_, callee)| callee == Callee::Code).unwrap_or_else(|| panic!("no call"));
+    CODE + u64::from(*at) + 4
+}
+
+/// The code's records stop short of the engine's limit, to leave stack for what the code
+/// calls; when they reach where they stop, the code drops them all and goes back to where
+/// the thunk called it (`Shared::reset`), which goes on at the address it gives, with the
+/// registers where they are.
+#[test]
+fn the_code_drops_its_records_and_goes_on_from_the_thunk() {
+    let (regs, vm) = (regs(), vm());
+    let blob = enter(&regs, &vm, HOST).unwrap_or_else(|| panic!("no thunk"));
+    let (mut cpu, mut memory) = (host(), engine(&vm));
+    let (before, after) = (Thread(5), Thread(6));
+    before.to_globals(&vm, &mut memory);
+    cpu.set_x(2, VMCTX);
+    cpu.set_x(4, 0x40_1000);
+    let frame = STACK - 16;
+    let mut calls = 0;
+    let end = run(&blob, &mut cpu, &mut memory, |_, cpu, memory| {
+        calls += 1;
+        assert_eq!(cpu.x(SP), frame - u64::from(FRAME));
+        assert_eq!(memory.read(slot_at(frame, slot::LIMIT)), LIMIT + u64::from(RESERVE));
+        assert_eq!(memory.read(slot_at(frame, slot::RETURN)), after_the_call(&blob));
+        if calls == 1 {
+            // Records down to the limit, and the code's way back.
+            cpu.set_x(SP, LIMIT + u64::from(RESERVE) - 16);
+            cpu.set_x(30, 0x1234);
+            after.to_code(&regs, frame, cpu, memory);
+            cpu.set_x(regs.t0, 0x40_2000);
+            for word in [asm::sub_imm(asm::SP, 29, slot::FRAME, false), asm::ldur(30, 29, slot::offset(slot::RETURN)), asm::RET] {
+                step(cpu, memory, word).unwrap_or_else(|event| panic!("{event:?}"));
+            }
+            assert_eq!(cpu.pc(), after_the_call(&blob));
+            // `run` goes on behind the call.
+            cpu.set_pc(cpu.pc() - 4);
+        } else {
+            assert_eq!(cpu.x(regs.t0), 0x40_2000);
+            after.assert_in_code(&regs, frame, cpu, memory);
+            cpu.set_x(regs.t0, crate::lower::UNWOUND);
+        }
+        true
+    });
+    assert_eq!((end, calls), (End::Returned, 2));
+    after.assert_in_globals(&vm, &memory);
+    assert_eq!((cpu.x(2), cpu.x(SP), cpu.x(29)), (crate::lower::UNWOUND, STACK, 0xaaaa_0000 + 29));
+}
+
+/// Entered deep in the stack, by a helper the code called, the code gets the least room
+/// for records it makes progress with, and with less than that the stack is used up.
+#[test]
+fn deep_in_the_host_stack_the_code_gets_its_headroom_or_none() {
+    let (regs, vm) = (regs(), vm());
+    let blob = enter(&regs, &vm, HOST).unwrap_or_else(|| panic!("no thunk"));
+    let headroom = u64::from(HEADROOM);
+    for (room, limit) in [
+        (u64::from(RESERVE) + headroom, Some(LIMIT + u64::from(RESERVE))),
+        (u64::from(RESERVE) + headroom - 16, Some(LIMIT + u64::from(RESERVE) - 16)),
+        (headroom, Some(LIMIT)),
+        (headroom - 16, None),
+    ] {
+        let (mut cpu, mut memory) = (host(), engine(&vm));
+        Thread(1).to_globals(&vm, &mut memory);
+        let base = LIMIT + room;
+        cpu.set_x(SP, base + u64::from(FRAME) + 16);
+        cpu.set_x(2, VMCTX);
+        let mut found = None;
+        let end = run(&blob, &mut cpu, &mut memory, |_, cpu, memory| {
+            found = Some(memory.read(slot_at(cpu.x(29), slot::LIMIT)));
+            false
+        });
+        match limit {
+            Some(_) => assert_eq!(end, End::Called(Callee::Code), "{room:#x}"),
+            None => assert_eq!(end, End::Trapped(Trap::Stack), "{room:#x}"),
+        }
+        assert_eq!(found, limit, "{room:#x}");
+    }
 }
 
 #[test]

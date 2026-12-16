@@ -114,6 +114,35 @@ fn the_hosts_registers_are_the_hosts() {
     assert_eq!(why(&[0xd65f_0000 | 5 << 5], &[]), Some(Why::Indirect));
 }
 
+/// The way back to the function that entered the code, which drops every record: the host
+/// stack where that function left it, and the place it left. Nothing less, and nothing else
+/// that moves the host stack or reads that place.
+#[test]
+fn the_host_stack_goes_back_only_to_where_the_code_was_entered() {
+    let frame = asm::sub_imm(asm::SP, 29, slot::FRAME, false);
+    let back = asm::ldur(30, 29, slot::offset(slot::RETURN));
+    assert_eq!(why(&[frame, back, asm::RET], &[]), None);
+    // Anywhere else.
+    assert_eq!(why(&[asm::sub_imm(asm::SP, 29, slot::FRAME - 16, false), back, asm::RET], &[]), Some(Why::Register));
+    assert_eq!(why(&[asm::sub_imm(asm::SP, 29, slot::FRAME + 16, false), back, asm::RET], &[]), Some(Why::Register));
+    // Not to there, or not at once.
+    assert_eq!(why(&[frame, asm::ldur(30, 29, slot::offset(slot::ARG)), asm::RET], &[]), Some(Why::Stack));
+    assert_eq!(why(&[frame, asm::ldur(T1, 29, slot::offset(slot::RETURN)), asm::RET], &[]), Some(Why::Stack));
+    assert_eq!(why(&[frame, back, asm::br(T0)], &[]), Some(Why::Stack));
+    assert_eq!(why(&[frame, asm::RET], &[]), Some(Why::Stack));
+    // A branch into the middle of it.
+    let into = [asm::cbz(true, true, 3, 2), frame, back, asm::RET];
+    assert_eq!(why(&into, &[]), Some(Why::Stack));
+    // The place is read only there, and written by no instruction of the code.
+    let ends = |word: u32| why(&[word, asm::RET], &[]);
+    assert_eq!(ends(back), Some(Why::Frame));
+    assert_eq!(ends(asm::ldur(T1, 29, slot::offset(slot::RETURN))), Some(Why::Frame));
+    assert_eq!(ends(asm::stur(3, 29, slot::offset(slot::RETURN))), Some(Why::Frame));
+    // With the stack pointer moved and not tested.
+    let drifted = [asm::sub_imm(STACK, STACK, 16, false), frame, back, asm::RET];
+    assert_eq!(why(&drifted, &[]), Some(Why::Stack));
+}
+
 #[test]
 fn only_the_listed_instructions() {
     let ends = |word: u32| why(&[word, asm::RET], &[]);

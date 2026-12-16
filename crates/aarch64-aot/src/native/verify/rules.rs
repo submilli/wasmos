@@ -145,6 +145,18 @@ impl Verifier<'_> {
             let raised = next(3).is_some_and(|add| Self::imm(&add, Op::Add, stack, stack, NULL_PAGE));
             return if from && cut && based && raised { done(4, State { drift: 0, ..state }) } else { Self::refuse(at, Why::Stack) };
         }
+        // Back to the function that entered the code, with the host stack as that left it and
+        // the place it left in its slot, which nothing else reads or writes: every record on
+        // the stack is dropped.
+        if Self::imm(inst, Op::Sub, SP, 29, u64::from(slot::FRAME)) {
+            let back = next(1).is_some_and(|load| Self::load(&load, LR, 29, i64::from(slot::offset(slot::RETURN))));
+            let ret = next(2).is_some_and(|ret| ret.op == Op::Ret && ret.rn == LR);
+            return if back && ret && state.drift == 0 {
+                Ok(Some(Step { words: 3, falls: None, edge: None }))
+            } else {
+                Self::refuse(at, Why::Stack)
+            };
+        }
         Ok(None)
     }
 

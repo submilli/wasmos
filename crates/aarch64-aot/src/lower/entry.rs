@@ -8,7 +8,7 @@ use wasmtime_environ::WasmResult;
 
 use super::{Layout, Lower};
 use crate::flow::Flow;
-use crate::program::Block;
+use crate::program::{Block, Term};
 use crate::tables::{self, Handoff};
 
 impl Lower<'_, '_, '_, '_> {
@@ -29,6 +29,10 @@ impl Lower<'_, '_, '_, '_> {
             self.bias = Some(self.cx.global_get(global)?);
         }
         self.drop_reservation()?;
+        // The host stack grows by calls, and a function that makes none adds one frame.
+        if blocks.iter().any(|block| matches!(block.term, Term::Call { .. })) {
+            self.unwind_if_deep(pc);
+        }
         let start = self.addr(self.func.start);
         let at_start = self.cx.builder.ins().icmp(IntCC::Equal, pc, start);
         let fast = self.cx.builder.create_block();

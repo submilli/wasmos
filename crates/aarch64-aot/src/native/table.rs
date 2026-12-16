@@ -2,7 +2,7 @@
 
 use wasmos_aarch64::encode::{self, asm};
 
-use super::buffer::{Callee, Code, Helper, Label, Trap};
+use super::buffer::{Callee, Code, Helper, Label};
 use super::emit::Emit;
 use super::slot;
 use crate::decode::Op;
@@ -31,14 +31,19 @@ impl Emit<'_> {
     /// With an entry of the table in `t0` and its address in `t1`, for code that needs a
     /// frame: puts one under it and jumps to it.
     fn under_frame(&mut self) {
-        let t0 = self.regs.t0;
-        self.code.emit(asm::add_reg(t0, self.regs.t1, t0));
+        let (t0, t1, full) = (self.regs.t0, self.regs.t1, self.code.label());
+        // Which address it is, for when the record finds the stack used up.
+        self.code.emit(asm::stur(t1, 29, slot::offset(slot::ARG)));
+        self.code.emit(asm::add_reg(t0, t1, t0));
         self.code.emit(asm::sub_imm(t0, t0, 1, false));
-        self.push_record();
+        self.push_record(full);
         self.code.emit(asm::br(t0));
-        self.code.bind(self.f.overflow);
-        self.code.trap(Trap::Stack);
-        self.code.emit(asm::UDF);
+        self.code.bind(full);
+        self.code.emit(asm::ldur(t1, 29, slot::offset(slot::ARG)));
+        self.code.address(t0, self.shared.table);
+        self.code.emit(asm::sub_reg(t0, t1, t0));
+        self.add_const(t0, t0, self.base, t1);
+        self.code.b(self.shared.reset);
     }
 
     /// What every function uses, after the last of them: everything that branches here
@@ -54,6 +59,12 @@ impl Emit<'_> {
         self.code.call(Callee::Thunk(Helper::Fallback));
         self.code.emit(asm::ldp(asm::Index::Post, 30, t1, asm::SP, 16));
         self.code.emit(asm::eor_reg(t1, t1, self.regs.t0));
+        self.code.emit(asm::RET);
+
+        // Back in the function that entered the code, with the host stack as that left it.
+        self.code.bind(self.shared.reset);
+        self.code.emit(asm::sub_imm(asm::SP, 29, slot::FRAME, false));
+        self.code.emit(asm::ldur(30, 29, slot::offset(slot::RETURN)));
         self.code.emit(asm::RET);
     }
 

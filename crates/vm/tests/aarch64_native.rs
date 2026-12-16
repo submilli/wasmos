@@ -19,7 +19,7 @@ use aarch64_diff::cases::cases;
 use aarch64_diff::run::compare_on_the_processor;
 use support::{BaseImage, OsConfig, new_host, run_os_blocking, strs, wasm_config};
 use wasmos_abi::signal::{SIGILL, SIGSEGV, SIGTRAP};
-use wasmos_vm::{A64_NATIVE_ENV, CrashReason, Host, a64_native};
+use wasmos_vm::{A64_NATIVE_ENV, CrashReason, Host, HostConfig, a64_native};
 
 const HOW: &str = "in native code";
 
@@ -50,6 +50,11 @@ fn expected(name: &str) -> String {
 /// Runs `argv` in an OS of 256 MiB that has each of `programs` under `/bin`, beside the
 /// WebAssembly busybox as `/bin/sh`, and returns its output followed by a `status N` line.
 fn run(programs: &[&str], argv: &[&str], env: &[&str]) -> String {
+    run_on(&host(), programs, argv, env)
+}
+
+/// [`run`] on `host`.
+fn run_on(host: &Arc<Host>, programs: &[&str], argv: &[&str], env: &[&str]) -> String {
     let mut rootfs = BaseImage::new();
     let busybox: Arc<[u8]> = Arc::from(read("dyncall/busybox-v2.wasm"));
     for path in ["/bin/busybox", "/bin/sh", "/bin/echo"] {
@@ -59,7 +64,7 @@ fn run(programs: &[&str], argv: &[&str], env: &[&str]) -> String {
         rootfs.insert_file(&format!("/bin/{name}"), 0o755, read(&format!("aarch64/{name}.elf")));
     }
     let cfg = OsConfig { rootfs, argv: strs(argv), env: strs(env), memory_max: 256 << 20, ..OsConfig::default() };
-    let out = run_os_blocking(&host(), cfg).unwrap_or_else(|e| panic!("{argv:?} failed to run: {e:?}"));
+    let out = run_os_blocking(host, cfg).unwrap_or_else(|e| panic!("{argv:?} failed to run: {e:?}"));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.is_empty(), "{argv:?} wrote to stderr:\n{stderr}");
     format!("{}status {}\n", String::from_utf8_lossy(&out.stdout), out.exit_code)
@@ -168,6 +173,17 @@ fn calls_through_pointers_reach_their_functions() {
 #[test]
 fn calls_leave_nothing_on_the_host_stack() {
     assert_eq!(run(&["records"], &["/bin/records"], &[]), passes("records"));
+}
+
+/// The records of calls left by `longjmp` and by a handler's `siglongjmp` stay on the host
+/// stack until the code's share of it is used up, and then go all at once: a thread with a
+/// small stack fills it many times over here, and goes on each time (SUB-2736).
+#[test]
+fn records_left_many_times_do_not_use_up_a_small_host_stack() {
+    ask();
+    let config = HostConfig { fiber_stack_size: 1 << 20, ..HostConfig::default() };
+    let host = Arc::new(Host::new(config).unwrap_or_else(|e| panic!("Host::new: {e:?}")));
+    assert_eq!(run_on(&host, &["records"], &["/bin/records"], &[]), passes("records"));
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! The ways out of a guest function that do not go to another guest function: returning an
-//! address to the caller, and leaving for `__a64_signal`.
+//! address to the caller, leaving for `__a64_signal`, and dropping every frame on the host
+//! stack (`unwind_if_deep`).
 //!
 //! The engine gives every return its own epilogue, which restores the callee-saved registers
 //! and the frame: eight instructions or so. A function has one of these exits after every
@@ -7,11 +8,19 @@
 //! they were a good part of its code. Each kind is one block per function instead, which
 //! the places that use it jump to with the address.
 
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::I64;
 use cranelift_codegen::ir::{self, InstBuilder, Value};
 use wasmtime_environ::WasmResult;
 
-use super::Lower;
+use super::{Lower, UNWOUND};
+
+/// How much of the host stack a function that calls needs above the engine's limit when it
+/// is entered, or it drops every frame instead (`unwind_if_deep`): enough for what it calls
+/// before the next such function, which is one function that calls nothing and the module's
+/// own functions on the way to it. Small beside the least stack a thread has, so that a
+/// function entered with nothing on the host stack below it always goes on.
+const RESERVE: i64 = 32 << 10;
 
 /// The shared exit blocks of a function, created on first use.
 #[derive(Default)]
@@ -35,6 +44,31 @@ impl Lower<'_, '_, '_, '_> {
             }
         };
         self.cx.builder.ins().jump(block, &[pc.into()]);
+    }
+
+    /// At the entry of a function that calls, at `pc`, with every register in the register
+    /// file. A program that leaves calls without returning from them (`longjmp`, a handler's
+    /// `siglongjmp`, a `catch`) leaves their frames on the host stack, and goes on making
+    /// calls. When the host stack is within [`RESERVE`] of the engine's limit, the function
+    /// returns `pc` instead: every frame below gives it back too, and `__a64_enter` goes on at
+    /// `pc` with nothing on the host stack. A frame whose call is still to return loses
+    /// nothing by it: its return then reaches its function through `__a64_enter` as well.
+    pub(super) fn unwind_if_deep(&mut self, pc: Value) {
+        let Some(limit) = self.cx.stack_limit() else { return };
+        let sp = self.cx.builder.ins().get_stack_pointer(I64);
+        let floor = self.cx.builder.ins().iadd_imm_s(limit, RESERVE);
+        let deep = self.cx.builder.ins().icmp(IntCC::UnsignedLessThan, sp, floor);
+        let (check, unwind, on) = (self.cx.builder.create_block(), self.cx.builder.create_block(), self.cx.builder.create_block());
+        self.cx.builder.set_cold_block(check);
+        self.cx.builder.set_cold_block(unwind);
+        self.cx.builder.ins().brif(deep, check, &[], on, &[]);
+        // Returned, the address a program jumps to must not read as the `fork` unwind.
+        self.cx.builder.switch_to_block(check);
+        let unwound = self.cx.builder.ins().icmp_imm_u(IntCC::Equal, pc, UNWOUND as i64);
+        self.cx.builder.ins().brif(unwound, on, &[], unwind, &[]);
+        self.cx.builder.switch_to_block(unwind);
+        self.exit(pc);
+        self.cx.builder.switch_to_block(on);
     }
 
     /// Leaves the function for `__a64_signal(pc)`, with every register in the register file.
