@@ -13,6 +13,7 @@ strict consumers, runs both end-to-end test suites, and optionally copies verifi
 from __future__ import annotations
 
 import argparse
+import email.parser
 import importlib.util
 import json
 import os
@@ -21,8 +22,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import venv
+import zipfile
 from pathlib import Path
 from types import ModuleType
 
@@ -183,6 +186,40 @@ def clean_test_env(busybox_wasm: Path, wasmos_bin: Path | None) -> dict[str, str
     return env
 
 
+def assert_core_metadata(raw: bytes, source: Path) -> None:
+    msg = email.parser.Parser().parsestr(raw.decode("utf-8"))
+    for key in ("Metadata-Version", "Name", "Version", "Summary", "Description-Content-Type"):
+        val = msg.get(key)
+        if not val or not val.strip():
+            raise RuntimeError(f"{source}: missing required Core Metadata field {key!r}")
+    body = msg.get_payload()
+    if not isinstance(body, str) or not body.strip():
+        raise RuntimeError(f"{source}: missing long description payload in metadata")
+
+
+def validate_python_distributions(wheels: list[Path], sdists: list[Path]) -> None:
+    for whl in wheels:
+        with zipfile.ZipFile(whl, "r") as zf:
+            names = set(zf.namelist())
+            meta_files = [n for n in names if n.endswith(".dist-info/METADATA")]
+            wheel_files = [n for n in names if n.endswith(".dist-info/WHEEL")]
+            record_files = [n for n in names if n.endswith(".dist-info/RECORD")]
+            if len(meta_files) != 1 or len(wheel_files) != 1 or len(record_files) != 1:
+                raise RuntimeError(f"{whl}: malformed .dist-info layout ({sorted(names)})")
+            assert_core_metadata(zf.read(meta_files[0]), whl)
+    for sdist in sdists:
+        prefix = sdist.name[: -len(".tar.gz")]
+        with tarfile.open(sdist, "r:gz") as tf:
+            members = tf.getnames()
+            pkg_info_member = f"{prefix}/PKG-INFO"
+            if pkg_info_member not in members:
+                raise RuntimeError(f"{sdist}: missing PEP 517/643 {pkg_info_member}")
+            extracted = tf.extractfile(pkg_info_member)
+            if extracted is None:
+                raise RuntimeError(f"{sdist}: unreadable {pkg_info_member}")
+            assert_core_metadata(extracted.read(), sdist)
+
+
 def verify_python_sdk(
     ffi_lib: Path,
     busybox_wasm: Path,
@@ -208,12 +245,14 @@ def verify_python_sdk(
         )
         print(f"Built wheels: {client_whl.name}, {wasmos_whl.name}", flush=True)
 
-        sdists: list[Path] = []
-        if artifacts_dir is not None and include_universal:
-            sdist_dir = tmp / "sdists"
-            sdist_dir.mkdir(parents=True)
-            sdists.append(run_pep517_hook(py_root / "wasmos-client", "build_sdist", sdist_dir, py_env))
-            sdists.append(run_pep517_hook(py_root / "wasmos", "build_sdist", sdist_dir, py_env))
+        sdist_dir = tmp / "sdists"
+        sdist_dir.mkdir(parents=True)
+        sdists = [
+            run_pep517_hook(py_root / "wasmos-client", "build_sdist", sdist_dir, py_env),
+            run_pep517_hook(py_root / "wasmos", "build_sdist", sdist_dir, py_env),
+        ]
+        validate_python_distributions([client_whl, wasmos_whl], sdists)
+        print(f"Built & verified sdists: {', '.join(s.name for s in sdists)}", flush=True)
 
         venv_dir = tmp / "venv"
         try:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import os
 import re
 import tarfile
@@ -31,7 +32,14 @@ def normalize_pep440(raw: str) -> str:
 
 
 def active_version() -> str:
-    return normalize_pep440(os.environ.get("WASMOS_PY_VERSION", DEFAULT_VERSION))
+    if env_ver := os.environ.get("WASMOS_PY_VERSION"):
+        return normalize_pep440(env_ver)
+    pkg_info = HERE / "PKG-INFO"
+    if pkg_info.is_file():
+        for line in pkg_info.read_text(encoding="utf-8").splitlines():
+            if line.startswith("Version:"):
+                return normalize_pep440(line.split(":", 1)[1])
+    return normalize_pep440(DEFAULT_VERSION)
 
 
 VERSION = DEFAULT_VERSION
@@ -113,6 +121,13 @@ def build_editable(
     return _write_wheel(wheel_directory, editable=True)
 
 
+def _add_tar_bytes(tf: tarfile.TarFile, arcname: str, payload: bytes) -> None:
+    info = tarfile.TarInfo(arcname)
+    info.size = len(payload)
+    info.mode = 0o644
+    tf.addfile(info, io.BytesIO(payload))
+
+
 def build_sdist(
     sdist_directory: str,
     config_settings: Mapping[str, Any] | None = None,
@@ -123,11 +138,12 @@ def build_sdist(
     sdist_path = Path(sdist_directory) / sdist_name
     prefix = f"{DIST}-{ver}"
     with tarfile.open(sdist_path, "w:gz") as tf:
+        _add_tar_bytes(tf, f"{prefix}/PKG-INFO", _metadata_bytes(ver))
         for rel in ("pyproject.toml", "README.md", "_build_backend.py"):
             p = HERE / rel
             if p.is_file():
-                tf.add(p, arcname=f"{prefix}/{rel}")
+                _add_tar_bytes(tf, f"{prefix}/{rel}", p.read_bytes())
         for file in sorted(SRC.rglob("*")):
             if file.is_file() and "__pycache__" not in file.parts:
-                tf.add(file, arcname=f"{prefix}/{file.relative_to(HERE).as_posix()}")
+                _add_tar_bytes(tf, f"{prefix}/{file.relative_to(HERE).as_posix()}", file.read_bytes())
     return sdist_name
