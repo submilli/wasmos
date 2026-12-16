@@ -119,7 +119,9 @@ static void describe(int sig, siginfo_t *si, void *ctx) {
     sayn("frame record holds x29 and x30", record[0] == uc->uc_mcontext.regs[29] && record[1] == uc->uc_mcontext.regs[30]);
     sayn("fpsimd record leads the reserved area", fp->head.magic == FPSIMD_MAGIC && fp->head.size == sizeof *fp);
     sayn("a record of zeros ends the list", records >= 1 && records < 16 && rec->magic == 0 && rec->size == 0);
-    sayn("not on an alternate stack", uc->uc_stack.ss_flags == SS_DISABLE);
+    // The alternate stack as `sigaltstack` set it: never, so zeros, though `sigaltstack`
+    // would report `SS_DISABLE`.
+    sayn("no alternate stack was ever set", uc->uc_stack.ss_sp == 0 && uc->uc_stack.ss_flags == 0 && uc->uc_stack.ss_size == 0);
 }
 
 static void test_arguments(void) {
@@ -365,8 +367,40 @@ static void on_stack(int sig) {
     raise(SIGUSR2);
 }
 
+static char alt2[16384];
+static stack_t frame_stack, next_stack;
+static int set_in_handler;
+
+// Keeps the `uc_stack` of its frame, then changes the stack: in the `ucontext`, which the
+// return from the handler applies, or with `sigaltstack`, which that return undoes.
+static void change_stack(int sig, siginfo_t *si, void *ctx) {
+    ucontext_t *uc = ctx;
+    (void)sig;
+    (void)si;
+    frame_stack = uc->uc_stack;
+    if (set_in_handler) {
+        sigaltstack(&next_stack, 0);
+    } else {
+        uc->uc_stack = next_stack;
+    }
+}
+
+static stack_t inner_stack;
+
+// Runs on the alternate stack and has a handler that changes the stack interrupt it.
+static void interrupted_on_stack(int sig) {
+    (void)sig;
+    raise(SIGUSR2);
+    sigaltstack(0, &inner_stack);
+}
+
+static int is_stack(stack_t s, void *sp, size_t size, int flags) {
+    return s.ss_sp == sp && s.ss_size == size && s.ss_flags == flags;
+}
+
 static void test_altstack(void) {
     stack_t ss, cur;
+    struct sigaction sa;
     ss.ss_sp = alt;
     ss.ss_size = sizeof alt;
     ss.ss_flags = 0;
@@ -377,8 +411,46 @@ static void test_altstack(void) {
     raise(SIGUSR1);
     sigaltstack(0, &cur);
     sayn("after: on the stack", (cur.ss_flags & SS_ONSTACK) != 0);
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = change_stack;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR1, &sa, 0);
+    next_stack.ss_sp = alt2;
+    next_stack.ss_size = sizeof alt2;
+    next_stack.ss_flags = 0;
+    raise(SIGUSR1);
+    sayn("the frame holds the stack as it was set", is_stack(frame_stack, alt, sizeof alt, 0));
+    sigaltstack(0, &cur);
+    sayn("the return set the stack the handler put in its context", is_stack(cur, alt2, sizeof alt2, 0));
+    set_in_handler = 1;
+    next_stack.ss_sp = alt;
+    raise(SIGUSR1);
+    sigaltstack(0, &cur);
+    sayn("and undid a sigaltstack in the handler", is_stack(cur, alt2, sizeof alt2, 0));
+    // A handler on the alternate stack can change it for code that is not on it.
+    set_in_handler = 0;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGUSR1, &sa, 0);
+    raise(SIGUSR1);
+    sigaltstack(0, &cur);
+    sayn("a handler on the stack changed it for the code it returned to", is_stack(frame_stack, alt2, sizeof alt2, 0) && is_stack(cur, alt, sizeof alt2, 0));
+    // But not for a handler on the stack that it interrupted.
+    sigaction(SIGUSR2, &sa, 0);
+    install(SIGUSR1, interrupted_on_stack, SA_ONSTACK);
+    next_stack.ss_sp = alt2;
+    raise(SIGUSR1);
+    sayn("but not for a handler on the stack it interrupted", is_stack(inner_stack, alt, sizeof alt2, SS_ONSTACK));
+
     ss.ss_flags = SS_DISABLE;
     sigaltstack(&ss, 0);
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR1, &sa, 0);
+    next_stack.ss_sp = 0;
+    next_stack.ss_size = 0;
+    next_stack.ss_flags = SS_DISABLE;
+    raise(SIGUSR1);
+    sayn("a disabled stack is SS_DISABLE in the frame", is_stack(frame_stack, 0, 0, SS_DISABLE));
 }
 
 // --- leaving a handler with siglongjmp ---

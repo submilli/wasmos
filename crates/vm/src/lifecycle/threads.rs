@@ -416,6 +416,7 @@ pub(crate) async fn spawn_cloned_thread(
                 );
                 thread.charge = Some(thread_charge);
                 k.threads.insert(req.child_tid, thread);
+                k.sig2.start_thread(req.child_tid);
                 if let Some(p) = k.processes.get_mut(&pid) {
                     p.threads.push(req.child_tid);
                 }

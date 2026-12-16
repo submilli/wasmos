@@ -550,7 +550,7 @@ for (;;) {
   4. It applies `SA_RESETHAND`.
 - If the frame cannot be written because the stack is not mapped or not writable, the process ends with `SIGSEGV`.
 
-**`SYS_rt_sigreturn(frame)`** sets the thread's signal mask from `frame->uc.uc_sigmask` and returns 0. A handler may edit that field to change the mask it returns to. An unreadable frame ends the process with `SIGSEGV`.
+**`SYS_rt_sigreturn(frame)`** sets the thread's signal mask from `frame->uc.uc_sigmask`, sets its alternate stack from `frame->uc.uc_stack` as `sigaltstack` would for a thread whose stack pointer is `frame->uc.uc_mcontext.sp` ([10.4](#104-the-alternate-stack)), and returns 0. A handler may edit either field to change what it returns to. A `uc_stack` that `sigaltstack` would refuse is ignored, as Linux ignores it: so a handler on the alternate stack can change it for code it returns to that is not on it, and one that returns to code on it cannot. An unreadable frame ends the process with `SIGSEGV`.
 
 Rules:
 
@@ -564,6 +564,8 @@ Rules:
 ### 10.4 The alternate stack
 
 `sigaltstack` works as on Linux. The kernel decides whether the thread is on its alternate stack by comparing a stack pointer with the registered range: the `sp` passed to `SYS_sigdeliver` during delivery, and the thread's `__stack_pointer` global inside `sigaltstack` itself (for an `ecall` of RV64 code, the code's `sp`: [12.4](#124-system-calls-from-rv64-code)). No counter is involved, so a `siglongjmp` off the alternate stack leaves nothing stale.
+
+The kernel keeps each thread's alternate stack as `sigaltstack` set it, flags included, and that is what a signal frame's `uc_stack` holds, as on Linux: `ss_flags` is the flags the program passed (0, or `SS_AUTODISARM`), never `SS_ONSTACK`, and `SS_DISABLE` with a null stack only once the stack was disabled. `sigaltstack` reports the old stack as Linux does instead: `SS_DISABLE` when there is none and `SS_ONSTACK` on it. A program starts with zeros, a new thread with `SS_DISABLE`, and a forked child with its parent's. `execve` and `SYS_spawn` keep the flags and drop the stack, which was memory of the program before. A stack set with `SS_AUTODISARM` is disabled by the delivery of any signal, and the return from the handler sets it again from the frame.
 
 ### 10.5 Structures and constants
 
@@ -1394,7 +1396,7 @@ The translated module takes signals at the places of [16.6](#166-signals) and de
 
 The handler runs with `x0` the signal number, `x1` the `siginfo`, `x2` the `ucontext`, `sp` the frame, `x29` the frame record, and `x30` an address that is not code. All three arguments are passed whether or not the handler was installed with `SA_SIGINFO`. `SA_RESTORER` is accepted and the restorer is not used: a handler returns to the module's address.
 
-**Return.** A handler that returns jumps to that address, and the module does what `rt_sigreturn` does; a handler may also issue `rt_sigreturn` itself. The frame is the one at `sp`. The signal mask comes from `uc_sigmask`, and every general register, `sp`, `pc` and the flags are loaded from the frame. The floating-point registers, `FPSR` and `FPCR` are loaded if the record at 592 still has its magic, and keep their values otherwise. A handler that changes its `ucontext` changes where and with what the interrupted code continues.
+**Return.** A handler that returns jumps to that address, and the module does what `rt_sigreturn` does; a handler may also issue `rt_sigreturn` itself. The frame is the one at `sp`. The signal mask comes from `uc_sigmask` and the alternate stack from `uc_stack`, set for the `sp` of the frame ([10.3](#103-delivery)), and every general register, `sp`, `pc` and the flags are loaded from the frame. The floating-point registers, `FPSR` and `FPCR` are loaded if the record at 592 still has its magic, and keep their values otherwise. A handler that changes its `ucontext` changes where and with what the interrupted code continues.
 
 **Restart**, **no nesting on the native stack** and **a null pointer** are as in 16.6: a restarted call is made again with `pc` at the `svc` and `x0` the first argument; and a load, store, exclusive or atomic access whose address is in the null page raises `SIGSEGV` with `SEGV_MAPERR`, and a handler runs with `pc` at the faulting instruction and every register as before it. That holds for the loads and stores of SIMD registers too. A handler may return to the faulting instruction (for example after repairing the faulting register, or with `SA_RESETHAND`), advance `pc` past it, or redirect `pc` elsewhere: an address in the middle of a translated block is stepped by `submilli.__a64_resume` on the reference executor until execution reaches a block start or another signal.
 
@@ -1404,7 +1406,7 @@ Differences from Linux:
 
 - Any other signal caused by a fault (an access outside the null page, a misaligned atomic, a stack overflow) takes its default action, so a handler for a fault runs only for a null pointer, `brk`, or an illegal instruction.
 - Two frames go on the stack, 5104 bytes together. `MINSIGSTKSZ` is 5120 on arm64, so an alternate stack of the minimum size holds them.
-- `rt_sigreturn` does not apply a `uc_stack` that the handler changed, and ignores records of the frame other than `fpsimd_context`.
+- `rt_sigreturn` ignores records of the frame other than `fpsimd_context`.
 - `pstate` has the flags and nothing else; the bits a handler sets there besides the flags are dropped.
 
 ### 18.7 Backtraces

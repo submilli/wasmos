@@ -141,7 +141,8 @@ pub enum SignalTarget {
     Process(i32),
 }
 
-/// Returns a disabled `stack_t` (`SS_DISABLE`).
+/// Returns a disabled `stack_t` (`SS_DISABLE`), what a thread's alternate stack is when it was
+/// disabled. One that was never set is all zeros.
 #[must_use]
 pub const fn disabled_alt_stack() -> StackT {
     StackT {
@@ -216,15 +217,36 @@ impl SignalsV2 {
         self.faults.remove(&tid);
     }
 
-    /// Cleans up per-thread ABI v2 signal state across `execve` (`docs/arch.md` §7.3).
-    pub fn prepare_exec(&mut self, pid: i32, old_tids: &[i32], _caller_tid: i32) {
+    /// A new thread starts with its alternate stack disabled, as one Linux makes with
+    /// `CLONE_VM` and without `CLONE_VFORK` does; a new process has its creator's.
+    pub fn start_thread(&mut self, tid: i32) {
+        self.alt_stacks.insert(tid, disabled_alt_stack());
+    }
+
+    /// What a program `tid` runs with `execve` keeps of its alternate stack: the flags, not
+    /// the stack, which was memory of the program before (Linux's `begin_new_exec`).
+    #[must_use]
+    pub fn alt_stack_after_exec(&self, tid: i32) -> Option<StackT> {
+        let flags = self.alt_stacks.get(&tid)?.ss_flags;
+        (flags != 0).then_some(StackT { ss_sp: 0, ss_flags: flags, ss_size: 0 })
+    }
+
+    /// Cleans up per-thread ABI v2 signal state across `execve` (`docs/arch.md` §7.3). The
+    /// caller goes on as thread `pid`.
+    pub fn prepare_exec(&mut self, pid: i32, old_tids: &[i32], caller_tid: i32) {
+        let kept = self.alt_stack_after_exec(caller_tid);
         for &old_tid in old_tids {
             self.forget_thread(old_tid);
         }
         self.forget_thread(pid);
+        if let Some(alt) = kept {
+            self.alt_stacks.insert(pid, alt);
+        }
     }
 }
 
+#[cfg(test)]
+mod altstack_tests;
 #[cfg(test)]
 mod fault_tests;
 #[cfg(test)]

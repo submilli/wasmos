@@ -24,6 +24,9 @@ jobs:
       - name: Verify focused C fixtures and run libc-test baseline in Alpine 3.21 (aarch64-linux-musl)
         run: python3 tests/conformance/gen-aarch64-reference.py --check
 
+      - name: Run the linux/aarch64 fixtures on Linux and compare them with their expectations
+        run: sh crates/kernel/tests/fixtures/aarch64/check-native.sh
+
       - name: Upload aarch64-linux-musl reference results
         if: always()
         uses: actions/upload-artifact@v4

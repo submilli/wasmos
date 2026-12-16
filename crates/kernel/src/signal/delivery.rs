@@ -29,23 +29,64 @@ fn kill_with_sigsegv_mem(kernel: &mut KernelState) -> SignalFault {
     SignalFault
 }
 
-fn on_alt_stack(alt: &StackT, sp: u64) -> bool {
-    (alt.ss_flags & SS_DISABLE) == 0
-        && sp > alt.ss_sp
-        && sp <= alt.ss_sp.saturating_add(alt.ss_size)
+/// The alternate stack of `tid` as `sigaltstack` set it, flags included (Linux's
+/// `sas_ss_sp`, `sas_ss_size` and `sas_ss_flags`). A thread that never set one has zeros.
+fn alt_stack_of(kernel: &KernelState, tid: i32) -> StackT {
+    kernel.sig2.alt_stacks.get(&tid).copied().unwrap_or_default()
 }
 
-fn report_alt_stack(alt: StackT, on_stack: bool) -> StackT {
-    if (alt.ss_flags & SS_DISABLE) != 0 {
-        disabled_alt_stack()
+/// Whether `sp` is on `alt` (Linux's `on_sig_stack`). A stack that disarms itself is never
+/// one a thread is on: delivery disabled it.
+fn on_alt_stack(alt: &StackT, sp: u64) -> bool {
+    (alt.ss_flags & SS_AUTODISARM) == 0
+        && sp > alt.ss_sp
+        && sp.saturating_sub(alt.ss_sp) <= alt.ss_size
+}
+
+/// `SS_DISABLE` without a stack, `SS_ONSTACK` on it, else 0 (Linux's `sas_ss_flags`).
+fn alt_stack_state(alt: &StackT, sp: u64) -> i32 {
+    if alt.ss_size == 0 {
+        SS_DISABLE
+    } else if on_alt_stack(alt, sp) {
+        SS_ONSTACK
     } else {
-        let base = if on_stack { SS_ONSTACK } else { 0 };
-        StackT {
-            ss_sp: alt.ss_sp,
-            ss_flags: base | (alt.ss_flags & SS_AUTODISARM),
-            ss_size: alt.ss_size,
-        }
+        0
     }
+}
+
+/// What `sigaltstack` reports as the old stack. A signal frame holds the stack as it was set
+/// instead, as Linux's does.
+fn report_alt_stack(alt: StackT, sp: u64) -> StackT {
+    StackT { ss_flags: alt_stack_state(&alt, sp) | (alt.ss_flags & SS_AUTODISARM), ..alt }
+}
+
+/// Sets `tid`'s alternate stack to `new` for a thread at `sp` (Linux's `do_sigaltstack`), from
+/// `sigaltstack` or from the `uc_stack` of the frame a handler returns through.
+fn set_alt_stack(kernel: &mut KernelState, tid: i32, sp: u64, new: StackT) -> Result<(), Errno> {
+    let current = alt_stack_of(kernel, tid);
+    if on_alt_stack(&current, sp) {
+        return Err(Errno::Eperm);
+    }
+    let mode = new.ss_flags & !SS_AUTODISARM;
+    if mode != 0 && mode != SS_ONSTACK && mode != SS_DISABLE {
+        return Err(Errno::Einval);
+    }
+    if new == current {
+        return Ok(());
+    }
+    let new = if mode == SS_DISABLE {
+        StackT { ss_sp: 0, ss_flags: new.ss_flags, ss_size: 0 }
+    } else if new.ss_size < MINSIGSTKSZ {
+        return Err(Errno::Enomem);
+    } else {
+        new
+    };
+    if new == StackT::default() {
+        kernel.sig2.alt_stacks.remove(&tid);
+    } else {
+        kernel.sig2.alt_stacks.insert(tid, new);
+    }
+    Ok(())
 }
 
 /// Publishes `signal_pending` in `tid`'s kernel block (`docs/abi.md` §10.2).
@@ -151,11 +192,10 @@ pub fn sys_sigdeliver_mem(
         return Ok(0);
     };
     let saved_mask = kernel.sig2.suspend_saved.remove(&tid).unwrap_or(blocked);
-    let alt = kernel.sig2.alt_stacks.get(&tid).copied().unwrap_or_else(disabled_alt_stack);
+    let alt = alt_stack_of(kernel, tid);
     let act = kernel.signal_action(pid, sig);
 
-    let was_on_alt = on_alt_stack(&alt, sp);
-    let use_alt = (act.flags & SA_ONSTACK) != 0 && (alt.ss_flags & SS_DISABLE) == 0 && !was_on_alt;
+    let use_alt = (act.flags & SA_ONSTACK) != 0 && alt_stack_state(&alt, sp) == 0;
     let top = if use_alt { alt.ss_sp.saturating_add(alt.ss_size) } else { sp };
     let frame_bytes = u64::try_from(SigFrame::BYTES).unwrap_or(u64::MAX);
     let Some(frame_addr) = top
@@ -166,7 +206,6 @@ pub fn sys_sigdeliver_mem(
         return Err(kill_with_sigsegv_mem(kernel));
     };
 
-    let uc_stack = report_alt_stack(alt, was_on_alt);
     let frame = SigFrame {
         handler: act.handler,
         flags: u32::try_from(act.flags & 0xffff_ffff).unwrap_or(0),
@@ -175,7 +214,7 @@ pub fn sys_sigdeliver_mem(
         uc: UContext {
             uc_flags: 0,
             uc_link: 0,
-            uc_stack,
+            uc_stack: alt,
             uc_sigmask: saved_mask,
             uc_mcontext: MContext { sp, pc, fault_address: info.si_addr, a64_regs },
         },
@@ -183,8 +222,10 @@ pub fn sys_sigdeliver_mem(
     if mem.write_struct(frame_addr, &frame).is_err() {
         return Err(kill_with_sigsegv_mem(kernel));
     }
-    if (alt.ss_flags & SS_DISABLE) == 0 && (alt.ss_flags & SS_AUTODISARM) != 0 {
-        kernel.sig2.alt_stacks.remove(&tid);
+    // Disarmed by any signal, whatever stack its handler runs on; the return from the
+    // handler sets it again from the frame.
+    if (alt.ss_flags & SS_AUTODISARM) != 0 {
+        kernel.sig2.alt_stacks.insert(tid, disabled_alt_stack());
     }
 
     if let Some(t) = kernel.threads.get_mut(&tid) {
@@ -220,21 +261,13 @@ pub fn sys_rt_sigreturn_mem(
     if let Ok(t) = kernel.active_thread_mut() {
         t.sig_blocked = mask & !UNBLOCKABLE;
     }
-    let stack_off = SigFrame::UC_OFFSET.saturating_add(UContext::UC_STACK_OFFSET);
-    let stack_at = frame.saturating_add(u64::try_from(stack_off).unwrap_or(0));
-    if let std::collections::btree_map::Entry::Vacant(slot) = kernel.sig2.alt_stacks.entry(tid) {
-        if let Ok(uc_stack) = mem.read_struct::<StackT>(stack_at) {
-            if (uc_stack.ss_flags & SS_AUTODISARM) != 0
-                && (uc_stack.ss_flags & SS_DISABLE) == 0
-                && uc_stack.ss_size >= MINSIGSTKSZ
-            {
-                slot.insert(StackT {
-                    ss_sp: uc_stack.ss_sp,
-                    ss_flags: SS_AUTODISARM,
-                    ss_size: uc_stack.ss_size,
-                });
-            }
-        }
+    // The return sets the alternate stack the frame holds, which the handler may have
+    // changed, as Linux's `restore_altstack` does: for the stack pointer it returns to, after
+    // the registers, so a handler on the alternate stack can change it for code that is not.
+    // A refusal is ignored.
+    let uc_at = frame.saturating_add(u64::try_from(SigFrame::UC_OFFSET).unwrap_or(0));
+    if let Ok(uc) = mem.read_struct::<UContext>(uc_at) {
+        let _ = set_alt_stack(kernel, tid, uc.uc_mcontext.sp, uc.uc_stack);
     }
     Ok(0)
 }
@@ -249,37 +282,13 @@ pub fn sys_sigaltstack_mem(
     old_ptr: u64,
 ) -> Result<i64, Errno> {
     let tid = kernel.current_tid;
-    let current = kernel.sig2.alt_stacks.get(&tid).copied().unwrap_or_else(disabled_alt_stack);
-    let on_stack = on_alt_stack(&current, sp);
-
-    if old_ptr != 0 {
-        mem.write_struct(old_ptr, &report_alt_stack(current, on_stack))?;
+    let new = if new_ptr == 0 { None } else { Some(mem.read_struct::<StackT>(new_ptr)?) };
+    let old = report_alt_stack(alt_stack_of(kernel, tid), sp);
+    if let Some(new) = new {
+        set_alt_stack(kernel, tid, sp, new)?;
     }
-    if new_ptr != 0 {
-        if on_stack {
-            return Err(Errno::Eperm);
-        }
-        let new = mem.read_struct::<StackT>(new_ptr)?;
-        let allowed = SS_DISABLE | SS_ONSTACK | SS_AUTODISARM;
-        let mode = new.ss_flags & !SS_AUTODISARM;
-        if (new.ss_flags & !allowed) != 0 || mode == (SS_DISABLE | SS_ONSTACK) {
-            return Err(Errno::Einval);
-        }
-        if (mode & SS_DISABLE) != 0 {
-            kernel.sig2.alt_stacks.remove(&tid);
-        } else {
-            if new.ss_size < MINSIGSTKSZ {
-                return Err(Errno::Enomem);
-            }
-            kernel.sig2.alt_stacks.insert(
-                tid,
-                StackT {
-                    ss_sp: new.ss_sp,
-                    ss_flags: new.ss_flags & SS_AUTODISARM,
-                    ss_size: new.ss_size,
-                },
-            );
-        }
+    if old_ptr != 0 {
+        mem.write_struct(old_ptr, &old)?;
     }
     Ok(0)
 }

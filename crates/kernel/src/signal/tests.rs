@@ -292,6 +292,15 @@ fn sigaltstack_sigdeliver_and_sigreturn_roundtrip_on_vec_guest_mem() {
         sys_sigaltstack_mem(&mut k, &mut mem, alt_base.saturating_add(64), new_ss_ptr, old_ss_ptr),
         Err(Errno::Eperm)
     );
+    // A refused call writes nothing back, as on Linux.
+    let untouched = mem
+        .read_array::<{ StackT::BYTES }>(old_ss_ptr)
+        .and_then(|r| StackT::decode(&r));
+    assert_eq!(untouched.map(|s| s.ss_flags), Ok(SS_DISABLE));
+    assert_eq!(
+        sys_sigaltstack_mem(&mut k, &mut mem, alt_base.saturating_add(64), 0, old_ss_ptr),
+        Ok(0)
+    );
     let active = mem
         .read_array::<{ StackT::BYTES }>(old_ss_ptr)
         .and_then(|r| StackT::decode(&r));

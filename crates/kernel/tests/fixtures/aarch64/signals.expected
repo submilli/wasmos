@@ -9,7 +9,7 @@ frame record is above the frame 1
 frame record holds x29 and x30 1
 fpsimd record leads the reserved area 1
 a record of zeros ends the list 1
-not on an alternate stack 1
+no alternate stack was ever set 1
 raise returned
 context holds v16 to v18 1
 context holds fpsr 1
@@ -43,6 +43,12 @@ kernel says on the stack 1
 changing it fails 1
 plain handler on the alternate stack 1
 after: on the stack 0
+the frame holds the stack as it was set 1
+the return set the stack the handler put in its context 1
+and undid a sigaltstack in the handler 1
+a handler on the stack changed it for the code it returned to 1
+but not for a handler on the stack it interrupted 1
+a disabled stack is SS_DISABLE in the frame 1
 jumped out of a handler with 10
 USR1 blocked 0
 jumped out of a loop with 12

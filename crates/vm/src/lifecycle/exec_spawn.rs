@@ -368,6 +368,9 @@ pub(crate) async fn spawn_new_process(
                     build_thread_entry(child, child, kb_addr, None, Vec::new(), sig_blocked, 0);
                 thread.charge = Some(thread_charge);
                 k.threads.insert(child, thread);
+                if let Some(alt) = k.sig2.alt_stack_after_exec(parent_tid) {
+                    k.sig2.alt_stacks.insert(child, alt);
+                }
                 let (started, oom_score_adj) =
                     (k.clock.monotonic_elapsed(), k.processes.get(&parent_pid).map_or(0, |p| p.oom_score_adj));
                 k.processes.insert(

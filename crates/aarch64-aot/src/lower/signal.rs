@@ -14,7 +14,8 @@
 //! - **Return**, `__a64_sigreturn`. `x30` was an address whose table slot holds this function,
 //!   so a handler that returns arrives here, and so does one that issues `rt_sigreturn`. Every
 //!   register is loaded back from the frame at `sp`: whatever the handler changed in its
-//!   `ucontext` takes effect, the address to continue at included.
+//!   `ucontext` takes effect, the address to continue at, the mask and the alternate stack
+//!   (`uc_stack`) included.
 //!
 //! Neither keeps a native frame alive while the handler runs. Each hands the address to
 //! continue at to its caller, which returns it down to the loop in `__a64_enter` (see the
@@ -76,6 +77,8 @@ const K_SIGNO: u32 = SigFrame::SIGNO_OFFSET as u32;
 const K_INFO: u32 = SigFrame::INFO_OFFSET as u32;
 const K_UC_STACK: u32 = (SigFrame::UC_OFFSET as u32).saturating_add(UContext::UC_STACK_OFFSET as u32);
 const K_UC_SIGMASK: u32 = SigFrame::UC_SIGMASK_OFFSET as u32;
+/// `uc_mcontext.sp`, the first word of the kernel's `mcontext_t`.
+const K_UC_SP: u32 = (SigFrame::UC_OFFSET as u32).saturating_add(UContext::UC_MCONTEXT_OFFSET as u32);
 
 fn copy_words(cx: &mut ForeignCx<'_, '_, '_>, from: (Value, u32), to: (Value, u32), words: u32) {
     for word in 0..words {
@@ -200,10 +203,13 @@ pub fn sigreturn_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Wa
         return Ok(());
     };
     let frame = cx.global_get(Layout::SP)?;
-    // The kernel takes the mask from its own frame, which is right above this one. The
-    // handler may have changed the mask in the `ucontext` it was given.
+    // The kernel takes the mask and the alternate stack from its own frame, which is right
+    // above this one, and asks whether the `sp` returned to is on the alternate stack. The
+    // handler may have changed any of them in the `ucontext` it was given.
     let kframe = cx.builder.ins().iadd_imm_s(frame, i64::from(BELOW_KERNEL));
     copy_words(cx, (frame, UC_SIGMASK), (kframe, K_UC_SIGMASK), 1);
+    copy_words(cx, (frame, UC_STACK), (kframe, K_UC_STACK), 3);
+    copy_words(cx, (frame, SP), (kframe, K_UC_SP), 1);
     if cx.call(rt_sigreturn.func, &[kframe])?.is_none() {
         return Ok(());
     }

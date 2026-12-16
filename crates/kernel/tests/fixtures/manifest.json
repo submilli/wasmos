@@ -462,8 +462,8 @@
     },
     {
       "path": "aarch64/signals.elf",
-      "sha256": "d6d62043c462de7dae47e5e8223d78c1f984e6997f9dd2ed8ec318a3dec3bd2c",
-      "size": 19888,
+      "sha256": "589dc4016652f8681cf865d86ea85df9eb4ba1987c77f6ad0b5ee3bd519e82cc",
+      "size": 21056,
       "abi_major": 2,
       "source": "aarch64/signals.c",
       "expected": "aarch64/signals.expected",
