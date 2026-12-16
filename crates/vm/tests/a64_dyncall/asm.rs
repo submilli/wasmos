@@ -127,6 +127,41 @@ pub fn strw(rt: u8, rn: u8, offset: u32) -> u32 {
     0xb900_0000 | (offset / 4) << 10 | r(rn) << 5 | r(rt)
 }
 
+/// `stp xt, xt2, [xn]`.
+pub fn stp(rt: u8, rt2: u8, rn: u8) -> u32 {
+    0xa900_0000 | r(rt2) << 10 | r(rn) << 5 | r(rt)
+}
+
+/// `stp wt, wt2, [xn]`.
+pub fn stpw(rt: u8, rt2: u8, rn: u8) -> u32 {
+    0x2900_0000 | r(rt2) << 10 | r(rn) << 5 | r(rt)
+}
+
+/// `stp st, st2, [xn]`.
+pub fn stps(rt: u8, rt2: u8, rn: u8) -> u32 {
+    0x2d00_0000 | r(rt2) << 10 | r(rn) << 5 | r(rt)
+}
+
+/// `stp dt, dt2, [xn]`.
+pub fn stpd(rt: u8, rt2: u8, rn: u8) -> u32 {
+    0x6d00_0000 | r(rt2) << 10 | r(rn) << 5 | r(rt)
+}
+
+/// `stp qt, qt2, [xn]`.
+pub fn stpq(rt: u8, rt2: u8, rn: u8) -> u32 {
+    0xad00_0000 | r(rt2) << 10 | r(rn) << 5 | r(rt)
+}
+
+/// `st1 {vt.16b - v(t+3).16b}, [xn]`: 64 bytes from four registers.
+pub fn st1x4(rt: u8, rn: u8) -> u32 {
+    0x4c00_2000 | r(rn) << 5 | r(rt)
+}
+
+/// `dup vd.2d, xn`.
+pub fn dup2d(rd: u8, rn: u8) -> u32 {
+    0x4e08_0c00 | r(rn) << 5 | r(rd)
+}
+
 /// `ldxr xt, [xn]`.
 pub fn ldxr(rt: u8, rn: u8) -> u32 {
     0xc85f_7c00 | r(rn) << 5 | r(rt)

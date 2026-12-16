@@ -10,13 +10,15 @@
 mod a64_dyncall;
 mod support;
 
-use a64_dyncall::asm::{BRK, RET, UDF, addi, b, br, cbnz, ldr, ldxr, mov64, movz, str, subsi};
+use a64_dyncall::asm::{
+    BRK, RET, UDF, addi, b, br, cbnz, dup2d, ldr, ldxr, mov64, movz, st1x4, stp, stpd, stpq, stps, stpw, str, subsi,
+};
 use a64_dyncall::{CODE, Code, Guest, RW, RX, STACK_POINTER, V, with_signal_poll};
-use support::{Arg, PAGE_SIZE, WasmProg, decode_i64s, push_sleb, push_uleb};
+use support::{Arg, PAGE_SIZE, WasmProg, decode_i64s, linux, push_sleb, push_uleb};
 
 // Every guest runs twice: interpreted, and translated (`docs/arch.md` §8.13).
 use a64_dyncall::run_wasm;
-use wasmos_abi::signal::{ILL_ILLOPC, MContext, SEGV_MAPERR, SIG_BLOCK, SigFrame, UContext};
+use wasmos_abi::signal::{ILL_ILLOPC, MContext, SEGV_ACCERR, SEGV_MAPERR, SIG_BLOCK, SigFrame, UContext};
 use wasmos_kernel::signal::{SIGBUS, SIGILL, SIGSEGV, SIGTRAP};
 
 /// Marks how far a guest got: every guest here calls a function that returns this first.
@@ -236,4 +238,66 @@ fn a_fault_the_thread_blocks_ends_the_process_as_without_a_handler() {
     assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV), "crashes: {:#?}", out.crashes);
     assert!(out.stdout.is_empty());
     assert_eq!(out.main_crash().and_then(|c| c.fault_address), Some(8));
+}
+
+/// A store that crosses from one page into the next, one of which it may not write, faults
+/// and writes nothing, interpreted and translated: the interpreter checks the whole access
+/// first, and a region stores a pair of up to 16 bytes as one host store and writes to both
+/// pages before a larger store, a write that changes nothing (SUB-2733). Pairs of every
+/// size, an unaligned register and four vector registers, either page read-only; the
+/// handler sends the code on past the store.
+#[test]
+fn a_store_across_pages_one_of_which_it_may_not_write_writes_nothing() {
+    let data = CODE + 16 * PAGE_SIZE;
+    let boundary = data + PAGE_SIZE;
+    let mut fill = [mov64(10, 0x1111_1111_1111_1111), mov64(11, 0x2222_2222_2222_2222)].concat();
+    fill.extend([dup2d(0, 10), dup2d(1, 11), dup2d(2, 10), dup2d(3, 11)]);
+    // The store, where it starts from the boundary, and which page is read-only.
+    let cases = [
+        (stp(10, 11, 9), -8, 1),
+        (stp(10, 11, 9), -12, 1),
+        (stpw(10, 11, 9), -4, 1),
+        (stps(0, 1, 9), -4, 1),
+        (stpd(0, 1, 9), -8, 1),
+        (str(10, 9, 0), -4, 1),
+        (stpq(0, 1, 9), -16, 1),
+        (st1x4(0, 9), -32, 1),
+        (stp(10, 11, 9), -4, 0),
+        (str(10, 9, 0), -4, 0),
+        (st1x4(0, 9), -40, 0),
+    ];
+    for (store, start, read_only) in cases {
+        let at = boundary.wrapping_add_signed(start);
+        let mut body = fill.clone();
+        body.extend(mov64(9, at));
+        let pc = CODE + 4 * body.len() as u64;
+        body.extend([store, RET]);
+        let (mut guest, seen) = handling(SIGSEGV, &body, |p| {
+            let flags = linux::MAP_PRIVATE | linux::MAP_ANONYMOUS | linux::MAP_FIXED;
+            let rw = linux::PROT_READ | linux::PROT_WRITE;
+            let args = [Arg::U64(data), Arg::U64(2 * PAGE_SIZE), Arg::I32(rw), Arg::I32(flags), Arg::I32(-1), Arg::I64(0)];
+            p.sys("SYS_mmap", &args);
+            p.drop_top();
+            let page = data + read_only * PAGE_SIZE;
+            p.sys("SYS_mprotect", &[Arg::U64(page), Arg::U64(PAGE_SIZE), Arg::I32(linux::PROT_READ)]);
+            p.drop_top();
+        });
+        // What the handler saw, and the 64 bytes on either side of the boundary.
+        let words = (0..3).map(|slot| seen + 8 * slot).chain((0..16).map(|word| (boundary - 64 + 8 * word) as i64));
+        for addr in words {
+            guest.p.load_i64_at(addr);
+            let loc = guest.p.local_i64();
+            guest.p.local_set(loc);
+            guest.p.record_local_i64(loc);
+        }
+        let case = format!("{store:#010x} at the boundary {start:+}, page {read_only} read-only");
+        let out = run_wasm(&guest.finish(), &["/bin/test"], &[], b"");
+        assert_eq!(out.exit_code, 0, "{case}, crashes: {:#?}", out.crashes);
+        let got = decode_i64s(&out.stdout);
+        let [result, fault_pc, fault_address, si_code, ref memory @ ..] = got[..] else { panic!("{case}: {got:?}") };
+        let refused = if read_only == 0 { at } else { boundary };
+        assert_eq!(result, LANDED, "{case}");
+        assert_eq!((fault_pc, fault_address, si_code), (pc as i64, refused as i64, i64::from(SEGV_ACCERR)), "{case}");
+        assert_eq!(memory, [0; 16], "{case}: nothing was written");
+    }
 }

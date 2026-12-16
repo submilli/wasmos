@@ -1443,7 +1443,7 @@ The arguments are in Linux's order for arm64: flags, stack, parent tid, tls, chi
 
 - `state` is the address of a page of the thread's memory, 16 bytes per register. The module stores the registers the instruction reads there before the call and loads the ones it writes after it. The page holds nothing between two instructions. The first such instruction of a thread maps it with `SYS_mmap`; `a64.vstate` holds its address. If it cannot be mapped the process ends.
 - `word` is the instruction, and `x1` and `x2` the general registers it reads (`Rn` and `Rm`; zero where it reads none). The result is the general register it writes, or the base register after a load or store with writeback.
-- A load or store goes through the process memory and its permissions. One that faults raises `SIGSEGV`, and no register and no memory has changed. A compiled load or store of SIMD registers faults as any other access of translated code ([18.6](#186-signals)): no register has changed, and a store of several registers that crosses into a page it may not write can have written what is before that page, as on a processor.
+- A load or store goes through the process memory and its permissions. One that faults raises `SIGSEGV`, and no register and no memory has changed. A compiled load or store of SIMD registers faults as any other access of translated code ([18.6](#186-signals)): no register has changed, and a store made of more than one host store (`stp` of two `q` registers, `st1` of more than one register) that crosses into a page it may not write can have written what is before that page, as on a processor. A pair of up to 16 bytes is one host store and writes nothing.
 
 **The floating-point model** is one a result does not depend on the host for:
 

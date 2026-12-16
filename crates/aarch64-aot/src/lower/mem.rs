@@ -1,7 +1,9 @@
 //! Loads and stores.
 
-use cranelift_codegen::ir::types::{F32, F64, I16, I32, I64, I8, I8X16};
-use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Type, Value};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::types::{F32, F64, I16, I32, I64, I64X2, I8, I8X16};
+use cranelift_codegen::ir::{AtomicRmwOp, InstBuilder, MemFlagsData, Type, Value};
+use wasmos_abi::PAGE_SIZE;
 use wasmtime_environ::WasmResult;
 
 use super::{Layout, Lower};
@@ -72,6 +74,40 @@ impl Lower<'_, '_, '_, '_> {
                 (self.iconst(0), MemFlagsData::new())
             }
         }
+    }
+
+    /// Before a store of `size` bytes at `place`, whose native address is `addr`, that is made
+    /// of more than one host store, in a region of generated code: if it crosses into the next
+    /// page, a write that changes nothing to its first byte and to its last, so that a page it
+    /// may not write traps before any of it is written, as the interpreter writes none of it
+    /// (`docs/arch.md` §8.16). A store is at most 64 bytes, so those two pages are all it
+    /// touches. One host store needs none of this: a processor writes nothing of an
+    /// instruction that faults.
+    ///
+    /// An executable's own code does not need it either: a fault there that is not through a
+    /// null pointer ends the process (`fault`).
+    pub(super) fn whole_store(&mut self, place: &Place, addr: Value, flags: MemFlagsData, size: u8) {
+        if self.hart.is_none() {
+            return;
+        }
+        let ins = self.cx.builder.ins();
+        let guest = if place.offset == 0 { place.index } else { ins.iadd_imm_s(place.index, i64::from(place.offset)) };
+        let in_page = self.cx.builder.ins().band_imm_s(guest, PAGE_SIZE.wrapping_sub(1) as i64);
+        let last = PAGE_SIZE.wrapping_sub(u64::from(size)) as i64;
+        let crosses = self.cx.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, in_page, last);
+        let probe = self.cx.builder.create_block();
+        let store = self.cx.builder.create_block();
+        self.cx.builder.set_cold_block(probe);
+        self.cx.builder.ins().brif(crosses, probe, &[], store, &[]);
+
+        self.cx.builder.switch_to_block(probe);
+        let zero = self.cx.builder.ins().iconst(I8, 0);
+        let end = self.cx.builder.ins().iadd_imm_s(addr, i64::from(size).wrapping_sub(1));
+        for at in [addr, end] {
+            self.cx.builder.ins().atomic_rmw(I8, flags, AtomicRmwOp::Or, at, zero);
+        }
+        self.cx.builder.ins().jump(store, &[]);
+        self.cx.builder.switch_to_block(store);
     }
 
     fn back(&mut self, inst: &Inst, place: &Place) {
@@ -155,6 +191,31 @@ impl Lower<'_, '_, '_, '_> {
         }
     }
 
+    /// `stp` of two general registers, or of two `s` or `d` registers, as one host store of
+    /// the 8 or 16 bytes, so that a fault leaves both unwritten.
+    fn store_pair(&mut self, inst: &Inst, flags: MemFlagsData, addr: Value) {
+        let (first, last) = if inst.op == Op::Stp {
+            (self.x(inst.rd), self.x(inst.ra))
+        } else {
+            let ty = if inst.size == 2 { I32 } else { I64 };
+            let (first, last) = (self.bits(inst.rd, ty), self.bits(inst.ra, ty));
+            if ty == I32 {
+                (self.cx.builder.ins().uextend(I64, first), self.cx.builder.ins().uextend(I64, last))
+            } else {
+                (first, last)
+            }
+        };
+        let both = if inst.size == 2 {
+            let low = self.cx.builder.ins().band_imm_s(first, 0xffff_ffff);
+            let high = self.cx.builder.ins().ishl_imm_u(last, 32);
+            self.cx.builder.ins().bor(low, high)
+        } else {
+            let vector = self.cx.builder.ins().scalar_to_vector(I64X2, first);
+            self.cx.builder.ins().insertlane(vector, last, 1)
+        };
+        self.cx.builder.ins().store(flags, both, addr, 0);
+    }
+
     /// A load or store. Memory is accessed first, the base register is written back next and
     /// a loaded register last, as the reference executor does.
     pub(super) fn load_store(&mut self, pc: u64, inst: &Inst) -> WasmResult<()> {
@@ -163,12 +224,9 @@ impl Lower<'_, '_, '_, '_> {
         let second = i32::from(bytes);
         let pair = matches!(inst.op, Op::Ldp | Op::Ldpsw | Op::Stp | Op::LdpV | Op::StpV);
         // Values to store are read before the base register is written back.
-        let stored = match inst.op {
-            Op::Str => Some((self.x(inst.rd), None)),
-            Op::Stp => Some((self.x(inst.rd), Some(self.x(inst.ra)))),
-            _ => None,
-        };
-        let (addr, flags) = self.access(inst, &place, if pair { bytes.wrapping_mul(2) } else { bytes })?;
+        let stored = if inst.op == Op::Str { Some(self.x(inst.rd)) } else { None };
+        let total = if pair { bytes.wrapping_mul(2) } else { bytes };
+        let (addr, flags) = self.access(inst, &place, total)?;
         match inst.op {
             Op::Ldr | Op::Ldrs => {
                 let value = self.load_general(inst.size, inst.op == Op::Ldrs, inst.sf, flags, addr, 0);
@@ -183,13 +241,14 @@ impl Lower<'_, '_, '_, '_> {
                 self.set_x(inst.rd, first);
                 self.set_x(inst.ra, last);
             }
-            Op::Str | Op::Stp => {
-                if let Some((first, last)) = stored {
-                    self.store_general(inst.size, first, flags, addr, 0);
-                    if let Some(last) = last {
-                        self.store_general(inst.size, last, flags, addr, second);
-                    }
+            Op::Str => {
+                if let Some(value) = stored {
+                    self.store_general(inst.size, value, flags, addr, 0);
                 }
+                self.back(inst, &place);
+            }
+            Op::Stp => {
+                self.store_pair(inst, flags, addr);
                 self.back(inst, &place);
             }
             Op::LdrV => {
@@ -214,7 +273,13 @@ impl Lower<'_, '_, '_, '_> {
                 self.store_vector(inst.rd, inst.size, flags, addr, 0);
                 self.back(inst, &place);
             }
+            _ if inst.size < 4 => {
+                self.store_pair(inst, flags, addr);
+                self.back(inst, &place);
+            }
             _ => {
+                // Two `q` registers: two host stores.
+                self.whole_store(&place, addr, flags, total);
                 self.store_vector(inst.rd, inst.size, flags, addr, 0);
                 self.store_vector(inst.ra, inst.size, flags, addr, second);
                 self.back(inst, &place);

@@ -71,6 +71,10 @@ impl Lower<'_, '_, '_, '_> {
         let (base, back) = self.simd_place(inst);
         let place = Place { index: base, offset: 0, back: None };
         let (addr, flags) = self.access(inst, &place, transfer.bytes())?;
+        if let Transfer::Registers { registers: 2.., .. } = transfer {
+            // One host store a register.
+            self.whole_store(&place, addr, flags, transfer.bytes());
+        }
         match transfer {
             Transfer::Registers { rt, registers, q } => {
                 for number in 0..registers {
