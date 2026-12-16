@@ -152,7 +152,9 @@ fn the_layout_says_where_a_mapping_puts_the_file() {
     let (start, end) = layout.code.first().copied().unwrap_or_else(|| panic!("no code range"));
     // A table slot is sixteen bytes, so the range starts on one.
     assert!(start.wrapping_add(bias) >= (base + text.vaddr) & !15 && start < end, "{:?}", layout.code);
-    assert!(end.wrapping_add(bias) <= base + text.vaddr + text.file_size + 16, "{:?}", layout.code);
+    // And it ends at most two slots after the code: where a handler returns to and where an
+    // `svc` of generated code is made (`docs/abi.md` §18.10).
+    assert!(end.wrapping_add(bias) <= base + text.vaddr + text.file_size + 32, "{:?}", layout.code);
 
     // GNU ld starts the file with its code: Alpine's linker is mapped from offset 0.
     let musl = object_layout(&fixture("alpine/ld-musl-aarch64.elf"), Kind::Object).unwrap_or_else(|e| panic!("{e}"));

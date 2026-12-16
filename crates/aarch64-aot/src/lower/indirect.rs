@@ -163,9 +163,13 @@ fn to_native(cx: &mut ForeignCx<'_, '_, '_>, native: crate::native::Funcs) -> Wa
 ///
 /// Most guest functions of such a module have no compiled body, only one that traps
 /// (`Native::runs_compiled`): an address that reaches one of those is no instruction the
-/// program can be entered at, and the saved address says which it was.
+/// program can be entered at, and the saved address says which it was. Not of the `svc` slot:
+/// `a64.pc` holds the address of the `svc` its function makes (`syscall::svc_function`).
 pub fn fallback_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
     if let Some(&pc) = cx.params().first() {
+        let saved = cx.global_get(Layout::PC)?;
+        let is_svc = cx.builder.ins().icmp_imm_u(IntCC::Equal, pc, layout.svc_addr as i64);
+        let pc = cx.builder.ins().select(is_svc, saved, pc);
         cx.global_set(Layout::PC, pc)?;
     }
     route(cx, layout)

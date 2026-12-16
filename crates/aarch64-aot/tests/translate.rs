@@ -178,9 +178,10 @@ fn a_table_has_a_slot_for_every_sixteen_bytes_of_code() {
         let code = code_bytes(&elf);
         assert!(code > 1024, "{name}: {code} bytes of code");
         let total: u64 = slots.iter().sum();
-        // A slot more at each end of the code, and one for the address a handler returns to.
+        // A slot more at each end of the code, one for the address a handler returns to, and
+        // one where an `svc` of generated code is made.
         let tables = slots.len() as u64;
-        assert!(total <= code / 16 + 3 * tables, "{name}: {total} slots for {code} bytes of code");
+        assert!(total <= code / 16 + 4 * tables, "{name}: {total} slots for {code} bytes of code");
         // Code in one place is one table; the far code of `tablesfar` has its own.
         assert_eq!(slots.len(), if name == "tablesfar" { 2 } else { 1 }, "{name}: {slots:?}");
     }

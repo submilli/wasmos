@@ -54,6 +54,20 @@ pub(super) fn signal_of(caller: &mut Caller<'_, StoreData>, elf: &ElfDynamic) ->
     }
 }
 
+/// The address the executable of the calling thread makes an `svc` of generated code at
+/// (`link::SVC`).
+pub(super) fn svc_of(caller: &mut Caller<'_, StoreData>, elf: &ElfDynamic) -> Result<u64, HostTrap> {
+    match &elf.frames {
+        Frames::Shared { svc, .. } => Ok(*svc),
+        Frames::Own { svc, .. } => match caller.get_module_export(svc) {
+            Some(Extern::Global(global)) => {
+                global.get(&mut *caller).i64().map(i64::cast_unsigned).ok_or_else(|| missing("`a64.svc` of its type"))
+            }
+            _ => Err(missing("`a64.svc`")),
+        },
+    }
+}
+
 impl RegisterFile {
     /// The register file of the thread that is `caller`.
     pub(super) fn of(caller: &mut Caller<'_, StoreData>) -> Result<Self, HostTrap> {

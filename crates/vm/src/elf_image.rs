@@ -61,6 +61,9 @@ pub(crate) struct LinkAbi {
     /// The executable's function that delivers a signal, where what runs the code a process
     /// generates needs one (`elf_dyn`).
     pub(crate) signal: Option<&'static str>,
+    /// The executable's global that holds the address of its `svc` slot, where it makes the
+    /// system calls of generated code that only translated code can make (`elf_dyn`).
+    pub(crate) svc: Option<&'static str>,
     /// The globals of the register file, by index. Global 0 is the kernel block pointer.
     pub(crate) registers: core::ops::Range<u32>,
     pub(crate) register_name: fn(u32) -> String,
@@ -80,6 +83,7 @@ static AARCH64: LinkAbi = {
         arrive: link::ARRIVE,
         bias: link::BIAS,
         signal: Some(link::SIGNAL),
+        svc: Some(link::SVC),
         registers: link::REGISTERS,
         register_name: link::register_name,
         register_kind: |global| if link::is_vector(global) { RegisterKind::V128 } else { RegisterKind::I64 },

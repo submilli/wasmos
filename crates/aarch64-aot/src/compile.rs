@@ -126,6 +126,7 @@ impl ForeignFunctionSource for GuestCode {
             8 => lower::arrive_function(cx, &self.layout),
             9 => lower::state_function(cx, &self.layout),
             10 => lower::resume_function(cx, &self.layout),
+            11 => self.of_executable(cx, |cx| lower::svc_function(cx, &self.layout)),
             n => {
                 let guest = n.saturating_sub(SYNTHETIC_FUNCS as usize);
                 match guest.checked_sub(self.program.functions.len()) {

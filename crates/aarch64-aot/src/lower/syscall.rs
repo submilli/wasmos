@@ -304,6 +304,20 @@ pub fn syscall_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Wasm
         cx.trap_unreachable();
         return Ok(());
     };
+    system_call_at(cx, layout, pc)
+}
+
+/// `__a64_svc(_) -> pc`, what the slot at [`crate::tables::Tables::svc_addr`] holds: the `svc`
+/// at the address in `a64.pc`, with every register in the register file, as
+/// [`syscall_function`] makes it. What runs code the process generated sends it the calls that
+/// translated code makes around its own frames (`docs/abi.md` §18.12): `clone`, which may make
+/// a thread or start a `fork` that unwinds to `_start`, `clone3`, and `rt_sigreturn`.
+pub fn svc_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+    let pc = cx.global_get(Layout::PC)?;
+    system_call_at(cx, layout, pc)
+}
+
+fn system_call_at(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, pc: Value) -> WasmResult<()> {
     let func = Function { start: 0, end: 0, name: String::new() };
     let xv = (0..=SP).map(|_| cx.builder.declare_var(I64)).collect();
     let vv = (0..32).map(|_| cx.builder.declare_var(I8X16)).collect();

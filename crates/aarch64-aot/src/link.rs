@@ -18,6 +18,10 @@ pub const ARRIVE: &str = "arrive";
 pub const SIGNAL: &str = "signal";
 /// The address a signal handler returns to.
 pub const SIGRETURN: &str = "sigreturn";
+/// The address, of the executable, whose slot makes the `svc` at `a64.pc` with the registers
+/// in the globals and goes on after it, as translated code makes one: what runs code the
+/// process generated sends the calls it cannot make itself there (`docs/abi.md` §18.12).
+pub const SVC: &str = "svc";
 /// Where an object is loaded, less the address it was translated for.
 pub const BIAS: &str = "bias";
 /// The globals of the register file, by index: an executable's own, which an object

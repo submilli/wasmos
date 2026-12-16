@@ -50,15 +50,16 @@ pub(crate) struct ElfDynamic {
     code: Arc<CodeMap>,
 }
 
-/// Where the register file of a thread is, and its executable's `__a64_signal`, `(pc) -> pc`.
+/// Where the register file of a thread is, its executable's `__a64_signal`, `(pc) -> pc`, and
+/// the address the executable makes an `svc` of generated code at (`link::SVC`).
 #[derive(Clone)]
 pub(crate) enum Frames {
     /// One for every thread: the threads of a dynamically linked process share their
     /// instances (`elf_link`). Register `i` is global `i` of the executable.
-    Shared { signal: Func, registers: Arc<[Global]> },
+    Shared { signal: Func, svc: u64, registers: Arc<[Global]> },
     /// What the instance of the calling thread exports: each thread of a statically linked
     /// executable has one of its own. Register `link::REGISTERS.start + i` is export `i`.
-    Own { signal: ModuleExport, registers: Arc<[ModuleExport]> },
+    Own { signal: ModuleExport, svc: ModuleExport, registers: Arc<[ModuleExport]> },
 }
 
 /// Where generated code may be in a translated process: the slots of the directory that pages
@@ -126,8 +127,8 @@ impl CodeMap {
 
 impl ElfDynamic {
     /// A dynamically linked process's: its directory, and the executable's registers.
-    pub(crate) fn linked(directory: Table, enter: Func, signal: Func, registers: Arc<[Global]>) -> Self {
-        Self { directory: Some(directory), enter, frames: Frames::Shared { signal, registers }, code: Arc::default() }
+    pub(crate) fn linked(directory: Table, enter: Func, frames: Frames) -> Self {
+        Self { directory: Some(directory), enter, frames, code: Arc::default() }
     }
 
     /// Where generated code may be fetched from.
@@ -170,12 +171,12 @@ pub(crate) fn restore_static(store: &mut Store<StoreData>, module: &Module, pare
 
 fn give_static(store: &mut Store<StoreData>, module: &Module, code: CodeMap) {
     let export = |name: &str| module.get_export_index(&format!("{}.{name}", link::MODULE));
-    let Some(signal) = export(link::SIGNAL) else { return };
+    let (Some(signal), Some(svc)) = (export(link::SIGNAL), export(link::SVC)) else { return };
     let registers: Option<Arc<[ModuleExport]>> =
         link::REGISTERS.map(|global| export(&link::register_name(global))).collect();
     let Some(registers) = registers else { return };
     let enter = crate::dyncall::bind_a64_elf(store);
-    let elf = ElfDynamic { directory: None, enter, frames: Frames::Own { signal, registers }, code: Arc::new(code) };
+    let elf = ElfDynamic { directory: None, enter, frames: Frames::Own { signal, svc, registers }, code: Arc::new(code) };
     with_code(store, |code| code.set_elf(elf));
 }
 

@@ -10,6 +10,9 @@ load: 77 after 1 fault, pc exact, address 0, x0 123
 tick: 1
 thread: 1000
 child: 42
+generated fork: parent, child 42
+generated thread: ran, on its stack yes
+generated sigreturn: 100 101
 not executable: fault at the code
 executable again: 2
 unmapped: fault at the code

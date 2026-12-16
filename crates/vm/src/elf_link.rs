@@ -25,7 +25,7 @@ pub(crate) mod load;
 use std::collections::BTreeMap;
 
 use crate::dyn_code::{elf_of, with_code};
-use crate::elf_dyn::ElfDynamic;
+use crate::elf_dyn::{ElfDynamic, Frames};
 use crate::elf_image::{DIRECTORY_SHIFT, ElfArch, LinkAbi, RegisterKind};
 use wasmtime::{Func, Global, Instance, Linker, Memory, Module, Ref, Store, Table, Val};
 
@@ -134,10 +134,12 @@ impl ElfLink {
     /// (`docs/arch.md` §8.16).
     fn runs_generated_code(&self, store: &mut Store<StoreData>) {
         let signal = self.abi.signal.and_then(|name| self.exe.get_func(&mut *store, &self.export_name(name)));
-        if let Some(signal) = signal {
+        let svc = self.abi.svc.and_then(|name| self.exe.get_global(&mut *store, &self.export_name(name)));
+        let svc = svc.and_then(|global| global.get(&mut *store).i64()).map(i64::cast_unsigned);
+        if let (Some(signal), Some(svc)) = (signal, svc) {
             let enter = crate::dyncall::bind_a64_elf(store);
             let registers = self.registers.clone().into();
-            let elf = ElfDynamic::linked(self.directory, enter, signal, registers);
+            let elf = ElfDynamic::linked(self.directory, enter, Frames::Shared { signal, svc, registers });
             with_code(store, |code| code.set_elf(elf));
         }
     }

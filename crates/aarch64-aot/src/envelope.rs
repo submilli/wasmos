@@ -61,8 +61,11 @@ pub const RESUME_DEFINED_FUNC: u32 = 10;
 /// Defined functions before the first guest function: `_start`, `__a64_enter`, the unknown
 /// target, the two that deliver signals (`lower::signal`), the two that make and start a
 /// thread (`lower::thread`), `__a64_route` and `__a64_arrive` (`lower::indirect`),
-/// `__a64_state` (`lower::slow`), and `__a64_resume` (`lower::fault`).
-pub const SYNTHETIC_FUNCS: u32 = 11;
+/// `__a64_state` (`lower::slow`), `__a64_resume` (`lower::fault`), and `__a64_svc`
+/// (`lower::syscall`).
+pub const SYNTHETIC_FUNCS: u32 = 12;
+/// Defined index of `__a64_svc`.
+const SVC_DEFINED_FUNC: u32 = 11;
 
 /// What kind of module a file becomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +220,7 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     let func_arrive = func_start.saturating_add(8);
     let func_state = func_start.saturating_add(9);
     let func_resume = func_start.saturating_add(RESUME_DEFINED_FUNC);
+    let func_svc = func_start.saturating_add(SVC_DEFINED_FUNC);
     let first_guest = func_start.saturating_add(SYNTHETIC_FUNCS);
     let first_twin = first_guest.saturating_add(program.functions.len() as u32);
     let native = native.then(|| Funcs { first: first_twin.saturating_add(program.twins.len() as u32) });
@@ -232,6 +236,7 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
         first_table,
         directory,
         route_func: func_route,
+        svc_addr: if flavor == Flavor::Object { 0 } else { tables.svc_addr },
         bias_global: (flavor == Flavor::Object).then_some(Layout::BIAS),
         interp: image.interp.is_some(),
         entry: image.entry,
@@ -327,6 +332,7 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     functions.function(TYPE_START).function(TYPE_ENTER).function(TYPE_GUEST);
     functions.function(TYPE_GUEST).function(TYPE_GUEST).function(TYPE_GUEST);
     functions.function(TYPE_ENTER).function(TYPE_GUEST).function(TYPE_GUEST).function(TYPE_STATE).function(TYPE_GUEST);
+    functions.function(TYPE_GUEST);
     for _ in 0..guest_funcs {
         functions.function(TYPE_GUEST);
     }
@@ -369,16 +375,22 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
         };
         globals.global(ty, &init);
     }
-    match flavor {
-        Flavor::Static => {}
+    let constant = GlobalType { val_type: ValType::I64, mutable: false, shared: false };
+    // An executable's last global: the address of its `svc` slot, for the host (`link::SVC`).
+    let svc_global = match flavor {
+        Flavor::Static => Some(Layout::GLOBAL_END),
         Flavor::Dynamic => {
-            let ty = GlobalType { val_type: ValType::I64, mutable: false, shared: false };
-            globals.global(ty, &ConstExpr::i64_const(tables.return_addr as i64));
+            globals.global(constant, &ConstExpr::i64_const(tables.return_addr as i64));
+            Some(Layout::SIGRETURN.saturating_add(1))
         }
         Flavor::Object => {
             let ty = GlobalType { val_type: ValType::I64, mutable: true, shared: false };
             globals.global(ty, &ConstExpr::i64_const(0));
+            None
         }
+    };
+    if svc_global.is_some() {
+        globals.global(constant, &ConstExpr::i64_const(tables.svc_addr as i64));
     }
 
     // The names the kernel looks for on a static image, plus the whole register file: `fork`
@@ -393,6 +405,9 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
         for index in Layout::FIRST_DEFINED_GLOBAL..Layout::GLOBAL_END {
             exports.export(&linked(&link::register_name(index)), ExportKind::Global, index);
         }
+    }
+    if let Some(global) = svc_global {
+        exports.export(&linked(link::SVC), ExportKind::Global, global);
     }
     // What the modules of a dynamically linked process are bound to each other by, and what
     // delivers a signal to generated code (`docs/abi.md` §18.12).
@@ -429,6 +444,11 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     if let Some((table, slot)) = tables.slot_of(tables.return_addr).filter(|_| flavor != Flavor::Object) {
         let offset = ConstExpr::i64_const(slot as i64);
         elements.active(Some(table as u32), &offset, Elements::Functions(Cow::Owned(vec![func_sigreturn])));
+    }
+    // So does code the process generated reach the `svc` it hands to translated code.
+    if let Some((table, slot)) = tables.slot_of(tables.svc_addr).filter(|_| flavor != Flavor::Object) {
+        let offset = ConstExpr::i64_const(slot as i64);
+        elements.active(Some(table as u32), &offset, Elements::Functions(Cow::Owned(vec![func_svc])));
     }
 
     let mut code = CodeSection::new();
@@ -469,6 +489,7 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     func_names.append(func_arrive, "__a64_arrive");
     func_names.append(func_state, "__a64_state");
     func_names.append(func_resume, "__a64_resume");
+    func_names.append(func_svc, "__a64_svc");
     for (func, index) in program.functions.iter().zip(first_guest..) {
         func_names.append(index, &func.name);
     }

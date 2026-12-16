@@ -552,8 +552,8 @@
     },
     {
       "path": "aarch64/dyn/jit.elf",
-      "sha256": "3bc66b169028b87651be469e8096bcd03bf30586a04b5ad011614f0c17a74f94",
-      "size": 9136,
+      "sha256": "f71009b49a8914f947a0c5cda6a28ddc14e713b5267f6c966007c2fdcfdf49d8",
+      "size": 10160,
       "abi_major": 2,
       "source": "aarch64/dyn/jit.c",
       "expected": "aarch64/dyn/jit.expected",
@@ -562,8 +562,8 @@
     },
     {
       "path": "aarch64/dyn/jitstatic.elf",
-      "sha256": "d54fa7ff26b9293efdbfb109b63c9dcf28b7acdfaa4718e57f8e0c4dbcfc8a96",
-      "size": 63208,
+      "sha256": "1ec5145adcfdc59af025b7e4bde52ef9998f3e50e833c53b7da89ef36800231b",
+      "size": 64368,
       "abi_major": 2,
       "source": "aarch64/dyn/jit.c",
       "toolchain": "zig-0.16.0",

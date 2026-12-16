@@ -45,7 +45,7 @@ pub use indirect::{arrive_function, fallback_function, route_function};
 pub use region::region_function;
 pub use signal::{deliver_function, sigreturn_function};
 pub use slow::{on_executor, state_function};
-pub use syscall::syscall_function;
+pub use syscall::{svc_function, syscall_function};
 pub use thread::{thread_clone_function, thread_start_function, ThreadLayout};
 
 use std::collections::BTreeMap;
@@ -126,6 +126,9 @@ pub struct Layout {
     /// `__a64_route(pc)`: continues in the function that contains `pc`, in this module or
     /// another.
     pub route_func: u32,
+    /// An executable's `svc` slot (`Tables::svc_addr`), whose function finds the address of its
+    /// `svc` in `a64.pc`. Zero in an object, which has none.
+    pub svc_addr: u64,
     /// The global that holds where the module's code is, less where it was translated for
     /// (`Layout::BIAS`). `None` in an executable, which is loaded where it was translated for.
     pub bias_global: Option<u32>,

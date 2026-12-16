@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <ucontext.h>
@@ -128,6 +129,17 @@ static void after_code(const char *what, void *inside) {
     printf(", child %d\n", WEXITSTATUS(status));
 }
 
+// `clone` for a thread, made by generated code: flags, stack, parent's and child's thread
+// ids, and where the child writes its stack pointer. The child runs nothing but generated
+// code, and ends with its own `exit`.
+enum {
+    THREAD_FLAGS = 0x100 /* CLONE_VM */ | 0x200 /* CLONE_FS */ | 0x400 /* CLONE_FILES */ | 0x800 /* CLONE_SIGHAND */ |
+                   0x10000 /* CLONE_THREAD */ | 0x40000 /* CLONE_SYSVSEM */ | 0x200000 /* CLONE_CHILD_CLEARTID */,
+    FUTEX_WAIT = 0,
+};
+static volatile int clone_tid = 1;
+static volatile unsigned long clone_sp;
+
 static void *in_thread(void *arg) {
     long (*sum)(long) = (long (*)(long))arg;
     return (void *)sum(1000);
@@ -200,6 +212,47 @@ int main(void) {
     int status = 0;
     waitpid(child, &status, 0);
     printf("child: %d\n", WEXITSTATUS(status));
+
+    // The system calls that make a process or a thread or leave a handler, made by generated
+    // code itself and not by the C library. A `fork`: the child goes on after the `svc` in the
+    // generated code, with the registers it had.
+    long (*gen_fork)(long) =
+        EMIT(code + 96, 0xaa0003e9 /* mov x9, x0 */, 0xd2800220 /* mov x0, #17 (SIGCHLD) */, 0xd2800001 /* mov x1, #0 */,
+             0xd2800002 /* mov x2, #0 */, 0xd2800003 /* mov x3, #0 */, 0xd2800004 /* mov x4, #0 */,
+             0xd2801b88 /* mov x8, #220 (clone) */, 0xd4000001 /* svc #0 */, 0xb5000040 /* cbnz x0, +8 */,
+             0xcb0903e0 /* neg x0, x9 */, RET);
+    long forked = gen_fork(42);
+    if (forked == -42) _exit((int)add(30, 12));
+    status = 0;
+    if (forked > 0) waitpid((pid_t)forked, &status, 0);
+    printf("generated fork: %s, child %d\n", forked > 0 ? "parent" : "failed", WEXITSTATUS(status));
+
+    // A thread, on the stack it was given.
+    long (*gen_thread)(long, void *, void *, void *, volatile int *, volatile unsigned long *) =
+        EMIT(code + 112, 0xd2801b88 /* mov x8, #220 (clone) */, 0xd4000001 /* svc #0 */, 0xb50000c0 /* cbnz x0, +24 */,
+             0x910003e9 /* mov x9, sp */, 0xf90000a9 /* str x9, [x5] */, 0xd2800000 /* mov x0, #0 */,
+             0xd2800ba8 /* mov x8, #93 (exit) */, 0xd4000001 /* svc #0 */, RET);
+    char *stack = malloc(1 << 16);
+    void *top = (void *)(((uintptr_t)stack + (1 << 16)) & ~(uintptr_t)15);
+    long tid = gen_thread(THREAD_FLAGS, top, NULL, NULL, &clone_tid, &clone_sp);
+    for (int seen; tid > 0 && (seen = __atomic_load_n(&clone_tid, __ATOMIC_ACQUIRE)) != 0;) {
+        syscall(SYS_futex, &clone_tid, FUTEX_WAIT, seen, NULL);
+    }
+    printf("generated thread: %s, on its stack %s\n", tid > 0 ? "ran" : "failed",
+           clone_sp == (unsigned long)top ? "yes" : "no");
+    free(stack);
+
+    // A handler that is generated code and leaves with its own `rt_sigreturn`: it skips the load
+    // that faulted and adds 99 to its `x0`. Twice, so the mask the handler ran with is gone.
+    void *gen_handler =
+        EMIT(code + 128, 0xf940dc49 /* ldr x9, [x2, #440] (pc) */, 0x91001129 /* add x9, x9, #4 */,
+             0xf900dc49 /* str x9, [x2, #440] */, 0xf9405c49 /* ldr x9, [x2, #184] (x0) */,
+             0x91018d29 /* add x9, x9, #99 */, 0xf9005c49 /* str x9, [x2, #184] */,
+             0xd2801168 /* mov x8, #139 (rt_sigreturn) */, 0xd4000001 /* svc #0 */);
+    sa.sa_sigaction = (void (*)(int, siginfo_t *, void *))gen_handler;
+    sigaction(SIGSEGV, &sa, NULL);
+    long skipped = load(1, NULL);
+    printf("generated sigreturn: %ld %ld\n", skipped, load(2, NULL));
 
     // Pages that may not be executed any more: a jump there is a fault at that address.
     sa.sa_sigaction = on_gone;

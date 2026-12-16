@@ -42,7 +42,9 @@ fn run(program: &str, argv: &[&str]) -> String {
 /// The program calls code it wrote, which calls back into the program and into itself, runs
 /// long enough to be translated, is changed in place, makes a system call, faults with a
 /// handler that repairs the fault from the exact registers, is interrupted by a signal, runs
-/// on a second thread and in a `fork` child, and faults once its pages are not executable.
+/// on a second thread and in a `fork` child, makes a `fork` and a thread and returns from a
+/// handler with its own `svc` (`clone`, `rt_sigreturn`), and faults once its pages are not
+/// executable.
 #[test]
 fn a_translated_program_runs_the_code_it_generates() {
     let want = format!("{}status 0\n", String::from_utf8_lossy(&read("dyn/jit.expected")));

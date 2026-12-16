@@ -61,6 +61,7 @@ impl Layout {
             first_table: 0,
             directory: None,
             route_func: 0,
+            svc_addr: 0,
             bias_global: None,
             interp: false,
             entry: 0,

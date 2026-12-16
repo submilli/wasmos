@@ -20,13 +20,20 @@
 //! frame an arm64 handler expects, every register of the generated code in it, and returns
 //! the handler's address. The handler's return loads the registers from that frame, and the
 //! address it continues at leads back here.
+//!
+//! Neither does a system call that translated code makes around its own frames: `clone`, which
+//! makes a thread from the registers in the globals or starts a `fork` that unwinds the stack
+//! to `_start`, and `rt_sigreturn`, which loads every register from the frame. For those the
+//! registers go back to the globals, with the `svc`'s address in `a64.pc`, and this function
+//! returns the address of the executable's `__a64_svc` (`link::SVC`), which makes the call as
+//! the `svc` of translated code does and goes on after it.
 
 #![forbid(unsafe_code)]
 
 use wasmos_aarch64::decode::SP;
 use wasmos_aarch64::{Cpu, Event, Fault};
 use wasmos_abi::syscalls::nr;
-use wasmos_abi::{Errno, RESTART_SYSCALL};
+use wasmos_abi::RESTART_SYSCALL;
 use wasmos_kernel::dyncall_counts::DyncallCounts;
 use wasmos_kernel::signal::{SIGILL, SIGSEGV, SIGTRAP};
 use wasmos_kernel::syscall::dispatch::lookup_nr_handler;
@@ -35,7 +42,7 @@ use wasmtime::{Caller, Func, FuncType, Ref, Store, Val, ValType};
 use super::super::signals::signal_pending;
 use super::super::{EXIT_COST, SLICE_BUDGET, Task, fork};
 use super::bridge::{X0, X8};
-use super::regfile::{RegisterFile, signal_of};
+use super::regfile::{RegisterFile, signal_of, svc_of};
 use super::{fault, stop, tier, trap};
 use crate::dyn_code::{a64_tier_of_mut, elf_of};
 use crate::elf_dyn::ElfDynamic;
@@ -64,10 +71,12 @@ fn lost(what: &str) -> HostTrap {
     HostTrap::KernelBug(format!("generated code of a translated process: {what}"))
 }
 
-/// The register file and the signal function of the thread that entered generated code.
+/// The register file and the signal function of the thread that entered generated code, and
+/// the address its executable makes an `svc` at.
 struct Thread {
     registers: RegisterFile,
     signal: Func,
+    svc: u64,
 }
 
 /// Has the executable deliver a signal that waits for the thread, with the hart as the
@@ -107,39 +116,43 @@ fn raise(
     deliver(caller, thread, cpu)
 }
 
-/// One `svc` of generated code: the kernel's own call, as translated code makes it. A call
-/// a signal interrupted is made again after its handler, as on Linux: the hart goes back to
-/// the `svc`, and that is the address the handler returns to.
+/// One `svc` of generated code, the hart after it: the kernel's own call, as translated code
+/// makes it. A call a signal interrupted is made again after its handler, as on Linux: the
+/// hart goes back to the `svc`, and that is the address the handler returns to.
 ///
-/// `clone` and `rt_sigreturn` are what a translated module does itself around its own
-/// frames; generated code gets `ENOSYS` for them.
+/// `clone`, `clone3` and `rt_sigreturn` are what a translated module does itself around its
+/// own frames, and the executable makes them: the hart is stored for it and the address to go
+/// on at is returned.
 fn svc(
     caller: &mut Caller<'_, StoreData>,
     os: &Os,
     task: Task,
     thread: &Thread,
     cpu: &mut Cpu,
-) -> wasmtime::Result<()> {
+) -> wasmtime::Result<Option<u64>> {
     let number = u32::try_from(cpu.x(X8)).unwrap_or(u32::MAX);
     if matches!(number, nr::CLONE | nr::CLONE3 | nr::RT_SIGRETURN) {
-        cpu.set_x(X0, Errno::Enosys.to_syscall_ret().cast_unsigned());
-        return Ok(());
+        thread.registers.store(caller, cpu)?;
+        thread.registers.set_pc(caller, cpu.pc().wrapping_sub(4))?;
+        return Ok(Some(thread.svc));
     }
     let args = [0_u8, 1, 2, 3, 4, 5].map(|arg| cpu.x(X0.saturating_add(arg)));
     let ret = run_syscall(caller, cpu.x(SP), lookup_nr_handler(number), &args)?;
     if fork::unwinding(caller, os, task)? {
-        let what = "an `svc` of generated code forked, which only translated code can".to_string();
+        // Only `clone` and `clone3` create a process, and the executable makes those.
+        let what = format!("system call {number} of generated code forked from the host");
         return Err(fault(SIGILL, None, what).into());
     }
     if ret == RESTART_SYSCALL {
         cpu.set_pc(cpu.pc().wrapping_sub(4));
-        return deliver(caller, thread, cpu);
+        deliver(caller, thread, cpu)?;
+        return Ok(None);
     }
     cpu.set_x(X0, ret.cast_unsigned());
     if signal_pending(caller, os, task)? {
         deliver(caller, thread, cpu)?;
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Whether a module has code for `addr`: the address is in a module's code, and, in a process
@@ -163,7 +176,7 @@ fn run(
     pc: u64,
     counts: &mut DyncallCounts,
 ) -> wasmtime::Result<u64> {
-    let thread = Thread { registers: RegisterFile::of(caller)?, signal: signal_of(caller, elf)? };
+    let thread = Thread { registers: RegisterFile::of(caller)?, signal: signal_of(caller, elf)?, svc: svc_of(caller, elf)? };
     let thread = &thread;
     // Every address is the code's own: where it may run is decided by where it is fetched.
     let mut cpu = Cpu::new(0);
@@ -187,7 +200,9 @@ fn run(
             tier::Stop::Event(Event::Budget) => {}
             tier::Stop::Event(Event::Svc) => {
                 counts.ecalls = counts.ecalls.saturating_add(1);
-                svc(caller, os, task, thread, &mut cpu)?;
+                if let Some(next) = svc(caller, os, task, thread, &mut cpu)? {
+                    return Ok(next);
+                }
                 budget = budget.saturating_sub(EXIT_COST);
             }
             tier::Stop::Event(Event::Fault(Fault::Fetch { addr }))

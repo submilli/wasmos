@@ -28,6 +28,9 @@ use crate::Error;
 /// A slot stands for `1 << SLOT_SHIFT` bytes of code.
 pub const SLOT_SHIFT: u32 = 4;
 pub const SLOT_BYTES: u64 = 1 << SLOT_SHIFT;
+/// The slots after the last code that stand for none: [`Tables::return_addr`] and
+/// [`Tables::svc_addr`].
+pub const EXTRA_SLOTS: u64 = 2;
 /// The kernel allows a table fewer than `DYN_BASE` slots (`docs/abi.md` §12).
 pub const MAX_TABLE_SLOTS: u64 = wasmos_abi::DYN_BASE.saturating_sub(1);
 /// Empty slots a module's tables may have between pieces of code, all together: 1 MiB of
@@ -66,9 +69,12 @@ impl TableSpan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tables {
     pub spans: Vec<TableSpan>,
-    /// The return address a signal handler is given: the last slot of the last table, which
+    /// The return address a signal handler is given: the slot after the last code, which
     /// stands for no code and holds the function that leaves a handler.
     pub return_addr: u64,
+    /// The slot after it, the last of the last table: it holds the function that makes the
+    /// `svc` of code the process generated (`lower::svc_function`).
+    pub svc_addr: u64,
 }
 
 impl Tables {
@@ -95,12 +101,13 @@ impl Tables {
                 _ => runs.push((first, after)),
             }
         }
-        // One more slot after the last code, for the address a signal handler returns to.
+        // Two more slots after the last code: the address a signal handler returns to, and the
+        // one generated code makes its `svc` at.
         let Some(last) = runs.last_mut() else {
             return Err(Error::Malformed("no executable code".into()));
         };
         let return_slot = last.1;
-        last.1 = last.1.saturating_add(1);
+        last.1 = last.1.saturating_add(EXTRA_SLOTS);
 
         let mut spans = Vec::new();
         for (mut first, end) in runs {
@@ -113,7 +120,8 @@ impl Tables {
                 first = first.saturating_add(slots);
             }
         }
-        Ok(Self { spans, return_addr: return_slot << SLOT_SHIFT })
+        let return_addr = return_slot << SLOT_SHIFT;
+        Ok(Self { spans, return_addr, svc_addr: return_addr.saturating_add(SLOT_BYTES) })
     }
 
     /// The table and slot that stand for `addr`.

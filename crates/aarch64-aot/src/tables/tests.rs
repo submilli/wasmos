@@ -29,20 +29,22 @@ fn reach(tables: &Tables, functions: &[Function], addr: u64) -> Option<(usize, u
 #[test]
 fn one_piece_of_code_is_one_table_with_a_slot_for_every_sixteen_bytes() {
     let tables = Tables::plan(&[(0x1_0004, 0x1_0104)]).unwrap_or_else(|e| panic!("{e}"));
-    // 0x10000..0x10110 is seventeen slots, and one more for the return address.
-    assert_eq!(tables.spans, [TableSpan { base: 0x1_0000, slots: 18 }]);
+    // 0x10000..0x10110 is seventeen slots, and two more: the return address and the `svc`.
+    assert_eq!(tables.spans, [TableSpan { base: 0x1_0000, slots: 19 }]);
     assert_eq!(tables.return_addr, 0x1_0110);
+    assert_eq!(tables.svc_addr, 0x1_0120);
     assert_eq!(tables.slot_of(0x1_0004), Some((0, 0)));
     assert_eq!(tables.slot_of(0x1_0103), Some((0, 16)));
     assert_eq!(tables.slot_of(tables.return_addr), Some((0, 17)));
-    assert_eq!(tables.slot_of(0x1_0120), None);
+    assert_eq!(tables.slot_of(tables.svc_addr), Some((0, 18)));
+    assert_eq!(tables.slot_of(0x1_0130), None);
     assert_eq!(tables.slot_of(0xffff), None);
 }
 
 #[test]
 fn code_close_together_shares_a_table_and_code_far_apart_does_not() {
     let far = Tables::plan(&[(0x1_0000, 0x1_1000), (0x400_0000, 0x400_0020)]).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(far.spans, [TableSpan { base: 0x1_0000, slots: 0x100 }, TableSpan { base: 0x400_0000, slots: 3 }]);
+    assert_eq!(far.spans, [TableSpan { base: 0x1_0000, slots: 0x100 }, TableSpan { base: 0x400_0000, slots: 4 }]);
     assert_eq!(far.return_addr, 0x400_0020);
     assert_eq!(far.slot_of(0x400_0010), Some((1, 1)));
     assert_eq!(far.slot_of(0x200_0000), None);
@@ -52,11 +54,11 @@ fn code_close_together_shares_a_table_and_code_far_apart_does_not() {
     let gap = GAP_SLOTS * SLOT_BYTES;
     let second = (0x1_1000 + gap, 0x1_2000 + gap);
     let near = Tables::plan(&[(0x1_0000, 0x1_1000), second]).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(near.spans, [TableSpan { base: 0x1_0000, slots: 0x200 + GAP_SLOTS + 1 }]);
+    assert_eq!(near.spans, [TableSpan { base: 0x1_0000, slots: 0x200 + GAP_SLOTS + EXTRA_SLOTS }]);
     let third = (second.1 + 2 * SLOT_BYTES, second.1 + 4 * SLOT_BYTES);
     let spent = Tables::plan(&[(0x1_0000, 0x1_1000), second, third]).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(spent.spans.len(), 2);
-    assert_eq!(spent.spans[1], TableSpan { base: third.0, slots: 3 });
+    assert_eq!(spent.spans[1], TableSpan { base: third.0, slots: 4 });
     // Code that meets inside a slot has no gap to pay for.
     let touching = Tables::plan(&[(0x1_0000, 0x1_1000), second, (second.1 + 4, second.1 + 0x100)]).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(touching.spans.len(), 1);
@@ -71,7 +73,7 @@ fn slots_are_bounded_by_the_code_whatever_its_layout() {
             let ranges: Vec<(u64, u64)> = (0..pieces).map(|i| (0x1_0000 + i * pitch, 0x1_0002 + i * pitch)).collect();
             let Ok(tables) = Tables::plan(&ranges) else { continue };
             let slots: u64 = tables.spans.iter().map(|span| span.slots).sum();
-            assert!(slots <= pieces + GAP_SLOTS + 1, "{pieces} pieces {pitch:#x} apart: {slots} slots");
+            assert!(slots <= pieces + GAP_SLOTS + EXTRA_SLOTS, "{pieces} pieces {pitch:#x} apart: {slots} slots");
             assert!(tables.spans.len() <= MAX_TABLES);
         }
     }
@@ -81,9 +83,10 @@ fn slots_are_bounded_by_the_code_whatever_its_layout() {
 fn more_code_than_a_table_holds_is_cut_into_several() {
     let tables = Tables::plan_with(&[(0x1_0000, 0x1_0000 + 100 * SLOT_BYTES)], 40).unwrap_or_else(|e| panic!("{e}"));
     let slots: Vec<u64> = tables.spans.iter().map(|span| span.slots).collect();
-    assert_eq!(slots, [40, 40, 21]);
+    assert_eq!(slots, [40, 40, 22]);
     assert_eq!(tables.spans[1].base, tables.spans[0].end());
     assert_eq!(tables.slot_of(tables.return_addr), Some((2, 20)));
+    assert_eq!(tables.slot_of(tables.svc_addr), Some((2, 21)));
 
     // A function that lies across the cut is in both tables.
     let functions = funcs(&[(0x1_0000, 0x1_0000 + 100 * SLOT_BYTES)]);
