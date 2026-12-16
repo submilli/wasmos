@@ -1345,11 +1345,11 @@ dependencies = [
 
 [[package]]
 name = "wasmos-aarch64"
-version = "0.2.13"
+version = "0.2.14"
 
 [[package]]
 name = "wasmos-aarch64-aot"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1368,7 +1368,7 @@ version = "2.2.0"
 
 [[package]]
 name = "wasmos-cli"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "clap",
  "rustix",
@@ -1383,14 +1383,14 @@ dependencies = [
 
 [[package]]
 name = "wasmos-cwasm"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "wasmtime",
 ]
 
 [[package]]
 name = "wasmos-daemon"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "base64 0.22.1",
  "rustix",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "wasmos-ffi"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "libc",
  "serde",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "wasmos-hostmem"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "libc",
  "wasmtime",
@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "wasmos-kernel"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "tokio",
  "wasmos-abi",
@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "wasmos-oci"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1454,7 +1454,7 @@ dependencies = [
 
 [[package]]
 name = "wasmos-vm"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "cpp_demangle",
  "futures",

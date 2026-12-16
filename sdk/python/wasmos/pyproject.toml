@@ -5,9 +5,9 @@ backend-path = ["."]
 
 [project]
 name = "wasmos"
-version = "0.2.13"
+version = "0.2.14"
 description = "Embed WasmOS in Python applications (in-process via libwasmos FFI or via wasmosd)"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "Apache-2.0" }
-dependencies = ["wasmos-client==0.2.13"]
+dependencies = ["wasmos-client==0.2.14"]

@@ -1,6 +1,6 @@
 {
   "name": "@submilli/wasmos-client",
-  "version": "0.2.13",
+  "version": "0.2.14",
   "description": "Pure TypeScript async Unix-socket daemon client and shared types for WasmOS",
   "license": "Apache-2.0",
   "type": "module",

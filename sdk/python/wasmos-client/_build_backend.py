@@ -13,7 +13,7 @@ from typing import Any, Mapping, Sequence
 
 NAME = "wasmos-client"
 DIST = "wasmos_client"
-DEFAULT_VERSION = "0.2.13"
+DEFAULT_VERSION = "0.2.14"
 SUMMARY = "Pure-Python async daemon client and shared types for WasmOS"
 REQUIRES_PYTHON = ">=3.9"
 

@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "wasmos-client"
-version = "0.2.13"
+version = "0.2.14"
 description = "Pure-Python async daemon client and shared types for WasmOS"
 readme = "README.md"
 requires-python = ">=3.9"

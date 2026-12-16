@@ -1,6 +1,6 @@
 {
   "name": "@submilli/wasmos",
-  "version": "0.2.13",
+  "version": "0.2.14",
   "description": "Embed WasmOS in Node.js and TypeScript applications (in-process via libwasmos FFI or via wasmosd)",
   "license": "Apache-2.0",
   "type": "module",
@@ -18,13 +18,13 @@
     "README.md"
   ],
   "dependencies": {
-    "@submilli/wasmos-client": "0.2.13"
+    "@submilli/wasmos-client": "0.2.14"
   },
   "optionalDependencies": {
-    "@submilli/wasmos-darwin-arm64": "0.2.13",
-    "@submilli/wasmos-linux-x64": "0.2.13",
-    "@submilli/wasmos-linux-arm64": "0.2.13",
-    "@submilli/wasmos-win32-x64": "0.2.13"
+    "@submilli/wasmos-darwin-arm64": "0.2.14",
+    "@submilli/wasmos-linux-x64": "0.2.14",
+    "@submilli/wasmos-linux-arm64": "0.2.14",
+    "@submilli/wasmos-win32-x64": "0.2.14"
   },
   "repository": {
     "type": "git",

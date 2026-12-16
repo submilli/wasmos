@@ -17,7 +17,7 @@ from typing import Any, Mapping, Sequence
 
 NAME = "wasmos"
 DIST = "wasmos"
-DEFAULT_VERSION = "0.2.13"
+DEFAULT_VERSION = "0.2.14"
 VERSION = DEFAULT_VERSION
 SUMMARY = "Embed WasmOS in Python applications (in-process via libwasmos FFI or via wasmosd)"
 REQUIRES_PYTHON = ">=3.9"
