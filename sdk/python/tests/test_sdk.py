@@ -157,7 +157,7 @@ class TestPythonSdk(unittest.TestCase):
 
             # Bind mount read-only enforcement.
             mounted_file = work_dir / "host_note.txt"
-            mounted_file.write_text("from-host\n", encoding="utf-8")
+            mounted_file.write_bytes(b"from-host\n")
             mnt_res = await host.run(
                 image=image,
                 argv=["/bin/sh", "-c", "cat /mnt/host_note.txt && (echo x > /mnt/ro_fail 2>/dev/null || echo ro_ok)"],
@@ -252,7 +252,9 @@ class TestPythonSdk(unittest.TestCase):
     async def _run_embedded_suite(self) -> None:
         bb = _locate_busybox_wasm()
         with tempfile.TemporaryDirectory(prefix="wasmos-py-sdk-") as tmp:
-            tmp_path = Path(tmp)
+            tmp_path = Path(tmp).resolve()
+            work_dir = tmp_path / "work"
+            work_dir.mkdir(parents=True, exist_ok=True)
             archive = _build_busybox_targz(bb, tmp_path)
 
             # Default `WasmOS.connect()` uses embedded mode (no daemon!).
@@ -263,7 +265,7 @@ class TestPythonSdk(unittest.TestCase):
                 memory_admission=MemoryAdmission.bytes(480 << 20),
             ) as host:
                 self.assertEqual(host.mode, "embedded")
-                await self._exercise_common_workflow(host, archive, tmp_path)
+                await self._exercise_common_workflow(host, archive, work_dir)
 
                 # Oversubscription admission check.
                 spec = ImageSpec.from_files(

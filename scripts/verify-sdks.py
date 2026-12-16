@@ -192,7 +192,7 @@ def verify_python_sdk(
     include_universal: bool,
 ) -> None:
     print("=== [Python SDK] Building wheels & running clean-install suite", flush=True)
-    tmp = Path(tempfile.mkdtemp(prefix="wasmos-verify-py-"))
+    tmp = Path(tempfile.mkdtemp(prefix="wasmos-verify-py-")).resolve()
     try:
         wheel_dir = tmp / "wheels"
         wheel_dir.mkdir(parents=True)
@@ -265,7 +265,7 @@ def verify_typescript_sdk(
     include_universal: bool,
 ) -> None:
     print("=== [TypeScript SDK] Packing tarballs, type-checking & running clean-install suite", flush=True)
-    tmp = Path(tempfile.mkdtemp(prefix="wasmos-verify-ts-"))
+    tmp = Path(tempfile.mkdtemp(prefix="wasmos-verify-ts-")).resolve()
     try:
         pkg_dir = tmp / "pkgs"
         pkg_dir.mkdir(parents=True)
@@ -315,11 +315,11 @@ def verify_typescript_sdk(
                     "private": True,
                     "type": "module",
                     "dependencies": {
-                        "@submilli/wasmos": f"file:{wasmos_tgz}",
-                        f"@submilli/wasmos-{plat_key}": f"file:{plat_tgz}",
+                        "@submilli/wasmos": f"file:{wasmos_tgz.resolve().as_posix()}",
+                        f"@submilli/wasmos-{plat_key}": f"file:{plat_tgz.resolve().as_posix()}",
                     },
                     "overrides": {
-                        "@submilli/wasmos-client": f"file:{client_tgz}",
+                        "@submilli/wasmos-client": f"file:{client_tgz.resolve().as_posix()}",
                     },
                 },
                 indent=2,

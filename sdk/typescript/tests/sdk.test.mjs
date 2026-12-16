@@ -255,7 +255,7 @@ async function exerciseCommonWorkflow(host, archivePath, workDir) {
 
 test("embedded mode (default): image reuse, concurrent OSes, limits, cancellation, reclamation", async () => {
   const bb = locateBusyboxWasm();
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wasmos-ts-sdk-"));
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wasmos-ts-sdk-")));
   try {
     const archive = buildBusyboxTarGz(bb, tmpDir);
     const workDir = path.join(tmpDir, "work");
