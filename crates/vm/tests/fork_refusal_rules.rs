@@ -169,10 +169,13 @@ fn signal_handler_refuses_all_three_fork_entries_and_allows_after_exit() {
     }
 }
 
+/// Runs `exe` until it waits at the TTY gate, then counts an interpreter frame on its thread
+/// as one a module with `DYNCALL_MAY_FORK` (`may_fork`) or without it called into.
 fn run_with_dyncall_depth_at_gate(
     base: BaseImage,
     exe: &str,
     expected_class: ForkClass,
+    may_fork: bool,
 ) -> support::RunOutput {
     let (in_tx, in_rx) = wasmos_vm::console_input();
     let cfg = OsConfig {
@@ -195,7 +198,7 @@ fn run_with_dyncall_depth_at_gate(
                         .get(&1)
                         .is_some_and(|t| t.state == wasmos_kernel::state::ThreadState::Blocked)
                     {
-                        assert_eq!(k.enter_dyncall_frame(1), Ok(1));
+                        assert_eq!(k.enter_dyncall_frame(1, may_fork), Ok(1));
                         drop(k);
                         let _ = in_tx.try_write(b"g\n");
                         return;
@@ -236,6 +239,7 @@ fn dyncall_frames_refuse_without_flag_log_missing_module_and_allow_with_flag() {
         base_a,
         "/bin/no_dmf",
         ForkClass::ReachableNotInstrumented,
+        false,
     );
     assert_eq!(out_a.exit_code, 0);
     let enosys = Errno::Enosys.to_syscall_ret();
@@ -255,7 +259,8 @@ fn dyncall_frames_refuse_without_flag_log_missing_module_and_allow_with_flag() {
     }
 
     // Part B: dynamic PIE (with DYNCALL_MAY_FORK) + shared lib `/lib/libplug.so` (FORK_INSTRUMENTED
-    // only, no DYNCALL_MAY_FORK, with cross-library GOT.func table slot).
+    // only, no DYNCALL_MAY_FORK, with cross-library GOT.func table slot), with a frame the
+    // library called into. `a64_dyncall_fork_dylink.rs` has the PIE calling into real code.
     let mut lib = DynMod {
         target_flags: FI,
         ..DynMod::default()
@@ -342,6 +347,7 @@ fn dyncall_frames_refuse_without_flag_log_missing_module_and_allow_with_flag() {
         base_b,
         "/bin/pie_dmf",
         ForkClass::ReachableNotInstrumented,
+        false,
     );
     assert_eq!(out_b.exit_code, 0);
     assert_eq!(decode_i64s(&out_b.stdout), vec![enosys, enosys, enosys]);
@@ -381,6 +387,7 @@ fn dyncall_frames_refuse_without_flag_log_missing_module_and_allow_with_flag() {
         base_c,
         "/bin/with_dmf",
         ForkClass::ReachableInstrumented,
+        true,
     );
     assert_eq!(out_c.exit_code, 0);
     assert!(out_c.fork_refusals.is_empty());

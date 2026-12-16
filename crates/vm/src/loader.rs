@@ -331,7 +331,7 @@ pub(crate) fn resolve_static_import(
             Ok(Extern::Global(g))
         }
         ExternType::Func(ty) if is_dyncall_import(mod_name, sym_name) => {
-            Ok(Extern::Func(crate::dyncall::bind(&mut *store, ty, None)))
+            Ok(Extern::Func(crate::dyncall::bind(&mut *store, ty, None, crate::dyncall::GateModule::Only)))
         }
         ExternType::Func(_) if mod_name == SUBMILLI_MODULE && sym_name == SUBMILLI_A64_EXEC_IMPORT => {
             Ok(Extern::Func(crate::dyncall::bind_a64_exec(&mut *store)))

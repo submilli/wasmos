@@ -26,6 +26,7 @@ use super::reloc::{
     collect_dso_exports, ensure_func_table_slot, extract_dso_tls_exports, func_types_equal,
     get_or_insert_got_global, make_got_func_trampoline,
 };
+use crate::dyncall::GateModule;
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{
     VmError, VmResult, classify_instantiation_error, classify_resource_error,
@@ -364,7 +365,10 @@ fn resolve_fork_import(
         }
         ExternType::Func(fty) => {
             if is_dyncall_import(mod_name, sym_name) {
-                return Ok(Extern::Func(crate::dyncall::bind(&mut *store, fty, Some(ctx.child_table))));
+                // The child's gates are the parent's: bound with what the module's header says.
+                let flags = ctx.dso_specs.get(dso_idx).map_or(0, |spec| spec.target_header.flags);
+                let gates = GateModule::loaded(flags);
+                return Ok(Extern::Func(crate::dyncall::bind(&mut *store, fty, Some(ctx.child_table), gates)));
             }
             if mod_name == LINUX_MODULE {
                 return linker

@@ -237,9 +237,9 @@ fn run(
     }
 }
 
-/// One entry from translated code: counted as an interpreter frame of the thread, so the
-/// kernel knows the thread cannot fork from in here, and with what the code did added to
-/// the counts of the process (`/proc/<pid>/dyncall`).
+/// One entry from translated code: counted as an interpreter frame of the thread that a module
+/// without `DYNCALL_MAY_FORK` called, so the kernel knows the thread cannot fork from in here,
+/// and with what the code did added to the counts of the process (`/proc/<pid>/dyncall`).
 fn enter(caller: &mut Caller<'_, StoreData>, pc: u64) -> wasmtime::Result<u64> {
     let (os, pid, tid) = caller_task(caller);
     let Some(elf) = elf_of(&*caller).cloned() else {
@@ -249,7 +249,7 @@ fn enter(caller: &mut Caller<'_, StoreData>, pc: u64) -> wasmtime::Result<u64> {
     };
     let (depth, kb) = {
         let mut kernel = lock_caller_kernel(&os)?;
-        let depth = kernel.enter_dyncall_frame(tid).map_err(|e| lost(&format!("unknown thread {tid}: {e:?}")))?;
+        let depth = kernel.enter_dyncall_frame(tid, false).map_err(|e| lost(&format!("unknown thread {tid}: {e:?}")))?;
         (depth, kernel.threads.get(&tid).map_or(0, |thread| thread.kb_addr))
     };
     let mut counts = DyncallCounts { entries: 1, ..DyncallCounts::default() };
@@ -261,6 +261,6 @@ fn enter(caller: &mut Caller<'_, StoreData>, pc: u64) -> wasmtime::Result<u64> {
     let tier = a64_tier_of_mut(caller).take_counts();
     counts.regions = tier.compiled.saturating_add(tier.shared);
     counts.translate_us = tier.compile_micros;
-    let _ = lock_caller_kernel(&os)?.leave_dyncall_frame(pid, tid, &counts);
+    let _ = lock_caller_kernel(&os)?.leave_dyncall_frame(pid, tid, false, &counts);
     outcome
 }

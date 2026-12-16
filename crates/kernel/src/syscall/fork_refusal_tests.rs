@@ -102,9 +102,8 @@ fn signal_handler_refuses_all_fork_entries_and_logs_depth() {
     }
 }
 
-#[test]
-fn dyncall_frames_refuse_without_flag_logging_missing_module_and_allow_when_all_flagged() {
-    let mut h = SyscallHarness::new();
+/// A PIE with `DYNCALL_MAY_FORK` and a library without it, whose table entries reach `fork`.
+fn pie_with_flagless_library(h: &mut SyscallHarness) {
     if let Some(p) = h.kernel.processes.get_mut(&1) {
         p.fork_info = ProcessForkInfo::from_modules(
             vec![
@@ -126,7 +125,21 @@ fn dyncall_frames_refuse_without_flag_logging_missing_module_and_allow_when_all_
             true,
         );
     }
-    assert_eq!(h.kernel.enter_dyncall_frame(1), Ok(1));
+}
+
+fn assert_all_fork_entries_go_through(h: &mut SyscallHarness, why: &str) {
+    for (entry, out) in call_all_fork_entries(h) {
+        assert!(matches!(out, SyscallOutcome::Control(SyscallControl::Fork(_))), "{entry}: {why}, got {out:?}");
+    }
+}
+
+/// Generated code that the library without the flag called: its frames below the code cannot
+/// unwind, so every way to fork is refused and the log names the modules without the flag.
+#[test]
+fn dyncall_frame_entered_from_a_module_without_the_flag_refuses_fork_and_logs_it() {
+    let mut h = SyscallHarness::new();
+    pie_with_flagless_library(&mut h);
+    assert_eq!(h.kernel.enter_dyncall_frame(1, false), Ok(1));
 
     for (entry, out) in call_all_fork_entries(&mut h) {
         assert_eq!(out, SyscallOutcome::err(Errno::Enosys), "{entry} must return ENOSYS");
@@ -141,40 +154,35 @@ fn dyncall_frames_refuse_without_flag_logging_missing_module_and_allow_when_all_
         assert_eq!(rec.modules, vec!["/lib/libplugin.so".to_string()]);
         assert_eq!(rec.fork_from_table_modules, vec!["/lib/libplugin.so".to_string()]);
     }
-
-    // Once every loaded module has `DYNCALL_MAY_FORK`, the Wasm frames above each gate can be
-    // unwound and the interpreter saves its own between them: the fork goes through.
-    if let Some(p) = h.kernel.processes.get_mut(&1) {
-        p.fork_info = ProcessForkInfo::from_modules(
-            vec![
-                LoadedModuleForkInfo {
-                    path: "/bin/pie_app".into(),
-                    soname: None,
-                    flags: FI | DMF,
-                    is_aarch64_aot: false,
-                    dylink_table_slots: Vec::new(),
-                },
-                LoadedModuleForkInfo {
-                    path: "/lib/libplugin.so".into(),
-                    soname: Some("libplugin.so".into()),
-                    flags: FI | FFT | DMF,
-                    is_aarch64_aot: false,
-                    dylink_table_slots: vec!["do_fork".into()],
-                },
-            ],
-            true,
-        );
-    }
-    for (entry, out) in call_all_fork_entries(&mut h) {
-        assert!(
-            matches!(out, SyscallOutcome::Control(SyscallControl::Fork(_))),
-            "{entry} should succeed when all modules have DYNCALL_MAY_FORK, got {out:?}"
-        );
-    }
-    assert_eq!(h.kernel.fork_refusals.records().len(), 4, "nothing more was refused");
     let counts = crate::dyncall_counts::DyncallCounts { entries: 1, instructions: 7, callouts: 0, ecalls: 4, ..Default::default() };
-    assert_eq!(h.kernel.leave_dyncall_frame(1, 1, &counts), Ok(0));
+    assert_eq!(h.kernel.leave_dyncall_frame(1, 1, false, &counts), Ok(0));
     assert_eq!(h.kernel.processes.get(&1).map(|p| p.dyncall_counts), Some(counts), "added to the process");
+    assert_eq!(h.kernel.threads.get(&1).map(|t| t.dyncall_without_flag), Some(0));
+}
+
+/// Generated code that the PIE with the flag called forks, though a loaded library has no flag
+/// (SUB-2622: `libc.so` has none). The PIE's frames below the code unwind; the library's are
+/// not on the stack. Under a second frame, one the library called, it is refused again until
+/// that frame has returned.
+#[test]
+fn dyncall_frame_entered_from_a_module_with_the_flag_forks_whatever_other_modules_have() {
+    let mut h = SyscallHarness::new();
+    pie_with_flagless_library(&mut h);
+    assert_eq!(h.kernel.enter_dyncall_frame(1, true), Ok(1));
+    assert_all_fork_entries_go_through(&mut h, "the frame below the code has the flag");
+    assert!(h.kernel.fork_refusals.is_empty());
+
+    assert_eq!(h.kernel.enter_dyncall_frame(1, false), Ok(2));
+    for (entry, out) in call_all_fork_entries(&mut h) {
+        assert_eq!(out, SyscallOutcome::err(Errno::Enosys), "{entry}: the library called the inner code");
+    }
+    let depth_two = ForkRefusalReason::DyncallWithoutFlag { dyncall_depth: 2 };
+    assert!(h.kernel.fork_refusals.records().iter().all(|rec| rec.reason == depth_two));
+
+    let counts = crate::dyncall_counts::DyncallCounts::default();
+    assert_eq!(h.kernel.leave_dyncall_frame(1, 1, false, &counts), Ok(1));
+    assert_all_fork_entries_go_through(&mut h, "the library's frame has returned");
+    assert_eq!(h.kernel.fork_refusals.records().len(), 4, "nothing more was refused");
 }
 
 #[test]

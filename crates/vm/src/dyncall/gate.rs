@@ -23,6 +23,23 @@ struct Gate {
     a64: a64::Signature,
 }
 
+/// The module whose code calls through a gate. Its frames are below the code, and `fork`
+/// can unwind them only if the module has `DYNCALL_MAY_FORK` (`docs/abi.md` §8.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GateModule {
+    /// The only module of a statically linked process: the process's header decides.
+    Only,
+    /// A module of a dynamically linked process, with the flag or without it.
+    Loaded { may_fork: bool },
+}
+
+impl GateModule {
+    /// The module of a dynamically linked process whose header has `flags`.
+    pub(crate) const fn loaded(flags: u32) -> Self {
+        Self::Loaded { may_fork: flags & wasmos_abi::TargetHeader::FLAG_DYNCALL_MAY_FORK != 0 }
+    }
+}
+
 /// The gate an import of type `ty` is: its parameters without the target, which is the last
 /// one, and its result. `None` if the bridge cannot carry it.
 fn gate_of(ty: &FuncType) -> Option<Gate> {
@@ -39,11 +56,12 @@ fn gate_of(ty: &FuncType) -> Option<Gate> {
 ///
 /// `table` is the function table the code called through this import calls out to. A module
 /// that imports its table is bound with it; `None` is the table the calling module exports.
-pub(crate) fn bind(store: &mut Store<StoreData>, ty: FuncType, table: Option<Table>) -> Func {
+/// `module` is the module that imports the gate.
+pub(crate) fn bind(store: &mut Store<StoreData>, ty: FuncType, table: Option<Table>, module: GateModule) -> Func {
     match gate_of(&ty) {
-        Some(gate) => {
-            Func::new(store, ty, move |mut caller, args, results| call(&mut caller, &gate, table, args, results))
-        }
+        Some(gate) => Func::new(store, ty, move |mut caller, args, results| {
+            call(&mut caller, &gate, table, module, args, results)
+        }),
         None => Func::new(store, ty, |_caller, _args, _results| Err(HostTrap::FaultSignal(SIGILL).into())),
     }
 }
@@ -53,6 +71,7 @@ fn call(
     caller: &mut Caller<'_, StoreData>,
     gate: &Gate,
     table: Option<Table>,
+    module: GateModule,
     args: &[Val],
     results: &mut [Val],
 ) -> wasmtime::Result<()> {
@@ -65,14 +84,19 @@ fn call(
     }
     let args: Vec<u64> = args.iter().map(bits_of).collect();
 
-    // The kernel knows how many interpreter frames a thread has: `fork` asks (`docs/arch.md`
-    // §8.7), and their number is bounded like every nesting of host frames (§3.6).
-    let (depth, kb) = {
+    // The kernel knows how many interpreter frames a thread has, and which of them a module
+    // whose frames cannot unwind called: `fork` asks (`docs/arch.md` §8.7). Their number is
+    // bounded like every nesting of host frames (§3.6).
+    let (depth, kb, may_fork) = {
         let mut kernel = lock_caller_kernel(&os)?;
+        let may_fork = match module {
+            GateModule::Loaded { may_fork } => may_fork,
+            GateModule::Only => kernel.processes.get(&pid).is_some_and(|p| p.fork_info.all_dyncall_may_fork),
+        };
         let depth = kernel
-            .enter_dyncall_frame(tid)
+            .enter_dyncall_frame(tid, may_fork)
             .map_err(|e| HostTrap::KernelBug(format!("dynamic call on unknown thread {tid}: {e:?}")))?;
-        (depth, kernel.threads.get(&tid).map_or(0, |thread| thread.kb_addr))
+        (depth, kernel.threads.get(&tid).map_or(0, |thread| thread.kb_addr), may_fork)
     };
     let task = Task { pid, tid, kb };
     let mut counts = DyncallCounts::default();
@@ -92,7 +116,7 @@ fn call(
     let tier = a64_tier_of_mut(caller).take_counts();
     counts.regions = counts.regions.saturating_add(tier.compiled).saturating_add(tier.shared);
     counts.translate_us = counts.translate_us.saturating_add(tier.compile_micros);
-    let _ = lock_caller_kernel(&os)?.leave_dyncall_frame(pid, tid, &counts);
+    let _ = lock_caller_kernel(&os)?.leave_dyncall_frame(pid, tid, may_fork, &counts);
 
     // The caller of an unwinding thread does not look at the result, which is zero.
     let bits = outcome?;

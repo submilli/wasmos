@@ -559,7 +559,7 @@ Properties:
 Unwinding only works if every frame on the stack is instrumented. The kernel refuses `fork` with `ENOSYS` when it knows that is not the case:
 
 - inside a signal handler;
-- when RV64 interpreter frames are on the stack and the binary was not linked with `--dyncall-may-fork` ([section 8.7](#87-fork-under-interpreter-frames)).
+- when interpreter frames are on the stack of generated code that a module linked without `--dyncall-may-fork` called ([section 8.7](#87-fork-under-interpreter-frames)).
 
 ### 7.3 Exec
 
@@ -685,7 +685,7 @@ What makes this fit the rest of the kernel:
 - **A callee can fork again** before it returns. The re-issued call then comes back unwinding like the first, and the same record is pushed once more.
 - A record is 560 bytes. With the nesting cap of 128 that is at most 70 KiB of a 512 KiB frame buffer.
 
-This requires the Wasm frames above the gate to be instrumented. Treating every gate as fork-reaching would instrument almost all code in every program, so it is opt-in: a binary linked with `--dyncall-may-fork` gets that instrumentation and a header flag. Without the flag, the kernel refuses `fork` while interpreter frames are on the stack. Process creation through `posix_spawn` needs neither.
+This requires the Wasm frames above the gate to be instrumented. Treating every gate as fork-reaching would instrument almost all code in every program, so it is opt-in: a binary linked with `--dyncall-may-fork` gets that instrumentation and a header flag. The kernel refuses `fork` while the thread has an interpreter frame of code that a module without the flag called: each gate import is bound with the flag of the module that imports it (`GateModule`, `crates/vm/src/dyncall/gate.rs`), and `ThreadEntry::dyncall_without_flag` counts those frames beside `dyncall_depth`. Process creation through `posix_spawn` needs neither.
 
 **Whether a binary needs the flag is known at link time.** Dynamic code can reach Wasm only by calling a function-table entry, so `fork` under interpreter frames is possible only if a function that can reach `fork` is in the table. `postlink` already computes which functions reach `fork`, so it classifies every module:
 
@@ -694,7 +694,7 @@ This requires the Wasm frames above the gate to be instrumented. Treating every 
 | cannot fork | no call path reaches `fork` at all | none |
 | fork not reachable from dynamic code | no fork-reaching function is in the function table | none |
 | reachable, instrumented | linked with `--dyncall-may-fork` | none; it works |
-| reachable, not instrumented | header flag `FORK_FROM_TABLE` set without `DYNCALL_MAY_FORK` | `fork` under interpreter frames returns `ENOSYS` |
+| reachable, not instrumented | header flag `FORK_FROM_TABLE` set without `DYNCALL_MAY_FORK` | `fork` under code the module called returns `ENOSYS` |
 
 - `postlink` reports the class and, on request, what the flag would cost in instrumented functions and code size, so a package recipe can decide before anything runs. `postlink -v` prints the class. `--dyncall-report` prints the comparison; it rewrites the module both ways and measures the results. A build that goes through the compiler driver sets `WASMOS_POSTLINK_REPORT=<file>` in the environment, and every link appends its report to that file.
 - For dynamically linked programs the kernel completes the picture at load time, because it assigns the table slots for symbols resolved across libraries.
@@ -715,7 +715,9 @@ This requires the Wasm frames above the gate to be instrumented. Treating every 
 
 A recipe in the fourth class has two fixes: link with the flag, or stop calling `fork` by spawning through `posix_spawn`.
 
-**The flag is per module, and one module without it is enough for the refusal.** What the packages do (M4-14): `libffi.so` and Python are linked with it, at the cost in the table above (libffi: 19 → 22 instrumented functions). `libc.so` is not: the flag takes it from 338 to 524 instrumented functions of 1,856, the added ones are those that call through a pointer, stdio among them, and `fprintf` and `snprintf` became 45% to 100% slower in a measurement. Every dynamically linked program would pay that for a `fork` under generated code, so such a `fork` is `ENOSYS` in a dynamically linked program unless its image carries a `libc.so` linked with the flag. A statically linked program decides for itself with its own link.
+**The flag is per module, and what counts is the module that called into the code** (SUB-2622; until then one loaded module without the flag was enough for the refusal). What the packages do: `libffi.so` and Python (M4-14), and PCRE2's libraries, `pcre2grep` and `pcre2test` (SUB-2622; `libpcre2-8`: 142 → 147 instrumented functions of 268) are linked with it. `libc.so` is not: the flag takes it from 338 to 524 instrumented functions of 1,856, the added ones are those that call through a pointer, stdio among them, and `fprintf` and `snprintf` became 45% to 100% slower in a measurement. Every dynamically linked program would pay that, and needs it only for code that libc itself calls, a `qsort` comparator that is generated code: a `fork` under that is `ENOSYS` unless the image carries a `libc.so` linked with the flag. Below code a program or a library with the flag called, `libc.so`'s frames are those of any `fork` (`__libc_start_main`, `fork` itself), instrumented without the flag. A statically linked program decides for itself with its own link.
+
+The kernel does not see the frames below the module that called into the code. Those of another module are instrumented as for a `fork` from a callback (`abi.md` §8.2): a module that called through a gate is counted by its own gate, but one that called the module with the flag through a plain function pointer has a frame that unwinds only if `postlink` found that its call can reach `fork`.
 
 ### 8.8 Code changes
 

@@ -137,6 +137,10 @@ pub struct ThreadEntry {
     pub kb_addr: u64,
     pub frame_buf_addr: Option<u64>,
     pub dyncall_depth: u32,
+    /// How many of those frames were entered from a module without `DYNCALL_MAY_FORK`, whose
+    /// frames below the code cannot unwind: `fork` is refused while there is one
+    /// (`docs/abi.md` §8.3).
+    pub dyncall_without_flag: u32,
     pub tls_vmas: Vec<(u64, u64)>,
     pub sig_blocked: u64,
     pub sig_pending: SigPending,
@@ -178,6 +182,7 @@ impl ThreadEntry {
             kb_addr,
             frame_buf_addr: None,
             dyncall_depth: 0,
+            dyncall_without_flag: 0,
             tls_vmas: Vec::new(),
             sig_blocked: 0,
             sig_pending: SigPending::default(),
@@ -394,22 +399,35 @@ impl KernelState {
         Ok(out)
     }
 
-    /// Records entry into an active dynamic-call / RV64 interpreter activation on `tid`
-    /// (`docs/abi.md` §8.3; `docs/arch.md` §8.7).
-    pub fn enter_dyncall_frame(&mut self, tid: i32) -> Result<u32, Errno> {
+    /// Records entry into an interpreter frame of generated code on `tid` (`docs/abi.md`
+    /// §8.3; `docs/arch.md` §8.7). `may_fork` says whether the module that called into the
+    /// code has `DYNCALL_MAY_FORK`, so that its frames below the code can unwind.
+    pub fn enter_dyncall_frame(&mut self, tid: i32, may_fork: bool) -> Result<u32, Errno> {
         let t = self.threads.get_mut(&tid).ok_or(Errno::Esrch)?;
         t.dyncall_depth = t.dyncall_depth.saturating_add(1);
+        if !may_fork {
+            t.dyncall_without_flag = t.dyncall_without_flag.saturating_add(1);
+        }
         Ok(t.dyncall_depth)
     }
 
-    /// Records return from an active dynamic-call / RV64 interpreter activation on `tid`, and
-    /// adds what the activation did to the counts of its process, `pid`.
-    pub fn leave_dyncall_frame(&mut self, pid: i32, tid: i32, counts: &DyncallCounts) -> Result<u32, Errno> {
+    /// Records return from an interpreter frame of generated code on `tid`, entered with the
+    /// same `may_fork`, and adds what the frame did to the counts of its process, `pid`.
+    pub fn leave_dyncall_frame(
+        &mut self,
+        pid: i32,
+        tid: i32,
+        may_fork: bool,
+        counts: &DyncallCounts,
+    ) -> Result<u32, Errno> {
         if let Some(p) = self.processes.get_mut(&pid) {
             p.dyncall_counts.add(counts);
         }
         let t = self.threads.get_mut(&tid).ok_or(Errno::Esrch)?;
         t.dyncall_depth = t.dyncall_depth.saturating_sub(1);
+        if !may_fork {
+            t.dyncall_without_flag = t.dyncall_without_flag.saturating_sub(1);
+        }
         Ok(t.dyncall_depth)
     }
 

@@ -104,7 +104,7 @@ pub fn sys_fork(ctx: &mut SyscallCtx<'_>, req: ForkRequest) -> SyscallOutcome {
         };
         let refusal = p
             .fork_info
-            .check_refusal(ctx.pid, ctx.tid, &p.exe_path, sig_depth, t.dyncall_depth);
+            .check_refusal(ctx.pid, ctx.tid, &p.exe_path, sig_depth, t.dyncall_depth, t.dyncall_without_flag);
         (t.kb_addr, t.frame_buf_addr, p.fork_info.is_translated(), refusal)
     };
     if let Some(record) = refusal {

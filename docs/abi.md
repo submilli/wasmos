@@ -96,7 +96,7 @@ All integers are little-endian.
 |---:|---|---|---|
 | 0 | `FORK_INSTRUMENTED` | `postlink` instrumented at least one function for `fork` | refuse `fork` from a process whose modules lack it |
 | 1 | *(reserved, zero)* | — | rejected if set (`SIGNAL_POLLS` removed in M0-20) |
-| 2 | `DYNCALL_MAY_FORK` | the module was linked with `--dyncall-may-fork` ([12.6](#126-fork-and-dynamic-code)) | allow `fork` under RV64 frames ([8.3](#83-when-fork-is-refused)) |
+| 2 | `DYNCALL_MAY_FORK` | the module was linked with `--dyncall-may-fork` ([12.6](#126-fork-and-dynamic-code)) | allow `fork` under generated code the module called ([8.3](#83-when-fork-is-refused)) |
 | 3 | `FORK_FROM_TABLE` | `postlink` found a function that can reach `fork` in the function table | name the module when it refuses such a `fork` |
 
 The linker writes the header with every flag clear except `DYNCALL_MAY_FORK`, which it sets when asked. `postlink` sets the others.
@@ -386,9 +386,11 @@ A function is instrumented when it can reach one of these, directly or through o
 |---|---|
 | no loaded module has `FORK_INSTRUMENTED` | the target headers |
 | a signal handler is running | `sig_depth` is not zero. The frames below a handler were interrupted at a poll, which is not a `fork` call site. **v2.** |
-| RV64 frames are on the stack and some loaded module lacks `DYNCALL_MAY_FORK` | the kernel tracks RV64 activations. **v2.** |
+| frames of generated code are on the stack that a module without `DYNCALL_MAY_FORK` called into | the kernel counts, per thread, the calls into generated code and whose module made them. **v2.** SUB-2622: before, the kernel refused when any loaded module lacked the flag. |
 
-With `DYNCALL_MAY_FORK` on every loaded module, `fork` works with RV64 frames on the stack ([12.6](#126-fork-and-dynamic-code)).
+With `DYNCALL_MAY_FORK` on every module that called into the code on the stack, `fork` works under it ([12.6](#126-fork-and-dynamic-code)), whatever the other loaded modules have: a program and its libraries linked with the flag can fork under their generated code though `libc.so` is linked without it.
+
+**The kernel sees the module that made the call, not the frames below it.** A frame of another module below is instrumented as for any `fork` from a callback ([8.2](#82-what-postlink-instruments)): if that module calls through a gate itself, the kernel counts that call too, but if it calls the module with the flag through a plain function pointer, its frame unwinds only if `postlink` found that its call can reach `fork`. A library that calls back into a program's generated code, such as `qsort` with a comparator that is generated code, is a module that calls through a gate, and needs the flag.
 
 `vfork` is `fork`. A program that only needs to start another program should use `posix_spawn`, which has none of these limits.
 

@@ -17,6 +17,7 @@ use super::reloc::{
     wire_deps_and_build_search_order,
 };
 use super::topo::DiscoveredDso;
+use crate::dyncall::GateModule;
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmResult, classify_instantiation_error, classify_resource_error};
 use crate::loader::is_dyncall_import;
@@ -243,6 +244,7 @@ async fn instantiate_batch_item(
                 is_main_module,
                 main_is_in_batch: cfg.main_is_in_batch,
                 main_exports: &main_exports,
+                gates: GateModule::loaded(disc.target_header.flags),
             },
             batch_exported_names,
         )?;
@@ -339,6 +341,8 @@ struct DsoBaseGlobals<'a> {
     is_main_module: bool,
     main_is_in_batch: bool,
     main_exports: &'a BTreeSet<&'a str>,
+    /// What the module's gates are bound with: whether it has `DYNCALL_MAY_FORK`.
+    gates: GateModule,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -461,7 +465,7 @@ fn resolve_dso_func_import(
 ) -> VmResult<Extern> {
     let (mod_name, sym_name) = (imp.module(), imp.name());
     if is_dyncall_import(mod_name, sym_name) {
-        return Ok(Extern::Func(crate::dyncall::bind(&mut *store, fty, Some(dyn_state.indirect_table))));
+        return Ok(Extern::Func(crate::dyncall::bind(&mut *store, fty, Some(dyn_state.indirect_table), bases.gates)));
     }
     if mod_name == LINUX_MODULE {
         return linker
