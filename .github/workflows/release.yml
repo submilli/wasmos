@@ -4,6 +4,17 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      npm_version:
+        description: "npm-only SemVer version to publish (e.g. 0.2.15-next.0)"
+        required: true
+        type: string
+      base_release_tag:
+        description: "Existing GitHub Release tag whose verified npm tarballs to repackage"
+        required: true
+        default: "v0.2.14"
+        type: string
 
 permissions:
   contents: write
@@ -11,6 +22,7 @@ permissions:
 jobs:
   build:
     name: Build CLI & SDKs (${{ matrix.target }})
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -179,6 +191,7 @@ jobs:
 
   release:
     name: Create GitHub Release and stage registry packages
+    if: github.event_name != 'workflow_dispatch'
     needs: [build]
     runs-on: ubuntu-latest
     steps:
@@ -326,6 +339,7 @@ jobs:
   publish-npm:
     name: Publish @submilli/* packages to npmjs
     needs: [release]
+    if: always() && (needs.release.result == 'success' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -339,27 +353,79 @@ jobs:
           node-version: "22"
 
       - name: Upgrade npm CLI for OIDC Trusted Publishing & provenance support
-        run: npm install -g "npm@^11"
+        run: |
+          npm install -g "npm@^11"
+          node --version
+          npm --version
 
       - uses: actions/download-artifact@v4
+        if: github.event_name != 'workflow_dispatch'
         with:
           name: npm-dist
           path: dist/npm
 
-      - name: Publish @submilli/wasmos-client, platform binaries, and @submilli/wasmos
+      - name: Repackage verified release npm tarballs for npm-only dispatch
+        if: github.event_name == 'workflow_dispatch'
         env:
-          TAG: ${{ github.ref_name }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NPM_VERSION: ${{ inputs.npm_version }}
+          BASE_TAG: ${{ inputs.base_release_tag }}
         run: |
           set -euo pipefail
-          SEMVER="${TAG#v}"
+          mkdir -p dist/base-npm dist/npm
+          gh release download "${BASE_TAG}" --pattern 'submilli-wasmos-*.tgz' --dir dist/base-npm
+          python3 - <<'PY'
+          import json, os, pathlib, shutil, subprocess, tarfile, tempfile
+
+          ver = os.environ["NPM_VERSION"].strip().lstrip("v")
+          base_ver = os.environ["BASE_TAG"].strip().lstrip("v")
+          base_dir = pathlib.Path("dist/base-npm")
+          out_dir = pathlib.Path("dist/npm").resolve()
+
+          tgzs = sorted(base_dir.glob("submilli-wasmos-*.tgz"))
+          if len(tgzs) != 6:
+              raise SystemExit(f"expected 6 base npm tarballs from {base_ver}, found {[p.name for p in tgzs]}")
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp_path = pathlib.Path(tmp)
+              npm_cache = tmp_path / "npm-cache"
+              for idx, src_tgz in enumerate(tgzs):
+                  stage = tmp_path / f"pkg-{idx}"
+                  stage.mkdir(parents=True)
+                  with tarfile.open(src_tgz, "r:gz") as tf:
+                      tf.extractall(stage, filter="data")
+                  pkg_dir = stage / "package"
+                  pkg_json_path = pkg_dir / "package.json"
+                  pkg = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+                  pkg["version"] = ver
+                  if isinstance(pkg.get("dependencies"), dict) and "@submilli/wasmos-client" in pkg["dependencies"]:
+                      pkg["dependencies"]["@submilli/wasmos-client"] = ver
+                  if isinstance(pkg.get("optionalDependencies"), dict):
+                      for k in list(pkg["optionalDependencies"].keys()):
+                          pkg["optionalDependencies"][k] = ver
+                  pkg_json_path.write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+                  subprocess.run(
+                      ["npm", "pack", "--cache", str(npm_cache), "--pack-destination", str(out_dir)],
+                      cwd=pkg_dir,
+                      check=True,
+                  )
+          PY
+          ls -la dist/npm
+
+      - name: Publish @submilli/wasmos-client, platform binaries, and @submilli/wasmos via OIDC
+        env:
+          TAG: ${{ github.ref_name }}
+          DISPATCH_VERSION: ${{ inputs.npm_version || '' }}
+        run: |
+          set -euo pipefail
+          if [ -n "${DISPATCH_VERSION}" ]; then
+            SEMVER="${DISPATCH_VERSION#v}"
+          else
+            SEMVER="${TAG#v}"
+          fi
           DIST_TAG="latest"
           if [[ "${SEMVER}" == *-* ]]; then
             DIST_TAG="next"
-          fi
-
-          if [ -n "${NPM_TOKEN}" ]; then
-            npm config set "//registry.npmjs.org/:_authToken" "${NPM_TOKEN}"
           fi
 
           ORDERED_PACKAGES=(
@@ -378,6 +444,12 @@ jobs:
               echo "Skipping ${PKG}@${SEMVER} (already published on npmjs)"
               continue
             fi
-            echo "Publishing ${PKG}@${SEMVER} (${TGZ}) with --tag ${DIST_TAG}..."
-            npm publish "${TGZ}" --access public --provenance --tag "${DIST_TAG}"
+            STAGE_DIR="$(mktemp -d)"
+            tar -xzf "${TGZ}" -C "${STAGE_DIR}"
+            echo "Publishing ${PKG}@${SEMVER} with --tag ${DIST_TAG} via OIDC Trusted Publisher..."
+            (
+              cd "${STAGE_DIR}/package"
+              npm publish --access public --provenance --tag "${DIST_TAG}"
+            )
+            rm -rf "${STAGE_DIR}"
           done
