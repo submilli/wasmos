@@ -22,6 +22,7 @@ mod callout;
 mod elf;
 mod fork;
 mod record;
+mod regfile;
 mod resume;
 mod signals;
 mod tier;

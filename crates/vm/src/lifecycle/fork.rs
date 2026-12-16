@@ -176,6 +176,9 @@ async fn build_fork_child(
             }
             None => None,
         };
+        if let Some(generated) = &snap.generated {
+            crate::elf_dyn::restore_static(&mut child_store, &snap.module, generated);
+        }
         let child_fiber = spawn_entry_fiber(
             os,
             &mut child_store,

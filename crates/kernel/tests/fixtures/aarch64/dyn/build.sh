@@ -18,5 +18,7 @@ zig cc $FLAGS -fno-pie -no-pie -rdynamic -o dynamicfixed.elf dynamic.c "$work/li
 # A program that generates code and runs it (`docs/arch.md` section 8.16), some of it next to
 # the code of `libgreet.so`, which it opens.
 zig cc $FLAGS -fPIE -pie -dynamic -rdynamic -o jit.elf jit.c
+# The same program linked statically, which has no library to open.
+zig cc $FLAGS -static -o jitstatic.elf jit.c
 cp "$work/libgreet.so" libgreet.elf
 cp "$work/plugin.so" plugin.elf

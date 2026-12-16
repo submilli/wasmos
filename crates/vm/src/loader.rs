@@ -28,7 +28,7 @@ use crate::memory::{
     bytes_to_pages, init_kernel_block_at, mm_charge_to_vm_error, protect_image, write_guest,
 };
 use crate::os::Os;
-use crate::elf_image::ElfArch;
+use crate::elf_image::{ElfArch, ElfLayout};
 use crate::elf_link::{ElfLink, load::Interp};
 use crate::process_vm::{
     ChargedFiber, ProcessVm, ProcessVmParts, ThreadVm, instantiate_in_store, new_process_store,
@@ -402,6 +402,9 @@ pub(crate) async fn spawn_image_into_new_store(
     } else {
         let arch = ElfArch::of(&wasm_bytes);
         let interp = Interp::read(os, lookup_pid, arch, &wasm_bytes, preloaded_dsos).await?;
+        // A static translated executable runs what it generates outside its code (`elf_dyn`).
+        let static_code =
+            arch.filter(|_| interp.is_none()).and_then(|arch| arch.layout(&wasm_bytes, false).ok());
         let fork_info = ProcessForkInfo::static_module(exe_path.to_string(), target_header.flags)
             .translated_from_aarch64(arch == Some(ElfArch::Aarch64));
         let min_pages = find_imported_memory_min(module)?;
@@ -435,6 +438,7 @@ pub(crate) async fn spawn_image_into_new_store(
         load_static_image(
             os,
             interp,
+            static_code,
             &mut store,
             module,
             mem,
@@ -463,6 +467,7 @@ pub(crate) async fn spawn_image_into_new_store(
 async fn load_static_image(
     os: &Os,
     interp: Option<(u64, Interp)>,
+    static_code: Option<ElfLayout>,
     store: &mut Store<StoreData>,
     module: &Module,
     mem: Memory,
@@ -475,6 +480,9 @@ async fn load_static_image(
     let (instance, kb_global) = instantiate_with_memory(os.linker(), &mut *store, module, mem).await?;
     let (tls_base, stack_pointer) = extract_process_globals(&mut *store, &instance)?;
     let (elf, mut described) = Interp::start(interp, os, &mut *store, mem, (instance, kb_global)).await?;
+    if let Some(layout) = static_code {
+        crate::elf_dyn::run_static(store, module, &layout.code);
+    }
     if fork_info.is_aarch64_aot {
         described.push((AT_HWCAP, AT_HWCAP_AARCH64));
     }

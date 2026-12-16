@@ -11,6 +11,11 @@
 //! code and pages of the program's own after it: the module's entry then passes an address it
 //! has no code for on to the same host function (`submilli.__a64_generated`).
 //!
+//! A statically linked executable has no directory: its jumps go to its own tables, and one to
+//! an address none of them has goes to the same host function, through the same import. Each
+//! of its threads has an instance of its own, and with it a register file and a signal
+//! function of its own ([`Frames::Own`]).
+//!
 //! Where generated code may be is kept here ([`CodeMap`]), by address, because the
 //! interpreter must not run a module's code: it fetches instructions only from the slots that
 //! executable pages were made in, and never from a module's code, and a jump out of them goes
@@ -21,25 +26,39 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use wasmtime::{AsContextMut, Func, Global, Ref, Table};
+use wasmos_aarch64_aot::link;
+use wasmtime::{AsContext, AsContextMut, Func, Global, Module, ModuleExport, Ref, Store, Table};
 
 use crate::dyn_code::{elf_of, with_code};
 use crate::elf_image::DIRECTORY_SHIFT;
 use crate::state::StoreData;
 
+/// What a slot that generated code may be in is charged in a process without a directory:
+/// what it is in a directory, one function reference.
+const SLOT_CHARGE: u64 = 8;
+
 /// What a process of translated AArch64 code runs generated code with.
 #[derive(Clone)]
 pub(crate) struct ElfDynamic {
-    /// The directory of the process's code.
-    pub(crate) directory: Table,
+    /// The directory of the process's code. `None` in a statically linked executable.
+    pub(crate) directory: Option<Table>,
     /// `(pc) -> pc`: runs the generated code at `pc` until it leaves for translated code.
     pub(crate) enter: Func,
-    /// The executable's `__a64_signal`: `(pc) -> pc`.
-    pub(crate) signal: Func,
-    /// The register file: global `i` of the executable.
-    pub(crate) registers: Arc<[Global]>,
+    /// The register file and the signal function of the thread that runs the code.
+    pub(crate) frames: Frames,
     /// Where generated code may be fetched from.
     code: Arc<CodeMap>,
+}
+
+/// Where the register file of a thread is, and its executable's `__a64_signal`, `(pc) -> pc`.
+#[derive(Clone)]
+pub(crate) enum Frames {
+    /// One for every thread: the threads of a dynamically linked process share their
+    /// instances (`elf_link`). Register `i` is global `i` of the executable.
+    Shared { signal: Func, registers: Arc<[Global]> },
+    /// What the instance of the calling thread exports: each thread of a statically linked
+    /// executable has one of its own. Register `link::REGISTERS.start + i` is export `i`.
+    Own { signal: ModuleExport, registers: Arc<[ModuleExport]> },
 }
 
 /// Where generated code may be in a translated process: the slots of the directory that pages
@@ -106,8 +125,9 @@ impl CodeMap {
 }
 
 impl ElfDynamic {
-    pub(crate) fn new(directory: Table, enter: Func, signal: Func, registers: Arc<[Global]>) -> Self {
-        Self { directory, enter, signal, registers, code: Arc::default() }
+    /// A dynamically linked process's: its directory, and the executable's registers.
+    pub(crate) fn linked(directory: Table, enter: Func, signal: Func, registers: Arc<[Global]>) -> Self {
+        Self { directory: Some(directory), enter, frames: Frames::Shared { signal, registers }, code: Arc::default() }
     }
 
     /// Where generated code may be fetched from.
@@ -125,11 +145,49 @@ impl ElfDynamic {
     }
 }
 
+/// Gives `store`, the process of a statically linked executable of translated AArch64 code
+/// that is `module` and has its code at `code`, what runs the code it generates. Nothing for
+/// a module without the exports for it, which is no such executable.
+pub(crate) fn run_static(store: &mut Store<StoreData>, module: &Module, code: &[(u64, u64)]) {
+    let mut map = CodeMap::default();
+    map.set_modules(code.iter().copied());
+    give_static(store, module, map);
+}
+
+/// What a `fork` child of a statically linked executable needs to run its parent's generated
+/// code: where the parent had it. `None` for a process that runs none, or is not static.
+pub(crate) fn static_snapshot(store: &impl AsContext<Data = StoreData>) -> Option<Arc<CodeMap>> {
+    elf_of(store).filter(|elf| elf.directory.is_none()).map(|elf| Arc::clone(elf.code()))
+}
+
+/// [`run_static`] for a `fork` child, with what its parent had (`static_snapshot`): its slots
+/// are claimed, and charged, again.
+pub(crate) fn restore_static(store: &mut Store<StoreData>, module: &Module, parent: &CodeMap) {
+    let code = CodeMap { slots: BTreeSet::new(), modules: parent.modules.clone() };
+    give_static(store, module, code);
+    cover_slots(store, parent.slots());
+}
+
+fn give_static(store: &mut Store<StoreData>, module: &Module, code: CodeMap) {
+    let export = |name: &str| module.get_export_index(&format!("{}.{name}", link::MODULE));
+    let Some(signal) = export(link::SIGNAL) else { return };
+    let registers: Option<Arc<[ModuleExport]>> =
+        link::REGISTERS.map(|global| export(&link::register_name(global))).collect();
+    let Some(registers) = registers else { return };
+    let enter = crate::dyncall::bind_a64_elf(store);
+    let elf = ElfDynamic { directory: None, enter, frames: Frames::Own { signal, registers }, code: Arc::new(code) };
+    with_code(store, |code| code.set_elf(elf));
+}
+
 /// Makes a jump to `slot` of the directory reach `enter`: the slot gets it if it holds
 /// nothing, and one that holds a module's entry passes addresses that module has no code for
 /// on to it. The directory grows to have the slot; where it cannot, a jump there traps as it
-/// did.
-fn claim(store: &mut impl AsContextMut<Data = StoreData>, directory: Table, enter: Func, slot: u64) -> bool {
+/// did. A process without a directory reaches `enter` from every address its tables do not
+/// have, and the slot is charged as one of a directory is (`StoreBudgetLimiter::table_growing`).
+fn claim(store: &mut impl AsContextMut<Data = StoreData>, directory: Option<Table>, enter: Func, slot: u64) -> bool {
+    let Some(directory) = directory else {
+        return store.as_context_mut().data_mut().limiter_mut().hold(SLOT_CHARGE, "generated_code_slot");
+    };
     let size = directory.size(&mut *store);
     if slot >= size {
         let more = slot.saturating_sub(size).saturating_add(1);

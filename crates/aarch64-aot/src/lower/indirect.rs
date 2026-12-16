@@ -2,8 +2,9 @@
 //!
 //! The module's function tables hold a function for every [`SLOT_BYTES`] of code
 //! (`crate::tables`). With one table, which is every executable whose code is in one place, an
-//! indirect call is the engine's `call_indirect` on the slot of the address. With several, it
-//! is a call of `__a64_route`, which finds the table first.
+//! indirect call is the engine's `call_indirect` on the slot of the address, once the address
+//! is known to have one. With several, it is a call of `__a64_route`, which finds the table
+//! first.
 //!
 //! A dynamically linked process has code in several modules: the executable, the dynamic
 //! linker, and each library the linker maps (`docs/arch.md` §8.14). They share one more
@@ -18,6 +19,10 @@
 //! §18.12). So `__a64_arrive` asked for an address that none of its tables has passes it on
 //! to `submilli.__a64_generated`, the host function that runs generated code, which decides
 //! by the address whether there is any.
+//!
+//! A statically linked executable has no directory, and runs generated code too: an address
+//! outside its tables goes to the same import, through `__a64_route`. With one table that is
+//! a test of the slot before the table is used, as with a directory.
 //!
 //! [`SLOT_BYTES`]: crate::tables::SLOT_BYTES
 //! [`DIRECTORY_BYTES`]: crate::tables::DIRECTORY_BYTES
@@ -57,7 +62,8 @@ fn has_slot(cx: &mut ForeignCx<'_, '_, '_>, span: TableSpan, slot: Value) -> Val
 }
 
 /// Calls the function that contains the address `pc`, with `pc` as its argument. An address
-/// that is no code traps. `None`: the call was lowered to a trap.
+/// that is no code is the host's, which runs generated code there or raises the fault.
+/// `None`: the call was lowered to a trap.
 pub(super) fn call_at(
     cx: &mut ForeignCx<'_, '_, '_>,
     layout: &Layout,
@@ -67,13 +73,9 @@ pub(super) fn call_at(
     if let Some(native) = layout.native {
         return cx.call(native.enter(), &[pc]);
     }
-    match (layout.tables.as_slice(), layout.directory) {
-        (&[span], None) => {
-            let slot = slot(cx, span, bias, pc);
-            cx.call_indirect(layout.first_table, layout.guest_type, slot, &[pc])
-        }
-        (&[span], Some(_)) => {
-            // This module's own code is one step away, as it is without a directory.
+    match layout.tables.as_slice() {
+        &[span] => {
+            // This module's own code is one step away; `__a64_route` has every other address.
             let slot = slot(cx, span, bias, pc);
             let near = has_slot(cx, span, slot);
             let here = cx.builder.create_block();
@@ -102,12 +104,8 @@ pub(super) fn jump_at(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, bias: Opt
     if let Some(native) = layout.native {
         return cx.return_call(native.enter(), &[pc]);
     }
-    match (layout.tables.as_slice(), layout.directory) {
-        (&[span], None) => {
-            let slot = slot(cx, span, bias, pc);
-            cx.return_call_indirect(layout.first_table, layout.guest_type, slot, &[pc])
-        }
-        (&[span], Some(_)) => {
+    match layout.tables.as_slice() {
+        &[span] => {
             let slot = slot(cx, span, bias, pc);
             let near = has_slot(cx, span, slot);
             let here = cx.builder.create_block();

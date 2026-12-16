@@ -394,9 +394,12 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
             exports.export(&linked(&link::register_name(index)), ExportKind::Global, index);
         }
     }
-    // What the modules of a dynamically linked process are bound to each other by.
+    // What the modules of a dynamically linked process are bound to each other by, and what
+    // delivers a signal to generated code (`docs/abi.md` §18.12).
     match flavor {
-        Flavor::Static => {}
+        Flavor::Static => {
+            exports.export(&linked(link::SIGNAL), ExportKind::Func, func_signal);
+        }
         Flavor::Dynamic => {
             exports.export(&linked(link::SIGRETURN), ExportKind::Global, Layout::SIGRETURN);
             exports.export(&linked(link::SIGNAL), ExportKind::Func, func_signal);

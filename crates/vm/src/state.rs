@@ -65,6 +65,23 @@ impl StoreBudgetLimiter {
         self.store_id
     }
 
+    /// Holds `bytes` more of the budget until the store is dropped, as the growth of a table
+    /// does; `op` names what for, should the OS be out of memory. `false`: the budget refuses.
+    pub(crate) fn hold(&mut self, bytes: u64, op: &'static str) -> bool {
+        match self.budget.try_charge_commit(bytes, bytes) {
+            Ok(guard) => {
+                std::mem::forget(guard);
+                self.held_bytes = self.held_bytes.saturating_add(bytes);
+                true
+            }
+            Err(ChargeError::KillOs { requested, used, limit }) => {
+                self.pending_oom_kill = Some((requested, used, limit, op));
+                false
+            }
+            Err(ChargeError::ExceedsLimit | ChargeError::FailedLimit) => false,
+        }
+    }
+
     /// Takes any `KillOs` OOM trigger recorded by the last denied GC-heap or table growth.
     pub(crate) fn take_oom_kill(&mut self) -> Option<(u64, u64, u64, &'static str)> {
         self.pending_oom_kill.take()
@@ -133,22 +150,7 @@ impl ResourceLimiter for StoreBudgetLimiter {
         let Some(delta) = des_u64.checked_sub(cur_u64) else {
             return Ok(true);
         };
-        match self.budget.try_charge_commit(delta, delta) {
-            Ok(guard) => {
-                std::mem::forget(guard);
-                self.held_bytes = self.held_bytes.saturating_add(delta);
-                Ok(true)
-            }
-            Err(ChargeError::KillOs {
-                requested,
-                used,
-                limit,
-            }) => {
-                self.pending_oom_kill = Some((requested, used, limit, "gc_heap_grow"));
-                Ok(false)
-            }
-            Err(ChargeError::ExceedsLimit | ChargeError::FailedLimit) => Ok(false),
-        }
+        Ok(self.hold(delta, "gc_heap_grow"))
     }
 
     fn table_growing(
@@ -171,22 +173,7 @@ impl ResourceLimiter for StoreBudgetLimiter {
         let Some(delta_bytes) = delta_elems.checked_mul(8) else {
             return Ok(false);
         };
-        match self.budget.try_charge_commit(delta_bytes, delta_bytes) {
-            Ok(guard) => {
-                std::mem::forget(guard);
-                self.held_bytes = self.held_bytes.saturating_add(delta_bytes);
-                Ok(true)
-            }
-            Err(ChargeError::KillOs {
-                requested,
-                used,
-                limit,
-            }) => {
-                self.pending_oom_kill = Some((requested, used, limit, "table_grow"));
-                Ok(false)
-            }
-            Err(ChargeError::ExceedsLimit | ChargeError::FailedLimit) => Ok(false),
-        }
+        Ok(self.hold(delta_bytes, "table_grow"))
     }
 
     /// With the translating tier, also one for each region and one for what the regions
@@ -468,3 +455,7 @@ impl DynamicProcessVm {
         ProcessForkInfo::from_modules(mods, true)
     }
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;

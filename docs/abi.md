@@ -1339,7 +1339,7 @@ As [16.2](#162-the-module), with the header `major 2, minor 2, profile 0, flags 
 | | |
 |---|---|
 | Imports | `submilli.memory`, `submilli.__kernel_block`, `submilli.__a64_exec` ([18.9](#189-floating-point-and-advanced-simd)), `submilli.__a64_resume` ([18.6](#186-signals)), `submilli.__a64_generated` ([18.12](#1812-code-generated-at-run-time)), and `linux.SYS_*`. Every module imports `SYS_mprotect`, `SYS_mmap`, `SYS_munmap`, `SYS_madvise`, `SYS__syscall`, `SYS_rt_sigreturn`, `SYS_sigdeliver`, `SYS_sigfault`, `SYS_thread_clone` and `SYS_clock_gettime` (for the counter, [18.4](#184-process-start)), whatever the program calls. |
-| Exports | `_start` and `__submilli_thread_start`; `__stack_pointer` (`sp`) and `__tls_base` (`TPIDR_EL0`); the whole register file as mutable globals: `a64.x0`..`a64.x30`, `a64.sp`, `a64.nzcv` (the flags in bits 31..28), `a64.fpcr`, `a64.fpsr`, `a64.tpidr`, `a64.pc`, `a64.reserved_addr`, `a64.reserved_value`, `a64.reserved_value2`, `a64.child_sp`, `a64.vstate`, all `i64`, and `a64.v0`..`a64.v31`, which are `v128`. No `__submilli_signal_poll`. |
+| Exports | `_start` and `__submilli_thread_start`; `__stack_pointer` (`sp`) and `__tls_base` (`TPIDR_EL0`); the whole register file as mutable globals: `a64.x0`..`a64.x30`, `a64.sp`, `a64.nzcv` (the flags in bits 31..28), `a64.fpcr`, `a64.fpsr`, `a64.tpidr`, `a64.pc`, `a64.reserved_addr`, `a64.reserved_value`, `a64.reserved_value2`, `a64.child_sp`, `a64.vstate`, all `i64`, and `a64.v0`..`a64.v31`, which are `v128`; `a64.signal`, which writes the frame of a signal for the registers in the globals and returns the handler's address, for generated code ([18.12](#1812-code-generated-at-run-time)). No `__submilli_signal_poll`. |
 | Tables | as in 16.2: one slot per sixteen bytes of code, which is four instructions |
 | Data | passive segments only, copied in by `_start` |
 
@@ -1459,7 +1459,7 @@ Differences from Linux: `fesetround` has no effect, a NaN's payload is not propa
 As [16.10](#1610-dynamically-linked-executables), all of it: the program's own dynamic linker links it (`/lib/ld-musl-aarch64.so.1` in Alpine's files, which are test fixtures), each file's code is a module of its own that is compiled once and cached under the file's contents, pages are 4 KiB with the differences listed there, and a linker run as a command is an executable. The modules are bound under the names of 16.10 with `a64` for `rv64`.
 
 - A process has one instruction set. `execve` of a file whose `PT_INTERP` names a file for another machine fails with `ENOEXEC`, and a file of another machine that a linker maps with `PROT_EXEC` is mapped and not bound: a jump into it runs what its pages hold as AArch64 code ([18.12](#1812-code-generated-at-run-time)), which is `SIGILL` at the first word that is no instruction.
-- A dynamically linked AArch64 executable runs code it generates at run time ([18.12](#1812-code-generated-at-run-time)).
+- A dynamically linked AArch64 executable runs code it generates at run time, as a statically linked one does ([18.12](#1812-code-generated-at-run-time)).
 
 ### 18.11 What a program is told about the machine
 
@@ -1467,9 +1467,9 @@ As [16.10](#1610-dynamically-linked-executables), all of it: the program's own d
 
 ### 18.12 Code generated at run time
 
-A dynamically linked AArch64 program may write AArch64 instructions into memory it mapped with `PROT_EXEC` and jump to them, as on Linux. Nothing has to be declared: the process is an AArch64 process, `PR_SET_DYNCODE_ARCH` ([12.9](#129-aarch64-code)) is neither needed nor looked at, and there are no gates and no bridge. Generated code and the program's own code share one register file and one stack and call each other with `bl`, `blr`, `br` and `ret`.
+An AArch64 program, dynamically or statically linked, may write AArch64 instructions into memory it mapped with `PROT_EXEC` and jump to them, as on Linux. Nothing has to be declared: the process is an AArch64 process, `PR_SET_DYNCODE_ARCH` ([12.9](#129-aarch64-code)) is neither needed nor looked at, and there are no gates and no bridge. Generated code and the program's own code share one register file and one stack and call each other with `bl`, `blr`, `br` and `ret`.
 
-- **Which addresses.** Any page the process has mapped executable that is not the code of a file the dynamic linker mapped, including pages a program maps with `MAP_FIXED` next to a library's code, in the same 64 KiB. A file's code is its executable sections, rounded out to 16 bytes, with the space between sections that lie close together (1 MiB in all) and 16 bytes after the last: generated code put there is not reached, and a jump to it is `SIGSEGV`. A module that is jumped to with an address it has no code for passes it to `submilli.__a64_generated(pc) -> pc`, the host's function for generated code.
+- **Which addresses.** Any page the process has mapped executable that is not the code of the executable or of a file the dynamic linker mapped, including pages a program maps with `MAP_FIXED` next to a library's code, in the same 64 KiB. A file's code is its executable sections, rounded out to 16 bytes, with the space between sections that lie close together (1 MiB in all) and 16 bytes after the last: generated code put there is not reached, and a jump to it is `SIGSEGV`. A module that is jumped to with an address it has no code for passes it to `submilli.__a64_generated(pc) -> pc`, the host's function for generated code. In a statically linked executable that is any address outside its code, and its code is all the process has.
 - **Instructions** are the set of [18.1](#181-what-is-accepted); another word is `SIGILL`. Exclusive loads and stores, the LSE atomics and Advanced SIMD work as in the program's own code.
 - **The instruction cache.** `ic ivau` has to be executed for every 64-byte line of generated code that was changed since it last ran, as the architecture requires and as `__clear_cache` does. `mprotect` of the range has the same effect. Code changed without either may run as it was.
 - **System calls.** `svc #0` from generated code is a system call like any other, with two exceptions: `clone`, `clone3` and `rt_sigreturn` return `ENOSYS`. A program makes those from its own code, which is where libc has them.
@@ -1477,7 +1477,6 @@ A dynamically linked AArch64 program may write AArch64 instructions into memory 
 - **Faults** of generated code are the signals of [12.9](#129-aarch64-code)'s table, with the same frame: `uc_mcontext.regs`, `sp`, `pc` and `pstate` are those of the faulting instruction, exactly, and `fault_address` is `si_addr`. A handler that changes `pc` continues there; one that leaves through `siglongjmp` continues in the program. There is no separate register block. `brk` is `SIGTRAP` with `TRAP_BRKPT`.
 - **Threads and `fork`.** Every thread may run generated code. `fork` is called from the program's own code, and the child has the generated code and can run it.
 - **`/proc/<pid>/dyncall`** ([12.7](#127-counts)) counts what generated code did: `entries` is the times control went from the program's code into generated code, a return into it included.
-- A statically linked executable does not run generated code: a jump to an address it has no code for is `SIGSEGV`.
 
 ### 18.13 Native code on an arm64 host
 

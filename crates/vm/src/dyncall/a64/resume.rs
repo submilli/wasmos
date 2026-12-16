@@ -15,20 +15,17 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
-
 use wasmos_aarch64::decode::sysreg::ICACHE_LINE;
-use wasmos_aarch64::decode::{Op, SP, decode_word};
+use wasmos_aarch64::decode::{Op, decode_word};
 use wasmos_aarch64::{Cpu, Event, Fault};
-use wasmos_aarch64_aot::link;
 use wasmos_kernel::mem::GuestMem;
 use wasmos_kernel::signal::{SIGILL, SIGTRAP};
-use wasmtime::{Caller, Extern, Func, Global, Store};
+use wasmtime::{Caller, Func, Store};
 
 use super::super::{GuestBus, SLICE_BUDGET, proc_mem};
+use super::regfile::RegisterFile;
 use super::{fault, stop, trap};
 use crate::dyn_code::{elf_of, with_code};
-use crate::elf_image::RegisterKind;
 use crate::epoch::HostYieldOutcome;
 use crate::fault::HostTrap;
 use crate::linker::{host_yield_if_expired, lock_caller_kernel};
@@ -42,87 +39,6 @@ const DELIVER_SIGNAL: i64 = 1;
 /// The function `submilli.__a64_resume` is bound to in `store`.
 pub(crate) fn bind(store: &mut Store<StoreData>) -> Func {
     Func::wrap(store, resume)
-}
-
-/// The calling thread's AArch64 register-file globals.
-enum RegisterFile {
-    /// Dynamically linked process: shared globals held by `ElfDynamic`.
-    Dynamic(Arc<[Global]>),
-    /// Statically linked process: globals exported by the calling thread's instance.
-    Static(Vec<Global>),
-}
-
-impl RegisterFile {
-    fn of(caller: &mut Caller<'_, StoreData>) -> Result<Self, HostTrap> {
-        if let Some(elf) = elf_of(&*caller) {
-            return Ok(Self::Dynamic(Arc::clone(&elf.registers)));
-        }
-        let mut regs = Vec::with_capacity(link::REGISTERS.len());
-        for global in link::REGISTERS {
-            let name = format!("{}.{}", link::MODULE, link::register_name(global));
-            let Some(Extern::Global(reg)) = caller.get_export(&name) else {
-                return Err(fault(SIGILL, None, format!("a64 resume: missing register export `{name}`")));
-            };
-            regs.push(reg);
-        }
-        Ok(Self::Static(regs))
-    }
-
-    fn get(&self, global: u32) -> Result<&Global, HostTrap> {
-        let found = match self {
-            Self::Dynamic(regs) => usize::try_from(global).ok().and_then(|i| regs.get(i)),
-            Self::Static(regs) => global
-                .checked_sub(link::REGISTERS.start)
-                .and_then(|i| usize::try_from(i).ok())
-                .and_then(|i| regs.get(i)),
-        };
-        found.ok_or_else(|| fault(SIGILL, None, format!("a64 resume: missing register global {global}")))
-    }
-
-    fn load(&self, caller: &mut Caller<'_, StoreData>, cpu: &mut Cpu) -> Result<(), HostTrap> {
-        let mut read = |global: u32| -> Result<u128, HostTrap> {
-            let reg = self.get(global)?;
-            Ok(RegisterKind::bits(&reg.get(&mut *caller)))
-        };
-        let low = |bits: u128| u64::try_from(bits & u128::from(u64::MAX)).unwrap_or(0);
-        for reg in (0..31_u8).chain([SP]) {
-            cpu.set_x(reg, low(read(link::x(reg))?));
-        }
-        cpu.set_nzcv(low(read(link::NZCV)?));
-        cpu.set_fpcr(low(read(link::FPCR)?));
-        cpu.set_fpsr(low(read(link::FPSR)?));
-        cpu.set_tpidr(low(read(link::TPIDR)?));
-        for reg in 0..32_u8 {
-            cpu.vregs_mut().set(reg, read(link::v(reg))?);
-        }
-        Ok(())
-    }
-
-    fn store(&self, caller: &mut Caller<'_, StoreData>, cpu: &Cpu) -> Result<(), HostTrap> {
-        let mut write = |global: u32, kind: RegisterKind, bits: u128| -> Result<(), HostTrap> {
-            let reg = self.get(global)?;
-            reg.set(&mut *caller, kind.val(bits))
-                .map_err(|_| fault(SIGILL, None, format!("a64 resume: register global {global} type mismatch")))
-        };
-        for reg in (0..31_u8).chain([SP]) {
-            write(link::x(reg), RegisterKind::I64, u128::from(cpu.x(reg)))?;
-        }
-        write(link::NZCV, RegisterKind::I64, u128::from(cpu.nzcv()))?;
-        write(link::FPCR, RegisterKind::I64, u128::from(cpu.fpcr()))?;
-        write(link::FPSR, RegisterKind::I64, u128::from(cpu.fpsr()))?;
-        write(link::TPIDR, RegisterKind::I64, u128::from(cpu.tpidr()))?;
-        write(link::RESERVED_ADDR, RegisterKind::I64, u128::from(u64::MAX))?;
-        for reg in 0..32_u8 {
-            write(link::v(reg), RegisterKind::V128, cpu.vregs().get(reg))?;
-        }
-        Ok(())
-    }
-
-    fn set_pc(&self, caller: &mut Caller<'_, StoreData>, pc: u64) -> Result<(), HostTrap> {
-        let reg = self.get(link::PC)?;
-        reg.set(&mut *caller, RegisterKind::I64.val(u128::from(pc)))
-            .map_err(|_| fault(SIGILL, None, "a64 resume: pc global type mismatch".to_string()))
-    }
 }
 
 /// Control-flow instructions whose target (and fall-through) are block starts in translated code.

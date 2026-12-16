@@ -137,7 +137,7 @@ impl ElfLink {
         if let Some(signal) = signal {
             let enter = crate::dyncall::bind_a64_elf(store);
             let registers = self.registers.clone().into();
-            let elf = ElfDynamic::new(self.directory, enter, signal, registers);
+            let elf = ElfDynamic::linked(self.directory, enter, signal, registers);
             with_code(store, |code| code.set_elf(elf));
         }
     }

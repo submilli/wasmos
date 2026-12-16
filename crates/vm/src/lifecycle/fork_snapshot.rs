@@ -18,6 +18,7 @@ use wasmtime::Module;
 
 use super::{SavedGlobalVal, snapshot_mutable_globals};
 use crate::dylink::fork::{ParentDynSnapshot, snapshot_parent_dyn_state};
+use crate::elf_dyn::CodeMap;
 use crate::error::KernelBug;
 use crate::memory::FORK_FRAME_BUF_BYTES;
 use crate::os::Os;
@@ -59,6 +60,8 @@ pub(super) struct ParentForkSnapshot {
     pub(super) fork_info: ProcessForkInfo,
     pub(super) dyn_snap: Option<ParentDynSnapshot>,
     pub(super) elf: Option<ElfLinkSnapshot>,
+    /// Where a statically linked translated executable may have generated code (`elf_dyn`).
+    pub(super) generated: Option<Arc<CodeMap>>,
 }
 
 pub(super) fn snapshot_parent_for_fork(
@@ -100,6 +103,7 @@ pub(super) fn snapshot_parent_for_fork(
         None
     };
     let elf = parent_vm.elf.as_ref().map(|linked| linked.snapshot(&parent_vm.store));
+    let generated = crate::elf_dyn::static_snapshot(&parent_vm.store);
 
     let k = os.lock_kernel()?;
     let p = k
@@ -170,5 +174,6 @@ pub(super) fn snapshot_parent_for_fork(
         fork_info: p.fork_info.clone(),
         dyn_snap,
         elf,
+        generated,
     })
 }
