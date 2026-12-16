@@ -400,6 +400,14 @@ fn err_response(err: DaemonError) -> Response {
 async fn dispatch_request(state: &Arc<DaemonState>, req: Request) -> Response {
     let res: Result<Response, DaemonError> = match req {
         Request::Ping => Ok(Response::Pong { info: state.info() }),
+        Request::PrepareImage { rootfs } => state
+            .prepare_image(rootfs)
+            .await
+            .map(|image| Response::ImagePrepared { image: Box::new(image) }),
+        Request::ReleaseImage { key } => {
+            state.release_image(&key);
+            Ok(Response::Ok)
+        }
         Request::Create { spec } => state.create(*spec).await.map(|os| Response::Os { os: Box::new(os) }),
         Request::Start { target } => state.start(&target).await.map(|os| Response::Os { os: Box::new(os) }),
         Request::Stop { target, grace_ms } => state

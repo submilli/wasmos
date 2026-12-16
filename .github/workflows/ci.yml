@@ -758,3 +758,61 @@ jobs:
           name: conformance-report-${{ matrix.target }}
           path: target/conformance-report.json
           if-no-files-found: ignore
+
+  # Python (`wasmos-client`, `wasmos`) and TypeScript/Node.js (`@submilli/wasmos-client`,
+  # `@submilli/wasmos`) SDK clean-install verification (SUB-2760): builds `libwasmos` (`wasmos-ffi`)
+  # and `wasmos`, packs wheels and npm tarballs, installs them offline outside the repository,
+  # type-checks strict TypeScript consumers, and runs embedded FFI + daemon Unix-socket test suites.
+  sdk:
+    name: Python & TypeScript SDK clean-install (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            bin: wasmos
+            py: python3
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            bin: wasmos
+            py: python3
+          - os: macos-latest
+            target: darwin-arm64
+            bin: wasmos
+            py: python3
+          - os: windows-latest
+            target: windows-x86_64
+            bin: wasmos.exe
+            py: python
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sdk-${{ matrix.target }}
+
+      - name: Install TypeScript compiler
+        run: npm install -g typescript
+
+      - name: Vendor and patch Wasmtime
+        shell: bash
+        run: ${{ matrix.py }} scripts/apply-wasmtime-patch.py
+
+      - name: Build libwasmos and wasmos CLI
+        run: cargo build --release -p wasmos-ffi -p wasmos-cli
+
+      - name: Package, clean-install, type-check & test Python and TypeScript SDKs
+        shell: bash
+        run: ${{ matrix.py }} scripts/verify-sdks.py --wasmos "target/release/${{ matrix.bin }}"

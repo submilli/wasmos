@@ -11,9 +11,11 @@ use wasmos_vm::{NetworkSpec, Os};
 
 use crate::console::{AttachSession, ConsoleBroker};
 use crate::error::{DaemonError, ErrorCode};
+use crate::image_cache::load_or_prepare_rootfs_blocking;
 use crate::observability::{OsEventInfo, OsStatsInfo, SchedulerStatsInfo};
 use crate::protocol::{
-    AttachExit, OomPolicySpec, OsLifecycleState, OsSummary, OutcomeInfo, WaitResult, WinSizeSpec,
+    AttachExit, OomPolicySpec, OsLifecycleState, OsSummary, OutcomeInfo, PreparedImageInfo,
+    RootfsSpec, WaitResult, WinSizeSpec,
 };
 use crate::table::{DaemonState, EndedRecord, OsPhase, validate_os_name};
 
@@ -426,5 +428,28 @@ impl DaemonState {
     #[must_use]
     pub fn list_networks(&self) -> Vec<String> {
         self.lock_networks().keys().cloned().collect()
+    }
+
+    pub async fn prepare_image(&self, rootfs: RootfsSpec) -> Result<PreparedImageInfo, DaemonError> {
+        if self.is_shutting_down() {
+            return Err(DaemonError::remote(
+                ErrorCode::Conflict,
+                "daemon is shutting down",
+            ));
+        }
+        let cache = Arc::clone(&self.images);
+        let store_dir = self.store_dir.clone();
+        let entry = tokio::task::spawn_blocking(move || {
+            load_or_prepare_rootfs_blocking(&cache, &store_dir, &rootfs, true)
+        })
+        .await
+        .map_err(|e| {
+            DaemonError::remote(ErrorCode::Internal, format!("image prepare worker failed: {e}"))
+        })??;
+        Ok(entry.info())
+    }
+
+    pub fn release_image(&self, key: &str) {
+        let _ = self.images.remove(key);
     }
 }

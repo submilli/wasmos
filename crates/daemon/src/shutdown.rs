@@ -173,8 +173,10 @@ impl DaemonState {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
 
-        // Tear down all named virtual networks (aborts published host TCP ingress listeners).
+        // Tear down all named virtual networks (aborts published host TCP ingress listeners)
+        // and release cached unpacked base images.
         self.lock_networks().clear();
+        self.images.clear();
         // Yield so aborted listener tasks run their destructors and release host sockets before
         // the caller unlocks `wasmosd.lock`.
         tokio::task::yield_now().await;

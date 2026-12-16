@@ -13,6 +13,7 @@ use wasmos_vm::{Host, Network, Os, OsConfig, OsId, RunOutput};
 
 use crate::console::ConsoleBroker;
 use crate::error::{DaemonError, ErrorCode};
+use crate::image_cache::PreparedImageCache;
 use crate::net_cfg::prepare_network;
 use crate::observability::{OsEventInfo, OsStatsInfo};
 use crate::protocol::{
@@ -57,9 +58,10 @@ pub(crate) struct OsTable {
 /// Shared daemon state across all accepted control and attach connections.
 pub struct DaemonState {
     pub(crate) host: Arc<Host>,
-    store_dir: PathBuf,
+    pub(crate) store_dir: PathBuf,
     cache_dir: Option<PathBuf>,
     runtime_dir: PathBuf,
+    pub(crate) images: Arc<PreparedImageCache>,
     oses: Mutex<OsTable>,
     networks: Mutex<BTreeMap<String, Network>>,
     active_connections: AtomicUsize,
@@ -130,6 +132,7 @@ impl DaemonState {
             store_dir,
             cache_dir,
             runtime_dir,
+            images: Arc::new(PreparedImageCache::new()),
             oses: Mutex::new(OsTable::default()),
             networks: Mutex::new(BTreeMap::new()),
             active_connections: AtomicUsize::new(0),
@@ -206,32 +209,12 @@ impl DaemonState {
 
     pub(crate) fn summarize(&self, entry: &OsEntry) -> OsSummary {
         let host_info = self.host.os_info(entry.id);
-        let (state, memory_used, exit_code, outcome) = match &entry.phase {
-            OsPhase::Created(_) => (
-                OsLifecycleState::Created,
-                host_info.map_or(0, |i| i.memory_used),
-                None,
-                None,
-            ),
-            OsPhase::Starting => (
-                OsLifecycleState::Starting,
-                host_info.map_or(0, |i| i.memory_used),
-                None,
-                None,
-            ),
-            OsPhase::Running(os) => (
-                OsLifecycleState::from(os.state()),
-                os.budget().used(),
-                None,
-                None,
-            ),
-            OsPhase::Ended(rec) => (
-                OsLifecycleState::Ended,
-                0,
-                Some(rec.wait.exit_code),
-                Some(rec.wait.outcome.clone()),
-            ),
-        };
+            let (state, memory_used, exit_code, outcome) = match &entry.phase {
+                OsPhase::Created(_) => (OsLifecycleState::Created, host_info.map_or(0, |i| i.memory_used), None, None),
+                OsPhase::Starting => (OsLifecycleState::Starting, host_info.map_or(0, |i| i.memory_used), None, None),
+                OsPhase::Running(os) => (OsLifecycleState::from(os.state()), os.budget().used(), None, None),
+                OsPhase::Ended(rec) => (OsLifecycleState::Ended, 0, Some(rec.wait.exit_code), Some(rec.wait.outcome.clone())),
+            };
         OsSummary {
             id: entry.id.get(),
             name: entry.name.clone(),
@@ -285,14 +268,13 @@ impl DaemonState {
         let store_dir = self.store_dir.clone();
         let cache_dir = self.cache_dir.clone();
         let runtime_dir = self.runtime_dir.clone();
+        let image_cache = Arc::clone(&self.images);
         let spec_clone = spec.clone();
         let prepared = tokio::task::spawn_blocking(move || {
-            prepare_rootfs_blocking(store_dir, cache_dir, runtime_dir, spec_clone)
+            prepare_rootfs_blocking(&image_cache, store_dir, cache_dir, runtime_dir, spec_clone)
         })
         .await
-        .map_err(|e| {
-            DaemonError::remote(ErrorCode::Internal, format!("rootfs worker failed: {e}"))
-        })??;
+        .map_err(|e| DaemonError::remote(ErrorCode::Internal, format!("rootfs worker failed: {e}")))??;
 
         let net = {
             let nets = self.lock_networks();

@@ -8,19 +8,19 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use tokio::net::UnixStream;
-#[cfg(unix)]
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
+#[cfg(unix)]
+pub use crate::client_attach::{AttachedReader, AttachedStream, AttachedWriter};
 use crate::error::{DaemonError, ErrorCode};
 use crate::observability::{OsEventInfo, OsStatsInfo};
 use crate::protocol::{
-    AttachFrame, CreateSpec, DaemonInfo, OsSummary, PROTOCOL_VERSION, Request, Response,
-    WaitResult, WinSizeSpec,
+    CreateSpec, DaemonInfo, OsSummary, PROTOCOL_VERSION, PreparedImageInfo, Request, Response,
+    RootfsSpec, WaitResult, WinSizeSpec,
 };
 use crate::spawn::SpawnConfig;
 #[cfg(unix)]
 use crate::spawn::invoke_daemon_start_helper;
-use crate::wire::{read_attach_frame, read_json_frame, write_attach_frame, write_json_frame};
+use crate::wire::{read_json_frame, write_json_frame};
 
 /// Connected control client talking to `wasmosd` over a Unix domain socket.
 #[cfg(unix)]
@@ -157,6 +157,30 @@ impl Client {
                 Ok(info)
             }
             other => Err(DaemonError::Protocol(format!("expected Pong, got {other:?}"))),
+        }
+    }
+
+    pub async fn prepare_image(
+        &mut self,
+        rootfs: RootfsSpec,
+    ) -> Result<PreparedImageInfo, DaemonError> {
+        match self.round_trip(&Request::PrepareImage { rootfs }).await? {
+            Response::ImagePrepared { image } => Ok(*image),
+            other => Err(DaemonError::Protocol(format!(
+                "expected ImagePrepared, got {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn release_image(&mut self, key: &str) -> Result<(), DaemonError> {
+        match self
+            .round_trip(&Request::ReleaseImage {
+                key: key.to_string(),
+            })
+            .await?
+        {
+            Response::Ok => Ok(()),
+            other => Err(DaemonError::Protocol(format!("expected Ok, got {other:?}"))),
         }
     }
 
@@ -395,84 +419,6 @@ impl Client {
                 "unexpected attach response: {other:?}"
             ))),
         }
-    }
-}
-
-/// Upgraded console stream connection returned by [`Client::attach`]. Dropping it detaches cleanly
-/// without stopping the OS.
-#[cfg(unix)]
-pub struct AttachedStream {
-    pub id: u64,
-    pub tty: bool,
-    pub stdin_open: bool,
-    reader: AttachedReader,
-    writer: AttachedWriter,
-}
-
-#[cfg(unix)]
-impl AttachedStream {
-    pub async fn next_frame(&mut self) -> Result<Option<AttachFrame>, DaemonError> {
-        self.reader.next_frame().await
-    }
-
-    pub async fn send_stdin(&mut self, data: &[u8]) -> Result<(), DaemonError> {
-        self.writer.send_stdin(data).await
-    }
-
-    pub async fn send_stdin_eof(&mut self) -> Result<(), DaemonError> {
-        self.writer.send_stdin_eof().await
-    }
-
-    pub async fn send_resize(&mut self, winsize: WinSizeSpec) -> Result<(), DaemonError> {
-        self.writer.send_resize(winsize).await
-    }
-
-    pub async fn send_signal(&mut self, sig: u8) -> Result<(), DaemonError> {
-        self.writer.send_signal(sig).await
-    }
-
-    /// Splits the attached connection into independent read/write halves for concurrent tasks.
-    #[must_use]
-    pub fn into_split(self) -> (AttachedReader, AttachedWriter) {
-        (self.reader, self.writer)
-    }
-}
-
-/// Read half of an [`AttachedStream`] receiving `Stdout`, `Stderr`, and `Exit` frames.
-#[cfg(unix)]
-pub struct AttachedReader {
-    reader: OwnedReadHalf,
-}
-
-#[cfg(unix)]
-impl AttachedReader {
-    pub async fn next_frame(&mut self) -> Result<Option<AttachFrame>, DaemonError> {
-        read_attach_frame(&mut self.reader).await
-    }
-}
-
-/// Write half of an [`AttachedStream`] sending `Stdin`, `StdinEof`, `Resize`, and `Signal` frames.
-#[cfg(unix)]
-pub struct AttachedWriter {
-    writer: OwnedWriteHalf,
-}
-
-#[cfg(unix)]
-impl AttachedWriter {
-    pub async fn send_stdin(&mut self, data: &[u8]) -> Result<(), DaemonError> {
-        write_attach_frame(&mut self.writer, &AttachFrame::Stdin(data.to_vec())).await
-    }
-
-    pub async fn send_stdin_eof(&mut self) -> Result<(), DaemonError> {
-        write_attach_frame(&mut self.writer, &AttachFrame::StdinEof).await
-    }
-
-    pub async fn send_resize(&mut self, winsize: WinSizeSpec) -> Result<(), DaemonError> {
-        write_attach_frame(&mut self.writer, &AttachFrame::Resize(winsize)).await
-    }
-
-    pub async fn send_signal(&mut self, sig: u8) -> Result<(), DaemonError> {
-        write_attach_frame(&mut self.writer, &AttachFrame::Signal(sig)).await
     }
 }
 

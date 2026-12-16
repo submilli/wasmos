@@ -1,0 +1,33 @@
+{
+  "name": "@submilli/wasmos-client",
+  "version": "0.2.13",
+  "description": "Pure TypeScript async Unix-socket daemon client and shared types for WasmOS",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/submilli/wasmos.git",
+    "directory": "sdk/typescript/client"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

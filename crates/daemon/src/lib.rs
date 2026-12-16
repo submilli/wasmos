@@ -15,8 +15,10 @@
 
 mod cache;
 pub mod client;
+mod client_attach;
 pub mod console;
 pub mod error;
+pub mod image_cache;
 pub mod lock;
 mod net_cfg;
 pub mod observability;
@@ -39,8 +41,8 @@ pub use observability::{OsEventInfo, OsEventKindInfo, OsStatsInfo, SchedulerStat
 pub use paths::{DEFAULT_IDLE_TIMEOUT, DaemonPaths, ensure_private_dir};
 pub use protocol::{
     AttachExit, AttachFrame, CreateSpec, DaemonInfo, MountSpec, NetModeSpec, OomPolicySpec,
-    OsLifecycleState, OsSummary, OutcomeInfo, PROTOCOL_VERSION, PullPolicy, Request, Response,
-    RootfsSpec, SeedFile, WaitResult, WinSizeSpec,
+    OsLifecycleState, OsSummary, OutcomeInfo, PROTOCOL_VERSION, PreparedImageInfo, PullPolicy,
+    Request, Response, RootfsSpec, SeedFile, WaitResult, WinSizeSpec,
 };
 pub use server::{DaemonConfig, DaemonServer, ServerExit};
 pub use spawn::{SpawnConfig, spawn_daemon_serve_and_wait_ready};

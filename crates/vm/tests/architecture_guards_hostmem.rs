@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 /// The only files in the workspace that may contain `unsafe` code.
 const UNSAFE_ALLOWED: &[&str] = &[
     "crates/cwasm/src/lib.rs",
+    "crates/ffi/src/c_api.rs",
+    "crates/ffi/src/napi_api.rs",
     "crates/hostmem/src/backing.rs",
     "crates/hostmem/src/creator.rs",
     "crates/hostmem/src/sys/fault.rs",
@@ -505,4 +507,40 @@ fn shared_objects_enforce_never_shrink_and_alias_without_punching_reservation_ho
         ci.contains("--test shared_aliasing_wasm"),
         "TSan CI job must run `shared_aliasing_wasm`"
     );
+}
+
+#[test]
+fn ffi_denies_unsafe_crate_wide_and_reallows_it_only_on_foreign_abis() {
+    let root = workspace_root();
+    let ffi = root.join("crates/ffi");
+    let lib = read_text(&ffi.join("src/lib.rs"));
+    assert!(lib.contains("#![deny(unsafe_code)]"), "wasmos-ffi must deny unsafe_code crate-wide");
+    for module in ["pub mod c_api;", "pub mod napi_api;"] {
+        let allowed = lib
+            .find(module)
+            .and_then(|at| lib.get(..at))
+            .is_some_and(|before| before.trim_end().ends_with("#[allow(unsafe_code)]"));
+        assert!(allowed, "`{module}` must be the item `#[allow(unsafe_code)]` applies to");
+    }
+
+    let mut files = Vec::new();
+    collect_rs_files(&ffi, &mut files);
+    let allows: usize = files
+        .iter()
+        .map(|f| read_text(f).matches("allow(unsafe_code)").count())
+        .sum();
+    assert_eq!(allows, 2, "wasmos-ffi re-allows unsafe_code on `c_api` and `napi_api` alone");
+
+    let manifest = read_text(&ffi.join("Cargo.toml"));
+    for lint in [
+        "unsafe_code = \"deny\"",
+        "unsafe_op_in_unsafe_fn = \"deny\"",
+        "undocumented_unsafe_blocks = \"deny\"",
+        "multiple_unsafe_ops_per_block = \"deny\"",
+        "missing_safety_doc = \"deny\"",
+        "indexing_slicing = \"deny\"",
+        "arithmetic_side_effects = \"deny\"",
+    ] {
+        assert!(manifest.contains(lint), "crates/ffi/Cargo.toml must set `{lint}`");
+    }
 }

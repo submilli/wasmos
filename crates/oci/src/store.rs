@@ -133,6 +133,18 @@ impl ImageStore {
         ImageReference::parse(image_ref).is_ok_and(|parsed| self.ref_path(&parsed).is_file())
     }
 
+    /// Resolves an OCI tag or digest reference in this store to its `sha256:<64-hex>` manifest digest.
+    pub fn manifest_digest(&self, image_ref: &str) -> Result<String, String> {
+        let parsed = ImageReference::parse(image_ref)?;
+        if parsed.tag.starts_with("sha256:") {
+            let _ = parse_sha256_hex(&parsed.tag)?;
+            Ok(parsed.tag)
+        } else {
+            self.read_ref(&parsed)
+                .ok_or_else(|| format!("image not found locally: `{}`", parsed.display()))
+        }
+    }
+
     pub fn tag(&self, src_ref: &str, dst_ref: &str) -> Result<(), String> {
         let src = ImageReference::parse(src_ref)?;
         let dst = ImageReference::parse(dst_ref)?;
@@ -161,12 +173,7 @@ impl ImageStore {
         }
 
         let parsed = ImageReference::parse(image_or_path)?;
-        let manifest_digest = if parsed.tag.starts_with("sha256:") {
-            parsed.tag.clone()
-        } else {
-            self.read_ref(&parsed)
-                .ok_or_else(|| format!("image not found locally: `{}`", parsed.display()))?
-        };
+        let manifest_digest = self.manifest_digest(image_or_path)?;
         let manifest_doc = self.read_json(&manifest_digest, "manifest")?;
         let config_digest = config_digest(&manifest_doc)?;
         let config_doc = self.read_json(&config_digest, "image config")?;

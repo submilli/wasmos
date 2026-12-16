@@ -164,6 +164,8 @@ fn build_create_spec(
             reference: image_ref,
             pull_policy,
         },
+        files: Vec::new(),
+        symlinks: Vec::new(),
         mounts,
         argv: args.command.clone(),
         entrypoint: args.entrypoint.clone(),

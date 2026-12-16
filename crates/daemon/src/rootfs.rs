@@ -1,21 +1,21 @@
-//! Rootfs resolution (`Empty`, `Image`, `Files`) and bind-mount validation against the daemon's
-//! trusted compilation cache directory (`docs/arch.md` §3.4, §12.5, §16).
+//! Rootfs resolution (`Empty`, `Image`, `Files`, `Prepared`) and bind-mount validation against
+//! the daemon's trusted compilation cache directory (`docs/arch.md` §3.4, §12.5, §16).
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use wasmos_kernel::vfs::{BaseEntry, BaseImage, normalize_lexical};
-use wasmos_oci::{ImageStore, OciRuntimeConfig};
+use wasmos_kernel::vfs::BaseImage;
+use wasmos_oci::ImageStore;
 use wasmos_vm::Mount;
 
 use crate::error::{DaemonError, ErrorCode};
-use crate::protocol::{CreateSpec, MountSpec, PullPolicy, RootfsSpec};
+use crate::image_cache::{
+    PreparedImageCache, apply_seed_entries, load_or_prepare_rootfs_blocking,
+};
+use crate::protocol::{CreateSpec, MountSpec};
 
 const DEFAULT_BASE_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos:v2";
 const DEFAULT_PYTHON_IMAGE: &str = "ghcr.io/wasmos-pkgs/wasmos-python:v2-3.13";
@@ -29,7 +29,7 @@ pub(crate) struct PreparedRootfs {
     pub(crate) mounts: Vec<Mount>,
 }
 
-fn resolve_image_alias(store: &ImageStore, requested: &str) -> String {
+pub(crate) fn resolve_image_alias(store: &ImageStore, requested: &str) -> String {
     if Path::new(requested).is_file() || store.has_reference(requested) {
         return requested.to_string();
     }
@@ -72,7 +72,8 @@ pub(crate) fn validate_mounts(
     cache_dir: Option<&Path>,
     runtime_dir: &Path,
 ) -> Result<Vec<Mount>, DaemonError> {
-    let canon_cache = cache_dir.and_then(|p| fs::canonicalize(p).ok().or_else(|| Some(p.to_path_buf())));
+    let canon_cache =
+        cache_dir.and_then(|p| fs::canonicalize(p).ok().or_else(|| Some(p.to_path_buf())));
     let canon_runtime = fs::canonicalize(runtime_dir)
         .ok()
         .unwrap_or_else(|| runtime_dir.to_path_buf());
@@ -82,7 +83,10 @@ pub(crate) fn validate_mounts(
         if !m.host_path.exists() {
             return Err(DaemonError::remote(
                 ErrorCode::InvalidConfig,
-                format!("bind mount host path `{}` does not exist", m.host_path.display()),
+                format!(
+                    "bind mount host path `{}` does not exist",
+                    m.host_path.display()
+                ),
             ));
         }
         let canon_mount = fs::canonicalize(&m.host_path).map_err(DaemonError::Io)?;
@@ -99,10 +103,10 @@ pub(crate) fn validate_mounts(
             }
         }
         if canon_mount == canon_runtime || canon_runtime.starts_with(&canon_mount) {
-            // Also block mounting the directory holding `wasmosd.sock` / `wasmosd.lock`.
             let sock = canon_runtime.join("wasmosd.sock");
             let lock = canon_runtime.join("wasmosd.lock");
-            if canon_mount == sock || canon_mount == lock || canon_runtime.starts_with(&canon_mount) {
+            if canon_mount == sock || canon_mount == lock || canon_runtime.starts_with(&canon_mount)
+            {
                 return Err(DaemonError::remote(
                     ErrorCode::InvalidConfig,
                     format!(
@@ -118,91 +122,22 @@ pub(crate) fn validate_mounts(
     Ok(mounts)
 }
 
-/// Synchronously loads/pulls the rootfs and merges OCI config defaults (run via `spawn_blocking`).
+/// Synchronously loads/pulls the rootfs, overlays any per-OS `files`/`symlinks`, and merges OCI
+/// config defaults (run via `spawn_blocking`).
 pub(crate) fn prepare_rootfs_blocking(
+    image_cache: &PreparedImageCache,
     store_dir: PathBuf,
     cache_dir: Option<PathBuf>,
     runtime_dir: PathBuf,
     spec: CreateSpec,
 ) -> Result<PreparedRootfs, DaemonError> {
     let mounts = validate_mounts(&spec.mounts, cache_dir.as_deref(), &runtime_dir)?;
-    let (base_image, oci_cfg) = match &spec.rootfs {
-        RootfsSpec::Empty => {
-            let mut img = BaseImage::new();
-            img.ensure_default_skeleton();
-            (img, OciRuntimeConfig::default())
-        }
-        RootfsSpec::Files { files, symlinks } => {
-            let mut img = BaseImage::new();
-            img.ensure_default_skeleton();
-            for f in files {
-                let bytes = BASE64.decode(&f.data_base64).map_err(|e| {
-                    DaemonError::remote(
-                        ErrorCode::InvalidConfig,
-                        format!("invalid base64 for `{}`: {e}", f.guest_path),
-                    )
-                })?;
-                let norm = normalize_lexical(&f.guest_path);
-                if let Some((parent, _)) = wasmos_kernel::vfs::split_parent(&norm) {
-                    if parent != "/" && img.entry(parent).is_none() {
-                        img.put_entry(
-                            parent,
-                            BaseEntry::Dir {
-                                mode: 0o755,
-                                uid: 0,
-                                gid: 0,
-                                mtime: 1_700_000_000,
-                            },
-                        );
-                    }
-                }
-                img.put_entry(
-                    &norm,
-                    BaseEntry::File {
-                        mode: if f.mode == 0 { 0o755 } else { f.mode & 0o7777 },
-                        uid: 0,
-                        gid: 0,
-                        mtime: 1_700_000_000,
-                        data: Arc::from(bytes),
-                    },
-                );
-            }
-            for (link_path, target) in symlinks {
-                let norm = normalize_lexical(link_path);
-                img.put_entry(
-                    &norm,
-                    BaseEntry::Symlink {
-                        target: target.clone(),
-                        mtime: 1_700_000_000,
-                    },
-                );
-            }
-            (img, OciRuntimeConfig::default())
-        }
-        RootfsSpec::Image {
-            reference,
-            pull_policy,
-        } => {
-            let store = ImageStore::new(&store_dir);
-            let resolved = resolve_image_alias(&store, reference);
-            if !Path::new(&resolved).is_file() {
-                let should_pull = match pull_policy {
-                    PullPolicy::Always => true,
-                    PullPolicy::Never => false,
-                    PullPolicy::Missing => !store.has_reference(&resolved),
-                };
-                if should_pull {
-                    store
-                        .pull(&resolved, &mut |_| {})
-                        .map_err(|e| DaemonError::remote(ErrorCode::ImageOrBoot, e))?;
-                }
-            }
-            let (base, cfg, _) = store
-                .load(&resolved)
-                .map_err(|e| DaemonError::remote(ErrorCode::ImageOrBoot, e))?;
-            (base, cfg)
-        }
-    };
+    let cached = load_or_prepare_rootfs_blocking(image_cache, &store_dir, &spec.rootfs, false)?;
+    let mut base_image = cached.base_image.clone();
+    if !spec.files.is_empty() || !spec.symlinks.is_empty() {
+        apply_seed_entries(&mut base_image, &spec.files, &spec.symlinks)?;
+    }
+    let oci_cfg = &cached.oci_cfg;
 
     let mut argv = Vec::new();
     if let Some(ep) = &spec.entrypoint {
@@ -226,7 +161,7 @@ pub(crate) fn prepare_rootfs_blocking(
         if oci_cfg.working_dir.is_empty() {
             "/".to_string()
         } else {
-            oci_cfg.working_dir
+            oci_cfg.working_dir.clone()
         }
     });
 

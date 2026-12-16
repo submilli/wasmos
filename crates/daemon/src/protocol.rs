@@ -87,6 +87,19 @@ pub enum RootfsSpec {
         #[serde(default)]
         symlinks: Vec<(String, String)>,
     },
+    /// Previously unpacked image cached in the daemon via `Request::PrepareImage`.
+    Prepared { key: String },
+}
+
+/// Metadata returned by `Request::PrepareImage`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedImageInfo {
+    pub key: String,
+    pub reference: Option<String>,
+    pub entrypoint: Vec<String>,
+    pub cmd: Vec<String>,
+    pub env: Vec<String>,
+    pub working_dir: String,
 }
 
 /// Host directory or file bind mount specification (`-v /host:/guest[:ro]`).
@@ -151,6 +164,12 @@ pub struct CreateSpec {
     /// Automatically delete the OS entry once it finishes (`--rm`).
     pub rm: bool,
     pub rootfs: RootfsSpec,
+    /// Additional files overlaid onto `rootfs` before boot (works with `Empty`, `Image`, `Files`, and `Prepared`).
+    #[serde(default)]
+    pub files: Vec<SeedFile>,
+    /// Additional symlinks `(link_path, target_path)` overlaid onto `rootfs` before boot.
+    #[serde(default)]
+    pub symlinks: Vec<(String, String)>,
     pub mounts: Vec<MountSpec>,
     /// Command & arguments; if empty and `rootfs` is an OCI image, uses the image's `Entrypoint`+`Cmd`.
     pub argv: Vec<String>,
@@ -191,6 +210,8 @@ impl Default for CreateSpec {
             name: None,
             rm: false,
             rootfs: RootfsSpec::Empty,
+            files: Vec::new(),
+            symlinks: Vec::new(),
             mounts: Vec::new(),
             argv: Vec::new(),
             entrypoint: None,
@@ -329,6 +350,12 @@ pub struct DaemonInfo {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Ping,
+    PrepareImage {
+        rootfs: RootfsSpec,
+    },
+    ReleaseImage {
+        key: String,
+    },
     Create {
         spec: Box<CreateSpec>,
     },
@@ -392,6 +419,9 @@ pub enum Request {
 pub enum Response {
     Pong {
         info: DaemonInfo,
+    },
+    ImagePrepared {
+        image: Box<PreparedImageInfo>,
     },
     Os {
         os: Box<OsSummary>,

@@ -8,3 +8,9 @@ __pycache__/
 /.claude/
 /fuzz/corpus/
 /fuzz/artifacts/
+/sdk/typescript/*/dist/
+/sdk/typescript/*/native/
+/sdk/typescript/**/node_modules/
+/sdk/python/**/*.egg-info/
+/sdk/python/**/dist/
+/sdk/python/**/_lib/

@@ -1,0 +1,43 @@
+{
+  "name": "@submilli/wasmos",
+  "version": "0.2.13",
+  "description": "Embed WasmOS in Node.js and TypeScript applications (in-process via libwasmos FFI or via wasmosd)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "native",
+    "README.md"
+  ],
+  "dependencies": {
+    "@submilli/wasmos-client": "0.2.13"
+  },
+  "optionalDependencies": {
+    "@submilli/wasmos-darwin-arm64": "0.2.13",
+    "@submilli/wasmos-linux-x64": "0.2.13",
+    "@submilli/wasmos-linux-arm64": "0.2.13",
+    "@submilli/wasmos-win32-x64": "0.2.13"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/submilli/wasmos.git",
+    "directory": "sdk/typescript/wasmos"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

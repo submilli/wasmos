@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    name: Build wasmos (${{ matrix.target }})
+    name: Build CLI & SDKs (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -21,25 +21,33 @@ jobs:
             bin: wasmos
             ext: tar.gz
             py: python3
+            manylinux: quay.io/pypa/manylinux_2_28_x86_64
+            universal: "true"
           - os: ubuntu-24.04-arm
             target: linux-arm64
             bin: wasmos
             ext: tar.gz
             py: python3
+            manylinux: quay.io/pypa/manylinux_2_28_aarch64
+            universal: "false"
           - os: macos-latest
             target: darwin-arm64
             bin: wasmos
             ext: tar.gz
             py: python3
+            manylinux: ""
+            universal: "false"
           - os: windows-latest
             target: windows-x86_64
             bin: wasmos.exe
             ext: zip
             py: python
+            manylinux: ""
+            universal: "false"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify tag matches workspace version
+      - name: Verify tag matches workspace and SDK versions
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
@@ -64,47 +72,110 @@ jobs:
           print(f"Verified tag {tag} matches workspace version {ws_ver}")
           PY
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
         with:
-          key: release-${{ matrix.target }}
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install TypeScript compiler
+        run: npm install -g typescript
 
       - name: Vendor and patch Wasmtime
         shell: bash
         run: ${{ matrix.py }} scripts/apply-wasmtime-patch.py
 
-      - name: Build release CLI binary
-        run: cargo build --release -p wasmos-cli --bin wasmos
+      - name: Install Rust toolchain (macOS & Windows)
+        if: matrix.manylinux == ''
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Smoke-test release binary with conformance runner
+      - name: Cache Rust artifacts (macOS & Windows)
+        if: matrix.manylinux == ''
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release CLI and libwasmos (macOS & Windows)
+        if: matrix.manylinux == ''
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --release -p wasmos-cli -p wasmos-ffi
+
+      - name: Cache Cargo registry for manylinux_2_28 (Linux)
+        if: matrix.manylinux != ''
+        uses: actions/cache@v4
+        with:
+          path: |
+            .manylinux-cargo/registry
+            .manylinux-cargo/git
+          key: release-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-cargo-${{ matrix.target }}-
+
+      - name: Build release CLI and libwasmos against glibc 2.28 (Linux manylinux_2_28)
+        if: matrix.manylinux != ''
+        run: |
+          mkdir -p .manylinux-cargo
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            -e CARGO_HOME=/work/.manylinux-cargo \
+            "${{ matrix.manylinux }}" \
+            bash -euxo pipefail -c "
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+              export PATH=\"\$HOME/.cargo/bin:\$PATH\"
+              cargo build --release -p wasmos-cli -p wasmos-ffi
+              chown -R ${HOST_UID}:${HOST_GID} target .manylinux-cargo
+            "
+
+      - name: Smoke-test release CLI binary with conformance runner
         shell: bash
         run: |
           ${{ matrix.py }} tests/conformance/runner.py \
             --wasmos "target/release/${{ matrix.bin }}" \
             --filter 'busybox/*'
 
-      - name: Package release archive and SHA-256
+      - name: Build, clean-install test & stage PyPI wheels and npm tarballs
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          UNIVERSAL: ${{ matrix.universal }}
+        run: |
+          SEMVER="${TAG#v}"
+          EXTRA_ARGS=()
+          if [ "${UNIVERSAL}" != "true" ]; then
+            EXTRA_ARGS+=(--platform-only-artifacts)
+          fi
+          ${{ matrix.py }} scripts/verify-sdks.py \
+            --wasmos "target/release/${{ matrix.bin }}" \
+            --version "${SEMVER}" \
+            --artifacts-dir dist/sdk \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Package release CLI archive and SHA-256
         shell: bash
         run: |
-          mkdir -p dist
+          mkdir -p dist/cli
           ARCHIVE="wasmos-${{ matrix.target }}.${{ matrix.ext }}"
           if [ "${{ matrix.ext }}" = "zip" ]; then
-            powershell -NoProfile -Command "Compress-Archive -Path 'target/release/${{ matrix.bin }}' -DestinationPath 'dist/${ARCHIVE}' -Force"
+            powershell -NoProfile -Command "Compress-Archive -Path 'target/release/${{ matrix.bin }}' -DestinationPath 'dist/cli/${ARCHIVE}' -Force"
           else
-            tar -C target/release -czf "dist/${ARCHIVE}" "${{ matrix.bin }}"
+            tar -C target/release -czf "dist/cli/${ARCHIVE}" "${{ matrix.bin }}"
           fi
-          ${{ matrix.py }} -c "import hashlib, pathlib; p = pathlib.Path('dist/${ARCHIVE}'); h = hashlib.sha256(p.read_bytes()).hexdigest(); pathlib.Path('dist/${ARCHIVE}.sha256').write_text(f'{h}  ${ARCHIVE}\n')"
-          cat "dist/${ARCHIVE}.sha256"
+          ${{ matrix.py }} -c "import hashlib, pathlib; p = pathlib.Path('dist/cli/${ARCHIVE}'); h = hashlib.sha256(p.read_bytes()).hexdigest(); pathlib.Path('dist/cli/${ARCHIVE}.sha256').write_text(f'{h}  ${ARCHIVE}\n')"
+          cat "dist/cli/${ARCHIVE}.sha256"
 
-      - name: Upload release artifact
+      - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: wasmos-${{ matrix.target }}
+          name: release-build-${{ matrix.target }}
           path: dist/
 
   release:
-    name: Create release and upload artifacts
+    name: Create GitHub Release and stage registry packages
     needs: [build]
     runs-on: ubuntu-latest
     steps:
@@ -112,35 +183,63 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: wasmos-*
+          pattern: release-build-*
           path: dist
           merge-multiple: true
 
-      - name: Assemble SHA256SUMS and stamp install scripts
+      - name: Verify complete matrix artifacts, compute SHA256SUMS, and stamp installers
         env:
           TAG: ${{ github.ref_name }}
         run: |
           python3 - <<'PY'
-          import os, pathlib
+          import hashlib, os, pathlib
 
           tag = os.environ["TAG"]
           dist = pathlib.Path("dist")
+          cli_dir = dist / "cli"
+          pypi_dir = dist / "sdk" / "pypi"
+          npm_dir = dist / "sdk" / "npm"
+          release_dir = dist / "github-release"
+          release_dir.mkdir(parents=True, exist_ok=True)
+
+          whls = sorted(pypi_dir.glob("*.whl"))
+          sdists = sorted(pypi_dir.glob("*.tar.gz"))
+          tgzs = sorted(npm_dir.glob("*.tgz"))
+          cli_bins = sorted(p for p in cli_dir.iterdir() if p.suffix in (".gz", ".zip"))
+
+          if len(cli_bins) != 4:
+              raise SystemExit(f"expected 4 CLI archives, found {[p.name for p in cli_bins]}")
+          if len(whls) != 5:
+              raise SystemExit(f"expected 5 PyPI wheels (1 client + 4 platform), found {[p.name for p in whls]}")
+          if len(sdists) != 2:
+              raise SystemExit(f"expected 2 PyPI sdists, found {[p.name for p in sdists]}")
+          if len(tgzs) != 6:
+              raise SystemExit(f"expected 6 npm tarballs (client + wasmos + 4 platform), found {[p.name for p in tgzs]}")
+
+          sums: list[str] = []
+          for src in [*cli_bins, *whls, *tgzs]:
+              dst = release_dir / src.name
+              dst.write_bytes(src.read_bytes())
+              digest = hashlib.sha256(dst.read_bytes()).hexdigest()
+              (release_dir / f"{src.name}.sha256").write_text(f"{digest}  {src.name}\n", encoding="utf-8")
+              sums.append(f"{digest}  {src.name}")
+
+          sums.sort(key=lambda line: line.split("  ", 1)[1])
+          (release_dir / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8")
 
           sh = pathlib.Path("install.sh").read_text(encoding="utf-8")
           sh = sh.replace('VERSION="${WASMOS_VERSION:-latest}"', 'VERSION="${WASMOS_VERSION:-' + tag + '}"')
-          out_sh = dist / "install.sh"
+          out_sh = release_dir / "install.sh"
           out_sh.write_text(sh, encoding="utf-8")
           out_sh.chmod(0o755)
 
           ps1 = pathlib.Path("install.ps1").read_text(encoding="utf-8")
           ps1 = ps1.replace('{ "latest" }', '{ "' + tag + '" }')
-          (dist / "install.ps1").write_text(ps1, encoding="utf-8")
+          (release_dir / "install.ps1").write_text(ps1, encoding="utf-8")
           PY
-          cd dist
-          cat wasmos-*.sha256 | sort > SHA256SUMS
-          cat SHA256SUMS
+          cat dist/github-release/SHA256SUMS
 
-      - name: Create GitHub Release (if not exists) and upload artifacts
+      - name: Create GitHub Release and upload assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
@@ -155,11 +254,127 @@ jobs:
               --generate-notes \
               ${PRERELEASE_FLAG}
           fi
-          gh release upload "${TAG}" \
-            dist/wasmos-*.tar.gz \
-            dist/wasmos-*.zip \
-            dist/wasmos-*.sha256 \
-            dist/SHA256SUMS \
-            dist/install.sh \
-            dist/install.ps1 \
-            --clobber
+          gh release upload "${TAG}" dist/github-release/* --clobber
+
+      - name: Upload staged PyPI distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/sdk/pypi/
+
+      - name: Upload staged npm tarballs
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-dist
+          path: dist/sdk/npm/
+
+  publish-pypi-client:
+    name: Publish wasmos-client to PyPI
+    needs: [release]
+    runs-on: ubuntu-latest
+    environment: pypi-client
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/pypi
+
+      - name: Stage wasmos-client distributions
+        run: |
+          mkdir -p dist/pypi-client
+          mv dist/pypi/wasmos_client-* dist/pypi-client/
+
+      - name: Publish wasmos-client to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/pypi-client
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
+
+  publish-pypi:
+    name: Publish wasmos wheels & sdist to PyPI
+    needs: [publish-pypi-client]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/pypi
+
+      - name: Stage wasmos distributions
+        run: |
+          mkdir -p dist/pypi-wasmos
+          mv dist/pypi/wasmos-* dist/pypi-wasmos/
+
+      - name: Publish wasmos wheels & sdist to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/pypi-wasmos
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
+
+  publish-npm:
+    name: Publish @submilli/* packages to npmjs
+    needs: [release]
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Upgrade npm CLI for OIDC Trusted Publishing & provenance support
+        run: npm install -g "npm@^11"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-dist
+          path: dist/npm
+
+      - name: Publish @submilli/wasmos-client, platform binaries, and @submilli/wasmos
+        env:
+          TAG: ${{ github.ref_name }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          SEMVER="${TAG#v}"
+          DIST_TAG="latest"
+          if [[ "${SEMVER}" == *-* ]]; then
+            DIST_TAG="next"
+          fi
+
+          if [ -n "${NPM_TOKEN}" ]; then
+            npm config set "//registry.npmjs.org/:_authToken" "${NPM_TOKEN}"
+          fi
+
+          ORDERED_PACKAGES=(
+            "@submilli/wasmos-client:dist/npm/submilli-wasmos-client-${SEMVER}.tgz"
+            "@submilli/wasmos-linux-x64:dist/npm/submilli-wasmos-linux-x64-${SEMVER}.tgz"
+            "@submilli/wasmos-linux-arm64:dist/npm/submilli-wasmos-linux-arm64-${SEMVER}.tgz"
+            "@submilli/wasmos-darwin-arm64:dist/npm/submilli-wasmos-darwin-arm64-${SEMVER}.tgz"
+            "@submilli/wasmos-win32-x64:dist/npm/submilli-wasmos-win32-x64-${SEMVER}.tgz"
+            "@submilli/wasmos:dist/npm/submilli-wasmos-${SEMVER}.tgz"
+          )
+
+          for entry in "${ORDERED_PACKAGES[@]}"; do
+            PKG="${entry%%:*}"
+            TGZ="${entry#*:}"
+            if npm view "${PKG}@${SEMVER}" version >/dev/null 2>&1; then
+              echo "Skipping ${PKG}@${SEMVER} (already published on npmjs)"
+              continue
+            fi
+            echo "Publishing ${PKG}@${SEMVER} (${TGZ}) with --tag ${DIST_TAG}..."
+            npm publish "${TGZ}" --access public --provenance --tag "${DIST_TAG}"
+          done

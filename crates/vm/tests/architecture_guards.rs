@@ -452,7 +452,7 @@ fn os_object_owns_kernel_lock_and_store_data_is_minimal_and_vm_private() {
         "crates/vm/src/state.rs",
     ]);
     let mut all_src_files = Vec::new();
-    for crate_name in ["abi", "kernel", "vm", "oci", "daemon", "cli", "wpkg"] {
+    for crate_name in ["abi", "kernel", "vm", "oci", "daemon", "ffi", "cli", "wpkg"] {
         let src_dir = root.join("crates").join(crate_name).join("src");
         if src_dir.is_dir() {
             collect_rs_files(&src_dir, &mut all_src_files);
