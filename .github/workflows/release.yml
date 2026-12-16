@@ -108,27 +108,30 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            .manylinux-cargo/registry
-            .manylinux-cargo/git
+            ${{ runner.temp }}/manylinux-cargo/registry
+            ${{ runner.temp }}/manylinux-cargo/git
           key: release-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: release-cargo-${{ matrix.target }}-
 
       - name: Build release CLI and libwasmos against glibc 2.28 (Linux manylinux_2_28)
         if: matrix.manylinux != ''
         run: |
-          mkdir -p .manylinux-cargo
+          mkdir -p "${RUNNER_TEMP}/manylinux-cargo"
           HOST_UID="$(id -u)"
           HOST_GID="$(id -g)"
           docker run --rm \
             -v "${GITHUB_WORKSPACE}:/work" \
+            -v "${RUNNER_TEMP}/manylinux-cargo:/cargo" \
             -w /work \
-            -e CARGO_HOME=/work/.manylinux-cargo \
+            -e CARGO_HOME=/cargo \
+            -e RUSTUP_HOME=/root/.rustup \
             "${{ matrix.manylinux }}" \
             bash -euxo pipefail -c "
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-              export PATH=\"\$HOME/.cargo/bin:\$PATH\"
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+              export PATH=\"/cargo/bin:\$PATH\"
+              cargo --version
               cargo build --release -p wasmos-cli -p wasmos-ffi
-              chown -R ${HOST_UID}:${HOST_GID} target .manylinux-cargo
+              chown -R ${HOST_UID}:${HOST_GID} target /cargo
             "
 
       - name: Smoke-test release CLI binary with conformance runner
